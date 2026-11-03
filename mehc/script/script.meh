@@ -26,6 +26,8 @@ class Value
 	mapKeys:map[string]Value
 	values:map[string]Value
 	fields:map[string]Value
+	storage:[]byte
+	storageOffset:int64
 	project:JsonValue
 	functionName:string
 	functionBody:[]Node
@@ -529,6 +531,7 @@ class Engine
 	{
 		v = self.objectValue(typ)
 		info, found = self.analyser.structs[typ]
+		if found and info.isUnion { v.storage = bytes(self.unionStorageSize(info)); ret v }
 		if found
 		{
 			for field = info.fields
@@ -548,11 +551,27 @@ class Engine
 		// Nil has no shared identity. Append may materialise a list in its
 		// owning cell, so copied nil bindings need independent cells.
 		if value.kind == "nil" { ret new Value }
+		if value.kind == "tuple"
+		{
+			items = new([]Value)
+			for item = value.list { append(items, self.copyValue(item)) }
+			ret self.tupleValue(items)
+		}
 		if value.kind != "object" { ret value }
 		info, found = self.analyser.structs[value.text]
-		if !found or info.isClass or info.isUnion or info.isVariant { ret value }
+		if !found or info.isClass or info.isVariant { ret value }
 		out = self.objectValue(value.text)
-		for name, field = value.fields { out.fields[name] = self.copyValue(field) }
+		if info.isUnion
+		{
+			out.storage = bytes(len(value.storage))
+			for i, item = value.storage { out.storage[i] = item }
+			ret out
+		}
+		for field = info.fields
+		{
+			child, _ = self.readObjectField(value, field.name)
+			out.fields[field.name] = self.copyValue(child)
+		}
 		ret out
 	}
 
@@ -624,7 +643,7 @@ class Engine
 		if typeName == "int" or typeName == "int8" or typeName == "int16" or typeName == "int32" or typeName == "int64" or typeName == "rune" or typeName == "uint" or typeName == "uint8" or typeName == "uint16" or typeName == "uint32" or typeName == "uint64" or typeName == "byte" { ret self.intValue(0) }
 		if self.analyser.enums[typeName] != nil { ret self.intValue(0) }
 		info = self.analyser.structs[typeName]
-		if info != nil and !info.isClass and !info.isUnion and !info.isVariant { ret self.objectDefaults(typeName) }
+		if info != nil and !info.isClass and !info.isVariant { ret self.objectDefaults(typeName) }
 		ret new Value
 	}
 
@@ -681,6 +700,7 @@ class Engine
 		self.pop()
 		self.pop()
 		if len(self.error) > 0 { ret false }
+		if ok and !self.exitRequested and len(flow.values) == 1 and flow.values[0].kind == "int" { self.exitStatus = flow.values[0].integer }
 		if flow.broken or flow.continued
 		{
 			if ok { self.fail(main, "loop control escaped fn main") } else { self.fail(new Node(N.Function), "loop control escaped top-level script") }
@@ -907,6 +927,7 @@ class Engine
 		{
 			flow.returned = true
 			flow.values = self.flattenValues(self.exprs(n.parts))
+			for i, value = flow.values { flow.values[i] = self.copyValue(value) }
 			ret flow
 		}
 		if n.kind == N.MatchStmt { ret self.matchStatement(n) }
@@ -1052,7 +1073,7 @@ class Engine
 			object = self.expr(target.parts[0])
 			if object.kind == "object"
 			{
-				object.fields[target.text] = self.copyValue(value)
+				if !self.writeObjectField(object, target.text, value) { self.fail(target, "unknown script field '" + target.text + "'") }
 				ret
 			}
 		}
@@ -1237,7 +1258,7 @@ class Engine
 				}
 			}
 			object = self.expr(n.parts[0])
-			if object.kind == "object" { value, ok = object.fields[n.text]; if ok { ret value } }
+			if object.kind == "object" { value, ok = self.readObjectField(object, n.text); if ok { ret value } }
 			self.fail(n, "unknown script field '" + n.text + "'")
 			ret new Value
 		}
@@ -1317,7 +1338,7 @@ class Engine
 		for i = 0; i < len(n.more); i += 1
 		{
 			field = n.more[i]
-			if len(field.parts) == 2 { v.fields[field.parts[0].text] = self.copyValue(self.expr(field.parts[1])) }
+			if len(field.parts) == 2 { self.writeObjectField(v, field.parts[0].text, self.expr(field.parts[1])) }
 		}
 		if found and ClassConstructionCallsInit(n, info)
 		{
@@ -1438,6 +1459,26 @@ class Engine
 		if left.kind == "int" { ret left.integer == right.integer }
 		if left.kind == "bool" { ret left.boolean == right.boolean }
 		if left.kind == "float" { ret left.floating == right.floating }
+		if left.kind == "object" and left.text == right.text
+		{
+			info = self.analyser.structs[left.text]
+			if info != nil and info.isUnion
+			{
+				if len(left.storage) != len(right.storage) { ret false }
+				for i, item = left.storage { if item != right.storage[i] { ret false } }
+				ret true
+			}
+			if info != nil and !info.isClass and !info.isVariant
+			{
+				for field = info.fields
+				{
+					a, _ = self.readObjectField(left, field.name)
+					b, _ = self.readObjectField(right, field.name)
+					if !self.equal(a, b) { ret false }
+				}
+				ret true
+			}
+		}
 		ret left == right
 	}
 
@@ -2316,6 +2357,11 @@ fn validateAt(nodes:[]Node, e:Engine, parentSource:string, parentLine:int64) boo
 		n = nodes[i]
 		if len(n.source) == 0 { n.source = parentSource }
 		if n.line == 0 { n.line = parentLine }
+		if n.kind == N.Variant
+		{
+			e.fail(n, "variants are unavailable in script mode")
+			ret false
+		}
 		if n.kind == N.Co or n.kind == N.Recv or n.kind == N.Send or n.kind == N.Select
 		{
 			e.fail(n, "concurrency is unavailable in script mode")
