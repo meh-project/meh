@@ -1,0 +1,137 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+fn deadStoreAllocation(code:Arm64Code, offsets:[]int64, banks:[]int64) Arm64LocalAllocation
+{
+	before = arm64CodeText(code)
+	control, controlError = arm64AllocateLocalCodeLayout(code, 256, 0, offsets, banks, false, true)
+	result, err = arm64AllocateLocalCodeStorePolicy(code, 256, 0, offsets, banks, false, true, false, false, true)
+	requireCode(err == nil and controlError == nil and arm64CodeText(code) == before, "dead stores preserve their source")
+	requireCode(result.applied == control.applied and result.frameSize == control.frameSize and
+		result.saveOffset == control.saveOffset and Join(result.saved, ",") == Join(control.saved, ","), "dead stores preserve allocation and frame decisions")
+	ret result
+}
+
+fn deadStoreFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	deadStoreFallbackChecks()
+	deadStorePolicyChecks()
+	outgoing = machineCodeWord(false, arm64.GPR(2, 64), 0)
+	reference = normaliseFunction(program, items, "_dead_store_outgoing", outgoing, "  ldr x2, [sp]\n")
+	for scenario = 0; scenario < 7; scenario += 1
+	{
+		first = machineCodeWord(true, arm64.GPR(3, 64), 64)
+		left = machineCodeWord(true, arm64.GPR(1, 64), 64)
+		right = machineCodeWord(true, arm64.GPR(2, 64), 64)
+		load = machineCodeWord(false, arm64.GPR(0, 64), 64)
+		call = arm64CallCode("_allocation_unknown")
+		code = arm64CodeJoin([first, left, call, load])
+		assembly = "  str x1, [sp]\n  bl _allocation_unknown\n  ldr x0, [sp]\n"
+		removed = int64(1); banks = [int64(0)]
+		if scenario == 1
+		{
+			code = arm64CodeJoin([first, allocationCodeBranch(arm64.CBZ, "Ldead_right"), left,
+				allocationCodeBranch(arm64.B, "Ldead_join"), arm64LabelCode("Ldead_right"), right,
+				arm64LabelCode("Ldead_join"), call, load])
+			assembly = "  cbz x0, Ldead_right\n  str x1, [sp]\n  b Ldead_join\nLdead_right:\n  str x2, [sp]\nLdead_join:\n  bl _allocation_unknown\n  ldr x0, [sp]\n"
+		}
+		if scenario == 2
+		{
+			code = arm64CodeJoin([first, allocationCodeBranch(arm64.CBZ, "Ldead_maybe"), left,
+				arm64LabelCode("Ldead_maybe"), call, load])
+			assembly = "  str x3, [sp]\n  cbz x0, Ldead_maybe\n  str x1, [sp]\nLdead_maybe:\n  bl _allocation_unknown\n  ldr x0, [sp]\n"
+			removed = 0
+		}
+		if scenario == 3
+		{
+			add = new arm64.Instruction; add.opcode = arm64.ADDImm; add.rd = arm64.GPR(9, 64); add.rn = arm64.GPR(9, 64); add.immediate = 1
+			dec = new arm64.Instruction; dec.opcode = arm64.SUBImm; dec.rd = arm64.GPR(0, 64); dec.rn = arm64.GPR(0, 64); dec.immediate = 1
+			code = arm64CodeJoin([first, left, arm64LabelCode("Ldead_loop"), machineCodeWord(false, arm64.GPR(9, 64), 64),
+				arm64CodeInstructions([add]), machineCodeWord(true, arm64.GPR(9, 64), 64), arm64CodeInstructions([dec]),
+				allocationCodeBranch(arm64.CBNZ, "Ldead_loop"), load])
+			assembly = "  str x1, [sp]\nLdead_loop:\n  ldr x9, [sp]\n  add x9, x9, #1\n  str x9, [sp]\n  sub x0, x0, #1\n  cbnz x0, Ldead_loop\n  ldr x0, [sp]\n"
+		}
+		if scenario == 4
+		{
+			code = arm64CodeJoin([left, load, right])
+			assembly = "  str x1, [sp]\n  ldr x0, [sp]\n"
+		}
+		if scenario == 5
+		{
+			add = new arm64.Instruction; add.opcode = arm64.ADDReg; add.rd = arm64.GPR(0, 64); add.rn = arm64.GPR(0, 64); add.rm = arm64.GPR(2, 64)
+			code = arm64CodeJoin([machineCodeWord(true, arm64.GPR(3, 64), 0), first, left,
+				arm64CallCode("_dead_store_outgoing"), load, arm64CodeInstructions([add])])
+			assembly = "  str x3, [sp]\n  str x1, [sp, #8]\n  bl _dead_store_outgoing\n  ldr x0, [sp, #8]\n  add x0, x0, x2\n"
+		}
+		if scenario == 6
+		{
+			banks[0] = 1
+			code = arm64CodeJoin([machineCodeWord(true, arm64.SIMD(0, 64), 64), machineCodeWord(true, arm64.SIMD(1, 64), 64), machineCodeWord(false, arm64.SIMD(0, 64), 64)])
+			assembly = "  str d1, [sp]\n  ldr d0, [sp]\n"
+		}
+		arm64CodeAppend(code, allocationCodeReturn())
+		result = deadStoreAllocation(code, [int64(64)], banks)
+		oldItems, oldError = arm64CodeItemsResult(code); output, outputError = arm64CodeItemsResult(result.code)
+		requireCode(oldError == nil and outputError == nil and len(oldItems) - len(output) == removed and result.frameSize == 32, "individual dead-store count and fixed layout: " + scenario.str())
+		allocate, allocateError = arm64StackAdjustInstructions(32, true)
+		deallocate, deallocateError = arm64StackAdjustInstructions(32, false)
+		requireCode(allocateError == nil and deallocateError == nil, "dead-store execution frame")
+		body = arm64CodeJoin([arm64CodeInstructions(allocate), machineCodeWord(true, arm64.GPR(30, 64), 24),
+			arm64CodeItems(output[:len(output) - 1]), machineCodeWord(false, arm64.GPR(30, 64), 24), arm64CodeInstructions(deallocate)])
+		assembly = "  sub sp, sp, #32\n  str x30, [sp, #24]\n" + assembly + "  ldr x30, [sp, #24]\n  add sp, sp, #32\n"
+		reference += normaliseFunction(program, items, "_dead_store_" + scenario.str(), body, assembly)
+	}
+	ret reference
+}
+
+fn deadStoreFallbackChecks()
+{
+	// Address escape, partial writes, FP-relative/incoming accesses, indirect
+	// and external control flow and excessive home counts retain their code.
+	for scenario = [int64(8), 9, 10, 11, 12, 13, 18]
+	{
+		c = allocationCodeCase(scenario)
+		result = deadStoreAllocation(c.code, c.offsets, c.banks)
+		requireCode(!result.applied and arm64CodeText(result.code) == arm64CodeText(c.code), "dead-store safety fallback: " + scenario.str())
+	}
+	// A read after a call keeps the scalar live even with a scratch source.
+	code = arm64CodeJoin([machineCodeWord(true, arm64.GPR(9, 64), 64), arm64CallCode("_allocation_unknown"), machineCodeWord(false, arm64.GPR(0, 64), 64), allocationCodeReturn()])
+	result = deadStoreAllocation(code, [int64(64)], [int64(0)])
+	requireCode(Contains(arm64CodeText(result.code), "str x9, [sp, #0]"), "live spilled scalar survives calls")
+	// Do not create a new allocation just to drop an individual store.
+	code = arm64CodeJoin([machineCodeWord(true, arm64.GPR(0, 64), 0), machineCodeWord(true, arm64.GPR(1, 64), 0), machineCodeWord(false, arm64.GPR(0, 64), 0), allocationCodeReturn()])
+	result = deadStoreAllocation(code, [int64(0)], [int64(0)])
+	requireCode(!result.applied and arm64CodeText(result.code) == arm64CodeText(code), "dead-store pass does not enable allocation")
+}
+
+fn deadStorePolicyChecks()
+{
+	for mode = 0; mode < 9; mode += 1
+	{
+		s = new Arm64State; s.allocateLocals = true; s.usesCoroutines = true
+		s.currentSignature = new TestSignature; s.currentSignature.module = "runtime"
+		s.currentFunction = new Node; s.frameSize = 256; s.coroutineScopeSlot = -1
+		s.scratchBase = 16; s.cancellationTemporaryBase = 24
+		scope = new Arm64LocalScope; scope.locals = new(map[string]int64); scope.types = new(map[string]SType)
+		scalar = new SType; scalar.kind = TK.UInt; scalar.width = 64
+		scope.locals["value"] = 8; scope.types["value"] = scalar
+		s.signatures["park"] = new TestSignature
+		if mode == 1 { s.debugInfo = true }
+		if mode == 2 { s.profileSymbols = true }
+		if mode == 3 { s.tsan = true }
+		if mode == 4 { s.ubsan = true }
+		if mode == 5 { s.currentSignature.unsafe = true }
+		if mode == 6 { s.currentSignature.naked = true }
+		if mode == 7 { s.cancellationFrameSlot = 0 }
+		target = "_runtime.park"; if mode == 8 { target = "_unknown" }
+		code = arm64CodeJoin([machineCodeWord(true, arm64.GPR(0, 64), 64), machineCodeWord(true, arm64.GPR(1, 64), 64), arm64CallCode(target), machineCodeWord(false, arm64.GPR(0, 64), 64), allocationCodeReturn()])
+		before = arm64CodeText(code)
+		result, err = arm64AllocateFunctionLocals(code, scope, s)
+		items, itemError = arm64CodeItemsResult(result.code); stores = int64(0)
+		for item = items { if item.instruction != nil and item.instruction.opcode == arm64.STR { stores += 1 } }
+		expected = int64(2); if mode == 0 { expected = 1 }
+		requireCode(err == nil and itemError == nil and stores == expected and arm64CodeText(code) == before, "dead-store protected policy: " + mode.str())
+	}
+}

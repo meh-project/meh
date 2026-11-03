@@ -1,0 +1,201 @@
+@inc deflate
+@inc gzip
+
+fn reverseCode(value:int64, width:int64) int64
+{
+	result:int64 = 0
+	for i = 0; i < width; i += 1
+	{
+		result = (result << 1) | (value & 1)
+		value = value >> 1
+	}
+	ret result
+}
+
+// Fragment the final bytes so length/distance extra bits cross refills.
+class TableTailReader
+{
+	data:[]byte
+	pos:int64
+	fn init(data:[]byte) { self.data = data; self.pos = 0 }
+	fn read(buf:[]byte) int64, error
+	{
+		take = len(self.data) - self.pos
+		if take > len(buf) { take = len(buf) }
+		tail = len(self.data) - 12
+		if self.pos < tail
+		{
+			if take > tail - self.pos { take = tail - self.pos }
+		}
+		else if take > 1 { take = 1 }
+		for i = 0; i < take; i += 1 { buf[i] = self.data[self.pos + i] }
+		self.pos += take
+		ret take, nil
+	}
+}
+
+fn tableState(raw:[]byte) gzip.GzipInflateState
+{
+	br = new gzip.BitReader(bytes(0), 0)
+	br.initStream(new TableTailReader(raw), -1)
+	state = new gzip.GzipInflateState(bytes(0), 0)
+	state.initReader(br)
+	ret state
+}
+
+fn checkTableCase(lc:int64, dc:int64, endpoint:int64, literalCodes:[]int64)
+{
+	// Derive RFC 1951 ranges arithmetically, independently of decoder arrays.
+	lengthBits:int64 = 0
+	length = lc + 3
+	if lc >= 8 and lc < 28
+	{
+		lengthBits = (lc >> 2) - 1
+		length = ((4 + (lc & 3)) << lengthBits) + 3
+	}
+	if lc == 28 { length = 258 }
+	distanceBits:int64 = 0
+	distance = dc + 1
+	if dc >= 4
+	{
+		distanceBits = (dc >> 1) - 1
+		distance = ((2 + (dc & 1)) << distanceBits) + 1
+	}
+	lengthExtra = endpoint * ((1 << lengthBits) - 1)
+	distanceExtra = endpoint * ((1 << distanceBits) - 1)
+	length += lengthExtra
+	distance += distanceExtra
+	expected = bytes(distance + length)
+	w = new gzip.BitWriter(distance + 32)
+	w.bits(3, 3) // Final fixed-Huffman block.
+	for i = 0; i < distance; i += 1
+	{
+		value = ((i * 17) ^ (i >> 5)) & 127
+		expected[i] = byte(value)
+		w.bits(literalCodes[value], 8)
+	}
+	for i = 0; i < length; i += 1 { expected[distance + i] = expected[i % distance] }
+	symbol = lc + 257
+	width:int64 = 7
+	code = symbol - 256
+	if symbol >= 280 { width = 8; code = symbol - 88 }
+	w.bits(reverseCode(code, width), width)
+	w.bits(lengthExtra, lengthBits)
+	w.bits(reverseCode(dc, 5), 5)
+	w.bits(distanceExtra, distanceBits)
+	w.bits(0, 7) // End-of-block symbol 256.
+	raw = w.finish()
+	decoded, e = deflate.Inflate(raw)
+	if e != nil or len(decoded) != len(expected) { eprintln("table reference: {} {} {}", lc, dc, endpoint); exit(1) }
+	state = tableState(raw)
+	out = bytes(len(expected) + 2)
+	out[0] = 123; out[len(out) - 1] = 234
+	chunks = [1, 7, 31, 32, 63, 64, 257, 32768]
+	chunk = chunks[(lc * 30 + dc + endpoint) & 7]
+	pos:int64 = 0
+	for pos < len(expected)
+	{
+		take = len(expected) - pos
+		if take > chunk { take = chunk }
+		n, e = state.readInto(out, pos + 1, take)
+		if e != nil or n <= 0 or n > take { eprintln("table stream: {} {} {} at {}", lc, dc, endpoint, pos); exit(2) }
+		pos += n
+	}
+	n, e = state.readInto(out, 1, 1)
+	if e != nil or n != 0 or !state.isDone() or state.outputSize() != len(expected) { exit(3) }
+	for i = 0; i < len(expected); i += 1
+	{
+		if out[i + 1] != expected[i] or decoded[i] != expected[i] { eprintln("table byte: {} {} {} at {}", lc, dc, endpoint, i); exit(4) }
+	}
+	if out[0] != 123 or out[len(out) - 1] != 234 { exit(5) }
+}
+
+fn checkReservedTableCode(raw:[]byte, message:string)
+{
+	state = tableState(raw)
+	_, e = state.read(bytes(512))
+	if e == nil { eprintln("reserved table code accepted: {}", message); exit(6) }
+	if e.str() != message { eprintln("reserved table code: {}", e.str()); exit(7) }
+}
+
+fn checkMixedTableBlocks()
+{
+	// Switch away from a fixed tree and back, then reset the same inflater.
+	// Also begin with a stored block so fixed tables can first be needed late.
+	for storedFirst = [false, true]
+	{
+		w = new gzip.BitWriter(128)
+		if storedFirst
+		{
+			w.bits(0, 3); w.align()
+			w.bits(1, 16); w.bits(65534, 16); w.bits(65, 8)
+		}
+		else
+		{
+			w.bits(2, 3)
+			w.bits(reverseCode(65 + 48, 8), 8); w.bits(0, 7)
+		}
+		w.bits(4, 3) // Non-final dynamic block: 257 literal and one distance code.
+		w.bits(0, 5); w.bits(0, 5); w.bits(14, 4)
+		for symbol = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1]
+		{
+			width:int64 = 0
+			if symbol == 1 or symbol == 9 { width = 1 }
+			w.bits(width, 3)
+		}
+		// EOB has length one; every literal has length nine. The code-length
+		// alphabet encodes length one as zero and length nine as one.
+		for i = 0; i < 256; i += 1 { w.bits(1, 1) }
+		w.bits(0, 1); w.bits(0, 1)
+		w.bits(reverseCode(256 + 67, 9), 9); w.bits(0, 1)
+		w.bits(2, 3)
+		w.bits(reverseCode(66 + 48, 8), 8); w.bits(0, 7)
+		w.bits(1, 3); w.align() // Final stored block.
+		w.bits(3, 16); w.bits(65532, 16)
+		w.bits(88, 8); w.bits(89, 8); w.bits(90, 8)
+		raw = w.finish()
+		expected = strbytes("ACBXYZ")
+		decoded, e = deflate.Inflate(raw)
+		if e != nil or len(decoded) != len(expected) { exit(8) }
+		state = tableState(raw)
+		for pass = 0; pass < 2; pass += 1
+		{
+			if pass != 0 { state.initReader(new gzip.BitReader(raw, 0)) }
+			out = bytes(1)
+			for i = 0; i < len(expected); i += 1
+			{
+				n, e = state.read(out)
+				if e != nil or n != 1 or out[0] != expected[i] or decoded[i] != expected[i] { exit(9) }
+			}
+			n, e = state.read(out)
+			if e != nil or n != 0 or !state.isDone() or state.outputSize() != len(expected) { exit(10) }
+		}
+	}
+}
+
+fn main()
+{
+	checkMixedTableBlocks()
+	literalCodes = new([]int64)
+	for i = 0; i < 128; i += 1 { append(literalCodes, reverseCode(i + 48, 8)) }
+	for lc = 0; lc < 29; lc += 1
+	{
+		for dc = 0; dc < 30; dc += 1
+		{
+			for endpoint = 0; endpoint < 2; endpoint += 1 { checkTableCase(lc, dc, endpoint, literalCodes) }
+		}
+	}
+	for wire = [0x63, 0xe3]
+	{
+		w = new gzip.BitWriter(16)
+		w.bits(3, 3); w.bits(wire, 8)
+		checkReservedTableCode(w.finish(), "gzip: invalid length code")
+	}
+	for wire = [15, 31]
+	{
+		w = new gzip.BitWriter(16)
+		w.bits(3, 3); w.bits(0x8e, 8); w.bits(64, 7); w.bits(wire, 5)
+		checkReservedTableCode(w.finish(), "gzip: invalid distance code")
+	}
+	println("stream tables: 1740 endpoint cases and 4 reserved codes passed")
+}

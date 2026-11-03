@@ -1,0 +1,140 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// Preserve one ADD-immediate operation, including its encodability limit.
+fn arm64UnionStoreAddressCode(destination:arm64.Register, source:arm64.Register, offset:int64, s:Arm64State) Arm64Code
+{
+	immediate = offset; shift = int64(0)
+	if offset > 4095 and offset % 4096 == 0 { immediate = offset / 4096; shift = 12 }
+	i = arm64StackImmediate(arm64.ADDImm, destination, source, immediate, shift)
+	_, err = arm64.Encode(i)
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret arm64CodeInstructions([i])
+}
+
+fn arm64UnionStoreAccessCode(width:int64, storing:bool, address:int64, offset:int64, s:Arm64State) Arm64Code
+{
+	accessWidth = int64(8); if width == 1 or width == 2 or width == 4 { accessWidth = width }
+	register = arm64.GPR(0, 64); if accessWidth < 8 { register = arm64.GPR(0, 32) }
+	ret arm64RawValueCode(accessWidth, storing, register, arm64.GPR(address, 64), offset, s)
+}
+
+// The zero word in the caller's scratch area supplies a missing boxed child.
+fn arm64UnionStoreChildAddressCode(info:StructInfo, childInfo:StructInfo, index:int64, destinationSlot:int64, s:Arm64State) Arm64Code
+{
+	childOffset = arm64ClassFieldOffset(info, 0, s)
+	leafOffset = arm64ClassFieldOffset(childInfo, index, s)
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSImm; compare.rd = arm64.ZR(64); compare.rn = arm64.GPR(14, 64)
+	choice = new arm64.Instruction; choice.opcode = arm64.CSEL; choice.rd = arm64.GPR(14, 64); choice.rn = arm64.GPR(14, 64); choice.rm = arm64.GPR(15, 64); choice.condition = 1
+	code = arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(14, 64), arm64.GPR(14, 64), childOffset, s), arm64UnionStoreAddressCode(arm64.GPR(15, 64), arm64.SP(64), destinationSlot + 56, s), arm64CodeInstructions([compare, choice])])
+	if leafOffset > 0 { arm64CodeAppend(code, arm64UnionStoreAddressCode(arm64.GPR(14, 64), arm64.GPR(14, 64), leafOffset, s)) }
+	ret code
+}
+
+fn arm64UnionStoreClearCode(size:int64, destinationSlot:int64, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	for offset = 0; offset < size; offset += 8
+	{
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), destinationSlot, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), offset, s)]))
+	}
+	ret code
+}
+
+fn arm64UnionStoreStagedFieldCode(width:int64, offset:int64, index:int64, destinationSlot:int64, s:Arm64State) Arm64Code
+{
+	code = arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), destinationSlot + 8 + index * 8, s)
+	if s.tsanUserFunction { arm64CodeAppend(code, arm64TsanWriteFieldCode(width, offset, 1, s)) }
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), destinationSlot, s))
+	arm64CodeAppend(code, arm64UnionStoreAccessCode(width, true, 9, offset, s)); ret code
+}
+
+// x0 holds the source record. Stage overlapping narrow fields before clearing
+// the inline destination; consuming temporary boxed storage also applies in
+// manual code. Instrumentation order and source reloads match ordinary stores.
+fn arm64StoreUnionRecordCode(source:Node, t:SType, s:Arm64State, destinationSlot:int64) Arm64Code
+{
+	code = arm64CodeJoin([arm64RawMoveCode(14), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), destinationSlot, s)])
+	info = arm64ClassInfo(t, s)
+	if UnionInlineRecordNestedSupported(t, s.structInfos)
+	{
+		childType = info.fields[0].typ
+		childInfo = arm64ClassInfo(childType, s)
+		parentOffset = UnionInlineRecordFieldOffset(t, 0, s.structInfos)
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, true, arm64.GPR(14, 64), arm64.SP(64), destinationSlot + 24, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), destinationSlot + 56, s)]))
+		for i = 0; i < len(childInfo.fields); i += 1
+		{
+			field = childInfo.fields[i]
+			fieldOffset = UnionInlineRecordFieldOffset(childType, i, s.structInfos)
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(14, 64), arm64.SP(64), destinationSlot + 24, s))
+			if arm64UnionRecordArm(source, s)
+			{
+				sourceOffset = parentOffset + fieldOffset
+				if sourceOffset > 0 { arm64CodeAppend(code, arm64UnionStoreAddressCode(arm64.GPR(14, 64), arm64.GPR(14, 64), sourceOffset, s)) }
+			}
+			else { arm64CodeAppend(code, arm64UnionStoreChildAddressCode(info, childInfo, i, destinationSlot, s)) }
+			width = field.typ.width / 8
+			if s.tsanUserFunction
+			{
+				arm64CodeAppend(code, arm64UnionStoreAddressCode(arm64.GPR(13, 64), arm64.GPR(14, 64), 0, s))
+				arm64CodeAppend(code, arm64TsanReadCode(width, arm64.GPR(13, 64), s))
+				arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(14, 64), arm64.SP(64), destinationSlot + 24, s))
+				if arm64UnionRecordArm(source, s)
+				{
+					sourceOffset = parentOffset + fieldOffset
+					if sourceOffset > 0 { arm64CodeAppend(code, arm64UnionStoreAddressCode(arm64.GPR(14, 64), arm64.GPR(14, 64), sourceOffset, s)) }
+				}
+				else { arm64CodeAppend(code, arm64UnionStoreChildAddressCode(info, childInfo, i, destinationSlot, s)) }
+			}
+			arm64CodeAppend(code, arm64CodeJoin([arm64UnionStoreAccessCode(width, false, 14, 0, s), arm64NormaliseCode(field.typ), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), destinationSlot + 8 + i * 8, s)]))
+		}
+		arm64CodeAppend(code, arm64UnionStoreClearCode(UnionInlineRecordSize(t, s.structInfos), destinationSlot, s))
+		for i = 0; i < len(childInfo.fields); i += 1
+		{
+			field = childInfo.fields[i]
+			offset = parentOffset + UnionInlineRecordFieldOffset(childType, i, s.structInfos)
+			arm64CodeAppend(code, arm64UnionStoreStagedFieldCode(field.typ.width / 8, offset, i, destinationSlot, s))
+		}
+		if arm64OwnedStruct(source, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), destinationSlot + 24, s), arm64ReleaseStructCode(t, s)])) }
+		ret code
+	}
+	if len(info.fields) == 1 and (info.fields[0].typ.kind == TK.Int or info.fields[0].typ.kind == TK.UInt) and info.fields[0].typ.width < 64
+	{
+		fieldType = info.fields[0].typ
+		width = fieldType.width / 8
+		if s.tsanUserFunction { arm64CodeAppend(code, arm64CodeJoin([arm64UnionStoreAddressCode(arm64.GPR(13, 64), arm64.GPR(14, 64), 0, s), arm64TsanReadCode(width, arm64.GPR(13, 64), s)])) }
+		arm64CodeAppend(code, arm64UnionStoreAccessCode(width, false, 14, 0, s))
+		if fieldType.kind == TK.Int { arm64CodeAppend(code, arm64NormaliseCode(fieldType)) }
+		arm64CodeAppend(code, arm64CodeJoin([arm64TsanWriteFieldCode(8, 0, 1, s), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s)]))
+		if arm64OwnedStruct(source, s) { arm64CodeAppend(code, arm64CodeJoin([arm64PairNormaliseMoveCode(0, 14), arm64ReleaseStructCode(t, s)])) }
+		ret code
+	}
+	if len(info.fields) == 2 and ((info.fields[0].typ.kind == TK.Int or info.fields[0].typ.kind == TK.UInt) and info.fields[0].typ.width < 64 or (info.fields[1].typ.kind == TK.Int or info.fields[1].typ.kind == TK.UInt) and info.fields[1].typ.width < 64)
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(14, 64), arm64.SP(64), destinationSlot + 24, s))
+		for i = 0; i < 2; i += 1
+		{
+			field = info.fields[i]
+			fieldType = field.typ
+			offset = UnionInlineRecordFieldOffset(t, i, s.structInfos)
+			width = fieldType.width / 8
+			if s.tsanUserFunction
+			{
+				arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(13, 64), arm64.SP(64), destinationSlot + 24, s), arm64UnionStoreAddressCode(arm64.GPR(13, 64), arm64.GPR(13, 64), offset, s), arm64TsanReadCode(width, arm64.GPR(13, 64), s)]))
+			}
+			arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(14, 64), arm64.SP(64), destinationSlot + 24, s), arm64UnionStoreAccessCode(width, false, 14, offset, s), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), destinationSlot + 8 + i * 8, s)]))
+		}
+		arm64CodeAppend(code, arm64UnionStoreClearCode(UnionInlineRecordSize(t, s.structInfos), destinationSlot, s))
+		for i = 0; i < 2; i += 1 { arm64CodeAppend(code, arm64UnionStoreStagedFieldCode(info.fields[i].typ.width / 8, UnionInlineRecordFieldOffset(t, i, s.structInfos), i, destinationSlot, s)) }
+		if arm64OwnedStruct(source, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), destinationSlot + 24, s), arm64ReleaseStructCode(t, s)])) }
+		ret code
+	}
+	for offset = 0; offset < UnionInlineRecordSize(t, s.structInfos); offset += 8
+	{
+		if s.tsanUserFunction { arm64CodeAppend(code, arm64CodeJoin([arm64UnionStoreAddressCode(arm64.GPR(13, 64), arm64.GPR(14, 64), offset, s), arm64TsanReadCode(8, arm64.GPR(13, 64), s)])) }
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(14, 64), offset, s), arm64TsanWriteFieldCode(8, offset, 1, s), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s)]))
+	}
+	if arm64OwnedStruct(source, s) { arm64CodeAppend(code, arm64CodeJoin([arm64PairNormaliseMoveCode(0, 14), arm64ReleaseStructCode(t, s)])) }
+	ret code
+}

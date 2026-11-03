@@ -1,0 +1,345 @@
+@mod tar
+@inc gzip
+@inc os
+@inc strings
+
+// tar: a reader for the POSIX ustar archive format (and its GNU long-name
+// and pax extensions), with safe extraction. parseTar() returns every entry;
+// extractTar() writes regular files and directories out with their modes and
+// creates symlinks, rejecting any path that would escape the destination.
+// extractTgz() gunzips a .tgz first, which is how plugin toolchains unpack.
+
+// Entry kinds: 0 regular file, 1 directory, 2 symlink, 3 hardlink, 4 other
+// (devices, fifos and skipped metadata entries).
+const tarMaxArchiveBytes:int64 = 268435456
+const tarMaxEntries:int64 = 100000
+const tarMaxPathBytes:int64 = 4096
+
+// Entry is one member of an archive.
+class Entry
+{
+	name:string
+	linkname:string
+	mode:int64
+	size:int64
+	kind:int64
+	data:[]byte
+	fn init()
+	{
+		self.kind = 4
+		self.data = bytes(0)
+	}
+	fn isFile() bool
+	{
+		ret self.kind == 0
+	}
+	fn isDir() bool
+	{
+		ret self.kind == 1
+	}
+	fn isSymlink() bool
+	{
+		ret self.kind == 2
+	}
+	fn isHardlink() bool
+	{
+		ret self.kind == 3
+	}
+}
+
+// fieldString reads a fixed-width header field up to its NUL terminator,
+// trimming trailing spaces (older tar writers pad with spaces). Reads are
+// clamped to the buffer so a field claiming more bytes than the buffer holds
+// cannot walk off the end.
+fn fieldString(bs:[]byte, off:int64, n:int64) string
+{
+	lim = off + n
+	if lim > len(bs)
+	{
+		lim = len(bs)
+	}
+	e = off
+	for e < lim and bs[e] != 0
+	{
+		e = e + 1
+	}
+	for e > off and bs[e - 1] == 32
+	{
+		e = e - 1
+	}
+	ret str(bs, off, e - off)
+}
+
+// oct parses non-negative octal ASCII or GNU base-256 header numbers.
+// It returns -1 for malformed, negative or overflowing fields.
+fn oct(bs:[]byte, off:int64, n:int64) int64
+{
+	if off >= len(bs)
+	{
+		ret 0
+	}
+	lim = off + n
+	if lim > len(bs)
+	{
+		lim = len(bs)
+	}
+	if (int(bs[off]) & 0x80) != 0
+	{
+		if (int(bs[off]) & 0x40) != 0 { ret -1 }
+		v = int(bs[off]) & 0x7F
+		for i = off + 1; i < lim; i += 1
+		{
+			digit = int(bs[i])
+			if v > (9223372036854775807 - digit) / 256 { ret -1 }
+			v = v * 256 + digit
+		}
+		ret v
+	}
+	start = off
+	for start < lim and (bs[start] == 0 or bs[start] == 32) { start += 1 }
+	for lim > start and (bs[lim - 1] == 0 or bs[lim - 1] == 32) { lim -= 1 }
+	v = 0
+	for i = start; i < lim; i += 1
+	{
+		c = int(bs[i])
+		if c < 48 or c > 55 { ret -1 }
+		if v > (9223372036854775807 - (c - 48)) / 8 { ret -1 }
+		v = v * 8 + (c - 48)
+	}
+	ret v
+}
+
+fn headerName(header:[]byte) string
+{
+	name = fieldString(header, 0, 100)
+	// GNU stores access/change times here rather than a ustar path prefix.
+	if header[262] == 0 and fieldString(header, 257, 6) == "ustar"
+	{
+		prefix = fieldString(header, 345, 155)
+		if len(prefix) > 0 { name = prefix + "/" + name }
+	}
+	ret name
+}
+
+// isZeroBlock reports whether the 512 bytes at off are all zero, marking the
+// end of the archive.
+
+// isZeroBlock reports whether the 512 bytes at off are all zero, marking the
+// end of the archive.
+fn isZeroBlock(bs:[]byte, off:int64) bool
+{
+	for i = 0; i < 512; i += 1
+	{
+		if bs[off + i] != 0
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// checksumOk verifies the header checksum: the byte sum over the header with
+// the checksum field itself counted as spaces.
+
+// checksumOk verifies the header checksum: the byte sum over the header with
+// the checksum field itself counted as spaces.
+fn checksumOk(header:[]byte) bool
+{
+	sum = 0
+	for i = 0; i < 512; i += 1
+	{
+		b = int(header[i])
+		if i >= 148 and i < 156
+		{
+			b = 32
+		}
+		sum = sum + b
+	}
+	ret sum == oct(header, 148, 8)
+}
+
+// parsePax reads the key=value records of a pax extended header ('x' or 'g'
+// entry) and returns the path and linkpath overrides it carries, if any.
+fn parsePax(data:[]byte, off:int64, size:int64) string, string, error
+{
+	if size > 1048576 { ret "", "", error("tar: PAX header exceeds maximum size") }
+	name = ""
+	link = ""
+	pos = off
+	limit = off + size
+	for pos < limit
+	{
+		sp = pos
+		recLen = 0
+		for sp < limit and data[sp] != 32
+		{
+			c = int(data[sp])
+			if c < 48 or c > 57 { ret "", "", error("tar: invalid PAX record") }
+			if recLen > (limit - pos - (c - 48)) / 10 { ret "", "", error("tar: invalid PAX record") }
+			recLen = recLen * 10 + (c - 48)
+			sp += 1
+		}
+		if sp == pos or sp >= limit or recLen > limit - pos or recLen < sp - pos + 3
+		{ ret "", "", error("tar: invalid PAX record") }
+		recEnd = pos + recLen
+		if data[recEnd - 1] != 10 { ret "", "", error("tar: invalid PAX record") }
+		eq = sp + 1
+		for eq < recEnd and int(data[eq]) != 61
+		{
+			eq = eq + 1
+		}
+		if eq >= recEnd - 1 or eq == sp + 1 { ret "", "", error("tar: invalid PAX record") }
+		for i = sp + 1; i < eq; i += 1
+		{
+			if data[i] == 0 { ret "", "", error("tar: invalid PAX record") }
+		}
+		key = str(data, sp + 1, eq - (sp + 1))
+		if key == "path" or key == "linkpath"
+		{
+			for i = eq + 1; i < recEnd - 1; i += 1
+			{ if data[i] == 0 { ret "", "", error("tar: invalid PAX record") } }
+		}
+		val = str(data, eq + 1, recEnd - eq - 2)
+		if key == "path" { name = val }
+		else if key == "linkpath" { link = val }
+		pos = recEnd
+	}
+	ret name, link, nil
+}
+
+// parseTar reads every entry in a tar archive. GNU long names ('L') and long
+// link names ('K'), and pax path/linkpath overrides, are folded into the
+// entry that follows them; pax header entries themselves are consumed and
+// skipped.
+
+// parseTar reads every entry in a tar archive. GNU long names ('L') and long
+// link names ('K'), and pax path/linkpath overrides, are folded into the
+// entry that follows them; pax header entries themselves are consumed and
+// skipped.
+fn ParseTar(data:[]byte) []Entry, error
+{
+	if len(data) > tarMaxArchiveBytes
+	{
+		ret new([]Entry), error("tar: archive exceeds maximum size")
+	}
+	entries = new([]Entry)
+	pos = 0
+	pendingName = ""
+	pendingLink = ""
+	for pos + 512 <= len(data)
+	{
+		if isZeroBlock(data, pos)
+		{
+			ret entries, nil
+		}
+		if !checksumOk(data[pos:pos + 512])
+		{
+			ret entries, error("tar: header checksum mismatch")
+		}
+		header = data[pos:pos + 512]
+		pos = pos + 512
+		tf = int(header[156])
+		size = oct(header, 124, 12)
+		if size < 0
+		{
+			ret entries, error("tar: invalid entry size")
+		}
+		// The size field claims the payload that follows this header; reject
+		// anything that does not fit in the buffer before reading it (also
+		// keeps the padded advance below from overflowing).
+		if size > len(data) - pos
+		{
+			ret entries, error("tar: truncated archive")
+		}
+		mode = oct(header, 100, 8)
+		if mode < 0 { ret entries, error("tar: invalid entry mode") }
+		name = headerName(header)
+		linkname = fieldString(header, 157, 100)
+		// 'L': GNU long name
+		if tf == 76
+		{
+			pendingName = fieldString(data, pos, size)
+		}
+		// 'K': GNU long link target
+		else if tf == 75
+		{
+			pendingLink = fieldString(data, pos, size)
+		}
+		// 'x' or 'g': pax extended header
+		else if tf == 120 or tf == 103
+		{
+			pn, pl, e = parsePax(data, pos, size)
+			if e != nil { ret entries, e }
+			if len(pn) > 0
+			{
+				pendingName = pn
+			}
+			if len(pl) > 0
+			{
+				pendingLink = pl
+			}
+		}
+		else
+		{
+			if len(entries) >= tarMaxEntries { ret entries, error("tar: too many entries") }
+			entry = new Entry
+			entry.name = name
+			entry.linkname = linkname
+			entry.mode = mode
+			entry.size = size
+			if len(pendingName) > 0
+			{
+				entry.name = pendingName
+			}
+			if len(pendingLink) > 0
+			{
+				entry.linkname = pendingLink
+			}
+			if len(entry.name) > tarMaxPathBytes or len(entry.linkname) > tarMaxPathBytes
+			{ ret entries, error("tar: entry path is too long") }
+			pendingName = ""
+			pendingLink = ""
+			// NUL or '0': regular file
+			if tf == 0 or tf == 48
+			{
+				entry.kind = 0
+				entry.data = data[pos:pos + size]
+			}
+			// '5': directory
+			else if tf == 53
+			{
+				entry.kind = 1
+			}
+			// '2': symbolic link
+			else if tf == 50
+			{
+				entry.kind = 2
+			}
+			// '1': hard link
+			else if tf == 49
+			{
+				entry.kind = 3
+			}
+			else
+			{
+				entry.kind = 4
+			}
+			append(entries, entry)
+		}
+		pos = pos + ((size + 511) & ~511)
+		if pos > len(data)
+		{
+			ret entries, error("tar: truncated archive")
+		}
+	}
+	if pos != len(data) { ret entries, error("tar: truncated archive") }
+	ret entries, nil
+}
+
+// safeLink checks a symlink target for anything that would escape the
+// destination: an absolute target, or one whose resolution climbs out with
+// '..'. Combined with safeName (which rejects the same in member names), no
+// entry path can be written outside dest, and since every link target is
+// constrained to stay inside dest, writes through a symlink remain inside
+// too. (The module does not follow links when checking, so a chain of
+// otherwise-relative links cannot escape either.)

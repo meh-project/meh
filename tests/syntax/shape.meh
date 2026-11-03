@@ -1,0 +1,163 @@
+// Tests for the syntax module: shape() canonicalises Meh source, is idempotent,
+// and reports (rather than crashes on) syntactically invalid input.
+@inc syntax
+@inc test
+
+fn shapes(src:string, t:test.Tester) string
+{
+	out, e = syntax.Shape(src)
+	if e != nil
+	{
+		t.fail("shape error: " + e.str())
+	}
+	ret out
+}
+
+fn expectRejected(src:string, label:string, t:test.Tester)
+{
+	out, e = syntax.Shape(src)
+	t.expect(e != nil and len(out) == 0, label)
+}
+
+fn testShape(t:test.Tester)
+{
+	// Send channels are expressions, as they already are in select cases.
+	for target = ["ch", "self.ch", "holders[0].ch", "(ch)", "source()", "source().ch"]
+	{
+		source = target + " <- 7\n"
+		parser = new syntax.SyntaxParser(syntax.Lex(source))
+		items = parser.parseFile()
+		t.expect(len(parser.errors) == 0 and len(items) == 1, "one send statement: " + target)
+		if len(items) == 1 { t.expect(items[0].kind == syntax.N.Send and len(items[0].parts) == 2, "send AST: " + target) }
+		t.expect(shapes(source, t) == source, "send round-trip: " + target)
+	}
+	t.expect(shapes("ch <- <-other\n", t) == "ch <- <-other\n", "send received value")
+	t.expect(shapes("<-holder.ch\n", t) == "<-holder.ch\n", "field receive")
+	t.expect(shapes("holder.ch = ch\n", t) == "holder.ch = ch\n", "field assignment")
+	t.expect(shapes("select { case holder.ch <- 7: println(7) }\n", t) == "select\n{\n\tcase holder.ch <- 7: println(7)\n}\n", "select field send")
+	// Allman braces and tab indentation, one statement per line.
+	t.expect(shapes("fn add(a:int64, b:int64) int64\n{\n\tret a + b\n}\n", t) == "fn add(a:int64, b:int64) int64\n{\n\tret a + b\n}\n", "function body canonical")
+	t.expect(shapes("fn add(a:int64) int64\n{\n\tret a\n}\n", t) == "fn add(a:int64) int64\n{\n\tret a\n}\n", "already canonical")
+
+	// Strict Allman: an inline single-statement if becomes a block.
+	t.expect(shapes("if ok { println(\"yes\") }\n", t) == "if ok\n{\n\tprintln(\"yes\")\n}\n", "single-statement if expanded")
+
+	// Binary operators get spaces; compound assignments too.
+	t.expect(shapes("x = a+b\n", t) == "x = a + b\n", "binary spacing")
+	t.expect(shapes("x = y\nx+= 1\n", t) == "x = y\nx += 1\n", "compound spacing")
+
+	// Bitwise operators, unary ~, and their compound forms round-trip.
+	t.expect(shapes("x = a & b ^ c | d\n", t) == "x = a & b ^ c | d\n", "bitwise spacing")
+	t.expect(shapes("x = a<<2\n", t) == "x = a << 2\n", "shift spacing")
+	t.expect(shapes("x = ~a\n", t) == "x = ~a\n", "unary tilde")
+	t.expect(shapes("x = y\nx&= 1\nx |= 1\nx^= 1\nx<<= 1\nx>>= 1\n", t) == "x = y\nx &= 1\nx |= 1\nx ^= 1\nx <<= 1\nx >>= 1\n", "bitwise compound spacing")
+
+	// Types: list/map/chan[in] annotations and in new().
+	t.expect(shapes("xs:[]int64 = new([]int64)\n", t) == "xs:[]int64 = new([]int64)\n", "list type and new")
+	t.expect(shapes("m = new(map[string]int64)\n", t) == "m = new(map[string]int64)\n", "map new form")
+
+	// Map literal, comment lines and blank lines survive.
+	src = "m = map[string]int64 { \"a\": 1 }\n\n// done\n"
+	out = shapes(src, t)
+	t.expect(out == "m = map[string]int64 { \"a\": 1 }\n\n// done\n", "map literal and comments")
+
+	// Trailing comments stay on their line.
+	t.expect(shapes("x = 1 // one\n", t) == "x = 1 // one\n", "trailing comment")
+
+	// Match statements keep the case keyword; expressions drop it.
+	t.expect(shapes("match x\n{\n\tcase 1: println(\"one\")\n}\n", t) == "match x\n{\n\tcase 1: println(\"one\")\n}\n", "match statement case")
+	t.expect(shapes("y = match x\n{\n\t1: \"one\"\n}\n", t) == "y = match x\n{\n\t1: \"one\"\n}\n", "match expression case")
+	variantStatement = "match value\n{\n\tTriple(first, _, last): println(last)\n\tEmpty(): println(0)\n}\n"
+	t.expect(shapes(variantStatement, t) == variantStatement, "variant statement preserves all bindings")
+	variantExpression = "result = match value\n{\n\tTriple(first, _, last): last\n\tEmpty(): 0\n}\n"
+	t.expect(shapes(variantExpression, t) == variantExpression, "variant expression preserves all bindings")
+	resultStatement = "match pair()\n{\n\tOK(value, _): println(value)\n\tErr(_, problem): eprintln(problem)\n}\n"
+	t.expect(shapes(resultStatement, t) == resultStatement, "result patterns preserve both slots")
+	dumped, dumpError = syntax.DumpAst(variantExpression)
+	t.expect(dumpError == nil and dumped != "", "empty pattern dump does not require a binding")
+	// The statement wildcard accepts ? and canonicalises to default.
+	t.expect(shapes("match x\n{\n\tcase 1: println(\"one\")\n\t?: println(\"other\")\n}\n", t) == "match x\n{\n\tcase 1: println(\"one\")\n\tdefault: println(\"other\")\n}\n", "match statement ? wildcard")
+
+	// Comments between an if and its else survive the round-trip; comments
+	// after an if without an else belong to the enclosing block.
+	t.expect(shapes("if a\n{\n\tf()\n}\n// note\nelse\n{\n\tg()\n}\n", t) == "if a\n{\n\tf()\n}\n// note\nelse\n{\n\tg()\n}\n", "if/else comment")
+	t.expect(shapes("if a\n{\n\tf()\n}\n// note\nif b\n{\n\tg()\n}\n", t) == "if a\n{\n\tf()\n}\n// note\nif b\n{\n\tg()\n}\n", "comment after plain if")
+
+	// Generic functions carry their type parameters.
+	t.expect(shapes("fn Id[T](v:T) T\n{\n\tret v\n}\n", t) == "fn Id[T](v:T) T\n{\n\tret v\n}\n", "generic function")
+	t.expect(shapes("fn Width[T:integer](v:T) int64\n{\n\tret T.width\n}\n", t) == "fn Width[T:integer](v:T) int64\n{\n\tret T.width\n}\n", "constrained generic function")
+
+	// extern declarations have no body.
+	t.expect(shapes("extern fn puts(s:string) int32\n", t) == "extern fn puts(s:string) int32\n", "extern function")
+
+
+	// The removed function-level pool directive reports a focused error.
+	expectRejected("@pool\nfn f()\n{\n}\n", "removed pool directive", t)
+
+	// Invalid input is an error, not a crash.
+	expectRejected("fn f( {\n", "unbalanced input rejected", t)
+	expectRejected("x = 1 +\n", "dangling operator rejected", t)
+	// EOF inside declarations, blocks and expressions must report an error
+	// without returning a truncated formatted file or partial AST dump.
+	incomplete = ["enum E {", "fn f(", "fn f() {", "struct S { field:", "interface I { fn F(", "extend class X {", "variant V { X(value:", "capability C {", "@build {", "fn f() { match x {", "fn f() { if true {", "fn f() { for {", "fn f() { x = [", "fn f() { g(", "fn f() { x = match y {", "fn f() { select {", "fn f() { defer", "@inc", "@dot", "@testinc"]
+	for source = incomplete
+	{
+		expectRejected(source, "incomplete source cannot produce formatted output: " + source, t)
+		dump, err = syntax.DumpAst(source)
+		t.expect(err != nil and len(dump) == 0, "incomplete source cannot produce an AST dump: " + source)
+	}
+	for value = ["0", "3", "6", "9223372036854775808"]
+	{
+		source = "@align(" + value + ")\nfn f() {}"
+		expectRejected(source, "invalid alignment cannot disappear", t)
+		p = new syntax.SyntaxParser(syntax.Lex(source))
+		p.parseFile()
+		t.expect(len(p.diagnostics) == 1, "alignment diagnostic count")
+		if len(p.diagnostics) == 1
+		{
+			d = p.diagnostics[0]
+			t.expect(d.message == "@align requires a positive power of two" and d.line == 1 and d.column == 8, "alignment diagnostic location")
+		}
+	}
+	for directive = ["@manual", "@auto", "@unsafe", "@naked", "@noreturn", "@unchecked", "@section(\"text\")", "@align(16)"]
+	{
+		expectRejected(directive + "\n", "orphan declaration directive rejected", t)
+		expectRejected("fn f() {}\n" + directive + "\n// end\n", "trailing directive cannot disappear", t)
+		p = new syntax.SyntaxParser(syntax.Lex(directive + "\nfn f() {}"))
+		items = p.parseFile()
+		t.expect(len(p.errors) == 0 and len(items) == 1, "function consumes declaration directive")
+		out, err = syntax.Shape(directive + "\nfn f() {}")
+		t.expect(err == nil and len(out) > 0, "function directive formats")
+	}
+	for mode = ["manual", "auto"]
+	{
+		out, err = syntax.Shape("@" + mode + "\n@mod example\n")
+		t.expect(err == nil and len(out) > 0, "module consumes ownership directive")
+		p = new syntax.SyntaxParser(syntax.Lex(out))
+		items = p.parseFile()
+		expected = int64(1); if mode == "auto" { expected = 2 }
+		t.expect(len(p.errors) == 0 and len(items) == 1 and items[0].value == expected, "module directive survives formatting")
+	}
+	boundaries = ["}", "}\nfn f() {}", "fn f() {}\n}", "fn f() {}\n// comment\n}\nfn g() {}", "// comment\n}\nfn g() {}", "fn f() { if true {} }\n} // unmatched"]
+	lines = [int64(1), 1, 2, 3, 2, 2]
+	for i = 0; i < len(boundaries); i += 1
+	{
+		source = boundaries[i]
+		expectRejected(source, "unmatched root brace cannot truncate formatted output", t)
+		p = new syntax.SyntaxParser(syntax.Lex(source))
+		p.parseFile()
+		t.expect(len(p.diagnostics) == 1, "root brace diagnostic count")
+		if len(p.diagnostics) == 1
+		{
+			d = p.diagnostics[0]
+			t.expect(d.message == "unexpected '}' at top level" and d.line == lines[i] and d.column == 1, "root brace diagnostic location")
+		}
+		dump, err = syntax.DumpAst(source)
+		t.expect(err != nil and len(dump) == 0, "unmatched root brace cannot truncate AST output")
+	}
+
+	// Idempotence on a multi-construct sample.
+	sample = "fn main()\n{\n\tfor i=0:n { total += i }\n}\n"
+	once = shapes(sample, t)
+	t.expect(shapes(once, t) == once, "idempotent")
+}

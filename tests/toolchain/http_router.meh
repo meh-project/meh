@@ -1,0 +1,251 @@
+@inc http
+@inc test
+
+class RouterTestWriter
+{
+	status:int64
+	body:string
+	headers:map[string]string
+	failHeader:bool
+	failBody:bool
+	bodyWrites:int64
+	countMode:int64
+	fn init()
+	{
+		self.status = 0
+		self.body = ""
+		self.headers = new(map[string]string)
+	}
+	fn Header(name:string, value:string)
+	{
+		self.headers[name] = value
+	}
+	fn WriteHeader(status:int64) error
+	{
+		self.status = status
+		if self.failHeader { ret error("router header failure") }
+		ret nil
+	}
+	fn Write(buf:[]byte) int64, error
+	{
+		self.body = self.body + str(buf, 0, len(buf))
+		ret len(buf), nil
+	}
+	fn WriteString(value:string) int64, error
+	{
+		self.bodyWrites += 1
+		if self.failBody { ret 0, error("router body failure") }
+		if self.countMode == 1 { ret 0, nil }
+		if self.countMode == 2 { ret len(value) - 1, nil }
+		if self.countMode == 3 { ret len(value) + 1, nil }
+		if self.countMode == 4 { ret -1, nil }
+		self.body = self.body + value
+		ret len(value), nil
+	}
+}
+
+fn testHTTPRouterAllowAndErrors(t:test.Tester)
+{
+	for order = 0; order < 2; order += 1
+	{
+		router = new http.Router
+		methods = ["TARGET", "GET", "POST", "OST"]
+		if order == 1 { methods = ["OST", "POST", "GET", "TARGET"] }
+		for method = methods
+		{
+			e = router.Handle(method, "/value", fn (writer:http.ResponseWriter, request:http.Request) error { ret nil })
+			t.expect(e == nil, "register distinct method " + method)
+		}
+		e = router.Handle("get", "/{name}", fn (writer:http.ResponseWriter, request:http.Request) error { ret nil })
+		t.expect(e == nil, "same method may register another matching pattern")
+		request = new http.Request; request.url = "/value"; request.method = "HEAD"
+		writer = new RouterTestWriter
+		e = router.ServeHTTP(writer, request)
+		expected = "TARGET, GET, POST, OST"
+		if order == 1 { expected = "OST, POST, GET, TARGET" }
+		t.expect(e == nil and writer.status == 405, "unmatched explicit method returns 405")
+		t.equalStr(writer.headers["Allow"], expected, "Allow contains each complete method once in registration order")
+	}
+	router = new http.Router
+	e = router.Handle("GET", "/value", fn (writer:http.ResponseWriter, request:http.Request) error { ret nil })
+	t.expect(e == nil, "register route for error controls")
+	for path = ["/missing", "/value"]
+	{
+		for failure = 0; failure < 8; failure += 1
+		{
+			request = new http.Request; request.url = path; request.method = "HEAD"
+			writer = new RouterTestWriter
+			writer.failHeader = failure == 0 or failure == 2
+			writer.failBody = failure == 1 or failure == 2
+			if failure >= 4 { writer.countMode = failure - 3 }
+			e = router.ServeHTTP(writer, request)
+			status = 404; if path == "/value" { status = 405 }
+			t.expect(writer.status == status, "default response selects its status")
+			if writer.failHeader
+			{
+				t.expect(e != nil and e.str() == "router header failure" and writer.bodyWrites == 0, "return header error before writing the body")
+			}
+			else if writer.failBody
+			{
+				t.expect(e != nil and e.str() == "router body failure" and writer.bodyWrites == 1, "return body writer error")
+			}
+			else if writer.countMode != 0
+			{
+				t.expect(e != nil and writer.bodyWrites == 1, "reject short, stalled and invalid body write counts without retrying")
+			}
+			else
+			{
+				body = "not found"; if path == "/value" { body = "method not allowed" }
+				t.expect(e == nil and writer.bodyWrites == 1 and writer.body == body, "successful default response preserves its body")
+			}
+		}
+	}
+}
+
+fn testHTTPURLRawControls(t:test.Tester)
+{
+	for octet = [0, 1, 9, 10, 13, 31, 32, 127]
+	{
+		data = bytes(1); data[0] = byte(octet); raw = str(data)
+		for text = ["http://example" + raw + ".invalid/", "http://example.invalid/a" + raw + "b", "http://example.invalid/?q=" + raw, "http://example.invalid/#" + raw, "/a" + raw + "b", "/?q=" + raw]
+		{
+			value, e = http.ParseURL(text)
+			t.expect(e != nil and value == nil, "reject raw URL control or space " + octet.str())
+		}
+	}
+	escapes = ["%00", "%09", "%0a", "%0D", "%20", "%7f", "%FF"]
+	octets = [0, 9, 10, 13, 32, 127, 255]
+	for row = 0; row < len(escapes); row += 1
+	{
+		value, e = http.ParseURL("http://example.invalid/" + escapes[row] + "?q=" + escapes[row])
+		t.expect(e == nil and value.path == "/" + escapes[row], "preserve percent-encoded path bytes")
+		decoded = value.Query.Get("q")
+		t.expect(len(decoded) == 1 and int(decoded[0]) == octets[row], "decode escaped query bytes without rejecting their values")
+	}
+	value, e = http.ParseURL("http://example.invalid/é!?q=雪#🙂")
+	t.expect(e == nil and value.path == "/é!" and value.Query.Get("q") == "雪" and value.fragment == "🙂", "preserve UTF-8 and other URL punctuation")
+}
+
+fn testHTTPURLAuthorityAndEscapes(t:test.Tester)
+{
+	for authority = ["", ":", ":80", "[]", "[", "[::1", "[::1]x", "[not-an-ip]", "[127.0.0.1]", "::1", "2001:db8::1", "host:80:90", "ho[st", "host]", "user@host", "user:pass@host", "[v1.future]", "[fe80::1%25en0]"]
+	{
+		value, e = http.ParseURL("http://" + authority + "/")
+		t.expect(e != nil and value == nil, "reject invalid or unsupported authority " + authority)
+	}
+	for port = ["", "+80", "-80", "0x50", "0X50", "8a", "80x", "80.0", "0", "65536", "999999999999999999999999999999", "%38%30"]
+	{
+		for host = ["example.invalid", "[::1]"]
+		{
+			value, e = http.ParseURL("http://" + host + ":" + port + "/")
+			t.expect(e != nil and value == nil, "reject unsupported explicit port " + port)
+		}
+	}
+	ports = ["1", "80", "0080", "080", "0000010", "65535", "00065535"]
+	numbers = [1, 80, 80, 80, 10, 65535, 65535]
+	for row = 0; row < len(ports); row += 1
+	{
+		for host = ["example.invalid", "[2001:db8::1]"]
+		{
+			value, e = http.ParseURL("https://" + host + ":" + ports[row] + "/")
+			expectedHost = host; if host[0] == 91 { expectedHost = "2001:db8::1" }
+			t.expect(e == nil and value.host == expectedHost and value.port == numbers[row], "decimal explicit port " + ports[row])
+		}
+	}
+	for escape = ["%", "%0", "%gg", "%2Z", "%Z0", "a%", "%00%"]
+	{
+		for text = ["/" + escape, "http://example.invalid/" + escape, "http://example.invalid/#" + escape, "http://example.invalid/?q=" + escape, "http://a" + escape + ".invalid/"]
+		{
+			value, e = http.ParseURL(text)
+			t.expect(e != nil and value == nil, "reject malformed URL percent escape " + escape)
+		}
+	}
+	for escape = ["%25", "%2f", "%2F", "%00", "%FF", "%7f", "%252F"]
+	{
+		value, e = http.ParseURL("http://example.invalid/" + escape + "#" + escape)
+		t.expect(e == nil and value.path == "/" + escape and value.fragment == escape, "validate escapes without decoding path or fragment")
+	}
+	value, e = http.ParseURL("https://[::FFFF:192.0.2.1]/é?q=雪#🙂")
+	t.expect(e == nil and value.host == "::FFFF:192.0.2.1" and value.port == 443 and value.path == "/é" and value.Query.Get("q") == "雪" and value.fragment == "🙂", "preserve bracketed IPv6 spelling and UTF-8 components")
+	value, e = http.ParseURL("http://é.invalid/%2F?q=%25zz#%00")
+	t.expect(e == nil and value.host == "é.invalid" and value.path == "/%2F" and value.Query.Get("q") == "%zz" and value.fragment == "%00", "preserve UTF-8 registered names and decode queries only once")
+}
+
+fn testHTTPURLSchemeCase(t:test.Tester)
+{
+	prefixes = ["http", "HTTP", "HtTp", "https", "HTTPS", "hTtPs"]
+	for row = 0; row < len(prefixes); row += 1
+	{
+		value, e = http.ParseURL(prefixes[row] + "://ExAmPlE.invalid/Case%2FKeep?Key=VaL#Frag")
+		scheme = "http"; port = 80
+		if row >= 3 { scheme = "https"; port = 443 }
+		t.expect(e == nil and value.scheme == scheme and value.port == port and value.host == "ExAmPlE.invalid" and value.path == "/Case%2FKeep" and value.query == "Key=VaL" and value.fragment == "Frag", "scheme ASCII case preserves every other component")
+	}
+	for unsupported = ["httpx://example.invalid/", "ftp://example.invalid/", "http:/example.invalid/", "https:/example.invalid/", "hＴtp://example.invalid/"]
+	{
+		value, e = http.ParseURL(unsupported)
+		t.expect(e != nil and value == nil, "do not accept a new protocol or malformed scheme prefix")
+	}
+	value, e = http.ParseURL("/HTTP://Case?Key=VaL")
+	t.expect(e == nil and value.scheme == "" and value.path == "/HTTP://Case" and value.query == "Key=VaL", "origin-form path bytes are not interpreted as a scheme")
+}
+
+fn testHTTPURLAndRouter(t:test.Tester)
+{
+	router = new http.Router
+	e5 = router.Handle("GET", "/api/getuser/{user}", fn (writer:http.ResponseWriter, request:http.Request) error
+	{
+		trace, traceOK = request.scope["trace":string]
+		if !traceOK or trace != "router" { ret error("request scope was not propagated") }
+		request.scope["handled"] = true
+		writer.Header("X-Route", "user")
+		writer.WriteHeader(200)
+		match writer.WriteString(request.params.Get("user") + "?" + request.query.Get("q"))
+		{
+			Err(e): ret e
+			OK(n): ret nil
+		}
+	})
+	t.expect(e5 == nil, "register capture route")
+	e6 = router.Handle("GET", "/api/getuser/admin", fn (writer:http.ResponseWriter, request:http.Request) error
+	{
+		writer.WriteHeader(200)
+		match writer.WriteString("literal")
+		{
+			Err(e): ret e
+			OK(n): ret nil
+		}
+	})
+	t.expect(e6 == nil, "register literal route")
+	e7 = router.Handle("GET", "/api/getuser/admin", fn (writer:http.ResponseWriter, request:http.Request) error
+	{
+		ret nil
+	})
+	t.expect(e7 != nil, "reject duplicate route")
+
+	writer = new RouterTestWriter
+	req = new http.Request
+	req.method = "GET"
+	req.url = "/api/getuser/bob?q=one"
+	req.scope["trace"] = "router"
+	e8 = router.ServeHTTP(writer, req)
+	handled, handledOK = req.scope["handled":bool]
+	t.expect(e8 == nil and writer.status == 200 and writer.body == "bob?one" and handledOK and handled, "dispatch named route and scope")
+	t.expect(writer.headers["X-Route"] == "user", "handler response header")
+	t.expect(req.path == "/api/getuser/bob" and req.query.Get("q") == "one", "route path and query")
+
+	escaped = new RouterTestWriter
+	req.url = "/api/getuser/alice%20smith"
+	e8 = router.ServeHTTP(escaped, req)
+	t.expect(e8 == nil and escaped.body == "alice smith?", "decoded route capture")
+
+	wrong = new RouterTestWriter
+	req.method = "POST"
+	e9 = router.ServeHTTP(wrong, req)
+	t.expect(e9 == nil and wrong.status == 405 and wrong.headers["Allow"] == "GET", "method not allowed")
+
+	missing = new RouterTestWriter
+	req.url = "/missing"
+	e10 = router.ServeHTTP(missing, req)
+	t.expect(e10 == nil and missing.status == 404, "missing route")
+}

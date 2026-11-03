@@ -1,0 +1,166 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	fn libraryCRecordType(name:string) string
+	{
+		out = "{"
+		for index, field = self.structs[name].fields
+		{
+			if index > 0 { out += ", " }
+			if self.isPlainStruct(field.typ) { out += self.libraryCRecordType(field.typ.name) }
+			else { out += self.llvmType(field.typ) }
+		}
+		ret out + "}"
+	}
+
+	fn libraryCResultType(results:[]SType, records:[]StructInfo) string
+	{
+		out = "{"
+		for index, t = results
+		{
+			if index > 0 { out += ", " }
+			field = self.llvmType(t)
+			if records[index] != nil { field = self.libraryCRecordType(t.name) }
+			if len(results) == 1 { ret field }
+			out += field
+		}
+		ret out + "}"
+	}
+
+	// Inline C children become independently owned private heap records.
+	fn libraryRecordFromC(t:SType, value:string, prefix:string, conversions:[]string, retainFields:bool) string
+	{
+		info = self.structs[t.name]
+		ctype = self.libraryCRecordType(t.name)
+		privateType = self.structAggType(t.name)
+		append(conversions, "  " + prefix + ".raw = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + t.name + ", ptr null, i32 1) to i64))")
+		append(conversions, "  " + prefix + " = inttoptr i64 " + prefix + ".raw to ptr")
+		aggregate = "undef"
+		for index, field = info.fields
+		{
+			suffix = index.str()
+			part = prefix + ".c" + suffix
+			append(conversions, "  " + part + " = extractvalue " + ctype + " " + value + ", " + suffix)
+			if self.isPlainStruct(field.typ) { part = self.libraryRecordFromC(field.typ, part, prefix + ".child" + suffix, conversions, retainFields) }
+			else if retainFields and field.typ.kind == TK.Interface
+			{
+				data = prefix + ".data" + suffix
+				append(conversions, "  " + data + " = extractvalue %meh.iface " + part + ", 0")
+				raw = data + ".raw"
+				append(conversions, "  " + raw + " = ptrtoint ptr " + data + " to i64")
+				append(conversions, "  call void @mehfn.retain(i64 " + raw + ")")
+			}
+			else if retainFields and len(LibraryRecordRetainFunction(field.typ)) > 0
+			{
+				append(conversions, "  " + part + ".raw = ptrtoint ptr " + part + " to i64")
+				retain = LibraryRecordRetainFunction(field.typ)
+				append(conversions, "  call void @mehfn." + retain + "(i64 " + part + ".raw)")
+			}
+			next = prefix + ".p" + suffix
+			append(conversions, "  " + next + " = insertvalue " + privateType + " " + aggregate + ", " + self.llvmType(field.typ) + " " + part + ", " + suffix)
+			aggregate = next
+		}
+		append(conversions, "  store " + privateType + " " + aggregate + ", ptr " + prefix + ", align 8")
+		ret prefix
+	}
+
+	// Internal empty child slots represent zero values, never C pointers.
+	fn libraryRecordToC(t:SType, pointer:string, prefix:string, retainFields:bool) string
+	{
+		ctype = self.libraryCRecordType(t.name)
+		privateType = self.structAggType(t.name)
+		present = self.newLabel("library.record.present")
+		zero = self.newLabel("library.record.zero")
+		done = self.newLabel("library.record.done")
+		self.emit("  " + prefix + ".nonnull = icmp ne ptr " + pointer + ", null")
+		self.emit("  br i1 " + prefix + ".nonnull, label %" + present + ", label %" + zero)
+		self.emitBlock(present)
+		self.emit("  " + prefix + ".private = load " + privateType + ", ptr " + pointer + ", align 8")
+		aggregate = "undef"
+		for index, field = self.structs[t.name].fields
+		{
+			suffix = index.str()
+			part = prefix + ".field" + suffix
+			fieldType = self.llvmType(field.typ)
+			self.emit("  " + part + " = extractvalue " + privateType + " " + prefix + ".private, " + suffix)
+			if self.isPlainStruct(field.typ)
+			{
+				fieldType = self.libraryCRecordType(field.typ.name)
+				part = self.libraryRecordToC(field.typ, part, prefix + ".child" + suffix, retainFields)
+			}
+			else if retainFields and field.typ.kind == TK.Interface { self.emitInterfaceRetain(part) }
+			else if retainFields and len(LibraryRecordRetainFunction(field.typ)) > 0 { self.emitManagedRetain(part, field.typ) }
+			next = prefix + ".c" + suffix
+			self.emit("  " + next + " = insertvalue " + ctype + " " + aggregate + ", " + fieldType + " " + part + ", " + suffix)
+			aggregate = next
+		}
+		copyEnd = self.currentBlock
+		self.emit("  br label %" + done)
+		self.emitBlock(zero)
+		self.emit("  br label %" + done)
+		self.emitBlock(done)
+		self.emit("  " + prefix + " = phi " + ctype + " [ " + aggregate + ", %" + copyEnd + " ], [ zeroinitializer, %" + zero + " ]")
+		ret prefix
+	}
+
+	// Replace private record pointers with C value aggregates before borrowed
+	// input temporaries expire. SSA preserves other results across deallocation.
+	fn libraryRecordResults(sig:FnSig, results:[]SType, records:[]StructInfo, internalType:string, valueType:string) string
+	{
+		value = "undef"
+		for index, t = results
+		{
+			suffix = index.str()
+			field = "%value"
+			fieldType = self.llvmType(t)
+			if len(results) > 1
+			{
+				field = "%field" + suffix
+				self.emit("  " + field + " = extractvalue " + internalType + " %value, " + suffix)
+			}
+			if records[index] != nil
+			{
+				fieldType = self.libraryCRecordType(t.name)
+				self.libraryRecordToC(t, field, "%record" + suffix, len(IrBorrowResultSourceAt(sig, index)) == 0)
+				if len(IrBorrowResultSourceAt(sig, index)) == 0 { self.emit("  call void @" + t.name + "_dealloc(ptr " + field + ")") }
+				field = "%record" + suffix
+			}
+			if len(results) == 1 { ret field }
+			self.emit("  %cvalue" + suffix + " = insertvalue " + valueType + " " + value + ", " + fieldType + " " + field + ", " + suffix)
+			value = "%cvalue" + suffix
+		}
+		ret value
+	}
+
+	// C passes small records as integer words or a homogeneous floating array,
+	// and large records through a pointer to caller-owned by-value storage.
+	fn libraryRecordParameter(t:SType, index:int64, sig:FnSig, conversions:[]string, cleanup:[]string) string
+	{
+		layout = LibraryRecordLayout(self.structs[t.name], self.structs)
+		parameterType = "i64"
+		if layout.indirect { parameterType = "ptr" }
+		else if layout.homogeneousFloat { parameterType = "[" + len(layout.floatOffsets).str() + " x double]" }
+		else if layout.size > 8 { parameterType = "[2 x i64]" }
+		suffix = index.str()
+		buffer = "%carg" + suffix
+		if !layout.indirect
+		{
+			buffer = "%argbuf" + suffix
+			bytes = ((layout.size + 7) / 8 * 8).str()
+			append(conversions, "  " + buffer + " = alloca [" + bytes + " x i8], align 8")
+			append(conversions, "  store " + parameterType + " %carg" + suffix + ", ptr " + buffer + ", align 8")
+		}
+		aggregate = self.libraryCRecordType(t.name)
+		append(conversions, "  %recordarg" + suffix + " = load " + aggregate + ", ptr " + buffer + ", align 1")
+		name, _ = splitNameType(sig.paramNames[index])
+		borrowed = t.ownership == "borrow:" or sig.ownership == "manual" and t.ownership != "take:" or irBorrowsParameter(sig, name)
+		self.libraryRecordFromC(t, "%recordarg" + suffix, "%arg" + suffix, conversions, borrowed)
+		if borrowed
+		{
+			append(cleanup, "  call void @" + t.name + "_dealloc(ptr %arg" + suffix + ")")
+		}
+		ret parameterType + " %carg" + suffix
+	}
+}

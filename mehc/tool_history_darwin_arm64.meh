@@ -1,0 +1,220 @@
+@mod mehc
+@dot os
+@inc strings
+
+extern fn kqueue() int32
+extern fn kevent64(queue:int32, changes:uint64, changeCount:int32, events:uint64, eventCount:int32, flags:uint32, timeout:uint64) int32
+
+// Retain kernel change history as well as current path contents. In particular,
+// restoring a symlink or file after a tool used its replacement cannot erase
+// the earlier invalidation. Directory watches exclude unrelated child writes.
+class NativeToolHistory
+{
+	queue:File
+	nodes:[]File
+	snapshots:[]FileInfo
+	identities:map[string]bool
+	paths:map[string]bool
+	active:map[string]bool
+	processes:map[int64]bool
+	complete:bool
+	operations:int64
+	fn init()
+	{
+		self.nodes = new([]File); self.snapshots = new([]FileInfo); self.identities = new(map[string]bool)
+		self.paths = new(map[string]bool); self.active = new(map[string]bool); self.complete = true
+		self.processes = new(map[int64]bool)
+	}
+	fn fail()
+	{
+		self.complete = false
+		if self.queue != nil { _ = self.queue.close(); self.queue = nil }
+		for node = self.nodes { _ = node.close() }
+		self.nodes = new([]File)
+		self.snapshots = new([]FileInfo)
+	}
+	fn valid() bool
+	{
+		if !self.complete or self.queue == nil { ret false }
+		unsafe
+		{
+			event = bytes(48); timeout = bytes(16)
+			for i = 0; i <= len(self.nodes) + len(self.processes); i += 1
+			{
+				count = kevent64(int32(self.queue.fd), 0, 0, nativeToolData(event), 1, 0, nativeToolData(timeout))
+				if count == 0 { ret true }
+				if count < 0 or !self.acceptEvent(event)
+				{
+					traceBuildToolRejection("native tool history", "event filter=" + rawLoad16(nativeToolData(event), 8).str() + " changes=" + rawLoad32(nativeToolData(event), 12).str())
+					self.fail(); ret false
+				}
+			}
+		}
+		self.fail(); ret false
+	}
+	fn acceptEvent(event:[]byte) bool
+	{
+		unsafe
+		{
+			filter = rawLoad16(nativeToolData(event), 8); flags = rawLoad16(nativeToolData(event), 10)
+			changes = rawLoad32(nativeToolData(event), 12); identity = rawLoad64(nativeToolData(event), 0)
+			if (flags & 0x4000) != 0 { ret false }
+			if filter == 65532 { ret changes == 8 and self.attributesUnchanged(identity) }
+			// The initial image is attested while suspended, before this watch is
+			// installed. Any later exec or child can consume an unknown tool.
+			// A normal exit is retained until delivery, even after waitpid.
+			if filter != 65531 or !self.processes[identity] or changes != 0x80000000 { ret false }
+			self.processes[identity] = false
+			ret true
+		}
+	}
+	fn observeProcess(pid:int64) bool
+	{
+		if !self.valid() { ret false }
+		if pid <= 0 or self.processes[pid] or len(self.processes) >= 4096 { self.fail(); ret false }
+		unsafe
+		{
+			change = bytes(48); timeout = bytes(16)
+			rawStore64(nativeToolData(change), 0, pid)
+			rawStore16(nativeToolData(change), 8, 65531); rawStore16(nativeToolData(change), 10, 0x21)
+			// NOTE_EXIT | NOTE_FORK | NOTE_EXEC. Do not use unsupported NOTE_TRACK.
+			rawStore32(nativeToolData(change), 12, 0xe0000000)
+			if kevent64(int32(self.queue.fd), nativeToolData(change), 1, 0, 0, 0, nativeToolData(timeout)) != 0 { self.fail(); ret false }
+		}
+		self.processes[pid] = true
+		ret true
+	}
+	fn attributesUnchanged(fd:int64) bool
+	{
+		for i, node = self.nodes
+		{
+			if node.fd != fd { continue }
+			info, e = node.StatInfo(); previous = self.snapshots[i]
+			// Ordinary reads can change access time and generate NOTE_ATTRIB.
+			// Reversible permission/ownership changes still change ctime.
+			ret e == nil and info.Device == previous.Device and info.Inode == previous.Inode and
+				info.Mode == previous.Mode and info.Size == previous.Size and info.Modified == previous.Modified and
+				info.Changed == previous.Changed and info.Created == previous.Created and info.UID == previous.UID and
+				info.GID == previous.GID and info.Links == previous.Links
+		}
+		ret false
+	}
+	fn watchNode(path:string) FileInfo
+	{
+		if !self.complete { ret nil }
+		if len(self.nodes) >= 4096 or self.operations >= 16384 { self.fail(); ret nil }
+		self.operations += 1
+		file = nativeToolWatchOpen(path)
+		if file == nil { self.fail(); ret nil }
+		retained = false
+		defer { if !retained { _ = file.close() } }
+		info, e = file.StatInfo()
+		if e != nil { self.fail(); ret nil }
+		identity = info.Device.str() + ":" + info.Inode.str()
+		if !self.identities[identity]
+		{
+			unsafe
+			{
+				change = bytes(48); timeout = bytes(16); mask:int64 = 0x7f
+				if info.IsDir() { mask = 0x61 }
+				rawStore64(nativeToolData(change), 0, file.fd)
+				rawStore16(nativeToolData(change), 8, 65532); rawStore16(nativeToolData(change), 10, 0x21)
+				rawStore32(nativeToolData(change), 12, uint(mask))
+				if kevent64(int32(self.queue.fd), nativeToolData(change), 1, 0, 0, 0, nativeToolData(timeout)) != 0 { self.fail(); ret nil }
+			}
+			append(self.nodes, file); append(self.snapshots, info); retained = true; self.identities[identity] = true
+		}
+		current, e = Lstat(path)
+		if e != nil or current.Device != info.Device or current.Inode != info.Inode or current.Mode != info.Mode { self.fail(); ret nil }
+		ret info
+	}
+	fn watchPath(path:string, depth:int64) bool
+	{
+		if !self.complete { ret false }
+		if depth > 40 or len(path) > 4096 or self.active[path] { self.fail(); ret false }
+		if self.paths[path] { ret self.valid() }
+		self.active[path] = true
+		defer { self.active[path] = false }
+		absolute = path
+		if !IsAbs(absolute)
+		{
+			cwd, e = Cwd(); if e != nil { self.fail(); ret false }
+			absolute = PathJoin(cwd, path)
+		}
+		prefix = "/"
+		if self.watchNode(prefix) == nil { ret false }
+		for component = strings.Split(absolute, "/")
+		{
+			if len(component) == 0 { continue }
+			if prefix != "/" { prefix += "/" }; prefix += component
+			info = self.watchNode(prefix); if info == nil { ret false }
+			if info.IsSymlink()
+			{
+				target, e = Readlink(prefix); if e != nil { self.fail(); ret false }
+				if !IsAbs(target) { target = PathJoin(Dir(prefix), target) }
+				if !self.watchPath(target, depth + 1) { ret false }
+			}
+		}
+		self.paths[path] = true
+		ret self.valid()
+	}
+	fn watchMissing(path:string) bool
+	{
+		parent = Dir(path)
+		for
+		{
+			info, e = StatInfo(parent)
+			if e == nil and info.IsDir() { break }
+			if e != nil and e.str() != "errno 2" and e.str() != "errno 20" { self.fail(); ret false }
+			next = Dir(parent); if next == parent { self.fail(); ret false }; parent = next
+		}
+		if !self.watchPath(parent, 0) { ret false }
+		binding, e = Realpath(parent); if e != nil { self.fail(); ret false }
+		file = nativeToolWatchOpen(binding); if file == nil { self.fail(); ret false }
+		retained = false; defer { if !retained { _ = file.close() } }
+		info, e = file.StatInfo(); if e != nil or !info.IsDir() { self.fail(); ret false }
+		identity = "entries:" + info.Device.str() + ":" + info.Inode.str()
+		if !self.identities[identity]
+		{
+			if len(self.nodes) >= 4096 { self.fail(); ret false }
+			unsafe
+			{
+				change = bytes(48); timeout = bytes(16)
+				rawStore64(nativeToolData(change), 0, file.fd)
+				rawStore16(nativeToolData(change), 8, 65532); rawStore16(nativeToolData(change), 10, 0x21)
+				rawStore32(nativeToolData(change), 12, 0x63)
+				if kevent64(int32(self.queue.fd), nativeToolData(change), 1, 0, 0, 0, nativeToolData(timeout)) != 0 { self.fail(); ret false }
+			}
+			append(self.nodes, file); append(self.snapshots, info); retained = true; self.identities[identity] = true
+		}
+		_, e = Lstat(path)
+		if e == nil or (e.str() != "errno 2" and e.str() != "errno 20") { self.fail(); ret false }
+		ret self.valid()
+	}
+}
+
+fn nativeToolWatchOpen(path:string) File
+{
+	unsafe
+	{
+		name, e = nativeToolString(path); if e != nil { ret nil }
+		// O_CLOEXEC | O_SYMLINK | O_EVTONLY | O_NONBLOCK.
+		fd = open(nativeToolData(name), 0x1208004)
+		if fd < 0 { ret nil }
+		ret new File(int64(fd), path)
+	}
+}
+
+fn nativeToolHistory(path:string) NativeToolHistory
+{
+	history = new NativeToolHistory
+	unsafe
+	{
+		fd = kqueue()
+		if fd < 0 { history.fail(); ret history }
+		history.queue = new File(int64(fd), "native tool change history")
+		if SetCloseOnExec(int64(fd), true) != nil { history.fail(); ret history }
+	}
+	_ = history.watchPath(path, 0)
+	ret history
+}

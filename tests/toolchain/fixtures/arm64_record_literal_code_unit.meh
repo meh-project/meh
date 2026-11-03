@@ -1,0 +1,108 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+class LiteralInfo { fields:[]ConstructionField; isUnion:bool }
+mut literalLayouts:map[string]LiteralInfo
+fn literalInfo(t:SType, s:Arm64State) LiteralInfo { ret literalLayouts[t.name] }
+fn literalOffset(info:LiteralInfo, index:int64, s:Arm64State) int64 { ret info.fields[index].offset }
+fn literalField(t:SType, name:string, s:Arm64State) int64
+{
+	for index, field = literalInfo(t, s).fields { if field.name == name { ret index } }; ret -1
+}
+fn literalCanAssign(t:SType, n:Node, s:Arm64State) bool { ret !n.reject }
+fn literalWeak(info:LiteralInfo, index:int64) bool { ret info.fields[index].name == "weak" }
+fn literalWeakStore(n:Node, t:SType, s:Arm64State, offset:int64, depth:int64) Arm64Code { ret arm64CallCode("_literal_weak") }
+fn literalInline(t:SType, infos:map[string]SType) bool { ret t.name == "Inline" }
+fn literalNested(t:SType, infos:map[string]SType) bool { ret t.name == "Nested" }
+fn literalInlineOffset(t:SType, index:int64, infos:map[string]SType) int64 { ret t.fields[index].localShape }
+fn literalInlineSize(t:SType, infos:map[string]SType) int64 { ret t.localShape }
+fn literalArm(n:Node, s:Arm64State) bool { ret n.text2 == "arm" }
+fn literalOwnRecord(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	if t.kind == TK.Struct and n.text != "owned" { ret arm64CallCode("_construct_copy") }; ret new Arm64Code
+}
+fn literalInterfaceValue(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	ret arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, arm64.GPR(0, 64), nil, n.value, 0), arm64StackImmediate(arm64.MOVZ, arm64.GPR(1, 64), nil, 44, 0)])
+}
+fn literalList(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code { ret arm64IntegerCode(n.value, s) }
+fn literalInlineStore(n:Node, t:SType, s:Arm64State, slot:int64) Arm64Code { ret arm64CallCode("_literal_inline") }
+fn literalWrite(width:int64, offset:int64, words:int64, s:Arm64State) Arm64Code
+{
+	if !s.tsanUserFunction { ret new Arm64Code }
+	requireCode(words == 1, "inline stores instrument one word")
+	ret arm64CallCode("_literal_write" + width.str())
+}
+fn literalState() Arm64State
+{
+	s = new Arm64State; s.conformanceClasses = new(map[string]bool); s.scratchBase = 9; s.scratchStride = 8; s.currentSignature = new TestSignature; ret s
+}
+fn literalFieldValue(field:ConstructionField, value:int64) Node
+{
+	name = new Node; name.text = field.name
+	n = new Node; n.parts = [name, collectionValueNode(value, field.typ)]
+	n.parts[1].expectedDepth = 0
+	if field.typ.kind == TK.Float
+	{
+		move = new arm64.Instruction; move.opcode = arm64.FMOVImm; move.rd = arm64.SIMD(0, 64); move.immediate = 112; n.parts[1].code = arm64CodeInstructions([move])
+	}
+	if field.typ.kind == TK.List { n.parts[1].kind = N.List }
+	ret n
+}
+fn recordLiteralFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; literalLayouts = new(map[string]LiteralInfo)
+	for symbol = ["weak", "inline", "write1", "write2", "write4", "write8"] { reference += normaliseFunction(program, items, "_literal_" + symbol, new Arm64Code, "") }
+	for manual = [false, true]
+	{
+		for depth = 1; depth <= 2; depth += 1
+		{
+			s = literalState(); if manual { s.currentSignature.ownership = "manual" }
+			base = (9 + depth * 8) * 8; t = constructionType(TK.Struct, 0, "Literal"); info = new LiteralInfo
+			info.fields = [constructionField(TK.Bool, 1, 0), constructionField(TK.Int, 8, 1), constructionField(TK.UInt, 16, 2), constructionField(TK.Int, 32, 4), constructionField(TK.Float, 64, 8), constructionField(TK.Str, 0, 16), constructionField(TK.List, 0, 24), constructionField(TK.Class, 0, 32), constructionField(TK.Struct, 0, 40), constructionField(TK.Interface, 0, 48), constructionField(TK.Class, 0, 64)]
+			n = new Node
+			for index, field = info.fields
+			{
+				field.name = "f" + index.str(); if index == 10 { field.name = "weak" }
+				initialiser = literalFieldValue(field, index + 1); initialiser.parts[1].expectedDepth = depth + 1
+				append(n.more, initialiser)
+			}
+			literalLayouts[t.name] = info
+			code = arm64NewStructCode(n, t, s, depth)
+			text = "  bl _construct_zero\n  str x0, [sp, #" + base.str() + "]\n"
+			for index, field = info.fields
+			{
+				if index == 4 { text += "  fmov d0, #1.0\n" }
+				else { text += "  mov x0, #" + (index + 1).str() + "\n" }
+				if index == 9 { text += "  mov x1, #44\n  bl _construct_interface_own\n" }
+				if index == 10 { text += "  bl _literal_weak\n"; continue }
+				if index == 5 { text += "  bl _construct_string_own\n" }; if index == 6 { text += "  bl _construct_list_own\n" }; if index == 7 { text += "  bl _construct_class_own\n" }; if index == 8 { text += "  bl _construct_copy\n" }
+				if index == 0 { text += "  cmp x0, #0\n  cset x0, ne\n" }; if index == 1 { text += "  sxtb x0, w0\n" }; if index == 2 { text += "  uxth w0, w0\n" }; if index == 3 { text += "  sxtw x0, w0\n" }
+				text += "  ldr x9, [sp, #" + base.str() + "]\n"
+				if index == 8 { text += "  ldr x10, [x9, #40]\n" }
+				store = "str x0"; if index == 0 or index == 1 { store = "strb w0" }; if index == 2 { store = "strh w0" }; if index == 3 { store = "str w0" }; if index == 4 { store = "str d0" }
+				text += "  " + store + ", [x9, #" + field.offset.str() + "]\n"
+				if index == 8 and !manual { text += "  mov x0, x10\n  bl _construct_drop\n" }; if index == 9 { text += "  str x1, [x9, #56]\n" }
+			}
+			text += "  ldr x0, [sp, #" + base.str() + "]\n"
+			requireCode(code.complete and s.error == "", "record literal widths, interface pairs, weak fields and nested record replacement stay structured")
+			reference += normaliseFunction(program, items, "_literal_fields_" + manual.str() + "_" + depth.str(), code, text)
+			rawExpression = true; requireCode(!arm64NewStructCode(n, t, s, depth).complete, "record literal raw operands retain the incomplete boundary"); rawExpression = false
+		}
+	}
+	for invalid = 0; invalid < 4; invalid += 1
+	{
+		s = literalState(); t = constructionType(TK.Struct, 0, "Invalid"); info = new LiteralInfo; field = constructionField(TK.Int, 64, 0); field.name = "field"
+		if invalid == 2 { field.name = "weak" }; if invalid == 3 { field.typ = constructionType(TK.Interface, 0, "Face"); field.name = "weak" }
+		info.fields = [field]; literalLayouts[t.name] = info; n = new Node; n.more = [literalFieldValue(field, 7)]
+		if invalid == 0 { n.parts = [new Node] }; if invalid == 1 { n.more[0].parts[1].reject = true }
+		code = arm64NewStructCode(n, t, s, 1); requireCode(s.error != "" and len(code.parts) == 0, "record literal arity, incompatible values and weak non-class fields reject")
+	}
+	s = literalState(); t = constructionType(TK.Struct, 0, "Empty"); n = new Node
+	reference += normaliseFunction(program, items, "_literal_empty", arm64NewStructCode(n, t, s, 1), "  bl _construct_zero\n")
+	info = new LiteralInfo; info.isUnion = true; field = constructionField(TK.Struct, 0, 0); field.typ.name = "Inline"; field.name = "arm"; info.fields = [field]; literalLayouts[t.name] = info; n.more = [literalFieldValue(field, 7)]
+	code = arm64NewStructCode(n, t, s, 1); requireCode(code.complete and s.error == "", "union record literal delegates its inline store")
+	reference += normaliseFunction(program, items, "_literal_inline_init", code, "  bl _construct_zero\n  str x0, [sp, #136]\n  mov x0, #7\n  bl _literal_inline\n  ldr x0, [sp, #136]\n")
+	ret reference + unionStoreFragments(program, items)
+}

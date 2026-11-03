@@ -1,0 +1,86 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+
+fn arm64AtomicAddCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	if len(n.parts) != 2 { s.error = n.text + " requires an address and a delta at " + s.sourcePath + ":" + s.sourceLine.str(); ret new Arm64Code }
+	if arm64TsanAtomicFunction(s) { ret arm64AtomicAddTsanCode(n, s, depth) }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	loop = arm64Label(s)
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	arm64CodeAppend(code, arm64ExpressionCode(n.parts[1], s, depth + 1))
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 8, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.SP(64), base + 8, s))
+	bits = int64(64); if n.text == "rawAtomicAdd32" { bits = 32 }
+	arm64CodeAppend(code, arm64LabelCode(loop))
+	arm64CodeAppend(code, arm64CodeInstructions([arm64AtomicMemoryInstruction(arm64.LDAXR, 11, bits, -1), arm64AtomicAddInstruction(12, 11, 10, bits), arm64AtomicMemoryInstruction(arm64.STLXR, 12, bits, 13)]))
+	arm64CodeAppend(code, arm64NonzeroBranchCode(arm64.GPR(13, 32), loop))
+	if bits == 32 { arm64CodeAppend(code, arm64CodeInstructions([arm64AtomicExtendInstruction(0, 12)])) }
+	else
+	{
+		move = new arm64.Instruction; move.opcode = arm64.ORRReg
+		move.rd = arm64.GPR(0, 64); move.rn = arm64.ZR(64); move.rm = arm64.GPR(12, 64)
+		arm64CodeAppend(code, arm64CodeInstructions([move]))
+	}
+	ret code
+}
+
+fn arm64AtomicCAS32Code(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	line = n.line; if line <= 0 { line = s.sourceLine }
+	if len(n.parts) != 3 { s.error = "rawAtomicCAS32 requires an address, expected value and replacement at " + s.sourcePath + ":" + line.str(); ret new Arm64Code }
+	if arm64TsanAtomicFunction(s) { ret arm64AtomicCAS32TsanCode(n, s, depth) }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	code = new Arm64Code
+	for i = 0; i < 3; i += 1
+	{
+		t = arm64ExprType(n.parts[i], s)
+		if !arm64IntegerType(t)
+		{
+			s.error = "Darwin/arm64 direct backend requires integer rawAtomicCAS32 argument " + (i + 1).str() + "; found '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + line.str()
+			ret new Arm64Code
+		}
+		arm64CodeAppend(code, arm64StoreCallArgumentCode(n.parts[i], t, s, depth + 1, base + i * 8))
+	}
+	loop = arm64Label(s); mismatch = arm64Label(s); done = arm64Label(s)
+	for i = 0; i < 3; i += 1 { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9 + i, 64), arm64.SP(64), base + i * 8, s)) }
+	// Retrying failed exclusive stores preserves strong cmpxchg; mismatches
+	// retain the acquire load and clear the exclusive monitor.
+	arm64CodeAppend(code, arm64LabelCode(loop))
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSReg
+	compare.rd = arm64.ZR(32); compare.rn = arm64.GPR(12, 32); compare.rm = arm64.GPR(10, 32)
+	branch = new arm64.Instruction; branch.opcode = arm64.BCond; branch.condition = 1
+	clear = new arm64.Instruction; clear.opcode = arm64.CLREX; clear.immediate = 15
+	arm64CodeAppend(code, arm64CodeInstructions([arm64AtomicMemoryInstruction(arm64.LDAXR, 12, 32, -1), compare]))
+	arm64CodeAppend(code, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(mismatch, 0))]))
+	arm64CodeAppend(code, arm64CodeInstructions([arm64AtomicMemoryInstruction(arm64.STLXR, 11, 32, 13)]))
+	arm64CodeAppend(code, arm64NonzeroBranchCode(arm64.GPR(13, 32), loop))
+	arm64CodeAppend(code, arm64JumpCode(done))
+	arm64CodeAppend(code, arm64LabelCode(mismatch))
+	arm64CodeAppend(code, arm64CodeInstructions([clear]))
+	arm64CodeAppend(code, arm64LabelCode(done))
+	arm64CodeAppend(code, arm64CodeInstructions([arm64AtomicExtendInstruction(0, 12)]))
+	ret code
+}
+
+fn arm64AtomicLoadCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	line = n.line; if line <= 0 { line = s.sourceLine }
+	if len(n.parts) != 1 { s.error = n.text + " requires one address at " + s.sourcePath + ":" + line.str(); ret new Arm64Code }
+	if !arm64IntegerType(arm64ExprType(n.parts[0], s)) { s.error = n.text + " requires an integer address at " + s.sourcePath + ":" + line.str(); ret new Arm64Code }
+	if arm64TsanAtomicFunction(s) { ret arm64AtomicLoadTsanCode(n, s, depth) }
+	// Aligned loads retain monotonic ordering; W loads zero-extend the result.
+	width = int64(8); bits = int64(64); if n.text == "rawAtomicLoad32" { width = 4; bits = 32 }
+	ret arm64CodeJoin([arm64ExpressionCode(n.parts[0], s, depth + 1), arm64RawValueCode(width, false, arm64.GPR(0, bits), arm64.GPR(0, 64), 0, s)])
+}
+
+fn arm64CpuRelaxCode(n:Node, s:Arm64State) Arm64Code
+{
+	if len(n.parts) != 0 { s.error = "rawCpuRelax requires no arguments at " + s.sourcePath + ":" + s.sourceLine.str(); ret new Arm64Code }
+	i = new arm64.Instruction; i.opcode = arm64.YIELD
+	ret arm64CodeInstructions([i])
+}

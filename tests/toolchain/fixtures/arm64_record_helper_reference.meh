@@ -1,0 +1,129 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+fn arm64ReferenceCopyRoutine(info:DeallocInfo, symbol:string, size:int64, s:Arm64State, tsan:bool) string
+{
+	frameSize:int64 = 32
+	if tsan { frameSize = 48 }
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  cbnz x0, L" + symbol + ".value\n  ret\nL" + symbol + ".value:\n  stp x0, x30, [sp, #-" + frameSize.str() + "]!\n"
+	if tsan
+	{
+		// Slots 0/8/16/24/32 hold source, return address, destination, source PC, and copied word.
+		// Nested instrumented helpers receive this same operation PC in x1.
+		fallback = "L" + symbol + ".pc"
+		assembly += "  cbnz x1, " + fallback + "\n  mov x1, x30\n" + fallback + ":\n  str x1, [sp, #24]\n"
+	}
+	assembly += arm64PutInt(size) + "  bl _copy_alloc\n  str x0, [sp, #16]\n  ldr x9, [sp]\n"
+	for offset = 0; offset < size; offset += 8
+	{
+		register = "x10"
+		width = "8"
+		if size - offset < 8 { register = "w10"; width = "4" }
+		if tsan
+		{
+			assembly += arm64ReferenceCopyOffsetAddress(offset, "source")
+			assembly += "  ldr x1, [sp, #24]\n  bl _copy_read" + width + "_pc\n  ldr x9, [sp]\n  ldr x0, [sp, #16]\n"
+			assembly += "  ldr " + register + ", [x9, #" + offset.str() + "]\n  str x10, [sp, #32]\n"
+			assembly += arm64ReferenceCopyOffsetAddress(offset, "destination")
+			assembly += "  ldr x1, [sp, #24]\n  bl _copy_write" + width + "_pc\n  ldr x0, [sp, #16]\n  ldr x10, [sp, #32]\n  str " + register + ", [x0, #" + offset.str() + "]\n"
+			continue
+		}
+		assembly += "  ldr " + register + ", [x9, #" + offset.str() + "]\n  str " + register + ", [x0, #" + offset.str() + "]\n"
+	}
+	if info.isVariant and !deallocScalar(info) { assembly += arm64ReferenceVariantCopyPayload(info, symbol, s, tsan) }
+	for i = 0; i < len(info.fields) and !info.isUnion; i += 1
+	{
+		t = info.fields[i].typ
+		if deallocWeak(info, i)
+		{
+			offset = deallocOffset(info, i, s)
+			assembly += "  ldr x9, [sp, #16]\n  ldr x1, [x9, #" + offset.str() + "]\n  add x0, x9, #" + offset.str() + "\n  bl _copy_weak_store\n"
+			continue
+		}
+		operation = copyFieldOperationText(t, s, tsan)
+		if len(operation) == 0 { continue }
+		offset = deallocOffset(info, i, s)
+		assembly += "  ldr x9, [sp, #16]\n  ldr x0, [x9, #" + offset.str() + "]\n" + operation
+		if deallocRecord(t, s) { assembly += "  ldr x9, [sp, #16]\n  str x0, [x9, #" + offset.str() + "]\n" }
+	}
+	assembly += "  ldr x0, [sp, #16]\n  ldr x30, [sp, #8]\n  add sp, sp, #" + frameSize.str() + "\n  ret\n"
+	ret assembly
+}
+
+fn arm64ReferenceCopyOffsetAddress(offset:int64, kind:string) string
+{
+	base = "[sp]"
+	if kind == "destination" { base = "[sp, #16]" }
+	assembly = "  ldr x9, " + base + "\n"
+	if offset == 0 { assembly += "  mov x0, x9\n" }
+	else if offset <= 4095 { assembly += "  add x0, x9, #" + offset.str() + "\n" }
+	else
+	{
+		assembly += arm64PutInt(offset) + "  add x0, x9, x0\n"
+	}
+	ret assembly
+}
+
+fn arm64ReferenceZeroRoutine(info:DeallocInfo, symbol:string, size:int64, s:Arm64State) string
+{
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  str x30, [sp, #-16]!\n"
+	assembly += arm64PutInt(size) + "  bl _copy_alloc\n  str x0, [sp, #8]\n"
+	for offset = 0; offset < size; offset += 8
+	{
+		register = "xzr"
+		if size - offset < 8 { register = "wzr" }
+		assembly += "  str " + register + ", [x0, #" + offset.str() + "]\n"
+	}
+	if info.isVariant { assembly += arm64ReferenceVariantZeroPayload(info, s) }
+	for i = 0; i < len(info.fields) and !info.isUnion; i += 1
+	{
+		t = info.fields[i].typ
+		value = ""
+		if t.kind == TK.Str { value = copyZeroStringText("", s) }
+		else if t.kind == TK.Set and !t.nullable { value = arm64CodeText(copyZeroSetCode(t, s)) }
+		else if deallocRecord(t, s) { value = "  bl " + copyZeroSymbol(copyRecordName(t, s)) + "\n" }
+		if len(value) > 0 { assembly += value + "  ldr x9, [sp, #8]\n  str x0, [x9, #" + deallocOffset(info, i, s).str() + "]\n" }
+	}
+	ret assembly + "  ldr x0, [sp, #8]\n  ldr x30, [sp], #16\n  ret\n"
+}
+
+fn arm64ReferenceVariantCopyPayload(info:DeallocInfo, symbol:string, s:Arm64State, tsan:bool) string
+{
+	assembly = arm64ReferencePayloadDispatch(info, symbol, 16)
+	for tag, c = info.variantCases
+	{
+		assembly += "L" + symbol + ".payload." + tag.str() + ":\n"
+		offset:int64 = 4
+		for field = c.fields
+		{
+			operation = copyFieldOperationText(field.typ, s, tsan)
+			if len(operation) > 0 { assembly += arm64ReferencePayloadAddress(offset, 16) + "  ldr x0, [x9]\n" + operation }
+			offset += deallocStride(field.typ)
+		}
+		assembly += "  b L" + symbol + ".payload.done\n"
+	}
+	ret assembly + "L" + symbol + ".payload.done:\n"
+}
+
+fn arm64ReferenceVariantZeroPayload(info:DeallocInfo, s:Arm64State) string
+{
+	assembly = ""
+	if len(info.variantCases) == 0 { ret assembly }
+	// Only the first active payload receives managed defaults.
+	offset:int64 = 4
+	for field = info.variantCases[0].fields
+	{
+		if field.typ.kind == TK.Str { assembly += copyZeroStringText("", s) + arm64ReferencePayloadAddress(offset, 8) + "  str x0, [x9]\n" }
+		else if field.typ.kind == TK.Set and !field.typ.nullable { assembly += arm64CodeText(copyZeroSetCode(field.typ, s)) + arm64ReferencePayloadAddress(offset, 8) + "  str x0, [x9]\n" }
+		offset += deallocStride(field.typ)
+	}
+	ret assembly
+}
+
+
+fn arm64PutInt(value:int64) string
+{
+	ret arm64PutIntRegister(value, 0)
+}

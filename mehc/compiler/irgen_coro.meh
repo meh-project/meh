@@ -1,0 +1,925 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	// prepareChannelSend gives the channel one owned element value. Concrete
+	// classes are boxed for interface channels, while borrowed plain structs
+	// are deep-copied because their allocation cannot be shared.
+	fn prepareChannelSend(n:Node, elemT:SType) ExprValue
+	{
+		val = self.genExpr(n)
+		val = self.coerceTo(val, elemT)
+		if self.isValueStruct(elemT) and !val.owned
+		{
+			copied = self.copyStructValue(val.value, elemT.name)
+			val = new ExprValue(copied, elemT)
+			val.owned = true
+			ret val
+		}
+		self.emitStoreValueRetain(val, elemT)
+		if self.isManaged(elemT)
+		{
+			val.owned = true
+		}
+		ret val
+	}
+
+	fn releaseUnselectedChannelSends(values:[]ExprValue, selected:int64)
+	{
+		for i = 0; i < len(values); i += 1
+		{
+			if i != selected and values[i].typ.kind != TK.Void
+			{
+				self.releaseOwnedTemp(values[i])
+			}
+		}
+	}
+
+	fn channelSlot(elemT:SType) string
+	{
+		bytes = self.irTypeSize(self.llvmType(elemT))
+		if bytes < 8 { bytes = 8 }
+		address = self.temp()
+		if bytes <= 16 { self.emit("  " + address + " = call i64 @mehfn.coroChannelTransferAcquire()") }
+		else { self.emit("  " + address + " = call i64 @mehfn.coroChannelAlloc(i64 " + bytes.str() + ")") }
+		slot = self.temp()
+		self.emit("  " + slot + " = inttoptr i64 " + address + " to ptr")
+		ret slot
+	}
+
+	fn channelSlotFree(address:string)
+	{
+		self.emit("  call void @mehfn.coroChannelTransferRelease(i64 " + address + ")")
+	}
+
+	fn channelSelectPayload(address:string, elemT:SType)
+	{
+		release = self.channelElementRelease(elemT)
+		ra = self.temp()
+		self.emit("  " + ra + " = ptrtoint ptr " + release + " to i64")
+		self.emit("  call void @mehfn.coroChannelRegister(i64 " + address + ", i64 " + ra + ", i1 false)")
+	}
+
+	fn channelSelectForget(addresses:[]string)
+	{
+		for address = addresses { self.emit("  call void @mehfn.coroChannelPayloadDone(i64 " + address + ")") }
+	}
+
+	fn channelReceive(channel:string, address:string, slot:string, elemT:SType) string
+	{
+		self.storeZero(slot, elemT)
+		release = self.channelElementRelease(elemT)
+		ra = self.temp()
+		self.emit("  " + ra + " = ptrtoint ptr " + release + " to i64")
+		result = self.temp()
+		self.emit("  " + result + " = call i1 @mehfn.chanRecvOwned(i64 " + channel + ", i64 " + address + ", i64 " + ra + ")")
+		ret result
+	}
+
+	fn scopePush()
+	{
+		self.emit("  call void @mehfn.coroScopePush()")
+	}
+
+	// scopeBegin records the frame the function was entered with, then pushes
+	// the function's own scope frame. scopePopTo on return pops only that frame
+	// and any pool frames the function opened, leaving the caller's intact.
+	fn scopeBegin()
+	{
+		self.scopeBase = self.temp()
+		self.emit("  " + self.scopeBase + " = call i64 @mehfn.coroScopeFrame()")
+		self.emit("  call void @mehfn.coroScopePush()")
+	}
+
+	fn scopePopTo()
+	{
+		self.emit("  call void @mehfn.coroScopePopTo(i64 " + self.scopeBase + ")")
+	}
+
+	fn scopeTrack(id:string)
+	{
+		self.emit("  call void @mehfn.coroScopeTrack(i64 " + id + ")")
+	}
+
+	fn scopeDetach(id:string)
+	{
+		self.emit("  call void @mehfn.coroScopeDetach(i64 " + id + ")")
+	}
+
+	fn scopePop()
+	{
+		self.emit("  call void @mehfn.coroScopePop()")
+	}
+
+	fn scopePopAll()
+	{
+		self.emit("  call void @mehfn.coroScopePopAll()")
+	}
+
+	fn nodeHasCo(n:Node) bool
+	{
+		if n.coFlag != 0
+		{
+			ret n.coFlag == 2
+		}
+		if n.kind == N.Co
+		{
+			n.coFlag = 2
+			ret true
+		}
+		lists = [n.parts, n.extra, n.more, n.tail, n.tparams]
+		for i = 0; i < len(lists); i += 1
+		{
+			for j = 0; j < len(lists[i]); j += 1
+			{
+				if self.nodeHasCo(lists[i][j])
+				{
+					n.coFlag = 2
+					ret true
+				}
+			}
+		}
+		n.coFlag = 1
+		ret false
+	}
+
+	fn nodeHasCoInLoop(n:Node) bool
+	{
+		if n.coLoopFlag != 0
+		{
+			ret n.coLoopFlag == 2
+		}
+		if n.kind == N.For and self.nodeHasCo(n)
+		{
+			n.coLoopFlag = 2
+			ret true
+		}
+		lists = [n.parts, n.extra, n.more, n.tail, n.tparams]
+		for i = 0; i < len(lists); i += 1
+		{
+			for j = 0; j < len(lists[i]); j += 1
+			{
+				if self.nodeHasCoInLoop(lists[i][j])
+				{
+					n.coLoopFlag = 2
+					ret true
+				}
+			}
+		}
+		n.coLoopFlag = 1
+		ret false
+	}
+
+	fn genRecv(n:Node) ExprValue
+	{
+		ch = self.genExpr(n.parts[0])
+		self.markCoro()
+		elemT = self.typeFromTypeName(chanElementType(ch.typ))
+		slot = self.channelSlot(elemT)
+		ca = self.temp()
+		self.emit("  " + ca + " = ptrtoint ptr " + ch.value + " to i64")
+		sa = self.temp()
+		self.emit("  " + sa + " = ptrtoint ptr " + slot + " to i64")
+		r = self.channelReceive(ca, sa, slot, elemT)
+		v = self.temp()
+		self.emit("  " + v + " = load " + self.llvmType(elemT) + ", ptr " + slot + ", align 8")
+		self.channelSlotFree(sa)
+		ev = new ExprValue(v, elemT)
+		// The channel transfers ownership of the received value to the
+		// receiver, so the result is owned and must not be retained again by
+		// the store or call path.
+		if self.isManaged(elemT)
+		{
+			ev.owned = true
+		}
+		ret ev
+	}
+
+	// genCo emits `co f(args)`: scalar and synchronisation words use the direct spawn ABI;
+	// managed or uncertain values use a packed argument block. Both paths spawn
+	// a coroutine that calls a generated co_wrapper.
+	fn genCo(n:Node, detached:bool, scoped:bool) ExprValue
+	{
+		call = self.coroutineDirectCall(n.parts[0])
+		self.markCoro()
+		fnName = call.text
+		sig = self.callSignature(fnName)
+		arguments = call.parts
+		parameterNames = new([]string)
+		if sig != nil { parameterNames = sig.paramNames }
+		callName = self.userFunctionName(fnName, sig)
+		if sig != nil and len(sig.abiSymbol) > 0 { callName = "@" + sig.abiSymbol }
+		if self.isProgramEntry(fnName, sig) { callName = "@meh.user.main" }
+		method = false
+		callee = self.coroutineCallable(call)
+		methodSlot = int64(1)
+		namedInterface = false
+		if callee == nil and call.kind == N.MemberCall and len(call.parts) == 1
+		{
+			receiverType = self.objTypeOf(call.parts[0])
+			index = self.ifaceMethodIndex(receiverType.name, call.text)
+			if receiverType.kind == TK.Interface and index >= 0
+			{
+				callee = call.parts[0]
+				methodSlot = index + 1
+				namedInterface = true
+			}
+		}
+		indirect = callee != nil
+		if indirect
+		{
+			fnType = self.objTypeOf(callee).name
+			if namedInterface { sig = self.interfaces[fnType].methods[call.text] }
+			else
+			{
+				sig = self.fnTypeResultSignature(self.fnTypeResultNames(fnType))
+				for index, parameter = self.fnTypeParamNames(fnType) { append(sig.paramNames, "@" + index.str() + ":" + parameter) }
+			}
+			parameterNames = new([]string)
+			append(parameterNames, "callee:" + fnType)
+			for parameter = sig.paramNames { append(parameterNames, parameter) }
+			arguments = new([]Node)
+			append(arguments, callee)
+			if call.kind == N.Call { for argument = call.parts { append(arguments, argument) } }
+			else { for argument = call.extra { append(arguments, argument) } }
+		}
+		if !indirect and call.kind == N.MemberCall and len(call.parts) == 1
+		{
+			receiverType = self.objTypeOf(call.parts[0])
+			className = self.resolveTypeName(receiverType.name)
+			info = self.structs[className]
+			if info != nil and info.isClass and info.methods[call.text] != nil
+			{
+				sig = info.methods[call.text]
+				method = true
+				callName = "@" + className + "_" + call.text
+				arguments = new([]Node)
+				append(arguments, call.parts[0])
+				for argument = call.extra { append(arguments, argument) }
+				parameterNames = new([]string)
+				append(parameterNames, "self:" + className)
+				for parameter = sig.paramNames { append(parameterNames, parameter) }
+			}
+		}
+		argValues = new([]ExprValue)
+		argTypes = new([]SType)
+		cleanupTypes = new([]SType)
+		cleanupCounts = new([]int64)
+		externalName = ""
+		if !method and !indirect and sig != nil and sig.isExtern and len(sig.abiSymbol) == 0 { externalName = fnName }
+		builtinOutput = !method and !indirect and CoroutineOutputBuiltin(fnName)
+		intrinsicCall = !method and !indirect and self.isIntrinsic(fnName) and (sig == nil or sig.module == "" and sig.source == "")
+		if builtinOutput
+		{
+			// Output syntax has the same precedence over declarations as genCall.
+			externalName = fnName
+			sig = nil
+			parameterNames = new([]string)
+		}
+		if intrinsicCall { externalName = fnName }
+		variadic = sig != nil and sigVariadic(sig)
+		spread = len(arguments) > 0 and arguments[len(arguments) - 1].flag
+		argumentCount = len(arguments)
+		fixed = len(parameterNames) - 1
+		if variadic { argumentCount = len(parameterNames) }
+		for i = 0; i < argumentCount; i += 1
+		{
+			arg = new ExprValue("", makeType(TK.Invalid))
+			if variadic and i == fixed and !spread
+			{
+				arg = self.packVariadic(arguments, fixed, variadicListType(parameterNames[fixed]))
+			}
+			else { arg = self.genExpr(arguments[i]) }
+			if externalName != "" and !arg.owned and self.isValueStruct(arg.typ)
+			{
+				arg.value = self.copyStructValue(arg.value, arg.typ.name)
+				arg.owned = true
+			}
+			if method and i == 0 { self.emitEnsureNonNull(arg.value, n.line) }
+			if i < len(parameterNames) and !(indirect and i == 0)
+			{
+				_, parameterName = splitNameType(parameterNames[i])
+				parameterType = self.typeFromTypeName(parameterName)
+				if parameterType.kind == TK.Float or parameterType.kind == TK.Interface { arg = self.coerceTo(arg, parameterType) }
+			}
+			if (method or indirect) and i > 0 { arg = self.ownMethodRecordArgument(arg, sig, i - 1) }
+			if !method and !indirect { arg = self.ownMethodRecordArgument(arg, sig, i) }
+			// Borrowed coroutine parameters need task-owned record storage until
+			// their wrapper completes, independently of the caller's lifetime.
+			if !arg.owned and self.isManagedTuple(arg.typ) and !self.isManagedScalarTuple(arg.typ)
+			{
+				arg.value = self.secureManagedTuple(arg.value, arg.typ)
+				arg.owned = true
+			}
+			append(argValues, arg)
+			append(argTypes, arg.typ)
+			cleanup = makeType(TK.Void)
+			methodConsumes = self.methodParamConsumes(arg.typ)
+			takeRecordParameter = false
+			if (method or indirect) and i > 0 and i < len(parameterNames)
+			{
+				parameterName, parameterTypeName = splitNameType(parameterNames[i])
+				parameterType = self.typeFromTypeName(parameterTypeName)
+				methodConsumes = self.methodParamConsumesFor(sig, parameterType, parameterName)
+				takeRecordParameter = (self.isManagedTuple(arg.typ) or self.isValueStruct(arg.typ) or self.structIsClass(arg.typ)) and parameterType.ownership == "take:"
+			}
+			else if !method and !indirect and i < len(parameterNames)
+			{
+				_, parameterTypeName = splitNameType(parameterNames[i])
+				parameterType = self.typeFromTypeName(parameterTypeName)
+				takeRecordParameter = (self.isManagedTuple(arg.typ) or self.isValueStruct(arg.typ) or self.structIsClass(arg.typ)) and parameterType.ownership == "take:"
+			}
+			if method and ((sig.ownership == "manual" and !takeRecordParameter) or (i == 0 and irBorrowsParameter(sig, "self")) or (i > 0 and !takeRecordParameter and !methodConsumes)) { cleanup = arg.typ }
+			if indirect and !takeRecordParameter and (i == 0 or !methodConsumes) { cleanup = arg.typ }
+			// listWord retains every boxed interface; release that box's reference
+			// after the callee consumes the argument's transferred reference.
+			if arg.typ.kind == TK.Interface { cleanup = arg.typ }
+			// C ABI calls borrow captured storage. Conversion and result wrapping
+			// use the ordinary extern lowering inside the task wrapper.
+			if externalName != "" { cleanup = arg.typ }
+			if !method and !indirect and i < len(parameterNames) and self.isManaged(arg.typ) and (arg.owned or self.needsArgRetainValue(arg))
+			{
+				parameterName, typeName = splitNameType(parameterNames[i])
+				parameterType = self.typeFromTypeName(typeName)
+				if parameterType.ownership != "take:" and (sig.ownership == "manual" or parameterType.ownership == "borrow:" or irBorrowsParameter(sig, parameterName)) { cleanup = arg.typ }
+			}
+			// Plain structs use direct deallocation rather than reference counts.
+			// A borrowed struct argument is caller-owned storage, so only clean it
+			// up here when this coroutine owns a copy or temporary.
+			if self.isValueStruct(arg.typ) and !arg.owned { cleanup = makeType(TK.Void) }
+			append(cleanupTypes, cleanup)
+			cleanupCount:int64 = 1
+			if arg.typ.kind == TK.Interface
+			{
+				consumed = true
+				if externalName != "" { consumed = false }
+				else if indirect and i == 0
+				{
+					if namedInterface { consumed = sig.ownership != "manual" and !irBorrowsParameter(sig, "self") }
+				}
+				else if i < len(parameterNames)
+				{
+					parameterName, parameterTypeName = splitNameType(parameterNames[i])
+					consumed = self.methodParamConsumesFor(sig, self.typeFromTypeName(parameterTypeName), parameterName)
+				}
+				// listWord holds one box reference; a borrowing callee leaves the
+				// invocation reference with the wrapper as a second independent owner.
+				if !consumed { cleanupCount = 2 }
+			}
+			append(cleanupCounts, cleanupCount)
+			// Retain borrowed managed args; the wrapper's callee releases its
+			// params. An owned temporary transfers instead.
+			if self.needsArgRetainValue(arg)
+			{
+				self.emitManagedRetain(arg.value, arg.typ)
+			}
+		}
+		// Emit the co_wrapper function: it unboxes the args and calls the target.
+		coName = self.emitCoWrapper(callName, sig, argTypes, cleanupTypes, cleanupCounts, indirect, methodSlot, externalName, builtinOutput or intrinsicCall)
+		cast = self.temp()
+		self.emit("  " + cast + " = bitcast ptr " + coName + " to ptr")
+		fnAddr = self.temp()
+		self.emit("  " + fnAddr + " = ptrtoint ptr " + cast + " to i64")
+		id = self.temp()
+		spawnFn = "@mehfn.spawn"
+		if detached
+		{
+			spawnFn = "@mehfn.spawnDetached"
+		}
+		else if scoped
+		{
+			spawnFn = "@mehfn.spawnScoped"
+		}
+		direct = len(argValues) <= 4
+		for i = 0; i < len(argValues); i += 1
+		{
+			// Synchronisation objects are also single pointer words. They use
+			// the same wrapper and ownership transfer as the packed path.
+			if argValues[i].typ.kind != TK.Int and argValues[i].typ.kind != TK.UInt and
+				argValues[i].typ.kind != TK.Float and argValues[i].typ.kind != TK.Bool and
+				argValues[i].typ.kind != TK.Chan and argValues[i].typ.kind != TK.Mutex and
+				argValues[i].typ.kind != TK.WaitGroup
+			{
+				direct = false
+			}
+		}
+		if direct
+		{
+			if detached { spawnFn = "@mehfn.spawnDetachedRaw" }
+			else if scoped { spawnFn = "@mehfn.spawnScopedRaw" }
+			else { spawnFn = "@mehfn.spawnRaw" }
+			words = new([]string)
+			for i = 0; i < 4; i += 1
+			{
+				word = "0"
+				if i < len(argValues) { word = self.listWord(argValues[i]) }
+				append(words, word)
+			}
+			args = "i64 " + fnAddr + ", i64 " + len(argValues).str()
+			for i = 0; i < 4; i += 1
+			{
+				args = args + ", i64 " + words[i]
+			}
+			if detached
+			{
+				self.emit("  call void " + spawnFn + "(" + args + ")")
+			}
+			else
+			{
+				self.emit("  " + id + " = call i64 " + spawnFn + "(" + args + ")")
+			}
+		}
+		else if self.coroutinePackWordCount(argTypes) <= 4
+		{
+			// Small argument lists are copied into the coroutine itself, so a
+			// typical `co f(a, b, c)` pays no heap allocation.
+			packed = self.temp()
+			self.emit("  " + packed + " = alloca [4 x i64], align 8")
+			wordIndex = int64(0)
+			for i = 0; i < len(argValues); i += 1
+			{
+				self.storeCoroutineArgumentWords(packed, argValues[i], wordIndex)
+				wordIndex += self.coroutineArgumentWordCount(argTypes[i])
+			}
+			argAddr = self.temp()
+			self.emit("  " + argAddr + " = ptrtoint ptr " + packed + " to i64")
+			if detached
+			{
+				self.emit("  call void " + spawnFn + "(i64 " + fnAddr + ", i64 " + argAddr + ", i64 " + self.coroutinePackWordCount(argTypes).str() + ")")
+			}
+			else
+			{
+				self.emit("  " + id + " = call i64 " + spawnFn + "(i64 " + fnAddr + ", i64 " + argAddr + ", i64 " + self.coroutinePackWordCount(argTypes).str() + ")")
+			}
+		}
+		else
+		{
+			// Larger argument lists use a heap block the runtime frees when the
+			// coroutine completes.
+			packed = self.temp()
+			raw = self.temp()
+			packWordCount = self.coroutinePackWordCount(argTypes)
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (packWordCount * 8).str() + ")")
+			self.emit("  " + packed + " = inttoptr i64 " + raw + " to ptr")
+			wordIndex = int64(0)
+			for i = 0; i < len(argValues); i += 1
+			{
+				self.storeCoroutineArgumentWords(packed, argValues[i], wordIndex)
+				wordIndex += self.coroutineArgumentWordCount(argTypes[i])
+			}
+			argAddr = self.temp()
+			self.emit("  " + argAddr + " = ptrtoint ptr " + packed + " to i64")
+			if detached
+			{
+				self.emit("  call void " + spawnFn + "(i64 " + fnAddr + ", i64 " + argAddr + ", i64 " + packWordCount.str() + ")")
+			}
+			else
+			{
+				self.emit("  " + id + " = call i64 " + spawnFn + "(i64 " + fnAddr + ", i64 " + argAddr + ", i64 " + packWordCount.str() + ")")
+			}
+		}
+		if detached
+		{
+			ret new ExprValue("0", makeType(TK.Int))
+		}
+		if !scoped and self.scopedCoro
+		{
+			self.scopeTrack(id)
+		}
+		ret new ExprValue(id, makeType(TK.Int))
+	}
+
+	// emitCoWrapper emits a `void co_wrapperN(ptr)` function that loads the
+	// packed arguments from the block, unboxes them to their parameter types,
+	// calls the target function; the runtime owns the packing block until completion.
+	fn emitCoWrapper(callName:string, sig:FnSig, argTypes:[]SType, cleanupTypes:[]SType, cleanupCounts:[]int64, indirect:bool, methodSlot:int64, externalName:string, builtinOutput:bool) string
+	{
+		wrapperStart = len(self.wrappers)
+		ownerSlots = new([]string)
+		ownerFlags = new(map[string]string)
+		ownerTypes = new(map[string]SType)
+		argumentFlags = new([][]string)
+		tupleInterfaceFlags = new([]string)
+		name = "@co_wrapper" + self.coroCounter.str()
+		self.coroCounter = self.coroCounter + 1
+		append(self.wrappers, "define internal void " + name + "(ptr %0) " + self.userFunctionAttributes() + " {")
+		append(self.wrappers, "entry:")
+		argList = ""
+		values = new([]string)
+		interfaceBoxes = new([]string)
+		boxedTupleInterfaces = new([]string)
+		wordIndex = int64(0)
+		for i = 0; i < len(argTypes); i += 1
+		{
+			t = argTypes[i]
+			val = self.loadCoroutineArgumentWords("%0", t, wordIndex, interfaceBoxes, boxedTupleInterfaces, false)
+			wordIndex += self.coroutineArgumentWordCount(t)
+			if i > 0
+			{
+				argList = argList + ", "
+			}
+			if indirect and i == 0
+			{
+				data = self.temp()
+				itab = self.temp()
+				slot = self.temp()
+				callName = self.temp()
+				append(self.wrappers, "  " + data + " = extractvalue %meh.iface " + val + ", 0")
+				append(self.wrappers, "  " + itab + " = extractvalue %meh.iface " + val + ", 1")
+				append(self.wrappers, "  " + slot + " = getelementptr ptr, ptr " + itab + ", i64 " + methodSlot.str())
+				append(self.wrappers, "  " + callName + " = load ptr, ptr " + slot + ", align 8")
+				argList = "ptr " + data
+			}
+			else { argList = argList + self.llvmType(t) + " " + val }
+			append(values, val)
+		}
+		for i, t = cleanupTypes
+		{
+			flags = new([]string)
+			for owner = 0; owner < cleanupCounts[i]; owner += 1
+			{
+				flag = ""
+				if self.isManaged(t) or t.kind == TK.Err
+				{
+					slot = self.temp()
+					flag = self.temp()
+					append(self.wrappers, "  " + slot + " = alloca " + self.llvmType(t) + ", align 8")
+					append(self.wrappers, "  store " + self.llvmType(t) + " " + values[i] + ", ptr " + slot + ", align 8")
+					append(self.wrappers, "  " + flag + " = alloca i64, align 8")
+					append(self.wrappers, "  store i64 1, ptr " + flag + ", align 8")
+					append(ownerSlots, slot)
+					ownerFlags[slot] = flag
+					ownerTypes[slot] = t
+				}
+				append(flags, flag)
+			}
+			append(argumentFlags, flags)
+		}
+		for value = boxedTupleInterfaces
+		{
+			slot = self.temp()
+			flag = self.temp()
+			append(self.wrappers, "  " + slot + " = alloca %meh.iface, align 8")
+			append(self.wrappers, "  store %meh.iface " + value + ", ptr " + slot + ", align 8")
+			append(self.wrappers, "  " + flag + " = alloca i64, align 8")
+			append(self.wrappers, "  store i64 1, ptr " + flag + ", align 8")
+			append(ownerSlots, slot)
+			ownerFlags[slot] = flag
+			ownerTypes[slot] = makeType(TK.Interface)
+			append(tupleInterfaceFlags, flag)
+		}
+		for box = interfaceBoxes { append(self.wrappers, "  call void @mehfn.coroChannelRegister(i64 " + box + ", i64 0, i1 true)") }
+		resultType = "void"
+		if sig != nil { resultType = self.fnResultType(sig) }
+		result = ""
+		// Borrowed method parameters still need a task-owned reference until
+		// completion. Emit their cleanup into the wrapper, preserving caller state.
+		savedOut = self.fnOut
+		savedBlock = self.currentBlock
+		savedTerminated = self.terminated
+		savedOwnership = self.currentOwnership
+		savedCancelSlots = self.cancelSlots
+		savedCancelFlags = self.cancelFlags
+		savedCancelTypes = self.cancelTypes
+		self.fnOut = new([]string)
+		self.currentBlock = "entry"
+		self.terminated = false
+		self.currentOwnership = ""
+		self.cancelSlots = ownerSlots
+		self.cancelFlags = ownerFlags
+		self.cancelTypes = ownerTypes
+		if externalName != ""
+		{
+			self.releaseOwnedTemp(self.genCoroutineLoweredCall(externalName, sig, argTypes, values, builtinOutput))
+		}
+		else if resultType == "void" { self.emit("  call void " + callName + "(" + argList + ")") }
+		else
+		{
+			result = self.temp()
+			self.emit("  " + result + " = call " + resultType + " " + callName + "(" + argList + ")")
+		}
+		// Results are discarded before captured borrows are released. A borrowed
+		// result aliases its capture; the wrapper never acquires another owner.
+		if externalName == "" and resultType != "void"
+		{
+			resultValue = new ExprValue(result, makeType(TK.Invalid))
+			if len(sig.resultNames) > 1
+			{
+				resultValue.resultSignature = sig
+			}
+			else
+			{
+				resultValue.typ = self.typeFromTypeName(sig.resultNames[0])
+				resultValue.owned = len(IrBorrowResultSourceAt(sig, 0)) == 0
+				self.rootCancellationTemporary(resultValue)
+			}
+			self.releaseOwnedTemp(resultValue)
+		}
+		for i = 0; i < len(cleanupTypes); i += 1
+		{
+			for flag = argumentFlags[i]
+			{
+				if flag != "" { self.emit("  store i64 0, ptr " + flag + ", align 8") }
+				self.emitFieldRelease(values[i], cleanupTypes[i])
+			}
+		}
+		// listWord gives each nested interface box its own retained reference,
+		// independent of the tuple reference transferred to the callee.
+		for i, value = boxedTupleInterfaces
+		{
+			self.emit("  store i64 0, ptr " + tupleInterfaceFlags[i] + ", align 8")
+			self.emitInterfaceRelease(value)
+		}
+		for line = self.fnOut { append(self.wrappers, line) }
+		for box = interfaceBoxes { append(self.wrappers, "  call void @mehfn.coroChannelFree(i64 " + box + ")") }
+		self.fnOut = savedOut
+		self.currentBlock = savedBlock
+		self.terminated = savedTerminated
+		self.currentOwnership = savedOwnership
+		ownerSlots = self.cancelSlots
+		self.cancelSlots = savedCancelSlots
+		self.cancelFlags = savedCancelFlags
+		self.cancelTypes = savedCancelTypes
+		append(self.wrappers, "  ret void")
+		append(self.wrappers, "}")
+		self.patchCoroutineWrapperCancellation(wrapperStart, ownerSlots, ownerFlags, ownerTypes)
+		append(self.wrappers, "")
+		ret name
+	}
+
+	// Give ordinary call lowering task-local borrowed bindings, so output
+	// built-ins and C ABI conversions use the same rules inside a coroutine.
+	fn genCoroutineLoweredCall(name:string, sig:FnSig, types:[]SType, values:[]string, builtinOutput:bool) ExprValue
+	{
+		savedSlots = self.slots
+		savedTypes = self.slotTypes
+		savedStack = self.slotStack
+		self.slots = new(map[string]string)
+		self.slotTypes = new(map[string]SType)
+		self.slotStack = new(map[string]bool)
+		call = new Node(N.Call)
+		call.text = name
+		for i, t = types
+		{
+			key = "$co.arg" + i.str()
+			slot = self.temp()
+			self.emit("  " + slot + " = alloca " + self.llvmType(t) + ", align 8")
+			self.emit("  store " + self.llvmType(t) + " " + values[i] + ", ptr " + slot + ", align 8")
+			self.slots[key] = slot
+			self.slotTypes[key] = t
+			arg = new Node(N.Name)
+			arg.text = key
+			append(call.parts, arg)
+		}
+		result = new ExprValue("0", makeType(TK.Void))
+		if builtinOutput { result = self.genCall(call) }
+		else { result = self.genExternCall(call, name, sig) }
+		self.slots = savedSlots
+		self.slotTypes = savedTypes
+		self.slotStack = savedStack
+		ret result
+	}
+
+	// genSelect emits a select statement: build the case array, call the Meh
+	// select policy, switch on the result, and run the matching case body.
+	fn genSelect(n:Node)
+	{
+		caseCount = len(n.extra)
+		hasDefault = 0
+		for i = 0; i < caseCount; i += 1
+		{
+			if n.extra[i].text == "default"
+			{
+				hasDefault = 1
+			}
+		}
+		// The descriptor array and the per-case value slots live on the heap,
+		// not the coroutine stack: the select runtime keeps pointers to them
+		// across a park, and a heap address does not move when the stack is
+		// migrated, so no root record can (or needs to) cover them.
+		heapAllocs = new([]string)
+		rawCases = self.temp()
+		self.emit("  " + rawCases + " = call i64 @mehfn.coroChannelAlloc(i64 " + (caseCount * 32).str() + ")")
+		append(heapAllocs, rawCases)
+		cases = self.temp()
+		self.emit("  " + cases + " = inttoptr i64 " + rawCases + " to ptr")
+		// Fill each case entry, recording recv slots and destination names.
+		caseIndex = 0
+		recvSlots = new([]string)
+		recvDests = new([]string)
+		recvElemT = new([]SType)
+		sendValues = new([]ExprValue)
+		for i = 0; i < caseCount; i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				continue
+			}
+			ch = self.genExpr(c.parts[0])
+			elemT = self.typeFromTypeName(chanElementType(ch.typ))
+			entry = self.temp()
+			self.emit("  " + entry + " = getelementptr %meh.select_case, ptr " + cases + ", i64 " + caseIndex.str())
+			// channel
+			chF = self.temp()
+			self.emit("  " + chF + " = getelementptr inbounds %meh.select_case, ptr " + entry + ", i32 0, i32 0")
+			self.emit("  store ptr " + ch.value + ", ptr " + chF + ", align 8")
+			// isSend
+			isSend = "0"
+			if c.text == "send"
+			{
+				isSend = "1"
+			}
+			sendF = self.temp()
+			self.emit("  " + sendF + " = getelementptr inbounds %meh.select_case, ptr " + entry + ", i32 0, i32 1")
+			self.emit("  store i64 " + isSend + ", ptr " + sendF + ", align 8")
+			// sendValue / recvDest
+			sendSlot = "null"
+			recvSlot = "null"
+			if c.text == "send"
+			{
+				val = self.prepareChannelSend(c.more[0], elemT)
+				slotBytes = self.irTypeSize(self.llvmType(elemT))
+				if slotBytes < 8 { slotBytes = 8 }
+				rawSend = self.temp()
+				self.emit("  " + rawSend + " = call i64 @mehfn.coroChannelAlloc(i64 " + slotBytes.str() + ")")
+				append(heapAllocs, rawSend)
+				sendSlot = self.temp()
+				self.emit("  " + sendSlot + " = inttoptr i64 " + rawSend + " to ptr")
+				self.emit("  store " + self.llvmType(elemT) + " " + val.value + ", ptr " + sendSlot + ", align 8")
+				self.channelSelectPayload(rawSend, elemT)
+				append(sendValues, val)
+			}
+			else if c.text == "recv"
+			{
+				slotBytes = self.irTypeSize(self.llvmType(elemT))
+				if slotBytes < 8 { slotBytes = 8 }
+				rawRecv = self.temp()
+				self.emit("  " + rawRecv + " = call i64 @mehfn.coroChannelAlloc(i64 " + slotBytes.str() + ")")
+				append(heapAllocs, rawRecv)
+				recvSlot = self.temp()
+				self.emit("  " + recvSlot + " = inttoptr i64 " + rawRecv + " to ptr")
+				self.storeZero(recvSlot, elemT)
+				self.channelSelectPayload(rawRecv, elemT)
+				append(recvSlots, recvSlot)
+				destName = ""
+				if len(c.extra) > 0
+				{
+					destName = c.extra[0].text
+				}
+				append(recvDests, destName)
+				append(recvElemT, elemT)
+				append(sendValues, new ExprValue("0", makeType(TK.Void)))
+			}
+			sendV = self.temp()
+			self.emit("  " + sendV + " = getelementptr inbounds %meh.select_case, ptr " + entry + ", i32 0, i32 2")
+			self.emit("  store ptr " + sendSlot + ", ptr " + sendV + ", align 8")
+			recvD = self.temp()
+			self.emit("  " + recvD + " = getelementptr inbounds %meh.select_case, ptr " + entry + ", i32 0, i32 3")
+			self.emit("  store ptr " + recvSlot + ", ptr " + recvD + ", align 8")
+			caseIndex = caseIndex + 1
+		}
+		// Call the Meh-owned select policy. The native helper it reaches only
+		// parks and registers the current coroutine when no case is ready.
+		casesAddr = self.temp()
+		self.emit("  " + casesAddr + " = ptrtoint ptr " + cases + " to i64")
+		self.markCoro()
+		result = self.temp()
+		selectFn = "@mehfn.chanSelect"
+		selectArgs = "i64 " + casesAddr + ", i64 " + caseIndex.str() + ", i1 " + hasDefault.str()
+		if caseIndex == 2
+		{
+			selectFn = "@mehfn.chanSelectTwo"
+			selectArgs = "i64 " + casesAddr + ", i1 " + hasDefault.str()
+		}
+		self.emit("  " + result + " = call i64 " + selectFn + "(" + selectArgs + ")")
+		endLabel = self.newLabel("select.end")
+		defaultLabel = self.newLabel("select.default")
+		// Build the dispatch if-chain over the result: each case tests the
+		// result and falls through to the next test, ending at the default.
+		caseIndex = 0
+		recvIdx = 0
+		nextLabel = defaultLabel
+		if caseCount > hasDefault { nextLabel = self.newLabel("select.next") }
+		self.emit("  br label %" + nextLabel)
+		for i = 0; i < caseCount; i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				continue
+			}
+			self.emitBlock(nextLabel)
+			// The next test lands here unless this is the last case, in which
+			// case the fall-through is the default block.
+			target = defaultLabel
+			if !self.lastNonDefault(i, caseCount, n)
+			{
+				target = self.newLabel("select.chain")
+			}
+			nextTest = target
+			caseLabel = self.newLabel("select.case")
+			cmp = self.temp()
+			self.emit("  " + cmp + " = icmp eq i64 " + result + ", " + caseIndex.str())
+			self.emit("  br i1 " + cmp + ", label %" + caseLabel + ", label %" + nextTest)
+			self.emitBlock(caseLabel)
+			self.channelSelectForget(heapAllocs)
+			self.releaseUnselectedChannelSends(sendValues, caseIndex)
+			// Receive destination: load the received value into the variable.
+			if c.text == "recv" and len(recvSlots) > recvIdx and len(recvDests) > recvIdx
+				and len(recvDests[recvIdx]) > 0
+			{
+				dest = recvDests[recvIdx]
+				et = recvElemT[recvIdx]
+				rv = self.temp()
+				self.emit("  " + rv + " = load " + self.llvmType(et) + ", ptr " + recvSlots[recvIdx] + ", align 8")
+				slot = self.slot(dest)
+				// The receive transfers ownership. Coerce to the destination's
+				// declared type and release the previous value by that type, or
+				// a class received into an interface slot writes a pointer where
+				// the {data, itab} pair belongs.
+				destType = self.slotTypes[dest]
+				if destType == nil { destType = et }
+				received = new ExprValue(rv, et)
+				received.owned = true
+				coerced = self.coerceTo(received, destType)
+				if self.isManaged(destType) { self.emitSlotRelease(slot, destType) }
+				self.emit("  store " + self.llvmType(destType) + " " + coerced.value + ", ptr " + slot + ", align 8")
+			}
+			else if c.text == "recv" and len(recvSlots) > recvIdx
+			{
+				rv = self.temp()
+				et = recvElemT[recvIdx]
+				self.emit("  " + rv + " = load " + self.llvmType(et) + ", ptr " + recvSlots[recvIdx] + ", align 8")
+				unused = new ExprValue(rv, et)
+				unused.owned = true
+				self.releaseOwnedTemp(unused)
+			}
+			if c.text == "recv"
+			{
+				recvIdx = recvIdx + 1
+			}
+			for hi = 0; hi < len(heapAllocs); hi += 1
+			{
+				self.emit("  call void @mehfn.coroChannelFree(i64 " + heapAllocs[hi] + ")")
+			}
+			self.pushScope()
+			self.genStatements(c.tail)
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + endLabel)
+			}
+			caseIndex = caseIndex + 1
+			nextLabel = nextTest
+		}
+		// The fall-through label: default case, or straight to end.
+		self.emitBlock(defaultLabel)
+		self.channelSelectForget(heapAllocs)
+		self.releaseUnselectedChannelSends(sendValues, -1)
+		for hi = 0; hi < len(heapAllocs); hi += 1
+		{
+			self.emit("  call void @mehfn.coroChannelFree(i64 " + heapAllocs[hi] + ")")
+		}
+		ranDefault = false
+		if hasDefault > 0
+		{
+			for i = 0; i < caseCount; i += 1
+			{
+				if n.extra[i].text == "default"
+				{
+					self.pushScope()
+					self.genStatements(n.extra[i].tail)
+					self.popScope()
+					if !self.terminated
+					{
+						self.emit("  br label %" + endLabel)
+					}
+					ranDefault = true
+				}
+			}
+		}
+		if !ranDefault
+		{
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(endLabel)
+	}
+
+	// lastNonDefault reports whether i is the last non-default case index.
+	fn lastNonDefault(i:int64, caseCount:int64, n:Node) bool
+	{
+		for j = i + 1; j < caseCount; j += 1
+		{
+			if n.extra[j].text != "default"
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+
+	// genCallIndirect dispatches a call through a function value, loading the
+	// invoke pointer from the itab and calling it with the data slot first.
+}

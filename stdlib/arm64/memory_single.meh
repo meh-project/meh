@@ -1,0 +1,237 @@
+@mod arm64
+
+const LDR:int64 = 160
+const STR:int64 = 161
+const LDRB:int64 = 162
+const STRB:int64 = 163
+const LDRH:int64 = 164
+const STRH:int64 = 165
+const LDRSB:int64 = 166
+const LDRSH:int64 = 167
+const LDRSW:int64 = 168
+
+const UnsignedOffset:int64 = 1
+const UnscaledOffset:int64 = 2
+const PreIndex:int64 = 3
+const PostIndex:int64 = 4
+const RegisterOffset:int64 = 5
+
+// MemoryOperand keeps byte offsets and index extension separate from data
+// width. Base is always Xn/SP. RegisterOffset uses index and extension;
+// scaled retains the architectural S bit, even for byte accesses where both
+// choices shift by zero. Other modes require no index/extension/scaled fields.
+class MemoryOperand
+{
+	base:Register
+	index:Register
+	mode:int64
+	offset:int64
+	extension:int64
+	scaled:bool
+	fn init(base:Register, mode:int64, offset:int64)
+	{
+		self.base = base; self.mode = mode; self.offset = offset
+	}
+}
+
+fn singleMemoryInstruction(i:Instruction) bool { ret i.opcode >= LDR and i.opcode <= LDRSW }
+
+fn validateAddressedMemoryOperands(i:Instruction) error
+{
+	if i.rn != nil or i.rm != nil or i.immediate != 0 or i.condition != 0 or i.bit != 0 or i.shift != 0 or i.shiftKind != 0 or i.extension != 0
+	{
+		ret instructionError("unexpected load/store operand")
+	}
+	if i.memory == nil or !validGPR(i.memory.base, 64, true, false) { ret instructionError("invalid load/store base register") }
+	ret nil
+}
+
+fn memoryScale(bytes:int64) int64
+{
+	scale = int64(0)
+	for bytes > 1 { scale += 1; bytes /= 2 }
+	ret scale
+}
+
+// Return the common size/V/opc fields and the access size in bytes.
+fn singleMemoryControl(i:Instruction) int64, int64, error
+{
+	r = i.rd
+	if r == nil { ret 0, 0, instructionError("missing memory data register") }
+	if r.kind == RegisterSIMD
+	{
+		if (i.opcode != LDR and i.opcode != STR) or !validSIMD(r) { ret 0, 0, instructionError("invalid SIMD memory data register") }
+		bytes = r.width / 8
+		size = memoryScale(bytes)
+		opc = int64(0)
+		if i.opcode == LDR { opc = 1 }
+		if bytes == 16 { size = 0; opc += 2 }
+		ret (size << 30) | 0x04000000 | (opc << 22), bytes, nil
+	}
+	if !validGPR(r, r.width, false, true) { ret 0, 0, instructionError("invalid memory data register role or width") }
+	bytes = r.width / 8
+	opc = int64(1)
+	if i.opcode == STR or i.opcode == STRB or i.opcode == STRH { opc = 0 }
+	if i.opcode == LDRB or i.opcode == STRB or i.opcode == LDRH or i.opcode == STRH
+	{
+		if r.width != 32 { ret 0, 0, instructionError("byte/halfword transfer requires a W register") }
+		bytes = 1
+		if i.opcode == LDRH or i.opcode == STRH { bytes = 2 }
+	}
+	else if i.opcode == LDRSB or i.opcode == LDRSH
+	{
+		bytes = 1
+		if i.opcode == LDRSH { bytes = 2 }
+		opc = 2
+		if r.width == 32 { opc = 3 }
+	}
+	else if i.opcode == LDRSW
+	{
+		if r.width != 64 { ret 0, 0, instructionError("signed word load requires an X register") }
+		bytes = 4; opc = 2
+	}
+	ret (memoryScale(bytes) << 30) | (opc << 22), bytes, nil
+}
+
+fn encodeSingleMemory(i:Instruction) uint32, error
+{
+	control, bytes, err = singleMemoryControl(i)
+	if err != nil { ret 0, err }
+	err = validateAddressedMemoryOperands(i)
+	if err != nil { ret 0, err }
+	m = i.memory
+	word = control | (m.base.number << 5) | i.rd.number
+	if m.mode == RegisterOffset
+	{
+		if m.offset != 0 { ret 0, instructionError("unexpected register-offset displacement") }
+		if m.extension != UXTW and m.extension != UXTX and m.extension != SXTW and m.extension != SXTX
+		{
+			ret 0, instructionError("invalid memory index extension")
+		}
+		indexWidth = int64(64)
+		if m.extension == UXTW or m.extension == SXTW { indexWidth = 32 }
+		if !validGPR(m.index, indexWidth, false, true) { ret 0, instructionError("invalid memory index register") }
+		word |= 0x38200800 | (m.index.number << 16) | (m.extension << 13)
+		if m.scaled { word |= 0x00001000 }
+	}
+	else
+	{
+		if m.index != nil or m.extension != 0 or m.scaled { ret 0, instructionError("unexpected immediate-offset index operand") }
+		if m.mode == UnsignedOffset
+		{
+			if m.offset < 0 or m.offset % bytes != 0 or m.offset / bytes > 4095 { ret 0, instructionError("unaligned or out-of-range scaled memory offset") }
+			word |= 0x39000000 | ((m.offset / bytes) << 10)
+		}
+		else if m.mode == UnscaledOffset or m.mode == PreIndex or m.mode == PostIndex
+		{
+			field, fieldErr = signedField(m.offset, 9, 1)
+			if fieldErr != nil { ret 0, fieldErr }
+			word |= 0x38000000 | (field << 12)
+			if m.mode == PreIndex { word |= 0x00000c00 }
+			if m.mode == PostIndex { word |= 0x00000400 }
+			if m.mode != UnscaledOffset and i.rd.kind != RegisterSIMD and m.base.number != 31 and m.base.number == i.rd.number
+			{
+				ret 0, instructionError("load/store writeback overlaps data register")
+			}
+		}
+		else { ret 0, instructionError("unsupported load/store address mode") }
+	}
+	ret uint32(word), nil
+}
+
+fn decodeSingleMemory(encoded:uint32) Instruction, error
+{
+	word = int64(encoded)
+	size = (word >> 30) & 3
+	opc = (word >> 22) & 3
+	vector = (word & 0x04000000) != 0
+	i = new Instruction
+	if vector
+	{
+		if opc >= 2 and size != 0 { ret nil, instructionError("reserved SIMD load/store size") }
+		width = int64(8) << size
+		if opc >= 2 { width = 128 }
+		i.opcode = STR
+		if (opc & 1) != 0 { i.opcode = LDR }
+		i.rd = SIMD(word & 31, width)
+	}
+	else
+	{
+		width = int64(32)
+		if size == 3 { width = 64 }
+		if opc <= 1
+		{
+			i.opcode = STR
+			if opc == 1 { i.opcode = LDR }
+			if size == 0 { i.opcode += LDRB - LDR }
+			if size == 1 { i.opcode += LDRH - LDR }
+		}
+		else if size <= 1
+		{
+			i.opcode = LDRSB + size
+			width = 64
+			if opc == 3 { width = 32 }
+		}
+		else if size == 2 and opc == 2 { i.opcode = LDRSW; width = 64 }
+		else { ret nil, instructionError("unsupported or reserved load/store operation") }
+		i.rd = decodedGPR(word & 31, width, false)
+	}
+	_, bytes, controlErr = singleMemoryControl(i)
+	if controlErr != nil { ret nil, controlErr }
+	m = new MemoryOperand(decodedGPR((word >> 5) & 31, 64, true), UnsignedOffset, 0)
+	if (word & 0x01000000) != 0 { m.offset = ((word >> 10) & 4095) * bytes }
+	else if (word & 0x00200000) != 0
+	{
+		if (word & 0x00000c00) != 0x00000800 { ret nil, instructionError("reserved register-offset load/store") }
+		m.mode = RegisterOffset
+		m.extension = (word >> 13) & 7
+		indexWidth = int64(64)
+		if m.extension == UXTW or m.extension == SXTW { indexWidth = 32 }
+		m.index = decodedGPR((word >> 16) & 31, indexWidth, false)
+		m.scaled = (word & 0x00001000) != 0
+	}
+	else
+	{
+		mode = (word >> 10) & 3
+		m.mode = UnscaledOffset
+		if mode == 1 { m.mode = PostIndex }
+		if mode == 3 { m.mode = PreIndex }
+		if mode == 2 { ret nil, instructionError("unsupported unprivileged load/store mode") }
+		m.offset = signedValue((word >> 12) & 511, 9)
+	}
+	i.memory = m
+	check, err = encodeSingleMemory(i)
+	if err != nil or check != encoded { ret nil, instructionError("reserved or constrained load/store encoding") }
+	ret i, nil
+}
+
+fn formatSingleMemory(i:Instruction) string
+{
+	m = i.memory
+	names = ["ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh", "ldrsw"]
+	if m.mode == UnscaledOffset { names = ["ldur", "stur", "ldurb", "sturb", "ldurh", "sturh", "ldursb", "ldursh", "ldursw"] }
+	address = "[" + registerName(m.base)
+	if m.mode == RegisterOffset
+	{
+		address += ", " + registerName(m.index)
+		if m.extension != UXTX or m.scaled
+		{
+			extensions = ["", "", "uxtw", "lsl", "", "", "sxtw", "sxtx"]
+			address += ", " + extensions[m.extension]
+			if m.scaled
+			{
+				_, bytes, _ = singleMemoryControl(i)
+				address += " #" + memoryScale(bytes).str()
+			}
+		}
+		address += "]"
+	}
+	else if m.mode == PostIndex { address += "], #" + m.offset.str() }
+	else
+	{
+		if m.offset != 0 or m.mode == PreIndex { address += ", #" + m.offset.str() }
+		address += "]"
+		if m.mode == PreIndex { address += "!" }
+	}
+	ret names[i.opcode - LDR] + " " + registerName(i.rd) + ", " + address
+}

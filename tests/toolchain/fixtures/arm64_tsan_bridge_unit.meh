@@ -1,0 +1,77 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+@inc ./reloccheck
+
+class Arm64State { tsanUserFunction:bool; error:string }
+fn requireBridge(ok:bool, message:string) { if !ok { eprintln("ARM64 sanitizer bridges: " + message); exit(1) } }
+fn bridgeReference(name:string, callback:string) string
+{
+	text = ".p2align 2\n_meh.tsan." + name + ".bridge:\n  sub sp, sp, #688\n"
+	for i = 0; i < 18; i += 2 { text += "  stp x" + i.str() + ", x" + (i + 1).str() + ", [sp, #" + (i * 8).str() + "]\n" }
+	text += "  str x30, [sp, #152]\n"
+	for i = 0; i < 32; i += 2 { text += "  stp q" + i.str() + ", q" + (i + 1).str() + ", [sp, #" + (160 + i * 16).str() + "]\n" }
+	text += "  mrs x9, nzcv\n  str x9, [sp, #672]\n"
+	if name != "func.exit" { text += "  ldr x0, [sp]\n" }
+	if name != "func.entry" and name != "func.exit" { text += "  ldr x1, [sp, #152]\n" }
+	text += "  bl " + callback + "\n  ldr x9, [sp, #672]\n  msr nzcv, x9\n"
+	for i = 30; i >= 0; i -= 2 { text += "  ldp q" + i.str() + ", q" + (i + 1).str() + ", [sp, #" + (160 + i * 16).str() + "]\n" }
+	text += "  ldr x30, [sp, #152]\n"
+	for i = 18; i > 0; i -= 2 { text += "  ldp x" + (i - 2).str() + ", x" + (i - 1).str() + ", [sp, #" + ((i - 2) * 8).str() + "]\n" }
+	ret text + "  add sp, sp, #688\n  ret\n"
+}
+fn main()
+{
+	s = new Arm64State
+	for code = [arm64TsanFunctionEntryCode(-1, s), arm64TsanFunctionExitCode(s)] { requireBridge(code.complete and len(code.parts) == 0 and s.error == "", "disabled hooks skip lowering") }
+	s.tsanUserFunction = true
+	for offset = [int64(-8), int64(1), int64(16777216), int64(9223372036854775807)]
+	{
+		code = arm64TsanFunctionEntryCode(offset, s); requireBridge(s.error != "" and len(code.parts) == 0, "entry displacement rejected"); s.error = ""
+	}
+	p = new arm64obj.Program
+	section = new arm64obj.OutputSection("__TEXT", "__text"); section.flags = 0x80000400; section.alignment = 2; append(p.sections, section)
+	code = arm64TsanBridgesCode(); declarations = ""; reference = ""
+	names = ["read1", "write1", "read2", "write2", "read4", "write4", "read8", "write8", "read16", "write16", "func.entry", "func.exit"]
+	callbacks = ["___tsan_read1_pc", "___tsan_write1_pc", "___tsan_read2_pc", "___tsan_write2_pc", "___tsan_read4_pc", "___tsan_write4_pc", "___tsan_read8_pc", "___tsan_write8_pc", "___tsan_read16_pc", "___tsan_write16_pc", "___tsan_func_entry", "___tsan_func_exit"]
+	for index, name = names
+	{
+		symbol = new macho.Symbol; symbol.name = "_meh.tsan." + name + ".bridge"; symbol.kind = macho.SymbolSection; symbol.external = true; append(p.symbols, symbol)
+		declarations += ".globl " + symbol.name + "\n"
+		symbol = new macho.Symbol; symbol.name = callbacks[index]; symbol.external = true; append(p.symbols, symbol)
+		reference += bridgeReference(name, callbacks[index])
+	}
+	for index, offset = [int64(0), int64(8), int64(32760), int64(32768), int64(16777208)]
+	{
+		label = "Lbridge_entry" + index.str(); arm64CodeAppend(code, arm64CodeItems([arm64obj.Label(label)]))
+		arm64CodeAppend(code, arm64TsanFunctionEntryCode(offset, s)); arm64CodeAppend(code, arm64TsanFunctionExitCode(s))
+		reference += label + ":\n"
+		if offset <= 32760 { reference += "  ldr x0, [sp, #" + offset.str() + "]\n" }
+		else
+		{
+			reference += "  mov x9, sp\n"
+			if offset / 4096 > 0 { reference += "  add x9, x9, #" + (offset / 4096).str() + ", lsl #12\n" }
+			if offset % 4096 > 0 { reference += "  add x9, x9, #" + (offset % 4096).str() + "\n" }
+			reference += "  ldr x0, [x9]\n"
+		}
+		reference += "  bl _meh.tsan.func.entry.bridge\n  bl _meh.tsan.func.exit.bridge\n"
+	}
+	items, err = arm64CodeItemsResult(code); requireBridge(err == nil and code.complete and s.error == "", "bridges and hooks remain structured"); section.items = items
+	for item = items
+	{
+		if item.kind != arm64obj.ItemInstruction { continue }
+		for register = [item.instruction.rd, item.instruction.rn, item.instruction.rm, item.instruction.rt2]
+		{
+			requireBridge(register == nil or register.kind != arm64.RegisterGPR or register.number != 18, "platform register is untouched")
+		}
+	}
+	data, err = arm64obj.Encode(p); requireBridge(err == nil, "encode bridge objects")
+	text, err = arm64NativeProgramAssembly(p); if err != nil { eprintln("{}", err) }; requireBridge(err == nil, "format structured bridges")
+	header = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n" + declarations
+	output = Envstr("MEH_TSAN_BRIDGE_OUTPUT", ""); requireBridge(output != "", "output path")
+	requireBridge(Writefile(output + ".s", text) == nil and Writefile(output + ".reference.s", header + reference) == nil and Writefile(output + ".o", str(data)) == nil, "write controls")
+	control = Envstr("MEH_TSAN_BRIDGE_CONTROL", ""); if control != "" { reloccheck.Verify(data, control) }
+	println("ARM64 sanitizer bridges: symbols, frames, register roles and entry limits passed")
+}

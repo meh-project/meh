@@ -1,0 +1,237 @@
+@inc io
+
+// Byte-list slices are copies, so their data pointer distinguishes forwarding
+// the original Copy buffer from producing a slice.
+@unsafe
+fn byteDataAddress(buf:[]byte) uint64
+{
+	ret rawLoadPtr(rawAddr(buf), 24)
+}
+
+class MemoryReader
+{
+	data:[]byte
+	pos:int64
+	inputAddress:uint64
+	chunkSize:int64
+	failAt:int64
+	fn init(value:string)
+	{
+		self.data = strbytes(value)
+		self.pos = 0
+		self.inputAddress = 0
+		self.chunkSize = 0
+		self.failAt = -1
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if self.failAt >= 0 and self.pos >= self.failAt { ret 0, error("read failed") }
+		if self.pos >= len(self.data)
+		{
+			ret 0, nil
+		}
+		take = len(buf)
+		if self.chunkSize > 0 and self.chunkSize < take { take = self.chunkSize }
+		if self.failAt >= 0 and self.failAt - self.pos < take { take = self.failAt - self.pos }
+		if len(self.data) - self.pos < take
+		{
+			take = len(self.data) - self.pos
+		}
+		for i = 0; i < take; i += 1
+		{
+			buf[i] = self.data[self.pos + i]
+		}
+		self.inputAddress = byteDataAddress(buf)
+		self.pos = self.pos + take
+		ret take, nil
+	}
+}
+
+class FullBufferReader
+{
+	done:bool
+	inputAddress:uint64
+	fn init()
+	{
+		self.done = false
+		self.inputAddress = 0
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if self.done
+		{
+			ret 0, nil
+		}
+		for i = 0; i < len(buf); i += 1
+		{
+			buf[i] = 65
+		}
+		self.inputAddress = byteDataAddress(buf)
+		self.done = true
+		ret len(buf), nil
+	}
+}
+
+class RecordingWriter
+{
+	limit:int64
+	calls:int64
+	firstLength:int64
+	secondLength:int64
+	total:int64
+	firstDataAddress:uint64
+	secondDataAddress:uint64
+	fn init(limit:int64)
+	{
+		self.limit = limit
+		self.calls = 0
+		self.firstLength = 0
+		self.secondLength = 0
+		self.total = 0
+		self.firstDataAddress = 0
+		self.secondDataAddress = 0
+	}
+	fn write(buf:[]byte) int64, error
+	{
+		self.calls = self.calls + 1
+		if self.calls == 1
+		{
+			self.firstLength = len(buf)
+			self.firstDataAddress = byteDataAddress(buf)
+		}
+		else if self.calls == 2
+		{
+			self.secondLength = len(buf)
+			self.secondDataAddress = byteDataAddress(buf)
+		}
+		written = len(buf)
+		if written > self.limit
+		{
+			written = self.limit
+		}
+		self.total = self.total + written
+		ret written, nil
+	}
+}
+
+// RetainedWriter holds a managed class reference while it is passed through
+// io.Writer. This exercises interface ownership during io.Copy.
+class RetainedWriter
+{
+	writer:RecordingWriter
+	fn init(limit:int64)
+	{
+		self.writer = new RecordingWriter(limit)
+	}
+	fn write(buf:[]byte) int64, error
+	{
+		written, writeErr = self.writer.write(buf)
+		ret written, writeErr
+	}
+}
+
+class InvalidCountReader
+{
+	remaining:int64
+	count:int64
+	fn init(prefix:int64, count:int64) { self.remaining = prefix; self.count = count }
+	fn read(buf:[]byte) int64, error
+	{
+		if self.remaining > 0 { buf[0] = 65; self.remaining -= 1; ret 1,nil }
+		ret self.count,nil
+	}
+}
+
+fn testInvalidReadCounts()
+{
+	// Exercise the ordinary read and both zero-limit and exact-limit EOF
+	// probes, preserving any valid prefix when the reader violates its contract.
+	limits = [int64(0),1,1]; prefixes = [int64(0),0,1]
+	for i, limit = limits
+	{
+		for count = [int64(-1),2]
+		{
+			expected = ""; if prefixes[i] > 0 { expected = "A" }
+			text, e = io.ReadAmount(new InvalidCountReader(prefixes[i],count),limit)
+			if text != expected or e == nil or e.str() != "io: reader returned an invalid byte count"
+			{ eprintln("ReadAmount invalid count {} at limit {}: {}",count,limit,e); exit(20+i) }
+			data, e = io.ReadAmountBytes(new InvalidCountReader(prefixes[i],count),limit)
+			if str(data,0,len(data)) != expected or e == nil or e.str() != "io: reader returned an invalid byte count"
+			{ eprintln("ReadAmountBytes invalid count {} at limit {}: {}",count,limit,e); exit(30+i) }
+		}
+	}
+}
+
+fn main()
+{
+	testInvalidReadCounts()
+	println("io ok")
+	r = new MemoryReader("hello")
+	out, e = io.ReadAmount(r, 5)
+	if e != nil or out != "hello"
+	{
+		exit(1)
+	}
+	r2 = new MemoryReader("hello")
+	out2, e2 = io.ReadAmount(r2, 3)
+	if e2 == nil or out2 != "hel"
+	{
+		exit(2)
+	}
+	// Short reads accumulate before an error; preserve the partial result.
+	expected = ["", "he", "hello"]
+	for i, failAt = [0, 2, 5]
+	{
+		reader = new MemoryReader("hello")
+		reader.chunkSize = 2
+		reader.failAt = failAt
+		partial, readErr = io.ReadAmount(reader, 8)
+		if partial != expected[i] or readErr == nil or readErr.str() != "read failed" { exit(10 + i) }
+	}
+	r4 = new MemoryReader("bytes")
+	out4, e4 = io.ReadAllBytes(r4)
+	if e4 != nil or str(out4, 0, len(out4)) != "bytes"
+	{
+		exit(4)
+	}
+	shortReader = new MemoryReader("hello")
+	shortWriter = new RecordingWriter(32768)
+	shortReadCount, shortReadErr = io.Copy(shortWriter, shortReader)
+	if shortReadErr != nil or shortReadCount != 5 or shortWriter.calls != 1 or shortWriter.firstLength != 5 or shortWriter.firstDataAddress == shortReader.inputAddress or shortWriter.total != 5
+	{
+		exit(3)
+	}
+	fullReader = new FullBufferReader
+	fullWriter = new RecordingWriter(32768)
+	fullCount, fullErr = io.Copy(fullWriter, fullReader)
+	if fullErr != nil or fullCount != 32768 or fullWriter.calls != 1 or fullWriter.firstLength != 32768 or fullWriter.firstDataAddress != fullReader.inputAddress or fullWriter.total != 32768
+	{
+		exit(7)
+	}
+	shortWriteReader = new FullBufferReader
+	shortWriteWriter = new RecordingWriter(2)
+	shortWriteCount, shortWriteErr = io.Copy(shortWriteWriter, shortWriteReader)
+	if shortWriteErr != nil or shortWriteCount != 32768 or shortWriteWriter.firstLength != 32768 or shortWriteWriter.firstDataAddress != shortWriteReader.inputAddress or shortWriteWriter.secondLength != 32766 or shortWriteWriter.secondDataAddress == shortWriteReader.inputAddress or shortWriteWriter.calls <= 1
+	{
+		exit(8)
+	}
+	r5 = new MemoryReader("discarded")
+	discard = io.Discard()
+	n5, e5 = io.Copy(discard, r5)
+	if e5 != nil or n5 != 9
+	{
+		exit(5)
+	}
+	retainedReader = new MemoryReader("owned")
+	retainedWriter = new RetainedWriter(32768)
+	retainedCount, retainedErr = io.Copy(retainedWriter, retainedReader)
+	if retainedErr != nil or retainedCount != 5 or retainedWriter.writer.total != 5
+	{
+		exit(9)
+	}
+	written, e6 = discard.write(strbytes("all"))
+	if e6 != nil or written != 3
+	{
+		exit(6)
+	}
+}

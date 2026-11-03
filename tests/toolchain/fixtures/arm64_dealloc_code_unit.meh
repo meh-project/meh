@@ -1,0 +1,171 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot strings
+
+class DeallocField { typ:SType; offset:int64; weak:bool }
+class DeallocCase { fields:[]DeallocField; fn init() { self.fields = new([]DeallocField) } }
+class DeallocInfo
+{
+	isClass:bool; isVariant:bool; isUnion:bool
+	fields:[]DeallocField; variantCases:[]DeallocCase
+	fn init() { self.fields = new([]DeallocField); self.variantCases = new([]DeallocCase) }
+}
+mut deallocTrace:[]string
+fn deallocString(t:SType) bool { ret t.kind == TK.Str }
+fn deallocWeak(info:DeallocInfo, index:int64) bool { ret info.fields[index].weak }
+fn deallocOffset(info:DeallocInfo, index:int64, s:Arm64State) int64 { ret info.fields[index].offset }
+fn deallocPair(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.name == "pair" }
+fn deallocWide(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and HasPrefix(t.name, "wide") }
+fn deallocCapture(t:SType, s:Arm64State) bool { ret t.name == "wide-capture" }
+fn deallocCollectionType(t:SType) bool { ret t.kind == TK.List }
+fn deallocCollection(t:SType, s:Arm64State) bool { ret deallocCollectionType(t) }
+fn deallocClass(t:SType, s:Arm64State) bool { ret t.kind == TK.Class }
+fn deallocClassManaged(t:SType, s:Arm64State) bool { ret deallocClass(t, s) }
+fn deallocInterface(t:SType, s:Arm64State) bool { ret t.kind == TK.Interface }
+fn deallocRecord(t:SType, s:Arm64State) bool { ret t.kind == TK.Struct }
+fn deallocStride(t:SType) int64 { if t.kind == TK.Bool { ret 1 }; if t.kind == TK.Interface { ret 16 }; ret 8 }
+fn deallocScalar(info:DeallocInfo) bool
+{
+	for c = info.variantCases { for field = c.fields { if field.typ.kind != TK.Int and field.typ.kind != TK.Bool and field.typ.kind != TK.Float { ret false } } }
+	ret true
+}
+fn deallocHook(name:string, s:Arm64State) Arm64Code
+{
+	append(deallocTrace, name + "@" + s.nextLabel.str())
+	label = "Ldealloc_hook_" + s.nextLabel.str(); s.nextLabel += 1
+	ret arm64CodeJoin([arm64LabelCode(label), arm64CallCode("_dealloc_" + name)])
+}
+fn deallocReleaseCollectionCode(t:SType, s:Arm64State) Arm64Code { ret deallocHook("collection", s) }
+fn deallocReleaseClassCode(t:SType, s:Arm64State) Arm64Code { ret deallocHook("class", s) }
+fn deallocReleaseRecordCode(t:SType, s:Arm64State) Arm64Code { ret deallocHook("record", s) }
+fn deallocReleaseInterfaceCode(s:Arm64State) Arm64Code { ret deallocHook("interface", s) }
+fn deallocReferenceCode(t:SType, s:Arm64State) Arm64Code
+{
+	if deallocString(t) { ret arm64CallCode("_dealloc_string") }
+	if deallocRecord(t, s) { ret deallocReleaseRecordCode(t, s) }
+	if deallocClass(t, s) { ret deallocReleaseClassCode(t, s) }
+	ret deallocReleaseCollectionCode(t, s)
+}
+fn deallocField(kind:int64, offset:int64, name:string) DeallocField
+{
+	field = new DeallocField; field.typ = castType(kind, 64); field.typ.name = name; field.offset = offset
+	if kind == TK.Tuple { field.typ.lanes = [castType(TK.Str, 64), castType(TK.Class, 64)] }
+	ret field
+}
+fn deallocCase(fields:[]DeallocField) DeallocCase { c = new DeallocCase; c.fields = fields; ret c }
+fn deallocBinding(name:string) macho.Symbol
+{
+	symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true; ret symbol
+}
+fn deallocAliasInvalid()
+{
+	section = arm64GeneratedTextSection()
+	for aliases = [[""], ["bad name"], ["_body"], ["_alias", "_alias"]]
+	{
+		requireCode(arm64AppendGeneratedFunctionAliases(section, "_body", aliases, new Arm64Code) != nil and len(section.items) == 0, "invalid aliases fail without mutation")
+	}
+	requireCode(arm64AppendGeneratedFunctionAliases(section, "_body", ["_alias"], new Arm64Code) == nil, "retain alias and private entry")
+	text, err = arm64GeneratedSectionsTextWithSymbols([section], [deallocBinding("_alias")])
+	requireCode(err == nil and text == ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n.globl _alias\n_alias:\n_body:\n", "alias declaration precedes its same-address entry label")
+	for symbols = [[deallocBinding("_missing")], [deallocBinding("_alias"), deallocBinding("_alias")]]
+	{
+		text, err = arm64GeneratedSectionsTextWithSymbols([section], symbols); requireCode(err != nil and text == "", "missing/duplicate alias binding is reported")
+	}
+	bad = deallocBinding("_alias"); bad.descriptor = 1
+	text, err = arm64GeneratedSectionsTextWithSymbols([section], [bad]); requireCode(err != nil and text == "", "unsupported binding attributes are reported")
+}
+fn deallocAddressFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""
+	for offset = [int64(0), 4095, 4096, 16773120]
+	{
+		s = new Arm64State; code = arm64DeallocWeakAddressCode(offset, s)
+		requireCode(s.error == "" and code.complete, "weak slot immediate boundary")
+		reference += normaliseFunction(program, items, "_dealloc_address_" + offset.str(), code, "  add x0, x0, #" + offset.str() + "\n")
+	}
+	for offset = [int64(-1), 4097, 16777216, 9223372036854775807]
+	{
+		s = new Arm64State; code = arm64DeallocWeakAddressCode(offset, s); requireCode(len(s.error) > 0 and len(code.parts) == 0, "unencodable weak slot immediate")
+	}
+	ret reference
+}
+fn deallocFragments(program:arm64obj.Program, items:[]arm64obj.Item, state:Arm64State) string
+{
+	deallocAliasInvalid(); reference = ""; start = len(state.generatedSections)
+	for index = 0; index < 12; index += 1
+	{
+		info = new DeallocInfo; info.isClass = index == 0 or index == 1 or index == 9 or index == 11
+		deinit = ""; if index == 1 or index == 4 { deinit = "_dealloc_deinit" }
+		if index == 1
+		{
+			weak = deallocField(TK.Class, 16, "weak"); weak.weak = true
+			info.fields = [deallocField(TK.Int, 8, "scalar"), weak, deallocField(TK.Str, 24, "string"), deallocField(TK.List, 32, "list"), deallocField(TK.Class, 40, "class"),
+				deallocField(TK.Struct, 48, "record"), deallocField(TK.Interface, 56, "interface"), deallocField(TK.Tuple, 72, "pair"), deallocField(TK.Tuple, 96, "wide-capture")]
+		}
+		if index == 3 { info.fields = [deallocField(TK.Str, 0, "string"), deallocField(TK.Interface, 8, "interface")] }
+		if index == 4 { info.fields = [deallocField(TK.Str, 0, "string")] }
+		if index == 5 { info.isUnion = true; info.fields = [deallocField(TK.Int, 0, "scalar")] }
+		if index == 6
+		{
+			info.isVariant = true
+			info.variantCases = [new DeallocCase, deallocCase([deallocField(TK.Bool, 0, "flag"), deallocField(TK.Str, 0, "text"), deallocField(TK.Class, 0, "class")]),
+				deallocCase([deallocField(TK.List, 0, "list"), deallocField(TK.Interface, 0, "interface")]), deallocCase([deallocField(TK.Int, 0, "number"), deallocField(TK.Float, 0, "float")])]
+		}
+		if index == 7 { info.isVariant = true; info.variantCases = [deallocCase([deallocField(TK.Bool, 0, "flag"), deallocField(TK.Int, 0, "number")])] }
+		if index == 8 { info.fields = [deallocField(TK.Str, 32760, "string")] }
+		if index == 9 { weak = deallocField(TK.Class, 4096, "weak"); weak.weak = true; info.fields = [weak] }
+		if index == 10 { info.fields = [deallocField(TK.Tuple, 32752, "pair")] }
+		if index == 11 { info.fields = [deallocField(TK.Tuple, 8, "wide-plain")] }
+		name = "_dealloc_body_" + index.str(); alias = "_dealloc_alias_" + index.str()
+		current = new Arm64State; current.nextLabel = 2000 + index * 50; deallocTrace = new([]string)
+		body = arm64ClassDeallocCode(info, name, deinit, current)
+		text = arm64CodeText(body)
+		if current.error != "" or !body.complete or !HasSuffix(text, "  ldp x0, x30, [sp], #16\n  b \"_dealloc_raw_free\"\n")
+		{ eprintln("destructor {}: {}\n{}", index, current.error, text) }
+		requireCode(current.error == "" and body.complete and HasSuffix(text, "  ldp x0, x30, [sp], #16\n  b \"_dealloc_raw_free\"\n"), "destructor restores owned storage before its final free")
+		if index == 1
+		{
+			requireCode(Count(text, "bl _dealloc_deinit") == 1 and Count(text, "bl _dealloc_weak_clear") == 1 and Count(text, "bl _dealloc_weak_nil") == 1, "deinit and weak cleanup occur once")
+			requireCode(Contains(text, "  ldr x0, [x9, #24]\n  str xzr, [x9, #24]\n  bl _dealloc_string\n"), "string field is cleared before release")
+			requireCode(Contains(text, "  str xzr, [x9, #56]\n  ldr x1, [x9, #64]\n  str xzr, [x9, #64]\n"), "both interface words are cleared before release")
+			requireCode(Count(text, "bl _dealloc_string") == 3, "pair and captured wide tuple leaves are released")
+			tracked = new Arm64State; tracked.usesCoroutines = true
+			trackedBody = arm64ClassTeardownCode(info, name + "_tracked", deinit, tracked, false); trackedText = arm64CodeText(trackedBody)
+			requireCode(tracked.error == "" and trackedBody.complete and Contains(trackedText, "[sp, #-32]!") and Count(trackedText, "bl _mehfn.beginOwnedTeardown") == 1 and Count(trackedText, "bl _mehfn.endOwnedTeardown") == 1, "tracked teardown brackets child cleanup with a rooted registration")
+			finish = new Arm64State; finish.usesCoroutines = true
+			finishBody = arm64ClassTeardownCode(info, name + "_finish", deinit, finish, true); finishText = arm64CodeText(finishBody)
+			requireCode(finish.error == "" and finishBody.complete and !Contains(finishText, "OwnedTeardown") and !Contains(finishText, "bl _dealloc_deinit") and Contains(finishText, "bl _dealloc_string"), "finish resumes remaining fields without registering again or repeating deinit")
+		}
+		if index == 6 { requireCode(IndexOf(text, "str xzr") >= 0 and IndexOf(text, "str xzr") < IndexOf(text, "bl _dealloc_string") and Contains(text, ".payload.3:"), "variant cleanup retains tag dispatch and clears its unaligned managed payload before release") }
+		if index == 7 or index == 11 { requireCode(len(deallocTrace) == 0, "scalar variants and unmanaged wide tuples have no leaf releases") }
+		aliases = [alias]; if index == 1 { append(aliases, alias + "_extra") }
+		section = arm64GeneratedTextSection()
+		requireCode(arm64AppendGeneratedFunctionAliases(section, name, aliases, body) == nil, "retain destructor aliases and body")
+		append(state.generatedSections, section)
+		prefix = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n"
+		for exported = aliases { append(state.generatedSymbols, deallocBinding(exported)); prefix += ".globl " + exported + "\n" + exported + ":\n" }
+		// Independent assemblers still validate every emitted instruction and relocation.
+		reference += prefix + name + ":\n" + text
+	}
+	returnText, textError = arm64GeneratedSectionsTextWithSymbols(state.generatedSections[start:], state.generatedSymbols)
+	requireCode(textError == nil and len(returnText) > 0, "optional alias view covers all generated bindings")
+	ret reference
+}
+fn deallocAliasBindings(program:arm64obj.Program)
+{
+	object, err = arm64obj.BuildObject(program); requireCode(err == nil, "lay out native destructor aliases")
+	for index = 0; index < 12; index += 1
+	{
+		body:macho.Symbol = nil; aliases = new([]macho.Symbol)
+		for symbol = object.symbols
+		{
+			if symbol.name == "_dealloc_body_" + index.str() { body = symbol }
+			if symbol.name == "_dealloc_alias_" + index.str() or symbol.name == "_dealloc_alias_" + index.str() + "_extra" { append(aliases, symbol) }
+		}
+		requireCode(body != nil and !body.external and body.kind == macho.SymbolSection, "destructor internal entry remains private")
+		count = int64(1); if index == 1 { count = 2 }; requireCode(len(aliases) == count, "retain every exported destructor alias")
+		for alias = aliases { requireCode(alias.external and alias.kind == macho.SymbolSection and alias.section == body.section and alias.value == body.value, "alias shares the private entry address and preserves external binding") }
+	}
+}

@@ -1,0 +1,146 @@
+@mod mehc
+@dot os
+@inc binary
+@inc crypto
+@inc test
+mut CompilerPath:string
+mut StdlibPath:string
+mut Source:string
+mut Scenario:string
+mut Warnings:int64
+mut RecordReads:int64
+mut StreamSize:int64
+mut StreamReads:int64
+mut StreamCloses:int64
+fn diagnosticMessage(message:string) { Warnings += 1 }
+fn dirOf(path:string) string { ret Dir(path) }
+fn libraryNameFromOutput(path:string) string { ret "unused" }
+fn artifactMatchesTarget(data:[]byte, triple:string) bool { ret len(data) > 0 }
+fn linkedImageMatchesTarget(data:[]byte, triple:string, shared:bool) bool { ret artifactMatchesTarget(data, triple) }
+fn proofReadfile(path:string) string, error
+{
+	if Scenario == "source" and path == Source { ret "", error("injected source read failure") }
+	if Scenario == "dsl" and path == StdlibPath + "/mehk/mehk.meh" { ret "", error("injected DSL read failure") }
+	ret Readfile(path)
+}
+class ProofFile
+{
+	real:os.File
+	position:int64
+	fn StatInfo() os.FileInfo, error
+	{
+		if Scenario == "stat" { ret nil, error("injected compiler stat failure") }
+		if self.real != nil { ret self.real.StatInfo() }
+		info = new os.FileInfo("virtual-compiler"); info.Size = StreamSize; info.Mode = 0o100755
+		ret info, nil
+	}
+	fn read(data:[]byte) int64, error
+	{
+		StreamReads += 1
+		if Scenario == "read" { ret 0, error("injected compiler read failure") }
+		if Scenario == "zero" { ret 0, nil }
+		if Scenario == "oversized" { ret len(data) + 1, nil }
+		if self.real != nil { ret self.real.read(data) }
+		remaining = StreamSize - self.position
+		if remaining == 0
+		{
+			if Scenario == "growth" { ret 1, nil }
+			ret 0, nil
+		}
+		count = len(data); if count > remaining { count = remaining }
+		if Scenario == "short" and count > 1 { count = count / 2 }
+		if Scenario == "tail" and self.position + count == StreamSize { data[count - 1] = 1 }
+		self.position += count
+		ret count, nil
+	}
+	fn close() error
+	{
+		StreamCloses += 1
+		if self.real != nil { self.real.close() }
+		if Scenario == "close" { ret error("injected compiler close failure") }
+		ret nil
+	}
+}
+fn proofOpen(path:string, mode:string) ProofFile, error
+{
+	if Scenario == "open" { ret nil, error("injected compiler open failure") }
+	file = new ProofFile
+	if path != "virtual-compiler"
+	{
+		real, e = Open(path, mode); if e != nil { ret nil, e }; file.real = real
+	}
+	ret file, nil
+}
+fn readBuildCacheRecord(path:string, expected:string, limit:int64) BuildCacheRecord
+{
+	RecordReads += 1
+	ret actualReadBuildCacheRecord(path, expected, limit)
+}
+fn must(ok:bool) { if !ok { eprintln("cache read fixture setup failed"); exit(2) } }
+fn put(path:string, data:string) { must(Writefile(path, data) == nil) }
+// Compose the same acquisition, streaming tool identity and frozen-key APIs
+// used by the driver. Faults are injected at their real I/O boundaries.
+fn attemptedIdentity() string
+{
+	inputs = new SourceInputs
+	_, e = inputs.read(Source)
+	_, e = inputs.read(StdlibPath + "/mehk/mehk.meh")
+	inputs.markRoot(Source)
+	if !inputs.freeze() { ret "" }
+	digest, readError = executableContentHash(CompilerPath)
+	if readError != nil { ret "" }
+	ret cacheCapturedKey(inputs, "flags", "fixed version", digest)
+}
+fn attemptedRecord(key:string, payload:[]byte) BuildCacheRecord
+{
+	record = new BuildCacheRecord; record.identity = key; record.artifact = payload
+	ret record
+}
+fn main()
+{
+	root = argv[0]; CompilerPath = root + "/compiler"; StdlibPath = root + "/stdlib"; Source = root + "/source.meh"
+	must(Mkdirall(StdlibPath + "/mehk", 0o755) == nil)
+	put(CompilerPath, "compiler bytes"); put(Source, "source bytes"); put(StdlibPath + "/mehk/mehk.meh", "DSL bytes")
+	t = new test.Tester; cache = root + "/cache"; output = root + "/output"
+	put(output, "artifact A")
+	baseline = attemptedIdentity()
+	t.expect(cacheRecordHex(baseline), "complete readable inputs produce a digest")
+	must(publishOwnedBuildCache(cache, "app", attemptedRecord(baseline, strbytes("artifact A")), "test", false, false, false, buildCacheRecordDefaultLimit))
+	entry = buildCacheRecordPath(cache, "app"); saved, se = ReadfileBytes(entry); must(se == nil)
+	t.expect(cacheArtifactByIdentity(cache, "app", output, baseline, "test", false, false, false, buildCacheRecordDefaultLimit, nil), "readable generation remains reusable")
+	for scenario = ["source", "dsl", "stat", "open", "read", "zero", "oversized", "close"]
+	{
+		Scenario = scenario; RecordReads = 0
+		failed = attemptedIdentity()
+		t.equalStr(failed, "", "mandatory acquisition failure has no cache identity")
+		put(output, "new public output")
+		t.expect(!cacheArtifactByIdentity(cache, "app", output, failed, "test", false, false, false, buildCacheRecordDefaultLimit, nil) and RecordReads == 0, "failed identity cannot read or restore an old record")
+		t.expect(!publishOwnedBuildCache(cache, "app", attemptedRecord(failed, strbytes("new owned output")), "test", false, false, false, buildCacheRecordDefaultLimit), "invalid identity cannot be published")
+		current, _ = ReadfileBytes(entry); public, _ = Readfile(output)
+		t.expect(binary.Equal(current, saved) and public == "new public output", "failed identity preserves the old record and current public output")
+		t.expect(!publishOwnedBuildCache(root + "/must-not-create", "app", attemptedRecord(failed, strbytes("new owned output")), "test", false, false, false, buildCacheRecordDefaultLimit) and !Exists(root + "/must-not-create"), "failed publication does not create cache directories")
+	}
+	Scenario = ""; RecordReads = 0
+	originalSource = Source; Source = root + "/missing.meh"
+	t.equalStr(attemptedIdentity(), "", "a readable import cannot substitute for a missing root")
+	Source = originalSource
+	original = CompilerPath; CompilerPath = root + "/missing-compiler"
+	t.equalStr(attemptedIdentity(), "", "missing compiler cannot be omitted from identity")
+	CompilerPath = original
+	t.expect(cacheArtifactByIdentity(cache, "app", output, attemptedIdentity(), "test", false, false, false, buildCacheRecordDefaultLimit, nil), "valid inputs recover the prior complete cache generation")
+	restored, _ = Readfile(output); t.equalStr(restored, "artifact A", "recovery restores exact recorded bytes")
+	// Exercise the production streaming reader directly, without disk-sized
+	// test files or any source/key adapter around its result.
+	CompilerPath = "virtual-compiler"; StreamSize = 67108865; StreamReads = 0; StreamCloses = 0
+	large, readError = executableContentHash(CompilerPath)
+	t.expect(readError == nil and cacheRecordHex(large) and StreamReads == 1026 and StreamCloses == 1, "compiler beyond 64 MiB is fully streamed through EOF and close")
+	Scenario = "tail"; changed, readError = executableContentHash(CompilerPath)
+	t.expect(readError == nil and changed != large and cacheRecordHex(changed), "compiler byte beyond Readfile limit changes identity")
+	StreamSize = 17; Scenario = ""; full, readError = executableContentHash(CompilerPath); must(readError == nil); Scenario = "short"
+	short, readError = executableContentHash(CompilerPath)
+	t.expect(readError == nil and short == full, "short reads retain exact compiler identity")
+	Scenario = "growth"; grown, readError = executableContentHash(CompilerPath)
+	t.expect(readError != nil and grown == "", "extra compiler bytes after stat size disable cache")
+	CompilerPath = ""; StdlibPath = ""; Source = ""; Scenario = ""
+	if t.summary("cache read failures") != 0 { exit(1) }
+}

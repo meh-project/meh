@@ -1,0 +1,652 @@
+@mod runtime
+
+// Socket policy and address marshaling live in Meh. Platform syscall files
+// provide numbers and ABI constants; the resolver module supplies numeric
+// candidates for these helpers.
+
+fn syscallNetZero(data:uint64, size:int64)
+{
+	for i = 0; i < size; i += 1
+	{
+		rawStore8(data, i, 0)
+	}
+}
+
+fn syscallNetPort(data:uint64, port:int64)
+{
+	rawStore8(data, 2, (port >> 8) & 255)
+	rawStore8(data, 3, port & 255)
+}
+
+fn syscallNetDecimal(bs:[]uint8, start:int64, stop:int64) int64, bool
+{
+	if start >= stop or stop - start > 3
+	{
+		ret 0, false
+	}
+	if stop - start > 1 and bs[start] == 48 { ret 0, false }
+	value:int64 = 0
+	for i = start; i < stop; i += 1
+	{
+		if bs[i] < 48 or bs[i] > 57
+		{
+			ret 0, false
+		}
+		value = value * 10 + int(bs[i] - 48)
+		if value > 255
+		{
+			ret 0, false
+		}
+	}
+	ret value, true
+}
+
+fn syscallNetIPv4(host:string, address:uint64) bool
+{
+	bs = strbytes(host)
+	part = 0
+	start = 0
+	for i = 0; i <= len(bs); i += 1
+	{
+		if i == len(bs) or bs[i] == 46
+		{
+			value, ok = syscallNetDecimal(bs, start, i)
+			if !ok or part >= 4
+			{
+				ret false
+			}
+			rawStore8(address, 4 + part, value)
+			part += 1
+			start = i + 1
+		}
+	}
+	ret part == 4
+}
+
+fn syscallNetHexDigit(value:int64) int64
+{
+	if value >= 48 and value <= 57
+	{
+		ret value - 48
+	}
+	if value >= 65 and value <= 70
+	{
+		ret value - 55
+	}
+	if value >= 97 and value <= 102
+	{
+		ret value - 87
+	}
+	ret -1
+}
+
+fn syscallNetIPv6(host:string, address:uint64) bool
+{
+	bs = strbytes(host)
+	if len(bs) > 0 and bs[len(bs) - 1] == 58 and (len(bs) < 2 or bs[len(bs) - 2] != 58) { ret false }
+	groups = new([]int64)
+	compress = -1
+	i = 0
+	valid = true
+	for i < len(bs) and valid
+	{
+		if bs[i] == 58
+		{
+			if i + 1 >= len(bs) or bs[i + 1] != 58 or compress >= 0
+			{
+				valid = false
+				break
+			}
+			compress = len(groups)
+			i += 2
+			if i == len(bs)
+			{
+				break
+			}
+		}
+		// A final dotted quad occupies two groups. Parse its decimal octets
+		// with the same strict rules as a standalone IPv4 address.
+		end = i
+		dotted = false
+		for end < len(bs) and bs[end] != 58
+		{
+			if bs[end] == 46 { dotted = true }
+			end += 1
+		}
+		if dotted
+		{
+			if end != len(bs) { ret false }
+			octets = new([]int64)
+			start = i
+			for part = i; part <= end; part += 1
+			{
+				if part == end or bs[part] == 46
+				{
+					value, ok = syscallNetDecimal(bs, start, part)
+					if !ok or len(octets) >= 4 { ret false }
+					append(octets, value)
+					start = part + 1
+				}
+			}
+			if len(octets) != 4 { ret false }
+			append(groups, (octets[0] << 8) | octets[1])
+			append(groups, (octets[2] << 8) | octets[3])
+			i = end
+			break
+		}
+		value:int64 = 0
+		digits = 0
+		for i < len(bs) and bs[i] != 58
+		{
+			digit = syscallNetHexDigit(int(bs[i]))
+			if digit < 0 or digits == 4
+			{
+				valid = false
+				break
+			}
+			value = (value << 4) | digit
+			digits += 1
+			i += 1
+		}
+		if !valid or digits == 0
+		{
+			valid = false
+			break
+		}
+		append(groups, value)
+		if i < len(bs)
+		{
+			if i + 1 < len(bs) and bs[i + 1] == 58
+			{
+				if compress >= 0
+				{
+					valid = false
+					break
+				}
+				compress = len(groups)
+				i += 2
+				if i == len(bs)
+				{
+					break
+				}
+			}
+			else
+			{
+				i += 1
+			}
+		}
+	}
+	if !valid or len(groups) > 8
+	{
+		ret false
+	}
+	if compress < 0 and len(groups) != 8
+	{
+		ret false
+	}
+	if compress >= 0 and len(groups) == 8
+	{
+		ret false
+	}
+	zeroes = 8 - len(groups)
+	if compress < 0
+	{
+		zeroes = 0
+	}
+	for out = 0; out < 8; out += 1
+	{
+		group:int64 = 0
+		if compress < 0
+		{
+			group = groups[out]
+		}
+		else if out < compress
+		{
+			group = groups[out]
+		}
+		else if out >= compress + zeroes
+		{
+			group = groups[out - zeroes]
+		}
+		rawStore8(address, 8 + out * 2, (group >> 8) & 255)
+		rawStore8(address, 9 + out * 2, group & 255)
+	}
+	ret true
+}
+
+// syscallNetAddress returns an allocated sockaddr, its family and its length.
+// The caller owns the returned memory and must rawFree it on every path.
+fn syscallNetAddress(host:string, port:int64) uint64, int64, int64, bool
+{
+	if port < 0 or port > 65535
+	{
+		ret 0, 0, 0, false
+	}
+	probe = rawAlloc(28)
+	syscallNetZero(probe, 28)
+	ipv4 = false
+	ipv6 = false
+	if host != ""
+	{
+		ipv4 = syscallNetIPv4(host, probe)
+		if !ipv4
+		{
+			ipv6 = syscallNetIPv6(host, probe)
+		}
+	}
+	rawFree(probe)
+	if host == "" or ipv4
+	{
+		address = rawAlloc(16)
+		syscallNetZero(address, 16)
+		if NetSockaddrLengthOffset >= 0 { rawStore8(address, NetSockaddrLengthOffset, 16) }
+		rawStore8(address, NetSockaddrFamilyOffset, NetAfInet)
+		syscallNetPort(address, port)
+		if host != ""
+		{
+			if !syscallNetIPv4(host, address)
+			{
+				rawFree(address)
+				ret 0, 0, 0, false
+			}
+		}
+		ret address, NetAfInet, 16, true
+	}
+	if !ipv6
+	{
+		ret 0, 0, 0, false
+	}
+	address = rawAlloc(28)
+	syscallNetZero(address, 28)
+	if NetSockaddrLengthOffset >= 0 { rawStore8(address, NetSockaddrLengthOffset, 28) }
+	rawStore8(address, NetSockaddrFamilyOffset, NetAfInet6)
+	syscallNetPort(address, port)
+	if !syscallNetIPv6(host, address)
+	{
+		rawFree(address)
+		ret 0, 0, 0, false
+	}
+	ret address, NetAfInet6, 28, true
+}
+
+fn syscallNetUnixAddress(path:string) uint64, int64, bool
+{
+	bs = strbytes(path)
+	if len(bs) == 0 or len(bs) >= NetUnixPathMax
+	{
+		ret 0, 0, false
+	}
+	address = rawAlloc(128)
+	syscallNetZero(address, 128)
+	length = NetUnixPathOffset + len(bs) + 1
+	if NetSockaddrLengthOffset >= 0 { rawStore8(address, NetSockaddrLengthOffset, length) }
+	rawStore8(address, NetSockaddrFamilyOffset, NetAfUnix)
+	data = syscallListData(bs)
+	for i = 0; i < len(bs); i += 1
+	{
+		rawStore8(address, NetUnixPathOffset + i, rawLoad8(data, i))
+	}
+	ret address, length, true
+}
+
+fn syscallNetSocketType(family:int64, socketType:uint64) int64
+{
+	fd = syscall(SyscallSocket, uint(family), socketType, 0, 0, 0, 0)
+	if fd >= 0 and NetSoNosigpipe != 0
+	{
+		value = rawAlloc(4)
+		rawStore32(value, 0, 1)
+		syscall(SyscallSetsockopt, uint(fd), NetSolSocket, NetSoNosigpipe, value, 4, 0)
+		rawFree(value)
+	}
+	ret fd
+}
+
+fn syscallNetSocket(family:int64) int64
+{
+	ret syscallNetSocketType(family, NetSockStream)
+}
+
+fn syscallNetTimeout(fd:int64, seconds:int64) int64
+{
+	if seconds < 0 or seconds > 9223372036854775 { ret -22 }
+	ret syscallNetTimeoutMillis(fd, seconds * 1000)
+}
+
+fn syscallNetTimeoutMillis(fd:int64, milliseconds:int64) int64
+{
+	if milliseconds < 0 { ret -22 }
+	timeval = rawAlloc(16)
+	syscallNetZero(timeval, 16)
+	rawStore64(timeval, 0, uint(milliseconds / 1000))
+	rawStore64(timeval, 8, uint((milliseconds % 1000) * 1000))
+	result = syscall(SyscallSetsockopt, uint(fd), NetSolSocket, NetSoRcvtimeo, timeval, 16, 0)
+	if result >= 0
+	{
+		result = syscall(SyscallSetsockopt, uint(fd), NetSolSocket, NetSoSndtimeo, timeval, 16, 0)
+	}
+	rawFree(timeval)
+	ret result
+}
+
+fn syscallNetReuse(fd:int64) int64
+{
+	value = rawAlloc(4)
+	rawStore32(value, 0, 1)
+	result = syscall(SyscallSetsockopt, uint(fd), NetSolSocket, NetSoReuseaddr, value, 4, 0)
+	rawFree(value)
+	ret result
+}
+
+fn syscallNetConnectType(host:string, port:int64, timeout:int64, socketType:uint64) int64
+{
+	address, family, length, ok = syscallNetAddress(host, port)
+	if !ok
+	{
+		ret -22
+	}
+	fd = syscallNetSocketType(family, socketType)
+	if fd < 0
+	{
+		rawFree(address)
+		ret fd
+	}
+	// Stream connections require the requested timeout policy. Datagram timeouts
+	// remain best effort: some kernels reject their timeval socket options.
+	timeoutResult = syscallNetTimeout(fd, timeout)
+	if timeoutResult < 0 and socketType == NetSockStream
+	{
+		rawFree(address)
+		syscallClose(fd)
+		ret timeoutResult
+	}
+	result = syscall(SyscallConnect, uint(fd), address, uint(length), 0, 0, 0)
+	rawFree(address)
+	if result < 0
+	{
+		syscallClose(fd)
+		ret result
+	}
+	ret fd
+}
+
+fn syscallNetConnect(host:string, port:int64, timeout:int64) int64
+{
+	ret syscallNetConnectType(host, port, timeout, NetSockStream)
+}
+
+fn syscallNetShutdown(fd:int64, how:int64) error
+{
+	if fd < 0 or how < 0 or how > 2
+	{
+		ret error("net: invalid shutdown mode")
+	}
+	result = syscall(SyscallShutdown, uint(fd), uint(how), 0, 0, 0, 0)
+	ret syscallError(result)
+}
+
+fn syscallNetConnectUnix(path:string, timeout:int64) int64
+{
+	address, length, ok = syscallNetUnixAddress(path)
+	if !ok
+	{
+		ret -22
+	}
+	fd = syscallNetSocketType(NetAfUnix, NetSockStream)
+	if fd < 0
+	{
+		rawFree(address)
+		ret fd
+	}
+	timeoutResult = syscallNetTimeout(fd, timeout)
+	if timeoutResult < 0
+	{
+		rawFree(address)
+		syscallClose(fd)
+		ret timeoutResult
+	}
+	result = syscall(SyscallConnect, uint(fd), address, uint(length), 0, 0, 0)
+	rawFree(address)
+	if result < 0
+	{
+		syscallClose(fd)
+		ret result
+	}
+	ret fd
+}
+
+fn syscallNetBindUnix(path:string, backlog:int64) int64
+{
+	if backlog <= 0 or backlog > 2147483647
+	{
+		ret -22
+	}
+	address, length, ok = syscallNetUnixAddress(path)
+	if !ok
+	{
+		ret -22
+	}
+	fd = syscallNetSocketType(NetAfUnix, NetSockStream)
+	if fd < 0
+	{
+		rawFree(address)
+		ret fd
+	}
+	result = syscall(SyscallBind, uint(fd), address, uint(length), 0, 0, 0)
+	if result >= 0
+	{
+		result = syscall(SyscallListen, uint(fd), uint(backlog), 0, 0, 0, 0)
+	}
+	rawFree(address)
+	if result < 0
+	{
+		syscallClose(fd)
+		ret result
+	}
+	ret fd
+}
+
+fn syscallNetBindListen(host:string, port:int64, backlog:int64) int64
+{
+	if backlog <= 0 or backlog > 2147483647
+	{
+		ret -22
+	}
+	address, family, length, ok = syscallNetAddress(host, port)
+	if !ok
+	{
+		ret -22
+	}
+	fd = syscallNetSocket(family)
+	if fd < 0
+	{
+		rawFree(address)
+		ret fd
+	}
+	result = syscallNetReuse(fd)
+	if result >= 0
+	{
+		result = syscall(SyscallBind, uint(fd), address, uint(length), 0, 0, 0)
+	}
+	if result >= 0
+	{
+		result = syscall(SyscallListen, uint(fd), uint(backlog), 0, 0, 0, 0)
+	}
+	rawFree(address)
+	if result < 0
+	{
+		syscallClose(fd)
+		ret result
+	}
+	ret fd
+}
+
+fn syscallNetAccept(listener:int64) int64
+{
+	if listener < 0
+	{
+		ret -9
+	}
+	for
+	{
+		result = syscall(SyscallAccept, uint(listener), 0, 0, 0, 0, 0)
+		if result != -4
+		{
+			ret result
+		}
+	}
+}
+
+fn syscallNetBindType(host:string, port:int64, socketType:uint64) int64
+{
+	address, family, length, ok = syscallNetAddress(host, port)
+	if !ok
+	{
+		ret -22
+	}
+	fd = syscallNetSocketType(family, socketType)
+	if fd < 0
+	{
+		rawFree(address)
+		ret fd
+	}
+	result = syscallNetReuse(fd)
+	if result >= 0
+	{
+		result = syscall(SyscallBind, uint(fd), address, uint(length), 0, 0, 0)
+	}
+	rawFree(address)
+	if result < 0
+	{
+		syscallClose(fd)
+		ret result
+	}
+	ret fd
+}
+
+fn syscallNetBindDatagram(host:string, port:int64) int64
+{
+	ret syscallNetBindType(host, port, NetSockDatagram)
+}
+
+fn syscallNetSendTo(fd:int64, host:string, port:int64, data:[]byte) int64, error
+{
+	address, family, length, ok = syscallNetAddress(host, port)
+	if !ok
+	{
+		ret 0, error("net: invalid datagram address")
+	}
+	count = syscallListLength(data)
+	result = syscall(SyscallSendto, uint(fd), syscallListData(data), uint(count), 0, address, uint(length))
+	rawFree(address)
+	if result < 0
+	{
+		ret 0, syscallError(result)
+	}
+	ret result, nil
+}
+
+fn syscallNetSockaddrHost(address:uint64) string, int64, bool
+{
+	family = int(rawLoad8(address, NetSockaddrFamilyOffset))
+	if family == int(NetAfUnix)
+	{
+		host = ""
+		for i = 0; i < NetUnixPathMax - NetUnixPathOffset; i += 1
+		{
+			value = rawLoad8(address, NetUnixPathOffset + i)
+			if value == 0 { break }
+			one = bytes(1)
+			rawStore8(syscallListData(one), 0, value)
+			host = host + str(one, 0, 1)
+		}
+		ret host, 0, true
+	}
+	if family == int(NetAfInet)
+	{
+		host = int(rawLoad8(address, 4)).str() + "." + int(rawLoad8(address, 5)).str() + "." + int(rawLoad8(address, 6)).str() + "." + int(rawLoad8(address, 7)).str()
+		port = (int(rawLoad8(address, 2)) << 8) | int(rawLoad8(address, 3))
+		ret host, port, true
+	}
+	if family == int(NetAfInet6)
+	{
+		host = ""
+		for i = 0; i < 8; i += 1
+		{
+			if i > 0 { host = host + ":" }
+			group = (int(rawLoad8(address, 8 + i * 2)) << 8) | int(rawLoad8(address, 9 + i * 2))
+			host = host + toBase(uint(group), 16, false)
+		}
+		port = (int(rawLoad8(address, 2)) << 8) | int(rawLoad8(address, 3))
+		ret host, port, true
+	}
+	ret "", 0, false
+}
+
+fn syscallNetSocketAddress(fd:int64, call:uint64) string, int64, error
+{
+	if fd < 0
+	{
+		ret "", 0, error("net: invalid socket")
+	}
+	address = rawAlloc(128)
+	addressLength = rawAlloc(4)
+	syscallNetZero(address, 128)
+	rawStore32(addressLength, 0, 128)
+	result = syscall(call, uint(fd), address, addressLength, 0, 0, 0)
+	if result < 0
+	{
+		rawFree(addressLength)
+		rawFree(address)
+		ret "", 0, syscallError(result)
+	}
+	host, port, ok = syscallNetSockaddrHost(address)
+	rawFree(addressLength)
+	rawFree(address)
+	if !ok
+	{
+		ret "", 0, error("net: unsupported socket address family")
+	}
+	ret host, port, nil
+}
+
+fn syscallNetLocalAddress(fd:int64) string, int64, error
+{
+	host, port, e = syscallNetSocketAddress(fd, SyscallGetsockname)
+	ret host, port, e
+}
+
+fn syscallNetPeerAddress(fd:int64) string, int64, error
+{
+	host, port, e = syscallNetSocketAddress(fd, SyscallGetpeername)
+	ret host, port, e
+}
+
+fn syscallNetRecvFrom(fd:int64, data:[]byte) int64, string, int64, error
+{
+	count = syscallListLength(data)
+	if count <= 0
+	{
+		ret 0, "", 0, nil
+	}
+	address = rawAlloc(128)
+	addressLength = rawAlloc(4)
+	syscallNetZero(address, 128)
+	rawStore32(addressLength, 0, 128)
+	result = syscall(SyscallRecvfrom, uint(fd), syscallListData(data), uint(count), 0, address, addressLength)
+	if result < 0
+	{
+		rawFree(addressLength)
+		rawFree(address)
+		ret 0, "", 0, syscallError(result)
+	}
+	rawStore64(rawAddr(data), 8, result)
+	host, port, ok = syscallNetSockaddrHost(address)
+	rawFree(addressLength)
+	rawFree(address)
+	if !ok
+	{
+		ret result, "", 0, error("net: unsupported datagram address family")
+	}
+	ret result, host, port, nil
+}

@@ -1,0 +1,65 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64StructCopyOffsetAddressCode(offset:int64, destination:bool, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	if offset < 0 { s.error = "Darwin/arm64 record copy offset must be nonnegative"; ret code }
+	slot = int64(0); if destination { slot = 16 }
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), slot, s))
+	i = new arm64.Instruction; i.rd = arm64.GPR(0, 64)
+	if offset == 0 { i.opcode = arm64.ORRReg; i.rn = arm64.ZR(64); i.rm = arm64.GPR(9, 64) }
+	else if offset <= 4095 { arm64CodeAppend(code, arm64ImmediateAddressCode(arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s)); ret code }
+	else { arm64CodeAppend(code, arm64EqualityConstantCode(offset, 0, s)); i.opcode = arm64.ADDReg; i.rn = arm64.GPR(9, 64); i.rm = arm64.GPR(0, 64) }
+	arm64CodeAppend(code, arm64CodeInstructions([i])); ret code
+}
+
+// Each routine owns its source, destination, caller PC and instrumented word.
+fn arm64StructCopyRoutineCode(info:StructInfo, symbol:string, size:int64, s:Arm64State, tsan:bool) Arm64Code
+{
+	code = new Arm64Code; if !arm64RecordHelperSize(size, s) { ret code }
+	frameSize = int64(32); if tsan { frameSize = 48 }
+	arm64CodeAppend(code, arm64CodeJoin([arm64NonzeroBranchCode(arm64.GPR(0, 64), "L" + symbol + ".value"), arm64EqualityReturnCode(), arm64LabelCode("L" + symbol + ".value")]))
+	pair = new arm64.Instruction; pair.opcode = arm64.STP; pair.rd = arm64.GPR(0, 64); pair.rt2 = arm64.GPR(30, 64)
+	pair.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.PreIndex, -frameSize); arm64CodeAppend(code, arm64CodeInstructions([pair]))
+	if tsan
+	{
+		move = new arm64.Instruction; move.opcode = arm64.ORRReg; move.rd = arm64.GPR(1, 64); move.rn = arm64.ZR(64); move.rm = arm64.GPR(30, 64)
+		arm64CodeAppend(code, arm64CodeJoin([arm64NonzeroBranchCode(arm64.GPR(1, 64), "L" + symbol + ".pc"), arm64CodeInstructions([move]), arm64LabelCode("L" + symbol + ".pc"), arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), 24, s)]))
+	}
+	arm64CodeAppend(code, arm64CodeJoin([arm64EqualityConstantCode(size, 0, s), arm64CallCode("_mehfn.runtimeRawAlloc"), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 0, s)]))
+	for offset = 0; offset < size; offset += 8
+	{
+		width = int64(8); bits = int64(64); if size - offset < 8 { width = 4; bits = 32 }
+		if tsan
+		{
+			arm64CodeAppend(code, arm64CodeJoin([arm64StructCopyOffsetAddressCode(offset, false, s), arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.SP(64), 24, s), arm64CallCode("___tsan_read" + width.str() + "_pc"),
+				arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 0, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 16, s),
+				arm64RawValueCode(width, false, arm64.GPR(10, bits), arm64.GPR(9, 64), offset, s), arm64RawValueCode(8, true, arm64.GPR(10, 64), arm64.SP(64), 32, s),
+				arm64StructCopyOffsetAddressCode(offset, true, s), arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.SP(64), 24, s), arm64CallCode("___tsan_write" + width.str() + "_pc"),
+				arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.SP(64), 32, s), arm64RawValueCode(width, true, arm64.GPR(10, bits), arm64.GPR(0, 64), offset, s)]))
+		}
+		else { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(width, false, arm64.GPR(10, bits), arm64.GPR(9, 64), offset, s), arm64RawValueCode(width, true, arm64.GPR(10, bits), arm64.GPR(0, 64), offset, s)])) }
+	}
+	if info.isVariant and !arm64ScalarVariant(info) { arm64CodeAppend(code, arm64VariantCopyPayloadCode(info, symbol, s, tsan)) }
+	for index, field = info.fields
+	{
+		if info.isUnion { break }
+		t = field.typ
+		if arm64WeakField(info, index)
+		{
+			offset = arm64ClassFieldOffset(info, index, s)
+			arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), offset, s),
+				arm64ImmediateAddressCode(arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s), arm64CallCode("_mehfn.weakStore")]))
+			continue
+		}
+		operation = arm64StructFieldCopyCode(t, s, tsan); if len(operation.parts) == 0 { continue }
+		offset = arm64ClassFieldOffset(info, index, s)
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s), operation]))
+		if arm64PlainStructType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s)])) }
+	}
+	deallocate, err = arm64StackAdjustInstructions(frameSize, false); if err != nil { s.error = err.str(); ret code }
+	arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, false, arm64.GPR(30, 64), arm64.SP(64), 8, s), arm64CodeInstructions(deallocate), arm64EqualityReturnCode()]))
+	ret code
+}

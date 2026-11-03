@@ -1,0 +1,916 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn manualDeferredHasCoroutineReference(n:Node) bool
+	{
+		if n.kind == N.Lambda or n.kind == N.Function or n.kind == N.Method { ret false }
+		if n.kind == N.Name
+		{
+			value = self.logicalDeferVariable(self.bindingExpressionVariable(n))
+			if value != nil and value.coroutine { ret true }
+		}
+		for child = n.parts { if self.manualDeferredHasCoroutineReference(child) { ret true } }
+		for child = n.extra { if self.manualDeferredHasCoroutineReference(child) { ret true } }
+		for child = n.more { if self.manualDeferredHasCoroutineReference(child) { ret true } }
+		for child = n.tail { if self.manualDeferredHasCoroutineReference(child) { ret true } }
+		ret false
+	}
+
+	fn manualDeferredWaitsFor(n:Node, name:string) bool
+	{
+		statements = n.tail
+		if len(statements) == 1 and statements[0].kind == N.Block { statements = statements[0].parts }
+		handle = self.logicalDeferVariable(self.findVariable(name))
+		found = false
+		for statement = statements
+		{
+			if statement.kind == N.CommentLine { continue }
+			if !found
+			{
+				if handle != nil
+				{
+					for ownerName = handle.coroutineBorrowedOwners
+					{
+						if self.manualDeferredReferencesName(statement, ownerName) { ret false }
+					}
+				}
+				if statement.kind != N.ExprStmt or len(statement.parts) != 1 { ret false }
+				call = statement.parts[0]
+				if call.kind == N.Call and call.text == "wait" and len(call.parts) == 1 and
+					self.bindingExpressionName(call.parts[0]) == name
+				{
+					found = true
+					continue
+				}
+				if self.manualDeferredReferencesCoroutineIdentity(statement, name) { ret false }
+				continue
+			}
+			if self.manualDeferredReferencesCoroutineIdentity(statement, name) { ret false }
+		}
+		ret found
+	}
+
+	fn manualDeferredReferencesName(n:Node, name:string) bool
+	{
+		if n.kind == N.Lambda or n.kind == N.Function or n.kind == N.Method { ret false }
+		if n.kind == N.Name and n.text == name { ret true }
+		for child = n.parts { if self.manualDeferredReferencesName(child, name) { ret true } }
+		for child = n.extra { if self.manualDeferredReferencesName(child, name) { ret true } }
+		for child = n.more { if self.manualDeferredReferencesName(child, name) { ret true } }
+		for child = n.tail { if self.manualDeferredReferencesName(child, name) { ret true } }
+		ret false
+	}
+
+	fn manualDeferredReferencesCoroutineIdentity(n:Node, name:string) bool
+	{
+		if n.kind == N.Function or n.kind == N.Method { ret false }
+		if n.kind == N.Name
+		{
+			target = self.logicalDeferVariable(self.findVariable(name))
+			value = self.logicalDeferVariable(self.bindingExpressionVariable(n))
+			if target != nil and value != nil and target.coroutine and value.coroutine
+			{
+				for targetIdentity = target.coroutineIdentities
+				{
+					for valueIdentity = value.coroutineIdentities
+					{
+						if targetIdentity == valueIdentity { ret true }
+					}
+				}
+			}
+		}
+		for child = n.parts { if self.manualDeferredReferencesCoroutineIdentity(child, name) { ret true } }
+		for child = n.extra { if self.manualDeferredReferencesCoroutineIdentity(child, name) { ret true } }
+		for child = n.more { if self.manualDeferredReferencesCoroutineIdentity(child, name) { ret true } }
+		for child = n.tail { if self.manualDeferredReferencesCoroutineIdentity(child, name) { ret true } }
+		ret false
+	}
+
+	fn transferManualDeferredCoroutines(captured:[]string, callback:Node)
+	{
+		for name = captured
+		{
+			cell = self.findVariable(name)
+			if cell == nil or cell.deferValue == nil { continue }
+			value = cell.deferValue
+			if !value.coroutine or value.moved { continue }
+			// The callback owns the handle after registration. Its preserved
+			// snapshot is checked separately for completion on every exit.
+			// Borrowed task state still needs queued lifetime accounting.
+			untrackedOpaqueOwner = false
+			for opaqueOwner = value.coroutineBorrowedOpaqueOwners
+			{
+				tracked = false
+				for ownerName = value.coroutineBorrowedOwners
+				{
+					if ownerName == opaqueOwner { tracked = true; break }
+				}
+				if !tracked { untrackedOpaqueOwner = true }
+			}
+			if value.coroutinePooled or untrackedOpaqueOwner
+			{
+				self.error("borrowed or pooled coroutine handles cannot transfer to an ordinary manual defer")
+				continue
+			}
+			if value.coroutineBorrowed
+			{
+				if !self.manualDeferredWaitsFor(callback, name)
+				{
+					self.error("borrowed or pooled coroutine handles cannot transfer to an ordinary manual defer")
+					continue
+				}
+				if len(value.coroutineBorrowedOwners) == 0
+				{
+					self.error("borrowed or pooled coroutine handles cannot transfer to an ordinary manual defer")
+					continue
+				}
+				owners = new(map[string]bool)
+				rootOwnedPaths = true
+				for ownerName = value.coroutineBorrowedOwners
+				{
+					if len(ownerName) == 0 { rootOwnedPaths = false; continue }
+					owners[ownerName] = true
+					owner = self.findVariable(ownerName)
+					if owner == nil or (!owner.owned and owner.typ.ownership != "borrow:") { rootOwnedPaths = false }
+				}
+				for path = value.coroutineBorrowedPaths
+				{
+					if !owners[self.coroutinePathRoot(path)] { rootOwnedPaths = false }
+				}
+				if !rootOwnedPaths
+				{
+					self.error("borrowed or pooled coroutine handles cannot transfer to an ordinary manual defer")
+					continue
+				}
+				for identity = value.coroutineIdentities
+				{
+					self.completeCoroutineAliases(identity)
+					self.retainDeferredCoroutineBorrow(identity)
+				}
+				for ownerName = value.coroutineBorrowedOwners { self.manualDeferredBorrowOwners[ownerName] = true }
+				continue
+			}
+			if len(value.coroutineBorrowedPaths) > 0
+			{
+				self.error("borrowed or pooled coroutine handles cannot transfer to an ordinary manual defer")
+				continue
+			}
+			for identity = value.coroutineIdentities { self.completeCoroutineAliases(identity) }
+		}
+	}
+
+	fn checkManualCoroutineCompletion(name:string, variable:VarInfo)
+	{
+		value = self.logicalDeferVariable(variable)
+		if !value.coroutine or value.moved { ret }
+		binding = variable.deferBinding
+		if binding == nil { binding = value.deferBinding }
+		if binding != nil { name = binding.declaration.text }
+		self.error("coroutine handle '" + name + "' is not completed in manual function")
+	}
+
+	fn emptyManualDeferredPaths() [][]Node
+	{
+		paths = new([][]Node)
+		append(paths, new([]Node))
+		ret paths
+	}
+
+	fn emptyManualDeferredPathScopes() [][]map[string]VarInfo
+	{
+		states = new([][]map[string]VarInfo)
+		append(states, new([]map[string]VarInfo))
+		ret states
+	}
+
+	fn emptyManualDeferredPathConditions() [][]ManualDeferCondition
+	{
+		conditions = new([][]ManualDeferCondition)
+		append(conditions, new([]ManualDeferCondition))
+		ret conditions
+	}
+
+	fn cloneManualDeferredPathConditions(paths:[][]ManualDeferCondition) [][]ManualDeferCondition
+	{
+		out = new([][]ManualDeferCondition)
+		for path = paths
+		{
+			append(out, self.cloneManualConditions(path))
+		}
+		ret out
+	}
+
+	fn cloneManualConditions(path:[]ManualDeferCondition) []ManualDeferCondition
+	{
+		copy = new([]ManualDeferCondition)
+		for condition = path
+		{
+			cloned = new ManualDeferCondition
+			cloned.bindingIdentity = condition.bindingIdentity
+			cloned.value = condition.value
+			append(copy, cloned)
+		}
+		ret copy
+	}
+
+	fn manualDeferCondition(n:Node, value:bool) ManualDeferCondition
+	{
+		for n.kind == N.Unary and n.text == "!" and len(n.parts) == 1
+		{
+			n = n.parts[0]
+			value = !value
+		}
+		if n.kind == N.Binary and (n.text == "==" or n.text == "!=") and len(n.parts) == 2
+		{
+			variable = n.parts[0]
+			literal = n.parts[1]
+			if variable.kind == N.BoolLit { variable = n.parts[1]; literal = n.parts[0] }
+			if variable.kind != N.Name or literal.kind != N.BoolLit { ret nil }
+			equal = n.text == "=="
+			if equal { value = value == (literal.value != 0) }
+			else { value = value != (literal.value != 0) }
+			n = variable
+		}
+		if n.kind != N.Name { ret nil }
+		variable = self.bindingExpressionVariable(n)
+		if variable == nil or variable.typ.kind != TK.Bool or variable.bindingIdentity == 0 { ret nil }
+		condition = new ManualDeferCondition
+		condition.bindingIdentity = variable.bindingIdentity
+		condition.value = value
+		ret condition
+	}
+
+	fn sameManualDeferConditions(left:[]ManualDeferCondition, right:[]ManualDeferCondition) bool
+	{
+		if len(left) != len(right) { ret false }
+		for i = 0; i < len(left); i += 1
+		{
+			if left[i].bindingIdentity != right[i].bindingIdentity or left[i].value != right[i].value { ret false }
+		}
+		ret true
+	}
+
+	fn manualDeferPathConditionContradicts(path:[]ManualDeferCondition, condition:ManualDeferCondition) bool
+	{
+		for existing = path
+		{
+			if existing.bindingIdentity == condition.bindingIdentity and existing.value != condition.value { ret true }
+		}
+		ret false
+	}
+
+	fn manualDeferPathHasCondition(path:[]ManualDeferCondition, condition:ManualDeferCondition) bool
+	{
+		for existing = path
+		{
+			if existing.bindingIdentity == condition.bindingIdentity and existing.value == condition.value { ret true }
+		}
+		ret false
+	}
+
+	fn manualDeferredConditionHasPathFact(n:Node) bool
+	{
+		condition = self.manualDeferCondition(n, true)
+		if condition == nil { ret false }
+		for path = self.manualDeferredPathConditions
+		{
+			for existing = path
+			{
+				if existing.bindingIdentity == condition.bindingIdentity { ret true }
+			}
+		}
+		ret false
+	}
+
+	fn manualDeferExpressionContainsCall(n:Node) bool
+	{
+		if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect { ret true }
+		for child = n.parts { if self.manualDeferExpressionContainsCall(child) { ret true } }
+		for child = n.extra { if self.manualDeferExpressionContainsCall(child) { ret true } }
+		for child = n.more { if self.manualDeferExpressionContainsCall(child) { ret true } }
+		for child = n.tail { if self.manualDeferExpressionContainsCall(child) { ret true } }
+		ret false
+	}
+
+	fn manualDeferBindingName(identity:int64) string
+	{
+		for scope = self.scopes
+		{
+			for name, variable = scope
+			{
+				if variable.bindingIdentity == identity { ret name }
+			}
+		}
+		ret ""
+	}
+
+	fn manualDeferSimpleStatementPreservesConditions(n:Node) bool
+	{
+		if (n.kind != N.Assign and n.kind != N.Compound) or len(n.parts) < 2 or
+			self.manualDeferExpressionContainsCall(n.parts[1]) { ret false }
+		if n.parts[0].kind == N.Member { ret self.manualDeferSimpleScalarMemberAssignment(n.parts[0]) }
+		if n.parts[0].kind != N.Name { ret false }
+		target = self.bindingExpressionVariable(n.parts[0])
+		if target == nil { ret false }
+		for path = self.manualDeferredPathConditions
+		{
+			for condition = path
+			{
+				if target.bindingIdentity == condition.bindingIdentity { ret false }
+			}
+		}
+		ret true
+	}
+
+	fn manualDeferSimpleScalarMemberAssignment(target:Node) bool
+	{
+		if target == nil or target.kind != N.Member or len(target.parts) != 1 or target.parts[0].kind != N.Name { ret false }
+		receiver = self.findVariable(target.parts[0].text)
+		if receiver == nil or receiver.typ.kind != TK.Struct { ret false }
+		info = self.structs[receiver.typ.name]
+		if info == nil or info.isVariant or info.isUnion { ret false }
+		for field = info.fields
+		{
+			if field.name == target.text { ret field.typ.kind == TK.Bool or isNumeric(field.typ) }
+		}
+		ret false
+	}
+
+	fn manualDeferSimpleStatementPreservesCondition(n:Node, conditionNode:Node) bool
+	{
+		condition = self.manualDeferCondition(conditionNode, true)
+		if condition == nil { ret false }
+		if (n.kind != N.Assign and n.kind != N.Compound) or len(n.parts) < 2 or
+			self.manualDeferExpressionContainsCall(n.parts[1]) { ret false }
+		if n.parts[0].kind == N.Member { ret self.manualDeferSimpleScalarMemberAssignment(n.parts[0]) }
+		if n.parts[0].kind != N.Name { ret false }
+		target = self.bindingExpressionVariable(n.parts[0])
+		ret target != nil and target.bindingIdentity != condition.bindingIdentity
+	}
+
+	fn manualDeferReferencesOwnedBinding(n:Node) bool
+	{
+		if n.kind == N.Lambda or n.kind == N.Function or n.kind == N.Method { ret false }
+		if n.kind == N.Name
+		{
+			variable = self.bindingExpressionVariable(n)
+			value = self.logicalDeferVariable(variable)
+			if variable != nil and (variable.owned or variable.affine or variable.coroutine or
+				variable.ownership != "" or variable.borrowSource != "" or variable.deferValue != nil) { ret true }
+			if value != nil and (value.owned or value.affine or value.coroutine or value.ownership != "" or
+				value.borrowSource != "" or value.deferValue != nil) { ret true }
+		}
+		for child = n.parts { if self.manualDeferReferencesOwnedBinding(child) { ret true } }
+		for child = n.extra { if self.manualDeferReferencesOwnedBinding(child) { ret true } }
+		for child = n.more { if self.manualDeferReferencesOwnedBinding(child) { ret true } }
+		for child = n.tail { if self.manualDeferReferencesOwnedBinding(child) { ret true } }
+		ret false
+	}
+
+	fn manualDeferOnlyCallRegistrations(stmts:[]Node) bool
+	{
+		for statement = stmts
+		{
+			if statement.kind == N.CommentLine { continue }
+			if statement.kind != N.Defer or statement.flag or self.loopDepth != 0 { ret false }
+			calls = self.manualDeferredStatements(statement)
+			if len(calls) == 0 { ret false }
+			for call = calls
+			{
+				if self.manualDeferReferencesOwnedBinding(call.parts[0]) { ret false }
+			}
+		}
+		ret true
+	}
+
+	// An independent branch containing only unrelated callback registrations
+	// cannot change the current ownership state. Retain path snapshots so a
+	// later complementary test can still select the right state.
+	fn manualDeferIndependentRegistrationIf(n:Node) bool
+	{
+		if n == nil or n.kind != N.If or len(n.parts) == 0 { ret false }
+		condition = self.manualDeferCondition(n.parts[0], true)
+		if condition == nil { ret false }
+		for path = self.manualDeferredPathConditions
+		{
+			for existing = path { if existing.bindingIdentity == condition.bindingIdentity { ret false } }
+		}
+		ret self.manualDeferOnlyCallRegistrations(n.extra) and self.manualDeferOnlyCallRegistrations(n.more)
+	}
+
+	fn manualDeferStatementWritesCondition(n:Node, conditionNode:Node) bool
+	{
+		condition = self.manualDeferCondition(conditionNode, true)
+		if condition == nil { ret false }
+		if n.kind == N.VarDecl { ret n.boundGlobal == "" and n.text == self.manualDeferBindingName(condition.bindingIdentity) }
+		if (n.kind != N.Assign and n.kind != N.Compound) or len(n.parts) < 2 or n.parts[0].kind != N.Name { ret false }
+		target = self.bindingExpressionVariable(n.parts[0])
+		ret target != nil and target.bindingIdentity == condition.bindingIdentity
+	}
+
+	fn manualDeferHasMutatedComplementaryIf(stmts:[]Node, index:int64) bool
+	{
+		if index >= len(stmts) or stmts[index].kind != N.If or len(stmts[index].parts) == 0 { ret false }
+		condition = stmts[index].parts[0]
+		firstTransfer = self.manualIfHasDeferredTransfer(stmts[index])
+		sawWrite = false
+		for next = index + 1; next < len(stmts); next += 1
+		{
+			candidate = stmts[next]
+			if candidate.kind == N.CommentLine { continue }
+			if candidate.kind == N.If and len(candidate.parts) > 0
+			{
+				ret sawWrite and self.manualDeferConditionsComplement(condition, candidate.parts[0]) and
+					(firstTransfer or self.manualIfHasDeferredTransfer(candidate))
+			}
+			if self.manualDeferStatementWritesCondition(candidate, condition)
+			{
+				sawWrite = true
+				continue
+			}
+			if !self.manualDeferSimpleStatementPreservesCondition(candidate, condition) { ret false }
+		}
+		ret false
+	}
+
+	fn manualDeferSimpleStatementPreservesPathScopes(n:Node) bool
+	{
+		if (n.kind != N.Assign and n.kind != N.Compound) or len(n.parts) < 2 or
+			self.manualDeferExpressionContainsCall(n.parts[1]) { ret false }
+		if n.parts[0].kind == N.Member { ret self.manualDeferSimpleScalarMemberAssignment(n.parts[0]) }
+		if n.parts[0].kind != N.Name { ret false }
+		target = self.bindingExpressionVariable(n.parts[0])
+		if target == nil or target.owned or target.affine or target.coroutine or target.ownership != "" { ret false }
+		for path = self.manualDeferredPathConditions
+		{
+			for condition = path
+			{
+				if target.bindingIdentity == condition.bindingIdentity { ret false }
+			}
+		}
+		ret target.typ.kind == TK.Bool or isNumeric(target.typ)
+	}
+
+	fn manualDeferConditionsComplement(left:Node, right:Node) bool
+	{
+		leftTrue = self.manualDeferCondition(left, true)
+		rightTrue = self.manualDeferCondition(right, true)
+		leftFalse = self.manualDeferCondition(left, false)
+		rightFalse = self.manualDeferCondition(right, false)
+		if leftTrue == nil or rightTrue == nil or leftFalse == nil or rightFalse == nil { ret false }
+		ret leftTrue.bindingIdentity == rightFalse.bindingIdentity and leftTrue.value == rightFalse.value and
+			leftFalse.bindingIdentity == rightTrue.bindingIdentity and leftFalse.value == rightTrue.value
+	}
+
+	fn manualIfHasDeferredTransfer(n:Node) bool
+	{
+		if n.kind == N.Lambda or n.kind == N.Function or n.kind == N.Method { ret false }
+		if n.kind == N.Defer and !n.flag and len(self.manualDeferredStatements(n)) > 0 { ret true }
+		for child = n.parts { if self.manualIfHasDeferredTransfer(child) { ret true } }
+		for child = n.extra { if self.manualIfHasDeferredTransfer(child) { ret true } }
+		for child = n.more { if self.manualIfHasDeferredTransfer(child) { ret true } }
+		for child = n.tail { if self.manualIfHasDeferredTransfer(child) { ret true } }
+		ret false
+	}
+
+	fn clearManualDeferredPathConditions()
+	{
+		conditions = new([][]ManualDeferCondition)
+		for _ = self.manualDeferredPaths { append(conditions, new([]ManualDeferCondition)) }
+		self.manualDeferredPathConditions = conditions
+	}
+
+	fn filterManualDeferredPaths(condition:ManualDeferCondition) bool
+	{
+		if condition == nil or len(self.manualDeferredPathConditions) != len(self.manualDeferredPaths) { ret false }
+		paths = new([][]Node)
+		states = new([][]map[string]VarInfo)
+		conditions = new([][]ManualDeferCondition)
+		for i = 0; i < len(self.manualDeferredPaths); i += 1
+		{
+			currentConditions = self.manualDeferredPathConditions[i]
+			if self.manualDeferPathConditionContradicts(currentConditions, condition) { continue }
+			path = new([]Node)
+			for site = self.manualDeferredPaths[i] { append(path, site) }
+			append(paths, path)
+			if i < len(self.manualDeferredPathScopes) { append(states, self.cloneManualScopeSnapshot(self.manualDeferredPathScopes[i])) }
+			else { append(states, new([]map[string]VarInfo)) }
+			pathConditions = self.cloneManualConditions(currentConditions)
+			if !self.manualDeferPathHasCondition(pathConditions, condition)
+			{
+				copy = new ManualDeferCondition
+				copy.bindingIdentity = condition.bindingIdentity
+				copy.value = condition.value
+				append(pathConditions, copy)
+			}
+			append(conditions, pathConditions)
+		}
+		if len(paths) == 0 { ret false }
+		// Preserve the existing single-path case, where no snapshot may yet
+		// exist. Multiple paths need a common concrete state to be analysed once.
+		if len(paths) > 1
+		{
+			if len(states) != len(paths) or len(states[0]) == 0 { ret false }
+			for i = 1; i < len(states); i += 1
+			{
+				if len(states[i]) == 0 or !self.sameManualScopeSnapshot(states[0], states[i]) { ret false }
+			}
+		}
+		self.manualDeferredPaths = paths
+		self.manualDeferredPathScopes = states
+		self.manualDeferredPathConditions = conditions
+		if len(states[0]) > 0 { self.scopes = self.cloneManualScopeSnapshot(states[0]) }
+		ret true
+	}
+
+	fn cloneManualScopeSnapshot(scopes:[]map[string]VarInfo) []map[string]VarInfo
+	{
+		if len(scopes) == 0 { ret new([]map[string]VarInfo) }
+		out = new([]map[string]VarInfo)
+		for scope = scopes
+		{
+			copy = new(map[string]VarInfo)
+			for name, variable = scope { copy[name] = self.cloneVariable(variable) }
+			append(out, copy)
+		}
+		ret out
+	}
+
+	fn cloneManualDeferredPathScopes(states:[][]map[string]VarInfo) [][]map[string]VarInfo
+	{
+		out = new([][]map[string]VarInfo)
+		for scopes = states { append(out, self.cloneManualScopeSnapshot(scopes)) }
+		ret out
+	}
+
+	fn unavailableManualDeferredPathScopes(paths:[][]Node) [][]map[string]VarInfo
+	{
+		states = new([][]map[string]VarInfo)
+		for _ = paths { append(states, new([]map[string]VarInfo)) }
+		ret states
+	}
+
+	fn sameManualType(left:SType, right:SType) bool
+	{
+		ret left.kind == right.kind and left.width == right.width and left.name == right.name and left.ownership == right.ownership and left.nullable == right.nullable
+	}
+
+	fn sameManualStringValues(left:[]string, right:[]string) bool
+	{
+		if len(left) != len(right) { ret false }
+		for i = 0; i < len(left); i += 1 { if left[i] != right[i] { ret false } }
+		ret true
+	}
+
+	fn sameManualIntValues(left:[]int64, right:[]int64) bool
+	{
+		if len(left) != len(right) { ret false }
+		for i = 0; i < len(left); i += 1 { if left[i] != right[i] { ret false } }
+		ret true
+	}
+
+	fn sameManualVariableState(left:VarInfo, right:VarInfo) bool
+	{
+		if left.bindingIdentity != right.bindingIdentity { ret false }
+		if !self.sameManualType(left.typ, right.typ) { ret false }
+		if left.constant != right.constant or left.pooled != right.pooled or left.initialised != right.initialised { ret false }
+		if left.moved != right.moved or left.maybeMoved != right.maybeMoved or left.borrowSource != right.borrowSource { ret false }
+		if left.aliasOf != right.aliasOf or left.ownership != right.ownership or left.affine != right.affine or left.unique != right.unique { ret false }
+		if left.mutableValue != right.mutableValue or left.region != right.region or left.owned != right.owned { ret false }
+		if left.coroutine != right.coroutine or left.coroutinePooled != right.coroutinePooled or left.coroutineBorrowed != right.coroutineBorrowed or left.deferredCoroutineBorrow != right.deferredCoroutineBorrow or left.coroutineMutable != right.coroutineMutable { ret false }
+		if !self.sameManualStringValues(left.borrowSources, right.borrowSources) { ret false }
+		if !self.sameManualIntValues(left.coroutineIdentities, right.coroutineIdentities) { ret false }
+		if !self.sameManualStringValues(left.coroutineBorrowedOwners, right.coroutineBorrowedOwners) { ret false }
+		if !self.sameManualStringValues(left.coroutineBorrowedPaths, right.coroutineBorrowedPaths) { ret false }
+		if !self.sameManualStringValues(left.coroutineBorrowedOpaqueOwners, right.coroutineBorrowedOpaqueOwners) { ret false }
+		if left.deferBinding != right.deferBinding { ret false }
+		if left.deferValue == nil or right.deferValue == nil { ret left.deferValue == nil and right.deferValue == nil }
+		ret self.sameManualVariableState(left.deferValue, right.deferValue)
+	}
+
+	fn sameManualScopeSnapshot(left:[]map[string]VarInfo, right:[]map[string]VarInfo) bool
+	{
+		if len(left) != len(right) { ret false }
+		for scopeIndex = 0; scopeIndex < len(left); scopeIndex += 1
+		{
+			if len(left[scopeIndex]) != len(right[scopeIndex]) { ret false }
+			for name, variable = left[scopeIndex]
+			{
+				other, found = right[scopeIndex][name]
+				if !found { ret false }
+				if !self.sameManualVariableState(variable, other) { ret false }
+			}
+		}
+		ret true
+	}
+
+	fn joinManualDeferredPaths(left:[][]Node, leftStates:[][]map[string]VarInfo, leftConditions:[][]ManualDeferCondition,
+		right:[][]Node, rightStates:[][]map[string]VarInfo, rightConditions:[][]ManualDeferCondition) [][]Node
+	{
+		out = new([][]Node)
+		states = new([][]map[string]VarInfo)
+		conditions = new([][]ManualDeferCondition)
+		for i = 0; i < len(left); i += 1
+		{
+			state = new([]map[string]VarInfo)
+			if i < len(leftStates) { state = leftStates[i] }
+			pathConditions = new([]ManualDeferCondition)
+			if i < len(leftConditions) { pathConditions = leftConditions[i] }
+			found = false
+			for existing = 0; existing < len(out); existing += 1
+			{
+				if self.sameManualDeferredPath(out[existing], left[i]) and self.sameManualScopeSnapshot(states[existing], state) and
+					self.sameManualDeferConditions(conditions[existing], pathConditions)
+				{
+					found = true
+					break
+				}
+			}
+			if !found
+			{
+				path = new([]Node)
+				for site = left[i] { append(path, site) }
+				append(out, path)
+				append(states, self.cloneManualScopeSnapshot(state))
+				append(conditions, self.cloneManualConditions(pathConditions))
+			}
+		}
+		for i = 0; i < len(right); i += 1
+		{
+			state = new([]map[string]VarInfo)
+			if i < len(rightStates) { state = rightStates[i] }
+			pathConditions = new([]ManualDeferCondition)
+			if i < len(rightConditions) { pathConditions = rightConditions[i] }
+			found = false
+			for existing = 0; existing < len(out); existing += 1
+			{
+				if self.sameManualDeferredPath(out[existing], right[i]) and self.sameManualScopeSnapshot(states[existing], state) and
+					self.sameManualDeferConditions(conditions[existing], pathConditions)
+				{
+					found = true
+					break
+				}
+			}
+			if !found
+			{
+				path = new([]Node)
+				for site = right[i] { append(path, site) }
+				append(out, path)
+				append(states, self.cloneManualScopeSnapshot(state))
+				append(conditions, self.cloneManualConditions(pathConditions))
+			}
+		}
+		self.manualDeferredPathScopes = states
+		self.manualDeferredPathConditions = conditions
+		ret out
+	}
+
+	fn cloneManualDeferredPaths(paths:[][]Node) [][]Node
+	{
+		out = new([][]Node)
+		for path = paths
+		{
+			copy = new([]Node)
+			for site = path { append(copy, site) }
+			append(out, copy)
+		}
+		ret out
+	}
+
+	fn sameManualDeferredPath(left:[]Node, right:[]Node) bool
+	{
+		if len(left) != len(right) { ret false }
+		for i = 0; i < len(left); i += 1
+		{
+			if left[i] != right[i] { ret false }
+		}
+		ret true
+	}
+
+	fn checkManualReturnOwnership()
+	{
+		if self.currentOwnership != "manual" { ret }
+		savedScopes = self.scopes
+		savedLine = self.curLine
+		savedSource = self.currentSource
+		paths = self.manualDeferredPaths
+		if len(paths) == 0 { paths = self.emptyManualDeferredPaths() }
+		for i = 0; i < len(paths); i += 1
+		{
+			self.scopes = savedScopes
+			if i < len(self.manualDeferredPathScopes) and len(self.manualDeferredPathScopes[i]) > 0
+			{
+				self.scopes = self.cloneManualScopeSnapshot(self.manualDeferredPathScopes[i])
+			}
+			else { self.scopes = self.cloneScopes() }
+			self.analyseManualDeferredFrees(paths[i])
+			for scopeIndex = self.manualOwnershipScopeFloor; scopeIndex < len(self.scopes); scopeIndex += 1
+			{
+				for name, variable = self.scopes[scopeIndex]
+				{
+					if variable.owned and !variable.moved and !ManualImplicitStorageType(variable.typ)
+					{
+						self.error("owned value '" + name + "' is not destroyed before manual return")
+					}
+					self.checkManualCoroutineCompletion(name, variable)
+				}
+			}
+			self.mergeUsedFlags(savedScopes, self.scopes)
+		}
+		self.scopes = savedScopes
+		self.curLine = savedLine
+		self.currentSource = savedSource
+	}
+
+	fn applyManualReturnedValuesToDeferredPaths(n:Node)
+	{
+		if self.currentOwnership != "manual" { ret }
+		for i = 0; i < len(n.parts) and i < len(self.currentResults); i += 1
+		{
+			if n.parts[i].kind != N.Name { continue }
+			name = n.parts[i].text
+			returned = self.findVariable(name)
+			if returned == nil or !returned.owned { continue }
+			for pathIndex = 0; pathIndex < len(self.manualDeferredPathScopes); pathIndex += 1
+			{
+				scopes = self.manualDeferredPathScopes[pathIndex]
+				for scopeIndex = len(scopes) - 1; scopeIndex >= 0; scopeIndex -= 1
+				{
+					for variableName, variable = scopes[scopeIndex]
+					{
+						if variableName != name { continue }
+						variable.moved = true
+						scopes[scopeIndex][variableName] = variable
+						break
+					}
+				}
+			}
+		}
+	}
+
+	fn checkManualFallthroughOwnership()
+	{
+		savedScopes = self.scopes
+		savedLine = self.curLine
+		savedSource = self.currentSource
+		paths = self.manualDeferredPaths
+		if len(paths) == 0 { paths = self.emptyManualDeferredPaths() }
+		for i = 0; i < len(paths); i += 1
+		{
+			self.scopes = savedScopes
+			hasPathSnapshot = i < len(self.manualDeferredPathScopes) and len(self.manualDeferredPathScopes[i]) > 0
+			if hasPathSnapshot
+			{
+				self.scopes = self.cloneManualScopeSnapshot(self.manualDeferredPathScopes[i])
+			}
+			else { self.scopes = self.cloneScopes() }
+			self.analyseManualDeferredFrees(paths[i])
+			scopeStart = 0
+			scopeEnd = 1
+			if hasPathSnapshot
+			{
+				scopeStart = self.manualOwnershipScopeFloor
+				scopeEnd = len(self.scopes)
+			}
+			for scopeIndex = scopeStart; scopeIndex < scopeEnd; scopeIndex += 1
+			{
+				for variableName, variable = self.scopes[scopeIndex]
+				{
+					if variable.owned and !variable.moved and !ManualImplicitStorageType(variable.typ)
+					{
+						self.error("owned value '" + variableName + "' is not destroyed in manual function")
+					}
+					self.checkManualCoroutineCompletion(variableName, variable)
+				}
+			}
+			self.mergeUsedFlags(savedScopes, self.scopes)
+		}
+		self.scopes = savedScopes
+		self.curLine = savedLine
+		self.currentSource = savedSource
+	}
+
+	fn manualDeferredStatements(n:Node) []Node
+	{
+		body = n.parts[0]
+		statements = new([]Node)
+		if body.kind == N.Block { statements = body.parts }
+		else { append(statements, body) }
+		calls = new([]Node)
+		for statement = statements
+		{
+			if statement.kind == N.CommentLine { continue }
+			if statement.kind != N.ExprStmt or len(statement.parts) != 1 { ret nil }
+			call = statement.parts[0]
+			if call.kind != N.Call and call.kind != N.MemberCall and call.kind != N.CallIndirect { ret nil }
+			append(calls, statement)
+		}
+		ret calls
+	}
+
+	fn manualDeferredUsesName(n:Node, name:string) bool
+	{
+		if n.kind == N.Name and n.text == name { ret true }
+		if n.kind == N.Call and n.text == name { ret true }
+		for part = n.parts { if self.manualDeferredUsesName(part, name) { ret true } }
+		for part = n.extra { if self.manualDeferredUsesName(part, name) { ret true } }
+		for part = n.more { if self.manualDeferredUsesName(part, name) { ret true } }
+		ret false
+	}
+
+	fn manualDeferredPathUsesName(name:string) bool
+	{
+		for path = self.manualDeferredPaths
+		{
+			for site = path
+			{
+				for statement = self.manualDeferredStatements(site)
+				{
+					if self.manualDeferredUsesName(statement.parts[0], name) { ret true }
+				}
+			}
+		}
+		ret false
+	}
+
+	// Eligible calls run at function exit against each binding's latest value.
+	fn registerManualDeferredFree(n:Node) bool
+	{
+		if self.currentOwnership != "manual" or n.flag or self.loopDepth != 0 { ret false }
+		statements = self.manualDeferredStatements(n)
+		if len(statements) == 0 { ret false }
+		// Probing the deferred body analyses it as a normal block and can clear
+		// path snapshots; those snapshots describe earlier branch defers.
+		savedPathScopes = self.cloneManualDeferredPathScopes(self.manualDeferredPathScopes)
+		savedPathConditions = self.cloneManualDeferredPathConditions(self.manualDeferredPathConditions)
+		saved = self.beginDeferredAnalysis()
+		errorCount = len(self.errors)
+		self.analyseStatement(n.parts[0])
+		self.endDeferredAnalysis(saved)
+		self.manualDeferredPathScopes = savedPathScopes
+		self.manualDeferredPathConditions = savedPathConditions
+		if len(self.errors) == errorCount
+		{
+			states = new([][]map[string]VarInfo)
+			for i = 0; i < len(self.manualDeferredPaths); i += 1
+			{
+				path = new([]Node)
+				for site = self.manualDeferredPaths[i] { append(path, site) }
+				append(path, n)
+				self.manualDeferredPaths[i] = path
+				if i < len(self.manualDeferredPathScopes) { append(states, self.cloneManualScopeSnapshot(self.manualDeferredPathScopes[i])) }
+				else { append(states, new([]map[string]VarInfo)) }
+			}
+			self.manualDeferredPathScopes = states
+		}
+		ret true
+	}
+
+	fn analyseManualDeferredFrees(path:[]Node)
+	{
+		if self.currentOwnership != "manual" or len(path) == 0 { ret }
+		savedScopes = self.scopes
+		savedLine = self.curLine
+		savedSource = self.currentSource
+		for i = len(path) - 1; i >= 0; i -= 1
+		{
+			site = path[i]
+			for statement = self.manualDeferredStatements(site)
+			{
+				call = statement.parts[0]
+				// Keep live borrowers visible, but resolve a shadowed capture to its
+				// original root binding. The maps share the current VarInfo objects.
+				self.scopes = new([]map[string]VarInfo)
+				for scopeIndex = 0; scopeIndex < len(savedScopes); scopeIndex += 1
+				{
+					scope = new(map[string]VarInfo)
+					for key, value = savedScopes[scopeIndex]
+					{
+						if scopeIndex == 0 or !self.manualDeferredUsesName(call, key) { scope[key] = value }
+					}
+					append(self.scopes, scope)
+				}
+				for scopeIndex = len(savedScopes) - 1; scopeIndex > 0; scopeIndex -= 1
+				{
+					for key, value = savedScopes[scopeIndex]
+					{
+						if !self.manualDeferredUsesName(call, key) { continue }
+						_, found = self.scopes[0][key]
+						if !found { self.scopes[0][key] = value }
+					}
+				}
+				self.curLine = statement.line
+				if self.curLine <= 0 { self.curLine = site.line }
+				self.currentSource = savedSource
+				if site.source != "" { self.currentSource = site.source }
+				if statement.source != "" { self.currentSource = statement.source }
+				self.analyseExpr(call)
+			}
+		}
+		self.scopes = savedScopes
+		self.curLine = savedLine
+		self.currentSource = savedSource
+	}
+}

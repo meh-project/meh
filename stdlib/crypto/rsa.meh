@@ -1,0 +1,564 @@
+@mod crypto
+@inc binary
+@inc big
+@inc rand
+
+// rsa: public verification and key import use BigInt. Private operations use
+// fixed-width blinded CRT arithmetic in rsa_private.meh.
+
+// RSAPublicKey holds an RSA public key for signature verification.
+class RSAPublicKey
+{
+	modulus:big.BigInt
+	exponent:big.BigInt
+	size:int64
+	fn init(modulus:big.BigInt, exponent:big.BigInt, size:int64)
+	{
+		self.modulus = modulus
+		self.exponent = exponent
+		self.size = size
+	}
+	fn verifyDigest(digest:[]byte, signature:[]byte, prefix:[]byte) bool
+	{
+		if len(signature) != self.size
+		{
+			ret false
+		}
+		if len(digest) == 0 or self.size < 11 + len(prefix) + len(digest)
+		{
+			ret false
+		}
+		s = rsaFromBytes(signature)
+		if s.cmp(self.modulus) >= 0
+		{
+			ret false
+		}
+		decoded = s.modPow(self.exponent, self.modulus)
+		em = rsaToBytes(decoded, self.size)
+		expected = new([]byte)
+		append(expected, 0)
+		append(expected, 1)
+		for i = 0; i < self.size - len(prefix) - len(digest) - 3; i += 1
+		{
+			append(expected, 255)
+		}
+		append(expected, 0)
+		for i = 0; i < len(prefix); i += 1
+		{
+			append(expected, prefix[i])
+		}
+		for i = 0; i < len(digest); i += 1
+		{
+			append(expected, digest[i])
+		}
+		ret ConstantTimeEqual(em, expected)
+	}
+}
+
+// RSAPrivateKey holds the components required for RSA signing. The remaining
+// CRT components are retained when a DER key provides them so malformed key
+// structures can be rejected before use.
+class RSAPrivateKey
+{
+	modulus:big.BigInt
+	exponent:big.BigInt
+	privateExponent:big.BigInt
+	primeP:big.BigInt
+	primeQ:big.BigInt
+	exponentP:big.BigInt
+	exponentQ:big.BigInt
+	coefficient:big.BigInt
+	material:RSAPrivateMaterial
+	size:int64
+	fn init(modulus:big.BigInt, exponent:big.BigInt, privateExponent:big.BigInt, size:int64)
+	{
+		self.modulus = modulus
+		self.exponent = exponent
+		self.privateExponent = privateExponent
+		self.primeP = nil
+		self.primeQ = nil
+		self.exponentP = nil
+		self.exponentQ = nil
+		self.coefficient = nil
+		self.material = nil
+		self.size = size
+	}
+	// Internal entropy injection seam; ordinary callers use RSASign functions.
+	fn signWithEntropy(encoded:[]byte, entropy:fn (int64) []byte, error) []byte, error
+	{
+		signature, e = rsaPrivateOperation(self, encoded, entropy); ret signature, e
+	}
+}
+
+// NewRSAPrivateKey imports n, e and d for compatibility. Signing requires
+// complete prime/CRT material from a PKCS#1 or PKCS#8 constructor.
+fn NewRSAPrivateKey(modulus:[]byte, exponent:[]byte, privateExponent:[]byte) RSAPrivateKey, error
+{
+	if len(modulus) == 0 or len(exponent) == 0 or len(privateExponent) == 0
+	{
+		ret nil, error("rsa: empty private key component")
+	}
+	modulusStart = rsaTrimLeadingZeroes(modulus)
+	exponentStart = rsaTrimLeadingZeroes(exponent)
+	privateStart = rsaTrimLeadingZeroes(privateExponent)
+	if modulusStart >= len(modulus) or exponentStart >= len(exponent) or privateStart >= len(privateExponent)
+	{
+		ret nil, error("rsa: zero private key component")
+	}
+	n = rsaFromBytes(modulus[modulusStart:len(modulus)])
+	e = rsaFromBytes(exponent[exponentStart:len(exponent)])
+	d = rsaFromBytes(privateExponent[privateStart:len(privateExponent)])
+	if n.isZero() or d.isZero()
+	{
+		ret nil, error("rsa: zero private key component")
+	}
+	if e.cmp(big.Big(1)) <= 0 or e.mod(big.Big(2)).isZero()
+	{
+		ret nil, error("rsa: invalid public exponent")
+	}
+	if d.cmp(n) >= 0
+	{
+		ret nil, error("rsa: invalid private exponent")
+	}
+	ret new RSAPrivateKey(n, e, d, len(modulus) - modulusStart), nil
+}
+
+// NewRSAPrivateKeyPKCS1DER parses a PKCS#1 RSAPrivateKey DER value.
+fn NewRSAPrivateKeyPKCS1DER(data:[]byte) RSAPrivateKey, error
+{
+	root, e = ParseDER(data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if !root.IsSequence() or len(root.children) != 9
+	{
+		ret nil, error("rsa: invalid PKCS#1 private key structure")
+	}
+	if !rsaDERInteger(root.Child(0)) or !rsaDERInteger(root.Child(1)) or !rsaDERInteger(root.Child(2))
+		or !rsaDERInteger(root.Child(3)) or !rsaDERInteger(root.Child(4)) or !rsaDERInteger(root.Child(5))
+		or !rsaDERInteger(root.Child(6)) or !rsaDERInteger(root.Child(7)) or !rsaDERInteger(root.Child(8))
+	{
+		ret nil, error("rsa: invalid PKCS#1 private key integer")
+	}
+	if !rsaDERIsZero(root.Child(0).content)
+	{
+		ret nil, error("rsa: unsupported PKCS#1 version")
+	}
+	key, ke = NewRSAPrivateKey(root.Child(1).content, root.Child(2).content, root.Child(3).content)
+	if ke != nil
+	{
+		ret nil, ke
+	}
+	key.primeP = rsaFromBytes(root.Child(4).content)
+	key.primeQ = rsaFromBytes(root.Child(5).content)
+	key.exponentP = rsaFromBytes(root.Child(6).content)
+	key.exponentQ = rsaFromBytes(root.Child(7).content)
+	key.coefficient = rsaFromBytes(root.Child(8).content)
+	material, me = rsaPrivatePrepare(key)
+	if me != nil { ret nil, me }
+	key.material = material
+	ret key, nil
+}
+
+// NewRSAPrivateKeyPKCS8DER parses a PKCS#8 PrivateKeyInfo containing RSA.
+fn NewRSAPrivateKeyPKCS8DER(data:[]byte) RSAPrivateKey, error
+{
+	root, e = ParseDER(data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if !root.IsSequence() or len(root.children) != 3
+	{
+		ret nil, error("rsa: invalid PKCS#8 private key structure")
+	}
+	if !rsaDERInteger(root.Child(0)) or !rsaDERIsZero(root.Child(0).content)
+	{
+		ret nil, error("rsa: unsupported PKCS#8 version")
+	}
+	algorithm = root.Child(1)
+	if !algorithm.IsSequence() or len(algorithm.children) < 1 or !algorithm.Child(0).IsUniversal(6)
+	{
+		ret nil, error("rsa: invalid PKCS#8 algorithm identifier")
+	}
+	if !binary.Equal(algorithm.Child(0).content, rsaOIDRSAEncryption())
+	{
+		ret nil, error("rsa: PKCS#8 key is not RSA")
+	}
+	privateValue = root.Child(2)
+	if !privateValue.IsUniversal(4)
+	{
+		ret nil, error("rsa: invalid PKCS#8 private key payload")
+	}
+	key, ke = NewRSAPrivateKeyPKCS1DER(privateValue.content)
+	ret key, ke
+}
+
+fn rsaDERInteger(value:DerValue) bool
+{
+	ret value != nil and value.IsUniversal(2) and len(value.content) > 0 and (value.content[0] & 128) == 0
+}
+
+fn rsaDERIsZero(value:[]byte) bool
+{
+	for i = 0; i < len(value); i += 1
+	{
+		if value[i] != 0
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn rsaTrimLeadingZeroes(value:[]byte) int64
+{
+	start:int64 = 0
+	for start < len(value) - 1 and value[start] == 0
+	{
+		start += 1
+	}
+	if len(value) == 0 or (len(value) == 1 and value[0] == 0)
+	{
+		ret len(value)
+	}
+	ret start
+}
+
+fn rsaOIDRSAEncryption() []byte
+{
+	ret rsaHexBytes("2a864886f70d010101")
+}
+
+fn rsaSignDigest(key:RSAPrivateKey, digest:[]byte, prefix:[]byte) []byte, error
+{
+	if key == nil or len(digest) == 0 or key.size < 11 + len(prefix) + len(digest)
+	{
+		ret bytes(0), error("rsa: digest does not fit private key")
+	}
+	em = bytes(key.size)
+	em[0] = 0
+	em[1] = 1
+	padding = key.size - len(prefix) - len(digest) - 3
+	for i = 0; i < padding; i += 1
+	{
+		em[2 + i] = 255
+	}
+	separator = 2 + padding
+	em[separator] = 0
+	for i = 0; i < len(prefix); i += 1
+	{
+		em[separator + 1 + i] = prefix[i]
+	}
+	for i = 0; i < len(digest); i += 1
+	{
+		em[separator + 1 + len(prefix) + i] = digest[i]
+	}
+	signature, e = rsaPrivateOperation(key, em, fn (size:int64) []byte, error { data, re = rand.Bytes(size); ret data, re })
+	ret signature, e
+}
+
+// RSASignSHA256 signs a SHA-256 digest with RSASSA-PKCS1-v1_5.
+fn RSASignSHA256(key:RSAPrivateKey, digest:[]byte) []byte, error
+{
+	signature, e = rsaSignDigest(key, digest, rsaDigestInfoPrefix(256))
+	ret signature, e
+}
+
+// RSASignSHA384 signs a SHA-384 digest with RSASSA-PKCS1-v1_5.
+fn RSASignSHA384(key:RSAPrivateKey, digest:[]byte) []byte, error
+{
+	signature, e = rsaSignDigest(key, digest, rsaDigestInfoPrefix(384))
+	ret signature, e
+}
+
+// RSASignSHA512 signs a SHA-512 digest with RSASSA-PKCS1-v1_5.
+fn RSASignSHA512(key:RSAPrivateKey, digest:[]byte) []byte, error
+{
+	signature, e = rsaSignDigest(key, digest, rsaDigestInfoPrefix(512))
+	ret signature, e
+}
+
+fn rsaU16(v:int64) []byte
+{
+	out = bytes(2)
+	word = v & 65535
+	out[0] = lowByte(uint(word >> 8))
+	out[1] = lowByte(uint(word))
+	ret out
+}
+
+fn rsaHash(data:[]byte, hashBits:int64) []byte
+{
+	if hashBits == 224 { ret SHA224(data) }
+	if hashBits == 256 { ret SHA256(data) }
+	if hashBits == 384 { ret SHA384(data) }
+	if hashBits == 512 { ret SHA512(data) }
+	ret bytes(0)
+}
+
+fn rsaHashBytes(hashBits:int64) int64
+{
+	if hashBits == 224 or hashBits == 256 or hashBits == 384 or hashBits == 512
+	{
+		ret hashBits / 8
+	}
+	ret 0
+}
+
+fn rsaPSSMask(seed:[]byte, length:int64, hashBits:int64) []byte
+{
+	out = bytes(0)
+	hashBytes = rsaHashBytes(hashBits)
+	if hashBytes == 0 { ret out }
+	blocks = (length + hashBytes - 1) / hashBytes
+	for counter = 0; counter < blocks; counter += 1
+	{
+		counterBytes = bytes(4)
+		high = rsaU16(counter >> 16)
+		low = rsaU16(counter)
+		counterBytes[0] = high[0]
+		counterBytes[1] = high[1]
+		counterBytes[2] = low[0]
+		counterBytes[3] = low[1]
+		block = rsaHash(joinBytes(seed, counterBytes), hashBits)
+		for i = 0; i < len(block) and len(out) < length; i += 1 { append(out, block[i]) }
+	}
+	ret out
+}
+
+fn rsaModulusBits(modulus:big.BigInt, size:int64) int64
+{
+	encoded = rsaToBytes(modulus, size)
+	bits = size * 8
+	mask:uint64 = 128
+	for mask > 0 and (uint(encoded[0]) & mask) == 0
+	{
+		bits -= 1
+		mask = mask >> uint(1)
+	}
+	ret bits
+}
+
+// RSASignPSSSHA256WithSalt signs a digest using RSA-PSS with a caller-supplied
+// 32-byte salt. TLS callers obtain that salt from the CSPRNG.
+fn RSASignPSSSHA256WithSalt(key:RSAPrivateKey, digest:[]byte, salt:[]byte) []byte, error
+{
+	signature, e = RSASignPSSWithSalt(key, digest, salt, 256, 256)
+	ret signature, e
+}
+
+// RSASignPSSWithSalt signs a digest using RSA-PSS and caller-supplied salt.
+// The message and MGF1 hashes may independently use SHA-224/256/384/512.
+fn RSASignPSSWithSalt(key:RSAPrivateKey, digest:[]byte, salt:[]byte, hashBits:int64, mgfHashBits:int64) []byte, error
+{
+	hashBytes = rsaHashBytes(hashBits)
+	if key == nil or hashBytes == 0 or rsaHashBytes(mgfHashBits) == 0 or len(digest) != hashBytes
+	{
+		ret bytes(0), error("rsa: invalid PSS parameters")
+	}
+	emBits = rsaModulusBits(key.modulus, key.size) - 1
+	emLen = (emBits + 7) / 8
+	if emLen < hashBytes + len(salt) + 2
+	{
+		ret bytes(0), error("rsa: digest does not fit PSS key")
+	}
+	dbLen = emLen - hashBytes - 1
+	psLen = dbLen - len(salt) - 1
+	m = bytes(8 + hashBytes + len(salt))
+	for i = 0; i < hashBytes; i += 1 { m[8 + i] = digest[i] }
+	for i = 0; i < len(salt); i += 1 { m[8 + hashBytes + i] = salt[i] }
+	h = rsaHash(m, hashBits)
+	db = bytes(dbLen)
+	db[psLen] = 1
+	for i = 0; i < len(salt); i += 1 { db[psLen + 1 + i] = salt[i] }
+	mask = rsaPSSMask(h, dbLen, mgfHashBits)
+	for i = 0; i < dbLen; i += 1 { db[i] = db[i] ^ mask[i] }
+	unused = emLen * 8 - emBits
+	db[0] = db[0] & lowByte(uint(255 >> unused))
+	em = bytes(key.size)
+	offset = key.size - emLen
+	for i = 0; i < dbLen; i += 1 { em[offset + i] = db[i] }
+	for i = 0; i < hashBytes; i += 1 { em[offset + dbLen + i] = h[i] }
+	em[key.size - 1] = 188
+	signature, e = rsaPrivateOperation(key, em, fn (size:int64) []byte, error { data, re = rand.Bytes(size); ret data, re })
+	ret signature, e
+}
+
+// RSAVerifyPSSSHA256 verifies an RSA-PSS signature with a 32-byte salt.
+fn RSAVerifyPSSSHA256(key:RSAPublicKey, digest:[]byte, signature:[]byte) bool
+{
+	ret RSAVerifyPSS(key, digest, signature, 256, 256, 32)
+}
+
+// RSAVerifyPSS verifies an RSA-PSS signature with the requested SHA-2 hashes
+// and exact non-negative salt length.
+fn RSAVerifyPSS(key:RSAPublicKey, digest:[]byte, signature:[]byte, hashBits:int64, mgfHashBits:int64, saltLength:int64) bool
+{
+	hashBytes = rsaHashBytes(hashBits)
+	if key == nil or hashBytes == 0 or rsaHashBytes(mgfHashBits) == 0 or saltLength < 0 or len(digest) != hashBytes or len(signature) != key.size { ret false }
+	emBits = rsaModulusBits(key.modulus, key.size) - 1
+	emLen = (emBits + 7) / 8
+	if emLen < hashBytes + saltLength + 2 { ret false }
+	s = rsaFromBytes(signature)
+	if s.cmp(key.modulus) >= 0 { ret false }
+	full = rsaToBytes(s.modPow(key.exponent, key.modulus), key.size)
+	offset = key.size - emLen
+	for i = 0; i < offset; i += 1 { if full[i] != 0 { ret false } }
+	em = full[offset:key.size]
+	if em[emLen - 1] != 188 { ret false }
+	dbLen = emLen - hashBytes - 1
+	h = em[dbLen:dbLen + hashBytes]
+	maskedDB = em[0:dbLen]
+	unused = emLen * 8 - emBits
+	forbidden:uint64 = uint(255) ^ uint(255 >> unused)
+	if (uint(maskedDB[0]) & forbidden) != 0 { ret false }
+	mask = rsaPSSMask(h, dbLen, mgfHashBits)
+	db = bytes(dbLen)
+	for i = 0; i < dbLen; i += 1 { db[i] = maskedDB[i] ^ mask[i] }
+	db[0] = db[0] & lowByte(uint(255 >> unused))
+	psLen = dbLen - saltLength - 1
+	for i = 0; i < psLen; i += 1 { if db[i] != 0 { ret false } }
+	if db[psLen] != 1 { ret false }
+	salt = db[psLen + 1:dbLen]
+	m = bytes(8 + hashBytes + saltLength)
+	for i = 0; i < hashBytes; i += 1 { m[8 + i] = digest[i] }
+	for i = 0; i < saltLength; i += 1 { m[8 + hashBytes + i] = salt[i] }
+	ret ConstantTimeEqual(h, rsaHash(m, hashBits))
+}
+
+// NewRSAPublicKey builds an RSAPublicKey from big-endian modulus and exponent
+// byte slices, validating that the modulus is non-zero and the exponent is
+// odd and greater than one.
+fn NewRSAPublicKey(modulus:[]byte, exponent:[]byte) RSAPublicKey, error
+{
+	if len(modulus) == 0 or len(exponent) == 0
+	{
+		ret nil, error("rsa: empty public key component")
+	}
+	modulusStart = 0
+	for modulusStart < len(modulus) - 1 and modulus[modulusStart] == 0
+	{
+		modulusStart += 1
+	}
+	if modulusStart >= len(modulus)
+	{
+		ret nil, error("rsa: zero modulus")
+	}
+	modulusBytes = modulus[modulusStart:len(modulus)]
+	n = rsaFromBytes(modulusBytes)
+	if n.isZero()
+	{
+		ret nil, error("rsa: zero modulus")
+	}
+	exponentStart = 0
+	for exponentStart < len(exponent) - 1 and exponent[exponentStart] == 0
+	{
+		exponentStart += 1
+	}
+	e = rsaFromBytes(exponent[exponentStart:len(exponent)])
+	if e.cmp(big.Big(1)) <= 0 or e.mod(big.Big(2)).isZero()
+	{
+		ret nil, error("rsa: invalid public exponent")
+	}
+	ret new RSAPublicKey(n, e, len(modulusBytes)), nil
+}
+
+// RSAVerifySHA224 verifies an RSASSA-PKCS1-v1_5 signature over a SHA-224
+// digest.
+fn RSAVerifySHA224(key:RSAPublicKey, digest:[]byte, signature:[]byte) bool
+{
+	ret key.verifyDigest(digest, signature, rsaDigestInfoPrefix(224))
+}
+
+// RSAVerifySHA256 verifies an RSASSA-PKCS1-v1_5 signature over a SHA-256
+// digest.
+fn RSAVerifySHA256(key:RSAPublicKey, digest:[]byte, signature:[]byte) bool
+{
+	ret key.verifyDigest(digest, signature, rsaDigestInfoPrefix(256))
+}
+
+// RSAVerifySHA384 verifies an RSASSA-PKCS1-v1_5 signature over a SHA-384
+// digest.
+fn RSAVerifySHA384(key:RSAPublicKey, digest:[]byte, signature:[]byte) bool
+{
+	ret key.verifyDigest(digest, signature, rsaDigestInfoPrefix(384))
+}
+
+// RSAVerifySHA512 verifies an RSASSA-PKCS1-v1_5 signature over a SHA-512
+// digest.
+fn RSAVerifySHA512(key:RSAPublicKey, digest:[]byte, signature:[]byte) bool
+{
+	ret key.verifyDigest(digest, signature, rsaDigestInfoPrefix(512))
+}
+
+fn rsaDigestInfoPrefix(digestBits:int64) []byte
+{
+	if digestBits == 224
+	{
+		ret rsaHexBytes("302d300d06096086480165030402040500041c")
+	}
+	if digestBits == 256
+	{
+		ret rsaHexBytes("3031300d060960864801650304020105000420")
+	}
+	if digestBits == 384
+	{
+		ret rsaHexBytes("3041300d060960864801650304020205000430")
+	}
+	ret rsaHexBytes("3051300d060960864801650304020305000440")
+}
+
+fn rsaHexNibble(c:byte) int64
+{
+	if c >= 48 and c <= 57
+	{
+		ret int(c) - 48
+	}
+	if c >= 65 and c <= 70
+	{
+		ret int(c) - 55
+	}
+	ret int(c) - 87
+}
+
+fn rsaHexBytes(text:string) []byte
+{
+	bs = strbytes(text)
+	out = new([]byte)
+	for i = 0; i < len(bs); i += 2
+	{
+		append(out, lowByte(uint(rsaHexNibble(bs[i]) * 16 + rsaHexNibble(bs[i + 1]))))
+	}
+	ret out
+}
+
+fn rsaFromBytes(data:[]byte) big.BigInt
+{
+	out = big.Big(0)
+	for i = 0; i < len(data); i += 1
+	{
+		out.mul(big.Big(256))
+		out.add(big.Big(int(data[i])))
+	}
+	ret out
+}
+
+// rsaToBytes renders a non-negative value as a big-endian width-byte string.
+// Limbs are little-endian uint64 words, so each output byte is read directly
+// rather than dividing the value by 256 once per byte.
+fn rsaToBytes(value:big.BigInt, width:int64) []byte
+{
+	out = bytes(width)
+	for i = 0; i < width; i += 1
+	{
+		position = width - 1 - i
+		limb = position / 8
+		if limb < len(value.limbs)
+		{
+			out[i] = lowByte(value.limbs[limb] >> uint((position % 8) * 8))
+		}
+	}
+	ret out
+}

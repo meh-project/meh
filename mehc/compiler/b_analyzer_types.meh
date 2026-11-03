@@ -1,0 +1,1219 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn affineType(t:SType) bool
+	{
+		ret t.kind == TK.Buffer
+	}
+	fn affineCopy(n:Node, t:SType) bool
+	{
+		for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if t.kind == TK.Buffer and self.affineListElementAccess(n) { ret true }
+		if !self.affineType(t) { ret false }
+		if n.kind == N.Name { ret true }
+		ret n.kind == N.Call and n.text == "share"
+	}
+
+	// An indexed element of a list containing affine resources is borrowed from
+	// its slot. It cannot be copied or consumed until list-element moves can
+	// clear the source slot atomically.
+	fn affineListElementAccess(n:Node) bool
+	{
+		if self.affineListSlotAccess(n) { ret true }
+		for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind != N.Index { ret false }
+		if len(n.parts) != 2 or n.parts[0].kind != N.Name { ret false }
+		value = self.bindingExpressionVariable(n.parts[0])
+		if value == nil
+		{
+			key = n.parts[0].boundGlobal
+			if key == "" { key = self.globalKey(n.parts[0].text, self.curModule) }
+			value = self.globals[key]
+		}
+		if value == nil or value.typ.kind != TK.Map { ret false }
+		element = self.storedTypeFromName(mapValueType(value.typ))
+		ret self.affineType(element)
+	}
+
+	fn affineListSlotAccess(n:Node) bool
+	{
+		for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		ret n.kind == N.Index and n.text2 == "affine-list-element"
+	}
+
+	fn affineListElement(t:SType) bool
+	{
+		if t.kind != TK.List { ret false }
+		name = listElementType(t)
+		if name == "" { ret false }
+		element = self.storedTypeFromName(name)
+		ret element != nil and self.affineType(element)
+	}
+
+	fn canonicalStrongName(name:string) string
+	{
+		seenNames = new(map[string]bool)
+		for
+		{
+			v = self.logicalDeferVariable(self.findVariable(name))
+			if v == nil or v.aliasOf == "" or seenNames[name] { ret name }
+			seenNames[name] = true
+			name = v.aliasOf
+		}
+	}
+	fn recordStrongSharedEdge(target:Node, value:Node) bool
+	{
+		if target.kind != N.Member or len(target.parts) == 0 { ret false }
+		objectBinding = self.bindingExpressionName(target.parts[0])
+		valueBinding = self.bindingExpressionName(value)
+		if objectBinding == "" or valueBinding == "" { ret false }
+		object = self.bindingExpressionVariable(target.parts[0])
+		if object == nil or object.typ.kind != TK.Struct { ret false }
+		info, found = self.structs[object.typ.name]
+		if !found or !info.isClass { ret false }
+		fieldType = makeType(TK.Invalid)
+		for i = 0; i < len(info.fields); i += 1
+		{
+			if info.fields[i].name == target.text { fieldType = info.fields[i].typ; break }
+		}
+		if fieldType.kind == TK.Invalid or fieldType.ownership != "shared:" { ret false }
+		objectName = self.canonicalStrongName(objectBinding)
+		valueName = self.canonicalStrongName(valueBinding)
+		seen = new(map[string]bool)
+		pending = new([]string)
+		append(pending, valueName)
+		cycle = false
+		for len(pending) > 0
+		{
+			node = pending[len(pending) - 1]
+			pending = pending[0:len(pending) - 1]
+			if node == objectName { cycle = true; break }
+			if seen[node] { continue }
+			seen[node] = true
+			next, hasNext = self.strongEdges[node]
+			if hasNext
+			{
+				for i = 0; i < len(next); i += 1 { append(pending, next[i]) }
+			}
+		}
+		next, hasNext = self.strongEdges[objectName]
+		if !hasNext { next = new([]string) }
+		append(next, valueName)
+		self.strongEdges[objectName] = next
+		ret cycle
+	}
+	// Mutable containers must preserve their element identity through aliases.
+	// Resolve nested types so equivalent spellings such as byte/uint8 agree.
+	fn sameCollectionElement(leftName:string, rightName:string) bool
+	{
+		if leftName == rightName { ret true }
+		left = self.storedTypeFromName(leftName)
+		right = self.storedTypeFromName(rightName)
+		if left.kind == TK.Invalid or right.kind == TK.Invalid { ret false }
+		if left.kind != right.kind or left.width != right.width or left.ownership != right.ownership or left.nullable != right.nullable { ret false }
+		if left.kind == TK.List { ret self.sameCollectionElement(listElementType(left), listElementType(right)) }
+		if left.kind == TK.Chan { ret self.sameCollectionElement(chanElementType(left), chanElementType(right)) }
+		if left.kind == TK.Set { ret self.sameCollectionElement(setElementType(left), setElementType(right)) }
+		if left.kind == TK.Map
+		{
+			ret self.sameCollectionElement(mapKeyType(left), mapKeyType(right)) and self.sameCollectionElement(mapValueType(left), mapValueType(right))
+		}
+		ret left.name == right.name
+	}
+	fn assignable(dest:SType, source:SType, sourceNode:Node) bool
+	{
+		if dest.kind == TK.List and source.kind == TK.List and dest.name == source.name
+		{
+			ret true
+		}
+		// Unary minus remains a literal constant when checking a signed range.
+		if dest.kind == TK.Int and source.kind == TK.Int and dest.width < source.width and sourceNode != nil and sourceNode.kind == N.Unary and sourceNode.text == "-" and len(sourceNode.parts) == 1 and sourceNode.parts[0].kind == N.IntLit and sourceNode.parts[0].value >= 0
+		{
+			ret sourceNode.parts[0].value <= (int64(1) << (dest.width - 1))
+		}
+		if dest.kind == source.kind
+		{
+			if dest.kind == TK.Tuple { ret dest.name == source.name }
+			literal = sourceNode
+			for literal != nil and literal.kind == N.Group and len(literal.parts) == 1 { literal = literal.parts[0] }
+			if dest.kind == TK.List and literal != nil and literal.kind == N.List
+			{
+				elementName = listElementType(dest)
+				element = self.storedTypeFromName(elementName)
+				actual = self.storedTypeFromName(listElementType(source))
+				if listElementType(source) == "nil" { actual = makeType(TK.Nil) }
+				for item = literal.parts
+				{
+					if !self.assignable(element, actual, item) { ret false }
+				}
+				// The backend chooses packed bytes from this contextual type.
+				// Leaving the inferred integer type here changes the wire bytes.
+				literal.text2 = elementName
+				ret true
+			}
+			if dest.kind == TK.List or dest.kind == TK.Map or dest.kind == TK.Set or dest.kind == TK.Chan
+			{
+				ret self.sameCollectionElement(dest.name, source.name)
+			}
+			if dest.kind == TK.Struct or dest.kind == TK.Interface
+			{
+				if dest.kind == TK.Interface and dest.name == "any" { ret true }
+				ret dest.name == source.name
+			}
+			if !isNumeric(dest)
+			{
+				ret true
+			}
+			if dest.width == source.width
+			{
+				// A same-width literal that exceeds the destination's range (a
+				// uint64 literal into an int64 variable, or vice versa) must be
+				// rejected rather than silently reinterpreted.
+				if sourceNode != nil and sourceNode.kind == N.IntLit
+				{
+					if dest.kind == TK.Int
+					{
+						ret fitsSigned(sourceNode.value, dest.width)
+					}
+					if dest.kind == TK.UInt
+					{
+						ret fitsUnsigned(sourceNode.value, dest.width)
+					}
+				}
+				ret true
+			}
+		}
+		if (dest.kind == TK.Str or dest.kind == TK.Err) and source.kind == TK.Nil
+		{
+			ret true
+		}
+		if dest.kind == TK.List and source.kind == TK.Nil
+		{
+			ret true
+		}
+		if dest.kind == TK.Map and source.kind == TK.Nil and dest.nullable
+		{
+			ret true
+		}
+		if dest.kind == TK.Set and source.kind == TK.Nil and dest.nullable
+		{
+			ret true
+		}
+		if dest.kind == TK.Struct and source.kind == TK.Nil
+		{
+			info, hasInfo = self.structs[dest.name]
+			ret hasInfo and info.isClass
+		}
+		if dest.kind == TK.Interface
+		{
+			if source.kind == TK.Nil
+			{
+				ret true
+			}
+			if dest.name == "any"
+			{
+				ret source.kind != TK.Void and source.kind != TK.Invalid
+			}
+			if self.typeSatisfiesInterface(source, dest.name)
+			{
+				ret true
+			}
+			ret false
+		}
+		if dest.kind == TK.Float
+		{
+			if source.kind == TK.Int or source.kind == TK.UInt
+			{
+				ret true
+			}
+			if source.kind == TK.Float and source.width <= dest.width
+			{
+				ret true
+			}
+			if source.kind == TK.Float and sourceNode != nil and sourceNode.kind == N.FloatLit
+			{
+				ret fitsFloat32(sourceNode.fvalue)
+			}
+			ret false
+		}
+		if dest.kind == TK.Int
+		{
+			if source.kind == TK.Int and source.width <= dest.width
+			{
+				ret true
+			}
+			if sourceNode != nil
+			{
+				if self.isEnumEntry(sourceNode)
+				{
+					ret fitsSigned(self.enumEntryValue(sourceNode), dest.width)
+				}
+				if sourceNode.kind == N.IntLit
+				{
+					ret fitsSigned(sourceNode.value, dest.width)
+				}
+				if self.isConstantExpr(sourceNode)
+				{
+					v, ok = constantIntValue(self, sourceNode)
+					if ok
+					{
+						ret fitsSigned(v, dest.width)
+					}
+				}
+			}
+			ret false
+		}
+		if dest.kind == TK.UInt
+		{
+			if source.kind == TK.UInt and source.width <= dest.width
+			{
+				ret true
+			}
+			if sourceNode != nil
+			{
+				if self.isEnumEntry(sourceNode)
+				{
+					ret fitsUnsigned(self.enumEntryValue(sourceNode), dest.width)
+				}
+				if sourceNode.kind == N.IntLit
+				{
+					ret fitsUnsigned(sourceNode.value, dest.width)
+				}
+				if self.isConstantExpr(sourceNode)
+				{
+					v, ok = constantIntValue(self, sourceNode)
+					if ok
+					{
+						// A 64-bit constant folds with int64 wrap-around;
+						// fitsUnsigned reinterprets it as the bit pattern.
+						ret fitsUnsigned(v, dest.width)
+					}
+				}
+			}
+			ret false
+		}
+		ret false
+	}
+	fn isEnumEntry(n:Node) bool
+	{
+		if n.kind == N.Member and n.boundEnum != ""
+		{
+			enumInfo, isEnum = self.enums[n.boundEnum]
+			if isEnum
+			{
+				_, hasEntry = enumInfo.entries[n.text]
+				if hasEntry
+				{
+					ret true
+				}
+			}
+		}
+		ret false
+	}
+	fn enumEntryValue(n:Node) int64
+	{
+		if n.kind == N.Member and n.boundEnum != ""
+		{
+			enumInfo, isEnum = self.enums[n.boundEnum]
+			if isEnum
+			{
+				value, hasEntry = enumInfo.entries[n.text]
+				if hasEntry
+				{
+					ret value
+				}
+			}
+		}
+		ret 0
+	}
+	fn nonNegativeValue(n:Node) int64
+	{
+		if n.kind == N.IntLit
+		{
+			ret n.value
+		}
+		if n.kind == N.Member and n.boundEnum != ""
+		{
+			enumInfo, isEnum = self.enums[n.boundEnum]
+			if isEnum
+			{
+				value, hasEntry = enumInfo.entries[n.text]
+				if hasEntry and value >= 0
+				{
+					ret value
+				}
+			}
+		}
+		ret -1
+	}
+	fn unifiable(left:SType, right:SType) bool
+	{
+		if isNumeric(left) and isNumeric(right)
+		{
+			ret numericResult(left, right).kind != TK.Invalid
+		}
+		if left.kind != right.kind
+		{
+			ret false
+		}
+		if left.kind == TK.List or left.kind == TK.Map or left.kind == TK.Set or left.kind == TK.Chan
+		{
+			ret self.sameCollectionElement(left.name, right.name)
+		}
+		if left.kind == TK.Struct or left.kind == TK.Tuple or left.kind == TK.Interface
+		{
+			ret left.name == right.name
+		}
+		ret true
+	}
+	fn typeKey(t:SType) string
+	{
+		if t.kind == TK.Struct
+		{
+			ret t.name
+		}
+		if t.kind == TK.Tuple { ret t.name }
+		if t.kind == TK.Interface
+		{
+			if StrHasPrefix(t.name, "fn:")
+			{
+				ret t.name
+			}
+			ret "iface:" + t.name
+		}
+		// Containers carry their element types in the name; dropping it would
+		// lose them when the spelling is re-parsed (e.g. global annotations).
+		if (t.kind == TK.List or t.kind == TK.Chan or t.kind == TK.Map or t.kind == TK.Set) and t.name != ""
+		{
+			ret t.name
+		}
+		ret typeName(t)
+	}
+	// managedType reports whether a type is reference-counted.
+	fn managedType(t:SType) bool
+	{
+		if t.kind == TK.Str or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Interface
+		{
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, hasInfo = self.structs[t.name]
+			if hasInfo and info.isClass
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	// minimalRuntimeDataType accepts scalar data and recursively data-only
+	// structs. Minimal freestanding allocation has no managed-field or weak
+	// reference machinery, so these are the only object fields it can own.
+	fn minimalRuntimeDataType(t:SType, seen:map[string]bool) bool
+	{
+		if t.kind == TK.Bool or t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float
+		{
+			ret true
+		}
+		if t.kind != TK.Struct
+		{
+			ret false
+		}
+		info, has = self.structs[t.name]
+		if !has or info.isClass
+		{
+			ret false
+		}
+		if seen[t.name]
+		{
+			ret true
+		}
+		seen[t.name] = true
+		for i = 0; i < len(info.fields); i += 1
+		{
+			if !self.minimalRuntimeDataType(info.fields[i].typ, seen)
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+	// basicLargeCRecordResult identifies scalar-word records whose C ABI uses a
+	// hidden result pointer and therefore needs heap storage to escape.
+	fn basicLargeCRecordResult(t:SType) bool
+	{
+		if t == nil or t.kind != TK.Struct { ret false }
+		info, hasInfo = self.structs[t.name]
+		if !hasInfo or !CRecordNestedScalars(info, self.structs) { ret false }
+		layout = CRecordLayout(info, self.structs)
+		if !layout.indirect { ret false }
+		allInteger = CRecordNestedIntegers(info, self.structs)
+		if !allInteger and !Contains(self.targetTriple, "arm64") and !Contains(self.targetTriple, "aarch64") { ret false }
+		ret true
+	}
+	fn basicNestedCRecordResult(t:SType) bool
+	{
+		if t == nil or t.kind != TK.Struct { ret false }
+		info, hasInfo = self.structs[t.name]
+		ret hasInfo and CRecordNestedScalars(info, self.structs) and CRecordHasNestedFields(info, self.structs)
+	}
+	fn mutableOwnershipType(t:SType) bool
+	{
+		if t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Buffer { ret true }
+		if t.kind == TK.Struct
+		{
+			info, hasInfo = self.structs[t.name]
+			ret hasInfo and info.isClass
+		}
+		ret false
+	}
+	fn safeSharedType(t:SType) bool
+	{
+		if t.ownership == "shared:" or t.ownership == "sync:" { ret true }
+		ret !self.mutableType(t)
+	}
+	fn summariseSignature(sig:FnSig)
+	{
+		sig.sendable = true
+		sig.shareable = true
+		sig.effects = new([]string)
+		if sig.unsafe { append(sig.effects, "unsafe") }
+		if sig.ownership == "manual" { append(sig.effects, "manual") }
+		for i = 0; i < len(sig.params); i += 1
+		{
+			if !self.safeSharedType(sig.params[i]) { sig.sendable = false; sig.shareable = false; append(sig.effects, "mutable") }
+			if sig.params[i].ownership == "sync:" { append(sig.effects, "synchronised") }
+		}
+		for i = 0; i < len(sig.results); i += 1
+		{
+			if !self.safeSharedType(sig.results[i]) { sig.shareable = false }
+		}
+	}
+
+	// expressionIsPooled reports whether a node's value lives in a pool.
+	fn expressionIsPooled(n:Node) bool
+	{
+		if n.kind == N.Group and len(n.parts) == 1
+		{
+			ret self.expressionIsPooled(n.parts[0])
+		}
+		cell = self.deferCellInstance(n)
+		if cell != nil { ret cell.deferValue.pooled }
+		if n.kind == N.New
+		{
+			if n.text == "heap"
+			{
+				ret false
+			}
+			if n.text != ""
+			{
+				for i = 0; i < len(self.poolNames); i += 1
+				{
+					if self.poolNames[i] == n.text { ret true }
+				}
+				ret false
+			}
+			ret self.inPooled
+		}
+		if n.kind == N.Name
+		{
+			v = self.bindingExpressionVariable(n)
+			if v != nil
+			{
+				ret v.pooled
+			}
+		}
+		if (n.kind == N.Member or n.kind == N.Index or n.kind == N.Slice or
+			n.kind == N.ColonSubscript) and len(n.parts) > 0
+		{
+			ret self.expressionIsPooled(n.parts[0])
+		}
+		if n.kind == N.Call or n.kind == N.MemberCall
+		{
+			sig = self.borrowCallSignature(n)
+			if sig != nil
+			{
+				for result = 0; result < len(sig.resultNames); result += 1
+				{
+					source = IrBorrowResultSourceAt(sig, result)
+					value = self.borrowCallSourceExpression(n, source)
+					if value != nil and self.expressionIsPooled(value) { ret true }
+				}
+			}
+		}
+		ret false
+	}
+	fn expressionRegion(n:Node) string
+	{
+		cell = self.deferCellInstance(n)
+		if cell != nil
+		{
+			if cell.deferValue.region != "" { ret cell.deferValue.region }
+			ret "heap"
+		}
+		if n.kind == N.New
+		{
+			if n.text == "heap" { ret "heap" }
+			if n.text != ""
+			{
+				for i = 0; i < len(self.poolNames); i += 1
+				{
+					if self.poolNames[i] == n.text { ret n.text }
+				}
+				ret "heap"
+			}
+			if self.inPooled
+			{
+				if len(self.poolNames) > 0 { ret self.poolNames[len(self.poolNames) - 1] }
+				ret "pool"
+			}
+			ret "heap"
+		}
+		if n.kind == N.Name
+		{
+			v = self.bindingExpressionVariable(n)
+			if v != nil and v.region != "" { ret v.region }
+			ret "heap"
+		}
+		if n.kind == N.Member or n.kind == N.Index or n.kind == N.ColonSubscript
+		{
+			if len(n.parts) > 0 { ret self.expressionRegion(n.parts[0]) }
+		}
+		ret "heap"
+	}
+
+	// strongSelfCycle identifies the direct, statically provable cycle formed
+	// by assigning an object to one of its shared fields.
+	fn strongSelfCycle(target:Node, value:Node) bool
+	{
+		if target.kind != N.Member or len(target.parts) == 0
+		{
+			ret false
+		}
+		objectBinding = self.bindingExpressionName(target.parts[0])
+		valueBinding = self.bindingExpressionName(value)
+		if objectBinding == "" or objectBinding != valueBinding { ret false }
+		object = self.bindingExpressionVariable(value)
+		if object == nil or object.typ.kind != TK.Struct { ret false }
+		info = self.structs[object.typ.name]
+		if info == nil or !info.isClass { ret false }
+		for i = 0; i < len(info.fields); i += 1
+		{
+			if info.fields[i].name == target.text and info.fields[i].typ.ownership == "shared:"
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// coroutineCapturesPooled identifies lexical pool values passed into a
+	// coroutine. Scoped tasks may borrow them, but detaching such a task would
+	// let the borrow outlive the pool and must be rejected at the detach site.
+	fn coroutineCaptureValues(call:Node) []Node
+	{
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		values = new([]Node)
+		if call.kind != N.Call and call.kind != N.MemberCall and call.kind != N.CallIndirect { ret values }
+		if call.kind == N.Call
+		{
+			callee = self.findVariable(call.text)
+			if callee != nil and StrHasPrefix(callee.typ.name, "fn:")
+			{
+				name = new Node(N.Name)
+				name.text = call.text
+				append(values, name)
+			}
+		}
+		for value = call.parts { append(values, value) }
+		if call.kind == N.MemberCall or call.kind == N.CallIndirect { for value = call.extra { append(values, value) } }
+		ret values
+	}
+	// coroutineCallParameterTypes returns the declared parameters for a
+	// coroutine call, including ownership qualifiers on function values.
+	fn coroutineCallParameterTypes(call:Node) []SType
+	{
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		if call.kind == N.Call
+		{
+			callee = self.findVariable(call.text)
+			if callee != nil and StrHasPrefix(callee.typ.name, "fn:") { ret self.fnTypeParams(callee.typ.name) }
+			global = self.globals[self.globalKey(call.text, self.curModule)]
+			if global != nil and StrHasPrefix(global.typ.name, "fn:") { ret self.fnTypeParams(global.typ.name) }
+			sig, found = self.functions[call.text]
+			if found { ret sig.params }
+		}
+		else if call.kind == N.CallIndirect and len(call.parts) > 0 and call.parts[0].kind == N.Name
+		{
+			calleeName = call.parts[0].text
+			callee = self.findVariable(calleeName)
+			if callee != nil and StrHasPrefix(callee.typ.name, "fn:") { ret self.fnTypeParams(callee.typ.name) }
+			global = self.globals[self.globalKey(calleeName, self.curModule)]
+			if global != nil and StrHasPrefix(global.typ.name, "fn:") { ret self.fnTypeParams(global.typ.name) }
+		}
+		else if call.kind == N.MemberCall and len(call.parts) > 0 and call.parts[0].kind == N.Name
+		{
+			receiver = self.findVariable(call.parts[0].text)
+			if receiver != nil and receiver.typ.kind == TK.Struct
+			{
+				info = self.structs[receiver.typ.name]
+				if info != nil
+				{
+					for i = 0; i < len(info.fields); i += 1
+					{
+						if info.fields[i].name == call.text and StrHasPrefix(info.fields[i].typ.name, "fn:")
+						{
+							ret self.fnTypeParams(info.fields[i].typ.name)
+						}
+					}
+					sig = info.methods[call.text]
+					if sig != nil { ret sig.params }
+				}
+			}
+			else if receiver != nil and receiver.typ.kind == TK.Interface
+			{
+				info = self.interfaces[receiver.typ.name]
+				if info != nil
+				{
+					sig = info.methods[call.text]
+					if sig != nil { ret sig.params }
+				}
+			}
+		}
+		ret new([]SType)
+	}
+	fn coroutineBorrowedArgumentOwner(arg:Node, param:SType) string
+	{
+		if param.kind == TK.Int or param.kind == TK.UInt or param.kind == TK.Float or param.kind == TK.Bool or param.kind == TK.Void or param.kind == TK.Invalid or param.kind == TK.Nil { ret "" }
+		for arg.kind == N.Group and len(arg.parts) == 1 { arg = arg.parts[0] }
+		if (arg.kind == N.Member or arg.kind == N.Index or arg.kind == N.ColonSubscript) and len(arg.parts) > 0
+		{
+			ret self.coroutineBorrowedArgumentOwner(arg.parts[0], param)
+		}
+		if arg.kind == N.Name
+		{
+			value = self.findVariable(arg.text)
+			if value == nil { ret "" }
+			if value.borrowSource != "" { ret value.borrowSource }
+			ret arg.text
+		}
+		if arg.kind == N.Call or arg.kind == N.MemberCall or arg.kind == N.CallIndirect
+		{
+			owner = self.coroutinePathRoot(self.coroutineBorrowedCallPath(arg))
+			if owner != "" { ret owner }
+			ret self.borrowedCallOwnerName(arg)
+		}
+		ret ""
+	}
+	fn coroutineBorrowedArgumentPath(arg:Node, param:SType) string
+	{
+		if param.kind == TK.Int or param.kind == TK.UInt or param.kind == TK.Float or param.kind == TK.Bool or param.kind == TK.Void or param.kind == TK.Invalid or param.kind == TK.Nil { ret "" }
+		for arg.kind == N.Group and len(arg.parts) == 1 { arg = arg.parts[0] }
+		if arg.kind == N.Call or arg.kind == N.MemberCall or arg.kind == N.CallIndirect { ret self.coroutineBorrowedCallPath(arg) }
+		if arg.kind == N.Name
+		{
+			value = self.findVariable(arg.text)
+			if value != nil and value.borrowSource != "" { ret value.borrowSource }
+			ret arg.text
+		}
+		ret self.coroutineLvaluePath(arg)
+	}
+	fn coroutineBorrowedCallPath(n:Node) string
+	{
+		sig = self.borrowCallSignature(n)
+		source = IrBorrowResultSourceAt(sig, 0)
+		value = self.borrowCallSourceExpression(n, source)
+		if value != nil { ret self.coroutineLvaluePath(value) }
+		ret ""
+	}
+	fn coroutineBorrowOriginCall(n:Node) Node
+	{
+		for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect { ret n }
+		if (n.kind == N.Member or n.kind == N.Index or n.kind == N.ColonSubscript) and len(n.parts) > 0 { ret self.coroutineBorrowOriginCall(n.parts[0]) }
+		ret nil
+	}
+	fn coroutineBorrowedOwnerNames(coroutineNode:Node) []string
+	{
+		owners = new([]string)
+		if coroutineNode.kind != N.Co or len(coroutineNode.parts) == 0 { ret owners }
+		call = coroutineNode.parts[0]
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		params = self.coroutineCallParameterTypes(call)
+		args = call.parts
+		if call.kind == N.MemberCall or call.kind == N.CallIndirect { args = call.extra }
+		for i = 0; i < len(args) and i < len(params); i += 1
+		{
+			if params[i].ownership != "borrow:" { continue }
+			owner = self.coroutineBorrowedArgumentOwner(args[i], params[i])
+			if owner == "" { continue }
+			if owner != "" { owners = self.appendCoroutineOwner(owners, owner) }
+			path = self.coroutineBorrowedArgumentPath(args[i], params[i])
+			for alternative = self.coroutineBorrowedAlternativePaths(args[i], path)
+			{
+				owners = self.appendCoroutineOwner(owners, self.coroutinePathRoot(alternative))
+			}
+		}
+		for valueNode = self.coroutineCaptureValues(call)
+		{
+			for valueNode.kind == N.Group and len(valueNode.parts) == 1 { valueNode = valueNode.parts[0] }
+			if valueNode.kind != N.Name { continue }
+			value = self.findVariable(valueNode.text)
+			if value != nil and value.borrowSource != ""
+			{
+				owners = self.appendCoroutineOwner(owners, value.borrowSource)
+				for source = value.borrowSources { owners = self.appendCoroutineOwner(owners, self.coroutinePathRoot(source)) }
+			}
+		}
+		ret owners
+	}
+	fn coroutineBorrowedPathNames(coroutineNode:Node) []string
+	{
+		paths = new([]string)
+		if coroutineNode.kind != N.Co or len(coroutineNode.parts) == 0 { ret paths }
+		call = coroutineNode.parts[0]
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		params = self.coroutineCallParameterTypes(call)
+		args = call.parts
+		if call.kind == N.MemberCall or call.kind == N.CallIndirect { args = call.extra }
+		for i = 0; i < len(args) and i < len(params); i += 1
+		{
+			if params[i].ownership != "borrow:" { continue }
+			path = self.coroutineBorrowedArgumentPath(args[i], params[i])
+			paths = self.appendCoroutinePath(paths, path)
+			for alternative = self.coroutineBorrowedAlternativePaths(args[i], path) { paths = self.appendCoroutinePath(paths, alternative) }
+		}
+		for valueNode = self.coroutineCaptureValues(call)
+		{
+			for valueNode.kind == N.Group and len(valueNode.parts) == 1 { valueNode = valueNode.parts[0] }
+			if valueNode.kind != N.Name { continue }
+			value = self.findVariable(valueNode.text)
+			if value != nil and value.borrowSource != ""
+			{
+				paths = self.appendCoroutinePath(paths, value.borrowSource)
+				for source = value.borrowSources { paths = self.appendCoroutinePath(paths, source) }
+			}
+		}
+		ret paths
+	}
+	fn coroutineBorrowedAlternativePaths(arg:Node, path:string) []string
+	{
+		alternatives:[]string
+		root = self.coroutineLvalueSyntacticRoot(arg)
+		if root == ""
+		{
+			call = self.coroutineBorrowOriginCall(arg)
+			if call != nil { root = self.borrowCallSourceName(call, IrBorrowResultSourceAt(self.borrowCallSignature(call), 0)) }
+		}
+		origin = self.findVariable(root)
+		if origin == nil or origin.borrowSource == "" or len(origin.borrowSources) == 0 { ret alternatives }
+		suffix = ""
+		if path != origin.borrowSource
+		{
+			if !StrHasPrefix(path, origin.borrowSource + "/") { ret alternatives }
+			suffix = str(strbytes(path), len(origin.borrowSource), len(path) - len(origin.borrowSource))
+		}
+		alternatives = new([]string)
+		for source = origin.borrowSources { alternatives = self.appendCoroutinePath(alternatives, source + suffix) }
+		ret alternatives
+	}
+	fn coroutineBorrowedOpaqueOwnerNames(coroutineNode:Node) []string
+	{
+		owners = new([]string)
+		if coroutineNode.kind != N.Co or len(coroutineNode.parts) == 0 { ret owners }
+		call = coroutineNode.parts[0]
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		params = self.coroutineCallParameterTypes(call)
+		args = call.parts
+		if call.kind == N.MemberCall or call.kind == N.CallIndirect { args = call.extra }
+		for i = 0; i < len(args) and i < len(params); i += 1
+		{
+			if params[i].ownership != "borrow:" { continue }
+			arg = self.coroutineBorrowOriginCall(args[i])
+			if arg == nil { continue }
+			sig = self.borrowCallSignature(arg)
+			if IrBorrowResultSourceAt(sig, 0) == "" { continue }
+			owner = self.coroutinePathRoot(self.coroutineBorrowedCallPath(arg))
+			if owner == ""
+			{
+				value = self.borrowCallSourceExpression(arg, IrBorrowResultSourceAt(sig, 0))
+				if value != nil { owner = self.coroutineLvalueRoot(value) }
+			}
+			if owner != "" { owners = self.appendCoroutineOwner(owners, owner) }
+		}
+		ret owners
+	}
+	fn allocateCoroutineIdentity() int64
+	{
+		self.nextCoroutineIdentity += 1
+		ret self.nextCoroutineIdentity
+	}
+	fn updateCoroutineState(target:VarInfo, value:Node)
+	{
+		for len(value.parts) == 1 and (value.kind == N.Group or value.kind == N.Call and (value.text == "move" or value.text == "take")) { value = value.parts[0] }
+		if value.kind == N.Co
+		{
+			target.coroutine = true
+			target.coroutinePooled = self.coroutineCapturesPooled(value)
+			target.coroutineBorrowed = self.coroutineCapturesBorrowed(value)
+			target.coroutineMutable = self.coroutineCapturesMutable(value)
+			target.coroutineIdentities = new([]int64)
+			target.coroutineBorrowedOwners = self.coroutineBorrowedOwnerNames(value)
+			target.coroutineBorrowedPaths = self.coroutineBorrowedPathNames(value)
+			target.coroutineBorrowedOpaqueOwners = self.coroutineBorrowedOpaqueOwnerNames(value)
+			// Every handle needs an identity so completion through any alias also
+			// completes deferred waits and other copies of the same task.
+			append(target.coroutineIdentities, self.allocateCoroutineIdentity())
+			ret
+		}
+		if value.kind == N.Name or self.deferCellInstance(value) != nil
+		{
+			source = self.bindingExpressionVariable(value)
+			if source != nil and source.coroutine
+			{
+				identities = new([]int64)
+				for identity = source.coroutineIdentities { append(identities, identity) }
+				owners = new([]string)
+				for owner = source.coroutineBorrowedOwners { append(owners, owner) }
+				paths = new([]string)
+				for path = source.coroutineBorrowedPaths { append(paths, path) }
+				opaqueOwners = new([]string)
+				for owner = source.coroutineBorrowedOpaqueOwners { append(opaqueOwners, owner) }
+				pooled = source.coroutinePooled
+				borrowed = source.coroutineBorrowed
+				deferredBorrow = source.deferredCoroutineBorrow
+				mutable = source.coroutineMutable
+				target.coroutine = true
+				target.coroutinePooled = pooled
+				target.coroutineBorrowed = borrowed
+				target.deferredCoroutineBorrow = deferredBorrow
+				target.coroutineMutable = mutable
+				target.coroutineIdentities = identities
+				target.coroutineBorrowedOwners = owners
+				target.coroutineBorrowedPaths = paths
+				target.coroutineBorrowedOpaqueOwners = opaqueOwners
+				ret
+			}
+		}
+		target.coroutine = false
+		target.coroutinePooled = false
+		target.coroutineBorrowed = false
+		target.deferredCoroutineBorrow = false
+		target.coroutineMutable = false
+		target.coroutineIdentities = new([]int64)
+		target.coroutineBorrowedOwners = new([]string)
+		target.coroutineBorrowedPaths = new([]string)
+		target.coroutineBorrowedOpaqueOwners = new([]string)
+	}
+	fn trackDiscardedCoroutine(value:Node)
+	{
+		for value.kind == N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		if value.kind != N.Co { ret }
+		// Discarding the handle still leaves a task for the lexical scope to
+		// join. Keep its borrow obligations alongside named task handles.
+		task = new VarInfo(new SType(TK.Int, 64, ""), false)
+		task.used = true
+		self.updateCoroutineState(task, value)
+		identity = task.coroutineIdentities[0]
+		self.declareVariable("_co:" + identity.str(), task)
+	}
+	fn coroutineCapturesPooled(n:Node) bool
+	{
+		if n.kind != N.Co or len(n.parts) == 0 { ret false }
+		for value = self.coroutineCaptureValues(n.parts[0]) { if self.expressionIsPooled(value) { ret true } }
+		ret false
+	}
+	fn coroutineCapturesBorrowed(n:Node) bool
+	{
+		if n.kind != N.Co or len(n.parts) == 0 { ret false }
+		call = n.parts[0]
+		for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+		params = self.coroutineCallParameterTypes(call)
+		args = call.parts
+		if call.kind == N.MemberCall or call.kind == N.CallIndirect { args = call.extra }
+		for i = 0; i < len(args) and i < len(params); i += 1
+		{
+			if params[i].ownership != "borrow:" { continue }
+			if self.coroutineBorrowedArgumentOwner(args[i], params[i]) != "" { ret true }
+		}
+		for value = self.coroutineCaptureValues(n.parts[0])
+		{
+			if value.kind == N.Name
+			{
+				v = self.findVariable(value.text)
+				if v != nil and v.borrowSource != "" { ret true }
+			}
+		}
+		ret false
+	}
+	fn mutableType(t:SType) bool
+	{
+		seen = new(map[string]bool)
+		ret self.mutableTypeNested(t, seen)
+	}
+	fn mutableTypeNested(t:SType, seen:map[string]bool) bool
+	{
+		if t.ownership == "shared:" or t.ownership == "sync:" { ret false }
+		if t.kind == TK.Struct
+		{
+			info, found = self.structs[t.name]
+			if !found or info.isClass { ret found and info.isClass }
+			if seen[t.name] { ret false }
+			seen[t.name] = true
+			for i = 0; i < len(info.fields); i += 1
+			{
+				if self.mutableTypeNested(info.fields[i].typ, seen) { ret true }
+			}
+			ret false
+		}
+		ret t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Interface
+	}
+	fn mutableCoroutineValue(value:Node) bool
+	{
+		if value.kind == N.Call
+		{
+			// move/take transfer the only owner; share creates an alias and
+			// must not hide a mutable capture from the detached-task check.
+			if value.text == "move" or value.text == "take" { ret false }
+			if value.text == "share" and len(value.parts) == 1 { ret self.mutableCoroutineValue(value.parts[0]) }
+			ret false
+		}
+		if value.kind == N.Name
+		{
+			v = self.findVariable(value.text)
+			ret v != nil and v.mutableValue
+		}
+		if value.kind == N.Member and len(value.parts) > 0 and value.parts[0].kind == N.Name
+		{
+			v = self.findVariable(value.parts[0].text)
+			if v == nil or v.typ.kind != TK.Struct { ret false }
+			info, found = self.structs[v.typ.name]
+			if !found { ret false }
+			for i = 0; i < len(info.fields); i += 1
+			{
+				if info.fields[i].name == value.text { ret self.mutableType(info.fields[i].typ) }
+			}
+			ret false
+		}
+		if (value.kind == N.Index or value.kind == N.ColonSubscript) and len(value.parts) > 0 and value.parts[0].kind == N.Name
+		{
+			v = self.findVariable(value.parts[0].text)
+			if v == nil { ret false }
+			if v.typ.kind == TK.List { ret self.mutableType(self.storedTypeFromName(listElementType(v.typ))) }
+			if v.typ.kind == TK.Map { ret self.mutableType(self.storedTypeFromName(mapValueType(v.typ))) }
+		}
+		ret false
+	}
+	fn coroutineCapturesMutable(n:Node) bool
+	{
+		if n.kind != N.Co or len(n.parts) == 0 { ret false }
+		for value = self.coroutineCaptureValues(n.parts[0]) { if self.mutableCoroutineValue(value) { ret true } }
+		ret false
+	}
+	fn mutatingReceiver(t:SType, name:string) bool
+	{
+		if t.kind == TK.Struct { ret true }
+		if t.kind == TK.List { ret name == "append" or name == "delete" }
+		if t.kind == TK.Map { ret name == "set" or name == "delete" }
+		if t.kind == TK.Set { ret name == "add" or name == "delete" }
+		if t.kind == TK.Buffer { ret name == "append" or name == "appendByte" or name == "reset" or name == "freeze" }
+		ret false
+	}
+
+	// walkSelf flags any reference to `self` under a node, so a closure cannot
+	// capture the receiver.
+	fn walkSelf(n:Node)
+	{
+		if n.kind == N.Name and n.text == "self"
+		{
+			self.error("self cannot be captured in a closure")
+			ret
+		}
+		for i = 0; i < len(n.parts); i += 1
+		{
+			self.walkSelf(n.parts[i])
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			self.walkSelf(n.extra[i])
+		}
+		for i = 0; i < len(n.more); i += 1
+		{
+			self.walkSelf(n.more[i])
+		}
+		for i = 0; i < len(n.tail); i += 1
+		{
+			self.walkSelf(n.tail[i])
+		}
+	}
+
+	// typeSatisfiesInterface reports whether t (a class) implements every
+	// method of the interface.
+	fn isIdentChar(c:int64) bool
+	{
+		ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+	}
+
+	// substituteType replaces every type-parameter name appearing in a type
+	// string with its bound concrete type, mirroring the C++ substituteType.
+	fn substituteType(name:string, binds:map[string]string) string
+	{
+		out = ""
+		bs = strbytes(name)
+		i = 0
+		for i < len(bs)
+		{
+			if self.isIdentChar(int(bs[i]))
+			{
+				start = i
+				for i < len(bs) and self.isIdentChar(int(bs[i]))
+				{
+					i += 1
+				}
+				ident = str(bs, start, i - start)
+				bound, has = binds[ident]
+				if has
+				{
+					out = out + bound
+				}
+				else
+				{
+					out = out + ident
+				}
+			}
+			else
+			{
+				out = out + str(bs, i, 1)
+				i += 1
+			}
+		}
+		ret out
+	}
+
+	// cloneNode deep-copies a syntax node, substituting type parameters in
+	// every N.Type node's text.
+}
+
+extend class Analyzer
+{
+	// bareIncType returns the first bare type name in a source type annotation
+	// owned by an @inc-only module, or "" when the annotation is qualified or
+	// uses only flat-accessible types.
+	fn bareIncType(name:string) string
+	{
+		n = name
+		if StrHasPrefix(n, "borrow(")
+		{
+			bs = strbytes(n)
+			separator = -1
+			for i = 7; i + 1 < len(bs); i += 1
+			{
+				if bs[i] == 41 and bs[i + 1] == compilerPathColon
+				{
+					separator = i
+					break
+				}
+			}
+			if separator < 0
+			{
+				ret ""
+			}
+			ret self.bareIncType(str(bs, separator + 2, len(bs) - separator - 2))
+		}
+		if StrHasPrefix(n, "weak:") or StrHasPrefix(n, "iface:")
+		{
+			colon = strIndexOf(n, ":")
+			ret self.bareIncType(str(strbytes(n), colon + 1, len(strbytes(n)) - colon - 1))
+		}
+		if StrHasPrefix(n, "fn:")
+		{
+			for part = functionTypeNames(n, false)
+			{
+				off = self.bareIncType(part)
+				if off != "" { ret off }
+			}
+			for part = functionTypeNames(n, true)
+			{
+				off = self.bareIncType(part)
+				if off != "" { ret off }
+			}
+			ret ""
+		}
+		if StrHasPrefix(n, "list:") or StrHasPrefix(n, "chan:") or StrHasPrefix(n, "set:")
+		{
+			colon = strIndexOf(n, ":")
+			ret self.bareIncType(str(strbytes(n), colon + 1, len(strbytes(n)) - colon - 1))
+		}
+		if StrHasPrefix(n, "map:")
+		{
+			bs = strbytes(n)
+			sep = -1
+			for i = 4; i < len(bs); i += 1
+			{
+				if bs[i] == compilerPathColon
+				{
+					sep = i
+					break
+				}
+			}
+			if sep < 0
+			{
+				ret ""
+			}
+			key = self.bareIncType(str(bs, 4, sep - 4))
+			if key != ""
+			{
+				ret key
+			}
+			ret self.bareIncType(str(bs, sep + 1, len(bs) - sep - 1))
+		}
+		dot = strIndexOf(n, ".")
+		if dot >= 0
+		{
+			ret ""
+		}
+		if self.localTypeKey(n) != n { ret "" }
+		if self.structs[self.curModule + "." + n] != nil or self.interfaces[self.curModule + "." + n] != nil or self.enums[self.curModule + "." + n] != nil { ret "" }
+		enumKey = self.localEnumKey(n, self.curModule)
+		if self.enums[enumKey] != nil and (self.enumModules[enumKey] == self.curModule or self.enumModules[enumKey] == "runtime" or self.isDotModule(self.enumModules[enumKey])) { ret "" }
+		owner = self.structModules[n]
+		if owner != "" and owner != self.curModule and owner != "runtime" and !self.isDotModule(owner) and self.moduleLoaded(owner)
+		{
+			ret n
+		}
+		owner = self.interfaceModules[n]
+		if owner != "" and owner != self.curModule and owner != "runtime" and !self.isDotModule(owner) and self.moduleLoaded(owner)
+		{
+			ret n
+		}
+		owner = self.enumModules[n]
+		if owner != "" and owner != self.curModule and owner != "runtime" and !self.isDotModule(owner) and self.moduleLoaded(owner)
+		{
+			ret n
+		}
+		ret ""
+	}
+
+	// checkBareTypeRef reports a bare reference to a type owned by an @inc-only
+	// module in a source type annotation.
+	fn checkBareTypeRef(name:string)
+	{
+		offender = self.bareIncType(name)
+		if offender == ""
+		{
+			ret
+		}
+		owner = self.structModules[offender]
+		if owner == ""
+		{
+			owner = self.interfaceModules[offender]
+		}
+		if owner == ""
+		{
+			owner = self.enumModules[offender]
+		}
+		self.error("type '" + offender + "' requires qualification: module '" + owner + "' was imported with @inc; use '" + owner + "." + offender + "'")
+	}
+}

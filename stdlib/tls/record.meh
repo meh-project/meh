@@ -1,0 +1,471 @@
+@mod tls
+@inc os
+@inc crypto
+@inc net
+
+// record: the TLS record layer over net.Conn. SocketBuffer reads exactly the
+// bytes a record needs without losing the rest of a TCP segment; RecordCipher
+// owns the negotiated keys and sequence numbers and seals and opens the AEAD
+// records of TLS 1.2 (ECDHE-RSA with AES-128-GCM or ChaCha20-Poly1305).
+
+// TLSCipherAES128GCM is the TLS 1.2 cipher suite id for ECDHE-RSA with
+// AES-128-GCM.
+const TLSCipherAES128GCM:int64 = 0xC02F
+// TLSCipherChaCha20 is the TLS 1.2 cipher suite id for ECDHE-RSA with
+// ChaCha20-Poly1305.
+const TLSCipherChaCha20:int64 = 0xCCA8
+const tlsRecordVersion:int64 = 0x0303
+const tlsMinimumRecordVersion:int64 = 0x0301
+const tlsMaxPlaintext:int64 = 16384
+const tlsRecordLimit:int64 = 18432
+const tls13RecordLimit:int64 = 16640
+const tls13MaxSequence:int64 = 9223372036854775807
+// TLSRecordChangeCipherSpec is the change_cipher_spec record type.
+const TLSRecordChangeCipherSpec:int64 = 20
+// TLSRecordAlert is the alert record type.
+const TLSRecordAlert:int64 = 21
+// TLSRecordHandshake is the handshake record type.
+const TLSRecordHandshake:int64 = 22
+// TLSRecordApplicationData is the application_data record type.
+const TLSRecordApplicationData:int64 = 23
+
+fn tlsAcceptRecordVersion(version:int64) bool
+{
+	ret version >= tlsMinimumRecordVersion and version <= tlsRecordVersion
+}
+
+fn tlsJoin(a:[]byte, b:[]byte) []byte
+{
+	out = bytes(len(a) + len(b))
+	pos = 0
+	for i = 0; i < len(a); i += 1
+	{
+		out[pos] = a[i]
+		pos = pos + 1
+	}
+	for i = 0; i < len(b); i += 1
+	{
+		out[pos] = b[i]
+		pos = pos + 1
+	}
+	ret out
+}
+
+// tlsPack encodes v big-endian into width bytes. The language has no int to
+// byte cast, so a 256-entry lookup table (the crypto module's lowByte idiom)
+// bridges the gap; the per-call cost is negligible next to the AEAD work.
+fn tlsPack(v:int64, width:int64) []byte
+{
+	t = new([]byte)
+	for n:byte = 0; n < 255; n += 1
+	{
+		append(t, n)
+	}
+	append(t, 255)
+	out = bytes(width)
+	for i = 0; i < width; i += 1
+	{
+		shift:int64 = (width - 1 - i) * 8
+		out[i] = t[int((v >> shift) & 0xff)]
+	}
+	ret out
+}
+
+fn tlsByte(v:int64) byte
+{
+	ret tlsPack(v, 1)[0]
+}
+
+fn u16be(v:int64) []byte
+{
+	ret tlsPack(v, 2)
+}
+
+fn u24be(v:int64) []byte
+{
+	ret tlsPack(v, 3)
+}
+
+fn u32be(v:int64) []byte
+{
+	ret tlsPack(v, 4)
+}
+
+fn u64be(v:int64) []byte
+{
+	ret tlsPack(v, 8)
+}
+
+fn tlsChaChaNonce(iv:[]byte, seq:int64) []byte
+{
+	nonce = bytes(12)
+	sequence = u64be(seq)
+	for i = 0; i < 12; i += 1 { nonce[i] = iv[i] }
+	for i = 0; i < 8; i += 1 { nonce[4 + i] = nonce[4 + i] ^ sequence[i] }
+	ret nonce
+}
+
+fn be16(bs:[]byte, off:int64) int64
+{
+	ret (int(bs[off]) << 8) | int(bs[off + 1])
+}
+
+fn be24(bs:[]byte, off:int64) int64
+{
+	ret (int(bs[off]) << 16) | (int(bs[off + 1]) << 8) | int(bs[off + 2])
+}
+
+fn be32(bs:[]byte, off:int64) int64
+{
+	ret (int(bs[off]) << 24) | (int(bs[off + 1]) << 16) | (int(bs[off + 2]) << 8) | int(bs[off + 3])
+}
+
+// SocketBuffer wraps a net.Conn so a record can be read in several TCP reads
+// without losing any bytes that arrived ahead of the record boundary.
+class SocketBuffer
+{
+	conn:net.Conn
+	buf:[]byte
+	pos:int64
+	length:int64
+	fn init(conn:net.Conn)
+	{
+		self.conn = conn
+		self.buf = bytes(tlsMaxPlaintext + 2048)
+		self.pos = 0
+		self.length = 0
+	}
+	fn refill() error
+	{
+		match self.conn.read(self.buf)
+		{
+			OK(n):
+			{
+				self.pos = 0
+				self.length = n
+				ret nil
+			}
+			Err(e): ret e
+		}
+	}
+}
+
+// readFull returns exactly n bytes from buffer, or an error on EOF before n.
+// A clean EOF (nothing read) surfaces as the tls: EOF sentinel so the
+// application read path can report end-of-stream instead of an error.
+fn readFull(buffer:SocketBuffer, n:int64) []byte, error
+{
+	out = new([]byte)
+	for
+	{
+		avail = buffer.length - buffer.pos
+		if avail >= n
+		{
+			for i = 0; i < n; i += 1
+			{
+				append(out, buffer.buf[buffer.pos + i])
+			}
+			buffer.pos = buffer.pos + n
+			ret out, nil
+		}
+		for i = 0; i < avail; i += 1
+		{
+			append(out, buffer.buf[buffer.pos + i])
+		}
+		buffer.pos = buffer.length
+		n = n - avail
+		e = buffer.refill()
+		if e != nil
+		{
+			ret out, e
+		}
+		if buffer.length == 0
+		{
+			if len(out) == 0
+			{
+				ret out, error("tls: EOF")
+			}
+			ret out, error("tls: unexpected end of stream")
+		}
+	}
+}
+
+// RecordCipher carries the negotiated keys and the per-direction sequence
+// numbers. readEncrypted and writeEncrypted switch the layer into AEAD mode
+// after each side's ChangeCipherSpec.
+class RecordCipher
+{
+	tls13:bool
+	tls13Cipher:int64
+	tls13ReadKey:[]byte
+	tls13WriteKey:[]byte
+	tls13ReadIV:[]byte
+	tls13WriteIV:[]byte
+	tls13AllowCCS:bool
+	suite:int64
+	keyLength:int64
+	ivLength:int64
+	readKey:[]byte
+	writeKey:[]byte
+	readIV:[]byte
+	writeIV:[]byte
+	readSeq:int64
+	writeSeq:int64
+	readVersion:int64
+	writeVersion:int64
+	readEncrypted:bool
+	writeEncrypted:bool
+	fn init()
+	{
+		self.tls13 = false
+		self.tls13Cipher = 0
+		self.tls13ReadKey = bytes(0)
+		self.tls13WriteKey = bytes(0)
+		self.tls13ReadIV = bytes(0)
+		self.tls13WriteIV = bytes(0)
+		self.tls13AllowCCS = false
+		self.readKey = bytes(0)
+		self.writeKey = bytes(0)
+		self.readIV = bytes(0)
+		self.writeIV = bytes(0)
+		self.readSeq = 0
+		self.writeSeq = 0
+		self.readVersion = tlsRecordVersion
+		self.writeVersion = tlsRecordVersion
+		self.readEncrypted = false
+		self.writeEncrypted = false
+	}
+	// aadFrom builds the TLS 1.2 AEAD additional data: the sequence number,
+	// content type, legacy version and plaintext length.
+	fn aadFrom(seq:int64, ctype:int64, length:int64, version:int64) []byte
+	{
+		out = u64be(seq)
+		append(out, tlsByte(ctype))
+		versionBytes = u16be(version)
+		append(out, versionBytes[0])
+		append(out, versionBytes[1])
+		h = u16be(length)
+		append(out, h[0])
+		append(out, h[1])
+		ret out
+	}
+}
+
+// tlsSeal encrypts a fragment into a record payload (explicit nonce followed
+// by ciphertext and tag, the TLS 1.2 AEAD record format), advancing the write
+// sequence number.
+fn tlsSeal(cipher:RecordCipher, ctype:int64, plaintext:[]byte) []byte, error
+{
+	seq = cipher.writeSeq
+	cipher.writeSeq = cipher.writeSeq + 1
+	nonce = tlsJoin(cipher.writeIV, u64be(seq))
+	if cipher.suite == TLSCipherChaCha20
+	{
+		nonce = tlsChaChaNonce(cipher.writeIV, seq)
+	}
+	aad = cipher.aadFrom(seq, ctype, len(plaintext), cipher.writeVersion)
+	sealed = bytes(0)
+	if cipher.suite == TLSCipherAES128GCM
+	{
+		sealed = crypto.AES128GCMSeal(cipher.writeKey, nonce, aad, plaintext)
+	}
+	else if cipher.suite == TLSCipherChaCha20
+	{
+		sealed = crypto.ChaCha20Poly1305Seal(cipher.writeKey, nonce, aad, plaintext)
+	}
+	else
+	{
+		ret bytes(0), error("tls: unknown cipher suite")
+	}
+	if cipher.suite == TLSCipherChaCha20
+	{
+		ret sealed, nil
+	}
+	ret tlsJoin(u64be(seq), sealed), nil
+}
+
+// tlsOpen decrypts a record payload back to plaintext, advancing the read
+// sequence number.
+fn tlsOpen(cipher:RecordCipher, ctype:int64, payload:[]byte, version:int64) []byte, error
+{
+	if cipher.suite == TLSCipherChaCha20 and len(payload) < 16
+	{
+		ret bytes(0), error("tls: short encrypted record")
+	}
+	if cipher.suite != TLSCipherChaCha20 and len(payload) < 8 + 16
+	{
+		ret bytes(0), error("tls: short encrypted record")
+	}
+	seq = cipher.readSeq
+	cipher.readSeq = cipher.readSeq + 1
+	nonce = tlsJoin(cipher.readIV, payload[0:8])
+	sealed = payload[8:len(payload)]
+	if cipher.suite == TLSCipherChaCha20
+	{
+		nonce = tlsChaChaNonce(cipher.readIV, seq)
+		sealed = payload
+	}
+	aadLength = len(sealed) - 16
+	aad = cipher.aadFrom(seq, ctype, aadLength, version)
+	if cipher.suite == TLSCipherAES128GCM
+	{
+		plain, e = crypto.AESGCMOpen(cipher.readKey, nonce, aad, sealed)
+		ret plain, e
+	}
+	else if cipher.suite == TLSCipherChaCha20
+	{
+		plain, e = crypto.ChaCha20Poly1305Open(cipher.readKey, nonce, aad, sealed)
+		ret plain, e
+	}
+	ret bytes(0), error("tls: unknown cipher suite")
+}
+
+// readRecord reads and decrypts one complete TLS record, returning its content
+// type and plaintext payload.
+fn readRecord(buffer:SocketBuffer, cipher:RecordCipher) int64, []byte, error
+{
+	header, he = readFull(buffer, 5)
+	if he != nil
+	{
+		ret 0, bytes(0), he
+	}
+	ctype = int(header[0])
+	if ctype != TLSRecordChangeCipherSpec and ctype != TLSRecordAlert and ctype != TLSRecordHandshake and ctype != TLSRecordApplicationData
+	{
+		ret 0, bytes(0), error("tls: invalid record type")
+	}
+	version = be16(header, 1)
+	if !tlsAcceptRecordVersion(version)
+	{
+		ret 0, bytes(0), error("tls: unexpected record version")
+	}
+	plen = be16(header, 3)
+	recordLimit = tlsRecordLimit
+	if cipher.tls13 { recordLimit = tls13RecordLimit }
+	if plen > recordLimit
+	{
+		ret 0, bytes(0), error("tls: record too large")
+	}
+	payload, pe = readFull(buffer, plen)
+	if pe != nil
+	{
+		ret 0, bytes(0), pe
+	}
+	if cipher.readEncrypted
+	{
+		if cipher.tls13
+		{
+			if ctype == TLSRecordChangeCipherSpec
+			{
+				if !cipher.tls13AllowCCS or len(payload) != 1 or payload[0] != 1
+				{
+					ret 0, bytes(0), error("tls: invalid TLS 1.3 compatibility ChangeCipherSpec")
+				}
+				ret ctype, payload, nil
+			}
+			if ctype != TLSRecordApplicationData or version != tlsRecordVersion
+			{
+				ret 0, bytes(0), error("tls: invalid TLS 1.3 encrypted record")
+			}
+			if plen < 17 or cipher.readSeq >= tls13MaxSequence
+			{
+				ret 0, bytes(0), error("tls: invalid TLS 1.3 encrypted record length or sequence")
+			}
+			nonce, ne = Tls13Nonce(cipher.tls13ReadIV, cipher.readSeq)
+			if ne == nil
+			{
+				aad = tls13RecordAAD(plen)
+				tlsDebug("TLS 1.3 read seq=" + cipher.readSeq.str() + " record=" + plen.str() + " nonce=" + tlsDebugFingerprint(nonce) + " aad=" + tlsDebugFingerprint(aad) + " key=" + tlsDebugFingerprint(cipher.tls13ReadKey))
+			}
+			plain, innerType, de = Tls13Open(cipher.tls13Cipher, cipher.tls13ReadKey, cipher.tls13ReadIV, cipher.readSeq, payload)
+			if de != nil
+			{
+				tlsDebug("TLS 1.3 read authentication failure seq=" + cipher.readSeq.str())
+				ret 0, bytes(0), de
+			}
+			cipher.readSeq = cipher.readSeq + 1
+			tlsDebug("TLS 1.3 read inner type=" + int(innerType).str() + " seq=" + (cipher.readSeq - 1).str())
+			ret int(innerType), plain, nil
+		}
+		if ctype == TLSRecordChangeCipherSpec
+		{
+			ret ctype, payload, nil
+		}
+		plain, de = tlsOpen(cipher, ctype, payload, version)
+		if de != nil
+		{
+			ret 0, bytes(0), de
+		}
+		ret ctype, plain, nil
+	}
+	ret ctype, payload, nil
+}
+
+// writeRecord sends a complete TLS record, encrypting the payload once the
+// write side has switched to AEAD. The supplied content type is used both in
+// the header and (for encrypted records) in the additional data, matching
+// TLS 1.2.
+fn writeRecord(conn:net.Conn, cipher:RecordCipher, ctype:int64, payload:[]byte) error
+{
+	fragment = payload
+	headerType = ctype
+	if cipher.tls13 and cipher.writeEncrypted
+	{
+		if cipher.writeSeq >= tls13MaxSequence
+		{
+			ret error("tls: TLS 1.3 write sequence exhausted")
+		}
+		nonce, ne = Tls13Nonce(cipher.tls13WriteIV, cipher.writeSeq)
+		if ne == nil
+		{
+			aad = tls13RecordAAD(len(payload) + 1 + 16)
+			tlsDebug("TLS 1.3 write seq=" + cipher.writeSeq.str() + " inner=" + ctype.str() + " plaintext=" + len(payload).str() + " record=" + (len(payload) + 1 + 16).str() + " nonce=" + tlsDebugFingerprint(nonce) + " aad=" + tlsDebugFingerprint(aad) + " key=" + tlsDebugFingerprint(cipher.tls13WriteKey))
+		}
+		fragment, se = Tls13Seal(cipher.tls13Cipher, cipher.tls13WriteKey, cipher.tls13WriteIV, cipher.writeSeq, ctype, payload)
+		if se != nil { ret se }
+		cipher.writeSeq = cipher.writeSeq + 1
+		headerType = TLSRecordApplicationData
+	}
+	else if cipher.writeEncrypted
+	{
+		sealed, ee = tlsSeal(cipher, ctype, payload)
+		if ee != nil
+		{
+			ret ee
+		}
+		fragment = sealed
+	}
+	out = bytes(5)
+	out[0] = tlsByte(headerType)
+	version = u16be(cipher.writeVersion)
+	out[1] = version[0]
+	out[2] = version[1]
+	h = u16be(len(fragment))
+	out[3] = h[0]
+	out[4] = h[1]
+	for i = 0; i < len(fragment); i += 1
+	{
+		append(out, fragment[i])
+	}
+	written = 0
+	for written < len(out)
+	{
+		count = 0
+		writeErr:error = nil
+		match conn.write(out[written:len(out)])
+		{
+			OK(n): count = n
+			Err(e): writeErr = e
+		}
+		if writeErr != nil
+		{
+			ret writeErr
+		}
+		if count <= 0
+		{
+			ret error("tls: write made no progress")
+		}
+		written = written + count
+	}
+	ret nil
+}

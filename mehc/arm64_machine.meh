@@ -1,0 +1,158 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+// Only instructions with complete local effects enter this first machine
+// pass. Everything else is an opaque boundary, including labels, calls,
+// traps, atomics, address formation and coroutine/runtime transitions.
+enum Arm64MachineKind
+{
+	Boundary
+	Pure
+	Copy
+	Load
+	Store
+}
+
+class Arm64MachineInstruction
+{
+	kind:Arm64MachineKind
+	definition:string
+	use:string
+	stackOffset:int64
+	frameSize:int64
+	destination:arm64.Register
+	source:arm64.Register
+	item:arm64obj.Item
+	frameExit:Arm64CodePart
+	label:string
+	control:int64
+	target:string
+}
+
+// Register views share an identity for invalidation. Full-width forwarding
+// still requires the exact view, so a w write cannot justify an x load and a
+// scalar SIMD write invalidates every overlapping SIMD view.
+fn arm64MachineRegisterIdentity(register:string) string
+{
+	if len(register) < 2 { ret "" }
+	// Emitted register names already have canonical decimal spelling. Avoid
+	// parsing and formatting them again; retain the general parser below.
+	length = len(register)
+	if length == 2 or length == 3
+	{
+		first = register[1]
+		last = register[length - 1]
+		if last >= 48 and last <= 57 and (length == 2 or (first >= 49 and first <= 51))
+		{
+			canonicalNumber = last - 48
+			if length == 3 { canonicalNumber += (first - 48) * 10 }
+			if canonicalNumber < 32
+			{
+				canonicalPrefix = register[0]
+				if canonicalPrefix == 120 or canonicalPrefix == 119
+				{
+					if canonicalNumber == 31 { ret "" }
+					if canonicalPrefix == 120 { ret register }
+					ret "x" + register[1:]
+				}
+				if canonicalPrefix == 118 { ret register }
+				if canonicalPrefix == 100 or canonicalPrefix == 115 or canonicalPrefix == 113 { ret "v" + register[1:] }
+			}
+		}
+	}
+	prefix = register[:1]
+	if prefix != "x" and prefix != "w" and prefix != "d" and prefix != "s" and prefix != "q" and prefix != "v" { ret "" }
+	number, valid = parseInt(register[1:])
+	if !valid or number < 0 or number > 31 { ret "" }
+	if prefix == "x" or prefix == "w"
+	{
+		if number == 31 { ret "" }
+		ret "x" + number.str()
+	}
+	ret "v" + number.str()
+}
+
+class Arm64MachineValue
+{
+	register:string
+	generation:int64
+	alternate:string
+	alternateGeneration:int64
+}
+
+// Extra carriers use the allocator's preserved scalar banks. A broader
+// scratch-source trial repeatedly regressed fanout in paired timings;
+// keep the original forwarding policy for those sources.
+fn arm64MachinePreservedScalar(register:string) bool
+{
+	if len(register) < 2 { ret false }
+	number, valid = parseInt(register[1:])
+	ret valid and ((register[:1] == "x" and number >= 19 and number <= 27) or
+		(register[:1] == "d" and number >= 8 and number <= 15))
+}
+
+// Forward full-word stack values within straight-line regions. Stores remain
+// in place: ownership roots and destruction order do not depend on register
+// liveness. Unknown memory effects and every control-flow boundary forget all
+// facts, including calls that may suspend, relocate stacks or run cleanup.
+class Arm64StackForwarder
+{
+	available:map[int64]Arm64MachineValue
+	generations:map[string]int64
+	previous:Arm64MachineInstruction
+	fn init()
+	{
+		self.available = new(map[int64]Arm64MachineValue)
+		self.generations = new(map[string]int64)
+	}
+
+	// Return a known carrier and whether a full-width GPR load is redundant.
+	// Decisions use the original operation, even when its output becomes a copy.
+	fn step(i:Arm64MachineInstruction) string, bool
+	{
+		prior = self.previous; self.previous = i
+		if i.kind == Arm64MachineKind.Boundary { self.available = new(map[int64]Arm64MachineValue); ret "", false }
+		if i.kind == Arm64MachineKind.Store
+		{
+			value = new Arm64MachineValue; value.register = i.use
+			value.generation = self.generations[arm64MachineRegisterIdentity(i.use)]
+			if prior != nil and prior.kind == Arm64MachineKind.Copy and prior.definition == i.use and prior.use != i.use and arm64MachinePreservedScalar(prior.use)
+			{
+				value.alternate = prior.use
+				value.alternateGeneration = self.generations[arm64MachineRegisterIdentity(prior.use)]
+			}
+			self.available[i.stackOffset] = value; ret "", false
+		}
+		identity = arm64MachineRegisterIdentity(i.definition); register = ""
+		if i.kind == Arm64MachineKind.Load
+		{
+			value = self.available[i.stackOffset]
+			if value != nil
+			{
+				if value.generation == self.generations[arm64MachineRegisterIdentity(value.register)] { register = value.register }
+				else if len(value.alternate) > 0 and value.alternateGeneration == self.generations[arm64MachineRegisterIdentity(value.alternate)] { register = value.alternate }
+			}
+			if len(register) == 0 or register[:1] != i.definition[:1] { register = "" }
+			else if register == i.definition and i.definition[:1] == "x" { ret register, true }
+		}
+		sourceGeneration = self.generations[arm64MachineRegisterIdentity(i.use)]
+		self.generations[identity] += 1
+		if i.kind == Arm64MachineKind.Copy
+		{
+			for _, value = self.available
+			{
+				if value.register == i.use and value.generation == sourceGeneration
+				{
+					value.register = i.definition; value.generation = self.generations[identity]
+				}
+			}
+		}
+		if i.kind == Arm64MachineKind.Load
+		{
+			value = new Arm64MachineValue; value.register = i.definition; value.generation = self.generations[identity]
+			self.available[i.stackOffset] = value
+		}
+		ret register, false
+	}
+}

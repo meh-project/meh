@@ -1,0 +1,239 @@
+@mod pooka
+@inc io
+
+// DecodeReader reads an object to EOF before validating its layout. Callers
+// can pass a reader with their own input limit; MaxBytes is a buffer bound.
+fn DecodeReader(source:io.Reader) Object, error
+{
+	data, e = io.ReadAmountBytes(source, MaxBytes)
+	if e != nil { ret nil, pookaError(e.str()) }
+	ret Decode(data)
+}
+
+fn appendNumber(data:[]byte, width:int64, value:uint64)
+{
+	for i = 0; i < width; i += 1 { append(data, byte((value >> (i * 8)) & 255)) }
+}
+
+fn defaultAlignment(kind:string) int64
+{
+	if kind == "CODE" { ret 4 }
+	ret 8
+}
+
+fn sectionChunk(section:Section, width:int64) Chunk
+{
+	data = section.data
+	if section.kind == "BSS " { data = bytes(width); writeNumber(data, 0, width, section.size) }
+	payload = makeChunk(section.kind, data)
+	if len(section.name) == 0 and section.alignment == defaultAlignment(section.kind) and len(section.metadata) == 0 { ret payload }
+	wrapper = new Chunk; wrapper.kind = "SECT"
+	append(wrapper.children, payload)
+	meta = new Chunk; meta.kind = "META"
+	if section.alignment != defaultAlignment(section.kind)
+	{
+		alignment = bytes(4); writeNumber(alignment, 0, 4, uint64(section.alignment))
+		append(meta.children, makeChunk("ALGN", alignment))
+	}
+	if len(section.name) > 0 { append(meta.children, makeChunk("NAME", strbytes(section.name))) }
+	for chunk = section.metadata { append(meta.children, chunk) }
+	append(wrapper.children, meta)
+	ret wrapper
+}
+
+fn objectChunks(o:Object, width:int64) []Chunk, error
+{
+	chunks = new([]Chunk)
+	for section = o.sections { append(chunks, sectionChunk(section, width)) }
+	if len(o.symbols) > 0
+	{
+		symbols = bytes(0)
+		for symbol = o.symbols
+		{
+			name = strbytes(symbol.name)
+			if len(name) > MaxBytes - width - 13 or len(symbols) > MaxBytes - len(name) - width - 13
+			{ ret chunks, pookaError("symbol table exceeds addressable buffer size") }
+			appendNumber(symbols, width, uint64(len(name)))
+			for value = name { append(symbols, value) }
+			appendNumber(symbols, 4, uint64(symbol.section) & uint64(0xffffffff))
+			appendNumber(symbols, 8, symbol.value)
+			appendNumber(symbols, 1, uint64(symbol.binding))
+		}
+		append(chunks, makeChunk("SYMS", symbols))
+	}
+	if len(o.relocations) > 0
+	{
+		if len(o.relocations) > MaxBytes / (20 + width) { ret chunks, pookaError("relocation table exceeds addressable buffer size") }
+		relocations = bytes(0)
+		for r = o.relocations
+		{
+			appendNumber(relocations, 4, uint64(r.section))
+			appendNumber(relocations, width, r.offset)
+			appendNumber(relocations, 4, uint64(r.operation))
+			appendNumber(relocations, 4, uint64(r.symbol))
+			appendNumber(relocations, 8, uint64(r.addend))
+		}
+		append(chunks, makeChunk("RELO", relocations))
+	}
+	if len(o.metadata) > 0 { meta = new Chunk; meta.kind = "META"; meta.children = o.metadata; append(chunks, meta) }
+	ret chunks, nil
+}
+
+// Encode chooses the smallest layout that represents every ID and size,
+// including nested wrappers, tables and the complete outer payload.
+fn Encode(o:Object) []byte, error
+{
+	e = validateObject(o)
+	if e != nil { ret bytes(0), e }
+	layout = Regular
+	for section = o.sections { layout = layoutForSize(layout, Size(section)) }
+	for
+	{
+		chunks, ce = objectChunks(o, layoutWidth(layout))
+		if ce != nil { ret bytes(0), ce }
+		plan, pe = planChunks(chunks, layout)
+		if pe != nil { ret bytes(0), pe }
+		payload, se = measureChunks(plan)
+		if se != nil { ret bytes(0), se }
+		// Promotion changes table records and BSS payload widths as well as
+		// chunk headers. Rebuild all of them before emitting any bytes.
+		if plan.layout != layout { layout = plan.layout; continue }
+		width = layoutWidth(layout)
+		if payload > uint64(MaxBytes - 8 - width) { ret bytes(0), pookaError("object exceeds addressable buffer size") }
+		out = bytes(8 + width + int64(payload))
+		copyBytes(out, 0, strbytes("POOK"))
+		writeNumber(out, 4, 2, uint64(Version)); writeNumber(out, 6, 2, uint64(layout))
+		writeNumber(out, 8, width, payload)
+		writeChunks(out, 8 + width, plan)
+		ret out, nil
+	}
+	ret bytes(0), pookaError("unreachable layout selection state")
+}
+
+fn decodeSection(chunk:Chunk, width:int64) Section, error
+{
+	payload = chunk
+	meta:Chunk = nil
+	if chunk.kind == "SECT"
+	{
+		if len(chunk.children) < 1 or len(chunk.children) > 2 { ret nil, pookaError("SECT needs one payload and optional META") }
+		payload = chunk.children[0]
+		if len(chunk.children) == 2
+		{
+			meta = chunk.children[1]
+			if meta.kind != "META" { ret nil, pookaError("SECT metadata must be META") }
+		}
+	}
+	if payload.kind != "CODE" and payload.kind != "DATA" and payload.kind != "BSS " { ret nil, pookaError("unknown section keyword") }
+	section = new Section
+	section.kind = payload.kind; section.alignment = defaultAlignment(payload.kind)
+	section.permissions = Readable + Writable
+	if payload.kind == "CODE" { section.permissions = Readable + Executable }
+	if payload.kind == "BSS "
+	{
+		if len(payload.data) != width
+		{ ret nil, pookaError("invalid BSS size") }
+		section.size = readNumber(payload.data, 0, width)
+	}
+	else { section.data = payload.data; section.size = uint64(len(payload.data)) }
+	if meta != nil
+	{
+		seen = new(map[string]bool)
+		for field = meta.children
+		{
+			if field.kind == "ALGN" or field.kind == "NAME"
+			{
+				if seen[field.kind] { ret nil, pookaError("duplicate section metadata") }
+				seen[field.kind] = true
+				if field.kind == "ALGN"
+				{
+					if len(field.data) != 4 { ret nil, pookaError("invalid alignment metadata") }
+					section.alignment = int64(readNumber(field.data, 0, 4))
+				}
+				else { section.name = str(field.data, 0, len(field.data)) }
+			}
+			else { append(section.metadata, field) }
+		}
+	}
+	ret section, nil
+}
+
+fn decodeSymbols(data:[]byte, width:int64, o:Object) error
+{
+	at:int64 = 0
+	for at < len(data)
+	{
+		if width > len(data) - at { ret pookaError("truncated symbol name length") }
+		length = readNumber(data, at, width); at += width
+		if len(data) - at < 13 or length > uint64(len(data) - at - 13) { ret pookaError("truncated symbol record") }
+		symbol = new Symbol
+		symbol.name = str(data, at, int64(length)); at += int64(length)
+		symbol.section = int64(readNumber(data, at, 4)); at += 4
+		if symbol.section == 4294967295 { symbol.section = Undefined }
+		if symbol.section == 4294967294 { symbol.section = Absolute }
+		symbol.value = readNumber(data, at, 8); at += 8
+		symbol.binding = int64(data[at]); at += 1
+		append(o.symbols, symbol)
+	}
+	ret nil
+}
+
+fn decodeRelocations(data:[]byte, width:int64, o:Object) error
+{
+	stride = 20 + width
+	if len(data) % stride != 0 { ret pookaError("invalid relocation table length") }
+	for at = 0; at < len(data); at += stride
+	{
+		r = new Relocation
+		r.section = int64(readNumber(data, at, 4))
+		r.offset = readNumber(data, at + 4, width)
+		r.operation = int64(readNumber(data, at + 4 + width, 4))
+		r.symbol = int64(readNumber(data, at + 8 + width, 4))
+		r.addend = int64(readNumber(data, at + 12 + width, 8))
+		append(o.relocations, r)
+	}
+	ret nil
+}
+
+// Decode dispatches from the fixed POOK/version/layout prefix into the
+// appropriate chunk layout. No wire-layout choice enters the returned model.
+fn Decode(data:[]byte) Object, error
+{
+	if len(data) < 12 { ret nil, pookaError("truncated header") }
+	if str(data, 0, 4) != "POOK" { ret nil, pookaError("invalid identifier") }
+	if readNumber(data, 4, 2) != uint64(Version) { ret nil, pookaError("unsupported section keyword version") }
+	layout = int64(readNumber(data, 6, 2))
+	if layout < Regular or layout > Freeform { ret nil, pookaError("unsupported chunk layout") }
+	width = layoutWidth(layout)
+	if len(data) < 8 + width or readNumber(data, 8, width) != uint64(len(data) - 8 - width)
+	{ ret nil, pookaError("outer wrapper length mismatch") }
+	o = new Object
+	seen = new(map[string]bool)
+	at = 8 + width
+	for at < len(data)
+	{
+		chunk, next, re = readChunk(data, at, len(data), layout)
+		if re != nil { ret nil, re }
+		e:error = nil
+		if chunk.kind == "SECT" or chunk.kind == "CODE" or chunk.kind == "DATA" or chunk.kind == "BSS "
+		{
+			section, se = decodeSection(chunk, width)
+			if se != nil { ret nil, se }
+			append(o.sections, section)
+		}
+		else
+		{
+			if seen[chunk.kind] { ret nil, pookaError("duplicate table or object metadata") }
+			seen[chunk.kind] = true
+			if chunk.kind == "SYMS" { e = decodeSymbols(chunk.data, width, o) }
+			else if chunk.kind == "RELO" { e = decodeRelocations(chunk.data, width, o) }
+			else if chunk.kind == "META" { o.metadata = chunk.children }
+			else { ret nil, pookaError("unknown version-1 keyword '" + chunk.kind + "'") }
+		}
+		if e != nil { ret nil, e }
+		at = next
+	}
+	e = validateObject(o)
+	if e != nil { ret nil, e }
+	ret o, nil
+}

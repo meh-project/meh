@@ -1,0 +1,200 @@
+@mod runtime
+
+// The CPU profiler keeps its policy and output in Meh. Target assembly only
+// installs SIGPROF and records interrupted PCs in a bounded raw buffer.
+const profileDefaultCapacity:int64 = 100000
+const profileMaxCapacity:int64 = 1000000
+const profileDefaultInterval:int64 = 1000
+// Very short process CPU timers can continuously re-enter the native signal
+// trampoline. Clamp hostile or accidental values while retaining sampling.
+const profileMinimumInterval:int64 = 100000
+const profileMaxInterval:int64 = 60000000
+const profileDigits:string = "0123456789abcdef"
+
+extern fn meh_profile_install(interval:int64) int64
+extern fn meh_profile_disable()
+extern fn dladdr(address:uint64, information:uint64) int64
+extern fn strlen(value:uint64) uint64
+
+mut profilePath:string = ""
+mut profileSamples:uint64 = 0
+mut profileCapacity:int64 = 0
+mut profileCount:int64 = 0
+mut profileDropped:int64 = 0
+mut profileEnabled:int64 = 0
+
+fn profileHex(value:uint64) string
+{
+	if value == uint(0)
+	{
+		ret "0"
+	}
+	buffer = rawAlloc(16)
+	position:int64 = 16
+	digits = rawLoadPtr(rawAddr(profileDigits), 8)
+	for value != uint(0)
+	{
+		position -= 1
+		rawStore8(buffer, position, rawLoad8(digits, int(value & 15)))
+		value = value >> 4
+	}
+	result = strNew(buffer + uint(position), 16 - position)
+	rawFree(buffer)
+	ret result
+}
+
+fn profileWriteLine(fd:int64, line:string)
+{
+	_, e = syscallWriteStr(fd, line)
+	_ = e
+}
+
+fn profileImage(address:uint64, information:uint64) bool
+{
+	rawStore64(information, 0, uint(0))
+	rawStore64(information, 8, uint(0))
+	ret dladdr(address, information) != 0 and rawLoadPtr(information, 8) != uint(0)
+}
+
+fn profileWrite()
+{
+	if profileSamples == uint(0) or profilePath == ""
+	{
+		ret
+	}
+	fd, e = syscallOpenFd(profilePath, "w", 0o644)
+	if e != nil
+	{
+		trapWrite("meh profiler: could not write '" + profilePath + "'\n")
+		ret
+	}
+	count = profileCount
+	retained = count
+	if retained > profileCapacity { retained = profileCapacity }
+	profileDropped = count - retained
+	profileWriteLine(fd, "MEHPROFILE 3\n")
+	profileWriteLine(fd, "samples " + retained.str() + "\n")
+	profileWriteLine(fd, "dropped " + profileDropped.str() + "\n")
+	imageBases = rawAlloc(256 * 8)
+	imagePaths = rawAlloc(256 * 8)
+	information = rawAlloc(32)
+	imageCount:int64 = 0
+	for i = 0; i < retained; i += 1
+	{
+		address = uint(rawLoad64(profileSamples + uint(i * 8), 0))
+		if !profileImage(address, information) { continue }
+		base = rawLoadPtr(information, 8)
+		known:bool = false
+		for image = 0; image < imageCount; image += 1
+		{
+			if rawLoadPtr(imageBases, image * 8) == base { known = true }
+		}
+		if !known and imageCount < 256
+		{
+			rawStorePtr(imageBases, imageCount * 8, base)
+			rawStorePtr(imagePaths, imageCount * 8, rawLoadPtr(information, 0))
+			imageCount += 1
+		}
+	}
+	for image = 0; image < imageCount; image += 1
+	{
+		path = rawLoadPtr(imagePaths, image * 8)
+		profileWriteLine(fd, "image " + image.str() + " 0x" + profileHex(rawLoadPtr(imageBases, image * 8)) + " " + strNew(path, int(strlen(path))) + "\n")
+	}
+	for i = 0; i < retained; i += 1
+	{
+		address = uint(rawLoad64(profileSamples + uint(i * 8), 0))
+		imageIndex:int64 = -1
+		base:uint64 = 0
+		if profileImage(address, information)
+		{
+			base = rawLoadPtr(information, 8)
+			for image = 0; image < imageCount; image += 1
+			{
+				if rawLoadPtr(imageBases, image * 8) == base { imageIndex = image }
+			}
+		}
+		if imageIndex >= 0 { profileWriteLine(fd, "sample " + imageIndex.str() + ":" + profileHex(address - base) + "\n") }
+		else { profileWriteLine(fd, "sample unresolved:" + profileHex(address) + "\n") }
+	}
+	rawFree(information)
+	rawFree(imagePaths)
+	rawFree(imageBases)
+	_ = syscallClose(fd)
+}
+
+fn profileStart()
+{
+	if profileSamples != uint(0)
+	{
+		ret
+	}
+	path, present = envGet("MEH_PROFILE_OUTPUT")
+	if !present or path == ""
+	{
+		ret
+	}
+	capacity = profileDefaultCapacity
+	value, hasValue = envGet("MEH_PROFILE_MAX_SAMPLES")
+	if hasValue
+	{
+		parsed, ok = parseInt(value)
+		if ok and parsed > 0 { capacity = parsed }
+	}
+	if capacity > profileMaxCapacity { capacity = profileMaxCapacity }
+	interval = profileDefaultInterval
+	value, hasValue = envGet("MEH_PROFILE_INTERVAL_US")
+	if hasValue
+	{
+		parsed, ok = parseInt(value)
+		if ok and parsed > 0 { interval = parsed }
+	}
+	if interval > profileMaxInterval { interval = profileMaxInterval }
+	if interval < profileMinimumInterval { interval = profileMinimumInterval }
+	profilePath = path
+	profileCapacity = capacity
+	profileSamples = rawAlloc(uint(capacity * 8))
+	profileCount = 0
+	profileDropped = 0
+	if meh_profile_install(interval) != 0
+	{
+		rawFree(profileSamples)
+		profileSamples = 0
+		profileCapacity = 0
+		profilePath = ""
+		trapWrite("meh profiler: could not start CPU timer\n")
+		ret
+	}
+	profileEnabled = 1
+}
+
+fn profileStop()
+{
+	if profileSamples == uint(0)
+	{
+		ret
+	}
+	profileDisable()
+	profileWrite()
+	rawFree(profileSamples)
+	profileSamples = 0
+	profileCount = 0
+	profileDropped = 0
+	profileCapacity = 0
+	profilePath = ""
+}
+
+// profileDisable stops sampling while retaining the captured data for the
+// normal shutdown report.
+fn profileDisable()
+{
+	if runtimeDiagnosticsEnabled
+	{
+		if profileSamples == uint(0)
+		{
+			ret
+		}
+		profileEnabled = 0
+		meh_profile_disable()
+	}
+}

@@ -1,0 +1,119 @@
+@mod mehc
+@dot os
+@dot strings
+@inc json
+@inc darwinlink
+@inc appletools
+
+class DarwinLinkConfig
+{
+	sysroot:string
+	sdkVersion:string
+	settings:string
+	resources:string
+	builtins:string
+	searchArguments:[]string
+}
+
+fn usesDirectDarwinLink(o:BuildOptions) bool
+{
+	ret isDarwinArm64Backend(o) and isAppleHost()
+}
+
+// Only the bare selection denotes the built-in linker. Paths remain tools.
+fn usesInternalDarwinLink(o:BuildOptions) bool
+{
+	ret usesDirectDarwinLink(o) and o.linker == "mld"
+}
+
+fn darwinLinkConfig(o:BuildOptions) DarwinLinkConfig, error
+{
+	if o.darwinConfig != nil { ret o.darwinConfig, nil }
+	c = new DarwinLinkConfig; c.sysroot = o.sysroot; c.sdkVersion = "0.0"
+	developer, developerError = appletools.DeveloperDirectory(); if developerError != nil { ret nil, developerError }
+	if len(c.sysroot) == 0
+	{
+		selector, _ = Getenv("SDKROOT"); if len(selector) == 0 { selector = "macosx" }
+		root, rootError = appletools.SDKDirectory(developer, selector)
+		if rootError != nil { ret nil, rootError }
+		c.sysroot = root
+	}
+	absolute, absoluteError = AbsPath(c.sysroot)
+	if absoluteError != nil { ret nil, absoluteError }
+	c.sysroot = absolute
+	settingsPath = PathJoin(c.sysroot, "SDKSettings.json")
+	if Exists(settingsPath)
+	{
+		settings, readError = Readfile(settingsPath); if readError != nil { ret nil, readError }
+		value, parseError = json.Parse(settings); if parseError != nil { ret nil, error("invalid SDKSettings.json: " + parseError.str()) }
+		version = value.Get("Version")
+		if !version.IsString() { ret nil, error("SDKSettings.json has no Version string") }
+		c.settings = settings; c.sdkVersion = version.Str()
+		_, versionError = darwinlink.VersionNumber(c.sdkVersion); if versionError != nil { ret nil, versionError }
+	}
+	toolchains, toolchainError = appletools.ToolchainDirectories(developer)
+	if toolchainError != nil { ret nil, toolchainError }
+	base = PathJoin(toolchains[0], "usr/lib/clang")
+	entries, entriesError = Readdir(base); if entriesError != nil { ret nil, entriesError }
+	entries = SortStrings(entries)
+	latest = int64(-1)
+	for entry = entries
+	{
+		version, versionError = darwinlink.VersionNumber(entry)
+		if versionError != nil { continue }
+		resources = PathJoin(PathJoin(base, entry), "lib/darwin")
+		builtins = PathJoin(resources, "libclang_rt.osx.a")
+		if version > latest and Exists(builtins) { latest = version; c.resources = resources; c.builtins = builtins }
+	}
+	if latest < 0 { ret nil, error("missing macOS compiler runtime in selected Apple toolchain: " + base) }
+	c.searchArguments = darwinLibrarySearchArguments()
+	o.darwinConfig = c
+	ret c, nil
+}
+
+fn darwinLinkFileIdentity(path:string) string
+{
+	digest, readError = executableContentHash(path)
+	if readError != nil { diagnosticMessage("error: could not read Darwin link input '" + path + "': " + readError.str()); diagnosticExit(1) }
+	ret cacheField(path) + cacheField(digest)
+}
+
+fn darwinLibrarySearchArguments() []string
+{
+	result = new([]string); value, _ = Getenv("LIBRARY_PATH")
+	for directory = splitColon(value)
+	{
+		if len(directory) == 0 { continue }
+		absolute, absoluteError = AbsPath(directory); if absoluteError == nil { directory = absolute }
+		append(result, "-L"); append(result, directory)
+	}
+	ret result
+}
+
+fn darwinSanitizerPath(config:DarwinLinkConfig, sanitizer:string) string
+{
+	name = sanitizer
+	if sanitizer == "address" { name = "asan" }
+	if sanitizer == "thread" { name = "tsan" }
+	if sanitizer == "undefined" { name = "ubsan" }
+	ret PathJoin(config.resources, "libclang_rt." + name + "_osx_dynamic.dylib")
+}
+
+fn darwinDirectLinkIdentity(o:BuildOptions) string
+{
+	config, configError = darwinLinkConfig(o)
+	if configError != nil { diagnosticMessage("error: " + configError.str()); diagnosticExit(1) }
+	flags, flagError = darwinlink.DirectFlags(o.linkArgs)
+	if flagError != nil { diagnosticMessage("error: " + flagError.str()); diagnosticExit(1) }
+	identity = cacheField("darwin-direct-link-v1") + cacheField(config.sysroot) + cacheField(config.sdkVersion) + cacheField(config.settings)
+	if usesInternalDarwinLink(o)
+	{
+		identity += cacheField("darwin-in-process-mld-v6-internal-stripping")
+	}
+	else { identity += executableIdentity(requiredLinker(selectedTarget(o), o.linker)) }
+	identity += darwinLinkFileIdentity(config.builtins)
+	for flag = flags { identity += cacheField(flag) }
+	for flag = config.searchArguments { identity += cacheField(flag) }
+	for sanitizer = o.sanitizers { identity += darwinLinkFileIdentity(darwinSanitizerPath(config, sanitizer)) }
+	ret identity
+}

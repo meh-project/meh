@@ -1,0 +1,254 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// The bridge widens integers to int64/uint64 and floats to double. Direct
+// records keep narrow integer fields packed, so adapt those fields explicitly.
+fn arm64CRecordGP(t:SType, s:Arm64State) bool
+{
+	if t == nil or t.kind != TK.Struct or arm64ClassType(t, s) { ret false }
+	info = arm64ClassInfo(t, s)
+	ret arm64CRecordNestedScalars(info, s) and !arm64CRecordNestedHFA(info, s)
+}
+
+fn arm64CRecordHFA(t:SType, s:Arm64State) bool
+{
+	if t == nil or t.kind != TK.Struct or arm64ClassType(t, s) { ret false }
+	info = arm64ClassInfo(t, s)
+	ret arm64CRecordNestedScalars(info, s) and arm64CRecordNestedHFA(info, s)
+}
+
+fn arm64CRecordNestedScalars(info:StructInfo, s:Arm64State) bool
+{
+	ret arm64CRecordNestedScalarsSeen(info, s, new([]StructInfo))
+}
+
+fn arm64CRecordNestedScalarsSeen(info:StructInfo, s:Arm64State, seen:[]StructInfo) bool
+{
+	if info == nil or info.isClass or info.isUnion or info.isVariant or len(info.fields) == 0 { ret false }
+	for ancestor = seen { if ancestor == info { ret false } }
+	path = new([]StructInfo)
+	for ancestor = seen { append(path, ancestor) }
+	append(path, info)
+	for field = info.fields
+	{
+		if arm64CRecordNestedValue(field.typ, s)
+		{
+			if !arm64CRecordNestedScalarsSeen(arm64ClassInfo(field.typ, s), s, path) { ret false }
+		}
+		else if CRecordFieldSize(field.typ) == 0 and field.typ.kind != TK.Str and field.typ.kind != TK.Err and !arm64ClassType(field.typ, s) { ret false }
+	}
+	ret true
+}
+
+// Plain records recurse through their fields; classes are pointer-sized C
+// leaves and use the ordinary word load/store path.
+fn arm64CRecordNestedValue(t:SType, s:Arm64State) bool
+{
+	ret t != nil and t.kind == TK.Struct and !arm64ClassType(t, s)
+}
+
+fn arm64CRecordNestedHFA(info:StructInfo, s:Arm64State) bool
+{
+	if !arm64CRecordNestedScalars(info, s) { ret false }
+	layout = CRecordLayout(info, s.structInfos)
+	ret layout.homogeneousFloat and len(layout.floatOffsets) > 0
+}
+
+fn arm64CRecordLayout(t:SType, s:Arm64State) LibraryTupleLayout
+{
+	ret CRecordLayout(arm64ClassInfo(t, s), s.structInfos)
+}
+
+fn arm64CRecordHFATypes(t:SType, s:Arm64State) []SType
+{
+	types = new([]SType)
+	for field = arm64ClassInfo(t, s).fields
+	{
+		if arm64CRecordNestedValue(field.typ, s)
+		{
+			for nested = arm64CRecordHFATypes(field.typ, s) { append(types, nested) }
+		}
+		else { append(types, field.typ) }
+	}
+	ret types
+}
+
+fn arm64CRecordSupported(t:SType, s:Arm64State) bool
+{
+	ret arm64CRecordGP(t, s) or arm64CRecordHFA(t, s)
+}
+
+fn arm64CRecordWords(t:SType, s:Arm64State) int64
+{
+	if !arm64CRecordSupported(t, s) { ret 0 }
+	if arm64CRecordLarge(t, s) { ret 1 }
+	info = arm64ClassInfo(t, s)
+	if arm64CRecordHFA(t, s) { ret len(arm64CRecordHFATypes(t, s)) }
+	layout = arm64CRecordLayout(t, s)
+	ret (layout.size + 7) / 8
+}
+
+fn arm64CRecordLarge(t:SType, s:Arm64State) bool
+{
+	ret arm64CRecordGP(t, s) and arm64CRecordLayout(t, s).size > 16
+}
+
+fn arm64CRecordPacked(t:SType, s:Arm64State) bool
+{
+	if !arm64CRecordGP(t, s) { ret false }
+	for field = arm64ClassInfo(t, s).fields
+	{
+		if field.typ.kind == TK.Struct { ret true }
+		else if field.typ.kind == TK.Interface { ret true }
+		else if arm64StringType(field.typ) or field.typ.kind == TK.Err { ret true }
+		else if arm64IntegerType(field.typ) and field.typ.width < 64 { ret true }
+	}
+	ret false
+}
+
+fn arm64CRecordResultOffset(s:Arm64State, depth:int64) int64
+{
+	// C call frames reserve a final slot beyond packed arguments and their
+	// string/record source owners at every call depth.
+	ret (s.scratchBase + (depth + 1) * s.scratchStride - 1) * 8
+}
+
+fn arm64CArgumentWords(params:[]SType, s:Arm64State) int64
+{
+	words = int64(0)
+	for t = params
+	{
+		recordWords = arm64CRecordWords(t, s)
+		if recordWords > 0 { words += recordWords }
+		else { words += arm64ABIWords(t) }
+	}
+	ret words
+}
+
+class Arm64CABIArguments
+{
+	locations:[]int64
+	types:[]SType
+	stackBytes:int64
+	loader:Arm64MehABIArguments
+	fn init(params:[]SType, s:Arm64State)
+	{
+		self.loader = new Arm64MehABIArguments(new([]SType))
+		self.locations = self.loader.locations
+		self.types = self.loader.types
+		integerRegister = int64(0)
+		floatRegister = int64(0)
+		for t = params
+		{
+			hfa = arm64CRecordHFA(t, s)
+			recordWords = arm64CRecordWords(t, s)
+			wordCount = arm64ABIWords(t)
+			wordTypes = new([]SType)
+			if arm64CRecordLarge(t, s)
+			{
+				wordCount = 1
+				append(wordTypes, new SType(TK.UInt, 64, ""))
+			}
+			else if recordWords > 0
+			{
+				wordCount = recordWords
+				for word = 0; word < wordCount; word += 1
+				{
+					// Non-HFA composites use GP lanes for the entire record,
+					// including the bit patterns of floating fields.
+					if hfa { append(wordTypes, arm64CRecordHFATypes(t, s)[word]) }
+					else { append(wordTypes, new SType(TK.UInt, 64, "")) }
+				}
+			}
+			else
+			{
+				for word = 0; word < wordCount; word += 1 { append(wordTypes, t) }
+			}
+			if hfa and floatRegister + wordCount > 8
+			{
+				// HFAs use consecutive FP registers or spill as a whole.
+				floatRegister = 8
+				self.stackBytes = (self.stackBytes + 7) / 8 * 8
+			}
+			else if (recordWords > 0 or t.kind == TK.Interface or arm64PairTupleLayout(t)) and !hfa and integerRegister + wordCount > 8
+			{
+				// AAPCS64 spills the whole composite when it will not fit in
+				// the remaining GP registers; later GP arguments stay on stack.
+				integerRegister = 8
+				self.stackBytes = (self.stackBytes + 7) / 8 * 8
+			}
+			for word = 0; word < wordCount; word += 1
+			{
+				wordType = wordTypes[word]
+				register = integerRegister
+				floating = arm64ScalarFloatType(wordType)
+				if floating { register = floatRegister; floatRegister += 1 }
+				else { integerRegister += 1 }
+				location = register * 8
+				if floating { location += 64 }
+				if register >= 8
+				{
+					size = int64(8)
+					if wordType.kind == TK.Bool { size = 1 }
+					self.stackBytes = (self.stackBytes + size - 1) / size * size
+					location = -self.stackBytes - 1
+					self.stackBytes += size
+				}
+				append(self.locations, location)
+				append(self.types, wordType)
+			}
+		}
+	}
+
+	fn loadCode(base:int64) Arm64Code, error
+	{
+		ret self.loader.loadCode(base)
+	}
+
+	fn load(base:int64) string
+	{
+		ret self.loader.load(base)
+	}
+}
+
+// HFA arguments can expand one source parameter into four scratch/stack words.
+// Size each function from its actual C calls rather than enlarging all frames.
+class Arm64CCallFrame
+{
+	scratchWords:int64
+	outgoingSlots:int64
+	cancellationOwners:int64
+	fn collect(n:Node, s:Arm64State)
+	{
+		if n.kind == N.Call
+		{
+			sig = s.signatures[n.text]
+			if arm64CExtern(sig)
+			{
+				words = arm64CArgumentWords(sig.params, s) + 1 + arm64CArgumentOwnerTotalWords(sig.params, s)
+				ownerCount = len(arm64CArgumentOwners(sig, s, 0).offsets)
+				if ownerCount > self.cancellationOwners { self.cancellationOwners = ownerCount }
+				if len(sig.results) > 1
+				{
+					resultWords = (arm64CExternTupleLayout(sig.results, s).size + 7) / 8 + arm64CExternTupleRecordCount(sig.results, s)
+					if resultWords > words { words = resultWords }
+				}
+				params = new([]SType)
+				for t = sig.params
+				{
+					append(params, t)
+				}
+				if len(sig.results) > 1 { append(params, new SType(TK.UInt, 64, "")) }
+				arguments = new Arm64CABIArguments(params, s)
+				slots = (arguments.stackBytes + 15) / 16 * 2
+				if slots > self.outgoingSlots { self.outgoingSlots = slots }
+				if words > self.scratchWords { self.scratchWords = words }
+			}
+		}
+		for child = n.parts { self.collect(child, s) }
+		for child = n.extra { self.collect(child, s) }
+		for child = n.more { self.collect(child, s) }
+		for child = n.tail { self.collect(child, s) }
+	}
+}

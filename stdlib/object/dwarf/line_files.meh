@@ -1,0 +1,95 @@
+@mod dwarf
+
+fn sourceJoin(directory:string, name:string) string, error
+{
+	if len(name) > 0 and name[0] == 47 { ret name, nil }
+	if len(directory) == 0 { ret name, nil }
+	if len(directory) >= MaxBytes or len(name) > MaxBytes - len(directory) - 1 { ret "", error("DWARF: source path limit exceeded") }
+	ret directory + "/" + name, nil
+}
+
+fn sourceDirectory(table:LineTable, file:LineFile) LineFile, error
+{
+	if file == nil { ret nil, error("DWARF: nil source file") }
+	if !file.hasDirectory or (table.version < 5 and file.directory == 0) { ret nil, nil }
+	if file.directory < uint64(table.directoryBase) or file.directory - uint64(table.directoryBase) >= uint64(len(table.directories)) { ret nil, error("DWARF: invalid source directory index") }
+	entry = table.directories[int64(file.directory) - table.directoryBase]
+	if entry == nil { ret nil, error("DWARF: nil source directory") }
+	ret entry, nil
+}
+
+// SourceFile resolves a file index without accessing the filesystem. Encoded
+// dot components are preserved. Legacy file index zero denotes no source.
+fn SourceFile(table:LineTable, index:uint64, compilationDirectory:string) string, error
+{
+	if table == nil { ret "", error("DWARF: nil line table") }
+	if table.version < 5 and index == 0 { ret "", nil }
+	if index < uint64(table.fileBase) or index - uint64(table.fileBase) >= uint64(len(table.files)) { ret "", error("DWARF: invalid source file index") }
+	file = table.files[int64(index) - table.fileBase]
+	entry, problem = sourceDirectory(table, file); if problem != nil { ret "", problem }
+	directory = compilationDirectory
+	if entry != nil
+	{
+		joined, e = sourceJoin(compilationDirectory, entry.path); if e != nil { ret "", e }; directory = joined
+	}
+	if len(file.path) == 0 { ret "", nil }
+	ret sourceJoin(directory, file.path)
+}
+
+fn lineReference(unit:Unit) uint64, bool, error
+{
+	for a = unit.entries[0].attributes
+	{
+		if a.name != 0x10 { continue }
+		if a.kind != "section-offset" and !(unit.version < 4 and a.kind == "unsigned") { ret 0, false, error("DWARF: invalid statement-list form") }
+		ret a.value, true, nil
+	}
+	ret 0, false, nil
+}
+
+fn compilationDirectory(unit:Unit) string
+{
+	for a = unit.entries[0].attributes { if a.name == 0x1b and a.kind == "string" { ret a.text } }
+	ret ""
+}
+
+fn decodeLines(sections:Sections, info:Info, budget:decodeBudget) error
+{
+	widths = new(map[uint64]int64)
+	for unit = info.units
+	{
+		offset, found, e = lineReference(unit); if e != nil { ret e }; if !found { continue }
+		width, seen = widths[offset]
+		if seen and width != unit.addressSize { ret error("DWARF: incompatible units share a line table") }
+		widths[offset] = unit.addressSize
+	}
+	r = reader(sections.lines, sections.bigEndian); indexes = new(map[uint64]int64)
+	for r.at < len(r.data) and r.err == nil
+	{
+		if !budget.take() { r.fail("line record limit exceeded"); break }
+		width, known = widths[uint64(r.at)]; if !known { width = sections.addressSize }
+		r.end = len(r.data); table = lineHeader(r, sections, width, budget)
+		if r.err != nil { break }
+		lineProgram(r, table, budget); if r.err != nil { break }
+		for file = table.files { _, e = sourceDirectory(table, file); if e != nil { ret e } }
+		indexes[uint64(table.offset)] = len(info.lineTables); append(info.lineTables, table)
+	}
+	if r.err != nil { ret r.err }
+	for unit = info.units
+	{
+		offset, found, e = lineReference(unit); if e != nil { ret e }; if !found { continue }
+		index, exists = indexes[offset]; if !exists { ret error("DWARF: statement list does not identify a line-table boundary") }
+		table = info.lineTables[index]; unit.lineTable = index
+		if table.addressSize != unit.addressSize { ret error("DWARF: unit and line address sizes differ") }
+		directory = compilationDirectory(unit)
+		for entry = unit.entries { for a = entry.attributes
+		{
+			if a.name != 0x3a and a.name != 0x58 { continue }
+			if a.kind != "unsigned" { ret error("DWARF: invalid declaration/call file form") }
+			path, problem = SourceFile(table, a.value, directory); if problem != nil { ret problem }
+			if len(path) > MaxBytes - budget.strings { ret error("DWARF: resolved source path limit exceeded") }
+			budget.strings += len(path); a.filePath = path; a.fileKnown = len(path) != 0
+		} }
+	}
+	ret nil
+}

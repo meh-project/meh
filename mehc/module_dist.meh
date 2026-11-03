@@ -1,0 +1,191 @@
+@dot os
+@dot strings
+@dot json
+@mod mehc
+
+fn moduleGit(dir:string, args:[]string) string, string
+{
+	cmd = ["git", "-C", dir]
+	for arg = args { append(cmd, arg) }
+	so, se, code, err = runCmd(cmd)
+	if len(err) > 0 { ret "", err }
+	if code != "0" { ret "", Trim(se) }
+	ret Trim(so), ""
+}
+
+fn moduleReleaseTags(dir:string) []string, string
+{
+	out, err = moduleGit(dir, ["tag", "--list"])
+	if len(err) > 0 { ret new([]string), "could not list Git tags: " + err }
+	tags = new([]string)
+	for line = Split(out, "\n")
+	{
+		if validModuleRelease(line) { append(tags, line) }
+	}
+	for i = 0; i < len(tags); i += 1
+	{
+		for j = i + 1; j < len(tags); j += 1
+		{
+			if moduleVersionCompare(tags[j], tags[i]) < 0
+			{
+				older = tags[i]
+				tags[i] = tags[j]
+				tags[j] = older
+			}
+		}
+	}
+	ret tags, ""
+}
+
+fn moduleDigest(data:[]byte) string
+{
+	digits = strbytes("0123456789abcdef")
+	result = ""
+	for b = contentSHA256(data)
+	{
+		value = int64(b)
+		result = result + str(digits, value / 16, 1) + str(digits, value % 16, 1)
+	}
+	ret result
+}
+
+fn moduleArchive(dir:string, tag:string, destination:string, subdir:string) string
+{
+	// Git writes a tar from the tagged tree. gzip -n fixes the header mtime
+	// and omits the temporary filename, making repeated packages identical.
+	root, rootErr = moduleGit(dir, ["rev-parse", "--show-toplevel"])
+	if len(rootErr) > 0 { ret "could not locate Git repository: " + rootErr }
+	temporary = Tempdir() + "/meh-dist-" + Pid().str() + "-" + nano().str() + ".tar"
+	defer Remove(temporary + ".gz")
+	args = ["archive", "--format=tar", "--output=" + temporary, tag]
+	if len(subdir) > 0 { append(args, subdir) }
+	_, err = moduleGit(root, args)
+	if len(err) > 0 { Remove(temporary); ret "could not archive '" + tag + "': " + err }
+	_, err = moduleGit(root, ["show", tag + ":" + subdir + "meh.mod"])
+	if len(err) > 0 { Remove(temporary); ret "release '" + tag + "' has no meh.mod" }
+	so, se, code, runErr = runCmd(["gzip", "-n", "-9", temporary])
+	if len(runErr) > 0 or code != "0"
+	{
+		Remove(temporary)
+		ret "could not compress '" + tag + "': " + runErr + se + so
+	}
+	compressed = temporary + ".gz"
+	if Rename(compressed, destination) != nil
+	{
+		Remove(compressed)
+		ret "could not publish '" + destination + "'"
+	}
+	ret ""
+}
+
+fn cmdModuleDist(dir:string, list:bool, release:string, all:bool) int64
+{
+	if !Exists(dir + "/meh.mod")
+	{
+		diagnosticMessage("error: no meh.mod found in '" + dir + "'")
+		ret 1
+	}
+	manifest, err = readModuleManifest(dir, true)
+	if len(err) > 0 { diagnosticMessage("error: " + err); ret 1 }
+	subdir, prefixErr = moduleGit(dir, ["rev-parse", "--show-prefix"])
+	if len(prefixErr) > 0 { diagnosticMessage("error: could not locate Git repository: " + prefixErr); ret 1 }
+	if len(subdir) > 0 and !HasSuffix(subdir, "/") { subdir = subdir + "/" }
+	tags, err = moduleReleaseTags(dir)
+	if len(err) > 0 { diagnosticMessage("error: " + err); ret 1 }
+	headTags, herr = moduleGit(dir, ["tag", "--points-at", "HEAD"])
+	if len(herr) > 0 { diagnosticMessage("error: could not inspect HEAD: " + herr); ret 1 }
+	if list
+	{
+		for tag = tags
+		{
+			marker = ""
+			for headTag = Split(headTags, "\n") { if tag == headTag { marker = "  HEAD" } }
+			println(tag + marker)
+		}
+		ret 0
+	}
+	if len(tags) == 0 { diagnosticMessage("error: no SemVer release tags found"); ret 1 }
+	selected = new([]string)
+	if all
+	{
+		selected = tags
+	}
+	else if len(release) > 0
+	{
+		found = false
+		for tag = tags { if tag == release { found = true } }
+		if !found { diagnosticMessage("error: release '" + release + "' is not a SemVer tag"); ret 1 }
+		append(selected, release)
+	}
+	else
+	{
+		for tag = tags
+		{
+			for headTag = Split(headTags, "\n")
+			{
+				if tag == headTag { append(selected, tag) }
+			}
+		}
+		if len(selected) == 0 { diagnosticMessage("error: HEAD is not a release"); ret 1 }
+		if len(selected) > 1 { diagnosticMessage("error: HEAD has multiple SemVer tags; select one with -r"); ret 1 }
+	}
+	versions = NewObject()
+	latest = ""
+	distDir = dir + "/dist"
+	if Mkdirall(distDir, 0o755) != nil { diagnosticMessage("error: could not create '" + distDir + "'"); ret 1 }
+	marker = distDir + "/.publication"
+	if Exists(marker) { diagnosticMessage("error: interrupted distribution; recover backups in " + marker); ret 1 }
+	manifestInput, inputErr = publicationInput(distDir + "/manifest.json")
+	if len(inputErr) > 0 { diagnosticMessage("error: " + inputErr); ret 1 }
+	outputs = new([]PublicationFile)
+	staging = distDir + "/.stage-" + Pid().str() + "-" + nano().str()
+	if Mkdir(staging, 0o700) != nil { diagnosticMessage("error: could not stage distribution"); ret 1 }
+	defer removeTree(staging)
+	for tag = tags
+	{
+		archive = distDir + "/" + Base(manifest.name) + "-" + tag + ".tgz"
+		shouldBuild = false
+		for chosen = selected { if chosen == tag { shouldBuild = true } }
+		input, captureErr = publicationInput(archive)
+		if len(captureErr) > 0 { diagnosticMessage("error: " + captureErr); ret 1 }
+		if shouldBuild
+		{
+			archive = staging + "/" + Base(archive)
+			// A tag must declare the same identity as this module.
+			text, showErr = moduleGit(dir, ["show", tag + ":" + subdir + "meh.mod"])
+			if len(showErr) > 0 { diagnosticMessage("error: release '" + tag + "' has no meh.mod"); ret 1 }
+			released, parseErr = parseModuleManifest(text, false)
+			if len(parseErr) > 0 or released.name != manifest.name
+			{
+				diagnosticMessage("error: release '" + tag + "' declares a different module identity")
+				ret 1
+			}
+			archiveErr = moduleArchive(dir, tag, archive, subdir)
+			if len(archiveErr) > 0 { diagnosticMessage("error: " + archiveErr); ret 1 }
+		}
+		if !Exists(archive) { continue }
+		data, readErr = ReadfileBytes(archive)
+		if readErr != nil { diagnosticMessage("error: could not read '" + archive + "'"); ret 1 }
+		safeErr = moduleArchiveSafe(data)
+		if len(safeErr) > 0
+		{
+			if shouldBuild { Remove(archive) }
+			diagnosticMessage("error: unsafe release archive '" + archive + "': " + safeErr)
+			ret 1
+		}
+		if shouldBuild { input.content = str(data, 0, len(data)); append(outputs, input) }
+		entry = NewObject()
+		entry.Set("sha256", NewString(moduleDigest(data)))
+		versions.Set(tag, entry)
+		if IndexOf(tag, "-") < 0 and (len(latest) == 0 or moduleVersionCompare(tag, latest) > 0) { latest = tag }
+	}
+	index = NewObject()
+	index.Set("name", NewString(manifest.name))
+	index.Set("latest", NewString(latest))
+	index.Set("versions", versions)
+	manifestInput.content = Marshal(index) + "\n"
+	append(outputs, manifestInput)
+	publishErr = publishFiles(marker, outputs)
+	if len(publishErr) > 0 { diagnosticMessage("error: " + publishErr); ret 1 }
+	ret 0
+}

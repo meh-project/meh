@@ -1,0 +1,153 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// A C record can occupy several registers, but its private Meh argument is a
+// heap pointer. Save all incoming registers before allocating those copies.
+class Arm64LibraryRecordArguments
+{
+	registerBase:int64
+	argumentBase:int64
+	bytes:int64
+	locations:[]int64
+	words:[]int64
+	layouts:[]LibraryTupleLayout
+	fn init(sig:FnSig, s:Arm64State)
+	{
+		self.locations = new([]int64)
+		self.words = new([]int64)
+		self.layouts = new([]LibraryTupleLayout)
+		argumentWords = int64(0)
+		for t = sig.params { argumentWords += arm64ABIWords(t) }
+		// Reserve enough outgoing stack slots for every internal argument.
+		self.registerBase = (argumentWords * 8 + 15) / 16 * 16
+		self.argumentBase = self.registerBase + 128
+		self.bytes = self.argumentBase + argumentWords * 8
+		integerRegister = int64(0)
+		floatRegister = int64(0)
+		stackOffset = int64(0)
+		argumentWord = int64(0)
+		for t = sig.params
+		{
+			layout:LibraryTupleLayout = nil
+			if arm64PlainStructType(t, s) { layout = LibraryRecordLayout(arm64ClassInfo(t, s), s.structInfos) }
+			append(self.layouts, layout)
+			append(self.words, argumentWord)
+			argumentWord += arm64ABIWords(t)
+			words = arm64ABIWords(t)
+			floating = arm64ScalarFloatType(t)
+			if layout != nil
+			{
+				words = (layout.size + 7) / 8
+				if layout.indirect { words = 1 }
+				floating = layout.homogeneousFloat
+			}
+			register = integerRegister
+			if floating { register = floatRegister }
+			if register + words > 8 { register = 8 }
+			if register < 8
+			{
+				offset = self.registerBase + register * 8
+				if floating { offset += 64 }
+				append(self.locations, offset)
+			}
+			else
+			{
+				size = words * 8
+				if t.kind == TK.Bool { size = 1 }
+				alignment = size
+				if alignment > 8 { alignment = 8 }
+				stackOffset = (stackOffset + alignment - 1) / alignment * alignment
+				append(self.locations, -stackOffset - 1)
+				stackOffset += size
+			}
+			if floating { floatRegister = register + words }
+			else { integerRegister = register + words }
+		}
+	}
+
+	fn source(index:int64, frame:int64, s:Arm64State) Arm64Code
+	{
+		offset = self.locations[index]
+		if offset < 0 { offset = frame - offset - 1 }
+		code = arm64StackAddressCode(12, offset, s)
+		if self.layouts[index] != nil and self.layouts[index].indirect { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(12, 64), arm64.GPR(12, 64), 0, s)) }
+		ret code
+	}
+
+	fn prepare(sig:FnSig, frame:int64, s:Arm64State) Arm64Code
+	{
+		code = new Arm64Code
+		for register = 0; register < 8; register += 1
+		{
+			arm64CodeAppend(code, arm64StackAddressCode(9, self.registerBase + register * 8, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(register, 64), arm64.GPR(9, 64), 0, s))
+			arm64CodeAppend(code, arm64StackAddressCode(9, self.registerBase + 64 + register * 8, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.SIMD(register, 64), arm64.GPR(9, 64), 0, s))
+		}
+		for index, t = sig.params
+		{
+			offset = self.argumentBase + self.words[index] * 8
+			layout = self.layouts[index]
+			if layout != nil
+			{
+				arm64CodeAppend(code, self.source(index, frame, s))
+				move, moveError = arm64IntegerMoveCode(arm64.GPR(0, 64), arm64.GPR(12, 64))
+				if moveError != nil { s.error = moveError.str(); ret code }
+				arm64CodeAppend(code, move)
+				retain = new arm64.Instruction; retain.opcode = arm64.ORRReg; retain.rd = arm64.GPR(1, 64); retain.rn = arm64.ZR(64); retain.rm = arm64.ZR(64)
+				if !arm64CopiesStructArgument(sig, index, s) { retain = arm64WideConstant(arm64.MOVZ, arm64.GPR(1, 64), 1, 0) }
+				arm64CodeAppend(code, arm64CodeInstructions([retain]))
+				arm64CodeAppend(code, arm64CallCode(arm64LibraryRecordSymbol(t, s, false)))
+				arm64CodeAppend(code, arm64StackAddressCode(9, offset, s))
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s))
+			}
+			else
+			{
+				arm64CodeAppend(code, self.source(index, frame, s))
+				for word = 0; word < arm64ABIWords(t); word += 1
+				{
+					width = int64(8); bits = int64(64)
+					if t.kind == TK.Bool { width = 1; bits = 32 }
+					arm64CodeAppend(code, arm64RawValueCode(width, false, arm64.GPR(10, bits), arm64.GPR(12, 64), word * 8, s))
+					arm64CodeAppend(code, arm64StackAddressCode(9, offset + word * 8, s))
+					arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(10, 64), arm64.GPR(9, 64), 0, s))
+				}
+			}
+		}
+		loads, err = arm64LoadCallArgumentsCode(sig.params, self.argumentBase, 0, arm64.SP(64))
+		if err != nil { s.error = err.str(); ret code }
+		arm64CodeAppend(code, loads)
+		ret code
+	}
+
+	fn cleanup(sig:FnSig, s:Arm64State) Arm64Code
+	{
+		code = new Arm64Code
+		for index, t = sig.params
+		{
+			operation = new Arm64Code
+			if self.layouts[index] != nil
+			{
+				if !arm64CopiesStructArgument(sig, index, s) { operation = arm64ReleaseStructCode(t, s) }
+			}
+			else if t.ownership != "borrow:" and sig.ownership != "manual" and !arm64BorrowedResultParameter(sig, index)
+			{
+				if t.kind == TK.Err { operation = arm64CallCode("_mehfn.strRelease") }
+				else if arm64InterfaceReferenceType(t, s) and !arm64ConsumesInterfaceParameter(sig, index, s)
+				{
+					arm64CodeAppend(operation, arm64StackAddressCode(9, self.argumentBase + self.words[index] * 8 + 8, s))
+					arm64CodeAppend(operation, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), 0, s))
+					arm64CodeAppend(operation, arm64ReleaseInterfaceMatchCode(s))
+				}
+			}
+			if len(operation.parts) > 0
+			{
+				arm64CodeAppend(code, arm64StackAddressCode(9, self.argumentBase + self.words[index] * 8, s))
+				arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s))
+				arm64CodeAppend(code, operation)
+			}
+		}
+		ret code
+	}
+}

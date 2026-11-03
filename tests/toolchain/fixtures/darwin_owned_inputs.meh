@@ -1,0 +1,93 @@
+@mod main
+@inc macholink
+@inc object
+@inc binary
+@inc os
+@inc test
+fn must(ok:bool) { if !ok { eprintln("owned input setup failed"); exit(2) } }
+fn link(path:string, files:macholink.DarwinInputFiles) []byte
+{
+	data, output, e = macholink.DarwinCommandWithInputs(["-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-e", "_main", "-o", "unused-output", path], nil, files)
+	must(e == nil and output == "unused-output")
+	ret data
+}
+fn main()
+{
+	root = argv[0]; original = root + "/17.o"; other = root + "/copy.o"
+	a, e = os.ReadfileBytes(original); must(e == nil)
+	changed, e = os.ReadfileBytes(root + "/23.o"); must(e == nil)
+	files = new macholink.DarwinInputFiles
+	captured, e = files.read(original); must(e == nil)
+	alias = root + "/alias.o"
+	must(os.Symlink("17.o", alias) == nil)
+	binding, e = files.realpath(alias); must(e == nil)
+	originalBinding, e = os.Realpath(original); must(e == nil)
+	baseline = link(original, files)
+	t = new test.Tester
+	rawBinding = new macholink.DarwinInputFiles
+	_, e = rawBinding.read(alias); must(e == nil)
+	observedBinding = new macholink.DarwinInputFiles
+	must(observedBinding.exists(alias))
+	must(os.Remove(alias) == nil and os.Symlink("23.o", alias) == nil)
+	heldRawBinding, e = rawBinding.realpath(alias)
+	t.expect(e == nil and heldRawBinding == originalBinding, "reading an alias also owns its original canonical binding")
+	_, e = observedBinding.read(alias)
+	t.expect(e != nil and !observedBinding.complete, "observed metadata cannot be paired with a replacement alias's bytes")
+	must(os.Remove(alias) == nil and os.Symlink("17.o", alias) == nil)
+	files.seal()
+	must(os.Writefile(original, str(changed)) == nil)
+	held, e = files.read(original); must(e == nil)
+	must(os.Remove(alias) == nil and os.Writefile(alias, str(a)) == nil)
+	heldBinding, e = files.realpath(alias)
+	t.expect(e == nil and heldBinding == binding and binding == originalBinding and files.complete, "canonical binding survives replacement of a symlink with a regular file")
+	freshBinding = new macholink.DarwinInputFiles
+	currentBinding, e = freshBinding.realpath(alias); must(e == nil)
+	t.expect(currentBinding != binding, "new invocation observes the changed canonical binding despite identical bytes")
+	unknownBinding = new macholink.DarwinInputFiles; unknownBinding.seal()
+	_, e = unknownBinding.realpath(alias)
+	t.expect(e == nil and !unknownBinding.complete, "unmodelled canonical lookup invalidates cache completeness")
+	t.expect(binary.Equal(held, a), "held input survives an edit before linking")
+	captured[0] ^= byte(1); held[0] ^= byte(2)
+	held, e = files.read(original)
+	t.expect(e == nil and binary.Equal(held, a), "consumer mutations cannot rewrite held input bytes")
+	must(os.Remove(original) == nil)
+	t.expect(files.exists(original) and binary.Equal(link(original, files), baseline) and files.complete, "linking consumes held bytes and presence after source deletion")
+	fresh = new macholink.DarwinInputFiles
+	t.expect(!fresh.exists(original), "new invocation observes source deletion")
+	missing = root + "/missing.o"
+	t.expect(!fresh.exists(missing), "missing candidates are observed")
+	fresh.seal(); must(os.Writefile(missing, str(a)) == nil)
+	t.expect(!fresh.exists(missing) and fresh.complete, "a frozen missing candidate cannot appear midway through resolution")
+	_ = fresh.exists(root + "/new-candidate")
+	t.expect(!fresh.complete, "unmodelled sealed lookup invalidates cache completeness")
+	derived = new macholink.DarwinInputFiles; derived.seal(); derived.permitDerived(other)
+	t.expect(binary.Equal(link(other, derived), baseline) and derived.complete, "explicitly derived objects remain usable after provider acquisition")
+	unmodelled = new macholink.DarwinInputFiles; unmodelled.seal()
+	t.expect(binary.Equal(link(other, unmodelled), baseline) and !unmodelled.complete, "unmodelled reads still link but cannot validate a cache publication")
+	sdk = root + "/sdk"; provider = sdk + "/usr/lib/libOwned.tbd"
+	must(os.Mkdirall(sdk + "/usr/lib", 0o755) == nil)
+	must(os.Writefile(provider, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libOwned.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _unreferenced ]\n...\n") == nil)
+	providers = new macholink.DarwinInputFiles
+	must(providers.exists(sdk) and providers.isDirectory(sdk))
+	_, e = providers.read(provider); must(e == nil)
+	providers.permitDerived(other); providers.seal()
+	must(os.Remove(provider) == nil and os.RemoveDir(sdk + "/usr/lib") == nil and os.RemoveDir(sdk + "/usr") == nil and os.RemoveDir(sdk) == nil)
+	image, _, e = macholink.DarwinCommandWithInputs(["-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-syslibroot", sdk, "-lOwned", "-o", "unused-output", other], nil, providers)
+	t.expect(e == nil and len(image) > 0 and providers.complete, "SDK and provider resolution uses captured bytes and directory observations")
+	debug = root + "/debug.o"
+	debugFiles = new macholink.DarwinInputFiles
+	debugData, e = debugFiles.read(debug); must(e == nil)
+	metadata, e = os.Stat(debug); must(e == nil)
+	debugImage = link(debug, debugFiles)
+	parsed, e = object.ParseMachOImage(debugImage); must(e == nil)
+	oso = false
+	for symbol = parsed.symbols { if symbol.type == 0x66 and symbol.value == uint64(metadata[1]) { oso = true } }
+	t.expect(oso and metadata[1] > 0, "debug map records the independently observed object timestamp in seconds")
+	debugFiles.seal()
+	must(os.Remove(debug) == nil and os.Writefile(debug, str(debugData)) == nil)
+	changedMetadata, e = os.Stat(debug); must(e == nil and changedMetadata[1] != metadata[1])
+	t.expect(binary.Equal(link(debug, debugFiles), debugImage) and debugFiles.complete, "debug timestamp remains bound to acquired object bytes after replacement")
+	must(os.Remove(debug) == nil)
+	t.expect(binary.Equal(link(debug, debugFiles), debugImage) and debugFiles.complete, "debug object linking survives deletion after acquisition")
+	if t.summary("Darwin owned inputs") != 0 { exit(1) }
+}

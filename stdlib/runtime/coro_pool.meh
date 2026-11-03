@@ -1,0 +1,294 @@
+@mod runtime
+
+// Coroutine descriptor recycling policy. The native kernel owns descriptor
+// storage and stack storage; Meh owns the lock, list links, counts and
+// batching policy.
+mut coroPoolGlobalHead:uint64 = 0
+mut coroPoolGlobalCount:int64 = 0
+mut coroPoolGlobalLock:uint64 = 0
+mut coroPoolStatsEnabled:bool = false
+mut coroPoolRecycleCached:int64 = 0
+mut coroPoolRecycleCachedWord:uint64 = 0
+// CoroPoolWorkerCacheMax identifies a standard-library constant.
+const CoroPoolWorkerCacheMax:int64 = 64
+const CoroPoolScopeCacheMax:int64 = 64
+const CoroScopeRecordCacheNextOffset:int64 = 96
+
+fn coroPoolStatsAdjust(delta:int64)
+{
+	if !coroPoolStatsEnabled
+	{
+		ret
+	}
+	if coroPoolRecycleCachedWord != uint(0)
+	{
+		if delta != 0 { _ = rawAtomicAdd64(coroPoolRecycleCachedWord, delta) }
+		ret
+	}
+	coroPoolRecycleCached = coroPoolRecycleCached + delta
+}
+
+fn coroPoolInit()
+{
+	if coroPoolGlobalLock == uint(0)
+	{
+		coroPoolGlobalLock = rawAlloc(4)
+		rawStore32(coroPoolGlobalLock, 0, 0)
+		if runtimeDiagnosticsEnabled
+		{
+			coroPoolStatsEnabled = false
+			value, present = envGet("MEH_CORO_STATS")
+			coroPoolStatsEnabled = present and value != "" and value != "0"
+		}
+		if runtimeDiagnosticsEnabled and coroPoolStatsEnabled
+		{
+			coroPoolRecycleCachedWord = rawAlloc(8)
+			rawStore64(coroPoolRecycleCachedWord, 0, 0)
+		}
+	}
+}
+
+fn coroPoolWorkerNew() uint64
+{
+	state = rawAlloc(64)
+	rawStorePtr(state, 0, 0)
+	rawStore64(state, 8, 0)
+	rawStorePtr(state, 16, 0)
+	rawStore64(state, 24, 0)
+	rawStorePtr(state, 32, 0)
+	rawStore64(state, 40, 0)
+	rawStorePtr(state, 48, 0)
+	rawStore64(state, 56, 0)
+	ret state
+}
+
+// Scope records are short-lived lexical state. Keep a small private cache in
+// each worker's existing pool record so nested scope churn does not enter the
+// allocator or a process-wide free list.
+fn coroPoolScopeRecordTake(state:uint64) uint64
+{
+	if state == uint(0) { ret 0 }
+	record = rawLoadPtr(state, 48)
+	if record == uint(0) { ret 0 }
+	rawStorePtr(state, 48, rawLoadPtr(record, CoroScopeRecordCacheNextOffset))
+	rawStore64(state, 56, rawLoad64(state, 56) - 1)
+	rawStorePtr(record, CoroScopeRecordCacheNextOffset, 0)
+	ret record
+}
+
+fn coroPoolScopeRecordPut(state:uint64, record:uint64) bool
+{
+	if state == uint(0) or record == uint(0) { ret false }
+	if rawLoad64(state, 56) >= CoroPoolScopeCacheMax { ret false }
+	rawStorePtr(record, CoroScopeRecordCacheNextOffset, rawLoadPtr(state, 48))
+	rawStorePtr(state, 48, record)
+	rawStore64(state, 56, rawLoad64(state, 56) + 1)
+	ret true
+}
+
+fn coroPoolScopeRecordRelease(state:uint64)
+{
+	if state == uint(0) { ret }
+	record = rawLoadPtr(state, 48)
+	for record != uint(0)
+	{
+		next = rawLoadPtr(record, CoroScopeRecordCacheNextOffset)
+		rawFree(record)
+		record = next
+	}
+	rawStorePtr(state, 48, 0)
+	rawStore64(state, 56, 0)
+}
+
+fn coroPoolWorkerCount(state:uint64) int64
+{
+	ret rawLoad64(state, 8)
+}
+
+fn coroPoolWorkerPush(state:uint64, coro:uint64) int64
+{
+	head = rawLoadPtr(state, 0)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, head)
+	rawStorePtr(state, 0, coro)
+	count = rawLoad64(state, 8) + 1
+	rawStore64(state, 8, count)
+	ret count
+}
+
+fn coroPoolWorkerPop(state:uint64) uint64
+{
+	coro = rawLoadPtr(state, 0)
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	next = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	rawStorePtr(state, 0, next)
+	rawStore64(state, 8, rawLoad64(state, 8) - 1)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	ret coro
+}
+
+fn coroPoolGlobalPushUnlocked(coro:uint64, maximum:int64) bool
+{
+	if coroPoolGlobalCount >= maximum
+	{
+		ret false
+	}
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, coroPoolGlobalHead)
+	coroPoolGlobalHead = coro
+	coroPoolGlobalCount = coroPoolGlobalCount + 1
+	ret true
+}
+
+fn coroPoolGlobalPush(coro:uint64, maximum:int64) bool
+{
+	coroLockAcquire(coroPoolGlobalLock)
+	pooled = coroPoolGlobalPushUnlocked(coro, maximum)
+	coroLockRelease(coroPoolGlobalLock)
+	ret pooled
+}
+
+fn coroPoolGlobalSize() int64
+{
+	coroLockAcquire(coroPoolGlobalLock)
+	count = coroPoolGlobalCount
+	coroLockRelease(coroPoolGlobalLock)
+	ret count
+}
+
+fn coroPoolGlobalTake(state:uint64, maximum:int64) int64
+{
+	coroLockAcquire(coroPoolGlobalLock)
+	if coroPoolGlobalHead == uint(0) or maximum <= 0
+	{
+		coroLockRelease(coroPoolGlobalLock)
+		ret 0
+	}
+	head = coroPoolGlobalHead
+	tail = head
+	count = 1
+	for count < maximum
+	{
+		next = rawLoadPtr(tail, CoroDescriptorScheduleNextOffset)
+		if next == uint(0)
+		{
+			break
+		}
+		tail = next
+		count += 1
+	}
+	coroPoolGlobalHead = rawLoadPtr(tail, CoroDescriptorScheduleNextOffset)
+	coroPoolGlobalCount = coroPoolGlobalCount - count
+	rawStorePtr(tail, CoroDescriptorScheduleNextOffset, 0)
+	rawStorePtr(state, 0, head)
+	rawStore64(state, 8, count)
+	coroLockRelease(coroPoolGlobalLock)
+	ret count
+}
+
+// Flushes a full local cache down to half its capacity. Records that do not
+// fit in the bounded global pool are returned through out for native cleanup.
+// out is a two-word native buffer: discarded head and discarded count.
+fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:uint64) int64
+{
+	coroLockAcquire(coroPoolGlobalLock)
+	discard:uint64 = 0
+	discardCount = 0
+	moved = 0
+	for rawLoad64(state, 8) > localHalf
+	{
+		coro = coroPoolWorkerPop(state)
+		if coroPoolGlobalPushUnlocked(coro, globalMaximum)
+		{
+			moved += 1
+		}
+		else
+		{
+			rawStorePtr(coro, CoroDescriptorScheduleNextOffset, discard)
+			discard = coro
+			discardCount += 1
+			break
+		}
+	}
+	rawStorePtr(out, 0, discard)
+	rawStore64(out, 8, discardCount)
+	coroLockRelease(coroPoolGlobalLock)
+	ret moved
+}
+
+fn coroPoolRecycle(coro:uint64, worker:uint64, globalMaximum:int64, out:uint64) bool
+{
+	if out != uint(0)
+	{
+		rawStorePtr(out, 0, 0)
+		rawStore64(out, 8, 0)
+	}
+	workerCount:int64 = 0
+	if worker != uint(0) { workerCount = coroPoolWorkerCount(worker) }
+	if worker != uint(0) and workerCount < CoroPoolWorkerCacheMax
+	{
+		coroPoolWorkerPush(worker, coro)
+		if workerCount + 1 == CoroPoolWorkerCacheMax
+		{
+			coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2,
+				globalMaximum, out)
+		}
+		ret true
+	}
+	if worker != uint(0) { coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2, globalMaximum, out) }
+	ret coroPoolGlobalPush(coro, globalMaximum)
+}
+
+fn coroPoolRecycleAll(coro:uint64, worker:uint64, arenaWorker:uint64,
+	execWorker:uint64, globalMaximum:int64, scratch:uint64) bool
+{
+	raceFiberDestroy(coro)
+	coroReleaseStack(rawLoadPtr(coro, 0), arenaWorker)
+	// Recycling may publish the descriptor to another worker. Scrub while
+	// we still own it, before that worker can initialise its next task.
+	coroSecrecyScrubDescriptor(coro)
+	pooled = coroPoolRecycle(coro, worker, globalMaximum, scratch)
+	if runtimeDiagnosticsEnabled and coroPoolStatsEnabled
+	{
+		discardCount:int64 = 0
+		if scratch != uint(0)
+		{
+			discardCount = rawLoad64(scratch, 8)
+		}
+		if pooled
+		{
+			coroPoolStatsAdjust(1 - discardCount)
+		}
+		else
+		{
+			coroPoolStatsAdjust(-discardCount)
+		}
+	}
+	discard:uint64 = 0
+	if scratch != uint(0)
+	{
+		discard = rawLoadPtr(scratch, 0)
+	}
+	for discard != uint(0)
+	{
+		next = rawLoadPtr(discard, CoroDescriptorScheduleNextOffset)
+		coroDiscard(discard, arenaWorker, execWorker, worker)
+		discard = next
+	}
+	if pooled
+	{
+		ret true
+	}
+	coroDiscard(coro, arenaWorker, execWorker, worker)
+	ret false
+}
+
+fn coroPoolRecycleCachedValue() int64
+{
+	if coroPoolRecycleCachedWord != uint(0)
+	{
+		ret rawAtomicAdd64(coroPoolRecycleCachedWord, 0)
+	}
+	ret coroPoolRecycleCached
+}

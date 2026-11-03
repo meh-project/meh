@@ -1,0 +1,119 @@
+@mod object
+
+// ELFImageRelocationView maps a dynamic relocation role to a decoded table
+// span. Exact aliases and contained ranges reuse records, including PLT views.
+class ELFImageRelocationView
+{
+	dynamicTable:int64
+	tag:int64
+	address:uint64
+	fileOffset:uint64
+	size:uint64
+	table:int64
+	first:int64
+	count:int64
+	firstPacked:int64
+	packedCount:int64
+}
+
+fn elfImageDynamicRelocationSymbols(u:elfImageReader, image:ELFImage, dynamic:ELFImageDynamicTable) int64
+{
+	address, present = elfImageDynamicValue(u, dynamic, 6); if u.reader.err != nil or !present { ret -1 }
+	offset = elfImageAddress(u, image, address, 1); if u.reader.err != nil { ret -1 }
+	for i, table = image.symbolTables { if table.fileOffset == uint64(offset) { ret i } }
+	u.reader.fail("missing recovered ELF dynamic symbol table"); ret -1
+}
+
+fn elfImageRecoverRelocationRange(u:elfImageReader, image:ELFImage, dynamicIndex:int64, tag:int64, address:uint64, size:uint64, entry:uint64, kind:int64, symbolTable:int64)
+{
+	if size == 0 { ret }
+	minimum = elfImageRelocationMinimum(u.word, kind)
+	if entry < uint64(minimum) or entry > uint64(9223372036854775807) or size % entry != 0 or (kind == 19 and entry != uint64(u.word))
+	{ u.reader.fail("invalid ELF dynamic relocation entry size"); ret }
+	offset = uint64(elfImageAddress(u, image, address, size)); if u.reader.err != nil { ret }
+	if u.remaining < 1 { u.reader.fail("ELF relocation view limit exceeded"); ret }
+	u.remaining -= 1
+	view = new ELFImageRelocationView; view.dynamicTable = dynamicIndex; view.tag = tag; view.address = address
+	view.fileOffset = offset; view.size = size; view.table = -1
+	for i, table = image.relocationTables
+	{
+		if table.size == 0 { continue }
+		if offset >= table.fileOffset + table.size or table.fileOffset >= offset + size { continue }
+		distance = offset; if offset >= table.fileOffset { distance -= table.fileOffset } else { distance = table.fileOffset - offset }
+		if table.encoding != kind or table.entrySize != entry or distance % entry != 0
+		{ u.reader.fail("incompatible overlapping ELF relocation views"); ret }
+		if kind != 19 and symbolTable >= 0 and table.symbolTable != symbolTable
+		{ u.reader.fail("ELF dynamic relocation symbols disagree with section view"); ret }
+		if offset < table.fileOffset or size > table.size - (offset - table.fileOffset) { continue }
+		view.table = i
+		if kind == 19
+		{
+			view.firstPacked = int64((offset - table.fileOffset) / entry); view.packedCount = int64(size / entry)
+			first = table.packed[view.firstPacked]; last = table.packed[view.firstPacked + view.packedCount - 1]
+			if (first.value & uint64(1)) != 0 { u.reader.fail("ELF RELR view starts with a bitmap"); ret }
+			view.first = first.first; view.count = last.first + last.count - first.first
+		}
+		else
+		{
+			view.first = int64((offset - table.fileOffset) / entry); view.count = int64(size / entry)
+			if symbolTable < 0
+			{
+				for j = view.first; j < view.first + view.count; j += 1
+				{ if table.relocations[j].symbolIndex != 0 { u.reader.fail("ELF dynamic relocation requires symbol metadata"); ret } }
+			}
+		}
+		break
+	}
+	if view.table < 0
+	{
+		source = new ELFImageSection; source.type = kind; source.fileOffset = offset; source.size = size; source.entrySize = entry
+		table = new ELFImageRelocationTable; table.encoding = kind
+		if kind == 19 { elfImageRelr(u, table, source) }
+		else
+		{
+			target:ELFImageSymbolTable = nil
+			if symbolTable >= 0 { target = image.symbolTables[symbolTable]; table.symbolsSection = target.section; table.symbolTable = symbolTable }
+			elfImageRelocationContents(u, image, table, source, target)
+		}
+		if u.reader.err != nil { ret }
+		view.table = len(image.relocationTables); view.count = len(table.relocations); view.packedCount = len(table.packed)
+		append(image.relocationTables, table)
+	}
+	append(image.relocationViews, view)
+}
+
+fn elfImageRecoverRelocationGroup(u:elfImageReader, image:ELFImage, dynamicIndex:int64, pointerTag:int64, sizeTag:int64, entryTag:int64, kind:int64, symbols:int64)
+{
+	dynamic = image.dynamicTables[dynamicIndex]
+	address, hasAddress = elfImageDynamicValue(u, dynamic, pointerTag)
+	size, hasSize = elfImageDynamicValue(u, dynamic, sizeTag); if u.reader.err != nil { ret }
+	if !hasAddress and (!hasSize or size == 0) { ret }
+	if !hasAddress or !hasSize { u.reader.fail("incomplete ELF dynamic relocation range"); ret }
+	if size == 0 { ret }
+	entry, hasEntry = elfImageDynamicValue(u, dynamic, entryTag); if u.reader.err != nil { ret }
+	if !hasEntry { u.reader.fail("missing ELF dynamic relocation entry size"); ret }
+	elfImageRecoverRelocationRange(u, image, dynamicIndex, pointerTag, address, size, entry, kind, symbols)
+}
+
+fn elfImageRecoverRelocations(u:elfImageReader, image:ELFImage)
+{
+	for index, dynamic = image.dynamicTables
+	{
+		symbols = elfImageDynamicRelocationSymbols(u, image, dynamic); if u.reader.err != nil { ret }
+		elfImageRecoverRelocationGroup(u, image, index, 17, 18, 19, 9, symbols); if u.reader.err != nil { ret }
+		elfImageRecoverRelocationGroup(u, image, index, 7, 8, 9, 4, symbols); if u.reader.err != nil { ret }
+		elfImageRecoverRelocationGroup(u, image, index, 36, 35, 37, 19, -1); if u.reader.err != nil { ret }
+		address, hasAddress = elfImageDynamicValue(u, dynamic, 23)
+		size, hasSize = elfImageDynamicValue(u, dynamic, 2); if u.reader.err != nil { ret }
+		if !hasAddress and (!hasSize or size == 0) { continue }
+		if !hasAddress or !hasSize { u.reader.fail("incomplete ELF PLT relocation range"); ret }
+		if size == 0 { continue }
+		form, hasForm = elfImageDynamicValue(u, dynamic, 20); if u.reader.err != nil { ret }
+		if !hasForm or (form != uint64(7) and form != uint64(17)) { u.reader.fail("unsupported ELF PLT relocation encoding"); ret }
+		kind:int64 = 4; entryTag:int64 = 9
+		if form == uint64(17) { kind = 9; entryTag = 19 }
+		entry, hasEntry = elfImageDynamicValue(u, dynamic, entryTag); if u.reader.err != nil { ret }
+		if !hasEntry { entry = uint64(elfImageRelocationMinimum(u.word, kind)) }
+		elfImageRecoverRelocationRange(u, image, index, 23, address, size, entry, kind, symbols); if u.reader.err != nil { ret }
+	}
+}

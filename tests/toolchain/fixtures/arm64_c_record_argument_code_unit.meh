@@ -1,0 +1,105 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+class ArgumentRecordLayout { size:int64 }
+fn argumentRecordSupported(t:SType, s:Arm64State) bool { ret t.localShape > 0 }
+fn argumentRecordLarge(t:SType, s:Arm64State) bool { ret t.localShape > 3 }
+fn argumentRecordWords(t:SType, s:Arm64State) int64
+{
+	if t.localShape == 3 { ret 4 }
+	if t.localShape == 4 { ret 3 }
+	if t.localShape == 5 { ret 5 }
+	ret t.localShape
+}
+fn argumentRecordLayout(t:SType, s:Arm64State) ArgumentRecordLayout
+{
+	layout = new ArgumentRecordLayout; layout.size = argumentRecordWords(t, s) * 8
+	if t.localShape == 4 { layout.size = 17 }
+	ret layout
+}
+fn argumentRecordTypes(shape:int64) []SType
+{
+	if shape == 1 { ret [castType(TK.Bool, 1)] }
+	if shape == 2 { ret [castType(TK.Int, 8), castType(TK.UInt, 16)] }
+	if shape == 3 { ret [castType(TK.Float, 64), castType(TK.Float, 64), castType(TK.Float, 64), castType(TK.Float, 64)] }
+	if shape == 4 { ret [castType(TK.Bool, 1), castType(TK.Bool, 1), castType(TK.Bool, 1)] }
+	ret [castType(TK.Bool, 1), castType(TK.Interface, 64), castType(TK.Str, 64), castType(TK.Int, 16)]
+}
+fn argumentRecordPack(t:SType, source:arm64.Register, path:[]int64, cBase:int64, destination:arm64.Register, base:int64, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code; word = int64(0)
+	for field = argumentRecordTypes(t.localShape)
+	{
+		leaf, err = arm64CRecordTransferFieldCode(field, source, path, word * 8, destination, base + word * 8, true, arm64Label(s))
+		if err != nil { s.error = err.str(); ret new Arm64Code }
+		arm64CodeAppend(code, leaf); word += 1; if field.kind == TK.Interface { word += 1 }
+	}
+	ret code
+}
+fn argumentRecordSelectors()
+{
+	t = castType(TK.Struct, 64); s = fieldState()
+	code = arm64CRecordArgumentCode(t, -1, s)
+	requireCode(code.complete and len(code.parts) == 0 and len(s.error) == 0, "unsupported records do not stage argument homes")
+	t.localShape = 4; code = arm64CRecordArgumentCode(t, -1, s)
+	requireCode(code.complete and len(code.parts) == 0 and len(s.error) == 0, "indirect records bypass the small argument producer")
+	t.localShape = 2; code = arm64CRecordArgumentCode(t, 32752, s)
+	requireCode(code.complete and len(s.error) == 0, "small record accepts its last complete word pack")
+	s = fieldState(); code = arm64CRecordArgumentCode(t, 32760, s)
+	requireCode(len(s.error) > 0, "small record rejects a pack extending beyond addressing limits")
+	t.localShape = 4; s = fieldState(); code = arm64CRecordPackedArgumentCode(t, 0, 1, s)
+	requireCode(len(s.error) > 0, "indirect record rejects a misaligned source home")
+	s = fieldState(); code = arm64CRecordPackedArgumentCode(t, -1, 0, s)
+	requireCode(len(s.error) > 0, "indirect record rejects an invalid argument home")
+}
+
+fn argumentRecordFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	argumentRecordSelectors(); reference = ""
+	for shape = 1; shape <= 5; shape += 1
+	{
+		s = fieldState(); s.nextLabel = 9000000 + shape * 100; t = castType(TK.Struct, 64); t.localShape = shape
+		allocation, allocationErr = arm64StackAdjustInstructions(128, true); requireCode(allocationErr == nil, "record argument fixture allocates frame")
+		prefix = arm64CodeInstructions(allocation)
+		arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(30, 64), arm64.SP(64), 120, s))
+		arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), 112, s))
+		arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 96, s))
+		poison, poisonErr = arm64ConstantInstructions(0x6ab347e192f508cd, 9); requireCode(poisonErr == nil, "record argument fixture sentinel encodes")
+		arm64CodeAppend(prefix, arm64CodeInstructions(poison))
+		for word = 0; word < 5; word += 1 { arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.SP(64), 32 + word * 8, s)) }
+		body:Arm64Code = nil
+		if shape <= 3 { body = arm64CRecordArgumentCode(t, 32, s) }
+		else { body = arm64CRecordPackedArgumentCode(t, 32, 96, s) }
+		requireCode(len(s.error) == 0 and body.complete, "record argument wrapper retains structured instructions")
+		suffix = arm64RawValueCode(8, false, arm64.GPR(16, 64), arm64.SP(64), 112, s)
+		address = arm64.SP(64); base = int64(32)
+		if shape > 3 { arm64CodeAppend(suffix, arm64RawValueCode(8, false, arm64.GPR(17, 64), arm64.SP(64), 32, s)); address = arm64.GPR(17, 64); base = 0 }
+		for word = 0; word < argumentRecordWords(t, s); word += 1
+		{
+			arm64CodeAppend(suffix, arm64RawValueCode(8, false, arm64.GPR(9, 64), address, base + word * 8, s))
+			arm64CodeAppend(suffix, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.GPR(16, 64), word * 8, s))
+		}
+		arm64CodeAppend(suffix, arm64RawValueCode(8, false, arm64.GPR(30, 64), arm64.SP(64), 120, s))
+		instructions, adjustErr = arm64StackAdjustInstructions(128, false); requireCode(adjustErr == nil, "record argument fixture restores frame")
+		arm64CodeAppend(suffix, arm64CodeInstructions(instructions))
+		finish = new arm64.Instruction; finish.opcode = arm64.RET; finish.rn = arm64.GPR(30, 64); arm64CodeAppend(suffix, arm64CodeInstructions([finish]))
+		// The retained legacy wrapper is the independent instruction sequence;
+		// shared field transfers were qualified separately against C semantics.
+		control = fieldState(); control.nextLabel = 9000000 + shape * 100; done = arm64Label(control); text = ""
+		if shape <= 3
+		{
+			for word = 0; word < argumentRecordWords(t, control); word += 1 { text += "  str xzr, [sp, #" + (32 + word * 8).str() + "]\n" }
+			text += "  cbz x0, " + done + "\n" + arm64CodeText(argumentRecordPack(t, arm64.GPR(0, 64), new([]int64), 0, arm64.SP(64), 32, control))
+		}
+		else
+		{
+			bytes = (argumentRecordLayout(t, control).size + 7) / 8 * 8
+			text += "  movz x0, #" + bytes.str() + "\n" + "  bl _record_arg_alloc\n  str x0, [sp, #32]\n  mov x11, x0\n"
+			for offset = 0; offset < bytes; offset += 8 { text += "  str xzr, [x11, #" + offset.str() + "]\n" }
+			text += "  ldr x12, [sp, #96]\n  cbz x12, " + done + "\n" + arm64CodeText(argumentRecordPack(t, arm64.GPR(12, 64), new([]int64), 0, arm64.GPR(11, 64), 0, control))
+		}
+		reference += normaliseFunction(program, items, "_record_arg_" + shape.str(), arm64CodeJoin([prefix, body, suffix]), arm64CodeText(prefix) + text + done + ":\n" + arm64CodeText(suffix))
+	}
+	ret reference
+}

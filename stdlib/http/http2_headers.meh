@@ -1,0 +1,162 @@
+@mod http
+@inc strings
+
+fn http2Reject(conn:Connection, e:error)
+{
+	eprintln(e.str())
+	conn.close()
+}
+
+fn http2Token(value:string) bool
+{
+	if len(value) == 0 { ret false }
+	data = strbytes(value)
+	for i = 0; i < len(data); i += 1
+	{
+		b = data[i]
+		if (b >= 97 and b <= 122) or (b >= 48 and b <= 57) { continue }
+		if b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126 { continue }
+		ret false
+	}
+	ret true
+}
+
+fn http2ContentLength(headers:[]HttpHeader) int64, error
+{
+	length:int64 = -1
+	for h = headers
+	{
+		if h.name != "content-length" { continue }
+		if len(h.value) == 0 { ret 0, error("http2: empty content-length") }
+		n:int64 = 0
+		data = strbytes(h.value)
+		for i = 0; i < len(data); i += 1
+		{
+			b = data[i]
+			if b < 48 or b > 57 { ret 0, error("http2: invalid content-length") }
+			digit = int(b) - 48
+			if n > (9223372036854775807 - digit) / 10 { ret 0, error("http2: content-length overflow") }
+			n = n * 10 + digit
+		}
+		if length >= 0 and length != n { ret 0, error("http2: conflicting content-length") }
+		length = n
+	}
+	ret length, nil
+}
+
+// mode: 0 is a generic block, 1 a request, 2 a response, 3 trailers.
+fn http2ValidateHeaders(headers:[]HttpHeader, mode:int64) error
+{
+	regular = false
+	pseudo = new(map[string]string)
+	size:int64 = 0
+	host = ""
+	for h = headers
+	{
+		if h == nil or len(h.name) == 0 { ret error("http2: empty field name") }
+		size += len(h.name) + len(h.value) + 32
+		if size > HTTP2MaxHeaderBlock { ret error("http2: decoded headers too large") }
+		if h.name[0] == 58
+		{
+			if regular or mode == 3 { ret error("http2: misplaced pseudo-header") }
+			_, exists = pseudo[h.name]
+			if exists { ret error("http2: duplicate pseudo-header") }
+			if h.name != ":method" and h.name != ":scheme" and h.name != ":authority" and h.name != ":path" and h.name != ":status" { ret error("http2: unsupported pseudo-header") }
+			if (mode == 1 and h.name == ":status") or (mode == 2 and h.name != ":status") { ret error("http2: unexpected pseudo-header") }
+			pseudo[h.name] = h.value
+		}
+		else
+		{
+			regular = true
+			if !http2Token(h.name) { ret error("http2: invalid field name") }
+		}
+		if h.name == "connection" or h.name == "proxy-connection" or h.name == "keep-alive" or h.name == "transfer-encoding" or h.name == "upgrade" { ret error("http2: prohibited connection field") }
+		if h.name == "te" and h.value != "trailers" { ret error("http2: invalid te field") }
+		if mode == 3 and h.name == "content-length" { ret error("http2: content-length in trailers") }
+		data = strbytes(h.value)
+		if len(data) > 0 and (data[0] == 32 or data[0] == 9 or data[len(data) - 1] == 32 or data[len(data) - 1] == 9) { ret error("http2: whitespace around field value") }
+		for i = 0; i < len(data); i += 1 { b = data[i]; if b == 0 or b == 10 or b == 13 or b == 127 or (b < 32 and b != 9) { ret error("http2: invalid field value") } }
+		if h.name == "host"
+		{
+			if host != "" and host != h.value { ret error("http2: conflicting host") }
+			host = h.value
+		}
+	}
+	_, lengthError = http2ContentLength(headers)
+	if lengthError != nil { ret lengthError }
+	if mode == 1
+	{
+		method, hasMethod = pseudo[":method"]
+		path, hasPath = pseudo[":path"]
+		scheme, hasScheme = pseudo[":scheme"]
+		authority, hasAuthority = pseudo[":authority"]
+		if !hasMethod or !http2Token(strings.ToLower(method)) { ret error("http2: missing or invalid method") }
+		if method == "CONNECT"
+		{
+			if !hasAuthority or authority == "" or hasPath or hasScheme { ret error("http2: invalid CONNECT pseudo-headers") }
+		}
+		else
+		{
+			if !hasPath or path == "" or !hasScheme or (scheme != "http" and scheme != "https") { ret error("http2: missing or invalid request pseudo-headers") }
+			if path[0] != 47 and !(method == "OPTIONS" and path == "*") { ret error("http2: invalid request path") }
+		}
+		if hasAuthority and host != "" and host != authority { ret error("http2: authority and host disagree") }
+	}
+	if mode == 2
+	{
+		status, present = pseudo[":status"]
+		if !present or len(status) != 3 { ret error("http2: missing or invalid status") }
+		for i = 0; i < len(status); i += 1 { b = status[i]; if b < 48 or b > 57 { ret error("http2: invalid status") } }
+		if status[0] < 49 or status[0] > 53 or status == "101" { ret error("http2: invalid status") }
+	}
+	ret nil
+}
+
+fn http2CheckBody(headers:[]HttpHeader, length:int64, noContent:bool) error
+{
+	expected, e = http2ContentLength(headers)
+	if e != nil { ret e }
+	if noContent
+	{
+		if length != 0 { ret error("http2: content on a bodyless message") }
+		ret nil
+	}
+	if expected >= 0 and expected != length { ret error("http2: content-length does not match DATA") }
+	ret nil
+}
+
+fn http2FrameContent(frame:Http2Frame) []byte, error
+{
+	start:int64 = 0
+	finish = len(frame.payload)
+	if (frame.flags & 8) != 0
+	{
+		if finish == 0 { ret bytes(0), error("http2: missing padding length") }
+		start = 1
+		padding = int(frame.payload[0])
+		if padding > finish - start { ret bytes(0), error("http2: invalid padding") }
+		finish -= padding
+	}
+	if frame.typ == HTTP2FrameHeaders and (frame.flags & 32) != 0 { start += 5 }
+	if start > finish { ret bytes(0), error("http2: truncated priority") }
+	ret frame.payload[start:finish], nil
+}
+
+fn http2ReadHeaders(conn:Connection, frame:Http2Frame) []HttpHeader, error
+{
+	empty = new([]HttpHeader)
+	data, e = http2FrameContent(frame)
+	if e != nil { ret empty, e }
+	flags = frame.flags
+	for (flags & HTTP2FlagEndHeaders) == 0
+	{
+		next, ne = HTTP2ReadFrame(conn)
+		if ne != nil { ret empty, ne }
+		if next.typ != HTTP2FrameContinuation or next.streamID != frame.streamID { ret empty, error("http2: expected CONTINUATION") }
+		if len(next.payload) > HTTP2MaxHeaderBlock - len(data) { ret empty, error("http2: header block too large") }
+		data = http2Join(data, next.payload)
+		flags = next.flags
+	}
+	headers, he = HTTP2DecodeHeaders(data)
+	ret headers, he
+}

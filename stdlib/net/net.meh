@@ -1,0 +1,372 @@
+@mod net
+@inc os
+@inc resolver
+@inc socket
+@inc runtime
+
+// net: stream and datagram sockets. dial() resolves a host and connects, returning a Conn
+// that implements the canonical io.Reader and io.Writer interfaces just like
+// os.File, so it works with io.ReadAll, io.Copy and io.BufferedReader. Reads and writes go
+// through the same file Read/Write intrinsics as regular descriptors.
+
+// Conn is an established TCP connection.
+class Conn
+{
+	fd:int64
+	host:string
+	open:bool
+	deadlineMillis:int64
+	timeoutSeconds:int64
+	fn init(fd:int64, host:string)
+	{
+		self.fd = fd
+		self.host = host
+		self.open = true
+		self.deadlineMillis = 0
+		self.timeoutSeconds = 0
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("net: connection is closed")
+		}
+		deadlineError = self.applyDeadline()
+		if deadlineError != nil { ret 0, deadlineError }
+		match os.Read(self.fd, buf)
+		{
+			OK(cnt): ret cnt, nil
+			Err(e): ret 0, e
+		}
+	}
+	fn write(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("net: connection is closed")
+		}
+		deadlineError = self.applyDeadline()
+		if deadlineError != nil { ret 0, deadlineError }
+		match os.Write(self.fd, buf)
+		{
+			OK(cnt): ret cnt, nil
+			Err(e): ret 0, e
+		}
+	}
+	fn writeStr(s:string) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("net: connection is closed")
+		}
+		deadlineError = self.applyDeadline()
+		if deadlineError != nil { ret 0, deadlineError }
+		match os.WriteStr(self.fd, s)
+		{
+			OK(cnt): ret cnt, nil
+			Err(e): ret 0, e
+		}
+	}
+	// Shutdown closes one or both directions of the stream. how is 0 for
+	// reads, 1 for writes and 2 for both directions.
+	fn Shutdown(how:int64) error
+	{
+		if !self.open
+		{
+			ret error("net: connection is closed")
+		}
+		ret syscallNetShutdown(self.fd, how)
+	}
+	// HalfCloseWrite sends the end-of-stream signal while keeping reads open.
+	fn HalfCloseWrite() error
+	{
+		ret self.Shutdown(1)
+	}
+	// SetTimeout applies a read and write timeout to this connection. A zero
+	// value restores the platform default blocking behaviour.
+	fn SetTimeout(seconds:int64) error
+	{
+		if !self.open
+		{
+			ret error("net: connection is closed")
+		}
+		result = syscallNetTimeout(self.fd, seconds)
+		if result >= 0 { self.timeoutSeconds = seconds }
+		ret syscallError(result)
+	}
+	// SetDeadline bounds all reads and writes by an absolute clock() value
+	// in milliseconds. Zero clears the deadline and restores SetTimeout.
+	fn SetDeadline(milliseconds:int64) error
+	{
+		if !self.open { ret error("net: connection is closed") }
+		if milliseconds < 0 { ret error("net: negative deadline") }
+		self.deadlineMillis = milliseconds
+		if milliseconds == 0 { ret syscallError(syscallNetTimeout(self.fd, self.timeoutSeconds)) }
+		ret self.applyDeadline()
+	}
+	fn applyDeadline() error
+	{
+		if self.deadlineMillis == 0 { ret nil }
+		remaining = self.deadlineMillis - clock()
+		if remaining <= 0 { ret error("net: deadline exceeded") }
+		if self.timeoutSeconds > 0 and self.timeoutSeconds <= 9223372036854775 and self.timeoutSeconds * 1000 < remaining { remaining = self.timeoutSeconds * 1000 }
+		ret syscallError(syscallNetTimeoutMillis(self.fd, remaining))
+	}
+	// LocalAddr provides a standard-library operation.
+	fn LocalAddr() string, int64, error
+	{
+		if !self.open
+		{
+			ret "", 0, error("net: connection is closed")
+		}
+		host, port, e = syscallNetLocalAddress(self.fd)
+		ret host, port, e
+	}
+	// PeerAddr provides a standard-library operation.
+	fn PeerAddr() string, int64, error
+	{
+		if !self.open
+		{
+			ret "", 0, error("net: connection is closed")
+		}
+		host, port, e = syscallNetPeerAddress(self.fd)
+		ret host, port, e
+	}
+	fn close() error
+	{
+		if !self.open
+		{
+			ret nil
+		}
+		self.open = false
+		ret os.Close(self.fd)
+	}
+	fn deinit()
+	{
+		if self.open
+		{
+			self.open = false
+			os.Close(self.fd)
+		}
+	}
+}
+
+// Listener is a TCP socket accepting incoming connections.
+class Listener
+{
+	fd:int64
+	host:string
+	port:int64
+	open:bool
+	unix:bool
+	fn init(fd:int64, host:string, port:int64)
+	{
+		self.fd = fd
+		self.host = host
+		self.port = port
+		self.open = true
+		self.unix = false
+	}
+	fn accept() Conn, error
+	{
+		if !self.open
+		{
+			ret nil, error("net: listener is closed")
+		}
+		fd = syscallNetAccept(self.fd)
+		if fd < 0
+		{
+			ret nil, syscallError(fd)
+		}
+		ret new Conn(fd, self.host), nil
+	}
+	// Accept waits for and returns the next established TCP connection.
+	fn Accept() Conn, error
+	{
+		match self.accept()
+		{
+			Err(e): ret nil, e
+			OK(c): ret c, nil
+		}
+	}
+	fn close() error
+	{
+		if !self.open
+		{
+			ret nil
+		}
+		self.open = false
+		e = os.Close(self.fd)
+		if self.unix
+		{
+			removeError = os.Remove(self.host)
+			if e == nil { e = removeError }
+		}
+		ret e
+	}
+	// Close releases the listening socket.
+	fn Close() error
+	{
+		ret self.close()
+	}
+	// SetTimeout bounds an idle Accept call. It is useful for coroutine
+	// servers that need periodic scheduler time while waiting for clients.
+	fn SetTimeout(seconds:int64) error
+	{
+		if !self.open { ret error("net: listener is closed") }
+		ret syscallError(syscallNetTimeout(self.fd, seconds))
+	}
+	// Open provides a standard-library operation.
+	fn Open() bool
+	{
+		ret self.open
+	}
+	fn deinit()
+	{
+		if self.open
+		{
+			self.open = false
+			os.Close(self.fd)
+			if self.unix { os.Remove(self.host) }
+		}
+	}
+}
+
+fn netCandidates(host:string) []string, error
+{
+	if host == ""
+	{
+		ret [""], nil
+	}
+	values, e = resolver.Resolve(host)
+	ret values, e
+}
+
+// DialFd resolves host and connects a TCP socket, returning the descriptor.
+// DNS, address construction and socket decisions all remain in Meh packages.
+fn DialFd(host:string, port:int64, timeout:int64) int64, error
+{
+	candidates, resolveError = netCandidates(host)
+	if resolveError != nil
+	{
+		ret -1, resolveError
+	}
+	lastError:int64 = -22
+	for candidate = candidates
+	{
+		result = syscallNetConnect(candidate, port, timeout)
+		if result >= 0
+		{
+			ret result, nil
+		}
+		lastError = result
+	}
+	ret -1, syscallError(lastError)
+}
+
+// dial connects to host:port over TCP and returns a ready connection. The host
+// may be a DNS name or an IP literal.
+fn Dial(host:string, port:int64) Conn, error
+{
+	c, e = DialTimeout(host, port, 0)
+	ret c, e
+}
+
+// dialTimeout connects with a read/write deadline in seconds; 0 leaves the OS
+// defaults.
+fn DialTimeout(host:string, port:int64, timeout:int64) Conn, error
+{
+	fd, e = DialFd(host, port, timeout)
+	if e != nil
+	{
+		ret nil, e
+	}
+	connection = new Conn(fd, host)
+	connection.timeoutSeconds = timeout
+	ret connection, nil
+}
+
+// Listen binds host:port and accepts up to backlog pending connections.
+// An empty host binds all local interfaces.
+fn Listen(host:string, port:int64, backlog:int64) Listener, error
+{
+	candidates, resolveError = netCandidates(host)
+	if resolveError != nil
+	{
+		ret nil, resolveError
+	}
+	lastError:int64 = -22
+	fd:int64 = -1
+	for candidate = candidates
+	{
+		fd = syscallNetBindListen(candidate, port, backlog)
+		if fd >= 0
+		{
+			break
+		}
+		lastError = fd
+	}
+	if fd < 0
+	{
+		ret nil, syscallError(lastError)
+	}
+	listener = new Listener(fd, host, port)
+	ret listener, nil
+}
+
+// DialUDP connects a datagram socket to one peer. The returned socket exposes
+// Read and Write for the connected form.
+fn DialUDP(host:string, port:int64, timeout:int64) socket.UDPConn, error
+{
+	candidates, e = netCandidates(host)
+	if e != nil
+	{
+		ret nil, e
+	}
+	lastError:error = nil
+	for candidate = candidates
+	{
+		connection, ce = socket.OpenDatagram(candidate, port, timeout)
+		if ce == nil
+		{
+			ret connection, nil
+		}
+		lastError = ce
+	}
+	ret nil, lastError
+}
+
+// ListenUDP binds a datagram socket. Use ReadFrom and WriteTo for unconnected
+// packet exchange.
+fn ListenUDP(host:string, port:int64) socket.UDPConn, error
+{
+	connection, e = socket.BindDatagram(host, port)
+	ret connection, e
+}
+
+// DialUnix connects to a filesystem Unix-domain socket.
+fn DialUnix(path:string, timeout:int64) Conn, error
+{
+	fd = syscallNetConnectUnix(path, timeout)
+	if fd < 0
+	{
+		ret nil, syscallError(fd)
+	}
+	connection = new Conn(fd, path)
+	connection.timeoutSeconds = timeout
+	ret connection, nil
+}
+
+// ListenUnix binds a filesystem Unix-domain socket. Closing the listener
+// removes its filesystem path.
+fn ListenUnix(path:string, backlog:int64) Listener, error
+{
+	fd = syscallNetBindUnix(path, backlog)
+	if fd < 0
+	{
+		ret nil, syscallError(fd)
+	}
+	listener = new Listener(fd, path, 0)
+	listener.unix = true
+	ret listener, nil
+}

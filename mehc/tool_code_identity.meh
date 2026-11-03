@@ -1,0 +1,209 @@
+@mod mehc
+@inc crypto
+
+// Bounds are relative to one thin image or signature blob. All readers borrow
+// the same owned input, including when a fat image contains several slices.
+class ToolCodeReader
+{
+	data:[]byte
+	base:int64
+	size:int64
+	err:error
+	fn init(data:[]byte, base:int64, size:int64)
+	{
+		self.data = data; self.base = base; self.size = size
+		if base < 0 or size < 0 or base > len(data) or size > len(data) - base { self.fail("invalid input extent") }
+	}
+	fn fail(message:string) { if self.err == nil { self.err = error("tool code signature: " + message) } }
+	fn span(at:int64, size:int64) bool
+	{
+		if self.err != nil { ret false }
+		if at < 0 or size < 0 or at > self.size or size > self.size - at { self.fail("truncated input"); ret false }
+		ret true
+	}
+	fn number(at:int64, width:int64, big:bool) uint64
+	{
+		if !self.span(at, width) { ret uint64(0) }
+		value = uint64(0)
+		for i = 0; i < width; i += 1
+		{
+			shift = i * 8; if big { shift = (width - i - 1) * 8 }
+			value |= uint64(self.data[self.base + at + i]) << shift
+		}
+		ret value
+	}
+	fn extent(at:int64, width:int64, big:bool) int64
+	{
+		value = self.number(at, width, big)
+		if value > uint64(9223372036854775807) { self.fail("extent exceeds supported range"); ret 0 }
+		ret int64(value)
+	}
+}
+
+fn toolCodeHex(data:[]byte, size:int64) string
+{
+	digits = strbytes("0123456789abcdef"); text = bytes(size * 2)
+	for i = 0; i < size; i += 1 { text[i * 2] = digits[int(data[i]) >> 4]; text[i * 2 + 1] = digits[int(data[i]) & 15] }
+	ret str(text, 0, len(text))
+}
+
+// Return only verified native ARM64 CodeDirectories. Unsupported encodings are
+// unavailable for cache attestation; they do not reject an executable choice.
+fn darwinArm64CodeHashes(data:[]byte) []string, error
+{
+	r = new ToolCodeReader(data, 0, len(data)); hashes = new([]string)
+	toolCodeImages(r, hashes)
+	if r.err != nil { ret nil, r.err }
+	if len(hashes) == 0 { ret nil, error("tool code signature: no supported ARM64 code directory") }
+	ret hashes, nil
+}
+
+fn toolCodeImages(r:ToolCodeReader, hashes:[]string)
+{
+	for image = toolCodeSlices(r)
+	{
+		if r.err != nil { ret }
+		toolCodeThin(image, hashes)
+		if image.err != nil { r.err = image.err; ret }
+	}
+}
+
+fn toolCodeSlices(r:ToolCodeReader) []ToolCodeReader
+{
+	images = new([]ToolCodeReader)
+	if !r.span(0, 8) { ret images }
+	magic = r.number(0, 4, true)
+	if magic != 0xcafebabe and magic != 0xbebafeca and magic != 0xcafebabf and magic != 0xbfbafeca
+	{
+		append(images, r); ret images
+	}
+	big = magic == 0xcafebabe or magic == 0xcafebabf
+	wide = magic == 0xcafebabf or magic == 0xbfbafeca
+	count = r.extent(4, 4, big); entry:int64 = 20; width:int64 = 4
+	if wide { entry = 32; width = 8 }
+	if count == 0 or count > 128 or !r.span(8, count * entry) { r.fail("invalid fat image table"); ret images }
+	starts = new([]int64); ends = new([]int64)
+	for i = 0; i < count; i += 1
+	{
+		at = 8 + i * entry; cpu = r.extent(at, 4, big)
+		subtype = r.number(at + 4, 4, big)
+		start = r.extent(at + 8, width, big); size = r.extent(at + 8 + width, width, big)
+		alignment = r.extent(at + 8 + width * 2, 4, big)
+		if !r.span(start, size) { ret images }
+		if start < 8 + count * entry or size < 28 or alignment > 62 { r.fail("invalid fat image slice"); ret images }
+		if start % (1 << alignment) != 0 { r.fail("unaligned fat image slice"); ret images }
+		for j = 0; j < len(starts); j += 1
+		{
+			if start < ends[j] and start + size > starts[j] { r.fail("overlapping fat image slices"); ret images }
+		}
+		append(starts, start); append(ends, start + size)
+		if cpu != 0x100000c { continue }
+		child = new ToolCodeReader(r.data, r.base + start, size)
+		if child.number(4, 4, false) != uint64(cpu) or child.number(8, 4, false) != subtype { r.fail("fat image architecture mismatch"); ret images }
+		append(images, child)
+	}
+	ret images
+}
+
+fn toolCodeThin(r:ToolCodeReader, hashes:[]string)
+{
+	if !r.span(0, 32) { ret }
+	if r.number(0, 4, false) != 0xfeedfacf or r.number(4, 4, false) != 0x100000c or r.number(12, 4, false) != 2
+	{ r.fail("expected a native ARM64 executable"); ret }
+	count = r.extent(16, 4, false); size = r.extent(20, 4, false)
+	if !r.span(32, size) or count > size / 8 { r.fail("invalid load commands"); ret }
+	at:int64 = 32; end = 32 + size; signature:int64 = 0; signatureSize:int64 = 0; hasSignature = false
+	for i = 0; i < count; i += 1
+	{
+		if at > end - 8 { r.fail("truncated load command"); ret }
+		kind = r.extent(at, 4, false); length = r.extent(at + 4, 4, false)
+		if length < 8 or length % 4 != 0 or length > end - at { r.fail("invalid load command size"); ret }
+		if kind == 0x1d
+		{
+			if length != 16 or hasSignature { r.fail("invalid code signature command"); ret }
+			hasSignature = true
+			signature = r.extent(at + 8, 4, false); signatureSize = r.extent(at + 12, 4, false)
+		}
+		at += length
+	}
+	if at != end or signature < end or signatureSize == 0 or !r.span(signature, signatureSize) { r.fail("invalid code signature extent"); ret }
+	blob = new ToolCodeReader(r.data, r.base + signature, signatureSize)
+	toolCodeSuperblob(r, blob, signature, hashes)
+	if blob.err != nil { r.err = blob.err }
+}
+
+fn toolCodeSuperblob(image:ToolCodeReader, blob:ToolCodeReader, signature:int64, hashes:[]string)
+{
+	if !blob.span(0, 12) { ret }
+	if blob.number(0, 4, true) != 0xfade0cc0 { blob.fail("invalid signature container"); ret }
+	size = blob.extent(4, 4, true); count = blob.extent(8, 4, true)
+	if size > blob.size or size < 12 or count == 0 or count > 128 or count > (size - 12) / 8 { blob.fail("invalid signature index"); ret }
+	starts = new([]int64); ends = new([]int64); slots = new(map[int64]bool)
+	for i = 0; i < count; i += 1
+	{
+		slot = blob.extent(12 + i * 8, 4, true); offset = blob.extent(16 + i * 8, 4, true)
+		if slots[slot] or offset < 12 + count * 8 or offset > size - 8 { blob.fail("invalid signature slot"); ret }
+		slots[slot] = true
+		length = blob.extent(offset + 4, 4, true)
+		if length < 8 or length > size - offset { blob.fail("invalid signature blob extent"); ret }
+		for j = 0; j < len(starts); j += 1
+		{
+			if offset < ends[j] and offset + length > starts[j] { blob.fail("overlapping signature blobs"); ret }
+		}
+		append(starts, offset); append(ends, offset + length)
+		if slot != 0 and (slot < 0x1000 or slot >= 0x1005) { continue }
+		cd = new ToolCodeReader(blob.data, blob.base + offset, length)
+		toolCodeDirectory(image, cd, signature, hashes)
+		if cd.err != nil { blob.err = cd.err; ret }
+	}
+}
+
+fn toolCodeDirectory(image:ToolCodeReader, cd:ToolCodeReader, signature:int64, hashes:[]string)
+{
+	if !cd.span(0, 44) { ret }
+	if cd.number(0, 4, true) != 0xfade0c02 or cd.extent(4, 4, true) != cd.size { cd.fail("invalid code directory"); ret }
+	version = cd.extent(8, 4, true); header:int64 = 44
+	if version < 0x20000 or version > 0x20600 { cd.fail("unsupported code directory version"); ret }
+	if version >= 0x20100 { header = 48 }
+	if version >= 0x20200 { header = 52 }
+	if version >= 0x20300 { header = 64 }
+	if version >= 0x20400 { header = 88 }
+	if version >= 0x20500 { header = 96 }
+	if version >= 0x20600 { header = 108 }
+	if !cd.span(0, header) { ret }
+	if version >= 0x20100 and cd.extent(44, 4, true) != 0 { cd.fail("scattered code pages are unsupported"); ret }
+	if version >= 0x20500 and cd.extent(92, 4, true) != 0 { cd.fail("pre-encrypted code pages are unsupported"); ret }
+	limit = cd.extent(32, 4, true)
+	if version >= 0x20300
+	{
+		wide = cd.extent(56, 8, true)
+		if wide != 0 and wide != limit { cd.fail("inconsistent code limits"); ret }
+	}
+	if limit != signature { cd.fail("code directory does not cover the executable prefix"); ret }
+	hashOffset = cd.extent(16, 4, true); identifier = cd.extent(20, 4, true)
+	special = cd.extent(24, 4, true); pages = cd.extent(28, 4, true)
+	hashSize = cd.extent(36, 1, true); hashType = cd.extent(37, 1, true); shift = cd.extent(39, 1, true)
+	if !((hashType == 2 and hashSize == 32) or (hashType == 3 and hashSize == 20) or (hashType == 4 and hashSize == 48)) { cd.fail("unsupported code hash algorithm"); ret }
+	if shift > 20 { cd.fail("unsupported code page size"); ret }
+	pageSize = limit; if shift > 0 { pageSize = 1 << shift }
+	if pageSize == 0 or pageSize > 1048576 or pages != (limit + pageSize - 1) / pageSize { cd.fail("invalid code page count"); ret }
+	if hashOffset < header or special > (hashOffset - header) / hashSize or hashOffset > cd.size or pages > (cd.size - hashOffset) / hashSize { cd.fail("invalid code hash table"); ret }
+	namesEnd = hashOffset - special * hashSize
+	if identifier < header or identifier >= namesEnd { cd.fail("invalid code identifier"); ret }
+	terminated = false
+	for i = identifier; i < namesEnd; i += 1 { if cd.data[cd.base + i] == 0 { terminated = true; break } }
+	if !terminated { cd.fail("unterminated code identifier"); ret }
+	for page = 0; page < pages; page += 1
+	{
+		start = page * pageSize; end = start + pageSize; if end > limit { end = limit }
+		data = image.data[image.base + start:image.base + end]
+		digest = contentSHA256(data); if hashType == 4 { digest = crypto.SHA384(data) }
+		for i = 0; i < hashSize; i += 1
+		{
+			if digest[i] != cd.data[cd.base + hashOffset + page * hashSize + i] { cd.fail("code page hash mismatch"); ret }
+		}
+	}
+	directory = cd.data[cd.base:cd.base + cd.size]
+	digest = contentSHA256(directory); if hashType == 4 { digest = crypto.SHA384(directory) }
+	append(hashes, toolCodeHex(digest, 20))
+}

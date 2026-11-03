@@ -1,0 +1,169 @@
+@mod runtime
+
+// Runtime safety traps, ported from meh_runtime.cpp. The compiler inlines the
+// fast path and lands here on failure; each trap prints the exact diagnostic
+// to stderr, dumps a backtrace and aborts. The messages are built with string
+// concatenation and written through the syscall layer rather than the format
+// engine, so a program that never traps keeps the renderer out of its IR.
+// Backtraces are walked in Meh. Native targets provide only the current frame
+// pointer; coroutine bounds and formatting remain in the runtime policy. WASM
+// supplies a zero frame pointer and therefore emits only the heading.
+
+// trapWrite writes msg to stderr without the format engine.
+fn trapWrite(msg:string)
+{
+	addr = rawAddr(msg)
+	_ = syscall(SyscallWrite, 2, rawLoadPtr(addr, 8), uint(rawLoad64(addr, 24)), 0, 0, 0)
+}
+
+// meh_trap_write is the compiler ABI used by legacy raw-stderr lowering. It writes directly to
+// the standard-error descriptor through the target syscall assembly.
+fn meh_trap_write(data:uint64, len:int64)
+{
+	if data == uint(0) or len <= 0 { ret }
+	_ = syscall(SyscallWrite, 2, data, uint(len), 0, 0, 0)
+}
+
+fn backtrace()
+{
+	trapWrite("runtime: backtrace:\n")
+	coro = runtimeCurrentCoro()
+	fp = runtimeCurrentFrame()
+	if fp == uint(0) { ret }
+
+	// The helper's frame is the first frame returned. Move to its caller
+	// before reading the saved frame chain.
+	fp = rawLoadPtr(fp, 0)
+	lower:uint64 = 0
+	top:uint64 = 0
+	if coro != uint(0)
+	{
+		exec = rawLoadPtr(coro, 0)
+		if exec == uint(0) { ret }
+		lower = rawLoadPtr(exec, CoroExecStackOffset)
+		if lower == uint(0) { ret }
+		if rawLoad32(exec, CoroExecArenaOffset) != 0
+		{
+			top = lower + uint(rawLoad64(exec, CoroExecUsableOffset))
+		}
+		else
+		{
+			top = lower + uint(rawLoad64(exec, CoroExecReservationOffset))
+			lower = rawLoadPtr(exec, CoroExecCommittedOffset)
+		}
+		if fp < lower or fp > top or fp + 16 > top { ret }
+	}
+
+	// A normal OS-thread frame has no runtime-owned bound. The first frame is
+	// still useful and is read only after the frame-pointer helper returned a
+	// non-zero address; coroutine frames use the explicit bound above.
+	limit = 1
+	if coro != uint(0) { limit = 48 }
+	for index = 0; index < limit and fp != uint(0); index += 1
+	{
+		if (fp & 7) != 0 or fp > 0xFFFFFFFFFFFFFFEF { ret }
+		if coro != uint(0) and (fp < lower or fp + 16 > top) { ret }
+		next = rawLoadPtr(fp, 0)
+		address = rawLoadPtr(fp, 8)
+		if address != uint(0)
+		{
+			trapWrite("  #" + index.str() + " at " + address.str() + "\n")
+		}
+		if next <= fp { ret }
+		if coro != uint(0) and next > top { ret }
+		fp = next
+	}
+}
+
+// meh_oom is shared by the native stack/storage boundary and Meh allocators.
+fn meh_oom()
+{
+	trapWrite("runtime: out of memory\n")
+	backtrace()
+	runtimeAbort()
+}
+
+// trapAt prints the labelled diagnostic with the source location and aborts.
+fn trapAt(file:uint64, line:int64, what:string)
+{
+	trapWrite("runtime: " + what + " at " + strFromCstring(file) + ":" + line.str() + "\n")
+	backtrace()
+	runtimeAbort()
+}
+
+// nilDeref aborts when a class or struct pointer is nil at the source location.
+fn nilDeref(file:uint64, line:int64)
+{
+	trapAt(file, line, "nil dereference")
+}
+
+// divZero aborts when an integer divisor is zero.
+fn divZero(file:uint64, line:int64)
+{
+	trapAt(file, line, "integer division by zero")
+}
+
+// arithOverflow aborts when a signed add/sub/mul overflows under --ubsan.
+fn arithOverflow(file:uint64, line:int64)
+{
+	trapAt(file, line, "signed integer arithmetic overflow")
+}
+
+// strBounds aborts for a nil string or an out-of-range string index.
+fn strBounds(str:uint64, index:int64)
+{
+	if str == 0
+	{
+		trapWrite("runtime: nil dereference (string index)\n")
+	}
+	else
+	{
+		trapWrite("runtime: string index " + index.str() + " out of range (length " + rawLoad64(str, 24).str() + ")\n")
+	}
+	backtrace()
+	runtimeAbort()
+}
+
+// listBounds aborts for a nil list or an out-of-range list index.
+fn listBounds(list:uint64, index:int64)
+{
+	if list == 0
+	{
+		trapWrite("runtime: nil dereference (list index)\n")
+	}
+	else
+	{
+		trapWrite("runtime: list index " + index.str() + " out of range (length " + rawLoad64(list, 8).str() + ")\n")
+	}
+	backtrace()
+	runtimeAbort()
+}
+
+// mapNilDeref aborts when a map operation targets a nil map.
+fn mapNilDeref(kind:string)
+{
+	trapWrite("runtime: nil dereference (" + kind + ")\n")
+	backtrace()
+	runtimeAbort()
+}
+
+// runtimeAbort raises SIGABRT through the target syscall ABI. Keeping this
+// path in Meh removes the ordinary trap exit from the C runtime while
+// preserving the signal-based failure status expected by callers.
+fn runtimeAbort()
+{
+	pid = syscall(SyscallGetpid, 0, 0, 0, 0, 0, 0)
+	if pid > 0
+	{
+		_ = syscall(SyscallKill, uint(pid), 6, 0, 0, 0, 0)
+	}
+	_ = syscall(SyscallExit, 134, 0, 0, 0, 0, 0)
+}
+
+// runtimeExit terminates normally through the target syscall ABI. Keeping
+// ordinary exits beside runtimeAbort removes the last libc exit dependency
+// from compiler-generated stage2 programs.
+fn runtimeExit(code:int64)
+{
+	_ = syscall(SyscallExit, uint(code), 0, 0, 0, 0, 0)
+}

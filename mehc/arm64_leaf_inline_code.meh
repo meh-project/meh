@@ -1,0 +1,158 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+class Arm64InlineLeafPlan
+{
+	code:Arm64Code
+	frameSize:int64
+	offsets:[]int64
+	banks:[]int64
+}
+
+// A copied body may touch neither stack, frame/link/platform registers nor
+// SIMD state. All calls and unknown effects remain out of line.
+fn arm64InlineLeafBody(code:Arm64Code, frameSize:int64) Arm64Code
+{
+	decoded, err = arm64DecodeLocalCode(code, frameSize); if err != nil { ret nil }
+	labels = new(map[string]bool); count = int64(0); returns = int64(0)
+	for effect = decoded
+	{
+		item = effect.item; if item == nil { continue }
+		if item.kind == arm64obj.ItemLabel
+		{
+			if item.name == "" or labels[item.name] { ret nil }
+			labels[item.name] = true
+		}
+		else { count += 1 }
+	}
+	if count == 0 or count > 96 { ret nil }
+	for effect = decoded
+	{
+		item = effect.item; if item == nil or item.kind == arm64obj.ItemLabel { continue }
+		if arm64CallFreeBarrier(effect) { ret nil }
+		i = item.instruction
+		if i.opcode == arm64.RET
+		{
+			if i.rn == nil or i.rn.kind != arm64.RegisterGPR or i.rn.number != 30 or i.rn.width != 64 { ret nil }
+			returns += 1; continue
+		}
+		if (effect.control == 1 or effect.control == 2) and !labels[effect.target] { ret nil }
+		if item.expression != nil and labels[item.expression.symbol] and effect.control == 0 { ret nil }
+		registers = [i.rd, i.rn, i.rm, i.ra, i.rt2, i.rs]
+		if i.memory != nil { append(registers, i.memory.base); append(registers, i.memory.index) }
+		for r = registers
+		{
+			if r != nil and (r.kind == arm64.RegisterSP or r.kind == arm64.RegisterSIMD or
+				(r.kind == arm64.RegisterGPR and r.number >= 18)) { ret nil }
+		}
+	}
+	if returns == 0 { ret nil }
+	ret code
+}
+
+fn arm64CloneInlineLeaf(code:Arm64Code, prefix:string) Arm64Code, error
+{
+	items, err = arm64CodeItemsResult(code); if err != nil { ret nil, err }
+	labels = new(map[string]string); index = int64(0)
+	for item = items
+	{
+		if item.kind != arm64obj.ItemLabel { continue }
+		labels[item.name] = prefix + ".label." + index.str(); index += 1
+	}
+	output = new([]arm64obj.Item); finish = prefix + ".return"
+	for position, item = items
+	{
+		copy = new arm64obj.Item
+		copy.kind = item.kind; copy.instruction = item.instruction; copy.name = item.name
+		copy.data = item.data; copy.alignment = item.alignment; copy.size = item.size; copy.width = item.width
+		if item.kind == arm64obj.ItemLabel { copy.name = labels[item.name] }
+		if item.expression != nil
+		{
+			e = item.expression
+			copy.expression = new arm64obj.Expression(e.symbol, e.addend)
+			copy.expression.subtract = e.subtract; copy.expression.flavour = e.flavour
+			if labels[e.symbol] != "" { copy.expression.symbol = labels[e.symbol] }
+			if labels[e.subtract] != "" { copy.expression.subtract = labels[e.subtract] }
+		}
+		if item.instruction != nil and item.instruction.opcode == arm64.RET
+		{
+			if position == len(items) - 1 { continue }
+			branch = new arm64.Instruction; branch.opcode = arm64.B
+			copy.instruction = branch; copy.expression = new arm64obj.Expression(finish, 0)
+		}
+		append(output, copy)
+	}
+	append(output, arm64obj.Label(finish))
+	ret arm64CodeItems(output), nil
+}
+
+// Expansion follows frozen ABI arguments, after the caller's allocation.
+// Caller registers already clobbered by the original BL need no new homes.
+fn arm64ExpandInlineLeaves(code:Arm64Code, leaves:map[string]Arm64Code, starts:map[string]bool, sequence:int64) Arm64Code, int64, error
+{
+	output = new Arm64Code; budget = int64(192)
+	for part = code.parts
+	{
+		if len(part.raw) > 0 or part.deferredFrame
+		{
+			append(output.parts, arm64CodePartSnapshot(part)); output.complete = false; continue
+		}
+		for item = part.items
+		{
+			if item.kind == arm64obj.ItemLabel and starts[item.name] { budget = 192 }
+			body:Arm64Code = nil
+			if item.instruction != nil and item.instruction.opcode == arm64.BL and item.expression != nil and
+				item.expression.flavour == arm64obj.Direct and item.expression.addend == 0 and item.expression.subtract == ""
+			{
+				body = leaves[item.expression.symbol]
+			}
+			if body == nil { arm64CodeAppend(output, arm64CodeItems([item])); continue }
+			items, itemError = arm64CodeItemsResult(body); if itemError != nil { ret nil, sequence, itemError }
+			if len(items) > budget { arm64CodeAppend(output, arm64CodeItems([item])); continue }
+			cloned, cloneError = arm64CloneInlineLeaf(body, "Lmeh_inline." + sequence.str())
+			if cloneError != nil { ret nil, sequence, cloneError }
+			sequence += 1; budget -= len(items); arm64CodeAppend(output, cloned)
+		}
+	}
+	ret output, sequence, nil
+}
+
+fn arm64BuildInlineLeaves(plans:map[string]Arm64InlineLeafPlan, sequence:int64) map[string]Arm64Code, int64, error
+{
+	leaves = new(map[string]Arm64Code)
+	for round = 0; round < 3; round += 1
+	{
+		added = int64(0)
+		for name, plan = plans
+		{
+			if leaves[name] != nil { continue }
+			ready = true
+			for part = plan.code.parts
+			{
+				for item = part.items
+				{
+					if item.instruction == nil or item.instruction.opcode != arm64.BL { continue }
+					e = item.expression
+					if e == nil or e.flavour != arm64obj.Direct or e.addend != 0 or e.subtract != "" or leaves[e.symbol] == nil { ready = false; break }
+				}
+				if !ready { break }
+			}
+			if !ready { continue }
+			expanded, next, expansionError = arm64ExpandInlineLeaves(plan.code, leaves, new(map[string]bool), sequence)
+			if expansionError != nil { ret leaves, sequence, expansionError }; sequence = next
+			allocation, allocationError = arm64AllocateLocalCodeCallerPolicy(expanded, plan.frameSize, 0, plan.offsets, plan.banks, false, true, true, true)
+			if allocationError != nil { continue }
+			resolved, resolveError = arm64ResolveFunctionExits(allocation.code, new Arm64Code)
+			if resolveError != nil { continue }
+			copies, copyError = arm64OptimiseRegisterCopies(resolved, allocation.frameSize)
+			if copyError != nil { continue }
+			dead, deadError = arm64DeadRegisterCopiesCFG(copies, allocation.frameSize)
+			if deadError != nil { continue }
+			body = arm64InlineLeafBody(dead, allocation.frameSize)
+			if body != nil { leaves[name] = body; added += 1 }
+		}
+		if added == 0 { break }
+	}
+	ret leaves, sequence, nil
+}

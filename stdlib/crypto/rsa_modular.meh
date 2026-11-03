@@ -1,0 +1,202 @@
+@mod crypto
+
+// RSA private arithmetic uses radix 2^32 limbs with fixed public widths and
+// masked selection, matching the constant-time model of private_arithmetic.meh.
+// The wider limb is RSA-only: the elliptic-curve code keeps its 16-bit limbs.
+// Two 32-bit limbs, the running carry and the accumulator stay below 2^64, so
+// the schoolbook and Montgomery loops need no 128-bit intermediate.
+const rsaModMask:uint64 = 4294967295
+
+fn rsaModWords(width:int64) []uint64
+{
+	out = new([]uint64)
+	for i = 0; i < width; i += 1 { append(out, uint(0)) }
+	ret out
+}
+
+fn rsaModNonzero(value:uint64) uint64
+{
+	ret (value | (uint(0) - value)) >> uint(63)
+}
+
+fn rsaModIsZero(value:[]uint64) uint64
+{
+	bits:uint64 = 0
+	for i = 0; i < len(value); i += 1 { bits = bits | value[i] }
+	ret rsaModNonzero(bits) ^ uint(1)
+}
+
+// Select b for bit 1, a for bit 0. No secret controls an address or branch.
+fn rsaModSelect(a:[]uint64, b:[]uint64, bit:uint64) []uint64
+{
+	mask = uint(0) - bit
+	out = rsaModWords(len(a))
+	for i = 0; i < len(a); i += 1 { out[i] = a[i] ^ ((a[i] ^ b[i]) & mask) }
+	ret out
+}
+
+fn rsaModSubtract(a:[]uint64, b:[]uint64) []uint64, uint64
+{
+	out = rsaModWords(len(a))
+	borrow:uint64 = 0
+	for i = 0; i < len(a); i += 1
+	{
+		difference = a[i] - b[i] - borrow
+		out[i] = difference & rsaModMask
+		borrow = difference >> uint(63)
+	}
+	ret out, borrow
+}
+
+fn rsaModFromBytes(data:[]byte, width:int64, little:bool) []uint64
+{
+	out = rsaModWords(width)
+	for i = 0; i < len(data); i += 1
+	{
+		position = i
+		if !little { position = len(data) - i - 1 }
+		if position < width * 4 { out[position / 4] = out[position / 4] | (uint(data[i]) << uint((position % 4) * 8)) }
+	}
+	ret out
+}
+
+fn rsaModToBytes(value:[]uint64, size:int64, little:bool) []byte
+{
+	out = bytes(size)
+	for i = 0; i < size; i += 1
+	{
+		position = i
+		if !little { position = size - i - 1 }
+		out[position] = lowByte(value[i / 4] >> uint((i % 4) * 8))
+	}
+	ret out
+}
+
+fn rsaModProduct(a:[]uint64, b:[]uint64) []uint64
+{
+	out = rsaModWords(len(a) + len(b))
+	for i = 0; i < len(a); i += 1
+	{
+		carry:uint64 = 0
+		for j = 0; j < len(b); j += 1
+		{
+			v = out[i + j] + a[i] * b[j] + carry
+			out[i + j] = v & rsaModMask
+			carry = v >> uint(32)
+		}
+		out[i + len(b)] = carry
+	}
+	ret out
+}
+
+class RsaModulus
+{
+	modulus:[]uint64
+	width:int64
+	inverseLow:uint64
+	rSquared:[]uint64
+	one:[]uint64
+	fn init(modulus:[]uint64)
+	{
+		self.modulus = modulus
+		self.width = len(modulus)
+		inverse:uint64 = 1
+		for i = 0; i < 5; i += 1 { inverse = (inverse * (uint(2) - modulus[0] * inverse)) & rsaModMask }
+		self.inverseLow = (uint(0) - inverse) & rsaModMask
+		power = rsaModWords(self.width); power[0] = 1
+		for i = 0; i < self.width * 64; i += 1 { power = self.add(power, power) }
+		self.rSquared = power
+		unit = rsaModWords(self.width); unit[0] = 1
+		self.one = self.encode(unit)
+	}
+	fn add(a:[]uint64, b:[]uint64) []uint64
+	{
+		out = rsaModWords(self.width)
+		carry:uint64 = 0
+		for i = 0; i < self.width; i += 1
+		{
+			v = a[i] + b[i] + carry
+			out[i] = v & rsaModMask
+			carry = v >> uint(32)
+		}
+		reduced, borrow = rsaModSubtract(out, self.modulus)
+		ret rsaModSelect(reduced, out, borrow & (carry ^ uint(1)))
+	}
+	fn sub(a:[]uint64, b:[]uint64) []uint64
+	{
+		out, borrow = rsaModSubtract(a, b)
+		mask = uint(0) - borrow
+		carry:uint64 = 0
+		for i = 0; i < self.width; i += 1
+		{
+			v = out[i] + (self.modulus[i] & mask) + carry
+			out[i] = v & rsaModMask
+			carry = v >> uint(32)
+		}
+		ret out
+	}
+	fn mul(a:[]uint64, b:[]uint64) []uint64
+	{
+		work = rsaModProduct(a, b)
+		append(work, uint(0))
+		for i = 0; i < self.width; i += 1
+		{
+			factor = (work[i] * self.inverseLow) & rsaModMask
+			carry:uint64 = 0
+			for j = 0; j < self.width; j += 1
+			{
+				v = work[i + j] + factor * self.modulus[j] + carry
+				work[i + j] = v & rsaModMask
+				carry = v >> uint(32)
+			}
+			for j = i + self.width; j <= self.width * 2; j += 1
+			{
+				v = work[j] + carry
+				work[j] = v & rsaModMask
+				carry = v >> uint(32)
+			}
+		}
+		out = rsaModWords(self.width)
+		for i = 0; i < self.width; i += 1 { out[i] = work[i + self.width] }
+		reduced, borrow = rsaModSubtract(out, self.modulus)
+		ret rsaModSelect(reduced, out, borrow & (rsaModNonzero(work[self.width * 2]) ^ uint(1)))
+	}
+	fn encode(value:[]uint64) []uint64 { ret self.mul(value, self.rSquared) }
+	fn decode(value:[]uint64) []uint64
+	{
+		unit = rsaModWords(self.width); unit[0] = 1
+		ret self.mul(value, unit)
+	}
+	fn pow(value:[]uint64, exponent:[]uint64) []uint64
+	{
+		out = self.one
+		for bit = len(exponent) * 32 - 1; bit >= 0; bit -= 1
+		{
+			squared = self.mul(out, out)
+			product = self.mul(squared, value)
+			selected = (exponent[bit / 32] >> uint(bit % 32)) & uint(1)
+			out = rsaModSelect(squared, product, selected)
+		}
+		ret out
+	}
+	// The modulus must be prime. The exponent schedule includes every bit.
+	fn inverse(value:[]uint64) []uint64
+	{
+		two = rsaModWords(self.width); two[0] = 2
+		exponent, _ = rsaModSubtract(self.modulus, two)
+		ret self.pow(value, exponent)
+	}
+	fn reduce(value:[]uint64) []uint64
+	{
+		out = rsaModWords(self.width)
+		unit = rsaModWords(self.width); unit[0] = 1
+		for bit = len(value) * 32 - 1; bit >= 0; bit -= 1
+		{
+			doubled = self.add(out, out)
+			incremented = self.add(doubled, unit)
+			selected = (value[bit / 32] >> uint(bit % 32)) & uint(1)
+			out = rsaModSelect(doubled, incremented, selected)
+		}
+		ret out
+	}
+}

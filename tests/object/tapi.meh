@@ -1,0 +1,216 @@
+@inc tapi
+@inc os
+@inc test
+
+fn findField(fields:[]tapi.Field, name:string) tapi.Field
+{
+	for field = fields { if field.name == name { ret field } }
+	ret nil
+}
+
+fn findExport(provider:tapi.Provider, name:string) tapi.Export
+{
+	for export = provider.exports { if export.name == name { ret export } }
+	ret nil
+}
+
+fn testTapi(t:test.Tester)
+{
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos,\n x86_64-macos ]\ninstall-name: '/usr/lib/lib''example.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _one, '$ld$hide$os11.0$_two', \"_three\" ]\n--- !tapi-tbd\ntbd-version: 4\ninstall-name: /second\n...\n"
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(len(docs) == 2, "multiple documents")
+	field = findField(docs[0].fields, "install-name")
+	t.expect(field != nil and field.values[0] == "/usr/lib/lib'example.dylib", "single-quoted scalar")
+	field = findField(docs[0].fields, "targets")
+	t.expect(field != nil and field.list and len(field.values) == 2 and field.values[0] == "arm64-macos", "multiline target list")
+	t.expect(len(docs[0].sections) == 1 and len(docs[0].sections[0].groups) == 1, "target-scoped group")
+	field = findField(docs[0].sections[0].groups[0].fields, "symbols")
+	t.expect(field != nil and len(field.values) == 3 and field.values[1] == "$ld$hide$os11.0$_two" and field.values[2] == "_three", "preserved directives and quoted symbols")
+	for bad = ["", "--- !tapi-tbd\ntbd-version: 3\n", "--- !tapi-tbd\ntbd-version: 4\ntbd-version: 4\n", "--- !tapi-tbd\ntbd-version: 4\ntargets: [ a, ]\n", "--- !tapi-tbd\ntbd-version: 4\nexports:\n    symbols: [ _bad ]\n", "--- !tapi-tbd\ntbd-version: 4\ninstall-name: 'unterminated\n", "--- !tapi-tbd\ntbd-version: 4\nexports: [ a ]\nexports:\n", "--- !tapi-tbd\ntbd-version: 4\nexports:\nexports: [ a ]\n"]
+	{
+		_, e = tapi.Parse(bad)
+		t.expect(e != nil, "malformed or unsupported stub rejected")
+	}
+}
+
+fn testInstalledSDK(t:test.Tester)
+{
+	root = os.Envstr("MEH_TAPI_SDK", "")
+	for name = ["/usr/lib/libSystem.tbd", "/usr/lib/libc++.tbd", "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation.tbd"]
+	{
+		text, e = os.Readfile(root + name)
+		if e != nil { t.fail(e.str()); continue }
+		docs, pe = tapi.Parse(text)
+		if pe != nil { t.fail(name + ": " + pe.str()); continue }
+		t.expect(len(docs) > 0, name + " documents")
+		selectedCount:int64 = 0
+		for doc = docs
+		{
+			_, compatible, se = tapi.SelectMacOSARM64(doc)
+			if se != nil { t.fail(name + ": " + se.str()); continue }
+			if compatible
+			{
+				selectedCount += 1
+				selected, _, _ = tapi.SelectMacOSARM64(doc)
+				_, pe = tapi.BuildProvider(selected, 0x0e0000)
+				if pe != nil { t.fail(name + ": " + pe.str()); ret }
+			}
+			for section = doc.sections
+			{
+				for group = section.groups
+				{
+					for field = group.fields
+					{
+						if field.name != "symbols" and field.name != "weak-symbols" { continue }
+						for value = field.values
+						{
+							_, _, de = tapi.ParseDirective(value)
+							if de != nil { t.fail(name + ": " + value + ": " + de.str()); ret }
+						}
+					}
+				}
+			}
+		}
+		t.expect(selectedCount > 0, name + " compatible target-scoped metadata")
+		field = findField(docs[0].fields, "install-name")
+		t.expect(field != nil and len(field.values) == 1, name + " install name")
+		if name == "/usr/lib/libSystem.tbd"
+		{
+			t.expect(len(docs) > 1, "libSystem inline libraries")
+			selected, compatible, se = tapi.SelectMacOSARM64(docs[0])
+			t.expect(se == nil and compatible and selected.target != "", "libSystem has compatible ARM64 target")
+			provider, pe = tapi.BuildProvider(selected, 0x0e0000)
+			if pe != nil { t.fail(pe.str()); ret }
+			t.expect(len(provider.reexportedLibraries) > 1, "libSystem provider has re-exported libraries")
+			malloc = false
+			for doc = docs
+			{
+				identity = findField(doc.fields, "install-name")
+				if identity == nil or identity.values[0] != "/usr/lib/system/libsystem_malloc.dylib" { continue }
+				mallocTarget, compatible, se = tapi.SelectMacOSARM64(doc)
+				if se != nil or !compatible { t.fail("malloc target"); ret }
+				mallocProvider, me = tapi.BuildProvider(mallocTarget, 0x0e0000)
+				if me != nil { t.fail(me.str()); ret }
+				t.expect(findExport(mallocProvider, "_malloc") != nil, "malloc provider export")
+				for section = doc.sections
+				{
+					if section.name != "exports" { continue }
+					for group = section.groups
+					{
+						symbols = findField(group.fields, "symbols")
+						if symbols != nil { for symbol = symbols.values { if symbol == "_malloc" { malloc = true } } }
+					}
+				}
+			}
+			t.expect(malloc, "inline libsystem_malloc exports malloc")
+		}
+	}
+}
+
+fn testARM64Targets(t:test.Tester)
+{
+	prefix = "--- !tapi-tbd\ntbd-version: 4\n"
+	groups = "\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _plain ]\n  - targets: [ arm64e-macos ]\n    symbols: [ _e ]\n  - targets: [ arm64e.x1-macos ]\n    symbols: [ _x1 ]\n"
+	for index, targets = ["[ arm64-macos, arm64e-macos, arm64e.x1-macos ]", "[ arm64e-macos, arm64e.x1-macos ]", "[ arm64e.x1-macos ]"]
+	{
+		docs, e = tapi.Parse(prefix + "targets: " + targets + groups)
+		if e != nil { t.fail(e.str()); continue }
+		selected, compatible, se = tapi.SelectMacOSARM64(docs[0])
+		if se != nil or !compatible { t.fail("target selection failed"); continue }
+		wanted = ["arm64-macos", "arm64e-macos", "arm64e.x1-macos"]
+		t.expect(selected.target == wanted[index], "architecture precedence")
+		t.expect(len(selected.document.sections[0].groups) == 1, "only selected architecture group retained")
+		if len(selected.document.sections[0].groups) == 1
+		{
+			symbols = findField(selected.document.sections[0].groups[0].fields, "symbols")
+			wantedSymbols = ["_plain", "_e", "_x1"]
+			t.expect(symbols != nil and len(symbols.values) == 1 and symbols.values[0] == wantedSymbols[index], "selected group symbols")
+		}
+	}
+	docs, e = tapi.Parse(prefix + "targets: [ x86_64-macos ]\n")
+	if e != nil { t.fail(e.str()); ret }
+	_, compatible, e = tapi.SelectMacOSARM64(docs[0])
+	t.expect(e == nil and !compatible, "incompatible document rejected")
+	docs, e = tapi.Parse(prefix + "targets: [ arm64-macos ]\nexports:\n  - symbols: [ _bad ]\n")
+	if e != nil { t.fail(e.str()); ret }
+	_, _, e = tapi.SelectMacOSARM64(docs[0])
+	t.expect(e != nil, "missing group targets rejected")
+}
+
+fn testDirectives(t:test.Tester)
+{
+	d, isDirective, e = tapi.ParseDirective("_normal")
+	t.expect(d == nil and !isDirective and e == nil, "ordinary symbol")
+	for action = ["hide", "add", "weak", "install_name"]
+	{
+		d, isDirective, e = tapi.ParseDirective("$ld$" + action + "$os12.0$_name$variant")
+		if e != nil or !isDirective or d == nil { t.fail("versioned " + action); continue }
+		t.expect(!tapi.MatchesMacOS(d, 0x0b0000) and tapi.MatchesMacOS(d, 0x0c0000) and !tapi.MatchesMacOS(d, 0x0c0100), "exact deployment version")
+		if action == "install_name" { t.expect(d.installName == "_name$variant", "install name retains dollar") }
+		else { t.expect(d.symbol == "_name$variant", "symbol retains dollar") }
+	}
+	d, isDirective, e = tapi.ParseDirective("$ld$previous$/usr/lib/libold.dylib$1.2$1$12.0$14.0$_moved$variant$")
+	if e != nil or !isDirective or d == nil { t.fail("previous directive"); ret }
+	t.expect(d.installName == "/usr/lib/libold.dylib" and d.hasCompatibilityVersion and d.compatibilityVersion == 0x10200 and d.symbol == "_moved$variant", "previous library metadata")
+	t.expect(!tapi.MatchesMacOS(d, 0x0b0000) and tapi.MatchesMacOS(d, 0x0c0000) and tapi.MatchesMacOS(d, 0x0d0000) and !tapi.MatchesMacOS(d, 0x0e0000), "previous version range")
+	for bad = ["$ld$unknown$os12.0$_a", "$ld$hide$_a", "$ld$hide$os12.x$_a", "$ld$add$os12.256$_a", "$ld$previous$/lib$$1$14.0$12.0$_x$", "$ld$previous$/lib$$1$12.0$14.0$_x", "$ld$hide$os12.0$"]
+	{
+		_, isDirective, e = tapi.ParseDirective(bad)
+		t.expect(isDirective and e != nil, "invalid directive rejected")
+	}
+}
+
+fn testProvider(t:test.Tester)
+{
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libnew.dylib\ncurrent-version: 3.0\ncompatibility-version: 2.0\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _base, '$ld$hide$os12.0$_base', '$ld$hide$os13.0$_moved', '$ld$add$os12.0$_added', '$ld$previous$/usr/lib/libold.dylib$1.2$1$12.0$14.0$_moved$', _moved ]\n    weak-symbols: [ _weak ]\n    thread-local-symbols: [ _tls ]\n    objc-classes: [ Thing ]\n    objc-eh-types: [ Thing ]\n    objc-ivars: [ Thing.value ]\nreexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _forwarded ]\nreexported-libraries:\n  - targets: [ arm64-macos ]\n    libraries: [ /usr/lib/libdep.dylib ]\n"
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	selected, ok, e = tapi.SelectMacOSARM64(docs[0])
+	if e != nil or !ok { t.fail("provider target selection"); ret }
+	for deployment = [int64(0x0b0000), int64(0x0c0000), int64(0x0d0000), int64(0x0e0000)]
+	{
+		full, fullError = tapi.BuildProvider(selected, deployment)
+		metadata, metadataError = tapi.BuildProviderDependencies(selected, deployment)
+		if fullError != nil or metadataError != nil { t.fail("provider dependency metadata"); ret }
+		t.expect(metadata.installName == full.installName and metadata.currentVersion == full.currentVersion and metadata.compatibilityVersion == full.compatibilityVersion, "dependency provider identity")
+		t.expect(len(metadata.exports) == 0 and len(metadata.reexportedLibraries) == len(full.reexportedLibraries) and len(metadata.previous) == len(full.previous), "dependency provider contents")
+		for i = 0; i < len(full.reexportedLibraries); i += 1 { t.expect(metadata.reexportedLibraries[i] == full.reexportedLibraries[i], "dependency re-export") }
+		for i = 0; i < len(full.previous); i += 1
+		{
+			t.expect(metadata.previous[i].symbol == full.previous[i].symbol and metadata.previous[i].installName == full.previous[i].installName and metadata.previous[i].compatibilityVersion == full.previous[i].compatibilityVersion, "dependency previous redirect")
+		}
+	}
+	p, e = tapi.BuildProvider(selected, 0x0c0000)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(p.installName == "/usr/lib/libnew.dylib" and p.currentVersion == 0x30000 and p.compatibilityVersion == 0x20000, "provider identity and versions")
+	t.expect(findExport(p, "_base") == nil and findExport(p, "_added") != nil, "versioned hide and add")
+	weak = findExport(p, "_weak")
+	tls = findExport(p, "_tls")
+	forwarded = findExport(p, "_forwarded")
+	t.expect(weak != nil and weak.weak and tls != nil and tls.threadLocal and forwarded != nil and forwarded.reexport, "symbol attributes")
+	t.expect(findExport(p, "_OBJC_CLASS_$_Thing") != nil and findExport(p, "_OBJC_METACLASS_$_Thing") != nil and findExport(p, "_OBJC_EHTYPE_$_Thing") != nil and findExport(p, "_OBJC_IVAR_$_Thing.value") != nil, "Objective-C symbol names")
+	t.expect(len(p.reexportedLibraries) == 1 and p.reexportedLibraries[0] == "/usr/lib/libdep.dylib", "re-exported library")
+	t.expect(len(p.previous) == 1 and p.previous[0].symbol == "_moved" and p.previous[0].installName == "/usr/lib/libold.dylib" and p.previous[0].compatibilityVersion == 0x10200, "previous library redirect")
+	p, e = tapi.BuildProvider(selected, 0x0d0000)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(findExport(p, "_moved") == nil and len(p.previous) == 0, "hide suppresses previous-library redirect")
+	p, e = tapi.BuildProvider(selected, 0x0e0000)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(findExport(p, "_base") != nil and findExport(p, "_added") == nil and len(p.previous) == 0, "directives inactive outside target versions")
+	docs, e = tapi.Parse("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libdefault.dylib\n")
+	if e != nil { t.fail(e.str()); ret }
+	selected, ok, e = tapi.SelectMacOSARM64(docs[0])
+	if e != nil or !ok { t.fail("default provider target"); ret }
+	p, e = tapi.BuildProvider(selected, 0x0e0000)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(p.currentVersion == 0x10000 and p.compatibilityVersion == 0x10000, "default dylib versions")
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libnew.dylib\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ '$ld$previous$/usr/lib/libold.dylib$1.2$1$12.0$14.0$$', _hidden, _kept ]\n  - targets: [ arm64-macos ]\n    symbols: [ '$ld$hide$os12.0$_hidden' ]\n"
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	selected, ok, e = tapi.SelectMacOSARM64(docs[0])
+	if e != nil or !ok { t.fail("identity redirect target"); ret }
+	p, e = tapi.BuildProvider(selected, 0x0c0000)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(p.installName == "/usr/lib/libold.dylib" and p.compatibilityVersion == 0x10200 and findExport(p, "_hidden") == nil and findExport(p, "_kept") != nil, "identity redirect and later hide retain unrelated exports")
+}

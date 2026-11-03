@@ -1,0 +1,148 @@
+@mod macholink
+@inc macho
+@inc object
+@inc sort
+
+class exportTrieEdge
+{
+	label:string
+	child:int64
+}
+
+class exportTrieNode
+{
+	start:int64
+	end:int64
+	depth:int64
+	terminal:[]byte
+	edges:[]exportTrieEdge
+	offset:int64
+	size:int64
+	fn init() { self.terminal = new([]byte); self.edges = new([]exportTrieEdge) }
+}
+
+fn exportULEBSize(value:uint64) int64
+{
+	size:int64 = 1
+	for value >= uint64(128) { value >>= 7; size += 1 }
+	ret size
+}
+
+fn exportTerminal(value:object.MachOExport, dylibCount:int64) []byte, error
+{
+	if value == nil or !validSymbolName(value.name) or value.flags < 0 or (value.flags & ~int64(31)) != 0 or (value.flags & 3) == 3 { ret nil, linkError("invalid dyld export") }
+	alias = (value.flags & 8) != 0
+	resolver = (value.flags & 16) != 0
+	if alias
+	{
+		if resolver or (value.flags & 3) != 0 or value.value != 0 or value.resolver != 0 or value.reexportOrdinal < 1 or value.reexportOrdinal > dylibCount { ret nil, linkError("invalid dyld re-export") }
+		for i = 0; i < len(value.reexportName); i += 1 { if value.reexportName[i] == 0 { ret nil, linkError("invalid dyld re-export name") } }
+	}
+	else if value.reexportOrdinal != 0 or len(value.reexportName) != 0 or (resolver and (value.flags & 3) != 0) or (!resolver and value.resolver != 0) { ret nil, linkError("invalid dyld export metadata") }
+	payload = new([]byte)
+	dyldULEB(payload, uint64(value.flags))
+	if alias
+	{
+		dyldULEB(payload, uint64(value.reexportOrdinal))
+		for b = strbytes(value.reexportName) { append(payload, b) }
+		append(payload, byte(0))
+	}
+	else
+	{
+		dyldULEB(payload, value.value)
+		if resolver { dyldULEB(payload, value.resolver) }
+	}
+	ret payload, nil
+}
+
+// EncodeExportTrie encodes sorted, path-compressed dyld export metadata.
+// Export values are image-relative offsets except for absolute exports.
+// Re-export ordinals refer to the final dylib load-command order. The caller
+// places the result in __LINKEDIT and sets the corresponding load command.
+fn EncodeExportTrie(exports:[]object.MachOExport, dylibCount:int64) []byte, error
+{
+	if dylibCount < 0 or dylibCount > 0x7fffffff or len(exports) > macho.MaxObjectBytes / 256 { ret nil, linkError("invalid dyld export limits") }
+	if len(exports) == 0 { ret new([]byte), nil }
+	names = new([]string)
+	values = new(map[string]object.MachOExport)
+	nameBytes:int64 = 0
+	for value = exports
+	{
+		if value == nil or !validSymbolName(value.name) or values[value.name] != nil { ret nil, linkError("invalid or duplicate dyld export name") }
+		if len(value.name) > macho.MaxObjectBytes - nameBytes or len(value.reexportName) > macho.MaxObjectBytes - nameBytes - len(value.name) { ret nil, linkError("dyld export names exceed limit") }
+		nameBytes += len(value.name) + len(value.reexportName)
+		values[value.name] = value; append(names, value.name)
+	}
+	sort.Sort(names)
+	nodes = new([]exportTrieNode)
+	root = new exportTrieNode; root.end = len(names); append(nodes, root)
+	for nodeIndex = 0; nodeIndex < len(nodes); nodeIndex += 1
+	{
+		node = nodes[nodeIndex]
+		cursor = node.start
+		if cursor < node.end and len(names[cursor]) == node.depth
+		{
+			terminal, e = exportTerminal(values[names[cursor]], dylibCount)
+			if e != nil { ret nil, e }
+			node.terminal = terminal; cursor += 1
+		}
+		for cursor < node.end
+		{
+			first = cursor
+			initial = names[first]
+			if len(initial) <= node.depth { ret nil, linkError("invalid export trie ordering") }
+			lead = initial[node.depth]
+			cursor += 1
+			for cursor < node.end and len(names[cursor]) > node.depth and names[cursor][node.depth] == lead { cursor += 1 }
+			last = names[cursor - 1]
+			common = node.depth + 1
+			for common < len(initial) and common < len(last) and initial[common] == last[common] { common += 1 }
+			edge = new exportTrieEdge
+			edge.label = str(strbytes(initial), node.depth, common - node.depth)
+			edge.child = len(nodes)
+			child = new exportTrieNode; child.start = first; child.end = cursor; child.depth = common
+			append(node.edges, edge); append(nodes, child)
+		}
+		if len(node.edges) > 255 { ret nil, linkError("too many dyld export trie edges") }
+		node.size = exportULEBSize(uint64(len(node.terminal))) + len(node.terminal) + 1
+		for edge = node.edges
+		{
+			if len(edge.label) > macho.MaxObjectBytes - node.size - 2 { ret nil, linkError("dyld export trie exceeds limit") }
+			node.size += len(edge.label) + 2
+		}
+	}
+	stable = false
+	total:int64 = 0
+	for iteration = 0; iteration < 64; iteration += 1
+	{
+		total = 0
+		for node = nodes
+		{
+			if node.size > macho.MaxObjectBytes - total { ret nil, linkError("dyld export trie exceeds limit") }
+			node.offset = total; total += node.size
+		}
+		stable = true
+		for node = nodes
+		{
+			size = exportULEBSize(uint64(len(node.terminal))) + len(node.terminal) + 1
+			for edge = node.edges { size += len(edge.label) + 1 + exportULEBSize(uint64(nodes[edge.child].offset)) }
+			if size != node.size { node.size = size; stable = false }
+		}
+		if stable { break }
+	}
+	if !stable { ret nil, linkError("dyld export trie layout did not converge") }
+	output = new([]byte)
+	for node = nodes
+	{
+		if len(output) != node.offset { ret nil, linkError("invalid dyld export trie layout") }
+		dyldULEB(output, uint64(len(node.terminal)))
+		for b = node.terminal { append(output, b) }
+		append(output, byte(len(node.edges)))
+		for edge = node.edges
+		{
+			for b = strbytes(edge.label) { append(output, b) }
+			append(output, byte(0)); dyldULEB(output, uint64(nodes[edge.child].offset))
+		}
+	}
+	ret output, nil
+}

@@ -1,0 +1,817 @@
+@dot strings
+@mod compiler
+
+class MatchResultInfo
+{
+	structType:string
+	valueT:SType
+	errT:SType
+	fn init(structType:string, valueT:SType, errT:SType)
+	{
+		self.structType = structType
+		self.valueT = valueT
+		self.errT = errT
+	}
+}
+
+extend class IrGen
+
+{
+	fn staticMatchValue(n:Node) string
+	{
+		if n.kind == N.IntLit
+		{
+			ret n.value.str()
+		}
+		if n.kind == N.RuneLit
+		{
+			ret DecodeRuneLiteral(n.text).str()
+		}
+		if n.kind == N.BoolLit
+		{
+			if n.value != 0
+			{
+				ret "1"
+			}
+			ret "0"
+		}
+		if n.kind == N.Group
+		{
+			ret self.staticMatchValue(n.parts[0])
+		}
+		value, bound = self.enumMemberValue(n)
+		if bound { ret value.str() }
+		ret ""
+	}
+
+	fn genMatchSwitch(n:Node, subject:ExprValue) bool
+	{
+		if subject.typ.kind != TK.Int and subject.typ.kind != TK.UInt and subject.typ.kind != TK.Bool
+		{
+			ret false
+		}
+		values = new([]string)
+		caseIndices = new([]int64)
+		bodyLabels = new([]string)
+		seen = new(map[string]bool)
+		defaultIndex = -1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				if defaultIndex >= 0
+				{
+					ret false
+				}
+				defaultIndex = i
+				continue
+			}
+			if c.text != "" or len(c.parts) == 0
+			{
+				ret false
+			}
+			for j = 0; j < len(c.parts); j += 1
+			{
+				v = self.staticMatchValue(c.parts[j])
+				if v == "" or seen[v]
+				{
+					ret false
+				}
+				seen[v] = true
+				append(values, v)
+				append(caseIndices, i)
+			}
+		}
+		if len(values) == 0
+		{
+			ret false
+		}
+		endLabel = self.newLabel("match.end")
+		defaultLabel = endLabel
+		if defaultIndex >= 0
+		{
+			defaultLabel = self.newLabel("match.default")
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text != "default"
+			{
+				append(bodyLabels, self.newLabel("match.body"))
+			}
+			else
+			{
+				append(bodyLabels, defaultLabel)
+			}
+		}
+		dispatch = self.newLabel("match.switch")
+		self.emit("  br label %" + dispatch)
+		self.emitBlock(dispatch)
+		line = "  switch " + self.llvmType(subject.typ) + " " + subject.value + ", label %" + defaultLabel + " ["
+		for i = 0; i < len(values); i += 1
+		{
+			line = line + "\n    " + self.llvmType(subject.typ) + " " + values[i] + ", label %" + bodyLabels[caseIndices[i]]
+		}
+		line = line + "\n  ]"
+		self.emit(line)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				self.emitBlock(defaultLabel)
+			}
+			else
+			{
+				self.emitBlock(bodyLabels[i])
+			}
+			self.pushScopeFor(c.tail)
+			if c.text == "default"
+			{
+				self.genStatements(c.tail)
+			}
+			else
+			{
+				self.genStatements(c.tail)
+			}
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + endLabel)
+			}
+		}
+		self.emitBlock(endLabel)
+		if subject.owned and subject.typ.kind == TK.Interface
+		{
+			self.emitInterfaceRelease(subject.value)
+		}
+		ret true
+	}
+
+	// genVariantMatch emits a discriminant switch for a heap-backed plain
+	// variant. Scalar payloads are loaded only in the selected arm; managed
+	// payloads remain rejected by semantic analysis until their active-arm
+	// ownership machinery is implemented.
+	fn variantCaseName(c:Node) string
+	{
+		if c.text == "type" { ret c.text2 }
+		if len(c.parts) == 1 and c.parts[0].kind == N.Name { ret c.parts[0].text }
+		ret ""
+	}
+
+	fn variantCaseIndex(subject:SType, c:Node) int64
+	{
+		info, has = self.structs[subject.name]
+		if !has or !info.isVariant { ret -1 }
+		name = self.variantCaseName(c)
+		for i = 0; i < len(info.variantCases); i += 1
+		{
+			if info.variantCases[i].name == name { ret i }
+		}
+		ret -1
+	}
+
+	fn genVariantMatch(n:Node, subject:ExprValue) bool
+	{
+		ret self.genVariantMatchValue(n, subject, "", nil)
+	}
+
+	fn genVariantMatchValue(n:Node, subject:ExprValue, resultSlot:string, resultType:SType) bool
+	{
+		if subject.typ.kind != TK.Struct { ret false }
+		info, has = self.structs[subject.typ.name]
+		if !has or !info.isVariant { ret false }
+		self.pushScope()
+		if !subject.owned and self.currentOwnership != "manual"
+		{
+			subject = new ExprValue(self.copyStructValue(subject.value, subject.typ.name), subject.typ)
+			subject.owned = true
+		}
+		self.rootScopedValue(subject, "$variant.match.subject")
+		caseInfo = new VariantCaseInfo("", 0)
+		agg = self.structAggType(subject.typ.name)
+		tag = self.temp()
+		self.emit("  " + tag + " = load " + agg + ", ptr " + subject.value + ", align 8")
+		tagValue = self.temp()
+		self.emit("  " + tagValue + " = extractvalue " + agg + " " + tag + ", 0")
+		endLabel = self.newLabel("match.end")
+		defaultLabel = endLabel
+		defaultIndex = -1
+		labels = new([]string)
+		caseIndex:int64 = -1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default" or c.text == "?"
+			{
+				defaultIndex = i
+				defaultLabel = self.newLabel("match.default")
+				append(labels, defaultLabel)
+				continue
+			}
+			caseIndex = self.variantCaseIndex(subject.typ, c)
+			if caseIndex < 0 { ret false }
+			caseInfo = info.variantCases[caseIndex]
+			append(labels, self.newLabel("match.body"))
+		}
+		dispatch = self.newLabel("match.switch")
+		self.emit("  br label %" + dispatch)
+		self.emitBlock(dispatch)
+		line = "  switch i32 " + tagValue + ", label %" + defaultLabel + " ["
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default" or c.text == "?" { continue }
+			caseIndex = self.variantCaseIndex(subject.typ, c)
+			caseInfo = info.variantCases[caseIndex]
+			line = line + "\n    i32 " + caseIndex.str() + ", label %" + labels[i]
+		}
+		self.emit(line + "\n  ]")
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.emitBlock(labels[i])
+			self.pushScopeFor(c.tail)
+			caseIndex = self.variantCaseIndex(subject.typ, c)
+			if caseIndex >= 0 { caseInfo = info.variantCases[caseIndex] }
+			if caseIndex >= 0 and c.text == "type"
+			{
+				payload = self.temp()
+				self.emit("  " + payload + " = getelementptr inbounds " + agg + ", ptr " + subject.value + ", i32 0, i32 1, i32 0")
+				offset:int64 = 0
+				for j = 0; j < len(caseInfo.fields) and j < len(c.parts); j += 1
+				{
+					binding = c.parts[j].text
+					fieldType = caseInfo.fields[j].typ
+					if binding != "_"
+					{
+						addr = payload
+						if offset > 0
+						{
+							addr = self.temp()
+							self.emit("  " + addr + " = getelementptr i8, ptr " + payload + ", i64 " + offset.str())
+						}
+						loaded = self.temp()
+						self.emit("  " + loaded + " = load " + self.llvmType(fieldType) + ", ptr " + addr + ", align 1")
+						slot = self.declareSlot(binding)
+						self.emit("  " + slot + " = alloca " + self.llvmType(fieldType) + ", align 8")
+						self.slotTypes[binding] = fieldType
+						self.emit("  store " + self.llvmType(fieldType) + " " + loaded + ", ptr " + slot + ", align 8")
+						if self.currentOwnership != "manual"
+						{
+							if fieldType.kind == TK.Interface { self.emitInterfaceRetain(loaded) }
+							else if self.isRefCounted(fieldType) { self.emitManagedRetain(loaded, fieldType) }
+							if self.isManaged(fieldType) { self.manageLocal(binding) }
+						}
+					}
+					offset = offset + self.elementSize(fieldType)
+				}
+			}
+			if len(resultSlot) > 0 { self.genCaseResult(c, resultSlot, resultType) }
+			else { self.genStatements(c.tail) }
+			self.popScope()
+			if !self.terminated { self.emit("  br label %" + endLabel) }
+		}
+		self.emitBlock(endLabel)
+		self.popScope()
+		ret true
+	}
+
+	fn emitMatchComparison(subject:ExprValue, value:ExprValue) string
+	{
+		eq = self.temp()
+		if subject.typ.kind == TK.Str
+		{
+			cmp = self.strCompare(subject, value)
+			self.emit("  " + eq + " = icmp eq i32 " + cmp + ", 0")
+		}
+		else if subject.typ.kind == TK.Float
+		{
+			self.emit("  " + eq + " = fcmp oeq double " + subject.value + ", " + value.value)
+		}
+		else if subject.typ.kind == TK.Str or subject.typ.kind == TK.Err or subject.typ.kind == TK.Struct or subject.typ.kind == TK.List or subject.typ.kind == TK.Map or subject.typ.kind == TK.Set
+		{
+			self.emit("  " + eq + " = icmp eq ptr " + subject.value + ", " + value.value)
+		}
+		else
+		{
+			self.emit("  " + eq + " = icmp eq " + self.llvmType(subject.typ) + " " + subject.value + ", " + value.value)
+		}
+		self.releaseOwnedTemp(value)
+		ret eq
+	}
+
+	fn matchResultTypes(call:Node) MatchResultInfo
+	{
+		if call.kind == N.Group and len(call.parts) == 1 { ret self.matchResultTypes(call.parts[0]) }
+		inferred = self.inferExprType(call)
+		if call.kind == N.Call and self.slotTypes[call.text] != nil { inferred = self.inferFnResultType(self.slotTypes[call.text]) }
+		if inferred.kind == TK.Tuple
+		{
+			results = self.tupleElementTypes(inferred)
+			if len(results) == 2 { ret new MatchResultInfo(self.llvmType(inferred), results[0], results[1]) }
+		}
+		structType = "{ ptr, ptr }"
+		valueT = makeType(TK.Str)
+		errT = makeType(TK.Err)
+		if call.kind == N.Call
+		{
+			sig, hasSig = self.functions[call.text]
+			spec = self.findSpec(call.text)
+			if hasSig and len(sig.resultNames) == 2
+			{
+				structType = self.fnResultTypeFromNames(sig.resultNames)
+				valueT = self.typeFromTypeName(sig.resultNames[0])
+				errT = self.typeFromTypeName(sig.resultNames[1])
+			}
+			else if spec != nil and len(spec.results) == 2
+			{
+				structType = self.fnResultTypeFromNames(spec.results)
+				valueT = self.typeFromTypeName(spec.results[0])
+				errT = self.typeFromTypeName(spec.results[1])
+			}
+		}
+		if call.kind == N.MemberCall and len(call.parts) > 0
+		{
+			isModuleCall = false
+			if call.parts[0].kind == N.Name and call.parts[0].text != "build"
+			{
+				pkg = call.parts[0].text
+				_, mHas = self.functions[call.text]
+				owner = self.intrinsicModules[call.text]
+				shadowed = self.slotTypes[pkg] != nil
+				if (pkg == self.moduleName or self.moduleLoaded(pkg)) and (mHas or owner == pkg) and !shadowed
+				{
+					isModuleCall = true
+					mSig = self.functions[call.text]
+					if mSig != nil and len(mSig.resultNames) == 2
+					{
+						structType = self.fnResultTypeFromNames(mSig.resultNames)
+						valueT = self.typeFromTypeName(mSig.resultNames[0])
+						errT = self.typeFromTypeName(mSig.resultNames[1])
+					}
+					else
+					{
+						spec = self.findSpec(call.text)
+						if spec != nil and len(spec.results) == 2
+						{
+							structType = self.fnResultTypeFromNames(spec.results)
+							valueT = self.typeFromTypeName(spec.results[0])
+							errT = self.typeFromTypeName(spec.results[1])
+						}
+					}
+				}
+			}
+			if !isModuleCall
+			{
+				objT = self.staticMatchExprType(call.parts[0])
+				cn = objT.name
+				info, has = self.structs[cn]
+				if has
+				{
+					sig, hasM = info.methods[call.text]
+					if hasM and len(sig.resultNames) == 2
+					{
+						structType = self.fnResultTypeFromNames(sig.resultNames)
+						valueT = self.typeFromTypeName(sig.resultNames[0])
+						errT = self.typeFromTypeName(sig.resultNames[1])
+					}
+				}
+				else if objT.kind == TK.Interface
+				{
+					iface, hasIface = self.interfaces[cn]
+					if hasIface
+					{
+						sig, hasM = iface.methods[call.text]
+						if hasM and len(sig.resultNames) == 2
+						{
+							structType = self.fnResultTypeFromNames(sig.resultNames)
+							valueT = self.typeFromTypeName(sig.resultNames[0])
+							errT = self.typeFromTypeName(sig.resultNames[1])
+						}
+					}
+				}
+			}
+		}
+		ret new MatchResultInfo(structType, valueT, errT)
+	}
+
+	fn genMatch(n:Node)
+	{
+		// match f() { OK(v): ... Err(e): ... } over a (value, error) call.
+		if len(n.parts) == 1
+		{
+			hasOK = false
+			hasErr = false
+			for i = 0; i < len(n.extra); i += 1
+			{
+				if n.extra[i].text == "OK"
+				{
+					hasOK = true
+				}
+				if n.extra[i].text == "Err"
+				{
+					hasErr = true
+				}
+			}
+			if hasOK or hasErr
+			{
+				self.genResultMatch(n)
+				ret
+			}
+		}
+		subject = self.genExpr(n.parts[0])
+		if self.genVariantMatch(n, subject)
+		{
+			ret
+		}
+		if self.genMatchSwitch(n, subject)
+		{
+			ret
+		}
+		managedSubject = subject.typ.kind == TK.Interface or self.isRefCounted(subject.typ)
+		if managedSubject
+		{
+			self.pushScope()
+			self.rootScopedValue(subject, "$match.subject")
+		}
+		endLabel = self.newLabel("match.end")
+		nextLabel = self.newLabel("match.next")
+		self.emit("  br label %" + nextLabel)
+		hasDefault = false
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				hasDefault = true
+				continue
+			}
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.emitBlock(nextLabel)
+			if c.text == "default"
+			{
+				self.pushScopeFor(c.tail)
+				self.genStatements(c.tail)
+				self.popScope()
+				if !self.terminated
+				{
+					self.emit("  br label %" + endLabel)
+				}
+				continue
+			}
+			bodyLabel = self.newLabel("match.body")
+			nextAfter = self.newLabel("match.next")
+			// Type pattern on an interface subject: compare the itab pointer
+			// against the concrete class's itab, then bind the class pointer.
+			if c.text == "type" and subject.typ.kind == TK.Interface
+			{
+				className = c.text2
+				ifaceName = subject.typ.name
+				itab = self.interfaceItab(ifaceName, className)
+				itabRaw = self.temp()
+				self.emit("  " + itabRaw + " = extractvalue %meh.iface " + subject.value + ", 1")
+				cast = self.temp()
+				self.emit("  " + cast + " = bitcast ptr " + itabRaw + " to ptr")
+				eq = self.temp()
+				self.emit("  " + eq + " = icmp eq ptr " + cast + ", " + self.irName(itab))
+				self.emit("  br i1 " + eq + ", label %" + bodyLabel + ", label %" + nextAfter)
+				self.emitBlock(bodyLabel)
+				self.pushScopeFor(c.tail)
+				if len(c.parts) > 0
+				{
+					binding = c.parts[0].text
+					data = self.temp()
+					self.emit("  " + data + " = extractvalue %meh.iface " + subject.value + ", 0")
+					bslot = self.declareSlot(binding)
+					self.emit("  " + bslot + " = alloca ptr, align 8")
+					self.slotTypes[binding] = new SType(TK.Struct, 0, className)
+					self.storeZero(bslot, new SType(TK.Struct, 0, className))
+					self.emit("  store ptr " + data + ", ptr " + bslot + ", align 8")
+					// The binding takes its own reference to the matched
+					// object; the subject's reference is released at match end.
+					if self.isRefCounted(new SType(TK.Struct, 0, className))
+					{
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + data + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+					}
+					self.manageLocal(binding)
+				}
+				self.genStatements(c.tail)
+				self.popScope()
+				if !self.terminated
+				{
+					self.emit("  br label %" + endLabel)
+				}
+				nextLabel = nextAfter
+				continue
+			}
+			// Value cases: compare the subject against each value; each
+			// comparison gets its own block, chained to the next value and
+			// finally to the next case.
+			for j = 0; j < len(c.parts); j += 1
+			{
+				value = self.genExpr(c.parts[j])
+				eq = self.emitMatchComparison(subject, value)
+				nextTarget = nextAfter
+				if j < len(c.parts) - 1
+				{
+					nextTarget = self.newLabel("match.value")
+				}
+				self.emit("  br i1 " + eq + ", label %" + bodyLabel + ", label %" + nextTarget)
+				if j < len(c.parts) - 1
+				{
+					self.emitBlock(nextTarget)
+				}
+			}
+			nextLabel = nextAfter
+			self.emitBlock(bodyLabel)
+			self.pushScopeFor(c.tail)
+			self.genStatements(c.tail)
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + endLabel)
+			}
+		}
+		if !hasDefault
+		{
+			self.emitBlock(nextLabel)
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(endLabel)
+		if managedSubject { self.popScope() }
+	}
+
+	// genResultMatch emits `match f() { OK(v): ... Err(e): ... }` over a call
+	// that returns a value and an error. The call is evaluated once, the error
+	// field tested for null, and each OK/Err case binds its variable and runs
+	// its body. Uses the same aggregate extraction as the C++ codegen.
+	fn genResultMatch(n:Node)
+	{
+		call = n.parts[0]
+		// Evaluate the call, extracting value and error from the aggregate.
+		res = self.genExpr(call)
+		if res.typ.kind == TK.Nil
+		{
+			ret
+		}
+		self.pushScope()
+		resultInfo = self.matchResultTypes(call)
+		structType = resultInfo.structType
+		valueT = resultInfo.valueT
+		errT = resultInfo.errT
+		err = self.temp()
+		self.emit("  " + err + " = extractvalue " + structType + " " + res.value + ", 1")
+		// Store value and error into match variables.
+		valSlot = self.declareSlot("$match.value")
+		self.emit("  " + valSlot + " = alloca " + self.llvmType(valueT) + ", align 8")
+		self.storeZero(valSlot, valueT)
+		v = self.temp()
+		self.emit("  " + v + " = extractvalue " + structType + " " + res.value + ", 0")
+		self.emit("  store " + self.llvmType(valueT) + " " + v + ", ptr " + valSlot + ", align 8")
+		if self.isManaged(valueT)
+		{
+			valueOwner = new ExprValue(v, valueT)
+			valueOwner.owned = res.owned or !StrHasPrefix(valueT.ownership, "borrow")
+			self.rootScopedValue(valueOwner, "$match.value.owner")
+		}
+		errSlot = self.declareSlot("$match.error")
+		self.emit("  " + errSlot + " = alloca ptr, align 8")
+		self.storeZero(errSlot, makeType(TK.Err))
+		self.emit("  store ptr " + err + ", ptr " + errSlot + ", align 8")
+		errorOwner = new ExprValue(err, errT)
+		errorOwner.owned = res.owned or !StrHasPrefix(errT.ownership, "borrow")
+		self.rootScopedValue(errorOwner, "$match.error.owner")
+		okLabel = self.newLabel("match.ok")
+		errLabel = self.newLabel("match.err")
+		endLabel = self.newLabel("match.end")
+		nullCheck = self.temp()
+		self.emit("  " + nullCheck + " = icmp eq ptr " + err + ", null")
+		self.emit("  br i1 " + nullCheck + ", label %" + okLabel + ", label %" + errLabel)
+		// OK cases.
+		self.emitBlock(okLabel)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text != "OK"
+			{
+				continue
+			}
+			nextOK = -1
+			for j = i + 1; j < len(n.extra); j += 1
+			{
+				if n.extra[j].text == "OK"
+				{
+					nextOK = j
+					break
+				}
+			}
+			self.pushScopeFor(c.tail)
+			if len(c.parts) > 0
+			{
+				binding = c.parts[0].text
+				if binding != "_"
+				{
+					slot = self.declareSlot(binding)
+					self.emit("  " + slot + " = alloca " + self.llvmType(valueT) + ", align 8")
+					self.slotTypes[binding] = valueT
+					self.storeZero(slot, valueT)
+					loaded = self.temp()
+					self.emit("  " + loaded + " = load " + self.llvmType(valueT) + ", ptr " + valSlot + ", align 8")
+					self.emit("  store " + self.llvmType(valueT) + " " + loaded + ", ptr " + slot + ", align 8")
+					self.ownLoopBinding(binding, loaded, valueT)
+				}
+			}
+			self.genStatements(c.tail)
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + endLabel)
+			}
+			if nextOK >= 0
+			{
+				self.emitBlock(okLabel)
+			}
+		}
+		// Err cases.
+		self.emitBlock(errLabel)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text != "Err"
+			{
+				continue
+			}
+			nextErr = -1
+			for j = i + 1; j < len(n.extra); j += 1
+			{
+				if n.extra[j].text == "Err"
+				{
+					nextErr = j
+					break
+				}
+			}
+			self.pushScopeFor(c.tail)
+			if len(c.parts) > 0
+			{
+				binding = c.parts[0].text
+				if len(c.parts) > 1 and binding == "_" { binding = c.parts[1].text }
+				if binding != "_"
+				{
+					slot = self.declareSlot(binding)
+					self.emit("  " + slot + " = alloca ptr, align 8")
+					self.slotTypes[binding] = makeType(TK.Err)
+					self.storeZero(slot, makeType(TK.Err))
+					loaded = self.temp()
+					self.emit("  " + loaded + " = load ptr, ptr " + errSlot + ", align 8")
+					self.emit("  store ptr " + loaded + ", ptr " + slot + ", align 8")
+					if self.currentOwnership != "manual"
+					{
+						self.emitManagedRetain(loaded, errT)
+						self.manageLocal(binding)
+					}
+				}
+			}
+			self.genStatements(c.tail)
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + endLabel)
+			}
+			if nextErr >= 0
+			{
+				self.emitBlock(errLabel)
+			}
+		}
+		self.emitBlock(endLabel)
+		self.popScope()
+	}
+
+	// genResultMatchExpr is the expression counterpart of genResultMatch. The
+	// call is evaluated once, and only the selected arm's result expression is
+	// emitted, so a side-effecting arm cannot run during type discovery.
+	fn genResultMatchExpr(n:Node) ExprValue
+	{
+		call = n.parts[0]
+		res = self.genExpr(call)
+		resultInfo = self.matchResultTypes(call)
+		structType = resultInfo.structType
+		valueT = resultInfo.valueT
+		errT = resultInfo.errT
+		rt = self.matchExpressionType(n)
+		self.pushScope()
+		resultSlot = self.declareSlot("$match.result")
+		self.emit("  " + resultSlot + " = alloca " + self.llvmType(rt) + ", align 8")
+		self.storeZero(resultSlot, rt)
+		value = self.temp()
+		self.emit("  " + value + " = extractvalue " + structType + " " + res.value + ", 0")
+		if self.isManaged(valueT)
+		{
+			valueOwner = new ExprValue(value, valueT)
+			valueOwner.owned = res.owned or !StrHasPrefix(valueT.ownership, "borrow")
+			self.rootScopedValue(valueOwner, "$match.expression.value.owner")
+		}
+		err = self.temp()
+		self.emit("  " + err + " = extractvalue " + structType + " " + res.value + ", 1")
+		errorOwner = new ExprValue(err, errT)
+		errorOwner.owned = res.owned or !StrHasPrefix(errT.ownership, "borrow")
+		self.rootScopedValue(errorOwner, "$match.expression.error.owner")
+		okLabel = self.newLabel("match.ok")
+		errLabel = self.newLabel("match.err")
+		endLabel = self.newLabel("match.end")
+		isOK = self.temp()
+		self.emit("  " + isOK + " = icmp eq ptr " + err + ", null")
+		self.emit("  br i1 " + isOK + ", label %" + okLabel + ", label %" + errLabel)
+
+		self.emitBlock(okLabel)
+		okCase = -1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "OK"
+			{
+				okCase = i
+				break
+			}
+		}
+		if okCase >= 0
+		{
+			c = n.extra[okCase]
+			self.pushScope()
+			if len(c.parts) > 0
+			{
+				binding = c.parts[0].text
+				if binding != "_"
+				{
+					slot = self.declareSlot(binding)
+					self.emit("  " + slot + " = alloca " + self.llvmType(valueT) + ", align 8")
+					self.slotTypes[binding] = valueT
+					self.storeZero(slot, valueT)
+					self.emit("  store " + self.llvmType(valueT) + " " + value + ", ptr " + slot + ", align 8")
+					self.ownLoopBinding(binding, value, valueT)
+				}
+			}
+			self.genCaseResult(c, resultSlot, rt)
+			self.popScope()
+		}
+		if !self.terminated
+		{
+			self.emit("  br label %" + endLabel)
+		}
+
+		self.emitBlock(errLabel)
+		errCase = -1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "Err"
+			{
+				errCase = i
+				break
+			}
+		}
+		if errCase >= 0
+		{
+			c = n.extra[errCase]
+			self.pushScope()
+			if len(c.parts) > 0
+			{
+				binding = c.parts[0].text
+				if len(c.parts) > 1 and binding == "_" { binding = c.parts[1].text }
+				if binding != "_"
+				{
+					slot = self.declareSlot(binding)
+					self.emit("  " + slot + " = alloca " + self.llvmType(errT) + ", align 8")
+					self.slotTypes[binding] = errT
+					self.storeZero(slot, errT)
+					self.emit("  store " + self.llvmType(errT) + " " + err + ", ptr " + slot + ", align 8")
+					if self.isManaged(errT) or errT.kind == TK.Err
+					{
+						self.emitManagedRetain(err, errT)
+						self.manageLocal(binding)
+					}
+				}
+			}
+			self.genCaseResult(c, resultSlot, rt)
+			self.popScope()
+		}
+		if !self.terminated
+		{
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(endLabel)
+		self.popScope()
+		r = self.temp()
+		self.emit("  " + r + " = load " + self.llvmType(rt) + ", ptr " + resultSlot + ", align 8")
+		out = new ExprValue(r, rt)
+		if self.isManaged(rt) or rt.kind == TK.Err
+		{
+			out.owned = true
+		}
+		ret out
+	}
+
+}

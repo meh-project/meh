@@ -1,0 +1,177 @@
+@mod compiler
+
+// Lexical pool code generation.  Pools retain an extra reference rather than
+// changing the value ABI; ordinary scope cleanup therefore remains valid and
+// poolEnd becomes the final lifetime boundary.
+extend class IrGen
+{
+	fn poolActive() bool
+	{
+		ret len(self.poolStack) > 0
+	}
+
+	fn currentPool() string
+	{
+		if len(self.poolStack) == 0
+		{
+			ret "0"
+		}
+		ret self.poolStack[len(self.poolStack) - 1]
+	}
+
+	fn poolForName(name:string) string
+	{
+		if name == "heap"
+		{
+			ret "0"
+		}
+		if name == ""
+		{
+			ret self.currentPool()
+		}
+		for i = len(self.poolStack) - 1; i >= 0; i -= 1
+		{
+			if self.poolNames[i] == name
+			{
+				ret self.poolStack[i]
+			}
+		}
+		ret "0"
+	}
+
+	fn beginPool(name:string, scopeDepth:int64, coroScope:bool)
+	{
+		parent = "0"
+		if len(self.poolStack) > 0
+		{
+			parent = self.poolStack[len(self.poolStack) - 1]
+		}
+		handle = self.temp()
+		self.emit("  " + handle + " = call i64 @mehfn.poolBegin(i64 " + parent + ")")
+		append(self.poolStack, handle)
+		append(self.poolNames, name)
+		append(self.poolScopeDepth, scopeDepth)
+		append(self.poolCoroScopes, coroScope)
+	}
+
+	fn endPool()
+	{
+		if len(self.poolStack) == 0
+		{
+			ret
+		}
+		handle = self.poolStack[len(self.poolStack) - 1]
+		self.emit("  call void @mehfn.poolEnd(i64 " + handle + ")")
+		self.forgetPool()
+	}
+
+	// Remove lexical metadata after the block, including when an exit already
+	// emitted runtime cleanup. Branch cleanup must leave this state intact.
+	fn forgetPool()
+	{
+		if len(self.poolStack) == 0 { ret }
+		self.poolStack = self.poolStack[0:len(self.poolStack) - 1]
+		self.poolNames = self.poolNames[0:len(self.poolNames) - 1]
+		self.poolScopeDepth = self.poolScopeDepth[0:len(self.poolScopeDepth) - 1]
+		self.poolCoroScopes = self.poolCoroScopes[0:len(self.poolCoroScopes) - 1]
+	}
+
+	// closePoolsForBranch closes only the lexical pools crossed by a break or
+	// continue.  A pool surrounding the target loop has a shallower scope and
+	// remains live until its own closing brace.
+	fn closePoolsForBranch(targetDepth:int64)
+	{
+		// Scope frames and pool frames are nested in source order. Emit their
+		// exits together from inner to outer so child scopes join before pools.
+		for i = len(self.scopeStack) - 1; i >= targetDepth - 1; i -= 1
+		{
+			scope = self.scopeStack[i]
+			if scope.hasCoroutineScope
+			{
+				self.scopePop()
+			}
+			depth = i + 1
+			for j = len(self.poolStack) - 1; j >= 0; j -= 1
+			{
+				if self.poolScopeDepth[j] > depth { continue }
+				if self.poolScopeDepth[j] < depth { break }
+				if self.poolCoroScopes[j]
+				{
+					self.scopePop()
+				}
+				self.emit("  call void @mehfn.poolEnd(i64 " + self.poolStack[j] + ")")
+			}
+		}
+	}
+
+	// endPools is used by every function return path.  Closing in reverse order
+	// keeps nested regions independent even when a return skips their lexical
+	// closing statement.
+	fn endPools()
+	{
+		for i = len(self.poolStack) - 1; i >= 0; i -= 1
+		{
+			self.emit("  call void @mehfn.poolEnd(i64 " + self.poolStack[i] + ")")
+		}
+	}
+
+	// trackPoolValue registers the pool's extra reference for a freshly
+	// allocated class, list, map or set.  Strings are immutable globals/ARC
+	// values and do not need region bookkeeping.
+	fn trackPoolValueAt(value:ExprValue, t:SType, name:string)
+	{
+		if value.stack { ret }
+		handle = self.poolForName(name)
+		if handle == "0"
+		{
+			ret
+		}
+		kind = "0"
+		aux = "0"
+		if t.kind == TK.Struct and self.structIsClass(t)
+		{
+			kind = "1"
+			auxTemp = self.temp()
+			self.emit("  " + auxTemp + " = ptrtoint ptr " + self.classDeallocName(t.name) + " to i64")
+			aux = auxTemp
+		}
+		else if t.kind == TK.List
+		{
+			if self.isByteList(t)
+			{
+				kind = "5"
+			}
+			else
+			{
+				kind = "2"
+				releaseName = self.listElementRelease(self.listElemType(t))
+				if releaseName != "null"
+				{
+					auxTemp = self.temp()
+					self.emit("  " + auxTemp + " = ptrtoint ptr " + releaseName + " to i64")
+					aux = auxTemp
+				}
+			}
+		}
+		else if t.kind == TK.Map
+		{
+			kind = "3"
+		}
+		else if t.kind == TK.Set
+		{
+			kind = "4"
+		}
+		else
+		{
+			ret
+		}
+		object = self.temp()
+		self.emit("  " + object + " = ptrtoint ptr " + value.value + " to i64")
+		self.emit("  call void @mehfn.poolTrack(i64 " + handle + ", i64 " + object + ", i64 " + kind + ", i64 " + aux + ")")
+	}
+
+	fn trackPoolValue(value:ExprValue, t:SType)
+	{
+		self.trackPoolValueAt(value, t, "")
+	}
+}

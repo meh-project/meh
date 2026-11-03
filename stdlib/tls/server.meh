@@ -1,0 +1,509 @@
+@mod tls
+@inc crypto
+@inc net
+@inc rand
+
+// TlsClientAuthNone identifies a standard-library constant.
+const TlsClientAuthNone:int64 = 0
+// TlsClientAuthRequest identifies a standard-library constant.
+const TlsClientAuthRequest:int64 = 1
+// TlsClientAuthRequire identifies a standard-library constant.
+const TlsClientAuthRequire:int64 = 2
+
+// TlsServerConfig configures TLS 1.3 and TLS 1.2 server handshakes.
+class TlsServerConfig
+{
+	credentials:TlsCredentials
+	handshakeTimeout:int64
+	protocols:[]string
+	keyExchangeGroups:[]int64
+	ticketStore:TlsSessionTicketBackend
+	clientAuth:int64
+	clientTrust:crypto.TrustStore
+	postHandshakeAuth:bool
+	earlyData:bool
+	replayPolicy:TlsReplayPolicy
+	fn init(credentials:TlsCredentials)
+	{
+		self.credentials = credentials
+		self.handshakeTimeout = 30
+		self.protocols = new([]string)
+		self.keyExchangeGroups = new([]int64)
+		self.ticketStore = nil
+		self.clientAuth = TlsClientAuthNone
+		self.clientTrust = nil
+		self.postHandshakeAuth = false
+		self.earlyData = false
+		self.replayPolicy = nil
+	}
+	// ALPN configures the server's preference-independent protocol set.
+	fn ALPN(protocols:[]string)
+	{
+		self.protocols = protocols
+	}
+	// Protocols provides a standard-library operation.
+	fn Protocols() []string
+	{
+		ret self.protocols
+	}
+	// KeyExchangeGroups enables experimental post-quantum TLS 1.3 groups.
+	// An empty list preserves the historical X25519-only behaviour.
+	fn KeyExchangeGroups(groups:[]int64) { self.keyExchangeGroups = groups }
+	// KeyExchangeGroupsValue provides a standard-library operation.
+	fn KeyExchangeGroupsValue() []int64 { ret self.keyExchangeGroups }
+	// HandshakeTimeout sets the total handshake limit in seconds (default 30).
+	// Zero explicitly disables the handshake deadline.
+	fn HandshakeTimeout(seconds:int64)
+	{
+		self.handshakeTimeout = seconds
+	}
+	// SessionTickets records an explicit process-local store for the future live
+	// resumption path. A nil store keeps resumption disabled.
+	fn SessionTickets(store:TlsSessionTicketBackend)
+	{
+		self.ticketStore = store
+	}
+	// SessionTicketStore provides a standard-library operation.
+	fn SessionTicketStore() TlsSessionTicketBackend { ret self.ticketStore }
+	// RequestClientCertificate asks for a client certificate but permits an
+	// empty Certificate message.
+	fn RequestClientCertificate()
+	{
+		self.clientAuth = TlsClientAuthRequest
+	}
+	// RequireClientCertificate makes absence of a certificate a handshake error.
+	fn RequireClientCertificate()
+	{
+		self.clientAuth = TlsClientAuthRequire
+	}
+	// ClientAuthentication provides a standard-library operation.
+	fn ClientAuthentication() int64 { ret self.clientAuth }
+	// ClientTrustStore sets the roots used to validate client certificates.
+	fn ClientTrustStore(store:crypto.TrustStore)
+	{
+		self.clientTrust = store
+	}
+	// ClientTrustStoreValue provides a standard-library operation.
+	fn ClientTrustStoreValue() crypto.TrustStore { ret self.clientTrust }
+	// EnablePostHandshakeAuthentication requests client authentication after
+	// the initial handshake has completed.
+	fn EnablePostHandshakeAuthentication()
+	{
+		self.postHandshakeAuth = true
+	}
+	// EnableEarlyData opts the server into TLS 1.3 early-data processing.
+	fn EnableEarlyData(policy:TlsReplayPolicy) error
+	{
+		if policy == nil { ret error("tls: 0-RTT requires a caller-supplied replay policy") }
+		self.replayPolicy = policy
+		self.earlyData = true
+		ret nil
+	}
+	// ReplayPolicy provides a standard-library operation.
+	fn ReplayPolicy() TlsReplayPolicy { ret self.replayPolicy }
+}
+
+// TlsServerState describes a standard-library data type.
+class TlsServerState
+{
+	conn:net.Conn
+	buffer:SocketBuffer
+	cipher:RecordCipher
+	credentials:TlsCredentials
+	clientRandom:[]byte
+	serverRandom:[]byte
+	clientPublic:[]byte
+	serverPrivate:[]byte
+	serverPublic:[]byte
+	masterSecret:[]byte
+	messages:[]byte
+	leftover:[]byte
+	suite:int64
+	fn init(conn:net.Conn, credentials:TlsCredentials)
+	{
+		self.conn = conn
+		self.buffer = new SocketBuffer(conn)
+		self.cipher = new RecordCipher
+		self.credentials = credentials
+		self.clientRandom = bytes(0)
+		self.serverRandom = bytes(0)
+		self.clientPublic = bytes(0)
+		self.serverPrivate = bytes(0)
+		self.serverPublic = bytes(0)
+		self.masterSecret = bytes(0)
+		self.messages = bytes(0)
+		self.leftover = bytes(0)
+		self.suite = 0
+	}
+}
+
+fn serverAppendHandshake(state:TlsServerState, msgType:int64, body:[]byte)
+{
+	state.messages = tlsJoin(state.messages, handshakeFrame(msgType, body))
+}
+
+fn serverSendHandshake(state:TlsServerState, msgType:int64, body:[]byte) error
+{
+	serverAppendHandshake(state, msgType, body)
+	ret writeRecord(state.conn, state.cipher, TLSRecordHandshake, handshakeFrame(msgType, body))
+}
+
+fn serverReadHandshake(state:TlsServerState) int64, []byte, error
+{
+	for
+	{
+		if len(state.leftover) >= 4
+		{
+			msglen = be24(state.leftover, 1)
+			if msglen < 0 or msglen > tlsMaxPlaintext or len(state.leftover) >= 4 + msglen
+			{
+				if msglen < 0 or msglen > tlsMaxPlaintext
+				{
+					ret 0, bytes(0), error("tls: invalid handshake length")
+				}
+				msgType = int(state.leftover[0])
+				body = state.leftover[4:4 + msglen]
+				state.leftover = state.leftover[4 + msglen:len(state.leftover)]
+				serverAppendHandshake(state, msgType, body)
+				ret msgType, body, nil
+			}
+		}
+		ctype, payload, e = readRecord(state.buffer, state.cipher)
+		if e != nil
+		{
+			ret 0, bytes(0), e
+		}
+		if ctype != TLSRecordHandshake
+		{
+			ret 0, bytes(0), error("tls: expected handshake record")
+		}
+		state.leftover = tlsJoin(state.leftover, payload)
+	}
+}
+
+fn serverParseClientHello(state:TlsServerState, body:[]byte) error
+{
+	if len(body) < 38 or be16(body, 0) != tlsRecordVersion
+	{
+		ret error("tls: unsupported client hello version")
+	}
+	state.clientRandom = body[2:34]
+	offset = 34
+	if offset >= len(body)
+	{
+		ret error("tls: truncated client hello session")
+	}
+	sessionLen = int(body[offset])
+	offset = offset + 1 + sessionLen
+	if offset + 2 > len(body)
+	{
+		ret error("tls: truncated client hello cipher suites")
+	}
+	cipherLen = be16(body, offset)
+	offset = offset + 2
+	if cipherLen < 2 or cipherLen % 2 != 0 or offset + cipherLen > len(body)
+	{
+		ret error("tls: invalid client cipher suites")
+	}
+	for i = 0; i < cipherLen; i += 2
+	{
+		suite = be16(body, offset + i)
+		if state.suite == 0 and (suite == TLSCipherAES128GCM or suite == TLSCipherChaCha20)
+		{
+			state.suite = suite
+		}
+	}
+	if state.suite == 0
+	{
+		ret error("tls: no supported cipher suite")
+	}
+	offset = offset + cipherLen
+	if offset >= len(body)
+	{
+		ret error("tls: truncated client compression methods")
+	}
+	compressionLen = int(body[offset])
+	offset = offset + 1
+	if compressionLen < 1 or offset + compressionLen > len(body)
+	{
+		ret error("tls: invalid client compression methods")
+	}
+	compressionOK = false
+	for i = 0; i < compressionLen; i += 1
+	{
+		if body[offset + i] == 0 { compressionOK = true }
+	}
+	if !compressionOK
+	{
+		ret error("tls: client does not offer null compression")
+	}
+	offset = offset + compressionLen
+	if offset < len(body)
+	{
+		if offset + 2 > len(body)
+		{
+			ret error("tls: truncated client extensions")
+		}
+		extLen = be16(body, offset)
+		offset = offset + 2
+		if offset + extLen != len(body)
+		{
+			ret error("tls: invalid client extensions")
+		}
+	}
+	ret nil
+}
+
+fn serverHelloBody(state:TlsServerState) []byte
+{
+	body = bytes(38)
+	body[0] = 3
+	body[1] = 3
+	for i = 0; i < 32; i += 1 { body[2 + i] = state.serverRandom[i] }
+	body[34] = 0
+	suite = u16be(state.suite)
+	body[35] = suite[0]
+	body[36] = suite[1]
+	body[37] = 0
+	// Secure renegotiation (RFC 5746): an empty renegotiated_connection
+	// value is required in the initial ServerHello when the client offers the
+	// signaling cipher suite value.
+	ext = tlsJoin(u16be(0xff01), tlsJoin(u16be(1), [0]))
+	body = tlsJoin(body, u16be(len(ext)))
+	body = tlsJoin(body, ext)
+	ret body
+}
+
+fn serverKeyExchangeBody(state:TlsServerState) []byte, error
+{
+	if state.credentials.UsesECDSA() or state.credentials.UsesEd25519() { ret bytes(0), error("tls: non-RSA credentials require TLS 1.3") }
+	privateKey, e = rand.Bytes(32)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	publicKey, e = crypto.X25519Public(privateKey)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	state.serverPrivate = privateKey
+	state.serverPublic = publicKey
+	params = bytes(36)
+	params[0] = 3
+	group = u16be(tlsGroupX25519)
+	params[1] = group[0]
+	params[2] = group[1]
+	params[3] = 32
+	for i = 0; i < 32; i += 1 { params[4 + i] = publicKey[i] }
+	signed = tlsJoin(state.clientRandom, state.serverRandom)
+	signed = tlsJoin(signed, params)
+	digest = crypto.SHA256(signed)
+	signature, se = crypto.RSASignSHA256(state.credentials.PrivateKey(), digest)
+	if se != nil
+	{
+		ret bytes(0), se
+	}
+	algorithm = u16be(sigAlgRSA_PKCS1_SHA256)
+	sigLen = u16be(len(signature))
+	body = tlsJoin(params, algorithm)
+	body = tlsJoin(body, sigLen)
+	body = tlsJoin(body, signature)
+	ret body, nil
+}
+
+fn serverDeriveKeys(state:TlsServerState) error
+{
+	preMaster, e = crypto.X25519Shared(state.serverPrivate, state.clientPublic)
+	if e != nil
+	{
+		ret e
+	}
+	master = tlsPRF(preMaster, "master secret", tlsJoin(state.clientRandom, state.serverRandom), 48)
+	keyLength = 32
+	if state.suite == TLSCipherAES128GCM { keyLength = 16 }
+	ivLength = 4
+	if state.suite == TLSCipherChaCha20 { ivLength = 12 }
+	block = tlsPRF(master, "key expansion", tlsJoin(state.serverRandom, state.clientRandom), keyLength * 2 + ivLength * 2)
+	state.cipher.suite = state.suite
+	state.masterSecret = master
+	state.cipher.readKey = block[0:keyLength]
+	state.cipher.writeKey = block[keyLength:keyLength * 2]
+	state.cipher.readIV = block[keyLength * 2:keyLength * 2 + ivLength]
+	state.cipher.writeIV = block[keyLength * 2 + ivLength:keyLength * 2 + ivLength * 2]
+	ret nil
+}
+
+fn serverReadClientFinished(state:TlsServerState) error
+{
+	ctype, payload, e = readRecord(state.buffer, state.cipher)
+	if e != nil { ret e }
+	if ctype != TLSRecordChangeCipherSpec or len(payload) != 1 or payload[0] != 1
+	{
+		ret error("tls: expected client change cipher spec")
+	}
+	state.cipher.readEncrypted = true
+	msgType, body, e = serverReadHandshake(state)
+	if e != nil { ret e }
+	if msgType != handshakeFinished or len(body) != 12
+	{
+		ret error("tls: expected client finished")
+	}
+	transcript = state.messages[0:len(state.messages) - 16]
+	expected = tlsPRF(state.masterSecret, "client finished", crypto.SHA256(transcript), 12)
+	if !crypto.ConstantTimeEqual(expected, body)
+	{
+		ret error("tls: client finished verification failed")
+	}
+	ret nil
+}
+
+fn tlsServerHandshake(conn:net.Conn, config:TlsServerConfig) SecureConn, error
+{
+	if config == nil or config.credentials == nil
+	{
+		ret nil, error("tls: server credentials are required")
+	}
+	if config.credentials.UsesMLDSA44() or config.credentials.UsesMLDSA65() or config.credentials.UsesMLDSA87()
+	{
+		ret nil, error("tls: ML-DSA private signing is disabled pending constant-time review")
+	}
+	if config.handshakeTimeout > 0
+	{
+		if config.handshakeTimeout > (9223372036854775807 - clock()) / 1000 { ret nil, error("tls: handshake timeout too large") }
+		timeoutError = conn.SetDeadline(clock() + config.handshakeTimeout * 1000)
+		if timeoutError != nil
+		{
+			ret nil, timeoutError
+		}
+	}
+	else if config.handshakeTimeout < 0 { ret nil, error("tls: negative handshake timeout") }
+	state = new TlsServerState(conn, config.credentials)
+	msgType, body, e = serverReadHandshake(state)
+	if e != nil or msgType != handshakeClientHello
+	{
+		ret nil, error("tls: expected client hello")
+	}
+	if tls13ClientHello(body)
+	{
+		tlsDebug("TLS server selected TLS 1.3 client path")
+		live = new Tls13LiveState(conn, "", config.protocols)
+		live.buffer = state.buffer
+		secure, le = tls13ServerHandshake(live, config.credentials, body, config.ticketStore, config.replayPolicy, config.clientAuth, config.clientTrust, config.postHandshakeAuth, config.keyExchangeGroups)
+		if le != nil { ret nil, le }
+		secure.selectedProtocol = live.selected
+		tlsDebug("TLS server established TLS 1.3 ALPN=" + live.selected)
+		ret secure, nil
+	}
+	if config.clientAuth != TlsClientAuthNone or config.postHandshakeAuth
+	{
+		ret nil, error("tls: client authentication requires TLS 1.3")
+	}
+	e = serverParseClientHello(state, body)
+	if e != nil { ret nil, e }
+	random, e = rand.Bytes(32)
+	if e != nil { ret nil, e }
+	state.serverRandom = random
+	marker = strbytes("DOWNGRD")
+	for i = 0; i < 7; i += 1 { state.serverRandom[24 + i] = marker[i] }
+	state.serverRandom[31] = 1
+	e = serverSendHandshake(state, handshakeServerHello, serverHelloBody(state))
+	if e != nil { ret nil, e }
+	e = state.credentials.sendCertificate(state)
+	if e != nil { ret nil, e }
+	keyExchange, e = serverKeyExchangeBody(state)
+	if e != nil { ret nil, e }
+	e = serverSendHandshake(state, handshakeServerKeyExchange, keyExchange)
+	if e != nil { ret nil, e }
+	e = serverSendHandshake(state, handshakeServerHelloDone, bytes(0))
+	if e != nil { ret nil, e }
+
+	msgType, body, e = serverReadHandshake(state)
+	if e != nil or msgType != handshakeClientKeyExchange or len(body) != 33 or body[0] != 32
+	{
+		ret nil, error("tls: invalid client key exchange")
+	}
+	state.clientPublic = body[1:33]
+	e = serverDeriveKeys(state)
+	if e != nil { ret nil, e }
+	e = serverReadClientFinished(state)
+	if e != nil { ret nil, e }
+
+	payload:[]byte = [1]
+	e = writeRecord(state.conn, state.cipher, TLSRecordChangeCipherSpec, payload)
+	if e != nil { ret nil, e }
+	state.cipher.writeEncrypted = true
+	verify = tlsPRF(state.masterSecret, "server finished", crypto.SHA256(state.messages), 12)
+	finished = handshakeFrame(handshakeFinished, verify)
+	e = writeRecord(state.conn, state.cipher, TLSRecordHandshake, finished)
+	if e != nil { ret nil, e }
+	ret new SecureConn(state.conn, "", state.buffer, state.cipher), nil
+}
+
+// TlsServer upgrades an established connection using the configured server
+// credentials. It takes ownership of conn and closes it on failure. On success
+// the handshake deadline is cleared; callers must set application deadlines.
+// Callers must finish plaintext framing before invoking this function.
+fn TlsServer(conn:net.Conn, config:TlsServerConfig) SecureConn, error
+{
+	if conn == nil { ret nil, error("tls: connection is required") }
+	secure, e = tlsServerHandshake(conn, config)
+	if e != nil { conn.close(); ret nil, e }
+	if config.handshakeTimeout > 0
+	{
+		e = conn.SetDeadline(0)
+		if e != nil { conn.close(); ret nil, e }
+	}
+	ret secure, nil
+}
+
+// TlsListener accepts and completes TLS handshakes before returning secure
+// connections to the caller.
+class TlsListener
+{
+	listener:net.Listener
+	config:TlsServerConfig
+	open:bool
+	fn init(listener:net.Listener, config:TlsServerConfig)
+	{
+		self.listener = listener
+		self.config = config
+		self.open = true
+	}
+	// Accept provides a standard-library operation.
+	fn Accept() SecureConn, error
+	{
+		if !self.open { ret nil, error("tls: listener is closed") }
+		conn, e = self.listener.Accept()
+		if e != nil { ret nil, e }
+		ret TlsServer(conn, self.config)
+	}
+	// Close provides a standard-library operation.
+	fn Close() error
+	{
+		self.open = false
+		ret self.listener.Close()
+	}
+	// Open provides a standard-library operation.
+	fn Open() bool
+	{
+		ret self.open
+	}
+	// SetTimeout provides a standard-library operation.
+	fn SetTimeout(seconds:int64) error
+	{
+		ret self.listener.SetTimeout(seconds)
+	}
+}
+
+// ListenTLS provides a standard-library operation.
+fn ListenTLS(host:string, port:int64, backlog:int64, config:TlsServerConfig) TlsListener, error
+{
+	if config == nil or config.credentials == nil
+	{
+		ret nil, error("tls: server credentials are required")
+	}
+	listener, e = net.Listen(host, port, backlog)
+	if e != nil { ret nil, e }
+	ret new TlsListener(listener, config), nil
+}

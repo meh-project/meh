@@ -1,0 +1,135 @@
+@mod compiler
+@inc os
+
+// SourceInputs owns exactly the text passed to parsers in one invocation.
+// Paths locate snapshots; consumers must not reread them to recover identity.
+class SourceInputs
+{
+	contents:map[string]string
+	order:[]string
+	roots:[]string
+	assets:map[string][]byte
+	assetOrder:[]string
+	assetBindings:map[string]string
+	assetModified:map[string]int64
+	valid:bool
+	sealed:bool
+	fn init()
+	{
+		self.contents = new(map[string]string)
+		self.order = new([]string)
+		self.roots = new([]string)
+		self.assets = new(map[string][]byte)
+		self.assetOrder = new([]string)
+		self.assetBindings = new(map[string]string)
+		self.assetModified = new(map[string]int64)
+		self.valid = true
+		self.sealed = false
+	}
+	// Preserve lexical components: cleaning link/../file can select a
+	// different physical file. CWD only scopes a relative lookup spelling.
+	fn key(path:string) string, error
+	{
+		if os.IsAbs(path) { ret path, nil }
+		cwd, e = os.Cwd()
+		if e != nil { ret "", e }
+		ret cwd + "/" + path, nil
+	}
+	fn read(path:string) string, error
+	{
+		key, pathError = self.key(path)
+		if pathError != nil { self.valid = false; key = path }
+		previous, known = self.contents[key]
+		if known { ret previous, nil }
+		if self.sealed { self.valid = false; ret "", error("source acquired after input freeze: '" + path + "'") }
+		text, readError = os.Readfile(path)
+		if readError != nil { self.valid = false; ret "", readError }
+		self.contents[key] = text
+		append(self.order, key)
+		ret text, nil
+	}
+	// Only a successfully parsed primary/group member establishes a root.
+	// Imports acquired by an AST-only Analyzer do not prove its input AST.
+	fn markRoot(path:string)
+	{
+		key, pathError = self.key(path)
+		if pathError != nil { self.valid = false; ret }
+		_, known = self.contents[key]
+		if !known { self.valid = false; ret }
+		for root = self.roots { if root == key { ret } }
+		if self.sealed { self.valid = false; ret }
+		append(self.roots, key)
+	}
+	fn captured() bool { ret self.valid and len(self.roots) > 0 }
+	fn freeze() bool
+	{
+		if !self.captured() { ret false }
+		self.sealed = true
+		ret true
+	}
+	fn captureAsset(path:string, data:[]byte) error
+	{
+		key, pathError = self.key(path)
+		if pathError != nil { self.valid = false; ret pathError }
+		previous, known = self.assets[key]
+		if known
+		{
+			same = len(previous) == len(data)
+			if same { for index, value = previous { if data[index] != value { same = false; break } } }
+			if !same { self.valid = false; ret error("conflicting captured asset '" + path + "'") }
+			ret nil
+		}
+		if self.sealed { self.valid = false; ret error("asset acquired after input freeze: '" + path + "'") }
+		self.assets[key] = self.copyAsset(data)
+		append(self.assetOrder, key)
+		ret nil
+	}
+	fn copyAsset(data:[]byte) []byte
+	{
+		out = bytes(len(data))
+		for i, value = data { out[i] = value }
+		ret out
+	}
+	fn readAsset(path:string) []byte, error
+	{
+		key, pathError = self.key(path)
+		if pathError != nil { self.valid = false; ret nil, pathError }
+		previous, known = self.assets[key]
+		if known { ret self.copyAsset(previous), nil }
+		if self.sealed { self.valid = false; ret nil, error("asset acquired after input freeze: '" + path + "'") }
+		data, readError = os.ReadfileBytes(path)
+		if readError != nil { self.valid = false; ret nil, readError }
+		captureError = self.captureAsset(path, data)
+		if captureError != nil { ret nil, captureError }
+		ret data, nil
+	}
+	// Bound assets retain the lookup observations used by library validation,
+	// including when the same source snapshot is analysed more than once.
+	fn readBoundAsset(path:string) []byte, string, int64, error
+	{
+		key, pathError = self.key(path)
+		if pathError != nil { self.valid = false; ret nil, "", 0, pathError }
+		binding, known = self.assetBindings[key]
+		if known { ret self.copyAsset(self.assets[key]), binding, self.assetModified[key], nil }
+		if self.sealed { self.valid = false; ret nil, "", 0, error("asset binding acquired after input freeze: '" + path + "'") }
+		binding, bindingError = os.Realpath(path)
+		if bindingError != nil { self.valid = false; ret nil, "", 0, bindingError }
+		data, info, readError = os.ReadfileBytesInfo(binding)
+		if readError != nil { self.valid = false; ret nil, "", 0, readError }
+		after, afterError = os.StatInfo(binding)
+		currentBinding, currentError = os.Realpath(path)
+		if afterError != nil or currentError != nil or currentBinding != binding or
+			!info.IsRegular() or !after.IsRegular() or info.Device != after.Device or info.Inode != after.Inode or
+			info.Size != after.Size or info.Size != len(data) or info.Modified != after.Modified or info.Changed != after.Changed
+		{
+			self.valid = false
+			ret nil, "", 0, error("asset changed during binding acquisition: '" + path + "'")
+		}
+		// A prior raw acquisition cannot be relabelled with different bytes.
+		captureError = self.captureAsset(path, data)
+		if captureError != nil { ret nil, "", 0, captureError }
+		self.assetBindings[key] = binding
+		self.assetModified[key] = info.Modified / 1000000000
+		ret data, binding, self.assetModified[key], nil
+	}
+}

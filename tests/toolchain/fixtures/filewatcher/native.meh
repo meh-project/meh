@@ -1,0 +1,176 @@
+@mod filewatcher
+@inc os
+@inc test
+
+mut fwFixtureFDs:[]int64
+mut fwFixtureChanges:int64
+mut fwFixtureFailAt:int64
+mut fwFixturePollMode:int64
+mut fwFixturePollCalls:int64
+mut fwFixturePollTimeouts:[]int64
+mut fwFixtureClock:uint64
+
+fn fwOpenVnode(path:string) int64, error
+{
+	fd, e = fwFixtureRealOpen(path)
+	if e == nil { append(fwFixtureFDs, fd) }
+	ret fd, e
+}
+fn fwKqueueChange(state:watcherState, fd:int64, token:int64) error
+{
+	fwFixtureChanges += 1
+	if fwFixtureFailAt > 0 and fwFixtureChanges == fwFixtureFailAt { ret error("injected kevent registration failure") }
+	ret fwFixtureRealChange(state, fd, token)
+}
+fn fwFixtureNow() uint64
+{
+	if fwFixturePollMode != 0 { ret fwFixtureClock }
+	ret runtimeMonotonic()
+}
+fn fwKqueuePoll(state:watcherState, milliseconds:int64) int64
+{
+	if fwFixturePollMode == 0 { ret fwFixtureRealPoll(state, milliseconds) }
+	fwFixturePollCalls += 1
+	append(fwFixturePollTimeouts, milliseconds)
+	fwFixtureClock += uint(2000000)
+	if fwFixturePollMode == 1 { ret -4 }
+	if fwFixturePollMode == 2 { ret 1 }
+	if fwFixturePollMode == 3 { ret 0 }
+	if fwFixturePollCalls == 1 { ret -4 }
+	fwEnqueue(state, Modified, "injected", "", false, false)
+	ret 1
+}
+fn fwFixtureClosed(fds:[]int64) bool
+{
+	for fd = fds { if syscall(SyscallFcntl, uint(fd), FcntlGetFd, 0, 0, 0, 0) != -9 { ret false } }
+	ret true
+}
+fn fwFixtureDrop(path:string) []int64
+{
+	w, e = New()
+	if e != nil or w.Add(path) != nil { exit(1) }
+	out = new([]int64)
+	state = fwLookup(w.handle)
+	append(out, state.fd)
+	for watch = state.watches
+	{
+		append(out, watch.fd)
+		for child = watch.children { append(out, child.fd) }
+	}
+	ret out
+}
+fn fwFixtureConstruct(done:chan[Watcher])
+{
+	for i = 0; i < 8; i += 1
+	{
+		w, e = New()
+		if e != nil or w.Close() != nil { exit(1) }
+	}
+	w, e = New()
+	if e != nil { exit(1) }
+	done <- w
+}
+fn NativeFixture(path:string) int64
+{
+	t = new test.Tester
+	w, e = New()
+	t.expect(e == nil, "native watcher construction")
+	state = fwLookup(w.handle)
+	closeOnExec, e = syscallDescriptorCloseOnExec(state.fd)
+	t.expect(e == nil and closeOnExec, "queue descriptor close-on-exec")
+	for failAt = 1; failAt <= 2; failAt += 1
+	{
+		fwFixtureFDs = new([]int64)
+		fwFixtureChanges = 0
+		fwFixtureFailAt = failAt
+		t.expect(w.Add(path) != nil, "registration failure is reported")
+		t.expect(len(state.watches) == 0, "failed watch is not published")
+		t.expect(len(fwFixtureFDs) == failAt, "root and child registration failures exercised")
+		t.expect(fwFixtureClosed(fwFixtureFDs), "registration rollback closes every opened vnode")
+	}
+	fwFixtureFailAt = 0
+	fwFixtureFDs = new([]int64)
+	t.expect(w.Add(path) == nil, "registration succeeds after rollback")
+	for fd = fwFixtureFDs
+	{
+		cloexec, e = syscallDescriptorCloseOnExec(fd)
+		t.expect(e == nil and cloexec, "vnode descriptor close-on-exec")
+	}
+	oldToken = state.watches[0].token
+	t.expect(w.Remove(path) == nil, "remove registered directory")
+	t.expect(fwFixtureClosed(fwFixtureFDs), "remove closes root and child descriptors")
+	t.expect(w.Add(path) == nil, "re-add directory")
+	watch = state.watches[0]
+	// Deliberately reuse a current descriptor with the old watch's token.
+	data = syscallListData(state.buffer)
+	for i = 0; i < fwKeventSize; i += 1 { rawStore8(data, i, 0) }
+	rawStore64(data, 0, watch.children[0].fd)
+	rawStore64(data, fwKeventTokenOffset, oldToken)
+	rawStore32(data, fwKeventNotesOffset, fwNoteWrite)
+	fwKqueueDecode(state, 1)
+	t.expect(fwDequeue(state) == nil, "stale watch token cannot target reused descriptor")
+	oldChildToken = watch.children[0].token
+	fwReleaseChildren(watch.children)
+	t.expect(fwRegisterChildren(state, watch) == nil, "refresh child registrations")
+	rawStore64(data, 0, watch.children[0].fd)
+	rawStore64(data, fwKeventTokenOffset, oldChildToken)
+	fwKqueueDecode(state, 1)
+	t.expect(fwDequeue(state) == nil, "stale child token cannot target refreshed descriptor")
+	rawStore64(data, fwKeventTokenOffset, watch.children[0].token)
+	fwKqueueDecode(state, 1)
+	t.expect(fwDequeue(state) != nil, "current child token delivers")
+	for mode = 1; mode <= 2; mode += 1
+	{
+		fwFixturePollMode = mode
+		fwFixtureClock = 0
+		fwFixturePollCalls = 0
+		fwFixturePollTimeouts = new([]int64)
+		event, e = w.Next(5)
+		t.expect(e == nil and event == nil, "interrupts and irrelevant wakes expire at original deadline")
+		t.expect(fwFixturePollCalls == 3, "deadline bounds retry count")
+		t.expect(fwFixturePollTimeouts[0] == 5 and fwFixturePollTimeouts[1] == 3 and fwFixturePollTimeouts[2] == 1, "remaining timeout decreases")
+	}
+	fwFixturePollMode = 1
+	fwFixturePollCalls = 0
+	event, e = w.Next(0)
+	t.expect(e == nil and event == nil and fwFixturePollCalls == 1, "interrupted nonblocking poll does not retry forever")
+	fwFixturePollMode = 3
+	fwFixturePollTimeouts = new([]int64)
+	event, e = w.Next(9223372036854775807)
+	t.expect(e == nil and event == nil and fwFixturePollTimeouts[0] == 9223372036854775807, "large timeout is not truncated")
+	fwFixturePollMode = 4
+	fwFixturePollCalls = 0
+	event, e = w.Next(-1)
+	t.expect(e == nil and event != nil and event.Path == "injected", "infinite wait survives interruption")
+	fwFixturePollMode = 0
+	queueFD = state.fd
+	fds = new([]int64)
+	append(fds, queueFD)
+	for watch = state.watches
+	{
+		append(fds, watch.fd)
+		for child = watch.children { append(fds, child.fd) }
+	}
+	t.expect(w.Close() == nil and fwFixtureClosed(fds), "close releases queue and all vnode descriptors")
+	t.expect(event.Path == "injected", "returned event outlives watcher close")
+	t.expect(watchers == nil, "last close releases registry")
+	fds = fwFixtureDrop(path)
+	t.expect(fwFixtureClosed(fds), "dropping watcher without Close releases descriptors")
+	t.expect(watchers == nil, "dropping last watcher releases registry")
+	done = new chan[Watcher](16)
+	for i = 0; i < 16; i += 1 { task = co fwFixtureConstruct(done); detach(task) }
+	ids = new(map[uint64]bool)
+	handles = new([]Watcher)
+	for i = 0; i < 16; i += 1
+	{
+		handle = <-done
+		t.expect(!ids[handle.handle], "concurrent constructors have unique live handles")
+		ids[handle.handle] = true
+		append(handles, handle)
+	}
+	for handle = handles { t.expect(handle.Close() == nil, "concurrent constructor handle closes") }
+	t.expect(watchers == nil, "concurrent constructors release last registry")
+	fwFixtureFDs = nil
+	fwFixturePollTimeouts = nil
+	ret t.summary("filewatcher native boundaries")
+}

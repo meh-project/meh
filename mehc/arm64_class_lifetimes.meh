@@ -1,0 +1,343 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+@inc macho
+
+fn arm64ClassDeallocSymbol(className:string) string
+{
+	ret "_meh.dealloc." + arm64LabelComponent(className)
+}
+
+fn arm64ClassReleasable(t:SType, s:Arm64State) bool
+{
+	if t == nil or t.kind != TK.Struct { ret false }
+	value, known = s.classReleasable[t.name]
+	if known { ret value }
+	// Registries are complete before these queries. Cache only a finished root
+	// traversal: a recursive success can depend on its caller's visited types.
+	value = arm64ClassFieldsReleasable(t, s, new([]string))
+	s.classReleasable[t.name] = value
+	ret value
+}
+
+fn arm64ClassFieldsReleasable(t:SType, s:Arm64State, visited:[]string) bool
+{
+	if !arm64ClassType(t, s) { ret false }
+	name = arm64ClassName(t, s)
+	for seen = visited { if seen == name { ret true } }
+	append(visited, name)
+	for field = arm64OwningFields(arm64ClassInfo(t, s))
+	{
+		// Channel fields are manually freed pointers, matching LLVM.
+		if field.typ.kind == TK.Chan or field.typ.kind == TK.Buffer or arm64SyncType(field.typ) { continue }
+		if arm64CaptureTupleType(field.typ, s) { continue }
+		if arm64ValueType(field.typ) or arm64ScalarFloatType(field.typ) or arm64StringType(field.typ) or arm64InterfaceReferenceType(field.typ, s) or arm64CollectionFieldsReleasable(field.typ, s, visited) { continue }
+		if !arm64ClassFieldsReleasable(field.typ, s, visited) and !arm64PlainStructFieldsReleasable(field.typ, s, visited) { ret false }
+	}
+	ret true
+}
+
+fn arm64UseClassDealloc(t:SType, s:Arm64State)
+{
+	if arm64CaptureTupleType(t, s)
+	{
+		for index = 0; index < arm64TupleLaneCount(t); index += 1 { arm64UseClassDealloc(arm64TupleElement(t, index, s), s) }
+		ret
+	}
+	if t != nil and t.kind == TK.Chan { arm64UseClassDealloc(arm64ChannelElement(t, s), s); ret }
+	if arm64InterfaceReferenceType(t, s) { s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true; ret }
+	if arm64CollectionType(t)
+	{
+		if arm64MapType(t) { arm64UseClassDealloc(arm64MapValueFor(t, s), s) }
+		else { arm64UseClassDealloc(arm64ListElementFor(t, s), s) }
+		ret
+	}
+	if !arm64ClassType(t, s) and !arm64PlainStructType(t, s) { ret }
+	name = arm64ClassName(t, s)
+	if arm64PlainStructType(t, s) { name = arm64StructName(t, s) }
+	if s.usedDeallocs[name] { ret }
+	s.usedDeallocs[name] = true
+	for field = arm64OwningFields(arm64ClassInfo(t, s))
+	{
+		arm64UseClassDealloc(field.typ, s)
+	}
+}
+
+fn arm64ReleaseClass(t:SType, s:Arm64State) string
+{
+	ret arm64CodeText(arm64ReleaseClassCode(t, s))
+}
+
+fn arm64OwnedClass(n:Node, s:Arm64State) bool
+{
+	if arm64OwnershipBuiltin(n) { ret true }
+	if n.kind == N.Call and n.text == "rawWrap" { ret true }
+	if n.kind == N.Call and n.text == "rawLoad" and arm64ClassType(arm64ExprType(n, s), s) { ret true }
+	if n.kind == N.MatchExpr { ret true }
+	if arm64ChannelReceive(n, s) or arm64OwnedClassField(n, s) { ret true }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64OwnedClass(n.parts[0], s) }
+	if arm64MapReadOwned(n, s) or arm64OwnedListRead(n, s) { ret true }
+	if n.kind == N.New or n.kind == N.NilLit { ret true }
+	if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect
+	{
+		sig = arm64CallSignature(n, s)
+		if sig == nil { ret false }
+		if len(sig.resultNames) != 1 or !HasPrefix(sig.resultNames[0], "borrow(") { ret true }
+		ret arm64ProtectedClassBorrowResult(n, sig, s)
+	}
+	ret false
+}
+
+fn arm64ConsumesClassParameter(sig:FnSig, index:int64, s:Arm64State) bool
+{
+	ret sig != nil and sig.ownership != "manual" and !arm64CExtern(sig) and index < len(sig.params) and
+		(sig.params[index].ownership == "take:" or !arm64CollectionParametersBorrowed(sig, s)) and
+		arm64ClassReleasable(sig.params[index], s) and sig.params[index].ownership != "borrow:" and !arm64BorrowedResultParameter(sig, index)
+}
+
+fn arm64CleanupClassOperandCode(n:Node, s:Arm64State, offset:int64, resultOffset:int64, rooted:bool) Arm64Code
+{
+	cleanup = arm64ReleaseClassTemporaryCode(n, s)
+	if rooted and (s.currentSignature == nil or s.currentSignature.ownership != "manual") { cleanup = arm64ReleaseClassCode(arm64ExprType(n, s), s) }
+	ret arm64PreserveTemporaryResultCode(cleanup, offset, resultOffset, s)
+}
+
+fn arm64ClassArgumentReference(n:Node, t:SType, sig:FnSig, s:Arm64State) bool
+{
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64ClassArgumentReference(n.parts[0], t, sig, s) }
+	if sig == nil or arm64CExtern(sig) or s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret false }
+	if t.ownership == "take:" { ret false }
+	// Named locals and parameters remain rooted throughout the call. Members
+	// and fresh expressions need a call reference across nested argument calls.
+	if n.kind == N.Name or n.kind == N.NilLit { ret false }
+	ret arm64ClassReleasable(t, s)
+}
+
+fn arm64ProtectedClassBorrowResult(n:Node, sig:FnSig, s:Arm64State) bool
+{
+	if arm64CExtern(sig) { ret arm64CProtectedBorrowResult(sig, s) }
+	ret arm64DirectBorrowResultOwned(n, sig, s)
+}
+
+fn arm64MarkClassDeinit(t:SType, s:Arm64State, reachable:map[string]bool, visited:map[string]bool)
+{
+	if arm64ManagedPairTuple(t, s)
+	{
+		for index = 0; index < 2; index += 1 { arm64MarkClassDeinit(arm64ResolvedPairTupleElement(t, index, s), s, reachable, visited) }
+		ret
+	}
+	if t != nil and t.kind == TK.Chan { arm64MarkClassDeinit(arm64ChannelElement(t, s), s, reachable, visited); ret }
+	if arm64PlainStructType(t, s)
+	{
+		name = arm64StructName(t, s)
+		if visited[name] { ret }
+		visited[name] = true
+		for field = arm64OwningFields(arm64ClassInfo(t, s)) { arm64MarkClassDeinit(field.typ, s, reachable, visited) }
+		ret
+	}
+	if arm64CollectionType(t)
+	{
+		if !arm64CollectionReleasable(t, s) { ret }
+		if arm64MapType(t) { arm64MarkClassDeinit(arm64MapValueFor(t, s), s, reachable, visited) }
+		else { arm64MarkClassDeinit(arm64ListElementFor(t, s), s, reachable, visited) }
+		ret
+	}
+	if !arm64ClassReleasable(t, s) { ret }
+	name = arm64ClassName(t, s)
+	if visited[name] { ret }
+	visited[name] = true
+	methodKey = s.methodKeys[name + ".deinit"]
+	if len(methodKey) > 0 { arm64MarkReachable(methodKey, s.functions, reachable) }
+	for field = arm64OwningFields(arm64ClassInfo(t, s))
+	{
+		arm64MarkClassDeinit(field.typ, s, reachable, visited)
+	}
+}
+
+fn arm64MarkClassArgumentDeinits(n:Node, s:Arm64State, reachable:map[string]bool)
+{
+	if n.kind != N.Call and n.kind != N.MemberCall and n.kind != N.CallIndirect and n.kind != N.New { ret }
+	call = arm64FunctionInvokeCall(n, s)
+	if call == nil { call = n }
+	sig = arm64CallSignature(call, s)
+	shift = int64(0)
+	if n.kind == N.New
+	{
+		name = arm64ClassName(arm64ExprType(n, s), s)
+		sig = s.signatures[s.methodKeys[name + ".init"]]
+		shift = 1
+	}
+	if sig == nil { ret }
+	if call.kind == N.MemberCall and arm64ClassType(arm64ExprType(call.parts[0], s), s)
+	{
+		shift = 1
+		if len(sig.params) > 0 and arm64ClassArgumentReference(call.parts[0], sig.params[0], sig, s) { arm64MarkClassDeinit(sig.params[0], s, reachable, s.reachableDeinitTypes) }
+	}
+	arguments = arm64CallArguments(call)
+	for i = 0; i < len(arguments) and i + shift < len(sig.params); i += 1
+	{
+		t = sig.params[i + shift]
+		if arm64ClassArgumentReference(arguments[i], t, sig, s) { arm64MarkClassDeinit(t, s, reachable, s.reachableDeinitTypes) }
+	}
+}
+
+// Until general retain/release handling is present, free must not destroy an
+// object that has escaped through an unretained alias. Field access and free
+// and nil tests leave its single owner intact; other uses exclude this path.
+fn arm64ClassOwnerUse(n:Node, name:string) bool
+{
+	if n.kind == N.Binary and len(n.parts) == 2 and (n.text == "==" or n.text == "!=")
+	{
+		left = n.parts[0]
+		right = n.parts[1]
+		for left.kind == N.Group and len(left.parts) == 1 { left = left.parts[0] }
+		for right.kind == N.Group and len(right.parts) == 1 { right = right.parts[0] }
+		if left.kind == N.Name and left.text == name and right.kind == N.NilLit or right.kind == N.Name and right.text == name and left.kind == N.NilLit { ret true }
+	}
+	if n.kind == N.Name and n.boundGlobal == "" and n.text == name { ret false }
+	if n.kind == N.Member and len(n.parts) == 1 and n.parts[0].kind == N.Name and n.parts[0].text == name { ret true }
+	if n.kind == N.Call and n.text == "free" and len(n.parts) == 1 and n.parts[0].kind == N.Name and n.parts[0].text == name { ret true }
+	for child = n.parts { if !arm64ClassOwnerUse(child, name) { ret false } }
+	for child = n.extra { if !arm64ClassOwnerUse(child, name) { ret false } }
+	for child = n.more { if !arm64ClassOwnerUse(child, name) { ret false } }
+	for child = n.tail { if !arm64ClassOwnerUse(child, name) { ret false } }
+	ret true
+}
+
+fn arm64FreshClassResult(n:Node, s:Arm64State) bool
+{
+	if n.kind == N.Return and (len(n.parts) != 1 or n.parts[0].kind != N.New or !arm64FreshClassValue(n.parts[0], s)) { ret false }
+	for child = n.parts { if !arm64FreshClassResult(child, s) { ret false } }
+	for child = n.extra { if !arm64FreshClassResult(child, s) { ret false } }
+	for child = n.more { if !arm64FreshClassResult(child, s) { ret false } }
+	for child = n.tail { if !arm64FreshClassResult(child, s) { ret false } }
+	ret true
+}
+
+fn arm64FreshClassValue(n:Node, s:Arm64State) bool
+{
+	if n.kind == N.NilLit { ret true }
+	if n.kind == N.New
+	{
+		className = arm64ClassName(arm64ExprType(n, s), s)
+		methodKey = s.methodKeys[className + ".init"]
+		if len(methodKey) == 0 { ret true }
+		method = s.functions[methodKey]
+		ret method != nil and method.kind == N.Function and arm64ClassOwnerUse(method, "self")
+	}
+	if n.kind == N.Call
+	{
+		function = s.functions[n.text]
+		ret function != nil and function.kind == N.Function and arm64FreshClassResult(function, s)
+	}
+	ret false
+}
+
+fn arm64ClassOwnerDeclarations(n:Node, name:string, s:Arm64State) int64
+{
+	count = int64(0)
+	if n.kind == N.VarDecl and n.boundGlobal == "" and n.text == name
+	{
+		if len(n.parts) != 1 or !arm64FreshClassValue(n.parts[0], s) { ret 2 }
+		count = 1
+	}
+	for child = n.parts { count += arm64ClassOwnerDeclarations(child, name, s) }
+	for child = n.extra { count += arm64ClassOwnerDeclarations(child, name, s) }
+	for child = n.more { count += arm64ClassOwnerDeclarations(child, name, s) }
+	for child = n.tail { count += arm64ClassOwnerDeclarations(child, name, s) }
+	ret count
+}
+
+fn arm64ClassSingleOwner(n:Node, s:Arm64State) bool
+{
+	if arm64FreshClassValue(n, s) { ret true }
+	if n.kind != N.Name or arm64LocalNodeType(n, s) == nil { ret false }
+	for parameter = s.currentFunction.extra { if parameter.text == n.text { ret false } }
+	ret arm64ClassOwnerDeclarations(s.currentFunction, n.text, s) == 1 and arm64ClassOwnerUse(s.currentFunction, n.text)
+}
+
+// Fields need matching ownership on stores before destruction can release them.
+fn arm64FreeClassCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	t = arm64ExprType(n.parts[0], s)
+	className = arm64ClassName(t, s)
+	info = arm64ClassInfo(t, s)
+	for field = arm64OwningFields(info)
+	{
+		if field.typ.kind != TK.Chan and field.typ.kind != TK.Buffer and !arm64SyncType(field.typ) and !arm64ValueType(field.typ) and !arm64ScalarFloatType(field.typ) and !arm64StringType(field.typ) and !arm64InterfaceReferenceType(field.typ, s) and !arm64CollectionReleasable(field.typ, s) and !arm64ClassReleasable(field.typ, s) and !arm64PlainStructType(field.typ, s) and !arm64CaptureTupleType(field.typ, s)
+		{
+			s.error = "Darwin/arm64 direct backend cannot free class '" + className + "' with managed field '" + field.name + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+	}
+	ownedSlot = n.text2 == "manual-owned-free" and s.currentSignature.ownership == "manual"
+	if arm64OwnershipBuiltin(n.parts[0]) and n.parts[0].text != "share" and n.parts[0].parts[0].kind == N.Member { ownedSlot = true }
+	if n.parts[0].kind == N.Name and arm64LocalNodeType(n.parts[0], s) != nil
+	{
+		slot = arm64Slot(s, n.parts[0].text)
+		_, borrowed = s.borrowedReferenceSlots[slot]
+		ownedSlot = ownedSlot or (s.referenceSlots[slot] != nil and !borrowed)
+	}
+	// Calls return an owned reference unless their result is borrowed. It may
+	// alias an argument: freeing the result releases only that owned reference.
+	value = n.parts[0]
+	for value.kind == N.Group and len(value.parts) == 1 { value = value.parts[0] }
+	ownedCall = (value.kind == N.Call or value.kind == N.MemberCall or value.kind == N.CallIndirect) and arm64OwnedClass(value, s)
+	if !ownedSlot and !ownedCall and !arm64ClassSingleOwner(n.parts[0], s)
+	{
+		s.error = "Darwin/arm64 direct backend requires a fresh single-owner value to free class '" + className + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret new Arm64Code
+	}
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	arm64CodeAppend(code, arm64ReleaseClassCode(t, s))
+	if n.parts[0].kind == N.Name and arm64LocalNodeType(n.parts[0], s) != nil
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), (arm64Slot(s, n.parts[0].text) * 8), s))
+	}
+	ret code
+}
+
+fn arm64ClassDeallocs(s:Arm64State, aliases:map[string]string) []arm64obj.OutputSection, []macho.Symbol, error
+{
+	sections = new([]arm64obj.OutputSection); symbols = new([]macho.Symbol)
+	for className, used = s.usedDeallocs
+	{
+		if !used { continue }
+		symbol = arm64ClassDeallocSymbol(className); info = s.structInfos[className]
+		methodKey = s.methodKeys[className + ".deinit"]; deinit = ""
+		if len(methodKey) > 0 { deinit = arm64Symbol(methodKey, s.signatures[methodKey], s.primaryModule) }
+		body = arm64ClassDeallocCode(info, symbol, deinit, s)
+		if len(s.error) > 0 { ret nil, nil, error(s.error) }
+		entryAliases = new([]string); alias = aliases[className]
+		if len(alias) > 0 { append(entryAliases, alias) }
+		section = arm64GeneratedTextSection()
+		err = arm64AppendGeneratedFunctionAliases(section, symbol, entryAliases, body)
+		if err != nil { ret nil, nil, err }
+		if s.usesCoroutines
+		{
+			finish = symbol + ".finish"
+			remaining = arm64ClassTeardownCode(info, finish, "", s, true)
+			if len(s.error) > 0 { ret nil, nil, error(s.error) }
+			err = arm64AppendGeneratedFunctionAliases(section, finish, new([]string), remaining)
+			if err != nil { ret nil, nil, err }
+		}
+		if len(alias) > 0
+		{
+			binding = new macho.Symbol; binding.name = alias; binding.kind = macho.SymbolSection; binding.external = true
+			append(symbols, binding)
+		}
+		append(sections, section)
+	}
+	ret sections, symbols, nil
+}
+
+// Reading a field from an owned temporary also consumes that receiver.
+// Managed field values keep a separate reference before the receiver expires.
+fn arm64OwnedClassField(n:Node, s:Arm64State) bool
+{
+	if n.kind != N.Member or len(n.parts) != 1 { ret false }
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret false }
+	t = arm64ExprType(n.parts[0], s)
+	ret arm64ClassReleasable(t, s) and arm64OwnedClass(n.parts[0], s) or arm64PlainStructType(t, s) and arm64OwnedStruct(n.parts[0], s)
+}

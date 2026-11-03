@@ -1,0 +1,130 @@
+@inc test
+@inc macho
+@inc macholink
+@inc object
+@inc strings
+
+fn debugInput() macholink.Unit
+{
+	input = new macho.Object
+	text = new macho.Section("__TEXT", "__text"); text.flags = 0x80000400; text.alignment = 2
+	text.data = [byte(0), 0, 128, 82, 192, 3, 95, 214, 0, 0, 128, 82, 192, 3, 95, 214]
+	append(input.sections, text)
+	debug = new macho.Section("__DWARF", "__debug_info"); debug.flags = 0x02000000; debug.data = bytes(8)
+	relocation = new macho.Relocation; relocation.kind = macho.RelocUnsigned; relocation.length = 3; relocation.external = true; relocation.target = 1
+	append(debug.relocations, relocation); append(input.sections, debug)
+	main = new macho.Symbol; main.name = "_main"; main.kind = macho.SymbolSection; main.section = 1; main.external = true
+	dead = new macho.Symbol; dead.name = "_dead"; dead.kind = macho.SymbolSection; dead.section = 1; dead.value = 8; dead.external = true
+	append(input.symbols, main); append(input.symbols, dead)
+	ret new macholink.Unit("debug-control.o", input)
+}
+
+fn debugOptions() macholink.LinkImageOptions
+{
+	options = new macholink.LinkImageOptions; options.symbolPolicy = macholink.SymbolsAll; options.debugMap = true; options.deadStrip = true
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, byte(i + 1)) }
+	ret options
+}
+
+fn testDebugMapPolicy(t:test.Tester)
+{
+	unit = debugInput(); inputs = [macholink.ObjectInput(unit)]; options = debugOptions()
+	options.debugMap = false
+	data, e = macholink.LinkImage(inputs, options); t.expect(data == nil and e != nil, "debug inputs require an explicit map policy")
+	options.debugMap = true; options.symbolPolicy = macholink.SymbolsNone
+	data, e = macholink.LinkImage(inputs, options); t.expect(data == nil and e != nil, "debug maps require retained symbols")
+}
+
+fn testDebugReferencesDoNotRetainCode(t:test.Tester)
+{
+	unit = debugInput(); data, e = macholink.LinkImage([macholink.ObjectInput(unit)], debugOptions())
+	t.expect(e == nil, "link object-backed debug map"); if e != nil { eprintln("debug map link: {}", e.str()); ret }
+	image, e = object.ParseMachOImage(data); t.expect(e == nil, "decode debug image"); if e != nil { ret }
+	function = false; objectRecord = false; size = false
+	for symbol = image.symbols
+	{
+		t.expect(symbol.name != "_dead", "debug-only reference does not retain dead body")
+		if symbol.type == 0x24 and symbol.name == "_main" { function = true }
+		if symbol.type == 0x24 and len(symbol.name) == 0 and symbol.value == 8 { size = true }
+		if symbol.type == 0x66 and symbol.name == unit.name and symbol.value == 0 { objectRecord = true }
+	}
+	for section = image.sections { t.expect(section.segment != "__DWARF", "DWARF stays in original object") }
+	t.expect(function and size and objectRecord, "object reference and complete function range are encoded")
+	t.equal(len(unit.object.sections), 2, "input section list remains intact")
+	t.equal(len(unit.object.sections[1].relocations), 1, "input debug relocations remain intact")
+}
+
+fn testRuntimeCannotAddressDebugData(t:test.Tester)
+{
+	unit = debugInput(); pointer = new macho.Section("__DATA", "__data"); pointer.flags = 0x10000000; pointer.data = bytes(8)
+	debug = new macho.Symbol; debug.name = "debug_location"; debug.kind = macho.SymbolSection; debug.section = 2
+	append(unit.object.symbols, debug)
+	relocation = new macho.Relocation; relocation.kind = macho.RelocUnsigned; relocation.length = 3; relocation.external = true; relocation.target = 2
+	append(pointer.relocations, relocation); append(unit.object.sections, pointer)
+	data, e = macholink.LinkImage([macholink.ObjectInput(unit)], debugOptions())
+	t.expect(data == nil and e != nil, "runtime reference into debug metadata is rejected")
+	if e != nil { t.expect(strings.Contains(e.str(), "cannot be addressed as ordinary data"), "metadata reference diagnostic") }
+}
+
+fn debugWireSymbol(name:string, kind:int64, section:int64, value:uint64) object.MachOImageSymbol
+{
+	symbol = new object.MachOImageSymbol; symbol.name = name; symbol.type = kind; symbol.section = section; symbol.value = value
+	ret symbol
+}
+
+fn debugWireImage() object.MachOImage
+{
+	image = new object.MachOImage; high = uint64(1) << 63
+	section = new object.MachOImageSection; section.address = high; section.size = 64; append(image.sections, section)
+	image.symbols = [debugWireSymbol("/source/", 0x64, 0, 0), debugWireSymbol("control.meh", 0x64, 0, 0),
+		debugWireSymbol("control.o", 0x66, 0, high + 7), debugWireSymbol("_first", 0x24, 1, high + 4),
+		debugWireSymbol("", 0x24, 0, 8), debugWireSymbol("_static", 0x26, 1, high + 20),
+		debugWireSymbol("_global", 0x20, 0, 0), debugWireSymbol("", 0x64, 1, 0),
+		debugWireSymbol("_global", 15, 1, high + 32), debugWireSymbol("legacy", 0x24, 0, 0)]
+	image.symbols[2].descriptor = 1
+	ret image
+}
+
+fn testDecodeObjectDebugMap(t:test.Tester)
+{
+	image = debugWireImage(); debug, e = object.DecodeMachODebugMapLimit(image, 4)
+	t.expect(e == nil, "decode bounded debug map"); if e != nil { ret }
+	t.equal(len(debug.objects), 1, "one object group"); unit = debug.objects[0]
+	t.equalStr(unit.path, "control.o", "object path"); t.equalStr(unit.source, "/source/control.meh", "source directory and file")
+	t.expect(unit.timestamp == (uint64(1) << 63) + 7, "unsigned object timestamp")
+	t.equal(unit.record, 2, "object record index"); t.equal(unit.endRecord, 7, "closing source marker")
+	t.equal(len(unit.symbols), 3, "function and data entries")
+	t.equal(unit.symbols[0].endRecord, 4, "paired function end index")
+	t.expect(unit.symbols[0].address == (uint64(1) << 63) + 4 and unit.symbols[0].size == 8, "unsigned function range")
+	t.expect(unit.symbols[2].resolved and unit.symbols[2].address == (uint64(1) << 63) + 32, "global resolved from native definition")
+	t.expect(image.symbols[6].value == 0, "resolution does not modify raw STABS")
+	debug, e = object.DecodeMachODebugMapLimit(image, 3); t.expect(debug == nil and e != nil, "combined object/symbol budget")
+	debug, e = object.DecodeMachODebugMapLimit(image, -1); t.expect(debug == nil and e != nil, "negative budget")
+	empty = new object.MachOImage; empty.symbols = [debugWireSymbol("legacy", 0x20, 0, 0)]
+	debug, e = object.DecodeMachODebugMapLimit(empty, 0); t.expect(e == nil and len(debug.objects) == 0, "legacy records do not allocate object-map entries")
+	image.symbols[8].name = "_other"
+	debug, e = object.DecodeMachODebugMap(image); t.expect(e == nil, "missing global definition remains inspectable")
+	if e == nil { t.expect(!debug.objects[0].symbols[2].resolved, "missing global address is explicit") }
+}
+
+fn testRejectMalformedDebugMaps(t:test.Tester)
+{
+	for invalid = ["size", "address", "section", "orphan", "nested", "missing", "object", "data", "boundary", "ambiguous", "nil", "extent"]
+	{
+		image = debugWireImage()
+		if invalid == "size" { image.symbols[4].value = uint64(0) - 1 }
+		if invalid == "address" { image.symbols[3].value = uint64(0) - 1 }
+		if invalid == "section" { image.symbols[3].section = 0 }
+		if invalid == "orphan" { image.symbols[3].name = "" }
+		if invalid == "nested" { image.symbols[4].name = "nested" }
+		if invalid == "missing" { image.symbols[4].type = 0x80 }
+		if invalid == "object" { image.symbols[2].name = "" }
+		if invalid == "data" { image.symbols[5].value = uint64(0) - 1 }
+		if invalid == "boundary" { image.symbols[4].type = 0x64 }
+		if invalid == "ambiguous" { append(image.symbols, debugWireSymbol("_global", 15, 1, (uint64(1) << 63) + 36)) }
+		if invalid == "nil" { image.symbols[3] = nil }
+		if invalid == "extent" { image.sections[0].address = uint64(0) - 1 }
+		debug, e = object.DecodeMachODebugMap(image)
+		t.expect(debug == nil and e != nil, "reject malformed debug map: " + invalid)
+	}
+}

@@ -1,0 +1,95 @@
+@mod mehc
+@dot os
+@dot strings
+@inc ar
+@inc binary
+@inc test
+
+const fixtureIdentity:string = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+fn diagnosticMessage(message:string) {}
+fn must(ok:bool) { if !ok { eprintln("cache kind fixture setup failed"); exit(2) } }
+fn load(path:string) []byte { data, e = ReadfileBytes(path); must(e == nil); ret data }
+fn put(path:string, text:string) { must(Writefile(path, text) == nil) }
+fn copy(data:[]byte) []byte { out = bytes(len(data)); for i, value = data { out[i] = value }; ret out }
+fn record(data:[]byte) BuildCacheRecord
+{
+	out = new BuildCacheRecord; out.identity = fixtureIdentity; out.artifact = data
+	out.header = strbytes("new header"); out.assembly = strbytes("new assembly")
+	ret out
+}
+fn boxed(data:[]byte) []byte
+{
+	a = ar.New(); append(a.members, ar.NewMember("member.o", data))
+	encoded, e = ar.Encode(a); must(e == nil); ret encoded
+}
+fn fixtureCase(t:test.Tester, root:string, label:string, triple:string, data:[]byte, role:int64, controls:[][]byte)
+{
+	path = root + "/member.o"; must(writeArtifactBytes(path, data, 0o644) == nil)
+	a = ar.New()
+	t.expect(populateArchive(a, [path], triple) == (role == 2), label + ": archiver requires relocatable members")
+	for wrapped = 0; wrapped < 2; wrapped += 1
+	{
+		payload = data; if wrapped == 1 { payload = boxed(data) }
+		for request = 0; request < 3; request += 1
+		{
+			expected = (wrapped == 0 and request == role and role != 2) or (wrapped == 1 and role == 2 and request == 2)
+			name = label + " wrapped=" + wrapped.str() + " requested=" + request.str()
+			library = request != 0; staticLibrary = request == 2
+			t.expect(cachedArtifactMatchesTarget(payload, triple, library, staticLibrary) == expected, name + ": admission")
+			cache = root + "/cache"; output = root + "/artifact"
+			baseline = record(controls[request]); incoming = record(payload)
+			must(publishOwnedBuildCache(cache, "artifact", baseline, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit))
+			entry = buildCacheRecordPath(cache, "artifact"); before = load(entry)
+			t.expect(publishOwnedBuildCache(cache, "artifact", incoming, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit) == expected, name + ": publication")
+			if !expected { t.expect(binary.Equal(load(entry), before), name + ": rejected publication preserves the prior record") }
+			// A correctly checksummed old record must still pass kind admission.
+			must(writeBuildCacheRecord(entry, incoming, buildCacheRecordDefaultLimit))
+			put(output, "previous image"); put(libraryHeaderPath(output), "previous header"); put(output + ".s", "previous assembly")
+			t.expect(cacheArtifactByIdentity(cache, "artifact", output, fixtureIdentity, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit, nil) == expected, name + ": restoration")
+			if expected { t.expect(binary.Equal(load(output), payload), name + ": restored exact image") }
+			else
+			{
+				t.expect(str(load(output)) == "previous image" and str(load(libraryHeaderPath(output))) == "previous header" and str(load(output + ".s")) == "previous assembly", name + ": rejected restoration preserves all public outputs")
+			}
+		}
+	}
+}
+fn main()
+{
+	t = new test.Tester; root = argv[0]; fixtures = argv[1]
+	for format = ["macho", "elf", "elf32", "pe"]
+	{
+		triple = "aarch64-apple-macos15.0"
+		if format == "elf" { triple = "x86_64-unknown-linux-gnu" }
+		if format == "elf32" { triple = "arm-unknown-linux-gnueabihf" }
+		if format == "pe" { triple = "x86_64-pc-windows-msvc" }
+		executable = load(fixtures + "/" + format + "-exe")
+		shared = load(fixtures + "/" + format + "-shared")
+		relocatable = load(fixtures + "/" + format + "-object")
+		controls = [executable, shared, boxed(relocatable)]
+		for role, data = [executable, shared, relocatable]
+		{ fixtureCase(t, root, format + " role=" + role.str(), triple, data, role, controls) }
+		if format == "elf" or format == "elf32"
+		{
+			for suffix = ["-pie", "-static-pie"]
+			{
+				name = format + suffix
+				fixtureCase(t, root, name, triple, load(fixtures + "/" + name), 0, controls)
+			}
+		}
+		if format == "elf"
+		{
+			// A valid ELF32 header carrying a 64-bit machine cannot match x86-64.
+			wrong = copy(load(fixtures + "/elf32-object")); wrong[18] = byte(62); wrong[19] = byte(0)
+			fixtureCase(t, root, "ELF32 with x86-64 machine", triple, wrong, -1, controls)
+		}
+		if format == "pe"
+		{
+			wrong = copy(shared)
+			pe = int64(wrong[60]) | (int64(wrong[61]) << 8) | (int64(wrong[62]) << 16) | (int64(wrong[63]) << 24)
+			wrong[pe + 22] = wrong[pe + 22] & byte(253)
+			fixtureCase(t, root, "PE without executable flag", triple, wrong, -1, controls)
+		}
+	}
+	if t.summary("cache artifact kinds") != 0 { exit(1) }
+}

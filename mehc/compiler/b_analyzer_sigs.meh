@@ -1,0 +1,542 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn validateDeclarationNames(nodes:[]Node, kind:string, owner:string)
+	{
+		seen = new(map[string]bool)
+		for node = nodes
+		{
+			if kind == "parameter" and node.text == "_" { continue }
+			if seen[node.text] { self.error("duplicate " + kind + " '" + node.text + "' in " + owner) }
+			seen[node.text] = true
+		}
+	}
+	fn parseParams(n:Node) []SType
+	{
+		self.validateDeclarationNames(n.extra, "parameter", n.text)
+		out = new([]SType)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			if isVariadicParam(ty)
+			{
+				ty = variadicListType(ty)
+			}
+			append(out, self.typeFromName(ty))
+		}
+		ret out
+	}
+	fn paramNames(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			append(out, ty)
+		}
+		ret out
+	}
+	fn resultNames(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(out, n.more[i].text)
+		}
+		ret out
+	}
+	fn parseRets(n:Node) []SType
+	{
+		out = new([]SType)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(out, self.typeFromName(n.more[i].text))
+		}
+		ret out
+	}
+	fn borrowResultParameter(n:Node, sig:FnSig) int64
+	{
+		sig.borrowResultParameters = new([]int64)
+		for result = 0; result < len(sig.resultNames); result += 1
+		{
+			source = IrBorrowResultSourceAt(sig, result)
+			index = int64(-1)
+			if len(source) > 0
+			{
+				for i = 0; i < len(n.extra); i += 1
+				{
+					if n.extra[i].text == source { index = i; break }
+				}
+			}
+			append(sig.borrowResultParameters, index)
+		}
+		if len(sig.resultNames) == 1 { ret sig.borrowResultParameters[0] }
+		ret -1
+	}
+	fn parseTypeParams(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.tparams); i += 1
+		{
+			append(out, n.tparams[i].text)
+		}
+		ret out
+	}
+	fn parseTypeConstraints(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.tparams); i += 1
+		{
+			append(out, n.tparams[i].text2)
+		}
+		ret out
+	}
+	fn validateTypeConstraints(n:Node)
+	{
+		self.validateDeclarationNames(n.tparams, "type parameter", n.text)
+		if len(n.tparams) > 0 { append(self.constraintUses, new ConstraintUse(n, self.regModule)) }
+	}
+	fn registerFunction(n:Node)
+	{
+		sig = new FnSig
+		sig.params = self.parseParams(n)
+		sig.results = self.parseRets(n)
+		sig.paramNames = self.paramNames(n)
+		sig.resultNames = self.resultNames(n)
+		sig.borrowResultParameter = self.borrowResultParameter(n, sig)
+		sig.typeParams = self.parseTypeParams(n)
+		sig.typeConstraints = self.parseTypeConstraints(n)
+		self.validateTypeConstraints(n)
+		if len(n.text2) > 0 { sig.ownership = n.text2 }
+		else { sig.ownership = self.moduleOwnership }
+		sig.unsafe = n.value != 0
+		sig.naked = n.naked
+		sig.noreturn = n.noreturn
+		sig.unchecked = n.unchecked
+		sig.section = DecodeString(n.section)
+		sig.align = n.align
+		if sig.naked or sig.noreturn or sig.unchecked or sig.section != "" or sig.align != 0
+		{
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error("freestanding function directives are only available for none/arm64")
+			}
+		}
+		if sig.unchecked and !sig.unsafe
+		{
+			self.error("@unchecked requires an @unsafe function")
+		}
+		if sig.align != 0 and (sig.align < 1 or (sig.align & (sig.align - 1)) != 0)
+		{
+			self.error("@align requires a positive power of two")
+		}
+		sig.isExtern = n.kind == N.ExternFn
+		if sig.isExtern
+		{
+			dynamic = self.dynlibExports(n.text)
+			for i = 0; i < len(sig.params); i += 1
+			{
+				if !dynamic and sig.params[i].kind == TK.Set
+				{
+					self.error("extern fn '" + n.text + "' cannot take a set parameter")
+				}
+			}
+			for i = 0; i < len(sig.results); i += 1
+			{
+				if !dynamic and sig.results[i].kind == TK.Set
+				{
+					self.error("extern fn '" + n.text + "' cannot return a set")
+				}
+				if !dynamic and sig.results[i].kind == TK.List
+				{
+					element = self.storedTypeFromName(listElementType(sig.results[i]))
+					scalar = element.kind == TK.Int or element.kind == TK.UInt or element.kind == TK.Float or element.kind == TK.Bool
+					managed = element.kind == TK.Str or element.kind == TK.Map or element.kind == TK.Set or element.kind == TK.List or element.kind == TK.Chan
+					classElem = false
+					if element.kind == TK.Struct
+					{
+						info, hasInfo = self.structs[element.name]
+						classElem = hasInfo and info.isClass
+					}
+					if element.kind != TK.Invalid and !scalar and !managed and !classElem
+					{
+						self.error("extern fn '" + n.text + "' cannot return a list of " + typeName(element) + " (no per-element release)")
+					}
+				}
+			}
+		}
+		sig.module = self.regModule
+		sig.source = n.source
+		key = n.text
+		if sig.module != "" and sig.module != "main"
+		{
+			key = sig.module + "." + n.text
+		}
+		self.functions[key] = sig
+		// A source declaration in an imported module may intentionally provide a
+		// compatibility forward for an intrinsic owned by another module. Keep
+		// the module-qualified entry authoritative while making dot-imported
+		// forwards available to bare calls.
+		if self.functions[n.text] == nil or (self.intrinsicModules[n.text] != "" and self.regModule != "runtime")
+		{
+			self.functions[n.text] = sig
+		}
+	}
+	fn registerStruct(n:Node)
+	{
+		n.text = self.declarationKey(n.text, self.regModule, self.typeDeclarationOwner(n.text))
+		if isIntrinsicTypeName(n.text)
+		{
+			self.error("type name '" + n.text + "' is reserved for a runtime intrinsic")
+			ret
+		}
+		info = new StructInfo
+		info.source = n.source
+		if info.source == "" { info.source = self.primaryPath }
+		info.line = n.line
+		info.isClass = n.kind == N.Class
+		info.isUnion = n.kind == N.Union
+		info.isVariant = n.kind == N.Variant
+		if !info.isVariant { self.validateDeclarationNames(n.extra, "field", n.text) }
+		self.validateDeclarationNames(n.tail, "method", n.text)
+		if info.isVariant
+		{
+			// Variant cases are kept separate from ordinary fields: only the
+			// active case's payload participates in value operations.
+			seenCases = new(map[string]bool)
+			for i = 0; i < len(n.extra); i += 1
+			{
+				c = n.extra[i]
+				self.validateDeclarationNames(c.extra, "payload field", n.text + "." + c.text)
+				if seenCases[c.text]
+				{
+					self.error("duplicate variant case '" + c.text + "' in " + n.text)
+				}
+				seenCases[c.text] = true
+				caseInfo = new VariantCaseInfo(c.text, i)
+				for j = 0; j < len(c.extra); j += 1
+				{
+					f = c.extra[j]
+					ty = ""
+					if len(f.parts) > 0
+					{
+						ty = f.parts[0].text
+					}
+					append(caseInfo.fields, new FieldInfo(f.text, self.typeFromName(ty)))
+					append(caseInfo.typeNames, ty)
+				}
+				append(info.variantCases, caseInfo)
+			}
+		}
+		if !info.isClass and len(n.tail) > 0
+		{
+			self.error("structs are pure data containers and cannot have methods; use class")
+		}
+		// Register first so a field whose type is this class resolves.
+		self.structs[n.text] = info
+		self.structModules[n.text] = self.regModule
+		for i = 0; i < len(n.extra); i += 1
+		{
+			f = n.extra[i]
+			ty = ""
+			if len(f.parts) > 0
+			{
+				ty = f.parts[0].text
+			}
+			append(info.fields, new FieldInfo(f.text, self.typeFromName(ty)))
+			append(info.fieldNames, ty)
+		}
+		methodList = new([]Node)
+		for i = 0; i < len(n.tail); i += 1
+		{
+			m = n.tail[i]
+			sig = new FnSig
+			sig.params = self.parseParams(m)
+			sig.results = self.parseRets(m)
+			sig.paramNames = self.paramNames(m)
+			sig.resultNames = self.resultNames(m)
+			sig.borrowResultParameter = self.borrowResultParameter(m, sig)
+			sig.typeParams = self.parseTypeParams(m)
+			sig.typeConstraints = self.parseTypeConstraints(m)
+			sig.ownership = self.moduleOwnership
+			if m.flag { sig.ownership = m.text2 }
+			sig.unsafe = m.value != 0
+			sig.unchecked = m.unchecked
+			self.validateTypeConstraints(m)
+			sig.module = self.regModule
+			sig.source = n.source
+			self.structs[n.text].methods[m.text] = sig
+			append(methodList, m)
+		}
+		self.methodNodes[n.text] = methodList
+	}
+	fn registerInterface(n:Node)
+	{
+		n.text = self.declarationKey(n.text, self.regModule, self.typeDeclarationOwner(n.text))
+		if isIntrinsicTypeName(n.text)
+		{
+			self.error("type name '" + n.text + "' is reserved for a runtime intrinsic")
+			ret
+		}
+		info = new InterfaceInfo
+		self.validateDeclarationNames(n.tail, "method", n.text)
+		for i = 0; i < len(n.tail); i += 1
+		{
+			m = n.tail[i]
+			sig = new FnSig
+			sig.params = self.parseParams(m)
+			sig.results = self.parseRets(m)
+			sig.paramNames = self.paramNames(m)
+			sig.resultNames = self.resultNames(m)
+			sig.borrowResultParameter = self.borrowResultParameter(m, sig)
+			sig.module = self.regModule
+			info.methods[m.text] = sig
+		}
+		self.interfaces[n.text] = info
+		self.interfaceModules[n.text] = self.regModule
+	}
+	fn registerEnum(n:Node)
+	{
+		n.text = self.declarationKey(n.text, self.regModule, self.typeDeclarationOwner(n.text))
+		if isIntrinsicTypeName(n.text)
+		{
+			self.error("type name '" + n.text + "' is reserved for a runtime intrinsic")
+			ret
+		}
+		info = new EnumInfo
+		next = 0
+		exhausted = false
+		for i = 0; i < len(n.extra); i += 1
+		{
+			e = n.extra[i]
+			_, exists = info.entries[e.text]
+			if exists
+			{
+				self.error("duplicate enum entry '" + e.text + "' in " + n.text)
+				continue
+			}
+			if e.flag
+			{
+				next = e.value
+			}
+			else if exhausted
+			{
+				self.error("implicit enum value overflows int64 for '" + e.text + "' in " + n.text)
+				continue
+			}
+			info.entries[e.text] = next
+			exhausted = next == 9223372036854775807
+			if !exhausted { next += 1 }
+		}
+		self.enums[n.text] = info
+		self.enumModules[n.text] = self.regModule
+	}
+	fn resolveSignatures()
+	{
+		// Resolve every signature's parameter, result and field types now that
+		// all declarations (including forward, sibling and imported ones) are
+		// registered.
+		for name, sig = self.functions
+		{
+			savedFunctionModule = self.curModule
+			self.curModule = sig.module
+			if self.curModule == ""
+			{
+				self.curModule = self.moduleName
+			}
+			self.resolveSig(sig)
+			self.curModule = savedFunctionModule
+		}
+		for name, info = self.structs
+		{
+			savedFieldModule = self.curModule
+			self.curModule = self.structModules[name]
+			if self.curModule == ""
+			{
+				self.curModule = self.moduleName
+			}
+			if self.runtimeBasic and info.isClass
+			{
+				self.error("basic freestanding runtime does not support class allocation")
+			}
+			for i = 0; i < len(info.fieldNames); i += 1
+			{
+				self.checkBareTypeRef(info.fieldNames[i])
+				info.fields[i].typ = self.typeFromName(info.fieldNames[i])
+				weak = StrHasPrefix(info.fieldNames[i], "weak:")
+				shared = info.fields[i].typ.ownership == "shared:"
+				if (weak or shared) and info.fields[i].typ.kind != TK.Invalid and !self.managedType(info.fields[i].typ)
+				{
+					ownershipLabel = "shared"
+					if weak
+					{
+						ownershipLabel = "weak"
+					}
+					self.error("field '" + info.fields[i].name + "' in " + name + " requires a managed reference type for " + ownershipLabel + " ownership")
+				}
+				if info.isUnion and (self.managedType(info.fields[i].typ) or info.fields[i].typ.kind == TK.Err)
+				{
+					message = "union field '" + info.fields[i].name + "' cannot be a managed type (" + typeName(info.fields[i].typ) + ")"
+					if info.source != "" and info.line > 0 { self.errorAt(message, info.source, info.line, 1, false) }
+					else { self.error(message) }
+				}
+				if self.runtimeMinimal
+				{
+					if weak
+					{
+						self.error("minimal freestanding runtime does not support weak references")
+					}
+					else if !self.minimalRuntimeDataType(info.fields[i].typ, new(map[string]bool))
+					{
+						self.error("minimal freestanding runtime supports only data-only class and struct fields")
+					}
+				}
+				if self.runtimeBasic and (weak or !self.minimalRuntimeDataType(info.fields[i].typ, new(map[string]bool)))
+				{
+					self.error("basic freestanding runtime supports only plain scalar or nested aggregate fields")
+				}
+			}
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				caseInfo = info.variantCases[i]
+				for j = 0; j < len(caseInfo.fields); j += 1
+				{
+					field = caseInfo.fields[j]
+					self.checkBareTypeRef(caseInfo.typeNames[j])
+					field.typ = self.typeFromName(caseInfo.typeNames[j])
+					if field.typ.kind == TK.Invalid
+					{
+						self.error("unknown type in variant " + name + "." + caseInfo.name + "." + field.name)
+					}
+					else if !self.variantPayloadType(field.typ)
+					{
+						self.error("unsupported payload type in variant " + name + "." + caseInfo.name)
+					}
+				}
+			}
+			self.curModule = savedFieldModule
+			for methodName, sig = info.methods
+			{
+				self.resolveSig(sig)
+			}
+		}
+		// Resolve every record first: a union may precede its arm's declaration.
+		for name, info = self.structs
+		{
+			if !info.isUnion { continue }
+			for field = info.fields
+			{
+				t = field.typ
+				if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float or t.kind == TK.Bool { continue }
+				if self.managedType(t) or t.kind == TK.Err { continue }
+				if UnionInlineRecord(t, self.structs) { continue }
+				message = "union field '" + field.name + "' requires a flat record of 64-bit numeric fields"
+				if info.source != "" and info.line > 0 { self.errorAt(message, info.source, info.line, 1, false) }
+				else { self.error(message) }
+			}
+		}
+		for name, iface = self.interfaces
+		{
+			// Function interfaces already contain resolved stored types. Their
+			// synthetic signatures have no declaring module to resolve again.
+			if StrHasPrefix(name, "fn:") { continue }
+			savedInterfaceModule = self.curModule
+			self.curModule = self.interfaceModules[name]
+			for methodName, sig = iface.methods
+			{
+				self.resolveSig(sig)
+			}
+			self.curModule = savedInterfaceModule
+		}
+		for name, sig = self.functions { self.summariseSignature(sig) }
+		for name, info = self.structs
+		{
+			for methodName, sig = info.methods { self.summariseSignature(sig) }
+		}
+	}
+	fn resolveSig(sig:FnSig)
+	{
+		savedModule = self.curModule
+		self.curModule = sig.module
+		sig.params = new([]SType)
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			ty = sig.paramNames[i]
+			if isVariadicParam(ty)
+			{
+				ty = variadicListType(ty)
+			}
+			append(sig.params, self.typeFromName(ty))
+		}
+		sig.results = new([]SType)
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			append(sig.results, self.typeFromName(sig.resultNames[i]))
+		}
+		self.curModule = savedModule
+	}
+	fn registerExtension(n:Node, module:string, ownership:string)
+	{
+		target = self.visibleTypeKey(n.text, module)
+		info, hasInfo = self.structs[target]
+		if !hasInfo
+		{
+			self.error("cannot extend unknown type '" + n.text + "'")
+			ret
+		}
+		if !info.isClass
+		{
+			self.error("structs are pure data containers and cannot be extended; only classes can be extended")
+			ret
+		}
+		n.text = target
+		// Extensions are attached after the ordinary namespace pass. Their
+		// signatures and local annotations need the same declaration context.
+		self.namespaceTypeNodes(n, module)
+		for i = 0; i < len(n.tail); i += 1
+		{
+			m = n.tail[i]
+			if m.text == "init" or m.text == "deinit"
+			{
+				self.error("extend cannot add '" + m.text + "'; it belongs to the class body")
+				continue
+			}
+			_, hasMethod = self.structs[n.text].methods[m.text]
+			if hasMethod
+			{
+				self.error("duplicate method '" + m.text + "' on class " + n.text)
+				continue
+			}
+			sig = new FnSig
+			sig.module = module
+			sig.source = n.source
+			sig.params = self.parseParams(m)
+			sig.results = self.parseRets(m)
+			sig.paramNames = self.paramNames(m)
+			sig.resultNames = self.resultNames(m)
+			sig.borrowResultParameter = self.borrowResultParameter(m, sig)
+			sig.typeParams = self.parseTypeParams(m)
+			sig.typeConstraints = self.parseTypeConstraints(m)
+			sig.ownership = ownership
+			sig.unsafe = m.value != 0
+			sig.unchecked = m.unchecked
+			self.validateTypeConstraints(m)
+			self.structs[n.text].methods[m.text] = sig
+			methodList = self.methodNodes[n.text]
+			append(methodList, m)
+			self.methodNodes[n.text] = methodList
+		}
+	}
+}

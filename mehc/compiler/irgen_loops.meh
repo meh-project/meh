@@ -1,0 +1,416 @@
+@mod compiler
+
+extend class IrGen
+{
+	// findUntypedDecl returns an untyped `name = value` declaration in a branch
+	// body, or nil.
+	fn findUntypedDecl(stmts:[]Node, name:string) Node
+	{
+		for i = 0; i < len(stmts); i += 1
+		{
+			s = stmts[i]
+			if s.kind == N.VarDecl and s.text == name and s.value != 1 and len(s.parts) > 0 and len(s.extra) == 0
+			{
+				ret s
+			}
+		}
+		ret nil
+	}
+
+	// hoistBranchLocals shares one slot for a name that both branches declare
+	// without a type. Without this, each branch mints its own slot, the
+	// mappings are discarded when the branch scopes close, and a later read
+	// mints a slot whose alloca was never emitted.
+	fn hoistBranchLocals(thenStmts:[]Node, elseStmts:[]Node)
+	{
+		for i = 0; i < len(thenStmts); i += 1
+		{
+			s = thenStmts[i]
+			if s.kind != N.VarDecl or s.value == 1 or len(s.parts) == 0 or len(s.extra) != 0
+			{
+				continue
+			}
+			name = s.text
+			_, exists = self.slots[name]
+			if exists
+			{
+				continue
+			}
+			e = self.findUntypedDecl(elseStmts, name)
+			if e == nil
+			{
+				continue
+			}
+			t = self.inferExprType(s.parts[0])
+			if t.kind == TK.Invalid
+			{
+				t = self.inferExprType(e.parts[0])
+			}
+			if t.kind == TK.Invalid
+			{
+				continue
+			}
+			slot = self.declareSlot(name)
+			self.emit("  " + slot + " = alloca " + self.llvmType(t) + ", align 8")
+			self.storeZero(slot, t)
+			self.slotTypes[name] = t
+			self.slotStack[name] = false
+			if self.isTracked(t) and !(t.kind == TK.Struct and self.isValueStruct(t))
+			{
+				self.manageLocal(name)
+			}
+		}
+	}
+
+	fn genIf(n:Node)
+	{
+		policy = self.runtimePolicyCondition(n.parts[0])
+		if policy >= 0
+		{
+			body = n.more
+			if policy == 1 { body = n.extra }
+			self.pushScopeFor(body)
+			self.genStatements(body)
+			self.popScope()
+			ret
+		}
+		condValue = self.genExpr(n.parts[0])
+		cond = self.toI1(condValue)
+		thenLabel = self.newLabel("if.then")
+		elseLabel = self.newLabel("if.else")
+		endLabel = self.newLabel("if.end")
+		self.hoistBranchLocals(n.extra, n.more)
+		self.emit("  br i1 " + cond + ", label %" + thenLabel + ", label %" + elseLabel)
+		self.emitBlock(thenLabel)
+		self.pushScopeFor(n.extra)
+		self.genStatements(n.extra)
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(elseLabel)
+		self.pushScopeFor(n.more)
+		self.genStatements(n.more)
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(endLabel)
+	}
+
+	// loopElemType returns the type a collection-for loop variable should have:
+	// the list element type mapped to its runtime representation. Class,
+	// interface and container elements are pointers; scalars are widened.
+	fn loopElemType(lt:SType) SType
+	{
+		eltName = self.listElemTypeName(lt)
+		elt = self.listElemType(lt)
+		if elt.kind == TK.Str or elt.kind == TK.Err
+		{
+			ret elt
+		}
+		// Widening the storage word must preserve unsigned arithmetic semantics.
+		if elt.kind == TK.UInt { ret elt }
+		if elt.kind == TK.Float
+		{
+			ret elt
+		}
+		if elt.kind == TK.Bool
+		{
+			ret makeType(TK.Bool)
+		}
+		if elt.kind == TK.Interface
+		{
+			ret elt
+		}
+		if eltName == "string"
+		{
+			ret makeType(TK.Str)
+		}
+		if eltName == "float64"
+		{
+			ret makeType(TK.Float)
+		}
+		if eltName == "bool"
+		{
+			ret makeType(TK.Bool)
+		}
+		if elt.kind == TK.Struct or elt.kind == TK.Map or elt.kind == TK.Set or elt.kind == TK.List or elt.kind == TK.Chan
+		{
+			ret elt
+		}
+		ret makeType(TK.Int)
+	}
+
+	fn genFor(n:Node)
+	{
+		if len(n.parts) > 0 and n.parts[0].kind == N.MultiAssign
+		{
+			coll = self.genExpr(n.extra[0])
+			if coll.typ.kind == TK.Map or coll.typ.kind == TK.List { self.rootLoopSource(coll) }
+			if coll.typ.kind == TK.Map
+			{
+				self.genMapFor(n, coll)
+				ret
+			}
+			if coll.typ.kind == TK.Str
+			{
+				self.genStringFor(n, coll)
+				ret
+			}
+			if coll.typ.kind == TK.List
+			{
+				self.genListIndexFor(n, coll)
+				ret
+			}
+		}
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		postLabel = self.newLabel("for.post")
+		endLabel = self.newLabel("for.end")
+		hasInit = len(n.parts) > 0
+		hasLoop = len(n.extra) > 0
+		hasPost = len(n.more) > 0
+		// Range form: a variable declaration with a value and no post clause.
+		isRange = false
+		rangeVar = ""
+		// Collection form: a variable declaration without a value over a list.
+		isCollection = false
+		collectionVar = ""
+		if hasInit and hasLoop and !hasPost and n.parts[0].kind == N.VarDecl
+			and len(n.parts[0].parts) > 0 and len(n.parts[0].extra) == 0
+		{
+			isRange = true
+			rangeVar = n.parts[0].text
+		}
+		else if hasInit and !hasLoop and !hasPost and n.parts[0].kind == N.VarDecl
+			and len(n.parts[0].parts) == 1
+		{
+			isCollection = true
+			collectionVar = n.parts[0].text
+		}
+		if isCollection
+		{
+			lst = self.genExpr(n.parts[0].parts[0])
+			if lst.typ.kind == TK.Set
+			{
+				self.genSetFor(n, lst)
+				ret
+			}
+			if lst.typ.kind == TK.Chan
+			{
+				self.genChanFor(n, lst)
+				ret
+			}
+			if lst.typ.kind == TK.Str
+			{
+				self.genStringFor(n, lst)
+				ret
+			}
+			self.rootLoopSource(lst)
+			// for x = list: iterate with a hidden index.
+			idxSlot = self.declareSlot("$i" + collectionVar)
+			self.emit("  " + idxSlot + " = alloca i64, align 8")
+			self.emit("  store i64 0, ptr " + idxSlot + ", align 8")
+			self.slotTypes["$i" + collectionVar] = makeType(TK.Int)
+			// The loop variable's slot is allocated before the loop so it
+			// dominates the function-end managed release.
+			et = self.loopElemType(lst.typ)
+			vslot = self.declareSlot(collectionVar)
+			self.emit("  " + vslot + " = alloca " + self.llvmType(et) + ", align 8")
+			self.slotTypes[collectionVar] = et
+			self.storeZero(vslot, et)
+			condLabel = self.newLabel("for.cond")
+			bodyLabel = self.newLabel("for.body")
+			postLabel = self.newLabel("for.post")
+			endLabel = self.newLabel("for.end")
+			self.emit("  br label %" + condLabel)
+			self.emitBlock(condLabel)
+			self.pushLoopLabels(condLabel, bodyLabel, postLabel, endLabel, n.tail)
+			clen = self.listLength(lst.value)
+			ci = self.temp()
+			self.emit("  " + ci + " = load i64, ptr " + idxSlot + ", align 8")
+			cmp = self.temp()
+			self.emit("  " + cmp + " = icmp slt i64 " + ci + ", " + clen)
+			self.emit("  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + endLabel)
+			self.emitBlock(bodyLabel)
+			self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+			// x = []i
+			itemsF = self.temp()
+			self.emit("  " + itemsF + " = getelementptr inbounds nuw %meh.list, ptr " + lst.value + ", i32 0, i32 3")
+			citems = self.temp()
+			self.emit("  " + citems + " = load ptr, ptr " + itemsF + ", align 8")
+			val = self.loadListWord(citems, ci, lst.typ)
+			elem = val
+			et = makeType(TK.Int)
+			elt = self.listElemType(lst.typ)
+			if elt.kind == TK.Interface
+			{
+				un = self.unboxListWord(val, elt)
+				elem = un.value
+				et = elt
+			}
+			if elt.kind == TK.Str
+			{
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + val + " to ptr")
+				elem = p
+				et = makeType(TK.Str)
+			}
+			if elt.kind == TK.Float
+			{
+				p = self.temp()
+				self.emit("  " + p + " = bitcast i64 " + val + " to double")
+				elem = p
+				et = makeType(TK.Float)
+			}
+			if elt.kind == TK.Bool
+			{
+				p = self.temp()
+				self.emit("  " + p + " = trunc i64 " + val + " to i1")
+				elem = p
+				et = makeType(TK.Bool)
+			}
+			if elt.kind == TK.Struct
+			{
+				info, has = self.structs[elt.name]
+				if has
+				{
+					p = self.temp()
+					self.emit("  " + p + " = inttoptr i64 " + val + " to ptr")
+					elem = p
+					et = elt
+				}
+			}
+			if elt.kind == TK.Map or elt.kind == TK.Set or elt.kind == TK.List or elt.kind == TK.Chan
+			{
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + val + " to ptr")
+				elem = p
+				et = elt
+			}
+			self.pushScopeFor(n.tail)
+			self.emit("  store " + self.llvmType(et) + " " + elem + ", ptr " + vslot + ", align 8")
+			self.ownLoopBinding(collectionVar, elem, et)
+			self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+			self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+			self.genStatements(n.tail)
+			if !self.terminated { self.emitCurrentIterationDefers() }
+			self.popScope()
+			if !self.terminated
+			{
+				self.emit("  br label %" + postLabel)
+			}
+			self.emitBlock(postLabel)
+			ni = self.temp()
+			self.emit("  " + ni + " = load i64, ptr " + idxSlot + ", align 8")
+			inc = self.temp()
+			self.emit("  " + inc + " = add i64 " + ni + ", 1")
+			self.emit("  store i64 " + inc + ", ptr " + idxSlot + ", align 8")
+			if !self.terminated
+			{
+				self.emit("  br label %" + condLabel)
+			}
+			self.emitBlock(endLabel)
+			self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+			ret
+		}
+		if hasInit
+		{
+			for init = n.parts { self.genStmt(init) }
+		}
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		self.pushLoopLabels(condLabel, bodyLabel, postLabel, endLabel, n.tail)
+		if isRange
+		{
+			// cond: rangeVar <= limit ; post: rangeVar += 1
+			rt = self.slotTypes[rangeVar]
+			isFloatRange = false
+			if rt != nil and rt.kind == TK.Float
+			{
+				isFloatRange = true
+			}
+			lt = "i64"
+			op = "icmp sle i64"
+			postOp = "add i64"
+			one = "1"
+			if isFloatRange
+			{
+				lt = "double"
+				op = "fcmp ole double"
+				postOp = "fadd double"
+				one = "1.0"
+			}
+			v = self.temp()
+			self.emit("  " + v + " = load " + lt + ", ptr " + self.slot(rangeVar) + ", align 8")
+			limit = self.genExpr(n.extra[0])
+			c = self.temp()
+			self.emit("  " + c + " = " + op + " " + v + ", " + limit.value)
+			self.emit("  br i1 " + c + ", label %" + bodyLabel + ", label %" + endLabel)
+		}
+		else if hasLoop
+		{
+			condValue = self.genExpr(n.extra[0])
+			cond = self.toI1(condValue)
+			self.emit("  br i1 " + cond + ", label %" + bodyLabel + ", label %" + endLabel)
+		}
+		else
+		{
+			self.emit("  br label %" + bodyLabel)
+		}
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		self.pushScopeFor(n.tail)
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + postLabel)
+		}
+		self.emitBlock(postLabel)
+		if isRange
+		{
+			rt = self.slotTypes[rangeVar]
+			isFloatRange = false
+			if rt != nil and rt.kind == TK.Float
+			{
+				isFloatRange = true
+			}
+			lt = "i64"
+			postOp = "add i64"
+			one = "1"
+			if isFloatRange
+			{
+				lt = "double"
+				postOp = "fadd double"
+				one = "1.0"
+			}
+			v = self.temp()
+			self.emit("  " + v + " = load " + lt + ", ptr " + self.slot(rangeVar) + ", align 8")
+			r = self.temp()
+			self.emit("  " + r + " = " + postOp + " " + v + ", " + one)
+			self.emit("  store " + lt + " " + r + ", ptr " + self.slot(rangeVar) + ", align 8")
+		}
+		else if hasPost
+		{
+			self.genStmt(n.more[0])
+		}
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		// pop the loop
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+	// genStringFor emits `for j, r = "string"` (or `for r = "string"`): the
+	// index runs to the byte length and each iteration advances the position
+	// through meh_str_next_rune, which yields the rune at the current spot.
+}

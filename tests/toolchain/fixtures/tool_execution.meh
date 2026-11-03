@@ -1,0 +1,282 @@
+@mod mehc
+@dot os
+@inc process
+@inc strings
+@inc test
+
+const buildCacheRecordMaxLimit:int64 = 1073741824
+class BuildCacheRecord { identity:string }
+class BuildOptions { cacheOutput:BuildCacheRecord; toolInputs:BuildToolInputs }
+mut ProofRoot:string
+mut ProofSelected:string
+mut ProofSwap:bool
+mut ProofSwapped:bool
+extern fn csops(pid:int32, operation:uint32, output:uint64, size:uint64) int32
+extern fn proc_pidinfo(pid:int32, flavor:int32, address:uint64, output:uint64, size:int32) int32
+extern fn open(path:uint64, flags:int32) int32
+extern fn mmap(address:uint64, size:uint64, protection:int32, flags:int32, fd:int32, offset:int64) uint64
+extern fn msync(address:uint64, size:uint64, flags:int32) int32
+extern fn munmap(address:uint64, size:uint64) int32
+extern fn lutimes(path:uint64, times:uint64) int32
+
+fn moduleDigest(data:[]byte) string { ret ownedToolContentHash(data) }
+fn executingCompilerContentHash() string, error { ret "tool-execution-test-host", nil }
+fn must(ok:bool, message:string) { if !ok { eprintln(message); exit(2) } }
+
+@unsafe
+fn proofSpawn(pid:uint64, path:uint64, actions:uint64, attr:uint64, args:uint64, env:uint64) int32
+{
+	proofDependencyChange()
+	if ProofSwap
+	{
+		must(Rename(ProofSelected, ProofRoot + "/saved-a") == nil, "retain selected generation")
+		must(Rename(ProofRoot + "/replacement", ProofSelected) == nil, "replace tool after validation")
+		ProofSwap = false; ProofSwapped = true
+	}
+	ret posix_spawn(pid, path, actions, attr, args, env)
+}
+
+fn platformToolCapture(args:[]string, progress:string, expected:BuildToolInput) []string, error, bool
+{
+	result, e, matched = actualPlatformToolCapture(args, progress, expected)
+	proofDependencyRestore()
+	if ProofSwapped
+	{
+		must(Rename(ProofSelected, ProofRoot + "/replacement") == nil, "retain executed generation")
+		must(Rename(ProofRoot + "/saved-a", ProofSelected) == nil, "restore original after execution")
+		ProofSwapped = false
+	}
+	ret result, e, matched
+}
+
+@unsafe
+fn descriptorCount() int64
+{
+	data = bytes(32768)
+	count = proc_pidinfo(int32(Pid()), 1, 0, nativeToolData(data), 32768)
+	must(count > 0 and count % 8 == 0, "inspect owned descriptors")
+	ret int64(count) / 8
+}
+
+fn checkStable(t:test.Tester)
+{
+	input, e = platformToolInput(ProofSelected)
+	t.expect(e == nil and input.executionReady() and input.matches(), "capture a native executable with an arbitrary filename")
+	fingerprint, fe = executableFingerprint(ProofSelected)
+	t.expect(fe == nil and fingerprint == input.fingerprint, "owned and streaming executable hashes agree")
+	result, runError, matched = platformToolCapture([ProofSelected, "generation A"], "", input)
+	t.expect(runError == nil and matched and len(result) == 3, "attest the actual native generation")
+	if runError == nil and len(result) == 3
+	{
+		t.equalStr(result[0], "generation A", "retain stdout")
+		t.equalStr(result[1], "", "retain stderr")
+		t.equalStr(result[2], "0", "retain exit status")
+	}
+	input.codeHashes = ["0000000000000000000000000000000000000000"]
+	result, runError, matched = platformToolCapture([ProofSelected, "still runs"], "", input)
+	t.expect(runError == nil and !matched and result[0] == "still runs" and result[2] == "0", "a rejected identity preserves the selected tool outcome")
+}
+
+fn checkReplacement(t:test.Tester)
+{
+	input, e = platformToolInput(ProofSelected); must(e == nil and input.executionReady(), "capture replacement control")
+	legacy = new BuildToolInputs; legacy.capture(ProofSelected, input.fingerprint, false); legacy.executing = true
+	legacy.command([ProofSelected, "generation A"])
+	context = new BuildToolInputs; context.captureInput(input); context.executing = true
+	currentBuildTools = context
+	context.command([ProofSelected, "generation A"])
+	ProofSwap = true
+	result, runError = runBuildTool([ProofSelected, "generation A"], "")
+	t.expect(runError == nil and result[0] == "" and result[2] == "0", "replacement generation executes successfully once")
+	t.expect(legacy.valid(), "pathname hashes alone accept the restored original after replacement execution")
+	t.expect(!context.complete and !context.valid(), "actual execution permanently declines the earlier cache identity")
+	currentBuildTools = nil
+}
+
+fn checkErrors(t:test.Tester)
+{
+	input, e = platformToolInput(ProofSelected); must(e == nil and input.executionReady(), "capture error controls")
+	_, runError, matched = platformToolCapture([ProofRoot + "/missing tool"], "", input)
+	t.expect(runError != nil and !matched and strings.Contains(runError.str(), "errno 2"), "missing tool retains its native error without fallback")
+	_, runError, matched = platformToolStart([ProofSelected], ProofRoot + "/missing directory", Environ(), input)
+	t.expect(runError != nil and !matched, "failed working directory does not launch a substitute")
+	nul = bytes(1); invalid = str(nul, 0, 1)
+	_, runError, matched = platformToolCapture([ProofSelected, invalid], "", input)
+	t.expect(runError != nil and !matched, "NUL argument is rejected before launch")
+	_, runError, matched = platformToolStart([ProofSelected], "", ["X=" + invalid], input)
+	t.expect(runError != nil and !matched, "NUL environment is rejected before launch")
+	_, runError, matched = platformToolStart([ProofSelected], invalid, Environ(), input)
+	t.expect(runError != nil and !matched, "NUL directory is rejected before launch")
+}
+
+fn checkOpaque(t:test.Tester)
+{
+	for path = [ProofRoot + "/wrapper", ProofRoot + "/fifo", ProofRoot + "/oversized", ProofRoot]
+	{
+		input, e = platformToolInput(path)
+		t.expect(e == nil and !input.executionReady(), "opaque, non-regular and oversized tools cannot claim native attestation")
+		context = new BuildToolInputs; context.captureInput(input)
+		t.expect(!context.complete, "unavailable execution identity prevents cache lookup and publication")
+	}
+	unsafe
+	{
+		input, e = platformToolInput(ProofRoot + "/wrapper"); must(e == nil, "capture wrapper")
+		descriptors, startError, matched = nativeToolStart([ProofRoot + "/wrapper"], ProofRoot + "/directory with spaces", ["MEH_ATTEST_ENV=captured environment"], input, true)
+		t.expect(startError == nil and !matched, "script still executes with unavailable native identity")
+		if startError == nil
+		{
+			result, captureError = runtimeCaptureProcess(descriptors[0], descriptors[1], descriptors[2], "", false, false, false)
+			t.expect(captureError == nil and len(result) == 3, "capture configured script")
+			if captureError == nil
+			{
+				t.equalStr(result[0], ProofRoot + "/wrapper\ncaptured environment\n" + ProofRoot + "/directory with spaces\n", "preserve executable spelling, environment and working directory")
+				t.equalStr(result[2], "0", "configured script exits normally")
+			}
+		}
+	}
+}
+
+fn checkDescriptors(t:test.Tester)
+{
+	path, e = process.LookPath("ls"); must(e == nil, "find native descriptor inspector")
+	reference, referenceError = Run([path, "-1", "/dev/fd"])
+	must(referenceError == nil and reference[2] == "0", "inspect reference child descriptors")
+	extra, e = OpenFd(ProofRoot + "/payload", "r", 0); must(e == nil, "open unrelated descriptor")
+	defer { _ = Close(extra) }
+	must(SetCloseOnExec(extra, false) == nil, "make unrelated descriptor inheritable")
+	input, e = platformToolInput(path); must(e == nil and input.executionReady(), "capture native descriptor inspector")
+	result, runError, matched = platformToolCapture([path, "-1", "/dev/fd"], "", input)
+	t.expect(runError == nil and matched and result[2] == "0", "inspect child descriptors")
+	if runError == nil
+	{
+		// ls opens descriptors while walking /dev/fd. Compare the same inspector
+		// through the existing launch path rather than assuming its internal FDs.
+		t.equalStr(result[0], reference[0], "unrelated descriptors and launch copies do not escape exec")
+	}
+}
+
+fn checkStart(t:test.Tester)
+{
+	path, e = process.LookPath("sleep"); must(e == nil, "find native sleep")
+	input, e = platformToolInput(path); must(e == nil and input.executionReady(), "capture native sleep")
+	descriptors, startError, matched = platformToolStart([path, "10"], "", Environ(), input)
+	t.expect(startError == nil and matched and len(descriptors) == 1, "attest a non-capturing parallel launch")
+	if startError == nil
+	{
+		child = new process.Process(descriptors[0])
+		t.expect(child.signal(15) == nil, "signal the owned child")
+		status, waitError = child.join()
+		t.expect(waitError == nil and status.signalled() and status.signal == 15, "preserve terminal signal status")
+	}
+}
+
+fn checkHistory(t:test.Tester)
+{
+	path = ProofRoot + "/history-file"
+	must(Writefile(path, "original") == nil, "create history input")
+	identity, e = executableFingerprint(path); must(e == nil, "fingerprint history input")
+	input = new BuildToolInput(path, identity, false); input.history = nativeToolHistory(path)
+	t.expect(input.matches(), "unchanged watched input remains usable")
+	must(Writefile(ProofRoot + "/unrelated", "data") == nil, "create unrelated sibling")
+	t.expect(input.matches(), "unrelated ancestor writes preserve a watched binding")
+	must(Writefile(path, "replaced") == nil and Writefile(path, "original") == nil, "restore original history input bytes")
+	actual, e = executableFingerprint(path)
+	t.expect(e == nil and actual == identity, "pathname fingerprint accepts restored input bytes")
+	t.expect(!input.matches() and !input.matches(), "kernel history permanently rejects restored input bytes")
+	input = new BuildToolInput(path, identity, false); input.history = nativeToolHistory(path)
+	unsafe
+	{
+		name, e = nativeToolString(path); must(e == nil, "prepare mapped writer path")
+		fd = open(nativeToolData(name), 2); must(fd >= 0, "open shared mapped writer")
+		mapping = mmap(0, 4096, 3, 1, fd, 0)
+		must(mapping != uint64(18446744073709551615), "create shared mapping")
+		rawStoreVolatile8(mapping, 0, 88); must(msync(mapping, 4096, 16) == 0, "flush mapped replacement")
+		rawStoreVolatile8(mapping, 0, 111); must(msync(mapping, 4096, 16) == 0, "flush mapped restoration")
+		must(munmap(mapping, 4096) == 0 and Close(int64(fd)) == nil, "release shared mapping")
+	}
+	t.expect(!input.matches(), "kernel history rejects replacement restored through a shared mapping")
+	input = new BuildToolInput(path, identity, false); input.history = nativeToolHistory(path)
+	info, e = StatInfo(path); must(e == nil, "inspect attribute control")
+	permissions = info.Permissions()
+	must(Chmod(path, permissions ^ 0o100) == nil and Chmod(path, permissions) == nil, "restore input permissions")
+	t.expect(!input.matches(), "attribute replacement remains invalid after permissions are restored")
+	accessPath = ProofRoot + "/history-aged-file"
+	must(Writefile(accessPath, "normal access") == nil, "create aged access-time control")
+	info, e = Lstat(accessPath); must(e == nil, "inspect access-time control")
+	unsafe
+	{
+		name, e = nativeToolString(accessPath); must(e == nil, "prepare aged file path")
+		times = bytes(32); rawStore64(nativeToolData(times), 0, 1)
+		rawStore64(nativeToolData(times), 16, info.Modified / 1000000000)
+		rawStore64(nativeToolData(times), 24, (info.Modified % 1000000000) / 1000)
+		must(lutimes(nativeToolData(name), nativeToolData(times)) == 0, "age file access time before capture")
+	}
+	history = nativeToolHistory(accessPath)
+	text, e = Readfile(accessPath)
+	t.expect(e == nil and text == "normal access" and history.valid(), "ordinary access-time updates preserve captured history")
+	linker = ProofRoot + "/history-linker"
+	must(Symlink(Envstr("MEH_TEST_NATIVE_LINKER", ""), linker) == nil, "create real linker access control")
+	linkerInput, e = platformToolInput(linker); must(e == nil and linkerInput.executionReady(), "capture real linker history")
+	_, runError, matched = platformToolCapture([linker, "-v"], "", linkerInput)
+	t.expect(runError == nil and matched, "actual Apple linker executes through a watched alias")
+	t.expect(linkerInput.matches(), "normal native tool execution preserves its watched identity")
+	must(Mkdirall(ProofRoot + "/history-parent/child", 0o755) == nil, "create ancestor control")
+	path = ProofRoot + "/history-parent/child"
+	history = nativeToolHistory(path)
+	t.expect(history.valid(), "capture ancestor history")
+	must(Rename(ProofRoot + "/history-parent", ProofRoot + "/saved-parent") == nil and Rename(ProofRoot + "/saved-parent", ProofRoot + "/history-parent") == nil, "restore original ancestor directory")
+	t.expect(!history.valid() and !history.valid(), "ancestor rename history survives restoration")
+	must(Mkdirall(ProofRoot + "/history-a", 0o755) == nil and Mkdirall(ProofRoot + "/history-b", 0o755) == nil, "create symlink targets")
+	must(Writefile(ProofRoot + "/history-a/value", "A") == nil and Writefile(ProofRoot + "/history-b/value", "B") == nil, "create symlink values")
+	must(Symlink("history-a", ProofRoot + "/history-chain") == nil, "create intermediate link")
+	must(Symlink("history-chain/value", ProofRoot + "/history-alias") == nil, "create indirect relative link")
+	path = ProofRoot + "/history-alias"
+	identity, e = executableFingerprint(path); must(e == nil, "fingerprint indirect alias")
+	input = new BuildToolInput(path, identity, false); input.history = nativeToolHistory(path)
+	t.expect(input.matches(), "capture transitive relative symlink history")
+	must(Rename(ProofRoot + "/history-chain", ProofRoot + "/saved-chain") == nil and Symlink("history-b", ProofRoot + "/history-chain") == nil, "temporarily replace intermediate link")
+	text, e = Readfile(path)
+	t.expect(e == nil and text == "B", "intermediate link selects the replacement")
+	must(Remove(ProofRoot + "/history-chain") == nil and Rename(ProofRoot + "/saved-chain", ProofRoot + "/history-chain") == nil, "restore original intermediate link")
+	actual, e = executableFingerprint(path)
+	t.expect(e == nil and actual == identity, "indirect pathname identity is restored")
+	t.expect(!input.matches(), "transitive symlink history still rejects replacement")
+	must(Symlink("history-cycle", ProofRoot + "/history-cycle") == nil, "create cycle control")
+	history = nativeToolHistory(ProofRoot + "/history-cycle")
+	t.expect(!history.valid(), "symlink cycles decline history without unbounded recursion")
+	history = nativeToolHistory(ProofRoot + "/missing-history-input")
+	t.expect(!history.valid(), "missing history input releases partial acquisition")
+	history = nativeToolHistory(ProofRoot + "/history-file")
+	must(history.queue.close() == nil, "inject lost kernel history")
+	t.expect(!history.valid() and !history.valid(), "unavailable kernel history permanently declines validation")
+}
+
+fn main()
+{
+	ProofRoot = argv[0]; ProofSelected = ProofRoot + "/native tool with spaces"
+	if len(argv) > 1
+	{
+		Close(0); Close(1); Close(2)
+		input, e = platformToolInput(ProofSelected); if e != nil or !input.executionReady() { exit(2) }
+		result, runError, matched = platformToolCapture([ProofSelected, "closed stdio"], "", input)
+		if runError != nil or !matched or result[0] != "closed stdio" or result[2] != "0" { exit(3) }
+		if Writefile(ProofRoot + "/closed.result", "passed") != nil { exit(4) }
+		ret
+	}
+	t = new test.Tester
+	unsafe
+	{
+		before = descriptorCount(); checkStable(t); t.expect(descriptorCount() == before, "stable launch releases owned descriptors")
+		before = descriptorCount(); checkReplacement(t); t.expect(descriptorCount() == before, "replacement control releases owned descriptors")
+		before = descriptorCount(); checkErrors(t); t.expect(descriptorCount() == before, "failed launches release owned descriptors")
+		before = descriptorCount(); checkOpaque(t); t.expect(descriptorCount() == before, "opaque controls release owned descriptors")
+		before = descriptorCount(); checkDescriptors(t); t.expect(descriptorCount() == before, "descriptor inspection releases owned descriptors")
+		before = descriptorCount(); checkStart(t); t.expect(descriptorCount() == before, "parallel launch releases owned descriptors")
+		before = descriptorCount(); checkHistory(t); t.expect(descriptorCount() == before, "history controls release their queues and held vnodes")
+		before = descriptorCount(); checkDependencies(t); t.expect(descriptorCount() == before, "provider controls release captured graphs and kernel watches")
+		before = descriptorCount(); checkDelegation(t); t.expect(descriptorCount() == before, "delegation controls release process observation")
+		before = descriptorCount(); checkLoaderEnvironment(t); t.expect(descriptorCount() == before, "loader environment controls release captured graphs")
+	}
+	ProofRoot = ""; ProofSelected = ""
+	if t.summary("attested tool generations") != 0 { exit(1) }
+}

@@ -1,0 +1,108 @@
+@dot os
+@dot strings
+@dot tar
+@dot gzip
+@dot compiler
+@mod mehc
+
+// verifyModuleTree compares an already decoded archive without extracting it.
+fn verifyModuleTree(root:string, relative:string, files:map[string]string, dirs:map[string]bool, seen:map[string]bool) bool
+{
+	path = root
+	if len(relative) > 0 { path = root + "/" + relative }
+	names, err = Readdir(path)
+	if err != nil { ret false }
+	for name = names
+	{
+		if len(relative) == 0 and name == "archive.tgz" { continue }
+		key = name
+		if len(relative) > 0 { key = relative + "/" + name }
+		info, statErr = Lstat(root + "/" + key)
+		if statErr != nil { ret false }
+		if info.IsDir()
+		{
+			if !dirs[key] or !verifyModuleTree(root, key, files, dirs, seen) { ret false }
+		}
+		else
+		{
+			if !info.IsRegular() { ret false }
+			expected, found = files[key]
+			if !found { ret false }
+			actual, readErr = Readfile(root + "/" + key)
+			if readErr != nil or actual != expected { ret false }
+		}
+		seen[key] = true
+	}
+	ret true
+}
+
+fn verifyCachedModule(name:string, version:string, wantHash:string) string, string, string
+{
+	destination = moduleCachePath(name, version)
+	rootInfo, rootErr = Lstat(destination)
+	if rootErr != nil { ret "", "", "module is not cached: '" + name + "'" }
+	if !rootInfo.IsDir() { ret "", "", "unsafe cached module directory" }
+	info, statErr = Lstat(destination + "/archive.tgz")
+	if statErr != nil { ret "", "", "cached release has no archive: '" + name + "'" }
+	if !info.IsRegular() { ret "", "", "unsafe cached archive for '" + name + "'" }
+	archive, readErr = ReadfileBytes(destination + "/archive.tgz")
+	if readErr != nil { ret "", "", "could not read cached archive for '" + name + "'" }
+	hashStarted = TracePhaseBegin(name, "module-hash")
+	hash = moduleDigest(archive)
+	TracePhaseEnd(name, "module-hash", hashStarted, true)
+	if len(wantHash) > 0 and hash != wantHash { ret "", "", "cached release checksum mismatch for '" + name + "'" }
+	decodeStarted = TracePhaseBegin(name, "module-decode")
+	raw, zipErr = gzip.Gunzip(archive)
+	if zipErr != nil { ret "", "", "invalid cached gzip archive: " + zipErr.str() }
+	entries, tarErr = ParseTar(raw)
+	if tarErr != nil { ret "", "", "invalid cached tar archive: " + tarErr.str() }
+	TracePhaseEnd(name, "module-decode", decodeStarted, true)
+	TraceMetric(name, "module-archive-bytes", len(archive), "bytes")
+	TraceMetric(name, "module-decoded-bytes", len(raw), "bytes")
+	TraceMetric(name, "module-entries", len(entries), "entries")
+	files = new(map[string]string)
+	dirs = new(map[string]bool)
+	explicit = new(map[string]bool)
+	for entry = entries
+	{
+		if entry.kind != 0 and entry.kind != 1 { ret "", "", "unsafe cached archive entry" }
+		path = entry.name
+		for HasPrefix(path, "./") { path = Substring(path, 2, len(path) - 2) }
+		if HasSuffix(path, "/") { path = Substring(path, 0, len(path) - 1) }
+		if len(path) == 0 or path == "." { if entry.kind == 1 { continue }; ret "", "", "unsafe cached archive path" }
+		parts = Split(path, "/")
+		parent = ""
+		for part = parts
+		{
+			if len(part) == 0 or part == "." or part == ".." or Contains(part, "\\") or Contains(part, ":") or part == "archive.tgz" { ret "", "", "unsafe cached archive path" }
+			if len(parent) > 0 { dirs[parent] = true; parent = parent + "/" }
+			parent = parent + part
+		}
+		if explicit[path] { ret "", "", "duplicate cached archive entry" }
+		explicit[path] = true
+		if entry.kind == 1 { dirs[path] = true }
+		else { files[path] = str(entry.data, 0, len(entry.data)) }
+	}
+	for path, _ = files { if dirs[path] { ret "", "", "conflicting cached archive entries" } }
+	subdir = moduleRepositorySubdir(name)
+	_, nested = files[subdir + "/meh.mod"]
+	if len(subdir) > 0 and nested
+	{
+		selectedFiles = new(map[string]string)
+		selectedDirs = new(map[string]bool)
+		prefix = subdir + "/"
+		for path, content = files { if HasPrefix(path, prefix) { selectedFiles[Substring(path, len(prefix), len(path) - len(prefix))] = content } }
+		for path, _ = dirs { if HasPrefix(path, prefix) { selectedDirs[Substring(path, len(prefix), len(path) - len(prefix))] = true } }
+		files = selectedFiles
+		dirs = selectedDirs
+	}
+	treeStarted = TracePhaseBegin(name, "module-tree")
+	seen = new(map[string]bool)
+	if !verifyModuleTree(destination, "", files, dirs, seen) { ret "", "", "cached release content mismatch for '" + name + "'" }
+	for path, _ = files { if !seen[path] { ret "", "", "cached release content mismatch for '" + name + "'" } }
+	for path, _ = dirs { if !seen[path] { ret "", "", "cached release content mismatch for '" + name + "'" } }
+	TracePhaseEnd(name, "module-tree", treeStarted, true)
+	manifest, err = readModuleManifest(destination, false)
+	if len(err) > 0 or manifest.name != name { ret "", "", "cached release identity mismatch for '" + name + "'" }
+	ret destination, hash, ""
+}

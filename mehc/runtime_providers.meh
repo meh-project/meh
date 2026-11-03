@@ -1,0 +1,182 @@
+@mod mehc
+@dot compiler
+@dot os
+@dot strings
+@inc object
+
+class RuntimeProviderPair
+{
+	runtime:string
+	stdlib:string
+}
+
+fn runtimeProviderCohortKey(o:BuildOptions) string
+{
+	ret cacheField(selectedTarget(o)) + cacheField(runtimeDiagnosticsFlavour(o))
+}
+
+// A runtime-free adapter inherits its dependencies' owner. Independent
+// embedded owners cannot be combined; external owners share one named image.
+fn runtimeLibraryCohort(libraries:[]DynLib, o:BuildOptions, ownership:string) string, string
+{
+	for library = libraries
+	{
+		if library.runtimeDiagnostics < 0 or library.runtimeOwnership == "unknown"
+		{
+			ret "", "library '" + library.path + "' has unknown runtime ownership; rebuild it with the current compiler and --shared-runtime external"
+		}
+		if library.runtimeOwnership == "none" { continue }
+		if library.runtimeDiagnostics != runtimeDiagnosticsPolicy(o)
+		{
+			ret "", "library '" + library.path + "' has an incompatible diagnostic cohort; rebuild it for runtime flavour " + runtimeDiagnosticsFlavour(o)
+		}
+		if ownership == "none" { ownership = library.runtimeOwnership; continue }
+		if ownership != "external" or library.runtimeOwnership != "external"
+		{
+			ret "", "cannot prove a single runtime owner with library '" + library.path + "'; rebuild the library and consumer with --shared-runtime external"
+		}
+	}
+	ret ownership, ""
+}
+
+fn runtimeNativeOwnership(items:[]Node, s:Arm64State, o:BuildOptions) string
+{
+	if len(o.externalStdlibPath) > 0 or (len(o.externalRuntimePath) > 0 and !o.staticRuntime) { ret "external" }
+	if s.usesCoroutines { ret "embedded" }
+	if len(s.usedDeallocs) > 0 or len(s.usedStructCopies) > 0 or len(s.usedStructZeros) > 0 { ret "embedded" }
+	for name, used = s.usedGlobals { if used and s.globalModules[name] == "runtime" { ret "embedded" } }
+	userSymbols = new(map[string]bool)
+	for name, _ = s.functions
+	{
+		sig = s.signatures[name]
+		if sig != nil and sig.module == "runtime" { ret "embedded" }
+		if sig != nil and !sig.isExtern { userSymbols[arm64Symbol(name, sig, s.primaryModule)] = true }
+	}
+	for name, _ = arm64ReferenceIndex(s, true).names
+	{
+		if userSymbols[name] { continue }
+		if HasPrefix(name, "_mehfn.") or HasPrefix(name, "_meh_") { ret "embedded" }
+	}
+	for name, _ = s.libraryExports
+	{
+		sig = s.signatures[name]
+		for t = sig.params
+		{
+			if !arm64LibraryScalar(t) { ret "embedded" }
+		}
+		for t = sig.results
+		{
+			if !arm64LibraryScalar(t) { ret "embedded" }
+		}
+	}
+	if len(o.libraryNativeSources) > 0 or o.nativeC or o.nativeCpp or o.nativeObjectiveC { ret "unknown" }
+	runtimePath = s.runtimeSourcePath
+	for item = items
+	{
+		if item.kind != N.Directive or RuntimePolicySource(item.source, runtimePath) { continue }
+		if item.text == "asm" and assemblyTargetMatches(item.text2, selectedTarget(o)) { ret "unknown" }
+		if item.text == "impl" and item.text2 == "asm" and len(item.extra) == 1 and assemblyTargetMatches(item.extra[0].text, selectedTarget(o)) { ret "unknown" }
+	}
+	ret "none"
+}
+
+fn runtimeDiagnosticsMarkerSuffix(o:BuildOptions) string
+{
+	if o.runtimeMode == "full" { ret "Full" }
+	if o.leakcheck { ret "Leak" }
+	ret "Auto"
+}
+
+fn runtimeProviderStem(library:string, o:BuildOptions) string
+{
+	stem = "meh_" + library
+	if runtimeDiagnosticsPolicy(o) != 0 { stem = stem + "_" + runtimeDiagnosticsFlavour(o) }
+	ret stem
+}
+
+fn runtimeProviderFilename(library:string, o:BuildOptions) string
+{
+	suffix = ".so"
+	if isAppleTarget(selectedTarget(o)) { suffix = ".dylib" }
+	ret "lib" + runtimeProviderStem(library, o) + suffix
+}
+
+fn runtimeDiagnosticsWrapper(library:string, o:BuildOptions) string
+{
+	name = "MehRuntimeDiagnostics"
+	if library == "std" { name = "MehStdDiagnostics" }
+	value = runtimeDiagnosticsPolicy(o).str()
+	ret "fn " + name + "() int64 { ret " + value + " }\nfn " + name + runtimeDiagnosticsMarkerSuffix(o) + "() int64 { ret " + value + " }\n"
+}
+
+fn runtimeProviderMatches(path:string, library:string, o:BuildOptions) string
+{
+	if !ownedMehLibraryMatchesTarget(path, o) { ret "incompatible target" }
+	exports, dependencies, metadataError = runtimeProviderMetadata(path, o)
+	if len(metadataError) > 0 { ret metadataError }
+	symbol = "mehfn.MehRuntimeDiagnostics"
+	if library == "std" { symbol = "meh_std.MehStdDiagnostics" }
+	if isAppleTarget(selectedTarget(o)) { symbol = "_" + symbol }
+	if !exports[symbol] or !exports[symbol + runtimeDiagnosticsMarkerSuffix(o)] { ret "missing " + runtimeDiagnosticsFlavour(o) + " diagnostic policy exports" }
+	wanted = runtimeProviderFilename("runtime", o)
+	if isAppleTarget(selectedTarget(o)) { wanted = "@rpath/" + wanted }
+	runtimeDependency = false
+	for dependency, _ = dependencies
+	{
+		name = Base(dependency)
+		if library == "runtime" and HasPrefix(name, "libmeh_std") { ret "runtime provider depends on a shared standard library" }
+		if !HasPrefix(name, "libmeh_runtime") { continue }
+		if library == "runtime" or dependency != wanted { ret "incompatible runtime dependency '" + dependency + "'" }
+		runtimeDependency = true
+	}
+	if library == "std" and !runtimeDependency { ret "missing matching runtime dependency '" + wanted + "'" }
+	ret ""
+}
+
+fn runtimeProviderFailure(path:string, detail:string, o:BuildOptions)
+{
+	diagnosticMessage("error: incompatible Meh provider '" + path + "': " + detail)
+	diagnosticMessage("error: rebuild or install the matching " + runtimeDiagnosticsFlavour(o) + " runtime and standard-library pair")
+}
+
+fn runtimeProviderPathsValid(o:BuildOptions) bool
+{
+	if len(o.externalRuntimePath) > 0 and !o.staticRuntime
+	{
+		detail = runtimeProviderMatches(o.externalRuntimePath, "runtime", o)
+		if len(detail) > 0 { runtimeProviderFailure(o.externalRuntimePath, detail, o); ret false }
+	}
+	if len(o.externalStdlibPath) > 0
+	{
+		detail = runtimeProviderMatches(o.externalStdlibPath, "std", o)
+		if len(detail) > 0 { runtimeProviderFailure(o.externalStdlibPath, detail, o); ret false }
+	}
+	ret true
+}
+
+// Optional diagnostic images belong in the user's cache. Normal distribution
+// and installation still publish only the requested, normally auto, pair.
+fn buildCachedDiagnosticProviders(o:BuildOptions, needStdlib:bool) string, string
+{
+	no = cloneBuildOptions(o)
+	no.outputDir = ""; no.output = ""; no.force = false
+	no.externalRuntimePath = ""; no.externalStdlibPath = ""
+	dir = PathJoin(artifactCacheRoot(), "diagnostic-providers")
+	cache = declarativeMehLibraryDir(dir, no)
+	if Mkdirall(cache, 0o755) != nil { diagnosticMessage("error: could not create diagnostic provider directory"); ret "", "" }
+	lock, lockError = OpenFd(PathJoin(cache, "build.lock"), "a", 0o644)
+	if lockError != nil { diagnosticMessage("error: could not open diagnostic provider lock: " + lockError.str()); ret "", "" }
+	defer os.Close(lock)
+	privateError = SetCloseOnExec(lock, true)
+	if privateError != nil { diagnosticMessage("error: could not secure diagnostic provider lock: " + privateError.str()); ret "", "" }
+	if flock(int32(lock), 2) != 0 { diagnosticMessage("error: could not lock diagnostic provider build"); ret "", "" }
+	runtime, runtimeStatus = buildSharedRuntimeOutput(dir, no, true)
+	if runtimeStatus != 0 { ret "", "" }
+	stdlib = ""
+	if needStdlib
+	{
+		stdlib, stdlibStatus = buildSharedStdlibOutput(dir, no, runtime, true)
+		if stdlibStatus != 0 { ret "", "" }
+	}
+	ret runtime, stdlib
+}

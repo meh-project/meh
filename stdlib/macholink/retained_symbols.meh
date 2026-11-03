@@ -1,0 +1,138 @@
+@mod macholink
+@inc macho
+@inc sort
+@inc strings
+
+const SymbolsNone:int64 = 0
+const SymbolsExternal:int64 = 1
+const SymbolsAll:int64 = 2
+
+fn linkTemporarySymbol(name:string) bool { ret strings.HasPrefix(name, "L") or strings.HasPrefix(name, "ltmp") }
+
+fn linkReserveSymbols(image:ImageOptions, policy:int64) error
+{
+	if policy == SymbolsNone { ret nil }
+	if image.symbolTable != nil { ret linkError("cannot combine prepared and collected image symbols") }
+	table, e = EncodeImageSymbols(new([]ImageSymbol), new([]uint64), new([]uint64), 0); if e != nil { ret e }
+	image.symbolTable = table; ret nil
+}
+
+fn linkRetainedOrdinal(units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, unit:int64, symbol:int64, ordinals:[]int64, common:int64) int64, error
+{
+	input = units[unit].object.symbols[symbol]
+	if input.kind == macho.SymbolUndefined and input.value != 0 { ret common, nil }
+	if input.kind == macho.SymbolIndirect
+	{
+		resolved, e = linkDefinitionSymbol(units, resolution, input.name); if e != nil { ret 0, e }
+		if resolved.kind == macho.SymbolUndefined and resolved.value != 0 { ret common, nil }
+		section, offset, e = linkSymbolSection(units, resolution, unit, symbol); if e != nil { ret 0, e }
+		if section == nil { ret 0, linkError("retained alias has no section") }
+		for owner, candidate = units
+		{
+			for index, target = candidate.object.sections
+			{
+				if target != section { continue }
+				atom, e = atomAt(addresses.plan.partition, owner, index, int64(offset)); if e != nil { ret 0, e }
+				placement = addresses.plan.placements[atom]
+				if placement.section < 0 { ret 0, linkError("retained alias targets a discarded atom") }
+				ret ordinals[placement.section], nil
+			}
+		}
+		ret 0, linkError("retained alias section has no owner")
+	}
+	atom = addresses.plan.partition.symbols[unit][symbol]; placement = addresses.plan.placements[atom]
+	if placement.section < 0 { ret 0, linkError("retained symbol targets a discarded atom") }
+	ret ordinals[placement.section], nil
+}
+
+fn linkLocalAbsolutes(units:[]Unit, addresses:LiveAtomAddresses) map[string]bool, error
+{
+	used = new(map[string]bool)
+	for unit, input = units
+	{
+		for section, content = input.object.sections
+		{
+			for relocation = content.relocations
+			{
+				if !relocation.external or relocation.kind == macho.RelocAddend { continue }
+				symbol = input.object.symbols[relocation.target]
+				if symbol.external or symbol.kind != macho.SymbolAbsolute { continue }
+				atom, e = atomAt(addresses.plan.partition, unit, section, relocation.offset); if e != nil { ret used, e }
+				if addresses.present[atom] { used[RelocationSymbolKey(unit, relocation.target)] = true }
+			}
+		}
+	}
+	ret used, nil
+}
+
+fn linkCollectSymbols(options:LinkImageOptions, image:ImageOptions, units:[]Unit, addresses:LiveAtomAddresses, layout:SegmentPlan, resolution:Resolution, commons:map[string]uint64, dynamic:DynamicResolution, libraryOrdinals:map[string]int64, reach:AtomReachability) ImageSymbolTable, error
+{
+	ordinals = new([]int64); for _ = addresses.plan.sections.sections { append(ordinals, int64(0)) }
+	bases = new([]uint64); sizes = new([]uint64); common:int64 = 0
+	for segment = layout.segments
+	{
+		for placed = segment.sections
+		{
+			section = addresses.plan.sections.sections[placed.index]
+			append(bases, placed.address); append(sizes, uint64(section.size)); ordinals[placed.index] = len(bases)
+			if section.segment == "__DATA" and section.name == "__common" { common = len(bases) }
+		}
+	}
+	symbols = new([]ImageSymbol); absoluteNames = new(map[string]bool)
+	for name = reach.absolutes { absoluteNames[name] = true }
+	if options.symbolPolicy == SymbolsAll
+	{
+		localAbsolutes, e = linkLocalAbsolutes(units, addresses); if e != nil { ret nil, e }
+		for unit, input = units
+		{
+			for index, source = input.object.symbols
+			{
+				if source.external or linkTemporarySymbol(source.name) { continue }
+				if source.kind != macho.SymbolSection and source.kind != macho.SymbolAbsolute { continue }
+				if source.kind == macho.SymbolAbsolute and options.deadStrip and (source.descriptor & macho.SymbolNoDeadStrip) == 0 and !localAbsolutes[RelocationSymbolKey(unit, index)] { continue }
+				value, found, e = LiveObjectSymbolAddress(units, addresses, resolution, unit, index, commons); if e != nil { ret nil, e }; if !found { continue }
+				symbol = new ImageSymbol; symbol.name = source.name; symbol.value = value; symbol.type = source.kind
+				symbol.descriptor = source.descriptor & 0x0490 // weak, referenced dynamically and cold-function metadata
+				if source.kind == macho.SymbolAbsolute { symbol.descriptor &= ~macho.SymbolWeakDefinition }
+				if source.kind == macho.SymbolSection
+				{
+					ordinal, e = linkRetainedOrdinal(units, addresses, resolution, unit, index, ordinals, common); if e != nil { ret nil, e }; symbol.section = ordinal
+				}
+				append(symbols, symbol)
+			}
+		}
+	}
+	names = new([]string); for name, _ = resolution.definitions { append(names, name) }; sort.Sort(names)
+	for name = names
+	{
+		definition = resolution.definitions[name]; source = units[definition.unit].object.symbols[definition.symbol]
+		hidden = linkHiddenDefinition(source)
+		if hidden and options.symbolPolicy == SymbolsExternal { continue }
+		value, found, e = LiveObjectSymbolAddress(units, addresses, resolution, definition.unit, definition.symbol, commons); if e != nil { ret nil, e }; if !found { continue }
+		resolved, e = linkDefinitionSymbol(units, resolution, name); if e != nil { ret nil, e }
+		if resolved.kind == macho.SymbolAbsolute and options.deadStrip and !absoluteNames[name] { continue }
+		symbol = new ImageSymbol; symbol.name = name; symbol.value = value
+		symbol.type = macho.SymbolSection | 1; if hidden { symbol.type = macho.SymbolSection | 16 }
+		symbol.descriptor = source.descriptor & 0x0490
+		if resolved.kind == macho.SymbolAbsolute { symbol.type = (symbol.type & ~int64(14)) | macho.SymbolAbsolute; symbol.descriptor &= ~macho.SymbolWeakDefinition }
+		else
+		{
+			ordinal, e = linkRetainedOrdinal(units, addresses, resolution, definition.unit, definition.symbol, ordinals, common); if e != nil { ret nil, e }; symbol.section = ordinal
+			if symbol.section == 0 { ret nil, linkError("retained common symbol has no output section") }
+			if resolved.kind == macho.SymbolUndefined { symbol.descriptor = 0 }
+		}
+		append(symbols, symbol)
+	}
+	weak = new(map[string]bool); for name = resolution.weakUnresolved { weak[name] = true }
+	for name = resolution.unresolved
+	{
+		binding = dynamic.matches[name]; if binding == nil { ret nil, linkError("retained import has no provider") }
+		ordinal, found = libraryOrdinals[binding.installName]; if !found { ret nil, linkError("retained import has no library ordinal") }
+		if ordinal == -2 { ordinal = 254 } else if ordinal == -1 { ordinal = 255 } else if ordinal < 0 or ordinal > 253 { ret nil, linkError("library ordinal exceeds native symbol-table limit") }
+		symbol = new ImageSymbol; symbol.name = name; symbol.type = 1; symbol.descriptor = ordinal << 8
+		if weak[name] { symbol.descriptor |= 64 }; if binding.weak { symbol.descriptor |= 128 }
+		append(symbols, symbol)
+	}
+	if options.debugMap { e = linkCollectDebugSymbols(symbols, units, addresses, ordinals); if e != nil { ret nil, e } }
+	ret EncodeImageSymbols(symbols, bases, sizes, len(image.dependencies))
+}

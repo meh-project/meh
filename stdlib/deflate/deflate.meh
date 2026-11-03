@@ -1,0 +1,205 @@
+@mod deflate
+
+fn Capacity(data:[]byte) int64
+{
+	// Most mixed inputs compress to roughly one third of their source size.
+	// Leave a bounded margin so that the common case does not grow the buffer,
+	// while the writer still handles incompressible data through bufferReserve.
+	capacity = len(data) / 3 + 131072
+	if capacity < 8192
+	{
+		capacity = 8192
+	}
+	if capacity > 4194304
+	{
+		capacity = 4194304
+	}
+	ret capacity
+}
+
+fn Blocks(data:[]byte, w:BitWriter)
+{
+	lbase = LengthBase()
+	lextra = LengthExtra()
+	dbase = DistBase()
+	dextra = DistExtra()
+	head = bytes(65536 * 4)
+	prev = bytes(65536 * 8)
+	quick = bytes(4096 * 8)
+	ResetHashTable(head)
+	ResetLongHashTable(prev)
+	scratch = new DeflateScratch
+	blockSize = 65535
+	pos = 0
+	first = true
+	for pos < len(data) or first
+	{
+		first = false
+		blockEnd = pos + blockSize
+		if blockEnd > len(data) { blockEnd = len(data) }
+		bfinal = 0
+		if blockEnd >= len(data) { bfinal = 1 }
+		if QuickMatch(data, pos, blockEnd, quick) == 0
+		{
+			StoredRange(w, data, pos, blockEnd, bfinal)
+		}
+		else
+		{
+			Block(data, pos, blockEnd, head, prev, scratch, w, bfinal, lbase, lextra, dbase, dextra)
+		}
+		pos = blockEnd
+	}
+	ret
+}
+
+// QuickMatch looks for an exact repeated three-byte sequence in small samples
+// at the beginning, middle and end of a block. It is only a fast path for
+// blocks that would otherwise become stored blocks: a miss skips the expensive
+// hash-chain matcher, while a hit leaves the existing compressor unchanged.
+fn QuickMatch(data:[]byte, start:int64, blockEnd:int64, table:[]byte) int64
+{
+	if blockEnd - start < 3
+	{
+		ret 0
+	}
+	items = rawLoadPtr(rawAddr(data), 24)
+	seen = rawLoadPtr(rawAddr(table), 24)
+	span = blockEnd - start
+	window = 256
+	if span < window
+	{
+		window = span
+	}
+	firstEnd = start + window
+	middleStart = start + span / 2 - window / 2
+	if middleStart < start
+	{
+		middleStart = start
+	}
+	middleEnd = middleStart + window
+	if middleEnd > blockEnd
+	{
+		middleEnd = blockEnd
+	}
+	lastStart = blockEnd - window
+	if lastStart < start
+	{
+		lastStart = start
+	}
+	for pos = start; pos + 2 < blockEnd; pos += 1
+	{
+		if pos >= firstEnd and (pos < middleStart or pos >= middleEnd) and pos < lastStart
+		{
+			// Visit the same sample positions without scanning the gaps.
+			if pos < middleStart { pos = middleStart }
+			else { pos = lastStart }
+		}
+		h = (rawLoad8(items, pos) << 16) ^ (rawLoad8(items, pos + 1) << 8) ^ rawLoad8(items, pos + 2)
+		bucket = (h ^ (h >> 8) ^ (h >> 16)) & 4095
+		previous = rawLoad64(seen, bucket * 8)
+		if previous != 0
+		{
+			candidate = previous - 1
+			if candidate >= start and rawLoad8(items, candidate) == rawLoad8(items, pos) and rawLoad8(items, candidate + 1) == rawLoad8(items, pos + 1) and rawLoad8(items, candidate + 2) == rawLoad8(items, pos + 2)
+			{
+				ret 1
+			}
+		}
+		rawStore64(seen, bucket * 8, pos + 1)
+	}
+	ret 0
+}
+
+fn ResetHashTable(table:[]byte)
+{
+	items = rawLoadPtr(rawAddr(table), 24)
+	for i = 0; i < 65536; i += 1
+	{
+		rawStore32(items, i * 4, 0xFFFFFFFF)
+	}
+}
+
+fn ResetLongHashTable(table:[]byte)
+{
+	items = rawLoadPtr(rawAddr(table), 24)
+	for i = 0; i < 65536; i += 1
+	{
+		rawStore32(items, i * 8, 0xFFFFFFFF)
+		rawStore32(items, i * 8 + 4, 0xFFFFFFFF)
+	}
+}
+
+fn Block(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte, scratch:DeflateScratch, w:BitWriter, bfinal:int64, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64)
+{
+	// Stored blocks are split at DEFLATE's 65535-byte limit; larger dynamic
+	// blocks avoid paying a Huffman-tree header for every small chunk.
+	MatchRange(data, start, blockEnd, head, prev, scratch)
+	tokens = scratch.tokens
+	litFreq = scratch.litFreq
+	distFreq = scratch.distFreq
+	storedParts = (blockEnd - start + 65534) / 65535
+	if storedParts == 0
+	{
+		storedParts = 1
+	}
+	storedSize = (blockEnd - start) + storedParts * 6
+	fixedSize = FixedBits(tokens, lbase, lextra, dbase, dextra)
+	if fixedSize >= storedSize
+	{
+		// Fixed cannot beat stored, and dynamic would need its own tree
+		// header on top of a no-better token stream, so store the block.
+		StoredRange(w, data, start, blockEnd, bfinal)
+	}
+	else
+	{
+		trees = BuildTrees(litFreq, distFreq, scratch)
+		dynSize = DynamicBits(tokens, trees, lbase, lextra, dbase, dextra)
+		if dynSize < fixedSize
+		{
+			EmitDynamicTokens(w, tokens, trees, lbase, lextra, dbase, dextra, bfinal)
+		}
+		else
+		{
+			w.bits(bfinal, 1)
+			w.bits(1, 2)
+			EmitFixedTokens(w, tokens, lbase, lextra, dbase, dextra)
+		}
+	}
+}
+
+// gzip compresses data into a gzip stream (RFC 1952) with a zeroed header
+// and the CRC-32 and ISIZE trailer.
+fn dfdeflateGzip(data:[]byte) []byte
+{
+	w = new BitWriter(Capacity(data) + 18)
+	w.writeByte(0x1F)
+	w.writeByte(0x8B)
+	w.writeByte(8)
+	w.writeByte(0)
+	for i = 0; i < 4; i += 1
+	{
+		w.writeByte(0)
+	}
+	w.writeByte(0)
+	w.writeByte(3)
+	Blocks(data, w)
+	w.align()
+	lut = ByteValues()
+	crc = Crc32(data)
+	w.writeByte(int(lut[crc & 0xFF]))
+	w.writeByte(int(lut[(crc >> 8) & 0xFF]))
+	w.writeByte(int(lut[(crc >> 16) & 0xFF]))
+	w.writeByte(int(lut[(crc >> 24) & 0xFF]))
+	isize = len(data)
+	w.writeByte(int(lut[isize & 0xFF]))
+	w.writeByte(int(lut[(isize >> 8) & 0xFF]))
+	w.writeByte(int(lut[(isize >> 16) & 0xFF]))
+	w.writeByte(int(lut[(isize >> 24) & 0xFF]))
+	ret w.finish()
+}
+
+// Gzip encodes data as an RFC 1952 gzip stream.
+fn Gzip(data:[]byte) []byte
+{
+	ret dfdeflateGzip(data)
+}

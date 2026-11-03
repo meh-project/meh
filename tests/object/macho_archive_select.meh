@@ -1,0 +1,113 @@
+@inc ar
+@inc macho
+@inc macholink
+@inc os
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("Mach-O archive selection: " + message); exit(1) }
+}
+
+fn object(path:string) macholink.Unit
+{
+	data, readError = os.ReadfileBytes(path); require(readError == nil, "read object " + path)
+	value, decodeError = macho.DecodeARM64(data); require(decodeError == nil, "decode object " + path)
+	ret new macholink.Unit(path, value)
+}
+
+fn archive(path:string) macholink.ArchiveInput
+{
+	data, readError = os.ReadfileBytes(path); require(readError == nil, "read archive " + path)
+	value, parseError = ar.Parse(data)
+	if parseError != nil { eprintln("Mach-O archive selection: " + path + ": " + parseError.str()); exit(1) }
+	ret new macholink.ArchiveInput(path, value)
+}
+
+fn expect(result:macholink.ArchiveSelection, index:int64, archiveIndex:int64, memberIndex:int64)
+{
+	require(index < len(result.members) and result.members[index].archive == archiveIndex and result.members[index].member == memberIndex, "unexpected extracted member at " + index.str())
+}
+
+fn main()
+{
+	dir = os.Envstr("MEH_MACHO_ARCHIVE_DIR", ""); require(len(dir) > 0, "missing fixture directory")
+	main = object(dir + "/main.o"); first = archive(dir + "/libA.a"); second = archive(dir + "/libB.a")
+	result, err = macholink.SelectArchives([main], [first, second], new([]string))
+	require(err == nil and len(result.members) == 3 and len(result.resolution.unresolved) == 0, "cross-archive fixed point")
+	expect(result, 0, 0, 0); expect(result, 1, 1, 0); expect(result, 2, 0, 1)
+	for unit = result.units[1:len(result.units)] { require(len(unit.inputAddresses) == len(unit.object.sections), "archive member original section addresses retained") }
+	weak = object(dir + "/optional.o"); provider = archive(dir + "/libOpt.a")
+	result, err = macholink.SelectArchives([weak], [provider], new([]string))
+	require(err == nil and len(result.members) == 1 and len(result.resolution.unresolved) == 0, "weak import provider")
+	result, err = macholink.SelectArchives([weak], new([]macholink.ArchiveInput), new([]string))
+	require(err == nil and len(result.resolution.unresolved) == 1 and len(result.resolution.weakUnresolved) == 1, "missing weak import")
+	common = object(dir + "/common.o"); pick = archive(dir + "/libPick.a")
+	result, err = macholink.SelectArchives([common], [pick], new([]string))
+	require(err == nil and len(result.members) == 1 and result.resolution.definitions["_pick"].kind == macholink.DefinitionStrong, "archive overrides common")
+	bigCommon = archive(dir + "/libBigCommon.a")
+	result, err = macholink.SelectArchives([common], [bigCommon], new([]string))
+	require(err == nil and len(result.members) == 0 and result.resolution.definitions["_pick"].commonSize == uint64(8), "common alone does not extract another common")
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [bigCommon], ["_pick"])
+	require(err == nil and len(result.members) == 1 and result.resolution.definitions["_pick"].commonSize == uint64(16), "undefined name extracts common")
+	mixed = archive(dir + "/libMixed.a"); commonMain = object(dir + "/commonmain.o")
+	result, err = macholink.SelectArchives([commonMain], [mixed], new([]string))
+	require(err == nil and len(result.members) == 1 and result.resolution.definitions["_pick"].commonSize == uint64(16), "common omitted from nonempty index")
+	expect(result, 0, 0, 0)
+	commonFirst = archive(dir + "/libCommonFirst.a")
+	result, err = macholink.SelectArchives([commonMain], [commonFirst], new([]string))
+	require(err == nil and len(result.members) == 2 and result.resolution.definitions["_pick"].kind == macholink.DefinitionStrong, "common before indexed strong")
+	expect(result, 0, 0, 0); expect(result, 1, 0, 1)
+	strongFirst = archive(dir + "/libStrongFirst.a")
+	result, err = macholink.SelectArchives([commonMain], [strongFirst], new([]string))
+	require(err == nil and len(result.members) == 1 and result.resolution.definitions["_pick"].kind == macholink.DefinitionStrong, "indexed strong before common")
+	expect(result, 0, 0, 0)
+	weakDefinition = object(dir + "/weak-pick.o")
+	result, err = macholink.SelectArchives([weakDefinition], [pick], new([]string))
+	require(err == nil and len(result.members) == 0 and result.resolution.definitions["_pick"].kind == macholink.DefinitionWeak, "weak definition does not pull strong archive member")
+	unindexed = ar.NewArchive(); unindexed.members = first.archive.members
+	result, err = macholink.SelectArchives([main], [new macholink.ArchiveInput("unindexed", unindexed), second], new([]string))
+	require(err == nil and len(result.members) == 3 and len(result.resolution.unresolved) == 0, "unindexed archive scan")
+	forced = archive(dir + "/libA.a"); forced.forceLoad = true
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [forced], new([]string))
+	require(err == nil and len(result.members) == 2 and len(result.resolution.unresolved) == 1 and result.resolution.unresolved[0] == "_b", "force load")
+	forcedWeak = archive(dir + "/libWeak.a"); forcedWeak.forceLoad = true
+	weakSeven = object(dir + "/weak-seven.o")
+	result, err = macholink.SelectInputs([macholink.ObjectInput(commonMain), macholink.LibraryInput(forcedWeak), macholink.ObjectInput(weakSeven)], new([]string))
+	require(err == nil and result.resolution.definitions["_pick"].unit == 1, "force-loaded weak before explicit object")
+	result, err = macholink.SelectInputs([macholink.ObjectInput(commonMain), macholink.ObjectInput(weakSeven), macholink.LibraryInput(forcedWeak)], new([]string))
+	require(err == nil and result.resolution.definitions["_pick"].unit == 1, "explicit weak before force-loaded archive")
+	forcedSeven = archive(dir + "/libWeakSeven.a"); forcedSeven.forceLoad = true
+	result, err = macholink.SelectInputs([macholink.LibraryInput(forcedWeak), macholink.LibraryInput(forcedSeven)], new([]string))
+	require(err == nil and len(result.members) == 2 and result.resolution.definitions["_pick"].unit == 0, "first forced weak archive wins")
+	expect(result, 0, 0, 0); expect(result, 1, 1, 0)
+	result, err = macholink.SelectInputs([macholink.LibraryInput(forcedSeven), macholink.LibraryInput(forcedWeak)], new([]string))
+	require(err == nil and len(result.members) == 2 and result.resolution.definitions["_pick"].unit == 0, "reversed forced weak archives")
+	strongPick = object(dir + "/pick.o")
+	result, err = macholink.SelectInputs([macholink.LibraryInput(forcedWeak), macholink.ObjectInput(strongPick)], new([]string))
+	require(err == nil and result.resolution.definitions["_pick"].kind == macholink.DefinitionStrong and result.resolution.definitions["_pick"].unit == 1, "strong overrides forced weak")
+	forcedStrong = archive(dir + "/libPick.a"); forcedStrong.forceLoad = true
+	result, err = macholink.SelectInputs([macholink.ObjectInput(strongPick), macholink.LibraryInput(forcedStrong)], new([]string))
+	require(result == nil and err != nil, "duplicate forced strong definition accepted")
+	invalid = new macholink.Input
+	result, err = macholink.SelectInputs([invalid], new([]string)); require(result == nil and err != nil, "empty ordered input accepted")
+	invalid.unit = weakSeven; invalid.archive = forcedWeak
+	result, err = macholink.SelectInputs([invalid], new([]string)); require(result == nil and err != nil, "ambiguous ordered input accepted")
+	bad = ar.NewArchive(); append(bad.members, ar.NewMember("bad.o", [byte(1)]))
+	entry = new ar.Symbol; entry.name = "_bad"; entry.member = 0; append(bad.symbols, entry)
+	badInput = new macholink.ArchiveInput("bad", bad)
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [badInput], new([]string))
+	require(err == nil and len(result.members) == 0, "unneeded malformed member was decoded")
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [badInput], ["_unrelated"])
+	require(err == nil and len(result.members) == 0 and len(result.resolution.unresolved) == 1, "unrelated malformed member was decoded")
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [badInput], ["_bad"])
+	require(result == nil and err != nil, "needed malformed member accepted")
+	entry.member = 1
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [badInput], new([]string))
+	require(result == nil and err != nil, "out-of-range archive index accepted")
+	runtimePath = os.Envstr("MEH_MACHO_RUNTIME_ARCHIVE", ""); require(len(runtimePath) > 0, "missing runtime archive")
+	runtime = archive(runtimePath)
+	result, err = macholink.SelectArchives(new([]macholink.Unit), [runtime], ["_mehfn.MehRuntimeABI"])
+	if err != nil { eprintln("Mach-O archive selection: runtime: " + err.str()); exit(1) }
+	require(len(result.members) > 0 and result.resolution.definitions["_mehfn.MehRuntimeABI"] != nil, "real runtime archive selection")
+	println("Mach-O archives: fixed-point extraction, weak and common imports, force-load and malformed inputs passed")
+}

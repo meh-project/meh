@@ -1,0 +1,141 @@
+@mod object
+@inc sort
+
+// MachOUnwindRange describes coverage in image-relative offsets. Encoding is
+// retained verbatim, including zero-encoding gaps and ARM64 DWARF FDE hints.
+// Personality is a one-based index; LSDA is an image-relative offset.
+class MachOUnwindRange
+{
+	start:int64
+	end:int64
+	encoding:int64
+	personality:int64
+	lsda:int64
+	page:int64
+}
+
+// MachOUnwindPage retains a first-level bucket and its second-level layout.
+// Offsets are relative to the beginning of __unwind_info, not the whole file.
+class MachOUnwindPage
+{
+	kind:int64
+	offset:int64
+	start:int64
+	end:int64
+	entriesOffset:int64
+	entryCount:int64
+	encodingsOffset:int64
+	encodingCount:int64
+	lsdaOffset:int64
+	lsdaCount:int64
+}
+
+// MachOUnwindInfo indexes version-one regular/compressed compact-unwind pages.
+// Version zero and empty arrays represent an empty input section.
+class MachOUnwindInfo
+{
+	version:int64
+	commonEncodings:[]int64
+	personalities:[]int64
+	pages:[]MachOUnwindPage
+	ranges:[]MachOUnwindRange
+	fn init()
+	{
+		self.commonEncodings = new([]int64); self.personalities = new([]int64)
+		self.pages = new([]MachOUnwindPage); self.ranges = new([]MachOUnwindRange)
+	}
+}
+
+class machoUnwindReader
+{
+	reader:objectReader
+	base:int64
+	size:int64
+	starts:[]int64
+	ends:map[int64]int64
+	fn init(reader:objectReader, base:int64, size:int64)
+	{
+		self.reader = reader; self.base = base; self.size = size
+		self.starts = new([]int64); self.ends = new(map[int64]int64)
+	}
+	fn number(at:int64, width:int64) int64
+	{
+		if !self.table(at, 1, width) { ret 0 }
+		ret self.reader.n(self.base + at, width)
+	}
+	fn table(at:int64, count:int64, width:int64) bool
+	{
+		if self.reader.err != nil { ret false }
+		if at < 0 or at > self.size or count < 0 or width < 1 or count > (self.size - at) / width
+		{ self.reader.fail("compact unwind table exceeds section"); ret false }
+		ret true
+	}
+	fn reserve(at:int64, count:int64, width:int64)
+	{
+		if !self.table(at, count, width) or count == 0 { ret }
+		_, used = self.ends[at]
+		if used { self.reader.fail("reused compact unwind table or page"); ret }
+		append(self.starts, at); self.ends[at] = at + count * width
+	}
+	fn disjoint()
+	{
+		sort.Sort(self.starts); end:int64 = 0
+		for start = self.starts
+		{
+			if start < end { self.reader.fail("overlapping compact unwind tables or pages"); ret }
+			end = self.ends[start]
+		}
+	}
+}
+
+// DecodeMachOUnwindInfo reads a bounded __unwind_info section. It preserves
+// encodings rather than executing unwind operations or interpreting CFI.
+fn DecodeMachOUnwindInfo(data:[]byte, offset:int64, size:int64) MachOUnwindInfo, error
+{
+	ret DecodeMachOUnwindInfoLimit(data, offset, size, MaxObjectBytes / 8)
+}
+
+// DecodeMachOUnwindInfoLimit bounds decoded coverage records. All page/table
+// framing is checked before expanding ranges; malformed input has no result.
+fn DecodeMachOUnwindInfoLimit(data:[]byte, offset:int64, size:int64, limit:int64) MachOUnwindInfo, error
+{
+	if limit < 0 { ret nil, objectError("invalid compact unwind record limit") }
+	r = new objectReader; r.data = data; if !r.span(offset, size) { ret nil, r.err }
+	info = new MachOUnwindInfo; if size == 0 { ret info, nil }
+	u = new machoUnwindReader(r, offset, size); u.reserve(0, 1, 28)
+	if r.err != nil { ret nil, r.err }
+	info.version = u.number(0, 4)
+	if info.version != 1 { ret nil, objectError("unsupported compact unwind version") }
+	common = u.number(4, 4); commonCount = u.number(8, 4)
+	personalities = u.number(12, 4); personalityCount = u.number(16, 4)
+	index = u.number(20, 4); indexCount = u.number(24, 4)
+	if personalityCount > 3 or indexCount < 1 { ret nil, objectError("invalid compact unwind header counts") }
+	u.reserve(common, commonCount, 4); u.reserve(personalities, personalityCount, 4); u.reserve(index, indexCount, 12)
+	if r.err != nil { ret nil, r.err }
+	sentinel = index + (indexCount - 1) * 12
+	if u.number(sentinel + 4, 4) != 0 { ret nil, objectError("compact unwind sentinel has a page") }
+	if !u.table(u.number(sentinel + 8, 4), 0, 1) { ret nil, r.err }
+	count:int64 = 0
+	for i = 0; i < indexCount - 1 and r.err == nil; i += 1
+	{
+		at = index + i * 12; page = new MachOUnwindPage
+		page.start = u.number(at, 4); page.end = u.number(at + 12, 4); page.offset = u.number(at + 4, 4)
+		page.lsdaOffset = u.number(at + 8, 4); nextLsda = u.number(at + 20, 4)
+		if page.start >= page.end or nextLsda < page.lsdaOffset or (nextLsda - page.lsdaOffset) % 8 != 0
+		{ r.fail("invalid compact unwind bucket or LSDA extent"); break }
+		page.lsdaCount = (nextLsda - page.lsdaOffset) / 8; u.reserve(page.lsdaOffset, page.lsdaCount, 8)
+		machoUnwindPage(u, page)
+		if r.err != nil { break }
+		if page.entryCount > limit - count { r.fail("compact unwind record limit exceeded"); break }
+		count += page.entryCount; append(info.pages, page)
+	}
+	if r.err != nil { ret nil, r.err }
+	u.disjoint(); if r.err != nil { ret nil, r.err }
+	for i = 0; i < commonCount; i += 1 { append(info.commonEncodings, u.number(common + i * 4, 4)) }
+	for i = 0; i < personalityCount; i += 1 { append(info.personalities, u.number(personalities + i * 4, 4)) }
+	for i, page = info.pages
+	{
+		machoUnwindRanges(u, info, page, i); if r.err != nil { ret nil, r.err }
+	}
+	ret info, nil
+}

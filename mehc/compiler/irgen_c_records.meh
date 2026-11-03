@@ -1,0 +1,261 @@
+@mod compiler
+@dot syntax
+
+fn CRecordFieldSize(t:SType) int64
+{
+	if t == nil { ret 0 }
+	if t.kind == TK.Bool { ret 1 }
+	if t.kind == TK.Int or t.kind == TK.UInt
+	{
+		if t.width == 8 or t.width == 16 or t.width == 32 or t.width == 64 { ret 8 }
+		ret 0
+	}
+	if t.kind == TK.Float and (t.width == 32 or t.width == 64) { ret 8 }
+	if t.kind == TK.Str or t.kind == TK.Err or t.kind == TK.Chan or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Mutex or t.kind == TK.WaitGroup or t.kind == TK.Buffer { ret 8 }
+	// Interfaces occupy the two-pointer meh_interface C representation.
+	if t.kind == TK.Interface { ret 16 }
+	ret 0
+}
+
+fn CRecordFieldAlign(t:SType) int64
+{
+	if t != nil and t.kind == TK.Interface { ret 8 }
+	ret CRecordFieldSize(t)
+}
+
+fn CRecordFieldOffset(info:StructInfo, index:int64) int64
+{
+	if info == nil or index < 0 or index >= len(info.fields) { ret -1 }
+	offset = int64(0)
+	for i = 0; i <= index; i += 1
+	{
+		size = CRecordFieldSize(info.fields[i].typ)
+		alignment = CRecordFieldAlign(info.fields[i].typ)
+		if size == 0 or alignment == 0 { ret -1 }
+		if offset % alignment != 0 { offset += alignment - offset % alignment }
+		if i == index { ret offset }
+		offset += size
+	}
+	ret -1
+}
+
+fn CRecordSize(info:StructInfo) int64
+{
+	if !CRecordScalarWords(info) { ret 0 }
+	offset = int64(0)
+	maxAlign = int64(1)
+	for field = info.fields
+	{
+		size = CRecordFieldSize(field.typ)
+		alignment = CRecordFieldAlign(field.typ)
+		if size == 0 or alignment == 0 { ret 0 }
+		if alignment > maxAlign { maxAlign = alignment }
+		if offset % alignment != 0 { offset += alignment - offset % alignment }
+		offset += size
+	}
+	if offset % maxAlign != 0 { offset += maxAlign - offset % maxAlign }
+	ret offset
+}
+
+fn CRecordGPWords(info:StructInfo) int64
+{
+	size = CRecordSize(info)
+	if size == 0 { ret 0 }
+	ret (size + 7) / 8
+}
+
+fn CRecordScalarWords(info:StructInfo) bool
+{
+	if info == nil or info.isClass or info.isUnion or info.isVariant or len(info.fields) == 0 { ret false }
+	for field = info.fields { if CRecordFieldSize(field.typ) == 0 { ret false } }
+	ret true
+}
+
+fn CRecordHFA(info:StructInfo) bool
+{
+	if info == nil or info.isClass or info.isUnion or info.isVariant or len(info.fields) == 0 or len(info.fields) > 4 { ret false }
+	for field = info.fields
+	{
+		if field.typ.kind != TK.Float or (field.typ.width != 32 and field.typ.width != 64) { ret false }
+	}
+	ret true
+}
+
+// C scalar records may contain other scalar records and two-pointer
+// interfaces. Managed fields are borrowed during argument conversion.
+fn CRecordNestedScalars(info:StructInfo, structs:map[string]StructInfo) bool
+{
+	ret CRecordNestedScalarsSeen(info, structs, new([]StructInfo))
+}
+
+fn CRecordNestedScalarsSeen(info:StructInfo, structs:map[string]StructInfo, seen:[]StructInfo) bool
+{
+	if info == nil or info.isClass or info.isUnion or info.isVariant or len(info.fields) == 0 { ret false }
+	for ancestor = seen { if ancestor == info { ret false } }
+	path = new([]StructInfo)
+	for ancestor = seen { append(path, ancestor) }
+	append(path, info)
+	for field = info.fields
+	{
+		if field.typ.kind == TK.Struct
+		{
+			child, has = structs[field.typ.name]
+			if has and child.isClass { continue }
+			if !CRecordNestedScalarsSeen(child, structs, path) { ret false }
+		}
+		else if CRecordFieldSize(field.typ) == 0 { ret false }
+	}
+	ret true
+}
+
+fn CRecordHasInterface(info:StructInfo, structs:map[string]StructInfo) bool
+{
+	ret CRecordHasInterfaceSeen(info, structs, new([]StructInfo))
+}
+
+fn CRecordHasInterfaceSeen(info:StructInfo, structs:map[string]StructInfo, seen:[]StructInfo) bool
+{
+	if info == nil { ret false }
+	for ancestor = seen { if ancestor == info { ret false } }
+	path = new([]StructInfo)
+	for ancestor = seen { append(path, ancestor) }
+	append(path, info)
+	for field = info.fields
+	{
+		if field.typ.kind == TK.Interface { ret true }
+		if field.typ.kind == TK.Struct
+		{
+			child, has = structs[field.typ.name]
+			if has and !child.isClass and CRecordHasInterfaceSeen(child, structs, path) { ret true }
+		}
+	}
+	ret false
+}
+
+fn CRecordLayout(info:StructInfo, structs:map[string]StructInfo) LibraryTupleLayout
+{
+	fields = LibraryRecordFields(info)
+	parts = new([]LibraryTupleLayout)
+	for field = info.fields
+	{
+		part:LibraryTupleLayout = nil
+		if field.typ.kind == TK.Struct
+		{
+			child, has = structs[field.typ.name]
+			if has and !child.isClass and CRecordNestedScalars(child, structs) { part = CRecordLayout(child, structs) }
+		}
+		append(parts, part)
+	}
+	layout = new LibraryTupleLayout(fields)
+	layout.configure(fields, parts)
+	ret layout
+}
+
+fn CRecordNestedIntegers(info:StructInfo, structs:map[string]StructInfo) bool
+{
+	if info == nil or len(info.fields) == 0 { ret false }
+	for field = info.fields
+	{
+		if field.typ.kind == TK.Struct
+		{
+			if !CRecordNestedIntegers(structs[field.typ.name], structs) { ret false }
+		}
+		else if field.typ.kind != TK.Int and field.typ.kind != TK.UInt { ret false }
+	}
+	ret true
+}
+
+fn CRecordHasNestedFields(info:StructInfo, structs:map[string]StructInfo) bool
+{
+	for field = info.fields
+	{
+		if field.typ.kind != TK.Struct { continue }
+		child, has = structs[field.typ.name]
+		if has and !child.isClass { ret true }
+	}
+	ret false
+}
+
+extend class IrGen
+{
+	fn libraryCRecordScalarWords(t:SType) bool
+	{
+		if !HasPrefix(self.targetTriple, "arm64-apple-") and !HasPrefix(self.targetTriple, "aarch64-apple-") { ret false }
+		if !self.isPlainStruct(t) { ret false }
+		info, has = self.structs[t.name]
+		ret has and CRecordNestedScalars(info, self.structs)
+	}
+
+	fn libraryCRecordSize(t:SType) int64
+	{
+		if !self.libraryCRecordScalarWords(t) { ret 0 }
+		ret CRecordLayout(self.structs[t.name], self.structs).size
+	}
+
+	fn libraryCRecordLarge(t:SType) bool
+	{
+		ret self.libraryCRecordScalarWords(t) and !self.libraryCRecordHFA(t) and self.libraryCRecordSize(t) > 16
+	}
+
+	fn libraryCRecordNested(t:SType) bool
+	{
+		if !self.libraryCRecordScalarWords(t) { ret false }
+		ret CRecordHasNestedFields(self.structs[t.name], self.structs)
+	}
+
+	fn libraryCRecordHFA(t:SType) bool
+	{
+		if !HasPrefix(self.targetTriple, "arm64-apple-") and !HasPrefix(self.targetTriple, "aarch64-apple-") { ret false }
+		if !self.isPlainStruct(t) { ret false }
+		info, has = self.structs[t.name]
+		if !has or !CRecordNestedScalars(info, self.structs) { ret false }
+		layout = CRecordLayout(info, self.structs)
+		ret layout.homogeneousFloat and len(layout.floatOffsets) > 0
+	}
+
+	fn libraryCRecordHFAElement(t:SType) string
+	{
+		if !self.libraryCRecordHFA(t) { ret "" }
+		// Meh widens float32 values to double in LLVM and in generated C
+		// bridge structs, so both source widths use a C double HFA.
+		ret "double"
+	}
+
+	fn libraryCRecordArgumentBytes(t:SType) int64
+	{
+		if !self.libraryCRecordScalarWords(t) { ret 0 }
+		if self.libraryCRecordHFA(t) { ret self.libraryCRecordSize(t) }
+		size = self.libraryCRecordSize(t)
+		ret (size + 7) / 8 * 8
+	}
+
+	// libraryCRecordArgumentType matches Clang's Darwin/arm64 LLVM spelling
+	// for scalar-word records and homogeneous floating aggregates.
+	fn libraryCRecordArgumentType(t:SType) string
+	{
+		element = self.libraryCRecordHFAElement(t)
+		if element != ""
+		{
+			ret "[" + len(CRecordLayout(self.structs[t.name], self.structs).floatOffsets).str() + " x " + element + "]"
+		}
+		if !self.libraryCRecordScalarWords(t) { ret "" }
+		if self.libraryCRecordLarge(t) { ret "ptr" }
+		if self.libraryCRecordSize(t) <= 8 { ret "i64" }
+		if CRecordHasInterface(self.structs[t.name], self.structs) { ret "[2 x ptr]" }
+		ret "[2 x i64]"
+	}
+
+	fn libraryCRecordResultType(t:SType) string
+	{
+		element = self.libraryCRecordHFAElement(t)
+		if element != ""
+		{
+			ret "[" + len(CRecordLayout(self.structs[t.name], self.structs).floatOffsets).str() + " x " + element + "]"
+		}
+		if !self.libraryCRecordScalarWords(t) { ret "" }
+		size = self.libraryCRecordSize(t)
+		if size > 16 { ret "" }
+		if size <= 8 { ret "i" + (size * 8).str() }
+		ret "[2 x i64]"
+	}
+}

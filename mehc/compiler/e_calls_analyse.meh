@@ -1,0 +1,1613 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	// Use the ordinary indirect-call path for visible global callbacks, keeping
+	// local shadowing and module visibility consistent with name expressions.
+	fn normaliseGlobalCallback(call:Node) bool
+	{
+		if call.kind != N.Call or self.findVariable(call.text) != nil { ret false }
+		if self.visibleGlobalCallback(call.text) == nil { ret false }
+		callee = new Node(N.Name)
+		callee.text = call.text
+		callee.line = call.line
+		call.extra = call.parts
+		call.parts = new([]Node)
+		append(call.parts, callee)
+		call.text = ""
+		call.kind = N.CallIndirect
+		ret true
+	}
+
+	fn analyseCall(n:Node) SType
+	{
+		if n.text == "wait" or n.text == "cancel"
+		{
+			if len(n.parts) != 1 and len(n.parts) != 2
+			{
+				self.error(n.text + "() accepts one or two integer arguments")
+				ret makeType(TK.Invalid)
+			}
+			id = self.analyseExpr(n.parts[0])
+			if id.kind != TK.Int { self.error(n.text + "() requires an integer coroutine id") }
+			if len(n.parts) == 2
+			{
+				timeout = self.analyseExpr(n.parts[1])
+				if timeout.kind != TK.Int { self.error(n.text + "() timeout must be a signed integer in milliseconds") }
+				constant, isConstant = constantIntValue(self, n.parts[1])
+				if isConstant and constant < 0 { self.error(n.text + "() timeout cannot be negative") }
+				ret makeType(TK.Bool)
+			}
+			if n.text == "wait"
+			{
+				v = self.bindingExpressionVariable(n.parts[0])
+				if v != nil and v.coroutine
+				{
+					if v.moved
+					{
+						self.error("coroutine handle '" + self.bindingExpressionLabel(n.parts[0]) + "' has already been completed")
+					}
+					else
+					{
+						v.moved = true
+						if len(v.coroutineIdentities) == 1 { self.completeCoroutineAliases(v.coroutineIdentities[0]) }
+					}
+				}
+			}
+			ret makeType(TK.Void)
+		}
+		if n.text == "move" or n.text == "take"
+		{
+			if len(n.parts) != 1 or (n.parts[0].kind != N.Name and self.deferCellInstance(n.parts[0]) == nil)
+			{
+				self.error("move() accepts one variable argument")
+				ret makeType(TK.Invalid)
+			}
+			value = self.analyseExpr(n.parts[0])
+			v = self.bindingExpressionVariable(n.parts[0])
+			binding = self.bindingExpressionName(n.parts[0])
+			label = self.bindingExpressionLabel(n.parts[0])
+			if v == nil
+			{
+				_, isGlobal = self.globals[n.parts[0].text]
+				if !isGlobal
+				{
+					_, isConst = self.consts[n.parts[0].text]
+					if isConst { self.error("cannot consume constant '" + n.parts[0].text + "'") }
+					else { self.error(n.text + "() requires a mutable variable") }
+					ret value
+				}
+			}
+			if self.rejectBorrowedTransfer(v, label)
+			{
+				ret value
+			}
+			if self.hasBorrowOf(binding) { self.error("cannot consume '" + label + "' while it is borrowed"); ret value }
+			if v != nil { v.moved = true }
+			if self.nilCheck and self.deferCellInstance(n.parts[0]) != nil { self.nilFacts[binding] = false }
+			ret value
+		}
+		if n.text == "share"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("share() accepts one value argument")
+				ret makeType(TK.Invalid)
+			}
+			value = self.analyseExpr(n.parts[0])
+			if self.expressionIsPooled(n.parts[0]) { self.error("pooled value cannot escape through share()") }
+			if self.affineType(value) { self.error("affine resource cannot be shared; use move() to transfer it") }
+			if value.kind == TK.Int or value.kind == TK.UInt or value.kind == TK.Float or value.kind == TK.Bool or value.kind == TK.Nil
+			{
+				self.error("share() requires a managed reference")
+			}
+			ret value
+		}
+		// detach consumes a scoped coroutine handle.  It is deliberately a
+		// compiler built-in rather than a runtime call: once the handle has
+		// been consumed the scheduler's registry keeps the task alive until
+		// completion, but the current scope no longer owns a join obligation.
+		if n.text == "detach"
+		{
+			if len(n.parts) != 1 or (n.parts[0].kind != N.Name and self.deferCellInstance(n.parts[0]) == nil)
+			{
+				self.error("detach() accepts one coroutine handle variable")
+				ret makeType(TK.Invalid)
+			}
+			id = self.analyseExpr(n.parts[0])
+			v = self.bindingExpressionVariable(n.parts[0])
+			if v == nil or !v.coroutine
+			{
+				self.error("detach() requires a coroutine handle")
+			}
+			else if v.moved
+			{
+				self.error("coroutine handle '" + self.bindingExpressionLabel(n.parts[0]) + "' has already been completed")
+			}
+			else if v.coroutinePooled
+			{
+				self.error("pooled value cannot escape through detached coroutine")
+			}
+			else if v.coroutineBorrowed
+			{
+				self.error("borrowed value cannot escape through detached coroutine")
+			}
+			else if v.coroutineMutable
+			{
+				self.error("mutable value cannot escape through detached coroutine without shared or sync ownership")
+			}
+			else
+			{
+				v.moved = true
+			}
+			if id.kind != TK.Int
+			{
+				self.error("detach() requires a coroutine handle")
+			}
+			ret makeType(TK.Invalid)
+		}
+		// A variable holding a function value.
+		if self.normaliseGlobalCallback(n) { ret self.analyseIndirectCall(n) }
+		funcVariable = self.findVariable(n.text)
+		if funcVariable != nil
+		{
+			// Calling the binding is a read, just like using it as an argument.
+			// Reuse name analysis for usage, initialisation and move checks.
+			callee = new Node(N.Name)
+			callee.text = n.text
+			callee.source = n.source
+			callee.line = n.line
+			if self.analyseExpr(callee).kind == TK.Invalid { ret makeType(TK.Invalid) }
+			if !StrHasPrefix(funcVariable.typ.name, "fn:")
+			{
+				self.error("cannot call a value of type " + typeName(funcVariable.typ) + "; a function value is required")
+				ret makeType(TK.Invalid)
+			}
+			self.analyseFnValueArguments(funcVariable.typ.name, n.parts)
+			ret self.fnValueResult(funcVariable.typ.name)
+		}
+		if !hasBuiltinCallPrecedence(n.text) { ret self.analyseDeclaredCall(n) }
+		if n.text == "error"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("error() accepts one string argument")
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				if self.analyseExpr(n.parts[i]).kind != TK.Str
+				{
+					self.error("error() requires a string argument")
+				}
+			}
+			ret makeType(TK.Err)
+		}
+		if n.text == "print" or n.text == "println" or n.text == "eprint" or n.text == "eprintln" or n.text == "format"
+		{
+			ret self.analyseFormatCall(n)
+		}
+		if isNumericTypeName(n.text)
+		{
+			if len(n.parts) != 1
+			{
+				self.error(n.text + "() accepts one argument")
+			}
+			if len(n.parts) > 0
+			{
+				arg = self.analyseExpr(n.parts[0])
+				if arg.kind != TK.Str and arg.kind != TK.Int and arg.kind != TK.UInt and arg.kind != TK.Float and arg.kind != TK.Bool and arg.kind != TK.Invalid
+				{
+					self.error(n.text + "() requires a string or number, got " + typeName(arg))
+				}
+			}
+			ret numericConversionType(n.text)
+		}
+		if n.text == "str"
+		{
+			if len(n.parts) != 1 and len(n.parts) != 3
+			{
+				self.error("str() accepts a byte list or a byte list, start and count")
+			}
+			if len(n.parts) > 0
+			{
+				bytes = self.analyseExpr(n.parts[0])
+				if bytes.kind != TK.List
+				{
+					self.error("str() requires a list:uint8, got " + typeName(bytes))
+				}
+				else if listElementType(bytes) != "uint8" and listElementType(bytes) != "byte"
+				{
+					self.error("str() requires a list:uint8, got " + typeName(bytes))
+				}
+			}
+			if len(n.parts) == 3
+			{
+				if !isNumeric(self.analyseExpr(n.parts[1]))
+				{
+					self.error("str() start must be numeric")
+				}
+				if !isNumeric(self.analyseExpr(n.parts[2]))
+				{
+					self.error("str() count must be numeric")
+				}
+			}
+			ret new SType(TK.Str, 0, "")
+		}
+		if isRawPrimitive(n.text)
+		{
+			ret self.analyseRawCall(n)
+		}		if n.text == "len"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("len() accepts one collection or string")
+			}
+			if len(n.parts) > 0
+			{
+				collection = self.analyseExpr(n.parts[0])
+				if collection.kind == TK.Set { n.text2 = "set-receiver" }
+				if collection.kind != TK.List and collection.kind != TK.Map and collection.kind != TK.Set and collection.kind != TK.Str and collection.kind != TK.Err
+				{
+					self.error("len() requires a list, map, set or string, got " + typeName(collection))
+				}
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if n.text == "cap"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("cap() accepts one list")
+			}
+			if len(n.parts) > 0
+			{
+				collection = self.analyseExpr(n.parts[0])
+				if collection.kind != TK.List
+				{
+					self.error("cap() requires a list, got " + typeName(collection))
+				}
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if n.text == "free"
+		{
+			if len(n.parts) == 1
+			{
+				for n.parts[0].kind == N.Group and len(n.parts[0].parts) == 1 { n.parts[0] = n.parts[0].parts[0] }
+			}
+			if len(n.parts) != 1
+			{
+				self.error("free() accepts one class, list, channel, map, set, mutex, waitgroup or buffer argument")
+			}
+			if len(n.parts) > 0
+			{
+				freed = self.analyseExpr(n.parts[0])
+				if freed.kind != TK.Struct and freed.kind != TK.List and freed.kind != TK.Chan and freed.kind != TK.Map and freed.kind != TK.Set and freed.kind != TK.Mutex and freed.kind != TK.WaitGroup and freed.kind != TK.Buffer
+				{
+					self.error("free() requires a class, list, channel, map, set, mutex, waitgroup or buffer argument")
+				}
+				if self.affineListElementAccess(n.parts[0])
+				{
+					self.error("cannot free an affine resource borrowed from a list")
+				}
+				if freed.kind == TK.Struct
+				{
+					info, hasInfo = self.structs[freed.name]
+					if hasInfo and !info.isClass and !info.isUnion
+					{
+						self.error("cannot free a struct value")
+					}
+				}
+				v = self.bindingExpressionVariable(n.parts[0])
+				if v != nil
+				{
+					binding = self.bindingExpressionName(n.parts[0])
+					label = self.bindingExpressionLabel(n.parts[0])
+					if self.rejectBorrowedTransfer(v, label) { ret makeType(TK.Invalid) }
+					if self.hasBorrowOf(binding) { self.error("cannot destroy '" + label + "' while it is borrowed"); ret makeType(TK.Invalid) }
+					// Manual bindings have no automatic cleanup slot. Preserve the
+					// ownership proof for direct emission, including late deferred frees.
+					if self.currentOwnership == "manual" and v.owned and !v.moved and !v.maybeMoved { n.text2 = "manual-owned-free" }
+					v.moved = true
+					if self.deferCellInstance(n.parts[0]) != nil
+					{
+						if self.nilCheck { self.nilFacts[binding] = false }
+						// Clear the cell before release, reusing transfer emission.
+						n.parts[0] = self.takenBindingExpression(n.parts[0])
+					}
+				}
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.text == "close"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("close() accepts one channel argument")
+			}
+			if len(n.parts) > 0 and self.analyseExpr(n.parts[0]).kind != TK.Chan
+			{
+				self.error("close() requires a channel argument")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.text == "delete"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("delete() accepts a map or set and a key")
+			}
+			else
+			{
+				collection = self.analyseExpr(n.parts[0])
+				if collection.kind == TK.Set { n.text2 = "set-receiver" }
+				key = self.analyseExpr(n.parts[1])
+				if collection.kind != TK.Map and collection.kind != TK.Set
+				{
+					self.error("delete() requires a map or set, got " + typeName(collection))
+				}
+				else
+				{
+					keyTypeName = ""
+					if collection.kind == TK.Map
+					{
+						keyTypeName = mapKeyType(collection)
+					}
+					else
+					{
+						keyTypeName = setElementType(collection)
+					}
+					keyType = self.storedTypeFromName(keyTypeName)
+					if !self.assignable(keyType, key, n.parts[1])
+					{
+						self.error("key must be " + typeName(keyType) + ", got " + typeName(key))
+					}
+				}
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.text == "exit"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("exit() accepts one numeric code")
+			}
+			else if !isNumeric(self.analyseExpr(n.parts[0]))
+			{
+				self.error("exit() requires a numeric code")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.text == "type"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("type() accepts one argument")
+			}
+			else
+			{
+				self.analyseExpr(n.parts[0])
+			}
+			ret makeType(TK.Str)
+		}
+		if n.text == "list"
+		{
+			if len(n.parts) == 0
+			{
+				self.error("list() requires at least one element to infer its type")
+				ret makeType(TK.Invalid)
+			}
+			element = self.analyseExpr(n.parts[0])
+			if !self.checkInferredListElement(element) { ret makeType(TK.Invalid) }
+			self.checkAffineListElement(n.parts[0], element)
+			for i = 1; i < len(n.parts); i += 1
+			{
+				e = self.analyseExpr(n.parts[i])
+				if !self.unifiable(element, e) or !self.assignable(element, e, n.parts[i])
+				{
+					self.error("list() elements must all share one type")
+					break
+				}
+				self.checkAffineListElement(n.parts[i], element)
+			}
+			n.text2 = self.typeKey(element)
+			ret new SType(TK.List, 0, "list:" + self.typeKey(element))
+		}
+		if n.text == "set"
+		{
+			if len(n.parts) == 0
+			{
+				self.error("set() requires at least one element to infer its type")
+				ret makeType(TK.Invalid)
+			}
+			element = self.analyseExpr(n.parts[0])
+			if !self.checkCollectionElementValue(element) { ret makeType(TK.Invalid) }
+			for i = 1; i < len(n.parts); i += 1
+			{
+				e = self.analyseExpr(n.parts[i])
+				if !self.unifiable(element, e) or !self.assignable(element, e, n.parts[i])
+				{
+					self.error("set() elements must all share one type")
+					break
+				}
+			}
+			hashable = element.kind == TK.Int or element.kind == TK.UInt or element.kind == TK.Float or element.kind == TK.Bool or element.kind == TK.Str or element.kind == TK.Err
+			if !hashable
+			{
+				self.error("set element type " + typeName(element) + " is not hashable")
+				ret makeType(TK.Invalid)
+			}
+			ret new SType(TK.Set, 0, "set:" + self.typeKey(element))
+		}
+		if n.text == "append"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("append() accepts a list and a value")
+			}
+			else
+			{
+				listT = self.analyseExpr(n.parts[0])
+				if listT.kind != TK.List
+				{
+					self.error("append() requires a list, got " + typeName(listT))
+				}
+				else
+				{
+					element = self.storedTypeFromName(listElementType(listT))
+					value = self.analyseExpr(n.parts[1])
+					if StrHasPrefix(value.ownership, "borrow(") { self.error("borrowed value cannot escape into an owning container") }
+					if self.affineType(element) and (self.affineCopy(n.parts[1], element) or self.affineListElementAccess(n.parts[1]))
+					{
+						self.error("affine resource cannot be copied into a list; use move() to transfer it")
+					}
+					if element.kind != TK.Invalid and !self.assignable(element, value, n.parts[1])
+					{
+						self.error("cannot append " + typeName(value) + " to a list of " + typeName(element))
+					}
+				}
+			}
+			ret makeType(TK.Invalid)
+		}
+		ret self.analyseDeclaredCall(n)
+	}
+
+	fn analyseDeclaredCall(n:Node) SType
+	{
+		sig = self.checkCall(n)
+		if sig == nil
+		{
+			ret makeType(TK.Invalid)
+		}
+		if self.runtimeBasic and sig.isExtern and sig.abiSymbol == "" and len(sig.results) == 1 and self.basicLargeCRecordResult(sig.results[0])
+		{
+			self.error("extern fn '" + n.text + "' cannot return large C record '" + typeName(sig.results[0]) + "' in the basic freestanding runtime because the C ABI result requires heap storage")
+		}
+		if self.runtimeBasic and sig.isExtern and sig.abiSymbol == "" and len(sig.results) == 1 and self.basicNestedCRecordResult(sig.results[0]) and !self.basicLargeCRecordResult(sig.results[0])
+		{
+			self.error("extern fn '" + n.text + "' cannot return nested C record '" + typeName(sig.results[0]) + "' in the basic freestanding runtime because reconstructing nested private records requires heap storage")
+		}
+		if len(sig.results) > 1
+		{
+			self.error("function '" + n.text + "' returns " + sig.results.len().str() + " values; assign them together")
+			ret makeType(TK.Invalid)
+		}
+		if len(sig.results) == 1
+		{
+			ret sig.results[0]
+		}
+		ret makeType(TK.Invalid)
+	}
+	// analyseRawCall types the raw-memory primitives, mirroring the C++
+	// analyser: rawAlloc/rawLoad*/rawStore*/rawAddr have fixed signatures and
+	// rawWrap resolves its result type from the expression context (the
+	// expectedType set by the return, assignment and declaration sites).
+	fn analyseRawCall(n:Node) SType
+	{
+		if !self.currentUnsafe and !self.rawSourceTrusted()
+		{
+			self.error("raw memory operations require an unsafe function")
+			ret makeType(TK.Invalid)
+		}
+		name = n.text
+		if name == "rawSmc"
+		{
+			if len(n.parts) != 4
+			{
+				self.error("rawSmc() accepts a function and three uint64 arguments")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < 4; i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error("rawSmc() requires uint64 arguments") }
+			}
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error("rawSmc() is only available in freestanding Arm64 mode")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawSvc"
+		{
+			if len(n.parts) != 5
+			{
+				self.error("rawSvc() accepts a number and four uint64 arguments")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < 5; i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error("rawSvc() requires uint64 arguments") }
+			}
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error("rawSvc() is only available in freestanding Arm64 mode")
+			}
+			ret new SType(TK.Tuple, 0, "tuple:uint64,uint64")
+		}
+		if name == "rawAsm" or name == "rawAsmBranch"
+		{
+			branch = name == "rawAsmBranch"
+			if len(n.parts) < 1
+			{
+				self.error(name + "() requires a literal assembly statement")
+				ret makeType(TK.Invalid)
+			}
+			if n.parts[0].kind != N.StringLit
+			{
+				self.error(name + "() requires a compile-time assembly string")
+				ret makeType(TK.Invalid)
+			}
+			instruction = Trim(DecodeString(n.parts[0].text))
+			if len(instruction) == 0
+			{
+				self.error(name + "() requires a non-empty assembly statement")
+			}
+			else if Contains(instruction, ";") or Contains(instruction, "\n") or Contains(instruction, "\r")
+			{
+				self.error(name + "() accepts one assembly statement, not multiple statements")
+			}
+			if branch and !Contains(instruction, "{{taken}}")
+			{
+				self.error("rawAsmBranch() requires the {{taken}} placeholder")
+			}
+			templateCheck = instruction
+			if branch { templateCheck = Replace(templateCheck, "{{taken}}", "") }
+			for placeholder = 0; placeholder < 256; placeholder += 1
+			{
+				templateCheck = Replace(templateCheck, "{{" + placeholder.str() + "}}", "")
+			}
+			if Contains(templateCheck, "{{") or Contains(templateCheck, "}}")
+			{
+				self.error(name + "() has an invalid operand placeholder")
+			}
+			outputs = 0
+			inputsSeen = false
+			clobbersSeen = false
+			for i = 1; i < len(n.parts); i += 1
+			{
+				d = n.parts[i]
+				if d.kind != N.Call or (d.text != "asmIn" and d.text != "asmOut" and d.text != "asmInOut" and d.text != "asmClobber")
+				{
+					if d.kind == N.StringLit
+					{
+						self.error(name + "() accepts one assembly statement")
+					}
+					else
+					{
+						self.error(name + "() operands must be asmIn, asmOut, asmInOut or asmClobber descriptors")
+					}
+					continue
+				}
+				if clobbersSeen and d.text != "asmClobber"
+				{
+					self.error(name + "() clobbers must follow all register operands")
+				}
+				if d.text == "asmIn"
+				{
+					inputsSeen = true
+					if len(d.parts) != 2 or d.parts[0].kind != N.StringLit or DecodeString(d.parts[0].text) != "r"
+					{
+						self.error("asmIn() requires the literal GPR constraint \"r\" and one value")
+					}
+					else
+					{
+						v = self.analyseExpr(d.parts[1])
+						if (v.kind != TK.Int and v.kind != TK.UInt) or v.width != 64 { self.error("asmIn() requires a 64-bit integer value") }
+					}
+				}
+				else if d.text == "asmOut"
+				{
+					outputs += 1
+					if inputsSeen { self.error(name + "() output operands must precede inputs") }
+					if len(d.parts) != 1 or d.parts[0].kind != N.StringLit or DecodeString(d.parts[0].text) != "=r" { self.error("asmOut() requires the literal GPR constraint \"=r\"") }
+				}
+				else if d.text == "asmInOut"
+				{
+					outputs += 1
+					if inputsSeen { self.error(name + "() output operands must precede inputs") }
+					if len(d.parts) != 2 or d.parts[0].kind != N.StringLit or DecodeString(d.parts[0].text) != "+r"
+					{
+						self.error("asmInOut() requires the literal GPR constraint \"+r\" and one value")
+					}
+					else
+					{
+						v = self.analyseExpr(d.parts[1])
+						if (v.kind != TK.Int and v.kind != TK.UInt) or v.width != 64 { self.error("asmInOut() requires a 64-bit integer value") }
+					}
+				}
+				else
+				{
+					clobbersSeen = true
+					if len(d.parts) != 1 or d.parts[0].kind != N.StringLit
+					{
+						self.error("asmClobber() requires one literal clobber name")
+					}
+					else
+					{
+						c = DecodeString(d.parts[0].text)
+						if c == "memory" { self.error("rawAsm() already has an implicit memory clobber") }
+						else
+						{
+							validClobber = c == "cc"
+							for register = 0; register <= 30; register += 1
+							{
+								if c == "x" + register.str() { validClobber = true }
+							}
+							if !validClobber { self.error("asmClobber() accepts only cc or xN") }
+						}
+					}
+				}
+			}
+			if outputs > 1 { self.error(name + "() supports exactly one GPR output or in-out operand") }
+			if branch and outputs != 0 { self.error("rawAsmBranch() does not support output operands") }
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error(name + "() is only available in freestanding Arm64 mode")
+			}
+			if branch { ret makeType(TK.Bool) }
+			if outputs == 1 { ret new SType(TK.Int, 64, "") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAlloc"
+		{
+			if self.runtimeBasic
+			{
+				self.error("basic freestanding runtime does not provide heap allocation")
+			}
+			if len(n.parts) != 1
+			{
+				self.error("rawAlloc() accepts a size argument")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if !isNumeric(a)
+			{
+				self.error("rawAlloc() requires a numeric size")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawFree"
+		{
+			if self.runtimeBasic
+			{
+				self.error("basic freestanding runtime does not provide heap allocation")
+			}
+			if len(n.parts) != 1
+			{
+				self.error("rawFree() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawFree() requires a uint64 address")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAddr"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAddr() accepts one value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind == TK.Int or a.kind == TK.UInt or a.kind == TK.Float or a.kind == TK.Bool
+			{
+				self.error("rawAddr() requires a pointer-like value, got " + typeName(a))
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawWrap"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawWrap() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			self.analyseExpr(n.parts[0])
+			if self.expectedType.kind == TK.Invalid
+			{
+				self.error("rawWrap() must appear where its result type is known (a return value or a typed assignment)")
+				ret makeType(TK.Invalid)
+			}
+			ret self.expectedType
+		}
+		if name == "rawLoad"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawLoad() accepts an address and an offset")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt or a.width != 64 { self.error("rawLoad() requires a uint64 address") }
+			if o.kind != TK.UInt or o.width != 64 { self.error("rawLoad() requires a uint64 offset") }
+			if !rawStorableType(self.expectedType)
+			{
+				self.error("rawLoad() must appear in a typed storable-value context")
+				ret makeType(TK.Invalid)
+			}
+			ret self.expectedType
+		}
+		if name == "rawStore"
+		{
+			if len(n.parts) != 3
+			{
+				self.error("rawStore() accepts an address, an offset and a value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			v = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt or a.width != 64 { self.error("rawStore() requires a uint64 address") }
+			if o.kind != TK.UInt or o.width != 64 { self.error("rawStore() requires a uint64 offset") }
+			if !rawStorableType(v) { self.error("rawStore() requires a concrete storable value") }
+			ret makeType(TK.Invalid)
+		}
+		if isRawLanePrimitive(name) and name != "rawCtz64"
+		{
+			op = rawLaneOperation(name)
+			need = 2
+			if op == "bswap" or op == "clz" or op == "ctz" or op == "popcount" { need = 1 }
+			if len(n.parts) != need
+			{
+				self.error(name + "() accepts " + need.str() + " uint64 argument(s)")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error(name + "() requires uint64 arguments") }
+			}
+			if rawLaneChecked(name)
+			{
+				ret new SType(TK.Tuple, 0, "tuple:uint64,bool")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawCtz64"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawCtz64() accepts one value")
+				ret makeType(TK.Invalid)
+			}
+			v = self.analyseExpr(n.parts[0])
+			if !isNumeric(v)
+			{
+				self.error("rawCtz64() requires a numeric value")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawCRC32Byte" or name == "rawCRC32Word"
+		{
+			if len(n.parts) != 3
+			{
+				self.error(name + "() accepts a CRC, a value and a polynomial")
+				ret makeType(TK.Invalid)
+			}
+			crc = self.analyseExpr(n.parts[0])
+			value = self.analyseExpr(n.parts[1])
+			polynomial = self.analyseExpr(n.parts[2])
+			if !isNumeric(crc) or !isNumeric(value) or !isNumeric(polynomial)
+			{
+				self.error(name + "() requires numeric CRC, value and polynomial arguments")
+			}
+			ret new SType(TK.UInt, 32, "")
+		}
+		if name == "rawLoad8" or name == "rawLoad16" or name == "rawLoad32" or name == "rawLoad64" or name == "rawLoadU64" or name == "rawLoadPtr" or name == "rawLoadVolatile8" or name == "rawLoadVolatile16" or name == "rawLoadVolatile32" or name == "rawLoadVolatile64"
+		{
+			if len(n.parts) != 2
+			{
+				self.error(name + "() accepts an address and an offset")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error(name + "() requires a uint64 address")
+			}
+			if !isNumeric(o)
+			{
+				self.error(name + "() requires a numeric offset")
+			}
+			if name == "rawLoadPtr" or name == "rawLoadU64"
+			{
+				ret new SType(TK.UInt, 64, "")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawStore8" or name == "rawStore16" or name == "rawStore32" or name == "rawStore64" or name == "rawStorePtr" or name == "rawStoreVolatile8" or name == "rawStoreVolatile16" or name == "rawStoreVolatile32" or name == "rawStoreVolatile64"
+		{
+			if len(n.parts) != 3
+			{
+				self.error(name + "() accepts an address, an offset and a value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			v = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error(name + "() requires a uint64 address")
+			}
+			if !isNumeric(o)
+			{
+				self.error(name + "() requires a numeric offset")
+			}
+			if !isNumeric(v)
+			{
+				self.error(name + "() requires a numeric value")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAtomicAdd32"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawAtomicAdd32() accepts an address and a delta")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			deltaType = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicAdd32() requires a uint64 address")
+			}
+			if !isNumeric(deltaType)
+			{
+				self.error("rawAtomicAdd32() requires a numeric delta")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicAdd64"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawAtomicAdd64() accepts an address and a delta")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			deltaType = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicAdd64() requires a uint64 address")
+			}
+			if !isNumeric(deltaType)
+			{
+				self.error("rawAtomicAdd64() requires a numeric delta")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicCAS32"
+		{
+			if len(n.parts) != 3
+			{
+				self.error("rawAtomicCAS32() accepts an address, an expected value and a replacement value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			expected = self.analyseExpr(n.parts[1])
+			replacement = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicCAS32() requires a uint64 address")
+			}
+			if !isNumeric(expected) or !isNumeric(replacement)
+			{
+				self.error("rawAtomicCAS32() requires numeric expected and replacement values")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicLoad32"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAtomicLoad32() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicLoad32() requires a uint64 address")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicLoad64"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAtomicLoad64() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicLoad64() requires a uint64 address")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawCpuRelax"
+		{
+			if len(n.parts) != 0
+			{
+				self.error("rawCpuRelax() accepts no arguments")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawDmb" or name == "rawDsb" or name == "rawIsb"
+		{
+			if len(n.parts) != 0
+			{
+				self.error(name + "() accepts no arguments")
+			}
+			if !self.rawArm64Target()
+			{
+				self.error(name + "() is only available on Arm64 targets")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawCacheClean" or name == "rawCacheInvalidate" or name == "rawCacheCleanInvalidate"
+		{
+			if len(n.parts) != 2 { self.error(name + "() accepts an address and a length"); ret makeType(TK.Invalid) }
+			a = self.analyseExpr(n.parts[0]); l = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt or a.width != 64 or l.kind != TK.UInt or l.width != 64 { self.error(name + "() requires uint64 address and length") }
+			if !self.rawArm64Target() { self.error(name + "() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawReadSysReg"
+		{
+			if len(n.parts) != 1 { self.error("rawReadSysReg() accepts one register name"); ret makeType(TK.Invalid) }
+			if n.parts[0].kind != N.StringLit or !self.rawRegisterName(DecodeString(n.parts[0].text)) { self.error("rawReadSysReg() requires a valid compile-time register name") }
+			if !self.rawArm64Target() { self.error("rawReadSysReg() is only available on Arm64 targets") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawWriteSysReg"
+		{
+			if len(n.parts) != 2 { self.error("rawWriteSysReg() accepts a register name and uint64 value"); ret makeType(TK.Invalid) }
+			if len(n.parts) > 0 and (n.parts[0].kind != N.StringLit or !self.rawRegisterName(DecodeString(n.parts[0].text))) { self.error("rawWriteSysReg() requires a valid compile-time register name") }
+			if len(n.parts) > 1 { v = self.analyseExpr(n.parts[1]); if v.kind != TK.UInt or v.width != 64 { self.error("rawWriteSysReg() requires a uint64 value") } }
+			if !self.rawArm64Target() { self.error("rawWriteSysReg() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawSetStackPointer"
+		{
+			if len(n.parts) != 1 { self.error("rawSetStackPointer() accepts one uint64 value"); ret makeType(TK.Invalid) }
+			if len(n.parts) > 0 { v = self.analyseExpr(n.parts[0]); if v.kind != TK.UInt or v.width != 64 { self.error("rawSetStackPointer() requires a uint64 value") } }
+			if !self.rawArm64Target() { self.error("rawSetStackPointer() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawWaitForInterrupt" or name == "rawExceptionReturn"
+		{
+			if len(n.parts) != 0 { self.error(name + "() accepts no arguments") }
+			if !self.rawArm64Target() { self.error(name + "() is only available on Arm64 targets") }
+			if name == "rawExceptionReturn" { self.flowContinues = false }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawSymbolAddress"
+		{
+			if len(n.parts) != 1 { self.error("rawSymbolAddress() accepts one linker-symbol name"); ret makeType(TK.Invalid) }
+			if n.parts[0].kind != N.StringLit or !self.rawLinkerSymbol(DecodeString(n.parts[0].text)) { self.error("rawSymbolAddress() requires a valid compile-time linker-symbol name") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawEmbeddedAddress" or name == "rawEmbeddedSize"
+		{
+			if len(n.parts) != 1 { self.error(name + "() accepts one embedded path"); ret makeType(TK.Invalid) }
+			if !self.freestanding { self.error(name + "() is only available in freestanding builds") }
+			if n.parts[0].kind != N.StringLit
+			{
+				self.error(name + "() requires a compile-time embedded path")
+				ret new SType(TK.UInt, 64, "")
+			}
+			path = DecodeString(n.parts[0].text)
+			asset, found = self.rawEmbeddedAsset(path)
+			if !found { self.error(name + "() requires an @embed asset") }
+			else if asset.value != 0 { self.error(name + "() requires @embed compression \"none\"") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawCallFn"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawCallFn() accepts a function address and an argument")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			arg = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawCallFn() requires a uint64 function address")
+			}
+			if arg.kind != TK.UInt and arg.kind != TK.Int and arg.kind != TK.Invalid
+			{
+				self.error("rawCallFn() requires a uint64 argument address")
+			}
+			ret makeType(TK.Invalid)
+		}
+		ret makeType(TK.Invalid)
+	}
+	fn rawSourceTrusted() bool
+	{
+		if len(self.currentSource) == 0 or len(self.stdlibDir) == 0 { ret false }
+		root = self.stdlibDir
+		source = self.currentSource
+		if !IsAbs(root)
+		{
+			cwd, cwdErr = Cwd()
+			if cwdErr == nil { root = Clean(PathJoin(cwd, root)) }
+		}
+		if !IsAbs(source)
+		{
+			cwd, cwdErr = Cwd()
+			if cwdErr == nil { source = Clean(PathJoin(cwd, source)) }
+		}
+		if strbytes(root)[len(root) - 1] != 47 { root = root + "/" }
+		ret HasPrefix(source, root)
+	}
+	fn rawArm64Target() bool
+	{
+		ret Contains(self.targetTriple, "arm64") or Contains(self.targetTriple, "aarch64")
+	}
+	fn rawRegisterName(name:string) bool
+	{
+		if len(name) == 0 { ret false }
+		for b = strbytes(name)
+		{
+			if !(b >= 48 and b <= 57) and !(b >= 65 and b <= 90) and !(b >= 97 and b <= 122) and b != 95 { ret false }
+		}
+		ret true
+	}
+	fn rawLinkerSymbol(name:string) bool
+	{
+		if len(name) == 0 { ret false }
+		bs = strbytes(name)
+		for i = 0; i < len(bs); i += 1
+		{
+			b = bs[i]
+			if !(b >= 48 and b <= 57) and !(b >= 65 and b <= 90) and !(b >= 97 and b <= 122) and b != 95 and b != 46 and b != 36 { ret false }
+			if i == 0 and b >= 48 and b <= 57 { ret false }
+		}
+		ret true
+	}
+	fn analyseFormatCall(n:Node) SType
+	{
+		returnsString = n.text == "format"
+		if len(n.parts) == 0
+		{
+			// Bare print/eprint calls write no bytes; println/eprintln write
+			// the newline. The format constructor still needs its format string.
+			if n.text != "print" and n.text != "println" and n.text != "eprint" and n.text != "eprintln"
+			{
+				self.error(n.text + " requires a format string argument")
+			}
+			if returnsString
+			{
+				ret makeType(TK.Str)
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		formatType = self.analyseExpr(n.parts[0])
+		if formatType.kind == TK.Invalid
+		{
+			ret makeType(TK.Invalid)
+		}
+		if formatType.kind != TK.Str
+		{
+			if returnsString
+			{
+				self.error("format() requires a string format")
+				ret makeType(TK.Str)
+			}
+			if len(n.parts) != 1
+			{
+				self.error(n.text + " with a non-string value accepts exactly one argument")
+			}
+			if formatType.kind != TK.Bool and formatType.kind != TK.Int and formatType.kind != TK.UInt and formatType.kind != TK.Float and formatType.kind != TK.Str and formatType.kind != TK.Err and formatType.kind != TK.List and formatType.kind != TK.Map
+			{
+				self.error(n.text + " cannot format " + typeName(formatType))
+			}
+			if len(n.parts) == 1 and (formatType.kind == TK.List or formatType.kind == TK.Map)
+			{
+				// Both emitters use the collection renderer for placeholder
+				// arguments. Preserve the already-analysed value exactly once.
+				template = new Node(N.StringLit)
+				template.text = "\"{}\""
+				template.line = n.line
+				template.source = n.source
+				n.parts = [template, n.parts[0]]
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		// Validate a literal format string: placeholders and tokens.
+		if n.parts[0].kind == N.StringLit
+		{
+			placeholders = validateFormat(DecodeString(n.parts[0].text))
+			if placeholders < 0
+			{
+				self.error(n.text + " has an invalid format string")
+				ret makeType(TK.Invalid)
+			}
+			if len(n.parts) - 1 != placeholders
+			{
+				self.error(n.text + " format has " + placeholders.str() + " placeholders but " + (len(n.parts) - 1).str() + " values")
+			}
+		}
+		for i = 1; i < len(n.parts); i += 1
+		{
+			arg = self.analyseExpr(n.parts[i])
+			if arg.kind != TK.Bool and arg.kind != TK.Int and arg.kind != TK.UInt and arg.kind != TK.Float and arg.kind != TK.Str and arg.kind != TK.Err and arg.kind != TK.List and arg.kind != TK.Map
+			{
+				self.error(n.text + " cannot format " + typeName(arg))
+			}
+		}
+		if returnsString
+		{
+			ret makeType(TK.Str)
+		}
+		ret new SType(TK.Int, 64, "")
+	}
+	fn analyseMemberCall(n:Node) SType
+	{
+		object:SType = nil
+		if len(n.parts) > 0 and n.parts[0].kind != N.Name
+		{
+			object = self.analyseExpr(n.parts[0])
+			self.checkNilUse(n, object)
+		}
+		// A variant case constructor uses the type name as its qualified
+		// receiver: Option.Some(value). It is checked before ordinary module
+		// calls because a variant name is a type, not a module.
+		if len(n.parts) > 0 and n.parts[0].kind == N.Name
+		{
+			variantInfo, isVariant = self.structs[n.parts[0].text]
+			if isVariant and variantInfo.isVariant
+			{
+				caseInfo:VariantCaseInfo = nil
+				for i = 0; i < len(variantInfo.variantCases); i += 1
+				{
+					if variantInfo.variantCases[i].name == n.text
+					{
+						caseInfo = variantInfo.variantCases[i]
+						n.text2 = i.str()
+					}
+				}
+				if caseInfo == nil
+				{
+					self.error("variant " + n.parts[0].text + " has no case '" + n.text + "'")
+					ret makeType(TK.Invalid)
+				}
+				if len(n.extra) != len(caseInfo.fields)
+				{
+					self.error("variant case " + n.parts[0].text + "." + n.text + " expects " + len(caseInfo.fields).str() + " arguments, got " + len(n.extra).str())
+				}
+				count = len(n.extra)
+				if len(caseInfo.fields) < count { count = len(caseInfo.fields) }
+				for i = 0; i < count; i += 1
+				{
+					arg = self.analyseExpr(n.extra[i])
+					fieldType = caseInfo.fields[i].typ
+					if !self.variantPayloadType(fieldType)
+					{
+						self.error("unsupported payload type in variant case")
+					}
+					if fieldType.kind != TK.Invalid and !self.assignable(fieldType, arg, n.extra[i])
+					{
+						self.error("variant case argument " + (i + 1).str() + " must be " + typeName(fieldType) + ", got " + typeName(arg))
+					}
+				}
+				// Tags are the declaration-order ABI discriminants. Use the
+				// analysed index directly rather than relying on a copied class
+				// field surviving the analysis/codegen hand-off.
+				ret new SType(TK.Struct, 0, n.parts[0].text)
+			}
+		}
+		if n.text == "str"
+		{
+			if object == nil { object = self.analyseExpr(n.parts[0]) }
+			if len(n.extra) != 0
+			{
+				self.error("str() accepts no arguments")
+			}
+			ok = object.kind == TK.Str or object.kind == TK.Err or object.kind == TK.Bool or isNumeric(object)
+			if !ok
+			{
+				self.error("cannot call str() on " + typeName(object))
+			}
+			ret makeType(TK.Str)
+		}
+		// The build.* pseudo-object exposes deterministic target metadata and
+		// source-version information at compile time.
+		if n.parts[0].kind == N.Name and n.parts[0].text == "build"
+		{
+			if n.text == "Time" or n.text == "Version" or n.text == "OS" or n.text == "Arch" or self.buildValuePresent[n.text]
+			{
+				if len(n.extra) != 0
+				{
+					self.error("build." + n.text + "() accepts no arguments")
+				}
+				ret makeType(TK.Str)
+			}
+		}
+		// A module-qualified call pkg.Name(...): the object is an imported
+		// module name, not a value. Resolve Name within that module.
+		if n.parts[0].kind == N.Name and n.parts[0].text != "build"
+		{
+			pkg = n.parts[0].text
+			qualifiedSig, qualified = self.functions[pkg + "." + n.text]
+			if pkg == "os" and n.text == "Progname"
+			{
+				if len(n.extra) != 0
+				{
+					self.error("os.Progname() accepts no arguments")
+				}
+				ret makeType(TK.Str)
+			}
+			if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg) or qualified)
+			{
+				mSig = qualifiedSig
+				mHas = qualified
+				if !mHas
+				{
+					self.error("unknown function '" + pkg + "." + n.text + "'")
+					ret makeType(TK.Invalid)
+				}
+				resolved = self.moduleCallSignature(pkg, n.text)
+				if resolved != nil and resolved.module == "" and self.intrinsicModules[n.text] == pkg and pkg != self.curModule and !self.moduleLoaded(pkg)
+				{
+					self.error("unknown function '" + pkg + "." + n.text + "'")
+					ret makeType(TK.Invalid)
+				}
+				if mHas and resolved != nil
+				{
+					mSig = resolved
+					self.usedFunctions[pkg + "." + n.text] = true
+					if self.isLowerFirst(n.text) and !self.canTestAccess(pkg)
+					{
+						self.error("cannot call '" + n.text + "' from module '" + self.curModule + "': lowercase functions are private to their module")
+						ret makeType(TK.Invalid)
+					}
+					actuals:[]SType = nil
+					if len(mSig.typeParams) > 0
+					{
+						actuals = new([]SType)
+						mSig = self.resolveGenericModuleCall(n, actuals)
+						if mSig == nil
+						{
+							ret makeType(TK.Invalid)
+						}
+					}
+					variadic = sigVariadic(mSig) or (pkg == "mehk" and n.text == "AddProject")
+					fixed = sigFixedParamCount(mSig)
+					if pkg == "mehk" and n.text == "AddProject" { fixed = 1 }
+					badArity = (!variadic and len(n.extra) != len(mSig.params)) or (variadic and len(n.extra) < fixed)
+					if badArity
+					{
+						self.error("function '" + pkg + "." + n.text + "' expects " + mSig.params.len().str() + " arguments, got " + n.extra.len().str())
+					}
+					count = len(n.extra)
+					for i = 0; i < count; i += 1
+					{
+						arg:SType = nil
+						if i < len(actuals)
+						{
+							arg = actuals[i]
+							if n.extra[i].line > 0 { self.curLine = n.extra[i].line }
+						}
+						else { arg = self.analyseExpr(n.extra[i]) }
+						param = mSig.params[0]
+						if i < len(mSig.params) { param = mSig.params[i] }
+						if variadic and i >= fixed { param = mSig.params[len(mSig.params) - 1]; if pkg == "mehk" and n.text == "AddProject" { param = self.typeFromName("Project") } else if !n.extra[i].flag { param = self.storedTypeFromName(variadicElement(mSig.paramNames[len(mSig.paramNames) - 1])) } }
+						if !self.assignable(param, arg, n.extra[i])
+						{
+							self.error("argument " + (i + 1).str() + " to function '" + pkg + "." + n.text + "' requires " + typeName(param) + ", got " + typeName(arg))
+						}
+						if i < fixed { self.checkUniqueHandleArgument(n.extra[i], arg, param) }
+						if self.affineType(param) and self.affineListElementAccess(n.extra[i]) and !StrHasPrefix(param.ownership, "borrow") and (mSig.ownership != "manual" or param.ownership == "take:")
+						{
+							self.error("cannot pass an affine resource borrowed from a list to an owning parameter")
+						}
+						if !badArity and i < len(mSig.paramNames) and StrHasPrefix(mSig.paramNames[i], "take:") and (n.extra[i].kind == N.Name or self.deferCellInstance(n.extra[i]) != nil)
+						{
+							self.consumeTakenArgument(n.extra, i, false)
+						}
+					}
+					if len(mSig.results) == 1
+					{
+						ret mSig.results[0]
+					}
+					ret makeType(TK.Invalid)
+				}
+			}
+		}
+		if object == nil { object = self.analyseExpr(n.parts[0]) }
+		if object.kind == TK.Struct and object.name == "Builder" and n.text == "AppendFormat" and len(n.extra) > 0 and n.extra[0].kind == N.StringLit
+		{
+			placeholders = validateFormat(DecodeString(n.extra[0].text))
+			if placeholders < 0 { self.error("AppendFormat has an invalid format string") }
+			else if !n.extra[len(n.extra) - 1].flag and placeholders != len(n.extra) - 1
+			{
+				self.error("AppendFormat format has " + placeholders.str() + " placeholders but " + (len(n.extra) - 1).str() + " values")
+			}
+		}
+		if self.mutatingReceiver(object, n.text) and self.hasBorrowConflict(n.parts[0]) { self.error("cannot mutate a value while it is borrowed") }
+		if object.kind == TK.List and (n.text == "append" or n.text == "len" or n.text == "cap")
+		{
+			if n.text == "append"
+			{
+				n.text2 = "list-receiver"
+				if len(n.extra) != 1
+				{
+					self.error("append() accepts one value")
+				}
+				else
+				{
+					element = self.storedTypeFromName(listElementType(object))
+					value = self.analyseExpr(n.extra[0])
+					if StrHasPrefix(value.ownership, "borrow(") { self.error("borrowed value cannot escape into an owning container") }
+					if self.affineType(element) and (self.affineCopy(n.extra[0], element) or self.affineListElementAccess(n.extra[0]))
+					{
+						self.error("affine resource cannot be copied into a list; use move() to transfer it")
+					}
+					if element.kind != TK.Invalid and !self.assignable(element, value, n.extra[0])
+					{
+						self.error("cannot append " + typeName(value) + " to a list of " + typeName(element))
+					}
+				}
+				ret makeType(TK.Invalid)
+			}
+			if len(n.extra) != 0
+			{
+				self.error(n.text + "() accepts no arguments")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if object.kind == TK.Map and (n.text == "delete" or n.text == "len")
+		{
+			if n.text == "delete"
+			{
+				if len(n.extra) != 1
+				{
+					self.error("delete() accepts one key")
+				}
+				else
+				{
+					key = self.storedTypeFromName(mapKeyType(object))
+					value = self.analyseExpr(n.extra[0])
+					if StrHasPrefix(value.ownership, "borrow(") { self.error("borrowed value cannot escape into an owning container") }
+					if key.kind != TK.Invalid and !self.assignable(key, value, n.extra[0])
+					{
+						self.error("cannot delete with " + typeName(value) + ", map keys are " + typeName(key))
+					}
+				}
+				ret makeType(TK.Invalid)
+			}
+			if len(n.extra) != 0
+			{
+				self.error("len() accepts no arguments")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if object.kind == TK.Set and (n.text == "add" or n.text == "contains" or n.text == "delete" or n.text == "len")
+		{
+			n.text2 = "set-receiver"
+			if n.text == "len"
+			{
+				if len(n.extra) != 0
+				{
+					self.error("len() accepts no arguments")
+				}
+				ret new SType(TK.Int, 64, "")
+			}
+			if n.text == "contains"
+			{
+				if len(n.extra) != 1
+				{
+					self.error("contains() accepts one value")
+				}
+				else
+				{
+					element = self.storedTypeFromName(setElementType(object))
+					value = self.analyseExpr(n.extra[0])
+					if element.kind != TK.Invalid and !self.assignable(element, value, n.extra[0])
+					{
+						self.error("cannot test " + typeName(value) + " against a set of " + typeName(element))
+					}
+				}
+				ret makeType(TK.Bool)
+			}
+			if len(n.extra) != 1
+			{
+				self.error(n.text + "() accepts one value")
+			}
+			else
+			{
+				element = self.storedTypeFromName(setElementType(object))
+				value = self.analyseExpr(n.extra[0])
+				if StrHasPrefix(value.ownership, "borrow(") { self.error("borrowed value cannot escape into an owning container") }
+				if element.kind != TK.Invalid and !self.assignable(element, value, n.extra[0])
+				{
+					self.error("cannot " + n.text + " " + typeName(value) + " to a set of " + typeName(element))
+				}
+			}
+			ret makeType(TK.Invalid)
+		}
+		if object.kind == TK.Str and n.text == "len"
+		{
+			if len(n.extra) != 0
+			{
+				self.error("len() accepts no arguments")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if object.kind == TK.Chan and (n.text == "send" or n.text == "recv" or n.text == "close")
+		{
+			if len(n.extra) > 1
+			{
+				self.error(n.text + "() takes at most one argument")
+			}
+			if n.text == "close" and len(n.extra) != 0
+			{
+				self.error("close() accepts no arguments")
+			}
+			if n.text == "recv" and len(n.extra) != 0
+			{
+				self.error("recv() accepts no arguments")
+			}
+			if n.text == "recv"
+			{
+				ret self.storedTypeFromName(chanElementType(object))
+			}
+			ret makeType(TK.Invalid)
+		}
+		if object.kind == TK.Mutex and (n.text == "lock" or n.text == "unlock" or n.text == "trylock")
+		{
+			if len(n.extra) != 0
+			{
+				self.error(n.text + "() accepts no arguments")
+			}
+			if n.text == "trylock"
+			{
+				ret makeType(TK.Bool)
+			}
+			ret makeType(TK.Invalid)
+		}
+		if object.kind == TK.WaitGroup
+		{
+			if n.text == "count"
+			{
+				if len(n.extra) != 0
+				{
+					self.error("count() accepts no arguments")
+				}
+				ret new SType(TK.Int, 64, "")
+			}
+			if n.text == "join" or n.text == "done"
+			{
+				if len(n.extra) != 0
+				{
+					self.error(n.text + "() accepts no arguments")
+				}
+				ret makeType(TK.Invalid)
+			}
+			if n.text == "add"
+			{
+				if len(n.extra) != 1
+				{
+					self.error("add() accepts one argument")
+				}
+				ret makeType(TK.Invalid)
+			}
+		}
+		if object.kind == TK.Buffer
+		{
+			if n.text == "append"
+			{
+				if len(n.extra) != 1
+				{
+					self.error("append() accepts one byte list")
+				}
+				else if self.analyseExpr(n.extra[0]).kind != TK.List
+				{
+					self.error("buffer.append() requires a []byte argument")
+				}
+				ret makeType(TK.Invalid)
+			}
+			if n.text == "appendByte"
+			{
+				if len(n.extra) != 1
+				{
+					self.error("appendByte() accepts one value")
+				}
+				else if !isNumeric(self.analyseExpr(n.extra[0]))
+				{
+					self.error("buffer.appendByte() requires a numeric argument")
+				}
+				ret makeType(TK.Invalid)
+			}
+			if n.text == "reset"
+			{
+				if len(n.extra) != 0
+				{
+					self.error("reset() accepts no arguments")
+				}
+				ret makeType(TK.Invalid)
+			}
+			if n.text == "len" or n.text == "cap"
+			{
+				if len(n.extra) != 0
+				{
+					self.error(n.text + "() accepts no arguments")
+				}
+				ret new SType(TK.Int, 64, "")
+			}
+			if n.text == "freeze"
+			{
+				if len(n.extra) != 0
+				{
+					self.error("freeze() accepts no arguments")
+				}
+				ret new SType(TK.List, 0, "list:uint8")
+			}
+		}
+		sig = self.checkMethodCall(n, object)
+		if sig == nil
+		{
+			ret makeType(TK.Invalid)
+		}
+		if len(sig.results) > 1
+		{
+			self.error("method '" + n.text + "' returns " + sig.results.len().str() + " values; assign them together")
+			ret makeType(TK.Invalid)
+		}
+		if len(sig.results) == 1
+		{
+			ret sig.results[0]
+		}
+		ret makeType(TK.Invalid)
+	}
+	fn variantPayloadType(t:SType) bool
+	{
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float or t.kind == TK.Bool
+		{
+			ret true
+		}
+		if t.kind == TK.Str or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Interface
+		{
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, has = self.structs[t.name]
+			ret has and info.isClass
+		}
+		ret false
+	}
+	// unifyFormal binds type parameters from an actual argument type, walking
+	// container prefixes, mirroring the C++ unifyFormal.
+}

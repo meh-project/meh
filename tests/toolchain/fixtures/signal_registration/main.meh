@@ -1,0 +1,197 @@
+@inc os
+@inc runtime
+
+
+mut destroyed:int64
+class Capture
+{
+	value:int64
+	fn init() { self.value = 42 }
+	fn deinit()
+	{
+		destroyed += 1
+		// Captures must be released outside the registration lock.
+		handle, e = os.OnSignal(os.SIGUSR2, fn (_:int64) error { ret nil })
+		if e != nil { eprintln(e); exit(1) }
+		e = handle.Cancel()
+		if e != nil { eprintln(e); exit(1) }
+	}
+}
+fn subscribe(sig:int64) os.SignalHandle
+{
+	capture = new Capture
+	handle, e = os.OnSignal(sig, fn (_:int64) error
+	{
+		if capture.value != 42 { ret error("capture lost") }
+		ret nil
+	})
+	if e != nil { eprintln(e); exit(1) }
+	ret handle
+}
+fn check(ok:bool, message:string)
+{
+	if !ok { eprintln(message); exit(1) }
+}
+fn registerConcurrent(start:chan[bool], done:chan[os.SignalHandle], participants:int64)
+{
+	<-start
+	os.SignalFixtureBarrier(participants)
+	handle, e = os.OnSignal(os.SIGUSR1, fn (_:int64) error { ret nil })
+	if e != nil { eprintln(e); exit(1) }
+	done <- handle
+}
+fn checkFirstUse()
+{
+	start = new chan[bool](64)
+	done = new chan[os.SignalHandle](64)
+	participants = runtime.WorkerCount()
+	if participants > 2 { participants = 2 }
+	for i = 0; i < 64; i += 1
+	{
+		task = co registerConcurrent(start, done, participants)
+		detach(task)
+	}
+	for i = 0; i < 64; i += 1 { start <- true }
+	handles = new([]os.SignalHandle)
+	ids = new(map[int64]bool)
+	for i = 0; i < 64; i += 1
+	{
+		handle = <-done
+		check(!ids[handle.id], "concurrent first use created separate signal states")
+		ids[handle.id] = true
+		append(handles, handle)
+	}
+	for handle = handles { check(handle.Cancel() == nil, "concurrent registration Cancel failed") }
+	check(!os.SignalFixtureInstalled(os.SIGUSR1), "concurrent registration left native handler installed")
+	println("signal registration first-use: ok")
+}
+fn receivePair(events:chan[int64]) { <-events; <-events }
+fn receiveOne(events:chan[int64]) { check(<-events == 1, "failed disposition change altered callback") }
+fn receiveOrderedPair(events:chan[int64])
+{
+	check(<-events == 1 and <-events == 2, "resumed callbacks lost registration order")
+}
+fn checkDispositionResume(ignored:bool, failResume:bool)
+{
+	// Start with the opposite disposition, so a resume must preserve the first
+	// registration's saved action rather than replacing it with the paused one.
+	prior:uint64 = 0
+	if ignored { check(os.DefaultSignal(os.SIGUSR1) == nil, "set prior default failed") }
+	else { check(os.IgnoreSignal(os.SIGUSR1) == nil, "set prior ignore failed"); prior = 1 }
+	events = new chan[int64](2)
+	first, e = os.OnSignal(os.SIGUSR1, fn (_:int64) error { events <- 1; ret nil })
+	check(e == nil, "initial disposition registration failed")
+	paused:uint64 = 0
+	if ignored { check(os.IgnoreSignal(os.SIGUSR1) == nil, "ignore failed"); paused = 1 }
+	else { check(os.DefaultSignal(os.SIGUSR1) == nil, "default failed") }
+	check(os.SignalFixtureDisposition(os.SIGUSR1) == paused, "raw disposition not selected")
+	if failResume
+	{
+		os.SignalFixtureFailNext()
+		failed, err = os.OnSignal(os.SIGUSR1, fn (_:int64) error { ret nil })
+		check(err != nil and failed == nil, "failed reinstall published a registration")
+		check(first.active, "failed reinstall cancelled earlier callback")
+		check(os.SignalFixtureDisposition(os.SIGUSR1) == paused, "failed reinstall changed raw disposition")
+	}
+	second, e = os.OnSignal(os.SIGUSR1, fn (_:int64) error { events <- 2; ret nil })
+	check(e == nil, "resume registration failed")
+	check(os.SignalFixtureDisposition(os.SIGUSR1) > uint(1), "OnSignal did not resume queued handler")
+	check(os.Signal(os.Pid(), os.SIGUSR1) == nil, "send resumed signal failed")
+	receiver = co receiveOrderedPair(events)
+	delivered = wait(receiver, 1000)
+	if !delivered { cancel(receiver) }
+	check(delivered, "resumed signal did not deliver both callbacks")
+	check(first.Cancel() == nil, "first resumed Cancel failed")
+	check(os.SignalFixtureDisposition(os.SIGUSR1) > uint(1), "first Cancel removed remaining handler")
+	check(second.Cancel() == nil, "final resumed Cancel failed")
+	check(os.SignalFixtureDisposition(os.SIGUSR1) == prior, "final Cancel lost original saved disposition")
+	check(os.ResetSignal(os.SIGUSR1) == nil, "disposition cleanup failed")
+	println("signal disposition resume (ignore={}, failure={}): ok", ignored, failResume)
+}
+fn checkDispatcherRecovery()
+{
+	events = new chan[int64](2)
+	os.SignalFixtureFailNextRead()
+	first, e = os.OnSignal(os.SIGUSR1, fn (_:int64) error { events <- 1; ret nil })
+	check(e == nil, "dispatcher registration failed")
+	check(os.SignalFixtureAwaitStopped(), "failed dispatcher left pump marked as running")
+	second, e2 = os.OnSignal(os.SIGUSR1, fn (_:int64) error { events <- 2; ret nil })
+	check(e2 == nil, "dispatcher restart registration failed")
+	check(os.Signal(os.Pid(), os.SIGUSR1) == nil, "dispatcher restart signal failed")
+	receiver = co receivePair(events)
+	delivered = wait(receiver, 1000)
+	if !delivered { cancel(receiver) }
+	check(delivered, "dispatcher did not restart and deliver both callbacks")
+	check(first.Cancel() == nil and second.Cancel() == nil, "dispatcher cleanup failed")
+	println("signal registration dispatcher-recovery: ok")
+}
+fn checkDispositionFailure()
+{
+	events = new chan[int64](2)
+	handle, e = os.OnSignal(os.SIGUSR1, fn (_:int64) error { events <- 1; ret nil })
+	check(e == nil, "disposition failure setup failed")
+	for mode = 0; mode < 2; mode += 1
+	{
+		os.SignalFixtureFailNext()
+		if mode == 0 { check(os.IgnoreSignal(os.SIGUSR1) != nil, "IgnoreSignal lost native error") }
+		else { check(os.DefaultSignal(os.SIGUSR1) != nil, "DefaultSignal lost native error") }
+		check(handle.active and os.SignalFixtureDisposition(os.SIGUSR1) > uint(1), "failed disposition change lost callback or handler")
+	}
+	check(os.Signal(os.Pid(), os.SIGUSR1) == nil, "send after failed disposition change failed")
+	receiver = co receiveOne(events)
+	delivered = wait(receiver, 1000)
+	if !delivered { cancel(receiver) }
+	check(delivered, "failed disposition change stopped delivery")
+	check(handle.Cancel() == nil, "disposition failure cleanup failed")
+	check(os.IgnoreSignal(0) != nil and os.DefaultSignal(os.SIGKILL) != nil, "invalid disposition accepted")
+	println("signal disposition failure: ok")
+}
+fn main()
+{
+	os.SignalFixturePrepare()
+	mode = os.Envstr("MEH_SIGNAL_REGISTRATION_CASE", "cleanup")
+	if mode == "first-use" { checkFirstUse(); ret }
+	if mode == "native-pipe" { os.SignalFixtureNativePipeCheck(); ret }
+	if mode == "dispatcher-recovery" { checkDispatcherRecovery(); ret }
+	if mode == "ignore-resume" { checkDispositionResume(true, false); ret }
+	if mode == "default-resume" { checkDispositionResume(false, false); ret }
+	if mode == "ignore-resume-failure" { checkDispositionResume(true, true); ret }
+	if mode == "default-resume-failure" { checkDispositionResume(false, true); ret }
+	if mode == "disposition-failure" { checkDispositionFailure(); ret }
+	first = subscribe(os.SIGUSR1)
+	if mode == "cancel-failure"
+	{
+		os.SignalFixtureFailNext()
+		check(first.Cancel() != nil, "Cancel ignored native failure")
+		check(os.SignalFixtureInstalled(os.SIGUSR1), "failed Cancel removed native handler")
+		check(destroyed == 0, "failed Cancel released callback")
+		check(first.Cancel() == nil, "Cancel retry failed")
+		check(!os.SignalFixtureInstalled(os.SIGUSR1), "Cancel retry left native handler installed")
+	}
+	else if mode == "reset-failure"
+	{
+		os.SignalFixtureFailNext()
+		check(os.ResetSignal(os.SIGUSR1) != nil, "ResetSignal ignored native failure")
+		check(os.SignalFixtureInstalled(os.SIGUSR1), "failed ResetSignal removed native handler")
+		check(destroyed == 0, "failed ResetSignal released callback")
+		check(first.Cancel() == nil, "Cancel after failed ResetSignal failed")
+		check(!os.SignalFixtureInstalled(os.SIGUSR1), "failed ResetSignal made Cancel a no-op")
+	}
+	else
+	{
+		second = subscribe(os.SIGUSR1)
+		other = subscribe(os.SIGUSR2)
+		check(first.Cancel() == nil, "Cancel failed")
+		check(destroyed == 1, "Cancel retained callback capture")
+		check(os.SignalFixtureInstalled(os.SIGUSR1), "Cancel removed another callback's handler")
+		check(first.Cancel() == nil and destroyed == 1, "Cancel was not idempotent")
+		check(os.ResetSignal(os.SIGUSR1) == nil, "ResetSignal failed")
+		check(destroyed == 2, "ResetSignal retained callback capture")
+		check(!os.SignalFixtureInstalled(os.SIGUSR1), "ResetSignal left native handler installed")
+		check(os.SignalFixtureInstalled(os.SIGUSR2), "ResetSignal removed unrelated callback")
+		check(second.Cancel() == nil and destroyed == 2, "reset handle was not inactive")
+		check(other.Cancel() == nil, "unrelated Cancel failed")
+	}
+	check(destroyed == 1 or (mode == "cleanup" and destroyed == 3), "callback capture was not released")
+	println("signal registration {}: ok", mode)
+}

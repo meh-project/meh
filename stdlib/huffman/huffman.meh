@@ -1,0 +1,241 @@
+@mod huffman
+@inc io
+@inc os
+
+// Bit order used by the wire format. DEFLATE is least-significant-bit first;
+// HPACK is most-significant-bit first.
+// LSB selects least-significant-bit-first input, as used by DEFLATE.
+const LSB:int64 = 0
+// MSB selects most-significant-bit-first input, as used by HPACK.
+const MSB:int64 = 1
+
+const huffmanErrorInvalidLength:string = "huffman: invalid code length"
+const huffmanErrorEmpty:string = "huffman: no codes"
+const huffmanErrorOversubscribed:string = "huffman: over-subscribed code"
+const huffmanErrorIncomplete:string = "huffman: incomplete code"
+const huffmanErrorInput:string = "huffman: unexpected end of input"
+const huffmanErrorInvalid:string = "huffman: invalid code"
+
+// BitInput is the small reader contract needed by the canonical decoder.
+// Format modules may provide their own buffered reader while sharing the
+// codec and its validation.
+interface BitInput
+{
+	// Bits supplies the next decoded bits.
+	fn Bits(n:int64) int64
+	// Error reports a decoding failure.
+	fn Error() error
+}
+
+// HuffmanReader provides bounded slice and streaming access to a bit stream.
+// Bits returns the next n bits as an integer in stream order: for LSB the
+// first bit occupies the low end, and for MSB the bits are returned normally.
+class HuffmanReader
+{
+	data:[]byte
+	pos:int64
+	acc:int64
+	nbits:int64
+	source:io.Reader
+	streaming:bool
+	eof:bool
+	err:error
+	order:int64
+
+	fn init(data:[]byte, start:int64, order:int64)
+	{
+		self.data = data
+		self.pos = start
+		self.acc = 0
+		self.nbits = 0
+		self.source = nil
+		self.streaming = false
+		self.eof = false
+		self.err = nil
+		self.order = order
+		if start < 0 or start > len(data) or (order != LSB and order != MSB) { self.err = error(huffmanErrorInput) }
+	}
+	fn initStream(source:io.Reader, order:int64)
+	{
+		self.data = bytes(8192)
+		self.data = self.data[0:0]
+		self.pos = 0
+		self.acc = 0
+		self.nbits = 0
+		self.source = source
+		self.streaming = true
+		self.eof = false
+		self.err = nil
+		self.order = order
+		if order != LSB and order != MSB { self.err = error(huffmanErrorInput) }
+	}
+	fn refill() error
+	{
+		if !self.streaming or self.eof { ret nil }
+		self.data = bytes(8192)
+		n, e = self.source.read(self.data)
+		if e != nil { ret e }
+		if n < 0 or n > 8192 { ret error(huffmanErrorInput) }
+		self.data = self.data[0:n]
+		self.pos = 0
+		if n == 0 { self.eof = true }
+		ret nil
+	}
+	fn nextBit() int64
+	{
+		if self.err != nil { ret 0 }
+		if self.nbits == 0
+		{
+			if self.pos >= len(self.data)
+			{
+				if !self.streaming or self.eof
+				{
+					self.err = error(huffmanErrorInput)
+					ret 0
+				}
+				e = self.refill()
+				if e != nil { self.err = e; ret 0 }
+				if self.pos >= len(self.data) { self.err = error(huffmanErrorInput); ret 0 }
+			}
+			self.acc = int(self.data[self.pos])
+			self.pos = self.pos + 1
+			self.nbits = 8
+		}
+		bit:int64 = 0
+		if self.order == LSB
+		{
+			bit = self.acc & 1
+			self.acc = self.acc >> 1
+		}
+		else
+		{
+			bit = (self.acc >> 7) & 1
+			self.acc = (self.acc << 1) & 255
+		}
+		self.nbits = self.nbits - 1
+		ret bit
+	}
+	// Bits consumes and returns the next n bits in the configured order.
+	fn Bits(n:int64) int64
+	{
+		if self.err != nil { ret 0 }
+		if n < 0 or n > 32 { self.err = error(huffmanErrorInvalidLength); ret 0 }
+		v:int64 = 0
+		for i = 0; i < n; i += 1
+		{
+			bit = self.nextBit()
+			if self.err != nil { ret 0 }
+			if self.order == LSB { v = v | (bit << i) }
+			else { v = (v << 1) | bit }
+		}
+		ret v
+	}
+	// Remaining returns the number of unread bits for bounded input, or -1
+	// for a streaming reader.
+	fn Remaining() int64
+	{
+		if self.streaming { ret -1 }
+		if self.err != nil { ret 0 }
+		ret (len(self.data) - self.pos) * 8 + self.nbits
+	}
+	// Align discards buffered bits up to the next byte boundary.
+	fn Align()
+	{
+		self.nbits = 0
+		self.acc = 0
+	}
+	// Error returns the first input error recorded by the reader.
+	fn Error() error { ret self.err }
+}
+
+// HuffmanCodec is a canonical code decoder. It deliberately does not assign
+// meaning to any symbol, including EOS; those rules belong to the format.
+class HuffmanCodec
+{
+	count:[]int64
+	symbols:[]int64
+	lengths:[]int64
+	order:int64
+	single:bool
+	empty:bool
+
+	// Build constructs a canonical decoder from one code length per symbol.
+	fn Build(lengths:[]int64, allowEmpty:bool, order:int64) error
+	{
+		self.empty = true
+		self.single = false
+		if order != LSB and order != MSB { ret error(huffmanErrorInvalid) }
+		self.count = new([]int64)
+		self.symbols = new([]int64)
+		self.lengths = lengths
+		self.order = order
+		zero:int64 = 0
+		for i = 0; i < 33; i += 1 { append(self.count, zero) }
+		used:int64 = 0
+		for i = 0; i < len(lengths); i += 1
+		{
+			l = lengths[i]
+			if l < 0 or l > 32 { ret error(huffmanErrorInvalidLength) }
+			if l > 0 { self.count[l] = self.count[l] + 1; used = used + 1 }
+		}
+		if used == 0
+		{
+			if allowEmpty { self.empty = true; ret nil }
+			ret error(huffmanErrorEmpty)
+		}
+		left:int64 = 1
+		for l = 1; l <= 32; l += 1
+		{
+			left = (left << 1) - self.count[l]
+			if left < 0 { ret error(huffmanErrorOversubscribed) }
+		}
+		if used == 1 and self.count[1] == 1 { self.single = true }
+		else if left != 0 { ret error(huffmanErrorIncomplete) }
+		for l = 1; l <= 32; l += 1
+		{
+			for i = 0; i < len(lengths); i += 1
+			{
+				if lengths[i] == l { append(self.symbols, i) }
+			}
+		}
+		self.empty = false
+		ret nil
+	}
+	fn reverse(value:int64, n:int64) int64
+	{
+		out:int64 = 0
+		for i = 0; i < n; i += 1 { out = (out << 1) | ((value >> i) & 1) }
+		ret out
+	}
+	// Decode consumes one code and returns its symbol, or -1 on malformed or
+	// truncated input. The caller owns format-specific symbol validation.
+	fn Decode(br:BitInput) int64
+	{
+		if self.empty { ret -1 }
+		if self.single { bit = br.Bits(1); if br.Error() != nil or bit != 0 { ret -1 }; ret self.symbols[0] }
+		code:int64 = 0
+		first:int64 = 0
+		index:int64 = 0
+		for l = 1; l <= 32; l += 1
+		{
+			bit = br.Bits(1)
+			if br.Error() != nil { ret -1 }
+			if self.order == LSB { code = code | (bit << (l - 1)) }
+			else { code = (code << 1) | bit }
+			if self.order == MSB
+			{
+				if code >= first and code - first < self.count[l] { ret self.symbols[index + code - first] }
+			}
+			else
+			{
+				for k = 0; k < self.count[l]; k += 1
+				{
+					if code == self.reverse(first + k, l) { ret self.symbols[index + k] }
+				}
+			}
+			index = index + self.count[l]
+			first = (first + self.count[l]) << 1
+		}
+		ret -1
+	}
+}

@@ -1,0 +1,144 @@
+@dot os
+@mod mehc
+
+// PublicationFile captures the input before resolution or archive generation.
+class PublicationFile
+{
+	path:string
+	original:string
+	present:bool
+	content:string
+	mode:int64
+	originalMode:int64
+	fn init() { self.mode = 0o644; self.originalMode = 0o644 }
+}
+
+fn publicationInput(path:string) PublicationFile, string
+{
+	file = new PublicationFile
+	file.path = path
+	info, statErr = Lstat(path)
+	if statErr != nil
+	{
+		// SameFile distinguishes an absent second path from an inaccessible
+		// one without interpreting platform-specific error text.
+		_, existenceErr = SameFile(".", path)
+		if existenceErr == nil and !Exists(path) { ret file, "" }
+		ret file, "could not inspect '" + path + "': " + statErr.str()
+	}
+	file.present = true
+	if !info.IsRegular() { ret file, "publication requires a regular file: '" + path + "'" }
+	file.originalMode = info.Permissions()
+	file.mode = file.originalMode
+	original, err = Readfile(path)
+	file.original = original
+	if err != nil { ret file, "could not read '" + path + "': " + err.str() }
+
+	ret file, ""
+}
+
+fn publicationUnchanged(file:PublicationFile) bool
+{
+	current, err = publicationInput(file.path)
+	ret len(err) == 0 and current.present == file.present and current.original == file.original and current.originalMode == file.originalMode
+}
+
+class PublicationGuard
+{
+	path:string
+	retain:bool
+	staged:[]string
+	fn init() { self.staged = new([]string) }
+	fn cleanup()
+	{
+		for path = self.staged
+		{
+			if Exists(path) and Remove(path) != nil { self.retain = true; diagnosticMessage("error: retained staged publication file '" + path + "'") }
+		}
+		if self.retain { ret }
+		// DONE survives until all backups and READY have been removed. A killed
+		// cleanup can therefore never look like an incomplete publication.
+		names, err = Readdir(self.path)
+		if err != nil { diagnosticMessage("error: could not inspect publication marker: " + err.str()); ret }
+		for name = names
+		{
+			if name == "DONE" { continue }
+			removeErr = Remove(self.path + "/" + name)
+			if removeErr != nil { diagnosticMessage("error: retained publication marker '" + self.path + "': " + removeErr.str()); ret }
+		}
+		if Exists(self.path + "/DONE") { Remove(self.path + "/DONE") }
+		if RemoveDir(self.path) != nil { diagnosticMessage("error: could not clean publication marker '" + self.path + "'") }
+	}
+}
+
+fn rollbackPublication(files:[]PublicationFile, last:int64, guard:PublicationGuard) string
+{
+	failure = ""
+	for j = last; j >= 0; j -= 1
+	{
+		previous = files[j]
+		restore = ""
+		if previous.present
+		{
+			restore = atomicModuleFile(previous.path, previous.original)
+			if len(restore) == 0 and Chmod(previous.path, previous.originalMode) != nil { restore = "could not restore permissions" }
+		}
+		else
+		{
+			removeErr = Remove(previous.path)
+			if removeErr != nil { restore = removeErr.str() }
+		}
+		if len(restore) > 0 { guard.retain = true; failure = failure + "; rollback failed for '" + previous.path + "': " + restore }
+	}
+	if !guard.retain and len(atomicModuleFile(guard.path + "/DONE", "rolled back\n")) > 0 { guard.retain = true }
+	if guard.retain { failure = failure + "; restore originals using READY and .old backups in '" + guard.path + "'" }
+	ret failure
+}
+
+// publishFiles keeps backups until every rename succeeds. A retained marker
+// blocks subsequent readers until the interrupted update has been recovered.
+fn publishFiles(marker:string, files:[]PublicationFile) string
+{
+	if Mkdir(marker, 0o700) != nil { ret "publication in progress or interrupted; recover retained backups in '" + marker + "' before retrying" }
+	guard = new PublicationGuard
+	guard.path = marker
+	defer guard.cleanup()
+	journal = ""
+	for i = 0; i < len(files); i += 1
+	{
+		file = files[i]
+		base = marker + "/" + i.str()
+		staged = Dir(file.path) + "/.meh-publication-" + Pid().str() + "-" + nano().str() + "-" + i.str() + ".new"
+		if Writefile(base + ".stage", staged) != nil { ret "could not record staging path" }
+		append(guard.staged, staged)
+		if Writefile(staged, file.content) != nil { ret "could not stage '" + file.path + "'" }
+		if Chmod(staged, file.mode) != nil { ret "could not preserve permissions for '" + file.path + "'" }
+		if file.present
+		{
+			if Writefile(base + ".old", file.original) != nil { ret "could not back up '" + file.path + "'" }
+			if Chmod(base + ".old", file.originalMode) != nil { ret "could not preserve backup permissions" }
+			journal = journal + i.str() + " present " + file.path + "\n"
+		}
+		else { journal = journal + i.str() + " absent " + file.path + "\n" }
+		journal = journal + i.str() + " staged " + staged + "\n"
+	}
+	for file = files
+	{
+		if !publicationUnchanged(file) { ret "publication inputs changed during resolution: '" + file.path + "'; retry" }
+	}
+	if Writefile(marker + "/READY", journal) != nil { ret "could not prepare publication journal" }
+	for i = 0; i < len(files); i += 1
+	{
+		file = files[i]
+		err = Rename(guard.staged[i], file.path)
+		if err == nil { continue }
+		failure = "could not publish '" + file.path + "': " + err.str()
+		failure = failure + rollbackPublication(files, i - 1, guard)
+		ret failure
+	}
+	if len(atomicModuleFile(marker + "/DONE", "committed\n")) > 0
+	{
+		ret "could not record completed publication" + rollbackPublication(files, len(files) - 1, guard)
+	}
+	ret ""
+}

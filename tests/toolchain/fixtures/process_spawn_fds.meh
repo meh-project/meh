@@ -1,0 +1,264 @@
+// Execute complete production spawn helpers against an in-memory kernel FD
+// table. The only processes are ordinary invocations of this test binary.
+const MFork:uint64 = 1
+const MClose:uint64 = 2
+const MDup2:uint64 = 3
+const MFcntl:uint64 = 4
+const MWrite:uint64 = 5
+const MExit:uint64 = 6
+const MSetsid:uint64 = 7
+const MSetpgid:uint64 = 8
+const MChdir:uint64 = 9
+const MKill:uint64 = 10
+const MGetFd:uint64 = 100
+const MSetFd:uint64 = 101
+const MDupFd:uint64 = 102
+mut MDupCloexec:uint64 = 103
+const MCloseOnExec:uint64 = 1
+const MForkFlags:uint64 = 0
+const MStdout:int64 = 1
+const MStderr:int64 = 2
+const MExecFailure:int64 = 127
+const MPipe:uint64 = 11
+mut MPipe2:uint64 = 12
+const MPipeCloexec:uint64 = 16777216
+const fdLockBase:uint64 = 2000
+mut fdGate:uint64
+mut fdGateBad:bool
+mut fdPipeReader:int64
+mut fdPipeWriter:int64
+mut fdTable:[]int64
+mut fdFlags:[]byte
+mut fdOriginal:[]int64
+mut fdRaw:[]int64
+mut fdLimit:int64 = 16
+mut fdCase:string
+mut fdMode:string
+mut fdFault:string
+mut fdPipeCloexec:bool
+mut fdPipes:int64
+mut fdDups:int64
+mut fdForks:int64
+mut fdExecs:int64
+mut fdAck:bool
+mut fdAckBytes:int64
+mut fdAckWrites:int64
+mut fdAckBase:uint64
+mut fdLastDup:int64 = -1
+mut fdReported:int64
+mut fdBadClose:bool
+fn fdFinish(ok:bool, message:string)
+{
+	if fdGate != 0 or fdGateBad { ok = false; message += "; descriptor/fork gate was not balanced" }; if fdBadClose { ok = false; message += "; invalid or repeated setup/parent close" }
+	if !ok { eprintln("FAIL {}: {} (pipes={}, dups={}, forks={}, execs={})", fdCase, message, fdPipes, fdDups, fdForks, fdExecs); exit(1) }
+	println("ok process FD model {}", fdCase)
+	exit(0)
+}
+fn fdKernel(value:int64) int64
+{
+	value &= 0xffffffff
+	if value >= 2147483648 { value -= 4294967296 }
+	ret value
+}
+fn fdOpen(fd:int64) bool { ret fd >= 0 and fd < len(fdTable) and fdTable[fd] != 0 }
+fn fdCopy(source:int64, minimum:int64, cloexec:bool) int64
+{
+	fdDups += 1
+	if fdFault == "dup-" + fdDups.str() { ret -24 }
+	source = fdKernel(source); minimum = fdKernel(minimum)
+	if !fdOpen(source) { ret -9 }
+	if minimum < 0 { ret -22 }
+	destination = minimum
+	for destination < fdLimit and fdOpen(destination) { destination += 1 }
+	if destination >= fdLimit { ret -24 }
+	fdTable[destination] = fdTable[source]; fdFlags[destination] = byte(int(cloexec))
+	fdLastDup = destination
+	ret destination
+}
+fn fdSyscall(number:uint64, a:uint64, b:uint64, c:uint64, d:uint64, e:uint64, f:uint64) int64
+{
+	first = fdKernel(int(a)); second = fdKernel(int(b))
+	if number == MFork
+	{
+		if fdGate != 1 { fdGateBad = true }; fdForks += 1
+		if fdMode == "reject" or fdMode == "setup-error" { fdFinish(false, "invalid descriptors or failed setup reached fork") }
+		if fdFault == "fork" { ret -12 }
+		if fdMode == "parent" { ret 42 }
+		ret 0
+	}
+	if number == MPipe or (MPipe2 != 0 and number == MPipe2)
+	{
+		if number == MPipe and fdGate != 1 { fdGateBad = true }
+		reader,writer,pipeError = fdMakePipe()
+		if pipeError != nil { ret -24 }
+		fdPipeReader = reader; fdPipeWriter = writer; ret 0
+	}
+	if number == MClose
+	{
+		if !fdOpen(first)
+		{
+			if fdForks == 0 or fdMode == "parent" or fdMode == "reject" { fdBadClose = true }
+			ret -9
+		}
+		fdTable[first] = 0; fdFlags[first] = 0
+		ret 0
+	}
+	if number == MDup2
+	{
+		if !fdOpen(first) or second < 0 or second >= fdLimit { ret -9 }
+		if first != second { fdTable[second] = fdTable[first]; fdFlags[second] = 0 }
+		ret second
+	}
+	if number == MFcntl
+	{
+		if b == MDupFd { if fdGate != 1 { fdGateBad = true }; ret fdCopy(first, int(c), false) }
+		if MDupCloexec != 0 and b == MDupCloexec { ret fdCopy(first, int(c), true) }
+		if !fdOpen(first) { ret -9 }
+		if b == MGetFd { ret int(fdFlags[first]) }
+		if b == MSetFd
+		{
+			if fdFault == "dup-flags" and first == fdLastDup { ret -5 }
+			if fdFault == "dup-flags-2" and first == fdLastDup and fdDups == 2 { ret -5 }
+			if fdFault == "status-flags" and fdTable[first] == 107 { ret -5 }
+			fdFlags[first] = byte(c & 1)
+			ret 0
+		}
+		fdFinish(false, "unexpected fcntl command")
+	}
+	if number == MWrite
+	{
+		expected:int64 = 103
+		if fdMode == "capture" { expected = 107 }
+		fdAckWrites += 1
+		if !fdOpen(first) or fdTable[first] != expected or b != fdAckBase + uint(fdAckBytes) or c != uint(8 - fdAckBytes) { ret -9 }
+		if fdFault == "ack-eintr" and fdAckWrites == 1 { ret -4 }
+		count = int(c); if fdFault == "ack-short" and fdAckWrites == 1 { count = 3 }
+		fdAckBytes += count; fdAck = fdAckBytes == 8
+		ret count
+	}
+	if number == MExit
+	{
+		fdFinish(fdMode == "config-error" and fdAck and fdReported < 0, "child error reached original acknowledgement pipe")
+	}
+	if number == MSetsid or number == MSetpgid or number == MChdir { ret 0 }
+	fdFinish(false, "unexpected syscall, including signal")
+	ret -99
+}
+fn fdMakePipe() int64, int64, error
+{
+	fdPipes += 1
+	if fdFault == "pipe-" + fdPipes.str() { ret -1, -1, error("model pipe failure") }
+	reader:int64 = -1; writer:int64 = -1
+	for fd = 0; fd < fdLimit; fd += 1
+	{
+		if fdOpen(fd) { continue }
+		if reader < 0 { reader = fd } else { writer = fd; break }
+	}
+	if writer < 0 { ret -1, -1, error("model descriptor capacity") }
+	fdTable[reader] = 100 + fdPipes * 2; fdTable[writer] = 101 + fdPipes * 2
+	fdFlags[reader] = byte(int(fdPipeCloexec)); fdFlags[writer] = byte(int(fdPipeCloexec))
+	ret reader, writer, nil
+}
+fn fdClose(fd:int64) error { ret fdError(fdSyscall(MClose, uint(fd), 0, 0, 0, 0, 0)) }
+fn fdError(code:int64) error { if code < 0 { ret error("model errno " + code.str()) }; ret nil }
+fn fdAlloc(size:uint64) uint64 { value = 1000 + len(fdRaw); append(fdRaw, value); ret uint(value) }
+fn fdFree(pointer:uint64)
+{
+	for index = 0; index < len(fdRaw); index += 1 { if fdRaw[index] == int(pointer) { fdRaw[index] = 0; ret } }
+	fdFinish(false, "unknown or double raw free")
+}
+fn fdVector(values:[]string) uint64 { ret fdAlloc(8) }
+fn fdEnvironment() []string { ret ["MODEL=only"] }
+fn fdPaths(path:string) []string { ret [path] }
+fn fdStringData(value:string) uint64 { ret 0 }
+fn fdStore(pointer:uint64, offset:int64, value:uint64) { fdReported = int(value); fdAckBase = pointer }
+fn fdLoad(pointer:uint64, offset:int64) uint64 { ret uint(fdReported) }
+fn fdRead(fd:int64, pointer:uint64, count:int64) int64, error { ret 0, nil }
+fn fdWait(pid:int64) int64 { fdFinish(false, "unexpected wait"); ret -1 }
+fn fdWaitRaw(pid:int64, nohang:bool) int64 { fdFinish(false, "unexpected wait"); ret -1 }
+fn fdExec(paths:[]string, argv:uint64, envp:uint64) int64
+{
+	if fdGate != 0 { fdGateBad = true }; fdExecs += 1
+	if fdMode == "config-error"
+	{
+		if fdCase == "config-close-high" { if fdOpen(4) { fdFinish(false, "inherited high close was ignored") } }
+		if fdCase == "config-low-hole" { if fdTable[4] != 7 or fdTable[8] != 8 { fdFinish(false, "mapped sources changed") } }
+		if fdCase == "config-inherited-high" { if fdTable[1] != 32 { fdFinish(false, "valid source above lowered limit was rejected or changed") } }
+		if fdCase == "config-close-above-limit" { if fdOpen(31) { fdFinish(false, "valid inherited close above lowered limit was ignored") } }
+		ret -2
+	}
+	if fdMode != "capture" { fdFinish(false, "unexpected exec") }
+	for fd = 0; fd < len(fdTable); fd += 1 { if fdFlags[fd] != 0 { fdTable[fd] = 0 } }
+	fdFinish(fdTable[1] == 103 and fdTable[2] == 105, "capture stdout and stderr survive exec with correct resources")
+	ret -2
+}
+fn fdSetOpened(opened:[]int64)
+{
+	for fd = opened { fdTable[fd] = fd + 1 }
+}
+fn fdCleanParent() bool
+{
+	for fd = 0; fd < len(fdTable); fd += 1 { if fdTable[fd] != fdOriginal[fd] or fdFlags[fd] != 0 { ret false } }
+	for value = fdRaw { if value != 0 { ret false } }
+	ret true
+}
+fn main()
+{
+	fdCase = argv[0]; fdMode = "reject"; fdFault = ""
+	fdTable = new([]int64); fdOriginal = new([]int64); fdFlags = bytes(64); fdRaw = new([]int64)
+	for index = 0; index < 64; index += 1 { append(fdTable, 0); append(fdOriginal, 0) }
+	stdin:int64 = -1; stdout:int64 = -1; stderr:int64 = -1; group:int64 = -1
+	sources = new([]int64); targets = new([]int64); closes = new([]int64)
+	if fdCase == "capture" or fdCase == "capture-fault"
+	{
+		mask, ok = parseInt(argv[1]); fdLimit, ok = parseInt(argv[2]); policy, ok = parseInt(argv[3])
+		fdPipeCloexec = policy != 0; if policy == 0 { MPipe2 = 0 }; fdMode = "capture"
+		for fd = 0; fd < 3; fd += 1 { if (mask & (1 << fd)) != 0 { fdTable[fd] = fd + 1 } }
+		if fdCase == "capture-fault" { fdFault = argv[4]; fdMode = "parent" }
+		if fdFault == "dup-flags" { MDupCloexec = 0 }
+		for fd = 0; fd < 64; fd += 1 { fdOriginal[fd] = fdTable[fd] }
+		result, failure = fdProofSpawn(["/model/program"], true)
+		fdFinish(failure != nil and len(result) == 0 and fdCleanParent(), "failed capture setup frees all owned descriptors and buffers")
+	}
+	fdSetOpened([0, 1, 2, 10])
+	if fdCase == "config-ack-eintr" { fdMode = "config-error"; fdFault = "ack-eintr" }
+	else if fdCase == "config-ack-short" { fdMode = "config-error"; fdFault = "ack-short" }
+	else if fdCase == "config-map-status" { fdMode = "config-error"; sources = [10]; targets = [4] }
+	else if fdCase == "config-close-status" { fdMode = "config-error"; closes = [4] }
+	else if fdCase == "config-stdout-status" { fdMode = "config-error"; fdTable[0] = 0; fdTable[1] = 0; fdTable[2] = 0; stdout = 10 }
+	else if fdCase == "config-close-high" { fdMode = "config-error"; fdLimit = 6; fdTable[0] = 0; fdTable[1] = 0; fdTable[2] = 0; fdTable[10] = 0; fdSetOpened([3, 4]); stdout = 3; closes = [4] }
+	else if fdCase == "config-low-hole" { fdMode = "config-error"; fdLimit = 11; fdTable[10] = 0; fdSetOpened([6, 7]); sources = [6, 7]; targets = [4, 8] }
+	else if fdCase == "config-skip-candidate" { fdMode = "config-error"; fdTable[0] = 0; fdTable[1] = 0; fdTable[2] = 0; fdSetOpened([5]); stdout = 10; sources = [10]; targets = [2]; closes = [5] }
+	else if fdCase == "config-inherited-high" { fdMode = "config-error"; fdLimit = 6; fdTable[10] = 0; fdSetOpened([31]); stdout = 31 }
+	else if fdCase == "config-close-above-limit" { fdMode = "config-error"; fdLimit = 6; fdSetOpened([31]); stdout = 10; closes = [31] }
+	else if fdCase == "config-status-dup-fault" { fdMode = "setup-error"; fdFault = "dup-2"; sources = [10]; targets = [4] }
+	else if fdCase == "config-status-flags-fault" { fdMode = "setup-error"; fdFault = "dup-flags-2"; MDupCloexec = 0; sources = [10]; targets = [4] }
+	else if fdCase == "config-status-retry-fault" { fdMode = "setup-error"; fdFault = "dup-4"; fdTable[0] = 0; fdTable[1] = 0; fdTable[2] = 0; fdSetOpened([5]); stdout = 10; sources = [10]; targets = [2]; closes = [5] }
+	else if fdCase == "wide-group" { group = 4294967303 }
+	else if fdCase == "wide-stdout" { stdout = 4294967306 }
+	else if fdCase == "wide-stdin" { stdin = 4294967306 }
+	else if fdCase == "wide-stderr" { stderr = 4294967306 }
+	else if fdCase == "wide-source" { sources = [4294967306]; targets = [8] }
+	else if fdCase == "wide-target" { sources = [10]; targets = [4294967297] }
+	else if fdCase == "wide-close" { closes = [4294967297] }
+	else if fdCase == "max-target" { sources = [10]; targets = [9223372036854775807] }
+	else if fdCase == "negative-stdio" { stdout = -2 }
+	else if fdCase == "negative-source" { sources = [-1]; targets = [8] }
+	else if fdCase == "negative-target" { sources = [10]; targets = [-1] }
+	else if fdCase == "negative-close" { closes = [-1] }
+	else if fdCase == "config-parent" { fdMode = "parent" }
+	else { fdFinish(false, "unknown case") }
+	for fd = 0; fd < 64; fd += 1 { fdOriginal[fd] = fdTable[fd] }
+	pid, failure = fdProofConfiguredSpawn(["/model/program"], new([]string), "", stdin, stdout, stderr, group, false, sources, targets, closes)
+	if fdMode == "parent" { fdFinish(pid == 42 and failure == nil and fdCleanParent(), "parent success restores inherited descriptor table") }
+	fdFinish((fdMode == "setup-error" or (fdMode == "reject" and fdDups == 0)) and pid == -1 and failure != nil and fdForks == 0 and fdCleanParent(), "rejected descriptor or failed setup preserves descriptors and buffers before fork")
+}
+fn fdEnsureLock() {}
+fn fdAtomicLoad32(pointer:uint64) uint64 { if pointer != fdLockBase + 4 { fdGateBad = true }; ret fdGate }
+fn fdAtomicCAS32(pointer:uint64, old:uint64, value:uint64) uint64
+{
+ if pointer != fdLockBase + 4 { fdGateBad = true }
+ before = fdGate; if before == old { fdGate = value }; ret before
+}
+fn fdRelax() { fdGateBad = true }
+fn fdLoad32(pointer:uint64, offset:int64) uint64 { if offset == 0 { ret uint(fdPipeReader) }; ret uint(fdPipeWriter) }

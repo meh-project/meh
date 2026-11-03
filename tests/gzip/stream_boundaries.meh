@@ -1,0 +1,169 @@
+@inc deflate
+@inc gzip
+@inc os
+
+fn require(ok:bool, label:string)
+{
+	if !ok { eprintln("gzip boundary failure: " + label); exit(1) }
+}
+
+class BoundaryReader
+{
+	data:[]byte
+	pos:int64
+	chunk:int64
+	fail:bool
+	fn init(data:[]byte, chunk:int64, fail:bool)
+	{
+		self.data = data; self.pos = 0; self.chunk = chunk; self.fail = fail
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		n = len(self.data) - self.pos
+		if n > len(buf) { n = len(buf) }
+		if n > self.chunk { n = self.chunk }
+		for i = 0; i < n; i += 1 { buf[i] = self.data[self.pos + i] }
+		self.pos += n
+		if self.fail and self.pos == len(self.data) { ret n, error("boundary: source failed") }
+		ret n, nil
+	}
+}
+
+class BoundaryCountReader
+{
+	count:int64
+	fn init(count:int64) { self.count = count }
+	fn read(buf:[]byte) int64, error { ret self.count, nil }
+}
+
+fn load(path:string) []byte
+{
+	data, err = os.ReadfileBytes(path)
+	require(err == nil, "read fixture " + path)
+	ret data
+}
+
+fn stream(data:[]byte, limit:int64, chunk:int64, size:int64, fail:bool) []byte, error
+{
+	reader, err = gzip.NewReaderLimit(new BoundaryReader(data, chunk, fail), limit)
+	if err != nil { ret bytes(0), err }
+	out = new([]byte); buf = bytes(size)
+	for i = 0; i < len(data) + limit + 2; i += 1
+	{
+		n, err = reader.read(buf)
+		require(n >= 0 and n <= len(buf), "valid output count")
+		for j = 0; j < n; j += 1 { append(out, buf[j]) }
+		if err != nil
+		{
+			_, again = reader.read(buf)
+			require(again != nil and again.str() == err.str(), "terminal error is sticky")
+			ret out, err
+		}
+		if n == 0 { ret out, nil }
+	}
+	require(false, "stream made bounded progress")
+	ret out, nil
+}
+
+fn same(a:[]byte, b:[]byte) bool
+{
+	if len(a) != len(b) { ret false }
+	for i = 0; i < len(a); i += 1 { if a[i] != b[i] { ret false } }
+	ret true
+}
+
+fn main()
+{
+	args = argv
+	require(len(args) == 1, "fixture directory")
+	for chunk = [1, 64]
+	{
+		for limit = [-1, 3, 4]
+		{
+			plain = strbytes("abc")
+			out, err = deflate.AuditReadBytes(new BoundaryReader(plain, chunk, true), limit)
+			require(same(out, plain) and err != nil and err.str() == "boundary: source failed", "deflate bit reader processes bytes before errors")
+			out, err = gzip.AuditReadBytes(new BoundaryReader(plain, chunk, true), limit)
+			require(same(out, plain) and err != nil and err.str() == "boundary: source failed", "gzip bit reader processes bytes before errors")
+		}
+	}
+	for count = [-1, 2]
+	{
+		_, err = deflate.AuditReadBytes(new BoundaryCountReader(count), 0)
+		require(err != nil and err.str() == "gzip: source returned an invalid byte count", "deflate validates compressed-limit probe count")
+		_, err = gzip.AuditReadBytes(new BoundaryCountReader(count), 0)
+		require(err != nil and err.str() == "gzip: source returned an invalid byte count", "gzip validates compressed-limit probe count")
+	}
+	require(deflate.AuditReaderReset(new BoundaryReader(strbytes("x"), 1, true), new BoundaryReader(strbytes("abc"), 1, false)),
+		"deflate reader reset clears the pending and recorded source error")
+	require(gzip.AuditReaderReset(new BoundaryReader(strbytes("x"), 1, true), new BoundaryReader(strbytes("abc"), 1, false)),
+		"gzip reader reset clears the pending and recorded source error")
+	for name = ["empty", "stored", "metadata", "concat"]
+	{
+		data = load(args[0] + "/" + name + ".gz")
+		plain = load(args[0] + "/" + name + ".plain")
+		for limit = [len(plain), len(plain) + 1]
+		{
+			out, err = deflate.AuditGunzipLimit(data, limit)
+			require(err == nil and same(out, plain), "batch deflate exact limit: " + name)
+			out, err = gzip.AuditGunzipLimit(data, limit)
+			require(err == nil and same(out, plain), "batch gzip exact limit: " + name)
+			for chunk = [1, 32768]
+			{
+				for size = [1, 64]
+				{
+					out, err = stream(data, limit, chunk, size, false)
+					require(err == nil and same(out, plain), "stream exact limit: " + name)
+					out, err = stream(data, limit, chunk, size, true)
+					require(err != nil and err.str() == "boundary: source failed" and same(out, plain), "process data before source error: " + name)
+				}
+			}
+		}
+		if len(plain) > 0
+		{
+			_, err = deflate.AuditGunzipLimit(data, len(plain) - 1)
+			require(err != nil, "batch rejects excess output")
+			out, err = stream(data, len(plain) - 1, 1, 64, false)
+			require(err != nil and len(out) <= len(plain) - 1, "stream rejects excess output")
+		}
+		for cut = 0; cut < len(data); cut += 1
+		{
+			// A complete first member of a concatenation is itself valid.
+			if name == "concat" and cut == len(load(args[0] + "/stored.gz")) { continue }
+			_, err = deflate.AuditGunzipLimit(data[0:cut], len(plain))
+			require(err != nil, "batch rejects truncation: " + name)
+			_, err = stream(data[0:cut], len(plain), 1, 64, false)
+			require(err != nil, "stream rejects truncation: " + name)
+		}
+	}
+	valid = load(args[0] + "/stored.gz")
+	partial, partialError = stream(valid[0:20], 64, 1, 64, false)
+	require(partialError != nil and same(partial, strbytes("bound")), "preserve bytes produced before a body error")
+	for index = [2, 3, len(valid) - 8, len(valid) - 4]
+	{
+		bad = bytes(len(valid))
+		for i = 0; i < len(valid); i += 1 { bad[i] = valid[i] }
+		if index == 3 { bad[index] = 128 } else { bad[index] = bad[index] ^ 1 }
+		_, err = deflate.AuditGunzipLimit(bad, 64)
+		require(err != nil, "batch validates method, flags and trailer")
+		_, err = stream(bad, 64, 1, 64, false)
+		require(err != nil, "stream validates method, flags and trailer")
+	}
+	metadata = load(args[0] + "/metadata.gz")
+	metadata[30] = metadata[30] ^ 1
+	_, err = deflate.AuditGunzipLimit(metadata, 64)
+	require(err != nil, "batch validates FHCRC")
+	_, err = stream(metadata, 64, 1, 64, false)
+	require(err != nil, "stream validates FHCRC")
+	raw = load(args[0] + "/raw.flate"); plain = load(args[0] + "/raw.plain")
+	out, err = deflate.InflateLimit(raw, len(plain))
+	require(err == nil and same(out, plain), "raw exact limit")
+	_, err = deflate.InflateLimit(raw, len(plain) - 1)
+	require(err != nil, "raw rejects excess output")
+	for cut = 0; cut < len(raw); cut += 1
+	{
+		_, err = deflate.Inflate(raw[0:cut])
+		require(err != nil, "raw rejects truncation")
+	}
+	println("gzip boundaries: limits, source errors, fragmentation, truncation and framing passed")
+}

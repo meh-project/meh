@@ -1,0 +1,226 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// Check before reserving a direct frame: small arena stacks must migrate
+// before stores to that frame can cross their guard page.
+fn arm64CoroutineStackCheckCode(frame:int64, s:Arm64State) Arm64Code
+{
+	label = "Lmeh_stack." + s.nextLabel.str()
+	s.nextLabel += 1
+	items, err = arm64CoroutineStackInstructions(frame, label)
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret arm64CodeItems(items)
+}
+
+fn arm64HasCoroutines(n:Node) bool
+{
+	if n.kind == N.Co or n.kind == N.Select { ret true }
+	// These controls require scheduler configuration even without a co call.
+	// Keep the same coroutine entry semantics as LLVM's genCall.
+	if n.kind == N.Call and (n.text == "benchmark.CoroPoolStart" or n.text == "benchmark.CoroPoolWake" or
+		n.text == "benchmark.CoroDisableNativeWorkers" or n.text == "benchmark.CoroForcePublication" or
+		n.text == "benchmark.CoroRestorePublication" or n.text == "benchmark.CoroWorkerIdentity") { ret true }
+	for child = n.parts { if arm64HasCoroutines(child) { ret true } }
+	for child = n.extra { if arm64HasCoroutines(child) { ret true } }
+	for child = n.more { if arm64HasCoroutines(child) { ret true } }
+	for child = n.tail { if arm64HasCoroutines(child) { ret true } }
+	ret false
+}
+
+// Scheduler controls can require coroutine runtime linkage without creating
+// child coroutines that need lexical join scopes. Keep scope lifetime tied to
+// actual coroutine creation, matching the LLVM emitter's nodeHasCo check.
+fn arm64HasCoroutineScopes(n:Node) bool
+{
+	if n.kind == N.Co { ret true }
+	for child = n.parts { if arm64HasCoroutineScopes(child) { ret true } }
+	for child = n.extra { if arm64HasCoroutineScopes(child) { ret true } }
+	for child = n.more { if arm64HasCoroutineScopes(child) { ret true } }
+	for child = n.tail { if arm64HasCoroutineScopes(child) { ret true } }
+	for child = n.tparams { if arm64HasCoroutineScopes(child) { ret true } }
+	ret false
+}
+
+fn arm64CoroutineBuiltin(n:Node) bool
+{
+	ret n.kind == N.Call and (n.text == "wait" or n.text == "cancel" or n.text == "detach")
+}
+
+fn arm64CoroutineDiagnostic(n:Node, s:Arm64State) string
+{
+	ret "Darwin/arm64 direct backend requires a void direct coroutine call with supported scalar or reference arguments for '" + n.text + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+}
+
+fn arm64CoroutineWrapper(call:Node, sig:FnSig, recordOwners:[]bool, s:Arm64State, inlineFive:bool) string
+{
+	indirect = call.kind == N.MemberCall
+	argumentBase = int64(0)
+	if indirect { argumentBase = 16 }
+	name = "Lmeh_co." + s.nextLabel.str()
+	s.nextLabel += 1
+	intWords = int64(0)
+	if indirect { intWords = 1 }
+	floatWords = int64(0)
+	stackWords = int64(0)
+	for t = sig.params
+	{
+		if arm64ScalarFloatType(t) { if floatWords >= 8 { stackWords += 1 }; floatWords += 1 }
+		else
+		{
+			words = arm64ABIWords(t)
+			if words > 1 and intWords < 8 and intWords + words > 8 { intWords = 8 }
+			if intWords >= 8 { stackWords += words }
+			intWords += words
+		}
+	}
+	// Interface tables expose the public Meh entry ABI. Its flattened aggregate
+	// and packed Boolean locations can differ from a private method body's ABI.
+	interfaceArguments:Arm64MehABIArguments = nil
+	if indirect
+	{
+		params = arm64InterfaceABIParameters(sig)
+		if !arm64MehABIPrivateArguments(params)
+		{
+			interfaceArguments = new Arm64MehABIArguments(params)
+			stackWords = (interfaceArguments.stackBytes + 7) / 8
+		}
+	}
+	cleanupFree = !indirect and stackWords == 0
+	for i = 0; i < len(sig.params); i += 1
+	{
+		cleanup = arm64CoroutineArgumentCleanupCode(sig.params[i], sig, i, s)
+		releaseWideTemporary = arm64ManagedWideTuple(sig.params[i], s) and arm64BorrowedWideParameter(sig, i, s) and recordOwners[i]
+		if arm64PlainStructType(sig.params[i], s) and !recordOwners[i] { cleanup = new Arm64Code }
+		if len(cleanup.parts) > 0 or releaseWideTemporary { cleanupFree = false }
+	}
+	if inlineFive and !cleanupFree { s.error = "inline-five coroutine wrapper requires cleanup-free register arguments"; ret "" }
+	if cleanupFree
+	{
+		body, bodyError = arm64CoroutineTailWrapperCode(sig.params, argumentBase, inlineFive, arm64Symbol(call.text, sig, s.primaryModule))
+		if bodyError != nil { s.error = bodyError.str(); ret "" }
+		if !arm64RegisterCoroutineWrapper(name, body, s) { ret "" }
+		ret name
+	}
+	argumentWords = argumentBase / 8
+	for t = sig.params { argumentWords += arm64ABIWords(t) }
+	cleanupSlots = new([]int64)
+	cleanupTypes = new([]SType)
+	cleanupFlags = new([]int64)
+	argumentWord = argumentBase / 8
+	for i, t = sig.params
+	{
+		cleanup = arm64CoroutineArgumentCleanupCode(t, sig, i, s)
+		releaseWideTemporary = arm64ManagedWideTuple(t, s) and arm64BorrowedWideParameter(sig, i, s) and recordOwners[i]
+		if arm64PlainStructType(t, s) and !recordOwners[i] { cleanup = new Arm64Code }
+		if len(cleanup.parts) > 0 or releaseWideTemporary
+		{
+			append(cleanupSlots, stackWords + argumentWord)
+			append(cleanupTypes, t)
+			append(cleanupFlags, -1)
+		}
+		argumentWord += arm64ABIWords(t)
+	}
+	if indirect
+	{
+		append(cleanupSlots, stackWords)
+		append(cleanupTypes, arm64ExprType(call.parts[0], s))
+		append(cleanupFlags, -1)
+	}
+	// Inline descriptor arguments share storage with park metadata. Preserve
+	// them before the callee can park, then clean up through SP-relative loads
+	// so a migrated coroutine stack does not leave an old stack address behind.
+	copyWords = argumentWords
+	copyBase = stackWords * 8
+	cleanupBase = (stackWords + copyWords) * 8
+	cleanupWords = int64(0)
+	if len(cleanupSlots) > 0 { cleanupWords = 1 + len(cleanupSlots) * 3 }
+	frame = ((stackWords + copyWords + cleanupWords) * 8 + 24 + 15) / 16 * 16
+	stackLabel = "Lmeh_stack." + s.nextLabel.str(); s.nextLabel += 1
+	check, checkError = arm64CoroutineStackInstructions(frame, stackLabel)
+	if checkError != nil { s.error = checkError.str(); ret "" }
+	body = arm64CodeItems(check)
+	arm64CodeAppend(body, arm64CoroutineWrapperFrameCode(frame, false, s))
+	if copyWords > 0
+	{
+		for word = 0; word < copyWords; word += 1
+		{
+			arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(11, 64), word * 8, s))
+			arm64CodeAppend(body, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.SP(64), copyBase + word * 8, s))
+		}
+		arm64CodeAppend(body, arm64StackAddressCode(11, copyBase, s))
+	}
+	if len(cleanupSlots) > 0
+	{
+		arm64CodeAppend(body, arm64CancellationTableCode(cleanupBase, cleanupSlots, cleanupTypes, cleanupFlags, frame, s))
+		arm64CodeAppend(body, arm64StackAddressCode(11, copyBase, s))
+	}
+	firstRegister = int64(0)
+	if indirect { firstRegister = 1 }
+	load:Arm64Code = nil; loadError:error
+	if interfaceArguments != nil { load, loadError = interfaceArguments.loadSplitCode(copyBase, copyBase + argumentBase) }
+	else { load, loadError = arm64LoadCallArgumentsCode(sig.params, argumentBase, firstRegister, arm64.GPR(11, 64)) }
+	if loadError != nil { s.error = loadError.str(); ret "" }
+	arm64CodeAppend(body, load)
+	if indirect
+	{
+		index = arm64InterfaceMethodIndex(arm64ExprType(call.parts[0], s), call.text, s)
+		arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(11, 64), 0, s))
+		arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(16, 64), arm64.GPR(11, 64), 8, s))
+		arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(16, 64), arm64.GPR(16, 64), (index + 1) * 8, s))
+		// The public entry owns transferred call holds, including cancellation
+		// cleanup. Clear our staged roots after loading arguments and the target
+		// so neither normal wrapper cleanup nor cancellation releases them twice.
+		if arm64InterfaceTransfersReceiver(sig) { arm64CodeAppend(body, arm64CoroutinePairCode(true, 11)) }
+		word = int64(0)
+		for i, t = sig.params
+		{
+			if arm64InterfaceTransfersArgument(sig, i, s)
+			{
+				offset = argumentBase + word * 8
+				arm64CodeAppend(body, arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(11, 64), offset, s))
+				arm64CodeAppend(body, arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(11, 64), offset + 8, s))
+			}
+			word += arm64ABIWords(t)
+		}
+		invoke = new arm64.Instruction; invoke.opcode = arm64.BLR; invoke.rn = arm64.GPR(16, 64)
+		arm64CodeAppend(body, arm64CodeInstructions([invoke]))
+	}
+	else { arm64CodeAppend(body, arm64CallCode(arm64Symbol(call.text, sig, s.primaryModule))) }
+	argumentWord = int64(0)
+	for i = 0; i < len(sig.params); i += 1
+	{
+		cleanup = arm64CoroutineArgumentCleanupCode(sig.params[i], sig, i, s)
+		releaseWideTemporary = arm64ManagedWideTuple(sig.params[i], s) and arm64BorrowedWideParameter(sig, i, s) and recordOwners[i]
+		// Borrowed record pointers retain their source identity and owner. Only
+		// a temporary or private value copy belongs to the argument pack.
+		if arm64PlainStructType(sig.params[i], s) and !recordOwners[i] { cleanup = new Arm64Code }
+		if len(cleanup.parts) > 0 or releaseWideTemporary
+		{
+			if copyWords > 0 { arm64CodeAppend(body, arm64StackAddressCode(9, copyBase, s)) }
+			else { arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), frame - 24, s)) }
+			if releaseWideTemporary
+			{
+				arm64CodeAppend(body, arm64ReleaseTupleSlotCode(sig.params[i], copyBase + argumentBase + argumentWord * 8, s))
+				argumentWord += arm64ABIWords(sig.params[i])
+				continue
+			}
+			arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), argumentBase + argumentWord * 8, s))
+			if arm64ABIWords(sig.params[i]) == 2 { arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), argumentBase + (argumentWord + 1) * 8, s)) }
+			for word = 0; word < arm64ABIWords(sig.params[i]); word += 1 { arm64CodeAppend(body, arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), argumentBase + (argumentWord + word) * 8, s)) }
+			arm64CodeAppend(body, cleanup)
+		}
+		argumentWord += arm64ABIWords(sig.params[i])
+	}
+	if indirect
+	{
+		if copyWords > 0 { arm64CodeAppend(body, arm64StackAddressCode(9, copyBase, s)) }
+		else { arm64CodeAppend(body, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), frame - 24, s)) }
+		arm64CodeAppend(body, arm64CoroutinePairCode(false, 9)); arm64CodeAppend(body, arm64CoroutinePairCode(true, 9))
+		arm64CodeAppend(body, arm64ReleaseInterfaceMatchCode(s))
+	}
+	if len(cleanupSlots) > 0 { arm64CodeAppend(body, arm64IntegerCode(cleanupBase - (frame - 16), s)); arm64CodeAppend(body, arm64CallCode("_mehfn.coroFrameForget")) }
+	arm64CodeAppend(body, arm64CoroutineWrapperFrameCode(frame, true, s))
+	if len(s.error) > 0 or !arm64RegisterCoroutineWrapper(name, body, s) { ret "" }
+	ret name
+}

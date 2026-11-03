@@ -1,0 +1,64 @@
+@inc macho
+@inc macholink
+@inc object
+@inc os
+@inc strings
+@inc test
+
+fn reexportDocument(name:string, child:string, symbol:string) string
+{
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '" + name + "'\n"
+	if len(child) > 0 { text += "reexported-libraries:\n  - targets: [ arm64-macos ]\n    libraries: [ '" + child + "' ]\n" }
+	if len(symbol) > 0 { text += "exports:\n  - targets: [ arm64-macos ]\n    symbols: [ " + symbol + " ]\n" }
+	ret text
+}
+
+fn testLateInlineReexport(t:test.Tester)
+{
+	dir = os.Envstr("MEH_REEXPORT_ORDER_DIR", "")
+	input = new macho.Object
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(8); section.alignment = 3
+	append(input.sections, section)
+	anchor = new macho.Symbol; anchor.name = "_anchor"; anchor.kind = macho.SymbolSection; anchor.section = 1; anchor.external = true
+	leaf = new macho.Symbol; leaf.name = "_leaf"; leaf.external = true
+	append(input.symbols, anchor); append(input.symbols, leaf)
+	relocation = new macho.Relocation; relocation.kind = macho.RelocUnsigned; relocation.length = 3; relocation.external = true; relocation.target = 1
+	append(section.relocations, relocation)
+	encoded, e = macho.EncodeARM64(input)
+	if e != nil { t.fail(e.str()); ret }
+	e = os.Writefile(dir + "/input.o", str(encoded, 0, len(encoded))); if e != nil { t.fail(e.str()); ret }
+	rootA = "/usr/lib/liborderA.dylib"; rootB = "/usr/lib/liborderB.dylib"
+	shared = "/usr/lib/libordershared.dylib"; bundle = "/usr/lib/liborderbundle.dylib"; leafName = "/usr/lib/liborderleaf.dylib"
+	e = os.Writefile(dir + "/a.tbd", reexportDocument(rootA, shared, "") + "...\n"); if e != nil { t.fail(e.str()); ret }
+	e = os.Writefile(dir + "/b.tbd", reexportDocument(rootB, bundle, "") + "...\n"); if e != nil { t.fail(e.str()); ret }
+	e = os.Writefile(dir + "/sdk/usr/lib/liborderleaf.tbd", reexportDocument(leafName, "", "_leaf") + "...\n"); if e != nil { t.fail(e.str()); ret }
+	for repeatedReference = [false, true]
+	{
+		child = ""; if repeatedReference { child = shared }
+		text = reexportDocument(bundle, child, "") + reexportDocument(shared, leafName, "") + "...\n"
+		e = os.Writefile(dir + "/sdk/usr/lib/liborderbundle.tbd", text); if e != nil { t.fail(e.str()); ret }
+		for reverse = [false, true]
+		{
+			arguments = ["-arch", "arm64", "-dylib", "-platform_version", "macos", "15", "15", "-o", dir + "/output", "-syslibroot", dir + "/sdk", dir + "/input.o"]
+			if reverse { append(arguments, dir + "/b.tbd"); append(arguments, dir + "/a.tbd") }
+			else { append(arguments, dir + "/a.tbd"); append(arguments, dir + "/b.tbd") }
+			image, _, e = macholink.DarwinCommand(arguments)
+			label = "root order " + reverse.str() + ", repeated reference " + repeatedReference.str()
+			if e != nil { t.fail(label + ": " + e.str()); continue }
+			dylib, e = object.ParseMachODylib(image)
+			t.expect(e == nil and len(dylib.dependencies) == 2, label + " retains only direct roots")
+		}
+	}
+	arguments = ["-arch", "arm64", "-dylib", "-platform_version", "macos", "15", "15", "-o", dir + "/output", "-syslibroot", dir + "/sdk", dir + "/input.o", dir + "/a.tbd", dir + "/b.tbd"]
+	leafPath = dir + "/sdk/usr/lib/liborderleaf.tbd"
+	e = os.Remove(leafPath); if e != nil { t.fail(e.str()); ret }
+	_, _, e = macholink.DarwinCommand(arguments)
+	t.expect(e != nil and strings.Contains(e.str(), leafName), "genuinely missing re-export remains diagnosable")
+	e = os.Writefile(leafPath, "invalid stub"); if e != nil { t.fail(e.str()); ret }
+	_, _, e = macholink.DarwinCommand(arguments)
+	t.expect(e != nil and strings.Contains(e.str(), leafPath) and strings.Contains(e.str(), "tapi:"), "late selected provider retains its parse error")
+	text = reexportDocument(bundle, shared, "") + reexportDocument(shared, bundle, "_leaf") + "...\n"
+	e = os.Writefile(dir + "/sdk/usr/lib/liborderbundle.tbd", text); if e != nil { t.fail(e.str()); ret }
+	image, _, e = macholink.DarwinCommand(arguments)
+	t.expect(e == nil and len(image) > 0, "late inline provider cycles terminate without reading unused providers")
+}

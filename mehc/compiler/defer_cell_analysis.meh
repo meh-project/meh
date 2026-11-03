@@ -1,0 +1,183 @@
+@mod compiler
+@dot syntax
+
+class DeferredAnalysisState
+{
+	scopes:[]map[string]VarInfo
+	facts:map[string]bool
+	edges:map[string][]string
+	flowContinues:bool
+	currentReturns:bool
+}
+
+// Generated cell instances retain the source binding's flow-sensitive state.
+// Their storage type remains the generated class used by both emitters.
+extend class Analyzer
+{
+	fn beginDeferredAnalysis() DeferredAnalysisState
+	{
+		saved = new DeferredAnalysisState
+		saved.scopes = self.scopes
+		saved.facts = self.nilFacts
+		saved.edges = self.strongEdges
+		saved.flowContinues = self.flowContinues
+		saved.currentReturns = self.currentReturns
+		// Cleanup effects must not become registration-time effects.
+		self.scopes = self.cloneScopes()
+		self.nilFacts = new(map[string]bool)
+		for key, value = saved.facts { self.nilFacts[key] = value }
+		self.strongEdges = new(map[string][]string)
+		for name, edges = saved.edges
+		{
+			copy = new([]string)
+			for edge = edges { append(copy, edge) }
+			self.strongEdges[name] = copy
+		}
+		ret saved
+	}
+
+	fn restoreDeferredScopes(saved:DeferredAnalysisState)
+	{
+		self.mergeUsedFlags(saved.scopes, self.scopes)
+		self.scopes = saved.scopes
+	}
+
+	fn endDeferredAnalysis(saved:DeferredAnalysisState)
+	{
+		self.restoreDeferredScopes(saved)
+		self.nilFacts = saved.facts
+		self.strongEdges = saved.edges
+		self.flowContinues = saved.flowContinues
+		self.currentReturns = saved.currentReturns
+	}
+
+	fn prepareDeferCellDeclaration(n:Node)
+	{
+		if len(n.parts) != 1 or (n.parts[0].kind != N.New and n.parts[0].kind != N.Index) { ret }
+		v = self.findInScope(n.text)
+		if v == nil or v.deferValue == nil { ret }
+		v.deferBinding = self.deferCells[v.typ.name + "/" + n.text]
+		if v.deferBinding == nil { ret }
+		source = v.deferBinding.declaration
+		if len(source.extra) > 0 { self.checkBareTypeRef(source.extra[0].text) }
+		v.deferValue.initialised = len(source.parts) == 0
+	}
+
+	fn mergeDeferCellScopes(before:[]map[string]VarInfo, thenScopes:[]map[string]VarInfo, elseScopes:[]map[string]VarInfo)
+	{
+		hasCells = false
+		for scope = before { for _, v = scope { if v.deferValue != nil { hasCells = true } } }
+		if !hasCells { ret }
+		left = new([]map[string]VarInfo)
+		thenValues = new([]map[string]VarInfo)
+		elseValues = new([]map[string]VarInfo)
+		for i = 0; i < len(before) and i < len(thenScopes) and i < len(elseScopes); i += 1
+		{
+			l = new(map[string]VarInfo)
+			t = new(map[string]VarInfo)
+			e = new(map[string]VarInfo)
+			for name, v = before[i]
+			{
+				tv = thenScopes[i][name]
+				ev = elseScopes[i][name]
+				if v.deferValue == nil or tv == nil or ev == nil { continue }
+				l[name] = v.deferValue
+				t[name] = tv.deferValue
+				e[name] = ev.deferValue
+			}
+			append(left, l)
+			append(thenValues, t)
+			append(elseValues, e)
+		}
+		saved = self.scopes
+		self.mergeBranchScopes(left, thenValues, elseValues)
+		self.scopes = saved
+	}
+
+	fn deferCellInstance(n:Node) VarInfo
+	{
+		if n.kind != N.Member or n.text != "value" or len(n.parts) != 1 or n.parts[0].kind != N.Name { ret nil }
+		v = self.findVariable(n.parts[0].text)
+		if v != nil and v.deferValue != nil { ret v }
+		ret nil
+	}
+
+	fn logicalDeferVariable(v:VarInfo) VarInfo
+	{
+		if v != nil and v.deferValue != nil { ret v.deferValue }
+		ret v
+	}
+
+	fn bindingExpressionName(n:Node) string
+	{
+		if n.kind == N.Group and len(n.parts) == 1 { ret self.bindingExpressionName(n.parts[0]) }
+		if n.boundGlobal != "" { ret "global:" + n.boundGlobal }
+		if n.kind == N.Name { ret n.text }
+		if self.deferCellInstance(n) != nil { ret n.parts[0].text }
+		ret ""
+	}
+
+	fn bindingExpressionVariable(n:Node) VarInfo
+	{
+		if n.kind == N.Group and len(n.parts) == 1 { ret self.bindingExpressionVariable(n.parts[0]) }
+		if n.boundGlobal != "" { ret nil }
+		if n.kind == N.Name { ret self.findVariable(n.text) }
+		cell = self.deferCellInstance(n)
+		if cell != nil { ret cell.deferValue }
+		ret nil
+	}
+
+	fn bindingExpressionLabel(n:Node) string
+	{
+		if n.kind == N.Group and len(n.parts) == 1 { ret self.bindingExpressionLabel(n.parts[0]) }
+		if n.boundGlobal != "" { ret n.text }
+		cell = self.deferCellInstance(n)
+		if cell != nil and cell.deferBinding != nil { ret cell.deferBinding.declaration.text }
+		ret self.bindingExpressionName(n)
+	}
+
+	fn takenBindingExpression(value:Node) Node
+	{
+		transfer = new Node(N.Call)
+		transfer.text = "take"
+		transfer.line = value.line
+		transfer.source = value.source
+		append(transfer.parts, value)
+		ret transfer
+	}
+
+	fn analyseDeferCellAssignment(n:Node) bool
+	{
+		if n.kind != N.Assign or len(n.parts) != 2 { ret false }
+		cell = self.deferCellInstance(n.parts[0])
+		if cell == nil { ret false }
+		v = cell.deferValue
+		initial = cell.deferBinding != nil and cell.deferBinding.initializer == n
+		if !initial and self.hasBorrowConflict(n.parts[0]) { self.error("cannot mutate a value while it is borrowed") }
+		self.expectedType = v.typ
+		t = self.analyseExpr(n.parts[1])
+		self.expectedType = makeType(TK.Invalid)
+		if t.kind != TK.Invalid and !self.assignable(v.typ, t, n.parts[1]) { self.error("cannot assign " + typeName(t) + " to " + typeName(v.typ)) }
+		if self.affineCopy(n.parts[1], v.typ) { self.error("affine resource cannot be copied; use move() to transfer it") }
+		if self.expressionIsPooled(n.parts[1]) and !v.pooled { self.error("pooled value cannot escape its pool") }
+		if v.coroutine and !v.moved and len(v.coroutineBorrowedOwners) > 0
+		{
+			sourceTask = self.bindingExpressionVariable(n.parts[1])
+			if sourceTask == nil or !sourceTask.coroutine or !self.sameCoroutineIdentitySet(v.coroutineIdentities, sourceTask.coroutineIdentities)
+			{
+				self.error("cannot overwrite coroutine handle '" + self.bindingExpressionLabel(n.parts[0]) + "' while its borrowed task is active")
+			}
+		}
+		self.updateCoroutineState(v, n.parts[1])
+		self.updateBorrowState(v, n.parts[1], t)
+		v.aliasOf = self.classAliasName(n.parts[1], v.typ)
+		v.region = self.expressionRegion(n.parts[1])
+		v.initialised = true
+		v.moved = false
+		v.maybeMoved = false
+		if self.expressionCreatesOwned(n.parts[1]) { v.owned = true; v.unique = true }
+		else { v.unique = false }
+		if self.nilCheck { self.nilFacts[n.parts[0].parts[0].text] = self.nilExpressionKnown(n.parts[1]) }
+		ret true
+	}
+}

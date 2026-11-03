@@ -1,0 +1,604 @@
+@mod resolver
+@inc os
+@inc socket
+@inc strings
+
+// resolver is a small, blocking DNS client. It reads the host's resolver and
+// hosts configuration, sends DNS wire-format queries over socket.UDPConn, and
+// returns numeric A/AAAA candidates. It intentionally does not import net so
+// name resolution cannot become part of the low-level socket layer.
+
+// ResolverQueryRetries sets the number of DNS query retries before failure.
+const ResolverQueryRetries:int64 = 2
+// ResolverQueryTimeout identifies a standard-library constant.
+const ResolverQueryTimeout:int64 = 3
+
+fn dnsU16(data:[]byte, offset:int64) int64, bool
+{
+	if offset < 0 or offset + 1 >= len(data)
+	{
+		ret 0, false
+	}
+	ret (int(data[offset]) << 8) | int(data[offset + 1]), true
+}
+
+fn dnsPut16(data:[]byte, offset:int64, value:int64)
+{
+	rawStore8(syscallListData(data), offset, (value >> 8) & 255)
+	rawStore8(syscallListData(data), offset + 1, value & 255)
+}
+
+fn dnsHex(value:int64) string
+{
+	digits = "0123456789abcdef"
+	if value == 0
+	{
+		ret "0"
+	}
+	out = ""
+	for value > 0
+	{
+		out = str(strbytes(digits), value & 15, 1) + out
+		value >>= 4
+	}
+	ret out
+}
+
+fn dnsIPv4(data:[]byte, offset:int64) string
+{
+	ret int(data[offset]).str() + "." + int(data[offset + 1]).str() + "." + int(data[offset + 2]).str() + "." + int(data[offset + 3]).str()
+}
+
+fn dnsIPv6(data:[]byte, offset:int64) string
+{
+	out = ""
+	for i = 0; i < 8; i += 1
+	{
+		if i > 0 { out = out + ":" }
+		value = (int(data[offset + i * 2]) << 8) | int(data[offset + i * 2 + 1])
+		out = out + dnsHex(value)
+	}
+	ret out
+}
+
+// dnsName reads one possibly-compressed DNS name. next is the offset after
+// the name in the surrounding record, not after the compression target.
+fn dnsName(data:[]byte, offset:int64) string, int64, bool
+{
+	if offset < 0 or offset >= len(data)
+	{
+		ret "", offset, false
+	}
+	parts = new([]string)
+	pos = offset
+	next = offset
+	jumped = false
+	depth = 0 // Count compression hops, not ordinary labels.
+	nameLength = 1
+	for depth < 32
+	{
+		if pos >= len(data)
+		{
+			ret "", next, false
+		}
+		length = int(data[pos])
+		if length == 0
+		{
+			if !jumped { next = pos + 1 }
+			ret strings.Join(parts, "."), next, true
+		}
+		if (length & 192) == 192
+		{
+			if pos + 1 >= len(data)
+			{
+				ret "", next, false
+			}
+			pointer = ((length & 63) << 8) | int(data[pos + 1])
+			if pointer >= len(data)
+			{
+				ret "", next, false
+			}
+			if !jumped { next = pos + 2 }
+			pos = pointer
+			jumped = true
+			depth += 1
+			continue
+		}
+		if length > 63 or pos + 1 + length > len(data)
+		{
+			ret "", next, false
+		}
+		nameLength += length + 1
+		if nameLength > 255 { ret "", next, false }
+		append(parts, str(data, pos + 1, length))
+		pos += length + 1
+		if !jumped { next = pos }
+	}
+	ret "", next, false
+}
+
+fn dnsQuestionFields(data:[]byte, offset:int64) string, int64, int64, int64, bool
+{
+	name, next, ok = dnsName(data, offset)
+	if !ok or next + 4 > len(data)
+	{
+		ret "", next, 0, 0, false
+	}
+	kind, kindOK = dnsU16(data, next)
+	rrClass, classOK = dnsU16(data, next + 2)
+	if !kindOK or !classOK
+	{
+		ret "", next, 0, 0, false
+	}
+	ret name, next + 4, kind, rrClass, true
+}
+
+fn dnsNameAllowed(name:string, allowed:[]string) bool
+{
+	for candidate = allowed
+	{
+		if strings.EqualFold(name, candidate)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn dnsQuestion(host:string, kind:int64) []byte, bool
+{
+	labels = strings.Split(host, ".")
+	length = 12
+	nameLength:int64 = 1
+	for label = labels
+	{
+		if len(label) == 0 or len(label) > 63
+		{
+			ret bytes(0), false
+		}
+		length += len(label) + 1
+		nameLength += len(label) + 1
+		if nameLength > 255
+		{
+			ret bytes(0), false
+		}
+	}
+	length += 1 + 4
+	packet = bytes(length)
+	data = syscallListData(packet)
+	id = (os.Pid() + nano()) & 65535
+	rawStore8(data, 0, (id >> 8) & 255)
+	rawStore8(data, 1, id & 255)
+	// RD=1, one question.
+	dnsPut16(packet, 2, 256)
+	dnsPut16(packet, 4, 1)
+	pos = 12
+	for label = labels
+	{
+		rawStore8(data, pos, len(label))
+		pos += 1
+		labelBytes = strbytes(label)
+		for i = 0; i < len(labelBytes); i += 1
+		{
+			rawStore8(data, pos + i, labelBytes[i])
+		}
+		pos += len(labelBytes)
+	}
+	rawStore8(data, pos, 0)
+	pos += 1
+	dnsPut16(packet, pos, kind)
+	dnsPut16(packet, pos + 2, 1)
+	ret packet, true
+}
+
+// Validate the common response envelope before parsing or TCP fallback.
+fn dnsResponseFlags(query:[]byte, response:[]byte) int64, error
+{
+	if len(query) < 12 or len(response) < 12
+	{
+		ret 0, error("resolver: truncated DNS packet")
+	}
+	if response[0] != query[0] or response[1] != query[1]
+	{
+		ret 0, error("resolver: DNS transaction mismatch")
+	}
+	flags, flagsOK = dnsU16(response, 2)
+	if !flagsOK or (flags & 32768) == 0 or (flags & 0x7800) != 0 or (flags & 0x40) != 0
+	{
+		ret 0, error("resolver: DNS server returned an invalid response")
+	}
+	ret flags, nil
+}
+
+fn dnsParseResponse(query:[]byte, response:[]byte) []string, string, error
+{
+	flags, headerError = dnsResponseFlags(query, response)
+	if headerError != nil { ret new([]string), "", headerError }
+	if (flags & 512) != 0
+	{
+		ret new([]string), "", error("resolver: truncated response requires TCP fallback")
+	}
+	queryQuestions, queryQuestionsOK = dnsU16(query, 4)
+	questions, questionsOK = dnsU16(response, 4)
+	answers, answersOK = dnsU16(response, 6)
+	if !queryQuestionsOK or !questionsOK or !answersOK or queryQuestions != 1 or questions != 1
+	{
+		ret new([]string), "", error("resolver: malformed DNS counts")
+	}
+	queryName, queryEnd, queryKind, queryClass, queryOK = dnsQuestionFields(query, 12)
+	if !queryOK or queryEnd != len(query)
+	{
+		ret new([]string), "", error("resolver: malformed DNS question")
+	}
+	responseName, pos, responseKind, responseClass, responseOK = dnsQuestionFields(response, 12)
+	if !responseOK or !strings.EqualFold(queryName, responseName) or queryKind != responseKind or queryClass != responseClass
+	{
+		ret new([]string), "", error("resolver: DNS question mismatch")
+	}
+	rcode = flags & 15
+	if rcode == 3
+	{
+		ret new([]string), "", nil
+	}
+	if rcode != 0
+	{
+		ret new([]string), "", error("resolver: DNS server returned an error")
+	}
+	values = new([]string)
+	cname = ""
+	allowedNames = [queryName]
+	for i = 0; i < answers; i += 1
+	{
+		owner, pos, ok = dnsName(response, pos)
+		if !ok or pos + 10 > len(response)
+		{
+			ret new([]string), cname, error("resolver: malformed answer")
+		}
+		recordType, typeOK = dnsU16(response, pos)
+		recordClass, classOK = dnsU16(response, pos + 2)
+		length, lengthOK = dnsU16(response, pos + 8)
+		if !typeOK or !classOK or !lengthOK
+		{
+			ret new([]string), cname, error("resolver: malformed record header")
+		}
+		pos += 10
+		if pos + length > len(response)
+		{
+			ret new([]string), cname, error("resolver: malformed record")
+		}
+		if !dnsNameAllowed(owner, allowedNames)
+		{
+			ret new([]string), cname, error("resolver: unrelated DNS answer")
+		}
+		if recordClass == 1 and recordType == queryKind and recordType == 1 and length == 4
+		{
+			append(values, dnsIPv4(response, pos))
+		}
+		else if recordClass == 1 and recordType == queryKind and recordType == 28 and length == 16
+		{
+			append(values, dnsIPv6(response, pos))
+		}
+		else if recordClass == 1 and recordType == 5
+		{
+			name, nameEnd, nameOK = dnsName(response, pos)
+			if !nameOK or nameEnd != pos + length
+			{
+				ret new([]string), cname, error("resolver: malformed CNAME record")
+			}
+			cname = name
+			if !dnsNameAllowed(name, allowedNames)
+			{
+				append(allowedNames, name)
+			}
+		}
+		pos += length
+	}
+	ret values, cname, nil
+}
+
+fn dnsQueryTCP(server:string, port:int64, query:[]byte) []string, string, error
+{
+	conn, e = socket.OpenStream(server, port, ResolverQueryTimeout)
+	if e != nil
+	{
+		ret new([]string), "", e
+	}
+	defer conn.Close()
+	prefix = bytes(2)
+	dnsPut16(prefix, 0, len(query))
+	e = conn.WriteAll(prefix)
+	if e != nil
+	{
+		ret new([]string), "", e
+	}
+	e = conn.WriteAll(query)
+	if e != nil
+	{
+		ret new([]string), "", e
+	}
+	responsePrefix = bytes(2)
+	match conn.ReadExact(responsePrefix, 2)
+	{
+		OK(read):
+			if read != 2 { ret new([]string), "", error("resolver: incomplete TCP response prefix") }
+		Err(e): ret new([]string), "", e
+	}
+	responseLength, ok = dnsU16(responsePrefix, 0)
+	if !ok or responseLength < 12 or responseLength > 65535
+	{
+		ret new([]string), "", error("resolver: invalid TCP response length")
+	}
+	response = bytes(responseLength)
+	match conn.ReadExact(response, responseLength)
+	{
+		OK(read):
+			if read != responseLength { ret new([]string), "", error("resolver: incomplete TCP response") }
+		Err(e): ret new([]string), "", e
+	}
+	values, cname, parseError = dnsParseResponse(query, response)
+	ret values, cname, parseError
+}
+
+fn dnsQuery(server:string, port:int64, host:string, kind:int64) []string, string, error
+{
+	query, ok = dnsQuestion(host, kind)
+	if !ok
+	{
+		ret new([]string), "", error("resolver: invalid DNS name")
+	}
+	conn, e = socket.OpenDatagram(server, port, ResolverQueryTimeout)
+	if e != nil
+	{
+		ret new([]string), "", e
+	}
+	defer conn.Close()
+	match conn.Write(query)
+	{
+		OK(written):
+			if written != len(query) { ret new([]string), "", error("resolver: incomplete DNS query") }
+		Err(e): ret new([]string), "", e
+	}
+	response = bytes(4096)
+	count:int64 = 0
+	match conn.Read(response)
+	{
+		OK(n): count = n
+		Err(e): ret new([]string), "", e
+	}
+	response = response[0:count]
+	flags, headerError = dnsResponseFlags(query, response)
+	if headerError != nil { ret new([]string), "", headerError }
+	if (flags & 512) != 0
+	{
+		values, cname, queryError = dnsQueryTCP(server, port, query)
+		ret values, cname, queryError
+	}
+	values, cname, parseError = dnsParseResponse(query, response)
+	ret values, cname, parseError
+}
+
+fn resolverServers() []string
+{
+	values = new([]string)
+	text, e = os.Readfile("/etc/resolv.conf")
+	if e != nil
+	{
+		ret values
+	}
+	for line = strings.Split(text, "\n")
+	{
+		fields = strings.Fields(line)
+		if len(fields) >= 2 and fields[0] == "nameserver"
+		{
+			append(values, fields[1])
+		}
+	}
+	ret values
+}
+
+fn resolverHosts(host:string) []string
+{
+	values = new([]string)
+	text, e = os.Readfile("/etc/hosts")
+	if e != nil
+	{
+		ret values
+	}
+	wanted = strings.ToLower(host)
+	for line = strings.Split(text, "\n")
+	{
+		comment = strings.IndexOf(line, "#")
+		if comment >= 0 { line = str(strbytes(line), 0, comment) }
+		fields = strings.Fields(line)
+		if len(fields) < 2 { continue }
+		for i = 1; i < len(fields); i += 1
+		{
+			if strings.ToLower(fields[i]) == wanted
+			{
+				append(values, fields[0])
+			}
+		}
+	}
+	ret values
+}
+
+fn resolverNumeric(host:string) bool
+{
+	address, _, _, ok = syscallNetAddress(host, 1)
+	if ok { rawFree(address) }
+	ret ok
+}
+
+fn resolverSearchDomains() []string
+{
+	domains = new([]string)
+	text, e = os.Readfile("/etc/resolv.conf")
+	if e != nil
+	{
+		ret domains
+	}
+	hasSearch = false
+	for line = strings.Split(text, "\n")
+	{
+		comment = strings.IndexOf(line, "#")
+		if comment >= 0 { line = str(strbytes(line), 0, comment) }
+		fields = strings.Fields(line)
+		if len(fields) < 2 { continue }
+		if fields[0] == "search"
+		{
+			domains = new([]string)
+			for i = 1; i < len(fields); i += 1 { append(domains, fields[i]) }
+			hasSearch = true
+		}
+		else if fields[0] == "domain" and !hasSearch
+		{
+			domains = [fields[1]]
+		}
+	}
+	ret domains
+}
+
+fn resolverSearchNames(host:string) []string
+{
+	base = strings.TrimSuffix(host, ".")
+	if base == ""
+	{
+		ret new([]string)
+	}
+	names = new([]string)
+	bytes = strbytes(host)
+	absolute = len(bytes) > 0 and bytes[len(bytes) - 1] == 46
+	hasDot = strings.Contains(base, ".")
+	domains = resolverSearchDomains()
+	if !absolute and !hasDot
+	{
+		for domain = domains
+		{
+			if domain != "" { append(names, base + "." + strings.TrimSuffix(domain, ".")) }
+		}
+	}
+	append(names, base)
+	if !absolute and hasDot
+	{
+		for domain = domains
+		{
+			if domain != "" { append(names, base + "." + strings.TrimSuffix(domain, ".")) }
+		}
+	}
+	ret names
+}
+
+fn resolveName(host:string, depth:int64, servers:[]string, port:int64) []string, error
+{
+	if len(host) == 0
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	if resolverNumeric(host)
+	{
+		ret [host], nil
+	}
+	values = resolverHosts(host)
+	if len(values) > 0
+	{
+		ret values, nil
+	}
+	if depth > 3
+	{
+		ret new([]string), error("resolver: CNAME chain too long")
+	}
+	if len(servers) == 0
+	{
+		ret new([]string), error("resolver: no nameserver configured")
+	}
+	lastError:error = error("resolver: lookup failed")
+	hadError = false
+	for server = servers
+	{
+		for attempt = 0; attempt < ResolverQueryRetries; attempt += 1
+		{
+			all = new([]string)
+			alias = ""
+			for kind = [1, 28]
+			{
+				found, cname, e = dnsQuery(server, port, host, kind)
+				if e != nil
+				{
+					if !hadError
+					{
+						lastError = e
+						hadError = true
+					}
+					continue
+				}
+				for value = found { append(all, value) }
+				if cname != "" { alias = cname }
+			}
+			if len(all) > 0 { ret all, nil }
+			if alias != ""
+			{
+				returnValues, e = resolveName(alias, depth + 1, servers, port)
+				if e == nil and len(returnValues) > 0 { ret returnValues, nil }
+				if e != nil and !hadError
+				{
+					lastError = e
+					hadError = true
+				}
+			}
+		}
+	}
+	ret new([]string), lastError
+}
+
+// Resolve returns numeric IPv4/IPv6 candidates in resolver order. Numeric
+// literals are accepted without touching the configured DNS servers.
+fn Resolve(host:string) []string, error
+{
+	if resolverNumeric(host)
+	{
+		ret [host], nil
+	}
+	names = resolverSearchNames(host)
+	if len(names) == 0
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	servers = resolverServers()
+	lastError:error = error("resolver: lookup failed")
+	for name = names
+	{
+		values, e = resolveName(name, 0, servers, 53)
+		if e == nil and len(values) > 0
+		{
+			ret values, nil
+		}
+		if e != nil { lastError = e }
+	}
+	ret new([]string), lastError
+}
+
+// ResolveAt resolves host through one explicit numeric DNS server and port.
+// It is useful for applications with a private resolver and for deterministic
+// resolver tests; search-domain expansion is intentionally left to Resolve.
+fn ResolveAt(host:string, server:string, port:int64) []string, error
+{
+	name = strings.TrimSuffix(host, ".")
+	if name == ""
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	if port <= 0 or port > 65535 or !resolverNumeric(server)
+	{
+		ret new([]string), error("resolver: invalid DNS server")
+	}
+	values, e = resolveName(name, 0, [server], port)
+	ret values, e
+}
+
+// LookupIP is the explicit spelling for callers that want to document that
+// the result contains address literals rather than host names.
+fn LookupIP(host:string) []string, error
+{
+	values, e = Resolve(host)
+	ret values, e
+}

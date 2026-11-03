@@ -1,0 +1,280 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+class CoroutineSignature { params:[]SType; results:[]SType; paramNames:[]string; borrowed:bool; consumes:bool; copies:bool; foreign:bool }
+mut coroSignature:CoroutineSignature = nil
+mut coroPipeline:string
+mut coroOperandCalls:int64
+mut coroWrapperCalls:int64
+mut coroWrapperInline:bool
+mut coroWrapperName:string
+mut coroWrapperOwners:[]bool
+fn coroState() Arm64State { s = literalState(); s.coroutineScopeSlot = -1; coroOperandCalls = 0; coroWrapperCalls = 0; ret s }
+fn coroOperand(n:Node, s:Arm64State, depth:int64) Arm64Code { requireCode(depth == 3, "coroutine operand depth"); coroOperandCalls += 1; if n.reject { s.error = "rejected coroutine operand" }; ret arm64CodeJoin([n.code]) }
+fn coroTake(n:Node, s:Arm64State, depth:int64) Arm64Code { requireCode(n.kind == N.Call and n.text == "take" and len(n.parts) == 1 and depth == 2, "detach transfers the handle at enclosing depth"); ret arm64CodeJoin([n.parts[0].code, arm64CallCode("_coro_take")]) }
+fn coroValueType(t:SType) bool { ret t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool }
+fn coroPair(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.width == 2 }
+fn coroManagedPair(t:SType, s:Arm64State) bool { ret coroPair(t, s) and t.ownership == "managed" }
+fn coroWideWords(t:SType) int64 { if t.kind == TK.Tuple and t.width > 2 { ret t.width }; ret 0 }
+fn coroManagedWide(t:SType, s:Arm64State) bool { ret coroWideWords(t) > 0 and t.ownership == "managed" }
+fn coroWords(t:SType) int64 { if t.kind == TK.Interface { ret 2 }; if t.kind == TK.Tuple { ret t.width }; ret 1 }
+fn coroBorrowed(sig:CoroutineSignature, index:int64, s:Arm64State) bool { ret sig.borrowed }
+fn coroConsumes(sig:CoroutineSignature, index:int64, s:Arm64State) bool { ret sig.consumes }
+fn coroConsumesString(sig:CoroutineSignature, index:int64) bool { ret sig.consumes }
+fn coroInvoke(n:Node, s:Arm64State) Node { if n.tag == "invoke" { ret n }; ret nil }
+fn coroMethodIndex(t:SType, name:string, s:Arm64State) int64 { if t.kind == TK.Interface { ret 0 }; ret -1 }
+fn coroMethodKey(t:SType, name:string, s:Arm64State) string { if t.kind == TK.Class and name == "method" { ret "Class.method" }; ret "" }
+fn coroLookup(n:Node, s:Arm64State) CoroutineSignature { ret coroSignature }
+fn coroExtern(sig:CoroutineSignature) bool { ret sig.foreign }
+fn coroCanPass(t:SType, n:Node, s:Arm64State) bool { ret !n.reject }
+fn coroCopies(sig:CoroutineSignature, index:int64, s:Arm64State) bool { ret sig.copies }
+fn coroOwned(n:Node, s:Arm64State) bool { ret n.mutate }
+fn coroTemporary(n:Node, sig:CoroutineSignature, index:int64, s:Arm64State) bool { ret n.pure }
+fn coroInterface(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code { ret coroOperand(n, s, depth) }
+fn coroOwn(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code { requireCode(depth == 3, "coroutine ownership depth"); ret arm64CallCode("_coro_own") }
+fn coroNormalise(t:SType) Arm64Code { ret arm64CallCode("_coro_normalise") }
+fn coroStage(n:Node, t:SType, s:Arm64State, depth:int64, offset:int64) Arm64Code { requireCode(depth == 3 and offset >= 200, "coroutine staged argument depth and home"); ret arm64CallCode("_coro_stage") }
+fn coroOwnWide(n:Node, t:SType, offset:int64, depth:int64, s:Arm64State) Arm64Code { requireCode(depth == 4 and offset >= 200, "coroutine wide argument ownership depth and home"); ret arm64CallCode("_coro_own_wide") }
+fn coroArgumentPipeline() string { ret coroPipeline }
+fn coroDiagnostic(n:Node, s:Arm64State) string { ret "invalid coroutine call" }
+fn coroWrapper(n:Node, sig:CoroutineSignature, owners:[]bool, s:Arm64State, inlineFive:bool) string { coroWrapperCalls += 1; coroWrapperInline = inlineFive; coroWrapperName = n.text; coroWrapperOwners = owners; ret "_coro_wrapper" }
+fn coroAddressText() string { ret "  adrp x0, _coro_wrapper@PAGE\n  add x0, x0, _coro_wrapper@PAGEOFF\n" }
+fn coroLaunchText(spawn:string, base:int64, words:int64, raw:bool, inlineFive:bool, tracked:bool) string
+{
+	text = ""
+	if inlineFive
+	{
+		text = coroAddressText()
+		for index = 0; index < 5; index += 1 { text += "  ldr x" + (index + 1).str() + ", [sp, #" + (base + index * 8).str() + "]\n" }
+		text += "  bl _coro_spawnRaw5\n"
+	}
+	else if raw
+	{
+		text = coroAddressText() + "  mov x1, #" + words.str() + "\n"
+		for index = 0; index < 4; index += 1
+		{
+			if index < words { text += "  ldr x" + (index + 2).str() + ", [sp, #" + (base + index * 8).str() + "]\n" }
+			else { text += "  mov x" + (index + 2).str() + ", #0\n" }
+		}
+		text += "  bl _coro_" + spawn + "Raw\n"
+	}
+	else
+	{
+		if words > 4
+		{
+			text = "  mov x0, #" + (words * 8).str() + "\n  bl _coro_runtimeRawAlloc\n  mov x1, x0\n"
+			for index = 0; index < words; index += 1 { text += "  ldr x9, [sp, #" + (base + index * 8).str() + "]\n  str x9, [x1, #" + (index * 8).str() + "]\n" }
+		}
+		else { text = "  mov x1, sp\n"; if base > 0 { text += "  add x1, x1, #" + base.str() + "\n" } }
+		text += coroAddressText() + "  mov x2, #" + words.str() + "\n  bl _coro_" + spawn + "\n"
+	}
+	if tracked { text += "  str x0, [sp, #" + base.str() + "]\n  bl _coro_coroScopeTrack\n  ldr x0, [sp, #" + base.str() + "]\n" }
+	ret text
+}
+fn coroLaunchFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for name = ["wrapper", "spawn", "spawnRaw", "spawnDetached", "spawnDetachedRaw", "spawnScoped", "spawnScopedRaw", "spawnRaw5", "runtimeRawAlloc", "coroScopeTrack", "join", "joinTimeout", "cancel", "cancelTimeout", "coroScopeDetach", "take", "drop", "strRelease", "own", "stage", "own_wide", "normalise"] { reference += normaliseFunction(program, items, "_coro_" + name, new Arm64Code, "") }
+	for base = [int64(0), int64(200)]
+	{
+		for tracked = [false, true]
+		{
+			for spawn = ["spawn", "spawnDetached", "spawnScoped"]
+			{
+				for words = 0; words <= 4; words += 1
+				{
+					s = coroState(); code = arm64CoroutineLaunchCode("_coro_wrapper", spawn, base, words, true, false, tracked, s)
+					requireCode(len(s.error) == 0, "valid raw coroutine launch")
+					reference += normaliseFunction(program, items, "_coro_launch_" + sequence.str(), code, coroLaunchText(spawn, base, words, true, false, tracked)); sequence += 1
+				}
+				for words = [int64(0), int64(1), int64(4), int64(5), int64(8)]
+				{
+					s = coroState(); code = arm64CoroutineLaunchCode("_coro_wrapper", spawn, base, words, false, false, tracked, s)
+					requireCode(len(s.error) == 0, "valid packed coroutine launch")
+					reference += normaliseFunction(program, items, "_coro_launch_" + sequence.str(), code, coroLaunchText(spawn, base, words, false, false, tracked)); sequence += 1
+				}
+			}
+			s = coroState(); code = arm64CoroutineLaunchCode("_coro_wrapper", "spawn", base, 5, false, true, tracked, s)
+			reference += normaliseFunction(program, items, "_coro_launch_inline_" + sequence.str(), code, coroLaunchText("spawn", base, 5, false, true, tracked)); sequence += 1
+		}
+	}
+	s = coroState(); arm64CoroutineLaunchCode("_coro_wrapper", "spawn", 32768, 1, true, false, false, s)
+	requireCode(len(s.error) > 0, "coroutine staging home rejects out-of-range offset")
+	ret reference
+}
+fn coroCallFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for name = ["wait", "cancel", "detach"]
+	{
+		for count = 1; count <= 2; count += 1
+		{
+			if name == "detach" and count == 2 { continue }
+			s = coroState(); handle = new Node; handle.typ = castType(TK.Int, 64); handle.code = arm64IntegerCode(7, s)
+			n = new Node; n.kind = N.Call; n.text = name; n.parts = [handle]
+			if count == 2 { timeout = new Node; timeout.typ = castType(TK.Int, 64); timeout.code = arm64IntegerCode(13, s); append(n.parts, timeout) }
+			text = "  mov x0, #7\n"; target = name; if name == "wait" { target = "join" }
+			if name == "detach" { text += "  bl _coro_take\n"; target = "coroScopeDetach" }
+			if count == 2 { text += "  str x0, [sp, #200]\n  mov x0, #13\n  mov x1, x0\n  ldr x0, [sp, #200]\n"; target += "Timeout" }
+			code = arm64CoroutineCallCode(n, s, 2)
+			requireCode(len(s.error) == 0 and s.usesCoroutines and coroOperandCalls == count, "coroutine builtin preserves evaluation and runtime requirements")
+			reference += normaliseFunction(program, items, "_coro_builtin_" + sequence.str(), code, text + "  bl _coro_" + target + "\n"); sequence += 1
+			handle.code = arm64CodeRaw("  nop\n"); requireCode(!arm64CoroutineCallCode(n, s, 2).complete, "coroutine builtin preserves incomplete operands")
+		}
+		for count = 0; count <= 3; count += 1
+		{
+			if (name != "detach" and (count == 1 or count == 2)) or (name == "detach" and count == 1) { continue }
+			s = coroState(); n = new Node; n.text = name; n.parts = new([]Node)
+			for index = 0; index < count; index += 1 { append(n.parts, new Node) }
+			code = arm64CoroutineCallCode(n, s, 2)
+			requireCode(len(s.error) > 0 and len(code.parts) == 0 and coroOperandCalls == 0 and s.usesCoroutines, "invalid coroutine builtin arity rejects before evaluation")
+		}
+	}
+	s = coroState(); n = new Node; n.text = "wait"; argument = new Node; argument.typ = castType(TK.Str, 0); n.parts = [argument]
+	code = arm64CoroutineCallCode(n, s, 2); requireCode(len(s.error) > 0 and len(code.parts) == 0 and coroOperandCalls == 0, "reject noninteger coroutine handle")
+	ret reference
+}
+
+fn coroCollection(t:SType, s:Arm64State) bool { ret t.kind == TK.List }
+fn coroClass(t:SType, s:Arm64State) bool { ret t.kind == TK.Class }
+fn coroDropPair(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_coro_drop_pair") }
+fn coroDropCollection(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_coro_drop_collection") }
+fn coroDropClass(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_coro_drop_class") }
+fn coroDropInterface(s:Arm64State) Arm64Code { ret arm64CallCode("_coro_drop_interface") }
+fn coroDropRecord(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_coro_drop_record") }
+fn coroCleanupFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""
+	for name = ["drop_pair", "drop_collection", "drop_class", "drop_interface", "drop_record"] { reference += normaliseFunction(program, items, "_coro_" + name, new Arm64Code, "") }
+	for index, kind = [TK.Int, TK.Str, TK.List, TK.Class, TK.Interface, TK.Struct, TK.Tuple]
+	{
+		for consumed = [false, true]
+		{
+			s = coroState(); t = castType(kind, 2); t.ownership = "managed"
+			sig = new CoroutineSignature; sig.params = [t]; sig.paramNames = ["value"]; sig.consumes = consumed; sig.borrowed = !consumed
+			text = ""
+			if !consumed and index > 0
+			{
+				targets = ["", "strRelease", "drop_collection", "drop_class", "drop_interface", "drop_record", "drop_pair"]
+				text = "  bl _coro_" + targets[index] + "\n"
+			}
+			code = arm64CoroutineArgumentCleanupCode(t, sig, 0, s)
+			reference += normaliseFunction(program, items, "_coro_cleanup_" + index.str() + "_" + consumed.str(), code, text)
+		}
+	}
+	for named = [false, true]
+	{
+		s = coroState(); t = castType(TK.Struct, 0); sig = new CoroutineSignature; sig.params = [t]; sig.paramNames = ["value"]
+		if named { sig.paramNames = ["value:take:Record"] } else { t.ownership = "take:" }
+		code = arm64CoroutineArgumentCleanupCode(t, sig, 0, s); requireCode(code.complete and len(code.parts) == 0, "coroutine take record cleanup honours type and parameter-name ownership")
+	}
+	ret reference
+}
+fn coroSignatureFor(params:[]SType) CoroutineSignature { sig = new CoroutineSignature; sig.params = params; sig.results = new([]SType); sig.paramNames = new([]string); ret sig }
+fn coroNode(t:SType, value:int64, s:Arm64State) Node { n = new Node; n.kind = N.Name; n.typ = t; n.code = arm64IntegerCode(value, s); ret n }
+fn coroSpawnFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for count = 0; count <= 6; count += 1
+	{
+		for discarded = [false, true]
+		{
+			for scoped = [false, true]
+			{
+				for inlineEnabled = [false, true]
+				{
+					s = coroState(); if scoped { s.coroutineScopeSlot = 3 }
+					coroPipeline = "packed"; if inlineEnabled { coroPipeline = "inline-five-v1" }
+					call = new Node; call.kind = N.Call; call.text = "worker"; call.parts = new([]Node)
+					params = new([]SType); text = ""
+					for index = 0; index < count; index += 1
+					{
+						t = castType(TK.Int, 64); append(params, t); append(call.parts, coroNode(t, index + 1, s))
+						text += "  mov x0, #" + (index + 1).str() + "\n  bl _coro_normalise\n  bl _coro_own\n  bl _coro_own\n  bl _coro_own\n  str x0, [sp, #" + (200 + index * 8).str() + "]\n"
+					}
+					coroSignature = coroSignatureFor(params); n = new Node; n.kind = N.Co; n.parts = [call]
+					inlineFive = !discarded and count == 5 and inlineEnabled; spawn = "spawn"
+					if discarded { spawn = "spawnDetached"; if scoped { spawn = "spawnScoped" } }
+					code = arm64CoroutineSpawnCode(n, s, 2, discarded)
+					requireCode(len(s.error) == 0 and s.usesCoroutines and coroWrapperCalls == 1 and coroWrapperInline == inlineFive and coroWrapperName == "worker" and len(coroWrapperOwners) == count and coroOperandCalls == count, "coroutine spawn preserves staging, wrapper selection and scoped policy")
+					for owned = coroWrapperOwners { requireCode(!owned, "scalar coroutine argument needs no record owner") }
+					text += coroLaunchText(spawn, 200, count, count <= 4, inlineFive, !discarded and scoped)
+					reference += normaliseFunction(program, items, "_coro_spawn_case_" + sequence.str(), code, text); sequence += 1
+					if count > 0 { call.parts[0].code = arm64CodeRaw("  nop\n"); requireCode(!arm64CoroutineSpawnCode(n, s, 2, discarded).complete, "spawn preserves incomplete operands") }
+				}
+			}
+		}
+	}
+	for mode = 0; mode < 10; mode += 1
+	{
+		for ownership = 0; ownership < 3; ownership += 1
+		{
+			s = coroState(); kinds = [TK.Str, TK.List, TK.Class, TK.Struct, TK.Interface, TK.Tuple, TK.Tuple, TK.Float, TK.Chan, TK.Sync]
+			t = castType(kinds[mode], 64); if mode == 5 or mode == 6 { t.width = mode - 3; t.ownership = "managed" }
+			value = coroNode(t, 7, s); if mode == 3 and ownership == 2 { value.mutate = true }
+			coroSignature = coroSignatureFor([t]); coroSignature.borrowed = ownership > 0; coroSignature.copies = mode == 3 and ownership == 1
+			if ownership == 2 { value.pure = true }
+			call = new Node; call.kind = N.Call; call.text = "worker"; call.parts = [value]; n = new Node; n.kind = N.Co; n.parts = [call]
+			coroPipeline = "packed"; text = ""
+			if mode == 4 { text = "  mov x0, #7\n  bl _coro_own\n  str x0, [sp, #200]\n  str x1, [sp, #208]\n" }
+			else if mode == 5 or mode == 6 or mode == 7
+			{
+				text = "  bl _coro_stage\n"; if mode == 6 and ownership == 0 { text += "  bl _coro_own_wide\n" }
+			}
+			else
+			{
+				text = "  mov x0, #7\n  bl _coro_normalise\n  bl _coro_own\n  bl _coro_own\n  bl _coro_own\n"
+				if mode == 3 and ownership == 1 { text += "  bl _coro_own\n" }
+				text += "  str x0, [sp, #200]\n"
+			}
+			code = arm64CoroutineSpawnCode(n, s, 2, false)
+			expectedOwner = (mode == 3 and ownership > 0) or (mode == 6 and ownership == 2)
+			requireCode(len(s.error) == 0 and coroWrapperCalls == 1 and len(coroWrapperOwners) == 1 and coroWrapperOwners[0] == expectedOwner and !coroWrapperInline, "coroutine spawn preserves record and borrowed-wide owner policy")
+			text += coroLaunchText("spawn", 200, coroWords(t), mode >= 7, false, false)
+			reference += normaliseFunction(program, items, "_coro_spawn_owned_" + mode.str() + "_" + ownership.str(), code, text)
+		}
+	}
+	for mode = 0; mode < 7; mode += 1
+	{
+		s = coroState(); t = castType(TK.Int, 64); call = new Node; call.kind = N.Call; call.text = "worker"; call.parts = [coroNode(t, 7, s)]
+		coroSignature = coroSignatureFor([t]); n = new Node; n.kind = N.Co; n.parts = [call]
+		if mode == 0 { n.parts = new([]Node) }
+		if mode == 1 { call.kind = N.Other }
+		if mode == 2 { coroSignature = nil }
+		if mode == 3 { coroSignature.foreign = true }
+		if mode == 4 { coroSignature.results = [t] }
+		if mode == 5 { call.parts = new([]Node) }
+		if mode == 6 { call.parts[0].reject = true }
+		code = arm64CoroutineSpawnCode(n, s, 2, false)
+		requireCode(len(s.error) > 0 and len(code.parts) == 0 and !s.usesCoroutines and coroWrapperCalls == 0 and coroOperandCalls == 0, "invalid coroutine spawn rejects before staging, wrapper generation and runtime activation")
+	}
+	ret reference
+}
+fn coroReceiverFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""
+	for mode = 0; mode < 4; mode += 1
+	{
+		s = coroState(); scalar = castType(TK.Int, 64); receiverType = castType(TK.Interface, 0); if mode == 2 { receiverType.kind = TK.Class }
+		receiver = coroNode(receiverType, 91, s); value = coroNode(scalar, 7, s)
+		call = new Node; call.kind = N.MemberCall; call.text = "method"; call.line = 27; call.parts = [receiver]; call.extra = [value]
+		if mode == 0 { call.tag = "invoke" }
+		coroSignature = coroSignatureFor([scalar]); if mode == 2 { coroSignature.params = [receiverType, scalar] }
+		if mode == 3 { call.kind = N.Call; call.text = "worker"; call.parts = [value] }
+		n = new Node; n.kind = N.Co; n.parts = [call]
+		if mode == 3 { group = new Node; group.kind = N.Group; group.parts = [call]; n.parts = [group] }
+		coroPipeline = "packed"; code = arm64CoroutineSpawnCode(n, s, 2, false)
+		text = ""; words:int64 = 3; raw = false; expectedName = "method"
+		if mode < 2 { text = "  mov x0, #91\n  bl _coro_own\n  str x0, [sp, #200]\n  str x1, [sp, #208]\n" }
+		if mode == 2 { text = "  mov x0, #91\n  bl _coro_normalise\n  bl _coro_own\n  bl _coro_own\n  bl _coro_own\n  str x0, [sp, #200]\n"; words = 2; expectedName = "Class.method" }
+		if mode == 3 { words = 1; raw = true; expectedName = "worker" }
+		offset:int64 = 216; if mode == 2 { offset = 208 }; if mode == 3 { offset = 200 }
+		text += "  mov x0, #7\n  bl _coro_normalise\n  bl _coro_own\n  bl _coro_own\n  bl _coro_own\n  str x0, [sp, #" + offset.str() + "]\n"
+		text += coroLaunchText("spawn", 200, words, raw, false, false)
+		requireCode(len(s.error) == 0 and s.usesCoroutines and coroWrapperCalls == 1 and coroWrapperName == expectedName and !coroWrapperInline, "coroutine receiver dispatch preserves interface, method and grouped call resolution")
+		reference += normaliseFunction(program, items, "_coro_receiver_" + mode.str(), code, text)
+	}
+	ret reference
+}

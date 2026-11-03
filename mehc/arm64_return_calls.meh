@@ -1,0 +1,122 @@
+@mod mehc
+@dot compiler
+
+// Cleanup slot types, result storage and cancellation registration are fixed
+// before emitting a function. Defers run at each return before this point;
+// only the remaining pool stack, burst depth and epilogue distinguish tails.
+// The first tail stays in place. Later equivalent returns branch to it without
+// changing cleanup order or eliminating any runtime ownership operation.
+fn arm64ReuseReturnCleanup(s:Arm64State, epilogue:string) bool
+{
+	if !s.optimiseMachine or s.profileSymbols { ret false }
+	key = epilogue + ":" + s.activeBurstLoops.str()
+	for pool = s.activePools
+	{
+		key += ":" + s.blockScopes[pool.text2].locals[pool.text2 + ".handle"].str()
+	}
+	label = s.returnCleanupLabels[key]
+	if len(label) > 0
+	{
+		arm64AppendCode(s, arm64JumpCode(label))
+		ret true
+	}
+	label = arm64Label(s) + ".return"
+	s.returnCleanupLabels[key] = label
+	arm64AppendCode(s, arm64LabelCode(label))
+	ret false
+}
+
+fn arm64CanReturnValue(n:Node, t:SType, s:Arm64State) bool
+{
+	ret arm64CanPassArgument(t, n, s)
+}
+
+fn arm64ManualBorrowedTupleReturn(n:Node, resultIndex:int64, s:Arm64State) bool
+{
+	if s.currentSignature == nil or s.currentFunction == nil { ret false }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64ManualBorrowedTupleReturn(n.parts[0], resultIndex, s) }
+	if n.kind != N.Name { ret false }
+	for index, parameter = s.currentFunction.extra
+	{
+		if parameter.text == n.text and arm64ManualBorrowedTupleResultSourceAt(s.currentSignature, index, resultIndex, s) { ret true }
+	}
+	ret false
+}
+
+fn arm64ReturnExpression(n:Node, t:SType, resultIndex:int64, s:Arm64State) Arm64Code
+{
+	manualBorrowedWideResult = arm64ManagedWideTuple(t, s) and arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	if arm64ManagedWideTuple(t, s) and s.currentSignature != nil and s.currentSignature.ownership == "manual" and !arm64ManualTupleTakeSource(n, s) and !manualBorrowedWideResult
+	{
+		s.error = "Darwin/arm64 direct backend requires an explicit take when returning a managed wide tuple from a manual function at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret new Arm64Code
+	}
+	if (arm64ManualBorrowedPairParameter(n, s) or arm64ManualBorrowedWideTupleParameter(n, s) or arm64ManualBorrowedTupleLane(n, s)) and !arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support returning borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret new Arm64Code
+	}
+	if n.kind == N.Name and n.text2 == "$borrow-return.raw" { ret arm64BorrowedReturnHomeCode(n, t, s) }
+	call = n
+	for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+	callSig = arm64CallSignature(call, s)
+	if call.kind == N.Call and arm64CExtern(callSig) and len(callSig.results) == 1 and len(IrBorrowResultSourceAt(s.currentSignature, resultIndex)) > 0 and len(IrBorrowResultSourceAt(callSig, 0)) > 0
+	{
+		ret arm64DirectCallDispositionCode(call, s, 1, false, true)
+	}
+	if t.kind == TK.Interface { ret arm64InterfaceValueCode(n, t, s, 1) }
+	code = arm64ExpressionCode(n, s, 1)
+	arm64CodeAppend(code, arm64NormaliseCode(t))
+	if arm64ScalarFloatType(t) { arm64CodeAppend(code, arm64ConvertResultCode(t, arm64ExprType(n, s))) }
+	ret code
+}
+
+// arm64ForwardedReturn lowers a multi-result call to hidden locals and a normal
+// return, sharing result preservation, normalisation and deferred cleanup.
+fn arm64ForwardedReturn(n:Node, s:Arm64State) []Node
+{
+	statements = new([]Node)
+	if n.kind != N.Return or len(n.parts) != 1 or len(s.resultTypes) < 2 { ret statements }
+	call = n.parts[0]
+	for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+	sig = arm64CallSignature(call, s)
+	if sig == nil or len(sig.results) != len(s.resultTypes) { ret statements }
+	assignment = new Node(N.MultiAssign)
+	assignment.line = n.line
+	assignment.text = "$borrow-return"
+	append(assignment.parts, call)
+	returned = new Node(N.Return)
+	returned.line = n.line
+	for i = 0; i < len(sig.results); i += 1
+	{
+		name = new Node(N.Name)
+		name.text = "$return-" + n.line.str() + "." + i.str() + "." + arm64TypeKey(sig.results[i])
+		append(assignment.extra, name)
+		value = new Node(N.Name)
+		value.text = name.text
+		descriptor = new Node(N.List)
+		if len(IrBorrowResultSourceAt(s.currentSignature, i)) > 0 and len(IrBorrowResultSourceAt(sig, i)) > 0 and arm64BorrowedTupleField(sig.results[i], s)
+		{
+			for word = 0; word < arm64ABIWords(sig.results[i]); word += 1
+			{
+				rawName = name.text + ".raw." + word.str()
+				declaration = new Node(N.VarDecl); declaration.text = rawName; declaration.line = n.line
+				typeName = new Node(N.Name); typeName.text = "uint64"; append(declaration.extra, typeName)
+				append(declaration.parts, new Node(N.IntLit)); append(statements, declaration)
+				raw = new Node(N.Name); raw.text = rawName; append(descriptor.parts, raw)
+			}
+			value.text2 = "$borrow-return.raw"
+			value.extra = descriptor.parts
+			if s.currentSignature.ownership == "manual"
+			{
+				if arm64CExtern(sig) { value.flag = arm64CResultAcquired(sig, i, s) }
+				else if call.kind == N.Call { value.flag = arm64BorrowedArgumentOwners(call.parts, sig, s, 1, 0).protectResult }
+			}
+		}
+		append(assignment.more, descriptor)
+		append(returned.parts, value)
+	}
+	append(statements, assignment)
+	append(statements, returned)
+	ret statements
+}

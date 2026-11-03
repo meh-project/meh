@@ -1,0 +1,1269 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+
+mut cachedHostTriple:string = ""
+
+// findPathTool resolves a cross-toolchain command from PATH without relying
+// on a shell, keeping build decisions deterministic for static targets.
+fn findPathTool(name:string) string
+{
+	p, ok = Getenv("PATH")
+	if !ok
+	{
+		ret ""
+	}
+	parts = splitColon(p)
+	for i = 0; i < len(parts); i += 1
+	{
+		dir = parts[i]
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		candidate = dir + "/" + name
+		if IsExecutable(candidate)
+		{
+			ret candidate
+		}
+	}
+	ret ""
+}
+
+fn muslArch(triple:string) string
+{
+	if HasPrefix(triple, "x86_64-")
+	{
+		ret "x86_64"
+	}
+	if HasPrefix(triple, "aarch64-")
+	{
+		ret "aarch64"
+	}
+	if HasPrefix(triple, "arm-")
+	{
+		ret "arm"
+	}
+	if HasPrefix(triple, "riscv64-")
+	{
+		ret "riscv64"
+	}
+	ret ""
+}
+
+// prepareStaticTarget discovers target libraries for hosted cross builds.
+// Both shared and static output need the target's headers and libraries.
+fn prepareStaticTarget(o:BuildOptions) BuildOptions
+{
+	if len(o.target) == 0
+	{
+		ret o
+	}
+	t, terr = canonicalTriple(o.target)
+	if len(terr) > 0
+	{
+		ret o
+	}
+	if isAppleTarget(t)
+	{
+		o.target = t
+		ret o
+	}
+	if t == hostTriple()
+	{
+		o.target = t
+		ret o
+	}
+	if targetOsName(t) == "freebsd"
+	{
+		id = "toolchain.freebsd-amd64"
+		if HasPrefix(t, "aarch64-") { id = "toolchain.freebsd-arm64" }
+		if len(o.sysroot) == 0
+		{
+			plugin, found = findPlugin(id)
+			if found and installedPluginVersion(id) == plugin.version
+			{
+				candidate = pluginRoot() + "/" + id + "@" + plugin.version
+				if Exists(candidate + "/usr/lib/crt1.o") { o.sysroot = candidate }
+			}
+		}
+		if len(o.sysroot) == 0
+		{
+			o.toolchainError = "error: missing target libraries for '" + t + "'; run mehc tool install " + id + " or pass --sysroot"
+		}
+		o.target = t
+		ret o
+	}
+	if targetOsName(t) != "linux"
+	{
+		o.target = t
+		if len(o.sysroot) == 0 and targetOsName(t) != "wasi" { o.toolchainError = "error: missing target libraries for '" + t + "'; pass --sysroot" }
+		ret o
+	}
+	arch = muslArch(t)
+	if len(o.sysroot) == 0
+	{
+		for plugin = toolPlugins()
+		{
+			if !Contains(plugin.id, arch + "-linux-musl") or len(installedPluginVersion(plugin.id)) == 0 { continue }
+			candidate = pluginRoot() + "/" + plugin.id + "@" + plugin.version + "/" + arch + "-linux-musl"
+			if Exists(candidate + "/include/pthread.h") and Isdir(candidate + "/lib") { o.sysroot = candidate; break }
+		}
+	}
+	if len(o.sysroot) == 0 and len(arch) > 0
+	{
+		// Discover libraries from a musl installation without executing GCC.
+		gcc = findPathTool(arch + "-linux-musl-gcc")
+		if len(gcc) > 0
+		{
+			// Follow the compiler symlink only to locate its library tree.
+			for hop = 0; hop < 32; hop += 1
+			{
+				link, _, code, err = runCmd(["readlink", gcc])
+				if len(err) > 0 or code != "0" { break }
+				link = Trim(link)
+				if HasPrefix(link, "/") { gcc = link }
+				else { gcc = Clean(dirOf(gcc) + "/" + link) }
+			}
+			root = dirOf(dirOf(gcc))
+			for candidate = [root + "/" + arch + "-linux-musl", root]
+			{
+				if Exists(candidate + "/include/pthread.h") and Isdir(candidate + "/lib") { o.sysroot = candidate; break }
+			}
+		}
+	}
+	if len(o.sysroot) == 0 and len(arch) > 0
+	{
+		o.toolchainError = "error: missing target libraries for '" + t + "'; install a target sysroot and pass --sysroot (Clang and LLD are required)"
+	}
+	if len(o.sysroot) > 0 and len(arch) > 0 and Contains(o.sysroot, "musl") { t = arch + "-unknown-linux-musl" }
+	o.target = t
+	ret o
+}
+
+// prepareRaceTarget keeps ThreadSanitizer builds runnable and predictable.
+// TSan is a host debugger, not a cross-compilation or static-link facility.
+fn prepareRaceTarget(o:BuildOptions) BuildOptions
+{
+	if !hasSanitizer(o, "thread") or len(o.toolchainError) > 0
+	{
+		ret o
+	}
+	if o.targetExplicit or (len(o.target) > 0 and !nativeMehTarget(selectedTarget(o)))
+	{
+		o.toolchainError = "error: --sanitize=thread supports only the default native Linux or macOS target; omit --target"
+		ret o
+	}
+	if o.staticLink
+	{
+		o.toolchainError = "error: --sanitize=thread cannot be combined with --static"
+		ret o
+	}
+	if hasSanitizer(o, "address") or hasSanitizer(o, "undefined")
+	{
+		o.toolchainError = "error: --sanitize=thread cannot be combined with address or undefined"
+		ret o
+	}
+	host = hostTriple()
+	linux = Contains(host, "linux")
+	macos = isAppleTarget(host)
+	wide = HasPrefix(host, "x86_64-") or HasPrefix(host, "aarch64-") or HasPrefix(host, "arm64-")
+	if !wide or (!linux and !macos)
+	{
+		o.toolchainError = "error: --sanitize=thread requires a native Linux or macOS arm64/x86_64 host with LLVM ThreadSanitizer"
+	}
+	ret o
+}
+
+fn standaloneFreestandingFormat(format:string) bool
+{
+	ret format == "encl" or format == "encl3" or format == "pooka"
+}
+
+fn prepareBuildTarget(o:BuildOptions) BuildOptions
+{
+	cpuError = cpuPolicyError(o)
+	if len(cpuError) > 0 { o.toolchainError = "error: " + cpuError; ret o }
+	if o.target == "ennui/arm64"
+	{
+		o.freestanding = true
+		if !o.formatExplicit { o.outputFormat = "encl3" }
+		if !o.entryExplicit { o.entry = "mehfn.Entry" }
+	}
+	if (o.outputFormat == "pooka" or o.outputFormat == "encl3") and o.target != "ennui/arm64"
+	{
+		o.toolchainError = "error: --format " + o.outputFormat + " requires target 'ennui/arm64'"
+		ret o
+	}
+	_, optimisationError = optimisationPolicy(o.optimisation)
+	if len(optimisationError) > 0 { o.toolchainError = "error: " + optimisationError; ret o }
+	selected = new([]string)
+	for sanitizer = o.sanitizers
+	{
+		if sanitizer != "address" and sanitizer != "undefined" and sanitizer != "thread"
+		{
+			o.toolchainError = "error: invalid sanitizer '" + sanitizer + "'; choose address, undefined or thread"
+			ret o
+		}
+		present = false
+		for previous = selected { if previous == sanitizer { present = true } }
+		if !present { append(selected, sanitizer) }
+	}
+	o.sanitizers = selected
+	if !o.freestanding and selectedTarget(o) == "aarch64-none-elf"
+	{
+		o.toolchainError = "error: target 'none/arm64' requires --freestanding"
+		ret o
+	}
+	if o.freestanding
+	{
+		if o.target == "ennui/arm64" and !standaloneFreestandingFormat(o.outputFormat)
+		{
+			o.toolchainError = "error: target 'ennui/arm64' requires --format encl3, encl or pooka"
+			ret o
+		}
+		// Freestanding targets have no dynamic loader. The hosted default is
+		// resolved away without changing the kernel's existing build path.
+		o.sharedRuntime = "embedded"
+		o.staticRuntime = true
+		o.staticStdlib = true
+		if selectedTarget(o) != "aarch64-none-elf"
+		{
+			o.toolchainError = "error: freestanding mode currently supports only target 'none/arm64' (aarch64-none-elf)"
+			ret o
+		}
+		if len(o.linkerScript) == 0 and !standaloneFreestandingFormat(o.outputFormat)
+		{
+			o.toolchainError = "error: freestanding builds require --linker-script <path>"
+			ret o
+		}
+		if o.outputFormat != "elf" and o.outputFormat != "raw" and o.outputFormat != "elf,raw" and o.outputFormat != "gzip" and !standaloneFreestandingFormat(o.outputFormat)
+		{
+			o.toolchainError = "error: invalid freestanding format '" + o.outputFormat + "'; choose elf, raw, elf,raw, gzip, encl, encl3 or pooka"
+			ret o
+		}
+		if (o.outputFormat == "encl" or o.outputFormat == "encl3") and o.runtimeExplicit and o.runtimeMode != "none"
+		{
+			o.toolchainError = "error: ENCL requires --runtime none"
+			ret o
+		}
+		if o.outputFormat == "pooka" and o.runtimeExplicit and o.runtimeMode != "none"
+		{
+			o.toolchainError = "error: POOKA requires --runtime none"
+			ret o
+		}
+		if usesPookaWriter(o) and o.debugInfo
+		{
+			o.toolchainError = "error: POOKA/ENCL debug information is not yet supported"
+			ret o
+		}
+		if !standaloneFreestandingFormat(o.outputFormat) and !Exists(o.linkerScript)
+		{
+			o.toolchainError = "error: freestanding linker script does not exist: '" + o.linkerScript + "'"
+			ret o
+		}
+		if len(o.sanitizers) > 0
+		{
+			o.toolchainError = "error: sanitizers are not available in freestanding mode"
+			ret o
+		}
+		if o.runtimeExplicit and o.runtimeMode != "none" and o.runtimeMode != "minimal" and o.runtimeMode != "basic"
+		{
+			o.toolchainError = "error: freestanding builds require --runtime none, basic or minimal"
+			ret o
+		}
+		if o.sharedRuntimeExplicit
+		{
+			o.toolchainError = "error: shared runtimes are not available in freestanding mode"
+			ret o
+		}
+		if !o.runtimeExplicit { o.runtimeMode = "none" }
+		if !validLinkerSymbol(o.entry)
+		{
+			o.toolchainError = "error: invalid freestanding entry symbol '" + o.entry + "'"
+			ret o
+		}
+		ret o
+	}
+	if targetOsName(selectedTarget(o)) == "wasi"
+	{
+		o.toolchainError = "error: hosted WASI builds lack syscall, coroutine and scheduler runtime operations for '" + selectedTarget(o) + "'; IR-only emission remains available"
+		ret o
+	}
+	if o.sharedRuntimeExplicit and o.sharedRuntime == "embedded" { o.staticRuntime = true }
+	if o.staticLink
+	{
+		if o.sharedRuntimeExplicit and o.sharedRuntime == "external"
+		{
+			o.toolchainError = "error: --static cannot be combined with --shared-runtime external"
+			ret o
+		}
+		o.sharedRuntime = "embedded"
+		o.staticRuntime = true
+		o.staticStdlib = true
+	}
+	if hasSanitizer(o, "thread")
+	{
+		if o.sharedRuntimeExplicit and o.sharedRuntime == "external"
+		{
+			o.toolchainError = "error: --sanitize=thread requires an embedded Meh runtime; --shared-runtime external is incompatible"
+			ret o
+		}
+		// ThreadSanitizer must instrument the Meh runtime and standard library
+		// along with user code; installed shared images are ordinary, uninstrumented builds.
+		o.sharedRuntime = "embedded"
+		o.staticRuntime = true
+		o.staticStdlib = true
+	}
+	if o.staticRuntime and !o.staticStdlib
+	{
+		o.toolchainError = "error: a shared standard library requires a shared Meh runtime; add --static-stdlib"
+		ret o
+	}
+	if o.staticRuntime { o.sharedRuntime = "embedded" }
+	o = prepareStaticTarget(o)
+	if o.sharedRuntime == "external" and targetOsName(selectedTarget(o)) != "linux" and !isAppleTarget(selectedTarget(o))
+	{
+		o.toolchainError = "error: target '" + selectedTarget(o) + "' has no supported shared Meh library link path; use --static-runtime --static-stdlib"
+		ret o
+	}
+	if o.staticNative and !Contains(selectedTarget(o), "musl")
+	{
+		o.toolchainError = "error: --static-native requires a musl target with static system libraries"
+		ret o
+	}
+	o = prepareMacosTarget(o)
+	ret prepareRaceTarget(o)
+}
+
+fn validLinkerSymbol(name:string) bool
+{
+	if len(name) == 0 { ret false }
+	for b = strbytes(name)
+	{
+		if !((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 46 or b == 36)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// macosVersion normalises the public deployment-target syntax. LLVM's Apple
+// triple spelling carries this setting through IR emission, native compilation
+// and linking, so every produced Mach-O records the same minimum OS.
+fn macosVersion(value:string) string, string
+{
+	parts = Split(value, ".")
+	if len(parts) == 1 { append(parts, "0") }
+	if len(parts) != 2 or len(parts[0]) == 0 or len(parts[1]) == 0
+	{
+		ret "", "expected a major version or major.minor version"
+	}
+	for part = parts
+	{
+		for b = strbytes(part)
+		{
+			if !IsDigit(b) { ret "", "expected decimal version components" }
+		}
+	}
+	major, majorOK = parseInt(parts[0])
+	minor, minorOK = parseInt(parts[1])
+	if !majorOK or !minorOK or major < 1 or minor < 0 or minor > 255
+	{
+		ret "", "version is out of range"
+	}
+	ret major.str() + "." + minor.str(), ""
+}
+
+// defaultMacosVersion is the minimum supported macOS deployment target for
+// both maintained Apple architectures.
+fn defaultMacosVersion(triple:string) string
+{
+	ret "15.0"
+}
+
+fn macosTargetTriple(triple:string, version:string) string
+{
+	arch = ""
+	if HasPrefix(triple, "aarch64-") or HasPrefix(triple, "arm64-") { arch = "aarch64" }
+	else if HasPrefix(triple, "x86_64-") { arch = "x86_64" }
+	if len(arch) == 0 { ret "" }
+	ret arch + "-apple-macos" + version
+}
+
+// prepareMacosTarget turns native and cross Apple targets into versioned LLVM
+// triples. Supplying --macos-version for any other target is an error.
+fn prepareMacosTarget(o:BuildOptions) BuildOptions
+{
+	target = selectedTarget(o)
+	if !isAppleTarget(target)
+	{
+		if o.macosVersionExplicit { o.toolchainError = "error: --macos-version requires a macOS target" }
+		ret o
+	}
+	version = defaultMacosVersion(target)
+	if o.macosVersionExplicit
+	{
+		version, versionError = macosVersion(o.macosVersion)
+		if len(versionError) > 0
+		{
+			o.toolchainError = "error: invalid --macos-version '" + o.macosVersion + "': " + versionError
+			ret o
+		}
+		major, valid = parseInt(Split(version, ".")[0])
+		if !valid or major < 15
+		{
+			o.toolchainError = "error: --macos-version must be at least 15.0"
+			ret o
+		}
+	}
+	versioned = macosTargetTriple(target, version)
+	if len(versioned) == 0
+	{
+		o.toolchainError = "error: unsupported macOS architecture in target '" + target + "'"
+		ret o
+	}
+	o.target = versioned
+	o.macosVersion = version
+	ret o
+}
+
+fn isAppleHost() bool
+{
+	u, ue = Uname()
+	if ue == nil and len(u) > 0 and u[0] == "Darwin"
+	{
+		ret true
+	}
+	ret false
+}
+
+// darwinHostMachine detects an Apple Silicon host even when an x86_64 compiler
+// is running through Rosetta. Intel hosts reject the forced arm64 execution.
+fn darwinHostMachine(machine:string) string
+{
+	if machine != "x86_64" and machine != "amd64" { ret machine }
+	probe, err = Run(["/usr/bin/arch", "-arm64", "/usr/bin/uname", "-m"])
+	if err == nil and len(probe) >= 3 and Trim(probe[2]) == "0"
+	{
+		physical = Trim(probe[0])
+		if physical == "arm64" or physical == "aarch64" { ret physical }
+	}
+	ret machine
+}
+
+// hostTriple returns the canonical LLVM triple for the physical build host.
+// On Apple Silicon this remains arm64 when an older x86_64 compiler is running
+// through Rosetta.
+fn hostTriple() string
+{
+	if len(cachedHostTriple) > 0 { ret cachedHostTriple }
+	u, ue = Uname()
+	if ue != nil or len(u) == 0
+	{
+		cachedHostTriple = "x86_64-unknown-linux-gnu"
+		ret cachedHostTriple
+	}
+	osToken = "linux"
+	if u[0] == "Darwin"
+	{
+		osToken = "darwin"
+	}
+	else if u[0] == "FreeBSD"
+	{
+		osToken = "freebsd"
+	}
+	else if u[0] == "OpenBSD"
+	{
+		osToken = "openbsd"
+	}
+	else if u[0] == "NetBSD"
+	{
+		osToken = "netbsd"
+	}
+	machine = u[len(u) - 1]
+	if osToken == "darwin" { machine = darwinHostMachine(machine) }
+	archToken = "x86_64"
+	if machine == "arm64" or machine == "aarch64"
+	{
+		archToken = "arm64"
+	}
+	else if machine == "amd64"
+	{
+		archToken = "x86_64"
+	}
+	else if machine == "arm" or StrHasPrefix(machine, "armv")
+	{
+		archToken = "arm"
+	}
+	else if machine == "riscv64"
+	{
+		archToken = "riscv64"
+	}
+	else if machine == "s390x"
+	{
+		archToken = "s390x"
+	}
+	t, terr = canonicalTriple(osToken + "/" + archToken)
+	if len(terr) > 0
+	{
+		cachedHostTriple = "x86_64-unknown-linux-gnu"
+		ret cachedHostTriple
+	}
+	cachedHostTriple = t
+	ret cachedHostTriple
+}
+
+fn selectedTarget(o:BuildOptions) string
+{
+	if len(o.target) > 0
+	{
+		t, err = canonicalTriple(o.target)
+		if len(err) == 0
+		{
+			ret t
+		}
+	}
+	ret hostTriple()
+}
+
+// isAppleTarget reports whether the effective build target is Apple. An empty
+// triple means a native build, so the host decides; a cross triple names the
+// platform explicitly.
+fn isAppleTarget(triple:string) bool
+{
+	if len(triple) > 0
+	{
+		bs = strbytes(triple)
+		for i = 0; i + 5 <= len(bs); i += 1
+		{
+			if str(bs, i, 5) == "apple"
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	ret isAppleHost()
+}
+
+// hasMehNativeRuntime reports targets whose complete runtime boundary is
+// supplied by the Meh prelude and target assembly. Other targets retain the
+// transitional source/library path until their OS boundary is ported.
+fn hasMehNativeRuntime(triple:string) bool
+{
+	if len(triple) == 0 { triple = hostTriple() }
+	if !StrHasPrefix(triple, "aarch64-") and !StrHasPrefix(triple, "x86_64-")
+	{
+		ret false
+	}
+	if HasSuffix(triple, "-freebsd") and !StrHasPrefix(triple, "x86_64-") and !StrHasPrefix(triple, "aarch64-")
+	{
+		ret false
+	}
+	if HasSuffix(triple, "-netbsd") and !StrHasPrefix(triple, "x86_64-") and !StrHasPrefix(triple, "aarch64-")
+	{
+		ret false
+	}
+	if HasSuffix(triple, "-openbsd") and !StrHasPrefix(triple, "aarch64-") and !StrHasPrefix(triple, "x86_64-")
+	{
+		ret false
+	}
+	ret isAppleTarget(triple) or HasSuffix(triple, "-linux-gnu") or HasSuffix(triple, "-linux-musl") or HasSuffix(triple, "-freebsd") or HasSuffix(triple, "-netbsd") or HasSuffix(triple, "-openbsd")
+}
+
+// targetOsName returns the OS token used by @link directives for the effective
+// build target, including "none" for a freestanding target. An empty triple
+// means a native build, so the host decides.
+fn targetOsName(triple:string) string
+{
+	if len(triple) > 0
+	{
+		if isAppleTarget(triple)
+		{
+			ret "darwin"
+		}
+		bs = strbytes(triple)
+		start = 0
+		for i = 0; i <= len(bs); i += 1
+		{
+			if i == len(bs) or bs[i] == 45
+			{
+				os = str(bs, start, i - start)
+				if os == "none" or os == "linux" or os == "freebsd" or os == "openbsd" or os == "netbsd" or os == "wasi" or os == "wasip1" or os == "wasip2"
+				{
+					if os == "wasip1" or os == "wasip2" { ret "wasi" }
+					ret os
+				}
+				start = i + 1
+			}
+		}
+	}
+	if isAppleHost()
+	{
+		ret "darwin"
+	}
+	ret "linux"
+}
+
+// buildLinkFlags renders the @link libraries and frameworks for the target OS
+// as -l and -framework flag arguments, deduplicated.
+fn buildLinkFlags(links:[]LinkDirective, targetOs:string, frameworks:[]string) []string
+{
+	out = new([]string)
+	seen = new([]string)
+	for i = 0; i < len(links); i += 1
+	{
+		if links[i].os != targetOs
+		{
+			continue
+		}
+		for j = 0; j < len(links[i].frameworks); j += 1
+		{
+			if !listContains(seen, links[i].frameworks[j])
+			{
+				append(seen, links[i].frameworks[j])
+				append(out, "-framework")
+				append(out, links[i].frameworks[j])
+			}
+		}
+		for j = 0; j < len(links[i].libs); j += 1
+		{
+			if !listContains(seen, links[i].libs[j])
+			{
+				append(seen, links[i].libs[j])
+				append(out, "-l" + links[i].libs[j])
+			}
+		}
+	}
+	if targetOs == "darwin"
+	{
+		for framework = frameworks
+		{
+			if !listContains(seen, framework)
+			{
+				append(seen, framework)
+				append(out, "-framework")
+				append(out, framework)
+			}
+		}
+	}
+	ret out
+}
+
+fn listContains(items:[]string, want:string) bool
+{
+	for i = 0; i < len(items); i += 1
+	{
+		if items[i] == want
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// collectLinks walks a merged item list and returns the @link directives it
+// declares. The primary file, its @inc modules and same-module siblings are all
+// present in the emission list, so this captures every @link in the program.
+fn collectLinks(items:[]Node) []LinkDirective
+{
+	out = new([]LinkDirective)
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind != N.Directive or n.text != "link"
+		{
+			continue
+		}
+		d = new LinkDirective(n.text2)
+		for j = 0; j < len(n.parts); j += 1
+		{
+			append(d.libs, n.parts[j].text)
+		}
+		for j = 0; j < len(n.extra); j += 1
+		{
+			append(d.frameworks, n.extra[j].text)
+		}
+		append(out, d)
+	}
+	ret out
+}
+
+fn assemblyTargetMatches(target:string, triple:string) bool
+{
+	if target == triple { ret true }
+	canonical, canonicalError = canonicalTriple(target)
+	if len(canonicalError) == 0 and canonical == triple { ret true }
+	bs = strbytes(target)
+	slash = -1
+	for i = 0; i < len(bs); i += 1 { if bs[i] == mehPathSlash { slash = i; break } }
+	if slash < 1 { ret false }
+	os = str(bs, 0, slash)
+	arch = str(bs, slash + 1, len(bs) - slash - 1)
+	os = targetOsLinkAlias(os)
+	arch = targetArchAlias(arch)
+	if os == "" or arch == "" { ret false }
+	if targetOsName(triple) != os { ret false }
+	if arch == "aarch64" { ret StrHasPrefix(triple, "aarch64-") or StrHasPrefix(triple, "arm64-") }
+	if arch == "x86_64" { ret StrHasPrefix(triple, "x86_64-") or StrHasPrefix(triple, "amd64-") }
+	ret false
+}
+
+fn collectAssembly(items:[]Node, primary:string, triple:string, stdlib:string) []AssemblyDirective, string
+{
+	out = new([]AssemblyDirective)
+	base = dirOf(primary)
+	if Isdir(primary) { base = primary }
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind != N.Directive { continue }
+		kind = "asm"
+		target = n.text2
+		symbol = ""
+		pathNode = 0
+		if n.text == "asm"
+		{
+			if !assemblyTargetMatches(n.text2, triple) { continue }
+			if len(n.parts) != 1 { ret out, "@asm requires one asset path" }
+			pathNode = 0
+		}
+		else if n.text == "impl"
+		{
+			kind = n.text2
+			if kind != "asm" and kind != "c" and kind != "cpp" and kind != "objc" and kind != "objcpp" { continue }
+			if kind == "asm"
+			{
+				if len(n.extra) != 1 or !assemblyTargetMatches(n.extra[0].text, triple) { continue }
+				target = n.extra[0].text
+			}
+			if len(n.parts) != 2 { ret out, "expected @impl symbol and path" }
+			symbol = n.parts[0].text
+			pathNode = 1
+		}
+		else { continue }
+		path = DecodeString(n.parts[pathNode].text)
+		if len(path) == 0 { ret out, "assembly asset path must not be empty" }
+		if kind == "c" and !HasSuffix(path, ".c") { ret out, "C implementation must use a .c file" }
+		if kind == "cpp" and !HasSuffix(path, ".cpp") and !HasSuffix(path, ".cc") { ret out, "C++ implementation must use a .cpp or .cc file" }
+		if kind == "objc" and !HasSuffix(path, ".m") { ret out, "Objective-C implementation must use a .m file" }
+		if kind == "objcpp" and !HasSuffix(path, ".mm") { ret out, "Objective-C++ implementation must use a .mm file" }
+		full = path
+		directiveBase = base
+		if len(n.source) > 0
+		{
+			directiveBase = dirOf(n.source)
+		}
+		if !StrHasPrefix(path, "/")
+		{
+			if Contains(path, "..") { ret out, "assembly asset path must be relative and stay within its source directory" }
+			full = directiveBase + "/" + path
+		}
+		if !Exists(full) and !StrHasPrefix(path, "/")
+		{
+			runtimeFull = stdlib + "/" + "runtime" + "/" + path
+			if Exists(runtimeFull) { full = runtimeFull }
+		}
+		if !Exists(full) { ret out, "could not find assembly asset '" + path + "'" + " (searched " + full + ")" }
+		absolute, absoluteError = AbsPath(full)
+		if absoluteError == nil { full = absolute }
+		asset = new AssemblyDirective(kind, symbol, target, full)
+		asset.source = n.source
+		append(out, asset)
+	}
+	selected, suppressed, selectionError = selectNativeImplementations(out)
+	if selectionError != "" { ret selected, selectionError }
+	out = selected
+	// Native siblings share the bridge path with explicit @impl sources. Keep
+	// explicit paths from being compiled twice.
+	entries, derr = Readdir(base)
+	if derr == nil
+	{
+		for entry = entries
+		{
+			kind = nativeSourceKind(entry)
+			if len(kind) == 0 { continue }
+			full = base + "/" + entry
+			absolute, absoluteError = AbsPath(full)
+			if absoluteError == nil { full = absolute }
+			if suppressed[full] { continue }
+			present = false
+			for asset = out { if asset.path == full { present = true; break } }
+			if !present { append(out, new AssemblyDirective(kind, "", "", full)) }
+		}
+	}
+	ret out, ""
+}
+
+fn nativeSourceKind(name:string) string
+{
+	if HasSuffix(name, ".c") { ret "c" }
+	if HasSuffix(name, ".cc") or HasSuffix(name, ".cpp") { ret "cpp" }
+	if HasSuffix(name, ".m") { ret "objc" }
+	if HasSuffix(name, ".mm") { ret "objcpp" }
+	ret ""
+}
+
+// OptimisationPolicy is Meh's stable optimisation contract. LLVM levels are
+// deliberately confined here so a future MIR pipeline need not alter the CLI.
+class OptimisationPolicy
+{
+	name:string
+	irLevel:string
+	backendLevel:string
+	sizeAttributes:bool
+	fn init(name:string, irLevel:string, backendLevel:string, sizeAttributes:bool)
+	{
+		self.name = name; self.irLevel = irLevel; self.backendLevel = backendLevel
+		self.sizeAttributes = sizeAttributes
+	}
+}
+
+fn optimisationPolicy(mode:string) OptimisationPolicy, string
+{
+	// LLVM's O0 IR pipeline skips normalisation required by self-hosted output.
+	// Keep the backend at O0 while applying that mandatory IR preparation.
+	if mode == "none" { ret new OptimisationPolicy("none", "1", "0", false), "" }
+	if mode == "debug" { ret new OptimisationPolicy("debug", "1", "0", false), "" }
+	if mode == "balanced" { ret new OptimisationPolicy("balanced", "2", "2", false), "" }
+	if mode == "speed" { ret new OptimisationPolicy("speed", "3", "3", false), "" }
+	if mode == "size" { ret new OptimisationPolicy("size", "2", "2", true), "" }
+	if mode == "aggressive" { ret new OptimisationPolicy("aggressive", "3", "3", false), "" }
+	ret new OptimisationPolicy("balanced", "2", "2", false), "invalid optimisation mode '" + mode + "'; choose none, debug, balanced, speed, size or aggressive"
+}
+
+fn hasSanitizer(o:BuildOptions, name:string) bool
+{
+	for selected = o.sanitizers { if selected == name { ret true } }
+	ret false
+}
+
+fn shouldStrip(o:BuildOptions) bool
+{
+	if o.stripMode == "always" { ret true }
+	if o.stripMode == "never" { ret false }
+	if o.sharedLibrary { ret false }
+	ret !o.debugInfo and !o.profileSymbols and len(o.sanitizers) == 0
+}
+
+fn stripBinary(path:string, o:BuildOptions) bool
+{
+	if !shouldStrip(o) { ret true }
+	if usesInternalDarwinLink(o) { ret stripInternalDarwinImage(path) }
+	if isDarwinArm64Backend(o)
+	{
+		stripped, e = darwinImageAlreadyStripped(path)
+		if e != nil { diagnosticMessage("error: could not inspect the binary before stripping: " + e.str()); ret false }
+		if stripped { ret true }
+	}
+	args = [stripTool(o), path]
+	printVerbose(o, args)
+	so, se, code, err = runCmd(args)
+	if len(err) > 0 or code != "0"
+	{
+		diagnosticMessage("error: stripping the binary failed: " + err + se + so)
+		ret false
+	}
+	ret true
+}
+
+fn dirOf(path:string) string
+{
+	ret Dir(path)
+}
+
+fn stemName(file:string) string
+{
+	name = Base(file)
+	bs = strbytes(name)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == 46
+		{
+			ret str(bs, 0, i)
+		}
+	}
+	ret name
+}
+
+// canonicalPath resolves symlinks through native filesystem operations. This is
+// important for installed compilers reached through a PATH symlink: their
+// sibling stdlib belongs to the real executable, not to the symlink directory.
+fn canonicalPath(path:string) string
+{
+	if len(path) == 0 { ret path }
+	resolved, resolveError = Realpath(path)
+	if resolveError == nil { ret resolved }
+	a, ae = AbsPath(path)
+	if ae == nil { ret a }
+	ret path
+}
+
+fn libraryNameFromOutput(path:string) string
+{
+	name = stemName(path)
+	if len(name) > 3 and HasPrefix(name, "lib")
+	{
+		ret Substring(name, 3, len(name) - 3)
+	}
+	ret name
+}
+
+// exeDir returns the absolute directory of the running mehc binary. Progname
+// is the path the shell passed, which is often just the bare command name when
+// the binary was found on PATH, so a bare name is resolved through PATH like
+// command -v (mirroring the C++ driver's executablePath). The result is
+// absolutised so downstream path joins (stdlib, runtime, asm assets) never
+// depend on the caller's working directory.
+fn exeDir() string
+{
+	// Resolve the executable itself: a file symlink's parent need not be
+	// the directory containing the real compiler and its sibling stdlib.
+	path = compilerPath()
+	if len(path) == 0 or !Contains(path, "/") { ret "" }
+	ret dirOf(path)
+}
+
+fn compilerPath() string
+{
+	p = Progname()
+	if Contains(p, "/")
+	{
+		ret canonicalPath(p)
+	}
+	path, ok = Getenv("PATH")
+	if ok and len(path) > 0
+	{
+		parts = splitColon(path)
+		for i = 0; i < len(parts); i += 1
+		{
+			dir = parts[i]
+			if len(dir) == 0
+			{
+				dir = "."
+			}
+			candidate = dir + "/" + p
+			if IsExecutable(candidate) and !Isdir(candidate)
+			{
+				ret canonicalPath(candidate)
+			}
+		}
+	}
+	ret p
+}
+
+// stdlibOrDie returns a compatible standard library directory, or prints a
+// clear error and exits before any source file is parsed.
+fn stdlibOrDie() string
+{
+	ret stdlibOrDiePath("")
+}
+
+fn stdlibOrDiePath(explicit:string) string
+{
+	s = findStdlib(explicit)
+	if len(s) == 0
+	{
+		detail = ""
+		if len(explicit) > 0 { detail = " (requested " + explicit + ")" }
+		diagnosticMessage("error: could not find the Meh standard library" + detail + "; pass --stdlib <path> or install it in the compiler's ../stdlib, /usr/local/lib, or the current directory")
+		diagnosticExit(1)
+	}
+	info = stdlibVersionOf(s, len(explicit) > 0)
+	compatibility = stdlibCompatibilityError(info)
+	if len(compatibility) > 0
+	{
+		diagnosticMessage("error: incompatible Meh standard library at '" + s + "'")
+		diagnosticMessage("error: " + compatibility)
+		diagnosticMessage("error: use a compatible installed module manifest or an explicitly selected Git checkout")
+		diagnosticExit(1)
+	}
+	ret s
+}
+
+fn findStdlib(explicit:string) string
+{
+	if len(explicit) > 0
+	{
+		// Keep a structurally recognisable explicit root even when its manifest
+		// is missing or malformed, so stdlibOrDiePath can report the actionable
+		// compatibility detail instead of collapsing it into "not found".
+		if Exists(explicit + "/os/os.meh") { ret canonicalPath(explicit) }
+		ret ""
+	}
+	sibling = Clean(exeDir() + "/../stdlib")
+	candidates = [stdlibCacheRoot(), sibling, "/usr/local/lib"]
+	cwd, e = Cwd()
+	if e == nil
+	{
+		append(candidates, PathJoin(cwd, "stdlib"))
+		append(candidates, cwd)
+	}
+	for candidate = candidates
+	{
+		if stdlibRootUsable(candidate, candidate == sibling or stdlibIsGitWorktree(candidate)) { ret canonicalPath(candidate) }
+	}
+	ret ""
+}
+
+fn stdlibRootUsable(path:string, allowGit:bool) bool
+{
+	if !Exists(path + "/os/os.meh") { ret false }
+	info = stdlibVersionOf(path, allowGit)
+	ret info.valid
+}
+
+fn intToStr(n:int64) string
+{
+	if n == 0
+	{
+		ret "0"
+	}
+	neg = false
+	v = n
+	if v < 0
+	{
+		neg = true
+		v = -v
+	}
+	digits = "0123456789"
+	bs = strbytes(digits)
+	out = ""
+	for v > 0
+	{
+		d = v - (v / 10) * 10
+		out = str(bs, d, 1) + out
+		v = v / 10
+	}
+	if neg
+	{
+		out = "-" + out
+	}
+	ret out
+}
+
+fn commandResult(out:[]string, runError:error) string, string, string, string
+{
+	if runError != nil
+	{
+		ret "", "", "", runError.str()
+	}
+	ret out[0], out[1], out[2], ""
+}
+
+fn runCmd(argv:[]string) string, string, string, string
+{
+	if currentBuildTools != nil { currentBuildTools.command(argv) }
+	progress = buildProgressLabel()
+	out, runError = runBuildTool(argv, progress)
+	if runError != nil { clearBuildProgress() }
+	stdout, stderr, code, err = commandResult(out, runError)
+	ret stdout, stderr, code, err
+}
+
+fn reportSuccessfulLinkWarnings(stderr:string, code:string, runError:string)
+{
+	if code != "0" or len(runError) != 0 or len(stderr) == 0 { ret }
+	diagnosticWrite(stderr)
+	if stderr[len(stderr) - 1] != 10 { diagnosticWrite("\n") }
+}
+
+fn runLinkCmd(argv:[]string, label:string, o:BuildOptions) string, string, string, string
+{
+	argv, workspace, inputError = prepareDarwinLibraryArguments(o, argv)
+	if len(workspace) > 0 { defer cleanupBuildWorkspace(workspace) }
+	if inputError != nil { ret "", inputError.str(), "1", "" }
+	if currentBuildTools != nil { currentBuildTools.command(argv) }
+	if !o.quiet and !o.verbose and !isMehkControllerBuild() and !nestedDetailHidden() and Isatty(2)
+	{
+		if buildProgressLabel() != label
+		{
+			clearBuildProgress()
+			eprintln(label)
+		}
+		out, runError = runBuildTool(argv, label)
+		if runError != nil { clearBuildProgress() }
+		stdout, stderr, code, err = commandResult(out, runError)
+		reportSuccessfulLinkWarnings(stderr, code, err)
+		ret stdout, stderr, code, err
+	}
+	out, runError = runBuildTool(argv, "")
+	stdout, stderr, code, err = commandResult(out, runError)
+	reportSuccessfulLinkWarnings(stderr, code, err)
+	ret stdout, stderr, code, err
+}
+
+fn showOut(so:string, se:string)
+{
+	if len(so) == 0 and len(se) == 0 { ret }
+	diagnosticWrite("\n" + diagnosticColour("----------------------------------------", "muted") + "\n")
+	if len(so) > 0
+	{
+		diagnosticWrite(so)
+	}
+	if len(se) > 0
+	{
+		diagnosticWrite(se)
+	}
+	diagnosticWrite("\n" + diagnosticColour("----------------------------------------", "muted") + "\n")
+}
+
+// printVerbose prints the command line when a build is verbose, mirroring
+// clang's "-v" behaviour.
+fn printVerbose(o:BuildOptions, args:[]string)
+{
+	if !o.verbose
+	{
+		ret
+	}
+	line = ""
+	for i = 0; i < len(args); i += 1
+	{
+		if i > 0
+		{
+			line = line + " "
+		}
+		line = line + args[i]
+	}
+	clearBuildProgress()
+	eprintln(line)
+}
+
+// reserveCoroutineStackRegister keeps the stack-limit register out of LLVM's
+// allocator using the target feature provided by LLVM 23.1 and newer.
+fn reserveCoroutineStackRegister(args:[]string, triple:string) []string
+{
+	if Contains(triple, "x86_64") and !Contains(triple, "linux")
+	{
+		append(args, "-mattr=+reserve-r15")
+	}
+	ret args
+}
+
+fn versionString() string
+{
+	ret "mehc (" + compilerVersion() + ")"
+}
+
+fn canonicalTriple(arg:string) string, string
+{
+	if arg == "ennui/arm64" { ret "aarch64-none-elf", "" }
+	bs = strbytes(arg)
+	slash = -1
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == mehPathSlash
+		{
+			slash = i
+			break
+		}
+	}
+	if slash < 0
+	{
+		// A raw triple passes through; a bare OS or arch name without a
+		// hyphen cannot be a triple.
+		hasDash = false
+		for i = 0; i < len(bs); i += 1
+		{
+			if bs[i] == 45
+			{
+				hasDash = true
+			}
+		}
+		if hasDash
+		{
+			ret arg, ""
+		}
+		ret "", "unknown target '" + arg + "'"
+	}
+	os = str(bs, 0, slash)
+	arch = str(bs, slash + 1, len(bs) - slash - 1)
+	canonicalArch = targetArchAlias(arch)
+	canonicalOS = targetOsLinkAlias(os)
+	if canonicalArch == "" or canonicalOS == ""
+	{
+		ret "", "unknown OS/arch '" + arg + "'"
+	}
+	arch = canonicalArch
+	os = canonicalOS
+	if os == "none" and arch == "aarch64" { ret "aarch64-none-elf", "" }
+	if os == "wasi" and (arch == "wasm32" or arch == "wasm64") { ret arch + "-unknown-wasi", "" }
+	if os == "darwin" or os == "macos"
+	{
+		if arch == "aarch64" or arch == "arm64"
+		{
+			ret "aarch64-apple-darwin", ""
+		}
+		if arch == "x86_64" or arch == "amd64"
+		{
+			ret "x86_64-apple-darwin", ""
+		}
+	}
+	if os == "linux"
+	{
+		if arch == "aarch64" or arch == "arm64"
+		{
+			ret "aarch64-unknown-linux-gnu", ""
+		}
+		if arch == "arm"
+		{
+			ret "arm-unknown-linux-gnu", ""
+		}
+		if arch == "x86_64" or arch == "amd64"
+		{
+			ret "x86_64-unknown-linux-gnu", ""
+		}
+		if arch == "riscv64"
+		{
+			ret "riscv64-unknown-linux-gnu", ""
+		}
+		if arch == "s390x"
+		{
+			ret "systemz-unknown-linux-gnu", ""
+		}
+	}
+	if os == "freebsd"
+	{
+		if arch == "amd64" or arch == "x86_64"
+		{
+			ret "x86_64-unknown-freebsd", ""
+		}
+		if arch == "arm64" or arch == "aarch64"
+		{
+			ret "aarch64-unknown-freebsd", ""
+		}
+	}
+	if os == "openbsd"
+	{
+		if arch == "amd64" or arch == "x86_64"
+		{
+			ret "x86_64-unknown-openbsd", ""
+		}
+		if arch == "arm64" or arch == "aarch64"
+		{
+			ret "aarch64-unknown-openbsd", ""
+		}
+	}
+	if os == "netbsd"
+	{
+		if arch == "arm64" or arch == "aarch64"
+		{
+			ret "aarch64-unknown-netbsd", ""
+		}
+		if arch == "amd64" or arch == "x86_64"
+		{
+			ret "x86_64-unknown-netbsd", ""
+		}
+	}
+	if os == "windows"
+	{
+		if arch == "x86_64" or arch == "amd64"
+		{
+			ret "x86_64-unknown-windows-msvc", ""
+		}
+	}
+	ret "", "unknown OS/arch '" + arg + "'"
+}

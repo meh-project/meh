@@ -1,0 +1,241 @@
+@mod compiler
+@dot syntax
+
+// LibraryWordType describes the scalar and managed pointer fields supported
+// by Darwin C library wrappers. Scalar integers/floats stay widened to 64 bits.
+fn LibraryWordType(t:SType) bool
+{
+	ret t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool or t.kind == TK.Float or t.kind == TK.Str or t.kind == TK.Err or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Chan or t.kind == TK.Buffer or t.kind == TK.Interface
+}
+
+// C records store opaque handles as pointer words, without acquiring ownership.
+fn LibraryRecordLeafType(t:SType) bool
+{
+	ret LibraryWordType(t) or t.kind == TK.Mutex or t.kind == TK.WaitGroup
+}
+
+// A copied C record acquires only reference-counted fields. Plain child records
+// have their own recursive conversion; unique handles remain borrowed bits.
+fn LibraryRecordRetainFunction(t:SType) string
+{
+	if t.kind == TK.Str or t.kind == TK.Err { ret "strRetain" }
+	if t.kind == TK.List { ret "listRetain" }
+	if t.kind == TK.Map { ret "mapRetain" }
+	if t.kind == TK.Set { ret "setRetain" }
+	if t.kind == TK.Struct { ret "retain" }
+	ret ""
+}
+
+// Value records may contain nested records and C-representable pointer fields.
+fn LibraryValueRecord(info:StructInfo, structs:map[string]StructInfo) bool
+{
+	if info == nil or info.isClass or info.isUnion or info.isVariant or len(info.fields) == 0 { ret false }
+	for field = info.fields
+	{
+		t = field.typ
+		if t.kind == TK.Struct and LibraryValueRecord(structs[t.name], structs) { continue }
+		if t.kind == TK.Struct and structs[t.name] != nil and structs[t.name].isClass { continue }
+		if !LibraryRecordLeafType(t) { ret false }
+	}
+	ret true
+}
+
+fn LibraryRecordLayout(info:StructInfo, structs:map[string]StructInfo) LibraryTupleLayout
+{
+	fields = LibraryRecordFields(info)
+	parts = new([]LibraryTupleLayout)
+	for t = fields
+	{
+		part:LibraryTupleLayout = nil
+		if t.kind == TK.Struct and LibraryValueRecord(structs[t.name], structs) { part = LibraryRecordLayout(structs[t.name], structs) }
+		append(parts, part)
+	}
+	layout = new LibraryTupleLayout(fields)
+	layout.configure(fields, parts)
+	ret layout
+}
+
+fn LibraryRecordFields(info:StructInfo) []SType
+{
+	fields = new([]SType)
+	for field = info.fields { append(fields, field.typ) }
+	ret fields
+}
+
+class LibraryTupleLayout
+{
+	offsets:[]int64
+	floatOffsets:[]int64
+	size:int64
+	alignment:int64
+	homogeneousFloat:bool
+	indirect:bool
+	fn init(results:[]SType)
+	{
+		self.configure(results, new([]LibraryTupleLayout))
+	}
+
+	// Records keep their own tail padding and alignment inside C tuples.
+	fn configure(results:[]SType, parts:[]LibraryTupleLayout)
+	{
+		self.offsets = new([]int64)
+		self.floatOffsets = new([]int64)
+		self.size = 0
+		self.alignment = 1
+		self.homogeneousFloat = len(results) > 0
+		for index, t = results
+		{
+			part:LibraryTupleLayout = nil
+			if index < len(parts) { part = parts[index] }
+			fieldSize = int64(8)
+			if t.kind == TK.Bool { fieldSize = 1 }
+			if t.kind == TK.Interface { fieldSize = 16 }
+			fieldAlignment = fieldSize
+			if fieldAlignment > 8 { fieldAlignment = 8 }
+			if part != nil { fieldSize = part.size; fieldAlignment = part.alignment }
+			if fieldAlignment > self.alignment { self.alignment = fieldAlignment }
+			self.size = (self.size + fieldAlignment - 1) / fieldAlignment * fieldAlignment
+			append(self.offsets, self.size)
+			if part != nil
+			{
+				for offset = part.floatOffsets { append(self.floatOffsets, self.size + offset) }
+				if !part.homogeneousFloat { self.homogeneousFloat = false }
+			}
+			else if t.kind == TK.Float { append(self.floatOffsets, self.size) }
+			else { self.homogeneousFloat = false }
+			self.size += fieldSize
+		}
+		if len(self.floatOffsets) > 4 { self.homogeneousFloat = false }
+		self.size = (self.size + self.alignment - 1) / self.alignment * self.alignment
+		self.indirect = self.size > 16 and !self.homogeneousFloat
+	}
+}
+
+extend class IrGen
+{
+	fn libraryCWord(t:SType) bool
+	{
+		ret LibraryWordType(t) or self.structIsClass(t)
+	}
+
+	fn libraryCTuple(sig:FnSig) bool
+	{
+		if !self.libraryCTuples or sig == nil { ret false }
+		needed = len(sig.resultNames) > 1
+		for name = sig.resultNames
+		{
+			t = self.typeFromTypeName(name)
+			if t.kind == TK.Struct and LibraryValueRecord(self.structs[t.name], self.structs) { needed = true }
+			else if !self.libraryCWord(t) { ret false }
+		}
+		for name = sig.paramNames
+		{
+			_, type = splitNameType(name)
+			t = self.typeFromTypeName(type)
+			if t.kind == TK.Struct and LibraryValueRecord(self.structs[t.name], self.structs) { needed = true }
+			else if !self.libraryCWord(t) { ret false }
+			else if t.kind == TK.Interface { needed = true }
+		}
+		ret needed
+	}
+
+	// Public C returns use packed integer words, up to four homogeneous doubles,
+	// or an x8 result pointer. Internal calls retain their ordinary Meh ABI.
+	fn emitLibraryCTuple(n:Node)
+	{
+		if len(n.text) == 0 or strbytes(n.text)[0] < 65 or strbytes(n.text)[0] > 90 { ret }
+		sig = self.libraryFunctionSignature(n)
+		if !self.libraryFunctionOwn(n) or !self.libraryCTuple(sig) { ret }
+		results = new([]SType)
+		for name = sig.resultNames { append(results, self.typeFromTypeName(name)) }
+		records = new([]StructInfo)
+		parts = new([]LibraryTupleLayout)
+		hasRecords = false
+		for t = results
+		{
+			info:StructInfo = nil
+			part:LibraryTupleLayout = nil
+			if t.kind == TK.Struct and LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				info = self.structs[t.name]
+				part = LibraryRecordLayout(info, self.structs)
+				hasRecords = true
+			}
+			append(records, info)
+			append(parts, part)
+		}
+		layout = new LibraryTupleLayout(results)
+		if hasRecords { layout.configure(results, parts) }
+		internalType = self.fnResultType(sig)
+		valueType = internalType
+		if hasRecords
+		{
+			valueType = self.libraryCResultType(results, records)
+		}
+		returnType = valueType
+		if layout.indirect { returnType = "void" }
+		else if (hasRecords or len(results) > 1) and !layout.homogeneousFloat
+		{
+			returnType = "i64"
+			if layout.size > 8 { returnType = "[2 x i64]" }
+		}
+		params = ""
+		arguments = ""
+		conversions = new([]string)
+		cleanup = new([]string)
+		if layout.indirect { params = "ptr sret(" + valueType + ") align 1 %result" }
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			_, type = splitNameType(sig.paramNames[i])
+			t = self.typeFromTypeName(type)
+			argument = self.llvmType(t) + " %arg" + i.str()
+			parameter = argument
+			if t.kind == TK.Struct and LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				parameter = self.libraryRecordParameter(t, i, sig, conversions, cleanup)
+			}
+			else if t.kind == TK.Interface
+			{
+				// C keeps this two-pointer aggregate together at the seventh
+				// register boundary; LLVM's raw struct argument would split it.
+				parameter = "[2 x ptr] %carg" + i.str()
+				buffer = "%argbuf" + i.str()
+				append(conversions, "  " + buffer + " = alloca [2 x ptr], align 8")
+				append(conversions, "  store [2 x ptr] %carg" + i.str() + ", ptr " + buffer + ", align 8")
+				append(conversions, "  %arg" + i.str() + " = load " + self.llvmType(t) + ", ptr " + buffer + ", align 8")
+			}
+			if len(params) > 0 { params += ", " }
+			if i > 0 { arguments += ", " }
+			params += parameter
+			arguments += argument
+		}
+		self.emit("define " + returnType + " " + self.irName("@" + self.libraryName + "." + n.text) + "(" + params + ") #0 {")
+		self.emitBlock("entry")
+		for conversion = conversions { self.emit(conversion) }
+		call = "  "
+		if len(results) > 0 { call += "%value = " }
+		self.emit(call + "call " + internalType + " " + self.userFunctionName(n.text, sig) + "(" + arguments + ")")
+		value = "%value"
+		if hasRecords { value = self.libraryRecordResults(sig, results, records, internalType, valueType) }
+		// Copy a borrowed record result before freeing its temporary C argument.
+		for operation = cleanup { self.emit(operation) }
+		if len(results) == 0 { self.emit("  ret void") }
+		else if layout.indirect
+		{
+			self.emit("  store " + valueType + " " + value + ", ptr %result, align 1")
+			self.emit("  ret void")
+		}
+		else if (!hasRecords and len(results) == 1) or layout.homogeneousFloat { self.emit("  ret " + valueType + " " + value) }
+		else
+		{
+			bytes = ((layout.size + 7) / 8 * 8).str()
+			self.emit("  %buffer = alloca [" + bytes + " x i8], align 8")
+			self.emit("  store [" + bytes + " x i8] zeroinitializer, ptr %buffer, align 8")
+			self.emit("  store " + valueType + " " + value + ", ptr %buffer, align 8")
+			self.emit("  %packed = load " + returnType + ", ptr %buffer, align 8")
+			self.emit("  ret " + returnType + " %packed")
+		}
+		self.emit("}")
+		self.emit("")
+	}
+}

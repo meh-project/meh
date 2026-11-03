@@ -1,0 +1,293 @@
+@mod mehc
+@inc arm64
+@dot strings
+
+// Only instructions with complete local effects enter this first machine
+// pass. Everything else is an opaque boundary, including labels, calls,
+// traps, atomics, address formation and coroutine/runtime transitions.
+class Arm64ReferenceMachineInstruction
+{
+	kind:Arm64MachineKind
+	text:string
+	fields:[]string
+	definition:string
+	use:string
+	stackOffset:int64
+	frameSize:int64
+	destination:arm64.Register
+	source:arm64.Register
+}
+
+// One function owns this working storage. Text and fields are immutable;
+// frame-dependent effects are decoded again after the frame changes.
+class Arm64ReferenceFunctionInstructions
+{
+	source:string
+	lines:[]string
+	decoded:map[string]Arm64ReferenceMachineInstruction
+	fn init()
+	{
+		self.lines = new([]string)
+		self.decoded = new(map[string]Arm64ReferenceMachineInstruction)
+	}
+}
+
+fn arm64ReferenceFunctionLines(assembly:string, info:Arm64ReferenceFunctionInstructions) []string
+{
+	if info != nil and info.source == assembly and len(info.lines) > 0 { ret info.lines }
+	lines = Split(assembly, "\n")
+	if info != nil
+	{
+		info.source = ""
+		info.lines = new([]string)
+		if len(lines) <= 8192 { info.source = assembly; info.lines = lines }
+	}
+	ret lines
+}
+
+// Register views share an identity for invalidation. Full-width forwarding
+// still requires the exact view, so a w write cannot justify an x load and a
+// scalar SIMD write invalidates every overlapping SIMD view.
+fn arm64ReferenceMachineRegisterIdentity(register:string) string
+{
+	if len(register) < 2 { ret "" }
+	// Emitted register names already have canonical decimal spelling. Avoid
+	// parsing and formatting them again; retain the general parser below.
+	length = len(register)
+	if length == 2 or length == 3
+	{
+		first = register[1]
+		last = register[length - 1]
+		if last >= 48 and last <= 57 and (length == 2 or (first >= 49 and first <= 51))
+		{
+			canonicalNumber = last - 48
+			if length == 3 { canonicalNumber += (first - 48) * 10 }
+			if canonicalNumber < 32
+			{
+				canonicalPrefix = register[0]
+				if canonicalPrefix == 120 or canonicalPrefix == 119
+				{
+					if canonicalNumber == 31 { ret "" }
+					if canonicalPrefix == 120 { ret register }
+					ret "x" + register[1:]
+				}
+				if canonicalPrefix == 118 { ret register }
+				if canonicalPrefix == 100 or canonicalPrefix == 115 or canonicalPrefix == 113 { ret "v" + register[1:] }
+			}
+		}
+	}
+	prefix = register[:1]
+	if prefix != "x" and prefix != "w" and prefix != "d" and prefix != "s" and prefix != "q" and prefix != "v" { ret "" }
+	number, valid = parseInt(register[1:])
+	if !valid or number < 0 or number > 31 { ret "" }
+	if prefix == "x" or prefix == "w"
+	{
+		if number == 31 { ret "" }
+		ret "x" + number.str()
+	}
+	ret "v" + number.str()
+}
+
+fn arm64ReferenceDecodeMachineInstruction(line:string, frameSize:int64) Arm64ReferenceMachineInstruction
+{
+	ret arm64ReferenceDecodeMachineFields(line, Fields(line), frameSize)
+}
+
+fn arm64ReferenceDecodeMachineFields(line:string, fields:[]string, frameSize:int64) Arm64ReferenceMachineInstruction
+{
+	i = new Arm64ReferenceMachineInstruction
+	i.text = line
+	i.fields = fields
+	i.frameSize = frameSize
+	if len(fields) < 2 { ret i }
+	op = fields[0]
+	destination = TrimSuffix(fields[1], ",")
+	identity = arm64ReferenceMachineRegisterIdentity(destination)
+	// XZR is an immutable full-word source, not an allocatable register.
+	if len(identity) == 0 and !(op == "str" and destination == "xzr") { ret i }
+	if (op == "ldr" or op == "str") and len(fields) == 4 and fields[2] == "[sp," and
+		HasPrefix(fields[3], "#") and HasSuffix(fields[3], "]") and
+		(destination[:1] == "x" or destination[:1] == "d")
+	{
+		offset, valid = parseInt(fields[3][1:len(fields[3]) - 1])
+		// The frame record and incoming/outgoing ABI storage are never inferred
+		// from arbitrary addresses. Only aligned, full-word current-frame slots
+		// are eligible; every other memory operation resets available values.
+		if !valid or offset < 0 or offset % 8 != 0 or offset + 8 > frameSize - 16 { ret i }
+		i.stackOffset = offset
+		if op == "ldr" { i.kind = Arm64MachineKind.Load; i.definition = destination }
+		else { i.kind = Arm64MachineKind.Store; i.use = destination }
+		ret i
+	}
+	if (op == "mov" or op == "fmov") and len(fields) == 3
+	{
+		source = fields[2]
+		if len(arm64ReferenceMachineRegisterIdentity(source)) > 0 and source[:1] == destination[:1]
+		{
+			i.kind = Arm64MachineKind.Copy
+			i.definition = destination
+			i.use = source
+			ret i
+		}
+	}
+	// These forms write only the named destination and possibly NZCV. We
+	// neither reorder them nor change flags. Unrecognised forms stay opaque.
+	if op == "mov" or op == "movz" or op == "movn" or op == "movk" or
+		op == "add" or op == "adds" or op == "sub" or op == "subs" or
+		op == "mul" or op == "madd" or op == "msub" or op == "sdiv" or op == "udiv" or
+		op == "and" or op == "ands" or op == "orr" or op == "eor" or op == "bic" or
+		op == "lsl" or op == "lsr" or op == "asr" or op == "neg" or op == "negs" or op == "mvn" or
+		op == "sxtb" or op == "sxth" or op == "sxtw" or op == "uxtb" or op == "uxth" or
+		op == "cset" or op == "csel" or op == "csneg" or
+		op == "fadd" or op == "fsub" or op == "fmul" or op == "fdiv" or op == "fneg" or
+		op == "fcvt" or op == "scvtf" or op == "ucvtf" or op == "fcvtzs" or op == "fcvtzu" or op == "fmov"
+	{
+		// SP-derived addresses can escape into memory or an unknown callee.
+		for field = fields { if field == "sp" or field == "sp," { ret i } }
+		i.kind = Arm64MachineKind.Pure
+		i.definition = destination
+	}
+	ret i
+}
+
+fn arm64ReferenceFunctionInstruction(line:string, frameSize:int64, info:Arm64ReferenceFunctionInstructions) Arm64ReferenceMachineInstruction
+{
+	if info == nil { ret arm64ReferenceDecodeMachineInstruction(line, frameSize) }
+	prior = info.decoded[line]
+	if prior != nil and prior.frameSize == frameSize { ret prior }
+	i:Arm64ReferenceMachineInstruction = nil
+	if prior != nil { i = arm64ReferenceDecodeMachineFields(line, prior.fields, frameSize) }
+	else { i = arm64ReferenceDecodeMachineInstruction(line, frameSize) }
+	// Replacing an existing entry is safe at the limit. New operands have a
+	// new text key, and excess entries use the original uncached decoder.
+	if prior != nil or len(info.decoded) < 8192 { info.decoded[line] = i }
+	ret i
+}
+
+fn arm64ReferenceFunctionFields(line:string, info:Arm64ReferenceFunctionInstructions) []string
+{
+	if info != nil
+	{
+		i = info.decoded[line]
+		if i != nil { ret i.fields }
+	}
+	ret Fields(line)
+}
+
+// Decode only within the allocator's existing work budget. Callers retain
+// the original assembly on failure; decoded storage belongs to one function.
+fn arm64ReferenceDecodeMachineFunction(assembly:string, frameSize:int64) []Arm64ReferenceMachineInstruction
+{
+	ret arm64ReferenceDecodeFunctionInstructions(assembly, frameSize, nil)
+}
+
+fn arm64ReferenceDecodeFunctionInstructions(assembly:string, frameSize:int64, info:Arm64ReferenceFunctionInstructions) []Arm64ReferenceMachineInstruction
+{
+	lines = arm64ReferenceFunctionLines(assembly, info)
+	if len(lines) > 8192 { ret new([]Arm64ReferenceMachineInstruction) }
+	instructions = new([]Arm64ReferenceMachineInstruction)
+	for line = lines { append(instructions, arm64ReferenceFunctionInstruction(line, frameSize, info)) }
+	ret instructions
+}
+
+class Arm64ReferenceMachineValue
+{
+	register:string
+	generation:int64
+	alternate:string
+	alternateGeneration:int64
+}
+
+// Extra carriers use the allocator's preserved scalar banks. A broader
+// scratch-source trial repeatedly regressed fanout in paired timings;
+// keep the original forwarding policy for those sources.
+fn arm64ReferenceMachinePreservedScalar(register:string) bool
+{
+	if len(register) < 2 { ret false }
+	number, valid = parseInt(register[1:])
+	ret valid and ((register[:1] == "x" and number >= 19 and number <= 27) or
+		(register[:1] == "d" and number >= 8 and number <= 15))
+}
+
+// Forward full-word stack values within straight-line regions. Stores remain
+// in place: ownership roots and destruction order do not depend on register
+// liveness. Unknown memory effects and every control-flow boundary forget all
+// facts, including calls that may suspend, relocate stacks or run cleanup.
+class Arm64ReferenceStackForwarder
+{
+	available:map[int64]Arm64ReferenceMachineValue
+	generations:map[string]int64
+	previous:Arm64ReferenceMachineInstruction
+	fn init()
+	{
+		self.available = new(map[int64]Arm64ReferenceMachineValue)
+		self.generations = new(map[string]int64)
+	}
+
+	// Return a known carrier and whether a full-width GPR load is redundant.
+	// Decisions use the original operation, even when its output becomes a copy.
+	fn step(i:Arm64ReferenceMachineInstruction) string, bool
+	{
+		prior = self.previous; self.previous = i
+		if i.kind == Arm64MachineKind.Boundary { self.available = new(map[int64]Arm64ReferenceMachineValue); ret "", false }
+		if i.kind == Arm64MachineKind.Store
+		{
+			value = new Arm64ReferenceMachineValue; value.register = i.use
+			value.generation = self.generations[arm64ReferenceMachineRegisterIdentity(i.use)]
+			if prior != nil and prior.kind == Arm64MachineKind.Copy and prior.definition == i.use and prior.use != i.use and arm64ReferenceMachinePreservedScalar(prior.use)
+			{
+				value.alternate = prior.use
+				value.alternateGeneration = self.generations[arm64ReferenceMachineRegisterIdentity(prior.use)]
+			}
+			self.available[i.stackOffset] = value; ret "", false
+		}
+		identity = arm64ReferenceMachineRegisterIdentity(i.definition); register = ""
+		if i.kind == Arm64MachineKind.Load
+		{
+			value = self.available[i.stackOffset]
+			if value != nil
+			{
+				if value.generation == self.generations[arm64ReferenceMachineRegisterIdentity(value.register)] { register = value.register }
+				else if len(value.alternate) > 0 and value.alternateGeneration == self.generations[arm64ReferenceMachineRegisterIdentity(value.alternate)] { register = value.alternate }
+			}
+			if len(register) == 0 or register[:1] != i.definition[:1] { register = "" }
+			else if register == i.definition and i.definition[:1] == "x" { ret register, true }
+		}
+		sourceGeneration = self.generations[arm64ReferenceMachineRegisterIdentity(i.use)]
+		self.generations[identity] += 1
+		if i.kind == Arm64MachineKind.Copy
+		{
+			for _, value = self.available
+			{
+				if value.register == i.use and value.generation == sourceGeneration
+				{
+					value.register = i.definition; value.generation = self.generations[identity]
+				}
+			}
+		}
+		if i.kind == Arm64MachineKind.Load
+		{
+			value = new Arm64ReferenceMachineValue; value.register = i.definition; value.generation = self.generations[identity]
+			self.available[i.stackOffset] = value
+		}
+		ret register, false
+	}
+}
+
+fn arm64ReferenceForwardFunctionStackValues(assembly:string, frameSize:int64, info:Arm64ReferenceFunctionInstructions) string
+{
+	forwarder = new Arm64ReferenceStackForwarder; pieces = new([]string)
+	for original = arm64ReferenceFunctionLines(assembly, info)
+	{
+		i = arm64ReferenceFunctionInstruction(original, frameSize, info)
+		register, omit = forwarder.step(i); if omit { continue }
+		line = original
+		if len(register) > 0
+		{
+			op = "mov"; if i.definition[:1] == "d" { op = "fmov" }
+			line = "  " + op + " " + i.definition + ", " + register
+		}
+		append(pieces, line)
+	}
+	ret Join(pieces, "\n")
+}

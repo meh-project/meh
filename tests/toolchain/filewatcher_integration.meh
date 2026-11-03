@@ -1,0 +1,163 @@
+@inc filewatcher
+@inc os
+
+fn require(condition:bool, message:string)
+{
+	if !condition
+	{
+		eprintln("filewatcher: {}", message)
+		exit(1)
+	}
+}
+
+fn expectEvent(w:filewatcher.Watcher, kind:int64, path:string, isDir:bool)
+{
+	for attempts = 0; attempts < 20; attempts += 1
+	{
+		event, e = w.Next(100)
+		if e != nil
+		{
+			eprintln("filewatcher: Next returned an error: {}", e)
+			exit(1)
+		}
+		if event == nil { continue }
+		if event.Kind != kind or event.Path != path { continue }
+		require(event.IsDir == isDir, "unexpected directory flag")
+		require(event.OldPath == "", "unexpected old event path")
+		require(!event.NeedsRescan, "unexpected rescan request")
+		ret
+	}
+	require(false, "expected event was not delivered for " + path)
+}
+
+fn drain(w:filewatcher.Watcher)
+{
+	for attempts = 0; attempts < 100; attempts += 1
+	{
+		event, e = w.Next(0)
+		require(e == nil, "drain returned an error")
+		if event == nil { ret }
+	}
+	require(false, "event queue did not drain")
+}
+
+fn main()
+{
+	cwd, e = os.Cwd()
+	require(e == nil, "read current directory")
+	base = cwd + "/.meh-filewatcher-" + os.Pid().str()
+	file = base + "/file"
+	child = base + "/child"
+	renamed = base + "/renamed"
+	nested = base + "/nested"
+	deep = nested + "/deep"
+	_ = os.RemoveDir(deep)
+	_ = os.Remove(nested)
+	_ = os.Remove(renamed)
+	_ = os.Remove(child)
+	_ = os.Remove(file)
+	_ = os.RemoveDir(base)
+	require(os.Mkdir(base, 0o755) == nil, "create test directory")
+	require(os.Writefile(file, "one") == nil, "create watched file")
+
+	watcher, e = filewatcher.New()
+	require(e == nil, "construct watcher")
+	require(watcher.Add(base + "/missing") != nil, "reject missing path")
+	require(watcher.Add(base) == nil, "add directory")
+	require(watcher.Add(base) != nil, "reject duplicate directory")
+	require(watcher.Add(file) == nil, "add regular file")
+	event, e = watcher.Next(0)
+	require(e == nil and event == nil, "empty poll is a timeout")
+	invalidEvent, invalidError = watcher.Next(-2)
+	require(invalidError != nil and invalidEvent == nil, "invalid timeout must be rejected")
+
+	require(os.Writefile(file, "two") == nil, "modify watched file")
+	expectEvent(watcher, filewatcher.Modified, file, false)
+	drain(watcher)
+
+	require(os.Writefile(child, "child") == nil, "create direct child")
+	expectEvent(watcher, filewatcher.Created, child, false)
+	require(os.Writefile(child, "changed") == nil, "modify direct child")
+	expectEvent(watcher, filewatcher.Modified, child, false)
+	drain(watcher)
+
+	require(os.Rename(child, renamed) == nil, "rename direct child")
+	event = nil
+	for attempts = 0; attempts < 20; attempts += 1
+	{
+		candidate, ce = watcher.Next(100)
+		if ce != nil
+		{
+			eprintln("filewatcher: rename Next returned an error: {}", ce)
+			exit(1)
+		}
+		if candidate != nil and ((candidate.Kind == filewatcher.Renamed and candidate.Path == renamed) or
+			(candidate.Kind == filewatcher.Removed and candidate.Path == child) or
+			(candidate.Kind == filewatcher.Created and candidate.Path == renamed))
+		{
+			event = candidate
+			break
+		}
+	}
+	require(event != nil, "expected rename event")
+	if event.Kind == filewatcher.Renamed
+	{
+		require(event.OldPath == child and event.Path == renamed, "paired rename paths")
+	}
+	else
+	{
+		require(event.Kind == filewatcher.Removed and event.Path == child, "unpaired rename removal")
+		expectEvent(watcher, filewatcher.Created, renamed, false)
+	}
+	drain(watcher)
+	require(os.Remove(renamed) == nil, "remove renamed child")
+	expectEvent(watcher, filewatcher.Removed, renamed, false)
+	drain(watcher)
+
+	require(os.Mkdir(nested, 0o755) == nil, "create direct directory child")
+	expectEvent(watcher, filewatcher.Created, nested, true)
+	require(os.Mkdir(deep, 0o755) == nil, "create nested child")
+	event, e = watcher.Next(20)
+	require(e == nil and event == nil, "nested changes are not reported")
+
+	require(watcher.Add(nested) == nil, "add second directory watch")
+	require(watcher.Remove(nested) == nil, "remove second directory watch")
+	require(watcher.Remove(file) == nil, "remove regular-file watch")
+	require(os.Writefile(file, "three") == nil, "modify directory child after file-watch removal")
+	expectEvent(watcher, filewatcher.Modified, file, false)
+	drain(watcher)
+	require(watcher.Add(file) == nil, "re-add regular-file watch")
+	require(os.Writefile(file, "four") == nil, "modify re-added watch")
+	expectEvent(watcher, filewatcher.Modified, file, false)
+
+	e = os.RemoveDir(deep)
+	if e != nil { eprintln("filewatcher: remove deep: {}", e); exit(1) }
+	e = os.RemoveDir(nested)
+	if e != nil { eprintln("filewatcher: remove nested: {}", e); exit(1) }
+	drain(watcher)
+	require(watcher.Remove(base) == nil, "remove root watch")
+	require(os.Writefile(base + "/after-remove", "ignored") == nil, "mutate after root removal")
+	event, e = watcher.Next(20)
+	require(e == nil and event == nil, "removed directory watch has no delivery")
+
+	// A watched directory that has been deleted can still be unregistered:
+	// the watch matches the lexical path Add stored, not a fresh realpath.
+	gone = base + "/gone"
+	_ = os.RemoveDir(gone)
+	require(os.Mkdir(gone, 0o755) == nil, "create removable directory")
+	require(watcher.Add(gone) == nil, "add removable directory")
+	require(os.RemoveDir(gone) == nil, "delete watched directory")
+	require(watcher.Remove(gone) == nil, "remove deleted watch")
+
+	require(watcher.Close() == nil, "close watcher")
+	require(watcher.Add(file) != nil, "Add after close")
+	require(watcher.Remove(file) != nil, "Remove after close")
+	event, e = watcher.Next(0)
+	require(e != nil and event == nil, "Next after close")
+	require(watcher.Close() != nil, "second close")
+
+	_ = os.Remove(base + "/after-remove")
+	_ = os.Remove(file)
+	_ = os.RemoveDir(base)
+	println("filewatcher ok")
+}

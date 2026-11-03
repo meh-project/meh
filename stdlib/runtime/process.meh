@@ -1,0 +1,302 @@
+@mod runtime
+
+// Process policy is implemented in Meh. Process creation, pipe setup, waiting
+// and stream capture all use the platform raw syscall layer.
+
+// ProcessWaitNoHang requests a non-blocking process wait.
+const ProcessWaitNoHang:uint64 = 1
+const ProcessWaitStopped:uint64 = 2
+const ProcessWaitContinued:uint64 = 8
+// ProcessWaitStillRunning identifies a standard-library constant.
+const ProcessWaitStillRunning:int64 = -1
+// ProcessCaptureLimit identifies a standard-library constant.
+const ProcessCaptureLimit:int64 = 67108864
+// ProcessPollInput identifies a standard-library constant.
+const ProcessPollInput:int64 = 1
+// ProcessPollError identifies a standard-library constant.
+const ProcessPollError:int64 = 8
+// ProcessPollHangup identifies a standard-library constant.
+const ProcessPollHangup:int64 = 16
+// ProcessPollInvalid identifies a standard-library constant.
+const ProcessPollInvalid:int64 = 32
+
+// Runs a process and returns [exit status, elapsed nanoseconds, peak RSS KiB].
+// wait4 writes the platform rusage record directly into raw storage; only the
+// ru_maxrss offset and its conversion to KiB are platform-specific.
+fn runtimeRunMeasured(args:[]string, timeoutMs:int64) []int64, error
+{
+	descriptors, spawnError = syscallProcessSpawn(args, false)
+	if spawnError != nil
+	{
+		ret new([]int64), spawnError
+	}
+	pid = descriptors[0]
+	status = rawAlloc(8)
+	usage = rawAlloc(160)
+	start = runtimeMonotonic()
+	exitcode:int64 = -1
+	timedOut = false
+	if timeoutMs <= 0
+	{
+		for
+		{
+			result = syscall(SyscallWait4, uint(pid), status, ProcessWaitNoHang, usage, 0, 0)
+			if result == pid
+			{
+				raw = int(rawLoad32(status, 0))
+				if processStatusTerminal(raw) { exitcode = processExitStatus(raw); break }
+			}
+			if result < 0 and result != -4
+			{
+				rawFree(status)
+				rawFree(usage)
+				if result != -10 { syscallProcessAbort(pid) }
+				ret new([]int64), syscallError(result)
+			}
+			sleep(2)
+		}
+	}
+	else
+	{
+		startedMs = clock()
+		for
+		{
+			result = syscall(SyscallWait4, uint(pid), status, ProcessWaitNoHang, usage, 0, 0)
+			if result == pid
+			{
+				raw = int(rawLoad32(status, 0))
+				if processStatusTerminal(raw) { exitcode = processExitStatus(raw); break }
+			}
+			if result < 0 and result != -4
+			{
+				rawFree(status)
+				rawFree(usage)
+				if result != -10 { syscallProcessAbort(pid) }
+				ret new([]int64), syscallError(result)
+			}
+			if clock() - startedMs >= timeoutMs
+			{
+				killResult = syscall(SyscallKill, uint(pid), 9, 0, 0, 0, 0)
+				if killResult < 0
+				{
+					rawFree(status)
+					rawFree(usage)
+					ret new([]int64), syscallError(killResult)
+				}
+				timedOut = true
+				exitcode = -1
+				for
+				{
+					waitResult = syscall(SyscallWait4, uint(pid), status, 0, usage, 0, 0)
+					if waitResult == -4 { continue }
+					if waitResult < 0
+					{
+						rawFree(status); rawFree(usage)
+						ret new([]int64), syscallError(waitResult)
+					}
+					if waitResult == pid and processStatusTerminal(int(rawLoad32(status, 0))) { break }
+				}
+				break
+			}
+			sleep(2)
+		}
+	}
+	elapsed = int(runtimeMonotonic() - start)
+	if elapsed < 0
+	{
+		elapsed = 0
+	}
+	rss:int64 = 0
+	if timedOut == false
+	{
+		rss = int(rawLoad64(usage, ProcessUsageRssOffset)) / ProcessUsageRssDivisor
+	}
+	rawFree(status)
+	rawFree(usage)
+	ret [exitcode, elapsed, rss], nil
+}
+
+// Signals do not complete a wait or transfer ownership of the child.
+fn processWaitSyscall(pid:int64, status:uint64, flags:uint64) int64
+{
+	result:int64 = -4
+	for result == -4
+	{
+		result = syscall(SyscallWait4, uint(pid), status, flags, 0, 0, 0)
+	}
+	ret result
+}
+
+fn processWaitRaw(pid:int64, nohang:bool) int64
+{
+	if !syscallNativeInt(pid) { ret -23 }
+	status = rawAlloc(8)
+	flags:uint64 = 0
+	if nohang
+	{
+		flags = ProcessWaitNoHang
+	}
+	result = processWaitSyscall(pid, status, flags)
+	if result < 0
+	{
+		rawFree(status)
+		// Keep the nonblocking sentinel distinct from a negative errno. The
+		// public API collapses both into -1, but timeout polling must retry
+		// only the former.
+		ret result - 1
+	}
+	if result == 0 and nohang
+	{
+		rawFree(status)
+		ret ProcessWaitStillRunning
+	}
+	value = int(rawLoad32(status, 0))
+	rawFree(status)
+	// Encode a successful raw wait status so status zero is not confused with
+	// wait4(WNOHANG)'s still-running result.
+	ret value + 1
+}
+
+// processWaitEvent returns a raw wait status plus one. Zero is reserved for
+// no-hang polling with no available state; negative values are errno values.
+fn processWaitEvent(pid:int64, flags:uint64) int64
+{
+	if !syscallNativeInt(pid) or flags > 4294967295 { ret -22 }
+	if (flags & ProcessWaitContinued) != 0 { flags = (flags & ~ProcessWaitContinued) | WaitContinuedFlag }
+	status = rawAlloc(8)
+	result = processWaitSyscall(pid, status, flags)
+	if result < 0
+	{
+		rawFree(status)
+		ret result
+	}
+	if result == 0
+	{
+		rawFree(status)
+		ret 0
+	}
+	value = int(rawLoad32(status, 0))
+	rawFree(status)
+	if value == WaitContinuedStatus { value = 0xffff }
+	ret value + 1
+}
+
+fn processExitStatus(status:int64) int64
+{
+	if (status & 0x7f) == 0
+	{
+		ret (status >> 8) & 255
+	}
+	if (status & 0x7f) != 0
+	{
+		ret 128 + (status & 127)
+	}
+	ret 0
+}
+
+fn processStatusTerminal(status:int64) bool
+{
+	ret (status & 127) != 127
+}
+
+// Preserve raw errno for owned-child callers, especially ECHILD: once another
+// observer reaped it, its numeric PID must no longer be signalled.
+fn processWaitTerminal(pid:int64) int64
+{
+	for
+	{
+		status = processWaitRaw(pid, true)
+		if status > 0 and processStatusTerminal(status - 1) { ret status }
+		if status < ProcessWaitStillRunning and status != -5 { ret status }
+		sleep(2)
+	}
+}
+
+fn processWait(pid:int64) int64
+{
+	status = processWaitTerminal(pid)
+	if status < 0 { ret -1 }
+	ret processExitStatus(status - 1)
+}
+
+fn processWaitTimeout(pid:int64, timeoutMs:int64) int64
+{
+	if timeoutMs <= 0
+	{
+		ret processWait(pid)
+	}
+	started = clock()
+	for
+	{
+		status = processWaitRaw(pid, true)
+		if status > 0 and processStatusTerminal(status - 1)
+		{
+			ret processExitStatus(status - 1)
+		}
+		if (status < ProcessWaitStillRunning and status != -5) or clock() - started >= timeoutMs
+		{
+			ret -1
+		}
+		sleep(2)
+	}
+}
+
+fn processCaptureAbort(pid:int64, outFd:int64, errFd:int64, failure:error) []string, error
+{
+	if outFd >= 0
+	{
+		syscallClose(outFd)
+	}
+	if errFd >= 0
+	{
+		syscallClose(errFd)
+	}
+	killResult = syscall(SyscallKill, uint(pid), 9, 0, 0, 0, 0)
+	if killResult >= 0 { processWait(pid) }
+	else { processWaitRaw(pid, true) }
+	ret new([]string), failure
+}
+
+fn processCaptureClose(fd:int64) error
+{
+	if fd < 0
+	{
+		ret nil
+	}
+	ret syscallClose(fd)
+}
+
+fn processCaptureWait(pid:int64) int64, error
+{
+	waited = processWaitTerminal(pid)
+	if waited < 0
+	{
+		if waited != -11 { syscallProcessAbort(pid) }
+		ret -1, error("os: process wait failed")
+	}
+	ret processExitStatus(waited - 1), nil
+}
+
+// Captures both child streams without allowing either pipe to fill. Polling,
+// output caps and wait policy remain ordinary Meh code.
+fn runtimeRunCapture(args:[]string) []string, error
+{
+	result, e = runtimeRunCaptureProgress(args, "")
+	ret result, e
+}
+
+// runtimeRunCaptureProgress is the capture path with an optional periodic
+// status line for long-running toolchain commands.  The child remains fully
+// drained, so the status path cannot hide linker diagnostics or deadlock on a
+// full stderr pipe.
+fn runtimeRunCaptureProgress(args:[]string, progress:string) []string, error
+{
+	_, forwardOutput = envGet("MEHK_FORWARD_STDERR")
+	plain, plainOutput = envGet("MEHK_PLAIN_OUTPUT")
+	orchestrator, isOrchestrator = envGet("MEHK_ORCHESTRATOR")
+	descriptors, spawnError = syscallProcessSpawn(args, true)
+	if spawnError != nil { ret new([]string), spawnError }
+	if len(descriptors) < 3 { ret new([]string), error("os: process capture returned invalid descriptors") }
+	ret runtimeCaptureProcess(descriptors[0], descriptors[1], descriptors[2], progress,
+		forwardOutput, plainOutput and plain == "1", isOrchestrator and orchestrator == "1")
+}

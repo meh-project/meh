@@ -1,0 +1,413 @@
+@mod bmp
+@inc image
+@inc io
+
+const bmpMaxInt64:int64 = 9223372036854775807
+const bmpErrorInput:string = "bmp: malformed input"
+const bmpErrorFormat:string = "bmp: unsupported BMP format"
+const bmpErrorDimensions:string = "bmp: invalid dimensions"
+const bmpErrorOverflow:string = "bmp: dimensions overflow"
+const bmpErrorLimit:string = "bmp: allocation limit must not be negative"
+const bmpErrorShortWrite:string = "bmp: writer made no progress"
+const bmpErrorNilImage:string = "bmp: image is nil"
+const bmpErrorEmptyImage:string = "bmp: BMP does not represent empty images"
+
+// bmpInfo is the checked subset of BMP metadata needed to decode one image.
+struct bmpInfo
+{
+	width:int64
+	height:int64
+	stride:int64
+	offset:int64
+	topDown:bool
+	bytesPerPixel:int64
+	opaque32:bool
+}
+
+// Decode decodes a supported BMP using image.New's default allocation limit.
+fn Decode(data:[]byte) image.Image, error
+{
+	info, e = bmpParse(data, true)
+	if e != nil { ret nil, e }
+	out, e = image.New(info.width, info.height)
+	if e != nil { ret nil, e }
+	decoded, e = bmpDecodeInto(data, info, out)
+	ret decoded, e
+}
+
+// DecodeLimit decodes a supported BMP whose owned RGBA8 allocation may not
+// exceed limit bytes.
+fn DecodeLimit(data:[]byte, limit:int64) image.Image, error
+{
+	if limit < 0 { ret nil, error(bmpErrorLimit) }
+	info, e = bmpParse(data, true)
+	if e != nil { ret nil, e }
+	out, e = image.NewLimit(info.width, info.height, limit)
+	if e != nil { ret nil, e }
+	decoded, e = bmpDecodeInto(data, info, out)
+	ret decoded, e
+}
+
+// DecodeReader buffers a supported BMP's encoded input up to io's default
+// read limit, then decodes it using image.New's default allocation limit.
+fn DecodeReader(reader:io.Reader) image.Image, error
+{
+	data, e = io.ReadAllBytes(reader)
+	if e != nil { ret nil, e }
+	decoded, e = Decode(data)
+	ret decoded, e
+}
+
+// DecodeReaderLimit buffers at most limit encoded bytes, then decodes with
+// the same limit for the owned RGBA8 allocation. Use DecodeLimit for byte
+// slices when only the decoded image limit needs controlling.
+fn DecodeReaderLimit(reader:io.Reader, limit:int64) image.Image, error
+{
+	if limit < 0 { ret nil, error(bmpErrorLimit) }
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil { ret nil, e }
+	decoded, e = DecodeLimit(data, limit)
+	ret decoded, e
+}
+
+// DecodeConfig validates a BMP header and returns its dimensions without
+// allocating pixels.
+fn DecodeConfig(data:[]byte) image.Config, error
+{
+	info, e = bmpParse(data, false)
+	if e != nil
+	{
+		empty = new image.Config
+		ret empty, e
+	}
+	out = new image.Config
+	out.width = info.width
+	out.height = info.height
+	ret out, nil
+}
+
+// DecodeConfigReader reads only the BMP file header and supported DIB header,
+// returning dimensions without allocating or consuming pixels. A forward-only
+// reader is left immediately after the 40-, 108- or 124-byte DIB header.
+fn DecodeConfigReader(reader:io.Reader) image.Config, error
+{
+	data, e = bmpReadExact(reader, 18)
+	if e != nil
+	{
+		empty = new image.Config
+		ret empty, e
+	}
+	magic, e = bmpGet16(data, 0)
+	if e != nil or magic != 0x4D42
+	{
+		empty = new image.Config
+		ret empty, error(bmpErrorInput)
+	}
+	dibSize, e = bmpGet32(data, 14)
+	if e != nil or (dibSize != 40 and dibSize != 108 and dibSize != 124)
+	{
+		empty = new image.Config
+		ret empty, error(bmpErrorFormat)
+	}
+	rest, e = bmpReadExact(reader, dibSize - 4)
+	if e != nil
+	{
+		empty = new image.Config
+		ret empty, e
+	}
+	for i = 0; i < len(rest); i += 1 { append(data, rest[i]) }
+	config, e = DecodeConfig(data)
+	ret config, e
+}
+
+// Encode encodes img as padded 24-bit BGR when it is opaque, or as canonical
+// 32-bit BMP V4 BGRA bitfields when it contains transparency.
+fn Encode(img:image.Image) []byte, error
+{
+	if img == nil { ret bytes(0), error(bmpErrorNilImage) }
+	if img.Width() == 0 or img.Height() == 0 { ret bytes(0), error(bmpErrorEmptyImage) }
+	pixels = img.Pixels()
+	hasAlpha = false
+	for at = 3; at < len(pixels); at += 4
+	{
+		if pixels[at] != 255
+		{
+			hasAlpha = true
+			break
+		}
+	}
+	bytesPerPixel:int64 = 3
+	dibSize:int64 = 40
+	compression:int64 = 0
+	if hasAlpha
+	{
+		bytesPerPixel = 4
+		dibSize = 108
+		compression = 3
+	}
+	rowRaw, ok = bmpCheckedMul(img.Width(), bytesPerPixel)
+	if !ok { ret bytes(0), error(bmpErrorOverflow) }
+	stride, ok = bmpPaddedStride(rowRaw)
+	if !ok { ret bytes(0), error(bmpErrorOverflow) }
+	pixelBytes, ok = bmpCheckedMul(stride, img.Height())
+	if !ok { ret bytes(0), error(bmpErrorOverflow) }
+	offset, ok = bmpCheckedAdd(14, dibSize)
+	if !ok { ret bytes(0), error(bmpErrorOverflow) }
+	fileSize, ok = bmpCheckedAdd(offset, pixelBytes)
+	if !ok { ret bytes(0), error(bmpErrorOverflow) }
+	out = bytes(fileSize)
+	put16(out, 0, 0x4D42)
+	put32(out, 2, fileSize)
+	put32(out, 10, offset)
+	put32(out, 14, dibSize)
+	put32(out, 18, img.Width())
+	put32(out, 22, img.Height())
+	put16(out, 26, 1)
+	put16(out, 28, bytesPerPixel * 8)
+	put32(out, 30, compression)
+	put32(out, 34, pixelBytes)
+	if hasAlpha
+	{
+		put32(out, 54, 0x00FF0000)
+		put32(out, 58, 0x0000FF00)
+		put32(out, 62, 0x000000FF)
+		put32(out, 66, 0xFF000000)
+	}
+	for row = 0; row < img.Height(); row += 1
+	{
+		sourceY = img.Height() - row - 1
+		sourceOffset = sourceY * img.Stride()
+		destinationOffset = offset + row * stride
+		for x = 0; x < img.Width(); x += 1
+		{
+			source = sourceOffset + x * 4
+			destination = destinationOffset + x * bytesPerPixel
+			out[destination] = pixels[source + 2]
+			out[destination + 1] = pixels[source + 1]
+			out[destination + 2] = pixels[source]
+			if hasAlpha { out[destination + 3] = pixels[source + 3] }
+		}
+	}
+	ret out, nil
+}
+
+// EncodeWriter writes the complete BMP encoding of img, handling short
+// writes from writer.
+fn EncodeWriter(writer:io.Writer, img:image.Image) error
+{
+	data, e = Encode(img)
+	if e != nil { ret e }
+	offset:int64 = 0
+	for offset < len(data)
+	{
+		part = bytesView(data, offset, len(data) - offset)
+		written, e = writer.write(part)
+		if e != nil { ret e }
+		if written <= 0 or written > len(part) { ret error(bmpErrorShortWrite) }
+		offset += written
+	}
+	ret nil
+}
+
+fn bmpDecodeInto(data:[]byte, info:bmpInfo, out:image.Image) image.Image, error
+{
+	pixelBytes, ok = bmpCheckedMul(info.stride, info.height)
+	if !ok { ret nil, error(bmpErrorOverflow) }
+	if pixelBytes > len(out.Pixels()) { ret nil, error(bmpErrorOverflow) }
+	raster = bytes(pixelBytes)
+	for row = 0; row < info.height; row += 1
+	{
+		sourceOffset = info.offset + row * info.stride
+		destinationRow = row
+		if !info.topDown { destinationRow = info.height - row - 1 }
+		destinationOffset = destinationRow * info.stride
+		for x = 0; x < info.stride; x += 1
+		{
+			raster[destinationOffset + x] = data[sourceOffset + x]
+		}
+	}
+	if info.opaque32
+	{
+		for y = 0; y < info.height; y += 1
+		{
+			for x = 0; x < info.width; x += 1
+			{
+				raster[y * info.stride + x * 4 + 3] = 255
+			}
+		}
+	}
+	surface, e = bmpSurface(raster, info)
+	if e != nil { ret nil, e }
+	e = out.CopyFrom(surface)
+	if e != nil { ret nil, e }
+	ret out, nil
+}
+
+fn bmpParse(data:[]byte, requirePixels:bool) bmpInfo, error
+{
+	empty = new bmpInfo
+	if len(data) < 18 { ret empty, error(bmpErrorInput) }
+	magic, e = bmpGet16(data, 0)
+	if e != nil or magic != 0x4D42 { ret empty, error(bmpErrorInput) }
+	declaredSize, e = bmpGet32(data, 2)
+	if e != nil { ret empty, error(bmpErrorInput) }
+	offset, e = bmpGet32(data, 10)
+	if e != nil { ret empty, error(bmpErrorInput) }
+	dibSize, e = bmpGet32(data, 14)
+	if e != nil { ret empty, error(bmpErrorInput) }
+	if dibSize != 40 and dibSize != 108 and dibSize != 124 { ret empty, error(bmpErrorFormat) }
+	headerEnd, ok = bmpCheckedAdd(14, dibSize)
+	if !ok or headerEnd > len(data) { ret empty, error(bmpErrorInput) }
+	width, e = bmpGetI32(data, 18)
+	if e != nil or width <= 0 { ret empty, error(bmpErrorDimensions) }
+	height, e = bmpGetI32(data, 22)
+	if e != nil or height == 0 { ret empty, error(bmpErrorDimensions) }
+	topDown = height < 0
+	if topDown { height = -height }
+	planes, e = bmpGet16(data, 26)
+	if e != nil or planes != 1 { ret empty, error(bmpErrorFormat) }
+	bits, e = bmpGet16(data, 28)
+	if e != nil { ret empty, error(bmpErrorInput) }
+	compression, e = bmpGet32(data, 30)
+	if e != nil { ret empty, error(bmpErrorInput) }
+	bytesPerPixel:int64 = 0
+	opaque32 = false
+	if bits == 24 and compression == 0
+	{
+		bytesPerPixel = 3
+	}
+	else if bits == 32 and compression == 0
+	{
+		bytesPerPixel = 4
+		opaque32 = true
+	}
+	else if bits == 32 and compression == 3 and (dibSize == 108 or dibSize == 124)
+	{
+		red, re = bmpGet32(data, 54)
+		green, ge = bmpGet32(data, 58)
+		blue, be = bmpGet32(data, 62)
+		alpha, ae = bmpGet32(data, 66)
+		if re != nil or ge != nil or be != nil or ae != nil or red != 0x00FF0000 or green != 0x0000FF00 or blue != 0x000000FF or alpha != 0xFF000000
+		{
+			ret empty, error(bmpErrorFormat)
+		}
+		bytesPerPixel = 4
+	}
+	else
+	{
+		ret empty, error(bmpErrorFormat)
+	}
+	rowRaw, ok = bmpCheckedMul(width, bytesPerPixel)
+	if !ok { ret empty, error(bmpErrorOverflow) }
+	stride, ok = bmpPaddedStride(rowRaw)
+	if !ok { ret empty, error(bmpErrorOverflow) }
+	pixelBytes, ok = bmpCheckedMul(stride, height)
+	if !ok { ret empty, error(bmpErrorOverflow) }
+	if offset < headerEnd { ret empty, error(bmpErrorInput) }
+	endOffset, ok = bmpCheckedAdd(offset, pixelBytes)
+	if !ok { ret empty, error(bmpErrorOverflow) }
+	if declaredSize != 0 and declaredSize < endOffset { ret empty, error(bmpErrorInput) }
+	if requirePixels
+	{
+		if declaredSize != 0 and declaredSize > len(data) { ret empty, error(bmpErrorInput) }
+		if endOffset > len(data) { ret empty, error(bmpErrorInput) }
+	}
+	out = new bmpInfo
+	out.width = width
+	out.height = height
+	out.stride = stride
+	out.offset = offset
+	out.topDown = topDown
+	out.bytesPerPixel = bytesPerPixel
+	out.opaque32 = opaque32
+	ret out, nil
+}
+
+fn bmpReadExact(reader:io.Reader, count:int64) []byte, error
+{
+	if count < 0 { ret bytes(0), error(bmpErrorInput) }
+	out = bytes(count)
+	offset:int64 = 0
+	for offset < count
+	{
+		part = bytesView(out, offset, count - offset)
+		amount, e = reader.read(part)
+		if e != nil { ret bytes(0), e }
+		if amount <= 0 or amount > len(part) { ret bytes(0), error(bmpErrorInput) }
+		offset += amount
+	}
+	ret out, nil
+}
+
+fn bmpSurface(data:[]byte, info:bmpInfo) image.Surface, error
+{
+	if info.bytesPerPixel == 3
+	{
+		surface, e = image.NewSurface(data, info.width, info.height, info.stride, image.PixelFormat.BGR8)
+		ret surface, e
+	}
+	surface, e = image.NewSurface(data, info.width, info.height, info.stride, image.PixelFormat.BGRA8)
+	ret surface, e
+}
+
+fn bmpGet16(data:[]byte, offset:int64) int64, error
+{
+	if !bmpHas(data, offset, 2) { ret 0, error(bmpErrorInput) }
+	ret int(data[offset]) | (int(data[offset + 1]) << 8), nil
+}
+
+fn bmpGet32(data:[]byte, offset:int64) int64, error
+{
+	if !bmpHas(data, offset, 4) { ret 0, error(bmpErrorInput) }
+	ret int(data[offset]) | (int(data[offset + 1]) << 8) | (int(data[offset + 2]) << 16) | (int(data[offset + 3]) << 24), nil
+}
+
+fn bmpGetI32(data:[]byte, offset:int64) int64, error
+{
+	value, e = bmpGet32(data, offset)
+	if e != nil { ret 0, e }
+	if value >= 2147483648 { value -= 4294967296 }
+	ret value, nil
+}
+
+fn put16(data:[]byte, offset:int64, value:int64)
+{
+	items = rawLoadPtr(rawAddr(data), 24)
+	rawStore8(items, offset, value)
+	rawStore8(items, offset + 1, value >> 8)
+}
+
+fn put32(data:[]byte, offset:int64, value:int64)
+{
+	items = rawLoadPtr(rawAddr(data), 24)
+	rawStore8(items, offset, value)
+	rawStore8(items, offset + 1, value >> 8)
+	rawStore8(items, offset + 2, value >> 16)
+	rawStore8(items, offset + 3, value >> 24)
+}
+
+fn bmpHas(data:[]byte, offset:int64, count:int64) bool
+{
+	ret offset >= 0 and count >= 0 and offset <= len(data) and count <= len(data) - offset
+}
+
+fn bmpCheckedMul(left:int64, right:int64) int64, bool
+{
+	if left < 0 or right < 0 { ret 0, false }
+	if left == 0 or right == 0 { ret 0, true }
+	if left > bmpMaxInt64 / right { ret 0, false }
+	ret left * right, true
+}
+
+fn bmpCheckedAdd(left:int64, right:int64) int64, bool
+{
+	if left < 0 or right < 0 or left > bmpMaxInt64 - right { ret 0, false }
+	ret left + right, true
+}
+
+fn bmpPaddedStride(rowBytes:int64) int64, bool
+{
+	padded, ok = bmpCheckedAdd(rowBytes, 3)
+	if !ok { ret 0, false }
+	ret (padded / 4) * 4, true
+}

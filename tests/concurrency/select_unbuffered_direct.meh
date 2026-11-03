@@ -1,0 +1,379 @@
+// Select/channel handoff coverage.  The cases deliberately use ordinary
+// senders and receivers so a parked select must be completed by the channel
+// operation which wakes it.
+@inc test
+
+class SelectMessage
+{
+	value:int64
+
+	fn init(value:int64) { self.value = value }
+}
+
+class DetachedSelectResult
+{
+	values:[]int64
+
+	fn init(values:[]int64) { self.values = values }
+}
+
+class DetachedSelectOwner
+{
+	results:chan[DetachedSelectResult]
+	completed:chan[int64]
+
+	fn init()
+	{
+		self.results = new(chan[DetachedSelectResult], 1)
+		self.completed = new(chan[int64], 1)
+	}
+}
+
+fn ordinarySender(c:chan[int64], ready:chan[int64], done:chan[int64], value:int64)
+{
+	ready <- 1
+	c <- value
+	done <- 1
+}
+
+fn ordinaryReceiver(c:chan[int64], ready:chan[int64], done:chan[int64])
+{
+	ready <- 1
+	v = <-c
+	done <- v
+}
+
+fn parkedReceiver(c:chan[int64], other:chan[int64], ready:chan[int64], done:chan[int64])
+{
+	ready <- 1
+	v = 0
+	select
+	{
+		case v = <-c: nil
+		case v = <-other: nil
+	}
+	done <- v
+}
+
+fn parkedSender(c:chan[int64], other:chan[int64], ready:chan[int64], done:chan[int64])
+{
+	ready <- 1
+	select
+	{
+		case c <- 23: nil
+		case other <- 29: nil
+	}
+	done <- 1
+}
+
+fn cancellableSelector(c:chan[int64], other:chan[int64], ready:chan[int64])
+{
+	ready <- 1
+	select
+	{
+		case <-c: nil
+		case <-other: nil
+	}
+}
+
+fn managedSender(c:chan[string], ready:chan[int64])
+{
+	ready <- 1
+	c <- "select-managed"
+}
+
+fn managedReceiver(c:chan[string], ready:chan[int64], done:chan[string])
+{
+	ready <- 1
+	done <- <-c
+}
+
+fn managedSelectSender(c:chan[string], other:chan[string], ready:chan[int64])
+{
+	ready <- 1
+	select
+	{
+		case c <- "managed-select-send": nil
+		case other <- "wrong": nil
+	}
+}
+
+fn checksumSender(c:chan[int64], other:chan[int64], done:chan[int64], count:int64)
+{
+	for i = 1; i <= count; i += 1
+	{
+		select
+		{
+			case c <- i: nil
+			case other <- i: nil
+		}
+	}
+	done <- 1
+}
+
+fn detachedResultProducer(results:chan[DetachedSelectResult], completed:chan[int64])
+{
+	results <- new DetachedSelectResult([17, 23, 29])
+	completed <- 1
+}
+
+fn launchDetachedResult(depth:int64, results:chan[DetachedSelectResult], completed:chan[int64])
+{
+	if depth > 0
+	{
+		launchDetachedResult(depth - 1, results, completed)
+		ret
+	}
+	task = co detachedResultProducer(results, completed)
+	detach(task)
+}
+
+fn testOrdinarySenderToSelectReceive(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	ready = new(chan[int64], 1)
+	done = new(chan[int64], 1)
+	co ordinarySender(c, ready, done, 41)
+	_ = <-ready
+	sleep(20)
+	v = 0
+	select
+	{
+		case v = <-c: nil
+		case <-other: t.fail("wrong select case")
+	}
+	t.expect(v == 41, "ordinary sender transfers directly to select receive")
+	t.expect(<-done == 1, "ordinary sender completes")
+}
+
+fn testOrdinaryReceiverToSelectSend(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	ready = new(chan[int64], 1)
+	done = new(chan[int64], 1)
+	co ordinaryReceiver(c, ready, done)
+	_ = <-ready
+	sleep(20)
+	select
+	{
+		case c <- 43: nil
+		case other <- 47: t.fail("wrong select case")
+	}
+	t.expect(<-done == 43, "ordinary receiver gets select send")
+}
+
+fn testParkedSelectSymmetry(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	ready = new(chan[int64], 1)
+	done = new(chan[int64], 1)
+	co parkedReceiver(c, other, ready, done)
+	_ = <-ready
+	sleep(20)
+	c <- 53
+	t.expect(<-done == 53, "ordinary sender wakes parked select receiver")
+
+	ready2 = new(chan[int64], 1)
+	done2 = new(chan[int64], 1)
+	co parkedSender(c, other, ready2, done2)
+	_ = <-ready2
+	sleep(20)
+	t.expect(<-c == 23, "ordinary receiver completes parked select sender")
+	t.expect(<-done2 == 1, "parked select sender completes")
+}
+
+fn testMergedFifo(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	ready = new(chan[int64], 3)
+	done = new(chan[int64], 3)
+	co ordinarySender(c, ready, done, 1)
+	_ = <-ready
+	sleep(20)
+	co parkedSender(c, other, ready, done)
+	_ = <-ready
+	sleep(20)
+	co ordinarySender(c, ready, done, 3)
+	_ = <-ready
+	sleep(20)
+	want = [1, 23, 3]
+	for i = 0; i < 3; i += 1
+	{
+		v = 0
+		select
+		{
+			case v = <-c: nil
+		}
+		t.expect(v == want[i], "merged sender queue preserves FIFO")
+		_ = <-done
+	}
+}
+
+fn testBufferedRefill(t:test.Tester)
+{
+	c = new(chan[int64], 1)
+	other = new(chan[int64])
+	ready = new(chan[int64], 1)
+	done = new(chan[int64], 1)
+	c <- 61
+	co ordinarySender(c, ready, done, 62)
+	_ = <-ready
+	sleep(20)
+	v = 0
+	select
+	{
+		case v = <-c: nil
+		case <-other: t.fail("buffered first case not ready")
+	}
+	t.expect(v == 61, "buffered select receives existing value first")
+	v = 0
+	select
+	{
+		case v = <-c: nil
+		case <-other: t.fail("buffer refill not ready")
+	}
+	t.expect(v == 62, "buffered select receives refilled value")
+	_ = <-done
+}
+
+fn testManagedString(t:test.Tester)
+{
+	c = new(chan[string])
+	other = new(chan[string])
+	ready = new(chan[int64], 1)
+	done = new(chan[string], 1)
+	co managedSender(c, ready)
+	_ = <-ready
+	sleep(20)
+	v = ""
+	select
+	{
+		case v = <-c: nil
+	}
+	done <- v
+	t.expect(<-done == "select-managed", "managed string select transfer")
+
+	ready2 = new(chan[int64], 1)
+	done2 = new(chan[string], 1)
+	co managedReceiver(c, ready2, done2)
+	_ = <-ready2
+	sleep(20)
+	co managedSelectSender(c, other, ready2)
+	_ = <-ready2
+	t.expect(<-done2 == "managed-select-send",
+		"managed select sender transfers to ordinary receiver")
+}
+
+fn testCloseAndDuplicateCleanup(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	ready = new(chan[int64], 1)
+	id = co cancellableSelector(c, other, ready)
+	_ = <-ready
+	sleep(20)
+	cancel(id)
+	wait(id)
+	close(c)
+	close(other)
+
+	closed = new(chan[int64])
+	open = new(chan[int64])
+	readyClose = new(chan[int64], 1)
+	doneClose = new(chan[int64], 1)
+	co parkedReceiver(closed, open, readyClose, doneClose)
+	_ = <-readyClose
+	sleep(20)
+	close(closed)
+	t.expect(<-doneClose == 0, "close wakes and resolves parked selector")
+	close(open)
+
+	d = new(chan[int64])
+	ready2 = new(chan[int64], 1)
+	done2 = new(chan[int64], 1)
+	co ordinarySender(d, ready2, done2, 71)
+	_ = <-ready2
+	sleep(20)
+	v = 0
+	select
+	{
+		case v = <-d: nil
+		case v = <-d: nil
+	}
+	t.expect(v == 71, "duplicate channel cases have one winner")
+	t.expect(<-done2 == 1, "duplicate channel sender completes")
+}
+
+fn testUnbufferedChecksum(t:test.Tester)
+{
+	c = new(chan[int64])
+	other = new(chan[int64])
+	done = new(chan[int64], 1)
+	count = 400
+	co checksumSender(c, other, done, count)
+	sum = 0
+	for i = 1; i <= count; i += 1
+	{
+		v = 0
+		select
+		{
+			case v = <-c: nil
+			case v = <-other: nil
+		}
+		sum += v
+	}
+	t.expect(sum == count * (count + 1) / 2, "unbuffered select checksum")
+	_ = <-done
+}
+
+fn testFreshClassSelectSend(t:test.Tester)
+{
+	messages = new(chan[SelectMessage], 1)
+	for i = 0; i < 200; i += 1
+	{
+		select
+		{
+			case messages <- new SelectMessage(i): nil
+		}
+		message:SelectMessage = nil
+		select
+		{
+			case message = <-messages: nil
+		}
+		t.expect(message.value == i, "fresh class select send preserves value")
+	}
+	close(messages)
+	free(messages)
+}
+
+fn testDeepDetachedFieldResult(t:test.Tester)
+{
+	owner = new DetachedSelectOwner
+	launchDetachedResult(48, owner.results, owner.completed)
+	t.expect(<-owner.completed == 1, "deep detached producer completes send")
+	received = false
+	total = 0
+	for attempt = 0; attempt < 1000 and !received; attempt += 1
+	{
+		result:DetachedSelectResult = nil
+		select
+		{
+			case result = <-owner.results:
+			{
+				total = result.values[0] + result.values[1] + result.values[2]
+				received = true
+			}
+			default: sleep(1)
+		}
+	}
+	t.expect(received, "deep detached result reaches channel field")
+	t.expect(total == 69, "detached class list field remains intact")
+	close(owner.results)
+	free(owner.results)
+	close(owner.completed)
+	free(owner.completed)
+}

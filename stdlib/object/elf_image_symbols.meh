@@ -1,0 +1,157 @@
+@mod object
+
+// ELFImageSymbol retains the mandatory null entry and native table indexes.
+// Info and other preserve every encoded binding/type/visibility bit.
+class ELFImageSymbol
+{
+	fileOffset:int64
+	nameOffset:int64
+	name:string
+	value:uint64
+	size:uint64
+	info:int64
+	other:int64
+	sectionIndexEncoded:int64
+	sectionIndex:int64
+}
+
+// ELFImageSymbolTable identifies its source section and linked string/index
+// tables. Symbols retain file order; extendedIndexes includes unused zeros.
+class ELFImageSymbolTable
+{
+	section:int64
+	stringsSection:int64
+	indexSection:int64
+	localCount:int64
+	dynamic:bool
+	dynamicTable:int64
+	fileOffset:uint64
+	size:uint64
+	entrySize:uint64
+	symbols:[]ELFImageSymbol
+	extendedIndexes:[]int64
+	fn init()
+	{
+		self.indexSection = -1; self.dynamicTable = -1; self.symbols = new([]ELFImageSymbol); self.extendedIndexes = new([]int64)
+	}
+}
+
+fn elfImageEntries(u:elfImageReader, section:ELFImageSection, minimum:int64) int64
+{
+	if (section.flags & uint64(0x800)) != 0 { u.reader.fail("compressed ELF table decoding is unsupported"); ret 0 }
+	if section.entrySize < uint64(minimum) or section.entrySize > uint64(9223372036854775807) or section.size % section.entrySize != 0
+	{ u.reader.fail("invalid ELF table entry size"); ret 0 }
+	count = section.size / section.entrySize
+	if count > uint64(u.remaining) { u.reader.fail("ELF table record limit exceeded"); ret 0 }
+	if !u.table(section.fileOffset, int64(count), int64(section.entrySize)) { ret 0 }
+	ret int64(count)
+}
+
+fn elfImageStringTable(u:elfImageReader, image:ELFImage, index:int64) ELFImageSection
+{
+	if index < 0 or index >= len(image.sections) { u.reader.fail("invalid ELF string-table section index"); ret nil }
+	strings = image.sections[index]
+	elfImageStringContents(u, strings)
+	if u.reader.err != nil { ret nil }
+	ret strings
+}
+
+fn elfImageStringContents(u:elfImageReader, strings:ELFImageSection)
+{
+	if strings.type != 3 or (strings.flags & uint64(0x800)) != 0
+	{ u.reader.fail("invalid or compressed ELF string table"); ret }
+	if !u.span(strings.fileOffset, strings.size) { ret }
+	elfStringContents(u.reader, int64(strings.fileOffset), int64(strings.size))
+}
+
+fn elfImageSymbol(u:elfImageReader, at:int64) ELFImageSymbol
+{
+	s = new ELFImageSymbol; s.fileOffset = at; s.nameOffset = u.n(at, 4)
+	if u.word == 4
+	{
+		s.value = u.u(at + 4, 4); s.size = u.u(at + 8, 4); s.info = u.n(at + 12, 1); s.other = u.n(at + 13, 1); s.sectionIndexEncoded = u.n(at + 14, 2)
+	}
+	else
+	{
+		s.info = u.n(at + 4, 1); s.other = u.n(at + 5, 1); s.sectionIndexEncoded = u.n(at + 6, 2)
+		s.value = u.u(at + 8, 8); s.size = u.u(at + 16, 8)
+	}
+	s.sectionIndex = s.sectionIndexEncoded; ret s
+}
+
+fn elfImageSymbolTable(u:elfImageReader, image:ELFImage, table:ELFImageSymbolTable, section:ELFImageSection) error
+{
+	r = u.reader; strings = elfImageStringTable(u, image, section.link)
+	if r.err != nil { ret r.err }
+	ret elfImageSymbolContents(u, image, table, section, strings)
+}
+
+fn elfImageSymbolContents(u:elfImageReader, image:ELFImage, table:ELFImageSymbolTable, section:ELFImageSection, strings:ELFImageSection) error
+{
+	r = u.reader
+	minimum:int64 = 16; if u.word == 8 { minimum = 24 }
+	count = elfImageEntries(u, section, minimum)
+	if r.err != nil { ret r.err }
+	if count == 0 or section.info > count { ret objectError("invalid ELF symbol-table count or local boundary") }
+	table.localCount = section.info; table.stringsSection = section.link
+	table.fileOffset = section.fileOffset; table.size = section.size; table.entrySize = section.entrySize
+	inferLocals = section.info < 0; seenGlobal = false
+	if inferLocals { table.localCount = count }
+	if table.indexSection >= 0
+	{
+		indexes = image.sections[table.indexSection]; indexCount = elfImageEntries(u, indexes, 4)
+		if r.err != nil { ret r.err }
+		if indexCount != count { ret objectError("ELF extended symbol-index count differs from symbol count") }
+		for i = 0; i < count; i += 1 { append(table.extendedIndexes, u.n(int64(indexes.fileOffset) + i * int64(indexes.entrySize), 4)) }
+	}
+	for i = 0; i < count; i += 1
+	{
+		s = elfImageSymbol(u, int64(section.fileOffset) + i * int64(section.entrySize))
+		s.name = elfStringAt(r, int64(strings.fileOffset), int64(strings.size), s.nameOffset)
+		if r.err != nil { ret r.err }
+		if i == 0 and (s.nameOffset != 0 or s.value != 0 or s.size != 0 or s.info != 0 or s.other != 0 or s.sectionIndexEncoded != 0)
+		{ ret objectError("invalid ELF null symbol") }
+		if inferLocals
+		{
+			if (s.info >> 4) != 0 and !seenGlobal { table.localCount = i; seenGlobal = true }
+			if seenGlobal and (s.info >> 4) == 0 { ret objectError("local ELF dynamic symbol follows nonlocal symbol") }
+		}
+		else if (i < table.localCount) != ((s.info >> 4) == 0) { ret objectError("invalid ELF symbol local/global boundary") }
+		if s.sectionIndexEncoded == 0xffff
+		{
+			if table.indexSection < 0 { ret objectError("missing extended ELF symbol indexes") }
+			s.sectionIndex = table.extendedIndexes[i]
+			if s.sectionIndex >= len(image.sections) { ret objectError("extended ELF symbol section exceeds table") }
+		}
+		else
+		{
+			if table.indexSection >= 0 and table.extendedIndexes[i] != 0 { ret objectError("nonzero unused extended ELF symbol index") }
+			if len(image.sections) > 0 and s.sectionIndex < 0xff00 and s.sectionIndex >= len(image.sections) { ret objectError("ELF symbol section exceeds table") }
+		}
+		append(table.symbols, s)
+	}
+	ret nil
+}
+
+fn elfImageSymbols(u:elfImageReader, image:ELFImage)
+{
+	extended = new(map[int64]int64)
+	for i, section = image.sections
+	{
+		if section.type != 18 { continue }
+		if section.link >= len(image.sections) or (image.sections[section.link].type != 2 and image.sections[section.link].type != 11)
+		{ u.reader.fail("invalid ELF extended-index symbol-table link"); ret }
+		_, duplicate = extended[section.link]
+		if duplicate { u.reader.fail("duplicate ELF extended symbol-index sections"); ret }
+		extended[section.link] = i
+	}
+	for i, section = image.sections
+	{
+		if section.type != 2 and section.type != 11 { continue }
+		table = new ELFImageSymbolTable; table.section = i; table.dynamic = section.type == 11
+		indexSection, found = extended[i]; if found { table.indexSection = indexSection }
+		e = elfImageSymbolTable(u, image, table, section)
+		if e != nil { u.reader.err = e; ret }
+		append(image.symbolTables, table)
+	}
+}

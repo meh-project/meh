@@ -1,0 +1,1721 @@
+// http: HTTP/1.1 client over the net and tls modules. get() and getBytes()
+// fetch a URL and return the response body, following redirects and decoding
+// content-length and chunked bodies; request() returns the full Response.
+// Each request uses a fresh connection with Connection: close, with a 30s
+// read/write deadline.
+@mod http
+@inc tls
+@inc net
+@inc os
+@inc io
+@inc crypto
+
+const httpMaxLine:int64 = 8192
+const httpMaxHeaders:int64 = 100
+const httpMaxHeaderBytes:int64 = 65536
+const httpMaxResponseBody:int64 = 67108864
+
+// Connection is the socket surface the http module needs; net.Conn and
+// tls.SecureConn both satisfy it.
+interface Connection
+{
+	fn read(buf:[]byte) int64, error
+	fn write(buf:[]byte) int64, error
+	fn writeStr(s:string) int64, error
+	fn close() error
+}
+
+// ResponseWriter is the server-side response surface. Headers must be set
+// before WriteHeader or the first body write.
+interface ResponseWriter
+{
+	// Header sets a response header before the response is committed.
+	fn Header(name:string, value:string)
+	// WriteHeader commits the response status and headers.
+	fn WriteHeader(status:int64) error
+	// Write writes response bytes.
+	fn Write(buf:[]byte) int64, error
+	// WriteString writes a response string.
+	fn WriteString(value:string) int64, error
+}
+
+// ConnHolder carries a Connection through function returns, which Meh's
+// codegen cannot yet do for an interface value directly.
+class ConnHolder
+{
+	conn:Connection
+	protocol:string
+	absoluteForm:bool
+	proxyAuthorization:string
+	fn init(c:Connection)
+	{
+		self.conn = c
+		self.protocol = ""
+		self.absoluteForm = false
+		self.proxyAuthorization = ""
+	}
+}
+
+// HttpProxy is the resolved HTTP proxy for one request. It is intentionally
+// private: proxy selection comes from the conventional environment variables.
+class HttpProxy
+{
+	host:string
+	port:int64
+	authorization:string
+	fn init()
+	{
+		self.host = ""
+		self.port = 80
+		self.authorization = ""
+	}
+}
+
+// HttpHeader is one case-insensitive HTTP header name and value pair.
+class HttpHeader
+{
+	name:string
+	value:string
+}
+
+// Response is the parsed result of a request.
+class Response
+{
+	status:int64
+	reason:string
+	headers:map[string]string
+	headerList:[]HttpHeader
+	body:string
+	Body:io.ReadCloser
+	url:string
+	keepAlive:bool
+}
+
+// Request describes an HTTP request.
+class Request
+{
+	method:string
+	url:string
+	version:string
+	path:string
+	query:QueryValues
+	params:RouteMatch
+	headers:map[string]string
+	// scope carries mutable per-request authentication, tracing, metadata and
+	// application state through the HTTP request lifecycle.
+	scope:map[string]any
+	body:string
+	headerList:[]HttpHeader
+	Body:io.ReadCloser
+	fn init()
+	{
+		self.method = ""
+		self.url = ""
+		self.version = "HTTP/1.1"
+		self.path = ""
+		self.query = new QueryValues
+		self.params = new RouteMatch
+		self.headers = new(map[string]string)
+		self.scope = new(map[string]any)
+		self.body = ""
+		self.headerList = new([]HttpHeader)
+		self.Body = nil
+	}
+	// SetHeader replaces a request header, preserving its wire-order position.
+	fn SetHeader(name:string, value:string)
+	{
+		if !httpValidHeader(name, value) { ret }
+		key = strings.ToLower(name)
+		self.headers[key] = value
+		for header = self.headerList
+		{
+			if header.name == key
+			{
+				header.value = value
+				ret
+			}
+		}
+		header = new HttpHeader
+		header.name = key
+		header.value = value
+		append(self.headerList, header)
+	}
+}
+
+// ServerWriter implements ResponseWriter over one HTTP connection.
+class ServerWriter
+{
+	conn:Connection
+	headers:map[string]string
+	headerList:[]HttpHeader
+	keepAlive:bool
+	head:bool
+	wroteHeader:bool
+	chunked:bool
+	closed:bool
+	status:int64
+	fn init(conn:Connection, keepAlive:bool, head:bool)
+	{
+		self.conn = conn
+		self.headers = new(map[string]string)
+		self.headerList = new([]HttpHeader)
+		self.keepAlive = keepAlive
+		self.head = head
+		self.wroteHeader = false
+		self.chunked = false
+		self.closed = false
+		self.status = 200
+	}
+	// Header sets a response header before the response is committed.
+	fn Header(name:string, value:string)
+	{
+		if self.wroteHeader
+		{
+			ret
+		}
+		self.setHeader(name, value)
+	}
+	fn setHeader(name:string, value:string)
+	{
+		if !httpValidHeader(name, value) { ret }
+		key = strings.ToLower(name)
+		self.headers[key] = value
+		for header = self.headerList
+		{
+			if header.name == key
+			{
+				header.value = value
+				ret
+			}
+		}
+		header = new HttpHeader
+		header.name = key
+		header.value = value
+		append(self.headerList, header)
+	}
+	// WriteHeader commits the response status and headers.
+	fn WriteHeader(status:int64) error
+	{
+		if self.closed
+		{
+			ret error("http: response is closed")
+		}
+		if self.wroteHeader
+		{
+			ret nil
+		}
+		if status < 100 or status > 599
+		{
+			ret error("http: invalid response status")
+		}
+		self.status = status
+		ret self.sendHeaders()
+	}
+	fn sendHeaders() error
+	{
+		if self.wroteHeader
+		{
+			ret nil
+		}
+		if self.headers["connection"] == ""
+		{
+			if self.keepAlive { self.setHeader("connection", "keep-alive") }
+			else { self.setHeader("connection", "close") }
+		}
+		if self.headers["content-length"] != "" and self.headers["transfer-encoding"] != ""
+		{
+			ret error("http: response has both content-length and transfer-encoding")
+		}
+		_, transferError = httpTransferEncoding(self.headers["transfer-encoding"])
+		if transferError != nil { ret transferError }
+		self.wroteHeader = true
+		bodyAllowed = self.status != 204 and self.status != 304 and !(self.status >= 100 and self.status < 200)
+		if bodyAllowed and !self.head and self.headers["content-length"] == "" and self.headers["transfer-encoding"] == ""
+		{
+			if self.keepAlive
+			{
+				self.chunked = true
+				self.setHeader("transfer-encoding", "chunked")
+			}
+			else
+			{
+				self.setHeader("connection", "close")
+			}
+		}
+		line = "HTTP/1.1 " + self.status.str() + " " + httpStatusReason(self.status) + "\r\n"
+		for header = self.headerList
+		{
+			if header.value != ""
+			{
+				line = line + httpHeaderName(header.name) + ": " + header.value + "\r\n"
+			}
+		}
+		line = line + "\r\n"
+		ret httpWriteString(self.conn, line)
+	}
+	// Write writes response bytes using the selected response framing.
+	fn Write(buf:[]byte) int64, error
+	{
+		if self.closed { ret 0, error("http: response is closed") }
+		if !self.wroteHeader
+		{
+			e = self.WriteHeader(200)
+			if e != nil { ret 0, e }
+		}
+		if self.head or len(buf) == 0 or self.status == 204 or self.status == 304
+		{
+			ret len(buf), nil
+		}
+		if self.chunked
+		{
+			e1 = httpWriteString(self.conn, httpHexString(len(buf)) + "\r\n")
+			if e1 != nil { ret 0, e1 }
+			n, e2 = httpWriteBytes(self.conn, buf)
+			if e2 != nil { ret n, e2 }
+			e3 = httpWriteString(self.conn, "\r\n")
+			ret n, e3
+		}
+		n, e = httpWriteBytes(self.conn, buf)
+		ret n, e
+	}
+	// WriteString writes a response string using the selected response framing.
+	fn WriteString(value:string) int64, error
+	{
+		match self.Write(strbytes(value))
+		{
+			Err(e): ret 0, e
+			OK(n): ret n, nil
+		}
+	}
+	fn finish() error
+	{
+		if self.closed { ret nil }
+		if !self.wroteHeader
+		{
+			e = self.WriteHeader(200)
+			if e != nil { self.closed = true; ret e }
+		}
+		if self.chunked
+		{
+			e = httpWriteString(self.conn, "0\r\n\r\n")
+			self.closed = true
+			ret e
+		}
+		self.closed = true
+		ret nil
+	}
+}
+
+fn httpWriteString(conn:Connection, value:string) error
+{
+	match conn.writeStr(value)
+	{
+		Err(e): ret e
+		OK(n): ret nil
+	}
+}
+
+fn httpWriteBytes(conn:Connection, value:[]byte) int64, error
+{
+	match conn.write(value)
+	{
+		Err(e): ret 0, e
+		OK(n): ret n, nil
+	}
+}
+
+fn httpHexString(value:int64) string
+{
+	if value == 0 { ret "0" }
+	digits = strbytes("0123456789abcdef")
+	out = new([]byte)
+	n = value
+	for n > 0
+	{
+		append(out, digits[n % 16])
+		n = n / 16
+	}
+	for i = 0; i < len(out) / 2; i += 1
+	{
+		j = len(out) - i - 1
+		t = out[i]
+		out[i] = out[j]
+		out[j] = t
+	}
+	ret str(out, 0, len(out))
+}
+
+fn httpHeaderName(name:string) string
+{
+	if name == "content-length" { ret "Content-Length" }
+	if name == "content-type" { ret "Content-Type" }
+	if name == "transfer-encoding" { ret "Transfer-Encoding" }
+	if name == "connection" { ret "Connection" }
+	if name == "location" { ret "Location" }
+	ret name
+}
+
+fn httpStatusReason(status:int64) string
+{
+	if status == 200 { ret "OK" }
+	if status == 201 { ret "Created" }
+	if status == 204 { ret "No Content" }
+	if status == 301 { ret "Moved Permanently" }
+	if status == 302 { ret "Found" }
+	if status == 303 { ret "See Other" }
+	if status == 304 { ret "Not Modified" }
+	if status == 400 { ret "Bad Request" }
+	if status == 401 { ret "Unauthorized" }
+	if status == 403 { ret "Forbidden" }
+	if status == 404 { ret "Not Found" }
+	if status == 405 { ret "Method Not Allowed" }
+	if status == 408 { ret "Request Timeout" }
+	if status == 413 { ret "Payload Too Large" }
+	if status == 500 { ret "Internal Server Error" }
+	if status == 501 { ret "Not Implemented" }
+	if status == 503 { ret "Service Unavailable" }
+	ret ""
+}
+
+// get fetches url and returns the response body as a string.
+fn get(url:string) string, error
+{
+	r, e = doRequest("GET", url, 0)
+	if e != nil
+	{
+		ret "", e
+	}
+	ret r.body, nil
+}
+
+// Get fetches url and returns the response body as a string.
+fn Get(url:string) string, error
+{
+	body, e = get(url)
+	ret body, e
+}
+
+// getWithStore fetches an HTTPS URL using an explicit certificate trust store.
+// Plain HTTP URLs ignore the store. The default get function remains backed by
+// the bundled roots for source compatibility.
+fn GetWithStore(url:string, store:crypto.TrustStore) string, error
+{
+	req = new Request
+	req.method = "GET"
+	req.url = url
+	r, e = doRequestRequestWithStore(req, 0, store)
+	if e != nil { ret "", e }
+	ret r.body, nil
+}
+
+// getBytes fetches url and returns the response body as raw bytes.
+fn getBytes(url:string) []byte, error
+{
+	r, e = doRequest("GET", url, 0)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	ret strbytes(r.body), nil
+}
+
+// request sends an HTTP request and returns the full response.
+fn request(req:Request) Response, error
+{
+	r, e = doRequestRequest(req, 0)
+	ret r, e
+}
+
+// Do sends an HTTP request and returns the full response.
+fn Do(req:Request) Response, error
+{
+	response, e = request(req)
+	ret response, e
+}
+
+// requestWithStore sends a request using an explicit certificate trust store
+// for HTTPS. It preserves the request API and redirect behaviour of request.
+fn RequestWithStore(req:Request, store:crypto.TrustStore) Response, error
+{
+	r, e = doRequestRequestWithStore(req, 0, store)
+	ret r, e
+}
+
+// RequestStream returns headers immediately and exposes the response body as
+// an io.ReadCloser. Unlike request(), it never buffers the response body or
+// applies httpMaxResponseBody; callers can stream large responses safely. It
+// honours http_proxy, https_proxy and all_proxy (and their uppercase forms),
+// plus no_proxy/NO_PROXY. HTTP proxies use absolute-form requests; HTTPS
+// uses CONNECT through an HTTP proxy.
+fn RequestStream(req:Request) Response, error
+{
+	r, e = doRequestStreamRequestWithStore(req, 0, nil)
+	ret r, e
+}
+
+// RequestStreamWithStore is RequestStream with an explicit HTTPS trust store.
+fn RequestStreamWithStore(req:Request, store:crypto.TrustStore) Response, error
+{
+	r, e = doRequestStreamRequestWithStore(req, 0, store)
+	ret r, e
+}
+
+// GetStream sends a GET request and returns its streaming response body.
+fn GetStream(url:string) Response, error
+{
+	req = new Request
+	req.method = "GET"
+	req.url = url
+	r, e = RequestStream(req)
+	ret r, e
+}
+
+// GetStreamWithStore sends a GET request with an explicit HTTPS trust store.
+fn GetStreamWithStore(url:string, store:crypto.TrustStore) Response, error
+{
+	req = new Request
+	req.method = "GET"
+	req.url = url
+	r, e = RequestStreamWithStore(req, store)
+	ret r, e
+}
+
+// Keep the private spellings for existing same-module callers.
+fn requestStream(req:Request) Response, error { r, e = RequestStream(req); ret r, e }
+fn getStream(url:string) Response, error { r, e = GetStream(url); ret r, e }
+
+// ServeConnection serves HTTP/1.1 requests on an accepted connection until it
+// closes or request framing requires closure. It runs synchronously and owns
+// the connection. Applications may obtain the direct peer address, configure
+// deadlines and enforce connection limits before handing the stream to HTTP.
+fn ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) error)
+{
+	serveConnection(conn, handler)
+}
+
+// Serve accepts HTTP/1.1 connections from listener and dispatches each
+// request to handler. Connections are processed concurrently with Meh
+// coroutines and remain alive when request/response framing permits it.
+fn Serve(listener:net.Listener, handler:fn (ResponseWriter, Request) error) error
+{
+	for
+	{
+		match listener.Accept()
+		{
+			Err(e):
+			{
+				if !listener.Open() { ret e }
+				continue
+			}
+			OK(c):
+			{
+				// Native socket reads may block an OS worker; keep the listener
+				// coroutine responsible for its accepted connection.
+				serveConnection(c, handler)
+			}
+		}
+	}
+	ret nil
+}
+
+// ListenAndServe is the plain-TCP server convenience wrapper. Use
+// tls.ListenTLS with ServeTLS to serve HTTPS.
+fn ListenAndServe(host:string, port:int64, handler:fn (ResponseWriter, Request) error) error
+{
+	listener, e = net.Listen(host, port, 128)
+	if e != nil
+	{
+		ret e
+	}
+	ret Serve(listener, handler)
+}
+
+// ServeTLS serves HTTP/1.1 or HTTP/2, selected by ALPN, over a TLS listener.
+// Plain HTTP serving remains available through Serve and ListenAndServe.
+fn ServeTLS(listener:tls.TlsListener, handler:fn (ResponseWriter, Request) error) error
+{
+	for
+	{
+		match listener.Accept()
+		{
+			Err(e):
+			{
+				if !listener.Open() { ret e }
+				println("http: TLS accept failed: " + e.str())
+				continue
+			}
+			OK(c):
+			{
+				// Native TLS reads may block an OS worker; keep the listener
+				// coroutine responsible for its accepted connection.
+				if c.SelectedProtocol() == "h2" { HTTP2ServeConnection(c, handler) }
+				else { serveConnection(c, handler) }
+			}
+		}
+	}
+	ret nil
+}
+
+// NewReverseProxyHandler returns an HTTP handler that forwards requests to a
+// configured HTTP upstream. Hop-by-hop headers are not copied across the
+// boundary. Upstream failures are reported as 502 responses.
+class ReverseProxyHandler
+{
+	upstream:string
+	fn init(upstreamURL:string)
+	{
+		self.upstream = strings.TrimSuffix(upstreamURL, "/")
+	}
+	// ServeHTTP provides a standard-library operation.
+	fn ServeHTTP(writer:ResponseWriter, incoming:Request) error
+	{
+		if self.upstream == "" { ret error("http: reverse proxy upstream is required") }
+		path = incoming.url
+		if path == "" { path = "/" }
+		if path[0] != 47 { path = "/" + path }
+		upstreamRequest = new Request
+		upstreamRequest.method = incoming.method
+		upstreamRequest.url = self.upstream + path
+		upstreamRequest.body = incoming.body
+		upstreamRequest.scope = incoming.scope
+		for header = incoming.headerList
+		{
+			if httpIsHopByHop(header.name) or header.name == "host"
+			{
+				continue
+			}
+			upstreamRequest.SetHeader(header.name, header.value)
+		}
+		response, e = request(upstreamRequest)
+		if e != nil
+		{
+			writer.Header("content-type", "text/plain")
+			writer.WriteHeader(502)
+			match writer.WriteString("bad gateway")
+			{
+				Err(we):
+				{
+				}
+				OK(n):
+				{
+				}
+			}
+			ret nil
+		}
+		for header = response.headerList
+		{
+			if !httpIsHopByHop(header.name) and header.name != "content-length"
+			{
+				writer.Header(header.name, header.value)
+			}
+		}
+		writer.Header("content-length", len(response.body).str())
+		writer.WriteHeader(response.status)
+		match writer.WriteString(response.body)
+		{
+			Err(we): ret we
+			OK(n): ret nil
+		}
+	}
+}
+
+// NewReverseProxyHandler provides a standard-library operation.
+fn NewReverseProxyHandler(upstream:string) ReverseProxyHandler
+{
+	ret new ReverseProxyHandler(upstream)
+}
+
+fn httpIsHopByHop(name:string) bool
+{
+	key = strings.ToLower(name)
+	ret key == "connection" or key == "keep-alive" or key == "proxy-authenticate"
+		or key == "proxy-authorization" or key == "te" or key == "trailer"
+		or key == "transfer-encoding" or key == "upgrade"
+}
+
+fn httpWriteError(conn:Connection, status:int64, message:string)
+{
+	eprintln("http: request rejected: " + message)
+	body = "Bad Request\n"
+	if status == 413 { body = "Request Entity Too Large\n" }
+	if status >= 500 { body = "Internal Server Error\n" }
+	text = "HTTP/1.1 " + status.str() + " " + httpStatusReason(status) + "\r\n"
+	text = text + "Content-Length: " + len(body).str() + "\r\nConnection: close\r\n\r\n" + body
+	httpWriteString(conn, text)
+	conn.close()
+}
+
+fn serveConnection(conn:Connection, handler:fn (ResponseWriter, Request) error)
+{
+	reader = new HttpReader(conn)
+	for
+	{
+		req, e, present = readServerRequest(reader)
+		if !present
+		{
+			conn.close()
+			ret
+		}
+		if e != nil
+		{
+			status = 400
+			if strings.HasPrefix(e.str(), "http: request body too large") { status = 413 }
+			httpWriteError(conn, status, e.str())
+			ret
+		}
+		connectionHeader = strings.ToLower(req.headers["connection"])
+		keepAlive = !strings.Contains(connectionHeader, "close")
+		if req.version == "HTTP/1.0"
+		{
+			keepAlive = strings.Contains(connectionHeader, "keep-alive")
+		}
+		writer = new ServerWriter(conn, keepAlive, req.method == "HEAD")
+		he = handler(writer, req)
+		if he != nil and !writer.wroteHeader
+		{
+			writer.Header("content-type", "text/plain")
+			writer.WriteHeader(500)
+			match writer.WriteString(he.str())
+			{
+				Err(writeError):
+				{
+				}
+				OK(written):
+				{
+				}
+			}
+			keepAlive = false
+		}
+		finishError = writer.finish()
+		if !keepAlive or writer.headers["connection"] == "close"
+		{
+			conn.close()
+			ret
+		}
+	}
+}
+
+fn readServerRequest(reader:HttpReader) Request, error, bool
+{
+	line = ""
+	match reader.readLine()
+	{
+		Err(le): ret nil, le, true
+		OK(firstLine): line = firstLine
+	}
+	line = strings.TrimSuffix(line, "\r")
+	if line == ""
+	{
+		ret nil, nil, false
+	}
+	fields = strings.Fields(line)
+	if len(fields) != 3 or fields[0] == "" or fields[2] != "HTTP/1.1" and fields[2] != "HTTP/1.0"
+	{
+		ret nil, error("http: invalid request line"), true
+	}
+	req = new Request
+	req.method = fields[0]
+	req.url = fields[1]
+	req.version = fields[2]
+	u, ue = ParseURL(req.url)
+	if ue != nil
+	{
+		ret nil, ue, true
+	}
+	req.path = u.path
+	req.query = u.Query
+	headerCount = 0
+	headerBytes = 0
+	for
+	{
+		headerLine = ""
+		match reader.readLine()
+		{
+			Err(he): ret nil, he, true
+			OK(nextLine): headerLine = nextLine
+		}
+		headerLine = strings.TrimSuffix(headerLine, "\r")
+		if headerLine == ""
+		{
+			if reader.eof { ret nil, error("http: unexpected end of headers"), true }
+			break
+		}
+		headerCount += 1
+		headerBytes += len(headerLine)
+		if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes
+		{
+			ret nil, error("http: request headers too large"), true
+		}
+		name, value, ok = parseHeader(headerLine)
+		if !ok or name == ""
+		{
+			ret nil, error("http: invalid request header"), true
+		}
+		key = strings.ToLower(name)
+		if key == "content-length" and req.headers[key] != "" and req.headers[key] != value
+		{
+			ret nil, error("http: conflicting content-length"), true
+		}
+		if key == "transfer-encoding" and req.headers[key] != "" and req.headers[key] != value
+		{
+			ret nil, error("http: conflicting transfer-encoding"), true
+		}
+		req.SetHeader(name, strings.Trim(value))
+	}
+	if req.version == "HTTP/1.1" and req.headers["host"] == ""
+	{
+		ret nil, error("http: HTTP/1.1 request missing Host"), true
+	}
+	if req.headers["content-length"] != "" and req.headers["transfer-encoding"] != ""
+	{
+		ret nil, error("http: both content-length and transfer-encoding"), true
+	}
+	chunked, transferError = httpTransferEncoding(req.headers["transfer-encoding"])
+	if transferError != nil { ret nil, transferError, true }
+	if chunked
+	{
+		body, be = readChunkedLimit(reader, 16777216)
+		if be != nil { ret nil, be, true }
+		req.body = body
+	}
+	else if req.headers["content-length"] != ""
+	{
+		n, ok = parseInt(req.headers["content-length"])
+		if !ok or n < 0 { ret nil, error("http: invalid content-length"), true }
+		if n > 16777216 { ret nil, error("http: request body too large"), true }
+		match reader.readN(n)
+		{
+			Err(be): ret nil, be, true
+			OK(body): req.body = body
+		}
+	}
+	req.Body = new HttpMemoryBody(req.body)
+	ret req, nil, true
+}
+
+class httpBodyReader
+{
+	body:io.ReadCloser
+	fn init(body:io.ReadCloser) { self.body = body }
+	fn read(buf:[]byte) int64, error
+	{
+		count, e = self.body.read(buf)
+		ret count, e
+	}
+}
+
+fn readAllBody(resp:Response) string, error
+{
+	if resp.Body == nil
+	{
+		ret resp.body, nil
+	}
+	s, e = io.ReadAll(new httpBodyReader(resp.Body))
+	if e != nil { ret s, e }
+	resp.body = s
+	ret s, resp.Body.close()
+}
+
+fn doRequestStreamRequestWithStore(req:Request, redirects:int64, store:crypto.TrustStore) Response, error
+{
+	if req.method == "" { req.method = "GET" }
+	if redirects > 5 { ret nil, error("http: too many redirects") }
+	scheme, host, port, path, ue = parseURL(req.url)
+	if ue != nil { ret nil, ue }
+	holder, ce = connectStreamWithStore(scheme, host, port, store)
+	if ce != nil { ret nil, ce }
+	conn = holder.conn
+	requestText = buildRequest(req, scheme, host, port, path, holder.absoluteForm, holder.proxyAuthorization)
+	match conn.writeStr(requestText)
+	{
+		Err(we):
+		{
+			conn.close()
+			ret nil, we
+		}
+		OK(n):
+		{
+		}
+	}
+	resp, re = readStreamResponse(conn, req.url, req.method)
+	if re != nil { ret nil, re }
+	loc = resp.headers["location"]
+	if isRedirect(resp.status) and loc != ""
+	{
+		closeError = resp.Body.close()
+		if closeError != nil { ret nil, closeError }
+		next, ne = httpRedirectRequest(req, resp.status, scheme, host, port, path, loc)
+		if ne != nil { ret nil, ne }
+		r, de = doRequestStreamRequestWithStore(next, redirects + 1, store)
+		ret r, de
+	}
+	ret resp, nil
+}
+
+// readResponseHead reads the final HTTP/1 response head. Informational
+// responses are consumed before the final response; upgrades are unsupported
+// because this client only implements HTTP/1 framing after the head.
+fn readResponseHead(br:HttpReader, url:string) Response, error
+{
+	for
+	{
+		statusLine = ""
+		match br.readLine()
+		{
+			Err(e): ret nil, e
+			OK(line): statusLine = line
+		}
+		if statusLine == "" and br.eof
+		{
+			ret nil, error("http: unexpected end of response")
+		}
+		code, reason, ok = parseStatus(statusLine)
+		if !ok { ret nil, error("http: invalid status line '" + statusLine + "'") }
+		if code == 101 { ret nil, error("http: protocol upgrades are unsupported") }
+		resp = new Response
+		resp.status = code
+		resp.reason = reason
+		resp.url = url
+		resp.headers = new(map[string]string)
+		resp.headerList = new([]HttpHeader)
+		headerCount = 0
+		headerBytes = 0
+		for
+		{
+			line = ""
+			match br.readLine()
+			{
+				Err(e): ret nil, e
+				OK(l): line = l
+			}
+			if strings.Trim(line) == ""
+			{
+				if br.eof { ret nil, error("http: unexpected end of headers") }
+				break
+			}
+			headerCount += 1
+			headerBytes += len(line)
+			if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes { ret nil, error("http: response headers too large") }
+			k, v, good = parseHeader(line)
+			if !good { ret nil, error("http: invalid response header") }
+			key = strings.ToLower(k)
+			value = strings.Trim(v)
+			if (key == "content-length" or key == "transfer-encoding") and resp.headers[key] != "" and resp.headers[key] != value
+			{
+				ret nil, error("http: conflicting response framing")
+			}
+			resp.headers[key] = value
+			h = new HttpHeader
+			h.name = key
+			h.value = value
+			append(resp.headerList, h)
+		}
+		if resp.headers["content-length"] != "" and resp.headers["transfer-encoding"] != ""
+		{
+			ret nil, error("http: response has both content-length and transfer-encoding")
+		}
+		_, transferError = httpTransferEncoding(resp.headers["transfer-encoding"])
+		if transferError != nil { ret nil, transferError }
+		if code < 100 or code >= 200 { ret resp, nil }
+	}
+}
+
+// readStreamResponse parses a response without reading its body. The body is
+// retained on the live connection for HttpBody, so large downloads remain
+// bounded by the caller's read buffer rather than response size.
+fn readStreamResponse(conn:Connection, url:string, method:string) Response, error
+{
+	br = new HttpReader(conn)
+	resp, headError = readResponseHead(br, url)
+	if headError != nil
+	{
+		conn.close()
+		ret nil, headError
+	}
+	chunked, transferError = httpTransferEncoding(resp.headers["transfer-encoding"])
+	if transferError != nil
+	{
+		conn.close()
+		ret nil, transferError
+	}
+	remaining = -1
+	if resp.headers["content-length"] != ""
+	{
+		remaining, good = parseInt(resp.headers["content-length"])
+		if !good or remaining < 0
+		{
+			conn.close()
+			ret nil, error("http: invalid content-length")
+		}
+	}
+	if !httpResponseHasBody(method, resp.status)
+	{
+		remaining = 0
+		chunked = false
+	}
+	resp.Body = new HttpBody(conn, br, remaining, chunked)
+	ret resp, nil
+}
+
+fn doRequest(method:string, url:string, redirects:int64) Response, error
+{
+	req = new Request
+	req.method = method
+	req.url = url
+	r, e = doRequestRequest(req, redirects)
+	ret r, e
+}
+
+fn doRequestRequest(req:Request, redirects:int64) Response, error
+{
+	r, e = doRequestRequestWithStore(req, redirects, nil)
+	ret r, e
+}
+
+fn doRequestRequestWithStore(req:Request, redirects:int64, store:crypto.TrustStore) Response, error
+{
+	if req.method == "" { req.method = "GET" }
+	// A bounded number of redirects; each hop opens a fresh connection.
+	if redirects > 5
+	{
+		ret nil, error("http: too many redirects")
+	}
+	scheme, host, port, path, ue = parseURL(req.url)
+	if ue != nil
+	{
+		ret nil, ue
+	}
+	holder, ce = connectWithStore(scheme, host, port, store)
+	if ce != nil
+	{
+		ret nil, ce
+	}
+	conn = holder.conn
+	defer conn.close()
+	if holder.protocol == "h2"
+	{
+		h2, h2e = HTTP2DoRequest(conn, req, httpURLAuthority(scheme, host, port), path, scheme == "https")
+		if h2e != nil { ret nil, h2e }
+		ret h2, nil
+	}
+	requestText = buildRequest(req, scheme, host, port, path, holder.absoluteForm, holder.proxyAuthorization)
+	match conn.writeStr(requestText)
+	{
+		Err(we): ret nil, we
+		OK(n):
+		{
+		}
+	}
+	br = new HttpReader(conn)
+	resp, headError = readResponseHead(br, req.url)
+	if headError != nil { ret nil, headError }
+	chunked, transferError = httpTransferEncoding(resp.headers["transfer-encoding"])
+	if transferError != nil { ret nil, transferError }
+	if !httpResponseHasBody(req.method, resp.status)
+	{
+		resp.body = ""
+	}
+	else if chunked
+	{
+		body, be = readChunkedLimit(br, httpMaxResponseBody)
+		if be != nil
+		{
+			ret nil, be
+		}
+		resp.body = body
+	}
+	else if resp.headers["content-length"] != ""
+	{
+		n, no = parseInt(resp.headers["content-length"])
+		if !no or n < 0
+		{
+			ret nil, error("http: invalid content-length '" + resp.headers["content-length"] + "'")
+		}
+		if n > httpMaxResponseBody
+		{
+			ret nil, error("http: response body too large")
+		}
+		body = ""
+		match br.readN(n)
+		{
+			Err(be): ret nil, be
+			OK(b): body = b
+		}
+		resp.body = body
+	}
+	else
+	{
+		body = ""
+		match br.readAllLimit(httpMaxResponseBody)
+		{
+			Err(be): ret nil, be
+			OK(b): body = b
+		}
+		resp.body = body
+	}
+	loc = resp.headers["location"]
+	if isRedirect(resp.status) and loc != ""
+	{
+		next, re = resolveURL(scheme, host, port, path, loc)
+		if re != nil
+		{
+			ret nil, re
+		}
+		re = CheckRedirectScheme(scheme, next)
+		if re != nil { ret nil, re }
+		nextScheme, nextHost, nextPort, _, ne = parseURL(next)
+		if ne != nil { ret nil, ne }
+		differentOrigin = strings.ToLower(scheme) != strings.ToLower(nextScheme) or host != nextHost or port != nextPort
+		nextReq = new Request
+		nextReq.method = req.method
+		nextReq.url = next
+		nextReq.body = req.body
+		nextReq.scope = req.scope
+		methodChanged = false
+		if (resp.status == 301 or resp.status == 302 or resp.status == 303) and req.method != "GET" and req.method != "HEAD"
+		{
+			nextReq.method = "GET"
+			nextReq.body = ""
+			methodChanged = true
+		}
+		for header = req.headerList
+		{
+			if differentOrigin and httpSensitiveRedirectHeader(header.name)
+			{
+				continue
+			}
+			if header.name == "content-length" and nextReq.body == ""
+			{
+				continue
+			}
+			if methodChanged and header.name == "content-type"
+			{
+				continue
+			}
+			nextReq.SetHeader(header.name, header.value)
+		}
+		r, de = doRequestRequestWithStore(nextReq, redirects + 1, store)
+		ret r, de
+	}
+	ret resp, nil
+}
+
+fn httpRedirectRequest(req:Request, code:int64, scheme:string, host:string, port:int64, path:string, loc:string) Request, error
+{
+	next, re = resolveURL(scheme, host, port, path, loc)
+	if re != nil { ret nil, re }
+	re = CheckRedirectScheme(scheme, next)
+	if re != nil { ret nil, re }
+	nextScheme, nextHost, nextPort, _, ne = parseURL(next)
+	if ne != nil { ret nil, ne }
+	differentOrigin = strings.ToLower(scheme) != strings.ToLower(nextScheme) or host != nextHost or port != nextPort
+	nextReq = new Request
+	nextReq.method = req.method
+	nextReq.url = next
+	nextReq.body = req.body
+	nextReq.scope = req.scope
+	methodChanged = false
+	if (code == 301 or code == 302 or code == 303) and req.method != "GET" and req.method != "HEAD"
+	{
+		nextReq.method = "GET"
+		nextReq.body = ""
+		methodChanged = true
+	}
+	for header = req.headerList
+	{
+		if differentOrigin and httpSensitiveRedirectHeader(header.name) { continue }
+		if header.name == "content-length" and nextReq.body == "" { continue }
+		if methodChanged and header.name == "content-type" { continue }
+		nextReq.SetHeader(header.name, header.value)
+	}
+	ret nextReq, nil
+}
+
+fn httpSensitiveRedirectHeader(name:string) bool
+{
+	key = strings.ToLower(name)
+	ret key == "authorization" or key == "proxy-authorization" or key == "cookie" or key == "set-cookie"
+}
+
+fn CheckRedirectScheme(originScheme:string, targetURL:string) error
+{
+	targetScheme, _, _, _, e = parseURL(targetURL)
+	if e != nil { ret e }
+	if strings.ToLower(originScheme) == "https" and strings.ToLower(targetScheme) == "http"
+	{
+		ret error("http: refusing HTTPS to HTTP redirect")
+	}
+	ret nil
+}
+
+fn connectWithStore(scheme:string, host:string, port:int64, store:crypto.TrustStore) ConnHolder, error
+{
+	h, e = connectWithProtocols(scheme, host, port, store, ["h2", "http/1.1"])
+	ret h, e
+}
+
+// Streaming requests are deliberately HTTP/1.1-only. The HTTP/2 response
+// reader is buffered today, so advertising h2 here would make a stream send
+// HTTP/1.1 bytes on an HTTP/2 connection.
+fn connectStreamWithStore(scheme:string, host:string, port:int64, store:crypto.TrustStore) ConnHolder, error
+{
+	h, e = connectWithProtocols(scheme, host, port, store, ["http/1.1"])
+	ret h, e
+}
+
+fn connectWithProtocols(scheme:string, host:string, port:int64, store:crypto.TrustStore, protocols:[]string) ConnHolder, error
+{
+	proxy, pe = httpProxyFor(scheme, host, port)
+	if pe != nil { ret nil, pe }
+	if proxy != nil
+	{
+		if scheme == "https"
+		{
+			raw, re = httpConnectProxy(proxy, host, port)
+			if re != nil { ret nil, re }
+			secure, se = tls.TlsClientWithALPN(raw, host, protocols, store)
+			if se != nil { ret nil, se }
+			holder = new ConnHolder(secure)
+			holder.protocol = secure.SelectedProtocol()
+			ret holder, nil
+		}
+		c, ce = net.DialTimeout(proxy.host, proxy.port, 30)
+		if ce != nil { ret nil, ce }
+		holder = new ConnHolder(c)
+		holder.absoluteForm = true
+		holder.proxyAuthorization = proxy.authorization
+		ret holder, nil
+	}
+	if scheme == "https"
+	{
+		secure, e = tls.TlsDialWithALPN(host, port, 30, protocols, store)
+		if e != nil { ret nil, e }
+		holder = new ConnHolder(secure)
+		holder.protocol = secure.SelectedProtocol()
+		ret holder, nil
+	}
+	c, e = net.DialTimeout(host, port, 30)
+	if e != nil { ret nil, e }
+	ret new ConnHolder(c), nil
+}
+
+fn httpProxyFor(scheme:string, host:string, port:int64) HttpProxy, error
+{
+	if httpNoProxy(host, port) { ret nil, nil }
+	value = httpProxyEnv(scheme)
+	if len(value) == 0 { ret nil, nil }
+	p, e = httpParseProxy(value)
+	ret p, e
+}
+
+fn httpProxyEnv(scheme:string) string
+{
+	name = scheme + "_proxy"
+	value = os.Envstr(name, "")
+	if len(value) > 0 { ret value }
+	value = os.Envstr(strings.ToUpper(name), "")
+	if len(value) > 0 { ret value }
+	value = os.Envstr("all_proxy", "")
+	if len(value) > 0 { ret value }
+	ret os.Envstr("ALL_PROXY", "")
+}
+
+fn httpNoProxy(host:string, port:int64) bool
+{
+	value = os.Envstr("no_proxy", "")
+	if len(value) == 0 { value = os.Envstr("NO_PROXY", "") }
+	if len(value) == 0 { ret false }
+	needle = strings.ToLower(host)
+	for raw = strings.Split(value, ",")
+	{
+		entry = strings.ToLower(strings.Trim(raw))
+		if entry == "" { continue }
+		if entry == "*" { ret true }
+		entryHost, entryPort, ok = httpProxyHostPort(entry, 0)
+		if !ok { continue }
+		if entryPort != 0 and entryPort != port { continue }
+		if strings.HasPrefix(entryHost, ".")
+		{
+			if needle == strings.DropPrefix(entryHost, ".") or strings.HasSuffix(needle, entryHost) { ret true }
+			continue
+		}
+		if needle == entryHost or strings.HasSuffix(needle, "." + entryHost) { ret true }
+	}
+	ret false
+}
+
+fn httpParseProxy(text:string) HttpProxy, error
+{
+	rest = strings.Trim(text)
+	if !httpSchemePrefix(rest, "http://") { ret nil, error("http: proxy must use http://") }
+	rest = rest[7:]
+	endPos = len(rest)
+	for i = 0; i < len(rest); i += 1
+	{
+		if rest[i] == 47 or rest[i] == 63 or rest[i] == 35
+		{
+			endPos = i
+			break
+		}
+	}
+	if endPos < len(rest) and str(strbytes(rest), endPos, len(rest) - endPos) != "/"
+	{
+		ret nil, error("http: proxy URL must not contain a path")
+	}
+	authority = str(strbytes(rest), 0, endPos)
+	if len(authority) == 0 { ret nil, error("http: proxy URL has no host") }
+	userInfo = ""
+	lastAt = -1
+	for i = 0; i < len(authority); i += 1
+	{
+		if authority[i] == 64 { lastAt = i }
+	}
+	if lastAt >= 0
+	{
+		userInfo = str(strbytes(authority), 0, lastAt)
+		authority = str(strbytes(authority), lastAt + 1, len(authority) - lastAt - 1)
+	}
+	host, port, ok = httpProxyHostPort(authority, 80)
+	if !ok { ret nil, error("http: invalid proxy URL") }
+	p = new HttpProxy
+	p.host = host
+	p.port = port
+	if len(userInfo) > 0
+	{
+		colon = -1
+		for i = 0; i < len(userInfo); i += 1
+		{
+			if userInfo[i] == 58 and colon < 0 { colon = i }
+		}
+		user = userInfo
+		password = ""
+		if colon >= 0
+		{
+			user = str(strbytes(userInfo), 0, colon)
+			password = str(strbytes(userInfo), colon + 1, len(userInfo) - colon - 1)
+		}
+		user, ue = httpDecode(user, false)
+		if ue != nil { ret nil, error("http: invalid proxy credentials") }
+		password, pe = httpDecode(password, false)
+		if pe != nil { ret nil, error("http: invalid proxy credentials") }
+		p.authorization = "Basic " + crypto.Base64Encode(strbytes(user + ":" + password))
+	}
+	ret p, nil
+}
+
+// httpProxyHostPort parses a proxy or NO_PROXY host, with an optional port.
+// IPv6 literals must be bracketed when a port is present.
+fn httpProxyHostPort(text:string, defaultPort:int64) string, int64, bool
+{
+	value = strings.Trim(text)
+	if len(value) == 0 { ret "", 0, false }
+	if value[0] == 91
+	{
+		endPos = strings.IndexOf(value, "]")
+		if endPos < 0 { ret "", 0, false }
+		host = str(strbytes(value), 1, endPos - 1)
+		if len(host) == 0 { ret "", 0, false }
+		if endPos + 1 == len(value) { ret host, defaultPort, true }
+		if value[endPos + 1] != 58 { ret "", 0, false }
+		port, ok = parseInt(str(strbytes(value), endPos + 2, len(value) - endPos - 2))
+		if !ok or port <= 0 or port > 65535 { ret "", 0, false }
+		ret host, port, true
+	}
+	colon = -1
+	for i = len(value) - 1; i >= 0; i -= 1
+	{
+		if value[i] == 58 { colon = i; break }
+	}
+	if colon < 0 { ret value, defaultPort, true }
+	host = str(strbytes(value), 0, colon)
+	port, ok = parseInt(str(strbytes(value), colon + 1, len(value) - colon - 1))
+	if len(host) == 0 or !ok or port <= 0 or port > 65535 { ret "", 0, false }
+	ret host, port, true
+}
+
+fn httpConnectProxy(proxy:HttpProxy, host:string, port:int64) net.Conn, error
+{
+	conn, e = net.DialTimeout(proxy.host, proxy.port, 30)
+	if e != nil { ret nil, e }
+	authority = httpAuthority(host, port)
+	request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\nProxy-Connection: keep-alive\r\n"
+	if len(proxy.authorization) > 0 { request = request + "Proxy-Authorization: " + proxy.authorization + "\r\n" }
+	request = request + "\r\n"
+	match conn.writeStr(request)
+	{
+		Err(we):
+		{
+			conn.close()
+			ret nil, we
+		}
+		OK(n):
+		{
+		}
+	}
+	br = new HttpReader(conn)
+	statusLine = ""
+	match br.readLine()
+	{
+		Err(re):
+		{
+			conn.close()
+			ret nil, re
+		}
+		OK(line): statusLine = line
+	}
+	status, reason, ok = parseStatus(statusLine)
+	if !ok or status < 200 or status >= 300
+	{
+		conn.close()
+		if !ok { ret nil, error("http: invalid proxy CONNECT response") }
+		ret nil, error("http: proxy CONNECT failed: " + status.str() + " " + reason)
+	}
+	headerCount = 0
+	headerBytes = 0
+	for
+	{
+		line = ""
+		match br.readLine()
+		{
+			Err(re):
+			{
+				conn.close()
+				ret nil, re
+			}
+			OK(l): line = l
+		}
+		if strings.Trim(line) == "" { break }
+		headerCount += 1
+		headerBytes += len(line)
+		if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes
+		{
+			conn.close()
+			ret nil, error("http: proxy CONNECT headers too large")
+		}
+		key, value, valid = parseHeader(line)
+		if !valid
+		{
+			conn.close()
+			ret nil, error("http: invalid proxy CONNECT header")
+		}
+		key = strings.ToLower(key)
+		if key == "transfer-encoding" and strings.Trim(value) != ""
+		{
+			conn.close()
+			ret nil, error("http: proxy CONNECT response has a body")
+		}
+		if key == "content-length"
+		{
+			length, valid = parseInt(strings.Trim(value))
+			if !valid or length != 0
+			{
+				conn.close()
+				ret nil, error("http: proxy CONNECT response has a body")
+			}
+		}
+	}
+	ret conn, nil
+}
+
+fn httpAuthority(host:string, port:int64) string
+{
+	text = host
+	if strings.Contains(host, ":") and !strings.HasPrefix(host, "[") { text = "[" + host + "]" }
+	ret text + ":" + port.str()
+}
+
+fn buildRequest(req:Request, scheme:string, host:string, port:int64, path:string, absoluteForm:bool, proxyAuthorization:string) string
+{
+	target = path
+	if absoluteForm { target = formatURL(scheme, host, port) + path }
+	text = req.method + " " + target + " HTTP/1.1\r\n"
+	if req.headers["host"] == ""
+	{
+		text = text + "Host: " + httpURLAuthority(scheme, host, port) + "\r\n"
+	}
+	else
+	{
+		text = text + "Host: " + req.headers["host"] + "\r\n"
+	}
+	for header = req.headerList
+	{
+		if header.name != "host" and header.name != "connection" and header.name != "content-length" and header.name != "proxy-authorization"
+		{
+			text = text + httpHeaderName(header.name) + ": " + header.value + "\r\n"
+		}
+	}
+	if len(proxyAuthorization) > 0 { text = text + "Proxy-Authorization: " + proxyAuthorization + "\r\n" }
+	if req.body != "" and req.headers["content-length"] == ""
+	{
+		text = text + "Content-Length: " + len(req.body).str() + "\r\n"
+	}
+	if req.headers["content-length"] != ""
+	{
+		text = text + "Content-Length: " + req.headers["content-length"] + "\r\n"
+	}
+	if req.headers["connection"] != ""
+	{
+		text = text + "Connection: " + req.headers["connection"] + "\r\n"
+	}
+	else
+	{
+		text = text + "Connection: close\r\n"
+	}
+	text = text + "\r\n" + req.body
+	ret text
+}
+
+// parseURL splits a URL into scheme, host, port (defaulted) and path.
+fn parseURL(url:string) string, string, int64, string, error
+{
+	u, e = ParseURL(url)
+	if e != nil
+	{
+		ret "", "", 0, "", e
+	}
+	path = u.path
+	if u.query != ""
+	{
+		path = path + "?" + u.query
+	}
+	ret u.scheme, u.host, u.port, path, nil
+}
+
+// parseStatus parses "HTTP/1.1 200 OK" into a code and reason.
+fn parseStatus(line:string) int64, string, bool
+{
+	line = strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(line, "HTTP/1.0 ") and !strings.HasPrefix(line, "HTTP/1.1 ")
+	{
+		ret 0, "", false
+	}
+	bs = strbytes(line)
+	sp1 = strings.IndexOf(line, " ")
+	if sp1 < 0
+	{
+		ret 0, "", false
+	}
+	tail = str(bs, sp1 + 1, len(bs) - sp1 - 1)
+	sp2 = strings.IndexOf(tail, " ")
+	codeStr = ""
+	if sp2 < 0
+	{
+		codeStr = tail
+	}
+	else
+	{
+		codeStr = str(strbytes(tail), 0, sp2)
+	}
+	if len(codeStr) != 3
+	{
+		ret 0, "", false
+	}
+	for i = 0; i < len(codeStr); i += 1
+	{
+		if codeStr[i] < 48 or codeStr[i] > 57 { ret 0, "", false }
+	}
+	code, ok = parseInt(codeStr)
+	if !ok or code < 100 or code > 599
+	{
+		ret 0, "", false
+	}
+	reason = ""
+	if sp2 >= 0
+	{
+		reason = strings.Trim(str(strbytes(tail), sp2 + 1, len(tail) - sp2 - 1))
+	}
+	ret code, reason, true
+}
+
+fn httpTransferEncoding(value:string) bool, error
+{
+	if value == "" { ret false, nil }
+	if strings.ToLower(strings.Trim(value)) != "chunked"
+	{
+		ret false, error("http: unsupported transfer encoding")
+	}
+	ret true, nil
+}
+
+fn httpResponseHasBody(method:string, status:int64) bool
+{
+	if strings.ToUpper(method) == "HEAD" { ret false }
+	if status >= 100 and status < 200 { ret false }
+	ret status != 204 and status != 304
+}
+
+// parseHeader splits a "Key: value" line into its trimmed parts.
+fn parseHeader(line:string) string, string, bool
+{
+	colon = strings.IndexOf(line, ":")
+	if colon < 0
+	{
+		ret "", "", false
+	}
+	bs = strbytes(line)
+	name = strings.Trim(str(bs, 0, colon))
+	value = strings.Trim(str(bs, colon + 1, len(bs) - colon - 1))
+	if !httpValidHeader(name, value)
+	{
+		ret "", "", false
+	}
+	ret name, value, true
+}
+
+fn httpValidHeader(name:string, value:string) bool
+{
+	if len(name) == 0 { ret false }
+	for i = 0; i < len(name); i += 1
+	{
+		c = int(name[i])
+		if c <= 32 or c >= 127 or c == 40 or c == 41 or c == 60 or c == 62 or c == 64 or c == 44 or c == 59 or c == 58 or c == 92 or c == 34 or c == 47 or c == 91 or c == 93 or c == 63 or c == 61 or c == 123 or c == 125
+		{
+			ret false
+		}
+	}
+	for i = 0; i < len(value); i += 1
+	{
+		c = int(value[i])
+		if c == 0 or c == 10 or c == 13 or c == 127 or (c < 32 and c != 9)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// readChunked decodes a Transfer-Encoding: chunked body from the reader.
+fn readChunked(r:HttpReader) string, error
+{
+	body, e = readChunkedLimit(r, 0)
+	ret body, e
+}
+
+fn readChunkedLimit(r:HttpReader, limit:int64) string, error
+{
+	out = ""
+	for
+	{
+		sizeLine = ""
+		match r.readLine()
+		{
+			Err(e): ret out, e
+			OK(l): sizeLine = l
+		}
+		sizeText = strings.Trim(sizeLine)
+		if len(sizeLine) > httpMaxLine { ret out, error("http: chunk line too long") }
+		semi = strings.IndexOf(sizeText, ";")
+		if semi >= 0 { sizeText = str(strbytes(sizeText), 0, semi) }
+		size, ok = strings.ParseHex(strings.Trim(sizeText))
+		if !ok
+		{
+			ret out, error("http: invalid chunk size '" + sizeLine + "'")
+		}
+		if size == 0
+		{
+			for
+			{
+				l = ""
+				match r.readLine()
+				{
+					Err(e): ret out, e
+					OK(x): l = x
+				}
+				if len(l) > httpMaxLine { ret out, error("http: trailer line too long") }
+				if strings.Trim(l) == ""
+				{
+					break
+				}
+			}
+			break
+		}
+		if limit > 0 and (size > limit or len(out) > limit - size)
+		{
+			ret out, error("http: request body too large")
+		}
+		chunk = ""
+		match r.readN(size)
+		{
+			Err(e): ret out, e
+			OK(c): chunk = c
+		}
+		match r.readN(2)
+		{
+			Err(e): ret out, e
+			OK(skip):
+			{
+				if skip != "\r\n" { ret out, error("http: invalid chunk terminator") }
+			}
+		}
+		out = out + chunk
+	}
+	ret out, nil
+}
+
+// isRedirect reports whether a status code is a followable redirect.
+fn isRedirect(code:int64) bool
+{
+	if code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+	{
+		ret true
+	}
+	ret false
+}
+
+// resolveURL resolves a Location header against the request's components.
+fn resolveURL(scheme:string, host:string, port:int64, path:string, loc:string) string, error
+{
+	if httpSchemePrefix(loc, "http://") or httpSchemePrefix(loc, "https://")
+	{
+		ret loc, nil
+	}
+	if strings.HasPrefix(loc, "//")
+	{
+		ret scheme + ":" + loc, nil
+	}
+	base = formatURL(scheme, host, port)
+	if strings.HasPrefix(loc, "/")
+	{
+		ret base + loc, nil
+	}
+	ret base + httpDirOf(path) + loc, nil
+}
+
+fn httpURLAuthority(scheme:string, host:string, port:int64) string
+{
+	hostText = host
+	if strings.Contains(host, ":") and !strings.HasPrefix(host, "[")
+	{
+		hostText = "[" + host + "]"
+	}
+	if (scheme == "https" and port != 443) or (scheme == "http" and port != 80)
+	{
+		hostText = hostText + ":" + port.str()
+	}
+	ret hostText
+}
+
+fn formatURL(scheme:string, host:string, port:int64) string
+{
+	ret scheme + "://" + httpURLAuthority(scheme, host, port)
+}
+
+// dirOf returns the directory portion of a path, including the trailing slash.
+fn httpDirOf(path:string) string
+{
+	bs = strbytes(path)
+	last = -1
+	for i = len(bs) - 1; i >= 0; i -= 1
+	{
+		if bs[i] == 47
+		{
+			last = i
+			break
+		}
+	}
+	if last <= 0
+	{
+		ret "/"
+	}
+	ret str(bs, 0, last + 1)
+}

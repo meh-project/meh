@@ -1,0 +1,177 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn selectInterface(t:SType, s:Arm64State) bool { ret t.kind == TK.Interface }
+fn selectSize(t:SType, s:Arm64State) int64 { if t.kind == TK.Tuple { ret t.width * 8 }; if t.kind == TK.Interface { ret 16 }; ret 8 }
+fn selectType(n:Node, s:Arm64State) SType { ret n.typ }
+fn selectSlot(s:Arm64State, name:string) int64 { ret s.locals[name] }
+fn selectCollection(t:SType, s:Arm64State) bool { ret t.kind == TK.List }
+fn selectClass(t:SType, s:Arm64State) bool { ret t.kind == TK.Class }
+fn selectRecord(t:SType, s:Arm64State) bool { ret t.kind == TK.Struct }
+fn selectString(t:SType) bool { ret t.kind == TK.Str }
+fn selectMarker(symbol:string, offset:int64) Arm64Code
+{
+	instructions, err = arm64ConstantInstructions(offset, 3); requireCode(err == nil, "select marker offset")
+	ret arm64CodeJoin([arm64CodeInstructions(instructions), arm64CallCode("_select_hook_" + symbol)])
+}
+fn selectDropInterface(s:Arm64State) Arm64Code { ret arm64CallCode("_select_hook_interface") }
+fn selectDropPair(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_select_hook_pair") }
+fn selectDropWide(t:SType, offset:int64, s:Arm64State) Arm64Code { ret selectMarker("wide", offset) }
+fn selectDropReference(t:SType, s:Arm64State) Arm64Code
+{
+	if t.name == "raw" { ret arm64CodeRaw("  nop\n") }
+	if t.name == "reject" { s.error = "select cleanup failed" }
+	ret arm64CallCode("_select_hook_reference")
+}
+fn selectPairNormalise(t:SType) Arm64Code { ret arm64CallCode("_select_hook_normalise_pair") }
+fn selectNormalise(t:SType) Arm64Code { ret arm64CallCode("_select_hook_normalise") }
+fn selectStorePair(t:SType, slot:int64, s:Arm64State) Arm64Code { ret selectMarker("store_pair", slot) }
+fn selectStoreWide(t:SType, offset:int64, s:Arm64State) Arm64Code { ret selectMarker("store_wide", offset) }
+fn selectDropSlot(t:SType, offset:int64, s:Arm64State) Arm64Code { ret selectMarker("drop_slot", offset) }
+fn selectClearSlot(s:Arm64State, slot:int64) Arm64Code { ret selectMarker("clear_slot", slot) }
+fn selectStatements(statements:[]Node, s:Arm64State, epilogue:string, breakLabel:string, continueLabel:string)
+{
+	requireCode(len(statements) == 1 and len(epilogue) == 0 and len(breakLabel) == 0 and len(continueLabel) == 0, "select receive uses ordinary assignment context")
+	assignment = statements[0]
+	requireCode(assignment.kind == N.Assign and len(assignment.parts) == 2 and assignment.parts[0].text == "destination" and assignment.parts[1].text == "probe.recv.value" and assignment.line == 42, "select receive preserves assignment and source location")
+	arm64AppendCode(s, arm64CallCode("_select_hook_assign"))
+}
+fn selectAddressText(base:int64, data:int64, register:int64) string
+{
+	ret "  ldr x9, [sp, #" + base.str() + "]\n  mov x0, #" + data.str() + "\n  add x" + register.str() + ", x9, x0\n"
+}
+fn selectMarkerText(symbol:string, offset:int64) string { ret "  mov x3, #" + offset.str() + "\n  bl _select_hook_" + symbol + "\n" }
+fn selectLoadText(base:int64, data:int64, pair:bool) string
+{
+	text = "  ldr x9, [sp, #" + base.str() + "]\n  ldr x0, [x9, #" + data.str() + "]\n"
+	if pair { text += "  ldr x1, [x9, #" + (data + 8).str() + "]\n" }; ret text
+}
+fn selectPayloadFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for symbol = ["chanSelectTwo", "chanSelect", "coroChannelForget", "coroChannelFree", "bufferFree", "mtxFree", "wgFree"] { reference += normaliseFunction(program, items, "_select_rt_" + symbol, new Arm64Code, "") }
+	for symbol = ["interface", "pair", "wide", "reference", "normalise_pair", "normalise", "store_pair", "store_wide", "drop_slot", "clear_slot", "assign"] { reference += normaliseFunction(program, items, "_select_hook_" + symbol, new Arm64Code, "") }
+	for base = [int64(0), int64(504), int64(32760)]
+	{
+		for data = [int64(0), int64(504), int64(65536)]
+		{
+			for register = [int64(0), int64(9), int64(10), int64(11)]
+			{
+				s = literalState(); code = arm64SelectPayloadAddressCode(base, data, register, s)
+				requireCode(len(s.error) == 0 and code.complete, "select payload address is structured")
+				reference += normaliseFunction(program, items, "_select_address_" + sequence.str(), code, selectAddressText(base, data, register)); sequence += 1
+			}
+		}
+	}
+	for base = [int64(0), int64(32744)]
+	{
+		s = literalState(); code = arm64SelectPairPayloadCode(base, 65536, s)
+		text = "  stp x0, x1, [sp, #-16]!\n" + selectAddressText(base + 16, 65536, 9) + "  ldp x10, x11, [sp], #16\n  stp x10, x11, [x9]\n"
+		requireCode(len(s.error) == 0 and code.complete, "select tuple packing accounts for temporary stack adjustment")
+		reference += normaliseFunction(program, items, "_select_pack_" + base.str(), code, text)
+	}
+	for descriptor = [int64(0), int64(32736)]
+	{
+		for sending = [false, true]
+		{
+			s = literalState(); text = selectAddressText(32760, 65536, 10)
+				if sending { text += "  mov x11, #1\n  str x11, [x9, #" + (descriptor + 8).str() + "]\n  str x10, [x9, #" + (descriptor + 16).str() + "]\n  str xzr, [x9, #" + (descriptor + 24).str() + "]\n" }
+				else { text += "  str xzr, [x9, #" + (descriptor + 8).str() + "]\n  str xzr, [x9, #" + (descriptor + 16).str() + "]\n  str x10, [x9, #" + (descriptor + 24).str() + "]\n" }
+				code = arm64SelectDescriptorCode(32760, 65536, descriptor, sending, s); requireCode(len(s.error) == 0 and code.complete, "select descriptor pointer fields remain structured")
+				reference += normaliseFunction(program, items, "_select_descriptor_" + sequence.str(), code, text); sequence += 1
+			}
+	}
+	for count = [int64(0), int64(1), int64(2), int64(3)]
+	{
+		for hasDefault = [false, true]
+		{
+			s = literalState(); flag = "0"; if hasDefault { flag = "1" }
+			text = "  ldr x0, [sp, #504]\n  mov x1, #" + flag + "\n  bl _select_rt_chanSelectTwo\n"
+			if count != 2 { text = "  mov x0, #" + count.str() + "\n  mov x1, x0\n  ldr x0, [sp, #504]\n  mov x2, #" + flag + "\n  bl _select_rt_chanSelect\n" }
+			reference += normaliseFunction(program, items, "_select_call_" + sequence.str(), arm64SelectCallCode(504, count, hasDefault, s), text); sequence += 1
+		}
+	}
+	for index = [int64(0), int64(1), int64(65536)]
+	{
+		s = literalState(); label = "Lselect_choice_" + index.str()
+		code = arm64CodeJoin([arm64SelectChoiceCode(index, label, s), arm64LabelCode(label)])
+		text = "  mov x9, x0\n  mov x0, #" + index.str() + "\n  cmp x9, x0\n  mov x0, x9\n  b.eq " + label + "\n" + label + ":\n"
+		reference += normaliseFunction(program, items, "_select_choice_" + index.str(), code, text)
+	}
+	for offset = [int64(1), int64(32768)]
+	{
+		s = literalState(); arm64SelectPayloadAddressCode(offset, 0, 0, s); requireCode(len(s.error) > 0, "select rejects invalid allocation homes")
+		s.error = ""; arm64SelectDescriptorCode(0, 0, offset, false, s); requireCode(len(s.error) > 0, "select rejects invalid descriptor offsets")
+	}
+	for register = [int64(-1), int64(31), int64(32)]
+	{
+		s = literalState(); code = arm64SelectPayloadAddressCode(0, 0, register, s)
+		requireCode(len(s.error) > 0 and len(code.parts) == 0, "select rejects invalid payload address registers")
+	}
+
+s = literalState(); arm64SelectPairPayloadCode(32752, 0, s); requireCode(len(s.error) > 0, "select pack rejects overflowing adjusted home")
+	ret reference
+}
+
+fn selectCleanupFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for mode = 0; mode < 14; mode += 1
+	{
+		element = new SType; kinds = [TK.Int, TK.Interface, TK.Tuple, TK.Tuple, TK.Tuple, TK.Tuple, TK.Buffer, TK.Mutex, TK.WaitGroup, TK.Str, TK.List, TK.Class, TK.Struct, TK.Float]
+		element.kind = kinds[mode]; element.width = 2
+		if mode == 3 or mode == 5 { element.ownership = "managed" }; if mode == 4 or mode == 5 { element.width = 3 }
+		for assigned = [false, true]
+		{
+			for selected = int64(-1); selected <= 1; selected += 1
+			{
+				s = literalState(); s.out = new Arm64Code; s.locals["probe"] = 1; s.locals["probe.recv.value"] = 4; s.scratchBase = 9
+				channel = new Node; channel.typ = new SType; channel.typ.element = element
+				send = new Node; send.text = "send"; send.parts = [channel]
+				recv = new Node; recv.text = "recv"; recv.text2 = "probe.recv"; recv.parts = [channel]; recv.line = 42
+				if assigned { target = new Node; target.text = "destination"; recv.extra = [target] }
+				otherwise = new Node; otherwise.text = "default"
+				n = new Node; n.text2 = "probe"; n.extra = [otherwise, send, otherwise, recv]
+				arm64SelectCleanup(n, selected, 2, s)
+				requireCode(s.out.complete and len(s.error) == 0, "select cleanup is structured for every payload and selection")
+				pair = mode == 1 or mode == 2 or mode == 3
+				text = selectAddressText(8, 64, 0) + "  bl _select_rt_coroChannelForget\n"
+				if selected != 0
+				{
+					load = selectLoadText(8, 64, pair)
+					if mode == 1 { text += load + "  bl _select_hook_interface\n" }
+					else if mode == 3 { text += load + "  bl _select_hook_pair\n" }
+					else if mode == 5 { text += selectAddressText(8, 64, 0) + selectMarkerText("wide", 72) }
+					else if mode >= 6 and mode <= 8 { symbols = ["bufferFree", "mtxFree", "wgFree"]; text += load + "  bl _select_rt_" + symbols[mode - 6] + "\n" }
+					else if mode >= 9 and mode <= 12 { text += load + "  bl _select_hook_reference\n" }
+				}
+				data = int64(80); if mode == 4 or mode == 5 { data = 88 }
+				text += selectAddressText(8, data, 0) + "  bl _select_rt_coroChannelForget\n"
+				if selected == 1
+				{
+					load = selectLoadText(8, data, pair)
+					if mode == 4 or mode == 5 { text += selectAddressText(8, data, 0) + selectMarkerText("store_wide", 32) }
+					else if mode == 3
+					{
+						text += load + "  bl _select_hook_normalise_pair\n"
+						if assigned { text += selectMarkerText("store_pair", 4) } else { text += "  bl _select_hook_pair\n" }
+					}
+					else if mode == 2 { text += load + "  bl _select_hook_normalise_pair\n  stp x0, x1, [sp, #32]\n" }
+					else { text += load + "  bl _select_hook_normalise\n  str x0, [sp, #32]\n" }
+					if mode == 1 { text += "  str x1, [sp, #40]\n" }
+					if assigned { text += "  bl _select_hook_assign\n" } else if mode == 5 { text += selectMarkerText("drop_slot", 32) }
+					text += selectMarkerText("clear_slot", 4)
+				}
+				text += "  ldr x0, [sp, #8]\n  bl _select_rt_coroChannelFree\n  str xzr, [sp, #8]\n"
+				reference += normaliseFunction(program, items, "_select_cleanup_" + sequence.str(), s.out, text); sequence += 1
+				if mode == 9
+				{
+					element.name = "raw"; s.out = new Arm64Code; arm64SelectCleanup(n, -1, 2, s); requireCode(!s.out.complete, "select preserves incomplete cleanup hooks")
+					element.name = "reject"; arm64SelectCleanup(n, -1, 2, s); requireCode(s.error == "select cleanup failed", "select preserves cleanup diagnostics"); element.name = ""
+				}
+			}
+		}
+	}
+	ret reference
+}

@@ -1,0 +1,177 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64ListAppendIndexedAddressCode(base:int64) Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.ADDReg; i.rd = arm64.GPR(13, 64); i.rn = arm64.GPR(base, 64); i.rm = arm64.GPR(10, 64); i.shift = 3
+	ret arm64CodeInstructions([i])
+}
+
+fn arm64ListAppendIndexedAccessCode(storing:bool) Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.LDR; if storing { i.opcode = arm64.STR }; i.rd = arm64.GPR(0, 64)
+	i.memory = new arm64.MemoryOperand(arm64.GPR(9, 64), arm64.RegisterOffset, 0)
+	i.memory.index = arm64.GPR(10, 64); i.memory.extension = arm64.UXTX; i.memory.scaled = true
+	ret arm64CodeInstructions([i])
+}
+
+fn arm64ListAppendCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	if len(n.parts) != 2
+	{
+		s.error = "append requires a list and one element in the Darwin/arm64 direct backend"
+		ret new Arm64Code
+	}
+	listType = arm64ExprType(n.parts[0], s)
+	elementType = arm64ListElementFor(listType, s)
+	if !arm64ReferenceListType(listType) or !arm64ListTypeFor(listType, s) or (arm64ABIWords(elementType) != 1 and !arm64InterfaceListElement(elementType, s) and elementType.kind != TK.Tuple) or !arm64ListElementAssignable(elementType, n.parts[1], s)
+	{
+		s.error = "Darwin/arm64 direct backend supports append to compatible one-word local lists only at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret new Arm64Code
+	}
+	borrowLiteral = arm64BorrowLiteralAppend(n, elementType, s)
+	isLocal = n.parts[0].kind == N.Name and arm64LocalNodeType(n.parts[0], s) != nil
+	globalKey = arm64GlobalKey(n.parts[0], s)
+	isGlobal = len(globalKey) > 0
+	isField = !isGlobal and n.parts[0].kind == N.Member and len(n.parts[0].parts) == 1
+	isIndexed = n.parts[0].kind == N.Index and len(n.parts[0].parts) == 2
+	isMapValue = false
+	if isIndexed { isMapValue = arm64MapType(arm64ExprType(n.parts[0].parts[0], s)) }
+	isListValue = isIndexed and !isMapValue
+	isExpression = !isLocal and !isGlobal and !isField and !isListValue and !isMapValue
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	fieldOffset = int64(0)
+	outerItemsOffset = int64(0)
+	outerIndexOffset = int64(0)
+	if isField
+	{
+		ownerType = arm64ExprType(n.parts[0].parts[0], s)
+		fieldIndex = arm64ClassField(ownerType, n.parts[0].text, s)
+		fieldInfo = arm64ClassInfo(ownerType, s)
+		if (!arm64ClassType(ownerType, s) and !arm64PlainStructType(ownerType, s)) or fieldInfo == nil or fieldIndex < 0 or !arm64ListTypeFor(fieldInfo.fields[fieldIndex].typ, s) or !arm64Assignable(fieldInfo.fields[fieldIndex].typ, listType, s)
+		{
+			fieldTypeName = "unresolved"
+			if fieldInfo != nil and fieldIndex >= 0 { fieldTypeName = fieldInfo.fields[fieldIndex].typ.name }
+			s.error = "Darwin/arm64 append requires a compatible class or record list field; found " + ownerType.name + "." + n.parts[0].text + " (field " + fieldTypeName + ", list " + listType.name + ") at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+		fieldOffset = arm64ClassFieldOffset(fieldInfo, fieldIndex, s)
+	}
+	if isListValue
+	{
+		outerType = arm64ExprType(n.parts[0].parts[0], s)
+		outerElementType = arm64ListElementFor(outerType, s)
+		if !arm64ReferenceListType(outerType) or !arm64ListTypeFor(outerType, s) or !arm64Assignable(outerElementType, listType, s) or !arm64IntegerType(arm64ExprType(n.parts[0].parts[1], s))
+		{
+			s.error = "Darwin/arm64 append through an index requires a compatible nested list and integer index; found '" + outerType.name + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+		outerItemsOffset = base + 24
+		outerIndexOffset = base + 32
+	}
+	code = new Arm64Code
+	if isMapValue { arm64CodeAppend(code, arm64MapReadCode(n.parts[0], s, depth + 1, false)) }
+	else if isListValue
+	{
+		arm64CodeAppend(code, arm64ListIndexAddressCode(n.parts[0], s, depth + 1, false, false))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.SP(64), outerItemsOffset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(10, 64), arm64.SP(64), outerIndexOffset, s))
+		if s.tsanUserFunction
+		{
+			arm64CodeAppend(code, arm64ListAppendIndexedAddressCode(9))
+			arm64CodeAppend(code, arm64TsanReadCode(8, arm64.GPR(13, 64), s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(13, 64), 0, s))
+		}
+		else { arm64CodeAppend(code, arm64ListAppendIndexedAccessCode(false)) }
+		if arm64OwnedListRead(n.parts[0], s)
+		{
+			outerBase = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(11, 64), arm64.SP(64), outerBase, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(11, 64), arm64.SP(64), base + 40, s))
+		}
+	}
+	else if isField
+	{
+		arm64CodeAppend(code, arm64ExpressionCode(n.parts[0].parts[0], s, depth + 1))
+		arm64CodeAppend(code, arm64ClassReceiverGuardCode(n.parts[0].parts[0], arm64.GPR(0, 64), n, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 24, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 24, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), fieldOffset, s))
+	}
+	else { arm64CodeAppend(code, arm64ExpressionCode(n.parts[0], s, depth + 1)) }
+	if len(s.error) > 0 { ret code }
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	// A fetched map value keeps the same descriptor when its items grow. Missing
+	// map values are not allocated, matching the LLVM append path.
+	if !isMapValue and !isExpression
+	{
+		ready = arm64Label(s)
+		arm64CodeAppend(code, arm64NonzeroBranchCode(arm64.GPR(0, 64), ready))
+		arm64CodeAppend(code, arm64ListEmptyCode(listType, s))
+		arm64CodeAppend(code, arm64TrackPoolValueCode(n, listType, s, depth))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+		if isLocal { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), arm64Slot(s, n.parts[0].text) * 8, s)) }
+		else if isGlobal { arm64CodeAppend(code, arm64GlobalStoreCode(globalKey, listType, s)) }
+		else if isListValue
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), outerItemsOffset, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.SP(64), outerIndexOffset, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s))
+			if s.tsanUserFunction
+			{
+				arm64CodeAppend(code, arm64ListAppendIndexedAddressCode(9))
+				arm64CodeAppend(code, arm64TsanWriteCode(8, arm64.GPR(13, 64), 1, s))
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(13, 64), 0, s))
+			}
+			else { arm64CodeAppend(code, arm64ListAppendIndexedAccessCode(true)) }
+		}
+		else
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 24, s))
+			if s.tsanUserFunction { arm64CodeAppend(code, arm64TsanWriteFieldCode(8, fieldOffset, 1, s)) }
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(9, 64), fieldOffset, s))
+		}
+		arm64CodeAppend(code, arm64LabelCode(ready))
+	}
+	if !borrowLiteral and !isMapValue and arm64ListOperationOwned(n.parts[0], s)
+	{
+		if isExpression { arm64CodeAppend(code, arm64OwnCollectionCode(n.parts[0], listType, s, depth + 1)) }
+		else { arm64CodeAppend(code, arm64RetainCollectionCode(listType, s, depth + 1)) }
+		if isField
+		{
+			cleanup = arm64ReleaseFieldParentCode(n.parts[0].parts[0], s)
+			if len(cleanup.parts) > 0 { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 24, s)); arm64CodeAppend(code, cleanup) }
+		}
+	}
+	if arm64InterfaceListElement(elementType, s) { arm64CodeAppend(code, arm64InterfaceListWordCode(n.parts[1], elementType, s, depth + 1)) }
+	else { arm64CodeAppend(code, arm64ListElementWordCode(n.parts[1], elementType, s, depth + 1)) }
+	if len(s.error) > 0 { ret code }
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 8, s))
+	if !(elementType.kind == TK.UInt and elementType.width == 8)
+	{
+		if arm64StringType(elementType) or arm64CollectionType(elementType) or arm64ClassType(elementType, s) or arm64PlainStructType(elementType, s)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 8, s))
+			arm64CodeAppend(code, arm64OwnStringCode(n.parts[1], elementType, s, depth + 1))
+			arm64CodeAppend(code, arm64OwnCollectionCode(n.parts[1], elementType, s, depth + 1))
+			arm64CodeAppend(code, arm64OwnClassCode(n.parts[1], elementType, s, depth + 1))
+			arm64CodeAppend(code, arm64OwnStructCode(n.parts[1], elementType, s, depth + 1))
+			if arm64PlainStructType(elementType, s) { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 8, s)) }
+		}
+	}
+	if len(s.error) > 0 { ret code }
+	arm64CodeAppend(code, arm64ListAppendStorageCode(elementType, s, depth))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	if isMapValue { arm64CodeAppend(code, arm64ReleaseCollectionTemporaryCode(n.parts[0], s)) }
+	else if !borrowLiteral and arm64ListOperationOwned(n.parts[0], s)
+	{
+		arm64CodeAppend(code, arm64ReleaseCollectionCode(listType, s))
+		if isListValue
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 40, s))
+			arm64CodeAppend(code, arm64ReleaseCollectionCode(arm64ExprType(n.parts[0].parts[0], s), s))
+		}
+	}
+	ret code
+}

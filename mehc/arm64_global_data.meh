@@ -1,0 +1,127 @@
+@mod mehc
+@dot compiler
+@inc arm64obj
+@inc floatbits
+
+// arm64GlobalInitialiser folds scalar integer bits without an assembly spelling.
+// Keep the existing signed arithmetic rules; unsigned language conversions and
+// nonconstant expressions continue to be handled by startup code.
+fn arm64GlobalInitialiser(n:Node, t:SType) uint64, bool
+{
+	if n == nil { ret uint64(0), true }
+	if t.kind == TK.Bool and n.kind == N.BoolLit { if n.value != 0 { ret uint64(1), true }; ret uint64(0), true }
+	if arm64IntegerType(t) and n.kind == N.IntLit { ret uint64(n.value), true }
+	if arm64IntegerType(t) and n.kind == N.RuneLit { ret uint64(DecodeRuneLiteral(n.text)), true }
+	if n.kind == N.Unary and len(n.parts) == 1
+	{
+		value, ok = arm64GlobalInitialiser(n.parts[0], t)
+		if !ok { ret uint64(0), false }
+		if n.text == "-" and arm64IntegerType(t) { ret uint64(0) - value, true }
+		if n.text == "!" and t.kind == TK.Bool { if value == uint64(0) { ret uint64(1), true }; ret uint64(0), true }
+	}
+	if arm64IntegerType(t) and n.kind == N.Binary and len(n.parts) == 2
+	{
+		left, leftOK = arm64GlobalInitialiser(n.parts[0], t)
+		right, rightOK = arm64GlobalInitialiser(n.parts[1], t)
+		if leftOK and rightOK
+		{
+			lhs = int64(left); rhs = int64(right)
+			match n.text
+			{
+				case "+": ret left + right, true
+				case "-": ret left - right, true
+				case "*": ret left * right, true
+				case "/":
+					if rhs != 0
+					{
+						if lhs == -9223372036854775808 and rhs == -1 { ret left, true }
+						ret uint64(lhs / rhs), true
+					}
+				case "%":
+					if rhs != 0
+					{
+						if lhs == -9223372036854775808 and rhs == -1 { ret uint64(0), true }
+						ret uint64(lhs % rhs), true
+					}
+				case "&": ret left & right, true
+				case "|": ret left | right, true
+				case "^": ret left ^ right, true
+				case "<<": if rhs >= 0 and rhs < 64 { ret left << right, true }
+				case ">>": if rhs >= 0 and rhs < 64 { ret uint64(lhs >> right), true }
+			}
+		}
+	}
+	ret uint64(0), false
+}
+
+// Resolve analysed constant bindings before applying the existing scalar
+// arithmetic rules. Do not inspect the last emitted function's local scope or
+// mutate shared declarations. An active path rejects recursive definitions.
+fn arm64NamedGlobalInitialiser(n:Node, t:SType, s:Arm64State, active:map[string]bool) uint64, bool
+{
+	if n == nil { ret uint64(0), true }
+	if n.boundGlobal != "" { ret uint64(0), false }
+	if n.boundEnum != ""
+	{
+		key = arm64EnumKey(n, s)
+		if key != "" and arm64IntegerType(t) { ret uint64(s.enumValues[key]), true }
+		ret uint64(0), false
+	}
+	if n.kind == N.Name or n.kind == N.Member
+	{
+		declaration = s.constantNodes[n.text]
+		if declaration == nil or len(declaration.parts) != 1 or active[n.text] { ret uint64(0), false }
+		active[n.text] = true
+		value, folded = arm64NamedGlobalInitialiser(declaration.parts[0], t, s, active)
+		delete(active, n.text)
+		ret value, folded
+	}
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64NamedGlobalInitialiser(n.parts[0], t, s, active) }
+	if (n.kind == N.Unary and len(n.parts) == 1) or (n.kind == N.Binary and len(n.parts) == 2)
+	{
+		expression = new Node(n.kind); expression.text = n.text
+		for part = n.parts
+		{
+			value, folded = arm64NamedGlobalInitialiser(part, t, s, active)
+			if !folded { ret uint64(0), false }
+			literal = new Node(N.IntLit)
+			if t.kind == TK.Bool { literal.kind = N.BoolLit }
+			literal.value = int64(value)
+			append(expression.parts, literal)
+		}
+		ret arm64GlobalInitialiser(expression, t)
+	}
+	ret arm64GlobalInitialiser(n, t)
+}
+
+fn arm64GlobalStorage(key:string, declaration:Node, t:SType, s:Arm64State) arm64obj.OutputSection, error
+{
+	data = new arm64obj.OutputSection("__DATA", "__data")
+	if t.kind != TK.Bool { data.alignment = 3 }
+	append(data.items, arm64obj.Label("_var." + key))
+	word = uint64(0); target = ""; ok = true
+	nilInitialiser = len(declaration.parts) > 0 and IsNilLiteral(declaration.parts[0])
+	if arm64ScalarFloatType(t) and len(declaration.parts) > 0
+	{
+		decimal, folded = arm64FloatGlobalInitialiser(declaration.parts[0], s)
+		if folded and t.width != 32
+		{
+			bits, err = floatbits.Decimal64(decimal)
+			if err != nil { ret nil, err }
+			word = bits
+		}
+	}
+	else if t.kind == TK.Str and !nilInitialiser
+	{
+		value = ""
+		if len(declaration.parts) > 0 { value, ok = FoldStaticString(declaration.parts[0], s.constantNodes) }
+		if ok { target = arm64NewStringData(value, s) }
+	}
+	else if len(declaration.parts) > 0 and !nilInitialiser and !arm64ReferenceListType(t) and !arm64PlainStructType(t, s) and !arm64ClassType(t, s) and !arm64SyncType(t) and !arm64MapStorageType(t, s) and !arm64SetType(t) and t.kind != TK.Chan and t.kind != TK.Interface { word, ok = arm64NamedGlobalInitialiser(declaration.parts[0], t, s, new(map[string]bool)) }
+	if !ok { ret nil, error("Darwin/arm64 direct backend requires a compile-time initialiser for global '" + key + "' at " + declaration.source + ":" + declaration.line.str()) }
+	if t.kind == TK.Bool { append(data.items, arm64obj.Data([byte(word)])) }
+	else if len(target) > 0 { append(data.items, arm64obj.Address(8, new arm64obj.Expression(target, 0))) }
+	else { append(data.items, arm64DataWord(word)) }
+	if t.kind == TK.Interface { append(data.items, arm64DataWord(uint64(0))) }
+	ret data, nil
+}

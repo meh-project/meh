@@ -1,0 +1,242 @@
+@mod compiler
+
+extend class IrGen
+{
+	// releaseManaged releases every owned value live on a return path: the
+	// current block's values, every enclosing block still open on the scope
+	// stack, and the function's parameters/self. A return nested in an if or
+	// for must not leave an outer block's owned locals to leak. Values are
+	// deduplicated by slot so a shadowed name is released once per distinct
+	// slot.
+	fn releaseManaged()
+	{
+		if self.currentOwnership == "manual"
+		{
+			// Invocation holds belong to the compiler even in a manual body.
+			released = new(map[string]bool)
+			for name = self.fnManaged
+			{
+				slot = self.invocationParameterSlot(name)
+				t = self.manualInvocationParameterType(name)
+				if t == nil { t = self.manualConsumedParameterType(name) }
+				if t == nil { t = self.manualImplicitParameters[slot] }
+				if t == nil { continue }
+				if released[slot] { continue }
+				released[slot] = true
+				self.forgetCancellationOwner(slot)
+				value = self.temp()
+				self.emit("  " + value + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+				self.emitCompilerOwnedRelease(value, t)
+			}
+			for name = self.managed
+			{
+				if self.manualImplicitType(self.slotTypes[name]) { self.releaseManagedSlot(self.slots[name], self.slotTypes[name], released) }
+			}
+			for snapshot = self.scopeStack
+			{
+				for name = snapshot.managed
+				{
+					if self.manualImplicitType(snapshot.types[name]) { self.releaseManagedSlot(snapshot.slots[name], snapshot.types[name], released) }
+				}
+			}
+			self.managed = new([]string)
+			ret
+		}
+		released = new(map[string]bool)
+		self.releaseClosedDeferredSlots(released)
+		for i = 0; i < len(self.managed); i += 1
+		{
+			name = self.managed[i]
+			self.releaseManagedSlot(self.slot(name), self.slotTypes[name], released)
+		}
+		for j = len(self.scopeStack) - 1; j >= 0; j -= 1
+		{
+			snap = self.scopeStack[j]
+			for k = 0; k < len(snap.managed); k += 1
+			{
+				name = snap.managed[k]
+				self.releaseManagedSlot(snap.slots[name], snap.types[name], released)
+			}
+		}
+		for i = 0; i < len(self.fnManaged); i += 1
+		{
+			name = self.fnManaged[i]
+			self.releaseManagedSlot(self.slot(name), self.slotTypes[name], released)
+		}
+		self.managed = new([]string)
+		// fnManaged holds the function's parameters and self, which must be
+		// released before every return path. Keep it so a later return in the
+		// same function (an early error return followed by the fall-through
+		// return) still releases them; genFunction resets it per function.
+	}
+
+	fn releaseManagedSlot(slot:string, t:SType, released:map[string]bool)
+	{
+		if t == nil or released[slot]
+		{
+			ret
+		}
+		released[slot] = true
+		self.emitSlotRelease(slot, t)
+	}
+
+	// slotOwned reports whether the value in the slot for name is owned by
+	// this function, rather than borrowed from a caller: it is listed in the
+	// function or scope managed sets.
+	fn slotOwned(name:string) bool
+	{
+		if self.fnDeferHolds[self.slots[name]] != nil { ret true }
+		for i = 0; i < len(self.managed); i += 1
+		{
+			if self.managed[i] == name
+			{
+				ret true
+			}
+		}
+		for i = 0; i < len(self.fnManaged); i += 1
+		{
+			if self.fnManaged[i] == name
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// emitInterfaceRelease releases an interface value by calling the concrete
+	// deallocator from its itab on the data pointer, when the data is non-null.
+	fn emitInterfaceRelease(v:string)
+	{
+		d = self.temp()
+		self.emit("  " + d + " = extractvalue %meh.iface " + v + ", 0")
+		itabPtr = self.temp()
+		self.emit("  " + itabPtr + " = extractvalue %meh.iface " + v + ", 1")
+		nullCheck = self.temp()
+		self.emit("  " + nullCheck + " = icmp eq ptr " + d + ", null")
+		skip = self.newLabel("iface.release.skip")
+		rel = self.newLabel("iface.release")
+		self.emit("  br i1 " + nullCheck + ", label %" + skip + ", label %" + rel)
+		self.emitBlock(rel)
+		deallocSlot = self.temp()
+		self.emit("  " + deallocSlot + " = getelementptr ptr, ptr " + itabPtr + ", i64 0")
+		dfn = self.temp()
+		self.emit("  " + dfn + " = load ptr, ptr " + deallocSlot + ", align 8")
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + d + " to i64")
+rb = self.temp()
+self.emit("  " + rb + " = ptrtoint ptr " + dfn + " to i64")
+self.emit("  call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")")
+		self.emit("  br label %" + skip)
+		self.emitBlock(skip)
+	}
+
+	fn pushScope()
+	{
+		// The inner scope starts as a copy of the outer bindings, so a
+		// redeclaration shadows instead of mutating the outer scope.
+		cloneSlots = new(map[string]string)
+		for k, v = self.slots
+		{
+			cloneSlots[k] = v
+		}
+		cloneTypes = new(map[string]SType)
+		for k, v = self.slotTypes
+		{
+			cloneTypes[k] = v
+		}
+		snap = new ScopeSnapshot
+		snap.slots = self.slots
+		snap.types = self.slotTypes
+		snap.managed = self.managed
+		append(self.scopeStack, snap)
+		self.slots = cloneSlots
+		self.slotTypes = cloneTypes
+		self.managed = new([]string)
+	}
+
+	fn pushScopeFor(statements:[]Node)
+	{
+		self.pushScope()
+		if !self.scopedCoro { ret }
+		for statement = statements
+		{
+			if self.nodeHasCo(statement)
+			{
+				self.scopePush()
+				self.scopeStack[len(self.scopeStack) - 1].hasCoroutineScope = true
+				ret
+			}
+		}
+	}
+
+	fn popScope()
+	{
+		if len(self.scopeStack) == 0
+		{
+			ret
+		}
+		snap = self.scopeStack[len(self.scopeStack) - 1]
+		if !self.terminated and snap.hasCoroutineScope
+		{
+			self.scopePop()
+			snap.hasCoroutineScope = false
+		}
+		// Release managed values owned by this scope.
+		if !self.terminated
+		{
+			released = new(map[string]bool)
+			for i = 0; i < len(self.managed); i += 1
+			{
+				name = self.managed[i]
+				if self.currentOwnership == "manual" and !self.manualImplicitType(self.slotTypes[name]) { continue }
+				if released[name]
+				{
+					continue
+				}
+				released[name] = true
+				self.releaseDeferredScopeSlot(self.slot(name), self.slotTypes[name])
+			}
+		}
+		self.scopeStack = self.scopeStack[0:len(self.scopeStack)-1]
+		self.slots = snap.slots
+		self.slotTypes = snap.types
+		self.managed = snap.managed
+	}
+
+	// releaseLoopBodyScope releases the managed values owned by scopes nested
+	// within the current loop body, so a break or continue does not leak them.
+	// depth is len(scopeStack) recorded when the loop body scope was pushed;
+	// the loop body's own values live in self.managed, and each deeper scope
+	// snapshot records the values current when it was pushed.
+	fn releaseLoopBodyScope(depth:int64)
+	{
+		released = new(map[string]bool)
+		for i = 0; i < len(self.managed); i += 1
+		{
+			name = self.managed[i]
+			if self.currentOwnership == "manual" and !self.manualImplicitType(self.slotTypes[name]) { continue }
+			if released[name]
+			{
+				continue
+			}
+			released[name] = true
+			self.emitSlotRelease(self.slot(name), self.slotTypes[name])
+		}
+		for j = len(self.scopeStack) - 1; j >= depth; j -= 1
+		{
+			snap = self.scopeStack[j]
+			for k = 0; k < len(snap.managed); k += 1
+			{
+				name = snap.managed[k]
+				if self.currentOwnership == "manual" and !self.manualImplicitType(snap.types[name]) { continue }
+				if released[name]
+				{
+					continue
+				}
+				released[name] = true
+				self.emitSlotRelease(snap.slots[name], snap.types[name])
+			}
+		}
+	}
+
+}

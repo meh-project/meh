@@ -1,0 +1,150 @@
+@mod filewatcher
+@inc os
+
+const fwNoteDelete:int64 = 1
+const fwNoteWrite:int64 = 2
+const fwNoteExtend:int64 = 4
+const fwNoteAttrib:int64 = 8
+const fwNoteRename:int64 = 32
+const fwEventError:int64 = 16384
+
+fn fwOpenVnode(path:string) int64, error
+{
+	fd = syscall(SyscallOpen, syscallStringData(path), fwVnodeOpenFlags, 0, 0, 0, 0)
+	if fd < 0 { ret -1, syscallError(fd) }
+	e = syscallDescriptorSetCloseOnExec(fd, true)
+	if e != nil { syscallClose(fd); ret -1, e }
+	ret fd, nil
+}
+
+fn fwKqueueChange(state:watcherState, fd:int64, token:int64) error
+{
+	data = syscallListData(state.change)
+	// Zero padding and FreeBSD's extension words as well as the common fields.
+	for i = 0; i < fwKeventSize; i += 1 { rawStore8(data, i, 0) }
+	rawStore64(data, 0, fd)
+	if fwKeventSize == 40
+	{
+		rawStore32(data, 8, fwVnodeFilter)
+		rawStore32(data, 12, 0x25)
+	}
+	else
+	{
+		rawStore16(data, 8, fwVnodeFilter)
+		rawStore16(data, 10, 0x25)
+	}
+	rawStore32(data, fwKeventNotesOffset, fwNoteWrite | fwNoteExtend | fwNoteAttrib | fwNoteDelete | fwNoteRename)
+	rawStore64(data, fwKeventTokenOffset, token)
+	result = syscall(fwKeventNumber, uint(state.fd), data, 1, 0, 0, 0)
+	ret syscallError(result)
+}
+
+fn fwRegisterChildren(state:watcherState, watch:watchEntry) error
+{
+	for child = watch.children
+	{
+		if state.nextToken == 9223372036854775807
+		{
+			fwReleaseChildren(watch.children)
+			ret error("filewatcher: watch limit reached")
+		}
+		child.token = state.nextToken
+		state.nextToken += 1
+		fd, e = fwOpenVnode(os.PathJoin(watch.path, child.name))
+		if e != nil { fwReleaseChildren(watch.children); ret e }
+		child.fd = fd
+		e = fwKqueueChange(state, fd, child.token)
+		if e != nil { fwReleaseChildren(watch.children); ret e }
+	}
+	ret nil
+}
+
+fn fwKqueueAdd(state:watcherState, watch:watchEntry) error
+{
+	fd, e = fwOpenVnode(watch.path)
+	if e != nil { ret e }
+	watch.fd = fd
+	if watch.isDir
+	{
+		children, e = fwSnapshot(watch.path)
+		if e != nil { ret e }
+		watch.children = children
+	}
+	e = fwKqueueChange(state, watch.fd, watch.token)
+	if e != nil { ret e }
+	if watch.isDir { ret fwRegisterChildren(state, watch) }
+	ret nil
+}
+
+fn fwKqueueDecode(state:watcherState, count:int64)
+{
+	data = syscallListData(state.buffer)
+	for i = 0; i < count; i += 1
+	{
+		record = data + uint(i * fwKeventSize)
+		fd = rawLoad64(record, 0)
+		token = rawLoad64(record, fwKeventTokenOffset)
+		notes = rawLoad32(record, fwKeventNotesOffset)
+		flags:int64 = 0
+		if fwKeventSize == 40 { flags = rawLoad32(record, 12) }
+		else { flags = rawLoad16(record, 10) }
+		for watch = state.watches
+		{
+			if !watch.active { continue }
+			if watch.token == token and watch.fd == fd
+			{
+				if (flags & fwEventError) != 0 { fwEnqueue(state, Overflow, "", "", false, true) }
+				else if (notes & (fwNoteDelete | fwNoteRename)) != 0
+				{
+					watch.active = false
+					fwEnqueue(state, Removed, watch.path, "", watch.isDir, false)
+				}
+				else if watch.isDir { watch.snapshotPending = true }
+				else { fwEnqueue(state, Modified, watch.path, "", false, false) }
+				break
+			}
+			matched = false
+			for child = watch.children
+			{
+				if child.fd != fd or child.token != token { continue }
+				matched = true
+				if (flags & fwEventError) != 0 { fwEnqueue(state, Overflow, "", "", false, true) }
+				else if (notes & fwNoteAttrib) != 0 or (!child.isDir and (notes & (fwNoteWrite | fwNoteExtend)) != 0)
+				{
+					fwEnqueue(state, Modified, os.PathJoin(watch.path, child.name), "", child.isDir, false)
+				}
+				break
+			}
+			if matched { break }
+		}
+	}
+	for watch = state.watches
+	{
+		if !watch.active or !watch.isDir or !watch.snapshotPending { continue }
+		watch.snapshotPending = false
+		children, e = fwSnapshot(watch.path)
+		if e != nil { fwEnqueue(state, Overflow, "", "", false, true); continue }
+		fwSnapshotDiff(state, watch, children)
+		fwReleaseChildren(watch.children)
+		watch.children = children
+		e = fwRegisterChildren(state, watch)
+		if e != nil { fwEnqueue(state, Overflow, "", "", false, true) }
+	}
+}
+
+fn fwTimeout(state:watcherState, milliseconds:int64) uint64
+{
+	if milliseconds < 0 { ret 0 }
+	data = syscallListData(state.timeout)
+	rawStore64(data, 0, milliseconds / 1000)
+	rawStore64(data, 8, (milliseconds % 1000) * 1000000)
+	ret data
+}
+
+fn fwKqueuePoll(state:watcherState, milliseconds:int64) int64
+{
+	result = syscall(fwKeventNumber, uint(state.fd), 0, 0, syscallListData(state.buffer), 16, fwTimeout(state, milliseconds))
+	if result <= 0 { ret result }
+	fwKqueueDecode(state, result)
+	ret result
+}

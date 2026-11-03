@@ -1,0 +1,120 @@
+@mod crypto
+@inc big
+@inc rand
+
+// Key import and validation are separate from fixed-width private operations.
+// As with PKCS#1, supplied p and q must be primes. The output verification
+// below fails closed for invalid factors and arithmetic faults.
+class RSAPrivateMaterial
+{
+	p:RsaModulus
+	q:RsaModulus
+	dp:[]uint64
+	dq:[]uint64
+	qi:[]uint64
+	e:[]uint64
+	fn init(p:RsaModulus, q:RsaModulus, dp:[]uint64, dq:[]uint64, qi:[]uint64, e:[]uint64)
+	{
+		self.p = p; self.q = q; self.dp = dp; self.dq = dq; self.qi = qi; self.e = e
+	}
+}
+
+fn rsaPrivateCopy(value:big.BigInt) big.BigInt
+{
+	out = new big.BigInt; out.limbs = value.limbs; out.neg = value.neg; ret out
+}
+
+fn rsaPrivatePrepare(key:RSAPrivateKey) RSAPrivateMaterial, error
+{
+	if key.primeP == nil or key.primeQ == nil or key.exponentP == nil or key.exponentQ == nil or key.coefficient == nil
+	{
+		ret nil, error("rsa: signing requires complete PKCS#1 prime and CRT components")
+	}
+	p = key.primeP; q = key.primeQ
+	if p.neg or q.neg or p.cmp(big.Big(3)) < 0 or q.cmp(big.Big(3)) < 0 or p.cmp(q) == 0 or p.mod(big.Big(2)).isZero() or q.mod(big.Big(2)).isZero()
+	{
+		ret nil, error("rsa: invalid private factors")
+	}
+	product = rsaPrivateCopy(p); product.mul(q)
+	if product.cmp(key.modulus) != 0 { ret nil, error("rsa: private factors do not match modulus") }
+	pm = rsaPrivateCopy(p); pm.sub(big.Big(1))
+	qm = rsaPrivateCopy(q); qm.sub(big.Big(1))
+	de = rsaPrivateCopy(key.privateExponent); de.mul(key.exponent)
+	check = rsaPrivateCopy(q); check.mul(key.coefficient)
+	if key.privateExponent.mod(pm).cmp(key.exponentP) != 0 or key.privateExponent.mod(qm).cmp(key.exponentQ) != 0 or de.mod(pm).cmp(big.Big(1)) != 0 or de.mod(qm).cmp(big.Big(1)) != 0 or check.mod(p).cmp(big.Big(1)) != 0 or key.coefficient.cmp(p) >= 0 or key.coefficient.neg
+	{
+		ret nil, error("rsa: inconsistent private CRT components")
+	}
+	// Width is derived only from the public modulus, including unbalanced keys.
+	width = (key.size + 3) / 4
+	pf = new RsaModulus(rsaModFromBytes(rsaToBytes(p, width * 4), width, false))
+	qf = new RsaModulus(rsaModFromBytes(rsaToBytes(q, width * 4), width, false))
+	dp = rsaModFromBytes(rsaToBytes(key.exponentP, width * 4), width, false)
+	dq = rsaModFromBytes(rsaToBytes(key.exponentQ, width * 4), width, false)
+	qi = pf.encode(rsaModFromBytes(rsaToBytes(key.coefficient, width * 4), width, false))
+	e = rsaModFromBytes(rsaToBytes(key.exponent, key.size), width, false)
+	ret new RSAPrivateMaterial(pf, qf, dp, dq, qi, e), nil
+}
+
+fn rsaPrivateExponent(exponent:[]uint64, modulus:[]uint64, randomness:[]byte) []uint64
+{
+	unit = rsaModWords(len(modulus)); unit[0] = 1
+	minusOne, _ = rsaModSubtract(modulus, unit)
+	mask = rsaModFromBytes(randomness, 8, false)
+	out = rsaModProduct(minusOne, mask)
+	carry:uint64 = 0
+	for i = 0; i < len(out); i += 1
+	{
+		v = out[i] + carry
+		if i < len(exponent) { v = v + exponent[i] }
+		out[i] = v & rsaModMask; carry = v >> uint(32)
+	}
+	ret out
+}
+
+fn rsaPrivatePrime(f:RsaModulus, exponent:[]uint64, publicExponent:[]uint64, message:[]uint64, blind:[]uint64, randomness:[]byte) []uint64
+{
+	r = f.encode(blind)
+	m = f.encode(f.reduce(message))
+	blinded = f.mul(m, f.pow(r, publicExponent))
+	power = rsaPrivateExponent(exponent, f.modulus, randomness)
+	signed = f.pow(blinded, power)
+	ret f.decode(f.mul(signed, f.inverse(r)))
+}
+
+// The entropy callback is explicit for deterministic failure tests. Production
+// callers always supply rand.Bytes, including caller-salted PSS operations.
+fn rsaPrivateOperation(key:RSAPrivateKey, encoded:[]byte, entropy:fn (int64) []byte, error) []byte, error
+{
+	if key == nil or key.material == nil { ret bytes(0), error("rsa: signing requires validated prime and CRT components") }
+	m = key.material
+	message = rsaModFromBytes(encoded, m.p.width, false)
+	for attempt = 0; attempt < 64; attempt += 1
+	{
+		random, e = entropy(key.size + 32)
+		if e != nil { ret bytes(0), e }
+		if len(random) != key.size + 32 { ret bytes(0), error("rsa: short blinding entropy") }
+		wide = rsaModFromBytes(random[0:key.size], m.p.width, false)
+		rp = m.p.reduce(wide); rq = m.q.reduce(wide)
+		if (rsaModIsZero(rp) | rsaModIsZero(rq)) != 0 { continue }
+		sp = rsaPrivatePrime(m.p, m.dp, m.e, message, rp, random[key.size:key.size + 16])
+		sq = rsaPrivatePrime(m.q, m.dq, m.e, message, rq, random[key.size + 16:key.size + 32])
+		difference = m.p.sub(m.p.encode(sp), m.p.encode(m.p.reduce(sq)))
+		h = m.p.decode(m.p.mul(difference, m.qi))
+		out = rsaModProduct(h, m.q.modulus)
+		carry:uint64 = 0
+		for i = 0; i < len(out); i += 1
+		{
+			v = out[i] + carry
+			if i < len(sq) { v = v + sq[i] }
+			out[i] = v & rsaModMask; carry = v >> uint(32)
+		}
+		signature = rsaModToBytes(out, key.size, false)
+		// The signature and encoded message are public. Never release an
+		// unchecked CRT result (including after a fault or invalid key import).
+		checked = rsaFromBytes(signature).modPow(key.exponent, key.modulus)
+		if !ConstantTimeEqual(rsaToBytes(checked, key.size), encoded) { ret bytes(0), error("rsa: private operation verification failed") }
+		ret signature, nil
+	}
+	ret bytes(0), error("rsa: could not obtain blinding entropy")
+}

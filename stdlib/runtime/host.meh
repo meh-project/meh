@@ -1,0 +1,421 @@
+@mod runtime
+
+// Environment operations keep a Meh-owned snapshot and overlay. The process
+// entry point supplies envp directly, so reading and mutating the environment
+// does not depend on libc's environ/setenv ABI. The overlay is also the exact
+// environment vector passed to children by the syscall process layer.
+extern fn meh_process_peak_rss() int64
+mut runtimeEnvp:uint64 = 0
+mut runtimeEnvOverrides:[]string
+mut runtimeEnvRemoved:[]string
+mut runtimeEnvStateReady:bool = false
+
+// Keep environment bookkeeping lazy. Most binaries neither inspect nor alter
+// their environment, and should not allocate two managed lists at startup.
+fn runtimeEnvEnsureState()
+{
+	if runtimeEnvStateReady { ret }
+	runtimeEnvOverrides = new([]string)
+	runtimeEnvRemoved = new([]string)
+	runtimeEnvStateReady = true
+}
+
+// Shutdown runs after user work and telemetry have finished using the overlay.
+// Replaced backing lists are allocated after leak tracking starts, so release
+// their final runtime-owned references before reporting application leaks.
+fn runtimeEnvShutdown()
+{
+	runtimeEnvOverrides = nil
+	runtimeEnvRemoved = nil
+	runtimeEnvStateReady = false
+}
+fn osLocal(epoch:int64) []int64
+{
+	ret runtimeLocalComponents(epoch)
+}
+
+fn runtimeZoneBE32(data:uint64, offset:int64) int64
+{
+	ret (int(rawLoad8(data, offset)) << 24) | (int(rawLoad8(data, offset + 1)) << 16) |
+		(int(rawLoad8(data, offset + 2)) << 8) | int(rawLoad8(data, offset + 3))
+}
+
+fn runtimeZoneBE64(data:uint64, offset:int64) int64
+{
+	value:uint64 = 0
+	for i = 0; i < 8; i += 1
+	{
+		value = (value << 8) | uint(rawLoad8(data, offset + i))
+	}
+	if (value & 0x8000000000000000) != uint(0)
+	{
+		// Conversion preserves the two's-complement bit pattern for signed
+		// transition timestamps before 1970.
+		ret int(value)
+	}
+	ret int(value)
+}
+
+// runtimeZoneOffset reads the system TZif file and returns the UTC offset
+// active at epoch. The parser intentionally consumes only transition and
+// ttinfo records; the POSIX tail is unnecessary for timestamps represented by
+// the transition table and a malformed file safely falls back to UTC.
+fn runtimeZoneOffset(epoch:int64) int64
+{
+	fd, e = syscallOpenFd("/etc/localtime", "r", 0)
+	if e != nil
+	{
+		ret 0
+	}
+	data = bytes(65536)
+	count, e = syscallRead(fd, data)
+	_ = syscallClose(fd)
+	if e != nil or count < 44
+	{
+		ret 0
+	}
+	items = rawLoadPtr(rawAddr(data), 24)
+	if rawLoad8(items, 0) != 84 or rawLoad8(items, 1) != 90 or
+		rawLoad8(items, 2) != 105 or rawLoad8(items, 3) != 102
+	{
+		ret 0
+	}
+	version = rawLoad8(items, 4)
+	header:int64 = 0
+	timeSize:int64 = 4
+	if version == 50 or version == 51 or version == 52 or version == 53
+	{
+		timecnt = runtimeZoneBE32(items, 32)
+		typecnt = runtimeZoneBE32(items, 36)
+		charcnt = runtimeZoneBE32(items, 40)
+		leapcnt = runtimeZoneBE32(items, 28)
+		isstdcnt = runtimeZoneBE32(items, 24)
+		isutcnt = runtimeZoneBE32(items, 20)
+		first = 44 + timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 +
+			isstdcnt + isutcnt
+		header = first
+		timeSize = 8
+	}
+	if header + 44 > count
+	{
+		ret 0
+	}
+	timeCount = runtimeZoneBE32(items + uint(header), 32)
+	typeCount = runtimeZoneBE32(items + uint(header), 36)
+	transition = header + 44
+	indices = transition + timeCount * timeSize
+	typesData = indices + timeCount
+	if typeCount <= 0 or transition < 0 or typesData + typeCount * 6 > count
+	{
+		ret 0
+	}
+	selected:int64 = 0
+	if timeCount > 0
+	{
+		for i = 0; i < timeCount; i += 1
+		{
+			at:int64 = transition + i * timeSize
+			when:int64 = 0
+			if timeSize == 8 { when = runtimeZoneBE64(items, at) }
+			else { when = runtimeZoneBE32(items, at) }
+			if when > epoch { break }
+			selected = int(rawLoad8(items, indices + i))
+		}
+	}
+	if selected < 0 or selected >= typeCount { ret 0 }
+	offset = typesData + selected * 6
+	ret runtimeZoneBE32(items, offset)
+}
+
+fn runtimeLocalComponents(epoch:int64) []int64
+{
+	offset = runtimeZoneOffset(epoch)
+	ret componentsUTC(epoch + offset)
+}
+
+fn runtimeStringData(value:string) uint64
+{
+	ret rawLoadPtr(rawAddr(value), 8)
+}
+
+fn runtimeEnvSet(key:string, value:string) string, bool
+{
+	runtimeEnvEnsureState()
+	updated = false
+	for i = 0; i < len(runtimeEnvOverrides); i += 1
+	{
+		separator = runtimeEnvSeparator(runtimeEnvOverrides[i])
+		if separator >= 0 and str(strbytes(runtimeEnvOverrides[i]), 0, separator) == key
+		{
+			runtimeEnvOverrides[i] = key + "=" + value
+			updated = true
+			break
+		}
+	}
+	if !updated
+	{
+		// Copy before appending. Mutating a global managed slice in place can
+		// re-enter its ownership update while a controller action is changing
+		// its environment, leaving the action in an append loop.
+		remainingOverrides = new([]string)
+		for entry = runtimeEnvOverrides { append(remainingOverrides, entry) }
+		append(remainingOverrides, key + "=" + value)
+		runtimeEnvOverrides = remainingOverrides
+	}
+	// Setenv supersedes only this key's unset marker. Iterate through a local
+	// borrowed alias so unrelated removals remain in the child environment.
+	removed = runtimeEnvRemoved
+	remaining = new([]string)
+	for entry = removed { if entry != key { append(remaining, entry) } }
+	runtimeEnvRemoved = remaining
+	ret "", false
+}
+
+fn runtimeEnvUnset(key:string) string, bool
+{
+	runtimeEnvEnsureState()
+	remaining = new([]string)
+	for entry = runtimeEnvOverrides
+	{
+		separator = runtimeEnvSeparator(entry)
+		if separator < 0 or str(strbytes(entry), 0, separator) != key { append(remaining, entry) }
+	}
+	runtimeEnvOverrides = remaining
+	if !runtimeEnvRemovedKey(key) { append(runtimeEnvRemoved, key) }
+	ret "", false
+}
+
+fn runtimeLocalField(epoch:int64, index:int64) int64
+{
+	parts = osLocal(epoch)
+	if index < 0 or index >= len(parts)
+	{
+		ret 0
+	}
+	ret parts[index]
+}
+
+fn localYear(epoch:int64) int64 { ret runtimeLocalField(epoch, 0) }
+fn localMonth(epoch:int64) int64 { ret runtimeLocalField(epoch, 1) }
+fn localDay(epoch:int64) int64 { ret runtimeLocalField(epoch, 2) }
+fn localHour(epoch:int64) int64 { ret runtimeLocalField(epoch, 3) }
+fn localMinute(epoch:int64) int64 { ret runtimeLocalField(epoch, 4) }
+fn localSecond(epoch:int64) int64 { ret runtimeLocalField(epoch, 5) }
+fn localWeekday(epoch:int64) int64 { ret runtimeLocalField(epoch, 6) }
+fn localYearday(epoch:int64) int64 { ret runtimeLocalField(epoch, 7) }
+extern fn meh_crc32_ieee_available_native() int64
+extern fn meh_crc32_ieee_native(data:uint64, length:int64) int64
+extern fn meh_crc32_ieee_update_native(data:uint64, length:int64, crc:int64) int64
+@impl asm darwin/arm64 meh_crc32_ieee_available_native "asm/crc32_available_darwin_arm64.s"
+@impl asm darwin/arm64 meh_crc32_ieee_native "asm/crc32_native_darwin_arm64.s"
+@impl asm darwin/arm64 meh_crc32_ieee_update_native "asm/crc32_update_darwin_arm64.s"
+@impl asm linux/arm64 meh_crc32_ieee_available_native "asm/crc32_available_linux_arm64.s"
+@impl asm linux/arm64 meh_crc32_ieee_native "asm/crc32_native_linux_arm64.s"
+@impl asm linux/arm64 meh_crc32_ieee_update_native "asm/crc32_update_linux_arm64.s"
+@impl asm darwin/x86_64 meh_crc32_ieee_available_native "asm/crc32_available_darwin_x86_64.s"
+@impl asm darwin/x86_64 meh_crc32_ieee_native "asm/crc32_native_darwin_x86_64.s"
+@impl asm darwin/x86_64 meh_crc32_ieee_update_native "asm/crc32_update_darwin_x86_64.s"
+@impl asm linux/x86_64 meh_crc32_ieee_available_native "asm/crc32_available_linux_x86_64.s"
+@impl asm linux/x86_64 meh_crc32_ieee_native "asm/crc32_native_linux_x86_64.s"
+@impl asm linux/x86_64 meh_crc32_ieee_update_native "asm/crc32_update_linux_x86_64.s"
+@impl asm freebsd/x86_64 meh_crc32_ieee_available_native "asm/crc32_available_freebsd_x86_64.s"
+@impl asm freebsd/x86_64 meh_crc32_ieee_native "asm/crc32_native_freebsd_x86_64.s"
+@impl asm freebsd/x86_64 meh_crc32_ieee_update_native "asm/crc32_update_freebsd_x86_64.s"
+@impl asm freebsd/arm64 meh_crc32_ieee_available_native "asm/crc32_available_freebsd_arm64.s"
+@impl asm freebsd/arm64 meh_crc32_ieee_native "asm/crc32_native_freebsd_arm64.s"
+@impl asm freebsd/arm64 meh_crc32_ieee_update_native "asm/crc32_update_freebsd_arm64.s"
+@impl asm netbsd/x86_64 meh_crc32_ieee_available_native "asm/crc32_available_netbsd_x86_64.s"
+@impl asm netbsd/x86_64 meh_crc32_ieee_native "asm/crc32_native_netbsd_x86_64.s"
+@impl asm netbsd/x86_64 meh_crc32_ieee_update_native "asm/crc32_update_netbsd_x86_64.s"
+@impl asm netbsd/arm64 meh_crc32_ieee_available_native "asm/crc32_available_netbsd_arm64.s"
+@impl asm netbsd/arm64 meh_crc32_ieee_native "asm/crc32_native_netbsd_arm64.s"
+@impl asm netbsd/arm64 meh_crc32_ieee_update_native "asm/crc32_update_netbsd_arm64.s"
+@impl asm openbsd/x86_64 meh_crc32_ieee_available_native "asm/crc32_available_openbsd_x86_64.s"
+@impl asm openbsd/x86_64 meh_crc32_ieee_native "asm/crc32_native_openbsd_x86_64.s"
+@impl asm openbsd/x86_64 meh_crc32_ieee_update_native "asm/crc32_update_openbsd_x86_64.s"
+@impl asm openbsd/arm64 meh_crc32_ieee_available_native "asm/crc32_available_openbsd_arm64.s"
+@impl asm openbsd/arm64 meh_crc32_ieee_native "asm/crc32_native_openbsd_arm64.s"
+@impl asm openbsd/arm64 meh_crc32_ieee_update_native "asm/crc32_update_openbsd_arm64.s"
+@impl asm darwin/arm64 meh_profile_install "asm/profile_darwin_arm64.s"
+@impl asm darwin/arm64 meh_profile_disable "asm/profile_darwin_arm64.s"
+@impl asm linux/arm64 meh_profile_install "asm/profile_linux_arm64.s"
+@impl asm linux/arm64 meh_profile_disable "asm/profile_linux_arm64.s"
+@impl asm darwin/x86_64 meh_profile_install "asm/profile_darwin_x86_64.s"
+@impl asm darwin/x86_64 meh_profile_disable "asm/profile_darwin_x86_64.s"
+@impl asm linux/x86_64 meh_profile_install "asm/profile_linux_x86_64.s"
+@impl asm linux/x86_64 meh_profile_disable "asm/profile_linux_x86_64.s"
+@impl asm freebsd/x86_64 meh_profile_install "asm/profile_freebsd_x86_64.s"
+@impl asm freebsd/x86_64 meh_profile_disable "asm/profile_freebsd_x86_64.s"
+@impl asm freebsd/arm64 meh_profile_install "asm/profile_freebsd_arm64.s"
+@impl asm freebsd/arm64 meh_profile_disable "asm/profile_freebsd_arm64.s"
+@impl asm netbsd/x86_64 meh_profile_install "asm/profile_netbsd_x86_64.s"
+@impl asm netbsd/x86_64 meh_profile_disable "asm/profile_netbsd_x86_64.s"
+@impl asm netbsd/arm64 meh_profile_install "asm/profile_netbsd_arm64.s"
+@impl asm netbsd/arm64 meh_profile_disable "asm/profile_netbsd_arm64.s"
+@impl asm openbsd/x86_64 meh_profile_install "asm/profile_openbsd_x86_64.s"
+@impl asm openbsd/x86_64 meh_profile_disable "asm/profile_openbsd_x86_64.s"
+@impl asm openbsd/arm64 meh_profile_install "asm/profile_openbsd_arm64.s"
+@impl asm openbsd/arm64 meh_profile_disable "asm/profile_openbsd_arm64.s"
+
+// The native path is optional. The existing slicing-table implementation
+// remains the fallback for targets without the CRC instruction.
+fn meh_crc32_ieee_available() int64
+{
+	ret meh_crc32_ieee_available_native()
+}
+
+fn meh_crc32_ieee(data:uint64, length:int64) int64
+{
+	if data == uint(0) or length <= 0 { ret 0 }
+	if meh_crc32_ieee_available() != 0
+	{
+		ret meh_crc32_ieee_native(data, length)
+	}
+	crc:int64 = 0xFFFFFFFF
+	for i = 0; i < length; i += 1
+	{
+		crc = crc ^ rawLoad8(data, i)
+		for bit = 0; bit < 8; bit += 1
+		{
+			if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320 }
+			else { crc = crc >> 1 }
+		}
+	}
+	ret (~crc) & 0xFFFFFFFF
+}
+
+fn meh_crc32_ieee_update(data:uint64, length:int64, crc:int64) int64
+{
+	if data == uint(0) or length <= 0 { ret crc }
+	if meh_crc32_ieee_available() != 0
+	{
+		ret meh_crc32_ieee_update_native(data, length, crc)
+	}
+	for i = 0; i < length; i += 1
+	{
+		crc = crc ^ rawLoad8(data, i)
+		for bit = 0; bit < 8; bit += 1
+		{
+			if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320 }
+			else { crc = crc >> 1 }
+		}
+	}
+	ret crc
+}
+
+// Startup arguments retain their C ABI only as a pointer/count pair. Meh
+// owns the pair and performs the conversion to managed strings here.
+mut runtimeArgc:int64 = 0
+mut runtimeArgv:uint64 = 0
+
+fn runtimeSetArgs(argc:int64, argv:uint64)
+{
+	runtimeArgc = argc
+	runtimeArgv = argv
+}
+
+fn runtimeStartupArgv() []string
+{
+	count = runtimeArgc - 1
+	if count <= 0
+	{
+		ret new([]string)
+	}
+	data = runtimeArgv
+	args = new([]string)
+	for i = 0; i < count; i += 1
+	{
+		append(args, strFromCstring(rawLoadPtr(data, (i + 1) * 8)))
+	}
+	ret args
+}
+
+// runtimeSetEnvironment records the process envp supplied by main. The
+// pointer remains valid for the process lifetime; values returned to Meh are
+// copied into managed strings by runtimeEnvironment.
+fn runtimeSetEnvironment(envp:uint64)
+{
+	runtimeEnvp = envp
+}
+
+// Progname provides a standard-library operation.
+fn Progname() string
+{
+	if runtimeArgc <= 0
+	{
+		ret ""
+	}
+	data = runtimeArgv
+	ret strFromCstring(rawLoadPtr(data, 0))
+}
+
+fn runtimeEnvironment() []string
+{
+	runtimeEnvEnsureState()
+	values = new([]string)
+	seen = new(map[string]bool)
+	cur:uint64 = runtimeEnvp
+	for cur != uint(0)
+	{
+		entry = strFromCstring(rawLoadPtr(cur, 0))
+		if len(entry) == 0 { break }
+		separator = runtimeEnvSeparator(entry)
+		if separator >= 0
+		{
+			key = str(strbytes(entry), 0, separator)
+			seen[key] = true
+			if runtimeEnvRemovedKey(key) { cur += 8; continue }
+			override = runtimeEnvOverride(key)
+			if len(override) > 0
+			{
+				append(values, override)
+			}
+			else
+			{
+				append(values, entry)
+			}
+		}
+		else
+		{
+			append(values, entry)
+		}
+		cur += 8
+	}
+	for override = runtimeEnvOverrides
+	{
+		separator = runtimeEnvSeparator(override)
+		if separator < 0 { continue }
+		key = str(strbytes(override), 0, separator)
+		if !seen[key] and !runtimeEnvRemovedKey(key) { append(values, override) }
+	}
+	ret values
+}
+
+fn runtimeEnvOverride(key:string) string
+{
+	for entry = runtimeEnvOverrides
+	{
+		separator = runtimeEnvSeparator(entry)
+		if separator >= 0 and str(strbytes(entry), 0, separator) == key { ret entry }
+	}
+	ret ""
+}
+
+fn runtimeEnvRemovedKey(key:string) bool
+{
+	for entry = runtimeEnvRemoved
+	{
+		if entry == key { ret true }
+	}
+	ret false
+}
+
+fn runtimeEnvSeparator(entry:string) int64
+{
+	data = strbytes(entry)
+	for i = 0; i < len(data); i += 1
+	{
+		if data[i] == 61 { ret i }
+	}
+	ret -1
+}

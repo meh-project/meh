@@ -1,0 +1,117 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn loopCacheRegisters(simd:bool) map[string]string
+{
+	registers = new(map[string]string)
+	if simd { registers["first"] = "d16"; registers["second"] = "d17"; registers["last"] = "d31" }
+	else { registers["first"] = "x11"; registers["second"] = "x12"; registers["last"] = "x30" }
+	ret registers
+}
+fn loopCacheCompare(code:Arm64Code)
+{
+	text = arm64CodeText(code)
+	for simd = [false, true]
+	{
+		registers = loopCacheRegisters(simd)
+		old = arm64ReferenceCachedInductionBodySafe(text, registers)
+		current = arm64CachedInductionCodeSafe(code, 0, registers)
+		if simd { old = arm64ReferenceCachedFloatBodySafe(text, registers); current = arm64CachedFloatCodeSafe(code, 0, registers) }
+		if old != current { eprintln("cached loop guard differs: " + text); exit(1) }
+	}
+}
+fn loopCacheCorpus(items:[]arm64obj.Item)
+{
+	count = int64(0)
+	for item = items
+	{
+		if item.kind != arm64obj.ItemInstruction and item.kind != arm64obj.ItemLabel { continue }
+		loopCacheCompare(arm64CodeItems([item])); count += 1
+	}
+	requireCode(count > 1000, "loop cache comparison covers the emitted instruction corpus")
+	println("ARM64 typed loop cache guards: " + count.str() + " items match the assembly reference")
+}
+fn loopCacheFragments()
+{
+	gprs = loopCacheRegisters(false); fp = loopCacheRegisters(true)
+	for width = [int64(32), 64]
+	{
+		for number = [int64(0), 11, 12, 16, 17, 30, 31]
+		{
+			for simd = [false, true]
+			{
+				r = arm64.GPR(number, width); if number == 31 { r = arm64.ZR(width) }
+				if simd { r = arm64.SIMD(number, width) }
+				for store = [false, true]
+				{
+					i = new arm64.Instruction; i.opcode = arm64.LDR; if store { i.opcode = arm64.STR }
+					i.rd = r; i.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnscaledOffset, 8)
+					loopCacheCompare(arm64CodeInstructions([i]))
+				}
+			}
+		}
+	}
+	for op = [arm64.FADD, arm64.FSUB, arm64.FMUL, arm64.FDIV]
+	{
+		for destination = [int64(16), 17, 18]
+		{
+			for source = [int64(0), 1, 16, 17, 23]
+			{
+				i = new arm64.Instruction; i.opcode = op; i.rd = arm64.SIMD(destination, 64); i.rn = arm64.SIMD(destination, 64); i.rm = arm64.SIMD(source, 64)
+				loopCacheCompare(arm64CodeInstructions([i]))
+			}
+		}
+	}
+	for simd = [false, true]
+	{
+		for width = [int64(32), 64]
+		{
+			cached = arm64.GPR(12, width); other = arm64.GPR(0, width)
+			if simd { cached = arm64.SIMD(16, width); other = arm64.SIMD(0, width) }
+			for op = [arm64.LDP, arm64.STP]
+			{
+				for second = [false, true]
+				{
+					i = new arm64.Instruction; i.opcode = op; i.rd = cached; i.rt2 = other
+					if second { i.rd = other; i.rt2 = cached }
+					i.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, 0)
+					code = arm64CodeInstructions([i]); loopCacheCompare(code)
+					safe = arm64CachedInductionCodeSafe(code, 0, gprs)
+					if simd { safe = arm64CachedFloatCodeSafe(code, 0, fp) }
+					requireCode(safe == (op == arm64.STP), "both paired load destinations clobber; paired stores preserve caches")
+				}
+			}
+		}
+	}
+	for op = [arm64.STXR, arm64.STLXR]
+	{
+		i = new arm64.Instruction; i.opcode = op; i.rs = arm64.GPR(12, 32); i.rd = arm64.GPR(0, 64)
+		i.memory = new arm64.MemoryOperand(arm64.GPR(9, 64), arm64.BaseOnly, 0)
+		code = arm64CodeInstructions([i]); loopCacheCompare(code)
+		requireCode(!arm64CachedInductionCodeSafe(code, 0, gprs), "exclusive store status overwrites cached W alias")
+	}
+	for number = [int64(0), 1, 16]
+	{
+		i = new arm64.Instruction; i.opcode = arm64.FMOVReg; i.rd = arm64.SIMD(16, 64); i.rn = arm64.SIMD(number, 64)
+		code = arm64CodeInstructions([i]); loopCacheCompare(code)
+		requireCode(arm64CachedFloatCodeSafe(code, 0, fp) == (number == 0), "cached FP assignment accepts only D0")
+	}
+	call = new arm64.Instruction; call.opcode = arm64.BL
+	code = arm64CodeInstructions([call]); start = len(code.parts)
+	requireCode(!arm64CachedInductionCodeSafe(code, 0, gprs) and !arm64CachedFloatCodeSafe(code, 0, fp), "calls invalidate both cache banks")
+	requireCode(arm64CachedInductionCodeSafe(code, start, gprs) and arm64CachedFloatCodeSafe(code, start, fp), "parts preceding loop are excluded")
+	arm64CodeAppend(code, arm64CodeInstructions([call]))
+	requireCode(!arm64CachedInductionCodeSafe(code, start, gprs) and !arm64CachedFloatCodeSafe(code, start, fp), "appended body calls are checked")
+	requireCode(!arm64CachedInductionCodeSafe(code, -1, gprs) and !arm64CachedFloatCodeSafe(code, len(code.parts) + 1, fp), "invalid part boundaries are rejected")
+	opaque = arm64CodeRaw("nop\n")
+	requireCode(!arm64CachedInductionCodeSafe(opaque, 0, gprs) and !arm64CachedFloatCodeSafe(opaque, 0, fp), "opaque assembly is rejected")
+	nilCode:Arm64Code = nil
+	requireCode(arm64CachedInductionCodeSafe(nilCode, 0, gprs) and arm64CachedFloatCodeSafe(nilCode, 0, fp), "empty loop has no clobber")
+	destination = new arm64.Instruction; destination.opcode = arm64.MOVZ; destination.rd = arm64.GPR(11, 64)
+	requireCode(!arm64CachedInductionCodeSafe(arm64CodeInstructions([destination]), 0, gprs), "induction register cannot change in body")
+	move = new arm64.Instruction; move.opcode = arm64.ORRReg; move.rd = arm64.GPR(12, 64); move.rn = arm64.ZR(64); move.rm = arm64.GPR(0, 64)
+	requireCode(arm64CachedInductionCodeSafe(arm64CodeInstructions([move]), 0, gprs), "cached integer assignment accepts exact move")
+	move.rd = arm64.GPR(11, 64)
+	requireCode(!arm64CachedInductionCodeSafe(arm64CodeInstructions([move]), 0, gprs), "exact move cannot update induction register")
+}

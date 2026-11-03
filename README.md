@@ -1,0 +1,84 @@
+# Meh
+
+Meh is an experimental systems language with a self-hosted compiler, deterministic
+reference-counted ownership, structured concurrency and C/C++ interop. Objective-C
+interop requires a macOS compiler host. The language and APIs remain provisional.
+
+```meh
+println("Hello, world!")
+```
+
+Language documentation lives in [meh-docs](../meh-docs/README.md). This checkout
+contains the active compiler, runtime, standard library, tools and focused tests.
+The implementation roadmap is [TODO.md](TODO.md).
+
+## Build and install
+
+With a working compiler, run from this checkout:
+
+```sh
+mehc build
+mehc install
+```
+
+The root `mehkfile` builds and installs `mehc`, `mehshape`, `meh-tools`, `mld`
+and `mob`. `mehc/mehkfile` builds only the compiler for self-hosting; install
+and package commands from `mehc/` still select the full distribution plan.
+
+For a fresh bootstrap, follow [meh-bootstrap](../meh-bootstrap/README.md).
+See the retained [quickstart](docs/getting-started.md) and authoritative
+[installation guide](docs/installation.md) for prerequisites, prefixes,
+`PATH`, cross-compilation and package removal.
+
+## Targets and distribution
+
+| Target | Current support |
+| --- | --- |
+| macOS ARM64 | Native object emission by default with Apple developer tools; explicit LLVM remains available. |
+| macOS x86_64 | LLVM backend and portable archives. |
+| Linux ARM64 and x86_64 | LLVM backend; cross-links require matching musl toolchains/sysroots. |
+| FreeBSD ARM64 and x86_64 | LLVM builds/archives; native x86_64 acceptance and an ARM64 QEMU light gate are required. Heavy ARM64 suites remain opt-in. |
+| WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
+| Ennui and freestanding ARM64 | POOKA/ENCL and kernel output under documented constraints; Ennui startup/ABI integration remains unfinished. |
+
+Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
+contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
+remain future wishes. Practical WASM execution/embedding is a goal.
+
+`MEH_BACKEND=llvm` explicitly selects LLVM. Apple ld is the normal macOS linker;
+`--linker=mld` selects the experimental in-process Mach-O linker on macOS ARM64.
+See the [backend guide](../meh-docs/darwin-arm64-backend.md) for boundaries and
+[release checklist](../meh-docs/RELEASING.md) for required acceptance.
+
+Portable tarballs and the macOS installer contain one Meh root with `bin/`,
+`lib/`, essential `docs/` and `stdlib/`. The compiler embeds matching library
+sources and target images; `--stdlib` selects an external tree. `./package`
+produces six native target archives and runtime bundles for dynamically linked
+targets; FreeBSD embeds the Meh libraries statically. Distribution scripts
+require a self-hosting fixpoint. Builds, installation and packaging do not need
+the docs checkout.
+
+## Documentation and tools
+
+- [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
+- [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
+- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.75.0 development](../meh-docs/changelog/v0.75.0.md)
+- [Repository generators and audits](tools/meh-tools/README.md), [object inspector](tools/mob/README.md) and [linker](tools/mld/README.md)
+- [VS Code extension](editors/vscode/README.md), built and packaged separately
+- [Test fixture dispatcher](tests/meh-test/README.md), built temporarily by shell tests and never installed
+
+## Related checkouts and validation
+
+Keep related repositories as siblings for the documentation links above:
+
+- [meh-bootstrap](../meh-bootstrap/README.md): frozen compiler generations; `MEH_BOOTSTRAP_ROOT` selects another checkout.
+- [meh-docs](../meh-docs/README.md): language guides, reference, design research, changelog and audits.
+- [meh-bench](../meh-bench/README.md): benchmarks and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
+- [meh-tests](../meh-tests/README.md): extended crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.
+
+Focused compiler, sanitiser, coroutine, ABI, linker and runtime regressions stay
+here. Use [test selection and evidence guidance](../meh-docs/test-inventory.md)
+for proportional checks. Full security and platform matrices remain explicit
+release validation.
+
+Licensed under the [MIT licence](LICENSE).

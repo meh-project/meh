@@ -1,0 +1,137 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+@inc ./reloccheck
+
+enum N { IntLit Other }
+class Node { constant:bool; signed:bool; kind:int64; text:string; value:int64; parts:[]Node; reject:bool; raw:bool }
+class Arm64State { ubsan:bool; guard:bool; error:string; trace:string }
+fn requireBinary(ok:bool, message:string)
+{
+	if !ok { eprintln("ARM64 integer operators: " + message); exit(1) }
+}
+fn arm64CheckedArithmeticCode(op:string, n:Node, s:Arm64State) Arm64Code { s.trace += "checked,"; ret arm64CodeRaw("// checked " + op + "\n") }
+fn arm64DivZeroGuardCode(register:arm64.Register, n:Node, s:Arm64State) Arm64Code
+{
+	requireBinary(register.kind == arm64.RegisterGPR and register.number == 0 and register.width == 64, "divisor register"); s.trace += "guard,"
+	if s.guard { ret arm64CodeRaw("// guard\n") }; ret new Arm64Code
+}
+fn arm64SignedConstantDivisionCode(op:string, signed:bool, n:Node, s:Arm64State) Arm64Code
+{
+	requireBinary(signed == n.signed, "constant division signedness"); s.trace += "constant,"
+	if n.constant { ret arm64CodeRaw("// constant " + op + "\n") }; ret nil
+}
+
+fn binaryHooks(op:string, signed:bool)
+{
+	for checked = [false, true]
+	{
+		for guard = [false, true]
+		{
+			for constant = [false, true]
+			{
+				s = new Arm64State; s.ubsan = checked; s.guard = guard
+				n = new Node; n.constant = constant; n.signed = signed
+				code = arm64BinaryCode(op, signed, n, s)
+				text, err = arm64CodeAssembly(code); requireBinary(err == nil and s.error == "", "compose binary fragments")
+				expectedTrace = ""; prefix = ""; raw = false
+				if checked and signed and (op == "+" or op == "-" or op == "*")
+				{
+					expectedTrace = "checked,"; prefix = "// checked " + op + "\n"; raw = true
+				}
+				else
+				{
+					if op == "/" or op == "%"
+					{
+						expectedTrace = "guard,constant,"
+						if guard { prefix = "// guard\n"; raw = true }
+						if constant { prefix += "// constant " + op + "\n"; raw = true }
+					}
+					if !constant or (op != "/" and op != "%")
+					{
+						instructions, instructionError = arm64IntegerBinaryInstructions(op, signed)
+						requireBinary(instructionError == nil, "typed body")
+						body, bodyError = arm64CodeAssembly(arm64CodeInstructions(instructions)); requireBinary(bodyError == nil, "format body")
+						prefix += body
+					}
+				}
+				requireBinary(text == prefix and s.trace == expectedTrace and code.complete == !raw, "checked/guard/constant selection order and completeness")
+				items, extractionError = arm64CodeItemsResult(code)
+				requireBinary((extractionError != nil) == raw, "legacy hook cannot become native implicitly")
+			}
+		}
+	}
+}
+
+fn main()
+{
+	invalid = Envstr("MEH_ARM64_BINARY_INVALID", "")
+	if len(invalid) > 0
+	{
+		op = "+"; if invalid == "condition" or invalid == "shift" { op = "==" }; if invalid == "accumulator" { op = "*" }
+		instructions, err = arm64IntegerBinaryInstructions(op, true); requireBinary(err == nil, "invalid control setup")
+		if invalid == "register" { instructions[0].rd = arm64.GPR(32, 64) }
+		if invalid == "condition" { instructions[1].condition = 16 }
+		if invalid == "accumulator" { instructions[0].ra = arm64.GPR(1, 32) }
+		if invalid == "shift" { instructions[0].shift = 64 }
+		println(arm64InstructionAssembly(instructions)); exit(2)
+	}
+	p = new arm64obj.Program
+	section = new arm64obj.OutputSection("__TEXT", "__text"); section.flags = 0x80000400; section.alignment = 2; append(p.sections, section)
+	operators = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "==", "!=", "<", "<=", ">", ">="]
+	base = ["  add x0, x9, x0\n", "  sub x0, x9, x0\n", "  mul x0, x9, x0\n", "  and x0, x9, x0\n", "  orr x0, x9, x0\n", "  eor x0, x9, x0\n", "  lslv x0, x9, x0\n", "", "", ""]
+	unsignedConditions = ["eq", "ne", "lo", "ls", "hi", "hs"]
+	signedConditions = ["eq", "ne", "lt", "le", "gt", "ge"]
+	header = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n.p2align 2,0\n"; reference = ""
+	for signed = [false, true]
+	{
+		for index, op = operators
+		{
+			binaryHooks(op, signed)
+			instructions, err = arm64IntegerBinaryInstructions(op, signed); requireBinary(err == nil, "instruction construction")
+			expected = ""
+			if index < 7 { expected = base[index] }
+			else if index == 7 { expected = "  lsrv x0, x9, x0\n"; if signed { expected = "  asrv x0, x9, x0\n" } }
+			else if index == 8 or index == 9
+			{
+				operation = "udiv"; if signed { operation = "sdiv" }
+				if index == 8 { expected = "  " + operation + " x0, x9, x0\n" }
+				else { expected = "  " + operation + " x10, x9, x0\n  msub x0, x10, x0, x9\n" }
+			}
+			else
+			{
+				condition = unsignedConditions[index - 10]; if signed { condition = signedConditions[index - 10] }
+				expected = "  cmp x9, x0\n  cset x0, " + condition + "\n"
+			}
+			requireBinary(arm64InstructionAssembly(instructions) == expected, "legacy instruction spellings")
+			prefix = "u"; if signed { prefix = "s" }; name = "_binary_" + prefix + index.str()
+			symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true; append(p.symbols, symbol)
+			header += ".globl " + name + "\n"; append(section.items, arm64obj.Label(name))
+			for destination, source = [0, 1]
+			{
+				move = new arm64.Instruction; move.opcode = arm64.ORRReg; move.rd = arm64.GPR(9, 64)
+				if destination == 1 { move.rd = arm64.GPR(0, 64) }; move.rn = arm64.ZR(64); move.rm = arm64.GPR(source, 64)
+				append(section.items, arm64obj.Instruction(move, nil))
+			}
+			for instruction = instructions { append(section.items, arm64obj.Instruction(instruction, nil)) }
+			returnInstruction = new arm64.Instruction; returnInstruction.opcode = arm64.RET; returnInstruction.rn = arm64.GPR(30, 64)
+			append(section.items, arm64obj.Instruction(returnInstruction, nil))
+			reference += name + ":\n  mov x9, x0\n  mov x0, x1\n" + expected + "  ret\n"
+		}
+	}
+	for op = ["", "unknown", "and", "or"]
+	{
+		instructions, err = arm64IntegerBinaryInstructions(op, true); requireBinary(instructions == nil and err != nil, "unsupported operation rejected")
+		s = new Arm64State; arm64BinaryCode(op, true, new Node, s); requireBinary(len(s.error) > 0, "consumer retains operation error")
+	}
+	operandDeclarations, operandReference = integerOperands(p, section)
+	header += operandDeclarations; reference += operandReference
+	data, err = arm64obj.Encode(p); requireBinary(err == nil, "encode native operators")
+	text, formatError = arm64CodeAssembly(arm64CodeItems(section.items)); requireBinary(formatError == nil, "format native operators")
+	output = Envstr("MEH_ARM64_BINARY_OUTPUT", ""); requireBinary(len(output) > 0, "output path")
+	requireBinary(Writefile(output + ".s", header + text) == nil and Writefile(output + ".reference.s", header + reference) == nil and Writefile(output + ".o", str(data)) == nil, "write controls")
+	control = Envstr("MEH_ARM64_BINARY_CONTROL", ""); if len(control) > 0 { reloccheck.Verify(data, control) }
+	println("ARM64 integer operators: 32 operations, 256 hooks, immediate selection and operand storage passed")
+}

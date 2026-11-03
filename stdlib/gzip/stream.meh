@@ -1,0 +1,324 @@
+@mod gzip
+@inc io
+@inc deflate
+
+const gzipDefaultLimit:int64 = 67108864
+
+// GzipReader describes a standard-library data type.
+class GzipReader
+{
+	limit:int64
+	reader:BitReader
+	total:int64
+	inflater:GzipInflateState
+	started:bool
+	done:bool
+	err:error
+	terminal:error
+	closed:bool
+	fn init(source:io.Reader, limit:int64)
+	{
+		self.limit = limit
+		self.reader = new BitReader(bytes(0), 0)
+		// The public limit bounds decompressed output, not gzip framing bytes.
+		self.reader.core.initStream(source, -1)
+		self.reader.save()
+		self.total = 0
+		self.inflater = nil
+		self.started = false
+		self.done = false
+		self.err = nil
+		self.terminal = nil
+		self.closed = false
+	}
+	fn startMember() bool, error
+	{
+		self.reader.load()
+		ok, e = self.startMemberCore()
+		self.reader.save()
+		ret ok, e
+	}
+	fn startMemberCore() bool, error
+	{
+		if self.reader.core.hasByte() == false
+		{
+			if self.reader.core.err != nil { ret false, self.reader.core.err }
+			ret false, nil
+		}
+		e = gzipReaderHeaderStream(self.reader)
+		if e != nil { ret false, e }
+		self.inflater = new GzipInflateState(bytes(0), 0)
+		self.inflater.br = self.reader
+		self.started = true
+		ret true, nil
+	}
+	fn finishMember() error
+	{
+		e = self.inflater.finishMember()
+		if e != nil { ret e }
+		self.inflater = nil
+		ret nil
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if self.closed { ret 0, error("gzip: reader is closed") }
+		if len(buf) == 0 { ret 0, nil }
+		if self.terminal != nil { ret 0, self.terminal }
+		produced:int64 = 0
+		for produced < len(buf)
+		{
+			if self.inflater == nil
+			{
+				if self.done { ret produced, nil }
+				ok, e = self.startMember()
+				if e != nil
+				{
+					self.terminal = e
+					if produced > 0 { ret produced, nil }
+					ret 0, e
+				}
+				if ok == false
+				{
+					if self.started == false
+					{
+						self.terminal = error("gzip: input too short")
+						if produced > 0 { ret produced, nil }
+						ret 0, self.terminal
+					}
+					self.done = true
+					ret produced, nil
+				}
+			}
+			if self.total == self.limit
+			{
+				probe = bytes(1)
+				n, e = self.inflater.read(probe)
+				if e != nil
+				{
+					self.terminal = e
+					if produced > 0 { ret produced, nil }
+					ret 0, e
+				}
+				if n > 0
+				{
+					self.terminal = error("gzip: decompressed size exceeds the limit")
+					if produced > 0 { ret produced, nil }
+					ret 0, self.terminal
+				}
+				if self.inflater.isDone() == false
+				{
+					self.terminal = error("gzip: inflater made no progress")
+					if produced > 0 { ret produced, nil }
+					ret 0, self.terminal
+				}
+				e = self.finishMember()
+				if e != nil
+				{
+					self.terminal = e
+					if produced > 0 { ret produced, nil }
+					ret 0, e
+				}
+				continue
+			}
+			want = len(buf) - produced
+			if self.limit - self.total < want { want = self.limit - self.total }
+			if want == 0 { continue }
+			n, e = self.inflater.readInto(buf, produced, want)
+			if n > 0
+			{
+				self.total = self.total + n
+				produced += n
+			}
+			if e != nil
+			{
+				self.terminal = e
+				if produced > 0 { ret produced, nil }
+				ret 0, e
+			}
+			if self.inflater.isDone()
+			{
+				e = self.finishMember()
+				if e != nil
+				{
+					self.terminal = e
+					if produced > 0 { ret produced, nil }
+					ret 0, e
+				}
+			}
+			if n == 0 and self.inflater != nil and self.inflater.isDone() == false
+			{
+				self.terminal = error("gzip: inflater made no progress")
+				if produced > 0 { ret produced, nil }
+				ret 0, self.terminal
+			}
+		}
+		ret produced, nil
+	}
+	fn close() error
+	{
+		self.closed = true
+		ret nil
+	}
+}
+
+// NewReader provides a standard-library operation.
+fn NewReader(source:io.Reader) GzipReader
+{
+	ret new GzipReader(source, gzipDefaultLimit)
+}
+
+// NewReaderLimit provides a standard-library operation.
+fn NewReaderLimit(source:io.Reader, limit:int64) GzipReader, error
+{
+	if limit < 0
+	{
+		ret nil, error("gzip: negative decompressed size limit")
+	}
+	ret new GzipReader(source, limit), nil
+}
+
+// GzipWriter describes a standard-library data type.
+class GzipWriter
+{
+	destination:io.Writer
+	bit:BitWriter
+	head:[]byte
+	prev:[]byte
+	scratch:DeflateScratch
+	lbase:[]int64
+	lextra:[]int64
+	dbase:[]int64
+	dextra:[]int64
+	crcValues:[]int64
+	crc:int64
+	size:int64
+	input:[]byte
+	emitted:int64
+	closed:bool
+	err:error
+	fn init(destination:io.Writer)
+	{
+		self.destination = destination
+		self.bit = new BitWriter(65536)
+		self.bit.core.writeByte(0x1F)
+		self.bit.core.writeByte(0x8B)
+		self.bit.core.writeByte(8)
+		self.bit.core.writeByte(0)
+		for i = 0; i < 4; i += 1 { self.bit.core.writeByte(0) }
+		self.bit.core.writeByte(0)
+		self.bit.core.writeByte(3)
+		self.bit.save()
+		self.head = bytes(65536 * 4)
+		self.prev = bytes(65536 * 8)
+		self.scratch = new DeflateScratch
+		self.lbase = lengthBase()
+		self.lextra = lengthExtra()
+		self.dbase = distBase()
+		self.dextra = distExtra()
+		self.crcValues = deflate.CrcTable()
+		self.crc = 0xFFFFFFFF
+		self.size = 0
+		self.input = new([]byte)
+		self.emitted = 0
+		self.closed = false
+		self.err = nil
+	}
+	fn emitBlocks(final:bool)
+	{
+		self.bit.load()
+		self.scratch.load()
+		blockSize = 65535
+		for len(self.input) - self.emitted > blockSize or (final and len(self.input) > self.emitted)
+		{
+			blockEnd = self.emitted + blockSize
+			if blockEnd > len(self.input) { blockEnd = len(self.input) }
+			last = 0
+			if final and blockEnd == len(self.input) { last = 1 }
+			deflate.Block(self.input, self.emitted, blockEnd, self.head, self.prev, self.scratch.core, self.bit.core, last, self.lbase, self.lextra, self.dbase, self.dextra)
+			self.emitted = blockEnd
+		}
+		self.bit.save()
+		self.scratch.save()
+	}
+	fn write(data:[]byte) int64, error
+	{
+		if self.closed { ret 0, error("gzip: writer is closed") }
+		if self.err != nil { ret 0, self.err }
+		if len(data) == 0 { ret 0, nil }
+		for i = 0; i < len(data); i += 1
+		{
+			append(self.input, data[i])
+		}
+		for i = 0; i < len(data); i += 1
+		{
+			self.crc = (self.crc >> 8) ^ self.crcValues[(self.crc ^ int(data[i])) & 0xFF]
+		}
+		self.size = self.size + len(data)
+		self.bit.load()
+		self.scratch.load()
+		self.emitBlocks(false)
+		e = self.bit.core.drain(self.destination)
+		self.bit.save()
+		if e != nil
+		{
+			self.err = e
+			ret 0, e
+		}
+		ret len(data), nil
+	}
+	// flush makes pending input available to a decoder without closing the
+	// member. The empty stored block completes any partial end-of-block bits.
+	fn flush() error
+	{
+		if self.closed { ret error("gzip: writer is closed") }
+		if self.err != nil { ret self.err }
+		self.bit.load()
+		self.scratch.load()
+		if len(self.input) > self.emitted
+		{
+			deflate.Block(self.input, self.emitted, len(self.input), self.head, self.prev, self.scratch.core, self.bit.core, 0, self.lbase, self.lextra, self.dbase, self.dextra)
+			self.emitted = len(self.input)
+		}
+		self.scratch.save()
+		deflate.StoredRange(self.bit.core, self.input, self.emitted, self.emitted, 0)
+		e = self.bit.core.drain(self.destination)
+		self.bit.save()
+		if e != nil { self.err = e }
+		ret e
+	}
+	fn close() error
+	{
+		if self.closed { ret self.err }
+		if self.err == nil
+		{
+			if len(self.input) > self.emitted { self.emitBlocks(true) }
+			else
+			{
+				self.bit.core.bits(1, 1)
+				self.bit.core.bits(1, 2)
+				deflate.FixedLit(self.bit.core, 256)
+			}
+			self.bit.core.align()
+			lut = byteValues()
+			checksum = (~self.crc) & 0xFFFFFFFF
+			self.bit.core.writeByte(int(lut[checksum & 0xFF]))
+			self.bit.core.writeByte(int(lut[(checksum >> 8) & 0xFF]))
+			self.bit.core.writeByte(int(lut[(checksum >> 16) & 0xFF]))
+			self.bit.core.writeByte(int(lut[(checksum >> 24) & 0xFF]))
+			self.bit.core.writeByte(int(lut[self.size & 0xFF]))
+			self.bit.core.writeByte(int(lut[(self.size >> 8) & 0xFF]))
+			self.bit.core.writeByte(int(lut[(self.size >> 16) & 0xFF]))
+			self.bit.core.writeByte(int(lut[(self.size >> 24) & 0xFF]))
+			self.err = self.bit.core.drain(self.destination)
+			self.bit.save()
+		}
+		self.closed = true
+		ret self.err
+	}
+}
+
+// NewWriter provides a standard-library operation.
+fn NewWriter(destination:io.Writer) GzipWriter
+{
+	ret new GzipWriter(destination)
+}

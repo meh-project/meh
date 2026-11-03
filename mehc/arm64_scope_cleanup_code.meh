@@ -1,0 +1,139 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64DeferFlagCode(slot:int64, s:Arm64State) Arm64Code
+{
+	if !arm64OwnerHomeValid(slot, 1) { s.error = "Darwin/arm64 defer flag home must fit within 0..4095"; ret new Arm64Code }
+	one, err = arm64ConstantInstructions(1, 9)
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret arm64CodeJoin([arm64CodeInstructions(one), arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.SP(64), slot * 8, s)])
+}
+
+// Activation flags are cleared before entering a deferred body. Hold flags
+// instead skip scope cleanup while the function defer still owns the root.
+fn arm64DeferGuardCode(slot:int64, skip:string, held:bool, s:Arm64State) Arm64Code
+{
+	if !arm64OwnerHomeValid(slot, 1) { s.error = "Darwin/arm64 defer guard home must fit within 0..4095"; ret new Arm64Code }
+	code = arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), slot * 8, s)
+	if held { arm64CodeAppend(code, arm64NonzeroBranchCode(arm64.GPR(9, 64), skip)) }
+	else
+	{
+		arm64CodeAppend(code, arm64ZeroBranchCode(arm64.GPR(9, 64), skip))
+		arm64CodeAppend(code, arm64ZeroLocalWordsCode(slot * 8, 1, s))
+	}
+	ret code
+}
+
+fn arm64ClearDeferredScopeSlotCode(slot:int64, s:Arm64State) Arm64Code
+{
+	// Generate release first: its labels and callback registration precede
+	// allocation of the hold guard, even though the guard executes first.
+	release = arm64ClearStringSlotCode(s, slot)
+	flag, has = s.deferHolds[slot]
+	if !has or len(release.parts) == 0 { ret release }
+	skip = arm64Label(s)
+	ret arm64CodeJoin([arm64DeferGuardCode(flag, skip, true, s), release, arm64LabelCode(skip)])
+}
+
+fn arm64ClosePoolCode(slot:int64, s:Arm64State) Arm64Code
+{
+	ret arm64CodeJoin([arm64ClearOwnerHomeCode(slot, 1, s), arm64CallCode("_mehfn.poolEnd")])
+}
+
+fn arm64CloseActivePoolsCode(s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	for i = len(s.activePools) - 1; i >= 0; i -= 1
+	{
+		n = s.activePools[i]
+		arm64CodeAppend(code, arm64ClosePoolCode(s.blockScopes[n.text2].locals[n.text2 + ".handle"], s))
+	}
+	ret code
+}
+
+fn arm64IterationDeferCode(scope:Arm64ScopeCleanup, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	for i = len(scope.iterationDefers) - 1; i >= 0; i -= 1
+	{
+		node = scope.iterationDefers[i]
+		flagSlot, hasFlag = scope.locals[node.text2]
+		if !hasFlag
+		{
+			s.error = "Darwin/arm64 direct backend is missing a defer-each activation slot at " + s.sourcePath + ":" + node.line.str()
+			ret code
+		}
+		skip = arm64Label(s)
+		arm64CodeAppend(code, arm64DeferGuardCode(flagSlot, skip, false, s))
+		parentOut = s.out; parentLocals = s.locals; parentTypes = s.localTypes; parentEmitting = s.emittingDefers
+		deferScope = s.iterationDeferScopes[node.text2]
+		if deferScope == nil
+		{
+			deferScope = new Arm64LocalScope; deferScope.locals = scope.locals; deferScope.types = scope.localTypes
+		}
+		s.out = new Arm64Code; s.locals = deferScope.locals; s.localTypes = deferScope.types; s.emittingDefers = true
+		statements = new([]Node); append(statements, node.parts[0])
+		arm64EmitStatements(statements, s, "", "", "")
+		arm64CodeAppend(code, s.out)
+		arm64CodeAppend(code, arm64JumpCode(skip)); arm64CodeAppend(code, arm64LabelCode(skip))
+		s.out = parentOut; s.locals = parentLocals; s.localTypes = parentTypes; s.emittingDefers = parentEmitting
+	}
+	ret code
+}
+
+fn arm64IterationDeferInitCode(scope:Arm64LocalScope, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	for node = scope.iterationDefers
+	{
+		slot = scope.locals[node.text2]
+		if !arm64OwnerHomeValid(slot, 1) { s.error = "Darwin/arm64 defer initialisation home must fit within 0..4095"; ret code }
+		arm64CodeAppend(code, arm64ZeroLocalWordsCode(slot * 8, 1, s))
+	}
+	ret code
+}
+
+fn arm64ActiveIterationDeferCode(scope:Arm64ScopeCleanup, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code
+	for scope != nil
+	{
+		if len(scope.iterationDefers) > 0 { arm64CodeAppend(code, arm64IterationDeferCode(scope, s)) }
+		scope = scope.parent
+	}
+	ret code
+}
+
+fn arm64ScopeCleanupCode(scope:Arm64ScopeCleanup, s:Arm64State) Arm64Code
+{
+	code = arm64IterationDeferCode(scope, s)
+	if scope.hasCoroutineScope { arm64CodeAppend(code, arm64CallCode("_mehfn.coroScopePop")) }
+	if scope.hasPool
+	{
+		if scope.poolCoroutineSlot >= 0 { arm64CodeAppend(code, arm64CodeJoin([arm64OwnerReloadCode(scope.poolCoroutineSlot, 1, s), arm64CallCode("_mehfn.coroScopePopTo")])) }
+		arm64CodeAppend(code, arm64ClosePoolCode(scope.poolSlot, s))
+	}
+	for slot = s.localCount - 1; slot >= 0; slot -= 1
+	{
+		if scope.slots[slot] { arm64CodeAppend(code, arm64ClearDeferredScopeSlotCode(slot, s)) }
+	}
+	ret code
+}
+
+fn arm64JumpScopeCleanupCode(label:string, continuing:bool, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code; scope = s.scopeCleanup
+	for scope != nil
+	{
+		target = scope.breakLabel; if continuing { target = scope.continueLabel }
+		if target != label { break }
+		arm64CodeAppend(code, arm64ScopeCleanupCode(scope, s)); scope = scope.parent
+	}
+	ret code
+}
+
+fn arm64ScopeJumpCode(label:string, continuing:bool, s:Arm64State) Arm64Code
+{
+	ret arm64CodeJoin([arm64JumpScopeCleanupCode(label, continuing, s), arm64JumpCode(label)])
+}

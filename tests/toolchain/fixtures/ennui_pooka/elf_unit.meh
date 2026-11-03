@@ -1,0 +1,115 @@
+@mod mehc
+@inc os
+@inc object/pooka
+
+fn need(ok:bool, label:string)
+{
+	if !ok { eprintln("POOKA ELF: {}", label); exit(1) }
+}
+
+fn patched(data:[]byte, at:int64, width:int64, value:uint64) []byte
+{
+	copy = bytes(len(data))
+	for i = 0; i < len(data); i += 1 { copy[i] = data[i] }
+	for i = 0; i < width; i += 1 { copy[at + i] = byte(value >> (i * 8)) }
+	ret copy
+}
+
+fn rejected(data:[]byte, label:string)
+{
+	o, e = pookaFromElf(data, true)
+	if e == nil { _, e = pooka.Encode(o) }
+	need(e != nil, "accepted " + label)
+}
+
+fn main()
+{
+	data, readError = os.ReadfileBytes(argv[0])
+	need(readError == nil, "read independent assembler object")
+	o, e = pookaFromElf(data, true)
+	need(e == nil and len(o.sections) == 4 and len(o.relocations) == 12, "reference object structure")
+	need(o.sections[0].kind == "CODE" and len(o.sections[0].data) == 48, "instruction extent")
+	need(o.sections[1].kind == "DATA" and len(o.sections[1].data) == 24, "data extent")
+	need(o.sections[2].kind == "BSS " and o.sections[2].size == 32 and len(o.sections[2].data) == 0, "zero-fill extent")
+	need(o.sections[3].kind == "CODE" and o.sections[3].alignment == 4 and o.sections[3].size == 8, "SDK read-only constants in code")
+	for i = 0; i < 8; i += 1
+	{
+		expected:byte = 0
+		if i < 5 { expected = byte(i + 1) }
+		need(o.sections[3].data[i] == expected, "constant bytes and tail padding " + i.str())
+	}
+	legacy, legacyError = pookaFromElf(data, false)
+	need(legacyError == nil and legacy.sections[3].kind == "DATA" and len(legacy.sections[3].data) == 5, "legacy constant placement remains unchanged")
+	expected = [pooka.Branch26, pooka.Branch26, pooka.Page21, pooka.Add12, pooka.Ldst8, pooka.Ldst16, pooka.Ldst32, pooka.Ldst64, pooka.Ldst128, pooka.Abs64, pooka.Abs64, pooka.Abs64]
+	offsets = [0, 4, 8, 12, 16, 20, 24, 28, 32, 0, 8, 16]
+	addends = [0, 4, 4096, -8, 0, 2, 4, 8, 16, -8, 16, 0]
+	names = ["Helper", "Helper", "Helper", "Helper", "payload", "payload", "payload", "payload", "payload", "Helper", "External", "Weak"]
+	for i, relocation = o.relocations
+	{
+		need(relocation.operation == expected[i] and relocation.offset == uint64(offsets[i]) and relocation.addend == addends[i], "relocation fields " + i.str())
+		need(relocation.symbol >= 0 and relocation.symbol < len(o.symbols), "symbol remapping bounds")
+		need(o.symbols[relocation.symbol].name == names[i], "symbol remapping " + i.str())
+		section:int64 = 0
+		if i >= 9 { section = 1 }
+		need(relocation.section == section, "section remapping " + i.str())
+	}
+	absolute = false; weak = false
+	for symbol = o.symbols
+	{
+		if symbol.name == "AllBits" { absolute = symbol.section == pooka.Absolute and symbol.value == ~uint64(0) }
+		if symbol.name == "Weak" { weak = symbol.section == pooka.Undefined and symbol.binding == pooka.Weak }
+	}
+	need(absolute and weak, "full-width absolute and weak symbols")
+	encoded, encodeError = pooka.Encode(o)
+	need(encodeError == nil and encoded[6] == byte(pooka.Regular), "regular layout retains u64 symbol values")
+	again, decodeError = pooka.Decode(encoded)
+	need(decodeError == nil and len(again.relocations) == len(expected), "POOKA round trip")
+	for symbol = again.symbols { if symbol.name == "AllBits" { need(symbol.value == ~uint64(0), "absolute round trip") } }
+
+	reader = new pookaElfReader; reader.data = data
+	sections = pookaElfSections(reader)
+	need(len(reader.problem) == 0, "reference section lookup")
+	shoff = int64(reader.number(40, 8))
+	textIndex:int64 = -1; bssIndex:int64 = -1; relocationIndex:int64 = -1; symbolIndex:int64 = -1
+	for i, section = sections
+	{
+		if section.name == ".text" { textIndex = i }
+		if section.name == ".bss" { bssIndex = i }
+		if section.name == ".rela.text" { relocationIndex = i }
+		if section.kind == 2 { symbolIndex = i }
+	}
+	need(textIndex >= 0 and bssIndex >= 0 and relocationIndex >= 0 and symbolIndex >= 0, "reference table inventory")
+	rejected(patched(data, shoff + bssIndex * 64 + 8, 8, uint64(7)), "executable BSS")
+	relocationAt = int64(sections[relocationIndex].offset)
+	headerOffsets = [4, 5, 16, 18, 20, 40, 52, 58, 60, 62, shoff + textIndex * 64 + 8, shoff + textIndex * 64 + 48, shoff + relocationIndex * 64 + 56, relocationAt, relocationAt]
+	widths = [1, 1, 2, 2, 4, 8, 2, 2, 2, 2, 8, 8, 8, 8, 8]
+	values = [uint64(1), 2, 2, 62, 0, ~uint64(0), 63, 63, 0, 65535, 1030, 3, 8, ~uint64(0), 2]
+	for i, at = headerOffsets { rejected(patched(data, at, widths[i], values[i]), "malformed field " + i.str()) }
+	info = reader.number(relocationAt + 8, 8)
+	rejected(patched(data, relocationAt + 8, 8, (uint64(0xffffffff) << 32) | (info & uint64(0xffffffff))), "relocation symbol index")
+	rejected(patched(data, relocationAt + 8, 8, (info & ~uint64(0xffffffff)) | uint64(999)), "relocation operation")
+	rejected(patched(data, shoff + symbolIndex * 64 + 40, 4, uint64(len(sections))), "symbol string-table index")
+	// Every shorter prefix cuts a header/table or its backing data.
+	for count = 0; count < len(data); count += 1
+	{
+		short = bytes(count)
+		for i = 0; i < count; i += 1 { short[i] = data[i] }
+		rejected(short, "truncated object " + count.str())
+	}
+
+	wide = patched(data, shoff + bssIndex * 64 + 32, 8, ~uint64(0))
+	large, largeError = pookaFromElf(wide, true)
+	need(largeError == nil and large.sections[2].size == ~uint64(0), "full u64 BSS without backing allocation")
+	largeBytes, largeEncodeError = pooka.Encode(large)
+	need(largeEncodeError == nil and largeBytes[6] == byte(pooka.Expanded), "BSS promotes to expanded rules")
+	largeAgain, largeDecodeError = pooka.Decode(largeBytes)
+	need(largeDecodeError == nil and largeAgain.sections[2].size == ~uint64(0), "full BSS round trip")
+	minimum = patched(data, relocationAt + 16, 8, uint64(1) << 63)
+	negative, negativeError = pookaFromElf(minimum, true)
+	need(negativeError == nil and negative.relocations[0].addend == -9223372036854775808, "minimum signed addend")
+	negativeBytes, negativeEncodeError = pooka.Encode(negative)
+	need(negativeEncodeError == nil, "minimum signed addend encoding")
+	negativeAgain, negativeDecodeError = pooka.Decode(negativeBytes)
+	need(negativeDecodeError == nil and negativeAgain.relocations[0].addend == -9223372036854775808, "minimum signed addend round trip")
+	println("POOKA ELF adapter checks passed")
+}

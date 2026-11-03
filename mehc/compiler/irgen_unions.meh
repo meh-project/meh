@@ -1,0 +1,395 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	fn initialiseUnionFields(n:Node, info:StructInfo, name:string, address:string)
+	{
+		for field = n.more
+		{
+			index = self.fieldIndex(info, field.parts[0].text)
+			t = info.fields[index].typ
+			if t.kind != TK.Int and t.kind != TK.UInt and t.kind != TK.Float and t.kind != TK.Bool and !UnionInlineRecord(t, self.structs)
+			{
+				path = n.source
+				if path == "" and self.current != nil { path = self.current.source }
+				if path == "" { path = self.programPath }
+				line = n.line
+				if line <= 0 { line = self.curLine }
+				self.irError = "LLVM backend does not support non-scalar union initialiser field '" + name + "." + field.parts[0].text + "' at " + path + ":" + line.str()
+				ret
+			}
+			previousType = self.expectedType
+			self.expectedType = t
+			value = self.genExpr(field.parts[1])
+			self.expectedType = previousType
+			value = self.coerceTo(value, t)
+			slot = self.fieldAddress(name, info, field.parts[0].text, address)
+			if UnionInlineRecord(t, self.structs)
+			{
+				self.storeUnionRecord(slot, t, value, field.parts[1])
+				continue
+			}
+			if !self.storeUnionScalar(slot, t, value.value)
+			{
+				self.emit("  store " + self.llvmType(t) + " " + value.value + ", ptr " + slot + ", align 8")
+			}
+		}
+	}
+
+	// Value records include untagged unions. Both own private heap storage;
+	// the narrower isPlainStruct predicate remains the C ABI classification.
+	fn isValueStruct(t:SType) bool
+	{
+		if t == nil or t.kind != TK.Struct { ret false }
+		info, known = self.structs[t.name]
+		if !known or info.isClass { ret false }
+		if !info.isUnion { ret true }
+		for field = info.fields
+		{
+			kind = field.typ.kind
+			if kind != TK.Int and kind != TK.UInt and kind != TK.Float and kind != TK.Bool and !UnionInlineRecord(field.typ, self.structs) { ret false }
+		}
+		ret true
+	}
+
+	// Ordinary integer expressions are widened to i64. Overlapping union
+	// fields must access their declared bytes so narrow stores preserve the
+	// rest of the shared storage and narrow reads ignore neighbouring bytes.
+	fn unionScalarStorageType(t:SType) string
+	{
+		if t.kind == TK.Bool { ret "i8" }
+		if (t.kind == TK.Int or t.kind == TK.UInt) and t.width > 0 and t.width < 64 { ret "i" + t.width.str() }
+		ret ""
+	}
+
+	fn isInlineUnionArm(n:Node) bool
+	{
+		for n != nil and n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n == nil or n.kind != N.Member or len(n.parts) == 0 { ret false }
+		unionType = self.inferExprType(n.parts[0])
+		unionName = self.resolveTypeName(unionType.name)
+		info, has = self.structs[unionName]
+		if !has or !info.isUnion { ret false }
+		index = self.fieldIndex(info, n.text)
+		if index < 0 or index >= len(info.fields) { ret false }
+		ret UnionInlineRecord(info.fields[index].typ, self.structs)
+	}
+
+	fn inlineUnionFieldAddress(base:string, recordType:SType, fieldName:string) string
+	{
+		info = self.structs[self.resolveTypeName(recordType.name)]
+		index = self.fieldIndex(info, fieldName)
+		address = self.temp()
+		offset = UnionInlineRecordFieldOffset(recordType, index, self.structs)
+		self.emit("  " + address + " = getelementptr i8, ptr " + base + ", i64 " + offset.str())
+		ret address
+	}
+
+	fn copyPackedInlineUnionRecord(address:string, t:SType) string
+	{
+		name = self.resolveTypeName(t.name)
+		info = self.structs[name]
+		aggregate = self.structAggType(name)
+		copy:string
+		if self.runtimeBasic
+		{
+			copy = self.temp()
+			self.emit("  " + copy + " = alloca " + aggregate + ", align 8")
+		}
+		else
+		{
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + name + ", ptr null, i32 1) to i64))")
+			copy = self.temp()
+			self.emit("  " + copy + " = inttoptr i64 " + raw + " to ptr")
+		}
+		self.emit("  store " + aggregate + " zeroinitializer, ptr " + copy + ", align 8")
+		for i = 0; i < len(info.fields); i += 1
+		{
+			field = info.fields[i]
+			width = field.typ.width
+			offset = UnionInlineRecordFieldOffset(t, i, self.structs)
+			sourceAddress = address
+			if offset > 0
+			{
+				sourceAddress = self.temp()
+				self.emit("  " + sourceAddress + " = getelementptr i8, ptr " + address + ", i64 " + offset.str())
+			}
+			storage = "i" + width.str()
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load " + storage + ", ptr " + sourceAddress + ", align 1")
+			if width < 64
+			{
+				widened = self.temp()
+				extension = "zext"
+				if field.typ.kind == TK.Int { extension = "sext" }
+				self.emit("  " + widened + " = " + extension + " " + storage + " " + loaded + " to i64")
+				loaded = widened
+			}
+			destination = self.fieldAddress(name, info, field.name, copy)
+			self.emit("  store i64 " + loaded + ", ptr " + destination + ", align 8")
+		}
+		ret copy
+	}
+
+	// Nested child records are stored inline in union bytes but as pointers in
+	// ordinary records. Rebuild the ordinary child allocation on field reads.
+	fn copyNestedInlineUnionRecord(address:string, t:SType) string
+	{
+		name = self.resolveTypeName(t.name)
+		info = self.structs[name]
+		aggregate = self.structAggType(name)
+		copy:string
+		if self.runtimeBasic
+		{
+			copy = self.temp()
+			self.emit("  " + copy + " = alloca " + aggregate + ", align 8")
+		}
+		else
+		{
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + name + ", ptr null, i32 1) to i64))")
+			copy = self.temp()
+			self.emit("  " + copy + " = inttoptr i64 " + raw + " to ptr")
+		}
+		self.emit("  store " + aggregate + " zeroinitializer, ptr " + copy + ", align 8")
+		for i = 0; i < len(info.fields); i += 1
+		{
+			field = info.fields[i]
+			offset = UnionInlineRecordFieldOffset(t, i, self.structs)
+			sourceAddress = address
+			if offset > 0
+			{
+				sourceAddress = self.temp()
+				self.emit("  " + sourceAddress + " = getelementptr i8, ptr " + address + ", i64 " + offset.str())
+			}
+			storage = "i" + field.typ.width.str()
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load " + storage + ", ptr " + sourceAddress + ", align 1")
+			if field.typ.width < 64
+			{
+				widened = self.temp()
+				extension = "zext"
+				if field.typ.kind == TK.Int { extension = "sext" }
+				self.emit("  " + widened + " = " + extension + " " + storage + " " + loaded + " to i64")
+				loaded = widened
+			}
+			destination = self.fieldAddress(name, info, field.name, copy)
+			if field.typ.kind == TK.Float
+			{
+				floating = self.temp()
+				self.emit("  " + floating + " = bitcast i64 " + loaded + " to double")
+				self.emit("  store double " + floating + ", ptr " + destination + ", align 8")
+			}
+			else { self.emit("  store i64 " + loaded + ", ptr " + destination + ", align 8") }
+		}
+		ret copy
+	}
+
+	fn loadInlineUnionField(address:string, t:SType) string
+	{
+		storage = self.unionScalarStorageType(t)
+		if storage == "" { storage = self.llvmType(t) }
+		loaded = self.temp()
+		self.emit("  " + loaded + " = load " + storage + ", ptr " + address + ", align 1")
+		if storage == self.llvmType(t) { ret loaded }
+		value = self.temp()
+		extension = "zext"
+		if t.kind == TK.Int { extension = "sext" }
+		self.emit("  " + value + " = " + extension + " " + storage + " " + loaded + " to i64")
+		ret value
+	}
+
+	fn storeInlineUnionField(address:string, t:SType, value:string)
+	{
+		storage = self.unionScalarStorageType(t)
+		if storage == "" { storage = self.llvmType(t) }
+		stored = value
+		if storage != self.llvmType(t)
+		{
+			stored = self.temp()
+			self.emit("  " + stored + " = trunc i64 " + value + " to " + storage)
+		}
+		self.emit("  store " + storage + " " + stored + ", ptr " + address + ", align 1")
+	}
+
+	fn loadUnionField(address:string, t:SType) string
+	{
+		if UnionInlineRecord(t, self.structs) { ret address }
+		storage = self.unionScalarStorageType(t)
+		if storage == "" { storage = self.llvmType(t) }
+		loaded = self.temp()
+		self.emit("  " + loaded + " = load " + storage + ", ptr " + address + ", align 8")
+		if storage == self.llvmType(t) { ret loaded }
+		value = self.temp()
+		if t.kind == TK.Bool { self.emit("  " + value + " = icmp ne i8 " + loaded + ", 0") }
+		else
+		{
+			extension = "zext"
+			if t.kind == TK.Int { extension = "sext" }
+			self.emit("  " + value + " = " + extension + " " + storage + " " + loaded + " to i64")
+		}
+		ret value
+	}
+
+	// Record arms occupy the union bytes themselves. Materialise the source
+	// before storing, so assigning an arm to itself remains safe.
+	fn storeUnionRecord(address:string, t:SType, value:ExprValue, source:Node)
+	{
+		info = self.structs[self.resolveTypeName(t.name)]
+		if UnionInlineRecordNestedSupported(t, self.structs)
+		{
+			parent = info
+			childType = parent.fields[0].typ
+			childInfo = self.structs[self.resolveTypeName(childType.name)]
+			inlineSource = self.isInlineUnionArm(source) and !value.owned
+			childAddress = value.value
+			if !inlineSource
+			{
+				childField = self.fieldAddress(self.resolveTypeName(t.name), parent, parent.fields[0].name, value.value)
+				childAddress = self.temp()
+				self.emit("  " + childAddress + " = load ptr, ptr " + childField + ", align 8")
+				zeroChild = self.temp()
+				self.emit("  " + zeroChild + " = alloca " + self.structAggType(self.resolveTypeName(childType.name)) + ", align 8")
+				self.emit("  store " + self.structAggType(self.resolveTypeName(childType.name)) + " zeroinitializer, ptr " + zeroChild + ", align 8")
+				present = self.temp()
+				self.emit("  " + present + " = icmp ne ptr " + childAddress + ", null")
+				safeChild = self.temp()
+				self.emit("  " + safeChild + " = select i1 " + present + ", ptr " + childAddress + ", ptr " + zeroChild)
+				childAddress = safeChild
+			}
+			staged = new([]string)
+			for i = 0; i < len(childInfo.fields); i += 1
+			{
+				field = childInfo.fields[i]
+				offset = UnionInlineRecordFieldOffset(childType, i, self.structs)
+				sourceOffset = offset
+				storage = "i" + field.typ.width.str()
+				if !inlineSource
+				{
+				sourceOffset = self.fieldIndex(childInfo, field.name) * 8
+					storage = self.llvmType(field.typ)
+				}
+				sourceAddress = childAddress
+				if sourceOffset > 0
+				{
+					sourceAddress = self.temp()
+					self.emit("  " + sourceAddress + " = getelementptr i8, ptr " + childAddress + ", i64 " + sourceOffset.str())
+				}
+				loaded = self.temp()
+				self.emit("  " + loaded + " = load " + storage + ", ptr " + sourceAddress + ", align 1")
+				if field.typ.kind == TK.Float and storage == "double"
+				{
+					bits = self.temp()
+					self.emit("  " + bits + " = bitcast double " + loaded + " to i64")
+					loaded = bits
+				}
+				else if storage != "i64"
+				{
+					widened = self.temp()
+					extension = "zext"
+					if field.typ.kind == TK.Int { extension = "sext" }
+					self.emit("  " + widened + " = " + extension + " " + storage + " " + loaded + " to i64")
+					loaded = widened
+				}
+				append(staged, loaded)
+			}
+			size = UnionInlineRecordSize(t, self.structs)
+			self.emit("  store [" + size.str() + " x i8] zeroinitializer, ptr " + address + ", align 1")
+			for i = 0; i < len(childInfo.fields); i += 1
+			{
+				field = childInfo.fields[i]
+				offset = UnionInlineRecordFieldOffset(t, 0, self.structs) + UnionInlineRecordFieldOffset(childType, i, self.structs)
+				fieldAddress = address
+				if offset > 0
+				{
+					fieldAddress = self.temp()
+					self.emit("  " + fieldAddress + " = getelementptr i8, ptr " + address + ", i64 " + offset.str())
+				}
+				storage = "i" + field.typ.width.str()
+				stored = staged[i]
+				if field.typ.width < 64
+				{
+					stored = self.temp()
+					self.emit("  " + stored + " = trunc i64 " + staged[i] + " to " + storage)
+				}
+				self.emit("  store " + storage + " " + stored + ", ptr " + fieldAddress + ", align 1")
+			}
+			if value.owned { self.emitCompilerOwnedRelease(value.value, t) }
+			ret
+		}
+		if UnionInlineRecordPacked(t, self.structs)
+		{
+			// Ordinary LLVM records use canonical i64 fields. The union stores
+			// their declared-width bytes, so stage each field before clearing the
+			// destination (the source may be this same inline arm).
+			inlineSource = self.isInlineUnionArm(source) and !value.owned
+			staged = new([]string)
+			for i = 0; i < 2; i += 1
+			{
+				fieldType = info.fields[i].typ
+				offset = UnionInlineRecordFieldOffset(t, i, self.structs)
+				sourceOffset = i * 8
+				storage = self.llvmType(fieldType)
+				if inlineSource
+				{
+					sourceOffset = offset
+					storage = "i" + fieldType.width.str()
+				}
+				sourceAddress = value.value
+				if sourceOffset > 0
+				{
+					sourceAddress = self.temp()
+					self.emit("  " + sourceAddress + " = getelementptr i8, ptr " + value.value + ", i64 " + sourceOffset.str())
+				}
+				loaded = self.temp()
+				self.emit("  " + loaded + " = load " + storage + ", ptr " + sourceAddress + ", align 1")
+				if storage != "i64"
+				{
+					widened = self.temp()
+					extension = "zext"
+					if fieldType.kind == TK.Int { extension = "sext" }
+					self.emit("  " + widened + " = " + extension + " " + storage + " " + loaded + " to i64")
+					loaded = widened
+				}
+				append(staged, loaded)
+			}
+			size = UnionInlineRecordSize(t, self.structs)
+			self.emit("  store [" + size.str() + " x i8] zeroinitializer, ptr " + address + ", align 1")
+			for i = 0; i < 2; i += 1
+			{
+				fieldType = info.fields[i].typ
+				offset = UnionInlineRecordFieldOffset(t, i, self.structs)
+				fieldAddress = address
+				if offset > 0
+				{
+					fieldAddress = self.temp()
+					self.emit("  " + fieldAddress + " = getelementptr i8, ptr " + address + ", i64 " + offset.str())
+				}
+				storage = "i" + fieldType.width.str()
+				truncated = self.temp()
+				self.emit("  " + truncated + " = trunc i64 " + staged[i] + " to " + storage)
+				self.emit("  store " + storage + " " + truncated + ", ptr " + fieldAddress + ", align 1")
+			}
+			if value.owned { self.emitCompilerOwnedRelease(value.value, t) }
+			ret
+		}
+		stored = self.temp()
+		aggregate = self.structAggType(t.name)
+		self.emit("  " + stored + " = load " + aggregate + ", ptr " + value.value + ", align 8")
+		self.emit("  store " + aggregate + " " + stored + ", ptr " + address + ", align 8")
+		if value.owned { self.emitCompilerOwnedRelease(value.value, t) }
+	}
+
+	fn storeUnionScalar(address:string, t:SType, value:string) bool
+	{
+		storage = self.unionScalarStorageType(t)
+		if storage == "" { ret false }
+		stored = self.temp()
+		if t.kind == TK.Bool { self.emit("  " + stored + " = zext i1 " + value + " to i8") }
+		else { self.emit("  " + stored + " = trunc i64 " + value + " to " + storage) }
+		self.emit("  store " + storage + " " + stored + ", ptr " + address + ", align 8")
+		ret true
+	}
+}

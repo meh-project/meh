@@ -1,0 +1,422 @@
+@mod tls
+@inc os
+@inc net
+@inc crypto
+
+// TlsClientConfig contains opt-in state for features that are not part of
+// the historical dial signatures. The existing TlsDial* functions continue
+// to use a fresh handshake and keep these options disabled.
+class TlsClientConfig
+{
+	store:crypto.TrustStore
+	credentials:TlsCredentials
+	sessions:TlsClientSessionBackend
+	protocols:[]string
+	keyExchangeGroups:[]int64
+	earlyDataSource:fn () []byte, error
+	fn init(store:crypto.TrustStore)
+	{
+		self.store = store
+		self.credentials = nil
+		self.sessions = nil
+		self.protocols = new([]string)
+		self.keyExchangeGroups = new([]int64)
+		self.earlyDataSource = nil
+	}
+	// ClientCredentials provides a standard-library operation.
+	fn ClientCredentials(credentials:TlsCredentials)
+	{
+		self.credentials = credentials
+	}
+	// SessionCache provides a standard-library operation.
+	fn SessionCache(cache:TlsClientSessionBackend)
+	{
+		self.sessions = cache
+	}
+	// TrustStore provides a standard-library operation.
+	fn TrustStore() crypto.TrustStore { ret self.store }
+	// Credentials provides a standard-library operation.
+	fn Credentials() TlsCredentials { ret self.credentials }
+	// SessionCacheValue provides a standard-library operation.
+	fn SessionCacheValue() TlsClientSessionBackend { ret self.sessions }
+	// ALPN provides a standard-library operation.
+	fn ALPN(protocols:[]string) { self.protocols = protocols }
+	// Protocols provides a standard-library operation.
+	fn Protocols() []string { ret self.protocols }
+	// KeyExchangeGroups enables experimental post-quantum TLS 1.3 groups.
+	// An empty list preserves the historical X25519-only behaviour.
+	fn KeyExchangeGroups(groups:[]int64) { self.keyExchangeGroups = groups }
+	// KeyExchangeGroupsValue provides a standard-library operation.
+	fn KeyExchangeGroupsValue() []int64 { ret self.keyExchangeGroups }
+	// EnableEarlyData supplies one-shot application bytes for TLS 1.3 0-RTT.
+	fn EnableEarlyData(source:fn () []byte, error) error
+	{
+		if source == nil { ret error("tls: 0-RTT requires an early-data source") }
+		self.earlyDataSource = source
+		ret nil
+	}
+	// EarlyDataSource provides a standard-library operation.
+	fn EarlyDataSource() fn () []byte, error { ret self.earlyDataSource }
+}
+
+// NewTlsClientConfig provides a standard-library operation.
+fn NewTlsClientConfig(store:crypto.TrustStore) TlsClientConfig
+{
+	ret new TlsClientConfig(store)
+}
+
+// tls: Transport Layer Security over a TCP connection. TlsDial connects and
+// verifies the server certificate and hostname against the bundled trust
+// roots, returning a SecureConn that satisfies the http Connection interface
+// (read, write, writeStr, close) like net.Conn.
+
+// SecureConn is a verified TLS connection. It owns the TCP socket, the record
+// buffer and the record cipher, and pages decrypted application data to its
+// caller in read() calls.
+class SecureConn
+{
+	conn:net.Conn
+	host:string
+	buffer:SocketBuffer
+	cipher:RecordCipher
+	pending:[]byte
+	pos:int64
+	open:bool
+	selectedProtocol:string
+	resumed:bool
+	sessionCache:TlsClientSessionBackend
+	sessionResumptionSecret:[]byte
+	sessionHash:int64
+	sessionCipher:int64
+	postCredentials:TlsCredentials
+	postHash:int64
+	postMessages:[]byte
+	postAuthPending:bool
+	earlyDataAccepted:bool
+	fn init(conn:net.Conn, host:string, buffer:SocketBuffer, cipher:RecordCipher)
+	{
+		self.conn = conn
+		self.host = host
+		self.buffer = buffer
+		self.cipher = cipher
+		self.pending = bytes(0)
+		self.pos = 0
+		self.open = true
+		self.selectedProtocol = ""
+		self.resumed = false
+		self.sessionCache = nil
+		self.sessionResumptionSecret = bytes(0)
+		self.sessionHash = 0
+		self.sessionCipher = 0
+		self.postCredentials = nil
+		self.postHash = 0
+		self.postMessages = bytes(0)
+		self.postAuthPending = false
+		self.earlyDataAccepted = false
+	}
+	// SelectedProtocol returns the ALPN protocol selected during the handshake.
+	fn SelectedProtocol() string
+	{
+		ret self.selectedProtocol
+	}
+	// Resumed reports whether this connection used an accepted TLS 1.3 PSK.
+	fn Resumed() bool { ret self.resumed }
+	// EarlyDataAccepted reports whether this connection accepted TLS 1.3 early data.
+	fn EarlyDataAccepted() bool { ret self.earlyDataAccepted }
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("tls: connection is closed")
+		}
+		if len(buf) == 0
+		{
+			ret 0, nil
+		}
+		for
+		{
+			if self.pos >= len(self.pending)
+			{
+				self.pending = bytes(0)
+				self.pos = 0
+				ctype, payload, re = readRecord(self.buffer, self.cipher)
+				if re != nil
+				{
+					ret 0, re
+				}
+				if ctype == TLSRecordAlert
+				{
+					if len(payload) == 2 and payload[0] == 1 and payload[1] == 0
+					{
+						self.open = false
+						self.conn.close()
+						ret 0, nil
+					}
+					ret 0, error("tls: alert from server")
+				}
+				if ctype == TLSRecordHandshake
+				{
+					if len(payload) >= 1 and payload[0] == 13 and self.postHash != 0
+					{
+						e = tls13RespondToPostClientAuthentication(self, payload)
+						if e != nil { ret 0, e }
+						continue
+					}
+					if self.sessionCache != nil and len(self.sessionResumptionSecret) > 0
+					{
+						e = tls13CacheNewSessionTicket(self.sessionCache, self.host, self.sessionResumptionSecret, self.sessionHash, self.sessionCipher, payload)
+						if e != nil { ret 0, e }
+					}
+					continue
+				}
+				if ctype != TLSRecordApplicationData
+				{
+					ret 0, error("tls: unexpected record type")
+				}
+				if len(payload) == 0
+				{
+					continue
+				}
+				self.pending = payload
+			}
+			take = len(buf)
+			if len(self.pending) - self.pos < take
+			{
+				take = len(self.pending) - self.pos
+			}
+			for i = 0; i < take; i += 1
+			{
+				buf[i] = self.pending[self.pos + i]
+			}
+			self.pos = self.pos + take
+			ret take, nil
+		}
+	}
+	fn write(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("tls: connection is closed")
+		}
+		total = 0
+		for offset = 0; offset < len(buf); offset += tlsMaxPlaintext
+		{
+			fragEnd = offset + tlsMaxPlaintext
+			if fragEnd > len(buf)
+			{
+				fragEnd = len(buf)
+			}
+			e = writeRecord(self.conn, self.cipher, TLSRecordApplicationData, buf[offset:fragEnd])
+			if e != nil
+			{
+				ret total, e
+			}
+			total = total + fragEnd - offset
+		}
+		ret total, nil
+	}
+	fn writeStr(s:string) int64, error
+	{
+		match self.write(strbytes(s))
+		{
+			OK(n): ret n, nil
+			Err(e): ret 0, e
+		}
+	}
+	// Shutdown closes one or both directions of the underlying stream. how is
+	// 0 for reads, 1 for writes and 2 for both directions.
+	fn Shutdown(how:int64) error
+	{
+		if !self.open
+		{
+			ret error("tls: connection is closed")
+		}
+		ret self.conn.Shutdown(how)
+	}
+	// HalfCloseWrite sends the write-side end-of-stream signal while keeping
+	// the read side available for the peer's final response.
+	fn HalfCloseWrite() error
+	{
+		ret self.Shutdown(1)
+	}
+	// LocalAddr provides a standard-library operation.
+	fn LocalAddr() string, int64, error
+	{
+		if !self.open
+		{
+			ret "", 0, error("tls: connection is closed")
+		}
+		host, port, e = self.conn.LocalAddr()
+		ret host, port, e
+	}
+	// PeerAddr provides a standard-library operation.
+	fn PeerAddr() string, int64, error
+	{
+		if !self.open
+		{
+			ret "", 0, error("tls: connection is closed")
+		}
+		host, port, e = self.conn.PeerAddr()
+		ret host, port, e
+	}
+	fn close() error
+	{
+		if !self.open
+		{
+			ret nil
+		}
+		self.open = false
+		alert:[]byte = [1, 0]
+		alertError = writeRecord(self.conn, self.cipher, TLSRecordAlert, alert)
+		closeError = self.conn.close()
+		if alertError != nil
+		{
+			ret alertError
+		}
+		ret closeError
+	}
+	fn deinit()
+	{
+		if self.open
+		{
+			self.open = false
+			self.conn.close()
+		}
+	}
+}
+
+mut defaultStore:crypto.TrustStore = nil
+
+// defaultTrustStore returns the shared default root store, building it once on
+// first use. Rebuilding it per connection re-parsed the whole CA bundle.
+fn defaultTrustStore() crypto.TrustStore, error
+{
+	if defaultStore != nil
+	{
+		ret defaultStore, nil
+	}
+	store, e = buildDefaultTrustStore()
+	if e != nil
+	{
+		ret nil, e
+	}
+	defaultStore = store
+	ret defaultStore, nil
+}
+
+// buildDefaultTrustStore builds the default root store from the compiled-in
+// PEM bundle, supplemented by the first usable platform CA bundle.
+fn buildDefaultTrustStore() crypto.TrustStore, error
+{
+	store = crypto.NewTrustStore()
+	embeddedError = store.AddPEM(RootBundle)
+	for path = [
+		"/etc/ssl/cert.pem",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/ssl/certs/ca-bundle.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+		"/usr/local/share/certs/ca-root-nss.crt",
+		"/usr/local/etc/openssl@3/cert.pem",
+		"/opt/homebrew/etc/openssl@3/cert.pem",
+		"/usr/local/etc/openssl/cert.pem",
+		"/opt/homebrew/etc/openssl/cert.pem",
+		"/etc/openssl/cert.pem"
+	]
+	{
+		pem, pe = os.Readfile(path)
+		if pe == nil
+		{
+			if store.AddPEM(pem) != nil { continue }
+			ret store, nil
+		}
+	}
+	if embeddedError != nil { ret nil, embeddedError }
+	ret store, nil
+}
+
+// TlsDialWithStore connects to host:port over TLS using an explicit trust
+// store, verifying the server certificate and hostname before returning.
+fn TlsDialWithStore(host:string, port:int64, timeout:int64, store:crypto.TrustStore) SecureConn, error
+{
+	conn, e = net.DialTimeout(host, port, timeout)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ready, he = tls13Handshake(conn, host, store, new([]string))
+	if he != nil { conn.close(); ret nil, he }
+	ret ready, nil
+}
+
+// TlsClientWithALPN performs a TLS 1.3 client handshake over an established
+// connection. A nil store uses the bundled roots supplemented by the first
+// usable platform CA bundle; pass crypto.NewTrustStore() for an intentionally
+// empty store. It takes ownership of conn and closes it when initialisation or
+// the handshake fails. Callers that need a proxy CONNECT tunnel use this
+// rather than dialing the origin directly.
+fn TlsClientWithALPN(conn:net.Conn, host:string, protocols:[]string, store:crypto.TrustStore) SecureConn, error
+{
+	if store == nil
+	{
+		store, se = defaultTrustStore()
+		if se != nil
+		{
+			conn.close()
+			ret nil, se
+		}
+	}
+	ready, he = tls13Handshake(conn, host, store, protocols)
+	if he != nil
+	{
+		conn.close()
+		ret nil, he
+	}
+	tlsDebug("TLS connection established with TLS 1.3")
+	ret ready, nil
+}
+
+// TlsDialWithALPN is the configurable client entry point. The historical
+// dial functions remain unchanged and send no ALPN protocols.
+fn TlsDialWithALPN(host:string, port:int64, timeout:int64, protocols:[]string, store:crypto.TrustStore) SecureConn, error
+{
+	conn, e = net.DialTimeout(host, port, timeout)
+	if e != nil { ret nil, e }
+	ready, he = TlsClientWithALPN(conn, host, protocols, store)
+	ret ready, he
+}
+
+// TlsDialWithConfig is the opt-in TLS 1.3 client entry point. It does not
+// fall back to TLS 1.2 because the supplied session and authentication policy
+// are TLS 1.3-specific.
+fn TlsDialWithConfig(host:string, port:int64, timeout:int64, config:TlsClientConfig) SecureConn, error
+{
+	if config == nil or config.store == nil { ret nil, error("tls: client configuration requires a trust store") }
+	conn, e = net.DialTimeout(host, port, timeout)
+	if e != nil { ret nil, e }
+	ready, he = tls13ClientHandshake(conn, host, config.store, config.protocols, config.sessions, config.credentials, config.earlyDataSource, config.keyExchangeGroups)
+	if he != nil { conn.close(); ret nil, he }
+	tlsDebug("TLS connection established with configured TLS 1.3")
+	ret ready, nil
+}
+
+// TlsDialTimeout connects to host:port over TLS, verifying against the
+// bundled roots. The read/write deadline is in seconds; 0 leaves the OS
+// defaults.
+fn TlsDialTimeout(host:string, port:int64, timeout:int64) SecureConn, error
+{
+	store, se = defaultTrustStore()
+	if se != nil
+	{
+		ret nil, se
+	}
+	c, e = TlsDialWithStore(host, port, timeout, store)
+	ret c, e
+}
+
+// TlsDial connects to host:port over TLS with the OS default deadline.
+fn TlsDial(host:string, port:int64) SecureConn, error
+{
+	c, e = TlsDialTimeout(host, port, 0)
+	ret c, e
+}

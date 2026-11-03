@@ -1,0 +1,129 @@
+@mod macholink
+@inc crypto
+@inc darwinlink
+@inc os
+@inc strings
+
+// DarwinCommand links the supported Apple ARM64 command-line operands and
+// returns an unsigned image and its output path. Apply DarwinAdHocSigning
+// after final image processing. Unsupported options fail.
+fn DarwinCommand(arguments:[]string) []byte, string, error
+{
+	ret DarwinCommandWithWarnings(arguments, nil)
+}
+
+// DarwinCommandWithWarnings appends recoverable provider warnings to warnings.
+// Existing errors and output handling follow DarwinCommand.
+fn DarwinCommandWithWarnings(arguments:[]string, warnings:[]string) []byte, string, error
+{
+	ret DarwinCommandWithInputs(arguments, warnings, new DarwinInputFiles)
+}
+
+// DarwinCommandWithInputs links from caller-owned provider acquisitions.
+fn DarwinCommandWithInputs(arguments:[]string, warnings:[]string, files:DarwinInputFiles) []byte, string, error
+{
+	if files == nil { ret nil, "", linkError("missing Darwin input context") }
+	options = new LinkImageOptions; options.symbolPolicy = SymbolsAll; options.debugMap = true
+	operands = new([]darwinOperand); search = new([]string); frameworks = new([]string)
+	rpaths = new(map[string]bool)
+	output = ""; architecture = ""; sysroot = ""
+	demangle = false
+	argumentKey = ""
+	for argument = arguments
+	{
+		for value = strbytes(argument) { if value == 0 { ret nil, "", linkError("Darwin linker arguments cannot contain NUL") } }
+		argumentKey += linkKeyField(argument)
+	}
+	identity = crypto.SHA256(strbytes(argumentKey))
+	for i = 0; i < len(arguments); i += 1
+	{
+		arg = arguments[i]
+		if arg == "-demangle" { demangle = true; continue }
+		// These disable payloads this writer already omits.
+		if arg == "-no_function_starts" or arg == "-no_fixup_chains" { continue }
+		if arg == "-adhoc_codesign" or arg == "-no_adhoc_codesign" { continue }
+		if arg == "-dynamic" { continue }
+		if arg == "-x" { options.symbolPolicy = SymbolsExternal; continue }
+		if arg == "-dead_strip" { options.deadStrip = true; continue }
+		if arg == "-dylib" { options.image.kind = ImageDylib; options.imageBase = 0; continue }
+		if arg == "-platform_version"
+		{
+			if i + 3 >= len(arguments) { ret nil, "", linkError("-platform_version requires platform, minimum and SDK versions") }
+			if arguments[i + 1] != "macos" { ret nil, "", linkError("unsupported Darwin platform '" + arguments[i + 1] + "'") }
+			minimum, e = darwinlink.VersionNumber(arguments[i + 2]); if e != nil { ret nil, "", e }
+			sdk, e = darwinlink.VersionNumber(arguments[i + 3]); if e != nil { ret nil, "", e }
+			options.image.minOS = minimum; options.image.sdk = sdk; i += 3; continue
+		}
+		if darwinArgumentOperands(arg) == 1
+		{
+			if i + 1 >= len(arguments) or len(arguments[i + 1]) == 0 { ret nil, "", linkError(arg + " requires an operand") }
+			i += 1; value = arguments[i]
+			// LTO-only driver metadata has no effect on supported native objects.
+			// Bitcode inputs remain rejected by the object/archive decoders.
+			if arg == "-lto_library" { continue }
+			if arg == "-mllvm"
+			{
+				if value != "-enable-linkonceodr-outlining" { ret nil, "", linkError("unsupported Darwin LLVM option '" + value + "'") }
+				continue
+			}
+			if arg == "-arch" { architecture = value; continue }
+			if arg == "-o" { output = value; continue }
+			if arg == "-e" { options.entry = value; continue }
+			if arg == "-syslibroot" { sysroot = value; continue }
+			if arg == "-install_name" { options.image.installName = value; continue }
+			if arg == "-rpath"
+			{
+				if !rpaths[value] { append(options.image.rpaths, value); rpaths[value] = true }
+				continue
+			}
+			if arg == "-L" { append(search, value); continue }
+			if arg == "-l" { append(operands, new darwinOperand(value, "library")); continue }
+			if arg == "-F" { append(frameworks, value); continue }
+			if arg == "-framework" { append(operands, new darwinOperand(value, "framework")); continue }
+			if arg == "-undefined"
+			{
+				if value != "dynamic_lookup" and value != "error" { ret nil, "", linkError("unsupported -undefined policy '" + value + "'") }
+				options.dynamicLookup = value == "dynamic_lookup"; continue
+			}
+			kind = "force"; if arg == "-needed_library" { kind = "needed" }
+			append(operands, new darwinOperand(value, kind)); continue
+		}
+		if strings.HasPrefix(arg, "-L") and len(arg) > 2 { append(search, strings.Substring(arg, 2, len(arg) - 2)); continue }
+		if strings.HasPrefix(arg, "-F") and len(arg) > 2 { append(frameworks, strings.Substring(arg, 2, len(arg) - 2)); continue }
+		// Native long options sharing the -l prefix are not library names.
+		if arg == "-load_hidden" or arg == "-lazy_library" or arg == "-lazy_framework" or arg == "-ld_classic" or arg == "-ld_new" { ret nil, "", linkError("unsupported Darwin linker option '" + arg + "'") }
+		if strings.HasPrefix(arg, "-l") and len(arg) > 2 { append(operands, new darwinOperand(strings.Substring(arg, 2, len(arg) - 2), "library")); continue }
+		if strings.HasPrefix(arg, "-") { ret nil, "", linkError("unsupported Darwin linker option '" + arg + "'") }
+		append(operands, new darwinOperand(arg, "file"))
+	}
+	if architecture != "arm64" { ret nil, "", linkError("-arch arm64 is required") }
+	if len(output) == 0 { ret nil, "", linkError("-o is required") }
+	if options.image.kind == ImageDylib and len(options.image.installName) == 0 { options.image.installName = output }
+	if len(sysroot) > 0 and !files.exists(sysroot) { ret nil, "", linkError("SDK root does not exist: '" + sysroot + "'") }
+	if len(sysroot) > 0 and !files.isDirectory(sysroot) { ret nil, "", linkError("SDK root is not a directory: '" + sysroot + "'") }
+	state = new darwinCommandState(options, files)
+	for operand = operands
+	{
+		path = operand.value
+		if operand.kind == "library"
+		{
+			path, e = darwinFindLibrary(operand.value, search, sysroot, files); if e != nil { ret nil, "", e }
+		}
+		if operand.kind == "framework"
+		{
+			path, e = darwinFindFramework(operand.value, frameworks, sysroot, files); if e != nil { ret nil, "", e }
+		}
+		digest, e = state.load(path, operand.kind); if e != nil { ret nil, "", e }
+		for b = digest { append(identity, b) }; identity = crypto.SHA256(identity)
+	}
+	transitive, e = state.loadReexports(sysroot); if e != nil { ret nil, "", e }
+	for b = transitive { append(identity, b) }; identity = crypto.SHA256(identity)
+	if len(state.inputs) == 0 { ret nil, "", linkError("no input objects or archives") }
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, identity[i]) }
+	image, e = LinkImage(state.inputs, options)
+	if warnings != nil { for warning = options.warnings { append(warnings, warning) } }
+	if e != nil { ret nil, "", darwinDiagnosticError(e, demangle) }
+	image, e = darwinContentUUID(image)
+	if e != nil { ret nil, "", e }
+	ret image, output, nil
+}

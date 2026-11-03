@@ -1,0 +1,558 @@
+@mod deflate
+
+fn LengthCodeIndex(length:int64) int64
+{
+	// RFC 1951 gives 258 its own code, with no extra bits.
+	if length == 258 { ret 28 }
+	if length <= 10
+	{
+		ret length - 3
+	}
+	if length <= 18
+	{
+		ret 8 + (length - 11) / 2
+	}
+	if length <= 34
+	{
+		ret 12 + (length - 19) / 4
+	}
+	if length <= 66
+	{
+		ret 16 + (length - 35) / 8
+	}
+	if length <= 130
+	{
+		ret 20 + (length - 67) / 16
+	}
+	if length <= 226
+	{
+		ret 24 + (length - 131) / 32
+	}
+	ret 27
+}
+
+// DistCodeIndex finds the distance code index for a distance.
+fn DistCodeIndex(distance:int64) int64
+{
+	if distance <= 4
+	{
+		ret distance - 1
+	}
+	if distance <= 8
+	{
+		ret 4 + ((distance - 1) >> 1 & 1)
+	}
+	if distance <= 16
+	{
+		ret 6 + ((distance - 1) >> 2 & 1)
+	}
+	if distance <= 32
+	{
+		ret 8 + ((distance - 1) >> 3 & 1)
+	}
+	if distance <= 64
+	{
+		ret 10 + ((distance - 1) >> 4 & 1)
+	}
+	if distance <= 128
+	{
+		ret 12 + ((distance - 1) >> 5 & 1)
+	}
+	if distance <= 256
+	{
+		ret 14 + ((distance - 1) >> 6 & 1)
+	}
+	if distance <= 512
+	{
+		ret 16 + ((distance - 1) >> 7 & 1)
+	}
+	if distance <= 1024
+	{
+		ret 18 + ((distance - 1) >> 8 & 1)
+	}
+	if distance <= 2048
+	{
+		ret 20 + ((distance - 1) >> 9 & 1)
+	}
+	if distance <= 4096
+	{
+		ret 22 + ((distance - 1) >> 10 & 1)
+	}
+	if distance <= 8192
+	{
+		ret 24 + ((distance - 1) >> 11 & 1)
+	}
+	if distance <= 16384
+	{
+		ret 26 + ((distance - 1) >> 12 & 1)
+	}
+	if distance <= 32768
+	{
+		ret 28 + ((distance - 1) >> 13 & 1)
+	}
+	ret 29
+}
+
+// DeflateScratch owns the reusable token and frequency buffers for one
+// compressor. Keeping these lists alive across blocks avoids repeatedly
+// allocating the same per-block working storage.
+class DeflateScratch
+{
+	tokens:[]int64
+	litFreq:[]int64
+	distFreq:[]int64
+	hufTf:[]int64
+	hufDad:[]int64
+	hufDepth:[]int64
+	hufLen:[]int64
+	hufCode:[]int64
+	hufBlFreq:[]int64
+	hufHeap:[]int64
+	hufNextCode:[]int64
+	fn init()
+	{
+		self.tokens = new([]int64)
+		for i = 0; i < 65535; i += 1
+		{
+			append(self.tokens, 0)
+		}
+		rawStore64(rawAddr(self.tokens), 8, 0)
+		self.litFreq = new([]int64)
+		for i = 0; i < 286; i += 1
+		{
+			append(self.litFreq, 0)
+		}
+		self.distFreq = new([]int64)
+		for i = 0; i < 30; i += 1
+		{
+			append(self.distFreq, 0)
+		}
+		self.hufTf = new([]int64)
+		self.hufDad = new([]int64)
+		self.hufDepth = new([]int64)
+		self.hufLen = new([]int64)
+		self.hufCode = new([]int64)
+		for i = 0; i < 572; i += 1
+		{
+			append(self.hufTf, 0)
+			append(self.hufDad, 0)
+			append(self.hufDepth, 0)
+			append(self.hufLen, 0)
+			append(self.hufCode, 0)
+		}
+		self.hufBlFreq = new([]int64)
+		self.hufNextCode = new([]int64)
+		for i = 0; i < 16; i += 1
+		{
+			append(self.hufBlFreq, 0)
+			append(self.hufNextCode, 0)
+		}
+		self.hufHeap = new([]int64)
+		for i = 0; i < 574; i += 1
+		{
+			append(self.hufHeap, 0)
+		}
+	}
+	fn reset()
+	{
+		rawStore64(rawAddr(self.tokens), 8, 0)
+		for i = 0; i < 286; i += 1
+		{
+			self.litFreq[i] = 0
+		}
+		for i = 0; i < 30; i += 1
+		{
+			self.distFreq[i] = 0
+		}
+		self.litFreq[256] = 1
+	}
+}
+
+fn MatchHashShort(value:int64) int64
+{
+	// Hash constants and widths match Go's specialised level-6 encoder.
+	h = uint(value)
+	ret int(((h * uint(2654435761)) & uint(0xFFFFFFFF)) >> 17)
+}
+
+fn MatchHashLong(value:int64) int64
+{
+	h = uint(value)
+	ret int(((h << 8) * uint(58295818150454627)) >> 49)
+}
+
+fn MatchInsert(items:uint64, pos:int64, blockEnd:int64, headItems:uint64, prevItems:uint64)
+{
+	if pos + 3 >= blockEnd { ret }
+	short = rawLoad32(items, pos)
+	short = MatchHashShort(short)
+	rawStore32(headItems, short * 4, pos)
+	// The seven-byte hash uses an eight-byte load before discarding a byte.
+	if pos + 7 >= blockEnd { ret }
+	long = rawLoad64(items, pos)
+	long = MatchHashLong(long)
+	rawStore32(prevItems, long * 8 + 4, rawLoad32(prevItems, long * 8))
+	rawStore32(prevItems, long * 8, pos)
+}
+
+// Insert an accepted match's interior without a call and two tail checks per
+// byte. Keep table updates in their original order, including hash collisions.
+fn MatchInsertRange(items:uint64, start:int64, end:int64, blockEnd:int64, headItems:uint64, prevItems:uint64)
+{
+	limit = blockEnd - 7
+	if limit > end { limit = end }
+	pos = start
+	for pos < limit
+	{
+		word = rawLoad64(items, pos)
+		short = MatchHashShort(word)
+		rawStore32(headItems, short * 4, pos)
+		long = MatchHashLong(word)
+		rawStore32(prevItems, long * 8 + 4, rawLoad32(prevItems, long * 8))
+		rawStore32(prevItems, long * 8, pos)
+		pos += 1
+	}
+	// At most seven remaining positions need the original bounded insertion.
+	for pos < end
+	{
+		MatchInsert(items, pos, blockEnd, headItems, prevItems)
+		pos += 1
+	}
+}
+
+fn MatchLength(items:uint64, pos:int64, candidate:int64, maxMatch:int64) int64
+{
+	if candidate < 0 or candidate >= pos or pos - candidate > 32768 { ret 0 }
+	if rawLoad32(items, pos) != rawLoad32(items, candidate) { ret 0 }
+	ret MatchLenRaw(uint(items), pos, candidate, maxMatch)
+}
+
+// MatchRange uses direct four-byte and retained seven-byte candidates, rather
+// than traversing a hash chain. It keeps lazy selection, repeat distances and
+// an end-of-match probe from Go's level-6 fast encoder.
+fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte, scratch:DeflateScratch)
+{
+	scratch.reset()
+	tokens = scratch.tokens
+	items = rawLoadPtr(rawAddr(data), 24)
+	headItems = rawLoadPtr(rawAddr(head), 24)
+	prevItems = rawLoadPtr(rawAddr(prev), 24)
+	litFreq = scratch.litFreq
+	distFreq = scratch.distFreq
+	pos = start
+	pendingLen = 0
+	pendingDist = 0
+	pendingPos = -1
+	repeatDist = 0
+	literalRun = 0
+	for pos < blockEnd
+	{
+		best = 0
+		bestDist = 0
+		backward = false
+		maxMatch = blockEnd - pos
+		if maxMatch > 258 { maxMatch = 258 }
+		if pos + 3 < blockEnd
+		{
+			if repeatDist > 0
+			{
+				length = MatchLength(items, pos, pos - repeatDist, maxMatch)
+				if length > best { best = length; bestDist = repeatDist }
+			}
+			if best < maxMatch
+			{
+				short = rawLoad32(items, pos)
+				short = MatchHashShort(short)
+				candidate = rawLoad32(headItems, short * 4)
+				length = MatchLength(items, pos, candidate, maxMatch)
+				if length > best { best = length; bestDist = pos - candidate }
+			}
+			if best < maxMatch and pos + 7 < blockEnd
+			{
+				long = rawLoad64(items, pos)
+				long = MatchHashLong(long)
+				for which = 0; which < 2 and best < maxMatch; which += 1
+				{
+					candidate = rawLoad32(prevItems, long * 8 + which * 4)
+					length = MatchLength(items, pos, candidate, maxMatch)
+					if length > best { best = length; bestDist = pos - candidate }
+				}
+			}
+			MatchInsert(items, pos, blockEnd, headItems, prevItems)
+			if best >= 3 and best < maxMatch and pos + best + 7 < blockEnd
+			{
+				endHash = rawLoad64(items, pos + best)
+				endHash = MatchHashLong(endHash)
+				for which = 0; which < 2; which += 1
+				{
+					candidate = rawLoad32(prevItems, endHash * 8 + which * 4)
+					source = candidate - best
+					if source >= 0 and pos > source and pos - source <= 32768
+					{
+						length = MatchLength(items, pos, source, maxMatch)
+						if length > best
+						{
+							best = length
+							bestDist = pos - source
+							if pendingPos == pos - 1 and best > pendingLen and source > 0 and rawLoad8(items, pos - 1) == rawLoad8(items, source - 1)
+							{
+								pos = pos - 1
+								source = source - 1
+								// Extending backwards must still fit DEFLATE's maximum.
+								if best < 258 { best = best + 1 }
+								bestDist = pos - source
+								backward = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if pendingLen >= 3
+		{
+			if backward
+			{
+				pendingLen = best
+				pendingDist = bestDist
+				pendingPos = pos
+				pos = pos + 1
+				literalRun = 0
+				continue
+			}
+			if best > pendingLen
+			{
+				literal = rawLoad8(items, pendingPos)
+				append(tokens, literal)
+				litFreq[literal] = litFreq[literal] + 1
+				pendingLen = best
+				pendingDist = bestDist
+				pendingPos = pos
+				pos = pos + 1
+				literalRun = 0
+				continue
+			}
+			lc = LengthCodeIndex(pendingLen)
+			dc = DistCodeIndex(pendingDist)
+			packed = (dc << 34) | (pendingDist << 18) | ((pendingLen - 3) << 9) | (257 + lc)
+			append(tokens, packed)
+			litFreq[257 + lc] = litFreq[257 + lc] + 1
+			distFreq[dc] = distFreq[dc] + 1
+			MatchInsertRange(items, pendingPos + 1, pendingPos + pendingLen, blockEnd, headItems, prevItems)
+			repeatDist = pendingDist
+			pos = pendingPos + pendingLen
+			pendingLen = 0
+			pendingDist = 0
+			pendingPos = -1
+			literalRun = 0
+			continue
+		}
+		if best >= 3
+		{
+			pendingLen = best
+			pendingDist = bestDist
+			pendingPos = pos
+			pos = pos + 1
+			literalRun = 0
+			continue
+		}
+		literal = rawLoad8(items, pos)
+		append(tokens, literal)
+		litFreq[literal] = litFreq[literal] + 1
+		pos = pos + 1
+		literalRun = literalRun + 1
+		if literalRun >= 128
+		{
+			skip = literalRun / 128
+			if skip > 16 { skip = 16 }
+			for k = 0; k < skip and pos < blockEnd; k += 1
+			{
+				MatchInsert(items, pos, blockEnd, headItems, prevItems)
+				literal = rawLoad8(items, pos)
+				append(tokens, literal)
+				litFreq[literal] = litFreq[literal] + 1
+				pos = pos + 1
+				literalRun = literalRun + 1
+			}
+		}
+	}
+	if pendingLen >= 3
+	{
+		lc = LengthCodeIndex(pendingLen)
+		dc = DistCodeIndex(pendingDist)
+		packed = (dc << 34) | (pendingDist << 18) | ((pendingLen - 3) << 9) | (257 + lc)
+		append(tokens, packed)
+		litFreq[257 + lc] = litFreq[257 + lc] + 1
+		distFreq[dc] = distFreq[dc] + 1
+	}
+}
+
+// EmitFixedTokens writes the token stream with the fixed Huffman trees.
+fn EmitFixedTokens(w:BitWriter, tokens:[]int64, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64)
+{
+	items = rawLoadPtr(rawAddr(tokens), 24)
+	for i = 0; i < len(tokens); i += 1
+	{
+		packed = rawLoad64(items, i * 8)
+		sym = packed & 511
+		if sym < 256
+		{
+			FixedLit(w, sym)
+		}
+		else
+		{
+			FixedLit(w, sym)
+			dist = (packed >> 18) & 65535
+			length = ((packed >> 9) & 511) + 3
+			lc = sym - 257
+			w.bits(length - lbase[lc], lextra[lc])
+			dc = (packed >> 34) & 31
+			dcBits = ((dc & 1) << 4) | ((dc & 2) << 2) | (dc & 4) | ((dc & 8) >> 2) | ((dc & 16) >> 4)
+			w.bits(dcBits, 5)
+			w.bits(dist - dbase[dc], dextra[dc])
+		}
+	}
+	w.bits(0, 7)
+}
+
+// ScanTree tallies the frequencies of a tree's code lengths for the code-length
+// Huffman tree, run-length encoding repeated lengths with symbols 16-18.
+// clengths carries a sentinel entry (-1) after the last real length.
+fn ScanTree(clengths:[]int64, maxCode:int64) []int64
+{
+	blFreq = new([]int64)
+	for i = 0; i < 19; i += 1
+	{
+		append(blFreq, 0)
+	}
+	prevlen = -1
+	nextlen = clengths[0]
+	count = 0
+	maxCount = 7
+	minCount = 4
+	if nextlen == 0
+	{
+		maxCount = 138
+		minCount = 3
+	}
+	for n = 0; n <= maxCode; n += 1
+	{
+		curlen = nextlen
+		nextlen = clengths[n + 1]
+		count = count + 1
+		if count < maxCount and curlen == nextlen
+		{
+			continue
+		}
+		if count < minCount
+		{
+			blFreq[curlen] = blFreq[curlen] + count
+		}
+		else if curlen != 0
+		{
+			if curlen != prevlen
+			{
+				blFreq[curlen] = blFreq[curlen] + 1
+			}
+			blFreq[16] = blFreq[16] + 1
+		}
+		else if count <= 10
+		{
+			blFreq[17] = blFreq[17] + 1
+		}
+		else
+		{
+			blFreq[18] = blFreq[18] + 1
+		}
+		count = 0
+		prevlen = curlen
+		if nextlen == 0
+		{
+			maxCount = 138
+			minCount = 3
+		}
+		else if curlen == nextlen
+		{
+			maxCount = 6
+			minCount = 3
+		}
+		else
+		{
+			maxCount = 7
+			minCount = 4
+		}
+	}
+	ret blFreq
+}
+
+// SendTree writes a tree's code lengths using the code-length Huffman tree.
+fn SendTree(w:BitWriter, blCode:[]int64, blLen:[]int64, clengths:[]int64, maxCode:int64)
+{
+	prevlen = -1
+	nextlen = clengths[0]
+	count = 0
+	maxCount = 7
+	minCount = 4
+	if nextlen == 0
+	{
+		maxCount = 138
+		minCount = 3
+	}
+	for n = 0; n <= maxCode; n += 1
+	{
+		curlen = nextlen
+		nextlen = clengths[n + 1]
+		count = count + 1
+		if count < maxCount and curlen == nextlen
+		{
+			continue
+		}
+		if count < minCount
+		{
+			for i = 0; i < count; i += 1
+			{
+				w.bits(blCode[curlen], blLen[curlen])
+			}
+		}
+		else if curlen != 0
+		{
+			if curlen != prevlen
+			{
+				w.bits(blCode[curlen], blLen[curlen])
+				count = count - 1
+			}
+			w.bits(blCode[16], blLen[16])
+			w.bits(count - 3, 2)
+		}
+		else if count <= 10
+		{
+			w.bits(blCode[17], blLen[17])
+			w.bits(count - 3, 3)
+		}
+		else
+		{
+			w.bits(blCode[18], blLen[18])
+			w.bits(count - 11, 7)
+		}
+		count = 0
+		prevlen = curlen
+		if nextlen == 0
+		{
+			maxCount = 138
+			minCount = 3
+		}
+		else if curlen == nextlen
+		{
+			maxCount = 6
+			minCount = 3
+		}
+		else
+		{
+			maxCount = 7
+			minCount = 4
+		}
+	}
+}
+
+// DynTrees holds the built literal/length, distance and code-length Huffman
+// trees for one block, built once and reused by both the size estimate and the
+// emission so the dynamic representation is only ever built a single time.

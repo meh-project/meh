@@ -1,0 +1,620 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn genFieldRead(n:Node) ExprValue
+	{
+		// obj.field : n.parts[0] is the object, n.text the field name.
+		obj = self.genExpr(n.parts[0])
+		cn = self.resolveTypeName(obj.typ.name)
+		info, has = self.structs[cn]
+		if !has
+		{
+			ret new ExprValue("0", makeType(TK.Int))
+		}
+		fi = self.fieldIndex(info, n.text)
+		rt = info.fields[fi].typ
+		if info.isUnion and UnionInlineRecordPacked(rt, self.structs)
+		{
+			fld = self.fieldAddress(cn, info, n.text, obj.value)
+			copied = self.copyPackedInlineUnionRecord(fld, rt)
+			if obj.owned { self.releaseOwnedTemp(obj) }
+			result = new ExprValue(copied, rt)
+			result.owned = true
+			ret result
+		}
+		if self.isInlineUnionArm(n.parts[0]) and !obj.owned
+		{
+			fld = self.inlineUnionFieldAddress(obj.value, obj.typ, n.text)
+			if UnionInlineRecordNestedSupported(obj.typ, self.structs) and rt.kind == TK.Struct
+			{
+				copied = self.copyNestedInlineUnionRecord(fld, rt)
+				result = new ExprValue(copied, rt)
+				result.owned = true
+				ret result
+			}
+			v = self.loadInlineUnionField(fld, rt)
+			ret self.classFieldValue(v, rt, obj, cn)
+		}
+		fld = self.fieldAddress(cn, info, n.text, obj.value)
+		v = ""
+		if info.isUnion { v = self.loadUnionField(fld, rt) }
+		else
+		{
+			v = self.temp()
+			self.emit("  " + v + " = load " + self.llvmType(rt) + ", ptr " + fld + ", align 8")
+		}
+		ret self.classFieldValue(v, rt, obj, cn)
+	}
+
+	fn classFieldValue(v:string, rt:SType, obj:ExprValue, cn:string) ExprValue
+	{
+		ev = new ExprValue(v, rt)
+		info, has = self.structs[cn]
+		// Secure the field value before releasing temporary class/record storage.
+		if obj.owned and obj.typ.kind == TK.Struct and has and (info.isClass or self.isValueStruct(obj.typ))
+		{
+			if self.isValueStruct(rt)
+			{
+				ev.value = self.copyStructValue(v, rt.name)
+				ev.owned = true
+			}
+			else if self.isRefCounted(rt) or rt.kind == TK.Interface or rt.kind == TK.Err
+			{
+				self.emitManagedRetain(v, rt)
+				ev.owned = true
+			}
+			self.releaseOwnedTemp(obj)
+		}
+		ret ev
+	}
+
+	// fieldIndex returns the position of a named field within a struct/class.
+	fn fieldIndex(info:StructInfo, fname:string) int64
+	{
+		for i = 0; i < len(info.fieldNames); i += 1
+		{
+			if info.fieldNames[i] == fname
+			{
+				ret i
+			}
+		}
+		ret 0
+	}
+
+	// fieldAddress emits the address of a struct/class/union field. A union
+	// keeps every field at offset 0 (its byte buffer), so all fields share the
+	// same address and the access type is chosen by the load or store. Classes
+	// carry a reference-count header at index 0, so their fields shift up by
+	// one; plain structs inline their fields at index 0 onwards.
+	fn fieldAddress(cn:string, info:StructInfo, fname:string, obj:string) string
+	{
+		if info.isClass { self.emitEnsureNonNull(obj, self.curLine) }
+		fld = self.temp()
+		if info.isUnion
+		{
+			self.emit("  " + fld + " = getelementptr inbounds nuw %" + cn + ", ptr " + obj + ", i32 0, i32 0")
+			ret fld
+		}
+		idx = self.fieldIndex(info, fname)
+		if info.isClass
+		{
+			idx = idx + 1
+		}
+		self.emit("  " + fld + " = getelementptr inbounds nuw %" + cn + ", ptr " + obj + ", i32 0, i32 " + idx.str())
+		ret fld
+	}
+
+	fn argSep(args:string) string
+	{
+		if len(args) > 0
+		{
+			ret ", "
+		}
+		ret ""
+	}
+
+	// objTypeOf resolves the receiver type for method dispatch. It is a thin
+	// wrapper over inferExprType so dispatch and static inference cannot drift.
+	fn objTypeOf(n:Node) SType
+	{
+		ret self.inferExprType(n)
+	}
+
+	// inferExprType resolves the semantic type of an expression, mirroring
+	// genExpr's typing rules. Receiver dispatch and static match/list
+	// inference use it so any form codegen supports is never probed as
+	// unknown. Invalid is the "cannot determine" sentinel.
+	fn inferExprType(n:Node) SType
+	{
+		if n.boundGlobal != ""
+		{
+			t = self.varTypes[n.boundGlobal]
+			if t == nil { ret makeType(TK.Invalid) }
+			ret t
+		}
+		if n.boundEnum != "" { ret new SType(TK.Int, 64, "") }
+		if n.kind == N.IntLit
+		{
+			ret new SType(TK.Int, 64, "")
+		}
+		if n.kind == N.RuneLit
+		{
+			ret new SType(TK.Int, 32, "")
+		}
+		if n.kind == N.FloatLit
+		{
+			ret new SType(TK.Float, 64, "")
+		}
+		if n.kind == N.StringLit
+		{
+			ret makeType(TK.Str)
+		}
+		if n.kind == N.BoolLit
+		{
+			ret makeType(TK.Bool)
+		}
+		if n.kind == N.NilLit
+		{
+			ret makeType(TK.Nil)
+		}
+		if n.kind == N.Group and len(n.parts) > 0
+		{
+			ret self.inferExprType(n.parts[0])
+		}
+		if n.kind == N.Name
+		{
+			t = self.slotTypes[n.text]
+			if t != nil and t.kind != TK.Void
+			{
+				ret t
+			}
+			// Module-level consts and mutable globals are not slots, but
+			// their types are known, so a method call on one still resolves.
+			ct = self.constTypes[n.text]
+			if ct != nil
+			{
+				ret ct
+			}
+			vt = self.varTypes[n.text]
+			if vt != nil
+			{
+				ret vt
+			}
+			if n.text == "argv"
+			{
+				ret self.typeFromTypeName("list:string")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.kind == N.Member and len(n.parts) > 0
+		{
+			ret self.inferMemberType(n)
+		}
+		if n.kind == N.Index and len(n.parts) > 0
+		{
+			coll = self.inferExprType(n.parts[0])
+			if coll.kind == TK.List
+			{
+				ret self.listElemType(coll)
+			}
+			if coll.kind == TK.Map
+			{
+				ret self.typeFromTypeName(mapValueType(coll))
+			}
+			if coll.kind == TK.Str
+			{
+				ret new SType(TK.UInt, 8, "")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if (n.kind == N.Slice or n.kind == N.ColonSubscript) and len(n.parts) > 0
+		{
+			coll = self.inferExprType(n.parts[0])
+			if coll.kind == TK.List
+			{
+				ret new SType(TK.List, 0, self.listElemTypeName(coll))
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.kind == N.List
+		{
+			key = n.text2
+			if key == "" and len(n.parts) > 0
+			{
+				key = self.listLiteralTypeKey(self.inferExprType(n.parts[0]))
+			}
+			if key == ""
+			{
+				key = "int64"
+			}
+			ret new SType(TK.List, 0, "list:" + key)
+		}
+		if n.kind == N.Tuple
+		{
+			key = "tuple:"
+			for i = 0; i < len(n.parts); i += 1
+			{
+				if i > 0 { key = key + "," }
+				key = key + self.tupleTypeKey(self.inferExprType(n.parts[i]))
+			}
+			ret new SType(TK.Tuple, 0, key)
+		}
+		if n.kind == N.Lambda
+		{
+			ret self.lambdaValueType(n)
+		}
+		if n.kind == N.Co
+		{
+			ret makeType(TK.Int)
+		}
+		if n.kind == N.Recv and len(n.parts) > 0
+		{
+			coll = self.inferExprType(n.parts[0])
+			if coll.kind == TK.Chan
+			{
+				ret self.typeFromTypeName(chanElementType(coll))
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.kind == N.CallIndirect and len(n.parts) > 0
+		{
+			ret self.inferFnResultType(self.inferExprType(n.parts[0]))
+		}
+		if n.kind == N.Unary and len(n.parts) > 0
+		{
+			if n.text == "!"
+			{
+				ret makeType(TK.Bool)
+			}
+			ret self.inferExprType(n.parts[0])
+		}
+		if n.kind == N.Binary and len(n.parts) >= 2
+		{
+			ret self.inferBinaryType(n)
+		}
+		if n.kind == N.Call
+		{
+			callee = self.slotTypes[n.text]
+			if callee != nil and StrHasPrefix(callee.name, "fn:")
+			{
+				ret self.inferFnResultType(callee)
+			}
+			// The result type of a call to a known function.
+			sig = self.callSignature(n.text)
+			if sig != nil and len(sig.resultNames) == 1
+			{
+				ret self.typeFromTypeName(sig.resultNames[0])
+			}
+			spec = self.findSpec(n.text)
+			if spec != nil and len(spec.results) == 1
+			{
+				ret self.typeFromTypeName(spec.results[0])
+			}
+			ret self.builtinFreeResultType(n.text, n)
+		}
+		if n.kind == N.New
+		{
+			if len(n.extra) > 0 and n.extra[0].text != ""
+			{
+				ret self.typeFromTypeName(n.extra[0].text)
+			}
+			ret makeType(TK.Invalid)
+		}
+		if n.kind == N.MemberCall and len(n.parts) > 0
+		{
+			ret self.inferMemberCallType(n)
+		}
+		if n.kind == N.MatchExpr
+		{
+			ret self.matchExpressionType(n)
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	fn enumMemberValue(n:Node) int64, bool
+	{
+		if n.boundEnum == "" { ret 0, false }
+		table, found = self.enums[n.boundEnum]
+		if found
+		{
+			value, entry = table[n.text]
+			if entry { ret value, true }
+		}
+		self.irError = "missing resolved enum member '" + n.boundEnum + "." + n.text + "'"
+		ret 0, false
+	}
+
+	fn inferMemberType(n:Node) SType
+	{
+		// A module-qualified const or mutable global pkg.Name.
+		if n.parts[0].kind == N.Name and n.parts[0].text != "build"
+		{
+			pkg = n.parts[0].text
+			shadowed = self.slotTypes[pkg] != nil
+			if (pkg == self.moduleName or self.moduleLoaded(pkg)) and !shadowed
+			{
+				ct = self.constTypes[n.text]
+				if ct != nil
+				{
+					ret ct
+				}
+				vt = self.varTypes[n.text]
+				if vt != nil
+				{
+					ret vt
+				}
+			}
+		}
+		obj = self.inferExprType(n.parts[0])
+		if obj.kind == TK.Struct
+		{
+			info, has = self.structs[self.resolveTypeName(obj.name)]
+			if has
+			{
+				for i = 0; i < len(info.fieldNames); i += 1
+				{
+					if info.fieldNames[i] == n.text
+					{
+						ret info.fields[i].typ
+					}
+				}
+			}
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	fn inferMemberCallType(n:Node) SType
+	{
+		if n.parts[0].kind == N.Name and len(n.text2) > 0
+		{
+			info = self.structs[n.parts[0].text]
+			if info != nil and info.isVariant { ret new SType(TK.Struct, 0, n.parts[0].text) }
+		}
+		// A module-qualified call pkg.Name(...): resolve the function's result.
+		if n.parts[0].kind == N.Name
+		{
+			pkg = n.parts[0].text
+			key = pkg + "." + n.text
+			sig, mHas = self.functions[key]
+			owner = self.intrinsicModules[n.text]
+			shadowed = self.slotTypes[pkg] != nil
+			if (mHas or owner == pkg) and !shadowed
+			{
+				if mHas and len(sig.resultNames) == 1
+				{
+					ret self.typeFromTypeName(sig.resultNames[0])
+				}
+				spec = self.findSpec(n.text)
+				if spec != nil and len(spec.results) == 1
+				{
+					ret self.typeFromTypeName(spec.results[0])
+				}
+				ret self.builtinFreeResultType(n.text, n)
+			}
+		}
+		obj = self.inferExprType(n.parts[0])
+		if obj.kind == TK.Struct
+		{
+			info, has = self.structs[self.resolveTypeName(obj.name)]
+			if has
+			{
+				sig, hasM = info.methods[n.text]
+				if hasM and len(sig.resultNames) == 1
+				{
+					ret self.typeFromTypeName(sig.resultNames[0])
+				}
+				if !hasM
+				{
+					// A function-typed field called as a function.
+					for i = 0; i < len(info.fieldNames); i += 1
+					{
+						if info.fieldNames[i] == n.text and StrHasPrefix(info.fields[i].typ.name, "fn:")
+						{
+							ret self.inferFnResultType(info.fields[i].typ)
+						}
+					}
+				}
+			}
+		}
+		else if obj.kind == TK.Interface
+		{
+			iface, hasIface = self.interfaces[obj.name]
+			if hasIface
+			{
+				sig, hasM = iface.methods[n.text]
+				if hasM and len(sig.resultNames) == 1
+				{
+					ret self.typeFromTypeName(sig.resultNames[0])
+				}
+			}
+			if StrHasPrefix(obj.name, "fn:") and n.text == "invoke"
+			{
+				ret self.inferFnResultType(obj)
+			}
+		}
+		ret self.builtinCallResultType(obj, n.text)
+	}
+
+	// builtinCallResultType is the result type of a built-in method on a
+	// receiver, so chained calls such as list().len() or buffer.freeze().len()
+	// resolve. Invalid means "not a built-in method".
+	fn builtinCallResultType(recv:SType, method:string) SType
+	{
+		if recv.kind == TK.List
+		{
+			if method == "len" or method == "cap" { ret makeType(TK.Int) }
+			if method == "append" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Map
+		{
+			if method == "len" { ret makeType(TK.Int) }
+			if method == "delete" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Set
+		{
+			if method == "len" { ret makeType(TK.Int) }
+			if method == "contains" { ret makeType(TK.Bool) }
+			if method == "add" or method == "delete" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Str
+		{
+			if method == "len" { ret makeType(TK.Int) }
+			if method == "str" { ret makeType(TK.Str) }
+		}
+		if recv.kind == TK.Chan
+		{
+			if method == "recv" { ret self.typeFromTypeName(chanElementType(recv)) }
+			if method == "send" or method == "close" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Mutex
+		{
+			if method == "trylock" { ret makeType(TK.Bool) }
+			if method == "lock" or method == "unlock" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.WaitGroup
+		{
+			if method == "count" { ret makeType(TK.Int) }
+			if method == "add" or method == "done" or method == "join" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Buffer
+		{
+			if method == "len" or method == "cap" { ret makeType(TK.Int) }
+			if method == "freeze" { ret new SType(TK.List, 0, "list:uint8") }
+			if method == "append" or method == "appendByte" or method == "reset" { ret makeType(TK.Void) }
+		}
+		if recv.kind == TK.Int or recv.kind == TK.UInt or recv.kind == TK.Float or recv.kind == TK.Bool or recv.kind == TK.Err
+		{
+			if method == "str" { ret makeType(TK.Str) }
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	// builtinFreeResultType is the result type of a free-form built-in call
+	// such as len, append or a numeric conversion.
+	fn builtinFreeResultType(name:string, n:Node) SType
+	{
+		if name == "len" or name == "cap"
+		{
+			ret makeType(TK.Int)
+		}
+		if name == "append" or name == "delete" or name == "close" or name == "free" or name == "exit"
+			or name == "print" or name == "println" or name == "eprint" or name == "eprintln"
+		{
+			ret makeType(TK.Void)
+		}
+		if name == "format" or name == "type" or name == "str"
+		{
+			ret makeType(TK.Str)
+		}
+		if name == "strbytes"
+		{
+			ret new SType(TK.List, 0, "list:uint8")
+		}
+		if name == "error"
+		{
+			ret makeType(TK.Err)
+		}
+		if name == "inf" or name == "nan"
+		{
+			ret new SType(TK.Float, 64, "")
+		}
+		if (name == "list" or name == "set") and len(n.parts) > 0
+		{
+			key = self.listLiteralTypeKey(self.inferExprType(n.parts[0]))
+			if name == "list"
+			{
+				ret new SType(TK.List, 0, "list:" + key)
+			}
+			ret new SType(TK.Set, 0, "set:" + key)
+		}
+		if isNumericTypeName(name)
+		{
+			ret numericConversionType(name)
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	fn inferBinaryType(n:Node) SType
+	{
+		op = n.text
+		if op == "and" or op == "or" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+		{
+			ret makeType(TK.Bool)
+		}
+		left = self.inferExprType(n.parts[0])
+		right = self.inferExprType(n.parts[1])
+		if op == "+" and (left.kind == TK.Str or right.kind == TK.Str)
+		{
+			ret makeType(TK.Str)
+		}
+		if left.kind == TK.Int and right.kind == TK.UInt and
+			op != "<<" and op != ">>" and op != "&" and op != "|" and op != "^"
+		{
+			ret right
+		}
+		if left.kind != TK.Invalid
+		{
+			ret left
+		}
+		ret right
+	}
+
+	fn inferFnResultType(fnIface:SType) SType
+	{
+		if fnIface.kind != TK.Interface or !StrHasPrefix(fnIface.name, "fn:")
+		{
+			ret makeType(TK.Invalid)
+		}
+		results = self.fnTypeResultNames(fnIface.name)
+		if len(results) == 1
+		{
+			ret self.typeFromTypeName(results[0])
+		}
+		if len(results) > 1
+		{
+			key = "tuple:"
+			for i = 0; i < len(results); i += 1
+			{
+				if i > 0 { key = key + "," }
+				key = key + self.tupleTypeKey(self.typeFromTypeName(results[i]))
+			}
+			ret new SType(TK.Tuple, 0, key)
+		}
+		ret makeType(TK.Void)
+	}
+
+	fn lambdaValueType(n:Node) SType
+	{
+		params = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			append(params, ty)
+		}
+		results = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(results, n.more[i].text)
+		}
+		fnType = "fn:"
+		for i = 0; i < len(params); i += 1
+		{
+			if i > 0 { fnType = fnType + ";" }
+			fnType = fnType + params[i]
+		}
+		fnType = fnType + ">"
+		for i = 0; i < len(results); i += 1
+		{
+			if i > 0 { fnType = fnType + ";" }
+			fnType = fnType + results[i]
+		}
+		ret new SType(TK.Interface, 0, fnType)
+	}
+
+}

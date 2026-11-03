@@ -1,0 +1,409 @@
+@mod ar
+@inc io
+@inc strings
+
+// ar reads and writes regular linker archives. Thin, AIX and z/OS archives are
+// deliberately unsupported: their members are not self-contained byte streams.
+const MaxArchiveBytes:int64 = 268435456
+const MaxMembers:int64 = 100000
+const FormatGNU:int64 = 1
+const FormatDarwin:int64 = 2
+const FormatCOFF:int64 = 3
+
+class Member
+{
+	name:string
+	data:[]byte
+	mode:int64
+	uid:int64
+	gid:int64
+	timestamp:int64
+}
+
+// Symbol associates an exported name with its zero-based regular member.
+class Symbol
+{
+	name:string
+	member:int64
+}
+
+class Archive
+{
+	format:int64
+	members:[]Member
+	symbols:[]Symbol
+	fn init()
+	{
+		self.format = FormatGNU
+		self.members = new([]Member)
+		self.symbols = new([]Symbol)
+	}
+}
+
+fn New() Archive { ret new Archive }
+
+// NewArchive creates an empty GNU archive.
+fn NewArchive() Archive { ret New() }
+
+// NewMember returns a deterministic regular archive member.
+fn NewMember(name:string, data:[]byte) Member
+{
+	m = new Member
+	m.name = name
+	m.data = data
+	m.mode = 0o644
+	m.uid = 0
+	m.gid = 0
+	m.timestamp = 0
+	ret m
+}
+
+fn arError(message:string) error { ret error("ar: " + message) }
+
+fn arTrim(s:string) string { ret strings.Trim(s) }
+
+fn arTrimNul(s:string) string
+{
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] == 0 { ret strings.Substring(s, 0, i) }
+	}
+	ret s
+}
+
+fn arNumber(s:string) int64, bool
+{
+	s = arTrim(s)
+	if len(s) == 0 { ret 0, true }
+	v:int64 = 0
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] < 48 or s[i] > 57 { ret 0, false }
+		else
+		{
+			if v > 922337203685477580 / 10 { ret 0, false }
+			v = v * 10 + int(s[i] - 48)
+		}
+	}
+	ret v, true
+}
+
+fn arOctalNumber(s:string) int64, bool
+{
+	s = arTrim(s)
+	if len(s) == 0 { ret 0, true }
+	v:int64 = 0
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] < 48 or s[i] > 55 or v > 1152921504606846975 { ret 0, false }
+		v = (v << 3) | int(s[i] - 48)
+	}
+	ret v, true
+}
+
+fn arBE(data:[]byte, off:int64, n:int64) int64, bool
+{
+	if off < 0 or n < 0 or off > len(data) - n { ret 0, false }
+	v:int64 = 0
+	for i = 0; i < n; i += 1 { v = (v << 8) | int(data[off + i]) }
+	ret v, true
+}
+
+fn arLE(data:[]byte, off:int64, n:int64) int64, bool
+{
+	if off < 0 or n < 0 or off > len(data) - n { ret 0, false }
+	v:int64 = 0
+	for i = 0; i < n; i += 1 { v = (v << 8) | int(data[off + n - i - 1]) }
+	ret v, true
+}
+
+fn arStringAt(data:[]byte, off:int64, newline:bool) string, bool
+{
+	if off < 0 or off >= len(data) { ret "", false }
+	stop = off
+	for stop < len(data) and data[stop] != 0 and (!newline or data[stop] != 10) { stop += 1 }
+	if stop == len(data) { ret "", false }
+	ret str(data, off, stop - off), true
+}
+
+fn arPadding(size:int64, darwin:bool) int64
+{
+	// Darwin records encode any alignment bytes in the member size itself.
+	// Appending an external pad makes llvm-ar treat those bytes as a malformed
+	// following header. The portable form has no external Darwin padding.
+	if darwin { ret 0 }
+	ret size & 1
+}
+
+fn arDarwinPadding(size:int64) int64 { ret (8 - ((60 + size) & 7)) & 7 }
+fn arAlign8(size:int64) int64 { ret size + ((8 - (size & 7)) & 7) }
+
+// Parse decodes an archive using MaxArchiveBytes.
+fn Parse(data:[]byte) Archive, error { a, e = ParseLimit(data, MaxArchiveBytes); ret a, e }
+
+// ParseLimit decodes an archive while bounding retained input.
+fn ParseLimit(data:[]byte, limit:int64) Archive, error
+{
+	a = New()
+	if limit < 8 or len(data) > limit { ret a, arError("archive exceeds limit") }
+	if len(data) < 8 { ret a, arError("truncated global header") }
+	if str(data, 0, 8) == "!<thin>\n" { ret a, arError("thin archives are unsupported") }
+	if str(data, 0, 8) != "!<arch>\n" { ret a, arError("invalid global header") }
+	pos:int64 = 8
+	longnames = bytes(0)
+	offsets = new([]int64)
+	gnuIndex = bytes(0)
+	darwinIndex = bytes(0)
+	coffFirst = bytes(0)
+	coffSecond = bytes(0)
+	for pos < len(data)
+	{
+		if pos > len(data) - 60 { ret a, arError("truncated member header") }
+		header = data[pos:pos + 60]
+		if header[58] != 96 or header[59] != 10 { ret a, arError("malformed member header") }
+		size, ok = arNumber(str(header, 48, 10)); if !ok or size < 0 { ret a, arError("invalid member size") }
+		body = pos + 60
+		if size > len(data) - body { ret a, arError("truncated member payload") }
+		stop = body + size
+		name = arTrim(str(header, 0, 16))
+		payload = data[body:stop]
+		// BSD also stores special linker-member names with #1/<length>.
+		if len(name) >= 3 and strbytes(name)[0] == 35 and strbytes(name)[1] == 49 and strbytes(name)[2] == 47
+		{
+			n, nok = arNumber(strings.Substring(name, 3, len(name) - 3))
+			if !nok or n > len(payload) { ret a, arError("invalid BSD long name") }
+			name = arTrimNul(str(payload, 0, n))
+			payload = payload[n:len(payload)]
+		}
+		if name == "//" { longnames = payload }
+		else if name == "/" { if len(gnuIndex) == 0 { gnuIndex = payload } else { coffSecond = payload } }
+		else if strings.HasPrefix(name, "__.SYMDEF") { darwinIndex = payload; a.format = FormatDarwin }
+		else
+		{
+			mode, mok = arOctalNumber(str(header, 40, 8)); uid, uok = arNumber(str(header, 28, 6)); gid, gok = arNumber(str(header, 34, 6)); timestamp, tok = arNumber(str(header, 16, 12))
+			if !mok or !uok or !gok or !tok { ret a, arError("invalid member metadata") }
+			if len(name) > 1 and name[0] == 47 and name[1] >= 48 and name[1] <= 57
+			{
+				n, nok = arNumber(strings.Substring(name, 1, len(name) - 1)); if !nok { ret a, arError("invalid GNU long name reference") }
+				name, nok = arStringAt(longnames, n, true); if !nok { ret a, arError("invalid GNU long name reference") }
+				if len(name) > 0 and name[len(name) - 1] == 47 { name = strings.Substring(name, 0, len(name) - 1) }
+			}
+			else if len(name) > 0 and name[len(name) - 1] == 47 { name = strings.Substring(name, 0, len(name) - 1) }
+			m = NewMember(name, payload); m.mode = mode; m.uid = uid; m.gid = gid; m.timestamp = timestamp
+			append(a.members, m); append(offsets, pos)
+			if len(a.members) > MaxMembers { ret a, arError("too many members") }
+		}
+		padding = arPadding(size, a.format == FormatDarwin)
+		if padding > len(data) - stop { ret a, arError("truncated member padding") }
+		pos = stop + padding
+	}
+	if pos != len(data) { ret a, arError("invalid archive padding") }
+	if len(coffSecond) > 0 { a.format = FormatCOFF }
+	if len(gnuIndex) > 0 and a.format != FormatCOFF { e = arParseGNUIndex(a, gnuIndex, offsets); if e != nil { ret a, e } }
+	if len(darwinIndex) > 0 { e = arParseDarwinIndex(a, darwinIndex, offsets); if e != nil { ret a, e } }
+	if len(coffSecond) > 0 { e = arParseCOFFIndex(a, coffSecond, offsets); if e != nil { ret a, e } }
+	ret a, nil
+}
+
+fn ParseReader(source:io.Reader) Archive, error { a, e = ParseReaderLimit(source, MaxArchiveBytes); ret a, e }
+fn ParseReaderLimit(source:io.Reader, limit:int64) Archive, error
+{
+	data, e = io.ReadAmountBytes(source, limit)
+	if e != nil { ret New(), arError(e.str()) }
+	a, pe = ParseLimit(data, limit)
+	ret a, pe
+}
+
+fn arMemberForOffset(offsets:[]int64, offset:int64) int64, bool
+{
+	for i = 0; i < len(offsets); i += 1 { if offsets[i] == offset { ret i, true } }
+	ret 0, false
+}
+
+fn arParseGNUIndex(a:Archive, data:[]byte, offsets:[]int64) error
+{
+	n, ok = arBE(data, 0, 4); if !ok or n > MaxMembers or 4 + n * 4 > len(data) { ret arError("invalid GNU symbol index") }
+	pos = 4 + n * 4
+	for i = 0; i < n; i += 1 { name, nok = arStringAt(data, pos, false); if !nok { ret arError("invalid GNU symbol name") }; pos += len(name) + 1; off, _ = arBE(data, 4 + i * 4, 4); member, mok = arMemberForOffset(offsets, off); if !mok { ret arError("invalid GNU symbol member") }; s = new Symbol; s.name = name; s.member = member; append(a.symbols, s) }
+	ret nil
+}
+
+fn arParseDarwinIndex(a:Archive, data:[]byte, offsets:[]int64) error
+{
+	base:int64 = 0
+	little = false
+	// Modern Darwin archives use the RLD marker and native little-endian
+	// ranlib records. Older BSD archives omit it and use the classic layout.
+	if len(data) >= 8 and data[0] == 82 and data[1] == 76 and data[2] == 68 and data[3] == 0
+	{
+		base = 8
+		little = true
+	}
+	else if len(data) >= 12 and data[0] == 0 and data[1] == 0 and data[2] == 0 and data[3] == 0
+	{
+		// Some tables carry a zero prefix before a nonempty ranlib table.
+		// A zero-entry table instead starts with two zero length words.
+		entryBytes, littleOK = arLE(data, 4, 4)
+		if littleOK and entryBytes > 0 and (entryBytes & 7) == 0 and entryBytes <= len(data) - 12 { base = 4; little = true }
+		else { little = true }
+	}
+	else
+	{
+		entryBytes, littleOK = arLE(data, 0, 4)
+		if littleOK and (entryBytes & 7) == 0 and entryBytes <= len(data) - 8
+		{
+			little = true
+		}
+	}
+	if base > len(data) - 4 { ret arError("invalid Darwin symbol index") }
+	entryBytes, ok = arBE(data, base, 4)
+	if little { entryBytes, ok = arLE(data, base, 4) }
+	if !ok or (entryBytes & 7) != 0 { ret arError("invalid Darwin symbol index") }
+	n = entryBytes / 8
+	if n > MaxMembers or base + 4 + entryBytes + 4 > len(data) { ret arError("invalid Darwin symbol index") }
+	stringsAt = base + 4 + n * 8; stringsLen, sok = arBE(data, stringsAt, 4); if little { stringsLen, sok = arLE(data, stringsAt, 4) }; if !sok or stringsLen > len(data) - stringsAt - 4 { ret arError("invalid Darwin symbol strings") }
+	for i = 0; i < n; i += 1 { noff, _ = arBE(data, base + 4 + i * 8, 4); off, _ = arBE(data, base + 8 + i * 8, 4); if little { noff, _ = arLE(data, base + 4 + i * 8, 4); off, _ = arLE(data, base + 8 + i * 8, 4) }; name, nok = arStringAt(data[stringsAt + 4:stringsAt + 4 + stringsLen], noff, false); member, mok = arMemberForOffset(offsets, off); if !nok or !mok { ret arError("invalid Darwin symbol reference") }; s = new Symbol; s.name = name; s.member = member; append(a.symbols, s) }
+	ret nil
+}
+
+fn arParseCOFFIndex(a:Archive, data:[]byte, offsets:[]int64) error
+{
+	n, ok = arLE(data, 0, 4); if !ok or n > MaxMembers or 4 + n * 4 + 4 > len(data) { ret arError("invalid COFF symbol index") }
+	symbolAt = 4 + n * 4; count, cok = arLE(data, symbolAt, 4); if !cok or count > MaxMembers or symbolAt + 4 + count * 2 > len(data) { ret arError("invalid COFF symbol index") }
+	names = symbolAt + 4 + count * 2
+	for i = 0; i < count; i += 1
+	{
+		index, _ = arLE(data, symbolAt + 4 + i * 2, 2)
+		if index <= 0 or index > n { ret arError("invalid COFF symbol member") }
+		off, _ = arLE(data, 4 + (index - 1) * 4, 4)
+		member, mok = arMemberForOffset(offsets, off)
+		if !mok { ret arError("invalid COFF symbol member") }
+		name, nok = arStringAt(data, names, false)
+		if !nok { ret arError("invalid COFF symbol name") }
+		names += len(name) + 1
+		s = new Symbol; s.name = name; s.member = member; append(a.symbols, s)
+	}
+	ret nil
+}
+
+// Encode returns a deterministic regular archive.
+fn Encode(a:Archive) []byte, error
+{
+	if a.format != FormatGNU and a.format != FormatDarwin and a.format != FormatCOFF { ret bytes(0), arError("unsupported format") }
+	for s = a.symbols { if s.member < 0 or s.member >= len(a.members) { ret bytes(0), arError("symbol member index out of range") } }
+	if a.format == FormatCOFF { data, e = arEncodeCOFF(a); ret data, e }
+	data, e = arEncodeUnix(a)
+	ret data, e
+}
+
+fn EncodeWriter(writer:io.Writer, a:Archive) error
+{
+	data, e = Encode(a); if e != nil { ret e }
+	pos:int64 = 0
+	for pos < len(data) { n, we = writer.write(data[pos:len(data)]); if we != nil { ret we }; if n <= 0 or n > len(data) - pos { ret arError("writer made no progress") }; pos += n }
+	ret nil
+}
+
+fn arAppend(out:[]byte, data:[]byte) []byte { for b = data { append(out, b) }; ret out }
+fn arDecimal(value:int64) string { ret value.str() }
+fn arOctal(value:int64) string
+{
+	if value <= 0 { ret "0" }
+	out = ""
+	for value > 0
+	{
+		out = str(strbytes("01234567"), value & 7, 1) + out
+		value = value >> 3
+	}
+	ret out
+}
+fn arField(value:string, width:int64) []byte { out = bytes(width); for i = 0; i < width; i += 1 { out[i] = 32 }; n = len(value); if n > width { n = width }; for i = 0; i < n; i += 1 { out[i] = value[i] }; ret out }
+fn arHeader(name:string, m:Member, size:int64) []byte
+{
+	out = bytes(0); out = arAppend(out, arField(name, 16)); out = arAppend(out, arField(arDecimal(m.timestamp), 12)); out = arAppend(out, arField(arDecimal(m.uid), 6)); out = arAppend(out, arField(arDecimal(m.gid), 6)); out = arAppend(out, arField(arOctal(m.mode), 8)); out = arAppend(out, arField(arDecimal(size), 10)); append(out, 96); append(out, 10); ret out
+}
+
+fn arHeaderForFormat(name:string, m:Member, size:int64, darwin:bool) []byte
+{
+	ret arHeader(name, m, size)
+}
+fn arByte(value:int64) byte { out = bytes(1); rawStore8(rawLoadPtr(rawAddr(out), 24), 0, value & 255); ret out[0] }
+fn arBEAppend(out:[]byte, value:int64, n:int64) []byte { for i = 0; i < n; i += 1 { append(out, arByte(value >> ((n - i - 1) * 8))) }; ret out }
+fn arLEAppend(out:[]byte, value:int64, n:int64) []byte { for i = 0; i < n; i += 1 { append(out, arByte(value >> (i * 8))) }; ret out }
+
+fn arUnixName(m:Member, darwin:bool) string, []byte
+{
+	if darwin
+	{
+		prefix = strbytes(m.name)
+		// Headers start on eight-byte boundaries and occupy 60 bytes.
+		// Pad the extended name so the object itself is eight-byte aligned.
+		nameSize = arAlign8(len(prefix) + 4) - 4
+		for len(prefix) < nameSize { append(prefix, 0) }
+		ret "#1/" + (len(prefix)).str(), prefix
+	}
+	ret m.name + "/", bytes(0)
+}
+
+fn arEncodeUnix(a:Archive) []byte, error
+{
+	darwin = a.format == FormatDarwin
+	longnames = bytes(0)
+	names = new([]string)
+	for m = a.members
+	{
+		name, _ = arUnixName(m, darwin)
+		if !darwin and len(m.name) > 15
+		{
+			name = "/" + (len(longnames)).str()
+			longnames = arAppend(longnames, strbytes(m.name + "/\n"))
+		}
+		append(names, name)
+	}
+	// Index payload sizes are known before offsets; offsets depend only on that size.
+	indexSize = 0
+	if len(a.symbols) > 0 { if darwin { indexSize = 8 + len(a.symbols) * 8; for s = a.symbols { indexSize += len(s.name) + 1 }; indexSize = 8 + len(a.symbols) * 8 + arAlign8(indexSize - 8 - len(a.symbols) * 8); indexSize += arDarwinPadding(indexSize + 12) } else { indexSize = 4 + len(a.symbols) * 4; for s = a.symbols { indexSize += len(s.name) + 1 } } }
+	indexPrefix = bytes(0)
+	indexHeaderName = "/"
+	if darwin and indexSize > 0
+	{
+		indexPrefix = strbytes("__.SYMDEF")
+		for len(indexPrefix) < 12 { append(indexPrefix, 0) }
+		indexHeaderName = "#1/12"
+	}
+	pos:int64 = 8
+	if indexSize > 0 { recordSize = indexSize + len(indexPrefix); pos += 60 + recordSize + arPadding(recordSize, darwin) }
+	if len(longnames) > 0 { pos += 60 + len(longnames) + arPadding(len(longnames), darwin) }
+	offsets = new([]int64)
+	for i = 0; i < len(a.members); i += 1 { m = a.members[i]; _, prefix = arUnixName(m, darwin); size = len(prefix) + len(m.data); if darwin { size += arDarwinPadding(size) }; append(offsets, pos); pos += 60 + size + arPadding(size, darwin); if len(names[i]) > 16 { ret bytes(0), arError("member name is too long") } }
+	out = strbytes("!<arch>\n")
+	if indexSize > 0
+	{
+		payload = bytes(0)
+		if darwin { payload = arLEAppend(payload, len(a.symbols) * 8, 4); symbolNames = bytes(0); for s = a.symbols { payload = arLEAppend(payload, len(symbolNames), 4); payload = arLEAppend(payload, offsets[s.member], 4); symbolNames = arAppend(symbolNames, strbytes(s.name)); append(symbolNames, 0) }; symbolNames = arAppend(symbolNames, bytes(arAlign8(len(symbolNames)) - len(symbolNames))); payload = arLEAppend(payload, len(symbolNames), 4); payload = arAppend(payload, symbolNames); payload = arAppend(indexPrefix, payload); padding = arDarwinPadding(len(payload)); for i = 0; i < padding; i += 1 { append(payload, 10) }; im = NewMember("__.SYMDEF", payload); im.mode = 0; out = arAppend(out, arHeaderForFormat(indexHeaderName, im, len(payload), darwin)) }
+		else { payload = arBEAppend(payload, len(a.symbols), 4); for s = a.symbols { payload = arBEAppend(payload, offsets[s.member], 4) }; for s = a.symbols { payload = arAppend(payload, strbytes(s.name)); append(payload, 0) }; im = NewMember("/", payload); out = arAppend(out, arHeaderForFormat("/", im, len(payload), darwin)) }
+		out = arAppend(out, payload); out = arAppend(out, bytes(arPadding(len(payload), darwin)))
+	}
+	if len(longnames) > 0 { im = NewMember("//", longnames); out = arAppend(out, arHeaderForFormat("//", im, len(longnames), darwin)); out = arAppend(out, longnames); out = arAppend(out, bytes(arPadding(len(longnames), darwin))) }
+	for i = 0; i < len(a.members); i += 1 { m = a.members[i]; _, prefix = arUnixName(m, darwin); payload = arAppend(prefix, m.data); if darwin { padding = arDarwinPadding(len(payload)); for pad = 0; pad < padding; pad += 1 { append(payload, 10) } }; out = arAppend(out, arHeaderForFormat(names[i], m, len(payload), darwin)); out = arAppend(out, payload); out = arAppend(out, bytes(arPadding(len(payload), darwin))) }
+	ret out, nil
+}
+
+fn arEncodeCOFF(a:Archive) []byte, error
+{
+	// COFF uses two linker members and a long-name table. The second member is
+	// sufficient for MS linkers; both are emitted for llvm-ar compatibility.
+	longs = bytes(0); names = new([]string); prefixes = new([][]byte)
+	for m = a.members { if len(m.name) > 15 { append(names, "/" + (len(longs)).str()); append(prefixes, bytes(0)); longs = arAppend(longs, strbytes(m.name + "/\n")) } else { append(names, m.name + "/"); append(prefixes, bytes(0)) } }
+	firstSize = 4 + len(a.symbols) * 4; for s = a.symbols { firstSize += len(s.name) + 1 }
+	secondSize = 4 + len(a.members) * 4 + 4 + len(a.symbols) * 2; for s = a.symbols { secondSize += len(s.name) + 1 }
+	pos:int64 = 8 + 60 + firstSize + (firstSize & 1) + 60 + secondSize + (secondSize & 1)
+	if len(longs) > 0 { pos += 60 + len(longs) + (len(longs) & 1) }
+	offsets = new([]int64); for m = a.members { append(offsets, pos); pos += 60 + len(m.data) + (len(m.data) & 1) }
+	first = arBEAppend(bytes(0), len(a.symbols), 4); for s = a.symbols { first = arBEAppend(first, offsets[s.member], 4) }; for s = a.symbols { first = arAppend(first, strbytes(s.name)); append(first, 0) }
+	second = arLEAppend(bytes(0), len(a.members), 4); for off = offsets { second = arLEAppend(second, off, 4) }; second = arLEAppend(second, len(a.symbols), 4); for s = a.symbols { second = arLEAppend(second, s.member + 1, 2) }; for s = a.symbols { second = arAppend(second, strbytes(s.name)); append(second, 0) }
+	out = strbytes("!<arch>\n"); im = NewMember("/", first); out = arAppend(out, arHeader("/", im, len(first))); out = arAppend(out, first); if (len(first)&1)!=0 { append(out,10) }; im = NewMember("/", second); out = arAppend(out, arHeader("/", im, len(second))); out = arAppend(out, second); if (len(second)&1)!=0 { append(out,10) }
+	if len(longs)>0 { im = NewMember("//", longs); out=arAppend(out, arHeader("//",im,len(longs))); out=arAppend(out,longs); if (len(longs)&1)!=0 { append(out,10) } }
+	for i=0;i<len(a.members);i+=1 { m=a.members[i]; out=arAppend(out,arHeader(names[i],m,len(m.data)));out=arAppend(out,m.data);if (len(m.data)&1)!=0 {append(out,10)} }
+	ret out,nil
+}

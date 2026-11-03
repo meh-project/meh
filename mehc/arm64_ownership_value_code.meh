@@ -1,0 +1,117 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64TakeFieldCode(source:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	ownerType = arm64ExprType(source.parts[0], s)
+	info = arm64ClassInfo(ownerType, s)
+	index = arm64ClassField(ownerType, source.text, s)
+	width = arm64StorageSize(t, s)
+	if info == nil or index < 0 or (width != 1 and width != 2 and width != 4 and width != 8 and width != 16)
+	{
+		s.error = "Darwin/arm64 direct backend does not support this taking field at " + s.sourcePath + ":" + source.line.str()
+		ret new Arm64Code
+	}
+	offset = arm64ClassFieldOffset(info, index, s)
+	code = arm64ExpressionCode(source.parts[0], s, depth + 1)
+	address = arm64StackImmediate(arm64.ADDImm, arm64.GPR(9, 64), arm64.GPR(0, 64), offset, 0)
+	arm64CodeAppend(code, arm64CodeInstructions([address]))
+	arm64CodeAppend(code, arm64TsanReadCode(width, arm64.GPR(9, 64), s))
+	bytes = width; if width == 16 { bytes = 8 }
+	bits = int64(64); if bytes < 8 { bits = 32 }
+	value = arm64.GPR(0, bits); if arm64ScalarFloatType(t) { value = arm64.SIMD(0, 64) }
+	arm64CodeAppend(code, arm64RawValueCode(bytes, false, value, arm64.GPR(9, 64), 0, s))
+	if width == 16 { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), 8, s)) }
+	words = int64(1); if width == 16 { words = 2 }
+	arm64CodeAppend(code, arm64TsanWriteCode(width, arm64.GPR(9, 64), words, s))
+	arm64CodeAppend(code, arm64RawValueCode(bytes, true, arm64.ZR(bits), arm64.GPR(9, 64), 0, s))
+	if width == 16 { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), 8, s)) }
+	arm64CodeAppend(code, arm64NormaliseCode(t))
+	ret code
+}
+
+fn arm64ShareValueCode(code:Arm64Code, source:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	if arm64ManagedWideTuple(t, s)
+	{
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		ret arm64CodeJoin([code, arm64StoreWideTupleCode(t, base, s), arm64OwnWideTupleSlotCode(source, t, base, depth + 1, s), arm64StackAddressCode(0, base, s)])
+	}
+	if arm64ManagedPairTuple(t, s) { ret arm64CodeJoin([code, arm64OwnPairTupleCode(source, t, s)]) }
+	if arm64InterfaceReferenceType(t, s) { if !arm64OwnedInterfaceValue(source, s) { arm64CodeAppend(code, arm64RetainInterfaceCode(s, depth)) }; ret code }
+	if arm64StringType(t) { if !arm64OwnedString(source, s) { arm64CodeAppend(code, arm64RetainStringCode(s, depth)) }; ret code }
+	if arm64CollectionType(t) { if !arm64OwnedCollection(source, s) { arm64CodeAppend(code, arm64RetainCollectionCode(t, s, depth)) }; ret code }
+	if arm64ClassType(t, s) { if !arm64OwnedClass(source, s) { arm64CodeAppend(code, arm64RetainClassCode(s, depth)) }; ret code }
+	if arm64PlainStructType(t, s) { if !arm64OwnedStruct(source, s) { arm64CodeAppend(code, arm64CopyStructCode(t, s, depth)) }; ret code }
+	ret code
+}
+
+fn arm64TakeGlobalCode(code:Arm64Code, globalKey:string, t:SType, s:Arm64State) Arm64Code
+{
+	if !arm64GlobalValueType(t, s) { s.error = arm64GlobalDiagnostic(globalKey, s); ret new Arm64Code }
+	s.usedGlobals[globalKey] = true
+	if arm64ScalarFloatType(t)
+	{
+		zero = new arm64.Instruction; zero.opcode = arm64.FMOVReg; zero.rd = arm64.SIMD(0, 64); zero.rn = arm64.ZR(64)
+		ret arm64CodeJoin([code, arm64FloatCopyCode(arm64.SIMD(1, 64), arm64.SIMD(0, 64), s), arm64CodeInstructions([zero]), arm64GlobalStoreCode(globalKey, t, s), arm64FloatCopyCode(arm64.SIMD(0, 64), arm64.SIMD(1, 64), s)])
+	}
+	if t.kind == TK.Str
+	{
+		ret arm64CodeJoin([code, arm64OwnerMoveCode(10, 0, s), arm64StringValueCode("", s), arm64GlobalStoreCode(globalKey, t, s), arm64OwnerMoveCode(0, 10, s)])
+	}
+	if t.kind == TK.Interface
+	{
+		ret arm64CodeJoin([code, arm64CodeItems(arm64GlobalAddressInstructions(globalKey, s.importedGlobals[globalKey])), arm64TsanWriteCode(16, arm64.GPR(9, 64), 2, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), 0, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), 8, s)])
+	}
+	zero = new arm64.Instruction; zero.opcode = arm64.ORRReg; zero.rd = arm64.GPR(0, 64); zero.rn = arm64.ZR(64); zero.rm = arm64.ZR(64)
+	ret arm64CodeJoin([code, arm64OwnerMoveCode(10, 0, s), arm64CodeInstructions([zero]), arm64GlobalStoreCode(globalKey, t, s), arm64OwnerMoveCode(0, 10, s)])
+}
+
+fn arm64OwnershipValueCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	source = n.parts[0]
+	t = arm64ExprType(source, s)
+	if arm64ManualBorrowedPairParameter(source, s) or arm64ManualBorrowedTupleLane(source, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support transferring or retaining borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(source, s).str()
+		ret new Arm64Code
+	}
+	if n.text != "share" and arm64WideTupleWords(t) > 0
+	{
+		if source.kind != N.Name or arm64LocalNodeType(source, s) == nil
+		{
+			s.error = "Darwin/arm64 direct backend requires a local variable for wide tuple '" + n.text + "' at " + s.sourcePath + ":" + source.line.str()
+			ret new Arm64Code
+		}
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		slot = arm64Slot(s, source.text)
+		code:Arm64Code = nil
+		if arm64ManualTupleTakeSource(n, s) { code = arm64StackAddressCode(0, slot * 8, s) }
+		else { code = arm64ExpressionCode(source, s, depth + 1) }
+		arm64CodeAppend(code, arm64StoreWideTupleCode(t, base, s))
+		for word = 0; word < arm64WideTupleWords(t); word += 1 { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), (slot + word) * 8, s)) }
+		arm64CodeAppend(code, arm64StackAddressCode(0, base, s))
+		ret code
+	}
+	// The analyser inserts field transfers only for generated capture cells.
+	if n.text != "share" and source.kind == N.Member and source.boundGlobal == "" { ret arm64TakeFieldCode(source, t, s, depth) }
+	code:Arm64Code = nil
+	if t.kind == TK.Interface { code = arm64InterfaceValueCode(source, t, s, depth + 1) }
+	else { code = arm64ExpressionCode(source, s, depth + 1) }
+	if n.text == "share" { ret arm64ShareValueCode(code, source, t, s, depth) }
+	if source.kind != N.Name or arm64LocalNodeType(source, s) == nil
+	{
+		globalKey = arm64GlobalKey(source, s)
+		if globalKey == ""
+		{
+			s.error = "Darwin/arm64 direct backend requires a mutable variable for '" + n.text + "' at " + s.sourcePath + ":" + source.line.str()
+			ret new Arm64Code
+		}
+		ret arm64TakeGlobalCode(code, globalKey, t, s)
+	}
+	offset = arm64Slot(s, source.text) * 8
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), offset, s))
+	if t.kind == TK.Interface or arm64ManagedPairTuple(t, s) { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), offset + 8, s)) }
+	ret code
+}

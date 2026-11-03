@@ -1,0 +1,1191 @@
+@mod runtime
+
+// Coroutine execution-sidecar cache policy. Native code owns the raw
+// architecture-dependent sidecar and its allocation; Meh owns each worker's
+// bounded recycle list.
+extern fn meh_memmove_bytes(destination:uint64, source:uint64, count:uint64)
+extern fn meh_memzero_bytes(destination:uint64, count:uint64)
+extern fn meh_relocate_address(address:uint64, delta:int64) uint64
+extern fn meh_relocate_frame_chain(copyLo:uint64, fp:uint64, oldTop:uint64,
+	newTop:uint64, delta:int64)
+extern fn meh_relocate_context(context:uint64, oldBase:uint64, oldTop:uint64,
+	delta:int64)
+extern fn meh_coro_context_sp(exec:uint64) uint64
+extern fn meh_uc_sp(context:uint64) uint64
+extern fn meh_uc_fp(context:uint64) uint64
+extern fn meh_uc_set_sp(context:uint64, sp:uint64)
+extern fn meh_uc_set_fp(context:uint64, fp:uint64)
+extern fn meh_uc_set_stack_limit(context:uint64, limit:uint64)
+extern fn meh_tls_stack_limit_get() uint64
+extern fn meh_tls_stack_limit_set(limit:uint64)
+extern fn meh_stack_grow_more(exec:uint64, entrySp:uint64, growChunk:int64) uint64
+
+mut coroExecStatsLock:uint64 = 0
+mut coroExecStatsEnabled:bool = false
+mut coroExecStatsAllocated:uint64 = 0
+mut coroExecStatsLive:uint64 = 0
+mut coroExecStatsPeak:uint64 = 0
+mut coroExecStatsCachedCount:uint64 = 0
+mut coroParkStatsBytes:uint64 = 0
+mut coroParkStatsPeak:uint64 = 0
+mut coroParkStatsCount:uint64 = 0
+mut coroSecrecyMode:int64 = 0
+mut coroSecrecyInitialised:bool = false
+mut coroSecrecyScrubRegions:uint64 = 0
+mut coroSecrecyScrubBytes:uint64 = 0
+
+fn coroSecrecyInit()
+{
+	if coroSecrecyInitialised
+	{
+		ret
+	}
+	coroSecrecyInitialised = true
+	value, present = envGet("MEH_CORO_SECRECY")
+	if present and value == "clear"
+	{
+		coroSecrecyMode = 1
+	}
+}
+
+fn coroSecrecyScrub(destination:uint64, count:uint64)
+{
+	if coroSecrecyMode == 0 or destination == uint(0) or count == uint(0)
+	{
+		ret
+	}
+	meh_memzero_bytes(destination, count)
+	if runtimeDiagnosticsEnabled and coroSecrecyScrubRegions != uint(0)
+	{
+		_ = rawAtomicAdd64(coroSecrecyScrubRegions, 1)
+		_ = rawAtomicAdd64(coroSecrecyScrubBytes, int(count))
+	}
+}
+
+// Scrub only storage below the current stack pointer. The live portion above
+// it contains suspended frames and cannot be erased until a compiler root map
+// identifies dead slots. The scrub boundary follows the lowest parked stack
+// pointer; only an upward move exposes newly dead bytes.
+fn coroSecrecyScrubPark(coro:uint64)
+{
+	if coroSecrecyMode == 0 or coro == uint(0)
+	{
+		ret
+	}
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret }
+	base = rawLoadPtr(exec, CoroExecStackOffset)
+	if base == uint(0) { ret }
+	sp = meh_coro_context_sp(exec)
+	lower = rawLoadPtr(exec, CoroExecCommittedOffset)
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		lower = base
+	}
+	reserve = uint(rawLoad64(exec, CoroExecReservationOffset))
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		reserve = uint(rawLoad64(exec, CoroExecUsableOffset))
+	}
+	top = base + reserve
+	previous = rawLoadPtr(exec, CoroExecScrubOffset)
+	if previous < lower or previous > top { previous = lower }
+	if sp < lower { sp = lower }
+	if sp > top { sp = top }
+	if sp > previous
+	{
+		coroSecrecyScrub(previous, sp - previous)
+	}
+	rawStorePtr(exec, CoroExecScrubOffset, sp)
+}
+
+fn coroSecrecyScrubStack(exec:uint64)
+{
+	if coroSecrecyMode == 0 or exec == uint(0) { ret }
+	stack = rawLoadPtr(exec, CoroExecStackOffset)
+	if stack == uint(0) { ret }
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		coroSecrecyScrub(stack, uint(rawLoad64(exec, CoroExecUsableOffset)))
+		ret
+	}
+	committed = rawLoadPtr(exec, CoroExecCommittedOffset)
+	top = stack + uint(rawLoad64(exec, CoroExecReservationOffset))
+	if committed < top { coroSecrecyScrub(committed, top - committed) }
+}
+
+fn coroSecrecyReleaseRetired(exec:uint64, worker:uint64)
+{
+	if coroSecrecyMode == 0 or exec == uint(0) { ret }
+	// Arena sidecars use Guard/Usable for their current slot. Only a migrated
+	// private stack can retain an old arena slot in those same fields.
+	if rawLoad32(exec, CoroExecArenaOffset) != 0 { ret }
+	retired = rawLoadPtr(exec, CoroExecGuardOffset)
+	size = rawLoad64(exec, CoroExecUsableOffset)
+	if retired == uint(0) or size <= 0 { ret }
+	coroSecrecyScrub(retired, uint(size))
+	if worker != uint(0)
+	{
+		coroArenaWorkerRelease(worker, retired, int(size))
+	}
+	else
+	{
+		index = coroArenaClassIndex(int(size))
+		if index >= 0 { coroArenaRawRelease(index, retired) }
+	}
+	rawStorePtr(exec, CoroExecGuardOffset, 0)
+	rawStore64(exec, CoroExecUsableOffset, 0)
+}
+
+fn coroSecrecyScrubExec(exec:uint64)
+{
+	if coroSecrecyMode != 0 and exec != uint(0)
+	{
+		coroSecrecyScrub(exec, uint(CoroExecSize))
+	}
+}
+
+// Keep only the execution sidecar, scheduler link and slab ownership flag so
+// a pooled descriptor cannot retain function, argument, waiter or channel
+// data. The caller has already finished all scheduler operations on it.
+fn coroSecrecyScrubDescriptor(coro:uint64)
+{
+	if coroSecrecyMode == 0 or coro == uint(0) { ret }
+	coroSecrecyScrub(coro + uint(CoroDescriptorReturnContextOffset), 24)
+	coroSecrecyScrub(coro + uint(CoroDescriptorWakeNextOffset), 64)
+	rawStore32(coro, CoroDescriptorUseArenaOffset, 0)
+	coroSecrecyScrub(coro + uint(CoroDescriptorInlineArgsOffset), 32)
+	coroSecrecyScrub(coro + uint(CoroDescriptorOwnedArgumentOffset), 8)
+	coroSecrecyScrub(coro + uint(CoroDescriptorScopeGroupOffset), 16)
+	coroSecrecyScrub(coro + uint(CoroDescriptorRaceFiberOffset), 8)
+	coroSecrecyScrub(coro + uint(CoroDescriptorChannelTransferOffset), 16)
+	coroSecrecyScrub(coro + uint(CoroDescriptorChannelCleanupOffset), 8)
+}
+
+fn coroExecStatsInit()
+{
+	if coroExecStatsLock != uint(0)
+	{
+		ret
+	}
+	coroExecStatsLock = rawAlloc(4)
+	rawStore32(coroExecStatsLock, 0, 0)
+	coroExecStatsEnabled = false
+	if runtimeDiagnosticsEnabled
+	{
+		value, present = envGet("MEH_CORO_STATS")
+		coroExecStatsEnabled = present and value != "" and value != "0"
+	}
+	if coroExecStatsEnabled
+	{
+		coroExecStatsAllocated = rawAlloc(8)
+		coroExecStatsLive = rawAlloc(8)
+		coroExecStatsPeak = rawAlloc(8)
+		coroExecStatsCachedCount = rawAlloc(8)
+		coroParkStatsBytes = rawAlloc(8)
+		coroParkStatsPeak = rawAlloc(8)
+		coroParkStatsCount = rawAlloc(8)
+		if coroSecrecyMode != 0
+		{
+			coroSecrecyScrubRegions = rawAlloc(8)
+			coroSecrecyScrubBytes = rawAlloc(8)
+		}
+		rawStore64(coroExecStatsAllocated, 0, 0)
+		rawStore64(coroExecStatsLive, 0, 0)
+		rawStore64(coroExecStatsPeak, 0, 0)
+		rawStore64(coroExecStatsCachedCount, 0, 0)
+		rawStore64(coroParkStatsBytes, 0, 0)
+		rawStore64(coroParkStatsPeak, 0, 0)
+		rawStore64(coroParkStatsCount, 0, 0)
+		if coroSecrecyMode != 0
+		{
+			rawStore64(coroSecrecyScrubRegions, 0, 0)
+			rawStore64(coroSecrecyScrubBytes, 0, 0)
+		}
+	}
+}
+
+fn coroStackAllocFresh(exec:uint64, stackReservation:int64, initialStack:int64) bool
+{
+	reserve = stackReservation
+	if reserve < initialStack { reserve = initialStack }
+	base = coroMemReserve(uint(reserve))
+	if base == uint(0) { ret false }
+	committedTop = base + uint(reserve - initialStack)
+	if coroMemCommit(committedTop, uint(initialStack), 3) != 0
+	{
+		coroMemRelease(base, uint(reserve))
+		ret false
+	}
+	rawStorePtr(exec, CoroExecStackOffset, base)
+	rawStore64(exec, CoroExecReservationOffset, uint(reserve))
+	rawStore64(exec, CoroExecCommittedOffset, committedTop)
+	rawStore32(exec, CoroExecArenaOffset, 0)
+	rawStore64(exec, CoroExecUsableOffset, 0)
+	rawStorePtr(exec, CoroExecGuardOffset, 0)
+	rawStorePtr(exec, CoroExecScrubOffset, 0)
+	ret true
+}
+
+fn coroStackReservePrivate(stackReservation:int64, commitSize:int64) uint64
+{
+	reserve = stackReservation
+	if reserve < commitSize { reserve = commitSize }
+	base = coroMemReserve(uint(reserve))
+	if base == uint(0) { ret 0 }
+	committedTop = base + uint(reserve - commitSize)
+	if coroMemCommit(committedTop, uint(commitSize), 3) != 0
+	{
+		coroMemRelease(base, uint(reserve))
+		ret 0
+	}
+	ret base
+}
+
+fn coroStackReleasePrivate(exec:uint64)
+{
+	stack = rawLoadPtr(exec, CoroExecStackOffset)
+	if stack == uint(0) { ret }
+	coroMemRelease(stack, uint(rawLoad64(exec, CoroExecReservationOffset)))
+	rawStorePtr(exec, CoroExecStackOffset, 0)
+	rawStore64(exec, CoroExecReservationOffset, 0)
+	rawStore64(exec, CoroExecCommittedOffset, 0)
+	rawStore32(exec, CoroExecArenaOffset, 0)
+	rawStore64(exec, CoroExecUsableOffset, 0)
+	rawStorePtr(exec, CoroExecGuardOffset, 0)
+	rawStorePtr(exec, CoroExecScrubOffset, 0)
+	rawStorePtr(exec, CoroExecRootsOffset, 0)
+}
+
+// ---- frame root records -------------------------------------------------
+//
+// A coroutine frame can hold stack addresses in its own storage: locals whose
+// type can contain a pointer, parameter copies, and compiler spill slots for
+// addresses that stay live across a call. The compiler pushes a record that
+// lists those slot addresses so a migration can relocate their contents
+// exactly instead of guessing at word-sized values.
+
+// coroRootsPush links block into the current coroutine's record chain. The
+// runtime owns the previous-pointer word; the compiler fills the count and the
+// recorded addresses before calling.
+fn coroRootsPush(block:uint64)
+{
+	if block == uint(0) { ret }
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret }
+	previous = rawLoadPtr(exec, CoroExecRootsOffset)
+	rawStorePtr(block, 0, previous)
+	rawStorePtr(exec, CoroExecRootsOffset, block)
+}
+
+// coroRootsPop unlinks the innermost record when its frame returns.
+fn coroRootsPop()
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret }
+	block = rawLoadPtr(exec, CoroExecRootsOffset)
+	if block == uint(0) { ret }
+	next = rawLoadPtr(block, 0)
+	rawStorePtr(exec, CoroExecRootsOffset, next)
+}
+
+// coroRootsRelocate shifts every recorded slot from the old stack image into
+// the new one. Record entries are stack addresses themselves, so the listed
+// addresses and the values they hold are both shifted by delta.
+fn coroRootsRelocate(copyLo:uint64, oldTop:uint64, delta:int64)
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	// Cancellation also owns compiler frame tables. Their entries are relative
+	// to the table, so only the registered table address needs relocating.
+	cleanup = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for cleanup != uint(0)
+	{
+		address = rawLoadPtr(cleanup, 8)
+		if address >= copyLo and address < oldTop
+		{
+			rawStorePtr(cleanup, 8, meh_relocate_address(address, delta))
+		}
+		cleanup = rawLoadPtr(cleanup, 0)
+	}
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret }
+	block = rawLoadPtr(exec, CoroExecRootsOffset)
+	if block == uint(0) { ret }
+	previousNew:uint64 = 0
+	rounds = 0
+	for rounds < 1024
+	{
+		if block < copyLo or block >= oldTop { break }
+		newBlock = meh_relocate_address(block, delta)
+		if previousNew != uint(0) { rawStorePtr(previousNew, 0, newBlock) }
+		else { rawStorePtr(exec, CoroExecRootsOffset, newBlock) }
+		count = rawLoad64(block, 8)
+		if count < 0 or count > 65536 { count = 0 }
+		for k = 0; k < count; k += 1
+		{
+			// Each entry is an address/size pair. Every word of the slot is
+			// inspected: an aggregate slot can hold more than one stack address
+			// (the select descriptor array holds a pointer per case).
+			entry = 16 + k * 16
+			slotOffset = rawLoad64(block, entry)
+			size = rawLoad64(block, entry + 8)
+			if size < 0 or size > 65536 { size = 0 }
+			slot = meh_relocate_address(block, slotOffset)
+			if slot >= copyLo and slot < oldTop
+			{
+				moved = meh_relocate_address(slot, delta)
+				word = 0
+				for word + 8 <= size
+				{
+					value = rawLoadPtr(moved, word)
+					if value >= copyLo and value < oldTop
+					{
+						rawStorePtr(moved, word, meh_relocate_address(value, delta))
+					}
+					word = word + 8
+				}
+			}
+		}
+		previous = rawLoadPtr(block, 0)
+		previousNew = newBlock
+		block = uint(0)
+		if previous >= copyLo and previous < oldTop { block = previous }
+		rounds = rounds + 1
+	}
+	// The oldest live record has no predecessor, and a record outside the
+	// migrated image ends the chain.
+	if previousNew != uint(0) { rawStorePtr(previousNew, 0, 0) }
+}
+
+fn coroStackCopyArena(exec:uint64, copyLo:uint64, fp:uint64, fromSignal:bool,
+	headroom:uint64, arenaWorker:uint64, stackReservation:int64,
+	initialStack:int64, growChunk:int64, pageSize:int64) int64
+{
+	oldBase = rawLoadPtr(exec, CoroExecStackOffset)
+	oldTop = oldBase + uint(rawLoad64(exec, CoroExecUsableOffset))
+	used = oldTop - copyLo
+	reserve = stackReservation
+	if reserve < initialStack { reserve = initialStack }
+	grow = growChunk
+	if headroom > uint(grow) { grow = int(headroom) }
+	requestedCommit = int(used) + grow
+	if requestedCommit < initialStack { requestedCommit = initialStack }
+	commit = ((requestedCommit + pageSize - 1) / pageSize) * pageSize
+	base = coroStackReservePrivate(reserve, commit)
+	if base == uint(0) { ret 0 }
+	newTop = base + uint(reserve)
+	newCommitted = newTop - uint(commit)
+	delta = int(newTop) - int(oldTop)
+	newCopyLo = meh_relocate_address(copyLo, delta)
+	meh_memmove_bytes(newCopyLo, copyLo, used)
+	meh_relocate_frame_chain(copyLo, fp, oldTop, newTop, delta)
+	meh_relocate_context(exec, oldBase, oldTop, delta)
+	coroRootsRelocate(copyLo, oldTop, delta)
+	if fromSignal == false
+	{
+		if coroSecrecyMode == 0
+		{
+			coroArenaReleaseNormal(exec, arenaWorker)
+		}
+	}
+	// Clear mode retains the old slot in the sidecar and clears/releases it at
+	// the next scheduler-safe completion boundary.
+	rawStorePtr(exec, CoroExecStackOffset, base)
+	rawStore64(exec, CoroExecReservationOffset, uint(reserve))
+	rawStore64(exec, CoroExecCommittedOffset, newCommitted)
+	rawStore32(exec, CoroExecArenaOffset, 0)
+	rawStore64(exec, CoroExecUsableOffset, 0)
+	rawStorePtr(exec, CoroExecGuardOffset, 0)
+	rawStorePtr(exec, CoroExecScrubOffset, 0)
+	if coroSecrecyMode != 0
+	{
+		rawStorePtr(exec, CoroExecGuardOffset, oldBase)
+		rawStore64(exec, CoroExecUsableOffset, oldTop - oldBase)
+	}
+	ret delta
+}
+
+fn coroStackCopyArenaNative(exec:uint64, copyLo:uint64, fp:uint64,
+	fromSignal:bool, headroom:uint64, arenaWorker:uint64, pageSize:int64) int64
+{
+	if pageSize < 1 { pageSize = 4096 }
+	ret coroStackCopyArena(exec, copyLo, fp, fromSignal, headroom, arenaWorker,
+		coroStackReservation, coroInitialStack, 64 * 1024, pageSize)
+}
+
+fn coroReleaseStack(exec:uint64, arenaWorker:uint64)
+{
+	if exec == uint(0) or rawLoadPtr(exec, CoroExecStackOffset) == uint(0)
+	{
+		ret
+	}
+	coroSecrecyReleaseRetired(exec, arenaWorker)
+	coroSecrecyScrubStack(exec)
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		coroArenaReleaseNormal(exec, arenaWorker)
+	}
+	else
+	{
+		coroStackReleasePrivate(exec)
+	}
+	rawStore64(exec, CoroExecReservationOffset, 0)
+	rawStore64(exec, CoroExecCommittedOffset, 0)
+	rawStore64(exec, CoroExecUsableOffset, 0)
+	rawStore32(exec, CoroExecStartedOffset, 0)
+	rawStorePtr(exec, CoroExecScrubOffset, 0)
+	rawStorePtr(exec, CoroExecRootsOffset, 0)
+}
+
+fn coroStackMigrate(exec:uint64, context:uint64, stackReservation:int64,
+	initialStack:int64, growChunk:int64, pageSize:int64) int64
+{
+	usableBase = rawLoadPtr(exec, CoroExecStackOffset)
+	oldTop = usableBase + uint(rawLoad64(exec, CoroExecUsableOffset))
+	sp = meh_uc_sp(context)
+	fp = meh_uc_fp(context)
+	penetration:uint64 = 0
+	copyLo = usableBase
+	if sp < usableBase
+	{
+		penetration = usableBase - sp
+		copyLo = sp
+	}
+	if sp > oldTop or penetration > uint(stackReservation) { ret 1 }
+	delta = coroStackCopyArena(exec, copyLo, fp, true, penetration, 0,
+		stackReservation, initialStack, growChunk, pageSize)
+	if delta == 0 { ret 1 }
+	meh_uc_set_sp(context, meh_relocate_address(sp, delta))
+	meh_uc_set_fp(context, meh_relocate_address(fp, delta))
+	ret 0
+}
+
+fn coroStackMigrateNative(exec:uint64, context:uint64, pageSize:int64) int64
+{
+	if pageSize < 1 { pageSize = 4096 }
+	ret coroStackMigrate(exec, context, coroStackReservation, coroInitialStack,
+		64 * 1024, pageSize)
+}
+
+fn coroPrepareStart(exec:uint64, coro:uint64, top:uint64, bootstrap:uint64)
+{
+	if rawLoad32(exec, CoroExecStartedOffset) != 0
+	{
+		ret
+	}
+	stackLimit = rawLoadPtr(exec, CoroExecCommittedOffset)
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		stackLimit = rawLoadPtr(exec, CoroExecStackOffset)
+	}
+	meh_ctx_prepare(exec, coro, top, bootstrap, stackLimit)
+	rawStore32(exec, CoroExecStartedOffset, 1)
+}
+
+fn coroPrepareRun(coro:uint64, execWorker:uint64, arenaWorker:uint64,
+	useArena:bool, arenaEnabled:bool,
+	arenaSize:int64, stackReservation:int64, initialStack:int64, bootstrap:uint64)
+{
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0)
+	{
+		exec = coroExecAcquire(execWorker)
+		rawStorePtr(coro, 0, exec)
+	}
+	// A fresh start has no live compiler frame records yet.
+	rawStorePtr(exec, CoroExecRootsOffset, 0)
+	if rawLoadPtr(exec, CoroExecStackOffset) == uint(0)
+	{
+		if !useArena or !arenaEnabled or !coroArenaTakeLocal(
+			arenaWorker, exec, arenaSize, arenaSize)
+		{
+			if !coroStackAllocFresh(exec, stackReservation, initialStack)
+			{
+				meh_oom()
+			}
+		}
+	}
+	top:uint64 = 0
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		top = rawLoadPtr(exec, CoroExecStackOffset) + uint(rawLoad64(exec, CoroExecUsableOffset))
+	}
+	else
+	{
+		top = rawLoadPtr(exec, CoroExecStackOffset) + uint(rawLoad64(exec, CoroExecReservationOffset))
+	}
+	coroPrepareStart(exec, coro, top, bootstrap)
+}
+
+fn coroStackGrow(exec:uint64, fault:uint64, pageSize:int64, growChunk:int64) bool
+{
+	base = rawLoadPtr(exec, CoroExecStackOffset)
+	committedTop = rawLoadPtr(exec, CoroExecCommittedOffset)
+	page = fault & ~(uint(pageSize) - 1)
+	growBottom = base
+	if page >= uint(growChunk) { growBottom = page - uint(growChunk) }
+	if growBottom < base { growBottom = base }
+	if growBottom < committedTop and coroMemCommit(
+		growBottom, committedTop - growBottom, 3) == 0
+	{
+		rawStore64(exec, CoroExecCommittedOffset, growBottom)
+		ret true
+	}
+	ret false
+}
+
+fn coroStackGrowNative(exec:uint64, fault:uint64, pageSize:int64) bool
+{
+	if pageSize < 1 { pageSize = 4096 }
+	ret coroStackGrow(exec, fault, pageSize, 64 * 1024)
+}
+
+// Called by the target assembly signal trampoline. The trampoline extracts
+// si_addr because siginfo_t is an OS ABI structure; all stack policy remains
+// in Meh. This path preserves the old handler's allocation and bounds policy.
+fn coroStackGrowthSignal(fault:uint64, context:uint64) bool
+{
+	// The faulting coroutine still has its old stack limit in x28. Disable
+	// prologue checks for the whole signal path so the grow helpers cannot
+	// re-enter meh_morestack on the emergency stack; the context restore below
+	// installs the new limit on return.
+	meh_tls_stack_limit_set(0)
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret false }
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret false }
+	stack = rawLoadPtr(exec, CoroExecStackOffset)
+	if stack == uint(0) { ret false }
+	page = meh_native_page_size()
+	if page < 1 { page = 4096 }
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		if coroStackMigrateNative(exec, context, page) != 0
+		{
+			ret false
+		}
+		meh_uc_set_stack_limit(context, rawLoadPtr(exec, CoroExecStackOffset))
+		ret true
+	}
+	committed = rawLoadPtr(exec, CoroExecCommittedOffset)
+	if fault < stack or fault >= committed { ret false }
+	if !coroStackGrowNative(exec, fault, page) { ret false }
+	meh_uc_set_stack_limit(context, rawLoadPtr(exec, CoroExecCommittedOffset))
+	ret true
+}
+
+// Called by the target assembly morestack trampoline with the previous
+// stack-limit value saved before it disables prologue checks. The dispatcher
+// must restore a valid limit on every path before returning to the caller.
+fn coroMorestack(reserve:int64, entrySp:uint64, oldLimit:uint64) uint64
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0)
+	{
+		meh_tls_stack_limit_set(oldLimit)
+		ret entrySp
+	}
+	exec = rawLoadPtr(coro, 0)
+	stack = rawLoadPtr(exec, CoroExecStackOffset)
+	if exec == uint(0) or stack == uint(0)
+	{
+		meh_tls_stack_limit_set(oldLimit)
+		ret entrySp
+	}
+	if reserve <= 0 or entrySp >= oldLimit + uint(reserve)
+	{
+		meh_tls_stack_limit_set(oldLimit)
+		ret entrySp
+	}
+	if rawLoad32(exec, CoroExecArenaOffset) != 0
+	{
+		fp = rawLoadPtr(entrySp, 0)
+		headroom:uint64 = 0
+		copyLo = stack
+		if entrySp < stack
+		{
+			// The backend allocates the frame before the prologue check runs, so
+			// a large frame can already sit below the slot base. Migrate from the
+			// real penetration point so those bytes are copied with the frame.
+			headroom = stack - entrySp
+			copyLo = entrySp
+		}
+		worker = meh_tls_worker_get()
+		arenaWorker:uint64 = 0
+		if worker != uint(0) { arenaWorker = rawLoadPtr(worker, 16) }
+		page = meh_native_page_size()
+		if page < 1 { page = 4096 }
+		delta = coroStackCopyArenaNative(exec, copyLo, fp, false, headroom,
+			arenaWorker, page)
+		if delta == 0
+		{
+			meh_tls_stack_limit_set(oldLimit)
+			ret entrySp
+		}
+		moved = meh_relocate_address(entrySp, delta)
+		rawStorePtr(moved, 0, meh_relocate_address(fp, delta))
+		if rawLoad32(exec, CoroExecArenaOffset) != 0
+		{
+			meh_tls_stack_limit_set(rawLoadPtr(exec, CoroExecStackOffset))
+		}
+		else
+		{
+			meh_tls_stack_limit_set(rawLoadPtr(exec, CoroExecCommittedOffset))
+		}
+		ret moved
+	}
+	page = meh_native_page_size()
+	if page < 1 { page = 4096 }
+	target = entrySp
+	if reserve > 0 and entrySp > uint(reserve) { target = entrySp - uint(reserve) }
+	coroStackGrow(exec, target, page, 64 * 1024)
+	newLimit = rawLoadPtr(exec, CoroExecCommittedOffset)
+	meh_tls_stack_limit_set(newLimit)
+	ret entrySp
+}
+
+fn coroExecAlloc() uint64
+{
+	coroSecrecyInit()
+	if runtimeDiagnosticsEnabled { coroExecStatsInit() }
+	exec = rawAlloc(CoroExecSize)
+	meh_memzero_bytes(exec, uint(CoroExecSize))
+	if runtimeDiagnosticsEnabled and coroExecStatsEnabled
+	{
+		_ = rawAtomicAdd64(coroExecStatsAllocated, 1)
+		live = rawAtomicAdd64(coroExecStatsLive, 1)
+		if live > rawAtomicAdd64(coroExecStatsPeak, 0)
+		{
+			rawStore64(coroExecStatsPeak, 0, live)
+		}
+	}
+	ret exec
+}
+
+fn coroExecFree(exec:uint64)
+{
+	if exec != uint(0)
+	{
+		if runtimeDiagnosticsEnabled and coroExecStatsEnabled
+		{
+			_ = rawAtomicAdd64(coroExecStatsLive, -1)
+		}
+		rawFree(exec)
+	}
+}
+
+fn coroExecAcquire(worker:uint64) uint64
+{
+	if worker != uint(0) and coroExecWorkerCount(worker) != 0
+	{
+		exec = coroExecWorkerPop(worker)
+		if runtimeDiagnosticsEnabled and coroExecStatsEnabled { coroExecStatsCached(-1) }
+		if coroSecrecyMode != 0
+		{
+			coroSecrecyScrubExec(exec)
+		}
+		else
+		{
+			meh_memzero_bytes(exec, uint(CoroExecSize))
+		}
+		ret exec
+	}
+	ret coroExecAlloc()
+}
+
+fn coroExecRelease(worker:uint64, exec:uint64) bool
+{
+	if exec == uint(0) { ret true }
+	coroSecrecyScrubExec(exec)
+	if worker != uint(0) and coroExecWorkerPush(worker, exec)
+	{
+		if runtimeDiagnosticsEnabled and coroExecStatsEnabled { coroExecStatsCached(1) }
+		ret true
+	}
+	coroExecFree(exec)
+	ret false
+}
+
+fn coroSecrecyScrubRegionsValue() int64
+{
+	if coroSecrecyScrubRegions == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSecrecyScrubRegions, 0)
+}
+
+fn coroSecrecyScrubBytesValue() int64
+{
+	if coroSecrecyScrubBytes == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSecrecyScrubBytes, 0)
+}
+
+fn coroExecStatsCached(delta:int64)
+{
+	if coroExecStatsEnabled
+	{
+		_ = rawAtomicAdd64(coroExecStatsCachedCount, delta)
+	}
+}
+
+fn coroParkStatsRecord(exec:uint64)
+{
+	if !coroExecStatsEnabled or exec == uint(0) or
+		rawLoad32(exec, CoroExecArenaOffset) == 0
+	{
+		ret
+	}
+	base = rawLoadPtr(exec, CoroExecStackOffset)
+	top = base + uint(rawLoad64(exec, CoroExecUsableOffset))
+	sp = meh_coro_context_sp(exec)
+	if sp < base or sp >= top { ret }
+	bytes = top - sp
+	_ = rawAtomicAdd64(coroParkStatsBytes, int(bytes))
+	if int(bytes) > rawAtomicAdd64(coroParkStatsPeak, 0)
+	{
+		rawStore64(coroParkStatsPeak, 0, int(bytes))
+	}
+	_ = rawAtomicAdd64(coroParkStatsCount, 1)
+}
+
+fn coroExecStatsAllocatedValue() int64
+{
+	if coroExecStatsAllocated == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroExecStatsAllocated, 0)
+}
+
+fn coroExecStatsLiveValue() int64
+{
+	if coroExecStatsLive == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroExecStatsLive, 0)
+}
+
+fn coroExecStatsPeakValue() int64
+{
+	if coroExecStatsPeak == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroExecStatsPeak, 0)
+}
+
+fn coroExecStatsCachedValue() int64
+{
+	if coroExecStatsCachedCount == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroExecStatsCachedCount, 0)
+}
+
+fn coroParkStatsBytesValue() int64
+{
+	if coroParkStatsBytes == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroParkStatsBytes, 0)
+}
+
+fn coroParkStatsPeakValue() int64
+{
+	if coroParkStatsPeak == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroParkStatsPeak, 0)
+}
+
+fn coroParkStatsCountValue() int64
+{
+	if coroParkStatsCount == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroParkStatsCount, 0)
+}
+
+const coroExecWorkerCacheMax:int64 = 4
+
+// The coroutine descriptor layout is stable across the supported 64-bit
+// targets; the execution sidecar remains architecture-specific below it.
+const CoroDescriptorReturnContextOffset:int64 = 8
+// CoroDescriptorFunctionOffset identifies a standard-library constant.
+const CoroDescriptorFunctionOffset:int64 = 16
+// CoroDescriptorArgumentOffset identifies a standard-library constant.
+const CoroDescriptorArgumentOffset:int64 = 24
+// CoroDescriptorScheduleNextOffset identifies a standard-library constant.
+const CoroDescriptorScheduleNextOffset:int64 = 32
+// CoroDescriptorWakeNextOffset identifies a standard-library constant.
+const CoroDescriptorWakeNextOffset:int64 = 40
+// CoroDescriptorIDOffset identifies a standard-library constant.
+const CoroDescriptorIDOffset:int64 = 48
+// CoroDescriptorMetaIDOffset identifies a standard-library constant.
+const CoroDescriptorMetaIDOffset:int64 = 56
+// CoroDescriptorStateOffset identifies a standard-library constant.
+const CoroDescriptorStateOffset:int64 = 64
+// CoroDescriptorWakePendingOffset identifies a standard-library constant.
+const CoroDescriptorWakePendingOffset:int64 = 68
+// CoroDescriptorWaiterSlotOffset identifies a standard-library constant.
+const CoroDescriptorWaiterSlotOffset:int64 = 72
+// CoroDescriptorUseArenaOffset identifies a standard-library constant.
+const CoroDescriptorUseArenaOffset:int64 = 104
+// CoroDescriptorFromSlabOffset identifies a standard-library constant.
+const CoroDescriptorFromSlabOffset:int64 = 108
+// CoroCancelRequestedFlag marks a registered descriptor whose cancellation
+// request is already visible to the worker. It shares the descriptor flags
+// word with slab ownership and trace sampling state.
+const CoroCancelRequestedFlag:int64 = 8
+// CoroDescriptorInlineArgsOffset identifies a standard-library constant.
+const CoroDescriptorInlineArgsOffset:int64 = 112
+// CoroDescriptorOwnedArgumentOffset identifies a standard-library constant.
+const CoroDescriptorOwnedArgumentOffset:int64 = 144
+// Scoped coroutine bookkeeping lives in the descriptor so discarded scoped
+// tasks do not need a registry-array slot. These fields are only live while a
+// descriptor is attached to a lexical scope. ScopeRoot points to the combined
+// lexical record; ScopeGroup points to the owning record for a scoped child.
+const CoroDescriptorScopeGroupOffset:int64 = 152
+const CoroDescriptorScopeRootOffset:int64 = 160
+// Reserve offset 168 for the TSan fibre in every descriptor layout. Ordinary
+// channel transfers use separate storage that stays fixed when stacks move.
+const CoroDescriptorChannelTransferOffset:int64 = 176
+const CoroDescriptorChannelCleanupOffset:int64 = 192
+
+// Channel temporaries can outlive a moved stack or an abandoned frame. Keep
+// their cleanup records on the descriptor, including allocations made before
+// a nested channel operand parks. Only the running owner or its canceller
+// touches this list; cancellation unlinks all waiters before draining it.
+fn coroChannelRegister(address:uint64, release:uint64, freeAddress:bool)
+{
+	if release == uint(0) and !freeAddress { ret }
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	node = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for node != uint(0)
+	{
+		if rawLoadPtr(node, 8) == address
+		{
+			if release != uint(0) { rawStorePtr(node, 16, release) }
+			if freeAddress { rawStore64(node, 24, 1) }
+			ret
+		}
+		node = rawLoadPtr(node, 0)
+	}
+	node = rawAlloc(32)
+	rawStorePtr(node, 0, rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset))
+	rawStorePtr(node, 8, address)
+	rawStorePtr(node, 16, release)
+	rawStore64(node, 24, 0)
+	if freeAddress { rawStore64(node, 24, 1) }
+	rawStorePtr(coro, CoroDescriptorChannelCleanupOffset, node)
+}
+
+fn coroChannelForget(address:uint64)
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	link = coro + uint(CoroDescriptorChannelCleanupOffset)
+	for rawLoadPtr(link, 0) != uint(0)
+	{
+		node = rawLoadPtr(link, 0)
+		if rawLoadPtr(node, 8) == address
+		{
+			rawStorePtr(link, 0, rawLoadPtr(node, 0))
+			rawFree(node)
+			ret
+		}
+		link = node
+	}
+}
+
+// Ownership of a send moved to channel storage or a receiver. Preserve any
+// allocation record, but stop treating its bytes as an owned payload.
+fn coroChannelTransferred(coro:uint64, address:uint64)
+{
+	if coro == uint(0) { ret }
+	node = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for node != uint(0)
+	{
+		if rawLoadPtr(node, 8) == address { rawStorePtr(node, 16, 0); ret }
+		node = rawLoadPtr(node, 0)
+	}
+}
+
+fn coroChannelPayloadDone(address:uint64)
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	node = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for node != uint(0)
+	{
+		if rawLoadPtr(node, 8) == address
+		{
+			if rawLoad64(node, 24) == 0 { coroChannelForget(address) }
+			else { rawStorePtr(node, 16, 0) }
+			ret
+		}
+		node = rawLoadPtr(node, 0)
+	}
+}
+
+fn coroChannelAlloc(size:uint64) uint64
+{
+	address = rawAlloc(size)
+	coroChannelRegister(address, 0, true)
+	ret address
+}
+
+fn coroChannelFree(address:uint64)
+{
+	coroChannelForget(address)
+	rawFree(address)
+}
+
+// Releasing a managed payload can call user destructors. Those callbacks must
+// run in a coroutine after cancellation has released the lifecycle lock.
+fn coroChannelHasReleases(coro:uint64) bool
+{
+	node = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for node != uint(0)
+	{
+		if rawLoadPtr(node, 16) != uint(0) { ret true }
+		node = rawLoadPtr(node, 0)
+	}
+	ret false
+}
+
+fn coroChannelCancel(coro:uint64)
+{
+	node = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	rawStorePtr(coro, CoroDescriptorChannelCleanupOffset, 0)
+	for node != uint(0)
+	{
+		next = rawLoadPtr(node, 0)
+		address = rawLoadPtr(node, 8)
+		release = rawLoadPtr(node, 16)
+		if release != uint(0) { rawCallFn(release, address) }
+		if rawLoad64(node, 24) != 0 { rawFree(address) }
+		rawFree(node)
+		node = next
+	}
+}
+
+// Compiler frame tables describe owned values, independently of relocation
+// roots. Entries contain a slot displacement, a release callback and an
+// optional ownership-flag displacement. Zero means an unconditional owner.
+// The abandoned stack stays pinned until every callback has returned.
+fn coroFrameRelease(block:uint64)
+{
+	count = rawLoad64(block, 0)
+	for index = count - 1; index >= 0; index -= 1
+	{
+		entry = 8 + index * 24
+		flagOffset = rawLoad64(block, entry + 16)
+		if flagOffset != 0
+		{
+			flag = meh_relocate_address(block, flagOffset)
+			if rawLoad64(flag, 0) == 0 { continue }
+			rawStore64(flag, 0, 0)
+		}
+		address = meh_relocate_address(block, rawLoad64(block, entry))
+		rawCallFn(rawLoadPtr(block, entry + 8), address)
+	}
+}
+
+// Resolve a frame table only after allocation and any prologue stack growth.
+// These bridges must remain out of line: offset belongs to their caller's FP.
+fn coroFrameRegister(offset:int64, release:uint64)
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	node = rawAlloc(32)
+	caller = rawLoadPtr(meh_current_fp(), 0)
+	address = meh_relocate_address(caller, offset)
+	rawStorePtr(node, 0, rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset))
+	rawStorePtr(node, 8, address)
+	rawStorePtr(node, 16, release)
+	rawStore64(node, 24, 0)
+	rawStorePtr(coro, CoroDescriptorChannelCleanupOffset, node)
+}
+
+fn coroFrameForget(offset:int64)
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret }
+	caller = rawLoadPtr(meh_current_fp(), 0)
+	address = meh_relocate_address(caller, offset)
+	link = coro + uint(CoroDescriptorChannelCleanupOffset)
+	for rawLoadPtr(link, 0) != uint(0)
+	{
+		node = rawLoadPtr(link, 0)
+		if rawLoadPtr(node, 8) == address
+		{
+			rawStorePtr(link, 0, rawLoadPtr(node, 0))
+			rawFree(node)
+			ret
+		}
+		link = node
+	}
+}
+
+// coroChannelTransferAcquire supplies one ordinary operation's stable value
+// area. The compiler fills it only after evaluating nested channel operands.
+fn coroChannelTransferAcquire() uint64
+{
+	// A descriptor can serve unrelated fibres. Give race builds an allocation
+	// lifetime visible to TSan instead of reusing its inline transfer bytes.
+	if coroRaceEnabled { ret coroChannelAlloc(16) }
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret rawAlloc(16) }
+	ret coro + uint(CoroDescriptorChannelTransferOffset)
+}
+
+// coroChannelTransferRelease releases allocation-backed storage. Ordinary
+// inline storage remains descriptor-owned until all waiters are removed.
+fn coroChannelTransferRelease(address:uint64)
+{
+	coroChannelForget(address)
+	coro = meh_tls_coro_get()
+	if coro != uint(0) and address == coro + uint(CoroDescriptorChannelTransferOffset)
+	{
+		if coroSecrecyMode != 0 { coroSecrecyScrub(address, 16) }
+		ret
+	}
+	rawFree(address)
+}
+// CoroDescriptorParkKindOffset identifies a standard-library constant.
+const CoroDescriptorParkKindOffset:int64 = 16
+// CoroDescriptorParkChannelOffset identifies a standard-library constant.
+const CoroDescriptorParkChannelOffset:int64 = 24
+// CoroDescriptorParkObjectOffset identifies a standard-library constant.
+const CoroDescriptorParkObjectOffset:int64 = 112
+// CoroDescriptorParkCasesOffset identifies a standard-library constant.
+const CoroDescriptorParkCasesOffset:int64 = 120
+// CoroDescriptorParkCountOffset identifies a standard-library constant.
+const CoroDescriptorParkCountOffset:int64 = 128
+// CoroDescriptorParkWaiterOffset identifies a standard-library constant.
+const CoroDescriptorParkWaiterOffset:int64 = 136
+// CoroStateRunnable identifies a standard-library constant.
+const CoroStateRunnable:int64 = 0
+// CoroStateParking identifies a standard-library constant.
+const CoroStateParking:int64 = 1
+// CoroStateParked identifies a standard-library constant.
+const CoroStateParked:int64 = 2
+// CoroStateDone identifies a standard-library constant.
+const CoroStateDone:int64 = 3
+
+fn coroDescriptorPrepare(coro:uint64, function:uint64, argument:uint64,
+	count:int64, id:int64, metaID:int64, useArena:bool)
+{
+	exec = rawLoadPtr(coro, 0)
+	if exec != uint(0) { rawStore32(exec, CoroExecStartedOffset, 0) }
+	rawStorePtr(coro, CoroDescriptorReturnContextOffset, 0)
+	rawStorePtr(coro, CoroDescriptorFunctionOffset, function)
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, 0)
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	rawStore64(coro, CoroDescriptorMetaIDOffset, uint(metaID))
+	rawStore32(coro, CoroDescriptorStateOffset, 0)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 0)
+	if useArena { rawStore32(coro, CoroDescriptorUseArenaOffset, 1) }
+	else { rawStore32(coro, CoroDescriptorUseArenaOffset, 0) }
+	rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
+	rawStorePtr(coro, CoroDescriptorScopeGroupOffset, 0)
+	flags = rawLoad32(coro, CoroDescriptorFromSlabOffset) & 1
+	rawStore32(coro, CoroDescriptorFromSlabOffset, flags)
+	rawStorePtr(coro, CoroDescriptorScopeRootOffset, 0)
+	// Recycled descriptors have already destroyed their previous fibre. Keep
+	// the reserved word initialised when raceFiberCreate is compiled away.
+	rawStorePtr(coro, CoroDescriptorRaceFiberOffset, 0)
+	rawStore64(coro, CoroDescriptorChannelTransferOffset, 0)
+	rawStore64(coro, CoroDescriptorChannelTransferOffset + 8, 0)
+	rawStorePtr(coro, CoroDescriptorChannelCleanupOffset, 0)
+	raceFiberCreate(coro)
+	if count == -1
+	{
+		rawStorePtr(coro, CoroDescriptorArgumentOffset, argument)
+	}
+	else if count == -2
+	{
+		// Internal direct-spawn callers fill the four inline words after the
+		// descriptor has been acquired. No caller-owned argument block exists.
+		rawStorePtr(coro, CoroDescriptorArgumentOffset,
+			coro + uint(CoroDescriptorInlineArgsOffset))
+	}
+	else if count <= 4
+	{
+		if count < 0 { count = 0 }
+		for i = 0; i < count; i += 1
+		{
+			rawStore64(coro, CoroDescriptorInlineArgsOffset + i * 8,
+				rawLoad64(argument, i * 8))
+		}
+		rawStorePtr(coro, CoroDescriptorArgumentOffset,
+			coro + uint(CoroDescriptorInlineArgsOffset))
+	}
+	else
+	{
+		rawStorePtr(coro, CoroDescriptorArgumentOffset, argument)
+		rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, argument)
+	}
+}
+
+fn coroTryWakeState(coro:uint64) int64
+{
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	stateAddress = coro + uint(CoroDescriptorStateOffset)
+	pendingAddress = coro + uint(CoroDescriptorWakePendingOffset)
+	state = rawAtomicCAS32(stateAddress, 0, 0)
+	if state == CoroStateRunnable or state == CoroStateDone
+	{
+		ret 0
+	}
+	if state != CoroStateParking and state != CoroStateParked
+	{
+		ret 0
+	}
+	if rawAtomicCAS32(pendingAddress, 0, 1) != 0
+	{
+		ret 0
+	}
+	if state == CoroStateParked
+	{
+		if rawAtomicCAS32(stateAddress, CoroStateParked,
+			CoroStateRunnable) != CoroStateParked
+		{
+			// The worker is completing the parking transition. Its pending-bit
+			// check will enqueue the coroutine after it observes this wake.
+			ret 1
+		}
+		ret 2
+	}
+	ret 1
+}
+
+fn coroExecWorkerNew() uint64
+{
+	state = rawAlloc(8 + coroExecWorkerCacheMax * 8)
+	rawStore64(state, 0, 0)
+	ret state
+}
+
+fn coroExecWorkerCount(state:uint64) int64
+{
+	ret rawLoad64(state, 0)
+}
+
+fn coroExecWorkerPush(state:uint64, exec:uint64) bool
+{
+	count = rawLoad64(state, 0)
+	if count >= coroExecWorkerCacheMax
+	{
+		ret false
+	}
+	rawStorePtr(state, 8 + count * 8, exec)
+	rawStore64(state, 0, count + 1)
+	ret true
+}
+
+fn coroExecWorkerPop(state:uint64) uint64
+{
+	count = rawLoad64(state, 0)
+	if count == 0
+	{
+		ret 0
+	}
+	count -= 1
+	exec = rawLoadPtr(state, 8 + count * 8)
+	rawStorePtr(state, 8 + count * 8, 0)
+	rawStore64(state, 0, count)
+	ret exec
+}

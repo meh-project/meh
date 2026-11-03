@@ -1,0 +1,113 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+// Reuse the local CFG and liveness solver with physical GPR bits. Only normal
+// ABI caller registers x0..x17 may lose a dead copy/constant. Unknown calls
+// observe every register; stack/memory/flag operations remain.
+fn arm64CopyLivenessOperation(op:Arm64VirtualOperation, calls:map[string]bool)
+{
+	all = uint64(2147483647)
+	effect = op.instruction; item = effect.item
+	if item == nil { op.uses = all; ret }
+	if item.kind == arm64obj.ItemLabel { ret }
+	i = item.instruction
+	if i == nil { op.uses = all; ret }
+	if i.opcode == arm64.BL and item.expression != nil
+	{
+		e = item.expression
+		if e.flavour == arm64obj.Direct and e.addend == 0 and e.subtract == "" and calls[e.symbol]
+		{
+			// A call need not read scratch registers, but it need not overwrite
+			// them either. Explicit uses after it must still propagate backwards.
+			op.uses = all & ~(uint64(511) << 9); ret
+		}
+	}
+	if op.control == 1 or op.control == 2
+	{
+		if op.control == 2 and i.opcode != arm64.BCond { op.uses = arm64RegisterCopyBit(i.rd) }
+		ret
+	}
+	if op.control == 3 and item.expression == nil and i.rn != nil and
+		i.rn.kind == arm64.RegisterGPR and i.rn.number == 30 and i.rn.width == 64
+	{
+		// Keep all result/hidden-result and preserved registers observable.
+		op.uses = all & ~(uint64(511) << 9); ret
+	}
+	if item.expression != nil { op.uses = all; ret }
+	flagsOnly = i.rd != nil and i.rd.kind == arm64.RegisterZero and
+		(i.opcode == arm64.SUBSImm or i.opcode == arm64.SUBSReg or
+		 i.opcode == arm64.ADDSImm or i.opcode == arm64.ADDSReg or
+		 i.opcode == arm64.ANDSImm or i.opcode == arm64.ANDSReg)
+	if effect.kind == Arm64MachineKind.Boundary and !flagsOnly { op.uses = all; ret }
+	op.definitions = arm64RegisterCopyBit(effect.destination)
+	for source = [i.rn, i.rm, i.ra, i.rs] { op.uses |= arm64RegisterCopyBit(source) }
+	if effect.kind == Arm64MachineKind.Store or i.opcode == arm64.MOVK { op.uses |= arm64RegisterCopyBit(i.rd) }
+	if i.memory != nil { op.uses |= arm64RegisterCopyBit(i.memory.base) | arm64RegisterCopyBit(i.memory.index) }
+}
+
+fn arm64DeadRegisterCopiesCFG(code:Arm64Code, frameSize:int64) Arm64Code, error
+{
+	ret arm64DeadRegisterCopiesCFGCalls(code, frameSize, new(map[string]bool))
+}
+
+fn arm64DeadRegisterCopiesCFGCalls(code:Arm64Code, frameSize:int64, calls:map[string]bool) Arm64Code, error
+{
+	decoded, err = arm64DecodeLocalCode(code, frameSize); if err != nil { ret code, nil }
+	labels = new(map[string]bool)
+	for effect = decoded
+	{
+		if effect.frameExit != nil { ret code, nil }
+		if effect.label != ""
+		{
+			if labels[effect.label] { ret code, nil }; labels[effect.label] = true
+		}
+	}
+	f = arm64BuildDecodedLocalCFG(decoded, frameSize, new([]int64), new([]int64))
+	if f.error != "" { ret code, nil }
+	for op = f.operations
+	{
+		item = op.instruction.item
+		if item != nil
+		{
+			effect = arm64RegisterCopyEffect(item, frameSize)
+			effect.label = op.instruction.label; effect.control = op.control; effect.target = op.target
+			op.instruction = effect
+		}
+		arm64CopyLivenessOperation(op, calls)
+	}
+	for block = f.blocks
+	{
+		block.uses = 0; block.definitions = 0
+		for index = block.first; index < block.end; index += 1
+		{
+			op = f.operations[index]
+			block.uses |= op.uses & ~block.definitions; block.definitions |= op.definitions
+		}
+	}
+	if !arm64LocalLiveness(f) { ret code, nil }
+	keep = new([]bool); for op = f.operations { append(keep, true) }
+	for block = f.blocks
+	{
+		live = block.liveOut
+		for index = block.end - 1; index >= block.first; index -= 1
+		{
+			op = f.operations[index]; effect = op.instruction; item = effect.item
+			if item != nil and item.instruction != nil
+			{
+				i = item.instruction; destination = i.rd
+				removable = (effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg) or
+					i.opcode == arm64.MOVZ or i.opcode == arm64.MOVN or i.opcode == arm64.MOVK
+				if removable and destination != nil and destination.kind == arm64.RegisterGPR and
+					destination.number >= 0 and destination.number <= 17 and op.definitions != 0 and (live & op.definitions) == 0
+				{
+					keep[index] = false; continue
+				}
+			}
+			live = op.uses | (live & ~op.definitions)
+		}
+	}
+	output = new([]arm64obj.Item)
+	for index, op = f.operations { if keep[index] and op.instruction.item != nil { append(output, op.instruction.item) } }
+	ret arm64CodeItems(output), nil
+}

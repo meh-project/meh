@@ -1,0 +1,725 @@
+@dot strings
+@mod compiler
+
+extend class IrGen
+{
+	// collectConcatOperands flattens a plus chain without changing its
+	// left-to-right evaluation order. The caller first proves the chain is a
+	// string expression before using the append lowering.
+	fn collectConcatOperands(n:Node, operands:[]Node)
+	{
+		if n.kind == N.Binary and n.text == "+"
+		{
+			self.collectConcatOperands(n.parts[0], operands)
+			self.collectConcatOperands(n.parts[1], operands)
+			ret
+		}
+		if n.kind == N.Group
+		{
+			self.collectConcatOperands(n.parts[0], operands)
+			ret
+		}
+		append(operands, n)
+	}
+
+	fn isStringConcatExpr(n:Node) bool
+	{
+		if n.boundGlobal != ""
+		{
+			t = self.varTypes[n.boundGlobal]
+			ret t != nil and t.kind == TK.Str
+		}
+		if n.kind == N.StringLit
+		{
+			ret true
+		}
+		if n.kind == N.Name
+		{
+			t = self.slotTypes[n.text]
+			if t != nil and t.kind == TK.Str
+			{
+				ret true
+			}
+			t = self.constTypes[n.text]
+			ret t != nil and t.kind == TK.Str
+		}
+		if n.kind == N.Group
+		{
+			ret self.isStringConcatExpr(n.parts[0])
+		}
+		if n.kind == N.Binary and n.text == "+"
+		{
+			ret self.isStringConcatExpr(n.parts[0]) and self.isStringConcatExpr(n.parts[1])
+		}
+		if n.kind == N.Call
+		{
+			if n.text == "str" or n.text == "format"
+			{
+				ret true
+			}
+			sig = self.functions[n.text]
+			ret sig != nil and len(sig.results) == 1 and sig.results[0].kind == TK.Str
+		}
+		ret false
+	}
+
+	fn emitStringConcatChain(operands:[]Node) ExprValue
+	{
+		left = self.genExpr(operands[0])
+		right = self.genExpr(operands[1])
+		la = self.temp()
+		self.emit("  " + la + " = ptrtoint " + self.llvmType(left.typ) + " " + left.value + " to i64")
+		lb = self.temp()
+		self.emit("  " + lb + " = ptrtoint " + self.llvmType(right.typ) + " " + right.value + " to i64")
+		owner = self.temp()
+		self.emit("  " + owner + " = call ptr @mehfn.strConcat(i64 " + la + ", i64 " + lb + ")")
+		if left.owned
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + left.value + " to i64")
+			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+		}
+		if right.owned
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + right.value + " to i64")
+			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+		}
+		for i = 2; i < len(operands); i += 1
+		{
+			right = self.genExpr(operands[i])
+			next = self.temp()
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + owner + " to i64")
+			rb = self.temp()
+			self.emit("  " + rb + " = ptrtoint ptr " + right.value + " to i64")
+			self.emit("  " + next + " = call ptr @mehfn.strAppend(i64 " + ra + ", i64 " + rb + ")")
+			owner = next
+			if right.owned
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + right.value + " to i64")
+				self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			}
+		}
+		v = new ExprValue(owner, makeType(TK.Str))
+		v.owned = true
+		ret v
+	}
+
+	// constLoad produces a value from a module const's immutable global:
+	// freestanding scalar consts use their folded value when available; other
+	// scalars are loaded. Pointer-like consts use the global's address.
+	fn constLoad(name:string, global:string, t:SType) ExprValue
+	{
+		if t.kind == TK.Str or t.kind == TK.List or t.kind == TK.Struct
+		{
+			ret new ExprValue(global, t)
+		}
+		if self.freestanding and (t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool)
+		{
+			value, found = self.constValues[name]
+			if found { ret new ExprValue(value, t) }
+		}
+		reg = self.temp()
+		self.emit("  " + reg + " = load " + self.llvmType(t) + ", ptr " + global + ", align 8")
+		ret new ExprValue(reg, t)
+	}
+
+	fn genExpr(n:Node) ExprValue
+	{
+		if n.boundGlobal != "" { ret self.loadBoundGlobal(n.boundGlobal) }
+		enumValue, boundEnum = self.enumMemberValue(n)
+		if boundEnum { ret new ExprValue(enumValue.str(), new SType(TK.Int, 64, "")) }
+		if n.kind == N.IntLit
+		{
+			ret new ExprValue(n.value.str(), new SType(TK.Int, 64, ""))
+		}
+		if n.kind == N.FloatLit
+		{
+			ret new ExprValue(llvmFloat(n.text), new SType(TK.Float, 64, ""))
+		}
+		if n.kind == N.RuneLit
+		{
+			ret new ExprValue(DecodeRuneLiteral(n.text).str(), new SType(TK.Int, 32, ""))
+		}
+		if n.kind == N.BoolLit
+		{
+			if n.value != 0
+			{
+				ret new ExprValue("true", makeType(TK.Bool))
+			}
+			ret new ExprValue("false", makeType(TK.Bool))
+		}
+		if n.kind == N.StringLit
+		{
+			v = new ExprValue(self.stringLiteral(DecodeString(n.text)), makeType(TK.Str))
+			v.owned = true
+			ret v
+		}
+		if n.kind == N.NilLit
+		{
+			ret new ExprValue("null", makeType(TK.Nil))
+		}
+		if n.kind == N.Group
+		{
+			ret self.genExpr(n.parts[0])
+		}
+		if n.kind == N.Tuple
+		{
+			values = new([]ExprValue)
+			key = "tuple:"
+			managedTuple = self.isManagedTuple(self.inferExprType(n))
+			for i = 0; i < len(n.parts); i += 1
+			{
+				v = self.genExpr(n.parts[i])
+				if managedTuple and !v.owned and self.isManagedTuple(v.typ)
+				{
+					v.value = self.secureManagedTuple(v.value, v.typ)
+					v.owned = true
+				}
+				else if managedTuple and !v.owned and self.isValueStruct(v.typ)
+				{
+					v.value = self.copyStructValue(v.value, v.typ.name)
+					v.owned = true
+				}
+				else if managedTuple and !v.owned and self.isRetainedTupleLane(v.typ) { self.emitManagedRetain(v.value, v.typ) }
+				append(values, v)
+				if i > 0 { key = key + "," }
+				key = key + self.tupleTypeKey(v.typ)
+			}
+			resultType = new SType(TK.Tuple, 0, key)
+			value = "undef"
+			for i = 0; i < len(values); i += 1
+			{
+				inserted = self.temp()
+				self.emit("  " + inserted + " = insertvalue " + self.llvmType(resultType) + " " + value + ", " + self.llvmType(values[i].typ) + " " + values[i].value + ", " + i.str())
+				value = inserted
+			}
+			result = new ExprValue(value, resultType)
+			result.owned = managedTuple
+			ret result
+		}
+		if n.kind == N.Lambda
+		{
+			ret self.genLambda(n)
+		}
+		if n.kind == N.Recv
+		{
+			ret self.genRecv(n)
+		}
+		if n.kind == N.Co
+		{
+			ret self.genCo(n, false, false)
+		}
+		if n.kind == N.CallIndirect
+		{
+			ret self.genCallIndirect(n)
+		}
+		if n.kind == N.Binary and n.text == "+" and self.isStringConcatExpr(n)
+		{
+			operands = new([]Node)
+			self.collectConcatOperands(n, operands)
+			if len(operands) > 2
+			{
+				ret self.emitStringConcatChain(operands)
+			}
+		}
+		if n.kind == N.Name
+		{
+			_, slotExists = self.slots[n.text]
+			if !slotExists and n.text != "_"
+			{
+				// A bare module const reference: load the immutable global (or
+				// take its address for the pointer-like string/list types).
+				gt, isConst = self.constGlobals[n.text]
+				if isConst
+				{
+					ct = self.constTypes[n.text]
+					ret self.constLoad(n.text, gt, ct)
+				}
+				// A module-level mutable `var`: load the global value. The
+				// pointer-like string/list types hold a struct in the global,
+				// whose address is the value itself (like constLoad).
+				vg, isGlobal = self.varGlobals[n.text]
+				if isGlobal
+				{
+					vt = self.varTypes[n.text]
+					reg = self.temp()
+					self.emit("  " + reg + " = load " + self.llvmType(vt) + ", ptr " + vg + ", align 8")
+					ret new ExprValue(reg, vt)
+				}
+				// A bare function name used as a value: box the synthesised
+				// adapter before creating a variable slot for it.
+				sig, hasFn = self.functions[n.text]
+				if hasFn and len(sig.typeParams) == 0
+				{
+					pn = new([]string)
+					for i = 0; i < len(sig.paramNames); i += 1
+					{
+						rawParameter = sig.paramNames[i]
+						_, pty = splitNameType(rawParameter)
+						variadicParameter = isVariadicParam(rawParameter) or isVariadicParam(pty)
+						elementName = pty
+						if isVariadicParam(rawParameter) { elementName = rawParameter }
+						if isVariadicParam(rawParameter) { pty = variadicListType(rawParameter) }
+						else if isVariadicParam(pty) { pty = variadicListType(pty) }
+						parameterType = self.typeFromTypeName(pty)
+						parameterKey = self.listLiteralTypeKey(parameterType)
+						if variadicParameter
+						{
+							elementType = self.typeFromTypeName(variadicElement(elementName))
+							parameterKey = "..." + self.listLiteralTypeKey(elementType)
+						}
+						if parameterType.kind == TK.Interface and !StrHasPrefix(parameterType.name, "fn:") { parameterKey = parameterType.name }
+						if parameterType.ownership == "take:" or parameterType.ownership == "borrow:"
+						{
+							parameterKey = parameterType.ownership + parameterKey
+						}
+						append(pn, parameterKey)
+					}
+					rn = new([]string)
+					for i = 0; i < len(sig.resultNames); i += 1
+					{
+						resultKey = self.listLiteralTypeKey(self.typeFromTypeName(sig.resultNames[i]))
+						borrowParameter = int64(-1)
+						if i < len(sig.borrowResultParameters) and sig.borrowResultParameters[i] >= 0
+						{
+							borrowParameter = sig.borrowResultParameters[i]
+						}
+						// IR signatures rebuilt from source retain named borrow results
+						// without the analyser's cached parameter indices.
+						if borrowParameter < 0
+						{
+							source = IrBorrowResultSourceAt(sig, i)
+							for index, parameter = sig.paramNames
+							{
+								name, _ = splitNameType(parameter)
+								if source != "" and name == source { borrowParameter = index; break }
+							}
+						}
+						if borrowParameter >= 0 { resultKey = "borrow(@" + borrowParameter.str() + "):" + resultKey }
+						append(rn, resultKey)
+					}
+					fnType = "fn:"
+					for i = 0; i < len(pn); i += 1
+					{
+						if i > 0
+						{
+							fnType = fnType + ";"
+						}
+						fnType = fnType + pn[i]
+					}
+					fnType = fnType + ">"
+					for i = 0; i < len(rn); i += 1
+					{
+						if i > 0
+						{
+							fnType = fnType + ";"
+						}
+						fnType = fnType + rn[i]
+					}
+					ret self.genFnref(n.text, fnType)
+				}
+				// argv: the program's command-line arguments, converted by the
+				// runtime from the startup ABI. User declarations of the same name
+				// shadow it. runtimeStartupArgv returns a fresh list
+				// the caller owns, so mark the value owned.
+				if n.text == "argv"
+				{
+					reg = self.temp()
+					self.emit("  " + reg + " = call ptr @mehfn.runtimeStartupArgv()")
+					ev = new ExprValue(reg, self.typeFromTypeName("list:string"))
+					ev.owned = true
+					ret ev
+				}
+			}
+			slot = self.slot(n.text)
+			t = self.slotTypes[n.text]
+			if t == nil
+			{
+				t = makeType(TK.Int)
+			}
+			reg = self.temp()
+			self.emit("  " + reg + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+			v = new ExprValue(reg, t)
+			v.stack = self.slotStack[n.text]
+			ret v
+		}
+		if n.kind == N.Unary
+		{
+			ret self.genUnary(n)
+		}
+		if n.kind == N.Binary
+		{
+			ret self.genBinary(n)
+		}
+		if n.kind == N.Call
+		{
+			ret self.genCall(n)
+		}
+		if n.kind == N.MatchExpr
+		{
+			ret self.genMatchExpr(n)
+		}
+		if n.kind == N.Index
+		{
+			ret self.genIndex(n)
+		}
+		if n.kind == N.ColonSubscript and n.text2 == "" and len(n.parts) > 2
+		{
+			// Semantic analysis normally rewrites ordinary colon slices to N.Slice.
+			// Keep the lowering safe when an included module reaches code generation
+			// with the parser node still intact.
+			n.kind = N.Slice
+			ret self.genSlice(n)
+		}
+		if n.kind == N.Slice
+		{
+			ret self.genSlice(n)
+		}
+		if n.kind == N.New
+		{
+			ret self.genNew(n)
+		}
+		if n.kind == N.List
+		{
+			listKey = n.text2
+			if listKey == "" and len(n.parts) > 0
+			{
+				listKey = self.listLiteralTypeKey(self.staticMatchExprType(n.parts[0]))
+			}
+			r = self.temp()
+			lt = new SType(TK.List, 0, "list:" + listKey)
+			if self.isByteList(lt)
+			{
+				self.emit("  " + r + " = call ptr @mehfn.bytesNew(i64 0)")
+			}
+			else
+			{
+				self.emit("  " + r + " = call ptr @mehfn.listNew(i64 0, i64 0)")
+			}
+			ev = new ExprValue(r, lt)
+			ev.owned = true
+			self.trackPoolValue(ev, ev.typ)
+			for i = 0; i < len(n.parts); i += 1
+			{
+				el = self.genExpr(n.parts[i])
+				self.genListAppendValues(ev, el)
+			}
+			ret ev
+		}
+		if n.kind == N.MemberCall
+		{
+			ret self.genMemberCall(n)
+		}
+		if n.kind == N.Member and len(n.parts) > 0
+		{
+			// A module-qualified constant pkg.Const.
+			if n.parts[0].kind == N.Name and n.parts[0].text != "build"
+			{
+				pkg = n.parts[0].text
+				shadowed = self.slotTypes[pkg] != nil
+				if (pkg == self.moduleName or self.moduleLoaded(pkg)) and !shadowed
+				{
+					gt, isConst = self.constGlobals[n.text]
+					if isConst
+					{
+						ct = self.constTypes[n.text]
+						ret self.constLoad(n.text, gt, ct)
+					}
+					vg, isGlobal = self.varGlobals[n.text]
+					if isGlobal
+					{
+						vt = self.varTypes[n.text]
+						reg = self.temp()
+						self.emit("  " + reg + " = load " + self.llvmType(vt) + ", ptr " + vg + ", align 8")
+						ret new ExprValue(reg, vt)
+					}
+				}
+			}
+			// Class field read: obj.field
+			ret self.genFieldRead(n)
+		}
+		ret new ExprValue("0", makeType(TK.Int))
+	}
+
+	fn genUnary(n:Node) ExprValue
+	{
+		operand = self.genExpr(n.parts[0])
+		op = n.text
+		magnitude = n.parts[0]
+		for magnitude.kind == N.Group and len(magnitude.parts) == 1 { magnitude = magnitude.parts[0] }
+		if op == "-" and magnitude.kind == N.IntLit and magnitude.value == int64(0x8000000000000000)
+		{
+			// The lexer stores the magnitude of INT64_MIN as its int64 bit
+			// pattern. It is the valid minimum literal, not a dynamic negation
+			// that overflows signed arithmetic.
+			ret operand
+		}
+		r = self.temp()
+		if op == "-"
+		{
+			if operand.typ.kind == TK.Float
+			{
+				self.emit("  " + r + " = fneg double " + operand.value)
+				ret new ExprValue(r, new SType(TK.Float, 64, ""))
+			}
+			self.emit("  " + r + " = sub nsw i64 0, " + operand.value)
+			ret new ExprValue(r, new SType(TK.Int, 64, ""))
+		}
+		if op == "!"
+		{
+			self.emit("  " + r + " = xor i1 " + operand.value + ", true")
+			ret new ExprValue(r, makeType(TK.Bool))
+		}
+		if op == "~"
+		{
+			self.emit("  " + r + " = xor i64 " + operand.value + ", -1")
+			ret new ExprValue(r, operand.typ)
+		}
+		ret new ExprValue(operand.value, operand.typ)
+	}
+
+	fn genBinary(n:Node) ExprValue
+	{
+		op = n.text
+		if op == "has" { ret self.genHas(n) }
+		if op == "and" or op == "or"
+		{
+			// Short-circuit: the right operand runs only when needed.
+			left = self.genExpr(n.parts[0])
+			rightLabel = self.newLabel(op + ".right")
+			doneLabel = self.newLabel(op + ".done")
+			leftBlock = self.currentBlock
+			rightEntry = ""
+			if op == "and"
+			{
+				self.emit("  br i1 " + left.value + ", label %" + rightLabel + ", label %" + doneLabel)
+			}
+			else
+			{
+				self.emit("  br i1 " + left.value + ", label %" + doneLabel + ", label %" + rightLabel)
+			}
+			rightEntry = self.currentBlock
+			self.emitBlock(rightLabel)
+			right = self.genExpr(n.parts[1])
+			rightEndBlock = self.currentBlock
+			self.emit("  br label %" + doneLabel)
+			self.emitBlock(doneLabel)
+			r = self.temp()
+			if op == "and"
+			{
+				self.emit("  " + r + " = phi i1 [ false, %" + leftBlock + " ], [ " + right.value + ", %" + rightEndBlock + " ]")
+			}
+			else
+			{
+				self.emit("  " + r + " = phi i1 [ true, %" + leftBlock + " ], [ " + right.value + ", %" + rightEndBlock + " ]")
+			}
+			ret new ExprValue(r, makeType(TK.Bool))
+		}
+		left = self.genExpr(n.parts[0])
+		leftComparisonSnapshot = (op == "==" or op == "!=") and self.isValueStruct(left.typ) and !left.owned
+		if op == "==" or op == "!=" { left = self.ownStructComparisonValue(left) }
+		// Identity comparisons keep a borrowed class alive through the right operand.
+		if (op == "==" or op == "!=") and self.structIsClass(left.typ) and !left.owned and self.currentOwnership != "manual"
+		{
+			self.emitManagedRetain(left.value, left.typ)
+			left.owned = true
+		}
+		// A later operand can replace the source of a borrowed string or error.
+		if (left.typ.kind == TK.Str or left.typ.kind == TK.Err) and !left.owned
+		{
+			self.emitManagedRetain(left.value, left.typ)
+			left.owned = true
+		}
+		right = self.genExpr(n.parts[1])
+		rightComparisonSnapshot = (op == "==" or op == "!=") and self.isValueStruct(right.typ) and !right.owned
+		if op == "==" or op == "!=" { right = self.ownStructComparisonValue(right) }
+		if (op == "==" or op == "!=") and
+			(left.typ.kind == TK.Nil and self.llvmType(right.typ) == "ptr" or
+			right.typ.kind == TK.Nil and self.llvmType(left.typ) == "ptr")
+		{
+			z = self.temp()
+			self.emit("  " + z + " = icmp " + self.cmpPred(op) + " ptr " + left.value + ", " + right.value)
+			self.releaseOwnedTemp(left)
+			self.releaseOwnedTemp(right)
+			ret new ExprValue(z, makeType(TK.Bool))
+		}
+		if (left.typ.kind == TK.Str or right.typ.kind == TK.Str) and (op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=")
+		{
+			// Compare managed strings through the runtime's byte-wise helper.
+			c = self.strCompare(left, right)
+			self.releaseOwnedTemp(left)
+			self.releaseOwnedTemp(right)
+			z = self.temp()
+			self.emit("  " + z + " = icmp " + self.cmpPred(op) + " i32 " + c + ", 0")
+			ret new ExprValue(z, makeType(TK.Bool))
+		}
+		// Interface equality: compare the data pointers (nil compares against
+		// a zero data slot).
+		if (left.typ.kind == TK.Interface or right.typ.kind == TK.Interface) and (op == "==" or op == "!=")
+		{
+			ld = "null"
+			if left.typ.kind == TK.Interface
+			{
+				ld = self.temp()
+				self.emit("  " + ld + " = extractvalue %meh.iface " + left.value + ", 0")
+			}
+			rd = "null"
+			if right.typ.kind == TK.Interface
+			{
+				rd = self.temp()
+				self.emit("  " + rd + " = extractvalue %meh.iface " + right.value + ", 0")
+			}
+			else if right.typ.kind == TK.Nil
+			{
+				rd = "null"
+			}
+			z = self.temp()
+			self.emit("  " + z + " = icmp " + self.cmpPred(op) + " ptr " + ld + ", " + rd)
+			self.releaseOwnedTemp(left)
+			self.releaseOwnedTemp(right)
+			ret new ExprValue(z, makeType(TK.Bool))
+		}
+		if (op == "==" or op == "!=") and
+			((self.structIsClass(left.typ) and (self.structIsClass(right.typ) or right.typ.kind == TK.Nil)) or
+			(left.typ.kind == TK.Nil and self.structIsClass(right.typ)) or
+			(left.typ.kind == TK.Err and (right.typ.kind == TK.Err or right.typ.kind == TK.Nil)) or
+			(left.typ.kind == TK.Nil and right.typ.kind == TK.Err))
+		{
+			z = self.temp()
+			self.emit("  " + z + " = icmp " + self.cmpPred(op) + " ptr " + left.value + ", " + right.value)
+			self.releaseOwnedTemp(left)
+			self.releaseOwnedTemp(right)
+			ret new ExprValue(z, makeType(TK.Bool))
+		}
+		// Plain structs and unions compare field-wise (or bitwise for unions).
+		if left.typ.kind == TK.Struct and right.typ.kind == TK.Struct and (op == "==" or op == "!=")
+		{
+			eq = self.structEquals(left.value, right.value, left.typ.name)
+			if self.isValueStruct(left.typ)
+			{
+				self.releaseStructComparisonValue(left, leftComparisonSnapshot)
+				self.releaseStructComparisonValue(right, rightComparisonSnapshot)
+			}
+			if op == "!="
+			{
+				ne = self.temp()
+				self.emit("  " + ne + " = xor i1 " + eq + ", true")
+				ret new ExprValue(ne, makeType(TK.Bool))
+			}
+			ret new ExprValue(eq, makeType(TK.Bool))
+		}
+		// The analyser permits signed/unsigned mixing only for a nonnegative
+		// literal or enum member that fits the unsigned operand. Keep bitwise
+		// operations' existing left-operand type and signedness.
+		if left.typ.kind == TK.Int and right.typ.kind == TK.UInt and
+			op != "<<" and op != ">>" and op != "&" and op != "|" and op != "^"
+		{
+			left = new ExprValue(left.value, right.typ)
+		}
+		// Numeric promotion: an int operand in a float operation becomes double.
+		if (left.typ.kind == TK.Float or right.typ.kind == TK.Float)
+		{
+			if left.typ.kind == TK.Int or left.typ.kind == TK.UInt
+			{
+				left = self.coerceTo(left, new SType(TK.Float, 64, ""))
+			}
+			if right.typ.kind == TK.Int or right.typ.kind == TK.UInt
+			{
+				right = self.coerceTo(right, new SType(TK.Float, 64, ""))
+			}
+		}
+		if op == "+" and left.typ.kind == TK.Str
+		{
+			la = self.temp()
+			self.emit("  " + la + " = ptrtoint " + self.llvmType(left.typ) + " " + left.value + " to i64")
+			lb = self.temp()
+			self.emit("  " + lb + " = ptrtoint " + self.llvmType(right.typ) + " " + right.value + " to i64")
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.strConcat(i64 " + la + ", i64 " + lb + ")")
+			if left.owned
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + left.value + " to i64")
+				self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			}
+			if right.owned
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + right.value + " to i64")
+				self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			}
+			v = new ExprValue(r, makeType(TK.Str))
+			v.owned = true
+			ret v
+		}
+		isCompare = op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+		r = self.temp()
+		lt = self.llvmType(left.typ)
+		binOp = self.binOp(op)
+		if left.typ.kind == TK.Float
+		{
+			binOp = self.floatBinOp(op)
+		}
+		else if left.typ.kind == TK.UInt
+		{
+			binOp = self.uintBinOp(op)
+		}
+		else if self.ubsan and !isCompare and (op == "+" or op == "-" or op == "*")
+		{
+			// Signed add/sub/mul overflows abort under --ubsan instead of
+			// wrapping, mirroring the C++ driver's emitCheckedBinOp.
+			chk = self.emitCheckedBinOp(self.ubOp(op), lt, left.value, right.value, n.line)
+			ret new ExprValue(chk, left.typ)
+		}
+		if (op == "/" or op == "%") and left.typ.kind != TK.Float and !self.current.unchecked
+		{
+			// Integer division and modulo by zero trap with a labelled
+			// diagnostic instead of SIGFPE.
+			self.emitDivZeroGuard(right.value, n.line)
+		}
+		self.emit("  " + r + " = " + binOp + " " + lt + " " + left.value + ", " + right.value)
+		if isCompare
+		{
+			ret new ExprValue(r, makeType(TK.Bool))
+		}
+		ret new ExprValue(r, left.typ)
+	}
+
+}
+
+// DecodeRuneLiteral decodes a rune literal (e.g. 'é' or '\n') to its code point,
+// mirroring the C++ driver's utf8Decode: strip the quotes via DecodeString
+// and reassemble the UTF-8 sequence.
+fn DecodeRuneLiteral(text:string) int64
+{
+	bs = strbytes(DecodeString(text))
+	if len(bs) == 0
+	{
+		ret 0
+	}
+	first = int(bs[0])
+	if first < 0x80
+	{
+		ret first
+	}
+	if len(bs) == 1
+	{
+		ret first
+	}
+	if first >= 0xF0 and len(bs) >= 4
+	{
+		ret ((first & 0x07) << 18) | ((int(bs[1]) & 0x3F) << 12) | ((int(bs[2]) & 0x3F) << 6) | (int(bs[3]) & 0x3F)
+	}
+	if first >= 0xE0 and len(bs) >= 3
+	{
+		ret ((first & 0x0F) << 12) | ((int(bs[1]) & 0x3F) << 6) | (int(bs[2]) & 0x3F)
+	}
+	if first >= 0xC0 and len(bs) >= 2
+	{
+		ret ((first & 0x1F) << 6) | (int(bs[1]) & 0x3F)
+	}
+	ret first
+}

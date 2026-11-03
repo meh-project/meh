@@ -1,0 +1,245 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn channelPair(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.width == 2 and t.ownership != "managed" }
+fn channelManagedPair(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.width == 2 and t.ownership == "managed" }
+fn channelManagedWide(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.width > 2 and t.ownership == "managed" }
+fn channelWide(t:SType, s:Arm64State) bool { ret t.kind == TK.Tuple and t.width > 2 }
+fn channelElement(t:SType, s:Arm64State) SType { ret t.element }
+fn channelSize(t:SType, s:Arm64State) int64 { ret t.width * 8 }
+fn channelCallback(t:SType, s:Arm64State, slot:bool) string { requireCode(slot, "channel callback uses payload slot"); ret "_channel_drop" }
+fn channelTupleCallback(t:SType, s:Arm64State) string { ret "_channel_tuple_drop" }
+fn channelCallbackText(symbol:string, register:int64) string
+{
+	if len(symbol) == 0 { ret "  mov x" + register.str() + ", #0\n" }
+	ret "  adrp x" + register.str() + ", " + symbol + "@PAGE\n  add x" + register.str() + ", x" + register.str() + ", " + symbol + "@PAGEOFF\n"
+}
+fn channelReleaseText(base:int64) string { ret "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _channel_coroChannelTransferRelease\n" }
+
+fn channelFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""
+	for name = ["drop", "tuple_drop", "interface_drop", "chanFree", "coroChannelTransferAcquire", "coroChannelAlloc", "coroChannelTransferRelease", "chanRecvOwned", "chanSendOwned", "chanSend"] { reference += normaliseFunction(program, items, "_channel_" + name, new Arm64Code, "") }
+	for offset = [int64(-512), int64(0), int64(504)]
+	{
+		for storing = 0; storing < 2; storing += 1
+		{
+			s = literalState(); mnemonic = "ldp"; if storing == 1 { mnemonic = "stp" }
+			code = arm64ChannelPairCode(storing == 1, arm64.GPR(0, 64), arm64.GPR(1, 64), arm64.SP(64), offset, s)
+			requireCode(len(s.error) == 0, "valid channel pair offset")
+			reference += normaliseFunction(program, items, "_channel_pair_" + storing.str() + "_" + uint64(offset).str(), code, "  " + mnemonic + " x0, x1, [sp, #" + offset.str() + "]\n")
+		}
+	}
+	for offset = [int64(-520), int64(-1), int64(1), int64(512)]
+	{
+		s = literalState(); code = arm64ChannelPairCode(true, arm64.GPR(0, 64), arm64.GPR(1, 64), arm64.SP(64), offset, s)
+		requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject channel pair offset before emission")
+	}
+	for bad = [arm64.GPR(-1, 64), arm64.GPR(32, 64), arm64.SP(64), arm64.GPR(0, 32)]
+	{
+		s = literalState(); code = arm64ChannelPairCode(true, bad, arm64.GPR(1, 64), arm64.SP(64), 0, s)
+		requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject invalid channel pair register")
+	}
+	for register = [int64(-1), int64(31), int64(32)]
+	{
+		for kind = [TK.Int, TK.Str]
+		{
+			s = literalState(); element = new SType; element.kind = kind
+			code = arm64ChannelPayloadCallbackCode(element, register, s)
+			requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject invalid callback destination")
+		}
+	}
+	for mode = 0; mode < 13; mode += 1
+	{
+		s = literalState(); element = new SType; element.kind = TK.Int; element.width = 1; callback = ""; words:int64 = 1
+		if mode == 1 or mode == 2 { element.kind = TK.Tuple; element.width = 2; words = 2 }
+		if mode == 2 or mode == 4 { element.ownership = "managed"; callback = "_channel_tuple_drop" }
+		if mode == 3 or mode == 4 { element.kind = TK.Tuple; element.width = 3; words = 3 }
+		if mode == 5 { element.kind = TK.Interface; words = 2; callback = "_channel_interface_drop" }
+		if mode >= 6 { kinds = [TK.Str, TK.List, TK.Buffer, TK.Sync, TK.Class, TK.Struct, TK.Chan]; element.kind = kinds[mode - 6]; callback = "_channel_drop" }
+		for register = 1; register <= 2; register += 1
+		{
+			code = arm64ChannelPayloadCallbackCode(element, register, s)
+			reference += normaliseFunction(program, items, "_channel_callback_" + mode.str() + "_" + register.str(), code, channelCallbackText(callback, register))
+		}
+		requireCode(s.usesInterfaceChannels == (mode == 5), "interface callback records generated helper requirement")
+		t = new SType; t.element = element
+		reference += normaliseFunction(program, items, "_channel_free_" + mode.str(), arm64ReleaseChannelCode(t, s), channelCallbackText(callback, 1) + "  bl _channel_chanFree\n")
+		for base = [int64(0), int64(128)]
+		{
+			area = (base + 8).str(); text = "  bl _channel_coroChannelTransferAcquire\n"
+			if mode == 3 or mode == 4 { text = "  mov x0, #24\n  bl _channel_coroChannelAlloc\n" }
+			reference += normaliseFunction(program, items, "_channel_acquire_" + mode.str() + "_" + base.str(), arm64ChannelTransferAcquireElementCode(base, element, s), text + "  str x0, [sp, #" + area + "]\n")
+			text = "  ldr x9, [sp, #" + area + "]\n"
+			if mode == 1 or mode == 2 { text += "  stp xzr, xzr, [x9]\n" }
+			else { for word = 0; word < words; word += 1 { text += "  str xzr, [x9, #" + (word * 8).str() + "]\n" } }
+			text += channelCallbackText(callback, 2) + "  ldr x0, [sp, #" + base.str() + "]\n  mov x1, x9\n  bl _channel_chanRecvOwned\n  str x0, [sp, #" + (base + 32).str() + "]\n"
+			if mode == 1 or mode == 2 { text += "  ldr x9, [sp, #" + area + "]\n  ldp x10, x11, [x9]\n  stp x10, x11, [sp, #" + (base + 16).str() + "]\n" }
+			else if mode == 3 or mode == 4
+			{
+				for word = 0; word < words; word += 1 { text += "  ldr x9, [sp, #" + area + "]\n  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (base + 40 + word * 8).str() + "]\n" }
+			}
+			else
+			{
+				text += "  ldr x9, [sp, #" + area + "]\n  ldr x0, [x9]\n  str x0, [sp, #" + (base + 16).str() + "]\n"
+				if mode == 5 { text += "  ldr x1, [x9, #8]\n  str x1, [sp, #" + (base + 24).str() + "]\n" }
+			}
+			reference += normaliseFunction(program, items, "_channel_receive_" + mode.str() + "_" + base.str(), arm64ChannelTransferReceiveCode(base, element, s), text + channelReleaseText(base))
+			loads = "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + area + "]\n"
+			call = "  bl _channel_chanSendOwned\n" + channelReleaseText(base)
+			reference += normaliseFunction(program, items, "_channel_send_" + mode.str() + "_" + base.str(), arm64ChannelOwnedSendCode(base, element, s), channelCallbackText(callback, 2) + loads + call)
+			reference += normaliseFunction(program, items, "_channel_staged_send_" + mode.str() + "_" + base.str(), arm64ChannelStagedOwnedSendCode(base, element, s), loads + channelCallbackText(callback, 2) + call)
+		}
+		requireCode(len(s.error) == 0, "channel fragments preserve valid state")
+	}
+	ret reference
+}
+
+fn channelOperand(n:Node, s:Arm64State, depth:int64) Arm64Code { requireCode(depth == 3, "channel operand depth"); ret arm64CodeJoin([n.code]) }
+fn channelCanPass(t:SType, n:Node, s:Arm64State) bool { ret !n.reject }
+fn channelWideStore(t:SType, slot:int64, s:Arm64State) Arm64Code { requireCode(slot == 16 or slot == 144, "wide send staging slot"); ret arm64CallCode("_channel_stage_wide") }
+fn channelWideOwn(n:Node, t:SType, slot:int64, depth:int64, s:Arm64State) Arm64Code { requireCode((slot == 16 or slot == 144) and depth == 3, "wide send retain staging and depth"); ret arm64CallCode("_channel_own_wide") }
+fn channelWideFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = normaliseFunction(program, items, "_channel_stage_wide", new Arm64Code, "") + normaliseFunction(program, items, "_channel_own_wide", new Arm64Code, "")
+	for managed = 0; managed < 2; managed += 1
+	{
+		for sending = 0; sending < 2; sending += 1
+		{
+			for base = [int64(0), int64(128)]
+			{
+				s = literalState(); element = new SType; element.kind = TK.Tuple; element.width = 3; callback = ""
+				if managed == 1 { element.ownership = "managed"; callback = "_channel_tuple_drop" }
+				value = new Node; value.code = arm64IntegerCode(7, s); operation = "recv"; text = ""; area = (base + 8).str()
+				if sending == 1
+				{
+					operation = "send"; text = "  mov x0, #7\n  bl _channel_stage_wide\n"
+					if managed == 1 { text += "  bl _channel_own_wide\n" }
+				}
+				text += "  mov x0, #24\n  bl _channel_coroChannelAlloc\n  str x0, [sp, #" + area + "]\n"
+				if sending == 1
+				{
+					for word = 0; word < 3; word += 1 { text += "  ldr x9, [sp, #" + area + "]\n  ldr x10, [sp, #" + (base + 16 + word * 8).str() + "]\n  str x10, [x9, #" + (word * 8).str() + "]\n" }
+					text += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + area + "]\n"
+					if managed == 1 { text += channelCallbackText(callback, 2) + "  bl _channel_chanSendOwned\n" }
+					else { text += "  bl _channel_chanSend\n" }
+					text += channelReleaseText(base)
+				}
+				else
+				{
+					text += "  ldr x9, [sp, #" + area + "]\n  mov x10, #0\n  str x10, [x9, #0]\n  str x10, [x9, #8]\n  str x10, [x9, #16]\n"
+					text += channelCallbackText(callback, 2) + "  ldr x0, [sp, #" + base.str() + "]\n  mov x1, x9\n  bl _channel_chanRecvOwned\n  str x0, [sp, #" + (base + 32).str() + "]\n"
+					for word = 0; word < 3; word += 1 { text += "  ldr x9, [sp, #" + area + "]\n  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (base + 40 + word * 8).str() + "]\n" }
+					text += channelReleaseText(base) + "  mov x0, sp\n  add x0, x0, #" + (base + 40).str() + "\n"
+				}
+				code = arm64WideChannelOperationCode(value, operation, element, base, s, 2)
+				requireCode(len(s.error) == 0, "wide channel operation valid")
+				reference += normaliseFunction(program, items, "_channel_wide_" + managed.str() + "_" + sending.str() + "_" + base.str(), code, text)
+				if sending == 1 { value.code = arm64CodeRaw("  nop\n"); requireCode(!arm64WideChannelOperationCode(value, operation, element, base, s, 2).complete, "wide send preserves incomplete operand") }
+			}
+		}
+	}
+	s = literalState(); element = new SType; element.kind = TK.Tuple; element.width = 3
+	value = new Node; value.reject = true
+	code = arm64WideChannelOperationCode(value, "send", element, 0, s, 2)
+	requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject incompatible wide send before evaluating operand")
+	ret reference
+}
+
+fn channelSupported(t:SType, s:Arm64State) bool { ret t != nil and t.width > 0 }
+fn channelDiagnostic(s:Arm64State) string { ret "unsupported channel element" }
+fn channelSlot(s:Arm64State, name:string) int64 { ret s.locals[name] }
+fn channelGlobalKey(n:Node, s:Arm64State) string { ret n.boundGlobal }
+fn channelTakeGlobal(code:Arm64Code, key:string, t:SType, s:Arm64State) Arm64Code
+{
+	requireCode(key == "global-channel" and t.kind == TK.Chan, "channel free clears resolved global")
+	s.usedGlobals[key] = true
+	ret arm64CodeJoin([code, arm64CallCode("_channel_take_global")])
+}
+fn channelOwn(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code { requireCode(depth == 3, "send ownership depth"); ret arm64CallCode("_channel_own") }
+fn channelPairOwn(n:Node, t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_channel_pair_own") }
+fn channelNormalise(t:SType) Arm64Code { ret arm64CallCode("_channel_normalise") }
+fn channelInterface(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code { requireCode(depth == 3, "interface channel operand depth"); ret arm64CodeJoin([n.code]) }
+fn channelOperationFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""
+	for name = ["chanNew", "chanClose", "own", "pair_own", "normalise", "take_global"] { reference += normaliseFunction(program, items, "_channel_" + name, new Arm64Code, "") }
+	s = literalState(); t = new SType; t.kind = TK.Chan; element = new SType; element.kind = TK.Int; element.width = 1; t.element = element
+	channel = new Node; channel.typ = t; channel.kind = N.Name; channel.text = "local"; channel.code = arm64IntegerCode(7, s)
+	s.locals["local"] = 2; s.localTypes["local"] = t
+	reference += normaliseFunction(program, items, "_channel_close", arm64ChannelOperationCode(channel, nil, "close", s, 2), "  mov x0, #7\n  bl _channel_chanClose\n")
+	reference += normaliseFunction(program, items, "_channel_free_local", arm64ChannelOperationCode(channel, nil, "free", s, 2), "  mov x0, #7\n  mov x1, #0\n  bl _channel_chanFree\n  str xzr, [sp, #16]\n")
+	channel.boundGlobal = "global-channel"
+	reference += normaliseFunction(program, items, "_channel_free_global", arm64ChannelOperationCode(channel, nil, "free", s, 2), "  mov x0, #7\n  bl _channel_take_global\n  mov x1, #0\n  bl _channel_chanFree\n")
+	requireCode(s.usedGlobals["global-channel"], "channel free marks its canonical global used")
+	channel.boundGlobal = ""
+	channel.kind = N.Group
+	reference += normaliseFunction(program, items, "_channel_free_group", arm64ChannelOperationCode(channel, nil, "free", s, 2), "  mov x0, #7\n  mov x1, #0\n  bl _channel_chanFree\n")
+	creation = new Node; creation.parts = new([]Node)
+	reference += normaliseFunction(program, items, "_channel_new_default", arm64ChannelNewCode(creation, t, s, 2), "  mov x1, #0\n  mov x0, #8\n  bl _channel_chanNew\n")
+	capacity = new Node; capacity.code = arm64IntegerCode(13, s); capacity.typ = new SType; capacity.typ.kind = TK.Int; capacity.typ.width = 64; creation.parts = [capacity]
+	reference += normaliseFunction(program, items, "_channel_new_capacity", arm64ChannelNewCode(creation, t, s, 2), "  mov x0, #13\n  mov x1, x0\n  mov x0, #8\n  bl _channel_chanNew\n")
+	// The expression scratch home is 200: (9 + 2 * 8) * 8.
+	for mode = 0; mode < 6; mode += 1
+	{
+		element = new SType; element.kind = TK.Int; element.width = 64; callback = ""
+		if mode == 1 { element.kind = TK.Float }
+		if mode == 2 or mode == 3 { element.kind = TK.Tuple; element.width = 2 }
+		if mode == 3 { element.ownership = "managed"; callback = "_channel_tuple_drop" }
+		if mode == 4 { element.kind = TK.Buffer; callback = "_channel_drop" }
+		if mode == 5 { element.kind = TK.Interface; callback = "_channel_interface_drop" }
+		t.element = element; value = new Node; value.typ = element; value.code = arm64IntegerCode(11, s)
+		text = "  mov x0, #7\n  str x0, [sp, #200]\n  mov x0, #11\n"
+		if mode == 5
+		{
+			text += "  bl _channel_own\n  str x0, [sp, #216]\n  str x1, [sp, #224]\n  bl _channel_coroChannelTransferAcquire\n  str x0, [sp, #208]\n  ldr x9, [sp, #208]\n  ldr x0, [sp, #216]\n  ldr x1, [sp, #224]\n  stp x0, x1, [x9]\n"
+		}
+		else if mode == 2 or mode == 3
+		{
+			text += "  bl _channel_normalise\n"; if mode == 3 { text += "  bl _channel_pair_own\n" }
+			text += "  stp x0, x1, [sp, #216]\n  bl _channel_coroChannelTransferAcquire\n  str x0, [sp, #208]\n  ldr x9, [sp, #208]\n  ldp x10, x11, [sp, #216]\n  stp x10, x11, [x9]\n"
+		}
+		else
+		{
+			text += "  bl _channel_normalise\n  bl _channel_own\n  bl _channel_own\n  bl _channel_own\n  bl _channel_own\n"
+			register = "x0"; if mode == 1 { register = "d0" }
+			text += "  str " + register + ", [sp, #216]\n  bl _channel_coroChannelTransferAcquire\n  str x0, [sp, #208]\n  ldr x9, [sp, #208]\n  ldr x10, [sp, #216]\n  str x10, [x9]\n"
+		}
+		loads = "  ldr x0, [sp, #200]\n  ldr x1, [sp, #208]\n"
+		if mode == 2 { text += loads + "  bl _channel_chanSend\n" }
+		else
+		{
+			if mode == 3 or mode == 4 { text += loads + channelCallbackText(callback, 2) }
+			else { text += channelCallbackText(callback, 2) + loads }
+			text += "  bl _channel_chanSendOwned\n"
+		}
+		text += channelReleaseText(200)
+		reference += normaliseFunction(program, items, "_channel_operation_send_" + mode.str(), arm64ChannelOperationCode(channel, value, "send", s, 2), text)
+		requireCode(len(s.error) == 0, "channel send operation valid")
+		value.code = arm64CodeRaw("  nop\n"); requireCode(!arm64ChannelOperationCode(channel, value, "send", s, 2).complete, "channel send preserves incomplete operand")
+		text = "  mov x0, #7\n  str x0, [sp, #200]\n  bl _channel_coroChannelTransferAcquire\n  str x0, [sp, #208]\n  ldr x9, [sp, #208]\n"
+		if mode == 2 or mode == 3 { text += "  stp xzr, xzr, [x9]\n" }
+		else { text += "  str xzr, [x9]\n"; if mode == 5 { text += "  str xzr, [x9, #8]\n" } }
+		text += channelCallbackText(callback, 2) + "  ldr x0, [sp, #200]\n  mov x1, x9\n  bl _channel_chanRecvOwned\n  str x0, [sp, #232]\n  ldr x9, [sp, #208]\n"
+		if mode == 2 or mode == 3 { text += "  ldp x10, x11, [x9]\n  stp x10, x11, [sp, #216]\n" }
+		else
+		{
+			text += "  ldr x0, [x9]\n  str x0, [sp, #216]\n"
+			if mode == 5 { text += "  ldr x1, [x9, #8]\n  str x1, [sp, #224]\n" }
+		}
+		text += channelReleaseText(200)
+		if mode == 2 or mode == 3 { text += "  ldp x0, x1, [sp, #216]\n  bl _channel_normalise\n" }
+		else if mode == 5 { text += "  ldr x0, [sp, #216]\n  ldr x1, [sp, #224]\n" }
+		else if mode == 1 { text += "  ldr d0, [sp, #216]\n" }
+		else { text += "  ldr x0, [sp, #216]\n  bl _channel_normalise\n" }
+		reference += normaliseFunction(program, items, "_channel_operation_receive_" + mode.str(), arm64ChannelOperationCode(channel, nil, "recv", s, 2), text)
+	}
+	creation.parts = [capacity, capacity]; s.error = ""
+	code = arm64ChannelNewCode(creation, t, s, 2); requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject excessive channel capacities")
+	creation.parts = [capacity]; capacity.typ.kind = TK.Str; s.error = ""
+	code = arm64ChannelNewCode(creation, t, s, 2); requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject non-integer channel capacity")
+	element = new SType; t.element = element; s.error = ""
+	code = arm64ChannelOperationCode(channel, nil, "close", s, 2); requireCode(len(s.error) > 0 and len(codeText(code)) == 0, "reject unsupported channel before operand evaluation")
+	ret reference
+}

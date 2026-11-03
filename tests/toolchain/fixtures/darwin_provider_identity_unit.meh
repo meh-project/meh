@@ -1,0 +1,324 @@
+@mod mehc
+@inc os
+@inc macholink
+@inc binary
+
+// Substitute only build configuration and argument production. Identity and
+// traversal run from the complete production source copied by the harness.
+class BuildOptions
+{
+	sysroot:string
+	externalRuntimePath:string
+	externalStdlibPath:string
+	sanitizers:[]string
+	nativeC:bool
+	nativeCpp:bool
+	nativeObjectiveC:bool
+	nativeAsm:bool
+	macosVersion:string
+	sharedLibrary:bool
+	arguments:[]string
+	staticRuntime:bool
+	staticStdlib:bool
+	linkInputs:macholink.DarwinInputFiles
+	darwinObjectSigner:string
+	darwinSearchInputs:DarwinSearchInputs
+	external:bool
+}
+class LinkDirective { }
+class DarwinLinkConfig { sysroot:string; builtins:string }
+mut RequestedCpp:bool
+fn darwinLinkConfig(o:BuildOptions) DarwinLinkConfig, error
+{
+	config = new DarwinLinkConfig; config.sysroot = o.sysroot
+	ret config, nil
+}
+fn darwinLinkArguments(o:BuildOptions, triple:string, object:string, nativeObjects:[]string, links:[]LinkDirective, dynlibs:[]string, output:string, installName:string, shared:bool, needsRuntime:bool, needsCpp:bool, tsan:bool) []string, error { RequestedCpp = needsCpp; ret o.arguments, nil }
+fn darwinSanitizerPath(config:DarwinLinkConfig, sanitizer:string) string { ret "" }
+fn defaultMacosVersion(triple:string) string { ret "15.0" }
+fn isAppleHost() bool { ret true }
+fn isAppleTarget(triple:string) bool { ret triple == "aarch64-apple-macos15.0" }
+fn selectedTarget(o:BuildOptions) string { ret "aarch64-apple-macos15.0" }
+fn isDarwinArm64Target(triple:string) bool { ret triple == "aarch64-apple-macos15.0" }
+fn canonicalPath(path:string) string { value, e = os.Realpath(path); if e != nil { ret path }; ret value }
+fn usesInternalDarwinLink(o:BuildOptions) bool { ret !o.external }
+fn darwinObjectSignTool(o:BuildOptions) string { ret "/usr/bin/codesign" }
+fn captureLiveToolBytes(path:string, identity:string, binding:string, data:[]byte) { }
+fn runCmd(arguments:[]string) string, string, string, string { ret "", "", "1", "unexpected external linker" }
+fn prepareDarwinLibraryArguments(o:BuildOptions, arguments:[]string) []string, string, error { ret arguments, "", nil }
+fn cleanupBuildWorkspace(path:string) { require(len(path) == 0, "unexpected external linker workspace") }
+fn reportSuccessfulLinkWarnings(stderr:string, code:string, runError:string) { }
+fn diagnosticMessage(message:string) { eprintln(message) }
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("Provider identity: " + message); exit(1) }
+}
+fn stub(name:string, symbol:string, child:string) string
+{
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '" + name + "'\n"
+	if len(symbol) > 0 { text += "exports:\n  - targets: [ arm64-macos ]\n    symbols: [ " + symbol + " ]\n" }
+	if len(child) > 0 { text += "reexported-libraries:\n  - targets: [ arm64-macos ]\n    libraries: [ '" + child + "' ]\n" }
+	ret text + "...\n"
+}
+fn writeStub(path:string, name:string, symbol:string, child:string)
+{
+	e = os.Writefile(path, stub(name, symbol, child)); require(e == nil, "write fixture " + path)
+}
+fn identity(o:BuildOptions) string, bool
+{
+	ret darwinResolvedProviderIdentity(o, "arm64-apple-macos15", new([]LinkDirective), new([]string), new macholink.DarwinInputFiles)
+}
+fn installedProviderInputs(root:string)
+{
+	path = root + "/metadata/libmeh_runtime.dylib"
+	before, e = os.ReadfileBytes(root + "/metadata/before.dylib"); require(e == nil, "read first metadata generation")
+	after, e = os.ReadfileBytes(root + "/metadata/after.dylib"); require(e == nil, "read replacement metadata generation")
+	require(os.Writefile(path, str(before)) == nil, "write original provider")
+	o = new BuildOptions
+	exports, _, metadataError = runtimeProviderMetadata(path, o)
+	require(len(metadataError) == 0 and exports["_snapshot_before"], "validate original provider exports")
+	require(os.Writefile(path, str(after)) == nil, "replace provider after validation")
+	held, _, metadataError = runtimeProviderMetadata(path, o)
+	require(len(metadataError) == 0 and held["_snapshot_before"] and !held["_snapshot_after"], "provider metadata remains bound to its validated generation")
+	fresh = new BuildOptions
+	changed, _, metadataError = runtimeProviderMetadata(path, fresh)
+	require(len(metadataError) == 0 and changed["_snapshot_after"] and !changed["_snapshot_before"], "new invocation observes replacement metadata")
+	require(os.Remove(path) == nil, "remove validated provider")
+	held, _, metadataError = runtimeProviderMetadata(path, o)
+	require(len(metadataError) == 0 and held["_snapshot_before"], "metadata survives removal of its original path")
+	logical, e = providerInputPath(o, path)
+	require(e == nil, "normalise held logical lookup path")
+	held, _, metadataError = runtimeProviderMetadata(logical, o)
+	require(len(metadataError) == 0 and held["_snapshot_before"], "normalised aliases retain held metadata")
+	target = root + "/metadata/versioned-runtime.blob"
+	require(os.Writefile(target, str(before)) == nil and os.Symlink("versioned-runtime.blob", path) == nil, "create a logical provider symlink")
+	alias = new BuildOptions
+	_, _, metadataError = runtimeProviderMetadata(path, alias)
+	require(len(metadataError) == 0, "validate logical install name through symlink")
+	logical, e = providerInputPath(alias, path)
+	require(e == nil and os.Base(logical) == "libmeh_runtime.dylib", "selection retains the logical filename instead of the versioned target name")
+	_, _, metadataError = runtimeProviderMetadata(logical, alias)
+	require(len(metadataError) == 0, "selected logical path keeps the canonical install-name contract")
+	require(os.Remove(path) == nil, "remove provider symlink")
+	_, _, metadataError = runtimeProviderMetadata(logical, alias)
+	require(len(metadataError) == 0, "logical provider remains usable after symlink removal")
+	require(os.Writefile(path, str(before)) == nil, "restore a late provider")
+	late = new BuildOptions; late.linkInputs = new macholink.DarwinInputFiles; late.linkInputs.seal()
+	held, _, metadataError = runtimeProviderMetadata(path, late)
+	require(len(metadataError) == 0 and held["_snapshot_before"] and !cacheLinkInputsComplete(late), "late provider discovery stays usable but cannot publish the earlier identity")
+	require(os.Writefile(path, str(after)) == nil, "replace the late provider")
+	held, _, metadataError = runtimeProviderMetadata(path, late)
+	require(len(metadataError) == 0 and held["_snapshot_before"] and !held["_snapshot_after"] and !cacheLinkInputsComplete(late), "late discovery still owns its acquired image generation")
+	println("Provider identity: installed metadata generation and logical filename passed")
+}
+fn driverProviders(root:string)
+{
+	o = new BuildOptions; o.sysroot = root + "/sdk"; o.macosVersion = "15.0"
+	plugin = root + "/custom/linker plugin"; provider = root + "/custom/libdriver.tbd"
+	require(os.Writefile(plugin, "plugin one") == nil, "write opaque driver plug-in")
+	writeStub(provider, "/usr/lib/libdriver.dylib", "_fixture", "")
+	arguments = ["selected linker", "-demangle", "-no_deduplicate", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-syslibroot", o.sysroot, "-lto_library", plugin, "-mllvm", "-enable-linkonceodr-outlining", provider]
+	files = new macholink.DarwinInputFiles
+	before, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, files, o.sysroot)
+	require(reusable, "effective driver arguments accept opaque plug-in and LLVM operands")
+	files.seal()
+	require(os.Writefile(plugin, "plugin two") == nil, "replace driver plug-in")
+	held, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, files, o.sysroot)
+	require(reusable and held == before, "held driver plug-in identity survives replacement")
+	after, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, new macholink.DarwinInputFiles, o.sysroot)
+	require(reusable and after != before, "new driver plug-in bytes invalidate identity")
+	writeStub(provider, "/usr/lib/libdriver.dylib", "_changed", "")
+	changed, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, new macholink.DarwinInputFiles, o.sysroot)
+	require(reusable and changed != after, "effective driver provider bytes invalidate identity")
+	append(arguments, "-mllvm"); append(arguments, "-load=/untracked/plugin")
+	o.darwinSearchInputs = new DarwinSearchInputs
+	_, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, new macholink.DarwinInputFiles, o.sysroot)
+	require(!reusable, "unmodelled LLVM operands prevent cache reuse")
+	require(o.darwinSearchInputs == nil, "failed provider planning discards previous search roots")
+	append(arguments, "-unmodelled-driver-option")
+	_, reusable = darwinProviderArgumentsIdentity(o, "arm64-apple-macos15", arguments, new macholink.DarwinInputFiles, o.sysroot)
+	require(!reusable, "unknown effective options prevent cache reuse")
+}
+fn signingInputs(root:string)
+{
+	data = bytes(80)
+	words = [0xfeedfacf, 0x100000c, 0, 1, 2, 48, 0, 0, 0x32, 24, 1, 15 << 16, 0, 0, 0x32, 24, 6, 18 << 16, 0, 0]
+	for index, value = words { require(binary.PutU32LE(data, index * 4, value) == nil, "write dual-platform object") }
+	path = root + "/dual-platform.o"
+	require(os.Writefile(path, str(data)) == nil, "write dual-platform reference")
+	result, e = os.Run(["/usr/bin/ld", "-r", "-arch", "arm64", path, "-o", root + "/dual-platform-linked.o"])
+	require(e == nil and len(result) == 3 and result[2] == "0", "Apple linker accepts multiple build-version commands")
+	found, e = darwinProviderObjectDwarf(data)
+	require(e == nil and !found, "scan signing sections independently of platform metadata")
+	owned, e = os.ReadfileBytes(root + "/owned.o"); require(e == nil, "read debug object for signing")
+	found, e = darwinProviderObjectDwarf(owned)
+	require(e == nil and found, "detect actual assembler DWARF")
+	for reverse = 0; reverse < 2; reverse += 1
+	{
+		o = new BuildOptions; o.external = true
+		state = new DarwinProviderIdentity(new macholink.DarwinInputFiles); state.options = o
+		if reverse == 0 { state.signingInput(data); state.signingInput(owned) }
+		else { state.signingInput(owned); state.signingInput(data) }
+		require(state.cacheable and state.signingCaptured and o.darwinObjectSigner == "/usr/bin/codesign", "signing acquisition is independent of provider order")
+	}
+	for truncated = [data[:20], owned[:40]]
+	{
+		_, e = darwinProviderObjectDwarf(truncated)
+		require(e != nil, "reject truncated signing input")
+	}
+	println("Provider identity: dual-platform signing scan and provider order passed")
+}
+fn sdkMetadataInputs(root:string)
+{
+	path = root + "/configuration SDK"
+	require(os.Mkdirall(path, 0o755) == nil, "create SDK metadata fixture")
+	require(os.Writefile(path + "/SDKSettings.json", "before-json") == nil, "write SDK JSON")
+	require(os.Writefile(path + "/SDKSettings.plist", "before-plist" + str(bytes(3))) == nil, "write binary SDK metadata")
+	files = new macholink.DarwinInputFiles
+	before = new DarwinProviderIdentity(files); before.sysroot = path
+	paths = before.sdkMetadata()
+	require(before.cacheable and files.complete and len(paths) == 2, "acquire SDK root metadata")
+	files.seal()
+	require(os.Writefile(path + "/SDKSettings.plist", "after-plist") == nil, "replace SDK metadata")
+	held = new DarwinProviderIdentity(files); held.sysroot = path; _ = held.sdkMetadata()
+	require(held.cacheable and files.complete and held.identity == before.identity, "SDK metadata identity uses held bytes")
+	after = new DarwinProviderIdentity(new macholink.DarwinInputFiles); after.sysroot = path; _ = after.sdkMetadata()
+	require(after.cacheable and after.identity != before.identity, "changed SDK plist invalidates identity")
+	require(os.Mkdirall(path + "/unused directory", 0o755) == nil, "add unused SDK directory")
+	again = new DarwinProviderIdentity(new macholink.DarwinInputFiles); again.sysroot = path; _ = again.sdkMetadata()
+	require(again.cacheable and again.identity == after.identity, "unused SDK directories do not change metadata identity")
+	require(os.Writefile(path + "/Entitlements.plist", "new metadata") == nil, "add SDK metadata")
+	added = new DarwinProviderIdentity(new macholink.DarwinInputFiles); added.sysroot = path
+	paths = added.sdkMetadata()
+	require(added.cacheable and len(paths) == 3 and added.identity != after.identity, "new SDK metadata invalidates identity")
+	println("Provider identity: held SDK metadata, replacements and additions passed")
+}
+fn ownedInputs(root:string)
+{
+	path = root + "/custom/libheld.tbd"
+	writeStub(path, "/usr/lib/libheld.dylib", "_held", "")
+	o = new BuildOptions; o.sysroot = root + "/sdk"; o.macosVersion = "15.0"
+	o.sanitizers = new([]string); o.externalRuntimePath = path
+	o.arguments = ["ld", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-syslibroot", o.sysroot, "-L", root + "/custom", "-lheld", "-o", root + "/held-image"]
+	alias = root + "/custom/held-alias.tbd"
+	require(os.Symlink("libheld.tbd", alias) == nil, "create provider alias")
+	append(o.arguments, alias)
+	files = new macholink.DarwinInputFiles
+	before, reusable = darwinResolvedProviderIdentity(o, "arm64-apple-macos15", new([]LinkDirective), new([]string), files)
+	require(reusable, "held provider acquisition is cacheable")
+	files.seal(); o.linkInputs = files
+	provider, e = os.ReadfileBytes(path); require(e == nil, "read alias fixture")
+	require(os.Remove(alias) == nil and os.Writefile(alias, str(provider)) == nil, "replace alias with identical regular file")
+	aliasIdentity, reusable = identity(o)
+	require(reusable and aliasIdentity != before, "canonical binding changes identity even when provider bytes do not change")
+	writeStub(path, "/usr/lib/libheld.dylib", "_changed", "")
+	held, reusable = darwinResolvedProviderIdentity(o, "arm64-apple-macos15", new([]LinkDirective), new([]string), files)
+	require(reusable and held == before, "identity remains bound to the held provider generation")
+	after, reusable = identity(o)
+	require(reusable and after != before, "fresh identity includes actual runtime/provider bytes")
+	object = root + "/owned.o"
+	permitDarwinDerivedObjects(o, object, new([]string))
+	arguments = new([]string); for value = o.arguments { append(arguments, value) }; append(arguments, object)
+	_, stderr, code, runError = runSelectedDarwinLink(o, arguments)
+	require(len(runError) == 0 and code == "0", "compiler linker consumes held provider: " + stderr)
+	require(cacheLinkInputsComplete(o), "generated object registration preserves cache completeness")
+	objectOptions = new BuildOptions; objectOptions.sysroot = o.sysroot; objectOptions.macosVersion = "15.0"
+	objectOptions.sanitizers = new([]string)
+	objectOptions.arguments = ["ld", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", object]
+	objectFiles = new macholink.DarwinInputFiles
+	objectBefore, reusable = darwinResolvedProviderIdentity(objectOptions, "arm64-apple-macos15", new([]LinkDirective), new([]string), objectFiles)
+	require(reusable, "explicit debug object is cacheable")
+	objectFiles.seal()
+	objectData, e = os.ReadfileBytes(object); require(e == nil, "read debug object before replacement")
+	metadata, e = os.Stat(object); require(e == nil, "stat original debug object")
+	require(os.Remove(object) == nil and os.Writefile(object, str(objectData)) == nil, "replace debug object without changing its bytes")
+	currentMetadata, e = os.Stat(object); require(e == nil and metadata[1] != currentMetadata[1], "debug object timestamp changed independently")
+	objectAfter, reusable = identity(objectOptions)
+	require(reusable and objectAfter != objectBefore, "debug-map timestamp changes the explicit object identity")
+	objectHeld, reusable = darwinResolvedProviderIdentity(objectOptions, "arm64-apple-macos15", new([]LinkDirective), new([]string), objectFiles)
+	require(reusable and objectHeld == objectBefore, "held object identity retains its captured timestamp")
+
+	archive = root + "/dependency.a"
+	original, e = os.ReadfileBytes(archive); require(e == nil, "read archive fixture")
+	o.externalRuntimePath = archive; o.staticRuntime = true
+	archives = new macholink.DarwinInputFiles
+	first, reusable = darwinStaticDependencyIdentity(o, archives)
+	require(reusable, "static dependency acquisition is cacheable")
+	archives.seal(); o.linkInputs = archives
+	require(os.Writefile(archive, "replacement is not an archive") == nil, "replace archive fixture")
+	heldArchive, reusable = darwinStaticDependencyIdentity(o, archives)
+	require(reusable and heldArchive == first, "static dependency identity retains its acquired generation")
+	freshArchive, reusable = darwinStaticDependencyIdentity(o, new macholink.DarwinInputFiles)
+	require(reusable and freshArchive != first, "new static dependency generation changes identity")
+	objects, extracted = staticLibraryDependencyObjects(o, archive, root, "held-runtime")
+	require(extracted and len(objects) == 1, "static extraction uses the held valid archive")
+	data, e = os.ReadfileBytes(objects[0]); expected, expectedError = os.ReadfileBytes(object)
+	require(e == nil and expectedError == nil and binary.Equal(data, expected), "extracted bytes equal the keyed archive member")
+	require(cacheLinkInputsComplete(o), "held archive extraction remains complete")
+	require(os.Writefile(root + "/unmodelled.a", str(original)) == nil, "write unknown archive")
+	_, e = readLinkInput(o, root + "/unmodelled.a")
+	require(e == nil and !cacheLinkInputsComplete(o), "unknown archive acquisition forbids cache publication")
+	println("Provider identity: held link, derived objects, archive extraction and publication guard passed")
+}
+fn main()
+{
+	root = os.Envstr("MEH_PROVIDER_IDENTITY_ROOT", "")
+	mode = os.Envstr("MEH_PROVIDER_IDENTITY_CASE", "")
+	require(len(root) > 0, "fixture root required")
+	if mode == "library" { signingInputs(root); sdkMetadataInputs(root) }
+	o = new BuildOptions; o.sysroot = root + "/sdk"; o.macosVersion = "15.0"; o.sanitizers = new([]string)
+	o.arguments = ["ld", "-platform_version", "macos", "15.0", "27.0", "-syslibroot", o.sysroot, "-L", root + "/custom", "-lparent"]
+	name = "/usr/lib/libauditidentitychild.dylib"
+	changed = root + "/custom/libauditidentitychild.tbd"
+	if mode == "framework"
+	{
+		name = "/System/Library/Frameworks/Child.framework/Versions/B/Child"
+		changed = root + "/frameworks/Child.framework/Versions/B/Child.tbd"
+		append(o.arguments, "-F" + root + "/frameworks")
+		writeStub(root + "/sdk/System/Library/Frameworks/Child.framework/Child.tbd", name, "_sdk", "")
+	}
+	else if mode == "parent"
+	{
+		name = "/usr/lib/jump/../libauditidentitychild.dylib"
+		changed = root + "/remote/libauditidentitychild.tbd"
+		writeStub(root + "/sdk/usr/lib/libauditidentitychild.tbd", name, "_lexical", "")
+	}
+	else { writeStub(root + "/sdk/usr/lib/libauditidentitychild.tbd", name, "_sdk", "") }
+	writeStub(root + "/custom/libparent.tbd", "/usr/lib/libauditidentityparent.dylib", "", name)
+	writeStub(changed, name, "_before", "")
+	for cpp = [false, true]
+	{
+		o.nativeCpp = cpp; _, _ = identity(o)
+		require(RequestedCpp == cpp, "provider arguments follow actual C++ asset policy")
+	}
+	o.nativeCpp = false
+	o.external = true
+	for kind = ["none", "c", "cpp", "objc", "asm"]
+	{
+		o.nativeC = kind == "c"; o.nativeCpp = kind == "cpp"
+		o.nativeObjectiveC = kind == "objc"; o.nativeAsm = kind == "asm"
+		_, cacheable = identity(o)
+		require(cacheable == (kind == "none" and mode != "parent"), "foreign " + kind + " cache policy")
+		require((o.darwinSearchInputs != nil) == cacheable, "only complete provider policies retain captured search roots")
+	}
+	o.external = false
+	o.nativeC = false; o.nativeCpp = false; o.nativeObjectiveC = false; o.nativeAsm = false
+	before, beforeCacheable = identity(o)
+	writeStub(changed, name, "_after", "")
+	after, afterCacheable = identity(o)
+	if mode == "parent"
+	{
+		physical, e = os.Readfile(o.sysroot + name[:len(name) - 6] + ".tbd")
+		require(e == nil and physical == stub(name, "_after", ""), "re-export path follows symlink before parent")
+	}
+	require(!beforeCacheable or !afterCacheable or before != after, mode + " mutation reused a provider identity")
+	if mode != "parent"
+	{
+		require(beforeCacheable and afterCacheable, mode + " ordinary providers remain cacheable")
+		again, cacheable = identity(o)
+		require(cacheable and again == after, mode + " unchanged providers retain identity")
+	}
+	if mode == "library" { ownedInputs(root); driverProviders(root); installedProviderInputs(root) }
+	println("Provider identity: " + mode + " passed")
+}

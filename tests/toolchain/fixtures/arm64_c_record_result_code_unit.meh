@@ -1,0 +1,104 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn resultZero(t:SType, s:Arm64State) Arm64Code { ret arm64CallCode("_result_zero") }
+fn resultHFA(t:SType, s:Arm64State) bool { ret t.localShape == 3 }
+fn resultOffset(s:Arm64State, depth:int64) int64 { ret (s.scratchBase + (depth + 1) * s.scratchStride - 1) * 8 }
+fn resultUnpack(t:SType, destination:arm64.Register, path:[]int64, source:arm64.Register, base:int64, s:Arm64State) Arm64Code
+{
+	code = new Arm64Code; word = int64(0)
+	for field = argumentRecordTypes(t.localShape)
+	{
+		leaf, err = arm64CRecordTransferFieldCode(field, source, path, word * 8, destination, base + word * 8, false, "")
+		if err != nil { s.error = err.str(); ret new Arm64Code }
+		arm64CodeAppend(code, leaf); word += 1; if field.kind == TK.Interface { word += 1 }
+	}
+	ret code
+}
+fn resultState() Arm64State { s = fieldState(); s.scratchBase = 4; s.scratchStride = 8; ret s }
+fn resultSelectors()
+{
+	s = resultState(); t = castType(TK.Struct, 64)
+	code = arm64CRecordResultCode(t, -1, s)
+	requireCode(code.complete and len(code.parts) == 0 and len(s.error) == 0, "unsupported records skip C result staging")
+	t.localShape = 4; code = arm64CRecordResultCode(t, -1, s)
+	requireCode(code.complete and len(code.parts) == 0 and len(s.error) == 0, "indirect records skip register C result staging")
+	t.localShape = 2; code = arm64CRecordResultCode(t, 32744, s)
+	requireCode(code.complete and len(s.error) == 0, "result snapshot includes the last valid private pointer home")
+	s = resultState(); code = arm64CRecordResultCode(t, 32752, s)
+	requireCode(len(s.error) > 0, "result snapshot rejects an overflowing pointer home")
+	s = resultState(); code = arm64CRecordTupleResultCode(t, -1, 208, s)
+	requireCode(len(s.error) > 0, "tuple record rejects an invalid source home")
+	s = resultState(); code = arm64CRecordTupleResultCode(t, 128, 1, s)
+	requireCode(len(s.error) > 0, "tuple record rejects a misaligned pointer home")
+	s = resultState(); s.scratchBase = 4096; code = arm64CRecordPackedResultCode(t, s, 0)
+	requireCode(len(s.error) > 0, "indirect result rejects overflowing scratch homes")
+}
+fn resultFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	resultSelectors(); reference = ""
+	for shape = 1; shape <= 5; shape += 1
+	{
+		for tuple = [false, true]
+		{
+			s = resultState(); t = castType(TK.Struct, 64); t.localShape = shape
+			allocation, err = arm64StackAdjustInstructions(256, true); requireCode(err == nil, "result fixture allocates frame")
+			prefix = arm64CodeInstructions(allocation)
+			arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(30, 64), arm64.SP(64), 248, s))
+			arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), 240, s))
+			arm64CodeAppend(prefix, arm64OwnerMoveCode(11, 0, s))
+			if tuple
+			{
+				for word = 0; word < argumentRecordWords(t, s); word += 1
+				{
+					arm64CodeAppend(prefix, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(11, 64), word * 8, s))
+					arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.SP(64), 128 + word * 8, s))
+				}
+			}
+			else if shape > 3 { arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(11, 64), arm64.SP(64), 88, s)) }
+			else
+			{
+				for word = 0; word < argumentRecordWords(t, s); word += 1
+				{
+					register = arm64.GPR(word, 64); if shape == 3 { register = arm64.SIMD(word, 64) }
+					arm64CodeAppend(prefix, arm64RawValueCode(8, false, register, arm64.GPR(11, 64), word * 8, s))
+				}
+			}
+			body:Arm64Code = nil; text = ""
+			if tuple
+			{
+				body = arm64CRecordTupleResultCode(t, 128, 208, s)
+				text = "  bl _result_zero\n  mov x12, x0\n" + arm64CodeText(resultUnpack(t, arm64.GPR(12, 64), new([]int64), arm64.SP(64), 128, s)) + "  mov x0, x12\n  str x0, [sp, #208]\n"
+			}
+			else if shape > 3
+			{
+				body = arm64CRecordPackedResultCode(t, s, 0)
+				text = "  bl _result_zero\n  str x0, [sp, #96]\n  ldr x9, [sp, #88]\n  ldr x0, [sp, #96]\n" + arm64CodeText(resultUnpack(t, arm64.GPR(0, 64), new([]int64), arm64.GPR(9, 64), 0, s)) + "  ldr x0, [sp, #88]\n  str xzr, [sp, #88]\n  bl _result_free\n  ldr x0, [sp, #96]\n"
+			}
+			else
+			{
+				body = arm64CRecordResultCode(t, 32, s)
+				for word = 0; word < argumentRecordWords(t, s); word += 1
+				{
+					register = "x" + word.str(); if shape == 3 { register = "d" + word.str() }
+					text += "  str " + register + ", [sp, #" + (32 + word * 8).str() + "]\n"
+				}
+				pointer = 32 + argumentRecordWords(t, s) * 8
+				text += "  bl _result_zero\n  str x0, [sp, #" + pointer.str() + "]\n  ldr x0, [sp, #" + pointer.str() + "]\n" + arm64CodeText(resultUnpack(t, arm64.GPR(0, 64), new([]int64), arm64.SP(64), 32, s)) + "  ldr x0, [sp, #" + pointer.str() + "]\n"
+			}
+			requireCode(body.complete and len(s.error) == 0, "C result producer retains structured instructions")
+			suffix = arm64RawValueCode(8, false, arm64.GPR(16, 64), arm64.SP(64), 240, s)
+			arm64CodeAppend(suffix, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.GPR(16, 64), 0, s))
+			if tuple
+			{
+				arm64CodeAppend(suffix, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 208, s))
+				arm64CodeAppend(suffix, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.GPR(16, 64), 8, s))
+			}
+			arm64CodeAppend(suffix, arm64RawValueCode(8, false, arm64.GPR(30, 64), arm64.SP(64), 248, s))
+			deallocation, deallocationErr = arm64StackAdjustInstructions(256, false); requireCode(deallocationErr == nil, "result fixture restores frame"); arm64CodeAppend(suffix, arm64CodeInstructions(deallocation))
+			reference += normaliseFunction(program, items, "_record_result_" + shape.str() + "_" + tuple.str(), arm64CodeJoin([prefix, body, suffix]), arm64CodeText(prefix) + text + arm64CodeText(suffix))
+		}
+	}
+	ret reference
+}

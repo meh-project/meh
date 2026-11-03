@@ -1,0 +1,152 @@
+@mod main
+@inc macho
+@inc macholink
+@inc object
+@inc os
+@inc strings
+@inc test
+
+fn versionPut(data:[]byte, at:int64, value:int64)
+{
+	for i = 0; i < 4; i += 1 { data[at + i] = byte((value >> (i * 8)) & 255) }
+}
+
+fn buildVersion(platform:int64, minimum:int64, tools:int64) []byte
+{
+	data = bytes(24 + tools * 8)
+	versionPut(data, 0, 0x32); versionPut(data, 4, len(data))
+	versionPut(data, 8, platform); versionPut(data, 12, minimum); versionPut(data, 16, 27 << 16)
+	versionPut(data, 20, tools)
+	for i = 0; i < tools; i += 1 { versionPut(data, 24 + i * 8, i + 1); versionPut(data, 28 + i * 8, 1 << 16) }
+	ret data
+}
+
+fn legacyVersion() []byte
+{
+	data = bytes(16); versionPut(data, 0, 0x24); versionPut(data, 4, 16)
+	versionPut(data, 8, 11 << 16); versionPut(data, 12, 27 << 16)
+	ret data
+}
+
+fn versionObject(commands:[][]byte) []byte
+{
+	size:int64 = 32
+	for command = commands { size += len(command) }
+	data = bytes(size); versionPut(data, 0, 0xfeedfacf); versionPut(data, 4, 0x0100000c)
+	versionPut(data, 12, 1); versionPut(data, 16, len(commands)); versionPut(data, 20, size - 32)
+	at:int64 = 32
+	for command = commands { for value = command { data[at] = value; at += 1 } }
+	ret data
+}
+
+fn acceptedVersions(t:test.Tester, commands:[][]byte, platform:int64, minimum:int64, macos:bool)
+{
+	data = versionObject(commands)
+	inspected, e = object.Parse(data)
+	t.expect(e == nil and inspected != nil and inspected.platform == platform and inspected.minOS == minimum, "generic platform projection")
+	decoded, e = macho.DecodeARM64(data)
+	if macos
+	{
+		t.expect(e == nil and decoded != nil and decoded.minOS == minimum and decoded.sdk == (27 << 16), "macOS linker metadata selection")
+	}
+	else { t.expect(e != nil and decoded == nil, "other-platform-only object rejected by macOS decoder") }
+}
+
+fn rejectedVersions(t:test.Tester, commands:[][]byte)
+{
+	data = versionObject(commands)
+	inspected, e = object.Parse(data)
+	t.expect(e != nil and inspected == nil, "malformed platform records rejected by inspector")
+	decoded, e = macho.DecodeARM64(data)
+	t.expect(e != nil and decoded == nil, "malformed platform records rejected by linker decoder")
+}
+
+fn testVersionRecords(t:test.Tester)
+{
+	macos = buildVersion(1, 11 << 16, 0); catalyst = buildVersion(6, 14 << 16, 2)
+	acceptedVersions(t, [macos, catalyst], 1, 11 << 16, true)
+	acceptedVersions(t, [catalyst, macos], 1, 11 << 16, true)
+	acceptedVersions(t, [catalyst, buildVersion(2, 15 << 16, 1), macos], 1, 11 << 16, true)
+	acceptedVersions(t, [legacyVersion(), catalyst], 1, 11 << 16, true)
+	acceptedVersions(t, [catalyst, legacyVersion()], 1, 11 << 16, true)
+	acceptedVersions(t, [catalyst], 6, 14 << 16, false)
+	acceptedVersions(t, [catalyst, buildVersion(2, 15 << 16, 1)], 6, 14 << 16, false)
+	acceptedVersions(t, [buildVersion(42, 1 << 16, 0)], 42, 1 << 16, false)
+	for platform = [1, 6]
+	{
+		for minimum = [11 << 16, 16 << 16]
+		{
+			rejectedVersions(t, [buildVersion(platform, 11 << 16, 0), buildVersion(platform, minimum, 0)])
+		}
+	}
+	rejectedVersions(t, [legacyVersion(), macos]); rejectedVersions(t, [macos, legacyVersion()])
+	rejectedVersions(t, [legacyVersion(), legacyVersion()])
+	for bad = [buildVersion(0, 14 << 16, 0), buildVersion(6, 0, 0)]
+	{
+		rejectedVersions(t, [macos, bad]); rejectedVersions(t, [bad, macos])
+	}
+	for count = [1, 0xffffffff]
+	{
+		bad = buildVersion(6, 14 << 16, 0); versionPut(bad, 20, count)
+		rejectedVersions(t, [macos, bad]); rejectedVersions(t, [bad, macos])
+	}
+	bad = buildVersion(6, 14 << 16, 1); versionPut(bad, 20, 0)
+	rejectedVersions(t, [macos, bad]); rejectedVersions(t, [bad, macos])
+	bad = buildVersion(6, 14 << 16, 0)[0:20]; versionPut(bad, 4, 20)
+	rejectedVersions(t, [macos, bad]); rejectedVersions(t, [bad, macos])
+	empty = versionObject(new([][]byte))
+	inspected, e = object.Parse(empty); t.expect(e == nil and inspected.platform == 0 and inspected.minOS == 0, "unversioned generic object remains supported")
+	decoded, e = macho.DecodeARM64(empty); t.expect(e == nil and decoded.minOS == 0, "unversioned linker object remains supported")
+}
+
+fn testAppleVersionObjects(t:test.Tester)
+{
+	dir = os.Envstr("MEH_BUILD_VERSION_DIR", "")
+	for name = ["apple-archive-member", "reversed", "newer"]
+	{
+		data, e = os.ReadfileBytes(dir + "/" + name + ".o")
+		if e != nil { t.fail(e.str()); continue }
+		minimum = 11 << 16; if name == "newer" { minimum = 16 << 16 }
+		inspected, e = object.Parse(data)
+		t.expect(e == nil and inspected != nil and inspected.platform == 1 and inspected.minOS == minimum, "inspect independent Apple archive metadata: " + name)
+		decoded, e = macho.DecodeARM64(data)
+		t.expect(e == nil and decoded != nil and decoded.minOS == minimum, "decode independent Apple archive metadata: " + name)
+	}
+}
+
+fn testVersionWarnings(t:test.Tester)
+{
+	dir = os.Envstr("MEH_BUILD_VERSION_DIR", "")
+	units = new([]macholink.Unit)
+	for name = ["main", "newer", "apple-archive-member"]
+	{
+		data, e = os.ReadfileBytes(dir + "/" + name + ".o"); if e != nil { t.fail(e.str()); ret }
+		unit, e = macholink.DecodeUnit(name, data); if e != nil { t.fail(e.str()); ret }
+		append(units, unit)
+	}
+	for policy = [macholink.SymbolsNone, macholink.SymbolsAll]
+	{
+		for dead = [false, true]
+		{
+			options = new macholink.LinkImageOptions; options.image.sdk = 27 << 16; options.image.uuid = bytes(16)
+			options.image.uuid[0] = 1
+			options.symbolPolicy = policy; options.deadStrip = dead
+			image, e = macholink.LinkImage([macholink.ObjectInput(units[0]), macholink.ObjectInput(units[1])], options)
+			t.expect(e == nil and len(image) > 0 and len(options.warnings) == 1, "selected newer deployment emits one warning for every image path")
+			t.expect(len(options.warnings) == 1 and strings.Contains(options.warnings[0], "16.0.0") and strings.Contains(options.warnings[0], "11.0.0"), "warning uses macOS deployment metadata")
+			image, e = macholink.LinkImage([macholink.ObjectInput(units[0]), macholink.ObjectInput(units[2])], options)
+			t.expect(e == nil and len(image) > 0 and len(options.warnings) == 0, "ancillary deployment does not warn and prior warnings reset")
+		}
+	}
+}
+
+fn main() int64
+{
+	if len(argv) == 1 and argv[0] == "--unit"
+	{
+		t = new test.Tester
+		testVersionRecords(t); testAppleVersionObjects(t); testVersionWarnings(t)
+		ret t.summary("Mach-O platform versions")
+	}
+	ret runDarwinCommand()
+}

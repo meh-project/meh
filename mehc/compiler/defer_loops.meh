@@ -1,0 +1,454 @@
+@mod compiler
+@dot syntax
+
+// Repeated registrations share a dynamic callback stack. Eligible scalar bindings
+// use mutable cells, rather than snapshots, to preserve late binding reads.
+extend class Analyzer
+{
+	fn lowerUncapturedLoopDefers(n:Node, receiver:string, sig:FnSig, prelude:[]Node)
+	{
+		if sig.naked { ret }
+		locals = new(map[string]bool)
+		for parameter = n.extra { locals[parameter.text] = true }
+		if receiver != "" { locals["self"] = true }
+		nameInfo = self.structs[receiver]
+		if nameInfo != nil
+		{
+			for field = nameInfo.fields { locals[field.name] = true }
+		}
+		sites = new([]Node)
+		takeOrigins = new(map[string]string)
+		loopCaptureOrigins = new(map[string]string)
+		loopCaptureSites = new(map[string]Node)
+		for i = 0; i < len(n.extra) and i < len(sig.params); i += 1
+		{
+			if sig.params[i].ownership == "take:" { takeOrigins[n.extra[i].text] = n.extra[i].text }
+		}
+		hasLoopSite = false
+		for statement = n.tail
+		{
+			if collectOrdinaryDeferSites(statement, false, locals, sites, takeOrigins, loopCaptureOrigins, loopCaptureSites, self) { hasLoopSite = true }
+		}
+		if !hasLoopSite { ret }
+		if sig.ownership == "manual" and self.rejectUnsupportedTakeLoopDefer(n, sig, loopCaptureOrigins, loopCaptureSites) { ret }
+		captured = new(map[string]bool)
+		for site = sites
+		{
+			if len(site.parts) != 1 { ret }
+			if deferBodyReturns(site.parts[0]) { ret }
+			for name = DeferReferencedNames(site.parts[0], locals, self.structs) { captured[name] = true }
+		}
+		plans:[]ScalarDeferBinding = nil
+		if len(captured) > 0
+		{
+			// Scripts and other binding categories need their own cell lowering.
+			if prelude != nil { ret }
+			plans = self.planScalarDeferCells(n, receiver, sig)
+			if plans == nil { ret }
+		}
+		reserved = deferBindingScope(locals)
+		for name, value = self.globals { reserved[name] = true }
+		for name, value = self.functions { reserved[name] = true }
+		for name, modules = self.importNamespaces { reserved[name] = true }
+		reserveDeferIdentifiers(n, reserved)
+		if len(captured) > 0
+		{
+			entry = new([]Node)
+			for plan = plans
+			{
+				if plan.declaration.kind != N.Param { continue }
+				parameter = plan.declaration
+				// Reuse local cell lowering without changing the ABI parameter.
+				// Its initializer reads the parameter before installing the alias.
+				declaration = deferLoweredNode(N.VarDecl, parameter.text, parameter)
+				append(declaration.extra, parameter.parts[0])
+				initializer = deferLoweredNode(N.Name, parameter.text, parameter)
+				parameterType = self.typeFromName(parameter.parts[0].text)
+				if parameterType.ownership == "take:"
+				{
+					initializer = deferLoweredNode(N.Call, "take", parameter)
+					append(initializer.parts, deferLoweredNode(N.Name, parameter.text, parameter))
+				}
+				append(declaration.parts, initializer)
+				plan.declaration = declaration
+				plan.declarations[0] = declaration
+				append(entry, declaration)
+			}
+			for statement = n.tail { append(entry, statement) }
+			n.tail = entry
+			for name, info = self.structs { reserved[name] = true }
+			for name, info = self.interfaces { reserved[name] = true }
+			for name, info = self.enums { reserved[name] = true }
+			cellTypes = new(map[string]string)
+			for plan = plans
+			{
+				fieldType = self.typeKey(plan.valueType)
+				if plan.valueType.nullable and self.scalarDeferNullableTypeSupported(plan.valueType)
+				{
+					fieldType = "optional:" + fieldType
+				}
+				cellType = cellTypes[fieldType]
+				if cellType == ""
+				{
+					cellType = self.synthesizeScalarDeferCell(plan.declaration, fieldType, reserved)
+					cellTypes[fieldType] = cellType
+				}
+				plan.cellType = cellType
+				plan.cellName = uniqueDeferName("__defer_cell_" + plan.declaration.text, reserved)
+				self.deferCells[cellType + "/" + plan.cellName] = plan
+			}
+			n.tail = scalarDeferCellStatements(n.tail, plans, new(map[string]string), reserved)
+		}
+		manualCellDeclarations = new([]Node)
+		manualCellRegistries = new([]Node)
+		if sig.ownership == "manual"
+		{
+			registryNames = new(map[string]string)
+			n.tail = collectManualRootDeferCells(n.tail, plans, manualCellDeclarations, manualCellRegistries, registryNames, reserved)
+		}
+		stack = uniqueDeferName("__defer_stack", reserved)
+		index = uniqueDeferName("__defer_index", reserved)
+		callback = uniqueDeferName("__defer_callback", reserved)
+		for site = sites
+		{
+			lambda = deferLoweredNode(N.Lambda, "", site)
+			if lambda.source == "" { lambda.source = n.source }
+			if lambda.source == "" { lambda.source = self.currentSource }
+			// Internal callbacks run in the registering function's context.
+			lambda.flag = true
+			lambda.text = sig.ownership
+			if sig.unsafe { lambda.value = 1 }
+			lambda.unchecked = sig.unchecked
+			append(lambda.tail, site.parts[0])
+			push = deferLoweredNode(N.Call, "append", site)
+			append(push.parts, deferLoweredNode(N.Name, stack, site))
+			append(push.parts, lambda)
+			site.kind = N.ExprStmt
+			site.parts = new([]Node)
+			append(site.parts, push)
+		}
+		allocation = deferLoweredNode(N.New, "", n)
+		append(allocation.extra, deferLoweredNode(N.Type, "list:fn:>", n))
+		declaration = deferLoweredNode(N.VarDecl, stack, n)
+		append(declaration.parts, allocation)
+		drain = deferLoweredNode(N.For, "", n)
+		length = deferLoweredNode(N.Call, "len", n)
+		append(length.parts, deferLoweredNode(N.Name, stack, n))
+		one = deferLoweredNode(N.IntLit, "", n)
+		one.value = 1
+		last = deferLoweredNode(N.Binary, "-", n)
+		append(last.parts, length)
+		append(last.parts, one)
+		initial = deferLoweredNode(N.VarDecl, index, n)
+		append(initial.parts, last)
+		append(drain.parts, initial)
+		condition = deferLoweredNode(N.Binary, ">=", n)
+		append(condition.parts, deferLoweredNode(N.Name, index, n))
+		append(condition.parts, deferLoweredNode(N.IntLit, "", n))
+		append(drain.extra, condition)
+		step = deferLoweredNode(N.Compound, "-", n)
+		append(step.parts, deferLoweredNode(N.Name, index, n))
+		append(step.parts, one)
+		append(drain.more, step)
+		element = deferLoweredNode(N.Index, "", n)
+		append(element.parts, deferLoweredNode(N.Name, stack, n))
+		append(element.parts, deferLoweredNode(N.Name, index, n))
+		load = deferLoweredNode(N.VarDecl, callback, n)
+		append(load.parts, element)
+		append(drain.tail, load)
+		invoke = deferLoweredNode(N.ExprStmt, "", n)
+		append(invoke.parts, deferLoweredNode(N.Call, callback, n))
+		append(drain.tail, invoke)
+		if sig.ownership == "manual"
+		{
+			// Manual functions keep source locals alive by default, but this
+			// callback is a compiler-owned copy loaded from the defer stack.
+			// Drop it after invocation so its closure releases captured values.
+			clearCallback = deferLoweredNode(N.Assign, "", n)
+			append(clearCallback.parts, deferLoweredNode(N.Name, callback, n))
+			append(clearCallback.parts, deferLoweredNode(N.NilLit, "", n))
+			append(drain.tail, clearCallback)
+		}
+		if sig.ownership != "manual"
+		{
+			clear = deferLoweredNode(N.Assign, "", n)
+			append(clear.parts, element)
+			append(clear.parts, deferLoweredNode(N.NilLit, "", n))
+			append(drain.tail, clear)
+		}
+		cleanup = deferLoweredNode(N.Defer, "", n)
+		body:[]Node
+		if sig.ownership == "manual"
+		{
+			// Register the release first so LIFO cleanup drains callbacks before
+			// freeing their stack. A flat free call remains visible to manual
+			// ownership analysis.
+			freeCleanup = deferLoweredNode(N.Defer, "", n)
+			freeCall = deferLoweredNode(N.Call, "free", n)
+			append(freeCall.parts, deferLoweredNode(N.Name, stack, n))
+			freeStatement = deferLoweredNode(N.ExprStmt, "", n)
+			append(freeStatement.parts, freeCall)
+			if len(manualCellDeclarations) == 0 and len(manualCellRegistries) == 0 { append(freeCleanup.parts, freeStatement) }
+			else
+			{
+				freeBody = deferLoweredNode(N.Block, "", n)
+				append(freeBody.parts, freeStatement)
+				for cell = manualCellDeclarations
+				{
+					cellFree = deferLoweredNode(N.Call, "free", n)
+					append(cellFree.parts, deferLoweredNode(N.Name, cell.text, n))
+					cellFreeStatement = deferLoweredNode(N.ExprStmt, "", n)
+					append(cellFreeStatement.parts, cellFree)
+					append(freeBody.parts, cellFreeStatement)
+				}
+				for registry = manualCellRegistries
+				{
+					registryFree = deferLoweredNode(N.Call, "free", n)
+					append(registryFree.parts, deferLoweredNode(N.Name, registry.text, n))
+					registryFreeStatement = deferLoweredNode(N.ExprStmt, "", n)
+					append(registryFreeStatement.parts, registryFree)
+					append(freeBody.parts, registryFreeStatement)
+				}
+				append(freeCleanup.parts, freeBody)
+			}
+			append(cleanup.parts, drain)
+			body = new([]Node)
+			append(body, declaration)
+			for cell = manualCellDeclarations { append(body, cell) }
+			for registry = manualCellRegistries { append(body, registry) }
+			append(body, freeCleanup)
+			append(body, cleanup)
+		}
+		else
+		{
+			append(cleanup.parts, drain)
+			body = new([]Node)
+			append(body, declaration)
+			append(body, cleanup)
+		}
+		// Script emission also needs the new entry statements alongside its
+		// original top-level items. Ordinary functions already emit n.tail.
+		if prelude != nil
+		{
+			append(prelude, declaration)
+			append(prelude, cleanup)
+		}
+		for statement = n.tail { append(body, statement) }
+		n.tail = body
+	}
+
+	fn rejectUnsupportedTakeLoopDefer(n:Node, sig:FnSig, loopCaptureOrigins:map[string]string, loopCaptureSites:map[string]Node) bool
+	{
+		for captureName, ownerName = loopCaptureOrigins
+		{
+			for i = 0; i < len(sig.params) and i < len(n.extra); i += 1
+			{
+				parameterName = n.extra[i].text
+				if ownerName != parameterName { continue }
+				parameterType = sig.params[i]
+				takeClass = false
+				if parameterType.kind == TK.Struct
+				{
+					classInfo = self.structs[parameterType.name]
+					takeClass = classInfo != nil and classInfo.isClass
+				}
+				if parameterType.ownership != "take:" or
+					parameterType.kind == TK.Str and !parameterType.nullable or
+					parameterType.kind == TK.Err or
+					parameterType.kind == TK.List or
+					parameterType.kind == TK.Map or
+					parameterType.kind == TK.Set or
+					parameterType.kind == TK.Chan or
+					parameterType.kind == TK.Interface or
+					parameterType.kind == TK.Mutex or
+					parameterType.kind == TK.WaitGroup or
+					parameterType.kind == TK.Buffer or takeClass { continue }
+				if isNumeric(parameterType) or parameterType.kind == TK.Bool { continue }
+				site = loopCaptureSites[captureName]
+				savedLine = self.curLine
+				savedSource = self.currentSource
+				self.curLine = site.line
+				if site.source != "" { self.currentSource = site.source }
+				self.error("manual loop defer cannot capture unsupported take-owned parameter '" + parameterName + "'")
+				self.curLine = savedLine
+				self.currentSource = savedSource
+				ret true
+			}
+		}
+		ret false
+	}
+}
+
+fn collectManualRootDeferCells(statements:[]Node, plans:[]ScalarDeferBinding, declarations:[]Node,
+	registries:[]Node, registryNames:map[string]string, reserved:map[string]bool) []Node
+{
+	remaining = new([]Node)
+	for statement = statements
+	{
+		selected = false
+		if statement.kind == N.VarDecl
+		{
+			for plan = plans
+			{
+				if statement.text != plan.cellName { continue }
+				if plan.depth == 0
+				{
+					append(declarations, statement)
+					selected = true
+					break
+				}
+				registry = registryNames[plan.cellType]
+				if registry == ""
+				{
+					registry = uniqueDeferName("__defer_cells", reserved)
+					registryNames[plan.cellType] = registry
+					allocation = deferLoweredNode(N.New, "", statement)
+					append(allocation.extra, deferLoweredNode(N.Type, "list:" + plan.cellType, statement))
+					registryDeclaration = deferLoweredNode(N.VarDecl, registry, statement)
+					append(registryDeclaration.parts, allocation)
+					append(registries, registryDeclaration)
+				}
+				cell = deferLoweredNode(N.New, "", statement)
+				append(cell.extra, deferLoweredNode(N.Type, plan.cellType, statement))
+				appendCall = deferLoweredNode(N.Call, "append", statement)
+				append(appendCall.parts, deferLoweredNode(N.Name, registry, statement))
+				append(appendCall.parts, cell)
+				appendStatement = deferLoweredNode(N.ExprStmt, "", statement)
+				append(appendStatement.parts, appendCall)
+				append(remaining, appendStatement)
+				length = deferLoweredNode(N.Call, "len", statement)
+				append(length.parts, deferLoweredNode(N.Name, registry, statement))
+				one = deferLoweredNode(N.IntLit, "", statement)
+				one.value = 1
+				last = deferLoweredNode(N.Binary, "-", statement)
+				append(last.parts, length)
+				append(last.parts, one)
+				alias = deferLoweredNode(N.Index, "", statement)
+				append(alias.parts, deferLoweredNode(N.Name, registry, statement))
+				append(alias.parts, last)
+				statement.parts = new([]Node)
+				append(statement.parts, alias)
+				statement.text2 = "manual-defer-cell-alias"
+				append(remaining, statement)
+				selected = true
+				break
+			}
+		}
+		if !selected
+		{
+			statement.parts = collectManualDeferCellChildren(statement.parts, plans, declarations, registries, registryNames, reserved)
+			statement.extra = collectManualDeferCellChildren(statement.extra, plans, declarations, registries, registryNames, reserved)
+			statement.more = collectManualDeferCellChildren(statement.more, plans, declarations, registries, registryNames, reserved)
+			statement.tail = collectManualDeferCellChildren(statement.tail, plans, declarations, registries, registryNames, reserved)
+			append(remaining, statement)
+		}
+	}
+	ret remaining
+}
+
+fn collectManualDeferCellChildren(nodes:[]Node, plans:[]ScalarDeferBinding, declarations:[]Node,
+	registries:[]Node, registryNames:map[string]string, reserved:map[string]bool) []Node
+{
+	ret collectManualRootDeferCells(nodes, plans, declarations, registries, registryNames, reserved)
+}
+
+fn deferLoweredNode(kind:int64, text:string, source:Node) Node
+{
+	n = new Node(kind)
+	n.text = text
+	n.line = source.line
+	n.source = source.source
+	ret n
+}
+
+fn uniqueDeferName(prefix:string, reserved:map[string]bool) string
+{
+	name = prefix
+	for reserved[name] { name += "_" }
+	reserved[name] = true
+	ret name
+}
+
+fn deferBodyReturns(n:Node) bool
+{
+	if n.kind == N.Function or n.kind == N.Method or n.kind == N.Lambda { ret false }
+	if n.kind == N.Return { ret true }
+	for child = n.parts { if deferBodyReturns(child) { ret true } }
+	for child = n.extra { if deferBodyReturns(child) { ret true } }
+	for child = n.more { if deferBodyReturns(child) { ret true } }
+	for child = n.tail { if deferBodyReturns(child) { ret true } }
+	ret false
+}
+
+// Preserve diagnostics for unknown source names as well as valid bindings.
+fn reserveDeferIdentifiers(n:Node, reserved:map[string]bool)
+{
+	if n.kind == N.Name or n.kind == N.Call or n.kind == N.VarDecl or n.kind == N.Param { reserved[n.text] = true }
+	for child = n.parts { reserveDeferIdentifiers(child, reserved) }
+	for child = n.extra { reserveDeferIdentifiers(child, reserved) }
+	for child = n.more { reserveDeferIdentifiers(child, reserved) }
+	for child = n.tail { reserveDeferIdentifiers(child, reserved) }
+}
+
+fn takeDeferAliasOrigin(n:Node, origins:map[string]string) string
+{
+	if n.kind == N.Name { ret origins[n.text] }
+	if n.kind == N.Call and (n.text == "move" or n.text == "take") and len(n.parts) == 1
+	{
+		ret takeDeferAliasOrigin(n.parts[0], origins)
+	}
+	ret ""
+}
+
+fn collectOrdinaryDeferSites(n:Node, insideLoop:bool, locals:map[string]bool, sites:[]Node, takeOrigins:map[string]string, loopCaptureOrigins:map[string]string, loopCaptureSites:map[string]Node, a:Analyzer) bool
+{
+	if n.kind == N.Function or n.kind == N.Method or n.kind == N.Lambda { ret false }
+	if n.kind == N.VarDecl
+	{
+		aliasOrigin = ""
+		if len(n.parts) == 1 { aliasOrigin = takeDeferAliasOrigin(n.parts[0], takeOrigins) }
+		takeOrigins[n.text] = aliasOrigin
+		globalName = a.globalKey(n.text, a.curModule)
+		_, global = a.globals[globalName]
+		if !global or a.globalBindingHidden(a.globalModules[globalName]) or !a.moduleBindingVisible(a.globalModules[globalName]) { locals[n.text] = true }
+	}
+	// Collection headers introduce bindings even when their names match globals.
+	if n.kind == N.For
+	{
+		for header = n.parts { if header.kind == N.VarDecl { locals[header.text] = true } }
+	}
+	if n.kind == N.MultiAssign { for target = n.extra { locals[target.text] = true } }
+	if n.kind == N.MatchCase and (n.text == "type" or n.text == "OK" or n.text == "Err")
+	{
+		for binding = deferMatchBindings(n) { locals[binding.text] = true }
+	}
+	if n.kind == N.Defer
+	{
+		if n.flag { ret false }
+		append(sites, n)
+		if insideLoop
+		{
+			if len(n.parts) == 1
+			{
+				for name = DeferReferencedNames(n.parts[0], locals, a.structs)
+				{
+					ownerName = takeOrigins[name]
+					if ownerName != ""
+					{
+						loopCaptureOrigins[name] = ownerName
+						loopCaptureSites[name] = n
+					}
+				}
+			}
+			ret true
+		}
+		ret false
+	}
+	has = false
+	loop = insideLoop or n.kind == N.For
+	for child = n.parts { if collectOrdinaryDeferSites(child, loop, locals, sites, takeOrigins, loopCaptureOrigins, loopCaptureSites, a) { has = true } }
+	for child = n.extra { if collectOrdinaryDeferSites(child, loop, locals, sites, takeOrigins, loopCaptureOrigins, loopCaptureSites, a) { has = true } }
+	for child = n.more { if collectOrdinaryDeferSites(child, loop, locals, sites, takeOrigins, loopCaptureOrigins, loopCaptureSites, a) { has = true } }
+	for child = n.tail { if collectOrdinaryDeferSites(child, loop, locals, sites, takeOrigins, loopCaptureOrigins, loopCaptureSites, a) { has = true } }
+	ret has
+}

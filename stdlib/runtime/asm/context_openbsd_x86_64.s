@@ -1,0 +1,655 @@
+.section .tbss,"awT",@nobits
+.p2align 3
+meh_tls_state:
+	.zero 32
+
+.text
+.globl meh_frame_base
+.type meh_frame_base,@function
+meh_frame_base:
+	leaq 8(%rsp), %rax
+	retq
+.size meh_frame_base, .-meh_frame_base
+.globl meh_tls_multiworker_transition
+.type meh_tls_multiworker_transition,@function
+meh_tls_multiworker_transition:
+	retq
+.size meh_tls_multiworker_transition, .-meh_tls_multiworker_transition
+.globl strlen
+strlen:
+	xorl %eax, %eax
+1:
+	cmpb $0, (%rdi,%rax)
+	je 2f
+	incq %rax
+	jmp 1b
+2:
+	retq
+.globl bzero
+bzero:
+	testq %rsi, %rsi
+	je 4f
+	xorl %eax, %eax
+3:
+	movb %al, (%rdi)
+	incq %rdi
+	decq %rsi
+	jne 3b
+4:
+	retq
+.globl meh_tls_worker_get
+.type meh_tls_worker_get,@function
+meh_tls_worker_get:
+	movq %fs:meh_tls_state@TPOFF, %rax
+	retq
+.size meh_tls_worker_get, .-meh_tls_worker_get
+.globl meh_tls_worker_set
+.type meh_tls_worker_set,@function
+meh_tls_worker_set:
+	movq %rdi, %fs:meh_tls_state@TPOFF
+	retq
+.size meh_tls_worker_set, .-meh_tls_worker_set
+.globl meh_tls_coro_get
+.type meh_tls_coro_get,@function
+meh_tls_coro_get:
+	movq %fs:meh_tls_state@TPOFF+8, %rax
+	retq
+.size meh_tls_coro_get, .-meh_tls_coro_get
+.globl meh_tls_coro_set
+.type meh_tls_coro_set,@function
+meh_tls_coro_set:
+	movq %rdi, %fs:meh_tls_state@TPOFF+8
+	retq
+.size meh_tls_coro_set, .-meh_tls_coro_set
+.globl meh_tls_stack_limit_get
+.type meh_tls_stack_limit_get,@function
+meh_tls_stack_limit_get:
+	movq %r15, %rax
+	retq
+.size meh_tls_stack_limit_get, .-meh_tls_stack_limit_get
+.globl meh_stack_limit
+.type meh_stack_limit,@function
+meh_stack_limit:
+	jmp meh_tls_stack_limit_get
+.size meh_stack_limit, .-meh_stack_limit
+.globl meh_tls_stack_limit_set
+.type meh_tls_stack_limit_set,@function
+meh_tls_stack_limit_set:
+	movq %rdi, %r15
+	retq
+.size meh_tls_stack_limit_set, .-meh_tls_stack_limit_set
+.globl meh_tls_alt_stack_get
+.type meh_tls_alt_stack_get,@function
+meh_tls_alt_stack_get:
+	movq %fs:meh_tls_state@TPOFF+24, %rax
+	retq
+.size meh_tls_alt_stack_get, .-meh_tls_alt_stack_get
+.globl meh_tls_alt_stack_set
+.type meh_tls_alt_stack_set,@function
+meh_tls_alt_stack_set:
+	movq %rdi, %fs:meh_tls_state@TPOFF+24
+	retq
+.size meh_tls_alt_stack_set, .-meh_tls_alt_stack_set
+
+
+.globl meh_stack_prepare
+meh_stack_prepare:
+	pushq %rbp
+	movq %rsp, %rbp
+	subq $256, %rsp
+	callq meh_tls_alt_stack_get
+	testq %rax, %rax
+	jne 9f
+	movq $262144, %rdi
+	callq mehfn.coroMemReserve
+	testq %rax, %rax
+	je 8f
+	movq %rax, -16(%rbp)
+	movq %rax, %rdi
+	movq $262144, %rsi
+	movq $3, %rdx
+	callq mehfn.coroMemCommit
+	testq %rax, %rax
+	jne 8f
+	movq -16(%rbp), %rax
+	movq %rax, -64(%rbp)
+	movq $262144, -56(%rbp)
+	movq $0, -48(%rbp)
+	leaq -64(%rbp), %rdi
+	xorl %esi, %esi
+	callq sigaltstack
+	testl %eax, %eax
+	jne 8f
+	leaq -240(%rbp), %rdi
+	xorl %eax, %eax
+	movq $19, %rcx
+	rep stosq
+	leaq meh_stack_growth_handler(%rip), %rax
+	movq %rax, -240(%rbp)
+	// OpenBSD's sigaction is {handler, sigset_t mask, int flags}; flags are
+	// 24 bytes into the structure rather than FreeBSD's offset 8.
+	movl $0x41, -216(%rbp)
+	movl $11, %edi
+	leaq -240(%rbp), %rsi
+	xorl %edx, %edx
+	callq sigaction
+	testl %eax, %eax
+	jne 8f
+	movl $10, %edi
+	leaq -240(%rbp), %rsi
+	xorl %edx, %edx
+	callq sigaction
+	testl %eax, %eax
+	jne 8f
+	movq -16(%rbp), %rdi
+	callq meh_tls_alt_stack_set
+	jmp 9f
+8:
+	callq mehfn.meh_oom
+9:
+	addq $256, %rsp
+	popq %rbp
+	retq
+
+.globl meh_stack_growth_handler
+meh_stack_growth_handler:
+	pushq %rbp
+	movq %rsp, %rbp
+	subq $16, %rsp
+	movl %edi, -4(%rbp)
+	// OpenBSD places siginfo.si_addr at offset 16.
+	movq 16(%rsi), %rdi
+	movq %rdx, %rsi
+	callq mehfn.coroStackGrowthSignal
+	testl %eax, %eax
+	jnz 1f
+	movl -4(%rbp), %edi
+	xorl %esi, %esi
+	callq signal
+	movl -4(%rbp), %edi
+	callq raise
+1:
+	addq $16, %rsp
+	popq %rbp
+	retq
+
+.globl meh_process_peak_rss
+meh_process_peak_rss:
+	subq $168, %rsp
+	xorl %edi, %edi
+	leaq 16(%rsp), %rsi
+	// OpenBSD getrusage is 19, not NetBSD's 445.
+	movl $19, %eax
+	syscall
+	jc 1f
+	movq 48(%rsp), %rax
+	shlq $10, %rax
+	jmp 2f
+1:
+	xorl %eax, %eax
+2:
+	addq $168, %rsp
+	retq
+.globl meh_native_mutex_lock
+meh_native_mutex_lock:
+	movl $1, %eax
+1:
+	xchgl %eax, (%rdi)
+	testl %eax, %eax
+	jz 2f
+	pause
+	movl $1, %eax
+	jmp 1b
+2:
+	retq
+.globl meh_native_mutex_unlock
+meh_native_mutex_unlock:
+	xorl %eax, %eax
+	xchgl %eax, (%rdi)
+	retq
+.globl meh_native_thread_create
+meh_native_thread_create:
+	subq $8, %rsp
+	callq pthread_create
+	addq $8, %rsp
+	retq
+.globl meh_native_thread_join
+meh_native_thread_join:
+	subq $8, %rsp
+	callq pthread_join
+	addq $8, %rsp
+	retq
+.globl meh_native_cond_signal
+meh_native_cond_signal:
+	lock incl (%rdi)
+	retq
+.globl meh_native_cond_broadcast
+meh_native_cond_broadcast:
+	lock incl (%rdi)
+	retq
+.globl meh_native_cond_wait
+meh_native_cond_wait:
+	subq $24, %rsp
+	movq %rdi, 0(%rsp)
+	movq %rsi, 8(%rsp)
+	movl (%rdi), %eax
+	movl %eax, 16(%rsp)
+	callq meh_native_mutex_unlock
+1:
+	movq 0(%rsp), %rdi
+	movl 16(%rsp), %eax
+	cmpl %eax, (%rdi)
+	jne 2f
+	pause
+	jmp 1b
+2:
+	movq 8(%rsp), %rdi
+	callq meh_native_mutex_lock
+	addq $24, %rsp
+	retq
+.globl meh_native_thread_id
+meh_native_thread_id:
+	// OpenBSD getthrid is 299, not NetBSD's _lwp_self 311.
+	movl $299, %eax
+	syscall
+	retq
+.globl meh_native_page_size
+meh_native_page_size:
+	movl $4096, %eax
+	retq
+.globl meh_native_processor_count
+meh_native_processor_count:
+	subq $8, %rsp
+	movl $1002, %edi
+	callq sysconf
+	addq $8, %rsp
+	testq %rax, %rax
+	jg 1f
+	movl $1, %eax
+1:
+	retq
+.globl meh_relocate_address
+meh_relocate_address:
+	addq %rsi, %rdi
+	movq %rdi, %rax
+	retq
+
+.globl meh_uc_pc
+meh_uc_pc:
+	movq 224(%rdi), %rax
+	retq
+.globl meh_uc_sp
+meh_uc_sp:
+	movq 248(%rdi), %rax
+	retq
+.globl meh_uc_fp
+meh_uc_fp:
+	movq 152(%rdi), %rax
+	retq
+.globl meh_uc_set_sp
+meh_uc_set_sp:
+	movq %rsi, 248(%rdi)
+	retq
+.globl meh_uc_set_fp
+meh_uc_set_fp:
+	movq %rsi, 152(%rdi)
+	retq
+.globl meh_uc_set_stack_limit
+meh_uc_set_stack_limit:
+	movq %rsi, 120(%rdi)
+	retq
+.globl meh_arena_assign
+meh_arena_assign:
+	movq %rsi, 104(%rdi)
+	movq %rsi, 64(%rdi)
+	movq %rdx, 96(%rdi)
+	movq %rdx, 72(%rdi)
+	movq $0, 80(%rdi)
+	movq $0, 112(%rdi)
+	movl $1, 88(%rdi)
+	retq
+.globl meh_arena_clear
+meh_arena_clear:
+	movq $0, 104(%rdi)
+	movq $0, 64(%rdi)
+	movq $0, 96(%rdi)
+	movq $0, 112(%rdi)
+	movl $0, 88(%rdi)
+	retq
+
+.globl meh_monotonic_ns
+meh_monotonic_ns:
+	subq $24, %rsp
+	// OpenBSD CLOCK_MONOTONIC is 3 and clock_gettime is 87.
+	movl $3, %edi
+	movq %rsp, %rsi
+	movl $87, %eax
+	syscall
+	jc 1f
+	movq 0(%rsp), %rax
+	imulq $1000000000, %rax
+	addq 8(%rsp), %rax
+	addq $24, %rsp
+	retq
+1:
+	xorl %eax, %eax
+	addq $24, %rsp
+	retq
+
+.globl meh_stack_commit_growth
+meh_stack_commit_growth:
+	movl $3, %edx
+	callq mehfn.coroMemCommit
+	retq
+.globl meh_stack_grow_more
+meh_stack_grow_more:
+	pushq %rbp
+	movq %rsp, %rbp
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	subq $16, %rsp
+	movq %rdi, %r12
+	movq %rsi, %r13
+	movq %rdx, %r14
+	movq 64(%r12), %r15
+	movq 80(%r12), %rax
+	movq %rax, 0(%rsp)
+	movq %rax, 8(%rsp)
+1:
+	movq 8(%rsp), %rax
+	cmpq %r13, %rax
+	jbe 4f
+	movq 0(%rsp), %rbx
+	subq %rax, %rbx
+	cmpq %r14, %rbx
+	jae 4f
+	movq %rax, %rbx
+	cmpq %r14, %rax
+	jbe 2f
+	subq %r14, %rbx
+2:
+	cmpq %r15, %rbx
+	jb 4f
+	movq %rbx, %rdi
+	movq %rax, %rsi
+	subq %rbx, %rsi
+	movl $3, %edx
+	callq meh_stack_commit_growth
+	testl %eax, %eax
+	jne 4f
+	movq %rbx, 8(%rsp)
+	jmp 1b
+4:
+	movq 8(%rsp), %rax
+	movq %rax, 80(%r12)
+	addq $16, %rsp
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
+	popq %rbp
+	retq
+.globl meh_memmove_bytes
+meh_memmove_bytes:
+	testq %rdx, %rdx
+	je 3f
+	cmpq %rsi, %rdi
+	jb 1f
+	leaq (%rsi,%rdx), %rax
+	cmpq %rax, %rdi
+	jae 1f
+	leaq (%rdi,%rdx), %rdi
+	leaq (%rsi,%rdx), %rsi
+2:
+	decq %rdx
+	js 3f
+	movb -1(%rsi), %al
+	movb %al, -1(%rdi)
+	decq %rsi
+	decq %rdi
+	jmp 2b
+1:
+	movb (%rsi), %al
+	movb %al, (%rdi)
+	incq %rsi
+	incq %rdi
+	decq %rdx
+	jne 1b
+3:
+	retq
+.globl meh_memzero_bytes
+meh_memzero_bytes:
+	testq %rsi, %rsi
+	je 2f
+1:
+	movb $0, (%rdi)
+	incq %rdi
+	decq %rsi
+	jne 1b
+2:
+	retq
+.globl meh_relocate_frame_chain
+meh_relocate_frame_chain:
+	# Walk the copied frame chain on the new stack. The saved frame pointers
+	# are still old addresses, so they are validated against the old copied
+	# range [copyLo, oldTop) (rdi, rdx) and then shifted by delta. rcx is the
+	# top of the new stack.
+	testq %r8, %r8
+	js 4f
+	addq %r8, %rsi
+	jmp 5f
+4:
+	movq %r8, %r10
+	negq %r10
+	subq %r10, %rsi
+5:
+	cmpq %rdi, %rsi
+	jb 8f
+	leaq 8(%rsi), %r10
+	cmpq %rcx, %r10
+	ja 8f
+	movq (%rsi), %r11
+	cmpq %rdi, %r11
+	jb 8f
+	cmpq %rdx, %r11
+	jae 8f
+	addq %r8, %r11
+	movq %r11, (%rsi)
+	movq %r11, %rsi
+	jmp 5b
+8:
+	retq
+.globl meh_relocate_context
+meh_relocate_context:
+	xorq %r8, %r8
+1:
+	cmpq $48, %r8
+	jae 3f
+	movq (%rdi,%r8), %r9
+	cmpq %rsi, %r9
+	jb 2f
+	cmpq %rdx, %r9
+	jae 2f
+	testq %rcx, %rcx
+	js 4f
+	addq %rcx, %r9
+	jmp 5f
+4:
+	movq %rcx, %r10
+	negq %r10
+	subq %r10, %r9
+5:
+	movq %r9, (%rdi,%r8)
+2:
+	addq $8, %r8
+	jmp 1b
+3:
+	movq 48(%rdi), %r9
+	cmpq %rsi, %r9
+	jb 6f
+	cmpq %rdx, %r9
+	jae 6f
+	testq %rcx, %rcx
+	js 7f
+	addq %rcx, %r9
+	jmp 8f
+7:
+	movq %rcx, %r10
+	negq %r10
+	subq %r10, %r9
+8:
+	movq %r9, 48(%rdi)
+6:
+	retq
+.globl meh_ctx_switch
+.type meh_ctx_switch,@function
+meh_ctx_switch:
+	movq %rbx, 0(%rdi)
+	movq %rbp, 8(%rdi)
+	movq %r12, 16(%rdi)
+	movq %r13, 24(%rdi)
+	movq %r14, 32(%rdi)
+	movq %r15, 40(%rdi)
+	leaq 8(%rsp), %rax
+	movq %rax, 48(%rdi)
+	movq (%rsp), %rax
+	movq %rax, 56(%rdi)
+	movq 0(%rsi), %rbx
+	movq 8(%rsi), %rbp
+	movq 16(%rsi), %r12
+	movq 24(%rsi), %r13
+	movq 32(%rsi), %r14
+	movq 40(%rsi), %r15
+	movq 48(%rsi), %rsp
+	movq 56(%rsi), %rax
+	jmp *%rax
+.size meh_ctx_switch, .-meh_ctx_switch
+.globl meh_ctx_restore
+.type meh_ctx_restore,@function
+meh_ctx_restore:
+	movq 0(%rdi), %rbx
+	movq 8(%rdi), %rbp
+	movq 16(%rdi), %r12
+	movq 24(%rdi), %r13
+	movq 32(%rdi), %r14
+	movq 40(%rdi), %r15
+	movq 48(%rdi), %rsp
+	movq 56(%rdi), %rax
+	jmp *%rax
+.size meh_ctx_restore, .-meh_ctx_restore
+.globl meh_ctx_prepare
+meh_ctx_prepare:
+	movq %rsi, 0(%rdi)
+	subq $8, %rdx
+	movq %rdx, 48(%rdi)
+	movq %rcx, 56(%rdi)
+	movq %r8, 40(%rdi)
+	retq
+.globl meh_coro_context_sp
+.type meh_coro_context_sp,@function
+meh_coro_context_sp:
+	movq 48(%rdi), %rax
+	retq
+.size meh_coro_context_sp, .-meh_coro_context_sp
+.globl meh_current_sp
+meh_current_sp:
+	movq %rsp, %rax
+	retq
+.globl meh_current_fp
+meh_current_fp:
+	movq %rbp, %rax
+	retq
+.globl meh_coro_bootstrap
+.type meh_coro_bootstrap,@function
+meh_coro_bootstrap:
+	movq %rbx, %rdi
+	jmp mehfn.coroStart
+.size meh_coro_bootstrap, .-meh_coro_bootstrap
+.globl meh_coro_bootstrap_address
+meh_coro_bootstrap_address:
+	leaq meh_coro_bootstrap(%rip), %rax
+	retq
+.globl meh_coro_worker_thread_address
+meh_coro_worker_thread_address:
+	leaq meh_coro_worker_thread_trampoline(%rip), %rax
+	retq
+.globl meh_coro_worker_thread_trampoline
+.type meh_coro_worker_thread_trampoline,@function
+meh_coro_worker_thread_trampoline:
+	xorq %r15, %r15
+	jmp mehfn.coroNativeWorkerThread
+.size meh_coro_worker_thread_trampoline, .-meh_coro_worker_thread_trampoline
+.globl meh_runtime_entry_adapter
+meh_runtime_entry_adapter:
+	jmpq *%rdi
+.globl meh_runtime_main
+meh_runtime_main:
+	xorq %r15, %r15
+	pushq %r12
+	movq %rdi, %r12
+	callq mehfn.runtimeStartup
+	movq %r12, %rdi
+	leaq meh_runtime_entry_adapter(%rip), %rsi
+	callq mehfn.coroRuntimeMain
+	popq %r12
+	retq
+.globl meh_runtime_main_simple
+meh_runtime_main_simple:
+	xorq %r15, %r15
+	pushq %r12
+	movq %rdi, %r12
+	callq mehfn.runtimeStartup
+	callq *%r12
+	popq %r12
+	retq
+.globl meh_morestack
+.type meh_morestack,@function
+meh_morestack:
+	// The migration entry is the low end of the copied image. Keep every
+	// register restored after migration at or above that boundary.
+	push %rbp
+	mov %rsp, %rbp
+	sub $80, %rsp
+	mov %rdi, -64(%rbp)
+	mov %rsi, -56(%rbp)
+	mov %rdx, -48(%rbp)
+	mov %rcx, -40(%rbp)
+	mov %r8, -32(%rbp)
+	mov %r9, -24(%rbp)
+	mov %rbx, -16(%rbp)
+	mov 0(%rbp), %rbx
+	mov %rbx, -80(%rbp)
+	mov 8(%rbp), %rbx
+	mov %rbx, -72(%rbp)
+	mov %r15, -8(%rbp)
+	xor %r15, %r15
+	// Keep the migration frame on the old stack, but run the policy-side
+	// migration on the per-thread emergency stack when the old arena slot is
+	// nearly exhausted.
+	call meh_tls_alt_stack_get
+	testq %rax, %rax
+	je 1f
+	addq $262144, %rax
+	andq $-16, %rax
+	movq %rax, %rsp
+1:
+	mov -64(%rbp), %rdi
+	lea -80(%rbp), %rsi
+	mov -8(%rbp), %rdx
+	call mehfn.coroMorestack
+	mov 8(%rax), %r11
+	mov 0(%rax), %rbp
+	lea 96(%rax), %rsp
+	mov 16(%rax), %rdi
+	mov 24(%rax), %rsi
+	mov 32(%rax), %rdx
+	mov 40(%rax), %rcx
+	mov 48(%rax), %r8
+	mov 56(%rax), %r9
+	mov 64(%rax), %rbx
+	jmp *%r11
+.size meh_morestack, .-meh_morestack

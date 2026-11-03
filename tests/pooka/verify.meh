@@ -1,0 +1,378 @@
+@inc object/pooka
+@inc binary
+@inc os
+
+fn need(ok:bool, label:string)
+{
+	if !ok { eprintln("pooka test: {}", label); exit(1) }
+}
+
+fn word(value:uint64) []byte
+{
+	data = bytes(4)
+	for i = 0; i < 4; i += 1 { data[i] = byte((value >> (i * 8)) & 255) }
+	ret data
+}
+
+fn loadWord(data:[]byte) uint64
+{
+	value:uint64 = 0
+	for i = 0; i < 4; i += 1 { value |= uint64(data[i]) << (i * 8) }
+	ret value
+}
+
+fn fixture() pooka.Object
+{
+	o = new pooka.Object
+	code = new pooka.Section
+	code.kind = "CODE"; code.permissions = pooka.Readable + pooka.Executable; code.alignment = 4
+	code.data = word(uint64(0x94000000))
+	for value = word(uint64(0xd65f03c0)) { append(code.data, value) }
+	append(o.sections, code)
+	main = new pooka.Symbol
+	main.name = "main"; main.section = 0; main.binding = pooka.Global
+	callee = new pooka.Symbol
+	callee.name = "callee"; callee.section = pooka.Undefined; callee.binding = pooka.Global
+	append(o.symbols, main); append(o.symbols, callee)
+	r = new pooka.Relocation
+	r.section = 0; r.offset = 0; r.operation = pooka.Branch26; r.symbol = 1
+	append(o.relocations, r)
+	ret o
+}
+
+fn roundTrip(o:pooka.Object, layout:int64)
+{
+	data, e = pooka.Encode(o)
+	need(e == nil, "encode")
+	need(str(data, 0, 4) == "POOK" and data[4] == 1 and data[5] == 0 and data[6] == byte(layout) and data[7] == 0, "bootstrap header")
+	decoded, de = pooka.Decode(data)
+	need(de == nil and decoded != nil, "decode")
+	again, ae = pooka.Encode(decoded)
+	need(ae == nil and binary.Equal(data, again), "canonical bytes survive round trip")
+	need(len(decoded.symbols) == 2 and decoded.symbols[1].section == pooka.Undefined, "symbol identity")
+	need(len(decoded.relocations) == 1 and decoded.relocations[0].symbol == 1, "relocation identity")
+	for length = 0; length < len(data); length += 1
+	{
+		partial, pe = pooka.Decode(data[:length])
+		need(pe != nil and partial == nil, "every truncated prefix rejected")
+	}
+}
+
+fn testLayouts()
+{
+	minimal = new pooka.Object
+	code = new pooka.Section; code.kind = "CODE"; code.permissions = 5; code.alignment = 4
+	code.data = word(uint64(0xd65f03c0)); append(minimal.sections, code)
+	golden = [byte(80), byte(79), byte(79), byte(75), byte(1), byte(0), byte(0), byte(0),
+		byte(12), byte(0), byte(0), byte(0), byte(67), byte(79), byte(68), byte(69),
+		byte(4), byte(0), byte(0), byte(0), byte(192), byte(3), byte(95), byte(214)]
+	encodedMinimal, minimalError = pooka.Encode(minimal)
+	need(minimalError == nil and binary.Equal(encodedMinimal, golden), "independent 24-byte minimal object golden")
+	wide = new pooka.Chunk; wide.kind = "LONGNAME"; wide.data = [byte(7)]
+	append(minimal.metadata, wide)
+	encodedMinimal, minimalError = pooka.Encode(minimal)
+	need(minimalError == nil and len(encodedMinimal) == 70 and encodedMinimal[6] == 1 and
+		str(encodedMinimal, 52, 8) == "LONGNAME" and encodedMinimal[68] == 7, "expanded chunk offsets")
+	wide.kind = "LONG_NAME"
+	encodedMinimal, minimalError = pooka.Encode(minimal)
+	need(minimalError == nil and len(encodedMinimal) == 68 and encodedMinimal[6] == 2 and
+		encodedMinimal[47] == 9 and str(encodedMinimal, 48, 9) == "LONG_NAME" and encodedMinimal[65] == 7,
+		"freeform child header at odd offset")
+	o = fixture()
+	roundTrip(o, pooka.Regular)
+	meta = new pooka.Chunk; meta.kind = "LONGNAME"; meta.data = [byte(7)]
+	append(o.metadata, meta)
+	roundTrip(o, pooka.Expanded)
+	meta.kind = "LONG_NAME"
+	roundTrip(o, pooka.Freeform)
+	// Every ID uses the selected layout, including nested metadata and CODE.
+	o.sections[0].name = "entry"
+	o.sections[0].alignment = 64
+	nested = new pooka.Chunk; nested.kind = "META"
+	child = new pooka.Chunk; child.kind = "unicode-\u00e6"; child.data = [byte(1), byte(2), byte(3)]
+	append(nested.children, child); append(o.sections[0].metadata, nested)
+	roundTrip(o, pooka.Freeform)
+	o = fixture()
+	bss = new pooka.Section
+	bss.kind = "BSS "; bss.permissions = pooka.Readable + pooka.Writable; bss.alignment = 8
+	bss.size = 4294967296
+	append(o.sections, bss)
+	roundTrip(o, pooka.Expanded)
+	long = new pooka.Chunk; long.kind = "long-section-ID"
+	append(o.sections[0].metadata, long)
+	roundTrip(o, pooka.Freeform)
+	o.sections[0].metadata = new([]pooka.Chunk)
+	data, e = pooka.Encode(o)
+	need(e == nil and len(data) < 256, "large BSS allocates no payload")
+	data[6] = byte(3)
+	bad, be = pooka.Decode(data)
+	need(be != nil and bad == nil, "unsupported layout rejected before dispatch")
+	o = fixture()
+	loop = new pooka.Chunk; loop.kind = "META"; append(loop.children, loop); append(o.metadata, loop)
+	encoded, cycle = pooka.Encode(o)
+	need(cycle != nil and len(encoded) == 0, "cyclic wrappers bounded")
+	loop.children = new([]pooka.Chunk)
+	o = fixture()
+	o.symbols[1].binding = pooka.Local
+	encoded, invalid = pooka.Encode(o)
+	need(invalid != nil and len(encoded) == 0, "local undefined rejected")
+	o = fixture()
+	o.sections[0].alignment = 3
+	encoded, invalid = pooka.Encode(o)
+	need(invalid != nil, "non-power-of-two alignment rejected")
+	o = fixture()
+	data, e = pooka.Encode(o)
+	need(e == nil, "malformed seed")
+	data[12] = byte(88) // Unknown root keyword.
+	bad, be = pooka.Decode(data)
+	need(be != nil and bad == nil, "keyword version enforced")
+	o = fixture()
+	o.relocations[0].offset = 4 // Field extends past opcode and is not B/BL.
+	data, e = pooka.Encode(o)
+	need(e == nil, "relocation field is structurally in range")
+	need(pooka.Apply(o.sections[0].data, 4, pooka.Branch26, 0, 0, 0) != nil, "opcode checked at application")
+}
+
+fn testRelocations()
+{
+	data = word(uint64(0x94000000))
+	need(pooka.Apply(data, 0, pooka.Branch26, 16, 0, 0) == nil and loadWord(data) == uint64(0x94000004), "forward BL")
+	need(pooka.Apply(data, 0, pooka.Branch26, 0, 4, 0) == nil and loadWord(data) == uint64(0x97ffffff), "backward BL")
+	before = binary.Clone(data)
+	need(pooka.Apply(data, 0, pooka.Branch26, 134217728, 0, 0) != nil and binary.Equal(data, before), "branch range and transactional failure")
+	need(pooka.Apply(data, 0, pooka.Branch26, 0, 134217728, 0) == nil and loadWord(data) == uint64(0x96000000), "negative branch boundary")
+	need(pooka.Apply(data, 0, pooka.Branch26, 3, 0, 0) != nil, "branch alignment")
+	data = word(uint64(0x90000000))
+	need(pooka.Apply(data, 0, pooka.Page21, 0x3000, 0x1000, 0) == nil and loadWord(data) == uint64(0xd0000000), "ADRP positive pages")
+	need(pooka.Apply(data, 0, pooka.Page21, 0, 0x1000, 0) == nil and loadWord(data) == uint64(0xf0ffffe0), "ADRP negative page")
+	data = word(uint64(0x91000000))
+	need(pooka.Apply(data, 0, pooka.Add12, 0x123, 0, 0) == nil and loadWord(data) == uint64(0x91048c00), "ADD page offset")
+	data = word(uint64(0x91400000))
+	need(pooka.Apply(data, 0, pooka.Add12, 0, 0, 0) != nil, "shifted ADD rejected")
+	data = word(uint64(0xf9400000))
+	need(pooka.Apply(data, 0, pooka.Ldst64, 0x18, 0, 0) == nil and loadWord(data) == uint64(0xf9400c00), "scaled LDR")
+	before = binary.Clone(data)
+	need(pooka.Apply(data, 0, pooka.Ldst32, 0, 0, 0) != nil and binary.Equal(data, before), "wrong memory scale")
+	need(pooka.Apply(data, 0, pooka.Ldst64, 3, 0, 0) != nil, "unaligned memory target")
+	data = word(uint64(0x3dc00000))
+	need(pooka.Apply(data, 0, pooka.Ldst128, 32, 0, 0) == nil and loadWord(data) == uint64(0x3dc00800), "SIMD Q scale")
+	data = bytes(8)
+	need(pooka.Apply(data, 0, pooka.Abs64, 10, 0, -3) == nil and data[0] == 7, "signed addend")
+	need(pooka.Apply(data, 0, pooka.Abs64, 0, 0, -1) != nil, "address underflow")
+	need(pooka.Apply(data, 0, pooka.Abs64, ~uint64(0), 0, 1) != nil, "address overflow")
+}
+
+fn exitObjects() []pooka.Object
+{
+	entry = fixture()
+	entry.sections[0].data = word(uint64(0x94000000))
+	for instruction = [uint64(0xd2800008), uint64(0xd4000001), uint64(0xd4200000)]
+	{
+		for value = word(instruction) { append(entry.sections[0].data, value) }
+	}
+	entry.symbols[0].name = "Entry"
+	helper = new pooka.Object
+	code = new pooka.Section; code.kind = "CODE"; code.permissions = 5; code.alignment = 4
+	code.data = word(uint64(0xd2800540))
+	for value = word(uint64(0xd65f03c0)) { append(code.data, value) }
+	append(helper.sections, code)
+	symbol = new pooka.Symbol; symbol.name = "callee"; symbol.section = 0; symbol.binding = pooka.Global
+	append(helper.symbols, symbol)
+	ret [entry, helper]
+}
+
+fn testLinker()
+{
+	objects = exitObjects()
+	before = binary.Clone(objects[0].sections[0].data)
+	image, e = pooka.Link(objects, "Entry", 1)
+	need(e == nil and len(image) == 56 and image[4] == 1 and image[30] == 1, "minimal ENCL v1")
+	need(loadWord(image[32:]) == uint64(0x94000004), "cross-object branch resolved")
+	need(binary.Equal(before, objects[0].sections[0].data), "linking preserves source objects")
+	for kind = ["CODE", "DATA", "BSS "]
+	{
+		for alignment = [int64(4096), int64(8192), int64(2147483648)]
+		{
+			aligned = exitObjects()
+			section = aligned[0].sections[0]
+			if kind != "CODE"
+			{
+				section = new pooka.Section; section.kind = kind; section.permissions = 3
+				if kind == "DATA" { section.data = bytes(8) } else { section.size = 8 }
+				append(aligned[0].sections, section)
+			}
+			section.alignment = alignment
+			encoded, encodingError = pooka.Encode(aligned[0])
+			need(encodingError == nil and len(encoded) > 0, "object alignment remains independent of loader limits")
+			_, legacyError = pooka.Link(aligned, "Entry", 1)
+			_, chunkedError = pooka.LinkChunked(aligned, "Entry", 1, "alignment")
+			need((legacyError == nil) == (alignment == 4096) and (chunkedError == nil) == (alignment == 4096), "both ENCL loaders require page-compatible alignment")
+		}
+	}
+	_, unresolved = pooka.Link([objects[0]], "Entry", 1)
+	need(unresolved != nil, "unresolved external")
+	_, duplicate = pooka.Link([objects[0], objects[1], objects[1]], "Entry", 1)
+	need(duplicate != nil, "duplicate strong definition")
+	objects[0].symbols[0].value = 16
+	_, endEntry = pooka.Link(objects, "Entry", 1)
+	need(endEntry != nil, "entry at section end rejected")
+	objects[0].symbols[0].value = 0
+	objects[1].symbols[0].binding = pooka.Weak
+	strong = exitObjects()[1]
+	image, e = pooka.Link([objects[0], objects[1], strong], "Entry", 1)
+	need(e == nil and loadWord(image[32:]) == uint64(0x94000006), "strong overrides weak")
+	objects = exitObjects()
+	data = new pooka.Section; data.kind = "DATA"; data.permissions = 3; data.alignment = 8; data.data = bytes(8)
+	append(objects[0].sections, data)
+	bss = new pooka.Section; bss.kind = "BSS "; bss.permissions = 3; bss.alignment = 8; bss.size = 8
+	append(objects[0].sections, bss)
+	r = new pooka.Relocation; r.section = 1; r.operation = pooka.Abs64; r.symbol = 1
+	append(objects[0].relocations, r)
+	image, e = pooka.Link(objects, "Entry", 1)
+	need(e == nil and len(image) == 112 and image[4] == 2 and image[30] == 2, "ENCL v2 data and BSS")
+	need(loadWord(image[20:]) == 8 and loadWord(image[24:]) == 8, "initialised and zero-fill sizes")
+	need(image[32] == 1 and image[34] == 16 and loadWord(image[36:]) == 96, "ENCL fixup table header")
+	need(loadWord(image[96:]) == 0 and image[100] == 0 and loadWord(image[104:]) == 16, "loader code pointer fixup")
+	if len(argv) == 1
+	{
+		need(os.Writefile(argv[0] + "/data.encl", str(image, 0, len(image))) == nil, "write v2 fixture")
+		for i, object = objects
+		{
+			encoded, ee = pooka.Encode(object)
+			need(ee == nil and os.Writefile(argv[0] + "/data-object-" + i.str() + ".pook", str(encoded, 0, len(encoded))) == nil, "write v2 object fixture")
+		}
+		plain = exitObjects()
+		for i, object = plain
+		{
+			encoded, ee = pooka.Encode(object)
+			need(ee == nil and os.Writefile(argv[0] + "/object-" + i.str() + ".pook", str(encoded, 0, len(encoded))) == nil, "write object fixture")
+		}
+		minimal, me = pooka.Link(plain, "Entry", 1)
+		need(me == nil and os.Writefile(argv[0] + "/exit.encl", str(minimal, 0, len(minimal))) == nil, "write v1 fixture")
+		for layout = [pooka.Expanded, pooka.Freeform]
+		{
+			input = exitObjects()[0]; metadata = new pooka.Chunk; metadata.kind = "LONGNAME"
+			if layout == pooka.Freeform { metadata.kind = "LONG_NAME" }
+			append(input.metadata, metadata); encoded, ee = pooka.Encode(input)
+			need(ee == nil and encoded[6] == byte(layout), "select CLI input layout")
+			need(os.Writefile(argv[0] + "/layout-" + layout.str() + ".pook", str(encoded, 0, len(encoded))) == nil, "write alternate-layout CLI fixture")
+		}
+	}
+	// Pointer materialisation in text would violate independently placed code/data.
+	r.section = 0; r.offset = 8
+	_, text = pooka.Link(objects, "Entry", 1)
+	need(text != nil, "load-time text patch rejected")
+	r.section = 1; r.offset = 0
+	bss.size = 4294967296
+	_, large = pooka.Link(objects, "Entry", 1)
+	need(large != nil, "kernel memory limits belong to linker")
+}
+
+// Inspect ENCL framing independently of the production chunk reader/writer.
+fn enclChunk(image:[]byte, kind:string) []byte
+{
+	need(len(image) >= 8 and str(image, 0, 4) == "ENCL" and loadWord(image[4:]) == uint64(len(image) - 8), "chunked ENCL outer length")
+	at:int64 = 8
+	found = bytes(0)
+	for at < len(image)
+	{
+		need(at <= len(image) - 8, "complete ENCL chunk header")
+		name = str(image, at, 4)
+		size = int64(loadWord(image[at + 4:]))
+		need(size <= len(image) - at - 8, "complete ENCL chunk payload")
+		if at == 8 { need(name == "HEAD" and size == 20, "HEAD must be first") }
+		if name == kind { need(len(found) == 0, "unique ENCL chunk"); found = image[at + 8:at + 8 + size] }
+		at += 8 + size
+		if size % 2 != 0 { need(at < len(image) and image[at] == 0, "zero chunk padding"); at += 1 }
+	}
+	ret found
+}
+
+fn chunkedFixture(codeSize:int64) pooka.Object
+{
+	o = fixture()
+	o.sections[0].data = bytes(codeSize)
+	for i, instruction = [uint64(0x90000000), uint64(0x91000000), uint64(0xd65f03c0)]
+	{
+		for j, value = word(instruction) { o.sections[0].data[i * 4 + j] = value }
+	}
+	o.sections[0].size = 0
+	o.symbols[0].name = "Entry"
+	o.symbols[1].name = "payload"; o.symbols[1].section = 1; o.symbols[1].binding = pooka.Global
+	data = new pooka.Section; data.kind = "DATA"; data.permissions = 3; data.alignment = 8; data.data = bytes(8192)
+	append(o.sections, data)
+	bss = new pooka.Section; bss.kind = "BSS "; bss.permissions = 3; bss.alignment = 16; bss.size = 9000
+	append(o.sections, bss)
+	o.relocations = new([]pooka.Relocation)
+	for i, operation = [pooka.Page21, pooka.Add12]
+	{
+		r = new pooka.Relocation; r.section = 0; r.offset = uint64(i * 4); r.operation = operation; r.symbol = 1
+		append(o.relocations, r)
+	}
+	for i = 0; i < 300; i += 1
+	{
+		r = new pooka.Relocation; r.section = 1; r.offset = uint64(i * 8); r.operation = pooka.Abs64; r.symbol = 1; r.addend = i * 8
+		if i == 299 { r.symbol = 0; r.addend = 0 }
+		append(o.relocations, r)
+	}
+	ret o
+}
+
+fn testChunkedLinker()
+{
+	for size = [4092, 4096, 4100]
+	{
+		o = chunkedFixture(size)
+		image, e = pooka.LinkChunked([o], "Entry", 4, "test-id")
+		need(e == nil, "chunked large layout " + size.str())
+		head = enclChunk(image, "HEAD")
+		need(len(head) == 20 and loadWord(head) == 3 and loadWord(head[4:]) == 4 and loadWord(head[8:]) == 1 and loadWord(head[12:]) == 0 and loadWord(head[16:]) == 0, "SDK HEAD fields")
+		need(str(enclChunk(image, "BUID"), 0, 7) == "test-id", "odd opaque build identity")
+		code = enclChunk(image, "CODE")
+		expected:uint64 = 0xb0000000
+		if size > 4096 { expected = uint64(0xd0000000) }
+		need(len(code) == size and loadWord(code) == expected and loadWord(code[4:]) == uint64(0x91000000), "shared image page-boundary relocation " + size.str())
+		need(len(enclChunk(image, "DATA")) == 8192 and loadWord(enclChunk(image, "BSS ")) == 9000, "large data and BSS")
+		fixups = enclChunk(image, "FIXU")
+		need(len(fixups) == 4800 and loadWord(fixups) == 0 and loadWord(fixups[4:]) == 1 and loadWord(fixups[8:]) == 0, "more than 256 data fixups")
+		need(loadWord(fixups[4784:]) == 2392 and loadWord(fixups[4788:]) == 0 and loadWord(fixups[4792:]) == 0, "code pointer fixup segment")
+		need(loadWord(o.sections[0].data) == uint64(0x90000000), "shared relocation preserves source")
+		_, legacy = pooka.Link([o], "Entry", 2)
+		need(legacy != nil, "legacy limits remain")
+		if len(argv) == 1
+		{
+			encoded, ee = pooka.Encode(o)
+			need(ee == nil and os.Writefile(argv[0] + "/chunked-" + size.str() + ".pook", str(encoded, 0, len(encoded))) == nil, "write SDK differential input")
+			need(os.Writefile(argv[0] + "/chunked-" + size.str() + ".encl", str(image, 0, len(image))) == nil, "write SDK differential output")
+		}
+	}
+	objects = exitObjects()
+	_, empty = pooka.LinkChunked(objects, "Entry", 1, "")
+	need(empty != nil, "mandatory BUID")
+	_, abi = pooka.LinkChunked(objects, "Entry", 5, "id")
+	need(abi != nil, "SDK maximum ABI")
+	objects[0].sections[0].alignment = 8192
+	_, alignment = pooka.LinkChunked(objects, "Entry", 1, "id")
+	need(alignment != nil, "shared image base alignment")
+	plain = exitObjects()
+	bss = new pooka.Section; bss.kind = "BSS "; bss.permissions = 3; bss.alignment = 1; bss.size = 4294967295
+	append(plain[0].sections, bss)
+	maximum, me = pooka.LinkChunked(plain, "Entry", 4, "id")
+	need(me == nil and loadWord(enclChunk(maximum, "BSS ")) == uint64(4294967295) and len(maximum) < 128, "full u32 BSS without backing allocation")
+	o = chunkedFixture(12)
+	for size = [uint64(4294967295), uint64(4294967296), ~uint64(0)]
+	{
+		o.sections[2].size = size
+		_, overflow = pooka.LinkChunked([o], "Entry", 4, "id")
+		need(overflow != nil, "BSS aggregate u32 overflow without allocation")
+	}
+}
+
+fn main()
+{
+	testLayouts()
+	testRelocations()
+	testLinker()
+	testChunkedLinker()
+	println("POOKA layouts, nested metadata, malformed input and ARM64 relocations pass")
+}

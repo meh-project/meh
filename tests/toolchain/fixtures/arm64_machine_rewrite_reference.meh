@@ -1,0 +1,187 @@
+@mod mehc
+@dot strings
+
+class Arm64ReferenceLocalAllocation
+{
+	assembly:string
+	frameSize:int64
+	saveOffset:int64
+	saved:[]string
+	applied:bool
+}
+
+// Only whole-word stack homes whose addresses never escape can migrate. An
+// unrecognised SP/FP use retains the original function, including its frame.
+fn arm64ReferenceLocalHomesSafe(instructions:[]Arm64ReferenceMachineInstruction) bool
+{
+	for i = instructions
+	{
+		for field = i.fields
+		{
+			if field == "sp" or field == "sp," or field == "x29" or field == "x29," or field == "w29" or field == "w29," or HasPrefix(field, "[x29") { ret false }
+		}
+		if Contains(i.text, "[sp")
+		{
+			if i.kind != Arm64MachineKind.Load and i.kind != Arm64MachineKind.Store { ret false }
+		}
+	}
+	ret true
+}
+
+fn arm64ReferenceLocalRegisterBank(assembly:string, simd:bool) []string
+{
+	ret arm64ReferenceUnusedLocalRegisters(arm64ReferenceLocalUsedRegisters(arm64ReferenceDecodeMachineFunction(assembly, 0)), simd)
+}
+
+fn arm64ReferenceLocalUsedRegisters(instructions:[]Arm64ReferenceMachineInstruction) map[string]bool
+{
+	used = new(map[string]bool)
+	for i = instructions
+	{
+		// Fields already split whitespace. Keep the old punctuation and first-dot
+		// rules for every token, including opaque instructions and comments.
+		for field = i.fields
+		{
+			start = 0
+			nameEnd = -1
+			for at = 0; at <= len(field); at += 1
+			{
+				if at < len(field)
+				{
+					b = field[at]
+					// Comma, brackets, writeback and register-list braces.
+					if b != 44 and b != 91 and b != 93 and b != 33 and b != 123 and b != 125
+					{
+						if b == 46 and nameEnd < 0 { nameEnd = at }
+						continue
+					}
+				}
+				if at > start
+				{
+					if nameEnd < 0 { nameEnd = at }
+					used[arm64ReferenceMachineRegisterIdentity(field[start:nameEnd])] = true
+				}
+				start = at + 1
+				nameEnd = -1
+			}
+		}
+	}
+	ret used
+}
+
+fn arm64ReferenceUnusedLocalRegisters(used:map[string]bool, simd:bool) []string
+{
+	bank = new([]string)
+	if simd
+	{
+		// Apple preserves only the low 64 bits of v8-v15 across calls.
+		for number = 8; number <= 15; number += 1
+		{
+			if !used["v" + number.str()] { append(bank, "d" + number.str()) }
+		}
+	}
+	else
+	{
+		// X18 is platform-reserved; X28 belongs to the coroutine contract.
+		for number = 19; number <= 27; number += 1
+		{
+			if !used["x" + number.str()] { append(bank, "x" + number.str()) }
+		}
+	}
+	ret bank
+}
+
+fn arm64ReferenceAllocateLocalHomes(assembly:string, frameSize:int64, minimumBytes:int64, offsets:[]int64, banks:[]int64) Arm64ReferenceLocalAllocation
+{
+	ret arm64ReferenceAllocateDecodedLocalHomes(assembly, frameSize, minimumBytes, offsets, banks, nil)
+}
+
+fn arm64ReferenceAllocateDecodedLocalHomes(assembly:string, frameSize:int64, minimumBytes:int64, offsets:[]int64, banks:[]int64, info:Arm64ReferenceFunctionInstructions) Arm64ReferenceLocalAllocation
+{
+	r = new Arm64ReferenceLocalAllocation
+	r.assembly = assembly; r.frameSize = frameSize
+	r.saved = new([]string)
+	if len(offsets) == 0 or len(offsets) > 64 { ret r }
+	instructions = arm64ReferenceDecodeFunctionInstructions(assembly, frameSize, info)
+	if len(instructions) == 0 or !arm64ReferenceLocalHomesSafe(instructions) { ret r }
+	f = arm64ReferenceBuildDecodedLocalCFG(instructions, frameSize, offsets, banks)
+	if !arm64ReferenceLocalLiveness(f) { ret r }
+	// A use before any defining store cannot be rematerialised or allocated.
+	if len(f.blocks) == 0 or f.blocks[0].liveIn != 0 { ret r }
+	for op = f.operations
+	{
+		i = op.instruction
+		if i.kind != Arm64MachineKind.Load and i.kind != Arm64MachineKind.Store { continue }
+		id, found = f.slots[i.stackOffset]
+		if !found { continue }
+		view = i.definition
+		if i.kind == Arm64MachineKind.Store { view = i.use }
+		if view == "xzr" and i.kind == Arm64MachineKind.Store { continue }
+		if (f.locals[id].bank == 0 and view[:1] != "x") or (f.locals[id].bank == 1 and view[:1] != "d") { ret r }
+	}
+	used = arm64ReferenceLocalUsedRegisters(instructions)
+	gprs = arm64ReferenceUnusedLocalRegisters(used, false)
+	simd = arm64ReferenceUnusedLocalRegisters(used, true)
+	arm64ReferenceColourLocals(f, len(gprs), len(simd))
+	if !arm64ReferenceLocalAllocationValid(f, len(gprs), len(simd)) { ret r }
+	registers = new(map[int64]string)
+	for id, v = f.locals
+	{
+		if v.colour < 0 { continue }
+		register = ""
+		if v.bank == 0 { register = gprs[v.colour] }
+		else { register = simd[v.colour] }
+		registers[id] = register
+		alreadySaved = false
+		for prior = r.saved { if prior == register { alreadySaved = true; break } }
+		if !alreadySaved { append(r.saved, register) }
+	}
+	pieces = new([]string)
+	end = minimumBytes
+	for op = f.operations
+	{
+		i = op.instruction
+		line = i.text
+		stackEnd:int64 = 0
+		if i.kind == Arm64MachineKind.Load or i.kind == Arm64MachineKind.Store
+		{
+			stackEnd = i.stackOffset + 8
+			id, found = f.slots[i.stackOffset]
+			if found
+			{
+				v = f.locals[id]
+				if v.colour == -3 { r.applied = true; continue }
+				move = "mov"
+				if v.bank == 1 { move = "fmov" }
+				if v.colour == -2
+				{
+					stackEnd = 0
+					r.applied = true
+					if i.kind == Arm64MachineKind.Store { continue }
+					line = "  " + move + " " + i.definition + ", xzr"
+				}
+				else if v.colour >= 0
+				{
+					stackEnd = 0
+					r.applied = true
+					if i.kind == Arm64MachineKind.Store { line = "  " + move + " " + registers[id] + ", " + i.use }
+					else { line = "  " + move + " " + i.definition + ", " + registers[id] }
+				}
+				else if v.spill != v.slot
+				{
+					stackEnd = v.spill + 8
+					r.applied = true
+					if i.kind == Arm64MachineKind.Store { line = "  str " + i.use + ", [sp, #" + v.spill.str() + "]" }
+					else { line = "  ldr " + i.definition + ", [sp, #" + v.spill.str() + "]" }
+				}
+			}
+		}
+		if stackEnd > end { end = stackEnd }
+		append(pieces, line)
+	}
+	if !r.applied { ret r }
+	r.assembly = Join(pieces, "\n")
+	r.saveOffset = end
+	r.frameSize = (end + len(r.saved) * 8 + 16 + 15) / 16 * 16
+	ret r
+}

@@ -1,0 +1,146 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+fn queryOwnStringCode(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	requireCode(depth == 2, "string root retains operand depth")
+	ret arm64CallCode("_query.retain")
+}
+fn queryReleaseTemporaryCode(n:Node, s:Arm64State) Arm64Code
+{
+	if n.text == "owned" { ret arm64CallCode("_query.release") }; ret nil
+}
+fn queryListTypeFor(t:SType, s:Arm64State) bool { ret t.kind == TK.List }
+fn queryReleaseCollectionCode(t:SType, s:Arm64State) Arm64Code
+{
+	requireCode(t != nil and t.kind == TK.List, "query cleanup releases its byte-list operand")
+	ret arm64CallCode("_query.release")
+}
+// This assembler fixture models non-cancellable calls; cancellation ownership
+// has separate table and end-to-end controls.
+fn queryRegisterResultRoots(arguments:Arm64CallTemporaryOwners, sig:TestSignature, base:int64, depth:int64, s:Arm64State) Arm64Code
+{
+	requireCode(s.cancellationTemporaryStride == 0, "query reference excludes cancellation frames")
+	ret new Arm64Code
+}
+fn queryDeactivateArgumentRoot(index:int64, arguments:int64, sig:TestSignature, protected:bool, depth:int64, s:Arm64State) Arm64Code
+{
+	requireCode(s.cancellationTemporaryStride == 0, "query reference excludes cancellation frames")
+	ret new Arm64Code
+}
+fn queryCleanupText(offset:int64, result:int64, symbol:string) string
+{
+	ret "  str x0, [sp, #" + result.str() + "]\n  ldr x0, [sp, #" + offset.str() + "]\n  bl " + symbol + "\n  ldr x0, [sp, #" + result.str() + "]\n"
+}
+fn stringQueryFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	poolText = ""; tupleText = ""; rawExpression = false
+	s = new Arm64State; s.scratchBase = 9; s.scratchStride = 8
+	operand = new Node; operand.value = 7; operand.expectedDepth = 2; operand.typ = new SType; operand.typ.kind = TK.Str
+	reference = ""; index = int64(0)
+	// These assembler controls encode calls without executing runtime operations.
+	for symbol = ["_query.retain", "_query.release", "_mehfn.strConcat", "_mehfn.strCmp", "_mehfn.mapLen", "_mehfn.setLen", "_mehfn.strBytes", "_mehfn.strFromBytes"]
+	{
+		reference += normaliseFunction(program, items, symbol, new Arm64Code, "")
+	}
+	for manual = [false, true]
+	{
+		s.currentSignature = new TestSignature; if manual { s.currentSignature.ownership = "manual" }
+		for owned = [false, true]
+		{
+			operand.text = ""; if owned { operand.text = "owned" }
+			for op = ["+", "==", "!=", "<", "<=", ">", ">="]
+			{
+				n = new Node; n.text = op; n.parts = [operand, operand]
+				code = arm64StringBinaryCode(n, s, 1, op != "+")
+				text = "  mov x0, #7\n  bl _query.retain\n"
+				text += "  str x0, [sp, #136]\n  mov x0, #7\n  str x0, [sp, #144]\n  mov x1, x0\n  ldr x0, [sp, #136]\n"
+				if op == "+" { text += "  bl _mehfn.strConcat\n" }
+				else
+				{
+					condition = "eq"
+					match op { case "!=": condition = "ne"; case "<": condition = "lt"; case "<=": condition = "le"; case ">": condition = "gt"; case ">=": condition = "ge" }
+					text += "  bl _mehfn.strCmp\n  cmp w0, #0\n  cset x0, " + condition + "\n"
+				}
+				text += queryCleanupText(136, 152, "_mehfn.strRelease")
+				if owned { text += queryCleanupText(144, 152, "_query.release") }
+				requireCode(code.complete and s.error == "", "string operations retain structured owners")
+				reference += normaliseFunction(program, items, "_query_binary_" + index.str(), code, text); index += 1
+			}
+		}
+	}
+	for kind = [TK.Str, TK.List, TK.Map, TK.Set]
+	{
+		operand.typ.kind = kind; operand.text = "owned"
+		for capacity = [false, true]
+		{
+			if capacity and kind != TK.List { continue }
+			for tracked = [false, true]
+			{
+				s.tsanUserFunction = tracked; s.nextLabel = 4000000 + index * 10
+				empty = "Lmeh" + s.nextLabel.str(); done = "Lmeh" + (s.nextLabel + 1).str()
+				code:Arm64Code = nil
+				if kind == TK.Str { code = arm64StringLengthCode(operand, s, 1) }
+				else { code = arm64CollectionQueryCode(operand, s, 1, capacity) }
+				text = "  mov x0, #7\n  str x0, [sp, #136]\n"
+				if kind == TK.Map { text += "  bl _mehfn.mapLen\n" }
+				else if kind == TK.Set { text += "  bl _mehfn.setLen\n" }
+				else
+				{
+					offset = int64(8); if capacity { offset = 16 }; if kind == TK.Str { offset = 24 }
+					text += "  cbz x0, " + empty + "\n"
+					if tracked and kind == TK.List
+					{
+						text += "  add x13, x0, #" + offset.str() + "\n  str x0, [sp, #0]\n  mov x0, x13\n  bl _meh.tsan.read8.bridge\n  ldr x0, [sp, #0]\n  ldr x0, [x13]\n"
+					}
+					else { text += "  ldr x0, [x0, #" + offset.str() + "]\n" }
+					text += "  b " + done + "\n" + empty + ":\n  mov x0, #0\n" + done + ":\n"
+				}
+				text += queryCleanupText(136, 144, "_query.release")
+				requireCode(code.complete and s.error == "", "queries retain structured header and temporary cleanup")
+				reference += normaliseFunction(program, items, "_query_length_" + index.str(), code, text); index += 1
+			}
+		}
+	}
+	s.tsanUserFunction = false
+	operand.typ.kind = TK.Str; operand.text = "owned"
+	code = arm64StringBytesCode(operand, s, 1)
+	text = "  mov x0, #7\n  str x0, [sp, #136]\n  bl _mehfn.strBytes\n" + queryCleanupText(136, 144, "_query.release")
+	reference += normaliseFunction(program, items, "_query_bytes", code, text)
+	for full = [false, true]
+	{
+		for tracked = [false, true]
+		{
+			s.tsanUserFunction = tracked; s.nextLabel = 4100000 + index
+			n = new Node; operand.typ.kind = TK.List; n.parts = [operand]
+			text = "  mov x0, #7\n  str x0, [sp, #136]\n"
+			if full
+			{
+				empty = "Lmehempty" + s.nextLabel.str(); done = "Lmehlen" + s.nextLabel.str()
+				text += "  mov x1, #0\n  ldr x0, [sp, #136]\n  cbz x0, " + empty + "\n"
+				if tracked { text += "  add x13, x0, #8\n  str x0, [sp, #0]\n  mov x0, x13\n  bl _meh.tsan.read8.bridge\n  ldr x0, [sp, #0]\n  ldr x2, [x13]\n" }
+				else { text += "  ldr x2, [x0, #8]\n" }
+				text += "  b " + done + "\n" + empty + ":\n  mov x2, #0\n" + done + ":\n"
+			}
+			else
+			{
+				start = new Node; start.value = 1; start.expectedDepth = 2
+				count = new Node; count.value = 3; count.expectedDepth = 2
+				append(n.parts, start); append(n.parts, count)
+				text += "  mov x0, #1\n  str x0, [sp, #144]\n  mov x0, #3\n  mov x2, x0\n  ldr x1, [sp, #144]\n"
+			}
+			text += "  ldr x0, [sp, #136]\n  bl _mehfn.strFromBytes\n  str x0, [sp, #144]\n"
+			text += "  mov x9, sp\n  add x9, x9, #136\n  ldr x0, [x9]\n  str xzr, [x9]\n  bl _query.release\n  ldr x0, [sp, #144]\n"
+			code = arm64StringFromBytesCode(n, s, 1)
+			requireCode(code.complete and s.error == "", "byte conversions retain structured operands and hooks")
+			reference += normaliseFunction(program, items, "_query_from_bytes_" + index.str(), code, text); index += 1
+		}
+	}
+	requireCode(arm64PreserveTemporaryResultCode(nil, 0, 8, s) == nil and arm64PreserveTemporaryResultCode(new Arm64Code, 0, 8, s) == nil, "empty cleanup emits no stack operations")
+	rawExpression = true
+	requireCode(!arm64StringLengthCode(operand, s, 1).complete and !arm64CollectionQueryCode(operand, s, 1, false).complete, "queries preserve incomplete operands")
+	rawExpression = false
+	ret reference
+}

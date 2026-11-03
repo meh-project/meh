@@ -1,0 +1,292 @@
+@mod deflate
+
+// DynTrees holds the dynamic Huffman code tables built from a deflate block
+// header.
+class DynTrees
+{
+	litLen:[]int64
+	litCode:[]int64
+	maxLit:int64
+	distLen:[]int64
+	distCode:[]int64
+	maxDist:int64
+	blLen:[]int64
+	blCode:[]int64
+	maxBl:int64
+	litClen:[]int64
+	distClen:[]int64
+}
+
+// BuildTrees constructs the three Huffman trees for a block from the token
+// frequencies, including the code-length tree and the length lists (with their
+// sentinel) used to transmit them.
+fn BuildTrees(litFreq:[]int64, distFreq:[]int64, scratch:DeflateScratch) DynTrees
+{
+	t = new DynTrees
+	ll, lc = BuildHuffman(litFreq, 286, 15, scratch)
+	t.litLen = ll
+	t.litCode = lc
+	t.maxLit = 285
+	for t.maxLit > 0 and t.litLen[t.maxLit] == 0
+	{
+		t.maxLit = t.maxLit - 1
+	}
+	dl, dc = BuildHuffman(distFreq, 30, 15, scratch)
+	t.distLen = dl
+	t.distCode = dc
+	t.maxDist = 29
+	for t.maxDist > 0 and t.distLen[t.maxDist] == 0
+	{
+		t.maxDist = t.maxDist - 1
+	}
+	t.litClen = new([]int64)
+	for i = 0; i <= t.maxLit; i += 1
+	{
+		append(t.litClen, t.litLen[i])
+	}
+	append(t.litClen, -1)
+	t.distClen = new([]int64)
+	for i = 0; i <= t.maxDist; i += 1
+	{
+		append(t.distClen, t.distLen[i])
+	}
+	append(t.distClen, -1)
+	blFreq = ScanTree(t.litClen, t.maxLit)
+	dbl = ScanTree(t.distClen, t.maxDist)
+	for i = 0; i < 19; i += 1
+	{
+		blFreq[i] = blFreq[i] + dbl[i]
+	}
+	blLen, blCode = BuildHuffman(blFreq, 19, 7, scratch)
+	t.blLen = blLen
+	t.blCode = blCode
+	blOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+	t.maxBl = 18
+	for t.maxBl >= 3 and t.blLen[blOrder[t.maxBl]] == 0
+	{
+		t.maxBl = t.maxBl - 1
+	}
+	if t.maxBl < 3
+	{
+		t.maxBl = 3
+	}
+	ret t
+}
+
+// FixedLitLen is the bit length of a symbol's code in the fixed tree.
+fn FixedLitLen(sym:int64) int64
+{
+	if sym < 144
+	{
+		ret 8
+	}
+	if sym < 256
+	{
+		ret 9
+	}
+	if sym < 280
+	{
+		ret 7
+	}
+	ret 8
+}
+
+// FixedBits is the exact byte size of the token stream under the fixed trees,
+// including the block header and end-of-block symbol.
+fn FixedBits(tokens:[]int64, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64) int64
+{
+	bits = 3
+	items = rawLoadPtr(rawAddr(tokens), 24)
+	for i = 0; i < len(tokens); i += 1
+	{
+		packed = rawLoad64(items, i * 8)
+		sym = packed & 511
+		bits = bits + FixedLitLen(sym)
+		if sym >= 257
+		{
+			dist = (packed >> 18) & 65535
+			lc = sym - 257
+			bits = bits + lextra[lc]
+			dc = (packed >> 34) & 31
+			bits = bits + 5 + dextra[dc]
+		}
+	}
+	bits = bits + 7
+	ret (bits + 7) / 8
+}
+
+// SendTreeBits counts the bits SendTree would emit for a tree's code lengths,
+// mirroring its run-length logic exactly.
+fn SendTreeBits(blLen:[]int64, clengths:[]int64, maxCode:int64) int64
+{
+	bits = 0
+	prevlen = -1
+	nextlen = clengths[0]
+	count = 0
+	maxCount = 7
+	minCount = 4
+	if nextlen == 0
+	{
+		maxCount = 138
+		minCount = 3
+	}
+	for n = 0; n <= maxCode; n += 1
+	{
+		curlen = nextlen
+		nextlen = clengths[n + 1]
+		count = count + 1
+		if count < maxCount and curlen == nextlen
+		{
+			continue
+		}
+		if count < minCount
+		{
+			bits = bits + blLen[curlen] * count
+		}
+		else if curlen != 0
+		{
+			if curlen != prevlen
+			{
+				bits = bits + blLen[curlen]
+				count = count - 1
+			}
+			bits = bits + blLen[16] + 2
+		}
+		else if count <= 10
+		{
+			bits = bits + blLen[17] + 3
+		}
+		else
+		{
+			bits = bits + blLen[18] + 7
+		}
+		count = 0
+		prevlen = curlen
+		if nextlen == 0
+		{
+			maxCount = 138
+			minCount = 3
+		}
+		else if curlen == nextlen
+		{
+			maxCount = 6
+			minCount = 3
+		}
+		else
+		{
+			maxCount = 7
+			minCount = 4
+		}
+	}
+	ret bits
+}
+
+// DynamicBits is the exact byte size of the token stream under the dynamic
+// trees, including the block header, both transmitted trees and the
+// end-of-block symbol.
+fn DynamicBits(tokens:[]int64, t:DynTrees, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64) int64
+{
+	bits = 3 + 5 + 5 + 4 + (t.maxBl + 1) * 3
+	items = rawLoadPtr(rawAddr(tokens), 24)
+	bits = bits + SendTreeBits(t.blLen, t.litClen, t.maxLit)
+	bits = bits + SendTreeBits(t.blLen, t.distClen, t.maxDist)
+	for i = 0; i < len(tokens); i += 1
+	{
+		packed = rawLoad64(items, i * 8)
+		sym = packed & 511
+		bits = bits + t.litLen[sym]
+		if sym >= 257
+		{
+			dist = (packed >> 18) & 65535
+			lc = sym - 257
+			bits = bits + lextra[lc]
+			dc = (packed >> 34) & 31
+			bits = bits + t.distLen[dc] + dextra[dc]
+		}
+	}
+	bits = bits + t.litLen[256]
+	ret (bits + 7) / 8
+}
+
+// EmitDynamicTokens writes the token stream as one dynamic-Huffman block with
+// the prebuilt trees. The block header is included; the stream is NOT
+// byte-aligned after the block.
+fn EmitDynamicTokens(w:BitWriter, tokens:[]int64, t:DynTrees, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64, bfinal:int64)
+{
+	blOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+	w.bits(bfinal, 1)
+	w.bits(2, 2)
+	w.bits(t.maxLit - 256, 5)
+	w.bits(t.maxDist, 5)
+	w.bits(t.maxBl - 3, 4)
+	for i = 0; i <= t.maxBl; i += 1
+	{
+		w.bits(t.blLen[blOrder[i]], 3)
+	}
+	SendTree(w, t.blCode, t.blLen, t.litClen, t.maxLit)
+	SendTree(w, t.blCode, t.blLen, t.distClen, t.maxDist)
+	items = rawLoadPtr(rawAddr(tokens), 24)
+	for i = 0; i < len(tokens); i += 1
+	{
+		packed = rawLoad64(items, i * 8)
+		sym = packed & 511
+		if sym < 256
+		{
+			w.bits(t.litCode[sym], t.litLen[sym])
+		}
+		else
+		{
+			dist = (packed >> 18) & 65535
+			length = ((packed >> 9) & 511) + 3
+			lc = sym - 257
+			dc = (packed >> 34) & 31
+			w.token(t.litCode[sym], t.litLen[sym], length - lbase[lc], lextra[lc], t.distCode[dc], t.distLen[dc], dist - dbase[dc], dextra[dc])
+		}
+	}
+	w.bits(t.litCode[256], t.litLen[256])
+}
+
+// StoredRange writes data[start:blockEnd] as stored blocks, splitting ranges
+// above DEFLATE's 65535-byte limit and aligning each block's length fields.
+fn StoredRange(w:BitWriter, data:[]byte, start:int64, blockEnd:int64, bfinal:int64)
+{
+	if start == blockEnd
+	{
+		w.bits(bfinal, 1)
+		w.bits(0, 2)
+		w.align()
+		w.bits(0, 8)
+		w.bits(0, 8)
+		w.bits(0xFF, 8)
+		w.bits(0xFF, 8)
+		ret
+	}
+	pos = start
+	for pos < blockEnd
+	{
+		chunk = blockEnd - pos
+		if chunk > 65535
+		{
+			chunk = 65535
+		}
+		last = pos + chunk >= blockEnd
+		flag = 0
+		if last
+		{
+			flag = bfinal
+		}
+		w.bits(flag, 1)
+		w.bits(0, 2)
+		w.align()
+		w.bits(chunk & 0xFF, 8)
+		w.bits((chunk >> 8) & 0xFF, 8)
+		w.bits((~chunk) & 0xFF, 8)
+		w.bits(((~chunk) >> 8) & 0xFF, 8)
+		w.rawBytes(data, pos, chunk)
+		pos = pos + chunk
+	}
+}
+
+// deflate compresses data into a DEFLATE stream in fixed-size blocks, choosing
+// the smallest of the stored, fixed-Huffman and dynamic-Huffman representations
+// per block, so incompressible runs fall back to stored blocks like zlib's.

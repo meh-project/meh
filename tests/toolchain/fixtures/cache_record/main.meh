@@ -1,0 +1,221 @@
+@mod mehc
+@dot os
+@dot strings
+@inc binary
+@inc crypto
+@inc test
+
+fn must(ok:bool) { if !ok { eprintln("cache record fixture setup failed"); exit(2) } }
+fn prepare(path:string, value:string) { must(Writefile(path, value) == nil) }
+fn identity(value:string) string
+{
+	state = new crypto.Sha256
+	cacheDigestField(state, value)
+	ret cacheDigestFinish(state)
+}
+fn makeRecord(value:string) BuildCacheRecord
+{
+	record = new BuildCacheRecord
+	record.identity = identity(value)
+	record.artifact = strbytes("artifact-" + value)
+	record.assembly = strbytes("assembly-" + value + "\n")
+	record.header = strbytes("header-" + value + "\n")
+	ret record
+}
+mut GuardCalls:int64
+mut GuardDeclined:bool
+fn publicationGuard(source:string, destination:string) error
+{
+	GuardCalls += 1
+	if GuardDeclined { ret error("executing image changed") }
+	if source == "" and destination == "" { ret nil }
+	ret Rename(source, destination)
+}
+fn guardPublicationChecks(t:test.Tester, root:string, executable:string)
+{
+	resetFault(0); GuardCalls = 0; GuardDeclined = false
+	path = root + "/guard.entry"; previous = makeRecord("guard-old"); candidate = makeRecord("guard-new")
+	must(writeBuildCacheRecord(path, previous, buildCacheRecordDefaultLimit))
+	before = fileBytes(path); metadata, e = StatInfo(path); must(e == nil)
+	candidate.publicationRename = publicationGuard; GuardDeclined = true
+	t.expect(!writeBuildCacheRecord(path, candidate, buildCacheRecordDefaultLimit), "changed execution identity declines staged record")
+	after, e = StatInfo(path); must(e == nil)
+	t.expect(GuardCalls == 1 and metadata.Inode == after.Inode and binary.Equal(before, fileBytes(path)), "declined guard preserves old record bytes and inode")
+	previous.publicationRename = publicationGuard
+	t.expect(!writeBuildCacheRecord(path, previous, buildCacheRecordDefaultLimit) and GuardCalls == 2, "unchanged record still validates execution identity")
+	GuardDeclined = false
+	t.expect(writeBuildCacheRecord(path, candidate, buildCacheRecordDefaultLimit) and GuardCalls == 3, "stable identity permits complete record publication")
+	loaded = readBuildCacheRecord(path, candidate.identity, buildCacheRecordDefaultLimit)
+	t.expect(sameRecord(loaded, candidate) and loaded.publicationRename == nil, "process-local guard is never serialised")
+	output = root + "/guard-output"; cache = root + "/guard-cache"
+	must(Mkdirall(cache, 0o755) == nil)
+	image = fileBytes(executable); cached = ownedRecord(identity("guard-executable"), image, bytes(0), bytes(0))
+	must(writeBuildCacheRecord(buildCacheRecordPath(cache, "app"), cached, buildCacheRecordDefaultLimit))
+	for present = [false, true]
+	{
+		if present { putBytes(output, image, 0o755) } else { _ = Remove(output) }
+		GuardDeclined = true; GuardCalls = 0
+		t.expect(!cacheArtifactByIdentity(cache, "app", output, cached.identity, "aarch64-apple-macos15.0", false, false, false, buildCacheRecordDefaultLimit, publicationGuard), "cache hit requires current executing identity")
+		t.expect(GuardCalls == 1 and Exists(output) == present, "rejected hit preserves existing or absent output")
+		GuardDeclined = false
+		t.expect(cacheArtifactByIdentity(cache, "app", output, cached.identity, "aarch64-apple-macos15.0", false, false, false, buildCacheRecordDefaultLimit, publicationGuard), "stable identity permits restore and unchanged-output hit")
+	}
+	GuardCalls = 0; GuardDeclined = false
+}
+fn reject(t:test.Tester, data:[]byte, label:string)
+{
+	record, e = decodeBuildCacheRecord(data)
+	t.expect(e != nil and record == nil, label)
+}
+fn rawRecord(id:string, a:string, b:string, c:string, digest:string, payload:string) []byte
+{
+	ret strbytes(buildCacheRecordMagic + id + "\n" + a + "\n" + b + "\n" + c + "\n" + digest + "\n" + payload)
+}
+fn decoderChecks(t:test.Tester)
+{
+	record = makeRecord("A")
+	record.artifact = bytes(4)
+	record.artifact[0] = 0; record.artifact[1] = 10; record.artifact[2] = 128; record.artifact[3] = 255
+	data, e = encodeBuildCacheRecord(record)
+	must(e == nil)
+	decoded, e = decodeBuildCacheRecord(data)
+	t.expect(e == nil and sameRecord(decoded, record), "all binary payload and sidecars round-trip")
+	for end = 0; end < len(data); end += 1
+	{
+		reject(t, data[0:end], "truncation at " + end.str())
+	}
+	for index = 0; index < len(data); index += 1
+	{
+		changed = bytes(len(data))
+		cacheRecordCopy(changed, 0, data)
+		changed[index] = changed[index] ^ 1
+		reject(t, changed, "corruption at " + index.str())
+	}
+	trailing = bytes(len(data) + 1); cacheRecordCopy(trailing, 0, data)
+	reject(t, trailing, "trailing data rejected")
+	reject(t, strbytes(record.identity), "legacy text key is not a cache record")
+	for value = ["", "00", "01", "-1", "+1", " 1", "1 ", "0x10", "1_0", "9223372036854775808", "99999999999999999999999999999999999999999999999999999999999999999"]
+	{
+		n, ok = cacheRecordLength(value)
+		t.expect(!ok, "malformed length " + value)
+		reject(t, rawRecord(record.identity, value, "0", "0", record.identity, "x"), "malformed encoded length " + value)
+	}
+	for value = ["0", "1", "9223372036854775807"]
+	{
+		n, ok = cacheRecordLength(value)
+		expected, parsed = parseInt(value)
+		t.expect(parsed and ok and n == expected, "bounded decimal length " + value)
+	}
+	reject(t, rawRecord(record.identity, "9223372036854775807", "9223372036854775807", "9223372036854775807", record.identity, "x"), "extreme lengths never overflow or allocate")
+	reject(t, rawRecord(record.identity, "0", "0", "0", record.identity, ""), "empty artifact rejected")
+	for id = ["", record.identity + "0", record.identity[0:63], "A" + record.identity[1:64]]
+	{
+		reject(t, rawRecord(id, "1", "0", "0", record.identity, "x"), "invalid identity width or alphabet")
+		reject(t, rawRecord(record.identity, "1", "0", "0", id, "x"), "invalid digest width or alphabet")
+	}
+	line, next, ok = cacheRecordLine(strbytes(record.identity + "\n"), 0)
+	t.expect(ok and line == record.identity and next == 65, "64-byte line accepted")
+	line, next, ok = cacheRecordLine(strbytes(record.identity + "0\n"), 0)
+	t.expect(!ok, "65-byte line rejected")
+	for offset = [-1, len(data), 9223372036854775807]
+	{
+		line, next, ok = cacheRecordLine(data, offset)
+		t.expect(!ok, "invalid line offset")
+	}
+	for part = 0; part < 3; part += 1
+	{
+		other = makeRecord("A")
+		if part == 0 { other.artifact = record.artifact; other.assembly = strbytes("different") }
+		if part == 1 { other.artifact = record.artifact; other.header = strbytes("different") }
+		if part == 2 { other.identity = identity("different"); other.artifact = record.artifact }
+		t.expect(cacheRecordDigest(other) != cacheRecordDigest(record), "digest binds identity and sidecars")
+	}
+	invalid = makeRecord("A"); invalid.artifact = bytes(0)
+	encoded, e = encodeBuildCacheRecord(invalid)
+	t.expect(e != nil and encoded == nil, "encoder rejects empty artifact")
+	invalid = makeRecord("A"); invalid.identity = "bad"
+	encoded, e = encodeBuildCacheRecord(invalid)
+	t.expect(e != nil and encoded == nil, "encoder rejects invalid identity")
+	encoded, e = encodeBuildCacheRecord(nil)
+	t.expect(e != nil and encoded == nil, "encoder rejects nil record")
+	minimal = makeRecord("minimal"); minimal.header = bytes(0); minimal.assembly = bytes(0)
+	encoded, e = encodeBuildCacheRecord(minimal); must(e == nil)
+	decoded, e = decodeBuildCacheRecord(encoded)
+	t.expect(e == nil and sameRecord(decoded, minimal), "optional sidecars may both be empty")
+}
+fn writerChecks(t:test.Tester, root:string)
+{
+	path = root + "/unit.entry"
+	a = makeRecord("A"); b = makeRecord("B")
+	for mode = [0, 1, 2, 3, 4, 5, 6, 9]
+	{
+		resetFault(0); must(writeBuildCacheRecord(path, a, buildCacheRecordDefaultLimit))
+		resetFault(mode); ObservePath = path; ObserveRecord = a
+		written = writeBuildCacheRecord(path, b, buildCacheRecordDefaultLimit)
+		expected = mode == 0 or mode == 2
+		t.expect(written == expected, "writer result for fault " + mode.str())
+		wanted = a; other = b
+		if expected { wanted = b; other = a }
+		t.expect(sameRecord(readBuildCacheRecord(path, wanted.identity, buildCacheRecordDefaultLimit), wanted), "reader sees one complete generation")
+		t.expect(readBuildCacheRecord(path, other.identity, buildCacheRecordDefaultLimit) == nil, "other identity cannot select committed bytes")
+		t.expect(SawOnlyOld and (Observations == 1 or !expected), "reader at rename boundary sees only old generation")
+		t.expect(!Exists(Temporary), "temporary removed after every publication path")
+		if mode == 2 { t.expect(Writes > 1 and Closes == 1, "successful short writes make progress and close once") }
+		if mode == 1 { t.expect(Closes == 0 and Renames == 0, "failed create neither closes nor renames") }
+		if mode == 3 or mode == 4 or mode == 5 or mode == 9 { t.expect(Closes == 1 and Renames == 0, "write/close failure closes once and never publishes") }
+		if mode == 6 { t.expect(Observations == 1 and Renames == 1, "failed rename retains old complete inode") }
+		resetFault(0)
+		must(writeBuildCacheRecord(path, wanted, buildCacheRecordDefaultLimit))
+		t.expect(Creates == 0 and Writes == 0 and Closes == 0 and Renames == 0, "unchanged publication performs no writes")
+	}
+	for mode = [1, 2, 3, 4, 5, 6, 9]
+	{
+		if mode == 2 { continue }
+		must(Remove(path) == nil)
+		resetFault(mode)
+		t.expect(!writeBuildCacheRecord(path, b, buildCacheRecordDefaultLimit), "failed first publication reports failure")
+		t.expect(readBuildCacheRecord(path, b.identity, buildCacheRecordDefaultLimit) == nil and !Exists(path), "failed first publication remains a miss")
+		t.expect(!Exists(Temporary), "failed first publication removes temporary")
+		resetFault(0); must(writeBuildCacheRecord(path, a, buildCacheRecordDefaultLimit))
+	}
+	resetFault(0)
+	t.expect(!writeBuildCacheRecord(path, nil, buildCacheRecordDefaultLimit), "invalid record is not published")
+	t.expect(Creates == 0 and Renames == 0 and sameRecord(readBuildCacheRecord(path, a.identity, buildCacheRecordDefaultLimit), a), "invalid record leaves old publication untouched")
+	// A colliding old temporary name must never be followed into a committed
+	// inode. Freeze the old clock suffix in the harness to reproduce it.
+	collision = path + ".tmp-" + Pid().str() + "-1"
+	must(Symlink(path, collision) == nil)
+	resetFault(3)
+	t.expect(!writeBuildCacheRecord(path, b, buildCacheRecordDefaultLimit), "partial replacement write fails with an existing temporary alias")
+	t.expect(sameRecord(readBuildCacheRecord(path, a.identity, buildCacheRecordDefaultLimit), a), "temporary symlink cannot corrupt the previous committed generation")
+	Remove(collision)
+	output = root + "/alias-output"
+	resetFault(0); prepare(output, "previous output")
+	collision = output + ".cache-tmp-" + Pid().str() + "-1"
+	must(Symlink(output, collision) == nil)
+	resetFault(3)
+	t.expect(!restoreCachedOutput(output, strbytes("replacement output"), 0o644), "partial restoration write fails with an existing temporary alias")
+	t.expect(str(fileBytes(output)) == "previous output", "temporary symlink cannot corrupt the previous public output")
+	Remove(collision)
+	resetFault(0)
+}
+fn main()
+{
+	root = argv[0]
+	t = new test.Tester
+	decoderChecks(t)
+	readerChecks(t, root)
+	writerChecks(t, root)
+	recordLimitChecks(t, root)
+	nativeSidecarChecks(t, root)
+	callerChecks(t, root, argv[1], argv[2], argv[3], argv[4], argv[5])
+	sharedLibraryChecks(t, root, argv[6], argv[7])
+	artifactKindChecks(t, root, argv[1], argv[6], argv[3])
+	restorationFailureChecks(t, root, argv[3], argv[4], argv[5])
+	large, _ = Getenv("MEH_CACHE_RECORD_LARGE")
+	if large == "1" { largeRecordChecks(t, root) }
+	resetFault(0)
+	guardPublicationChecks(t, root, argv[1])
+	resetFault(0)
+	if t.summary("cache record") != 0 { exit(1) }
+}

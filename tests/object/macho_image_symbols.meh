@@ -1,0 +1,139 @@
+@inc macholink
+@inc object
+@inc os
+
+fn requireSymbols(ok:bool, message:string)
+{
+	if !ok { eprintln("Mach-O image symbols: " + message); exit(1) }
+}
+
+fn imageSymbol(name:string, type:int64, section:int64, value:uint64, descriptor:int64) macholink.ImageSymbol
+{
+	symbol = new macholink.ImageSymbol; symbol.name = name; symbol.type = type
+	symbol.section = section; symbol.value = value; symbol.descriptor = descriptor; ret symbol
+}
+
+fn rejectImageSymbol(label:string, symbol:macholink.ImageSymbol)
+{
+	_, e = macholink.EncodeImageSymbols([symbol], [uint64(0x1000)], [uint64(16)], 1)
+	requireSymbols(e != nil, "accepted " + label)
+}
+
+fn writeSymbolImage(dir:string, dylib:bool, empty:bool)
+{
+	plan = new macholink.SectionPlan
+	text = new macholink.MergedSection; text.segment = "__TEXT"; text.name = "__text"; text.flags = 0x80000400; text.alignment = 2; text.size = 20
+	pointers = new macholink.MergedSection; pointers.segment = "__DATA"; pointers.name = "__data"; pointers.alignment = 3; pointers.size = 160000
+	append(plan.sections, text); append(plan.sections, pointers)
+	options = new macholink.ImageOptions; options.minOS = 15 << 16; options.sdk = 15 << 16
+	base = uint64(0x100000000); name = "executable"
+	if dylib { options.kind = macholink.ImageDylib; options.installName = "symbol-test.dylib"; base = 0; name = "dylib" }
+	if empty { name += ".empty" } else { name += ".full" }
+	for i = 0; i < 16; i += 1 { append(options.uuid, byte(i + 1)) }
+	system = new macholink.ImageDependency; system.name = "/usr/lib/libSystem.B.dylib"; append(options.dependencies, system)
+	placeholder, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), new([]uint64), new([]uint64), 1); requireSymbols(e == nil, "symbol placeholder")
+	options.symbolTable = placeholder
+	header, e = macholink.ImageHeaderSize(plan, ["__TEXT", "__DATA"], options); requireSymbols(e == nil, "symbol image header")
+	layout, e = macholink.PlaceSegments(plan, ["__TEXT", "__DATA"], [int64(0),1], base, 16384, uint64(header + 512)); requireSymbols(e == nil, "symbol image layout")
+	textBase = layout.segments[0].sections[0].address; dataBase = layout.segments[1].sections[0].address
+	options.entryAddress = textBase; answer = textBase + uint64(12)
+	if !empty
+	{
+		symbols = [imageSymbol("symbol-fixture.meh", 0x64, 0, 0, 0), imageSymbol("symbol-fixture.o", 0x66, 0, 0, 0),
+			imageSymbol("_answer", 0x24, 1, answer, 0), imageSymbol("", 0x24, 0, 8, 0), imageSymbol("", 0x64, 0, 0, 0),
+			imageSymbol("_scratch", 14, 2, dataBase, 0), imageSymbol("_entry", 15, 1, textBase, 16), imageSymbol("_answer", 15, 1, answer, 16),
+			imageSymbol("_pointers", 15, 2, dataBase, 16), imageSymbol("_getpid", 1, 0, 0, 256)]
+		table, e = macholink.EncodeImageSymbols(symbols, [textBase, dataBase], [uint64(20),160000], 1); requireSymbols(e == nil, "placed symbols")
+		options.symbolTable = table
+	}
+	// A populated rebase stream also exercises Apple's strip rewrites.
+	data = bytes(160000); rebases = new([]macholink.DyldRebase)
+	segmentSizes = new([]uint64); segment:int64 = 1
+	if !dylib { append(segmentSizes, base); segment = 2 }
+	for placed = layout.segments { append(segmentSizes, placed.virtualSize) }
+	for i = 0; i < 20000; i += 1
+	{
+		for b = 0; b < 8; b += 1 { data[i * 8 + b] = byte((answer >> (b * 8)) & uint64(255)) }
+		rebase = new macholink.DyldRebase; rebase.segment = segment; rebase.offset = dataBase - layout.segments[1].address + uint64(i * 8); append(rebases, rebase)
+	}
+	dyld, e = macholink.EncodeDyldInfo(segmentSizes, 1, rebases, new([]macholink.DyldBind)); requireSymbols(e == nil, "symbol image rebases")
+	exports = new([]object.MachOExport)
+	for label = ["_entry", "_answer", "_pointers"]
+	{
+		export = new object.MachOExport; export.name = label; export.value = textBase - base
+		if label == "_answer" { export.value = answer - base } else if label == "_pointers" { export.value = dataBase - base }
+		append(exports, export)
+	}
+	trie, e = macholink.EncodeExportTrie(exports, 1); requireSymbols(e == nil, "symbol image exports")
+	code = [byte(224),2,128,210,48,0,128,210,1,16,0,212,64,5,128,82,192,3,95,214]
+	encoded, e = macholink.EncodeImage(plan, layout, [code, data], options, 16384, dyld, trie)
+	if e != nil { eprintln(e.str()); exit(1) }
+	requireSymbols(os.Writefile(dir + "/" + name + ".image", str(encoded, 0, len(encoded))) == nil, "write symbol image")
+	// Malformed prepared tables must fail before image allocation.
+	invalid = new macholink.ImageSymbolTable; options.symbolTable = invalid
+	_, e = macholink.ImageHeaderSize(plan, ["__TEXT", "__DATA"], options); requireSymbols(e != nil, "uninitialised table")
+	invalid.strings = [byte(0)]; invalid.locals = -1
+	_, e = macholink.ImageHeaderSize(plan, ["__TEXT", "__DATA"], options); requireSymbols(e != nil, "negative group count")
+	invalid.locals = 0; invalid.definitions = 1
+	_, e = macholink.ImageHeaderSize(plan, ["__TEXT", "__DATA"], options); requireSymbols(e != nil, "mismatched encoded count")
+}
+
+fn main()
+{
+	dir = os.Envstr("MEH_IMAGE_SYMBOL_DIR", ""); requireSymbols(len(dir) > 0, "fixture directory")
+	high = uint64(0x8000000000000000)
+	alias = imageSymbol("_alias", 11, 0, 0, 0); alias.target = "_alpha"
+	symbols = [imageSymbol("_z_import", 1, 0, 0, 256), imageSymbol("same", 14, 1, 0x1004, 0), imageSymbol("_zeta", 15, 2, high + 4, 128),
+		imageSymbol("source.meh", 0x64, 0, 0, 0), imageSymbol("_alpha", 15, 1, 0x1000, 0), imageSymbol("_a_import", 1, 0, 0, 0xfe40),
+		imageSymbol("same", 14, 1, 0x1008, 0), imageSymbol("_alpha", 0x24, 1, 0x1000, 0), imageSymbol("", 0x24, 0, 16, 0),
+		imageSymbol("_absolute", 3, 0, 0xffffffffffffffff, 0), alias, imageSymbol("_exec", 1, 0, 0, 0xff00), imageSymbol("_self", 1, 0, 0, 0),
+		imageSymbol("_private", 31, 2, high, 0), imageSymbol("_local_abs", 2, 0, high, 0), imageSymbol("source.o", 0x66, 0, 0x1234567890, 0)]
+	table, e = macholink.EncodeImageSymbols(symbols, [uint64(0x1000), high], [uint64(16),8], 1)
+	if e != nil { eprintln(e.str()); exit(1) }
+	requireSymbols(table.locals == 7 and table.definitions == 5 and table.undefined == 4 and len(table.symbols) == 256, "group counts")
+	expected = [int64(15),0,11,1,9,12,2,3,4,7,8,13,14,10,5,6]
+	for index, value = expected { requireSymbols(table.indices[index] == value, "original index " + index.str()) }
+	requireSymbols(symbols[0].name == "_z_import" and symbols[1].value == 0x1004 and alias.target == "_alpha" and symbols[5].descriptor == 0xfe40, "inputs changed")
+	requireSymbols(os.Writefile(dir + "/symbols.bin", str(table.symbols, 0, len(table.symbols))) == nil, "write symbols")
+	requireSymbols(os.Writefile(dir + "/strings.bin", str(table.strings, 0, len(table.strings))) == nil, "write strings")
+	empty, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), new([]uint64), new([]uint64), 0)
+	requireSymbols(e == nil and len(empty.symbols) == 0 and len(empty.indices) == 0 and len(empty.strings) == 1 and empty.strings[0] == 0, "empty table")
+	terminal, e = macholink.EncodeImageSymbols([imageSymbol("_end", 15, 1, 0x1010, 0)], [uint64(0x1000)], [uint64(16)], 0)
+	requireSymbols(e == nil and len(terminal.symbols) == 16, "symbol at section end")
+	addresses = new([]uint64); sizes = new([]uint64)
+	for i = 0; i < 255; i += 1 { append(addresses, uint64(0)); append(sizes, uint64(0)) }
+	last, e = macholink.EncodeImageSymbols([imageSymbol("_last", 15, 255, 0, 0)], addresses, sizes, 0)
+	requireSymbols(e == nil and last.symbols[5] == 255, "maximum section ordinal")
+	append(addresses, uint64(0)); append(sizes, uint64(0))
+	_, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), addresses, sizes, 0); requireSymbols(e != nil, "section count overflow")
+	_, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), [uint64(0)], new([]uint64), 0); requireSymbols(e != nil, "mismatched section arrays")
+	_, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), [uint64(0xffffffffffffffff)], [uint64(1)], 0); requireSymbols(e != nil, "section address overflow")
+	for count = [int64(-1), 0x80000000]
+	{
+		_, e = macholink.EncodeImageSymbols(new([]macholink.ImageSymbol), new([]uint64), new([]uint64), count); requireSymbols(e != nil, "invalid library count")
+	}
+	for ordinal = [int64(0),1,253,254,255]
+	{
+		_, e = macholink.EncodeImageSymbols([imageSymbol("_import", 1, 0, 0, ordinal << 8)], new([]uint64), new([]uint64), 253)
+		requireSymbols(e == nil, "valid library ordinal " + ordinal.str())
+	}
+	nilSymbol:macholink.ImageSymbol = nil; rejectImageSymbol("nil", nilSymbol)
+	rejectImageSymbol("empty ordinary name", imageSymbol("", 3, 0, 0, 0))
+	nul = str([byte(0)], 0, 1)
+	requireSymbols(len(nul) == 1 and nul[0] == 0, "binary NUL fixture")
+	rejectImageSymbol("embedded NUL", imageSymbol("bad" + nul + "name", 3, 0, 0, 0))
+	for type = [int64(-1),4,6,8,12,256] { rejectImageSymbol("type", imageSymbol("_bad", type, 0, 0, 0)) }
+	for section = [int64(-1),0,2] { rejectImageSymbol("section", imageSymbol("_bad", 15, section, 0x1000, 0)) }
+	for descriptor = [int64(-1),65536] { rejectImageSymbol("descriptor", imageSymbol("_bad", 3, 0, 0, descriptor)) }
+	for value = [uint64(0xfff),0x1011] { rejectImageSymbol("section value", imageSymbol("_bad", 15, 1, value, 0)) }
+	rejectImageSymbol("local undefined", imageSymbol("_bad", 0, 0, 0, 0))
+	rejectImageSymbol("common in image", imageSymbol("_bad", 1, 0, 4, 0))
+	rejectImageSymbol("missing library", imageSymbol("_bad", 1, 0, 0, 512))
+	rejectImageSymbol("absolute section", imageSymbol("_bad", 3, 1, 0, 0))
+	rejectImageSymbol("missing indirect target", imageSymbol("_bad", 11, 0, 0, 0))
+	badAlias = imageSymbol("_bad", 11, 0, 1, 0); badAlias.target = "_alpha"; rejectImageSymbol("indirect value", badAlias)
+	badAlias = imageSymbol("_bad", 11, 0, 0, 0); badAlias.target = "bad" + nul + "target"; rejectImageSymbol("indirect NUL", badAlias)
+	unwanted = imageSymbol("_bad", 3, 0, 0, 0); unwanted.target = "_alpha"; rejectImageSymbol("unexpected target", unwanted)
+	for dylib = [false, true] { for empty = [false, true] { writeSymbolImage(dir, dylib, empty) } }
+	println("Mach-O image symbol encoding passed")
+}

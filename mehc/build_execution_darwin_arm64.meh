@@ -1,0 +1,290 @@
+@mod mehc
+@dot os
+@inc crypto
+@asm darwin/arm64 "asm/execution_darwin_arm64.s"
+
+const executionMaximumImages:int64 = 4096
+const executionRecordSize:int64 = 64
+const executionRegionSize:int64 = 1272
+const executionSignatureSize:int64 = 56
+const executionStackReserve:int64 = 131072
+class CompilerExecutionCapture { handler:fn (uint64, int64) }
+mut executionHolder:CompilerExecutionCapture = nil
+mut executionStorage:[]byte
+mut executionBaseline:[]byte
+mut executionRegionStorage:[]byte
+mut executionStatStorage:[]byte
+mut executionSignatureStorage:[]byte
+mut executionMainStorage:[]byte
+mut executionDescriptorStorage:[]byte
+mut executionRecords:uint64
+mut executionRegion:uint64
+mut executionStat:uint64
+mut executionSignature:uint64
+mut executionMain:uint64
+mut executionDyld:uint64
+mut executionPid:int32
+mut executionCount:int64
+mut executionExpected:int64
+mut executionFailures:int64
+mut executionMainCount:int64
+mut executionStartEpoch:int64
+mut executionBaselineEpoch:int64
+mut executionBaselineCount:int64
+mut executionStarting:bool
+mut executionAccepted:bool
+mut executionRenameSource:uint64
+mut executionRenameDestination:uint64
+mut executionRenameResult:int64
+mut executionStarted:bool
+
+extern fn mehc_execution_state() uint64
+extern fn mehc_execution_event_address() uint64
+extern fn mehc_execution_capture_address() uint64
+extern fn mehc_execution_active(value:uint64)
+extern fn mehc_execution_signature(fd:int32, data:uint64) int32
+extern fn mehc_execution_close(fd:int32) int32
+extern fn mehc_execution_task() uint32
+extern fn mehc_execution_headroom() uint64
+extern fn mehc_execution_rename(source:uint64, destination:uint64) int64
+extern fn meh_morestack(reserve:int64)
+extern fn pthread_self() uint64
+extern fn getpid() int32
+extern fn csops(pid:int32, operation:uint32, output:uint64, size:uint64) int32
+extern fn proc_pidinfo(pid:int32, flavor:int32, address:uint64, output:uint64, size:int32) int32
+extern fn open(path:uint64, flags:int32) int32
+extern fn fstat(fd:int32, output:uint64) int32
+extern fn task_info(task:uint32, flavor:uint32, output:uint64, count:uint64) int32
+extern fn mach_vm_read_overwrite(task:uint32, address:uint64, size:uint64, output:uint64, count:uint64) int32
+extern fn _dyld_image_count() uint32
+extern fn _dyld_register_func_for_add_image(callback:uint64)
+extern fn _dyld_register_func_for_remove_image(callback:uint64)
+
+@unsafe
+fn executionData(data:[]byte) uint64 { ret rawLoadPtr(rawAddr(data), 24) }
+@unsafe
+fn executionCopy(destination:uint64, source:uint64, count:int64)
+{
+	for i = 0; i < count; i += 1 { rawStore8(destination, i, rawLoad8(source, i)) }
+}
+@unsafe
+fn executionImageUuid(header:uint64, destination:uint64) bool
+{
+	if rawLoad32(header, 0) != 0xfeedfacf or rawLoad32(header, 4) != 0x100000c { ret false }
+	commands = rawLoad32(header, 16); size = rawLoad32(header, 20)
+	if commands > 65536 or size > 8388608 { ret false }
+	offset:int64 = 32; end = 32 + size; found = false
+	for i = int64(0); i < commands; i += 1
+	{
+		if offset + 8 > end { ret false }
+		kind = rawLoad32(header, offset); length = rawLoad32(header, offset + 4)
+		if length < 8 or offset + length > end { ret false }
+		if kind == 0x1b
+		{
+			if length != 24 or found { ret false }
+			executionCopy(destination, header + uint(offset + 8), 16); found = true
+		}
+		offset += length
+	}
+	ret found and offset == end
+}
+
+// The loader read lock pins headers throughout initial callback delivery.
+// Keep capture scalar: buffers and the held callback are allocated beforehand.
+@unsafe
+fn executionCaptureImage(header:uint64)
+{
+	if executionCount >= executionMaximumImages { executionFailures += 1; ret }
+	record = executionRecords + uint(executionCount * executionRecordSize); executionCount += 1
+	if !executionImageUuid(header, record + 16) { executionFailures += 1; ret }
+	rawStore32(record, 4, rawLoad32(header, 12))
+	rawStore32(record, 8, rawLoad32(header, 4))
+	rawStore32(record, 12, rawLoad32(header, 8))
+	if rawLoad32(header, 12) == 2
+	{
+		executionMainCount += 1; rawStore32(record, 0, 1)
+		executionCopy(record + 32, executionMain, 20); ret
+	}
+	if (rawLoad32(header, 24) & 0x80000000) != 0
+	{
+		rawStore32(record, 0, 2); ret
+	}
+	rawStore32(record, 0, 3)
+	if proc_pidinfo(executionPid, 8, header, executionRegion, int32(executionRegionSize)) != executionRegionSize
+	{ executionFailures += 1; ret }
+	start = rawLoadPtr(executionRegion, 80); length = rawLoadPtr(executionRegion, 88)
+	if header < start or header - start >= length { executionFailures += 1; ret }
+	terminated = false
+	for i = 0; i < 1024; i += 1
+	{ if rawLoad8(executionRegion, 248 + i) == 0 { terminated = true; break } }
+	if !terminated { executionFailures += 1; ret }
+	index = executionCount - 1
+	fd:int32 = -1
+	if executionStarting { fd = open(executionRegion + 248, 0x1000000) } // O_CLOEXEC.
+	else { fd = int32(rawLoad64(executionData(executionDescriptorStorage), index * 8)) }
+	if fd < 0 { executionFailures += 1; ret }
+	valid = fstat(fd, executionStat) == 0
+	if valid
+	{
+		valid = rawLoad32(executionStat, 0) == rawLoad32(executionRegion, 96) and
+			rawLoad64(executionStat, 8) == rawLoad64(executionRegion, 104)
+	}
+	if valid
+	{
+		for i = 0; i < executionSignatureSize; i += 1 { rawStore8(executionSignature, i, 0) }
+		rawStore64(executionSignature, 0, rawLoad64(executionRegion, 16))
+		rawStore64(executionSignature, 24, executionSignatureSize)
+		valid = mehc_execution_signature(fd, executionSignature) == 0 and rawLoad32(executionSignature, 52) > 0
+	}
+	if valid
+	{
+		executionCopy(record + 32, executionSignature + 32, 20)
+		rawStore32(record, 52, rawLoad32(executionSignature, 52))
+	}
+	if executionStarting
+	{
+		if valid { rawStore64(executionData(executionDescriptorStorage), index * 8, int64(fd)) }
+		else { _ = mehc_execution_close(fd) }
+	}
+	if !valid { executionFailures += 1 }
+}
+@unsafe
+fn executionMatchesBaseline() bool
+{
+	if executionCount != executionBaselineCount { ret false }
+	baseline = executionData(executionBaseline)
+	for i = 0; i < executionCount * executionRecordSize; i += 1
+	{ if rawLoad8(executionRecords, i) != rawLoad8(baseline, i) { ret false } }
+	ret true
+}
+@unsafe
+fn executionReceive(header:uint64, slide:int64)
+{
+	_ = slide
+	if executionExpected == 0
+	{
+		count = int64(_dyld_image_count())
+		if count < 1 or count >= executionMaximumImages { executionFailures += 1; ret }
+		executionExpected = count + 1
+		executionStartEpoch = rawAtomicLoad64(mehc_execution_state())
+		// dyld is lifetime-pinned and is not part of normal image enumeration.
+		executionCaptureImage(executionDyld)
+	}
+	executionCaptureImage(header)
+	if executionCount != executionExpected { ret }
+	epoch = rawAtomicLoad64(mehc_execution_state())
+	if executionFailures != 0 or executionMainCount != 1 or epoch != executionStartEpoch { ret }
+	if executionStarting { executionBaselineEpoch = epoch; executionAccepted = true; ret }
+	if epoch != executionBaselineEpoch or !executionMatchesBaseline() { ret }
+	executionAccepted = true
+	if executionRenameSource != 0
+	{
+		// The only publication action under the loader lock is this syscall.
+		executionRenameResult = mehc_execution_rename(executionRenameSource, executionRenameDestination)
+	}
+}
+@unsafe
+fn executionCollect(starting:bool, source:uint64, destination:uint64) bool
+{
+	state = mehc_execution_state()
+	if rawAtomicCAS32(state + 32, 0, 1) != 0 { ret false }
+	defer { _ = rawAtomicCAS32(mehc_execution_state() + 32, 1, 0) }
+	// Migration is safe here, before any C loader frame exists. Check again
+	// because an arena migration can first move to another small arena slot.
+	for i = 0; i < 10 and mehc_execution_headroom() < uint(executionStackReserve); i += 1
+	{ meh_morestack(executionStackReserve) }
+	if mehc_execution_headroom() < uint(executionStackReserve) { ret false }
+	executionStarting = starting; executionAccepted = false
+	executionCount = 0; executionExpected = 0; executionFailures = 0; executionMainCount = 0
+	executionRenameSource = source; executionRenameDestination = destination; executionRenameResult = 0
+	for i = 0; i < len(executionStorage); i += 1 { rawStore8(executionRecords, i, 0) }
+	rawStorePtr(state, 24, pthread_self())
+	mehc_execution_active(1)
+	_dyld_register_func_for_add_image(mehc_execution_capture_address())
+	mehc_execution_active(0)
+	ret executionAccepted and executionCount == executionExpected
+}
+
+@unsafe
+fn beginPlatformCompilerExecution()
+{
+	if executionStarted { ret }
+	executionStarted = true
+	compilerExecutionCleanup = cleanupPlatformCompilerExecution
+	compilerExecutionError = error("mapped compiler image identity unavailable")
+	executionPid = getpid()
+	executionMainStorage = bytes(20); executionMain = executionData(executionMainStorage)
+	if csops(executionPid, 5, executionMain, 20) != 0 { ret }
+	taskBytes = bytes(20); countBytes = bytes(4); taskAddress = executionData(taskBytes)
+	rawStore32(executionData(countBytes), 0, 5)
+	if task_info(mehc_execution_task(), 17, taskAddress, executionData(countBytes)) != 0 or rawLoad32(executionData(countBytes), 0) != 5 { ret }
+	if rawLoad32(taskAddress, 16) != 1 or rawLoad64(taskAddress, 8) < 184 { ret }
+	infoBytes = bytes(184); amountBytes = bytes(8); info = executionData(infoBytes)
+	if mach_vm_read_overwrite(mehc_execution_task(), rawLoadPtr(taskAddress, 0), 184, info, executionData(amountBytes)) != 0 or rawLoad64(executionData(amountBytes), 0) != 184 { ret }
+	if rawLoad32(info, 0) < 15 or rawLoad8(info, 24) != 0 or rawLoadPtr(info, 176) == 0 { ret }
+	cacheUuid = bytes(16); executionCopy(executionData(cacheUuid), info + 160, 16)
+	cachePresent = false
+	for value = cacheUuid { if value != 0 { cachePresent = true } }
+	if !cachePresent { ret }
+	executionDyld = rawLoadPtr(info, 32)
+	if executionDyld == 0 { ret }
+	executionStorage = bytes(executionMaximumImages * executionRecordSize); executionRecords = executionData(executionStorage)
+	executionRegionStorage = bytes(executionRegionSize); executionRegion = executionData(executionRegionStorage)
+	executionStatStorage = bytes(144); executionStat = executionData(executionStatStorage)
+	executionSignatureStorage = bytes(executionSignatureSize); executionSignature = executionData(executionSignatureStorage)
+	// Hold mapped provider vnodes for this process lifetime, including after
+	// pathname replacement/unlink. O_CLOEXEC keeps them out of spawned tools.
+	executionDescriptorStorage = bytes(executionMaximumImages * 8)
+	for i = 0; i < executionMaximumImages; i += 1 { rawStore64(executionData(executionDescriptorStorage), i * 8, -1) }
+	executionHolder = new CompilerExecutionCapture; executionHolder.handler = executionReceive
+	rawStorePtr(mehc_execution_state(), 8, rawAddr(executionHolder) + 8)
+	_dyld_register_func_for_remove_image(mehc_execution_event_address())
+	_dyld_register_func_for_add_image(mehc_execution_event_address())
+	if !executionCollect(true, 0, 0)
+	{
+		for i = 0; i < executionMaximumImages; i += 1
+		{
+			fd = rawLoad64(executionData(executionDescriptorStorage), i * 8)
+			if fd >= 0
+			{
+				_ = mehc_execution_close(int32(fd))
+				rawStore64(executionData(executionDescriptorStorage), i * 8, -1)
+			}
+		}
+		ret
+	}
+	executionBaselineCount = executionCount
+	executionBaseline = bytes(executionCount * executionRecordSize)
+	executionCopy(executionData(executionBaseline), executionRecords, len(executionBaseline))
+	digest = new crypto.Sha256
+	cacheDigestField(digest, "meh-executing-darwin-arm64-v1-cdhash20-cacheuuid16")
+	cacheDigestBytes(digest, cacheUuid); cacheDigestBytes(digest, executionBaseline)
+	compilerExecutionDigest = cacheDigestFinish(digest); compilerExecutionError = nil
+}
+@unsafe
+fn renamePlatformCompilerExecution(source:string, destination:string) error
+{
+	if compilerExecutionError != nil { ret compilerExecutionError }
+	if (source == "") != (destination == "") { ret error("invalid guarded cache rename") }
+	for path = [source, destination]
+	{ for value = strbytes(path) { if value == 0 { ret error("NUL in guarded cache path") } } }
+	from:uint64; to:uint64
+	if source != "" { from = rawLoadPtr(rawAddr(source), 8); to = rawLoadPtr(rawAddr(destination), 8) }
+	if !executionCollect(false, from, to) { ret error("compiler image identity changed; cache publication declined") }
+	if executionRenameResult != 0 { ret error("guarded cache rename failed (errno " + (-executionRenameResult).str() + ")") }
+	ret nil
+}
+@unsafe
+fn cleanupPlatformCompilerExecution()
+{
+	mehc_execution_active(0)
+	rawStorePtr(mehc_execution_state(), 8, 0)
+	for i = 0; i < len(executionDescriptorStorage) / 8; i += 1
+	{
+		fd = rawLoad64(executionData(executionDescriptorStorage), i * 8)
+		if fd >= 0 { _ = mehc_execution_close(int32(fd)) }
+	}
+	executionHolder = nil; executionStorage = nil; executionBaseline = nil
+	executionRegionStorage = nil; executionStatStorage = nil; executionSignatureStorage = nil
+	executionMainStorage = nil; executionDescriptorStorage = nil
+}

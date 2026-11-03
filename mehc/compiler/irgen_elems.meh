@@ -1,0 +1,515 @@
+@mod compiler
+
+extend class IrGen
+{
+	// listLength accepts nil lists. A missing map key has the zero value for a
+	// list, which is nil and therefore has length zero, just as in Go.
+	fn listLength(list:string) string
+	{
+		nilLabel = self.newLabel("list.len.nil")
+		valueLabel = self.newLabel("list.len.value")
+		doneLabel = self.newLabel("list.len.done")
+		isNil = self.temp()
+		self.emit("  " + isNil + " = icmp eq ptr " + list + ", null")
+		self.emit("  br i1 " + isNil + ", label %" + nilLabel + ", label %" + valueLabel)
+		self.emitBlock(valueLabel)
+		field = self.temp()
+		self.emit("  " + field + " = getelementptr inbounds nuw %meh.list, ptr " + list + ", i32 0, i32 1")
+		length = self.temp()
+		self.emit("  " + length + " = load i64, ptr " + field + ", align 8")
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nilLabel)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi i64 [ 0, %" + nilLabel + " ], [ " + length + ", %" + valueLabel + " ]")
+		ret result
+	}
+
+	// listCapacity treats nil as an empty list, just like listLength.
+	fn listCapacity(list:string) string
+	{
+		nilLabel = self.newLabel("list.cap.nil")
+		valueLabel = self.newLabel("list.cap.value")
+		doneLabel = self.newLabel("list.cap.done")
+		isNil = self.temp()
+		self.emit("  " + isNil + " = icmp eq ptr " + list + ", null")
+		self.emit("  br i1 " + isNil + ", label %" + nilLabel + ", label %" + valueLabel)
+		self.emitBlock(valueLabel)
+		field = self.temp()
+		self.emit("  " + field + " = getelementptr inbounds nuw %meh.list, ptr " + list + ", i32 0, i32 2")
+		capacity = self.temp()
+		self.emit("  " + capacity + " = load i64, ptr " + field + ", align 8")
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nilLabel)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi i64 [ 0, %" + nilLabel + " ], [ " + capacity + ", %" + valueLabel + " ]")
+		ret result
+	}
+
+	// loadListWord widens packed bytes without reading beyond their backing
+	// allocation; other list elements retain their word-sized representation.
+	fn loadListWord(items:string, index:string, listType:SType) string
+	{
+		slot = self.temp()
+		value = self.temp()
+		if self.isByteList(listType)
+		{
+			self.emit("  " + slot + " = getelementptr i8, ptr " + items + ", i64 " + index)
+			self.emit("  " + value + " = load i8, ptr " + slot + ", align 1")
+			wide = self.temp()
+			self.emit("  " + wide + " = zext i8 " + value + " to i64")
+			ret wide
+		}
+		self.emit("  " + slot + " = getelementptr i64, ptr " + items + ", i64 " + index)
+		self.emit("  " + value + " = load i64, ptr " + slot + ", align 8")
+		ret value
+	}
+
+	fn listWord(v:ExprValue) string
+	{
+		// List slots store words, including the zero word for a nil reference.
+		// A literal nil has LLVM pointer spelling until it is lowered here.
+		if v.typ.kind == TK.Nil { ret "0" }
+		if v.typ.kind == TK.Interface
+		{
+			// Box the fat pointer so the list slot can hold it as an i64.
+			box = self.temp()
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 16)")
+			self.emit("  " + box + " = inttoptr i64 " + raw + " to ptr")
+			cast = self.temp()
+			self.emit("  " + cast + " = bitcast ptr " + box + " to ptr")
+			self.emit("  store %meh.iface " + v.value + ", ptr " + cast + ", align 8")
+			self.emitInterfaceRetain(v.value)
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + box + " to i64")
+			ret r
+		}
+		if v.typ.kind == TK.Tuple
+		{
+			value = v.value
+			if self.isManagedTuple(v.typ) and !v.owned
+			{
+				value = self.secureManagedTuple(value, v.typ)
+			}
+			bytes = self.tupleListBoxWords(v.typ) * 8
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + bytes.str() + ")")
+			box = self.temp()
+			self.emit("  " + box + " = inttoptr i64 " + raw + " to ptr")
+			self.emit("  store " + self.llvmType(v.typ) + " " + value + ", ptr " + box + ", align 8")
+			word = self.temp()
+			self.emit("  " + word + " = ptrtoint ptr " + box + " to i64")
+			ret word
+		}
+		if v.typ.kind == TK.Str or v.typ.kind == TK.Err or v.typ.kind == TK.List or v.typ.kind == TK.Struct or v.typ.kind == TK.Map or v.typ.kind == TK.Set
+			or v.typ.kind == TK.Chan or v.typ.kind == TK.Mutex or v.typ.kind == TK.WaitGroup or v.typ.kind == TK.Buffer
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + v.value + " to i64")
+			ret r
+		}
+		if v.typ.kind == TK.Float
+		{
+			r = self.temp()
+			self.emit("  " + r + " = bitcast double " + v.value + " to i64")
+			ret r
+		}
+		if v.typ.kind == TK.Bool
+		{
+			r = self.temp()
+			self.emit("  " + r + " = zext i1 " + v.value + " to i64")
+			ret r
+		}
+		if v.typ.kind == TK.Invalid
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + v.value + " to i64")
+			ret r
+		}
+		ret v.value
+	}
+
+	// unboxListWord converts a raw i64 list slot back to a typed value for
+	// interface elements (the box holds a retained fat pointer).
+	fn unboxListWord(v:string, et:SType) ExprValue
+	{
+		if et.kind == TK.Interface
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			f = self.temp()
+			self.emit("  " + f + " = load %meh.iface, ptr " + p + ", align 8")
+			ev = new ExprValue(f, et)
+			ret ev
+		}
+		if et.kind == TK.Tuple
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			tuple = self.temp()
+			self.emit("  " + tuple + " = load " + self.llvmType(et) + ", ptr " + p + ", align 8")
+			ret new ExprValue(tuple, et)
+		}
+		if et.kind == TK.Buffer or et.kind == TK.Mutex or et.kind == TK.WaitGroup
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			ret new ExprValue(p, et)
+		}
+		ret new ExprValue(v, makeType(TK.Int))
+	}
+
+	fn elementTypeName(t:SType) string
+	{
+		if t.kind == TK.Buffer { ret "buffer" }
+		if t.kind == TK.Mutex { ret "mutex" }
+		if t.kind == TK.WaitGroup { ret "waitgroup" }
+		if t.kind == TK.Str
+		{
+			ret "string"
+		}
+		if t.kind == TK.Float
+		{
+			ret "float64"
+		}
+		if t.kind == TK.Bool
+		{
+			ret "bool"
+		}
+		if t.kind == TK.Interface
+		{
+			ret t.name
+		}
+		if t.kind == TK.Tuple
+		{
+			ret t.name
+		}
+		ret "int64"
+	}
+
+	// listElemTypeName returns the element type name of a list type, handling
+	// both typed (list:string) and inferred (from genListNew) spellings.
+	fn listElemTypeName(t:SType) string
+	{
+		if t.kind == TK.List
+		{
+			et = listElementType(t)
+			if len(et) > 0
+			{
+				ret et
+			}
+			ret t.name
+		}
+		ret t.name
+	}
+
+	// Tuple elements live in individual heap boxes while list slots remain one
+	// word wide. Overallocating each lane to a word safely covers LLVM padding.
+	fn tupleListBoxWords(t:SType) int64
+	{
+		if t.kind != TK.Tuple { ret 1 }
+		count = int64(0)
+		for element = self.tupleElementTypes(t)
+		{
+			if element.kind == TK.Tuple { count += self.tupleListBoxWords(element) }
+			else if element.kind == TK.Interface { count += 2 }
+			else { count += 1 }
+		}
+		if count < 1 { ret 1 }
+		ret count
+	}
+
+	// listElemType resolves the element SType of a list value, using the
+	// analyser-visible type name when available.
+	fn listElemType(t:SType) SType
+	{
+		if t.kind == TK.List
+		{
+			et = listElementType(t)
+			if len(et) > 0 and StrHasPrefix(et, "iface:")
+			{
+				ifaceName = str(strbytes(et), 6, len(et) - 6)
+				if self.isInterfaceType(ifaceName)
+				{
+					ret new SType(TK.Interface, 0, ifaceName)
+				}
+			}
+			if len(et) > 0 and StrHasPrefix(et, "fn:")
+			{
+				ret new SType(TK.Interface, 0, et)
+			}
+		}
+		ret self.typeFromTypeName(self.listElemTypeName(t))
+	}
+
+	fn isByteList(t:SType) bool
+	{
+		et = self.listElemType(t)
+		ret t.kind == TK.List and et.kind == TK.UInt and et.width == 8
+	}
+
+	// isRefCounted reports whether a type's value is a managed object.
+	fn isRefCounted(t:SType) bool
+	{
+		if t.kind == TK.Str or t.kind == TK.Err or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set
+		{
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			ret self.structIsClass(t)
+		}
+		ret false
+	}
+
+	// needsArgRetain reports whether a borrowed value of type t must be
+	// retained at a call site before being passed, mirroring the C++ driver's
+	// needsArgRetain: the callee releases its parameters, so a borrowed
+	// argument needs a retain to stay alive through the call. Interfaces
+	// (including function values) are refcounted via their itab deallocator.
+	fn needsArgRetain(t:SType) bool
+	{
+		if self.isManagedScalarTuple(t) { ret true }
+		if t.kind == TK.Interface
+		{
+			ret true
+		}
+		ret self.isRefCounted(t)
+	}
+
+	// structIsClass reports whether a struct type is a class (reference
+	// counted, with a deallocator) rather than a plain value struct.
+	fn structIsClass(t:SType) bool
+	{
+		info, has = self.structs[t.name]
+		if has and info.isClass
+		{
+			ret true
+		}
+		ret false
+	}
+
+	// Collection slots store the representation emitted by this backend, not
+	// the source-language width. mehc canonicalises every integer to i64 and
+	// every float to double, so using SType.width here would make (for example)
+	// a map[int32] allocate four-byte slots while its stores and loads access
+	// eight bytes. That lets the runtime overwrite the following slot and is
+	// especially easy to expose on x86_64.
+	fn elementSize(t:SType) int64
+	{
+		if t.kind == TK.Interface
+		{
+			ret 16
+		}
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float
+		{
+			ret 8
+		}
+		if t.kind == TK.Bool
+		{
+			ret 1
+		}
+		ret 8
+	}
+
+	// Maps and channels copy aggregate values as raw bytes. Unlike list tuples,
+	// which are boxed into one-word slots, these collections use inline layout.
+	fn inlineAggregateElementSize(t:SType) int64
+	{
+		if t.kind != TK.Tuple { ret self.elementSize(t) }
+		offset = int64(0)
+		aggregateAlign = int64(1)
+		for element = self.tupleElementTypes(t)
+		{
+			fieldAlign = int64(8)
+			if element.kind == TK.Bool { fieldAlign = 1 }
+			if fieldAlign > aggregateAlign { aggregateAlign = fieldAlign }
+			offset = ((offset + fieldAlign - 1) / fieldAlign) * fieldAlign
+			offset += self.inlineAggregateElementSize(element)
+		}
+		ret ((offset + aggregateAlign - 1) / aggregateAlign) * aggregateAlign
+	}
+
+	// mapElementRelease returns the name of a synthesised release stub for map
+	// keys/values of a refcounted element type, emitting the stub on first use;
+	// non-managed elements get a null release function.
+	// isReleasableElement reports whether a collection element needs a release
+	// stub: refcounted values, and plain structs and unions whose managed
+	// fields and allocation must be reclaimed through their deallocator.
+	fn isReleasableElement(t:SType) bool
+	{
+		if t.kind == TK.Err or t.kind == TK.Chan or t.kind == TK.Buffer or t.kind == TK.Mutex or t.kind == TK.WaitGroup or t.kind == TK.Tuple { ret true }
+		if self.isRefCounted(t)
+		{
+			ret true
+		}
+		if t.kind == TK.Interface
+		{
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, has = self.structs[t.name]
+			if has and !info.isClass
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	fn mapElementRelease(elementType:SType) string
+	{
+		ret self.collectionElementRelease("map", elementType, true)
+	}
+
+	// listElementRelease returns a release function name for a managed element
+	// type, or "null" for scalars. Reuses the map release stub mechanism.
+	fn listElementRelease(elementType:SType) string
+	{
+		ret self.collectionElementRelease("list", elementType, false)
+	}
+
+	fn setElementRelease(elementType:SType) string
+	{
+		ret self.collectionElementRelease("set", elementType, true)
+	}
+
+	fn channelElementRelease(elementType:SType) string
+	{
+		ret self.collectionElementRelease("channel", elementType, true)
+	}
+
+	fn collectionElementRelease(collection:string, elementType:SType, dereference:bool) string
+	{
+		// List tuples use boxed slots; maps and channels use inline aggregates.
+		if elementType.kind == TK.Tuple and collection != "list" and collection != "map" and collection != "channel" { ret "null" }
+		if !self.isReleasableElement(elementType)
+		{
+			ret "null"
+		}
+		key = collection + "_" + self.typeKeyForRelease(elementType)
+		existing, has = self.elementReleases[key]
+		if has
+		{
+			ret existing
+		}
+		name = "@" + collection + "_release_" + key
+		self.elementReleases[key] = name
+		// Maps and sets pass a slot pointer to their callbacks; lists pass the
+		// stored value directly. The stub generator keeps that ABI distinction
+		// explicit while the naming and caching stay canonical.
+		self.emitReleaseStub(name, elementType, dereference)
+		ret name
+	}
+
+	fn typeKeyForRelease(t:SType) string
+	{
+		if t.kind == TK.Str
+		{
+			ret "string"
+		}
+		if t.kind == TK.Int
+		{
+			ret "int" + t.width.str()
+		}
+		if t.kind == TK.UInt
+		{
+			ret "uint" + t.width.str()
+		}
+		if t.kind == TK.Float
+		{
+			ret "float" + t.width.str()
+		}
+		if t.kind == TK.Bool
+		{
+			ret "bool"
+		}
+		if t.kind == TK.List
+		{
+			ret "list_" + self.typeKeyForRelease(self.typeFromTypeName(listElementType(t)))
+		}
+		if t.kind == TK.Chan
+		{
+			ret "chan_" + self.typeKeyForRelease(self.typeFromTypeName(chanElementType(t)))
+		}
+		if t.kind == TK.Map
+		{
+			ret "map_" + self.typeKeyForRelease(self.typeFromTypeName(mapKeyType(t))) + "_" + self.typeKeyForRelease(self.typeFromTypeName(mapValueType(t)))
+		}
+		if t.kind == TK.Set
+		{
+			ret "set_" + self.typeKeyForRelease(self.typeFromTypeName(setElementType(t)))
+		}
+		if t.kind == TK.Interface
+		{
+			ret "iface"
+		}
+		if t.kind == TK.Err
+		{
+			ret "error"
+		}
+		if t.kind == TK.Tuple
+		{
+			key = "tuple"
+			for element = self.tupleElementTypes(t) { key += "_" + self.typeKeyForRelease(element) }
+			ret key
+		}
+		if t.kind == TK.Buffer { ret "buffer" }
+		if t.kind == TK.Mutex { ret "mutex" }
+		if t.kind == TK.WaitGroup { ret "waitgroup" }
+		ret t.name
+	}
+
+	// listLiteralTypeKey is the canonical source spelling used by list values.
+	// It is kept separate from typeKeyForRelease because the latter names
+	// generated deallocation callbacks rather than semantic list element types.
+	fn listLiteralTypeKey(t:SType) string
+	{
+		if t.kind == TK.Str { ret "string" }
+		if t.kind == TK.Int
+		{
+			width = t.width
+			if width <= 0 { width = 64 }
+			ret "int" + width.str()
+		}
+		if t.kind == TK.UInt
+		{
+			width = t.width
+			if width <= 0 { width = 64 }
+			ret "uint" + width.str()
+		}
+		if t.kind == TK.Float
+		{
+			width = t.width
+			if width <= 0 { width = 64 }
+			ret "float" + width.str()
+		}
+		if t.kind == TK.Bool { ret "bool" }
+		if t.kind == TK.Interface
+		{
+			if StrHasPrefix(t.name, "fn:") { ret t.name }
+			ret "iface:" + t.name
+		}
+		if t.kind == TK.List
+		{
+			ret "list:" + self.listLiteralTypeKey(self.listElemType(t))
+		}
+		if t.kind == TK.Map
+		{
+			ret "map:" + self.listLiteralTypeKey(self.typeFromTypeName(mapKeyType(t))) + ":" + self.listLiteralTypeKey(self.typeFromTypeName(mapValueType(t)))
+		}
+		if t.kind == TK.Set { ret "set:" + self.listLiteralTypeKey(self.typeFromTypeName(setElementType(t))) }
+		if t.kind == TK.Err { ret "error" }
+		if t.name != "" { ret t.name }
+		ret "int64"
+	}
+
+	// emitReleaseStub emits a `void name(ptr)` stub that loads an element from
+	// a map/set slot and releases it, so meh_map_new/meh_set_new can free
+	// managed elements.
+}

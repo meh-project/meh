@@ -1,0 +1,160 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+@inc ./reloccheck
+
+class Arm64State
+{
+	primarySymbols:[]macho.Symbol
+	generatedSymbols:[]macho.Symbol
+	generatedSections:[]arm64obj.OutputSection
+	dataSections:[]arm64obj.OutputSection
+	dataSymbols:[]macho.Symbol
+	signatures:map[string]FnSig
+	usedGlobals:map[string]bool
+	globalModules:map[string]string
+	importedGlobals:map[string]bool
+	usesCoroutines:bool
+	libraryMode:bool
+	nextLabel:int64
+	fn init()
+	{
+		self.primarySymbols = new([]macho.Symbol)
+		self.generatedSymbols = new([]macho.Symbol)
+		self.generatedSections = new([]arm64obj.OutputSection)
+		self.dataSections = new([]arm64obj.OutputSection); self.dataSymbols = new([]macho.Symbol)
+		self.signatures = new(map[string]FnSig); self.usedGlobals = new(map[string]bool)
+		self.globalModules = new(map[string]string); self.importedGlobals = new(map[string]bool)
+	}
+}
+class BuildOptions
+{
+	externalRuntimePath:string
+	externalStdlibPath:string
+	runtimeMode:string
+	leakcheck:bool
+	freestanding:bool
+	libraryWholeObject:bool
+	sharedRuntime:string
+	objectOnly:bool
+}
+fn isDarwinArm64ObjectOnly(o:BuildOptions) bool { ret o.objectOnly }
+class Arm64Code {}
+class Arm64EmbeddedAssembly { count:int64; init:Arm64Code }
+fn arm64CodeText(code:Arm64Code) string { ret "" }
+
+fn requireProgram(ok:bool, message:string)
+{
+	if !ok { eprintln("ARM64 native program: " + message); exit(1) }
+}
+fn definedSymbol(name:string) macho.Symbol
+{
+	symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true
+	ret symbol
+}
+fn programInvalid()
+{
+	minOS:int64 = (12 << 16) | (3 << 8)
+	missing:Arm64State = nil
+	program, err = arm64BuildNativeProgram(missing, new([]arm64obj.Item), minOS); requireProgram(program == nil and err != nil, "nil state")
+	state = new Arm64State
+	for flags = [int64(0), int64(0x02000000)]
+	{
+		section = new arm64obj.OutputSection("__DATA", "__data"); section.flags = flags; append(state.dataSections, section)
+	}
+	program, err = arm64BuildNativeProgram(state, new([]arm64obj.Item), minOS); requireProgram(program == nil and err != nil, "conflicting fragments")
+	state = new Arm64State
+	append(state.primarySymbols, definedSymbol("duplicate")); append(state.dataSymbols, definedSymbol("duplicate"))
+	program, err = arm64BuildNativeProgram(state, new([]arm64obj.Item), minOS); requireProgram(program == nil and err != nil, "duplicate declarations")
+	state = new Arm64State
+	program, err = arm64BuildNativeProgram(state, [arm64obj.Label("same"), arm64obj.Label("same")], minOS); requireProgram(program == nil and err != nil, "duplicate labels")
+	options = new BuildOptions; options.runtimeMode = "auto"
+	items, startupError = arm64NativeEntryPoint(state, options); requireProgram(items == nil and startupError != nil, "missing runtime provider")
+	options.externalRuntimePath = "provider"
+	items, startupError = arm64NativeEntryPoint(state, options); requireProgram(items == nil and startupError != nil, "missing main")
+	signature = new FnSig; state.signatures["main"] = signature
+	for mode = ["none", "minimal", "basic"]
+	{
+		options.runtimeMode = mode
+		items, startupError = arm64NativeEntryPoint(state, options); requireProgram(items == nil and startupError != nil, "unsupported runtime mode")
+	}
+	options.runtimeMode = "auto"; state.usesCoroutines = true
+	items, startupError = arm64NativeEntryPoint(state, options); requireProgram(items == nil and startupError != nil, "unsupported coroutines")
+	state.usesCoroutines = false; append(signature.results, new SType(TK.Int, 32, ""))
+	items, startupError = arm64NativeEntryPoint(state, options); requireProgram(items == nil and startupError != nil, "unsupported narrow main")
+}
+fn sectionFragments()
+{
+	state = new Arm64State
+	first = new arm64obj.OutputSection("__DATA", "__data")
+	append(first.items, arm64obj.Label("Lfirst")); append(first.items, arm64obj.Data([byte(1)]))
+	second = new arm64obj.OutputSection("__DATA", "__data"); second.alignment = 3
+	append(second.items, arm64obj.Label("Lsecond")); append(second.items, arm64obj.Data([byte(2),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0)]))
+	expression = new arm64obj.Expression("_external", 0); expression.subtract = "Lfirst"
+	append(second.items, arm64obj.Address(8, expression))
+	append(state.dataSections, first); append(state.dataSections, second)
+	retInstruction = new arm64.Instruction; retInstruction.opcode = arm64.RET; retInstruction.rn = arm64.GPR(30, 64)
+	append(state.primarySymbols, definedSymbol("_primary"))
+	minOS:int64 = (12 << 16) | (3 << 8)
+	program, err = arm64BuildNativeProgram(state, [arm64obj.Label("_primary"), arm64obj.Instruction(retInstruction, nil), arm64obj.Label("ordinary"), arm64obj.Instruction(retInstruction, nil)], minOS)
+	requireProgram(err == nil and len(program.sections) == 2 and program.sections[1].alignment == 3, "fragment alignment/coalescing")
+	requireProgram(program.minOS == minOS, "selected deployment target")
+	requireProgram(program.symbols[0].name == "_primary" and program.symbols[0].external, "primary symbol binding retained")
+	object, objectError = arm64obj.BuildObject(program); requireProgram(objectError == nil, "subtracted local reference and undefined completion")
+	data = object.sections[1].data
+	requireProgram(len(data) == 24 and data[0] == 1 and data[8] == 2, "fragment layout")
+	for index = 1; index < 8; index += 1 { requireProgram(data[index] == 0, "fragment alignment padding") }
+	requireProgram(len(first.items) == 2 and len(second.items) == 3, "source fragments not mutated")
+	ordinary = false; external = false
+	for symbol = program.symbols
+	{
+		if symbol.name == "ordinary" { requireProgram(symbol.kind == macho.SymbolSection and !symbol.external, "ordinary local atom"); ordinary = true }
+		if symbol.name == "_external" { requireProgram(symbol.kind == macho.SymbolUndefined and symbol.external, "external symbolic completion"); external = true }
+		if symbol.name == "Lfirst" or symbol.name == "Lsecond" { requireProgram(false, "temporary data label became atom") }
+	}
+	requireProgram(ordinary and external, "ordinary labels and expressions complete")
+}
+fn main()
+{
+	programInvalid(); sectionFragments()
+	state = new Arm64State; signature = new FnSig
+	voidMain = Envstr("MEH_NATIVE_VOID", "") == "1"
+	if !voidMain { append(signature.results, new SType(TK.Int, 64, "")) }
+	state.signatures["main"] = signature
+	options = new BuildOptions; options.externalRuntimePath = "selected-provider"; options.runtimeMode = Envstr("MEH_NATIVE_MODE", "auto")
+	options.leakcheck = Envstr("MEH_NATIVE_LEAK", "") == "1"
+	startup, startupError = arm64NativeEntryPoint(state, options); requireProgram(startupError == nil, "startup construction")
+	append(state.dataSymbols, definedSymbol("_main")); append(state.dataSymbols, definedSymbol("_meh.user.main"))
+	code = new([]arm64obj.Item); append(code, arm64obj.Label("_meh.user.main"))
+	call = new arm64.Instruction; call.opcode = arm64.B
+	append(code, arm64obj.Instruction(call, new arm64obj.Expression("_native_args_probe", 0)))
+	for item = startup { append(code, item) }
+	program, err = arm64BuildNativeProgram(state, code, (12 << 16) | (3 << 8)); requireProgram(err == nil, "program construction")
+	requireProgram(len(program.sections) == 2 and program.features == arm64.FeatureCRC, "coalesced literal sections")
+	requireProgram(len(state.dataSections) == 2 and state.dataSections[0] != program.sections[1], "source fragments unchanged")
+	anchorFound = false; undefinedFound = false
+	for symbol = program.symbols
+	{
+		if symbol.name == "l_meh_section_1" { requireProgram(!symbol.external and symbol.kind == macho.SymbolSection, "private local anchor"); anchorFound = true }
+		if symbol.name == "_native_args_probe" { requireProgram(symbol.external and symbol.kind == macho.SymbolUndefined, "undefined call"); undefinedFound = true }
+		if symbol.name == "Lmeh0" { requireProgram(false, "temporary label became atom") }
+	}
+	requireProgram(anchorFound and undefinedFound, "symbol completion")
+	assembly, assemblyError = arm64NativeProgramAssembly(program); requireProgram(assemblyError == nil, "optional sidecar")
+	referenceState = new Arm64State; referenceState.signatures["main"] = signature
+	reference = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n.globl _meh.user.main\n_meh.user.main:\n  b _native_args_probe\n"
+	reference += arm64EntryPointReference("  bl _mehfn.runtimeStartupArgv\n", referenceState, options, new Arm64EmbeddedAssembly)
+	for index, section = program.sections
+	{
+		if index == 0 { continue }
+		text, textError = arm64obj.FormatDataSection(section); requireProgram(textError == nil, "reference literal section"); reference += text
+	}
+	encoded, encodeError = arm64obj.Encode(program); requireProgram(encodeError == nil, "native object")
+	output = Envstr("MEH_NATIVE_PROGRAM_OUTPUT", ""); requireProgram(len(output) > 0, "output path")
+	requireProgram(Writefile(output + ".o", str(encoded)) == nil and Writefile(output + ".s", assembly) == nil and Writefile(output + ".reference.s", reference) == nil, "write controls")
+	control = Envstr("MEH_NATIVE_PROGRAM_CONTROL", "")
+	if len(control) > 0 { reloccheck.Verify(encoded, control) }
+}

@@ -1,0 +1,542 @@
+@inc gzip
+@inc io
+@inc tar
+@inc os
+@inc rand
+@inc strings
+@inc test
+
+// Verifies the gzip and tar modules end to end: gunzip() against gzip files
+// produced by the system gzip at several levels, parseTar()/extractTar()/
+// extractTgz() against a fixture archive with directories, modes, a symlink
+// and a pax long name, and rejection of a traversal entry.
+//
+// Paths come from the MEH_TEST_* environment variables so the test runs
+// without forwarding program arguments.
+
+fn expectBytes(got:[]byte, want:string, label:string, t:test.Tester)
+{
+	wb = strbytes(want)
+	if len(got) != len(wb)
+	{
+		t.fail(label + " size " + len(got).str() + " vs " + len(wb).str())
+	}
+	for i = 0; i < len(got); i += 1
+	{
+		if got[i] != wb[i]
+		{
+			t.fail(label + " byte " + i.str())
+		}
+	}
+}
+
+fn expectByteLists(got:[]byte, want:[]byte, label:string, t:test.Tester)
+{
+	if len(got) != len(want) { t.fail(label + " size"); ret }
+	for i = 0; i < len(got); i += 1
+	{
+		if got[i] != want[i] { t.fail(label + " byte " + i.str()); ret }
+	}
+}
+
+fn checkFile(path:string, want:string, label:string, t:test.Tester)
+{
+	s, e = os.Readfile(path)
+	if e != nil
+	{
+		t.fail(label + " read: " + e.str())
+	}
+	if s != want
+	{
+		t.fail(label + " content got '" + s + "'")
+	}
+}
+
+class ChunkReader
+{
+	data:[]byte
+	pos:int64
+	fn init(data:[]byte)
+	{
+		self.data = data
+		self.pos = 0
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if self.pos >= len(self.data)
+		{
+			ret 0, nil
+		}
+		take = len(buf)
+		if take > 3
+		{
+			take = 3
+		}
+		if len(self.data) - self.pos < take
+		{
+			take = len(self.data) - self.pos
+		}
+		for i = 0; i < take; i += 1
+		{
+			buf[i] = self.data[self.pos + i]
+		}
+		self.pos = self.pos + take
+		ret take, nil
+	}
+}
+
+class ChunkWriter
+{
+	data:[]byte
+	fn init()
+	{
+		self.data = new([]byte)
+	}
+	fn write(buf:[]byte) int64, error
+	{
+		take = len(buf)
+		if take > 5
+		{
+			take = 5
+		}
+		for i = 0; i < take; i += 1
+		{
+			append(self.data, buf[i])
+		}
+		ret take, nil
+	}
+}
+
+fn lazyMatchCorpus() []byte
+{
+	data = bytes(8192)
+	seed = strbytes("Meh gzip profiling corpus: repeatable data for compression.\n")
+	noise = strbytes("0123456789abcdef")
+	for i = 0; i < len(data); i += 1
+	{
+		if i % 16 < 12
+		{
+			data[i] = seed[i % len(seed)]
+		}
+		else
+		{
+			data[i] = noise[(i / 16) % len(noise)]
+		}
+	}
+	ret data
+}
+
+fn testGzipTar(t:test.Tester)
+{
+	plainPath = os.Envstr("MEH_TEST_PLAIN", "")
+	gzPath = os.Envstr("MEH_TEST_GZ", "")
+	tarPath = os.Envstr("MEH_TEST_TAR", "")
+	tgzPath = os.Envstr("MEH_TEST_TGZ", "")
+	outDir = os.Envstr("MEH_TEST_OUT", "")
+	strip, _ = parseInt(os.Envstr("MEH_TEST_STRIP", "1"))
+	evilPath = os.Envstr("MEH_TEST_EVIL", "")
+	escapeAbs = os.Envstr("MEH_TEST_ESCAPE_ABS", "")
+	escapeRel = os.Envstr("MEH_TEST_ESCAPE_REL", "")
+	regressionPath = os.Envstr("MEH_TEST_REGRESSION", "")
+	regressionOut = os.Envstr("MEH_TEST_REGRESSION_OUT", "")
+	if len(plainPath) == 0 or len(gzPath) == 0 or len(tarPath) == 0 or len(tgzPath) == 0 or len(outDir) == 0 or len(evilPath) == 0 or len(escapeAbs) == 0 or len(escapeRel) == 0 or len(regressionPath) == 0 or len(regressionOut) == 0
+	{
+		t.fail("missing MEH_TEST_* environment")
+	}
+
+	plain, pe = os.Readfile(plainPath)
+	if pe != nil
+	{
+		t.fail("read plain: " + pe.str())
+	}
+
+	// gunzip the compressed copy and compare byte-for-byte.
+	raw, re = os.Readfile(gzPath)
+	if re != nil
+	{
+		t.fail("read gz: " + re.str())
+	}
+	out, ge = gzip.Gunzip(strbytes(raw))
+	if ge != nil
+	{
+		t.fail("gunzip: " + ge.str())
+	}
+	expectBytes(out, plain, "gunzip output", t)
+
+	// gzip() compresses and its own gunzip() recovers the original; the
+	// result must also shrink this compressible input.
+	plainBytes = strbytes(plain)
+	compressed = gzip.Gzip(plainBytes)
+	back, be = gzip.Gunzip(compressed)
+	if be != nil
+	{
+		t.fail("gzip round-trip: " + be.str())
+	}
+	expectBytes(back, plain, "gzip output", t)
+	if len(compressed) >= len(plainBytes)
+	{
+		t.fail("gzip output not smaller than input")
+	}
+	// Leave the compressed stream for the shell test to hand to system gzip.
+	we = os.Writefile(plainPath + ".meh.gz", str(compressed, 0, len(compressed)))
+	if we != nil
+	{
+		t.fail("write compressed: " + we.str())
+	}
+
+	// The direct matcher must retain a candidate at DEFLATE's full 32 KiB
+	// history distance. The unique prefix prevents a nearby overlap from
+	// hiding that reference.
+	distanceInput = bytes(33026)
+	distanceSeed, randomError = rand.Bytes(32768)
+	if randomError != nil { t.fail("create 32768-distance input: " + randomError.str()) }
+	for i = 0; i < 32768; i += 1 { distanceInput[i] = distanceSeed[i] }
+	for i = 0; i < 258; i += 1 { distanceInput[32768 + i] = distanceInput[i] }
+	distanceCompressed = gzip.Gzip(distanceInput)
+	distanceOutput, distanceError = gzip.Gunzip(distanceCompressed)
+	if distanceError != nil { t.fail("32768-distance gzip round-trip: " + distanceError.str()) }
+	expectBytes(distanceOutput, str(distanceInput, 0, len(distanceInput)), "32768-distance output", t)
+	distanceWriteError = os.Writefile(plainPath + ".distance.meh.gz", str(distanceCompressed, 0, len(distanceCompressed)))
+	if distanceWriteError != nil { t.fail("write 32768-distance gzip: " + distanceWriteError.str()) }
+	overlapInput = strbytes("abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc")
+	overlapCompressed = gzip.Gzip(overlapInput)
+	overlapOutput, overlapError = gzip.Gunzip(overlapCompressed)
+	if overlapError != nil { t.fail("distance-three gzip round-trip: " + overlapError.str()) }
+	expectBytes(overlapOutput, str(overlapInput, 0, len(overlapInput)), "distance-three output", t)
+	repeatInput = strbytes("repeat-distance: abcdefghijklmnopqrstuvwxyz; repeat-distance: abcdefghijklmnopqrstuvwxyz; repeat-distance: abcdefghijklmnopqrstuvwxyz; repeat-distance: abcdefghijklmnopqrstuvwxyz;")
+	repeatCompressed = gzip.Gzip(repeatInput)
+	repeatOutput, repeatError = gzip.Gunzip(repeatCompressed)
+	if repeatError != nil { t.fail("repeat-distance gzip round-trip: " + repeatError.str()) }
+	expectBytes(repeatOutput, str(repeatInput, 0, len(repeatInput)), "repeat-distance output", t)
+	endInput = strbytes("end-probe: a12345678901234567890bcdefghijklmnopqrstuvwxyz::end-probe: z12345678901234567890bcdefghijklmnopqrstuvwxyz")
+	endCompressed = gzip.Gzip(endInput)
+	endOutput, endError = gzip.Gunzip(endCompressed)
+	if endError != nil { t.fail("end-probe gzip round-trip: " + endError.str()) }
+	expectBytes(endOutput, str(endInput, 0, len(endInput)), "end-probe output", t)
+	incompressible, randomError = rand.Bytes(32768)
+	if randomError != nil { t.fail("create stored-block input: " + randomError.str()) }
+	incompressibleCompressed = gzip.Gzip(incompressible)
+	incompressibleOutput, incompressibleError = gzip.Gunzip(incompressibleCompressed)
+	if incompressibleError != nil { t.fail("stored-block gzip round-trip: " + incompressibleError.str()) }
+	expectBytes(incompressibleOutput, str(incompressible, 0, len(incompressible)), "stored-block output", t)
+	if len(incompressibleCompressed) > len(incompressible) + 64 { t.fail("incompressible data did not use a compact stored block") }
+
+	// This source corpus previously exposed an invalid direct-matcher
+	// back-reference. Keep the emitted stream for the shell test to validate
+	// against the system gzip implementation.
+	regression, regressionReadError = os.ReadfileBytes(regressionPath)
+	if regressionReadError != nil
+	{
+		t.fail("read direct-matcher regression: " + regressionReadError.str())
+	}
+	else
+	{
+		regressionCompressed = gzip.Gzip(regression)
+		regressionDecoded, regressionError = gzip.Gunzip(regressionCompressed)
+		if regressionError != nil
+		{
+			t.fail("direct-matcher regression round-trip: " + regressionError.str())
+		}
+		else
+		{
+			expectByteLists(regressionDecoded, regression, "direct-matcher regression output", t)
+		}
+		regressionWriteError = os.Writefile(regressionOut, str(regressionCompressed, 0, len(regressionCompressed)))
+		if regressionWriteError != nil { t.fail("write direct-matcher regression: " + regressionWriteError.str()) }
+	}
+
+	// parseTar lists every entry with its kind and name.
+	tardata, te = os.Readfile(tarPath)
+	if te != nil
+	{
+		t.fail("read tar: " + te.str())
+	}
+	entries, pe2 = tar.ParseTar(strbytes(tardata))
+	if pe2 != nil
+	{
+		t.fail("parseTar: " + pe2.str())
+	}
+	if len(entries) != 9
+	{
+		t.fail("parseTar entry count " + len(entries).str())
+	}
+	foundRun = false
+	foundLink = false
+	foundLong = false
+	for i = 0; i < len(entries); i += 1
+	{
+		en = entries[i]
+		if en.name == "proj/bin/run.sh" and en.isFile()
+		{
+			foundRun = true
+		}
+		if en.name == "proj/bin/runlink" and en.isSymlink() and en.linkname == "run.sh"
+		{
+			foundLink = true
+		}
+		if strings.HasSuffix(en.name, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt") and en.isFile()
+		{
+			foundLong = true
+		}
+	}
+	if !foundRun or !foundLink or !foundLong
+	{
+		t.fail("parseTar missed entries run=" + foundRun.str() + " link=" + foundLink.str() + " long=" + foundLong.str())
+	}
+
+	// extractTgz gunzips and extracts, stripping one leading component.
+	e = os.Remove(outDir)
+	tgz, tgze = os.Readfile(tgzPath)
+	if tgze != nil
+	{
+		t.fail("read tgz: " + tgze.str())
+	}
+	e = tar.ExtractTgz(strbytes(tgz), outDir, strip)
+	if e != nil
+	{
+		t.fail("extractTgz: " + e.str())
+	}
+	checkFile(os.PathJoin(outDir, "docs/a.txt"), "hello from a file\n", "extracted file", t)
+	checkFile(os.PathJoin(outDir, "repeated.txt"), "repeated repeated repeated\n", "repeated file", t)
+	checkFile(os.PathJoin(outDir, "bin/run.sh"), "#!/bin/sh\necho hi\n", "script file", t)
+	sym, se = os.Readfile(os.PathJoin(outDir, "bin/runlink"))
+	if se != nil or sym != "#!/bin/sh\necho hi\n"
+	{
+		t.fail("symlink target read")
+	}
+	longName = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt"
+	checkFile(os.PathJoin(outDir, longName), "long name file\n", "long name file", t)
+
+	// Traversal entries are rejected outright.
+	evil, ee = os.Readfile(evilPath)
+	if ee != nil
+	{
+		t.fail("read evil: " + ee.str())
+	}
+	evilDest = outDir + "-evil"
+	os.Remove(evilDest)
+	e = tar.ExtractTar(strbytes(evil), evilDest, 0)
+	if e == nil
+	{
+		t.fail("traversal entry not rejected")
+	}
+	// A pre-existing symlink at the destination is never followed.
+	linkDest = outDir + "-link"
+	os.Remove(linkDest)
+	le = os.Symlink(outDir, linkDest)
+	if le != nil
+	{
+		t.fail("could not create destination symlink")
+	}
+	e = tar.ExtractTar(strbytes(tardata), linkDest, strip)
+	if e == nil
+	{
+		t.fail("pre-existing destination symlink was followed")
+	}
+
+	// Symlink targets that escape the destination are rejected too.
+	for p = 0; p < 2; p += 1
+	{
+		ePath = escapeAbs
+		if p == 1
+		{
+			ePath = escapeRel
+		}
+		bad, be = os.Readfile(ePath)
+		if be != nil
+		{
+			t.fail("read escape tar: " + be.str())
+		}
+		badDest = outDir + "-bad-" + p.str()
+		os.Remove(badDest)
+		e = tar.ExtractTar(strbytes(bad), badDest, 0)
+		if e == nil
+		{
+			t.fail("escaping symlink not rejected")
+		}
+	}
+}
+
+fn testGzipStreaming(t:test.Tester)
+{
+	tarSink = new ChunkWriter
+	tarWriter = tar.NewTarWriter(tarSink)
+	tarError = tarWriter.writeEntry("hello.txt", strbytes("tar streaming\n"), 420)
+	tarCloseError = tarWriter.close()
+	if tarError != nil or tarCloseError != nil
+	{
+		t.fail("streaming tar write failed")
+	}
+	tarReader = tar.NewTarReader(new ChunkReader(tarSink.data))
+	tarEntry, tarReadError = tarReader.next()
+	if tarReadError != nil or tarEntry == nil or tarEntry.name != "hello.txt" or str(tarEntry.data, 0, len(tarEntry.data)) != "tar streaming\n"
+	{
+		t.fail("streaming tar read failed")
+	}
+	tarEnd, tarEndError = tarReader.next()
+	if tarEndError != nil or tarEnd != nil
+	{
+		t.fail("streaming tar end failed")
+	}
+
+	sink = new ChunkWriter
+	w = gzip.NewWriter(sink)
+	n1, e1 = w.write(strbytes("hello "))
+	n2, e2 = w.write(strbytes("streaming world\n"))
+	ce = w.close()
+	if e1 != nil or e2 != nil or ce != nil or n1 != 6 or n2 != 16
+	{
+		t.fail("streaming gzip write failed")
+	}
+	writerPlain = strbytes("writer chunk parity: abcdefghijklmnopqrstuvwxyz 0123456789")
+	wantWriter = gzip.Gzip(writerPlain)
+	for chunk = 1; chunk <= 17; chunk += 8
+	{
+		paritySink = new ChunkWriter
+		parityWriter = gzip.NewWriter(paritySink)
+		for at = 0; at < len(writerPlain); at += chunk
+		{
+			stop = at + chunk
+			if stop > len(writerPlain) { stop = len(writerPlain) }
+			_, parityError = parityWriter.write(writerPlain[at:stop])
+			if parityError != nil { t.fail("streaming gzip parity write") }
+		}
+		parityError = parityWriter.close()
+		if parityError != nil { t.fail("streaming gzip parity close") }
+		expectByteLists(paritySink.data, wantWriter, "streaming gzip parity", t)
+	}
+	direct = gzip.Gzip(strbytes("direct"))
+	state = new gzip.GzipInflateState(direct, 10)
+	directBuf = bytes(32)
+	directN, directE = state.read(directBuf)
+	if directN != 6 or directE != nil or str(directBuf, 0, directN) != "direct"
+	{
+		t.fail("direct inflater produced no output")
+	}
+	stress = lazyMatchCorpus()
+	stressCompressed = gzip.Gzip(stress)
+	stressOut, stressE = gzip.Gunzip(stressCompressed)
+	if stressE != nil
+	{
+		t.fail("large lazy-match round-trip: " + stressE.str())
+	}
+	else
+	{
+		expectBytes(stressOut, str(stress, 0, len(stress)), "large lazy-match output", t)
+	}
+	rawReader = new ChunkReader(sink.data)
+	r = gzip.NewReader(rawReader)
+	out, oe = io.ReadAll(r)
+	if oe != nil or out != "hello streaming world\n"
+	{
+		if oe != nil
+		{
+			t.fail("streaming gzip output error")
+		}
+		else
+		{
+			t.fail("streaming gzip output")
+		}
+	}
+	r.close()
+
+	first = gzip.Gzip(strbytes("first\n"))
+	second = gzip.Gzip(strbytes("second\n"))
+	combined = new([]byte)
+	for i = 0; i < len(first); i += 1
+	{
+		append(combined, first[i])
+	}
+	for i = 0; i < len(second); i += 1
+	{
+		append(combined, second[i])
+	}
+	joined, je = gzip.Gunzip(combined)
+	if je != nil or str(joined, 0, len(joined)) != "first\nsecond\n"
+	{
+		t.fail("concatenated gzip members")
+	}
+	joinedReader = gzip.NewReader(new ChunkReader(combined))
+	joinedStream, joinedStreamError = io.ReadAll(joinedReader)
+	if joinedStreamError != nil or joinedStream != "first\nsecond\n"
+	{
+		t.fail("streaming concatenated gzip members")
+	}
+
+	limitedReader, limitedCreateError = gzip.NewReaderLimit(new ChunkReader(stressCompressed), len(stress) - 1)
+	if limitedCreateError != nil
+	{
+		t.fail("streaming gzip limit creation")
+	}
+	else
+	{
+		_, limitedReadError = io.ReadAll(limitedReader)
+		if limitedReadError == nil
+		{
+			t.fail("streaming gzip output limit accepted")
+		}
+	}
+
+	badTrailer = gzip.Gzip(strbytes("trailer"))
+	badTrailer[len(badTrailer) - 1] = badTrailer[len(badTrailer) - 1] ^ 0x01
+	badTrailerReader = gzip.NewReader(new ChunkReader(badTrailer))
+	_, badTrailerError = io.ReadAll(badTrailerReader)
+	if badTrailerError == nil
+	{
+		t.fail("streaming gzip trailer failure accepted")
+	}
+
+	bad = gzip.Gzip(strbytes("bad"))
+	bad[3] = bad[3] | 0x20
+	_, be = gzip.Gunzip(bad)
+	if be == nil
+	{
+		t.fail("reserved gzip flags accepted")
+	}
+	badReader = gzip.NewReader(new ChunkReader(bad))
+	badBuffer = bytes(8)
+	_, firstReadError = badReader.read(badBuffer)
+	_, secondReadError = badReader.read(badBuffer)
+	if firstReadError == nil or secondReadError == nil
+	{
+		t.fail("gzip reader cleared terminal error")
+	}
+	badLengths = new([]int64)
+	append(badLengths, 16)
+	badTree = new gzip.Huffman
+	badTreeError = badTree.build(badLengths, false)
+	if badTreeError == nil
+	{
+		t.fail("invalid Huffman code length accepted")
+	}
+	base = gzip.Gzip(bytes(0))
+	header = new([]byte)
+	for i = 0; i < 10; i += 1
+	{
+		v = base[i]
+		if i == 3
+		{
+			v = v | 0x02
+		}
+		append(header, v)
+	}
+	// CRC-32 of the empty-member header with FHCRC set is 0x0C5C77A7;
+	// RFC 1952 stores its low 16 bits in little-endian order.
+	append(header, 0xA7)
+	append(header, 0x77)
+	for i = 10; i < len(base); i += 1
+	{
+		append(header, base[i])
+	}
+	_, headerError = gzip.Gunzip(header)
+	if headerError != nil
+	{
+		t.fail("valid header checksum rejected")
+	}
+	header[10] = header[10] ^ 0x01
+	_, badHeaderError = gzip.Gunzip(header)
+	if badHeaderError == nil
+	{
+		t.fail("invalid header checksum accepted")
+	}
+}

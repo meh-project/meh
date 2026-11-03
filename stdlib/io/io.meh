@@ -1,0 +1,309 @@
+@mod io
+@inc strings
+
+// io: canonical structural streaming contracts. Existing os.File, net.Conn,
+// TLS connections and HTTP bodies satisfy these interfaces without adapters.
+
+// Reader reads bytes into buf and returns the number of bytes read. Existing
+// os readers also trim buf; consumers use the returned count for adapters
+// that retain the backing length. A positive count remains valid when an
+// error is returned with it; consumers process those bytes before the error.
+interface Reader
+{
+	fn read(buf:[]byte) int64, error
+}
+
+// Writer writes the bytes in buf and reports the number written, including
+// bytes successfully written before a returned error.
+interface Writer
+{
+	fn write(buf:[]byte) int64, error
+}
+
+// DiscardWriter accepts every byte written to it.
+class DiscardWriter
+{
+	fn write(buf:[]byte) int64, error
+	{
+		ret len(buf), nil
+	}
+}
+
+// Discard returns a Writer that accepts every byte without retaining it.
+fn Discard() DiscardWriter
+{
+	ret new DiscardWriter
+}
+
+// Closer releases a held resource.
+interface Closer
+{
+	fn close() error
+}
+
+// ReadCloser combines Reader and Closer.
+interface ReadCloser
+{
+	fn read(buf:[]byte) int64, error
+	fn close() error
+}
+
+// WriteCloser combines Writer and Closer.
+interface WriteCloser
+{
+	fn write(buf:[]byte) int64, error
+	fn close() error
+}
+
+// DefaultReadAllLimit bounds ReadAll calls that do not provide an explicit
+// limit. It prevents an accidentally unbounded network response from being
+// accumulated in memory.
+const DefaultReadAllLimit:int64 = 67108864
+
+// ReadAll consumes r until EOF using DefaultReadAllLimit. A zero-length read
+// is EOF under the Reader contract.
+fn ReadAll(r:Reader) string, error
+{
+	out, e = ReadAmount(r, DefaultReadAllLimit)
+	ret out, e
+}
+
+// ReadAllBytes consumes r until EOF using DefaultReadAllLimit, retaining the
+// result as bytes so callers do not need a whole-result string conversion.
+fn ReadAllBytes(r:Reader) []byte, error
+{
+	out, e = ReadAmountBytes(r, DefaultReadAllLimit)
+	ret out, e
+}
+
+// ReadAmount consumes r until EOF, accepting at most amount bytes. A
+// negative limit or a response exceeding the limit returns the data read so
+// far and an error.
+fn ReadAmount(r:Reader, amount:int64) string, error
+{
+	limit = amount
+	if limit < 0
+	{
+		ret "", error("io: negative ReadAmount amount")
+	}
+	out = ""
+	total:int64 = 0
+	for
+	{
+		if total == limit
+		{
+			probeCount, probeError = r.read(bytes(1))
+			if probeCount < 0 or probeCount > 1 { ret out, error("io: reader returned an invalid byte count") }
+			if probeError != nil { ret out, probeError }
+			if probeCount == 0 { ret out, nil }
+			ret out, error("io: ReadAmount amount exceeded")
+		}
+		readSize:int64 = 32768
+		if limit - total < readSize
+		{
+			readSize = limit - total
+		}
+		buf = bytes(readSize)
+		readCount, readError = r.read(buf)
+		if readCount < 0 or readCount > len(buf)
+		{
+			ret out, error("io: reader returned an invalid byte count")
+		}
+		if total > limit - readCount { ret out, error("io: ReadAmount amount exceeded") }
+		total += readCount
+		out = out + str(buf, 0, readCount)
+		if readError != nil or readCount == 0 { ret out, readError }
+	}
+	ret out, nil
+}
+
+// ReadAmountBytes consumes r until EOF, accepting at most amount bytes and
+// retaining the result as bytes. A negative limit or a response exceeding the
+// limit returns the data read so far and an error.
+fn ReadAmountBytes(r:Reader, amount:int64) []byte, error
+{
+	limit = amount
+	if limit < 0
+	{
+		ret bytes(0), error("io: negative ReadAmountBytes amount")
+	}
+	out = bytes(0)
+	total:int64 = 0
+	for
+	{
+		if total == limit
+		{
+			probeCount, probeError = r.read(bytes(1))
+			if probeCount < 0 or probeCount > 1 { ret out, error("io: reader returned an invalid byte count") }
+			if probeError != nil { ret out, probeError }
+			if probeCount == 0 { ret out, nil }
+			ret out, error("io: ReadAmountBytes amount exceeded")
+		}
+		readSize:int64 = 32768
+		if limit - total < readSize
+		{
+			readSize = limit - total
+		}
+		buf = bytes(readSize)
+		readCount, readError = r.read(buf)
+		if readCount < 0 or readCount > len(buf)
+		{
+			ret out, error("io: reader returned an invalid byte count")
+		}
+		if total > limit - readCount { ret out, error("io: ReadAmountBytes amount exceeded") }
+		for i = 0; i < readCount; i += 1 { append(out, buf[i]) }
+		total += readCount
+		if readError != nil or readCount == 0 { ret out, readError }
+	}
+	ret out, nil
+}
+
+// Copy copies from src to dst until EOF, handling short writes and reporting
+// the number of bytes successfully written.
+fn Copy(dst:Writer, src:Reader) int64, error
+{
+	total:int64 = 0
+	buf = bytes(32768)
+	for
+	{
+		count, readError = src.read(buf)
+		if count < 0 or count > len(buf)
+		{
+			ret total, error("io: reader returned an invalid byte count")
+		}
+		offset:int64 = 0
+		for offset < count
+		{
+			part = buf
+			if offset != 0 or count != len(buf) { part = buf[offset:count] }
+			written, e = dst.write(part)
+			if written < 0 or written > len(part) { ret total, error("io: writer returned an invalid byte count") }
+			if total > 9223372036854775807 - written { ret total, error("io: copied byte count overflow") }
+			total += written
+			offset += written
+			if e != nil { ret total, e }
+			if written == 0 { ret total, error("io: writer made no progress") }
+		}
+		if readError != nil or count == 0 { ret total, readError }
+	}
+	ret total, nil
+}
+
+// BufferedReader provides buffered byte, string and line reads over any
+// Reader. It is a helper rather than an operating-system primitive, so it
+// belongs in io and can be shared by files, sockets, TLS and HTTP.
+class BufferedReader
+{
+	reader:Reader
+	buf:[]byte
+	pos:int64
+	length:int64
+	pendingError:error
+	fn init(r:Reader)
+	{
+		self.reader = r
+		self.buf = bytes(4096)
+		self.pos = 0
+		self.length = 0
+		self.pendingError = nil
+	}
+	fn refill() error
+	{
+		if self.pendingError != nil
+		{
+			e = self.pendingError
+			self.pendingError = nil
+			ret e
+		}
+		n, e = self.reader.read(self.buf)
+		self.pos = 0
+		self.length = 0
+		if n < 0 or n > len(self.buf) { ret error("io: reader returned an invalid byte count") }
+		self.length = n
+		if n == 0 { ret e }
+		self.pendingError = e
+		ret nil
+	}
+	fn read(dst:[]byte) int64, error
+	{
+		if self.pos >= self.length
+		{
+			e = self.refill()
+			if e != nil
+			{
+				ret 0, e
+			}
+			if self.length == 0
+			{
+				ret 0, nil
+			}
+		}
+		space = len(dst)
+		avail = self.length - self.pos
+		take = space
+		if avail < take
+		{
+			take = avail
+		}
+		for j = 0; j < take; j += 1
+		{
+			dst[j] = self.buf[self.pos + j]
+		}
+		self.pos = self.pos + take
+		ret take, nil
+	}
+	fn readStr(n:int64) string, error
+	{
+		rem = n
+		out = ""
+		for
+		{
+			if rem <= 0 { break }
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil { ret out, e }
+				if self.length == 0 { break }
+			}
+			avail = self.length - self.pos
+			take = rem
+			if avail < take { take = avail }
+			out = out + str(self.buf, self.pos, take)
+			self.pos = self.pos + take
+			rem = rem - take
+		}
+		ret out, nil
+	}
+	fn readLine() string, error
+	{
+		// A line longer than the buffer arrives in several chunks. Collecting
+		// them and joining once keeps a long line linear instead of copying the
+		// growing result on every refill.
+		chunks = new([]string)
+		for
+		{
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil { ret strings.Join(chunks, ""), e }
+				if self.length == 0 { ret strings.Join(chunks, ""), nil }
+			}
+			i = self.pos
+			nl = -1
+			for i < self.length
+			{
+				if self.buf[i] == 10 { nl = i; break }
+				i = i + 1
+			}
+			if nl < 0
+			{
+				append(chunks, str(self.buf, self.pos, self.length - self.pos))
+				self.pos = self.length
+				continue
+			}
+			append(chunks, str(self.buf, self.pos, nl - self.pos))
+			self.pos = nl + 1
+			ret strings.Join(chunks, ""), nil
+		}
+	}
+}

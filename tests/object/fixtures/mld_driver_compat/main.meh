@@ -1,0 +1,214 @@
+@mod driverproof
+@inc ar
+@inc macho
+@inc macholink
+@inc object
+@inc os
+@inc strings
+@inc test
+
+fn must(e:error) { if e != nil { eprintln(e.str()); exit(1) } }
+fn inputBytes(name:string) []byte
+{
+	o = new macho.Object; s = new macho.Section("__TEXT", "__text"); s.alignment = 2; s.flags = 0x80000400
+	s.data = [byte(0),0,0,0x94,0xc0,3,0x5f,0xd6]
+	main = new macho.Symbol; main.name = "_main"; main.kind = macho.SymbolSection; main.section = 1; main.external = true
+	callee = new macho.Symbol; callee.name = name; callee.external = true
+	append(o.symbols, main); append(o.symbols, callee)
+	r = new macho.Relocation; r.kind = macho.RelocBranch26; r.length = 2; r.pcRelative = true; r.external = true; r.target = 1
+	append(s.relocations, r); append(o.sections, s)
+	data, e = macho.EncodeARM64(o); must(e); ret data
+}
+fn store(path:string, data:[]byte) { must(os.Writefile(path, str(data, 0, len(data)))) }
+fn arguments(root:string) []string { ret ["-arch", "arm64", "-o", root + "/unused", root + "/input.o"] }
+fn demangleChecks(t:test.Tester, root:string)
+{
+	cases = [["__Z3foov", "foo()"], ["__Z3addii", "add(int, int)"], ["__ZN4demo3runEi", "demo::run(int)"], ["__ZNK4demo5Thing3getEv", "demo::Thing::get() const"], ["__Z3fooPKc", "foo(char const*)"], ["__Z3fooRKi", "foo(int const&)"], ["__ZN4demo5ThingC1Ev", "demo::Thing::Thing()"], ["__ZN4demo5ThingD1Ev", "demo::Thing::~Thing()"], ["__ZN4demo5ThingplEi", "demo::Thing::operator+(int)"], ["__ZN4demo5ThingixEi", "demo::Thing::operator[](int)"], ["__ZN4demo5ThingcviEv", "demo::Thing::operator int()"]]
+	for name = ["__Z999xv", "__Z", "__Z0v", "__Z3foovx", "__Z3fooS_", "__Z3fooIiET_S0_", "_provided", "_Z3foov", "__Z3foo" + strings.Repeat("P", 33) + "i", "__Z" + strings.Repeat("9", 4100)] { append(cases, [name, name]) }
+	for pair = cases
+	{
+		store(root + "/input.o", inputBytes(pair[0]))
+		for enabled = [false, true]
+		{
+			args = arguments(root); if enabled { append(args, "-demangle") }
+			image, _, e = macholink.DarwinCommand(args)
+			expected = pair[0]; if enabled { expected = pair[1] }
+			t.expect(image == nil and e != nil and e.str() == "macholink: undefined symbol '" + expected + "'", "demangle renders only complete supported symbol names")
+		}
+	}
+	// Demangling must not reinterpret a path which happens to be a mangled name.
+	_, _, e = macholink.DarwinCommand(["-arch", "arm64", "-demangle", "-o", root + "/unused", root + "/__Z3foov"])
+	t.expect(e != nil and strings.Contains(e.str(), "__Z3foov"), "missing path remains encoded literal data")
+}
+fn driverChecks(t:test.Tester, root:string)
+{
+	store(root + "/input.o", inputBytes("_provided"))
+	must(os.Writefile(root + "/provider.tbd", "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /provider.dylib\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _provided ]\n...\n"))
+	for shared = [false, true]
+	{
+		args = arguments(root)
+		for arg = ["-demangle", "-lto_library", "/not-opened/libLTO.dylib", "-mllvm", "-enable-linkonceodr-outlining", "-no_function_starts", "-no_fixup_chains", root + "/provider.tbd"] { append(args, arg) }
+		if shared { append(args, "-dylib"); append(args, "-platform_version"); append(args, "macos"); append(args, "13.0"); append(args, "15.0") }
+		image, output, e = macholink.DarwinCommand(args); must(e)
+		t.expect(len(image) > 0 and output == root + "/unused", "actual driver native-object dialect links executable/shared")
+		parsed, e = object.ParseMachOImage(image); must(e)
+		classic = false; chains = false; starts = false
+		for command = parsed.commands { if command.kind == 0x80000022 { classic = true }; if command.kind == 0x80000034 { chains = true }; if command.kind == 0x26 { starts = true } }
+		t.expect(classic and !chains and !starts, "disabled chained fixups/function starts retain exact existing format")
+	}
+	for pair = [["-mllvm", "-unsupported-optimization"], ["-mllvm", "-no_adhoc_codesign"], ["-fixup_chains"], ["-mllvm"], ["-lto_library"]]
+	{
+		args = arguments(root); for value = pair { append(args, value) }
+		image, _, e = macholink.DarwinCommand(args)
+		t.expect(image == nil and e != nil, "unknown LLVM options/chained output/missing operands remain errors")
+	}
+	for option = ["-mllvm", "-lto_library"]
+	{
+		sign, e = macholink.DarwinAdHocSigning([option, "-no_adhoc_codesign"])
+		t.expect(e == nil and sign, "signing scanner skips option-shaped metadata operands")
+		_, e = macholink.DarwinAdHocSigning([option]); t.expect(e != nil, "signing scanner validates metadata operand boundary")
+	}
+	bitcode = [byte(66),67,0xc0,0xde]; store(root + "/bitcode.o", bitcode)
+	archive = ar.New(); archive.format = ar.FormatDarwin; append(archive.members, ar.NewMember("bitcode.o", bitcode))
+	symbol = new ar.Symbol; symbol.name = "_provided"; append(archive.symbols, symbol)
+	encoded, e = ar.Encode(archive); must(e); store(root + "/bitcode.a", encoded)
+	for path = ["bitcode.o", "bitcode.a"]
+	{
+		args = arguments(root); append(args, root + "/" + path)
+		for value = ["-lto_library", "/not-opened/libLTO.dylib", "-mllvm", "-enable-linkonceodr-outlining"] { append(args, value) }
+		image, _, e = macholink.DarwinCommand(args)
+		t.expect(e != nil and image == nil, "selected direct/archive bitcode is never accepted as native input")
+	}
+}
+fn providerAliasChecks(t:test.Tester, root:string)
+{
+	must(os.Symlink("provider.tbd", root + "/provider-alias.tbd"))
+	data, e = os.Readfile(root + "/provider.tbd"); must(e)
+	must(os.Writefile(root + "/provider-copy.tbd", data))
+	for alias = ["provider-alias.tbd", "provider-copy.tbd"]
+	{
+		for reverse = [false, true]
+		{
+			args = arguments(root)
+			first = "provider.tbd"; second = alias
+			if reverse { first = alias; second = "provider.tbd" }
+			append(args, root + "/" + first); append(args, root + "/" + second)
+			image, _, e = macholink.DarwinCommand(args)
+			if alias == "provider-copy.tbd"
+			{
+				t.expect(image == nil and e != nil and e.str() == "macholink: duplicate dynamic library identity '/provider.dylib'", "distinct files retain duplicate provider rejection in both orders")
+				continue
+			}
+			must(e)
+			t.expect(len(image) > 0, "same physical provider alias links in both orders")
+			parsed, e = object.ParseMachOImage(image); must(e)
+			t.expect(len(parsed.dependencies) == 1, "provider alias emits one dependency")
+		}
+	}
+	must(os.Writefile(root + "/malformed.tbd", "not a text stub"))
+	args = arguments(root); append(args, root + "/provider.tbd"); append(args, root + "/malformed.tbd")
+	image, _, e = macholink.DarwinCommand(args)
+	t.expect(image == nil and e != nil and strings.Contains(e.str(), root + "/malformed.tbd:"), "selected malformed provider error remains visible")
+}
+fn wrapperChecks(t:test.Tester)
+{
+	for progress = [false, true]
+	{
+		for outcome = 0; outcome < 4; outcome += 1
+		{
+			resetFake(outcome); o = new BuildOptions; o.quiet = !progress
+			_, stderr, code, runError = runLinkCmd(["linker"], "link", o)
+			expected = ""; if outcome == 1 { expected = "ld: warning: retained\n" }
+			t.expect(Captured == expected, "link wrapper emits successful warnings once, leaves failure output to caller")
+			t.expect((ProgressRuns == 1) == progress and (PlainRuns == 1) == !progress, "both progress/plain execution paths covered")
+			if outcome == 2 { t.expect(code == "1" and stderr == "ld: warning: retained" and len(runError) == 0, "failed linker preserves original captured output") }
+			if outcome == 3 { t.expect(runError == "spawn failed" and code == "", "process error preserved without warning emission") }
+		}
+	}
+	for outcome = 0; outcome < 5; outcome += 1
+	{
+		resetFake(outcome); o = new BuildOptions; o.internal = true
+		_, stderr, code, runError = runSelectedDarwinLink(o, ["mld", "input.o"])
+		t.expect(ArgsValid, "internal wrapper forwards operands without executable")
+		if outcome < 2
+		{
+			expected = ""; if outcome == 1 { expected = "mld: warning: retained\n" }
+			t.expect(code == "0" and len(runError) == 0 and Captured == expected and stderr == expected, "internal successful warning preserved/emitted once")
+		}
+		else
+		{
+			expected = "link failed"; if outcome == 3 { expected = "could not write linked image: write failed" }; if outcome == 4 { expected = "could not set linked image permissions: chmod failed" }
+			t.expect(code == "1" and Captured == "" and strings.Contains(stderr, expected) and strings.Contains(stderr, "mld: warning: retained"), "internal errors retain warning context without duplicate printing")
+		}
+		expectedWrites:int64 = 1; if outcome == 2 { expectedWrites = 0 }
+		t.expect(Writes == expectedWrites, "link errors never publish output")
+		t.expect((Removes == 1) == (outcome == 4), "permission failure removes only owned output")
+	}
+	for outcome = 0; outcome < 4; outcome += 1
+	{
+		resetFake(outcome); o = new BuildOptions
+		_, _, _, _ = runSelectedDarwinLink(o, ["external", "input.o"])
+		expected = ""; if outcome == 1 { expected = "ld: warning: retained\n" }
+		t.expect(Captured == expected, "selected external linker warnings follow same once-only success policy")
+	}
+	Captured = ""
+}
+fn generatorChecks(t:test.Tester)
+{
+	for row = [["aarch64-apple-macos10.15", "runtime", "no"], ["aarch64-apple-macos11.0", "", "no"], ["aarch64-apple-macos11.0", "runtime", "yes"], ["aarch64-apple-macos15.0", "stdlib", "yes"], ["aarch64-linux-gnu", "runtime", "no"], ["x86_64-apple-macos15.0", "runtime", "no"], ["arm64-apple-macos15.0", "runtime", "no"]]
+	{
+		for linker = ["", "mld", "/external/custom-linker"]
+		{
+			o = new BuildOptions; o.linker = linker
+			if row[1] == "runtime" { o.externalRuntimePath = "/runtime.dylib" }
+			if row[1] == "stdlib" { o.externalStdlibPath = "/stdlib.dylib" }
+			o.linkArgs = ["-Wl,-fixup_chains", "-Wl,-no_fixup_chains", "-Wl,-rpath,/preserved"]
+			expected = strings.Join(o.linkArgs, "|")
+			if row[2] == "yes" { expected = "-Wl,-no_fixup_chains|" + expected }
+			flags = darwinDriverLinkFlags(o, row[0])
+			t.expect(strings.Join(flags, "|") == expected, "actual producer emits classic default before unchanged user forwarding for any linker path")
+		}
+	}
+}
+fn cppPolicyChecks(t:test.Tester)
+{
+	for kind = ["", "asm", "c", "objc", "cpp", "objcpp"]
+	{
+		o = new BuildOptions; assets = new([]AssemblyDirective)
+		if len(kind) > 0
+		{
+			path = "/misleading.cpp"; if kind == "cpp" or kind == "objcpp" { path = "/misleading.s" }
+			append(assets, new AssemblyDirective(kind, "symbol", "", path))
+		}
+		markNativeCompilers(o, assets); o.nativeObjectiveC = hasObjectiveCSource(assets)
+		cpp = kind == "cpp" or kind == "objcpp"
+		t.expect(o.nativeCpp == cpp, "C++ requirement follows declared asset language, never filename")
+		for direct = [false, true]
+		{
+			DirectLink = direct
+			args, e = arm64ExecutableLinkArguments(o, "aarch64-apple-macos15.0", "main.o", new([]string), new([]LinkDirective), new([]string), "out", false, false); must(e)
+			if direct { t.expect(listContains(args, "-lc++") == cpp, "direct executable selects libc++ only for C++/Objective-C++") }
+			else { t.expect(listContains(args, "-nostdlib++") == !cpp, "compiler-driver executable suppresses implicit C++ for Meh/asm/C/Objective-C") }
+			t.expect(listContains(args, "-lobjc") == o.nativeObjectiveC, "Objective-C runtime policy remains independent")
+			args, e = sharedLibraryLinkArguments(o, "aarch64-apple-macos15.0", "main.o", new([]string), new([]LinkDirective), new([]string), "out.dylib", "private-output", cpp); must(e)
+			if direct { t.expect(listContains(args, "-lc++") == cpp, "shared direct helper preserves explicit C++ requirement") }
+			else { t.expect(listContains(args, "-nostdlib++") == !cpp, "shared driver helper preserves explicit C++ requirement") }
+		}
+	}
+	for direct = [false, true]
+	{
+		DirectLink = direct; o = new BuildOptions; o.libraryNativeSources = ["/command-owned.cpp"]
+		markNativeCompilers(o, new([]AssemblyDirective))
+		t.expect(o.nativeC and !o.nativeCpp, "command-owned C source policy does not infer language from suffix")
+		link = new LinkDirective("darwin"); append(link.libs, "c++")
+		args, e = arm64ExecutableLinkArguments(o, "aarch64-apple-macos15.0", "main.o", new([]string), [link], new([]string), "out", false, false); must(e)
+		t.expect(listContains(args, "-lc++"), "explicit library dependencies are retained without C++ source assets")
+	}
+	DirectLink = false
+}
+fn main()
+{
+	t = new test.Tester
+	demangleChecks(t, argv[0]); driverChecks(t, argv[0]); providerAliasChecks(t, argv[0]); wrapperChecks(t); generatorChecks(t); cppPolicyChecks(t)
+	if t.summary("mld driver compatibility") != 0 { exit(1) }
+}

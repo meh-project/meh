@@ -1,0 +1,973 @@
+// mehshape: format Meh source the one true way. By default each file is
+// rewritten in place, -d prints a diff, -l lists files that need formatting
+// (and exits 1 when any do), -p prints to stdout, and -h prints this summary.
+// -P rewrites bare calls that discard a return into `_ = call()` and -r
+// processes whole directories. Files that do not parse are reported on stderr
+// and make the exit code 1, but never crash.
+//
+// The @inc fixer: names used but not declared locally and not exported by an
+// @dot'd module are looked up in the stdlib
+// symbol table (index.meh); missing stdlib imports are reported and, when
+// rewriting, inserted with the other directives at the top of the file.
+@inc syntax
+@inc os
+@inc io
+@inc ./index
+@inc args
+@inc strings
+@inc sort
+
+fn readFile(path:string) string, error
+{
+	src, e = os.Readfile(path)
+	ret src, e
+}
+
+// writeOut writes text verbatim to stdout, bypassing the print family's
+// format engine so braces and colour tokens in the content survive. Returns
+// 1 when the write fails, 0 otherwise.
+fn writeOut(path:string, text:string) int64
+{
+	f = os.Stdout()
+	match f.writeStr(text)
+	{
+		OK(_): ret 0
+		Err(we):
+		{
+			eprintln("mehshape: {}: {}", path, we)
+			ret 1
+		}
+	}
+}
+
+// readSource returns a file's contents, or stdin when path is "-".
+fn readSource(path:string) string, error
+{
+	if path == "-"
+	{
+		s, e = io.ReadAll(os.Stdin())
+		ret s, e
+	}
+	src, re = readFile(path)
+	ret src, re
+}
+
+// lineDiff prints a block diff of the changed lines, trimmed to a common
+// line prefix and suffix.
+fn lineDiff(a:string, b:string) string
+{
+	al = StrLines(a)
+	bl = StrLines(b)
+	pre = new([]string)
+	pa = 0
+	pb = 0
+	for
+	{
+		if pa >= len(al) or pb >= len(bl)
+		{
+			break
+		}
+		if al[pa] != bl[pb]
+		{
+			break
+		}
+		append(pre, al[pa])
+		pa = pa + 1
+		pb = pb + 1
+	}
+	suf = new([]string)
+	sa = len(al)
+	sb = len(bl)
+	for
+	{
+		if sa <= pa or sb <= pb
+		{
+			break
+		}
+		if al[sa - 1] != bl[sb - 1]
+		{
+			break
+		}
+		append(suf, al[sa - 1])
+		sa = sa - 1
+		sb = sb - 1
+	}
+	out = ""
+	for i = 0; i < len(pre); i += 1
+	{
+		out = out + pre[i] + "\n"
+	}
+	for i = pa; i < sa; i += 1
+	{
+		out = out + "- " + al[i] + "\n"
+	}
+	for i = pb; i < sb; i += 1
+	{
+		out = out + "+ " + bl[i] + "\n"
+	}
+	for i = len(suf) - 1; i >= 0; i -= 1
+	{
+		out = out + suf[i] + "\n"
+	}
+	ret out
+}
+
+// StrLines splits s into lines without the trailing newlines.
+fn StrLines(s:string) []string
+{
+	out = new([]string)
+	start = 0
+	bs = strbytes(s)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == 10
+		{
+			append(out, str(bs, start, i - start))
+			start = i + 1
+		}
+	}
+	if start < len(bs)
+	{
+		append(out, str(bs, start, len(bs) - start))
+	}
+	ret out
+}
+
+// --- @inc fixer ---
+
+fn containsName(names:[]string, name:string) bool
+{
+	for n = names
+	{
+		if n == name
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// collectUses walks a node and appends every bare name that could come from
+// another module: called functions, class names in new, and type names.
+fn collectUses(n:syntax.Node, out:[]string)
+{
+	collectScopedUses(n, out, new([]string))
+}
+
+// Each child sequence has its own bindings; declarations affect later siblings.
+fn collectUseSequence(nodes:[]syntax.Node, out:[]string, parent:[]string)
+{
+	local = new([]string)
+	for name = parent { append(local, name) }
+	for node = nodes
+	{
+		collectScopedUses(node, out, local)
+		if node.kind == syntax.N.VarDecl or node.kind == syntax.N.Param { append(local, node.text) }
+		if node.kind == syntax.N.MultiAssign
+		{
+			for name = node.extra { append(local, name.text) }
+		}
+	}
+}
+
+fn collectScopedUses(n:syntax.Node, out:[]string, local:[]string)
+{
+	if n.kind == syntax.N.Call and !containsName(local, n.text)
+	{
+		append(out, n.text)
+	}
+	else if n.kind == syntax.N.New
+	{
+		if len(n.extra) > 0 and !isContainerType(n.extra[0].text)
+		{
+			append(out, n.extra[0].text)
+		}
+	}
+	else if n.kind == syntax.N.Type
+	{
+		t = baseTypeName(n.text)
+		if !isPrimitiveType(t) { append(out, t) }
+	}
+	bound = new([]string)
+	for name = local { append(bound, name) }
+	if n.kind == syntax.N.Function or n.kind == syntax.N.Method or n.kind == syntax.N.Lambda
+	{
+		for param = n.extra { if param.kind == syntax.N.Param { append(bound, param.text) } }
+		for param = n.tparams { append(bound, param.text) }
+	}
+	collectUseSequence(n.parts, out, bound)
+	if n.kind == syntax.N.For
+	{
+		for init = n.parts
+		{
+			if init.kind == syntax.N.VarDecl { append(bound, init.text) }
+			if init.kind == syntax.N.MultiAssign { for name = init.extra { append(bound, name.text) } }
+		}
+	}
+	collectUseSequence(n.extra, out, bound)
+	collectUseSequence(n.more, out, bound)
+	collectUseSequence(n.tail, out, bound)
+	collectUseSequence(n.tparams, out, bound)
+}
+
+// isContainerType reports whether a canonical type is a generic container
+// (list/chan/map) rather than a named class.
+fn isContainerType(t:string) bool
+{
+	if strings.HasPrefix(t, "list:")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "chan:")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "map:")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "set:")
+	{
+		ret true
+	}
+	ret false
+}
+
+// baseTypeName strips generic and storage prefixes from a canonical type name.
+fn baseTypeName(t:string) string
+{
+	if strings.HasPrefix(t, "list:")
+	{
+		ret baseTypeName(strings.Substring(t, 5, len(t) - 5))
+	}
+	if strings.HasPrefix(t, "chan:")
+	{
+		ret baseTypeName(strings.Substring(t, 5, len(t) - 5))
+	}
+	if strings.HasPrefix(t, "map:")
+	{
+		ret baseTypeName(strings.Substring(t, 4, len(t) - 4))
+	}
+	if strings.HasPrefix(t, "set:")
+	{
+		ret baseTypeName(strings.Substring(t, 4, len(t) - 4))
+	}
+	if strings.HasPrefix(t, "weak:")
+	{
+		ret baseTypeName(strings.Substring(t, 5, len(t) - 5))
+	}
+	ret t
+}
+
+// isPrimitiveType reports whether t is a built-in scalar type name, which can
+// never come from a module (rand exports functions named int64/bool/float64,
+// so these must not be treated as missing imports).
+fn isPrimitiveType(t:string) bool
+{
+	if t == "int" or t == "int8" or t == "int16" or t == "int32" or t == "int64" or t == "uint" or t == "uint8" or t == "uint16" or t == "uint32" or t == "uint64" or t == "byte" or t == "float" or t == "float32" or t == "float64" or t == "bool" or t == "string" or t == "error"
+	{
+		ret true
+	}
+	ret false
+}
+
+// incNames returns imports of the requested directive kind.
+fn incNames(items:[]syntax.Node, kind:string) []string
+{
+	out = new([]string)
+	for item = items
+	{
+		if item.kind == syntax.N.Directive and item.text == kind
+		{
+			append(out, item.text2)
+		}
+	}
+	ret out
+}
+
+// duplicateIncDiagnostics returns source-labelled diagnostics for repeated
+// @inc directives in one file. Repeated imports are harmless at runtime but
+// usually indicate stale or accidental module wiring.
+fn duplicateIncDiagnostics(items:[]syntax.Node, path:string) []string
+{
+	seen = new(map[string]bool)
+	out = new([]string)
+	for item = items
+	{
+		if item.kind != syntax.N.Directive or item.text != "inc" { continue }
+		if seen[item.text2]
+		{
+			append(out, path + ":" + item.line.str() + ":1: error: duplicate @inc '" + item.text2 + "'")
+		}
+		else { seen[item.text2] = true }
+	}
+	ret out
+}
+
+fn incAlias(name:string) string
+{
+	if len(name) == 0 { ret "" }
+	parts = strings.Split(name, "/")
+	ret parts[len(parts) - 1]
+}
+
+fn identifierByte(value:uint8) bool
+{
+	v = int(value)
+	ret (v >= 48 and v <= 57) or (v >= 65 and v <= 90) or (v >= 97 and v <= 122) or v == 95
+}
+
+fn qualifiedTypeUses(typeName:string, alias:string) bool
+{
+	bs = strbytes(typeName)
+	needle = alias + "."
+	for i = 0; i + len(needle) <= len(bs); i += 1
+	{
+		if i > 0 and identifierByte(bs[i - 1]) { continue }
+		if str(bs, i, len(needle)) == needle { ret true }
+	}
+	ret false
+}
+
+fn qualifiedUseFound(n:syntax.Node, alias:string) bool
+{
+	if (n.kind == syntax.N.Member or n.kind == syntax.N.MemberCall) and len(n.parts) > 0 and n.parts[0].kind == syntax.N.Name and n.parts[0].text == alias
+	{
+		ret true
+	}
+	if n.kind == syntax.N.Type and qualifiedTypeUses(n.text, alias) { ret true }
+	for i = 0; i < len(n.parts); i += 1 { if qualifiedUseFound(n.parts[i], alias) { ret true } }
+	for i = 0; i < len(n.extra); i += 1 { if qualifiedUseFound(n.extra[i], alias) { ret true } }
+	for i = 0; i < len(n.more); i += 1 { if qualifiedUseFound(n.more[i], alias) { ret true } }
+	for i = 0; i < len(n.tail); i += 1 { if qualifiedUseFound(n.tail[i], alias) { ret true } }
+	for i = 0; i < len(n.tparams); i += 1 { if qualifiedUseFound(n.tparams[i], alias) { ret true } }
+	ret false
+}
+
+// unusedIncDiagnostics finds imports that have no qualified references in
+// their source file. Sibling files are checked independently so an import in
+// one file does not hide a stale directive in another.
+fn unusedIncDiagnostics(items:[]syntax.Node, path:string) []string
+{
+	out = new([]string)
+	counts = new(map[string]int64)
+	for item = items
+	{
+		if item.kind == syntax.N.Directive and item.text == "inc" { counts[item.text2] += 1 }
+	}
+	for item = items
+	{
+		if item.kind != syntax.N.Directive or item.text != "inc" { continue }
+		// The duplicate diagnostic is more useful than an additional unused
+		// warning for the same repeated directive.
+		if counts[item.text2] > 1 { continue }
+		alias = incAlias(item.text2)
+		used = false
+		for node = items
+		{
+			if qualifiedUseFound(node, alias) { used = true; break }
+		}
+		if !used { append(out, path + ":" + item.line.str() + ":1: warning: @inc '" + item.text2 + "' is unused in this file") }
+	}
+	ret out
+}
+
+// moduleName returns the module a parsed file declares, or "" when it does
+// not declare one.
+fn moduleName(items:[]syntax.Node) string
+{
+	for item = items
+	{
+		if item.kind == syntax.N.Directive and item.text == "mod"
+		{
+			ret item.text2
+		}
+	}
+	ret ""
+}
+
+// basename returns the final path component of path.
+fn basename(path:string) string
+{
+	bs = strbytes(path)
+	for i = len(bs) - 1; i >= 0; i -= 1
+	{
+		if bs[i] == 47
+		{
+			ret str(bs, i + 1, len(bs) - i - 1)
+		}
+	}
+	ret path
+}
+
+// siblingItems returns parsed sibling files that belong to the same module.
+// A file with no @mod is treated as a sibling because the compiler merges such
+// helper files into the declared module too.
+fn siblingItems(items:[]syntax.Node, path:string) []syntax.Node
+{
+	out = new([]syntax.Node)
+	mod = moduleName(items)
+	if len(mod) == 0 or mod == "main" or path == "-" { ret out }
+	dirPath = os.Dir(path)
+	entries, e = os.Readdir(dirPath)
+	if e != nil { ret out }
+	for entry = entries
+	{
+		if entry == basename(path) { continue }
+		full = os.PathJoin(dirPath, entry)
+		if os.Isdir(full) or !strings.HasSuffix(entry, ".meh") { continue }
+		ssrc, re = readFile(full)
+		if re != nil { continue }
+		sitems = parseOf(ssrc)
+		smod = moduleName(sitems)
+		if smod == mod or smod == ""
+		{
+			for n = sitems { append(out, n) }
+		}
+	}
+	ret out
+}
+
+// missingInc returns modules needed by bare names. Only dot imports make
+// exports available unqualified; dependencies do not enter the caller's scope.
+fn missingInc(items:[]syntax.Node, path:string) []string
+{
+	local = syntax.DeclaredNames(items)
+	incs = incNames(items, "inc")
+	dots = incNames(items, "dot")
+	used = new([]string)
+	for i = 0; i < len(items); i += 1
+	{
+		collectUses(items[i], used)
+	}
+	siblings = siblingItems(items, path)
+	ln = syntax.DeclaredNames(siblings)
+	for n = ln { append(local, n) }
+	ins = incNames(siblings, "inc")
+	for n = ins { append(incs, n) }
+	ds = incNames(siblings, "dot")
+	for n = ds { append(dots, n) }
+	missing = new([]string)
+	selfMod = moduleName(items)
+	for name = used
+	{
+		if containsName(local, name) or containsName(incs, name)
+		{
+			continue
+		}
+		mod = stdlibModule(name)
+		if mod == ""
+		{
+			continue
+		}
+		// A file must not @inc its own module: names the module itself
+		// declares (including intrinsic symbols the module owns) are in
+		// scope without an import, and a self-inc confuses the C++ driver's
+		// module resolution.
+		if len(selfMod) > 0 and selfMod == mod
+		{
+			continue
+		}
+		if containsName(dots, mod)
+		{
+			continue
+		}
+		if !containsName(missing, mod)
+		{
+			append(missing, mod)
+		}
+	}
+	ret missing
+}
+
+// insertDirectives adds @dot lines after the file's existing directive block.
+fn insertDirectives(src:string, missing:[]string) string
+{
+	lines = StrLines(src)
+	idx = 0
+	for idx < len(lines)
+	{
+		line = lines[idx]
+		if len(line) > 0 and line[0] == 64
+		{
+			idx = idx + 1
+		}
+		else
+		{
+			break
+		}
+	}
+	out = ""
+	for i = 0; i < idx; i += 1
+	{
+		out = out + lines[i] + "\n"
+	}
+	for m = missing
+	{
+		out = out + "@dot " + m + "\n"
+	}
+	if idx < len(lines) and len(missing) > 0
+	{
+		out = out + "\n"
+	}
+	for i = idx; i < len(lines); i += 1
+	{
+		out = out + lines[i] + "\n"
+	}
+	ret out
+}
+
+// parseOf parses source into its top-level items (empty on failure).
+fn parseOf(src:string) []syntax.Node
+{
+	p = new syntax.SyntaxParser(syntax.Lex(src))
+	items = p.parseFile()
+	ret items
+}
+
+// The tier-1 language builtins: always available, lowercase. A call to one of
+// these with an accidental initial capital is corrected by fixCaseTypos.
+fn isBuiltin(name:string) bool
+{
+	if name == "print" or name == "println" or name == "eprint" or name == "eprintln" or name == "format" or name == "int" or name == "uint" or name == "float" or name == "type" or name == "exit" or name == "len" or name == "append" or name == "delete" or name == "new" or name == "bytes" or name == "strbytes" or name == "str" or name == "free" or name == "now" or name == "nano" or name == "clock" or name == "sleep" or name == "pow" or name == "inf" or name == "nan"
+	{
+		ret true
+	}
+	ret false
+}
+
+// flipCase returns name with the first letter's case flipped (A<->a). The
+// first byte is ASCII in practice (identifiers cannot start with a UTF-8
+// continuation byte).
+fn flipCase(name:string) string
+{
+	bs = strbytes(name)
+	if len(bs) == 0
+	{
+		ret name
+	}
+	c = bs[0]
+	if c >= 65 and c <= 90
+	{
+		c = c + 32
+	}
+	else if c >= 97 and c <= 122
+	{
+		c = c - 32
+	}
+	bs[0] = c
+	ret str(bs, 0, len(bs))
+}
+
+// fixCaseTypos rewrites bare calls whose case does not match any known
+// declaration, when flipping the case yields exactly one known name (a local
+// or sibling declaration, a stdlib export, or a lowercase builtin). It parses
+// the shaped source, mutates the syntax.N.Call nodes in place and reprints.
+fn fixCaseTypos(src:string, path:string) string
+{
+	items = parseOf(src)
+	if len(items) == 0
+	{
+		ret src
+	}
+	known = new([]string)
+	local = syntax.DeclaredNames(items)
+	for n = local
+	{
+		append(known, n)
+	}
+	siblings = siblingItems(items, path)
+	ln = syntax.DeclaredNames(siblings)
+	for n = ln { append(known, n) }
+	changed = false
+	for i = 0; i < len(items); i += 1
+	{
+		if fixCaseWalk(items[i], known)
+		{
+			changed = true
+		}
+	}
+	if !changed
+	{
+		ret src
+	}
+	pr = new syntax.Printer
+	pr.printItems(items)
+	ret pr.result()
+}
+
+// fixCaseWalk recursively rewrites bare call names in a node tree. Returns
+// whether anything changed. A name is rewritten when it is not itself known
+// but its case-flipped form is the unique known match.
+fn fixCaseWalk(n:syntax.Node, known:[]string) bool
+{
+	changed = false
+	if n.kind == syntax.N.Call
+	{
+		name = n.text
+		if !containsName(known, name)
+		{
+			flipped = flipCase(name)
+			if containsName(known, flipped) or isBuiltin(flipped) or len(stdlibModule(flipped)) > 0
+			{
+				n.text = flipped
+				changed = true
+			}
+		}
+	}
+	for i = 0; i < len(n.parts); i += 1
+	{
+		if fixCaseWalk(n.parts[i], known)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.extra); i += 1
+	{
+		if fixCaseWalk(n.extra[i], known)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.more); i += 1
+	{
+		if fixCaseWalk(n.more[i], known)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.tail); i += 1
+	{
+		if fixCaseWalk(n.tail[i], known)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.tparams); i += 1
+	{
+		if fixCaseWalk(n.tparams[i], known)
+		{
+			changed = true
+		}
+	}
+	ret changed
+}
+
+// --- paranoid mode ---
+
+// voidNames returns the bare names of top-level functions declared without a
+// return type; bare calls to those never need a capture.
+fn voidNames(items:[]syntax.Node) []string
+{
+	out = new([]string)
+	for item = items
+	{
+		if item.kind == syntax.N.Function or item.kind == syntax.N.ExternFn
+		{
+			if len(item.more) == 0
+			{
+				append(out, item.text)
+			}
+		}
+	}
+	ret out
+}
+
+// isVoidBuiltin reports whether a call to name returns no value and so is
+// never rewritten by paranoid mode.
+fn isVoidBuiltin(name:string) bool
+{
+	if name == "print" or name == "println" or name == "eprint" or name == "eprintln" or name == "exit"
+	{
+		ret true
+	}
+	ret false
+}
+
+// paranoidWalk rewrites bare statements that call a value-returning function
+// into `_ = call()`, so discarded returns are explicit. Known-void calls
+// (declared in the module or a void builtin) and `co` spawns are left alone,
+// the latter keeping its uncaptured fastpath. Returns whether anything
+// changed.
+fn paranoidWalk(n:syntax.Node, voids:[]string, inDefer:bool) bool
+{
+	changed = false
+	if n.kind == syntax.N.ExprStmt and len(n.parts) > 0 and !inDefer
+	{
+		e = n.parts[0]
+		if e.kind == syntax.N.Call and !containsName(voids, e.text) and !isVoidBuiltin(e.text)
+		{
+			n.kind = syntax.N.VarDecl
+			n.text = "_"
+			changed = true
+		}
+		else if e.kind == syntax.N.MemberCall
+		{
+			n.kind = syntax.N.VarDecl
+			n.text = "_"
+			changed = true
+		}
+	}
+	nest = inDefer or n.kind == syntax.N.Defer
+	for i = 0; i < len(n.parts); i += 1
+	{
+		if paranoidWalk(n.parts[i], voids, nest)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.extra); i += 1
+	{
+		if paranoidWalk(n.extra[i], voids, nest)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.more); i += 1
+	{
+		if paranoidWalk(n.more[i], voids, nest)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.tail); i += 1
+	{
+		if paranoidWalk(n.tail[i], voids, nest)
+		{
+			changed = true
+		}
+	}
+	for i = 0; i < len(n.tparams); i += 1
+	{
+		if paranoidWalk(n.tparams[i], voids, nest)
+		{
+			changed = true
+		}
+	}
+	ret changed
+}
+
+// paranoidTransform rewrites bare value-returning calls in src to
+// `_ = call()`, leaving void calls and co spawns untouched. Returns the
+// rewritten source, or the original when nothing changed.
+fn paranoidTransform(src:string, path:string) string
+{
+	items = parseOf(src)
+	if len(items) == 0
+	{
+		ret src
+	}
+	voids = voidNames(items)
+	siblings = siblingItems(items, path)
+	vn = voidNames(siblings)
+	for n = vn { append(voids, n) }
+	changed = false
+	for i = 0; i < len(items); i += 1
+	{
+		if paranoidWalk(items[i], voids, false)
+		{
+			changed = true
+		}
+	}
+	if !changed
+	{
+		ret src
+	}
+	pr = new syntax.Printer
+	pr.printItems(items)
+	ret pr.result()
+}
+
+// collectFiles appends every .meh file under path (a file or directory) to
+// out, recursing through directories and skipping dot-prefixed entries.
+fn collectFiles(path:string, out:[]string)
+{
+	if os.Isdir(path)
+	{
+		entries, e = os.Readdir(path)
+		if e != nil
+		{
+			eprintln("mehshape: {}: {}", path, e)
+			ret
+		}
+		for entry = entries
+		{
+			if len(entry) > 0 and entry[0] == 46
+			{
+				continue
+			}
+			collectFiles(os.PathJoin(path, entry), out)
+		}
+		ret
+	}
+	if strings.HasSuffix(path, ".meh")
+	{
+		append(out, path)
+	}
+}
+
+fn main()
+{
+	opt = new args.ArgParser("mehshape", "format Meh source the one true way (default: rewrite in place)")
+	opt.addFlag("d", "", "print a diff instead of rewriting")
+	opt.addFlag("l", "", "list files that need formatting, exit 1 if any")
+	opt.addFlag("p", "", "print the formatted text to stdout")
+	opt.addFlag("F", "", "format only: skip fixing missing imports")
+	opt.addFlag("c", "", "correct case typos in calls: rewrite a bare call to the case-flipped name when that is the only matching declaration")
+	opt.addFlag("P", "paranoid", "rewrite bare calls that discard a return to _ = call(), leaving co spawns and void calls alone")
+	opt.addFlag("r", "recursive", "process directories recursively, formatting every .meh file under them")
+	opt.addFlag("V", "version", "print the version and exit")
+	opt.addPosList("files", "files to format")
+	e = opt.parse(argv)
+	if e != nil
+	{
+		eprintln("mehshape: {}", e)
+		exit(1)
+	}
+	if opt.wantHelp()
+	{
+		println(opt.help())
+		ret
+	}
+	if opt.getBool("V")
+	{
+		println("mehshape {}", build.Version())
+		ret
+	}
+	mode = "write"
+	if opt.getBool("l")
+	{
+		mode = "list"
+	}
+	else if opt.getBool("d")
+	{
+		mode = "diff"
+	}
+	else if opt.getBool("p")
+	{
+		mode = "print"
+	}
+	fixInc = !opt.getBool("F")
+	fixCase = opt.getBool("c")
+	paranoid = opt.getBool("P")
+	recursive = opt.getBool("r")
+	files = opt.getPosStrList("files")
+	if len(files) == 0
+	{
+		println(opt.help())
+		exit(1)
+	}
+	expanded = new([]string)
+	for path = files
+	{
+		if path == "-"
+		{
+			append(expanded, path)
+		}
+		else if recursive
+		{
+			collectFiles(path, expanded)
+		}
+		else
+		{
+			append(expanded, path)
+		}
+	}
+	if recursive
+	{
+		expanded = sort.Sorted(expanded)
+	}
+	files = expanded
+	problems = 0
+	for path = files
+	{
+		src, re = readSource(path)
+		if re != nil
+		{
+			eprintln("mehshape: {}: {}", path, re)
+			problems += 1
+			continue
+		}
+		out, se = syntax.Shape(src)
+		if se != nil
+		{
+			eprintln("mehshape: {}: {}", path, se)
+			problems += 1
+			continue
+		}
+		missing = new([]string)
+		items = parseOf(src)
+		duplicates = duplicateIncDiagnostics(items, path)
+		for diagnostic = duplicates { eprintln("{}", diagnostic) }
+		problems += len(duplicates)
+		unused = new([]string)
+		if mode == "list" { unused = unusedIncDiagnostics(items, path) }
+		for diagnostic = unused { eprintln("{}", diagnostic) }
+		problems += len(unused)
+		if fixInc
+		{
+			missing = missingInc(items, path)
+		}
+		if fixCase
+		{
+			out = fixCaseTypos(out, path)
+		}
+		if paranoid
+		{
+			out = paranoidTransform(out, path)
+		}
+		if mode == "list"
+		{
+			changed = false
+			if out != src or len(missing) > 0
+			{
+				problems += writeOut(path, path + "\n")
+				changed = true
+			}
+			if changed
+			{
+				problems += 1
+			}
+			continue
+		}
+		if mode == "diff"
+		{
+			if out != src
+			{
+				problems += writeOut(path, lineDiff(src, out) + "\n")
+			}
+			for m = missing
+			{
+				println("+ @dot {}", m)
+			}
+			continue
+		}
+		if mode == "print"
+		{
+			// Pure formatting for editors; no @inc insertion.
+			problems += writeOut(path, out)
+			continue
+		}
+		if len(missing) > 0
+		{
+			out = insertDirectives(out, missing)
+		}
+		if out != src
+		{
+			we = os.Writefile(path, out)
+			if we != nil
+			{
+				eprintln("mehshape: {}: {}", path, we)
+				problems += 1
+			}
+			else
+			{
+				for m = missing
+				{
+					eprintln("{}: added @dot {}", path, m)
+				}
+			}
+		}
+	}
+	exit(problems)
+}

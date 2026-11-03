@@ -1,0 +1,92 @@
+@mod compiler
+@dot syntax
+
+fn IrAssignsParameter(n:Node, name:string) bool
+{
+	if n.kind == N.Lambda { ret false }
+	if n.kind == N.VarDecl and n.text == name and len(n.extra) == 0 { ret true }
+	if (n.kind == N.Assign or n.kind == N.Compound) and len(n.parts) > 0 and n.parts[0].kind == N.Name and n.parts[0].text == name { ret true }
+	if n.kind == N.MultiAssign
+	{
+		for target = n.extra { if target.kind == N.Name and target.text == name { ret true } }
+	}
+	for child = n.parts { if IrAssignsParameter(child, name) { ret true } }
+	for child = n.extra { if IrAssignsParameter(child, name) { ret true } }
+	for child = n.tail { if IrAssignsParameter(child, name) { ret true } }
+	for child = n.more { if IrAssignsParameter(child, name) { ret true } }
+	ret false
+}
+
+extend class IrGen
+{
+	// Give value records and tuples containing records private storage before
+	// later arguments can mutate their source. Their storage cannot be retained.
+	fn ownMethodRecordArgument(value:ExprValue, sig:FnSig, index:int64) ExprValue
+	{
+		recordTuple = self.isManagedTuple(value.typ) and !self.isManagedScalarTuple(value.typ)
+		if value.owned or (!self.isValueStruct(value.typ) and !recordTuple) or sig == nil or index >= len(sig.paramNames) { ret value }
+		name, typeName = splitNameType(sig.paramNames[index])
+		t = self.typeFromTypeName(typeName)
+		if t.ownership == "borrow:" or sig.ownership == "manual" and t.ownership != "take:" or irBorrowsParameter(sig, name) { ret value }
+		copied = ""
+		if recordTuple { copied = self.secureManagedTuple(value.value, value.typ) }
+		else { copied = self.copyStructValue(value.value, value.typ.name) }
+		copy = new ExprValue(copied, value.typ)
+		copy.owned = true
+		ret copy
+	}
+
+	// Secure a borrowed method result before releasing its temporary source argument.
+	fn ownBorrowedMethodResult(value:ExprValue, sig:FnSig, sourceTemporary:bool) ExprValue
+	{
+		if sig == nil or len(sig.resultNames) != 1 { ret value }
+		if len(irBorrowResultSource(sig)) == 0
+		{
+			if self.isValueStruct(value.typ) { value.owned = true }
+			ret value
+		}
+		if !sourceTemporary { ret value }
+		if self.isManagedTuple(value.typ)
+		{
+			value.value = self.secureManagedTuple(value.value, value.typ)
+			value.owned = true
+		}
+		else if self.isValueStruct(value.typ)
+		{
+			value.value = self.copyStructValue(value.value, value.typ.name)
+			value.owned = true
+		}
+		else if self.isManaged(value.typ) or value.typ.kind == TK.Err
+		{
+			self.emitManagedRetain(value.value, value.typ)
+			value.owned = true
+		}
+		ret value
+	}
+
+	// A conditional assignment must not make cleanup release the caller's
+	// borrowed reference on paths where the assignment never executes.
+	fn ownReassignedParameter(name:string, t:SType, value:string, slot:string, body:[]Node)
+	{
+		manualImplicit = self.currentOwnership == "manual" and self.manualImplicitType(t)
+		if self.currentOwnership == "manual" and !manualImplicit or !self.isManaged(t) { ret }
+		if self.slotOwned(name) and (!manualImplicit or self.ownsManualInvocationParameter(name) or self.manualConsumedParameterType(name) != nil) { ret }
+		assigned = false
+		for statement = body { if IrAssignsParameter(statement, name) { assigned = true; break } }
+		if !assigned { ret }
+		if self.isManagedTuple(t)
+		{
+			copy = self.secureManagedTuple(value, t)
+			self.emit("  store " + self.llvmType(t) + " " + copy + ", ptr " + slot + ", align 8")
+		}
+		else if self.isValueStruct(t)
+		{
+			copy = self.copyStructValue(value, t.name)
+			self.emit("  store ptr " + copy + ", ptr " + slot + ", align 8")
+		}
+		else { self.emitManagedRetain(value, t) }
+		if manualImplicit { self.manualImplicitParameters[slot] = t }
+		if !self.slotOwned(name) { self.manageParameter(name) }
+		else if manualImplicit { self.recordCancellationOwner(name) }
+	}
+}

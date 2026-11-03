@@ -1,0 +1,232 @@
+@dot os
+@mod mehc
+@dot strings
+
+// safeModuleComponent rejects values that could escape the module cache or a
+// temporary clone when they are used as path components.
+fn safeModuleComponent(value:string) bool
+{
+	if len(value) == 0 or value == "." or value == ".."
+	{
+		ret false
+	}
+	bs = strbytes(value)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == mehPathSlash or bs[i] == mehPathBackslash
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn splitModulePath(value:string) []string
+{
+	out = new([]string)
+	bs = strbytes(value)
+	start = 0
+	for i = 0; i <= len(bs); i += 1
+	{
+		if i == len(bs) or bs[i] == mehPathSlash
+		{
+			append(out, str(bs, start, i - start))
+			start = i + 1
+		}
+	}
+	ret out
+}
+
+fn moduleCacheKey(name:string, version:string) string
+{
+	key = ""
+	hex = "0123456789abcdef"
+	bs = strbytes(name)
+	for i = 0; i < len(bs); i += 1
+	{
+		value = int(bs[i])
+		key = key + str(strbytes(hex), value / 16, 1) + str(strbytes(hex), value - (value / 16) * 16, 1)
+	}
+	ret key + "@" + version
+}
+
+fn hasModuleSources(dir:string) bool
+{
+	entries, err = Readdir(dir)
+	if err != nil
+	{
+		ret false
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		if HasSuffix(entries[i], ".meh") and Isreg(dir + "/" + entries[i])
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// copyModuleTree copies a fetched module into the cache without retaining its
+// repository metadata. Source files are copied verbatim so nested modules and
+// non-Meh assets remain available to the normal @inc resolver.
+fn copyModuleTree(source:string, destination:string) string
+{
+	if Mkdirall(destination, 0o755) != nil
+	{
+		ret "could not create module cache directory '" + destination + "'"
+	}
+	entries, err = Readdir(source)
+	if err != nil
+	{
+		ret "could not read fetched module: " + err.str()
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		name = entries[i]
+		if name == ".git"
+		{
+			continue
+		}
+		src = source + "/" + name
+		dst = destination + "/" + name
+		if Isdir(src)
+		{
+			errText = copyModuleTree(src, dst)
+			if len(errText) > 0
+			{
+				ret errText
+			}
+		}
+		else if Isreg(src)
+		{
+			content, rerr = Readfile(src)
+			if rerr != nil
+			{
+				ret "could not read fetched module file '" + src + "': " + rerr.str()
+			}
+			werr = Writefile(dst, content)
+			if werr != nil
+			{
+				ret "could not write module cache file '" + dst + "': " + werr.str()
+			}
+		}
+	}
+	ret ""
+}
+
+fn fetchModule(modulePath:string, version:string, cacheDir:string) string
+{
+	if !safeModuleComponent(version)
+	{
+		ret "require version '" + version + "' is not allowed"
+	}
+	repository = modulePath
+	subdir = ""
+	if !HasPrefix(modulePath, "/") and !HasPrefix(modulePath, "./")
+	{
+		parts = splitModulePath(modulePath)
+		if len(parts) < 3
+		{
+			ret "module path must be host/org/repo[/subdir] or a local repository path"
+		}
+		for i = 0; i < len(parts); i += 1
+		{
+			if len(parts[i]) == 0 or !safeModuleComponent(parts[i])
+			{
+				ret "module path segment '" + parts[i] + "' is not allowed"
+			}
+		}
+		repository = "https://" + parts[0] + "/" + parts[1] + "/" + parts[2]
+		for i = 3; i < len(parts); i += 1
+		{
+			if len(subdir) > 0
+			{
+				subdir = subdir + "/"
+			}
+			subdir = subdir + parts[i]
+		}
+	}
+	temporary = Tempdir() + "/meh-module-" + Pid().str() + "-" + nano().str()
+	argv = ["git", "clone", "--depth", "1", "--branch", version, repository, temporary]
+	so, se, code, runErr = runCmd(argv)
+	if len(runErr) > 0 or code != "0"
+	{
+		Remove(temporary)
+		message = "could not fetch module '" + modulePath + "'"
+		if len(se) > 0
+		{
+			message = message + ": " + Trim(se)
+		}
+		else if len(so) > 0
+		{
+			message = message + ": " + Trim(so)
+		}
+		else if len(runErr) > 0
+		{
+			message = message + ": " + runErr
+		}
+		ret message
+	}
+	source = temporary
+	if len(subdir) > 0
+	{
+		source = source + "/" + subdir
+	}
+	if !Isdir(source)
+	{
+		Remove(temporary)
+		ret "module '" + modulePath + "' has no '" + subdir + "' directory in its repository"
+	}
+	if Mkdirall(dirOf(cacheDir), 0o755) != nil
+	{
+		Remove(temporary)
+		ret "could not create the module cache directory"
+	}
+	Remove(cacheDir)
+	copyErr = copyModuleTree(source, cacheDir)
+	Remove(temporary)
+	if len(copyErr) > 0
+	{
+		Remove(cacheDir)
+		ret copyErr
+	}
+	ret ""
+}
+
+// resolveModules makes required modules available to @inc and returns the
+// cache directory for each module path. Missing modules are fetched through
+// git, matching the native driver's cache layout and diagnostics.
+fn resolveModules(project:Project) map[string]string, []string
+{
+	result = new(map[string]string)
+	errors = new([]string)
+	cacheRoot = moduleCacheRoot()
+	for i = 0; i < len(project.requires); i += 1
+	{
+		name = project.requires[i].name
+		version = project.requires[i].version
+		if len(name) == 0
+		{
+			append(errors, "require needs a module path")
+			continue
+		}
+		if len(version) == 0
+		{
+			append(errors, "require '" + name + "' needs a version")
+			continue
+		}
+		cacheDir = cacheRoot + "/" + moduleCacheKey(name, version)
+		if !hasModuleSources(cacheDir)
+		{
+			fetchErr = fetchModule(name, version, cacheDir)
+			if len(fetchErr) > 0
+			{
+				append(errors, fetchErr)
+				continue
+			}
+		}
+		result[name] = cacheDir
+	}
+	ret result, errors
+}

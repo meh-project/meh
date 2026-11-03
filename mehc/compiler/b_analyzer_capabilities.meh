@@ -1,0 +1,200 @@
+@mod compiler
+@dot syntax
+
+class ConstraintUse
+{
+	node:Node
+	module:string
+	fn init(node:Node, module:string)
+	{
+		self.node = node
+		self.module = module
+	}
+}
+
+extend class Analyzer
+{
+	fn capabilityValueType(name:string, parameters:[]string) string
+	{
+		start = 0
+		bs = strbytes(name)
+		for i = 0; i <= len(bs); i += 1
+		{
+			// Parentheses in encoded type names carry a borrow-region name,
+			// which belongs to the value namespace rather than the type.
+			if i < len(bs) and bs[i] == 40
+			{
+				for i < len(bs) and bs[i] != 41 { i += 1 }
+				start = i + 1
+				continue
+			}
+			identifier = false
+			if i < len(bs) { identifier = (bs[i] >= 65 and bs[i] <= 90) or (bs[i] >= 97 and bs[i] <= 122) or (bs[i] >= 48 and bs[i] <= 57) or bs[i] == 95 or bs[i] == 46 }
+			if identifier { continue }
+			if i > start
+			{
+				component = str(bs, start, i - start)
+				prefix = i < len(bs) and bs[i] == 58 and (component == "list" or component == "map" or component == "set" or component == "chan" or component == "fn" or component == "tuple" or component == "weak" or component == "optional" or component == "take" or component == "borrow" or component == "shared" or component == "sync")
+				parameter = false
+				for declared = parameters { if component == declared { parameter = true } }
+				if !prefix and !parameter and self.capabilityName(component) != "" { ret component }
+			}
+			start = i + 1
+		}
+		ret ""
+	}
+
+	fn registerCapability(n:Node)
+	{
+		if isIntrinsicTypeName(n.text) or self.capabilities[n.text] != nil
+		{
+			self.error("duplicate or reserved capability name '" + n.text + "'")
+			ret
+		}
+		n.text2 = self.regModule
+		self.capabilities[n.text] = n
+	}
+
+	// capabilityName resolves a compile-time name without making it a value type.
+	fn capabilityName(name:string) string
+	{
+		dot = strIndexOf(name, ".")
+		if dot < 0
+		{
+			if self.capabilities[name] != nil { ret name }
+			ret ""
+		}
+		module = str(strbytes(name), 0, dot)
+		bare = str(strbytes(name), dot + 1, len(name) - dot - 1)
+		cap = self.capabilities[bare]
+		if cap != nil and cap.text2 == module and (module == self.curModule or module == self.moduleName or self.moduleLoaded(module)) { ret bare }
+		ret ""
+	}
+
+	fn checkCapabilityVisibility(name:string, resolved:string)
+	{
+		cap = self.capabilities[resolved]
+		if cap == nil or strIndexOf(name, ".") >= 0 { ret }
+		owner = cap.text2
+		if owner != "" and owner != self.curModule and !self.isDotModule(owner) and self.moduleLoaded(owner)
+		{
+			self.error("capability '" + name + "' requires qualification; use '" + owner + "." + name + "'")
+		}
+	}
+
+	fn resolveCapabilities()
+	{
+		saved = self.curModule
+		for name, cap = self.capabilities
+		{
+			self.curModule = cap.text2
+			self.curLine = cap.line
+			if self.interfaces[name] != nil or self.structs[name] != nil or self.enums[name] != nil
+			{
+				self.error("capability name '" + name + "' conflicts with a type")
+			}
+			if len(cap.parts) == 0 { self.error("capability '" + name + "' must contain at least one interface") }
+			seen = new(map[string]bool)
+			cap.more = new([]Node)
+			for member = cap.parts
+			{
+				self.checkBareTypeRef(member.text)
+				t = self.typeFromName(member.text)
+				if t.kind != TK.Interface or self.interfaces[t.name] == nil
+				{
+					self.error("capability '" + name + "' member '" + member.text + "' must name an interface; capability composition is not supported")
+					continue
+				}
+				if seen[t.name] { self.error("duplicate interface '" + member.text + "' in capability '" + name + "'") }
+				seen[t.name] = true
+				resolved = new Node(N.Type)
+				resolved.text = t.name
+				append(cap.more, resolved)
+			}
+		}
+		for use = self.constraintUses
+		{
+			self.curModule = use.module
+			parameters = self.parseTypeParams(use.node)
+			annotations = self.capabilitySignatureTypes(use.node)
+			for annotation = annotations
+			{
+				cap = self.capabilityValueType(annotation, parameters)
+				if cap != "" { self.error("capability '" + cap + "' cannot be used as a value type") }
+			}
+			for parameter = use.node.tparams
+			{
+				constraint = parameter.text2
+				if constraint == "" or genericConstraintKnown(constraint) { continue }
+				cap = self.capabilityName(constraint)
+				if cap == ""
+				{
+					self.error("unknown generic constraint '" + constraint + "' on type parameter '" + parameter.text + "'")
+				}
+				else { self.checkCapabilityVisibility(constraint, cap) }
+			}
+		}
+		self.curModule = saved
+	}
+
+	fn capabilitySignatureTypes(n:Node) []string
+	{
+		annotations = self.paramNames(n)
+		for result = self.resultNames(n) { append(annotations, result) }
+		ret annotations
+	}
+
+	fn typeGuaranteesInterface(t:SType, name:string) bool
+	{
+		if t.kind != TK.Interface { ret self.typeSatisfiesInterface(t, name) }
+		available = self.interfaces[t.name]
+		required = self.interfaces[name]
+		if available == nil or required == nil { ret false }
+		ret InterfaceMethodsConform(available.methods, required.methods)
+	}
+
+	fn analyseHas(n:Node) SType
+	{
+		left = self.analyseExpr(n.parts[0])
+		valid = left.kind == TK.Nil or left.kind == TK.Interface
+		if left.kind == TK.Struct
+		{
+			info = self.structs[left.name]
+			valid = info != nil and info.isClass
+		}
+		if !valid { self.error("left side of 'has' must be a class reference, interface value or literal nil") }
+		right = n.parts[1]
+		for right.kind == N.Group and len(right.parts) == 1 { right = right.parts[0] }
+		name = ""
+		if right.kind == N.Name { name = right.text }
+		if right.kind == N.Member and len(right.parts) == 1
+		{
+			base = right.parts[0]
+			for base.kind == N.Group and len(base.parts) == 1 { base = base.parts[0] }
+			if base.kind == N.Name { name = base.text + "." + right.text }
+		}
+		n.more = new([]Node)
+		cap = self.capabilityName(name)
+		if cap != ""
+		{
+			self.checkCapabilityVisibility(name, cap)
+			for member = self.capabilities[cap].more { append(n.more, member) }
+		}
+		else
+		{
+			self.checkBareTypeRef(name)
+			t = self.typeFromName(name)
+			if name == "" or t.kind != TK.Interface or self.interfaces[t.name] == nil
+			{
+				self.error("right side of 'has' must name an interface or capability")
+			}
+			else
+			{
+				member = new Node(N.Type)
+				member.text = t.name
+				append(n.more, member)
+			}
+		}
+		ret makeType(TK.Bool)
+	}
+}

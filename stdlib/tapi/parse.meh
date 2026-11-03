@@ -1,0 +1,254 @@
+@mod tapi
+@inc json
+@inc strings
+
+// Field retains a text-stub field and its scalar or flow-list values.
+class Field
+{
+	name:string
+	list:bool
+	values:[]string
+	fn init() { self.values = new([]string) }
+}
+
+// Group is one target-scoped mapping within a text-stub section.
+class Group
+{
+	fields:[]Field
+	fn init() { self.fields = new([]Field) }
+}
+
+// Section retains its name and ordered target-scoped mappings.
+class Section
+{
+	name:string
+	groups:[]Group
+	fn init() { self.groups = new([]Group) }
+}
+
+// Document retains all fields, including linker directives, without applying
+// architecture or deployment-target policy.
+class Document
+{
+	fields:[]Field
+	sections:[]Section
+	fn init()
+	{
+		self.fields = new([]Field)
+		self.sections = new([]Section)
+	}
+}
+
+const MaxStubBytes:int64 = 268435456
+
+class stubReader
+{
+	data:[]byte
+	at:int64
+	line:int64
+	err:error
+	fn fail(message:string)
+	{
+		if self.err == nil { self.err = error("tapi: line " + self.line.str() + ": " + message) }
+	}
+	fn spaces()
+	{
+		for self.at < len(self.data) and self.data[self.at] == 32 { self.at += 1 }
+	}
+	fn newline()
+	{
+		if self.at < len(self.data) and self.data[self.at] == 13 { self.at += 1 }
+		if self.at < len(self.data) and self.data[self.at] == 10 { self.at += 1; self.line += 1 }
+		else if self.at < len(self.data) { self.fail("expected end of line") }
+	}
+	fn flowSpace()
+	{
+		for self.at < len(self.data)
+		{
+			b = self.data[self.at]
+			if b == 32 { self.at += 1 }
+			else if b == 10 or b == 13 { self.newline() }
+			else { break }
+		}
+	}
+	fn scalar(flow:bool) string
+	{
+		if self.at >= len(self.data) { self.fail("missing scalar"); ret "" }
+		start = self.at
+		quote = self.data[self.at]
+		if quote == 38 or quote == 42 or quote == 33 or quote == 37 or quote == 64 or quote == 96 or quote == 124 or quote == 62 or quote == 44 or quote == 93 { self.fail("unsupported scalar syntax"); ret "" }
+		if quote == 45 or quote == 63 or quote == 58
+		{
+			if self.at + 1 == len(self.data) or self.data[self.at + 1] <= 32 { self.fail("unsupported scalar syntax"); ret "" }
+		}
+		if quote == 39 or quote == 34
+		{
+			self.at += 1
+			for self.at < len(self.data)
+			{
+				b = self.data[self.at]
+				if b == 10 or b == 13 { self.fail("unterminated quoted scalar"); ret "" }
+				self.at += 1
+				if quote == 34 and b == 92
+				{
+					if self.at >= len(self.data) { self.fail("unterminated escape"); ret "" }
+					self.at += 1
+				}
+				else if b == quote
+				{
+					if quote == 39 and self.at < len(self.data) and self.data[self.at] == 39 { self.at += 1; continue }
+					text = str(self.data, start, self.at - start)
+					if quote == 39 { ret strings.Replace(str(self.data, start + 1, self.at - start - 2), "''", "'") }
+					value, e = json.Parse(text)
+					if e != nil or !value.IsString() { self.fail("invalid quoted scalar"); ret "" }
+					ret value.Str()
+				}
+			}
+			self.fail("unterminated quoted scalar")
+			ret ""
+		}
+		for self.at < len(self.data)
+		{
+			b = self.data[self.at]
+			if b == 10 or b == 13 or (flow and (b == 44 or b == 93)) { break }
+			if b == 9 or b == 91 or b == 123 or b == 125 or b == 35 { self.fail("unsupported scalar syntax"); ret "" }
+			if b == 58 and (self.at + 1 == len(self.data) or self.data[self.at + 1] <= 32) { self.fail("unsupported scalar syntax"); ret "" }
+			self.at += 1
+		}
+		value = strings.Trim(str(self.data, start, self.at - start))
+		if len(value) == 0 { self.fail("empty scalar") }
+		ret value
+	}
+	fn value(field:Field)
+	{
+		self.spaces()
+		if self.at < len(self.data) and self.data[self.at] == 91
+		{
+			field.list = true
+			self.at += 1
+			self.flowSpace()
+			if self.at < len(self.data) and self.data[self.at] == 93 { self.at += 1; ret }
+			for self.err == nil
+			{
+				value = self.scalar(true)
+				if self.err != nil { ret }
+				append(field.values, value)
+				self.flowSpace()
+				if self.at >= len(self.data) { self.fail("unterminated flow list"); ret }
+				b = self.data[self.at]
+				self.at += 1
+				if b == 93 { ret }
+				if b != 44 { self.fail("expected flow-list separator"); ret }
+				self.flowSpace()
+				if self.at < len(self.data) and self.data[self.at] == 93 { self.fail("trailing flow-list separator"); ret }
+			}
+		}
+		else { value = self.scalar(false); if self.err == nil { append(field.values, value) } }
+	}
+	fn key() string
+	{
+		start = self.at
+		for self.at < len(self.data)
+		{
+			b = self.data[self.at]
+			if b == 58 { break }
+			if !(b >= 97 and b <= 122) and b != 45 { self.fail("invalid field name"); ret "" }
+			self.at += 1
+		}
+		if self.at == start or self.at >= len(self.data) { self.fail("missing field separator"); ret "" }
+		name = str(self.data, start, self.at - start)
+		self.at += 1
+		ret name
+	}
+}
+
+fn addField(r:stubReader, fields:[]Field, field:Field)
+{
+	for existing = fields { if existing.name == field.name { r.fail("duplicate field " + field.name); ret } }
+	append(fields, field)
+}
+
+// Parse reads the structured subset of TAPI v4 text stubs used by Apple SDKs.
+// It retains unknown fields for later policy decisions and rejects unsupported
+// YAML syntax instead of silently interpreting it. No target filtering occurs.
+fn Parse(text:string) []Document, error
+{
+	if len(text) > MaxStubBytes { ret nil, error("tapi: input limit exceeded") }
+	r = new stubReader
+	r.data = strbytes(text)
+	r.line = 1
+	documents = new([]Document)
+	document:Document = nil
+	section:Section = nil
+	group:Group = nil
+	ended = false
+	for r.at < len(r.data) and r.err == nil
+	{
+		start = r.at
+		r.spaces()
+		indent = r.at - start
+		if r.at >= len(r.data) { break }
+		if r.data[r.at] == 10 or r.data[r.at] == 13 { r.newline(); continue }
+		if indent == 0 and (r.data[r.at] == 45 or r.data[r.at] == 46)
+		{
+			marker = r.scalar(false)
+			if marker == "--- !tapi-tbd"
+			{
+				if ended { r.fail("document after end marker"); break }
+				document = new Document
+				append(documents, document)
+				section = nil
+				group = nil
+			}
+			else if marker == "..." { ended = true }
+			else { r.fail("unsupported document marker") }
+			r.newline()
+			continue
+		}
+		if document == nil or ended { r.fail("field outside document"); break }
+		if indent == 2
+		{
+			if section == nil or r.at + 1 >= len(r.data) or r.data[r.at] != 45 or r.data[r.at + 1] != 32 { r.fail("expected section group"); break }
+			r.at += 2
+			group = new Group
+			append(section.groups, group)
+		}
+		else if indent != 0 and indent != 4 { r.fail("unsupported indentation"); break }
+		name = r.key()
+		r.spaces()
+		if r.err != nil { break }
+		if indent == 0 and (r.at >= len(r.data) or r.data[r.at] == 10 or r.data[r.at] == 13)
+		{
+			for old = document.sections { if old.name == name { r.fail("duplicate section " + name) } }
+			for old = document.fields { if old.name == name { r.fail("duplicate field " + name) } }
+			section = new Section
+			section.name = name
+			append(document.sections, section)
+			group = nil
+		}
+		else
+		{
+			field = new Field
+			field.name = name
+			r.value(field)
+			if indent == 0
+			{
+				for old = document.sections { if old.name == name { r.fail("duplicate field " + name) } }
+				addField(r, document.fields, field); section = nil; group = nil
+			}
+			else if group == nil { r.fail("field outside section group") }
+			else { addField(r, group.fields, field) }
+		}
+		r.spaces()
+		r.newline()
+	}
+	if len(documents) == 0 { r.fail("missing document") }
+	if r.err != nil { ret nil, r.err }
+	for doc = documents
+	{
+		version = false
+		for field = doc.fields { if field.name == "tbd-version" and !field.list and field.values[0] == "4" { version = true } }
+		if !version { ret nil, error("tapi: unsupported or missing text-stub version") }
+	}
+	ret documents, nil
+}

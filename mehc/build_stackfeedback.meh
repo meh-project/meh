@@ -1,0 +1,435 @@
+@dot os
+@mod mehc
+@dot strings
+
+// Backend frame-size feedback for coroutine stack checks.
+//
+// emitStackCheck reserves a function's textual alloca bytes plus a fixed margin.
+// At backend optimisation 0 the register allocator spills the self-hosted
+// compiler's SSA temporaries into the frame, so the real frame can be far larger
+// than the IR estimate. A coroutine prologue check that under-reserves runs the
+// frame below the arena slot base and stack migration then drops live frames.
+//
+// This module measures each function's lowered frame size from the prologue
+// stack-pointer decrements in llc's assembly and rewrites the reserve to cover
+// that frame plus the largest frame the function can call. The stack-size
+// section is only available on ELF, so the assembly is the portable source of
+// truth.
+
+const stackCheckMargin:int64 = 768
+
+// Optional repair tools affect output even when their absence is tolerated.
+// Capture availability as well as bytes before consulting the image cache.
+fn llvmStackFeedbackIdentity(o:BuildOptions) string
+{
+	policy, _ = optimisationPolicy(o.optimisation)
+	if policy.backendLevel != "0" or hasSanitizer(o, "thread") or len(feedbackArch(selectedTarget(o))) == 0 { ret "" }
+	identity = cacheField("llvm-stack-feedback-tools-v1")
+	for name = ["llvm-dis", "llvm-as"]
+	{
+		path = llvmToolPath(name)
+		identity += cacheField(name) + cacheField(path)
+		if len(path) > 0 { identity += executableIdentity(path) }
+	}
+	ret identity
+}
+
+// stackCheckFeedbackEnabled reports whether a build needs the extra measurement
+// pass. Only backend level 0 spills enough temporaries to invalidate the alloca
+// estimate, and only modules that emit coroutine checks can under-reserve.
+fn stackCheckFeedbackEnabled(policy:OptimisationPolicy, ir:string, checkName:string) bool
+{
+	if policy.backendLevel != "0" { ret false }
+	ret Contains(ir, checkName + "(i64 ")
+}
+
+// feedbackArch names the machine architecture whose prologue this pass can
+// measure, or "" when the target is unsupported and reserves stay estimated.
+fn feedbackArch(triple:string) string
+{
+	target = triple
+	if len(target) == 0 { target = hostTriple() }
+	if Contains(target, "aarch64") or Contains(target, "arm64") { ret "aarch64" }
+	if Contains(target, "x86_64") { ret "x86_64" }
+	ret ""
+}
+
+// coroutineMorestackName resolves the (possibly anonymised) declaration name of
+// meh_morestack so checks can be found after identifier rewriting.
+fn coroutineMorestackName(nativeNames:map[string]string) string
+{
+	mapped = nativeNames["@meh_morestack"]
+	if len(mapped) > 1 { ret mapped }
+	ret "@meh_morestack"
+}
+
+// asmFrameSizes estimates each function's stack frame by summing the constant
+// stack-pointer decrements llc emits in its prologue. .cfi_def_cfa_offset is not
+// usable here because the frame-pointer-relative CFA that arm64 and x86_64 use
+// on Darwin never reports a numeric frame size. Summing decrements only ever
+// over-reserves, which is safe: a function that needs more than an arena slot
+// migrates to a private stack. Apple assembly decorates symbols with a leading
+// underscore, which is stripped so labels map onto LLVM IR function names.
+fn asmFrameSizes(asm:string, apple:bool, arch:string) map[string]int64
+{
+	out = new(map[string]int64)
+	current = ""
+	for rawLine = Split(asm, "\n")
+	{
+		line = rawLine
+		if len(line) > 0 and line[0] != 32 and line[0] != 9 and line[0] != 46 and line[0] != 35 and line[0] != 59
+		{
+			colon = IndexOf(line, ":")
+			if colon > 0 and !hasWhitespace(strbytes(line), colon)
+			{
+				current = normaliseAsmSymbol(Substring(line, 0, colon), apple)
+			}
+		}
+		if len(current) == 0 { continue }
+		amount = stackDecrement(line, arch)
+		if amount > 0 { out[current] = out[current] + amount }
+	}
+	ret out
+}
+
+// stackDecrement returns the number of bytes an instruction removes from the
+// stack pointer. Only constant adjustments are counted; register-sized dynamic
+// allocations cannot be measured before the code runs and are left to the
+// runtime's signal-growth path.
+fn stackDecrement(line:string, arch:string) int64
+{
+	if arch == "aarch64"
+	{
+		at = IndexOf(line, "[sp, #-")
+		if at >= 0
+		{
+			start = at + len("[sp, #-")
+			end = digitEnd(line, start)
+			if end > start { ret parseImmediate(Substring(line, start, end - start)) }
+			ret 0
+		}
+		if strContainsToken(line, "sub") and Contains(line, "sp, sp, #")
+		{
+			value = immediateAfter(line, "sp, sp, #")
+			if Contains(line, "lsl #12") { value = value * 4096 }
+			ret value
+		}
+		ret 0
+	}
+	if arch == "x86_64"
+	{
+		trimmed = Trim(line)
+		if StrHasPrefix(trimmed, "push") { ret 8 }
+		if StrHasPrefix(trimmed, "sub") and Contains(trimmed, ", %rsp")
+		{
+			ret immediateAfter(trimmed, "$")
+		}
+		ret 0
+	}
+	ret 0
+}
+
+fn strContainsToken(line:string, token:string) bool
+{
+	trimmed = Trim(line)
+	if StrHasPrefix(trimmed, token) { ret true }
+	ret Contains(line, "\t" + token)
+}
+
+fn immediateAfter(line:string, marker:string) int64
+{
+	at = IndexOf(line, marker)
+	if at < 0 { ret 0 }
+	start = at + len(marker)
+	end = digitEnd(line, start)
+	if end <= start { ret 0 }
+	ret parseImmediate(Substring(line, start, end - start))
+}
+
+fn parseImmediate(text:string) int64
+{
+	if StrHasPrefix(text, "0x") or StrHasPrefix(text, "0X")
+	{
+		value:int64 = 0
+		bs = strbytes(text)
+		for i = 2; i < len(bs); i += 1
+		{
+			d = -1
+			if bs[i] >= 48 and bs[i] <= 57 { d = int(bs[i]) - 48 }
+			else if bs[i] >= 97 and bs[i] <= 102 { d = int(bs[i]) - 87 }
+			else if bs[i] >= 65 and bs[i] <= 70 { d = int(bs[i]) - 55 }
+			if d < 0 { break }
+			value = value * 16 + d
+		}
+		ret value
+	}
+	ret atoi(text)
+}
+
+fn hasWhitespace(bs:[]byte, limit:int64) bool
+{
+	for i = 0; i < limit; i += 1
+	{
+		if bs[i] == 32 or bs[i] == 9 { ret true }
+	}
+	ret false
+}
+
+fn normaliseAsmSymbol(name:string, apple:bool) string
+{
+	if apple and StrHasPrefix(name, "_") { ret Substring(name, 1, len(name) - 1) }
+	ret name
+}
+
+// patchStackReserves rewrites every coroutine stack check in the optimised IR to
+// the enclosing function's measured frame, the largest frame it can call and the
+// safety margin. Reserving the callee frame means a direct call's target cannot
+// allocate below the stack limit before its own prologue check runs. Only
+// functions that still contain a check are touched, so the migration helpers
+// deliberately exempted by emitStackCheck stay check-free.
+fn patchStackReserves(ir:string, frames:map[string]int64, checkName:string, margin:int64) string, int64
+{
+	lines = Split(ir, "\n")
+	out = new([]string)
+	changed:int64 = 0
+	callMarker = checkName + "(i64 "
+	globalMax = globalMaxFrame(frames)
+	i = 0
+	for i < len(lines)
+	{
+		line = lines[i]
+		if !StrHasPrefix(line, "define ")
+		{
+			append(out, line)
+			i += 1
+			continue
+		}
+		name = llvmFunctionDefinitionName(line)
+		plain = ""
+		if len(name) > 1 { plain = Substring(name, 1, len(name) - 1) }
+		end = i + 1
+		for end < len(lines) and Trim(lines[end]) != "}" { end += 1 }
+		if end >= len(lines) { end = len(lines) - 1 }
+		body = new([]string)
+		hasCheck = false
+		for k = i; k <= end; k += 1
+		{
+			append(body, lines[k])
+			if Contains(lines[k], callMarker) { hasCheck = true }
+		}
+		frame = frames[plain]
+		if frame > 0 and hasCheck
+		{
+			callee = maxCalleeFrame(body, frames, globalMax)
+			body, count = patchFunctionBody(body, frame + callee + margin, callMarker)
+			changed += count
+		}
+		for k = 0; k < len(body); k += 1 { append(out, body[k]) }
+		i = end + 1
+	}
+	ret Join(out, "\n"), changed
+}
+
+fn patchFunctionBody(body:[]string, reserve:int64, callMarker:string) []string, int64
+{
+	old = new([]string)
+	for k = 0; k < len(body); k += 1
+	{
+		at = IndexOf(body[k], callMarker)
+		if at < 0 { continue }
+		start = at + len(callMarker)
+		end = digitEnd(body[k], start)
+		if end > start
+		{
+			value = Substring(body[k], start, end - start)
+			if !stringInList(old, value) { append(old, value) }
+		}
+	}
+	if len(old) == 0 { ret body, 0 }
+	out = new([]string)
+	changed:int64 = 0
+	for k = 0; k < len(body); k += 1
+	{
+		line = body[k]
+		at = IndexOf(line, callMarker)
+		if at >= 0
+		{
+			start = at + len(callMarker)
+			end = digitEnd(line, start)
+			if end > start
+			{
+				line = Substring(line, 0, start) + reserve.str() + Substring(line, end, len(line) - end)
+				changed += 1
+			}
+			append(out, line)
+			continue
+		}
+		if Contains(line, "icmp slt i64 ")
+		{
+			value = trailingConstant(line)
+			if len(value) > 0 and stringInList(old, value)
+			{
+				suffix = ", " + value
+				if HasSuffix(TrimRightSpace(line), suffix)
+				{
+					trimmed = TrimRightSpace(line)
+					line = Substring(trimmed, 0, len(trimmed) - len(suffix)) + ", " + reserve.str()
+					changed += 1
+				}
+			}
+		}
+		append(out, line)
+	}
+	ret out, changed
+}
+
+fn globalMaxFrame(frames:map[string]int64) int64
+{
+	best:int64 = 0
+	for name, value = frames
+	{
+		if value > best { best = value }
+	}
+	ret best
+}
+
+// maxCalleeFrame returns the largest frame a function can call into. A direct
+// call contributes that callee's measured frame; an indirect call can reach any
+// address-taken function, so it falls back to the module maximum. Reserving the
+// callee frame keeps the callee's backend prologue from allocating below the
+// stack limit before its own check can grow the stack.
+fn maxCalleeFrame(body:[]string, frames:map[string]int64, globalMax:int64) int64
+{
+	best:int64 = 0
+	indirect = false
+	for line = body
+	{
+		at = IndexOf(line, "call ")
+		if at < 0 { continue }
+		rest = Substring(line, at + 5, len(line) - at - 5)
+		cat = IndexOf(rest, "@")
+		pct = IndexOf(rest, "%")
+		if cat < 0 or (pct >= 0 and pct < cat)
+		{
+			indirect = true
+			continue
+		}
+		name, _ = llvmIdentifierAt(strbytes(rest), cat)
+		if len(name) > 1
+		{
+			value = frames[Substring(name, 1, len(name) - 1)]
+			if value > best { best = value }
+		}
+	}
+	if indirect and globalMax > best { best = globalMax }
+	ret best
+}
+
+fn digitEnd(text:string, start:int64) int64
+{
+	bs = strbytes(text)
+	end = start
+	for end < len(bs) and bs[end] >= 48 and bs[end] <= 57 { end += 1 }
+	ret end
+}
+
+fn trailingConstant(line:string) string
+{
+	trimmed = TrimRightSpace(line)
+	bs = strbytes(trimmed)
+	start = len(bs)
+	for start > 0 and bs[start - 1] >= 48 and bs[start - 1] <= 57 { start -= 1 }
+	if start == len(bs) or start == 0 or bs[start - 1] != 32 { ret "" }
+	if start < 2 or bs[start - 2] != 44 { ret "" }
+	ret Substring(trimmed, start, len(bs) - start)
+}
+
+fn TrimRightSpace(text:string) string
+{
+	bs = strbytes(text)
+	end = len(bs)
+	for end > 0 and (bs[end - 1] == 32 or bs[end - 1] == 9 or bs[end - 1] == 10 or bs[end - 1] == 13) { end -= 1 }
+	ret Substring(text, 0, end)
+}
+
+fn stringInList(items:[]string, value:string) bool
+{
+	for item = items { if item == value { ret true } }
+	ret false
+}
+
+// repairCoroutineStackReserves measures the lowered frame of every checked
+// function and returns the path of a module whose reserves cover those frames.
+// The original module is returned untouched when nothing needed changing or
+// when measurement is unavailable, so a build never fails on the extra pass.
+fn repairCoroutineStackReserves(inputPath:string, tmp:string, seed:int64, o:BuildOptions, triple:string, checkName:string) string
+{
+	arch = feedbackArch(triple)
+	if len(arch) == 0 { ret inputPath }
+	policy, _ = optimisationPolicy(o.optimisation)
+	llc = findTool("llc")
+	asmPath = tmp + "/mehc-" + intToStr(seed) + ".stack.asm"
+	args = [llc, "-filetype=asm", "-O" + policy.backendLevel, "-relocation-model=pic"]
+	args = llvmCpuArgs(args, o)
+	args = reserveCoroutineStackRegister(args, triple)
+	if len(triple) > 0 { append(args, "--mtriple=" + triple) }
+	for arg = o.extraArgs { append(args, arg) }
+	append(args, inputPath)
+	append(args, "-o")
+	append(args, asmPath)
+	printVerbose(o, args)
+	so, se, code, runErr = runCmd(args)
+	if len(runErr) > 0 or code != "0"
+	{
+		diagnosticMessage("warning: coroutine stack-check measurement failed; keeping estimated reserves")
+		showOut(so, se)
+		Remove(asmPath)
+		ret inputPath
+	}
+	asm, asmErr = Readfile(asmPath)
+	Remove(asmPath)
+	if asmErr != nil { ret inputPath }
+	frames = asmFrameSizes(asm, isAppleTarget(triple), arch)
+	dis = llvmToolPath("llvm-dis")
+	if len(dis) == 0
+	{
+		diagnosticMessage("warning: llvm-dis is unavailable; keeping estimated coroutine stack reserves")
+		ret inputPath
+	}
+	textPath = tmp + "/mehc-" + intToStr(seed) + ".stack.ll"
+	so, se, code, runErr = runCmd([dis, inputPath, "-o", textPath])
+	if len(runErr) > 0 or code != "0"
+	{
+		diagnosticMessage("warning: could not read back the coroutine module for stack-check repair")
+		showOut(so, se)
+		ret inputPath
+	}
+	text, textErr = Readfile(textPath)
+	Remove(textPath)
+	if textErr != nil { ret inputPath }
+	patched, changed = patchStackReserves(text, frames, checkName, stackCheckMargin)
+	if changed == 0 { ret inputPath }
+	patchedPath = tmp + "/mehc-" + intToStr(seed) + ".stack.patched.ll"
+	if Writefile(patchedPath, patched) != nil
+	{
+		diagnosticMessage("warning: could not write the repaired coroutine module")
+		ret inputPath
+	}
+	as = llvmToolPath("llvm-as")
+	if len(as) == 0
+	{
+		diagnosticMessage("warning: llvm-as is unavailable; keeping estimated coroutine stack reserves")
+		Remove(patchedPath)
+		ret inputPath
+	}
+	bcPath = tmp + "/mehc-" + intToStr(seed) + ".stack.bc"
+	so, se, code, runErr = runCmd([as, patchedPath, "-o", bcPath])
+	Remove(patchedPath)
+	if len(runErr) > 0 or code != "0"
+	{
+		diagnosticMessage("warning: could not reassemble the repaired coroutine module")
+		showOut(so, se)
+		ret inputPath
+	}
+	ret bcPath
+}

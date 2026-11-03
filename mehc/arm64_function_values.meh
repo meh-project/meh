@@ -1,0 +1,153 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64FunctionParameterType(name:string, s:Arm64State) SType
+{
+	ownership = ""
+	if HasPrefix(name, "borrow:") { ownership = "borrow:" }
+	else if HasPrefix(name, "take:") { ownership = "take:" }
+	typeName = name
+	if len(ownership) > 0 { typeName = Substring(name, len(ownership), len(name) - len(ownership)) }
+	if HasPrefix(typeName, "...")
+	{
+		typeName = Substring(typeName, 3, len(typeName) - 3)
+		if !HasPrefix(typeName, "list:") { typeName = "list:" + typeName }
+	}
+	t = arm64DeclaredType(typeName, s)
+	if len(ownership) == 0 { ret t }
+	tupleParameter = t.kind == TK.Tuple and arm64ABIValueType(t, s)
+	if ownership == "borrow:" and !tupleParameter and !arm64PlainStructType(t, s) and !arm64ClassType(t, s) and !arm64StringType(t) and !arm64CollectionType(t) and t.kind != TK.Buffer and t.kind != TK.Chan and !arm64InterfaceReferenceType(t, s) { ret new SType(TK.Invalid, 0, "") }
+	t.ownership = ownership
+	ret t
+}
+
+fn arm64FunctionParameterKey(t:SType, s:Arm64State) string
+{
+	key = arm64TypeKey(t)
+	if len(key) == 0 { ret "" }
+	managed = t.kind == TK.Tuple or arm64PlainStructType(t, s) or arm64ClassType(t, s) or arm64StringType(t) or arm64CollectionType(t) or t.kind == TK.Buffer or t.kind == TK.Chan or arm64InterfaceReferenceType(t, s)
+	if managed and (t.ownership == "take:" or t.ownership == "borrow:") { key = t.ownership + key }
+	ret key
+}
+
+// Infer bare function references from the analyser's invoke adapter, using
+// its canonical parameter and result types just as typed references do.
+fn arm64FunctionReferenceType(n:Node, s:Arm64State) SType
+{
+	ret arm64FunctionObjectType(arm64FunctionReferenceClass(n, s), s)
+}
+
+fn arm64FunctionObjectType(className:string, s:Arm64State) SType
+{
+	info = arm64ClassInfo(new SType(TK.Struct, 0, className), s)
+	if info == nil { ret new SType(TK.Invalid, 0, "") }
+	sig = info.methods["invoke"]
+	if sig == nil { ret new SType(TK.Invalid, 0, "") }
+	parameters = new([]string)
+	results = new([]string)
+	for index, t = sig.params
+	{
+		key = arm64FunctionParameterKey(t, s)
+		if arm64VariadicSignature(sig) and index == len(sig.params) - 1
+		{
+			key = "..." + arm64TypeKey(t)
+			if t.ownership == "take:" or t.ownership == "borrow:" { key = t.ownership + key }
+		}
+		if len(key) == 0 { ret new SType(TK.Invalid, 0, "") }
+		append(parameters, key)
+	}
+	for i = 0; i < len(sig.results); i += 1
+	{
+		t = sig.results[i]
+		key = arm64TypeKey(t)
+		if len(key) == 0 { ret new SType(TK.Invalid, 0, "") }
+		borrowIndex = int64(-1)
+		if i < len(sig.borrowResultParameters) { borrowIndex = sig.borrowResultParameters[i] }
+		if borrowIndex < 0 and i < len(sig.resultNames)
+		{
+			source = IrBorrowResultSourceAt(sig, i)
+			for index, parameter = sig.paramNames
+			{
+				if source != "" and (parameter == source or HasPrefix(parameter, source + ":")) { borrowIndex = index; break }
+			}
+			if borrowIndex < 0 and HasPrefix(source, "__p")
+			{
+				parsed, valid = parseInt(Substring(source, 3, len(source) - 3))
+				if valid and parsed >= 0 and parsed < len(sig.params) { borrowIndex = parsed }
+			}
+		}
+		if borrowIndex >= 0 { key = "borrow(@" + borrowIndex.str() + "):" + key }
+		append(results, key)
+	}
+	ret new SType(TK.Interface, 0, "fn:" + Join(parameters, ";") + ">" + Join(results, ";"))
+}
+
+// arm64FunctionFieldCall turns a call through a function-valued class field
+// into the same indirect invocation used for local function values.
+fn arm64FunctionFieldCall(n:Node, s:Arm64State) Node
+{
+	ret arm64FunctionFieldCallWithType(n, s, nil)
+}
+
+fn arm64FunctionFieldCallWithType(n:Node, s:Arm64State, object:SType) Node
+{
+	if n.kind != N.MemberCall or len(n.parts) != 1 { ret nil }
+	globalKey = arm64GlobalMemberKey(n.parts[0], n.text, s)
+	t:SType = nil
+	if len(globalKey) > 0 { t = s.globalTypes[globalKey] }
+	else
+	{
+		if object == nil { object = arm64ExprType(n.parts[0], s) }
+		info = arm64ClassInfo(object, s)
+		field = arm64ClassFieldIndex(info, n.text)
+		if field < 0 { ret nil }
+		t = info.fields[field].typ
+	}
+	if t.kind != TK.Interface or !HasPrefix(t.name, "fn:") { ret nil }
+	getter = new Node(N.Member)
+	getter.text = n.text
+	getter.parts = n.parts
+	getter.source = n.source
+	getter.line = n.line
+	call = new Node(N.CallIndirect)
+	append(call.parts, getter)
+	call.extra = n.extra
+	call.source = n.source
+	call.line = n.line
+	ret call
+}
+
+// arm64FunctionInvokeCall resolves a function-value call to its interface
+// invoke method without changing the original expression.
+fn arm64FunctionInvokeCall(n:Node, s:Arm64State) Node
+{
+	fieldCall = arm64FunctionFieldCall(n, s)
+	if fieldCall != nil { n = fieldCall }
+	callee:Node = nil
+	arguments:[]Node
+	if n.kind == N.Call
+	{
+		t = arm64LocalNodeType(n, s)
+		if t == nil { t = s.globalTypes[n.text] }
+		if t == nil or t.kind != TK.Interface or !HasPrefix(t.name, "fn:") { ret nil }
+		callee = new Node(N.Name)
+		callee.text = n.text
+		arguments = n.parts
+	}
+	else if n.kind == N.CallIndirect and len(n.parts) == 1
+	{
+		t = arm64ExprType(n.parts[0], s)
+		if t.kind != TK.Interface or !HasPrefix(t.name, "fn:") { ret nil }
+		callee = n.parts[0]
+		arguments = n.extra
+	}
+	else { ret nil }
+	call = new Node(N.MemberCall)
+	call.text = "invoke"
+	append(call.parts, callee)
+	call.extra = arguments
+	call.source = n.source
+	call.line = n.line
+	ret call
+}

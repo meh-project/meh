@@ -1,0 +1,113 @@
+@mod cleanupcheck
+@inc os
+@inc strings
+@inc test
+
+mut FaultKind:string
+mut FaultPath:string
+mut ForbiddenPath:string
+mut ForbiddenReads:int64
+mut Removes:int64
+
+fn cleanupLstat(path:string) os.FileInfo, error
+{
+	if FaultKind == "stat" and path == FaultPath { ret nil, error("injected stat") }
+	ret os.Lstat(path)
+}
+fn cleanupReaddir(path:string) []string, error
+{
+	if len(ForbiddenPath) > 0 and (path == ForbiddenPath or strings.HasPrefix(path, ForbiddenPath + "/")) { ForbiddenReads += 1 }
+	if FaultKind == "read" and path == FaultPath { ret nil, error("injected read") }
+	ret os.Readdir(path)
+}
+fn cleanupRemove(path:string) error
+{
+	Removes += 1
+	if FaultKind == "remove" and path == FaultPath { ret error("injected remove") }
+	ret os.Remove(path)
+}
+fn cleanupRemoveDir(path:string) error
+{
+	if FaultKind == "rmdir" and path == FaultPath { ret error("injected rmdir") }
+	ret os.RemoveDir(path)
+}
+fn must(e:error) { if e != nil { eprintln(e.str()); exit(2) } }
+fn write(path:string) { must(os.Writefile(path, "owned sentinel\n")) }
+fn intact(path:string) bool
+{
+	data, e = os.Readfile(path)
+	ret e == nil and data == "owned sentinel\n"
+}
+fn absent(path:string) bool { _, e = os.Lstat(path); ret e != nil }
+fn linkTarget(kind:string, link:string, child:bool) string
+{
+	if kind == "loop" { ret os.Base(link) }
+	if kind == "dangling" { ret "absent" }
+	target = "outside"
+	if child { target = "../outside" }
+	if kind == "file" { target += "/keep" }
+	ret target
+}
+fn main()
+{
+	root = argv[0]
+	must(os.Mkdirall(root + "/outside", 0o755)); write(root + "/outside/keep")
+	t = new test.Tester
+	for layout = ["empty", "nested"]
+	{
+		path = root + "/" + layout
+		must(os.Mkdirall(path, 0o755))
+		if layout == "nested" { must(os.Mkdirall(path + "/one/two", 0o755)); write(path + "/one/two/file") }
+		t.equalStr(removeTree(path), "", "ordinary directory removal succeeds")
+		t.expect(absent(path), "ordinary directory and contents are removed")
+	}
+	for kind = ["directory", "file", "dangling", "loop"]
+	{
+		path = root + "/child-" + kind; must(os.Mkdirall(path, 0o755)); write(path + "/local")
+		link = path + "/link"; must(os.Symlink(linkTarget(kind, link, true), link))
+		ForbiddenPath = link; ForbiddenReads = 0
+		t.equalStr(removeTree(path), "", "child symlink is unlinked without following it")
+		t.expect(absent(path), "directory containing a symlink is removed")
+		t.expect(intact(root + "/outside/keep"), "child symlink referent remains intact")
+		t.equal(ForbiddenReads, 0, "child symlink is never passed to Readdir")
+		ForbiddenPath = ""
+	}
+	index:int64 = 0
+	for kind = ["directory", "file", "dangling", "loop"]
+	{
+		for suffix = ["", "/", "///"]
+		{
+			link = root + "/root-link-" + index.str(); index += 1
+			must(os.Symlink(linkTarget(kind, link, false), link))
+			ForbiddenPath = link; ForbiddenReads = 0
+			t.equalStr(removeTree(link + suffix), "", "root symlink is unlinked, including trailing separators")
+			t.expect(absent(link), "root symlink itself is removed")
+			t.expect(intact(root + "/outside/keep"), "root symlink referent remains intact")
+			t.equal(ForbiddenReads, 0, "root symlink is never passed to Readdir")
+			ForbiddenPath = ""
+		}
+	}
+	file = root + "/file-root"; write(file); Removes = 0
+	_, originalError = os.Readdir(file)
+	t.equalStr(removeTree(file), originalError.str(), "ordinary file root retains its original directory error")
+	t.expect(intact(file), "ordinary file root is preserved")
+	t.equal(Removes, 0, "ordinary file root is not passed to unlink")
+	must(os.Remove(file)); Removes = 0
+	_, originalError = os.Readdir(root + "/missing")
+	t.equalStr(removeTree(root + "/missing"), originalError.str(), "missing root retains its original error")
+	t.equal(Removes, 0, "missing root is not passed to unlink")
+	index = 0
+	for pair = [["stat", "root"], ["read", "root"], ["stat", "child"], ["read", "child"], ["remove", "file"], ["rmdir", "root"]]
+	{
+		path = root + "/fault-" + index.str(); index += 1
+		must(os.Mkdirall(path + "/child", 0o755)); write(path + "/child/file")
+		FaultKind = pair[0]; FaultPath = path
+		if pair[1] == "child" { FaultPath += "/child" }
+		if pair[1] == "file" { FaultPath += "/child/file" }
+		t.equalStr(removeTree(path), "injected " + pair[0], "metadata, read and removal failures remain visible")
+		t.expect(os.Isdir(path), "failed removal leaves the remaining root in place")
+		FaultKind = ""; FaultPath = ""
+		t.equalStr(removeTree(path), "", "removal can be retried after the failure clears")
+	}
+	if t.summary("remove tree") != 0 { exit(1) }
+}

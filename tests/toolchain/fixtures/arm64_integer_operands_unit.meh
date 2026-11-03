@@ -1,0 +1,131 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+
+fn arm64ExpressionCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	requireBinary(depth == 5 and n.value == 7, "immediate selector evaluates left operand at the original depth")
+	s.trace += "expression,"
+	if n.reject { s.error = "rejected operand"; ret nil }
+	if n.raw { ret arm64CodeRaw("// operand\n") }
+	instruction = new arm64.Instruction; instruction.opcode = arm64.MOVZ; instruction.rd = arm64.GPR(0, 64); instruction.immediate = n.value
+	ret arm64CodeInstructions([instruction])
+}
+
+fn operandFunction(p:arm64obj.Program, section:arm64obj.OutputSection, name:string, code:Arm64Code) string
+{
+	symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true; append(p.symbols, symbol)
+	append(section.items, arm64obj.Label(name))
+	items, err = arm64CodeItemsResult(code); requireBinary(err == nil and code.complete, "operand body remains typed")
+	for item = items { append(section.items, item) }
+	instruction = new arm64.Instruction; instruction.opcode = arm64.RET; instruction.rn = arm64.GPR(30, 64)
+	append(section.items, arm64obj.Instruction(instruction, nil))
+	ret ".globl " + name + "\n"
+}
+
+fn integerOperands(p:arm64obj.Program, section:arm64obj.OutputSection) string, string
+{
+	declarations = ""; reference = ""
+	for op = ["+", "-"]
+	{
+		for index, value = [int64(0), int64(1), int64(4095)]
+		{
+			instruction, err = arm64IntegerImmediateInstruction(op, value); requireBinary(err == nil, "immediate boundaries")
+			operation = "add"; if op == "-" { operation = "sub" }
+			name = "_immediate_" + operation + index.str()
+			declarations += operandFunction(p, section, name, arm64CodeInstructions([instruction]))
+			reference += name + ":\n  " + operation + " x0, x0, #" + value.str() + "\n  ret\n"
+		}
+	}
+	for op = ["+", "-", "*"]
+	{
+		for value = [int64(-1), int64(0), int64(1), int64(4095), int64(4096)]
+		{
+			for kind = [N.IntLit, N.Other]
+			{
+				for checked = [false, true]
+				{
+					s = new Arm64State; s.ubsan = checked; n = new Node; n.text = op
+					left = new Node; left.value = 7; right = new Node; right.kind = kind; right.value = value; n.parts = [left, right]
+					code = arm64IntegerImmediateAddSubCode(n, s, 4)
+					selected = !checked and op != "*" and kind == N.IntLit and value >= 0 and value <= 4095
+					requireBinary((code != nil) == selected and s.error == "", "immediate selection predicates")
+					expectedTrace = ""; if selected { expectedTrace = "expression," }
+					requireBinary(s.trace == expectedTrace, "unselected immediate does not evaluate an operand")
+					if selected
+					{
+						items, err = arm64CodeItemsResult(code)
+						requireBinary(code.complete and err == nil and len(items) == 2 and items[0].instruction.immediate == 7 and items[1].instruction.immediate == value, "selected immediate retains operand before operation")
+					}
+				}
+			}
+		}
+	}
+	for op = ["+", "-", "*"]
+	{
+		for value = [int64(-1), int64(4096)]
+		{
+			instruction, err = arm64IntegerImmediateInstruction(op, value); requireBinary(instruction == nil and err != nil, "invalid immediate rejected")
+		}
+	}
+	for reject = [false, true]
+	{
+		s = new Arm64State; left = new Node; left.value = 7; left.reject = reject; left.raw = !reject
+		right = new Node; right.kind = N.IntLit; right.value = 1; n = new Node; n.text = "+"; n.parts = [left, right]
+		code = arm64IntegerImmediateAddSubCode(n, s, 4)
+		requireBinary(code != nil and s.trace == "expression,", "selected operand failure cannot become an unselected optimisation")
+		if reject { requireBinary(s.error == "rejected operand", "operand diagnostic retained") }
+		else
+		{
+			items, err = arm64CodeItemsResult(code)
+			text, formatError = arm64CodeAssembly(code)
+			requireBinary(!code.complete and err != nil and formatError == nil and text == "// operand\n  add x0, x0, #1\n", "raw operand retains its native boundary")
+		}
+	}
+	instruction, operationError = arm64IntegerImmediateInstruction("*", 1); requireBinary(instruction == nil and operationError != nil, "unsupported immediate operation rejected")
+	for offset = [int64(-1), int64(1), int64(32759), int64(32768)]
+	{
+		for restore = [false, true]
+		{
+			code, err = arm64BinarySpillCode(offset, restore); requireBinary(code == nil and err != nil, "invalid operand home rejected")
+		}
+	}
+	moveRight = new arm64.Instruction; moveRight.opcode = arm64.ORRReg; moveRight.rd = arm64.GPR(0, 64); moveRight.rn = arm64.ZR(64); moveRight.rm = arm64.GPR(1, 64)
+	operation, operationError = arm64IntegerBinaryInstructions("-", false); requireBinary(operationError == nil, "operand operation")
+	for index, offset = [int64(-1), int64(0), int64(8), int64(32760)]
+	{
+		code = new Arm64Code; name = "_operand" + index.str(); body = ""; frame = int64(32)
+		if offset == 32760 { frame = 32768 }
+		if offset >= 0
+		{
+			allocate, err = arm64StackAdjustInstructions(frame, true); requireBinary(err == nil, "test frame allocation")
+			arm64CodeAppend(code, arm64CodeInstructions(allocate))
+			save, saveError = arm64BinarySpillCode(offset, false); requireBinary(saveError == nil, "save operand")
+			arm64CodeAppend(code, save)
+			if frame == 32 { body += "  sub sp, sp, #32\n" } else { body += "  sub sp, sp, #8, lsl #12\n" }
+			body += "  str x0, [sp, #" + offset.str() + "]\n"
+		}
+		else
+		{
+			save = arm64BinaryRegisterSaveCode(); arm64CodeAppend(code, save)
+			items, err = arm64CodeItemsResult(save); requireBinary(err == nil and arm64InstructionAssembly([items[0].instruction]) == "  mov x9, x0\n", "saved-register legacy alias")
+			body += "  mov x9, x0\n"
+		}
+		arm64CodeAppend(code, arm64CodeInstructions([moveRight])); body += "  mov x0, x1\n"
+		if offset >= 0
+		{
+			restore, err = arm64BinarySpillCode(offset, true); requireBinary(err == nil, "restore operand")
+			arm64CodeAppend(code, restore); body += "  ldr x9, [sp, #" + offset.str() + "]\n"
+		}
+		arm64CodeAppend(code, arm64CodeInstructions(operation)); body += "  sub x0, x9, x0\n"
+		if offset >= 0
+		{
+			release, err = arm64StackAdjustInstructions(frame, false); requireBinary(err == nil, "test frame release")
+			arm64CodeAppend(code, arm64CodeInstructions(release))
+			if frame == 32 { body += "  add sp, sp, #32\n" } else { body += "  add sp, sp, #8, lsl #12\n" }
+		}
+		declarations += operandFunction(p, section, name, code); reference += name + ":\n" + body + "  ret\n"
+	}
+	ret declarations, reference
+}

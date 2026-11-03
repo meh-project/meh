@@ -1,0 +1,151 @@
+@mod dwarf
+
+fn unitHeader(r:dwarfReader) Unit
+{
+	u = new Unit; u.offset = r.at; u.offsetSize = initialLength(r); u.end = r.end
+	u.version = r.n(2); u.type = 1
+	if u.version < 2 or u.version > 5 { r.fail("unsupported unit version"); ret u }
+	if u.version == 5 { u.type = r.n(1); u.addressSize = r.n(1) }
+	u.abbreviationOffset = r.n(u.offsetSize)
+	if u.version < 5 { u.addressSize = r.n(1) }
+	if u.addressSize != 1 and u.addressSize != 2 and u.addressSize != 4 and u.addressSize != 8 { r.fail("invalid unit address size") }
+	if u.type == 2 or u.type == 6 { u.signature = r.u(8); u.typeOffset = r.u(u.offsetSize) }
+	else if u.type == 4 or u.type == 5 { u.signature = r.u(8) }
+	else if u.type != 1 and u.type != 3 { r.fail("unsupported unit type") }
+	ret u
+}
+
+fn unitEntries(r:dwarfReader, sections:Sections, unit:Unit, table:map[uint64]abbreviation, budget:decodeBudget)
+{
+	parents = new([]int64); closed = false
+	for r.at < r.end and r.err == nil
+	{
+		offset = r.at; code = r.leb()
+		if closed { r.fail("data after root DIE"); break }
+		if code == 0
+		{
+			if len(parents) == 0 { r.fail("unmatched null DIE"); break }
+			parents = parents[0:len(parents) - 1]; closed = len(parents) == 0; continue
+		}
+		if !budget.take() { r.fail("record limit exceeded"); break }
+		spec = table[code]
+		if spec == nil { r.fail("unknown abbreviation code"); break }
+		entry = new Entry; entry.offset = offset; entry.tag = spec.tag; entry.abbreviation = code; entry.children = spec.children
+		if len(parents) > 0 { entry.parent = parents[len(parents) - 1] }
+		for field = spec.attributes
+		{
+			if !budget.take() { r.fail("record limit exceeded"); break }
+			append(entry.attributes, attribute(r, sections, unit, field, budget))
+			if r.err != nil { break }
+		}
+		append(unit.entries, entry)
+		if entry.children
+		{
+			if len(parents) == 1024 { r.fail("DIE nesting limit exceeded"); break }
+			append(parents, len(unit.entries) - 1)
+		}
+		else if len(parents) == 0 { closed = true }
+	}
+	if len(unit.entries) == 0 or len(parents) != 0 { r.fail("empty or unclosed unit DIE tree") }
+	if r.err != nil { ret }
+	root = unit.entries[0].tag
+	if unit.version < 5 and root == 0x3c { unit.type = 3 }
+	if (unit.type == 1 or unit.type == 5) and root != 0x11 { r.fail("invalid compile-unit root tag") }
+	if unit.type == 4 and root != 0x4a { r.fail("invalid skeleton-unit root tag") }
+	if (unit.type == 2 or unit.type == 6) and root != 0x41 { r.fail("invalid type-unit root tag") }
+	if unit.type == 3 and root != 0x3c { r.fail("invalid partial-unit root tag") }
+}
+
+// DecodeInfo reads DWARF 2–5 information units, abbreviations and typed
+// attributes, resolving strings, indexed addresses and DIE references.
+// It does not open supplementary files or execute location expressions.
+fn DecodeInfo(sections:Sections) Info, error { ret DecodeInfoLimit(sections, MaxRecords) }
+
+// DecodeInfoLimit bounds units, abbreviation specifications, DIEs, attributes
+// and indexed-table contributions together. Errors return no partial model.
+fn DecodeInfoLimit(sections:Sections, recordLimit:int64) Info, error
+{
+	e = inputError(sections, recordLimit); if e != nil { ret nil, e }
+	budget = new decodeBudget; budget.remaining = recordLimit
+	ret decodeInfo(sections, budget)
+}
+
+fn inputError(sections:Sections, recordLimit:int64) error
+{
+	if sections == nil or recordLimit < 0 { ret error("DWARF: invalid input or record limit") }
+	total:int64 = 0
+	for size = [len(sections.info), len(sections.abbrev), len(sections.strings), len(sections.lineStrings), len(sections.stringOffsets), len(sections.addresses), len(sections.lines), len(sections.ranges), len(sections.locations), len(sections.rangeLists), len(sections.locationLists), len(sections.addressRanges), len(sections.appleNames), len(sections.appleTypes), len(sections.appleNamespaces), len(sections.appleObjC), len(sections.names)]
+	{
+		if size > MaxBytes - total { ret error("DWARF: input byte limit exceeded") }; total += size
+	}
+	ret nil
+}
+
+// Decode reads information units and supported DWARF tables, resolving their
+// references. DecodeInfo remains available for information-only use.
+fn Decode(sections:Sections) Info, error { ret DecodeLimit(sections, MaxRecords) }
+
+// DecodeLimit applies one combined budget to information and table records,
+// including line instructions. Errors expose no partial model.
+fn DecodeLimit(sections:Sections, recordLimit:int64) Info, error
+{
+	e = inputError(sections, recordLimit); if e != nil { ret nil, e }
+	budget = new decodeBudget; budget.remaining = recordLimit
+	info, e = decodeInfo(sections, budget); if e != nil { ret nil, e }
+	e = decodeLines(sections, info, budget); if e != nil { ret nil, e }
+	e = decodeLists(sections, info, budget); if e != nil { ret nil, e }
+	e = decodeAddressRanges(sections, info, budget); if e != nil { ret nil, e }
+	e = decodeAppleTables(sections, info, budget); if e != nil { ret nil, e }
+	e = decodeNames(sections, info, budget); if e != nil { ret nil, e }
+	ret info, nil
+}
+
+fn decodeInfo(sections:Sections, budget:decodeBudget) Info, error
+{
+	result = new Info; r = reader(sections.info, sections.bigEndian)
+	// Cache abbreviation sets by section offset; shared sets consume budget once.
+	tables = new(map[int64]map[uint64]abbreviation)
+	strings = new(map[uint64]indexTable); addresses = new(map[uint64]indexTable)
+	stringsLoaded = false; addressesLoaded = false
+	boundaries = new(map[uint64]bool)
+	for r.at < len(r.data) and r.err == nil
+	{
+		if !budget.take() { r.fail("record limit exceeded"); break }
+		r.end = len(r.data); unit = unitHeader(r); if r.err != nil { break }
+		table, loaded = tables[unit.abbreviationOffset]
+		if !loaded
+		{
+			parsed, e = abbreviations(sections, unit.abbreviationOffset, budget)
+			if e != nil { ret nil, e }; table = parsed; tables[unit.abbreviationOffset] = table
+		}
+		unitEntries(r, sections, unit, table, budget); if r.err != nil { break }
+		for entry = unit.entries { boundaries[uint64(entry.offset)] = true }
+		needStrings = false; needAddresses = false
+		for entry = unit.entries { for a = entry.attributes { if a.indexed { if a.kind == "string" { needStrings = true } else { needAddresses = true } } } }
+		if needStrings and !stringsLoaded
+		{
+			parsed, e = indexTables(sections.stringOffsets, sections.bigEndian, false, budget)
+			if e != nil { ret nil, e }; strings = parsed; stringsLoaded = true
+		}
+		if needAddresses and !addressesLoaded
+		{
+			parsed, e = addressTables(sections, budget)
+			if e != nil { ret nil, e }; addresses = parsed; addressesLoaded = true
+		}
+		if needStrings or needAddresses
+		{
+			e = resolveIndexes(sections, unit, strings, addresses, budget); if e != nil { ret nil, e }
+		}
+		append(result.units, unit)
+	}
+	if r.err != nil { ret nil, r.err }
+	for unit = result.units
+	{
+		if unit.type == 2 or unit.type == 6
+		{
+			if unit.typeOffset >= uint64(unit.end - unit.offset) or !boundaries[uint64(unit.offset) + unit.typeOffset] { ret nil, error("DWARF: invalid type-unit DIE offset") }
+		}
+		for entry = unit.entries { for a = entry.attributes { if a.kind == "reference" and !boundaries[a.value] { ret nil, error("DWARF: reference does not identify a DIE") } } }
+	}
+	ret result, nil
+}

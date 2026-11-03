@@ -1,0 +1,346 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn registerTypeName(n:syntax.Node) bool
+	{
+		key = self.regModule + "." + n.text
+		if self.typeDeclarations[key]
+		{
+			message = "duplicate type '" + n.text + "' in module '" + self.regModule + "'"
+			if n.source != "" and n.line > 0 { self.errorAt(message, n.source, n.line, 1, false) }
+			else { self.error(message) }
+			ret false
+		}
+		self.typeDeclarations[key] = true
+		ret true
+	}
+
+	fn moduleLoaded(name:string) bool
+	{
+		ret self.loadedFiles[name] or self.loadedModules[name]
+	}
+
+	// Keep existing names stable until a different module declares the same
+	// name. The colliding declaration receives a module-qualified table key.
+	fn declarationKey(name:string, owner:string, previous:string) string
+	{
+		if previous != "" and previous != owner { ret owner + "." + name }
+		ret name
+	}
+
+	fn typeDeclarationOwner(name:string) string
+	{
+		owner = self.structModules[name]
+		if owner == "" { owner = self.interfaceModules[name] }
+		if owner == "" { owner = self.enumModules[name] }
+		ret owner
+	}
+
+	fn typeScopeModule() string
+	{
+		module = self.curModule
+		if module == "" { module = self.regModule }
+		if module == "" { module = self.moduleName }
+		ret module
+	}
+
+	fn localTypeKey(name:string) string
+	{
+		ret self.visibleTypeKey(name, self.typeScopeModule())
+	}
+
+	// Registration keys preserve the first declaration's spelling. Resolve
+	// visibility before using that alias, including for stored type annotations.
+	fn visibleTypeKey(name:string, module:string) string
+	{
+		if strIndexOf(name, ".") >= 0 { ret name }
+		key = module + "." + name
+		if self.structs[key] != nil or self.interfaces[key] != nil or self.enums[key] != nil { ret key }
+		if self.structModules[name] == module or self.interfaceModules[name] == module or self.enumModules[name] == module { ret name }
+		if self.structModules[name] == "runtime" or self.interfaceModules[name] == "runtime" or self.enumModules[name] == "runtime" { ret name }
+		if len(self.dotModules) == 0 { ret name }
+		found = ""; foundOwner = ""
+		for owner, flat = self.dotModules
+		{
+			if !flat { continue }
+			candidate = owner + "." + name
+			if self.structs[candidate] == nil and self.interfaces[candidate] == nil and self.enums[candidate] == nil
+			{
+				if self.structModules[name] != owner and self.interfaceModules[name] != owner and self.enumModules[name] != owner { continue }
+				candidate = name
+			}
+			if found != "" and owner != foundOwner { self.error("ambiguous type name '" + name + "' from dot imports"); ret "" }
+			found = candidate; foundOwner = owner
+		}
+		if found != "" { ret found }
+		ret name
+	}
+
+	fn enumKey(name:string, module:string) string
+	{
+		key = module + "." + name
+		if self.enums[key] != nil { ret key }
+		ret name
+	}
+
+	fn localEnumKey(name:string, module:string) string
+	{
+		key = self.enumKey(name, module)
+		if self.enums[key] != nil and self.enumModules[key] == module { ret key }
+		if strIndexOf(name, ".") >= 0 { ret key }
+		found = ""
+		for owner, flat = self.dotModules
+		{
+			if !flat { continue }
+			candidate = self.enumKey(name, owner)
+			if self.enums[candidate] == nil or self.enumModules[candidate] != owner { continue }
+			if found != "" and found != candidate { self.error("ambiguous enum name '" + name + "' from dot imports"); ret "" }
+			found = candidate
+		}
+		if found != "" { ret found }
+		ret key
+	}
+
+	fn enumReferenceKey(n:syntax.Node) string
+	{
+		if n.kind != syntax.N.Member or len(n.parts) != 1 { ret "" }
+		if n.boundEnum != "" { ret n.boundEnum }
+		object = n.parts[0]
+		if object.kind == syntax.N.Name
+		{
+			name = object.text
+			if self.findVariable(name) != nil or object.boundConstant != "" or self.constNodes[self.constantKey(name, self.curModule)] != nil or self.globalNodes[self.globalKey(name, self.curModule)] != nil { ret "" }
+			key = self.localEnumKey(name, self.curModule)
+			if self.enums[key] == nil { ret "" }
+			owner = self.enumModules[key]
+			if self.isLowerFirst(name) and owner != self.curModule and !self.canTestAccess(owner)
+			{
+				self.error("cannot use private type '" + owner + "." + name + "': import the module with @testinc when running mehc test")
+				ret ""
+			}
+			if !self.moduleBindingVisible(owner)
+			{
+				self.error("cannot reference '" + name + "' unqualified: module '" + owner + "' was imported with @inc; use '" + owner + "." + name + "'")
+				ret ""
+			}
+			ret key
+		}
+		if object.kind != syntax.N.Member or len(object.parts) != 1 or object.parts[0].kind != syntax.N.Name { ret "" }
+		module = object.parts[0].text
+		key = self.enumKey(object.text, module)
+		if self.findVariable(module) != nil or self.enums[key] == nil or self.enumModules[key] != module { ret "" }
+		if module != self.moduleName and !self.moduleLoaded(module) and module != self.curModule { ret "" }
+		if self.isLowerFirst(object.text) and module != self.curModule and !self.canTestAccess(module)
+		{
+			self.error("cannot use private type '" + module + "." + object.text + "': import the module with @testinc when running mehc test")
+			ret ""
+		}
+		ret key
+	}
+
+	fn dotValueKey(name:string, constant:bool) string
+	{
+		if len(self.dotModules) == 0 { ret name }
+		nodes = self.globalNodes; owners = self.globalModules; declarations = self.moduleGlobals
+		if constant { nodes = self.constNodes; owners = self.constModules; declarations = self.moduleConsts }
+		found = ""; multiple = false
+		for owner, flat = self.dotModules
+		{
+			if !flat { continue }
+			key = owner + "." + name
+			if nodes[key] == nil or owners[key] != owner { continue }
+			if found != "" { multiple = true }
+			found = key
+		}
+		if found == "" { ret name }
+		if !multiple { ret found }
+		// Preserve declaration order only when several qualified dot bindings
+		// match; unresolved ordinary names need only the direct map probes.
+		for declaration = declarations
+		{
+			owner = owners[declaration.text]
+			if self.isDotModule(owner) and declaration.text == owner + "." + name { ret declaration.text }
+		}
+		ret name
+	}
+
+	fn constantKey(name:string, module:string) string
+	{
+		key = module + "." + name
+		if self.constNodes[key] != nil { ret key }
+		owner = self.constModules[name]
+		if self.constNodes[name] != nil and (owner == module or owner == "runtime" or self.isDotModule(owner)) { ret name }
+		ret self.dotValueKey(name, true)
+	}
+
+	fn valueNameAvailable(n:syntax.Node, owner:string) bool
+	{
+		constant = self.constantKey(n.text, owner)
+		global = self.globalKey(n.text, owner)
+		if (self.constNodes[constant] != nil and self.constModules[constant] == owner) or
+			(self.globalNodes[global] != nil and self.globalModules[global] == owner)
+		{
+			message = "duplicate value '" + n.text + "' in module '" + owner + "'"
+			if n.source != "" and n.line > 0 { self.errorAt(message, n.source, n.line, 1, false) }
+			else { self.error(message) }
+			ret false
+		}
+		ret true
+	}
+
+	fn qualifyConstant(name:string)
+	{
+		declaration = self.constNodes[name]
+		if declaration == nil { ret }
+		owner = self.constModules[name]; key = owner + "." + name
+		declaration.text = key
+		self.constNodes[key] = declaration; self.constModules[key] = owner
+		delete(self.constNodes, name); delete(self.constModules, name)
+	}
+
+	fn qualifyGlobal(name:string)
+	{
+		declaration = self.globalNodes[name]
+		if declaration == nil { ret }
+		owner = self.globalModules[name]; key = owner + "." + name
+		declaration.text = key
+		self.globalNodes[key] = declaration; self.globalModules[key] = owner
+		delete(self.globalNodes, name); delete(self.globalModules, name)
+	}
+
+	fn globalKey(name:string, module:string) string
+	{
+		key = module + "." + name
+		if self.globalNodes[key] != nil { ret key }
+		owner = self.globalModules[name]
+		if self.globalNodes[name] != nil and (owner == module or owner == "runtime" or self.isDotModule(owner)) { ret name }
+		ret self.dotValueKey(name, false)
+	}
+
+	fn globalBindingHidden(owner:string) bool
+	{
+		// User imports must not turn a runtime local into a programme global.
+		// Explicit qualified accesses retain their ordinary module checks.
+		ret self.primaryBindingHidden(owner) or (self.curModule == "runtime" and owner != "runtime")
+	}
+
+	fn bindGlobal(n:syntax.Node, module:string)
+	{
+		key = self.globalKey(n.text, module)
+		if self.globalNodes[key] != nil and (self.globalModules[key] == module or
+			(n.kind == syntax.N.Name and self.isDotModule(self.globalModules[key])))
+		{
+			n.kind = syntax.N.Name
+			n.text = key
+			n.boundGlobal = key
+			n.parts = new([]syntax.Node)
+		}
+	}
+
+	fn bindConstant(n:syntax.Node, module:string)
+	{
+		if n.boundConstant != "" { ret }
+		global = self.globalKey(n.text, module)
+		if self.globalNodes[global] != nil and self.globalModules[global] == module
+		{
+			self.bindGlobal(n, module)
+			ret
+		}
+		key = self.constantKey(n.text, module)
+		if self.constNodes[key] == nil or (n.kind != syntax.N.Name and self.constModules[key] != module) { ret }
+		n.boundConstant = key
+		if key != n.text
+		{
+			n.kind = syntax.N.Name
+			n.text = key
+			n.parts = new([]syntax.Node)
+		}
+	}
+	fn namespaceType(name:string, module:string) string
+	{
+		result = ""
+		start = 0
+		data = strbytes(name)
+		for i = 0; i <= len(data); i += 1
+		{
+			if i == len(data) or data[i] == 58 or data[i] == 59 or data[i] == 62
+			{
+				part = str(data, start, i - start)
+				variadic = StrHasPrefix(part, "...")
+				if variadic { part = str(strbytes(part), 3, len(part) - 3) }
+				part = self.visibleTypeKey(part, module)
+				if variadic { part = "..." + part }
+				result = result + part
+				if i < len(data) { result = result + str(data, i, 1) }
+				start = i + 1
+			}
+		}
+		ret result
+	}
+
+	fn namespaceTypeNodes(n:syntax.Node, module:string)
+	{
+		if n.kind == syntax.N.Type { n.text = self.namespaceType(n.text, module) }
+		for child = n.parts { self.namespaceTypeNodes(child, module) }
+		for child = n.extra { self.namespaceTypeNodes(child, module) }
+		for child = n.tail { self.namespaceTypeNodes(child, module) }
+		for child = n.more { self.namespaceTypeNodes(child, module) }
+	}
+
+	fn resolveNamespaceTypes(items:[]syntax.Node)
+	{
+		for key = self.functionOrder
+		{
+			sig = self.functions[key]
+			self.namespaceTypeNodes(self.functionNodes[key], sig.module)
+			self.namespaceSignature(sig, sig.module)
+		}
+		self.resolveNamespaceDeclarations(items)
+		self.resolveNamespaceDeclarations(self.moduleItems)
+	}
+
+	fn namespaceSignature(sig:FnSig, module:string)
+	{
+		for i = 0; i < len(sig.paramNames); i += 1 { sig.paramNames[i] = self.namespaceType(sig.paramNames[i], module) }
+		for i = 0; i < len(sig.resultNames); i += 1 { sig.resultNames[i] = self.namespaceType(sig.resultNames[i], module) }
+	}
+
+	fn resolveNamespaceDeclarations(nodes:[]syntax.Node)
+	{
+		for n = nodes
+		{
+			if n.kind == syntax.N.Interface
+			{
+				info = self.interfaces[n.text]
+				if info == nil { continue }
+				module = self.interfaceModules[n.text]
+				self.namespaceTypeNodes(n, module)
+				for _, sig = info.methods { self.namespaceSignature(sig, module) }
+				continue
+			}
+			if n.kind != syntax.N.Class and n.kind != syntax.N.Struct and n.kind != syntax.N.Union { continue }
+			module = self.structModules[n.text]
+			info = self.structs[n.text]
+			if info == nil { continue }
+			self.namespaceTypeNodes(n, module)
+			for i = 0; i < len(info.fieldNames); i += 1 { info.fieldNames[i] = self.namespaceType(info.fieldNames[i], module) }
+			for method, sig = info.methods
+			{
+				self.namespaceSignature(sig, module)
+			}
+		}
+	}
+
+	fn interfaceTypeVisible(name:string) bool
+	{
+		owner = self.interfaceModules[name]
+		if owner == "" or owner == self.typeScopeModule() or owner == "runtime" { ret true }
+		short = name
+		if StrHasPrefix(short, owner + ".") { short = str(strbytes(short), len(owner) + 1, len(short) - len(owner) - 1) }
+		if !self.isLowerFirst(short) or self.canTestAccess(owner) { ret true }
+		self.error("cannot use private type '" + owner + "." + short + "': import the module with @testinc when running mehc test")
+		ret false
+	}
+}

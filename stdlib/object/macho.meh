@@ -1,0 +1,196 @@
+@mod object
+
+fn parseFat(r:objectReader, o:Object, magic:int64)
+{
+	o.format = FormatFatMachO
+	be = magic == 0xbebafeca or magic == 0xbfbafeca
+	wide = magic == 0xbfbafeca or magic == 0xcafebabf
+	count = fatNumber(r, 4, 4, be)
+	entry:int64 = 20
+	width:int64 = 4
+	if wide { entry = 32; width = 8 }
+	if count == 0 or count > 128 or !r.table(8, count, entry) { r.fail("invalid fat Mach-O table"); ret }
+	starts = new([]int64)
+	ends = new([]int64)
+	for i = 0; i < count; i += 1
+	{
+		at = 8 + i * entry
+		machine = fatNumber(r, at, 4, be)
+		offset = fatNumber(r, at + 8, width, be)
+		size = fatNumber(r, at + 8 + width, width, be)
+		align = fatNumber(r, at + 8 + width * 2, 4, be)
+		if !r.span(offset, size) { ret }
+		if offset < 8 + count * entry or size < 28 or align > 62
+		{
+			r.fail("invalid fat Mach-O slice"); ret
+		}
+		if offset % (1 << align) != 0 { r.fail("unaligned fat Mach-O slice"); ret }
+		for j = 0; j < len(starts); j += 1
+		{
+			if offset < ends[j] and offset + size > starts[j] { r.fail("overlapping fat Mach-O slices"); ret }
+		}
+		append(starts, offset)
+		append(ends, offset + size)
+		slice = new objectReader
+		slice.data = r.data[offset:offset + size]
+		slice.nameBytes = r.nameBytes
+		slice.symbolCount = r.symbolCount
+		child = parseObject(slice, false)
+		r.nameBytes = slice.nameBytes
+		r.symbolCount = slice.symbolCount
+		if slice.err != nil { r.err = slice.err; ret }
+		if child.format != FormatMachO or child.machine != machine { r.fail("invalid fat Mach-O architecture"); ret }
+		append(o.slices, child)
+	}
+}
+
+fn fatNumber(r:objectReader, at:int64, width:int64, be:bool) int64
+{
+	if be { ret r.be(at, width) }
+	ret r.n(at, width)
+}
+
+fn parseMachO(r:objectReader, o:Object)
+{
+	o.format = FormatMachO
+	wide = r.n(0, 4) == 0xfeedfacf
+	o.bits = 32
+	header:int64 = 28
+	if wide { o.bits = 64; header = 32 }
+	if !r.span(0, header) { ret }
+	o.machine = r.n(4, 4)
+	fileType = r.n(12, 4)
+	if fileType < 1 or fileType > 11 { r.fail("unsupported Mach-O file type"); ret }
+	commands = r.n(16, 4)
+	commandBytes = r.n(20, 4)
+	if !r.span(header, commandBytes) or commands > commandBytes / 8 { r.fail("invalid Mach-O commands"); ret }
+	kinds = new([]int64)
+	append(kinds, KindUnknown)
+	symoff:int64 = 0
+	nsyms:int64 = 0
+	stroff:int64 = 0
+	strsize:int64 = 0
+	hasSymbolCommand = false
+	hasSymbols = false
+	versionPlatforms = new(map[int64]bool)
+	at = header
+	for i = 0; i < commands; i += 1
+	{
+		cmd = r.n(at, 4)
+		size = r.n(at + 4, 4)
+		if size < 8 or size % 4 != 0 or size > header + commandBytes - at { r.fail("invalid Mach-O command size"); ret }
+		if cmd == 2
+		{
+			if size != 24 or hasSymbolCommand { r.fail("invalid Mach-O symbol command"); ret }
+			hasSymbolCommand = true
+			symoff = r.n(at + 8, 4)
+			nsyms = r.n(at + 12, 4)
+			stroff = r.n(at + 16, 4)
+			strsize = r.n(at + 20, 4)
+			hasSymbols = nsyms > 0
+		}
+		if cmd == 0x32
+		{
+			if size < 24 { r.fail("invalid Mach-O build version command"); ret }
+			tools = r.n(at + 20, 4)
+			if tools > (size - 24) / 8 or size != 24 + tools * 8 { r.fail("invalid Mach-O build version command"); ret }
+			platform = r.n(at + 8, 4); minimum = r.n(at + 12, 4)
+			if platform < 1 or minimum == 0 { r.fail("invalid Mach-O build version"); ret }
+			if versionPlatforms[platform] { r.fail("duplicate Mach-O platform version"); ret }
+			versionPlatforms[platform] = true
+			// Prefer macOS when an object also supports another platform.
+			if o.platform == 0 or platform == 1 { o.platform = platform; o.minOS = minimum }
+		}
+		if cmd == 0x24
+		{
+			if size != 16 or versionPlatforms[1] { r.fail("invalid Mach-O minimum macOS version command"); ret }
+			versionPlatforms[1] = true
+			o.platform = 1
+			o.minOS = r.n(at + 8, 4)
+			if o.minOS == 0 { r.fail("invalid Mach-O minimum macOS version"); ret }
+		}
+		if cmd == 1 or cmd == 0x19
+		{
+			base:int64 = 56
+			entry:int64 = 68
+			if cmd == 0x19 { base = 72; entry = 80 }
+			if size < base { r.fail("truncated Mach-O segment"); ret }
+			fileOffset = r.n(at + 32, 4)
+			fileSize = r.n(at + 36, 4)
+			if cmd == 0x19 { fileOffset = r.n(at + 40, 8); fileSize = r.n(at + 48, 8) }
+			if !r.span(fileOffset, fileSize) { ret }
+			count = r.n(at + base - 8, 4)
+			if count > (size - base) / entry { r.fail("invalid Mach-O sections"); ret }
+			for j = 0; j < count; j += 1
+			{
+				sec = at + base + j * entry
+				flags = r.n(sec + entry - 12, 4)
+				if cmd == 0x19 { flags = r.n(sec + 64, 4) }
+				kind = KindData
+				if (flags & 0xff) == 1 or (flags & 0xff) == 12 or (flags & 0xff) == 18 { kind = KindBSS }
+				else if (flags & 0x80000400) != 0 { kind = KindText }
+				sectionSize:int64 = 0
+				sectionOffset:int64 = 0
+				sectionSize = r.n(sec + 36, 4)
+				if cmd == 0x19 { sectionSize = r.n(sec + 40, 8) }
+				if kind != KindBSS
+				{
+					sectionOffset = r.n(sec + 40, 4)
+					if cmd == 0x19 { sectionOffset = r.n(sec + 48, 4) }
+					if !r.span(sectionOffset, sectionSize) { ret }
+				}
+				s = new Section
+				s.name = r.name(sec, 16, false)
+				s.segment = r.name(sec + 16, 16, false)
+				s.offset = sectionOffset
+				s.size = sectionSize
+				s.kind = kind
+				append(o.sections, s)
+				append(kinds, kind)
+			}
+		}
+		at += size
+	}
+	if at != header + commandBytes { r.fail("invalid Mach-O command extent"); ret }
+	entry:int64 = 12
+	if wide { entry = 16 }
+	if !r.table(symoff, nsyms, entry) or !r.span(stroff, strsize) { ret }
+	for i = 0; i < nsyms; i += 1
+	{
+		at = symoff + i * entry
+		symbolEntry = new Symbol
+		symbolEntry.name = r.stringAt(stroff, strsize, r.n(at, 4))
+		typ = r.n(at + 4, 1)
+		section = r.n(at + 5, 1)
+		desc = r.n(at + 6, 2)
+		symbolEntry.value = r.u(at + 8, entry - 8)
+		if r.err != nil { ret }
+		if (typ & 0xe0) != 0 { continue }
+		symbolEntry.external = (typ & 1) != 0
+		typ = typ & 0x0e
+		// N_REF_TO_WEAK shares 0x80 with N_WEAK_DEF on undefined symbols.
+		// Absolute definitions do not coalesce, even with N_WEAK_DEF set.
+		if typ == 0 or typ == 0x0c { symbolEntry.weak = (desc & 0x40) != 0 }
+		else if typ != 2 { symbolEntry.weak = (desc & 0x80) != 0 }
+		symbolEntry.defined = typ != 0 and typ != 0x0c
+		if typ == 0
+		{
+			symbolEntry.kind = KindUndefined
+			if symbolEntry.value != uint(0) { symbolEntry.kind = KindCommon; symbolEntry.defined = true; symbolEntry.size = symbolEntry.value }
+		}
+		else if typ == 2 { symbolEntry.kind = KindAbsolute }
+		else if typ == 0x0e
+		{
+			if section == 0 or section >= len(kinds) { r.fail("invalid Mach-O symbol section"); ret }
+			symbolEntry.kind = kinds[section]
+		}
+		else if typ == 0x0a { r.stringAt(stroff, strsize, int(symbolEntry.value)) }
+		else if typ == 0x0c { symbolEntry.kind = KindUndefined }
+		else { r.fail("unsupported Mach-O symbol type"); ret }
+		objectAppend(r, o, symbolEntry)
+	}
+	// Linked images with an LC_SYMTAB already expose their symbols there.
+	// Some linkers retain optional dyld metadata after dead-strip which need
+	// not be decoded to inspect the object and may be deliberately compact.
+	if !hasSymbols { machoDynamicSymbols(r, o, header, commands) }
+}

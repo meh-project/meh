@@ -1,0 +1,370 @@
+@dot os
+@mod mehc
+@dot syntax
+@dot compiler
+
+// The workspace root is the topmost directory up the tree that has a mehkfile;
+// @inc paths resolve from it first.
+fn workspaceRoot(base:string) string
+{
+	root = ""
+	dir = base
+	for
+	{
+		if Exists(dir + "/mehkfile")
+		{
+			root = dir
+		}
+		up = Dir(dir)
+		if up == dir
+		{
+			break
+		}
+		dir = up
+	}
+	ret root
+}
+
+// Lexes, validates and parses a source string, printing any errors. Returns
+// the item list and whether parsing succeeded.
+fn parseSource(content:string) []Node, bool { ret parseSourceFor(content, "") }
+
+fn parseSourceFor(content:string, sourcePath:string) []Node, bool
+{
+	if len(sourcePath) > 0 { diagnosticFile(sourcePath) }
+	tokens = Lex(content)
+	p = new SyntaxParser(tokens)
+	items = p.parseFile()
+	if len(p.errors) > 0
+	{
+		for i = 0; i < len(p.errors); i += 1
+		{
+			d = p.diagnostics[i]
+			d.file = sourcePath
+			queueDiagnostic(d)
+		}
+		ret new([]Node), false
+	}
+	ret items, true
+}
+
+fn cmdCheck(file:string, stdlib:string, nilCheck:bool) int64
+{
+	if Isdir(file)
+	{
+		ret checkProjectDir(file, stdlib, nilCheck)
+	}
+	content, rerr = Readfile(file)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + rerr.str())
+		ret 1
+	}
+	items, ok = parseSourceFor(content, file)
+	if !ok
+	{
+		ret 1
+	}
+	for i = 0; i < len(items); i += 1 { items[i].source = file }
+	paths = new([]string)
+	append(paths, file)
+	ret checkItems(items, dirOf(file), file, stdlib, nilCheck, paths, false)
+}
+
+// cmdCheckFiles checks a supplied group of source files as one program. A
+// directory remains a single source unit because each directory owns its own
+// import root.
+fn cmdCheckFiles(files:[]string, stdlib:string, nilCheck:bool) int64
+{
+	if len(files) == 0
+	{
+		append(files, ".")
+	}
+	if len(files) == 1
+	{
+		ret cmdCheck(files[0], stdlib, nilCheck)
+	}
+	for i = 0; i < len(files); i += 1
+	{
+		file = trimTrailingSlash(files[i])
+		if Isdir(file)
+		{
+			diagnosticMessage("error: multiple-source checks accept files, not directory '" + file + "'")
+			ret 1
+		}
+		files[i] = file
+	}
+	items, errors = sourceFileItems(files)
+	if len(errors) > 0
+	{
+		for message = errors { diagnosticMessage(message) }
+		ret 1
+	}
+	ret checkItems(items, dirOf(files[0]), files[0], stdlib, nilCheck, files, true)
+}
+
+// checkItems performs the shared analysis for single-file, explicit
+// multi-file and directory checks.
+fn checkItems(items:[]Node, baseDir:string, path:string, stdlib:string, nilCheck:bool, loaded:[]string, skipSiblings:bool) int64
+{
+	// Validate explicit roots as well as auto-discovered ones. Build and
+	// script commands already pass through stdlibOrDiePath; checks must apply
+	// the same version and manifest contract before analysis starts.
+	stdlib = stdlibOrDiePath(stdlib)
+	a = new Analyzer(stdlib, baseDir, workspaceRoot(baseDir), path)
+	a.setTarget(hostTriple())
+	a.setNilCheck(nilCheck)
+	moduleRoot = moduleRootFor(baseDir)
+	if len(moduleRoot) > 0
+	{
+		moduleSources, moduleError = cachedModuleSources(moduleRoot)
+		if len(moduleError) > 0 { diagnosticMessage("error: " + moduleError); ret 1 }
+		a.setModuleSources(moduleSources)
+	}
+	a.skipSiblings = skipSiblings
+	a.markProjectLoaded(loaded)
+	ok = a.run(items)
+	if !ok
+	{
+		diagnosticAnalysisFailure(a)
+		ret 1
+	}
+	a.reportUnused()
+	checkSummary(a, path)
+	ret 0
+}
+
+// checkSummary reports the unused-declaration warnings to stderr and prints
+// the same "ok (N types, N functions, N modules)" summary as the C++ driver
+// to stdout, appending the warning count when there are warnings.
+fn checkSummary(a:Analyzer, path:string)
+{
+	for source = a.sourceOrder { diagnosticFile(source) }
+	for d = a.diagnostics { if d.severity == "warning" { queueDiagnostic(d) } }
+	types = len(a.structs) + len(a.interfaces) + len(a.enums)
+	modules = len(a.loadedFiles)
+	// The runtime prelude is its own module; a file that also imports it
+	// explicitly (@dot runtime) must not count it twice.
+	if a.loadedFiles["runtime"]
+	{
+		modules -= 1
+	}
+	if len(a.stdlibDir) > 0
+	{
+		modules += 1
+	}
+	typeWord = "type"
+	if types != 1
+	{
+		typeWord = "types"
+	}
+	functionWord = "function"
+	if len(a.functionOrder) != 1
+	{
+		functionWord = "functions"
+	}
+	moduleWord = "module"
+	if modules != 1
+	{
+		moduleWord = "modules"
+	}
+	suffix = ""
+	if len(a.warnings) > 0
+	{
+		suffix = " with " + a.warnings.len().str() + " warning"
+		if len(a.warnings) != 1
+		{
+			suffix = suffix + "s"
+		}
+	}
+	out = "check: " + path + " ok (" + types.str() + " " + typeWord + ", " + len(a.functionOrder).str() + " " + functionWord + ", " + modules.str() + " " + moduleWord + ")" + suffix + "\n"
+	fd = StdoutFd()
+	_, werr = WriteStr(fd, out)
+	if werr != nil
+	{
+		ret
+	}
+	Flush(fd)
+}
+
+// checkProjectDir analyses every .meh file in a project or plain source
+// directory as one program.
+fn checkProjectDir(dir:string, stdlib:string, nilCheck:bool) int64
+{
+	dir = trimTrailingSlash(dir)
+	project = new Project
+	project.directory = dir
+	items, errors = projectItems(project, hostTriple())
+	if len(errors) > 0
+	{
+		for i = 0; i < len(errors); i += 1
+		{
+			diagnosticMessage(errors[i])
+		}
+		ret 1
+	}
+	files, ferr = projectFiles(dir, hostTriple())
+	if len(ferr) > 0
+	{
+		diagnosticMessage("error: " + ferr)
+		ret 1
+	}
+	ret checkItems(items, dir, dir, stdlib, nilCheck, files, true)
+}
+
+fn cmdDump(file:string) int64
+{
+	content, rerr = Readfile(file)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + rerr.str())
+		ret 1
+	}
+	d, derr = DumpAst(content)
+	if derr != nil
+	{
+		diagnosticMessage("error: " + derr.str())
+		ret 1
+	}
+	outfd = StdoutFd()
+	_, werr = WriteStr(outfd, d)
+	if werr != nil
+	{
+		ret 1
+	}
+	Flush(outfd)
+	ret 0
+}
+
+fn cmdEmitIr(file:string, o:BuildOptions) int64
+{
+	// IR emission does not require native compilers, linkers or sysroots.
+	if o.target == "ennui/arm64" { o = prepareBuildTarget(o) }
+	o = prepareRaceTarget(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	isDir = Isdir(file)
+	if isDir
+	{
+		file = trimTrailingSlash(file)
+	}
+	items = new([]Node)
+	if isDir
+	{
+		project, perr = sourceProject(file)
+		if len(perr) > 0
+		{
+			diagnosticMessage("error: " + perr)
+			ret 1
+		}
+		merged, errors = projectItems(project, selectedTarget(o))
+		if len(errors) > 0
+		{
+			for i = 0; i < len(errors); i += 1
+			{
+				diagnosticMessage(errors[i])
+			}
+			ret 1
+		}
+		items = merged
+	}
+	else
+	{
+		content, rerr = Readfile(file)
+		if rerr != nil
+		{
+			diagnosticMessage("error: " + rerr.str())
+			ret 1
+		}
+		parsed, ok = parseSourceFor(content, file)
+		if !ok
+		{
+			ret 1
+		}
+		items = parsed
+	}
+	stdlib = stdlibOrDiePath(o.stdlib)
+	baseDir = file
+	if !isDir
+	{
+		baseDir = dirOf(file)
+	}
+	a = new Analyzer(stdlib, baseDir, workspaceRoot(baseDir), file)
+	a.setTarget(selectedTarget(o))
+	a.setFreestanding(o.freestanding)
+	a.setRuntimeMinimal(o.runtimeMode == "minimal")
+	a.setRuntimeBasic(o.runtimeMode == "basic")
+	if isDir
+	{
+		a.skipSiblings = true
+		files, ferr = projectFiles(baseDir, selectedTarget(o))
+		if len(ferr) > 0
+		{
+			diagnosticMessage("error: " + ferr)
+			ret 1
+		}
+		a.markProjectLoaded(files)
+	}
+	aok = a.run(items)
+	if !aok
+	{
+		diagnosticAnalysisFailure(a)
+		ret 1
+	}
+	_, entrySig = a.entryFunction()
+	libraryMode = entrySig == nil and !hasTopLevelStatements(items)
+	items = a.emissionItems(items)
+	if !runtimePolicySourceReady(a, o) { ret 1 }
+	assembly, aerr = collectAssembly(items, file, selectedTarget(o), stdlib)
+	if len(aerr) > 0 { diagnosticMessage("error: " + aerr); ret 1 }
+	assembly = runtimePolicyAssembly(assembly, o, a.runtimeSourcePath)
+	nativeBridge = buildNeedsNativeBridge(file, assembly)
+	nativeRoots = runtimeAssemblyRoots(assembly)
+	if o.freestanding { libraryMode = false }
+	ir, _, _, _, ierr = emitIr(items, items, file, o, a.functions, a.dynlibAbiSymbols, a.dynlibTypeIds, a.intrinsicModules, new([]DynLib), a.runtimeSourcePath, new(map[string]string), libraryMode, "", a.moduleName, nativeBridge, nativeRoots, nil)
+	if len(ierr) > 0
+	{
+		diagnosticMessage("error: " + ierr)
+		ret 1
+	}
+	outPath = o.output
+	if len(outPath) == 0
+	{
+		if isDir
+		{
+			pj, perr = sourceProject(file)
+			if len(perr) > 0
+			{
+				diagnosticMessage("error: " + perr)
+				ret 1
+			}
+			dir = trimTrailingSlash(pj.directory)
+			bin = pj.binaryName
+			if len(bin) == 0
+			{
+				bin = dirName(dir)
+			}
+			outPath = dir + "/" + bin + ".ll"
+		}
+		else
+		{
+			outPath = stemName(file) + ".ll"
+		}
+	}
+	if Exists(outPath) and !o.force
+	{
+		eprintln("'" + outPath + "' already exists (use --force to overwrite)")
+		ret 0
+	}
+	werr = Writefile(outPath, ir)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + werr.str())
+		ret 1
+	}
+	eprintln("wrote " + outPath)
+	ret 0
+}

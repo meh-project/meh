@@ -1,0 +1,187 @@
+@inc macho
+@inc macholink
+@inc object
+@inc os
+
+fn requireImage(ok:bool, message:string)
+{
+	if !ok { eprintln("Mach-O image: " + message); exit(1) }
+}
+
+fn buildImage(dir:string, name:string, executable:bool)
+{
+	inputBytes, e = os.ReadfileBytes(dir + "/" + name + ".o")
+	requireImage(e == nil, "read input")
+	unit, e = macholink.DecodeUnit(name + ".o", inputBytes)
+	if e != nil { eprintln(e.str()); exit(1) }
+	helperBytes, e = os.ReadfileBytes(dir + "/" + name + ".helper.o")
+	requireImage(e == nil, "read helper input")
+	helper, e = macholink.DecodeUnit(name + ".helper.o", helperBytes)
+	if e != nil { eprintln(e.str()); exit(1) }
+	units = [unit, helper]
+	resolution, e = macholink.ResolveSymbols(units, new([]string))
+	if e != nil { eprintln(e.str()); exit(1) }
+	for name = resolution.unresolved { requireImage(!executable and name == "_getpid", "unexpected undefined symbol " + name) }
+	plan, e = macholink.PlanSections(units)
+	if e != nil { eprintln(e.str()); exit(1) }
+	options = new macholink.ImageOptions
+	for i = 0; i < 16; i += 1 { append(options.uuid, byte(i + 1)) }
+	if executable { options.uuid[0] = byte(42) }
+	system = new macholink.ImageDependency; system.name = "/usr/lib/libSystem.B.dylib"
+	append(options.dependencies, system)
+	base = uint64(0)
+	symbolName = "_answer"
+	if executable { base = uint64(0x100000000); symbolName = "_start" }
+	else { options.kind = macholink.ImageDylib; options.installName = "@rpath/libanswer.dylib" }
+	segments = ["__TEXT"]
+	for section = plan.sections { if section.segment == "__DATA" { segments = ["__TEXT", "__DATA"]; break } }
+	header, e = macholink.ImageHeaderSize(plan, segments, options)
+	if e != nil { eprintln(e.str()); exit(1) }
+	order = new([]int64)
+	for index, _ = plan.sections { append(order, index) }
+	layout, e = macholink.PlaceSegments(plan, segments, order, base, 16384, uint64(header + 512))
+	if e != nil { eprintln(e.str()); exit(1) }
+	inputs, e = macholink.AddressInputs(units, plan, layout)
+	if e != nil { eprintln(e.str()); exit(1) }
+	commons = new(map[string]uint64)
+	address = uint64(0); pointerAddress = uint64(0); importAddress = uint64(0); found = false
+	exportEntries = new([]object.MachOExport)
+	for unitIndex, input = units
+	{
+		for index, symbol = input.object.symbols
+		{
+			if !symbol.external or symbol.kind != macho.SymbolSection { continue }
+			value, ok, ae = macholink.ObjectSymbolAddress(inputs, resolution, unitIndex, index, commons)
+			if ae != nil { eprintln(ae.str()); exit(1) }
+			if !ok { continue }
+			if symbol.name == symbolName { address = value; found = true }
+			if symbol.name == "_pointer" { pointerAddress = value }
+			if symbol.name == "_imported" { importAddress = value }
+			export = new object.MachOExport; export.name = symbol.name; export.value = value - base
+			append(exportEntries, export)
+		}
+	}
+	requireImage(found, "missing entry or exported symbol")
+	if executable { options.entryAddress = address }
+	exports, e = macholink.EncodeExportTrie(exportEntries, len(options.dependencies))
+	if e != nil { eprintln(e.str()); exit(1) }
+	sectionBytes = new([][]byte)
+	allocations = new macholink.RelocationAllocations
+	for unitIndex, input = units
+	{
+		for index, symbol = input.object.symbols
+		{
+			if symbol.name == "_getpid" and symbol.kind == macho.SymbolUndefined { allocations.externals[macholink.RelocationSymbolKey(unitIndex, index)] = uint64(0) }
+		}
+	}
+	for merged = plan.sections
+	{
+		content = bytes(merged.size)
+		for contribution = merged.contributions
+		{
+			section = units[contribution.unit].object.sections[contribution.section]
+			targets, te = macholink.ResolveSectionTargets(inputs, resolution, contribution.unit, contribution.section, commons, allocations)
+			if te != nil { eprintln(te.str()); exit(1) }
+			patched, pe = macholink.ApplySectionRelocations(section, inputs.sections[contribution.unit].output[contribution.section], targets)
+			if pe != nil { eprintln(pe.str()); exit(1) }
+			for i = 0; i < len(patched); i += 1 { content[contribution.offset + i] = patched[i] }
+		}
+		append(sectionBytes, content)
+	}
+	sizes = new([]uint64)
+	if executable { append(sizes, base) }
+	rebases = new([]macholink.DyldRebase)
+	binds = new([]macholink.DyldBind)
+	for index, segment = layout.segments
+	{
+		append(sizes, segment.virtualSize)
+		if pointerAddress >= segment.address and pointerAddress - segment.address < segment.virtualSize and pointerAddress != 0
+		{
+			rebase = new macholink.DyldRebase; rebase.segment = index; if executable { rebase.segment += 1 }
+			rebase.offset = pointerAddress - segment.address; append(rebases, rebase)
+		}
+		if importAddress >= segment.address and importAddress - segment.address < segment.virtualSize and importAddress != 0
+		{
+			bind = new macholink.DyldBind; bind.segment = index; if executable { bind.segment += 1 }
+			bind.offset = importAddress - segment.address; bind.ordinal = 1; bind.symbol = "_getpid"; append(binds, bind)
+		}
+	}
+	dyld, e = macholink.EncodeDyldInfo(sizes, len(options.dependencies), rebases, binds)
+	if e != nil { eprintln(e.str()); exit(1) }
+	if !executable
+	{
+		weak, e = macholink.EncodeWeakBindings(sizes, new([]macholink.DyldWeakBind), ["_helper"])
+		if e != nil { eprintln(e.str()); exit(1) }
+		dyld.weak = weak
+	}
+	output, e = macholink.EncodeImage(plan, layout, sectionBytes, options, 16384, dyld, exports)
+	if e != nil { eprintln(e.str()); exit(1) }
+	if !executable
+	{
+		flags = uint64(output[24]) | (uint64(output[25]) << 8) | (uint64(output[26]) << 16) | (uint64(output[27]) << 24)
+		requireImage((flags & uint64(0x18000)) == uint64(0x8000), "strong markers must set WEAK_DEFINES without BINDS_TO_WEAK")
+	}
+	if executable
+	{
+		savedUUID = options.uuid; options.uuid = bytes(16)
+		_, invalid = macholink.ImageHeaderSize(plan, segments, options)
+		requireImage(invalid != nil, "zero UUID accepted")
+		options.uuid = savedUUID
+		_, invalid = macholink.ImageHeaderSize(plan, ["__TEXT", "__TEXT"], options)
+		requireImage(invalid != nil, "duplicate segment accepted")
+		savedEntry = options.entryAddress; options.entryAddress = base
+		_, invalid = macholink.EncodeImage(plan, layout, sectionBytes, options, 16384, dyld, exports)
+		requireImage(invalid != nil, "entry outside section accepted")
+		options.entryAddress = savedEntry
+		savedAddress = layout.segments[0].sections[0].address; layout.segments[0].sections[0].address = base
+		_, invalid = macholink.EncodeImage(plan, layout, sectionBytes, options, 16384, dyld, exports)
+		requireImage(invalid != nil, "invalid section placement accepted")
+		layout.segments[0].sections[0].address = savedAddress
+		savedFlags = plan.sections[0].flags; plan.sections[0].flags = 8
+		_, invalid = macholink.ImageHeaderSize(plan, segments, options)
+		requireImage(invalid != nil, "unsupported indirect section accepted")
+		plan.sections[0].flags = savedFlags
+		options.rpaths = ["@loader_path", "@loader_path"]
+		_, invalid = macholink.ImageHeaderSize(plan, segments, options)
+		requireImage(invalid != nil, "duplicate runtime search path accepted")
+		options.rpaths = new([]string)
+		append(options.rpaths, "")
+		_, invalid = macholink.ImageHeaderSize(plan, segments, options)
+		requireImage(invalid != nil, "empty runtime search path accepted")
+	}
+	e = os.Writefile(dir + "/" + name + ".image", str(output, 0, len(output)))
+	if e != nil { eprintln(e.str()); exit(1) }
+	if !executable
+	{
+		weakSites = new([]macholink.DyldWeakBind)
+		for index, segment = layout.segments
+		{
+			if pointerAddress >= segment.address and pointerAddress - segment.address < segment.virtualSize
+			{
+				binding = new macholink.DyldWeakBind; binding.segment = index; binding.offset = pointerAddress - segment.address; binding.symbol = "_helper"
+				append(weakSites, binding)
+			}
+		}
+		requireImage(len(weakSites) == 1, "weak image pointer site")
+		weak, we = macholink.EncodeWeakBindings(sizes, weakSites, new([]string))
+		if we != nil { eprintln(we.str()); exit(1) }; dyld.weak = weak
+		for export = exportEntries { if export.name == "_helper" { export.flags = 4 } }
+		weakExports, we = macholink.EncodeExportTrie(exportEntries, len(options.dependencies))
+		if we != nil { eprintln(we.str()); exit(1) }
+		options.weakDefines = true
+		weakOutput, we = macholink.EncodeImage(plan, layout, sectionBytes, options, 16384, dyld, weakExports)
+		if we != nil { eprintln(we.str()); exit(1) }
+		requireImage((uint64(weakOutput[26]) & uint64(1)) != 0, "weak sites must set BINDS_TO_WEAK")
+		e = os.Writefile(dir + "/" + name + ".weak.image", str(weakOutput, 0, len(weakOutput)))
+		if e != nil { eprintln(e.str()); exit(1) }
+	}
+}
+
+fn main()
+{
+	dir = os.Envstr("MEH_MACHO_IMAGE_DIR", "")
+	requireImage(len(dir) > 0, "missing fixture directory")
+	buildImage(dir, "executable", true)
+	buildImage(dir, "dylib", false)
+	println("Mach-O images emitted")
+}

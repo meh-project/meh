@@ -1,0 +1,250 @@
+@mod mehc
+@dot compiler
+
+// Expanded scalar helpers contain no calls, managed values, stores or loops.
+// Plan before frame allocation as well as emission: unlike the original leaf
+// subset, loads and nontrivial right operands can require scratch slots.
+fn arm64InlineScalarTreeDepth(n:Node) int64
+{
+	depth = int64(1)
+	for child = n.parts { d = 1 + arm64InlineScalarTreeDepth(child); if d > depth { depth = d } }
+	for child = n.extra { d = 1 + arm64InlineScalarTreeDepth(child); if d > depth { depth = d } }
+	for child = n.more { d = 1 + arm64InlineScalarTreeDepth(child); if d > depth { depth = d } }
+	ret depth
+}
+
+// Builtin calls retain the callee's meaning. A callable local in the caller
+// can shadow a cast or raw primitive, so leave such sites out of line.
+fn arm64InlineScalarShadowed(n:Node, s:Arm64State) bool
+{
+	if n.kind == N.Call and arm64LocalNodeType(n, s) != nil { ret true }
+	for child = n.parts { if arm64InlineScalarShadowed(child, s) { ret true } }
+	ret false
+}
+
+fn arm64InlineScalarValue(n:Node, parameters:map[string]bool) bool
+{
+	if n == nil or len(n.extra) != 0 or len(n.more) != 0 or len(n.tail) != 0 { ret false }
+	if arm64InlineScalarAtom(n, parameters) { ret true }
+	if n.kind == N.BoolLit { ret len(n.parts) == 0 }
+	if (n.kind == N.Name or n.kind == N.Member) and (n.boundGlobal != "" or len(n.boundConstant) > 0) { ret true }
+	if n.kind == N.Group { ret len(n.parts) == 1 and arm64InlineScalarValue(n.parts[0], parameters) }
+	if n.kind == N.Unary
+	{
+		ret len(n.parts) == 1 and (n.text == "-" or n.text == "~" or n.text == "!") and arm64InlineScalarValue(n.parts[0], parameters)
+	}
+	if n.kind == N.Binary
+	{
+		ret len(n.parts) == 2 and (arm64SupportedOperator(n.text, true) or n.text == "and" or n.text == "or") and
+			arm64InlineScalarValue(n.parts[0], parameters) and arm64InlineScalarValue(n.parts[1], parameters)
+	}
+	if n.kind != N.Call { ret false }
+	if n.text == "int" or n.text == "int64" or n.text == "uint" or n.text == "uint64" or
+		n.text == "rawClz8" or n.text == "rawClz16" or n.text == "rawClz32" or n.text == "rawClz64"
+	{
+		ret len(n.parts) == 1 and arm64InlineScalarValue(n.parts[0], parameters)
+	}
+	if n.text == "rawLoad8" or n.text == "rawLoad16" or n.text == "rawLoad32" or n.text == "rawLoad64" or n.text == "rawLoadPtr" or n.text == "rawLoadU64"
+	{
+		ret len(n.parts) == 2 and arm64InlineScalarValue(n.parts[0], parameters) and arm64InlineScalarValue(n.parts[1], parameters)
+	}
+	ret false
+}
+
+// Binding identities survive substitution. Only full-word scalar globals and
+// literal constants enter this subset; no hidden initializer can add calls,
+// managed temporaries or unplanned scratch storage to an expanded expression.
+fn arm64InlineScalarBindings(n:Node, s:Arm64State) bool
+{
+	if n.boundGlobal != ""
+	{
+		t = s.globalTypes[n.boundGlobal]
+		if t == nil or (t.kind != TK.Bool and ((t.kind != TK.Int and t.kind != TK.UInt) or t.width != 64)) { ret false }
+	}
+	if len(n.boundConstant) > 0
+	{
+		declaration = s.constantNodes[n.boundConstant]
+		if declaration == nil or len(declaration.parts) != 1 { ret false }
+		value = declaration.parts[0]
+		t = arm64DeclaredType(declaration.text2, s)
+		if t.kind == TK.Bool { if value.kind != N.BoolLit { ret false } }
+		else if (t.kind != TK.Int and t.kind != TK.UInt) or t.width != 64 or value.kind != N.IntLit { ret false }
+	}
+	for child = n.parts { if !arm64InlineScalarBindings(child, s) { ret false } }
+	ret true
+}
+
+fn arm64InlineScalarUses(n:Node, name:string) int64
+{
+	count = int64(0)
+	if n.kind == N.Name and n.boundGlobal == "" and n.text == name { count = 1 }
+	for child = n.parts { count += arm64InlineScalarUses(child, name) }
+	ret count
+}
+
+// A single-use immutable binding can move into its first evaluated operand.
+// Requiring that position preserves eager loads and division traps; a binding
+// used only on a branch, twice, or after another operand stays out of line.
+fn arm64InlineScalarFirst(n:Node, name:string) bool
+{
+	if n.kind == N.Name { ret n.boundGlobal == "" and n.text == name }
+	if (n.kind == N.Group or n.kind == N.Unary or n.kind == N.Binary or n.kind == N.Call) and len(n.parts) > 0
+	{
+		ret arm64InlineScalarFirst(n.parts[0], name)
+	}
+	ret false
+}
+
+// Expressions often inherit their statement's location during ordinary
+// emission. Preserve that context before combining statements into one tree.
+fn arm64InlineScalarSetLocation(n:Node, location:Node)
+{
+	if n.line <= 0 { n.line = location.line }
+	if len(n.source) == 0 { n.source = location.source }
+	for child = n.parts { arm64InlineScalarSetLocation(child, location) }
+}
+
+fn arm64InlineScalarLocated(n:Node, location:Node) Node
+{
+	copy = arm64InlineScalarSubstitute(n, new(map[string]Node))
+	arm64InlineScalarSetLocation(copy, location)
+	ret copy
+}
+
+fn arm64InlineScalarReturn(n:Node, parameters:map[string]bool) Node
+{
+	if n.kind != N.Return or len(n.parts) != 1 or len(n.extra) != 0 or len(n.more) != 0 or len(n.tail) != 0 { ret nil }
+	if !arm64InlineScalarValue(n.parts[0], parameters) { ret nil }
+	ret arm64InlineScalarLocated(n.parts[0], n)
+}
+
+fn arm64InlineScalarBody(target:Node, parameters:map[string]bool) Node
+{
+	if len(target.tail) == 1 and target.tail[0].kind == N.Return
+	{
+		ret arm64InlineScalarReturn(target.tail[0], parameters)
+	}
+	if len(target.tail) == 2 and target.tail[0].kind == N.VarDecl
+	{
+		binding = target.tail[0]
+		if binding.value != 0 or binding.flag or len(binding.parts) != 1 or len(binding.extra) != 0 or
+			len(binding.more) != 0 or len(binding.tail) != 0 or parameters[binding.text] or
+			!arm64InlineScalarValue(binding.parts[0], parameters) { ret nil }
+		parameters[binding.text] = true
+		value = arm64InlineScalarReturn(target.tail[1], parameters)
+		delete(parameters, binding.text)
+		if value == nil or arm64InlineScalarUses(value, binding.text) != 1 or !arm64InlineScalarFirst(value, binding.text) { ret nil }
+		bindings = new(map[string]Node)
+		bindings[binding.text] = arm64InlineScalarLocated(binding.parts[0], binding)
+		ret arm64InlineScalarSubstitute(value, bindings)
+	}
+	if len(target.tail) < 1 or len(target.tail) > 2 or target.tail[0].kind != N.If { ret nil }
+	branch = target.tail[0]
+	if len(branch.parts) != 1 or len(branch.extra) != 1 or len(branch.tail) != 0 or !arm64InlineScalarValue(branch.parts[0], parameters) { ret nil }
+	left = arm64InlineScalarReturn(branch.extra[0], parameters)
+	right:Node = nil
+	if len(target.tail) == 1 and len(branch.more) == 1 { right = arm64InlineScalarReturn(branch.more[0], parameters) }
+	if len(target.tail) == 2 and len(branch.more) == 0 { right = arm64InlineScalarReturn(target.tail[1], parameters) }
+	if left == nil or right == nil { ret nil }
+	plan = new Node(N.If)
+	append(plan.parts, arm64InlineScalarLocated(branch.parts[0], branch)); append(plan.parts, left); append(plan.parts, right)
+	ret plan
+}
+
+// A scalar store wrapper has no local bindings, ownership or calls. Keep the
+// existing primitive's evaluation order. Atomic and volatile primitives and
+// arbitrary void bodies remain out of line.
+fn arm64InlineScalarStore(statement:Node, parameters:map[string]bool) Node
+{
+	if statement.kind != N.ExprStmt or len(statement.parts) != 1 or len(statement.extra) != 0 or len(statement.more) != 0 or len(statement.tail) != 0 { ret nil }
+	n = statement.parts[0]
+	if n.kind != N.Call or len(n.extra) != 0 or len(n.more) != 0 or len(n.tail) != 0 { ret nil }
+	if n.text != "rawStore8" and n.text != "rawStore16" and n.text != "rawStore32" and n.text != "rawStore64" and n.text != "rawStorePtr" { ret nil }
+	if len(n.parts) != 3 { ret nil }
+	for child = n.parts { if !arm64InlineScalarValue(child, parameters) { ret nil } }
+	ret arm64InlineScalarLocated(n, statement)
+}
+
+fn arm64InlineScalarStoreBody(target:Node, parameters:map[string]bool) Node
+{
+	if len(target.tail) == 1 { ret arm64InlineScalarStore(target.tail[0], parameters) }
+	if len(target.tail) != 2 { ret nil }
+	branch = target.tail[0]; last = target.tail[1]
+	if arm64InlineScalarVoidReturn(last) { ret arm64InlineScalarStore(branch, parameters) }
+	if branch.kind != N.If or len(branch.parts) != 1 or len(branch.extra) != 1 or len(branch.more) != 0 or len(branch.tail) != 0 or
+		!arm64InlineScalarVoidReturn(branch.extra[0]) or !arm64InlineScalarValue(branch.parts[0], parameters) { ret nil }
+	store = arm64InlineScalarStore(last, parameters); if store == nil { ret nil }
+	plan = new Node(N.If)
+	append(plan.parts, arm64InlineScalarLocated(branch.parts[0], branch))
+	append(plan.parts, new Node(N.IntLit))
+	append(plan.parts, store)
+	ret plan
+}
+
+fn arm64InlineScalarVoidReturn(n:Node) bool
+{
+	ret n.kind == N.Return and len(n.parts) == 0 and len(n.extra) == 0 and len(n.more) == 0 and len(n.tail) == 0
+}
+
+fn arm64InlineScalarPlan(n:Node, sig:FnSig, s:Arm64State, planning:bool) Node
+{
+	// Bound scratch growth and avoid expanding helpers in already large frames.
+	if s.scratchStride > 32 or s.localCount > 512 { ret nil }
+	if s.currentFunction == nil or s.debugInfo or s.profileSymbols or s.tsan or s.ubsan or sig == nil or
+		n.kind != N.Call or len(n.parts) > 8 or len(n.parts) != len(sig.params) or
+		len(n.extra) != 0 or len(n.more) != 0 or len(n.tail) != 0 or sig.isExtern or sig.naked or sig.noreturn or
+		arm64CExtern(sig) or arm64MehABIExtern(sig) or len(sig.typeParams) != 0 or len(sig.results) > 1 { ret nil }
+	storing = len(sig.results) == 0
+	if !storing and sig.results[0].kind != TK.Bool and ((sig.results[0].kind != TK.Int and sig.results[0].kind != TK.UInt) or sig.results[0].width != 64) { ret nil }
+	target = s.functions[n.text]
+	if target == nil or target.kind != N.Function or target == s.currentFunction or target.naked or len(target.extra) != len(sig.params) { ret nil }
+	count = int64(0)
+	bodyTarget = new Node(N.Function)
+	for statement = target.tail
+	{
+		if statement.kind == N.CommentLine { continue }
+		count += arm64InlineScalarNodeCount(statement, 32 - count)
+		if count > 32 { ret nil }
+		append(bodyTarget.tail, statement)
+	}
+	parameters = new(map[string]bool)
+	bindings = new(map[string]Node)
+	for i = 0; i < len(sig.params); i += 1
+	{
+		typ = sig.params[i]
+		if (typ.kind != TK.Int and typ.kind != TK.UInt) or typ.width != 64 { ret nil }
+		name = target.extra[i].text
+		if parameters[name] { ret nil }
+		argument = n.parts[i]
+		if argument.kind == N.Name
+		{
+			actual = arm64LocalNodeType(argument, s)
+			if !planning and (actual == nil or actual.kind != typ.kind or actual.width != 64) { ret nil }
+		}
+		else if argument.kind == N.IntLit
+		{
+			if !arm64CanPassArgument(typ, argument, s) { ret nil }
+			if typ.kind == TK.UInt
+			{
+				cast = new Node(N.Call); cast.text = "uint64"; append(cast.parts, argument); argument = cast
+			}
+		}
+		else { ret nil }
+		parameters[name] = true; bindings[name] = argument
+	}
+	body = arm64InlineScalarBody(bodyTarget, parameters)
+	if storing { body = arm64InlineScalarStoreBody(bodyTarget, parameters) }
+	if body == nil or !arm64InlineScalarBindings(body, s) { ret nil }
+	// Preserve the original scratch-free leaf path and its frame sizes.
+	if !storing and len(target.tail) == 1 and target.tail[0].kind == N.Return and sig.results[0].kind == TK.Int and
+		target.source == s.currentFunction.source and arm64InlineScalarExpression(body, parameters)
+	{
+		signed = true
+		for typ = sig.params { if typ.kind != TK.Int { signed = false } }
+		if signed and arm64InlineScalarNodeCount(target.tail[0], 16) <= 16 { ret nil }
+	}
+	body = arm64InlineScalarSubstitute(body, bindings)
+	if !planning and arm64InlineScalarShadowed(body, s) { ret nil }
+	if arm64InlineScalarNodeCount(body, 40) > 40 or arm64InlineScalarTreeDepth(body) > 12 { ret nil }
+	ret body
+}

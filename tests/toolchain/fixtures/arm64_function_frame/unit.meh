@@ -1,0 +1,103 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+@inc ./reloccheck
+
+fn requireFrame(ok:bool, message:string)
+{
+	if !ok { eprintln("ARM64 function frames: " + message); exit(1) }
+}
+fn invalidFrames()
+{
+	for size = [-9223372036854775807 - 1, -1, 0, 15, 17, 16777216, 9223372036854775807]
+	{
+		frame, err = arm64FunctionFrame(size, "start", "allocated", "framed", "end")
+		requireFrame(frame == nil and err != nil, "invalid frame size")
+	}
+	for invalid = ["", "bad\nname", "bad" + str(bytes(1)) + "name"]
+	{
+		for index = 0; index < 4; index += 1
+		{
+			names = ["start", "allocated", "framed", "end"]; names[index] = invalid
+			frame, err = arm64FunctionFrame(16, names[0], names[1], names[2], names[3])
+			requireFrame(frame == nil and err != nil, "invalid frame label")
+		}
+	}
+	for index = 1; index < 4; index += 1
+	{
+		names = ["start", "allocated", "framed", "end"]; names[index] = names[0]
+		frame, err = arm64FunctionFrame(16, names[0], names[1], names[2], names[3])
+		requireFrame(frame == nil and err != nil, "duplicate frame label")
+	}
+}
+fn referenceAdjust(size:int64, allocate:bool) string
+{
+	opcode = "add"; if allocate { opcode = "sub" }
+	text = ""
+	if size / 4096 > 0 { text += "  " + opcode + " sp, sp, #" + (size / 4096).str() + ", lsl #12\n" }
+	if size % 4096 > 0 { text += "  " + opcode + " sp, sp, #" + (size % 4096).str() + "\n" }
+	ret text
+}
+fn referenceAddress(register:int64, offset:int64) string
+{
+	name = "x" + register.str(); text = "  mov " + name + ", sp\n"
+	if offset / 4096 > 0 { text += "  add " + name + ", " + name + ", #" + (offset / 4096).str() + ", lsl #12\n" }
+	if offset % 4096 > 0 { text += "  add " + name + ", " + name + ", #" + (offset % 4096).str() + "\n" }
+	ret text
+}
+fn referenceFrame(size:int64, restore:bool) string
+{
+	offset = size - 16; base = "sp"; text = ""; opcode = "str"
+	if restore { opcode = "ldr" }
+	if size > 32768 { text += referenceAddress(9, offset); base = "x9"; offset = 0 }
+	text += "  " + opcode + " x29, [" + base + ", #" + offset.str() + "]\n"
+	text += "  " + opcode + " x30, [" + base + ", #" + (offset + 8).str() + "]\n"
+	if !restore { text += referenceAddress(29, size - 16) }
+	ret text
+}
+fn main()
+{
+	invalidFrames(); functionCode(); program = new arm64obj.Program
+	code = new arm64obj.OutputSection("__TEXT", "__text"); code.flags = 0x80000400; code.alignment = 2; append(program.sections, code)
+	points = new arm64obj.OutputSection("__DWARF", "__frame_points"); points.flags = 0x02000000; points.alignment = 3; append(program.sections, points)
+	header = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n.p2align 2,0\n"
+	generated = header; reference = header
+	for index, size = [int64(16),int64(4096),int64(4112),int64(32752),int64(32768),int64(32784),int64(65536),int64(16777200)]
+	{
+		name = "_frame_" + size.str(); prefix = "Lframe" + index.str()
+		frame, err = arm64FunctionFrame(size, prefix + ".start", prefix + ".allocated", prefix + ".framed", prefix + ".end")
+		requireFrame(err == nil and frame.size == size and frame.entry[0].kind == arm64obj.ItemLabel and frame.entry[0].name == frame.start, "frame entry")
+		requireFrame(frame.entry[len(frame.entry) - 1].kind == arm64obj.ItemLabel and frame.entry[len(frame.entry) - 1].name == frame.framed, "frame established label")
+		last = frame.exit[len(frame.exit) - 1]; requireFrame(last.kind == arm64obj.ItemInstruction and last.instruction.opcode == arm64.RET and last.instruction.rn.number == 30, "frame return")
+		for item = frame.exit { requireFrame(item.kind == arm64obj.ItemInstruction, "exit has no duplicate end label") }
+		symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true; append(program.symbols, symbol)
+		append(code.items, arm64obj.Label(name)); generated += ".globl " + name + "\n" + name + ":\n"
+		// The caller's guard stays outside the unwind start, even for a tiny frame.
+		guard = new arm64.Instruction; guard.opcode = arm64.B
+		guardItem = arm64obj.Instruction(guard, new arm64obj.Expression(frame.start, 0)); append(code.items, guardItem)
+		guardText, guardError = arm64obj.FormatInstruction(guardItem, 0); requireFrame(guardError == nil, "guard")
+		generated += "  " + guardText + "\n"
+		reference += ".globl " + name + "\n" + name + ":\n  b " + frame.start + "\n" + frame.start + ":\n" + referenceAdjust(size, true) + frame.allocated + ":\n" + referenceFrame(size, false) + frame.framed + ":\n"
+		for item = frame.entry { append(code.items, item) }
+		exitCode, codeError = arm64FunctionExitCode(frame, false)
+		exits, exitError = arm64CodeItemsResult(exitCode)
+		requireFrame(codeError == nil and exitError == nil and exitCode.complete and len(exits) == len(frame.exit), "structured frame exit")
+		for item = exits { append(code.items, item) }
+		generated += arm64CodeItemsAssembly(frame.entry) + arm64CodeText(exitCode) + frame.end + ":\n"
+		append(code.items, arm64obj.Label(frame.end)); reference += referenceFrame(size, true) + referenceAdjust(size, false) + "  ret\n" + frame.end + ":\n"
+		for label = [frame.start, frame.allocated, frame.framed, frame.end]
+		{
+			append(points.items, arm64obj.Address(8, new arm64obj.Expression(label, 0)))
+		}
+	}
+	transformed, transformedReference = transformedFrames(program, code)
+	generated += transformed; reference += transformedReference
+	pointText, pointError = arm64obj.FormatDataSection(points); requireFrame(pointError == nil, "frame location table")
+	generated += pointText; reference += pointText
+	data, err = arm64obj.Encode(program); requireFrame(err == nil, "native frame object")
+	output = Envstr("MEH_FRAME_OUTPUT", ""); requireFrame(len(output) > 0, "output path")
+	requireFrame(Writefile(output + ".s", generated) == nil and Writefile(output + ".reference.s", reference) == nil and Writefile(output + ".o", str(data)) == nil, "write controls")
+	control = Envstr("MEH_FRAME_CONTROL", ""); if len(control) > 0 { reloccheck.Verify(data, control) }
+}

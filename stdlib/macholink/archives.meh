@@ -1,0 +1,233 @@
+@mod macholink
+@inc ar
+@inc macho
+@inc object
+
+// ArchiveInput names a parsed archive. forceLoad selects every member before
+// normal symbol-driven extraction, matching Darwin's explicit force-load mode.
+class ArchiveInput
+{
+	name:string
+	archive:ar.Archive
+	forceLoad:bool
+	fn init(name:string, archive:ar.Archive) { self.name = name; self.archive = archive }
+}
+
+// Input preserves the ordering of explicit objects and archives. Exactly one
+// field must be set; force-loaded members enter at the archive's position.
+class Input
+{
+	unit:Unit
+	archive:ArchiveInput
+}
+
+fn ObjectInput(unit:Unit) Input { input = new Input; input.unit = unit; ret input }
+fn LibraryInput(archive:ArchiveInput) Input { input = new Input; input.archive = archive; ret input }
+
+// SelectedMember identifies a loaded member by archive encounter and member index.
+class SelectedMember
+{
+	archive:int64
+	member:int64
+	fn init(archive:int64, member:int64) { self.archive = archive; self.member = member }
+}
+
+// ArchiveSelection contains explicit and force-loaded units in input order,
+// then lazily extracted units, their extraction order and final resolution.
+class ArchiveSelection
+{
+	units:[]Unit
+	members:[]SelectedMember
+	resolution:Resolution
+	fn init() { self.units = new([]Unit); self.members = new([]SelectedMember) }
+}
+
+class archiveState
+{
+	input:ArchiveInput
+	selected:[]bool
+	decoded:[]macho.Object
+	addresses:[][]uint64
+	indexes:[]archiveMemberIndex
+	fn init(input:ArchiveInput)
+	{
+		self.input = input; self.selected = new([]bool); self.decoded = new([]macho.Object); self.addresses = new([][]uint64); self.indexes = new([]archiveMemberIndex)
+		for _ = input.archive.members { append(self.selected, false); object:macho.Object = nil; append(self.decoded, object); addresses:[]uint64 = nil; append(self.addresses, addresses); append(self.indexes, new archiveMemberIndex) }
+	}
+}
+
+class archiveMemberIndex
+{
+	symbols:[]string
+	commons:[]string
+	inspected:bool
+	fn init() { self.symbols = new([]string); self.commons = new([]string) }
+}
+
+fn archiveObject(state:archiveState, index:int64) macho.Object, error
+{
+	if index < 0 or index >= len(state.input.archive.members) { ret nil, linkError("archive symbol index is out of range in '" + state.input.name + "'") }
+	member = state.input.archive.members[index]
+	if member == nil or len(member.name) == 0 { ret nil, linkError("invalid member in '" + state.input.name + "'") }
+	object = state.decoded[index]
+	if object != nil { ret object, nil }
+	object, addresses, err = macho.DecodeARM64WithAddresses(member.data)
+	if err != nil { ret nil, linkError(state.input.name + "(" + member.name + "): " + err.str()) }
+	state.decoded[index] = object
+	state.addresses[index] = addresses
+	ret object, nil
+}
+
+fn extractArchiveMember(result:ArchiveSelection, state:archiveState, archiveIndex:int64, memberIndex:int64) error
+{
+	object, err = archiveObject(state, memberIndex)
+	if err != nil { ret err }
+	member = state.input.archive.members[memberIndex]
+	state.selected[memberIndex] = true
+	unit = new Unit(state.input.name + "(" + member.name + ")", object)
+	unit.inputAddresses = state.addresses[memberIndex]
+	if member.timestamp > 0 { unit.debugTimestamp = uint64(member.timestamp) }
+	append(result.units, unit)
+	append(result.members, new SelectedMember(archiveIndex, memberIndex))
+	ret nil
+}
+
+// An archive definition can satisfy an unresolved name, or replace a common
+// definition only when the member supplies a non-common definition.
+fn archiveProvides(object:macho.Object, name:string, commonOnly:bool) bool
+{
+	for symbol = object.symbols
+	{
+		if !symbol.external or symbol.name != name { continue }
+		if symbol.kind == macho.SymbolUndefined
+		{
+			if symbol.value != uint64(0) and !commonOnly { ret true }
+			continue
+		}
+		ret true
+	}
+	ret false
+}
+
+// Commons may be omitted from an otherwise valid index. Inspecting symbol
+// metadata avoids decoding unrelated members merely to discover those names.
+fn archiveCommonNames(data:[]byte) []string
+{
+	names = new([]string)
+	if len(data) < 16 or data[12] != 1 or data[13] != 0 or data[14] != 0 or data[15] != 0 { ret names }
+	parsed, err = object.Parse(data)
+	if err != nil or parsed.format != object.FormatMachO or parsed.bits != 64 or parsed.machine != 0x0100000c { ret names }
+	for symbol = parsed.symbols
+	{
+		if symbol.external and symbol.kind == object.KindCommon { append(names, symbol.name) }
+	}
+	ret names
+}
+
+// SelectArchives treats explicit units as preceding the archives. Use
+// SelectInputs when force-loaded archives are interleaved with explicit units.
+fn SelectArchives(units:[]Unit, archives:[]ArchiveInput, required:[]string) ArchiveSelection, error
+{
+	inputs = new([]Input)
+	for unit = units { append(inputs, ObjectInput(unit)) }
+	for archive = archives { append(inputs, LibraryInput(archive)) }
+	ret SelectInputs(inputs, required)
+}
+
+// SelectInputs retains explicit and force-loaded input order, then repeatedly
+// searches archives until no new members are needed. Undefined weak imports
+// participate; commons request non-common archive definitions. Unresolved
+// names remain for later dylib/SDK lookup or diagnostics.
+fn SelectInputs(inputs:[]Input, required:[]string) ArchiveSelection, error
+{
+	result = new ArchiveSelection
+	states = new([]archiveState)
+	for input = inputs
+	{
+		if input == nil or (input.unit == nil and input.archive == nil) or (input.unit != nil and input.archive != nil) { ret nil, linkError("invalid ordered input") }
+		if input.unit != nil { append(result.units, input.unit); continue }
+		archive = input.archive
+		if archive.archive == nil or len(archive.name) == 0 { ret nil, linkError("invalid archive input") }
+		archiveIndex = len(states); state = new archiveState(archive); append(states, state)
+		for entry = archive.archive.symbols
+		{
+			if entry == nil or !validSymbolName(entry.name) or entry.member < 0 or entry.member >= len(archive.archive.members) { ret nil, linkError("invalid archive symbol index in '" + archive.name + "'") }
+			append(state.indexes[entry.member].symbols, entry.name)
+		}
+		if archive.forceLoad
+		{
+			for memberIndex = 0; memberIndex < len(archive.archive.members); memberIndex += 1
+			{
+				err = extractArchiveMember(result, state, archiveIndex, memberIndex)
+				if err != nil { ret nil, err }
+			}
+		}
+	}
+	for
+	{
+		resolution, resolveError = ResolveSymbols(result.units, required)
+		if resolveError != nil { ret nil, resolveError }
+		result.resolution = resolution
+		needed = new(map[string]bool); commons = new(map[string]bool)
+		for name = resolution.unresolved { needed[name] = true }
+		for name, definition = resolution.definitions
+		{
+			if definition.kind == DefinitionCommon { needed[name] = true; commons[name] = true }
+		}
+		loaded = false
+		for archiveIndex, state = states
+		{
+			if loaded { break }
+			if len(state.input.archive.symbols) == 0
+			{
+				// Unindexed archives are scanned in member order only when a
+				// symbol is needed. This also handles an empty valid index.
+				if len(needed) == 0 { continue }
+				for memberIndex = 0; memberIndex < len(state.selected); memberIndex += 1
+				{
+					if state.selected[memberIndex] { continue }
+					object, err = archiveObject(state, memberIndex); if err != nil { ret nil, err }
+					for name, _ = needed
+					{
+						if !archiveProvides(object, name, commons[name]) { continue }
+						err = extractArchiveMember(result, state, archiveIndex, memberIndex); if err != nil { ret nil, err }
+						loaded = true; break
+					}
+					if loaded { break }
+				}
+				continue
+			}
+			// Darwin's ranlib index can omit common symbols even when it
+			// indexes other members. Apple ld still searches those commons
+			// in member order, but they do not replace existing commons.
+			for memberIndex = 0; memberIndex < len(state.selected); memberIndex += 1
+			{
+				if state.selected[memberIndex] { continue }
+				member = state.input.archive.members[memberIndex]
+				if member == nil { ret nil, linkError("invalid member in '" + state.input.name + "'") }
+				index = state.indexes[memberIndex]
+				for name = index.symbols
+				{
+					if !needed[name] { continue }
+					object, err = archiveObject(state, memberIndex); if err != nil { ret nil, err }
+					if !archiveProvides(object, name, false) { ret nil, linkError("archive index names a missing definition '" + name + "' in '" + state.input.name + "'") }
+					if !archiveProvides(object, name, commons[name]) { continue }
+					err = extractArchiveMember(result, state, archiveIndex, memberIndex); if err != nil { ret nil, err }
+					loaded = true; break
+				}
+				if loaded { break }
+				if len(resolution.unresolved) == 0 { continue }
+				if !index.inspected { index.commons = archiveCommonNames(member.data); index.inspected = true }
+				for name = index.commons
+				{
+					if !needed[name] or commons[name] { continue }
+					err = extractArchiveMember(result, state, archiveIndex, memberIndex); if err != nil { ret nil, err }
+					loaded = true; break
+				}
+				if loaded { break }
+			}
+		}
+		if !loaded { break }
+	}
+	ret result, nil
+}

@@ -1,0 +1,973 @@
+@mod compiler
+@dot strings
+
+// Coroutine frame roots.
+//
+// A migrating coroutine stack moves to a new mapping, so every live stack
+// address must move with it. The runtime cannot discover those addresses from
+// the raw bytes: an integer that happens to equal a stack address must not be
+// rewritten. This pass therefore records, per frame, the exact slots that can
+// hold a stack address and keeps address-bearing values out of registers and
+// allocator spill slots across calls:
+//
+//   * every local whose type can contain a pointer is recorded as a root slot,
+//   * parameter copies are recorded as root slots and are stored before the
+//     stack check, so the check's migration sees them,
+//   * a value that can hold a stack address and stays live across a call is
+//     stored in a compiler-owned home slot; every access resolves that slot
+//     through the current record, so it follows a migrated frame.
+//
+// The runtime relocates exactly the recorded slots. See coroRootsRelocate in
+// stdlib/runtime/coro_exec.meh.
+//
+extend class IrGen
+{
+	fn patchCoroutineRoots()
+	{
+		text = ""
+		if !self.usesCoro or self.freestanding or HasPrefix(self.targetTriple, "wasm") { ret }
+		// The runtime owns the migration machinery and its frames. Recording
+		// those frames or adding a stack check to them re-enters meh_morestack
+		// while the coroutine is being migrated.
+		if self.current != nil and self.current.module == "runtime" { ret }
+		lines = self.fnOut
+		n = len(lines)
+		if n < 3 or !HasPrefix(lines[0], "define ") { ret }
+		// The record helpers must never be recorded themselves: pushing a record
+		// from coroRootsPush would recurse for ever.
+		if self.irIsRootHelper(lines[0]) { ret }
+		firstCall = -1
+		calls = new([]int64)
+		params = new(map[string]bool)
+		paramOrder = new([]string)
+		self.irCollectParams(lines[0], params, paramOrder)
+		tainted = new(map[string]bool)
+		order = new([]string)
+		defIdx = new(map[string]int64)
+		defType = new(map[string]string)
+		slotType = new(map[string]string)
+		lastUse = new(map[string]int64)
+		paramType = new(map[string]string)
+		self.irParamTypes(lines[0], paramType)
+		phiUsed = new(map[string]bool)
+		for i = 0; i < n; i += 1
+		{
+			text = lines[i]
+			if self.irIsCallLine(text)
+			{
+				// The prologue check is not a migration point for this frame:
+				// the runtime relocates the frame before any of the frame's own
+				// stores can run, so values used only by the check need no home
+				// and no compiler store may precede the check.
+				if !self.irIsPrologueCall(text)
+				{
+					append(calls, i)
+					if firstCall < 0 { firstCall = i }
+				}
+			}
+			name, rhs = self.irDefParts(text)
+			if name != "" and StrHasPrefix(rhs, "phi ")
+			{
+				// A phi operand must be defined on the incoming edge, so a value
+				// read by a phi is never homed and phi lines are never rewritten.
+				phiOps = self.irValueNames(rhs)
+				for k = 0; k < len(phiOps); k += 1
+				{
+					phiUsed[phiOps[k]] = true
+				}
+			}
+			ops = new([]string)
+			if len(name) > 0
+			{
+				ty = self.irResultType(rhs)
+				defIdx[name] = i
+				defType[name] = ty
+				if self.irIsAllocaLine(text) { slotType[name] = self.irAllocaType(rhs) }
+				if !tainted[name] and self.irValueTainted(rhs, ty, tainted)
+				{
+					tainted[name] = true
+					append(order, name)
+				}
+				ops = self.irValueNames(rhs)
+			}
+			else
+			{
+				ops = self.irValueNames(text)
+			}
+			for k = 0; k < len(ops); k += 1
+			{
+				lastUse[ops[k]] = i
+			}
+		}
+		if firstCall < 0 { ret }
+		slotRoots = new([]string)
+		for i = 0; i < n; i += 1
+		{
+			text = lines[i]
+			if self.irIsStoreLine(text)
+			{
+				dst = self.irStoreDestination(text)
+				value = self.irStoreValue(text)
+				if len(dst) > 0 and len(value) > 0 and value[0] == 37
+				{
+					// Only frame slots recorded by the compiler are relocated;
+					// heap destinations that happen to receive an address are
+					// not part of the migrated stack image.
+					if len(slotType[dst]) > 0 and (params[value] or tainted[value])
+					{
+						slotRoots = self.irAddUnique(slotRoots, dst)
+					}
+				}
+			}
+		}
+		for i = 0; i < len(order); i += 1
+		{
+			slot = order[i]
+			if slotType[slot] != "" and self.irAllocaNeedsRoot(slotType[slot])
+			{
+				slotRoots = self.irAddUnique(slotRoots, slot)
+			}
+		}
+		// Address-bearing values that stay live across a call need a home slot.
+		homeValue = new([]string)
+		homeSlot = new([]string)
+		homeType = new([]string)
+		homeBeforeCheck = new([]bool)
+		for o = 0; o < len(order); o += 1
+		{
+			name = order[o]
+			ty = defType[name]
+			if len(ty) == 0 or ty == "void" { continue }
+			if phiUsed[name] { continue }
+			if !self.irCrossesCall(calls, defIdx[name], lastUse[name]) { continue }
+			append(homeValue, name)
+			slot = self.irNewRootSlot()
+			append(homeSlot, slot)
+			append(homeType, ty)
+			append(homeBeforeCheck, false)
+			slotRoots = self.irAddUnique(slotRoots, slot)
+		}
+		// Parameters that have no source slot need a synthetic home when they
+		// can carry a frame address across a migration-capable call. Ordinary
+		// source parameters already have a canonical alloca, whose address is
+		// handled by the normal frame-address path above.
+		paramSource = new(map[string]bool)
+		for i = 0; i < n; i += 1
+		{
+			if !self.irIsStoreLine(lines[i]) { continue }
+			value = self.irStoreValue(lines[i])
+			if params[value] and self.irStoreDestination(lines[i]) != ""
+			{
+				paramSource[value] = true
+			}
+		}
+		for pi = 0; pi < len(paramOrder); pi += 1
+		{
+			pname = paramOrder[pi]
+			if paramSource[pname] { continue }
+			if lastUse[pname] <= firstCall { continue }
+			ty = paramType[pname]
+			if len(ty) == 0 or ty == "void" or !self.irTypeHoldsPointer(ty, 0) { continue }
+			append(homeValue, pname)
+			slot = self.irNewRootSlot()
+			append(homeSlot, slot)
+			append(homeType, ty)
+			append(homeBeforeCheck, true)
+			slotRoots = self.irAddUnique(slotRoots, slot)
+		}
+		if len(slotRoots) == 0 { ret }
+		// Each record entry carries the slot's byte size so the runtime can scan
+		// the whole slot, not just its first word: an aggregate local (the select
+		// descriptor array, for example) can hold several stack pointers that all
+		// have to move with it.
+		slotSizes = new([]int64)
+		homeSlotSize = new(map[string]int64)
+		for h = 0; h < len(homeSlot); h += 1
+		{
+			homeSlotSize[homeSlot[h]] = self.irTypeSize(homeType[h])
+		}
+		for i = 0; i < len(slotRoots); i += 1
+		{
+			sz = homeSlotSize[slotRoots[i]]
+			if sz <= 0 { sz = self.irTypeSize(slotType[slotRoots[i]]) }
+			if sz <= 0 { sz = 8 }
+			append(slotSizes, sz)
+		}
+		out = new([]string)
+		anchor = self.irRootAnchor(lines, firstCall)
+		// Stores and the record link run after the stack check: a frame that
+		// does not fit its arena slot is migrated by the check before anything
+		// writes to it. Only the allocas themselves precede the check, and an
+		// alloca only extends the frame that the check already reserves.
+		storeAnchor = self.irRootStoreAnchor(lines, anchor)
+		pushed = false
+		// Lookup tables keep the rewrite pass linear in the number of operands.
+		homeOf = new(map[string]int64)
+		homeRecordOffset = new([]int64)
+		for h = 0; h < len(homeValue); h += 1
+		{
+			homeOf[homeValue[h]] = h + 1
+			offset = 0
+			for s = 0; s < len(slotRoots); s += 1
+			{
+				if slotRoots[s] == homeSlot[h] { offset = s * 2 + 2 }
+			}
+			append(homeRecordOffset, offset)
+		}
+		slotsEmitted = false
+		pendingStores = new([]int64)
+		recordSlot = ""
+		homeLoaded = new(map[string]string)
+		homeRecord = ""
+		recordFrameOffset = ""
+		for i = 0; i < len(lines); i += 1
+		{
+			if i == anchor
+			{
+				for h = 0; h < len(homeValue); h += 1
+				{
+					append(out, "  " + homeSlot[h] + " = alloca " + homeType[h] + ", align 8")
+				}
+				recordSlot = self.irNewRootSlot()
+				append(out, "  " + recordSlot + " = alloca [" + (len(slotRoots) * 2 + 2).str() + " x i64], align 8")
+				slotsEmitted = true
+			}
+			if i == storeAnchor
+			{
+				// The label opening the post-check block is emitted first.
+				append(out, lines[i])
+				for h = 0; h < len(homeValue); h += 1
+				{
+					if homeBeforeCheck[h]
+					{
+						append(out, "  store " + homeType[h] + " " + homeValue[h] +
+							", ptr " + homeSlot[h] + ", align 8")
+					}
+				}
+				out, recordFrameOffset = self.irEmitRootRecord(out, slotRoots, slotSizes, recordSlot)
+				for ps = 0; ps < len(pendingStores); ps += 1
+				{
+					h = pendingStores[ps]
+					address = ""
+					out, address, homeRecord = self.irEmitHomeAddress(out, recordFrameOffset, homeRecordOffset[h], homeRecord)
+					append(out, "  store " + homeType[h] + " " + homeValue[h] +
+						", ptr " + address + ", align 8")
+					homeLoaded[homeValue[h]] = homeValue[h]
+				}
+				pendingStores = new([]int64)
+				pushed = true
+				continue
+			}
+			text = lines[i]
+			if HasSuffix(text, ":")
+			{
+				homeLoaded = new(map[string]string)
+				homeRecord = ""
+			}
+			// Address values that cross this text read their home slot.
+			rewritten = text
+			defName, defRhs = self.irDefParts(text)
+			ops = new([]string)
+			isPhi = len(defName) > 0 and StrHasPrefix(defRhs, "phi ")
+			if len(defName) > 0 { ops = self.irValueNames(defRhs) } else { ops = self.irValueNames(text) }
+			if isPhi { ops = new([]string) }
+			for o = 0; o < len(ops); o += 1
+			{
+				h = homeOf[ops[o]] - 1
+				if h < 0 { continue }
+				name = homeValue[h]
+				if i <= storeAnchor { continue }
+				if !homeBeforeCheck[h] and defIdx[name] >= i { continue }
+				if !self.irLineUsesName(rewritten, name) { continue }
+				load = homeLoaded[name]
+				if load == ""
+				{
+					address = ""
+					out, address, homeRecord = self.irEmitHomeAddress(out, recordFrameOffset, homeRecordOffset[h], homeRecord)
+					load = self.temp()
+					append(out, "  " + load + " = load " + homeType[h] + ", ptr " + address + ", align 8")
+					homeLoaded[name] = load
+				}
+				rewritten = self.irReplaceName(rewritten, name, load)
+			}
+			append(out, rewritten)
+			// A resolved frame address is valid only until the next call. Labels
+			// also clear the cache above so values never cross control-flow joins.
+			if self.irIsCallLine(text)
+			{
+				homeLoaded = new(map[string]string)
+				homeRecord = ""
+			}
+			for h = 0; h < len(homeValue); h += 1
+			{
+				if !homeBeforeCheck[h] and i == defIdx[homeValue[h]]
+				{
+					if i < storeAnchor { append(pendingStores, h) }
+					else
+					{
+						address = ""
+						out, address, homeRecord = self.irEmitHomeAddress(out, recordFrameOffset, homeRecordOffset[h], homeRecord)
+						append(out, "  store " + homeType[h] + " " + homeValue[h] +
+							", ptr " + address + ", align 8")
+						homeLoaded[homeValue[h]] = homeValue[h]
+					}
+				}
+			}
+		}
+		if !pushed or !slotsEmitted
+		{
+			// No anchor was reached (an emission without a body): keep the
+			// function unchanged rather than emitting a partial record.
+			ret
+		}
+		// Unlink the record on every return path.
+		final = new([]string)
+		for i = 0; i < len(out); i += 1
+		{
+			if self.irIsReturnLine(out[i])
+			{
+				append(final, "  call void @mehfn.coroRootsPop()")
+			}
+			append(final, out[i])
+		}
+		self.fnOut = final
+	}
+
+	// irEmitHomeAddress rebuilds a migrated record from the current frame.
+	fn irEmitHomeAddress(out:[]string, frameOffset:string, offset:int64, record:string) []string, string, string
+	{
+		if record == ""
+		{
+			frame = self.temp()
+			append(out, "  " + frame + " = call i64 @meh_current_fp()")
+			address = self.temp()
+			append(out, "  " + address + " = add i64 " + frame + ", " + frameOffset)
+			record = self.temp()
+			append(out, "  " + record + " = inttoptr i64 " + address + " to ptr")
+		}
+		entry = self.temp()
+		append(out, "  " + entry + " = getelementptr i64, ptr " + record + ", i64 " + offset.str())
+		displacement = self.temp()
+		append(out, "  " + displacement + " = load i64, ptr " + entry + ", align 8")
+		slot = self.temp()
+		append(out, "  " + slot + " = getelementptr i8, ptr " + record + ", i64 " + displacement)
+		ret out, slot, record
+	}
+
+	// irEmitRootRecord writes the per-frame record and links it. Each slot is
+	// stored as an address/size pair so the runtime can walk the whole slot.
+	fn irEmitRootRecord(out:[]string, slots:[]string, sizes:[]int64, slot:string) []string, string
+	{
+		count = self.temp()
+		append(out, "  " + count + " = getelementptr i64, ptr " + slot + ", i64 1")
+		append(out, "  store i64 " + len(slots).str() + ", ptr " + count + ", align 8")
+		for i = 0; i < len(slots); i += 1
+		{
+			entry = self.temp()
+			append(out, "  " + entry + " = getelementptr i64, ptr " + slot + ", i64 " + (i * 2 + 2).str())
+			slotAddress = self.temp()
+			append(out, "  " + slotAddress + " = ptrtoint ptr " + slots[i] + " to i64")
+			recordAddress = self.temp()
+			append(out, "  " + recordAddress + " = ptrtoint ptr " + slot + " to i64")
+			displacement = self.temp()
+			append(out, "  " + displacement + " = sub i64 " + slotAddress + ", " + recordAddress)
+			append(out, "  store i64 " + displacement + ", ptr " + entry + ", align 8")
+			sizeEntry = self.temp()
+			append(out, "  " + sizeEntry + " = getelementptr i64, ptr " + slot + ", i64 " + (i * 2 + 3).str())
+			append(out, "  store i64 " + sizes[i].str() + ", ptr " + sizeEntry + ", align 8")
+		}
+		address = self.temp()
+		frame = self.temp()
+		append(out, "  " + frame + " = call i64 @meh_current_fp()")
+		append(out, "  " + address + " = ptrtoint ptr " + slot + " to i64")
+		frameOffset = self.temp()
+		append(out, "  " + frameOffset + " = sub i64 " + address + ", " + frame)
+		append(out, "  call void @mehfn.coroRootsPush(i64 " + address + ")")
+		ret out, frameOffset
+	}
+
+	// irRootAnchor returns the index where frame setup must be inserted: after
+	// the hoisted entry-block allocas and before the stack check.
+	fn irRootAnchor(lines:[]string, firstCall:int64) int64
+	{
+		entry = -1
+		lastAlloca = -1
+		for i = 0; i < len(lines); i += 1
+		{
+			line = lines[i]
+			if line == "entry:" { entry = i }
+			if self.irIsAllocaLine(line) { lastAlloca = i }
+		}
+		anchor = entry + 1
+		if lastAlloca >= 0 and lastAlloca + 1 > anchor { anchor = lastAlloca + 1 }
+		if anchor > firstCall { ret firstCall }
+		if anchor < 1 { anchor = 1 }
+		ret anchor
+	}
+
+	// irRootStoreAnchor returns the index of the line that opens the block after
+	// the stack check, where the record's stores and link belong.
+	fn irRootStoreAnchor(lines:[]string, fallback:int64) int64
+	{
+		for i = 0; i < len(lines); i += 1
+		{
+			if !Contains(lines[i], "@meh_morestack(") { continue }
+			for j = i + 1; j < len(lines); j += 1
+			{
+				text = lines[j]
+				if StrHasPrefix(text, "stack.body.") and HasSuffix(text, ":") { ret j }
+			}
+			ret fallback
+		}
+		ret fallback
+	}
+
+	fn irNewRootSlot() string
+	{
+		self.counter = self.counter + 1
+		ret "%vroots_" + self.counter.str()
+	}
+
+	fn irAddUnique(list:[]string, name:string) []string
+	{
+		for i = 0; i < len(list); i += 1
+		{
+			if list[i] == name { ret list }
+		}
+		append(list, name)
+		ret list
+	}
+
+	// ---- IR text helpers ----------------------------------------------------
+
+	// irIsAllocaLine reports whether a line allocates a frame slot.
+	fn irIsAllocaLine(line:string) bool
+	{
+		ret self.isAllocaLine(line)
+	}
+
+	fn irIsCallLine(line:string) bool
+	{
+		bs = strbytes(line)
+		if len(bs) < 3 or bs[0] != 32 or bs[1] != 32 { ret false }
+		for i = 2; i + 5 <= len(bs); i += 1
+		{
+			if bs[i] == 99 and bs[i + 1] == 97 and bs[i + 2] == 108 and bs[i + 3] == 108 and bs[i + 4] == 32
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// irIsPrologueCall reports whether a call belongs to the emitted stack
+	// check rather than to the function body.
+	// irIsRootHelper reports whether a define line declares one of the runtime
+	// frame-root helpers.
+	fn irIsRootChainHelperName(name:string) bool
+	{
+		ret name == "coroRootsPush" or name == "coroRootsPop"
+			or name == "coroRootsRelocate"
+	}
+
+	fn irIsRootHelperName(name:string) bool
+	{
+		if name == "coroRootsPush" { ret true }
+		if name == "coroRootsPop" { ret true }
+		if name == "coroRootsRelocate" { ret true }
+		if name == "coroRootsTrace" { ret true }
+		if name == "meh_trap_write" { ret true }
+		if name == "syscall" { ret true }
+		if name == "coroMorestack" { ret true }
+		if name == "coroStackMigrate" { ret true }
+		if name == "coroStackCopyArena" { ret true }
+		if name == "coroStackCopyArenaNative" { ret true }
+		if name == "coroStackReservePrivate" { ret true }
+		if name == "coroStackReleasePrivate" { ret true }
+		ret false
+	}
+
+	fn irIsRootHelper(defineLine:string) bool
+	{
+		// The record helpers must not be recorded themselves.
+		if Contains(defineLine, "@mehfn.coroRootsPush(") { ret true }
+		if Contains(defineLine, "@mehfn.coroRootsPop(") { ret true }
+		if Contains(defineLine, "@mehfn.coroRootsRelocate(") { ret true }
+		if Contains(defineLine, "@mehfn.coroRootsTrace(") { ret true }
+		if Contains(defineLine, "@mehfn.meh_trap_write(") { ret true }
+		if Contains(defineLine, "@mehfn.syscall(") { ret true }
+		// The migration machinery runs on the stack being migrated. A stack
+		// check in its prologue would call meh_morestack again for ever.
+		if Contains(defineLine, "@mehfn.coroMorestack(") { ret true }
+		if Contains(defineLine, "@mehfn.coroStackMigrate(") { ret true }
+		if Contains(defineLine, "@mehfn.coroStackCopyArena(") { ret true }
+		if Contains(defineLine, "@mehfn.coroStackCopyArenaNative(") { ret true }
+		if Contains(defineLine, "@mehfn.coroStackReservePrivate(") { ret true }
+		if Contains(defineLine, "@mehfn.coroStackReleasePrivate(") { ret true }
+		ret false
+	}
+
+	fn irIsPrologueCall(line:string) bool
+	{
+		if Contains(line, "@meh_morestack(") { ret true }
+		if Contains(line, "@llvm.sponentry") { ret true }
+		if Contains(line, "@llvm.frameaddress") { ret true }
+		if Contains(line, "@llvm.read_register") { ret true }
+		ret false
+	}
+
+	fn irIsReturnLine(line:string) bool
+	{
+		bs = strbytes(line)
+		if len(bs) < 7 or bs[0] != 32 or bs[1] != 32 { ret false }
+		if bs[2] != 114 or bs[3] != 101 or bs[4] != 116 { ret false }
+		if bs[5] != 32 { ret false }
+		ret true
+	}
+
+	fn irIsStoreLine(line:string) bool
+	{
+		bs = strbytes(line)
+		if len(bs) < 8 { ret false }
+		for i = 0; i + 6 <= len(bs); i += 1
+		{
+			if bs[i] == 115 and bs[i + 1] == 116 and bs[i + 2] == 111 and bs[i + 3] == 114 and bs[i + 4] == 101 and bs[i + 5] == 32
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// irDefParts splits "  %x = rhs" into the defined name and its right side.
+	fn irDefParts(line:string) string, string
+	{
+		bs = strbytes(line)
+		if len(bs) < 6 or bs[2] != 37 { ret "", "" }
+		end = -1
+		for i = 3; i + 3 <= len(bs); i += 1
+		{
+			if bs[i] == 32 and bs[i + 1] == 61 and bs[i + 2] == 32
+			{
+				end = i
+				break
+			}
+		}
+		if end < 0 { ret "", "" }
+		name = str(bs, 2, end - 2)
+		ret name, Substring(line, end + 3, len(line) - (end + 3))
+	}
+
+	// irResultType returns the LLVM type of the value defined by rhs. Values
+	// whose shape is unrecognised return an empty type and are not homed.
+	fn irResultType(rhs:string) string
+	{
+		rhs = self.irStripMeta(rhs)
+		if StrHasPrefix(rhs, "call ")
+		{
+			rest = Substring(rhs, 5, len(rhs) - 5)
+			ret self.irLeadingType(rest)
+		}
+		if StrHasPrefix(rhs, "alloca ") { ret "ptr" }
+		if StrHasPrefix(rhs, "getelementptr ") { ret "ptr" }
+		if StrHasPrefix(rhs, "load ") { ret self.irFirstOperandType(rhs) }
+		if StrHasPrefix(rhs, "icmp ") or StrHasPrefix(rhs, "fcmp ") { ret "i1" }
+		if StrHasPrefix(rhs, "atomicrmw ") { ret self.irAtomicType(rhs) }
+		if StrHasPrefix(rhs, "cmpxchg ") { ret "{ i32, i1 }" }
+		if self.irIsCastOp(rhs) { ret self.irCastResult(rhs) }
+		if StrHasPrefix(rhs, "insertvalue ") { ret self.irInsertValueType(rhs) }
+		if StrHasPrefix(rhs, "extractvalue ") { ret "" }
+		if StrHasPrefix(rhs, "select ") { ret self.irSelectType(rhs) }
+		if StrHasPrefix(rhs, "phi ") { ret self.irFirstOperandType(rhs) }
+		ret self.irFirstOperandType(rhs)
+	}
+
+	// irIsCastOp reports whether a right side is a conversion whose result type
+	// follows the " to " keyword.
+	fn irIsCastOp(rhs:string) bool
+	{
+		ops = ["zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr",
+			"fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp",
+			"addrspacecast"]
+		for i = 0; i < len(ops); i += 1
+		{
+			if StrHasPrefix(rhs, ops[i] + " ") { ret true }
+		}
+		ret false
+	}
+
+	fn irCastResult(rhs:string) string
+	{
+		at = -1
+		for i = 0; i + 4 <= len(rhs); i += 1
+		{
+			if rhs[i] == 32 and rhs[i + 1] == 116 and rhs[i + 2] == 111 and rhs[i + 3] == 32 { at = i }
+		}
+		if at < 0 { ret "" }
+		ret self.irTrimText(Substring(rhs, at + 4, len(rhs) - (at + 4)))
+	}
+
+	fn irAtomicType(rhs:string) string
+	{
+		if Contains(rhs, " i64 ") { ret "i64" }
+		ret "i32"
+	}
+
+	// irSelectType returns the selected value's type: "select <cond ty>
+	// <cond>, <ty> <a>, <ty> <b>" yields the type of the true value.
+	fn irSelectType(rhs:string) string
+	{
+		rest = Substring(rhs, 7, len(rhs) - 7)
+		condTy = self.irLeadingType(rest)
+		if len(condTy) == 0 { ret "" }
+		rest = self.irTrimText(Substring(rest, len(condTy), len(rest) - len(condTy)))
+		comma = IndexOf(rest, ",")
+		if comma < 0 { ret "" }
+		rest = self.irTrimText(Substring(rest, comma + 1, len(rest) - (comma + 1)))
+		ret self.irLeadingType(rest)
+	}
+
+	fn irInsertValueType(rhs:string) string
+	{
+		rest = Substring(rhs, 12, len(rhs) - 12)
+		ret self.irLeadingType(rest)
+	}
+
+	// irLeadingType returns the first complete LLVM type in s. Aggregates are
+	// scanned to their matching delimiter so inner commas survive.
+	fn irLeadingType(s:string) string
+	{
+		s = self.irTrimText(s)
+		if len(s) == 0 { ret "" }
+		bs = strbytes(s)
+		c = bs[0]
+		if c == 123 or c == 91 or c == 60
+		{
+			closer = 125
+			if c == 91 { closer = 93 }
+			if c == 60 { closer = 62 }
+			depth = 0
+			for i = 0; i < len(bs); i += 1
+			{
+				if bs[i] == c { depth += 1 }
+				else if int(bs[i]) == closer
+				{
+					depth -= 1
+					if depth == 0 { ret Substring(s, 0, i + 1) }
+				}
+			}
+			ret ""
+		}
+		for i = 0; i < len(bs); i += 1
+		{
+			if bs[i] == 32 or bs[i] == 44 { ret Substring(s, 0, i) }
+		}
+		ret s
+	}
+
+	// irStripMeta removes a trailing debug-metadata suffix (", !dbg !123").
+	fn irStripMeta(s:string) string
+	{
+		at = IndexOf(s, ", !")
+		if at < 0 { ret s }
+		ret Substring(s, 0, at)
+	}
+
+	// irFirstOperandType returns the type token that follows the opcode.
+	fn irFirstOperandType(rhs:string) string
+	{
+		sp = IndexOf(rhs, " ")
+		if sp < 0 { ret "" }
+		rest = Substring(rhs, sp + 1, len(rhs) - (sp + 1))
+		for attempt = 0; attempt < 6; attempt += 1
+		{
+			token = self.irLeadingType(rest)
+			if !self.irIsTypeModifier(token) { ret self.irPlausibleType(token) }
+			sp2 = IndexOf(rest, " ")
+			if sp2 < 0 { ret "" }
+			rest = Substring(rest, sp2 + 1, len(rest) - (sp2 + 1))
+		}
+		ret ""
+	}
+
+	fn irIsTypeModifier(token:string) bool
+	{
+		if token == "nsw" or token == "nuw" or token == "exact" or token == "inbounds" { ret true }
+		if token == "volatile" or token == "atomic" or token == "fast" or token == "nnan" { ret true }
+		if token == "ninf" or token == "nsz" or token == "arcp" or token == "contract" { ret true }
+		if token == "afn" or token == "reassoc" or token == "sat" { ret true }
+		ret false
+	}
+
+	// irPlausibleType rejects tokens that are not LLVM types.
+	fn irPlausibleType(token:string) string
+	{
+		if len(token) == 0 { ret "" }
+		if token == "ptr" or token == "void" or token == "float" or token == "double" { ret token }
+		if token[0] == 37 or token[0] == 91 or token[0] == 123 or token[0] == 60 { ret token }
+		if token[0] != 105 { ret "" }
+		if token == "i1" or token == "i8" or token == "i16" or token == "i32" or token == "i64" { ret token }
+		ret ""
+	}
+
+	fn irTrimText(s:string) string
+	{
+		bs = strbytes(s)
+		lo = 0
+		hi = len(bs)
+		for lo < hi and (bs[lo] == 32 or bs[lo] == 9) { lo += 1 }
+		for hi > lo and (bs[hi - 1] == 32 or bs[hi - 1] == 9 or bs[hi - 1] == 44) { hi -= 1 }
+		if hi <= lo { ret "" }
+		ret str(bs, lo, hi - lo)
+	}
+
+	// irAllocaType returns the allocated type of an alloca right side.
+	fn irAllocaType(rhs:string) string
+	{
+		rest = Substring(rhs, 7, len(rhs) - 7)
+		ret self.irLeadingType(rest)
+	}
+
+	// irAllocaNeedsRoot reports whether a slot of this type can hold a stack
+	// address. Packed i64 argument areas are included: they hold raw copies of
+	// struct parameters, which can carry pointers.
+	fn irAllocaNeedsRoot(ty:string) bool
+	{
+		if len(ty) == 0 { ret false }
+		ret self.irTypeHoldsPointer(ty, 0)
+	}
+
+	fn irTypeHoldsPointer(ty:string, depth:int64) bool
+	{
+		if depth > 8 { ret true }
+		if len(ty) == 0 { ret false }
+		if ty == "ptr" { ret true }
+		if StrHasPrefix(ty, "[")
+		{
+			body = Substring(ty, 1, len(ty) - 2)
+			at = IndexOf(body, " x ")
+			if at < 0 { ret true }
+			ret self.irTypeHoldsPointer(self.irTrimText(Substring(body, at + 3, len(body) - (at + 3))), depth + 1)
+		}
+		if StrHasPrefix(ty, "{")
+		{
+			body = Substring(ty, 1, len(ty) - 2)
+			fields = self.irSplitFields(body)
+			for i = 0; i < len(fields); i += 1
+			{
+				if self.irTypeHoldsPointer(fields[i], depth + 1) { ret true }
+			}
+			ret false
+		}
+		if StrHasPrefix(ty, "%")
+		{
+			name = Substring(ty, 1, len(ty) - 1)
+			info, ok = self.structs[name]
+			if !ok { ret true }
+			for i = 0; i < len(info.fields); i += 1
+			{
+				ft = self.llvmType(info.fields[i].typ)
+				if self.irTypeHoldsPointer(ft, depth + 1) { ret true }
+			}
+			ret false
+		}
+		ret false
+	}
+
+	fn irSplitFields(body:string) []string
+	{
+		out = new([]string)
+		depth = 0
+		start = 0
+		bs = strbytes(body)
+		for i = 0; i < len(bs); i += 1
+		{
+			c = bs[i]
+			if c == 123 or c == 91 or c == 60 { depth += 1 }
+			if c == 125 or c == 93 or c == 62 { depth -= 1 }
+			if c == 44 and depth == 0
+			{
+				append(out, self.irTrimText(str(bs, start, i - start)))
+				start = i + 1
+			}
+		}
+		if start < len(bs) { append(out, self.irTrimText(str(bs, start, len(bs) - start))) }
+		ret self.irCompactFields(out)
+	}
+
+	// irCompactFields drops empty entries left by trailing separators.
+	fn irCompactFields(fields:[]string) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(fields); i += 1
+		{
+			if len(fields[i]) > 0 { append(out, fields[i]) }
+		}
+		ret out
+	}
+
+	// irValueTainted reports whether a value can carry a stack address.
+	fn irValueTainted(rhs:string, ty:string, tainted:map[string]bool) bool
+	{
+		// Only allocas introduce frame addresses. Casts, address arithmetic and
+		// aggregates inherit provenance from their operands; pointer-shaped call
+		// results, loads and heap fields do not become frame roots by type alone.
+		if StrHasPrefix(rhs, "alloca ") { ret true }
+		if Contains(rhs, "call ") or Contains(rhs, "invoke ") or StrHasPrefix(rhs, "load ") { ret false }
+		names = self.irValueNames(rhs)
+		for i = 0; i < len(names); i += 1
+		{
+			if tainted[names[i]] { ret true }
+		}
+		ret false
+	}
+
+	// irValueNames lists the SSA operands referenced by a right side.
+	fn irValueNames(rhs:string) []string
+	{
+		out = new([]string)
+		bs = strbytes(rhs)
+		i = 0
+		for i < len(bs)
+		{
+			if bs[i] != 37
+			{
+				i += 1
+				continue
+			}
+			j = i + 1
+			for j < len(bs) and self.irNameByte(int(bs[j])) { j += 1 }
+			if j > i + 1 { append(out, str(bs, i, j - i)) }
+			i = j
+		}
+		ret out
+	}
+
+	fn irNameByte(c:int) bool
+	{
+		if c >= 97 and c <= 122 { ret true }
+		if c >= 65 and c <= 90 { ret true }
+		if c >= 48 and c <= 57 { ret true }
+		if c == 95 or c == 46 { ret true }
+		ret false
+	}
+
+	fn irLineUsesName(line:string, name:string) bool
+	{
+		rest = line
+		idx = IndexOf(rest, name)
+		for idx >= 0
+		{
+			after = idx + len(name)
+			if after >= len(rest) or !self.irNameByte(int(rest[after])) { ret true }
+			rest = Substring(rest, idx + 1, len(rest) - (idx + 1))
+			idx = IndexOf(rest, name)
+		}
+		ret false
+	}
+
+	// irReplaceName rewrites whole-token occurrences of name.
+	fn irReplaceName(line:string, name:string, replacement:string) string
+	{
+		out = ""
+		rest = line
+		idx = IndexOf(rest, name)
+		for idx >= 0
+		{
+			after = idx + len(name)
+			ok = after >= len(rest) or !self.irNameByte(int(rest[after]))
+			before = idx == 0
+			if !before
+			{
+				if rest[idx - 1] == 37 { ok = false }
+			}
+			if ok
+			{
+				out = out + Substring(rest, 0, idx) + replacement
+				rest = Substring(rest, after, len(rest) - after)
+				idx = IndexOf(rest, name)
+				continue
+			}
+			out = out + Substring(rest, 0, idx + 1)
+			rest = Substring(rest, idx + 1, len(rest) - (idx + 1))
+			idx = IndexOf(rest, name)
+		}
+		ret out + rest
+	}
+
+	// irCrossesCall reports whether any call sits strictly between a definition
+	// and its last use.
+	fn irCrossesCall(calls:[]int64, def:int64, last:int64) bool
+	{
+		if last <= def { ret false }
+		for i = 0; i < len(calls); i += 1
+		{
+			if calls[i] > def and calls[i] < last { ret true }
+		}
+		ret false
+	}
+
+	fn irStoreValue(line:string) string
+	{
+		rest = Substring(line, IndexOf(line, "store ") + 6, len(line) - (IndexOf(line, "store ") + 6))
+		sp = IndexOf(rest, " ")
+		if sp < 0 { ret "" }
+		rest2 = Substring(rest, sp + 1, len(rest) - (sp + 1))
+		comma = IndexOf(rest2, ",")
+		if comma < 0 { ret "" }
+		ret self.irTrimText(Substring(rest2, 0, comma))
+	}
+
+	fn irStoreDestination(line:string) string
+	{
+		at = IndexOf(line, ", ptr ")
+		if at < 0 { ret "" }
+		rest = Substring(line, at + 6, len(line) - (at + 6))
+		comma = IndexOf(rest, ",")
+		if comma >= 0 { rest = Substring(rest, 0, comma) }
+		ret self.irTrimText(rest)
+	}
+
+	fn irCollectParams(defineLine:string, params:map[string]bool, order:[]string)
+	{
+		open = IndexOf(defineLine, "(")
+		close = -1
+		bs = strbytes(defineLine)
+		for i = len(bs) - 1; i >= 0; i -= 1
+		{
+			if bs[i] == 41 { close = i; break }
+		}
+		if open < 0 or close <= open { ret }
+		body = Substring(defineLine, open + 1, close - (open + 1))
+		names = self.irValueNames(body)
+		for i = 0; i < len(names); i += 1
+		{
+			params[names[i]] = true
+			append(order, names[i])
+		}
+	}
+
+	// irParamTypes maps positional parameter names to their LLVM types.
+	fn irParamTypes(defineLine:string, types:map[string]string)
+	{
+		open = IndexOf(defineLine, "(")
+		bs = strbytes(defineLine)
+		close = -1
+		for i = len(bs) - 1; i >= 0; i -= 1
+		{
+			if bs[i] == 41 { close = i; break }
+		}
+		if open < 0 or close <= open { ret }
+		body = Substring(defineLine, open + 1, close - (open + 1))
+		fields = self.irSplitFields(body)
+		for i = 0; i < len(fields); i += 1
+		{
+			field = fields[i]
+			sp = IndexOf(field, " ")
+			if sp < 0 { continue }
+			ty = self.irTrimText(Substring(field, 0, sp))
+			name = self.irTrimText(Substring(field, sp + 1, len(field) - (sp + 1)))
+			if len(name) > 0 and name[0] == 37 { types[name] = ty }
+		}
+	}
+}

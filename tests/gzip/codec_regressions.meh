@@ -1,0 +1,351 @@
+@inc deflate
+@inc gzip
+@inc zlib
+
+@impl c gzipGuardAlloc "guard.c"
+@impl c gzipGuardFree "guard.c"
+
+extern fn gzipGuardAlloc(count:uint64) uint64
+extern fn gzipGuardFree(address:uint64)
+
+class Sink
+{
+	data:[]byte
+	fn init() { self.data = new([]byte) }
+	fn write(data:[]byte) int64, error
+	{
+		for value = data { append(self.data, value) }
+		ret len(data), nil
+	}
+}
+
+fn equalBytes(a:[]byte, b:[]byte)
+{
+	if len(a) != len(b) { exit(10) }
+	for i = 0; i < len(a); i += 1
+	{
+		if a[i] != b[i] { exit(11) }
+	}
+}
+
+fn rejectTruncated(raw:[]byte)
+{
+	for cut = 0; cut < len(raw); cut += 1
+	{
+		_, e = deflate.Inflate(raw[0:cut])
+		if e == nil { exit(17) }
+	}
+}
+
+fn expectInflateError(raw:[]byte, message:string)
+{
+	_, e = deflate.Inflate(raw)
+	if e == nil { eprintln("accepted stream: expected {}", message); exit(45) }
+	if e.str() != message { eprintln("expected {}, got {}", message, e.str()); exit(46) }
+}
+
+fn reservedCodes()
+{
+	// Fixed trees contain reserved symbols too. Reject them before indexing
+	// the 29-entry length and 30-entry distance tables.
+	// Reversed eight-bit codes for symbols 286 and 287.
+	for wire = [0x63, 0xe3]
+	{
+		w = new gzip.BitWriter(16)
+		w.bits(3, 3) // Final fixed block.
+		w.bits(wire, 8)
+		expectInflateError(w.finish(), "deflate: invalid length code")
+	}
+	// Reversed five-bit distance codes 30 and 31.
+	for wire = [15, 31]
+	{
+		w = new gzip.BitWriter(16)
+		w.bits(3, 3)
+		w.bits(0x8e, 8) // Literal A supplies valid history.
+		w.bits(64, 7) // Length code 257: three bytes, no extra bits.
+		w.bits(wire, 5)
+		expectInflateError(w.finish(), "deflate: invalid distance code")
+	}
+}
+
+fn backwardMatchLimit()
+{
+	// Sparse repeated fax rows exercise the end-of-match probe and backwards
+	// extension. The probe used to turn a full 258-byte match into 259 bytes.
+	plain = bytes(2240)
+	for base = 1228; base <= 1660; base += 432
+	{
+		plain[base] = 7
+		plain[base + 8] = 1
+		plain[base + 9] = 224
+		plain[base + 72] = 120
+		plain[base + 73] = 7
+		plain[base + 74] = 128
+	}
+	plain[1516] = 112
+	decoded, e = deflate.Inflate(deflate.Deflate(plain))
+	if e != nil { exit(34) }
+	equalBytes(decoded, plain)
+	wrapped = gzip.Gzip(plain)
+	decoded, e = gzip.Gunzip(wrapped)
+	if e != nil { exit(35) }
+	equalBytes(decoded, plain)
+	decoded, e = zlib.Inflate(zlib.Deflate(plain))
+	if e != nil { exit(36) }
+	equalBytes(decoded, plain)
+	sink = new Sink
+	writer = gzip.NewWriter(sink)
+	n, e = writer.write(plain)
+	if e != nil or n != len(plain) { exit(37) }
+	e = writer.close()
+	if e != nil { exit(38) }
+	equalBytes(sink.data, wrapped)
+}
+
+@unsafe
+fn matchBounds()
+{
+	for count = 1; count <= 16; count += 1
+	{
+		items = gzipGuardAlloc(uint64(count))
+		if items == 0 { exit(20) }
+		for i = 0; i < count; i += 1 { rawStore8(items, i, 0) }
+		data = bytes(count)
+		addr = rawAddr(data)
+		original = rawLoadPtr(addr, 24)
+		rawStore64(addr, 24, items)
+		compressed = gzip.Gzip(data)
+		rawStore64(addr, 24, original)
+		decoded, e = gzip.Gunzip(compressed)
+		if e != nil { exit(21) }
+		equalBytes(decoded, data)
+		gzipGuardFree(items)
+	}
+}
+
+@unsafe
+fn huffmanLookups()
+{
+	// A complete canonical tree with codes on both sides of the nine-bit
+	// lookup boundary, through DEFLATE's maximum code length of fifteen.
+	lengths = new([]int64)
+	for length = 1; length < 15; length += 1 { append(lengths, length) }
+	append(lengths, 15); append(lengths, 15)
+	tree = new gzip.Huffman
+	e = tree.build(lengths, false)
+	if e != nil { exit(30) }
+	for symbol = 0; symbol < 16; symbol += 1
+	{
+		length = lengths[symbol]
+		code = (1 << length) - 2
+		if symbol == 15 { code += 1 }
+		wire:int64 = 0
+		for bit = 0; bit < length; bit += 1
+		{
+			wire = (wire << 1) | (code & 1)
+			code = code >> 1
+		}
+		for padding = 0; padding < 8; padding += 1
+		{
+			data = bytes(8)
+			rawStore64(rawLoadPtr(rawAddr(data), 24), 0, (wire | (5 << length)) << padding)
+			reader = new gzip.BitReader(data, 0)
+			reader.Bits(padding)
+			if tree.decode(reader) != symbol or reader.Bits(3) != 5 { exit(31) }
+		}
+	}
+	bad = new gzip.Huffman
+	e = bad.build([1, 1, 1], false)
+	if e == nil { exit(32) }
+	bad = new gzip.Huffman
+	e = bad.build([2, 2], false)
+	if e == nil { exit(33) }
+}
+
+fn streamingMatchCopies()
+{
+	streamingMatchCopiesWith(false)
+	streamingMatchCopiesWith(true)
+}
+
+fn streamingMatchCopiesWith(throughReader:bool)
+{
+	// Compare bulk copies with a byte-at-a-time history model, including
+	// overlap, both ring boundaries, short output buffers and clipped matches.
+	seed = strbytes("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?")
+	for distance = [1, 2, 3, 4, 5, 6, 7, 8, 9, 63, 64, 65, 255, 32767, 32768]
+	{
+		for start = [0, 1, 63, 32703, 32704, 32705, 32760, 32767]
+		{
+			for amount = [0, 1, 7, 8, 15, 16, 23, 24, 31, 32, 33, 63, 64, 65, 127, 128, 257, 258, 259]
+			{
+				state = new gzip.GzipInflateState(bytes(0), 0)
+				model = bytes(32768)
+				for i = 0; i < 32768; i += 1
+				{
+					value = seed[(i ^ (i >> 7)) % len(seed)]
+					state.window[i] = value
+					model[i] = value
+				}
+				state.windowPos = start
+				state.windowCount = 32768
+				state.matchDistance = distance
+				state.matchRemaining = 258
+				state.size = 17
+				out = bytes(262)
+				out[0] = 123; out[1] = 234; out[260] = 123; out[261] = 234
+				take = amount
+				if take > 258 { take = 258 }
+				n:int64 = 0
+				if throughReader
+				{
+					n, e = state.readInto(out, 2, take)
+					if e != nil { eprintln("streaming match read: {}", e); exit(39) }
+				}
+				else { n = state.emitMatch(out, 2, amount) }
+				if n != take or state.matchRemaining != 258 - take or state.size != 17 + take
+				{
+					eprintln("streaming match count: distance {} start {} amount {}", distance, start, amount)
+					exit(39)
+				}
+				// Resume the remaining match in the same destination.
+				if throughReader
+				{
+					n, e = state.readInto(out, 2 + take, 258 - take)
+					if e != nil { eprintln("streaming match resume: {}", e); exit(40) }
+				}
+				else { n = state.emitMatch(out, 2 + take, 258 - take) }
+				if n != 258 - take or state.matchRemaining != 0 or state.size != 275 or
+					state.windowPos != ((start + 258) & 32767) or state.windowCount != 32768 { exit(40) }
+				for i = 0; i < 258; i += 1
+				{
+					value = model[(start + i - distance + 32768) & 32767]
+					model[(start + i) & 32767] = value
+					if out[2 + i] != value { eprintln("streaming match byte: distance {} start {} amount {} byte {}", distance, start, amount, i); exit(41) }
+				}
+				equalBytes(state.window, model)
+				if out[0] != 123 or out[1] != 234 or out[260] != 123 or out[261] != 234 { exit(42) }
+			}
+		}
+	}
+}
+
+fn streamingMatchErrorState()
+{
+	// A later refill error must retain the state of the completed match.
+	state = new gzip.GzipInflateState(bytes(0), 0)
+	state.window[0] = 65
+	state.windowPos = 1
+	state.windowCount = 1
+	state.matchDistance = 1
+	state.matchRemaining = 258
+	state.size = 1
+	out = bytes(259)
+	out[258] = 123
+	n, e = state.readInto(out, 0, 259)
+	if n != 258 or e == nil or state.windowPos != 259 or
+		state.windowCount != 259 or state.size != 259 or state.matchRemaining != 0 { exit(47) }
+	for i = 0; i < 258; i += 1
+	{
+		if out[i] != 65 or state.window[i + 1] != 65 { exit(48) }
+	}
+	if out[258] != 123 { exit(49) }
+	n, again = state.readInto(out, 0, 259)
+	if n != 0 or again == nil or again.str() != e.str() { exit(50) }
+}
+
+fn streamingStoredCopies()
+{
+	streamingStoredCopiesWith(false)
+	streamingStoredCopiesWith(true)
+}
+
+fn streamingStoredCopiesWith(throughReader:bool)
+{
+	seed = strbytes("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?")
+	for start = [0, 1, 32703, 32704, 32705, 32760, 32767]
+	{
+		for amount = [0, 1, 7, 8, 63, 64, 65, 127, 128, 258, 32767, 32768, 32769, 65535]
+		{
+			state = new gzip.GzipInflateState(bytes(0), 0)
+			state.windowPos = start
+			state.windowCount = 17
+			state.size = 17
+			model = bytes(32768)
+			source = bytes(amount + 6)
+			out = bytes(amount + 4)
+			out[0] = 123; out[1] = 234; out[amount + 2] = 123; out[amount + 3] = 234
+			for i = 0; i < amount; i += 1
+			{
+				value = seed[(i ^ (i >> 7)) % len(seed)]
+				source[3 + i] = value
+				model[(start + i) & 32767] = value
+			}
+			if throughReader
+			{
+				state.br = new gzip.BitReader(source, 3)
+				state.blockActive = true
+				state.blockType = 0
+				state.storedRemaining = amount
+				n, e = state.readInto(out, 2, amount)
+				if e != nil or n != amount or state.storedRemaining != 0 { exit(51) }
+			}
+			else { state.emitStored(out, 2, source, 3, amount) }
+			equalBytes(out[2:amount + 2], source[3:amount + 3])
+			equalBytes(state.window, model)
+			count = 17 + amount
+			if count > 32768 { count = 32768 }
+			if state.windowPos != ((start + amount) & 32767) or state.windowCount != count or state.size != 17 + amount { exit(43) }
+			if out[0] != 123 or out[1] != 234 or out[amount + 2] != 123 or out[amount + 3] != 234 { exit(44) }
+		}
+	}
+}
+
+fn main()
+{
+	if len(argv) > 0 and argv[0] == "bounds"
+	{
+		matchBounds()
+		println("gzip match bounds ok")
+		ret
+	}
+	// One literal followed by a maximum-length match must use code 285,
+	// which has no extra bits. This exact fixed block ends after 31 bits.
+	input = bytes(259)
+	raw = deflate.Deflate(input)
+	want = bytes(4)
+	want[0] = 0x63; want[1] = 0x18; want[2] = 0x05; want[3] = 0x00
+	equalBytes(raw, want)
+	reservedCodes()
+	huffmanLookups()
+	backwardMatchLimit()
+	streamingMatchCopies()
+	streamingMatchErrorState()
+	streamingStoredCopies()
+	rejectTruncated(deflate.Deflate(strbytes("abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789")))
+	for size = 225; size <= 262; size += 1
+	{
+		plain = bytes(size)
+		compressed = deflate.Deflate(plain)
+		rejectTruncated(compressed)
+		decoded, e = deflate.Inflate(compressed)
+		if e != nil { exit(12) }
+		equalBytes(decoded, plain)
+		wrapped = gzip.Gzip(plain)
+		back, e = gzip.Gunzip(wrapped)
+		if e != nil { exit(13) }
+		equalBytes(back, plain)
+		sink = new Sink
+		writer = gzip.NewWriter(sink)
+		n, e = writer.write(plain)
+		if e != nil or n != len(plain) { exit(14) }
+		e = writer.close()
+		if e != nil { exit(15) }
+		equalBytes(sink.data, wrapped)
+		zs = zlib.Deflate(plain)
+		back, e = zlib.Inflate(zs)
+		if e != nil { exit(16) }
+		equalBytes(back, plain)
+	}
+	println("gzip length codes ok")
+}

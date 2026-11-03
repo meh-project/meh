@@ -1,0 +1,115 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64FloatOperationCode(op:string, destination:arm64.Register, left:arm64.Register, right:arm64.Register, s:Arm64State) Arm64Code
+{
+	code, err = arm64FloatArithmeticCode(op, destination, left, right)
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret code
+}
+
+fn arm64FloatCopyCode(destination:arm64.Register, source:arm64.Register, s:Arm64State) Arm64Code
+{
+	code, err = arm64FloatMoveCode(destination, source)
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret code
+}
+
+fn arm64FloatLocalRHSCode(n:Node, s:Arm64State) Arm64Code
+{
+	for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+	if n.kind != N.Name or !arm64ScalarFloatType(arm64LocalNodeType(n, s)) { ret nil }
+	// Capture the existing home before emitting the left expression, but emit
+	// its load afterwards so writes performed by that expression remain visible.
+	name = s.floatRegisters[n.text]
+	if len(name) > 0
+	{
+		register, err = arm64FloatRegister(name)
+		if err != nil { s.error = err.str(); ret new Arm64Code }
+		ret arm64FloatCopyCode(arm64.SIMD(1, 64), register, s)
+	}
+	ret arm64RawValueCode(8, false, arm64.SIMD(1, 64), arm64.SP(64), arm64Slot(s, n.text) * 8, s)
+}
+
+fn arm64CachedFloatLeftRegister(n:Node, s:Arm64State) arm64.Register
+{
+	for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+	if n.kind != N.Name { ret nil }
+	t = arm64LocalNodeType(n, s)
+	if t == nil or t.kind != TK.Float or t.width != 64 { ret nil }
+	name = s.floatRegisters[n.text]; if len(name) == 0 { ret nil }
+	register, err = arm64FloatRegister(name)
+	if err != nil { s.error = err.str() }
+	ret register
+}
+
+fn arm64CachedFloatCompoundCode(n:Node, s:Arm64State) Arm64Code
+{
+	if !s.optimiseMachine or n.kind != N.Compound or len(n.parts) != 2 or n.parts[0].kind != N.Name { ret nil }
+	target = arm64CachedFloatLeftRegister(n.parts[0], s)
+	if target == nil or arm64FloatOpcode(n.text) < 0 { ret nil }
+	right = arm64CachedFloatLeftRegister(n.parts[1], s)
+	if right != nil { ret arm64FloatOperationCode(n.text, target, target, right, s) }
+	if n.parts[1].kind != N.FloatLit { ret nil }
+	if n.text == "/" and n.parts[1].text == "2.0" { ret arm64CodeJoin([arm64FloatHalfCode(), arm64FloatOperationCode("*", target, target, arm64.SIMD(1, 64), s)]) }
+	ret arm64CodeJoin([arm64FloatLiteralCode(n.parts[1], 1, s), arm64FloatOperationCode(n.text, target, target, arm64.SIMD(1, 64), s)])
+}
+
+fn arm64FloatExpressionCode(n:Node, leftType:SType, rightType:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	arithmetic = arm64FloatOpcode(n.text) >= 0
+	if !arm64SupportedOperator(n.text, true) or (!arithmetic and n.text != "==" and n.text != "!=" and n.text != "<" and n.text != "<=" and n.text != ">" and n.text != ">=")
+	{
+		s.error = "Darwin/arm64 direct backend supports floating arithmetic and comparisons only"; ret new Arm64Code
+	}
+	if (!arm64ScalarFloatType(leftType) and !arm64IntegerType(leftType)) or (!arm64ScalarFloatType(rightType) and !arm64IntegerType(rightType))
+	{
+		s.error = "Darwin/arm64 direct backend requires numeric float operands"; ret new Arm64Code
+	}
+	offset = (s.scratchBase + depth * s.scratchStride) * 8
+	floatType = arm64NumericResult(leftType, rightType)
+	localRHS = arm64FloatLocalRHSCode(n.parts[1], s)
+	cachedLeft = arm64CachedFloatLeftRegister(n.parts[0], s)
+	if s.optimiseMachine and arithmetic and cachedLeft != nil
+	{
+		cachedRight = arm64CachedFloatLeftRegister(n.parts[1], s)
+		if cachedRight != nil { ret arm64FloatOperationCode(n.text, arm64.SIMD(0, 64), cachedLeft, cachedRight, s) }
+		if n.parts[1].kind == N.FloatLit
+		{
+			if n.text == "/" and n.parts[1].text == "2.0" { ret arm64CodeJoin([arm64FloatHalfCode(), arm64FloatOperationCode("*", arm64.SIMD(0, 64), cachedLeft, arm64.SIMD(1, 64), s)]) }
+			ret arm64CodeJoin([arm64FloatLiteralCode(n.parts[1], 1, s), arm64FloatOperationCode(n.text, arm64.SIMD(0, 64), cachedLeft, arm64.SIMD(1, 64), s)])
+		}
+	}
+	if arithmetic and cachedLeft != nil and n.parts[1].kind != N.FloatLit and localRHS == nil and arm64CachedFloatLoopExpression(n.parts[1], s)
+	{
+		code = arm64ExpressionCode(n.parts[1], s, depth + 1)
+		if arm64IntegerType(rightType) { arm64CodeAppend(code, arm64ConvertResultCode(floatType, rightType)) }
+		arm64CodeAppend(code, arm64FloatOperationCode(n.text, arm64.SIMD(0, 64), cachedLeft, arm64.SIMD(0, 64), s))
+		ret code
+	}
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	if arm64IntegerType(leftType) { arm64CodeAppend(code, arm64ConvertResultCode(floatType, leftType)) }
+	op = n.text
+	if n.text == "/" and n.parts[1].kind == N.FloatLit and n.parts[1].text == "2.0"
+	{
+		arm64CodeAppend(code, arm64FloatHalfCode()); op = "*"
+	}
+	else if n.parts[1].kind == N.FloatLit { arm64CodeAppend(code, arm64FloatLiteralCode(n.parts[1], 1, s)) }
+	else if localRHS != nil { arm64CodeAppend(code, localRHS) }
+	else
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.SIMD(0, 64), arm64.SP(64), offset, s))
+		arm64CodeAppend(code, arm64ExpressionCode(n.parts[1], s, depth + 1))
+		if arm64IntegerType(rightType) { arm64CodeAppend(code, arm64ConvertResultCode(floatType, rightType)) }
+		arm64CodeAppend(code, arm64FloatCopyCode(arm64.SIMD(1, 64), arm64.SIMD(0, 64), s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.SIMD(0, 64), arm64.SP(64), offset, s))
+	}
+	if arithmetic { arm64CodeAppend(code, arm64FloatOperationCode(op, arm64.SIMD(0, 64), arm64.SIMD(0, 64), arm64.SIMD(1, 64), s)) }
+	else
+	{
+		comparison, err = arm64FloatComparisonCode(n.text)
+		if err != nil { s.error = err.str() } else { arm64CodeAppend(code, comparison) }
+	}
+	ret code
+}

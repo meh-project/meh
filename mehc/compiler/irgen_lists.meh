@@ -1,0 +1,286 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn genListNew(n:Node) ExprValue
+	{
+		et = "int64"
+		if len(n.parts) > 0
+		{
+			et = self.listLiteralTypeKey(self.inferExprType(n.parts[0]))
+			if n.text2 != "" { et = n.text2 }
+		}
+		// Reuse the packing path's coercion and ownership handling. Type
+		// inference must not emit an extra evaluation of the first operand.
+		ret self.packVariadic(n.parts, 0, "list:" + et)
+	}
+
+	// packVariadic packs the trailing call arguments into a fresh list for a
+	// variadic parameter. fix is the number of fixed (non-variadic) parameters,
+	// listType the concrete "list:T" parameter type. The caller either transfers
+	// the owned list to an owning parameter or releases it after a borrowing call.
+	fn packVariadic(args:[]Node, fix:int64, listType:string) ExprValue
+	{
+		count = len(args) - fix
+		// listType is the concrete "list:T" parameter type; the element type
+		// is everything after the "list:" prefix.
+		et = listType
+		if StrHasPrefix(listType, "list:")
+		{
+			et = str(strbytes(listType), 5, len(listType) - 5)
+		}
+		lst = self.temp()
+		if et == "uint8"
+		{
+			self.emit("  " + lst + " = call ptr @mehfn.bytesNew(i64 0)")
+			for i = fix; i < len(args); i += 1
+			{
+				arg = self.genExpr(args[i])
+				la = self.temp()
+				self.emit("  " + la + " = ptrtoint ptr " + lst + " to i64")
+				self.emit("  call void @mehfn.bytesAppend(i64 " + la + ", i64 " + arg.value + ")")
+			}
+			v = new ExprValue(lst, new SType(TK.List, 0, "list:" + et))
+			v.owned = true
+			self.trackPoolValue(v, v.typ)
+			ret v
+		}
+		items = self.temp()
+		raw = self.temp()
+		self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (count * 8).str() + ")")
+		self.emit("  " + items + " = inttoptr i64 " + raw + " to ptr")
+		ia = self.temp()
+		self.emit("  " + ia + " = ptrtoint ptr " + items + " to i64")
+		self.emit("  " + lst + " = call ptr @mehfn.listNew(i64 " + count.str() + ", i64 " + ia + ")")
+		for i = fix; i < len(args); i += 1
+		{
+			arg = self.genExpr(args[i])
+			pt = self.typeFromTypeName(et)
+			arg = self.coerceTo(arg, pt)
+			// Retain refcounted elements that are borrowed, so the list owns
+			// them; an owned temporary transfers its reference instead.
+			if arg.typ.kind != TK.Tuple and arg.typ.kind != TK.Interface and self.needsArgRetainValue(arg)
+			{
+				if arg.typ.kind == TK.Str or arg.typ.kind == TK.Err
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+				}
+				else
+				{
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + arg.value + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+				}
+			}
+			val = self.listWord(arg)
+			slot = self.temp()
+			self.emit("  " + slot + " = getelementptr i64, ptr " + items + ", i64 " + (i - fix).str())
+			self.emit("  store i64 " + val + ", ptr " + slot + ", align 8")
+			// listWord retains an interface for its box. Release the separate
+			// reference carried by a fresh expression or coercion.
+			if arg.owned and arg.typ.kind == TK.Interface
+			{
+				self.emitInterfaceRelease(arg.value)
+			}
+		}
+		v = new ExprValue(lst, new SType(TK.List, 0, "list:" + et))
+		v.owned = true
+		self.trackPoolValue(v, v.typ)
+		ret v
+	}
+
+	fn genListAppend(n:Node) ExprValue
+	{
+		receiver = n.parts[0]
+		addr = ""
+		parent = new ExprValue("0", makeType(TK.Void))
+		l = new ExprValue("0", makeType(TK.Invalid))
+		if receiver.kind == N.Index and self.inferExprType(receiver.parts[0]).kind == TK.List
+		{
+			parent = self.genExpr(receiver.parts[0])
+			self.ownCollectionReceiver(parent)
+			self.rootCancellationTemporary(parent)
+			index = self.genExpr(receiver.parts[1])
+			addr = self.indexedListSlot(parent, index)
+			value = self.temp()
+			self.emit("  " + value + " = load ptr, ptr " + addr + ", align 8")
+			l = new ExprValue(value, self.objTypeOf(receiver))
+		}
+		else if receiver.kind == N.Member and len(self.listGlobalAddress(receiver)) == 0
+		{
+			parent = self.genExpr(receiver.parts[0])
+			info = self.structs[parent.typ.name]
+			addr = self.fieldAddress(parent.typ.name, info, receiver.text, parent.value)
+			value = self.temp()
+			self.emit("  " + value + " = load ptr, ptr " + addr + ", align 8")
+			l = new ExprValue(value, self.objTypeOf(receiver))
+		}
+		else
+		{
+			l = self.genExpr(receiver)
+			addr = self.listLvalueAddress(receiver)
+		}
+		// Appending to an uninitialized list variable or field (nil) auto-
+		// creates the list and stores it back, mirroring the C++ driver, so a
+		// class whose field was never built still works.
+		if len(addr) > 0
+		{
+			isNull = self.temp()
+			self.emit("  " + isNull + " = icmp eq ptr " + l.value + ", null")
+			createLabel = self.newLabel("append.create")
+			mergeLabel = self.newLabel("append.merge")
+			self.emit("  br i1 " + isNull + ", label %" + createLabel + ", label %" + mergeLabel)
+			self.emitBlock(createLabel)
+			fresh = self.temp()
+			if self.isByteList(l.typ)
+			{
+				self.emit("  " + fresh + " = call ptr @mehfn.bytesNew(i64 0)")
+			}
+			else
+			{
+				self.emit("  " + fresh + " = call ptr @mehfn.listNew(i64 0, i64 0)")
+			}
+			self.trackPoolValue(new ExprValue(fresh, l.typ), l.typ)
+			self.emit("  store ptr " + fresh + ", ptr " + addr + ", align 8")
+			self.emit("  br label %" + mergeLabel)
+			self.emitBlock(mergeLabel)
+			// Reload the lvalue so both paths agree on the pointer to append to.
+			rel = self.temp()
+			self.emit("  " + rel + " = load ptr, ptr " + addr + ", align 8")
+			l.value = rel
+		}
+		self.ownCollectionReceiver(l)
+		self.releaseOwnedTemp(parent)
+		v = self.genExpr(n.parts[1])
+		et = self.listElemType(l.typ)
+		if et.kind == TK.Interface and (et.name == "any" or v.typ.kind == TK.Struct)
+		{
+			v = self.coerceTo(v, et)
+		}
+		result = self.genListAppendValues(l, v)
+		self.releaseOwnedTemp(l)
+		ret result
+	}
+
+	// listLvalueAddress returns the address of a list-typed variable or field
+	// when n is a plain name or member access, else "". Used by append so an
+	// uninitialized list can be auto-created and stored back.
+	fn listLvalueAddress(n:Node) string
+	{
+		if n.boundGlobal != "" { ret self.varGlobals[n.boundGlobal] }
+		if n.kind == N.Name and self.slots[n.text] != ""
+		{
+			ret self.slot(n.text)
+		}
+		global = self.listGlobalAddress(n)
+		if len(global) > 0 { ret global }
+		if n.kind == N.Member and len(n.parts) > 0
+		{
+			obj = self.genExpr(n.parts[0])
+			cn = obj.typ.name
+			info, has = self.structs[cn]
+			if has
+			{
+				ret self.fieldAddress(cn, info, n.text, obj.value)
+			}
+		}
+		ret ""
+	}
+
+	// listGlobalAddress resolves a global list lvalue while preserving local
+	// variables and global objects that shadow a module name.
+	fn listGlobalAddress(n:Node) string
+	{
+		if n.boundGlobal != "" { ret self.varGlobals[n.boundGlobal] }
+		if n.kind == N.Name and self.slots[n.text] == "" { ret self.varGlobals[n.text] }
+		if n.kind == N.Member and len(n.parts) == 1 and n.parts[0].kind == N.Name
+		{
+			owner = n.parts[0].text
+			if self.slotTypes[owner] == nil and self.varGlobals[owner] == "" { ret self.varGlobals[n.text] }
+		}
+		ret ""
+	}
+
+	fn genListAppendValues(l:ExprValue, v:ExprValue) ExprValue
+	{
+		et = self.listElemType(l.typ)
+		if et.kind == TK.Float or (et.kind == TK.Interface and (et.name == "any" or v.typ.kind != TK.Interface))
+		{
+			v = self.coerceTo(v, et)
+		}
+		if self.isByteList(l.typ)
+		{
+			la = self.temp()
+			self.emit("  " + la + " = ptrtoint ptr " + l.value + " to i64")
+			self.emit("  call void @mehfn.bytesAppend(i64 " + la + ", i64 " + v.value + ")")
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		lenF = self.temp()
+		self.emit("  " + lenF + " = getelementptr inbounds nuw %meh.list, ptr " + l.value + ", i32 0, i32 1")
+		clen = self.temp()
+		self.emit("  " + clen + " = load i64, ptr " + lenF + ", align 8")
+		capF = self.temp()
+		self.emit("  " + capF + " = getelementptr inbounds nuw %meh.list, ptr " + l.value + ", i32 0, i32 2")
+		ccap = self.temp()
+		self.emit("  " + ccap + " = load i64, ptr " + capF + ", align 8")
+		full = self.temp()
+		self.emit("  " + full + " = icmp sge i64 " + clen + ", " + ccap)
+		growLabel = self.newLabel("list.grow")
+		storeLabel = self.newLabel("list.store")
+		self.emit("  br i1 " + full + ", label %" + growLabel + ", label %" + storeLabel)
+		self.emitBlock(growLabel)
+		ia = self.temp()
+		self.emit("  " + ia + " = ptrtoint ptr " + l.value + " to i64")
+		self.emit("  call void @mehfn.listGrow(i64 " + ia + ", i64 " + clen + ")")
+		self.emit("  br label %" + storeLabel)
+		self.emitBlock(storeLabel)
+		itemsF = self.temp()
+		self.emit("  " + itemsF + " = getelementptr inbounds nuw %meh.list, ptr " + l.value + ", i32 0, i32 3")
+		citems = self.temp()
+		self.emit("  " + citems + " = load ptr, ptr " + itemsF + ", align 8")
+		slot = self.temp()
+		self.emit("  " + slot + " = getelementptr i64, ptr " + citems + ", i64 " + clen)
+		// Retain refcounted elements so the list keeps them alive; an owned
+		// temporary transfers its reference instead. Interface elements are
+		// boxed and retained by listWord itself, so only an owned interface
+		// (an inline lambda or fnref) needs its construction reference released
+		// here, balancing the box's retain.
+		if et.kind == TK.Struct and self.isValueStruct(et) and !v.owned
+		{
+			copied = self.copyStructValue(v.value, et.name)
+			v = new ExprValue(copied, et)
+			v.owned = true
+		}
+		if !v.owned and (self.isRefCounted(v.typ) or v.typ.kind == TK.Interface)
+		{
+			if v.typ.kind == TK.Str or v.typ.kind == TK.Err
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + v.value + " to i64")
+				self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			}
+			else if v.typ.kind == TK.Interface
+			{
+				// listWord already retained the interface data; nothing extra.
+			}
+			else
+			{
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + v.value + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+			}
+		}
+		self.emit("  store i64 " + self.listWord(v) + ", ptr " + slot + ", align 8")
+		if v.owned and v.typ.kind == TK.Interface
+		{
+			self.emitInterfaceRelease(v.value)
+		}
+		newLen = self.temp()
+		self.emit("  " + newLen + " = add i64 " + clen + ", 1")
+		self.emit("  store i64 " + newLen + ", ptr " + lenF + ", align 8")
+		ret new ExprValue("0", makeType(TK.Void))
+	}
+
+}

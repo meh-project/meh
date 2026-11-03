@@ -1,0 +1,319 @@
+@mod object
+
+class coffSection
+{
+	address:int64
+	virtualSize:int64
+	offset:int64
+	size:int64
+	kind:int64
+}
+
+fn coffBits(machine:int64) int64
+{
+	if machine == 0x8664 or machine == 0xaa64 { ret 64 }
+	if machine == 0x14c or machine == 0x1c0 or machine == 0x1c4 { ret 32 }
+	ret 0
+}
+
+fn coffSections(r:objectReader, at:int64, count:int64) []coffSection
+{
+	out = new([]coffSection)
+	if !r.table(at, count, 40) { ret out }
+	for i = 0; i < count; i += 1
+	{
+		s = new coffSection
+		p = at + i * 40
+		s.virtualSize = r.n(p + 8, 4)
+		s.address = r.n(p + 12, 4)
+		s.size = r.n(p + 16, 4)
+		s.offset = r.n(p + 20, 4)
+		flags = r.n(p + 36, 4)
+		s.kind = KindData
+		if (flags & 0x20) != 0 { s.kind = KindText }
+		else if (flags & 0x80) != 0 { s.kind = KindBSS }
+		if s.offset != 0 { r.span(s.offset, s.size) }
+		else if s.kind != KindBSS and s.size != 0 { r.fail("missing COFF section data") }
+		append(out, s)
+	}
+	ret out
+}
+
+fn coffSectionName(r:objectReader, at:int64, strings:int64, strsize:int64) string
+{
+	name = r.name(at, 8, false)
+	data = strbytes(name)
+	if len(data) == 0 or data[0] != 47 { ret name }
+	start:int64 = 1; base:int64 = 10
+	if len(data) > 1 and data[1] == 47 { start = 2; base = 64 }
+	if len(data) == start { r.fail("invalid COFF section name"); ret "" }
+	index:int64 = 0
+	for i = start; i < len(data); i += 1
+	{
+		value = int64(data[i]); digit:int64 = -1
+		if base == 10 { if value >= 48 and value <= 57 { digit = value - 48 } }
+		else if value >= 65 and value <= 90 { digit = value - 65 }
+		else if value >= 97 and value <= 122 { digit = value - 97 + 26 }
+		else if value >= 48 and value <= 57 { digit = value - 48 + 52 }
+		else if value == 43 { digit = 62 }
+		else if value == 47 { digit = 63 }
+		if digit < 0 { r.fail("invalid COFF section name"); ret "" }
+		index = index * base + digit
+	}
+	if strings == 0 or index < 4 { r.fail("invalid COFF section name offset"); ret "" }
+	ret r.stringAt(strings, strsize, index)
+}
+
+fn coffPublishSections(r:objectReader, o:Object, sections:[]coffSection, table:int64, strings:int64, strsize:int64, image:bool)
+{
+	for i, input = sections
+	{
+		section = new Section
+		section.name = coffSectionName(r, table + i * 40, strings, strsize)
+		if r.err != nil { ret }
+		section.segment = ""; section.kind = input.kind
+		section.offset = input.offset; section.size = input.size
+		// PE stored extents exclude alignment padding and zero-filled tails.
+		if image and input.virtualSize < section.size { section.size = input.virtualSize }
+		if input.kind == KindBSS
+		{
+			section.offset = 0
+			if image { section.size = input.virtualSize }
+		}
+		append(o.sections, section)
+	}
+}
+
+fn parseCOFF(r:objectReader, o:Object, header:int64, image:bool)
+{
+	if !r.span(header, 20) { ret }
+	o.format = FormatCOFF
+	if image { o.format = FormatPE }
+	o.machine = r.n(header, 2)
+	o.bits = coffBits(o.machine)
+	if o.bits == 0 { r.fail("unsupported object format or COFF machine"); ret }
+	count = r.n(header + 2, 2)
+	symoff = r.n(header + 8, 4)
+	nsyms = r.n(header + 12, 4)
+	optional = r.n(header + 16, 2)
+	if !image and optional != 0 { r.fail("COFF optional header is unsupported"); ret }
+	table = header + 20 + optional
+	sections = coffSections(r, table, count)
+	if r.err != nil { ret }
+	strings:int64 = 0; strsize:int64 = 0
+	if symoff == 0
+	{
+		if nsyms != 0 { r.fail("missing COFF symbol table"); ret }
+	}
+	else
+	{
+		if !r.table(symoff, nsyms, 18) { ret }
+		strings = symoff + nsyms * 18
+		strsize = r.n(strings, 4)
+		if strsize < 4 or !r.span(strings, strsize) { r.fail("invalid COFF string table"); ret }
+	}
+	coffPublishSections(r, o, sections, table, strings, strsize, image)
+	if r.err != nil or symoff == 0 { ret }
+	entries = new(map[int64]bool)
+	weakTargets = new([]int64)
+	for i = 0; i < nsyms; i += 1
+	{
+		entries[i] = true
+		at = symoff + i * 18
+		s = new Symbol
+		if r.n(at, 4) == 0
+		{
+			index = r.n(at + 4, 4)
+			if index < 4 { r.fail("invalid COFF string index"); ret }
+			s.name = r.stringAt(strings, strsize, index)
+		}
+		else { s.name = r.name(at, 8, false) }
+		s.value = r.u(at + 8, 4)
+		section = r.n(at + 12, 2)
+		typ = r.n(at + 14, 2)
+		storage = r.n(at + 16, 1)
+		aux = r.n(at + 17, 1)
+		if aux >= nsyms - i { r.fail("invalid COFF auxiliary count"); ret }
+		s.external = storage == 2 or storage == 105
+		s.weak = storage == 105
+		if storage == 105
+		{
+			if aux != 1 or r.n(at + 18, 4) >= nsyms { r.fail("invalid COFF weak auxiliary entry"); ret }
+			append(weakTargets, r.n(at + 18, 4))
+		}
+		s.defined = section != 0
+		if section == 0
+		{
+			s.kind = KindUndefined
+			if s.value != uint(0) and storage == 2 { s.kind = KindCommon; s.defined = true; s.size = s.value }
+		}
+		else if section == 0xffff { s.kind = KindAbsolute }
+		else if section == 0xfffe { s.kind = KindFile }
+		else if section > count { r.fail("invalid COFF symbol section"); ret }
+		else
+		{
+			s.kind = sections[section - 1].kind
+			if (typ & 0x30) == 0x20 { s.kind = KindText }
+			if storage == 3 and aux > 0 and typ == 0 { s.kind = KindSection }
+			if storage == 2 and (typ & 0x30) == 0x20 and aux > 0 { s.size = r.u(at + 22, 4) }
+		}
+		if r.err != nil { ret }
+		objectAppend(r, o, s)
+		i += aux
+	}
+	for target = weakTargets { if !entries[target] { r.fail("COFF weak target points into auxiliary records"); ret } }
+}
+
+// peOffset maps only bytes actually present in the file, never zero-filled
+// virtual tails. Every directory walk is bounded by this mapping.
+fn peOffset(r:objectReader, sections:[]coffSection, headers:int64, address:int64, size:int64) int64
+{
+	if address >= 0 and address < headers and size <= headers - address
+	{
+		if r.span(address, size) { ret address }
+		ret 0
+	}
+	for s = sections
+	{
+		if address >= s.address and address - s.address < s.size and size <= s.size - (address - s.address)
+		{
+			at = s.offset + address - s.address
+			if r.span(at, size) { ret at }
+			ret 0
+		}
+	}
+	r.fail("invalid PE RVA")
+	ret 0
+}
+
+fn peName(r:objectReader, sections:[]coffSection, headers:int64, address:int64) string
+{
+	at = peOffset(r, sections, headers, address, 1)
+	stop:int64 = 0
+	if address < headers { stop = headers }
+	else
+	{
+		for s = sections
+		{
+			if address >= s.address and address - s.address < s.size { stop = s.offset + s.size; break }
+		}
+	}
+	ret r.name(at, stop - at, true)
+}
+
+fn parsePE(r:objectReader, o:Object)
+{
+	if !r.span(0, 64) { ret }
+	pe = r.n(60, 4)
+	if pe < 64 { r.fail("invalid PE header offset"); ret }
+	if r.n(pe, 4) != 0x4550 { r.fail("invalid PE signature"); ret }
+	parseCOFF(r, o, pe + 4, true)
+	if r.err != nil { ret }
+	header = pe + 24
+	optional = r.n(pe + 20, 2)
+	magic = r.n(header, 2)
+	directories:int64 = 96
+	if magic == 0x20b { directories = 112 }
+	else if magic != 0x10b { r.fail("unsupported PE optional header"); ret }
+	if optional < directories or !r.span(header, optional) { r.fail("truncated PE optional header"); ret }
+	if (magic == 0x20b and o.bits != 64) or (magic == 0x10b and o.bits != 32) { r.fail("inconsistent PE bit width"); ret }
+	count = r.n(header + directories - 4, 4)
+	if count > (optional - directories) / 8 { r.fail("invalid PE directory count"); ret }
+	headers = r.n(header + 60, 4)
+	if !r.span(0, headers) { ret }
+	sections = coffSections(r, header + optional, r.n(pe + 6, 2))
+	if count > 0
+	{
+		rva = r.n(header + directories, 4)
+		size = r.n(header + directories + 4, 4)
+		if rva != 0 { peExports(r, o, sections, headers, rva, size) }
+		else if size != 0 { r.fail("missing PE export directory") }
+	}
+	if count > 1 and r.err == nil
+	{
+		rva = r.n(header + directories + 8, 4)
+		size = r.n(header + directories + 12, 4)
+		if rva != 0 { peImports(r, o, sections, headers, rva, size) }
+		else if size != 0 { r.fail("missing PE import directory") }
+	}
+}
+
+fn peExports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rva:int64, size:int64)
+{
+	if size < 40 { r.fail("truncated PE exports"); ret }
+	at = peOffset(r, sections, headers, rva, size)
+	functions = r.n(at + 20, 4)
+	names = r.n(at + 24, 4)
+	if functions > len(r.data) / 4 or names > len(r.data) / 4 { r.fail("invalid PE export count"); ret }
+	values = peOffset(r, sections, headers, r.n(at + 28, 4), functions * 4)
+	strings = peOffset(r, sections, headers, r.n(at + 32, 4), names * 4)
+	ordinals = peOffset(r, sections, headers, r.n(at + 36, 4), names * 2)
+	named = new(map[int64]bool)
+	for i = 0; i < names and r.err == nil; i += 1
+	{
+		ordinal = r.n(ordinals + i * 2, 2)
+		if ordinal >= functions { r.fail("invalid PE export ordinal"); ret }
+		named[ordinal] = true
+		name = peName(r, sections, headers, r.n(strings + i * 4, 4))
+		peExport(r, o, sections, rva, size, at, name, r.n(values + ordinal * 4, 4))
+	}
+	base = r.n(at + 16, 4)
+	for i = 0; i < functions and r.err == nil; i += 1
+	{
+		if !named[i] { peExport(r, o, sections, rva, size, at, "#" + (base + i).str(), r.n(values + i * 4, 4)) }
+	}
+}
+
+fn peExport(r:objectReader, o:Object, sections:[]coffSection, rva:int64, size:int64, at:int64, name:string, value:int64)
+{
+	if value == 0 { ret }
+	s = new Symbol
+	s.name = name
+	s.value = uint(value)
+	s.defined = true
+	s.external = true
+	if value >= rva and value - rva < size { r.name(at + value - rva, size - (value - rva), true) }
+	else
+	{
+		for sec = sections
+		{
+			if value >= sec.address and value - sec.address < sec.virtualSize { s.kind = sec.kind; break }
+		}
+	}
+	objectAppend(r, o, s)
+}
+
+fn peImports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rva:int64, size:int64)
+{
+	at = peOffset(r, sections, headers, rva, size)
+	for i = 0; i + 20 <= size and r.err == nil; i += 20
+	{
+		p = at + i
+		lookup = r.n(p, 4)
+		dll = r.n(p + 12, 4)
+		iat = r.n(p + 16, 4)
+		if lookup == 0 and dll == 0 and iat == 0 and r.n(p + 4, 4) == 0 and r.n(p + 8, 4) == 0 { ret }
+		if dll == 0 or iat == 0 { r.fail("invalid PE import descriptor"); ret }
+		peName(r, sections, headers, dll)
+		if lookup == 0 { lookup = iat }
+		width = o.bits / 8
+		for j = 0; j <= len(r.data) / width and r.err == nil; j += 1
+		{
+			item = peOffset(r, sections, headers, lookup + j * width, width)
+			value = r.u(item, width)
+			if value == uint(0) { break }
+			s = new Symbol
+			s.external = true
+			s.kind = KindUndefined
+			if (value >> uint(o.bits - 1)) != uint(0) { s.name = "#" + int(value & uint(65535)).str() }
+			else
+			{
+				if value > uint(0xffffffff) { r.fail("invalid PE import name RVA"); ret }
+				peOffset(r, sections, headers, int(value), 2)
+				s.name = peName(r, sections, headers, int(value) + 2)
+			}
+			objectAppend(r, o, s)
+		}
+	}
+	if r.err == nil { r.fail("unterminated PE import directory") }
+}

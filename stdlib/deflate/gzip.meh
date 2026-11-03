@@ -1,0 +1,532 @@
+@mod deflate
+@inc io
+
+const dfdeflateMehLiteralStdlibGzipGzipMeh009:string = "gzip: invalid Huffman code"
+const dfdeflateMehLiteralStdlibGzipGzipMeh002:string = "gzip: compressed input exceeds the limit"
+const dfdeflateMehLiteralStdlibGzipGzipMeh007:string = "gzip: incomplete Huffman code"
+const dfdeflateMehLiteralStdlibGzipGzipMeh004:string = "gzip: invalid Huffman code length"
+const dfdeflateMehLiteralStdlibGzipGzipMeh003:string = "gzip: source returned an invalid byte count"
+const dfdeflateMehLiteralStdlibGzipGzipMeh008:string = "gzip: distance code used but none defined"
+const dfdeflateMehLiteralStdlibGzipGzipMeh005:string = "gzip: no Huffman codes"
+const dfdeflateMehLiteralStdlibGzipGzipMeh006:string = "gzip: over-subscribed Huffman code"
+const dfdeflateMehLiteralStdlibGzipGzipMeh001:string = "gzip: unexpected blockEnd of input"
+const dfdeflateGzipStreamBufferSize:int64 = 32768
+
+// BitReader reads gzip's LSB-first bit stream from a byte slice.
+class BitReader
+{
+	data:[]byte
+	pos:int64
+	acc:int64
+	nbits:int64
+	err:error
+	source:io.Reader
+	offset:int64
+	streamRead:int64
+	streamLimit:int64
+	streaming:bool
+	eof:bool
+	pending:error
+	fn init(data:[]byte, start:int64)
+	{
+		self.data = data
+		self.source = nil
+		self.pos = start
+		self.offset = 0
+		self.streamRead = 0
+		self.streamLimit = 0
+		self.streaming = false
+		self.eof = false
+		self.acc = 0
+		self.nbits = 0
+		self.err = nil
+		self.pending = nil
+	}
+	fn initStream(source:io.Reader, limit:int64)
+	{
+		self.data = bytes(dfdeflateGzipStreamBufferSize)
+		bytesSetlen(rawAddr(self.data), 0)
+		self.source = source
+		self.pos = 0
+		self.offset = 0
+		self.streamRead = 0
+		self.streamLimit = limit
+		self.streaming = true
+		self.eof = false
+		self.acc = 0
+		self.nbits = 0
+		self.err = nil
+		self.pending = nil
+	}
+	fn refill() error
+	{
+		if self.streaming == false
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh001)
+		}
+		if self.pending != nil { ret self.pending }
+		if self.eof
+		{
+			ret nil
+		}
+		if self.streamLimit >= 0 and self.streamRead == self.streamLimit
+		{
+			probe = bytes(1)
+			n, e = self.source.read(probe)
+			if n < 0 or n > 1 { ret error(dfdeflateMehLiteralStdlibGzipGzipMeh003) }
+			if n > 0
+			{
+				ret error(dfdeflateMehLiteralStdlibGzipGzipMeh002)
+			}
+			if e != nil { ret e }
+			self.eof = true
+			ret nil
+		}
+		self.offset = self.offset + len(self.data)
+		bytesSetlen(rawAddr(self.data), dfdeflateGzipStreamBufferSize)
+		want = len(self.data)
+		if self.streamLimit >= 0 and self.streamLimit - self.streamRead < want
+		{
+			want = self.streamLimit - self.streamRead
+			bytesSetlen(rawAddr(self.data), want)
+		}
+		n, e = self.source.read(self.data)
+		if n < 0 or n > want
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh003)
+		}
+		if e != nil
+		{
+			if n == 0 { ret e }
+			self.pending = e
+		}
+		self.streamRead = self.streamRead + n
+		bytesSetlen(rawAddr(self.data), n)
+		self.pos = 0
+		if n == 0
+		{
+			self.eof = true
+		}
+		ret nil
+	}
+	fn hasByte() bool
+	{
+		if self.pos < len(self.data)
+		{
+			ret true
+		}
+		if self.streaming == false or self.eof
+		{
+			ret false
+		}
+		e = self.refill()
+		if e != nil
+		{
+			self.err = e
+			ret false
+		}
+		ret self.pos < len(self.data)
+	}
+	fn byte() int64, error
+	{
+		if self.hasByte() == false
+		{
+			if self.err != nil
+			{
+				ret 0, self.err
+			}
+			ret 0, error(dfdeflateMehLiteralStdlibGzipGzipMeh001)
+		}
+		v = int(self.data[self.pos])
+		self.pos = self.pos + 1
+		ret v, nil
+	}
+	fn bits(n:int64) int64
+	{
+		for self.nbits < n
+		{
+			v, e = self.byte()
+			if e != nil
+			{
+				if self.err == nil
+				{
+					self.err = e
+				}
+				ret 0
+			}
+			self.acc = self.acc | (v << self.nbits)
+			self.nbits = self.nbits + 8
+		}
+		v = self.acc & ((1 << n) - 1)
+		self.acc = self.acc >> n
+		self.nbits = self.nbits - n
+		ret v
+	}
+	fn align()
+	{
+		self.acc = 0
+		self.nbits = 0
+	}
+	// Bits provides a standard-library operation.
+	fn Bits(n:int64) int64 { ret self.bits(n) }
+	// Error provides a standard-library operation.
+	fn Error() error { ret self.err }
+}
+
+fn HuffmanSymbol(symbols:[]byte, index:int64) int64
+{
+	items = rawLoadPtr(rawAddr(symbols), 24)
+	ret rawLoad32(items, index * 2) & 0xFFFF
+}
+
+// Huffman holds a canonical Huffman code: per-length counts and the symbols
+// in canonical order, built from a list of code lengths. decode reads one
+// symbol, returning -1 and setting err on failure or when the bit reader has
+// already recorded an error.
+class Huffman
+{
+	count:[]int64
+	symbols:[]byte
+	table:[]byte
+	single:bool
+	empty:bool
+	err:error
+	fn build(lengths:[]int64, allowEmpty:bool) error
+	{
+		self.count = new([]int64)
+		for i = 0; i < 16; i += 1
+		{
+			append(self.count, 0)
+		}
+		used = 0
+		for i = 0; i < len(lengths); i += 1
+		{
+			l = lengths[i]
+			if l < 0 or l > 15
+			{
+				ret error(dfdeflateMehLiteralStdlibGzipGzipMeh004)
+			}
+			if l > 0
+			{
+				self.count[l] = self.count[l] + 1
+				used = used + 1
+			}
+		}
+		if used == 0
+		{
+			if allowEmpty
+			{
+				self.empty = true
+				ret nil
+			}
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh005)
+		}
+		left = 1
+		for l = 1; l <= 15; l += 1
+		{
+			left = left << 1
+			left = left - self.count[l]
+			if left < 0
+			{
+				ret error(dfdeflateMehLiteralStdlibGzipGzipMeh006)
+			}
+		}
+		// The spec permits a single distance code of length one (with one
+		// unused code); any other incomplete set is invalid.
+		if used == 1 and self.count[1] == 1
+		{
+			self.single = true
+		}
+		else if left != 0
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh007)
+		}
+		// Fill canonical codes directly into every matching nine-bit prefix.
+		// A zero-length primary entry can point to a long-code subtable.
+		self.table = bytes(512 * 2 + 2)
+		tableItems = rawLoadPtr(rawAddr(self.table), 24)
+		self.symbols = bytes(len(lengths) * 2 + 2)
+		symbolItems = rawLoadPtr(rawAddr(self.symbols), 24)
+		symbolPos:int64 = 0
+		longCodes = false
+		code:int64 = 0
+		for l = 1; l <= 15; l += 1
+		{
+			for i = 0; i < len(lengths); i += 1
+			{
+				if lengths[i] == l
+				{
+					rawStore8(symbolItems, symbolPos * 2, i & 0xFF)
+					rawStore8(symbolItems, symbolPos * 2 + 1, i >> 8)
+					symbolPos = symbolPos + 1
+					if l <= 9
+					{
+						prefix = ReverseN(code, l)
+						entry = (i + 1) * 16 + l
+						for prefix < 512
+						{
+							rawStore8(tableItems, prefix * 2, entry & 0xFF)
+							rawStore8(tableItems, prefix * 2 + 1, entry >> 8)
+							prefix += 1 << l
+						}
+					}
+					else { longCodes = true }
+					code += 1
+				}
+			}
+			code = code << 1
+		}
+		if longCodes { self.table = HuffmanBuildLong(self.table, self.symbols, self.count) }
+		ret nil
+	}
+	fn decode(br:BitReader) int64
+	{
+		if self.empty
+		{
+			if self.err == nil
+			{
+				self.err = error(dfdeflateMehLiteralStdlibGzipGzipMeh008)
+			}
+			ret -1
+		}
+		if self.single
+		{
+			// A single code of length one still occupies one bit in the
+			// stream (the sole code is 0, with one unused code), so consume
+			// it before returning the only symbol.
+			br.bits(1)
+			ret HuffmanSymbol(self.symbols, 0)
+		}
+		tableItems = rawLoadPtr(rawAddr(self.table), 24)
+		entry = rawLoad32(tableItems, (br.acc & 0x1FF) * 2) & 0xFFFF
+		if (entry & 15) != 0 and (entry & 15) <= br.nbits
+		{
+			n = entry & 15
+			br.acc = br.acc >> n
+			br.nbits = br.nbits - n
+			ret entry / 16 - 1
+		}
+		for br.nbits < 9
+		{
+			if br.hasByte() == false
+			{
+				if br.err == nil { br.err = error(dfdeflateMehLiteralStdlibGzipGzipMeh001) }
+				self.err = br.err
+				ret -1
+			}
+			v = int(br.data[br.pos])
+			br.pos = br.pos + 1
+			br.acc = br.acc | (v << br.nbits)
+			br.nbits = br.nbits + 8
+			entry = rawLoad32(tableItems, (br.acc & 0x1FF) * 2) & 0xFFFF
+			if (entry & 15) != 0 and (entry & 15) <= br.nbits
+			{
+				n = entry & 15
+				br.acc = br.acc >> n
+				br.nbits = br.nbits - n
+				ret entry / 16 - 1
+			}
+		}
+		longSymbol = HuffmanDecodeLong(tableItems, rawAddr(br))
+		if longSymbol >= 0 { ret longSymbol }
+		code = 0
+		first = 0
+		index = 0
+		for l = 1; l <= 15; l += 1
+		{
+			if br.nbits == 0
+			{
+				if br.hasByte() == false
+				{
+					if br.err == nil { br.err = error(dfdeflateMehLiteralStdlibGzipGzipMeh001) }
+					self.err = br.err
+					ret -1
+				}
+				br.acc = int(br.data[br.pos])
+				br.pos = br.pos + 1
+				br.nbits = 8
+			}
+			b = br.acc & 1
+			br.acc = br.acc >> 1
+			br.nbits = br.nbits - 1
+			code = code | b
+			cnt = self.count[l]
+			if code - first < cnt
+			{
+				ret HuffmanSymbol(self.symbols, index + code - first)
+			}
+			index = index + cnt
+			first = first + cnt
+			first = first << 1
+			code = code << 1
+		}
+		if self.err == nil
+		{
+			self.err = error(dfdeflateMehLiteralStdlibGzipGzipMeh009)
+		}
+		ret -1
+	}
+}
+
+// Extend the primary table only when long codes exist. Each root prefix gets
+// a subtable sized for its longest suffix, plus one packed offset/width word.
+fn HuffmanBuildLong(table:[]byte, symbols:[]byte, counts:[]int64) []byte
+{
+	root = rawLoadPtr(rawAddr(table), 24)
+	widths = bytes(512)
+	widthItems = rawLoadPtr(rawAddr(widths), 24)
+	groups:int64 = 0
+	code:int64 = 0
+	for length = 1; length <= 15; length += 1
+	{
+		for which = 0; which < counts[length]; which += 1
+		{
+			if length > 9
+			{
+				prefix = ReverseN(code, length) & 511
+				group = (rawLoad32(root, prefix * 2) & 0xFFFF) >> 4
+				if group == 0
+				{
+					groups += 1
+					group = groups
+					rawStore8(root, prefix * 2, (group << 4) & 0xFF)
+					rawStore8(root, prefix * 2 + 1, group >> 4)
+				}
+				rawStore8(widthItems, group - 1, length - 9)
+			}
+			code += 1
+		}
+		code = code << 1
+	}
+	entries:int64 = 0
+	for group = 0; group < groups; group += 1
+	{
+		entries += 1 << rawLoad8(widthItems, group)
+	}
+	tail = 1024 + groups * 4
+	expanded = bytes(tail + entries * 4)
+	items = rawLoadPtr(rawAddr(expanded), 24)
+	for offset = 0; offset < 1024; offset += 8
+	{
+		rawStore64(items, offset, rawLoad64(root, offset))
+	}
+	for group = 0; group < groups; group += 1
+	{
+		width = rawLoad8(widthItems, group)
+		rawStore32(items, 1024 + group * 4, (tail << 4) | width)
+		tail += (1 << width) * 4
+	}
+	code = 0
+	index:int64 = 0
+	for length = 1; length <= 15; length += 1
+	{
+		for which = 0; which < counts[length]; which += 1
+		{
+			if length > 9
+			{
+				reversed = ReverseN(code, length)
+				group = (rawLoad32(items, (reversed & 511) * 2) & 0xFFFF) >> 4
+				descriptor = rawLoad32(items, 1024 + (group - 1) * 4)
+				limit = 1 << (descriptor & 15)
+				entry = (HuffmanSymbol(symbols, index) + 1) * 16 + length
+				for suffix = reversed >> 9; suffix < limit; suffix += 1 << (length - 9)
+				{
+					rawStore32(items, (descriptor >> 4) + suffix * 4, entry)
+				}
+			}
+			code += 1
+			index += 1
+		}
+		code = code << 1
+	}
+	ret expanded
+}
+
+// A zero low nibble marks a subtable rather than a decoded symbol. Refill one
+// byte at a time and test after each byte, so no whole trailer byte is consumed
+// speculatively. An exhausted input buffer falls back to the checked reader.
+fn HuffmanDecodeLong(items:uint64, braddr:uint64) int64
+{
+	nbits = rawLoad64(braddr, 32)
+	if nbits < 9 { ret -2 }
+	acc = rawLoad64(braddr, 24)
+	root = rawLoad32(items, (acc & 511) * 2) & 0xFFFF
+	if root == 0 or (root & 15) != 0 { ret -2 }
+	descriptor = rawLoad32(items, 1024 + ((root >> 4) - 1) * 4)
+	width = descriptor & 15
+	mask = (1 << width) - 1
+	data = rawLoadPtr(braddr, 8)
+	dataItems = rawLoadPtr(data, 24)
+	dataLength = rawLoad64(data, 8)
+	pos = rawLoad64(braddr, 16)
+	for
+	{
+		entry = rawLoad32(items, (descriptor >> 4) + ((acc >> 9) & mask) * 4)
+		n = entry & 15
+		if n != 0 and n <= nbits
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, acc >> n)
+			rawStore64(braddr, 32, nbits - n)
+			ret entry / 16 - 1
+		}
+		if nbits >= 9 + width or pos >= dataLength { break }
+		acc = acc | (rawLoad8(dataItems, pos) << nbits)
+		pos += 1
+		nbits += 8
+	}
+	rawStore64(braddr, 16, pos)
+	rawStore64(braddr, 24, acc)
+	rawStore64(braddr, 32, nbits)
+	ret -2
+}
+
+
+// huffmanDecodeFast handles the common table-hit path without passing the
+// reference-counted reader and tree objects through every decoded symbol. The
+// class and list offsets mirror the layouts emitted by the compiler: reader
+// data/position/accumulator/bits are at 8/16/24/32, and the tree table is at
+// 24 with list items at 24. A negative sentinel leaves the reader primed for
+// Huffman.decode's complete long-code and error handling.
+fn HuffmanDecodeFast(haddr:uint64, braddr:uint64) int64
+{
+	data = rawLoadPtr(braddr, 8)
+	pos = rawLoad64(braddr, 16)
+	acc = rawLoad64(braddr, 24)
+	nbits = rawLoad64(braddr, 32)
+	table = rawLoadPtr(haddr, 24)
+	if table == 0 { ret -2 }
+	items = rawLoadPtr(table, 24)
+	entry = rawLoad32(items, (acc & 0x1FF) * 2) & 0xFFFF
+	if (entry & 15) != 0 and (entry & 15) <= nbits
+	{
+		n = entry & 15
+		rawStore64(braddr, 24, acc >> n)
+		rawStore64(braddr, 32, nbits - n)
+		ret entry / 16 - 1
+	}
+	dataLength = rawLoad64(data, 8)
+	dataItems = rawLoadPtr(data, 24)
+	for nbits < 9 and pos < dataLength
+	{
+		acc = acc | (rawLoad8(dataItems, pos) << nbits)
+		pos = pos + 1
+		nbits = nbits + 8
+		entry = rawLoad32(items, (acc & 0x1FF) * 2) & 0xFFFF
+		if (entry & 15) != 0 and (entry & 15) <= nbits
+		{
+			n = entry & 15
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, acc >> n)
+			rawStore64(braddr, 32, nbits - n)
+			ret entry / 16 - 1
+		}
+	}
+	rawStore64(braddr, 16, pos)
+	rawStore64(braddr, 24, acc)
+	rawStore64(braddr, 32, nbits)
+	ret HuffmanDecodeLong(items, braddr)
+}
+
+// ByteValues is the identity map int -> byte, used to store decoded byte
+// values (0-255) into a []byte; the language has no int-to-byte cast.

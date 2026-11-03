@@ -1,0 +1,166 @@
+@mod mehc
+@dot os
+@dot strings
+@inc darwinlink
+@inc macholink
+
+// A driver plan belongs to one build. Its command is the selected driver's
+// expansion, including implicit SDK libraries, runtime archives and plug-ins.
+class DarwinDriverPlan
+{
+	policy:string
+	arguments:[]string
+	configuration:[]string
+	input:string
+	output:string
+}
+
+fn darwinDriverPolicy(arguments:[]string) string
+{
+	policy = ""
+	for argument = arguments { policy += cacheField(argument) }
+	ret policy
+}
+
+// Clang prints one quoted command for an object-only link. Multiple commands,
+// diagnostics, response files and unfamiliar output cannot justify cache reuse.
+fn parseDarwinDriverPlan(trace:string, input:string, output:string) DarwinDriverPlan
+{
+	plan = new DarwinDriverPlan; plan.configuration = new([]string)
+	plan.input = input; plan.output = output
+	for raw = Split(trace, "\n")
+	{
+		line = Trim(raw); if len(line) == 0 { continue }
+		if HasPrefix(line, "Configuration file: ")
+		{
+			path = line[len("Configuration file: "):]
+			if len(path) == 0 { ret nil }
+			append(plan.configuration, path); continue
+		}
+		if HasPrefix(line, "\"")
+		{
+			if plan.arguments != nil { ret nil }
+			arguments, e = darwinlink.SplitFlags(line)
+			if e != nil or len(arguments) < 2 { ret nil }
+			plan.arguments = arguments; continue
+		}
+		if Contains(line, "clang version ") or HasPrefix(line, "Target: ") or HasPrefix(line, "Thread model: ") or HasPrefix(line, "InstalledDir: ") { continue }
+		ret nil
+	}
+	if plan.arguments == nil { ret nil }
+	inputs:int64 = 0; outputs:int64 = 0
+	for i = 1; i < len(plan.arguments); i += 1
+	{
+		argument = plan.arguments[i]
+		if argument == input { inputs += 1 }
+		if argument == output
+		{
+			if plan.arguments[i - 1] != "-o" { ret nil }
+			outputs += 1
+		}
+		if HasPrefix(argument, "@") and plan.arguments[i - 1] != "-rpath" and plan.arguments[i - 1] != "-install_name" { ret nil }
+	}
+	if inputs != 1 or outputs != 1 { ret nil }
+	ret plan
+}
+
+fn darwinDriverArguments(o:BuildOptions, triple:string, links:[]LinkDirective, dynlibs:[]string, logicalOutput:string, input:string, output:string) []string, error
+{
+	if o.sharedLibrary
+	{
+		ret sharedLibraryLinkArguments(o, triple, input, new([]string), links, dynlibs, logicalOutput, output, o.nativeCpp)
+	}
+	ret executableDriverLinkArguments(o, findLinkCompiler(), triple, [input], links, dynlibs, output, o.nativeCpp, hasSanitizer(o, "thread")), nil
+}
+
+fn darwinDriverProviderIdentity(o:BuildOptions, triple:string, links:[]LinkDirective, dynlibs:[]string, logicalOutput:string, files:macholink.DarwinInputFiles) string, bool
+{
+	workspace = buildWorkspace()
+	if Mkdirall(workspace, 0o755) != nil { ret "", false }
+	defer cleanupBuildWorkspace(workspace)
+	input = workspace + "/input.o"; output = workspace + "/meh_link"
+	if Writefile(input, "") != nil { ret "", false }
+	arguments, e = darwinDriverArguments(o, triple, links, dynlibs, logicalOutput, input, output)
+	if e != nil { ret "", false }
+	for argument = arguments
+	{
+		// A dry run must not turn an explicitly non-executing driver request
+		// into a real link merely because it printed one plausible command.
+		if argument == "-###" or argument == "--version" or argument == "--help" or argument == "-help" or argument == "-fsyntax-only" or argument == "-c" or argument == "-S" or argument == "-E" { ret "", false }
+		// Explicit LTO policy must keep the original driver and its plug-in.
+		if argument == "-lto_library" or argument == "-mllvm" or argument == "-flto" or HasPrefix(argument, "-flto=") { ret "", false }
+		if HasPrefix(argument, "-Wl,")
+		{
+			for flag = Split(argument[4:], ",") { if flag == "-lto_library" or flag == "-mllvm" { ret "", false } }
+		}
+	}
+	probe = new([]string); for argument = arguments { append(probe, argument) }; append(probe, "-###")
+	stdout, stderr, code, runError = runCmd(probe)
+	if len(runError) > 0 or code != "0" or len(stdout) > 0 { ret "", false }
+	plan = parseDarwinDriverPlan(stderr, input, output)
+	if plan == nil { ret "", false }
+	if !knownDarwinLinker(plan.arguments[0]) { ret "", false }
+	plan.policy = darwinDriverPolicy(arguments)
+	state = new DarwinProviderIdentity(files)
+	state.identity = cacheField("darwin-driver-native-plan-v2")
+	state.liveToolFile(plan.arguments[0])
+	for path = plan.configuration { state.toolFile(path) }
+	// Stable markers retain argument order without keying temporary workspaces.
+	normalized = new([]string); nativeArguments = new([]string); sysroot = ""; operands:int64 = 0
+	for i = 0; i < len(plan.arguments); i += 1
+	{
+		argument = plan.arguments[i]
+		// The provider traversal below admits only native objects/archives.
+		// Their link needs no LTO plug-in or LTO-only LLVM option. Keeping
+		// those flags makes Apple ld spawn an unattested LTO helper even for
+		// native inputs. Unmodelled/bitcode inputs retain the original driver.
+		if operands == 0 and (argument == "-lto_library" or (argument == "-mllvm" and i + 1 < len(plan.arguments) and plan.arguments[i + 1] == "-enable-linkonceodr-outlining"))
+		{
+			if i + 1 >= len(plan.arguments) { ret "", false }
+			i += 1; continue
+		}
+		if operands > 0 { operands -= 1 }
+		else
+		{
+			operands = darwinlink.OptionOperands(argument)
+			if argument == "-mllvm" { operands = 1 }
+		}
+		append(nativeArguments, argument)
+		if argument == input { continue }
+		if argument == output { argument = "/__meh_cache_output__" }
+		if argument == "-syslibroot"
+		{
+			if i + 1 >= len(plan.arguments) { ret "", false }
+			sysroot = plan.arguments[i + 1]
+		}
+		append(normalized, argument)
+	}
+	if len(sysroot) == 0 { ret "", false }
+	identity, reusable = darwinProviderArgumentsIdentity(o, triple, normalized, files, sysroot)
+	if !reusable or !state.cacheable or !files.complete or (o.toolInputs != nil and !o.toolInputs.complete) { o.darwinSearchInputs = nil; ret "", false }
+	plan.arguments = nativeArguments
+	o.darwinDriverPlan = plan
+	ret state.identity + cacheField(identity), true
+}
+
+// Changed post-optimisation requirements (notably an implicit TSAN reference)
+// still use the original driver. Such an output must not publish the old key.
+fn applyDarwinDriverPlan(o:BuildOptions, policy:[]string, objects:[]string, output:string, fallback:[]string) []string
+{
+	plan = o.darwinDriverPlan
+	if plan == nil { ret fallback }
+	if darwinDriverPolicy(policy) != plan.policy
+	{
+		o.cacheOutput = nil
+		o.darwinSearchInputs = nil
+		ret fallback
+	}
+	arguments = new([]string)
+	for argument = plan.arguments
+	{
+		if argument == plan.input { for path = objects { append(arguments, path) } }
+		else if argument == plan.output { append(arguments, output) }
+		else { append(arguments, argument) }
+	}
+	ret arguments
+}

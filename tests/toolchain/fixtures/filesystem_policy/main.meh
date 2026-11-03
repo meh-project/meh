@@ -1,0 +1,408 @@
+@inc os
+@inc fs
+@inc io
+@inc test
+
+// Dependency-only syscall and raw-memory spies; production helper bodies are
+// extracted by filesystem_policy_test.sh. No fork, signal or socket is used.
+const SyscallOpen:uint64 = 201
+mut SyscallOpenat:uint64
+const SyscallFchmodat:uint64 = 202
+mut SyscallChmod:uint64 = 203
+const SyscallFcntl:uint64 = 204
+const SyscallChdir:uint64 = 205
+const SyscallUnlink:uint64 = 206
+mut SyscallUnlinkat:uint64
+const SyscallRmdir:uint64 = 207
+const SyscallRename:uint64 = 208
+mut SyscallRenameat:uint64
+const SyscallMkdir:uint64 = 209
+mut SyscallMkdirat:uint64
+const SyscallSymlink:uint64 = 210
+mut SyscallSymlinkat:uint64
+mut SyscallFaccessat:uint64
+const SyscallAccess:uint64 = 211
+mut SyscallGetcwd:uint64 = 212
+const SyscallRead:uint64 = 213
+const SyscallWrite:uint64 = 214
+const FcntlGetpath:uint64 = 50
+const FcntlSetFd:uint64 = 2
+const FdCloseOnExec:uint64 = 1
+const AtFdcwd:int64 = -100
+const OpenRead:uint64 = 0
+const OpenWrite:uint64 = 1
+const OpenReadWrite:uint64 = 2
+const OpenCreate:uint64 = 4
+const OpenTruncate:uint64 = 8
+const OpenAppend:uint64 = 16
+const OpenExclusive:uint64 = 32
+mut OpenCloseOnExec:uint64 = 16777216
+mut pathCalls:int64
+mut pathFlags:uint64
+mut pathFcntlError:int64
+mut pathOpenError:int64
+mut pathClosed:int64
+mut pathGate:int64
+mut pathLocks:int64
+mut pathBadGate:bool
+mut nativePath:string
+mut nativeOther:string
+mut nilLoad:bool
+@unsafe
+fn pathLoadPtr(header:uint64, offset:int64) uint64
+{
+	if header == 0 { nilLoad = true; ret 0 }
+	ret rawLoadPtr(header, offset)
+}
+@unsafe
+fn cString(pointer:uint64) string
+{
+	if pointer == 0 { ret "<nil>" }
+	out = bytes(0)
+	for i = 0; i < 1024; i += 1
+	{
+		value = rawLoad8(pointer, i)
+		if value == 0 { break }
+		append(out, byte(value))
+	}
+	ret str(out)
+}
+fn pathSyscall(n:uint64, a:uint64, b:uint64, c:uint64, d:uint64, e:uint64, f:uint64) int64
+{
+	pathCalls += 1
+	if n == SyscallFcntl { ret pathFcntlError }
+	if n == SyscallRead or n == SyscallWrite { ret 0 }
+	if n == SyscallOpen or (SyscallOpenat != 0 and n == SyscallOpenat)
+	{
+		if n == SyscallOpen { nativePath = cString(a); pathFlags = b }
+		else { nativePath = cString(b); pathFlags = c }
+		if pathOpenError != 0 { ret pathOpenError }
+		ret 7
+	}
+	nativePath = cString(a)
+	if n == SyscallRename or n == SyscallSymlink { nativeOther = cString(b) }
+	ret 0
+}
+fn pathError(result:int64) error
+{
+	if result < 0 { ret error("errno " + result.str()) }
+	ret nil
+}
+fn pathClose(fd:int64) error { pathClosed += 1; ret nil }
+fn pathLock() { if pathGate != 0 { pathBadGate = true }; pathGate += 1; pathLocks += 1 }
+fn pathUnlock() { pathGate -= 1; if pathGate != 0 { pathBadGate = true } }
+mut nilHeaderReads:int64
+@unsafe
+fn nilProofLoad(pointer:uint64, offset:int64) int64
+{
+	if pointer == 0 { nilHeaderReads += 1; ret 0 }
+	ret rawLoad64(pointer, offset)
+}
+mut cwdCalls:int64
+mut cwdFrees:int64
+mut cwdInterrupt:bool
+mut cwdCloseError:bool
+fn cwdAlloc(size:int64) uint64 { ret 100 }
+fn cwdFree(pointer:uint64) { cwdFrees += 1 }
+fn cwdSyscall(n:uint64, a:uint64, b:uint64, c:uint64, d:uint64, e:uint64, f:uint64) int64
+{
+	cwdCalls += 1
+	if n == SyscallGetcwd
+	{
+		if cwdInterrupt { cwdInterrupt = false; ret -4 }
+		if b < 512 { ret -34 }
+		ret 300
+	}
+	ret 0
+}
+fn cwdClose(fd:int64) error { if cwdCloseError { ret error("close failure") }; ret nil }
+fn cwdString(pointer:uint64, capacity:int64) string { ret "/model/cwd" }
+mut inputData:[]byte
+mut inputPos:int64
+mut readCalls:int64
+mut readQuota:int64
+mut readTerminal:error
+mut writeQuota:int64
+mut writeTerminal:error
+mut outputData:string
+mut closeTerminal:error
+mut closes:[]int64
+mut seeks:int64
+mut flushes:int64
+fn fileReset(text:string)
+{
+	inputData = strbytes(text); inputPos = 0; readCalls = 0; readQuota = 0
+	writeQuota = 2; outputData = ""; closes = new([]int64); seeks = 0; flushes = 0
+	readTerminal = nil; writeTerminal = nil; closeTerminal = nil
+}
+@unsafe
+fn fileRead(fd:int64, buf:[]byte) int64, error
+{
+	readCalls += 1
+	count = len(inputData) - inputPos
+	if count > cap(buf) { count = cap(buf) }
+	if readQuota > 0 and count > readQuota { count = readQuota }
+	fileSetLen(buf, count)
+	for i = 0; i < count; i += 1 { buf[i] = inputData[inputPos + i] }
+	inputPos += count
+	ret count, readTerminal
+}
+fn fileWrite(fd:int64, data:[]byte) int64, error { ret fileWriteStr(fd, str(data)) }
+fn fileWriteStr(fd:int64, value:string) int64, error
+{
+	count = len(value)
+	if count > writeQuota { count = writeQuota }
+	if count >= 0 { outputData += str(strbytes(value), 0, count) }
+	ret count, writeTerminal
+}
+fn fileSeek(fd:int64, off:int64, whence:int64) int64, error { seeks += 1; ret off, nil }
+fn fileFlush(fd:int64) error { flushes += 1; ret nil }
+fn fileClose(fd:int64) error { append(closes, fd); ret closeTerminal }
+fn fileOpen(path:string, mode:string, perm:int64) ProbeFile, error { ret new ProbeFile(7, path), nil }
+fn fileDescriptorInfo(fd:int64, name:string) ProbeInfo, error { ret new ProbeInfo(name), nil }
+@unsafe
+fn fileSetLen(buf:[]byte, count:int64) { bytesSetlen(rawAddr(buf), count) }
+class ErrorCountReader
+{
+	prefix:int64
+	count:int64
+	terminal:error
+	fn init(prefix:int64, count:int64, terminal:error) { self.prefix = prefix; self.count = count; self.terminal = terminal }
+	fn read(buf:[]byte) int64, error
+	{
+		if self.prefix > 0 { buf[0] = 65; self.prefix -= 1; ret 1, nil }
+		ret self.count, self.terminal
+	}
+}
+const StatTypeMask:int64 = 0o170000
+const StatTypeDirectory:int64 = 0o040000
+const StatTypeRegular:int64 = 0o100000
+const SyscallStat64:uint64 = 221
+const SyscallStatx:uint64 = 222
+const SyscallFstatat:uint64 = 223
+const StatxBasicStats:uint64 = 2047
+const DarwinStatModeOffset:int64 = 4
+const DarwinStatSizeOffset:int64 = 96
+const DarwinStatMtimeOffset:int64 = 48
+const StatxModeOffset:int64 = 28
+const StatxSizeOffset:int64 = 40
+const StatxMtimeOffset:int64 = 112
+mut metaBytes:[]byte
+mut metaLive:int64
+mut metaBad:bool
+mut metaMask:uint64
+mut metaOperation:uint64
+mut metaDescriptor:uint64
+mut metaDescriptorFlags:uint64
+mut metaDescriptorBuffer:uint64
+mut metaFailure:bool
+mut metaEmptyPointer:uint64
+mut metaEmptyValue:int64
+fn metaAlloc(size:int64) uint64
+{
+	metaLive += 1
+	if size == 1 { metaEmptyValue = -1; ret 3000 }
+	ret 2000
+}
+fn metaFree(pointer:uint64) { if pointer != 2000 and pointer != 3000 { metaBad = true }; metaLive -= 1 }
+fn metaStore8(pointer:uint64, offset:int64, value:int64)
+{
+	if pointer != 3000 or offset != 0 { metaBad = true }
+	metaEmptyValue = value
+}
+fn metaLoad(pointer:uint64, offset:int64, width:int64) int64
+{
+	if pointer != 2000 or offset < 0 or offset + width > len(metaBytes) { metaBad = true; ret 0 }
+	value:uint64 = 0
+	for i = 0; i < width; i += 1 { value |= uint(metaBytes[offset + i]) << uint(i * 8) }
+	ret int(value)
+}
+fn metaLoad16(pointer:uint64, offset:int64) int64 { ret metaLoad(pointer, offset, 2) }
+fn metaLoad32(pointer:uint64, offset:int64) int64 { ret metaLoad(pointer, offset, 4) }
+fn metaLoad64(pointer:uint64, offset:int64) int64 { ret metaLoad(pointer, offset, 8) }
+fn metaSyscall(n:uint64, a:uint64, b:uint64, c:uint64, d:uint64, e:uint64, f:uint64) int64
+{
+	pathCalls += 1
+	metaOperation = n; metaDescriptor = a; metaDescriptorBuffer = b; metaDescriptorFlags = c
+	if n == SyscallStatx
+	{
+		metaMask = d
+		if c == 0x1000
+		{
+			metaEmptyPointer = b
+			if b != 3000 or metaEmptyValue != 0 { metaBad = true }
+		}
+	}
+	if metaFailure { ret -5 }
+	ret 0
+}
+const SyscallIoctl:uint64 = 241
+const IoctlIsattyRequest:uint64 = 1
+const IoctlWinsizeRequest:uint64 = 2
+const IoctlTermiosGet:uint64 = 3
+const IoctlTermiosSet:uint64 = 4
+const TermiosSize:int64 = 72
+mut terminalCalls:int64
+@unsafe
+fn terminalSyscall(n:uint64, a:uint64, b:uint64, c:uint64, d:uint64, e:uint64, f:uint64) int64
+{
+	terminalCalls += 1
+	if b != IoctlTermiosSet { rawStore64(c, 0, 0) }
+	ret 0
+}
+mut embeddedEntry:ProbeEmbeddedFile
+fn probeEmbedFind(path:string) ProbeEmbeddedFile { ret embeddedEntry }
+fn probeEmbedCRC(data:[]byte) uint64 { ret 0 }
+fn main()
+{
+	t = new test.Tester
+	nul = str([byte(0)], 0, 1)
+	for bad = ["prefix" + nul + "suffix", nul, "prefix" + nul]
+	{
+		pathCases(t, bad)
+	}
+	pathCases(t, nil)
+	for at = [false, true]
+	{
+		SyscallOpenat = 0; if at { SyscallOpenat = 251 }
+		for closeFlag = [uint64(0), 16777216]
+		{
+			OpenCloseOnExec = closeFlag; pathClosed = 0; pathLocks = 0
+			fd, e = proofSyscallOpenFd("valid", "r", 0)
+			t.expect(e == nil and fd == 7 and pathFlags == 0 and pathLocks == 0, "raw OpenFd preserves inheritance")
+			fd, e = proofSyscallOpenPrivateFd("valid", "r", 0)
+			t.expect(e == nil and fd == 7 and pathFlags == closeFlag and ((closeFlag == 0 and pathLocks == 1) or (closeFlag != 0 and pathLocks == 0)), "private open atomic or gated CLOEXEC")
+			_, errno = proofSyscallCreateExclusive("valid", 0o600)
+			t.expect(errno == 0 and (pathFlags & OpenExclusive) != 0, "exclusive create remains exclusive")
+		}
+	}
+	SyscallOpenat = 0; OpenCloseOnExec = 0; pathFcntlError = -9; pathClosed = 0
+	fd, e = proofSyscallOpenPrivateFd("valid", "r", 0)
+	t.expect(e != nil and fd == -1 and pathClosed == 1 and pathGate == 0, "fallback CLOEXEC failure closes selected descriptor")
+	pathFcntlError = 0; pathOpenError = -13; pathClosed = 0
+	_, errno = proofSyscallCreateExclusive("valid", 0o600)
+	t.expect(errno == 13 and pathClosed == 0 and pathGate == 0 and !pathBadGate, "open failure preserves errno and releases gate")
+	pathOpenError = 0; OpenCloseOnExec = 16777216
+	data:[]byte; text:string = nil; nilHeaderReads = 0; nilLoad = false
+	_, e = proofSyscallRead(7, data); t.expect(e == nil, "nil read is empty")
+	_, e = proofSyscallWrite(7, data); t.expect(e == nil, "nil byte write is empty")
+	_, e = proofSyscallWriteStr(7, text); t.expect(e == nil and nilHeaderReads == 0 and !nilLoad, "nil writes never dereference headers")
+	_, e = proofSyscallRead(4294967303, data); t.expect(e != nil, "nil read preserves descriptor validation")
+	cwdCalls = 0; cwdFrees = 0; cwdInterrupt = true
+	value, e = proofCwd()
+	t.expect(e == nil and value == "/model/cwd" and cwdCalls == 3 and cwdFrees == 3, "cwd retries EINTR and ERANGE with cleanup")
+	SyscallGetcwd = 0; cwdCloseError = true
+	value, e = proofCwd()
+	t.expect(value == "/model/cwd" and e != nil and (pathFlags & OpenCloseOnExec) != 0, "cwd private fd and close error")
+	cwdCloseError = false
+	fileCases(t)
+	metadataCases(t)
+	directoryCases(t)
+	for fdAlias = [int64(4294967303), -4294967289]
+	{
+		terminalCalls = 0
+		t.expect(!proofSyscallHostIsatty(fdAlias), "isatty rejects native alias")
+		_, _, e = proofSyscallHostTerminalSize(fdAlias); t.expect(e != nil, "terminal size rejects native alias")
+		_, e = proofSyscallHostTerminalState(fdAlias); t.expect(e != nil, "terminal state rejects native alias")
+		e = proofSyscallHostSetTerminalState(fdAlias, bytes(TermiosSize))
+		t.expect(e != nil and terminalCalls == 0, "terminal controls never reach aliased fd")
+	}
+	embeddedEntry = new ProbeEmbeddedFile; embeddedEntry.state = 1; embeddedEntry.decoded = strbytes("abc")
+	first, e = probeEmbedRead("asset"); first[0] = 120
+	second, e = probeEmbedRead("asset")
+	t.expect(e == nil and str(second) == "abc", "embedded read results do not mutate immutable cache")
+	embeddedEntry = nil
+	testReadDataWithError(t); testCopyErrorCounts(t); testBufferedReaderCounts(t); testBufferedReadBoundaries(t); testBufferedReaderReuse(t)
+	ownedFilesystemCases(t)
+	nativePath = nil; nativeOther = nil; metaBytes = nil; inputData = nil; closes = nil; directoryBytes = nil
+	outputData = nil; readTerminal = nil; writeTerminal = nil; closeTerminal = nil
+	if t.summary("filesystem policy") != 0 { exit(1) }
+}
+fn pathCases(t:test.Tester, bad:string)
+{
+	pathCalls = 0; nilLoad = false
+	fd, e = proofSyscallOpenFd(bad, "w", 0o600)
+	t.expect(fd == -1 and e != nil, "open rejects malformed path")
+	_, errno = proofSyscallCreateExclusive(bad, 0o600); t.expect(errno == 22, "exclusive create invalid path errno")
+	e = proofSyscallRemovePath(bad); t.expect(e != nil, "unlink invalid path")
+	e = proofSyscallRemoveDirectoryPath(bad); t.expect(e != nil, "rmdir invalid path")
+	e = proofSyscallMkdirPath(bad, 0o700); t.expect(e != nil, "mkdir invalid path")
+	e = proofSyscallChmodPath(bad, 0o600); t.expect(e != nil, "chmod invalid path")
+	e = proofSyscallDescriptorChdir(bad); t.expect(e != nil, "chdir invalid path")
+	for source = [false, true]
+	{
+		first = "normal"; second = bad; if source { first = bad; second = "normal" }
+		e = proofSyscallRenamePath(first, second); t.expect(e != nil, "rename validates both paths")
+		e = proofSyscallSymlinkPath(first, second); t.expect(e != nil, "symlink validates both paths")
+	}
+	t.expect(!proofSyscallExecutableAccess(bad) and pathCalls == 0 and !nilLoad, "invalid paths never reach kernel or raw header load")
+}
+fn fileCases(t:test.Tester)
+{
+	for appendMode = [false, true]
+	{
+		for quota = [int64(0), 1, 2, 6]
+		{
+			fileReset(""); writeQuota = quota
+			e = fileWholeWrite(appendMode)
+			t.expect((quota == 0 and e != nil) or (quota > 0 and e == nil and outputData == "abcdef"), "whole-file write progress")
+			t.expect(len(closes) == 1, "whole-file write closes once")
+		}
+		fileReset(""); closeTerminal = error("close")
+		e = fileWholeWrite(appendMode)
+		t.expect(e != nil and e.str() == "close" and outputData == "abcdef" and len(closes) == 1, "whole-file write propagates close failure after complete output")
+		fileReset(""); writeTerminal = error("write"); closeTerminal = error("close")
+		e = fileWholeWrite(appendMode)
+		t.expect(e != nil and e.str() == "write" and len(closes) == 1, "write error precedes close error")
+	}
+	for quota = [int64(0), 1, 2, 5]
+	{
+		fileReset("abcde"); readQuota = quota
+		out, e = probeReadfileBytes("model")
+		t.expect(e == nil and str(out) == "abcde" and readCalls >= 2 and len(closes) == 1, "byte read consumes EOF without path stat size")
+	}
+	fileReset("abcde"); readTerminal = error("read"); closeTerminal = error("close")
+	out, e = probeReadfileBytes("model")
+	t.expect(e != nil and e.str() == "read" and str(out) == "abcde" and len(closes) == 1, "byte read retains data and source error before close")
+	fileReset("abc"); readTerminal = error("read"); partialFile = new ProbeFile(7, "partial"); partial, pe = partialFile.readStr(3)
+	t.expect(pe != nil and partial == "abc", "File.readStr preserves partial data"); _ = partialFile.close()
+	fileReset(""); f = new ProbeFile(-1, "memory"); f.initEmbedded("memory", strbytes("abc")); buf = bytes(3)
+	_, e = f.read(buf); _, e = f.read(buf); _, e = f.seek(0, 0); n, e = f.read(buf)
+	t.expect(n == 3 and e == nil and str(buf) == "abc", "embedded buffer refills after EOF and seek")
+	_, e = f.seek(0, 99); t.expect(e != nil, "embedded invalid whence")
+	_ = f.close(); _, e = f.seek(0, 0); t.expect(e != nil, "closed embedded seek")
+	fileReset(""); f = new ProbeFile(7, "host"); _ = f.close(); _, e = f.seek(0, 0); fe = f.flush()
+	t.expect(e != nil and fe != nil and seeks == 0 and flushes == 0, "closed methods avoid stale descriptor")
+	for limit = [int64(0), 1]
+	{
+		for count = [int64(-1), 0, 1, 2]
+		{
+			terminal = error("source")
+			text, e = io.ReadAmount(new ErrorCountReader(limit, count, terminal), limit)
+			out, be = io.ReadAmountBytes(new ErrorCountReader(limit, count, terminal), limit)
+			if count < 0 or count > 1 { t.expect(e != nil and e.str() != "source" and be != nil and be.str() != "source", "EOF probe validates count despite source error") }
+			else { t.expect(e != nil and e.str() == "source" and be != nil and be.str() == "source", "valid EOF probe retains source error") }
+		}
+	}
+}
+fn ownedFilesystemCases(t:test.Tester)
+{
+	names, e = os.Readdir(fixtureRoot + "/files")
+	found256 = false; found300 = false
+	for name = names { if len(name) == 256 { found256 = true }; if len(name) == 300 { found300 = true } }
+	t.expect(e == nil and found256 and found300, "actual Darwin long UTF8 names preserved")
+	matches, e = fs.Glob(fixtureRoot + "/files/plain/")
+	t.expect(e == nil and len(matches) == 0, "trailing separator requires directory")
+	matches, e = fs.Glob(fixtureRoot + "/files/directory/")
+	t.expect(e == nil and len(matches) == 1, "directory trailing separator remains valid")
+	e = os.Mkdirall(fixtureRoot + "/files/link/../made", 0o700)
+	t.expect(e == nil and os.Isdir(fixtureRoot + "/target/made") and !os.Exists(fixtureRoot + "/files/made"), "Mkdirall preserves kernel symlink parent traversal")
+	e = os.Mkdirall(fixtureRoot + "/files/plain/..", 0o700)
+	t.expect(e != nil, "Mkdirall rejects regular-file traversal")
+}
+
+fn fileWholeWrite(appendMode:bool) error
+{
+	if appendMode { ret probeAppendfile("model", "abcdef") }
+	ret probeWritefile("model", "abcdef")
+}

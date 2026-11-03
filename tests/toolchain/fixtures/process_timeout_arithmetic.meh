@@ -1,0 +1,143 @@
+@inc test
+
+const WaitNoHang:int64 = 1
+const WaitStopped:int64 = 2
+const WaitContinued:int64 = 8
+const ProcessWaitStillRunning:int64 = -1
+class Status { ready:bool; code:int64 }
+class Process
+{
+	terminalKnown:bool
+	terminal:Status
+	fn init() { self.terminal = new Status }
+	fn observe(flags:int64) Status, error
+	{
+		proofFlags = flags; proofObserveCalls += 1
+		if proofObserveError { ret new Status, error("proof wait failed") }
+		if proofObserveCalls > len(proofStatuses) { ret new Status, error("proof unexpected observation") }
+		ret proofStatuses[proofObserveCalls - 1], nil
+	}
+}
+mut proofTimes:[]int64
+mut proofStatuses:[]Status
+mut proofRaw:[]int64
+mut proofClockCalls:int64
+mut proofObserveCalls:int64
+mut proofRawCalls:int64
+mut proofSleepCalls:int64
+mut proofBlockingCalls:int64
+mut proofExitCalls:int64
+mut proofExitInput:int64
+mut proofFlags:int64
+mut proofObserveError:bool
+mut proofBadDependency:bool
+fn proofClock() int64
+{
+	proofClockCalls += 1
+	if proofClockCalls > len(proofTimes) { proofBadDependency = true; ret 0 }
+	ret proofTimes[proofClockCalls - 1]
+}
+fn proofSleep(ms:int64) { proofSleepCalls += 1; if ms != 2 { proofBadDependency = true } }
+fn proofWait(pid:int64) int64 { proofBlockingCalls += 1; if pid != 7 { proofBadDependency = true }; ret 77 }
+fn proofWaitRaw(pid:int64, nohang:bool) int64
+{
+	proofRawCalls += 1
+	if pid != 7 or !nohang or proofRawCalls > len(proofRaw) { proofBadDependency = true; ret -99 }
+	ret proofRaw[proofRawCalls - 1]
+}
+fn proofExitStatus(raw:int64) int64 { proofExitCalls += 1; proofExitInput = raw; ret 23 }
+fn timeoutReset(times:[]int64, states:[]Status, raw:[]int64)
+{
+	proofTimes = times; proofStatuses = states; proofRaw = raw
+	proofClockCalls = 0; proofObserveCalls = 0; proofRawCalls = 0; proofSleepCalls = 0
+	proofBlockingCalls = 0; proofExitCalls = 0; proofExitInput = 0; proofFlags = 0
+	proofObserveError = false; proofBadDependency = false
+}
+fn testPublicTimeout(t:test.Tester)
+{
+	terminal = new Status; terminal.ready = true; terminal.code = 23
+	// Both large durations and a start near INT64_MAX must reach the child,
+	// rather than treating a wrapped absolute deadline as already expired.
+	for mode = 0; mode < 2; mode += 1
+	{
+		start:int64 = 100; duration:int64 = 9223372036854775807
+		if mode == 1 { start = 9223372036854775804; duration = 5 }
+		timeoutReset([start, start + 1], [new Status, terminal], new([]int64))
+		p = new Process; state, e = p.waitTimeout(duration)
+		t.expect(e == nil and state == terminal, "public timeout avoids overflowing deadline " + mode.str())
+		t.expect(proofClockCalls == 2 and proofObserveCalls == 2 and proofSleepCalls == 1 and !proofBadDependency, "public large timeout preserves polling sequence")
+	}
+	for elapsed = [int64(4), int64(5), int64(6)]
+	{
+		states = [new Status, terminal]
+		timeoutReset([int64(100), 100 + elapsed], states, new([]int64))
+		p = new Process; state, e = p.waitTimeout(5)
+		t.expect(e == nil and state.ready == (elapsed < 5), "public elapsed timeout boundary")
+		t.expect(proofObserveCalls == int(elapsed < 5) + 1 and proofSleepCalls == int(elapsed < 5) and proofFlags == 11 and !proofBadDependency, "public observes existing stop/continue flags before sleeping")
+	}
+	timeoutReset([int64(100)], [new Status], new([]int64))
+	p = new Process; state, e = p.waitTimeout(0)
+	t.expect(e == nil and !state.ready and proofObserveCalls == 1 and proofClockCalls == 1 and proofSleepCalls == 0 and !proofBadDependency, "public zero timeout polls exactly once")
+	timeoutReset([int64(100)], [new Status, terminal], new([]int64))
+	p = new Process; state, e = p.waitTimeout(-1)
+	t.expect(e == nil and state == terminal and proofObserveCalls == 2 and proofClockCalls == 1 and proofSleepCalls == 1 and !proofBadDependency, "public -1 remains an indefinite wait")
+	timeoutReset(new([]int64), new([]Status), new([]int64))
+	p = new Process; state, e = p.waitTimeout(-2)
+	t.expect(e != nil and proofClockCalls == 0 and proofObserveCalls == 0, "public invalid negative timeout remains rejected before polling")
+	timeoutReset(new([]int64), new([]Status), new([]int64))
+	p = new Process; p.terminalKnown = true; p.terminal = terminal
+	state, e = p.waitTimeout(9223372036854775807)
+	t.expect(e == nil and state == terminal and proofClockCalls == 0 and proofObserveCalls == 0, "cached public terminal state bypasses the clock")
+	timeoutReset([int64(100)], [terminal], new([]int64))
+	p = new Process; state, e = p.waitTimeout(1)
+	t.expect(e == nil and state == terminal and proofClockCalls == 1 and proofSleepCalls == 0 and !proofBadDependency, "ready public state wins before checking timeout")
+	timeoutReset([int64(100)], new([]Status), new([]int64)); proofObserveError = true
+	p = new Process; state, e = p.waitTimeout(5)
+	t.expect(e != nil and e.str() == "proof wait failed" and proofClockCalls == 1 and proofObserveCalls == 1 and proofSleepCalls == 0 and !proofBadDependency, "public wait errors remain distinct from expiry")
+}
+fn testRuntimeTimeout(t:test.Tester)
+{
+	for mode = 0; mode < 2; mode += 1
+	{
+		start:int64 = 100; duration:int64 = 9223372036854775807
+		if mode == 1 { start = 9223372036854775804; duration = 5 }
+		timeoutReset([start, start + 1], new([]Status), [int64(-1), int64(257)])
+		status = proofRuntimeWaitTimeout(7, duration)
+		t.expect(status == 23 and proofExitCalls == 1 and proofExitInput == 256, "runtime timeout avoids overflowing deadline " + mode.str())
+		t.expect(proofClockCalls == 2 and proofRawCalls == 2 and proofSleepCalls == 1 and !proofBadDependency, "runtime large timeout preserves polling sequence")
+	}
+	for elapsed = [int64(4), int64(5), int64(6)]
+	{
+		timeoutReset([int64(100), 100 + elapsed], new([]Status), [int64(-1), int64(257)])
+		status = proofRuntimeWaitTimeout(7, 5)
+		t.expect((elapsed < 5 and status == 23) or (elapsed >= 5 and status == -1), "runtime elapsed timeout boundary")
+		t.expect(proofRawCalls == int(elapsed < 5) + 1 and proofSleepCalls == int(elapsed < 5) and !proofBadDependency, "runtime boundary retains short polling")
+	}
+	for duration = [int64(0), int64(-1), int64(-9223372036854775807 - 1)]
+	{
+		timeoutReset(new([]int64), new([]Status), new([]int64))
+		status = proofRuntimeWaitTimeout(7, duration)
+		t.expect(status == 77 and proofBlockingCalls == 1 and proofClockCalls == 0 and proofRawCalls == 0 and !proofBadDependency, "runtime nonpositive waits retain blocking semantics")
+	}
+	timeoutReset([int64(100)], new([]Status), [int64(257)])
+	status = proofRuntimeWaitTimeout(7, 1)
+	t.expect(status == 23 and proofExitInput == 256 and proofClockCalls == 1 and proofRawCalls == 1 and proofSleepCalls == 0 and !proofBadDependency, "runtime ready status is decoded before timeout")
+	timeoutReset([int64(100)], new([]Status), [int64(-6)])
+	status = proofRuntimeWaitTimeout(7, 5)
+	t.expect(status == -1 and proofExitCalls == 0 and proofClockCalls == 1 and proofRawCalls == 1 and proofSleepCalls == 0 and !proofBadDependency, "runtime wait errors do not sleep or decode a status")
+	for interrupted = [int64(-5),int64(4992)]
+	{
+		timeoutReset([int64(100),104], new([]Status), [interrupted,int64(257)])
+		status = proofRuntimeWaitTimeout(7,5)
+		t.expect(status == 23 and proofRawCalls == 2 and proofExitCalls == 1,"runtime timeout retries EINTR and nonterminal stops")
+		t.expect(proofClockCalls == 2 and proofSleepCalls == 1 and !proofBadDependency,"nonterminal waits consume existing monotonic budget")
+	}
+
+}
+fn main()
+{
+	t = new test.Tester
+	testPublicTimeout(t); testRuntimeTimeout(t)
+	proofTimes = nil; proofStatuses = nil; proofRaw = nil
+	if t.summary("process timeout arithmetic") != 0 { exit(1) }
+}

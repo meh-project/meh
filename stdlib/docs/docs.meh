@@ -1,0 +1,433 @@
+@mod docs
+@inc syntax
+@inc strings
+@inc json
+
+// docs: API documentation extraction. Extract(source) parses a Meh source
+// file and returns, for every exported (uppercase) declaration, a DocItem
+// carrying its doc comment, its parameters and return types. ToJson
+// serialises the items to structured JSON, the machine-consumable form the
+// WASM playground's sidebar and the language server read. ToMarkdown renders
+// the same items as a module reference page.
+//
+// The doc-comment format is specified in ../meh-docs/spec.md (section 2.1): a
+// documentation comment is the contiguous block of // lines immediately above
+// a top-level declaration. The // marker (and one following space) is stripped
+// when read; a // line containing only the marker is a paragraph break; a
+// comment trailing on the same line as a declaration is not a doc comment.
+
+// DocItem describes one exported declaration: a module-level function or
+// constant, a class/struct/union/interface, a method, an extension method or
+// an interface method.
+class DocItem
+{
+	name:string
+	kind:string
+	receiver:string
+	tparams:[]string
+	params:[]string
+	returns:[]string
+	doc:string
+	fn init(name:string, kind:string)
+	{
+		self.name = name
+		self.kind = kind
+		self.receiver = ""
+		self.tparams = new([]string)
+		self.params = new([]string)
+		self.returns = new([]string)
+		self.doc = ""
+	}
+}
+
+// Extract walks a parsed item list and returns the exported declarations.
+fn Extract(source:string) []DocItem
+{
+	tokens = syntax.Lex(source)
+	p = new syntax.SyntaxParser(tokens)
+	items = p.parseFile()
+	out = new([]DocItem)
+	pending = new([]string)
+	pendingEnd = 0
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind == syntax.N.CommentLine
+		{
+			// A trailing comment (same line as the previous declaration) is
+			// not a doc comment; a standalone leading block is. A blank line
+			// between blocks orphans the earlier one (e.g. a module intro
+			// above the first declaration).
+			if !n.flag
+			{
+				if len(pending) > 0 and n.line > pendingEnd + 1
+				{
+					pending = new([]string)
+				}
+				append(pending, n.text)
+				pendingEnd = n.endLine
+			}
+			continue
+		}
+		// The compiler's literal-lifting pass inserts private constants between
+		// a source doc comment and its declaration. They are implementation
+		// details and must not orphan the comment block.
+		if n.kind == syntax.N.VarDecl and strings.HasPrefix(n.text, "mehLiteral")
+		{
+			pendingEnd = n.endLine
+			continue
+		}
+		doc = ""
+		if len(pending) > 0 and n.line == pendingEnd + 1
+		{
+			doc = joinDoc(pending)
+		}
+		pending = new([]string)
+		pendingEnd = 0
+		if n.kind == syntax.N.Function or n.kind == syntax.N.ExternFn
+		{
+			if isExported(n.text) and n.text != "main"
+			{
+				it = itemFor(n, "", "function")
+				it.doc = doc
+				append(out, it)
+			}
+		}
+		else if n.kind == syntax.N.VarDecl and n.flag
+		{
+			if isExported(n.text)
+			{
+				it = itemFor(n, "", "const")
+				it.doc = doc
+				append(out, it)
+			}
+		}
+		else if n.kind == syntax.N.Class or n.kind == syntax.N.Struct or n.kind == syntax.N.Union or n.kind == syntax.N.Enum or n.kind == syntax.N.Variant
+		{
+			if isExported(n.text)
+			{
+				it = itemFor(n, "", "type")
+				it.doc = doc
+				append(out, it)
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				if m.kind == syntax.N.Method and isExported(m.text)
+				{
+					it = itemFor(m, n.text, "method")
+					docFor(it, m.comments)
+					append(out, it)
+				}
+			}
+		}
+		else if n.kind == syntax.N.Extension
+		{
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				if m.kind == syntax.N.Method and isExported(m.text)
+				{
+					it = itemFor(m, n.text, "extension-method")
+					docFor(it, m.comments)
+					append(out, it)
+				}
+			}
+		}
+		else if n.kind == syntax.N.Interface
+		{
+			if isExported(n.text)
+			{
+				it = itemFor(n, "", "type")
+				it.doc = doc
+				append(out, it)
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				if m.kind == syntax.N.Method and isExported(m.text)
+				{
+					it = itemFor(m, n.text, "interface-method")
+					docFor(it, m.comments)
+					append(out, it)
+				}
+			}
+		}
+	}
+	ret out
+}
+
+// itemFor builds a DocItem from a function, method, constant or type node.
+// For a constant the declared type lands in returns, mirroring how functions
+// report their result types; a type node carries no params or returns.
+fn itemFor(n:syntax.Node, receiver:string, kind:string) DocItem
+{
+	it = new DocItem(n.text, kind)
+	it.receiver = receiver
+	if kind == "const"
+	{
+		for i = 0; i < len(n.extra); i += 1
+		{
+			t = n.extra[i]
+			if t.kind == syntax.N.Type
+			{
+				append(it.returns, t.text)
+			}
+		}
+		ret it
+	}
+	if kind == "type"
+	{
+		ret it
+	}
+	for i = 0; i < len(n.tparams); i += 1
+	{
+		tp = n.tparams[i].text
+		if len(n.tparams[i].text2) > 0
+		{
+			tp = tp + ":" + n.tparams[i].text2
+		}
+		append(it.tparams, tp)
+	}
+	for i = 0; i < len(n.extra); i += 1
+	{
+		p = n.extra[i]
+		ty = ""
+		if len(p.parts) > 0
+		{
+			ty = p.parts[0].text
+		}
+		append(it.params, p.text + ":" + ty)
+	}
+	for i = 0; i < len(n.more); i += 1
+	{
+		append(it.returns, n.more[i].text)
+	}
+	ret it
+}
+
+// docFor joins the doc comment lines onto the item, stripping the // marker
+// and collapsing the block. comments is the attached comment list.
+fn docFor(it:DocItem, comments:[]string)
+{
+	if len(comments) == 0
+	{
+		ret
+	}
+	it.doc = joinDoc(comments)
+}
+
+// joinDoc strips the // marker from a block of raw comment lines, trims the
+// leading and trailing blank lines, treats a //-only line as a paragraph
+// break and joins the result.
+fn joinDoc(lines:[]string) string
+{
+	stripped = new([]string)
+	for i = 0; i < len(lines); i += 1
+	{
+		append(stripped, stripComment(lines[i]))
+	}
+	start = 0
+	stop = len(stripped)
+	for start < stop and len(stripped[start]) == 0
+	{
+		start += 1
+	}
+	for stop > start and len(stripped[stop - 1]) == 0
+	{
+		stop -= 1
+	}
+	if stop <= start
+	{
+		ret ""
+	}
+	ret strings.Join(stripped[start:stop], "\n")
+}
+
+// stripComment removes a leading "//" (and one following space) from a
+// comment line.
+fn stripComment(line:string) string
+{
+	b = strbytes(line)
+	if len(b) < 2 or b[0] != 47 or b[1] != 47
+	{
+		ret line
+	}
+	if len(b) > 2 and b[2] == 32
+	{
+		ret str(b, 3, len(b) - 3)
+	}
+	ret str(b, 2, len(b) - 2)
+}
+
+// isExported reports whether a name is public: it starts with an uppercase
+// ASCII letter.
+fn isExported(name:string) bool
+{
+	bs = strbytes(name)
+	if len(bs) == 0
+	{
+		ret false
+	}
+	ret bs[0] >= 65 and bs[0] <= 90
+}
+
+// ToJson serialises the items as a JSON array of objects with name, kind,
+// receiver, params, returns and doc fields.
+fn ToJson(items:[]DocItem) string
+{
+	arr = json.NewArray()
+	for i = 0; i < len(items); i += 1
+	{
+		it = items[i]
+		o = json.NewObject()
+		o.Set("name", json.NewString(it.name))
+		o.Set("kind", json.NewString(it.kind))
+		o.Set("receiver", json.NewString(it.receiver))
+		tp = json.NewArray()
+		for j = 0; j < len(it.tparams); j += 1
+		{
+			tp.Append(json.NewString(it.tparams[j]))
+		}
+		o.Set("typeParams", tp)
+		ps = json.NewArray()
+		for j = 0; j < len(it.params); j += 1
+		{
+			ps.Append(json.NewString(it.params[j]))
+		}
+		o.Set("params", ps)
+		rs = json.NewArray()
+		for j = 0; j < len(it.returns); j += 1
+		{
+			rs.Append(json.NewString(it.returns[j]))
+		}
+		o.Set("returns", rs)
+		o.Set("doc", json.NewString(it.doc))
+		arr.Append(o)
+	}
+	ret json.Marshal(arr)
+}
+
+// ToMarkdown renders the items as a module reference page: a header, then
+// sections for functions, methods and other kinds, each entry showing the
+// signature and the doc comment.
+fn ToMarkdown(module:string, items:[]DocItem) string
+{
+	out = "# " + module + "\n\n"
+	funcs = new([]DocItem)
+	methods = new([]DocItem)
+	consts = new([]DocItem)
+	types = new([]DocItem)
+	other = new([]DocItem)
+	for i = 0; i < len(items); i += 1
+	{
+		it = items[i]
+		if it.kind == "function"
+		{
+			append(funcs, it)
+		}
+		else if it.kind == "const"
+		{
+			append(consts, it)
+		}
+		else if it.kind == "type"
+		{
+			append(types, it)
+		}
+		else if it.kind == "method" or it.kind == "extension-method" or it.kind == "interface-method"
+		{
+			append(methods, it)
+		}
+		else
+		{
+			append(other, it)
+		}
+	}
+	out = out + mdSection("Functions", funcs)
+	out = out + mdSection("Methods", methods)
+	out = out + mdSection("Constants", consts)
+	out = out + mdSection("Types", types)
+	out = out + mdSection("Other", other)
+	ret out
+}
+
+// mdSection renders one headed section of a reference page.
+fn mdSection(title:string, items:[]DocItem) string
+{
+	if len(items) == 0
+	{
+		ret ""
+	}
+	out = "## " + title + "\n\n"
+	for i = 0; i < len(items); i += 1
+	{
+		out = out + mdItem(items[i])
+	}
+	ret out
+}
+
+// mdItem renders one declaration as a signature line and its doc comment.
+fn mdItem(it:DocItem) string
+{
+	line = "### "
+	if it.kind == "function"
+	{
+		line = line + "fn " + it.name + signature(it) + "\n"
+	}
+	else if it.kind == "const"
+	{
+		line = line + "const " + it.name
+		if len(it.returns) > 0
+		{
+			line = line + ":" + it.returns[0]
+		}
+		line = line + "\n"
+	}
+	else if it.kind == "type"
+	{
+		line = line + it.name + "\n"
+	}
+	else
+	{
+		line = line + it.name + signature(it) + "\n"
+	}
+	if len(it.doc) > 0
+	{
+		lines = strings.Split(it.doc, "\n")
+		for j = 0; j < len(lines); j += 1
+		{
+			if len(lines[j]) > 0
+			{
+				line = line + lines[j] + "\n"
+			}
+		}
+	}
+	ret line
+}
+
+// signature renders "name(params) returns" for a function or method item,
+// with the receiver included for methods.
+fn signature(it:DocItem) string
+{
+	out = ""
+	if len(it.tparams) > 0
+	{
+		out = "[" + strings.Join(it.tparams, ", ") + "]"
+	}
+	out = out + "("
+	ps = new([]string)
+	if len(it.receiver) > 0
+	{
+		append(ps, it.receiver)
+	}
+	for i = 0; i < len(it.params); i += 1
+	{
+		append(ps, it.params[i])
+	}
+	out = out + strings.Join(ps, ", ") + ")"
+	if len(it.returns) > 0
+	{
+		out = out + " " + strings.Join(it.returns, ", ")
+	}
+	ret out
+}

@@ -1,0 +1,101 @@
+@mod dwarf
+
+fn legacyFile(r:dwarfReader, budget:decodeBudget) LineFile
+{
+	file = new LineFile; file.path = r.text(budget)
+	if len(file.path) == 0 { ret nil }
+	if !budget.take() { r.fail("line record limit exceeded"); ret nil }
+	file.directory = r.leb(); file.hasDirectory = true
+	file.modificationTime = r.leb(); file.length = r.leb(); ret file
+}
+
+fn lineFormats(r:dwarfReader, budget:decodeBudget) []LineFormat
+{
+	formats = new([]LineFormat); count = r.n(1); seen = new(map[uint64]bool)
+	for i = 0; i < count and r.err == nil; i += 1
+	{
+		if !budget.take() { r.fail("line record limit exceeded"); break }
+		format = new LineFormat; format.content = r.leb(); format.form = r.leb()
+		if format.form == 0x21 { r.fail("implicit constants are not line format operands"); break }
+		if format.content == 0 or seen[format.content] { r.fail("invalid or duplicate line content type"); break }
+		seen[format.content] = true; append(formats, format)
+	}
+	ret formats
+}
+
+fn lineFiles(r:dwarfReader, sections:Sections, table:LineTable, formats:[]LineFormat, budget:decodeBudget) []LineFile
+{
+	files = new([]LineFile); count = r.count()
+	unit = new Unit; unit.version = table.version; unit.offsetSize = table.offsetSize; unit.addressSize = table.addressSize
+	for i = 0; i < count and r.err == nil; i += 1
+	{
+		if !budget.take() { r.fail("line record limit exceeded"); break }
+		file = new LineFile; hasPath = false
+		for format = formats
+		{
+			if !budget.take() { r.fail("line record limit exceeded"); break }
+			spec = new attributeSpec; spec.name = format.content; spec.form = format.form
+			a = attribute(r, sections, unit, spec, budget)
+			if a.indexed { r.fail("indexed line-header values are unsupported") }
+			content = new LineContent; content.content = format.content; content.attribute = a; append(file.contents, content)
+			if format.content == 1
+			{
+				if a.kind != "string" { r.fail("invalid line path form") }; file.path = a.text; hasPath = true
+			}
+			else if format.content >= 2 and format.content <= 4
+			{
+				if a.kind != "unsigned" { r.fail("invalid numeric line content form") }
+				if format.content == 2 { file.directory = a.value; file.hasDirectory = true }
+				if format.content == 3 { file.modificationTime = a.value }
+				if format.content == 4 { file.length = a.value }
+			}
+			else if format.content == 5
+			{
+				if a.form != 0x1e { r.fail("invalid line MD5 form") }; file.md5 = a.data
+			}
+		}
+		if !hasPath { r.fail("line entry has no path") }; append(files, file)
+	}
+	ret files
+}
+
+fn lineHeader(r:dwarfReader, sections:Sections, addressSize:int64, budget:decodeBudget) LineTable
+{
+	t = new LineTable; t.offset = r.at; t.offsetSize = initialLength(r); t.end = r.end; t.version = r.n(2)
+	if t.version < 2 or t.version > 5 { r.fail("unsupported line-table version"); ret t }
+	t.addressSize = addressSize; t.fileBase = 1; t.directoryBase = 1
+	if t.version == 5
+	{
+		t.addressSize = r.n(1); if r.u(1) != 0 { r.fail("segmented line addresses are unsupported") }
+		t.fileBase = 0; t.directoryBase = 0
+	}
+	if t.addressSize != 1 and t.addressSize != 2 and t.addressSize != 4 and t.addressSize != 8 { r.fail("invalid or missing line address size"); ret t }
+	length = r.n(t.offsetSize); if !r.span(length) { ret t }; t.programOffset = r.at + length; r.end = t.programOffset
+	t.minimumInstruction = r.n(1); t.maximumOperations = 1
+	if t.version >= 4 { t.maximumOperations = r.n(1) }
+	statement = r.n(1); t.defaultStatement = statement != 0
+	t.lineBase = r.n(1); if t.lineBase >= 128 { t.lineBase -= 256 }
+	t.lineRange = r.n(1); t.opcodeBase = r.n(1)
+	if t.minimumInstruction == 0 or t.maximumOperations == 0 or statement > 1 or t.lineRange == 0 or t.opcodeBase == 0 { r.fail("invalid line machine parameters"); ret t }
+	for i = 1; i < t.opcodeBase; i += 1 { append(t.standardLengths, r.n(1)) }
+	expected = [0,1,1,1,1,0,0,0,1,0,0,1]
+	for i = 0; i < len(expected) and i < len(t.standardLengths); i += 1
+	{ if t.standardLengths[i] != expected[i] { r.fail("invalid standard line opcode arity"); ret t } }
+	if t.version < 5
+	{
+		for r.err == nil
+		{
+			name = r.text(budget); if len(name) == 0 { break }
+			if !budget.take() { r.fail("line record limit exceeded"); break }
+			directory = new LineFile; directory.path = name; append(t.directories, directory)
+		}
+		for r.err == nil { file = legacyFile(r, budget); if file == nil { break }; append(t.files, file) }
+	}
+	else
+	{
+		t.directoryFormats = lineFormats(r, budget); t.directories = lineFiles(r, sections, t, t.directoryFormats, budget)
+		t.fileFormats = lineFormats(r, budget); t.files = lineFiles(r, sections, t, t.fileFormats, budget)
+	}
+	if r.err == nil { t.headerPadding = r.block(r.end - r.at) }
+	r.end = t.end; ret t
+}

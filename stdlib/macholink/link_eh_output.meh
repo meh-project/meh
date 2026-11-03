@@ -1,0 +1,73 @@
+@mod macholink
+@inc macho
+
+class linkEHOutput
+{
+	section:MergedSection
+	data:[]byte
+	frames:[]linkEHFrame
+	fn init() { self.data = new([]byte); self.frames = new([]linkEHFrame) }
+}
+
+fn linkCopyEHRecord(output:[]byte, input:[]byte, record:EHFrameRecord) error
+{
+	if record.size > macho.MaxObjectBytes - len(output) - 4 { ret linkError("EH frame output exceeds limit") }
+	for i = 0; i < record.size; i += 1 { append(output, input[record.offset + i]) }; ret nil
+}
+
+fn linkReserveEH(plan:SectionPlan, units:[]Unit, entries:[]linkUnwindRange) linkEHOutput, error
+{
+	result = new linkEHOutput; cies = new(map[string]int64); known = new(map[string]bool); alignment:int64 = 3
+	for entry = entries
+	{
+		frame = entry.frame; if frame == nil { continue }
+		key = linkUnwindCodeKey(frame.unit, frame.section, frame.cie.offset)
+		input = units[frame.unit].object.sections[frame.section]
+		if input.alignment > alignment { alignment = input.alignment }
+		if !known[key]
+		{
+			cies[key] = len(result.data); known[key] = true
+			e = linkCopyEHRecord(result.data, input.data, frame.cie); if e != nil { ret nil, e }
+		}
+		frame.outputOffset = len(result.data)
+		if frame.outputOffset > 0xffffff { ret nil, linkError("FDE offset exceeds compact unwind limit") }
+		e = linkCopyEHRecord(result.data, input.data, frame.record); if e != nil { ret nil, e }
+		pointer = frame.outputOffset + frame.record.headerSize
+		imagePut(result.data, pointer, 4, uint64(pointer - cies[key])); append(result.frames, frame)
+	}
+	if len(result.frames) == 0 { ret result, nil }
+	for i = 0; i < 4; i += 1 { append(result.data, byte(0)) }
+	section, e = linkSyntheticSection(plan, "__TEXT", "__eh_frame", len(result.data), alignment, 0x6800000b); if e != nil { ret nil, e }
+	result.section = section; ret result, nil
+}
+
+fn linkWriteEH(output:linkEHOutput, plan:SectionPlan, layout:SegmentPlan, addresses:LiveAtomAddresses, content:[][]byte) error
+{
+	if output.section == nil { ret nil }
+	base, _, _, e = linkPlacedAddress(plan, layout, output.section); if e != nil { ret e }
+	for frame = output.frames
+	{
+		target, found, e = LiveInputAddress(addresses, frame.codeUnit, frame.codeSection, frame.codeOffset); if e != nil { ret e }
+		if !found { ret linkError("missing retained FDE function address") }
+		field = frame.outputOffset + frame.record.addressOffset - frame.record.offset
+		address, e = layoutAdd(base, uint64(field)); if e != nil { ret e }
+		delta = target - address; width = frame.record.addressWidth
+		if width < 8
+		{
+			if (frame.record.addressEncoding & 15) >= 8
+			{
+				limit = int64(1) << (width * 8 - 1)
+				if int64(delta) < -limit or int64(delta) >= limit { ret linkError("FDE signed PC-relative offset exceeds encoding width") }
+			}
+			else if target < address or delta >= (uint64(1) << (width * 8)) { ret linkError("FDE unsigned PC-relative offset exceeds encoding width") }
+		}
+		imagePut(output.data, field, width, delta)
+	}
+	for index, section = plan.sections
+	{
+		if section != output.section { continue }
+		if len(content[index]) != len(output.data) { ret linkError("invalid reserved EH frame section") }
+		for at, value = output.data { content[index][at] = value }; ret nil
+	}
+	ret linkError("missing reserved EH frame section")
+}

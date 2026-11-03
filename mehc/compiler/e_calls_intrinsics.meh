@@ -1,0 +1,680 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn validateGenericTypeArguments(name:string, sig:FnSig, typeArgs:[]string) bool
+	{
+		for i = 0; i < len(sig.typeParams); i += 1
+		{
+			constraint = ""
+			if i < len(sig.typeConstraints)
+			{
+				constraint = sig.typeConstraints[i]
+			}
+			if len(constraint) == 0
+			{
+				continue
+			}
+			t = self.typeFromName(typeArgs[i])
+			savedModule = self.curModule
+			self.curModule = sig.module
+			cap = self.capabilityName(constraint)
+			self.curModule = savedModule
+			if cap != ""
+			{
+				for member = self.capabilities[cap].more
+				{
+					if !self.typeGuaranteesInterface(t, member.text)
+					{
+						self.error("type argument '" + typeName(t) + "' does not satisfy capability '" + constraint + "': missing or incompatible required interface '" + member.text + "'")
+						ret false
+					}
+				}
+				continue
+			}
+			if !typeSatisfiesGenericConstraint(t, constraint)
+			{
+				self.error("type argument '" + typeName(t) + "' for '" + sig.typeParams[i] + "' of '" + name + "' does not satisfy '" + constraint + "'")
+				ret false
+			}
+		}
+		ret true
+	}
+
+	fn genericFnTypeParts(fnType:string, results:bool) []string
+	{
+		ret functionTypeNames(fnType, results)
+	}
+
+	fn isLowerFirst(name:string) bool
+	{
+		if len(name) == 0
+		{
+			ret false
+		}
+		bs = strbytes(name)
+		ret bs[0] >= 97 and bs[0] <= 122
+	}
+
+	fn unifyFormal(formal:string, actual:SType, typeParams:[]string, binds:map[string]string) bool
+	{
+		for prefix = ["take:", "borrow:", "shared:", "sync:"]
+		{
+			if StrHasPrefix(formal, prefix)
+			{
+				ret self.unifyFormal(str(strbytes(formal), len(prefix), len(formal) - len(prefix)), actual, typeParams, binds)
+			}
+		}
+		for i = 0; i < len(typeParams); i += 1
+		{
+			if typeParams[i] == formal
+			{
+				bound = self.typeKey(actual)
+				existing, has = binds[formal]
+				if has and existing != bound
+				{
+					ret false
+				}
+				binds[formal] = bound
+				ret true
+			}
+		}
+		if StrHasPrefix(formal, "list:") and actual.kind == TK.List
+		{
+			ret self.unifyFormal(str(strbytes(formal), 5, len(formal) - 5), self.storedTypeFromName(listElementType(actual)), typeParams, binds)
+		}
+		if StrHasPrefix(formal, "set:") and actual.kind == TK.Set
+		{
+			ret self.unifyFormal(str(strbytes(formal), 4, len(formal) - 4), self.storedTypeFromName(setElementType(actual)), typeParams, binds)
+		}
+		if StrHasPrefix(formal, "chan:") and actual.kind == TK.Chan
+		{
+			ret self.unifyFormal(str(strbytes(formal), 5, len(formal) - 5), self.storedTypeFromName(chanElementType(actual)), typeParams, binds)
+		}
+		if StrHasPrefix(formal, "map:") and actual.kind == TK.Map
+		{
+			sep = -1
+			bs = strbytes(formal)
+			for i = 4; i < len(bs); i += 1
+			{
+				if bs[i] == compilerPathColon
+				{
+					sep = i
+					break
+				}
+			}
+			if sep < 0
+			{
+				ret false
+			}
+			keyFormal = str(bs, 4, sep - 4)
+			valueFormal = str(bs, sep + 1, len(bs) - sep - 1)
+			keyType = self.storedTypeFromName(mapKeyType(actual))
+			valueType = self.storedTypeFromName(mapValueType(actual))
+			if !self.unifyFormal(keyFormal, keyType, typeParams, binds)
+			{
+				ret false
+			}
+			ret self.unifyFormal(valueFormal, valueType, typeParams, binds)
+		}
+		if StrHasPrefix(formal, "weak:")
+		{
+			ret self.unifyFormal(str(strbytes(formal), 5, len(formal) - 5), actual, typeParams, binds)
+		}
+		if StrHasPrefix(formal, "fn:")
+		{
+			if actual.kind != TK.Interface or !StrHasPrefix(actual.name, "fn:")
+			{
+				ret false
+			}
+			formalParams = self.genericFnTypeParts(formal, false)
+			actualParams = self.fnTypeParams(actual.name)
+			formalResults = self.genericFnTypeParts(formal, true)
+			actualResults = self.fnTypeResults(actual.name)
+			if len(formalParams) != len(actualParams) or len(formalResults) != len(actualResults)
+			{
+				ret false
+			}
+			for i = 0; i < len(formalParams); i += 1
+			{
+				if !self.unifyFormal(formalParams[i], actualParams[i], typeParams, binds)
+				{
+					ret false
+				}
+			}
+			for i = 0; i < len(formalResults); i += 1
+			{
+				if !self.unifyFormal(formalResults[i], actualResults[i], typeParams, binds)
+				{
+					ret false
+				}
+			}
+			ret true
+		}
+		ret true
+	}
+
+	// resolveGenericCall infers (or validates) the type arguments of a generic
+	// call, instantiates the concrete function, renames the call node to the
+	// mangled instance and returns its signature. Keep inferred argument types
+	// for ordinary validation without analysing stateful expressions twice.
+	fn resolveGenericCall(n:Node, actuals:[]SType) FnSig
+	{
+		name = n.text
+		sig = self.functions[name]
+		canonical = name
+		// The unqualified table is a convenience lookup. Instantiate through
+		// the owning module key so generated bodies cannot be confused with a
+		// same-named generic from another import.
+		if len(self.curModule) > 0
+		{
+			local, found = self.functions[self.curModule + "." + name]
+			if found { sig = local; canonical = self.curModule + "." + name }
+		}
+		if canonical == name and len(sig.module) > 0 and sig.module != "main" and !StrHasPrefix(name, sig.module + ".")
+		{
+			canonical = sig.module + "." + name
+		}
+		typeArgs = new([]string)
+		if len(n.extra) > 0
+		{
+			// Explicit type arguments: name[T, ...](args).
+			if len(n.extra) != len(sig.typeParams)
+			{
+				self.error("wrong number of type arguments to '" + name + "'; expected " + sig.typeParams.len().str())
+				ret nil
+			}
+			for i = 0; i < len(n.extra); i += 1
+			{
+				self.checkBareTypeRef(n.extra[i].text)
+				t = self.typeFromName(n.extra[i].text)
+				if t.kind == TK.Invalid
+				{
+					self.error("unknown type argument '" + n.extra[i].text + "' to '" + name + "'")
+					ret nil
+				}
+				append(typeArgs, self.typeKey(t))
+			}
+		}
+		else
+		{
+			// Infer the type arguments from the call's arguments.
+			variadic = sigVariadic(sig)
+			fix = sigFixedParamCount(sig)
+			spread = false
+			if len(n.parts) > 0
+			{
+				spread = n.parts[len(n.parts) - 1].flag
+			}
+			if variadic and spread and len(n.parts) != fix + 1
+			{
+				self.error("function '" + name + "' expects " + (fix + 1).str() + " arguments with a spread, got " + n.parts.len().str())
+				ret nil
+			}
+			if !variadic and len(n.parts) != len(sig.params)
+			{
+				self.error("wrong number of arguments to '" + name + "'")
+				ret nil
+			}
+			if variadic and !spread and len(n.parts) < fix
+			{
+				self.error("function '" + name + "' expects at least " + fix.str() + " arguments, got " + n.parts.len().str())
+				ret nil
+			}
+			binds = new(map[string]string)
+			for i = 0; i < len(n.parts); i += 1
+			{
+				// The enclosing expected type describes the call result, not its arguments.
+				savedExpected = self.expectedType
+				self.expectedType = makeType(TK.Invalid)
+				actual = self.analyseExpr(n.parts[i])
+				self.expectedType = savedExpected
+				if actual.kind == TK.Invalid
+				{
+					ret nil
+				}
+				append(actuals, actual)
+				formal = ""
+				if i < fix
+				{
+					formal = sig.paramNames[i]
+				}
+				else if variadic
+				{
+					if n.parts[i].flag
+					{
+						formal = variadicListType(sig.paramNames[len(sig.paramNames) - 1])
+					}
+					else
+					{
+						// Unify against the element type: strip the "..."
+						// marker so T binds to the element, not a list.
+						formal = variadicElement(sig.paramNames[len(sig.paramNames) - 1])
+					}
+				}
+				if !self.unifyFormal(formal, actual, sig.typeParams, binds)
+				{
+					self.error("cannot infer the type parameter for argument " + (i + 1).str() + " of '" + name + "'")
+					ret nil
+				}
+			}
+			for i = 0; i < len(sig.typeParams); i += 1
+			{
+				bound, has = binds[sig.typeParams[i]]
+				if !has
+				{
+					self.error("cannot infer type parameter '" + sig.typeParams[i] + "' of '" + name + "'; use an explicit type argument")
+					ret nil
+				}
+				append(typeArgs, bound)
+			}
+		}
+		if !self.validateGenericTypeArguments(name, sig, typeArgs)
+		{
+			ret nil
+		}
+		mangled = canonical
+		for i = 0; i < len(typeArgs); i += 1
+		{
+			mangled = mangled + "$" + typeArgs[i]
+		}
+		self.instantiate(canonical, typeArgs)
+		n.text = mangled
+		n.extra = new([]Node)
+		ret self.functions[mangled]
+	}
+
+	fn resolveGenericModuleCall(n:Node, actuals:[]SType) FnSig
+	{
+		// Module-qualified generic calls pkg.Name(args) carry their arguments
+		// in n.extra (the module name is n.parts[0]); infer the type
+		// parameters from those arguments, mirroring resolveGenericCall.
+		member = n.text
+		pkg = n.parts[0].text
+		name = pkg + "." + member
+		sig = self.functions[name]
+		variadic = sigVariadic(sig)
+		fix = sigFixedParamCount(sig)
+		spread = len(n.extra) > 0 and n.extra[len(n.extra) - 1].flag
+		if variadic and spread and len(n.extra) != fix + 1
+		{
+			self.error("function '" + name + "' expects " + (fix + 1).str() + " arguments with a spread, got " + n.extra.len().str())
+			ret nil
+		}
+		if !variadic and len(n.extra) != len(sig.params)
+		{
+			self.error("wrong number of arguments to '" + name + "'")
+			ret nil
+		}
+		if variadic and !spread and len(n.extra) < fix
+		{
+			self.error("function '" + name + "' expects at least " + fix.str() + " arguments, got " + n.extra.len().str())
+			ret nil
+		}
+		binds = new(map[string]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			// The enclosing expected type describes the call result, not its arguments.
+			savedExpected = self.expectedType
+			self.expectedType = makeType(TK.Invalid)
+			actual = self.analyseExpr(n.extra[i])
+			self.expectedType = savedExpected
+			if actual.kind == TK.Invalid
+			{
+				ret nil
+			}
+			append(actuals, actual)
+			formal = ""
+			if i < fix { formal = sig.paramNames[i] }
+			else if variadic
+			{
+				if n.extra[i].flag { formal = variadicListType(sig.paramNames[len(sig.paramNames) - 1]) }
+				else { formal = variadicElement(sig.paramNames[len(sig.paramNames) - 1]) }
+			}
+			if !self.unifyFormal(formal, actual, sig.typeParams, binds)
+			{
+				self.error("cannot infer the type parameter for argument " + (i + 1).str() + " of '" + name + "'")
+				ret nil
+			}
+		}
+		typeArgs = new([]string)
+		for i = 0; i < len(sig.typeParams); i += 1
+		{
+			bound, has = binds[sig.typeParams[i]]
+			if !has
+			{
+				self.error("cannot infer type parameter '" + sig.typeParams[i] + "' of '" + name + "'; use an explicit type argument")
+				ret nil
+			}
+			append(typeArgs, bound)
+		}
+		if !self.validateGenericTypeArguments(name, sig, typeArgs)
+		{
+			ret nil
+		}
+		mangled = member
+		for i = 0; i < len(typeArgs); i += 1
+		{
+			mangled = mangled + "$" + typeArgs[i]
+		}
+		self.instantiate(name, typeArgs)
+		n.text = mangled
+		ret self.functions[pkg + "." + mangled]
+	}
+
+	fn checkCall(n:Node) FnSig
+	{
+		// A generic function cannot be resolved without instantiation yet.
+		lookup = self.directCallName(n.text)
+		n.text = lookup
+		sig, hasSig = self.functions[lookup]
+		if hasSig
+		{
+			self.usedFunctions[n.text] = true
+			if sig.isExtern and sig.abiSymbol == ""
+			{
+				for i = 0; i < len(sig.params); i += 1
+				{
+					if self.cAbiContainsVariant(sig.params[i], new([]string))
+					{
+						self.error("extern fn '" + n.text + "' cannot accept tagged variant '" + typeName(sig.params[i]) + "' through the C ABI")
+					}
+				}
+				for i = 0; i < len(sig.results); i += 1
+				{
+					if self.cAbiContainsVariant(sig.results[i], new([]string))
+					{
+						self.error("extern fn '" + n.text + "' cannot return tagged variant '" + typeName(sig.results[i]) + "' through the C ABI")
+					}
+				}
+			}
+			accessError = self.directCallAccessError(n.text, sig)
+			if accessError != ""
+			{
+				self.error(accessError)
+				ret nil
+			}
+			if sig.isExtern and !self.dynlibExports(n.text)
+			{
+				// Sets cannot cross the C boundary.
+				for i = 0; i < len(sig.results); i += 1
+				{
+					if sig.results[i].kind == TK.Set
+					{
+						self.error("extern fn '" + n.text + "' cannot return a set")
+					}
+				}
+			}
+			actuals:[]SType = nil
+			if len(sig.typeParams) > 0
+			{
+				actuals = new([]SType)
+				sig = self.resolveGenericCall(n, actuals)
+				if sig == nil { ret nil }
+			}
+			variadic = sigVariadic(sig)
+			fix = sigFixedParamCount(sig)
+			spread = false
+			if len(n.parts) > 0
+			{
+				spread = n.parts[len(n.parts) - 1].flag
+			}
+			// A spread of the last argument is only valid on a variadic
+			// function, whatever the argument count.
+			if spread and !variadic
+			{
+				self.error("function '" + n.text + "' is not variadic; cannot spread its last argument")
+				ret sig
+			}
+			if len(n.parts) != len(sig.params)
+			{
+				// A variadic call may pass any count at or above the fixed
+				// parameters; a spread of the variadic parameter passes an
+				// exact fixed + 1 arguments.
+				bad = false
+				if spread
+				{
+					if len(n.parts) != fix + 1
+					{
+						self.error("function '" + n.text + "' expects " + (fix + 1).str() + " arguments with a spread, got " + n.parts.len().str())
+						bad = true
+					}
+				}
+				else if variadic
+				{
+					if len(n.parts) < fix
+					{
+						self.error("function '" + n.text + "' expects at least " + fix.str() + " arguments, got " + n.parts.len().str())
+						bad = true
+					}
+				}
+				else
+				{
+					self.error("function '" + n.text + "' expects " + sig.params.len().str() + " arguments, got " + n.parts.len().str())
+					bad = true
+				}
+				if bad
+				{
+					ret sig
+				}
+			}
+			count = len(n.parts)
+			for i = 0; i < count; i += 1
+			{
+				arg:SType = nil
+				if i < len(actuals)
+				{
+					arg = actuals[i]
+					if n.parts[i].line > 0 { self.curLine = n.parts[i].line }
+				}
+				else { arg = self.analyseExpr(n.parts[i]) }
+				param = makeType(TK.Invalid)
+				if i < fix
+				{
+					param = sig.params[i]
+				}
+				else if variadic
+				{
+					// Variadic tail: check against the element type (or, for a
+					// spread, against the list parameter type).
+					if n.parts[i].flag
+					{
+						param = sig.params[len(sig.params) - 1]
+					}
+					else
+					{
+						el = variadicElement(sig.paramNames[len(sig.paramNames) - 1])
+						param = self.storedTypeFromName(el)
+					}
+				}
+				if !self.assignable(param, arg, n.parts[i])
+				{
+					self.error("argument " + (i + 1).str() + " to function '" + n.text + "' requires " + typeName(param) + ", got " + typeName(arg))
+				}
+				if i < fix { self.checkUniqueHandleArgument(n.parts[i], arg, param) }
+				if self.affineType(param) and self.affineListElementAccess(n.parts[i]) and !StrHasPrefix(param.ownership, "borrow") and (sig.ownership != "manual" or param.ownership == "take:")
+				{
+					self.error("cannot pass an affine resource borrowed from a list to an owning parameter")
+				}
+				if i < len(sig.paramNames) and StrHasPrefix(sig.paramNames[i], "take:") and (n.parts[i].kind == N.Name or self.deferCellInstance(n.parts[i]) != nil)
+				{
+					self.consumeTakenArgument(n.parts, i, false)
+				}
+			}
+			ret sig
+		}
+		self.error("unknown function '" + n.text + "'")
+		ret nil
+	}
+	// checkMethodCall resolves a method call obj.name(args) to its signature:
+	// interface methods and struct/class methods, validating spread, arity and
+	// argument types the same way analyseMemberCall's tail does. It returns
+	// nil on any error, after reporting it.
+	fn checkMethodCall(n:Node, object:SType) FnSig
+	{
+		if n.text == "deinit"
+		{
+			self.error("deinit methods are called by the runtime and cannot be invoked directly")
+			ret nil
+		}
+		method:FnSig = nil
+		if object.kind == TK.Interface
+		{
+			iface = self.interfaces[object.name]
+			if iface == nil
+			{
+				self.error("interface " + object.name + " has no method '" + n.text + "'")
+				ret nil
+			}
+			method = self.receiverMethodSignature(object, n.text)
+			if method == nil
+			{
+				self.error("interface " + object.name + " has no method '" + n.text + "'")
+				ret nil
+			}
+		}
+		else if object.kind == TK.Struct
+		{
+			info = self.structs[object.name]
+			if info == nil
+			{
+				self.error("cannot call method on unknown type")
+				ret nil
+			}
+			// A function-typed field is called through its value.
+			fieldType = self.receiverFunctionFieldType(object, n.text)
+			if fieldType != nil
+			{
+				self.analyseFnValueArguments(fieldType.name, n.extra)
+				fieldSig = new FnSig
+				fieldSig.results = self.fnTypeResults(fieldType.name)
+				ret fieldSig
+			}
+			method = self.receiverMethodSignature(object, n.text)
+			if method == nil
+			{
+				self.error("struct " + object.name + " has no method '" + n.text + "'")
+				ret nil
+			}
+		}
+		else
+		{
+			self.error("cannot call method on non-struct type " + typeName(object))
+			ret nil
+		}
+		if n.text == "init" and len(method.results) == 1 and method.results[0].kind == TK.Err
+		{
+			self.error("a fallible init must be called through 'value, err = new Class(...)'")
+			ret nil
+		}
+		// A variadic method accepts any count at or above its fixed
+		// parameters; a spread of the variadic parameter passes exactly
+		// fixed + 1 arguments. Spread-calls pass an existing list through.
+		variadic = sigVariadic(method)
+		fix = sigFixedParamCount(method)
+		spread = false
+		if len(n.extra) > 0
+		{
+			spread = n.extra[len(n.extra) - 1].flag
+		}
+		if spread and !variadic
+		{
+			self.error("method '" + n.text + "' is not variadic; cannot spread its last argument")
+		}
+		else if spread and variadic and len(n.extra) != fix + 1
+		{
+			self.error("method '" + n.text + "' expects " + (fix + 1).str() + " arguments with a spread, got " + n.extra.len().str())
+		}
+		else if !spread and variadic and len(n.extra) < fix
+		{
+			self.error("method '" + n.text + "' expects at least " + fix.str() + " arguments, got " + n.extra.len().str())
+		}
+		else if !variadic and len(n.extra) != len(method.params)
+		{
+			self.error("wrong number of arguments to method '" + n.text + "'")
+		}
+		count = len(n.extra)
+		for i = 0; i < count; i += 1
+		{
+			arg = self.analyseExpr(n.extra[i])
+			param = makeType(TK.Invalid)
+			if i < fix
+			{
+				param = method.params[i]
+			}
+			else if variadic
+			{
+				if n.extra[i].flag
+				{
+					param = method.params[len(method.params) - 1]
+				}
+				else
+				{
+					param = self.storedTypeFromName(variadicElement(method.paramNames[len(method.paramNames) - 1]))
+				}
+			}
+			if !self.assignable(param, arg, n.extra[i])
+			{
+				self.error("argument " + (i + 1).str() + " to method '" + n.text + "' requires " + typeName(param) + ", got " + typeName(arg))
+			}
+			if i < fix { self.checkUniqueHandleArgument(n.extra[i], arg, param) }
+			if self.affineType(param) and self.affineListElementAccess(n.extra[i]) and !StrHasPrefix(param.ownership, "borrow") and (method.ownership != "manual" or param.ownership == "take:")
+			{
+				self.error("cannot pass an affine resource borrowed from a list to an owning parameter")
+			}
+		}
+		ret method
+	}
+	fn regInt(name:string, module:string, params:string, results:string)
+	{
+		sig = new FnSig
+		sig.params = self.typeList(params)
+		sig.results = self.typeList(results)
+		sig.paramNames = self.typeNames(params)
+		sig.resultNames = self.typeNames(results)
+		self.functions[name] = sig
+		self.intrinsicModules[name] = module
+		if module != "" { self.functions[module + "." + name] = sig }
+	}
+	fn typeNames(s:string) []string
+	{
+		out = new([]string)
+		bs = strbytes(s)
+		start = 0
+		for i = 0; i <= len(bs); i += 1
+		{
+			if i == len(bs) or bs[i] == 32
+			{
+				if i > start
+				{
+					append(out, str(bs, start, i - start))
+				}
+				start = i + 1
+			}
+		}
+		ret out
+	}
+	fn typeList(s:string) []SType
+	{
+		out = new([]SType)
+		bs = strbytes(s)
+		start = 0
+		for i = 0; i <= len(bs); i += 1
+		{
+			if i == len(bs) or bs[i] == 32
+			{
+				if i > start
+				{
+					append(out, self.typeFromName(str(bs, start, i - start)))
+				}
+				start = i + 1
+			}
+		}
+		ret out
+	}
+	fn registerIntrinsics()
+	{
+		self.registerGeneratedIntrinsics()
+	}
+}

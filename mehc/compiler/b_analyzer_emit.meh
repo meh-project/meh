@@ -1,0 +1,430 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn emissionItems(items:[]Node) []Node
+	{
+		out = new([]Node)
+		for statement = self.topLevelDeferPrelude { append(out, statement) }
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Function and len(n.tparams) > 0 { continue }
+			append(out, n)
+		}
+		for i = 0; i < len(self.moduleItems); i += 1
+		{
+			n = self.moduleItems[i]
+			if n.kind == N.Function and len(n.tparams) > 0 { continue }
+			append(out, n)
+		}
+		// Print lowering calls these private runtime helpers directly. Keep their
+		// analysed definitions available to IR generation even when installed
+		// module filtering omits an otherwise-unreferenced lowercase function.
+		for helper = ["fmtRender", "fmtRenderIntValue", "fmtRenderFloatValue"]
+		{
+			node = self.functionNodes["runtime." + helper]
+			if node == nil { continue }
+			present = false
+			for i = 0; i < len(out); i += 1
+			{
+				if out[i] == node
+				{
+					present = true
+					break
+				}
+			}
+			if present { continue }
+			append(out, node)
+		}
+		for i = 0; i < len(self.instances); i += 1
+		{
+			n = self.instances[i]
+			sig = self.functions[self.instanceKeys[i]]
+			if sig != nil
+			{
+				module = new Node(N.Directive)
+				module.text = "mod"
+				module.text2 = sig.module
+				if len(module.text2) == 0
+				{
+					module.text2 = "main"
+				}
+				append(out, module)
+			}
+			append(out, n)
+		}
+		for i = 0; i < len(self.synthesized); i += 1
+		{
+			append(out, self.synthesized[i])
+		}
+		ret out
+	}
+
+	// ensureFnInterface registers the synthesised interface behind a function
+	// type (fn:...), whose single method is invoke, so function values use the
+	// interface machinery.
+	fn ensureFnInterface(name:string)
+	{
+		_, has = self.interfaces[name]
+		if has
+		{
+			ret
+		}
+		info = new InterfaceInfo
+		sig = new FnSig
+		params = self.fnTypeParams(name)
+		results = self.fnTypeResults(name)
+		for i = 0; i < len(params); i += 1
+		{
+			append(sig.params, params[i])
+			append(sig.paramNames, typeName(params[i]))
+		}
+		for i = 0; i < len(results); i += 1
+		{
+			append(sig.results, results[i])
+			append(sig.resultNames, fnTypeResultNames(name)[i])
+		}
+		borrowSig = self.fnValueBorrowSignature(name)
+		sig.borrowResultParameters = borrowSig.borrowResultParameters
+		sig.borrowResultParameter = borrowSig.borrowResultParameter
+		info.methods["invoke"] = sig
+		self.interfaces[name] = info
+	}
+
+	// synthesizeClosure builds a closure class node for a lambda: one field per
+	// captured variable and an invoke method carrying the lambda body. The node
+	// is registered as a class and appended to self.synthesized.
+	fn synthesizeClosure(lambda:Node, params:[]string, results:[]string, fnType:string, captured:[]string) string
+	{
+		className = "__closure" + (self.synthesized.len() + 1).str()
+		c = new Node(N.Class)
+		c.text = className
+		c.source = lambda.source
+		c.line = lambda.line
+		for i = 0; i < len(captured); i += 1
+		{
+			v = self.findVariable(captured[i])
+			if v == nil
+			{
+				continue
+			}
+			f = new Node(N.Field)
+			f.text = captured[i]
+			ft = new Node(N.Type)
+			ft.text = self.typeKey(v.typ)
+			append(f.parts, ft)
+			append(c.extra, f)
+			if lambda.flag and v.deferValue != nil and v.deferValue.coroutine
+			{
+				capture = self.cloneVariable(v.deferValue)
+				capture.deferBinding = v.deferBinding
+				self.deferCaptureValues[className + "/" + captured[i]] = capture
+			}
+		}
+		invoke = new Node(N.Method)
+		invoke.text = "invoke"
+		invoke.source = lambda.source
+		invoke.line = lambda.line
+		if lambda.flag
+		{
+			invoke.flag = true
+			invoke.text2 = lambda.text
+			invoke.value = lambda.value
+			invoke.unchecked = lambda.unchecked
+		}
+		for i = 0; i < len(params); i += 1
+		{
+			p = new Node(N.Param)
+			if i < len(lambda.extra)
+			{
+				p.text = lambda.extra[i].text
+			}
+			else
+			{
+				p.text = "p" + i.str()
+			}
+			pt = new Node(N.Type)
+			pt.text = params[i]
+			append(p.parts, pt)
+			append(invoke.extra, p)
+		}
+		for i = 0; i < len(results); i += 1
+		{
+			r = new Node(N.Type)
+			r.text = results[i]
+			append(invoke.more, r)
+		}
+		// The invoke body is the lambda body, cloned so the lambda's own node
+		// is untouched; captured variables resolve to self fields via borrowed
+		// slots, which the emitter maps by name.
+		invoke.tail = self.cloneNodes(lambda.tail, new(map[string]string))
+		append(c.tail, invoke)
+		// Register the class like a normal declaration.
+		self.registerStruct(c)
+		append(self.structOrder, className)
+		self.methodNodes[className] = new([]Node)
+		append(self.methodNodes[className], invoke)
+		append(self.synthesized, c)
+		self.analyseNestedFunction("invoke", invoke, className, self.structs[className].methods["invoke"])
+		ret className
+	}
+
+	// fnrefName returns the adapter class name for a bare function reference.
+	fn fnrefName(fnName:string) string
+	{
+		ret "__fnref_" + fnName
+	}
+
+	// Automatic tuple calls acquire owned records and reference-counted fields.
+	fn fnrefOwnsBorrowedTuple(sig:FnSig) bool
+	{
+		if len(sig.results) < 2 or sig.ownership == "manual" { ret false }
+		borrowed = false
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if !StrHasPrefix(sig.resultNames[i], "borrow") { continue }
+			if !StrHasPrefix(sig.resultNames[i], "borrow(") { ret false }
+			t = sig.results[i]
+			if t.kind == TK.Struct
+			{
+				info, found = self.structs[t.name]
+				if !found or info.isUnion { ret false }
+			}
+			else if t.kind != TK.Str and t.kind != TK.Err and t.kind != TK.List and t.kind != TK.Map and t.kind != TK.Set and t.kind != TK.Interface { ret false }
+			borrowed = true
+		}
+		ret borrowed
+	}
+
+	fn fnrefHasBorrowedTuple(sig:FnSig) bool
+	{
+		if sig == nil or len(sig.resultNames) < 2 { ret false }
+		for result = sig.resultNames
+		{
+			if StrHasPrefix(result, "borrow(") { ret true }
+		}
+		ret false
+	}
+
+	// synthesizeFnref builds the __fnref_<name> adapter class for a bare
+	// function name used as a value: a class with no fields and an invoke
+	// method that calls the named function with its parameters.
+	fn synthesizeFnref(fnName:string, fnType:string) string
+	{
+		className = self.fnrefName(fnName)
+		_, has = self.structs[className]
+		if has
+		{
+			ret className
+		}
+		fnSig = self.functions[fnName]
+		params = new([]string)
+		for i = 0; i < len(fnSig.paramNames); i += 1
+		{
+			pnm = fnSig.paramNames[i]
+			if !isVariadicParam(pnm)
+			{
+				_, typeName = splitNameType(pnm)
+				if isVariadicParam(typeName) { pnm = typeName }
+				else { pnm = self.fnTypeKey(fnSig.params[i]) }
+			}
+			if len(pnm) == 0 or self.fnrefOwnsBorrowedTuple(fnSig) and !(fnSig.params[i].kind == TK.Struct and self.isPlainStruct(fnSig.params[i].name))
+			{
+				pnm = self.fnTypeKey(fnSig.params[i])
+			}
+			append(params, pnm)
+		}
+		results = new([]string)
+		for i = 0; i < len(fnSig.results); i += 1
+		{
+			resultName = self.fnTypeKey(fnSig.results[i])
+			if i < len(fnSig.borrowResultParameters) and fnSig.borrowResultParameters[i] >= 0
+			{
+				resultName = "borrow(__p" + fnSig.borrowResultParameters[i].str() + "):" + resultName
+			}
+			append(results, resultName)
+		}
+		c = new Node(N.Class)
+		c.text = className
+		invoke = new Node(N.Method)
+		invoke.text = "invoke"
+		for i = 0; i < len(params); i += 1
+		{
+			p = new Node(N.Param)
+			p.text = "__p" + i.str()
+			pt = new Node(N.Type)
+			pt.text = params[i]
+			append(p.parts, pt)
+			append(invoke.extra, p)
+		}
+		for i = 0; i < len(results); i += 1
+		{
+			r = new Node(N.Type)
+			r.text = results[i]
+			append(invoke.more, r)
+		}
+		// Body: return the call to the named function with the parameters.
+		call = new Node(N.Call)
+		call.text = fnName
+		for i = 0; i < len(params); i += 1
+		{
+			arg = new Node(N.Name)
+			arg.text = "__p" + i.str()
+			// Forward a variadic list through the spread syntax so the callee
+			// receives its concrete list parameter.
+			if isVariadicParam(params[i])
+			{
+				arg.flag = true
+			}
+			// A consuming reference adapter owns this parameter. Forward its
+			// reference and clear the adapter slot before its exit cleanup.
+			info = self.structs[fnSig.params[i].name]
+			parameterType = fnSig.params[i]
+			if parameterType.ownership == "take:" and (info != nil and info.isClass or self.managedType(parameterType) or parameterType.kind == TK.Err)
+			{
+				transfer = new Node(N.Call)
+				transfer.text = "take"
+				append(transfer.parts, arg)
+				arg = transfer
+			}
+			append(call.parts, arg)
+		}
+		if self.fnrefOwnsBorrowedTuple(fnSig)
+		{
+			// Call lowering acquires these fields before adapter argument cleanup.
+			rnode = new Node(N.Return)
+			append(rnode.parts, call)
+			append(invoke.tail, rnode)
+		}
+		else if len(results) > 1
+		{
+			// Multi-value: bind the results, then return them.
+			mv = new Node(N.MultiAssign)
+			for i = 0; i < len(results); i += 1
+			{
+				b = new Node(N.Name)
+				b.text = "__r" + i.str()
+				append(mv.extra, b)
+			}
+			append(mv.parts, call)
+			append(invoke.tail, mv)
+			rnode = new Node(N.Return)
+			for i = 0; i < len(results); i += 1
+			{
+				rv = new Node(N.Name)
+				rv.text = "__r" + i.str()
+				append(rnode.parts, rv)
+			}
+			append(invoke.tail, rnode)
+		}
+		else if len(results) == 1
+		{
+			rnode = new Node(N.Return)
+			append(rnode.parts, call)
+			append(invoke.tail, rnode)
+		}
+		else
+		{
+			es = new Node(N.ExprStmt)
+			append(es.parts, call)
+			append(invoke.tail, es)
+		}
+		append(c.tail, invoke)
+		self.registerStruct(c)
+		append(self.structOrder, className)
+		self.methodNodes[className] = new([]Node)
+		append(self.methodNodes[className], invoke)
+		append(self.synthesized, c)
+		self.analyseNestedFunction("invoke", invoke, className, self.structs[className].methods["invoke"])
+		ret className
+	}
+
+	// collectCaptures walks a node and records free variable references, i.e.
+	// names that are not declared inside the lambda itself. Parameters are
+	// declared first so they are not captured.
+	fn collectCaptures(n:Node, declared:map[string]bool, out:[]string)
+	{
+		if n.kind == N.Binary and n.text == "has"
+		{
+			self.collectCaptures(n.parts[0], declared, out)
+			ret
+		}
+		if n.kind == N.Name
+		{
+			_, isLocal = declared[n.text]
+			if !isLocal and n.text != "self"
+			{
+				v = self.bindingExpressionVariable(n)
+				if v != nil
+				{
+					if v.deferValue != nil and v.deferValue.borrowSource != "" and !self.scopedDeferCapture
+					{
+						self.error("borrowed value cannot escape through a closure")
+						ret
+					}
+					if v.borrowSource != ""
+					{
+						self.error("borrowed value cannot escape through a closure")
+						ret
+					}
+					if v.pooled
+					{
+						self.error("pooled value cannot escape through a closure")
+						ret
+					}
+					if !self.captureSeen[n.text]
+					{
+						self.captureSeen[n.text] = true
+						append(out, n.text)
+					}
+				}
+			}
+			ret
+		}
+		// A call whose callee is a variable (function value) captures it; the
+		// callee name is stored in n.text rather than as a child node.
+		if n.kind == N.Call and n.text != ""
+		{
+			if !declared[n.text]
+			{
+				v = self.findVariable(n.text)
+				if v != nil
+				{
+					if v.borrowSource != ""
+					{
+						self.error("borrowed value cannot escape through a closure")
+						ret
+					}
+					if v.pooled
+					{
+						self.error("pooled value cannot escape through a closure")
+						ret
+					}
+					if !self.captureSeen[n.text]
+					{
+						self.captureSeen[n.text] = true
+						append(out, n.text)
+					}
+				}
+			}
+		}
+		for i = 0; i < len(n.parts); i += 1
+		{
+			self.collectCaptures(n.parts[i], declared, out)
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			self.collectCaptures(n.extra[i], declared, out)
+		}
+		for i = 0; i < len(n.more); i += 1
+		{
+			self.collectCaptures(n.more[i], declared, out)
+		}
+		for i = 0; i < len(n.tail); i += 1
+		{
+			self.collectCaptures(n.tail[i], declared, out)
+		}
+	}
+}

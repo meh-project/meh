@@ -1,0 +1,109 @@
+@mod http
+
+// Test-only bridge: exercise the real private parser and serializers.
+fn RequestFormatProbe(url:string, overrideHost:string, absoluteForm:bool, proxyAuthorization:string) string, error
+{
+	scheme, host, port, path, e = parseURL(url)
+	if e != nil { ret "", e }
+	request = new Request
+	request.method = "GET"
+	if overrideHost != "" { request.SetHeader("Host", overrideHost) }
+	ret buildRequest(request, scheme, host, port, path, absoluteForm, proxyAuthorization), nil
+}
+
+fn ConnectAuthorityProbe(host:string, port:int64) string
+{
+	ret httpAuthority(host, port)
+}
+
+fn RedirectFormatProbe(location:string) string, error
+{
+	ret resolveURL("https", "origin.invalid", 443, "/base/Page", location)
+}
+
+fn ProxyFormatProbe(url:string) string, error
+{
+	proxy, e = httpParseProxy(url)
+	if e != nil { ret "", e }
+	ret proxy.host + ":" + proxy.port.str() + "|" + proxy.authorization, nil
+}
+
+// Only the connection dependency is substituted in the private test snapshot.
+// The real URL caller, HTTP/2 handshake, frame writer and HPACK codec run.
+class RequestFormatHTTP2Conn
+{
+	input:[]byte
+	output:string
+	position:int64
+	fn init(input:[]byte) { self.input = input }
+	fn read(buffer:[]byte) int64, error
+	{
+		amount = len(buffer)
+		if amount > len(self.input) - self.position { amount = len(self.input) - self.position }
+		for index = 0; index < amount; index += 1 { buffer[index] = self.input[self.position + index] }
+		self.position += amount
+		ret amount, nil
+	}
+	fn write(buffer:[]byte) int64, error { self.output += str(buffer, 0, len(buffer)); ret len(buffer), nil }
+	fn writeStr(value:string) int64, error { self.output += value; ret len(value), nil }
+	fn close() error { ret nil }
+}
+
+mut requestFormatHTTP2Connection:RequestFormatHTTP2Conn = nil
+
+fn RequestFormatHTTP2Connect(scheme:string, host:string, port:int64, store:crypto.TrustStore) ConnHolder, error
+{
+	seed = new RequestFormatHTTP2Conn(bytes(0))
+	e = HTTP2WriteFrame(seed, new Http2Frame(HTTP2FrameSettings, 0, 0, bytes(0)))
+	if e != nil { ret nil, e }
+	status = new HttpHeader; status.name = ":status"; status.value = "200"
+	encoded, e = HTTP2EncodeHeaders([status])
+	if e != nil { ret nil, e }
+	e = HTTP2WriteFrame(seed, new Http2Frame(HTTP2FrameHeaders, HTTP2FlagEndHeaders | HTTP2FlagEndStream, 1, encoded))
+	if e != nil { ret nil, e }
+	connection = new RequestFormatHTTP2Conn(strbytes(seed.output))
+	requestFormatHTTP2Connection = connection
+	holder = new ConnHolder(connection); holder.protocol = "h2"
+	ret holder, nil
+}
+
+fn requestFormatHTTP2Output() []HttpHeader, error
+{
+	connection = requestFormatHTTP2Connection
+	requestFormatHTTP2Connection = nil
+	if connection == nil { ret new([]HttpHeader), error("missing HTTP/2 test connection") }
+	reader = new RequestFormatHTTP2Conn(strbytes(connection.output))
+	if len(reader.input) < 24 or str(reader.input, 0, 24) != str(http2Preface(), 0, 24)
+	{ ret new([]HttpHeader), error("missing HTTP/2 preface") }
+	reader.position = 24
+	for reader.position < len(reader.input)
+	{
+		frame, e = HTTP2ReadFrame(reader)
+		if e != nil { ret new([]HttpHeader), e }
+		if frame.typ == HTTP2FrameHeaders and frame.streamID == 1 { ret HTTP2DecodeHeaders(frame.payload) }
+	}
+	ret new([]HttpHeader), error("missing HTTP/2 request headers")
+}
+
+fn HTTP2URLFormatProbe(url:string, overrideHost:string) []HttpHeader, error
+{
+	request = new Request; request.url = url; request.method = "GET"
+	if overrideHost != "" { request.SetHeader("hOsT", overrideHost) }
+	response, e = doRequestRequestWithStore(request, 0, nil)
+	if e != nil { requestFormatHTTP2Connection = nil; ret new([]HttpHeader), e }
+	if response.status != 200 { requestFormatHTTP2Connection = nil; ret new([]HttpHeader), error("unexpected test response") }
+	ret requestFormatHTTP2Output()
+}
+
+fn HTTP2OpaqueFormatProbe(authority:string, overrideHost:string, secure:bool) []HttpHeader, error
+{
+	holder, e = RequestFormatHTTP2Connect("", "", 0, nil)
+	if e != nil { ret new([]HttpHeader), e }
+	defer holder.conn.close()
+	request = new Request; request.method = "GET"
+	if overrideHost != "" { request.SetHeader("Host", overrideHost) }
+	response, e = HTTP2DoRequest(holder.conn, request, authority, "/Case%2FKeep?Key=VaL", secure)
+	if e != nil { requestFormatHTTP2Connection = nil; ret new([]HttpHeader), e }
+	if response.status != 200 { requestFormatHTTP2Connection = nil; ret new([]HttpHeader), error("unexpected test response") }
+	ret requestFormatHTTP2Output()
+}

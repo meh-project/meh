@@ -1,0 +1,255 @@
+@mod runtime
+
+// Byte-list runtime functions, ported from meh_runtime.cpp. A []byte is a
+// meh.list header (refcount@0, length@8, capacity@16, items@24) whose item
+// storage is densely packed bytes rather than 8-byte slots, so the grow and
+// copy loops step one byte at a time. Byte-list headers reserve storage@32
+// and view@40 for their private backing allocation bookkeeping.
+
+// bytesStorageNew owns an item allocation. A byte-list header holds one
+// reference and every bytesView holds another, keeping existing views valid
+// when an owning list grows into a replacement allocation.
+fn bytesStorageNew(items:uint64, capacity:int64) uint64
+{
+	storage = rawAlloc(16)
+	rawStore32(storage, 0, 1)
+	rawStorePtr(storage, 8, items)
+	if runtimeLeakTrackingEnabled { leakRegister(storage, 1, 16 + capacity) }
+	ret storage
+}
+
+fn bytesStorageRetain(storage:uint64)
+{
+	if storage == 0 { ret }
+	_ = rawAtomicAdd32(storage, 1)
+}
+
+fn bytesStorageRelease(storage:uint64)
+{
+	if storage == 0 { ret }
+	n = rawAtomicAdd32(storage, -1)
+	if n == 0
+	{
+		items = rawLoadPtr(storage, 8)
+		if runtimeLeakTrackingEnabled { leakUnregister(storage) }
+		rawFree(items)
+		rawFree(storage)
+	}
+}
+
+// bytesWrap wraps the adopted byte buffer at items as a list of count bytes;
+// the caller owns the fresh list.
+fn bytesWrap(count:int64, items:uint64) []uint8
+{
+	storage = bytesStorageNew(items, count)
+	list = rawAlloc(48)
+	rawStore32(list, 0, 1)
+	rawStore64(list, 8, count)
+	rawStore64(list, 16, count)
+	rawStorePtr(list, 24, items)
+	rawStorePtr(list, 32, storage)
+	rawStore64(list, 40, 0)
+	if runtimeLeakTrackingEnabled { leakRegister(list, 1, 48) }
+	ret rawWrap(list)
+}
+
+// bytesNew builds a list of n zeroed bytes, mirroring meh_os_bytes.
+fn bytesNew(n:int64) []uint8
+{
+	if n < 0
+	{
+		n = 0
+	}
+	items = rawAlloc(uint(n))
+	for i = 0; i < n; i += 1
+	{
+		rawStore8(items, i, 0)
+	}
+	ret bytesWrap(n, items)
+}
+
+// bytesReserve creates an empty byte list with uninitialised capacity.
+// Callers must populate bytes before extending its length.
+fn bytesReserve(capacity:int64) []uint8
+{
+	if capacity < 0 { capacity = 0 }
+	items = rawAlloc(uint(capacity))
+	storage = bytesStorageNew(items, capacity)
+	list = rawAlloc(48)
+	rawStore32(list, 0, 1)
+	rawStore64(list, 8, 0)
+	rawStore64(list, 16, capacity)
+	rawStorePtr(list, 24, items)
+	rawStorePtr(list, 32, storage)
+	rawStore64(list, 40, 0)
+	if runtimeLeakTrackingEnabled { leakRegister(list, 1, 48) }
+	ret rawWrap(list)
+}
+
+// bytesView returns a retained, mutable byte-list view over an existing list.
+// The view carries its own reference to the backing allocation and reports its
+// ordinary view length as capacity.
+fn bytesView(data:[]byte, start:int64, count:int64) []byte
+{
+	if rawAddr(data) == 0
+	{
+		ret bytesNew(0)
+	}
+	if start < 0 or count < 0 or start > len(data) or count > len(data) - start
+	{
+		ret bytesNew(0)
+	}
+	owner = rawAddr(data)
+	items = rawLoadPtr(owner, 24)
+	storage = rawLoadPtr(owner, 32)
+	if storage == 0 { ret bytesNew(0) }
+	bytesStorageRetain(storage)
+	view = rawAlloc(48)
+	rawStore32(view, 0, 1)
+	rawStore64(view, 8, count)
+	rawStore64(view, 16, count)
+	rawStorePtr(view, 24, items + uint(start))
+	rawStorePtr(view, 32, storage)
+	rawStore64(view, 40, 1)
+	if runtimeLeakTrackingEnabled { leakRegister(view, 1, 48) }
+	ret rawWrap(view)
+}
+
+// bytesRelease releases a byte list or view. Both retain their backing
+// allocation, while only an allocation's final release frees its bytes.
+fn bytesRelease(addr:uint64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	n = rawAtomicAdd32(addr, -1)
+	if n == 0
+	{
+		storage = rawLoadPtr(addr, 32)
+		if runtimeLeakTrackingEnabled { leakUnregister(addr) }
+		rawFree(addr)
+		bytesStorageRelease(storage)
+	}
+}
+
+// bytesGrow grows the byte buffer so it holds at least length bytes,
+// copying the existing bytes across, mirroring meh_bytes_grow.
+fn bytesGrow(addr:uint64, length:int64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	capacity = rawLoad64(addr, 16)
+	olditems = rawLoadPtr(addr, 24)
+	oldstorage = rawLoadPtr(addr, 32)
+	if rawLoad64(addr, 40) != 0
+	{
+		newCap = capacity
+		if newCap < 4 { newCap = 4 }
+		for newCap <= length
+		{
+			newCap = newCap * 2
+		}
+		newitems = rawAlloc(uint(newCap))
+		currentLength = rawLoad64(addr, 8)
+		for i = 0; i < currentLength; i += 1
+		{
+			rawStore8(newitems, i, rawLoad8(olditems, i))
+		}
+		storage = bytesStorageNew(newitems, newCap)
+		rawStorePtr(addr, 24, newitems)
+		rawStore64(addr, 16, newCap)
+		rawStorePtr(addr, 32, storage)
+		rawStore64(addr, 40, 0)
+		bytesStorageRelease(oldstorage)
+		ret
+	}
+	newCap = capacity
+	if newCap == 0
+	{
+		newCap = 4
+	}
+	else
+	{
+		newCap = newCap * 2
+	}
+	for newCap <= length
+	{
+		newCap = newCap * 2
+	}
+	newitems = rawAlloc(uint(newCap))
+	for i = 0; i < capacity; i += 1
+	{
+		rawStore8(newitems, i, rawLoad8(olditems, i))
+	}
+	storage = bytesStorageNew(newitems, newCap)
+	rawStorePtr(addr, 24, newitems)
+	rawStore64(addr, 16, newCap)
+	rawStorePtr(addr, 32, storage)
+	bytesStorageRelease(oldstorage)
+}
+
+// bytesAppend appends one byte, growing the buffer as needed.
+fn bytesAppend(addr:uint64, byte:int64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	length = rawLoad64(addr, 8)
+	if length >= rawLoad64(addr, 16)
+	{
+		bytesGrow(addr, length)
+	}
+	items = rawLoadPtr(addr, 24)
+	rawStore8(items, length, byte)
+	rawStore64(addr, 8, length + 1)
+}
+
+// bytesSetlen trims a byte list's length to length (clamped to capacity),
+// mirroring meh_os_setlen.
+fn bytesSetlen(addr:uint64, length:int64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	if length < 0
+	{
+		length = 0
+	}
+	cap = rawLoad64(addr, 16)
+	if length > cap
+	{
+		length = cap
+	}
+	rawStore64(addr, 8, length)
+}
+
+// bytesSlice copies [start, start+count) into a fresh byte list, mirroring
+// meh_bytes_slice.
+fn bytesSlice(addr:uint64, start:int64, count:int64) []uint8
+{
+	if addr == 0
+	{
+		ret bytesNew(0)
+	}
+	length = rawLoad64(addr, 8)
+	if start < 0 or count <= 0 or start >= length
+	{
+		ret bytesNew(0)
+	}
+	if count > length - start
+	{
+		count = length - start
+	}
+	items = rawAlloc(uint(count))
+	src = rawLoadPtr(addr, 24)
+	for i = 0; i < count; i += 1
+	{
+		rawStore8(items, i, rawLoad8(src, start + i))
+	}
+	ret bytesWrap(count, items)
+}

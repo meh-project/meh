@@ -1,0 +1,1006 @@
+@dot strings
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	fn genMethod(className:string, n:Node)
+	{
+		// Reset per-function state.
+		self.counter = 0
+		self.labelCounter = 0
+		self.fnOut = new([]string)
+		self.inFunction = true
+		self.returned = false
+		self.slots = new(map[string]string)
+		self.slotTypes = new(map[string]SType)
+		self.slotStack = new(map[string]bool)
+		self.managed = new([]string)
+		self.loopStack = new([]LoopLabels)
+		self.fnDefers = new([]DeferredStatement)
+		self.poolStack = new([]string)
+		self.poolNames = new([]string)
+		self.poolScopeDepth = new([]int64)
+		self.poolCoroScopes = new([]bool)
+		self.paramSlots = new(map[string]bool)
+		self.fnManaged = new([]string)
+		sig = self.structs[className].methods[n.text]
+		self.current = sig
+		self.currentOwnership = sig.ownership
+		self.currentFnValueAdapter = n.text == "invoke" and
+			(StrHasPrefix(className, "__closure") or StrHasPrefix(className, "__fnref_"))
+		retType = self.fnResultType(sig)
+		self.currentRetType = retType
+		self.currentResults = sig.resultNames
+		self.currentBlock = "entry"
+		self.terminated = false
+		params = "ptr %0"
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			_, pty = splitNameType(sig.paramNames[i])
+			params = params + ", " + self.llvmType(self.typeFromTypeName(pty)) + " %" + (i + 1).str()
+		}
+		linkage = self.implementationLinkage(n)
+		// Synthesised adapters are private to their compilation unit. Their
+		// sequence names can also occur in a linked static runtime image;
+		// interface tables carry their addresses without exporting the names.
+		if self.currentFnValueAdapter { linkage = "internal " }
+		self.emit("define " + linkage + retType + " @" + className + "_" + n.text + "(" + params + ") " + self.userFunctionAttributes() + " {")
+		self.emit("entry:")
+		self.emitStackCheck()
+		// self is param %0. The caller retains the receiver before the call,
+		// so the method releases it on exit (balanced with irgen_member's
+		// meh_retain on the receiver and irgen_new's retain before init).
+		slot = self.declareSlot("self")
+		self.emit("  " + slot + " = alloca ptr, align 8")
+		self.emit("  store ptr %0, ptr " + slot + ", align 8")
+		self.slotTypes["self"] = new SType(TK.Struct, 0, className)
+		// deinit and methods returning a borrow from self keep the receiver
+		// borrowed; other methods consume the caller's retained handle.
+		if !self.freestanding and n.text != "deinit" and !irBorrowsParameter(sig, "self")
+		{
+			self.manageParameter("self")
+		}
+		// Closure invoke methods read captured variables through self fields:
+		// alias each capture name to its field's address so name references
+		// read and write the closure's captured copy.
+		if n.text == "invoke"
+		{
+			info, hasInfo = self.structs[className]
+			if hasInfo
+			{
+				for i = 0; i < len(info.fieldNames); i += 1
+				{
+					fname = info.fieldNames[i]
+					fld = self.temp()
+					self.emit("  " + fld + " = getelementptr inbounds nuw %" + className + ", ptr %0, i32 0, i32 " + (i + 1).str())
+					self.slots[fname] = fld
+					self.slotTypes[fname] = info.fields[i].typ
+					// These slots alias fields owned by self. Its deallocator
+					// releases them; invocation cleanup must preserve captures.
+				}
+			}
+		}
+		// Method arguments.
+		argSlots = self.temp()
+		self.emit("  " + argSlots + " = alloca i64, i64 " + len(sig.paramNames).str() + ", align 8")
+		idx = 1
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			pname, pty = splitNameType(sig.paramNames[i])
+			pt = self.typeFromTypeName(pty)
+			borrowed = irBorrowsParameter(sig, pname)
+			pname = ParameterBindingName(pname, i)
+			self.slotTypes[pname] = pt
+			pslot = self.declareSlot(pname)
+			self.emit("  " + pslot + " = alloca " + self.llvmType(pt) + ", align 8")
+			if pt.kind == TK.Str
+			{
+				self.emit("  store ptr %" + idx.str() + ", ptr " + pslot + ", align 8")
+				if pt.ownership != "borrow:" and !borrowed { self.manageParameter(pname) }
+			}
+			else
+			{
+				self.storeZero(pslot, pt)
+				self.emit("  store " + self.llvmType(pt) + " %" + idx.str() + ", ptr " + pslot + ", align 8")
+				if (pt.kind == TK.Interface or self.isManagedScalarTuple(pt)) and pt.ownership != "borrow:" and !borrowed { self.manageParameter(pname) }
+			}
+			// A take-qualified record, class or error transfers its owned storage to this
+			// method. Release it on automatic exits unless the result borrows it;
+			// manual methods remain responsible for their own cleanup.
+			recordTuple = self.isManagedTuple(pt) and !self.isManagedScalarTuple(pt)
+			if (recordTuple or self.isValueStruct(pt) or self.structIsClass(pt) or pt.kind == TK.Err or pt.kind == TK.List or pt.kind == TK.Map or pt.kind == TK.Set) and pt.ownership == "take:" and !borrowed
+			{
+				self.manageParameter(pname)
+			}
+			self.paramSlots[pname] = true
+			self.ownReassignedParameter(pname, pt, "%" + idx.str(), pslot, n.tail)
+			idx = idx + 1
+		}
+		hasCo = self.nodeHasCo(n)
+		self.scopedCoro = hasCo and sig.ownership != "manual"
+		if self.scopedCoro
+		{
+			self.scopeBegin()
+		}
+		self.prepareFunctionDefers(n.tail)
+		self.genStatements(n.tail)
+		if !self.terminated
+		{
+			self.emitDefers()
+			if self.scopedCoro
+			{
+				self.scopePopTo()
+			}
+			self.releaseManaged()
+			self.endPools()
+			if len(sig.resultNames) == 0
+			{
+				self.emit("  ret void")
+			}
+			else if len(sig.resultNames) == 1
+			{
+				rt = self.typeFromTypeName(sig.resultNames[0])
+				self.emit("  ret " + self.zeroValue(rt))
+			}
+			else
+			{
+				self.emit("  unreachable")
+			}
+		}
+		self.emit("}")
+		self.emit("")
+		self.finishFunction()
+	}
+
+	// genClassDealloc emits `void @ClassName_dealloc(ptr)` that runs deinit,
+	// releases refcounted/interface fields, zeroes weak slots and frees the
+	// object. It is the deallocator stored at itab index 0 and passed to
+	// meh_release for class objects.
+	fn genClassDealloc(className:string, n:Node)
+	{
+		self.genClassDeallocBody(className, n, false)
+		if self.tracksTeardown() { self.genClassDeallocBody(className, n, true) }
+	}
+
+	fn genClassDeallocBody(className:string, n:Node, finishing:bool)
+	{
+		self.current = new FnSig
+		self.currentOwnership = "auto"
+		self.counter = 0
+		self.labelCounter = 0
+		self.fnOut = new([]string)
+		self.inFunction = true
+		self.returned = false
+		self.slots = new(map[string]string)
+		self.slotTypes = new(map[string]SType)
+		self.slotStack = new(map[string]bool)
+		self.managed = new([]string)
+		symbol = className + "_dealloc"
+		if finishing { symbol += ".finish" }
+		self.emit("define " + self.implementationLinkage(n) + "void @" + symbol + "(ptr %0) " + self.userFunctionAttributes() + " {")
+		self.emit("entry:")
+		self.emitStackCheck()
+		info = self.structs[className]
+		teardown = self.registerTeardown(className, finishing)
+		hasDeinit = false
+		if info != nil
+		{
+			for methodName, _ = info.methods
+			{
+				if methodName == "deinit"
+				{
+					hasDeinit = true
+				}
+			}
+		}
+		if hasDeinit and !finishing
+		{
+			if !self.freestanding
+			{
+				// Teardown owns the storage until this deallocator frees it.
+				// Mark the header immortal so calls through self or borrowed
+				// aliases cannot restart destruction on receiver release.
+				self.emit("  store i32 2147483647, ptr %0, align 4")
+			}
+			self.emit("  call void @" + className + "_deinit(ptr %0)")
+		}
+		if info != nil
+		{
+			for i = 0; i < len(info.fieldNames); i += 1
+			{
+				ft = info.fields[i].typ
+				if self.weakFields[className + "." + info.fieldNames[i]]
+				{
+					if !self.freestanding
+					{
+						wf = self.temp()
+						self.emit("  " + wf + " = getelementptr inbounds nuw %" + className + ", ptr %0, i32 0, i32 " + (i + 1).str())
+						wc = self.temp()
+						self.emit("  " + wc + " = ptrtoint ptr " + wf + " to i64")
+						self.emit("  call void @mehfn.weakClear(i64 " + wc + ")")
+					}
+					continue
+				}
+				if !self.isManaged(ft) and ft.kind != TK.Struct
+				{
+					continue
+				}
+				fld = self.temp()
+				self.emit("  " + fld + " = getelementptr inbounds nuw %" + className + ", ptr %0, i32 0, i32 " + (i + 1).str())
+				self.emitTeardownFieldRelease(fld, ft, 8)
+			}
+		}
+		if !self.freestanding or self.runtimeMinimal
+		{
+			wn = self.temp()
+			self.emit("  " + wn + " = ptrtoint ptr %0 to i64")
+			if !self.freestanding { self.emit("  call void @mehfn.weakNil(i64 " + wn + ")") }
+			if teardown != "0" { self.emit("  call void @mehfn.endOwnedTeardown(i64 " + teardown + ")") }
+			self.emit("  call void @mehfn.runtimeRawFree(i64 " + wn + ")")
+		}
+		self.emit("  ret void")
+		self.emit("}")
+		self.emit("")
+		self.finishFunction()
+	}
+
+	// genDataDealloc emits `void @Name_dealloc(ptr)` for plain structs and
+	// unions so free() on one resolves. Unions carry no managed fields (the
+	// analyser rejects them); plain structs release their managed fields with
+	// the same per-field deallocation as classes but at the right offsets
+	// (they have no reference-count header).
+	fn genDataDealloc(className:string, n:Node)
+	{
+		self.genDataDeallocBody(className, n, false)
+		if self.tracksTeardown() { self.genDataDeallocBody(className, n, true) }
+	}
+
+	fn genDataDeallocBody(className:string, n:Node, finishing:bool)
+	{
+		// Generated teardown owns the fields regardless of the previous body.
+		self.current = new FnSig
+		self.currentOwnership = "auto"
+		self.counter = 0
+		self.labelCounter = 0
+		self.fnOut = new([]string)
+		self.inFunction = true
+		self.returned = false
+		self.slots = new(map[string]string)
+		self.slotTypes = new(map[string]SType)
+		self.slotStack = new(map[string]bool)
+		self.managed = new([]string)
+		symbol = className + "_dealloc"
+		if finishing { symbol += ".finish" }
+		self.emit("define " + self.implementationLinkage(n) + "void @" + symbol + "(ptr %0) " + self.userFunctionAttributes() + " {")
+		self.emit("entry:")
+		self.emitStackCheck()
+		info = self.structs[className]
+		teardown = self.registerTeardown(className, finishing)
+		if info != nil and !info.isUnion
+		{
+			if info.isVariant
+			{
+				agg = self.structAggType(className)
+				tagged = self.temp()
+				self.emit("  " + tagged + " = load " + agg + ", ptr %0, align 8")
+				tag = self.temp()
+				self.emit("  " + tag + " = extractvalue " + agg + " " + tagged + ", 0")
+				endLabel = self.newLabel("variant.dealloc.end")
+				labels = new([]string)
+				line = "  switch i32 " + tag + ", label %" + endLabel + " ["
+				for i = 0; i < len(info.variantCases); i += 1
+				{
+					label = self.newLabel("variant.dealloc.case")
+					append(labels, label)
+					line = line + "\n    i32 " + i.str() + ", label %" + label
+				}
+				self.emit(line + "\n  ]")
+				for i = 0; i < len(info.variantCases); i += 1
+				{
+					self.emitBlock(labels[i])
+					payload = self.temp()
+					self.emit("  " + payload + " = getelementptr inbounds " + agg + ", ptr %0, i32 0, i32 1, i32 0")
+					offset:int64 = 0
+					for j = 0; j < len(info.variantCases[i].fields); j += 1
+					{
+						ft = info.variantCases[i].fields[j].typ
+						if self.isManaged(ft) or ft.kind == TK.Struct
+						{
+							addr = payload
+							if offset > 0
+							{
+								addr = self.temp()
+								self.emit("  " + addr + " = getelementptr i8, ptr " + payload + ", i64 " + offset.str())
+							}
+							self.emitTeardownFieldRelease(addr, ft, 1)
+						}
+						offset = offset + self.elementSize(ft)
+					}
+					self.emit("  br label %" + endLabel)
+				}
+				self.emitBlock(endLabel)
+			}
+			else
+			{
+				for i = 0; i < len(info.fieldNames); i += 1
+				{
+					ft = info.fields[i].typ
+				if self.weakFields[className + "." + info.fieldNames[i]]
+				{
+					if !self.freestanding
+					{
+						wf = self.fieldAddress(className, info, info.fieldNames[i], "%0")
+						wc = self.temp()
+						self.emit("  " + wc + " = ptrtoint ptr " + wf + " to i64")
+						self.emit("  call void @mehfn.weakClear(i64 " + wc + ")")
+					}
+					continue
+				}
+				if !self.isManaged(ft) and ft.kind != TK.Struct
+				{
+					continue
+				}
+				fld = self.fieldAddress(className, info, info.fieldNames[i], "%0")
+				self.emitTeardownFieldRelease(fld, ft, 8)
+				}
+			}
+		}
+		if !self.freestanding or self.runtimeMinimal
+		{
+			wn = self.temp()
+			self.emit("  " + wn + " = ptrtoint ptr %0 to i64")
+			if !self.freestanding { self.emit("  call void @mehfn.weakNil(i64 " + wn + ")") }
+			if teardown != "0" { self.emit("  call void @mehfn.endOwnedTeardown(i64 " + teardown + ")") }
+			self.emit("  call void @mehfn.runtimeRawFree(i64 " + wn + ")")
+		}
+		self.emit("  ret void")
+		self.emit("}")
+		self.emit("")
+		self.finishFunction()
+	}
+
+	// copyStructValue emits a deep copy of a plain-struct or union value: a
+	// fresh allocation whose fields mirror the source, retaining managed fields
+	// and recursively copying nested plain structs, so the copy shares nothing
+	// with the source. Classes are refcounted and are shared, not copied.
+	fn copyStructValue(src:string, cn:string) string
+	{
+		// Uninitialised nested records have null storage. Preserve that zero
+		// value instead of passing it to memcpy or accessing its fields.
+		present = self.temp()
+		self.emit("  " + present + " = icmp ne ptr " + src + ", null")
+		copyLabel = self.newLabel("struct.copy.value")
+		nilLabel = self.newLabel("struct.copy.nil")
+		doneLabel = self.newLabel("struct.copy.done")
+		self.emit("  br i1 " + present + ", label %" + copyLabel + ", label %" + nilLabel)
+		self.emitBlock(copyLabel)
+		copied = self.copyNonNilStructValue(src, cn)
+		copyEnd = self.currentBlock
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nilLabel)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi ptr [ " + copied + ", %" + copyEnd + " ], [ null, %" + nilLabel + " ]")
+		ret result
+	}
+
+	fn copyNonNilStructValue(src:string, cn:string) string
+	{
+		info, has = self.structs[cn]
+		if !has
+		{
+			ret src
+		}
+		sz = self.temp()
+		if self.runtimeBasic
+		{
+			self.emit("  " + sz + " = alloca %" + cn + ", align 8")
+		}
+		else
+		{
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + cn + ", ptr null, i32 1) to i64))")
+			self.emit("  " + sz + " = inttoptr i64 " + raw + " to ptr")
+		}
+		self.emit("  call void @memcpy(ptr " + sz + ", ptr " + src + ", i64 ptrtoint (ptr getelementptr (%" + cn + ", ptr null, i32 1) to i64))")
+		// Untagged data-only union arms are inline bytes, never owned pointers.
+		if info.isUnion { ret sz }
+		if info.isVariant
+		{
+			agg = self.structAggType(cn)
+			tagged = self.temp()
+			self.emit("  " + tagged + " = load " + agg + ", ptr " + src + ", align 8")
+			tag = self.temp()
+			self.emit("  " + tag + " = extractvalue " + agg + " " + tagged + ", 0")
+			endLabel = self.newLabel("variant.copy.end")
+			labels = new([]string)
+			line = "  switch i32 " + tag + ", label %" + endLabel + " ["
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				label = self.newLabel("variant.copy.case")
+				append(labels, label)
+				line = line + "\n    i32 " + i.str() + ", label %" + label
+			}
+			self.emit(line + "\n  ]")
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				self.emitBlock(labels[i])
+				payload = self.temp()
+				self.emit("  " + payload + " = getelementptr inbounds " + agg + ", ptr " + sz + ", i32 0, i32 1, i32 0")
+				offset:int64 = 0
+				for j = 0; j < len(info.variantCases[i].fields); j += 1
+				{
+					ft = info.variantCases[i].fields[j].typ
+					if ft.kind == TK.Interface or self.isRefCounted(ft)
+					{
+						addr = payload
+						if offset > 0
+						{
+							addr = self.temp()
+							self.emit("  " + addr + " = getelementptr i8, ptr " + payload + ", i64 " + offset.str())
+						}
+						v = self.temp()
+						self.emit("  " + v + " = load " + self.llvmType(ft) + ", ptr " + addr + ", align 1")
+						if ft.kind == TK.Interface { self.emitInterfaceRetain(v) }
+						else { self.emitManagedRetain(v, ft) }
+					}
+					offset = offset + self.elementSize(ft)
+				}
+				self.emit("  br label %" + endLabel)
+			}
+			self.emitBlock(endLabel)
+			ret sz
+		}
+		for i = 0; i < len(info.fieldNames); i += 1
+		{
+			ft = info.fields[i].typ
+			if self.weakFields[cn + "." + info.fieldNames[i]]
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+				self.emitWeakStore(fld, v)
+				continue
+			}
+			if ft.kind == TK.Str or ft.kind == TK.Err
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+				self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			}
+			else if ft.kind == TK.Interface
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load %meh.iface, ptr " + fld + ", align 8")
+				self.emitInterfaceRetain(v)
+			}
+			else if ft.kind == TK.List
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + v + " to i64")
+				self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+			}
+			else if ft.kind == TK.Map
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + v + " to i64")
+				self.emit("  call void @mehfn.mapRetain(i64 " + ma + ")")
+			}
+			else if ft.kind == TK.Set
+			{
+				fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+				v = self.temp()
+				self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + v + " to i64")
+				self.emit("  call void @mehfn.setRetain(i64 " + sa + ")")
+			}
+			else if ft.kind == TK.Struct
+			{
+				info2, has2 = self.structs[ft.name]
+				if has2 and info2.isClass
+				{
+					fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+					v = self.temp()
+					self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+					self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+				}
+				else if has2
+				{
+					// Nested plain struct or union: replace the shared pointer
+					// with a fresh deep copy.
+					fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+					v = self.temp()
+					self.emit("  " + v + " = load ptr, ptr " + fld + ", align 8")
+					inner = self.copyStructValue(v, ft.name)
+					self.emit("  store ptr " + inner + ", ptr " + fld + ", align 8")
+				}
+			}
+		}
+		ret sz
+	}
+
+	// structEquals emits a field-wise equality test of two plain-struct or
+	// union values, returning an i1. Unions compare bitwise over their byte
+	// buffer; plain structs compare every field (scalars, strings, nested
+	// plain structs recursively, and managed values by pointer). Classes
+	// compare object identity, without inspecting their fields.
+	fn structEquals(a:string, b:string, cn:string) string
+	{
+		info, has = self.structs[cn]
+		if !has or info.isClass
+		{
+			r = self.temp()
+			self.emit("  " + r + " = icmp eq ptr " + a + ", " + b)
+			ret r
+		}
+		if info.isVariant
+		{
+			agg = self.structAggType(cn)
+			leftAgg = self.temp()
+			rightAgg = self.temp()
+			self.emit("  " + leftAgg + " = load " + agg + ", ptr " + a + ", align 8")
+			self.emit("  " + rightAgg + " = load " + agg + ", ptr " + b + ", align 8")
+			leftTag = self.temp()
+			rightTag = self.temp()
+			self.emit("  " + leftTag + " = extractvalue " + agg + " " + leftAgg + ", 0")
+			self.emit("  " + rightTag + " = extractvalue " + agg + " " + rightAgg + ", 0")
+			tagEqual = self.temp()
+			self.emit("  " + tagEqual + " = icmp eq i32 " + leftTag + ", " + rightTag)
+			sameLabel = self.newLabel("variant.eq.same")
+			noLabel = self.newLabel("variant.eq.no")
+			endLabel = self.newLabel("variant.eq.end")
+			defaultLabel = self.newLabel("variant.eq.default")
+			self.emit("  br i1 " + tagEqual + ", label %" + sameLabel + ", label %" + noLabel)
+			self.emitBlock(noLabel)
+			self.emit("  br label %" + endLabel)
+			self.emitBlock(sameLabel)
+			line = "  switch i32 " + leftTag + ", label %" + defaultLabel + " ["
+			labels = new([]string)
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				label = self.newLabel("variant.eq.case")
+				append(labels, label)
+				line = line + "\n    i32 " + i.str() + ", label %" + label
+			}
+			self.emit(line + "\n  ]")
+			values = new([]string)
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				self.emitBlock(labels[i])
+				payloadA = self.temp()
+				payloadB = self.temp()
+				self.emit("  " + payloadA + " = getelementptr inbounds " + agg + ", ptr " + a + ", i32 0, i32 1, i32 0")
+				self.emit("  " + payloadB + " = getelementptr inbounds " + agg + ", ptr " + b + ", i32 0, i32 1, i32 0")
+				offset:int64 = 0
+				caseEqual = "true"
+				for j = 0; j < len(info.variantCases[i].fields); j += 1
+				{
+					ft = info.variantCases[i].fields[j].typ
+					if ft.kind == TK.Interface or self.isRefCounted(ft) or ft.kind == TK.Int or ft.kind == TK.UInt or ft.kind == TK.Float or ft.kind == TK.Bool
+					{
+						addrA = payloadA
+						addrB = payloadB
+						if offset > 0
+						{
+							addrA = self.temp()
+							addrB = self.temp()
+							self.emit("  " + addrA + " = getelementptr i8, ptr " + payloadA + ", i64 " + offset.str())
+							self.emit("  " + addrB + " = getelementptr i8, ptr " + payloadB + ", i64 " + offset.str())
+						}
+						va = self.temp()
+						vb = self.temp()
+						self.emit("  " + va + " = load " + self.llvmType(ft) + ", ptr " + addrA + ", align 1")
+						self.emit("  " + vb + " = load " + self.llvmType(ft) + ", ptr " + addrB + ", align 1")
+						cmp = self.compareValue(va, vb, ft)
+						if caseEqual == "true"
+						{
+							caseEqual = cmp
+						}
+						else
+						{
+							joined = self.temp()
+							self.emit("  " + joined + " = and i1 " + caseEqual + ", " + cmp)
+							caseEqual = joined
+						}
+					}
+					offset = offset + self.elementSize(ft)
+				}
+				append(values, caseEqual)
+				self.emit("  br label %" + endLabel)
+			}
+			self.emitBlock(defaultLabel)
+			self.emit("  br label %" + endLabel)
+			self.emitBlock(endLabel)
+			result = self.temp()
+			line = result + " = phi i1 [ false, %" + noLabel + " ], [ false, %" + defaultLabel + " ]"
+			for i = 0; i < len(values); i += 1
+			{
+				line = line + ", [ " + values[i] + ", %" + labels[i] + " ]"
+			}
+			self.emit("  " + line)
+			ret result
+		}
+		if info.isUnion
+		{
+			c = self.temp()
+			self.emit("  " + c + " = call i32 @memcmp(ptr " + a + ", ptr " + b + ", i64 ptrtoint (ptr getelementptr (%" + cn + ", ptr null, i32 1) to i64))")
+			r = self.temp()
+			self.emit("  " + r + " = icmp eq i32 " + c + ", 0")
+			ret r
+		}
+		prev = ""
+		for i = 0; i < len(info.fieldNames); i += 1
+		{
+			ft = info.fields[i].typ
+			fa = self.fieldAddress(cn, info, info.fieldNames[i], a)
+			fb = self.fieldAddress(cn, info, info.fieldNames[i], b)
+			va = self.temp()
+			self.emit("  " + va + " = load " + self.llvmType(ft) + ", ptr " + fa + ", align 8")
+			vb = self.temp()
+			self.emit("  " + vb + " = load " + self.llvmType(ft) + ", ptr " + fb + ", align 8")
+			c = self.compareValue(va, vb, ft)
+			if len(prev) == 0
+			{
+				prev = c
+			}
+			else
+			{
+				n = self.temp()
+				self.emit("  " + n + " = and i1 " + prev + ", " + c)
+				prev = n
+			}
+		}
+		if len(prev) == 0
+		{
+			prev = "true"
+		}
+		ret prev
+	}
+
+	// compareValue emits an equality test for two values of the same type.
+	fn compareValue(va:string, vb:string, ft:SType) string
+	{
+		if ft.kind == TK.Str
+		{
+			left = new ExprValue(va, ft)
+			right = new ExprValue(vb, ft)
+			c = self.strCompare(left, right)
+			r = self.temp()
+			self.emit("  " + r + " = icmp eq i32 " + c + ", 0")
+			ret r
+		}
+		if ft.kind == TK.Float
+		{
+			r = self.temp()
+			self.emit("  " + r + " = fcmp oeq double " + va + ", " + vb)
+			ret r
+		}
+		if ft.kind == TK.Bool or ft.kind == TK.Int or ft.kind == TK.UInt
+		{
+			r = self.temp()
+			self.emit("  " + r + " = icmp eq " + self.llvmType(ft) + " " + va + ", " + vb)
+			ret r
+		}
+		if ft.kind == TK.Struct
+		{
+			info, has = self.structs[ft.name]
+			if has and info.isClass
+			{
+				r = self.temp()
+				self.emit("  " + r + " = icmp eq ptr " + va + ", " + vb)
+				ret r
+			}
+			ret self.structEquals(va, vb, ft.name)
+		}
+		if ft.kind == TK.Interface
+		{
+			da = self.temp()
+			self.emit("  " + da + " = extractvalue %meh.iface " + va + ", 0")
+			db = self.temp()
+			self.emit("  " + db + " = extractvalue %meh.iface " + vb + ", 0")
+			r = self.temp()
+			self.emit("  " + r + " = icmp eq ptr " + da + ", " + db)
+			ret r
+		}
+		// Lists, maps, sets, channels and other managed values compare by
+		// pointer.
+		r = self.temp()
+		self.emit("  " + r + " = icmp eq ptr " + va + ", " + vb)
+		ret r
+	}
+
+	// emitFieldRelease emits the release of a managed value held in a field.
+	fn emitFieldRelease(v:string, ft:SType)
+	{
+		if self.currentOwnership == "manual"
+		{
+			ret
+		}
+		self.emitCompilerOwnedRelease(v, ft)
+	}
+
+	// Generated references belong to the caller even in manual functions.
+	fn emitCompilerOwnedRelease(v:string, ft:SType)
+	{
+		if self.isManagedTuple(ft)
+		{
+			for index, element = self.tupleElementTypes(ft)
+			{
+				if !self.isRetainedTupleLane(element) and !self.isValueStruct(element) and !self.isManagedTuple(element) { continue }
+				lane = self.temp()
+				self.emit("  " + lane + " = extractvalue " + self.llvmType(ft) + " " + v + ", " + index.str())
+				self.emitCompilerOwnedRelease(lane, element)
+			}
+		}
+		else if ft.kind == TK.Str or ft.kind == TK.Err
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+		}
+		else if ft.kind == TK.List
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + v + " to i64")
+			if self.isByteList(ft)
+			{
+				self.emit("  call void @mehfn.bytesRelease(i64 " + ia + ")")
+			}
+			else
+			{
+				ib = self.temp()
+				self.emit("  " + ib + " = ptrtoint ptr " + self.listElementRelease(self.listElemType(ft)) + " to i64")
+				self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 " + ib + ")")
+			}
+		}
+		else if ft.kind == TK.Map
+		{
+			ma = self.temp()
+			self.emit("  " + ma + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.mapRelease(i64 " + ma + ")")
+		}
+		else if ft.kind == TK.Set
+		{
+			sa = self.temp()
+			self.emit("  " + sa + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.setRelease(i64 " + sa + ")")
+		}
+		else if ft.kind == TK.Interface
+		{
+			d = self.temp()
+			self.emit("  " + d + " = extractvalue %meh.iface " + v + ", 0")
+			nullCheck = self.temp()
+			self.emit("  " + nullCheck + " = icmp eq ptr " + d + ", null")
+			skip = self.newLabel("iface.release.skip")
+			rel = self.newLabel("iface.release")
+			self.emit("  br i1 " + nullCheck + ", label %" + skip + ", label %" + rel)
+			self.emitBlock(rel)
+			itabPtr = self.temp()
+			self.emit("  " + itabPtr + " = extractvalue %meh.iface " + v + ", 1")
+			dealloc = self.temp()
+			self.emit("  " + dealloc + " = getelementptr ptr, ptr " + itabPtr + ", i64 0")
+			dfn = self.temp()
+			self.emit("  " + dfn + " = load ptr, ptr " + dealloc + ", align 8")
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + d + " to i64")
+rb = self.temp()
+self.emit("  " + rb + " = ptrtoint ptr " + dfn + " to i64")
+self.emit("  call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")")
+			self.emit("  br label %" + skip)
+			self.emitBlock(skip)
+		}
+		else if ft.kind == TK.Struct
+		{
+			info, has = self.structs[ft.name]
+			if has and !info.isClass
+			{
+				// Plain structs and unions have no reference-count header:
+				// their deallocator releases the managed fields and frees. A
+				// null slot or field (never assigned) must be skipped.
+				isNull = self.temp()
+				self.emit("  " + isNull + " = icmp eq ptr " + v + ", null")
+				skip = self.newLabel("struct.release.skip")
+				rel = self.newLabel("struct.release")
+				self.emit("  br i1 " + isNull + ", label %" + skip + ", label %" + rel)
+				self.emitBlock(rel)
+				self.emit("  call void @" + ft.name + "_dealloc(ptr " + v + ")")
+				self.emit("  br label %" + skip)
+				self.emitBlock(skip)
+			}
+			else
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+				rb = self.temp()
+				self.emit("  " + rb + " = ptrtoint ptr @" + ft.name + "_dealloc to i64")
+				self.emit("  call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")")
+			}
+		}
+	}
+
+	// isManaged reports whether a value of type t must be retained/released as
+	// a slot or copy: refcounted types, interface (function) values, and plain
+	// structs (which are heap-allocated but released via their direct
+	// deallocator rather than a reference count).
+	fn isManaged(t:SType) bool
+	{
+		if self.isManagedTuple(t) { ret true }
+		if t.kind == TK.Interface
+		{
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, has = self.structs[t.name]
+			if has and !info.isClass and (!info.isUnion or self.isValueStruct(t))
+			{
+				ret true
+			}
+		}
+		ret self.isRefCounted(t)
+	}
+
+	// isTracked reports whether a value of type t takes part in reference
+	// counting in the current function. Pooled functions own their class and
+	// collection allocations (freed wholesale), so only strings and interface
+	// values keep per-object counts there.
+	fn isTracked(t:SType) bool
+	{
+		ret self.isManaged(t)
+	}
+
+	// emitManagedRetain retains a managed value so a second owner can share it.
+	fn emitManagedRetain(v:string, t:SType)
+	{
+		if self.isManagedScalarTuple(t) { self.retainScalarTuple(v, t) }
+		else if t.kind == TK.Str or t.kind == TK.Err
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+		}
+		else if t.kind == TK.List
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		else if t.kind == TK.Map
+		{
+			ma = self.temp()
+			self.emit("  " + ma + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.mapRetain(i64 " + ma + ")")
+		}
+		else if t.kind == TK.Set
+		{
+			sa = self.temp()
+			self.emit("  " + sa + " = ptrtoint ptr " + v + " to i64")
+			self.emit("  call void @mehfn.setRetain(i64 " + sa + ")")
+		}
+		else if t.kind == TK.Struct
+		{
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + v + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+		}
+		else if t.kind == TK.Interface
+		{
+			self.emitInterfaceRetain(v)
+		}
+	}
+
+	// emitSlotRelease releases the managed value held in a variable slot.
+	fn emitSlotRelease(slot:string, t:SType)
+	{
+		self.forgetCancellationOwner(slot)
+		if self.currentOwnership == "manual" and self.manualImplicitType(t)
+		{
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+			self.emitCompilerOwnedRelease(loaded, t)
+			ret
+		}
+		if self.isManagedTuple(t)
+		{
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+			self.emitFieldRelease(loaded, t)
+		}
+		else if t.kind == TK.Interface
+		{
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load %meh.iface, ptr " + slot + ", align 8")
+			self.emitInterfaceRelease(loaded)
+		}
+		else
+		{
+			loaded = self.temp()
+			self.emit("  " + loaded + " = load ptr, ptr " + slot + ", align 8")
+			self.emitFieldRelease(loaded, t)
+		}
+	}
+
+	// classDeallocName returns the deallocator symbol for a class.
+	fn classDeallocName(className:string) string
+	{
+		ret "@" + className + "_dealloc"
+	}
+
+	// releaseOwnedTemp releases a fresh owned temporary (a call result, a
+	// fresh concat, an intrinsic result) after its value has been consumed,
+	// mirroring the C++ driver's releaseIfOwnedTemp. Borrowed values are
+	// untouched.
+	fn releaseOwnedTemp(v:ExprValue)
+	{
+		if v.cancellationSlot != "" { self.forgetCancellationOwner(v.cancellationSlot) }
+		if v.resultSignature != nil and len(v.resultSignature.resultNames) > 1
+		{
+			self.releaseDiscardedResultTuple(v)
+			ret
+		}
+		if self.currentOwnership == "manual" and !self.manualImplicitType(v.typ) and v.typ.kind != TK.Err
+		{
+			ret
+		}
+		if !v.owned
+		{
+			ret
+		}
+		if !self.isManaged(v.typ) and v.typ.kind != TK.Err
+		{
+			ret
+		}
+		self.emitCompilerOwnedRelease(v.value, v.typ)
+	}
+
+	// methodParamConsumes reports whether a method owns an argument on entry.
+	// Strings, interfaces and take-qualified classes/errors own the caller's reference. Other
+	// method parameters are borrowed, so fresh temporaries for those parameters
+	// remain the caller's responsibility after the call.
+	fn methodParamConsumes(t:SType) bool
+	{
+		if t.ownership == "borrow:" { ret false }
+		ret t.kind == TK.Str or t.kind == TK.Interface or self.isManagedScalarTuple(t) or (t.ownership == "take:" and (self.isManagedTuple(t) or self.structIsClass(t) or t.kind == TK.Err or t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set))
+	}
+
+	// Manual methods borrow unqualified managed parameters; only an explicit
+	// take qualifier transfers an argument to their caller-visible contract.
+	fn methodParamConsumesFor(sig:FnSig, t:SType, parameterName:string) bool
+	{
+		if t.ownership == "borrow:" { ret false }
+		// A borrowed result tied to this argument leaves the source in the
+		// caller's ownership domain, even when the parameter type normally
+		// transfers a managed reference to an automatic method.
+		if irBorrowsParameter(sig, parameterName) { ret false }
+		if sig != nil and sig.ownership == "manual" { ret t.ownership == "take:" }
+		ret self.methodParamConsumes(t)
+	}
+
+	fn releaseBorrowedMethodTemps(values:[]ExprValue, packed:ExprValue)
+	{
+		for i = 0; i < len(values); i += 1
+		{
+			self.releaseOwnedTemp(values[i])
+		}
+		self.releaseOwnedTemp(packed)
+	}
+
+	// interfaceItab emits (on first use) the per-(interface, class) method
+	// table: index 0 is the class deallocator, then one function pointer per
+	// interface method in interface declaration order.
+}

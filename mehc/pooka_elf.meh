@@ -1,0 +1,229 @@
+@mod mehc
+@inc object/pooka
+
+// This private adapter consumes LLVM's little-endian AArch64 relocatable ELF.
+// ELF is temporary; only POOKA sections, symbols and relocations escape it.
+class pookaElfSection
+{
+	name:string
+	kind:int64
+	flags:uint64
+	offset:uint64
+	size:uint64
+	link:int64
+	info:int64
+	alignment:uint64
+	entrySize:uint64
+}
+
+class pookaElfReader
+{
+	data:[]byte
+	problem:string
+	fn fail(reason:string) { if len(self.problem) == 0 { self.problem = reason } }
+	fn number(offset:int64, width:int64) uint64
+	{
+		if offset < 0 or width < 1 or offset > len(self.data) - width
+		{ self.fail("truncated ELF field"); ret 0 }
+		value:uint64 = 0
+		for i = 0; i < width; i += 1 { value |= uint64(self.data[offset + i]) << (i * 8) }
+		ret value
+	}
+	fn region(offset:uint64, size:uint64) bool
+	{
+		if offset > uint64(len(self.data)) or size > uint64(len(self.data)) - offset
+		{ self.fail("ELF region exceeds input"); ret false }
+		ret true
+	}
+	fn text(table:pookaElfSection, index:uint64) string
+	{
+		if !self.region(table.offset, table.size) or index >= table.size
+		{ self.fail("invalid ELF string offset"); ret "" }
+		start = int64(table.offset + index)
+		end = int64(table.offset + table.size)
+		for at = start; at < end; at += 1
+		{
+			if self.data[at] == 0 { ret str(self.data, start, at - start) }
+		}
+		self.fail("unterminated ELF string")
+		ret ""
+	}
+}
+
+fn pookaElfSections(r:pookaElfReader) []pookaElfSection
+{
+	sections = new([]pookaElfSection)
+	offset = r.number(40, 8)
+	count = int64(r.number(60, 2))
+	names = int64(r.number(62, 2))
+	if r.number(58, 2) != 64 or count == 0 or names == 0 or names >= count or
+		!r.region(offset, uint64(count) * 64)
+	{ r.fail("unsupported ELF section table"); ret sections }
+	for i = 0; i < count; i += 1
+	{
+		at = int64(offset) + i * 64
+		section = new pookaElfSection
+		section.kind = int64(r.number(at + 4, 4)); section.flags = r.number(at + 8, 8)
+		section.offset = r.number(at + 24, 8); section.size = r.number(at + 32, 8)
+		section.link = int64(r.number(at + 40, 4)); section.info = int64(r.number(at + 44, 4))
+		section.alignment = r.number(at + 48, 8); section.entrySize = r.number(at + 56, 8)
+		if section.kind != 8 and !r.region(section.offset, section.size) { ret sections }
+		append(sections, section)
+	}
+	if sections[names].kind != 3 { r.fail("invalid ELF section-name table"); ret sections }
+	for i, section = sections
+	{
+		section.name = r.text(sections[names], r.number(int64(offset) + i * 64, 4))
+	}
+	ret sections
+}
+
+fn pookaElfOperation(kind:uint64) int64
+{
+	match kind
+	{
+		case 257: ret pooka.Abs64
+		case 282, 283: ret pooka.Branch26
+		case 275, 276: ret pooka.Page21
+		case 277: ret pooka.Add12
+		case 278: ret pooka.Ldst8
+		case 284: ret pooka.Ldst16
+		case 285: ret pooka.Ldst32
+		case 286: ret pooka.Ldst64
+		case 299: ret pooka.Ldst128
+	}
+	ret 0
+}
+
+fn pookaElfSymbols(r:pookaElfReader, sections:[]pookaElfSection, indices:[]int64, tableIndex:int64, o:pooka.Object) []int64
+{
+	mapping = new([]int64)
+	table = sections[tableIndex]
+	if table.entrySize != 24 or table.size % 24 != 0 or table.link < 0 or table.link >= len(sections) or sections[table.link].kind != 3
+	{ r.fail("invalid ELF symbol table"); ret mapping }
+	for i = 0; i < int64(table.size / 24); i += 1
+	{
+		append(mapping, -1)
+		at = int64(table.offset) + i * 24
+		name = r.text(sections[table.link], r.number(at, 4))
+		info = r.number(at + 4, 1)
+		binding = int64(info >> 4)
+		section = int64(r.number(at + 6, 2))
+		value = r.number(at + 8, 8)
+		if i == 0 and len(name) == 0 and section == 0 and value == 0 { continue }
+		if (info & 15) == 4 { continue } // File-name metadata is not a definition.
+		if binding > 2 { r.fail("unsupported ELF symbol binding"); ret mapping }
+		if section == 0xfff2 { r.fail("ELF common symbols require explicit storage"); ret mapping }
+		if section >= 0xff00 and section != 0xfff1 { r.fail("unsupported reserved ELF symbol section"); ret mapping }
+		destination = pooka.Undefined
+		if section == 0xfff1 { destination = pooka.Absolute }
+		else if section != 0
+		{
+			if section >= len(indices) { r.fail("invalid ELF symbol section"); ret mapping }
+			destination = indices[section]
+			if destination < 0 { continue }
+		}
+		if len(name) == 0
+		{
+			if binding != 0 or section == 0 { r.fail("unnamed external ELF symbol"); ret mapping }
+			name = "$elf.local." + i.str()
+		}
+		symbol = new pooka.Symbol
+		symbol.name = name; symbol.section = destination; symbol.value = value; symbol.binding = binding
+		mapping[i] = len(o.symbols); append(o.symbols, symbol)
+	}
+	ret mapping
+}
+
+fn pookaElfRelocations(r:pookaElfReader, sections:[]pookaElfSection, indices:[]int64, tableIndex:int64, symbols:[]int64, o:pooka.Object)
+{
+	for table = sections
+	{
+		if table.kind != 4 and table.kind != 9 { continue }
+		if table.info < 0 or table.info >= len(indices) { r.fail("invalid ELF relocation section"); ret }
+		if indices[table.info] < 0 { continue }
+		if table.kind != 4 or table.entrySize != 24 or table.size % 24 != 0 or table.link != tableIndex
+		{ r.fail("unsupported ELF relocation table"); ret }
+		for i = 0; i < int64(table.size / 24); i += 1
+		{
+			at = int64(table.offset) + i * 24
+			info = r.number(at + 8, 8)
+			kind = info & uint64(0xffffffff)
+			if kind == 0 { continue }
+			operation = pookaElfOperation(kind)
+			symbolIndex = info >> 32
+			if operation == 0 { r.fail("unsupported AArch64 ELF relocation " + kind.str()); ret }
+			if symbolIndex >= uint64(len(symbols)) or symbols[int64(symbolIndex)] < 0
+			{ r.fail("invalid ELF relocation symbol"); ret }
+			relocation = new pooka.Relocation
+			relocation.section = indices[table.info]; relocation.offset = r.number(at, 8)
+			relocation.operation = operation; relocation.symbol = symbols[int64(symbolIndex)]
+			relocation.addend = int64(r.number(at + 16, 8))
+			append(o.relocations, relocation)
+		}
+	}
+}
+
+fn pookaFromElf(data:[]byte, constantsInCode:bool) pooka.Object, error
+{
+	r = new pookaElfReader; r.data = data
+	if len(data) < 64 or r.number(0, 4) != uint64(0x464c457f) or r.number(4, 1) != 2 or
+		r.number(5, 1) != 1 or r.number(6, 1) != 1 or r.number(16, 2) != 1 or r.number(18, 2) != 183 or
+		r.number(20, 4) != 1 or r.number(52, 2) != 64
+	{ ret nil, error("expected a little-endian AArch64 ELF64 relocatable object") }
+	sections = pookaElfSections(r)
+	if len(r.problem) > 0 { ret nil, error(r.problem) }
+	o = new pooka.Object
+	indices = new([]int64)
+	tableIndex:int64 = -1
+	for i, section = sections
+	{
+		append(indices, -1)
+		if section.kind == 2
+		{
+			if tableIndex >= 0 { ret nil, error("multiple ELF symbol tables") }
+			tableIndex = i
+		}
+		if (section.flags & 2) == 0 { continue }
+		if (section.flags & ~uint64(0x37)) != 0 { ret nil, error("unsupported allocated ELF section flags") }
+		// The dependency-free path has no unwinder, matching ENCL emission.
+		if section.name == ".eh_frame" or section.name == ".eh_frame_hdr" { continue }
+		if section.kind != 1 and section.kind != 8 { ret nil, error("unsupported allocated ELF section " + section.name) }
+		if section.alignment > 2147483648 or
+			(section.alignment != 0 and (section.alignment & (section.alignment - 1)) != 0)
+		{ ret nil, error("invalid ELF section alignment") }
+		target = new pooka.Section
+		target.name = section.name; target.alignment = int64(section.alignment)
+		if section.alignment == 0 { target.alignment = 1 }
+		target.size = section.size; target.kind = "DATA"; target.permissions = pooka.Readable + pooka.Writable
+		if section.kind == 8
+		{
+			if (section.flags & 4) != 0 { ret nil, error("executable ELF BSS is unsupported") }
+			target.kind = "BSS "
+		}
+		else
+		{
+			if (section.flags & 4) != 0 and (section.flags & 1) != 0 { ret nil, error("writable ELF code is unsupported") }
+			if (section.flags & 4) != 0 or (constantsInCode and (section.flags & 1) == 0)
+			{
+				target.kind = "CODE"; target.permissions = pooka.Readable + pooka.Executable
+				if constantsInCode
+				{
+					// The SDK places constants in RX, retaining symbol offsets and
+					// padding only the section tail to instruction granularity.
+					if target.alignment < 4 { target.alignment = 4 }
+					target.size = (section.size + 3) / 4 * 4
+				}
+			}
+			if target.size > uint64(pooka.MaxBytes) { ret nil, error("ELF section exceeds addressable buffer") }
+			target.data = bytes(int64(target.size))
+			for j = 0; j < int64(section.size); j += 1 { target.data[j] = data[int64(section.offset) + j] }
+		}
+		indices[i] = len(o.sections); append(o.sections, target)
+	}
+	if tableIndex < 0 { ret nil, error("missing ELF symbol table") }
+	symbols = pookaElfSymbols(r, sections, indices, tableIndex, o)
+	if len(r.problem) == 0 { pookaElfRelocations(r, sections, indices, tableIndex, symbols, o) }
+	if len(r.problem) > 0 { ret nil, error(r.problem) }
+	ret o, nil
+}

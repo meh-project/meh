@@ -1,0 +1,167 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot strings
+
+mut fieldRootTrace:[]string
+fn fieldRootInfo(t:SType, s:Arm64State) SType { ret t }
+fn fieldRootField(t:SType, name:string, s:Arm64State) int64 { ret 0 }
+fn fieldRootOffset(info:SType, field:int64, s:Arm64State) int64 { ret info.width }
+fn fieldRootOwn(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	requireCode(depth == 1 and t == n.typ, "field root acquisition retains type and depth")
+	append(fieldRootTrace, "own:" + s.nextLabel.str()); ret arm64CallCode("_external")
+}
+fn fieldRootDropClass(t:SType, s:Arm64State) Arm64Code { append(fieldRootTrace, "class:" + t.name); ret arm64CallCode("_external") }
+fn fieldRootDropList(t:SType, s:Arm64State) Arm64Code { append(fieldRootTrace, "list:" + t.name); ret arm64CallCode("_external") }
+fn fieldRootCancelCode(n:Node, s:Arm64State) Arm64Code
+{
+	append(fieldRootTrace, "cancel:" + s.nextLabel.str())
+	if s.fieldCancellationSlot >= 0 { ret arm64CodeRaw("// field cancellation boundary\n") }; ret new Arm64Code
+}
+fn fieldRootIndexCode(n:Node, s:Arm64State, depth:int64, borrow:bool, field:bool) Arm64Code
+{
+	requireCode(depth == 1 and !borrow and field, "list root evaluates the index with cancellation enabled")
+	append(fieldRootTrace, "index"); ret arm64CodeRaw("// list index boundary\n")
+}
+fn fieldRootState() Arm64State { s = fieldState(); s.tsanValueSlot = 24; fieldRootTrace = new([]string); ret s }
+fn fieldRootNode(list:bool) Node
+{
+	t = lifetimeType(TK.Class, "Root"); t.width = 8
+	n = interfaceNode(N.Name, t); n.text = "owner"; n.expectedDepth = 1; n.value = 1; n.code = nil
+	if list
+	{
+		n.kind = N.Index; n.typ = lifetimeType(TK.Struct, "Record"); n.typ.width = 8
+		n.parts = [interfaceNode(N.Name, lifetimeType(TK.List, "Rows")), new Node]
+	}
+	ret n
+}
+fn fieldRootPath(root:Node, count:int64) Node
+{
+	n = root
+	for i = 0; i < count; i += 1
+	{
+		member = interfaceNode(N.Member, lifetimeType(TK.Struct, "Child")); member.typ.width = 8; member.text = "value"; member.parts = [n]
+		group = interfaceNode(N.Group, member.typ); group.parts = [member]; n = group
+	}
+	ret n
+}
+fn fieldRootHookReference(address:string) string
+{
+	ret "  str x0, [sp, #192]\n  mov x0, " + address + "\n  bl _meh.tsan.read8.bridge\n  ldr x0, [sp, #192]\n"
+}
+fn fieldRootPathReference(count:int64, enabled:bool, offset:int64) string
+{
+	text = ""
+	for i = 0; i < count; i += 1
+	{
+		if enabled { text += "  movz x13, #" + offset.str() + "\n  add x13, x9, x13\n" + fieldRootHookReference("x13") + "  ldr x9, [x13]\n" }
+		else { text += "  ldr x9, [x9, #" + offset.str() + "]\n" }
+	}
+	ret text
+}
+fn fieldRootSelectors()
+{
+	s = fieldRootState(); root = fieldRootNode(false); root.mutate = true; s.fieldCancellationSlot = 0
+	code = arm64PrepareStructFieldCode(root, root, s); text = arm64CodeText(code)
+	requireCode(!code.complete and Join(fieldRootTrace, ",") == "own:1,cancel:1" and Count(Join(expressionTrace, ","), "value") == 1, "class expression runs once before acquisition and cancellation registration")
+	requireCode(text == "  movz x0, #1\n  bl _external\n  str x0, [sp, #72]\n// field cancellation boundary\n  ldr x9, [sp, #72]\n  str x9, [sp, #64]\n  ldr x0, [sp, #64]\n", "class preparation keeps the saved owner before its cancellation boundary:\n" + text)
+	s = fieldRootState(); root = fieldRootNode(false); root.text = "self"
+	code = arm64PrepareStructFieldCode(root, root, s); requireCode(code.complete and Join(fieldRootTrace, ",") == "cancel:0", "self preparation does not acquire another hold")
+	s = fieldRootState(); root = fieldRootNode(false); root.text = "global"; root.typ.kind = TK.Struct; s.globalTypes[root.text] = root.typ
+	code = arm64PrepareStructFieldCode(root, root, s)
+	requireCode(code.complete and s.usedGlobals[root.text] and len(fieldRootTrace) == 0 and !Contains(Join(expressionTrace, ","), "value"), "global preparation reloads storage without evaluating or acquiring its owner")
+	s = fieldRootState(); root = fieldRootNode(false); root.text = "globalClass"; s.globalTypes[root.text] = root.typ
+	code = arm64PrepareStructFieldCode(root, root, s)
+	requireCode(Join(fieldRootTrace, ",") == "own:0,cancel:0" and Count(Join(expressionTrace, ","), "value") == 1, "global class preparation evaluates and retains its original receiver")
+	fieldRootTrace = new([]string); code = arm64CleanupStructFieldCode(root, s, true)
+	requireCode(Join(fieldRootTrace, ",") == "class:Root", "global class cleanup releases its saved receiver")
+	s = fieldRootState(); root = fieldRootNode(false); rawExpression = true
+	code = arm64PrepareStructFieldCode(root, root, s)
+	requireCode(!code.complete and HasPrefix(arm64CodeText(code), "  nop\n"), "legacy receiver expression remains an explicit raw boundary")
+	s = fieldRootState(); root = fieldRootNode(true)
+	code = arm64PrepareStructFieldCode(root, root, s); text = arm64CodeText(code)
+	requireCode(!code.complete and Join(fieldRootTrace, ",") == "index" and HasPrefix(text, "// list index boundary\n  ldr x9, [sp, #128]\n  str x9, [sp, #72]\n  str x10, [sp, #80]\n"), "list preparation retains the index boundary and saves descriptor and index")
+	for list = [false, true]
+	{
+		for clear = [false, true]
+		{
+			s = fieldRootState(); root = fieldRootNode(list); root.value = 16
+			code = arm64CleanupStructFieldCode(root, s, clear); text = "  ldr x0, [sp, #72]\n"
+			if clear { text += "  str xzr, [sp, #72]\n" }; text += "  bl _external\n"
+			expected = "class:Root"; if list { expected = "list:Rows" }
+			requireCode(code.complete and arm64CodeText(code) == text and Join(fieldRootTrace, ",") == expected, "cleanup clears ownership before releasing the class or list receiver")
+		}
+	}
+	for skip = ["self", "global", "borrowed"]
+	{
+		s = fieldRootState(); root = fieldRootNode(skip == "borrowed"); root.text = skip
+		if skip == "global" { root.typ.kind = TK.Struct; s.globalTypes[skip] = root.typ }
+		code = arm64CleanupStructFieldCode(root, s, true)
+		requireCode(code.complete and len(code.parts) == 0 and len(fieldRootTrace) == 0, "caller-owned or borrowed roots have no cleanup")
+	}
+	for offset = [int64(-8), int64(1), int64(32768)]
+	{
+		s = fieldRootState(); root = fieldRootNode(false); root.typ.width = offset
+		code = arm64StructFieldPathCode(fieldRootPath(root, 1), root, s); requireCode(s.error != "", "field path rejects invalid scaled offsets")
+	}
+	s = fieldRootState(); s.scratchBase = 4095; root = fieldRootNode(true)
+	code = arm64ReloadStructFieldCode(root, root, s); requireCode(s.error != "", "saved list owner/index homes reject overflow")
+	for enabled = [false, true]
+	{
+		s = fieldRootState(); s.tsanUserFunction = enabled; root = fieldRootNode(false); root.typ.isUnion = true
+		n = fieldRootPath(root, 1); n.parts[0].typ.localShape = 23
+		code = arm64StructFieldPathCode(n, root, s)
+		requireCode(code.complete and len(code.parts) == 0, "inline union arms retain their address without an instrumented load")
+	}
+}
+fn fieldRootFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	fieldRootSelectors(); reference = ""
+	for owner = 0; owner < 4; owner += 1
+	{
+		for enabled = [false, true]
+		{
+			for count = 0; count < 3; count += 1
+			{
+				s = fieldRootState(); s.tsanUserFunction = enabled; root = fieldRootNode(owner == 1)
+				text = "  ldr x9, [sp, #72]\n"
+				if owner >= 2
+				{
+					root.typ.kind = TK.Struct
+					root.text = "field_root"; s.globalTypes[root.text] = root.typ; s.importedGlobals[root.text] = owner == 3
+					text = "  adrp x9, _var.field_root@PAGE\n  add x9, x9, _var.field_root@PAGEOFF\n"
+					if owner == 3 { text = "  adrp x9, _var.field_root@GOTPAGE\n  ldr x9, [x9, _var.field_root@GOTPAGEOFF]\n" }
+					if enabled { text += fieldRootHookReference("x9") }; text += "  ldr x9, [x9]\n"
+				}
+				if owner == 1
+				{
+					text += "  ldr x10, [sp, #80]\n  ldr x9, [x9, #24]\n  add x13, x9, x10, lsl #3\n"
+					if enabled { text += fieldRootHookReference("x13") }; text += "  ldr x9, [x13]\n"
+				}
+				text += fieldRootPathReference(count, enabled, 8) + "  str x9, [sp, #64]\n"
+				code = arm64ReloadStructFieldCode(fieldRootPath(root, count), root, s)
+				requireCode(code.complete and s.error == "", "root reload retains structured instructions and references")
+				if owner >= 2 { requireCode(s.usedGlobals[root.text], "root reload records its global dependency") }
+				prefix = ownerFrame(224, false)
+				arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 72, s))
+				arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), 80, s))
+				suffix = arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 64, s); arm64CodeAppend(suffix, ownerFrame(224, true))
+				reference += normaliseFunction(program, items, "_field_root_" + owner.str() + "_" + enabled.str() + "_" + count.str(), arm64CodeJoin([prefix, code, suffix]), arm64CodeText(prefix) + text + arm64CodeText(suffix))
+			}
+		}
+	}
+	for enabled = [false, true]
+	{
+		for offset = [int64(0), int64(32760)]
+		{
+			s = fieldRootState(); s.tsanUserFunction = enabled; root = fieldRootNode(false); root.typ.width = offset
+			code = arm64StructFieldPathCode(fieldRootPath(root, 1), root, s)
+			prefix = ownerFrame(224, false); arm64CodeAppend(prefix, arm64OwnerMoveCode(9, 0, s))
+			suffix = arm64OwnerMoveCode(0, 9, s); arm64CodeAppend(suffix, ownerFrame(224, true))
+			reference += normaliseFunction(program, items, "_field_root_edge_" + enabled.str() + "_" + offset.str(), arm64CodeJoin([prefix, code, suffix]), arm64CodeText(prefix) + fieldRootPathReference(1, enabled, offset) + arm64CodeText(suffix))
+		}
+	}
+	ret reference
+}

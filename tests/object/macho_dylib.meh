@@ -1,0 +1,237 @@
+@inc object
+@inc macholink
+@inc tapi
+@inc os
+@inc test
+
+fn testMachOExportWidths(t:test.Tester)
+{
+	root = os.Envstr("MEH_MACHO_DYLIB_DIR", "")
+	for i, expected = [uint64(0), uint64(127), uint64(128), (uint64(1) << 63) - 1, uint64(1) << 63, ~uint64(0)]
+	{
+		data, e = os.ReadfileBytes(root + "/value" + i.str() + ".dylib"); if e != nil { t.fail(e.str()); ret }
+		dylib, e = object.ParseMachODylib(data); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(dylib.exports) == 1 and dylib.exports[0].value == expected and dylib.exports[0].flags == 2, "unsigned export value boundary " + i.str())
+		parsed, e = object.Parse(data); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(parsed.symbols) == 1 and parsed.symbols[0].value == expected, "normalised export preserves all bits")
+		image, e = object.ParseMachOImage(data); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(image.exports) == 1 and image.exports[0].value == expected, "image exports preserve all bits")
+	}
+	data, e = os.ReadfileBytes(root + "/resolver.dylib"); if e != nil { t.fail(e.str()); ret }
+	dylib, e = object.ParseMachODylib(data); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(dylib.exports) == 1 and dylib.exports[0].value == 7 and dylib.exports[0].resolver == ~uint64(0), "unsigned resolver address")
+	image, e = object.ParseMachOImage(data); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(image.exports) == 1 and image.exports[0].resolver == ~uint64(0), "image resolver preserves all bits")
+	for name = ["overflow", "continued", "truncated", "flags"]
+	{
+		data, e = os.ReadfileBytes(root + "/bad-value-" + name + ".dylib"); if e != nil { t.fail(e.str()); ret }
+		_, rejected = object.ParseMachODylib(data); t.expect(rejected != nil, "reject invalid export ULEB " + name)
+	}
+}
+
+fn testMachOImageExportKinds(t:test.Tester)
+{
+	root = os.Envstr("MEH_MACHO_DYLIB_DIR", "")
+	for flags = [int64(0), int64(1), int64(4), int64(5)]
+	{
+		data, e = os.ReadfileBytes(root + "/kind" + flags.str() + ".dylib"); if e != nil { t.fail(e.str()); ret }
+		image, e = object.ParseMachOImage(data); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(image.exports) == 1 and image.exports[0].flags == flags and image.exports[0].value == 7, "regular/TLS/weak exports")
+		for stream = image.data
+		{
+			if stream.name != "exports" { continue }
+			decoded, e = object.DecodeMachOExports(data, stream.offset, stream.size, 1)
+			t.expect(e == nil and len(decoded) == 1 and decoded[0].flags == flags, "bounded export range")
+			encoded, e = macholink.EncodeExportTrie(image.exports, 1)
+			if e != nil { t.fail(e.str()); ret }
+			roundtrip, e = object.DecodeMachOExports(encoded, 0, len(encoded), 1)
+			t.expect(e == nil and len(roundtrip) == 1 and roundtrip[0].value == 7 and roundtrip[0].flags == flags, "writer/reader export semantics")
+		}
+	}
+	for name = ["same-name", "synthetic1"]
+	{
+		data, e = os.ReadfileBytes(root + "/" + name + ".dylib"); if e != nil { t.fail(e.str()); ret }
+		image, e = object.ParseMachOImage(data); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(image.exports) == 1 and image.exports[0].reexportOrdinal == 1, "per-symbol re-export ordinal")
+		expected = ""; if name == "synthetic1" { expected = "_target" }
+		t.expect(image.exports[0].reexportName == expected, "same-name or renamed re-export")
+	}
+	for name = ["synthetic2", "bad-kind3", "bad-kind9", "bad-kind17", "bad-kind24", "bad-kind32", "bad-trie-cycle", "bad-trie-child", "bad-value-overflow", "bad-value-continued", "bad-value-truncated", "bad-value-flags"]
+	{
+		data, e = os.ReadfileBytes(root + "/" + name + ".dylib"); if e != nil { t.fail(e.str()); ret }
+		image, rejected = object.ParseMachOImage(data); t.expect(rejected != nil and image == nil, "reject malformed image export " + name)
+	}
+	empty, e = object.DecodeMachOExports(bytes(0), 0, 0, 0); t.expect(e == nil and len(empty) == 0, "empty export range")
+	for fields = [[int64(-1), int64(0), int64(0)], [int64(0), int64(1), int64(0)], [int64(0), int64(0), int64(-1)]]
+	{
+		_, rejected = object.DecodeMachOExports(bytes(0), fields[0], fields[1], fields[2]); t.expect(rejected != nil, "invalid export range or dependency count")
+	}
+}
+
+fn testMachODylib(t:test.Tester)
+{
+	root = os.Envstr("MEH_MACHO_DYLIB_DIR", "")
+	data, readError = os.ReadfileBytes(root + "/libdep.dylib")
+	if readError != nil { t.fail(readError.str()); ret }
+	dep, e = object.ParseMachODylib(data)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(dep.installName == "@rpath/libdep.dylib", "install name")
+	t.expect(dep.currentVersion == 0x20300 and dep.compatibilityVersion == 0x10000, "packed versions")
+	strong = false
+	weak = false
+	hidden = false
+	for s = dep.exports
+	{
+		if s.name == "_provided" and (s.flags & 4) == 0 { strong = true }
+		if s.name == "_weak_provided" and (s.flags & 4) != 0 { weak = true }
+		if s.name == "_hidden" { hidden = true }
+	}
+	t.expect(strong and weak and !hidden, "dyld exports exclude hidden symbols and retain weak definitions")
+	data, readError = os.ReadfileBytes(root + "/libroot.dylib")
+	if readError != nil { t.fail(readError.str()); ret }
+	dylib, e = object.ParseMachODylib(data)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(dylib.installName == "@rpath/libroot.dylib", "root identity")
+	reexport = false
+	for dependency = dylib.dependencies
+	{
+		if dependency.name == "@rpath/libdep.dylib" and dependency.command == 0x8000001f { reexport = true }
+	}
+	t.expect(reexport, "re-export dependency")
+	fixture, readError = os.ReadfileBytes(root + "/synthetic1.dylib")
+	if readError != nil { t.fail(readError.str()); ret }
+	synthetic, e = object.ParseMachODylib(fixture)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(len(synthetic.exports) == 1, "synthetic re-export count")
+	if len(synthetic.exports) == 1
+	{
+		s = synthetic.exports[0]
+		t.expect(s.name == "_alias" and s.reexportOrdinal == 1 and s.reexportName == "_target", "per-symbol re-export metadata")
+	}
+	fixture, readError = os.ReadfileBytes(root + "/synthetic2.dylib")
+	if readError != nil { t.fail(readError.str()); ret }
+	_, e = object.ParseMachODylib(fixture)
+	t.expect(e != nil, "invalid re-export ordinal rejected")
+	_, e = object.ParseMachODylib(data[0:32])
+	t.expect(e != nil, "truncated dylib rejected")
+	data[12] = 1
+	_, e = object.ParseMachODylib(data)
+	t.expect(e != nil, "non-dylib rejected")
+}
+
+fn testDynamicLookup(t:test.Tester)
+{
+	root = os.Envstr("MEH_MACHO_DYLIB_DIR", "")
+	libraries = new([]macholink.DynamicLibrary)
+	for name = ["libroot.dylib", "libdep.dylib", "synthetic1.dylib", "libweak.dylib", "libweakroot.dylib"]
+	{
+		data, e = os.ReadfileBytes(root + "/" + name)
+		if e != nil { t.fail(e.str()); ret }
+		dylib, e = object.ParseMachODylib(data)
+		if e != nil { t.fail(e.str()); ret }
+		library, e = macholink.BinaryLibrary(dylib)
+		if e != nil { t.fail(e.str()); ret }
+		append(libraries, library)
+	}
+	index, e = macholink.IndexDynamic(libraries)
+	if e != nil { t.fail(e.str()); ret }
+	binding, found, e = index.Lookup(["@rpath/libroot.dylib"], "_provided")
+	t.expect(e == nil and found and binding.installName == "@rpath/libroot.dylib" and binding.providerName == "@rpath/libdep.dylib", "whole-library re-export binds to root")
+	binding, found, e = index.Lookup(["@rpath/libroot.dylib"], "_weak_provided")
+	t.expect(e == nil and found and binding.weak, "weak dylib export")
+	binding, found, e = index.Lookup(["@rpath/libweak.dylib", "@rpath/libdep.dylib"], "_provided")
+	t.expect(e == nil and found and !binding.weak and binding.installName == "@rpath/libdep.dylib", "strong dylib overrides earlier weak export")
+	binding, found, e = index.Lookup(["@rpath/libweak.dylib"], "_provided")
+	t.expect(e == nil and found and binding.weak, "weak export retained without strong provider")
+	binding, found, e = index.Lookup(["@rpath/libweakroot.dylib"], "_provided")
+	t.expect(e == nil and found and !binding.weak and binding.installName == "@rpath/libweakroot.dylib" and binding.providerName == "@rpath/libdep.dylib", "re-exported strong symbol overrides own weak symbol")
+	unresolved = new macholink.Resolution
+	append(unresolved.unresolved, "_provided")
+	append(unresolved.unresolved, "_missing")
+	append(unresolved.weakUnresolved, "_missing")
+	dynamic, de = macholink.ResolveDynamic(index, ["@rpath/libroot.dylib"], unresolved)
+	t.expect(de == nil and dynamic.matches["_provided"] != nil and len(dynamic.unresolved) == 1 and dynamic.unresolved[0] == "_missing" and len(dynamic.weakUnresolved) == 1, "object references resolve through dylibs")
+	_, found, e = index.Lookup(["@rpath/libroot.dylib"], "_hidden")
+	t.expect(e == nil and !found, "hidden symbol unavailable")
+	aliasTarget = new macholink.DynamicSymbol
+	aliasTarget.name = "_target"
+	libraries[1].symbols["_target"] = aliasTarget
+	binding, found, e = index.Lookup(["@rpath/synthetic.dylib"], "_alias")
+	t.expect(e == nil and found and binding.installName == "@rpath/synthetic.dylib" and binding.providerName == "@rpath/libdep.dylib", "named per-symbol re-export")
+	_, _, e = index.Lookup(["@rpath/missing.dylib"], "_provided")
+	t.expect(e != nil, "missing root diagnosed")
+	delete(libraries[1].symbols, "_target")
+	_, found, e = index.Lookup(["@rpath/synthetic.dylib"], "_alias")
+	t.expect(e == nil and !found, "unresolved re-export remains unresolved")
+	append(libraries[1].reexports, "@rpath/libroot.dylib")
+	_, found, e = index.Lookup(["@rpath/libroot.dylib"], "_missing")
+	t.expect(e == nil and !found, "cyclic re-exports terminate")
+
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libnew.dylib\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ '$ld$previous$/usr/lib/libold.dylib$1.2$1$12.0$14.0$_moved$', _moved ]\n"
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	selected, ok, e = tapi.SelectMacOSARM64(docs[0])
+	if e != nil or !ok { t.fail("stub target"); ret }
+	provider, e = tapi.BuildProvider(selected, 0x0c0000)
+	if e != nil { t.fail(e.str()); ret }
+	library, e = macholink.StubLibrary(provider)
+	if e != nil { t.fail(e.str()); ret }
+	append(libraries, library)
+	index, e = macholink.IndexDynamic(libraries)
+	if e != nil { t.fail(e.str()); ret }
+	binding, found, e = index.Lookup(["/usr/lib/libnew.dylib"], "_moved")
+	t.expect(e == nil and found and binding.installName == "/usr/lib/libold.dylib" and binding.compatibilityVersion == 0x10200, "previous library takes precedence")
+	parent = new macholink.DynamicLibrary
+	parent.installName = "/usr/lib/libparent.dylib"
+	append(parent.reexports, "/usr/lib/libnew.dylib")
+	append(libraries, parent)
+	index, e = macholink.IndexDynamic(libraries)
+	if e != nil { t.fail(e.str()); ret }
+	binding, found, e = index.Lookup(["/usr/lib/libparent.dylib"], "_moved")
+	t.expect(e == nil and found and binding.installName == "/usr/lib/libold.dylib", "previous library takes precedence through re-export")
+	missing = new macholink.DynamicLibrary
+	missing.installName = "@rpath/libmissing-parent.dylib"
+	append(missing.reexports, "@rpath/not-found.dylib")
+	append(libraries, missing)
+	index, e = macholink.IndexDynamic(libraries)
+	if e != nil { t.fail(e.str()); ret }
+	binding, found, e = index.Lookup(["@rpath/libmissing-parent.dylib", "@rpath/libdep.dylib"], "_provided")
+	t.expect(e == nil and found and binding.installName == "@rpath/libdep.dylib" and len(index.diagnostics) == 1, "missing re-export diagnosed before later provider")
+	text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libdup.dylib\nexports:\n  - targets: [ arm64-macos ]\n    weak-symbols: [ _same, _separate, _tls ]\n    symbols: [ _same ]\n    thread-local-symbols: [ _tls ]\n  - targets: [ arm64-macos ]\n    symbols: [ _separate ]\n"
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	selected, ok, e = tapi.SelectMacOSARM64(docs[0])
+	if e != nil or !ok { t.fail("duplicate stub target"); ret }
+	provider, e = tapi.BuildProvider(selected, 0x0e0000)
+	if e != nil { t.fail(e.str()); ret }
+	library, e = macholink.StubLibrary(provider)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(library.symbols["_same"] != nil and !library.symbols["_same"].weak, "strong duplicate overrides weak stub export")
+	t.expect(library.symbols["_separate"] != nil and library.symbols["_separate"].weak, "first export group wins")
+	t.expect(library.symbols["_tls"] != nil and library.symbols["_tls"].weak and !library.symbols["_tls"].threadLocal, "weak export precedes TLS within group")
+}
+
+fn testSystemLookup(t:test.Tester)
+{
+	root = os.Envstr("MEH_TAPI_SDK", "")
+	text, e = os.Readfile(root + "/usr/lib/libSystem.tbd")
+	if e != nil { t.fail(e.str()); ret }
+	docs, e = tapi.Parse(text)
+	if e != nil { t.fail(e.str()); ret }
+	libraries = new([]macholink.DynamicLibrary)
+	for doc = docs
+	{
+		selected, compatible, e = tapi.SelectMacOSARM64(doc)
+		if e != nil { t.fail(e.str()); ret }
+		if !compatible { continue }
+		provider, e = tapi.BuildProvider(selected, 0x0e0000)
+		if e != nil { t.fail(e.str()); ret }
+		library, e = macholink.StubLibrary(provider)
+		if e != nil { t.fail(e.str()); ret }
+		append(libraries, library)
+	}
+	index, e = macholink.IndexDynamic(libraries)
+	if e != nil { t.fail(e.str()); ret }
+	binding, found, e = index.Lookup(["/usr/lib/libSystem.B.dylib"], "_malloc")
+	t.expect(e == nil and found and binding.installName == "/usr/lib/libSystem.B.dylib" and binding.providerName == "/usr/lib/system/libsystem_malloc.dylib", "SDK libSystem re-exports malloc")
+}

@@ -1,0 +1,833 @@
+@dot strings
+@mod compiler
+
+extend class IrGen
+{
+	// staticMatchExprType resolves an expression's type for match and list
+	// literal inference. It shares inferExprType with receiver dispatch; an
+	// unresolvable expression keeps the historical integer default.
+	fn staticMatchExprType(n:Node) SType
+	{
+		t = self.inferExprType(n)
+		if t.kind == TK.Invalid
+		{
+			ret makeType(TK.Int)
+		}
+		ret t
+	}
+
+	// Type discovery must see the arm's binding without evaluating its result
+	// or registering runtime cleanup. Restore any shadowed outer type afterwards.
+	fn matchArmExpressionType(n:Node, c:Node) SType
+	{
+		if len(n.parts) == 1
+		{
+			subjectType = self.inferExprType(n.parts[0])
+			info = self.structs[subjectType.name]
+			if subjectType.kind == TK.Struct and info != nil and info.isVariant
+			{
+				parentTypes = self.slotTypes
+				self.slotTypes = new(map[string]SType)
+				for name, typ = parentTypes { self.slotTypes[name] = typ }
+				index = self.variantCaseIndex(subjectType, c)
+				if index >= 0 and c.text == "type"
+				{
+					for i, field = info.variantCases[index].fields
+					{
+						if i < len(c.parts) and c.parts[i].text != "_" { self.slotTypes[c.parts[i].text] = field.typ }
+					}
+				}
+				result = self.staticMatchExprType(c.more[0])
+				self.slotTypes = parentTypes
+				ret result
+			}
+		}
+		binding = ""
+		bindingType:SType = nil
+		if len(c.parts) > 0
+		{
+			if c.text == "type"
+			{
+				binding = c.parts[0].text
+				bindingType = self.typeFromTypeName(c.text2)
+			}
+			else if (c.text == "OK" or c.text == "Err") and len(n.parts) == 1
+			{
+				info = self.matchResultTypes(n.parts[0])
+				binding = c.parts[0].text
+				bindingType = info.valueT
+				if c.text == "Err"
+				{
+					bindingType = info.errT
+					if binding == "_" and len(c.parts) == 2 { binding = c.parts[1].text }
+				}
+			}
+		}
+		if binding == "" or binding == "_" or bindingType == nil { ret self.staticMatchExprType(c.more[0]) }
+		outerType, hadOuter = self.slotTypes[binding]
+		self.slotTypes[binding] = bindingType
+		result = self.staticMatchExprType(c.more[0])
+		if hadOuter { self.slotTypes[binding] = outerType }
+		else { delete(self.slotTypes, binding) }
+		ret result
+	}
+
+	fn matchExpressionType(n:Node) SType
+	{
+		if self.expectedType != nil and self.expectedType.kind != TK.Invalid
+		{
+			ret self.expectedType
+		}
+		result = makeType(TK.Int)
+		for c = n.extra
+		{
+			if len(c.more) > 0
+			{
+				result = self.matchArmExpressionType(n, c)
+				if result.kind != TK.Nil { ret result }
+			}
+		}
+		ret result
+	}
+
+	fn genMatchExprSwitch(n:Node, subject:ExprValue, resultSlot:string, rt:SType) bool
+	{
+		if subject.typ.kind != TK.Int and subject.typ.kind != TK.UInt and subject.typ.kind != TK.Bool
+		{
+			ret false
+		}
+		values = new([]string)
+		caseIndices = new([]int64)
+		bodyLabels = new([]string)
+		seen = new(map[string]bool)
+		defaultIndex = -1
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				if defaultIndex >= 0
+				{
+					ret false
+				}
+				defaultIndex = i
+				continue
+			}
+			if c.text != "" or len(c.parts) == 0
+			{
+				ret false
+			}
+			for j = 0; j < len(c.parts); j += 1
+			{
+				v = self.staticMatchValue(c.parts[j])
+				if v == "" or seen[v]
+				{
+					ret false
+				}
+				seen[v] = true
+				append(values, v)
+				append(caseIndices, i)
+			}
+		}
+		if len(values) == 0
+		{
+			ret false
+		}
+		endLabel = self.newLabel("match.end")
+		defaultLabel = endLabel
+		if defaultIndex >= 0
+		{
+			defaultLabel = self.newLabel("match.default")
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "default"
+			{
+				append(bodyLabels, defaultLabel)
+			}
+			else
+			{
+				append(bodyLabels, self.newLabel("match.body"))
+			}
+		}
+		dispatch = self.newLabel("match.switch")
+		self.emit("  br label %" + dispatch)
+		self.emitBlock(dispatch)
+		line = "  switch " + self.llvmType(subject.typ) + " " + subject.value + ", label %" + defaultLabel + " ["
+		for i = 0; i < len(values); i += 1
+		{
+			line = line + "\n    " + self.llvmType(subject.typ) + " " + values[i] + ", label %" + bodyLabels[caseIndices[i]]
+		}
+		self.emit(line + "\n  ]")
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.emitBlock(bodyLabels[i])
+			self.genCaseResult(c, resultSlot, rt)
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(endLabel)
+		ret true
+	}
+
+	fn genMatchExpr(n:Node) ExprValue
+	{
+		// match subject { values: result ... default: result } as an expression.
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "OK" or n.extra[i].text == "Err"
+			{
+				ret self.genResultMatchExpr(n)
+			}
+		}
+		subject = self.genExpr(n.parts[0])
+		rt = self.matchExpressionType(n)
+		rootSubject = subject.typ.kind == TK.Interface or self.isRefCounted(subject.typ)
+		if rootSubject
+		{
+			self.pushScope()
+			self.rootScopedValue(subject, "$match.expression.subject")
+		}
+		resultSlot = self.declareSlot("$match")
+		self.emit("  " + resultSlot + " = alloca " + self.llvmType(rt) + ", align 8")
+		self.storeZero(resultSlot, rt)
+		if self.genVariantMatchValue(n, subject, resultSlot, rt) or self.genMatchExprSwitch(n, subject, resultSlot, rt)
+		{
+			if rootSubject { self.popScope() }
+			r = self.temp()
+			self.emit("  " + r + " = load " + self.llvmType(rt) + ", ptr " + resultSlot + ", align 8")
+			out = new ExprValue(r, rt)
+			if self.isManaged(rt) or rt.kind == TK.Err
+			{
+				out.owned = true
+			}
+			ret out
+		}
+		nextLabel = self.newLabel("match.next")
+		endLabel = self.newLabel("match.end")
+		self.emit("  br label %" + nextLabel)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.emitBlock(nextLabel)
+			if c.text == "default"
+			{
+				// The wildcard case: any remaining value.
+				self.genCaseResult(c, resultSlot, rt)
+				nextLabel = self.newLabel("match.next")
+				self.emit("  br label %" + endLabel)
+				continue
+			}
+			bodyLabel = self.newLabel("match.body")
+			nextAfter = self.newLabel("match.next")
+			if c.text == "type" and subject.typ.kind == TK.Interface
+			{
+				className = c.text2
+				ifaceName = subject.typ.name
+				itab = self.interfaceItab(ifaceName, className)
+				itabRaw = self.temp()
+				self.emit("  " + itabRaw + " = extractvalue %meh.iface " + subject.value + ", 1")
+				eq = self.temp()
+				self.emit("  " + eq + " = icmp eq ptr " + itabRaw + ", " + self.irName(itab))
+				self.emit("  br i1 " + eq + ", label %" + bodyLabel + ", label %" + nextAfter)
+				self.emitBlock(bodyLabel)
+				self.pushScope()
+				if len(c.parts) > 0 and c.parts[0].text != "_"
+				{
+					binding = c.parts[0].text
+					data = self.temp()
+					self.emit("  " + data + " = extractvalue %meh.iface " + subject.value + ", 0")
+					bslot = self.declareSlot(binding)
+					self.emit("  " + bslot + " = alloca ptr, align 8")
+					classT = new SType(TK.Struct, 0, className)
+					self.slotTypes[binding] = classT
+					self.storeZero(bslot, classT)
+					self.emit("  store ptr " + data + ", ptr " + bslot + ", align 8")
+					if self.isRefCounted(classT)
+					{
+						ra = self.temp()
+						self.emit("  " + ra + " = ptrtoint ptr " + data + " to i64")
+						self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+					}
+					self.manageLocal(binding)
+				}
+				self.genCaseResult(c, resultSlot, rt)
+				self.popScope()
+				self.emit("  br label %" + endLabel)
+				nextLabel = nextAfter
+				continue
+			}
+			for j = 0; j < len(c.parts); j += 1
+			{
+				value = self.genExpr(c.parts[j])
+				eq = self.emitMatchComparison(subject, value)
+				nextTarget = nextAfter
+				if j < len(c.parts) - 1
+				{
+					nextTarget = self.newLabel("match.value")
+				}
+				self.emit("  br i1 " + eq + ", label %" + bodyLabel + ", label %" + nextTarget)
+				if j < len(c.parts) - 1
+				{
+					self.emitBlock(nextTarget)
+				}
+			}
+			nextLabel = nextAfter
+			self.emitBlock(bodyLabel)
+			self.genCaseResult(c, resultSlot, rt)
+			self.emit("  br label %" + endLabel)
+		}
+		self.emitBlock(nextLabel)
+		self.emit("  br label %" + endLabel)
+		self.emitBlock(endLabel)
+		if rootSubject { self.popScope() }
+		r = self.temp()
+		self.emit("  " + r + " = load " + self.llvmType(rt) + ", ptr " + resultSlot + ", align 8")
+		out = new ExprValue(r, rt)
+		if self.isManaged(rt) or rt.kind == TK.Err
+		{
+			out.owned = true
+		}
+		ret out
+	}
+
+	fn genCaseResult(c:Node, resultSlot:string, rt:SType)
+	{
+		// The case's result expression is the match value.
+		if len(c.more) > 0
+		{
+			res = self.genExpr(c.more[0])
+			res = self.coerceTo(res, rt)
+			// A plain record owns its storage, not just references to its fields.
+			if self.isValueStruct(rt) and !res.owned
+			{
+				res = new ExprValue(self.copyStructValue(res.value, rt.name), rt)
+				res.owned = true
+			}
+			if self.isManaged(rt) or rt.kind == TK.Err
+			{
+				if !res.owned
+				{
+					self.emitManagedRetain(res.value, rt)
+				}
+				self.emit("  store " + self.llvmType(rt) + " " + res.value + ", ptr " + resultSlot + ", align 8")
+			}
+			else
+			{
+				self.emit("  store " + self.llvmType(res.typ) + " " + res.value + ", ptr " + resultSlot + ", align 8")
+			}
+		}
+	}
+
+	// Index or value evaluation may replace the owning collection field or slot.
+	fn ownCollectionReceiver(v:ExprValue)
+	{
+		if self.currentOwnership == "manual" or v.owned { ret }
+		self.emitManagedRetain(v.value, v.typ)
+		v.owned = true
+	}
+
+	fn finishListIndex(v:ExprValue, list:ExprValue) ExprValue
+	{
+		if !v.owned and self.isManagedTuple(v.typ) and self.currentOwnership != "manual"
+		{
+			v.value = self.secureManagedTuple(v.value, v.typ)
+			v.owned = true
+		}
+		if !list.owned or self.currentOwnership == "manual" { ret v }
+		if !v.owned and self.isValueStruct(v.typ)
+		{
+			v.value = self.copyStructValue(v.value, v.typ.name)
+			v.owned = true
+		}
+		else if !v.owned and self.isManagedTuple(v.typ)
+		{
+			v.value = self.secureManagedTuple(v.value, v.typ)
+			v.owned = true
+		}
+		else if !v.owned and self.isManaged(v.typ)
+		{
+			self.emitManagedRetain(v.value, v.typ)
+			v.owned = true
+		}
+		self.releaseOwnedTemp(list)
+		ret v
+	}
+
+	// indexedListSlot checks the index before addressing an eight-byte element.
+	fn indexedListSlot(list:ExprValue, index:ExprValue) string
+	{
+		self.emitListBoundsCheck(list.value, index.value)
+		itemsField = self.temp()
+		self.emit("  " + itemsField + " = getelementptr inbounds nuw %meh.list, ptr " + list.value + ", i32 0, i32 3")
+		items = self.temp()
+		self.emit("  " + items + " = load ptr, ptr " + itemsField + ", align 8")
+		slot = self.temp()
+		self.emit("  " + slot + " = getelementptr i64, ptr " + items + ", i64 " + index.value)
+		ret slot
+	}
+
+	// Reload boxed storage after RHS evaluation; the selected list may have grown
+	// or had this entry replaced in the meantime.
+	fn indexedStructStorage(list:ExprValue, index:ExprValue) string
+	{
+		slot = self.indexedListSlot(list, index)
+		word = self.temp()
+		self.emit("  " + word + " = load i64, ptr " + slot + ", align 8")
+		value = self.temp()
+		self.emit("  " + value + " = inttoptr i64 " + word + " to ptr")
+		ret value
+	}
+
+	fn structFieldRoot(n:Node) Node
+	{
+		root = n
+		for true
+		{
+			if root.kind == N.Group and len(root.parts) == 1 { root = root.parts[0]; continue }
+			if self.structGlobalKey(root) != "" and self.isValueStruct(self.inferExprType(root)) { ret root }
+			if root.kind == N.Member and len(root.parts) == 1 and self.isValueStruct(self.inferExprType(root)) { root = root.parts[0]; continue }
+			break
+		}
+		if self.structIsClass(self.inferExprType(root)) { ret root }
+		if root.kind == N.Index and self.isValueStruct(self.inferExprType(root)) and self.inferExprType(root.parts[0]).kind == TK.List { ret root }
+		ret nil
+	}
+
+	fn structFieldStorage(n:Node, root:Node, storage:string) string
+	{
+		fields = new([]Node)
+		current = n
+		for current != root
+		{
+			if current.kind != N.Group { append(fields, current) }
+			current = current.parts[0]
+		}
+		value = storage
+		for i = len(fields) - 1; i >= 0; i -= 1
+		{
+			field = fields[i]
+			cn = self.resolveTypeName(self.inferExprType(field.parts[0]).name)
+			address = self.fieldAddress(cn, self.structs[cn], field.text, value)
+			if self.structs[cn].isUnion and UnionInlineRecord(self.inferExprType(field), self.structs)
+			{
+				value = address
+				continue
+			}
+			value = self.temp()
+			self.emit("  " + value + " = load ptr, ptr " + address + ", align 8")
+		}
+		ret value
+	}
+
+	fn genIndex(n:Node) ExprValue
+	{
+		// map[key]
+		obj = self.genExpr(n.parts[0])
+		if obj.typ.kind == TK.Map
+		{
+			self.ownCollectionReceiver(obj)
+			key = self.genExpr(n.parts[1])
+			keyT = self.typeFromTypeName(mapKeyType(obj.typ))
+			if keyT.kind == TK.Float { key = self.coerceTo(key, keyT) }
+			valueT = self.typeFromTypeName(mapValueType(obj.typ))
+			keySlot = self.temp()
+			self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+			self.emit("  store " + self.llvmType(keyT) + " " + key.value + ", ptr " + keySlot + ", align 8")
+			valueSlot = self.temp()
+			self.emit("  " + valueSlot + " = alloca " + self.llvmType(valueT) + ", align 8")
+			found = self.temp()
+			ma = self.temp()
+			self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+			ka = self.temp()
+			self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+			va = self.temp()
+			self.emit("  " + va + " = ptrtoint ptr " + valueSlot + " to i64")
+			self.emit("  " + found + " = call i64 @mehfn.mapGet(i64 " + ma + ", i64 " + ka + ", i64 " + va + ")")
+			// meh_map_get borrows the key (it only hashes/compares it), so an
+			// owned key temporary must release its construction reference here.
+			if key.owned and self.isRefCounted(keyT)
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + key.value + " to i64")
+				self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			}
+			v = self.temp()
+			self.emit("  " + v + " = load " + self.llvmType(valueT) + ", ptr " + valueSlot + ", align 8")
+			if n.text2 != ""
+			{
+				asserted = self.typeFromTypeName(n.text2)
+				itab = self.temp()
+				self.emit("  " + itab + " = extractvalue %meh.iface " + v + ", 1")
+				matches = self.anyTypeMatches(itab, asserted)
+				foundOK = self.temp()
+				self.emit("  " + foundOK + " = icmp ne i64 " + found + ", 0")
+				both = self.temp()
+				self.emit("  " + both + " = and i1 " + foundOK + ", " + matches)
+				data = self.temp()
+				self.emit("  " + data + " = extractvalue %meh.iface " + v + ", 0")
+				box = self.temp()
+				self.emit("  " + box + " = ptrtoint ptr " + data + " to i64")
+				payload = self.temp()
+				self.emit("  " + payload + " = call i64 @mehfn.anyBoxPayload(i64 " + box + ")")
+				payloadPtr = self.temp()
+				self.emit("  " + payloadPtr + " = inttoptr i64 " + payload + " to ptr")
+				zeroSlot = self.temp()
+				self.emit("  " + zeroSlot + " = alloca " + self.llvmType(asserted) + ", align 8")
+				self.emit("  store " + self.zeroValue(asserted) + ", ptr " + zeroSlot + ", align 8")
+				safePayload = self.temp()
+				self.emit("  " + safePayload + " = select i1 " + both + ", ptr " + payloadPtr + ", ptr " + zeroSlot)
+				loaded = self.temp()
+				self.emit("  " + loaded + " = load " + self.llvmType(asserted) + ", ptr " + safePayload + ", align 8")
+				result = self.temp()
+				self.emit("  " + result + " = select i1 " + both + ", " + self.llvmType(asserted) + " " + loaded + ", " + self.zeroValue(asserted))
+				if self.isValueStruct(asserted) { result = self.copyAssertedStruct(result, both, asserted) }
+				v = result
+				valueT = asserted
+				found = both
+			}
+			ev = new ExprValue(v, valueT)
+			if valueT.kind == TK.Tuple and self.isManagedTuple(valueT)
+			{
+				// The map retains its stored aggregate. A lookup returns an
+				// independent tuple owner, just as a lookup of a managed scalar
+				// retains that value before the receiver can be released.
+				ev.value = self.secureManagedTuple(v, valueT)
+				ev.owned = true
+			}
+			if n.text2 == "" and self.isValueStruct(valueT)
+			{
+				ev.value = self.copyMapRecord(v, valueT.name)
+				ev.owned = true
+			}
+			if n.text2 != "" and self.isValueStruct(valueT) { ev.owned = true }
+			if valueT.kind == TK.Str
+			{
+				missed = self.temp()
+				self.emit("  " + missed + " = icmp eq i64 " + found + ", 0")
+				empty = self.stringLiteral("")
+				sel = self.temp()
+				self.emit("  " + sel + " = select i1 " + missed + ", ptr " + empty + ", ptr " + v)
+				ev = new ExprValue(sel, valueT)
+			}
+			// meh_map_get borrows the value (the map owns it). Strings are left
+			// borrowed (the consumer's store or format call retains them); other
+			// refcounted and interface values are retained here so the consumer
+			// owns the reference, mirroring the C++ codegen.
+			if valueT.kind != TK.Str and valueT.kind != TK.Tuple and (self.isRefCounted(valueT) or valueT.kind == TK.Interface)
+			{
+				self.emitManagedRetain(v, valueT)
+				ev.owned = true
+			}
+			if obj.owned and n.text2 == ""
+			{
+				// The loaded string borrows its map's reference. Preserve it
+				// before releasing an owned intermediate map in a chained index.
+				if valueT.kind == TK.Str
+				{
+					self.emitManagedRetain(ev.value, valueT)
+					ev.owned = true
+				}
+				self.emitFieldRelease(obj.value, obj.typ)
+			}
+			ret ev
+		}
+		// string[i] reads a byte (returns byte/int64).
+		if obj.typ.kind == TK.Str
+		{
+			idx = self.genExpr(n.parts[1])
+			oa = self.temp()
+			self.emit("  " + oa + " = ptrtoint ptr " + obj.value + " to i64")
+			b = self.temp()
+			self.emit("  " + b + " = call i64 @mehfn.strByte(i64 " + oa + ", i64 " + idx.value + ")")
+			self.releaseOwnedTemp(obj)
+			ret new ExprValue(b, new SType(TK.UInt, 8, ""))
+		}
+		// []i
+		l = obj
+		self.ownCollectionReceiver(l)
+		idx = self.genExpr(n.parts[1])
+		if self.isByteList(l.typ)
+		{
+			self.emitListBoundsCheck(l.value, idx.value)
+			itemsF = self.temp()
+			self.emit("  " + itemsF + " = getelementptr inbounds nuw %meh.list, ptr " + l.value + ", i32 0, i32 3")
+			citems = self.temp()
+			self.emit("  " + citems + " = load ptr, ptr " + itemsF + ", align 8")
+			slot = self.temp()
+			self.emit("  " + slot + " = getelementptr i8, ptr " + citems + ", i64 " + idx.value)
+			v = self.temp()
+			self.emit("  " + v + " = load i8, ptr " + slot + ", align 1")
+			z = self.temp()
+			self.emit("  " + z + " = zext i8 " + v + " to i64")
+			ret self.finishListIndex(new ExprValue(z, self.listElemType(l.typ)), l)
+		}
+		self.emitListBoundsCheck(l.value, idx.value)
+		itemsF = self.temp()
+		self.emit("  " + itemsF + " = getelementptr inbounds nuw %meh.list, ptr " + l.value + ", i32 0, i32 3")
+		citems = self.temp()
+		self.emit("  " + citems + " = load ptr, ptr " + itemsF + ", align 8")
+		slot = self.temp()
+		self.emit("  " + slot + " = getelementptr i64, ptr " + citems + ", i64 " + idx.value)
+		v = self.temp()
+		self.emit("  " + v + " = load i64, ptr " + slot + ", align 8")
+		et = self.listElemType(l.typ)
+		eltName = self.listElemTypeName(l.typ)
+		if et.kind == TK.Interface
+		{
+			un = self.unboxListWord(v, et)
+			ret self.finishListIndex(un, l)
+		}
+		if et.kind == TK.Buffer or et.kind == TK.Mutex or et.kind == TK.WaitGroup
+		{
+			ret self.finishListIndex(self.unboxListWord(v, et), l)
+		}
+		if et.kind == TK.Tuple
+		{
+			ret self.finishListIndex(self.unboxListWord(v, et), l)
+		}
+		if eltName == "string"
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			ret self.finishListIndex(new ExprValue(p, makeType(TK.Str)), l)
+		}
+		if et.kind == TK.Err
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			ret self.finishListIndex(new ExprValue(p, et), l)
+		}
+		if et.kind == TK.Float
+		{
+			p = self.temp()
+			self.emit("  " + p + " = bitcast i64 " + v + " to double")
+			ret self.finishListIndex(new ExprValue(p, et), l)
+		}
+		if eltName == "bool"
+		{
+			p = self.temp()
+			self.emit("  " + p + " = trunc i64 " + v + " to i1")
+			ret self.finishListIndex(new ExprValue(p, makeType(TK.Bool)), l)
+		}
+		if et.kind == TK.Struct
+		{
+			info, has = self.structs[et.name]
+			if has and info.isClass
+			{
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+				ret self.finishListIndex(new ExprValue(p, et), l)
+			}
+			if has and !info.isUnion
+			{
+				// Plain structs are stored in lists as boxed pointers.
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+				ret self.finishListIndex(new ExprValue(p, et), l)
+			}
+		}
+		if et.kind == TK.Map or et.kind == TK.Set or et.kind == TK.List or et.kind == TK.Chan
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + v + " to ptr")
+			ret self.finishListIndex(new ExprValue(p, et), l)
+		}
+		// Scalar element types (int/uint of any width) preserve their type.
+		ret self.finishListIndex(new ExprValue(v, et), l)
+	}
+
+	// genStringSlice copies s[lo:hi] into a fresh owned string. An omitted
+	// bound is passed as -1 and clamped by the runtime helper.
+	fn genStringSlice(n:Node, obj:ExprValue) ExprValue
+	{
+		lowExpr = "-1"
+		if n.parts[1].kind != N.NilLit
+		{
+			low = self.genExpr(n.parts[1])
+			lowExpr = low.value
+		}
+		highExpr = "-1"
+		if n.parts[2].kind != N.NilLit
+		{
+			high = self.genExpr(n.parts[2])
+			highExpr = high.value
+		}
+		s = self.temp()
+		self.emit("  " + s + " = ptrtoint ptr " + obj.value + " to i64")
+		r = self.temp()
+		self.emit("  " + r + " = call ptr @mehfn.strSlice(i64 " + s + ", i64 " + lowExpr + ", i64 " + highExpr + ")")
+		if obj.owned
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + obj.value + " to i64")
+			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+		}
+		v = new ExprValue(r, makeType(TK.Str))
+		v.owned = true
+		ret v
+	}
+
+	// Clamp before subtracting endpoints so extreme signed bounds cannot wrap.
+	fn clampSliceBound(value:string, length:string) string
+	{
+		positive = self.temp()
+		self.emit("  " + positive + " = icmp sgt i64 " + value + ", 0")
+		nonnegative = self.temp()
+		self.emit("  " + nonnegative + " = select i1 " + positive + ", i64 " + value + ", i64 0")
+		inside = self.temp()
+		self.emit("  " + inside + " = icmp slt i64 " + nonnegative + ", " + length)
+		clamped = self.temp()
+		self.emit("  " + clamped + " = select i1 " + inside + ", i64 " + nonnegative + ", i64 " + length)
+		ret clamped
+	}
+
+	fn genSlice(n:Node) ExprValue
+	{
+		// []low:high copies elements into a fresh list, mirroring the C++
+		// codegen: clamp the bounds, allocate, then copy with a counter loop.
+		obj = self.genExpr(n.parts[0])
+		if obj.typ.kind == TK.Str
+		{
+			ret self.genStringSlice(n, obj)
+		}
+		if obj.typ.kind != TK.List
+		{
+			ret new ExprValue("0", makeType(TK.Int))
+		}
+		et = self.listElemType(obj.typ)
+		eltName = self.listElemTypeName(obj.typ)
+		self.ownCollectionReceiver(obj)
+		length = self.listLength(obj.value)
+		// An omitted bound is a nil literal: the start defaults to zero and the
+		// end to the list length.
+		lowExpr = "0"
+		if n.parts[1].kind != N.NilLit
+		{
+			low = self.genExpr(n.parts[1])
+			lowExpr = low.value
+		}
+		highExpr = length
+		if n.parts[2].kind != N.NilLit
+		{
+			high = self.genExpr(n.parts[2])
+			highExpr = high.value
+		}
+		s0 = self.clampSliceBound(lowExpr, length)
+		e0 = self.clampSliceBound(highExpr, length)
+		count = self.temp()
+		self.emit("  " + count + " = sub i64 " + e0 + ", " + s0)
+		cpos = self.temp()
+		self.emit("  " + cpos + " = icmp sgt i64 " + count + ", 0")
+		cnt = self.temp()
+		self.emit("  " + cnt + " = select i1 " + cpos + ", i64 " + count + ", i64 0")
+		if self.isByteList(obj.typ)
+		{
+			lst = self.temp()
+			oa = self.temp()
+			self.emit("  " + oa + " = ptrtoint ptr " + obj.value + " to i64")
+			self.emit("  " + lst + " = call ptr @mehfn.bytesSlice(i64 " + oa + ", i64 " + s0 + ", i64 " + cnt + ")")
+			self.releaseOwnedTemp(obj)
+			v = new ExprValue(lst, obj.typ)
+			v.owned = true
+			self.trackPoolValue(v, v.typ)
+			ret v
+		}
+		bytes = self.temp()
+		self.emit("  " + bytes + " = mul i64 " + cnt + ", 8")
+		items = self.temp()
+		raw = self.temp()
+		self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + bytes + ")")
+		self.emit("  " + items + " = inttoptr i64 " + raw + " to ptr")
+		lst = self.temp()
+		ia = self.temp()
+		self.emit("  " + ia + " = ptrtoint ptr " + items + " to i64")
+		self.emit("  " + lst + " = call ptr @mehfn.listNew(i64 " + cnt + ", i64 " + ia + ")")
+		// Copy loop: for i = 0; i < cnt; i += 1 { dst[i] = src[start + i] }
+		iSlot = self.declareSlot("$slicei")
+		self.emit("  " + iSlot + " = alloca i64, align 8")
+		self.emit("  store i64 0, ptr " + iSlot + ", align 8")
+		loopL = self.newLabel("slice.loop")
+		bodyL = self.newLabel("slice.body")
+		doneL = self.newLabel("slice.done")
+		self.emit("  br label %" + loopL)
+		self.emitBlock(loopL)
+		ci = self.temp()
+		self.emit("  " + ci + " = load i64, ptr " + iSlot + ", align 8")
+		inr = self.temp()
+		self.emit("  " + inr + " = icmp slt i64 " + ci + ", " + cnt)
+		self.emit("  br i1 " + inr + ", label %" + bodyL + ", label %" + doneL)
+		self.emitBlock(bodyL)
+		// src[start + i]
+		off = self.temp()
+		self.emit("  " + off + " = add i64 " + s0 + ", " + ci)
+		srcItems = self.temp()
+		self.emit("  " + srcItems + " = getelementptr inbounds nuw %meh.list, ptr " + obj.value + ", i32 0, i32 3")
+		csrc = self.temp()
+		self.emit("  " + csrc + " = load ptr, ptr " + srcItems + ", align 8")
+		srcSlot = self.temp()
+		self.emit("  " + srcSlot + " = getelementptr i64, ptr " + csrc + ", i64 " + off)
+		w = self.temp()
+		self.emit("  " + w + " = load i64, ptr " + srcSlot + ", align 8")
+		// A plain struct element is a value, so the new list must own an
+		// independent deep copy. Refcounted elements keep the borrowed pointer
+		// and are retained below.
+		word = w
+		if self.isValueStruct(et)
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + w + " to ptr")
+			copied = self.copyStructValue(p, et.name)
+			word = self.temp()
+			self.emit("  " + word + " = ptrtoint ptr " + copied + " to i64")
+		}
+		else if et.kind == TK.Interface
+		{
+			// Each list owns its boxes; copy the pair and retain its data.
+			word = self.listWord(self.unboxListWord(w, et))
+		}
+		else if et.kind == TK.Tuple
+		{
+			word = self.listWord(self.unboxListWord(w, et))
+		}
+		// dst[i]
+		dstItems = self.temp()
+		self.emit("  " + dstItems + " = getelementptr inbounds nuw %meh.list, ptr " + lst + ", i32 0, i32 3")
+		cdst = self.temp()
+		self.emit("  " + cdst + " = load ptr, ptr " + dstItems + ", align 8")
+		dstSlot = self.temp()
+		self.emit("  " + dstSlot + " = getelementptr i64, ptr " + cdst + ", i64 " + ci)
+		self.emit("  store i64 " + word + ", ptr " + dstSlot + ", align 8")
+		// Retain refcounted elements so the copies keep the objects alive.
+		if eltName == "string" or (et.kind == TK.Struct and self.structIsClass(et)) or et.kind == TK.Map or et.kind == TK.Set or et.kind == TK.List or et.kind == TK.Chan
+		{
+			if eltName == "string"
+			{
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + w + " to ptr")
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + p + " to i64")
+				self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			}
+			else
+			{
+				p = self.temp()
+				self.emit("  " + p + " = inttoptr i64 " + w + " to ptr")
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + p + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+			}
+		}
+		ni = self.temp()
+		self.emit("  " + ni + " = add i64 " + ci + ", 1")
+		self.emit("  store i64 " + ni + ", ptr " + iSlot + ", align 8")
+		self.emit("  br label %" + loopL)
+		self.emitBlock(doneL)
+		self.releaseOwnedTemp(obj)
+		v = new ExprValue(lst, new SType(TK.List, 0, "list:" + eltName))
+		v.owned = true
+		self.trackPoolValue(v, v.typ)
+		ret v
+	}
+
+}

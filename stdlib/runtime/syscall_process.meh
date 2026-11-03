@@ -1,0 +1,599 @@
+@mod runtime
+
+// Process creation is deliberately kept here rather than behind a libc
+// wrapper. The parent prepares all managed data before fork/clone; the child
+// performs only pointer reads and raw syscalls until execve succeeds or exits.
+
+const ProcessStdoutFd:int64 = 1
+// ProcessStderrFd identifies a standard-library constant.
+const ProcessStderrFd:int64 = 2
+// ProcessExecFailure identifies a standard-library constant.
+const ProcessExecFailure:int64 = 127
+
+fn syscallProcessHasNul(value:string) bool
+{
+	for character = strbytes(value) { if character == 0 { ret true } }
+	ret false
+}
+
+// Validate native string inputs before allocating vectors or descriptors.
+fn syscallProcessInputError(args:[]string, environment:[]string, cwd:string) error
+{
+	for arg = args
+	{
+		if syscallProcessHasNul(arg) { ret error("process: command argument contains NUL") }
+	}
+	for value = environment
+	{
+		if syscallProcessHasNul(value) { ret error("process: environment contains NUL") }
+	}
+	if syscallProcessHasNul(cwd) { ret error("process: working directory contains NUL") }
+	ret nil
+}
+
+fn syscallProcessHasSlash(path:string) bool
+{
+	data = strbytes(path)
+	for i = 0; i < len(data); i += 1
+	{
+		if int(data[i]) == 47
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// Returns the executable candidates used by execvp-style process creation.
+// Empty PATH components mean the current directory, as they do for execvp.
+fn syscallProcessExecPaths(executable:string) []string
+{
+	paths = new([]string)
+	if syscallProcessHasSlash(executable)
+	{
+		append(paths, executable)
+		ret paths
+	}
+	path, present = envGet("PATH")
+	if !present
+	{
+		path = "/usr/local/bin:/usr/bin:/bin"
+	}
+	data = strbytes(path)
+	start = 0
+	for i = 0; i <= len(data); i += 1
+	{
+		if i == len(data) or int(data[i]) == 58
+		{
+			if i == start
+			{
+				append(paths, "./" + executable)
+			}
+			else
+			{
+				directory = str(data, start, i - start)
+				append(paths, directory + "/" + executable)
+			}
+			start = i + 1
+		}
+	}
+	ret paths
+}
+
+// Builds a null-terminated native pointer vector from managed strings.
+fn syscallProcessVector(values:[]string) uint64
+{
+	data = rawAlloc(uint((len(values) + 1) * 8))
+	for i = 0; i < len(values); i += 1
+	{
+		rawStorePtr(data, uint(i * 8), syscallStringData(values[i]))
+	}
+	rawStorePtr(data, uint(len(values) * 8), 0)
+	ret data
+}
+
+fn syscallProcessPipe() int64, int64, error
+{
+	data = rawAlloc(8)
+	result:int64 = 0
+	if SyscallPipe2 != 0 { result = syscall(SyscallPipe2, data, OpenCloseOnExec, 0, 0, 0, 0) }
+	else
+	{
+		syscallDescriptorLock()
+		result = syscall(SyscallPipe, data, 0, 0, 0, 0, 0)
+	}
+	if result < 0
+	{
+		if SyscallPipe2 == 0 { syscallDescriptorUnlock() }
+		rawFree(data)
+		ret -1, -1, syscallError(result)
+	}
+	readFd = int(rawLoad32(data, 0))
+	writeFd = int(rawLoad32(data, 4))
+	if SyscallPipe2 == 0
+	{
+		e = syscallDescriptorSetCloseOnExec(readFd, true)
+		if e == nil { e = syscallDescriptorSetCloseOnExec(writeFd, true) }
+		if e != nil
+		{
+			syscallClose(readFd); syscallClose(writeFd)
+			syscallDescriptorUnlock()
+			rawFree(data)
+			ret -1, -1, e
+		}
+		syscallDescriptorUnlock()
+	}
+	rawFree(data)
+	ret readFd, writeFd, nil
+}
+
+// syscallProcessExec returns only when every candidate failed.  The caller is
+// still in the post-fork child and must report the raw error then exit.
+fn syscallProcessExec(paths:[]string, argv:uint64, envp:uint64) int64
+{
+	last:int64 = -2
+	for i = 0; i < len(paths); i += 1
+	{
+		last = syscall(SyscallExecve, syscallStringData(paths[i]), argv, envp, 0, 0, 0)
+	}
+	ret last
+}
+
+// A failed exec acknowledgement leaves no child handle for the caller. Reap
+// after terminating our child; if termination fails, only probe without waiting.
+fn syscallProcessAbort(pid:int64)
+{
+	killResult = syscall(SyscallKill, uint(pid), 9, 0, 0, 0, 0)
+	if killResult >= 0 { processWait(pid) }
+	else { processWaitRaw(pid, true) }
+}
+
+// A closed acknowledgement pipe without data means exec succeeded. Otherwise
+// collect one complete eight-byte error frame before reading its native value.
+fn syscallProcessReadAck(fd:int64, data:uint64) int64, error
+{
+	offset:int64 = 0
+	for offset < 8
+	{
+		count, e = syscallReadInto(fd, data + uint(offset), 8 - offset)
+		if e != nil { ret offset, e }
+		if count == 0
+		{
+			if offset == 0 { ret 0, nil }
+			ret offset, error("process: truncated exec acknowledgement")
+		}
+		if count < 0 or count > 8 - offset { ret offset, error("process: invalid exec acknowledgement") }
+		offset += count
+	}
+	ret offset, nil
+}
+
+// Post-fork reporting uses only raw syscalls and scalar state. A signal or
+// short write must not turn an exec failure into the success EOF protocol.
+fn syscallProcessWriteAck(fd:int64, data:uint64)
+{
+	offset:int64 = 0
+	for offset < 8
+	{
+		count = syscall(SyscallWrite, uint(fd), data + uint(offset), uint(8 - offset), 0, 0, 0)
+		if count == -4 { continue }
+		if count <= 0 or count > 8 - offset { ret }
+		offset += count
+	}
+}
+
+// Move low capture writers before creating the next pipe. Child dup2 targets
+// then differ from every writer, and closing private writers cannot close 1/2.
+fn syscallProcessCapturePipe() int64, int64, error
+{
+	readFd, writeFd, e = syscallProcessPipe()
+	if e != nil { ret -1, -1, e }
+	if writeFd < 3
+	{
+		copy, e = syscallDescriptorDupAtLeast(writeFd, 3)
+		if e != nil
+		{
+			syscallClose(readFd); syscallClose(writeFd)
+			ret -1, -1, e
+		}
+		syscallClose(writeFd)
+		writeFd = copy
+	}
+	ret readFd, writeFd, nil
+}
+
+fn syscallProcessFdDestination(fd:int64, stdin:int64, stdout:int64, stderr:int64,
+	targets:[]int64, closes:[]int64) bool
+{
+	if (fd == 0 and stdin >= 0) or (fd == 1 and stdout >= 0) or (fd == 2 and stderr >= 0) { ret true }
+	for target = targets { if target == fd { ret true } }
+	for target = closes { if target == fd { ret true } }
+	ret false
+}
+
+// Keep a safe writer, including a valid low hole. Otherwise skip only actual
+// child destinations, closing rejected copies and leaving fd owned on error.
+fn syscallProcessStatusWriter(fd:int64, stdin:int64, stdout:int64, stderr:int64,
+	targets:[]int64, closes:[]int64) int64, error
+{
+	if !syscallProcessFdDestination(fd, stdin, stdout, stderr, targets, closes) { ret fd, nil }
+	minimum:int64 = 0
+	for
+	{
+		copy, e = syscallDescriptorDupAtLeast(fd, minimum)
+		if e != nil { ret -1, e }
+		if !syscallProcessFdDestination(copy, stdin, stdout, stderr, targets, closes)
+		{
+			syscallClose(fd)
+			ret copy, nil
+		}
+		syscallClose(copy)
+		if copy >= 2147483647 { ret -1, error("process: no safe exec acknowledgement descriptor") }
+		minimum = copy + 1
+	}
+}
+
+// Called after the existing negative/NUL/map diagnostics, before native casts.
+fn syscallProcessDescriptorRangeError(stdin:int64, stdout:int64, stderr:int64,
+	sources:[]int64, targets:[]int64, closes:[]int64) error
+{
+	for values = [[stdin, stdout, stderr], sources, targets, closes]
+	{
+		for fd = values
+		{
+			if fd > 2147483647 { ret error("process: descriptor exceeds native range") }
+		}
+	}
+	ret nil
+}
+
+fn syscallProcessSpawn(args:[]string, capture:bool) []int64, error
+{
+	if len(args) == 0 or args[0] == ""
+	{
+		ret new([]int64), error("os: process arguments are empty")
+	}
+	envValues = runtimeEnvironment()
+	inputError = syscallProcessInputError(args, envValues, "")
+	if inputError != nil { ret new([]int64), inputError }
+	paths = syscallProcessExecPaths(args[0])
+	argv = syscallProcessVector(args)
+	envp = syscallProcessVector(envValues)
+	outRead:int64 = -1
+	outWrite:int64 = -1
+	errRead:int64 = -1
+	errWrite:int64 = -1
+	statusRead:int64 = -1
+	statusWrite:int64 = -1
+	statusData = rawAlloc(8)
+	if capture
+	{
+		outRead, outWrite, pipeError = syscallProcessCapturePipe()
+		if pipeError != nil
+		{
+			rawFree(statusData)
+			rawFree(argv)
+			rawFree(envp)
+			ret new([]int64), pipeError
+		}
+		errRead, errWrite, pipeError = syscallProcessCapturePipe()
+		if pipeError != nil
+		{
+			syscall(SyscallClose, uint(outRead), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(outWrite), 0, 0, 0, 0, 0)
+			rawFree(statusData)
+			rawFree(argv)
+			rawFree(envp)
+			ret new([]int64), pipeError
+		}
+	}
+	statusRead, statusWrite, pipeError = syscallProcessPipe()
+	if pipeError != nil
+	{
+		if capture
+		{
+			syscallClose(outRead)
+			syscallClose(outWrite)
+			syscallClose(errRead)
+			syscallClose(errWrite)
+		}
+		rawFree(statusData)
+		rawFree(argv)
+		rawFree(envp)
+		ret new([]int64), pipeError
+	}
+	pipeError = syscallDescriptorSetCloseOnExec(statusWrite, true)
+	if pipeError != nil
+	{
+		syscallClose(statusRead)
+		syscallClose(statusWrite)
+		if capture
+		{
+			syscallClose(outRead)
+			syscallClose(outWrite)
+			syscallClose(errRead)
+			syscallClose(errWrite)
+		}
+		rawFree(statusData)
+		rawFree(argv)
+		rawFree(envp)
+		ret new([]int64), pipeError
+	}
+
+	syscallDescriptorLock()
+	pid = syscall(SyscallFork, ProcessForkFlags, 0, 0, 0, 0, 0)
+	// Both copies release directly; the child must not initialise managed state.
+	syscallDescriptorUnlock()
+	if pid == 0
+	{
+		syscall(SyscallClose, uint(statusRead), 0, 0, 0, 0, 0)
+		if capture
+		{
+			syscall(SyscallClose, uint(outRead), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(errRead), 0, 0, 0, 0, 0)
+			if syscall(SyscallDup2, uint(outWrite), uint(ProcessStdoutFd), 0, 0, 0, 0) < 0
+			{
+				rawStore64(statusData, 0, uint(-1))
+				syscallProcessWriteAck(statusWrite, statusData)
+				syscall(SyscallExit, uint(ProcessExecFailure), 0, 0, 0, 0, 0)
+			}
+			if syscall(SyscallDup2, uint(errWrite), uint(ProcessStderrFd), 0, 0, 0, 0) < 0
+			{
+				rawStore64(statusData, 0, uint(-1))
+				syscallProcessWriteAck(statusWrite, statusData)
+				syscall(SyscallExit, uint(ProcessExecFailure), 0, 0, 0, 0, 0)
+			}
+			syscall(SyscallClose, uint(outWrite), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(errWrite), 0, 0, 0, 0, 0)
+		}
+		execError = syscallProcessExec(paths, argv, envp)
+		rawStore64(statusData, 0, uint(execError))
+		syscallProcessWriteAck(statusWrite, statusData)
+		syscall(SyscallExit, uint(ProcessExecFailure), 0, 0, 0, 0, 0)
+	}
+
+	rawFree(argv)
+	rawFree(envp)
+	if pid < 0
+	{
+		syscallClose(statusRead)
+		syscallClose(statusWrite)
+		rawFree(statusData)
+		if capture
+		{
+			syscall(SyscallClose, uint(outRead), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(outWrite), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(errRead), 0, 0, 0, 0, 0)
+			syscall(SyscallClose, uint(errWrite), 0, 0, 0, 0, 0)
+		}
+		ret new([]int64), syscallError(pid)
+	}
+	syscallClose(statusWrite)
+	statusCount, statusError = syscallProcessReadAck(statusRead, statusData)
+	syscallClose(statusRead)
+	if statusError != nil or statusCount != 0
+	{
+		childError:int64 = -1
+		if statusError == nil and statusCount == 8 { childError = int(rawLoad64(statusData, 0)) }
+		rawFree(statusData)
+		if capture
+		{
+			syscallClose(outRead)
+			syscallClose(errRead)
+			syscallClose(outWrite)
+			syscallClose(errWrite)
+		}
+		if statusError != nil
+		{
+			syscallProcessAbort(pid)
+			ret new([]int64), statusError
+		}
+		processWait(pid)
+		ret new([]int64), syscallError(childError)
+	}
+	rawFree(statusData)
+	if capture
+	{
+		syscall(SyscallClose, uint(outWrite), 0, 0, 0, 0, 0)
+		syscall(SyscallClose, uint(errWrite), 0, 0, 0, 0, 0)
+	}
+	result = new([]int64)
+	append(result, pid)
+	if capture
+	{
+		append(result, outRead)
+		append(result, errRead)
+	}
+	ret result, nil
+}
+
+// syscallProcessSpawnConfigured is the non-capturing launch path used by the
+// public process module. Descriptor copies are made before fork so mappings
+// cannot collide with 0, 1 or 2 in the child.
+fn syscallProcessSpawnConfigured(args:[]string, envValues:[]string, cwd:string,
+	stdin:int64, stdout:int64, stderr:int64, group:int64, newSession:bool,
+	sources:[]int64, targets:[]int64, closes:[]int64) int64, error
+{
+	if len(args) == 0 or args[0] == "" { ret -1, error("process: command arguments are empty") }
+	if stdin < -1 or stdout < -1 or stderr < -1 { ret -1, error("process: descriptor must not be negative") }
+	inputError = syscallProcessInputError(args, envValues, cwd)
+	if inputError != nil { ret -1, inputError }
+	if len(sources) != len(targets) { ret -1, error("process: descriptor map is malformed") }
+	for i = 0; i < len(sources); i += 1
+	{
+		if sources[i] < 0 or targets[i] < 0 { ret -1, error("process: descriptor map must not be negative") }
+	}
+	for target = closes
+	{
+		if target < 0 { ret -1, error("process: close descriptor must not be negative") }
+		for targetMap = targets
+		{
+			if targetMap == target { ret -1, error("process: descriptor cannot be both mapped and closed") }
+		}
+	}
+	rangeError = syscallProcessDescriptorRangeError(stdin, stdout, stderr, sources, targets, closes)
+	if rangeError != nil { ret -1, rangeError }
+	if group >= 0 and !newSession and !syscallNativeInt(group) { ret -1, error("process group exceeds native range") }
+	minFd:int64 = 3
+	for target = targets { if target >= minFd { minFd = target + 1 } }
+	paths = syscallProcessExecPaths(args[0])
+	argv = syscallProcessVector(args)
+	envp = syscallProcessVector(envValues)
+	inCopy:int64 = -1
+	outCopy:int64 = -1
+	errCopy:int64 = -1
+	mapCopies = new([]int64)
+	if stdin >= 0
+	{
+		inCopy, copyError = syscallDescriptorDupAtLeast(stdin, minFd)
+		if copyError != nil
+		{
+			rawFree(argv)
+			rawFree(envp)
+			ret -1, copyError
+		}
+	}
+	if stdout >= 0
+	{
+		outCopy, copyError = syscallDescriptorDupAtLeast(stdout, minFd)
+		if copyError != nil
+		{
+			if inCopy >= 0 { syscallClose(inCopy) }
+			rawFree(argv)
+			rawFree(envp)
+			ret -1, copyError
+		}
+	}
+	if stderr >= 0
+	{
+		errCopy, copyError = syscallDescriptorDupAtLeast(stderr, minFd)
+		if copyError != nil
+		{
+			if inCopy >= 0 { syscallClose(inCopy) }
+			if outCopy >= 0 { syscallClose(outCopy) }
+			rawFree(argv)
+			rawFree(envp)
+			ret -1, copyError
+		}
+	}
+	for source = sources
+	{
+		copy, copyError = syscallDescriptorDupAtLeast(source, minFd)
+		if copyError != nil
+		{
+			if inCopy >= 0 { syscallClose(inCopy) }
+			if outCopy >= 0 { syscallClose(outCopy) }
+			if errCopy >= 0 { syscallClose(errCopy) }
+			for fd = mapCopies { syscallClose(fd) }
+			rawFree(argv)
+			rawFree(envp)
+			ret -1, copyError
+		}
+		append(mapCopies, copy)
+	}
+	statusRead, statusWrite, e = syscallProcessPipe()
+	if e != nil
+	{
+		if inCopy >= 0 { syscallClose(inCopy) }
+		if outCopy >= 0 { syscallClose(outCopy) }
+		if errCopy >= 0 { syscallClose(errCopy) }
+		for fd = mapCopies { syscallClose(fd) }
+		rawFree(argv)
+		rawFree(envp)
+		ret -1, e
+	}
+	relocated, e = syscallProcessStatusWriter(statusWrite, stdin, stdout, stderr, targets, closes)
+	if e != nil
+	{
+		syscallClose(statusRead); syscallClose(statusWrite)
+		if inCopy >= 0 { syscallClose(inCopy) }
+		if outCopy >= 0 { syscallClose(outCopy) }
+		if errCopy >= 0 { syscallClose(errCopy) }
+		for fd = mapCopies { syscallClose(fd) }
+		rawFree(argv); rawFree(envp)
+		ret -1, e
+	}
+	statusWrite = relocated
+	e = syscallDescriptorSetCloseOnExec(statusWrite, true)
+	if e != nil
+	{
+		syscallClose(statusRead)
+		syscallClose(statusWrite)
+		if inCopy >= 0 { syscallClose(inCopy) }
+		if outCopy >= 0 { syscallClose(outCopy) }
+		if errCopy >= 0 { syscallClose(errCopy) }
+		for fd = mapCopies { syscallClose(fd) }
+		rawFree(argv)
+		rawFree(envp)
+		ret -1, e
+	}
+	statusData = rawAlloc(8)
+	syscallDescriptorLock()
+	pid = syscall(SyscallFork, ProcessForkFlags, 0, 0, 0, 0, 0)
+	// Both copies release directly; the child must not initialise managed state.
+	syscallDescriptorUnlock()
+	if pid == 0
+	{
+		syscall(SyscallClose, uint(statusRead), 0, 0, 0, 0, 0)
+		childError:int64 = 0
+		if newSession
+		{
+			childError = syscall(SyscallSetsid, 0, 0, 0, 0, 0, 0)
+		}
+		else if group >= 0
+		{
+			childError = syscall(SyscallSetpgid, 0, uint(group), 0, 0, 0, 0)
+		}
+		if childError >= 0 and cwd != "" { childError = syscall(SyscallChdir, syscallStringData(cwd), 0, 0, 0, 0, 0) }
+		if childError >= 0 and inCopy >= 0 { childError = syscall(SyscallDup2, uint(inCopy), 0, 0, 0, 0, 0) }
+		if childError >= 0 and outCopy >= 0 { childError = syscall(SyscallDup2, uint(outCopy), 1, 0, 0, 0, 0) }
+		if childError >= 0 and errCopy >= 0 { childError = syscall(SyscallDup2, uint(errCopy), 2, 0, 0, 0, 0) }
+		for i = 0; i < len(sources); i += 1
+		{
+			if childError >= 0 { childError = syscall(SyscallDup2, uint(mapCopies[i]), uint(targets[i]), 0, 0, 0, 0) }
+		}
+		if inCopy >= 0 { syscall(SyscallClose, uint(inCopy), 0, 0, 0, 0, 0) }
+		if outCopy >= 0 { syscall(SyscallClose, uint(outCopy), 0, 0, 0, 0, 0) }
+		if errCopy >= 0 { syscall(SyscallClose, uint(errCopy), 0, 0, 0, 0, 0) }
+		for fd = mapCopies { syscall(SyscallClose, uint(fd), 0, 0, 0, 0, 0) }
+		for target = closes
+		{
+			if childError >= 0 { childError = syscall(SyscallClose, uint(target), 0, 0, 0, 0, 0) }
+		}
+		if childError >= 0 { childError = syscallProcessExec(paths, argv, envp) }
+		rawStore64(statusData, 0, uint(childError))
+		syscallProcessWriteAck(statusWrite, statusData)
+		syscall(SyscallExit, uint(ProcessExecFailure), 0, 0, 0, 0, 0)
+	}
+	rawFree(argv)
+	rawFree(envp)
+	if inCopy >= 0 { syscallClose(inCopy) }
+	if outCopy >= 0 { syscallClose(outCopy) }
+	if errCopy >= 0 { syscallClose(errCopy) }
+	for fd = mapCopies { syscallClose(fd) }
+	if pid < 0
+	{
+		syscallClose(statusRead)
+		syscallClose(statusWrite)
+		rawFree(statusData)
+		ret -1, syscallError(pid)
+	}
+	syscallClose(statusWrite)
+	count, readError = syscallProcessReadAck(statusRead, statusData)
+	syscallClose(statusRead)
+	if readError != nil or count != 0
+	{
+		childError:int64 = -1
+		if readError == nil and count == 8 { childError = int(rawLoad64(statusData, 0)) }
+		rawFree(statusData)
+		if readError != nil
+		{
+			syscallProcessAbort(pid)
+			ret -1, readError
+		}
+		processWait(pid)
+		ret -1, syscallError(childError)
+	}
+	rawFree(statusData)
+	ret pid, nil
+}

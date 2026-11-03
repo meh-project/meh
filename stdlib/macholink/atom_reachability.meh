@@ -1,0 +1,258 @@
+@mod macholink
+@inc macho
+@inc sort
+
+// AtomReachability records live input atoms and names needed by live atoms.
+// Commons, absolute definitions and unresolved names are sorted and unique.
+// Absolute definitions include the names of live indirect aliases to them.
+// weakUnresolved is the subset referenced only weakly by live atoms.
+class AtomReachability
+{
+	live:[]bool
+	unresolved:[]string
+	weakUnresolved:[]string
+	commons:[]string
+	absolutes:[]string
+	fn init() { self.live = new([]bool); self.unresolved = new([]string); self.weakUnresolved = new([]string); self.commons = new([]string); self.absolutes = new([]string) }
+}
+
+class atomRelocations
+{
+	items:[]macho.Relocation
+	fn init() { self.items = new([]macho.Relocation) }
+}
+
+class atomTrace
+{
+	units:[]Unit
+	partition:InputAtoms
+	resolution:Resolution
+	result:AtomReachability
+	queue:[]int64
+	unresolved:map[string]bool
+	strongUnresolved:map[string]bool
+	commons:map[string]bool
+	absolutes:map[string]bool
+	coalesced:[]bool
+	fn init(units:[]Unit, partition:InputAtoms, resolution:Resolution)
+	{
+		self.units = units; self.partition = partition; self.resolution = resolution
+		self.result = new AtomReachability; self.queue = new([]int64)
+		self.unresolved = new(map[string]bool); self.strongUnresolved = new(map[string]bool); self.commons = new(map[string]bool)
+		self.absolutes = new(map[string]bool)
+		for _ = partition.atoms { append(self.result.live, false) }
+	}
+}
+
+fn atomAt(partition:InputAtoms, unit:int64, section:int64, offset:int64) int64, error
+{
+	if unit < 0 or unit >= len(partition.sections) or section < 0 or section >= len(partition.sections[unit]) { ret -1, linkError("invalid atom section index") }
+	indexes = partition.sections[unit][section]
+	if len(indexes) == 0 or offset < 0 { ret -1, linkError("invalid atom offset") }
+	lo = 0; hi = len(indexes)
+	for lo + 1 < hi
+	{
+		mid = lo + (hi - lo) / 2
+		if partition.atoms[indexes[mid]].start <= offset { lo = mid } else { hi = mid }
+	}
+	index = indexes[lo]; atom = partition.atoms[index]
+	if offset < atom.start or offset - atom.start > atom.size { ret -1, linkError("offset outside atom section") }
+	ret index, nil
+}
+
+extend class atomTrace
+{
+fn mark(index:int64) error
+{
+	if index < 0 or index >= len(self.result.live) { ret linkError("invalid referenced atom") }
+	atom = self.partition.atoms[index]
+	// Debug and unwind records describe retained code; conservative marking
+	// must not turn their function relocations into roots for discarded code.
+	if linkInputMetadata(self.units[atom.unit].object.sections[atom.section]) { ret nil }
+	if self.coalesced[index] { ret nil }
+	ret self.markReferenced(index)
+}
+
+// A selected alias or explicit local address can require a coalesced body's
+// original bytes. Weak-name selection and conservative retention cannot.
+fn markReferenced(index:int64) error
+{
+	if index < 0 or index >= len(self.result.live) { ret linkError("invalid referenced atom") }
+	atom = self.partition.atoms[index]
+	if linkInputMetadata(self.units[atom.unit].object.sections[atom.section]) { ret linkError("debug or unwind input cannot be addressed as ordinary data") }
+	if !self.result.live[index] { self.result.live[index] = true; append(self.queue, index) }
+	ret nil
+}
+
+// Addends can reach a different input contribution after layout. Until layout
+// can prove the target, retain all atoms rather than discard reachable bytes.
+fn symbol(unitIndex:int64, symbolIndex:int64, addended:bool, weak:bool) error
+{
+	if unitIndex < 0 or unitIndex >= len(self.units) or symbolIndex < 0 or symbolIndex >= len(self.units[unitIndex].object.symbols) { ret linkError("invalid atom symbol reference") }
+	symbol = self.units[unitIndex].object.symbols[symbolIndex]
+	if symbol == nil { ret linkError("invalid atom symbol reference") }
+	if symbol.external
+	{
+		name = symbol.name; seen = new(map[string]bool)
+		for
+		{
+			if seen[name] { ret linkError("indirect symbol cycle involving '" + name + "'") }
+			seen[name] = true
+			definition = self.resolution.definitions[name]
+			if definition == nil { self.unresolved[name] = true; if !weak { self.strongUnresolved[name] = true }; ret nil }
+			if definition.kind == DefinitionCommon { self.commons[name] = true; ret nil }
+			unitIndex = definition.unit; symbolIndex = definition.symbol
+			if unitIndex < 0 or unitIndex >= len(self.units) or symbolIndex < 0 or symbolIndex >= len(self.units[unitIndex].object.symbols) { ret linkError("invalid selected atom definition") }
+			symbol = self.units[unitIndex].object.symbols[symbolIndex]
+			if symbol == nil { ret linkError("invalid selected atom definition") }
+			if symbol.kind == macho.SymbolAbsolute { for absolute, _ = seen { self.absolutes[absolute] = true } }
+			if symbol.kind != macho.SymbolIndirect { break }
+			name = symbol.target
+		}
+	}
+	if symbol.kind == macho.SymbolAbsolute { ret nil }
+	if symbol.kind != macho.SymbolSection { ret linkError("unsupported atom symbol definition") }
+	if unitIndex >= len(self.partition.symbols) or symbolIndex >= len(self.partition.symbols[unitIndex]) { ret linkError("invalid atom symbol mapping") }
+	e = self.markReferenced(self.partition.symbols[unitIndex][symbolIndex]); if e != nil { ret e }
+	if addended
+	{
+		for index, _ = self.partition.atoms { e = self.mark(index); if e != nil { ret e } }
+		ret nil
+	}
+	ret nil
+}
+
+fn root(name:string) error
+{
+	if !validSymbolName(name) { ret linkError("invalid atom root") }
+	definition = self.resolution.definitions[name]
+	if definition == nil { self.unresolved[name] = true; self.strongUnresolved[name] = true; ret nil }
+	ret self.symbol(definition.unit, definition.symbol, false, false)
+}
+
+fn relocation(unitIndex:int64, sectionIndex:int64, relocation:macho.Relocation, addended:bool) error
+{
+	unit = self.units[unitIndex]; section = unit.object.sections[sectionIndex]
+	if relocation.kind == macho.RelocAddend { ret nil }
+	if relocation.external
+	{
+		if relocation.kind == macho.RelocUnsigned
+		{
+			width = int64(1) << relocation.length
+			for i = 0; i < width; i += 1 { if section.data[relocation.offset + i] != 0 { addended = true; break } }
+		}
+		if relocation.target < 0 or relocation.target >= len(unit.object.symbols) or unit.object.symbols[relocation.target] == nil { ret linkError("invalid atom relocation symbol") }
+		weak = (unit.object.symbols[relocation.target].descriptor & macho.SymbolWeakReference) != 0
+		ret self.symbol(unitIndex, relocation.target, addended, weak)
+	}
+	if relocation.kind != macho.RelocUnsigned or relocation.target < 0 or relocation.target > len(unit.object.sections) { ret linkError("unsupported local atom relocation") }
+	if relocation.target == 0 { ret nil }
+	target = relocation.target - 1
+	if len(unit.inputAddresses) != len(unit.object.sections) { ret linkError("missing input section addresses for atom relocation") }
+	value = uint64(0); width = int64(1) << relocation.length
+	for i = 0; i < width; i += 1 { value |= uint64(section.data[relocation.offset + i]) << (i * 8) }
+	base = unit.inputAddresses[target]; targetSection = unit.object.sections[target]
+	size = len(targetSection.data); if sectionIsZeroFill(targetSection.flags) { size = targetSection.size }
+	if value < base or value - base > uint64(size)
+	{
+		// An unusual local addend can reach beyond its target contribution.
+		for index, _ = self.partition.atoms { e = self.mark(index); if e != nil { ret e } }
+		ret nil
+	}
+	index, e = atomAt(self.partition, unitIndex, target, int64(value - base)); if e != nil { ret e }
+	ret self.markReferenced(index)
+}
+}
+
+// TraceAtoms follows relocations from named roots and explicit retention marks.
+// Callers choose exported roots for dylibs. Addended section references retain
+// all atoms conservatively; atom layout and symbol resolution are separate.
+fn TraceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[]string) AtomReachability, error
+{
+	ret traceAtoms(units, partition, resolution, roots, false)
+}
+
+// Full coalescing links retain every non-losing atom, independently of roots.
+fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[]string, keepAll:bool) AtomReachability, error
+{
+	if partition == nil or resolution == nil or len(partition.sections) != len(units) or len(partition.symbols) != len(units) { ret nil, linkError("invalid atom reachability input") }
+	trace = new atomTrace(units, partition, resolution)
+	coalesced, e = CoalescedAtoms(units, partition, resolution); if e != nil { ret nil, e }
+	trace.coalesced = coalesced
+	relocations = new([]atomRelocations); for _ = partition.atoms { append(relocations, new atomRelocations) }
+	for unitIndex, unit = units
+	{
+		if unit == nil or unit.object == nil { ret nil, linkError("invalid atom input object") }
+		for sectionIndex, section = unit.object.sections
+		{
+			if section == nil { ret nil, linkError("invalid atom input section") }
+			if linkDebugSection(section) { continue }
+			for relocation = section.relocations
+			{
+				if relocation == nil or relocation.length < 2 or relocation.length > 3 or relocation.offset < 0 or relocation.offset > len(section.data) or (int64(1) << relocation.length) > len(section.data) - relocation.offset { ret nil, linkError("invalid atom relocation") }
+				index, e = atomAt(partition, unitIndex, sectionIndex, relocation.offset); if e != nil { ret nil, e }
+				atom = partition.atoms[index]
+				if relocation.offset - atom.start + (int64(1) << relocation.length) > atom.size { ret nil, linkError("relocation crosses an atom boundary") }
+				append(relocations[index].items, relocation)
+			}
+		}
+	}
+	for index, atom = partition.atoms { if keepAll or atom.retain { e = trace.mark(index); if e != nil { ret nil, e } } }
+	for unitIndex, unit = units
+	{
+		for symbolIndex, symbol = unit.object.symbols
+		{
+			if symbol.external and (symbol.kind == macho.SymbolAbsolute or (symbol.kind == macho.SymbolUndefined and symbol.value != 0)) and (symbol.descriptor & macho.SymbolNoDeadStrip) != 0
+			{
+				e = trace.symbol(unitIndex, symbolIndex, false, false); if e != nil { ret nil, e }
+			}
+			if keepAll and linkPersistentLocalAlias(symbol)
+			{
+				if !linkInputMetadata(unit.object.sections[symbol.section - 1]) { e = trace.markReferenced(partition.symbols[unitIndex][symbolIndex]); if e != nil { ret nil, e } }
+			}
+			if symbol.kind != macho.SymbolSection or (symbol.descriptor & macho.SymbolNoDeadStrip) == 0 or linkLosingWeakDefinition(units, resolution, unitIndex, symbolIndex) { continue }
+			e = trace.markReferenced(partition.symbols[unitIndex][symbolIndex]); if e != nil { ret nil, e }
+		}
+	}
+	for root = roots { e = trace.root(root); if e != nil { ret nil, e } }
+	for index = 0; index < len(trace.queue); index += 1
+	{
+		atomIndex = trace.queue[index]; atom = partition.atoms[atomIndex]
+		items = relocations[atomIndex].items
+		for i = 0; i < len(items); i += 1
+		{
+			relocation = items[i]; addended = false
+			if relocation.kind == macho.RelocAddend
+			{
+				if i + 1 >= len(items) or items[i + 1].offset != relocation.offset { ret nil, linkError("unpaired atom addend") }
+				addended = relocation.target != 0; i += 1; relocation = items[i]
+			}
+			e = trace.relocation(atom.unit, atom.section, relocation, addended); if e != nil { ret nil, e }
+		}
+	}
+	for name, _ = trace.unresolved
+	{
+		append(trace.result.unresolved, name)
+		if !trace.strongUnresolved[name] { append(trace.result.weakUnresolved, name) }
+	}
+	for name, _ = trace.commons { append(trace.result.commons, name) }
+	for name, _ = trace.absolutes { append(trace.result.absolutes, name) }
+	sort.Sort(trace.result.unresolved); sort.Sort(trace.result.weakUnresolved); sort.Sort(trace.result.commons); sort.Sort(trace.result.absolutes)
+	ret trace.result, nil
+}
+
+// ResolutionForLiveReferences retains selected definitions while replacing
+// unresolved names with those reached by live atoms. Apple ld's default
+// weak-reference mismatch policy considers all selected object references,
+// including references later stripped, so weak status is not strengthened
+// or weakened by this filter. Definition pruning remains the caller's job.
+fn ResolutionForLiveReferences(resolution:Resolution, reachability:AtomReachability) Resolution, error
+{
+	if resolution == nil or reachability == nil { ret nil, linkError("invalid live reference resolution") }
+	result = new Resolution
+	for name, definition = resolution.definitions { result.definitions[name] = definition }
+	for name = reachability.unresolved { append(result.unresolved, name) }
+	weak = new(map[string]bool); for name = resolution.weakUnresolved { weak[name] = true }
+	for name = reachability.weakUnresolved { if weak[name] { append(result.weakUnresolved, name) } }
+	ret result, nil
+}

@@ -1,0 +1,188 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+
+fn emitIr(items:[]Node, libraryItems:[]Node, file:string, o:BuildOptions, functions:map[string]FnSig, dynlibAbiSymbols:map[string]string, dynlibTypeIds:map[string]string, intrinsicModules:map[string]string, dynlibs:[]DynLib, runtimePath:string, buildValues:map[string]string, libraryMode:bool, libraryName:string, libraryModule:string, nativeBridge:bool, nativeRoots:map[string]bool, progress:fn () bool) string, string, string, map[string]string, string
+{
+	profileStart = TracePhaseBegin(file, "ir")
+	g = new IrGen
+	g.progress = progress
+	g.dynlibAbiSymbols = dynlibAbiSymbols
+	g.dynlibTypeIds = dynlibTypeIds
+	if len(o.target) > 0
+	{
+		t, terr = canonicalTriple(o.target)
+		if len(terr) > 0
+		{
+			TracePhaseEnd(file, "ir", profileStart, false)
+			ret "", "", "", new(map[string]string), terr
+		}
+		g.targetTriple = t
+	}
+	else
+	{
+		// Native build: emit for the host, not a hardcoded development machine.
+		g.targetTriple = hostTriple()
+	}
+	g.intrinsicModules = intrinsicModules
+	g.primaryModule = libraryModule
+	if g.primaryModule == "" { g.primaryModule = "main" }
+	for functionName, sig = functions
+	{
+		if sig.module != "runtime" { continue }
+		bareFunctionName = functionName
+		if StrHasPrefix(bareFunctionName, "runtime.")
+		{
+			bareFunctionName = Substring(bareFunctionName, 8, len(bareFunctionName) - 8)
+		}
+		g.runtimeFunctions[bareFunctionName] = true
+	}
+	g.buildValues = buildValues
+	g.buildMetadataTarget = o.buildMetadataTarget
+	g.sourceVersion = o.sharedCompilerVersion
+	for key, _ = buildValues { g.buildValuePresent[key] = true }
+	// This is deliberately carried out-of-band from build.* values: the runtime
+	// constant is overridden only while emitting the runtime module, so a
+	// program cannot inspect or spoof the selected scheduler policy.
+	g.fixedWorkers = o.fixedWorkers
+	g.runtimeFull = o.runtimeMode == "full"
+	g.runtimeMinimal = o.runtimeMode == "minimal"
+	g.runtimeBasic = o.runtimeMode == "basic"
+	g.runtimeTelemetry = o.runtimeMode == "full"
+	g.anonymiseIr = !o.freestanding and !o.libraryWholeObject and o.optimisation != "debug" and !o.debugInfo and !o.profileSymbols and len(o.sanitizers) == 0
+	g.debugInfo = o.debugInfo
+	g.libraryMode = libraryMode
+	g.libraryWholeObject = o.libraryWholeObject
+	g.libraryCTuples = libraryMode and !o.libraryWholeObject and isDarwinArm64Target(g.targetTriple)
+	g.runtimeArchive = o.libraryWholeObject and !o.sharedLibrary and o.libraryNameOverride == "meh_runtime"
+	g.externalRuntime = len(o.externalRuntimePath) > 0
+	g.externalStdlib = len(o.externalStdlibPath) > 0
+	if g.externalRuntime { g.compilerABI = compilerAbiValue() }
+	g.stdlibRoot = findStdlib(o.stdlib)
+	g.stdlibSources["runtime"] = runtimePath
+	for _, sig = functions
+	{
+		if sig.module != "" and sig.module != "runtime" and len(g.stdlibSources[sig.module]) == 0
+		{
+			g.stdlibSources[sig.module] = StdlibModulePath(sig.module, g.stdlibRoot)
+		}
+	}
+	if g.externalStdlib { g.stdlibABI = stdlibAbiValue() }
+	g.libraryName = libraryName
+	g.modulePath = o.modulePath
+	if libraryModule == "main" { libraryModule = "" }
+	if libraryMode
+	{
+		libraryModule = ""
+		for item = libraryItems
+		{
+			if item.kind == N.Directive and item.text == "mod" and len(item.text2) > 0 and item.text2 != "main"
+			{
+				libraryModule = item.text2
+				break
+			}
+		}
+		if len(libraryModule) == 0 { libraryModule = libraryName }
+	}
+	g.libraryModule = libraryModule
+	g.leakcheck = o.leakcheck
+	g.freestanding = o.freestanding
+	if o.runtimeMode == "full"
+	{
+		g.usesCoro = true
+	}
+	g.ubsan = hasSanitizer(o, "undefined")
+	g.race = hasSanitizer(o, "thread")
+	policy, _ = optimisationPolicy(o.optimisation)
+	g.optimiseSize = policy.sizeAttributes
+	bridge = ""
+	libraryHeader = ""
+	ir = g.genProgram(items, file)
+	if g.irError != ""
+	{
+		TracePhaseEnd(file, "ir", profileStart, false)
+		ret "", "", "", new(map[string]string), g.irError
+	}
+	ownership = "embedded"
+	if (g.externalRuntime and !o.staticRuntime) or g.externalStdlib { ownership = "external" }
+	else if g.freestanding { ownership = "unknown" }
+	ownership, cohortError = runtimeLibraryCohort(dynlibs, o, ownership)
+	if len(cohortError) > 0
+	{
+		TracePhaseEnd(file, "ir", profileStart, false)
+		ret "", "", "", new(map[string]string), cohortError
+	}
+	g.runtimeOwnership = ownership
+	if libraryMode
+	{
+		libraryHeader = g.libraryHeader(libraryItems)
+	}
+	if nativeBridge
+	{
+		// Imported modules can contribute sibling C implementations without
+		// appearing in the project source slice passed to IrGen. Preserve their
+		// analysed extern signatures so meh_bridge.h declares every required
+		// multi-result out-struct before those C files are compiled.
+		for name, sig = functions
+		{
+			if !sig.isExtern { continue }
+			// Keep IR declarations authoritative: their parameter spelling is
+			// already suitable for C prototypes. The analyser fills gaps for
+			// imported declarations, and repairs incomplete result metadata so
+			// multi-value externs retain their required out-struct typedefs.
+			generated, present = g.functions[name]
+			if !present
+			{
+				g.functions[name] = sig
+				continue
+			}
+			if !generated.isExtern { generated.isExtern = true }
+			if len(generated.resultNames) < len(sig.resultNames)
+			{
+				generated.resultNames = sig.resultNames
+			}
+			g.functions[name] = generated
+		}
+		bridge = g.bridgeHeader(functions)
+	}
+	contract = ""
+	if libraryMode and o.sharedLibrary
+	{
+		contract = g.abiContract(libraryItems)
+	}
+	nativeNames = new(map[string]string)
+	if g.anonymiseIr
+	{
+		anonymiseStart = TracePhaseBegin(file, "ir-anonymise")
+		// With an external runtime the runtime assembly is not linked into the
+		// image, so no identifier crosses from the generated LLVM into it: the
+		// shared runtime exports the original names and the declarations must
+		// keep them. Renaming them would leave undefined anonymous symbols.
+		roots = nativeRoots
+		if g.externalRuntime { roots = new(map[string]bool) }
+		ir, nativeNames = anonymiseLlvmIr(ir, libraryMode, len(bridge) > 0, roots, progress)
+		TracePhaseEnd(file, "ir-anonymise", anonymiseStart, true)
+	}
+	// A shared library with ABI-safe exports carries its Meh interface contract
+	// in a dedicated data section. Appending it after anonymisation leaves the
+	// descriptor name and section untouched for a consumer to read back.
+	if libraryMode and o.sharedLibrary
+	{
+		if len(contract) > 0
+		{
+			for raw = g.abiAliasLines(libraryItems)
+			{
+				line = raw
+				for original, anonymised = nativeNames
+				{
+					line = Replace(line, original, anonymised)
+				}
+				ir = ir + "\n" + line + "\n"
+			}
+			ir = ir + "\n" + g.abiSectionGlobal(contract) + "\n"
+		}
+	}
+	TracePhaseEnd(file, "ir", profileStart, true)
+	ret ir, bridge, libraryHeader, nativeNames, ""
+}

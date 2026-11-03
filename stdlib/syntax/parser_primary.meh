@@ -1,0 +1,435 @@
+@mod syntax
+@inc floatbits
+
+union literalFloatBits
+{
+	bits:uint64
+	value:float64
+}
+
+extend class SyntaxParser
+{
+	fn parsePrimary() Node
+	{
+		// A map literal map[K]V{ "a": 1, ... } — Go-style type head, no new.
+		if self.check(Tok.Identifier) and self.checkNext(Tok.LeftBracket) and self.current().text == "map"
+		{
+			n = mkNode(N.New)
+			t = self.parseTypeName()
+			tt = mkNode(N.Type)
+			tt.text = t
+			append(n.extra, tt)
+			if self.matchToken(Tok.LeftBrace)
+			{
+				for
+				{
+					self.skipComments()
+					if self.check(Tok.RightBrace)
+					{
+						break
+					}
+					me = mkNode(N.MapEntry)
+					append(me.parts, self.parseExpression())
+					self.consume(Tok.Colon, "expected ':' after map key")
+					append(me.parts, self.parseExpression())
+					append(n.more, me)
+					if !self.matchToken(Tok.Comma)
+					{
+						break
+					}
+				}
+				self.consume(Tok.RightBrace, "expected '}' after map literal")
+			}
+			else
+			{
+				self.report("expected '{' after map type in a map literal")
+			}
+			ret n
+		}
+		if self.matchToken(Tok.LeftBracket)
+		{
+			n = mkNode(N.List)
+			for
+			{
+				self.skipComments()
+				if self.check(Tok.RightBracket)
+				{
+					break
+				}
+				append(n.parts, self.parseExpression())
+				if !self.matchToken(Tok.Comma)
+				{
+					break
+				}
+			}
+			self.consume(Tok.RightBracket, "expected ']' after list literal")
+			ret n
+		}
+		if self.matchToken(Tok.Integer)
+		{
+			n = mkNode(N.IntLit)
+			n.text = self.previous().text
+			v, ok = parseInt(n.text)
+			if !ok
+			{
+				// Above INT64_MAX the token is still a valid uint64 literal;
+				// parseUint returns its raw bit pattern.
+				v, ok = parseUint(n.text)
+			}
+			if ok
+			{
+				n.value = v
+			}
+			else { self.reportToken(self.previous(), "invalid or out-of-range integer literal") }
+			ret n
+		}
+		if self.matchToken(Tok.Float)
+		{
+			n = mkNode(N.FloatLit)
+			n.text = self.previous().text
+			bits, err = floatbits.Decimal64(n.text)
+			if err == nil
+			{
+				decoded = new literalFloatBits
+				decoded.bits = bits
+				n.fvalue = decoded.value
+			}
+			else { self.reportToken(self.previous(), "invalid floating-point literal") }
+			ret n
+		}
+		if self.matchToken(Tok.String)
+		{
+			n = mkNode(N.StringLit)
+			n.text = self.previous().text
+			ret n
+		}
+		if self.matchToken(Tok.Rune)
+		{
+			n = mkNode(N.RuneLit)
+			n.text = self.previous().text
+			ret n
+		}
+		if self.matchToken(Tok.KeywordTrue)
+		{
+			n = mkNode(N.BoolLit)
+			n.value = 1
+			ret n
+		}
+		if self.matchToken(Tok.KeywordFalse)
+		{
+			n = mkNode(N.BoolLit)
+			n.value = 0
+			ret n
+		}
+		if self.matchToken(Tok.KeywordNil)
+		{
+			ret mkNode(N.NilLit)
+		}
+		if self.matchToken(Tok.KeywordFn)
+		{
+			// An anonymous function: fn (params) results { body }.
+			lambda = mkNode(N.Lambda)
+			self.consume(Tok.LeftParen, "expected '(' after fn")
+			if !self.check(Tok.RightParen)
+			{
+				for
+				{
+					p = mkNode(N.Param)
+					p.text = self.consume(Tok.Identifier, "expected parameter name").text
+					self.consume(Tok.Colon, "expected ':' after parameter name")
+					t = self.parseTypeName()
+					tt = mkNode(N.Type)
+					tt.text = t
+					append(p.parts, tt)
+					append(lambda.extra, p)
+					if !self.matchToken(Tok.Comma)
+					{
+						break
+					}
+				}
+			}
+			self.consume(Tok.RightParen, "expected ')' after parameters")
+			if self.check(Tok.Identifier) or self.check(Tok.KeywordFn) or self.check(Tok.LeftBracket)
+			{
+				for
+				{
+					t = self.parseTypeName()
+					tt = mkNode(N.Type)
+					tt.text = t
+					append(lambda.more, tt)
+					if !self.check(Tok.Comma)
+					{
+						break
+					}
+					if self.index + 2 < len(self.tokens) and self.tokens[self.index + 1].kind == Tok.Identifier and self.tokens[self.index + 2].kind == Tok.Colon
+					{
+						break
+					}
+					self.matchToken(Tok.Comma)
+				}
+			}
+			lambda.tail = self.parseBlock()
+			ret lambda
+		}
+		if self.matchToken(Tok.KeywordMatch)
+		{
+			ret self.parseMatchExpression()
+		}
+		if self.matchToken(Tok.KeywordCo)
+		{
+			n = mkNode(N.Co)
+			append(n.parts, self.parsePostfix(self.parsePrimary()))
+			ret n
+		}
+		if self.matchToken(Tok.KeywordNew)
+		{
+			ret self.parseNew()
+		}
+		// Allocator receiver syntax is contextual: `heap.new T` and
+		// `requests.new T` are represented as an ordinary New node with the
+		// receiver stored in text.  Keeping it on New avoids introducing a
+		// reserved allocator keyword or a second expression kind.
+		if self.check(Tok.Identifier) and self.index + 2 < len(self.tokens)
+			and self.tokens[self.index + 1].kind == Tok.Dot
+			and self.tokens[self.index + 2].kind == Tok.KeywordNew
+		{
+			allocator = self.advance().text
+			self.consume(Tok.Dot, "expected '.' before allocator new")
+			self.consume(Tok.KeywordNew, "expected 'new' after allocator")
+			n = self.parseNew()
+			n.text = allocator
+			ret n
+		}
+		if self.matchToken(Tok.Identifier)
+		{
+			token = self.previous()
+			name = token.text
+			if self.check(Tok.LeftBracket) and self.peekInstantiation()
+			{
+				self.matchToken(Tok.LeftBracket)
+				call = mkNode(N.Call)
+				call.text = name
+				for
+				{
+					ta = self.parseTypeName()
+					tt = mkNode(N.Type)
+					tt.text = ta
+					append(call.extra, tt)
+					if !self.matchToken(Tok.Comma)
+					{
+						break
+					}
+				}
+				self.consume(Tok.RightBracket, "expected ']' after type arguments")
+				self.consume(Tok.LeftParen, "expected '(' after type arguments")
+				call.parts = self.parseArguments()
+				ret call
+			}
+			if self.matchToken(Tok.LeftParen)
+			{
+				call = mkNode(N.Call)
+				call.text = name
+				call.parts = self.parseArguments()
+				ret call
+			}
+			n = mkNode(N.Name)
+			n.text = name
+			ret n
+		}
+		if self.matchToken(Tok.LeftParen)
+		{
+			exprs = new([]Node)
+			append(exprs, self.parseExpression())
+			for self.matchToken(Tok.Comma)
+			{
+				append(exprs, self.parseExpression())
+			}
+			self.consume(Tok.RightParen, "expected ')' after expression")
+			if len(exprs) > 1
+			{
+				tupleNode = mkNode(N.Tuple)
+				tupleNode.parts = exprs
+				ret tupleNode
+			}
+			g = mkNode(N.Group)
+			append(g.parts, exprs[0])
+			ret g
+		}
+		self.report("expected expression")
+		self.advance()
+		ret mkNode(N.IntLit)
+	}
+	fn parseNew() Node
+	{
+		n = mkNode(N.New)
+		if self.matchToken(Tok.LeftParen)
+		{
+			bracketType = (self.check(Tok.Identifier) and self.checkNext(Tok.LeftBracket)) or (self.check(Tok.LeftBracket) and self.checkNext(Tok.RightBracket))
+			if bracketType
+			{
+				t = self.parseTypeName()
+				tt = mkNode(N.Type)
+				tt.text = t
+				append(n.extra, tt)
+				if self.hasPrefix(tt.text, "chan:")
+				{
+					if self.matchToken(Tok.Comma)
+					{
+						n.parts = self.parseArguments()
+					}
+					else
+					{
+						self.consume(Tok.RightParen, "expected ')' after channel type")
+					}
+				}
+				else
+				{
+					self.consume(Tok.RightParen, "expected ')' after type name")
+				}
+			}
+			else
+			{
+				typeName = self.consume(Tok.Identifier, "expected type name after '('").text
+				tt = mkNode(N.Type)
+				tt.text = typeName
+				append(n.extra, tt)
+				self.consume(Tok.RightParen, "expected ')' after type name")
+			}
+		}
+		else
+		{
+			t = self.parseTypeName()
+			tt = mkNode(N.Type)
+			tt.text = t
+			append(n.extra, tt)
+			if self.matchToken(Tok.LeftParen)
+			{
+				n.parts = self.parseArguments()
+			}
+		}
+		if len(n.extra) > 0 and self.check(Tok.LeftBrace)
+		{
+			if StrHasPrefix(n.extra[0].text, "map:")
+			{
+				self.report("map literals are written map[K]V{...}, without new")
+				self.matchToken(Tok.LeftBrace)
+				for !self.check(Tok.RightBrace) and !self.check(Tok.End)
+				{
+					self.parseExpression()
+					self.matchToken(Tok.Comma)
+				}
+				self.matchToken(Tok.RightBrace)
+			}
+			else if self.matchToken(Tok.LeftBrace)
+			{
+				// Struct field literal: new Point{x: 1, y: 2}, stored as
+				// MapEntry nodes.
+				for
+				{
+					self.skipComments()
+					if self.check(Tok.RightBrace)
+					{
+						break
+					}
+					me = mkNode(N.MapEntry)
+					append(me.parts, self.parseExpression())
+					self.consume(Tok.Colon, "expected ':' after map key or field name")
+					append(me.parts, self.parseExpression())
+					append(n.more, me)
+					if !self.matchToken(Tok.Comma)
+					{
+						break
+					}
+				}
+				self.consume(Tok.RightBrace, "expected '}' after literal")
+			}
+		}
+		ret n
+	}
+	fn parseMatchExpression() Node
+	{
+		n = mkNode(N.MatchExpr)
+		n.line = self.previous().line
+		append(n.parts, self.parseExpression())
+		self.consume(Tok.LeftBrace, "expected '{' after match subject")
+		for
+		{
+			self.skipSemicolons()
+			self.skipComments()
+			if self.check(Tok.RightBrace)
+			{
+				break
+			}
+			if self.check(Tok.End)
+			{
+				break
+			}
+			c = mkNode(N.MatchCase)
+			c.line = self.current().line
+			if self.matchToken(Tok.Question) or self.matchToken(Tok.KeywordDefault)
+			{
+				c.text = "default"
+				self.consume(Tok.Colon, "expected ':' after wildcard")
+			}
+			else if self.check(Tok.Identifier) and self.checkNext(Tok.LeftParen)
+			{
+				pattern = self.consume(Tok.Identifier, "expected pattern name").text
+				if pattern == "OK" or pattern == "Err"
+				{
+					c.text = pattern
+				}
+				else
+				{
+					c.text = "type"
+					c.text2 = pattern
+				}
+				self.consume(Tok.LeftParen, "expected '(' after pattern name")
+				limit:int64 = 0
+				if c.text == "OK" or c.text == "Err" { limit = 2 }
+				self.parseMatchBindings(c, limit)
+				self.consume(Tok.Colon, "expected ':' after pattern")
+			}
+			else
+			{
+				for
+				{
+					append(c.parts, self.parseMatchValue())
+					if self.matchToken(Tok.Comma) or self.matchToken(Tok.Pipe)
+					{
+						continue
+					}
+					break
+				}
+				self.consume(Tok.Colon, "expected ':' after case values")
+			}
+			append(c.more, self.parseExpression())
+			append(n.extra, c)
+		}
+		self.consume(Tok.RightBrace, "expected '}' after match")
+		ret n
+	}
+	fn parseArguments() []Node
+	{
+		out = new([]Node)
+		for
+		{
+			self.skipComments()
+			if self.check(Tok.RightParen)
+			{
+				break
+			}
+			arg = self.parseExpression()
+			if self.matchToken(Tok.DotDotDot)
+			{
+				arg.flag = true
+			}
+			append(out, arg)
+			if !self.matchToken(Tok.Comma)
+			{
+				break
+			}
+		}
+		self.consume(Tok.RightParen, "expected ')' after arguments")
+		ret out
+	}
+}

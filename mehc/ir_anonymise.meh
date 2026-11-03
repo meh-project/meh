@@ -1,0 +1,362 @@
+@mod mehc
+@dot strings
+@dot compiler
+
+// llvmIdentifierAt returns one complete LLVM global or local identifier,
+// including its @/% prefix. Quoted identifiers are kept whole.
+fn llvmIdentifierAt(bs:[]byte, start:int64) string, int64
+{
+	if start < 0 or start >= len(bs) { ret "", start }
+	i = start + 1
+	if i < len(bs) and bs[i] == 34
+	{
+		i += 1
+		for i < len(bs)
+		{
+			if bs[i] == 34
+			{
+				i += 1
+				break
+			}
+			if bs[i] == 92 and i + 1 < len(bs) { i += 2 } else { i += 1 }
+		}
+		ret str(bs, start, i - start), i
+	}
+	for i < len(bs)
+	{
+		c = bs[i]
+		ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+			(c >= 48 and c <= 57) or c == 36 or c == 45 or c == 46 or c == 95
+		if !ok { break }
+		i += 1
+	}
+	ret str(bs, start, i - start), i
+}
+
+fn llvmDefinitionName(line:string, marker:string) string
+{
+	at = IndexOf(line, marker)
+	if at < 0 { ret "" }
+	bs = strbytes(line)
+	name, _ = llvmIdentifierAt(bs, at)
+	ret name
+}
+
+fn llvmFunctionDefinitionName(line:string) string
+{
+	if !StrHasPrefix(line, "define ") { ret "" }
+	ret llvmDefinitionName(line, "@")
+}
+
+fn llvmGlobalDefinitionName(line:string) string
+{
+	if !StrHasPrefix(line, "@") or IndexOf(line, " = ") < 0 { ret "" }
+	if Contains(line, " = external ") or Contains(line, " = extern_weak ") { ret "" }
+	name, _ = llvmIdentifierAt(strbytes(line), 0)
+	ret name
+}
+
+fn llvmTypeDefinitionName(line:string) string
+{
+	if !StrHasPrefix(line, "%") or IndexOf(line, " = type ") < 0 { ret "" }
+	name, _ = llvmIdentifierAt(strbytes(line), 0)
+	ret name
+}
+
+fn llvmNativeFunction(name:string, bridge:bool) bool
+{
+	if name == "@main" { ret true }
+	if !bridge { ret false }
+	ret name == "@mehfn.classAlloc" or name == "@mehfn.runtimeRawAlloc" or
+		name == "@mehfn.retain" or name == "@mehfn.release" or
+		name == "@mehfn.chanNew" or name == "@mehfn.strNew" or
+		name == "@mehfn.strFromCstring" or name == "@mehfn.listNew" or
+		name == "@mehfn.mapNew" or name == "@mehfn.mapSet" or
+		name == "@mehfn.mapGet" or name == "@mehfn.mapDelete" or
+		name == "@mehfn.mapLen" or name == "@mehfn.mapIter" or
+		name == "@mehfn.mapRetain" or name == "@mehfn.mapRelease"
+}
+
+fn nextAnonymousName(prefix:string, index:int64, occupied:map[string]bool) string, int64
+{
+	for true
+	{
+		name = prefix + index.str()
+		index += 1
+		if !occupied[name]
+		{
+			occupied[name] = true
+			ret name, index
+		}
+	}
+	ret "", index
+}
+
+// rewriteLlvmIdentifiers replaces identifier tokens without touching LLVM
+// string constants, module metadata or diagnostic text.
+fn rewriteLlvmIdentifiers(ir:string, names:map[string]string, progress:fn () bool) string
+{
+	bs = strbytes(ir)
+	out = new([]string)
+	i = 0
+	plain = 0
+	nextProgress:int64 = 65536
+	// Canonicalise the generated header while rewriting the module. This
+	// avoids splitting and joining every IR line just to change two lines.
+	if StrHasPrefix(ir, "; ModuleID = ")
+	{
+		firstEnd:int64 = 0
+		for firstEnd < len(bs) and bs[firstEnd] != 10 { firstEnd += 1 }
+		secondStart = firstEnd + 1
+		if secondStart + 18 <= len(bs) and str(bs, secondStart, 18) == "source_filename = "
+		{
+			secondEnd = secondStart
+			for secondEnd < len(bs) and bs[secondEnd] != 10 { secondEnd += 1 }
+			if secondEnd < len(bs)
+			{
+				append(out, "; ModuleID = 'meh'\nsource_filename = \"meh\"\n")
+				i = secondEnd + 1
+				plain = i
+			}
+		}
+	}
+	for i < len(bs)
+	{
+		if progress != nil and i >= nextProgress
+		{
+			progress()
+			nextProgress = i + 65536
+		}
+		if bs[i] == 34
+		{
+			i += 1
+			for i < len(bs)
+			{
+				if bs[i] == 34 { i += 1; break }
+				if bs[i] == 92 and i + 1 < len(bs) { i += 2 } else { i += 1 }
+			}
+			continue
+		}
+		if bs[i] == 64 or bs[i] == 37
+		{
+			token, next = llvmIdentifierAt(bs, i)
+			replacement, present = names[token]
+			if present
+			{
+				// Keep unchanged text together rather than collecting a string
+				// for every local identifier and quoted constant in the module.
+				if i > plain { append(out, str(bs, plain, i - plain)) }
+				append(out, replacement)
+				plain = next
+			}
+			i = next
+			continue
+		}
+		i += 1
+	}
+	if plain < len(bs) { append(out, str(bs, plain, len(bs) - plain)) }
+	ret Join(out, "")
+}
+
+// rewriteAssemblyIdentifiers applies the LLVM identifier map to runtime
+// assembly without changing directives, registers or partial symbol names.
+fn rewriteAssemblyIdentifiers(assembly:string, names:map[string]string) string
+{
+	aliases = new(map[string]string)
+	for original, anonymous = names
+	{
+		if len(original) < 2 or len(anonymous) < 2 { continue }
+		old = Substring(original, 1, len(original) - 1)
+		if !StrHasPrefix(old, "meh") and !StrHasPrefix(old, "var.") { continue }
+		short = Substring(anonymous, 1, len(anonymous) - 1)
+		aliases[old] = short
+		aliases["_" + old] = "_" + short
+	}
+	bs = strbytes(assembly)
+	out = new([]string)
+	i = 0
+	plain = 0
+	for i < len(bs)
+	{
+		c = bs[i]
+		start = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 46 or c == 36
+		if !start { i += 1; continue }
+		j = i + 1
+		for j < len(bs)
+		{
+			c = bs[j]
+			part = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+				(c >= 48 and c <= 57) or c == 95 or c == 46 or c == 36
+			if !part { break }
+			j += 1
+		}
+		token = str(bs, i, j - i)
+		replacement, present = aliases[token]
+		if present
+		{
+			if i > plain { append(out, str(bs, plain, i - plain)) }
+			append(out, replacement)
+			plain = j
+		}
+		i = j
+	}
+	if plain < len(bs) { append(out, str(bs, plain, len(bs) - plain)) }
+	ret Join(out, "")
+}
+
+fn internaliseLlvmDefinitions(ir:string, renamedFunctions:map[string]bool, renamedGlobals:map[string]bool, progress:fn () bool) string
+{
+	out = new([]string)
+	lineCount:int64 = 0
+	for line = Split(ir, "\n")
+	{
+		lineCount += 1
+		if progress != nil and lineCount % 4096 == 0 { progress() }
+		fnName = llvmFunctionDefinitionName(line)
+		if len(fnName) > 0 and renamedFunctions[fnName] and
+			!StrHasPrefix(line, "define internal ") and !StrHasPrefix(line, "define private ")
+		{
+			line = "define internal " + Substring(line, 7, len(line) - 7)
+		}
+		globalName = llvmGlobalDefinitionName(line)
+		if len(globalName) > 0 and renamedGlobals[globalName]
+		{
+			eq = IndexOf(line, " = ")
+			rhs = Substring(line, eq + 3, len(line) - eq - 3)
+			if !StrHasPrefix(rhs, "internal ") and !StrHasPrefix(rhs, "private ")
+			{
+				line = Substring(line, 0, eq + 3) + "internal " + rhs
+			}
+		}
+		append(out, line)
+	}
+	ret Join(out, "\n")
+}
+
+// anonymiseLlvmIr gives non-debug module-private identifiers deterministic,
+// path-independent names. Public library and C bridge ABIs remain readable.
+fn anonymiseLlvmIr(ir:string, libraryMode:bool, bridge:bool, nativeRoots:map[string]bool, progress:fn () bool) string, map[string]string
+{
+	scanStart = TracePhaseBegin("ir", "anonymise-scan")
+	functions = new([]string)
+	globals = new([]string)
+	types = new([]string)
+	occupiedGlobals = new(map[string]bool)
+	occupiedTypes = new(map[string]bool)
+	internalFunctions = new(map[string]bool)
+	internalGlobals = new(map[string]bool)
+	lineCount:int64 = 0
+	for line = Split(ir, "\n")
+	{
+		lineCount += 1
+		if progress != nil and lineCount % 4096 == 0 { progress() }
+		if StrHasPrefix(line, "declare ")
+		{
+			declared = llvmDefinitionName(line, "@")
+			if len(declared) > 0
+			{
+				occupiedGlobals[declared] = true
+				plain = Substring(declared, 1, len(declared) - 1)
+				// Referenced system imports and incidental assembly tokens keep
+				// their ABI names. Only runtime definitions are renamed in assembly.
+				if !libraryMode and nativeRoots["defined:" + plain] and !StrHasPrefix(declared, "@mehfn.")
+				{
+					append(functions, declared)
+				}
+			}
+			continue
+		}
+		else if StrHasPrefix(line, "@")
+		{
+			declared, _ = llvmIdentifierAt(strbytes(line), 0)
+			if len(declared) > 0 { occupiedGlobals[declared] = true }
+		}
+		fnName = llvmFunctionDefinitionName(line)
+		if len(fnName) > 0
+		{
+			occupiedGlobals[fnName] = true
+			if !libraryMode and !llvmNativeFunction(fnName, bridge) and !StrHasPrefix(fnName, "@mehfn.")
+			{
+				append(functions, fnName)
+				plain = Substring(fnName, 1, len(fnName) - 1)
+				if !nativeRoots[plain] { internalFunctions[fnName] = true }
+			}
+			continue
+		}
+		globalName = llvmGlobalDefinitionName(line)
+		if len(globalName) > 0
+		{
+			occupiedGlobals[globalName] = true
+			if !StrHasPrefix(globalName, "@llvm.")
+			{
+				plain = Substring(globalName, 1, len(globalName) - 1)
+				if !libraryMode or !nativeRoots[plain]
+				{
+					append(globals, globalName)
+					if !nativeRoots[plain] { internalGlobals[globalName] = true }
+				}
+			}
+			continue
+		}
+		typeName = llvmTypeDefinitionName(line)
+		if len(typeName) > 0
+		{
+			occupiedTypes[typeName] = true
+			append(types, typeName)
+		}
+	}
+	for root, _ = nativeRoots
+	{
+		if !StrHasPrefix(root, "defined:") { continue }
+		original = "@" + Substring(root, 8, len(root) - 8)
+		if !occupiedGlobals[original]
+		{
+			occupiedGlobals[original] = true
+			append(functions, original)
+		}
+	}
+	functions = SortStrings(functions)
+	globals = SortStrings(globals)
+	types = SortStrings(types)
+	names = new(map[string]string)
+	renamedFunctions = new(map[string]bool)
+	renamedGlobals = new(map[string]bool)
+	next = 0
+	for name = functions
+	{
+		anonymous, value = nextAnonymousName("@f", next, occupiedGlobals)
+		next = value
+		names[name] = anonymous
+		if internalFunctions[name] { renamedFunctions[name] = true }
+	}
+	next = 0
+	for name = globals
+	{
+		anonymous, value = nextAnonymousName("@g", next, occupiedGlobals)
+		next = value
+		names[name] = anonymous
+		if internalGlobals[name] { renamedGlobals[name] = true }
+	}
+	next = 0
+	for name = types
+	{
+		anonymous, value = nextAnonymousName("%t", next, occupiedTypes)
+		next = value
+		names[name] = anonymous
+	}
+	TracePhaseEnd("ir", "anonymise-scan", scanStart, true)
+	internaliseStart = TracePhaseBegin("ir", "anonymise-internalise")
+	ir = internaliseLlvmDefinitions(ir, renamedFunctions, renamedGlobals, progress)
+	TracePhaseEnd("ir", "anonymise-internalise", internaliseStart, true)
+	rewriteStart = TracePhaseBegin("ir", "anonymise-rewrite")
+	ir = rewriteLlvmIdentifiers(ir, names, progress)
+	TracePhaseEnd("ir", "anonymise-rewrite", rewriteStart, true)
+	if StrHasPrefix(ir, "; ModuleID = 'meh'\nsource_filename = \"meh\"\n") { ret ir, names }
+	joinStart = TracePhaseBegin("ir", "anonymise-join")
+	lines = Split(ir, "\n")
+	if len(lines) > 0 and StrHasPrefix(lines[0], "; ModuleID = ") { lines[0] = "; ModuleID = 'meh'" }
+	if len(lines) > 1 and StrHasPrefix(lines[1], "source_filename = ") { lines[1] = "source_filename = \"meh\"" }
+	result = Join(lines, "\n")
+	TracePhaseEnd("ir", "anonymise-join", joinStart, true)
+	ret result, names
+}

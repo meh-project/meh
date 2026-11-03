@@ -1,0 +1,150 @@
+@inc macho
+@inc macholink
+@inc object
+@inc os
+@inc test
+
+fn boundaryExport(name:string, flags:int64, value:uint64) object.MachOExport
+{
+	export = new object.MachOExport; export.name = name; export.flags = flags; export.value = value; ret export
+}
+
+fn boundaryEqual(a:[]byte, b:[]byte) bool
+{
+	if len(a) != len(b) { ret false }
+	for i = 0; i < len(a); i += 1 { if a[i] != b[i] { ret false } }
+	ret true
+}
+
+fn testExportValueBoundaries(t:test.Tester)
+{
+	values = [uint64(0), 127, 128, 16383, 16384, 9223372036854775808, 18446744073709551615]
+	exports = new([]object.MachOExport)
+	for i, value = values { append(exports, boundaryExport("_prefix_" + i.str(), 2, value)) }
+	append(exports, boundaryExport("_prefix", 4, uint64(128)))
+	alias = boundaryExport("_alias", 8, uint64(0)); alias.reexportOrdinal = 128; alias.reexportName = "_renamed"
+	append(exports, alias)
+	resolver = boundaryExport("_resolver", 16, uint64(18446744073709551615)); resolver.resolver = uint64(9223372036854775808)
+	append(exports, resolver)
+	data, e = macholink.EncodeExportTrie(exports, 128)
+	if e != nil { t.fail(e.str()); ret }
+	decoded, e = object.DecodeMachOExports(data, 0, len(data), 128)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(len(decoded) == len(exports), "all terminal kinds decoded")
+	for expected = exports
+	{
+		found = false
+		for actual = decoded
+		{
+			if actual.name != expected.name { continue }
+			found = actual.flags == expected.flags and actual.value == expected.value and actual.resolver == expected.resolver and actual.reexportOrdinal == expected.reexportOrdinal and actual.reexportName == expected.reexportName
+		}
+		t.expect(found, "full-width export metadata retained: " + expected.name)
+	}
+	reversed = new([]object.MachOExport)
+	for i = len(exports) - 1; i >= 0; i -= 1 { append(reversed, exports[i]) }
+	other, e = macholink.EncodeExportTrie(reversed, 128)
+	t.expect(e == nil and boundaryEqual(data, other), "boundary metadata encoding is independent of input order")
+	for bad = ["", "name" + str(bytes(1), 0, 1) + "suffix"]
+	{
+		_, e = macholink.EncodeExportTrie([boundaryExport(bad, 0, uint64(0))], 0)
+		t.expect(e != nil, "empty or NUL export names rejected")
+	}
+	alias.reexportName = "target" + str(bytes(1), 0, 1) + "suffix"
+	_, e = macholink.EncodeExportTrie([alias], 128)
+	t.expect(e != nil, "NUL reexport target rejected")
+}
+
+fn referenceUnit(flags:int64) macholink.Unit
+{
+	input = new macho.Object
+	text = new macho.Section("__TEXT", "__text"); text.flags = 0x80000400; text.alignment = 2; text.data = [byte(192), 3, 95, 214]
+	append(input.sections, text)
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(8); section.alignment = 3; append(input.sections, section)
+	anchor = new macho.Symbol; anchor.name = "_anchor"; anchor.kind = macho.SymbolSection; anchor.section = 2; anchor.external = true
+	imported = new macho.Symbol; imported.name = "_weak"; imported.external = true; imported.descriptor = flags
+	append(input.symbols, anchor); append(input.symbols, imported)
+	relocation = new macho.Relocation; relocation.kind = macho.RelocUnsigned; relocation.length = 3; relocation.external = true; relocation.target = 1
+	append(section.relocations, relocation)
+	unit = new macholink.Unit("reference.o", input); unit.inputAddresses = [uint64(0), uint64(8)]; ret unit
+}
+
+fn boundaryImageOptions() macholink.LinkImageOptions
+{
+	options = new macholink.LinkImageOptions; options.image.kind = macholink.ImageDylib; options.imageBase = 0
+	options.image.minOS = 15 << 16; options.image.sdk = 15 << 16; options.image.installName = "@rpath/boundary.dylib"
+	for i = 1; i <= 16; i += 1 { append(options.image.uuid, byte(i)) }
+	ret options
+}
+
+fn testUndefinedWeakDescriptors(t:test.Tester)
+{
+	provider = new macholink.DynamicLibrary; provider.installName = "@rpath/provider.dylib"
+	symbol = new macholink.DynamicSymbol; symbol.name = "_weak"; symbol.weak = true; provider.symbols[symbol.name] = symbol
+	for flags = [int64(0), 0x40, 0x80, 0xc0]
+	{
+		for mode = 0; mode < 3; mode += 1
+		{
+			unit = referenceUnit(flags)
+			dir = os.Envstr("MEH_EXPORT_BOUNDARY_DIR", "")
+			if len(dir) > 0 and mode == 1
+			{
+				encoded, e = macho.EncodeARM64(unit.object); if e != nil { t.fail(e.str()); continue }
+				e = os.Writefile(dir + "/reference-" + flags.str() + ".o", str(encoded, 0, len(encoded))); if e != nil { t.fail(e.str()) }
+			}
+			options = boundaryImageOptions(); options.libraries = [provider]; options.roots = [provider.installName]
+			dependency = new macholink.ImageDependency; dependency.name = provider.installName; append(options.image.dependencies, dependency)
+			if mode == 1 { options.symbolPolicy = macholink.SymbolsAll }
+			options.deadStrip = mode == 2
+			image, e = macholink.LinkImage([macholink.ObjectInput(unit)], options)
+			label = "descriptor " + flags.str() + ", mode " + mode.str()
+			if e != nil { t.fail(label + ": " + e.str()); continue }
+			parsed, e = object.ParseMachOImage(image)
+			if e != nil { t.fail(label + ": " + e.str()); continue }
+			binds:int64 = 0; weakBinds:int64 = 0
+			for binding = parsed.bindings
+			{
+				if binding.symbol != "_weak" { continue }
+				if binding.stream == "bind"
+				{
+					binds += 1
+					expected:int64 = 0; if (flags & 0x40) != 0 { expected = 1 }
+					t.expect(binding.flags == expected, label + " retains weak-import bit independently")
+				}
+				if binding.stream == "weak-bind" { weakBinds += 1 }
+			}
+			t.expect(binds == 1 and weakBinds == 1 and (parsed.flags & 0x8000) == 0, label + " imports coalesce without declaring a weak definition")
+			if len(dir) > 0 and mode == 1
+			{
+				e = os.Writefile(dir + "/reference-" + flags.str() + ".dylib", str(image, 0, len(image))); if e != nil { t.fail(e.str()) }
+			}
+		}
+	}
+}
+
+fn testDefinedWeakAndAbsolute(t:test.Tester)
+{
+	for absolute = [false, true]
+	{
+		input = new macho.Object
+		text = new macho.Section("__TEXT", "__text"); text.flags = 0x80000400; text.alignment = 2; text.data = [byte(192), 3, 95, 214]; append(input.sections, text)
+		symbol = new macho.Symbol; symbol.name = "_weak"; symbol.external = true; symbol.descriptor = 0x80
+		symbol.kind = macho.SymbolSection; symbol.section = 1
+		if absolute { symbol.kind = macho.SymbolAbsolute; symbol.section = 0; symbol.value = uint64(42) }
+		append(input.symbols, symbol)
+		options = boundaryImageOptions(); options.symbolPolicy = macholink.SymbolsAll
+		if !absolute { options.image.installName = "@rpath/provider.dylib" }
+		image, e = macholink.LinkImage([macholink.ObjectInput(new macholink.Unit("definition.o", input))], options)
+		if e != nil { t.fail(e.str()); continue }
+		parsed, e = object.ParseMachOImage(image); if e != nil { t.fail(e.str()); continue }
+		expected:int64 = 4; if absolute { expected = 2 }
+		t.expect(len(parsed.exports) == 1 and parsed.exports[0].flags == expected, "defined weak and absolute flags remain distinct")
+		t.expect(((parsed.flags & 0x8000) != 0) == !absolute, "only a defined weak section sets MH_WEAK_DEFINES")
+		dir = os.Envstr("MEH_EXPORT_BOUNDARY_DIR", "")
+		if len(dir) > 0
+		{
+			name = "provider"; if absolute { name = "absolute" }
+			e = os.Writefile(dir + "/" + name + ".dylib", str(image, 0, len(image))); if e != nil { t.fail(e.str()) }
+		}
+	}
+}

@@ -1,0 +1,88 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+mut listIndexTrace:[]string
+fn listIndexMockOwnCode(n:Node, t:SType, s:Arm64State, depth:int64) Arm64Code
+{
+	requireCode(depth == 2 and t == n.typ, "list acquisition keeps operand depth and type")
+	append(listIndexTrace, "hold:" + s.nextLabel.str())
+	ret arm64CodeJoin([arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 176, s), arm64CallCode("_index_hold"), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 176, s)])
+}
+fn listIndexMockCancellationType(n:Node, s:Arm64State) SType
+{
+	if s.fieldCancellationSlot >= 0 and arm64OwnedListRead(n, s) { ret n.parts[0].typ }; ret nil
+}
+fn listIndexMockRegisterCode(n:Node, s:Arm64State) Arm64Code
+{
+	append(listIndexTrace, "register:" + s.nextLabel.str()); s.nextLabel += 1
+	ret arm64CallCode("_index_register")
+}
+fn listIndexState(policy:int64) Arm64State
+{
+	s = fieldState(); s.tsanValueSlot = 24
+	if policy == 3 { s.fieldCancellationSlot = 0 }
+	listIndexTrace = new([]string); ret s
+}
+fn listIndexNode(policy:int64) Node
+{
+	left = interfaceNode(N.Name, lifetimeType(TK.List, "Rows")); left.tag = "Rows"; left.expectedDepth = 2; left.code = arm64CallCode("_index_receiver")
+	right = interfaceNode(N.Call, argumentType(0)); right.tag = "Offset"; right.expectedDepth = 2; right.code = arm64CallCode("_index_value")
+	n = interfaceNode(N.Index, lifetimeType(TK.Struct, "Row")); n.parts = [left, right]
+	if policy > 0 { n.value = 16 }; ret n
+}
+fn listIndexSelectors()
+{
+	s = listIndexState(3); s.nextLabel = 800; n = listIndexNode(3); n.parts[0].mutate = true; n.parts[1].mutate = true
+	code = arm64ListIndexAddressCode(n, s, 1, false, true); text = arm64CodeText(code)
+	requireCode(code.complete and s.error == "" and Join(listIndexTrace, ",") == "hold:803,register:803" and s.nextLabel == 805, "receiver, acquisition, cancellation and index preserve their effects and order")
+	requireCode(Count(text, "bl _index_receiver") == 1 and Count(text, "bl _index_value") == 1 and IndexOf(text, "str x0, [sp, #128]") < IndexOf(text, "bl _index_hold") and IndexOf(text, "str x0, [sp, #72]") < IndexOf(text, "bl _index_register") and IndexOf(text, "bl _index_register") < IndexOf(text, "bl _index_value"), "each operand is evaluated once and registration precedes index suspension")
+	requireCode(Contains(text, "cbz x0, Lmeh800") and Contains(text, "b.lt Lmeh801"), "bounds targets precede operand and callback label effects")
+	for bad = 0; bad < 3; bad += 1
+	{
+		s = listIndexState(0); n = listIndexNode(0)
+		if bad == 0 { n.parts = [n.parts[0]] }; if bad == 1 { n.parts[0].typ = argumentType(0) }; if bad == 2 { n.parts[1].typ = lifetimeType(TK.Str, "") }
+		code = arm64ListIndexAddressCode(n, s, 1, false, false)
+		requireCode(s.error != "" and len(code.parts) == 0 and !Contains(Join(expressionTrace, ","), "value"), "invalid indexing is rejected before operand emission")
+	}
+	s = listIndexState(0); s.scratchBase = 4095; code = arm64ListIndexAddressCode(listIndexNode(0), s, 1, false, false)
+	requireCode(s.error != "", "descriptor and index homes reject displacement overflow")
+	s = listIndexState(0); rawExpression = true; code = arm64ListIndexAddressCode(listIndexNode(0), s, 1, false, false)
+	requireCode(!code.complete, "raw operands remain explicit boundaries")
+}
+fn listIndexHeaderReference(address:string, offset:int64, enabled:bool) string
+{
+	if !enabled { ret "  ldr x9, [" + address + ", #" + offset.str() + "]\n" }
+	ret "  add x13, " + address + ", #" + offset.str() + "\n" + fieldRootHookReference("x13") + "  ldr x9, [x13]\n"
+}
+fn listIndexFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	listIndexSelectors(); reference = ""
+	for policy = 0; policy < 5; policy += 1
+	{
+		for enabled = [false, true]
+		{
+			s = listIndexState(policy); s.tsanUserFunction = enabled; s.nextLabel = 200000 + policy * 100
+			if enabled { s.nextLabel += 10 }
+			trap = "Lmeh" + s.nextLabel.str(); ok = "Lmeh" + (s.nextLabel + 1).str()
+			body = arm64ListIndexAddressCode(listIndexNode(policy), s, 1, policy == 2, policy >= 3)
+			requireCode(body.complete and s.error == "", "list address remains structured across ownership and sanitizer policies")
+			text = "  bl _index_receiver\n  str x0, [sp, #128]\n"
+			if policy > 0 and policy != 2 { text += "  str x0, [sp, #176]\n  bl _index_hold\n  ldr x0, [sp, #176]\n" }
+			if policy == 3 { text += "  str x0, [sp, #72]\n  bl _index_register\n" }
+			text += "  bl _index_value\n  str x0, [sp, #136]\n  ldr x0, [sp, #128]\n  ldr x1, [sp, #136]\n  cbz x0, " + trap + "\n"
+			text += listIndexHeaderReference("x0", 8, enabled)
+			text += "  cmp x1, #0\n  b.lt " + trap + "\n  cmp x1, x9\n  b.lt " + ok + "\n" + trap + ":\n  bl _mehfn.listBounds\n" + ok + ":\n"
+			text += "  ldr x9, [sp, #128]\n  ldr x10, [sp, #136]\n" + listIndexHeaderReference("x9", 24, enabled)
+			prefix = ownerFrame(256, false)
+			for word = 0; word < 3; word += 1 { arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(word, 64), arm64.SP(64), 16 + word * 8, s)) }
+			arm64CodeAppend(prefix, arm64StackAddressCode(0, 0, s)); arm64CodeAppend(prefix, arm64CallCode("_index_home"))
+			suffix = arm64RawValueCode(8, false, arm64.GPR(11, 64), arm64.SP(64), 32, s)
+			for word, register = [int64(9), 10, 0] { arm64CodeAppend(suffix, arm64RawValueCode(8, true, arm64.GPR(register, 64), arm64.GPR(11, 64), word * 8, s)) }
+			arm64CodeAppend(suffix, ownerFrame(256, true))
+			reference += normaliseFunction(program, items, "_index_" + policy.str() + "_" + enabled.str(), arm64CodeJoin([prefix, body, suffix]), arm64CodeText(prefix) + text + arm64CodeText(suffix))
+		}
+	}
+	ret reference
+}

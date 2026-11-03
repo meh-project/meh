@@ -1,0 +1,393 @@
+// HttpReader buffers a Connection so response data can be consumed line by
+// line and in exact byte counts without losing bytes already buffered.
+@mod http
+
+// HttpReader describes a standard-library data type.
+class HttpReader
+{
+	conn:Connection
+	buf:[]byte
+	pos:int64
+	length:int64
+	eof:bool
+	fn init(conn:Connection)
+	{
+		self.conn = conn
+		self.buf = bytes(8192)
+		self.pos = 0
+		self.length = 0
+		self.eof = false
+	}
+	fn refill() error
+	{
+		match self.conn.read(self.buf)
+		{
+			OK(n):
+			{
+				self.pos = 0
+				self.length = n
+				self.eof = n == 0
+				ret nil
+			}
+			Err(e): ret e
+		}
+	}
+	fn readLine() string, error
+	{
+		out = ""
+		for
+		{
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil
+				{
+					ret out, e
+				}
+				if self.length == 0
+				{
+					ret out, nil
+				}
+			}
+			i = self.pos
+			nl = -1
+			for i < self.length
+			{
+				if self.buf[i] == 10
+				{
+					nl = i
+					break
+				}
+				i = i + 1
+			}
+			if nl < 0
+			{
+				out = out + str(self.buf, self.pos, self.length - self.pos)
+				if len(out) > 8192
+				{
+					ret out, error("http: line too long")
+				}
+				self.pos = self.length
+				continue
+			}
+			out = out + str(self.buf, self.pos, nl - self.pos)
+			if len(out) > 8192
+			{
+				ret out, error("http: line too long")
+			}
+			self.pos = nl + 1
+			ret out, nil
+		}
+	}
+	fn read(dst:[]byte) int64, error
+	{
+		if len(dst) == 0
+		{
+			ret 0, nil
+		}
+		if self.pos >= self.length
+		{
+			e = self.refill()
+			if e != nil
+			{
+				ret 0, e
+			}
+			if self.length == 0
+			{
+				ret 0, nil
+			}
+		}
+		take = len(dst)
+		if self.length - self.pos < take
+		{
+			take = self.length - self.pos
+		}
+		for i = 0; i < take; i += 1
+		{
+			dst[i] = self.buf[self.pos + i]
+		}
+		self.pos = self.pos + take
+		ret take, nil
+	}
+	fn readN(n:int64) string, error
+	{
+		rem = n
+		out = ""
+		for
+		{
+			if rem <= 0
+			{
+				break
+			}
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil
+				{
+					ret out, e
+				}
+				if self.length == 0
+				{
+					ret out, error("http: unexpected end of body")
+				}
+			}
+			avail = self.length - self.pos
+			take = rem
+			if avail < take
+			{
+				take = avail
+			}
+			out = out + str(self.buf, self.pos, take)
+			self.pos = self.pos + take
+			rem = rem - take
+		}
+		ret out, nil
+	}
+	fn readAll() string, error
+	{
+		out = ""
+		for
+		{
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil
+				{
+					ret out, e
+				}
+				if self.length == 0
+				{
+					ret out, nil
+				}
+			}
+			out = out + str(self.buf, self.pos, self.length - self.pos)
+			self.pos = self.length
+		}
+		ret out, nil
+	}
+	fn readAllLimit(limit:int64) string, error
+	{
+		out = ""
+		for
+		{
+			if self.pos >= self.length
+			{
+				e = self.refill()
+				if e != nil { ret out, e }
+				if self.length == 0 { ret out, nil }
+			}
+			take = self.length - self.pos
+			if limit >= 0 and (take > limit or len(out) > limit - take)
+			{
+				ret out, error("http: response body too large")
+			}
+			out = out + str(self.buf, self.pos, take)
+			self.pos = self.length
+		}
+	}
+}
+
+// HttpBody turns the response framing into a file-like reader. It owns the
+// connection and closes it on close or deinitialization.
+class HttpBody
+{
+	conn:Connection
+	reader:HttpReader
+	remaining:int64
+	chunked:bool
+	chunkRemaining:int64
+	chunkDone:bool
+	open:bool
+	fn init(conn:Connection, reader:HttpReader, remaining:int64, chunked:bool)
+	{
+		self.conn = conn
+		self.reader = reader
+		self.remaining = remaining
+		self.chunked = chunked
+		self.chunkRemaining = 0
+		self.chunkDone = false
+		self.open = true
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("http: body is closed")
+		}
+		if len(buf) == 0
+		{
+			ret 0, nil
+		}
+		if self.chunked
+		{
+			if self.chunkDone
+			{
+				ret 0, nil
+			}
+			if self.chunkRemaining == 0
+			{
+				line = ""
+				match self.reader.readLine()
+				{
+					Err(e): ret 0, e
+					OK(l): line = l
+				}
+				sizeText = strings.Trim(line)
+				semi = strings.IndexOf(sizeText, ";")
+				if semi >= 0 { sizeText = str(strbytes(sizeText), 0, semi) }
+				chunkSize, ok = strings.ParseHex(strings.Trim(sizeText))
+				if !ok
+				{
+					ret 0, error("http: invalid chunk size")
+				}
+				self.chunkRemaining = chunkSize
+				if self.chunkRemaining == 0
+				{
+					for
+					{
+						trailer = ""
+						match self.reader.readLine()
+						{
+							Err(te): ret 0, te
+							OK(l): trailer = l
+						}
+						if trailer == "" and self.reader.eof
+						{
+							ret 0, error("http: unexpected end of trailers")
+						}
+						if strings.Trim(trailer) == ""
+						{
+							break
+						}
+					}
+					self.chunkDone = true
+					ret 0, nil
+				}
+			}
+			take = len(buf)
+			if self.chunkRemaining < take
+			{
+				take = self.chunkRemaining
+			}
+			tmp = bytes(take)
+			n = 0
+			match self.reader.read(tmp)
+			{
+				Err(e): ret 0, e
+				OK(count): n = count
+			}
+			if n == 0
+			{
+				ret 0, error("http: unexpected end of body")
+			}
+			for i = 0; i < n; i += 1
+			{
+				buf[i] = tmp[i]
+			}
+			self.chunkRemaining = self.chunkRemaining - n
+			if self.chunkRemaining == 0
+			{
+				crlf = ""
+				match self.reader.readN(2)
+				{
+					Err(ce): ret n, ce
+					OK(line2): crlf = line2
+				}
+				if crlf != "\r\n"
+				{
+					ret n, error("http: invalid chunk terminator")
+				}
+			}
+			ret n, nil
+		}
+		if self.remaining == 0
+		{
+			ret 0, nil
+		}
+		take = len(buf)
+		if self.remaining >= 0 and self.remaining < take
+		{
+			take = self.remaining
+		}
+		tmp = bytes(take)
+		n = 0
+		match self.reader.read(tmp)
+		{
+			Err(e): ret 0, e
+			OK(count): n = count
+		}
+		if n == 0 and self.remaining > 0
+		{
+			ret 0, error("http: unexpected end of body")
+		}
+		for i = 0; i < n; i += 1
+		{
+			buf[i] = tmp[i]
+		}
+		if self.remaining >= 0
+		{
+			self.remaining = self.remaining - n
+		}
+		ret n, nil
+	}
+	fn close() error
+	{
+		if !self.open
+		{
+			ret nil
+		}
+		self.open = false
+		ret self.conn.close()
+	}
+	fn deinit()
+	{
+		if self.open
+		{
+			self.open = false
+			self.conn.close()
+		}
+	}
+}
+
+// HttpMemoryBody exposes an already-framed request body through the same
+// os.ReadCloser interface as a streaming response body.
+class HttpMemoryBody
+{
+	data:string
+	pos:int64
+	open:bool
+	fn init(data:string)
+	{
+		self.data = data
+		self.pos = 0
+		self.open = true
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("http: body is closed")
+		}
+		if self.pos >= len(self.data)
+		{
+			ret 0, nil
+		}
+		take = len(buf)
+		if len(self.data) - self.pos < take
+		{
+			take = len(self.data) - self.pos
+		}
+		data = strbytes(self.data)
+		for i = 0; i < take; i += 1
+		{
+			buf[i] = data[self.pos + i]
+		}
+		self.pos = self.pos + take
+		ret take, nil
+	}
+	fn close() error
+	{
+		self.open = false
+		ret nil
+	}
+}

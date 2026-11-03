@@ -1,0 +1,3008 @@
+@mod runtime
+
+// Coroutine lifecycle policy. The registry and runnable-queue policy are
+// Meh-owned; the native side retains raw storage, worker TLS and atomic
+// context operations whose layout depends on the scheduler. Registry, join
+// state and wait metadata use the lifecycle lock for registered tasks and
+// per-scope or per-wait-object locks for ID-less structured tasks; the worker
+// condition mutex is not data state.
+extern fn meh_tls_worker_get() uint64
+extern fn meh_tls_worker_set(value:uint64)
+extern fn meh_tls_multiworker_transition()
+extern fn meh_native_page_size() int64
+extern fn meh_native_processor_count() int64
+extern fn meh_stack_prepare()
+extern fn meh_native_thread_create(thread:uint64, attributes:uint64, entry:uint64, argument:uint64) int64
+extern fn meh_native_thread_join(thread:uint64, result:uint64) int64
+extern fn meh_coro_worker_thread_address() uint64
+
+mut regSlots:uint64 = 0
+mut regCap:int64 = 0
+mut joinHeads:uint64 = 0
+mut joinTargets:uint64 = 0
+mut joinCompleted:uint64 = 0
+mut cancelRequested:uint64 = 0
+mut regActivePrev:uint64 = 0
+mut regActiveNext:uint64 = 0
+mut regActiveHead:int64 = -1
+mut blockedCount:int64 = 0
+mut blockedCountWord:uint64 = 0
+mut coroDeadlockScopedParked:bool = false
+mut idleWorkers:uint64 = 0
+mut programDone:uint64 = 0
+mut detachedCount:int64 = 0
+mut liveCount:int64 = 0
+mut detachedCountWord:uint64 = 0
+mut liveCountWord:uint64 = 0
+mut coroCountsAtomic:bool = false
+const coroJoinCycleMessage:string = "runtime: cyclic coroutine join rejected"
+const coroScopeBlockCapacity:int64 = 64
+const CoroWorkerDiscoveryGroupOffset:int64 = 56
+const CoroWorkerDiscoveryCreditOffset:int64 = 64
+mut pendingWakeHead:uint64 = 0
+mut pendingWakeHint:uint64 = 0
+mut pendingWakeLock:uint64 = 0
+mut coroStateLockWord:uint64 = 0
+mut coroBurstDepth:int64 = 0
+mut coroBurstSavedThreshold:int64 = 1024
+mut coroUseArena:bool = true
+mut coroShareThreshold:int64 = 1024
+// Keep the scheduler's main/compiler stack comfortably above the normal
+// source-processing depth. Spawned coroutines still use arena slots when
+// enabled; this default avoids forcing long-lived entry points through the
+// platform-specific stack-growth path during large compiler builds.
+mut coroInitialStack:int64 = 1024 * 1024
+mut coroStackReservation:int64 = 64 * 1024 * 1024
+mut coroArenaSize:int64 = 0
+mut coroSpawnStatsDirect:uint64 = 0
+mut coroSpawnStatsPacked:uint64 = 0
+mut coroWorkerTotal:int64 = 1
+// Pre-startup queries resolve policy without publishing scheduler state.
+mut coroWorkerTotalConfigured:bool = false
+mut coroWorkerThreads:uint64 = 0
+mut coroWorkerThreadCount:int64 = 0
+// Discovery publications have a private handoff queue.  It is protected by
+// the scheduler condition mutex and is consumed only by a worker returning
+// from cond_wait; active workers therefore cannot steal a reserved item from
+// an ordinary global queue.
+mut coroDiscoveryHandoffHead:uint64 = 0
+mut coroDiscoveryHandoffTail:uint64 = 0
+// This private runtime constant is overridden by the compiler for fixed
+// worker builds. It is intentionally not a build.* value or public intrinsic.
+const coroFixedWorkerTotal:int64 = 0
+// The compiler enables diagnostic environment controls only for --runtime
+// full. Keeping this constant private lets LLVM erase their call graphs from
+// automatic-runtime executables.
+const runtimeDiagnosticsEnabled:bool = false
+const runtimeLeakTrackingEnabled:bool = false
+
+// Keep the fixed-worker choice visible to the optimiser while preserving the
+// dynamic scheduler's runtime policy.  Fixed-one builds use these helpers to
+// remove worker-pool, lock and atomic lifecycle branches without allocating a
+// worker eagerly.
+fn coroConfiguredWorkerTotal() int64
+{
+	if coroFixedWorkerTotal > 0 { ret coroFixedWorkerTotal }
+	ret coroWorkerTotal
+}
+
+// Publish this mode before pthread_create: a newborn worker can run before
+// its creator increments coroWorkerThreadCount. Locks and state transitions
+// must use the same stable mode as lifecycle counters.
+fn coroCountsUseAtomic() bool
+{
+	if coroFixedWorkerTotal == 1 { ret false }
+	ret coroCountsAtomic
+}
+// Unsupported benchmark controls. They remain inert unless called through
+// the benchmark module and do not alter coroutine descriptors or context ABI.
+mut coroBenchmarkWorkersDisabled:bool = false
+mut coroBenchmarkReady:uint64 = 0
+mut coroBenchmarkWakeGeneration:uint64 = 0
+mut coroBenchmarkWakeAcknowledged:uint64 = 0
+mut coroBenchmarkIdle:uint64 = 0
+mut coroBenchmarkPublicationForced:bool = false
+// CoroPoolGlobalMax identifies a standard-library constant.
+const CoroPoolGlobalMax:int64 = 1024
+// ID 1 belongs to the native startup coroutine.
+mut nextID:int64 = 2
+
+fn coroWakeNextGet(coro:uint64) uint64
+{
+	ret rawLoadPtr(coro, CoroDescriptorWakeNextOffset)
+}
+
+fn coroWakeNextSet(coro:uint64, next:uint64)
+{
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, next)
+}
+
+fn coroStateGet(coro:uint64) int64
+{
+	ret rawLoad32(coro, CoroDescriptorStateOffset)
+}
+
+fn coroStateSet(coro:uint64, state:int64)
+{
+	rawStore32(coro, CoroDescriptorStateOffset, state)
+}
+
+fn coroWakePendingGet(coro:uint64) int64
+{
+	ret rawLoad32(coro, CoroDescriptorWakePendingOffset)
+}
+
+fn coroWakePendingInit()
+{
+	if pendingWakeHint != uint(0)
+	{
+		ret
+	}
+	pendingWakeHint = rawAlloc(4)
+	rawStore32(pendingWakeHint, 0, 0)
+	pendingWakeLock = rawAlloc(4)
+	rawStore32(pendingWakeLock, 0, 0)
+	coroStateLockWord = rawAlloc(4)
+	rawStore32(coroStateLockWord, 0, 0)
+	blockedCountWord = rawAlloc(8)
+	rawStore64(blockedCountWord, 0, 0)
+	detachedCountWord = rawAlloc(8)
+	rawStore64(detachedCountWord, 0, 0)
+	liveCountWord = rawAlloc(8)
+	rawStore64(liveCountWord, 0, 0)
+}
+
+fn coroIsScoped(coro:uint64) bool
+{
+	if coro == uint(0) { ret false }
+	ret rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+}
+
+fn coroIsFastScoped(coro:uint64) bool
+{
+	if !coroIsScoped(coro) { ret false }
+	ret int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
+}
+
+fn coroCountsEnableAtomic()
+{
+	if coroCountsAtomic { ret }
+	if detachedCountWord != uint(0) { rawStore64(detachedCountWord, 0, detachedCount) }
+	if liveCountWord != uint(0) { rawStore64(liveCountWord, 0, liveCount) }
+	if blockedCountWord != uint(0) { rawStore64(blockedCountWord, 0, blockedCount) }
+	coroCountsAtomic = true
+}
+
+// A compiler-known spawn loop keeps its descriptors on the creating worker
+// until the loop finishes.  This prevents a multi-worker scheduler from
+// eagerly running every blocked child and allocating one stack sidecar per
+// child.  Nested loops use a depth count so an inner loop cannot restore the
+// normal publication threshold while its parent is still active.
+fn coroBurstBegin()
+{
+	if coroBenchmarkPublicationForced { ret }
+	if coroBurstDepth == 0
+	{
+		coroBurstSavedThreshold = coroShareThreshold
+		coroShareThreshold = 9223372036854775807
+	}
+	coroBurstDepth = coroBurstDepth + 1
+}
+
+fn coroBurstEnd()
+{
+	if coroBenchmarkPublicationForced { ret }
+	if coroBurstDepth <= 0
+	{
+		ret
+	}
+	coroBurstDepth = coroBurstDepth - 1
+	if coroBurstDepth == 0
+	{
+		coroShareThreshold = coroBurstSavedThreshold
+	}
+}
+
+fn coroWakePendingSet()
+{
+	if pendingWakeHint == uint(0)
+	{
+		ret
+	}
+	_ = rawAtomicCAS32(pendingWakeHint, 0, 1)
+}
+
+fn coroWakePendingTake() bool
+{
+	if pendingWakeHint == uint(0)
+	{
+		ret false
+	}
+	ret rawAtomicCAS32(pendingWakeHint, 1, 0) == 1
+}
+
+fn coroNextID() int64
+{
+	id = nextID
+	nextID = nextID + 1
+	ret id
+}
+
+fn coroAcquire(worker:uint64, fnAddr:uint64, arg:uint64, count:int64,
+	id:int64, metaID:int64, useArena:bool) uint64
+{
+	cacheHit:int64 = 0
+	coro:uint64 = 0
+	if worker != uint(0) and coroPoolWorkerCount(worker) != 0
+	{
+		coro = coroPoolWorkerPop(worker)
+		cacheHit = 1
+	}
+	if coro == uint(0)
+	{
+		if worker != uint(0) { coroPoolGlobalTake(worker, CoroPoolWorkerCacheMax) }
+		if worker != uint(0) and coroPoolWorkerCount(worker) != 0
+		{
+			coro = coroPoolWorkerPop(worker)
+			cacheHit = 1
+		}
+	}
+	if coro == uint(0)
+	{
+		if worker != uint(0)
+		{
+			coro = coroSlabWorkerPop(worker)
+			if coro == uint(0)
+			{
+				_ = coroSlabWorkerRefill(worker, coroSlabWorkerCacheMax)
+				coro = coroSlabWorkerPop(worker)
+			}
+		}
+		if coro == uint(0) { coro = coroSlabTake() }
+		if coro == uint(0) { meh_oom() }
+		rawStore32(coro, CoroDescriptorFromSlabOffset, 1)
+		rawStorePtr(coro, 0, 0)
+	}
+	if runtimeDiagnosticsEnabled and cacheHit != 0 and coroPoolStatsEnabled
+	{
+		coroPoolStatsAdjust(-1)
+	}
+	coroDescriptorPrepare(coro, fnAddr, arg, count, id, metaID, useArena)
+	ret coro
+}
+
+fn coroDiscard(coro:uint64, arenaWorker:uint64, execWorker:uint64,
+	slabWorker:uint64)
+{
+	raceFiberDestroy(coro)
+	exec = rawLoadPtr(coro, 0)
+	if exec != uint(0)
+	{
+		coroReleaseStack(exec, arenaWorker)
+		rawStorePtr(coro, 0, 0)
+		coroExecRelease(execWorker, exec)
+	}
+	coroSecrecyScrubDescriptor(coro)
+	if (rawLoad32(coro, CoroDescriptorFromSlabOffset) & 1) != 0
+	{
+		if slabWorker != uint(0) { coroSlabWorkerPush(slabWorker, coro) }
+		else { coroSlabPut(coro) }
+	}
+	else
+	{
+		rawFree(coro)
+	}
+}
+
+fn coroDeadlockReady(coro:uint64) bool
+{
+	kind = int(rawLoad64(coro, CoroDescriptorParkKindOffset))
+	channel = uint(rawLoad64(coro, CoroDescriptorParkChannelOffset))
+	cases = uint(rawLoad64(coro, CoroDescriptorParkCasesOffset))
+	count = rawLoad64(coro, CoroDescriptorParkCountOffset)
+	object = rawLoad64(coro, CoroDescriptorParkObjectOffset)
+	if kind == 1 or kind == 2 or kind == 3
+	{
+		ret chanDeadlockReady(kind, channel, cases, count)
+	}
+	if kind == 6 and object != 0
+	{
+		ret rawAtomicAdd64(object, 0) == 0
+	}
+	ret false
+}
+
+fn coroDeadlockPrint(coro:uint64, label:string)
+{
+	kind = int(rawLoad64(coro, CoroDescriptorParkKindOffset))
+	if kind == 1
+	{
+		eprintln("  coroutine " + label + " sending to a channel")
+	}
+	else if kind == 2
+	{
+		eprintln("  coroutine " + label + " receiving from a channel")
+	}
+	else if kind == 3
+	{
+		eprintln("  coroutine " + label + " waiting on a select")
+	}
+	else if kind == 4
+	{
+		eprintln("  coroutine " + label + " waiting for another coroutine")
+	}
+	else if kind == 5
+	{
+		eprintln("  coroutine " + label + " waiting to lock a mutex")
+	}
+	else if kind == 6
+	{
+		eprintln("  coroutine " + label + " waiting on a waitgroup")
+	}
+}
+
+// Scope records form a tree through descriptor roots. Walk each record while
+// holding only its group lock; this keeps diagnostics independent of the
+// number of unrelated lexical scopes in the process.
+fn coroDeadlockScope(record:uint64, report:bool) bool
+{
+	if record == uint(0) { ret false }
+	coroScopeGroupLockEnter(record)
+	child = rawLoadPtr(record, CoroScopeParkedOffset)
+	for child != uint(0)
+	{
+		if coroStateGet(child) == CoroStateParked
+		{
+			coroDeadlockScopedParked = true
+			if !report and coroDeadlockReady(child)
+			{
+				coroScopeGroupLockExit(record)
+				ret true
+			}
+			if report { coroDeadlockPrint(child, int(child).str()) }
+		}
+		nested = rawLoadPtr(child, CoroDescriptorScopeRootOffset)
+		if nested != uint(0) and nested != record and coroDeadlockScope(nested, report)
+		{
+			coroScopeGroupLockExit(record)
+			ret true
+		}
+		child = rawLoadPtr(child, CoroDescriptorScheduleNextOffset)
+	}
+	coroScopeGroupLockExit(record)
+	ret false
+}
+
+// coroDeadlockCheck scans registered descriptors and recursively follows
+// their scope roots. Readiness, diagnostics, backtrace and abort policy remain
+// in Meh with the waiter structures; native code only receives the final bool.
+fn coroDeadlockCheck() bool
+{
+	if coroDetachedCount() != 0 { ret false }
+	parked = false
+	coroDeadlockScopedParked = false
+	for id = regActiveHead; id >= 0; id = rawLoad64(regActiveNext, id * 8)
+	{
+		coro = rawLoadPtr(regSlots, id * 8)
+		if coro == uint(0) { continue }
+		if coroStateGet(coro) == CoroStateParked
+		{
+			parked = true
+			if coroDeadlockReady(coro) { ret false }
+		}
+		root = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+		if root != uint(0) and coroDeadlockScope(root, false) { ret false }
+	}
+	if !parked and !coroDeadlockScopedParked { ret false }
+	eprintln("runtime: deadlock detected, " + coroBlockedCount().str() + " coroutine(s) blocked:")
+	for id = regActiveHead; id >= 0; id = rawLoad64(regActiveNext, id * 8)
+	{
+		coro = rawLoadPtr(regSlots, id * 8)
+		if coro != uint(0) and coroStateGet(coro) == CoroStateParked
+		{
+			coroDeadlockPrint(coro, id.str())
+		}
+		if coro != uint(0)
+		{
+			root = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+			if root != uint(0) { _ = coroDeadlockScope(root, true) }
+		}
+	}
+	backtrace()
+	ret true
+}
+
+fn coroDeadlockAbort()
+{
+	if coroDeadlockCheck()
+	{
+		runtimeAbort()
+	}
+}
+fn coroWakePush(coro:uint64)
+{
+	coroWakeNextSet(coro, pendingWakeHead)
+	pendingWakeHead = coro
+}
+
+fn coroWakeLockEnter()
+{
+	if !coroCountsUseAtomic() { ret }
+	if pendingWakeLock != uint(0) { coroLockAcquire(pendingWakeLock) }
+}
+
+fn coroWakeLockExit()
+{
+	if !coroCountsUseAtomic() { ret }
+	if pendingWakeLock != uint(0) { coroLockRelease(pendingWakeLock) }
+}
+
+// Registry, join and lifecycle counters are a separate, short-lived state
+// domain. They no longer share the scheduler's worker condition mutex with
+// channel and wait-object operations.
+fn coroStateLockEnter()
+{
+	if !coroCountsUseAtomic() { ret }
+	if coroStateLockWord != uint(0) { coroLockAcquire(coroStateLockWord) }
+}
+
+fn coroStateLockExit()
+{
+	if !coroCountsUseAtomic() { ret }
+	if coroStateLockWord != uint(0) { coroLockRelease(coroStateLockWord) }
+}
+
+fn coroWakeTake() uint64
+{
+	coro = pendingWakeHead
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	pendingWakeHead = coroWakeNextGet(coro)
+	coroWakeNextSet(coro, 0)
+	ret coro
+}
+
+fn coroFlushPendingWakes()
+{
+	for
+	{
+		coro = coroWakeTake()
+		if coro == uint(0)
+		{
+			ret
+		}
+		if coroStateGet(coro) == 0
+		{
+			coroEnqueue(coro, true)
+		}
+	}
+}
+
+fn coroWorkerFlushPending()
+{
+	if !coroCountsUseAtomic()
+	{
+		if pendingWakeHint == uint(0) or rawLoad32(pendingWakeHint, 0) == 0 { ret }
+		rawStore32(pendingWakeHint, 0, 0)
+		coroFlushPendingWakes()
+		ret
+	}
+	if !coroWakePendingTake() { ret }
+	coroWakeLockEnter()
+	coroFlushPendingWakes()
+	coroWakeLockExit()
+}
+
+// The native worker holds the lifecycle lock while calling this policy. Native
+// keeps cancellation unlinking and diagnostics; Meh owns the normal park
+// transition and blocked-count update.
+fn coroWorkerPark(coro:uint64) int64
+{
+	// Before concurrent mode is published, only this coroutine can change
+	// the descriptor. Avoid the atomic transition protocol used for a racing
+	// waker on the multi-worker path below.
+	if !coroCountsUseAtomic()
+	{
+		if coroStateGet(coro) != CoroStateParking { ret 0 }
+		if coroWakePendingGet(coro) != 0
+		{
+			coroStateSet(coro, CoroStateRunnable)
+			coroEnqueue(coro, true)
+			ret 0
+		}
+		coroStateSet(coro, CoroStateParked)
+		coroScopeParkLink(coro)
+		coroBlockedDelta(1)
+		ret 1
+	}
+	if rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset), 0, 0) != CoroStateParking
+	{
+		ret 0
+	}
+	// Serialise the Parking→Parked publication with wake.  The waker uses
+	// this lock before changing the state, so it cannot observe a parked
+	// descriptor before its scoped-list links are visible.
+	coroWakeLockEnter()
+	if coroWakePendingGet(coro) != 0
+	{
+		_ = rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset),
+			CoroStateParking, CoroStateRunnable)
+		coroWakeLockExit()
+		coroEnqueue(coro, true)
+		ret 0
+	}
+	if rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset),
+		CoroStateParking, CoroStateParked) != CoroStateParking
+	{
+		coroWakeLockExit()
+		ret 0
+	}
+	coroScopeParkLink(coro)
+	coroBlockedDelta(1)
+	coroWakeLockExit()
+	ret 1
+}
+
+// Native performs only the state transition; Meh owns the wake queue and
+// blocked-count policy while the lifecycle lock is held.
+// The caller holds the wake lock.  Keeping the state transition separate from
+// its bookkeeping lets close broadcast wake every waiter under one lock and
+// apply one pending-hint publication and blocked-count delta at the end.
+fn coroTryWakeLocked(coro:uint64) int64
+{
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	// Before concurrent mode is published, transitions are cooperative on
+	// this thread. Preserve the scalar state protocol for fixed-one and the
+	// pre-pool path; the caller still supplies the deferred batch bookkeeping.
+	if !coroCountsUseAtomic()
+	{
+		if coroStateGet(coro) != CoroStateParked or coroWakePendingGet(coro) != 0
+		{
+			ret 0
+		}
+		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 1)
+		coroStateSet(coro, CoroStateRunnable)
+		if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+		{
+			coroScopeParkUnlink(coro)
+		}
+		coroWakePush(coro)
+		ret 2
+	}
+	result = coroTryWakeState(coro)
+	if result == 2
+	{
+		coroScopeParkUnlink(coro)
+		coroWakePush(coro)
+	}
+	ret result
+}
+
+fn coroTryWake(coro:uint64) int64
+{
+	coroWakeLockEnter()
+	result = coroTryWakeLocked(coro)
+	if result == 2
+	{
+		coroWakePendingSet()
+		coroBlockedDelta(-1)
+	}
+	coroWakeLockExit()
+	if runtimeDiagnosticsEnabled and result != 0 and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(3, coro, uint(result)) }
+	ret result
+}
+fn regGrow(need:int64)
+{
+	cap = regCap
+	newCap = 256
+	if cap > 0
+	{
+		newCap = cap * 2
+	}
+	for newCap < need
+	{
+		newCap = newCap * 2
+	}
+	next = rawAlloc(newCap * 8)
+	nextJoins = rawAlloc(newCap * 8)
+	nextTargets = rawAlloc(newCap * 8)
+	nextDone = rawAlloc(newCap * 8)
+	nextCancel = rawAlloc(newCap * 8)
+	nextPrev = rawAlloc(newCap * 8)
+	nextActive = rawAlloc(newCap * 8)
+	for i = 0; i < newCap; i += 1
+	{
+		rawStorePtr(next, i * 8, uint(0))
+		rawStorePtr(nextJoins, i * 8, uint(0))
+		rawStore64(nextTargets, i * 8, -1)
+		rawStore64(nextDone, i * 8, 0)
+		rawStore64(nextCancel, i * 8, 0)
+		rawStore64(nextPrev, i * 8, -1)
+		rawStore64(nextActive, i * 8, -1)
+	}
+	for i = 0; i < cap; i += 1
+	{
+		v = rawLoadPtr(regSlots, i * 8)
+		rawStorePtr(next, i * 8, v)
+		rawStorePtr(nextJoins, i * 8, rawLoadPtr(joinHeads, i * 8))
+		rawStore64(nextTargets, i * 8, rawLoad64(joinTargets, i * 8))
+		rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8))
+		rawStore64(nextCancel, i * 8, rawLoad64(cancelRequested, i * 8))
+		rawStore64(nextPrev, i * 8, rawLoad64(regActivePrev, i * 8))
+		rawStore64(nextActive, i * 8, rawLoad64(regActiveNext, i * 8))
+	}
+	if regSlots != uint(0)
+	{
+		rawFree(regSlots)
+		rawFree(joinHeads)
+		rawFree(joinTargets)
+		rawFree(joinCompleted)
+		rawFree(cancelRequested)
+		rawFree(regActivePrev)
+		rawFree(regActiveNext)
+	}
+	regSlots = next
+	joinHeads = nextJoins
+	joinTargets = nextTargets
+	joinCompleted = nextDone
+	cancelRequested = nextCancel
+	regActivePrev = nextPrev
+	regActiveNext = nextActive
+	regCap = newCap
+}
+
+fn regSet(id:int64, coro:uint64)
+{
+	if id >= regCap
+	{
+		regGrow(id + 1)
+	}
+	rawStorePtr(regSlots, id * 8, coro)
+	previous = regActiveHead
+	rawStore64(regActivePrev, id * 8, -1)
+	rawStore64(regActiveNext, id * 8, previous)
+	if previous >= 0
+	{
+		rawStore64(regActivePrev, previous * 8, id)
+	}
+	regActiveHead = id
+}
+
+// Called by native startup and spawn paths while the lifecycle lock is held.
+fn coroRegister(id:int64, coro:uint64)
+{
+	if id < 0
+	{
+		ret
+	}
+	regSet(id, coro)
+	rawStorePtr(joinHeads, id * 8, uint(0))
+	rawStore64(joinTargets, id * 8, -1)
+	rawStore64(joinCompleted, id * 8, 0)
+	rawStore64(cancelRequested, id * 8, 0)
+}
+
+fn coroLookup(id:int64) uint64
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(regSlots, id * 8)
+}
+
+fn coroUnregister(id:int64)
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret
+	}
+	rawStorePtr(regSlots, id * 8, uint(0))
+	rawStore64(joinTargets, id * 8, -1)
+	previous = rawLoad64(regActivePrev, id * 8)
+	next = rawLoad64(regActiveNext, id * 8)
+	if previous < 0
+	{
+		regActiveHead = next
+	}
+	else
+	{
+		rawStore64(regActiveNext, previous * 8, next)
+	}
+	if next >= 0
+	{
+		rawStore64(regActivePrev, next * 8, previous)
+	}
+	rawStore64(regActivePrev, id * 8, -1)
+	rawStore64(regActiveNext, id * 8, -1)
+}
+
+// Scope records combine the lexical frame and its child group. The record is
+// [previous, first block, last block, tracked count, group lock, child count,
+// waiter head, parked-child head, embedded waiter node, owner/guard state,
+// discovery budget, cache link]. A block is [next, count, 64 task handles].
+const CoroScopePreviousOffset:int64 = 0
+const CoroScopeFirstBlockOffset:int64 = 8
+const CoroScopeLastBlockOffset:int64 = 16
+const CoroScopeTrackedCountOffset:int64 = 24
+const CoroScopeLockOffset:int64 = 32
+// Offset 36 is padding after the 32-bit group lock.  It records whether a
+// child has ever been attached, so an untouched scope record cannot be
+// referenced by another coroutine and can be reclaimed without its lock.
+const CoroScopeSharedOffset:int64 = 36
+const CoroScopeChildCountOffset:int64 = 40
+const CoroScopeWaiterHeadOffset:int64 = 48
+const CoroScopeParkedOffset:int64 = 56
+const CoroScopeWaiterNodeOffset:int64 = 64
+const CoroScopeOwnerOffset:int64 = 80
+const CoroScopeDiscoveryBudgetOffset:int64 = 88
+const CoroScopeRecordSize:int64 = 104
+const CoroScopeOwnerFlag:int64 = 1
+const CoroScopeGuardUnit:int64 = 2
+
+fn coroScopeGroupLockEnter(group:uint64)
+{
+	if coroCountsUseAtomic()
+	{
+		coroLockAcquire(group + uint(CoroScopeLockOffset))
+	}
+}
+
+fn coroScopeGroupLockExit(group:uint64)
+{
+	if coroCountsUseAtomic()
+	{
+		coroLockRelease(group + uint(CoroScopeLockOffset))
+	}
+}
+fn coroScopeCurrent() uint64
+{
+	ret meh_tls_coro_get()
+}
+
+fn coroScopeCurrentID() int64
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret -1 }
+	ret int(rawLoad64(coro, CoroDescriptorIDOffset))
+}
+
+fn coroScopeFrameGet(coro:uint64) uint64
+{
+	if coro == uint(0) { ret 0 }
+	ret rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+}
+
+fn coroScopeFrameSet(coro:uint64, frame:uint64)
+{
+	if coro == uint(0) { ret }
+	rawStorePtr(coro, CoroDescriptorScopeRootOffset, frame)
+}
+
+fn coroScopePush()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	previous = coroScopeFrameGet(coro)
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	frame = coroPoolScopeRecordTake(pool)
+	if frame == uint(0) { frame = rawAlloc(CoroScopeRecordSize) }
+	rawStorePtr(frame, CoroScopePreviousOffset, previous)
+	rawStorePtr(frame, CoroScopeFirstBlockOffset, 0)
+	rawStorePtr(frame, CoroScopeLastBlockOffset, 0)
+	rawStore64(frame, CoroScopeTrackedCountOffset, 0)
+	rawStore32(frame, CoroScopeLockOffset, 0)
+	rawStore32(frame, CoroScopeSharedOffset, 0)
+	rawStore64(frame, CoroScopeChildCountOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterHeadOffset, 0)
+	rawStorePtr(frame, CoroScopeParkedOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterNodeOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterNodeOffset + 8, 0)
+	rawStore64(frame, CoroScopeOwnerOffset, 1)
+	budget = coroConfiguredWorkerTotal() - 1
+	if budget < 0 { budget = 0 }
+	rawStore64(frame, CoroScopeDiscoveryBudgetOffset, budget)
+	coroScopeFrameSet(coro, frame)
+}
+
+fn coroScopeTrack(child:int64)
+{
+	if child < 0 { ret }
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	if frame == uint(0)
+	{
+		ret
+	}
+	tail = rawLoadPtr(frame, CoroScopeLastBlockOffset)
+	count = rawLoad64(frame, CoroScopeTrackedCountOffset)
+	if tail == uint(0) or count >= coroScopeBlockCapacity
+	{
+		block = rawAlloc(16 + coroScopeBlockCapacity * 8)
+		rawStorePtr(block, 0, uint(0))
+		rawStore64(block, 8, 0)
+		if tail == uint(0)
+		{
+			rawStorePtr(frame, CoroScopeFirstBlockOffset, block)
+		}
+		else
+		{
+			rawStorePtr(tail, 0, block)
+		}
+		tail = block
+		rawStorePtr(frame, CoroScopeLastBlockOffset, tail)
+		count = 0
+	}
+	rawStore64(tail, 16 + count * 8, uint(child))
+	rawStore64(tail, 8, count + 1)
+	rawStore64(frame, CoroScopeTrackedCountOffset, count + 1)
+}
+
+fn coroScopeDetach(child:int64)
+{
+	if child < 0 { ret }
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	for frame != uint(0)
+	{
+		block = rawLoadPtr(frame, CoroScopeFirstBlockOffset)
+		for block != uint(0)
+		{
+			count = rawLoad64(block, 8)
+			for i = 0; i < count; i += 1
+			{
+				if rawLoad64(block, 16 + i * 8) == child
+				{
+					last = count - 1
+					rawStore64(block, 16 + i * 8, rawLoad64(block, 16 + last * 8))
+					rawStore64(block, 8, last)
+					if block == rawLoadPtr(frame, CoroScopeLastBlockOffset)
+					{
+						rawStore64(frame, CoroScopeTrackedCountOffset, last)
+					}
+					ret
+				}
+			}
+			block = rawLoadPtr(block, 0)
+		}
+		frame = rawLoadPtr(frame, 0)
+	}
+}
+
+fn coroScopeGroupCurrent(coro:uint64) uint64
+{
+	if coro == uint(0) { ret 0 }
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group != uint(0) { ret group }
+	frame = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+	if frame == uint(0)
+	{
+		ret 0
+	}
+	ret frame
+}
+
+// Child counts stay scalar until the scheduler enters multi-worker mode.  The
+// concurrent path uses one atomic counter; atomic add returns the value after
+// the update, allowing completion to detect a zero transition without first
+// taking the group lock.
+fn coroScopeChildCountLoad(group:uint64) int64
+{
+	if group == uint(0) { ret 0 }
+	address = group + uint(CoroScopeChildCountOffset)
+	if coroCountsUseAtomic()
+	{
+		if coroRaceEnabled { ret raceAtomicLoad64(address) }
+		ret rawAtomicLoad64(address)
+	}
+	ret rawLoad64(address, 0)
+}
+
+fn coroScopeChildCountAdjust(group:uint64, delta:int64) int64
+{
+	if group == uint(0) { ret 0 }
+	address = group + uint(CoroScopeChildCountOffset)
+	if coroCountsUseAtomic() { ret raceAtomicAdd64(address, delta) }
+	count = rawLoad64(address, 0) + delta
+	if count < 0 { count = 0 }
+	rawStore64(address, 0, count)
+	ret count
+}
+
+// Reserve one bounded discovery publication for this scope and its current
+// worker.  The scheduler reservation is made while holding its condition
+// mutex, so a signal made by the matching publication cannot be consumed by a
+// second publisher.  The scope budget is protected by the group lock and is
+// never replenished; a child can therefore disseminate at most workers-1
+// times over the lifetime of its root scope.
+fn coroScopeDiscoveryReserve(coro:uint64, group:uint64) bool
+{
+	if coro == uint(0) or group == uint(0) { ret false }
+	if !coroCountsUseAtomic() { ret false }
+	if coroShareThreshold >= 9223372036854775807 { ret false }
+	worker = meh_tls_worker_get()
+	if worker == uint(0) { ret false }
+	if rawLoad64(worker, CoroWorkerDiscoveryCreditOffset) == 0 { ret false }
+	// Registered owners seed a root scope.  Once a child has been attached,
+	// only an ID-less fast-scoped worker may continue the chain.  This keeps
+	// explicit handles, named/registered tasks, detached tasks and cancellable
+	// lifecycle entries on their existing publication paths.
+	ownerID = int(rawLoad64(coro, CoroDescriptorIDOffset))
+	if ownerID < 0 and !coroIsFastScoped(coro) { ret false }
+	guardOwner = ownerID < 0
+	meh_sched_lock()
+	if coroIdleCount() <= coroIdleReservationCount()
+	{
+		meh_sched_unlock()
+		ret false
+	}
+	// Reserve the idle target before charging the scope.  If the budget was
+	// concurrently exhausted, return the reservation before falling back to
+	// owner-local enqueue.
+	coroIdleReservationAcquire()
+	coroScopeGroupLockEnter(group)
+	budget = rawLoad64(group, CoroScopeDiscoveryBudgetOffset)
+	ownerState = rawLoad64(group, CoroScopeOwnerOffset)
+	if budget <= 0 or (ownerState & CoroScopeOwnerFlag) == 0
+	{
+		coroScopeGroupLockExit(group)
+		coroIdleReservationRelease()
+		meh_sched_unlock()
+		ret false
+	}
+	rawStore64(group, CoroScopeDiscoveryBudgetOffset, budget - 1)
+	if guardOwner
+	{
+		ownerState = ownerState + CoroScopeGuardUnit
+		rawStore64(group, CoroScopeOwnerOffset, ownerState)
+	}
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsSeedArm, 1) }
+	coroScopeGroupLockExit(group)
+	// This worker is the sole writer of its credit word.
+	if guardOwner { rawStorePtr(worker, CoroWorkerDiscoveryGroupOffset, group) }
+	rawStore64(worker, CoroWorkerDiscoveryCreditOffset, 0)
+	meh_sched_unlock()
+	ret true
+}
+
+// Publish a reserved child as one global item and issue exactly one signal.
+// The reservation remains outstanding until the target worker returns from
+// cond_wait, where coroWorkerWait releases it.
+fn coroScopeDiscoveryPublish(coro:uint64) bool
+{
+	worker = meh_tls_worker_get()
+	if worker == uint(0) { ret false }
+	if runtimeDiagnosticsEnabled { coroTraceEnqueueDecision(coro) }
+	meh_sched_lock()
+	if coroDiscoveryHandoffTail == uint(0)
+	{
+		coroDiscoveryHandoffHead = coro
+	}
+	else
+	{
+		rawStorePtr(coroDiscoveryHandoffTail,
+			CoroDescriptorScheduleNextOffset, coro)
+	}
+	coroDiscoveryHandoffTail = coro
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	// Handoff work is still a global publication from the scheduler's
+	// accounting perspective, but it deliberately bypasses the ordinary
+	// sharded queue so its reserved waiter cannot be beaten by an active thief.
+	if runtimeDiagnosticsEnabled
+	{
+		schedStatsAdd(SchedStatsGlobalPublish, 1)
+		schedStatsAdd(SchedStatsGlobalPushItems, 1)
+		schedStatsAdd(SchedStatsSeedPublication, 1)
+	}
+	meh_sched_signal()
+	if runtimeDiagnosticsEnabled
+	{
+		schedStatsAdd(SchedStatsSignal, 1)
+		schedStatsAdd(SchedStatsWorkersSignalled, 1)
+	}
+	meh_sched_unlock()
+	ret true
+}
+
+fn coroDiscoveryHandoffTake(sched:uint64) uint64
+{
+	coro = coroDiscoveryHandoffHead
+	if coro == uint(0) { ret 0 }
+	next = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	coroDiscoveryHandoffHead = next
+	if next == uint(0) { coroDiscoveryHandoffTail = 0 }
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	if runtimeDiagnosticsEnabled
+	{
+		schedStatsAdd(SchedStatsGlobalTake, 1)
+		schedStatsAdd(SchedStatsGlobalPopItems, 1)
+		schedStatsEpisodeStart(sched, SchedEpisodeGlobalFlag)
+	}
+	ret coro
+}
+
+// A worker which has just disseminated a scoped child remains a guarded,
+// non-idle participant until the root budget is spent or the scope is done.
+// This prevents a short subtree from re-entering the shared idle set and
+// being selected repeatedly for the remaining handoff signals.
+//
+// The caller holds the scheduler condition mutex.  Group state is read
+// atomically before taking the group lock, preserving scheduler->group lock
+// order used by discovery reservation.
+fn coroDiscoveryGuardMaybeClearLocked(worker:uint64) bool
+{
+	group = rawLoadPtr(worker, CoroWorkerDiscoveryGroupOffset)
+	if group == uint(0) { ret true }
+	children = coroScopeChildCountLoad(group)
+	budget = rawLoad64(group, CoroScopeDiscoveryBudgetOffset)
+	if children != 0 and (budget > 0 or coroDiscoveryHandoffHead != uint(0) or
+		coroIdleReservationCount() != 0)
+	{
+		ret false
+	}
+	coroScopeGroupLockEnter(group)
+	state = rawLoad64(group, CoroScopeOwnerOffset)
+	guards = state / CoroScopeGuardUnit
+	if guards > 0 { state = state - CoroScopeGuardUnit }
+	rawStore64(group, CoroScopeOwnerOffset, state)
+	rawStorePtr(worker, CoroWorkerDiscoveryGroupOffset, 0)
+	rawStore64(worker, CoroWorkerDiscoveryCreditOffset, 0)
+	coroScopeGroupLockExit(group)
+	// The final guard may be the last reference keeping an ownerless, empty
+	// scope record alive.  Reclaim only after releasing the group lock.
+	if guards == 1 and coroScopeChildCountLoad(group) == 0 and
+		(state & CoroScopeOwnerFlag) == 0
+	{
+		coroScopeRecordReclaim(group)
+	}
+	ret true
+}
+
+fn coroScopeGroupAdd(coro:uint64, group:uint64)
+{
+	if coro == uint(0) or group == uint(0) { ret }
+	if coroCountsUseAtomic()
+	{
+		// The descriptor is not published until after this function returns, so
+		// attaching it and charging the group needs no group lock.
+		// Publish the monotonic sharing mark first: once the descriptor is
+		// visible, its group may be reclaimed by another worker.
+		rawStore32(group, CoroScopeSharedOffset, 1)
+		rawStorePtr(coro, CoroDescriptorScopeGroupOffset, group)
+		coroScopeChildCountAdjust(group, 1)
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsScopedChildren, 1) }
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	rawStore32(group, CoroScopeSharedOffset, 1)
+	rawStorePtr(coro, CoroDescriptorScopeGroupOffset, group)
+	coroScopeChildCountAdjust(group, 1)
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsScopedChildren, 1) }
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeParkLink(coro:uint64)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0)
+	{
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	previous = rawLoadPtr(group, CoroScopeParkedOffset)
+	// The new head has no predecessor; the old head points back to it.
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, 0)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, previous)
+	if previous != uint(0)
+	{
+		rawStorePtr(previous, CoroDescriptorWakeNextOffset, coro)
+	}
+	rawStorePtr(group, CoroScopeParkedOffset, coro)
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeParkUnlink(coro:uint64)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0)
+	{
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	previous = rawLoadPtr(coro, CoroDescriptorWakeNextOffset)
+	// A non-zero previous link must point back to this descriptor.  The head
+	// check covers the singleton case and makes repeated/unlinked cleanup a
+	// harmless no-op.
+	if previous == uint(0)
+	{
+		if rawLoadPtr(group, CoroScopeParkedOffset) != coro
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+	}
+	else if rawLoadPtr(previous, CoroDescriptorScheduleNextOffset) != coro
+	{
+			coroScopeGroupLockExit(group)
+			ret
+	}
+	next = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	if previous == uint(0) { rawStorePtr(group, CoroScopeParkedOffset, next) }
+	else { rawStorePtr(previous, CoroDescriptorScheduleNextOffset, next) }
+	if next != uint(0) { rawStorePtr(next, CoroDescriptorWakeNextOffset, previous) }
+	// WakeNext is also the pending-wake queue link.  Clear both links before
+	// the caller reuses this descriptor for that queue.
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, 0)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeRecordRelease(record:uint64)
+{
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	if record != uint(0) and !coroPoolScopeRecordPut(pool, record)
+	{
+		rawFree(record)
+	}
+}
+
+fn coroScopeRecordReclaim(record:uint64)
+{
+	if record == uint(0) { ret }
+	// An untouched record has never been published through a child
+	// descriptor.  No worker can retain it, so clearing the owner and putting
+	// it back in the local cache needs no group lock.
+	if rawLoad32(record, CoroScopeSharedOffset) == 0
+	{
+		rawStore64(record, CoroScopeOwnerOffset, 0)
+		coroScopeRecordRelease(record)
+		ret
+	}
+	// Scope workers may retain a guard pointer after the lexical owner has
+	// returned.  Mark the owner gone, but keep the record alive until the last
+	// guard and child have left it.
+	coroScopeGroupLockEnter(record)
+	state = rawLoad64(record, CoroScopeOwnerOffset)
+	rawStore64(record, CoroScopeOwnerOffset, state & ~CoroScopeOwnerFlag)
+	guards = state / CoroScopeGuardUnit
+	children = coroScopeChildCountLoad(record)
+	if guards != 0 or children != 0
+	{
+		coroScopeGroupLockExit(record)
+		ret
+	}
+	coroScopeGroupLockExit(record)
+	coroScopeRecordRelease(record)
+}
+
+// Called by completion and cancellation. Scoped completion uses only the
+// owning group lock; registered completion is called under the lifecycle lock.
+fn coroScopeGroupFinish(coro:uint64, unlinkParked:bool)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0) { ret }
+	// Completion stores Done before entering this helper, so the state alone
+	// cannot tell whether the descriptor was linked in the parked-child list.
+	// Normal completion is reached by a running coroutine and cannot retain a
+	// parked-list link. Cancellation may race a park transition, so it keeps
+	// the defensive unlink scan.
+	if unlinkParked { coroScopeParkUnlink(coro) }
+	rawStorePtr(coro, CoroDescriptorScopeGroupOffset, 0)
+	coroCountsDelta(-1, 0)
+	if coroCountsUseAtomic()
+	{
+		// A zero transition is only provisional: an owner or another child may
+		// add work before the group lock is acquired.  Recheck while locked
+		// before snapshotting waiters or ownerless state.
+		count = coroScopeChildCountAdjust(group, -1)
+		if count != 0 { ret }
+		coroScopeGroupLockEnter(group)
+		if coroScopeChildCountLoad(group) != 0
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+		coroScopeGroupFinishWake(group)
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	count = coroScopeChildCountAdjust(group, -1)
+	if count != 0
+	{
+		coroScopeGroupLockExit(group)
+		ret
+	}
+	coroScopeGroupFinishWake(group)
+}
+
+fn coroScopeGroupFinishWake(group:uint64)
+{
+	slot = group + uint(CoroScopeWaiterHeadOffset)
+	node = rawLoadPtr(slot, 0)
+	rawStorePtr(slot, 0, 0)
+	waiter:uint64 = 0
+	if node != uint(0)
+	{
+		// There is exactly one embedded waiter per scope. Snapshot and clear
+		// it while the record is locked; the record may be reclaimed as soon
+		// as the lock is released.
+		waiter = rawLoadPtr(node, 0)
+		rawStorePtr(node, 0, 0)
+		rawStorePtr(node, 8, 0)
+	}
+	ownerState = rawLoad64(group, CoroScopeOwnerOffset)
+	ownerless = (ownerState & CoroScopeOwnerFlag) == 0
+	coroScopeGroupLockExit(group)
+	if waiter != uint(0) { coroTryWake(waiter) }
+	if ownerless { coroScopeRecordReclaim(group) }
+}
+
+fn coroScopePark(coro:uint64, group:uint64, node:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, 4, group, 0, 0, node)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, 4) }
+	// The owner has no lifecycle lock here. Publish Parking and the embedded
+	// waiter while the record lock is held, then release only that lock before
+	// handing control to the scheduler.
+	coroScopeGroupLockExit(group)
+	meh_coro_park_context(coro)
+}
+
+fn coroScopeGroupWait(group:uint64)
+{
+	if group == uint(0) { ret }
+	current = coroScopeCurrent()
+	if current == uint(0) { ret }
+	for
+	{
+		// Avoid taking the lock for the common already-empty case.  The locked
+		// recheck below closes the race with a concurrent child completion.
+		if coroScopeChildCountLoad(group) == 0 { ret }
+		coroScopeGroupLockEnter(group)
+		count = coroScopeChildCountLoad(group)
+		if count == 0
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+		slot = group + uint(CoroScopeWaiterHeadOffset)
+		node = group + uint(CoroScopeWaiterNodeOffset)
+		rawStorePtr(node, 0, current)
+		rawStorePtr(node, 8, rawLoadPtr(slot, 0))
+		rawStorePtr(slot, 0, node)
+		// Keep the record in ScopeRoot through this boundary so cancellation can
+		// identify and detach the owner chain.
+		coroScopePark(current, group, node)
+		coroScopeGroupLockEnter(group)
+		waitNodeUnlinkSlot(slot, node)
+		rawStorePtr(node, 0, 0)
+		rawStorePtr(node, 8, 0)
+		coroScopeGroupLockExit(group)
+	}
+}
+
+fn coroScopeWaitCancel(coro:uint64, group:uint64, node:uint64)
+{
+	if group == uint(0) or node == uint(0) { ret }
+	coroScopeGroupLockEnter(group)
+	waitNodeUnlinkSlot(group + uint(CoroScopeWaiterHeadOffset), node)
+	rawStorePtr(node, 0, 0)
+	rawStorePtr(node, 8, 0)
+	coroScopeGroupLockExit(group)
+}
+
+// A cancelled owner will not return through its generated scope epilogue.
+// Detach its record chain before descriptor recycling; records with children
+// remain owned by those children and are reclaimed by their last completion.
+fn coroScopeOwnerCancel(coro:uint64)
+{
+	if coro == uint(0) { ret }
+	record = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+	if record == uint(0) { ret }
+	rawStorePtr(coro, CoroDescriptorScopeRootOffset, 0)
+	for record != uint(0)
+	{
+		previous = rawLoadPtr(record, CoroScopePreviousOffset)
+		rawStorePtr(record, CoroScopePreviousOffset, 0)
+		block = rawLoadPtr(record, CoroScopeFirstBlockOffset)
+		for block != uint(0)
+		{
+			next = rawLoadPtr(block, 0)
+			rawFree(block)
+			block = next
+		}
+		rawStorePtr(record, CoroScopeFirstBlockOffset, 0)
+		rawStorePtr(record, CoroScopeLastBlockOffset, 0)
+		rawStore64(record, CoroScopeTrackedCountOffset, 0)
+		coroScopeGroupLockEnter(record)
+		state = rawLoad64(record, CoroScopeOwnerOffset)
+		rawStore64(record, CoroScopeOwnerOffset,
+			state & ~CoroScopeOwnerFlag)
+		count = coroScopeChildCountLoad(record)
+		coroScopeGroupLockExit(record)
+		if count == 0 { coroScopeRecordReclaim(record) }
+		record = previous
+	}
+}
+
+fn coroScopePop()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	if frame == uint(0)
+	{
+		ret
+	}
+	previous = rawLoadPtr(frame, CoroScopePreviousOffset)
+	group = frame
+	block = rawLoadPtr(frame, CoroScopeFirstBlockOffset)
+	for block != uint(0)
+	{
+		count = rawLoad64(block, 8)
+		for i = 0; i < count; i += 1
+		{
+			value = rawLoad64(block, 16 + i * 8)
+			join(int(value))
+		}
+		next = rawLoadPtr(block, 0)
+		// join can suspend and owner cancellation walks this chain. Unlink the
+		// completed block before returning it to the allocator.
+		rawStorePtr(frame, CoroScopeFirstBlockOffset, next)
+		rawFree(block)
+		block = next
+	}
+	rawStorePtr(frame, CoroScopeLastBlockOffset, 0)
+	rawStore64(frame, CoroScopeTrackedCountOffset, 0)
+	coroScopeGroupWait(group)
+	coroScopeFrameSet(coro, previous)
+	coroScopeRecordReclaim(frame)
+}
+
+fn coroScopePopAll()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	for
+	{
+		hasFrame = coroScopeFrameGet(coro) != uint(0)
+		if !hasFrame { ret }
+		coroScopePop()
+	}
+}
+
+// coroScopeFrame returns the current coroutine's innermost lexical frame, so a
+// function can record the frame it was entered with.
+fn coroScopeFrame() uint64
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret 0 }
+	ret coroScopeFrameGet(coro)
+}
+
+// coroScopePopTo pops the frames a function pushed, stopping at the frame it
+// was entered with. Popping to the root instead would tear down the caller's
+// frames and join children that belong to it.
+fn coroScopePopTo(base:uint64)
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	for
+	{
+		frame = coroScopeFrameGet(coro)
+		if frame == base or frame == uint(0) { ret }
+		coroScopePop()
+	}
+}
+
+fn coroRegistryCap() int64
+{
+	ret regCap
+}
+
+fn coroRegistrySlot(id:int64) uint64
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(regSlots, id * 8)
+}
+
+fn coroCancelMark(coro:uint64)
+{
+	if coro == uint(0) { ret }
+	address = coro + uint(CoroDescriptorFromSlabOffset)
+	for
+	{
+		flags = rawAtomicLoad32(address)
+		if (flags & CoroCancelRequestedFlag) != 0 { ret }
+		if rawAtomicCAS32(address, flags, flags | CoroCancelRequestedFlag) == flags
+		{
+			ret
+		}
+	}
+}
+
+fn coroCancel(id:int64, target:uint64)
+{
+	if id >= 0 and id < regCap and cancelRequested != uint(0)
+	{
+		coroCancelMark(target)
+		rawStore64(cancelRequested, id * 8, 1)
+	}
+}
+
+fn coroCancelled(id:int64) bool
+{
+	if id >= 0 and id < regCap and cancelRequested != uint(0)
+	{
+		ret rawLoad64(cancelRequested, id * 8) != 0
+	}
+	ret false
+}
+
+// Returns 0 when the coroutine needs no worker action, 1 when it completed,
+// 2 when it became parked, 3 when cancellation completed it while it was
+// transitioning into the parked state, and 4 when its payload cleanup needs
+// a separate coroutine after the lifecycle lock has been released.
+fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
+{
+	state = knownState
+	if state == CoroStateDone
+	{
+		owned = rawLoadPtr(coro, CoroDescriptorOwnedArgumentOffset)
+		if owned != uint(0)
+		{
+			rawFree(owned)
+			rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
+		}
+		ret 1
+	}
+	if state != CoroStateParking
+	{
+		ret 0
+	}
+	if checkCancellation and coroCancelled(rawLoad64(coro, CoroDescriptorIDOffset))
+	{
+		coroCancelUnregister(coro)
+		if coroCancelPrepareComplete(coro) { ret 4 }
+		ret 3
+	}
+	// Parking still belongs to this worker. Once Parked is published, a
+	// waker may run the coroutine elsewhere and make this stack live again.
+	coroSecrecyScrubPark(coro)
+	parkResult = coroWorkerPark(coro)
+	if parkResult != 0
+	{
+		if parkResult == 1
+		{
+			if runtimeDiagnosticsEnabled { coroParkStatsRecord(rawLoadPtr(coro, 0)) }
+		}
+		ret 2
+	}
+	ret 0
+}
+
+fn coroWorkerPrepare(worker:uint64, arenaSize:int64)
+{
+	started:uint64 = 0
+	if runtimeDiagnosticsEnabled and schedStatsSampleTiming() { started = runtimeMonotonic() }
+	rawStore64(worker, 0, schedWorkerNew())
+	rawStore64(worker, 8, coroPoolWorkerNew())
+	rawStore64(worker, 16, coroArenaWorkerNew(arenaSize))
+	rawStore64(worker, 24, coroExecWorkerNew())
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsWorkerReady, 1) }
+	if runtimeDiagnosticsEnabled and started != uint(0) { schedStatsTiming(SchedStatsWorkerStartTotal, SchedStatsWorkerStartCount,
+		SchedStatsWorkerStartMax, runtimeMonotonic() - started) }
+}
+
+// Guarded discovery publishers never join the shared condition-variable wait
+// set: a signal there could wake them instead of the reserved recipient. They
+// release the scheduler mutex, poll ordinary work, and yield briefly until
+// their root budget/chain is finished.
+fn coroDiscoveryGuardPoll(worker:uint64) uint64
+{
+	sched = rawLoadPtr(worker, 0)
+	for
+	{
+		meh_sched_lock()
+		coro = schedWorkerDequeue(sched)
+		if coro != uint(0)
+		{
+			if runtimeDiagnosticsEnabled { schedStatsWorkerActiveEnter(worker) }
+			meh_sched_unlock()
+			ret coro
+		}
+		if coroDiscoveryGuardMaybeClearLocked(worker)
+		{
+			meh_sched_unlock()
+			ret 0
+		}
+		meh_sched_unlock()
+		sleep(1)
+	}
+}
+
+fn coroWorkerWait(worker:uint64) uint64
+{
+	sched = rawLoadPtr(worker, 0)
+	meh_sched_lock()
+	if runtimeDiagnosticsEnabled { schedStatsWorkerActiveLeave(worker) }
+	if rawLoadPtr(worker, CoroWorkerDiscoveryGroupOffset) != uint(0)
+	{
+		meh_sched_unlock()
+		coro = coroDiscoveryGuardPoll(worker)
+		if coro != uint(0) { ret coro }
+		ret coroWorkerWait(worker)
+	}
+	coroIdleEnter()
+	if coroBenchmarkIdle != uint(0) { _ = rawAtomicAdd64(coroBenchmarkIdle, 1) }
+	coro = schedWorkerDequeue(sched)
+	started:uint64 = 0
+	waited:bool = false
+	if runtimeDiagnosticsEnabled and schedStatsSampleTiming() { started = runtimeMonotonic() }
+	for coro == uint(0) and !coroProgramIsDone()
+	{
+		generation:int64 = 0
+		if coroBenchmarkWakeGeneration != uint(0)
+		{
+			generation = rawAtomicAdd64(coroBenchmarkWakeGeneration, 0)
+		}
+		if generation > rawLoad64(worker, 40)
+		{
+			rawStore64(worker, 40, generation)
+			_ = rawAtomicAdd64(coroBenchmarkWakeAcknowledged, 1)
+		}
+		meh_sched_cond_wait()
+		// A signal reserves this waiter while the scheduler mutex is held.  The
+		// condition wait returns with that mutex reacquired, so release the
+		// reservation before checking the queue and accepting another signal.
+		coroIdleReservationRelease()
+		waited = true
+		// A discovery signal carries a reserved item in the private handoff
+		// queue.  Take it before ordinary global work so an active worker cannot
+		// consume the item intended to make this waiter productive.
+		coro = coroDiscoveryHandoffTake(sched)
+		if coro == uint(0) { coro = schedWorkerDequeue(sched) }
+		if coro != uint(0) and waited
+		{
+			if runtimeDiagnosticsEnabled
+			{
+				schedStatsWorkerActiveEnter(worker)
+				schedStatsEpisodeStart(sched, SchedEpisodeSignalFlag)
+			}
+		}
+	}
+	coroIdleLeave()
+	if coroBenchmarkIdle != uint(0) { _ = rawAtomicAdd64(coroBenchmarkIdle, -1) }
+	meh_sched_unlock()
+	if started != uint(0) and (coro != uint(0) or coroProgramIsDone())
+	{
+		if runtimeDiagnosticsEnabled { schedStatsTiming(SchedStatsWaitTotal, SchedStatsWaitCount,
+			SchedStatsWaitMax, runtimeMonotonic() - started) }
+	}
+	ret coro
+}
+
+// Worker execution preparation is policy-owned. Native code only performs
+// the TLS hand-off and architecture-specific context switch afterwards.
+fn coroWorkerRun(worker:uint64, coro:uint64, schedulerContext:uint64)
+{
+	if runtimeDiagnosticsEnabled { schedStatsEpisodeWork(rawLoadPtr(worker, 0)) }
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) or rawLoadPtr(exec, CoroExecStackOffset) == uint(0) or
+		rawLoad32(exec, CoroExecStartedOffset) == 0
+	{
+		useArena = rawLoad32(coro, CoroDescriptorUseArenaOffset) != 0
+		coroPrepareRun(coro, rawLoadPtr(worker, 24), rawLoadPtr(worker, 16),
+			useArena, coroUseArena,
+			coroArenaSize, coroStackReservation, coroInitialStack,
+			meh_coro_bootstrap_address())
+	}
+	else
+	{
+		// Established resumes need only the existing per-run root reset.
+		rawStorePtr(exec, CoroExecRootsOffset, 0)
+	}
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(1, coro, 0) }
+	meh_coro_context_run(coro, schedulerContext)
+}
+
+fn coroWorkerRecycle(worker:uint64, coro:uint64)
+{
+	pool = rawLoadPtr(worker, 8)
+	arena = rawLoadPtr(worker, 16)
+	exec = rawLoadPtr(worker, 24)
+	scratch:uint64 = 0
+	if pool != uint(0) { scratch = pool + 16 }
+	coroPoolRecycleAll(coro, pool, arena, exec, CoroPoolGlobalMax, scratch)
+}
+
+fn coroWorkerCancelRecycle(worker:uint64, coro:uint64) bool
+{
+	// A never-started descriptor still stores its function/arguments in the
+	// words later reused as park metadata. A woken suspended task has valid
+	// metadata and must unlink waiters and release transfers before recycling.
+	exec = rawLoadPtr(coro, 0)
+	if exec != uint(0) and rawLoad32(exec, CoroExecStartedOffset) != 0
+	{
+		coroCancelUnregister(coro)
+	}
+	if coroCancelPrepareComplete(coro) { ret true }
+	coroWorkerRecycle(worker, coro)
+	ret false
+}
+
+// The worker loop is policy-owned. Native code supplies only the queue wait,
+// TLS/current-coroutine hand-off and architecture-dependent context switch.
+fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
+{
+	coroWorkerPrepare(worker, coroArenaSize)
+	for
+	{
+		coro = schedWorkerDequeue(rawLoadPtr(worker, 0))
+		if coro == uint(0)
+		{
+			// Completion may have exposed the last parked task. Check only at
+			// the transition into waiting, where no runnable work remains.
+			coroDeadlockSlow()
+			coro = coroWorkerWait(worker)
+			if coro == uint(0) and coroProgramIsDone()
+			{
+				break
+			}
+			if coro == uint(0)
+			{
+				continue
+			}
+			// Returning from the idle wait starts a new busy epoch.  A worker may
+			// disseminate at most one scoped child during that epoch.
+			rawStore64(worker, CoroWorkerDiscoveryCreditOffset, 1)
+		}
+		if runtimeDiagnosticsEnabled { schedStatsWorkerActiveEnter(worker) }
+		fastScoped = coroIsFastScoped(coro)
+		cancelled = false
+		if !fastScoped and
+			(rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) &
+			CoroCancelRequestedFlag) != 0
+		{
+			coroStateLockEnter()
+			cancelled = coroCancelled(rawLoad64(coro, CoroDescriptorIDOffset))
+			if !cancelled { coroStateLockExit() }
+		}
+		if cancelled
+		{
+			cleanup = coroWorkerCancelRecycle(worker, coro)
+			coroStateLockExit()
+			if cleanup { coroCancelScheduleCleanup(coro) }
+			coroWorkerFlushPending()
+			continue
+		}
+		coroWorkerRun(worker, coro, schedulerContext)
+		coroWorkerFlushPending()
+		action:int64 = 0
+		stateLocked = false
+		state = coroStateGet(coro)
+		// A Done descriptor has already removed its registry and join state in
+		// coroStartComplete while holding the lifecycle lock. Reclaiming its
+		// argument and returning it to the worker pool is descriptor-local, so
+		// avoid entering that lock a second time on the hot completion path.
+		if !fastScoped and state == CoroStateDone
+		{
+			action = coroWorkerResume(coro, false, state)
+		}
+		else if fastScoped
+		{
+			action = coroWorkerResume(coro, false, state)
+		}
+		else
+		{
+			coroStateLockEnter()
+			stateLocked = true
+			action = coroWorkerResume(coro, true, state)
+		}
+		if action == 1
+		{
+			if stateLocked { coroStateLockExit() }
+			coroWorkerRecycle(worker, coro)
+			continue
+		}
+		flushAfterCancel = false
+		if action == 3
+		{
+			coroWorkerRecycle(worker, coro)
+			flushAfterCancel = true
+		}
+		else if action == 2 and fastScoped and schedWorkerCount(rawLoadPtr(worker, 0)) == 0
+		{
+			coroDeadlockSlow()
+		}
+		if stateLocked { coroStateLockExit() }
+		if action == 4
+		{
+			coroCancelScheduleCleanup(coro)
+			flushAfterCancel = true
+		}
+		if flushAfterCancel
+		{
+			coroWorkerFlushPending()
+		}
+	}
+	if runtimeDiagnosticsEnabled { schedStatsWorkerActiveLeave(worker) }
+	coroArenaWorkerFlush(uint(rawLoad64(worker, 16)))
+	coroSlabWorkerFlush(rawLoadPtr(worker, 8))
+	coroPoolScopeRecordRelease(rawLoadPtr(worker, 8))
+}
+
+fn meh_sched_ensure_workers()
+{
+	if coroBenchmarkWorkersDisabled or coroWorkerThreads != uint(0) or coroConfiguredWorkerTotal() <= 1
+	{
+		ret
+	}
+	wanted = coroConfiguredWorkerTotal() - 1
+	coroWorkerThreads = rawAlloc(uint(wanted * 8))
+	coroCountsEnableAtomic()
+	entry = meh_coro_worker_thread_address()
+	// Darwin copies the single-worker fast record into TLV and permanently
+	// selects the multiworker path. Other targets provide a no-op entry point.
+	meh_tls_multiworker_transition()
+	for i = 0; i < wanted; i += 1
+	{
+		thread = coroWorkerThreads + uint(i * 8)
+		if meh_native_thread_create(thread, 0, entry, uint(i + 1)) != 0
+		{
+			break
+		}
+		coroWorkerThreadCount = coroWorkerThreadCount + 1
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsWorkerCreated, 1) }
+	}
+	if coroWorkerThreadCount == 0
+	{
+		rawFree(coroWorkerThreads)
+		coroWorkerThreads = 0
+	}
+}
+
+fn coroNativeWorkerThread(argument:uint64) uint64
+{
+	size:int64 = 72
+	if runtimeDiagnosticsEnabled and schedStatsEnabled { size = 80 }
+	if coroRaceEnabled { size += 8 }
+	worker = rawAlloc(uint(size))
+	rawStore64(worker, 32, int(argument))
+	rawStore64(worker, 40, 0)
+	rawStorePtr(worker, CoroWorkerDiscoveryGroupOffset, 0)
+	rawStore64(worker, CoroWorkerDiscoveryCreditOffset, 1)
+	if runtimeDiagnosticsEnabled and schedStatsEnabled { rawStore64(worker, 48, 0) }
+	context = rawAlloc(uint(CoroContextSize))
+	meh_stack_prepare()
+	meh_tls_worker_set(worker)
+	raceWorkerStart(worker)
+	if coroBenchmarkReady != uint(0) { _ = rawAtomicAdd64(coroBenchmarkReady, 1) }
+	coroWorkerLoop(context, worker)
+	raceWorkerStop(worker)
+	meh_tls_worker_set(0)
+	rawFree(context)
+	rawFree(worker)
+	ret 0
+}
+
+fn meh_sched_run()
+{
+	size:int64 = 72
+	if runtimeDiagnosticsEnabled and schedStatsEnabled { size = 80 }
+	if coroRaceEnabled { size += 8 }
+	worker = rawAlloc(uint(size))
+	rawStore64(worker, 32, 0)
+	rawStore64(worker, 40, 0)
+	rawStorePtr(worker, CoroWorkerDiscoveryGroupOffset, 0)
+	rawStore64(worker, CoroWorkerDiscoveryCreditOffset, 1)
+	if runtimeDiagnosticsEnabled and schedStatsEnabled { rawStore64(worker, 48, 0) }
+	context = rawAlloc(uint(CoroContextSize))
+	meh_stack_prepare()
+	meh_tls_worker_set(worker)
+	raceWorkerStart(worker)
+	coroWorkerLoop(context, worker)
+	raceWorkerStop(worker)
+	meh_tls_worker_set(0)
+	rawFree(context)
+	rawFree(worker)
+	for i = 0; i < coroWorkerThreadCount; i += 1
+	{
+		meh_native_thread_join(rawLoadPtr(coroWorkerThreads, i * 8), 0)
+	}
+	rawFree(coroWorkerThreads)
+	coroWorkerThreads = 0
+	coroWorkerThreadCount = 0
+}
+
+// coroSchedulerConfig owns scheduler policy and environment parsing. The
+// native kernel supplies only host page and processor counts and receives the
+// resulting values through this fixed six-word configuration record.
+fn coroSchedulerConfig(out:uint64)
+{
+	coroSecrecyInit()
+	page = meh_native_page_size()
+	if page < 1 { page = 4096 }
+	initial = envint("MEH_STACK_SIZE", 256 * 1024)
+	if initial < 4096 { initial = 256 * 1024 }
+	initial = ((initial + page - 1) / page) * page
+	reservation = envint("MEH_STACK_LIMIT", 64 * 1024 * 1024)
+	if reservation < page { reservation = 64 * 1024 * 1024 }
+	reservation = ((reservation + page - 1) / page) * page
+	if initial > reservation { reservation = initial }
+	arenaValue, arenaPresent = envGet("MEH_ARENA")
+	useArena = true
+	if arenaPresent and arenaValue == "0" { useArena = false }
+	// TSan resets stack shadow on whole mmap/munmap ranges, not arena slots.
+	if coroRaceEnabled { useArena = false }
+	coroUseArena = useArena
+	coroInitialStack = initial
+	coroStackReservation = reservation
+	coroArenaSize = coroArenaUsable()
+	stats = false
+	if runtimeDiagnosticsEnabled { schedTimingRate = 0 }
+	if runtimeDiagnosticsEnabled
+	{
+		statsValue, statsPresent = envGet("MEH_CORO_STATS")
+		stats = statsPresent and statsValue != "" and int(strbytes(statsValue)[0]) != 48
+		if stats
+		{
+			timingValue, timingPresent = envGet("MEH_CORO_TIMING_RATE")
+			if timingPresent
+			{
+				parsed, ok = parseInt(timingValue)
+				if ok and parsed > 0 { schedTimingRate = parsed }
+			}
+		}
+	}
+	if runtimeDiagnosticsEnabled
+	{
+		schedStatsEnabled = stats
+		chanStatsConfigure(stats)
+		coroSpawnStatsInit(stats)
+	}
+	procs = coroWorkerPolicy()
+	coroWorkerTotal = procs
+	coroWorkerTotalConfigured = true
+	if out != uint(0)
+	{
+		rawStore64(out, 0, uint(page))
+		rawStore64(out, 8, uint(initial))
+		rawStore64(out, 16, uint(reservation))
+		rawStore64(out, 24, uint(useArena))
+		rawStore64(out, 32, uint(stats))
+		rawStore64(out, 40, uint(procs))
+	}
+	if procs <= 1 { coroShareThreshold = 9223372036854775807 }
+}
+
+// Queue eligibility and shutdown state are policy; native code only creates
+// the worker pool and signals its condition variable.
+fn coroSchedulerWake()
+{
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsWakeCheck, 1) }
+	// Existing workers will observe newly published work on their next queue
+	// check. Avoid the all-shard count walk when none are idle; the walk is
+	// needed only to decide whether initial workers should be created or an
+	// idle worker should be signalled.
+	if coroFixedWorkerTotal == 1 { ret }
+	if coroWorkerThreads != uint(0) and coroIdleCount() == 0 { ret }
+	if meh_sched_global_count() >= 1 and !coroProgramIsDone()
+	{
+		meh_sched_ensure_workers()
+		// Use the same mutex as the wait predicate.  Signalling without it can
+		// race a worker between its empty dequeue and cond_wait transition.
+		meh_sched_lock()
+		idle = coroIdleCount()
+		// Each signal consumes one reservation until its target returns from
+		// cond_wait.  Once every idle worker is reserved, further publications
+		// leave the existing signal outstanding instead of waking it repeatedly.
+		if idle > coroIdleReservationCount()
+		{
+			coroIdleReservationAcquire()
+			meh_sched_signal()
+			if runtimeDiagnosticsEnabled
+			{
+				schedStatsAdd(SchedStatsSignal, 1)
+				schedStatsAdd(SchedStatsWorkersSignalled, 1)
+			}
+		}
+		meh_sched_unlock()
+	}
+}
+
+fn coroBenchmarkInit()
+{
+	if coroBenchmarkReady != uint(0) { ret }
+	coroBenchmarkReady = rawAlloc(8)
+	coroBenchmarkWakeGeneration = rawAlloc(8)
+	coroBenchmarkWakeAcknowledged = rawAlloc(8)
+	coroBenchmarkIdle = rawAlloc(8)
+	rawStore64(coroBenchmarkReady, 0, 0)
+	rawStore64(coroBenchmarkWakeGeneration, 0, 0)
+	rawStore64(coroBenchmarkWakeAcknowledged, 0, 0)
+	rawStore64(coroBenchmarkIdle, 0, 0)
+}
+
+// BenchmarkPoolStart starts the configured background pool and waits up to
+// five seconds for every requested worker. It returns newly-created workers,
+// or -1 if creation or readiness is incomplete.
+fn RuntimeBenchmarkPoolStart() int64
+{
+	coroBenchmarkInit()
+	wanted = coroConfiguredWorkerTotal() - 1
+	before = coroWorkerThreadCount
+	started = runtimeMonotonic()
+	meh_sched_ensure_workers()
+	for rawAtomicAdd64(coroBenchmarkReady, 0) < wanted or rawAtomicAdd64(coroBenchmarkIdle, 0) < wanted
+	{
+		if (runtimeMonotonic() - started) / uint(1000000) >= uint(5000) { break }
+		sleep(1)
+	}
+	ready = rawAtomicAdd64(coroBenchmarkReady, 0)
+	if coroWorkerThreadCount != wanted or ready != wanted or rawAtomicAdd64(coroBenchmarkIdle, 0) != wanted
+	{
+		eprintln("benchmark pool readiness timeout: created {} ready {} wanted {}", coroWorkerThreadCount, ready, wanted)
+		ret -1
+	}
+	ret coroWorkerThreadCount - before
+}
+
+// BenchmarkPoolWake wakes an idle, ready pool and waits up to five seconds for
+// one acknowledged condition-variable dispatch generation from every worker.
+fn RuntimeBenchmarkPoolWake() int64
+{
+	coroBenchmarkInit()
+	wanted = coroConfiguredWorkerTotal() - 1
+	if rawAtomicAdd64(coroBenchmarkReady, 0) != wanted or rawAtomicAdd64(coroBenchmarkIdle, 0) != wanted
+	{
+		eprintln("benchmark pool wake rejected: ready {} wanted {}", rawAtomicAdd64(coroBenchmarkReady, 0), wanted)
+		ret -1
+	}
+	started = runtimeMonotonic()
+	meh_sched_lock()
+	rawStore64(coroBenchmarkWakeAcknowledged, 0, 0)
+	_ = rawAtomicAdd64(coroBenchmarkWakeGeneration, 1)
+	meh_sched_broadcast()
+	meh_sched_unlock()
+	for rawAtomicAdd64(coroBenchmarkWakeAcknowledged, 0) < wanted
+	{
+		if (runtimeMonotonic() - started) / uint(1000000) >= uint(5000) { break }
+		sleep(1)
+	}
+	acknowledged = rawAtomicAdd64(coroBenchmarkWakeAcknowledged, 0)
+	if acknowledged != wanted
+	{
+		eprintln("benchmark pool wake timeout: acknowledged {} wanted {}", acknowledged, wanted)
+		ret -1
+	}
+	ret acknowledged
+}
+
+// BenchmarkDisableNativeWorkers permanently disables worker creation in this process.
+fn RuntimeBenchmarkDisableNativeWorkers()
+{
+	coroBenchmarkWorkersDisabled = true
+	coroShareThreshold = 9223372036854775807
+	if runtimeDiagnosticsEnabled and schedStatsData != uint(0) { rawStore64(schedStatsData, SchedStatsGlobalPublish * 8, 0) }
+}
+
+// BenchmarkForcePublication temporarily makes each eligible enqueue publish.
+fn RuntimeBenchmarkForcePublication() int64
+{
+	if coroBenchmarkPublicationForced
+	{
+		eprintln("benchmark publication forcing is already active")
+		ret -1
+	}
+	previous = coroShareThreshold
+	coroBenchmarkPublicationForced = true
+	coroShareThreshold = SchedWorkerTakeBatch
+	ret previous
+}
+
+fn RuntimeBenchmarkRestorePublication(previous:int64)
+{
+	if !coroBenchmarkPublicationForced { ret }
+	coroBenchmarkPublicationForced = false
+	coroShareThreshold = previous
+}
+
+// BenchmarkWorkerIdentity returns the stable scheduler-worker ordinal.
+fn RuntimeBenchmarkWorkerIdentity() int64
+{
+	worker = meh_tls_worker_get()
+	if worker == uint(0) { ret -1 }
+	ret rawLoad64(worker, 32)
+}
+
+fn coroSpawnAcquire(fnAddr:uint64, argPtr:uint64, n:int64,
+	id:int64, metaID:int64) uint64
+{
+	if runtimeDiagnosticsEnabled and coroSpawnStatsPacked != uint(0) { _ = rawAtomicAdd64(coroSpawnStatsPacked, 1) }
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	ret coroAcquire(pool, fnAddr, argPtr, n, id,
+		metaID, coroUseArena)
+}
+
+fn coroSpawnStatsInit(enabled:bool)
+{
+	if enabled and coroSpawnStatsDirect == uint(0)
+	{
+		coroSpawnStatsDirect = rawAlloc(8)
+		coroSpawnStatsPacked = rawAlloc(8)
+		rawStore64(coroSpawnStatsDirect, 0, 0)
+		rawStore64(coroSpawnStatsPacked, 0, 0)
+	}
+}
+
+fn coroSpawnStatsDirectValue() int64
+{
+	if coroSpawnStatsDirect == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSpawnStatsDirect, 0)
+}
+
+fn coroSpawnStatsPackedValue() int64
+{
+	if coroSpawnStatsPacked == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSpawnStatsPacked, 0)
+}
+
+fn coroSpawnAcquireRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64,
+	w2:uint64, w3:uint64, id:int64, metaID:int64) uint64
+{
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	coro = coroAcquire(pool, fnAddr, 0, -2, id, metaID,
+		coroUseArena)
+	if n > 0 { rawStore64(coro, CoroDescriptorInlineArgsOffset, w0) }
+	if n > 1 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 8, w1) }
+	if n > 2 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 16, w2) }
+	if n > 3 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 24, w3) }
+	if runtimeDiagnosticsEnabled and coroSpawnStatsDirect != uint(0) { _ = rawAtomicAdd64(coroSpawnStatsDirect, 1) }
+	ret coro
+}
+
+fn coroTraceEnqueueDecision(coro:uint64)
+{
+	if coroTraceEnabled == 0 { ret }
+	flags = rawLoad32(coro, CoroDescriptorFromSlabOffset)
+	if (flags & CoroTraceDecisionFlag) == 0
+	{
+		flags = flags | CoroTraceDecisionFlag
+		if coroTraceChoose() { flags = flags | CoroTraceSampledFlag }
+		rawStore32(coro, CoroDescriptorFromSlabOffset, flags)
+	}
+	if (flags & CoroTraceSampledFlag) != 0 { coroTraceEmit(5, coro, 0) }
+}
+
+fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
+{
+	if runtimeDiagnosticsEnabled { coroTraceEnqueueDecision(coro) }
+	worker = meh_tls_worker_get()
+	if worker != uint(0) { worker = rawLoadPtr(worker, 0) }
+	if worker == uint(0)
+	{
+		meh_sched_publish_global(worker, coro, coro, 1, 0)
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsOrdinaryPublication, 1) }
+		if wake { coroSchedulerWake() }
+		ret true
+	}
+	// The first spawned coroutine must be visible to a background worker. If
+	// it stayed on this worker's local queue, an immediate blocking syscall by
+	// its parent could prevent the worker pool from ever starting.
+	if seed
+	{
+		meh_sched_publish_global(worker, coro, coro, 1, 0)
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsSeedPublication, 1) }
+		ret true
+	}
+	out = worker + 16
+	threshold = coroShareThreshold
+	ownerLocal = coroIsFastScoped(coro)
+	// A polling yield joins the tail so scoped children can run first.
+	if wake and rawLoad64(coro, CoroDescriptorParkKindOffset) == 0 { ownerLocal = false }
+	shared = schedWorkerEnqueue(worker, coro, threshold, ownerLocal, out)
+	if shared
+	{
+		meh_sched_publish_global(worker, rawLoadPtr(out, 0), rawLoadPtr(out, 8),
+			rawLoad64(out, 16), rawLoad64(out, 24))
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsOrdinaryPublication, 1) }
+		if wake { coroSchedulerWake() }
+	}
+	ret shared
+}
+
+fn coroEnqueue(coro:uint64, wake:bool) bool
+{
+	ret coroEnqueueMode(coro, wake, false)
+}
+
+fn coroEnqueueSpawn(coro:uint64) bool
+{
+	seed = coroConfiguredWorkerTotal() > 1 and coroWorkerThreads == uint(0)
+	ret coroEnqueueMode(coro, false, seed)
+}
+
+// WorkerCount returns the configured total of scheduler workers, including the
+// calling worker. Native blocking services should reserve a worker for accepts.
+// The policy is available before scheduler initialisation as well.
+fn WorkerCount() int64
+{
+	if !coroWorkerTotalConfigured { ret coroWorkerPolicy() }
+	ret coroConfiguredWorkerTotal()
+}
+
+// DispatchPending publishes this worker's runnable tasks and pending wakeups
+// before a native blocking operation. It does not make that operation async.
+fn DispatchPending()
+{
+	if coroConfiguredWorkerTotal() <= 1 { ret }
+	worker = meh_tls_worker_get()
+	if worker == uint(0) { ret }
+	worker = rawLoadPtr(worker, 0)
+	if worker == uint(0) { ret }
+	coroWorkerFlushPending()
+	count = rawLoad64(worker, 8)
+	if count == 0 { ret }
+	head = rawLoadPtr(worker, 0)
+	tail = rawLoadPtr(worker, 48)
+	// The calling worker is the sole owner of its local queue. Remove this
+	// batch locally before publishing it through the shared queue's lock.
+	rawStorePtr(worker, 0, 0)
+	rawStorePtr(worker, 48, 0)
+	rawStore64(worker, 8, 0)
+	meh_sched_publish_global(worker, head, tail, count, 0)
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsOrdinaryPublication, 1) }
+	coroSchedulerWake()
+}
+
+// Main scheduler setup is policy-owned. The wrapper is an ABI adapter for the
+// no-argument program entry point; all descriptor and registry operations use
+// the same Meh path as an ordinary registered coroutine.
+fn coroRuntimeMain(entry:uint64, wrapper:uint64)
+{
+	coroSchedulerConfig(0)
+	mehSchedulerSyncInit()
+	schedGlobalInit()
+	coroWakePendingInit()
+	coroProgramInit()
+	coroIdleInit()
+	main = coroAcquire(0, wrapper, entry, -1, 1, -1, false)
+	coroStateLockEnter()
+	coroCountsDelta(1, 0)
+	coroRegister(rawLoad64(main, CoroDescriptorIDOffset), main)
+	coroStateLockExit()
+	// The initial coroutine always has the calling scheduler thread available.
+	// Do not create native workers before it has requested concurrent work;
+	// commands such as help and version then need no worker lifecycle at all.
+	coroEnqueue(main, false)
+	meh_sched_run()
+	if runtimeDiagnosticsEnabled { coroStatsReport(coroConfiguredWorkerTotal(), 0, 0, 0, 0) }
+}
+
+// runtimeStartupBase prepares embedded-file state. The raw allocator has a
+// lazy lock, so ordinary programs do not need startup allocation.
+fn runtimeStartupBase()
+{
+	runtimeEmbeddedFiles = new([]RuntimeEmbeddedFile)
+	allocInit()
+}
+
+// Startup policy shared by coroutine and simple-runtime programs contains no
+// optional diagnostics. Full-runtime telemetry and focused leak checking have
+// separate compiler-selected entry points below.
+fn runtimeStartup()
+{
+	runtimeStartupBase()
+}
+
+fn runtimeTelemetryStartup()
+{
+	if runtimeDiagnosticsEnabled
+	{
+		memoryStatsEnable()
+		coroTraceStart()
+		value, present = envGet("MEH_LEAK")
+		if present and value != "" and value != "0"
+		{
+			leakEnable()
+		}
+		profileStart()
+	}
+}
+
+fn runtimeTelemetryShutdown()
+{
+	if runtimeDiagnosticsEnabled
+	{
+		profileStop()
+		coroTraceWrite()
+		memoryStatsReport()
+		runtimeEnvShutdown()
+		runtimeEmbedShutdown()
+		leakReport()
+	}
+}
+
+// runtimeShutdown lets compilers from before the focused shutdown hooks
+// bootstrap this runtime. Those compilers already emit any selected telemetry
+// shutdown first, so the compatibility call must not repeat it.
+fn runtimeShutdown()
+{
+}
+
+// Leak checking is an explicit build/run request.  Keeping these hooks apart
+// from normal startup lets automatic-runtime binaries omit the registry and
+// its reporting code entirely.
+fn runtimeLeakStartup()
+{
+	if runtimeLeakTrackingEnabled
+	{
+		allocInit()
+		// Materialise the process environment before enabling the registry so its
+		// own persistent backing values are not reported as application leaks.
+		_, _ = envGet("MEH_LEAK")
+		leakEnable()
+	}
+}
+
+fn runtimeLeakShutdown()
+{
+	if runtimeLeakTrackingEnabled
+	{
+		runtimeEnvShutdown()
+		runtimeEmbedShutdown()
+		leakReport()
+	}
+}
+
+// Queue counters and formatting stay in Meh so profiling does not require a
+// second native report implementation.
+fn coroStatsReport(workers:int64, localQueuePeak:int64, globalQueuePeak:int64,
+	globalDequeueBatches:int64, globalDequeueItems:int64)
+{
+	value, present = envGet("MEH_CORO_STATS")
+	if !present or value == "" or int(strbytes(value)[0]) == 48
+	{
+		ret
+	}
+	stats = rawAlloc(32)
+	schedGlobalStats(stats)
+	localQueuePeak = rawLoad64(stats, 0)
+	globalQueuePeak = rawLoad64(stats, 8)
+	globalDequeueBatches = rawLoad64(stats, 16)
+	globalDequeueItems = rawLoad64(stats, 24)
+	rawFree(stats)
+	line = "meh coro stats: workers=" + workers.str()
+	line = line + " spawn_direct=" + coroSpawnStatsDirectValue().str()
+	line = line + " spawn_packed=" + coroSpawnStatsPackedValue().str()
+	line = line + " slab_chunks=" + coroSlabStatsChunksValue().str()
+	line = line + " slab_bytes=" + coroSlabStatsBytesValue().str()
+	line = line + " slab_lock_acquires=" + coroSlabStatsLocksValue().str()
+	line = line + " slab_refills=" + coroSlabStatsRefillsValue().str()
+	line = line + " slab_local_hits=" + coroSlabStatsLocalHitsValue().str()
+	line = line + " exec_allocated=" + coroExecStatsAllocatedValue().str()
+	line = line + " exec_live=" + coroExecStatsLiveValue().str()
+	line = line + " exec_peak=" + coroExecStatsPeakValue().str()
+	line = line + " exec_cached=" + coroExecStatsCachedValue().str()
+	parkTotal = coroParkStatsBytesValue()
+	parkCount = coroParkStatsCountValue()
+	parkMean:int64 = 0
+	if parkCount > 0 { parkMean = parkTotal / parkCount }
+	line = line + " parked_stack_total=" + parkTotal.str()
+	line = line + " parked_stack_count=" + parkCount.str()
+	line = line + " parked_stack_mean=" + parkMean.str()
+	line = line + " parked_stack_max=" + coroParkStatsPeakValue().str()
+	line = line + " arena_chunks=" + coroArenaStatsChunksValue().str()
+	line = line + " arena_bytes=" + coroArenaStatsChunkBytesValue().str()
+	line = line + " arena_taken=" + coroArenaStatsTakenValue().str()
+	line = line + " arena_released=" + coroArenaStatsReleasedValue().str()
+	line = line + " arena_in_use=" + coroArenaStatsInUseValue().str()
+	line = line + " arena_peak=" + coroArenaStatsPeakValue().str()
+	line = line + " local_queue_peak=" + localQueuePeak.str()
+	line = line + " global_queue_peak=" + globalQueuePeak.str()
+	line = line + " global_dequeue_batches=" + globalDequeueBatches.str()
+	line = line + " global_dequeue_items=" + globalDequeueItems.str()
+	line = line + " recycle_cached=" + coroPoolRecycleCachedValue().str()
+	line = line + " recycle_global=" + coroPoolGlobalSize().str()
+	line = line + " scrub_regions=" + coroSecrecyScrubRegionsValue().str()
+	line = line + " scrub_bytes=" + coroSecrecyScrubBytesValue().str()
+	line = line + schedStatsReport()
+	line = line + chanStatsReport()
+	eprintln(line)
+}
+
+fn coroBlockedDelta(delta:int64)
+{
+	if coroCountsUseAtomic() and blockedCountWord != uint(0)
+	{
+		_ = rawAtomicAdd64(blockedCountWord, delta)
+		ret
+	}
+	blockedCount = blockedCount + delta
+}
+
+fn coroIdleInit()
+{
+	if idleWorkers == uint(0)
+	{
+		// Offset 0 is the idle count; offset 8 is the scheduler-mutex-protected
+		// number of signals whose target has not returned from cond_wait.
+		idleWorkers = rawAlloc(16)
+		rawStore64(idleWorkers, 0, 0)
+		rawStore64(idleWorkers, 8, 0)
+	}
+}
+
+fn coroIdleEnter()
+{
+	coroIdleInit()
+	_ = rawAtomicAdd64(idleWorkers, 1)
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsIdleEnter, 1) }
+}
+
+fn coroIdleLeave()
+{
+	if idleWorkers != uint(0) { _ = rawAtomicAdd64(idleWorkers, -1) }
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsIdleLeave, 1) }
+}
+
+// Must be called with the scheduler condition mutex held, both when reserving
+// a target and when releasing it after cond_wait returns.
+fn coroIdleReservationRelease()
+{
+	if idleWorkers != uint(0) and rawLoad64(idleWorkers, 8) > 0
+	{
+		rawStore64(idleWorkers, 8, rawLoad64(idleWorkers, 8) - 1)
+	}
+}
+
+fn coroIdleReservationAcquire()
+{
+	if idleWorkers != uint(0) { rawStore64(idleWorkers, 8, rawLoad64(idleWorkers, 8) + 1) }
+}
+
+fn coroIdleReservationCount() int64
+{
+	if idleWorkers == uint(0) { ret 0 }
+	ret int(rawLoad64(idleWorkers, 8))
+}
+
+fn coroIdleCount() int64
+{
+	if idleWorkers == uint(0) { ret 0 }
+	ret rawAtomicAdd64(idleWorkers, 0)
+}
+
+fn coroProgramInit()
+{
+	if programDone == uint(0)
+	{
+		programDone = rawAlloc(8)
+		rawStore64(programDone, 0, 0)
+	}
+}
+
+fn coroProgramFinish()
+{
+	coroProgramInit()
+	_ = rawAtomicAdd64(programDone, 1)
+}
+
+fn coroProgramIsDone() bool
+{
+	if programDone == uint(0) { ret false }
+	ret rawAtomicAdd64(programDone, 0) != 0
+}
+
+fn coroBlockedCount() int64
+{
+	if coroCountsUseAtomic() and blockedCountWord != uint(0)
+	{
+		ret rawAtomicAdd64(blockedCountWord, 0)
+	}
+	ret blockedCount
+}
+
+fn coroCountsDelta(liveDelta:int64, detachedDelta:int64)
+{
+	if coroCountsUseAtomic() and detachedCountWord != uint(0)
+	{
+		if detachedDelta != 0 { _ = rawAtomicAdd64(detachedCountWord, detachedDelta) }
+	}
+	else
+	{
+		detachedCount = detachedCount + detachedDelta
+	}
+	if coroCountsUseAtomic() and liveCountWord != uint(0)
+	{
+		if liveDelta != 0 { _ = rawAtomicAdd64(liveCountWord, liveDelta) }
+	}
+	else
+	{
+		liveCount = liveCount + liveDelta
+	}
+}
+
+fn coroDetachedCount() int64
+{
+	if coroCountsUseAtomic() and detachedCountWord != uint(0)
+	{
+		ret rawAtomicAdd64(detachedCountWord, 0)
+	}
+	ret detachedCount
+}
+
+fn coroLiveCount() int64
+{
+	if coroCountsUseAtomic() and liveCountWord != uint(0)
+	{
+		ret rawAtomicAdd64(liveCountWord, 0)
+	}
+	ret liveCount
+}
+
+fn coroDeadlockPotential() bool
+{
+	ret coroBlockedCount() == coroLiveCount() and !coroProgramIsDone()
+}
+
+// Counts are published atomically, but the diagnostic walk still needs the
+// registry lock. Recheck after taking it because a completing sibling may have
+// made progress between the cheap counter test and this slow path.
+fn coroDeadlockSlow()
+{
+	if !coroDeadlockPotential() { ret }
+	coroStateLockEnter()
+	if coroDeadlockPotential() { coroDeadlockAbort() }
+	coroStateLockExit()
+}
+
+// Called by native completion and cancellation paths while the lifecycle lock
+// is held.
+// Join nodes are removed before waking so a resumed waiter can safely finish
+// and free its node without racing a second completion path.
+fn coroDone(id:int64)
+{
+	if id < 0 or id >= regCap or joinCompleted == uint(0)
+	{
+		ret
+	}
+	raceRelease(joinCompleted + uint(id * 8))
+	rawStore64(joinCompleted, id * 8, 1)
+	slot = joinHeads + uint(id * 8)
+	node = rawLoadPtr(slot, 0)
+	rawStorePtr(slot, 0, 0)
+	for node != uint(0)
+	{
+		next = rawLoadPtr(node, 8)
+		coro = rawLoadPtr(node, 0)
+		rawStorePtr(node, 8, 0)
+		coroTryWake(coro)
+		node = next
+	}
+}
+
+// Called by native completion and cancellation paths while the lifecycle lock
+// is held.
+fn coroFinish(id:int64, metaID:int64)
+{
+	detachedDelta = 0
+	if id < 0
+	{
+		detachedDelta = -1
+	}
+	coroCountsDelta(-1, detachedDelta)
+	if id >= 0
+	{
+		coroDone(id)
+	}
+	coroUnregister(id)
+}
+
+fn coroComplete(coro:uint64)
+{
+	rawStore32(coro, CoroDescriptorStateOffset, CoroStateDone)
+	if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+	{
+		coroScopeGroupFinish(coro, false)
+	}
+	else
+	{
+		coroFinish(rawLoad64(coro, CoroDescriptorIDOffset),
+			rawLoad64(coro, CoroDescriptorMetaIDOffset))
+	}
+}
+
+// Completes a coroutine. The state, registry and join policy stay in Meh;
+// native code only publishes that the scheduler's main entry has finished and
+// wakes worker threads.
+fn coroStartComplete(coro:uint64, isMain:bool)
+{
+	coroComplete(coro)
+	if isMain
+	{
+		coroProgramFinish()
+		started:uint64 = 0
+		if runtimeDiagnosticsEnabled and schedStatsSampleTiming() { started = runtimeMonotonic() }
+		meh_sched_lock()
+		meh_sched_broadcast()
+		meh_sched_unlock()
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsBroadcast, 1) }
+		if runtimeDiagnosticsEnabled and started != uint(0) { schedStatsTiming(SchedStatsBroadcastTotal, SchedStatsBroadcastCount,
+			SchedStatsBroadcastMax, runtimeMonotonic() - started) }
+	}
+}
+
+// Called by the assembly coroutine bootstrap. The function pointer and
+// argument are descriptor-owned; native code only retains the final context
+// switch and OS-facing worker-wait operations.
+fn coroStart(coro:uint64)
+{
+	raceCoroutineStart(coro)
+	rawCallFn(rawLoadPtr(coro, CoroDescriptorFunctionOffset),
+		rawLoadPtr(coro, CoroDescriptorArgumentOffset))
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(4, coro, 0) }
+	fastScoped = coroIsFastScoped(coro)
+	if !fastScoped { coroStateLockEnter() }
+	coroStartComplete(coro, rawLoad64(coro, CoroDescriptorIDOffset) == 1)
+	if !fastScoped { coroStateLockExit() }
+	meh_coro_start_context(coro)
+}
+
+// The waiter list is already linked under the lifecycle lock by the calling
+// policy.
+// Keep metadata and state transitions in Meh, then hand only the final park
+// boundary to the native context-switch implementation.
+fn coroPark(coro:uint64, kind:int64, object:uint64, cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	coroStateLockExit()
+	meh_coro_park_context(coro)
+}
+
+// Channel and select parking release their object locks at the same point at
+// which ordinary parking releases the scheduler coordination lock. The
+// waiter is fully published before either lock is dropped, so a concurrent
+// sender, receiver or select can wake it without touching scheduler state.
+fn coroParkChannel(coro:uint64, kind:int64, channel:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, channel, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	chanUnlock(channel)
+	meh_coro_park_context(coro)
+}
+
+fn coroParkChannels(coro:uint64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	chanSelectUnlockAll(cases, count)
+	meh_coro_park_context(coro)
+}
+
+fn coroParkWaitObject(coro:uint64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	waitObjectUnlock(object)
+	meh_coro_park_context(coro)
+}
+
+fn coroCancelComplete(coro:uint64)
+{
+	if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+	{
+		coroScopeGroupFinish(coro, true)
+	}
+	else
+	{
+		coroFinish(rawLoad64(coro, CoroDescriptorIDOffset),
+			rawLoad64(coro, CoroDescriptorMetaIDOffset))
+	}
+	owned = rawLoadPtr(coro, CoroDescriptorOwnedArgumentOffset)
+	if owned != uint(0)
+	{
+		rawFree(owned)
+		rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
+	}
+}
+
+// Keep descriptors with user destruction callbacks pinned until cleanup has
+// returned. Done prevents wakes and repeated cancellation from scheduling the
+// abandoned frame; join completion is published only after the callbacks run.
+fn coroCancelPrepareComplete(coro:uint64) bool
+{
+	if coroChannelHasReleases(coro)
+	{
+		coroStateSet(coro, CoroStateDone)
+		ret true
+	}
+	coroChannelCancel(coro)
+	coroCancelComplete(coro)
+	ret false
+}
+
+fn coroCancelCleanup(coro:uint64)
+{
+	// The parked coroutine published the frame before it stopped executing.
+	// Scheduler fibre switches deliberately provide no implicit race ordering.
+	raceAcquire(coro + uint(CoroDescriptorStateOffset))
+	coroChannelCancel(coro)
+	coroStateLockEnter()
+	coroCancelComplete(coro)
+	coroWorkerRecycle(meh_tls_worker_get(), coro)
+	coroStateLockExit()
+}
+
+interface CoroCancellationCleanup { fn invoke() }
+
+class CoroCancellationCleanupJob
+{
+	target:uint64
+	fn init(target:uint64) { self.target = target }
+	fn invoke() { coroCancelCleanup(self.target) }
+}
+
+// Destructors may themselves park or re-enter cancellation. A private detached
+// task gives them an ordinary execution context without blocking cancel's
+// caller or running arbitrary defers from the abandoned coroutine frames.
+fn coroCancelScheduleCleanup(coro:uint64)
+{
+	callback:CoroCancellationCleanup = new CoroCancellationCleanupJob(coro)
+	// Interfaces are [object, method table]; entry 1 invokes the method and
+	// consumes one retained receiver reference. Transfer that reference to an
+	// ID-less task, so cancel cannot abandon cleanup.
+	value = rawAlloc(16)
+	rawStorePtr(value, 0, 0)
+	rawStorePtr(value, 8, 0)
+	rawStore(value, uint(0), callback)
+	argument = rawLoadPtr(value, 0)
+	entry = rawLoadPtr(rawLoadPtr(value, 8), 8)
+	rawFree(value)
+	spawnDetached(entry, argument, -1)
+}
+
+fn coroCancelUnregister(coro:uint64)
+{
+	kind = rawLoad64(coro, CoroDescriptorParkKindOffset)
+	channel = rawLoad64(coro, CoroDescriptorParkChannelOffset)
+	object = rawLoad64(coro, CoroDescriptorParkObjectOffset)
+	cases = rawLoad64(coro, CoroDescriptorParkCasesOffset)
+	count = rawLoad64(coro, CoroDescriptorParkCountOffset)
+	waiter = rawLoad64(coro, CoroDescriptorParkWaiterOffset)
+	if kind == 1 or kind == 2
+	{
+		chanCancelWait(coro, uint(waiter), kind, uint(channel), uint(object), count)
+	}
+	else if kind == 3
+	{
+		chanCancelWait(coro, uint(waiter), kind, 0, uint(cases), count)
+	}
+	else if kind == 4 and rawLoadPtr(coro, CoroDescriptorScopeRootOffset) == uint(object)
+	{
+		coroScopeWaitCancel(coro, uint(object), uint(waiter))
+	}
+	else if kind >= 4 and kind <= 6
+	{
+		waitCancel(kind, uint(object), uint(waiter))
+	}
+	coroScopeOwnerCancel(coro)
+}
+
+fn coroPreparePark(coro:uint64, metaID:int64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64) int64
+{
+	channel = uint(0)
+	if kind >= 1 and kind <= 3 { channel = object }
+	rawStore64(coro, CoroDescriptorMetaIDOffset, uint(-1))
+	rawStore64(coro, CoroDescriptorParkKindOffset, kind)
+	rawStore64(coro, CoroDescriptorParkChannelOffset, channel)
+	rawStore64(coro, CoroDescriptorParkObjectOffset, object)
+	rawStore64(coro, CoroDescriptorParkCasesOffset, cases)
+	rawStore64(coro, CoroDescriptorParkCountOffset, count)
+	rawStore64(coro, CoroDescriptorParkWaiterOffset, waiter)
+	rawStore32(coro, CoroDescriptorStateOffset, CoroStateParking)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 0)
+	ret metaID
+}
+
+fn spawnRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64) int64
+{
+	// Descriptor/slab and arena work does not touch lifecycle state. Prepare
+	// it before taking the registry lock; the temporary ID keeps cancellation
+	// from observing a descriptor before its registry slot is published.
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+// Five cleanup-free argument words keep the descriptor ABI unchanged. Before
+// its first user instruction, the entry wrapper loads the fifth word from the
+// otherwise-unused embedded channel waiter and clears that borrowed word.
+fn spawnRaw5(fnAddr:uint64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64, w4:uint64) int64
+{
+	coro = coroSpawnAcquireRaw(fnAddr, 4, w0, w1, w2, w3, -1, -1)
+	rawStore64(coro, CoroDescriptorWaiterSlotOffset, w4)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+// Scoped direct spawns retain only descriptor-local lifecycle state. The
+// caller records the returned descriptor pointer in its lexical scope frame.
+fn spawnScopedRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64) int64
+{
+	current = coroScopeCurrent()
+	group = coroScopeGroupCurrent(current)
+	if group == uint(0)
+	{
+		ret spawnRaw(fnAddr, n, w0, w1, w2, w3)
+	}
+	discover = coroScopeDiscoveryReserve(current, group)
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroScopeGroupAdd(coro, group)
+	coroCountsDelta(1, 0)
+	if discover
+	{
+		_ = coroScopeDiscoveryPublish(coro)
+	}
+	else
+	{
+		shared = coroEnqueueSpawn(coro)
+		if shared { coroSchedulerWake() }
+	}
+	ret int(coro)
+}
+
+fn spawnDetachedRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64,
+	w2:uint64, w3:uint64)
+{
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroStateLockEnter()
+	coroCountsDelta(1, 1)
+	coroStateLockExit()
+	shared = coroEnqueueSpawn(coro)
+	if shared { coroSchedulerWake() }
+}
+
+fn spawn(fnAddr:uint64, argPtr:uint64, n:int64) int64
+{
+	// Keep the internal raw entry point in the runtime closure even when a
+	// programme's coroutine calls are all lowered directly by the compiler.
+	if false { _ = spawnRaw(0, 0, 0, 0, 0, 0); _ = spawnRaw5(0, 0, 0, 0, 0, 0) }
+	// Keep allocation and descriptor preparation outside the lifecycle lock.
+	// The temporary ID prevents cancellation from targeting this descriptor
+	// until its real registry ID has been assigned and registered below.
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+fn spawnScoped(fnAddr:uint64, argPtr:uint64, n:int64) int64
+{
+	current = coroScopeCurrent()
+	group = coroScopeGroupCurrent(current)
+	if group == uint(0)
+	{
+		ret spawn(fnAddr, argPtr, n)
+	}
+	discover = coroScopeDiscoveryReserve(current, group)
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroScopeGroupAdd(coro, group)
+	coroCountsDelta(1, 0)
+	if discover
+	{
+		_ = coroScopeDiscoveryPublish(coro)
+	}
+	else
+	{
+		shared = coroEnqueueSpawn(coro)
+		if shared { coroSchedulerWake() }
+	}
+	ret int(coro)
+}
+
+// A discarded coroutine handle needs no registry entry or ID. Its owner-local
+// queue can be updated without the worker wait guard; the native helper only
+// takes that lock when it has work to publish or workers to wake.
+fn spawnDetached(fnAddr:uint64, argPtr:uint64, n:int64)
+{
+	// See spawn: this reference keeps the specialised entry point available to
+	// the linker, while the constant branch is removed from generated code.
+	if false { spawnDetachedRaw(0, 0, 0, 0, 0, 0) }
+	// Most detached coroutines never park, so let the native park boundary
+	// reserve wait metadata only when it is actually needed.
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroStateLockEnter()
+	coroCountsDelta(1, 1)
+	coroStateLockExit()
+	shared = coroEnqueueSpawn(coro)
+	if shared { coroSchedulerWake() }
+}
+
+fn join(id:int64)
+{
+	coroStateLockEnter()
+	if id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0
+	{
+		coroStateLockExit()
+		if id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
+		ret
+	}
+	target = rawLoadPtr(regSlots, id * 8)
+	if target == uint(0)
+	{
+		coroStateLockExit()
+		ret
+	}
+	coro = meh_tls_coro_get()
+	currentID = rawLoad64(coro, CoroDescriptorIDOffset)
+	probe = id
+	steps = 0
+	for probe >= 0 and probe < regCap and steps < regCap
+	{
+		if probe == currentID
+		{
+			eprintln(coroJoinCycleMessage)
+			coroStateLockExit()
+			ret
+		}
+		probe = rawLoad64(joinTargets, probe * 8)
+		steps += 1
+	}
+	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, id) }
+	node = waitNodeNew(coro)
+	slot = joinHeads + uint(id * 8)
+	rawStorePtr(node, 8, rawLoadPtr(slot, 0))
+	rawStorePtr(slot, 0, node)
+	coroPark(coro, 4, slot, 0, 0, node)
+	coroStateLockEnter()
+	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, -1) }
+	waitNodeFinishSlot(slot, node)
+	coroStateLockExit()
+	raceAcquire(joinCompleted + uint(id * 8))
+}
+
+// Keep a polling coroutine runnable while handing its worker back to the
+// scheduler. The pending wake makes the ordinary park transition requeue it.
+fn coroPollingYield() bool
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret false }
+	_ = coroPreparePark(coro, rawLoad64(coro, CoroDescriptorMetaIDOffset), 0, 0, 0, 0, 0)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 1)
+	meh_coro_park_context(coro)
+	ret true
+}
+
+// A bounded wait must let runnable children progress on the same worker.
+// Calls outside a coroutine retain the ordinary OS polling delay.
+fn joinTimeout(id:int64, timeout:int64) bool
+{
+	if timeout < 0 { ret false }
+	started = runtimeMonotonic()
+	for
+	{
+		coroStateLockEnter()
+		done = id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0 or rawLoadPtr(regSlots, id * 8) == uint(0)
+		if done and id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
+		coroStateLockExit()
+		if done { ret true }
+		if timeout == 0 or (runtimeMonotonic() - started) / uint(1000000) >= uint(timeout) { ret false }
+		if !coroPollingYield() { sleep(1) }
+	}
+}
+
+fn cancel(id:int64)
+{
+	// Cancellation policy runs under the lifecycle lock. Parked coroutines are
+	// unlinked immediately; user destruction runs separately before recycling.
+	// Runnable and running coroutines observe requests at a scheduler boundary.
+	coroStateLockEnter()
+	target = coroLookup(id)
+	if target == uint(0)
+	{
+		coroStateLockExit()
+		ret
+	}
+	coroCancel(id, target)
+	cleanup = false
+	if coroStateGet(target) == CoroStateParked
+	{
+		coroBlockedDelta(-1)
+		coroStateSet(target, CoroStateRunnable)
+		worker = meh_tls_worker_get()
+		cleanup = coroWorkerCancelRecycle(worker, target)
+	}
+	coroStateLockExit()
+	if cleanup { coroCancelScheduleCleanup(target) }
+}
+
+fn cancelTimeout(id:int64, timeout:int64) bool
+{
+	cancel(id)
+	ret joinTimeout(id, timeout)
+}
+
+fn anyBoxAlloc(size:int64, release:uint64) uint64
+{
+	box = rawAlloc(uint(size + 24))
+	rawStore32(box, 0, 1)
+	rawStore64(box, 8, release)
+	// Optional immutable class conformance descriptor. Non-class payloads
+	// and typed nils have no membership, including in empty interfaces.
+	rawStore64(box, 16, 0)
+	ret box
+}
+
+fn anyBoxPayload(box:uint64) uint64
+{
+	ret box + 24
+}
+
+fn anyBoxRelease(box:uint64)
+{
+	if box == 0 { ret }
+	// The generic release routine already decremented the box to zero before
+	// calling this deallocator. A second decrement would strand the payload.
+	release = rawLoad64(box, 8)
+	if release != 0
+	{
+		coroChannelRegister(box, meh_runtime_callback_address(teardownAnyCallback), false)
+		rawStore64(box, 8, 0)
+		rawCallFn(release, box + 24)
+		anyBoxTeardownFinish(box)
+	}
+	else { rawFree(box) }
+}

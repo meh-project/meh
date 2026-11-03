@@ -1,0 +1,70 @@
+@mod mehc
+@dot compiler
+
+// Index evaluation may replace the slot or field that owns the receiver.
+fn arm64ListOperationOwned(receiver:Node, s:Arm64State) bool
+{
+	t = arm64ExprType(receiver, s)
+	ret s.currentSignature != nil and s.currentSignature.ownership != "manual" and arm64ReferenceListType(t) and arm64CollectionReleasable(t, s)
+}
+
+fn arm64OwnedListRead(n:Node, s:Arm64State) bool
+{
+	ret n.kind == N.Index and len(n.parts) == 2 and arm64ListOperationOwned(n.parts[0], s)
+}
+
+
+// These expressions cannot replace a receiver, invoke user code or suspend.
+// Bound recursion and keep every uncertain expression on the ordinary path.
+fn arm64StableListReadIndex(n:Node, s:Arm64State, depth:int64) bool
+{
+	if depth > 8 or !arm64IntegerType(arm64ExprType(n, s)) { ret false }
+	if n.kind == N.IntLit { ret true }
+	if n.kind == N.Name { ret arm64IntegerType(arm64LocalNodeType(n, s)) }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64StableListReadIndex(n.parts[0], s, depth + 1) }
+	if n.kind != N.Binary or len(n.parts) != 2 or (n.text != "+" and n.text != "-") { ret false }
+	ret arm64StableListReadIndex(n.parts[0], s, depth + 1) and arm64StableListReadIndex(n.parts[1], s, depth + 1)
+}
+
+// An owning local keeps the list alive until this primitive read finishes.
+// Stores also need to prove that their later value evaluation is stable.
+fn arm64BorrowLocalListRead(n:Node, element:SType, s:Arm64State) bool
+{
+	if !s.allocateLocals or s.tsanUserFunction or !arm64IntegerType(element) or !arm64OwnedListRead(n, s) { ret false }
+	receiver = n.parts[0]
+	if receiver.kind != N.Name { ret false }
+	t = arm64LocalNodeType(receiver, s)
+	if !arm64ReferenceListType(t) { ret false }
+	slot, found = s.locals[receiver.text]
+	if !found or s.referenceSlots[slot] != t { ret false }
+	_, borrowed = s.borrowedReferenceSlots[slot]
+	ret !borrowed and arm64StableListReadIndex(n.parts[1], s, 0)
+}
+
+// The owning destination slot remains live across these side-effect-free
+// integer values. Indexed values must satisfy the existing read lifetime proof.
+fn arm64StableListStoreValue(n:Node, s:Arm64State, depth:int64) bool
+{
+	if depth > 8 { ret false }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64StableListStoreValue(n.parts[0], s, depth + 1) }
+	if n.kind == N.Index { ret arm64BorrowLocalListRead(n, arm64ExprType(n, s), s) }
+	ret arm64StableListReadIndex(n, s, depth)
+}
+
+fn arm64BorrowLocalListStore(n:Node, element:SType, s:Arm64State) bool
+{
+	if n.kind != N.Assign or len(n.parts) != 2 or s.currentSignature == nil or s.currentSignature.unsafe { ret false }
+	ret arm64BorrowLocalListRead(n.parts[0], element, s) and arm64StableListStoreValue(n.parts[1], s, 0)
+}
+
+// Literal integer values cannot replace the local that keeps the list alive.
+// Preserve the ordinary call reference for expressions, indexed owners and TSAN.
+fn arm64BorrowLiteralAppend(n:Node, elementType:SType, s:Arm64State) bool
+{
+	if s.tsanUserFunction or n.parts[1].kind != N.IntLit or !arm64IntegerType(elementType) { ret false }
+	receiver = n.parts[0]
+	if receiver.kind == N.Name { ret arm64LocalNodeType(receiver, s) != nil }
+	if receiver.kind != N.Member or len(receiver.parts) != 1 { ret false }
+	owner = receiver.parts[0]
+	ret owner.kind == N.Name and arm64LocalNodeType(owner, s) != nil and arm64ClassType(arm64ExprType(owner, s), s)
+}

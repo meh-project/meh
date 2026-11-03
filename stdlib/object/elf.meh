@@ -1,0 +1,181 @@
+@mod object
+
+class elfSection
+{
+	kind:int64
+	flags:uint64
+	offset:int64
+	size:int64
+	link:int64
+	entry:int64
+}
+
+fn elfSectionAt(r:objectReader, at:int64, wide:bool) elfSection
+{
+	s = new elfSection
+	s.kind = r.n(at + 4, 4)
+	if wide
+	{
+		s.flags = r.u(at + 8, 8)
+		s.offset = r.n(at + 24, 8)
+		s.size = r.n(at + 32, 8)
+		s.link = r.n(at + 40, 4)
+		s.entry = r.n(at + 56, 8)
+	}
+	else
+	{
+		s.flags = r.u(at + 8, 4)
+		s.offset = r.n(at + 16, 4)
+		s.size = r.n(at + 20, 4)
+		s.link = r.n(at + 24, 4)
+		s.entry = r.n(at + 36, 4)
+	}
+	ret s
+}
+
+fn elfNullSymbol(r:objectReader, at:int64, width:int64) bool
+{
+	if !r.span(at, width) { ret false }
+	for i = 0; i < width; i += 1
+	{
+		if r.data[at + i] != 0 { r.fail("invalid ELF null symbol"); ret false }
+	}
+	ret true
+}
+
+fn parseELF(r:objectReader, o:Object)
+{
+	o.format = FormatELF
+	cls = r.n(4, 1)
+	if cls != 1 and cls != 2 { r.fail("unsupported ELF class"); ret }
+	if r.n(5, 1) != 1 { r.fail("unsupported ELF endianness"); ret }
+	if r.n(6, 1) != 1 or r.n(20, 4) != 1 { r.fail("invalid ELF version"); ret }
+	fileType = r.n(16, 2)
+	if fileType < 1 or fileType > 3 { r.fail("unsupported ELF file type"); ret }
+	wide = cls == 2
+	o.bits = cls * 32
+	o.machine = r.n(18, 2)
+	header:int64 = 52
+	sh:int64 = 32
+	shsize:int64 = 46
+	width:int64 = 40
+	if wide { header = 64; sh = 40; shsize = 58; width = 64 }
+	if !r.span(0, header) { ret }
+	if r.n(shsize - 6, 2) != header { r.fail("invalid ELF header size"); ret }
+	segments = elfPrograms(r, wide)
+	if r.err != nil { ret }
+	offset = r.n(sh, cls * 4)
+	entry = r.n(shsize, 2)
+	count = r.n(shsize + 2, 2)
+	strTabIndex = r.n(shsize + 4, 2)
+	if offset == 0
+	{
+		if count != 0 or strTabIndex != 0 { r.fail("missing ELF section table") }
+		else { elfDynamic(r, o, segments, wide) }
+		ret
+	}
+	if entry != width or !r.span(offset, entry) { r.fail("invalid ELF section header size"); ret }
+	first = elfSectionAt(r, offset, wide)
+	if first.kind != 0 { r.fail("ELF section zero is not null"); ret }
+	if count == 0 { count = first.size }
+	if count == 0 { r.fail("invalid extended ELF section count"); ret }
+	if strTabIndex == 0xffff { strTabIndex = first.link }
+	if strTabIndex >= count { r.fail("invalid ELF section-name table index"); ret }
+	if !r.table(offset, count, entry) { ret }
+	sections = new([]elfSection)
+	for i = 0; i < count; i += 1
+	{
+		s = elfSectionAt(r, offset + i * entry, wide)
+		if s.kind != 8 and s.kind != 0 { r.span(s.offset, s.size) }
+		append(sections, s)
+	}
+	if r.err != nil { ret }
+	// Decode section names from the section-header string table so a consumer
+	// can locate a named section (for example a shared-library ABI contract).
+	if strTabIndex > 0
+	{
+		strTab = sections[strTabIndex]
+		if strTab.kind != 3 or (strTab.flags & uint64(0x800)) != 0
+		{ r.fail("invalid or compressed ELF section-name table"); ret }
+		if !elfStringContents(r, strTab.offset, strTab.size) { ret }
+		for i = 0; i < count; i += 1
+		{
+			nameOffset = r.n(offset + i * entry, 4)
+			name = elfStringAt(r, strTab.offset, strTab.size, nameOffset)
+			if r.err != nil { ret }
+			if i == 0 { continue }
+			sectionNameEntry = new Section
+			sectionNameEntry.name = name
+			sectionNameEntry.offset = sections[i].offset
+			sectionNameEntry.size = sections[i].size
+			sectionNameEntry.kind = KindData
+			if sections[i].kind == 8 { sectionNameEntry.kind = KindBSS }
+			else if (sections[i].flags & uint(4)) != 0 { sectionNameEntry.kind = KindText }
+			append(o.sections, sectionNameEntry)
+		}
+	}
+	else
+	{
+		for i = 0; i < count; i += 1
+		{
+			if r.n(offset + i * entry, 4) != 0 { r.fail("ELF section name has no string table"); ret }
+		}
+	}
+	for section = sections
+	{
+		if section.kind != 2 and section.kind != 11 { continue }
+		minimum:int64 = 16
+		if wide { minimum = 24 }
+		if section.entry != minimum or section.size < minimum or section.size % minimum != 0 or section.link >= count
+		{
+			r.fail("invalid ELF symbol table"); ret
+		}
+		strings = sections[section.link]
+		if strings.kind != 3 or (strings.flags & uint64(0x800)) != 0
+		{
+			r.fail("invalid ELF string table"); ret
+		}
+		if !elfStringContents(r, strings.offset, strings.size) { ret }
+		if !elfNullSymbol(r, section.offset, minimum) { ret }
+		for at = section.offset + minimum; at < section.offset + section.size; at += minimum
+		{
+			symbolEntry = new Symbol
+			symbolEntry.name = elfStringAt(r, strings.offset, strings.size, r.n(at, 4))
+			info:int64 = 0
+			index:int64 = 0
+			if wide
+			{
+				info = r.n(at + 4, 1)
+				index = r.n(at + 6, 2)
+				symbolEntry.value = r.u(at + 8, 8)
+				symbolEntry.size = r.u(at + 16, 8)
+			}
+			else
+			{
+				symbolEntry.value = r.u(at + 4, 4)
+				symbolEntry.size = r.u(at + 8, 4)
+				info = r.n(at + 12, 1)
+				index = r.n(at + 14, 2)
+			}
+			if index == 0xffff { r.fail("extended ELF symbol indexes are unsupported"); ret }
+			symbolEntry.external = (info >> 4) == 1 or (info >> 4) == 2 or (info >> 4) == 10
+			symbolEntry.weak = (info >> 4) == 2
+			symbolEntry.defined = index != 0
+			if index == 0 { symbolEntry.kind = KindUndefined }
+			else if index == 0xfff1 { symbolEntry.kind = KindAbsolute }
+			else if index == 0xfff2 { symbolEntry.kind = KindCommon }
+			else if index >= count { r.fail("invalid ELF symbol section"); ret }
+			else
+			{
+				sec = sections[index]
+				if (info & 15) == 4 { symbolEntry.kind = KindFile }
+				else if (info & 15) == 3 { symbolEntry.kind = KindSection }
+				else if (info & 15) == 2 or (info & 15) == 10 or (sec.flags & uint(4)) != 0 { symbolEntry.kind = KindText }
+				else if sec.kind == 8 { symbolEntry.kind = KindBSS }
+				else { symbolEntry.kind = KindData }
+			}
+			if r.err != nil { ret }
+			objectAppend(r, o, symbolEntry)
+		}
+	}
+}

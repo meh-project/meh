@@ -1,0 +1,365 @@
+@mod compiler
+@dot syntax
+
+// AnyCollectionIdentity normalises built-in aliases retained in collection/channel names,
+// so boxes identify byte/uint8 and int/int64 as the same payload type.
+fn AnyCollectionIdentity(t:SType) string
+{
+	parts = Split(t.name, ":")
+	for i = 0; i < len(parts); i += 1
+	{
+		part = irTypeFromName(parts[i])
+		if part.kind == TK.Int or part.kind == TK.UInt or part.kind == TK.Float { parts[i] = typeName(part) }
+	}
+	ret Join(parts, ":")
+}
+
+// AnyTypeIdentity is shared by both object backends and conformance metadata.
+fn AnyTypeIdentity(t:SType, structs:map[string]StructInfo, importedTypes:map[string]string, id:AbiIdentity) string
+{
+	if t.kind == TK.List or t.kind == TK.Map or t.kind == TK.Set or t.kind == TK.Chan { ret AnyCollectionIdentity(t) }
+	if t.kind == TK.Struct or (t.kind == TK.Interface and t.name != "any" and !HasPrefix(t.name, "fn:"))
+	{
+		identity, imported = importedTypes[t.name]
+		if !imported
+		{
+			identity = abiTypeId(id, t.name)
+			info = structs[t.name]
+			if info != nil and info.isClass { identity = abiHandleTypeId(id, t.name) }
+			if t.kind == TK.Interface { identity = abiInterfaceTypeId(id, t.name) }
+		}
+		info = structs[t.name]
+		if t.kind == TK.Struct and info != nil and !info.isClass
+		{
+			layout, reason = abiTypeLayout(structs, id, t.name, new(map[string]bool), new(map[string]AbiType))
+			if len(reason) == 0 { identity += ":" + layout.hash }
+		}
+		ret identity
+	}
+	ret typeName(t)
+}
+
+extend class IrGen
+{
+	fn anyTypeIdentity(t:SType) string
+	{
+		ret AnyTypeIdentity(t, self.structs, self.dynlibTypeIds, self.abiIdentity())
+	}
+
+	fn anyItab(t:SType) string
+	{
+		nameOfValue = self.anyTypeIdentity(t)
+		key = "any/" + nameOfValue
+		existing, has = self.itabs[key]
+		if has { ret existing }
+		name = "@itab.any." + len(self.itabs).str()
+		self.itabs[key] = name
+		append(self.globals, self.irName(name) + " = private constant [2 x ptr] [ptr @mehfn.anyBoxRelease, ptr " + self.stringLiteral(nameOfValue) + "], align 8")
+		ret name
+	}
+
+	fn anyBoxDescriptor(v:ExprValue) string
+	{
+		if v.typ.kind == TK.Struct and self.structIsClass(v.typ)
+		{
+			present = self.temp()
+			self.emit("  " + present + " = icmp ne ptr " + v.value + ", null")
+			descriptor = self.interfaceDescriptor(v.typ.name)
+			value = self.temp()
+			self.emit("  " + value + " = select i1 " + present + ", ptr " + descriptor + ", ptr null")
+			ret value
+		}
+		if v.typ.kind != TK.Interface { ret "null" }
+		data = self.temp()
+		self.emit("  " + data + " = extractvalue %meh.iface " + v.value + ", 0")
+		present = self.temp()
+		self.emit("  " + present + " = icmp ne ptr " + data + ", null")
+		start = self.currentBlock
+		check = self.newLabel("any.descriptor")
+		done = self.newLabel("any.descriptor.done")
+		self.emit("  br i1 " + present + ", label %" + check + ", label %" + done)
+		self.emitBlock(check)
+		table = self.temp()
+		self.emit("  " + table + " = extractvalue %meh.iface " + v.value + ", 1")
+		slot = self.temp()
+		self.emit("  " + slot + " = getelementptr ptr, ptr " + table + ", i64 " + (1 + self.ifaceMethodCount(v.typ.name)).str())
+		descriptor = self.temp()
+		self.emit("  " + descriptor + " = load ptr, ptr " + slot + ", align 8")
+		self.emit("  br label %" + done)
+		self.emitBlock(done)
+		value = self.temp()
+		self.emit("  " + value + " = phi ptr [ null, %" + start + " ], [ " + descriptor + ", %" + check + " ]")
+		ret value
+	}
+
+	// The table belongs to the image which boxed the value. Its address is
+	// private to that image; compare the stable identity in slot one instead.
+	fn anyTypeMatches(table:string, expected:SType) string
+	{
+		want = self.anyItab(expected)
+		present = self.temp()
+		self.emit("  " + present + " = icmp ne ptr " + table + ", null")
+		safe = self.temp()
+		self.emit("  " + safe + " = select i1 " + present + ", ptr " + table + ", ptr " + self.irName(want))
+		slot = self.temp()
+		self.emit("  " + slot + " = getelementptr ptr, ptr " + safe + ", i64 1")
+		identity = self.temp()
+		self.emit("  " + identity + " = load ptr, ptr " + slot + ", align 8")
+		left = self.temp()
+		self.emit("  " + left + " = ptrtoint ptr " + identity + " to i64")
+		right = self.temp()
+		self.emit("  " + right + " = ptrtoint ptr " + self.stringLiteral(self.anyTypeIdentity(expected)) + " to i64")
+		cmp = self.temp()
+		self.emit("  " + cmp + " = call i32 @mehfn.strCmp(i64 " + left + ", i64 " + right + ")")
+		equal = self.temp()
+		self.emit("  " + equal + " = icmp eq i32 " + cmp + ", 0")
+		result = self.temp()
+		self.emit("  " + result + " = and i1 " + present + ", " + equal)
+		ret result
+	}
+
+	fn copyAssertedStruct(value:string, matches:string, t:SType) string
+	{
+		good = self.newLabel("any.struct.good")
+		bad = self.newLabel("any.struct.bad")
+		done = self.newLabel("any.struct.done")
+		self.emit("  br i1 " + matches + ", label %" + good + ", label %" + bad)
+		self.emitBlock(good)
+		copied = self.copyStructValue(value, t.name)
+		copyEnd = self.currentBlock
+		self.emit("  br label %" + done)
+		self.emitBlock(bad)
+		zero = "null"
+		if !self.structs[t.name].isVariant { zero = self.zeroStructValue(t.name) }
+		zeroEnd = self.currentBlock
+		self.emit("  br label %" + done)
+		self.emitBlock(done)
+		result = self.temp()
+		self.emit("  " + result + " = phi ptr [ " + copied + ", %" + copyEnd + " ], [ " + zero + ", %" + zeroEnd + " ]")
+		ret result
+	}
+	fn interfaceItab(interfaceName:string, className:string) string
+	{
+		key = interfaceName + "/" + className
+		existing, has = self.itabs[key]
+		if has
+		{
+			ret existing
+		}
+		name = "@itab." + interfaceName + "." + className
+		self.itabs[key] = name
+		entries = "[ptr @" + className + "_dealloc"
+		iface, hasIface = self.interfaces[interfaceName]
+		if hasIface
+		{
+			// Interface methods are stored in a map; iterate in a stable order
+			// by collecting then sorting method names.
+			names = new([]string)
+			for mname, _ = iface.methods
+			{
+				append(names, mname)
+			}
+			names = SortStrings(names)
+			for i = 0; i < len(names); i += 1
+			{
+				target = self.manualInterfaceOwnershipAdapter(interfaceName, className, names[i], iface.methods[names[i]])
+				if len(target) == 0 { target = self.irName("@" + className + "_" + names[i]) }
+				entries = entries + ", ptr " + target
+			}
+		}
+		else if StrHasPrefix(interfaceName, "fn:")
+		{
+			// A synthesised function type: its single method is invoke.
+			entries = entries + ", ptr @" + className + "_invoke"
+		}
+		entries = entries + ", ptr " + self.interfaceDescriptor(className) + "]"
+		append(self.globals, self.irName(name) + " = private unnamed_addr constant [" + (2 + self.ifaceMethodCount(interfaceName)).str() + " x ptr] " + entries + ", align 8")
+		ret name
+	}
+
+	fn ifaceMethodCount(interfaceName:string) int64
+	{
+		if StrHasPrefix(interfaceName, "fn:")
+		{
+			ret 1
+		}
+		iface, has = self.interfaces[interfaceName]
+		if !has
+		{
+			ret 0
+		}
+		ret self.ifaceMethodNames(interfaceName).len()
+	}
+
+	fn ifaceMethodNames(interfaceName:string) []string
+	{
+		names = new([]string)
+		iface, has = self.interfaces[interfaceName]
+		if !has
+		{
+			ret names
+		}
+		for mname, _ = iface.methods
+		{
+			append(names, mname)
+		}
+		ret SortStrings(names)
+	}
+
+	// ifaceMethodIndex returns the index of a method in the interface's sorted
+	// method list (matching interfaceItab), or -1 if absent.
+	fn ifaceMethodIndex(interfaceName:string, methodName:string) int64
+	{
+		names = self.ifaceMethodNames(interfaceName)
+		for i = 0; i < len(names); i += 1
+		{
+			if names[i] == methodName
+			{
+				ret i
+			}
+		}
+		ret -1
+	}
+
+	// emitInterfaceRetain retains the data object of an interface value.
+	fn emitInterfaceRetain(ifaceValue:string)
+	{
+		d = self.temp()
+		self.emit("  " + d + " = extractvalue %meh.iface " + ifaceValue + ", 0")
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + d + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+	}
+
+	// genLambda emits a closure value: allocate the synthesised closure class
+	// (n.text2 holds the class name), copy each captured field from the
+	// enclosing variable, and box it into the fn: interface. The fn type is
+	// encoded from the lambda's parameter and result types.
+	fn genLambda(n:Node) ExprValue
+	{
+		className = n.text2
+		params = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			append(params, ty)
+		}
+		results = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(results, n.more[i].text)
+		}
+		fnType = "fn:"
+		for i = 0; i < len(params); i += 1
+		{
+			if i > 0
+			{
+				fnType = fnType + ";"
+			}
+			fnType = fnType + params[i]
+		}
+		fnType = fnType + ">"
+		for i = 0; i < len(results); i += 1
+		{
+			if i > 0
+			{
+				fnType = fnType + ";"
+			}
+			fnType = fnType + results[i]
+		}
+		info, has = self.structs[className]
+		if !has
+		{
+			ret new ExprValue("null", makeType(TK.Void))
+		}
+		raw = self.temp()
+		self.emit("  " + raw + " = call i64 @mehfn.classAlloc(i64 ptrtoint (ptr getelementptr (%" + className + ", ptr null, i32 1) to i64))")
+		sz = self.temp()
+		self.emit("  " + sz + " = inttoptr i64 " + raw + " to ptr")
+		self.trackPoolValue(new ExprValue(sz, new SType(TK.Struct, 0, className)), new SType(TK.Struct, 0, className))
+		for i = 0; i < len(info.fieldNames); i += 1
+		{
+			fname = info.fieldNames[i]
+			ft = info.fields[i].typ
+			fld = self.temp()
+			self.emit("  " + fld + " = getelementptr inbounds nuw %" + className + ", ptr " + sz + ", i32 0, i32 " + (i + 1).str())
+			self.storeZero(fld, ft)
+			_, hasSlot = self.slots[fname]
+			if hasSlot
+			{
+				src = self.temp()
+				self.emit("  " + src + " = load " + self.llvmType(ft) + ", ptr " + self.slot(fname) + ", align 8")
+				if self.isManagedTuple(ft) { src = self.secureManagedTuple(src, ft) }
+				else if self.isValueStruct(ft) { src = self.copyStructValue(src, ft.name) }
+				self.emit("  store " + self.llvmType(ft) + " " + src + ", ptr " + fld + ", align 8")
+				if ft.kind == TK.Str
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + src + " to i64")
+					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+				}
+				else if ft.kind == TK.Interface
+				{
+					self.emitInterfaceRetain(src)
+				}
+				else if ft.kind == TK.List
+				{
+					ia = self.temp()
+					self.emit("  " + ia + " = ptrtoint ptr " + src + " to i64")
+					self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+				}
+				else if ft.kind == TK.Map
+				{
+					ma = self.temp()
+					self.emit("  " + ma + " = ptrtoint ptr " + src + " to i64")
+					self.emit("  call void @mehfn.mapRetain(i64 " + ma + ")")
+				}
+				else if ft.kind == TK.Set
+				{
+					sa = self.temp()
+					self.emit("  " + sa + " = ptrtoint ptr " + src + " to i64")
+					self.emit("  call void @mehfn.setRetain(i64 " + sa + ")")
+				}
+				else if ft.kind == TK.Struct and !self.isValueStruct(ft)
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + src + " to i64")
+					self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+				}
+			}
+		}
+		f = self.materializeInterface(sz, className, fnType)
+		ev = new ExprValue(f, new SType(TK.Interface, 0, fnType))
+		ev.owned = true
+		ret ev
+	}
+
+	// genFnref emits a bare function name as a value: box the synthesised
+	// __fnref_<name> adapter (a field-less class whose invoke calls the fn).
+	fn genFnref(fnName:string, fnType:string) ExprValue
+	{
+		className = "__fnref_" + fnName
+		info, has = self.structs[className]
+		if !has
+		{
+			ret new ExprValue("null", makeType(TK.Void))
+		}
+		raw = self.temp()
+		self.emit("  " + raw + " = call i64 @mehfn.classAlloc(i64 ptrtoint (ptr getelementptr (%" + className + ", ptr null, i32 1) to i64))")
+		sz = self.temp()
+		self.emit("  " + sz + " = inttoptr i64 " + raw + " to ptr")
+		self.trackPoolValue(new ExprValue(sz, new SType(TK.Struct, 0, className)), new SType(TK.Struct, 0, className))
+		f = self.materializeInterface(sz, className, fnType)
+		ev = new ExprValue(f, new SType(TK.Interface, 0, fnType))
+		ev.owned = true
+		ret ev
+	}
+
+	// genRecv emits a channel receive: mehfn.chanRecv fills an alloca slot and
+	// reports true when a value was received, false when the channel is closed.
+}

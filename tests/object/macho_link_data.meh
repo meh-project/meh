@@ -1,0 +1,182 @@
+@inc macho
+@inc macholink
+@inc os
+@inc strings
+@inc test
+
+fn dataReloc(kind:int64, length:int64) macho.Relocation
+{
+	r = new macho.Relocation
+	r.kind = kind; r.length = length; r.external = true
+	r.pcRelative = kind == macho.RelocPointerToGOT
+	ret r
+}
+
+fn testAppleDataRelocations(t:test.Tester)
+{
+	text, e = os.Readfile(os.Envstr("MEH_MACHO_LINK_DATA", ""))
+	if e != nil { t.fail(e.str()); ret }
+	objectBytes, e = os.ReadfileBytes(os.Envstr("MEH_MACHO_LINK_OBJECT", ""))
+	if e != nil { t.fail(e.str()); ret }
+	unit, e = macholink.DecodeUnit("input.o", objectBytes)
+	if e != nil { t.fail(e.str()); ret }
+	input = unit.object
+	providerBytes, e = os.ReadfileBytes(os.Envstr("MEH_MACHO_LINK_PROVIDER", ""))
+	if e != nil { t.fail(e.str()); ret }
+	provider, e = macholink.DecodeUnit("provider.o", providerBytes)
+	if e != nil { t.fail(e.str()); ret }
+	section:macho.Section = nil
+	sectionIndex:int64 = -1
+	for index, s = input.sections { if s.segment == "__DATA" and s.name == "__data" { section = s; sectionIndex = index } }
+	if section == nil { t.fail("data section missing"); ret }
+	targets = new([]uint64)
+	for _ = section.relocations { append(targets, uint64(0)) }
+	sectionAddress = uint64(0)
+	textAddress = uint64(0)
+	allocations = new macholink.RelocationAllocations
+	expectedOffsets = new([]int64)
+	expectedWidths = new([]int64)
+	expectedValues = new([]uint64)
+	count:int64 = 0
+	for line = strings.SplitLines(text)
+	{
+		if len(line) == 0 { continue }
+		fields = strings.Split(line, " ")
+		if len(fields) != 8 { t.fail("invalid data relocation fixture"); ret }
+		values = new([]int64)
+		for field = fields
+		{
+			value, ok = parseInt(field)
+			if !ok { t.fail("invalid data relocation number"); ret }
+			append(values, value)
+		}
+		first:macho.Relocation = nil
+		second:macho.Relocation = nil
+		for index, relocation = section.relocations
+		{
+			if relocation.offset != values[7] or relocation.kind != values[0] { continue }
+			first = relocation
+			targets[index] = uint64(values[4])
+			if relocation.kind == macho.RelocPointerToGOT { allocations.got[macholink.RelocationSymbolKey(0, relocation.target)] = uint64(values[4]) }
+			if relocation.kind == macho.RelocSubtractor and index + 1 < len(section.relocations) { second = section.relocations[index + 1] }
+			if second != nil { targets[index + 1] = uint64(values[5]) }
+			break
+		}
+		if first == nil or first.length != values[1] { t.fail("expected object relocation missing"); ret }
+		resolved, re = macholink.ResolveRelocation(first, second, uint64(values[2]), uint64(values[3]), uint64(values[4]), uint64(values[5]))
+		if re != nil { t.fail(re.str()); continue }
+		t.expect(resolved == uint64(values[6]), "Apple ld data relocation case " + count.str())
+		sectionAddress = uint64(values[3] - values[7])
+		if first.kind == macho.RelocSubtractor and first.length == 3 { textAddress = uint64(values[4]) }
+		append(expectedOffsets, values[7]); append(expectedWidths, int64(1) << values[1]); append(expectedValues, uint64(values[6]))
+		count += 1
+	}
+	t.expect(count == 5, "all Apple data cases compared")
+	units = [unit, provider]
+	plan, pe = macholink.PlanSections(units)
+	if pe != nil { t.fail(pe.str()); ret }
+	layout = new macholink.SegmentPlan
+	for name = ["__TEXT", "__DATA"]
+	{
+		segment = new macholink.SegmentPlacement; segment.name = name; segment.virtualSize = uint64(0x100000)
+		for index, merged = plan.sections
+		{
+			if merged.segment != name { continue }
+			placed = new macholink.PlacedSection; placed.index = index
+			if name == "__TEXT" { placed.address = textAddress } else { placed.address = sectionAddress }
+			append(segment.sections, placed)
+		}
+		append(layout.segments, segment)
+	}
+	inputs, pe = macholink.AddressInputs(units, plan, layout)
+	if pe != nil { t.fail(pe.str()); ret }
+	resolution, pe = macholink.ResolveSymbols(units, new([]string))
+	if pe != nil { t.fail(pe.str()); ret }
+	actualTargets, pe = macholink.ResolveSectionTargets(inputs, resolution, 0, sectionIndex, new(map[string]uint64), allocations)
+	if pe != nil { t.fail(pe.str()); ret }
+	for index, target = targets { t.expect(actualTargets[index] == target, "derived target matches Apple ld") }
+	patched, pe = macholink.ApplySectionRelocations(section, sectionAddress, actualTargets)
+	if pe != nil { t.fail(pe.str()); ret }
+	for index, offset = expectedOffsets
+	{
+		value = uint64(0)
+		for i = 0; i < expectedWidths[index]; i += 1 { value |= uint64(patched[offset + i]) << (i * 8) }
+		t.expect(value == expectedValues[index], "patched section matches Apple ld")
+	}
+	t.expect(section.data[0] == byte(8), "input section remains unchanged")
+}
+
+fn testRelocationPairs(t:test.Tester)
+{
+	first = dataReloc(macho.RelocAddend, 2)
+	first.external = false; first.target = 8
+	second = dataReloc(macho.RelocPageOff12, 2)
+	value, e = macholink.ResolveRelocation(first, second, uint64(0x91000000), uint64(0x1000), 0, uint64(0x2340))
+	t.expect(e == nil and value == uint64(0x910d2000), "ADDEND pair patches instruction")
+	second.offset = 4
+	_, e = macholink.ResolveRelocation(first, second, uint64(0x91000000), uint64(0x1000), 0, uint64(0x2340))
+	t.expect(e != nil, "mismatched pair offsets rejected")
+	first = dataReloc(macho.RelocSubtractor, 2)
+	second = dataReloc(macho.RelocUnsigned, 2)
+	value, e = macholink.ResolveRelocation(first, second, 0, 0, 0, uint64(0x100000000))
+	t.expect(e == nil and value == 0, "32-bit subtractor matches Apple ld truncation")
+	first = dataReloc(macho.RelocUnsigned, 2)
+	_, e = macholink.ResolveRelocation(first, nil, 0, 0, 0, 0)
+	t.expect(e != nil, "32-bit pointer rejected")
+	first = dataReloc(macho.RelocPointerToGOT, 2)
+	value, e = macholink.ResolveRelocation(first, nil, 4, uint64(0x8000), uint64(0x4000), 0)
+	t.expect(e == nil and value == uint64(0xffffc000), "pointer-to-GOT ignores in-place bytes")
+	section = new macho.Section("__TEXT", "__text")
+	section.data = bytes(4); section.data[3] = byte(0x91)
+	first = dataReloc(macho.RelocAddend, 2); first.external = false; first.target = 8
+	second = dataReloc(macho.RelocPageOff12, 2)
+	append(section.relocations, first); append(section.relocations, second)
+	patched, pe = macholink.ApplySectionRelocations(section, uint64(0x1000), [uint64(0), uint64(0x2340)])
+	t.expect(pe == nil and patched[1] == byte(0x20) and patched[2] == byte(0x0d) and section.data[1] == 0, "section applies ADDEND pair without mutating input")
+	append(section.relocations, second)
+	_, pe = macholink.ApplySectionRelocations(section, uint64(0x1000), [uint64(0), uint64(0x2340), uint64(0x2340)])
+	t.expect(pe != nil and section.data[1] == 0, "overlapping relocation rejected without mutation")
+}
+
+fn testRelocationTargets(t:test.Tester)
+{
+	o = new macho.Object
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(32)
+	append(o.sections, section)
+	local = new macho.Symbol; local.name = "local"; local.kind = macho.SymbolSection; local.section = 1; local.value = 8
+	foreign = new macho.Symbol; foreign.name = "_foreign"; foreign.external = true; foreign.kind = macho.SymbolUndefined
+	append(o.symbols, local); append(o.symbols, foreign)
+	localSection = dataReloc(macho.RelocUnsigned, 3); localSection.external = false; localSection.target = 1
+	localSymbol = dataReloc(macho.RelocUnsigned, 3); localSymbol.target = 0
+	branch = dataReloc(macho.RelocBranch26, 2); branch.target = 1
+	got = dataReloc(macho.RelocGOTPage21, 2); got.target = 1
+	tlv = dataReloc(macho.RelocTLVPPage21, 2); tlv.target = 1
+	external = dataReloc(macho.RelocUnsigned, 3); external.target = 1
+	addend = dataReloc(macho.RelocAddend, 2); addend.external = false; addend.target = -8
+	for r = [localSection, localSymbol, branch, got, tlv, external, addend] { append(section.relocations, r) }
+	unit = new macholink.Unit("synthetic.o", o)
+	inputs = new macholink.AddressedInputs; inputs.units = [unit]
+	bases = new macholink.InputSectionBases; bases.input = [uint64(0x1000)]; bases.output = [uint64(0x5000)]
+	append(inputs.sections, bases)
+	resolution, e = macholink.ResolveSymbols([unit], new([]string)); if e != nil { t.fail(e.str()); ret }
+	allocations = new macholink.RelocationAllocations
+	key = macholink.RelocationSymbolKey(0, 1)
+	allocations.branches[key] = uint64(0x6000); allocations.got[key] = uint64(0x7000)
+	allocations.tlv[key] = uint64(0x8000); allocations.externals[key] = uint64(0)
+	targets, e = macholink.ResolveSectionTargets(inputs, resolution, 0, 0, new(map[string]uint64), allocations)
+	if e != nil { t.fail(e.str()); ret }
+	t.expect(len(targets) == 7 and targets[0] == uint64(0x4000) and targets[1] == uint64(0x5008), "local section and local symbol targets")
+	t.expect(targets[2] == uint64(0x6000) and targets[3] == uint64(0x7000) and targets[4] == uint64(0x8000), "branch GOT and TLVP allocations")
+	t.expect(targets[5] == 0 and targets[6] == 0, "zero-valued external and ADDEND retained")
+	bases.input[0] = uint64(0x6000)
+	localKey = macholink.RelocationSymbolKey(0, 0)
+	branch.target = 0; allocations.branches[localKey] = uint64(0x6660)
+	targets, e = macholink.ResolveSectionTargets(inputs, resolution, 0, 0, new(map[string]uint64), allocations)
+	t.expect(e == nil and targets[0] == uint64(0xfffffffffffff000) and targets[2] == uint64(0x6660), "negative section delta and branch-island override")
+	delete(allocations.branches, localKey)
+	targets, e = macholink.ResolveSectionTargets(inputs, resolution, 0, 0, new(map[string]uint64), allocations)
+	t.expect(e == nil and targets[2] == uint64(0x5008), "branch without island uses object definition")
+	delete(allocations.got, key)
+	_, e = macholink.ResolveSectionTargets(inputs, resolution, 0, 0, new(map[string]uint64), allocations)
+	t.expect(e != nil, "missing GOT allocation diagnosed")
+}

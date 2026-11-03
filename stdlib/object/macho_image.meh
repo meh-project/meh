@@ -1,0 +1,148 @@
+@mod object
+
+// MachOImageField retains a named numeric load-command operand.
+class MachOImageField { name:string; value:uint64 }
+
+// MachOImageCommand indexes a complete load command, including unknown kinds.
+// Unknown payload bytes remain available through offset/size in the input.
+class MachOImageCommand
+{
+	kind:int64
+	offset:int64
+	size:int64
+	name:string
+	recognised:bool
+	fields:[]MachOImageField
+	fn init() { self.fields = new([]MachOImageField) }
+}
+
+// MachOImageData locates a named stream or fixed payload in the original input.
+class MachOImageData { name:string; offset:int64; size:int64 }
+
+// MachOImageSection preserves virtual extents, zero-fill storage, relocations
+// and all three reserved section operands. File bytes are not copied.
+class MachOImageSection
+{
+	name:string
+	segment:string
+	address:uint64
+	size:uint64
+	fileOffset:int64
+	alignment:int64
+	flags:int64
+	relocationOffset:int64
+	relocationCount:int64
+	reserved1:int64
+	reserved2:int64
+	reserved3:int64
+	zeroFill:bool
+	// dSYM companion sections can describe runtime addresses without bytes.
+	fileBacked:bool
+}
+
+// MachOImageSegment retains load-command order, which defines dyld ordinals.
+class MachOImageSegment
+{
+	name:string
+	address:uint64
+	memorySize:uint64
+	fileOffset:int64
+	fileSize:int64
+	maximumProtection:int64
+	initialProtection:int64
+	flags:int64
+	sections:[]MachOImageSection
+	fn init() { self.sections = new([]MachOImageSection) }
+}
+
+// MachOImageSymbol retains native nlist fields, including STABS and private
+// visibility. Indirect targets are decoded strings; values retain all 64 bits.
+class MachOImageSymbol
+{
+	name:string
+	type:int64
+	section:int64
+	descriptor:int64
+	value:uint64
+	target:string
+}
+
+// MachOImage indexes a thin, little-endian ARM64 executable, dylib or dSYM. Sections
+// and symbols retain file order; section numbers are one-based across segments.
+class MachOImage
+{
+	machine:int64
+	subtype:int64
+	fileType:int64
+	flags:int64
+	commands:[]MachOImageCommand
+	segments:[]MachOImageSegment
+	sections:[]MachOImageSection
+	symbols:[]MachOImageSymbol
+	exports:[]MachOExport
+	dependencies:[]MachODylibDependency
+	rebases:[]MachORebase
+	bindings:[]MachOBinding
+	strongDefinitions:[]string
+	unwind:MachOUnwindInfo
+	data:[]MachOImageData
+	fn init()
+	{
+		self.commands = new([]MachOImageCommand); self.segments = new([]MachOImageSegment)
+		self.sections = new([]MachOImageSection); self.symbols = new([]MachOImageSymbol); self.data = new([]MachOImageData)
+		self.exports = new([]MachOExport)
+		self.dependencies = new([]MachODylibDependency); self.rebases = new([]MachORebase)
+		self.bindings = new([]MachOBinding); self.strongDefinitions = new([]string)
+	}
+}
+
+fn machoImageField(command:MachOImageCommand, name:string, value:uint64)
+{
+	field = new MachOImageField; field.name = name; field.value = value; append(command.fields, field)
+}
+
+fn machoImageData(r:objectReader, image:MachOImage, name:string, offset:int64, size:int64)
+{
+	if !r.span(offset, size) { ret }
+	stream = new MachOImageData; stream.name = name; stream.offset = offset; stream.size = size; append(image.data, stream)
+}
+
+// ParseMachOImage validates and indexes the image container, native symbol
+// records, exports, classic dyld fixups and compact unwind. Other payloads
+// retain file extents.
+// Unsupported load commands are retained explicitly, never silently dropped.
+fn ParseMachOImage(data:[]byte) MachOImage, error
+{
+	ret ParseMachOImageLimit(data, MaxObjectBytes)
+}
+
+// ParseMachOImageLimit accepts an explicit bound, including for signed images
+// whose signature grows past the linker's unsigned output limit.
+fn ParseMachOImageLimit(data:[]byte, limit:int64) MachOImage, error
+{
+	if limit < 0 or len(data) > limit { ret nil, objectError("input limit exceeded") }
+	r = new objectReader; r.data = data
+	if !r.span(0, 32) { ret nil, r.err }
+	if r.n(0, 4) != 0xfeedfacf or r.n(4, 4) != 0x100000c { ret nil, objectError("expected a thin little-endian ARM64 Mach-O image") }
+	image = new MachOImage; image.machine = r.n(4, 4); image.subtype = r.n(8, 4)
+	image.fileType = r.n(12, 4); image.flags = r.n(24, 4)
+	if image.fileType != 2 and image.fileType != 6 and image.fileType != 10 { ret nil, objectError("expected a Mach-O executable, dylib or dSYM") }
+	if r.n(28, 4) != 0 { ret nil, objectError("nonzero Mach-O header reserved field") }
+	count = r.n(16, 4); size = r.n(20, 4)
+	if !r.span(32, size) or count > size / 8 { ret nil, objectError("invalid Mach-O load-command extent") }
+	at:int64 = 32; seen = new(map[int64]bool)
+	for i = 0; i < count and r.err == nil; i += 1
+	{
+		if at > 32 + size - 8 { r.fail("truncated Mach-O load command"); break }
+		command = new MachOImageCommand; command.kind = r.n(at, 4); command.offset = at; command.size = r.n(at + 4, 4)
+		if command.size < 8 or command.size % 8 != 0 or command.size > 32 + size - at { r.fail("invalid Mach-O load-command size"); break }
+		machoImageCommand(r, image, command, seen); append(image.commands, command); at += command.size
+	}
+	if r.err == nil and at != 32 + size { r.fail("Mach-O load-command size mismatch") }
+	if r.err == nil { machoImageSymbols(r, image) }
+	if r.err == nil { machoImageExports(r, image) }
+	if r.err == nil { machoImageOpcodes(r, image) }
+	if r.err == nil { machoImageUnwind(r, image) }
+	if r.err != nil { ret nil, r.err }
+	ret image, nil
+}

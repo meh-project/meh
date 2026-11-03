@@ -1,0 +1,368 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+@inc appletools
+
+mut llvmResolved:map[string]string
+mut llvmVersions:map[string]string
+mut llvmCacheReady:bool = false
+
+fn llvmToolPath(name:string) string
+{
+	prefix, _ = Getenv("MEH_LLVM_PREFIX")
+	if len(prefix) > 0
+	{
+		tool = findSiblingTool(prefix + "/bin/clang", name)
+		if len(tool) > 0 { ret tool }
+	}
+	for root = ["/opt/homebrew/opt", "/usr/local/opt", "/usr/lib", "/usr/local/lib"]
+	{
+		for package = ["llvm", "lld"]
+		{
+			tool = findSiblingTool(root + "/" + package + "/bin/clang", name)
+			if len(tool) > 0 { ret tool }
+		}
+		entries, e = Readdir(root)
+		if e != nil { continue }
+		best = ""
+		bestVersion = -1
+		for entry = entries
+		{
+			if !HasPrefix(entry, "llvm-") and !HasPrefix(entry, "llvm@") and !HasPrefix(entry, "lld@") { continue }
+			offset = 5
+			if HasPrefix(entry, "lld@") { offset = 4 }
+			version, valid = parseInt(Substring(entry, offset, len(entry) - offset))
+			tool = findSiblingTool(root + "/" + entry + "/bin/clang", name)
+			if valid and version > bestVersion and len(tool) > 0 { best = tool; bestVersion = version }
+		}
+		if len(best) > 0 { ret best }
+	}
+	path, _ = Getenv("PATH")
+	for directory = Split(path, ":")
+	{
+		if len(directory) == 0 { directory = "." }
+		tool = findSiblingTool(directory + "/clang", name)
+		if len(tool) > 0 { ret tool }
+	}
+	ret ""
+}
+
+fn requiredLlvmTool(name:string, override:string, target:string) string
+{
+	if !llvmCacheReady
+	{
+		llvmResolved = new(map[string]string)
+		llvmVersions = new(map[string]string)
+		llvmCacheReady = true
+	}
+	key = name + "|" + override
+	cached, found = llvmResolved[key]
+	if found { ret cached }
+	path = ""
+	if len(override) > 0
+	{
+		if Contains(override, "/") { path = override }
+		else { path = findPathTool(override) }
+	}
+	else { path = llvmToolPath(name) }
+	version = ""
+	valid = false
+	base = Base(path)
+	if len(path) > 0 and base != "lld" and (!HasPrefix(base, "lld-") or HasPrefix(base, "lld-link"))
+	{
+		stdout, stderr, code, err = runCmd([path, "--version"])
+		version = stdout + stderr
+		valid = len(err) == 0 and code == "0"
+	}
+	if HasPrefix(name, "clang") { valid = valid and Contains(version, "clang") }
+	else if name == "ld.lld" { valid = valid and Contains(version, "LLD") and Contains(version, "GNU linkers") }
+	else if name == "ld64.lld" or name == "lld-link" or name == "wasm-ld"
+	{
+		valid = valid and Contains(version, "LLD") and (base == name or HasPrefix(base, name + "-"))
+	}
+	else { valid = valid and Contains(version, "LLVM") }
+	if name == "opt" or name == "llc" { valid = valid and supportedLlvmVersion(version) }
+	if !valid
+	{
+		diagnosticMessage("error: missing or rejected " + name + " '" + override + "' (resolved '" + path + "') for target '" + target + "'; install LLVM/LLD 23.1 or newer and set MEH_LLVM_PREFIX or PATH")
+		diagnosticExit(1)
+	}
+	// Keep symlink/parent components identical to the validated invocation.
+	path = requiredExecutable(name, path, target)
+	llvmResolved[key] = path
+	llvmVersions[path] = version
+	ret path
+}
+
+fn supportedLlvmVersion(version:string) bool
+{
+	for line = Split(version, "\n")
+	{
+		line = Trim(line)
+		fields = Split(line, "LLVM version ")
+		if len(fields) != 2 { continue }
+		parts = Split(fields[1], ".")
+		if len(parts) < 2 { ret false }
+		major, majorValid = parseInt(parts[0])
+		minor, minorValid = parseInt(parts[1])
+		ret majorValid and minorValid and (major > 23 or (major == 23 and minor >= 1))
+	}
+	ret false
+}
+
+fn findTool(name:string) string
+{
+	ret requiredLlvmTool(name, "", hostTriple())
+}
+
+fn findLinkCompiler() string
+{
+	ret requiredLlvmTool("clang++", "", hostTriple())
+}
+
+fn targetLinkerName(triple:string) string
+{
+	if len(triple) == 0 { triple = hostTriple() }
+	if HasPrefix(triple, "wasm") { ret "wasm-ld" }
+	if isAppleTarget(triple)
+	{
+		if isAppleHost() { ret "/usr/bin/ld" }
+		ret "ld64.lld"
+	}
+	if Contains(triple, "windows") { ret "lld-link" }
+	ret "ld.lld"
+}
+
+fn requiredLinker(triple:string, override:string) string
+{
+	name = targetLinkerName(triple)
+	if len(override) == 0 and isAppleHost() and isDarwinArm64Target(triple)
+	{
+		if currentBuildTools != nil and len(currentBuildTools.appleLinker) > 0 { ret currentBuildTools.appleLinker }
+		// Fingerprint and invoke the selected developer tool, not its launcher.
+		tool, e = appletools.Tool("ld")
+		if e != nil
+		{
+			diagnosticMessage("error: could not resolve Apple linker for target '" + triple + "': " + e.str())
+			diagnosticExit(1)
+		}
+		selected = requiredExecutable("ld", tool, triple)
+		if currentBuildTools != nil { currentBuildTools.appleLinker = selected }
+		ret selected
+	}
+	if len(override) == 0 and !Contains(name, "/") { override = llvmToolPath(name) }
+	path = requiredExecutable(name, override, triple)
+	if isAppleHost() and isDarwinArm64Target(triple)
+	{
+		path = resolveAppleLinkerLauncher(path, triple)
+		// An arbitrary executable may load private plug-ins or implement its
+		// own input protocol. It remains selectable, but cannot reuse the
+		// compiler's ordinary Darwin link recipe merely by matching its CLI.
+		if currentBuildTools != nil and !knownDarwinLinker(path) { currentBuildTools.complete = false }
+	}
+	ret path
+}
+
+fn knownDarwinLinker(path:string) bool
+{
+	selected, e = Realpath(path); if e != nil { ret false }
+	standard, e = appletools.Tool("ld"); if e != nil { ret false }
+	standard, e = Realpath(standard)
+	ret e == nil and selected == standard
+}
+
+// Apple's system shim can choose a different linker without changing its own
+// bytes. Resolve its actual selection, preserving explicit selection failures.
+// Other executable paths and wrappers retain their original invocation path.
+fn resolveAppleLinkerLauncher(path:string, triple:string) string
+{
+	ret resolveAppleToolLauncher(path, "ld", "linker", triple)
+}
+
+fn resolveAppleToolLauncher(path:string, name:string, kind:string, triple:string) string
+{
+	// The shim dispatches by argv[0]; an alias with another name selects
+	// another developer utility and must retain its own behaviour.
+	if Base(path) != name { ret path }
+	binding, e = Realpath(path)
+	if e != nil or binding != "/usr/bin/" + name { ret path }
+	if currentBuildTools != nil
+	{
+		selected, cached = currentBuildTools.appleLaunchers[name]
+		if cached { ret selected }
+	}
+	resolver = requiredExecutable("xcrun", "/usr/bin/xcrun", triple)
+	stdout, stderr, code, runError = runCmd([resolver, "--no-cache", "--find", name])
+	if len(runError) > 0 or code != "0" or len(Trim(stdout)) == 0
+	{
+		showOut(stdout, stderr)
+		diagnosticMessage("error: could not resolve selected Apple " + kind + " launcher '" + path + "' (exit " + code + "): " + runError)
+		diagnosticExit(1)
+	}
+	selected = requiredExecutable(name, Trim(stdout), triple)
+	selectedBinding, selectedError = Realpath(selected)
+	if selectedError != nil or selectedBinding == "/usr/bin/" + name
+	{
+		diagnosticMessage("error: selected Apple " + kind + " launcher did not resolve to a developer " + kind + ": '" + selected + "'")
+		diagnosticExit(1)
+	}
+	if currentBuildTools != nil { currentBuildTools.appleLaunchers[name] = selected }
+	ret selected
+}
+
+// Clang's WASM and COFF drivers do not implement --ld-path.
+fn targetLinkerArgs(triple:string, override:string) []string
+{
+	linker = requiredLinker(triple, override)
+	if Contains(triple, "windows") { ret ["-B" + dirOf(linker), "-fuse-ld=" + Base(linker)] }
+	if HasPrefix(triple, "wasm") { ret ["-fuse-ld=" + linker] }
+	ret ["--ld-path=" + linker]
+}
+
+// Validate before cache reuse. Source-only commands do not call this function.
+fn validateBuildTools(o:BuildOptions)
+{
+	target = selectedTarget(o)
+	if isDarwinArm64Backend(o)
+	{
+		if isDarwinArm64ObjectOnly(o) { ret }
+		if !usesDirectDarwinLink(o) { requiredLlvmTool("clang++", "", target) }
+		if !usesInternalDarwinLink(o) { requiredLinker(target, o.linker) }
+		if shouldStrip(o) and !usesInternalDarwinLink(o) { stripTool(o) }
+		if o.debugInfo { debugBundleTool(o) }
+		ret
+	}
+	for name = ["opt", "llc"] { requiredLlvmTool(name, "", target) }
+	if usesPookaWriter(o) { ret }
+	requiredLlvmTool("clang", "", target)
+	if o.freestanding
+	{
+		requiredLlvmTool("llvm-objcopy", "", target)
+		requiredLlvmTool("llvm-readelf", "", target)
+		requiredLlvmTool("llvm-nm", "", target)
+		requiredLinker(target, o.linker)
+		ret
+	}
+	requiredLlvmTool("clang++", "", target)
+	requiredLinker(target, o.linker)
+	if shouldStrip(o) { requiredLlvmTool("llvm-strip", "", target) }
+	if o.debugInfo and isAppleTarget(target) { requiredLlvmTool("dsymutil", "", target) }
+}
+
+fn llvmBuildIdentity(o:BuildOptions) string
+{
+	validateBuildTools(o)
+	if isDarwinArm64Backend(o)
+	{
+		// Unclassified options are used only for package policy. Compiled
+		// children carry their own selected-producer artefact fingerprints.
+		identity = cacheField("darwin-object-" + o.arm64Producer)
+		if isDarwinArm64ObjectOnly(o) { ret identity }
+		if usesDirectDarwinLink(o) { identity += darwinDirectLinkIdentity(o) }
+		else
+		{
+			linker = findLinkCompiler()
+			identity += executableIdentity(linker) + cacheField(llvmVersions[linker])
+			identity += cacheField("darwin-apple") + executableIdentity(requiredLinker(selectedTarget(o), o.linker))
+		}
+		if shouldStrip(o) and !usesInternalDarwinLink(o)
+		{
+			identity += "\n" + cacheField("strip") + executableIdentity(stripTool(o))
+		}
+		if o.debugInfo { identity += "\n" + cacheField("dsymutil") + executableIdentity(debugBundleTool(o)) }
+		ret identity
+	}
+	identity = ""
+	for name = ["opt", "llc"]
+	{
+		path = findTool(name)
+		identity += executableIdentity(path) + cacheField(llvmVersions[path])
+	}
+	if usesPookaWriter(o) { ret identity }
+	identity += llvmStackFeedbackIdentity(o)
+	shards = llvmShardCount(o)
+	identity += cacheField("llvm-shard-policy-v1") + cacheField(shards.str()) + cacheField(o.llvmShardQueryIdentity)
+	if shards > 1
+	{
+		toolDir = dirOf(findTool("opt"))
+		for name = ["llvm-extract", "llvm-nm"]
+		{
+			path = toolDir + "/" + name
+			available = IsExecutable(path)
+			identity += cacheField(path) + cacheField(available.str())
+			if available { identity += executableIdentity(path) }
+		}
+	}
+	for path = [findCTool(), findLinkCompiler()]
+	{
+		identity += executableIdentity(path) + cacheField(llvmVersions[path])
+	}
+	identity += cacheField(targetLinkerName(selectedTarget(o))) + executableIdentity(requiredLinker(selectedTarget(o), o.linker))
+	if isAppleHost() and isAppleTarget(selectedTarget(o))
+	{
+		for argument = nativeSysrootArguments(o, selectedTarget(o)) { identity += cacheField(argument) }
+	}
+	if shouldStrip(o)
+	{
+		path = findTool("llvm-strip")
+		identity += executableIdentity(path) + cacheField(llvmVersions[path])
+	}
+	ret identity
+}
+
+// findSiblingTool finds an exact or versioned tool in the compiler's
+// directory, for example /usr/lib/llvm-22/bin/ld.lld-22.
+fn findSiblingTool(compiler:string, name:string) string
+{
+	if len(compiler) == 0 { ret "" }
+	directory = dirOf(compiler)
+	if len(directory) == 0 { ret "" }
+	exact = directory + "/" + name
+	if IsExecutable(exact) { ret exact }
+	entries, e = Readdir(directory)
+	if e != nil { ret "" }
+	best = ""
+	bestVersion = -1
+	for entry = entries
+	{
+		prefix = name + "-"
+		if !HasPrefix(entry, prefix) { continue }
+		version, valid = parseInt(Substring(entry, len(prefix), len(entry) - len(prefix)))
+		if valid and version > bestVersion and IsExecutable(directory + "/" + entry)
+		{
+			best = directory + "/" + entry
+			bestVersion = version
+		}
+	}
+	ret best
+}
+
+fn findCTool() string
+{
+	ret requiredLlvmTool("clang", "", hostTriple())
+}
+
+
+fn llvmVersionSummary(path:string) string
+{
+	for line = Split(llvmVersions[path], "\n")
+	{
+		if Contains(line, "version") or Contains(line, "LLD") { ret Trim(line) }
+	}
+	ret Trim(llvmVersions[path])
+}
+
+// GCC installations remain useful as library trees. Clang reads their CRT and
+// C++ library layout; no compiler or binutils executable is selected here.
+fn targetLibraryArgs(sysroot:string) []string
+{
+	if len(sysroot) > 0
+	{
+		for root = [sysroot, dirOf(sysroot)]
+		{
+			if Isdir(root + "/lib/gcc") { ret ["--gcc-toolchain=" + root] }
+		}
+	}
+	ret new([]string)
+}

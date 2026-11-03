@@ -1,0 +1,96 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+@inc ./reloccheck
+
+const stackCheckMargin:int64 = 768
+fn requireCoroutineStack(ok:bool, message:string)
+{
+	if !ok { eprintln("ARM64 coroutine stack: " + message); exit(1) }
+}
+fn main()
+{
+	for name = ["coroStart", "coroRootsPush", "coroRootsPop", "coroRootsRelocate", "coroStackCopyArena", "coroStackCopyArenaNative", "coroStackMigrate", "coroStackMigrateNative", "coroMorestack", "coroStackGrowthSignal"]
+	{
+		requireCoroutineStack(!arm64CoroutineChecksEnabled(name, "runtime", false, true), "runtime migration/bootstrap exclusion")
+		requireCoroutineStack(arm64CoroutineChecksEnabled(name, "main", false, true), "user names retain checks")
+	}
+	for name = ["coroLockAcquire", "coroScopeGroupFinish", "channelSend", "coroWorkerLoop", "coroRootsTrace"]
+	{
+		requireCoroutineStack(arm64CoroutineChecksEnabled(name, "runtime", false, true), "runtime frames retain checks")
+		requireCoroutineStack(!arm64CoroutineChecksEnabled(name, "runtime", true, true), "naked function exclusion")
+		requireCoroutineStack(!arm64CoroutineChecksEnabled(name, "runtime", false, false), "non-coroutine programme exclusion")
+	}
+	for frame = [int64(-1), int64(16777216), int64(9223372036854775807)]
+	{
+		items, err = arm64CoroutineStackInstructions(frame, "Linvalid")
+		requireCoroutineStack(items == nil and err != nil, "frame limit")
+		requireCoroutineStack(err.str() == "Darwin/arm64 stack displacement must be 0..16777215", "frame diagnostic")
+	}
+	frames = [int64(0), int64(16), int64(16384), int64(32752), int64(32760), int64(65536), int64(16777215), int64(3327), int64(3328)]
+	low = [768, 784, 17152, 33520, 33528, 768, 767, 4095, 4096]
+	high = [0, 0, 0, 0, 0, 1, 256, 0, 0]
+	p = new arm64obj.Program
+	section = new arm64obj.OutputSection("__TEXT", "__text"); section.flags = 0x80000400; section.alignment = 2
+	append(p.sections, section)
+	symbol = new macho.Symbol; symbol.name = "_meh_morestack"; symbol.external = true; append(p.symbols, symbol)
+	header = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n.p2align 2,0\n"
+	generated = header; reference = header; arithmetic = header
+	for index, frame = frames
+	{
+		label = "Lstack" + index.str()
+		items, err = arm64CoroutineStackInstructions(frame, label)
+		requireCoroutineStack(err == nil, "construct check")
+		for item = items { append(section.items, item) }
+		generated += arm64CodeItemsAssembly(items)
+		reference += "  cbz x28, " + label + "\n"
+		if frame + stackCheckMargin <= 4095
+		{
+			reference += "  subs x9, sp, #" + (frame + stackCheckMargin).str() + "\n  b.lo " + label + ".grow\n  cmp x9, x28\n  b.hs " + label + "\n"
+		}
+		else { reference += "  mov x9, sp\n  subs x9, x9, x28\n  b.lo " + label + ".grow\n" }
+		for register = [10, 0]
+		{
+			load = "  mov x" + register.str() + ", #" + low[index].str() + "\n"
+			if high[index] > 0 { load = "  movz x" + register.str() + ", #" + low[index].str() + "\n  movk x" + register.str() + ", #" + high[index].str() + ", lsl #16\n" }
+			if register == 10
+			{
+				if frame + stackCheckMargin > 4095 { reference += load + "  cmp x9, x10\n  b.hs " + label + "\n" }
+				reference += label + ".grow:\n"
+				reference += "  sub sp, sp, #160\n  stp x29, x30, [sp, #144]\n  add x29, sp, #144\n  str x8, [sp, #128]\n"
+				for i = 0; i < 8; i += 1 { reference += "  str x" + i.str() + ", [sp, #" + (i * 8).str() + "]\n  str d" + i.str() + ", [sp, #" + (64 + i * 8).str() + "]\n" }
+			}
+			else { reference += load + "  bl _meh_morestack\n" }
+		}
+		for i = 0; i < 8; i += 1 { reference += "  ldr x" + i.str() + ", [sp, #" + (i * 8).str() + "]\n  ldr d" + i.str() + ", [sp, #" + (64 + i * 8).str() + "]\n" }
+		reference += "  ldr x8, [sp, #128]\n  ldp x29, x30, [sp, #144]\n  add sp, sp, #160\n" + label + ":\n"
+		// Execute the actual guard with a virtual SP argument so zero and
+		// unsigned wrap boundaries can be tested without changing the real SP.
+		arithmetic += ".globl _stack_arithmetic_" + index.str() + "\n_stack_arithmetic_" + index.str() + ":\n"
+		for item = items
+		{
+			if item.kind == arm64obj.ItemLabel { break }
+			sourceInstruction = item.instruction; copy = new arm64.Instruction
+			copy.opcode = sourceInstruction.opcode; copy.rd = sourceInstruction.rd; copy.rn = sourceInstruction.rn; copy.rm = sourceInstruction.rm; copy.immediate = sourceInstruction.immediate; copy.shift = sourceInstruction.shift; copy.condition = sourceInstruction.condition
+			if copy.rd != nil and copy.rd.kind == arm64.RegisterGPR and copy.rd.number == 28 { copy.rd = arm64.GPR(1, 64) }
+			if copy.rn != nil and copy.rn.kind == arm64.RegisterSP { copy.rn = arm64.GPR(0, 64) }
+			if copy.rm != nil and copy.rm.kind == arm64.RegisterGPR and copy.rm.number == 28 { copy.rm = arm64.GPR(1, 64) }
+			arithmetic += arm64CodeItemsAssembly([arm64obj.Instruction(copy, item.expression)])
+		}
+		arithmetic += label + ".grow:\n  mov x0, #0\n  ret\n" + label + ":\n  mov x0, #1\n  ret\n"
+	}
+	encoded, err = arm64obj.Encode(p)
+	if err != nil { eprintln("{}", err); exit(1) }
+	output = Envstr("MEH_COROUTINE_STACK_OUTPUT", ""); requireCoroutineStack(len(output) > 0, "output path")
+	requireCoroutineStack(Writefile(output + ".s", generated) == nil, "write typed assembly")
+	requireCoroutineStack(Writefile(output + ".reference.s", reference) == nil, "write original reference")
+	requireCoroutineStack(Writefile(output + ".arithmetic.s", arithmetic) == nil, "write guard arithmetic checks")
+	probe, probeError = arm64CoroutineStackInstructions(16, "Lprobeend")
+	requireCoroutineStack(probeError == nil, "execution check")
+	requireCoroutineStack(Writefile(output + ".probe.s", ".text\n.globl _probe\n_probe:\n" + arm64CodeItemsAssembly(probe) + "  ret\n") == nil, "write execution assembly")
+	control = Envstr("MEH_COROUTINE_STACK_CONTROL", "")
+	if len(control) > 0 { reloccheck.Verify(encoded, control) }
+	println("ARM64 coroutine stack: limits, original bytes and relocations passed")
+}

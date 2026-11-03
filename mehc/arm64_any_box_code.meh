@@ -1,0 +1,80 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64AnyBoxCallbackCode(t:SType, s:Arm64State) Arm64Code
+{
+	symbol = ""
+	if t.kind == TK.Str or t.kind == TK.Err { symbol = "_mehany.releaseString" }
+	else if arm64InterfaceReferenceType(t, s) { symbol = "_mehany.releaseSlot" }
+	else if arm64ClassType(t, s) or arm64CollectionType(t) or arm64PlainStructType(t, s) or t.kind == TK.Chan { symbol = arm64CollectionCallback(t, s, true) }
+	if len(symbol) == 0 { ret arm64CodeInstructions([arm64WideConstant(arm64.MOVZ, arm64.GPR(1, 64), 0, 0)]) }
+	code, err = arm64LiteralReferenceCode(symbol, arm64.GPR(1, 64))
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret code
+}
+
+fn arm64AnyBoxCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	t = arm64ExprType(n, s)
+	if !arm64AnyBoxType(t, s)
+	{
+		s.error = "Darwin/arm64 direct backend supports scalar, supported-class, supported-record, supported-interface and supported-collection any boxing only; found '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret new Arm64Code
+	}
+	if t.kind == TK.Chan
+	{
+		source = n
+		for source.kind == N.Group and len(source.parts) == 1 { source = source.parts[0] }
+		if !arm64OwnershipBuiltin(source) or source.text == "share"
+		{
+			s.error = "boxing a channel as any requires take(channel) at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+	}
+	table = arm64AnyTable(t, s)
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	code = arm64StoreCallArgumentCode(n, t, s, depth + 1, base)
+	if (t.kind == TK.Str or t.kind == TK.Err) and !arm64OwnedString(n, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64CallCode("_mehfn.strRetain")])) }
+	if arm64ClassType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64OwnClassCode(n, t, s, depth + 1)])) }
+	if arm64CollectionType(t) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64OwnCollectionCode(n, t, s, depth + 1)])) }
+	if arm64PlainStructType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64OwnStructCode(n, t, s, depth + 1), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s)])) }
+	if arm64InterfaceReferenceType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.SP(64), base + 8, s), arm64OwnInterfaceCode(n, t, s, depth + 1)])) }
+	size = arm64MapElementSize(t)
+	if arm64InterfaceReferenceType(t, s) { size = 16 }
+	arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(size, s), arm64AnyBoxCallbackCode(t, s), arm64CallCode("_mehfn.anyBoxAlloc")]))
+	if arm64ScalarFloatType(t) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.SIMD(0, 64), arm64.SP(64), base, s), arm64RawValueCode(8, true, arm64.SIMD(0, 64), arm64.GPR(0, 64), 24, s)])) }
+	else if arm64InterfaceReferenceType(t, s)
+	{
+		pair = new arm64.Instruction; pair.opcode = arm64.STP; pair.rd = arm64.GPR(9, 64); pair.rt2 = arm64.GPR(10, 64); pair.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.SignedOffset, 24)
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base, s), arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.SP(64), base + 8, s), arm64CodeInstructions([pair])]))
+	}
+	else
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base, s))
+		if t.kind == TK.Bool { arm64CodeAppend(code, arm64RawValueCode(1, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 24, s)) }
+		else { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.GPR(0, 64), 24, s)) }
+	}
+	if arm64ClassType(t, s) or arm64InterfaceReferenceType(t, s)
+	{
+		done = arm64Label(s)
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base, s), arm64ZeroBranchCode(arm64.GPR(9, 64), done)]))
+		if arm64ClassType(t, s)
+		{
+			s.conformanceClasses[t.name] = true
+			address, err = arm64LiteralReferenceCode(arm64InterfaceDescriptorSymbol(t.name), arm64.GPR(9, 64))
+			if err != nil { s.error = err.str(); ret code }
+			arm64CodeAppend(code, address)
+		}
+		else
+		{
+			info = arm64InterfaceInfo(t, s)
+			if info == nil { s.error = "missing boxed interface signature"; ret code }
+			arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 8, s), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(9, 64), (1 + len(info.methods)) * 8, s)]))
+		}
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, true, arm64.GPR(9, 64), arm64.GPR(0, 64), 16, s), arm64LabelCode(done)]))
+	}
+	address, err = arm64LiteralReferenceCode(table, arm64.GPR(1, 64))
+	if err != nil { s.error = err.str(); ret new Arm64Code }
+	arm64CodeAppend(code, address); ret code
+}

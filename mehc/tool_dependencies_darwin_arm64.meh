@@ -1,0 +1,157 @@
+@mod mehc
+@dot os
+@inc crypto
+@inc io
+@inc strings
+
+extern fn _dyld_shared_cache_contains_path(path:uint64) bool
+
+class NativeToolDependencyGraph
+{
+	history:NativeToolHistory
+	main:string
+	digest:crypto.Sha256
+	images:map[string][]ToolImageDependencies
+	fingerprints:map[string]string
+	contexts:map[string]bool
+	active:map[string]bool
+	bytes:int64
+	edges:int64
+	contextCount:int64
+	contextBytes:int64
+	complete:bool
+	fn init()
+	{
+		self.digest = new crypto.Sha256; self.images = new(map[string][]ToolImageDependencies)
+		self.fingerprints = new(map[string]string); self.contexts = new(map[string]bool)
+		self.active = new(map[string]bool); self.complete = true
+	}
+	fn field(value:string) { cacheDigestField(self.digest, value) }
+	fn capture(path:string) string
+	{
+		if !self.complete or !self.history.watchPath(path, 0) { self.complete = false; ret "" }
+		binding, e = Realpath(path); if e != nil { self.complete = false; ret "" }
+		self.field(path); self.field(binding)
+		if len(self.images[binding]) > 0 { self.field(self.fingerprints[binding]); ret binding }
+		if len(self.fingerprints) >= 256 { self.complete = false; ret "" }
+		file = nativeToolOpen(binding); if file == nil { self.complete = false; ret "" }
+		defer { _ = file.close() }
+		before, e = file.StatInfo()
+		if e != nil or !before.IsRegular() or before.Size < 0 or before.Size > buildCacheRecordMaxLimit - self.bytes { self.complete = false; ret "" }
+		data, e = io.ReadAmountBytes(file, before.Size)
+		if e != nil { self.complete = false; ret "" }
+		after, e = file.StatInfo()
+		if e != nil or len(data) != before.Size or before.Device != after.Device or before.Inode != after.Inode or
+			before.Mode != after.Mode or before.Size != after.Size or before.Modified != after.Modified or before.Changed != after.Changed
+		{ self.complete = false; ret "" }
+		images, e = toolImageDependencies(data)
+		if e != nil or !self.history.valid() { self.complete = false; ret "" }
+		self.bytes += len(data); self.images[binding] = images
+		fingerprint = ownedToolContentHash(data); self.fingerprints[binding] = fingerprint; self.field(fingerprint)
+		ret binding
+	}
+	fn candidate(path:string, inherited:[]string, depth:int64) bool
+	{
+		if !self.complete { ret false }
+		self.edges += 1
+		if self.edges > 2048 { self.complete = false; ret false }
+		self.field(path)
+		unsafe
+		{
+			name, e = nativeToolString(path)
+			if e != nil { self.complete = false; ret false }
+			if _dyld_shared_cache_contains_path(nativeToolData(name)) { self.field("shared-cache"); ret true }
+		}
+		info, e = StatInfo(path)
+		if e != nil
+		{
+			if (e.str() != "errno 2" and e.str() != "errno 20") or !self.history.watchMissing(path) { self.complete = false }
+			self.field("absent"); ret false
+		}
+		if !info.IsRegular() { self.complete = false; ret false }
+		self.field("private-file")
+		binding = self.capture(path)
+		if !self.complete { ret false }
+		self.visit(binding, inherited, depth)
+		ret self.complete
+	}
+	fn expand(path:string, loader:string) string
+	{
+		if path == "@loader_path" { ret Dir(loader) }
+		if path == "@executable_path" { ret Dir(self.main) }
+		if strings.HasPrefix(path, "@loader_path/") { ret PathJoin(Dir(loader), path[13:]) }
+		if strings.HasPrefix(path, "@executable_path/") { ret PathJoin(Dir(self.main), path[17:]) }
+		if IsAbs(path) { ret path }
+		self.complete = false; ret ""
+	}
+	fn visit(binding:string, inherited:[]string, depth:int64)
+	{
+		if !self.complete or self.active[binding] { ret }
+		if depth > 64 { self.complete = false; ret }
+		context = cacheField(binding)
+		for path = inherited { context += cacheField(path) }
+		if self.contexts[context] { ret }
+		self.contextCount += 1; self.contextBytes += len(context)
+		if self.contextCount > 1024 or self.contextBytes > 16777216 { self.complete = false; ret }
+		self.contexts[context] = true; self.active[binding] = true
+		defer { self.active[binding] = false }
+		for image = self.images[binding]
+		{
+			paths = new([]string); seen = new(map[string]bool)
+			for raw = image.rpaths
+			{
+				path = self.expand(raw, binding)
+				if !self.complete { ret }
+				if !seen[path] { append(paths, path); seen[path] = true }
+			}
+			for path = inherited { if !seen[path] { append(paths, path); seen[path] = true } }
+			if len(paths) > 128 { self.complete = false; ret }
+			for dependency = image.dependencies
+			{
+				found = false
+				if strings.HasPrefix(dependency.name, "@rpath/")
+				{
+					for directory = paths
+					{
+						if self.candidate(PathJoin(directory, dependency.name[7:]), paths, depth + 1) { found = true; break }
+						if !self.complete { ret }
+					}
+				}
+				else
+				{
+					path = self.expand(dependency.name, binding)
+					if !self.complete { ret }
+					found = self.candidate(path, paths, depth + 1)
+				}
+				if !self.complete { ret }
+				if !found and !dependency.weak { self.complete = false; ret }
+			}
+		}
+	}
+}
+
+fn nativeToolDefaultLoaderEnvironment(environment:[]string) bool
+{
+	for entry = environment
+	{
+		if strings.HasPrefix(entry, "DYLD_") or strings.HasPrefix(entry, "_DYLD_") { ret false }
+	}
+	ret true
+}
+
+fn nativeToolDependencies(data:[]byte, binding:string, history:NativeToolHistory) string, bool
+{
+	graph = new NativeToolDependencyGraph; graph.history = history; graph.main = binding; graph.bytes = len(data)
+	graph.field("darwin-tool-dependencies-v1")
+	// Loader overrides need their own resolution model. Keep the selected tool
+	// usable while declining an identity whose loading rules are not captured.
+	if !nativeToolDefaultLoaderEnvironment(Environ()) { ret "", false }
+	// Native child processes use this host's default shared cache. The executing
+	// compiler digest already binds its actual cache UUID and dyld generation.
+	host, e = executingCompilerContentHash(); if e != nil { ret "", false }
+	graph.field(host)
+	images, e = toolImageDependencies(data); if e != nil { ret "", false }
+	graph.images[binding] = images; graph.fingerprints[binding] = ownedToolContentHash(data)
+	graph.visit(binding, new([]string), 0)
+	ret cacheDigestFinish(graph.digest), graph.complete and history.valid()
+}

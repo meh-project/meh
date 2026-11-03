@@ -1,0 +1,496 @@
+@mod runtime
+
+// String runtime functions, ported from meh_runtime.cpp. Strings use the
+// meh.str layout: refcount@0, data@8, capacity@16, length@24. Heap strings
+// keep the base pointer of their allocation stored 8 bytes before data (the
+// prepend headroom), so data can move backwards without a full copy.
+//
+// Input strings arrive as their address (uint64), keeping the borrowed
+// reference contract the compiler emits: the callee never touches the
+// reference count of its parameters and the caller keeps releasing its owned
+// temporaries after the call. Results are fresh managed values (rawWrap) the
+// caller owns.
+
+// strAlloc builds a new heap string of the given length and capacity with
+// headroom bytes of prepend space. Returns the string's address.
+fn strAlloc(length:int64, capacity:int64, headroom:int64) uint64
+{
+	if capacity < length + 1
+	{
+		capacity = length + 1
+	}
+	prefix = uint(8 + headroom)
+	base = rawAlloc(prefix + uint(capacity))
+	str = rawAlloc(32)
+	rawStore32(str, 0, 1)
+	rawStorePtr(str, 8, base + prefix)
+	rawStore64(str, 16, capacity)
+	rawStore64(str, 24, length)
+	rawStorePtr(base + prefix - 8, 0, base)
+	ret str
+}
+
+// strLeakRegister records a fresh string with the leak registry, matching the
+// C runtime's entry size (struct + base pointer + headroom + capacity).
+fn strLeakRegister(s:uint64, capacity:int64)
+{
+	if runtimeLeakTrackingEnabled { leakRegister(s, 0, 56 + capacity) }
+}
+
+// strNew copies length bytes from the buffer at data into a new string.
+fn strNew(data:uint64, length:int64) string
+{
+	str = strAlloc(length, length + 1, 16)
+	d = rawLoadPtr(str, 8)
+	for i = 0; i < length; i += 1
+	{
+		rawStore8(d, i, rawLoad8(data, i))
+	}
+	rawStore8(d, length, 0)
+	strLeakRegister(str, rawLoad64(str, 16))
+	ret rawWrap(str)
+}
+
+// strConcat returns a new string holding the concatenation of the strings at
+// a and b, mirroring meh_str_concat.
+fn strConcat(a:uint64, b:uint64) string
+{
+	la = rawLoad64(a, 24)
+	lb = rawLoad64(b, 24)
+	str = strAlloc(la + lb, la + lb + 1, 16)
+	d = rawLoadPtr(str, 8)
+	da = rawLoadPtr(a, 8)
+	db = rawLoadPtr(b, 8)
+	for i = 0; i < la; i += 1
+	{
+		rawStore8(d, i, rawLoad8(da, i))
+	}
+	for i = 0; i < lb; i += 1
+	{
+		rawStore8(d, la + i, rawLoad8(db, i))
+	}
+	rawStore8(d, la + lb, 0)
+	strLeakRegister(str, rawLoad64(str, 16))
+	ret rawWrap(str)
+}
+
+// strOwn wraps the C string at cstr into a managed string, copying it and
+// freeing the source buffer, mirroring meh_str_own.
+fn strOwn(cstr:uint64) string
+{
+	l = 0
+	for rawLoad8(cstr, l) != 0
+	{
+		l += 1
+	}
+	str = strNew(cstr, l)
+	rawFree(cstr)
+	ret str
+}
+
+// strFromCstring wraps the C string at data into a managed string without
+// consuming the buffer; a null pointer becomes an empty string, mirroring
+// meh_str_from_cstring.
+fn strFromCstring(data:uint64) string
+{
+	if data == 0
+	{
+		ret strNew(0, 0)
+	}
+	l = 0
+	for rawLoad8(data, l) != 0
+	{
+		l += 1
+	}
+	ret strNew(data, l)
+}
+
+// strByte returns the byte at index of the string at s, aborting through the
+// runtime bounds trap on a nil string or an out-of-range index, mirroring
+// meh_str_byte.
+fn strByte(s:uint64, index:int64) int64
+{
+	if s == 0 or index < 0 or index >= rawLoad64(s, 24)
+	{
+		strBounds(s, index)
+	}
+	ret rawLoad8(rawLoadPtr(s, 8), index)
+}
+
+// strCmp compares two managed strings byte-wise. Generated comparisons use
+// this helper instead of the host libc's strcmp ABI.
+fn strCmpSign(sign:int64) int32
+{
+	result:rune = 'a'
+	if sign < 0
+	{
+		result -= 98
+	}
+	else if sign > 0
+	{
+		result -= 96
+	}
+	else
+	{
+		result -= 97
+	}
+	ret result
+}
+
+fn strCmp(a:uint64, b:uint64) int32
+{
+	if a == 0
+	{
+		if b == 0
+		{
+			ret strCmpSign(0)
+		}
+		ret strCmpSign(-1)
+	}
+	if b == 0
+	{
+		ret strCmpSign(1)
+	}
+	la = rawLoad64(a, 24)
+	lb = rawLoad64(b, 24)
+	n = la
+	if lb < n
+	{
+		n = lb
+	}
+	da = rawLoadPtr(a, 8)
+	db = rawLoadPtr(b, 8)
+	for i = 0; i < n; i += 1
+	{
+		av = rawLoad8(da, i)
+		bv = rawLoad8(db, i)
+		if av < bv
+		{
+			ret strCmpSign(-1)
+		}
+		if av > bv
+		{
+			ret strCmpSign(1)
+		}
+	}
+	if la < lb
+	{
+		ret strCmpSign(-1)
+	}
+	if la > lb
+	{
+		ret strCmpSign(1)
+	}
+	ret strCmpSign(0)
+}
+
+// strNextRune returns the UTF-8 code point at the byte position stored at the
+// address position, advancing it past the decoded rune, mirroring
+// meh_str_next_rune. Returns 0 when the position is at or past the end.
+fn strNextRune(s:uint64, position:uint64) int64
+{
+	pos = rawLoad64(position, 0)
+	length = rawLoad64(s, 24)
+	if pos < 0 or pos >= length
+	{
+		ret 0
+	}
+	data = rawLoadPtr(s, 8)
+	first = rawLoad8(data, pos)
+	width = 1
+	code = first
+	if first < 128
+	{
+		width = 1
+		code = first
+	}
+	else if (first & 224) == 192
+	{
+		width = 2
+		code = first & 31
+	}
+	else if (first & 240) == 224
+	{
+		width = 3
+		code = first & 15
+	}
+	else if (first & 248) == 240
+	{
+		width = 4
+		code = first & 7
+	}
+	for i = 1; i < width; i += 1
+	{
+		if pos + i >= length
+		{
+			break
+		}
+		code = (code << 6) | (rawLoad8(data, pos + i) & 63)
+	}
+	rawStore64(position, 0, pos + width)
+	ret code
+}
+
+// strFromBytes builds a managed string from buf's bytes in [start, start+count),
+// mirroring meh_os_str. The byte list at buf is borrowed.
+fn strFromBytes(bs:uint64, start:int64, count:int64) string
+{
+	if bs == 0 or count <= 0 or start < 0
+	{
+		ret strNew(0, 0)
+	}
+	blen = rawLoad64(bs, 8)
+	if start > blen
+	{
+		count = 0
+	}
+	else if count > blen - start
+	{
+		count = blen - start
+	}
+	ret strNew(rawLoadPtr(bs, 24) + uint(start), count)
+}
+
+// strSlice returns the bytes of s in [lo, hi), clamping either bound to the
+// string. A negative bound means "omitted": lo defaults to 0 and hi to the
+// string length. The result is a fresh owned string.
+fn strSlice(s:uint64, lo:int64, hi:int64) string
+{
+	if s == 0
+	{
+		ret strNew(0, 0)
+	}
+	length = rawLoad64(s, 24)
+	start = lo
+	if start < 0
+	{
+		start = 0
+	}
+	if start > length
+	{
+		start = length
+	}
+	end = hi
+	if end < 0
+	{
+		end = length
+	}
+	if end > length
+	{
+		end = length
+	}
+	count = end - start
+	if count <= 0
+	{
+		ret strNew(0, 0)
+	}
+	ret strNew(rawLoadPtr(s, 8) + uint(start), count)
+}
+
+// strBytes returns a list[byte] holding the string's bytes, mirroring
+// meh_os_strbytes.
+fn strBytes(s:uint64) []byte
+{
+	length:int64 = 0
+	data:uint64 = 0
+	if s != 0
+	{
+		length = rawLoad64(s, 24)
+		data = rawLoadPtr(s, 8)
+	}
+	items = rawAlloc(length)
+	for i = 0; i < length; i += 1
+	{
+		rawStore8(items, i, rawLoad8(data, i))
+	}
+	ret bytesWrap(length, items)
+}
+
+// strRetain increments a string's reference count, mirroring meh_str_retain.
+// The address is passed as a uint64 so the compiler's own call sites (which
+// borrow the argument) never trigger the owned-parameter release: Meh releases
+// string parameters before every return, which would recurse here.
+fn strRetain(addr:uint64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	rc = rawLoad32(addr, 0)
+	if rc == 0x7FFFFFFF
+	{
+		ret
+	}
+	_ = rawAtomicAdd32(addr, 1)
+}
+
+// strRelease decrements a string's reference count and frees it when it
+// reaches zero, mirroring meh_str_release. Pooled strings (capacity zero) free
+// their literal buffer, heap strings free their allocation base, and the
+// string object itself is freed last. The address arrives as a uint64 (see
+// strRetain) so no owned-parameter release fires at the return points.
+fn strRelease(addr:uint64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	rc = rawLoad32(addr, 0)
+	if rc == 0x7FFFFFFF
+	{
+		ret
+	}
+	n = rawAtomicAdd32(addr, -1)
+	if n == 0
+	{
+		if runtimeLeakTrackingEnabled { leakUnregister(addr) }
+		capacity = rawLoad64(addr, 16)
+		data = rawLoadPtr(addr, 8)
+		if capacity > 0
+		{
+			rawFree(rawLoadPtr(data - 8, 0))
+		}
+		else
+		{
+			rawFree(data)
+		}
+		rawFree(addr)
+	}
+}
+
+// strAppend consumes one reference of s and returns a string owning that
+// reference with x appended, mirroring meh_str_append. A unique heap string
+// grows its buffer geometrically, so repeated appends are amortised O(n)
+// instead of quadratic; pooled and shared strings take the fresh-copy path.
+fn strAppend(sa:uint64, xa:uint64) string
+{
+	lenA = rawLoad64(sa, 24)
+	lenB = rawLoad64(xa, 24)
+	rc = rawLoad32(sa, 0)
+	capacity = rawLoad64(sa, 16)
+	if rc == 1 and capacity > 0
+	{
+		need = lenA + lenB + 1
+		cap = capacity
+		for cap < need
+		{
+			if cap < 16
+			{
+				cap = 16
+			}
+			else
+			{
+				cap = cap * 2
+			}
+		}
+		if cap != capacity
+		{
+			prefix = uint(8 + 16)
+			newbase = rawAlloc(prefix + uint(cap))
+			olddata = rawLoadPtr(sa, 8)
+			oldbase = rawLoadPtr(olddata - 8, 0)
+			for i = 0; i < lenA; i += 1
+			{
+				rawStore8(newbase + prefix, i, rawLoad8(olddata, i))
+			}
+			rawFree(oldbase)
+			rawStorePtr(sa, 8, newbase + prefix)
+			rawStore64(sa, 16, cap)
+			rawStorePtr(newbase + prefix - 8, 0, newbase)
+		}
+		da = rawLoadPtr(sa, 8)
+		dx = rawLoadPtr(xa, 8)
+		for i = 0; i < lenB; i += 1
+		{
+			rawStore8(da, lenA + i, rawLoad8(dx, i))
+		}
+		rawStore8(da, lenA + lenB, 0)
+		rawStore64(sa, 24, lenA + lenB)
+		ret rawWrap(sa)
+	}
+	length = lenA + lenB
+	str = strAlloc(length, length + 1, 16)
+	d = rawLoadPtr(str, 8)
+	ds = rawLoadPtr(sa, 8)
+	dx = rawLoadPtr(xa, 8)
+	for i = 0; i < lenA; i += 1
+	{
+		rawStore8(d, i, rawLoad8(ds, i))
+	}
+	for i = 0; i < lenB; i += 1
+	{
+		rawStore8(d, lenA + i, rawLoad8(dx, i))
+	}
+	rawStore8(d, length, 0)
+	strRelease(sa)
+	ret rawWrap(str)
+}
+
+// strPrepend consumes one reference of s and returns a string owning that
+// reference with x prepended, mirroring meh_str_prepend. A unique heap string
+// uses its headroom first; when that runs out a geometrically larger buffer
+// keeps repeated prepends amortised O(n).
+fn strPrepend(sa:uint64, xa:uint64) string
+{
+	lenA = rawLoad64(sa, 24)
+	lenB = rawLoad64(xa, 24)
+	rc = rawLoad32(sa, 0)
+	capacity = rawLoad64(sa, 16)
+	if rc == 1 and capacity > 0
+	{
+		data = rawLoadPtr(sa, 8)
+		base = rawLoadPtr(data - 8, 0)
+		headroom = data - base - 8
+		if headroom >= uint(lenB)
+		{
+			newdata = data - uint(lenB)
+			dx = rawLoadPtr(xa, 8)
+			for i = 0; i < lenB; i += 1
+			{
+				rawStore8(newdata, i, rawLoad8(dx, i))
+			}
+			rawStore64(sa, 24, lenA + lenB)
+			rawStore8(newdata, lenA + lenB, 0)
+			rawStorePtr(newdata - 8, 0, base)
+			rawStorePtr(sa, 8, newdata)
+			ret rawWrap(sa)
+		}
+	}
+	length = lenA + lenB
+	cap = capacity
+	if cap < 16
+	{
+		cap = 16
+	}
+	for cap < length + 1 + 16
+	{
+		if cap < 16
+		{
+			cap = 16
+		}
+		else
+		{
+			cap = cap * 2
+		}
+	}
+	headroom = length + 1
+	if headroom < 16
+	{
+		headroom = 16
+	}
+	str = strAlloc(length, cap, headroom)
+	d = rawLoadPtr(str, 8)
+	ds = rawLoadPtr(sa, 8)
+	dx = rawLoadPtr(xa, 8)
+	for i = 0; i < lenB; i += 1
+	{
+		rawStore8(d, i, rawLoad8(dx, i))
+	}
+	for i = 0; i < lenA; i += 1
+	{
+		rawStore8(d, lenB + i, rawLoad8(ds, i))
+	}
+	rawStore8(d, length, 0)
+	strRelease(sa)
+	ret rawWrap(str)
+}

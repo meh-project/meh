@@ -1,0 +1,190 @@
+@inc tar
+@inc os
+@inc strings
+
+fn require(ok:bool, label:string)
+{
+	if !ok { eprintln("tar boundary: " + label); exit(1) }
+}
+
+fn load(path:string) []byte
+{
+	data, err = os.ReadfileBytes(path)
+	require(err == nil, "read fixture " + path)
+	ret data
+}
+
+class Source
+{
+	data:[]byte
+	pos:int64
+	chunk:int64
+	fails:bool
+	fn init(data:[]byte, chunk:int64, fails:bool)
+	{
+		self.data = data; self.chunk = chunk; self.fails = fails
+	}
+	fn read(buf:[]byte) int64, error
+	{
+		n = len(self.data) - self.pos
+		if n > len(buf) { n = len(buf) }
+		if n > self.chunk { n = self.chunk }
+		for i = 0; i < n; i += 1 { buf[i] = self.data[self.pos + i] }
+		self.pos += n
+		if self.fails and self.pos == len(self.data) { ret n, error("tar source failed") }
+		ret n, nil
+	}
+}
+
+class Sink
+{
+	data:[]byte
+	fn init() { self.data = new([]byte) }
+	fn write(data:[]byte) int64, error
+	{
+		n = len(data)
+		if n > 7 { n = 7 }
+		for i = 0; i < n; i += 1 { append(self.data, data[i]) }
+		ret n, nil
+	}
+}
+
+fn matches(entry:tar.Entry, name:string, link:string, payload:string) bool
+{
+	ret entry != nil and entry.name == name and entry.linkname == link and str(entry.data) == payload
+}
+
+fn directoryModes(root:string)
+{
+	for name = ["readonly", "nested", "late", "alias"]
+	{
+		dest = root + "/modes-" + name
+		err = tar.ExtractTar(load(root + "/" + name + ".tar"), dest, 0)
+		require(err == nil, "populate directories before final modes: " + name)
+		if name == "alias"
+		{
+			info, err = os.StatInfo(dest + "/real/sub")
+			require(err == nil and (info.Mode & 0o777) == 0o700, "last internal alias mode wins")
+			continue
+		}
+		parent = dest + "/readonly"
+		mode:int64 = 0o500
+		if name != "readonly" { parent = dest + "/parent"; mode = 0o400 }
+		info, err = os.StatInfo(parent)
+		require(err == nil and (info.Mode & 0o777) == mode, "restore final parent mode: " + name)
+		// Restore access only after checking final modes, for inspection/cleanup.
+		require(os.Chmod(parent, 0o700) == nil, "inspect controlled directory")
+		if name != "readonly"
+		{
+			parent = parent + "/child"
+			info, err = os.StatInfo(parent)
+			require(err == nil and (info.Mode & 0o777) == 0o500, "restore deepest directory mode")
+			require(os.Chmod(parent, 0o700) == nil, "clean controlled child directory")
+		}
+		text, err = os.Readfile(parent + "/file")
+		require(err == nil and text == "safe", "retain data below restricted directories")
+	}
+}
+
+fn main()
+{
+	args = argv
+	require(len(args) == 1, "fixture directory")
+	root = args[0]
+	for name = strings.Split(str(load(root + "/valid.list")), "\n")
+	{
+		data = load(root + "/" + name + ".tar")
+		expectedName = str(load(root + "/" + name + ".name"))
+		expectedLink = str(load(root + "/" + name + ".link"))
+		payload = str(load(root + "/" + name + ".data"))
+		entries, err = tar.ParseTar(data)
+		require(err == nil and len(entries) == 1 and matches(entries[0], expectedName, expectedLink, payload), "batch valid " + name)
+		for chunk = [1, 4096]
+		{
+			reader = tar.NewTarReader(new Source(data, chunk, false))
+			entry, err = reader.next()
+			require(err == nil and matches(entry, expectedName, expectedLink, payload), "stream valid " + name)
+			entry, err = reader.next()
+			require(err == nil and entry == nil, "stream EOF " + name)
+		}
+	}
+	for name = strings.Split(str(load(root + "/invalid.list")), "\n")
+	{
+		data = load(root + "/" + name + ".tar")
+		_, err = tar.ParseTar(data)
+		require(err != nil, "batch rejects " + name)
+		for chunk = [1, 4096]
+		{
+			reader = tar.NewTarReader(new Source(data, chunk, false))
+			for i = 0; i < 4; i += 1
+			{
+				entry, err = reader.next()
+				if err != nil { break }
+				require(entry != nil, "stream rejects before EOF " + name)
+			}
+			require(err != nil, "stream rejects " + name)
+			_, again = reader.next()
+			require(again != nil and again.str() == err.str(), "stream error stays sticky " + name)
+		}
+	}
+	for count = [3, 4]
+	{
+		data = load(root + "/count" + count.str() + ".tar")
+		entries, err = tar.ParseTar(data)
+		require(len(entries) == 3 and (err == nil) == (count == 3), "batch logical entry cap")
+		reader = tar.NewTarReader(new Source(data, 1, false))
+		for i = 0; i < 3; i += 1
+		{
+			entry, err = reader.next()
+			require(entry != nil and err == nil, "entry cap admits exactly three entries")
+		}
+		entry, err = reader.next()
+		require(entry == nil and (err == nil) == (count == 3), "stream logical entry cap and EOF")
+	}
+	data = load(root + "/base.tar")
+	reader = tar.NewTarReaderLimit(new Source(data, 1, false), 511)
+	_, err = reader.next()
+	require(err != nil, "stream archive byte limit")
+	reader = tar.NewTarReader(new Source(data[0:512], 4096, true))
+	entry, err = reader.next()
+	require(entry != nil and err == nil, "entry data precedes source error")
+	_, err = reader.next()
+	require(err != nil and err.str() == "tar source failed", "source error follows complete entry")
+	for length = [99, 100]
+	{
+		name = ""
+		for i = 0; i < length; i += 1 { name = name + "a" }
+		sink = new Sink
+		writer = tar.NewTarWriter(sink)
+		err = writer.writeEntry(name, strbytes("payload"), 0o644)
+		require(err == nil and writer.close() == nil, "short-write archive writer")
+		err = os.Writefile(root + "/writer" + length.str() + ".tar", str(sink.data))
+		require(err == nil, "save writer fixture")
+	}
+	for name = [strings.Repeat("a", 101), str([byte(97), 0, 98])]
+	{
+		writer = tar.NewTarWriter(new Sink)
+		require(writer.writeEntry(name, bytes(0), 0o644) != nil, "reject unrepresentable writer name")
+	}
+	outside = root + "/outside"
+	require(os.Mkdirall(outside, 0o700) == nil, "controlled extraction target")
+	require(os.Writefile(outside + "/marker", "untouched") == nil, "controlled marker")
+	for name = ["absolute", "traversal", "unsafe-link", "duplicate"]
+	{
+		dest = root + "/reject-" + name
+		err = tar.ExtractTar(load(root + "/" + name + ".tar"), dest, 0)
+		require(err != nil and !os.Exists(dest), "reject unsafe extraction before writing " + name)
+	}
+	data = load(root + "/extract.tar")
+	dest = root + "/safe"
+	require(tar.ExtractTar(data, dest, 0) == nil, "extract contained file and symlink")
+	text, err = os.Readfile(dest + "/link")
+	require(err == nil and text == "safe", "contained symlink reads contained data")
+	link = root + "/existing-link"
+	require(os.Symlink(outside, link) == nil, "controlled pre-existing link")
+	require(tar.ExtractTar(data, link, 0) != nil, "reject existing destination symlink")
+	text, err = os.Readfile(outside + "/marker")
+	require(err == nil and text == "untouched", "extraction never modifies the controlled outside marker")
+	directoryModes(root)
+	println("tar boundaries: numeric/PAX validation, limits, metadata, names and contained extraction passed")
+}

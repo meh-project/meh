@@ -1,0 +1,113 @@
+@mod mehc
+@dot compiler
+@inc arm64obj
+
+fn arm64EntryPointReference(source:string, s:Arm64State, o:BuildOptions, embedded:Arm64EmbeddedAssembly) string
+{
+	withArguments = Contains(source, "  bl _mehfn.runtimeStartupArgv\n") or Contains(source, "  bl _mehfn.fmtDestinationAnsi\n")
+	fullRuntime = o.runtimeMode == "full"
+	if s.usesCoroutines or fullRuntime or o.leakcheck or embedded.count > 0 or len(o.externalRuntimePath) > 0 or len(o.externalStdlibPath) > 0 { withArguments = true }
+	importsRuntime = arm64EntryImportsRuntimeReference(source, withArguments, s, o)
+	if importsRuntime { withArguments = true }
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.globl _main\n.p2align 2\n_main:\n"
+	// Embedded helpers can read startup globals directly. Shared providers
+	// receive their arguments through the startup calls below.
+	names = ["runtimeArgc", "runtimeArgv", "runtimeEnvp"]
+	for i = 0; i < len(names); i += 1
+	{
+		name = names[i]
+		if !s.usedGlobals[name] or s.globalModules[name] != "runtime" or s.importedGlobals[name] { continue }
+		if i == 0 { assembly += "  mov w0, w0\n" }
+		assembly += arm64GlobalAddress(name, s) + "  str x" + i.str() + ", [x9]\n"
+	}
+	voidMain = len(s.signatures["main"].results) == 0
+	if !withArguments and !voidMain { ret assembly + "  b _meh.user.main\n" }
+	// Only the C entry point records argc/argv. Calls to the Meh main function
+	// use the ordinary ABI and must not replace the saved startup arguments.
+	assembly += "  sub sp, sp, #64\n  stp x29, x30, [sp, #48]\n  add x29, sp, #48\n  str x28, [sp, #40]\n  mov x28, xzr\n"
+	if withArguments
+	{
+		assembly += "  stp x0, x1, [sp]\n  str x2, [sp, #16]\n"
+	}
+	assembly += arm64LibraryIdentityChecksReference(s, o, importsRuntime)
+	if withArguments { assembly += "  ldp x0, x1, [sp]\n  mov w0, w0\n  bl _mehfn.runtimeSetArgs\n  ldr x0, [sp, #16]\n  bl _mehfn.runtimeSetEnvironment\n" }
+	if fullRuntime { assembly += "  bl _mehfn.runtimeStartup\n  bl _mehfn.runtimeTelemetryStartup\n" }
+	else if o.leakcheck { assembly += "  bl _mehfn.runtimeLeakStartup\n" }
+	if embedded.count > 0
+	{
+		if !fullRuntime { assembly += "  bl _mehfn.runtimeStartupBase\n" }
+		assembly += arm64CodeText(embedded.init)
+	}
+	if s.usesCoroutines
+	{
+		assembly += "  adrp x0, _meh.user.main@PAGE\n  add x0, x0, _meh.user.main@PAGEOFF\n  adrp x1, Lmeh_co.main@PAGE\n  add x1, x1, Lmeh_co.main@PAGEOFF\n  bl _mehfn.coroRuntimeMain\n  mov w0, #0\n"
+		if !voidMain { assembly += "  adrp x9, Lmeh_main_exit_status@PAGE\n  add x9, x9, Lmeh_main_exit_status@PAGEOFF\n  ldr w0, [x9]\n" }
+	}
+	else { assembly += "  bl _meh.user.main\n" }
+	if fullRuntime or o.leakcheck
+	{
+		// Shutdown calls may clobber the user's result. The environment slot is
+		// no longer needed after startup, so use it to preserve that result.
+		assembly += "  str x0, [sp]\n"
+		if fullRuntime { assembly += "  bl _mehfn.runtimeTelemetryShutdown\n" }
+		else { assembly += "  bl _mehfn.runtimeLeakShutdown\n" }
+		assembly += "  ldr x0, [sp]\n"
+	}
+	if voidMain { assembly += "  mov w0, #0\n" }
+	assembly += "  ldr x28, [sp, #40]\n  ldp x29, x30, [sp, #48]\n  add sp, sp, #64\n  ret\n"
+	if s.usesCoroutines
+	{
+		assembly += "Lmeh_co.main:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _meh.user.main\n"
+		if !voidMain { assembly += "  adrp x9, Lmeh_main_exit_status@PAGE\n  add x9, x9, Lmeh_main_exit_status@PAGEOFF\n  str w0, [x9]\n" }
+		assembly += "  ldp x29, x30, [sp]\n  add sp, sp, #16\n  ret\n"
+		if !voidMain
+		{
+			data = new arm64obj.OutputSection("__DATA", "__data"); data.alignment = 2
+			append(data.items, arm64obj.Label("Lmeh_main_exit_status")); append(data.items, arm64obj.Data(bytes(4)))
+			append(s.dataSections, data)
+		}
+	}
+	ret assembly
+}
+
+fn arm64LibraryIdentityCheckReference(symbol:string, minimum:int64, message:string, s:Arm64State) string
+{
+	ok = arm64Label(s)
+	text = arm64Label(s)
+	append(s.dataSections, arm64LiteralConstant(text, message, false))
+	items, err = arm64LibraryIdentityInstructions(symbol, minimum, text, len(message), ok)
+	if err != nil { eprintln("error: " + err.str()); exit(1) }
+	assembly = ""
+	for item = items { assembly += arm64InstructionItemAssembly(item) }
+	ret assembly + ok + ":\n"
+}
+
+// Reject incompatible providers before initialising their mutable state, using
+// the same unsigned minimum-version checks as the existing LLVM entry point.
+fn arm64LibraryIdentityChecksReference(s:Arm64State, o:BuildOptions, importsRuntime:bool) string
+{
+	assembly = ""
+	if importsRuntime
+	{
+		assembly += arm64LibraryIdentityCheckReference("_mehfn.MehRuntimeABI", MehRuntimeABIVersion, "error: incompatible Meh runtime ABI\n", s)
+		assembly += arm64LibraryIdentityCheckReference("_mehfn.MehCompilerABI", compilerAbiValue(), "error: incompatible Meh shared ABI in runtime\n", s)
+	}
+	if len(o.externalStdlibPath) > 0 { assembly += arm64LibraryIdentityCheckReference("_meh_std.MehStdABI", stdlibAbiValue(), "error: incompatible Meh standard-library ABI\n", s) }
+	ret assembly
+}
+
+fn arm64EntryImportsRuntimeReference(source:string, withArguments:bool, s:Arm64State, o:BuildOptions) bool
+{
+	if len(o.externalRuntimePath) > 0 { ret true }
+	if !arm64ObjectImportsRuntime(o) { ret false }
+	if withArguments or arm64AssemblyNeedsRuntime(source) { ret true }
+	for name, sig = s.signatures
+	{
+		if sig.module == "runtime" and sig.isExtern and len(sig.abiSymbol) > 0 and Contains(source, "_" + sig.abiSymbol) { ret true }
+	}
+	for name, imported = s.importedGlobals
+	{
+		if imported and s.usedGlobals[name] and s.globalModules[name] == "runtime" { ret true }
+	}
+	ret false
+}

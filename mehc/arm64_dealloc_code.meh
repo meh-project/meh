@@ -1,0 +1,87 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+
+fn arm64DeallocPairCode(restore:bool, frameBytes:int64) Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.STP; i.rd = arm64.GPR(0, 64); i.rt2 = arm64.GPR(30, 64)
+	i.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.PreIndex, -frameBytes)
+	if restore { i.opcode = arm64.LDP; i.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.PostIndex, frameBytes) }
+	ret arm64CodeInstructions([i])
+}
+fn arm64DeallocWeakAddressCode(offset:int64, s:Arm64State) Arm64Code
+{
+	ret arm64ImmediateAddressCode(arm64.GPR(0, 64), arm64.GPR(0, 64), offset, s)
+}
+fn arm64ClassDeallocCode(info:StructInfo, symbol:string, deinit:string, s:Arm64State) Arm64Code
+{
+	ret arm64ClassTeardownCode(info, symbol, deinit, s, false)
+}
+
+fn arm64ClassTeardownCode(info:StructInfo, symbol:string, deinit:string, s:Arm64State, finishing:bool) Arm64Code
+{
+	code = new Arm64Code
+	tracked = s.usesCoroutines and !finishing
+	frameBytes = int64(16)
+	if tracked { frameBytes = 32 }
+	if !info.isClass { arm64CodeAppend(code, arm64CodeJoin([arm64NonzeroBranchCode(arm64.GPR(0, 64), "L" + symbol + ".value"), arm64EqualityReturnCode(), arm64LabelCode("L" + symbol + ".value")])) }
+	arm64CodeAppend(code, arm64DeallocPairCode(false, frameBytes))
+	if tracked
+	{
+		callback, callbackError = arm64SymbolAddressCode(symbol + ".finish", arm64.GPR(1, 64), arm64obj.Direct)
+		if callbackError != nil { s.error = callbackError.str(); ret code }
+		arm64CodeAppend(code, callback)
+		arm64CodeAppend(code, arm64CallCode("_mehfn.beginOwnedTeardown"))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 16, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 0, s))
+	}
+	if len(deinit) > 0 and !finishing
+	{
+		// Storage remains owned by teardown until rawFree, including nested calls.
+		if info.isClass
+		{
+			arm64CodeAppend(code, arm64CodeInstructions([arm64WideConstant(arm64.MOVN, arm64.GPR(9, 32), uint64(32768), 16)]))
+			arm64CodeAppend(code, arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s))
+		}
+		arm64CodeAppend(code, arm64CodeJoin([arm64CallCode(deinit), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 0, s)]))
+	}
+	if info.isVariant and !arm64ScalarVariant(info) { arm64CodeAppend(code, arm64VariantReleasePayloadCode(info, symbol, s)) }
+	for index, field = info.fields
+	{
+		if info.isUnion { break }
+		t = field.typ
+		if arm64WeakField(info, index)
+		{
+			offset = arm64ClassFieldOffset(info, index, s)
+			arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 0, s),
+				arm64DeallocWeakAddressCode(offset, s), arm64CallCode("_mehfn.weakClear")]))
+			continue
+		}
+		if arm64ManagedPairTuple(t, s)
+		{
+			offset = arm64ClassFieldOffset(info, index, s)
+			arm64CodeAppend(code, arm64ReleaseTeardownTupleFieldCode(t, 0, offset, s))
+			continue
+		}
+		if arm64ManagedWideTuple(t, s) and arm64CaptureTupleType(t, s)
+		{
+			arm64CodeAppend(code, arm64ReleaseTeardownTupleFieldCode(t, 0, arm64ClassFieldOffset(info, index, s), s)); continue
+		}
+		if !arm64StringType(t) and !arm64CollectionReleasable(t, s) and !arm64ClassReleasable(t, s) and !arm64InterfaceReferenceType(t, s) and !arm64PlainStructType(t, s) { continue }
+		offset = arm64ClassFieldOffset(info, index, s); cleanup = arm64CallCode("_mehfn.strRelease")
+		if arm64CollectionType(t) { cleanup = arm64ReleaseCollectionCode(t, s) }
+		else if arm64ClassType(t, s) { cleanup = arm64ReleaseClassCode(t, s) }
+		else if arm64PlainStructType(t, s) { cleanup = arm64ReleaseStructCode(t, s) }
+		else if arm64InterfaceReferenceType(t, s) { cleanup = arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), offset + 8, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), offset + 8, s), arm64ReleaseInterfaceMatchCode(s)]) }
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 0, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), offset, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), offset, s), cleanup]))
+	}
+	if info.isClass { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 0, s), arm64CallCode("_mehfn.weakNil")])) }
+	if tracked
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), 16, s))
+		arm64CodeAppend(code, arm64CallCode("_mehfn.endOwnedTeardown"))
+	}
+	arm64CodeAppend(code, arm64CodeJoin([arm64DeallocPairCode(true, frameBytes), arm64JumpCode("_mehfn.runtimeRawFree")]))
+	ret code
+}

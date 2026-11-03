@@ -1,0 +1,209 @@
+@inc macho
+@inc macholink
+@inc os
+
+fn requireFrame(ok:bool, message:string)
+{
+	if !ok { eprintln("Mach-O EH frame: " + message); exit(1) }
+}
+
+fn frameWord(data:[]byte, width:int64, value:uint64)
+{
+	for i = 0; i < width; i += 1 { append(data, byte((value >> (i * 8)) & uint64(255))) }
+}
+
+fn frameRecord(payload:[]byte, extended:bool) []byte
+{
+	data = new([]byte)
+	if extended { frameWord(data, 4, 0xffffffff); frameWord(data, 8, uint64(len(payload))) }
+	else { frameWord(data, 4, uint64(len(payload))) }
+	for value = payload { append(data, value) }; ret data
+}
+
+fn frameFixture(encoding:int64, width:int64, extended:bool, version:int64) []byte
+{
+	cie = [byte(0),0,0,0,byte(version),122,82,0,1,120,30,1,byte(encoding),12,31,0]
+	data = frameRecord(cie, extended)
+	fde = new([]byte); header:int64 = 4; if extended { header = 12 }
+	frameWord(fde, 4, uint64(len(data) + header)); frameWord(fde, width, 0x1234); frameWord(fde, width, 68); append(fde, byte(0))
+	for value = frameRecord(fde, extended) { append(data, value) }; ret data
+}
+
+fn frameCopy(data:[]byte) []byte
+{
+	copy = new([]byte); for value = data { append(copy, value) }; ret copy
+}
+
+fn rejectFrame(name:string, data:[]byte)
+{
+	records, e = macholink.DecodeEHFrame(data)
+	requireFrame(e != nil and records == nil, "accepted " + name)
+}
+
+fn testFrameLayouts()
+{
+	for encoding = [int64(0),2,3,4,10,11,12,16,18,19,20,26,27,28]
+	{
+		width:int64 = 8; format = encoding & 15
+		if format == 2 or format == 10 { width = 2 }
+		if format == 3 or format == 11 { width = 4 }
+		for extended = [false, true]
+		{
+			for version = [int64(1),3]
+			{
+				data = frameFixture(encoding, width, extended, version); original = frameCopy(data)
+				records, e = macholink.DecodeEHFrame(data)
+				if e != nil { eprintln(e.str()); exit(1) }
+				requireFrame(len(records) == 2 and records[0].isCIE and !records[1].isCIE, "CIE/FDE layout")
+				cie = records[0]; fde = records[1]; header:int64 = 4; if extended { header = 12 }
+				requireFrame(cie.offset == 0 and cie.size == header + 16 and cie.headerSize == header and cie.cieOffset == -1, "CIE extent")
+				requireFrame(cie.version == version and cie.codeAlignment == 1 and cie.dataAlignment == -8 and cie.returnRegister == 30, "CIE factors")
+				requireFrame(cie.addressEncoding == encoding and cie.addressWidth == width and cie.instructions == header + 13, "CIE encoding and instructions")
+				requireFrame(fde.offset == cie.size and fde.cieOffset == 0 and fde.headerSize == header and fde.size == header + 5 + width * 2, "FDE extent")
+				requireFrame(fde.addressOffset == fde.offset + header + 4 and fde.rangeOffset == fde.addressOffset + width, "FDE field positions")
+				requireFrame(fde.functionAddress == 0x1234 and fde.functionLength == 68 and fde.instructions == len(data), "FDE payload")
+				requireFrame(fde.version == version and fde.addressEncoding == encoding and fde.addressWidth == width and fde.codeAlignment == 1 and fde.dataAlignment == -8 and fde.returnRegister == 30, "FDE inherits CIE settings")
+				for index, value = original { requireFrame(data[index] == value, "changed input bytes") }
+				// Each FDE's backward CIE reference remains local to its group.
+				for value = original { append(data, value) }
+				more, e = macholink.DecodeEHFrame(data)
+				requireFrame(e == nil and len(more) == 4 and more[3].cieOffset == len(original), "multiple CIE groups")
+			}
+		}
+	}
+	for augmented = [false, true]
+	{
+		payload = [byte(0),0,0,0,1]
+		if augmented { append(payload, byte(122)) }; append(payload, byte(0))
+		for value = [byte(1),120,30] { append(payload, value) }
+		if augmented { append(payload, byte(0)) }
+		data = frameRecord(payload, false); fde = new([]byte)
+		frameWord(fde, 4, uint64(len(data) + 4)); frameWord(fde, 8, 0x1234); frameWord(fde, 8, 68)
+		if augmented { append(fde, byte(0)) }
+		for value = frameRecord(fde, false) { append(data, value) }
+		records, e = macholink.DecodeEHFrame(data)
+		requireFrame(e == nil and len(records) == 2 and records[0].augmented == augmented and records[1].augmented == augmented, "empty and z augmentation")
+		requireFrame(records[1].addressEncoding == 0 and records[1].addressWidth == 8 and records[1].functionLength == 68 and records[1].instructions == len(data), "default pointer encoding")
+	}
+	empty, e = macholink.DecodeEHFrame(new([]byte)); requireFrame(e == nil and len(empty) == 0, "empty section")
+	data = frameFixture(16, 8, false, 1)
+	for i = 0; i < 12; i += 1 { append(data, byte(0)) }
+	records, e = macholink.DecodeEHFrame(data); requireFrame(e == nil and len(records) == 2, "terminator with zero padding")
+	append(data, byte(1)); rejectFrame("data after terminator", data)
+}
+
+fn testFrameLEB()
+{
+	// These exact byte sequences cover all 64 bits, including sign extension.
+	for negative = [false, true]
+	{
+		payload = [byte(0),0,0,0,3,122,82,0]
+		for i = 0; i < 9; i += 1 { append(payload, byte(255)) }; append(payload, byte(1))
+		for i = 0; i < 9; i += 1 { if negative { append(payload, byte(128)) } else { append(payload, byte(255)) } }
+		if negative { append(payload, byte(127)) } else { append(payload, byte(0)) }
+		for value = [byte(30),1,16] { append(payload, value) }
+		records, e = macholink.DecodeEHFrame(frameRecord(payload, false))
+		requireFrame(e == nil and len(records) == 1 and records[0].codeAlignment == uint64(0xffffffffffffffff), "maximum code alignment")
+		expected = int64(9223372036854775807); if negative { expected = -9223372036854775807 - 1 }
+		requireFrame(records[0].dataAlignment == expected, "signed alignment boundary")
+		payload[17] = byte(2); rejectFrame("overflowing ULEB", frameRecord(payload, false)); payload[17] = byte(1)
+		payload[27] = byte(2); rejectFrame("overflowing SLEB", frameRecord(payload, false))
+	}
+}
+
+fn testFrameFunctionAddresses()
+{
+	for encoding = [int64(0),2,3,4,10,11,12,16,18,19,20,26,27,28]
+	{
+		format = encoding & 15; width:int64 = 8
+		if format == 2 or format == 10 { width = 2 }; if format == 3 or format == 11 { width = 4 }
+		data = frameFixture(encoding, width, false, 1)
+		records, e = macholink.DecodeEHFrame(data); requireFrame(e == nil, "decode address fixture")
+		fde = records[1]; expected = uint64(0x1234)
+		if (encoding & 16) != 0 { expected += uint64(0x10000 + fde.addressOffset) }
+		address, e = macholink.EHFrameFunctionAddress(fde, 0x10000)
+		requireFrame(e == nil and address == expected, "absolute/PC-relative function address")
+		fde.functionAddress = ~uint64(0); if width < 8 { fde.functionAddress = (uint64(1) << (width * 8)) - 1 }
+		expected = fde.functionAddress; if format >= 8 { expected = ~uint64(0) }
+		if (encoding & 16) != 0 { expected += uint64(0x10000 + fde.addressOffset) }
+		address, e = macholink.EHFrameFunctionAddress(fde, 0x10000)
+		requireFrame(e == nil and address == expected, "full-width and signed function address")
+		if width < 8
+		{
+			fde.functionAddress = uint64(1) << (width * 8)
+			_, rejected = macholink.EHFrameFunctionAddress(fde, 0); requireFrame(rejected != nil, "reject value outside fixed width")
+		}
+		_, rejected = macholink.EHFrameFunctionAddress(records[0], 0); requireFrame(rejected != nil, "CIE has no function address")
+	}
+	record = new macholink.EHFrameRecord; record.addressEncoding = 16; record.addressWidth = 8; record.addressOffset = 1
+	_, rejected = macholink.EHFrameFunctionAddress(record, ~uint64(0)); requireFrame(rejected != nil, "field address overflow")
+	record.addressOffset = -1
+	_, rejected = macholink.EHFrameFunctionAddress(record, 0); requireFrame(rejected != nil, "negative field offset")
+	record.addressOffset = 0; record.addressWidth = 4
+	_, rejected = macholink.EHFrameFunctionAddress(record, 0); requireFrame(rejected != nil, "encoding/width mismatch")
+	record.addressWidth = 8; record.addressEncoding = 255
+	_, rejected = macholink.EHFrameFunctionAddress(record, 0); requireFrame(rejected != nil, "unsupported pointer format")
+	_, rejected = macholink.EHFrameFunctionAddress(nil, 0); requireFrame(rejected != nil, "nil FDE record")
+}
+
+fn testFrameErrors()
+{
+	base = frameFixture(16, 8, false, 1)
+	for size = 1; size < len(base); size += 1
+	{
+		if size == 20 { continue } // A complete standalone CIE is valid.
+		rejectFrame("truncated prefix " + size.str(), base[0:size])
+	}
+	for field = [int64(8),12,14,15,16,24,44]
+	{
+		data = frameCopy(base)
+		if field == 8 { data[field] = 2 }
+		else if field == 12 { data[field] = 0 }
+		else if field == 14 { data[field] = 255 }
+		else if field == 15 { data[field] = 2 }
+		else if field == 16 { data[field] = 255 }
+		else if field == 24 { data[field] = 23 }
+		else { data[field] = 1 }
+		rejectFrame("invalid field " + field.str(), data)
+	}
+	for encoding = [int64(1),9,17,25,48,80,144,255]
+	{
+		data = frameCopy(base); data[16] = byte(encoding); rejectFrame("unsupported encoding", data)
+	}
+	for length = [uint64(1),2,3,0xfffffffe,0xffffffffffffffff]
+	{
+		data = new([]byte); frameWord(data, 4, 0xffffffff); frameWord(data, 8, length)
+		for i = 0; i < 4; i += 1 { append(data, byte(0)) }; rejectFrame("invalid extended length", data)
+	}
+	data = frameCopy(base); data[24] = 255; rejectFrame("CIE reference before section", data)
+	data = frameFixture(28, 8, false, 1); data[43] = 128; rejectFrame("negative FDE range", data)
+	data = frameCopy(base); data[11] = 65; data[19] = 65; rejectFrame("unterminated augmentation", data)
+	data = frameCopy(base); data[10] = 80; rejectFrame("personality augmentation", data)
+}
+
+fn compareFrameObject(dir:string, name:string)
+{
+	data, e = os.ReadfileBytes(dir + "/" + name + ".o"); requireFrame(e == nil, "read " + name)
+	unit, e = macholink.DecodeUnit(name, data); if e != nil { eprintln(e.str()); exit(1) }
+	rows = ""; found = false
+	for section = unit.object.sections
+	{
+		if section.segment != "__TEXT" or section.name != "__eh_frame" { continue }
+		found = true; records, e = macholink.DecodeEHFrame(section.data); if e != nil { eprintln(e.str()); exit(1) }
+		for record = records
+		{
+			if record.isCIE { rows += "CIE " + record.offset.str() + " " + record.size.str() + " " + record.version.str() + " " + record.codeAlignment.str() + " " + record.dataAlignment.str() + " " + record.returnRegister.str() + "\n" }
+			else { rows += "FDE " + record.offset.str() + " " + record.size.str() + " " + record.cieOffset.str() + " " + record.functionLength.str() + "\n" }
+		}
+	}
+	requireFrame(found, "missing EH frame section in " + name)
+	requireFrame(os.Writefile(dir + "/" + name + ".actual", rows) == nil, "write decoded rows")
+}
+
+fn main()
+{
+	testFrameLayouts(); testFrameLEB(); testFrameErrors(); testFrameFunctionAddresses()
+	dir = os.Envstr("MEH_MACHO_EH_DIR", ""); requireFrame(len(dir) != 0, "missing fixture directory")
+	compareFrameObject(dir, "apple"); compareFrameObject(dir, "native")
+	println("Mach-O EH frame decoder passed")
+}

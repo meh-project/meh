@@ -1,0 +1,178 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+// Copy identities are confined to a straight-line region. Unknown effects,
+// labels and calls forget them; partial GPR writes create a fresh identity.
+class Arm64RegisterCopies
+{
+	values:[]int64
+	epochs:[]int64
+	epoch:int64
+	next:int64
+	fn init()
+	{
+		self.values = new([]int64); self.epochs = new([]int64)
+		for i = 0; i < 31; i += 1 { append(self.values, 0); append(self.epochs, 0) }
+		self.epoch = 1; self.next = 1
+	}
+	fn value(number:int64) int64
+	{
+		if self.epochs[number] != self.epoch { self.write(number) }
+		ret self.values[number]
+	}
+	fn write(number:int64)
+	{
+		self.values[number] = self.next; self.next += 1
+		self.epochs[number] = self.epoch
+	}
+	fn preferred(number:int64) int64
+	{
+		if number == 18 or number >= 28 { ret number }
+		value = self.value(number)
+		// Prefer allocated homes and incoming arguments over expression
+		// temporaries. A fixed order keeps equivalent choices deterministic.
+		for group = 0; group < 4; group += 1
+		{
+			first = int64(11); last = int64(27)
+			if group == 1 { first = 1; last = 7 }
+			else if group == 2 { first = 0; last = 0 }
+			else if group == 3 { first = 8; last = 10 }
+			for candidate = first; candidate <= last; candidate += 1
+			{
+				if candidate != 18 and self.epochs[candidate] == self.epoch and self.values[candidate] == value { ret candidate }
+			}
+		}
+		ret number
+	}
+	fn step(effect:Arm64MachineInstruction) bool
+	{
+		if effect.kind == Arm64MachineKind.Boundary { self.epoch += 1; ret false }
+		i = effect.item.instruction
+		if effect.item.expression != nil { self.epoch += 1; ret false }
+		if i.opcode == arm64.MOVZ and i.immediate == 0 and effect.destination != nil and
+			effect.destination.kind == arm64.RegisterGPR and effect.destination.width == 64
+		{
+			self.values[effect.destination.number] = 0; self.epochs[effect.destination.number] = self.epoch; ret false
+		}
+		if effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg and i.rn.width == 64 and
+			effect.destination.kind == arm64.RegisterGPR and effect.destination.width == 64 and
+			effect.source.kind == arm64.RegisterGPR and effect.source.width == 64
+		{
+			destination = effect.destination.number; source = effect.source.number
+			if destination == source { ret true }
+			value = self.value(source); redundant = self.value(destination) == value
+			self.values[destination] = value; self.epochs[destination] = self.epoch
+			ret redundant
+		}
+		if effect.destination != nil and effect.destination.kind == arm64.RegisterGPR { self.write(effect.destination.number) }
+		ret false
+	}
+}
+
+// These non-writeback memory operations have explicit GPR effects. Preserve
+// every access and its order; other forms retain their existing classification.
+// Register identities never describe cached memory contents.
+fn arm64RegisterCopyEffect(item:arm64obj.Item, frameSize:int64) Arm64MachineInstruction
+{
+	effect = arm64MachineItemEffect(item, frameSize); effect.item = item
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.expression != nil or item.instruction == nil { ret effect }
+	i = item.instruction
+	if i.opcode < arm64.LDR or i.opcode > arm64.STRH or i.rd == nil or i.memory == nil or
+		(i.rd.kind != arm64.RegisterGPR and i.rd.kind != arm64.RegisterZero) or (i.rd.width != 32 and i.rd.width != 64) or
+		(i.rd.kind == arm64.RegisterGPR and (i.rd.number < 0 or i.rd.number > 30)) or
+		i.memory.mode != arm64.UnsignedOffset or i.memory.index != nil or i.memory.extension != 0 or i.memory.scaled or
+		i.memory.base == nil or i.memory.base.width != 64 or
+		(i.memory.base.kind != arm64.RegisterGPR and i.memory.base.kind != arm64.RegisterSP) or
+		(i.memory.base.kind == arm64.RegisterGPR and (i.memory.base.number < 0 or i.memory.base.number > 30)) { ret effect }
+	effect.kind = Arm64MachineKind.Load; effect.destination = i.rd
+	if i.opcode == arm64.STR or i.opcode == arm64.STRB or i.opcode == arm64.STRH
+	{
+		effect.kind = Arm64MachineKind.Store; effect.destination = nil; effect.source = i.rd
+	}
+	ret effect
+}
+
+fn arm64ForwardMemoryRegisters(effect:Arm64MachineInstruction, state:Arm64RegisterCopies) arm64obj.Item, error
+{
+	item = effect.item; i = item.instruction
+	base = i.memory.base; value = i.rd
+	if base.kind == arm64.RegisterGPR { base = arm64.GPR(state.preferred(base.number), 64) }
+	if effect.kind == Arm64MachineKind.Store and value.kind == arm64.RegisterGPR
+	{
+		if state.value(value.number) == 0 { value = arm64.ZR(value.width) }
+		else { value = arm64.GPR(state.preferred(value.number), value.width) }
+	}
+	if base.number == i.memory.base.number and base.kind == i.memory.base.kind and value.number == i.rd.number and value.kind == i.rd.kind { ret item, nil }
+	// Validate and clone through the structured ISA representation. Never
+	// mutate the source builder or silently repair an invalid instruction.
+	word, err = arm64.Encode(i); if err != nil { ret nil, err }
+	copy, decodeError = arm64.Decode(word); if decodeError != nil { ret nil, decodeError }
+	copy.memory.base = base; copy.rd = value
+	result = arm64obj.Instruction(copy, nil)
+	result.data = item.data; result.name = item.name; result.alignment = item.alignment; result.size = item.size; result.width = item.width
+	ret result, nil
+}
+
+fn arm64ForwardRegisterCopies(code:Arm64Code, frameSize:int64) Arm64Code, error
+{
+	items, err = arm64CodeItemsResult(code); if err != nil { ret nil, err }
+	state = new Arm64RegisterCopies; output = new([]arm64obj.Item)
+	for item = items
+	{
+		effect = arm64RegisterCopyEffect(item, frameSize)
+		if effect.kind == Arm64MachineKind.Load or effect.kind == Arm64MachineKind.Store
+		{
+			forwarded, forwardError = arm64ForwardMemoryRegisters(effect, state); if forwardError != nil { ret nil, forwardError }
+			effect = arm64RegisterCopyEffect(forwarded, frameSize); item = forwarded
+		}
+		if !state.step(effect) { append(output, item) }
+	}
+	ret arm64CodeItems(output), nil
+}
+
+fn arm64RegisterCopyBit(r:arm64.Register) uint64
+{
+	if r == nil or r.kind != arm64.RegisterGPR or r.number < 0 or r.number > 30 { ret 0 }
+	ret uint64(1) << r.number
+}
+
+// Allocation can remove a home store while leaving its literal or register
+// copy behind. Remove only copies and wide constants overwritten in the same
+// straight-line region. Keep every value at unknown/control-flow boundaries;
+// partial writes, memory reads and instructions with flags retain their effects.
+fn arm64DeadRegisterCopies(code:Arm64Code, frameSize:int64) Arm64Code, error
+{
+	items, err = arm64CodeItemsResult(code); if err != nil { ret nil, err }
+	keep = new([]bool); for item = items { append(keep, true) }
+	live = uint64(2147483647)
+	for index = len(items) - 1; index >= 0; index -= 1
+	{
+		item = items[index]; effect = arm64RegisterCopyEffect(item, frameSize)
+		if effect.kind == Arm64MachineKind.Boundary or item.expression != nil { live = 2147483647; continue }
+		i = item.instruction; destination = arm64RegisterCopyBit(effect.destination)
+		removable = (effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg) or
+			i.opcode == arm64.MOVZ or i.opcode == arm64.MOVN or i.opcode == arm64.MOVK
+		if removable and destination != 0 and (live & destination) == 0 { keep[index] = false; continue }
+		live &= ~destination
+		for source = [i.rn, i.rm, i.ra, i.rs] { live |= arm64RegisterCopyBit(source) }
+		if effect.kind == Arm64MachineKind.Store or i.opcode == arm64.MOVK { live |= arm64RegisterCopyBit(i.rd) }
+		if i.memory != nil { live |= arm64RegisterCopyBit(i.memory.base) | arm64RegisterCopyBit(i.memory.index) }
+	}
+	output = new([]arm64obj.Item)
+	for index, item = items { if keep[index] { append(output, item) } }
+	ret arm64CodeItems(output), nil
+}
+
+fn arm64OptimiseRegisterCopies(code:Arm64Code, frameSize:int64) Arm64Code, error
+{
+	result = code
+	// Removing a dead value temporary can leave the original address register
+	// intact at a store. A second round can then remove its address copy too.
+	for iteration = 0; iteration < 2; iteration += 1
+	{
+		forwarded, err = arm64ForwardRegisterCopies(result, frameSize); if err != nil { ret nil, err }
+		result, err = arm64DeadRegisterCopies(forwarded, frameSize); if err != nil { ret nil, err }
+	}
+	ret result, nil
+}

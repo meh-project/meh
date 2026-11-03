@@ -1,0 +1,130 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+mut arithmeticLocalTrace:string
+fn arithmeticLocalCode(name:string, register:arm64.Register, s:Arm64State) Arm64Code
+{
+	arithmeticLocalTrace += name + ","
+	value = int64(7); if name == "addend" { value = 3 }
+	ret arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, register, nil, value, 0)])
+}
+fn arithmeticTrapReference(label:string, path:string, line:int64, symbol:string) string
+{
+	literalReferenceData += ".section __TEXT,__const\n" + label + ":\n"
+	for b = strbytes(path) { literalReferenceData += "  .byte " + int64(b).str() + "\n" }; literalReferenceData += "  .byte 0\n"
+	ret "  adrp x0, " + label + "@PAGE\n  add x0, x0, " + label + "@PAGEOFF\n  mov x1, #" + line.str() + "\n  bl " + symbol + "\n"
+}
+fn arithmeticFragments(program:arm64obj.Program, items:[]arm64obj.Item, s:Arm64State) string
+{
+	reference = ""; s.nextLabel = 100000
+	for symbol = ["_mehfn.arithOverflow", "_mehfn.divZero", "_mehfn.nilDeref"] { reference += normaliseFunction(program, items, symbol, new Arm64Code, "") }
+	// Field-body references isolate loads/stores. Check the actual nil-guard
+	// fragment independently; integration tests exercise its field composition.
+	for register = [int64(0), int64(1), int64(9)]
+	{
+		n = new Node; n.source = "nil guard"; n.line = 23
+		before = s.nextLabel
+		code = arm64NilGuardCode(arm64.GPR(register, 64), n, s)
+		label = "Lmeh" + before.str()
+		text = "  cbnz x" + register.str() + ", " + label + "\n" + arithmeticTrapReference(".Lmehfile" + (before + 1).str(), "nil guard", 23, "_mehfn.nilDeref") + label + ":\n"
+		reference += normaliseFunction(program, items, "_nil_guard_" + register.str(), code, text)
+	}
+	for sourceCase = 0; sourceCase < 3; sourceCase += 1
+	{
+		for index, op = ["+", "-", "*"]
+		{
+			n = new Node; n.source = "node path 🍓"; n.line = 37; s.sourcePath = "state path"; s.sourceLine = 37
+			path = n.source
+			if sourceCase >= 1 { n.source = ""; n.line = 0; path = s.sourcePath }
+			if sourceCase == 2 { s.sourcePath = ""; path = "source" }
+			before = s.nextLabel; dataCount = len(s.dataSections)
+			code = arm64CheckedArithmeticCode(op, n, s)
+			label = "Lmehov" + before.str(); file = ".Lmehfile" + (before + 1).str()
+			text = "  adds x0, x9, x0\n  b.vc " + label + "\n"
+			if op == "-" { text = "  subs x0, x9, x0\n  b.vc " + label + "\n" }
+			if op == "*" { text = "  smulh x10, x9, x0\n  mul x0, x9, x0\n  asr x11, x0, #63\n  cmp x10, x11\n  b.eq " + label + "\n" }
+			text += arithmeticTrapReference(file, path, 37, "_mehfn.arithOverflow") + label + ":\n"
+			requireCode(code.complete and s.error == "" and s.nextLabel == before + 2 and len(s.dataSections) == dataCount + 1, "checked arithmetic preserves source fallback, label order and typed trap fixups")
+			requireCode(str(s.dataSections[dataCount].items[1].data) == path and s.dataSections[dataCount].items[2].data[0] == byte(0), "checked trap keeps original source bytes and terminator")
+			reference += normaliseFunction(program, items, "_arithmetic_checked_" + sourceCase.str() + "_" + index.str(), code, text)
+		}
+	}
+	for index, line = [int64(65535), 65536, 0, -1]
+	{
+		n = new Node; n.source = "line boundary"; n.line = line; s.sourceLine = line
+		before = s.nextLabel; code = arm64TrapAtCode(n, s, "_mehfn.divZero")
+		file = ".Lmehfile" + before.str()
+		requireCode(code.complete and s.error == "" and s.nextLabel == before + 1, "trap source lines preserve one label across immediate boundaries")
+		reference += normaliseFunction(program, items, "_arithmetic_location_" + index.str(), code, arithmeticTrapReference(file, "line boundary", line, "_mehfn.divZero"))
+	}
+	for index, name = ["add", "sub", "mul"]
+	{
+		code = arm64CodeJoin([arm64RawMoveCode(9), arm64PairNormaliseMoveCode(0, 1), arm64JumpCode("_arithmetic_checked_0_" + index.str())])
+		reference += normaliseFunction(program, items, "_arithmetic_safe_" + name, code, "  mov x9, x0\n  mov x0, x1\n  b _arithmetic_checked_0_" + index.str() + "\n")
+	}
+	for mode = 0; mode < 5; mode += 1
+	{
+		n = new Node; n.source = "guard"; n.line = 19; value = new Node; value.kind = N.IntLit; value.value = 1
+		if mode == 2 { value.value = 0 }; if mode == 3 { value.kind = N.Other }; if mode == 4 { value.value = -1 }
+		n.parts = [new Node, value]; s.checkedDivision = mode != 0
+		before = s.nextLabel; dataCount = len(s.dataSections); code = arm64DivZeroGuardCode(arm64.GPR(0, 64), n, s); text = ""
+		if mode == 2 or mode == 3
+		{
+			label = "Lmehdz" + before.str(); file = ".Lmehfile" + (before + 1).str()
+			text = "  cmp x0, #0\n  b.ne " + label + "\n" + arithmeticTrapReference(file, "guard", 19, "_mehfn.divZero") + label + ":\n"
+			requireCode(s.nextLabel == before + 2 and len(s.dataSections) == dataCount + 1, "dynamic/zero divisor retains source trap")
+		}
+		else { requireCode(s.nextLabel == before and len(s.dataSections) == dataCount, "disabled/nonzero literal guard has no label or data effects") }
+		requireCode(code.complete and s.error == "", "division guard remains structured")
+		reference += normaliseFunction(program, items, "_arithmetic_guard_" + mode.str(), code, text)
+	}
+	divisors = [int64(2), 4, 8, 1024, 4611686018427387904, 3, 5, 7, 10, 15]
+	shifts = [int64(1), 2, 3, 10, 62, 0, 1, 1, 2, 3]
+	magics = [int64(0), 0, 0, 0, 0, 6148914691236517206, 7378697629483820647, 5270498306774157605, 7378697629483820647, -8608480567731124087]
+	for index, divisor = divisors
+	{
+		for op = ["/", "%"]
+		{
+			n = new Node; value = new Node; value.kind = N.IntLit; value.value = divisor; n.parts = [new Node, value]; s.ubsan = false
+			body = arm64SignedConstantDivisionCode(op, true, n, s); requireCode(body != nil and body.complete and s.error == "", "constant division retains typed quotient/remainder")
+			text = ""; magic = magics[index]; shift = shifts[index]
+			if index < 5 { text = "  asr x10, x9, #63\n  and x10, x10, #" + (divisor - 1).str() + "\n  add x10, x9, x10\n  asr x10, x10, #" + shift.str() + "\n" }
+			else
+			{
+				// These independent constants require all four explicit halves.
+				for half = 0; half < 4; half += 1
+				{
+					operation = "movz"; if half > 0 { operation = "movk" }
+					text += "  " + operation + " x10, #" + ((uint64(magic) >> (half * 16)) & uint64(65535)).str()
+					if half > 0 { text += ", lsl #" + (half * 16).str() }; text += "\n"
+				}
+				text += "  smulh x10, x9, x10\n"; if magic < 0 { text += "  add x10, x10, x9\n" }
+				if shift > 0 { text += "  asr x10, x10, #" + shift.str() + "\n" }; text += "  add x10, x10, x10, lsr #63\n"
+			}
+			if op == "/" { text += "  mov x0, x10\n" } else { text += "  msub x0, x10, x0, x9\n" }
+			name = "q"; if op == "%" { name = "r" }
+			// Preserve the incoming dividend while materialising the divisor.
+			prefix = arm64CodeJoin([arm64RawMoveCode(9), arm64IntegerCode(divisor, s)])
+			prefixText = "  mov x9, x0\n  mov x0, #" + divisor.str() + "\n"
+			reference += normaliseFunction(program, items, "_arithmetic_" + name + index.str(), arm64CodeJoin([prefix, body]), prefixText + text)
+		}
+	}
+	for rejected = 0; rejected < 5; rejected += 1
+	{
+		n = new Node; value = new Node; value.kind = N.IntLit; value.value = 3; n.parts = [new Node, value]; s.ubsan = rejected == 0
+		if rejected == 2 { value.kind = N.Other }; if rejected == 3 { value.value = 1 }; if rejected == 4 { n.parts = new([]Node) }
+		requireCode(arm64SignedConstantDivisionCode("/", rejected != 1, n, s) == nil, "unsupported constant lowering retains the ordinary division path")
+	}
+	s.ubsan = false; s.localTypes["left"] = castType(TK.Int, 64); s.localTypes["addend"] = castType(TK.Int, 64)
+	left = new Node; left.kind = N.Name; left.text = "left"; factor = new Node; factor.kind = N.IntLit; factor.value = 5
+	product = new Node; product.kind = N.Binary; product.text = "*"; product.parts = [left, factor]
+	addend = new Node; addend.kind = N.Name; addend.text = "addend"
+	n = new Node; n.kind = N.Binary; n.text = "+"; n.parts = [product, addend]; arithmeticLocalTrace = ""
+	code, found = arm64LocalIntegerMultiplyAddCode(n, s)
+	requireCode(found and code.complete and arithmeticLocalTrace == "left,addend,", "fused multiply-add keeps local load order")
+	reference += normaliseFunction(program, items, "_arithmetic_madd", code, "  mov x9, #7\n  mov x0, #5\n  mov x10, x0\n  mov x0, #3\n  madd x0, x9, x10, x0\n")
+	s.ubsan = true; arithmeticLocalTrace = ""; declined, selected = arm64LocalIntegerMultiplyAddCode(n, s)
+	requireCode(!selected and declined == nil and arithmeticLocalTrace == "", "sanitised multiply-add falls back before loading locals")
+	ret reference
+}

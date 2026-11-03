@@ -1,0 +1,320 @@
+@mod mehc
+@dot os
+@dot strings
+@inc test
+@inc macholink
+@inc darwinlink
+@inc object
+
+class BuildOptions
+{
+	validatedLibraries:[]DynLib
+	internal:bool
+	linkInputs:macholink.DarwinInputFiles
+	externalRuntimePath:string
+	externalStdlibPath:string
+	staticRuntime:bool
+	staticStdlib:bool
+	debugInfo:bool
+	temporaryLibraries:[]string
+	darwinObjectInputs:[]DarwinObjectInput
+	darwinOsoPrefix:string
+	darwinObjectSigner:string
+	darwinSearchInputs:DarwinSearchInputs
+}
+fn canonicalPath(path:string) string { value, e = Realpath(path); if e != nil { ret path }; ret value }
+fn usesInternalDarwinLink(o:BuildOptions) bool { ret o.internal }
+fn isAppleHost() bool { ret true }
+fn selectedTarget(o:BuildOptions) string { ret "aarch64-apple-macos15.0" }
+fn isDarwinArm64Target(target:string) bool { ret target == "aarch64-apple-macos15.0" }
+fn darwinObjectSignTool(o:BuildOptions) string { ret "/usr/bin/codesign" }
+fn diagnosticMessage(message:string) { eprintln(message) }
+fn printVerbose(o:BuildOptions, arguments:[]string) { }
+fn showOut(stdout:string, stderr:string) { eprintln(stdout); eprintln(stderr) }
+fn runCmd(arguments:[]string) string, string, string, string
+{
+	result, e = Run(arguments)
+	if e != nil { ret "", "", "1", e.str() }
+	if len(result) != 3 { ret "", "", "1", "invalid process result" }
+	ret result[0], result[1], result[2], ""
+}
+fn buildWorkspace() string { ret Envstr("MEH_DYNLIB_INPUT_ROOT", "") + "/copies with spaces-" + nano().str() }
+fn cleanupBuildWorkspace(path:string)
+{
+	if len(path) == 0 { ret }
+	names, e = Readdir(path); if e != nil { exit(1) }
+	for name = names
+	{
+		child = path + "/" + name
+		info, e = Lstat(child); if e != nil { exit(1) }
+		if info.IsDir() and !info.IsSymlink() { cleanupBuildWorkspace(child) }
+		else if Remove(child) != nil { exit(1) }
+	}
+	if RemoveDir(path) != nil { exit(1) }
+}
+
+fn linkedIdentifier(path:string) string
+{
+	result, e = Run(["/usr/bin/codesign", "--display", "--verbose=2", path])
+	if e != nil or len(result) != 3 { ret "" }
+	for line = Split(result[1], "\n") { if HasPrefix(line, "Identifier=") { ret line } }
+	ret ""
+}
+
+fn prefixObjects(root:string, sdk:string, t:test.Tester)
+{
+	originalDirectory, e = Cwd(); if e != nil { exit(1) }
+	physical, e = Realpath(root); if e != nil or Chdir(physical) != nil { exit(1) }
+	objectPath = physical + "/consumer.o"
+	prefixes = [physical, physical + "/", "."]
+	expected = ["/consumer.o", "consumer.o", "consumer.o"]
+	for prefixIndex, prefix = prefixes
+	{
+		policy = new BuildOptions; policy.linkInputs = new macholink.DarwinInputFiles
+		_, e = policy.linkInputs.read(objectPath); if e != nil { exit(1) }
+		outputPath = root + "/prefix-consumer-" + prefixIndex.str()
+		arguments = ["/usr/bin/ld", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-syslibroot", sdk, "-o", outputPath, "-rpath", root, objectPath, root + "/libfixture.dylib", "-lSystem", "-oso_prefix", prefix]
+		prepared, privateWorkspace, prepareError = prepareDarwinLibraryArguments(policy, arguments)
+		t.expect(prepareError == nil and len(privateWorkspace) > 0, "capture object with explicit OSO prefix")
+		if prepareError != nil { exit(1) }
+		result, runError = Run(prepared)
+		t.expect(runError == nil and len(result) == 3 and result[2] == "0", "Apple linker accepts object prefix control")
+		if runError != nil or len(result) != 3 or result[2] != "0" { exit(1) }
+		cleanupBuildWorkspace(privateWorkspace)
+		t.expect(restoreDarwinObjectImage(outputPath, policy), "restore prefixed object metadata after input cleanup")
+		bytes, e = ReadfileBytes(outputPath); if e != nil { exit(1) }
+		image, e = object.ParseMachOImage(bytes); if e != nil { exit(1) }
+		found = false
+		for symbol = image.symbols { if symbol.type == 0x66 and symbol.name == expected[prefixIndex] { found = true } }
+		t.expect(found, "preserve Apple's OSO prefix semantics: " + prefix)
+		result, runError = Run([outputPath])
+		t.expect(runError == nil and len(result) == 3 and result[2] == "17", "prefixed metadata retains executable behaviour")
+	}
+	if Chdir(originalDirectory) != nil { exit(1) }
+}
+
+fn main()
+{
+	t = new test.Tester
+	root = Envstr("MEH_DYNLIB_INPUT_ROOT", ""); sdk = Envstr("MEH_DYNLIB_INPUT_SDK", "")
+	path = root + "/current.dylib"
+	original, e = ReadfileBytes(root + "/before.dylib"); if e != nil { exit(1) }
+	replacement, e = ReadfileBytes(root + "/after.dylib"); if e != nil { exit(1) }
+	if Writefile(path, str(original)) != nil { exit(1) }
+	a = new Analyzer; a.targetTriple = "aarch64-apple-macos15.0"
+	a.registerDynlib(path, root, new Node)
+	t.equal(len(a.errors), 0, "validate the original library")
+	if len(a.dynlibs) != 1 { exit(1) }
+	library = a.dynlibs[0]
+	if Writefile(path, str(replacement)) != nil { exit(1) }
+	files = new macholink.DarwinInputFiles
+	e = captureDarwinLibraries(a.dynlibs, files)
+	t.expect(e == nil and files != nil, "seed validated images after physical replacement")
+	if e != nil or files == nil { exit(1) }
+	captured, e = files.read(path)
+	t.expect(e == nil and str(captured) == str(original), "link inputs retain the validated bytes")
+	if Remove(path) != nil { exit(1) }
+	binding, e = files.realpath(path)
+	t.expect(e == nil and binding == library.binding, "retain the validated canonical binding after deletion")
+	modified, e = files.modifiedSeconds(path)
+	t.expect(e == nil and modified == library.modified, "retain the acquired timestamp")
+	arguments = ["-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-syslibroot", sdk, "-o", root + "/consumer", "-rpath", root, root + "/consumer.o", path, "-lSystem"]
+	warnings = new([]string)
+	image, output, e = macholink.DarwinCommandWithInputs(arguments, warnings, files)
+	t.expect(e == nil, "link the validated export even though its physical path was removed")
+	if e != nil { eprintln(e); exit(1) }
+	image, e = macholink.SignAdHocImage(image, "held-consumer")
+	t.expect(e == nil, "sign the ARM64 executable control")
+	if e != nil { exit(1) }
+	t.expect(Writefile(output, str(image)) == nil and Chmod(output, 0o755) == nil, "write executable control")
+	// The executable's load command keeps the original install name. Supply
+	// the reference provider at that name only for the subsequent run control.
+	t.expect(Writefile(root + "/libfixture.dylib", str(original)) == nil, "restore runtime provider by its install name")
+	t.expect(files.complete, "normal acquired reads remain complete")
+	options = new BuildOptions; options.validatedLibraries = a.dynlibs
+	external = ["/usr/bin/ld"]
+	for argument = arguments { if argument == output { append(external, root + "/consumer-external") } else { append(external, argument) } }
+	prepared, workspace, prepareError = prepareDarwinLibraryArguments(options, external)
+	t.expect(prepareError == nil and len(workspace) > 0, "external linking receives private validated images")
+	if prepareError != nil { eprintln(prepareError); exit(1) }
+	defer cleanupBuildWorkspace(workspace)
+	t.expect(prepared[0] == external[0], "preserve the explicitly selected external linker")
+	sawCopy = false; sawRpath = false
+	for i, argument = prepared
+	{
+		if argument == workspace + "/provider-0.dylib"
+		{
+			data, readError = ReadfileBytes(argument)
+			t.expect(readError == nil and str(data) == str(original), "external linker input matches validated generation")
+			sawCopy = true
+		}
+		if argument == "-rpath" { sawRpath = prepared[i + 1] == root }
+	}
+	t.expect(sawCopy and sawRpath, "rewrite explicit inputs while retaining logical rpaths")
+	result, runError = Run(prepared)
+	t.expect(runError == nil and len(result) == 3 and result[2] == "0", "Apple ld links the private validated generation")
+	if runError != nil or len(result) != 3 or result[2] != "0" { for line = result { eprintln(line) }; exit(1) }
+	roles = ["selected linker", "-o", path, "-rpath", path, "-install_name", path, "-platform_version", "macos", "15.0", "15.0", path]
+	roleArguments, roleWorkspace, roleError = prepareDarwinLibraryArguments(options, roles)
+	t.expect(roleError == nil and len(roleWorkspace) > 0, "snapshot explicit inputs independently of equal metadata values")
+	if roleError != nil { exit(1) }
+	defer cleanupBuildWorkspace(roleWorkspace)
+	t.expect(roleArguments[2] == path and roleArguments[4] == path and roleArguments[6] == path and roleArguments[11] != path, "preserve output, rpath and install-name operands when they equal an input path")
+	toolArguments, toolWorkspace, toolError = prepareDarwinLibraryArguments(options, [path, path])
+	t.expect(toolError == nil and len(toolWorkspace) > 0, "snapshot inputs independently of the selected executable")
+	if toolError != nil { exit(1) }
+	defer cleanupBuildWorkspace(toolWorkspace)
+	t.expect(toolArguments[0] == path and toolArguments[1] != path, "never rewrite the selected executable")
+	forwarded = ["selected driver", "-Wl,-needed_library," + path, "-Wl,-rpath," + path, path]
+	forwardArguments, forwardWorkspace, forwardError = prepareDarwinLibraryArguments(options, forwarded)
+	t.expect(forwardError == nil and len(forwardArguments) == 7, "forwarded library operands receive private captured images")
+	if forwardError != nil or len(forwardArguments) != 7 { exit(1) }
+	defer cleanupBuildWorkspace(forwardWorkspace)
+	t.expect(forwardArguments[1] == "-Xlinker" and forwardArguments[2] == "-needed_library" and forwardArguments[3] == "-Xlinker" and forwardArguments[4] == forwardArguments[6] and forwardArguments[4] != path and forwardArguments[5] == forwarded[2], "driver file forwarding shares the captured input while preserving logical rpaths")
+	xlinker = ["selected driver", "-Xlinker", "-rpath", "-Xlinker", path, "-Xlinker", "-needed_library", "-Xlinker", path, path]
+	xArguments, xWorkspace, xError = prepareDarwinLibraryArguments(options, xlinker)
+	t.expect(xError == nil and len(xArguments) == len(xlinker) and len(xWorkspace) > 0, "capture explicit Xlinker file operands")
+	if xError != nil or len(xArguments) != len(xlinker) { exit(1) }
+	defer cleanupBuildWorkspace(xWorkspace)
+	t.expect(xArguments[4] == path and xArguments[8] != path and xArguments[8] == xArguments[9], "Xlinker metadata stays logical while repeated file operands share a copy")
+	commaPath = root + "/comma,provider.dylib"
+	e = options.linkInputs.captureFile(commaPath, original, library.binding, library.modified)
+	t.expect(e == nil, "acquire a provider whose logical filename contains a comma")
+	if e != nil { exit(1) }
+	mixedInputs = [
+		["driver", "-Xlinker", "-rpath", "-Wl," + root, "-Xlinker", path],
+		["driver", "-Wl,-rpath", "-Xlinker", path, path],
+		["driver", "-Wl,-rpath," + path + "," + path],
+		["driver", "-Xlinker", "-map", "-Xlinker", path, path],
+		["driver", "-Wl,-needed_library," + path + ",-dead_strip"],
+		["driver", "-Xlinker", "-platform_version", "-Wl,macos,15.0", "-Xlinker", "15.0", "-Wl," + path],
+		["driver", "-Wl,-needed_library," + commaPath]
+	]
+	mixedExpected = [
+		["-rpath", root, "@copy"],
+		["-rpath", path, "@copy"],
+		["-rpath", path, "@copy"],
+		["-map", path, "@copy"],
+		["-needed_library", "@copy", "-dead_strip"],
+		["-platform_version", "macos", "15.0", "15.0", "@copy"],
+		["-needed_library", "@copy"]
+	]
+	for caseIndex, input = mixedInputs
+	{
+		mixedArguments, mixedWorkspace, mixedError = prepareDarwinLibraryArguments(options, input)
+		t.expect(mixedError == nil and len(mixedWorkspace) > 0, "mixed forwarding captures a provider: " + caseIndex.str())
+		if mixedError != nil or len(mixedWorkspace) == 0 { exit(1) }
+		logical, logicalError = darwinlink.DirectFlags(mixedArguments[1:])
+		expected = mixedExpected[caseIndex]
+		t.expect(logicalError == nil and len(logical) == len(expected), "mixed forwarding retains logical operand count: " + caseIndex.str())
+		if logicalError != nil or len(logical) != len(expected) { exit(1) }
+		for index, value = expected
+		{
+			if value == "@copy"
+			{
+				data, readError = ReadfileBytes(logical[index])
+				t.expect(logical[index] != path and readError == nil and str(data) == str(original), "mixed forwarding uses held input bytes: " + caseIndex.str())
+			}
+			else { t.expect(logical[index] == value, "mixed forwarding preserves metadata: " + caseIndex.str()) }
+		}
+		if caseIndex == 0 or caseIndex == 1 or caseIndex == 2 or caseIndex == 4 or caseIndex == 6
+		{
+			driverArguments = ["/usr/bin/clang", "--target=aarch64-apple-macos15.0", "-isysroot", sdk, root + "/consumer.o", "-o", root + "/mixed-consumer-" + caseIndex.str()]
+			if caseIndex != 0 { append(driverArguments, "-Wl,-rpath," + root) }
+			for argument = mixedArguments[1:] { append(driverArguments, argument) }
+			driverResult, driverError = Run(driverArguments)
+			driverOK = driverError == nil and len(driverResult) == 3 and driverResult[2] == "0"
+			t.expect(driverOK, "Apple's driver accepts rewritten mixed forwarding: " + caseIndex.str())
+			if !driverOK { for line = driverResult { eprintln(line) }; exit(1) }
+			execution, executionError = Run([root + "/mixed-consumer-" + caseIndex.str()])
+			executed = executionError == nil and len(execution) == 3 and execution[2] == "17"
+			t.expect(executed, "mixed-forwarding executable uses the captured provider: " + caseIndex.str())
+			if !executed { for line = execution { eprintln(line) }; exit(1) }
+		}
+		cleanupBuildWorkspace(mixedWorkspace)
+	}
+	bare = new BuildOptions; bare.linkInputs = new macholink.DarwinInputFiles
+	e = captureDarwinLibraries(a.dynlibs, bare.linkInputs); if e != nil { exit(1) }
+	_, e = bare.linkInputs.read(root + "/consumer.o"); if e != nil { exit(1) }
+	bareArguments, bareWorkspace, bareError = prepareDarwinLibraryArguments(bare, external)
+	t.expect(bareError == nil and len(bareWorkspace) > 0, "held ordinary dylibs do not require a Meh contract selection")
+	if bareError != nil or len(bareWorkspace) == 0 { exit(1) }
+	t.expect(bareArguments[len(bareArguments) - 2] != path, "rewrite an ordinary captured dylib operand")
+	bareResult, bareRunError = Run(bareArguments)
+	t.expect(bareRunError == nil and len(bareResult) == 3 and bareResult[2] == "0", "link captured ordinary objects and providers")
+	if bareRunError != nil or len(bareResult) != 3 or bareResult[2] != "0" { exit(1) }
+	originalIdentifier = linkedIdentifier(root + "/consumer-external")
+	cleanupBuildWorkspace(bareWorkspace)
+	t.expect(restoreDarwinObjectImage(root + "/consumer-external", bare), "restore object paths after private input cleanup")
+	t.expect(!cacheLinkInputsComplete(bare), "an unkeyed signing step cannot publish an earlier cache identity")
+	updatedBytes, updatedReadError = ReadfileBytes(root + "/consumer-external")
+	updatedImage, updatedParseError = object.ParseMachOImage(updatedBytes)
+	t.expect(updatedReadError == nil and updatedParseError == nil, "restored metadata remains a valid image")
+	if updatedReadError != nil or updatedParseError != nil { exit(1) }
+	foundObject = false
+	for symbol = updatedImage.symbols
+	{
+		if symbol.type == 0x66 and symbol.name == root + "/consumer.o" { foundObject = true }
+	}
+	t.expect(foundObject, "published OSO names retain the original object path")
+	signedResult, signedError = Run(["/usr/bin/codesign", "--verify", "--strict", root + "/consumer-external"])
+	t.expect(signedError == nil and len(signedResult) == 3 and signedResult[2] == "0", "restored metadata has a valid code signature")
+	t.expect(len(originalIdentifier) > 0 and linkedIdentifier(root + "/consumer-external") == originalIdentifier, "signature refresh retains the selected linker's complete identifier")
+	options.debugInfo = true; options.temporaryLibraries = new([]string)
+	debugArguments, debugWorkspace, debugError = prepareDarwinLibraryArguments(options, external)
+	t.expect(debugError == nil and debugWorkspace == "" and len(options.temporaryLibraries) == 1, "debug copies transfer to the complete build lifetime")
+	if debugError != nil or len(options.temporaryLibraries) != 1 { exit(1) }
+	t.expect(Exists(options.temporaryLibraries[0] + "/provider-0.dylib"), "debug inputs remain available after link argument preparation")
+	cleanupBuildWorkspace(options.temporaryLibraries[0]); options.debugInfo = false
+	stubPath = root + "/ordinary.tbd"
+	stubData, stubReadError = ReadfileBytes(sdk + "/usr/lib/libSystem.tbd")
+	if stubReadError != nil or Writefile(stubPath, str(stubData)) != nil { exit(1) }
+	stubOptions = new BuildOptions; stubOptions.linkInputs = new macholink.DarwinInputFiles
+	_, stubReadError = stubOptions.linkInputs.read(stubPath)
+	_, stubBindingError = stubOptions.linkInputs.realpath(stubPath)
+	t.expect(stubReadError == nil and stubBindingError == nil, "acquire a real SDK text stub and its binding")
+	if stubReadError != nil or stubBindingError != nil or Remove(stubPath) != nil { exit(1) }
+	stubArguments, stubWorkspace, stubError = prepareDarwinLibraryArguments(stubOptions, ["selected linker", stubPath])
+	t.expect(stubError == nil and len(stubWorkspace) > 0 and HasSuffix(stubArguments[1], ".tbd"), "owned text stubs keep the suffix used by external linkers")
+	if stubError != nil or len(stubWorkspace) == 0 { exit(1) }
+	defer cleanupBuildWorkspace(stubWorkspace)
+	stubCopy, stubReadError = ReadfileBytes(stubArguments[1])
+	t.expect(stubReadError == nil and str(stubCopy) == str(stubData), "text stub copies retain their acquired bytes after source deletion")
+	options.internal = true
+	unchanged, noWorkspace, prepareError = prepareDarwinLibraryArguments(options, external)
+	t.expect(prepareError == nil and noWorkspace == "" and len(unchanged) == len(external) and unchanged[0] == external[0], "the in-process linker keeps its held-input path")
+	files.seal()
+	t.expect(files.captureFile(path, original, library.binding, library.modified) == nil, "identical capture is idempotent after freeze")
+	t.expect(files.captureFile(path, replacement, library.binding, library.modified) != nil, "conflicting bytes are rejected")
+	retained, e = files.read(path)
+	t.expect(e == nil and str(retained) == str(original), "failed capture preserves the original bytes")
+	t.expect(!files.complete, "conflicting generations prevent cache publication")
+	t.expect(files.captureFile(path, original, root + "/different-binding", library.modified) != nil, "conflicting canonical binding is rejected")
+	t.expect(files.captureFile(path, original, library.binding, library.modified + 1) != nil, "conflicting timestamp is rejected")
+	t.expect(files.captureFile(root + "/new-file", original, library.binding, library.modified) != nil, "a new acquisition after freeze is rejected")
+	missing = new macholink.DarwinInputFiles
+	t.expect(!missing.exists(path), "observe the missing physical path")
+	t.expect(missing.captureFile(path, original, library.binding, library.modified) != nil and !missing.exists(path), "capture cannot rewrite an earlier absence observation")
+	directory = new macholink.DarwinInputFiles
+	t.expect(directory.isDirectory(root), "observe a directory")
+	t.expect(directory.captureFile(root, original, library.binding, library.modified) != nil and directory.isDirectory(root), "capture cannot turn an observed directory into a file")
+	copy = new macholink.DarwinInputFiles
+	input = [byte(1), byte(2)]
+	t.expect(copy.captureFile(path, input, library.binding, library.modified) == nil, "capture caller-owned storage")
+	input[0] = 9
+	first, e = copy.read(path)
+	t.expect(e == nil and first[0] == 1, "capture defensively copies caller storage")
+	first[0] = 7
+	second, e = copy.read(path)
+	t.expect(e == nil and second[0] == 1, "reads cannot mutate the held image")
+	invalid = new macholink.DarwinInputFiles
+	t.expect(invalid.captureFile(path, original, "relative-binding", 0) != nil and !invalid.complete, "reject an unbound relative canonical path")
+	aliases = new macholink.DarwinInputFiles
+	t.expect(aliases.captureFile(path, original, library.binding, library.modified) == nil, "acquire a canonical image")
+	t.expect(aliases.captureFile(path + ".alias", original, library.binding, library.modified) == nil, "aliases can share one validated generation")
+	t.expect(aliases.captureFile(path + ".changed-alias", replacement, library.binding, library.modified) != nil and !aliases.complete, "one canonical identity cannot carry conflicting image generations")
+	prefixObjects(root, sdk, t)
+	searchInputs(root, sdk, t)
+	searchMetadata(root, t)
+	if t.summary("held dynlib linking") != 0 { exit(1) }
+}

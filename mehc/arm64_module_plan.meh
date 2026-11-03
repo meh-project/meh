@@ -1,0 +1,558 @@
+@mod mehc
+@dot compiler
+@dot os
+@dot strings
+
+class Arm64ModulePlan
+{
+	analyzer:Analyzer
+	items:[]Node
+	libraryItems:[]Node
+	state:Arm64State
+	triple:string
+	embedded:Arm64EmbeddedAssembly
+	rawLibraryEntries:map[string]string
+	classDeallocAliases:map[string]string
+}
+
+// These builds have a known provider and always use the general producer.
+// Assembly-only inputs cannot be removed by shared-native source selection.
+fn arm64CanDeferCachePreparation(o:BuildOptions, assets:[]AssemblyDirective, captured:bool) bool
+{
+	if !captured or o.debugInfo or o.freestanding or isDarwinArm64ObjectOnly(o) { ret false }
+	if !o.libraryWholeObject and len(o.externalRuntimePath) == 0 { ret false }
+	if o.libraryWholeObject or len(o.externalStdlibPath) == 0 { ret true }
+	for asset = assets { if asset.kind != "asm" { ret false } }
+	ret true
+}
+
+fn arm64PrepareBuild(a:Analyzer, items:[]Node, libraryItems:[]Node, libraryMode:bool, libraryName:string, outPath:string, o:BuildOptions, assets:[]AssemblyDirective) Arm64ModulePlan, Arm64ScalarModule, []AssemblyDirective, int64
+{
+	plan, code = arm64PrepareModule(a, items, libraryItems, libraryMode, libraryName, outPath, o)
+	if code != 0 { ret nil, nil, assets, code }
+	if !installedProviderInputsValid(o) { ret nil, nil, assets, 1 }
+	if len(o.externalRuntimePath) > 0 { assets = withoutRuntimeAssembly(assets) }
+	assets = arm64SharedNativeAssets(assets, plan, o)
+	o.nativeObjectiveC = hasObjectiveCSource(assets)
+	markNativeCompilers(o, assets)
+	selected, scalarError = arm64SelectScalarModule(plan, o, assets)
+	if scalarError != nil { diagnosticMessage("error: " + scalarError.str()); ret nil, nil, assets, 1 }
+	o.arm64Producer = arm64NativeProducer
+	if selected != nil { o.arm64Producer = arm64NativeScalarProducer }
+	validateBuildTools(o)
+	ret plan, selected, assets, 0
+}
+
+fn arm64PrepareModule(a:Analyzer, items:[]Node, libraryItems:[]Node, libraryMode:bool, libraryName:string, outPath:string, o:BuildOptions) Arm64ModulePlan, int64
+{
+	triple = selectedTarget(o)
+	if !isDarwinArm64Target(triple)
+	{
+		diagnosticMessage("error: direct code generation requires a Darwin/arm64 target")
+		ret nil, 1
+	}
+	for sanitizer = o.sanitizers
+	{
+		if sanitizer != "undefined" and sanitizer != "address" and sanitizer != "thread"
+		{
+			diagnosticMessage("error: Darwin/arm64 direct backend does not support sanitizer '" + sanitizer + "'")
+			ret nil, 1
+		}
+	}
+	if o.freestanding
+	{
+		diagnosticMessage("error: Darwin/arm64 direct backend does not support freestanding options")
+		ret nil, 1
+	}
+	s = new Arm64State()
+	moduleIdentity = a.moduleName
+	if moduleIdentity == "main" { moduleIdentity = "" }
+	s.typeIdentity.modulePath = o.modulePath
+	s.typeIdentity.fallbackModule = moduleIdentity
+	s.typeIdentity.fallbackName = libraryName
+	s.importedTypeIds = a.dynlibTypeIds
+	s.conformanceIds = ConformanceTypeIds(a.structs, a.interfaces, a.dynlibTypeIds, s.typeIdentity)
+	embedded = arm64EmbeddedAssembly(a.embedNodes)
+	if len(embedded.error) > 0 { diagnosticMessage("error: " + embedded.error); ret nil, 1 }
+	s.ubsan = hasSanitizer(o, "undefined")
+	s.tsan = hasSanitizer(o, "thread")
+	s.debugInfo = o.debugInfo
+	s.profileSymbols = o.profileSymbols
+	s.optimiseMachine = arm64EnableMachinePipeline(o)
+	s.allocateLocals = arm64EnableLocalAllocation(o)
+	s.vectorLoops = s.allocateLocals and arm64MachinePipeline() == "neon-v8"
+	s.debugPath = a.primaryPath
+	s.libraryMode = libraryMode
+	s.libraryName = libraryName
+	s.runtimeSourcePath = a.runtimeSourcePath
+	s.sourceVersion = SourceVersion(Dir(a.primaryPath))
+	s.buildValues = a.buildValues
+	s.buildMetadataTarget = selectedTarget(o)
+	if len(o.buildMetadataTarget) > 0 { s.buildMetadataTarget = o.buildMetadataTarget }
+	runtimePath = a.runtimeSourcePath
+	for key, declaration = a.constNodes
+	{
+		if runtimePolicyDisabled(declaration, runtimePath, o) { continue }
+		s.constantNodes[key] = arm64RuntimeConstant(declaration, a.constModules[key], runtimePath, o)
+		s.constantModules[key] = a.constModules[key]
+	}
+	for enumName, enumInfo = a.enums
+	{
+		owner = a.enumModules[enumName]
+		s.enumTypes[enumName] = true
+		if len(owner) > 0 and !HasPrefix(enumName, owner + ".") { s.enumTypes[owner + "." + enumName] = true }
+		for entryName, value = enumInfo.entries
+		{
+			s.enumValues[enumName + "." + entryName] = value
+			if len(owner) > 0 { s.enumValues[owner + "." + enumName + "." + entryName] = value }
+		}
+	}
+	for name, info = a.structs
+	{
+		s.structInfos[name] = info
+		if info.isClass { s.classTypes[name] = true }
+	}
+	// Registry membership is fixed after registration. Keep standalone states
+	// uncached so callers constructing a registry can still change it freely.
+	s.classFallbacks = new(map[string]StructInfo)
+	s.classFallbacksEnabled = true
+	// Tuple capture validation resolves lane ownership, so named interfaces
+	// must be registered before checking synthesised closure fields.
+	for name, info = a.interfaces
+	{
+		if HasPrefix(name, "fn:") { continue }
+		arm64RegisterNamedInterface(name, info, s)
+		for _, method = info.methods { arm64RegisterBorrowedCollectionParameters(method, s) }
+	}
+	// Named registries are complete; later function-interface insertions invalidate.
+	s.declaredNames = new(map[string]Arm64DeclaredName)
+	s.declaredNamesEnabled = true
+	for name, info = a.structs
+	{
+		if info.isVariant { continue }
+		for field = info.fields
+		{
+			if field.typ != nil and field.typ.kind == TK.Tuple and !(arm64TupleCaptureClass(name) and arm64CaptureTupleType(field.typ, s))
+			{
+				path = info.source
+				if len(path) == 0 { path = a.primaryPath }
+				diagnosticMessage("error: Darwin/arm64 direct backend does not support tuple field '" + name + "." + field.name + "' at " + path + ":" + info.line.str())
+				ret nil, 1
+			}
+		}
+	}
+	primaryMain, mainSig = a.entryFunction()
+	if primaryMain == nil and !libraryMode
+	{
+		if len(a.topLevelNodes) == 0 { diagnosticMessage("error: Darwin/arm64 direct backend requires fn main() or top-level statements at " + a.primaryPath + ":1"); ret nil, 1 }
+		// The analyser checks scripts in a function scope. Lower that scope
+		// through the ordinary emitter so locals, defers and tasks share main's
+		// ownership and startup paths.
+		primaryMain = new Node(N.Function)
+		primaryMain.text = "main"
+		primaryMain.source = a.primaryPath
+		primaryMain.tail = a.topLevelNodes
+		mainSig = new FnSig
+		mainSig.module = a.moduleName
+		if len(mainSig.module) == 0 { mainSig.module = "main" }
+		mainSig.source = a.primaryPath
+		mainSig.ownership = a.moduleOwnership
+	}
+	if !libraryMode and mainSig == nil { diagnosticMessage("error: Darwin/arm64 direct backend cannot find the signature for 'main'"); ret nil, 1 }
+	s.primaryModule = a.moduleName
+	if !libraryMode { s.primaryModule = mainSig.module }
+	s.globalDeclarations = new([]Node)
+	for declaration = a.moduleGlobals
+	{
+		if !runtimePolicyDisabled(declaration, runtimePath, o) { append(s.globalDeclarations, declaration) }
+	}
+	for key, declaration = a.globalNodes
+	{
+		if runtimePolicyDisabled(declaration, runtimePath, o) { continue }
+		s.globalNodes[key] = declaration
+		s.globalModules[key] = a.globalModules[key]
+		info = a.globals[key]
+		if info != nil { s.globalTypes[key] = info.typ }
+	}
+	for key, candidate = a.functionNodes
+	{
+		if runtimePolicyDisabled(candidate, runtimePath, o) { continue }
+		candidateSig = a.functions[key]
+		if candidateSig == nil { continue }
+		// Bare aliases can refer to a different module after a name collision.
+		// Its qualified declaration carries the matching node and signature.
+		if len(candidate.source) > 0 and len(candidateSig.source) > 0 and candidate.source != candidateSig.source { continue }
+		functionKey = arm64FunctionKey(candidate.text, candidateSig.module, s.primaryModule)
+		qualified = len(candidateSig.module) > 0 and candidateSig.module != "main" and key == arm64FunctionKey(candidate.text, candidateSig.module, "")
+		if !qualified and s.functions[functionKey] != nil { continue }
+		// Keep the source declaration (including extern declarations) so a
+		// reachable declaration without a body receives a direct diagnostic.
+		if candidate.kind == N.Function or candidate.kind == N.ExternFn
+		{
+			s.functions[functionKey] = candidate
+			s.signatures[functionKey] = candidateSig
+		}
+	}
+	// These intrinsics use the ordinary single-word call ABI. Reuse LLVM's
+	// generated runtime mappings instead of assuming the API name is exported.
+	intrinsicSymbols = new(map[string]string)
+	for name = ["SetLen", "components", "abort"]
+	{
+		spec = FindIntrinsicSpec(name)
+		if spec == nil { diagnosticMessage("error: missing runtime mapping for intrinsic '" + name + "'"); ret nil, 1 }
+		intrinsicSymbols[name] = Substring(spec.runtime, 1, len(spec.runtime) - 1)
+	}
+	for name, intrinsicSig = a.functions
+	{
+		if intrinsicSig == nil or intrinsicSig.module != "" or a.functionNodes[name] != nil or s.functions[name] != nil { continue }
+		externalNode = new Node(N.ExternFn)
+		externalNode.text = name
+		externalSig = new FnSig
+		externalSig.module = ""
+		externalSig.isExtern = true
+		externalSig.abiSymbol = "mehfn." + name
+		if len(intrinsicSymbols[name]) > 0 { externalSig.abiSymbol = intrinsicSymbols[name] }
+		intrinsicName = IntrinsicCallName(name, a.intrinsicModules)
+		if intrinsicName != name
+		{
+			spec = FindIntrinsicSpec(intrinsicName)
+			if spec != nil { externalSig.abiSymbol = Substring(spec.runtime, 1, len(spec.runtime) - 1) }
+		}
+		if name == "exit" { externalSig.abiSymbol = "mehfn.runtimeExit" }
+		externalSig.params = IntrinsicRuntimeParameters(intrinsicSig.params, FindIntrinsicSpec(intrinsicName))
+		externalSig.results = intrinsicSig.results
+		externalSig.paramNames = intrinsicSig.paramNames
+		externalSig.resultNames = intrinsicSig.resultNames
+		externalSig.unchecked = intrinsicSig.unchecked
+		s.functions[name] = externalNode
+		s.signatures[name] = externalSig
+	}
+	for className, methodNodes = a.methodNodes
+	{
+		info = a.structs[className]
+		if info == nil or !info.isClass { continue }
+		module = a.structModules[className]
+		for method = methodNodes
+		{
+			originalSig = info.methods[method.text]
+			if originalSig == nil { continue }
+			module = originalSig.module
+			methodName = className + "_" + method.text
+			functionKey = arm64FunctionKey(methodName, module, s.primaryModule)
+			wrapper = new Node(N.Function)
+			wrapper.kind = N.Function
+			wrapper.text = methodName
+			wrapper.source = method.source
+			wrapper.line = method.line
+			if len(wrapper.source) == 0 { wrapper.source = originalSig.source }
+			wrapper.tail = method.tail
+			if method.text == "invoke" and (HasPrefix(className, "__closure") or Contains(className, ".__closure"))
+			{
+				arm64LowerClosureBody(wrapper.tail, info, method.extra)
+			}
+			wrapper.tparams = method.tparams
+			wrapper.extra = new([]Node)
+			selfParam = new Node(N.Param)
+			selfParam.kind = N.Param
+			selfParam.text = "self"
+			append(wrapper.extra, selfParam)
+			for param = method.extra { append(wrapper.extra, param) }
+			methodSig = new FnSig
+			methodSig.module = module
+			methodSig.results = originalSig.results
+			methodSig.resultNames = originalSig.resultNames
+			methodSig.ownership = originalSig.ownership
+			methodSig.unsafe = originalSig.unsafe
+			arm64RegisterBorrowedCollectionParameters(methodSig, s)
+			if originalSig.borrowResultParameter >= 0 { methodSig.borrowResultParameter = originalSig.borrowResultParameter + 1 }
+			else if len(originalSig.resultNames) == 1 and HasPrefix(originalSig.resultNames[0], "borrow(self):") { methodSig.borrowResultParameter = 0 }
+			for resultIndex = 0; resultIndex < len(originalSig.resultNames); resultIndex += 1
+			{
+				sourceIndex = int64(-1)
+				if IrBorrowResultSourceAt(originalSig, resultIndex) == "self" { sourceIndex = 0 }
+				else if resultIndex < len(originalSig.borrowResultParameters) and originalSig.borrowResultParameters[resultIndex] >= 0 { sourceIndex = originalSig.borrowResultParameters[resultIndex] + 1 }
+				append(methodSig.borrowResultParameters, sourceIndex)
+			}
+			methodSig.unchecked = method.unchecked
+			append(methodSig.params, new SType(TK.Struct, 0, className))
+			append(methodSig.paramNames, "self:" + className)
+			for i = 0; i < len(originalSig.params); i += 1
+			{
+				append(methodSig.params, originalSig.params[i])
+				if i < len(originalSig.paramNames) { append(methodSig.paramNames, originalSig.paramNames[i]) }
+			}
+			s.functions[functionKey] = wrapper
+			s.signatures[functionKey] = methodSig
+			s.methodKeys[className + "." + method.text] = functionKey
+		}
+	}
+	if !libraryMode and s.functions["main"] == nil { s.functions["main"] = primaryMain; s.signatures["main"] = mainSig }
+	if libraryMode and !arm64RegisterLibraryExports(a, libraryItems, s) { ret nil, 1 }
+	arm64BindRuntimeLibrarySymbols(s, o)
+	arm64BindSharedStdlibFunctions(s, o)
+	arm64RegisterStructGlobalInitialiser(s)
+	rawLibraryEntries = arm64WholeLibraryRawEntries(s, o)
+	for key, function = s.functions
+	{
+		sig = s.signatures[key]
+		names = new(map[string]bool)
+		for parameter = function.extra { names[parameter.text] = true }
+		for node = function.tail { arm64QualifyCalls(node, sig.module, s.primaryModule, a, s.signatures, names) }
+	}
+	reachable = new(map[string]bool)
+	classDeallocAliases = new(map[string]string)
+	scannedInterfaces = new(map[string]int64)
+	tableDependent = new(map[string]bool)
+	scannedConversions = new(map[string]bool)
+	reachScans = int64(0)
+	reachConversionScans = int64(0)
+	reachPasses = int64(0)
+	reachStarted = TracePhaseBegin(outPath, "arm64-reachability")
+	if libraryMode
+	{
+		for name, _ = s.libraryExports { arm64MarkReachable(name, s.functions, reachable) }
+		arm64MarkWholeLibraryFunctions(s, o, reachable)
+	}
+	else { arm64MarkReachable("main", s.functions, reachable) }
+	if !arm64WholeLibraryDeallocs(a, s, o, reachable, classDeallocAliases) { ret nil, 1 }
+	for reachPass = 0; reachPass < len(s.functions); reachPass += 1
+	{
+		// Class metadata is fixed during a pass. Each type's destructor graph
+		// only needs marking once, regardless of how many expressions use it.
+		s.reachableDeinitTypes = new(map[string]bool)
+		before = len(reachable)
+		interfaceGeneration = len(s.usedItabs) + 1
+		reachPasses += 1
+		reachableNames = new([]string)
+		for name, _ = reachable { append(reachableNames, name) }
+		for name = reachableNames
+		{
+			function = s.functions[name]
+			sig = s.signatures[name]
+			if function == nil or sig == nil or function.kind != N.Function { continue }
+			// Ordinary bodies and type metadata are fixed. New interface tables
+			// only affect bodies that query dispatch targets. The generated
+			// initialiser can grow and must always be revisited.
+			if name != s.globalInitialiser.text and scannedInterfaces[name] != 0 and
+				(!tableDependent[name] or scannedInterfaces[name] == interfaceGeneration) { continue }
+			scannedInterfaces[name] = interfaceGeneration
+			reachScans += 1
+			s.resultTypes = sig.results
+			s.currentSignature = sig
+			s.locals = new(map[string]int64)
+			s.localTypes = new(map[string]SType)
+			s.localCount = 0
+			for i = 0; i < len(function.extra) and i < len(sig.params); i += 1
+			{
+				s.locals[arm64ParameterName(function, i)] = s.localCount
+				s.localTypes[arm64ParameterName(function, i)] = sig.params[i]
+				s.localCount = s.localCount + arm64ABIWords(sig.params[i])
+			}
+			s.sourcePath = function.source
+			s.error = ""
+			arm64PrepareStatementBindings(function, s)
+			arm64CollectLocals(function.tail, s)
+			s.error = ""
+			if name == s.globalInitialiser.text or !scannedConversions[name]
+			{
+				reachConversionScans += 1
+				for node = function.tail { arm64MarkUsedInterfaceConversions(node, s, reachable) }
+				scannedConversions[name] = true
+			}
+			s.reachabilityUsesTables = false
+			for node = function.tail
+			{
+				arm64MarkReachableMemberCalls(node, s, reachable)
+			}
+			tableDependent[name] = s.reachabilityUsesTables
+		}
+		initialisersChanged = arm64UpdateStructGlobalInitialiser(s, reachable)
+		if len(reachable) == before and len(s.usedItabs) + 1 == interfaceGeneration and !initialisersChanged { break }
+	}
+	TracePhaseEnd(outPath, "arm64-reachability", reachStarted, true)
+	TraceMetric(outPath, "arm64-reachability-passes", reachPasses, "passes")
+	TraceMetric(outPath, "arm64-reachability-scans", reachScans, "functions")
+	TraceMetric(outPath, "arm64-reachability-conversion-scans", reachConversionScans, "functions")
+	validateStarted = TracePhaseBegin(outPath, "arm64-validation")
+	reachableFunctions = new(map[string]Node)
+	reachableSignatures = new(map[string]FnSig)
+	for name, _ = reachable
+	{
+		function = s.functions[name]
+		sig = s.signatures[name]
+		if function == nil or sig == nil
+		{
+			diagnosticMessage("error: Darwin/arm64 direct backend cannot find the signature for '" + name + "'")
+			ret nil, 1
+		}
+		if function.kind != N.Function and !(function.kind == N.ExternFn and sig.isExtern)
+		{
+			diagnosticMessage("error: Darwin/arm64 direct backend requires a source body for reachable function '" + name + "'")
+			ret nil, 1
+		}
+		if len(sig.typeParams) != 0 { diagnosticMessage("error: Darwin/arm64 direct backend does not support generic function '" + name + "'"); ret nil, 1 }
+		for resultIndex = 0; resultIndex < len(sig.results); resultIndex += 1
+		{
+			resultType = sig.results[resultIndex]
+			if (arm64ManagedPairTuple(resultType, s) or arm64ManagedWideTuple(resultType, s)) and resultIndex < len(sig.resultNames) and HasPrefix(sig.resultNames[resultIndex], "borrow(")
+			{
+				sourceIndex = int64(-1)
+				if resultIndex < len(sig.borrowResultParameters) { sourceIndex = sig.borrowResultParameters[resultIndex] }
+				if sourceIndex < 0 and len(sig.results) == 1 { sourceIndex = sig.borrowResultParameter }
+				if sourceIndex < 0 or sourceIndex >= len(sig.params) or sig.params[sourceIndex].name != resultType.name
+				{
+					diagnosticMessage("error: Darwin/arm64 direct backend does not support borrowed managed tuple results without an exact source parameter for '" + name + "' at " + function.source + ":" + function.line.str())
+					ret nil, 1
+				}
+			}
+			// C record compatibility is checked at the call, where diagnostics
+			// can identify the unsupported signature and its source location.
+			if arm64CExtern(sig) and resultType.kind == TK.Struct { continue }
+			if arm64PlainStructType(resultType, s) and !arm64CExtern(sig)
+			{
+				continue
+			}
+			if resultType.kind == TK.List and !arm64ListTypeFor(resultType, s)
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend does not support this list return element representation for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+			if arm64ManagedWideTuple(resultType, s) and (sig.isExtern or arm64CExtern(sig) or arm64MehABIExtern(sig))
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend does not support managed wide tuple returns for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+			if !arm64ABIReturnType(resultType, s) and !arm64InterfaceReferenceType(resultType, s)
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend requires scalar or pointer-like return values for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+		}
+		for j = 0; j < len(sig.params); j += 1
+		{
+			if arm64ManagedWideTuple(sig.params[j], s) and sig.ownership == "manual" and sig.params[j].ownership != "take:" and sig.params[j].ownership != "borrow:" and sig.params[j].ownership != ""
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend supports only take managed wide tuple parameters in manual functions for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+			if (arm64ManagedPairTuple(sig.params[j], s) or arm64ManagedWideTuple(sig.params[j], s)) and sig.ownership == "manual" and !arm64ManualBorrowedTupleResultSource(sig, j, s) and sig.params[j].ownership != "borrow:" and sig.params[j].ownership != "" and (sig.params[j].ownership != "take:" or arm64BorrowedResultParameter(sig, j))
+			{
+				message = "Darwin/arm64 direct backend does not support borrowed managed tuple parameters"
+				if sig.ownership == "manual" { message = "Darwin/arm64 direct backend supports only take managed tuple parameters in manual functions" }
+				diagnosticMessage("error: " + message + " for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+			if arm64CExtern(sig) and sig.params[j].kind == TK.Struct { continue }
+			if sig.params[j].kind == TK.List and !arm64ListTypeFor(sig.params[j], s)
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend does not support this list parameter element representation for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+			if !arm64ABIParameterType(sig.params[j], sig, s) and !(arm64PlainStructType(sig.params[j], s) and !arm64CExtern(sig))
+			{
+				diagnosticMessage("error: Darwin/arm64 direct backend requires scalar or pointer-like parameters or supported records for '" + name + "' at " + function.source + ":" + function.line.str())
+				ret nil, 1
+			}
+		}
+		reachableFunctions[name] = function
+		reachableSignatures[name] = sig
+	}
+	s.functions = reachableFunctions
+	s.signatures = reachableSignatures
+	s.usesCoroutines = o.runtimeMode == "full" or (o.libraryWholeObject and o.libraryNameOverride == "meh_runtime")
+	for _, function = s.functions
+	{
+		if function.kind == N.Function and arm64HasCoroutines(function) { s.usesCoroutines = true }
+	}
+	// Relocatable objects leave provider selection to the eventual link. In
+	// particular, ambient installed libraries must not change a bare C ABI.
+	if !o.libraryWholeObject and !isDarwinArm64ObjectOnly(o) and o.sharedRuntime == "external" and len(o.externalRuntimePath) == 0
+	{
+		needsRuntime = s.usesCoroutines or o.leakcheck
+		for name, function = s.functions
+		{
+			if arm64CExtern(s.signatures[name])
+			{
+				for result = s.signatures[name].results { if result.kind == TK.Str or result.kind == TK.Err { needsRuntime = true; break } }
+			}
+			for parameter = s.signatures[name].params { if arm64AnyType(parameter) { needsRuntime = true; break } }
+			for result = s.signatures[name].results { if arm64AnyType(result) { needsRuntime = true; break } }
+			for node = function.tail { if arm64NeedsRuntime(node) { needsRuntime = true; break } }
+			if needsRuntime { break }
+		}
+		if needsRuntime
+		{
+			runtime, _ = findInstalledMehLibraries(dirOf(outPath), o, false)
+			if len(runtime) == 0 and (!libraryMode or o.sharedLibrary) { ret nil, 1 }
+			if len(runtime) > 0
+			{
+				o.externalRuntimePath = runtime
+				// Runtime discovery can follow reachability. Apply the same
+				// provider binding used for paths supplied before preparation.
+				arm64BindRuntimeLibrarySymbols(s, o)
+			}
+		}
+	}
+	main = s.functions["main"]
+	mainSig = s.signatures["main"]
+	if !libraryMode
+	{
+		if main == nil or mainSig == nil { diagnosticMessage("error: Darwin/arm64 direct backend requires fn main()"); ret nil, 1 }
+		if len(mainSig.params) != 0 { diagnosticMessage("error: Darwin/arm64 direct backend requires parameterless main"); ret nil, 1 }
+		if len(mainSig.results) > 1 or (len(mainSig.results) == 1 and !arm64IntegerType(mainSig.results[0])) { diagnosticMessage("error: Darwin/arm64 direct backend requires main to return an integer value or no value"); ret nil, 1 }
+	}
+	for name, function = s.functions
+	{
+		if function.kind != N.Function { continue }
+		s.scalarRegisters = new(map[string]string)
+		s.locals = new(map[string]int64)
+		s.localTypes = new(map[string]SType)
+		s.localCount = 0
+		s.outgoingSlots = 0
+		s.poolSlots = new(map[int64]bool)
+		s.activePools = new([]Node)
+		maxArity = int64(0)
+		for j = 0; j < len(function.tail); j += 1
+		{
+			arity = arm64MaxCallArity(function.tail[j])
+			if arity > maxArity { maxArity = arity }
+		}
+		tupleFrame = new Arm64TupleFrame(function, s.signatures[name], s)
+		if maxArity * 2 > 8 { s.outgoingSlots = ((maxArity * 2 - 8) * 8 + 15) / 16 * 2 }
+		tupleSlots = (tupleFrame.stackWords + 1) / 2 * 2
+		if tupleSlots > s.outgoingSlots { s.outgoingSlots = tupleSlots }
+		s.localCount = s.outgoingSlots
+		sig = s.signatures[name]
+		s.tsanUserFunction = s.tsan and sig.module != "runtime"
+		s.currentSignature = sig
+		s.resultType = nil
+		if len(sig.results) > 0 { s.resultType = sig.results[0] }
+		s.resultTypes = sig.results
+		s.checkedDivision = !sig.unchecked
+		s.sourcePath = function.source
+		s.sourceLine = 0
+		for i = 0; i < len(function.extra); i += 1
+		{
+			paramName = arm64ParameterName(function, i)
+			_, exists = s.locals[paramName]
+			if exists { diagnosticMessage("error: duplicate parameter in direct backend"); ret nil, 1 }
+			s.locals[paramName] = s.localCount
+			s.localTypes[paramName] = sig.params[i]
+			s.localCount = s.localCount + arm64ABIWords(sig.params[i])
+		}
+		arm64PrepareStatementBindings(function, s)
+		arm64CollectLocals(function.tail, s)
+		if len(s.error) > 0 { diagnosticMessage("error: " + s.error); ret nil, 1 }
+	}
+	TracePhaseEnd(outPath, "arm64-validation", validateStarted, true)
+	plan = new Arm64ModulePlan
+	plan.analyzer = a
+	plan.items = items
+	plan.libraryItems = libraryItems
+	plan.state = s
+	plan.triple = triple
+	plan.embedded = embedded
+	plan.rawLibraryEntries = rawLibraryEntries
+	plan.classDeallocAliases = classDeallocAliases
+	ret plan, 0
+}

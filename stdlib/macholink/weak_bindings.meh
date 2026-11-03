@@ -1,0 +1,95 @@
+@mod macholink
+@inc macho
+@inc sort
+
+// DyldWeakBind identifies a pointer which dyld must coalesce by symbol name.
+// Its site may also appear in the ordinary rebase or bind stream.
+class DyldWeakBind
+{
+	segment:int64
+	offset:uint64
+	symbol:string
+	addend:int64
+}
+
+// DyldWeakInfo contains weak-binding opcodes and strong-override metadata.
+class DyldWeakInfo
+{
+	data:[]byte
+	hasBindings:bool
+	hasStrongDefinitions:bool
+	fn init() { self.data = new([]byte) }
+}
+
+// Imported weak definitions need the same site in the ordinary bind stream
+// and the coalescing stream, including the pointer's signed addend.
+fn linkWeakImportBinding(binding:DyldBind) DyldWeakBind
+{
+	ret linkWeakPointerBinding(binding.segment, binding.offset, binding.symbol, binding.addend)
+}
+
+fn linkWeakPointerBinding(segment:int64, offset:uint64, symbol:string, addend:int64) DyldWeakBind
+{
+	weak = new DyldWeakBind
+	weak.segment = segment; weak.offset = offset
+	weak.symbol = symbol; weak.addend = addend
+	ret weak
+}
+
+// EncodeWeakBindings groups entries alphabetically by symbol. Sites retain
+// caller order within each symbol and must not overlap within this stream.
+// strongDefinitions names exported strong definitions which override weak
+// definitions in other images; they need no pointer site in this image.
+fn EncodeWeakBindings(segmentSizes:[]uint64, bindings:[]DyldWeakBind, strongDefinitions:[]string) DyldWeakInfo, error
+{
+	if len(segmentSizes) > 16 { ret nil, linkError("invalid weak-binding segment limits") }
+	occupied = new([]dyldOccupancy)
+	for _ = segmentSizes { append(occupied, new dyldOccupancy) }
+	groups = new(map[string][]DyldWeakBind)
+	strong = new(map[string]bool)
+	names = new(map[string]bool)
+	budget:int64 = 1 // Reserve the terminating DONE opcode.
+	for name = strongDefinitions
+	{
+		if !validSymbolName(name) or strong[name] { ret nil, linkError("invalid strong weak-binding definition") }
+		if len(name) > macho.MaxObjectBytes - 2 or budget > macho.MaxObjectBytes - 2 - len(name) { ret nil, linkError("weak-binding metadata exceeds limit") }
+		budget += 2 + len(name)
+		strong[name] = true; names[name] = true
+	}
+	for binding = bindings
+	{
+		if binding == nil or !validSymbolName(binding.symbol) { ret nil, linkError("invalid weak binding") }
+		e = dyldSite(binding.segment, binding.offset, segmentSizes, occupied)
+		if e != nil { ret nil, e }
+		if len(binding.symbol) > macho.MaxObjectBytes - 48 or budget > macho.MaxObjectBytes - 48 - len(binding.symbol) { ret nil, linkError("weak-binding metadata exceeds limit") }
+		budget += 48 + len(binding.symbol)
+		if groups[binding.symbol] == nil { groups[binding.symbol] = new([]DyldWeakBind) }
+		append(groups[binding.symbol], binding); names[binding.symbol] = true
+	}
+	ordered = new([]string)
+	for name, _ = names { append(ordered, name) }; sort.Sort(ordered)
+	info = new DyldWeakInfo
+	info.hasBindings = len(bindings) > 0
+	info.hasStrongDefinitions = len(strongDefinitions) > 0
+	for name = ordered
+	{
+		if strong[name]
+		{
+			append(info.data, byte(0x48)) // SET_SYMBOL(NON_WEAK_DEFINITION)
+			for b = strbytes(name) { append(info.data, b) }; append(info.data, byte(0))
+		}
+		entries = groups[name]
+		if len(entries) == 0 { continue }
+		append(info.data, byte(0x40)) // SET_SYMBOL; weak binding has no ordinal.
+		for b = strbytes(name) { append(info.data, b) }; append(info.data, byte(0))
+		append(info.data, byte(0x51)) // SET_TYPE_IMM(pointer)
+		for binding = entries
+		{
+			append(info.data, byte(0x60)); dyldSLEB(info.data, binding.addend)
+			append(info.data, byte(0x70 | binding.segment)); dyldULEB(info.data, binding.offset)
+			append(info.data, byte(0x90)) // DO_BIND
+		}
+	}
+	if len(ordered) > 0 { append(info.data, byte(0)) }
+	ret info, nil
+}

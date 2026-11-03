@@ -1,0 +1,88 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn setPoolScopeFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = normaliseFunction(program, items, "_set_iteration_next", new Arm64Code, "")
+	sequence:int64 = 0
+	for mode, kind = [TK.Int, TK.UInt, TK.Bool, TK.Float, TK.Float, TK.Str]
+	{
+		for omitted = [false, true]
+		{
+			t = castType(kind, 64); if mode == 0 or mode == 1 { t.width = 8 }; if mode == 3 { t.width = 32 }
+			label = 7600000 + sequence * 2; f = iterationFixture("set", t, 0, label, false); f.source.typ.kind = TK.Set
+			if omitted { f.node.parts[0].text = "_" }
+			arm64EmitSetIteration(f.node, f.state, "E"); iterationRestored(f)
+			requireCode(f.state.out.complete and len(f.state.error) == 0, "set iteration stays structured for scalar, float and string bindings")
+			start = "Literation_" + label.str(); end = "Literation_" + (label + 1).str()
+			text = "  bl _iteration_source\n  bl _iteration_own_collection\n" + iterationMarkerText("store", 2) + "  str xzr, [sp, #24]\n" + start + ":\n" + iterationMarkerText("clear", 4) + "  str xzr, [sp, #32]\n  ldr x0, [sp, #16]\n"
+			text += wideAddressText(1, 24) + wideAddressText(2, 32) + "  bl _set_iteration_next\n  cbz x0, " + end + "\n"
+			if kind != TK.Float { text += "  ldr x0, [sp, #32]\n  bl _iteration_normalise\n"; if kind == TK.Str { text += "  bl _iteration_retain_string\n" }; text += "  str x0, [sp, #32]\n" }
+			text += "  bl _iteration_body\n  b " + start + "\n" + end + ":\n" + iterationMarkerText("clear", 2)
+			reference += normaliseFunction(program, items, "_set_iteration_" + sequence.str(), f.state.out, text); sequence += 1
+		}
+	}
+	f = iterationFixture("set", castType(TK.Int, 64), 0, 7600100, false); f.source.typ.kind = TK.Set; f.source.mutate = true; f.state.sourcePath = "set.meh"; f.state.blockScopes["loop"] = nil
+	arm64EmitSetIteration(f.node, f.state, "E")
+	requireCode(f.state.error == "Darwin/arm64 direct backend is missing set loop locals at set.meh:42" and len(f.state.out.parts) == 0 and f.state.nextLabel == 7600101, "missing set scope preserves source evaluation and emits no partial loop")
+	f = iterationFixture("set", castType(TK.Str, 0), 0, 7600200, false); f.source.typ.kind = TK.Set; f.source.code = arm64CodeRaw("  nop\n"); arm64EmitSetIteration(f.node, f.state, "E"); iterationRestored(f); requireCode(!f.state.out.complete, "set loop propagates incomplete source")
+	f = iterationFixture("set", castType(TK.Int, 64), 0, 7600300, false); f.source.typ.kind = TK.Set; f.node.reject = true; arm64EmitSetIteration(f.node, f.state, "E"); iterationRestored(f); requireCode(f.state.error == "iteration body failed", "set loop restores parents after body errors")
+	ret reference + poolScopeFragments(program, items)
+}
+
+fn poolScopeHasCoroutines(n:Node) bool { ret n.pure }
+fn poolScopeStatements(statements:[]Node, s:Arm64State, epilogue:string, breakLabel:string, continueLabel:string)
+{
+	requireCode(len(statements) == 1 and epilogue == "E" and breakLabel == "B" and continueLabel == "C", "pool body retains control context")
+	marker = statements[0]; cleanup = s.scopeCleanup
+	requireCode(len(s.activePools) == marker.value + 1 and s.activePools[len(s.activePools) - 1].text2 == "pool" and s.locals["pool.handle"] == 2 and s.localTypes["child"] != nil and cleanup.hasPool and cleanup.poolSlot == 2 and cleanup.breakLabel == "B" and cleanup.continueLabel == "C", "pool body sees registered pool, child scope and cleanup")
+	expected = int64(-1); if marker.pure { expected = 3 }
+	requireCode(cleanup.poolCoroutineSlot == expected, "pool coroutine cleanup follows ownership policy")
+	s.locals["touched"] = 1; s.localTypes["touched"] = s.localTypes["child"]
+	arm64AppendCode(s, marker.code); if marker.reject { s.error = "pool body failed" }
+}
+fn poolScopeFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; sequence:int64 = 0
+	for name = ["begin", "frame", "push", "body"] { reference += normaliseFunction(program, items, "_pool_scope_" + name, new Arm64Code, "") }
+	for depth = 0; depth < 3; depth += 1
+	{
+		for manual = [false, true]
+		{
+			for coroutines = [false, true]
+			{
+				s = literalState(); s.out = new Arm64Code; s.locals["parent"] = 99; s.localTypes["parentType"] = castType(TK.Int, 64); s.localCount = 4
+				if manual { s.currentSignature.ownership = "manual" }
+				for index = 0; index < depth; index += 1
+				{
+					outer = new Node; outer.text = "outer" + index.str(); outer.text2 = outer.text
+					scope = new Arm64LocalScope; scope.locals = new(map[string]int64); scope.locals[outer.text2 + ".handle"] = 8 + index; s.blockScopes[outer.text2] = scope; append(s.activePools, outer)
+				}
+				parentCleanup = scopeFixture(); s.scopeCleanup = parentCleanup
+				scope = new Arm64LocalScope; scope.locals = new(map[string]int64); scope.types = new(map[string]SType)
+				scope.locals["parent"] = 99; scope.locals["pool.handle"] = 2; scope.locals["pool.coroutines"] = 3; scope.types["child"] = castType(TK.Int, 64); s.blockScopes["pool"] = scope
+				marker = new Node; marker.value = depth; marker.pure = coroutines and !manual; marker.code = arm64CallCode("_pool_scope_body")
+				n = new Node; n.text = "inner"; n.text2 = "pool"; n.parts = [marker]; n.pure = coroutines; n.line = 42
+				arm64EmitPool(n, s, "E", "B", "C")
+				requireCode(s.out.complete and len(s.error) == 0 and len(s.activePools) == depth and s.scopeCleanup == parentCleanup and s.locals["parent"] == 99 and s.locals["touched"] == 0 and s.localTypes["parentType"] != nil and s.localTypes["touched"] == nil and scope.locals["touched"] == 1 and scope.types["touched"] == scope.types["child"], "pool restores parent state and retains body-map mutations")
+				requireCode(arm64PoolSlot("heap", s) == -1 and arm64PoolSlot("missing", s) == -1, "pool heap and missing-name selection")
+				text = "  mov x0, #0\n"
+				if depth > 0 { text = "  ldr x0, [sp, #" + ((7 + depth) * 8).str() + "]\n"; requireCode(arm64PoolSlot("outer0", s) == 8, "named outer pool survives nesting") }
+				text += "  bl _pool_scope_begin\n  str x0, [sp, #16]\n"
+				if coroutines and !manual { text += "  bl _pool_scope_frame\n  str x0, [sp, #24]\n  bl _pool_scope_push\n" }
+				text += "  bl _pool_scope_body\n"
+				if coroutines and !manual { text += "  ldr x0, [sp, #24]\n  bl _mehfn.coroScopePopTo\n" }
+				text += cleanupHomeText(2, 1) + "  bl _mehfn.poolEnd\n"
+				reference += normaliseFunction(program, items, "_pool_scope_" + sequence.str(), s.out, text); sequence += 1
+				marker.reject = true; s.out = new Arm64Code; arm64EmitPool(n, s, "E", "B", "C")
+				requireCode(s.error == "pool body failed" and s.scopeCleanup == parentCleanup and len(s.activePools) == depth and s.locals["parent"] == 99, "pool restores parents and active stack after body errors")
+				marker.reject = false; marker.code = arm64CodeRaw("  nop\n"); s.error = ""; s.out = new Arm64Code; arm64EmitPool(n, s, "E", "B", "C"); requireCode(!s.out.complete, "pool preserves incomplete bodies")
+			}
+		}
+	}
+	s = literalState(); s.out = new Arm64Code; s.sourcePath = "pool.meh"; n = new Node; n.text2 = "missing"; n.line = 42
+	arm64EmitPool(n, s, "E", "B", "C")
+	requireCode(len(s.out.parts) == 0 and len(s.activePools) == 0 and s.error == "Darwin/arm64 direct backend is missing pool locals at pool.meh:42", "missing pool scope returns a diagnostic before emission")
+	ret reference
+}

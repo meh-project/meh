@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?compiler required}
+stdlib=${2:-$root/stdlib}
+case "$(uname -s)" in Darwin) platform=darwin ;; Linux) platform=linux ;; FreeBSD) platform=freebsd ;; NetBSD) platform=netbsd ;; OpenBSD) platform=openbsd ;; *) exit 0 ;; esac
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-content-digest.XXXXXX")
+cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Digest artefacts: %s\n' "$tmp" >&2; fi; }
+trap cleanup EXIT
+mkdir "$tmp/source"
+cp "$root/tests/toolchain/fixtures/content_sha256.meh" "$tmp/source/main.meh"
+cp "$root/mehc/build_digest_$platform.meh" "$tmp/source/digest.meh"
+sed -e 's/^@mod crypto$/@mod mehc/' -e '/^fn SHA224/,$d' \
+	-e 's/^\(.*rawStore8(.*\)$/unsafe { \1 }/' "$root/stdlib/crypto/sha2.meh" > "$tmp/source/portable.meh"
+MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$tmp/source" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+"$tmp/check" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
+cat "$tmp/run.log"
+grep -Fxq 'Compiler SHA-256 matches portable digests and preserves input (91 checks)' "$tmp/run.log"

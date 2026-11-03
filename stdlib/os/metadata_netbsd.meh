@@ -1,0 +1,165 @@
+@mod os
+
+fn osFileInfo(path:string, follow:bool) FileInfo, error
+{
+	if !syscallPathValid(path) { ret nil, syscallError(-22) }
+	data = rawAlloc(512)
+	flags:uint64 = 0
+	if !follow { flags = 0x200 } // AT_SYMLINK_NOFOLLOW.
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, flags, 0, 0)
+	if result < 0
+	{
+		rawFree(data)
+		ret nil, syscallError(result)
+	}
+	info = osDecodeFileInfo(data, Base(path))
+	rawFree(data)
+	ret info, nil
+}
+
+
+// NetBSD's 64-bit ABI stat layout places mode at 8, mtime at 64 and size at
+// 112. The getdirentries records place reclen at 8, namlen at 10 and the name
+// at 13.
+// Descriptor metadata uses the same native layout as pathname metadata.
+fn osDescriptorInfo(fd:int64, name:string) FileInfo, error
+{
+	if !syscallNativeInt(fd) { ret nil, error("descriptor exceeds native range") }
+	if fd < 0 { ret nil, syscallError(-9) }
+	data = rawAlloc(512)
+	result = syscall(440, uint(fd), data, 0, 0, 0, 0) // SYS___fstat50.
+	if result < 0
+	{
+		rawFree(data)
+		ret nil, syscallError(result)
+	}
+	info = osDecodeFileInfo(data, name)
+	rawFree(data)
+	ret info, nil
+}
+
+fn osDecodeFileInfo(data:uint64, name:string) FileInfo
+{
+	info = new FileInfo(name)
+	info.Size = rawLoad64(data, 112)
+	info.Mode = rawLoad32(data, 8)
+	info.Modified = osFileInfoTime(data, 64)
+	info.Accessed = osFileInfoTime(data, 48)
+	info.Changed = osFileInfoTime(data, 80)
+	info.Created = osFileInfoTime(data, 96)
+	info.UID = rawLoad32(data, 28)
+	info.GID = rawLoad32(data, 32)
+	info.Device = rawLoad64(data, 0)
+	info.Inode = rawLoad64(data, 16)
+	info.Links = rawLoad32(data, 24)
+	info.Blocks = rawLoad64(data, 120)
+	info.BlockSize = rawLoad32(data, 128)
+	ret info
+}
+
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	if !syscallPathValid(path) { ret 0, 0, 0, syscallError(-22) }
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, 8)
+	mtime = rawLoad64(data, 64)
+	size = rawLoad64(data, 112)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	if !syscallPathValid(path) { ret 0, 0, 22, syscallError(-22) }
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = rawLoad64(data, 0)
+	inode = rawLoad64(data, 16)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = syscallOpenPrivateFd(path, "r", 0)
+	if e != nil
+	{
+		ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdirentries64, uint(fd), buffer, 8192, 0, 0, 0)
+		if count < 0 or count > 8192
+		{
+			Close(fd)
+			rawFree(buffer)
+			if count > 8192 { ret new([]string), error("invalid directory byte count") }; ret new([]string), syscallError(count)
+		}
+		if count == 0 { break }
+		offset:int64 = 0
+		for offset < count
+		{
+			if count - offset < 13
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid netbsd directory entry")
+			}
+			record = rawLoad16(buffer, offset + 8)
+			if record < 14 or record > count - offset
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid netbsd directory entry")
+			}
+			if rawLoad64(buffer, offset) == 0 { offset += record; continue }
+			nameLength = rawLoad16(buffer, offset + 10)
+			if nameLength >= record - 13
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid netbsd directory entry")
+			}
+			if rawLoad8(buffer, offset + 13 + nameLength) != 0
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid netbsd directory entry")
+			}
+			if nameLength > 0
+			{
+				nameBytes = bytes(nameLength)
+				items = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(items, j, rawLoad8(buffer, offset + 13 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(buffer)
+	if ce != nil { ret new([]string), ce }
+	ret names, nil
+}

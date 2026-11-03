@@ -1,0 +1,169 @@
+@inc macho
+@inc macholink
+@inc os
+@inc strings
+@inc test
+
+fn number(t:test.Tester, text:string) uint64
+{
+	value, ok = parseInt(text)
+	if !ok or value < 0 { t.fail("invalid segment oracle number"); ret 0 }
+	ret uint64(value)
+}
+
+fn testAppleSegmentPlacement(t:test.Tester)
+{
+	dir = os.Envstr("MEH_MACHO_SEGMENT_DIR", "")
+	for fixture = ["regular", "bss"]
+	{
+		data, e = os.ReadfileBytes(dir + "/" + fixture + ".o")
+		if e != nil { t.fail(e.str()); continue }
+		unit, e = macholink.DecodeUnit(fixture, data)
+		if e != nil { t.fail(e.str()); continue }
+		plan, e = macholink.PlanSections([unit])
+		if e != nil { t.fail(e.str()); continue }
+		order = new([]int64)
+		for index, _ = plan.sections { append(order, index) }
+		segments = ["__TEXT", "__DATA_CONST", "__DATA"]
+		if fixture == "bss" { segments = ["__TEXT", "__DATA"] }
+		text, e = os.Readfile(dir + "/" + fixture + ".expected")
+		if e != nil { t.fail(e.str()); continue }
+		lines = strings.SplitLines(text)
+		header = number(t, lines[0])
+		layout, e = macholink.PlaceSegments(plan, segments, order, 0, 16384, header)
+		if e != nil { t.fail(e.str()); continue }
+		inputs, e = macholink.AddressInputs([unit], plan, layout)
+		if e != nil { t.fail(e.str()); continue }
+		resolution, e = macholink.ResolveSymbols([unit], new([]string))
+		if e != nil { t.fail(e.str()); continue }
+		commons = new(map[string]uint64)
+		checked:int64 = 0
+		for line = lines[1:len(lines)]
+		{
+			if len(line) == 0 { continue }
+			parts = strings.Split(line, " ")
+			if parts[0] == "segment" and len(parts) == 6
+			{
+				found = false
+				for segment = layout.segments
+				{
+					if segment.name != parts[1] { continue }
+					found = true
+					t.expect(segment.address == number(t, parts[2]) and segment.virtualSize == number(t, parts[3]) and segment.fileOffset == number(t, parts[4]) and segment.fileSize == number(t, parts[5]), fixture + " segment " + segment.name)
+				}
+				if !found { t.fail("missing segment " + parts[1]) }
+				checked += 1
+			}
+			else if parts[0] == "section" and len(parts) == 5
+			{
+				found = false
+				for segment = layout.segments
+				{
+					for placed = segment.sections
+					{
+						section = plan.sections[placed.index]
+						if section.segment != parts[1] or section.name != parts[2] { continue }
+						found = true
+						t.expect(placed.address == number(t, parts[3]) and placed.fileOffset == number(t, parts[4]), fixture + " section " + section.name)
+					}
+				}
+				if !found { t.fail("missing placed section " + parts[2]) }
+				checked += 1
+			}
+			else if parts[0] == "next" and len(parts) == 3
+			{
+				t.expect(layout.nextAddress == number(t, parts[1]) and layout.nextFileOffset == number(t, parts[2]), fixture + " linkedit start")
+				checked += 1
+			}
+			else if parts[0] == "symbol" and len(parts) == 3
+			{
+				found = false
+				for index, symbol = unit.object.symbols
+				{
+					if symbol.name != parts[1] { continue }
+					address, ok, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, index, commons)
+					if ae != nil { t.fail(ae.str()); ret }
+					t.expect(ok and address == number(t, parts[2]), fixture + " symbol " + symbol.name)
+					found = true
+				}
+				if !found { t.fail("missing input symbol " + parts[1]) }
+				checked += 1
+			}
+			else if parts[0] == "input" and len(parts) == 4
+			{
+				found = false
+				for index, section = unit.object.sections
+				{
+					if section.segment != parts[1] or section.name != parts[2] { continue }
+					t.expect(inputs.sections[0].input[index] == number(t, parts[3]), fixture + " original section " + section.name)
+					found = true
+				}
+				if !found { t.fail("missing input section " + parts[2]) }
+				checked += 1
+			}
+			else { t.fail("invalid segment oracle line"); ret }
+		}
+		t.expect(checked >= 5, fixture + " complete oracle")
+	}
+}
+
+fn testSegmentErrors(t:test.Tester)
+{
+	plan = new macholink.SectionPlan
+	section = new macholink.MergedSection
+	section.segment = "__TEXT"; section.name = "__text"; section.size = 4; section.alignment = 2
+	append(plan.sections, section)
+	_, e = macholink.PlaceSegments(plan, ["__TEXT"], [int64(0)], 0, 6000, 32)
+	t.expect(e != nil, "non-power-of-two page rejected")
+	_, e = macholink.PlaceSegments(plan, ["__TEXT"], [int64(0), int64(0)], 0, 16384, 32)
+	t.expect(e != nil, "duplicate section order rejected")
+	_, e = macholink.PlaceSegments(plan, ["__TEXT"], [int64(0)], uint64(0xffffffffffffc000), 16384, 16384)
+	t.expect(e != nil, "virtual address overflow rejected")
+	section.segment = "__DATA"
+	_, e = macholink.PlaceSegments(plan, ["__TEXT"], [int64(0)], 0, 16384, 32)
+	t.expect(e != nil, "unassigned segment rejected")
+}
+
+fn testObjectSymbolAddresses(t:test.Tester)
+{
+	firstObject = new macho.Object
+	firstSection = new macho.Section("__TEXT", "__text"); firstSection.data = bytes(8); firstSection.alignment = 2
+	append(firstObject.sections, firstSection)
+	local = new macho.Symbol; local.name = "local"; local.kind = macho.SymbolSection; local.section = 1; local.value = 4
+	weak = new macho.Symbol; weak.name = "_shared"; weak.kind = macho.SymbolSection; weak.section = 1; weak.external = true; weak.descriptor = macho.SymbolWeakDefinition
+	common = new macho.Symbol; common.name = "_common"; common.kind = macho.SymbolUndefined; common.external = true; common.value = 8
+	alias = new macho.Symbol; alias.name = "_alias"; alias.kind = macho.SymbolIndirect; alias.external = true; alias.target = "_shared"
+	missing = new macho.Symbol; missing.name = "_missing"; missing.kind = macho.SymbolUndefined; missing.external = true
+	append(firstObject.symbols, local); append(firstObject.symbols, weak); append(firstObject.symbols, common); append(firstObject.symbols, alias); append(firstObject.symbols, missing)
+	secondObject = new macho.Object
+	secondSection = new macho.Section("__TEXT", "__text"); secondSection.data = bytes(4); secondSection.alignment = 2
+	append(secondObject.sections, secondSection)
+	strong = new macho.Symbol; strong.name = "_shared"; strong.kind = macho.SymbolSection; strong.section = 1; strong.external = true
+	append(secondObject.symbols, strong)
+	first = new macholink.Unit("first.o", firstObject); first.inputAddresses = [uint64(0x80)]
+	second = new macholink.Unit("second.o", secondObject); second.inputAddresses = [uint64(0x40)]
+	units = [first, second]
+	plan, e = macholink.PlanSections(units); if e != nil { t.fail(e.str()); ret }
+	layout, e = macholink.PlaceSegments(plan, ["__TEXT"], [int64(0)], uint64(0x100000000), 16384, 128)
+	if e != nil { t.fail(e.str()); ret }
+	inputs, e = macholink.AddressInputs(units, plan, layout); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, new([]string)); if e != nil { t.fail(e.str()); ret }
+	commons = new(map[string]uint64); commons["_common"] = uint64(0x1234)
+	address, found, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, 0, commons)
+	t.expect(ae == nil and found and address == inputs.sections[0].output[0] + uint64(4), "local symbol retains object scope")
+	address, found, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, 1, commons)
+	t.expect(ae == nil and found and address == inputs.sections[1].output[0], "selected strong symbol overrides weak input")
+	address, found, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, 2, commons)
+	t.expect(ae == nil and found and address == uint64(0x1234), "common allocation used")
+	address, found, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, 3, commons)
+	t.expect(ae == nil and found and address == inputs.sections[1].output[0], "indirect alias follows selected definition")
+	_, found, ae = macholink.ObjectSymbolAddress(inputs, resolution, 0, 4, commons)
+	t.expect(ae == nil and !found, "unresolved external retained")
+	first.inputAddresses = new([]uint64)
+	_, e = macholink.AddressInputs(units, plan, layout)
+	t.expect(e != nil, "missing original bases rejected")
+	first.inputAddresses = [uint64(0x80)]
+	layout.segments[0].sections[0].address = 0
+	_, e = macholink.AddressInputs(units, plan, layout)
+	t.expect(e != nil, "out-of-segment placement rejected")
+}

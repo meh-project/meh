@@ -1,0 +1,566 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn genNew(n:Node) ExprValue
+	{
+		// A fallible init is only reachable through a two-value assignment
+		// (the analyser rejects it in single-value contexts), so genNew never
+		// sees an init error result.
+		values = self.genNewValues(n)
+		values = self.markFreshValues(values)
+		ret values[0]
+	}
+
+	// genNewValues emits a new expression and returns its values: a single
+	// element for containers and classes with a non-fallible init, or the
+	// object and its init error for a class with a fallible init (mirroring
+	// a, b = new Cow(...)).
+	fn genNewValues(n:Node) []ExprValue
+	{
+		values = new([]ExprValue)
+		// new Class: allocate the struct and zero every field.
+		cn = ""
+		if len(n.extra) > 0
+		{
+			cn = n.extra[0].text
+		}
+		if StrHasPrefix(cn, "map:")
+		{
+			v = self.genMapNew(n, cn)
+			self.trackPoolValueAt(v, v.typ, n.text)
+			append(values, v)
+			ret values
+		}
+		if StrHasPrefix(cn, "set:")
+		{
+			v = self.genSetNew(n, cn)
+			self.trackPoolValueAt(v, v.typ, n.text)
+			append(values, v)
+			ret values
+		}
+		if StrHasPrefix(cn, "list:")
+		{
+			r = self.temp()
+			if self.isByteList(new SType(TK.List, 0, cn))
+			{
+				self.emit("  " + r + " = call ptr @mehfn.bytesNew(i64 0)")
+			}
+			else
+			{
+				self.emit("  " + r + " = call ptr @mehfn.listNew(i64 0, i64 0)")
+			}
+			v = new ExprValue(r, new SType(TK.List, 0, cn))
+			v.owned = true
+			self.trackPoolValueAt(v, v.typ, n.text)
+			append(values, v)
+			ret values
+		}
+		if StrHasPrefix(cn, "chan:")
+		{
+			elemT = self.typeFromTypeName(chanElementType(new SType(TK.Chan, 0, cn)))
+			cap = "0"
+			if len(n.parts) > 0
+			{
+				capv = self.genExpr(n.parts[0])
+				cap = capv.value
+			}
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.chanNew(i64 " + self.inlineAggregateElementSize(elemT).str() + ", i64 " + cap + ")")
+			self.markCoro()
+			append(values, new ExprValue(r, new SType(TK.Chan, 0, cn)))
+			ret values
+		}
+		if isMutexTypeName(cn)
+		{
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.mtxNew()")
+			self.markCoro()
+			append(values, new ExprValue(r, makeType(TK.Mutex)))
+			ret values
+		}
+		if isWaitGroupTypeName(cn)
+		{
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.wgNew()")
+			self.markCoro()
+			append(values, new ExprValue(r, makeType(TK.WaitGroup)))
+			ret values
+		}
+		if isBufferTypeName(cn)
+		{
+			cap = "0"
+			if len(n.parts) > 0
+			{
+				capv = self.genExpr(n.parts[0])
+				cap = capv.value
+			}
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.bufferNew(i64 " + cap + ")")
+			append(values, new ExprValue(r, makeType(TK.Buffer)))
+			ret values
+		}
+		cn = self.resolveTypeName(cn)
+		info, has = self.structs[cn]
+		if !has
+		{
+			append(values, new ExprValue("null", makeType(TK.Void)))
+			ret values
+		}
+		stack = !info.isClass and !info.isUnion and self.stackSafeStruct(info)
+		_, hasInit = info.methods["init"]
+		if hasInit { stack = false }
+		sz = self.temp()
+		if stack
+		{
+			sz = self.temp()
+			self.emit("  " + sz + " = alloca " + "%" + cn + ", align 8")
+		}
+		else if info.isClass
+		{
+			// Classes are reference-counted: meh_alloc gives them a refcount
+			// header at offset 0 and registers them with the leak registry.
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.classAlloc(i64 ptrtoint (ptr getelementptr (%" + cn + ", ptr null, i32 1) to i64))")
+			sz = self.temp()
+			self.emit("  " + sz + " = inttoptr i64 " + raw + " to ptr")
+		}
+		else
+		{
+			// Plain structs and unions are heap blocks without a refcount
+			// header or leak-registry entry, freed via their deallocator.
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + cn + ", ptr null, i32 1) to i64))")
+			self.emit("  " + sz + " = inttoptr i64 " + raw + " to ptr")
+		}
+		if info.isUnion
+		{
+			// A union is a byte buffer; zero it in one store rather than per
+			// field (all fields overlap at offset 0). Unions are pure data
+			// containers, so there is no init method to call.
+			self.emit("  store %" + cn + " zeroinitializer, ptr " + sz + ", align 8")
+			self.initialiseUnionFields(n, info, cn, sz)
+			uv = new ExprValue(sz, new SType(TK.Struct, 0, cn))
+			uv.owned = true
+			append(values, uv)
+			ret values
+		}
+		for i = 0; i < len(info.fieldNames); i += 1
+		{
+			fld = self.fieldAddress(cn, info, info.fieldNames[i], sz)
+			self.storeDefault(fld, info.fields[i].typ)
+		}
+		// Struct field literals: new Point{x: 1, y: 2} stores each field over
+		// its zero initialiser. Only plain structs reach here (the analyser
+		// rejects field literals on classes and on structs with init).
+		for i = 0; i < len(n.more); i += 1
+		{
+			me = n.more[i]
+			if len(me.parts) < 2 or me.parts[0].kind != N.Name
+			{
+				continue
+			}
+			fi = self.fieldIndex(info, me.parts[0].text)
+			addr = self.fieldAddress(cn, info, me.parts[0].text, sz)
+			ft = info.fields[fi].typ
+			previousType = self.expectedType
+			self.expectedType = ft
+			fv = self.genExpr(me.parts[1])
+			self.expectedType = previousType
+			fv = self.coerceTo(fv, ft)
+			fv.value = self.emitNarrowedInt(fv.value, ft)
+			if self.weakFields[cn + "." + info.fieldNames[fi]]
+			{
+				self.emitWeakStore(addr, fv.value)
+				self.releaseOwnedTemp(fv)
+				continue
+			}
+			if self.isValueStruct(ft)
+			{
+				if !fv.owned { fv.value = self.copyStructValue(fv.value, ft.name) }
+			}
+			else { self.emitStoreValueRetain(fv, ft) }
+			if self.isManaged(ft) or ft.kind == TK.Err
+			{
+				old = self.temp()
+				self.emit("  " + old + " = load " + self.llvmType(ft) + ", ptr " + addr + ", align 8")
+				self.emitFieldRelease(old, ft)
+			}
+			self.emit("  store " + self.llvmType(info.fields[fi].typ) + " " + fv.value + ", ptr " + addr + ", align 8")
+		}
+		initSig, hasInit = info.methods["init"]
+		if !ClassConstructionCallsInit(n, info) { initSig = nil; hasInit = false }
+		initResult = ""
+		if hasInit
+		{
+			// Call init(self, args...) after allocation. With no arguments the
+			// analyser guarantees init takes no parameters.
+			if initSig.ownership != "manual"
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + sz + " to i64")
+				self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+			}
+			initArgs = sz
+			ownedBorrowedArgs = new([]ExprValue)
+			for i = 0; i < len(n.parts); i += 1
+			{
+				arg = self.genExpr(n.parts[i])
+				arg = self.ownMethodRecordArgument(arg, initSig, i)
+				parameterName = ""
+				if initSig != nil and i < len(initSig.paramNames) { parameterName, _ = splitNameType(initSig.paramNames[i]) }
+				consumed = self.methodParamConsumesFor(initSig, arg.typ, parameterName)
+				if initSig != nil and i < len(initSig.paramNames)
+				{
+					parameterName, pty = splitNameType(initSig.paramNames[i])
+					pt = self.typeFromTypeName(pty)
+					consumed = self.methodParamConsumesFor(initSig, pt, parameterName)
+					if pt.kind == TK.Interface or pt.kind == TK.Float
+					{
+						arg = self.coerceTo(arg, pt)
+					}
+					else if arg.typ.kind == TK.Nil
+					{
+						// Nil adopts the constructor parameter's pointer-like
+						// type; emitting the untyped nil directly would lower
+						// its LLVM type as void.
+						arg = new ExprValue("null", pt)
+					}
+				}
+				// Match ordinary method calls: owned arguments transfer to
+				// consuming parameters; borrowed parameters keep temporaries
+				// alive until init has returned.
+				if consumed and self.needsArgRetainValue(arg)
+				{
+					self.emitManagedRetain(arg.value, arg.typ)
+				}
+				else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
+				{
+					append(ownedBorrowedArgs, arg)
+				}
+				initArgs = initArgs + ", " + self.llvmType(arg.typ) + " " + arg.value
+			}
+			initName = self.irName("@" + cn + "_init")
+			initRet = "void"
+			if initSig != nil and len(initSig.resultNames) > 0
+			{
+				initRet = self.fnResultType(initSig)
+			}
+			if initRet == "void"
+			{
+				self.emit("  call void " + initName + "(ptr " + initArgs + ")")
+			}
+			else
+			{
+				ir = self.temp()
+				self.emit("  " + ir + " = call " + initRet + " " + initName + "(ptr " + initArgs + ")")
+				initResult = ir
+			}
+			self.releaseBorrowedMethodTemps(ownedBorrowedArgs, new ExprValue("", makeType(TK.Invalid)))
+		}
+		v = new ExprValue(sz, new SType(TK.Struct, 0, cn))
+		v.owned = !stack
+		v.stack = stack
+		self.trackPoolValueAt(v, v.typ, n.text)
+		fallible = false
+		if initSig != nil and len(initSig.results) == 1 and initSig.results[0].kind == TK.Err
+		{
+			fallible = true
+		}
+		if fallible
+		{
+			ev = new ExprValue(initResult, makeType(TK.Err))
+			ev.owned = true
+			append(values, v)
+			append(values, ev)
+			ret values
+		}
+		append(values, v)
+		ret values
+	}
+
+	// markFreshValues records the ownership proof for values produced directly
+	// by `new`.  A fresh value may transfer its only reference without first
+	// retaining it; aliases and ordinary loads remain non-unique.
+	fn markFreshValues(values:[]ExprValue) []ExprValue
+	{
+		for i = 0; i < len(values); i += 1
+		{
+			values[i].unique = true
+		}
+		ret values
+	}
+
+	fn genMapNew(n:Node, cn:string) ExprValue
+	{
+		keyT = self.typeFromTypeName(mapKeyType(new SType(TK.Map, 0, cn)))
+		valueT = self.typeFromTypeName(mapValueType(new SType(TK.Map, 0, cn)))
+		strKeys = "0"
+		if keyT.kind == TK.Str
+		{
+			strKeys = "1"
+		}
+		keyRel = self.mapElementRelease(keyT)
+		valueRel = self.mapElementRelease(valueT)
+		m = self.temp()
+		ka = self.temp()
+		self.emit("  " + ka + " = ptrtoint ptr " + keyRel + " to i64")
+		va = self.temp()
+		self.emit("  " + va + " = ptrtoint ptr " + valueRel + " to i64")
+		self.emit("  " + m + " = call ptr @mehfn.mapNew(i64 " + self.elementSize(keyT).str() + ", i64 " + self.inlineAggregateElementSize(valueT).str() + ", i64 " + strKeys + ", i64 " + ka + ", i64 " + va + ")")
+		for i = 0; i < len(n.more); i += 1
+		{
+			entry = n.more[i]
+			key = self.genExpr(entry.parts[0])
+			if keyT.kind == TK.Float { key = self.coerceTo(key, keyT) }
+			// Preserve borrowed keys before the value can replace their owner.
+			if !key.owned and self.needsStoreRetain(keyT)
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + key.value + " to i64")
+				self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			}
+			value = self.genExpr(entry.parts[1])
+			stored = value
+			if valueT.kind == TK.Interface or valueT.kind == TK.Float
+			{
+				stored = self.coerceTo(value, valueT)
+			}
+			stored.value = self.emitNarrowedInt(stored.value, valueT)
+			stored = self.ownStructComparisonValue(stored)
+			self.emitStoreValueRetain(stored, valueT)
+			keySlot = self.temp()
+			self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+			self.emit("  store " + self.llvmType(keyT) + " " + key.value + ", ptr " + keySlot + ", align 8")
+			valueSlot = self.temp()
+			self.emit("  " + valueSlot + " = alloca " + self.llvmType(valueT) + ", align 8")
+			self.emit("  store " + self.llvmType(valueT) + " " + stored.value + ", ptr " + valueSlot + ", align 8")
+			ma = self.temp()
+			self.emit("  " + ma + " = ptrtoint ptr " + m + " to i64")
+			ka = self.temp()
+			self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+			va = self.temp()
+			self.emit("  " + va + " = ptrtoint ptr " + valueSlot + " to i64")
+			self.emit("  call void @mehfn.mapSet(i64 " + ma + ", i64 " + ka + ", i64 " + va + ")")
+		}
+		v = new ExprValue(m, new SType(TK.Map, 0, cn))
+		v.owned = true
+		ret v
+	}
+
+	fn genSetNew(n:Node, cn:string) ExprValue
+	{
+		elemT = self.typeFromTypeName(setElementType(new SType(TK.Set, 0, cn)))
+		strKeys = "0"
+		if elemT.kind == TK.Str
+		{
+			strKeys = "1"
+		}
+		elemRel = self.setElementRelease(elemT)
+		s = self.temp()
+		ka = self.temp()
+		self.emit("  " + ka + " = ptrtoint ptr " + elemRel + " to i64")
+		self.emit("  " + s + " = call ptr @mehfn.setNew(i64 " + self.elementSize(elemT).str() + ", i64 " + strKeys + ", i64 " + ka + ")")
+		v = new ExprValue(s, new SType(TK.Set, 0, cn))
+		v.owned = true
+		ret v
+	}
+
+	fn needsStoreRetain(t:SType) bool
+	{
+		ret t.kind == TK.Str or t.kind == TK.Err
+	}
+
+	// emitStoreValueRetain gives a container (map/set) its own reference to a
+	// stored value: refcounted values are retained unless the value is a fresh
+	// owned temporary, whose reference transfers to the container instead.
+	// String/error keys use needsStoreRetain; values can be any refcounted type.
+	fn emitStoreValueRetain(v:ExprValue, t:SType)
+	{
+		if v.owned or v.unique
+		{
+			ret
+		}
+		if self.isManagedScalarTuple(t) { self.retainScalarTuple(v.value, t) }
+		else if t.kind == TK.Str or t.kind == TK.Err
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + v.value + " to i64")
+			self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+		}
+		else if t.kind == TK.List
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + v.value + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		else if t.kind == TK.Map
+		{
+			ma = self.temp()
+			self.emit("  " + ma + " = ptrtoint ptr " + v.value + " to i64")
+			self.emit("  call void @mehfn.mapRetain(i64 " + ma + ")")
+		}
+		else if t.kind == TK.Set
+		{
+			sa = self.temp()
+			self.emit("  " + sa + " = ptrtoint ptr " + v.value + " to i64")
+			self.emit("  call void @mehfn.setRetain(i64 " + sa + ")")
+		}
+		else if t.kind == TK.Struct and self.structIsClass(t)
+		{
+ra = self.temp()
+self.emit("  " + ra + " = ptrtoint ptr " + v.value + " to i64")
+self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+		}
+		else if t.kind == TK.Interface
+		{
+			self.emitInterfaceRetain(v.value)
+		}
+	}
+
+	// coerceTo coerces an expression value to a target type where the front
+	// end allows it: a class object becomes an interface fat pointer, and a nil
+	// literal becomes a null pointer/zero interface.
+	fn coerceTo(v:ExprValue, target:SType) ExprValue
+	{
+		if target.kind == TK.Interface and target.name == "any" and v.typ.kind != TK.Nil
+		{
+			if v.typ.kind == TK.Interface and v.typ.name == "any" { ret v }
+			if v.typ.kind == TK.Chan and !v.owned
+			{
+				self.irError = "boxing a channel as any requires take(channel)"
+				ret new ExprValue("zeroinitializer", target)
+			}
+			payloadValue = v.value
+			if self.isValueStruct(v.typ) and !v.owned { payloadValue = self.copyStructValue(v.value, v.typ.name) }
+			release = self.mapElementRelease(v.typ)
+			releaseValue = "0"
+			if release != "null"
+			{
+				releaseValue = self.temp()
+				self.emit("  " + releaseValue + " = ptrtoint ptr " + release + " to i64")
+			}
+			raw = self.temp()
+			self.emit("  " + raw + " = call i64 @mehfn.anyBoxAlloc(i64 " + self.elementSize(v.typ).str() + ", i64 " + releaseValue + ")")
+			if !v.owned and (self.isRefCounted(v.typ) or v.typ.kind == TK.Interface) { self.emitManagedRetain(v.value, v.typ) }
+			if !v.owned and v.typ.kind == TK.Err
+			{
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + v.value + " to i64")
+				self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			}
+			payload = self.temp()
+			self.emit("  " + payload + " = call i64 @mehfn.anyBoxPayload(i64 " + raw + ")")
+			payloadPtr = self.temp()
+			self.emit("  " + payloadPtr + " = inttoptr i64 " + payload + " to ptr")
+			self.emit("  store " + self.llvmType(v.typ) + " " + payloadValue + ", ptr " + payloadPtr + ", align 8")
+			data = self.temp()
+			self.emit("  " + data + " = inttoptr i64 " + raw + " to ptr")
+			descriptor = self.anyBoxDescriptor(v)
+			descriptorSlot = self.temp()
+			self.emit("  " + descriptorSlot + " = getelementptr i8, ptr " + data + ", i64 16")
+			self.emit("  store ptr " + descriptor + ", ptr " + descriptorSlot + ", align 8")
+			itab = self.anyItab(v.typ)
+			f = self.temp()
+			self.emit("  " + f + " = insertvalue %meh.iface undef, ptr " + data + ", 0")
+			f2 = self.temp()
+			self.emit("  " + f2 + " = insertvalue %meh.iface " + f + ", ptr " + self.irName(itab) + ", 1")
+			ev = new ExprValue(f2, target)
+			ev.owned = true
+			ret ev
+		}
+		if target.kind == TK.Interface and v.typ.kind == TK.Struct
+		{
+			f = self.materializeInterface(v.value, v.typ.name, target.name)
+			ev = new ExprValue(f, target)
+			ev.owned = v.owned
+			ret ev
+		}
+		if target.kind == TK.Interface and v.typ.kind == TK.Nil
+		{
+			f = self.temp()
+			self.emit("  " + f + " = insertvalue %meh.iface undef, ptr null, 0")
+			f2 = self.temp()
+			self.emit("  " + f2 + " = insertvalue %meh.iface " + f + ", ptr null, 1")
+			ev = new ExprValue(f2, target)
+			ev.owned = true
+			ret ev
+		}
+		if target.kind == TK.List and v.typ.kind == TK.Nil
+		{
+			ret new ExprValue("null", target)
+		}
+		// Numeric coercion mirrors the C++ driver's coerceForCompound: an
+		// int/uint argument or value widens implicitly to a float parameter.
+		// Integers all use i64 in the IR, so only the int->float case needs
+		// an actual conversion instruction.
+		if target.kind == TK.Float
+		{
+			if v.typ.kind == TK.Int
+			{
+				r = self.temp()
+				self.emit("  " + r + " = sitofp i64 " + v.value + " to double")
+				ret new ExprValue(r, target)
+			}
+			if v.typ.kind == TK.UInt
+			{
+				r = self.temp()
+				self.emit("  " + r + " = uitofp i64 " + v.value + " to double")
+				ret new ExprValue(r, target)
+			}
+			ret v
+		}
+		ret v
+	}
+
+	// isInterfaceType reports whether a type name resolves to a user interface
+	// or a synthesised function type.
+	fn isInterfaceType(name:string) bool
+	{
+		if StrHasPrefix(name, "fn:")
+		{
+			ret true
+		}
+		_, has = self.interfaces[name]
+		ret has
+	}
+
+	fn genSetLiteral(n:Node) ExprValue
+	{
+		count = len(n.parts)
+		elemT = makeType(TK.Int)
+		if count > 0
+		{
+			elemT = self.inferExprType(n.parts[0])
+		}
+		strKeys = "0"
+		if elemT.kind == TK.Str
+		{
+			strKeys = "1"
+		}
+		elemRel = self.setElementRelease(elemT)
+		s = self.temp()
+		ka = self.temp()
+		self.emit("  " + ka + " = ptrtoint ptr " + elemRel + " to i64")
+		self.emit("  " + s + " = call ptr @mehfn.setNew(i64 " + self.elementSize(elemT).str() + ", i64 " + strKeys + ", i64 " + ka + ")")
+		for i = 0; i < count; i += 1
+		{
+			arg = self.genExpr(n.parts[i])
+			self.emitStoreValueRetain(arg, elemT)
+			if elemT.kind == TK.Float { arg = self.coerceTo(arg, elemT) }
+			val = self.listWord(arg)
+			slot = self.temp()
+			self.emit("  " + slot + " = alloca i64, align 8")
+			self.emit("  store i64 " + val + ", ptr " + slot + ", align 8")
+			sa = self.temp()
+			self.emit("  " + sa + " = ptrtoint ptr " + s + " to i64")
+			ka = self.temp()
+			self.emit("  " + ka + " = ptrtoint ptr " + slot + " to i64")
+			self.emit("  call void @mehfn.setAdd(i64 " + sa + ", i64 " + ka + ")")
+		}
+		value = new ExprValue(s, new SType(TK.Set, 0, "set:" + self.typeKeyForRelease(elemT)))
+		value.owned = true
+		ret value
+	}
+
+}

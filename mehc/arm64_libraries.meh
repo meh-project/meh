@@ -1,0 +1,307 @@
+@mod mehc
+@dot compiler
+@dot os
+@dot strings
+@inc arm64
+
+fn arm64LibraryScalar(t:SType) bool
+{
+	ret arm64IntegerType(t) or t.kind == TK.Bool or arm64ScalarFloatType(t)
+}
+
+fn arm64LibraryWord(t:SType, s:Arm64State) bool
+{
+	if t.kind == TK.Chan { ret arm64ChannelFieldsReleasable(t, s, new([]string)) }
+	ret arm64LibraryScalar(t) or arm64StringType(t) or t.kind == TK.Buffer or arm64ClassType(t, s) or arm64ListTypeFor(t, s) or arm64MapStorageType(t, s) or arm64SetType(t) and arm64SetSupported(t, s) or arm64InterfaceReferenceType(t, s)
+}
+
+fn arm64RegisterLibraryExports(a:Analyzer, items:[]Node, s:Arm64State) bool
+{
+	for exported = libraryExportedFunctionsFromItems(items, a.primaryPath, s.libraryName, s.primaryModule)
+	{
+		name = Substring(exported, len(s.libraryName) + 1, len(exported) - len(s.libraryName) - 1)
+		n = s.functions[name]
+		sig = s.signatures[name]
+		if n == nil or sig == nil { diagnosticMessage("error: Darwin/arm64 direct backend cannot find library export '" + name + "'"); ret false }
+		valid = true
+		for t = sig.results
+		{
+			if arm64PlainStructType(t, s) and LibraryValueRecord(arm64ClassInfo(t, s), s.structInfos) { arm64ReleaseStruct(t, s) }
+			else if !arm64LibraryWord(t, s) { valid = false }
+		}
+		for t = sig.params
+		{
+			if arm64PlainStructType(t, s) and LibraryValueRecord(arm64ClassInfo(t, s), s.structInfos) { arm64ReleaseStruct(t, s) }
+			else if !arm64LibraryWord(t, s) { valid = false }
+		}
+		if !valid
+		{
+			diagnosticMessage("error: Darwin/arm64 direct backend requires supported parameter and result types for library export '" + name + "' at " + n.source + ":" + n.line.str())
+			ret false
+		}
+		s.libraryExports[name] = true
+	}
+	ret true
+}
+
+// The public C ABI packs stack booleans; internal calls use eight-byte slots.
+fn arm64LibraryWrapper(name:string, s:Arm64State) string
+{
+	sig = s.signatures[name]
+	recordArguments:Arm64LibraryRecordArguments = nil
+	for t = sig.params
+	{
+		if arm64PlainStructType(t, s) { recordArguments = new Arm64LibraryRecordArguments(sig, s); break }
+	}
+	integerWord = int64(0)
+	floatWord = int64(0)
+	cOffset = int64(0)
+	stackOffsets = new([]int64)
+	stackTypes = new([]SType)
+	cleanupRegisters = new([]int64)
+	cleanupStackSlots = new([]int64)
+	cleanupTypes = new([]SType)
+	cleanupWords = new([]int64)
+	for index, t = sig.params
+	{
+		if recordArguments != nil { break }
+		words = arm64ABIWords(t)
+		if words == 2 and integerWord == 7 { integerWord += 1 }
+		firstRegister = integerWord
+		stacked = false
+		if arm64ScalarFloatType(t) { stacked = floatWord >= 8; floatWord += 1 }
+		else { stacked = integerWord >= 8; integerWord += words }
+		// Internal direct calls borrow errors and ordinary interfaces; the
+		// static C ABI consumes their transferred reference after the body.
+		borrowsInternally = t.kind == TK.Err or arm64InterfaceReferenceType(t, s) and !arm64ConsumesInterfaceParameter(sig, index, s)
+		if borrowsInternally and t.ownership != "borrow:" and sig.ownership != "manual" and !arm64BorrowedResultParameter(sig, index)
+		{
+			append(cleanupTypes, t)
+			append(cleanupWords, len(cleanupRegisters))
+			for word = 0; word < words; word += 1
+			{
+				if stacked { append(cleanupRegisters, -1); append(cleanupStackSlots, len(stackOffsets) + word) }
+				else { append(cleanupRegisters, firstRegister + word); append(cleanupStackSlots, -1) }
+			}
+		}
+		if !stacked { continue }
+		size = int64(8)
+		if t.kind == TK.Bool { size = 1 }
+		cOffset = (cOffset + size - 1) / size * size
+		for word = 0; word < words; word += 1
+		{
+			append(stackOffsets, cOffset + word * 8)
+			append(stackTypes, t)
+		}
+		cOffset += size * words
+	}
+	cleanupBase = len(stackOffsets) * 8
+	if recordArguments != nil { cleanupBase = recordArguments.bytes }
+	resultOffset = cleanupBase + len(cleanupRegisters) * 8
+	records = new([]StructInfo)
+	parts = new([]LibraryTupleLayout)
+	hasRecords = false
+	for t = sig.results
+	{
+		info:StructInfo = nil
+		part:LibraryTupleLayout = nil
+		if arm64PlainStructType(t, s) { info = arm64ClassInfo(t, s); part = LibraryRecordLayout(info, s.structInfos); hasRecords = true }
+		append(records, info)
+		append(parts, part)
+	}
+	layout = new LibraryTupleLayout(sig.results)
+	privateOffset = resultOffset
+	if hasRecords
+	{
+		layout.configure(sig.results, parts)
+		for t = sig.results { resultOffset += arm64ABIWords(t) * 8 }
+	}
+	resultBytes = (layout.size + 7) / 8 * 8
+	pointerOffset = resultOffset + resultBytes
+	pointerBytes = int64(0)
+	if layout.indirect { pointerBytes = 8 }
+	frame = (pointerOffset + pointerBytes + 32 + 15) / 16 * 16
+	code = arm64EntryAdapterFrameCode(frame, false, s)
+	arm64CodeAppend(code, arm64StackAddressCode(9, frame - 24, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(28, 64), arm64.GPR(9, 64), 0, s))
+	arm64CodeAppend(code, arm64CodeItems([arm64NativeStartupMove(arm64.GPR(28, 64), arm64.ZR(64))]))
+	if layout.indirect
+	{
+		arm64CodeAppend(code, arm64StackAddressCode(9, pointerOffset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(8, 64), arm64.GPR(9, 64), 0, s))
+	}
+	for i = 0; i < len(stackOffsets); i += 1
+	{
+		t = stackTypes[i]
+		arm64CodeAppend(code, arm64StackAddressCode(9, frame + stackOffsets[i], s))
+		width = int64(8); value = arm64.GPR(10, 64)
+		if t.kind == TK.Bool { width = 1; value = arm64.GPR(10, 32) }
+		else if arm64ScalarFloatType(t) { value = arm64.SIMD(16, 64) }
+		arm64CodeAppend(code, arm64RawValueCode(width, false, value, arm64.GPR(9, 64), 0, s))
+		arm64CodeAppend(code, arm64StackAddressCode(9, i * 8, s))
+		if t.kind == TK.Bool { value = arm64.GPR(10, 64) }
+		arm64CodeAppend(code, arm64RawValueCode(8, true, value, arm64.GPR(9, 64), 0, s))
+	}
+	for i = 0; i < len(cleanupRegisters); i += 1
+	{
+		register = cleanupRegisters[i]
+		if register < 0
+		{
+			arm64CodeAppend(code, arm64StackAddressCode(9, cleanupStackSlots[i] * 8, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.GPR(9, 64), 0, s))
+			register = 10
+		}
+		arm64CodeAppend(code, arm64StackAddressCode(9, cleanupBase + i * 8, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(register, 64), arm64.GPR(9, 64), 0, s))
+	}
+	for offset = 0; offset < resultBytes; offset += 8
+	{
+		arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset + offset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.GPR(9, 64), 0, s))
+	}
+	if recordArguments != nil { arm64CodeAppend(code, recordArguments.prepare(sig, frame, s)) }
+	if arm64IndirectResults(sig.results) { arm64CodeAppend(code, arm64StackAddressCode(8, privateOffset, s)) }
+	arm64CodeAppend(code, arm64CallCode(arm64Symbol(name, sig, s.primaryModule)))
+	if hasRecords { arm64CodeAppend(code, arm64LibraryRecordResultsCode(sig, records, layout, privateOffset, resultOffset, s)) }
+	else if !arm64IndirectResults(sig.results)
+	{
+		for i = 0; i < len(sig.results); i += 1
+		{
+			for word = 0; word < arm64ABIWords(sig.results[i]); word += 1
+			{
+				register = arm64ResultWordOperand(sig.results, i, word)
+				width = int64(8)
+				if sig.results[i].kind == TK.Bool { width = 1; register = arm64.GPR(register.number, 32) }
+				arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset + layout.offsets[i] + word * 8, s))
+				arm64CodeAppend(code, arm64RawValueCode(width, true, register, arm64.GPR(9, 64), 0, s))
+			}
+		}
+	}
+	for i = 0; i < len(cleanupTypes); i += 1
+	{
+		offset = cleanupBase + cleanupWords[i] * 8
+		arm64CodeAppend(code, arm64StackAddressCode(9, offset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s))
+		if arm64InterfaceReferenceType(cleanupTypes[i], s)
+		{
+			arm64CodeAppend(code, arm64StackAddressCode(9, offset + 8, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), 0, s))
+			arm64CodeAppend(code, arm64ReleaseInterfaceMatchCode(s))
+		}
+		else { arm64CodeAppend(code, arm64CallCode("_mehfn.strRelease")) }
+	}
+	if recordArguments != nil { arm64CodeAppend(code, recordArguments.cleanup(sig, s)) }
+	if layout.indirect
+	{
+		loop = arm64Label(s)
+		arm64CodeAppend(code, arm64IntegerCode(layout.size, s))
+		arm64CodeAppend(code, arm64StackAddressCode(9, pointerOffset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.GPR(9, 64), 0, s))
+		arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset, s))
+		load = new arm64.Instruction; load.opcode = arm64.LDRB; load.rd = arm64.GPR(11, 32); load.memory = new arm64.MemoryOperand(arm64.GPR(9, 64), arm64.PostIndex, 1)
+		store = new arm64.Instruction; store.opcode = arm64.STRB; store.rd = arm64.GPR(11, 32); store.memory = new arm64.MemoryOperand(arm64.GPR(10, 64), arm64.PostIndex, 1)
+		arm64CodeAppend(code, arm64CodeJoin([arm64LabelCode(loop), arm64CodeInstructions([load, store, arm64StackImmediate(arm64.SUBSImm, arm64.GPR(0, 64), arm64.GPR(0, 64), 1, 0)]), arm64ConditionalTargetCode(1, loop)]))
+	}
+	else if layout.homogeneousFloat
+	{
+		for i, offset = layout.floatOffsets
+		{
+			arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset + offset, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.SIMD(i, 64), arm64.GPR(9, 64), 0, s))
+		}
+	}
+	else if len(sig.results) > 0
+	{
+		arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s))
+		if layout.size > 8
+		{
+			arm64CodeAppend(code, arm64StackAddressCode(9, resultOffset + 8, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), 0, s))
+		}
+	}
+	arm64CodeAppend(code, arm64StackAddressCode(9, frame - 24, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(28, 64), arm64.GPR(9, 64), 0, s))
+	arm64CodeAppend(code, arm64EntryAdapterFrameCode(frame, true, s))
+	ret arm64RetainLibraryEntry(s.libraryName + "." + name, code, s)
+}
+
+fn arm64LibraryWrappers(s:Arm64State, embedded:Arm64EmbeddedAssembly) string
+{
+	assembly = ""
+	for name, _ = s.libraryExports { assembly += arm64LibraryWrapper(name, s) }
+	// Global constructors use __mod_init_func. The explicit target stays
+	// available to static consumers without adding a process entry point.
+	body = new Arm64Code
+	if embedded.count > 0
+	{
+		pair = new arm64.Instruction; pair.opcode = arm64.STP; pair.rd = arm64.GPR(29, 64); pair.rt2 = arm64.GPR(30, 64)
+		pair.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.PreIndex, -16)
+		arm64CodeAppend(body, arm64CodeInstructions([pair]))
+		arm64CodeAppend(body, arm64CodeInstructions([arm64StackImmediate(arm64.ADDImm, arm64.GPR(29, 64), arm64.SP(64), 0, 0)]))
+		arm64CodeAppend(body, arm64CallCode("_mehfn.runtimeStartupBase"))
+		arm64CodeAppend(body, embedded.init)
+		restore = new arm64.Instruction; restore.opcode = arm64.LDP; restore.rd = arm64.GPR(29, 64); restore.rt2 = arm64.GPR(30, 64)
+		restore.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.PostIndex, 16)
+		arm64CodeAppend(body, arm64CodeInstructions([restore]))
+	}
+	arm64CodeAppend(body, arm64EqualityReturnCode())
+	ret assembly + arm64RetainLibraryEntryBinding("meh.library.init", body, embedded.count == 0, s)
+}
+
+fn arm64LibraryMetadata(a:Analyzer, items:[]Node, s:Arm64State, o:BuildOptions, triple:string) IrGen
+{
+	g = new IrGen
+	g.structs = a.structs
+	g.registerModules(items)
+	g.registerFunctions(items)
+	g.libraryMode = true
+	g.runtimeTelemetry = o.runtimeMode == "full"
+	g.leakcheck = o.leakcheck
+	g.externalRuntime = len(o.externalRuntimePath) > 0 and !o.staticRuntime
+	ownership, cohortError = runtimeLibraryCohort(a.dynlibs, o, runtimeNativeOwnership(items, s, o))
+	if len(cohortError) > 0 { s.error = cohortError }
+	g.runtimeOwnership = ownership
+	g.libraryName = s.libraryName
+	g.targetTriple = triple
+	g.modulePath = o.modulePath
+	g.libraryModule = s.primaryModule
+	if len(g.libraryModule) == 0 or g.libraryModule == "main" { g.libraryModule = s.libraryName }
+	g.programPath = a.primaryPath
+	if Isdir(g.programPath) { g.programPath += "/__library.meh" }
+	for name, info = a.enums { g.enums[name] = info.entries }
+	ret g
+}
+
+fn buildArm64Library(a:Analyzer, items:[]Node, s:Arm64State, o:BuildOptions, triple:string, tmp:string, obj:string, outPath:string, assets:[]AssemblyDirective, needsRuntime:bool, links:[]LinkDirective) int64
+{
+	g = arm64LibraryMetadata(a, items, s, o, triple)
+	if len(s.error) > 0 { diagnosticMessage("error: " + s.error); ret 1 }
+	nativeObjects, nativeOK = buildLibraryNativeObjects(o, triple, tmp, 0, [obj], assets, g.bridgeHeader(a.functions))
+	if !nativeOK { ret 1 }
+	if o.sharedLibrary
+	{
+		needsCpp = false
+		for asset = assets { if asset.kind == "cpp" or asset.kind == "objcpp" { needsCpp = true } }
+		header = g.libraryHeader(items)
+		rc = linkSharedLibrary(o, triple, obj, nativeObjects, links, a.dynlibPaths(), outPath, needsCpp, header)
+		if o.cacheOutput != nil { o.cacheOutput.header = strbytes(header) }
+		if rc == 0 and len(o.cacheLogicalOutput) == 0 and !writeLibraryHeader(outPath, header) { ret 1 }
+		ret rc
+	}
+	objects = [obj]
+	for nativeObject = nativeObjects { append(objects, nativeObject) }
+	if needsRuntime and o.staticRuntime and len(o.externalRuntimePath) > 0
+	{
+		dependencyObjects, dependencyOK = staticLibraryDependencyObjects(o, o.externalRuntimePath, tmp, "runtime")
+		if !dependencyOK { ret 1 }
+		for dependency = dependencyObjects { append(objects, dependency) }
+	}
+	if o.staticStdlib and len(o.externalStdlibPath) > 0
+	{
+		dependencyObjects, dependencyOK = staticLibraryDependencyObjects(o, o.externalStdlibPath, tmp, "stdlib")
+		if !dependencyOK { ret 1 }
+		for dependency = dependencyObjects { append(objects, dependency) }
+	}
+	ret writeStaticLibrary(objects, tmp, triple, outPath, g.libraryHeader(items), o)
+}

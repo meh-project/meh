@@ -1,0 +1,105 @@
+@mod mehc
+@dot compiler
+
+fn arm64RuntimeArchive(o:BuildOptions) bool
+{
+	ret o.libraryWholeObject and !o.sharedLibrary and o.libraryNameOverride == "meh_runtime"
+}
+
+fn arm64ObjectImportsRuntime(o:BuildOptions) bool
+{
+	ret !o.libraryWholeObject and isDarwinArm64ObjectOnly(o) and o.sharedRuntime == "external"
+}
+
+// Runtime images define stable helper labels. Consumers import the same
+// implementations and mutable state from their selected runtime provider.
+fn arm64BindRuntimeLibrarySymbols(s:Arm64State, o:BuildOptions)
+{
+	// An external-runtime object imports the ABI without choosing a physical
+	// provider. Its eventual link supplies that provider and its single state.
+	importsRuntime = len(o.externalRuntimePath) > 0 or arm64ObjectImportsRuntime(o)
+	if !o.libraryWholeObject and !importsRuntime { ret }
+	runtimeSource = s.runtimeSourcePath
+	if importsRuntime
+	{
+		owned = new([]Node)
+		for declaration = s.globalDeclarations
+		{
+			imported = s.globalModules[declaration.text] == "runtime" and (o.libraryWholeObject or arm64LibrarySource(declaration.source, runtimeSource))
+			if imported { s.importedGlobals[declaration.text] = true }
+			else { append(owned, declaration) }
+		}
+		s.globalDeclarations = owned
+	}
+	for name, function = s.functions
+	{
+		sig = s.signatures[name]
+		if function.kind != N.Function or sig == nil or sig.module != "runtime" or len(sig.abiSymbol) > 0 { continue }
+		if !o.libraryWholeObject and !arm64LibrarySource(function.source, runtimeSource) { continue }
+		functionName = name
+		if HasPrefix(functionName, "runtime.") { functionName = Substring(functionName, 8, len(functionName) - 8) }
+		sig.abiSymbol = "mehfn." + functionName
+		if importsRuntime
+		{
+			declaration = new Node(N.ExternFn)
+			declaration.text = function.text; declaration.source = function.source; declaration.line = function.line
+			s.functions[name] = declaration
+			sig.isExtern = true
+		}
+	}
+	if importsRuntime
+	{
+		// Prelude intrinsic aliases can retain a source-less signature beside
+		// their canonical runtime declaration. Import that implementation too.
+		for name, function = s.functions
+		{
+			if function.kind != N.Function { continue }
+			canonical = arm64FunctionKey(function.text, "runtime", s.primaryModule)
+			node = s.functions[canonical]; implementation = s.signatures[canonical]
+			if node == nil or implementation == nil or !implementation.isExtern or len(implementation.abiSymbol) == 0 or implementation.module != "runtime" or node.source != function.source { continue }
+			sig = s.signatures[name]
+			declaration = new Node(N.ExternFn)
+			declaration.text = function.text; declaration.source = function.source; declaration.line = function.line
+			s.functions[name] = declaration
+			sig.isExtern = true; sig.abiSymbol = implementation.abiSymbol
+		}
+	}
+}
+
+fn arm64MarkWholeLibraryFunctions(s:Arm64State, o:BuildOptions, reachable:map[string]bool)
+{
+	if !o.libraryWholeObject { ret }
+	runtimeArchive = arm64RuntimeArchive(o)
+	for name, function = s.functions
+	{
+		sig = s.signatures[name]
+		// Uninstantiated templates have no object-code implementation. Missing
+		// signatures remain reachable so ordinary validation diagnoses them.
+		if function.kind == N.Function and (sig == nil or (len(sig.typeParams) == 0 and (!runtimeArchive or sig.module == "runtime"))) { arm64MarkReachable(name, s.functions, reachable) }
+	}
+}
+
+// Keep legacy deallocator names at the same address as native callbacks. Root
+// their destructor graphs before reachability removes unused implementations.
+fn arm64WholeLibraryDeallocs(a:Analyzer, s:Arm64State, o:BuildOptions, reachable:map[string]bool, aliases:map[string]string) bool
+{
+	if !o.libraryWholeObject { ret true }
+	runtimeArchive = arm64RuntimeArchive(o)
+	for className, info = s.structInfos
+	{
+		owner = a.structModules[className]
+		if runtimeArchive and owner != "runtime" { continue }
+		if len(o.externalRuntimePath) > 0 and owner == "runtime" { continue }
+		t = new SType(TK.Struct, 0, className)
+		if !info.isClass
+		{
+			if o.libraryNameOverride == "meh_std" and arm64PlainStructType(t, s) { arm64UseClassDealloc(t, s) }
+			continue
+		}
+		if !arm64ClassReleasable(t, s) { diagnosticMessage("error: unsupported whole-object class deallocator: " + className); ret false }
+		aliases[className] = arm64EncodeSymbol("_" + className + "_dealloc")
+		arm64UseClassDealloc(t, s)
+		arm64MarkClassDeinit(t, s, reachable, s.reachableDeinitTypes)
+	}
+	ret true
+}

@@ -1,0 +1,1584 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn expressionCreatesOwned(n:Node) bool
+	{
+		if n.kind == N.New { ret true }
+		if n.kind == N.Call and (n.text == "share" or n.text == "move" or n.text == "take") { ret true }
+		ret false
+	}
+	fn manualTupleContainsOwnedValue(t:SType) bool
+	{
+		if t == nil { ret false }
+		if t.kind == TK.Tuple
+		{
+			for key = tupleTypeParts(t.name)
+			{
+				if self.manualTupleContainsOwnedValue(self.typeFromName(key)) { ret true }
+			}
+			ret false
+		}
+		if t.kind == TK.Interface or t.kind == TK.Err or self.managedType(t) { ret true }
+		if t.kind == TK.Struct and self.isPlainStruct(t.name) { ret true }
+		ret false
+	}
+	fn expressionCreatesManualTuple(n:Node, t:SType) bool
+	{
+		ret self.currentOwnership == "manual" and n.kind == N.Tuple and self.manualTupleContainsOwnedValue(t)
+	}
+	fn consumeManualAssignment(n:Node) bool
+	{
+		if self.currentOwnership != "manual" or n.kind != N.Name { ret false }
+		source = self.bindingExpressionVariable(n)
+		if source == nil or !source.owned or source.moved { ret false }
+		source.moved = true
+		ret true
+	}
+	fn manualDeferHasSafeComplementaryIf(stmts:[]Node, index:int64) bool
+	{
+		if index >= len(stmts) or stmts[index].kind != N.If or len(stmts[index].parts) == 0 { ret false }
+		condition = stmts[index].parts[0]
+		firstTransfer = self.manualIfHasDeferredTransfer(stmts[index])
+		for next = index + 1; next < len(stmts); next += 1
+		{
+			candidate = stmts[next]
+			if candidate.kind == N.CommentLine { continue }
+			if candidate.kind == N.If and len(candidate.parts) > 0
+			{
+				if self.manualDeferConditionsComplement(condition, candidate.parts[0]) and
+					(firstTransfer or self.manualIfHasDeferredTransfer(candidate)) { ret true }
+				if self.manualDeferIndependentRegistrationIf(candidate) { continue }
+				ret false
+			}
+			if !self.manualDeferSimpleStatementPreservesCondition(candidate, condition) { ret false }
+		}
+		ret false
+	}
+	fn analyseStatements(stmts:[]Node)
+	{
+		for i = 0; i < len(stmts); i += 1
+		{
+			if !self.flowContinues { break }
+			if stmts[i].kind == N.CommentLine
+			{
+				continue
+			}
+			if self.currentOwnership == "manual" and self.manualDeferHasMutatedComplementaryIf(stmts, i)
+			{
+				self.error("Boolean condition used to correlate manual deferred ownership paths is modified or shadowed before its complementary test")
+			}
+			if self.currentOwnership == "manual" and stmts[i].kind == N.If and len(stmts[i].parts) > 0 and
+				self.manualDeferCondition(stmts[i].parts[0], true) == nil
+			{
+				// An effectful or compound condition may change a tracked Boolean.
+				self.clearManualDeferredPathConditions()
+			}
+			preservesManualDeferredPaths = self.currentOwnership == "manual" and
+				((stmts[i].kind == N.Defer and !stmts[i].flag and self.loopDepth == 0 and
+					len(self.manualDeferredStatements(stmts[i])) > 0) or
+					(stmts[i].kind == N.If and len(stmts[i].parts) > 0 and self.manualDeferredConditionHasPathFact(stmts[i].parts[0])) or
+					self.manualDeferIndependentRegistrationIf(stmts[i]) or
+					self.manualDeferSimpleStatementPreservesPathScopes(stmts[i]))
+			if self.currentOwnership == "manual" and (stmts[i].kind != N.If and stmts[i].kind != N.Defer or
+				(stmts[i].kind == N.Defer and stmts[i].flag)) and !self.manualDeferSimpleStatementPreservesConditions(stmts[i])
+			{
+				self.clearManualDeferredPathConditions()
+			}
+			previousPredicateTracking = self.trackManualDeferredPredicate
+			self.trackManualDeferredPredicate = self.currentOwnership == "manual" and self.manualDeferHasSafeComplementaryIf(stmts, i)
+			if stmts[i].kind != N.Return and !preservesManualDeferredPaths
+			{
+				for pathIndex = 0; pathIndex < len(self.manualDeferredPathScopes); pathIndex += 1
+				{
+					self.manualDeferredPathScopes[pathIndex] = new([]map[string]VarInfo)
+				}
+			}
+			self.analyseStatement(stmts[i])
+			self.trackManualDeferredPredicate = previousPredicateTracking
+		}
+	}
+	fn analyseStatement(n:Node)
+	{
+		if n.line > 0
+		{
+			self.curLine = n.line
+		}
+		if n.kind == N.VarDecl
+		{
+			self.analyseVarDecl(n)
+			self.prepareDeferCellDeclaration(n)
+			if self.nilCheck and len(n.parts) > 0
+			{
+				v = self.findInScope(n.text)
+				self.nilFacts[n.text] = (v == nil or v.deferValue == nil) and self.nilExpressionKnown(n.parts[0])
+			}
+		}
+		else if n.kind == N.Assign
+		{
+			// Parentheses preserve the underlying storage target. Lowering
+			// consumes the same canonical target that analysis validates.
+			for n.parts[0].kind == N.Group and len(n.parts[0].parts) == 1
+			{
+				n.parts[0] = n.parts[0].parts[0]
+			}
+			if self.analyseDeferCellAssignment(n) { ret }
+			targetType = makeType(TK.Invalid)
+			if n.parts[0].kind == N.Name
+			{
+				lhs = n.parts[0]
+				// Reuse ordinary assignment analysis, including ownership and
+				// reinitialisation, without reading the old local value.
+				if (lhs.boundGlobal != "" or self.findVariable(lhs.text) == nil) and self.assignmentTargetType(lhs, false).kind == TK.Invalid { ret }
+				rhs = n.parts[1]
+				n.kind = N.VarDecl
+				n.text = lhs.text
+				n.boundGlobal = lhs.boundGlobal
+				n.parts = new([]Node)
+				append(n.parts, rhs)
+				self.analyseStatement(n)
+				ret
+			}
+			else if n.parts[0].kind == N.Member
+			{
+				targetType = self.assignmentTargetType(n.parts[0], false)
+			}
+			else if n.parts[0].kind == N.Index
+			{
+				object = self.analyseExpr(n.parts[0].parts[0])
+				targetType = self.analyseIndexWithObject(n.parts[0], object)
+				if object.kind == TK.Str { self.error("cannot assign to a string element") }
+			}
+			else
+			{
+				self.error("unsupported assignment target; expected a variable or assignable field")
+				ret
+			}
+			if self.affineType(targetType) and self.affineListSlotAccess(n.parts[0])
+			{
+				self.error("cannot assign to an affine list element because the source slot cannot be cleared")
+			}
+			self.expectedType = targetType
+			if self.hasBorrowConflict(n.parts[0]) { self.error("cannot mutate a value while it is borrowed") }
+			valueType = self.analyseExpr(n.parts[1])
+			self.expectedType = makeType(TK.Invalid)
+			if self.affineCopy(n.parts[1], targetType) { self.error("affine resource cannot be copied; use move() to transfer it") }
+			if self.strongSelfCycle(n.parts[0], n.parts[1])
+			{
+				self.error("shared field cannot form a strong self-cycle")
+			}
+			else if self.recordStrongSharedEdge(n.parts[0], n.parts[1])
+			{
+				self.error("shared assignment forms a statically known strong cycle")
+			}
+			if n.parts[0].kind == N.Name and n.parts[0].boundGlobal == ""
+			{
+				target = self.findVariable(n.parts[0].text)
+				if target != nil
+				{
+					if self.expressionIsPooled(n.parts[1]) and !target.pooled { self.error("pooled value cannot escape its pool") }
+					if n.parts[1].kind == N.Co
+					{
+						target.coroutine = true
+						target.coroutinePooled = self.coroutineCapturesPooled(n.parts[1])
+						target.coroutineBorrowed = self.coroutineCapturesBorrowed(n.parts[1])
+						target.deferredCoroutineBorrow = false
+						target.moved = false
+					}
+					else if target.coroutine
+					{
+						target.coroutine = false
+						target.coroutinePooled = false
+						target.coroutineBorrowed = false
+						target.deferredCoroutineBorrow = false
+						target.moved = false
+					}
+					if n.parts[1].kind != N.Co
+					{
+						target.initialised = true
+						target.moved = false
+						target.maybeMoved = false
+					}
+				}
+			}
+			if targetType.kind == TK.Invalid
+			{
+				ret
+			}
+			if !self.assignable(targetType, valueType, n.parts[1])
+			{
+				self.error("cannot assign " + typeName(valueType) + " to " + typeName(targetType))
+			}
+			if StrHasPrefix(valueType.ownership, "borrow(") and !StrHasPrefix(targetType.ownership, "borrow")
+			{
+				self.error("borrowed value cannot escape into an owning destination")
+			}
+			if self.nilCheck and n.parts[0].kind == N.Name { self.nilFacts[self.bindingExpressionName(n.parts[0])] = self.nilExpressionKnown(n.parts[1]) }
+		}
+		else if n.kind == N.MultiAssign
+		{
+			self.analyseMultiAssign(n)
+		}
+		else if n.kind == N.Compound
+		{
+			lhs = n.parts[0]
+			changed = self.bindingExpressionVariable(lhs)
+			if changed != nil { changed.borrowReturnSource = "" }
+			targetType = self.assignmentTargetType(lhs, false)
+			if targetType.kind == TK.Invalid { ret }
+			if self.hasBorrowConflict(lhs) { self.error("cannot mutate a value while it is borrowed") }
+			label = "variable"
+			if lhs.kind != N.Name { label = "target" }
+			value = self.analyseExpr(n.parts[1])
+			op = n.text
+			// A string target appends with +=.
+			if targetType.kind == TK.Str
+			{
+				if op != "+" or value.kind != TK.Str
+				{
+					self.error("string compound assignment requires += and a string value")
+				}
+				ret
+			}
+			if !isNumeric(targetType)
+			{
+				self.error("compound assignment requires a numeric " + label)
+				ret
+			}
+			if !isNumeric(value)
+			{
+				self.error("compound assignment requires a numeric value")
+				ret
+			}
+			if op == "%" and (targetType.kind == TK.Float or value.kind == TK.Float)
+			{
+				self.error("modulo requires integer operands")
+				ret
+			}
+			if (op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>") and (targetType.kind == TK.Float or value.kind == TK.Float)
+			{
+				self.error("bitwise operators require integer operands")
+				ret
+			}
+			if !self.assignable(targetType, value, n.parts[1])
+			{
+				self.error("cannot assign " + typeName(value) + " to " + typeName(targetType) + " " + label)
+			}
+		}
+		else if n.kind == N.Return
+		{
+			self.currentReturns = true
+			// ret f(): forward every result of a multi-value call.
+			if len(n.parts) == 1 and len(self.currentResults) > 1 and
+				(n.parts[0].kind == N.Call or n.parts[0].kind == N.MemberCall or n.parts[0].kind == N.CallIndirect or n.parts[0].kind == N.Group)
+			{
+				results = self.resolveCallResults(n.parts[0])
+				if len(results) == len(self.currentResults)
+				{
+					if self.expressionIsPooled(n.parts[0]) { self.error("pooled value cannot escape its pool") }
+					for i = 0; i < len(results); i += 1
+					{
+						if !self.assignable(self.currentResults[i], results[i], n.parts[0])
+						{
+							self.error("return value " + (i + 1).str() + " must be " + typeName(self.currentResults[i]) + ", got " + typeName(results[i]))
+						}
+						self.checkReturnOwnership(n.parts[0], i, i, results[i])
+					}
+					self.checkManualReturnOwnership()
+					self.flowContinues = false
+					ret
+				}
+			}
+			if len(n.parts) != len(self.currentResults)
+			{
+				self.error("function returns " + self.currentResults.len().str() + " values, but " + n.parts.len().str() + " were given")
+				for i = 0; i < len(n.parts); i += 1
+				{
+					self.analyseExpr(n.parts[i])
+				}
+				self.flowContinues = false
+				ret
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				self.expectedType = self.currentResults[i]
+				actual = self.analyseExpr(n.parts[i])
+				if self.expressionIsPooled(n.parts[i]) { self.error("pooled value cannot escape its pool") }
+				if self.affineType(self.currentResults[i]) and self.affineListElementAccess(n.parts[i])
+				{
+					self.error("cannot return an affine resource borrowed from a list")
+				}
+				self.expectedType = makeType(TK.Invalid)
+				if !self.assignable(self.currentResults[i], actual, n.parts[i])
+				{
+					self.error("return value " + (i + 1).str() + " must be " + typeName(self.currentResults[i]) + ", got " + typeName(actual))
+				}
+				self.checkReturnOwnership(n.parts[i], i, 0, actual)
+				if self.currentOwnership == "manual" and n.parts[i].kind == N.Name
+				{
+					returned = self.findVariable(n.parts[i].text)
+					if returned != nil and returned.owned { returned.moved = true }
+				}
+			}
+			self.applyManualReturnedValuesToDeferredPaths(n)
+			self.checkManualReturnOwnership()
+			self.flowContinues = false
+		}
+		else if n.kind == N.If
+		{
+			cond = self.analyseExpr(n.parts[0])
+			if cond.kind != TK.Bool
+			{
+				self.error("if condition must be bool")
+			}
+			savedFacts = self.nilFacts
+			self.nilFacts = new(map[string]bool)
+			for key, value = savedFacts { self.nilFacts[key] = value }
+			self.nilFactsFromCondition(n.parts[0], true)
+			beforeScopes = self.cloneScopes()
+			beforeManualDefers = self.cloneManualDeferredPaths(self.manualDeferredPaths)
+			beforeManualDeferScopes = self.cloneManualDeferredPathScopes(self.manualDeferredPathScopes)
+			beforeManualDeferConditions = self.cloneManualDeferredPathConditions(self.manualDeferredPathConditions)
+			preserveIndependentManualSnapshots = self.currentOwnership == "manual" and self.manualDeferIndependentRegistrationIf(n)
+			beforeFlow = self.flowContinues
+			self.flowContinues = beforeFlow
+			self.manualDeferredPaths = self.cloneManualDeferredPaths(beforeManualDefers)
+			self.manualDeferredPathScopes = self.cloneManualDeferredPathScopes(beforeManualDeferScopes)
+			self.manualDeferredPathConditions = self.cloneManualDeferredPathConditions(beforeManualDeferConditions)
+			correlateManualPaths = self.trackManualDeferredPredicate or self.manualDeferredConditionHasPathFact(n.parts[0])
+			thenPathFiltered = false
+			if correlateManualPaths { thenPathFiltered = self.filterManualDeferredPaths(self.manualDeferCondition(n.parts[0], true)) }
+			thenInputPathCount = len(self.manualDeferredPaths)
+			preserveManualPathScopes = thenInputPathCount == 1
+			if !thenPathFiltered
+			{
+				self.manualDeferredPaths = self.cloneManualDeferredPaths(beforeManualDefers)
+				if preserveIndependentManualSnapshots { self.manualDeferredPathScopes = self.cloneManualDeferredPathScopes(beforeManualDeferScopes) }
+				else { self.manualDeferredPathScopes = self.unavailableManualDeferredPathScopes(beforeManualDefers) }
+				self.manualDeferredPathConditions = self.cloneManualDeferredPathConditions(beforeManualDeferConditions)
+				thenInputPathCount = len(beforeManualDefers)
+			}
+			if !thenPathFiltered and !preserveIndependentManualSnapshots
+			{
+				self.manualDeferredPathScopes = self.unavailableManualDeferredPathScopes(self.manualDeferredPaths)
+			}
+			preserveManualPathScopes = thenPathFiltered or preserveIndependentManualSnapshots or thenInputPathCount == 1
+			thenInputManualDefers = self.cloneManualDeferredPaths(self.manualDeferredPaths)
+			self.pushScope()
+			self.analyseStatements(n.extra)
+			thenLocals = self.scopes[len(self.scopes) - 1]
+			thenOwnershipScopes = self.cloneScopes()
+			thenPathScopeStates = self.cloneManualDeferredPathScopes(self.manualDeferredPathScopes)
+			self.popScope()
+			thenScopes = self.cloneScopes()
+			thenFlow = self.flowContinues
+			thenManualDefers = self.cloneManualDeferredPaths(self.manualDeferredPaths)
+			thenManualDeferConditions = self.cloneManualDeferredPathConditions(self.manualDeferredPathConditions)
+			thenManualDeferScopes = thenPathScopeStates
+			if len(thenManualDeferScopes) != len(thenManualDefers)
+			{
+				thenManualDeferScopes = self.unavailableManualDeferredPathScopes(thenManualDefers)
+			}
+			if preserveManualPathScopes and len(thenManualDefers) == 1
+			{
+				thenManualDeferScopes[0] = thenOwnershipScopes
+			}
+			else if thenPathFiltered and len(thenManualDefers) == len(thenInputManualDefers)
+			{
+				unchangedPaths = true
+				for i = 0; i < len(thenManualDefers); i += 1
+				{
+					if !self.sameManualDeferredPath(thenInputManualDefers[i], thenManualDefers[i])
+					{
+						unchangedPaths = false
+						break
+					}
+				}
+				if unchangedPaths
+				{
+					for i = 0; i < len(thenManualDeferScopes); i += 1
+					{
+						thenManualDeferScopes[i] = self.cloneManualScopeSnapshot(thenOwnershipScopes)
+					}
+				}
+			}
+			self.scopes = self.copyScopes(beforeScopes)
+			self.manualDeferredPaths = self.cloneManualDeferredPaths(beforeManualDefers)
+			self.manualDeferredPathScopes = self.cloneManualDeferredPathScopes(beforeManualDeferScopes)
+			self.manualDeferredPathConditions = self.cloneManualDeferredPathConditions(beforeManualDeferConditions)
+			elsePathFiltered = false
+			if correlateManualPaths { elsePathFiltered = self.filterManualDeferredPaths(self.manualDeferCondition(n.parts[0], false)) }
+			elseInputPathCount = len(self.manualDeferredPaths)
+			if !elsePathFiltered
+			{
+				self.manualDeferredPaths = self.cloneManualDeferredPaths(beforeManualDefers)
+				if preserveIndependentManualSnapshots { self.manualDeferredPathScopes = self.cloneManualDeferredPathScopes(beforeManualDeferScopes) }
+				else { self.manualDeferredPathScopes = self.unavailableManualDeferredPathScopes(beforeManualDefers) }
+				self.manualDeferredPathConditions = self.cloneManualDeferredPathConditions(beforeManualDeferConditions)
+				elseInputPathCount = len(self.manualDeferredPaths)
+			}
+			else if elsePathFiltered
+			{
+				elseInputPathCount = len(self.manualDeferredPaths)
+			}
+			if !elsePathFiltered and !preserveIndependentManualSnapshots
+			{
+				self.manualDeferredPathScopes = self.unavailableManualDeferredPathScopes(self.manualDeferredPaths)
+			}
+			preserveManualPathScopes = elsePathFiltered or preserveIndependentManualSnapshots or elseInputPathCount == 1
+			elseInputManualDefers = self.cloneManualDeferredPaths(self.manualDeferredPaths)
+			self.flowContinues = beforeFlow
+			self.nilFacts = new(map[string]bool)
+			for key, value = savedFacts { self.nilFacts[key] = value }
+			self.nilFactsFromCondition(n.parts[0], false)
+			self.pushScope()
+			self.analyseStatements(n.more)
+			elseLocals = self.scopes[len(self.scopes) - 1]
+			elseOwnershipScopes = self.cloneScopes()
+			elsePathScopeStates = self.cloneManualDeferredPathScopes(self.manualDeferredPathScopes)
+			self.popScope()
+			elseScopes = self.cloneScopes()
+			elseFlow = self.flowContinues
+			elseManualDefers = self.cloneManualDeferredPaths(self.manualDeferredPaths)
+			elseManualDeferConditions = self.cloneManualDeferredPathConditions(self.manualDeferredPathConditions)
+			elseManualDeferScopes = elsePathScopeStates
+			if len(elseManualDeferScopes) != len(elseManualDefers)
+			{
+				elseManualDeferScopes = self.unavailableManualDeferredPathScopes(elseManualDefers)
+			}
+			if preserveManualPathScopes and len(elseManualDefers) == 1
+			{
+				elseManualDeferScopes[0] = elseOwnershipScopes
+			}
+			else if elsePathFiltered and len(elseManualDefers) == len(elseInputManualDefers)
+			{
+				unchangedPaths = true
+				for i = 0; i < len(elseManualDefers); i += 1
+				{
+					if !self.sameManualDeferredPath(elseInputManualDefers[i], elseManualDefers[i])
+					{
+						unchangedPaths = false
+						break
+					}
+				}
+				if unchangedPaths
+				{
+					for i = 0; i < len(elseManualDeferScopes); i += 1
+					{
+						elseManualDeferScopes[i] = self.cloneManualScopeSnapshot(elseOwnershipScopes)
+					}
+				}
+			}
+			if thenFlow and elseFlow
+			{
+				self.mergeBranchScopes(beforeScopes, thenScopes, elseScopes)
+				self.manualDeferredPaths = self.joinManualDeferredPaths(thenManualDefers, thenManualDeferScopes, thenManualDeferConditions,
+					elseManualDefers, elseManualDeferScopes, elseManualDeferConditions)
+			}
+			else if thenFlow
+			{
+				self.scopes = thenScopes
+				self.manualDeferredPaths = thenManualDefers
+				self.manualDeferredPathScopes = thenManualDeferScopes
+				self.manualDeferredPathConditions = thenManualDeferConditions
+				self.mergeUsedFlags(self.scopes, elseScopes)
+			}
+			else if elseFlow
+			{
+				self.scopes = elseScopes
+				self.manualDeferredPaths = elseManualDefers
+				self.manualDeferredPathScopes = elseManualDeferScopes
+				self.manualDeferredPathConditions = elseManualDeferConditions
+				self.mergeUsedFlags(self.scopes, thenScopes)
+			}
+			else
+			{
+				self.scopes = beforeScopes
+				self.manualDeferredPaths = beforeManualDefers
+				self.manualDeferredPathScopes = beforeManualDeferScopes
+				self.manualDeferredPathConditions = beforeManualDeferConditions
+				self.mergeUsedFlags(self.scopes, thenScopes)
+				self.mergeUsedFlags(self.scopes, elseScopes)
+			}
+			self.flowContinues = thenFlow or elseFlow
+			self.nilFacts = savedFacts
+			self.hoistBranchVariables(n.extra, n.more, thenLocals, elseLocals)
+		}
+		else if n.kind == N.For
+		{
+			self.analyseFor(n)
+		}
+		else if n.kind == N.Break
+		{
+			if self.loopDepth == 0
+			{
+				self.error("break outside a loop")
+			}
+		}
+		else if n.kind == N.Continue
+		{
+			if self.loopDepth == 0
+			{
+				self.error("continue outside a loop")
+			}
+		}
+		else if n.kind == N.MatchStmt
+		{
+			self.analyseMatchStatement(n)
+		}
+		else if n.kind == N.Block
+		{
+			savedPooled = self.inPooled
+			savedUnsafe = self.currentUnsafe
+			savedPools = self.poolNames
+			if n.flag { self.inPooled = true }
+			if n.flag
+			{
+				self.poolNames = new([]string)
+				for i = 0; i < len(savedPools); i += 1 { append(self.poolNames, savedPools[i]) }
+				if n.text != "" { append(self.poolNames, n.text) }
+			}
+			if n.value == 2 { self.currentUnsafe = true }
+			self.pushScope()
+			self.analyseStatements(n.parts)
+			self.popScope()
+			self.inPooled = savedPooled
+			self.currentUnsafe = savedUnsafe
+			self.poolNames = savedPools
+		}
+		else if n.kind == N.Defer
+		{
+			if self.registerManualDeferredFree(n) { ret }
+			if !n.flag and self.loopDepth > 0
+			{
+				if len(self.errors) == self.functionErrorBaseline
+				{
+					self.error("ordinary defer in a loop uses a form that cannot be lowered safely")
+				}
+				ret
+			}
+			if n.flag and self.loopDepth == 0
+			{
+				self.error("defer each is only valid inside a loop")
+			}
+			deferred:DeferredAnalysisState = nil
+			// An unlowered manual defer cannot complete its task at registration.
+			if !n.flag and (self.currentOwnership != "manual" or self.manualDeferredHasCoroutineReference(n.parts[0]))
+			{
+				deferred = self.beginDeferredAnalysis()
+			}
+			self.analyseStatement(n.parts[0])
+			if deferred != nil { self.endDeferredAnalysis(deferred) }
+		}
+		else if n.kind == N.Send
+		{
+			channel = self.analyseExpr(n.parts[0])
+			value = self.analyseExpr(n.parts[1])
+			if self.expressionIsPooled(n.parts[1]) { self.error("pooled value cannot escape its pool") }
+			if channel.kind != TK.Chan
+			{
+				self.error("channel send requires a channel, got " + typeName(channel))
+				ret
+			}
+			element = self.storedTypeFromName(chanElementType(channel))
+			if element.kind == TK.Invalid
+			{
+				self.error("untyped channels are not supported; declare the element type")
+			}
+			else if value.kind != TK.Invalid and !self.assignable(element, value, n.parts[1])
+			{
+				self.error("cannot send " + typeName(value) + " on a channel of " + typeName(element))
+			}
+		}
+		else if n.kind == N.Select
+		{
+			self.analyseSelect(n)
+		}
+		else if n.kind == N.ExprStmt
+		{
+			self.analyseExpr(n.parts[0])
+			self.trackDiscardedCoroutine(n.parts[0])
+		}
+	}
+	fn analyseVarDecl(n:Node)
+	{
+		name = n.text
+		if len(n.extra) > 0 and StrHasPrefix(n.extra[0].text, "weak:")
+		{
+			self.error("weak references are only allowed on fields, not variables")
+		}
+		if name == "_"
+		{
+			if len(n.parts) > 0
+			{
+				self.analyseExpr(n.parts[0])
+				self.trackDiscardedCoroutine(n.parts[0])
+			}
+			ret
+		}
+		// A `x = v` (or `const x`) that names a module const is a redeclaration
+		// of that const, not a fresh variable.
+		globalName = self.globalKey(name, self.curModule)
+		if n.boundGlobal != "" { globalName = n.boundGlobal }
+		gi, isGlobalName = self.globals[globalName]
+		constantName = self.constantKey(name, self.curModule)
+		_, isConstName = self.consts[constantName]
+		ownsGlobal = isGlobalName and self.globalModules[globalName] == self.curModule
+		if n.boundGlobal == "" and self.findVariable(name) == nil and isConstName and !ownsGlobal and !self.primaryBindingHidden(self.constModules[constantName])
+		{
+			owner = self.constModules[constantName]
+			if owner == "" or owner == self.curModule or owner == "runtime" or self.isDotModule(owner)
+			{
+				self.error("cannot redeclare '" + name + "': it is a module constant")
+				ret
+			}
+		}
+		// A `x = v` that names a module-level `var` is an assignment to the
+		// global, not a fresh local declaration.
+		globalAssignment = n.boundGlobal != "" or (len(n.extra) == 0 and !n.flag and self.findVariable(name) == nil)
+		if globalAssignment and isGlobalName and !self.globalBindingHidden(self.globalModules[globalName])
+		{
+			owner = self.globalModules[globalName]
+			if n.boundGlobal != "" or self.moduleBindingVisible(owner)
+			{
+				n.text = globalName
+				n.boundGlobal = globalName
+				if len(n.parts) == 0
+				{
+					self.error("cannot redeclare '" + name + "': it is a module global")
+					ret
+				}
+				inferred = self.analyseExpr(n.parts[0])
+				if self.expressionIsPooled(n.parts[0]) { self.error("pooled value cannot escape its pool") }
+				declared = ""
+				if len(n.extra) > 0
+				{
+					declared = n.extra[0].text
+				}
+				if declared != ""
+				{
+					dt = self.typeFromName(declared)
+					if !self.assignable(dt, inferred, n.parts[0])
+					{
+						self.error("cannot assign " + typeName(inferred) + " to global '" + name + "' of type " + typeName(dt))
+					}
+				}
+				else if !self.assignable(gi.typ, inferred, n.parts[0])
+				{
+					self.error("cannot assign " + typeName(inferred) + " to global '" + name + "' of type " + typeName(gi.typ))
+				}
+				ret
+			}
+			self.error("cannot assign '" + name + "': module '" + owner + "' was imported with @inc; use '" + owner + "." + name + "'")
+			ret
+		}
+		declared = ""
+		if len(n.extra) > 0
+		{
+			declared = n.extra[0].text
+		}
+		if len(n.parts) == 0
+		{
+			if declared == ""
+			{
+				self.error("a declaration without a value requires a type")
+				ret
+			}
+			self.checkBareTypeRef(declared)
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "'")
+			}
+			initialiser = self.bindingDefaultInitialiser(n, t)
+			if initialiser != nil
+			{
+				append(n.parts, initialiser)
+				self.analyseVarDecl(n)
+				ret
+			}
+			v = new VarInfo(t, n.flag)
+			v.owned = false
+			v.initialised = true
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+			ret
+		}
+		if declared != ""
+		{
+			self.checkBareTypeRef(declared)
+			self.expectedType = self.typeFromName(declared)
+		}
+		inferred = self.analyseExpr(n.parts[0])
+		self.expectedType = makeType(TK.Invalid)
+		declType = makeType(TK.Invalid)
+		if declared != ""
+		{
+			self.checkBareTypeRef(declared)
+			declType = self.typeFromName(declared)
+			if declType.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "'")
+			}
+		}
+		t = inferred
+		if declared != ""
+		{
+			t = declType
+		}
+		if t.kind != TK.Invalid and !self.assignable(t, inferred, n.parts[0])
+		{
+			self.error("cannot initialise '" + name + "' as " + typeName(t) + " with " + typeName(inferred))
+		}
+		if self.affineCopy(n.parts[0], t) { self.error("affine resource cannot be copied; use move() to transfer it") }
+		typed = declared != "" or n.flag
+		if typed
+		{
+			if self.findInScope(name) != nil
+			{
+				self.error("cannot redeclare '" + name + "' in the same scope")
+			}
+			v = new VarInfo(t, n.flag)
+			self.updateBorrowState(v, n.parts[0], inferred)
+			v.aliasOf = self.classAliasName(n.parts[0], t)
+			v.owned = self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred) or self.consumeManualAssignment(n.parts[0])
+			v.pooled = self.expressionIsPooled(n.parts[0])
+			v.region = self.expressionRegion(n.parts[0])
+			self.updateCoroutineState(v, n.parts[0])
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+			ret
+		}
+		existing = self.findVariable(name)
+		if existing != nil
+		{
+			if self.hasBorrowOf(name) { self.error("cannot mutate a value while it is borrowed") }
+			if existing.constant
+			{
+				self.error("cannot assign to constant '" + name + "'")
+			}
+			else if self.expressionIsPooled(n.parts[0]) and !existing.pooled
+			{
+				self.error("pooled value cannot escape its pool")
+			}
+			else if !self.assignable(existing.typ, inferred, n.parts[0])
+			{
+				self.error("cannot assign " + typeName(inferred) + " to " + typeName(existing.typ) + " variable '" + name + "'")
+			}
+			if existing.coroutine and !existing.moved and len(existing.coroutineBorrowedOwners) > 0
+			{
+				preservesTask = false
+				if n.parts[0].kind == N.Name
+				{
+					sourceTask = self.bindingExpressionVariable(n.parts[0])
+					preservesTask = sourceTask != nil and sourceTask.coroutine and self.sameCoroutineIdentitySet(existing.coroutineIdentities, sourceTask.coroutineIdentities)
+				}
+				if !preservesTask { self.error("cannot overwrite coroutine handle '" + name + "' while its borrowed task is active") }
+			}
+			self.updateCoroutineState(existing, n.parts[0])
+			if n.parts[0].kind == N.Co { existing.initialised = true; existing.moved = false }
+			else if existing.coroutine { existing.moved = false }
+			if n.parts[0].kind != N.Co
+			{
+				existing.initialised = true
+				existing.moved = false
+				existing.maybeMoved = false
+			}
+			self.updateBorrowState(existing, n.parts[0], inferred)
+			existing.aliasOf = self.classAliasName(n.parts[0], existing.typ)
+			existing.affine = self.affineType(existing.typ)
+			existing.region = self.expressionRegion(n.parts[0])
+			if existing.affine { existing.ownership = "affine" }
+			if self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred)
+			{
+				existing.owned = true
+				existing.unique = true
+			}
+			else { existing.unique = false }
+		}
+		else
+		{
+			v = new VarInfo(t, n.flag)
+			self.updateBorrowState(v, n.parts[0], inferred)
+			v.aliasOf = self.classAliasName(n.parts[0], t)
+			v.owned = self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred) or self.consumeManualAssignment(n.parts[0])
+			v.pooled = self.expressionIsPooled(n.parts[0])
+			v.region = self.expressionRegion(n.parts[0])
+			self.updateCoroutineState(v, n.parts[0])
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+		}
+	}
+	// branchUntypedDecl reports whether the statement list declares name as an
+	// untyped `name = value` local, matching IrGen.hoistBranchLocals.
+	fn branchUntypedDecl(stmts:[]Node, name:string) bool
+	{
+		for i = 0; i < len(stmts); i += 1
+		{
+			s = stmts[i]
+			if s.kind == N.VarDecl and s.text == name and s.value != 1 and len(s.parts) > 0 and len(s.extra) == 0
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	// hoistBranchVariables makes a name declared without a type in both branches
+	// visible after the if, matching the code generator's shared slot. A typed or
+	// single-branch declaration stays scoped to its branch.
+	fn hoistBranchVariables(thenStmts:[]Node, elseStmts:[]Node, thenLocals:map[string]VarInfo, elseLocals:map[string]VarInfo)
+	{
+		for name, info = thenLocals
+		{
+			_, efound = elseLocals[name]
+			if !efound { continue }
+			if !self.branchUntypedDecl(thenStmts, name) { continue }
+			if !self.branchUntypedDecl(elseStmts, name) { continue }
+			if self.findInScope(name) != nil { continue }
+			self.declareVariable(name, info)
+		}
+	}
+	// resolveCallResults returns the result types of a call or method call
+	// expression, or an empty list when the callee is unknown. It mirrors the
+	// callee resolution used by multi-value assignment.
+	fn resolveCallResults(call:Node) []SType
+	{
+		if call.kind == N.Group and len(call.parts) == 1 { ret self.resolveCallResults(call.parts[0]) }
+		self.normaliseGlobalCallback(call)
+		if call.kind == N.CallIndirect and len(call.parts) == 1
+		{
+			self.analyseIndirectCall(call)
+			callee = self.analyseExpr(call.parts[0])
+			if StrHasPrefix(callee.name, "fn:") { ret self.fnTypeResults(callee.name) }
+			ret new([]SType)
+		}
+		if call.kind == N.Call
+		{
+			if rawLaneChecked(call.text)
+			{
+				self.analyseRawCall(call)
+				out = new([]SType)
+				append(out, self.typeFromName("uint64"))
+				append(out, self.typeFromName("bool"))
+				ret out
+			}
+			if call.text == "rawSvc"
+			{
+				self.analyseRawCall(call)
+				out = new([]SType)
+				append(out, self.typeFromName("uint64"))
+				append(out, self.typeFromName("uint64"))
+				ret out
+			}
+			fv = self.findVariable(call.text)
+			if fv != nil
+			{
+				if StrHasPrefix(fv.typ.name, "fn:")
+				{
+					self.analyseFnValueArguments(fv.typ.name, call.parts)
+					ret self.fnTypeResults(fv.typ.name)
+				}
+				self.error("cannot call a value of type " + typeName(fv.typ) + "; a function value is required")
+				ret new([]SType)
+			}
+			sig = self.checkCall(call)
+			if sig == nil { ret new([]SType) }
+			ret sig.results
+		}
+		if call.kind == N.MemberCall and len(call.parts) > 0 and call.parts[0].kind == N.Name and call.parts[0].text != "build"
+		{
+			pkg = call.parts[0].text
+			_, qualified = self.functions[pkg + "." + call.text]
+			if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg) or qualified)
+			{
+				self.analyseMemberCall(call)
+				sig, has = self.functions[pkg + "." + call.text]
+				if !has
+				{
+					self.error("unknown function '" + pkg + "." + call.text + "'")
+					ret new([]SType)
+				}
+				ret sig.results
+			}
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil { ret new([]SType) }
+			ret sig.results
+		}
+		if call.kind == N.MemberCall and len(call.parts) > 0
+		{
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil { ret new([]SType) }
+			ret sig.results
+		}
+		ret new([]SType)
+	}
+	fn analyseMultiAssign(n:Node)
+	{
+		if len(n.parts) == 1
+		{
+			value = n.parts[0]
+			for value.kind == N.Group and len(value.parts) == 1 { value = value.parts[0] }
+			if value.kind == N.Tuple { n.parts[0] = value }
+		}
+		if len(n.parts) == 1 { self.normaliseGlobalCallback(n.parts[0]) }
+		names = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			append(names, n.extra[i].text)
+		}
+		results = new([]SType)
+		pooledMapValueResult = false
+		borrowedAffineMapValueResult = false
+		// A single call-like expression, or a pack of expressions.
+		if len(n.parts) == 1 and (n.parts[0].kind == N.Tuple or n.parts[0].kind == N.Name)
+		{
+			elements = new([]SType)
+			if n.parts[0].kind == N.Tuple
+			{
+				for j = 0; j < len(n.parts[0].parts); j += 1 { append(elements, self.analyseExpr(n.parts[0].parts[j])) }
+			}
+			else
+			{
+				whole = self.analyseExpr(n.parts[0])
+				if whole.kind == TK.Tuple
+				{
+					for key = tupleTypeParts(whole.name) { append(elements, self.storedTypeFromName(key)) }
+				}
+			}
+			for j = 0; j < len(elements); j += 1 { append(results, elements[j]) }
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == N.Call
+		{
+			call = n.parts[0]
+			if rawLaneChecked(call.text)
+			{
+				self.analyseRawCall(call)
+				append(results, self.typeFromName("uint64"))
+				append(results, self.typeFromName("bool"))
+			}
+			else if call.text == "rawSvc"
+			{
+				self.analyseRawCall(call)
+				append(results, self.typeFromName("uint64"))
+				append(results, self.typeFromName("uint64"))
+			}
+			else
+			{
+			funcVariable = self.findVariable(call.text)
+			if funcVariable != nil
+			{
+				if StrHasPrefix(funcVariable.typ.name, "fn:")
+				{
+					for j = 0; j < len(call.parts); j += 1
+					{
+						self.analyseExpr(call.parts[j])
+					}
+					results = self.fnTypeResults(funcVariable.typ.name)
+				}
+				else
+				{
+					self.error("cannot call a value of type " + typeName(funcVariable.typ) + "; a function value is required")
+					ret
+				}
+			}
+			else
+			{
+				sig = self.checkCall(call)
+				if sig == nil
+				{
+					ret
+				}
+				if self.runtimeBasic and sig.isExtern and sig.abiSymbol == "" and len(sig.results) > 1
+				{
+					for result = sig.results
+					{
+						if result.kind != TK.Struct or !self.isPlainStruct(result.name) { continue }
+						info = self.structs[result.name]
+						if CRecordNestedScalars(info, self.structs)
+						{
+							self.error("extern fn '" + call.text + "' cannot return a C record in a tuple in the basic freestanding runtime because reconstructing the private record requires heap storage")
+							ret
+						}
+					}
+				}
+				results = sig.results
+			}
+			}
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == N.CallIndirect
+		{
+			results = self.resolveCallResults(n.parts[0])
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == N.MemberCall and len(n.parts[0].parts) > 0 and n.parts[0].parts[0].kind == N.Name and n.parts[0].parts[0].text != "build"
+		{
+			call = n.parts[0]
+			pkg = call.parts[0].text
+			_, qualified = self.functions[pkg + "." + call.text]
+			if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg) or qualified)
+			{
+				self.analyseMemberCall(call)
+				mSig, mHas = self.functions[pkg + "." + call.text]
+				if !mHas
+				{
+					self.error("unknown function '" + pkg + "." + call.text + "'")
+					ret
+				}
+				results = mSig.results
+			}
+			else
+			{
+				// A method call on a variable receiver, including self.
+				object = self.analyseExpr(call.parts[0])
+				sig = self.checkMethodCall(call, object)
+				if sig == nil
+				{
+					ret
+				}
+				results = sig.results
+			}
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == N.MemberCall and len(n.parts[0].parts) > 0 and !(n.parts[0].parts[0].kind == N.Name and n.parts[0].parts[0].text == "build")
+		{
+			// A method call on a compound receiver, e.g. new Pair(...).split().
+			call = n.parts[0]
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil
+			{
+				ret
+			}
+			results = sig.results
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == N.New
+		{
+			created = n.parts[0]
+			ty = ""
+			if len(created.extra) > 0
+			{
+				ty = created.extra[0].text
+				self.checkBareTypeRef(ty)
+				ty = self.resolveNewTypeName(ty)
+				created.extra[0].text = ty
+			}
+			info = self.structs[ty]
+			fallible = false
+			if info != nil
+			{
+				init, hasInit = info.methods["init"]
+				if hasInit and len(init.results) == 1 and init.results[0].kind == TK.Err
+				{
+					fallible = true
+				}
+			}
+			if fallible
+			{
+				append(results, new SType(TK.Struct, 0, ty))
+				append(results, makeType(TK.Err))
+			}
+			else
+			{
+				self.error("new " + ty + " with a non-fallible init returns a single value; assign it without an error")
+				ret
+			}
+		}
+		else if len(n.parts) == 1 and (n.parts[0].kind == N.Index or n.parts[0].kind == N.ColonSubscript)
+		{
+			indexed = n.parts[0]
+			if indexed.kind == N.ColonSubscript
+			{
+				object = self.analyseExpr(indexed.parts[0])
+				spelling = indexed.text2
+				if spelling == "" and len(indexed.parts) > 2 { spelling = self.typeSpelling(indexed.parts[2]) }
+				resolved = self.typeFromName(spelling)
+				if object.kind == TK.Map and resolved.kind != TK.Invalid
+				{
+					indexed.text2 = spelling
+					indexed.kind = N.Index
+					parts = new([]Node)
+					append(parts, indexed.parts[0])
+					append(parts, indexed.parts[1])
+					indexed.parts = parts
+				}
+			}
+			if indexed.kind != N.Index
+			{
+				self.error("multiple assignment from indexing requires a map")
+				ret
+			}
+			object = self.analyseExpr(indexed.parts[0])
+			index = self.analyseExpr(indexed.parts[1])
+			if object.kind != TK.Map
+			{
+				self.error("multiple assignment from indexing requires a map")
+				ret
+			}
+			keyType = self.storedTypeFromName(mapKeyType(object))
+			if !self.assignable(keyType, index, indexed.parts[1])
+			{
+				self.error("map key must be " + typeName(keyType) + ", got " + typeName(index))
+			}
+			if indexed.text2 != ""
+			{
+				valueType = self.storedTypeFromName(mapValueType(object))
+				if valueType.kind != TK.Interface or valueType.name != "any" { self.error("typed map lookup requires map values of type any") }
+				append(results, self.typeFromName(indexed.text2))
+			}
+			else
+			{
+				valueType = self.storedTypeFromName(mapValueType(object))
+				append(results, valueType)
+				borrowedAffineMapValueResult = self.affineType(valueType)
+			}
+			pooledMapValueResult = self.expressionIsPooled(indexed.parts[0])
+			append(results, makeType(TK.Bool))
+		}
+		else
+		{
+			for i = 0; i < len(n.parts); i += 1
+			{
+				append(results, self.analyseExpr(n.parts[i]))
+			}
+		}
+		if len(results) != len(names)
+		{
+			self.error("expression returns " + results.len().str() + " values, but " + names.len().str() + " names were given")
+		}
+		count = len(results)
+		if len(names) < count
+		{
+			count = len(names)
+		}
+		manualSource:VarInfo = nil
+		manualSourceOwned = false
+		if self.currentOwnership == "manual" and len(n.parts) == 1 and n.parts[0].kind == N.Name
+		{
+			manualSource = self.bindingExpressionVariable(n.parts[0])
+			manualSourceOwned = manualSource != nil and manualSource.owned and !manualSource.moved and !manualSource.maybeMoved
+		}
+		// Resolve every origin before a destination can overwrite another RHS
+		// binding, just as tuple values are evaluated before any stores.
+		returnSources = new([]string)
+		for i = 0; i < count; i += 1
+		{
+			origin = ""
+			if len(n.parts) > 1 { origin = self.storedBorrowReturnOrigin(n.parts[i], results[i], 0) }
+			else if len(n.parts) == 1
+			{
+				value = n.parts[0]
+				if value.kind == N.Tuple and i < len(value.parts) { origin = self.storedBorrowReturnOrigin(value.parts[i], results[i], 0) }
+				else { origin = self.storedBorrowReturnOrigin(value, results[i], i) }
+			}
+			append(returnSources, origin)
+		}
+		for i = 0; i < count; i += 1
+		{
+			if names[i] == "_"
+			{
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i])
+				{
+					self.error("owned tuple value '" + n.parts[0].text + "' is discarded in manual function")
+					manualSource.moved = true
+				}
+				continue
+			}
+			target = n.extra[i]
+			existing = self.bindingExpressionVariable(target)
+			if existing == nil
+			{
+				globalName = self.globalKey(names[i], self.curModule)
+				if target.boundGlobal != "" { globalName = target.boundGlobal }
+				global = self.globals[globalName]
+				owner = self.globalModules[globalName]
+				if global != nil and !self.globalBindingHidden(owner)
+				{
+					if target.boundGlobal == "" and !self.moduleBindingVisible(owner)
+					{
+						self.error("cannot assign '" + names[i] + "': module '" + owner + "' was imported with @inc; use '" + owner + "." + names[i] + "'")
+						continue
+					}
+					target.text = globalName
+					target.boundGlobal = globalName
+					if !self.assignable(global.typ, results[i], nil) { self.error("cannot assign " + typeName(results[i]) + " to global '" + names[i] + "' of type " + typeName(global.typ)) }
+					if i == 0 and pooledMapValueResult { self.error("pooled value cannot escape its pool") }
+					if i == 0 and borrowedAffineMapValueResult { self.error("borrowed value cannot escape into an owning destination") }
+					continue
+				}
+				constantName = self.constantKey(names[i], self.curModule)
+				if self.consts[constantName] != nil and self.moduleBindingVisible(self.constModules[constantName])
+				{
+					self.error("cannot assign to constant '" + names[i] + "'")
+					continue
+				}
+			}
+			if existing != nil
+			{
+				existing.borrowReturnSource = returnSources[i]
+				if !self.borrowReturnStorageAlias(existing.typ, results[i]) { existing.borrowReturnSource = "" }
+				if existing.constant
+				{
+					self.error("cannot assign to constant '" + names[i] + "'")
+				}
+				else if !self.assignable(existing.typ, results[i], nil)
+				{
+					self.error("cannot assign " + typeName(results[i]) + " to " + typeName(existing.typ) + " variable '" + names[i] + "'")
+				}
+				if i == 0 and pooledMapValueResult and !existing.pooled { self.error("pooled value cannot escape its pool") }
+				if i == 0 and pooledMapValueResult { existing.pooled = true }
+				if i == 0 and borrowedAffineMapValueResult
+				{
+					existing.ownership = "borrowed"
+					existing.owned = false
+				}
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i]) { existing.owned = true }
+			}
+			else
+			{
+				variable = new VarInfo(results[i], false)
+				variable.borrowReturnSource = returnSources[i]
+				variable.declarationLine = n.line
+				variable.declarationSource = self.diagnosticPath()
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i]) { variable.owned = true }
+				if i == 0 and pooledMapValueResult { variable.pooled = true }
+				self.declareVariable(names[i], variable)
+				if i == 0 and borrowedAffineMapValueResult
+				{
+					variable.ownership = "borrowed"
+					variable.owned = false
+				}
+			}
+		}
+		if manualSourceOwned { manualSource.moved = true }
+	}
+	fn collectionElement(collection:SType) SType
+	{
+		if collection.kind == TK.List
+		{
+			ret self.storedTypeFromName(listElementType(collection))
+		}
+		if collection.kind == TK.Chan
+		{
+			ret self.storedTypeFromName(chanElementType(collection))
+		}
+		if collection.kind == TK.Str
+		{
+			ret new SType(TK.Int, 32, "")
+		}
+		if collection.kind == TK.Set
+		{
+			ret self.storedTypeFromName(setElementType(collection))
+		}
+		ret makeType(TK.Invalid)
+	}
+	fn analyseFor(n:Node)
+	{
+		beforeFlow = self.flowContinues
+		// Collection form: for x = list  (the list lives on the init's value).
+		if len(n.parts) == 1 and len(n.extra) == 0 and len(n.more) == 0 and n.parts[0].kind == N.VarDecl and len(n.parts[0].parts) > 0 and len(n.parts[0].extra) == 0
+		{
+			init = n.parts[0]
+			collection = self.analyseExpr(init.parts[0])
+			if collection.kind == TK.Map
+			{
+				self.error("a map for loop requires a key and value variable: for k,v=map")
+				ret
+			}
+			element = self.collectionElement(collection)
+			if element.kind == TK.Invalid
+			{
+				self.error("for over a collection requires a list, channel, string or set, got " + typeName(collection))
+				ret
+			}
+			self.pushScope()
+			loopValue = new VarInfo(element, false)
+			loopValue.declarationLine = init.line
+			loopValue.declarationSource = self.diagnosticPath()
+			self.declareVariable(init.text, loopValue)
+			if self.affineType(element) { loopValue.ownership = "borrowed" }
+			self.loopDepth = self.loopDepth + 1
+			self.analyseStatements(n.tail)
+			self.loopDepth = self.loopDepth - 1
+			self.popScope()
+			self.flowContinues = beforeFlow
+			ret
+		}
+		// Map and indexed collection forms: for k, v = m / for i, v = list.
+		if len(n.parts) == 1 and len(n.extra) == 1 and len(n.more) == 0 and n.parts[0].kind == N.MultiAssign
+		{
+			multi = n.parts[0]
+			names = new([]string)
+			for j = 0; j < len(multi.extra); j += 1
+			{
+				append(names, multi.extra[j].text)
+			}
+			collection = self.analyseExpr(n.extra[0])
+			self.curLine = n.line
+			self.pushScope()
+			if collection.kind == TK.Map
+			{
+				if len(names) != 2
+				{
+					self.error("a map for loop requires a key and value variable: for k,v=map")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(self.storedTypeFromName(mapKeyType(collection)), false))
+					self.declareVariable(names[1], new VarInfo(self.storedTypeFromName(mapValueType(collection)), false))
+				}
+			}
+			else if collection.kind == TK.List
+			{
+				if len(names) != 2
+				{
+					self.error("an indexed collection loop requires an index and a value variable: for i,v=list")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(new SType(TK.Int, 64, ""), false))
+					loopValue = new VarInfo(self.storedTypeFromName(listElementType(collection)), false)
+					self.declareVariable(names[1], loopValue)
+					if self.affineType(loopValue.typ) { loopValue.ownership = "borrowed" }
+				}
+			}
+			else if collection.kind == TK.Str
+			{
+				if len(names) != 2
+				{
+					self.error("an indexed collection loop requires an index and a value variable: for i,v=list")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(new SType(TK.Int, 64, ""), false))
+					self.declareVariable(names[1], new VarInfo(new SType(TK.Int, 32, ""), false))
+				}
+			}
+			else
+			{
+				self.error("for over a collection requires a list, channel, string or set, got " + typeName(collection))
+			}
+			self.loopDepth = self.loopDepth + 1
+			self.analyseStatements(n.tail)
+			self.loopDepth = self.loopDepth - 1
+			self.popScope()
+			self.flowContinues = beforeFlow
+			ret
+		}
+		for init = n.parts { self.analyseStatement(init) }
+		if len(n.extra) > 0
+		{
+			// The `for x : range` form or a condition.
+			loopExpr = self.analyseExpr(n.extra[0])
+			if len(n.more) == 0 and len(n.parts) > 0 and n.parts[0].kind == N.VarDecl
+			{
+				// range form: the loop variable must be numeric.
+				init = n.parts[0]
+				v = self.findVariable(init.text)
+				if v == nil
+				{
+					self.error("unknown loop variable '" + init.text + "'")
+				}
+				else if !isNumeric(v.typ)
+				{
+					self.error("range for loop variable must be numeric")
+				}
+				else if !self.assignable(v.typ, loopExpr, n.extra[0])
+				{
+					self.error("range end must fit the loop variable type " + typeName(v.typ))
+				}
+			}
+			else if loopExpr.kind != TK.Bool and !isNumeric(loopExpr) and loopExpr.kind != TK.Struct
+			{
+				self.error("for condition must be bool, numeric, or a struct")
+			}
+		}
+		if len(n.more) > 0
+		{
+			self.analyseStatement(n.more[0])
+		}
+		beforeLoop = self.cloneScopes()
+		self.loopDepth = self.loopDepth + 1
+		self.pushScope()
+		self.analyseStatements(n.tail)
+		self.popScope()
+		self.loopDepth = self.loopDepth - 1
+		afterLoop = self.cloneScopes()
+		self.mergeBranchScopes(beforeLoop, afterLoop, beforeLoop)
+		self.flowContinues = beforeFlow
+	}
+	fn analyseMatchStatement(n:Node)
+	{
+		beforeFlow = self.flowContinues
+		// Result patterns: match <call returning value+error> { OK(v): ... Err(e): ... }
+		if self.matchHasResultPattern(n)
+		{
+			self.analyseResultMatch(n)
+			ret
+		}
+		subject = self.analyseExpr(n.parts[0])
+		if len(n.extra) == 0
+		{
+			self.error("match requires at least one case")
+			ret
+		}
+		self.checkVariantExhaustive(subject, n.extra)
+		typePattern = false
+		variantSubject = false
+		if subject.kind == TK.Struct
+		{
+			variantInfo, variantFound = self.structs[subject.name]
+			variantSubject = variantFound and variantInfo.isVariant
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "type"
+			{
+				typePattern = true
+			}
+		}
+		if typePattern and subject.kind != TK.Interface and !variantSubject
+		{
+			self.error("type patterns require an interface subject, got " + typeName(subject))
+			ret
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			self.pushScope()
+			if self.analyseVariantCase(subject, c)
+			{
+				self.analyseStatements(c.tail)
+				self.popScope()
+				continue
+			}
+			start = self.matchValueStart(c)
+			if c.text == "type"
+			{
+				if len(c.parts) > 1
+				{
+					self.error("interface type patterns allow at most one binding")
+					self.popScope()
+					continue
+				}
+				binding = ""
+				if len(c.parts) == 1 { binding = c.parts[0].text }
+				self.checkBareTypeRef(c.text2)
+				bindingType = self.typeFromName(c.text2)
+				if typePattern and (bindingType.kind != TK.Struct or !self.typeSatisfiesInterface(bindingType, subject.name))
+				{
+					self.error("type " + c.text2 + " does not satisfy interface " + subject.name)
+				}
+				else if binding != "" and binding != "_" and bindingType.kind != TK.Invalid
+				{
+					self.declareVariable(binding, new VarInfo(bindingType, false))
+				}
+				start = 1
+			}
+			self.analyseMatchValues(subject, c, start)
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+	fn analyseResultMatch(n:Node)
+	{
+		beforeFlow = self.flowContinues
+		results = self.resolveCallResults(n.parts[0])
+		if len(results) != 2 or results[1].kind != TK.Err
+		{
+			self.error("result patterns require a call returning a value and an error")
+			ret
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			if c.text != "OK" and c.text != "Err"
+			{
+				self.error("result pattern matches cannot mix value cases or defaults")
+				continue
+			}
+			bound = results[0]
+			if c.text == "Err"
+			{
+				bound = results[1]
+			}
+			self.pushScope()
+			binding = c.parts[0].text
+			if c.text == "Err" and len(c.parts) > 1 and binding == "_"
+			{
+				binding = c.parts[1].text
+			}
+			if binding != "_"
+			{
+				self.declareVariable(binding, new VarInfo(bound, false))
+			}
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+	fn analyseSelect(n:Node)
+	{
+		beforeFlow = self.flowContinues
+		if len(n.extra) == 0
+		{
+			self.error("select requires at least one case")
+			ret
+		}
+		defaults = 0
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			if c.text == "default"
+			{
+				defaults += 1
+				if defaults > 1
+				{
+					self.error("select allows at most one default case")
+				}
+				self.pushScope()
+				self.analyseStatements(c.tail)
+				self.popScope()
+				continue
+			}
+			channel = self.analyseExpr(c.parts[0])
+			if channel.kind != TK.Chan
+			{
+				self.error("select case requires a channel, got " + typeName(channel))
+			}
+			element = self.storedTypeFromName(chanElementType(channel))
+			if c.text == "send" and len(c.more) > 0
+			{
+				value = self.analyseExpr(c.more[0])
+				if self.expressionIsPooled(c.more[0]) { self.error("pooled value cannot escape its pool") }
+				if element.kind != TK.Invalid and value.kind != TK.Invalid and !self.assignable(element, value, c.more[0])
+				{
+					self.error("cannot send " + typeName(value) + " on a channel of " + typeName(element))
+				}
+			}
+			self.pushScope()
+			if c.text == "recv" and len(c.extra) > 0
+			{
+				destVar = self.findVariable(c.extra[0].text)
+				if destVar == nil
+				{
+					self.error("unknown variable '" + c.extra[0].text + "'")
+				}
+				else if !self.assignable(destVar.typ, element, nil)
+				{
+					self.error("cannot receive " + typeName(element) + " into " + typeName(destVar.typ) + " variable '" + c.extra[0].text + "'")
+				}
+			}
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+}

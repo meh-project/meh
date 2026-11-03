@@ -1,0 +1,198 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn emitReleaseStub(name:string, elementType:SType, byAddress:bool)
+	{
+		if !self.inFunction
+		{
+			ret
+		}
+		if elementType.kind == TK.Tuple or elementType.kind == TK.Interface
+		{
+			self.emitAggregateReleaseStub(name, elementType, byAddress, false)
+			if self.tracksTeardown() { self.emitAggregateReleaseStub(name, elementType, byAddress, true) }
+			ret
+		}
+		body = new([]string)
+		v = "%0"
+		if byAddress
+		{
+			v = self.temp()
+			append(body, "  " + v + " = load ptr, ptr %0, align 8")
+			append(body, "  store ptr null, ptr %0, align 8")
+		}
+		for line = self.releaseCallFor(elementType, v) { append(body, "  " + line) }
+		append(self.stubs, "define internal void " + name + "(ptr %0) " + self.userFunctionAttributes() + " {")
+		append(self.stubs, "entry:")
+		for i = 0; i < len(body); i += 1
+		{
+			append(self.stubs, body[i])
+		}
+		append(self.stubs, "  ret void")
+		append(self.stubs, "}")
+		append(self.stubs, "")
+	}
+
+	// Lists own heap boxes; map/channel callbacks receive inline slots. Both
+	// preserve leaf progress, but only the former free their payload address.
+	fn emitAggregateReleaseStub(name:string, typ:SType, byAddress:bool, finishing:bool)
+	{
+		savedOut = self.fnOut
+		savedCurrent = self.current
+		savedOwnership = self.currentOwnership
+		savedAdapter = self.currentFnValueAdapter
+		savedRetType = self.currentRetType
+		savedResults = self.currentResults
+		savedBlock = self.currentBlock
+		savedTerminated = self.terminated
+		self.fnOut = new([]string)
+		self.current = new FnSig
+		self.currentOwnership = "auto"
+		self.currentFnValueAdapter = false
+		self.currentRetType = "void"
+		self.currentResults = new([]string)
+		self.currentBlock = "entry"
+		self.terminated = false
+		symbol = name
+		if finishing { symbol += ".finish" }
+		self.emit("define internal void " + symbol + "(ptr %0) " + self.userFunctionAttributes() + " {")
+		self.emit("entry:")
+		self.emitStackCheck()
+		present = self.temp()
+		body = self.newLabel("element.release.value")
+		done = self.newLabel("element.release.done")
+		self.emit("  " + present + " = icmp ne ptr %0, null")
+		self.emit("  br i1 " + present + ", label %" + body + ", label %" + done)
+		self.emitBlock(body)
+		context = "0"
+		if !finishing { context = self.registerOwnedTeardown("%0", name + ".finish") }
+		if typ.kind != TK.Tuple or self.isManagedTuple(typ) { self.emitTeardownFieldRelease("%0", typ, 8) }
+		if context != "0" { self.emit("  call void @mehfn.endOwnedTeardown(i64 " + context + ")") }
+		if !byAddress
+		{
+			raw = self.temp()
+			self.emit("  " + raw + " = ptrtoint ptr %0 to i64")
+			self.emit("  call void @mehfn.runtimeRawFree(i64 " + raw + ")")
+		}
+		self.emit("  br label %" + done)
+		self.emitBlock(done)
+		self.emit("  ret void")
+		self.emit("}")
+		for line = self.fnOut { append(self.stubs, line) }
+		append(self.stubs, "")
+		self.fnOut = savedOut
+		self.current = savedCurrent
+		self.currentOwnership = savedOwnership
+		self.currentFnValueAdapter = savedAdapter
+		self.currentRetType = savedRetType
+		self.currentResults = savedResults
+		self.currentBlock = savedBlock
+		self.terminated = savedTerminated
+	}
+
+	fn tupleListReleaseLines(value:string, t:SType) []string
+	{
+		lines = new([]string)
+		if !self.isManagedTuple(t) { ret lines }
+		for index, element = self.tupleElementTypes(t)
+		{
+			if !self.isRetainedTupleLane(element) and !self.isValueStruct(element) and !self.isManagedTuple(element) { continue }
+			lane = self.temp()
+			append(lines, lane + " = extractvalue " + self.llvmType(t) + " " + value + ", " + index.str())
+			if element.kind == TK.Tuple
+			{
+				for childLine = self.tupleListReleaseLines(lane, element) { append(lines, childLine) }
+			}
+			else
+			{
+				for releaseLine = self.releaseCallFor(element, lane) { append(lines, releaseLine) }
+			}
+		}
+		ret lines
+	}
+
+	// releaseCallFor returns the statements that release one element held in
+	// the register v. Plain structs and unions are freed directly through their
+	// deallocator (they have no reference-count header); refcounted types use
+	// their specific release call, recursing into nested collection element
+	// stubs. String and class releases take addresses, so the caller emits a
+	// ptrtoint per operand.
+	fn releaseCallFor(elementType:SType, v:string) []string
+	{
+		if elementType.kind == TK.Interface
+		{
+			data = self.temp()
+			itab = self.temp()
+			nullC = self.temp()
+			skip = self.newLabel("iface.tuple.rel.skip")
+			rel = self.newLabel("iface.tuple.rel")
+			slot = self.temp()
+			dfn = self.temp()
+			ra = self.temp()
+			rb = self.temp()
+			ret [data + " = extractvalue %meh.iface " + v + ", 0", itab + " = extractvalue %meh.iface " + v + ", 1", nullC + " = icmp eq ptr " + data + ", null", "br i1 " + nullC + ", label %" + skip + ", label %" + rel, rel + ":", slot + " = getelementptr ptr, ptr " + itab + ", i64 0", dfn + " = load ptr, ptr " + slot + ", align 8", ra + " = ptrtoint ptr " + data + " to i64", rb + " = ptrtoint ptr " + dfn + " to i64", "call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")", "br label %" + skip, skip + ":"]
+		}
+		if elementType.kind == TK.Tuple { ret self.tupleListReleaseLines(v, elementType) }
+		if elementType.kind == TK.Buffer or elementType.kind == TK.Mutex or elementType.kind == TK.WaitGroup
+		{
+			ra = self.temp()
+			freeSymbol = "bufferFree"
+			if elementType.kind == TK.Mutex { freeSymbol = "mtxFree" }
+			if elementType.kind == TK.WaitGroup { freeSymbol = "wgFree" }
+			ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn." + freeSymbol + "(i64 " + ra + ")"]
+		}
+		if elementType.kind == TK.Str
+		{
+			ra = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.strRelease(i64 " + ra + ")"]
+		}
+		if elementType.kind == TK.List
+		{
+			ra = self.temp()
+			if self.isByteList(elementType)
+			{
+				ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.bytesRelease(i64 " + ra + ")"]
+			}
+			rel = self.listElementRelease(self.listElemType(elementType))
+			if rel == "null"
+			{
+				ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.listRelease(i64 " + ra + ", i64 0)"]
+			}
+			rb = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", rb + " = ptrtoint ptr " + rel + " to i64", "call void @mehfn.listRelease(i64 " + ra + ", i64 " + rb + ")"]
+		}
+		if elementType.kind == TK.Map
+		{
+			ra = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.mapRelease(i64 " + ra + ")"]
+		}
+		if elementType.kind == TK.Set
+		{
+			ra = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.setRelease(i64 " + ra + ")"]
+		}
+		if elementType.kind == TK.Chan
+		{
+			ra = self.temp()
+			element = self.typeFromTypeName(chanElementType(elementType))
+			release = self.channelElementRelease(element)
+			rel = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", rel + " = ptrtoint ptr " + release + " to i64", "call void @mehfn.chanFree(i64 " + ra + ", i64 " + rel + ")"]
+		}
+		if elementType.kind == TK.Struct
+		{
+			info, has = self.structs[elementType.name]
+			if has and !info.isClass
+			{
+				ret ["call void @" + elementType.name + "_dealloc(ptr " + v + ")"]
+			}
+			ra = self.temp()
+			rb = self.temp()
+			ret [ra + " = ptrtoint ptr " + v + " to i64", rb + " = ptrtoint ptr @" + elementType.name + "_dealloc to i64", "call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")"]
+		}
+		ra = self.temp()
+		ret [ra + " = ptrtoint ptr " + v + " to i64", "call void @mehfn.strRelease(i64 " + ra + ")"]
+	}
+
+}

@@ -1,0 +1,70 @@
+@mod mehc
+@dot compiler
+
+// Start with scalar homes whose width and lifetime are known. Managed values,
+// incoming stack arguments, unsafe bodies and shadowed bindings keep the
+// existing representation. Other homes and expression registers
+// stay pinned; address escapes are checked over the complete emitted function.
+// Saved GPRs are conservatively relocated as possible stack addresses. A
+// coroutine leaf may hold numeric scalars in them only when it cannot call
+// (and therefore cannot suspend or grow the stack after assigning locals).
+// External tail branches and indirect control flow are rejected by the CFG.
+// Temporary cancellation tables encode FP-relative offsets without forming an
+// SP address, so their registration/forget bridges also pin the entire frame.
+fn arm64AllocateFunctionLocals(code:Arm64Code, scope:Arm64LocalScope, s:Arm64State) Arm64LocalAllocation, error
+{
+	offsets = new([]int64)
+	banks = new([]int64)
+	packHomes = false
+	if s.allocateLocals and !s.currentSignature.unsafe and
+		!s.currentSignature.naked and !s.currentSignature.noreturn and
+		!s.statementBindings and s.cancellationFrameSlot < 0 and s.coroutineScopeSlot < 0 and s.fieldCancellationSlot < 0 and
+		!arm64CodeReferencesSymbol(code, "_mehfn.coroFrameRegister") and
+		!arm64CodeReferencesSymbol(code, "_mehfn.coroFrameForget")
+	{
+		arm64CollectAllocationScope(scope, offsets, banks)
+		packHomes = arm64RuntimeScalarScratch(code, scope, s)
+		if packHomes
+		{
+			arm64CollectAllocationScopes(s.currentFunction.tail, s, offsets, banks)
+			arm64CollectScalarScratch(code, s, offsets, banks)
+		}
+	}
+	// Keep allocation and save ordering independent of map traversal order.
+	for i = 1; i < len(offsets); i += 1
+	{
+		slot = offsets[i]; bank = banks[i]; j = i - 1
+		for j >= 0 and offsets[j] > slot
+		{
+			offsets[j + 1] = offsets[j]; banks[j + 1] = banks[j]; j -= 1
+		}
+		offsets[j + 1] = slot; banks[j + 1] = bank
+	}
+	minimumBytes = s.outgoingSlots * 8
+	// The complete structured body pins actual outgoing argument accesses.
+	// Unused conservative outgoing reservations need no physical storage.
+	if packHomes { minimumBytes = 0 }
+	registersAllowed = !s.usesCoroutines or !arm64CodeHasCall(code)
+	// Removing a disabled hook must not add a preserved-register save bank to
+	// a previously stack-only runtime frame and push its callers out of an arena.
+	if s.usesCoroutines and s.currentSignature.module == "runtime" and s.localCallsBeforeOptimisation { registersAllowed = false }
+	removeStores = packHomes and s.usesCoroutines and !s.debugInfo and !s.profileSymbols and !s.tsan and !s.ubsan
+	allocation, err = arm64AllocateLocalCodeStorePolicy(code, s.frameSize, minimumBytes, offsets, banks,
+		registersAllowed, packHomes, packHomes, false, removeStores)
+	if err != nil { ret allocation, err }
+	// Keep the ordinary frame decision. A separate allocation may supply a
+	// stack-free inline body without changing the out-of-line representation.
+	inlineAllowed = packHomes and s.usesCoroutines and !s.debugInfo and !s.profileSymbols and !s.tsan and !s.ubsan and
+		len(s.currentSignature.params) <= 8 and len(s.currentSignature.results) <= 1
+	for t = s.currentSignature.params { if !arm64IntegerType(t) or t.width != 64 { inlineAllowed = false } }
+	// Boolean results already return a normalised word in x0. Keep that
+	// emitted lowering; narrow integer results and Boolean homes stay pinned.
+	for t = s.currentSignature.results { if t.kind != TK.Bool and (!arm64IntegerType(t) or t.width != 64) { inlineAllowed = false } }
+	for bank = banks { if bank != 0 { inlineAllowed = false } }
+	if inlineAllowed
+	{
+		plan = new Arm64InlineLeafPlan; plan.code = code; plan.frameSize = s.frameSize; plan.offsets = offsets; plan.banks = banks
+		allocation.inlinePlan = plan
+	}
+	ret allocation, nil
+}

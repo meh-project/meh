@@ -1,0 +1,79 @@
+@inc macholink
+@inc object
+@inc os
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("Mach-O stripping API: {}", message); exit(1) }
+}
+fn equal(a:[]byte, b:[]byte) bool
+{
+	if len(a) != len(b) { ret false }
+	for i = 0; i < len(a); i += 1 { if a[i] != b[i] { ret false } }
+	ret true
+}
+fn clone(data:[]byte) []byte
+{
+	out = bytes(len(data)); for i = 0; i < len(data); i += 1 { out[i] = data[i] }; ret out
+}
+fn put(data:[]byte, at:int64, value:int64)
+{
+	for i = 0; i < 4; i += 1 { data[at+i] = byte(value >> (i*8)) }
+}
+fn main()
+{
+	require(len(argv) == 3, "object, SDK and output prefix required")
+	for kind = ["executable", "dylib"]
+	{
+		output = argv[2] + "-" + kind
+		args = ["-arch", "arm64", "-platform_version", "macos", "15", "15", "-syslibroot", argv[1], "-lSystem", argv[0], "-o", output]
+		if kind == "dylib" { append(args, "-dylib"); append(args, "-install_name"); append(args, "@rpath/stripping.dylib") }
+		data, _, e = macholink.DarwinCommand(args); require(e == nil, "link " + kind)
+		original = clone(data)
+		before, e = object.ParseMachOImage(data); require(e == nil and len(before.symbols) > 0, "input has native symbols")
+		stripped, e = macholink.StripImageSymbols(data)
+		require(e == nil and len(stripped) < len(data) and equal(original, data), "remove tables without input mutation")
+		after, e = object.ParseMachOImage(stripped); require(e == nil and len(after.symbols) == 0, "stripped image parses without symbols")
+		require(len(before.sections) == len(after.sections), "preserve sections")
+		require(len(before.segments) == len(after.segments), "preserve segments")
+		for i, segment = before.segments
+		{
+			other = after.segments[i]
+			require(segment.address == other.address and segment.memorySize == other.memorySize, "preserve VM reservations")
+		}
+		require(len(before.exports) == len(after.exports) and len(before.rebases) == len(after.rebases) and len(before.bindings) == len(after.bindings), "preserve loader metadata")
+		for i, section = before.sections
+		{
+			other = after.sections[i]
+			require(section.address == other.address and section.fileOffset == other.fileOffset and section.size == other.size, "preserve mapped layout")
+			if section.fileBacked { require(equal(data[section.fileOffset:section.fileOffset+int64(section.size)], stripped[other.fileOffset:other.fileOffset+int64(other.size)]), "preserve section bytes") }
+		}
+		again, e = macholink.StripImageSymbols(stripped); require(e == nil and equal(again, stripped), "idempotent stripping")
+		signed, e = macholink.SignAdHocImage(stripped, "stripping API"); require(e == nil, "sign stripped image")
+		require(os.Writefile(output, str(signed,0,len(signed))) == nil and os.Chmod(output,0o755) == nil, "write image")
+		bad, problem = macholink.StripImageSymbols(signed); require(bad == nil and problem != nil, "reject signed input requiring resigning")
+		for command = before.commands
+		{
+			if command.kind == 11
+			{
+				invalid = clone(data); put(invalid, command.offset + 32, 8)
+				bad, problem = macholink.StripImageSymbols(invalid)
+				require(bad == nil and problem != nil, "reject symbol-index metadata")
+			}
+			if command.kind == 0x1b
+			{
+				invalid = clone(data); put(invalid, command.offset, 0x777)
+				bad, problem = macholink.StripImageSymbols(invalid)
+				require(bad == nil and problem != nil, "reject unknown load commands")
+			}
+		}
+		tail = clone(data); append(tail, byte(0))
+		bad, problem = macholink.StripImageSymbols(tail); require(bad == nil and problem != nil, "reject nonterminal tables")
+		for length = 0; length < 32; length += 1
+		{
+			bad, problem = macholink.StripImageSymbols(data[0:length]); require(bad == nil and problem != nil, "reject truncated headers")
+		}
+		require(equal(data, original), "all operations preserve input")
+	}
+	println("Mach-O stripping API ok")
+}

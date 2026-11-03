@@ -1,0 +1,174 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+class ArgumentCancellationOwners { offsets:[]int64; types:[]SType }
+mut argCancelCount:int64
+mut argCancelHome:int64
+mut argCancelDepth:int64
+mut argCancelPrefix:int64
+mut argCancelQueries:int64
+mut argCancelTableQueries:int64
+mut argCancelCallbacks:int64
+mut argCancelBadTypes:bool
+mut argCancelRejectTable:bool
+mut argCancelRawTable:bool
+fn argCancelOwners(arguments:[]Node, sig:TestSignature, s:Arm64State, depth:int64, prefix:int64) ArgumentCancellationOwners
+{
+	argCancelQueries += 1
+	requireCode(len(arguments) == 3 and arguments[0].text == "call-argument" and sig == s.currentSignature and depth == argCancelDepth and prefix == argCancelPrefix, "argument cancellation retains source, signature and receiver/depth context")
+	owners = new ArgumentCancellationOwners
+	for index = 0; index < argCancelCount; index += 1
+	{
+		append(owners.offsets, (5 + index * 3) * 8)
+		if !argCancelBadTypes { append(owners.types, sig.params[index]) }
+	}
+	ret owners
+}
+fn argCancelCallback(t:SType, s:Arm64State) string
+{
+	argCancelCallbacks += 1
+	if argCancelPrefix == 2 and argCancelCallbacks == argCancelCount + 1
+	{
+		requireCode(t.kind == TK.Interface and t.name == "any", "callable receiver follows argument owners")
+		ret "_arg_temp_slot_receiver"
+	}
+	names = ["a", "b", "c"]
+	requireCode(argCancelCallbacks <= argCancelCount and t.name == names[argCancelCallbacks - 1], "argument cancellation callbacks follow captured owner order")
+	ret "_arg_temp_slot_" + t.name
+}
+fn argCancelTable(base:int64, slots:[]int64, types:[]SType, flags:[]int64, frame:int64, s:Arm64State) Arm64Code
+{
+	argCancelTableQueries += 1
+	count = argCancelCount; if argCancelPrefix == 2 { count += 1 }
+	requireCode(base == argCancelHome and frame == s.frameSize and len(slots) == count and len(flags) == count, "argument cancellation forwards its table home, frame and owner counts")
+	for index = 0; index < argCancelCount; index += 1
+	{
+		requireCode(slots[index] == 5 + index * 3 and flags[index] == base / 8 + 1 + count * 3 + index, "argument cancellation supplies word homes and separate activation flags")
+	}
+	if argCancelPrefix == 2
+	{
+		requireCode(slots[count - 1] == s.scratchBase + argCancelDepth * s.scratchStride and flags[count - 1] == base / 8 + count * 4, "callable receiver has its own scratch root and activation flag")
+	}
+	if argCancelRejectTable { s.error = "rejected argument table"; ret new Arm64Code }
+	if argCancelRawTable { ret arm64CodeRaw("// opaque argument table\n") }
+	ret argCancelRealTable(base, slots, types, flags, frame, s)
+}
+fn argCancelState(count:int64, style:int64, home:int64) Arm64State
+{
+	// The executable C probes model scalar receiver prefixes. Two-word callable
+	// receivers add a protected owner and have separate selector checks below.
+	argCancelCount = count; argCancelHome = home; argCancelDepth = (count * 5 + style) % 3; argCancelPrefix = style % 2
+	argCancelQueries = 0; argCancelTableQueries = 0; argCancelCallbacks = 0
+	argCancelBadTypes = false; argCancelRejectTable = false; argCancelRawTable = false
+	s = new Arm64State; s.frameSize = 512; s.cancellationTemporaryStride = 16
+	s.cancellationTemporaryBase = home / 8 - argCancelDepth * 16
+	if style == 4 { s.cancellationTemporaryStride = 0 }
+	s.currentSignature = new TestSignature
+	for name = ["a", "b", "c"] { append(s.currentSignature.params, lifetimeType(TK.Class, name)) }
+	ret s
+}
+fn argCancelArguments() []Node
+{
+	arguments = new([]Node)
+	for index = 0; index < 3; index += 1 { n = new Node; n.kind = N.Name; n.text = "call-argument"; append(arguments, n) }
+	ret arguments
+}
+fn argCancelRegister(s:Arm64State) Arm64Code
+{
+	ret arm64RegisterBorrowedArgumentTemporariesCode(argCancelArguments(), s.currentSignature, s, argCancelDepth, argCancelPrefix)
+}
+fn argCancelActivate(s:Arm64State, offset:int64) Arm64Code
+{
+	ret arm64ActivateBorrowedArgumentTemporaryCode(argCancelArguments(), s.currentSignature, s, argCancelDepth, argCancelPrefix, offset)
+}
+fn argCancelSelectors()
+{
+	for count = 0; count < 2; count += 1
+	{
+		s = argCancelState(count, 0, 256); argCancelPrefix = 2
+		s.scratchBase = 2; s.scratchStride = 4
+		code = argCancelRegister(s)
+		requireCode(s.error == "" and code.complete and argCancelTableQueries == 1 and argCancelCallbacks == count + 1, "callable receivers remain rooted with zero or one argument owner")
+		flag = (256 + (count + 1) * 4 * 8).str()
+		requireCode(Contains(arm64CodeText(code), "str x0, [sp, #" + flag + "]"), "callable receiver root starts active")
+	}
+	s = argCancelState(3, 4, 256); code = arm64CodeJoin([argCancelRegister(s), argCancelActivate(s, 40)])
+	requireCode(code.complete and len(code.parts) == 0 and argCancelQueries == 0, "disabled argument cancellation does not query ownership")
+	s = argCancelState(0, 0, 256); code = arm64CodeJoin([argCancelRegister(s), argCancelActivate(s, 40)])
+	requireCode(code.complete and len(code.parts) == 0 and argCancelQueries == 2 and argCancelTableQueries == 0, "ownerless calls neither register nor activate a table")
+	s = argCancelState(3, 0, 256); code = argCancelActivate(s, 0)
+	requireCode(code.complete and len(code.parts) == 0 and argCancelQueries == 1, "activation ignores unmatched scratch homes")
+	s = argCancelState(3, 0, 256); argCancelBadTypes = true; code = argCancelRegister(s)
+	requireCode(s.error != "" and argCancelCallbacks == 0, "invalid argument table types fail before callback selection")
+	s = argCancelState(3, 0, 256); argCancelRejectTable = true; code = argCancelRegister(s)
+	requireCode(s.error == "rejected argument table" and argCancelTableQueries == 1, "argument registration preserves table failures")
+	s = argCancelState(3, 0, 256); argCancelRawTable = true; code = argCancelRegister(s)
+	requireCode(!code.complete and Contains(arm64CodeText(code), "opaque argument table"), "argument registration preserves opaque table fragments")
+	s = argCancelState(3, 0, 480); code = argCancelRegister(s)
+	requireCode(s.error != "" and argCancelCallbacks == 0, "argument flags cannot escape their local frame")
+	s = argCancelState(1, 0, 32728); s.frameSize = 32784; code = argCancelRegister(s)
+	requireCode(s.error == "" and code.complete and argCancelCallbacks == 1, "argument registration accepts the final scaled flag home")
+	s = argCancelState(1, 0, 32728); s.frameSize = 32784; code = argCancelActivate(s, 40)
+	requireCode(s.error == "" and code.complete, "argument activation accepts the final scaled flag home")
+	for activate = [false, true]
+	{
+		s = argCancelState(1, 0, 32736); s.frameSize = 32800
+		if activate { code = argCancelActivate(s, 40) } else { code = argCancelRegister(s) }
+		requireCode(s.error != "" and argCancelCallbacks == 0, "argument flags reject an unencodable home before callbacks")
+	}
+}
+fn argCancelReference(count:int64, style:int64, home:int64) string
+{
+	text = ""
+	if style != 1 and style != 4 and count > 0
+	{
+		for index = 0; index < count; index += 1 { text += "  str xzr, [sp, #" + (home + (1 + count * 3 + index) * 8).str() + "]\n" }
+		slots = new([]int64); flags = new([]int64)
+		for index = 0; index < count; index += 1 { append(slots, 5 + index * 3); append(flags, home / 8 + 1 + count * 3 + index) }
+		table = cancellationTableReference(home, slots, flags, 512)
+		table = Replace(table, "_cancel_slot_", "_arg_temp_slot_")
+		table = Replace(table, "_mehfn.coroFrameRelease", "_arg_temp_frame_release")
+		table = Replace(table, "_mehfn.coroFrameRegister", "_arg_temp_frame_register")
+		text += table
+	}
+	text += "  ldr x0, [sp, #16]\n  ldr x1, [sp, #24]\n"
+	indices = new([]int64)
+	if style == 1 and count > 0 { append(indices, count - 1) }
+	if style == 2 and count > 0 { append(indices, 0) }
+	if style == 3 { for index = count - 1; index >= 0; index -= 1 { append(indices, index) } }
+	for index = indices { text += "  mov x9, #1\n  str x9, [sp, #" + (home + (1 + count * 3 + index) * 8).str() + "]\n" }
+	ret text
+}
+fn argumentCancellationFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	argCancelSelectors(); reference = ""
+	for count = 0; count < 4; count += 1
+	{
+		for style = 0; style < 5; style += 1
+		{
+			home = int64(256); if (count * 5 + style) % 2 == 1 { home = 384 }
+			s = argCancelState(count, style, home)
+			allocate, allocErr = arm64StackAdjustInstructions(496, true); requireCode(allocErr == nil, "argument cancellation frame allocates")
+			restore, restoreErr = arm64StackAdjustInstructions(496, false); requireCode(restoreErr == nil, "argument cancellation frame restores")
+			prefix = arm64CodeJoin([ownerFrame(16, false), arm64CodeInstructions(allocate), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 16, s), arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), 24, s)])
+			for index = 0; index < 3; index += 1 { arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), (5 + index * 3) * 8, s)) }
+			constant, err = arm64ConstantInstructions(0x53a8c419e26b70fd, 17); requireCode(err == nil, "argument cancellation sentinel encodes")
+			arm64CodeAppend(prefix, arm64CodeInstructions(constant))
+			for word = -1; word <= 13; word += 1 { arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(17, 64), arm64.SP(64), home + word * 8, s)) }
+			arm64CodeAppend(prefix, arm64StackAddressCode(0, home, s)); arm64CodeAppend(prefix, arm64CallCode("_arg_temp_home"))
+			body = new Arm64Code
+			if style != 1 { arm64CodeAppend(body, argCancelRegister(s)) }
+			arm64CodeAppend(body, arm64OwnerReloadCode(2, 2, s))
+			if style == 1 { offset = int64(1234); if count > 0 { offset = (5 + (count - 1) * 3) * 8 }; arm64CodeAppend(body, argCancelActivate(s, offset)) }
+			if style == 2 or style == 4 { arm64CodeAppend(body, argCancelActivate(s, 40)) }
+			if style == 3 { for index = count - 1; index >= 0; index -= 1 { arm64CodeAppend(body, argCancelActivate(s, (5 + index * 3) * 8)) } }
+			requireCode(s.error == "" and body.complete, "argument cancellation emits retained instruction fragments")
+			if style == 4 { requireCode(argCancelQueries == 0, "disabled argument cancellation skips all owner selection") }
+			suffix = arm64CodeJoin([arm64StackAddressCode(2, home, s), arm64CallCode("_arg_temp_observe"), arm64CodeInstructions(restore), ownerFrame(16, true)])
+			reference += normaliseFunction(program, items, "_arg_temp_" + count.str() + "_" + style.str(), arm64CodeJoin([prefix, body, suffix]), arm64CodeText(prefix) + argCancelReference(count, style, home) + arm64CodeText(suffix))
+		}
+	}
+	ret reference
+}

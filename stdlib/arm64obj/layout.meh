@@ -1,0 +1,163 @@
+@mod arm64obj
+@inc arm64
+@inc macho
+
+class labelLocation
+{
+	section:int64
+	offset:int64
+	atom:int64
+	anchor:string
+}
+
+class itemLocation
+{
+	offset:int64
+	size:int64
+	atom:int64
+	word:uint32
+	fixup:arm64.FixupDescriptor
+}
+
+class sectionLayout
+{
+	size:int64
+	alignment:int64
+	items:[]itemLocation
+	fn init() { self.items = new([]itemLocation) }
+}
+
+class outputPlan
+{
+	labels:map[string]labelLocation
+	symbols:map[string]int64
+	sections:[]sectionLayout
+	fn init()
+	{
+		self.labels = new(map[string]labelLocation); self.symbols = new(map[string]int64)
+		self.sections = new([]sectionLayout)
+	}
+}
+
+fn validName(name:string) bool
+{
+	if len(name) == 0 { ret false }
+	for i = 0; i < len(name); i += 1 { if name[i] == 0 { ret false } }
+	ret true
+}
+
+fn isZeroFill(flags:int64) bool { kind = flags & 255; ret kind == 1 or kind == 12 or kind == 18 }
+
+fn validateItem(i:Item, zero:bool) error
+{
+	if i == nil or i.kind < ItemInstruction or i.kind > ItemAddress { ret outputError("unknown output operation") }
+	if i.kind != ItemInstruction and i.instruction != nil { ret outputError("unexpected instruction operand") }
+	if i.kind != ItemInstruction and i.kind != ItemAddress and i.expression != nil { ret outputError("unexpected symbolic operand") }
+	if i.kind != ItemData and len(i.data) != 0 { ret outputError("unexpected raw data") }
+	if i.kind != ItemLabel and len(i.name) != 0 { ret outputError("unexpected label name") }
+	if i.kind != ItemAlign and i.alignment != 0 { ret outputError("unexpected alignment") }
+	if i.kind != ItemReserve and i.size != 0 { ret outputError("unexpected reserve size") }
+	if i.kind != ItemAddress and i.width != 0 { ret outputError("unexpected address width") }
+	if zero and i.kind != ItemLabel and i.kind != ItemAlign and i.kind != ItemReserve { ret outputError("zero-fill section has file-backed operations") }
+	if i.kind == ItemLabel and !validName(i.name) { ret outputError("invalid label name") }
+	if i.kind == ItemAlign and (i.alignment < 0 or i.alignment > 31) { ret outputError("alignment exponent out of range") }
+	if i.kind == ItemReserve and i.size < 0 { ret outputError("negative reserve size") }
+	if i.kind == ItemAddress and (i.expression == nil or (i.width != 4 and i.width != 8)) { ret outputError("address data requires a 4/8-byte expression") }
+	if i.expression != nil
+	{
+		e = i.expression
+		if !validName(e.symbol) or (len(e.subtract) != 0 and !validName(e.subtract)) or e.flavour < Direct or e.flavour > TLVP { ret outputError("invalid symbolic expression") }
+		if i.kind == ItemInstruction and len(e.subtract) != 0 { ret outputError("instruction expression cannot subtract symbols") }
+	}
+	ret nil
+}
+
+fn layout(p:Program) outputPlan, error
+{
+	if p == nil or len(p.sections) > 255 or len(p.symbols) > macho.MaxObjectBytes / 16 { ret nil, outputError("invalid program or section/symbol count") }
+	// Validate feature selection even for a program without instructions.
+	_, featureErr = arm64.DecodeWithFeatures(uint32(0x14000000), p.features)
+	if featureErr != nil { ret nil, featureErr }
+	plan = new outputPlan
+	for index, symbol = p.symbols
+	{
+		if symbol == nil or !validName(symbol.name) { ret nil, outputError("invalid symbol declaration") }
+		_, duplicate = plan.symbols[symbol.name]
+		if duplicate { ret nil, outputError("duplicate symbol declaration: " + symbol.name) }
+		if symbol.kind == macho.SymbolSection and (symbol.section != 0 or symbol.value != uint64(0)) { ret nil, outputError("section symbol values belong to layout") }
+		plan.symbols[symbol.name] = index
+	}
+	for sectionIndex, section = p.sections
+	{
+		if section == nil or section.alignment < 0 or section.alignment > 31 { ret nil, outputError("invalid section") }
+		zero = isZeroFill(section.flags)
+		limit = macho.MaxObjectBytes
+		if zero { limit = 9223372036854775807 }
+		position = int64(0); atom = int64(0); anchor = ""
+		out = new sectionLayout; out.alignment = section.alignment
+		for item = section.items
+		{
+			err = validateItem(item, zero)
+			if err != nil { ret nil, err }
+			entry = new itemLocation; entry.offset = position; entry.atom = atom
+			if item.kind == ItemInstruction
+			{
+				if position % 4 != 0 { ret nil, outputError("unaligned instruction") }
+				word, encodeErr = arm64.EncodeWithFeatures(item.instruction, p.features)
+				if encodeErr != nil { ret nil, encodeErr }
+				entry.word = word; entry.size = 4
+				if item.expression != nil
+				{
+					field, fieldErr = arm64.DescribeFixup(word)
+					if fieldErr != nil { ret nil, fieldErr }
+					if (word & field.mask) != uint32(0) { ret nil, outputError("symbolic instruction requires a zero immediate") }
+					entry.fixup = field
+				}
+			}
+			if item.kind == ItemData { entry.size = len(item.data) }
+			if item.kind == ItemReserve { entry.size = item.size }
+			if item.kind == ItemAddress { entry.size = item.width }
+			if item.kind == ItemAlign
+			{
+				boundary = int64(1) << item.alignment
+				entry.size = (boundary - (position % boundary)) % boundary
+				if item.alignment > out.alignment { out.alignment = item.alignment }
+			}
+			if item.kind == ItemLabel
+			{
+				_, duplicate = plan.labels[item.name]
+				if duplicate { ret nil, outputError("duplicate label: " + item.name) }
+				declared, found = plan.symbols[item.name]
+				if found
+				{
+					s = p.symbols[declared]
+					if s.kind != macho.SymbolSection { ret nil, outputError("label conflicts with non-section symbol") }
+					if (s.descriptor & 0x200) == 0
+					{
+						if (p.flags & macho.SubsectionsViaSymbols) != 0 { atom = position }
+						anchor = item.name
+					}
+				}
+				label = new labelLocation; label.section = sectionIndex + 1; label.offset = position; label.atom = atom; label.anchor = anchor
+				plan.labels[item.name] = label
+				entry.atom = atom
+			}
+			if position > limit or entry.size > limit - position { ret nil, outputError("section extent exceeds limit") }
+			position += entry.size
+			append(out.items, entry)
+		}
+		out.size = position; append(plan.sections, out)
+	}
+	fileBytes = int64(0)
+	for index, section = p.sections
+	{
+		if isZeroFill(section.flags) { continue }
+		entry = plan.sections[index]; boundary = int64(1) << entry.alignment
+		padding = (boundary - (fileBytes % boundary)) % boundary
+		if padding > macho.MaxObjectBytes - fileBytes { ret nil, outputError("file-backed sections exceed limit") }
+		fileBytes += padding
+		if entry.size > macho.MaxObjectBytes - fileBytes { ret nil, outputError("file-backed sections exceed limit") }
+		fileBytes += entry.size
+	}
+	ret plan, nil
+}

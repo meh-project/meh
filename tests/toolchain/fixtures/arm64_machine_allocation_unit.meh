@@ -1,0 +1,148 @@
+@mod mehc
+
+fn require(ok:bool, label:string)
+{
+	if !ok { println("CFG allocation failure: {}", label); exit(1) }
+}
+
+fn checkSharedInstructions(budget:string)
+{
+	info = new Arm64ReferenceFunctionInstructions
+	// Identical text shares immutable instruction facts, but loop weights belong
+	// to each occurrence. The first load is outside the backward branch.
+	source = "  str x0, [sp, #0]\n  ldr x0, [sp, #0]\nLagain:\n  ldr x0, [sp, #0]\n  sub x0, x0, #1\n  str x0, [sp, #0]\n  cbnz x0, Lagain\n  ret\n"
+	offsets = [int64(0)]
+	banks = [int64(0)]
+	instructions = arm64ReferenceDecodeFunctionInstructions(source, 256, info)
+	f = arm64ReferenceBuildDecodedLocalCFG(instructions, 256, offsets, banks)
+	require(arm64ReferenceLocalLiveness(f), "shared instructions preserve loop liveness")
+	require(f.operations[1].weight == 1 and f.operations[3].weight == 4, "shared text keeps occurrence weights independent")
+	// A second CFG must not inherit mutable facts from the first traversal.
+	again = arm64ReferenceBuildDecodedLocalCFG(instructions, 256, offsets, banks)
+	require(arm64ReferenceLocalLiveness(again) and again.locals[0].weight == f.locals[0].weight, "repeated shared CFG has fresh occurrence facts")
+	cached = arm64ReferenceAllocateDecodedLocalHomes(source, 256, 0, offsets, banks, info)
+	legacy = arm64ReferenceAllocateLocalHomes(source, 256, 0, offsets, banks)
+	require(cached.applied and cached.applied == legacy.applied and cached.assembly == legacy.assembly, "shared allocation preserves assembly")
+	require(cached.frameSize == legacy.frameSize and cached.saveOffset == legacy.saveOffset and Join(cached.saved, ",") == Join(legacy.saved, ","), "shared allocation preserves frame and saved registers")
+	require(len(arm64ReferenceDecodeFunctionInstructions(budget, 256, info)) == 0, "shared decode keeps final empty line in budget")
+	cached = arm64ReferenceAllocateDecodedLocalHomes(budget, 256, 0, offsets, banks, info)
+	require(!cached.applied and cached.assembly == budget and cached.frameSize == 256, "shared oversized function retains original")
+	for i = 1; i < 65; i += 1 { append(offsets, i * 8); append(banks, int64(0)) }
+	cached = arm64ReferenceAllocateDecodedLocalHomes(source, 1024, 0, offsets, banks, info)
+	require(!cached.applied and cached.assembly == source and cached.frameSize == 1024, "shared allocation retains 64-local limit")
+}
+
+fn checkRegisterFields()
+{
+	cases:[][]string = [
+		["overlapping views", "  mov w19, w0\n  str x20, [x0]\n  fmov s8, s0\n  mov v9.16b, v0.16b\n", "x21", "d10"],
+		["packed operands", "unknown [w19,x20]! {s8,v9.16b}", "x21", "d10"],
+		["whitespace", "\tw19\tx20\r\ns8 v9\n", "x21", "d10"],
+		["opaque comments", "// w19 x20 s8 v9", "x21", "d10"],
+		["first dot", "x19.ignored w20..x27 q8.foo v9.16b", "x21", "d10"],
+		["octal identities", "w023 x024 d010 q011", "x21", "d10"],
+		["hex identities", "x0x13 w0x14 v0x8 q0x9", "x21", "d10"],
+		["signed identities", "x+19 w+20 d+8 s+9", "x21", "d10"],
+		["malformed identities", "x19no w20; s8: v9+ X19 D8 x-19 v-8", "x19", "d8"],
+		["leading dots", ".x19 .s8 ...x20 .v9", "x19", "d8"],
+		["other punctuation", "x19/x20 s8:v9", "x19", "d8"],
+		["only separators", ",[]!{}", "x19", "d8"],
+		["zero register views", "x31 w31 xzr wzr v31.16b", "x19", "d8"],
+		["full banks", "x19 x20 x21 x22 x23 x24 x25 x26 x27 s8 s9 s10 s11 s12 s13 s14 s15", "", ""]
+	]
+	for row = cases
+	{
+		gprs = arm64ReferenceLocalRegisterBank(row[1], false)
+		simd = arm64ReferenceLocalRegisterBank(row[1], true)
+		gprFirst = ""
+		simdFirst = ""
+		if len(gprs) > 0 { gprFirst = gprs[0] }
+		if len(simd) > 0 { simdFirst = simd[0] }
+		require(gprFirst == row[2], row[0] + " GPR reservations")
+		require(simdFirst == row[3], row[0] + " SIMD reservations")
+	}
+	for separator = [",", "[", "]", "!", "{", "}"]
+	{
+		source = "unknown " + separator + "w19" + separator + "x20" + separator + "s8" + separator + "v9.16b" + separator
+		require(arm64ReferenceLocalRegisterBank(source, false)[0] == "x21", "GPR separator " + separator)
+		require(arm64ReferenceLocalRegisterBank(source, true)[0] == "d10", "SIMD separator " + separator)
+	}
+}
+
+fn main()
+{
+	// Reuse one oversized function for the cached and uncached budget checks.
+	budget = ""
+	for i = 0; i < 8192; i += 1 { budget += "  ret\n" }
+	checkSharedInstructions(budget)
+	checkRegisterFields()
+	// The final empty line counts towards the existing operation budget.
+	require(len(arm64ReferenceDecodeMachineFunction(budget, 256)) == 0, "decode budget fallback")
+	r = arm64ReferenceAllocateLocalHomes(budget, 256, 0, [int64(0)], [int64(0)])
+	require(!r.applied and r.assembly == budget and r.frameSize == 256, "oversized original retained")
+	diamond = "  str x0, [sp, #0]\n  cbz x0, Lright\n  ldr x0, [sp, #0]\n  str x0, [sp, #8]\n  b Ljoin\nLright:\n  ldr x0, [sp, #0]\n  str x0, [sp, #8]\nLjoin:\n  ldr x0, [sp, #8]\n  ret\n"
+	f = arm64ReferenceBuildLocalCFG(diamond, 256, [int64(0), int64(8)], [int64(0), int64(0)])
+	require(arm64ReferenceLocalLiveness(f), "diamond data flow")
+	require(f.locals[0].neighbours == 0 and f.locals[1].neighbours == 0, "copy lifetimes do not interfere")
+	require(f.locals[1].affinity == 0, "copy affinity")
+	arm64ReferenceColourLocals(f, 1, 0)
+	require(arm64ReferenceLocalAllocationValid(f, 1, 0), "diamond allocation")
+	require(f.locals[0].colour == 0 and f.locals[1].colour == 0, "copy coalescing")
+	loop = "  str x0, [sp, #0]\n  str x1, [sp, #8]\nLloop:\n  ldr x0, [sp, #0]\n  ldr x9, [sp, #8]\n  add x0, x0, x9\n  str x0, [sp, #0]\n  cbnz x0, Lloop\n  ldr x0, [sp, #0]\n  ret\n"
+	f = arm64ReferenceBuildLocalCFG(loop, 256, [int64(0), int64(8)], [int64(0), int64(0)])
+	require(arm64ReferenceLocalLiveness(f), "loop fixed point")
+	require(f.locals[0].neighbours == 2 and f.locals[1].neighbours == 1, "loop interference")
+	require(f.locals[0].weight > f.locals[1].weight, "loop weighted cost")
+	arm64ReferenceColourLocals(f, 1, 0)
+	require(arm64ReferenceLocalAllocationValid(f, 1, 0), "pressure spill")
+	require(f.locals[0].colour == 0 and f.locals[1].colour == -1, "spill cold local")
+	f = arm64ReferenceBuildLocalCFG("  str xzr, [sp, #0]\n  bl _unknown\n  ldr x0, [sp, #0]\n  ret\n", 256, [int64(0)], [int64(0)])
+	require(arm64ReferenceLocalLiveness(f), "constant across call")
+	arm64ReferenceColourLocals(f, 0, 0)
+	require(f.locals[0].colour == -2 and arm64ReferenceLocalAllocationValid(f, 0, 0), "zero rematerialisation")
+	f = arm64ReferenceBuildLocalCFG("  br x16\n", 256, [int64(0)], [int64(0)])
+	require(!arm64ReferenceLocalLiveness(f), "computed branch fallback")
+	f = arm64ReferenceBuildLocalCFG("  b Lmissing\n", 256, [int64(0)], [int64(0)])
+	require(!arm64ReferenceLocalLiveness(f), "unresolved target fallback")
+	offsets = new([]int64)
+	banks = new([]int64)
+	pressure = ""
+	for i = 0; i < 64; i += 1
+	{
+		append(offsets, i * 8)
+		append(banks, int64(0))
+		pressure += "  str x0, [sp, #" + (i * 8).str() + "]\n"
+	}
+	for i = 0; i < 64; i += 1 { pressure += "  ldr x0, [sp, #" + (i * 8).str() + "]\n" }
+	for i = 0; i < 64; i += 1 { pressure += "  ldr x0, [sp, #" + (i * 8).str() + "]\n" }
+	f = arm64ReferenceBuildLocalCFG(pressure + "  ret\n", 1024, offsets, banks)
+	require(arm64ReferenceLocalLiveness(f), "64-bit live masks")
+	require(f.locals[0].neighbours == ~uint64(1), "high-bit interference")
+	arm64ReferenceColourLocals(f, 9, 8)
+	require(arm64ReferenceLocalAllocationValid(f, 9, 8), "full pressure validation")
+	coloured = 0
+	for v = f.locals { if v.colour >= 0 { coloured += 1 } }
+	require(coloured == 9, "bounded GPR bank")
+	require(f.locals[63].spill != f.locals[62].spill, "interfering spills stay distinct")
+	append(offsets, int64(512)); append(banks, int64(0))
+	f = arm64ReferenceBuildLocalCFG(pressure, 1024, offsets, banks)
+	require(!arm64ReferenceLocalLiveness(f), "bounded allocation fallback")
+	f = arm64ReferenceBuildLocalCFG("  str x0, [sp, #0]\n  str d0, [sp, #8]\n  ldr x0, [sp, #0]\n  ldr d0, [sp, #8]\n  ldr x0, [sp, #0]\n  ldr d0, [sp, #8]\n  ret\n", 256, [int64(0), int64(8)], [int64(0), int64(1)])
+	require(arm64ReferenceLocalLiveness(f), "mixed register banks")
+	arm64ReferenceColourLocals(f, 1, 1)
+	require(f.locals[0].colour == 0 and f.locals[1].colour == 0 and arm64ReferenceLocalAllocationValid(f, 1, 1), "independent GPR and SIMD colours")
+	f = arm64ReferenceBuildLocalCFG("  str x0, [sp, #0]\n  ldr x0, [sp, #0]\n  str x0, [sp, #8]\n  str x1, [sp, #16]\n  ldr x0, [sp, #8]\n  ldr x1, [sp, #16]\n  ret\n", 256, [int64(0), int64(8), int64(16)], [int64(0), int64(0), int64(0)])
+	require(arm64ReferenceLocalLiveness(f), "spill group liveness")
+	arm64ReferenceColourLocals(f, 0, 0)
+	require(f.locals[1].spill == 0 and f.locals[2].spill == 16 and arm64ReferenceLocalAllocationValid(f, 0, 0), "spill groups check every member")
+	r = arm64ReferenceAllocateLocalHomes(loop, 256, 0, [int64(0), int64(8)], [int64(0), int64(0)])
+	require(r.applied and len(r.saved) == 2 and r.frameSize == 32, "rewrite loop and build frame after allocation")
+	require(!Contains(r.assembly, "[sp") and Contains(r.assembly, "mov x19"), "remove promoted home traffic")
+	r = arm64ReferenceAllocateLocalHomes("  add x0, sp, #0\n" + loop, 256, 0, [int64(0)], [int64(0)])
+	require(!r.applied, "escaping address fallback")
+	r = arm64ReferenceAllocateLocalHomes("  ldr x0, [sp, #0]\n  str xzr, [sp, #0]\n  ret\n", 256, 0, [int64(0)], [int64(0)])
+	require(!r.applied, "uninitialised live-in fallback")
+	r = arm64ReferenceAllocateLocalHomes("  str xzr, [sp, #0]\n  bl _unknown\n  ldr d0, [sp, #0]\n  ret\n", 256, 0, [int64(0)], [int64(1)])
+	require(r.applied and len(r.saved) == 0 and Contains(r.assembly, "fmov d0, xzr"), "scalar SIMD zero rematerialisation")
+	println("virtual-local CFG, liveness, coalescing, pressure and rematerialisation pass")
+}

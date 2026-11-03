@@ -1,0 +1,318 @@
+@dot os
+@mod mehc
+@dot syntax
+@dot strings
+
+// The test and bench commands: discover testXxx(t:Tester) / benchXxx(b:Bench)
+// functions in a module, synthesise a runner main that calls each one with a
+// fresh Tester or Bench, build and run it, and forward the exit code. Directory
+// arguments recurse through independent directory modules; direct files with
+// only main retain the historical build-and-run fallback.
+
+fn cmdTest(file:string, o:BuildOptions) int64
+{
+	o.testMode = true
+	ret runHarness(file, o, "test", "Tester")
+}
+
+fn cmdBench(file:string, o:BuildOptions) int64
+{
+	ret runHarness(file, o, "bench", "Bench")
+}
+
+// runHarness collects the prefix-named functions from the source, generates a
+// runner main, builds and runs it. kind is "test" or "bench"; module is the
+// @inc test / @inc benchmark module whose holder class is passed to each
+// function.
+fn runHarness(file:string, o:BuildOptions, kind:string, holder:string) int64
+{
+	if Isdir(file)
+	{
+		ret runHarnessTree(file, o, kind, holder)
+	}
+	content, rerr = Readfile(file)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + rerr.str())
+		ret 1
+	}
+	items, ok = parseSourceFor(content, file)
+	if !ok
+	{
+		ret 1
+	}
+	names = harnessNames(items, kind)
+	if len(names) == 0
+	{
+		if hasMain(items)
+		{
+			ret cmdRun(file, o)
+		}
+		diagnosticMessage("error: no " + kind + " functions found in '" + file + "'")
+		ret 1
+	}
+	if hasMain(items)
+	{
+		diagnosticMessage("error: " + kind + " suite '" + file + "' also declares main")
+		ret 1
+	}
+	if len(o.runFilter) > 0
+	{
+		names = filterNames(names, o.runFilter)
+		if len(names) == 0
+		{
+			eprintln("no " + kind + " functions match '" + o.runFilter + "'")
+			ret 0
+		}
+	}
+	ret runHarnessModule(items, names, file, o, kind, holder)
+}
+
+fn runHarnessTree(root:string, o:BuildOptions, kind:string, holder:string) int64
+{
+	directories, walkError = harnessDirectories(root, selectedTarget(o))
+	if len(walkError) > 0
+	{
+		diagnosticMessage("error: " + walkError)
+		ret 1
+	}
+	suites = 0
+	matched = 0
+	failed = false
+	for i = 0; i < len(directories); i += 1
+	{
+		project = new Project
+		project.directory = directories[i]
+		items, errors = projectItems(project, selectedTarget(o))
+		if len(errors) > 0
+		{
+			for j = 0; j < len(errors); j += 1 { diagnosticMessage("error: " + errors[j]) }
+			failed = true
+			continue
+		}
+		names = harnessNames(items, kind)
+		if len(names) == 0 { continue }
+		suites += 1
+		if hasMain(items)
+		{
+			diagnosticMessage("error: " + kind + " suite '" + directories[i] + "' also declares main")
+			failed = true
+			continue
+		}
+		if len(o.runFilter) > 0 { names = filterNames(names, o.runFilter) }
+		if len(names) == 0 { continue }
+		matched += len(names)
+		files, fileError = projectFiles(directories[i], selectedTarget(o))
+		if len(fileError) > 0
+		{
+			diagnosticMessage("error: " + fileError)
+			failed = true
+			continue
+		}
+		// The directory's files are already parsed into items, so mark the
+		// build as a preloaded source directory: otherwise mergeSiblings
+		// re-registers every sibling and reports duplicate functions.
+		o.sourceDirectory = true
+		rc = runHarnessModule(items, names, files[0], o, kind, holder)
+		if rc != 0 { failed = true }
+	}
+	if suites == 0
+	{
+		diagnosticMessage("error: no " + kind + " suites found under '" + root + "'")
+		ret 1
+	}
+	if matched == 0 and len(o.runFilter) > 0
+	{
+		println("no " + kind + " functions match '" + o.runFilter + "'")
+	}
+	if failed { ret 1 }
+	ret 0
+}
+
+fn harnessDirectories(root:string, target:string) []string, string
+{
+	out = new([]string)
+	err = collectHarnessDirectories(root, target, out)
+	ret out, err
+}
+
+fn collectHarnessDirectories(dir:string, target:string, out:[]string) string
+{
+	files, fileError = projectFiles(dir, target)
+	if len(fileError) > 0 { ret "could not read '" + dir + "': " + fileError }
+	if len(files) > 0 { append(out, dir) }
+	entries, readError = Readdir(dir)
+	if readError != nil { ret "could not read '" + dir + "': " + readError.str() }
+	entries = SortStrings(entries)
+	for i = 0; i < len(entries); i += 1
+	{
+		if harnessExcludedDirectory(entries[i]) { continue }
+		child = PathJoin(dir, entries[i])
+		if !Isdir(child) { continue }
+		err = collectHarnessDirectories(child, target, out)
+		if len(err) > 0 { ret err }
+	}
+	ret ""
+}
+
+fn harnessExcludedDirectory(name:string) bool
+{
+	match name
+	{
+		case ".git", ".cache", "build", "cache", "dist", "node_modules": ret true
+		default: ret false
+	}
+}
+
+fn runHarnessModule(items:[]Node, names:[]string, primary:string, o:BuildOptions,
+	kind:string, holder:string) int64
+{
+	if o.count > 9223372036854775807 / len(names)
+	{
+		diagnosticMessage("error: --count times the number of functions is too large")
+		ret 1
+	}
+	runner = runnerMain(kind, holder, names, o.count)
+	ritems, rok = parseSource(runner)
+	if !rok
+	{
+		ret 1
+	}
+	combined = new([]Node)
+	for i = 0; i < len(ritems); i += 1
+	{
+		append(combined, ritems[i])
+	}
+	for i = 0; i < len(items); i += 1
+	{
+		append(combined, items[i])
+	}
+	o.force = true
+	o.output = Tempdir() + "/meh-" + kind + "-" + intToStr(nano())
+	defer Remove(o.output)
+	rc = buildItems(combined, primary, "", o)
+	if rc != 0
+	{
+		ret rc
+	}
+	argv = new([]string)
+	append(argv, o.output)
+	if o.verbose
+	{
+		append(argv, "-v")
+	}
+	if o.quiet
+	{
+		append(argv, "-q")
+	}
+	for i = 1; i < len(o.positional); i += 1
+	{
+		append(argv, o.positional[i])
+	}
+	ret executeHarness(argv, 1, o.timeoutMs, "the " + kind + " runner")
+}
+
+// harnessNames returns the functions whose name starts with kind ("test" or
+// "bench"), excluding extern functions.
+fn harnessNames(items:[]Node, kind:string) []string
+{
+	names = new([]string)
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind == N.Function and HasPrefix(n.text, kind) and !n.flag
+		{
+			append(names, n.text)
+		}
+	}
+	ret names
+}
+
+// filterNames keeps the names containing the -run substring filter.
+fn filterNames(names:[]string, filter:string) []string
+{
+	out = new([]string)
+	for i = 0; i < len(names); i += 1
+	{
+		if Contains(names[i], filter)
+		{
+			append(out, names[i])
+		}
+	}
+	ret out
+}
+
+// hasMain reports whether the item list declares a main entry point.
+fn hasMain(items:[]Node) bool
+{
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind == N.Function and n.text == "main"
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// runnerMain synthesises the runner source: an @inc of the holder module and
+// a main that calls each discovered function, summing the holder's reported
+// failure count and exiting with it (tests only; benches report their own
+// tables). In quiet mode each summary is silent and the runner prints one
+// aggregate line at the end.
+fn runnerMain(kind:string, holder:string, names:[]string, count:int64) string
+{
+	// The source under test already imports its harness module. Keeping the
+	// synthetic runner import-free avoids loading the same prelude twice when
+	// the two parsed item lists are merged.
+	mod = kind
+	if kind == "bench" { mod = "benchmark" }
+	src = "fn main()\n{\n"
+	if kind == "test"
+	{
+		src = src + "\t__mehc_failures:int64 = 0\n\t__mehc_failed_runs:int64 = 0\n"
+	}
+	for i = 0; i < len(names); i += 1
+	{
+		src = src + "\tfor __mehc_iteration = 0; __mehc_iteration < " + intToStr(count) + "; __mehc_iteration += 1\n\t{\n"
+		src = src + "\t\th:" + mod + "." + holder + " = new " + mod + "." + holder + "\n"
+		src = src + "\t\t" + names[i] + "(h)\n"
+		if kind == "test"
+		{
+			src = src + "\t\t__mehc_result:int64 = h.summary(\"" + names[i] + "\")\n"
+			src = src + "\t\tif __mehc_result > 0\n\t\t{\n\t\t\t__mehc_failed_runs += 1\n"
+			// Only the process exit code uses assertion failures: saturate before
+			// adding, avoiding overflow and the OS's modulo-256 exit status.
+			src = src + "\t\t\tif __mehc_result >= 255 - __mehc_failures { __mehc_failures = 255 }\n"
+			src = src + "\t\t\telse { __mehc_failures += __mehc_result }\n\t\t}\n"
+		}
+		src = src + "\t}\n"
+	}
+	if kind == "test"
+	{
+		src = src + "\t__mehc_quiet:bool = false\n"
+		src = src + "\t__mehc_args:[]string = argv\n"
+		src = src + "\tfor a = __mehc_args\n"
+		src = src + "\t{\n"
+		src = src + "\t\tif a == \"-q\" or a == \"--quiet\"\n"
+		src = src + "\t\t{\n"
+		src = src + "\t\t\t__mehc_quiet = true\n"
+		src = src + "\t\t}\n"
+		src = src + "\t}\n"
+		src = src + "\tif __mehc_quiet\n"
+		src = src + "\t{\n"
+		src = src + "\t\tif __mehc_failures == 0\n"
+		src = src + "\t\t{\n"
+		src = src + "\t\t\tprintln(\"ok: {} tests passed\", " + intToStr(len(names) * count) + ")\n"
+		src = src + "\t\t}\n"
+		src = src + "\t\telse\n"
+		src = src + "\t\t{\n"
+		src = src + "\t\t\tprintln(\"FAIL: {} of {} tests failed\", __mehc_failed_runs, " + intToStr(len(names) * count) + ")\n"
+		src = src + "\t\t}\n"
+		src = src + "\t}\n"
+		src = src + "\tif __mehc_failures > 0 { exit(__mehc_failures) }\n"
+	}
+	src = src + "}\n"
+	ret src
+}

@@ -1,0 +1,97 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot strings
+
+mut poolValueTrace:[]string
+fn poolValueClassReleasable(t:SType, s:Arm64State) bool { append(poolValueTrace, "releasable:" + t.name); ret t.name != "Bad" }
+fn poolValueUseClass(t:SType, s:Arm64State) { append(poolValueTrace, "use:" + t.name); s.usedDeallocs[t.name] = true }
+fn poolValueClassName(t:SType, s:Arm64State) string { requireCode(s.usedDeallocs[t.name], "pool class cleanup registration precedes name lookup"); append(poolValueTrace, "name:" + t.name); ret t.name }
+fn poolValueClassSymbol(name:string) string { append(poolValueTrace, "symbol:" + name); ret "_pool_class_drop" }
+fn poolValueCollectionCallback(t:SType, s:Arm64State, slot:bool) string
+{
+	requireCode(!slot, "pool collection callbacks receive element words")
+	append(poolValueTrace, "element:" + t.kind.str()); ret "_pool_list_drop"
+}
+fn poolValueType(index:int64) SType
+{
+	if index == 0 { ret lifetimeType(TK.Class, "Payload") }
+	if index == 7 { ret lifetimeType(TK.Map, "Map") }
+	if index == 8 { ret lifetimeType(TK.Set, "Set") }
+	if index == 11 { ret argumentType(0) }
+	element = argumentType(0)
+	if index == 2 { element = argumentType(5) }
+	if index == 3 { element = lifetimeType(TK.Str, "Text") }
+	if index == 4 { element = lifetimeType(TK.Class, "Element") }
+	if index == 5 { element = lifetimeType(TK.Interface, "I") }
+	if index == 6 { element = lifetimeCollection(argumentType(0)) }
+	if index == 9 { element = lifetimeType(TK.Struct, "Record") }
+	if index == 10 { element = argumentTriple([argumentType(0), argumentType(0), argumentType(0)]) }
+	ret lifetimeCollection(element)
+}
+fn poolValueState(policy:int64) Arm64State
+{
+	s = fieldState(); s.sourcePath = "pool.meh"; s.sourceLine = 73; poolValueTrace = new([]string)
+	for index, name = ["outer", "inner"]
+	{
+		n = new Node; n.text = name; n.text2 = "$" + name
+		scope = new Arm64LocalScope; scope.locals = new(map[string]int64); scope.types = new(map[string]SType)
+		scope.locals[n.text2 + ".handle"] = index + 2; s.blockScopes[n.text2] = scope; append(s.activePools, n)
+	}
+	if policy == 5 { s.activePools = new([]Node) }; ret s
+}
+fn poolValueNode(policy:int64) Node
+{
+	n = new Node; n.kind = N.Tuple
+	if policy > 0 and policy < 5 { n.kind = N.Other; n.text = ["", "outer", "inner", "heap", "missing"][policy] }
+	ret n
+}
+fn poolValueKind(index:int64) int64 { ret [int64(1), 2, 5, 2, 2, 2, 2, 3, 4, 2, 2, 0][index] }
+fn poolValueReference(index:int64, policy:int64) string
+{
+	if policy == 3 or policy == 5 or index == 11 { ret "" }
+	slot = int64(24); if policy == 1 { slot = 16 }
+	text = "  str x0, [sp, #128]\n  str x1, [sp, #136]\n  mov x1, x0\n  ldr x0, [sp, #" + slot.str() + "]\n  mov x2, #" + poolValueKind(index).str() + "\n"
+	symbol = ""; if index == 0 { symbol = "_pool_class_drop" }; if index >= 3 and index <= 6 { symbol = "_pool_list_drop" }
+	if symbol == "" { text += "  mov x3, #0\n" }
+	else { text += "  adrp x3, " + symbol + "@PAGE\n  add x3, x3, " + symbol + "@PAGEOFF\n" }
+	ret text + "  bl _pool_register\n  ldr x0, [sp, #128]\n  ldr x1, [sp, #136]\n"
+}
+fn poolValueSelectors()
+{
+	s = poolValueState(0); t = lifetimeType(TK.Class, "Bad")
+	code = arm64TrackPoolValueCode(poolValueNode(0), t, s, 1)
+	requireCode(len(code.parts) == 0 and Contains(s.error, "'Bad' at pool.meh:73") and Join(poolValueTrace, ",") == "releasable:Bad", "unreleasable pooled class rejects before registration and instructions")
+	for policy = [int64(3), int64(5)]
+	{
+		s = poolValueState(policy); code = arm64TrackPoolValueCode(poolValueNode(policy), t, s, 1)
+		requireCode(s.error == "" and len(code.parts) == 0 and len(poolValueTrace) == 0, "heap or absent pool skips class metadata and tracking")
+	}
+	s = poolValueState(0); code = arm64TrackPoolValueCode(poolValueNode(0), poolValueType(0), s, 1)
+	requireCode(Join(poolValueTrace, ",") == "releasable:Payload,use:Payload,name:Payload,symbol:Payload", "class cleanup metadata order preserved")
+	for kind = [TK.Buffer, TK.Chan, TK.Interface, TK.Struct]
+	{
+		s = poolValueState(0); code = arm64TrackPoolValueCode(poolValueNode(0), lifetimeType(kind, "Other"), s, 1)
+		requireCode(len(code.parts) == 0 and s.error == "", "non-pool storage shape remains unregistered")
+	}
+	s = poolValueState(0); s.scratchBase = 4096; code = arm64TrackPoolValueCode(poolValueNode(0), poolValueType(1), s, 1); requireCode(s.error != "", "pool result spills reject invalid homes")
+	s = poolValueState(0); s.blockScopes["$inner"].locals["$inner.handle"] = 4096; code = arm64TrackPoolValueCode(poolValueNode(0), poolValueType(1), s, 1); requireCode(s.error != "", "pool handle loads reject invalid homes")
+}
+fn poolValueFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	poolValueSelectors(); reference = ""
+	for index = 0; index < 12; index += 1
+	{
+		for policy = 0; policy < 6; policy += 1
+		{
+			s = poolValueState(policy); body = arm64TrackPoolValueCode(poolValueNode(policy), poolValueType(index), s, 1)
+			requireCode(body.complete and s.error == "", "pool registration remains structured")
+			prefix = ownerFrame(480, false); suffix = ownerFrame(480, true)
+			arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(2, 64), arm64.SP(64), 16, s)); arm64CodeAppend(prefix, arm64RawValueCode(8, true, arm64.GPR(3, 64), arm64.SP(64), 24, s))
+			reference += normaliseFunction(program, items, "_pool_value_" + index.str() + "_" + policy.str(), arm64CodeJoin([prefix, body, suffix]), arm64CodeText(prefix) + poolValueReference(index, policy) + arm64CodeText(suffix))
+		}
+	}
+	for name = ["_pool_class_drop", "_pool_list_drop", "_pool_register"] { symbol = new macho.Symbol; symbol.name = name; symbol.external = true; append(program.symbols, symbol) }
+	ret reference
+}

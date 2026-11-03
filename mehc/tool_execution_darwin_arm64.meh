@@ -1,0 +1,250 @@
+@mod mehc
+@dot os
+@inc io
+
+const toolSpawnSuspended:int16 = 0x80
+const toolSpawnCloseDefault:int16 = 0x4000
+const toolDarwinContinue:int64 = 19
+
+extern fn posix_spawnattr_init(attr:uint64) int32
+extern fn posix_spawnattr_setflags(attr:uint64, flags:int16) int32
+extern fn posix_spawnattr_destroy(attr:uint64) int32
+extern fn posix_spawn_file_actions_init(actions:uint64) int32
+extern fn posix_spawn_file_actions_destroy(actions:uint64) int32
+extern fn posix_spawn_file_actions_adddup2(actions:uint64, source:int32, target:int32) int32
+extern fn posix_spawn_file_actions_addclose(actions:uint64, fd:int32) int32
+extern fn posix_spawn_file_actions_addchdir_np(actions:uint64, cwd:uint64) int32
+extern fn posix_spawn(pid:uint64, path:uint64, actions:uint64, attr:uint64, args:uint64, env:uint64) int32
+
+class NativeToolVector { buffers:[][]byte; pointers:[]byte }
+class NativeToolLaunch
+{
+	fds:[]int64
+	attributes:[]byte
+	actions:[]byte
+	attributesReady:bool
+	actionsReady:bool
+	pid:int64
+	fn init() { self.fds = new([]int64); self.attributes = bytes(8); self.actions = bytes(8); self.pid = -1 }
+}
+
+fn platformToolAttestation() bool { ret true }
+
+fn platformToolInput(path:string) BuildToolInput, error
+{
+	input = new BuildToolInput(path, cacheField("darwin-tool-unavailable-v1") + cacheField(path), false)
+	input.executionRequired = true
+	history = nativeToolHistory(path); input.history = history
+	defer { if !input.executionReady() { history.fail() } }
+	if !history.valid() { ret input, nil }
+	binding, e = Realpath(path); if e != nil { ret input, nil }
+	file = nativeToolOpen(binding); if file == nil { ret input, nil }
+	before, e = file.StatInfo()
+	if e != nil { file.close(); ret input, nil }
+	if !before.IsRegular() or before.Size < 0 or before.Size > buildCacheRecordMaxLimit { file.close(); ret input, nil }
+	data, e = io.ReadAmountBytes(file, before.Size)
+	if e != nil { file.close(); ret input, nil }
+	after, e = file.StatInfo()
+	if e != nil { file.close(); ret input, nil }
+	if before.Mode != after.Mode or before.Device != after.Device or before.Inode != after.Inode or
+		before.Size != after.Size or before.Modified != after.Modified or before.Changed != after.Changed or len(data) != before.Size
+	{ file.close(); ret input, nil }
+	input.fingerprint = cacheField(path) + cacheField(binding) + cacheField(ownedToolContentHash(data))
+	input.identity = cacheField("darwin-tool-main-v1") + input.fingerprint
+	hashes, e = darwinArm64CodeHashes(data)
+	if e == nil
+	{
+		dependencies, complete = nativeToolDependencies(data, binding, history)
+		input.identity += cacheField(dependencies)
+		if complete { input.codeHashes = hashes; input.executable = file; input.executableInfo = before }
+		else { file.close() }
+	}
+	else { file.close() }
+	ret input, nil
+}
+
+@unsafe
+fn nativeToolData(data:[]byte) uint64 { ret rawLoadPtr(rawAddr(data), 24) }
+
+fn nativeToolString(value:string) []byte, error
+{
+	input = strbytes(value); buffer = bytes(len(input) + 1)
+	for i, b = input
+	{
+		if b == 0 { ret nil, error("native tool argument contains NUL") }
+		buffer[i] = b
+	}
+	ret buffer, nil
+}
+
+fn nativeToolOpen(path:string) File
+{
+	unsafe
+	{
+		name, e = nativeToolString(path); if e != nil { ret nil }
+		// O_NONBLOCK prevents a replaced path from blocking capture on a FIFO.
+		fd = open(nativeToolData(name), 0x1000004)
+		if fd < 0 { ret nil }
+		ret new File(int64(fd), path)
+	}
+}
+
+@unsafe
+fn nativeToolVector(values:[]string) NativeToolVector, error
+{
+	vector = new NativeToolVector; vector.buffers = new([][]byte); vector.pointers = bytes((len(values) + 1) * 8)
+	for i, value = values
+	{
+		buffer, e = nativeToolString(value); if e != nil { ret nil, e }
+		append(vector.buffers, buffer)
+		rawStorePtr(nativeToolData(vector.pointers), uint(i * 8), nativeToolData(buffer))
+	}
+	ret vector, nil
+}
+
+@unsafe
+fn nativeToolCleanup(state:NativeToolLaunch)
+{
+	for fd = state.fds { if fd >= 0 { _ = Close(fd) } }
+	if state.pid > 0 { syscallProcessAbort(state.pid) }
+	if state.actionsReady { _ = posix_spawn_file_actions_destroy(nativeToolData(state.actions)) }
+	if state.attributesReady { _ = posix_spawnattr_destroy(nativeToolData(state.attributes)) }
+}
+
+fn nativeToolRelease(state:NativeToolLaunch, fd:int64) error
+{
+	for i, owned = state.fds
+	{
+		if owned == fd { state.fds[i] = -1; ret Close(fd) }
+	}
+	ret nil
+}
+
+@unsafe
+fn nativeToolMap(state:NativeToolLaunch, source:int64, target:int64) error
+{
+	copy, e = syscallDescriptorDupAtLeast(source, 3); if e != nil { ret e }
+	append(state.fds, copy)
+	code = posix_spawn_file_actions_adddup2(nativeToolData(state.actions), int32(copy), int32(target))
+	if code == 0 { code = posix_spawn_file_actions_addclose(nativeToolData(state.actions), int32(copy)) }
+	if code != 0 { ret error("native tool descriptor action: errno " + int64(code).str()) }
+	ret nil
+}
+
+@unsafe
+fn nativeToolInherit(state:NativeToolLaunch, fd:int64) error
+{
+	closeOnExec, e = CloseOnExec(fd)
+	if e != nil
+	{
+		if e.str() == "errno 9" { ret nil }
+		ret e
+	}
+	if closeOnExec { ret nil }
+	ret nativeToolMap(state, fd, fd)
+}
+
+@unsafe
+fn nativeToolMappedFile(pid:int32, info:FileInfo) bool
+{
+	if info == nil { ret false }
+	address = uint64(0); record = bytes(1272)
+	for index = 0; index < 8192; index += 1
+	{
+		if proc_pidinfo(pid, 8, address, nativeToolData(record), 1272) != 1272 { ret false }
+		if int64(int32(rawLoad32(nativeToolData(record), 96))) == info.Device and rawLoad64(nativeToolData(record), 104) == info.Inode { ret true }
+		start = rawLoadPtr(nativeToolData(record), 80); size = rawLoadPtr(nativeToolData(record), 88)
+		if size == 0 or start < address or start + size <= start { ret false }
+		address = start + size
+	}
+	ret false
+}
+
+@unsafe
+fn nativeToolStart(args:[]string, cwd:string, environment:[]string, expected:BuildToolInput, capture:bool) []int64, error, bool
+{
+	if len(args) == 0 { ret nil, error("native tool command is empty"), false }
+	arguments, e = nativeToolVector(args); if e != nil { ret nil, e, false }
+	variables, e = nativeToolVector(environment); if e != nil { ret nil, e, false }
+	path, e = nativeToolString(args[0]); if e != nil { ret nil, e, false }
+	directory, e = nativeToolString(cwd); if e != nil { ret nil, e, false }
+	state = new NativeToolLaunch
+	defer nativeToolCleanup(state)
+	code = posix_spawnattr_init(nativeToolData(state.attributes))
+	if code != 0 { ret nil, error("native tool attributes: errno " + int64(code).str()), false }
+	state.attributesReady = true
+	code = posix_spawnattr_setflags(nativeToolData(state.attributes), toolSpawnSuspended | toolSpawnCloseDefault)
+	if code != 0 { ret nil, error("native tool flags: errno " + int64(code).str()), false }
+	code = posix_spawn_file_actions_init(nativeToolData(state.actions))
+	if code != 0 { ret nil, error("native tool actions: errno " + int64(code).str()), false }
+	state.actionsReady = true
+	if len(cwd) > 0
+	{
+		code = posix_spawn_file_actions_addchdir_np(nativeToolData(state.actions), nativeToolData(directory))
+		if code != 0 { ret nil, error("native tool directory: errno " + int64(code).str()), false }
+	}
+	e = nativeToolInherit(state, 0); if e != nil { ret nil, e, false }
+	outRead:int64 = -1; errRead:int64 = -1
+	if capture
+	{
+		outRead, outWrite, e = Pipe(); if e != nil { ret nil, e, false }
+		append(state.fds, outRead); append(state.fds, outWrite)
+		errRead, errWrite, e = Pipe(); if e != nil { ret nil, e, false }
+		append(state.fds, errRead); append(state.fds, errWrite)
+		e = nativeToolMap(state, outWrite, 1); if e == nil { e = nativeToolMap(state, errWrite, 2) }
+		if e != nil { ret nil, e, false }
+		// Copies in file actions keep the write ends alive until spawn returns.
+		e = nativeToolRelease(state, outWrite); if e == nil { e = nativeToolRelease(state, errWrite) }
+		if e != nil { ret nil, e, false }
+	}
+	else
+	{
+		e = nativeToolInherit(state, 1); if e == nil { e = nativeToolInherit(state, 2) }
+		if e != nil { ret nil, e, false }
+	}
+	pidStorage = bytes(4)
+	code = posix_spawn(nativeToolData(pidStorage), nativeToolData(path), nativeToolData(state.actions), nativeToolData(state.attributes), nativeToolData(arguments.pointers), nativeToolData(variables.pointers))
+	if code != 0 { ret nil, error("could not spawn selected tool '" + args[0] + "': errno " + int64(code).str()), false }
+	state.pid = int64(rawLoad32(nativeToolData(pidStorage), 0))
+	flags = bytes(4); hash = bytes(20); matched = false
+	if csops(int32(state.pid), 0, nativeToolData(flags), 4) == 0 and csops(int32(state.pid), 5, nativeToolData(hash), 20) == 0
+	{
+		status = rawLoad32(nativeToolData(flags), 0)
+		if expected != nil and nativeToolDefaultLoaderEnvironment(environment) and (status & 1) != 0 and
+			(status & 0x11000020) == 0 and nativeToolMappedFile(int32(state.pid), expected.executableInfo)
+		{
+			actual = toolCodeHex(hash, 20)
+			for wanted = expected.codeHashes { if wanted == actual { matched = true } }
+		}
+	}
+	if matched and (expected.history == nil or !expected.history.observeProcess(state.pid)) { matched = false }
+	// The tool still executes once if its generation differs. Its own outcome
+	// is preserved, while callers permanently decline the earlier cache key.
+	e = Signal(state.pid, toolDarwinContinue); if e != nil { ret nil, e, false }
+	for fd = state.fds
+	{
+		if fd == outRead or fd == errRead { continue }
+		if fd >= 0 { e = nativeToolRelease(state, fd); if e != nil { ret nil, e, false } }
+	}
+	for i, fd = state.fds { if fd == outRead or fd == errRead { state.fds[i] = -1 } }
+	pid = state.pid; state.pid = -1
+	if capture { ret [pid, outRead, errRead], nil, matched }
+	ret [pid], nil, matched
+}
+
+fn platformToolCapture(args:[]string, progress:string, expected:BuildToolInput) []string, error, bool
+{
+	unsafe
+	{
+		_, forward = Getenv("MEHK_FORWARD_STDERR"); plain, _ = Getenv("MEHK_PLAIN_OUTPUT"); orchestrator, _ = Getenv("MEHK_ORCHESTRATOR")
+		descriptors, e, matched = nativeToolStart(args, "", Environ(), expected, true)
+		if e != nil { ret nil, e, false }
+		result, e = runtimeCaptureProcess(descriptors[0], descriptors[1], descriptors[2], progress, forward, plain == "1", orchestrator == "1")
+		ret result, e, matched
+	}
+}
+
+fn platformToolStart(args:[]string, cwd:string, environment:[]string, expected:BuildToolInput) []int64, error, bool
+{
+	unsafe { ret nativeToolStart(args, cwd, environment, expected, false) }
+}

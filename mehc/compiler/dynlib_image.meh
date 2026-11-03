@@ -1,0 +1,178 @@
+@mod compiler
+@inc object
+@inc json
+@dot strings
+
+fn dynlibImageNumber(data:[]byte, offset:int64, width:int64, big:bool) int64
+{
+	value:int64 = 0
+	for i = 0; i < width; i += 1
+	{
+		index = i; if !big { index = width - 1 - i }
+		value = (value << 8) | int64(data[offset + index])
+	}
+	ret value
+}
+
+fn dynlibTargetMachine(target:string, format:int64) int64
+{
+	arm64 = HasPrefix(target, "aarch64-") or HasPrefix(target, "arm64-")
+	x64 = HasPrefix(target, "x86_64-")
+	if Contains(target, "-apple-") or Contains(target, "-darwin")
+	{
+		if format != object.FormatMachO { ret 0 }
+		if arm64 { ret 0x0100000c }; if x64 { ret 0x01000007 }
+		ret 0
+	}
+	if Contains(target, "windows")
+	{
+		if format != object.FormatPE { ret 0 }
+		if arm64 { ret 0xaa64 }; if x64 { ret 0x8664 }
+		ret 0
+	}
+	if format != object.FormatELF or (!Contains(target, "-linux-") and !Contains(target, "-freebsd") and !Contains(target, "-netbsd") and !Contains(target, "-openbsd")) { ret 0 }
+	if arm64 { ret 183 }; if x64 { ret 62 }
+	if HasPrefix(target, "arm-") { ret 40 }
+	if HasPrefix(target, "riscv64-") { ret 243 }
+	if HasPrefix(target, "systemz-") { ret 22 }
+	ret 0
+}
+
+fn dynlibImageMatches(data:[]byte, image:object.Object, target:string) bool
+{
+	machine = dynlibTargetMachine(target, image.format)
+	if machine == 0 or image.machine != machine { ret false }
+	bits:int64 = 64; if machine == 40 { bits = 32 }
+	if image.bits != bits { ret false }
+	if image.format == object.FormatMachO
+	{
+		ret len(data) >= 32 and dynlibImageNumber(data, 12, 4, false) == 6 and image.platform == 1
+	}
+	if image.format == object.FormatELF
+	{
+		elf, e = object.ParseELFImage(data)
+		if e != nil or elf.type != 3 { ret false }
+		for program = elf.programs { if program.type == 3 { ret false } }
+		for table = elf.dynamicTables
+		{
+			for entry = table.entries { if entry.tag == 0x6ffffffb and (entry.value & uint64(0x08000000)) != 0 { ret false } }
+		}
+		ret true
+	}
+	if image.format == object.FormatPE
+	{
+		if len(data) < 64 { ret false }
+		pe = dynlibImageNumber(data, 60, 4, false)
+		ret pe >= 64 and pe <= len(data) - 24 and (dynlibImageNumber(data, pe + 22, 2, false) & 0x2002) == 0x2002
+	}
+	ret false
+}
+
+// PE's dedicated short name survives linkers which merge '$' subsections.
+// Use virtual size rather than raw file alignment padding as the JSON extent.
+// Object.Parse has already checked the PE headers and every section range.
+fn dynlibImageAbiSection(data:[]byte, image:object.Object) object.Section, bool, error
+{
+	if image.format != object.FormatPE
+	{
+		section, found = dynlibAbiSection(image)
+		ret section, found, nil
+	}
+	pe = dynlibImageNumber(data, 60, 4, false)
+	count = dynlibImageNumber(data, pe + 6, 2, false)
+	table = pe + 24 + dynlibImageNumber(data, pe + 20, 2, false)
+	if len(image.sections) != count { ret nil, false, error("missing parsed PE sections") }
+	selected:object.Section = nil
+	for i, section = image.sections
+	{
+		if section.name != ".mehabi" { continue }
+		at = table + i * 40
+		if selected != nil { ret nil, false, error("duplicate Meh ABI contract sections") }
+		size = dynlibImageNumber(data, at + 8, 4, false)
+		rawSize = dynlibImageNumber(data, at + 16, 4, false)
+		if size <= 0 or size > rawSize { ret nil, false, error("invalid Meh ABI section virtual extent") }
+		if section.offset != dynlibImageNumber(data, at + 20, 4, false) or section.size != size or
+			section.kind == object.KindBSS or (dynlibImageNumber(data, at + 36, 4, false) & 0x80) != 0
+		{ ret nil, false, error("invalid Meh ABI section file extent") }
+		selected = section
+	}
+	ret selected, selected != nil, nil
+}
+
+// The full parser validates the universal table first. Slice offsets are then
+// interpreted against the container, while section offsets stay slice-local.
+fn dynlibImageSlice(data:[]byte, parsed:object.Object, target:string) []byte, object.Object, error
+{
+	if parsed.format != object.FormatFatMachO { ret data, parsed, nil }
+	magic = dynlibImageNumber(data, 0, 4, true)
+	big = magic == 0xcafebabe or magic == 0xcafebabf
+	wide = magic == 0xcafebabf or magic == 0xbfbafeca
+	entry:int64 = 20; width:int64 = 4
+	if wide { entry = 32; width = 8 }
+	wanted = dynlibTargetMachine(target, object.FormatMachO)
+	selected:int64 = -1; selectedSubtype:int64 = -1
+	seen = new(map[int64]bool)
+	for i = 0; i < len(parsed.slices); i += 1
+	{
+		child = parsed.slices[i]
+		if wide and dynlibImageNumber(data, 8 + i * entry + 28, 4, big) != 0 { ret nil, nil, error("invalid universal Mach-O reserved field") }
+		if len(target) == 0
+		{
+			_, found = dynlibAbiSection(child)
+			if found { selected = i; break }
+			continue
+		}
+		if wanted == 0 or child.machine != wanted { continue }
+		subtype = dynlibImageNumber(data, 8 + i * entry + 4, 4, big)
+		if wanted == 0x0100000c and subtype != 0 and subtype != 1 { continue }
+		if wanted == 0x01000007 and subtype != 3 { continue }
+		if seen[subtype] { ret nil, nil, error("duplicate compatible universal Mach-O slices") }
+		seen[subtype] = true
+		if selected < 0 or subtype < selectedSubtype { selected = i; selectedSubtype = subtype }
+	}
+	if selected < 0 { ret nil, nil, error("no compatible shared-library slice for target '" + target + "'") }
+	at = 8 + selected * entry
+	offset = dynlibImageNumber(data, at + 8, width, big); size = dynlibImageNumber(data, at + 8 + width, width, big)
+	slice = data[offset:offset + size]
+	child = parsed.slices[selected]
+	if dynlibImageNumber(slice, 8, 4, false) != dynlibImageNumber(data, at + 4, 4, big) { ret nil, nil, error("universal Mach-O slice subtype disagrees with its header") }
+	ret slice, child, nil
+}
+
+// ReadDynlibContract validates one shared image and its encoded ABI schema.
+// An empty target inspects the first contract-bearing slice without selecting
+// the host architecture; registration supplies the consumer's actual target.
+fn ReadDynlibContract(data:[]byte, target:string) string, json.JsonValue, error
+{
+	parsed, e = object.Parse(data)
+	if e != nil { ret "", nil, error("not a recognised object: " + e.str()) }
+	slice, image, e = dynlibImageSlice(data, parsed, target)
+	if e != nil { ret "", nil, e }
+	section, found, sectionError = dynlibImageAbiSection(slice, image)
+	if sectionError != nil { ret "", nil, sectionError }
+	if !found { ret "", nil, error("has no embedded Meh ABI contract") }
+	for other = image.sections
+	{
+		if other != section and dynlibAbiSectionMatches(image.format, other) { ret "", nil, error("duplicate Meh ABI contract sections") }
+	}
+	if section.kind == object.KindBSS or section.offset < 0 or section.size <= 0 or section.offset > len(slice) or section.size > len(slice) - section.offset { ret "", nil, error("invalid Meh ABI section extent") }
+	contract = str(slice, section.offset, section.size)
+	value, e = json.Parse(contract)
+	if e != nil { ret "", nil, error("invalid embedded Meh ABI contract: " + e.str()) }
+	header = dynlibContractHeader(value)
+	if len(header) > 0 { ret "", nil, error(header) }
+	if len(target) > 0
+	{
+		if value.Get("sharedAbi").Num() != float(MehSharedABIVersion)
+		{ ret "", nil, error("needs shared ABI " + int(value.Get("sharedAbi").Num()).str() + ", but this compiler provides " + MehSharedABIVersion.str()) }
+		if value.Get("requiresRuntimeAbi").Num() != float(MehRuntimeABIVersion)
+		{ ret "", nil, error("needs runtime ABI " + int(value.Get("requiresRuntimeAbi").Num()).str() + ", but this compiler provides " + MehRuntimeABIVersion.str()) }
+	}
+	shape = dynlibContractShape(value)
+	if len(shape) > 0 { ret "", nil, error(shape) }
+	declared = dynlibCanonicalTarget(value.Get("target").Str())
+	wanted = declared; if len(target) > 0 { wanted = dynlibCanonicalTarget(target) }
+	if declared != wanted { ret "", nil, error("targets '" + declared + "', but this build targets '" + wanted + "'") }
+	if !dynlibImageMatches(slice, image, wanted) { ret "", nil, error("shared-library image has incompatible format, machine or kind for target '" + wanted + "'") }
+	ret contract, value, nil
+}

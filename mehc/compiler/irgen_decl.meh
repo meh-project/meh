@@ -1,0 +1,1797 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	// Call the user entry with its declared type and retain its process status.
+	fn emitMainStatusCall(resultType:string) string
+	{
+		if resultType == "void"
+		{
+			self.emit("  call void @meh.user.main()")
+			ret "0"
+		}
+		self.emit("  %meh.main.result = call " + resultType + " @meh.user.main()")
+		self.emit("  %meh.main.status = trunc " + resultType + " %meh.main.result to i32")
+		ret "%meh.main.status"
+	}
+
+	fn registerStructs(items:[]Node)
+	{
+		// Pass 1: register every struct, class and union name first so a field
+		// whose type is another type resolves regardless of declaration order.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Struct or n.kind == N.Class or n.kind == N.Union or n.kind == N.Variant
+			{
+				info = new StructInfo
+				info.isClass = n.kind == N.Class
+				info.isUnion = n.kind == N.Union
+				info.isVariant = n.kind == N.Variant
+				self.structs[n.text] = info
+			}
+		}
+		// Pass 2: populate fields, methods and type definitions.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind != N.Struct and n.kind != N.Class and n.kind != N.Union and n.kind != N.Variant
+			{
+				continue
+			}
+			info = self.structs[n.text]
+			if info.isVariant
+			{
+				// Semantic analysis normally owns this metadata. Keep a fallback
+				// for direct IR generation, but never append a second copy.
+				if len(info.variantCases) == 0
+				{
+					for j = 0; j < len(n.extra); j += 1
+					{
+						c = n.extra[j]
+						caseInfo = new VariantCaseInfo(c.text, j)
+						for k = 0; k < len(c.extra); k += 1
+						{
+							f = c.extra[k]
+							typeName = ""
+							if len(f.parts) > 0 { typeName = f.parts[0].text }
+							append(caseInfo.fields, new FieldInfo(f.text, self.typeFromTypeName(typeName)))
+							append(caseInfo.typeNames, typeName)
+						}
+						append(info.variantCases, caseInfo)
+					}
+				}
+				payloadSize = 1
+				for j = 0; j < len(info.variantCases); j += 1
+				{
+					caseSize:int64 = 0
+					for k = 0; k < len(info.variantCases[j].fields); k += 1
+					{
+						caseSize = caseSize + self.elementSize(info.variantCases[j].fields[k].typ)
+					}
+					if caseSize > payloadSize { payloadSize = caseSize }
+				}
+				td = "{ i32" + ", [" + payloadSize.str() + " x i8]" + " }"
+				append(self.typeDefs, "%" + n.text + " = type " + td)
+				continue
+			}
+			fieldTypes = ""
+			for j = 0; j < len(n.extra); j += 1
+			{
+				f = n.extra[j]
+				fname = f.text
+				ftype = ""
+				if len(f.parts) > 0
+				{
+					ftype = f.parts[0].text
+				}
+				if StrHasPrefix(ftype, "weak:")
+				{
+					self.weakFields[n.text + "." + fname] = true
+				}
+				ft = self.typeFromTypeName(ftype)
+				append(info.fields, new FieldInfo(fname, ft))
+				append(info.fieldNames, fname)
+				if len(fieldTypes) > 0
+				{
+					fieldTypes = fieldTypes + ", "
+				}
+				fieldTypes = fieldTypes + self.llvmType(ft)
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.module = self.sourceModules[m.source]
+				if sig.module == "" { sig.module = self.sourceModules[n.source] }
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				if m.flag
+				{
+					sig.ownership = m.text2
+					sig.unsafe = m.value != 0
+					sig.unchecked = m.unchecked
+				}
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+			td = ""
+			if info.isUnion
+			{
+				// Inline record arms need metadata from every declaration.
+				continue
+			}
+			else if info.isClass
+			{
+				td = "{ i32"
+				if len(fieldTypes) > 0
+				{
+					td = td + ", " + fieldTypes
+				}
+				td = td + " }"
+			}
+			else
+			{
+				// Plain structs are value types: no reference-count header.
+				td = "{ " + fieldTypes + " }"
+			}
+			append(self.typeDefs, "%" + n.text + " = type " + td)
+		}
+		for n = items
+		{
+			if n.kind == N.Union { append(self.typeDefs, "%" + n.text + " = type " + self.structAggType(n.text)) }
+		}
+		// Merge extend-class methods into their base class so method calls and
+		// the function register see them, mirroring mergeExtensions.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind != N.Extension
+			{
+				continue
+			}
+			info, has = self.structs[n.text]
+			if !has
+			{
+				continue
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.module = self.sourceModules[m.source]
+				if sig.module == "" { sig.module = self.sourceModules[n.source] }
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+		}
+	}
+
+	fn ownershipForSource(source:string, module:string) string
+	{
+		ownership = self.sourceOwnerships[source]
+		if ownership == "" { ownership = self.moduleOwnerships[module] }
+		if ownership == "" { ownership = "auto" }
+		ret ownership
+	}
+
+	fn registerModules(items:[]Node)
+	{
+		// Preserve ownership declared by real source headers before synthetic
+		// module directives and flattened sibling nodes are visited.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Directive and n.text == "mod" and n.source != ""
+			{
+				ownership = "auto"
+				if n.value == 1 { ownership = "manual" }
+				self.moduleOwnerships[n.text2] = ownership
+				self.sourceModules[n.source] = n.text2
+				self.sourceOwnerships[n.source] = ownership
+			}
+		}
+		module = ""
+		ownership = "auto"
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Directive
+			{
+				if n.text == "mod"
+				{
+					self.loadedModules[n.text2] = true
+					self.moduleName = n.text2
+					module = n.text2
+					ownership = "auto"
+					if n.value == 1 { ownership = "manual" }
+					if n.source != ""
+					{
+						self.moduleOwnerships[module] = ownership
+						self.moduleOwnership = ownership
+					}
+				}
+				else if n.text == "inc" or n.text == "dot" or n.text == "testinc"
+				{
+					self.loadedFiles[n.text2] = true
+				}
+			}
+			if n.source != ""
+			{
+				if self.sourceModules[n.source] == "" and module != "" { self.sourceModules[n.source] = module }
+				if self.sourceOwnerships[n.source] == "" { self.sourceOwnerships[n.source] = "auto" }
+			}
+		}
+	}
+
+	fn registerFunctions(items:[]Node)
+	{
+		self.curModule = ""
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Directive and n.text == "mod"
+			{
+				self.curModule = n.text2
+				if n.source != "" { self.sourceModules[n.source] = self.curModule }
+				continue
+			}
+			if n.source != "" { self.sourceModules[n.source] = self.curModule }
+			if n.kind == N.Function or n.kind == N.ExternFn
+			{
+				sig = new FnSig
+				sig.paramNames = self.paramNamesFrom(n)
+				sig.resultNames = self.resultNamesFrom(n)
+				sig.isExtern = n.kind == N.ExternFn
+				sig.module = self.curModule
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				if len(n.text2) > 0 and (n.text2 == "manual" or n.text2 == "auto")
+				{
+					sig.ownership = n.text2
+				}
+				sig.unsafe = n.value != 0
+				sig.naked = n.naked
+				sig.noreturn = n.noreturn
+				sig.unchecked = n.unchecked
+				sig.section = DecodeString(n.section)
+				sig.align = n.align
+				n.text2 = sig.module
+				key = n.text
+				if sig.module != "" and sig.module != "main"
+				{
+					key = sig.module + "." + n.text
+				}
+				// The analyser resolved a @dynlib-bound extern to a Meh ABI
+				// symbol; carry only that linker label into the fresh IR signature.
+				sig.abiSymbol = self.dynlibAbiSymbols[key]
+				self.functions[key] = sig
+				if self.functions[n.text] == nil
+				{
+					self.functions[n.text] = sig
+				}
+				p0 = ""
+				p1 = ""
+				pt0 = ""
+				pt1 = ""
+				if len(sig.paramNames) == 2
+				{
+					p0, pt0 = splitNameType(sig.paramNames[0])
+					p1, pt1 = splitNameType(sig.paramNames[1])
+				}
+				if n.kind == N.Function and len(sig.paramNames) == 2 and len(sig.resultNames) == 1
+					and pt0 == "string" and pt1 == "string" and sig.resultNames[0] == "string"
+					and len(n.tail) == 1 and n.tail[0].kind == N.Return and len(n.tail[0].parts) == 1
+				{
+					rhs = n.tail[0].parts[0]
+					if rhs.kind == N.Binary and rhs.text == "+" and rhs.parts[0].kind == N.Name and rhs.parts[1].kind == N.Name
+						and rhs.parts[0].text == p0 and rhs.parts[1].text == p1
+					{
+						self.simpleConcat[key] = true
+					}
+				}
+			}
+			else if n.kind == N.Enum
+			{
+				table = new(map[string]int64)
+				next = 0
+				for j = 0; j < len(n.extra); j += 1
+				{
+					e = n.extra[j]
+					if e.flag
+					{
+						next = e.value
+					}
+					table[e.text] = next
+					next = next + 1
+				}
+				self.enums[n.text] = table
+				self.enumModules[n.text] = self.curModule
+			}
+			else if n.kind == N.Interface
+			{
+				info = new InterfaceInfo
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+				self.interfaces[n.text] = info
+				self.interfaceModules[n.text] = self.curModule
+				if self.curModule == "" { self.interfaceModules[n.text] = "main" }
+			}
+		}
+	}
+
+	fn emitExternDeclarations(items:[]Node)
+	{
+		self.curModule = ""
+		for n = items
+		{
+			if n.kind == N.Directive and n.text == "mod"
+			{
+				self.curModule = n.text2
+				continue
+			}
+			if n.kind == N.ExternFn { self.emitExternDecl(n) }
+		}
+	}
+
+	// emitExternDecl records the LLVM declaration for an extern function so the
+	// module references the bare C symbol. String params are char* and string
+	// results are char* (wrapped at the call site). Symbols already declared by
+	// the runtime preamble (strlen, strcmp, memcpy, ...) are skipped.
+	fn emitExternDecl(n:Node)
+	{
+		key = n.text
+		if self.curModule != "" and self.curModule != "main" { key = self.curModule + "." + n.text }
+		sig = self.functions[key]
+		if sig == nil { sig = self.functions[n.text] }
+		if sig == nil
+		{
+			ret
+		}
+		if self.isDeclared(n.text)
+		{
+			ret
+		}
+		params = ""
+		largeRecordResult:SType = nil
+		if len(sig.abiSymbol) == 0 and len(sig.resultNames) == 1
+		{
+			resultType = self.typeFromTypeName(sig.resultNames[0])
+			if self.libraryCRecordLarge(resultType)
+			{
+				largeRecordResult = resultType
+				sretType = "%" + resultType.name
+				if self.libraryCRecordNested(resultType) { sretType = self.libraryCRecordType(resultType.name) }
+				params = "ptr sret(" + sretType + ") align 8"
+			}
+		}
+		if len(sig.abiSymbol) > 0
+		{
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if len(params) > 0 { params = params + ", " }
+				_, pty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(pty))
+			}
+			append(self.externDecls, "declare " + self.fnResultType(sig) + " @" + sig.abiSymbol + "(" + params + ")")
+			ret
+		}
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			if len(params) > 0
+			{
+				params = params + ", "
+			}
+			_, pty = splitNameType(sig.paramNames[i])
+			pt = self.typeFromTypeName(pty)
+			lt = self.llvmType(pt)
+			if pt.kind == TK.Str
+			{
+				lt = "ptr"
+			}
+			else if self.cInterfaceArgumentType(pt) != "" { lt = self.cInterfaceArgumentType(pt) }
+			else if self.isPlainStruct(pt)
+			{
+				cRecordType = self.libraryCRecordArgumentType(pt)
+				if len(cRecordType) > 0 { lt = cRecordType }
+			}
+			params = params + lt
+		}
+		retTy = "void"
+		if largeRecordResult != nil
+		{
+			retTy = "void"
+		}
+		else if len(sig.resultNames) == 1
+		{
+			rt = self.typeFromTypeName(sig.resultNames[0])
+			retTy = self.llvmType(rt)
+			if rt.kind == TK.Str or rt.kind == TK.Err
+			{
+				retTy = "ptr"
+			}
+			else if self.isPlainStruct(rt)
+			{
+				// Supported scalar-word records use the C ABI's word or HFA
+				// coercion type rather than the private aggregate spelling.
+				cRecordType = self.libraryCRecordResultType(rt)
+				if len(cRecordType) > 0 { retTy = cRecordType }
+				else { retTy = self.structAggType(rt.name) }
+			}
+		}
+		else if len(sig.resultNames) > 1
+		{
+			// A multi-value extern fills an out-struct passed as a final
+			// pointer argument, matching the C++ driver's bridge ABI.
+			if len(params) > 0
+			{
+				params = params + ", "
+			}
+			params = params + "ptr"
+		}
+		symbol = self.bridgeExternName(n.text)
+		if len(sig.abiSymbol) > 0 { symbol = sig.abiSymbol }
+		append(self.externDecls, "declare " + retTy + " @" + symbol + "(" + params + ")")
+	}
+
+	// isDeclared reports whether a C symbol is already declared by the runtime
+	// preamble (irDeclares), so an extern declaration would be a duplicate.
+	fn isDeclared(name:string) bool
+	{
+		decl = irDeclares(false)
+		if self.containsStr(decl, "@" + name + "(") or self.containsStr(decl, "@" + name + " (")
+		{
+			ret true
+		}
+		ret false
+	}
+
+	fn paramNamesFrom(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			append(out, p.text + ":" + ty)
+		}
+		ret out
+	}
+
+	fn resultNamesFrom(n:Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(out, n.more[i].text)
+		}
+		ret out
+	}
+
+	fn typeFromTypeName(name:string) SType
+	{
+		t, has = self.typeCache[name]
+		if has
+		{
+			ret t
+		}
+		t = self.resolveTypeFromTypeName(name)
+		self.typeCache[name] = t
+		ret t
+	}
+
+	fn resolveTypeFromTypeName(name:string) SType
+	{
+		for qualifier = ["take", "borrow", "shared", "sync"]
+		{
+			prefix = qualifier + ":"
+			if !StrHasPrefix(name, prefix) { continue }
+			base = self.typeFromTypeName(Substring(name, len(prefix), len(name) - len(prefix)))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = prefix
+			out.nullable = base.nullable
+			ret out
+		}
+		if StrHasPrefix(name, "optional:")
+		{
+			base = self.typeFromTypeName(Substring(name, 9, len(name) - 9))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = base.ownership
+			out.nullable = true
+			ret out
+		}
+		if name == "any"
+		{
+			ret new SType(TK.Interface, 0, "any")
+		}
+		if StrHasPrefix(name, "iface:")
+		{
+			ret self.typeFromTypeName(str(strbytes(name), 6, len(name) - 6))
+		}
+		if StrHasPrefix(name, "borrow(")
+		{
+			bs = strbytes(name)
+			separator = -1
+			for i = 7; i + 1 < len(bs); i += 1
+			{
+				if bs[i] == 41 and bs[i + 1] == compilerPathColon
+				{
+					separator = i
+					break
+				}
+			}
+			if separator < 0
+			{
+				ret makeType(TK.Invalid)
+			}
+			base = self.typeFromTypeName(str(bs, separator + 2, len(bs) - separator - 2))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = Substring(name, 0, separator + 2)
+			out.nullable = base.nullable
+			ret out
+		}
+		// A variadic parameter resolves to its concrete list type.
+		if isVariadicParam(name)
+		{
+			ret self.typeFromTypeName(variadicListType(name))
+		}
+		if StrHasPrefix(name, "weak:")
+		{
+			ret self.typeFromTypeName(str(strbytes(name), 5, len(name) - 5))
+		}
+		// Container and function types carry their own embedded type names
+		// (e.g. list:syntax.Node); they must not fall into the module-qualified
+		// resolution below, which would resolve the whole string as a struct.
+		if StrHasPrefix(name, "tuple:")
+		{
+			ret new SType(TK.Tuple, 0, name)
+		}
+		if StrHasPrefix(name, "list:") or StrHasPrefix(name, "map:") or StrHasPrefix(name, "chan:") or StrHasPrefix(name, "set:") or StrHasPrefix(name, "fn:")
+		{
+			ret irTypeFromName(name)
+		}
+		_, hasEnum = self.enums[name]
+		if hasEnum
+		{
+			ret new SType(TK.Int, 64, "")
+		}
+		_, hasStruct = self.structs[name]
+		if hasStruct
+		{
+			ret new SType(TK.Struct, 0, name)
+		}
+		_, hasIface = self.interfaces[name]
+		if hasIface
+		{
+			ret new SType(TK.Interface, 0, name)
+		}
+		// A module-qualified type mod.Type: resolve to the bare name that keys
+		// the struct/interface/enum tables.
+		dot = strIndexOf(name, ".")
+		if dot >= 0
+		{
+			tn = str(strbytes(name), dot + 1, len(name) - dot - 1)
+			_, hs = self.structs[tn]
+			_, hi = self.interfaces[tn]
+			_, he = self.enums[tn]
+			if hs or hi or he
+			{
+				ret self.typeFromTypeName(tn)
+			}
+		}
+		ret irTypeFromName(name)
+	}
+
+	// resolveTypeName maps a module-qualified type name to its bare name, or
+	// leaves an unqualified name unchanged.
+	fn resolveTypeName(name:string) string
+	{
+		if self.structs[name] != nil or self.interfaces[name] != nil { ret name }
+		dot = strIndexOf(name, ".")
+		if dot < 0
+		{
+			ret name
+		}
+		tn = str(strbytes(name), dot + 1, len(name) - dot - 1)
+		_, hs = self.structs[tn]
+		_, hi = self.interfaces[tn]
+		_, he = self.enums[tn]
+		if hs or hi or he
+		{
+			ret tn
+		}
+		ret name
+	}
+
+	// ---- program ------------------------------------------------------------
+
+	fn genProgram(items:[]Node, name:string) string
+	{
+		// Mark the root source before registering flattened imports. Without this,
+		// nodes from an unannotated program can inherit the last imported module.
+		self.programPath = name
+		registerProfileStart = TracePhaseBegin(name, "ir-register")
+		self.registerModules(items)
+		self.registerFunctions(items)
+		// Function and interface signatures are registered before classes so
+		// calls can resolve in either declaration order. Their type probes must
+		// not retain an unresolved result from before the class table exists.
+		self.typeCache = new(map[string]SType)
+		self.registerStructs(items)
+		self.typeCache = new(map[string]SType)
+		self.normaliseCResultSignatures()
+		self.emitExternDeclarations(items)
+		self.prepareInterfaceMetadata()
+		// Native-stack programs do not need the coroutine stack-growth
+		// trampoline.  Determine this before emitting any function prologue;
+		// runtime sources contain coroutine implementations themselves, but
+		// are not roots unless the user program actually uses `co`.
+		if !self.usesCoro
+		{
+			for n = items
+			{
+				if !self.runtimeNode(n) and self.nodeHasCo(n)
+				{
+					self.usesCoro = true
+					self.runtimeFull = true
+					break
+				}
+			}
+		}
+		TracePhaseEnd(name, "ir-register", registerProfileStart, true)
+
+		declarationsProfileStart = TracePhaseBegin(name, "ir-declarations")
+		self.emit("; ModuleID = '" + name + "'")
+		self.emit("source_filename = \"" + name + "\"")
+		self.emit("target datalayout = \"" + self.dataLayout() + "\"")
+		self.emit("target triple = \"" + self.targetTriple + "\"")
+		self.emit("")
+		self.emit("%meh.str = type { i32, ptr, i64, i64 }")
+		self.emit("%meh.list = type { i32, i64, i64, ptr }")
+		self.emit("%meh.iface = type { ptr, ptr }")
+		// isSend is i64, not i32: a 32-bit field leaves four padding bytes that
+		// the frame-root relocation scan could mistake for a stack address.
+		self.emit("%meh.select_case = type { ptr, i64, ptr, ptr }")
+		for i = 0; i < len(self.typeDefs); i += 1
+		{
+			self.emit(self.typeDefs[i])
+		}
+		self.emit("")
+		// Declarations.
+		declLines = strbytes(irDeclares(self.usesCoro and !self.freestanding))
+		start = 0
+		for i = 0; i <= len(declLines); i += 1
+		{
+			if i == len(declLines) or declLines[i] == 10
+			{
+				if i > start
+				{
+					self.emit(str(declLines, start, i - start))
+				}
+				start = i + 1
+			}
+		}
+		self.emit("")
+		self.emit(self.stderrSym() + " = external global ptr, align 8")
+		emittedExterns = new(map[string]bool)
+		for i = 0; i < len(self.externDecls); i += 1
+		{
+			declaration = self.externDecls[i]
+			// Modules can import the same C prototype, including runtime externs.
+			// Keep different prototypes visible to LLVM's conflict checks.
+			if emittedExterns[declaration] { continue }
+			emittedExterns[declaration] = true
+			self.emit(declaration)
+		}
+		if self.runtimeMinimal
+		{
+			self.emit("declare i64 @mehfn.runtimeRawAlloc(i64)")
+			self.emit("declare void @mehfn.runtimeRawFree(i64)")
+			self.emit("declare i64 @mehfn.classAlloc(i64)")
+			self.emit("declare void @mehfn.retain(i64)")
+			self.emit("declare void @mehfn.release(i64, i64)")
+			self.emit("declare void @mehfn.runtimeAbort()")
+			self.emit("declare void @mehfn.strRetain(i64)")
+			self.emit("declare void @mehfn.strRelease(i64)")
+		}
+		if self.externalRuntime
+		{
+			self.rawStringLiteral("error: incompatible Meh runtime ABI\n")
+			self.rawStringLiteral("error: incompatible Meh shared ABI in runtime\n")
+			self.rawStringLiteral("error: incompatible Meh diagnostic provider flavour\n")
+			self.emit("declare i64 @write(i32, ptr, i64)")
+			self.emit("declare i64 @mehfn.MehCompilerABI()")
+			self.emit("declare i64 @mehfn.MehRuntimeDiagnostics()")
+			// Channel operations are emitted directly by channel expressions.
+			// Keep their runtime labels stable rather than anonymising imports.
+			self.emit("declare ptr @mehfn.chanNew(i64, i64)")
+			self.emit("declare void @mehfn.chanSend(i64, i64)")
+			self.emit("declare void @mehfn.chanSendOwned(i64, i64, i64)")
+			self.emit("declare i1 @mehfn.chanRecv(i64, i64)")
+			self.emit("declare i1 @mehfn.chanRecvOwned(i64, i64, i64)")
+			self.emit("declare void @mehfn.chanClose(i64)")
+			self.emit("declare void @mehfn.chanFree(i64, i64)")
+			self.emitRuntimeDeclarations(items)
+		}
+		if self.externalStdlib
+		{
+			self.rawStringLiteral("error: incompatible Meh standard-library ABI\n")
+			self.rawStringLiteral("error: incompatible Meh diagnostic provider flavour\n")
+			self.emit("declare i64 @meh_std.MehStdABI()")
+			self.emit("declare i64 @meh_std.MehStdDiagnostics()")
+			self.emitStdlibDeclarations(items)
+		}
+		TracePhaseEnd(name, "ir-declarations", declarationsProfileStart, true)
+
+		// Module consts are emitted as immutable globals, alongside the string
+		// globals that their initialisers may reference.
+		globalsProfileStart = TracePhaseBegin(name, "ir-globals")
+		self.registerConsts(items)
+		self.emitConsts()
+		self.emitEmbedded(items)
+		self.emitGlobals()
+		self.emit("")
+		TracePhaseEnd(name, "ir-globals", globalsProfileStart, true)
+
+		topLevelProfileStart = TracePhaseBegin(name, "ir-top-level")
+		hasMain = false
+		mainSig:FnSig = nil
+		topHasCo = self.usesCoro
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.Function and n.text == "main"
+			{
+				key = n.text
+				if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+				sig = self.functions[key]
+				if self.isProgramEntry(n.text, sig) { hasMain = true; mainSig = sig }
+			}
+			if n.kind != N.Directive and n.kind != N.Mod and n.kind != N.Inc and
+				n.kind != N.Use and n.kind != N.Link and n.kind != N.Build and
+				n.kind != N.Function and n.kind != N.ExternFn and n.kind != N.Method and
+				n.kind != N.Struct and n.kind != N.Class and n.kind != N.Union and
+				n.kind != N.Variant and n.kind != N.Extension and n.kind != N.Enum and
+				n.kind != N.Interface and n.kind != N.Capability
+			{
+				if self.nodeHasCo(n) { topHasCo = true }
+			}
+		}
+		self.emit("@print.format = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1")
+		self.emit("@print.format.p = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1")
+		self.emit("")
+		self.fnOut = new([]string)
+		self.functionsOut = new([]string)
+		self.inFunction = true
+		// Top-level statements form meh.user.main. Give them a function
+		// context so division and modulo can read the signature's unchecked
+		// flag; a nil signature used to abort codegen.
+		self.current = new FnSig
+		self.current.module = self.primaryModule
+		self.poolStack = new([]string)
+		self.poolNames = new([]string)
+		self.poolScopeDepth = new([]int64)
+		self.poolCoroScopes = new([]bool)
+		self.scopedCoro = topHasCo
+		if !hasMain and !self.freestanding and !self.libraryMode
+		{
+			// Top-level statements run in meh.user.main.
+			self.emit("define void @meh.user.main() " + self.userFunctionAttributes() + " {")
+			self.emit("entry:")
+			self.emitStackCheck()
+			if topHasCo
+			{
+				self.scopeBegin()
+			}
+			// Module constants and globals have already been emitted as IR globals.
+			self.fnDefers = new([]DeferredStatement)
+			self.prepareFunctionDefers(items)
+			// Do not lower the prelude's declarations as executable top-level
+			// statements: doing so initialises every runtime constant in a small
+			// program and drags its managed-string cleanup path into main.
+			for i = 0; i < len(items); i += 1
+			{
+				n = items[i]
+				if n.kind == N.VarDecl and (n.flag or n.value == 1)
+				{
+					continue
+				}
+				if n.kind == N.CommentLine { continue }
+				if n.line > 0 { self.curLine = n.line }
+				self.genStmt(n)
+			}
+			if !self.returned
+			{
+				self.emitDefers()
+				if topHasCo
+				{
+					self.scopePopTo()
+				}
+				self.releaseManaged()
+				self.endPools()
+				self.emit("  ret void")
+			}
+			self.emit("}")
+			self.emit("")
+		}
+		self.finishFunction()
+		TracePhaseEnd(name, "ir-top-level", topLevelProfileStart, true)
+
+		functionsProfileStart = TracePhaseBegin(name, "ir-functions")
+		formatterHelpers = new(map[string]Node)
+		for i = 0; i < len(items); i += 1
+		{
+			if self.progress != nil and i % 16 == 0 { self.progress() }
+			n = items[i]
+			if n.kind == N.Function
+			{
+				// Formatter helpers have compiler-reserved runtime symbols. Select
+				// them by that stable identity: installed module loading may discard
+				// source paths and local @mod markers before IR generation.
+				if self.isFormatterRuntimeHelper(n.text) and self.runtimeNode(n)
+				{
+					formatterHelpers[n.text] = n
+					continue
+				}
+				if (!self.externalRuntime or !self.runtimeNode(n)) and
+					(!self.externalStdlib or !self.stdlibNode(n)) { self.genFunction(n); self.emitLibraryCTuple(n) }
+			}
+			else if n.kind == N.Class
+			{
+				if self.externalRuntime and self.runtimeNode(n) { continue }
+				for j = 0; j < len(n.tail); j += 1
+				{
+					if n.tail[j].kind == N.Method
+					{
+						self.genMethod(n.text, n.tail[j])
+					}
+				}
+				self.genClassDealloc(n.text, n)
+			}
+			else if n.kind == N.Struct or n.kind == N.Union or n.kind == N.Variant
+			{
+				if !self.externalRuntime or !self.runtimeNode(n) { self.genDataDealloc(n.text, n) }
+			}
+			else if n.kind == N.Extension
+			{
+				if self.externalRuntime and self.runtimeNode(n) { continue }
+				for j = 0; j < len(n.tail); j += 1
+				{
+					if n.tail[j].kind == N.Method
+					{
+						self.genMethod(n.text, n.tail[j])
+					}
+				}
+			}
+		}
+		for helper = ["fmtRender", "fmtRenderIntValue", "fmtRenderFloatValue"]
+		{
+			if !self.requiredRuntimeFunctions[helper] and !self.libraryWholeObject { continue }
+			node, present = formatterHelpers[helper]
+			if !present
+			{
+				if self.irError == "" { self.irError = "loaded runtime does not define required formatter helper '" + helper + "'" }
+				continue
+			}
+			if !self.externalRuntime { self.genFunction(node) }
+		}
+		TracePhaseEnd(name, "ir-functions", functionsProfileStart, true)
+		self.emitStructGlobalDefaults()
+
+		finaliseProfileStart = TracePhaseBegin(name, "ir-finalise")
+		self.inFunction = false
+		// String globals were discovered during function emission; they must
+		// precede the function definitions.
+		for i = 0; i < len(self.globals); i += 1
+		{
+			append(self.out, self.globals[i])
+		}
+		self.emit("")
+		for i = 0; i < len(self.functionsOut); i += 1
+		{
+			append(self.out, self.functionsOut[i])
+		}
+		if self.freestanding and !self.runtimeMinimal and !self.runtimeBasic
+		{
+			self.emit("define ptr @memset(ptr %dest, i32 %value, i64 %length) {")
+			self.emit("entry:")
+			self.emit("  %empty = icmp eq i64 %length, 0")
+			self.emit("  br i1 %empty, label %done, label %loop")
+			self.emit("loop:")
+			self.emit("  %offset = phi i64 [ 0, %entry ], [ %next, %loop ]")
+			self.emit("  %byte = trunc i32 %value to i8")
+			self.emit("  %at = getelementptr i8, ptr %dest, i64 %offset")
+			self.emit("  store volatile i8 %byte, ptr %at, align 1")
+			self.emit("  %next = add i64 %offset, 1")
+			self.emit("  %more = icmp ult i64 %next, %length")
+			self.emit("  br i1 %more, label %loop, label %done")
+			self.emit("done:")
+			self.emit("  ret ptr %dest")
+			self.emit("}")
+			self.emit("")
+		}
+		for i = 0; i < len(self.stubs); i += 1
+		{
+			append(self.out, self.stubs[i])
+		}
+		for i = 0; i < len(self.wrappers); i += 1
+		{
+			append(self.out, self.wrappers[i])
+		}
+		if !self.libraryMode and !self.freestanding
+		{
+			mainResultType = "void"
+			if hasMain { mainResultType = self.fnResultType(mainSig) }
+			if self.usesCoro
+			{
+				if mainResultType != "void" { self.emit("@meh.main.exit.status = internal global i32 0, align 4") }
+				self.emit("define void @meh.runtime.main.wrapper(ptr %ignored) #0 {")
+				self.emit("entry:")
+				status = self.emitMainStatusCall(mainResultType)
+				if mainResultType != "void" { self.emit("  store i32 " + status + ", ptr @meh.main.exit.status, align 4") }
+				self.emit("  ret void")
+				self.emit("}")
+				self.emit("")
+			}
+			self.emit("define i32 @main(i32 %0, ptr %1, ptr %2) #0 {")
+			self.emit("entry:")
+			if self.externalRuntime
+			{
+				self.emitRuntimeAbiCheck()
+				self.emitCompilerAbiCheck()
+				self.emitDiagnosticsCheck(false)
+			}
+			if self.externalStdlib { self.emitStdlibAbiCheck(); self.emitDiagnosticsCheck(true) }
+			self.emit("  %runtime.argc = zext i32 %0 to i64")
+			self.emit("  call void @mehfn.runtimeSetArgs(i64 %runtime.argc, ptr %1)")
+			self.emit("  call void @mehfn.runtimeSetEnvironment(ptr %2)")
+			// Only embedded assets need eager runtime state. The allocator is lazy,
+			// so a literal-only program can start without constructing managed
+			// runtime containers or its ARC machinery.
+			if len(self.embeddedCalls) > 0 and !self.runtimeFull
+			{
+				self.emit("  call void @mehfn.runtimeStartupBase()")
+			}
+			if self.runtimeFull
+			{
+				self.emit("  call void @mehfn.runtimeStartup()")
+				if self.runtimeTelemetry
+				{
+					self.emit("  call void @mehfn.runtimeTelemetryStartup()")
+				}
+				if self.leakcheck
+				{
+					self.emit("  call void @mehfn.runtimeLeakStartup()")
+				}
+			}
+			else if self.leakcheck
+			{
+				self.emit("  call void @mehfn.runtimeLeakStartup()")
+			}
+			for i = 0; i < len(self.embeddedCalls); i += 1
+			{
+				self.emit(self.embeddedCalls[i])
+			}
+			mainStatus = "0"
+			if self.usesCoro
+			{
+				self.emit("  call void @mehfn.coroRuntimeMain(i64 ptrtoint (ptr @meh.user.main to i64), i64 ptrtoint (ptr @meh.runtime.main.wrapper to i64))")
+				if mainResultType != "void"
+				{
+					self.emit("  %meh.main.status = load i32, ptr @meh.main.exit.status, align 4")
+					mainStatus = "%meh.main.status"
+				}
+			}
+			else
+			{
+				mainStatus = self.emitMainStatusCall(mainResultType)
+			}
+			if self.runtimeFull
+			{
+				if self.runtimeTelemetry
+				{
+					self.emit("  call void @mehfn.runtimeTelemetryShutdown()")
+				}
+				else if self.leakcheck
+				{
+					self.emit("  call void @mehfn.runtimeLeakShutdown()")
+				}
+			}
+			else if self.leakcheck
+			{
+				self.emit("  call void @mehfn.runtimeLeakShutdown()")
+			}
+			self.emit("  ret i32 " + mainStatus)
+			self.emit("}")
+			self.emit("")
+		}
+		else if self.libraryMode
+		{
+			// Static consumers have no generated process main. Always expose the
+			// wrapper's initialisation target, even when this archive has no
+			// embedded assets.
+			linkage = ""
+			if len(self.embeddedCalls) == 0 { linkage = "weak " }
+			self.emit("define " + linkage + "void @meh.library.init() #0 {")
+			self.emit("entry:")
+			if len(self.embeddedCalls) > 0
+			{
+				self.emit("  call void @mehfn.runtimeStartupBase()")
+			}
+			for i = 0; i < len(self.embeddedCalls); i += 1
+			{
+				self.emit(self.embeddedCalls[i])
+			}
+			self.emit("  ret void")
+			self.emit("}")
+			self.emit("")
+		}
+		attributeValues = "\"frame-pointer\"=\"all\""
+		if self.optimiseSize { attributeValues = "optsize " + attributeValues }
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			features = "+reserve-x28,+crc"
+			// LLVM gates the architectural SMC encoding behind +el3. This is a
+			// code-generation feature, not a claim that the generated kernel runs
+			// at EL3: SMCCC callers execute SMC from lower exception levels.
+			if self.freestanding { features = features + ",+el3" }
+			attributeValues = attributeValues + " \"target-features\"=\"" + features + "\""
+		}
+		else if self.containsStr(self.targetTriple, "x86_64") and !self.containsStr(self.targetTriple, "linux")
+		{
+			attributeValues = attributeValues + " \"target-features\"=\"+reserve-r15\""
+		}
+		runtimeAttributeValues = attributeValues
+		// Omitting sanitize_thread suppresses ordinary accesses, but LLVM still
+		// instruments atomic instructions. Private runtime locks must not add
+		// ordering between user coroutines; public completion bridges use #1.
+		if self.race { runtimeAttributeValues = "disable_sanitizer_instrumentation " + runtimeAttributeValues }
+		self.emit("attributes #0 = { " + runtimeAttributeValues + " }")
+		if self.race
+		{
+			self.emit("attributes #1 = { sanitize_thread " + attributeValues + " }")
+		}
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			self.emit("!0 = !{!\"x28\"}")
+		}
+		else if self.containsStr(self.targetTriple, "x86_64") and !self.containsStr(self.targetTriple, "linux")
+		{
+			self.emit("!0 = !{!\"r15\"}")
+		}
+		if self.debugInfo
+		{
+			self.emit("!llvm.dbg.cu = !{!900000}")
+			self.emit("!llvm.module.flags = !{!900001, !900002}")
+			self.emit("!900000 = distinct !DICompileUnit(language: DW_LANG_C, file: !900003, producer: \"mehc\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
+			self.emit("!900001 = !{i32 2, !\"Debug Info Version\", i32 3}")
+			self.emit("!900002 = !{i32 2, !\"Dwarf Version\", i32 5}")
+			self.emit("!900003 = !DIFile(filename: \"" + self.programPath + "\", directory: \".\")")
+			self.emit("!900004 = !DISubroutineType(types: !{})")
+			for id = self.debugMetadata
+			{
+				debugId, _ = parseInt(id)
+				self.emit("!" + id + " = distinct !DISubprogram(name: \"meh\", scope: !900003, file: !900003, line: 1, type: !900004, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !900000)")
+				self.emit("!" + (debugId + 100000).str() + " = !DILocation(line: 1, column: 0, scope: !" + id + ")")
+			}
+		}
+		TracePhaseEnd(name, "ir-finalise", finaliseProfileStart, true)
+		joinProfileStart = TracePhaseBegin(name, "ir-join")
+		result = self.joinOut()
+		TracePhaseEnd(name, "ir-join", joinProfileStart, true)
+		ret result
+	}
+
+	fn joinOut() string
+	{
+		s = ""
+		for i = 0; i < len(self.out); i += 1
+		{
+			s = s + self.out[i] + "\n"
+		}
+		ret s
+	}
+
+	// ---- module consts ------------------------------------------------------
+
+	fn registerConsts(items:[]Node)
+	{
+		self.moduleConsts = new([]Node)
+		self.moduleGlobals = new([]Node)
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == N.VarDecl and n.flag
+			{
+				if self.runtimePolicyDisabled(n) { continue }
+				append(self.moduleConsts, n)
+				self.constNodes[n.text] = n
+				// Forward references need the resolved declaration type before
+				// any constant value has been emitted or cached.
+				self.constTypes[n.text] = self.typeFromTypeName(n.text2)
+			}
+			else if n.kind == N.VarDecl and n.value == 1
+			{
+				if self.runtimePolicyDisabled(n) { continue }
+				if self.externalRuntime and self.runtimeNode(n)
+				{
+					t = self.typeFromTypeName(n.text2)
+					self.emit("@var." + n.text + " = external global " + self.llvmType(t))
+					self.varGlobals[n.text] = "@var." + n.text
+					self.varTypes[n.text] = t
+				}
+				else { append(self.moduleGlobals, n) }
+				self.globalNodes[n.text] = n
+			}
+		}
+	}
+
+	fn runtimeNode(n:Node) bool
+	{
+		// Root-program declarations always belong to this compilation unit. The
+		// flattened item stream may leave sourceModules pointing at the last
+		// imported module, which can otherwise hide these definitions when the
+		// runtime is linked externally.
+		if n.source != "" and n.source == self.programPath { ret false }
+		// The executable entry point belongs to the program, never an external
+		// runtime. genProgram still emits a launcher that calls @meh.user.main.
+		if n.kind == N.Function and n.text == "main" { ret false }
+		// Closure classes are synthesised for this compilation unit. Their
+		// source metadata can point at a runtime node, but they are never supplied
+		// by the prebuilt runtime.
+		if n.kind == N.Class and HasPrefix(n.text, "__closure") { ret false }
+		if n.kind == N.Function or n.kind == N.ExternFn
+		{
+			// Generic instances are compiled for their concrete call sites; the
+			// prebuilt runtime archive cannot provide arbitrary specialisations.
+			if IndexOf(n.text, "$") >= 0 { ret false }
+			// Registered signatures carry the module identity used for symbol
+			// emission. Source paths can be shared by generated nodes and become
+			// ambiguous after module loading, so they must not override it.
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil { sig = self.functions[n.text] }
+			if sig != nil { ret sig.module == "runtime" }
+			if n.source != "" { ret self.sourceModules[n.source] == "runtime" }
+			ret self.runtimeFunctions[n.text]
+		}
+		// Parsed nodes retain source identity. Prefer it over a bare function
+		// name because generated user closures can reuse runtime closure names.
+		if n.source != "" { ret self.sourceModules[n.source] == "runtime" }
+		ret false
+	}
+
+	fn stdlibNode(n:Node) bool
+	{
+		if len(n.source) == 0 or self.runtimeNode(n) { ret false }
+		// A generic instance is generated for the importing program and is
+		// absent from the prebuilt standard library.
+		if IndexOf(n.text, "$") >= 0 { ret false }
+		module = self.sourceModules[n.source]
+		path = self.stdlibSources[module]
+		ret len(path) > 0 and (n.source == path or HasPrefix(n.source, path + "/"))
+	}
+
+	fn emitStdlibDeclarations(items:[]Node)
+	{
+		for n = items
+		{
+			if n.kind != N.Function or !self.stdlibNode(n) { continue }
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil { continue }
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0 { params = params + ", " }
+				_, ty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(ty))
+			}
+			self.emit("declare " + self.fnResultType(sig) + " " + self.userFunctionName(n.text, sig) + "(" + params + ")")
+		}
+	}
+
+	fn isFormatterRuntimeHelper(name:string) bool
+	{
+		ret name == "fmtRender" or name == "fmtRenderIntValue" or name == "fmtRenderFloatValue"
+	}
+
+	// emitRuntimeDeclarations imports every runtime function under the same
+	// private LLVM ABI used by the runtime dylib. Runtime functions call each
+	// other freely, so declarations are emitted as one closed set.
+	fn emitRuntimeDeclarations(items:[]Node)
+	{
+		for n = items
+		{
+			if n.kind == N.Class and self.runtimeNode(n)
+			{
+				self.emit("declare void @" + n.text + "_dealloc(ptr)")
+				continue
+			}
+			if n.kind != N.Function or !self.runtimeNode(n) { continue }
+			if n.text == "chanNew" or n.text == "chanSend" or n.text == "chanSendOwned" or n.text == "chanRecv" or n.text == "chanRecvOwned" or n.text == "chanClose" or n.text == "chanFree" { continue }
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil or sig.module != "runtime" { continue }
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0 { params = params + ", " }
+				_, ty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(ty))
+			}
+			self.emit("declare " + self.fnResultType(sig) + " " + self.userFunctionName(n.text, sig) + "(" + params + ")")
+		}
+	}
+
+	// emitRuntimeAbiCheck makes the loaded runtime prove its ABI before any
+	// scheduler or allocator entry point is called. It is deliberately in the
+	// generated process entry so a swapped dylib cannot initialise partial
+	// runtime state before rejection.
+	fn emitRuntimeAbiCheck()
+	{
+		sig = self.functions["runtime.MehRuntimeABI"]
+		if sig == nil { ret }
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 " + self.userFunctionName("MehRuntimeABI", sig) + "()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + MehRuntimeABIVersion.str())
+		self.emit("  br i1 " + ok + ", label %runtime.abi.ok, label %runtime.abi.bad")
+		self.emit("runtime.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh runtime ABI\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("runtime.abi.ok:")
+	}
+
+	fn emitStdlibAbiCheck()
+	{
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 @meh_std.MehStdABI()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + self.stdlibABI.str())
+		self.emit("  br i1 " + ok + ", label %stdlib.abi.ok, label %stdlib.abi.bad")
+		self.emit("stdlib.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh standard-library ABI\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("stdlib.abi.ok:")
+	}
+
+	fn emitCompilerAbiCheck()
+	{
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 @mehfn.MehCompilerABI()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + self.compilerABI.str())
+		self.emit("  br i1 " + ok + ", label %compiler.abi.ok, label %compiler.abi.bad")
+		self.emit("compiler.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh shared ABI in runtime\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("compiler.abi.ok:")
+	}
+
+	fn emitAbiFailure(message:string)
+	{
+		data = self.rawStringLiteral(message)
+		ptr = self.temp()
+		self.emit("  " + ptr + " = getelementptr inbounds [" + (len(strbytes(message)) + 1).str() + " x i8], ptr " + data + ", i64 0, i64 0")
+		self.emit("  call i64 @write(i32 2, ptr " + ptr + ", i64 " + len(strbytes(message)).str() + ")")
+	}
+
+	// emitGlobals emits every module-level `var` as a mutable global, folding
+	// its constant initialiser. Scalars and pointers use their LLVM type; the
+	// meh.str struct holds string values (referenced by address).
+	fn emitGlobals()
+	{
+		for i = 0; i < len(self.moduleGlobals); i += 1
+		{
+			n = self.moduleGlobals[i]
+			if n.text2 == ""
+			{
+				continue
+			}
+			t = self.typeFromTypeName(n.text2)
+			lines = new([]string)
+			if len(n.parts) > 0 and IsNilLiteral(n.parts[0])
+			{
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " zeroinitializer")
+			}
+			else if len(n.parts) > 0 and self.foldGlobal(n.parts[0], t, "var." + n.text, lines)
+			{
+				for j = 0; j < len(lines); j += 1
+				{
+					append(self.globals, lines[j])
+				}
+			}
+			else if t.kind == TK.Str
+			{
+				// Match the seed compiler: an omitted string initialiser uses the
+				// immortal empty string, so it is safe to read immediately.
+				empty = self.stringLiteral("")
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + "i64 ptrtoint (ptr " + empty + " to i64), align 8")
+			}
+			else
+			{
+				// No foldable initialiser: zero-init the global.
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " zeroinitializer")
+			}
+			self.varGlobals[n.text] = "@var." + n.text
+			self.varTypes[n.text] = t
+		}
+	}
+
+	// A freestanding image has no dynamic symbol interposition. LLVM must use
+	// direct references rather than a GOT that the image writer cannot resolve.
+	fn mutableGlobalStorage() string
+	{
+		if self.freestanding { ret "dso_local global " }
+		ret "global "
+	}
+
+	// foldGlobal emits the mutable global(s) for a constant expression of the
+	// given type under the given name, mirroring foldConst.
+	fn foldGlobal(n:Node, t:SType, name:string, lines:[]string) bool
+	{
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool or t.kind == TK.Float
+		{
+			v, ok = foldScalar(self, n)
+			if t.kind == TK.Float { v, ok = self.foldFloatConstantAs(n, t) }
+			if !ok
+			{
+				ret false
+			}
+			if t.kind == TK.Float { v = llvmFloat(v) }
+			append(lines, "@" + name + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " " + v)
+			ret true
+		}
+		if t.kind == TK.Str
+		{
+			// A mutable string global holds a pointer to an immortal pooled
+			// string; reassignment stores a new pointer and releases the old.
+			value, ok = FoldStaticString(n, self.constNodes)
+			if !ok { ret false }
+			l = strbytes(value).len()
+			append(lines, "@" + name + ".data = private unnamed_addr constant [" + (l + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+			append(lines, "@" + name + ".init = private constant %meh.str { i32 2147483647, ptr @" + name + ".data, i64 0, i64 " + l.str() + " }")
+			append(lines, "@" + name + " = " + self.mutableGlobalStorage() + "ptr @" + name + ".init")
+			ret true
+		}
+		ret false
+	}
+
+	// emitConsts emits every module const as an immutable global. The resolved
+	// type is read from the node's text2 annotation (set by the analyser).
+	fn emitConsts()
+	{
+		for i = 0; i < len(self.moduleConsts); i += 1
+		{
+			n = self.moduleConsts[i]
+			if n.text2 == ""
+			{
+				continue
+			}
+			t = self.typeFromTypeName(n.text2)
+			lines = new([]string)
+			policyName = RuntimePolicyName(n.text)
+			if RuntimePolicySource(n.source, self.stdlibSources["runtime"]) and (policyName == "runtimeDiagnosticsEnabled" or policyName == "runtimeLeakTrackingEnabled" or
+				(self.fixedWorkers > 0 and policyName == "coroFixedWorkerTotal") or
+				(self.race and policyName == "coroRaceEnabled"))
+			{
+				value = self.fixedWorkers.str()
+				if policyName == "runtimeDiagnosticsEnabled" { value = self.runtimeTelemetry.str() }
+				if policyName == "runtimeLeakTrackingEnabled" { value = (self.runtimeTelemetry or self.leakcheck).str() }
+				if policyName == "coroRaceEnabled" { value = "true" }
+				append(lines, "@" + "const." + n.text + " = private constant " + self.llvmType(t) + " " + value)
+				for j = 0; j < len(lines); j += 1 { append(self.globals, lines[j]) }
+				self.constGlobals[n.text] = "@const." + n.text
+				self.constTypes[n.text] = t
+				self.constValues[n.text] = value
+				continue
+			}
+			if !self.foldConst(n.parts[0], t, "const." + n.text, lines)
+			{
+				if t.kind == TK.Float
+				{
+					self.irError = "could not evaluate floating constant '" + n.text + "' at " + n.source + ":" + n.line.str()
+					ret
+				}
+				continue
+			}
+			for j = 0; j < len(lines); j += 1
+			{
+				append(self.globals, lines[j])
+			}
+			self.constGlobals[n.text] = "@const." + n.text
+			self.constTypes[n.text] = t
+			// Cache the scalar value so a constant can reference it flat.
+			if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool or t.kind == TK.Float
+			{
+				v, ok = foldScalar(self, n.parts[0])
+				if t.kind == TK.Float { v, ok = self.foldFloatConstantAs(n.parts[0], t) }
+				if ok
+				{
+					self.constValues[n.text] = v
+				}
+			}
+		}
+	}
+
+	// foldConst emits the IR global(s) for a constant expression of the given
+	// type under the given name. Data globals (list backing arrays, string
+	// bytes) are appended to lines too.
+	fn foldConst(n:Node, t:SType, name:string, lines:[]string) bool
+	{
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool
+		{
+			v, ok = foldScalar(self, n)
+			if !ok
+			{
+				ret false
+			}
+			append(lines, "@" + name + " = private constant " + self.llvmType(t) + " " + v)
+			ret true
+		}
+		if t.kind == TK.Float
+		{
+			v, ok = self.foldFloatConstantAs(n, t)
+			if !ok
+			{
+				ret false
+			}
+			append(lines, "@" + name + " = private constant " + self.llvmType(t) + " " + llvmFloat(v))
+			ret true
+		}
+		if t.kind == TK.Str
+		{
+			// The const global holds the meh.str struct value; references use
+			// its address directly (a string value is a pointer to the struct).
+			value, ok = FoldStaticString(n, self.constNodes)
+			if !ok { ret false }
+			l = strbytes(value).len()
+			append(lines, "@" + name + ".data = private unnamed_addr constant [" + (l + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+			append(lines, "@" + name + " = private constant %meh.str { i32 2147483647, ptr @" + name + ".data, i64 0, i64 " + l.str() + " }")
+			ret true
+		}
+		if t.kind == TK.List
+		{
+			element = self.typeFromTypeName(str(strbytes(t.name), 5, len(t.name) - 5))
+			items = new([]string)
+			ok = true
+			if n.kind == N.List
+			{
+				for i = 0; i < len(n.parts); i += 1
+				{
+					v, vok = foldScalar(self, n.parts[i])
+					if element.kind == TK.Float { v, vok = self.foldFloatConstantAs(n.parts[i], element) }
+					if !vok
+					{
+						ok = false
+					}
+					else
+					{
+						if element.kind == TK.Float { v = "bitcast (double " + llvmFloat(v) + " to i64)" }
+						append(items, "i64 " + v)
+					}
+				}
+			}
+			else if n.kind == N.New and StrHasPrefix(n.extra[0].text, "list:")
+			{
+				// Empty list literal.
+				ok = true
+			}
+			else
+			{
+				ok = false
+			}
+			if !ok
+			{
+				ret false
+			}
+			count = len(items)
+			if count == 0
+			{
+				append(lines, "@" + name + ".data = private constant [0 x i64] zeroinitializer")
+			}
+			else
+			{
+				joined = ""
+				for i = 0; i < len(items); i += 1
+				{
+					if i > 0
+					{
+						joined = joined + ", "
+					}
+					joined = joined + items[i]
+				}
+				append(lines, "@" + name + ".data = private constant [" + count.str() + " x i64] [" + joined + "]")
+			}
+			append(lines, "@" + name + " = private constant %meh.list { i32 2147483647, i64 " + count.str() + ", i64 " + count.str() + ", ptr getelementptr inbounds ([" + count.str() + " x i64], ptr @" + name + ".data, i64 0, i64 0) }")
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, hasInfo = self.structs[t.name]
+			if !hasInfo
+			{
+				ret false
+			}
+			fields = new([]string)
+			for i = 0; i < len(info.fields); i += 1
+			{
+				fld = info.fields[i]
+				fieldType = self.llvmType(fld.typ)
+				value = "zeroinitializer"
+				if n.kind == N.New and len(n.more) > 0
+				{
+					for j = 0; j < len(n.more); j += 1
+					{
+						me = n.more[j]
+						if len(me.parts) > 0 and me.parts[0].kind == N.Name and me.parts[0].text == fld.name
+						{
+							fv, fok = foldScalar(self, me.parts[1])
+							if fld.typ.kind == TK.Float { fv, fok = self.foldFloatConstantAs(me.parts[1], fld.typ) }
+							if fok
+							{
+								if fld.typ.kind == TK.Float { fv = llvmFloat(fv) }
+								value = fv
+							}
+						}
+					}
+				}
+				append(fields, fieldType + " " + value)
+			}
+			joined = ""
+			for i = 0; i < len(fields); i += 1
+			{
+				if i > 0
+				{
+					joined = joined + ", "
+				}
+				joined = joined + fields[i]
+			}
+			append(lines, "@" + name + " = private constant %" + t.name + " { " + joined + " }")
+			ret true
+		}
+		ret false
+	}
+
+
+	// ---- functions ----------------------------------------------------------
+
+}
+
+	fn foldScalar(g:IrGen, n:Node) string, bool
+	{
+		if n.boundGlobal != "" { ret "", false }
+		if n.kind == N.Group and len(n.parts) == 1 { ret foldScalar(g, n.parts[0]) }
+		enumValue, boundEnum = g.enumMemberValue(n)
+		if boundEnum { ret enumValue.str(), true }
+		if n.kind == N.RuneLit { ret DecodeRuneLiteral(n.text).str(), true }
+		if n.kind == N.IntLit
+		{
+			ret n.value.str(), true
+		}
+		if n.kind == N.FloatLit
+		{
+			ret n.text, true
+		}
+		if n.kind == N.BoolLit
+		{
+			if n.value != 0
+			{
+				ret "true", true
+			}
+			ret "false", true
+		}
+		if n.kind == N.Name
+		{
+			v, has = g.constValues[n.text]
+			if has
+			{
+				ret v, true
+			}
+			cn, isConst = g.constNodes[n.text]
+			if isConst and len(cn.parts) > 0
+			{
+				val, ok = foldScalar(g, cn.parts[0])
+				if ok
+				{
+					g.constValues[n.text] = val
+				}
+				ret val, ok
+			}
+			ret "", false
+		}
+		if n.kind == N.Member and len(n.parts) > 0 and n.parts[0].kind == N.Name
+		{
+			pkg = n.parts[0].text
+			if g.slotTypes[pkg] == nil and (pkg == g.moduleName or g.moduleLoaded(pkg))
+			{
+				cn, isConst = g.constNodes[n.text]
+				if isConst and len(cn.parts) > 0
+				{
+					val, ok = foldScalar(g, cn.parts[0])
+					if ok
+					{
+						g.constValues[n.text] = val
+					}
+					ret val, ok
+				}
+			}
+			ret "", false
+		}
+		if n.kind == N.Unary and len(n.parts) > 0
+		{
+			operand, ok = foldScalar(g, n.parts[0])
+			if !ok
+			{
+				ret "", false
+			}
+			if n.text == "-"
+			{
+				if StrHasPrefix(operand, "-") { ret Substring(operand, 1, len(operand) - 1), true }
+				ret "-" + operand, true
+			}
+			if n.text == "~"
+			{
+				v, vok = parseInt(operand)
+				if !vok
+				{
+					ret "", false
+				}
+				ret (-1 - v).str(), true
+			}
+			if n.text == "!"
+			{
+				if operand == "true"
+				{
+					ret "false", true
+				}
+				ret "true", true
+			}
+			ret "", false
+		}
+		if n.kind == N.Binary and len(n.parts) == 2
+		{
+			l, lok = foldScalar(g, n.parts[0])
+			r, rok = foldScalar(g, n.parts[1])
+			if !lok or !rok
+			{
+				ret "", false
+			}
+			if n.text == "+"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li + ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "-"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li - ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "*"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li * ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "/"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio and ri != 0
+				{
+					ret (li / ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "%"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio and ri != 0
+				{
+					ret (li % ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "&"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li & ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "|"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li | ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "^"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li ^ ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == "<<"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li << ri).str(), true
+				}
+				ret "", false
+			}
+			if n.text == ">>"
+			{
+				li, lio = parseInt(l)
+				ri, rio = parseInt(r)
+				if lio and rio
+				{
+					ret (li >> ri).str(), true
+				}
+				ret "", false
+			}
+			ret "", false
+		}
+		ret "", false
+	}

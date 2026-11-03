@@ -1,0 +1,236 @@
+@mod mehc
+@dot os
+@inc binary
+@inc ar
+@inc test
+
+fn sharedLibraryChecks(t:test.Tester, root:string, sharedPath:string, headerPath:string)
+{
+	cache = root + "/shared-records"
+	triple = "aarch64-apple-macos15.0"
+	key = identity("shared producer")
+	image = fileBytes(sharedPath); header = fileBytes(headerPath)
+	t.expect(artifactMatchesTarget(image, triple) and image[12] == 6, "real shared-library control is target-compatible MH_DYLIB")
+	out = root + "/libcache_shared.dylib"
+	outputHeader = root + "/cache_shared.h"
+	putBytes(out, image, 0o755); putBytes(outputHeader, header, 0o644)
+	resetFault(0)
+	owned = ownedRecord(key, image, header, bytes(0))
+	must(publishOwnedBuildCache(cache, "shared", owned, triple, true, false, false, buildCacheRecordDefaultLimit))
+	entry = buildCacheRecordPath(cache, "shared")
+	stored = readBuildCacheRecord(entry, key, buildCacheRecordDefaultLimit)
+	t.expect(stored != nil and binary.Equal(stored.artifact, image) and binary.Equal(stored.header, header), "shared-library publication includes its generated header")
+	for missing = [true, false]
+	{
+		if missing { must(Remove(outputHeader) == nil) }
+		else { prepare(outputHeader, "wrong shared header") }
+		prepare(out, "wrong shared image")
+		resetFault(0)
+		t.expect(cacheArtifactByIdentity(cache, "shared", out, key, triple, true, false, false, buildCacheRecordDefaultLimit, nil), "shared-library cache restores missing or tampered header")
+		t.expect(binary.Equal(fileBytes(out), image) and binary.Equal(fileBytes(outputHeader), header), "shared image and header both match committed generation")
+		info, e = StatInfo(out); must(e == nil)
+		t.equal(info.Permissions(), 0o755, "shared-library restoration retains executable permissions")
+	}
+	must(Remove(outputHeader) == nil)
+	resetFault(0)
+	t.expect(publishOwnedBuildCache(cache, "shared", owned, triple, true, false, false, buildCacheRecordDefaultLimit) and Creates == 0, "held header remains publishable after public header removal")
+	missingHeader = ownedRecord(key, image, bytes(0), bytes(0))
+	t.expect(!publishOwnedBuildCache(cache, "shared", missingHeader, triple, true, false, false, buildCacheRecordDefaultLimit) and Creates == 0 and sameRecord(readBuildCacheRecord(entry, key, buildCacheRecordDefaultLimit), stored), "missing owned header prevents replacement publication")
+	for absent = [true, false]
+	{
+		record = new BuildCacheRecord
+		record.identity = key; record.artifact = image
+		if !absent { record.header = header }
+		must(writeBuildCacheRecord(entry, record, buildCacheRecordDefaultLimit))
+		if !absent
+		{
+			corrupt = fileBytes(entry); corrupt[len(corrupt) - 1] = corrupt[len(corrupt) - 1] ^ 1
+			putBytes(entry, corrupt, 0o644)
+		}
+		prepare(out, "untouched shared image"); prepare(outputHeader, "untouched shared header")
+		resetFault(0)
+		t.expect(!cacheArtifactByIdentity(cache, "shared", out, key, triple, true, false, false, buildCacheRecordDefaultLimit, nil), "missing or corrupt cached shared header is a miss")
+		t.expect(Creates == 0 and Writes == 0 and binary.Equal(fileBytes(out), strbytes("untouched shared image")) and binary.Equal(fileBytes(outputHeader), strbytes("untouched shared header")), "invalid shared record does not change output or header")
+	}
+}
+
+fn fileBytes(path:string) []byte
+{
+	data, e = ReadfileBytes(path); must(e == nil); ret data
+}
+fn putBytes(path:string, data:[]byte, mode:int64)
+{
+	must(writeArtifactBytes(path, data, mode) == nil)
+}
+fn untouched(t:test.Tester, out:string)
+{
+	t.expect(binary.Equal(fileBytes(out), strbytes("untouched artifact")), "miss leaves artifact untouched")
+	t.expect(binary.Equal(fileBytes(out + ".s"), strbytes("untouched assembly")), "miss leaves assembly untouched")
+	t.expect(binary.Equal(fileBytes(Dir(out) + "/cache_fixture.h"), strbytes("untouched header")), "miss leaves header untouched")
+}
+fn callerChecks(t:test.Tester, root:string, imageA:string, imageB:string, archivePath:string, headerPath:string, assemblyPath:string)
+{
+	cache = root + "/records"
+	triple = "aarch64-apple-macos15.0"
+	key = identity("static producer")
+	archive = fileBytes(archivePath); header = fileBytes(headerPath); assembly = fileBytes(assemblyPath)
+	a = fileBytes(imageA); b = fileBytes(imageB)
+	t.expect(artifactMatchesTarget(a, triple) and artifactMatchesTarget(b, triple) and !binary.Equal(a, b), "real executable controls are distinct and target-compatible")
+	t.expect(artifactMatchesTarget(archive, triple), "real static archive is target-compatible")
+	out = root + "/cache_fixture.lib"
+	putBytes(out, archive, 0o644); putBytes(out + ".s", assembly, 0o644); putBytes(root + "/cache_fixture.h", header, 0o644)
+	owned = ownedRecord(key, archive, header, assembly)
+	must(publishOwnedBuildCache(cache, "library", owned, triple, true, true, true, buildCacheRecordDefaultLimit))
+	entry = buildCacheRecordPath(cache, "library")
+	stored = readBuildCacheRecord(entry, key, buildCacheRecordDefaultLimit)
+	t.expect(stored != nil and binary.Equal(stored.artifact, archive) and binary.Equal(stored.header, header) and binary.Equal(stored.assembly, assembly), "caller publishes artifact and both sidecars as one record")
+	prepare(out, "wrong archive"); prepare(out + ".s", "wrong assembly"); prepare(root + "/cache_fixture.h", "wrong header")
+	t.expect(cacheArtifactByIdentity(cache, "library", out, key, triple, true, true, true, buildCacheRecordDefaultLimit, nil), "one record restores artifact and both required sidecars")
+	t.expect(binary.Equal(fileBytes(out), archive) and binary.Equal(fileBytes(out + ".s"), assembly) and binary.Equal(fileBytes(root + "/cache_fixture.h"), header), "all restored bytes belong to the committed generation")
+	info, e = StatInfo(out); must(e == nil)
+	t.equal(info.Permissions(), 0o644, "restored archive mode")
+	resetFault(0)
+	must(publishOwnedBuildCache(cache, "library", owned, triple, true, true, true, buildCacheRecordDefaultLimit))
+	t.expect(Creates == 0 and Writes == 0 and Renames == 0, "unchanged caller publication performs no writes")
+	for mode = 0; mode < 5; mode += 1
+	{
+		record = new BuildCacheRecord
+		record.identity = key; record.artifact = archive; record.assembly = assembly; record.header = header
+		if mode == 0 { record.artifact = strbytes("not a target image") }
+		if mode == 1 { record.assembly = bytes(0) }
+		if mode == 2 { record.header = bytes(0) }
+		resetFault(0); must(writeBuildCacheRecord(entry, record, buildCacheRecordDefaultLimit))
+		if mode == 3
+		{
+			corrupt = fileBytes(entry); corrupt[len(corrupt) - 1] = corrupt[len(corrupt) - 1] ^ 1
+			putBytes(entry, corrupt, 0o644)
+		}
+		prepare(out, "untouched artifact"); prepare(out + ".s", "untouched assembly"); prepare(root + "/cache_fixture.h", "untouched header")
+		resetFault(0)
+		selectedKey = key; if mode == 4 { selectedKey = identity("different flags") }
+		t.expect(!cacheArtifactByIdentity(cache, "library", out, selectedKey, triple, true, true, true, buildCacheRecordDefaultLimit, nil), "invalid target, missing sidecar, corruption or identity mismatch is a miss")
+		t.expect(Creates == 0 and Writes == 0, "record is fully validated before any output changes")
+		untouched(t, out)
+	}
+	// Old independent files remain overwrite markers, never cache hits.
+	must(Remove(entry) == nil)
+	prepare(cache + "/library.key", key)
+	putBytes(cache + "/library.artifact", archive, 0o644)
+	resetFault(0)
+	t.expect(hasCacheKey(cache, "library"), "legacy key still permits rebuilding owned output")
+	t.expect(!cacheArtifactByIdentity(cache, "library", out, key, triple, true, true, true, buildCacheRecordDefaultLimit, nil), "legacy independent key and artifact are a miss")
+	untouched(t, out)
+	// Reproduce the earlier A/C failure at the actual publication boundary.
+	out = root + "/program"
+	resetFault(0); putBytes(out, a, 0o755)
+	keyA = identity("producer A"); keyB = identity("producer B")
+	ownedA = ownedRecord(keyA, a, bytes(0), bytes(0))
+	ownedB = ownedRecord(keyB, b, bytes(0), bytes(0))
+	must(publishOwnedBuildCache(cache, "program", ownedA, triple, false, false, false, buildCacheRecordDefaultLimit))
+	entry = buildCacheRecordPath(cache, "program")
+	old = readBuildCacheRecord(entry, keyA, buildCacheRecordDefaultLimit); must(old != nil)
+	t.expect(keyA != keyB, "producer generations have different identities")
+	putBytes(out, b, 0o755)
+	resetFault(6); ObservePath = entry; ObserveRecord = old
+	t.expect(!publishOwnedBuildCache(cache, "program", ownedB, triple, false, false, false, buildCacheRecordDefaultLimit), "injected publication failure is reported")
+	t.expect(Observations == 1 and SawOnlyOld and Warnings > 0, "failed final rename exposes only complete old A record")
+	t.expect(sameRecord(readBuildCacheRecord(entry, keyA, buildCacheRecordDefaultLimit), old) and readBuildCacheRecord(entry, keyB, buildCacheRecordDefaultLimit) == nil, "failed final rename preserves old identity and artifact together")
+	resetFault(0)
+	t.expect(cacheArtifactByIdentity(cache, "program", out, keyA, triple, false, false, false, buildCacheRecordDefaultLimit, nil), "old A record remains usable after publication failure")
+	result, e = Run([out])
+	t.expect(e == nil and len(result) >= 3 and result[2] == "17", "old A identity restores executable A, never mixed C")
+	t.expect(!cacheArtifactByIdentity(cache, "program", out, keyB, triple, false, false, false, buildCacheRecordDefaultLimit, nil), "uncommitted C identity remains a miss")
+	putBytes(out, b, 0o755)
+	resetFault(0); ObservePath = entry; ObserveRecord = old
+	must(publishOwnedBuildCache(cache, "program", ownedB, triple, false, false, false, buildCacheRecordDefaultLimit))
+	t.expect(Observations == 1 and SawOnlyOld, "reader immediately before successful final rename sees only A")
+	t.expect(readBuildCacheRecord(entry, keyA, buildCacheRecordDefaultLimit) == nil and readBuildCacheRecord(entry, keyB, buildCacheRecordDefaultLimit) != nil, "reader after final rename sees only C")
+	resetFault(0); must(Remove(out) == nil)
+	t.expect(cacheArtifactByIdentity(cache, "program", out, keyB, triple, false, false, false, buildCacheRecordDefaultLimit, nil), "new C record restores successfully")
+	result, e = Run([out])
+	t.expect(e == nil and len(result) >= 3 and result[2] == "23", "new C identity restores executable C")
+	info, e = StatInfo(out); must(e == nil)
+	t.equal(info.Permissions(), 0o755, "restored executable mode")
+}
+
+fn ownedRecord(key:string, image:[]byte, header:[]byte, assembly:[]byte) BuildCacheRecord
+{
+	record = new BuildCacheRecord
+	record.identity = key; record.artifact = image; record.header = header; record.assembly = assembly
+	ret record
+}
+
+fn artifactKindChecks(t:test.Tester, root:string, executable:string, shared:string, archivePath:string)
+{
+	triple = "aarch64-apple-macos15.0"; cache = root + "/kind-records"
+	archive = fileBytes(archivePath)
+	parsed, e = ar.Parse(archive); must(e == nil and len(parsed.members) > 0)
+	candidates = [fileBytes(executable), fileBytes(shared), archive, parsed.members[0].data]
+	for data = candidates { t.expect(artifactMatchesTarget(data, triple), "kind controls all match the target architecture") }
+	key = identity("kind producer"); entry = buildCacheRecordPath(cache, "kind")
+	out = root + "/kind_fixture.lib"; headerPath = root + "/kind_fixture.h"
+	header = strbytes("complete generated header"); assembly = strbytes("complete generated assembly")
+	for request = 0; request < 3; request += 1
+	{
+		library = request != 0; staticLibrary = request == 2
+		valid = ownedRecord(key, candidates[request], header, assembly)
+		for kind, data = candidates
+		{
+			resetFault(0); must(publishOwnedBuildCache(cache, "kind", valid, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit))
+			incoming = ownedRecord(key, data, header, assembly)
+			resetFault(0)
+			t.expect(publishOwnedBuildCache(cache, "kind", incoming, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit) == (kind == request), "publication checks the requested artifact kind")
+			if kind != request
+			{
+				t.expect(Creates == 0 and sameRecord(readBuildCacheRecord(entry, key, buildCacheRecordDefaultLimit), valid), "wrong-kind producer cannot replace the previous valid record")
+			}
+			// Simulate a complete old record with valid framing and digest but
+			// an incompatible image kind. Restoration must validate first.
+			must(writeBuildCacheRecord(entry, incoming, buildCacheRecordDefaultLimit))
+			prepare(out, "previous image"); prepare(headerPath, "previous header"); prepare(out + ".s", "previous assembly")
+			resetFault(0)
+			t.expect(cacheArtifactByIdentity(cache, "kind", out, key, triple, library, staticLibrary, true, buildCacheRecordDefaultLimit, nil) == (kind == request), "restoration checks the requested artifact kind")
+			if kind != request
+			{
+				t.expect(Creates == 0 and binary.Equal(fileBytes(out), strbytes("previous image")) and binary.Equal(fileBytes(headerPath), strbytes("previous header")) and binary.Equal(fileBytes(out + ".s"), strbytes("previous assembly")), "wrong-kind record cannot rewrite image or sidecars")
+			}
+			else { t.expect(binary.Equal(fileBytes(out), data), "matching-kind payload restores") }
+		}
+	}
+}
+
+fn restorationFailureChecks(t:test.Tester, root:string, archivePath:string, headerPath:string, assemblyPath:string)
+{
+	triple = "aarch64-apple-macos15.0"; cache = root + "/restore-records"
+	key = identity("restoration failures")
+	archive = fileBytes(archivePath); header = fileBytes(headerPath); assembly = fileBytes(assemblyPath)
+	owned = ownedRecord(key, archive, header, assembly)
+	resetFault(0); must(publishOwnedBuildCache(cache, "restore", owned, triple, true, true, true, buildCacheRecordDefaultLimit))
+	entry = buildCacheRecordPath(cache, "restore")
+	out = root + "/restore_fixture.lib"
+	paths = [out + ".s", root + "/restore_fixture.h", out]
+	old = [strbytes("previous assembly"), strbytes("previous header"), strbytes("previous image")]
+	fresh = [assembly, header, archive]
+	for boundary = [1, 3, 5, 7, 8, 9]
+	{
+		for position = 1; position <= 3; position += 1
+		{
+			resetFault(0); for i, path = paths { putBytes(path, old[i], 0o644) }
+			resetFault(boundary); OutputFaultAt = position
+			t.expect(!cacheArtifactByIdentity(cache, "restore", out, key, triple, true, true, true, buildCacheRecordDefaultLimit, nil), "output create/write/close/permission/rename failure is a cache miss")
+			t.expect(sameRecord(readBuildCacheRecord(entry, key, buildCacheRecordDefaultLimit), owned), "failed public restoration never changes the complete cache record")
+			for i, path = paths
+			{
+				data = fileBytes(path)
+				t.expect(binary.Equal(data, old[i]) or binary.Equal(data, fresh[i]), "public file always contains a whole old or restored payload")
+				if i == position - 1 { t.expect(binary.Equal(data, old[i]), "failed destination retains its previous payload") }
+			}
+			entries, e = Readdir(root); must(e == nil)
+			clean = true; for name = entries { if Contains(name, ".cache-tmp-") { clean = false } }
+			t.expect(clean, "failed restoration removes temporary output files")
+			resetFault(0)
+			t.expect(cacheArtifactByIdentity(cache, "restore", out, key, triple, true, true, true, buildCacheRecordDefaultLimit, nil), "complete record remains reusable after output failure")
+			for i, path = paths { t.expect(binary.Equal(fileBytes(path), fresh[i]), "retry restores every required output") }
+		}
+	}
+}

@@ -1,0 +1,197 @@
+@mod runtime
+
+// Coroutine tracing is an optional, bounded diagnostic facility. Its raw
+// buffers are deliberately outside the managed heap because events are
+// recorded from several workers while the scheduler is running.
+const coroTraceEventSize:int64 = 40
+const coroTraceDefaultCapacity:int64 = 1000000
+const coroTraceMaxCapacity:int64 = 10000000
+const coroTraceMaxRate:int64 = 1000000
+
+mut coroTraceEventCount:uint64 = 0
+mut coroTraceCapacity:int64 = 0
+mut coroTraceSampled:uint64 = 0
+mut coroTraceSampleIndex:uint64 = 0
+mut coroTraceDropped:uint64 = 0
+mut coroTraceSequenceValue:uint64 = 0
+mut coroTraceCounts:uint64 = 0
+mut coroTraceSampleRate:int64 = 1
+mut coroTraceEnabled:int64 = 0
+const CoroTraceSampledFlag:int64 = 2
+const CoroTraceDecisionFlag:int64 = 4
+
+fn coroTraceName(kind:int64) string
+{
+	if kind == 1 { ret "run" }
+	if kind == 2 { ret "park" }
+	if kind == 3 { ret "wake" }
+	if kind == 4 { ret "done" }
+	if kind == 5 { ret "enqueue" }
+	ret "unknown"
+}
+
+fn coroTraceSelected(coro:uint64) bool
+{
+	ret coro != uint(0) and
+		(rawLoad32(coro, CoroDescriptorFromSlabOffset) & CoroTraceSampledFlag) != 0
+}
+
+fn coroTraceChoose() bool
+{
+	sequence = rawAtomicAdd64(coroTraceSequenceValue, 1)
+	ret coroTraceSampleRate > 0 and sequence % coroTraceSampleRate == 0
+}
+
+fn coroTraceEmit(kind:int64, coro:uint64, value:uint64)
+{
+	if coroTraceEnabled == 0
+	{
+		ret
+	}
+	if coro == uint(0)
+	{
+		ret
+	}
+	// Slab-aligned descriptor identities select complete lifecycles without a
+	// contended process-wide counter or any descriptor layout change.
+	if !coroTraceSelected(coro)
+	{
+		ret
+	}
+	_ = rawAtomicAdd64(coroTraceEventCount, 1)
+	if kind >= 1 and kind <= 5
+	{
+		_ = rawAtomicAdd64(coroTraceCounts + uint(kind * 8), 1)
+	}
+	// Sampling must be decided before these comparatively expensive native
+	// calls. Every event for a selected descriptor is retained, allowing the
+	// report to correlate complete lifecycles and park/wake/run episodes.
+	now = runtimeMonotonic()
+	thread = runtimeThreadID()
+	_ = rawAtomicAdd64(coroTraceSampled, 1)
+	index:int64 = rawAtomicAdd64(coroTraceSampleIndex, 1) - 1
+	if index >= coroTraceCapacity
+	{
+		_ = rawAtomicAdd64(coroTraceDropped, 1)
+		ret
+	}
+	buffer = coroTraceBuffer()
+	rawStore64(buffer, index * coroTraceEventSize, int(now))
+	rawStore64(buffer, index * coroTraceEventSize + 8, int(coro))
+	rawStore64(buffer, index * coroTraceEventSize + 16, int(thread))
+	rawStore64(buffer, index * coroTraceEventSize + 24, int(value))
+	rawStore32(buffer, index * coroTraceEventSize + 32, uint(kind))
+}
+
+// Keep the event pointer in a separate accessor so the public state above can
+// remain counter-compatible with older trace consumers.
+mut coroTraceBufferAddress:uint64 = 0
+
+fn coroTraceBuffer() uint64
+{
+	ret coroTraceBufferAddress
+}
+
+fn coroTraceWriteLine(fd:int64, line:string)
+{
+	_, e = syscallWriteStr(fd, line)
+	_ = e
+}
+
+fn coroTraceWrite()
+{
+	if coroTraceBufferAddress == uint(0)
+	{
+		ret
+	}
+	coroTraceEnabled = 0
+	path, present = envGet("MEH_CORO_TRACE_OUTPUT")
+	if present and path != ""
+	{
+		fd, e = syscallOpenFd(path, "w", 0o644)
+		if e == nil
+		{
+			sampled = rawAtomicAdd64(coroTraceSampled, 0)
+			retained = sampled
+			if retained > coroTraceCapacity { retained = coroTraceCapacity }
+			coroTraceWriteLine(fd, "MEHCOROTRACE 3\n")
+			coroTraceWriteLine(fd, "events " + rawAtomicAdd64(coroTraceEventCount, 0).str() + "\n")
+			coroTraceWriteLine(fd, "sampled " + sampled.str() + "\n")
+			coroTraceWriteLine(fd, "retained " + retained.str() + "\n")
+			coroTraceWriteLine(fd, "sample_capacity " + coroTraceCapacity.str() + "\n")
+			coroTraceWriteLine(fd, "sample_rate " + coroTraceSampleRate.str() + "\n")
+			coroTraceWriteLine(fd, "dropped " + rawAtomicAdd64(coroTraceDropped, 0).str() + "\n")
+			for kind = 1; kind <= 5; kind += 1
+			{
+				coroTraceWriteLine(fd, "count " + coroTraceName(kind) + " " + rawAtomicAdd64(coroTraceCounts + uint(kind * 8), 0).str() + "\n")
+			}
+			for i = 0; i < retained; i += 1
+			{
+				address = coroTraceBufferAddress + uint(i * coroTraceEventSize)
+				time = rawLoad64(address, 0)
+				coroutine = rawLoad64(address, 8)
+				thread = rawLoad64(address, 16)
+				value = rawLoad64(address, 24)
+				kind = int(rawLoad32(address, 32))
+				coroTraceWriteLine(fd, "event " + time.str() + " " + coroTraceName(kind) + " " + coroutine.str() + " " + thread.str() + " " + value.str() + "\n")
+			}
+			_ = syscallClose(fd)
+		}
+		else
+		{
+			trapWrite("meh coroutine profiler: could not write '" + path + "'\n")
+		}
+	}
+	rawFree(coroTraceBufferAddress)
+	rawFree(coroTraceCounts)
+	rawFree(coroTraceSampled)
+	rawFree(coroTraceSampleIndex)
+	rawFree(coroTraceDropped)
+	rawFree(coroTraceEventCount)
+	rawFree(coroTraceSequenceValue)
+	coroTraceBufferAddress = 0
+	coroTraceCounts = 0
+	coroTraceCapacity = 0
+	coroTraceSequenceValue = 0
+}
+
+fn coroTraceStart()
+{
+	path, present = envGet("MEH_CORO_TRACE_OUTPUT")
+	if !present or path == ""
+	{
+		ret
+	}
+	capacity = coroTraceDefaultCapacity
+	value, hasValue = envGet("MEH_CORO_TRACE_MAX_EVENTS")
+	if hasValue
+	{
+		parsed, ok = parseInt(value)
+		if ok and parsed > 0 { capacity = parsed }
+	}
+	if capacity > coroTraceMaxCapacity { capacity = coroTraceMaxCapacity }
+	rate = 1
+	value, hasValue = envGet("MEH_CORO_TRACE_SAMPLE_RATE")
+	if hasValue
+	{
+		parsed, ok = parseInt(value)
+		if ok and parsed > 0 { rate = parsed }
+	}
+	if rate > coroTraceMaxRate { rate = coroTraceMaxRate }
+	coroTraceCapacity = capacity
+	coroTraceSampleRate = rate
+	coroTraceBufferAddress = rawAlloc(uint(capacity * coroTraceEventSize))
+	coroTraceCounts = rawAlloc(6 * 8)
+	coroTraceSampled = rawAlloc(8)
+	coroTraceSampleIndex = rawAlloc(8)
+	coroTraceDropped = rawAlloc(8)
+	coroTraceEventCount = rawAlloc(8)
+	coroTraceSequenceValue = rawAlloc(8)
+	for i = 0; i < 6; i += 1 { rawStore64(coroTraceCounts, i * 8, 0) }
+	rawStore64(coroTraceSampled, 0, 0)
+	rawStore64(coroTraceSampleIndex, 0, 0)
+	rawStore64(coroTraceDropped, 0, 0)
+	rawStore64(coroTraceEventCount, 0, 0)
+	rawStore64(coroTraceSequenceValue, 0, 0)
+	coroTraceEnabled = 1
+}

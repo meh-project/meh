@@ -1,0 +1,138 @@
+@mod pooka
+
+// A plan keeps measured sizes beside the validated tree. Postorder sizing and
+// parent-first writing use explicit work lists, without a nesting policy cap.
+class chunkNode
+{
+	chunk:Chunk
+	children:[]chunkNode
+	payload:uint64
+	size:uint64
+	at:int64
+	fn init() { self.children = new([]chunkNode) }
+}
+
+class chunkPlan
+{
+	layout:int64
+	roots:[]chunkNode
+	nodes:[]chunkNode
+	fn init() { self.roots = new([]chunkNode); self.nodes = new([]chunkNode) }
+}
+
+class chunkWalk
+{
+	node:chunkNode
+	child:int64
+}
+
+fn planNode(chunk:Chunk, plan:chunkPlan) chunkNode, error
+{
+	if chunk == nil or !chunkKindValid(chunk.kind, Freeform) { ret nil, pookaError("invalid chunk identifier") }
+	if chunkContainer(chunk.kind)
+	{
+		if len(chunk.data) != 0 { ret nil, pookaError("wrapper also contains leaf bytes") }
+	}
+	else if len(chunk.children) != 0 { ret nil, pookaError("leaf also contains children") }
+	length = len(strbytes(chunk.kind))
+	if length > 8 { plan.layout = Freeform }
+	else if length > 4 and plan.layout < Expanded { plan.layout = Expanded }
+	node = new chunkNode; node.chunk = chunk
+	ret node, nil
+}
+
+fn planChunks(chunks:[]Chunk, minimumLayout:int64) chunkPlan, error
+{
+	plan = new chunkPlan; plan.layout = minimumLayout
+	for root = chunks
+	{
+		node, e = planNode(root, plan)
+		if e != nil { ret nil, e }
+		append(plan.roots, node)
+		first = new chunkWalk; first.node = node
+		stack = [first]
+		depth:int64 = 0
+		for depth >= 0
+		{
+			frame = stack[depth]
+			if frame.child == len(frame.node.chunk.children)
+			{
+				append(plan.nodes, frame.node)
+				depth -= 1
+				continue
+			}
+			child = frame.node.chunk.children[frame.child]; frame.child += 1
+			// Shared subtrees are valid; only an ancestor forms a cycle.
+			for i = 0; i <= depth; i += 1
+			{
+				if stack[i].node.chunk == child { ret nil, pookaError("cyclic chunk wrappers") }
+			}
+			next, ne = planNode(child, plan)
+			if ne != nil { ret nil, ne }
+			append(frame.node.children, next)
+			walk = new chunkWalk; walk.node = next
+			depth += 1
+			if depth == len(stack) { append(stack, walk) } else { stack[depth] = walk }
+		}
+	}
+	ret plan, nil
+}
+
+fn measureChunks(plan:chunkPlan) uint64, error
+{
+	for
+	{
+		promote = false
+		for node = plan.nodes
+		{
+			payload = uint64(len(node.chunk.data))
+			for child = node.children
+			{
+				added, e = addSize(payload, child.size)
+				if e != nil { ret 0, e }
+				payload = added
+			}
+			node.payload = payload
+			if layoutForSize(plan.layout, payload) != plan.layout { promote = true }
+			size, e = chunkEncodedSize(chunkHeaderSize(node.chunk.kind, plan.layout), payload)
+			if e != nil { ret 0, e }
+			node.size = size
+		}
+		total:uint64 = 0
+		for root = plan.roots
+		{
+			added, e = addSize(total, root.size)
+			if e != nil { ret 0, e }
+			total = added
+		}
+		if promote or layoutForSize(plan.layout, total) != plan.layout
+		{
+			plan.layout = Expanded
+			continue
+		}
+		ret total, nil
+	}
+	ret 0, pookaError("unreachable chunk sizing state")
+}
+
+fn writeChunks(out:[]byte, at:int64, plan:chunkPlan)
+{
+	for root = plan.roots { root.at = at; at += int64(root.size) }
+	// Reverse postorder visits every parent before its children. Assigning
+	// offsets separately from data avoids recursion and repeated size scans.
+	for index = len(plan.nodes) - 1; index >= 0; index -= 1
+	{
+		node = plan.nodes[index]; chunk = node.chunk
+		header = chunkHeaderSize(chunk.kind, plan.layout)
+		idAt = node.at
+		if plan.layout == Freeform { out[idAt] = byte(len(strbytes(chunk.kind))); idAt += 1 }
+		copyBytes(out, idAt, strbytes(chunk.kind))
+		writeNumber(out, node.at + header - layoutWidth(plan.layout), layoutWidth(plan.layout), node.payload)
+		childAt = node.at + header
+		if chunkContainer(chunk.kind)
+		{
+			for child = node.children { child.at = childAt; childAt += int64(child.size) }
+		}
+		else { copyBytes(out, childAt, chunk.data) }
+	}
+}

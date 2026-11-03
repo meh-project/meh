@@ -1,0 +1,143 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot strings
+
+fn arm64BuildNativeProgram(s:Arm64State, code:[]arm64obj.Item, minOS:int64) arm64obj.Program, error
+{
+	if s == nil { ret nil, error("native ARM64 output requires module state") }
+	program = new arm64obj.Program; program.features = Arm64CodeFeatures
+	program.minOS = minOS
+	text = new arm64obj.OutputSection("__TEXT", "__text"); text.flags = 0x80000400; text.alignment = 2
+	for item = code { append(text.items, item) }
+	append(program.sections, text)
+	sections = new(map[string]arm64obj.OutputSection); sections["__TEXT/__text"] = text
+	fragments = new([]arm64obj.OutputSection)
+	for fragment = s.generatedSections { append(fragments, fragment) }
+	for fragment = s.dataSections { append(fragments, fragment) }
+	for fragment = fragments
+	{
+		if fragment == nil { ret nil, error("nil native ARM64 section fragment") }
+		key = fragment.segment + "/" + fragment.name
+		section = sections[key]
+		if section == nil
+		{
+			section = new arm64obj.OutputSection(fragment.segment, fragment.name)
+			section.flags = fragment.flags; section.alignment = fragment.alignment
+			sections[key] = section; append(program.sections, section)
+		}
+		if section.flags != fragment.flags { ret nil, error("conflicting native ARM64 section attributes: " + key) }
+		if fragment.alignment > section.alignment { section.alignment = fragment.alignment }
+		append(section.items, arm64obj.Align(fragment.alignment))
+		for item = fragment.items { append(section.items, item) }
+	}
+	declared = new(map[string]macho.Symbol)
+	declarations = new([]macho.Symbol)
+	for symbol = s.primarySymbols { append(declarations, symbol) }
+	for symbol = s.generatedSymbols { append(declarations, symbol) }
+	for symbol = s.dataSymbols { append(declarations, symbol) }
+	for symbol = declarations
+	{
+		if symbol == nil { ret nil, error("nil native ARM64 symbol declaration") }
+		if declared[symbol.name] != nil { ret nil, error("duplicate native ARM64 symbol: " + symbol.name) }
+		declared[symbol.name] = symbol; append(program.symbols, symbol)
+	}
+	labels = new(map[string]bool)
+	references = new(map[string]bool)
+	referenceNames = new([]string)
+	for section = program.sections
+	{
+		if section == nil { ret nil, error("nil native ARM64 output section") }
+		for item = section.items
+		{
+			if item == nil { ret nil, error("nil native ARM64 output item") }
+			if item.kind == arm64obj.ItemLabel
+			{
+				if labels[item.name] { ret nil, error("duplicate native ARM64 label: " + item.name) }
+				labels[item.name] = true
+				if !HasPrefix(item.name, "L") and declared[item.name] == nil
+				{
+					symbol = new macho.Symbol; symbol.name = item.name; symbol.kind = macho.SymbolSection
+					declared[symbol.name] = symbol; append(program.symbols, symbol)
+				}
+			}
+			if item.expression != nil
+			{
+				if !references[item.expression.symbol] { append(referenceNames, item.expression.symbol); references[item.expression.symbol] = true }
+				if len(item.expression.subtract) > 0 and !references[item.expression.subtract]
+				{
+					append(referenceNames, item.expression.subtract); references[item.expression.subtract] = true
+				}
+			}
+		}
+	}
+	for index, section = program.sections
+	{
+		anchored = false; needsAnchor = false
+		for item = section.items
+		{
+			if item.kind != arm64obj.ItemLabel { continue }
+			symbol = declared[item.name]
+			if symbol != nil and symbol.kind == macho.SymbolSection and (symbol.descriptor & 0x200) == 0 { anchored = true }
+			if !anchored and references[item.name] { needsAnchor = true }
+		}
+		if !needsAnchor { continue }
+		name = "l_meh_section_" + index.str()
+		for labels[name] or declared[name] != nil or references[name] { name += "_" }
+		symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection
+		declared[name] = symbol; append(program.symbols, symbol)
+		items = new([]arm64obj.Item); append(items, arm64obj.Label(name))
+		for item = section.items { append(items, item) }
+		section.items = items; labels[name] = true
+	}
+	for name = referenceNames
+	{
+		if labels[name] or declared[name] != nil { continue }
+		symbol = new macho.Symbol; symbol.name = name; symbol.external = true
+		declared[name] = symbol; append(program.symbols, symbol)
+	}
+	ret program, nil
+}
+
+// Assembly is an optional view of the same typed output, never an object input.
+fn arm64NativeProgramAssembly(program:arm64obj.Program) string, error
+{
+	if program == nil { ret "", error("nil native ARM64 program") }
+	pieces = [".subsections_via_symbols\n"]
+	for symbol = program.symbols
+	{
+		if symbol == nil { ret "", error("nil native ARM64 symbol declaration") }
+		if symbol.kind != macho.SymbolSection { continue }
+		declaration, err = arm64obj.FormatSectionDeclaration(symbol)
+		if err != nil { ret "", err }
+		append(pieces, declaration)
+	}
+	for section = program.sections
+	{
+		if section == nil { ret "", error("nil native ARM64 output section") }
+		if section.segment != "__TEXT" or section.name != "__text"
+		{
+			data, err = arm64obj.FormatDataSection(section)
+			if err != nil { ret "", err }
+			append(pieces, data); continue
+		}
+		if section.flags != 0x80000400 { ret "", error("unsupported native ARM64 text attributes") }
+		if section.alignment < 0 or section.alignment > 31 { ret "", error("invalid native ARM64 text alignment") }
+		append(pieces, ".section __TEXT,__text,regular,pure_instructions\n.p2align " + section.alignment.str() + ", 0\n")
+		for item = section.items
+		{
+			if item == nil { ret "", error("nil native ARM64 output item") }
+			if item.kind == arm64obj.ItemAlign
+			{
+				if item.alignment < 0 or item.alignment > 31 { ret "", error("invalid native ARM64 item alignment") }
+				append(pieces, ".p2align " + item.alignment.str() + ", 0\n"); continue
+			}
+			text, err = arm64obj.FormatCodeItem(item, program.features)
+			if err != nil { ret "", err }
+			if item.kind == arm64obj.ItemInstruction { append(pieces, "  ") }
+			append(pieces, text); append(pieces, "\n")
+		}
+	}
+	ret Join(pieces, ""), nil
+}

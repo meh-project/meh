@@ -1,0 +1,455 @@
+@mod png
+@inc image
+@inc io
+@inc zlib
+
+const pngMaxInt64:int64 = 9223372036854775807
+const pngErrorInput:string = "png: malformed input"
+const pngErrorFormat:string = "png: unsupported PNG format"
+const pngErrorDimensions:string = "png: invalid dimensions"
+const pngErrorOverflow:string = "png: dimensions overflow"
+const pngErrorLimit:string = "png: allocation limit must not be negative"
+const pngErrorLimitExceeded:string = "png: decode memory limit exceeded"
+const pngErrorCRC:string = "png: chunk CRC mismatch"
+const pngErrorChunk:string = "png: invalid chunk ordering"
+const pngErrorPixels:string = "png: invalid image data"
+const pngErrorNilImage:string = "png: image is nil"
+const pngErrorEmptyImage:string = "png: PNG does not represent empty images"
+const pngErrorShortWrite:string = "png: writer made no progress"
+
+struct pngHeader
+{
+	width:int64
+	height:int64
+	depth:int64
+	colourType:int64
+	interlace:int64
+	bitsPerPixel:int64
+	filterBytes:int64
+}
+
+struct pngFile
+{
+	header:pngHeader
+	palette:[]image.RGBA
+	paletteAlpha:[]byte
+	hasTransparency:bool
+	transparentGray:int64
+	transparentRed:int64
+	transparentGreen:int64
+	transparentBlue:int64
+	idat:[]byte
+	metadata:Metadata
+	metadataBytes:int64
+	animated:bool
+}
+
+fn pngEmptyFile() pngFile
+{
+	out = new pngFile
+	out.palette = new([]image.RGBA)
+	out.paletteAlpha = new([]byte)
+	out.idat = bytes(0)
+	out.metadata = new Metadata
+	out.metadataBytes = 0
+	out.animated = false
+	out.hasTransparency = false
+	out.transparentGray = -1
+	out.transparentRed = -1
+	out.transparentGreen = -1
+	out.transparentBlue = -1
+	ret out
+}
+
+fn pngHas(data:[]byte, offset:int64, count:int64) bool
+{
+	ret offset >= 0 and count >= 0 and offset <= len(data) and count <= len(data) - offset
+}
+
+fn pngCheckedAdd(left:int64, right:int64) int64, bool
+{
+	if left < 0 or right < 0 or left > pngMaxInt64 - right { ret 0, false }
+	ret left + right, true
+}
+
+fn pngCheckedMul(left:int64, right:int64) int64, bool
+{
+	if left < 0 or right < 0 { ret 0, false }
+	if left == 0 or right == 0 { ret 0, true }
+	if left > pngMaxInt64 / right { ret 0, false }
+	ret left * right, true
+}
+
+fn pngU32(data:[]byte, offset:int64) int64, error
+{
+	if !pngHas(data, offset, 4) { ret 0, error(pngErrorInput) }
+	ret (int(data[offset]) << 24) | (int(data[offset + 1]) << 16) | (int(data[offset + 2]) << 8) | int(data[offset + 3]), nil
+}
+
+fn pngU16(data:[]byte, offset:int64) int64, error
+{
+	if !pngHas(data, offset, 2) { ret 0, error(pngErrorInput) }
+	ret (int(data[offset]) << 8) | int(data[offset + 1]), nil
+}
+
+fn pngSignature(data:[]byte) bool
+{
+	ret len(data) >= 8 and data[0] == 137 and data[1] == 80 and data[2] == 78 and data[3] == 71 and data[4] == 13 and data[5] == 10 and data[6] == 26 and data[7] == 10
+}
+
+// pngCRC computes PNG's IEEE CRC-32 across the chunk type and data without
+// allocating a combined buffer.
+fn pngCRC(data:[]byte, typeOffset:int64, dataOffset:int64, count:int64) int64
+{
+	items = rawLoadPtr(rawAddr(data), 24)
+	crc:int64 = 0xFFFFFFFF
+	crc = meh_crc32_ieee_update(items + uint(typeOffset), 4, crc)
+	if count > 0
+	{
+		crc = meh_crc32_ieee_update(items + uint(dataOffset), count, crc)
+	}
+	ret (~crc) & 0xFFFFFFFF
+}
+
+fn pngType(data:[]byte, offset:int64, a:int64, b:int64, c:int64, d:int64) bool
+{
+	ret int(data[offset]) == a and int(data[offset + 1]) == b and int(data[offset + 2]) == c and int(data[offset + 3]) == d
+}
+
+fn pngLetter(value:int64) bool
+{
+	ret (value >= 65 and value <= 90) or (value >= 97 and value <= 122)
+}
+
+fn pngValidType(data:[]byte, offset:int64) bool
+{
+	if !pngHas(data, offset, 4) { ret false }
+	for i = 0; i < 4; i += 1
+	{
+		if !pngLetter(int(data[offset + i])) { ret false }
+	}
+	// The third type byte is reserved and must be uppercase.
+	ret int(data[offset + 2]) >= 65 and int(data[offset + 2]) <= 90
+}
+
+fn pngAncillary(data:[]byte, offset:int64) bool
+{
+	ret int(data[offset]) >= 97 and int(data[offset]) <= 122
+}
+
+fn pngAnimationChunk(data:[]byte, offset:int64) bool
+{
+	ret pngType(data, offset, 97, 99, 84, 76) or pngType(data, offset, 102, 99, 84, 76) or pngType(data, offset, 102, 100, 65, 84)
+}
+
+fn pngDepthAllowed(colourType:int64, depth:int64) bool
+{
+	if colourType == 0 { ret depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16 }
+	if colourType == 2 { ret depth == 8 or depth == 16 }
+	if colourType == 3 { ret depth == 1 or depth == 2 or depth == 4 or depth == 8 }
+	if colourType == 4 { ret depth == 8 or depth == 16 }
+	if colourType == 6 { ret depth == 8 or depth == 16 }
+	ret false
+}
+
+fn pngBitsPerPixel(colourType:int64, depth:int64) int64
+{
+	if colourType == 0 or colourType == 3 { ret depth }
+	if colourType == 2 { ret depth * 3 }
+	if colourType == 4 { ret depth * 2 }
+	if colourType == 6 { ret depth * 4 }
+	ret 0
+}
+
+fn pngParseHeader(data:[]byte) pngHeader, int64, error
+{
+	empty = new pngHeader
+	if !pngSignature(data) { ret empty, 0, error(pngErrorInput) }
+	if !pngHas(data, 8, 25) { ret empty, 0, error(pngErrorInput) }
+	length, e = pngU32(data, 8)
+	if e != nil or length != 13 or !pngType(data, 12, 73, 72, 68, 82)
+	{
+		ret empty, 0, error(pngErrorInput)
+	}
+	storedCRC, e = pngU32(data, 29)
+	if e != nil or pngCRC(data, 12, 16, 13) != storedCRC { ret empty, 0, error(pngErrorCRC) }
+	width, e = pngU32(data, 16)
+	if e != nil or width <= 0 or width > 2147483647 { ret empty, 0, error(pngErrorDimensions) }
+	height, e = pngU32(data, 20)
+	if e != nil or height <= 0 or height > 2147483647 { ret empty, 0, error(pngErrorDimensions) }
+	depth = int(data[24])
+	colourType = int(data[25])
+	if !pngDepthAllowed(colourType, depth) { ret empty, 0, error(pngErrorFormat) }
+	if data[26] != 0 or data[27] != 0 or (data[28] != 0 and data[28] != 1)
+	{
+		ret empty, 0, error(pngErrorFormat)
+	}
+	bits = pngBitsPerPixel(colourType, depth)
+	filterBytes = (bits + 7) / 8
+	if filterBytes < 1 { filterBytes = 1 }
+	out = new pngHeader
+	out.width = width
+	out.height = height
+	out.depth = depth
+	out.colourType = colourType
+	out.interlace = int(data[28])
+	out.bitsPerPixel = bits
+	out.filterBytes = filterBytes
+	ret out, 33, nil
+}
+
+fn pngParsePalette(out:pngFile, data:[]byte, offset:int64, count:int64) error
+{
+	if count == 0 or count % 3 != 0 or count > 768 { ret error(pngErrorFormat) }
+	entries = count / 3
+	if entries > (1 << out.header.depth) { ret error(pngErrorFormat) }
+	for i = 0; i < entries; i += 1
+	{
+		colour = new image.RGBA
+		colour.r = data[offset + i * 3]
+		colour.g = data[offset + i * 3 + 1]
+		colour.b = data[offset + i * 3 + 2]
+		colour.a = 255
+		append(out.palette, colour)
+		append(out.paletteAlpha, 255)
+	}
+	ret nil
+}
+
+fn pngParseTransparency(out:pngFile, data:[]byte, offset:int64, count:int64) error
+{
+	if out.header.colourType == 0
+	{
+		if count != 2 { ret error(pngErrorFormat) }
+		value, e = pngU16(data, offset)
+		if e != nil or value > pngSampleMaximum(out.header.depth) { ret error(pngErrorFormat) }
+		out.transparentGray = value
+		out.hasTransparency = true
+		ret nil
+	}
+	if out.header.colourType == 2
+	{
+		if count != 6 { ret error(pngErrorFormat) }
+		red, re = pngU16(data, offset)
+		green, ge = pngU16(data, offset + 2)
+		blue, be = pngU16(data, offset + 4)
+		maximum = pngSampleMaximum(out.header.depth)
+		if re != nil or ge != nil or be != nil or red > maximum or green > maximum or blue > maximum
+		{
+			ret error(pngErrorFormat)
+		}
+		out.transparentRed = red
+		out.transparentGreen = green
+		out.transparentBlue = blue
+		out.hasTransparency = true
+		ret nil
+	}
+	if out.header.colourType == 3
+	{
+		if count == 0 or count > len(out.palette) { ret error(pngErrorFormat) }
+		for i = 0; i < count; i += 1 { out.paletteAlpha[i] = data[offset + i] }
+		out.hasTransparency = true
+		ret nil
+	}
+	ret error(pngErrorFormat)
+}
+
+// pngParse validates a complete static PNG container and retains the IDAT
+// bytes for bounded zlib decoding. Ancillary metadata is added in metadata.meh.
+fn pngParse(data:[]byte, limit:int64) pngFile, error
+{
+	empty = pngEmptyFile()
+	if limit < 0 { ret empty, error(pngErrorLimit) }
+	header, pos, e = pngParseHeader(data)
+	if e != nil { ret empty, e }
+	out = pngEmptyFile()
+	out.header = header
+	seenPalette = false
+	seenTransparency = false
+	hadIDAT = false
+	idatClosed = false
+	for pos < len(data)
+	{
+		if !pngHas(data, pos, 12) { ret empty, error(pngErrorInput) }
+		count, ce = pngU32(data, pos)
+		if ce != nil { ret empty, error(pngErrorInput) }
+		typeOffset = pos + 4
+		dataOffset = pos + 8
+		crcOffset, ok = pngCheckedAdd(dataOffset, count)
+		if !ok { ret empty, error(pngErrorOverflow) }
+		next, ok = pngCheckedAdd(crcOffset, 4)
+		if !ok or next > len(data) { ret empty, error(pngErrorInput) }
+		if !pngValidType(data, typeOffset) { ret empty, error(pngErrorInput) }
+		storedCRC, ce = pngU32(data, crcOffset)
+		if ce != nil or pngCRC(data, typeOffset, dataOffset, count) != storedCRC
+		{
+			ret empty, error(pngErrorCRC)
+		}
+		isPalette = pngType(data, typeOffset, 80, 76, 84, 69)
+		isTransparency = pngType(data, typeOffset, 116, 82, 78, 83)
+		isIDAT = pngType(data, typeOffset, 73, 68, 65, 84)
+		isIEND = pngType(data, typeOffset, 73, 69, 78, 68)
+		if isIEND
+		{
+			if count != 0 or !hadIDAT or next != len(data) { ret empty, error(pngErrorChunk) }
+			if header.colourType == 3 and !seenPalette { ret empty, error(pngErrorChunk) }
+			ret out, nil
+		}
+		if isIDAT
+		{
+			if idatClosed { ret empty, error(pngErrorChunk) }
+			if header.colourType == 3 and !seenPalette { ret empty, error(pngErrorChunk) }
+			if len(out.idat) > limit - count { ret empty, error(pngErrorLimitExceeded) }
+			for i = 0; i < count; i += 1 { append(out.idat, data[dataOffset + i]) }
+			hadIDAT = true
+			pos = next
+			continue
+		}
+		if hadIDAT { idatClosed = true }
+		if isPalette
+		{
+			if seenPalette or hadIDAT or header.colourType == 0 or header.colourType == 4 { ret empty, error(pngErrorChunk) }
+			e = pngParsePalette(out, data, dataOffset, count)
+			if e != nil { ret empty, e }
+			seenPalette = true
+		}
+		else if isTransparency
+		{
+			if seenTransparency or hadIDAT or header.colourType == 4 or header.colourType == 6 { ret empty, error(pngErrorChunk) }
+			if header.colourType == 3 and !seenPalette { ret empty, error(pngErrorChunk) }
+			e = pngParseTransparency(out, data, dataOffset, count)
+			if e != nil { ret empty, e }
+			seenTransparency = true
+		}
+		else
+		{
+			if !pngAncillary(data, typeOffset) { ret empty, error(pngErrorFormat) }
+			if pngAnimationChunk(data, typeOffset)
+			{
+				if pngType(data, typeOffset, 97, 99, 84, 76) { out.animated = true }
+				pos = next
+				continue
+			}
+			if len(out.idat) > limit - out.metadataBytes { ret empty, error(pngErrorLimitExceeded) }
+			remaining = limit - len(out.idat) - out.metadataBytes
+			if count > remaining { ret empty, error(pngErrorLimitExceeded) }
+			charge, me = pngMetadataChunk(out.metadata, data, typeOffset, dataOffset, count, hadIDAT, remaining)
+			if me != nil { ret empty, me }
+			if charge < 0 or charge > remaining { ret empty, error(pngErrorLimitExceeded) }
+			out.metadataBytes = out.metadataBytes + charge
+		}
+		pos = next
+	}
+	ret empty, error(pngErrorChunk)
+}
+
+fn pngSampleMaximum(depth:int64) int64
+{
+	if depth == 16 { ret 65535 }
+	ret (1 << depth) - 1
+}
+
+fn pngRowBytes(width:int64, bitsPerPixel:int64) int64, bool
+{
+	bits, ok = pngCheckedMul(width, bitsPerPixel)
+	if !ok { ret 0, false }
+	bits, ok = pngCheckedAdd(bits, 7)
+	if !ok { ret 0, false }
+	ret bits / 8, true
+}
+
+fn pngPassStartX(pass:int64) int64
+{
+	if pass == 0 { ret 0 }
+	if pass == 1 { ret 4 }
+	if pass == 2 { ret 0 }
+	if pass == 3 { ret 2 }
+	if pass == 4 { ret 0 }
+	if pass == 5 { ret 1 }
+	ret 0
+}
+
+fn pngPassStartY(pass:int64) int64
+{
+	if pass == 0 { ret 0 }
+	if pass == 1 { ret 0 }
+	if pass == 2 { ret 4 }
+	if pass == 3 { ret 0 }
+	if pass == 4 { ret 2 }
+	if pass == 5 { ret 0 }
+	ret 1
+}
+
+fn pngPassStepX(pass:int64) int64
+{
+	if pass == 0 { ret 8 }
+	if pass == 1 { ret 8 }
+	if pass == 2 { ret 4 }
+	if pass == 3 { ret 4 }
+	if pass == 4 { ret 2 }
+	if pass == 5 { ret 2 }
+	if pass == 6 { ret 1 }
+	ret 2
+}
+
+fn pngPassStepY(pass:int64) int64
+{
+	if pass == 0 { ret 8 }
+	if pass == 1 { ret 8 }
+	if pass == 2 { ret 8 }
+	if pass == 3 { ret 4 }
+	if pass == 4 { ret 4 }
+	if pass == 5 { ret 2 }
+	ret 2
+}
+
+fn pngPassSize(size:int64, start:int64, step:int64) int64
+{
+	if size <= start { ret 0 }
+	ret (size - start + step - 1) / step
+}
+
+fn pngExpectedData(header:pngHeader) int64, error
+{
+	if header.interlace == 0
+	{
+		row, ok = pngRowBytes(header.width, header.bitsPerPixel)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		row, ok = pngCheckedAdd(row, 1)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		out, ok = pngCheckedMul(row, header.height)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		ret out, nil
+	}
+	total:int64 = 0
+	for pass = 0; pass < 7; pass += 1
+	{
+		width = pngPassSize(header.width, pngPassStartX(pass), pngPassStepX(pass))
+		height = pngPassSize(header.height, pngPassStartY(pass), pngPassStepY(pass))
+		if width == 0 or height == 0 { continue }
+		row, ok = pngRowBytes(width, header.bitsPerPixel)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		row, ok = pngCheckedAdd(row, 1)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		amount, ok = pngCheckedMul(row, height)
+		if !ok or total > pngMaxInt64 - amount { ret 0, error(pngErrorOverflow) }
+		total += amount
+	}
+	ret total, nil
+}
+
+fn pngLargestRow(header:pngHeader) int64, error
+{
+	largest:int64 = 0
+	passes:int64 = 1
+	if header.interlace != 0 { passes = 7 }
+	for pass = 0; pass < passes; pass += 1
+	{
+		width = header.width
+		if header.interlace != 0 { width = pngPassSize(header.width, pngPassStartX(pass), pngPassStepX(pass)) }
+		row, ok = pngRowBytes(width, header.bitsPerPixel)
+		if !ok { ret 0, error(pngErrorOverflow) }
+		if row > largest { largest = row }
+	}
+	ret largest, nil
+}

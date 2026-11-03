@@ -1,0 +1,83 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// Vectorise only independent numeric maps. Scalar tails and every failed
+// length/overlap check re-enter the original loop, preserving its checks and
+// error order. Reductions, float32's widened list words and checked arithmetic
+// deliberately retain scalar lowering.
+fn arm64NeonMapPrefixCode(n:Node, s:Arm64State) Arm64Code
+{
+	if !s.vectorLoops or s.statementBindings or s.usesCoroutines or s.currentSignature == nil or
+		s.currentSignature.unsafe or s.currentSignature.naked or s.currentSignature.noreturn or
+		len(s.scalarRegisters) != 0 or len(s.floatRegisters) != 0 or
+		n.flag or len(n.parts) != 1 or len(n.extra) != 1 or len(n.more) != 1 or len(n.tail) != 1 { ret nil }
+	init = n.parts[0]; update = n.more[0]; condition = n.extra[0]; body = n.tail[0]
+	if init.boundGlobal != "" { ret nil }
+	if init.kind != N.VarDecl or len(init.parts) != 1 or init.parts[0].kind != N.IntLit or init.parts[0].value != 0 or
+		update.kind != N.Compound or update.text != "+" or len(update.parts) != 2 or
+		update.parts[0].kind != N.Name or update.parts[0].text != init.text or
+		update.parts[1].kind != N.IntLit or update.parts[1].value != 1 or
+		condition.kind != N.Binary or condition.text != "<" or len(condition.parts) != 2 or
+		condition.parts[0].kind != N.Name or condition.parts[0].text != init.text or
+		body.kind != N.Assign or len(body.parts) != 2 { ret nil }
+	indexType = arm64LocalNodeType(init, s)
+	if update.parts[0].boundGlobal != "" or condition.parts[0].boundGlobal != "" { ret nil }
+	if indexType == nil or indexType.kind != TK.Int or indexType.width != 64 { ret nil }
+	target = body.parts[0]; expression = body.parts[1]; bound = condition.parts[1]
+	if target.kind != N.Index or len(target.parts) != 2 or target.parts[0].kind != N.Name or
+		target.parts[1].kind != N.Name or target.parts[1].text != init.text or
+		expression.kind != N.Binary or len(expression.parts) != 2 or
+		bound.kind != N.Call or bound.text != "len" or len(bound.parts) != 1 or
+		bound.parts[0].kind != N.Name or bound.parts[0].text != target.parts[0].text { ret nil }
+	source = expression.parts[0]; scalar = expression.parts[1]
+	if source.kind != N.Index or len(source.parts) != 2 or source.parts[0].kind != N.Name or
+		source.parts[1].kind != N.Name or source.parts[1].text != init.text { ret nil }
+	if target.parts[1].boundGlobal != "" or source.parts[1].boundGlobal != "" or bound.parts[0].boundGlobal != "" { ret nil }
+	destinationType = arm64LocalNodeType(target.parts[0], s); sourceType = arm64LocalNodeType(source.parts[0], s)
+	if destinationType == nil or sourceType == nil or destinationType.kind != TK.List or sourceType.kind != TK.List { ret nil }
+	element = arm64ListElementFor(destinationType, s); input = arm64ListElementFor(sourceType, s)
+	if element.width != 64 or input.width != 64 or element.kind != input.kind { ret nil }
+	opcode = int64(0)
+	if element.kind == TK.Float
+	{
+		match expression.text
+		{
+			case "+": opcode = arm64.VFADD
+			case "-": opcode = arm64.VFSUB
+			case "*": opcode = arm64.VFMUL
+			case "/": opcode = arm64.VFDIV
+		}
+		if scalar.kind != N.FloatLit and scalar.kind != N.Name { ret nil }
+	}
+	else if element.kind == TK.Int or element.kind == TK.UInt
+	{
+		match expression.text
+		{
+			case "&": opcode = arm64.VAND
+			case "|": opcode = arm64.VORR
+			case "^": opcode = arm64.VEOR
+			case "+": if element.kind == TK.UInt { opcode = arm64.VADD }
+			case "-": if element.kind == TK.UInt { opcode = arm64.VSUB }
+		}
+		if scalar.kind != N.IntLit and scalar.kind != N.Name { ret nil }
+	}
+	if opcode == 0 { ret nil }
+	if scalar.kind == N.Name
+	{
+		t = arm64LocalNodeType(scalar, s)
+		if scalar.text == init.text or t == nil or t.kind != element.kind or t.width != 64 { ret nil }
+	}
+	// The loop's block binding must refer to these exact homes.
+	scope = s.blockScopes[n.text2 + ".body"]
+	if scope == nil { ret nil }
+	for name = [init.text, target.parts[0].text, source.parts[0].text]
+	{
+		slot, found = scope.locals[name]
+		if !found or slot != arm64Slot(s, name) { ret nil }
+	}
+	fallback = arm64Label(s); ready = arm64Label(s); loop = arm64Label(s)
+	code = arm64ExpressionCode(scalar, s, 1)
+	prefix = arm64NeonMapBodyCode(opcode, arm64Slot(s, target.parts[0].text), arm64Slot(s, source.parts[0].text), arm64Slot(s, init.text), fallback, ready, loop, s)
+	ret arm64CodeJoin([code, prefix])
+}

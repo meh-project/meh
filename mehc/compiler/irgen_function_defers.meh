@@ -1,0 +1,128 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	// Flags start in the entry block, including sites in unentered branches.
+	fn prepareFunctionDefers(statements:[]Node)
+	{
+		self.fnDeferHolds = new(map[string]DeferredOwnedSlot)
+		for statement = statements { self.collectFunctionDefer(statement) }
+	}
+
+	fn collectFunctionDefer(n:Node)
+	{
+		if n.kind == N.Function or n.kind == N.Method or n.kind == N.Lambda { ret }
+		if n.kind == N.Defer
+		{
+			if n.flag { ret }
+			entry = new DeferredStatement
+			entry.node = n
+			entry.activeSlot = self.temp()
+			self.emit("  " + entry.activeSlot + " = alloca i1, align 1")
+			self.emit("  store i1 false, ptr " + entry.activeSlot + ", align 1")
+			append(self.fnDefers, entry)
+			ret
+		}
+		for child = n.parts { self.collectFunctionDefer(child) }
+		for child = n.extra { self.collectFunctionDefer(child) }
+		for child = n.more { self.collectFunctionDefer(child) }
+		for child = n.tail { self.collectFunctionDefer(child) }
+	}
+
+	fn functionDefer(n:Node) DeferredStatement
+	{
+		for entry = self.fnDefers { if entry.node == n { ret entry } }
+		ret nil
+	}
+
+	fn holdFunctionDeferBindings(n:Node)
+	{
+		if self.currentOwnership == "manual" or len(self.scopeStack) == 0 or len(self.loopStack) > 0 { ret }
+		visible = new(map[string]bool)
+		for name, slot = self.slots { visible[name] = true }
+		for name = DeferReferencedNames(n, visible, self.structs)
+		{
+			slot = self.slots[name]
+			if self.scopeStack[0].slots[name] == slot { continue }
+			owned = false
+			for local = self.managed { if self.slots[local] == slot { owned = true } }
+			for i = 1; i < len(self.scopeStack); i += 1
+			{
+				scope = self.scopeStack[i]
+				for local = scope.managed { if scope.slots[local] == slot { owned = true } }
+			}
+			if !owned { continue }
+			hold = self.fnDeferHolds[slot]
+			if hold == nil
+			{
+				hold = new DeferredOwnedSlot
+				hold.slot = slot
+				hold.typ = self.slotTypes[name]
+				hold.activeSlot = self.temp()
+				self.emit("  " + hold.activeSlot + " = alloca i1, align 1")
+				self.fnDeferHolds[slot] = hold
+			}
+			self.emit("  store i1 true, ptr " + hold.activeSlot + ", align 1")
+		}
+	}
+
+	// Captured slots are discovered during emission; initialise their flags
+	// after all allocas have been hoisted, before any entry-block user code.
+	fn initialiseFunctionDeferHolds()
+	{
+		if len(self.fnDeferHolds) == 0 { ret }
+		lines = new([]string)
+		inEntry = false
+		initialised = false
+		for line = self.fnOut
+		{
+			if inEntry and !initialised and !self.isAllocaLine(line)
+			{
+				for slot, hold = self.fnDeferHolds
+				{
+					append(lines, "  store i1 false, ptr " + hold.activeSlot + ", align 1")
+				}
+				initialised = true
+			}
+			append(lines, line)
+			if line == "entry:" { inEntry = true }
+		}
+		self.fnOut = lines
+	}
+
+	fn releaseDeferredScopeSlot(slot:string, typ:SType)
+	{
+		hold = self.fnDeferHolds[slot]
+		if hold == nil { self.emitSlotRelease(slot, typ); ret }
+		active = self.temp()
+		self.emit("  " + active + " = load i1, ptr " + hold.activeSlot + ", align 1")
+		release = self.newLabel("defer.scope.release")
+		done = self.newLabel("defer.scope.done")
+		self.emit("  br i1 " + active + ", label %" + done + ", label %" + release)
+		self.emitBlock(release)
+		self.emitSlotRelease(slot, typ)
+		self.emit("  br label %" + done)
+		self.emitBlock(done)
+		hold.closed = true
+	}
+
+	fn releaseClosedDeferredSlots(released:map[string]bool)
+	{
+		for slot, hold = self.fnDeferHolds
+		{
+			if !hold.closed { continue }
+			active = self.temp()
+			self.emit("  " + active + " = load i1, ptr " + hold.activeSlot + ", align 1")
+			release = self.newLabel("defer.owner.release")
+			done = self.newLabel("defer.owner.done")
+			self.emit("  br i1 " + active + ", label %" + release + ", label %" + done)
+			self.emitBlock(release)
+			self.emit("  store i1 false, ptr " + hold.activeSlot + ", align 1")
+			self.emitSlotRelease(slot, hold.typ)
+			self.emit("  br label %" + done)
+			self.emitBlock(done)
+			released[slot] = true
+		}
+	}
+}

@@ -1,0 +1,200 @@
+@mod crypto
+
+// Private arithmetic uses radix 2^16, fixed public widths and masked
+// selection. Values passed to a modular operation are reduced. These helpers
+// are separate from the variable-time BigInt verification implementation.
+const privateLimbMask:uint64 = 65535
+
+fn privateWords(width:int64) []uint64
+{
+	out = new([]uint64)
+	for i = 0; i < width; i += 1 { append(out, uint(0)) }
+	ret out
+}
+
+fn privateNonzero(value:uint64) uint64
+{
+	ret (value | (uint(0) - value)) >> uint(63)
+}
+
+fn privateIsZero(value:[]uint64) uint64
+{
+	bits:uint64 = 0
+	for i = 0; i < len(value); i += 1 { bits = bits | value[i] }
+	ret privateNonzero(bits) ^ uint(1)
+}
+
+// Select b for bit 1, a for bit 0. No secret controls an address or branch.
+fn privateSelect(a:[]uint64, b:[]uint64, bit:uint64) []uint64
+{
+	mask = uint(0) - bit
+	out = privateWords(len(a))
+	for i = 0; i < len(a); i += 1 { out[i] = a[i] ^ ((a[i] ^ b[i]) & mask) }
+	ret out
+}
+
+fn privateSubtract(a:[]uint64, b:[]uint64) []uint64, uint64
+{
+	out = privateWords(len(a))
+	borrow:uint64 = 0
+	for i = 0; i < len(a); i += 1
+	{
+		difference = a[i] - b[i] - borrow
+		out[i] = difference & privateLimbMask
+		borrow = difference >> uint(63)
+	}
+	ret out, borrow
+}
+
+fn privateFromBytes(data:[]byte, width:int64, little:bool) []uint64
+{
+	out = privateWords(width)
+	for i = 0; i < len(data); i += 1
+	{
+		position = i
+		if !little { position = len(data) - i - 1 }
+		if position < width * 2 { out[position / 2] = out[position / 2] | (uint(data[i]) << uint((position % 2) * 8)) }
+	}
+	ret out
+}
+
+fn privateBytes(value:[]uint64, size:int64, little:bool) []byte
+{
+	out = bytes(size)
+	for i = 0; i < size; i += 1
+	{
+		position = i
+		if !little { position = size - i - 1 }
+		out[position] = lowByte(value[i / 2] >> uint((i % 2) * 8))
+	}
+	ret out
+}
+
+fn privateProduct(a:[]uint64, b:[]uint64) []uint64
+{
+	out = privateWords(len(a) + len(b))
+	for i = 0; i < len(a); i += 1
+	{
+		carry:uint64 = 0
+		for j = 0; j < len(b); j += 1
+		{
+			v = out[i + j] + a[i] * b[j] + carry
+			out[i + j] = v & privateLimbMask
+			carry = v >> uint(16)
+		}
+		out[i + len(b)] = carry
+	}
+	ret out
+}
+
+class PrivateModulus
+{
+	modulus:[]uint64
+	width:int64
+	inverseLow:uint64
+	rSquared:[]uint64
+	one:[]uint64
+	fn init(modulus:[]uint64)
+	{
+		self.modulus = modulus
+		self.width = len(modulus)
+		inverse:uint64 = 1
+		for i = 0; i < 4; i += 1 { inverse = (inverse * (uint(2) - modulus[0] * inverse)) & privateLimbMask }
+		self.inverseLow = (uint(0) - inverse) & privateLimbMask
+		power = privateWords(self.width); power[0] = 1
+		for i = 0; i < self.width * 32; i += 1 { power = self.add(power, power) }
+		self.rSquared = power
+		unit = privateWords(self.width); unit[0] = 1
+		self.one = self.encode(unit)
+	}
+	fn add(a:[]uint64, b:[]uint64) []uint64
+	{
+		out = privateWords(self.width)
+		carry:uint64 = 0
+		for i = 0; i < self.width; i += 1
+		{
+			v = a[i] + b[i] + carry
+			out[i] = v & privateLimbMask
+			carry = v >> uint(16)
+		}
+		reduced, borrow = privateSubtract(out, self.modulus)
+		ret privateSelect(reduced, out, borrow & (carry ^ uint(1)))
+	}
+	fn sub(a:[]uint64, b:[]uint64) []uint64
+	{
+		out, borrow = privateSubtract(a, b)
+		mask = uint(0) - borrow
+		carry:uint64 = 0
+		for i = 0; i < self.width; i += 1
+		{
+			v = out[i] + (self.modulus[i] & mask) + carry
+			out[i] = v & privateLimbMask
+			carry = v >> uint(16)
+		}
+		ret out
+	}
+	fn mul(a:[]uint64, b:[]uint64) []uint64
+	{
+		work = privateProduct(a, b)
+		append(work, uint(0))
+		for i = 0; i < self.width; i += 1
+		{
+			factor = (work[i] * self.inverseLow) & privateLimbMask
+			carry:uint64 = 0
+			for j = 0; j < self.width; j += 1
+			{
+				v = work[i + j] + factor * self.modulus[j] + carry
+				work[i + j] = v & privateLimbMask
+				carry = v >> uint(16)
+			}
+			for j = i + self.width; j <= self.width * 2; j += 1
+			{
+				v = work[j] + carry
+				work[j] = v & privateLimbMask
+				carry = v >> uint(16)
+			}
+		}
+		out = privateWords(self.width)
+		for i = 0; i < self.width; i += 1 { out[i] = work[i + self.width] }
+		reduced, borrow = privateSubtract(out, self.modulus)
+		ret privateSelect(reduced, out, borrow & (privateNonzero(work[self.width * 2]) ^ uint(1)))
+	}
+	fn encode(value:[]uint64) []uint64 { ret self.mul(value, self.rSquared) }
+	fn decode(value:[]uint64) []uint64
+	{
+		unit = privateWords(self.width); unit[0] = 1
+		ret self.mul(value, unit)
+	}
+	fn pow(value:[]uint64, exponent:[]uint64) []uint64
+	{
+		out = self.one
+		for bit = len(exponent) * 16 - 1; bit >= 0; bit -= 1
+		{
+			squared = self.mul(out, out)
+			product = self.mul(squared, value)
+			selected = (exponent[bit / 16] >> uint(bit % 16)) & uint(1)
+			out = privateSelect(squared, product, selected)
+		}
+		ret out
+	}
+	// The modulus must be prime. The exponent schedule includes every bit.
+	fn inverse(value:[]uint64) []uint64
+	{
+		two = privateWords(self.width); two[0] = 2
+		exponent, _ = privateSubtract(self.modulus, two)
+		ret self.pow(value, exponent)
+	}
+	fn reduce(value:[]uint64) []uint64
+	{
+		out = privateWords(self.width)
+		unit = privateWords(self.width); unit[0] = 1
+		for bit = len(value) * 16 - 1; bit >= 0; bit -= 1
+		{
+			doubled = self.add(out, out)
+			incremented = self.add(doubled, unit)
+			selected = (value[bit / 16] >> uint(bit % 16)) & uint(1)
+			out = privateSelect(doubled, incremented, selected)
+		}
+		ret out
+	}
+}

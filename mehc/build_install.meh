@@ -1,0 +1,1190 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+@dot json
+@inc http
+@inc binary
+
+// build_install: `mehc install` (or the repository bootstrap spelling
+// `mehc build install`) builds a project (via its mehkfile when
+// present) and installs or packages the result using the layout the project
+// declares: the binaries and libraries, the assets copied from the host and
+// the downloads fetched and checksum-verified, to the prefix. Ordinary user
+// installs use ~/bin when it exists, otherwise ~/.local/bin; compiler installs
+// use the contained ~/.local/meh root. Root installs use /usr/local/meh. A
+// declarative project can independently override binary, library and share
+// category roots.
+
+// cmdInstall builds dir and installs it. dir defaults to the current
+// directory.
+
+fn safeInstallDestination(path:string) bool
+{
+	bs = strbytes(path)
+	if len(bs) == 0 or bs[0] == 47 or bs[0] == 92
+	{
+		ret false
+	}
+	start = 0
+	for i = 0; i <= len(bs); i += 1
+	{
+		if i == len(bs) or bs[i] == 47 or bs[i] == 92
+		{
+			part = str(bs, start, i - start)
+			match part
+			{
+				case "..", "": ret false
+				default: {}
+			}
+			start = i + 1
+		}
+	}
+	ret true
+}
+// Keep the compiler source plan single-target for self-builds using -o.
+// Distribution commands use the repository plan, which also owns the tools.
+fn compilerDistributionDir(dir:string) string
+{
+	canonical, e = AbsPath(dir)
+	if e == nil and Base(canonical) == "mehc" and isCompilerProject(canonical) and Exists(Dir(canonical) + "/mehkfile")
+	{
+		ret Dir(canonical)
+	}
+	ret dir
+}
+
+fn cmdInstall(dir:string, o:BuildOptions) int64
+{
+	o = prepareBuildTarget(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	if len(dir) == 0
+	{
+		dir = "."
+		// The compiler repository keeps the working mehkfile in mehc/. This
+		// makes the documented from-scratch sequence end with `mehc install`
+		// while retaining the normal current-directory default elsewhere.
+		if !Exists(dir + "/mehkfile") and Exists(dir + "/mehc/mehkfile") and Isdir(dir + "/stdlib")
+		{
+			dir = dir + "/mehc"
+		}
+	}
+	dir = compilerDistributionDir(dir)
+	if !Isdir(dir)
+	{
+		diagnosticMessage("error: no such directory '" + dir + "'")
+		ret 1
+	}
+	if !Exists(dir + "/mehkfile")
+	{
+		diagnosticMessage("error: no mehkfile found in '" + dir + "'")
+		ret 1
+	}
+	graph = NewNull()
+	if Exists(dir + "/mehkfile")
+	{
+		graph, gok = mehkGraph(dir + "/mehkfile", o)
+		if !gok
+		{
+			ret 1
+		}
+	}
+	hasTargets = graph.Get("binaries").IsArray() and graph.Get("binaries").Len() > 0
+	hasTargets = hasTargets or (graph.Get("libraries").IsArray() and graph.Get("libraries").Len() > 0)
+	if graph.Get("projects").IsArray()
+	{
+		for i = 0; i < graph.Get("projects").Len(); i += 1
+		{
+			if graph.Get("projects").At(i).Get("targets").IsArray() and graph.Get("projects").At(i).Get("targets").Len() > 0 { hasTargets = true }
+		}
+	}
+	// Build first so a stale binary is never installed, unless an explicit -o
+	// names an already-built artifact to install. cmdBuild mutates o.output,
+	// so the user's override is restored afterwards.
+	savedOutput = o.output
+	handoff, hasHandoff = Getenv("MEHK_BOOTSTRAP_HANDOFF")
+	if hasTargets and (len(o.output) == 0 or !Exists(o.output))
+	{
+		buildOptions = cloneBuildOptions(o)
+		// Stage 1 embeds the runtime in its bootstrap compiler. Stage 2 must
+		// replace that image with its own shared-library build before install.
+		if hasHandoff and handoff == "1" and isCompilerProject(dir) { buildOptions.force = true }
+		rc = buildLoadedMehkGraph(dir, graph, buildOptions)
+		if rc != 0
+		{
+			ret rc
+		}
+	}
+	o.output = savedOutput
+	// The install layout comes from the mehkfile graph; a plain project gets
+	// the defaults.
+	inst = graph.Get("install")
+	mode = "repo"
+	if inst.IsObject() and inst.Get("mode").IsString()
+	{
+		mode = inst.Get("mode").Str()
+	}
+	if mode == "pkg"
+	{
+		ret installPkg(dir, graph, o)
+	}
+	ret installRepo(dir, graph, o)
+}
+
+// cmdPackage builds and packages a project. Action-controller mehkfiles own
+// their complete package sequence; ordinary projects use the built-in archive
+// backend.
+fn cmdPackage(dir:string, o:BuildOptions) int64
+{
+	o = prepareBuildTarget(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	if len(dir) == 0
+	{
+		dir = "."
+	}
+	dir = compilerDistributionDir(dir)
+	canonical, canonicalError = AbsPath(dir)
+	if canonicalError != nil
+	{
+		diagnosticMessage("error: could not resolve package directory '" + dir + "': " + canonicalError.str())
+		ret 1
+	}
+	dir = trimTrailingSlash(canonical)
+	base = projectBase(dir)
+	if len(base) == 0 or base == "." or base == "/"
+	{
+		diagnosticMessage("error: invalid package directory '" + dir + "'")
+		ret 1
+	}
+	if !Isdir(dir)
+	{
+		diagnosticMessage("error: no such directory '" + dir + "'")
+		ret 1
+	}
+	if Exists(dir + "/mehkfile")
+	{
+		graph, gok = mehkGraph(dir + "/mehkfile", o)
+		if !gok
+		{
+			ret 1
+		}
+		formats, formatsOK = declarativePackageFormats(graph, o)
+		if !formatsOK { ret 1 }
+		if len(o.output) > 0 and len(formats) != 1
+		{
+			diagnosticMessage("error: --output requires one selected package format")
+			ret 1
+		}
+		buildOptions = cloneBuildOptions(o)
+		buildOptions.output = ""
+		// Packaging owns its declared binaries and must refresh them before
+		// staging, even when the package command itself is not forced.
+		buildOptions.force = true
+		rc = buildLoadedMehkGraph(dir, graph, buildOptions)
+		if rc != 0
+		{
+			ret rc
+		}
+		stage, stageError = preparePackageStage(dir, graph, o)
+		if len(stageError) > 0 { diagnosticMessage("error: " + stageError); ret 1 }
+		defer cleanupPackageStage(stage)
+		for format = formats
+		{
+			packageOptions = cloneBuildOptions(o)
+			packageOptions.packageFormat = format
+			if len(packageOptions.output) == 0
+			{
+				output, outputOK = declarativePackageOutput(dir, base, format, packageOptions)
+				if !outputOK { ret 1 }
+				packageOptions.output = output
+			}
+			prepared, preparationError = preparePackage(stage, format)
+			if len(preparationError) > 0 { diagnosticMessage("error: " + preparationError); ret 1 }
+			if packageCacheHit(dir, prepared, packageOptions)
+			{
+				reportPackage(packageOptions.output + " (cached)", packageOptions)
+				continue
+			}
+			rc = publishPreparedPackage(dir, prepared, packageOptions, true)
+			if rc != 0 { ret rc }
+		}
+		ret 0
+	}
+	diagnosticMessage("error: packaging requires a mehkfile project")
+	ret 1
+}
+
+// declarativePackageOutput returns the versioned dist/ archive path used when
+// callers have not selected an exact output path themselves.
+fn declarativePackageOutput(dir:string, base:string, format:string, o:BuildOptions) string, bool
+{
+	dist = PathJoin(dir, "dist")
+	if Mkdirall(dist, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create package directory '" + dist + "'")
+		ret "", false
+	}
+	version = SourceVersion(dir)
+	if HasPrefix(version, "v") { version = Substring(version, 1, len(version) - 1) }
+	target = selectedTarget(o)
+	ret PathJoin(dist, base + "-" + version + "-" + packageTargetOS(target) + "-" + packageTargetArch(target) + "." + format), true
+}
+
+// packageTargetOS and packageTargetArch turn the effective LLVM target into
+// portable archive filename components.
+fn packageTargetOS(triple:string) string
+{
+	ret targetOsName(triple)
+}
+
+fn packageTargetArch(triple:string) string
+{
+	parts = Split(triple, "-")
+	if len(parts) == 0 { ret "x86_64" }
+	arch = parts[0]
+	if arch == "aarch64" or arch == "arm64" { ret "arm64" }
+	if arch == "amd64" { ret "x86_64" }
+	if arch == "systemz" { ret "s390x" }
+	ret arch
+}
+
+fn declarativePackageFormats(graph:JsonValue, o:BuildOptions) []string, bool
+{
+	formats = new([]string)
+	if o.packageFormatExplicit
+	{
+		format = canonicalPackageFormat(o.packageFormat)
+		if format == "pkg" or format == "pkg-signed" { diagnosticMessage("error: macOS installer packaging is unavailable for declarative mehkfiles"); ret formats, false }
+		append(formats, format)
+		ret formats, true
+	}
+	projects = graph.Get("projects")
+	if projects.IsArray()
+	{
+		for i = 0; i < projects.Len(); i += 1
+		{
+			declared = projects.At(i).Get("packages")
+			if !declared.IsArray() { continue }
+			for j = 0; j < declared.Len(); j += 1
+			{
+				format = canonicalPackageFormat(declared.At(j).Str())
+				known = false
+				for existing = formats { if existing == format { known = true } }
+				if !known { append(formats, format) }
+			}
+		}
+	}
+	if len(formats) == 0 { append(formats, "tgz") }
+	ret formats, true
+}
+
+fn canonicalPackageFormat(format:string) string
+{
+	if format == "tar.gz" { ret "tgz" }
+	ret format
+}
+
+fn packageCachePath(dir:string, format:string) string
+{
+	ret PathJoin(artifactCacheDir(dir), "package-" + format + ".entry")
+}
+
+fn packageCacheHit(dir:string, prepared:PreparedPackage, o:BuildOptions) bool
+{
+	if o.force or !prepared.reusable { ret false }
+	if len(o.output) == 0 or !Exists(o.output) { ret false }
+	record = readBuildCacheRecord(packageCachePath(dir, prepared.format), prepared.identity, o.cacheRecordLimit)
+	if record == nil { ret false }
+	data, readError = readBuildCacheBytes(o.output, o.cacheRecordLimit)
+	if readError != nil or !binary.Equal(data, record.artifact) { ret false }
+	ret prepared.stage.publicationRename == nil or prepared.stage.publicationRename("", "") == nil
+}
+
+fn writePackageCache(dir:string, prepared:PreparedPackage, data:[]byte, limit:int64)
+{
+	if !prepared.reusable { ret }
+	if len(data) == 0
+	{
+		diagnosticMessage("warning: no owned package archive snapshot for cache")
+		ret
+	}
+	if Mkdirall(artifactCacheDir(dir), 0o755) != nil
+	{
+		diagnosticMessage("warning: could not create package cache directory")
+		ret
+	}
+	record = new BuildCacheRecord
+	record.identity = prepared.identity
+	record.artifact = data
+	record.publicationRename = prepared.stage.publicationRename
+	_ = writeBuildCacheRecord(packageCachePath(dir, prepared.format), record, limit)
+}
+
+
+// defaultPrefix is deliberately limited to the two supported user locations;
+// it never infers an install path from PATH or the running executable.
+fn defaultPrefix() string
+{
+	if Euid() == 0
+	{
+		ret "/usr/local/meh"
+	}
+	h, herr = Home()
+	if herr == nil
+	{
+		if Exists(h + "/" + "bin")
+		{
+			ret h
+		}
+		ret h + "/.local"
+	}
+	ret "/usr/local/meh"
+}
+
+// mehDefaultPrefix resolves the root owned by a Meh compiler installation.
+// Generic projects retain defaultPrefix so their install policy is unchanged.
+fn mehDefaultPrefix() string
+{
+	if Euid() == 0
+	{
+		ret "/usr/local/meh"
+	}
+	h, herr = Home()
+	if herr == nil
+	{
+		ret h + "/.local/meh"
+	}
+	ret "/usr/local/meh"
+}
+
+// installRepo installs the built targets and assets into the prefix. The
+// prefix is o.prefix, then MEH_PREFIX, then the supported default.
+fn installRepo(dir:string, graph:JsonValue, o:BuildOptions) int64
+{
+	prefix = o.prefix
+	if len(prefix) == 0
+	{
+		envp, ok = Getenv("MEH_PREFIX")
+		if ok and len(envp) > 0
+		{
+			prefix = envp
+		}
+	}
+	if len(prefix) == 0
+	{
+		if isCompilerProject(dir)
+		{
+			prefix = mehDefaultPrefix()
+		}
+		else
+		{
+			prefix = defaultPrefix()
+		}
+	}
+	reportInstallPrefix(dir, prefix, o)
+	ret installTransaction(dir, graph, prefix, o)
+}
+
+fn installRepoFiles(dir:string, graph:JsonValue, prefix:string, o:BuildOptions) int64
+{
+	if graph.Get("projects").IsArray()
+	{
+		// The plan may keep its generated Meh libraries outside the project root.
+		o = cloneBuildOptions(o)
+		o.outputDir = planBuildDir(graph)
+		rc = installDeclarativeProjects(dir, graph, prefix, o)
+		if rc != 0 { ret rc }
+		if isCompilerProject(dir) and !installCompilerStdlib(dir, prefix, o) { ret 1 }
+		ret 0
+	}
+	inst = graph.Get("install")
+	// A bin/lib/share value is either absolute or relative to the prefix, so
+	// a mehkfile only needs to name the exceptions from the sane defaults.
+	binDir = prefix + "/bin"
+	libDir = prefix + "/lib"
+	shareDir = prefix + "/share/" + projectBase(dir)
+	if isCompilerProject(dir) { shareDir = prefix + "/docs" }
+	if inst.IsObject()
+	{
+		binDir = installPath(prefix, "bin", binDir, inst.Get("bin"))
+		libDir = installPath(prefix, "lib", libDir, inst.Get("lib"))
+		shareDir = installPath(prefix, "share", shareDir, inst.Get("share"))
+	}
+	// Every built artifact is installed: binaries to bin/, libraries to lib/.
+	built = findBuiltTargets(dir, graph, o)
+	if len(built) == 0
+	{
+		if graph.Get("projects").IsArray()
+		{
+			ret installDeclarativeContent(graph, dir, prefix + "/share", o)
+		}
+		assets = graph.Get("assets")
+		if assets.IsArray() and assets.Len() > 0
+		{
+			rc = installAssets(graph, shareDir, dir, o)
+			if rc != 0
+			{
+				ret rc
+			}
+			ret installDownloads(graph, shareDir, dir, o)
+		}
+		diagnosticMessage("error: nothing to install in " + dir)
+		ret 1
+	}
+	for i = 0; i < len(built); i += 1
+	{
+		b = built[i]
+		rc = 0
+		if isLibArtifact(b)
+		{
+			rc = installBuilt(b, libDir, o)
+		}
+		else
+		{
+			rc = installBuilt(b, binDir, o)
+		}
+		if rc != 0
+		{
+			ret rc
+		}
+	}
+	rc = installAssets(graph, shareDir, dir, o)
+	if rc != 0
+	{
+		ret rc
+	}
+	rc = installDownloads(graph, shareDir, dir, o)
+	if rc != 0
+	{
+		ret rc
+	}
+	if isCompilerProject(dir)
+	{
+		if !installCompilerStdlib(dir, prefix, o) { ret 1 }
+	}
+	ret 0
+}
+
+// installCompilerStdlib publishes each module as an independent cacheable
+// directory. The compiler distribution deliberately has no compiler-specific
+// share, lib or scripts tree.
+fn installCompilerStdlib(dir:string, prefix:string, o:BuildOptions) bool
+{
+	ret copyCompilerStdlib(dir, prefix, o, copyDir)
+}
+
+fn copyCompilerStdlib(dir:string, prefix:string, o:BuildOptions, copier:fn (string, string) bool) bool
+{
+	source = dir + "/../stdlib"
+	if !Isdir(source) { source = dir + "/stdlib" }
+	entries, e = Readdir(source)
+	if e != nil
+	{
+		diagnosticMessage("error: could not read compiler stdlib: " + e.str())
+		ret false
+	}
+	version = SourceVersion(dir)
+	for name = entries
+	{
+		module = source + "/" + name
+		if !Isdir(module) { continue }
+		destination = prefix + "/stdlib/" + name
+		if !copier(module, destination) { ret false }
+		manifest = "{\n  \"name\": \"grimdork.net/stdlib/" + name + "\",\n  \"latest\": \"" + version + "\"\n}\n"
+		if Writefile(destination + "/manifest.json", manifest) != nil
+		{
+			diagnosticMessage("error: could not write stdlib manifest for " + name)
+			ret false
+		}
+		reportInstallItem("stdlib", module, destination, o)
+	}
+	ret true
+}
+
+// installDeclarativeProjects preserves target ownership when resolving output
+// categories. Each project may override its binary, library and share roots
+// independently. Documents live in docs/ below the configured share root.
+fn installDeclarativeProjects(dir:string, graph:JsonValue, prefix:string, o:BuildOptions) int64
+{
+	copied = new([]string)
+	projects = graph.Get("projects")
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		name = moduleBase(project.Get("module").Str())
+		install = project.Get("install")
+		binDir = installPath(prefix, "bin", prefix + "/bin", install.Get("bin"))
+		libDir = installPath(prefix, "lib", prefix + "/lib", install.Get("lib"))
+		shareDir = installPath(prefix, "share", prefix + "/share/" + name, install.Get("share"))
+		if isCompilerProject(dir) { shareDir = prefix }
+		targets = graphTargets(project.Get("targets"))
+		for target = targets
+		{
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			path = declarativeTargetOutput(dir, target, no)
+			if len(o.output) > 0 { path = o.output }
+			if !Exists(path) { diagnosticMessage("error: target '" + target.name + "' has not been built"); ret 1 }
+			destination = binDir
+			if target.kind != "binary" { destination = libDir }
+			if installBuiltOnce(path, destination, no, copied) != 0 { ret 1 }
+			if target.kind != "static" and planRequestsExternalRuntime(no)
+			{
+				runtime, stdlibLibrary = installMehLibraryPaths(dir, no)
+				if len(runtime) == 0 { ret 1 }
+				if isCompilerProject(dir) and (!Exists(runtime) or (len(stdlibLibrary) > 0 and !Exists(stdlibLibrary)))
+				{
+					diagnosticMessage("error: compiler shared libraries have not been built")
+					ret 1
+				}
+				if Exists(runtime) and installBuiltOnce(runtime, libDir, no, copied) != 0 { ret 1 }
+				if len(stdlibLibrary) > 0 and Exists(stdlibLibrary) and installBuiltOnce(stdlibLibrary, libDir, no, copied) != 0 { ret 1 }
+			}
+		}
+		if !copyDeclarativeCategory(project.Get("documents"), dir, shareDir + "/docs", o) { ret 1 }
+		if !copyDeclarativeCategory(project.Get("assets"), dir, shareDir, o) { ret 1 }
+		if !copyDeclarativeScripts(project.Get("scripts"), dir, shareDir, o) { ret 1 }
+	}
+	ret 0
+}
+
+// isCompilerProject identifies either compiler declaration in this repository
+// without treating an unrelated directory named mehc as a managed installation.
+fn isCompilerProject(dir:string) bool
+{
+	absolute, pathError = AbsPath(dir)
+	if pathError != nil { ret false }
+	dir = absolute
+	if Base(trimTrailingSlash(dir)) == "mehc" and Exists(dir + "/../stdlib/os/os.meh")
+	{
+		ret true
+	}
+	ret Exists(dir + "/mehc/mehkfile") and Exists(dir + "/stdlib/os/os.meh")
+}
+
+// installMehLibraryPaths leaves validation of plan-owned images to installBuilt,
+// so resolving a shared pair for another target does not validate it again.
+fn installMehLibraryPaths(dir:string, o:BuildOptions) string, string
+{
+	if isCompilerProject(dir) or !nativeMehTarget(selectedTarget(o))
+	{
+		runtime = declarativeRuntimeOutput(dir, o)
+		stdlibLibrary = ""
+		if !o.staticStdlib { stdlibLibrary = declarativeStdlibOutput(dir, o) }
+		ret runtime, stdlibLibrary
+	}
+	ret declarativeMehLibraryPaths(dir, o)
+}
+
+// installBuiltOnce shares validation and copying only for identical source and
+// destination pairs. Different library roots remain independent.
+fn installBuiltOnce(source:string, destination:string, o:BuildOptions, copied:[]string) int64
+{
+	absolute, err = AbsPath(source)
+	if err != nil { diagnosticMessage("error: could not resolve build artifact: " + err.str()); ret 1 }
+	key = Clean(absolute) + "\n" + Clean(destination + "/" + baseName(source))
+	for previous = copied { if previous == key { ret 0 } }
+	rc = installBuilt(source, destination, o)
+	if rc == 0 { append(copied, key) }
+	ret rc
+}
+
+// installBuilt copies one built artifact into its target directory.
+fn installBuilt(built:string, targetDir:string, o:BuildOptions) int64
+{
+	data, readError = ReadfileBytes(built)
+	if readError != nil
+	{
+		diagnosticMessage("error: could not read build artifact '" + built + "': " + readError.str())
+		ret 1
+	}
+	triple = selectedTarget(o)
+	isRuntime = Base(built) == runtimeProviderFilename("runtime", o)
+	isStdlib = Base(built) == runtimeProviderFilename("std", o)
+	isMehLibrary = isRuntime or isStdlib
+	if !artifactMatchesTarget(data, triple) and (!isMehLibrary or !installedMehLibraryMatchesTarget(built, triple))
+	{
+		diagnosticMessage("error: build artifact '" + built + "' has incompatible format or machine for target '" + triple + "'")
+		ret 1
+	}
+	if isMehLibrary
+	{
+		library = "runtime"
+		if isStdlib { library = "std" }
+		detail = runtimeProviderMatches(built, library, o)
+		if len(detail) > 0 { runtimeProviderFailure(built, detail, o); ret 1 }
+	}
+	me = Mkdirall(targetDir, 0o755)
+	if me != nil
+	{
+		diagnosticMessage("error: could not create " + targetDir)
+		ret 1
+	}
+	dest = targetDir + "/" + baseName(built)
+	if !copyFile(built, dest)
+	{
+		diagnosticMessage("error: could not copy " + built + " to " + dest)
+		ret 1
+	}
+	ce = Chmod(dest, 0o755)
+	if ce != nil
+	{
+		diagnosticMessage("error: could not chmod " + dest)
+		ret 1
+	}
+	reportInstallItem("file", built, dest, o)
+	ret 0
+}
+
+// shareOf walks up from a bin/lib target directory to the prefix's share.
+
+// findBuiltTarget resolves the artifact cmdBuild produced: the first binary
+// or library name from the graph, else a binary named after the directory.
+// installPath resolves an install directory from the graph: an absolute value
+// is used as-is, a relative value is joined onto the prefix, and an absent or
+// empty value keeps the default.
+fn installPath(prefix:string, key:string, def:string, val:JsonValue) string
+{
+	if !val.IsString()
+	{
+		ret def
+	}
+	s = val.Str()
+	if len(s) == 0
+	{
+		ret def
+	}
+	if HasPrefix(s, "/")
+	{
+		ret s
+	}
+	ret prefix + "/" + s
+}
+
+// findBuiltTargets resolves every artifact cmdBuild produced: the binaries
+// and libraries declared in the graph, in declaration order. A root-level
+// target lives at dir/name (dir/name.lib for a library); a path target lives
+// at dir/path/name. An explicit -o is authoritative and suppresses graph
+// discovery so a second target cannot overwrite the selected artefact.
+fn findBuiltTargets(dir:string, graph:JsonValue, o:BuildOptions) []string
+{
+	ret findTargetArtifacts(dir, graph, o, true)
+}
+
+// Cleanup owns declared outputs, whereas installation and packaging also
+// need the shared providers that those outputs depend on.
+fn findTargetArtifacts(dir:string, graph:JsonValue, o:BuildOptions, dependencies:bool) []string
+{
+	out = new([]string)
+	if len(o.output) > 0
+	{
+		if os.Exists(o.output)
+		{
+			append(out, o.output)
+		}
+		ret out
+	}
+	if graph.Get("projects").IsArray()
+	{
+		// The plan may keep its generated Meh libraries outside the project root.
+		o = cloneBuildOptions(o)
+		o.outputDir = planBuildDir(graph)
+		projects = graph.Get("projects")
+		for i = 0; i < projects.Len(); i += 1
+		{
+			targets = graphTargets(projects.At(i).Get("targets"))
+			for target = targets
+			{
+				no = applyDeclarativeTargetPolicy(dir, target, o)
+				path = declarativeTargetOutput(dir, target, no)
+				if os.Exists(path) { append(out, path) }
+				// A freestanding kernel publishes .elf and .img beside its stem
+				// rather than at the bare output path.
+				if target.policy.Get("freestanding").IsBool() and target.policy.Get("freestanding").Bool()
+				{
+					format = target.policy.Get("format").Str()
+					if len(format) == 0 { format = "elf" }
+					if format == "elf" or format == "elf,raw"
+					{
+						p = path + ".elf"
+						if os.Exists(p) { append(out, p) }
+					}
+					if format == "raw" or format == "elf,raw"
+					{
+						p = path + ".img"
+						if os.Exists(p) { append(out, p) }
+					}
+				}
+				if dependencies and target.kind != "static" and planRequestsExternalRuntime(no)
+				{
+					runtime, stdlib = declarativeMehLibraryPaths(dir, no)
+					for library = [runtime, stdlib]
+					{
+						if len(library) > 0 and Exists(library) and !listContains(out, library) { append(out, library) }
+					}
+				}
+			}
+		}
+		ret out
+	}
+	bins = graphTargets(graph.Get("binaries"))
+	for i = 0; i < len(bins); i += 1
+	{
+		p = targetOutputPath(dir, bins[i], false)
+		if len(p) > 0 and os.Exists(p)
+		{
+			append(out, p)
+		}
+	}
+	libs = graphTargets(graph.Get("libraries"))
+	for i = 0; i < len(libs); i += 1
+	{
+		p = targetOutputPath(dir, libs[i], true)
+		if len(p) > 0 and os.Exists(p)
+		{
+			append(out, p)
+		}
+	}
+	ret out
+}
+
+// targetOutputPath returns the artifact path cmdBuild produced for one
+// target: dir/name for a root target, or dir/path/name for a path target,
+// with a .lib suffix for libraries.
+fn targetOutputPath(dir:string, t:TargetSpec, libMode:bool) string
+{
+	out = PathJoin(dir, t.name)
+	if len(t.path) > 0
+	{
+		out = PathJoin(PathJoin(dir, t.path), t.name)
+	}
+	if libMode
+	{
+		out = out + ".lib"
+	}
+	ret out
+}
+
+// isLibArtifact reports whether a built artifact is a library (a .lib).
+fn isLibArtifact(path:string) bool
+{
+	ret strings.HasSuffix(path, ".lib") or strings.HasSuffix(path, ".a") or strings.HasSuffix(path, ".dylib") or strings.HasSuffix(path, ".so") or strings.HasSuffix(path, ".dll")
+}
+
+// installDeclarativeContent maps the plan categories to their fixed package
+// locations. Paths were validated while the plan was being constructed.
+fn installDeclarativeContent(graph:JsonValue, baseDir:string, share:string, o:BuildOptions) int64
+{
+	projects = graph.Get("projects")
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		name = moduleBase(project.Get("module").Str())
+		if !copyDeclarativeCategory(project.Get("documents"), baseDir, share + "/" + name + "/docs", o) { ret 1 }
+		if !copyDeclarativeCategory(project.Get("assets"), baseDir, share + "/" + name, o) { ret 1 }
+		if !copyDeclarativeScripts(project.Get("scripts"), baseDir, share + "/" + name, o) { ret 1 }
+	}
+	ret 0
+}
+
+fn moduleBase(module:string) string
+{
+	parts = Split(module, "/")
+	if len(parts) == 0 { ret "project" }
+	ret parts[len(parts) - 1]
+}
+
+fn copyDeclarativeCategory(paths:JsonValue, baseDir:string, destination:string, o:BuildOptions) bool
+{
+	if !paths.IsArray() { ret true }
+	for i = 0; i < paths.Len(); i += 1
+	{
+		path = paths.At(i).Str()
+		installed = Base(Clean(path))
+		if !safeInstallDestination(installed)
+		{
+			diagnosticMessage("error: invalid content destination: " + path)
+			ret false
+		}
+		source = path; if !HasPrefix(source, "/") { source = PathJoin(baseDir, source) }
+		if !copyPath(source, PathJoin(destination, installed)) { diagnosticMessage("error: could not copy " + path); ret false }
+		reportInstallItem("file", source, destination, o)
+	}
+	ret true
+}
+
+// copyDeclarativeScripts preserves each declared relative path below the
+// project's share root. A Script("scripts") declaration therefore installs
+// scripts/ once, while Script("scripts/tool.meh") retains its scripts/ path.
+fn copyDeclarativeScripts(paths:JsonValue, baseDir:string, destination:string, o:BuildOptions) bool
+{
+	if !paths.IsArray() { ret true }
+	for i = 0; i < paths.Len(); i += 1
+	{
+		path = paths.At(i).Str()
+		installed = Clean(path)
+		if IsAbs(path) { installed = Base(installed) }
+		if !safeInstallDestination(installed)
+		{
+			diagnosticMessage("error: invalid script destination: " + path)
+			ret false
+		}
+		source = path; if !HasPrefix(source, "/") { source = PathJoin(baseDir, source) }
+		dest = PathJoin(destination, installed)
+		if !copyPath(source, dest) { diagnosticMessage("error: could not copy " + path); ret false }
+		reportInstallItem("file", source, dest, o)
+	}
+	ret true
+}
+
+// shareOf walks up from a bin/lib target directory to the prefix root.
+// projectBase returns the last path component of dir.
+fn projectBase(dir:string) string
+{
+	ret Base(trimTrailingSlash(dir))
+}
+
+// baseName returns the last path component of path (a file or directory).
+fn baseName(path:string) string
+{
+	ret Base(trimTrailingSlash(path))
+}
+
+// installAssets copies each declared asset from its host path into the share
+// tree. A directory asset is copied recursively.
+fn installAssets(graph:JsonValue, shareRoot:string, baseDir:string, o:BuildOptions) int64
+{
+	assets = graph.Get("assets")
+	if !assets.IsArray()
+	{
+		ret 0
+	}
+	for i = 0; i < assets.Len(); i += 1
+	{
+		a = assets.At(i)
+		from = a.Get("from").Str()
+		to = a.Get("to").Str()
+		if len(from) == 0 or len(to) == 0
+		{
+			diagnosticMessage("error: an asset needs both from and to")
+			ret 1
+		}
+		if !safeInstallDestination(to)
+		{
+			diagnosticMessage("error: invalid asset destination: " + to)
+			ret 1
+		}
+		dest = shareRoot + "/" + to
+		srcPath = from
+		if !HasPrefix(from, "/")
+		{
+			srcPath = baseDir + "/" + from
+		}
+		if !copyPath(srcPath, dest)
+		{
+			diagnosticMessage("error: could not copy asset " + from)
+			ret 1
+		}
+		reportInstallItem("asset", srcPath, dest, o)
+	}
+	ret 0
+}
+
+// installDownloads fetches each declared download, verifies its sha256 and
+// places it in the share tree.
+fn installDownloads(graph:JsonValue, shareRoot:string, baseDir:string, o:BuildOptions) int64
+{
+	downloads = graph.Get("downloads")
+	if !downloads.IsArray()
+	{
+		ret 0
+	}
+	for i = 0; i < downloads.Len(); i += 1
+	{
+		d = downloads.At(i)
+		url = d.Get("url").Str()
+		sha = d.Get("sha256").Str()
+		to = d.Get("to").Str()
+		if len(url) == 0 or len(to) == 0
+		{
+			diagnosticMessage("error: a download needs both url and to")
+			ret 1
+		}
+		if !safeInstallDestination(to)
+		{
+			diagnosticMessage("error: invalid download destination: " + to)
+			ret 1
+		}
+		dest = shareRoot + "/" + to
+		if !fetchDownload(url, sha, dest)
+		{
+			diagnosticMessage("error: could not fetch " + url)
+			ret 1
+		}
+		reportInstallItem("download", url, dest, o)
+	}
+	ret 0
+}
+
+// fetchDownload streams url to dest through the internal HTTP client,
+// verifying sha256 when given. A same-directory temporary file keeps an
+// existing destination intact until the new download has been verified.
+fn fetchDownload(url:string, sha:string, dest:string) bool
+{
+	me = Mkdirall(dirOf(dest), 0o755)
+	if me != nil
+	{
+		diagnosticMessage("error: could not create download directory for " + dest)
+		ret false
+	}
+	response, re = http.GetStream(url)
+	if re != nil
+	{
+		diagnosticMessage("error: download failed for " + url + ": " + re.str())
+		ret false
+	}
+	defer response.Body.close()
+	if response.status < 200 or response.status >= 300
+	{
+		diagnosticMessage("error: download failed for " + url + ": HTTP " + response.status.str() + " " + response.reason)
+		ret false
+	}
+	tmp = dest + ".download-" + nano().str()
+	file, fe = Create(tmp, 0o644)
+	if fe != nil
+	{
+		diagnosticMessage("error: could not create temporary download " + tmp + ": " + fe.str())
+		ret false
+	}
+	ce:error = nil
+	buffer = bytes(8192)
+	for
+	{
+		count, readError = response.Body.read(buffer)
+		if readError != nil
+		{
+			ce = readError
+			break
+		}
+		if count == 0 { break }
+		written, writeError = file.write(buffer[0:count])
+		if writeError != nil
+		{
+			ce = writeError
+			break
+		}
+		if written != count
+		{
+			ce = error("download write made no progress")
+			break
+		}
+	}
+	closeError = file.close()
+	if ce != nil or closeError != nil
+	{
+		Remove(tmp)
+		if ce != nil { diagnosticMessage("error: could not download " + url + ": " + ce.str()) }
+		else { diagnosticMessage("error: could not write download " + dest + ": " + closeError.str()) }
+		ret false
+	}
+	if len(sha) > 0
+	{
+		got = sha256Of(tmp)
+		if len(got) == 0 or got != sha
+		{
+			diagnosticMessage("error: sha256 mismatch for " + url + " (expected " + sha + ", got " + got + ")")
+			Remove(tmp)
+			ret false
+		}
+	}
+	renameError = Rename(tmp, dest)
+	if renameError != nil
+	{
+		Remove(tmp)
+		diagnosticMessage("error: could not publish download " + dest + ": " + renameError.str())
+		ret false
+	}
+	ret true
+}
+
+// sha256Of returns the hex sha256 of a file by asking the host's shasum; a
+// native implementation is a future stdlib crypto module.
+fn sha256Of(path:string) string
+{
+	args = new([]string)
+	append(args, "shasum")
+	append(args, "-a")
+	append(args, "256")
+	append(args, path)
+	so, se, code, cerr = runCmd(args)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: shasum failed: " + se)
+		ret ""
+	}
+	words = Split(Trim(so), " ")
+	if len(words) == 0
+	{
+		ret ""
+	}
+	ret Trim(words[0])
+}
+
+// copyPath copies a file or directory (recursively) from src to dest.
+fn copyPath(src:string, dest:string) bool
+{
+	if Isdir(src)
+	{
+		ret copyDir(src, dest)
+	}
+	ret copyFile(src, dest)
+}
+
+// copyDir recursively copies a directory tree.
+fn copyDir(src:string, dest:string) bool
+{
+	me = Mkdirall(dest, 0o755)
+	if me != nil
+	{
+		ret false
+	}
+	entries, derr = Readdir(src)
+	if derr != nil
+	{
+		ret false
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		entry = entries[i]
+		match entry
+		{
+			case ".", "..", ".DS_Store": continue
+			default: {}
+		}
+		srcPath = src + "/" + entry
+		destPath = dest + "/" + entry
+		if Isdir(srcPath)
+		{
+			if !copyDir(srcPath, destPath)
+			{
+				ret false
+			}
+		}
+		else if !copyFile(srcPath, destPath)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// copyFile copies a single file.
+fn copyFile(src:string, dest:string) bool
+{
+	content, rerr = Readfile(src)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + "could not read " + src + " for installation to " + dest + ": " + rerr.str())
+		ret false
+	}
+	me = Mkdirall(dirOf(dest), 0o755)
+	if me != nil
+	{
+		diagnosticMessage("error: " + "could not create destination directory for " + dest + ": " + me.str())
+		ret false
+	}
+	// Never truncate an installed executable in place. On Linux the kernel
+	// rejects that with ETXTBSY when this compiler is replacing the binary it
+	// is currently running from. A same-directory temporary keeps the rename
+	// on one filesystem and publishes the complete file atomically.
+	tmp, werr = writeArtifactTemporary(dest, strbytes(content), 0o644)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + "could not write " + dest + " from " + src + ": " + werr.str())
+		ret false
+	}
+	info, statErr = StatInfo(src)
+	if statErr != nil
+	{
+		_ = Remove(tmp)
+		diagnosticMessage("error: could not inspect " + src + ": " + statErr.str())
+		ret false
+	}
+	if Chmod(tmp, info.Permissions()) != nil
+	{
+		_ = Remove(tmp)
+		diagnosticMessage("error: could not preserve permissions from " + src)
+		ret false
+	}
+	rerr = Rename(tmp, dest)
+	if rerr != nil
+	{
+		_ = Remove(tmp)
+		diagnosticMessage("error: " + "could not publish " + dest + " from " + src + ": " + rerr.str())
+		ret false
+	}
+	ret true
+}
+
+fn packageTar() string
+{
+	preferred = findPathTool("gtar")
+	if len(preferred) > 0 { ret preferred }
+	ret findPathTool("tar")
+}
+
+// installPkg assembles a staging tree of the built targets, assets and
+// downloads and publishes a tar or ZIP archive in the project directory, for
+// maintainer distribution.
+fn installPkg(dir:string, graph:JsonValue, o:BuildOptions) int64
+{
+	stage, stageError = preparePackageStage(dir, graph, o)
+	if len(stageError) > 0 { diagnosticMessage("error: " + stageError); ret 1 }
+	defer cleanupPackageStage(stage)
+	prepared, preparationError = preparePackage(stage, o.packageFormat)
+	if len(preparationError) > 0 { diagnosticMessage("error: " + preparationError); ret 1 }
+	ret publishPreparedPackage(dir, prepared, o, false)
+}
+
+fn stageDeclarativeProjects(dir:string, graph:JsonValue, root:string, o:BuildOptions) bool
+{
+	projects = graph.Get("projects")
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		name = moduleBase(project.Get("module").Str())
+		install = project.Get("install")
+		binDir = installPath(root, "bin", root + "/bin", install.Get("bin"))
+		libDir = installPath(root, "lib", root + "/lib", install.Get("lib"))
+		shareDir = installPath(root, "share", root + "/share/" + name, install.Get("share"))
+		if isCompilerProject(dir) { shareDir = root }
+		targets = graphTargets(project.Get("targets"))
+		for target = targets
+		{
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			path = declarativeTargetOutput(dir, target, no)
+			if !Exists(path) { ret false }
+			destination = binDir
+			if target.kind != "binary" { destination = libDir }
+			if !packageCopyTree(path, destination + "/" + baseName(path)) { ret false }
+			if target.kind != "static" and planRequestsExternalRuntime(no)
+			{
+				runtime, stdlibLibrary = declarativeMehLibraryPaths(dir, no)
+				if len(runtime) == 0 { ret false }
+				if Exists(runtime) and !packageCopyTree(runtime, libDir + "/" + baseName(runtime)) { ret false }
+				if len(stdlibLibrary) > 0 and Exists(stdlibLibrary) and !packageCopyTree(stdlibLibrary, libDir + "/" + baseName(stdlibLibrary)) { ret false }
+			}
+		}
+		if !packageCopyContent(project.Get("documents"), dir, shareDir + "/docs", false, o) { ret false }
+		if !packageCopyContent(project.Get("assets"), dir, shareDir, false, o) { ret false }
+		if !packageCopyContent(project.Get("scripts"), dir, shareDir, true, o) { ret false }
+	}
+	ret true
+}

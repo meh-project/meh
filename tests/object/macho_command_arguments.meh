@@ -1,0 +1,117 @@
+@inc macho
+@inc macholink
+@inc object
+@inc os
+@inc strings
+@inc test
+
+fn commandFixture(t:test.Tester, dir:string) []string
+{
+	input = new macho.Object
+	text = new macho.Section("__TEXT", "__text"); text.flags = 0x80000400; text.alignment = 2; text.data = [byte(192), 3, 95, 214]
+	append(input.sections, text)
+	symbol = new macho.Symbol; symbol.name = "_answer"; symbol.kind = macho.SymbolSection; symbol.section = 1; symbol.external = true
+	append(input.symbols, symbol)
+	data, e = macho.EncodeARM64(input); if e != nil { t.fail(e.str()); ret nil }
+	e = os.Writefile(dir + "/input.o", str(data, 0, len(data))); if e != nil { t.fail(e.str()); ret nil }
+	ret ["-arch", "arm64", "-dylib", "-platform_version", "macos", "15", "15", "-o", dir + "/output", dir + "/input.o"]
+}
+
+fn testReservedLibraryOptions(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	base = commandFixture(t, dir)
+	for option = ["-load_hidden", "-lto_library", "-lazy_library", "-lazy_framework", "-ld_classic", "-ld_new"]
+	{
+		name = option[2:]
+		stub = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/lib" + name + ".dylib\n...\n"
+		e = os.Writefile(dir + "/lib" + name + ".tbd", stub); if e != nil { t.fail(e.str()); continue }
+		arguments = base[0:len(base)]
+		append(arguments, "-L" + dir); append(arguments, option)
+		_, _, e = macholink.DarwinCommand(arguments)
+		diagnostic = "unsupported Darwin linker option '" + option + "'"
+		if option == "-lto_library" { diagnostic = option + " requires an operand" }
+		t.expect(e != nil and strings.Contains(e.str(), diagnostic), "reserved native option is not an attached library name: " + option)
+		arguments = base[0:len(base)]
+		append(arguments, "-L" + dir); append(arguments, "-l"); append(arguments, name)
+		image, _, e = macholink.DarwinCommand(arguments)
+		t.expect(e == nil and len(image) > 0, "explicit library operand remains supported: " + name)
+		e = os.Writefile(dir + "/lib" + name + "_extra.tbd", stub); if e != nil { t.fail(e.str()); continue }
+		arguments = base[0:len(base)]
+		append(arguments, "-L" + dir); append(arguments, "-l" + name + "_extra")
+		image, _, e = macholink.DarwinCommand(arguments)
+		t.expect(e == nil and len(image) > 0, "attached library sharing a reserved prefix remains supported: " + name)
+	}
+}
+
+fn testCommandPathValidation(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	base = commandFixture(t, dir)
+	arguments = base[0:len(base)]
+	append(arguments, "-syslibroot"); append(arguments, dir + "/input.o")
+	_, _, e = macholink.DarwinCommand(arguments)
+	t.expect(e != nil and strings.Contains(e.str(), "SDK root"), "SDK root must be a directory")
+	nul = str(bytes(1), 0, 1)
+	for index = 0; index < 3; index += 1
+	{
+		arguments = base[0:len(base)]
+		if index == 0
+		{
+			arguments[8] += nul + "ignored"
+			append(arguments, "-install_name"); append(arguments, "@rpath/valid.dylib")
+		}
+		else if index == 1 { arguments[9] += nul + "ignored" }
+		else { append(arguments, "-syslibroot"); append(arguments, dir + nul + "ignored") }
+		_, _, e = macholink.DarwinCommand(arguments)
+		t.expect(e != nil and strings.Contains(e.str(), "NUL"), "NUL argument rejected before native path truncation: " + index.str())
+	}
+}
+
+fn testCommandOperandBounds(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	base = commandFixture(t, dir)
+	for option = ["-arch", "-o", "-e", "-syslibroot", "-install_name", "-rpath", "-undefined", "-force_load", "-needed_library", "-L", "-l", "-F", "-framework"]
+	{
+		for empty = [false, true]
+		{
+			arguments = base[0:len(base)]; append(arguments, option)
+			if empty { append(arguments, "") }
+			_, _, e = macholink.DarwinCommand(arguments)
+			t.expect(e != nil and strings.Contains(e.str(), option + " requires an operand"), "missing or empty operand: " + option)
+		}
+	}
+	for count = 0; count < 3; count += 1
+	{
+		arguments = base[0:len(base)]; append(arguments, "-platform_version")
+		values = ["macos", "15"]
+		for i = 0; i < count; i += 1 { append(arguments, values[i]) }
+		_, _, e = macholink.DarwinCommand(arguments)
+		t.expect(e != nil and strings.Contains(e.str(), "requires platform, minimum and SDK"), "truncated platform operands: " + count.str())
+	}
+	for fields = [["ios", "15", "15"], ["macos", "15.256", "15"], ["macos", "15", "65536"]]
+	{
+		arguments = base[0:len(base)]; append(arguments, "-platform_version")
+		for field = fields { append(arguments, field) }
+		_, _, e = macholink.DarwinCommand(arguments)
+		t.expect(e != nil, "invalid platform or version rejected")
+	}
+	arguments = base[0:len(base)]; append(arguments, "-arch"); append(arguments, "x86_64")
+	_, _, e = macholink.DarwinCommand(arguments)
+	t.expect(e != nil and strings.Contains(e.str(), "-arch arm64 is required"), "unsupported architecture rejected")
+}
+
+fn testOptionShapedCommandOperands(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	arguments = commandFixture(t, dir)
+	arguments[8] = "-load_hidden"
+	for value = ["-install_name", "-lto_library", "-rpath", "-no_adhoc_codesign", "-syslibroot", dir] { append(arguments, value) }
+	image, output, e = macholink.DarwinCommand(arguments)
+	if e != nil { t.fail(e.str()); ret }
+	dylib, e = object.ParseMachODylib(image)
+	t.expect(e == nil and output == "-load_hidden" and dylib.installName == "-lto_library", "option-shaped operands retain their positions and values")
+	enabled, e = macholink.DarwinAdHocSigning(arguments)
+	t.expect(e == nil and enabled, "rpath operand does not disable signing")
+}

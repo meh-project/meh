@@ -1,0 +1,135 @@
+@mod mehc
+@dot os
+
+// Identity collection belongs to one build, including nested cache producers.
+mut currentBuildTools:BuildToolInputs = nil
+
+fn traceBuildToolRejection(path:string, reason:string)
+{
+	trace, enabled = Getenv("MEH_TRACE_PHASES")
+	if enabled and len(trace) > 0 and trace != "0" { eprintln("MEH_TOOL_REJECT " + reason + ": " + path) }
+}
+
+interface BuildToolHistory
+{
+	fn valid() bool
+	fn observeProcess(pid:int64) bool
+}
+
+fn beginBuildToolInputs(o:BuildOptions) BuildToolInputs
+{
+	previous = currentBuildTools
+	o.toolInputs = new BuildToolInputs
+	currentBuildTools = o.toolInputs
+	ret previous
+}
+
+fn restoreBuildToolInputs(previous:BuildToolInputs) { currentBuildTools = previous }
+
+fn executableFingerprint(path:string) string, error
+{
+	binding, e = Realpath(path)
+	if e != nil { ret "", error("could not resolve selected tool '" + path + "': " + e.str()) }
+	digest, e = executableContentHash(binding)
+	if e != nil { ret "", error("could not read selected tool '" + path + "': " + e.str()) }
+	ret cacheField(path) + cacheField(binding) + cacheField(digest), nil
+}
+
+class BuildToolInput
+{
+	path:string
+	identity:string
+	fingerprint:string
+	held:bool
+	executionRequired:bool
+	codeHashes:[]string
+	executable:File
+	executableInfo:FileInfo
+	history:BuildToolHistory
+	fn init(path:string, identity:string, held:bool)
+	{
+		self.path = path; self.identity = identity; self.fingerprint = identity; self.held = held
+		self.codeHashes = new([]string)
+	}
+	fn executionReady() bool
+	{
+		ret (!self.executionRequired or len(self.codeHashes) > 0) and (self.history == nil or self.history.valid())
+	}
+	fn matches() bool
+	{
+		if !self.executionReady() { traceBuildToolRejection(self.path, "execution history unavailable"); ret false }
+		if self.executable != nil
+		{
+			info, e = self.executable.StatInfo(); expected = self.executableInfo
+			if e != nil or info.Mode != expected.Mode or info.Device != expected.Device or info.Inode != expected.Inode or
+				info.Size != expected.Size or info.Modified != expected.Modified or info.Changed != expected.Changed { traceBuildToolRejection(self.path, "held metadata changed"); ret false }
+		}
+		if !self.held
+		{
+			actual, e = executableFingerprint(self.path)
+			if e != nil or actual != self.fingerprint { traceBuildToolRejection(self.path, "file fingerprint changed") }
+			ret e == nil and actual == self.fingerprint
+		}
+		binding, e = Realpath(self.path); if e != nil { ret false }
+		data, e = ReadfileBytes(self.path); if e != nil { ret false }
+		matched = cacheField(self.path) + cacheField(binding) + cacheField(moduleDigest(data)) == self.identity
+		if !matched { traceBuildToolRejection(self.path, "held contents changed") }
+		ret matched
+	}
+}
+
+class BuildToolInputs
+{
+	inputs:[]BuildToolInput
+	// Keep developer-tool selections within the build that acquired them.
+	appleLinker:string
+	appleLaunchers:map[string]string
+	complete:bool
+	executing:bool
+	fn init() { self.inputs = new([]BuildToolInput); self.appleLaunchers = new(map[string]string); self.complete = true }
+	fn capture(path:string, identity:string, held:bool)
+	{
+		self.captureInput(new BuildToolInput(path, identity, held))
+	}
+	fn captureInput(acquired:BuildToolInput)
+	{
+		if !acquired.executionReady() { traceBuildToolRejection(acquired.path, "execution unavailable"); self.complete = false }
+		for input = self.inputs
+		{
+			if input.path != acquired.path or input.held != acquired.held { continue }
+			if input.identity != acquired.identity { traceBuildToolRejection(acquired.path, "identity changed"); self.complete = false }
+			ret
+		}
+		if self.executing { traceBuildToolRejection(acquired.path, "acquired after identity freeze"); self.complete = false }
+		append(self.inputs, acquired)
+	}
+	fn command(arguments:[]string)
+	{
+		if !self.executing or len(arguments) == 0 { ret }
+		known = false
+		for input = self.inputs
+		{
+			if input.path != arguments[0] { continue }
+			known = true
+			if !input.matches() { traceBuildToolRejection(input.path, "command input changed"); self.complete = false }
+		}
+		if !known { traceBuildToolRejection(arguments[0], "unregistered command"); self.complete = false }
+	}
+	fn valid() bool
+	{
+		if !self.complete { ret false }
+		for input = self.inputs { if !input.matches() { traceBuildToolRejection(input.path, "publication input changed"); self.complete = false; ret false } }
+		ret true
+	}
+}
+
+fn captureLiveBuildTool(path:string, identity:string)
+{
+	if currentBuildTools != nil { currentBuildTools.capture(path, identity, true) }
+}
+
+fn cacheBuildToolsComplete(o:BuildOptions) bool
+{
+	if o.cacheOutput == nil or len(o.cacheOutput.identity) == 0 { ret false }
+	ret o.toolInputs == nil or o.toolInputs.valid()
+}

@@ -1,0 +1,166 @@
+@mod macholink
+@inc macho
+
+// AtomPlacement locates one retained atom within a merged output section.
+// A section index of -1 means the input atom was discarded.
+class AtomPlacement
+{
+	section:int64
+	offset:int64
+	fn init() { self.section = -1 }
+}
+
+// LiveAtomPlan preserves input atom order while packing retained atoms into
+// merged sections. InputAtoms indices remain stable for later address mapping.
+class LiveAtomPlan
+{
+	sections:SectionPlan
+	partition:InputAtoms
+	placements:[]AtomPlacement
+	fn init(partition:InputAtoms)
+	{
+		self.sections = new SectionPlan; self.partition = partition; self.placements = new([]AtomPlacement)
+		for _ = partition.atoms { append(self.placements, new AtomPlacement) }
+	}
+}
+
+// PlanLiveAtoms places retained atoms in input order. Each atom keeps its
+// input section offset modulo that section's alignment, preserving alignment
+// constraints even when earlier atoms are removed. No input data is changed.
+fn PlanLiveAtoms(units:[]Unit, partition:InputAtoms, reachability:AtomReachability) LiveAtomPlan, error
+{
+	if partition == nil or reachability == nil or len(reachability.live) != len(partition.atoms) or len(partition.sections) != len(units) { ret nil, linkError("invalid live atom plan input") }
+	// Reuse ordinary section validation before constructing partial contributions.
+	_, e = PlanSections(units); if e != nil { ret nil, e }
+	result = new LiveAtomPlan(partition)
+	mergedIndexes = new(map[string]int64); known = new(map[string]bool)
+	visited = new([]bool); for _ = partition.atoms { append(visited, false) }
+	for unitIndex, unit = units
+	{
+		if len(partition.sections[unitIndex]) != len(unit.object.sections) { ret nil, linkError("invalid atom section mapping") }
+		for sectionIndex, section = unit.object.sections
+		{
+			expected = int64(0); indexes = partition.sections[unitIndex][sectionIndex]
+			if len(indexes) == 0 { ret nil, linkError("missing atom section mapping") }
+			for position, atomIndex = indexes
+			{
+				if atomIndex < 0 or atomIndex >= len(partition.atoms) or visited[atomIndex] { ret nil, linkError("invalid or duplicate atom mapping") }
+				visited[atomIndex] = true
+				atom = partition.atoms[atomIndex]
+				if atom == nil or atom.unit != unitIndex or atom.section != sectionIndex or atom.start < 0 or atom.size < 0 { ret nil, linkError("invalid atom extent") }
+				size = len(section.data); if sectionIsZeroFill(section.flags) { size = section.size }
+				if atom.start > size or atom.size > size - atom.start { ret nil, linkError("atom outside input section") }
+				if atom.start != expected or (atom.size == 0 and position + 1 != len(indexes)) { ret nil, linkError("non-contiguous atom section mapping") }
+				expected += atom.size
+				if !reachability.live[atomIndex] { continue }
+				key = linkPairKey(section.segment, section.name)
+				if !known[key]
+				{
+					merged = new MergedSection; merged.segment = section.segment; merged.name = section.name; merged.flags = section.flags
+					mergedIndexes[key] = len(result.sections.sections); known[key] = true; append(result.sections.sections, merged)
+				}
+				mergedIndex = mergedIndexes[key]; merged = result.sections.sections[mergedIndex]
+				if (merged.flags & 255) != (section.flags & 255) { ret nil, linkError("conflicting live section types for " + section.segment + "," + section.name) }
+				if section.alignment > merged.alignment { merged.alignment = section.alignment }
+				alignment = int64(1) << section.alignment
+				padding = (atom.start % alignment - merged.size % alignment + alignment) % alignment
+				if merged.size > 9223372036854775807 - padding or atom.size > 9223372036854775807 - merged.size - padding { ret nil, linkError("live atom section size overflow") }
+				placement = result.placements[atomIndex]
+				if placement.section != -1 { ret nil, linkError("duplicate atom placement") }
+				placement.section = mergedIndex; placement.offset = merged.size + padding
+				merged.size = placement.offset + atom.size
+			}
+			size = len(section.data); if sectionIsZeroFill(section.flags) { size = section.size }
+			if expected != size { ret nil, linkError("incomplete atom section mapping") }
+		}
+	}
+	for seen = visited { if !seen { ret nil, linkError("unmapped input atom") } }
+	ret result, nil
+}
+
+// LiveAtomBytes copies retained file-backed bytes into the planned sections.
+// Zero-fill sections return empty byte lists. Relocation patching is separate.
+fn LiveAtomBytes(units:[]Unit, plan:LiveAtomPlan) [][]byte, error
+{
+	if plan == nil or plan.sections == nil or plan.partition == nil or len(plan.placements) != len(plan.partition.atoms) { ret nil, linkError("invalid live atom byte plan") }
+	result = new([][]byte)
+	for section = plan.sections.sections
+	{
+		if section == nil or section.size < 0 or (!sectionIsZeroFill(section.flags) and section.size > macho.MaxObjectBytes) { ret nil, linkError("invalid live atom output section") }
+		content = new([]byte); if !sectionIsZeroFill(section.flags) { content = bytes(section.size) }
+		append(result, content)
+	}
+	for index, placement = plan.placements
+	{
+		if placement == nil { ret nil, linkError("invalid atom placement") }
+		if placement.section == -1 { continue }
+		if placement.section < 0 or placement.section >= len(plan.sections.sections) { ret nil, linkError("invalid atom output section") }
+		atom = plan.partition.atoms[index]; output = plan.sections.sections[placement.section]
+		if atom == nil or atom.unit < 0 or atom.unit >= len(units) or units[atom.unit] == nil or units[atom.unit].object == nil or atom.section < 0 or atom.section >= len(units[atom.unit].object.sections) or atom.start < 0 or atom.size < 0 or placement.offset < 0 or placement.offset > output.size or atom.size > output.size - placement.offset { ret nil, linkError("invalid atom byte extent") }
+		input = units[atom.unit].object.sections[atom.section]
+		if input == nil or input.segment != output.segment or input.name != output.name or sectionIsZeroFill(input.flags) != sectionIsZeroFill(output.flags) { ret nil, linkError("atom input and output sections disagree") }
+		if sectionIsZeroFill(output.flags) { continue }
+		if atom.start > len(input.data) or atom.size > len(input.data) - atom.start { ret nil, linkError("atom bytes outside input section") }
+		destination = result[placement.section]; source = input.data
+		for i = 0; i < atom.size; i += 1 { destination[placement.offset + i] = source[atom.start + i] }
+	}
+	ret result, nil
+}
+
+// LiveAtomAddresses associates retained input atoms with placed virtual
+// addresses. Discarded atoms remain absent rather than acquiring address zero.
+class LiveAtomAddresses
+{
+	plan:LiveAtomPlan
+	addresses:[]uint64
+	present:[]bool
+	fn init(plan:LiveAtomPlan)
+	{
+		self.plan = plan; self.addresses = new([]uint64); self.present = new([]bool)
+		for _ = plan.placements { append(self.addresses, uint64(0)); append(self.present, false) }
+	}
+}
+
+fn AddressLiveAtoms(plan:LiveAtomPlan, layout:SegmentPlan) LiveAtomAddresses, error
+{
+	if plan == nil or plan.sections == nil or plan.partition == nil or layout == nil or len(plan.placements) != len(plan.partition.atoms) { ret nil, linkError("invalid live atom address input") }
+	bases = new([]uint64); found = new([]bool)
+	for _ = plan.sections.sections { append(bases, uint64(0)); append(found, false) }
+	for segment = layout.segments
+	{
+		if segment == nil { ret nil, linkError("invalid live atom segment") }
+		for placed = segment.sections
+		{
+			if placed == nil or placed.index < 0 or placed.index >= len(bases) or found[placed.index] { ret nil, linkError("invalid live atom output placement") }
+			section = plan.sections.sections[placed.index]
+			if section == nil or section.size < 0 or section.segment != segment.name or placed.zeroFill != sectionIsZeroFill(section.flags) or placed.address < segment.address or placed.address - segment.address > segment.virtualSize or uint64(section.size) > segment.virtualSize - (placed.address - segment.address) { ret nil, linkError("live atom section outside segment") }
+			bases[placed.index] = placed.address; found[placed.index] = true
+		}
+	}
+	for present = found { if !present { ret nil, linkError("live atom output section is not placed") } }
+	result = new LiveAtomAddresses(plan)
+	for index, placement = plan.placements
+	{
+		if placement == nil { ret nil, linkError("invalid live atom placement") }
+		if placement.section == -1 { continue }
+		if placement.section < 0 or placement.section >= len(bases) or placement.offset < 0 { ret nil, linkError("invalid live atom address") }
+		atom = plan.partition.atoms[index]; section = plan.sections.sections[placement.section]
+		if atom == nil or atom.size < 0 or placement.offset > section.size or atom.size > section.size - placement.offset { ret nil, linkError("live atom outside output section") }
+		address, e = layoutAdd(bases[placement.section], uint64(placement.offset)); if e != nil { ret nil, e }
+		result.addresses[index] = address; result.present[index] = true
+	}
+	ret result, nil
+}
+
+// LiveInputAddress maps a section-relative input offset to a retained atom.
+// It returns false for discarded atoms; callers must not patch their bytes.
+fn LiveInputAddress(addresses:LiveAtomAddresses, unit:int64, section:int64, offset:int64) uint64, bool, error
+{
+	if addresses == nil or addresses.plan == nil or addresses.plan.partition == nil { ret 0, false, linkError("invalid live atom addresses") }
+	index, e = atomAt(addresses.plan.partition, unit, section, offset); if e != nil { ret 0, false, e }
+	if index >= len(addresses.present) or index >= len(addresses.addresses) { ret 0, false, linkError("invalid live atom address mapping") }
+	if !addresses.present[index] { ret 0, false, nil }
+	atom = addresses.plan.partition.atoms[index]
+	address, ae = layoutAdd(addresses.addresses[index], uint64(offset - atom.start)); if ae != nil { ret 0, false, ae }
+	ret address, true, nil
+}

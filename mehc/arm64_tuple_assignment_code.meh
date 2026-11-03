@@ -1,0 +1,97 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+// Keep the result private until destination validation succeeds. Scratch leaves
+// transferred into local roots are cleared before the remaining tuple is released.
+fn arm64WideTupleAssignmentCode(n:Node, s:Arm64State) Arm64Code
+{
+	t = arm64ExprType(n.parts[0], s)
+	manualMove = arm64ManualOwnedTupleLocal(n.parts[0], s)
+	borrowedSource = arm64ManualBorrowedWideTupleParameter(n.parts[0], s)
+	if len(n.extra) != arm64TupleLaneCount(t) { s.error = "Darwin/arm64 direct backend requires matching tuple destinations at " + s.sourcePath + ":" + n.line.str(); ret new Arm64Code }
+	base = s.scratchBase * 8
+	code = arm64CodeJoin([arm64ExpressionCode(n.parts[0], s, 1), arm64StoreWideTupleCode(t, base, s), arm64OwnWideTupleSlotCode(n.parts[0], t, base, 1, s)])
+	for index, target = n.extra
+	{
+		element = arm64TupleElement(t, index, s)
+		offset = base + arm64TupleLaneOffset(t, index) * 8
+		if target.text == "_" { continue }
+		destination = arm64LocalNodeType(target, s)
+		if destination == nil
+		{
+			key = target.text; if target.boundGlobal != "" { key = target.boundGlobal }
+			destination = s.globalTypes[key]
+		}
+		pairElement = arm64SupportedPairTuple(destination, s) and destination.name == element.name
+		if destination == nil or (!pairElement and !arm64ResultAssignable(destination, element, s))
+		{
+			s.error = "Darwin/arm64 direct backend requires compatible tuple destinations at " + s.sourcePath + ":" + n.line.str(); ret new Arm64Code
+		}
+		if destination.kind == TK.Tuple
+		{
+			if arm64LocalNodeType(target, s) == nil { s.error = "Darwin/arm64 direct backend requires local tuple destinations at " + s.sourcePath + ":" + n.line.str(); ret new Arm64Code }
+			slot = arm64Slot(s, target.text)
+			if pairElement
+			{
+				arm64CodeAppend(code, arm64OwnerReloadCode(offset / 8, 2, s)); arm64CodeAppend(code, arm64StorePairTupleSlotCode(destination, slot, s))
+			}
+			else
+			{
+				if arm64ManagedWideTuple(destination, s)
+				{
+					if s.referenceSlots[slot] != nil { arm64CodeAppend(code, arm64ClearReferenceSlotCode(s, slot)) }
+					else { arm64CodeAppend(code, arm64ReleaseTupleSlotCode(destination, slot * 8, s)) }
+				}
+				arm64CodeAppend(code, arm64StackAddressCode(0, offset, s)); arm64CodeAppend(code, arm64StoreWideTupleCode(destination, slot * 8, s))
+				if arm64ManagedWideTuple(destination, s) { arm64CodeAppend(code, arm64MarkReferenceSlotOwnedCode(s, slot)) }
+			}
+			arm64CodeAppend(code, arm64ClearTupleOwnershipCode(destination, offset, s))
+			if borrowedSource and (arm64ManagedPairTuple(destination, s) or arm64ManagedWideTuple(destination, s)) { s.manualBorrowedTupleLanes[target.text] = true }
+			if manualMove and (arm64ManagedPairTuple(destination, s) or arm64ManagedWideTuple(destination, s)) { s.manualOwnedTupleLocals[target.text] = true }
+			continue
+		}
+		if element.kind == TK.Interface
+		{
+			if arm64LocalNodeType(target, s) == nil { s.error = "Darwin/arm64 direct backend requires local interface tuple destinations at " + s.sourcePath + ":" + n.line.str(); ret new Arm64Code }
+			arm64CodeAppend(code, arm64OwnerReloadCode(offset / 8, 2, s))
+			if !borrowedSource and !manualMove { arm64CodeAppend(code, arm64RetainInterfaceCode(s, 1)) }
+			if borrowedSource { arm64CodeAppend(code, arm64OwnBorrowedManualTupleLaneCode(element, s)) }
+			arm64CodeAppend(code, arm64StoreInterfaceSlotCode(s, arm64Slot(s, target.text)))
+			if manualMove { arm64CodeAppend(code, arm64ZeroLocalWordsCode(offset, 2, s)) }
+			if borrowedSource and arm64InterfaceReferenceType(element, s) { s.manualBorrowedTupleLanes[target.text] = true }
+			continue
+		}
+		register = arm64.GPR(0, 64); if arm64ScalarFloatType(element) { register = arm64.SIMD(0, 64) }
+		arm64CodeAppend(code, arm64RawValueCode(8, false, register, arm64.SP(64), offset, s))
+		arm64CodeAppend(code, arm64NormaliseCode(destination)); arm64CodeAppend(code, arm64ConvertResultCode(destination, element))
+		if borrowedSource { arm64CodeAppend(code, arm64OwnBorrowedManualTupleLaneCode(element, s)) }
+		if arm64LocalNodeType(target, s) != nil
+		{
+			if borrowedSource and arm64ManagedTupleLane(element, s) { s.manualBorrowedTupleLanes[target.text] = true }
+			if arm64ScalarFloatType(destination) { arm64CodeAppend(code, arm64FloatLocalStoreCode(target.text, arm64Slot(s, target.text), s)) }
+			else
+			{
+				arm64CodeAppend(code, arm64StoreStringSlotCode(s, arm64Slot(s, target.text)))
+				if !manualMove and !borrowedSource and arm64ManagedTupleLane(element, s) { arm64CodeAppend(code, arm64ZeroLocalWordsCode(offset, 1, s)) }
+			}
+		}
+		else
+		{
+			if borrowedSource and arm64ManagedTupleLane(element, s)
+			{
+				s.error = "Darwin/arm64 direct backend does not support escaping borrowed managed tuple parameters to globals at " + s.sourcePath + ":" + arm64TupleSourceLine(n.parts[0], s).str(); ret new Arm64Code
+			}
+			key = arm64GlobalKey(target, s); arm64CodeAppend(code, arm64GlobalStoreCode(key, destination, s)); s.usedGlobals[key] = true
+		}
+		if borrowedSource and arm64ManagedTupleLane(element, s) { s.manualBorrowedTupleLanes[target.text] = true }
+		if manualMove and arm64ManagedTupleLane(element, s) { arm64CodeAppend(code, arm64ZeroLocalWordsCode(offset, 1, s)) }
+	}
+	if arm64ManagedWideTuple(t, s) and !manualMove and !borrowedSource { arm64CodeAppend(code, arm64ReleaseTupleSlotCode(t, base, s)) }
+	if manualMove
+	{
+		sourceSlot = arm64Slot(s, n.parts[0].text)
+		for word = 0; word < arm64WideTupleWords(t); word += 1 { arm64CodeAppend(code, arm64ZeroLocalWordsCode((sourceSlot + word) * 8, 1, s)) }
+	}
+	ret code
+}

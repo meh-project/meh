@@ -1,0 +1,150 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-package-script.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+fail()
+{
+	echo "package_script_test: $*" >&2
+	exit 1
+}
+
+fixture=$tmp/repository
+mkdir -p "$fixture/mehc"
+fixture=$(CDPATH= cd -- "$fixture" && pwd)
+cp "$root/package" "$fixture/package"
+sysroots=$tmp/plugins
+for name in arm64 amd64
+do
+	mkdir -p "$sysroots/toolchain.freebsd-$name@15.1/usr/lib" "$sysroots/toolchain.freebsd-$name@15.1/usr/include"
+	: >"$sysroots/toolchain.freebsd-$name@15.1/usr/lib/crt1.o"
+	: >"$sysroots/toolchain.freebsd-$name@15.1/usr/include/stdio.h"
+done
+sysroots=$(CDPATH= cd -- "$sysroots" && pwd)
+log=$tmp/invocations
+cat >"$tmp/fake-mehc" <<'SH'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >>"$PACKAGE_TEST_LOG"
+printf 'cross target output\n' >"$PACKAGE_TEST_ROOT/mehc/mehc"
+if [ "${PACKAGE_TEST_TOOL_FAIL:-}" = 1 ] && [ "$*" = 'tool install toolchain.freebsd-arm64' ]; then exit 23; fi
+case " $* " in
+*" -T $PACKAGE_TEST_FAIL "*) exit 23 ;;
+esac
+# A successful build leaves the shared library images the plan would have put
+# in its per-target build directory, because the runtime bundle step reads them
+# from there. Both the folder and the filenames name the platform and
+# architecture, as the compiler's own output does.
+target=
+while [ "$#" -gt 0 ]
+do
+	if [ "$1" = -T ]; then target=$2; shift; fi
+	shift
+done
+case ${target:-} in
+'') exit 0 ;;
+darwin/*) ext=dylib ;;
+*) ext=so ;;
+esac
+leaf=${target%%/*}-${target#*/}
+images=$PACKAGE_TEST_ROOT/build/$leaf
+mkdir -p "$images"
+printf 'runtime image\n' >"$images/libmeh_runtime.$ext"
+printf 'standard library image\n' >"$images/libmeh_std.$ext"
+SH
+chmod +x "$tmp/fake-mehc" "$fixture/package"
+cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
+
+PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none \
+	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
+
+[ "$(grep -c '^package ' "$log")" = 6 ] || fail "script did not invoke exactly six builds"
+for name in arm64 amd64
+do
+	grep -Fx "tool install toolchain.freebsd-$name" "$log" >/dev/null || fail "missing FreeBSD $name tool install"
+done
+for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64
+do
+	invocation="package $fixture -T $target --force --stdlib $fixture/stdlib"
+	case $target in
+	freebsd/arm64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-arm64@15.1 --linker ld.lld --static-runtime --static-stdlib" ;;
+	freebsd/x86_64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-amd64@15.1 --linker ld.lld --static-runtime --static-stdlib" ;;
+	esac
+	grep -Fx "$invocation" "$log" >/dev/null || fail "missing canonical $target invocation"
+done
+[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
+[ "$(cat "$fixture/mehc/mehc")" = "cross target output" ] || fail "fixture did not simulate checkout compiler replacement"
+
+# Every platform that links the Meh libraries dynamically also publishes them
+# as a runtime distribution, in addition to the compiler archive.
+libraries=$fixture/dist/libraries
+for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64
+do
+	leaf=${target%%/*}-${target#*/}
+	ext=dylib
+	case $target in linux/*) ext=so ;; esac
+	archive=$libraries/meh-runtime-$leaf.tgz
+	[ -f "$archive" ] || fail "missing $target library archive"
+	tar -tzf "$archive" >"$tmp/$leaf.list" || fail "could not list $archive"
+	grep -Fqx "lib/libmeh_runtime.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the runtime"
+	grep -Fqx "lib/libmeh_std.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the standard library"
+	installer=$libraries/install-meh-runtime-$leaf.sh
+	[ -x "$installer" ] || fail "missing or unexecutable $target installer"
+	grep -Fq '#--MEH-RUNTIME-ARCHIVE--' "$installer" || fail "$target installer embedded no archive"
+done
+for target in freebsd/arm64 freebsd/x86_64
+do
+	leaf=${target%%/*}-${target#*/}
+	[ ! -e "$libraries/meh-runtime-$leaf.tgz" ] || fail "static $target target published a library archive"
+	[ ! -e "$libraries/install-meh-runtime-$leaf.sh" ] || fail "static $target target published an installer"
+done
+
+# The installers are self-contained, so run one and check it unpacks the
+# embedded archive on its own. Only the host platform can pass its own guard,
+# so ask for the target the fixture was built for.
+host_os=
+host_arch=
+case $(uname -s) in
+Darwin) host_os=darwin; host_ext=dylib ;;
+Linux) host_os=linux; host_ext=so ;;
+esac
+case $(uname -m) in
+arm64 | aarch64) host_arch=arm64 ;;
+x86_64 | amd64) host_arch=x86_64 ;;
+esac
+if [ -n "$host_os" ] && [ -n "$host_arch" ]; then
+	host_leaf=$host_os-$host_arch
+	prefix=$tmp/runtime-prefix
+	MEH_PREFIX=$prefix sh "$libraries/install-meh-runtime-$host_leaf.sh" >"$tmp/install.log" 2>&1 || {
+		cat "$tmp/install.log" >&2
+		fail "$host_leaf installer could not install"
+	}
+	[ -f "$prefix/lib/libmeh_runtime.$host_ext" ] || fail "$host_leaf installer placed no runtime"
+	[ -f "$prefix/lib/libmeh_std.$host_ext" ] || fail "$host_leaf installer placed no standard library"
+else
+	echo "package script: skipping installer execution check on unsupported host ${host_os:-unknown}/${host_arch:-unknown}"
+fi
+
+failure_target=$(sed -n '/^package /{s/.* -T \([^ ]*\) --force.*/\1/p;q;}' "$log")
+: >"$log"
+cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
+if (cd / && PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=$failure_target \
+	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package")
+then
+	fail "target failure was ignored"
+fi
+[ "$(grep -c '^package ' "$log")" = 1 ] || fail "script continued after a target failure"
+
+: >"$log"
+cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
+if PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none PACKAGE_TEST_TOOL_FAIL=1 \
+	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
+then
+	fail "tool install failure was ignored"
+fi
+[ "$(grep -c '^package ' "$log")" = 1 ] || fail "script built a target after tool install failure"
+[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
+
+echo "package script: ok"

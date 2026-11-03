@@ -1,0 +1,179 @@
+@mod runtime
+
+// Mutex policy. The lock flag and waiter list are both Meh-owned; each mutex
+// carries its own short-lived lock so unrelated mutexes do not contend on the
+// scheduler coordination lock.
+const WaitObjectLockOffset:int64 = 16
+
+fn waitObjectLock(object:uint64)
+{
+	coroLockAcquire(object + uint(WaitObjectLockOffset))
+}
+
+fn waitObjectUnlock(object:uint64)
+{
+	coroLockRelease(object + uint(WaitObjectLockOffset))
+}
+// Mutex and waitgroup waiters use the same two-pointer node: coroutine at
+// offset 0 and next node at offset 8. A node is removed by the waker but is
+// freed by the resumed coroutine, while cancellation removes and frees it
+// synchronously because the cancelled coroutine never resumes.
+fn waitNodeNew(coro:uint64) uint64
+{
+	node = rawAlloc(16)
+	rawStorePtr(node, 0, coro)
+	rawStorePtr(node, 8, uint(0))
+	ret node
+}
+
+fn waitNodeUnlink(object:uint64, node:uint64) bool
+{
+	prev:uint64 = 0
+	cur = rawLoadPtr(object, 8)
+	for cur != uint(0)
+	{
+		if cur == node
+		{
+			next = rawLoadPtr(cur, 8)
+			if prev == uint(0)
+			{
+				rawStorePtr(object, 8, next)
+			}
+			else
+			{
+				rawStorePtr(prev, 8, next)
+			}
+			ret true
+		}
+		prev = cur
+		cur = rawLoadPtr(cur, 8)
+	}
+	ret false
+}
+
+fn waitNodeFinish(object:uint64, node:uint64)
+{
+	waitNodeUnlink(object, node)
+	rawFree(node)
+}
+
+fn waitNodeUnlinkSlot(slot:uint64, node:uint64) bool
+{
+	prev:uint64 = 0
+	cur = rawLoadPtr(slot, 0)
+	for cur != uint(0)
+	{
+		if cur == node
+		{
+			next = rawLoadPtr(cur, 8)
+			if prev == uint(0)
+			{
+				rawStorePtr(slot, 0, next)
+			}
+			else
+			{
+				rawStorePtr(prev, 8, next)
+			}
+			ret true
+		}
+		prev = cur
+		cur = rawLoadPtr(cur, 8)
+	}
+	ret false
+}
+
+fn waitNodeFinishSlot(slot:uint64, node:uint64)
+{
+	waitNodeUnlinkSlot(slot, node)
+	rawFree(node)
+}
+
+// Called by the native cancellation path while the lifecycle lock is held.
+fn waitCancel(kind:int64, object:uint64, node:uint64)
+{
+	if kind == 4 and node != uint(0)
+	{
+		waitNodeUnlinkSlot(object, node)
+		rawFree(node)
+	}
+	if (kind == 5 or kind == 6) and node != uint(0)
+	{
+		waitObjectLock(object)
+		waitNodeUnlink(object, node)
+		rawFree(node)
+		waitObjectUnlock(object)
+	}
+}
+
+fn mtxNew() mutex
+{
+	m = rawAlloc(24)
+	rawStore32(m, 0, 0)
+	rawStorePtr(m, 8, uint(0))
+	rawStore32(m, WaitObjectLockOffset, 0)
+	raceMutexCreate(m)
+	ret rawWrap(m)
+}
+
+fn mtxFree(m:uint64)
+{
+	raceMutexDestroy(m)
+	rawFree(m)
+}
+
+fn mtxLock(m:uint64)
+{
+	raceMutexPreLock(m, 0)
+	for
+	{
+		waitObjectLock(m)
+		if rawLoad32(m, 0) == 0
+		{
+			rawStore32(m, 0, 1)
+			waitObjectUnlock(m)
+			raceMutexPostLock(m, 0)
+			ret
+		}
+		coro = meh_tls_coro_get()
+		node = waitNodeNew(coro)
+		rawStorePtr(node, 8, rawLoadPtr(m, 8))
+		rawStorePtr(m, 8, node)
+		raceMutexPreDivert(m)
+		coroParkWaitObject(coro, 5, m, 0, 0, node)
+		raceMutexPostDivert(m)
+		waitObjectLock(m)
+		waitNodeFinish(m, node)
+		waitObjectUnlock(m)
+	}
+}
+
+fn mtxUnlock(m:uint64)
+{
+	raceMutexPreUnlock(m)
+	waitObjectLock(m)
+	rawStore32(m, 0, 0)
+	node = rawLoadPtr(m, 8)
+	if node != uint(0)
+	{
+		rawStorePtr(m, 8, rawLoadPtr(node, 8))
+		coroTryWake(rawLoadPtr(node, 0))
+	}
+	waitObjectUnlock(m)
+	raceMutexPostUnlock(m)
+}
+
+fn mtxTrylock(m:uint64) bool
+{
+	raceMutexPreLock(m, RaceMutexTryLock)
+	waitObjectLock(m)
+	if rawLoad32(m, 0) != 0
+	{
+		waitObjectUnlock(m)
+		raceMutexPostLock(m, RaceMutexTryLock | RaceMutexTryLockFailed)
+		ret false
+	}
+	rawStore32(m, 0, 1)
+	waitObjectUnlock(m)
+	raceMutexPostLock(m, RaceMutexTryLock)
+	ret true
+}

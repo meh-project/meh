@@ -1,0 +1,155 @@
+@mod filewatcher
+@inc test
+
+fn fwFixtureRecord(wd:int64, mask:int64, cookie:int64, name:string) []byte
+{
+	n = len(name)
+	if n > 0 { n = ((n + 1 + 3) / 4) * 4 }
+	data = bytes(16 + n)
+	p = syscallListData(data)
+	rawStore32(p, 0, wd)
+	rawStore32(p, 4, mask)
+	rawStore32(p, 8, cookie)
+	rawStore32(p, 12, n)
+	chars = strbytes(name)
+	for i = 0; i < len(chars); i += 1 { data[16 + i] = chars[i] }
+	ret data
+}
+fn fwFixtureDecode(state:watcherState, wd:int64, mask:int64, cookie:int64, name:string) error
+{
+	state.buffer = fwFixtureRecord(wd, mask, cookie, name)
+	ret fwInotifyDecode(state, len(state.buffer))
+}
+fn fwFixtureEvent(state:watcherState, kind:int64, path:string, oldPath:string, isDir:bool, rescan:bool) bool
+{
+	event = fwDequeue(state)
+	ret event != nil and event.Kind == kind and event.Path == path and event.OldPath == oldPath and event.IsDir == isDir and event.NeedsRescan == rescan
+}
+fn InotifyFixture() int64
+{
+	t = new test.Tester
+	state = new watcherState
+	// Deliberately invalid host descriptors: synthetic Linux events can be
+	// decoded safely on a BSD host, without closing unrelated real resources.
+	a = new watchEntry("/one", true, 1)
+	a.fd = 1000000000
+	b = new watchEntry("/two", true, 2)
+	b.fd = 1000000001
+	append(state.watches, a)
+	append(state.watches, b)
+	t.expect(fwFixtureDecode(state, a.fd, fwInMovedFrom, 17, "from") == nil, "decode move source")
+	t.expect(fwDequeue(state) == nil, "move source waits for matching cookie")
+	t.expect(fwFixtureDecode(state, a.fd, fwInMovedFrom, 18, "unpaired") == nil, "second pending cookie")
+	t.expect(fwFixtureDecode(state, b.fd, fwInMovedTo, 17, "to") == nil, "move destination in separate read and watch")
+	t.expect(fwFixtureEvent(state, Renamed, "/two/to", "/one/from", false, false), "pair correct rename cookie")
+	fwFlushRenames(state)
+	t.expect(fwFixtureEvent(state, Removed, "/one/unpaired", "", false, false), "unmatched move becomes removal")
+	t.expect(len(state.pending) == 0, "flush releases pending renames")
+	t.expect(fwFixtureDecode(state, a.fd, fwInMovedTo | fwInIsDir, 99, "incoming") == nil, "unmatched directory move in")
+	t.expect(fwFixtureEvent(state, Created, "/one/incoming", "", true, false), "incoming move becomes creation")
+	masks = [fwInCreate, fwInDelete, fwInModify, fwInAttrib, fwInDeleteSelf, fwInMoveSelf]
+	kinds = [Created, Removed, Modified, Modified, Removed, Removed]
+	for i = 0; i < len(masks); i += 1
+	{
+		name = "child"
+		path = "/one/child"
+		isDir = false
+		if i >= 4 { name = ""; path = "/one"; isDir = true }
+		t.expect(fwFixtureDecode(state, a.fd, masks[i], 0, name) == nil, "decode event family")
+		t.expect(fwFixtureEvent(state, kinds[i], path, "", isDir, false), "event family semantics")
+	}
+	alias = new watchEntry("/alias", true, 3)
+	alias.fd = a.fd
+	append(state.watches, alias)
+	t.expect(fwFixtureDecode(state, a.fd, fwInCreate, 0, "same") == nil, "shared inode descriptor")
+	t.expect(fwFixtureEvent(state, Created, "/one/same", "", false, false), "original lexical path delivered")
+	t.expect(fwFixtureEvent(state, Created, "/alias/same", "", false, false), "alias lexical path delivered")
+	t.expect(fwFixtureDecode(state, 1000000010, fwInCreate, 0, "unknown") == nil and fwDequeue(state) == nil, "unknown descriptor ignored")
+	_ = fwFixtureDecode(state, a.fd, fwInMovedFrom, 20, "lost")
+	t.expect(fwFixtureDecode(state, -1, fwInOverflow, 0, "") == nil, "overflow record")
+	t.expect(fwFixtureEvent(state, Overflow, "", "", false, true), "overflow requires rescan")
+	t.expect(len(state.pending) == 0, "overflow invalidates uncertain rename pairs")
+	oldFD = a.fd
+	t.expect(fwFixtureDecode(state, oldFD, fwInIgnored, 0, "") == nil, "automatic watch removal")
+	t.expect(a.fd == -1 and alias.fd == -1 and !a.active and !alias.active, "retire all aliases of ignored descriptor")
+	t.expect(fwFixtureDecode(state, oldFD, fwInModify, 0, "stale") == nil and fwDequeue(state) == nil, "retired descriptor ignored")
+	state.buffer = bytes(15)
+	t.expect(fwInotifyDecode(state, 15) != nil, "reject short header")
+	state.buffer = fwFixtureRecord(b.fd, fwInCreate, 0, "x")
+	rawStore32(syscallListData(state.buffer), 12, 0xffffffff)
+	t.expect(fwInotifyDecode(state, len(state.buffer)) != nil, "reject record length beyond buffer")
+	state.buffer = fwFixtureRecord(b.fd, fwInCreate, 0, "x")
+	state.buffer[len(state.buffer) - 1] = 1
+	t.expect(fwInotifyDecode(state, len(state.buffer)) != nil, "reject unterminated name padding")
+	t.expect(fwInotifyDecode(state, -1) != nil, "reject negative buffer length")
+	t.expect(fwInotifyDecode(state, len(state.buffer) + 1) != nil, "reject buffer length beyond allocation")
+	// Multiple records in one buffer preserve kernel order.
+	first = fwFixtureRecord(b.fd, fwInCreate, 0, "a")
+	second = fwFixtureRecord(b.fd, fwInDelete, 0, "b")
+	for value = second { append(first, value) }
+	state.buffer = first
+	t.expect(fwInotifyDecode(state, len(first)) == nil, "decode concatenated records")
+	t.expect(fwFixtureEvent(state, Created, "/two/a", "", false, false), "first concatenated event")
+	t.expect(fwFixtureEvent(state, Removed, "/two/b", "", false, false), "second concatenated event")
+	b.fd = -1
+	ret t.summary("filewatcher inotify decoder")
+}
+
+mut fwFixtureInotifyMode:int64
+mut fwFixtureReadCalls:int64
+mut fwFixturePpollSeconds:int64
+mut fwFixturePpollNanos:int64
+mut fwFixturePpollInfinite:bool
+fn fwFixtureInotifySyscall(number:uint64, a0:uint64, a1:uint64, a2:uint64, a3:uint64, a4:uint64, a5:uint64) int64
+{
+	if fwFixtureInotifyMode == 0 { ret syscall(number, a0, a1, a2, a3, a4, a5) }
+	if number == fwPpollNumber
+	{
+		fwFixturePpollInfinite = a2 == uint(0)
+		if a2 != uint(0)
+		{
+			fwFixturePpollSeconds = rawLoad64(a2, 0)
+			fwFixturePpollNanos = rawLoad64(a2, 8)
+		}
+		rawStore16(a0, 6, 1)
+		if fwFixtureInotifyMode == 3 { rawStore16(a0, 6, 0x20) }
+		ret 1
+	}
+	if number == SyscallRead
+	{
+		fwFixtureReadCalls += 1
+		if fwFixtureInotifyMode == 1
+		{
+			if fwFixtureReadCalls == 1 { ret -4 }
+			ret -11
+		}
+		// A malformed record tests that the decoding diagnostic survives polling.
+		for i = 0; i < 16; i += 1 { rawStore8(a1, i, 0) }
+		rawStore32(a1, 12, 0xffffffff)
+		ret 16
+	}
+	ret -22
+}
+fn InotifyPollFixture() int64
+{
+	t = new test.Tester
+	state = new watcherState
+	fwFixtureInotifyMode = 1
+	fwFixtureReadCalls = 0
+	result, e = fwInotifyPoll(state, 9223372036854775807)
+	t.expect(result == 1 and e == nil and fwFixtureReadCalls == 1, "interrupted read returns to deadline policy")
+	t.expect(fwFixturePpollSeconds == 9223372036854775 and fwFixturePpollNanos == 807000000, "ppoll preserves maximum timeout as timespec")
+	fwFixtureReadCalls = 0
+	result, e = fwInotifyPoll(state, -1)
+	t.expect(result == 1 and e == nil and fwFixturePpollInfinite, "infinite ppoll uses null timespec")
+	fwFixtureInotifyMode = 2
+	result, e = fwInotifyPoll(state, 0)
+	t.expect(result == -1 and e != nil, "poll preserves malformed-record error")
+	t.expect(fwFixturePpollSeconds == 0 and fwFixturePpollNanos == 0, "nonblocking ppoll uses zero timespec")
+	fwFixtureInotifyMode = 3
+	fwFixtureReadCalls = 0
+	result, e = fwInotifyPoll(state, 0)
+	t.expect(result == -9 and e == nil and fwFixtureReadCalls == 0, "invalid descriptor poll flag is reported before reading")
+	fwFixtureInotifyMode = 0
+	ret t.summary("filewatcher inotify poll boundaries")
+}

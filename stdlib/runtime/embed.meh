@@ -1,0 +1,168 @@
+@mod runtime
+@inc gzip
+
+const runtimeEmbedMaxSize:int64 = 67108864
+
+// The compiler passes immutable manifest records through this raw ABI. The
+// runtime copies them into process-local managed storage, so generated
+// binaries do not retain a dependency on the compiler's input files.
+class RuntimeEmbeddedFile
+{
+	path:string
+	data:[]byte
+	size:int64
+	codec:int64
+	checksum:uint64
+	decoded:[]byte
+	state:int64
+}
+
+mut runtimeEmbeddedFiles:[]RuntimeEmbeddedFile
+
+// Diagnostics run after user work and release the registry's persistent
+// references before counting application leaks, including decoded assets.
+fn runtimeEmbedShutdown()
+{
+	runtimeEmbeddedFiles = nil
+}
+
+fn embedCopyBytes(address:uint64, count:int64) []byte
+{
+	out = bytes(count)
+	if count <= 0 { ret out }
+	dst = rawLoadPtr(rawAddr(out), 24)
+	for i = 0; i < count; i += 1
+	{
+		rawStore8(dst, i, rawLoad8(address, i))
+	}
+	ret out
+}
+
+fn embedCRC(data:[]byte) uint64
+{
+	crc:uint64 = 0xFFFFFFFF
+	for i = 0; i < len(data); i += 1
+	{
+		crc = crc ^ uint(data[i])
+		for bit = 0; bit < 8; bit += 1
+		{
+			mask:uint64 = 0
+			if (crc & 1) != 0 { mask = 0xFFFFFFFF }
+			crc = (crc >> 1) ^ (0xEDB88320 & mask)
+		}
+	}
+	ret crc ^ 0xFFFFFFFF
+}
+
+fn embedRegister(pathAddress:uint64, pathLength:int64, dataAddress:uint64, dataLength:int64, size:int64, codec:int64, checksum:uint64)
+{
+	entry = new RuntimeEmbeddedFile
+	entry.state = -1
+	if pathLength <= 0 or pathLength > runtimeEmbedMaxSize or dataLength < 0 or dataLength > runtimeEmbedMaxSize or size < 0 or size > runtimeEmbedMaxSize or codec < 0 or codec > 1 or (codec == 0 and dataLength != size)
+	{
+		append(runtimeEmbeddedFiles, entry)
+		ret
+	}
+	pathBytes = embedCopyBytes(pathAddress, pathLength)
+	entry.path = str(pathBytes, 0, pathLength)
+	entry.data = embedCopyBytes(dataAddress, dataLength)
+	entry.size = size
+	entry.codec = codec
+	entry.checksum = checksum
+	entry.decoded = bytes(0)
+	entry.state = 0
+	append(runtimeEmbeddedFiles, entry)
+}
+
+fn runtimeEmbedFind(path:string) RuntimeEmbeddedFile
+{
+	for i = 0; i < len(runtimeEmbeddedFiles); i += 1
+	{
+		if runtimeEmbeddedFiles[i].path == path { ret runtimeEmbeddedFiles[i] }
+	}
+	ret nil
+}
+
+fn runtimeEmbedRead(path:string) []byte, error
+{
+	entry = runtimeEmbedFind(path)
+	if entry == nil { ret bytes(0), error("embedded file not found: " + path) }
+	if entry.state < 0 { ret bytes(0), error("embedded file has malformed metadata: " + path) }
+	if entry.state == 0
+	{
+		if entry.size < 0 or entry.size > runtimeEmbedMaxSize or len(entry.data) > runtimeEmbedMaxSize
+		{
+			ret bytes(0), error("embedded file exceeds size limit: " + path)
+		}
+		if entry.codec == 0
+		{
+			entry.decoded = entry.data
+		}
+	else if entry.codec == 1
+	{
+		decoded, e = gzip.Gunzip(entry.data)
+		if e != nil { ret bytes(0), e }
+		entry.decoded = decoded
+		}
+		else
+		{
+			ret bytes(0), error("embedded file uses unsupported codec")
+		}
+		if len(entry.decoded) != entry.size or embedCRC(entry.decoded) != entry.checksum
+		{
+			ret bytes(0), error("embedded file metadata mismatch: " + path)
+		}
+		entry.state = 1
+	}
+	ret entry.decoded[0:len(entry.decoded)], nil
+}
+
+fn runtimeEmbedExists(path:string) bool
+{
+	ret runtimeEmbedFind(path) != nil
+}
+
+fn runtimeEmbedIsdir(path:string) bool
+{
+	prefix = path
+	if len(prefix) > 0 { prefix = prefix + "/" }
+	for i = 0; i < len(runtimeEmbeddedFiles); i += 1
+	{
+		if len(prefix) == 0 or (len(runtimeEmbeddedFiles[i].path) > len(prefix) and str(strbytes(runtimeEmbeddedFiles[i].path), 0, len(prefix)) == prefix)
+		{
+			if len(prefix) == 0 or runtimeEmbeddedFiles[i].path != path { ret true }
+		}
+	}
+	ret false
+}
+
+fn runtimeEmbedReaddir(path:string) []string, error
+{
+	if len(path) > 0 and !runtimeEmbedIsdir(path) { ret new([]string), error("embedded directory not found: " + path) }
+	prefix = path
+	if len(prefix) > 0 { prefix = prefix + "/" }
+	out = new([]string)
+	for i = 0; i < len(runtimeEmbeddedFiles); i += 1
+	{
+		name = runtimeEmbeddedFiles[i].path
+		if len(prefix) > 0
+		{
+			if len(name) <= len(prefix) or str(strbytes(name), 0, len(prefix)) != prefix { continue }
+			name = str(strbytes(name), len(prefix), len(name) - len(prefix))
+		}
+		slash = -1
+		for j = 0; j < len(name); j += 1 { if name[j] == 47 { slash = j; break } }
+		if slash >= 0 { name = str(strbytes(name), 0, slash) }
+		if len(name) == 0 { continue }
+		seen = false
+		for j = 0; j < len(out); j += 1 { if out[j] == name { seen = true; break } }
+		if !seen
+		{
+			at = len(out)
+			append(out, name)
+			for j = at; j > 0 and out[j - 1] > name; j -= 1 { out[j] = out[j - 1]; out[j - 1] = name }
+		}
+	}
+	if len(path) > 0 and len(out) == 0 { ret out, error("embedded directory not found: " + path) }
+	ret out, nil
+}

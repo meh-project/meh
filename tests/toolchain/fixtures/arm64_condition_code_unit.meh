@@ -1,0 +1,252 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+// These controls need equal-width integer and widened floating promotion.
+fn arm64NumericResult(left:SType, right:SType) SType
+{
+	if left.kind == TK.Float or right.kind == TK.Float
+	{
+		t = new SType; t.kind = TK.Float; t.width = 32
+		if left.kind == TK.Float and left.width == 64 or right.kind == TK.Float and right.width == 64 { t.width = 64 }
+		ret t
+	}
+	ret left
+}
+
+fn conditionOperand(kind:int64, tag:string) Node
+{
+	n = new Node; n.kind = N.Name; n.text = tag; n.tag = tag; n.typ = new SType; n.typ.kind = kind; n.typ.width = 64
+	n.code = new Arm64Code
+	ret n
+}
+
+fn conditionReturn(code:Arm64Code, target:string) Arm64Code
+{
+	one = new arm64.Instruction; one.opcode = arm64.MOVZ; one.rd = arm64.GPR(0, 64); one.immediate = 1
+	zero = new arm64.Instruction; zero.opcode = arm64.MOVZ; zero.rd = arm64.GPR(0, 64)
+	finish = new arm64.Instruction; finish.opcode = arm64.RET; finish.rn = arm64.GPR(30, 64)
+	ret arm64CodeJoin([code, arm64CodeInstructions([one, finish]), arm64CodeItems([arm64obj.Label(target)]), arm64CodeInstructions([zero])])
+}
+
+fn conditionFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	poolText = ""; tupleText = ""; rawExpression = false; reference = ""
+	// The RHS updates an independent counter, so execution controls also
+	// prove short-circuit side effects for arbitrary non-zero Boolean words.
+	for group, op = ["and", "or"]
+	{
+		for inverse = 0; inverse < 2; inverse += 1
+		{
+			s = new Arm64State; s.optimiseMachine = true; s.nextLabel = 8100 + group * 10 + inverse
+			left = conditionOperand(TK.Bool, "L"); left.expectedDepth = 1
+			right = conditionOperand(TK.Bool, "R"); right.expectedDepth = 1
+			load = new arm64.Instruction; load.opcode = arm64.LDR; load.rd = arm64.GPR(9, 64)
+			load.memory = new arm64.MemoryOperand(arm64.GPR(2, 64), arm64.UnsignedOffset, 0)
+			add = new arm64.Instruction; add.opcode = arm64.ADDImm; add.rd = arm64.GPR(9, 64); add.rn = arm64.GPR(9, 64); add.immediate = 1
+			store = new arm64.Instruction; store.opcode = arm64.STR; store.rd = arm64.GPR(9, 64); store.memory = load.memory
+			move = new arm64.Instruction; move.opcode = arm64.ORRReg; move.rd = arm64.GPR(0, 64); move.rn = arm64.ZR(64); move.rm = arm64.GPR(1, 64)
+			right.code = arm64CodeInstructions([load, add, store, move])
+			n = conditionOperand(TK.Bool, "W"); n.kind = N.Binary; n.text = op; n.parts = [left, right]
+			if inverse != 0 { negate = new Node; negate.kind = N.Unary; negate.text = "!"; negate.parts = [n]; n = negate }
+			parentheses = new Node; parentheses.kind = N.Group; parentheses.parts = [n]
+			target = "Llogic" + group.str() + "_" + inverse.str(); finish = "Lmeh" + s.nextLabel.str()
+			expressionTrace = new([]string); code = arm64BranchFalseCode(parentheses, target, s)
+			short = (group == 1) != (inverse != 0)
+			firstTarget = target; if short { firstTarget = finish }
+			firstBranch = "cbz"; if group == 1 { firstBranch = "cbnz" }
+			lastBranch = "cbz"; if inverse != 0 { lastBranch = "cbnz" }
+			expected = "  " + firstBranch + " x0, " + firstTarget + "\n  ldr x9, [x2]\n  add x9, x9, #1\n  str x9, [x2]\n  mov x0, x1\n  " + lastBranch + " x0, " + target + "\n"
+			if short { expected += finish + ":\n" }
+			requireCode(arm64CodeText(code) == expected, "condition-only " + op + " inverse " + inverse.str() + " differs:\n" + arm64CodeText(code) + "expected:\n" + expected)
+			reference += normaliseFunction(program, items, "_logic_" + group.str() + "_" + inverse.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+		}
+	}
+	operators = ["==", "!=", "<", "<=", ">", ">="]
+	fastState = new Arm64State; fastState.optimiseMachine = true
+	truth = conditionOperand(TK.Bool, "W"); truth.kind = N.Other; truth.expectedDepth = 1
+	fastTruth = arm64BranchFalseCode(truth, "Ltruth_fast", fastState)
+	truthText = "  cbz x0, Ltruth_fast\n"
+	requireCode(arm64CodeText(fastTruth) == truthText, "truth conditions use a direct zero branch")
+	reference += normaliseFunction(program, items, "_cond_fast_truth", conditionReturn(fastTruth, "Ltruth_fast"), truthText + "  movz x0, #1\n  ret\nLtruth_fast:\n  mov x0, #0\n")
+	for index, name = ["int", "int64", "uint", "uint64", "uintptr"]
+	{
+		s = new Arm64State; s.optimiseMachine = true
+		left = conditionOperand(TK.UInt, "L"); left.expectedDepth = 2; s.localTypes["L"] = left.typ
+		right = conditionOperand(TK.UInt, "R"); right.kind = N.Call; right.text = name
+		literal = new Node; literal.kind = N.IntLit; right.parts = [literal]
+		for opIndex, op = ["==", "!="]
+		{
+			n = new Node; n.kind = N.Binary; n.text = op; n.parts = [left, right]
+			target = "Lcast_zero" + index.str() + "_" + opIndex.str()
+			expressionTrace = new([]string); code = arm64BranchFalseCode(n, target, s)
+			branch = "cbnz"; if op == "!=" { branch = "cbz" }
+			expected = arm64CodeText(left.code) + "  " + branch + " x0, " + target + "\n"
+			requireCode(arm64CodeText(code) == expected and !Contains(Join(expressionTrace, ","), "valueR"), "full-word zero casts branch without evaluating or spilling a second operand")
+			reference += normaliseFunction(program, items, "_cast_zero_" + index.str() + "_" + opIndex.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+		}
+		s.signatures[name] = new TestSignature
+		requireCode(!arm64ConditionZero(right, s), "same-named functions retain their evaluation")
+		delete(s.signatures, name); s.localTypes[name] = left.typ
+		requireCode(!arm64ConditionZero(right, s), "same-named local bindings retain their evaluation")
+		delete(s.localTypes, name); s.globalTypes[name] = left.typ
+		requireCode(!arm64ConditionZero(right, s), "same-named global bindings retain their evaluation")
+		delete(s.globalTypes, name); literal.value = 1
+		requireCode(!arm64ConditionZero(right, s), "non-zero casts are not zero branches")
+	}
+	for index, op = ["==", "!=", "<"]
+	{
+		s = new Arm64State; s.optimiseMachine = true
+		left = conditionOperand(TK.Int, "L"); left.kind = N.Call; left.expectedDepth = 2; left.code = arm64CallCode("_external")
+		right = conditionOperand(TK.Int, "R"); right.kind = N.IntLit; right.value = 0; right.expectedDepth = 2
+		right.code = arm64CodeInstructions([arm64WideConstant(arm64.MOVZ, arm64.GPR(0, 64), uint64(0), 0)])
+		n = new Node; n.kind = N.Binary; n.text = op; n.parts = [left, right]
+		target = "Lfast_condition" + index.str(); expressionTrace = new([]string)
+		code = arm64BranchFalseCode(n, target, s)
+		expected = arm64CodeText(left.code)
+		if op == "==" { expected += "  cbnz x0, " + target + "\n" }
+		else if op == "!=" { expected += "  cbz x0, " + target + "\n" }
+		else { expected += "  mov x9, x0\n  mov x0, #0\n  cmp x9, x0\n  b.ge " + target + "\n" }
+		requireCode(arm64CodeText(code) == expected, "call-valued integer conditions branch directly without materialising a Boolean")
+		reference += normaliseFunction(program, items, "_fast_condition" + index.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+	}
+	signedFalse = ["ne", "eq", "ge", "gt", "le", "lt"]
+	unsignedFalse = ["ne", "eq", "hs", "hi", "ls", "lo"]
+	rightCode = new arm64.Instruction; rightCode.opcode = arm64.ORRReg; rightCode.rd = arm64.GPR(0, 64); rightCode.rn = arm64.ZR(64); rightCode.rm = arm64.GPR(1, 64)
+	for group = 0; group < 4; group += 1
+	{
+		for index, op = operators
+		{
+			s = new Arm64State; s.nextLabel = 41
+			leftKind = TK.Int; if group == 1 or group == 3 { leftKind = TK.UInt }
+			rightKind = TK.Int; if group == 1 or group == 2 { rightKind = TK.UInt }
+			left = conditionOperand(leftKind, "L"); right = conditionOperand(rightKind, "R"); left.expectedDepth = 2; right.expectedDepth = 2
+			right.code = arm64CodeInstructions([rightCode]); s.localTypes["L"] = left.typ; s.localTypes["R"] = right.typ
+			n = new Node; n.kind = N.Binary; n.text = op; n.parts = [left, right]
+			target = "Lcondition" + group.str() + "_" + index.str(); expressionTrace = new([]string)
+			code = arm64BranchFalseCode(n, target, s)
+			requireCode(Join(expressionTrace, ",") == "typeL@41,typeR@41,valueL@41,typeL@41,tuple,valueR@41,typeR@41,tuple" and s.nextLabel == 41 and s.error == "", "comparison validation, operand order/depth and label ownership")
+			condition = unsignedFalse[index]; if group == 0 { condition = signedFalse[index] }
+			expected = "  mov x9, x0\n  mov x0, x1\n  cmp x9, x0\n  b." + condition + " " + target + "\n"
+			requireCode(arm64CodeText(code) == expected and code.complete, "comparison legacy aliases")
+			reference += normaliseFunction(program, items, "_cond_" + group.str() + "_" + index.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+			s.optimiseMachine = true; n.typ = new SType; n.typ.kind = TK.Bool
+			negate = new Node; negate.kind = N.Unary; negate.text = "!"; negate.parts = [n]
+			inverted = ["eq", "ne", "lo", "ls", "hi", "hs"]
+			if group == 0 { inverted = ["eq", "ne", "lt", "le", "gt", "ge"] }
+			target = "Lnegated" + group.str() + "_" + index.str()
+			code = arm64BranchFalseCode(negate, target, s)
+			expected = "  mov x9, x0\n  mov x0, x1\n  cmp x9, x0\n  b." + inverted[index] + " " + target + "\n"
+			requireCode(arm64CodeText(code) == expected, "negated signed and unsigned comparisons invert the branch condition")
+			reference += normaliseFunction(program, items, "_cond_not_" + group.str() + "_" + index.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+		}
+	}
+	for group = 0; group < 2; group += 1
+	{
+		for index, op = ["==", "!="]
+		{
+			s = new Arm64State; s.nextLabel = 41; kind = TK.Int; if group == 1 { kind = TK.UInt }
+			value = conditionOperand(kind, "L"); value.expectedDepth = 1
+			two = new Node; two.kind = N.IntLit; two.value = 2; zero = new Node; zero.kind = N.IntLit
+			modulo = new Node; modulo.kind = N.Binary; modulo.text = "%"; modulo.parts = [value, two]
+			n = new Node; n.kind = N.Binary; n.text = op; n.parts = [modulo, zero]
+			target = "Lparity" + group.str() + "_" + index.str(); expressionTrace = new([]string)
+			code = arm64BranchFalseCode(n, target, s)
+			requireCode(Join(expressionTrace, ",") == "typeL@41,valueL@41,typeL@41,tuple" and code.complete and s.nextLabel == 41, "parity selection evaluates only numerator at original depth")
+			branch = "tbnz"; if op == "!=" { branch = "tbz" }
+			expected = "  " + branch + " x0, #0, " + target + "\n"
+			requireCode(arm64CodeText(code) == expected, "parity local reference spelling")
+			reference += normaliseFunction(program, items, "_parity_" + group.str() + "_" + index.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+			s.optimiseMachine = true; n.typ = new SType; n.typ.kind = TK.Bool
+			negate = new Node; negate.kind = N.Unary; negate.text = "!"; negate.parts = [n]
+			target = "Lparity_not" + group.str() + "_" + index.str()
+			code = arm64BranchFalseCode(negate, target, s)
+			branch = "tbz"; if op == "!=" { branch = "tbnz" }
+			expected = "  " + branch + " x0, #0, " + target + "\n"
+			requireCode(arm64CodeText(code) == expected, "negated parity inverts the bit-test branch")
+			reference += normaliseFunction(program, items, "_parity_not_" + group.str() + "_" + index.str(), conditionReturn(code, target), expected + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+			two.value = 3; expressionTrace = new([]string)
+			miss, selected = arm64EvenModuloBranchCode(n, target, s, false); requireCode(miss == nil and !selected and len(expressionTrace) == 0, "parity miss does not evaluate operands")
+			two.value = 2; value.reject = true; expressionTrace = new([]string)
+			failed, failureSelected = arm64EvenModuloBranchCode(n, target, s, false)
+			requireCode(failed != nil and failureSelected and s.error == "rejected value", "selected parity failure cannot fall back")
+		}
+	}
+	for scenario = 0; scenario < 7; scenario += 1
+	{
+		s = new Arm64State; s.nextLabel = 41
+		left = conditionOperand(TK.Int, "L"); right = conditionOperand(TK.Int, "R")
+		n = conditionOperand(TK.Bool, "W"); n.expectedDepth = 1; n.kind = N.Binary; n.text = "=="; n.parts = [left, right]
+		s.localTypes["L"] = left.typ; s.localTypes["R"] = right.typ
+		if scenario == 0 { n.kind = N.Other }
+		if scenario == 1 { left.kind = N.Other }
+		if scenario == 2 { right.kind = N.Other }
+		if scenario == 3 { s.localTypes = new(map[string]SType) }
+		if scenario == 4 { left.typ.kind = TK.Bool }
+		if scenario == 5 { n.text = "unknown" }
+		if scenario == 6 { n.text = "+" }
+		expressionTrace = new([]string); code = arm64BranchFalseCode(n, "Lfallback", s)
+		expectedTrace = "valueW@41,typeW@41,tuple"; if scenario >= 4 { expectedTrace = "typeL@41,typeR@41," + expectedTrace }
+		requireCode(Join(expressionTrace, ",") == expectedTrace and s.nextLabel == 41 and code.complete, "fallback selection preserves whole-expression evaluation")
+		if scenario == 0
+		{
+			expected = "  cmp x0, #0\n  b.eq Lfallback\n"
+			requireCode(arm64CodeText(code) == expected, "truthiness legacy spelling")
+			reference += normaliseFunction(program, items, "_cond_truth", conditionReturn(code, "Lfallback"), expected + "  movz x0, #1\n  ret\nLfallback:\n  mov x0, #0\n")
+		}
+	}
+	for raw = [false, true]
+	{
+		s = new Arm64State; n = conditionOperand(TK.Bool, "W"); n.kind = N.Other; n.reject = !raw; rawExpression = raw
+		code = arm64BranchFalseCode(n, "Lboundary", s)
+		if raw { body, err = arm64CodeItemsResult(code); requireCode(!code.complete and err != nil, "raw truthiness operand retained") }
+		else { requireCode(code != nil and s.error == "rejected value", "truthiness operand failure retained") }
+	}
+	rawExpression = false
+	ret reference + conditionSimpleRightFragments(program, items)
+}
+
+fn conditionSimpleRightFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; operators = ["==", "!=", "<", "<=", ">", ">="]
+	for group = 0; group < 3; group += 1
+	{
+		for index, op = operators
+		{
+			s = new Arm64State; s.optimiseMachine = true
+			kind = TK.Int; if group == 2 { kind = TK.UInt }
+			left = conditionOperand(kind, "L"); left.expectedDepth = 2; s.localTypes["L"] = left.typ
+			right = conditionOperand(kind, "R"); right.expectedDepth = 2; right.value = -1
+			literal = new Node; literal.kind = N.IntLit; literal.value = 1
+			right.kind = N.Unary; right.text = "-"; right.parts = [literal]
+			if group == 1 { right.kind = N.Name; right.text = "threshold"; right.boundConstant = "RawWord"; right.parts = new([]Node); right.value = 7 }
+			if group == 2
+			{
+				literal.value = 0
+				complement = new Node; complement.kind = N.Unary; complement.text = "~"; complement.parts = [literal]
+				right.kind = N.Call; right.text = "uint64"; right.parts = [complement]
+			}
+			right.code = arm64IntegerCode(right.value, s)
+			n = new Node; n.kind = N.Binary; n.text = op; n.parts = [left, right]
+			target = "Lsimple_rhs" + group.str() + "_" + index.str(); expressionTrace = new([]string)
+			code = arm64BranchFalseCode(n, target, s)
+			conditions = ["ne", "eq", "ge", "gt", "le", "lt"]
+			if group == 2 { conditions = ["ne", "eq", "hs", "hi", "ls", "lo"] }
+			expected = "  mov x9, x0\n" + arm64CodeText(right.code) + "  cmp x9, x0\n  b." + conditions[index] + " " + target + "\n"
+			trace = Join(expressionTrace, ",")
+			requireCode(arm64CodeText(code) == expected and Contains(trace, "valueL@0") and Contains(trace, "valueR@0") and s.error == "", "simple integer RHS branches directly with ordinary left/right evaluation")
+			constant = "-1"; if group == 1 { constant = "7" }
+			assembly = "  mov x9, x0\n  mov x0, #" + constant + "\n  cmp x9, x0\n  b." + conditions[index] + " " + target + "\n"
+			reference += normaliseFunction(program, items, "_cond_simple_" + group.str() + "_" + index.str(), conditionReturn(code, target), assembly + "  movz x0, #1\n  ret\n" + target + ":\n  mov x0, #0\n")
+		}
+	}
+	// A same-named function may clobber x9: keep whole-expression evaluation.
+	s = new Arm64State; s.optimiseMachine = true; s.signatures["int64"] = new TestSignature
+	left = conditionOperand(TK.Int, "L"); s.localTypes["L"] = left.typ
+	right = conditionOperand(TK.Int, "R"); right.kind = N.Call; right.text = "int64"
+	literal = new Node; literal.kind = N.IntLit; right.parts = [literal]
+	n = conditionOperand(TK.Bool, "W"); n.kind = N.Binary; n.text = "=="; n.parts = [left, right]; n.expectedDepth = 1
+	expressionTrace = new([]string); code = arm64BranchFalseCode(n, "Lshadow_rhs", s)
+	requireCode(arm64CodeText(code) == "  cbz x0, Lshadow_rhs\n" and !Contains(Join(expressionTrace, ","), "valueL"), "shadowed RHS casts keep the call-safe fallback")
+	ret reference
+}

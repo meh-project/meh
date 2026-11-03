@@ -1,0 +1,457 @@
+@dot strings
+@mod compiler
+
+extend class IrGen
+{
+	fn genStringFor(n:Node, coll:ExprValue)
+	{
+		self.rootLoopSource(coll)
+		// Both `for i, r = "str"` (MultiAssign init) and `for r = "str"`
+		// (VarDecl init) iterate runes; the single-variable form has no index.
+		names = new([]Node)
+		hasIndex = false
+		vname = ""
+		if n.parts[0].kind == N.MultiAssign
+		{
+			names = n.parts[0].extra
+			hasIndex = len(names) > 1
+			vname = names[0].text
+			if hasIndex
+			{
+				vname = names[1].text
+			}
+		}
+		else
+		{
+			vname = n.parts[0].text
+		}
+		posSlot = self.declareSlot("$spos")
+		self.emit("  " + posSlot + " = alloca i64, align 8")
+		self.emit("  store i64 0, ptr " + posSlot + ", align 8")
+		self.slotTypes["$spos"] = makeType(TK.Int)
+		islot = ""
+		if hasIndex
+		{
+			islot = self.declareSlot(names[0].text)
+			self.emit("  " + islot + " = alloca i64, align 8")
+			self.slotTypes[names[0].text] = makeType(TK.Int)
+		}
+		vslot = self.declareSlot(vname)
+		self.emit("  " + vslot + " = alloca i64, align 8")
+		self.slotTypes[vname] = new SType(TK.Int, 32, "")
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		endLabel = self.newLabel("for.end")
+		self.pushLoopLabels(condLabel, bodyLabel, condLabel, endLabel, n.tail)
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		lengthLabel = self.newLabel("for.length")
+		present = self.temp()
+		self.emit("  " + present + " = icmp ne ptr " + coll.value + ", null")
+		self.emit("  br i1 " + present + ", label %" + lengthLabel + ", label %" + endLabel)
+		self.emitBlock(lengthLabel)
+		lenV = self.strLength(coll)
+		pos = self.temp()
+		self.emit("  " + pos + " = load i64, ptr " + posSlot + ", align 8")
+		cmp = self.temp()
+		self.emit("  " + cmp + " = icmp slt i64 " + pos + ", " + lenV)
+		self.emit("  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + endLabel)
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		if hasIndex
+		{
+			self.emit("  store i64 " + pos + ", ptr " + islot + ", align 8")
+		}
+		r = self.temp()
+		ca = self.temp()
+		self.emit("  " + ca + " = ptrtoint ptr " + coll.value + " to i64")
+		pa = self.temp()
+		self.emit("  " + pa + " = ptrtoint ptr " + posSlot + " to i64")
+		self.emit("  " + r + " = call i64 @mehfn.strNextRune(i64 " + ca + ", i64 " + pa + ")")
+		self.emit("  store i64 " + r + ", ptr " + vslot + ", align 8")
+		self.pushScopeFor(n.tail)
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+	// genListIndexFor emits `for i, x = list`: a hidden counter drives the
+	// index variable and each iteration loads and unboxes the element.
+	fn genListIndexFor(n:Node, coll:ExprValue)
+	{
+		names = n.parts[0].extra
+		idxSlot = self.declareSlot("$li")
+		self.emit("  " + idxSlot + " = alloca i64, align 8")
+		self.emit("  store i64 0, ptr " + idxSlot + ", align 8")
+		self.slotTypes["$li"] = makeType(TK.Int)
+		islot = self.declareSlot(names[0].text)
+		self.emit("  " + islot + " = alloca i64, align 8")
+		self.slotTypes[names[0].text] = makeType(TK.Int)
+		vname = names[1].text
+		et = self.loopElemType(coll.typ)
+		vslot = self.declareSlot(vname)
+		self.emit("  " + vslot + " = alloca " + self.llvmType(et) + ", align 8")
+		self.slotTypes[vname] = et
+		self.storeZero(vslot, et)
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		postLabel = self.newLabel("for.post")
+		endLabel = self.newLabel("for.end")
+		self.pushLoopLabels(condLabel, bodyLabel, postLabel, endLabel, n.tail)
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		lengthLabel = self.newLabel("for.length")
+		present = self.temp()
+		self.emit("  " + present + " = icmp ne ptr " + coll.value + ", null")
+		self.emit("  br i1 " + present + ", label %" + lengthLabel + ", label %" + endLabel)
+		self.emitBlock(lengthLabel)
+		lenF = self.temp()
+		self.emit("  " + lenF + " = getelementptr inbounds nuw %meh.list, ptr " + coll.value + ", i32 0, i32 1")
+		clen = self.temp()
+		self.emit("  " + clen + " = load i64, ptr " + lenF + ", align 8")
+		ci = self.temp()
+		self.emit("  " + ci + " = load i64, ptr " + idxSlot + ", align 8")
+		cmp = self.temp()
+		self.emit("  " + cmp + " = icmp slt i64 " + ci + ", " + clen)
+		self.emit("  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + endLabel)
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		self.emit("  store i64 " + ci + ", ptr " + islot + ", align 8")
+		itemsF = self.temp()
+		self.emit("  " + itemsF + " = getelementptr inbounds nuw %meh.list, ptr " + coll.value + ", i32 0, i32 3")
+		citems = self.temp()
+		self.emit("  " + citems + " = load ptr, ptr " + itemsF + ", align 8")
+		val = self.loadListWord(citems, ci, coll.typ)
+		elem = val
+		elemT = et
+		elt = self.listElemType(coll.typ)
+		if elt.kind == TK.Interface
+		{
+			un = self.unboxListWord(val, elt)
+			elem = un.value
+			elemT = elt
+		}
+		else if elt.kind == TK.Str
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + val + " to ptr")
+			elem = p
+			elemT = makeType(TK.Str)
+		}
+		else if elt.kind == TK.Float
+		{
+			p = self.temp()
+			self.emit("  " + p + " = bitcast i64 " + val + " to double")
+			elem = p
+			elemT = elt
+		}
+		else if elt.kind == TK.Bool
+		{
+			p = self.temp()
+			self.emit("  " + p + " = trunc i64 " + val + " to i1")
+			elem = p
+			elemT = makeType(TK.Bool)
+		}
+		else if self.llvmType(elt) == "ptr"
+		{
+			p = self.temp()
+			self.emit("  " + p + " = inttoptr i64 " + val + " to ptr")
+			elem = p
+			elemT = elt
+		}
+		self.emit("  store " + self.llvmType(elemT) + " " + elem + ", ptr " + vslot + ", align 8")
+		self.pushScopeFor(n.tail)
+		self.ownLoopBinding(vname, elem, elemT)
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + postLabel)
+		}
+		self.emitBlock(postLabel)
+		ni = self.temp()
+		self.emit("  " + ni + " = load i64, ptr " + idxSlot + ", align 8")
+		inc = self.temp()
+		self.emit("  " + inc + " = add i64 " + ni + ", 1")
+		self.emit("  store i64 " + inc + ", ptr " + idxSlot + ", align 8")
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+	// genMapFor emits `for k, v = map`. Slots are allocated before the loop;
+	// each iteration owns its bindings until the body exits.
+	fn genMapFor(n:Node, coll:ExprValue)
+	{
+		keyT = self.typeFromTypeName(mapKeyType(coll.typ))
+		valueT = self.typeFromTypeName(mapValueType(coll.typ))
+		cursor = self.declareSlot("$cursor")
+		self.emit("  " + cursor + " = alloca i64, align 8")
+		self.emit("  store i64 0, ptr " + cursor + ", align 8")
+		self.slotTypes["$cursor"] = makeType(TK.Int)
+		keySlot = self.temp()
+		self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+		valueSlot = self.temp()
+		self.emit("  " + valueSlot + " = alloca " + self.llvmType(valueT) + ", align 8")
+		names = n.parts[0].extra
+		// Allocate the loop variable slots before the loop.
+		for i = 0; i < len(names); i += 1
+		{
+			name = names[i].text
+			if name == "_"
+			{
+				continue
+			}
+			vt = valueT
+			if i == 0
+			{
+				vt = keyT
+			}
+			// A loop variable redeclared from an earlier loop: release the
+			// previous slot's value and drop the stale managed entry, so the
+			// function-end release does not free the shadowed slot.
+			_, hadSlot = self.slots[name]
+			if hadSlot
+			{
+				oldManaged = false
+				for j = 0; j < len(self.managed); j += 1
+				{
+					if self.managed[j] == name
+					{
+						oldManaged = true
+						break
+					}
+				}
+				if oldManaged
+				{
+					oldVal = self.temp()
+					self.emit("  " + oldVal + " = load ptr, ptr " + self.slot(name) + ", align 8")
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + oldVal + " to i64")
+					self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+				}
+				// Remove every stale managed entry for this name; the fresh
+				// declaration below re-adds it only when the new type is a
+				// string.
+				filtered = new([]string)
+				for j = 0; j < len(self.managed); j += 1
+				{
+					if self.managed[j] != name
+					{
+						append(filtered, self.managed[j])
+					}
+				}
+				self.managed = filtered
+			}
+			vslot = self.declareSlot(name)
+			self.emit("  " + vslot + " = alloca " + self.llvmType(vt) + ", align 8")
+			self.slotTypes[name] = vt
+			self.storeZero(vslot, vt)
+		}
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		postLabel = self.newLabel("for.post")
+		endLabel = self.newLabel("for.end")
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		// A map loop has no post statement; a continue jumps back to the
+		// condition, so alias the post label to the condition label.
+		self.pushLoopLabels(condLabel, bodyLabel, condLabel, endLabel, n.tail)
+		hasNext = self.temp()
+		ma = self.temp()
+		self.emit("  " + ma + " = ptrtoint ptr " + coll.value + " to i64")
+		ca = self.temp()
+		self.emit("  " + ca + " = ptrtoint ptr " + cursor + " to i64")
+		ka = self.temp()
+		self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+		va = self.temp()
+		self.emit("  " + va + " = ptrtoint ptr " + valueSlot + " to i64")
+		self.emit("  " + hasNext + " = call i64 @mehfn.mapIter(i64 " + ma + ", i64 " + ca + ", i64 " + ka + ", i64 " + va + ")")
+		cmp = self.temp()
+		self.emit("  " + cmp + " = icmp ne i64 " + hasNext + ", 0")
+		self.emit("  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + endLabel)
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		self.pushScopeFor(n.tail)
+		for i = 0; i < len(names); i += 1
+		{
+			name = names[i].text
+			if name == "_"
+			{
+				continue
+			}
+			vt = valueT
+			src = valueSlot
+			if i == 0
+			{
+				vt = keyT
+				src = keySlot
+			}
+			val = self.temp()
+			self.emit("  " + val + " = load " + self.llvmType(vt) + ", ptr " + src + ", align 8")
+			self.emit("  store " + self.llvmType(vt) + " " + val + ", ptr " + self.slot(name) + ", align 8")
+			self.ownLoopBinding(name, val, vt)
+		}
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+	// genSetFor emits `for x = set`, mirroring genMapFor but with the set
+	// iterator (which yields one element per step).
+	fn genSetFor(n:Node, coll:ExprValue)
+	{
+		self.rootLoopSource(coll)
+		elemT = self.typeFromTypeName(setElementType(coll.typ))
+		name = n.parts[0].text
+		cursor = self.declareSlot("$cursor")
+		self.emit("  " + cursor + " = alloca i64, align 8")
+		self.emit("  store i64 0, ptr " + cursor + ", align 8")
+		self.slotTypes["$cursor"] = makeType(TK.Int)
+		elemSlot = self.temp()
+		self.emit("  " + elemSlot + " = alloca " + self.llvmType(elemT) + ", align 8")
+		vslot = self.declareSlot(name)
+		self.emit("  " + vslot + " = alloca " + self.llvmType(elemT) + ", align 8")
+		self.slotTypes[name] = elemT
+		self.storeZero(vslot, elemT)
+		if elemT.kind == TK.Str or elemT.kind == TK.Err
+		{
+			self.manageLocal(name)
+		}
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		postLabel = self.newLabel("for.post")
+		endLabel = self.newLabel("for.end")
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		// A set loop has no post statement; a continue jumps back to the
+		// condition, so alias the post label to the condition label.
+		self.pushLoopLabels(condLabel, bodyLabel, condLabel, endLabel, n.tail)
+		hasNext = self.temp()
+		sa = self.temp()
+		self.emit("  " + sa + " = ptrtoint ptr " + coll.value + " to i64")
+		ca = self.temp()
+		self.emit("  " + ca + " = ptrtoint ptr " + cursor + " to i64")
+		ka = self.temp()
+		self.emit("  " + ka + " = ptrtoint ptr " + elemSlot + " to i64")
+		self.emit("  " + hasNext + " = call i64 @mehfn.setIter(i64 " + sa + ", i64 " + ca + ", i64 " + ka + ")")
+		cmp = self.temp()
+		self.emit("  " + cmp + " = icmp ne i64 " + hasNext + ", 0")
+		self.emit("  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + endLabel)
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		val = self.temp()
+		self.emit("  " + val + " = load " + self.llvmType(elemT) + ", ptr " + elemSlot + ", align 8")
+		if elemT.kind == TK.Str or elemT.kind == TK.Err
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + val + " to i64")
+			self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+		}
+		old = self.temp()
+		self.emit("  " + old + " = load ptr, ptr " + vslot + ", align 8")
+		self.emit("  store " + self.llvmType(elemT) + " " + val + ", ptr " + vslot + ", align 8")
+		if elemT.kind == TK.Str or elemT.kind == TK.Err
+		{
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + old + " to i64")
+			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+		}
+		self.pushScopeFor(n.tail)
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+	// genChanFor emits `for x = chan`: repeatedly receive until the channel is
+	// closed (mehfn.chanRecv reports false).
+	fn genChanFor(n:Node, coll:ExprValue)
+	{
+		elemT = self.typeFromTypeName(chanElementType(coll.typ))
+		self.markCoro()
+		name = n.parts[0].text
+		chSlot = self.declareSlot("$chan")
+		self.emit("  " + chSlot + " = alloca ptr, align 8")
+		self.emit("  store ptr " + coll.value + ", ptr " + chSlot + ", align 8")
+		self.slotTypes["$chan"] = coll.typ
+		vslot = self.declareSlot(name)
+		self.emit("  " + vslot + " = alloca " + self.llvmType(elemT) + ", align 8")
+		self.slotTypes[name] = elemT
+		self.storeZero(vslot, elemT)
+		if self.isManaged(elemT)
+		{
+			self.manageLocal(name)
+		}
+		condLabel = self.newLabel("for.cond")
+		bodyLabel = self.newLabel("for.body")
+		postLabel = self.newLabel("for.post")
+		endLabel = self.newLabel("for.end")
+		self.emit("  br label %" + condLabel)
+		self.emitBlock(condLabel)
+		self.pushLoopLabels(condLabel, bodyLabel, postLabel, endLabel, n.tail)
+		elemSlot = self.channelSlot(elemT)
+		ch = self.temp()
+		self.emit("  " + ch + " = load ptr, ptr " + chSlot + ", align 8")
+		ca = self.temp()
+		self.emit("  " + ca + " = ptrtoint ptr " + ch + " to i64")
+		sa = self.temp()
+		self.emit("  " + sa + " = ptrtoint ptr " + elemSlot + " to i64")
+		ok = self.channelReceive(ca, sa, elemSlot, elemT)
+		val = self.temp()
+		self.emit("  " + val + " = load " + self.llvmType(elemT) + ", ptr " + elemSlot + ", align 8")
+		self.channelSlotFree(sa)
+		self.emit("  br i1 " + ok + ", label %" + bodyLabel + ", label %" + endLabel)
+		self.emitBlock(bodyLabel)
+		self.emitLoopIterationInit(self.loopStack[len(self.loopStack) - 1])
+		if self.isManaged(elemT) { self.emitSlotRelease(vslot, elemT) }
+		self.emit("  store " + self.llvmType(elemT) + " " + val + ", ptr " + vslot + ", align 8")
+		self.pushScopeFor(n.tail)
+		self.loopStack[len(self.loopStack) - 1].scopeDepth = len(self.scopeStack)
+		self.loopStack[len(self.loopStack) - 1].bodySlots = self.slots
+		self.genStatements(n.tail)
+		if !self.terminated { self.emitCurrentIterationDefers() }
+		self.popScope()
+		if !self.terminated
+		{
+			self.emit("  br label %" + postLabel)
+		}
+		self.emitBlock(postLabel)
+		if !self.terminated
+		{
+			self.emit("  br label %" + condLabel)
+		}
+		self.emitBlock(endLabel)
+		self.loopStack = self.loopStack[0:len(self.loopStack)-1]
+	}
+
+}

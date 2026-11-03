@@ -1,0 +1,359 @@
+@inc os
+@inc net
+@inc socket
+@dot socket
+@inc strings
+
+fn byteList(values:[]int64) []byte
+{
+	out = bytes(0)
+	for value = values { append(out, lowByte(uint(value))) }
+	ret out
+}
+
+fn requestSize(request:string) int64
+{
+	headerEnd = strings.IndexOf(request, "\r\n\r\n")
+	if headerEnd < 0 { ret -1 }
+	length:int64 = 0
+	for line = strings.Split(str(strbytes(request), 0, headerEnd), "\r\n")
+	{
+		if strings.HasPrefix(strings.ToLower(line), "content-length:")
+		{
+			parts = strings.Split(line, ":")
+			if len(parts) > 1 { length = atoi(strings.Trim(parts[1])) }
+		}
+	}
+	ret headerEnd + 4 + length
+}
+
+fn readRequest(connection:socket.TCPConn) string, error
+{
+	data = bytes(0)
+	for
+	{
+		buffer = bytes(4096)
+		count, e = connection.Read(buffer)
+		if e != nil { ret "", e }
+		if count == 0 { ret str(data, 0, len(data)), nil }
+		for i = 0; i < count; i += 1 { append(data, buffer[i]) }
+		request = str(data, 0, len(data))
+		expected = requestSize(request)
+		if expected >= 0 and len(data) >= expected { ret request, nil }
+	}
+}
+
+fn statusReason(status:int64) string
+{
+	if status == 200 { ret "OK" }
+	if status == 301 { ret "Moved Permanently" }
+	if status == 302 { ret "Found" }
+	if status == 307 { ret "Temporary Redirect" }
+	ret "Not Found"
+}
+
+fn sendResponse(connection:socket.TCPConn, status:int64, headers:string, body:string) error
+{
+	response = "HTTP/1.1 " + status.str() + " " + statusReason(status) + "\r\n" + headers
+	response = response + "Content-Length: " + len(body).str() + "\r\nConnection: close\r\n\r\n" + body
+	ret connection.WriteAll(strbytes(response))
+}
+
+fn handleHttp(connection:socket.TCPConn, root:string) error
+{
+	request, e = readRequest(connection)
+	if e != nil { ret e }
+	headerEnd = strings.IndexOf(request, "\r\n\r\n")
+	if headerEnd < 0 { ret error("incomplete HTTP request") }
+	lines = strings.Split(str(strbytes(request), 0, headerEnd), "\r\n")
+	if len(lines) == 0 { ret error("missing HTTP request line") }
+	fields = strings.Fields(lines[0])
+	if len(fields) < 2 { ret error("invalid HTTP request line") }
+	method = fields[0]
+	path = fields[1]
+	body = str(strbytes(request), headerEnd + 4, len(request) - headerEnd - 4)
+	if len(root) > 0
+	{
+		if path == "/" { path = "/index.html" }
+		path = strings.Replace(path, "..", "")
+		full = os.PathJoin(root, str(strbytes(path), 1, len(path) - 1))
+		data, readError = os.Readfile(full)
+		if readError != nil { ret sendResponse(connection, 404, "", "File not found") }
+		ret sendResponse(connection, 200, "", data)
+	}
+	if path == "/" and method == "HEAD"
+	{
+		ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}
+	if path == "/" { ret sendResponse(connection, 200, "", "hello world") }
+	if path == "/chunked"
+	{
+		ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ntest\r\n5\r\n-this\r\n7\r\n-other!\r\n0\r\n\r\n"))
+	}
+	if path == "/interim" { ret connection.WriteAll(strbytes("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")) }
+	if path == "/bad-status" { ret connection.WriteAll(strbytes("HTTP/2.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")) }
+	if path == "/bad-transfer" { ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nok")) }
+	if path == "/both-framing" { ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n")) }
+	if path == "/truncated-head" { ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n")) }
+	if path == "/truncated-body" { ret connection.WriteAll(strbytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok")) }
+	if path == "/upgrade" { ret connection.WriteAll(strbytes("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: example\r\n\r\n")) }
+	if path == "/redirect" { ret sendResponse(connection, 302, "Location: /\r\n", "") }
+	if path == "/rel" { ret sendResponse(connection, 301, "Location: target\r\n", "") }
+	if path == "/target" { ret sendResponse(connection, 200, "", "found target") }
+	if path == "/echo"
+	{
+		if method == "POST" { ret sendResponse(connection, 200, "", "post:" + body) }
+		ret sendResponse(connection, 200, "", "get")
+	}
+	if path == "/loop" { ret sendResponse(connection, 302, "Location: /loop\r\n", "") }
+	if method == "POST" and path == "/post-redirect" { ret sendResponse(connection, 302, "Location: /echo\r\n", "") }
+	if method == "POST" and path == "/post-redirect307" { ret sendResponse(connection, 307, "Location: /echo\r\n", "") }
+	ret sendResponse(connection, 404, "", "no")
+}
+
+fn serveHttp(root:string, port:int64) int64
+{
+	listener = syscallNetBindListen("127.0.0.1", port, 16)
+	if listener < 0 { eprintln("meh-test: HTTP listen: " + syscallError(listener).str()); ret 1 }
+	defer os.Close(listener)
+	for
+	{
+		fd = syscallNetAccept(listener)
+		if fd < 0 { eprintln("meh-test: HTTP accept: " + syscallError(fd).str()); ret 1 }
+		connection = new TCPConn(fd, "127.0.0.1", port)
+		handleError = handleHttp(connection, root)
+		connection.Close()
+		if handleError != nil { eprintln("meh-test: HTTP request: " + handleError.str()) }
+	}
+}
+
+fn httpServer(port:int64) int64 { ret serveHttp("", port) }
+
+fn staticServer(root:string, port:int64) int64
+{
+	ret serveHttp(root, port)
+}
+
+// proxyServer is a narrow local fixture for clients that honour HTTP proxy
+// settings. It accepts only authenticated absolute-form GET requests and
+// serves fake.tgz from root. seen is written only after proxy authentication
+// succeeds, so the shell test can distinguish proxy use from a direct fetch.
+fn proxyServer(root:string, port:int64, seen:string) int64
+{
+	listener = syscallNetBindListen("127.0.0.1", port, 16)
+	if listener < 0 { eprintln("meh-test: proxy listen: " + syscallError(listener).str()); ret 1 }
+	defer os.Close(listener)
+	for
+	{
+		fd = syscallNetAccept(listener)
+		if fd < 0 { eprintln("meh-test: proxy accept: " + syscallError(fd).str()); ret 1 }
+		connection = new TCPConn(fd, "127.0.0.1", port)
+		request, e = readRequest(connection)
+		if e != nil
+		{
+			connection.Close()
+			continue
+		}
+		headerEnd = strings.IndexOf(request, "\r\n\r\n")
+		firstLine = request
+		if headerEnd >= 0 { firstLine = str(strbytes(request), 0, strings.IndexOf(request, "\r\n")) }
+		fields = strings.Fields(firstLine)
+		valid = len(fields) >= 2 and fields[0] == "GET" and strings.HasPrefix(fields[1], "http://")
+		valid = valid and strings.Contains(request, "\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+		if !valid
+		{
+			sendResponse(connection, 407, "Proxy-Authenticate: Basic realm=meh-test\r\n", "proxy authentication required")
+			connection.Close()
+			continue
+		}
+		data, re = os.Readfile(os.PathJoin(root, "fake.tgz"))
+		if re != nil { sendResponse(connection, 404, "", "missing proxy fixture") }
+		else
+		{
+			os.Writefile(seen, "used")
+			sendResponse(connection, 200, "", data)
+		}
+		connection.Close()
+	}
+}
+
+fn readProxyRequest(connection:net.Conn) string, error
+{
+	data = bytes(0)
+	for
+	{
+		buffer = bytes(4096)
+		count, e = connection.read(buffer)
+		if e != nil { ret "", e }
+		if count == 0 { ret str(data, 0, len(data)), nil }
+		for i = 0; i < count; i += 1 { append(data, buffer[i]) }
+		request = str(data, 0, len(data))
+		if strings.IndexOf(request, "\r\n\r\n") >= 0 { ret request, nil }
+	}
+}
+
+fn relayTimeout(e:error) bool
+{
+	ret e.str() == "errno 11" or e.str() == "errno 35" or e.str() == "errno 60"
+}
+
+fn relayTunnel(client:net.Conn, upstream:net.Conn)
+{
+	client.SetTimeout(1)
+	upstream.SetTimeout(1)
+	clientBuf = bytes(32768)
+	upstreamBuf = bytes(32768)
+	for
+	{
+		count, e = client.read(clientBuf)
+		if e == nil
+		{
+			if count == 0 { ret }
+			_, e = upstream.write(clientBuf[0:count])
+			if e != nil { ret }
+		}
+		else if !relayTimeout(e) { ret }
+		count, e = upstream.read(upstreamBuf)
+		if e == nil
+		{
+			if count == 0 { ret }
+			_, e = client.write(upstreamBuf[0:count])
+			if e != nil { ret }
+		}
+		else if !relayTimeout(e) { ret }
+	}
+}
+
+fn handleConnectProxy(connection:net.Conn, targetHost:string, targetPort:int64, seen:string)
+{
+	defer connection.close()
+	request, e = readProxyRequest(connection)
+	if e != nil { ret }
+	lineEnd = strings.IndexOf(request, "\r\n")
+	if lineEnd < 0 { ret }
+	fields = strings.Fields(str(strbytes(request), 0, lineEnd))
+	authority = targetHost + ":" + targetPort.str()
+	if len(fields) != 3 or fields[0] != "CONNECT" or fields[1] != authority or fields[2] != "HTTP/1.1"
+	{
+		_, _ = connection.writeStr("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+		ret
+	}
+	upstream, e = net.DialTimeout(targetHost, targetPort, 5)
+	if e != nil
+	{
+		_, _ = connection.writeStr("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+		ret
+	}
+	defer upstream.close()
+	_, e = connection.writeStr("HTTP/1.1 200 Connection Established\r\n\r\n")
+	if e != nil { ret }
+	os.Writefile(seen, "used")
+	relayTunnel(connection, upstream)
+}
+
+// connectProxyServer is a deterministic CONNECT-only proxy fixture. It
+// forwards only to its configured local TLS target and records an accepted
+// tunnel, so tests cannot accidentally pass through a direct connection.
+fn connectProxyServer(port:int64, targetHost:string, targetPort:int64, seen:string) int64
+{
+	listener = syscallNetBindListen("127.0.0.1", port, 16)
+	if listener < 0 { eprintln("meh-test: CONNECT proxy listen: " + syscallError(listener).str()); ret 1 }
+	defer os.Close(listener)
+	for
+	{
+		fd = syscallNetAccept(listener)
+		if fd < 0 { continue }
+		connection = new net.Conn(fd, "127.0.0.1")
+		handleConnectProxy(connection, targetHost, targetPort, seen)
+	}
+	ret 0
+}
+
+fn put16(packet:[]byte, offset:int64, value:int64)
+{
+	packet[offset] = lowByte(uint((value >> 8) & 255))
+	packet[offset + 1] = lowByte(uint(value & 255))
+}
+
+fn get16(packet:[]byte, offset:int64) int64
+{
+	ret (int(packet[offset]) << 8) | int(packet[offset + 1])
+}
+
+fn testJoinBytes(left:[]byte, right:[]byte) []byte
+{
+	out = bytes(len(left) + len(right))
+	for i = 0; i < len(left); i += 1 { out[i] = left[i] }
+	for i = 0; i < len(right); i += 1 { out[len(left) + i] = right[i] }
+	ret out
+}
+
+fn dnsVectors(mode:int64, port:int64, ready:string) int64
+{
+	sock, e = BindDatagram("127.0.0.1", port)
+	if e != nil { eprintln("meh-test: DNS bind: " + e.str()); ret 1 }
+	defer sock.Close()
+	if os.Writefile(ready, "") != nil { ret 1 }
+	queries = 2
+	if mode != 0 { queries = 4 }
+	for i = 0; i < queries; i += 1
+	{
+		query = bytes(512)
+		count, peer, peerPort, e = sock.ReadFrom(query)
+		if e != nil { ret 1 }
+		query = query[0:count]
+		queryIDHigh = query[0]
+		queryIDLow = query[1]
+		response = bytes(len(query))
+		for offset = 0; offset < len(query); offset += 1 { response[offset] = query[offset] }
+		put16(response, 2, 0x8180)
+		put16(response, 6, 1)
+		if mode == 1 { put16(response, len(response) - 4, 28) }
+		if mode == 4 { put16(response, 2, 0x81c0) }
+		queryKind = get16(query, len(query) - 4)
+		if mode == 0 and queryKind == 28
+		{
+			put16(response, 6, 0)
+			if response[0] != queryIDHigh or response[1] != queryIDLow { eprintln("meh-test: DNS transaction copy failed") }
+			_, e = sock.WriteTo(peer, peerPort, response)
+			if e != nil { ret 1 }
+			continue
+		}
+		owner = bytes(0)
+		if mode == 2 { owner = byteList([4, 101, 118, 105, 108, 4, 116, 101, 115, 116, 0]) }
+		else { owner = byteList([192, 12]) }
+		rr = bytes(0)
+		if mode == 3
+		{
+			rr = byteList([0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 192, 255])
+		}
+		else { rr = byteList([0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]) }
+		response = testJoinBytes(response, owner)
+		response = testJoinBytes(response, rr)
+		if response[0] != queryIDHigh or response[1] != queryIDLow { eprintln("meh-test: DNS transaction copy failed") }
+		_, e = sock.WriteTo(peer, peerPort, response)
+		if e != nil { ret 1 }
+	}
+	ret 0
+}
+
+fn tcpProbe(mode:string, port:int64, delay:int64) int64
+{
+	conn, e = socket.OpenStream("127.0.0.1", port, 2)
+	if e != nil { eprintln("meh-test: TCP connect: " + e.str()); ret 1 }
+	defer conn.Close()
+	if mode == "idle" { sleep(delay) }
+	else
+	{
+		probe = byteList([22, 3, 3, 0, 4, 1])
+		_, e = conn.Write(probe)
+		if e != nil { ret 1 }
+		e = conn.HalfCloseWrite()
+		if e != nil { ret 1 }
+	}
+	data = bytes(1)
+	n, e = conn.Read(data)
+	if e != nil { ret 1 }
+	if n != 0 { ret 1 }
+	ret 0
+}

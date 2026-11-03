@@ -1,0 +1,29 @@
+# Resolve the external frozen toolchain relative to a compiler checkout.
+meh_bootstrap_root() (
+	set -eu
+	checkout=$1
+	bootstrap=${MEH_BOOTSTRAP_ROOT:-$checkout/../meh-bootstrap}
+	[ -f "$bootstrap/start.sh" ] && [ -d "$bootstrap/v0" ] || {
+		echo "error: bootstrap checkout missing: $bootstrap; set MEH_BOOTSTRAP_ROOT" >&2
+		exit 1
+	}
+	CDPATH= cd -- "$bootstrap"
+	pwd -P
+)
+
+# Package tracked bootstrap sources, excluding generated executables and caches.
+meh_bootstrap_archive() (
+	set -eu
+	bootstrap=$(meh_bootstrap_root "$1")
+	git -C "$bootstrap" archive --format=tar HEAD
+)
+
+# Frozen C++ seeds embed libraries implicitly; self-hosted compilers need flags.
+meh_compiler_build_args() (
+	set -eu
+	case $("$1" --version) in
+	meh\ *) ;;
+	*) printf '%s ' '--static-runtime --static-stdlib' ;;
+	esac
+	if [ "$(uname -s)" = Darwin ]; then printf '%s ' '--macos-version 15.0'; fi
+)

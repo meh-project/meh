@@ -1,0 +1,217 @@
+@mod macho
+
+// objectReader bounds every access before decoding native object records.
+class objectReader
+{
+	data:[]byte
+	err:error
+	fn init(data:[]byte) { self.data = data }
+	fn fail(message:string) { if self.err == nil { self.err = machoError(message) } }
+	fn span(at:int64, size:int64) bool
+	{
+		if at < 0 or size < 0 or at > len(self.data) or size > len(self.data) - at { self.fail("truncated object"); ret false }
+		ret true
+	}
+	fn number(at:int64, width:int64) uint64
+	{
+		if !self.span(at, width) { ret uint64(0) }
+		value = uint64(0)
+		for i = 0; i < width; i += 1 { value |= uint64(self.data[at + i]) << (i * 8) }
+		ret value
+	}
+	fn signedSize(at:int64, width:int64) int64
+	{
+		value = self.number(at, width)
+		if value > uint64(9223372036854775807) { self.fail("object extent exceeds supported range"); ret 0 }
+		ret int64(value)
+	}
+	fn name(at:int64, size:int64, terminated:bool) string
+	{
+		if !self.span(at, size) { ret "" }
+		length = int64(0)
+		for length < size and self.data[at + length] != 0 { length += 1 }
+		if terminated and length == size { self.fail("unterminated object string"); ret "" }
+		ret str(self.data, at, length)
+	}
+	fn stringAt(at:int64, size:int64, index:int64) string
+	{
+		if !self.span(at, size) { ret "" }
+		if index < 0 or index >= size { self.fail("invalid string index"); ret "" }
+		ret self.name(at + index, size - index, true)
+	}
+}
+
+// DecodeARM64 reads a 64-bit macOS ARM64 relocatable object, retaining native
+// section, symbol and relocation records for a linker. Unsupported symbol or
+// load-command forms fail rather than silently losing their link semantics.
+fn DecodeARM64(data:[]byte) Object, error { ret decodeARM64(data, nil) }
+
+// DecodeARM64WithAddresses also returns the original section addresses in
+// section order. They are needed to relocate local section-relative pointers
+// after placing input sections at their final addresses.
+fn DecodeARM64WithAddresses(data:[]byte) Object, []uint64, error
+{
+	addresses = new([]uint64)
+	object, e = decodeARM64(data, addresses)
+	if e != nil { ret nil, nil, e }
+	ret object, addresses, nil
+}
+
+fn decodeARM64(data:[]byte, originalAddresses:[]uint64) Object, error
+{
+	if len(data) > MaxObjectBytes { ret nil, machoError("object exceeds limit") }
+	r = new objectReader(data)
+	if !r.span(0, 32) { ret nil, r.err }
+	if r.number(0, 4) != uint64(0xfeedfacf) or r.number(4, 4) != uint64(0x0100000c) or r.number(12, 4) != uint64(1)
+	{
+		ret nil, machoError("expected an ARM64 Mach-O relocatable object")
+	}
+	if (r.number(8, 4) & uint64(0x00ffffff)) == uint64(2) { ret nil, machoError("ARM64e objects are unsupported") }
+	commands = r.signedSize(16, 4); commandBytes = r.signedSize(20, 4)
+	if !r.span(32, commandBytes) or commands > commandBytes / 8 { ret nil, machoError("invalid load command table") }
+	o = new Object; o.flags = r.signedSize(24, 4); o.minOS = 0
+	addresses = new([]uint64); relocOffsets = new([]int64); relocCounts = new([]int64)
+	symbolOffset = int64(0); symbolCount = int64(0); stringOffset = int64(0); stringSize = int64(0)
+	hasSymbols = false; hasVersion = false; hasDynamicSymbols = false; hasLinkerHints = false
+	versionPlatforms = new(map[int64]bool)
+	dynamicGroups = new([]int64)
+	retainedBytes = int64(0)
+	at = int64(32); end = 32 + commandBytes
+	for index = 0; index < commands; index += 1
+	{
+		if at > end - 8 { ret nil, machoError("truncated load command") }
+		command = r.signedSize(at, 4); size = r.signedSize(at + 4, 4)
+		if size < 8 or size % 4 != 0 or size > end - at { ret nil, machoError("invalid load command size") }
+		if command == 0x19
+		{
+			if size < 72 { ret nil, machoError("truncated segment command") }
+			if r.number(at + 68, 4) != uint64(0) { ret nil, machoError("unsupported object segment flags") }
+			count = r.signedSize(at + 64, 4)
+			if count > (size - 72) / 80 or size != 72 + count * 80 or len(o.sections) + count > 255 { ret nil, machoError("invalid section table") }
+			for i = 0; i < count; i += 1
+			{
+				entry = at + 72 + i * 80
+				section = new Section(r.name(entry + 16, 16, false), r.name(entry, 16, false))
+				address = r.number(entry + 32, 8); extent = r.signedSize(entry + 40, 8)
+				offset = r.signedSize(entry + 48, 4); section.alignment = r.signedSize(entry + 52, 4)
+				relocations = r.signedSize(entry + 56, 4); countRelocations = r.signedSize(entry + 60, 4)
+				section.flags = r.signedSize(entry + 64, 4); section.size = extent
+				if r.number(entry + 68, 4) != uint64(0) or r.number(entry + 72, 4) != uint64(0) or r.number(entry + 76, 4) != uint64(0) { ret nil, machoError("unsupported section reserved fields") }
+				if len(section.name) == 0 or len(section.segment) == 0 or section.alignment > 31 { ret nil, machoError("invalid section fields") }
+				if countRelocations > MaxObjectBytes / 8 or !r.span(relocations, countRelocations * 8) { ret nil, machoError("invalid relocation table") }
+				if !zeroFill(section)
+				{
+					if !r.span(offset, extent) { ret nil, r.err }
+					if extent > MaxObjectBytes - retainedBytes { ret nil, machoError("section data exceeds limit") }
+					retainedBytes += extent
+					section.data = bytes(extent)
+					for j = 0; j < extent; j += 1 { section.data[j] = data[offset + j] }
+				}
+				append(o.sections, section); append(addresses, address)
+				append(relocOffsets, relocations); append(relocCounts, countRelocations)
+			}
+		}
+		else if command == 2
+		{
+			if size != 24 or hasSymbols { ret nil, machoError("invalid symbol table command") }
+			hasSymbols = true; symbolOffset = r.signedSize(at + 8, 4); symbolCount = r.signedSize(at + 12, 4)
+			stringOffset = r.signedSize(at + 16, 4); stringSize = r.signedSize(at + 20, 4)
+			if symbolCount > MaxObjectBytes / 16 or !r.span(symbolOffset, symbolCount * 16) or !r.span(stringOffset, stringSize) { ret nil, machoError("invalid symbol table") }
+		}
+		else if command == 0x32
+		{
+			if size < 24 { ret nil, machoError("invalid build version command") }
+			tools = r.signedSize(at + 20, 4)
+			if tools > (size - 24) / 8 or size != 24 + tools * 8 { ret nil, machoError("invalid build tool table") }
+			platform = r.signedSize(at + 8, 4); minimum = r.signedSize(at + 12, 4)
+			if platform == 0 or minimum == 0 { ret nil, machoError("invalid build version") }
+			if versionPlatforms[platform] { ret nil, machoError("duplicate platform version") }
+			versionPlatforms[platform] = true
+			if platform == 1
+			{
+				hasVersion = true; o.minOS = minimum; o.sdk = r.signedSize(at + 16, 4)
+			}
+		}
+		else if command == 0x24
+		{
+			if versionPlatforms[1] or size != 16 { ret nil, machoError("invalid macOS version command") }
+			versionPlatforms[1] = true
+			hasVersion = true; o.minOS = r.signedSize(at + 8, 4); o.sdk = r.signedSize(at + 12, 4)
+			if o.minOS == 0 { ret nil, machoError("invalid macOS minimum version") }
+		}
+		else if command == 0xb
+		{
+			if size != 80 or hasDynamicSymbols { ret nil, machoError("invalid dynamic symbol table command") }
+			hasDynamicSymbols = true
+			for field = 0; field < 6; field += 1 { append(dynamicGroups, r.signedSize(at + 8 + field * 4, 4)) }
+			for field = 8; field < 20; field += 1
+			{
+				if r.number(at + field * 4, 4) != uint64(0) { ret nil, machoError("unsupported dynamic symbol metadata") }
+			}
+		}
+		else if command == 0x2e
+		{
+			// Linker optimisation hints are optional; the ordinary relocations
+			// remain sufficient when they are not applied.
+			if size != 16 or hasLinkerHints { ret nil, machoError("invalid linker optimisation hint command") }
+			hasLinkerHints = true
+			offset = r.signedSize(at + 8, 4); length = r.signedSize(at + 12, 4)
+			if !r.span(offset, length) { ret nil, machoError("invalid linker optimisation hint data") }
+		}
+		else { ret nil, machoError("unsupported object load command " + command.str()) }
+		at += size
+	}
+	if at != end or r.err != nil { if r.err != nil { ret nil, r.err }; ret nil, machoError("invalid load command extent") }
+	if len(versionPlatforms) > 0 and !hasVersion { ret nil, machoError("object has no macOS build version") }
+	if hasDynamicSymbols
+	{
+		for index = 0; index < 6; index += 2
+		{
+			if dynamicGroups[index] > symbolCount or dynamicGroups[index + 1] > symbolCount - dynamicGroups[index] { ret nil, machoError("invalid dynamic symbol range") }
+		}
+	}
+	for i = 0; i < symbolCount; i += 1
+	{
+		entry = symbolOffset + i * 16; typ = r.signedSize(entry + 4, 1)
+		if (typ & 0xe0) != 0 { ret nil, machoError("debug symbol records are unsupported") }
+		symbol = new Symbol; symbol.name = r.stringAt(stringOffset, stringSize, r.signedSize(entry, 4))
+		symbol.kind = typ & 0x0e; symbol.external = (typ & 1) != 0; symbol.privateExternal = (typ & 0x10) != 0
+		symbol.section = r.signedSize(entry + 5, 1); symbol.descriptor = r.signedSize(entry + 6, 2); symbol.value = r.number(entry + 8, 8)
+		if len(symbol.name) == 0 or r.err != nil { ret nil, machoError("invalid symbol name") }
+		if symbol.kind == SymbolSection
+		{
+			if symbol.section < 1 or symbol.section > len(o.sections) { ret nil, machoError("invalid symbol section") }
+			base = addresses[symbol.section - 1]
+			if symbol.value < base or symbol.value - base > uint64(o.sections[symbol.section - 1].size) { ret nil, machoError("symbol outside its section") }
+			symbol.value -= base
+		}
+		else if symbol.kind == SymbolIndirect
+		{
+			if symbol.value >= uint64(stringSize) { ret nil, machoError("invalid indirect symbol target") }
+			symbol.target = r.stringAt(stringOffset, stringSize, int64(symbol.value)); symbol.value = uint64(0)
+			if len(symbol.target) == 0 or r.err != nil { ret nil, machoError("invalid indirect symbol target") }
+		}
+		else if symbol.kind != SymbolUndefined and symbol.kind != SymbolAbsolute { ret nil, machoError("unsupported symbol type") }
+		if symbol.kind != SymbolSection and symbol.section != 0 { ret nil, machoError("unexpected symbol section") }
+		if symbol.privateExternal and !symbol.external { ret nil, machoError("invalid private symbol") }
+		if symbol.kind == SymbolUndefined and !symbol.external { ret nil, machoError("undefined symbol must be external") }
+		append(o.symbols, symbol)
+	}
+	for index, section = o.sections
+	{
+		for i = 0; i < relocCounts[index]; i += 1
+		{
+			entry = relocOffsets[index] + i * 8; offset = r.signedSize(entry, 4); field = r.signedSize(entry + 4, 4)
+			if (offset & 0x80000000) != 0 { ret nil, machoError("scattered relocations are unsupported") }
+			relocation = new Relocation; relocation.offset = offset; relocation.kind = (field >> 28) & 15
+			relocation.length = (field >> 25) & 3; relocation.pcRelative = (field & (1 << 24)) != 0
+			relocation.external = (field & (1 << 27)) != 0; relocation.target = field & 0xffffff
+			if relocation.kind == RelocAddend and (relocation.target & 0x800000) != 0 { relocation.target -= 0x1000000 }
+			append(section.relocations, relocation)
+		}
+		_, err = planRelocations(o, section)
+		if err != nil { ret nil, err }
+	}
+	if originalAddresses != nil { for address = addresses { append(originalAddresses, address) } }
+	ret o, nil
+}

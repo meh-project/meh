@@ -1,0 +1,133 @@
+@mod mehc
+@dot compiler
+@dot os
+@inc arm64obj
+@inc macho
+
+const arm64NativeScalarProducer:string = "native-scalar-v1"
+const arm64NativeProducer:string = "native-structured-v1"
+
+class Arm64ScalarModule
+{
+	contexts:map[string]Arm64ScalarContext
+	fn init() { self.contexts = new(map[string]Arm64ScalarContext) }
+}
+
+fn arm64ScalarLegacy(plan:Arm64ModulePlan, reason:string) Arm64ScalarModule
+{
+	TraceMetric(plan.analyzer.primaryPath, "arm64-scalar-ineligible-" + reason, 0, "modules")
+	ret nil
+}
+
+// Selection precedes instruction emission. Other shapes use the general
+// structured producer and its existing machine policies.
+fn arm64SelectScalarModule(plan:Arm64ModulePlan, o:BuildOptions, assets:[]AssemblyDirective) Arm64ScalarModule, error
+{
+	s = plan.state
+	if !o.debugInfo { ret arm64ScalarLegacy(plan, "debug-policy"), nil }
+	if len(o.sanitizers) > 0 or s.libraryMode or s.usesCoroutines or o.profileSymbols { ret arm64ScalarLegacy(plan, "module-policy"), nil }
+	if len(assets) > 0 or plan.embedded.count > 0 { ret arm64ScalarLegacy(plan, "foreign-assets"), nil }
+	if len(o.externalRuntimePath) == 0 { ret arm64ScalarLegacy(plan, "runtime-provider"), nil }
+	if o.runtimeMode != "auto" and o.runtimeMode != "full" { ret arm64ScalarLegacy(plan, "runtime-mode"), nil }
+	if len(s.globalInitialiser.tail) > 0 { ret arm64ScalarLegacy(plan, "global-initialisers"), nil }
+	for name, function = s.functions
+	{
+		if function.kind != N.Function { continue }
+		if !arm64ScalarSignature(s.signatures[name]) { ret arm64ScalarLegacy(plan, "signature-" + name), nil }
+	}
+	module = new Arm64ScalarModule
+	label = s.nextLabel
+	for name, function = s.functions
+	{
+		if function.kind != N.Function { continue }
+		sig = s.signatures[name]
+		code = arm64PrepareFunction(function, sig, s)
+		if code != 0 { ret nil, error("could not prepare typed scalar function '" + name + "'") }
+		context, accepted, err = arm64PrepareScalarFunction(function, sig, s)
+		if err != nil { ret nil, err }
+		if !accepted { s.nextLabel = label; ret arm64ScalarLegacy(plan, "body-" + name), nil }
+		module.contexts[name] = context
+	}
+	s.nextLabel = label
+	TraceMetric(plan.analyzer.primaryPath, "arm64-object-native", 1, "modules")
+	ret module, nil
+}
+
+fn arm64ScalarDebugFunction(function:Node, emitted:Arm64ScalarFunction, s:Arm64State)
+{
+	s.debugFile = 0; s.debugLine = 0
+	for location = emitted.locations
+	{
+		path = location.node.source; if len(path) == 0 { path = s.debugPath }
+		line = location.node.line; if line <= 0 { line = 1 }
+		id = s.debugFiles[path]
+		if id == 0 { id = len(s.debugFiles) + 1; s.debugFiles[path] = id }
+		if id == s.debugFile and line == s.debugLine { continue }
+		row = new Arm64DebugLineRow; row.symbol = location.label; row.file = id; row.line = line
+		append(s.debugLineRows, row); s.debugFile = id; s.debugLine = line
+	}
+	arm64RegisterDebugFunction(function, emitted.symbol, emitted.end, s)
+	unwind = new Arm64UnwindEntry
+	unwind.start = emitted.start; unwind.allocated = emitted.allocated; unwind.framed = emitted.framed
+	unwind.end = emitted.end; unwind.size = emitted.frameSize; append(s.unwindEntries, unwind)
+}
+
+fn arm64EmitScalarProgram(plan:Arm64ModulePlan, module:Arm64ScalarModule, o:BuildOptions) arm64obj.Program, error
+{
+	s = plan.state
+	s.dataSections = new([]arm64obj.OutputSection); s.dataSymbols = new([]macho.Symbol)
+	s.stringLabels = new(map[string]string)
+	code = new([]arm64obj.Item); append(code, arm64obj.Label("Lmeh_debug_text_begin"))
+	for name, function = s.functions
+	{
+		if function.kind != N.Function { continue }
+		context = module.contexts[name]
+		if context == nil { ret nil, error("missing selected typed function: " + name) }
+		context.nextLabel = s.nextLabel
+		emitted, err = arm64ScalarFunction(function, s.signatures[name], context, arm64Symbol(name, s.signatures[name], s.primaryModule))
+		if err != nil { ret nil, err }
+		s.nextLabel = context.nextLabel
+		items, finishError = arm64ScalarFinishFunction(emitted)
+		if finishError != nil { ret nil, finishError }
+		for item = items { append(code, item) }
+		for fragment = context.data { append(s.dataSections, fragment) }
+		for key, _ = context.globals { s.usedGlobals[key] = true }
+		symbol = new macho.Symbol; symbol.name = emitted.symbol; symbol.kind = macho.SymbolSection; symbol.external = !s.signatures[name].compilerPrivate
+		append(s.dataSymbols, symbol)
+		arm64ScalarDebugFunction(function, emitted, s)
+	}
+	append(code, arm64obj.Label("Lmeh_debug_text_end"))
+	startup, startupError = arm64NativeEntryPoint(s, o)
+	if startupError != nil { ret nil, startupError }
+	for item = startup { append(code, item) }
+	main = new macho.Symbol; main.name = "_main"; main.kind = macho.SymbolSection; main.external = true
+	append(s.dataSymbols, main)
+	globalError = arm64GlobalOutput(s, o)
+	if globalError != nil { ret nil, globalError }
+	debugError = arm64DebugInfo(s)
+	if debugError != nil { ret nil, debugError }
+	ret arm64BuildNativeProgram(s, code, macosVersionEncoding(macosTargetVersion(selectedTarget(o))))
+}
+
+fn arm64BuildScalarObject(plan:Arm64ModulePlan, module:Arm64ScalarModule, o:BuildOptions, outPath:string, assets:[]AssemblyDirective) int64
+{
+	started = TracePhaseBegin(outPath, "arm64-object")
+	program, err = arm64EmitScalarProgram(plan, module, o)
+	if err != nil { diagnosticMessage("error: " + err.str()); TracePhaseEnd(outPath, "arm64-object", started, false); ret 1 }
+	data, encodeError = arm64obj.Encode(program)
+	if encodeError != nil { diagnosticMessage("error: " + encodeError.str()); TracePhaseEnd(outPath, "arm64-object", started, false); ret 1 }
+	tmp = buildWorkspace()
+	if Mkdirall(tmp, 0o755) != nil { diagnosticMessage("error: could not create build directory"); ret 1 }
+	defer cleanupBuildWorkspace(tmp)
+	object = tmp + "/main.o"; if isDarwinArm64ObjectOnly(o) { object = outPath }
+	if Writefile(object, str(data)) != nil { diagnosticMessage("error: could not write Darwin/arm64 object"); ret 1 }
+	if o.emitAsm
+	{
+		assembly, formatError = arm64NativeProgramAssembly(program)
+		if formatError != nil { diagnosticMessage("error: " + formatError.str()); ret 1 }
+		if o.cacheOutput != nil { o.cacheOutput.assembly = strbytes(assembly) }
+		if !restoreCachedOutput(outPath + ".s", strbytes(assembly), 0o644) { diagnosticMessage("error: could not retain assembly sidecar '" + outPath + ".s'"); ret 1 }
+	}
+	TracePhaseEnd(outPath, "arm64-object", started, true)
+	ret arm64FinishObject(plan, o, tmp, object, outPath, assets, true)
+}

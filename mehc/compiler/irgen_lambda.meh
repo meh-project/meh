@@ -1,0 +1,510 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	fn genCallIndirect(n:Node) ExprValue
+	{
+		callee = self.genExpr(n.parts[0])
+		ret self.dispatchFnValue(callee, n.extra)
+	}
+
+	// dispatchFnValue calls a function value: it loads itab[1] (the invoke
+	// pointer), retains the interface, and calls invoke(data, args...).
+	fn dispatchFnValue(callee:ExprValue, args:[]Node) ExprValue
+	{
+		fnType = callee.typ.name
+		params = self.fnTypeParamNames(fnType)
+		results = self.fnTypeResultNames(fnType)
+		resultSignature = self.fnTypeResultSignature(results)
+		data = self.temp()
+		self.emit("  " + data + " = extractvalue %meh.iface " + callee.value + ", 0")
+		itabRaw = self.temp()
+		self.emit("  " + itabRaw + " = extractvalue %meh.iface " + callee.value + ", 1")
+		itabPtr = self.temp()
+		self.emit("  " + itabPtr + " = bitcast ptr " + itabRaw + " to ptr")
+		fnSlot = self.temp()
+		self.emit("  " + fnSlot + " = getelementptr ptr, ptr " + itabPtr + ", i64 1")
+		fnPtr = self.temp()
+		self.emit("  " + fnPtr + " = load ptr, ptr " + fnSlot + ", align 8")
+		if !callee.owned { self.emitInterfaceRetain(callee.value) }
+		argList = ""
+		borrowedArguments = new([]ExprValue)
+		borrowSourceTemporary = false
+		variadic = len(params) > 0 and isVariadicParam(params[len(params) - 1])
+		argumentCount = len(args)
+		fixed = len(params) - 1
+		spread = len(args) > 0 and args[len(args) - 1].flag
+		if variadic { argumentCount = len(params) }
+		for i = 0; i < argumentCount; i += 1
+		{
+			arg = new ExprValue("", makeType(TK.Invalid))
+			if variadic and i == fixed and !spread
+			{
+				// Invoke receives one concrete list, including for an empty tail.
+				// Keep the pack in the normal argument ownership/cleanup path.
+				arg = self.packVariadic(args, fixed, variadicListType(params[fixed]))
+			}
+			else { arg = self.genExpr(args[i]) }
+			consumesArgument = self.methodParamConsumes(arg.typ)
+			parameterType = new SType(TK.Invalid, 0, "")
+			if i < len(params)
+			{
+				parameterType = self.typeFromTypeName(params[i])
+				consumesArgument = self.methodParamConsumesFor(resultSignature, parameterType, "@" + i.str())
+			}
+			if i > 0
+			{
+				argList = argList + ", "
+			}
+			if i < len(params)
+			{
+				pt = parameterType
+				if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
+				else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
+			}
+			// Invoke methods borrow ordinary record arguments. Copy value
+			// arguments before later argument evaluation, then release the copy
+			// after use. A take-qualified argument transfers owned storage to the
+			// callee and must not be queued for post-call cleanup.
+			recordTuple = self.isManagedTuple(arg.typ) and !self.isManagedScalarTuple(arg.typ)
+			if self.isValueStruct(arg.typ) or recordTuple
+			{
+				borrowedRecord = false
+				takeRecord = false
+				if i < len(params)
+				{
+					parameterType = self.typeFromTypeName(params[i])
+					borrowedRecord = parameterType.ownership == "borrow:" or irBorrowsParameter(resultSignature, "@" + i.str())
+					takeRecord = parameterType.ownership == "take:" and consumesArgument
+				}
+				if !arg.owned and !borrowedRecord
+				{
+					copy = ""
+					if recordTuple { copy = self.secureManagedTuple(arg.value, arg.typ) }
+					else { copy = self.copyStructValue(arg.value, arg.typ.name) }
+					arg = new ExprValue(copy, arg.typ)
+					arg.owned = true
+				}
+				if arg.owned and !takeRecord { self.rootCancellationTemporary(arg); append(borrowedArguments, arg) }
+			}
+			else if (self.isRefCounted(arg.typ) or arg.typ.kind == TK.Interface) and !consumesArgument
+			{
+				// Manual callers keep borrowed lvalues alive themselves. Automatically
+				// managed callers retain borrowed values across later argument evaluation;
+				// both modes release owned temporaries after the invocation.
+				if self.currentOwnership != "manual" and !arg.owned
+				{
+					self.emitManagedRetain(arg.value, arg.typ)
+					arg.owned = true
+				}
+				if arg.owned { self.rootCancellationTemporary(arg); append(borrowedArguments, arg) }
+			}
+			else if self.needsArgRetainValue(arg)
+			{
+				// Preserve the existing retain/transfer convention for other values.
+				self.emitManagedRetain(arg.value, arg.typ)
+			}
+			if irBorrowsParameter(resultSignature, "@" + i.str()) and arg.owned
+			{
+				borrowSourceTemporary = true
+			}
+			argList = argList + self.llvmType(arg.typ) + " " + arg.value
+		}
+		retTy = "void"
+		if len(results) == 1
+		{
+			retTy = self.llvmType(self.typeFromTypeName(results[0]))
+		}
+		else if len(results) > 1
+		{
+			retTy = self.fnResultTypeFromNames(results)
+		}
+		callArgs = "ptr " + data
+		if len(argList) > 0
+		{
+			callArgs = callArgs + ", " + argList
+		}
+		r = self.temp()
+		if retTy == "void"
+		{
+			self.emit("  call void " + fnPtr + "(" + callArgs + ")")
+			for argument = borrowedArguments { self.releaseOwnedTemp(argument) }
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		self.emit("  " + r + " = call " + retTy + " " + fnPtr + "(" + callArgs + ")")
+		rt = makeType(TK.Invalid)
+		if len(results) == 1
+		{
+			rt = self.typeFromTypeName(results[0])
+		}
+		else if len(results) > 1
+		{
+			rt = new SType(TK.Struct, 0, r)
+		}
+		ev = new ExprValue(r, rt)
+		if len(results) > 1
+		{
+			// Borrowed invoke results follow their declared source. Acquire the
+			// fields before releasing any temporary argument that keeps them alive.
+			ev.owned = borrowSourceTemporary
+			ev = self.ownBorrowedResultTuple(ev, resultSignature)
+		}
+		if StrHasPrefix(rt.ownership, "borrow")
+		{
+			if borrowSourceTemporary and (self.isManaged(rt) or rt.kind == TK.Err)
+			{
+				if self.isManagedTuple(rt) { ev.value = self.secureManagedTuple(r, rt) }
+				else if self.isValueStruct(rt) { ev.value = self.copyStructValue(r, rt.name) }
+				else { self.emitManagedRetain(r, rt) }
+				ev.owned = true
+			}
+		}
+		else if self.isManaged(rt) or rt.kind == TK.Err
+		{
+			ev.owned = true
+		}
+		roots = new([]ExprValue)
+		if len(borrowedArguments) > 0 { roots = self.rootOwnedCallResults(ev, resultSignature) }
+		for argument = borrowedArguments { self.releaseOwnedTemp(argument) }
+		self.unrootOwnedCallResults(roots)
+		ret ev
+	}
+
+	fn fnTypeResultSignature(results:[]string) FnSig
+	{
+		sig = new FnSig
+		sig.resultNames = results
+		ret sig
+	}
+
+	// fnTypeParamNames splits an encoded fn type into its parameter type names.
+	fn fnTypeParamNames(fnType:string) []string
+	{
+		ret functionTypeNames(fnType, false)
+	}
+
+	// fnTypeResultNames splits an encoded fn type into its result type names.
+	fn fnTypeResultNames(fnType:string) []string
+	{
+		ret functionTypeNames(fnType, true)
+	}
+
+	// materializeInterface builds a {ptr, ptr} fat pointer from a class value.
+	fn materializeInterface(classValue:string, className:string, interfaceName:string) string
+	{
+		itab = self.interfaceItab(interfaceName, className)
+		cast = self.temp()
+		self.emit("  " + cast + " = bitcast ptr " + classValue + " to ptr")
+		itabCast = self.temp()
+		self.emit("  " + itabCast + " = bitcast ptr " + self.irName(itab) + " to ptr")
+		f = self.temp()
+		self.emit("  " + f + " = insertvalue %meh.iface undef, ptr " + cast + ", 0")
+		f2 = self.temp()
+		self.emit("  " + f2 + " = insertvalue %meh.iface " + f + ", ptr " + itabCast + ", 1")
+		ret f2
+	}
+
+	fn genFunction(n:Node)
+	{
+		if self.runtimePolicyDisabled(n) { ret }
+		// Reset per-function state.
+		self.counter = 0
+		self.labelCounter = 0
+		self.fnOut = new([]string)
+		self.inFunction = true
+		self.returned = false
+		self.slots = new(map[string]string)
+		self.slotTypes = new(map[string]SType)
+		self.slotStack = new(map[string]bool)
+		self.managed = new([]string)
+		self.loopStack = new([]LoopLabels)
+		self.fnDefers = new([]DeferredStatement)
+		self.poolStack = new([]string)
+		self.poolNames = new([]string)
+		self.poolScopeDepth = new([]int64)
+		self.poolCoroScopes = new([]bool)
+		self.paramSlots = new(map[string]bool)
+		self.fnManaged = new([]string)
+		self.currentFnValueAdapter = false
+		self.burstFunction = n.text == "main" and self.nodeHasCoInLoop(n)
+		self.currentBlock = "entry"
+		self.terminated = false
+		key = n.text
+		if n.text2 != "" and n.text2 != "main"
+		{
+			key = n.text2 + "." + n.text
+		}
+		sig = self.functions[key]
+		self.current = sig
+		self.currentOwnership = sig.ownership
+		retType = self.fnResultType(sig)
+		self.currentRetType = retType
+		self.currentResults = sig.resultNames
+		placement = ""
+		if sig.naked { placement = placement + " naked" }
+		if sig.noreturn { placement = placement + " noreturn" }
+		if sig.section != "" { placement = placement + " section \"" + sig.section + "\"" }
+		if sig.align > 0 { placement = placement + " align " + sig.align.str() }
+		if self.isProgramEntry(n.text, sig)
+		{
+			if retType == "void"
+			{
+				self.emit("define void @meh.user.main() " + self.userFunctionAttributes() + placement + " {")
+			}
+			else
+			{
+				self.emit("define " + retType + " @meh.user.main() " + self.userFunctionAttributes() + placement + " {")
+			}
+		}
+		else
+		{
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0
+				{
+					params = params + ", "
+				}
+				name, ty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(ty)) + " %" + i.str()
+			}
+			linkage = self.implementationLinkage(n)
+			// Runtime helpers follow stricter native-entry retention rules than
+			// ordinary stdlib implementations because assembly can call them.
+			if sig.module == "runtime"
+			{
+				if !self.libraryWholeObject { linkage = "internal " }
+				// These functions are entered by the profiling assembly rather
+				// than LLVM IR, so they are roots only in full runtime mode.
+				if (!self.libraryMode or self.libraryWholeObject) and self.runtimeTelemetry and (n.text == "profileStart" or n.text == "profileStop")
+				{
+					linkage = ""
+				}
+				// The context object enters these callbacks from assembly. They
+				// are roots only when coroutine support selected that object.
+				if (!self.libraryMode or self.libraryWholeObject) and (n.text == "coroMemReserve" or n.text == "coroMemCommit" or
+					n.text == "coroNativeWorkerThread" or n.text == "coroStackGrowthSignal" or
+					n.text == "coroStart" or n.text == "coroMorestack" or n.text == "meh_oom"
+				)
+				{
+					linkage = ""
+				}
+				// Context assembly also calls these executable-entry callbacks.
+				// Keep them externally linkable in both executables and libraries;
+				// LLVM cannot see the references from the native context object.
+				if (!self.libraryMode or self.libraryWholeObject) and (n.text == "coroRuntimeMain" or n.text == "runtimeStartup")
+				{
+					linkage = ""
+				}
+				// The native callback-address table references these entry points.
+				// LLVM must retain their externally visible definitions as well.
+				if (!self.libraryMode or self.libraryWholeObject) and (n.text == "resumeOwnedTeardown" or n.text == "chanTeardownFinish" or
+					n.text == "listTeardownFinish" or n.text == "mapTeardownFinish" or n.text == "anyBoxTeardownFinish" or n.text == "strRelease")
+				{
+					linkage = ""
+				}
+				if self.needsBridge() and self.bridgeRuntimeFunction(n.text)
+				{
+					linkage = ""
+				}
+			}
+			if sig.compilerPrivate { linkage = "internal " }
+			self.emit("define " + linkage + retType + " " + self.userFunctionName(n.text, sig) + "(" + params + ") " + self.functionAttributes(n.text, sig) + placement + " {")
+		}
+		self.emit("entry:")
+		// Every native target assembly bootstrap enters coroStart on a freshly
+		// prepared stack with its limit installed, so no stack check is needed.
+		if !sig.naked and !(n.text == "coroStart" and sig.module == "runtime")
+			and !(sig.module == "runtime" and self.irIsRootChainHelperName(n.text))
+		{
+			self.emitStackCheck()
+		}
+		// Store parameters into slots.
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			name, ty = splitNameType(sig.paramNames[i])
+			pt = self.typeFromTypeName(ty)
+			borrowed = irBorrowsParameter(sig, name)
+			name = ParameterBindingName(name, i)
+			slot = self.declareSlot(name)
+			self.slotTypes[name] = pt
+			self.emit("  " + slot + " = alloca " + self.llvmType(pt) + ", align 8")
+			self.emit("  store " + self.llvmType(pt) + " %" + i.str() + ", ptr " + slot + ", align 8")
+			if self.isManaged(pt) and pt.ownership != "borrow:" and !borrowed
+			{
+				self.manageParameter(name)
+			}
+			self.paramSlots[name] = true
+			self.ownReassignedParameter(name, pt, "%" + i.str(), slot, n.tail)
+		}
+		hasCo = self.nodeHasCo(n)
+		self.scopedCoro = hasCo and sig.ownership != "manual"
+		if self.scopedCoro
+		{
+			self.scopeBegin()
+		}
+		self.prepareFunctionDefers(n.tail)
+		self.genStatements(n.tail)
+		if !self.terminated
+		{
+			self.emitDefers()
+			if self.scopedCoro
+			{
+				self.scopePopTo()
+			}
+			self.releaseManaged()
+			self.endPools()
+			if sig.noreturn
+			{
+				self.emit("  unreachable")
+			}
+			else if len(sig.resultNames) == 0
+			{
+				self.emit("  ret void")
+			}
+			else if len(sig.resultNames) == 1
+			{
+				rt = self.typeFromTypeName(sig.resultNames[0])
+				self.emit("  ret " + self.zeroValue(rt))
+			}
+			else
+			{
+				self.emit("  unreachable")
+			}
+		}
+		self.emit("}")
+		self.emit("")
+		self.finishFunction()
+	}
+	// ---- statements ---------------------------------------------------------
+	fn genStatements(stmts:[]Node)
+	{
+		for i = 0; i < len(stmts); i += 1
+		{
+			if stmts[i].kind == N.CommentLine
+			{
+				continue
+			}
+			// Statements carry the source line; expression nodes do not, so
+			// trap diagnostics fall back to the enclosing statement's line.
+			if stmts[i].line > 0
+			{
+				self.curLine = stmts[i].line
+			}
+			self.genStmt(stmts[i])
+		}
+	}
+
+	// prepareLoopIterationDefers allocates one reusable activation flag per
+	// registration site. Allocations are hoisted to the function entry.
+	fn prepareLoopIterationDefers(loop:LoopLabels, statements:[]Node)
+	{
+		for statement = statements { self.collectLoopIterationDefers(loop, statement) }
+	}
+
+	fn pushLoopLabels(condLabel:string, bodyLabel:string, postLabel:string, exitLabel:string, statements:[]Node)
+	{
+		loop = new LoopLabels(condLabel, bodyLabel, postLabel, exitLabel)
+		self.prepareLoopIterationDefers(loop, statements)
+		append(self.loopStack, loop)
+	}
+
+	fn collectLoopIterationDefers(loop:LoopLabels, n:Node)
+	{
+		if n.kind == N.For { ret }
+		if n.kind == N.Defer and n.flag
+		{
+			active = self.temp()
+			self.emit("  " + active + " = alloca i1, align 1")
+			entry = new DeferredStatement
+			entry.node = n
+			entry.activeSlot = active
+			append(loop.iterationDefers, entry)
+			ret
+		}
+		for child = n.parts { self.collectLoopIterationDefers(loop, child) }
+		for child = n.extra { self.collectLoopIterationDefers(loop, child) }
+		for child = n.more { self.collectLoopIterationDefers(loop, child) }
+		for child = n.tail { self.collectLoopIterationDefers(loop, child) }
+	}
+
+	fn emitLoopIterationInit(loop:LoopLabels)
+	{
+		for entry = loop.iterationDefers
+		{
+			self.emit("  store i1 false, ptr " + entry.activeSlot + ", align 1")
+		}
+	}
+
+	fn loopIterationDefer(loop:LoopLabels, n:Node) DeferredStatement
+	{
+		for entry = loop.iterationDefers { if entry.node == n { ret entry } }
+		ret nil
+	}
+
+	fn emitOneDeferredStatement(entry:DeferredStatement)
+	{
+		// A site not yet emitted cannot be active on this exit path.
+		if !entry.registered { ret }
+		active = self.temp()
+		self.emit("  " + active + " = load i1, ptr " + entry.activeSlot + ", align 1")
+		prefix = "defer"
+		if entry.node.flag { prefix = "defer.each" }
+		runLabel = self.newLabel(prefix + ".run")
+		skipLabel = self.newLabel(prefix + ".skip")
+		self.emit("  br i1 " + active + ", label %" + runLabel + ", label %" + skipLabel)
+		self.emitBlock(runLabel)
+		self.emit("  store i1 false, ptr " + entry.activeSlot + ", align 1")
+		parentSlots = self.slots
+		parentTypes = self.slotTypes
+		self.slots = entry.slots
+		self.slotTypes = entry.types
+		// Each exit emits a fresh lexical scope. Locals introduced by one
+		// deferred-body copy must not become bindings in another exit.
+		self.pushScope()
+		entry.registered = false
+		self.genStmt(entry.node.parts[0])
+		self.popScope()
+		entry.registered = true
+		self.slots = parentSlots
+		self.slotTypes = parentTypes
+		if !self.terminated { self.emit("  br label %" + skipLabel) }
+		self.emitBlock(skipLabel)
+	}
+
+	// emitLoopIterationDefers runs only reached registrations, in reverse order.
+	fn emitLoopIterationDefers(loop:LoopLabels)
+	{
+		for i = len(loop.iterationDefers) - 1; i >= 0; i -= 1
+		{
+			self.emitOneDeferredStatement(loop.iterationDefers[i])
+			if self.terminated { ret }
+		}
+	}
+
+	fn emitCurrentIterationDefers()
+	{
+		if len(self.loopStack) == 0 { ret }
+		self.emitLoopIterationDefers(self.loopStack[len(self.loopStack) - 1])
+	}
+
+	fn emitActiveIterationDefers()
+	{
+		for i = len(self.loopStack) - 1; i >= 0; i -= 1
+		{
+			self.emitLoopIterationDefers(self.loopStack[i])
+			if self.terminated { ret }
+		}
+	}
+
+	// emitDefers runs iteration defers, then function-scope defers.
+	fn emitDefers()
+	{
+		self.emitActiveIterationDefers()
+		for i = len(self.fnDefers) - 1; i >= 0; i -= 1
+		{
+			self.emitOneDeferredStatement(self.fnDefers[i])
+		}
+	}
+}

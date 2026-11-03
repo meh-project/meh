@@ -1,0 +1,100 @@
+@mod os
+
+extern fn meh_signal_enqueue(sig:int64)
+extern fn meh_runtime_errno() uint64
+
+fn signalFixtureExpect(ok:bool, message:string)
+{
+	if !ok { eprintln(message); exit(1) }
+}
+fn signalFixtureCheckFD(fd:int64)
+{
+	flags = syscall(SyscallFcntl, uint(fd), FcntlGetFl, 0, 0, 0, 0)
+	signalFixtureExpect(flags >= 0 and (uint(flags) & OpenNonBlocking) != uint(0), "signal pipe is blocking")
+	flags = syscall(SyscallFcntl, uint(fd), FcntlGetFd, 0, 0, 0, 0)
+	signalFixtureExpect(flags >= 0 and (uint(flags) & FdCloseOnExec) != uint(0), "signal pipe lacks close-on-exec")
+}
+fn signalFixtureDropBurst(done:chan[bool])
+{
+	for i = 0; i < 512; i += 1 { meh_signal_enqueue(SIGUSR1) }
+	done <- true
+}
+fn SignalFixtureNativePipeCheck()
+{
+	for failure = 1; failure <= 8; failure += 1
+	{
+		fixtureFcntlFailure = failure
+		fixtureFcntlOperation = 0
+		e = signalPreparePipe()
+		signalFixtureExpect(e != nil and e.str() == "errno 5", "signal setup lost injected fcntl error")
+		signalFixtureExpect(signalReadFD == -1 and int32(rawLoad32(meh_signal_state(), 0)) == -1, "signal setup published partial descriptors")
+		signalFixtureExpect(fixtureReadFD >= 0 and fixtureWriteFD >= 0, "signal setup failed to create descriptors")
+		signalFixtureExpect(syscall(SyscallFcntl, uint(fixtureReadFD), FcntlGetFd, 0, 0, 0, 0) == -9, "signal setup leaked read descriptor")
+		signalFixtureExpect(syscall(SyscallFcntl, uint(fixtureWriteFD), FcntlGetFd, 0, 0, 0, 0) == -9, "signal setup leaked write descriptor")
+	}
+	fixtureFcntlFailure = 0
+	fixtureFcntlOperation = 0
+	signalFixtureExpect(signalPreparePipe() == nil and fixtureFcntlOperation == 8, "signal setup retry failed")
+	signalFixtureCheckFD(fixtureReadFD)
+	signalFixtureCheckFD(fixtureWriteFD)
+	value = bytes(1)
+	value[0] = 1
+	for
+	{
+		result = syscall(SyscallWrite, uint(fixtureWriteFD), syscallListData(value), 1, 0, 0, 0)
+		if result == 1 { continue }
+		signalFixtureExpect(result == -signalAgain, "could not fill signal queue")
+		break
+	}
+	counter = meh_signal_state() + uint(4)
+	rawStore32(counter, 0, 2147483647)
+	errno = meh_runtime_errno()
+	rawStore32(errno, 0, 123)
+	meh_signal_enqueue(SIGUSR1)
+	signalFixtureExpect(signalNativeDropped() == 2147483647, "signal drop count did not saturate")
+	signalFixtureExpect(rawLoad32(errno, 0) == 123, "signal handler changed errno")
+	rawStore32(counter, 0, 0)
+	done = new chan[bool](8)
+	for i = 0; i < 8; i += 1
+	{
+		task = co signalFixtureDropBurst(done)
+		detach(task)
+	}
+	for i = 0; i < 8; i += 1 { <-done }
+	signalFixtureExpect(signalNativeDropped() == 4096, "concurrent signal drops lost increments")
+	for
+	{
+		sig, e = signalNativeNext()
+		signalFixtureExpect(e == nil, "signal queue drain failed")
+		if sig == 0 { break }
+	}
+	// Reach the real platform error/errno path, beyond portable validation.
+	signalFixtureExpect(signalNativeWatch(127) != nil and signalInstalled[127] == 0, "native watch accepted invalid platform signal")
+	signalFixtureExpect(signalNativeReset(127) != nil, "native reset accepted invalid platform signal")
+	// Restore an inherited non-default disposition, not only SIG_DFL.
+	original = bytes(signalActionSize)
+	ignore = bytes(signalActionSize)
+	rawStorePtr(syscallListData(ignore), 0, 1)
+	signalFixtureExpect(signalPlatformAction(SIGUSR1, syscallListData(ignore), syscallListData(original)) == 0, "could not install prior disposition")
+	signalFixtureExpect(signalNativeWatch(SIGUSR1) == nil, "native signal watch failed")
+	signalFixtureExpect(Signal(Pid(), SIGUSR1) == nil, "could not send native signal")
+	delivered = false
+	for i = 0; i < 100; i += 1
+	{
+		sig, e = signalNativeNext()
+		signalFixtureExpect(e == nil, "real signal read failed")
+		if sig == SIGUSR1 { delivered = true; break }
+		sleep(1)
+		_ = coroPollingYield()
+	}
+	signalFixtureExpect(delivered, "native signal was not queued")
+	signalFixtureExpect(signalNativeUnwatch(SIGUSR1) == nil, "native signal unwatch failed")
+	current = bytes(signalActionSize)
+	signalFixtureExpect(signalPlatformAction(SIGUSR1, 0, syscallListData(current)) == 0, "could not query restored disposition")
+	signalFixtureExpect(rawLoadPtr(syscallListData(current), 0) == uint(1), "native unwatch did not restore SIG_IGN")
+	signalFixtureExpect(signalNativeWatch(SIGUSR1) == nil and signalNativeReset(SIGUSR1) == nil, "native reset failed")
+	signalFixtureExpect(signalPlatformAction(SIGUSR1, 0, syscallListData(current)) == 0, "could not query reset disposition")
+	signalFixtureExpect(rawLoadPtr(syscallListData(current), 0) == uint(0), "native reset did not restore SIG_DFL")
+	signalFixtureExpect(signalPlatformAction(SIGUSR1, syscallListData(original), 0) == 0, "could not restore original disposition")
+	println("signal native pipe: setup failures/retry, atomic drops, errno, delivery and restoration passed")
+}

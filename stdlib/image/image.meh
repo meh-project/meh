@@ -1,0 +1,702 @@
+@mod image
+
+const imageMaxInt64:int64 = 9223372036854775807
+// DefaultLimit is the maximum owned RGBA8 allocation used by New.
+// Codecs use the same value as their default total decode budget.
+const DefaultLimit:int64 = 268435456
+const imageErrorDimensions:string = "image: dimensions must not be negative"
+const imageErrorOverflow:string = "image: dimensions overflow"
+const imageErrorLimit:string = "image: allocation limit must not be negative"
+const imageErrorTooLarge:string = "image: image size exceeds allocation limit"
+const imageErrorFormat:string = "image: unknown pixel format"
+const imageErrorStride:string = "image: stride must not be negative"
+const imageErrorRowStride:string = "image: stride is smaller than one row"
+const imageErrorShortBuffer:string = "image: surface buffer is too short"
+const imageErrorSourceNil:string = "image: source image is nil"
+const imageErrorSurfaceDimensions:string = "image: surface dimensions do not match image"
+const imageErrorPixelBounds:string = "image: pixel coordinates out of bounds"
+const imageErrorRowBounds:string = "image: row index out of bounds"
+const imageErrorPremultiplied:string = "image: premultiplied pixel has a colour channel greater than alpha"
+const imageErrorRectangleDimensions:string = "image: rectangle dimensions must not be negative"
+const imageErrorSourceRectangle:string = "image: source rectangle is out of bounds"
+const imageErrorDestinationRectangle:string = "image: destination rectangle is out of bounds"
+
+// RGBA is one straight-alpha red, green, blue and alpha colour.
+struct RGBA
+{
+	r:uint8
+	g:uint8
+	b:uint8
+	a:uint8
+}
+
+// Point identifies one image coordinate.
+struct Point
+{
+	x:int64
+	y:int64
+}
+
+// Rect identifies a top-left-origin, half-open rectangle. Width and height
+// must be non-negative; an empty rectangle has either dimension equal to zero.
+struct Rect
+{
+	x:int64
+	y:int64
+	width:int64
+	height:int64
+}
+
+// Config describes image dimensions before pixel allocation. Codecs return it
+// from DecodeConfig so applications can choose an allocation limit first.
+struct Config
+{
+	width:int64
+	height:int64
+}
+
+// RectEmpty reports whether rect has zero area. Negative dimensions are
+// invalid rectangles and are not treated as empty.
+fn RectEmpty(rect:Rect) bool
+{
+	ret rect.width == 0 or rect.height == 0
+}
+
+// RectContains reports whether point is inside rect's half-open bounds. It
+// returns false for empty, negative or non-representable rectangles.
+fn RectContains(rect:Rect, point:Point) bool
+{
+	if rect.width <= 0 or rect.height <= 0 { ret false }
+	if rect.x > imageMaxInt64 - rect.width or rect.y > imageMaxInt64 - rect.height
+	{
+		ret false
+	}
+	right = rect.x + rect.width
+	bottom = rect.y + rect.height
+	ret point.x >= rect.x and point.x < right and point.y >= rect.y and point.y < bottom
+}
+
+// PixelFormat identifies the byte layout of a caller-owned surface. RGBA8 and
+// BGRA8 store straight alpha; the Premultiplied variants store channels no
+// greater than alpha.
+enum PixelFormat
+{
+	RGBA8 = 0
+	BGRA8
+	RGB8
+	BGR8
+	Gray8
+	GrayAlpha8
+	RGBA8Premultiplied
+	BGRA8Premultiplied
+}
+
+// Surface describes caller-owned pixel storage. Its explicit dimensions,
+// stride and PixelFormat make it the boundary for codecs and foreign graphics
+// APIs. Stride is the byte distance between adjacent row starts and may
+// include padding. Public consumers validate a surface before accessing it.
+struct Surface
+{
+	data:[]byte
+	width:int64
+	height:int64
+	stride:int64
+	format:PixelFormat
+}
+
+// Image owns tightly packed, row-major, top-left-origin RGBA8 pixels with
+// straight alpha. New and NewLimit are the only allocation constructors; a
+// zero width or height is valid and owns no pixel bytes.
+class Image
+{
+	data:[]byte
+	width:int64
+	height:int64
+	stride:int64
+
+	fn init()
+	{
+		self.data = bytes(0)
+		self.width = 0
+		self.height = 0
+		self.stride = 0
+	}
+
+	// Width returns the image width in pixels.
+	fn Width() int64
+	{
+		ret self.width
+	}
+
+	// Height returns the image height in pixels.
+	fn Height() int64
+	{
+		ret self.height
+	}
+
+	// Stride returns the owned RGBA8 row stride in bytes.
+	fn Stride() int64
+	{
+		ret self.stride
+	}
+
+	// At returns the straight-alpha colour at x, y.
+	fn At(x:int64, y:int64) RGBA, error
+	{
+		offset, e = imageOffset(self, x, y)
+		if e != nil
+		{
+			ret new RGBA, e
+		}
+		ret imageReadSurfacePixel(self.data, offset, PixelFormat.RGBA8), nil
+	}
+
+	// Set writes one straight-alpha colour at x, y.
+	fn Set(x:int64, y:int64, colour:RGBA) error
+	{
+		offset, e = imageOffset(self, x, y)
+		if e != nil { ret e }
+		imageWriteSurfacePixel(self.data, offset, PixelFormat.RGBA8, colour)
+		ret nil
+	}
+
+	// Pixels returns a mutable view of the complete owned RGBA8 buffer.
+	fn Pixels() []byte
+	{
+		ret self.data
+	}
+
+	// Row returns a mutable view of one owned RGBA8 row.
+	fn Row(y:int64) []byte, error
+	{
+		if y < 0 or y >= self.height { ret bytes(0), error(imageErrorRowBounds) }
+		if self.width == 0 { ret bytes(0), nil }
+		ret bytesView(self.data, y * self.stride, self.width * 4), nil
+	}
+
+	// CopyFrom replaces the image pixels with a checked conversion from a
+	// surface having exactly the image dimensions.
+	fn CopyFrom(surface:Surface) error
+	{
+		e = imageValidateSurface(surface)
+		if e != nil { ret e }
+		if surface.width != self.width or surface.height != self.height
+		{
+			ret error(imageErrorSurfaceDimensions)
+		}
+		if imageIsPremultiplied(surface.format)
+		{
+			e = imageValidatePremultiplied(surface)
+			if e != nil { ret e }
+		}
+		imageCopySurfaceToImage(self, surface)
+		ret nil
+	}
+
+	// CopyTo replaces a checked surface with the image pixels converted to its
+	// format. The surface dimensions must exactly match the image dimensions.
+	fn CopyTo(surface:Surface) error
+	{
+		e = imageValidateSurface(surface)
+		if e != nil { ret e }
+		if surface.width != self.width or surface.height != self.height
+		{
+			ret error(imageErrorSurfaceDimensions)
+		}
+		imageCopyImageToSurface(self, surface)
+		ret nil
+	}
+
+	// Clone returns an independent copy of the image.
+	fn Clone() Image
+	{
+		out = new Image
+		out.width = self.width
+		out.height = self.height
+		out.stride = self.stride
+		out.data = bytes(len(self.data))
+		imageCopyBytes(out.data, 0, self.data, 0, len(self.data))
+		ret out
+	}
+
+	// CopyRect copies a rectangle from source into this image with memmove
+	// semantics for overlapping regions.
+	fn CopyRect(source:Image, sourceX:int64, sourceY:int64, destinationX:int64, destinationY:int64, width:int64, height:int64) error
+	{
+		sourceRect = new Rect
+		sourceRect.x = sourceX
+		sourceRect.y = sourceY
+		sourceRect.width = width
+		sourceRect.height = height
+		destination = new Point
+		destination.x = destinationX
+		destination.y = destinationY
+		ret self.CopyRectAt(source, sourceRect, destination)
+	}
+
+	// CopyRectAt copies sourceRect from source to destination with memmove
+	// semantics for overlapping regions. Source and destination bounds are
+	// half-open, and a valid empty rectangle is a no-op.
+	fn CopyRectAt(source:Image, sourceRect:Rect, destination:Point) error
+	{
+		if source == nil { ret error(imageErrorSourceNil) }
+		if sourceRect.width < 0 or sourceRect.height < 0 { ret error(imageErrorRectangleDimensions) }
+		if sourceRect.x < 0 or sourceRect.y < 0
+		{
+			ret error(imageErrorSourceRectangle)
+		}
+		if destination.x < 0 or destination.y < 0 { ret error(imageErrorDestinationRectangle) }
+		if sourceRect.width > source.width or sourceRect.height > source.height or sourceRect.x > source.width - sourceRect.width or sourceRect.y > source.height - sourceRect.height
+		{
+			ret error(imageErrorSourceRectangle)
+		}
+		if sourceRect.width > self.width or sourceRect.height > self.height or destination.x > self.width - sourceRect.width or destination.y > self.height - sourceRect.height
+		{
+			ret error(imageErrorDestinationRectangle)
+		}
+		rowBytes, ok = imageCheckedMul(sourceRect.width, 4)
+		if !ok { ret error(imageErrorOverflow) }
+		if sourceRect.height == 0 or rowBytes == 0 { ret nil }
+		if self == source and destination.y > sourceRect.y
+		{
+			for row = sourceRect.height; row > 0; row -= 1
+			{
+				y = row - 1
+			sourceOffset = (sourceRect.y + y) * source.stride + sourceRect.x * 4
+			destinationOffset = (destination.y + y) * self.stride + destination.x * 4
+				imageMoveBytes(self.data, destinationOffset, source.data, sourceOffset, rowBytes, false)
+			}
+			ret nil
+		}
+		backwards = self == source and destination.y == sourceRect.y and destination.x > sourceRect.x
+		for y = 0; y < sourceRect.height; y += 1
+		{
+			sourceOffset = (sourceRect.y + y) * source.stride + sourceRect.x * 4
+			destinationOffset = (destination.y + y) * self.stride + destination.x * 4
+			imageMoveBytes(self.data, destinationOffset, source.data, sourceOffset, rowBytes, backwards)
+		}
+		ret nil
+	}
+}
+
+// NewSurface validates a surface's storage layout and returns its description.
+// Premultiplied channel values are checked when a surface is read by
+// FromSurface or CopyFrom, so empty output surfaces remain constructible.
+fn NewSurface(data:[]byte, width:int64, height:int64, stride:int64, format:PixelFormat) Surface, error
+{
+	out = new Surface
+	out.data = data
+	out.width = width
+	out.height = height
+	out.stride = stride
+	out.format = format
+	e = imageValidateSurface(out)
+	if e != nil
+	{
+		empty = new Surface
+		ret empty, e
+	}
+	ret out, nil
+}
+
+// New creates an owned RGBA8 image using the default 256 MiB allocation cap.
+fn New(width:int64, height:int64) Image, error
+{
+	out, e = NewLimit(width, height, DefaultLimit)
+	ret out, e
+}
+
+// NewLimit creates an owned RGBA8 image whose allocation may not exceed
+// limit bytes. Zero-sized dimensions are valid and allocate no pixel bytes.
+fn NewLimit(width:int64, height:int64, limit:int64) Image, error
+{
+	if width < 0 or height < 0 { ret nil, error(imageErrorDimensions) }
+	if limit < 0 { ret nil, error(imageErrorLimit) }
+	stride, ok = imageCheckedMul(width, 4)
+	if !ok { ret nil, error(imageErrorOverflow) }
+	size, ok = imageCheckedMul(stride, height)
+	if !ok { ret nil, error(imageErrorOverflow) }
+	if size > limit { ret nil, error(imageErrorTooLarge) }
+	out = new Image
+	out.width = width
+	out.height = height
+	out.stride = stride
+	out.data = bytes(size)
+	ret out, nil
+}
+
+// FromSurface creates an owned RGBA8 image from a validated surface using
+// New's default allocation limit.
+fn FromSurface(surface:Surface) Image, error
+{
+	e = imageValidateSurface(surface)
+	if e != nil { ret nil, e }
+	out, e = New(surface.width, surface.height)
+	if e != nil { ret nil, e }
+	e = out.CopyFrom(surface)
+	if e != nil { ret nil, e }
+	ret out, nil
+}
+
+fn imageCheckedMul(a:int64, b:int64) int64, bool
+{
+	if a < 0 or b < 0 { ret 0, false }
+	if a == 0 or b == 0 { ret 0, true }
+	if a > imageMaxInt64 / b { ret 0, false }
+	ret a * b, true
+}
+
+fn imageCheckedAdd(a:int64, b:int64) int64, bool
+{
+	if a < 0 or b < 0 { ret 0, false }
+	if a > imageMaxInt64 - b { ret 0, false }
+	ret a + b, true
+}
+
+fn imageFormatBytes(format:PixelFormat) int64, bool
+{
+	match format
+	{
+		case PixelFormat.RGBA8, PixelFormat.BGRA8, PixelFormat.RGBA8Premultiplied, PixelFormat.BGRA8Premultiplied: ret 4, true
+		case PixelFormat.RGB8, PixelFormat.BGR8: ret 3, true
+		case PixelFormat.Gray8: ret 1, true
+		case PixelFormat.GrayAlpha8: ret 2, true
+		default: ret 0, false
+	}
+}
+
+fn imageSurfaceRequired(width:int64, height:int64, stride:int64, bytesPerPixel:int64) int64, error
+{
+	if width < 0 or height < 0 { ret 0, error(imageErrorDimensions) }
+	if stride < 0 { ret 0, error(imageErrorStride) }
+	rowBytes, ok = imageCheckedMul(width, bytesPerPixel)
+	if !ok { ret 0, error(imageErrorOverflow) }
+	if stride < rowBytes { ret 0, error(imageErrorRowStride) }
+	if width == 0 or height == 0 or rowBytes == 0 { ret 0, nil }
+	last, ok = imageCheckedMul(height - 1, stride)
+	if !ok { ret 0, error(imageErrorOverflow) }
+	required, ok = imageCheckedAdd(last, rowBytes)
+	if !ok { ret 0, error(imageErrorOverflow) }
+	ret required, nil
+}
+
+fn imageValidateSurface(surface:Surface) error
+{
+	bytesPerPixel, valid = imageFormatBytes(surface.format)
+	if !valid { ret error(imageErrorFormat) }
+	required, e = imageSurfaceRequired(surface.width, surface.height, surface.stride, bytesPerPixel)
+	if e != nil { ret e }
+	if required > 0
+	{
+		if rawAddr(surface.data) == 0 { ret error(imageErrorShortBuffer) }
+		if len(surface.data) < required { ret error(imageErrorShortBuffer) }
+	}
+	ret nil
+}
+
+fn imageOffset(self:Image, x:int64, y:int64) int64, error
+{
+	if x < 0 or y < 0 or x >= self.width or y >= self.height
+	{
+		ret 0, error(imageErrorPixelBounds)
+	}
+	ret y * self.stride + x * 4, nil
+}
+
+fn imageIsPremultiplied(format:PixelFormat) bool
+{
+	ret format == PixelFormat.RGBA8Premultiplied or format == PixelFormat.BGRA8Premultiplied
+}
+
+fn imageSurfaceOffset(surface:Surface, x:int64, y:int64, bytesPerPixel:int64) int64
+{
+	ret y * surface.stride + x * bytesPerPixel
+}
+
+fn imageValidatePremultiplied(surface:Surface) error
+{
+	for y = 0; y < surface.height; y += 1
+	{
+		for x = 0; x < surface.width; x += 1
+		{
+			offset = imageSurfaceOffset(surface, x, y, 4)
+			alpha = surface.data[offset + 3]
+			if surface.data[offset] > alpha or surface.data[offset + 1] > alpha or surface.data[offset + 2] > alpha
+			{
+				ret error(imageErrorPremultiplied)
+			}
+		}
+	}
+	ret nil
+}
+
+fn imageCopySurfaceToImage(destination:Image, surface:Surface)
+{
+	bytesPerPixel, _ = imageFormatBytes(surface.format)
+	if surface.format == PixelFormat.RGBA8
+	{
+		rowBytes = destination.width * 4
+		for y = 0; y < surface.height; y += 1
+		{
+			imageCopyBytes(destination.data, y * destination.stride, surface.data, y * surface.stride, rowBytes)
+		}
+		ret
+	}
+	if surface.format == PixelFormat.BGRA8
+	{
+		for y = 0; y < surface.height; y += 1
+		{
+			for x = 0; x < surface.width; x += 1
+			{
+				sourceOffset = imageSurfaceOffset(surface, x, y, bytesPerPixel)
+				destinationOffset = y * destination.stride + x * 4
+				destination.data[destinationOffset] = surface.data[sourceOffset + 2]
+				destination.data[destinationOffset + 1] = surface.data[sourceOffset + 1]
+				destination.data[destinationOffset + 2] = surface.data[sourceOffset]
+				destination.data[destinationOffset + 3] = surface.data[sourceOffset + 3]
+			}
+		}
+		ret
+	}
+	for y = 0; y < surface.height; y += 1
+	{
+		for x = 0; x < surface.width; x += 1
+		{
+			sourceOffset = imageSurfaceOffset(surface, x, y, bytesPerPixel)
+			destinationOffset = y * destination.stride + x * 4
+			colour = imageReadSurfacePixel(surface.data, sourceOffset, surface.format)
+			imageWriteSurfacePixel(destination.data, destinationOffset, PixelFormat.RGBA8, colour)
+		}
+	}
+}
+
+fn imageCopyImageToSurface(source:Image, surface:Surface)
+{
+	bytesPerPixel, _ = imageFormatBytes(surface.format)
+	if surface.format == PixelFormat.RGBA8
+	{
+		rowBytes = source.width * 4
+		for y = 0; y < source.height; y += 1
+		{
+			imageCopyBytes(surface.data, y * surface.stride, source.data, y * source.stride, rowBytes)
+		}
+		ret
+	}
+	if surface.format == PixelFormat.BGRA8
+	{
+		for y = 0; y < source.height; y += 1
+		{
+			for x = 0; x < source.width; x += 1
+			{
+				sourceOffset = y * source.stride + x * 4
+				destinationOffset = imageSurfaceOffset(surface, x, y, bytesPerPixel)
+				surface.data[destinationOffset] = source.data[sourceOffset + 2]
+				surface.data[destinationOffset + 1] = source.data[sourceOffset + 1]
+				surface.data[destinationOffset + 2] = source.data[sourceOffset]
+				surface.data[destinationOffset + 3] = source.data[sourceOffset + 3]
+			}
+		}
+		ret
+	}
+	for y = 0; y < source.height; y += 1
+	{
+		for x = 0; x < source.width; x += 1
+		{
+			sourceOffset = y * source.stride + x * 4
+			destinationOffset = imageSurfaceOffset(surface, x, y, bytesPerPixel)
+			colour = imageReadSurfacePixel(source.data, sourceOffset, PixelFormat.RGBA8)
+			imageWriteSurfacePixel(surface.data, destinationOffset, surface.format, colour)
+		}
+	}
+}
+
+// imageCopyBytes copies a validated non-overlapping byte range. Keeping this
+// helper private lets the compiler optimise the simple bounded loop without
+// exposing a raw-memory API.
+fn imageCopyBytes(destination:[]byte, destinationOffset:int64, source:[]byte, sourceOffset:int64, count:int64)
+{
+	for i = 0; i < count; i += 1
+	{
+		destination[destinationOffset + i] = source[sourceOffset + i]
+	}
+}
+
+// imageMoveBytes copies a validated byte range with memmove semantics. The
+// caller selects backwards only for an overlapping range in the same row.
+fn imageMoveBytes(destination:[]byte, destinationOffset:int64, source:[]byte, sourceOffset:int64, count:int64, backwards:bool)
+{
+	if backwards
+	{
+		for i = count; i > 0; i -= 1
+		{
+			at = i - 1
+			destination[destinationOffset + at] = source[sourceOffset + at]
+		}
+		ret
+	}
+	imageCopyBytes(destination, destinationOffset, source, sourceOffset, count)
+}
+
+fn imageReadSurfacePixel(data:[]byte, offset:int64, format:PixelFormat) RGBA
+{
+	out = new RGBA
+	if format == PixelFormat.RGBA8
+	{
+		out.r = data[offset]
+		out.g = data[offset + 1]
+		out.b = data[offset + 2]
+		out.a = data[offset + 3]
+		ret out
+	}
+	if format == PixelFormat.BGRA8
+	{
+		out.r = data[offset + 2]
+		out.g = data[offset + 1]
+		out.b = data[offset]
+		out.a = data[offset + 3]
+		ret out
+	}
+	if format == PixelFormat.RGB8
+	{
+		out.r = data[offset]
+		out.g = data[offset + 1]
+		out.b = data[offset + 2]
+		out.a = 255
+		ret out
+	}
+	if format == PixelFormat.BGR8
+	{
+		out.r = data[offset + 2]
+		out.g = data[offset + 1]
+		out.b = data[offset]
+		out.a = 255
+		ret out
+	}
+	if format == PixelFormat.Gray8
+	{
+		out.r = data[offset]
+		out.g = data[offset]
+		out.b = data[offset]
+		out.a = 255
+		ret out
+	}
+	if format == PixelFormat.GrayAlpha8
+	{
+		out.r = data[offset]
+		out.g = data[offset]
+		out.b = data[offset]
+		out.a = data[offset + 1]
+		ret out
+	}
+	if format == PixelFormat.RGBA8Premultiplied
+	{
+		out.a = data[offset + 3]
+		out.r = imageUnpremultiply(data[offset], out.a)
+		out.g = imageUnpremultiply(data[offset + 1], out.a)
+		out.b = imageUnpremultiply(data[offset + 2], out.a)
+		ret out
+	}
+	if format == PixelFormat.BGRA8Premultiplied
+	{
+		out.a = data[offset + 3]
+		out.r = imageUnpremultiply(data[offset + 2], out.a)
+		out.g = imageUnpremultiply(data[offset + 1], out.a)
+		out.b = imageUnpremultiply(data[offset], out.a)
+		ret out
+	}
+	ret out
+}
+
+fn imageWriteSurfacePixel(data:[]byte, offset:int64, format:PixelFormat, colour:RGBA)
+{
+	if format == PixelFormat.RGBA8
+	{
+		data[offset] = colour.r
+		data[offset + 1] = colour.g
+		data[offset + 2] = colour.b
+		data[offset + 3] = colour.a
+		ret
+	}
+	if format == PixelFormat.BGRA8
+	{
+		data[offset] = colour.b
+		data[offset + 1] = colour.g
+		data[offset + 2] = colour.r
+		data[offset + 3] = colour.a
+		ret
+	}
+	if format == PixelFormat.RGB8
+	{
+		data[offset] = colour.r
+		data[offset + 1] = colour.g
+		data[offset + 2] = colour.b
+		ret
+	}
+	if format == PixelFormat.BGR8
+	{
+		data[offset] = colour.b
+		data[offset + 1] = colour.g
+		data[offset + 2] = colour.r
+		ret
+	}
+	luma = imageLuma(colour)
+	if format == PixelFormat.Gray8
+	{
+		data[offset] = luma
+		ret
+	}
+	if format == PixelFormat.GrayAlpha8
+	{
+		data[offset] = luma
+		data[offset + 1] = colour.a
+		ret
+	}
+	if format == PixelFormat.RGBA8Premultiplied
+	{
+		data[offset] = imagePremultiply(colour.r, colour.a)
+		data[offset + 1] = imagePremultiply(colour.g, colour.a)
+		data[offset + 2] = imagePremultiply(colour.b, colour.a)
+		data[offset + 3] = colour.a
+		ret
+	}
+	if format == PixelFormat.BGRA8Premultiplied
+	{
+		data[offset] = imagePremultiply(colour.b, colour.a)
+		data[offset + 1] = imagePremultiply(colour.g, colour.a)
+		data[offset + 2] = imagePremultiply(colour.r, colour.a)
+		data[offset + 3] = colour.a
+	}
+}
+
+fn imageUnpremultiply(value:uint8, alpha:uint8) uint8
+{
+	// Round P*255/A to nearest with ties rounded up. Transparent input maps to
+	// transparent black because its straight colour is undefined.
+	if alpha == 0 { ret 0 }
+	scaled:int64 = int(value) * 255 + int(alpha) / 2
+	ret imageByte(scaled / int(alpha))
+}
+
+fn imagePremultiply(value:uint8, alpha:uint8) uint8
+{
+	// Round C*A/255 to nearest with ties rounded up.
+	if alpha == 0 { ret 0 }
+	product:int64 = int(value) * int(alpha)
+	ret imageByte((product + 127) / 255)
+}
+
+fn imageByte(value:int64) uint8
+{
+	if value <= 0 { ret 0 }
+	if value >= 255 { ret 255 }
+	out = bytes(1)
+	rawStore8(rawLoadPtr(rawAddr(out), 24), 0, value)
+	ret out[0]
+}
+
+fn imageLuma(colour:RGBA) uint8
+{
+	// Fixed integer Rec. 601-style luma: (77R + 150G + 29B + 128) / 256.
+	value:int64 = (77 * int(colour.r) + 150 * int(colour.g) + 29 * int(colour.b) + 128) / 256
+	ret imageByte(value)
+}

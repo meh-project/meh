@@ -1,0 +1,158 @@
+@mod mehc
+@dot compiler
+@inc arm64obj
+
+// Plain values use private storage without a class reference-count header.
+// Local copies own their managed fields; their storage is never shared.
+fn arm64PlainStructType(t:SType, s:Arm64State) bool
+{
+	if t == nil or t.kind != TK.Struct { ret false }
+	value, known = s.structReleasable[t.name]
+	if known { ret value }
+	value = arm64PlainStructFieldsReleasable(t, s, new([]string))
+	s.structReleasable[t.name] = value
+	ret value
+}
+
+fn arm64PlainStructFieldsReleasable(t:SType, s:Arm64State, visited:[]string) bool
+{
+	if t == nil or t.kind != TK.Struct or arm64ClassType(t, s) { ret false }
+	info = arm64ClassInfo(t, s)
+	if info == nil { ret false }
+	if info.isUnion { ret arm64DataUnion(info, s) }
+	for name = visited { if name == t.name { ret true } }
+	append(visited, t.name)
+	for field = arm64OwningFields(info)
+	{
+		if field.typ.kind == TK.Chan or field.typ.kind == TK.Buffer or arm64SyncType(field.typ) { continue }
+		if arm64ValueType(field.typ) or arm64ScalarFloatType(field.typ) or arm64StringType(field.typ) or arm64InterfaceReferenceType(field.typ, s) or arm64CollectionFieldsReleasable(field.typ, s, visited) or arm64ClassFieldsReleasable(field.typ, s, visited) or arm64PlainStructFieldsReleasable(field.typ, s, visited) { continue }
+		ret false
+	}
+	ret true
+}
+
+fn arm64StructName(t:SType, s:Arm64State) string
+{
+	info = arm64ClassInfo(t, s)
+	for name, candidate = s.structInfos { if candidate == info { ret name } }
+	ret ""
+}
+
+fn arm64LocalValueType(t:SType, s:Arm64State) bool
+{
+	ret arm64ABIValueType(t, s) or arm64PlainStructType(t, s) or arm64LocalTupleLayout(t, s)
+}
+
+fn arm64StructZeroSymbol(name:string) string
+{
+	ret "_meh.zero." + arm64LabelComponent(name)
+}
+
+// Public zero values own usable nested storage; internal empty slots stay null.
+fn arm64StructZeros(s:Arm64State) []arm64obj.OutputSection, error
+{
+	sections = new([]arm64obj.OutputSection)
+	for name, used = s.usedStructZeros
+	{
+		if !used { continue }
+		info = s.structInfos[name]; size = arm64ClassSize(info, s); if size == 0 { size = 8 }
+		body = arm64StructZeroRoutineCode(info, size, s); if len(s.error) > 0 { ret nil, error(s.error) }
+		section = arm64GeneratedTextSection()
+		err = arm64AppendGeneratedFunction(section, arm64StructZeroSymbol(name), body); if err != nil { ret nil, err }
+		append(sections, section)
+	}
+	ret sections, nil
+}
+
+fn arm64OwnedStruct(n:Node, s:Arm64State) bool
+{
+	initialiser = arm64ConstantInitialiser(n, s)
+	if initialiser != nil { ret arm64OwnedStruct(initialiser, s) }
+	if arm64VariantConstructorInfo(n, s) != nil { ret true }
+	if arm64OwnershipBuiltin(n) { ret true }
+	if n.kind == N.Call and n.text == "rawWrap" { ret true }
+	if n.kind == N.Call and n.text == "rawLoad" and arm64PlainStructType(arm64ExprType(n, s), s) { ret true }
+	if arm64ChannelReceive(n, s) { ret true }
+	if n.kind == N.MatchExpr { ret true }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64OwnedStruct(n.parts[0], s) }
+	if n.kind == N.Member and len(n.parts) == 1 and arm64UnionRecordArm(n.parts[0], s)
+	{
+		parentType = arm64ExprType(n.parts[0], s)
+		parentInfo = arm64ClassInfo(parentType, s)
+		field = arm64ClassField(parentType, n.text, s)
+		if field >= 0 and field < len(parentInfo.fields) and UnionInlineRecordNestedSupported(parentType, s.structInfos) and parentInfo.fields[field].typ.kind == TK.Struct { ret true }
+	}
+	if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect
+	{
+		sig = arm64CallSignature(n, s)
+		ret sig != nil and len(sig.results) == 1 and arm64PlainStructType(sig.results[0], s) and (len(sig.resultNames) != 1 or !HasPrefix(sig.resultNames[0], "borrow(") or arm64OwnedBorrowedStructResult(n, sig, s))
+	}
+	ret n.kind == N.New or n.kind == N.Index and arm64PlainStructType(arm64ExprType(n, s), s) or arm64OwnedClassField(n, s)
+}
+
+fn arm64OwnedBorrowedStructResult(n:Node, sig:FnSig, s:Arm64State) bool
+{
+	ret arm64DirectBorrowResultOwned(n, sig, s)
+}
+
+fn arm64StructCopySymbol(name:string, tsan:bool) string
+{
+	symbol = "_meh.copy." + arm64LabelComponent(name)
+	if tsan { symbol += ".tsan" }
+	ret symbol
+}
+
+fn arm64UseStructCopy(t:SType, s:Arm64State)
+{
+	name = arm64StructName(t, s)
+	if s.usedStructCopies[name] { ret }
+	s.usedStructCopies[name] = true
+	for field = arm64OwningFields(arm64ClassInfo(t, s))
+	{
+		if arm64PlainStructType(field.typ, s) { arm64UseStructCopy(field.typ, s) }
+	}
+}
+
+// Each copy routine owns its frame, so nested records do not consume the
+// expression emitter's scratch slots or depend on source expression depth.
+fn arm64StructCopies(s:Arm64State) []arm64obj.OutputSection, error
+{
+	sections = new([]arm64obj.OutputSection)
+	for name, used = s.usedStructCopies
+	{
+		if !used { continue }
+		info = s.structInfos[name]; size = arm64ClassSize(info, s); if size == 0 { size = 8 }
+		for tsan = [false, true]
+		{
+			if tsan and !s.tsan { continue }
+			symbol = arm64StructCopySymbol(name, tsan)
+			body = arm64StructCopyRoutineCode(info, symbol, size, s, tsan); if len(s.error) > 0 { ret nil, error(s.error) }
+			section = arm64GeneratedTextSection()
+			err = arm64AppendGeneratedFunction(section, symbol, body); if err != nil { ret nil, err }
+			append(sections, section)
+		}
+	}
+	ret sections, nil
+}
+
+fn arm64ReleaseStruct(t:SType, s:Arm64State) string
+{
+	ret arm64CodeText(arm64ReleaseStructCode(t, s))
+}
+
+// A field lvalue preserves its class/list root or reloads its owning global
+// after value evaluation, which may replace records or grow list storage.
+fn arm64StructFieldRoot(n:Node, s:Arm64State) Node
+{
+	root = n
+	for true
+	{
+		if root.kind == N.Group and len(root.parts) == 1 { root = root.parts[0]; continue }
+		if arm64GlobalKey(root, s) != "" and arm64PlainStructType(arm64ExprType(root, s), s) { ret root }
+		if root.kind == N.Member and len(root.parts) == 1 and arm64PlainStructType(arm64ExprType(root, s), s) { root = root.parts[0]; continue }
+		break
+	}
+	if arm64ClassReleasable(arm64ExprType(root, s), s) and (s.currentSignature == nil or s.currentSignature.ownership != "manual") { ret root }
+	if root.kind == N.Index and len(root.parts) == 2 and arm64ListTypeFor(arm64ExprType(root.parts[0], s), s) and arm64PlainStructType(arm64ExprType(root, s), s) { ret root }
+	ret nil
+}

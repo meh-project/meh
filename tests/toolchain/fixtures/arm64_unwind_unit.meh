@@ -1,0 +1,148 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc macho
+@dot os
+
+fn requireUnwind(ok:bool, message:string)
+{
+	if !ok { eprintln("ARM64 unwind: " + message); exit(1) }
+}
+fn unwindEntry(size:int64, name:string) Arm64UnwindEntry
+{
+	entry = new Arm64UnwindEntry
+	entry.start = name; entry.allocated = "L" + name + ".allocated"; entry.framed = "L" + name + ".framed"; entry.end = "L" + name + ".end"; entry.size = size
+	ret entry
+}
+fn unwindImmediate(opcode:int64, rd:arm64.Register, rn:arm64.Register, value:int64, shift:int64) arm64obj.Item
+{
+	instruction = new arm64.Instruction; instruction.opcode = opcode; instruction.rd = rd; instruction.rn = rn; instruction.immediate = value; instruction.shift = shift
+	ret arm64obj.Instruction(instruction, nil)
+}
+fn unwindMemory(opcode:int64, register:int64, offset:int64) arm64obj.Item
+{
+	instruction = new arm64.Instruction; instruction.opcode = opcode; instruction.rd = arm64.GPR(register, 64)
+	instruction.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, offset)
+	ret arm64obj.Instruction(instruction, nil)
+}
+fn unwindAdjust(section:arm64obj.OutputSection, size:int64, allocate:bool) string
+{
+	opcode = arm64.ADDImm; name = "add"; if allocate { opcode = arm64.SUBImm; name = "sub" }
+	text = ""
+	if size >= 4096
+	{
+		append(section.items, unwindImmediate(opcode, arm64.SP(64), arm64.SP(64), size / 4096, 12))
+		text += "  " + name + " sp, sp, #" + (size / 4096).str() + ", lsl #12\n"
+	}
+	if size % 4096 != 0
+	{
+		append(section.items, unwindImmediate(opcode, arm64.SP(64), arm64.SP(64), size % 4096, 0))
+		text += "  " + name + " sp, sp, #" + (size % 4096).str() + "\n"
+	}
+	ret text
+}
+fn invalidUnwind()
+{
+	missing:Arm64UnwindEntry = nil
+	for entries = [new([]Arm64UnwindEntry), [missing]]
+	{
+		sections, err = arm64UnwindSections(entries); requireUnwind(sections == nil and err != nil, "invalid entries")
+	}
+	for size = [-1, 0, 15, 17, 16777216]
+	{
+		sections, err = arm64UnwindSections([unwindEntry(size, "valid")]); requireUnwind(sections == nil and err != nil, "invalid frame size")
+	}
+	for label = ["", "bad\nname", "bad" + str(bytes(1)) + "name"]
+	{
+		for field = 0; field < 4; field += 1
+		{
+			entry = unwindEntry(16, "valid")
+			if field == 0 { entry.start = label }
+			if field == 1 { entry.allocated = label }
+			if field == 2 { entry.framed = label }
+			if field == 3 { entry.end = label }
+			sections, err = arm64UnwindSections([entry]); requireUnwind(sections == nil and err != nil, "invalid code label")
+		}
+	}
+}
+fn main()
+{
+	invalidUnwind()
+	p = new arm64obj.Program
+	code = new arm64obj.OutputSection("__TEXT", "__text"); code.flags = 0x80000400; code.alignment = 2; append(p.sections, code)
+	ranges = new arm64obj.OutputSection("__DATA", "__data"); ranges.alignment = 3
+	append(ranges.items, arm64obj.Label("_unwind_ranges"))
+	rangeSymbol = new macho.Symbol; rangeSymbol.name = "_unwind_ranges"; rangeSymbol.kind = macho.SymbolSection; rangeSymbol.external = true; append(p.symbols, rangeSymbol)
+	callee = new macho.Symbol; callee.name = "_unwind_callee"; callee.external = true; append(p.symbols, callee)
+	entries = new([]Arm64UnwindEntry)
+	header = ".subsections_via_symbols\n.section __TEXT,__text,regular,pure_instructions\n.p2align 2,0\n"
+	reference = header; generated = header
+	for size = [int64(16), int64(4112), int64(32752), int64(32)]
+	{
+		name = "_unwind_probe_" + size.str(); if size == 32 { name = "_unwind_probe_unused" }
+		entry = unwindEntry(size, name); append(entries, entry)
+		symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.external = true; append(p.symbols, symbol)
+		generated += ".globl " + name + "\n"; reference += ".globl " + name + "\n" + name + ":\n"
+		append(code.items, arm64obj.Label(name))
+		// Like a coroutine guard, entry code can precede the unwind range.
+		if size == 4112
+		{
+			append(code.items, unwindImmediate(arm64.ADDImm, arm64.GPR(9, 64), arm64.SP(64), 0, 0))
+			reference += "  mov x9, sp\n"
+			entry.start = "L" + name + ".start"
+			append(code.items, arm64obj.Label(entry.start)); reference += entry.start + ":\n"
+		}
+		reference += ".cfi_startproc\n"
+		reference += unwindAdjust(code, size, true)
+		append(code.items, arm64obj.Label(entry.allocated)); reference += ".cfi_def_cfa_offset " + size.str() + "\n"
+		append(code.items, unwindMemory(arm64.STR, 29, size - 16)); append(code.items, unwindMemory(arm64.STR, 30, size - 8))
+		reference += "  str x29, [sp, #" + (size - 16).str() + "]\n  str x30, [sp, #" + (size - 8).str() + "]\n"
+		offset = size - 16
+		if offset >= 4096
+		{
+			append(code.items, unwindImmediate(arm64.ADDImm, arm64.GPR(29, 64), arm64.SP(64), offset / 4096, 12))
+			reference += "  add x29, sp, #" + (offset / 4096).str() + ", lsl #12\n"
+			if offset % 4096 != 0
+			{
+				append(code.items, unwindImmediate(arm64.ADDImm, arm64.GPR(29, 64), arm64.GPR(29, 64), offset % 4096, 0))
+				reference += "  add x29, x29, #" + (offset % 4096).str() + "\n"
+			}
+		}
+		else
+		{
+			append(code.items, unwindImmediate(arm64.ADDImm, arm64.GPR(29, 64), arm64.SP(64), offset, 0))
+			reference += "  add x29, sp, #" + offset.str() + "\n"
+		}
+		append(code.items, arm64obj.Label(entry.framed)); reference += ".cfi_def_cfa x29, 16\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n  bl _unwind_callee\n"
+		call = new arm64.Instruction; call.opcode = arm64.BL
+		append(code.items, arm64obj.Instruction(call, new arm64obj.Expression("_unwind_callee", 0)))
+		append(code.items, unwindMemory(arm64.LDR, 29, size - 16)); append(code.items, unwindMemory(arm64.LDR, 30, size - 8))
+		reference += "  ldr x29, [sp, #" + (size - 16).str() + "]\n  ldr x30, [sp, #" + (size - 8).str() + "]\n"
+		reference += unwindAdjust(code, size, false)
+		retInstruction = new arm64.Instruction; retInstruction.opcode = arm64.RET; retInstruction.rn = arm64.GPR(30, 64)
+		append(code.items, arm64obj.Instruction(retInstruction, nil)); append(code.items, arm64obj.Label(entry.end))
+		reference += "  ret\n" + entry.end + ":\n.cfi_endproc\n"
+		if size != 32
+		{
+			append(ranges.items, arm64obj.Address(8, new arm64obj.Expression(name, 0)))
+			append(ranges.items, arm64obj.Address(8, new arm64obj.Expression(entry.end, 0)))
+		}
+	}
+	generated += arm64CodeItemsAssembly(code.items)
+	sections, err = arm64UnwindSections(entries); requireUnwind(err == nil and len(sections) == 2, "build unwind sections")
+	anchor = new macho.Symbol; anchor.name = arm64UnwindAnchor; anchor.kind = macho.SymbolSection; append(p.symbols, anchor)
+	for section = sections
+	{
+		append(p.sections, section)
+		text, formatError = arm64obj.FormatDataSection(section); requireUnwind(formatError == nil, "format unwind")
+		generated += text
+	}
+	append(p.sections, ranges)
+	rangeText, rangeError = arm64obj.FormatDataSection(ranges); requireUnwind(rangeError == nil, "format runtime ranges")
+	generated += ".globl _unwind_ranges\n" + rangeText
+	reference += ".globl _unwind_ranges\n" + rangeText
+	data, encodeError = arm64obj.Encode(p); requireUnwind(encodeError == nil, "encode native unwind")
+	output = Envstr("MEH_UNWIND_OUTPUT", ""); requireUnwind(len(output) > 0, "output path")
+	requireUnwind(Writefile(output + ".s", generated) == nil and Writefile(output + ".reference.s", reference) == nil, "write assembly")
+	requireUnwind(Writefile(output + ".o", str(data)) == nil, "write object")
+}

@@ -1,0 +1,167 @@
+@mod runtime
+
+// The opt-in leak registry, ported from meh_runtime.cpp. When MEH_LEAK=1 every
+// live reference-counted object registers itself here so objects never freed
+// (for example, ones caught in a reference cycle) are reported at exit. The
+// list head and the enabled flag are module globals owned by this policy; the
+// C allocators that build class, string and list objects register through thin
+// shims over the same list. A short atomic spin lock protects the list because
+// allocations and releases can happen on different scheduler workers while
+// leak checking is enabled.
+//
+// Entries are raw 32-byte nodes with the layout ptr@0, kind@8, size@16,
+// next@24, mirroring the C shim struct. List mutation and statistics are
+// serialised by the lock; leak checking remains opt-in diagnostics.
+
+mut leakHead:uint64 = 0
+// leakEnabled points at an atomic 32-bit state word. Runtime startup publishes
+// the pointer before workers are released; subsequent reads are atomic so a
+// worker cannot observe a torn enable transition.
+mut leakEnabled:uint64 = 0
+mut leakLock:uint64 = 0
+
+fn leakLockEnter()
+{
+	for rawAtomicCAS32(leakLock, 0, 1) != 0
+	{
+		continue
+	}
+}
+
+fn leakLockExit()
+{
+	_ = rawAtomicCAS32(leakLock, 1, 0)
+}
+
+// leakEnable enables the opt-in registry after runtimeStartup inspects
+// MEH_LEAK.
+fn leakEnable()
+{
+	if leakEnabled != 0 { ret }
+	leakLock = rawAlloc(4)
+	rawStore32(leakLock, 0, 0)
+	leakEnabled = rawAlloc(4)
+	rawStore32(leakEnabled, 0, 1)
+}
+
+fn leakIsEnabled() bool
+{
+	if leakEnabled == uint(0) { ret false }
+	ret rawAtomicAdd32(leakEnabled, 0) != 0
+}
+
+// leakRegister prepends an entry for a live object at ptr, mirroring
+// meh_leak_register.
+fn leakRegister(ptr:uint64, kind:int64, size:int64)
+{
+	if runtimeLeakTrackingEnabled
+	{
+		if !leakIsEnabled() or ptr == 0
+		{
+			ret
+		}
+		leakLockEnter()
+		entry = rawAlloc(32)
+		rawStorePtr(entry, 0, ptr)
+		rawStore64(entry, 8, kind)
+		rawStore64(entry, 16, size)
+		rawStorePtr(entry, 24, leakHead)
+		leakHead = entry
+		leakLockExit()
+	}
+}
+
+// leakUnregister removes the entry for ptr, mirroring meh_leak_unregister.
+fn leakUnregister(ptr:uint64)
+{
+	if runtimeLeakTrackingEnabled
+	{
+		if !leakIsEnabled() or ptr == 0
+		{
+			ret
+		}
+		leakLockEnter()
+		prev:uint64 = 0
+		cur:uint64 = 0
+		cur = leakHead
+		for cur != uint(0)
+		{
+			if rawLoadPtr(cur, 0) == ptr
+			{
+				nxt = rawLoadPtr(cur, 24)
+				if prev == uint(0)
+				{
+					leakHead = nxt
+				}
+				else
+				{
+					rawStorePtr(prev, 24, nxt)
+				}
+				rawFree(cur)
+				leakLockExit()
+				ret
+			}
+			prev = cur
+			cur = rawLoadPtr(cur, 24)
+		}
+		leakLockExit()
+	}
+}
+
+fn leakKindName(kind:int64) string
+{
+	if kind == 0 { ret "string" }
+	if kind == 1 { ret "list" }
+	if kind == 2 { ret "map" }
+	if kind == 3 { ret "set" }
+	ret "class"
+}
+
+fn leakKindStats(kind:int64) int64, int64
+{
+	count:int64 = 0
+	bytes:int64 = 0
+	leakLockEnter()
+	cur = leakHead
+	for cur != uint(0)
+	{
+		if rawLoad64(cur, 8) == kind
+		{
+			count += 1
+			bytes += rawLoad64(cur, 16)
+		}
+		cur = rawLoadPtr(cur, 24)
+	}
+	leakLockExit()
+	ret count, bytes
+}
+
+// leakReport writes the same compact summary as the former native reporter.
+// It intentionally reports aggregates only: the registry stores no source
+// location, and keeping this path in Meh avoids a formatting dependency in
+// the native runtime.
+fn leakReport()
+{
+	if !leakIsEnabled() { ret }
+	totalCount:int64 = 0
+	totalBytes:int64 = 0
+	kind:int64 = 0
+	for kind < 5
+	{
+		count, bytes = leakKindStats(kind)
+		totalCount += count
+		totalBytes += bytes
+		kind += 1
+	}
+	trapWrite("meh leak report: " + totalCount.str() + " object(s) never freed (" + totalBytes.str() + " bytes total)\n")
+	kind = 0
+	for kind < 5
+	{
+		count, bytes = leakKindStats(kind)
+		if count > 0
+		{
+			trapWrite("  " + count.str() + " x " + leakKindName(kind) + " (" + bytes.str() + " bytes)\n")
+		}
+		kind += 1
+	}
+}

@@ -1,0 +1,169 @@
+@mod compiler
+@dot syntax
+
+class CCallOwnership
+{
+	owners:[]ExprValue
+	temporarySources:map[string]bool
+	rawBuffers:[]string
+	adoptedBuffers:[]string
+	fn init()
+	{
+		self.owners = new([]ExprValue)
+		self.temporarySources = new(map[string]bool)
+		self.rawBuffers = new([]string)
+		self.adoptedBuffers = new([]string)
+	}
+}
+
+extend class IrGen
+{
+	// Canonical C buffers can survive a callback that parks the coroutine.
+	// Keep their addresses outside the moving stack and register raw cleanup.
+	fn cRawBuffer(bytes:string, adopted:bool, state:CCallOwnership) string
+	{
+		address = self.temp()
+		allocator = "runtimeRawAlloc"
+		if self.usesCoro { allocator = "coroChannelAlloc" }
+		self.emit("  " + address + " = call i64 @mehfn." + allocator + "(i64 " + bytes + ")")
+		if adopted { append(state.adoptedBuffers, address) }
+		else { append(state.rawBuffers, address) }
+		pointer = self.temp()
+		self.emit("  " + pointer + " = inttoptr i64 " + address + " to ptr")
+		ret pointer
+	}
+
+	fn cArgumentTransfersOwner(value:ExprValue) bool
+	{
+		ret value.owned and !(self.currentOwnership == "manual" and self.structIsClass(value.typ))
+	}
+
+	fn keepCValue(value:ExprValue, state:CCallOwnership)
+	{
+		if !value.owned or (!self.isManaged(value.typ) and value.typ.kind != TK.Err) { ret }
+		self.rootCallValue(value)
+		append(state.owners, value)
+	}
+
+	// C borrows every argument. Hold each evaluated value before later
+	// arguments can replace its source, and snapshot by-value record fields.
+	fn prepareCArgument(value:ExprValue, parameter:SType, index:int64, sig:FnSig, state:CCallOwnership) ExprValue
+	{
+		transfers = self.cArgumentTransfersOwner(value)
+		parameterName = ""
+		if index < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[index]) }
+		if transfers { state.temporarySources[parameterName] = true }
+		if parameter != nil and parameter.kind == TK.Interface
+		{
+			boxing = parameter.name == "any" and value.typ.kind != TK.Nil and (value.typ.kind != TK.Interface or value.typ.name != "any")
+			if boxing { state.temporarySources[parameterName] = true }
+			// A manual user owner is borrowed by an implicit C argument box.
+			// Its original reference is not transferred to bridge cleanup.
+			if value.owned and !transfers
+			{
+				borrowed = new ExprValue(value.value, value.typ)
+				value = self.coerceTo(borrowed, parameter)
+			}
+			else { value = self.coerceTo(value, parameter) }
+		}
+		else if parameter != nil and parameter.kind == TK.Float and (value.typ.kind == TK.Int or value.typ.kind == TK.UInt)
+		{
+			value = self.coerceTo(value, parameter)
+		}
+		if self.isPlainStruct(value.typ)
+		{
+			if transfers { self.keepCValue(value, state) }
+			copy = new ExprValue(self.copyStructValue(value.value, value.typ.name), value.typ)
+			copy.owned = true
+			self.keepCValue(copy, state)
+			ret copy
+		}
+		if self.isManaged(value.typ) or value.typ.kind == TK.Err
+		{
+			if !value.owned or !transfers and (parameter == nil or parameter.kind != TK.Interface)
+			{
+				self.emitManagedRetain(value.value, value.typ)
+				hold = new ExprValue(value.value, value.typ)
+				hold.owned = true
+				value = hold
+			}
+			self.keepCValue(value, state)
+		}
+		ret value
+	}
+
+	fn cBorrowSourceExpires(sig:FnSig, state:CCallOwnership) bool
+	{
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if state.temporarySources[IrBorrowResultSourceAt(sig, i)] { ret true }
+		}
+		ret false
+	}
+
+	fn cStringData(value:ExprValue) string
+	{
+		nilLabel = self.newLabel("cstr.arg.nil")
+		valueLabel = self.newLabel("cstr.arg.value")
+		doneLabel = self.newLabel("cstr.arg.done")
+		missing = self.temp()
+		self.emit("  " + missing + " = icmp eq ptr " + value.value + ", null")
+		self.emit("  br i1 " + missing + ", label %" + nilLabel + ", label %" + valueLabel)
+		self.emitBlock(valueLabel)
+		data = self.strData(value)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nilLabel)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi ptr [ null, %" + nilLabel + " ], [ " + data + ", %" + valueLabel + " ]")
+		ret result
+	}
+
+	// Root every owned result before releasing arguments: a destructor can
+	// park while another returned field is still waiting to be consumed.
+	fn finishCCall(value:ExprValue, sig:FnSig, state:CCallOwnership) ExprValue
+	{
+		expires = self.cBorrowSourceExpires(sig, state)
+		if len(sig.resultNames) > 1
+		{
+			value.owned = expires
+			value = self.ownBorrowedResultTuple(value, sig)
+		}
+		else if len(sig.resultNames) == 1 and IrBorrowResultSourceAt(sig, 0) != ""
+		{
+			value.rawResultValue = value.value
+			value.owned = false
+			value = self.ownBorrowedMethodResult(value, sig, self.currentOwnership != "manual" or expires)
+		}
+		roots = self.rootOwnedCallResults(value, sig)
+		for address = state.adoptedBuffers
+		{
+			if self.usesCoro { self.emit("  call void @mehfn.coroChannelForget(i64 " + address + ")") }
+		}
+		for address = state.rawBuffers
+		{
+			deallocator = "runtimeRawFree"
+			if self.usesCoro { deallocator = "coroChannelFree" }
+			self.emit("  call void @mehfn." + deallocator + "(i64 " + address + ")")
+		}
+		for owner = state.owners
+		{
+			self.forgetCancellationOwner(owner.cancellationSlot)
+			self.emitCompilerOwnedRelease(owner.value, owner.typ)
+		}
+		self.unrootOwnedCallResults(roots)
+		if len(sig.resultNames) == 1 { value.resultSignature = sig }
+		ret value
+	}
+
+	fn restoreBorrowedScalarReturn(value:ExprValue) ExprValue
+	{
+		if !value.owned or value.rawResultValue == "" or value.resultSignature == nil { ret value }
+		if irBorrowResultSource(self.current) == "" or irBorrowResultSource(value.resultSignature) == "" { ret value }
+		self.emitCompilerOwnedRelease(value.value, value.typ)
+		value.value = value.rawResultValue
+		value.owned = false
+		ret value
+	}
+}

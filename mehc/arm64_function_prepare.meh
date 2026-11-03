@@ -1,0 +1,137 @@
+@mod mehc
+@dot compiler
+
+// Discarded arguments still need distinct storage and cleanup roots. The
+// internal key cannot collide with a source identifier; keep the AST unchanged.
+fn arm64ParameterName(function:Node, index:int64) string
+{
+	ret ParameterBindingName(function.extra[index].text, index)
+}
+
+fn arm64PrepareFunction(function:Node, sig:FnSig, s:Arm64State) int64
+{
+	s.locals = new(map[string]int64)
+	s.localTypes = new(map[string]SType)
+	s.localCount = 0
+	s.outgoingSlots = 0
+	s.poolSlots = new(map[int64]bool)
+	s.activePools = new([]Node)
+	s.error = ""
+	s.currentSignature = sig
+	s.tsanUserFunction = s.tsan and sig.module != "runtime"
+	s.resultType = nil
+	if len(sig.results) > 0 { s.resultType = sig.results[0] }
+	s.resultTypes = sig.results
+	s.checkedDivision = !sig.unchecked
+	s.sourcePath = function.source
+	s.sourceLine = 0
+	maxArity = int64(0)
+	fieldAssignments = false
+	maxResults = len(sig.results)
+	cFrame = new Arm64CCallFrame
+	for j = 0; j < len(function.tail); j += 1
+	{
+		cFrame.collect(function.tail[j], s)
+		if arm64HasFieldAssignment(function.tail[j]) { fieldAssignments = true }
+		arity = arm64MaxCallArity(function.tail[j])
+		if arity > maxArity { maxArity = arity }
+		resultArity = arm64MaxResultArity(function.tail[j])
+		if resultArity > maxResults { maxResults = resultArity }
+	}
+	tupleFrame = new Arm64TupleFrame(function, sig, s)
+	if maxArity * 2 > 8 { s.outgoingSlots = ((maxArity * 2 - 8) * 8 + 15) / 16 * 2 }
+	tupleSlots = (tupleFrame.stackWords + 1) / 2 * 2
+	if tupleSlots > s.outgoingSlots { s.outgoingSlots = tupleSlots }
+	if cFrame.outgoingSlots > s.outgoingSlots { s.outgoingSlots = cFrame.outgoingSlots }
+	s.localCount = s.outgoingSlots
+	for i = 0; i < len(function.extra); i += 1 { s.locals[arm64ParameterName(function, i)] = s.localCount; s.localTypes[arm64ParameterName(function, i)] = sig.params[i]; s.localCount = s.localCount + arm64ABIWords(sig.params[i]) }
+	arm64PrepareStatementBindings(function, s)
+	arm64CollectLocals(function.tail, s)
+	for statement = function.tail
+	{
+		resultArity = arm64CancellationResultArity(statement, s)
+		if resultArity > maxResults { maxResults = resultArity }
+	}
+	s.scalarRegisters = arm64ScalarRegisters(function, sig, s)
+	s.privateStrings = arm64PrivateStrings(function, s)
+	arm64CollectStringSlots(function, sig, s)
+	arm64PrepareCancellationFrame(sig, s)
+	s.fieldCancellationSlot = -1
+	if fieldAssignments and s.usesCoroutines and sig.module != "runtime" and sig.ownership != "manual"
+	{
+		s.fieldCancellationSlot = s.localCount
+		s.localCount += 4
+	}
+	s.burstFunction = function.text == "main" and arm64NodeHasCoroutineInLoop(function)
+	s.activeBurstLoops = 0
+	s.coroutineScopeSlot = -1
+	if sig.ownership != "manual" and arm64HasCoroutineScopes(function)
+	{
+		s.coroutineScopeSlot = s.localCount
+		s.localCount += 1
+	}
+	s.defers = new([]Arm64FunctionDefer)
+	s.returnCleanupLabels = new(map[string]string)
+	for statement = function.tail { arm64CollectFunctionDefer(statement, s, false) }
+	arm64PrepareFunctionDeferHolds(s)
+	s.emitDepth = 0
+	s.emittingDefers = false
+	s.resultBufferSlot = s.localCount
+	if arm64IndirectResults(sig.results) { s.localCount += 1 }
+	s.tsanValueSlot = -1
+	if s.tsanUserFunction { s.tsanValueSlot = s.localCount; s.localCount += 2 }
+	s.deferReturnBase = s.localCount
+	s.deferScope = new Arm64LocalScope
+	s.deferScope.locals = s.locals
+	s.deferScope.types = s.localTypes
+	if (arm64HasDefers(function) or len(s.stringSlots) > 0 or len(s.referenceSlots) > 0 or s.coroutineScopeSlot >= 0 or arm64HasPools(function) or s.burstFunction) and !arm64IndirectResults(sig.results)
+	{
+		s.localCount += arm64ResultSlotOffset(sig.results, len(sig.results)) / 8
+	}
+	s.currentFunction = function
+	s.inlineScalarBudget = 128
+	s.scratchStride = maxArity * 2
+	if tupleFrame.scratchWords > s.scratchStride { s.scratchStride = tupleFrame.scratchWords }
+	if cFrame.scratchWords > s.scratchStride { s.scratchStride = cFrame.scratchWords }
+	if maxResults * 2 + 2 > s.scratchStride { s.scratchStride = maxResults * 2 + 2 }
+	if s.scratchStride < 9 { s.scratchStride = 9 }
+	maxNodes = int64(1)
+	for j = 0; j < len(function.tail); j += 1 { depth = arm64NodeDepth(function.tail[j], s); if depth > maxNodes { maxNodes = depth } }
+	s.tupleTemporaryOffset = s.localCount * 8
+	s.scratchBase = s.localCount + tupleFrame.cleanupWords
+	s.cancellationTemporaryBase = s.scratchBase + maxNodes * s.scratchStride + maxArity + 3
+	s.cancellationTemporaryStride = 0
+	if s.usesCoroutines and sig.module != "runtime"
+	{
+		temporaryArity = maxArity
+		if cFrame.cancellationOwners > temporaryArity { temporaryArity = cFrame.cancellationOwners }
+		temporaryArity += maxResults
+		s.cancellationTemporaryStride = temporaryArity * 4 + 1
+	}
+	s.frameSize = ((s.cancellationTemporaryBase + (maxNodes + 2) * s.cancellationTemporaryStride) * 8 + 15) / 16 * 16
+	// Retry oversized coroutine-capable frames with a type-based upper bound.
+	// Accepted frames keep their established layout; scalar arguments need no
+	// cancellation owners, even when a call has hundreds of parameters.
+	if s.frameSize > 32760 and s.cancellationTemporaryStride > 0
+	{
+		temporaryArity = int64(0)
+		for statement = function.tail
+		{
+			arity = arm64CancellationTemporaryArity(statement, s)
+			if arity > temporaryArity { temporaryArity = arity }
+		}
+		if temporaryArity * 4 + 1 < s.cancellationTemporaryStride
+		{
+			s.cancellationTemporaryStride = temporaryArity * 4 + 1
+			s.frameSize = ((s.cancellationTemporaryBase + (maxNodes + 2) * s.cancellationTemporaryStride) * 8 + 15) / 16 * 16
+		}
+	}
+	if s.frameSize > 32760 { diagnosticMessage("error: Darwin/arm64 direct backend stack frame is too large for '" + function.text + "' (" + s.frameSize.str() + " bytes; locals " + s.localCount.str() + ", scratch " + maxNodes.str() + " x " + s.scratchStride.str() + ")"); ret 1 }
+	s.out = new Arm64Code
+	s.functionFrame = nil
+	s.currentFunction = function
+	s.currentSignature = sig
+	s.manualOwnedTupleLocals = new(map[string]bool)
+	s.manualBorrowedTupleLanes = new(map[string]bool)
+	ret 0
+}

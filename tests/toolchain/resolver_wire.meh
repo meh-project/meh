@@ -1,0 +1,145 @@
+@testinc resolver
+@inc strings
+@inc test
+
+fn resolverWireBytes(values:[]int64) []byte
+{
+	out = bytes(len(values))
+	for i = 0; i < len(values); i += 1 { out[i] = byte(values[i]) }
+	ret out
+}
+
+fn resolverWirePut16(data:[]byte, pos:int64, value:int64)
+{
+	data[pos] = byte((value >> 8) & 255); data[pos + 1] = byte(value & 255)
+}
+
+fn resolverWireResponse(query:[]byte, kind:int64, payload:[]byte, declared:int64) []byte
+{
+	packet = bytes(len(query) + 12 + len(payload))
+	for i = 0; i < len(query); i += 1 { packet[i] = query[i] }
+	resolverWirePut16(packet, 2, 0x8180); resolverWirePut16(packet, 6, 1)
+	pos = len(query)
+	resolverWirePut16(packet, pos, 0xc00c)
+	resolverWirePut16(packet, pos + 2, kind); resolverWirePut16(packet, pos + 4, 1)
+	resolverWirePut16(packet, pos + 10, declared)
+	for i = 0; i < len(payload); i += 1 { packet[pos + 12 + i] = payload[i] }
+	ret packet
+}
+
+fn testResolverNames(t:test.Tester)
+{
+	for count = [1, 31, 32, 40, 127]
+	{
+		host = strings.Repeat("a.", count - 1) + "a"
+		query, valid = resolver.dnsQuestion(host, 1)
+		name, next, parsed = resolver.dnsName(query, 12)
+		t.expect(valid and parsed and name == host and next == len(query) - 4, "valid label count " + count.str())
+	}
+	for host = ["", "a..b", strings.Repeat("a", 64), strings.Repeat("a.", 127) + "a"]
+	{
+		_, valid = resolver.dnsQuestion(host, 1)
+		t.expect(!valid, "invalid DNS question name length")
+	}
+	for data = [[192], [192, 0], [192, 255], [64], [128], [2, 97]]
+	{
+		_, _, valid = resolver.dnsName(resolverWireBytes(data), 0)
+		t.expect(!valid, "truncated, cyclic or reserved DNS label")
+	}
+	query, _ = resolver.dnsQuestion(strings.Repeat("a.", 126) + "a", 1)
+	pos = len(query)
+	append(query, byte(1)); append(query, byte(97)); append(query, byte(192)); append(query, byte(12))
+	_, _, valid = resolver.dnsName(query, pos)
+	t.expect(!valid, "compressed expanded name exceeds 255 wire bytes")
+	root, next, rootOK = resolver.dnsName(resolverWireBytes([0]), 0)
+	t.expect(rootOK and root == "" and next == 1, "root DNS name")
+}
+
+fn testResolverResponses(t:test.Tester)
+{
+	query, _ = resolver.dnsQuestion("example.test", 1)
+	payload = resolverWireBytes([1, 2, 3, 4])
+	for flags = [0x8180, 0x8190, 0x81a0, 0x81b0]
+	{
+		packet = resolverWireResponse(query, 1, payload, 4)
+		resolverWirePut16(packet, 2, flags)
+		values, cname, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e == nil and len(values) == 1 and values[0] == "1.2.3.4" and cname == "", "AD/CD flags do not reject ordinary answers")
+	}
+	for flags = [0x81c0, 0x0180, 0x8980, 0x8182, 0x8380]
+	{
+		packet = resolverWireResponse(query, 1, payload, 4)
+		resolverWirePut16(packet, 2, flags)
+		_, _, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e != nil, "reserved, query, opcode, error or truncated response rejected")
+	}
+	packet = resolverWireResponse(query, 1, payload, 4)
+	for cut = 0; cut < len(packet); cut += 1
+	{
+		_, _, e = resolver.dnsParseResponse(query, packet[0:cut])
+		t.expect(e != nil, "truncated answer offset " + cut.str())
+	}
+	for declared = [0, 1, 2, 4]
+	{
+		packet = resolverWireResponse(query, 5, resolverWireBytes([1, 97, 0]), declared)
+		_, _, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e != nil, "CNAME encoded name must match RDLENGTH " + declared.str())
+	}
+	for compressed = [false, true]
+	{
+		data = resolverWireBytes([1, 97, 0]); expected = "a"
+		if compressed { data = resolverWireBytes([192, 12]); expected = "example.test" }
+		packet = resolverWireResponse(query, 5, data, len(data))
+		values, cname, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e == nil and len(values) == 0 and cname == expected, "valid compressed/uncompressed CNAME")
+	}
+	// Keep the generated query independent while setting response flags.
+	packet = bytes(len(query))
+	for i = 0; i < len(query); i += 1 { packet[i] = query[i] }
+	resolverWirePut16(packet, 2, 0x8183)
+	values, cname, e = resolver.dnsParseResponse(query, packet)
+	t.expect(e == nil and len(values) == 0 and cname == "", "matching NXDOMAIN response")
+	for mismatch = [0, 1, 2]
+	{
+		packet = resolverWireResponse(query, 1, payload, 4)
+		resolverWirePut16(packet, 2, 0x8183)
+		if mismatch == 0 { resolverWirePut16(packet, 4, 0) }
+		if mismatch == 1 { resolverWirePut16(packet, len(query) - 4, 28) }
+		if mismatch == 2 { packet[13] = byte(120) }
+		_, _, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e != nil, "NXDOMAIN must match question " + mismatch.str())
+	}
+	for mismatch = [0, 1, 2]
+	{
+		packet = resolverWireResponse(query, 1, payload, 4)
+		if mismatch == 0 { packet[0] = byte(int(packet[0]) ^ 1) }
+		if mismatch == 1 { resolverWirePut16(packet, len(query) - 4, 28) }
+		if mismatch == 2 { resolverWirePut16(packet, len(query), 0xc00d) }
+		_, _, e = resolver.dnsParseResponse(query, packet)
+		t.expect(e != nil, "transaction, question or owner mismatch rejected")
+	}
+	packet = resolverWireResponse(query, 5, resolverWireBytes([192, 255]), 2)
+	_, _, pointerError = resolver.dnsParseResponse(query, packet)
+	t.expect(pointerError != nil, "invalid CNAME pointer")
+	query6, _ = resolver.dnsQuestion("example.test", 28)
+	packet = resolverWireResponse(query6, 28, resolverWireBytes([0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8]), 16)
+	values, _, e = resolver.dnsParseResponse(query6, packet)
+	t.expect(e == nil and len(values) == 1 and values[0] == "1:2:3:4:5:6:7:8", "AAAA wire address")
+}
+
+fn testResolverNumericBoundaries(t:test.Tester)
+{
+	for host = ["127.0.0.1", "::1", "2001:db8::1"]
+	{
+		values, e = resolver.Resolve(host)
+		t.expect(e == nil and len(values) == 1 and values[0] == host, "numeric literal avoids DNS")
+	}
+	for port = [-1, 0, 65536]
+	{
+		_, e = resolver.ResolveAt("127.0.0.1", "127.0.0.1", port)
+		t.expect(e != nil, "invalid server port rejected before lookup")
+	}
+	_, emptyError = resolver.ResolveAt("", "127.0.0.1", 53)
+	_, serverError = resolver.ResolveAt("127.0.0.1", "not-an-address", 53)
+	t.expect(emptyError != nil and serverError != nil, "empty host and nonnumeric server rejected locally")
+}

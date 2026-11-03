@@ -1,0 +1,357 @@
+@mod mehc
+@dot os
+@dot strings
+@dot json
+@dot compiler
+@inc crypto
+@inc process
+
+class PackageStage
+{
+	graph:JsonValue
+	directory:string
+	base:string
+	manifest:string
+	context:string
+	compilerUnavailable:bool
+	publicationRename:fn (string, string) error
+}
+
+// Each format binds the same private payload to its selected producer and
+// actual child environment. Identity is computed once, before cache lookup.
+class PreparedPackage
+{
+	stage:PackageStage
+	format:string
+	producer:string
+	producerInput:BuildToolInput
+	environment:[]string
+	identity:string
+	reusable:bool
+}
+
+fn cleanupPackageStage(stage:PackageStage)
+{
+	if stage == nil or len(stage.directory) == 0 { ret }
+	err = removeTree(stage.directory)
+	if len(err) > 0 { diagnosticMessage("warning: could not remove package stage: " + err) }
+}
+
+fn packageDestinationSafe(source:FileInfo, destination:string) string
+{
+	current, e = Realpath(destination)
+	if e != nil { ret "could not resolve package directory: " + e.str() }
+	for
+	{
+		info, statError = StatInfo(current)
+		if statError != nil { ret "could not inspect package directory: " + statError.str() }
+		if info.Device == source.Device and info.Inode == source.Inode { ret "package destination is inside its source directory" }
+		parent = Dir(current)
+		if parent == current { ret "" }
+		current = parent
+	}
+}
+
+// Dereference acyclic source links as installation already does. Directory
+// ancestry, rather than a global visited set, permits independent aliases.
+fn packageCopyPath(source:string, destination:string, ancestors:[]string) string
+{
+	info, e = StatInfo(source)
+	if e != nil { ret "could not inspect package source '" + source + "': " + e.str() }
+	if !info.IsDir()
+	{
+		if !info.IsRegular() { ret "unsupported package source type: '" + source + "'" }
+		if !copyFile(source, destination) { ret "could not stage package file '" + source + "'" }
+		ret ""
+	}
+	identity = info.Device.str() + ":" + info.Inode.str()
+	for parent = ancestors { if parent == identity { ret "cyclic package source directory: '" + source + "'" } }
+	chain = new([]string)
+	for parent = ancestors { append(chain, parent) }
+	append(chain, identity)
+	if Mkdirall(destination, 0o755) != nil { ret "could not create package directory '" + destination + "'" }
+	destinationError = packageDestinationSafe(info, destination)
+	if len(destinationError) > 0 { ret destinationError }
+	entries, readError = Readdir(source)
+	if readError != nil { ret "could not read package source '" + source + "': " + readError.str() }
+	for entry = SortStrings(entries)
+	{
+		if entry == "." or entry == ".." or entry == ".DS_Store" { continue }
+		err = packageCopyPath(PathJoin(source, entry), PathJoin(destination, entry), chain)
+		if len(err) > 0 { ret err }
+	}
+	ret ""
+}
+
+fn packageCopyTree(source:string, destination:string) bool
+{
+	err = packageCopyPath(source, destination, new([]string))
+	if len(err) == 0 { ret true }
+	diagnosticMessage("error: " + err)
+	ret false
+}
+
+fn packageCopyContent(paths:JsonValue, base:string, destination:string, scripts:bool, o:BuildOptions) bool
+{
+	if !paths.IsArray() { ret true }
+	for i = 0; i < paths.Len(); i += 1
+	{
+		path = paths.At(i).Str()
+		installed = Base(Clean(path))
+		if scripts and !IsAbs(path) { installed = Clean(path) }
+		if !safeInstallDestination(installed) { diagnosticMessage("error: invalid package content destination: " + path); ret false }
+		source = path; if !IsAbs(source) { source = PathJoin(base, source) }
+		if !packageCopyTree(source, PathJoin(destination, installed)) { ret false }
+		reportInstallItem("file", source, destination, o)
+	}
+	ret true
+}
+
+fn packageLegacyAssets(graph:JsonValue, destination:string, base:string) bool
+{
+	assets = graph.Get("assets")
+	if !assets.IsArray() { ret true }
+	for i = 0; i < assets.Len(); i += 1
+	{
+		asset = assets.At(i); source = asset.Get("from").Str(); installed = asset.Get("to").Str()
+		if len(source) == 0 or !safeInstallDestination(installed) { diagnosticMessage("error: invalid package asset destination: " + installed); ret false }
+		if !IsAbs(source) { source = PathJoin(base, source) }
+		if !packageCopyTree(source, PathJoin(destination, installed)) { ret false }
+	}
+	ret true
+}
+
+fn packageManifestEntries(directory:string, relative:string, entries:[]string) string
+{
+	path = PathJoin(directory, relative)
+	info, e = Lstat(path)
+	if e != nil { ret "could not inspect package payload '" + relative + "': " + e.str() }
+	if !info.IsDir() and !info.IsRegular() { ret "unsupported staged package entry: '" + relative + "'" }
+	kind = "file"; digest = ""
+	if info.IsDir() { kind = "directory" }
+	else
+	{
+		digest, e = executableContentHash(path)
+		if e != nil { ret "could not read package payload '" + relative + "': " + e.str() }
+	}
+	append(entries, cacheField(relative) + cacheField(kind) + cacheField(info.Permissions().str()) + cacheField(digest))
+	if !info.IsDir() { ret "" }
+	names, readError = Readdir(path)
+	if readError != nil { ret "could not read package payload '" + relative + "': " + readError.str() }
+	for name = SortStrings(names)
+	{
+		err = packageManifestEntries(directory, PathJoin(relative, name), entries)
+		if len(err) > 0 { ret err }
+	}
+	ret ""
+}
+
+fn populatePackageStage(dir:string, stage:PackageStage, o:BuildOptions) string
+{
+	root = PathJoin(stage.directory, stage.base)
+	if Mkdir(root, 0o755) != nil { ret "could not create package payload directory" }
+	graph, e = json.Parse(Marshal(stage.graph))
+	if e != nil { ret "could not clone package plan: " + e.str() }
+	no = cloneBuildOptions(o); no.output = ""; no.outputDir = planBuildDir(graph)
+	if graph.Get("projects").IsArray()
+	{
+		projects = graph.Get("projects")
+		for i = 0; i < projects.Len(); i += 1 { stageInstallPaths(projects.At(i).Get("install"), root, "/") }
+		if !stageDeclarativeProjects(dir, graph, root, no) { ret "could not stage declared package contents" }
+		if isCompilerProject(dir) and !copyCompilerStdlib(dir, root, no, packageCopyTree) { ret "could not stage compiler standard library" }
+	}
+	else
+	{
+		built = findBuiltTargets(dir, graph, no)
+		if len(built) == 0 { ret "nothing to package in " + dir }
+		for path = built
+		{
+			category = "bin"; if isLibArtifact(path) { category = "lib" }
+			if !packageCopyTree(path, PathJoin(PathJoin(root, category), Base(path))) { ret "could not stage built package target" }
+		}
+		share = PathJoin(PathJoin(root, "share"), stage.base)
+		if !packageLegacyAssets(graph, share, dir) or installDownloads(graph, share, dir, no) != 0 { ret "could not stage package assets" }
+	}
+	entries = new([]string)
+	err = packageManifestEntries(stage.directory, stage.base, entries)
+	if len(err) > 0 { ret err }
+	stage.manifest = Join(entries, "")
+	ret ""
+}
+
+fn preparePackageStage(dir:string, graph:JsonValue, o:BuildOptions) PackageStage, string
+{
+	base = projectBase(dir)
+	if base == "." or base == ".."
+	{
+		resolved, e = Realpath(dir); if e != nil { ret nil, "could not resolve package directory: " + e.str() }
+		base = Base(resolved)
+	}
+	if len(base) == 0 or base == "/" { ret nil, "invalid package directory: " + dir }
+	context = Marshal(graph)
+	cloned, e = json.Parse(context); if e != nil { ret nil, "could not clone package plan: " + e.str() }
+	compiler, compilerError = executingCompilerContentHash()
+	if compilerError != nil { diagnosticMessage("warning: package compiler identity unavailable; package will not be cached: " + compilerError.str()) }
+	stage = new PackageStage; stage.graph = cloned; stage.base = base
+	stage.compilerUnavailable = compilerError != nil; stage.publicationRename = executingCompilerRename
+	stage.context = cacheField(context) + cacheField(buildFlags(o)) + cacheField(compiler) + cacheField(SourceVersion(dir))
+	stage.directory = PathJoin(Tempdir(), "meh-pkg-" + Pid().str() + "-" + nano().str())
+	if Mkdir(stage.directory, 0o700) != nil { ret nil, "could not create private package stage" }
+	if Chmod(stage.directory, 0o700) != nil { cleanupPackageStage(stage); ret nil, "could not secure private package stage" }
+	err = populatePackageStage(dir, stage, o)
+	if len(err) > 0 { cleanupPackageStage(stage); ret nil, err }
+	ret stage, ""
+}
+
+fn packageToolIdentity(path:string) string, bool, string
+{
+	_, identity, reusable, err = capturePackageTool(path)
+	ret identity, reusable, err
+}
+
+fn capturePackageTool(path:string) BuildToolInput, string, bool, string
+{
+	if platformToolAttestation()
+	{
+		input, e = platformToolInput(path)
+		if e != nil { ret nil, "", false, "could not capture package producer: " + e.str() }
+		binding, bindingError = Realpath(path)
+		known = bindingError == nil and (binding == "/usr/bin/zip" or binding == "/usr/bin/tar" or binding == "/usr/bin/gzip")
+		// Custom native producers may read private runtime inputs which the
+		// standard archive recipe cannot establish. Run them without reuse.
+		ret input, input.identity, input.executionReady() and known, ""
+	}
+	identity, reusable, err = ordinaryPackageToolIdentity(path)
+	ret nil, identity, reusable, err
+}
+
+fn ordinaryPackageToolIdentity(path:string) string, bool, string
+{
+	digest, e = executableContentHash(path)
+	if e != nil { ret "", false, "could not identify package producer '" + path + "': " + e.str() }
+	file, openError = Open(path, "r")
+	if openError != nil { ret "", false, "could not inspect package producer '" + path + "': " + openError.str() }
+	header = bytes(4); count, readError = file.read(header); closeError = file.close()
+	if readError != nil { ret "", false, "could not inspect package producer: " + readError.str() }
+	if closeError != nil { ret "", false, "could not close package producer: " + closeError.str() }
+	// Script interpreters and wrapper dependencies are not captured by hashing
+	// the script alone. Execute them, but do not reuse their package output.
+	native = false
+	if count == 4
+	{
+		native = (header[0] == 0x7f and header[1] == 69 and header[2] == 76 and header[3] == 70) or
+			(header[0] == 0xcf and header[1] == 0xfa and header[2] == 0xed and header[3] == 0xfe) or
+			(header[0] == 0xca and header[1] == 0xfe and header[2] == 0xba and (header[3] == 0xbe or header[3] == 0xbf))
+	}
+	ret cacheField(path) + cacheField(digest), native, ""
+}
+
+// Archive commands change working directory. Prefix relative tool lookups
+// without cleaning symlink/.. components, which can select another executable.
+fn packageToolPath(path:string) string, error
+{
+	if IsAbs(path) { ret path, nil }
+	cwd, e = Cwd(); if e != nil { ret "", e }
+	ret PathJoin(cwd, path), nil
+}
+
+fn preparePackage(stage:PackageStage, format:string) PreparedPackage, string
+{
+	format = canonicalPackageFormat(format)
+	if format != "tgz" and format != "zip" { ret nil, "unsupported package format '" + format + "'" }
+	producer = ""
+	if format == "zip" { producer = findPathTool("zip") } else { producer = packageTar() }
+	if len(producer) == 0 or !IsExecutable(producer) { ret nil, "missing or non-executable " + format + " package producer" }
+	producer, e = packageToolPath(producer); if e != nil { ret nil, "could not resolve package producer: " + e.str() }
+	input, toolIdentity, reusable, toolError = capturePackageTool(producer)
+	if len(toolError) > 0 { ret nil, toolError }
+	p = new PreparedPackage; p.stage = stage; p.format = format; p.producer = producer; p.reusable = reusable and !stage.compilerUnavailable
+	p.producerInput = input
+	p.environment = Environ()
+	identity = new crypto.Sha256
+	cacheDigestField(identity, "meh-prepared-package-v1")
+	cacheDigestField(identity, stage.context); cacheDigestField(identity, stage.manifest)
+	cacheDigestField(identity, format); cacheDigestField(identity, toolIdentity)
+	for entry = p.environment
+	{
+		// Archive binaries do not select foreign compilers. Any compiled foreign
+		// result is already represented by the staged payload. Opaque wrappers
+		// are not reusable, even though they receive the complete environment.
+		foreignCompiler = HasPrefix(entry, "CC=") or HasPrefix(entry, "CXX=") or
+			HasPrefix(entry, "CFLAGS=") or HasPrefix(entry, "CXXFLAGS=")
+		if !foreignCompiler { cacheDigestField(identity, entry) }
+		for key = ["ZIPOPT=", "TAR_OPTIONS=", "GZIP="]
+		{
+			if HasPrefix(entry, key) and len(entry) > len(key) { p.reusable = false }
+		}
+	}
+	if format == "tgz"
+	{
+		// GNU tar delegates -z to gzip; libarchive tar may compress internally.
+		// Include an available compressor conservatively without requiring one.
+		gzip = findPathTool("gzip")
+		if len(gzip) == 0 { cacheDigestField(identity, "no gzip executable") }
+		else
+		{
+			gzip, e = packageToolPath(gzip); if e != nil { ret nil, "could not resolve gzip producer: " + e.str() }
+			gzipIdentity, gzipReusable, gzipError = packageToolIdentity(gzip)
+			if len(gzipError) > 0 { ret nil, gzipError }
+			cacheDigestField(identity, gzipIdentity); p.reusable = p.reusable and gzipReusable
+		}
+	}
+	p.identity = cacheDigestFinish(identity)
+	ret p, ""
+}
+
+fn runPackageArchive(args:[]string, prepared:PreparedPackage) string
+{
+	descriptors, startError, matched = platformToolStart(args, prepared.stage.directory, prepared.environment, prepared.producerInput)
+	if !matched { prepared.reusable = false }
+	if startError != nil { ret "could not start " + prepared.format + " package producer '" + prepared.producer + "': " + startError.str() }
+	child = new process.Process(descriptors[0])
+	status, waitError = child.join()
+	if prepared.producerInput != nil and !prepared.producerInput.matches() { prepared.reusable = false }
+	if waitError != nil { ret "could not wait for " + prepared.format + " package producer: " + waitError.str() }
+	if status.signalled() { ret prepared.format + " package producer terminated by signal " + status.signal.str() }
+	if !status.exited() or status.exitCode != 0 { ret prepared.format + " package producer exited with status " + status.exitCode.str() }
+	ret ""
+}
+
+// Only the final rename touches the public archive. Cache publication receives
+// bytes read from this invocation's private output, never the shared pathname.
+fn publishPreparedPackage(dir:string, prepared:PreparedPackage, o:BuildOptions, cache:bool) int64
+{
+	archive = o.output
+	if len(archive) == 0 { archive = PathJoin(dir, prepared.stage.base + "-pkg." + prepared.format) }
+	archive, e = AbsPath(archive)
+	if e != nil { diagnosticMessage("error: could not resolve package output: " + e.str()); ret 1 }
+	private = PathJoin(Dir(archive), ".meh-package-" + Pid().str() + "-" + nano().str())
+	if Mkdir(private, 0o700) != nil { diagnosticMessage("error: could not create private package output directory"); ret 1 }
+	defer
+	{
+		cleanup = removeTree(private)
+		if len(cleanup) > 0 { diagnosticMessage("warning: could not remove private package output: " + cleanup) }
+	}
+	if Chmod(private, 0o700) != nil { diagnosticMessage("error: could not secure private package output directory"); ret 1 }
+	output = PathJoin(private, "archive." + prepared.format)
+	args = [prepared.producer, "-czf", output, "--", prepared.stage.base]
+	if prepared.format == "zip" { args = [prepared.producer, "-q", "-r", output, "--", prepared.stage.base] }
+	printVerbose(o, args)
+	err = runPackageArchive(args, prepared)
+	if len(err) > 0 { diagnosticMessage("error: " + err); ret 1 }
+	info, statError = Lstat(output)
+	if statError != nil or !info.IsRegular() or info.Size == 0 { diagnosticMessage("error: package producer did not create a regular non-empty archive"); ret 1 }
+	if Chmod(output, 0o644) != nil { diagnosticMessage("error: could not set package archive permissions"); ret 1 }
+	data = new([]byte)
+	if cache and prepared.reusable
+	{
+		captured, readError = readBuildCacheBytes(output, o.cacheRecordLimit)
+		if readError != nil { diagnosticMessage("warning: could not capture package output for cache: " + readError.str()) }
+		else { data = captured }
+	}
+	publicationError = Rename(output, archive)
+	if publicationError != nil { diagnosticMessage("error: could not publish package archive: " + publicationError.str()); ret 1 }
+	if len(data) > 0 { writePackageCache(dir, prepared, data, o.cacheRecordLimit) }
+	reportPackage(archive, o)
+	ret 0
+}

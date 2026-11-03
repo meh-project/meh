@@ -1,0 +1,70 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+
+// Only analysed Boolean constants may eliminate a branch. A parameter or
+// mutable global must not pick up a similarly named caller-side constant.
+fn arm64NoopConstant(n:Node) bool
+{
+	if n.kind == N.BoolLit { ret true }
+	if n.kind == N.Name or n.kind == N.Member { ret n.boundGlobal == "" and len(n.boundConstant) > 0 }
+	if n.kind == N.Group or n.kind == N.Unary
+	{
+		ret len(n.parts) == 1 and (n.kind == N.Group or n.text == "!") and arm64NoopConstant(n.parts[0])
+	}
+	if n.kind != N.Binary or len(n.parts) != 2 or (n.text != "and" and n.text != "or" and n.text != "==" and n.text != "!=") { ret false }
+	ret arm64NoopConstant(n.parts[0]) and arm64NoopConstant(n.parts[1])
+}
+
+fn arm64NoopStatements(nodes:[]Node, s:Arm64State) bool, bool
+{
+	for n = nodes
+	{
+		if n.kind == N.CommentLine { continue }
+		if n.kind == N.Return { ret len(n.parts) == 0, true }
+		if n.kind != N.If or len(n.parts) != 1 or !arm64NoopConstant(n.parts[0]) { ret false, false }
+		condition, known = arm64ConstantBool(n.parts[0], s)
+		if !known { ret false, false }
+		selected = n.more; if condition { selected = n.extra }
+		empty, exits = arm64NoopStatements(selected, s)
+		if !empty or exits { ret empty, exits }
+	}
+	ret true, false
+}
+
+// Remove only the call instruction. Argument evaluation and its side effects
+// stay in place. Scalar, void runtime functions have no ownership transfers or
+// returned values; a body proved empty cannot suspend or require stack space.
+fn arm64RemoveNoopCalls(code:Arm64Code, s:Arm64State) Arm64Code
+{
+	if !s.optimiseMachine or s.profileSymbols { ret code }
+	if !s.noopCallsReady
+	{
+		s.noopCallsReady = true
+		for name, target = s.functions
+		{
+			sig = s.signatures[name]
+			if sig == nil or sig.module != "runtime" or sig.isExtern or sig.naked or sig.noreturn or
+				len(sig.results) != 0 or target.kind != N.Function { continue }
+			scalar = true
+			for t = sig.params { if !arm64StackHomeScalar(t) { scalar = false; break } }
+			if !scalar { continue }
+			empty, _ = arm64NoopStatements(target.tail, s)
+			if empty { s.noopCalls[arm64Symbol(name, sig, s.primaryModule)] = true }
+		}
+	}
+	result = new Arm64Code
+	for part = code.parts
+	{
+		if len(part.raw) > 0 or part.deferredFrame { append(result.parts, part); result.complete = false; continue }
+		for item = part.items
+		{
+			if item != nil and item.kind == arm64obj.ItemInstruction and item.instruction != nil and item.instruction.opcode == arm64.BL and
+				item.expression != nil and item.expression.flavour == arm64obj.Direct and item.expression.addend == 0 and
+				len(item.expression.subtract) == 0 and s.noopCalls[item.expression.symbol] { continue }
+			arm64CodeAppend(result, arm64CodeItems([item]))
+		}
+	}
+	ret result
+}

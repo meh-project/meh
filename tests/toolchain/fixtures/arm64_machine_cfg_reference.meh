@@ -1,0 +1,233 @@
+@mod mehc
+@dot strings
+
+class Arm64ReferenceVirtualLocal
+{
+	slot:int64
+	bank:int64
+	weight:int64
+	reads:int64
+	writes:int64
+	zeroWrites:int64
+	neighbours:uint64
+	colour:int64
+	spill:int64
+	affinity:int64
+}
+
+class Arm64ReferenceVirtualOperation
+{
+	instruction:Arm64ReferenceMachineInstruction
+	control:int64
+	target:string
+	uses:uint64
+	definitions:uint64
+	weight:int64
+}
+
+class Arm64ReferenceMachineBlock
+{
+	first:int64
+	end:int64
+	successors:[]int64
+	uses:uint64
+	definitions:uint64
+	liveIn:uint64
+	liveOut:uint64
+}
+
+class Arm64ReferenceMachineFunction
+{
+	operations:[]Arm64ReferenceVirtualOperation
+	blocks:[]Arm64ReferenceMachineBlock
+	locals:[]Arm64ReferenceVirtualLocal
+	slots:map[int64]int64
+	error:string
+	fn init()
+	{
+		self.operations = new([]Arm64ReferenceVirtualOperation)
+		self.blocks = new([]Arm64ReferenceMachineBlock)
+		self.locals = new([]Arm64ReferenceVirtualLocal)
+		self.slots = new(map[int64]int64)
+	}
+}
+
+// Mutable virtual locals model storage identity, including join points. The
+// original emitter's expression registers stay pinned until their category
+// migrates; native calls cannot clobber the callee-saved allocation banks.
+fn arm64ReferenceVirtualBit(index:int64) uint64 { ret uint64(1) << index }
+
+fn arm64ReferenceVirtualControl(op:Arm64ReferenceVirtualOperation)
+{
+	fields = op.instruction.fields
+	if len(fields) == 0 { ret }
+	code = fields[0]
+	if code == "ret" { op.control = 3; ret }
+	if code == "br" or code == "eret" or code == "drps" { op.control = 5; ret }
+	if code == "bl" or code == "blr" { op.control = 4; ret }
+	if code == "b" and len(fields) == 2 { op.control = 1; op.target = fields[1]; ret }
+	if (HasPrefix(code, "b.") and len(fields) == 2) or
+		((code == "cbz" or code == "cbnz") and len(fields) == 3) or
+		((code == "tbz" or code == "tbnz") and len(fields) == 4)
+	{
+		op.control = 2
+		op.target = fields[len(fields) - 1]
+	}
+}
+
+fn arm64ReferenceBuildLocalCFG(assembly:string, frameSize:int64, offsets:[]int64, banks:[]int64) Arm64ReferenceMachineFunction
+{
+	ret arm64ReferenceBuildDecodedLocalCFG(arm64ReferenceDecodeMachineFunction(assembly, frameSize), frameSize, offsets, banks)
+}
+
+fn arm64ReferenceBuildDecodedLocalCFG(instructions:[]Arm64ReferenceMachineInstruction, frameSize:int64, offsets:[]int64, banks:[]int64) Arm64ReferenceMachineFunction
+{
+	f = new Arm64ReferenceMachineFunction
+	if len(instructions) == 0 { f.error = "instruction budget"; ret f }
+	if len(offsets) > 64 or len(offsets) != len(banks) { f.error = "virtual-local budget"; ret f }
+	for index, slot = offsets
+	{
+		_, duplicate = f.slots[slot]
+		if duplicate or slot < 0 or slot % 8 != 0 or slot + 8 > frameSize - 16 or (banks[index] != 0 and banks[index] != 1)
+		{
+			f.error = "invalid virtual-local home"
+			ret f
+		}
+		v = new Arm64ReferenceVirtualLocal
+		v.slot = slot; v.spill = slot; v.bank = banks[index]
+		v.colour = -1; v.affinity = -1
+		f.slots[slot] = index
+		append(f.locals, v)
+	}
+	labels = new(map[string]int64)
+	leaders = new(map[int64]bool)
+	leaders[0] = true
+	for instruction = instructions
+	{
+		op = new Arm64ReferenceVirtualOperation
+		op.instruction = instruction
+		op.weight = 1
+		arm64ReferenceVirtualControl(op)
+		if op.control == 5 { f.error = "indirect control flow"; ret f }
+		index = len(f.operations)
+		text = Trim(instruction.text)
+		if HasSuffix(text, ":")
+		{
+			labels[TrimSuffix(text, ":")] = index
+			leaders[index] = true
+		}
+		if op.control == 1 or op.control == 2 or op.control == 3 { leaders[index + 1] = true }
+		i = op.instruction
+		if i.kind == Arm64MachineKind.Load or i.kind == Arm64MachineKind.Store
+		{
+			id, eligible = f.slots[i.stackOffset]
+			if eligible
+			{
+				if i.kind == Arm64MachineKind.Load { op.uses = arm64ReferenceVirtualBit(id); f.locals[id].reads += 1 }
+				else
+				{
+					op.definitions = arm64ReferenceVirtualBit(id)
+					f.locals[id].writes += 1
+					if i.use == "xzr" { f.locals[id].zeroWrites += 1 }
+					if index > 0
+					{
+						previous = f.operations[index - 1].instruction
+						peer, exists = f.slots[previous.stackOffset]
+						if previous.kind == Arm64MachineKind.Load and previous.definition == i.use and exists and banks[peer] == banks[id]
+						{
+							f.locals[id].affinity = peer
+						}
+					}
+				}
+			}
+		}
+		append(f.operations, op)
+	}
+	if len(f.operations) > 8192 { f.error = "instruction budget"; ret f }
+	// Back-edge ranges provide a bounded loop cost without changing loop shape.
+	for index, op = f.operations
+	{
+		if op.control != 1 and op.control != 2 { continue }
+		target, found = labels[op.target]
+		if !found
+		{
+			f.error = "unresolved branch target"
+			ret f
+		}
+		leaders[target] = true
+		if target <= index
+		{
+			for at = target; at <= index; at += 1
+			{
+				if f.operations[at].weight < 4096 { f.operations[at].weight *= 4 }
+			}
+		}
+	}
+	blockAt = new(map[int64]int64)
+	for index, op = f.operations
+	{
+		if leaders[index]
+		{
+			if len(f.blocks) > 0 { f.blocks[len(f.blocks) - 1].end = index }
+			block = new Arm64ReferenceMachineBlock
+			block.first = index; block.end = len(f.operations)
+			block.successors = new([]int64)
+			append(f.blocks, block)
+		}
+		blockAt[index] = len(f.blocks) - 1
+		block = f.blocks[len(f.blocks) - 1]
+		block.uses |= op.uses & ~block.definitions
+		block.definitions |= op.definitions
+		for id, v = f.locals
+		{
+			if ((op.uses | op.definitions) & arm64ReferenceVirtualBit(id)) != 0 { v.weight += op.weight }
+		}
+	}
+	for index, block = f.blocks
+	{
+		last = f.operations[block.end - 1]
+		if last.control == 1 or last.control == 2 { append(block.successors, blockAt[labels[last.target]]) }
+		if last.control != 1 and last.control != 3 and index + 1 < len(f.blocks) { append(block.successors, index + 1) }
+	}
+	ret f
+}
+
+fn arm64ReferenceLocalLiveness(f:Arm64ReferenceMachineFunction) bool
+{
+	if len(f.error) > 0 { ret false }
+	for pass = 0; pass < 128; pass += 1
+	{
+		changed = false
+		for index = len(f.blocks) - 1; index >= 0; index -= 1
+		{
+			block = f.blocks[index]
+			out:uint64 = 0
+			for next = block.successors { out |= f.blocks[next].liveIn }
+			incoming = block.uses | (out & ~block.definitions)
+			if incoming != block.liveIn or out != block.liveOut { changed = true }
+			block.liveIn = incoming; block.liveOut = out
+		}
+		if !changed
+		{
+			for block = f.blocks
+			{
+				live = block.liveOut
+				for index = block.end - 1; index >= block.first; index -= 1
+				{
+					op = f.operations[index]
+					for id, v = f.locals
+					{
+						bit = arm64ReferenceVirtualBit(id)
+						if (op.definitions & bit) == 0 { continue }
+						v.neighbours |= live & ~bit
+						for other, peer = f.locals { if (live & arm64ReferenceVirtualBit(other)) != 0 and id != other { peer.neighbours |= bit } }
+					}
+					live = op.uses | (live & ~op.definitions)
+				}
+			}
+			ret true
+		}
+	}
+	f.error = "liveness iteration budget"
+	ret false
+}

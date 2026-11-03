@@ -1,0 +1,504 @@
+@mod png
+@inc utf8
+
+// Chromaticity stores PNG cHRM coordinates in their exact 1/100000 units.
+class Chromaticity
+{
+	whiteX:int64
+	whiteY:int64
+	redX:int64
+	redY:int64
+	greenX:int64
+	greenY:int64
+	blueX:int64
+	blueY:int64
+}
+
+// ColourMetadata stores PNG colour declarations without transforming pixels.
+// A nil chromaticity, zero gamma, negative sRGBIntent and empty ICCProfile
+// respectively mean that the related declaration is absent.
+class ColourMetadata
+{
+	gamma:int64
+	chromaticity:Chromaticity
+	sRGBIntent:int64
+	iccName:string
+	iccProfile:[]byte
+	fn init()
+	{
+		self.gamma = 0
+		self.chromaticity = nil
+		self.sRGBIntent = -1
+		self.iccName = ""
+		self.iccProfile = bytes(0)
+	}
+}
+
+// PhysicalMetadata stores pHYs pixels-per-unit values. unit is zero for an
+// unspecified unit and one for metres.
+class PhysicalMetadata
+{
+	x:int64
+	y:int64
+	unit:int64
+}
+
+// ModifiedTime stores a validated PNG tIME timestamp.
+class ModifiedTime
+{
+	year:int64
+	month:int64
+	day:int64
+	hour:int64
+	minute:int64
+	second:int64
+}
+
+// Text is one normalised PNG text entry. text and translatedKeyword are UTF-8;
+// keyword remains the PNG Latin-1 keyword represented as a Meh string.
+class Text
+{
+	keyword:string
+	value:string
+	language:string
+	translatedKeyword:string
+}
+
+// AncillaryChunk is one unmodelled ancillary record. afterData keeps its legal
+// source phase; only safe-to-copy records are emitted by EncodeWithMetadata.
+class AncillaryChunk
+{
+	type:string
+	data:[]byte
+	afterData:bool
+	safeToCopy:bool
+}
+
+// Metadata is the semantic PNG metadata model. Colour metadata is descriptive
+// only: Image pixels remain in the PNG file's sample space after conversion to
+// RGBA8. Unmodelled ancillary records remain available for inspection.
+class Metadata
+{
+	colour:ColourMetadata
+	physical:PhysicalMetadata
+	modified:ModifiedTime
+	text:[]Text
+	ancillary:[]AncillaryChunk
+	fn init()
+	{
+		self.colour = new ColourMetadata
+		self.physical = nil
+		self.modified = nil
+		self.text = new([]Text)
+		self.ancillary = new([]AncillaryChunk)
+	}
+}
+
+// NewMetadata creates empty metadata suitable for EncodeWithMetadata.
+fn NewMetadata() Metadata { ret new Metadata }
+
+// Decoded is an image together with its PNG metadata.
+class Decoded
+{
+	image:image.Image
+	metadata:Metadata
+}
+
+// Info describes a PNG container without allocating decoded pixel storage.
+class Info
+{
+	config:image.Config
+	metadata:Metadata
+	animated:bool
+	frameCount:int64
+	loopCount:int64
+}
+
+// Frame is one fully composited APNG canvas with an exact display delay.
+class Frame
+{
+	image:image.Image
+	delayNumerator:int64
+	delayDenominator:int64
+}
+
+// Animation contains every composited APNG display frame. thumbnail is nil
+// when the default PNG image is also the first animation frame; otherwise it
+// holds the separate default image.
+class Animation
+{
+	thumbnail:image.Image
+	frames:[]Frame
+	loopCount:int64
+	metadata:Metadata
+	fn init()
+	{
+		self.thumbnail = nil
+		self.frames = new([]Frame)
+		self.loopCount = 0
+		self.metadata = new Metadata
+	}
+}
+
+fn pngTypeString(data:[]byte, offset:int64) string
+{
+	ret str(data, offset, 4)
+}
+
+fn pngByteString(data:[]byte, offset:int64, count:int64) string
+{
+	if count <= 0 { ret "" }
+	ret str(data, offset, count)
+}
+
+fn pngLatin1(data:[]byte, offset:int64, count:int64) string
+{
+	out = bytes(0)
+	for i = 0; i < count; i += 1
+	{
+		value = int(data[offset + i])
+		if value < 128
+		{
+			append(out, data[offset + i])
+		}
+		else
+		{
+			append(out, pngByte(0xC0 | (value >> 6)))
+			append(out, pngByte(0x80 | (value & 63)))
+		}
+	}
+	ret str(out, 0, len(out))
+}
+
+fn pngFindNUL(data:[]byte, offset:int64, finish:int64) int64
+{
+	for i = offset; i < finish; i += 1
+	{
+		if data[i] == 0 { ret i }
+	}
+	ret -1
+}
+
+fn pngValidKeyword(data:[]byte, offset:int64, count:int64) bool
+{
+	if count < 1 or count > 79 { ret false }
+	if data[offset] == 32 or data[offset + count - 1] == 32 { ret false }
+	for i = 0; i < count; i += 1
+	{
+		value = int(data[offset + i])
+		if value == 0 or value == 10 or value == 13 { ret false }
+	}
+	ret true
+}
+
+fn pngCopyRange(data:[]byte, offset:int64, count:int64) []byte
+{
+	out = bytes(count)
+	for i = 0; i < count; i += 1 { out[i] = data[offset + i] }
+	ret out
+}
+
+fn pngMetadataRaw(metadata:Metadata, data:[]byte, typeOffset:int64, dataOffset:int64, count:int64, afterData:bool) int64, error
+{
+	charge, ok = pngCheckedAdd(count, 4)
+	if !ok { ret 0, error(pngErrorOverflow) }
+	chunk = new AncillaryChunk
+	chunk.type = pngTypeString(data, typeOffset)
+	chunk.data = pngCopyRange(data, dataOffset, count)
+	chunk.afterData = afterData
+	chunk.safeToCopy = int(data[typeOffset + 3]) >= 97 and int(data[typeOffset + 3]) <= 122
+	append(metadata.ancillary, chunk)
+	ret charge, nil
+}
+
+fn pngMetadataGamma(metadata:Metadata, data:[]byte, offset:int64, count:int64) int64, error
+{
+	if count != 4 or metadata.colour.gamma != 0 { ret 0, error(pngErrorChunk) }
+	value, e = pngU32(data, offset)
+	if e != nil or value == 0 { ret 0, error(pngErrorFormat) }
+	metadata.colour.gamma = value
+	ret 0, nil
+}
+
+fn pngMetadataChromaticity(metadata:Metadata, data:[]byte, offset:int64, count:int64) int64, error
+{
+	if count != 32 or metadata.colour.chromaticity != nil { ret 0, error(pngErrorChunk) }
+	value = new Chromaticity
+	whiteX, e1 = pngU32(data, offset)
+	whiteY, e2 = pngU32(data, offset + 4)
+	redX, e3 = pngU32(data, offset + 8)
+	redY, e4 = pngU32(data, offset + 12)
+	greenX, e5 = pngU32(data, offset + 16)
+	greenY, e6 = pngU32(data, offset + 20)
+	blueX, e7 = pngU32(data, offset + 24)
+	blueY, e8 = pngU32(data, offset + 28)
+	if e1 != nil or e2 != nil or e3 != nil or e4 != nil or e5 != nil or e6 != nil or e7 != nil or e8 != nil { ret 0, error(pngErrorInput) }
+	value.whiteX = whiteX; value.whiteY = whiteY
+	value.redX = redX; value.redY = redY
+	value.greenX = greenX; value.greenY = greenY
+	value.blueX = blueX; value.blueY = blueY
+	metadata.colour.chromaticity = value
+	ret 0, nil
+}
+
+fn pngMetadataSRGB(metadata:Metadata, data:[]byte, offset:int64, count:int64) int64, error
+{
+	if count != 1 or metadata.colour.sRGBIntent >= 0 or len(metadata.colour.iccProfile) != 0 { ret 0, error(pngErrorChunk) }
+	intent = int(data[offset])
+	if intent < 0 or intent > 3 { ret 0, error(pngErrorFormat) }
+	metadata.colour.sRGBIntent = intent
+	ret 0, nil
+}
+
+fn pngMetadataICC(metadata:Metadata, data:[]byte, offset:int64, count:int64, remaining:int64) int64, error
+{
+	if metadata.colour.sRGBIntent >= 0 or len(metadata.colour.iccProfile) != 0 { ret 0, error(pngErrorChunk) }
+	finish = offset + count
+	nameEnd = pngFindNUL(data, offset, finish)
+	if nameEnd < 0 or !pngValidKeyword(data, offset, nameEnd - offset) or nameEnd + 2 > finish or data[nameEnd + 1] != 0 { ret 0, error(pngErrorFormat) }
+	compressed = pngCopyRange(data, nameEnd + 2, finish - nameEnd - 2)
+	profile, e = zlib.InflateLimit(compressed, remaining)
+	if e != nil { ret 0, error("png: " + e.str()) }
+	if len(profile) == 0 { ret 0, error(pngErrorFormat) }
+	metadata.colour.iccName = pngLatin1(data, offset, nameEnd - offset)
+	metadata.colour.iccProfile = profile
+	ret len(profile), nil
+}
+
+fn pngMetadataPhysical(metadata:Metadata, data:[]byte, offset:int64, count:int64) int64, error
+{
+	if count != 9 or metadata.physical != nil { ret 0, error(pngErrorChunk) }
+	x, e1 = pngU32(data, offset)
+	y, e2 = pngU32(data, offset + 4)
+	unit = int(data[offset + 8])
+	if e1 != nil or e2 != nil or unit < 0 or unit > 1 { ret 0, error(pngErrorFormat) }
+	out = new PhysicalMetadata
+	out.x = x; out.y = y; out.unit = unit
+	metadata.physical = out
+	ret 0, nil
+}
+
+fn pngMetadataTime(metadata:Metadata, data:[]byte, offset:int64, count:int64) int64, error
+{
+	if count != 7 or metadata.modified != nil { ret 0, error(pngErrorChunk) }
+	year, e = pngU16(data, offset)
+	month = int(data[offset + 2]); day = int(data[offset + 3])
+	hour = int(data[offset + 4]); minute = int(data[offset + 5]); second = int(data[offset + 6])
+	if e != nil or month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60 { ret 0, error(pngErrorFormat) }
+	out = new ModifiedTime
+	out.year = year; out.month = month; out.day = day
+	out.hour = hour; out.minute = minute; out.second = second
+	metadata.modified = out
+	ret 0, nil
+}
+
+fn pngMetadataText(metadata:Metadata, data:[]byte, offset:int64, count:int64, compressed:bool, international:bool, remaining:int64) int64, error
+{
+	finish = offset + count
+	keyEnd = pngFindNUL(data, offset, finish)
+	if keyEnd < 0 or !pngValidKeyword(data, offset, keyEnd - offset) { ret 0, error(pngErrorFormat) }
+	position = keyEnd + 1
+	entry = new Text
+	entry.keyword = pngLatin1(data, offset, keyEnd - offset)
+	entry.language = ""
+	entry.translatedKeyword = ""
+	if international
+	{
+		if position + 2 > finish { ret 0, error(pngErrorFormat) }
+		flag = int(data[position]); method = int(data[position + 1]); position += 2
+		if flag < 0 or flag > 1 or method != 0 { ret 0, error(pngErrorFormat) }
+		languageEnd = pngFindNUL(data, position, finish)
+		if languageEnd < 0 { ret 0, error(pngErrorFormat) }
+		entry.language = pngByteString(data, position, languageEnd - position)
+		position = languageEnd + 1
+		translatedEnd = pngFindNUL(data, position, finish)
+		if translatedEnd < 0 { ret 0, error(pngErrorFormat) }
+		translatedBytes = pngCopyRange(data, position, translatedEnd - position)
+		if !utf8.Valid(translatedBytes) { ret 0, error(pngErrorFormat) }
+		entry.translatedKeyword = pngByteString(data, position, translatedEnd - position)
+		position = translatedEnd + 1
+		compressed = flag == 1
+	}
+	textBytes = pngCopyRange(data, position, finish - position)
+	if compressed
+	{
+		if !international
+		{
+			if len(textBytes) == 0 or textBytes[0] != 0 { ret 0, error(pngErrorFormat) }
+			textBytes = pngCopyRange(textBytes, 1, len(textBytes) - 1)
+		}
+		inflated, e = zlib.InflateLimit(textBytes, remaining)
+		if e != nil { ret 0, error("png: " + e.str()) }
+		textBytes = inflated
+	}
+	if international
+	{
+		if !utf8.Valid(textBytes) { ret 0, error(pngErrorFormat) }
+		entry.value = pngByteString(textBytes, 0, len(textBytes))
+	}
+	else
+	{
+		entry.value = pngLatin1(textBytes, 0, len(textBytes))
+	}
+	append(metadata.text, entry)
+	ret len(textBytes), nil
+}
+
+// pngMetadataChunk decodes recognised metadata and keeps other ancillary
+// chunks as raw records. Its result is the newly retained memory charge.
+fn pngMetadataChunk(metadata:Metadata, data:[]byte, typeOffset:int64, dataOffset:int64, count:int64, afterData:bool, remaining:int64) int64, error
+{
+	if remaining < 0 { ret 0, error(pngErrorLimitExceeded) }
+	if pngType(data, typeOffset, 103, 65, 77, 65) { charge, e = pngMetadataGamma(metadata, data, dataOffset, count); ret charge, e }
+	if pngType(data, typeOffset, 99, 72, 82, 77) { charge, e = pngMetadataChromaticity(metadata, data, dataOffset, count); ret charge, e }
+	if pngType(data, typeOffset, 115, 82, 71, 66) { charge, e = pngMetadataSRGB(metadata, data, dataOffset, count); ret charge, e }
+	if pngType(data, typeOffset, 105, 67, 67, 80) { charge, e = pngMetadataICC(metadata, data, dataOffset, count, remaining); ret charge, e }
+	if pngType(data, typeOffset, 112, 72, 89, 115) { charge, e = pngMetadataPhysical(metadata, data, dataOffset, count); ret charge, e }
+	if pngType(data, typeOffset, 116, 73, 77, 69) { charge, e = pngMetadataTime(metadata, data, dataOffset, count); ret charge, e }
+	if pngType(data, typeOffset, 116, 69, 88, 116) { charge, e = pngMetadataText(metadata, data, dataOffset, count, false, false, remaining); ret charge, e }
+	if pngType(data, typeOffset, 122, 84, 88, 116) { charge, e = pngMetadataText(metadata, data, dataOffset, count, true, false, remaining); ret charge, e }
+	if pngType(data, typeOffset, 105, 84, 88, 116) { charge, e = pngMetadataText(metadata, data, dataOffset, count, false, true, remaining); ret charge, e }
+	if count > remaining - 4 { ret 0, error(pngErrorLimitExceeded) }
+	charge, e = pngMetadataRaw(metadata, data, typeOffset, dataOffset, count, afterData)
+	ret charge, e
+}
+
+fn pngAppendChunkString(out:[]byte, kind:string, payload:[]byte) []byte, error
+{
+	typeBytes = strbytes(kind)
+	if len(typeBytes) != 4 { ret out, error(pngErrorFormat) }
+	out = pngAppendChunk(out, int(typeBytes[0]), int(typeBytes[1]), int(typeBytes[2]), int(typeBytes[3]), payload)
+	ret out, nil
+}
+
+fn pngSafeAncillary(kind:string) bool
+{
+	data = strbytes(kind)
+	if len(data) != 4 { ret false }
+	for i = 0; i < 4; i += 1
+	{
+		if !pngLetter(int(data[i])) { ret false }
+	}
+	ret int(data[0]) >= 97 and int(data[0]) <= 122 and int(data[2]) >= 65 and int(data[2]) <= 90 and int(data[3]) >= 97 and int(data[3]) <= 122
+}
+
+fn pngAppendText(out:[]byte, entry:Text) []byte, error
+{
+	key = strbytes(entry.keyword)
+	if len(key) < 1 or len(key) > 79 { ret out, error(pngErrorFormat) }
+	for i = 0; i < len(key); i += 1
+	{
+		if key[i] == 0 or key[i] == 10 or key[i] == 13 or key[i] > 127 { ret out, error(pngErrorFormat) }
+	}
+	payload = bytes(0)
+	for i = 0; i < len(key); i += 1 { append(payload, key[i]) }
+	append(payload, 0); append(payload, 0); append(payload, 0)
+	language = strbytes(entry.language)
+	for i = 0; i < len(language); i += 1
+	{
+		if language[i] == 0 or language[i] > 127 { ret out, error(pngErrorFormat) }
+		append(payload, language[i])
+	}
+	append(payload, 0)
+	translated = strbytes(entry.translatedKeyword)
+	if !utf8.Valid(translated) { ret out, error(pngErrorFormat) }
+	for i = 0; i < len(translated); i += 1 { append(payload, translated[i]) }
+	append(payload, 0)
+	value = strbytes(entry.value)
+	if !utf8.Valid(value) { ret out, error(pngErrorFormat) }
+	for i = 0; i < len(value); i += 1 { append(payload, value[i]) }
+	out, e = pngAppendChunkString(out, "iTXt", payload)
+	ret out, e
+}
+
+fn pngAppendColourMetadata(out:[]byte, colour:ColourMetadata) []byte, error
+{
+	if colour == nil { ret out, nil }
+	if colour.sRGBIntent >= 0 and len(colour.iccProfile) != 0 { ret out, error(pngErrorFormat) }
+	if colour.chromaticity != nil
+	{
+		payload = bytes(32)
+		pngPut32(payload, 0, colour.chromaticity.whiteX); pngPut32(payload, 4, colour.chromaticity.whiteY)
+		pngPut32(payload, 8, colour.chromaticity.redX); pngPut32(payload, 12, colour.chromaticity.redY)
+		pngPut32(payload, 16, colour.chromaticity.greenX); pngPut32(payload, 20, colour.chromaticity.greenY)
+		pngPut32(payload, 24, colour.chromaticity.blueX); pngPut32(payload, 28, colour.chromaticity.blueY)
+		out, e = pngAppendChunkString(out, "cHRM", payload)
+		if e != nil { ret out, e }
+	}
+	if colour.gamma != 0
+	{
+		payload = bytes(4)
+		pngPut32(payload, 0, colour.gamma)
+		out, e = pngAppendChunkString(out, "gAMA", payload)
+		if e != nil { ret out, e }
+	}
+	if colour.sRGBIntent >= 0
+	{
+		if colour.sRGBIntent > 3 { ret out, error(pngErrorFormat) }
+		payload = bytes(1); payload[0] = pngByte(colour.sRGBIntent)
+		out, e = pngAppendChunkString(out, "sRGB", payload)
+		ret out, e
+	}
+	if len(colour.iccProfile) != 0
+	{
+		name = strbytes(colour.iccName)
+		if len(name) < 1 or len(name) > 79 { ret out, error(pngErrorFormat) }
+		for i = 0; i < len(name); i += 1
+		{
+			if name[i] == 0 or name[i] > 127 { ret out, error(pngErrorFormat) }
+		}
+		payload = bytes(0)
+		for i = 0; i < len(name); i += 1 { append(payload, name[i]) }
+		append(payload, 0); append(payload, 0)
+		compressed = zlib.Deflate(colour.iccProfile)
+		for i = 0; i < len(compressed); i += 1 { append(payload, compressed[i]) }
+		out, e = pngAppendChunkString(out, "iCCP", payload)
+		ret out, e
+	}
+	ret out, nil
+}
+
+// pngAppendMetadata emits typed metadata canonically before image data and
+// valid safe-to-copy raw ancillary chunks in their retained source phase.
+fn pngAppendMetadata(out:[]byte, metadata:Metadata, afterData:bool) []byte, error
+{
+	if metadata == nil { ret out, nil }
+	if !afterData
+	{
+		out, e = pngAppendColourMetadata(out, metadata.colour)
+		if e != nil { ret out, e }
+		if metadata.physical != nil
+		{
+			if metadata.physical.unit < 0 or metadata.physical.unit > 1 { ret out, error(pngErrorFormat) }
+			payload = bytes(9)
+			pngPut32(payload, 0, metadata.physical.x)
+			pngPut32(payload, 4, metadata.physical.y)
+			payload[8] = pngByte(metadata.physical.unit)
+			out, e = pngAppendChunkString(out, "pHYs", payload)
+			if e != nil { ret out, e }
+		}
+		if metadata.modified != nil
+		{
+			if metadata.modified.year < 0 or metadata.modified.year > 65535 or metadata.modified.month < 1 or metadata.modified.month > 12 or metadata.modified.day < 1 or metadata.modified.day > 31 or metadata.modified.hour < 0 or metadata.modified.hour > 23 or metadata.modified.minute < 0 or metadata.modified.minute > 59 or metadata.modified.second < 0 or metadata.modified.second > 60 { ret out, error(pngErrorFormat) }
+			payload = bytes(7)
+			payload[0] = pngByte(metadata.modified.year >> 8); payload[1] = pngByte(metadata.modified.year)
+			payload[2] = pngByte(metadata.modified.month); payload[3] = pngByte(metadata.modified.day)
+			payload[4] = pngByte(metadata.modified.hour); payload[5] = pngByte(metadata.modified.minute); payload[6] = pngByte(metadata.modified.second)
+			out, e = pngAppendChunkString(out, "tIME", payload)
+			if e != nil { ret out, e }
+		}
+		for entry = metadata.text
+		{
+			out, e = pngAppendText(out, entry)
+			if e != nil { ret out, e }
+		}
+	}
+	for chunk = metadata.ancillary
+	{
+		if chunk.afterData != afterData or !chunk.safeToCopy { continue }
+		if !pngSafeAncillary(chunk.type) { ret out, error(pngErrorFormat) }
+		out, e = pngAppendChunkString(out, chunk.type, chunk.data)
+		if e != nil { ret out, e }
+	}
+	ret out, nil
+}

@@ -1,0 +1,855 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn analyseTopLevel()
+	{
+		self.curModule = self.moduleName
+		if self.curModule == ""
+		{
+			self.curModule = "main"
+		}
+		self.regModule = self.curModule
+		// 'fn main' and top-level statements are mutually exclusive.
+		hasMain = false
+		_, mainSig = self.entryFunction()
+		if mainSig != nil
+		{
+			hasMain = true
+			if self.freestanding
+			{
+				self.error("'fn main' is not allowed in freestanding mode; provide the requested entry in startup assembly")
+			}
+			if len(mainSig.params) > 0
+			{
+				self.error("'fn main' must not take parameters")
+			}
+			if len(mainSig.typeParams) > 0
+			{
+				self.error("'fn main' must not have type parameters")
+			}
+			if len(mainSig.results) > 1 or (len(mainSig.results) == 1 and len(mainSig.resultNames) > 0 and mainSig.resultNames[0] != "int" and mainSig.resultNames[0] != "int64")
+			{
+				self.error("'fn main' must return int or nothing")
+			}
+		}
+		if hasMain and len(self.topLevelNodes) > 0
+		{
+			self.error("top-level statements are not allowed when 'fn main' is defined")
+		}
+		if self.freestanding and len(self.topLevelNodes) > 0
+		{
+			self.error("top-level statements are not allowed in freestanding mode")
+		}
+		self.analyseConsts()
+		self.validateClassInitialisers()
+		self.analyseGlobals()
+		self.pushScope()
+		if !hasMain and !self.freestanding and len(self.topLevelNodes) > 0
+		{
+			script = deferLoweredNode(N.Function, "", self.topLevelNodes[0])
+			script.tail = self.topLevelNodes
+			sig = new FnSig
+			sig.ownership = self.moduleOwnership
+			self.lowerUncapturedLoopDefers(script, "", sig, self.topLevelDeferPrelude)
+			self.topLevelNodes = script.tail
+		}
+		self.analyseStatements(self.topLevelNodes)
+		self.popScope()
+	}
+
+	// analyseGlobals resolves every module-level `var`'s type from its declared
+	// type or a constant initialiser, mirroring analyseConsts.
+	fn analyseGlobals()
+	{
+		for i = 0; i < len(self.moduleGlobals); i += 1
+		{
+			n = self.moduleGlobals[i]
+			self.globals[n.text] = new VarInfo(makeType(TK.Invalid), false)
+		}
+		pending = new([]Node)
+		for i = 0; i < len(self.moduleGlobals); i += 1 { append(pending, self.moduleGlobals[i]) }
+		for pass = 0; pass < len(self.moduleGlobals) + 1 and len(pending) > 0; pass += 1
+		{
+			progress = false
+			next = new([]Node)
+			for i = 0; i < len(pending); i += 1
+			{
+				n = pending[i]
+				info = self.globals[n.text]
+				if info.typ.kind != TK.Invalid
+				{
+					continue
+				}
+				savedMod = self.curModule
+				savedReg = self.regModule
+				self.curModule = self.globalModules[n.text]
+				self.regModule = self.globalModules[n.text]
+				t = self.globalType(n)
+				self.curModule = savedMod
+				self.regModule = savedReg
+				if t.kind != TK.Invalid
+				{
+					info.typ = t
+					self.globals[n.text] = info
+					progress = true
+				}
+				else { append(next, n) }
+			}
+			pending = next
+			if !progress
+			{
+				break
+			}
+		}
+		for i = 0; i < len(self.moduleGlobals); i += 1
+		{
+			n = self.moduleGlobals[i]
+			info = self.globals[n.text]
+			if info.typ.kind != TK.Invalid
+			{
+				// Annotate the node with its resolved type for the emitter.
+				n.text2 = self.typeKey(info.typ)
+			}
+		}
+	}
+
+	// globalType resolves one global's type from its declared type or value.
+	fn globalType(n:Node) SType
+	{
+		declared = ""
+		if len(n.extra) > 0
+		{
+			declared = n.extra[0].text
+		}
+		if len(n.parts) == 0
+		{
+			if declared == ""
+			{
+				self.error("global '" + n.text + "' requires a type or a value")
+				ret makeType(TK.Invalid)
+			}
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "' in global '" + n.text + "'")
+			}
+			initialiser = self.bindingDefaultInitialiser(n, t)
+			if initialiser != nil { append(n.parts, initialiser) }
+			ret t
+		}
+		if declared != ""
+		{
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "' in global '" + n.text + "'")
+			}
+			if !self.isConstantInitialiser(n.parts[0],true)
+			{
+				self.error("global '" + n.text + "' requires a constant value")
+				ret t
+			}
+			savedExpected = self.expectedType
+			self.expectedType = t
+			v = self.analyseExpr(n.parts[0])
+			self.expectedType = savedExpected
+			if !self.assignable(t, v, n.parts[0])
+			{
+				self.error("cannot initialise global '" + n.text + "' as " + typeName(t) + " with " + typeName(v))
+			}
+			ret t
+		}
+		if IsNilLiteral(n.parts[0])
+		{
+			self.error("global '" + n.text + "' requires a declared type for nil")
+			ret makeType(TK.Invalid)
+		}
+		if !self.isConstantInitialiser(n.parts[0],true)
+		{
+			self.error("global '" + n.text + "' requires a constant value")
+			ret makeType(TK.Invalid)
+		}
+		ret self.analyseExpr(n.parts[0])
+	}
+
+	// analyseConsts resolves every module const's type. Names are registered
+	// first so a const may reference a const declared later; the loop runs to a
+	// fixpoint so forward references resolve once their const has a type.
+	fn analyseConsts()
+	{
+		for i = 0; i < len(self.moduleConsts); i += 1
+		{
+			n = self.moduleConsts[i]
+			self.consts[n.text] = new VarInfo(makeType(TK.Invalid), true)
+		}
+		pending = new([]Node)
+		for i = 0; i < len(self.moduleConsts); i += 1 { append(pending, self.moduleConsts[i]) }
+		for pass = 0; pass < len(self.moduleConsts) + 1 and len(pending) > 0; pass += 1
+		{
+			progress = false
+			next = new([]Node)
+			for i = 0; i < len(pending); i += 1
+			{
+				n = pending[i]
+				info = self.consts[n.text]
+				if info.typ.kind != TK.Invalid
+				{
+					continue
+				}
+				savedMod = self.curModule
+				savedReg = self.regModule
+				savedSource = self.constantSource
+				savedLine = self.curLine
+				self.curModule = self.constModules[n.text]
+				self.regModule = self.constModules[n.text]
+				self.constantSource = n.source; self.curLine = n.line
+				deferred = false
+				if len(n.parts) > 0 and self.isConstantExpr(n.parts[0])
+				{ deferred = !self.constantDependenciesReady(n.parts[0]) }
+				if deferred { append(next, n) }
+				else
+				{
+					before = len(self.errors); t = self.constType(n)
+					if t.kind != TK.Invalid
+					{
+						info.typ = t
+						self.consts[n.text] = info
+					}
+					else if len(self.errors) == before { self.error("cannot determine type of constant '" + n.text + "'") }
+					// An attempted invalid initializer must not be retried on every
+					// pass: it already has a diagnostic, and cannot unblock a type.
+					progress = true
+				}
+				self.curModule = savedMod
+				self.regModule = savedReg
+				self.constantSource = savedSource; self.curLine = savedLine
+			}
+			pending = next
+			if !progress
+			{
+				break
+			}
+		}
+		for n = pending
+		{
+			path = n.source; if len(path) == 0 { path = self.primaryPath }
+			self.errorAt("constant '" + n.text + "' has unresolved or cyclic dependencies", path, n.line, 1, false)
+		}
+		for i = 0; i < len(self.moduleConsts); i += 1
+		{
+			n = self.moduleConsts[i]
+			info = self.consts[n.text]
+			if info.typ.kind != TK.Invalid
+			{
+				// Annotate the node with its resolved type for the emitter.
+				n.text2 = self.typeKey(info.typ)
+			}
+		}
+	}
+
+	// isConstantExpr binds constant references first. Inspect only value
+	// expressions here, excluding struct field names and declared type nodes.
+	fn constantDependenciesReady(n:Node) bool
+	{
+		if n.boundEnum != "" { ret true }
+		if n.kind == N.Name or n.kind == N.Member
+		{
+			info = self.consts[n.text]
+			ret info != nil and info.typ.kind != TK.Invalid
+		}
+		for part = n.parts { if !self.constantDependenciesReady(part) { ret false } }
+		if n.kind == N.New
+		{
+			for field = n.more { if !self.constantDependenciesReady(field.parts[1]) { ret false } }
+		}
+		ret true
+	}
+
+	// constType resolves one const's type from its declared type or value,
+	// validating the value is constant and assignable.
+	fn constType(n:Node) SType
+	{
+		declared = ""
+		if len(n.extra) > 0
+		{
+			declared = n.extra[0].text
+		}
+		if len(n.parts) == 0
+		{
+			if declared == ""
+			{
+				self.error("constant '" + n.text + "' requires a value")
+				ret makeType(TK.Invalid)
+			}
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "' in constant '" + n.text + "'")
+				ret t
+			}
+			// Both backends consume an initialiser, including for a typed zero.
+			// Resolve it here so forward references and folding see the same value.
+			zero = new Node(N.IntLit)
+			if t.kind == TK.Bool { zero.kind = N.BoolLit }
+			else if t.kind == TK.Float { zero.kind = N.FloatLit; zero.text = "0.0" }
+			else if t.kind == TK.Str { zero.kind = N.StringLit }
+			else if t.kind != TK.Int and t.kind != TK.UInt
+			{
+				self.error("constant '" + n.text + "' requires an explicit value for type '" + declared + "'")
+				ret makeType(TK.Invalid)
+			}
+			zero.source = n.source; zero.line = n.line
+			append(n.parts, zero)
+			ret t
+		}
+		if declared != ""
+		{
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "' in constant '" + n.text + "'")
+			}
+			if !self.isConstantExpr(n.parts[0])
+			{
+				self.error("constant '" + n.text + "' requires a constant value")
+				ret t
+			}
+			v = self.analyseExpr(n.parts[0])
+			if !self.assignable(t, v, n.parts[0])
+			{
+				self.error("cannot initialise constant '" + n.text + "' as " + typeName(t) + " with " + typeName(v))
+			}
+			if t.kind == TK.Struct and !self.isPlainStruct(t.name)
+			{
+				self.error("constant '" + n.text + "' cannot be a class instance")
+			}
+			ret t
+		}
+		if !self.isConstantExpr(n.parts[0])
+		{
+			self.error("constant '" + n.text + "' requires a constant value")
+			ret makeType(TK.Invalid)
+		}
+		ret self.analyseExpr(n.parts[0])
+	}
+	// isConstantExpr reports whether a node is syntactically a compile-time
+	// constant: literals, list and struct literals with constant elements,
+	// arithmetic on constants, and references to other consts.
+	fn isConstantExpr(n:Node) bool
+	{
+		ret self.isConstantInitialiser(n,false)
+	}
+
+	// Mutable globals may contain typed nil slots. Keep the existing const
+	// expression policy separate, including its scalar folding requirements.
+	fn isConstantInitialiser(n:Node, allowNil:bool) bool
+	{
+		if n.kind == N.NilLit { ret allowNil }
+		if n.kind == N.Group and len(n.parts) == 1 { ret self.isConstantInitialiser(n.parts[0],allowNil) }
+		if n.kind == N.IntLit or n.kind == N.FloatLit or n.kind == N.StringLit or n.kind == N.BoolLit or n.kind == N.RuneLit
+		{
+			ret true
+		}
+		if n.kind == N.Name
+		{
+			self.bindConstant(n, self.curModule)
+			_, isConst = self.consts[n.text]
+			ret isConst
+		}
+		if n.kind == N.Member
+		{
+			enumKey = self.enumReferenceKey(n)
+			if enumKey != ""
+			{
+				self.bindEnumMember(n, enumKey)
+				ret n.boundEnum != ""
+			}
+			// A qualified pkg.Const reference.
+			if len(n.parts) > 0 and n.parts[0].kind == N.Name
+			{
+				pkg = n.parts[0].text
+				if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg))
+				{
+					self.bindConstant(n, pkg)
+					_, isConst = self.consts[n.text]
+					ret isConst
+				}
+			}
+			ret false
+		}
+		if n.kind == N.Unary
+		{
+			ret self.isConstantExpr(n.parts[0])
+		}
+		if n.kind == N.Binary
+		{
+			ret self.isConstantExpr(n.parts[0]) and self.isConstantExpr(n.parts[1])
+		}
+		if n.kind == N.List
+		{
+			for i = 0; i < len(n.parts); i += 1
+			{
+				if !self.isConstantInitialiser(n.parts[i],allowNil)
+				{
+					ret false
+				}
+			}
+			ret true
+		}
+		if n.kind == N.New
+		{
+			for i = 0; i < len(n.parts); i += 1
+			{
+				if !self.isConstantInitialiser(n.parts[i],allowNil)
+				{
+					ret false
+				}
+			}
+			for i = 0; i < len(n.more); i += 1
+			{
+				if !self.isConstantInitialiser(n.more[i].parts[1],allowNil)
+				{
+					ret false
+				}
+			}
+			ret true
+		}
+		ret false
+	}
+
+	fn isPlainStruct(name:string) bool
+	{
+		info, hasInfo = self.structs[name]
+		if !hasInfo
+		{
+			ret false
+		}
+		ret !info.isClass and !info.isUnion
+	}
+	fn cAbiContainsVariant(t:SType, seen:[]string) bool
+	{
+		if t.kind != TK.Struct { ret false }
+		info, hasInfo = self.structs[t.name]
+		if !hasInfo { ret false }
+		if info.isVariant { ret true }
+		if info.isClass or info.isUnion { ret false }
+		for name = seen { if name == t.name { ret false } }
+		path = new([]string)
+		for name = seen { append(path, name) }
+		append(path, t.name)
+		for field = info.fields
+		{
+			if self.cAbiContainsVariant(field.typ, path) { ret true }
+		}
+		ret false
+	}
+	fn containsPlain(structName:string, target:string, chain:[]string) bool
+	{
+		for i = 0; i < len(chain); i += 1
+		{
+			if chain[i] == structName
+			{
+				ret false
+			}
+		}
+		append(chain, structName)
+		info = self.structs[structName]
+		if info == nil
+		{
+			ret false
+		}
+		for i = 0; i < len(info.fields); i += 1
+		{
+			ftName = info.fieldNames[i]
+			if !self.isPlainStruct(ftName)
+			{
+				continue
+			}
+			if ftName == target
+			{
+				ret true
+			}
+			if self.containsPlain(ftName, target, chain)
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	fn checkPlainStructRecursion()
+	{
+		// Use declaration order here instead of iterating the struct map. The
+		// bootstrap compiler and the self-hosted compiler must observe the same
+		// validation set even while map storage is being initialised.
+		for structIndex = 0; structIndex < len(self.structOrder); structIndex += 1
+		{
+			name = self.structOrder[structIndex]
+			info = self.structs[name]
+			if !self.isPlainStruct(name)
+			{
+				continue
+			}
+			for i = 0; i < len(info.fields); i += 1
+			{
+				ftName = info.fieldNames[i]
+				if !self.isPlainStruct(ftName)
+				{
+					continue
+				}
+				chain = new([]string)
+				if self.containsPlain(ftName, name, chain)
+				{
+					self.error("struct " + name + " recursively contains itself through " + ftName)
+				}
+			}
+		}
+	}
+	fn analyseAll()
+	{
+		self.checkPlainStructRecursion()
+		self.analyseTopLevel()
+		for i = 0; i < len(self.functionOrder); i += 1
+		{
+			name = self.functionOrder[i]
+			n = self.functionNodes[name]
+			sig = self.functions[name]
+			if sig == nil or sig.isExtern or len(sig.typeParams) > 0
+			{
+				// Generic functions are analysed when they are instantiated.
+				continue
+			}
+			self.analyseFunction(name, n, "", sig)
+		}
+		for i = 0; i < len(self.structOrder); i += 1
+		{
+			name = self.structOrder[i]
+			mlist = self.methodNodes[name]
+			for j = 0; j < len(mlist); j += 1
+			{
+				m = mlist[j]
+				self.analyseFunction(m.text, m, name, self.structs[name].methods[m.text])
+			}
+		}
+	}
+	// Nested bodies must not replace the enclosing function's analysis state.
+	fn analyseNestedFunction(name:string, n:Node, receiver:string, sig:FnSig)
+	{
+		savedScopes = self.scopes
+		savedManualDefers = self.manualDeferredPaths
+		savedManualDeferScopes = self.manualDeferredPathScopes
+		savedManualDeferConditions = self.manualDeferredPathConditions
+		savedManualPredicate = self.trackManualDeferredPredicate
+		savedManualFloor = self.manualOwnershipScopeFloor
+		savedManualBorrowOwners = self.manualDeferredBorrowOwners
+		savedEdges = self.strongEdges
+		savedFunction = self.functionScope
+		savedResults = self.currentResults
+		savedResultNames = self.currentResultNames
+		savedParameterNames = self.currentParameterNames
+		savedReturns = self.currentReturns
+		savedFlow = self.flowContinues
+		savedOwnership = self.currentOwnership
+		savedUnsafe = self.currentUnsafe
+		savedSource = self.currentSource
+		savedLine = self.curLine
+		savedExpected = self.expectedType
+		savedPooled = self.inPooled
+		savedPools = self.poolNames
+		savedLoop = self.loopDepth
+		savedModule = self.curModule
+		savedReg = self.regModule
+		self.loopDepth = 0
+		self.expectedType = makeType(TK.Invalid)
+		self.analyseFunction(name, n, receiver, sig)
+		self.scopes = savedScopes
+		self.manualDeferredPaths = savedManualDefers
+		self.manualDeferredPathScopes = savedManualDeferScopes
+		self.manualDeferredPathConditions = savedManualDeferConditions
+		self.trackManualDeferredPredicate = savedManualPredicate
+		self.manualOwnershipScopeFloor = savedManualFloor
+		self.manualDeferredBorrowOwners = savedManualBorrowOwners
+		self.strongEdges = savedEdges
+		self.functionScope = savedFunction
+		self.currentResults = savedResults
+		self.currentResultNames = savedResultNames
+		self.currentParameterNames = savedParameterNames
+		self.currentReturns = savedReturns
+		self.flowContinues = savedFlow
+		self.currentOwnership = savedOwnership
+		self.currentUnsafe = savedUnsafe
+		self.currentSource = savedSource
+		self.curLine = savedLine
+		self.expectedType = savedExpected
+		self.inPooled = savedPooled
+		self.poolNames = savedPools
+		self.loopDepth = savedLoop
+		self.curModule = savedModule
+		self.regModule = savedReg
+	}
+
+	fn analyseFunction(name:string, n:Node, receiver:string, sig:FnSig)
+	{
+		previousFunctionErrorBaseline = self.functionErrorBaseline
+		self.functionErrorBaseline = len(self.errors)
+		self.curLine = n.line
+		self.trackManualDeferredPredicate = false
+		self.curModule = sig.module
+		if self.curModule == ""
+		{
+			self.curModule = "main"
+		}
+		self.regModule = self.curModule
+		self.scopes = new([]map[string]VarInfo)
+		self.manualDeferredPaths = self.emptyManualDeferredPaths()
+		self.manualDeferredPathScopes = self.emptyManualDeferredPathScopes()
+		self.manualDeferredPathConditions = self.emptyManualDeferredPathConditions()
+		self.manualDeferredBorrowOwners = new(map[string]bool)
+		self.manualOwnershipScopeFloor = 0
+		self.strongEdges = new(map[string][]string)
+		self.pushScope()
+		self.functionScope = true
+		self.currentResults = new([]SType)
+		self.currentResultNames = sig.resultNames
+		self.currentParameterNames = new([]string)
+		if receiver != "" { append(self.currentParameterNames, "self") }
+		for i = 0; i < len(sig.paramNames); i += 1 { append(self.currentParameterNames, n.extra[i].text) }
+		self.currentReturns = false
+		self.flowContinues = true
+		self.currentOwnership = sig.ownership
+		self.currentUnsafe = sig.unsafe
+		self.currentSource = sig.source
+		if len(self.currentSource) == 0 { self.currentSource = n.source }
+		self.inPooled = false
+		self.poolNames = new([]string)
+		// Synthesised closure/fnref invoke methods carry canonical (already
+		// qualified) parameter types, so the @inc qualification gate would
+		// flag them falsely.
+		synthesized = StrHasPrefix(receiver, "__")
+		for i = 0; i < len(sig.results); i += 1
+		{
+			if len(sig.resultNames) > i and StrHasPrefix(sig.resultNames[i], "weak:")
+			{
+				self.error("weak references are only allowed on fields, not return values")
+			}
+			if len(sig.resultNames) > i and !synthesized
+			{
+				self.checkBareTypeRef(sig.resultNames[i])
+			}
+			append(self.currentResults, sig.results[i])
+		}
+		if receiver != ""
+		{
+			receiverVariable = new VarInfo(new SType(TK.Struct, 0, receiver), true)
+			receiverVariable.borrowReturnSource = "self"
+			self.declareVariable("self", receiverVariable)
+			// Closure invoke methods read their captures through self fields.
+			if name == "invoke"
+			{
+				info, hasInfo = self.structs[receiver]
+				if hasInfo
+				{
+					for i = 0; i < len(info.fields); i += 1
+					{
+						self.declareVariable(info.fields[i].name, new VarInfo(info.fields[i].typ, false))
+						capture = self.deferCaptureValues[receiver + "/" + info.fields[i].name]
+						if capture != nil
+						{
+							self.findVariable(info.fields[i].name).deferValue = self.cloneVariable(capture)
+						}
+					}
+				}
+			}
+		}
+		for i = 0; i < len(sig.params); i += 1
+		{
+			if len(sig.paramNames) > i and StrHasPrefix(sig.paramNames[i], "weak:")
+			{
+				self.error("weak references are only allowed on fields, not parameters")
+			}
+			if len(sig.paramNames) > i and !synthesized
+			{
+				self.checkBareTypeRef(sig.paramNames[i])
+			}
+			parameter = new VarInfo(sig.params[i], false)
+			parameter.borrowReturnSource = n.extra[i].text
+			parameter.owned = sig.params[i].ownership == "take:"
+			parameter.unique = parameter.owned
+			parameter.declarationSource = self.currentSource
+			parameter.declarationLine = n.extra[i].line
+			if parameter.declarationLine == 0 { parameter.declarationLine = n.line }
+			self.declareVariable(n.extra[i].text, parameter)
+			if sig.params[i].ownership == "sync:"
+			{
+				unqualified = sig.params[i]
+				unqualified.ownership = ""
+				if !self.mutableType(unqualified) { self.error("sync qualifier requires a mutable managed type") }
+			}
+			if sig.params[i].ownership == "shared:" and !self.managedType(sig.params[i]) { self.error("shared qualifier requires a managed reference type") }
+		}
+		if sig.naked
+		{
+			if len(sig.params) > 0 or len(sig.results) > 0
+			{
+				self.error("@naked functions may not use parameters or return values")
+			}
+			for i = 0; i < len(n.tail); i += 1
+			{
+				stmt = n.tail[i]
+				if stmt.kind != N.ExprStmt or len(stmt.parts) != 1 or stmt.parts[0].kind != N.Call or !isRawPrimitive(stmt.parts[0].text)
+				{
+					self.error("@naked functions may only contain raw privileged operations")
+				}
+			}
+		}
+		self.lowerUncapturedLoopDefers(n, receiver, sig, nil)
+		self.analyseStatements(n.tail)
+		if sig.noreturn
+		{
+			if self.currentReturns { self.error("@noreturn function may not return") }
+			if self.flowContinues { self.error("@noreturn function must not fall through") }
+		}
+		if sig.ownership == "manual" and (self.flowContinues or !self.currentReturns)
+		{
+			if self.flowContinues { self.checkManualFallthroughOwnership() }
+			else
+			{
+				root = self.scopes[0]
+				for variableName, variable = root
+				{
+					if variable.owned and !variable.moved and !ManualImplicitStorageType(variable.typ)
+					{
+						self.error("owned value '" + variableName + "' is not destroyed in manual function")
+					}
+					self.checkManualCoroutineCompletion(variableName, variable)
+				}
+			}
+		}
+		self.popScope()
+		if len(self.currentResults) > 0 and !self.currentReturns
+		{
+			self.error("function '" + name + "' must return " + self.currentResults.len().str() + " values")
+		}
+		self.functionErrorBaseline = previousFunctionErrorBaseline
+	}
+}
+	// constantIntValue folds a constant integer expression (literals,
+	// arithmetic, const references) to its int64 value, mirroring the runtime's
+	// int64 arithmetic including wrap-around.
+	fn constantIntValue(a:Analyzer, n:Node) int64, bool
+	{
+		if n.kind == N.IntLit
+		{
+			ret n.value, true
+		}
+		if n.kind == N.Name
+		{
+			cn = a.constNodes[n.text]
+			if cn == nil or len(cn.parts) == 0
+			{
+				ret 0, false
+			}
+			v, ok = constantIntValue(a, cn.parts[0])
+			ret v, ok
+		}
+		if n.kind == N.Member and len(n.parts) > 0 and n.parts[0].kind == N.Name
+		{
+			pkg = n.parts[0].text
+			if a.findVariable(pkg) == nil and (pkg == a.moduleName or a.moduleLoaded(pkg))
+			{
+				cn = a.constNodes[n.text]
+				if cn != nil and len(cn.parts) > 0
+				{
+					v, ok = constantIntValue(a, cn.parts[0])
+			ret v, ok
+				}
+			}
+			ret 0, false
+		}
+		if n.kind == N.Unary and len(n.parts) > 0
+		{
+			v, ok = constantIntValue(a, n.parts[0])
+			if !ok
+			{
+				ret 0, false
+			}
+			if n.text == "-"
+			{
+				ret -v, true
+			}
+			if n.text == "~"
+			{
+				// Bitwise not equals -1 - v in two's complement.
+				ret -1 - v, true
+			}
+			if n.text == "!"
+			{
+				if v == 0
+				{
+					ret 1, true
+				}
+				ret 0, true
+			}
+			ret 0, false
+		}
+		if n.kind == N.Binary and len(n.parts) == 2
+		{
+			l, lok = constantIntValue(a, n.parts[0])
+			r, rok = constantIntValue(a, n.parts[1])
+			if !lok or !rok
+			{
+				ret 0, false
+			}
+			if n.text == "+"
+			{
+				ret l + r, true
+			}
+			if n.text == "-"
+			{
+				ret l - r, true
+			}
+			if n.text == "*"
+			{
+				ret l * r, true
+			}
+			if n.text == "/"
+			{
+				if r == 0
+				{
+					ret 0, false
+				}
+				ret l / r, true
+			}
+			if n.text == "%"
+			{
+				if r == 0
+				{
+					ret 0, false
+				}
+				ret l % r, true
+			}
+			if n.text == "&"
+			{
+				ret l & r, true
+			}
+			if n.text == "|"
+			{
+				ret l | r, true
+			}
+			if n.text == "^"
+			{
+				ret l ^ r, true
+			}
+			if n.text == "<<"
+			{
+				ret l << r, true
+			}
+			if n.text == ">>"
+			{
+				ret l >> r, true
+			}
+			ret 0, false
+		}
+		ret 0, false
+	}

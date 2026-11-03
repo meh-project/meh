@@ -1,0 +1,668 @@
+@inc test
+@inc object/dwarf
+
+fn dwarfBytes(values:[]int64) []byte
+{
+	result = bytes(len(values)); for i, value = values { result[i] = byte(value) }; ret result
+}
+
+fn dwarfFixture(abbrev:[]int64, payload:[]int64, bigEndian:bool, wide:bool, version:int64) dwarf.Sections
+{
+	s = new dwarf.Sections; s.bigEndian = bigEndian; s.abbrev = dwarfBytes(abbrev)
+	body = dwarfBytes([version, 0]); if bigEndian { body = dwarfBytes([0, version]) }
+	width:int64 = 4; if wide { width = 8 }
+	if version == 5 { append(body, byte(1)); append(body, byte(8)) }
+	for i = 0; i < width; i += 1 { append(body, byte(0)) }
+	if version < 5 { append(body, byte(8)) }
+	for value = payload { append(body, byte(value)) }
+	s.info = bytes(4)
+	if wide { s.info = dwarfBytes([255,255,255,255,0,0,0,0,0,0,0,0]) }
+	for i = 0; i < width; i += 1
+	{
+		at = i; if bigEndian { at = width - 1 - i }; if wide { at += 4 }
+		s.info[at] = byte(len(body) >> (i * 8))
+	}
+	for value = body { append(s.info, value) }; ret s
+}
+
+fn testDwarfFormsAndBounds(t:test.Tester)
+{
+	// A compile-unit root with high-bit addresses, negative constants,
+	// implicit constants, inline strings, indirect data and nonzero flags.
+	abbrev = [1,17,0,17,1,28,13,19,33,121,3,8,63,12,11,22,0,0,0]
+	payload = [1,255,255,255,255,255,255,255,255,127,110,97,109,101,0,255,11,42]
+	for bigEndian = [false, true]
+	{
+		s = dwarfFixture(abbrev, payload, bigEndian, false, 5)
+		info, e = dwarf.DecodeInfo(s)
+		t.expect(e == nil and info != nil, "decode endian forms")
+		if e != nil or info == nil { continue }
+		a = info.units[0].entries[0].attributes
+		t.expect(a[0].value == ~uint64(0) and a[1].signedValue == -1 and a[2].signedValue == -7, "full-width address and signed constants")
+		t.expect(a[3].text == "name" and a[4].value == 255 and a[5].value == 42 and a[5].form == 11 and a[5].declaredForm == 22, "strings, nonzero flags and indirect form")
+		for length = 1; length < len(s.info); length += 1
+		{
+			copy = new dwarf.Sections; copy.abbrev = s.abbrev; copy.info = s.info[0:length]; copy.bigEndian = bigEndian
+			model, problem = dwarf.DecodeInfo(copy)
+			t.expect(problem != nil and model == nil, "reject truncated unit without partial result")
+		}
+		bounded, problem = dwarf.DecodeInfoLimit(s, 1)
+		t.expect(problem != nil and bounded == nil, "combined record bound")
+	}
+	for bigEndian = [false, true] { for version = [2,3,4,5]
+	{
+		wide = dwarfFixture([1,17,0,0,0,0], [1], bigEndian, true, version)
+		info, e = dwarf.DecodeInfo(wide)
+		t.expect(e == nil and info != nil and info.units[0].offsetSize == 8 and info.units[0].version == version, "DWARF64 unit header in both byte orders")
+	} }
+	for payload = [[0], [2], [1,0,0], [1,128,128,128,128,128,128,128,128,128,2]]
+	{
+		s = dwarfFixture([1,17,0,3,15,0,0,0], payload, false, false, 4)
+		model, problem = dwarf.DecodeInfo(s)
+		t.expect(problem != nil and model == nil, "reject malformed DIE/ULEB without partial model")
+	}
+	for abbrev = [[1,17,2,0,0,0], [1,17,0,3,0,0,0,0], [1,17,0,0,0,1,17,0,0,0,0], [1,17,1,0,0,0]]
+	{
+		s = dwarfFixture(abbrev, [1], false, false, 4)
+		model, problem = dwarf.DecodeInfo(s)
+		t.expect(problem != nil and model == nil, "reject malformed abbreviations and unclosed tree")
+	}
+	model, problem = dwarf.DecodeInfoLimit(new dwarf.Sections, -1)
+	t.expect(problem != nil and model == nil, "reject negative record limit")
+	model, problem = dwarf.DecodeInfo(nil)
+	t.expect(problem != nil and model == nil, "reject nil input")
+	model, problem = dwarf.DecodeInfoLimit(new dwarf.Sections, 0)
+	t.expect(problem == nil and model != nil and len(model.units) == 0, "empty payload requires no records")
+}
+
+fn testDwarfReferencesAndSignedLimits(t:test.Tester)
+{
+	for target = [0,1,10,12,127]
+	{
+		s = dwarfFixture([1,17,0,73,17,0,0,0], [1,target], false, false, 4)
+		model, e = dwarf.DecodeInfo(s)
+		t.expect(e != nil and model == nil, "reject reference into header, operand or outside unit")
+	}
+	s = dwarfFixture([1,17,0,73,17,0,0,0], [1,11], false, false, 4)
+	info, e = dwarf.DecodeInfo(s)
+	t.expect(e == nil and info != nil and info.units[0].entries[0].attributes[0].value == 11, "resolve unit-relative reference to DIE boundary")
+	for last = [0,127]
+	{
+		payload = [1,128,128,128,128,128,128,128,128,128,last]
+		if last == 0 { payload = [1,255,255,255,255,255,255,255,255,255,0] }
+		s = dwarfFixture([1,17,0,28,13,0,0,0], payload, false, false, 4)
+		info, e = dwarf.DecodeInfo(s)
+		t.expect(e == nil and info != nil, "decode signed 64-bit boundary")
+		if e == nil and info != nil
+		{
+			expected:int64 = 9223372036854775807; if last == 127 { expected = -9223372036854775807 - 1 }
+			t.expect(info.units[0].entries[0].attributes[0].signedValue == expected, "retain signed boundary")
+		}
+	}
+	for last = [1,126,128,255]
+	{
+		s = dwarfFixture([1,17,0,28,13,0,0,0], [1,128,128,128,128,128,128,128,128,128,last], false, false, 4)
+		model, e = dwarf.DecodeInfo(s); t.expect(e != nil and model == nil, "reject overflowing or continued ten-byte SLEB")
+	}
+}
+
+fn dwarfIndexFixture() dwarf.Sections
+{
+	s = dwarfFixture([1,17,0,3,37,114,23,17,41,115,23,0,0,0], [1,0,8,0,0,0,0,8,0,0,0], false, false, 5)
+	s.strings = dwarfBytes([117,110,105,116,0])
+	s.stringOffsets = dwarfBytes([8,0,0,0,5,0,0,0,0,0,0,0])
+	s.addresses = dwarfBytes([12,0,0,0,5,0,8,0,255,255,255,255,255,255,255,255])
+	ret s
+}
+
+fn testDwarfIndexedContributions(t:test.Tester)
+{
+	s = dwarfIndexFixture(); info, e = dwarf.DecodeInfo(s)
+	t.expect(e == nil and info != nil, "resolve indexes whose bases follow their uses")
+	if e == nil and info != nil
+	{
+		a = info.units[0].entries[0].attributes
+		t.expect(a[0].text == "unit" and a[0].indexed and a[0].index == 0 and a[2].value == ~uint64(0), "indexed string and full-width address")
+	}
+	for damage = 0; damage < 7; damage += 1
+	{
+		s = dwarfIndexFixture()
+		if damage == 0 { s.info[13] = 1 }
+		if damage == 1 { s.info[18] = 1 }
+		if damage == 2 { s.info[14] = 7 }
+		if damage == 3 { s.stringOffsets[8] = 6 }
+		if damage == 4 { s.stringOffsets[4] = 4 }
+		if damage == 5 { s.stringOffsets[0] = 7 }
+		if damage == 6 { s.addresses[6] = 4 }
+		model, problem = dwarf.DecodeInfo(s)
+		t.expect(problem != nil and model == nil, "reject indexed contribution bounds, bases, headers and widths")
+	}
+	s = dwarfFixture([1,17,0,0,0,0], [1], false, false, 4)
+	count = len(s.info); for i = 0; i < count; i += 1 { append(s.info, s.info[i]) }
+	info, e = dwarf.DecodeInfoLimit(s, 5)
+	t.expect(e == nil and info != nil and len(info.units) == 2, "share abbreviation sets across units within combined bound")
+	model, problem = dwarf.DecodeInfoLimit(s, 4)
+	t.expect(problem != nil and model == nil, "bound repeated units despite shared abbreviations")
+}
+
+fn dwarfNumber(data:[]byte, value:uint64, width:int64, bigEndian:bool)
+{
+	for i = 0; i < width; i += 1
+	{
+		shift = i; if bigEndian { shift = width - 1 - i }
+		append(data, byte(value >> uint64(shift * 8)))
+	}
+}
+
+fn dwarfLineFixture(program:[]int64, version:int64, bigEndian:bool, wide:bool, extra:bool) dwarf.Sections
+{
+	s = new dwarf.Sections; s.addressSize = 8; s.bigEndian = bigEndian
+	header = dwarfBytes([1]); if version >= 4 { append(header, byte(1)) }
+	base:int64 = 13; if extra { base = 14 }
+	for value = [1,251,14,base,0,1,1,1,1,0,0,0,1,0,0,1] { append(header, byte(value)) }
+	if extra { append(header, byte(1)) }
+	if version < 5
+	{
+		for value = [115,114,99,0,0,109,97,105,110,46,109,101,104,0,1,0,0,0] { append(header, byte(value)) }
+	}
+	else
+	{
+		for value = [1,1,8,1,115,114,99,0,3,1,8,2,11,5,30,1,109,97,105,110,46,109,101,104,0,0] { append(header, byte(value)) }
+		for i = 0; i < 16; i += 1 { append(header, byte(i)) }
+	}
+	body = bytes(0); dwarfNumber(body, uint64(version), 2, bigEndian)
+	if version == 5 { append(body, byte(8)); append(body, byte(0)) }
+	width:int64 = 4; if wide { width = 8 }
+	dwarfNumber(body, uint64(len(header)), width, bigEndian)
+	for value = header { append(body, value) }
+	if version == 5 { append(body, byte(4)); append(body, byte(0)) }
+	for value = program { append(body, byte(value)) }
+	s.lines = bytes(0); if wide { dwarfNumber(s.lines, 0xffffffff, 4, bigEndian) }
+	dwarfNumber(s.lines, uint64(len(body)), width, bigEndian)
+	for value = body { append(s.lines, value) }; ret s
+}
+
+fn testDwarfLineFormatsAndState(t:test.Tester)
+{
+	program = [0,9,2,0,0,0,0,0,0,0,0,5,7,7,10,11,12,3,0,2,4,9,1,2,4,3,2,1,0,1,1]
+	for bigEndian = [false,true] { for wide = [false,true] { for version = [2,3,4,5]
+	{
+		s = dwarfLineFixture(program, version, bigEndian, wide, false)
+		info, e = dwarf.Decode(s)
+		t.expect(e == nil and info != nil and len(info.lineTables) == 1, "decode line versions, byte orders and formats")
+		if e != nil or info == nil { continue }
+		table = info.lineTables[0]; rows = table.rows
+		t.expect(len(rows) == 3 and rows[0].address == 0 and rows[1].address == 4 and rows[1].line == 3 and rows[2].endSequence, "line addresses, numbers and sequence end")
+		t.expect(rows[0].basicBlock and rows[0].prologueEnd and rows[0].epilogueBegin and rows[0].discriminator == 9 and rows[0].isa == 3, "line machine flags")
+		t.expect(!rows[1].basicBlock and !rows[1].prologueEnd and !rows[1].epilogueBegin and rows[1].discriminator == 0 and rows[1].isa == 3, "reset transient flags after row")
+		path, e = dwarf.SourceFile(table, uint64(table.fileBase), "/project")
+		t.expect(e == nil and path == "/project/src/main.meh", "source directory and file bases")
+		encoded, e = dwarf.SourceFile(table, uint64(table.fileBase), "/project/./part/..")
+		t.expect(e == nil and encoded == "/project/./part/../src/main.meh", "retain encoded dot components in public source paths")
+		if version == 5 { t.expect(len(table.files[0].md5) == 16 and table.files[0].md5[15] == 15, "version 5 MD5 contents") }
+		model, problem = dwarf.DecodeLimit(s, 1); t.expect(problem != nil and model == nil, "line instruction budget")
+	} } }
+}
+
+fn testDwarfLineOperationsAndErrors(t:test.Tester)
+{
+	s = dwarfLineFixture([2,2,1,2,2,1,8,1,9,2,0,1,0,1,1], 4, false, false, false)
+	s.lines[10] = 4; s.lines[11] = 3
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil, "decode VLIW operation advances")
+	if e == nil and info != nil
+	{
+		r = info.lineTables[0].rows
+		t.expect(len(r) == 5 and r[0].address == 0 and r[0].operation == 2 and r[1].address == 4 and r[1].operation == 1 and r[2].address == 28 and r[3].address == 30 and r[3].operation == 0, "operation pointer arithmetic and fixed PC reset")
+	}
+	s = dwarfLineFixture([13,127,0,3,128,66,67,1,0,1,1], 4, false, false, true)
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.lineTables[0].unknown) == 2, "retain unknown standard and extended encodings")
+	if e == nil and info != nil
+	{
+		u = info.lineTables[0].unknown
+		t.expect(len(u[0].data) == 2 and u[0].data[0] == 13 and len(u[1].data) == 5 and u[1].data[3] == 66, "exact unknown opcode bytes")
+	}
+	s = dwarfLineFixture([0,12,3,110,101,119,46,109,101,104,0,1,0,0,4,2,1,0,1,1], 4, false, false, false)
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.lineTables[0].files) == 2 and info.lineTables[0].rows[0].file == 2, "define file dynamically")
+	for program = [[1], [0,0], [0,2,1,0], [0,2,2,1], [4,9,1,0,1,1], [3,126,1,0,1,1], [0,9,2,255,255,255,255,255,255,255,255,2,1,1,0,1,1]]
+	{
+		s = dwarfLineFixture(program, 4, false, false, false)
+		model, problem = dwarf.Decode(s)
+		t.expect(problem != nil and model == nil, "reject missing end, malformed operands, bad files and arithmetic overflow")
+	}
+	for position = [10,11,14,15]
+	{
+		s = dwarfLineFixture([1,0,1,1], 4, false, false, false); s.lines[position] = 0
+		model, problem = dwarf.Decode(s)
+		t.expect(problem != nil and model == nil, "reject zero line machine parameters")
+	}
+	s = dwarfLineFixture([3,4,5,2,6,1,0,1,1,4,0,1,0,1,1], 5, false, false, false)
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.lineTables[0].rows) == 4, "multiple line sequences")
+	if e == nil and info != nil
+	{
+		r = info.lineTables[0].rows
+		t.expect(r[0].line == 5 and r[0].column == 2 and !r[0].statement and r[2].line == 1 and r[2].column == 0 and r[2].statement, "reset complete state after end sequence")
+	}
+	for length = 1; length < len(s.lines); length += 1
+	{
+		copy = new dwarf.Sections; copy.addressSize = 8; copy.lines = s.lines[0:length]
+		model, problem = dwarf.Decode(copy); t.expect(problem != nil and model == nil, "reject every truncated line prefix")
+	}
+}
+
+fn dwarfContribution(body:[]byte, wide:bool, bigEndian:bool) []byte
+{
+	result = bytes(0); width:int64 = 4
+	if wide { dwarfNumber(result, 0xffffffff, 4, bigEndian); width = 8 }
+	dwarfNumber(result, uint64(len(body)), width, bigEndian)
+	for value = body { append(result, value) }; ret result
+}
+
+fn dwarfListFixture(location:bool, version:int64, addressSize:int64, wide:bool, bigEndian:bool, indexed:bool) dwarf.Sections
+{
+	width:int64 = 4; if wide { width = 8 }
+	modern = version == 5; name:int64 = 85; listBase:int64 = 116; form:int64 = 23
+	if location { name = 2; listBase = 140 }
+	if version < 4 { form = 6; if wide { form = 7 } }
+	if indexed { form = 35; if location { form = 34 } }
+	abbrev = [1,17,0,17,1,name,form,115,23]
+	if listBase > 127 { append(abbrev, (listBase & 127) | 128); append(abbrev, listBase >> 7) } else { append(abbrev, listBase) }
+	for value = [23,0,0,0] { append(abbrev, value) }
+	payload = dwarfBytes([1]); dwarfNumber(payload, 0x1000, addressSize, bigEndian)
+	base:int64 = 12; if wide { base = 20 }
+	if indexed { append(payload, byte(0)) }
+	else { offset:int64 = 0; if modern { offset = base + width }; dwarfNumber(payload, uint64(offset), width, bigEndian) }
+	addressBase:int64 = 8; if wide { addressBase = 16 }
+	dwarfNumber(payload, uint64(addressBase), width, bigEndian); dwarfNumber(payload, uint64(base), width, bigEndian)
+	values = new([]int64); for value = payload { append(values, int64(value)) }
+	s = dwarfFixture(abbrev, values, bigEndian, wide, version); s.addressSize = addressSize
+	addressField:int64 = 10
+	if modern { addressField = 7 }
+	if wide { addressField = 22; if modern { addressField = 15 } }
+	s.info[addressField] = byte(addressSize)
+	program = bytes(0)
+	if modern
+	{
+		for value = [1,0,4,2,6] { append(program, byte(value)) }
+		if location { for value = [1,80] { append(program, byte(value)) } }
+		for value = [2,1,2] { append(program, byte(value)) }; if location { for value = [1,81] { append(program, byte(value)) } }
+		for value = [3,2,3] { append(program, byte(value)) }; if location { for value = [1,82] { append(program, byte(value)) } }
+		code:int64 = 5; if location { code = 6 }; append(program, byte(code)); dwarfNumber(program, 0x3000, addressSize, bigEndian)
+		for value = [4,1,4] { append(program, byte(value)) }; if location { for value = [1,83] { append(program, byte(value)) } }
+		code = 6; if location { code = 7 }; append(program, byte(code)); dwarfNumber(program, 0x4000, addressSize, bigEndian); dwarfNumber(program, 0x4010, addressSize, bigEndian)
+		if location { for value = [1,84] { append(program, byte(value)) } }
+		code = 7; if location { code = 8 }; append(program, byte(code)); dwarfNumber(program, 0x5000, addressSize, bigEndian); append(program, byte(5))
+		if location { for value = [1,85,5,1,86] { append(program, byte(value)) } }; append(program, byte(0))
+		body = bytes(0); dwarfNumber(body, 5, 2, bigEndian); append(body, byte(addressSize)); append(body, byte(0)); dwarfNumber(body, 1, 4, bigEndian)
+		dwarfNumber(body, uint64(width), width, bigEndian); for value = program { append(body, value) }
+		data = dwarfContribution(body, wide, bigEndian); if location { s.locationLists = data } else { s.rangeLists = data }
+		addresses = bytes(0); dwarfNumber(addresses, 5, 2, bigEndian); append(addresses, byte(addressSize)); append(addresses, byte(0))
+		for value = [0x2000,0x2010,0x2020] { dwarfNumber(addresses, uint64(value), addressSize, bigEndian) }
+		s.addresses = dwarfContribution(addresses, wide, bigEndian)
+	}
+	else
+	{
+		for pair = [[1,3],[-1,0x2000],[2,6],[16,32],[-1,0x3000],[1,4],[0,0]]
+		{
+			first = uint64(pair[0]); if pair[0] == -1 and addressSize == 4 { first = 0xffffffff }
+			dwarfNumber(program, first, addressSize, bigEndian); dwarfNumber(program, uint64(pair[1]), addressSize, bigEndian)
+			if location and pair[0] != -1 and pair[1] != 0 { dwarfNumber(program, 1, 2, bigEndian); append(program, byte(80)) }
+		}
+		if location { s.locations = program } else { s.ranges = program }
+	}
+	ret s
+}
+
+fn testDwarfRangeAndLocationLists(t:test.Tester)
+{
+	for location = [false,true] { for bigEndian = [false,true] { for wide = [false,true] { for addressSize = [4,8]
+	{
+		for indexed = [false,true]
+		{
+			s = dwarfListFixture(location, 5, addressSize, wide, bigEndian, indexed)
+			info, e = dwarf.Decode(s)
+			t.expect(e == nil and info != nil and len(info.lists) == 1, "version 5 list formats, pointers and indexes")
+			if e != nil or info == nil { continue }
+			r = info.lists[0].entries
+			t.expect(r[1].start == 0x2002 and r[1].end == 0x2006 and r[2].start == 0x2010 and r[2].end == 0x2020 and r[3].end == 0x2023, "indexed base, indexed endpoints and indexed start/length")
+			t.expect(r[5].start == 0x3001 and r[5].end == 0x3004 and r[6].start == 0x4000 and r[6].end == 0x4010 and r[7].end == 0x5005, "absolute bases, endpoints and start/length")
+			if location { t.expect(r[8].role == "default" and r[8].expression[0] == 86 and r[1].expression[0] == 80, "default and bounded expression bytes") }
+		}
+		for version = [2,3,4]
+		{
+			s = dwarfListFixture(location, version, addressSize, wide, bigEndian, false)
+			info, e = dwarf.Decode(s)
+			t.expect(e == nil and info != nil and len(info.lists) == 1, "legacy list formats and versions")
+			if e != nil or info == nil { continue }
+			r = info.lists[0].entries
+			t.expect(r[0].start == 0x1001 and r[0].end == 0x1003 and r[2].start == 0x2002 and r[3].end == 0x2020 and r[5].start == 0x3001, "unit default base and legacy base selections")
+		}
+	} } } }
+}
+
+fn testDwarfListErrors(t:test.Tester)
+{
+	for damage = 0; damage < 8; damage += 1
+	{
+		s = dwarfListFixture(true, 5, 8, false, false, true)
+		if damage == 0 { s.locationLists = s.locationLists[0:len(s.locationLists) - 1] }
+		if damage == 1 { s.locationLists[4] = 4 }
+		if damage == 2 { s.locationLists[7] = 1 }
+		if damage == 3 { s.locationLists[12] = 5 }
+		if damage == 4 { s.locationLists[16] = 255 }
+		if damage == 5 { s.locationLists[17] = 127 }
+		if damage == 6 { s.locationLists[19] = 7 }
+		if damage == 7 { for i = 8; i < 16; i += 1 { s.addresses[i] = 255 } }
+		model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject malformed list headers, entries, bounds and address indexes")
+	}
+	s = dwarfListFixture(false, 5, 8, false, false, true)
+	info, e = dwarf.DecodeInfoLimit(s, 12); t.expect(e == nil and info != nil, "information fits list budget fixture")
+	model, e = dwarf.DecodeLimit(s, 12); t.expect(e != nil and model == nil, "bound additional list records")
+	s = dwarfListFixture(false, 4, 8, false, false, false); s.abbrev[3] = 18
+	model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "relative legacy list requires a defined base")
+	s = dwarfListFixture(true, 5, 8, false, false, true)
+	s.locationLists[len(s.locationLists) - 1] = 5
+	for value = [1,87,0] { append(s.locationLists, byte(value)) }
+	for i = 0; i < 4; i += 1 { s.locationLists[i] = byte((len(s.locationLists) - 4) >> (i * 8)) }
+	model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject duplicate default locations")
+}
+
+fn testDwarfSharedListContexts(t:test.Tester)
+{
+	s = dwarfListFixture(false, 4, 8, false, false, false)
+	copy = bytes(len(s.info)); for i, value = s.info { copy[i] = value }; copy[13] = 32
+	for value = copy { append(s.info, value) }
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.lists) == 2, "one raw list has separate unit contexts")
+	if e == nil and info != nil { t.expect(info.lists[0].entries[0].start == 0x1001 and info.lists[1].entries[0].start == 0x2001, "preserve each unit's initial base") }
+	s = dwarfListFixture(false, 4, 8, false, false, false)
+	s.abbrev = s.abbrev[0:len(s.abbrev) - 3]
+	for value = [44,23,0,0,0] { append(s.abbrev, byte(value)) }
+	dwarfNumber(s.info, 0, 4, false)
+	for i = 0; i < 4; i += 1 { s.info[i] = byte((len(s.info) - 4) >> (i * 8)) }
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.lists) == 1, "reuse a shared view within one unit")
+	if e == nil and info != nil
+	{
+		a = info.units[0].entries[0].attributes
+		t.expect(a[1].list == a[4].list, "both attributes retain the shared view reference")
+	}
+}
+
+fn dwarfAddressRangeFixture(addressSize:int64, wide:bool, bigEndian:bool) dwarf.Sections
+{
+	s = dwarfFixture([1,17,0,0,0,0], [1], bigEndian, wide, 4)
+	field:int64 = 10; if wide { field = 22 }; s.info[field] = byte(addressSize)
+	body = bytes(0); width:int64 = 4; initial:int64 = 4
+	if wide { width = 8; initial = 12 }
+	dwarfNumber(body, 2, 2, bigEndian); dwarfNumber(body, 0, width, bigEndian)
+	append(body, byte(addressSize)); append(body, byte(0))
+	for (initial + len(body)) % (addressSize * 2) != 0 { append(body, byte(255)) }
+	maximum = (~uint64(0)) >> uint64((8 - addressSize) * 8)
+	dwarfNumber(body, maximum - 15, addressSize, bigEndian); dwarfNumber(body, 8, addressSize, bigEndian)
+	dwarfNumber(body, 0, addressSize, bigEndian); dwarfNumber(body, 4, addressSize, bigEndian)
+	dwarfNumber(body, 0, addressSize, bigEndian); dwarfNumber(body, 0, addressSize, bigEndian)
+	s.addressRanges = dwarfContribution(body, wide, bigEndian); ret s
+}
+
+fn testDwarfAddressRanges(t:test.Tester)
+{
+	for bigEndian = [false,true] { for wide = [false,true] { for addressSize = [1,2,4,8]
+	{
+		s = dwarfAddressRangeFixture(addressSize, wide, bigEndian)
+		info, e = dwarf.Decode(s)
+		t.expect(e == nil and info != nil and len(info.addressRanges) == 1, "address-range formats and byte orders")
+		if e != nil or info == nil { continue }
+		set = info.addressRanges[0]; maximum = (~uint64(0)) >> uint64((8 - addressSize) * 8)
+		t.expect(set.unit == 0 and set.unitOffset == 0 and set.version == 2 and set.addressSize == addressSize and set.offsetSize == (4 + int64(wide) * 4), "address-range header and unit boundary")
+		t.expect(len(set.ranges) == 2 and set.ranges[0].address == maximum - 15 and set.ranges[0].length == 8 and set.ranges[1].address == 0 and set.ranges[1].length == 4, "preserve unsigned addresses and lengths")
+		t.expect(set.tupleOffset % (addressSize * 2) == 0 and set.terminatorOffset == set.tupleOffset + addressSize * 4, "tuple alignment and terminal extent")
+		for value = set.padding { t.expect(value == 255, "preserve nonzero alignment padding") }
+	} } }
+	a = dwarfAddressRangeFixture(1, false, false); b = dwarfAddressRangeFixture(8, false, false)
+	unitOffset = len(a.info); secondOffset = len(a.addressRanges)
+	for i = 0; i < 4; i += 1 { b.addressRanges[6 + i] = byte(unitOffset >> (i * 8)) }
+	for value = b.info { append(a.info, value) }; for value = b.addressRanges { append(a.addressRanges, value) }
+	info, e = dwarf.Decode(a)
+	t.expect(e == nil and info != nil and len(info.addressRanges) == 2, "multiple range sets with different widths")
+	if e == nil and info != nil { t.expect(info.addressRanges[1].unit == 1 and info.addressRanges[1].tupleOffset == secondOffset + 16, "alignment uses contribution start, not section start") }
+}
+
+fn testDwarfAddressRangeErrors(t:test.Tester)
+{
+	for damage = 0; damage < 9; damage += 1
+	{
+		s = dwarfAddressRangeFixture(8, false, false)
+		if damage == 0 { s.addressRanges[4] = 3 }
+		if damage == 1 { s.addressRanges[10] = 3 }
+		if damage == 2 { s.addressRanges[11] = 1 }
+		if damage == 3 { s.addressRanges[6] = 11 }
+		if damage == 4 { s.info[10] = 4 }
+		if damage == 5 { s.addressRanges = s.addressRanges[0:len(s.addressRanges) - 16] }
+		if damage == 6 { for i = 24; i < 32; i += 1 { s.addressRanges[i] = 0 } }
+		if damage == 7 { s.addressRanges[24] = 255 }
+		if damage == 8 { for i = 0; i < 16; i += 1 { append(s.addressRanges, byte(0)) } }
+		for i = 0; i < 4; i += 1 { s.addressRanges[i] = byte((len(s.addressRanges) - 4) >> (i * 8)) }
+		model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject malformed address-range headers, bounds and terminators")
+	}
+	s = dwarfAddressRangeFixture(8, false, false)
+	for length = 1; length < len(s.addressRanges); length += 1
+	{
+		copy = new dwarf.Sections; copy.info = s.info; copy.abbrev = s.abbrev; copy.addressRanges = s.addressRanges[0:length]
+		model, e = dwarf.Decode(copy); t.expect(e != nil and model == nil, "reject truncated address-range contribution")
+	}
+	model, e = dwarf.DecodeInfoLimit(s, 6); t.expect(e == nil and model != nil, "information fits address-range bound fixture")
+	model, e = dwarf.DecodeLimit(s, 6); t.expect(e != nil and model == nil, "bound additional address-range tuples")
+}
+
+fn dwarfAppleFixture(bigEndian:bool, wide:bool, relative:bool) dwarf.Sections
+{
+	s = dwarfFixture([1,17,0,0,0,0], [1], bigEndian, wide, 4)
+	s.strings = dwarfBytes([0,97,98,0,98,65,0])
+	base:uint64 = 0; form:uint64 = 6; die:uint64 = 11; if wide { die = 23 }
+	if relative { base = 5; form = 19; die -= base }
+	header = bytes(0); dwarfNumber(header, base, 4, bigEndian); dwarfNumber(header, 4, 4, bigEndian)
+	for atom = [[1,int64(form)],[3,5],[4,11],[255,7]]
+	{ dwarfNumber(header, uint64(atom[0]), 2, bigEndian); dwarfNumber(header, uint64(atom[1]), 2, bigEndian) }
+	for value = [18,52,86] { append(header, byte(value)) }
+	data = bytes(0)
+	dwarfNumber(data, 0x48415348, 4, bigEndian); dwarfNumber(data, 1, 2, bigEndian); dwarfNumber(data, 0, 2, bigEndian)
+	dwarfNumber(data, 2, 4, bigEndian); dwarfNumber(data, 1, 4, bigEndian); dwarfNumber(data, uint64(len(header)), 4, bigEndian)
+	for value = header { append(data, value) }
+	dwarfNumber(data, 0, 4, bigEndian); dwarfNumber(data, 0xffffffff, 4, bigEndian)
+	// "ab" and "bA" have the same independently calculated DJB hash.
+	dwarfNumber(data, 0x597728, 4, bigEndian); dwarfNumber(data, uint64(len(data) + 6), 4, bigEndian)
+	append(data, byte(170)); append(data, byte(187))
+	for i = 0; i < 2; i += 1
+	{
+		string:uint64 = 1; count:int64 = 2; if i == 1 { string = 4; count = 1 }
+		dwarfNumber(data, string, 4, bigEndian); dwarfNumber(data, uint64(count), 4, bigEndian)
+		for j = 0; j < count; j += 1
+		{
+			dwarfNumber(data, die, 4, bigEndian); dwarfNumber(data, 17, 2, bigEndian); dwarfNumber(data, uint64(j + 1), 1, bigEndian)
+			dwarfNumber(data, (~uint64(0)) - uint64(i + j), 8, bigEndian)
+		}
+	}
+	dwarfNumber(data, 0, 4, bigEndian); append(data, byte(204)); s.appleNames = data; ret s
+}
+
+fn testDwarfAppleIndexes(t:test.Tester)
+{
+	for bigEndian = [false,true] { for wide = [false,true] { for relative = [false,true]
+	{
+		s = dwarfAppleFixture(bigEndian, wide, relative)
+		info, e = dwarf.Decode(s)
+		t.expect(e == nil and info != nil and len(info.appleTables) == 1, "Apple index byte order, unit format and relative DIE offsets")
+		if e != nil or info == nil { continue }
+		table = info.appleTables[0]; hash = table.hashes[0]
+		t.expect(table.magic == 0x48415348 and table.entrySize == 15 and len(table.atoms) == 4 and table.atoms[3].type == 255, "preserve atom descriptions and unknown columns")
+		t.expect(len(hash.names) == 2 and hash.names[0].text == "ab" and hash.names[1].text == "bA" and len(hash.names[0].entries) == 2, "hash collisions and multiple entries for one name")
+		entry = hash.names[0].entries[0]
+		t.expect(entry.dieKnown and entry.unit == 0 and entry.entry == 0 and entry.values[3].value == ~uint64(0), "resolve DIE references and retain unsigned unknown atoms")
+		t.expect(len(table.headerPadding) == 3 and table.headerPadding[2] == 86 and len(table.dataPadding) == 2 and table.dataPadding[0] == 170 and hash.padding[0] == 204, "retain all padding regions")
+	} } }
+	s = dwarfAppleFixture(false, false, false)
+	s.appleTypes = s.appleNames; s.appleNamespaces = s.appleNames; s.appleObjC = s.appleNames
+	info, e = dwarf.Decode(s)
+	t.expect(e == nil and info != nil and len(info.appleTables) == 4, "all four Apple table kinds")
+}
+
+fn testDwarfAppleIndexErrors(t:test.Tester)
+{
+	for damage = 0; damage < 12; damage += 1
+	{
+		s = dwarfAppleFixture(false, false, false)
+		if damage == 0 { s.appleNames[0] = 0 }
+		if damage == 1 { s.appleNames[4] = 2 }
+		if damage == 2 { s.appleNames[6] = 1 }
+		if damage == 3 { s.appleNames[16] = 4 }
+		if damage == 4 { s.appleNames[24] = 255 }
+		if damage == 5 { s.appleNames[30] = 15 }
+		if damage == 6 { s.appleNames[47] = 1 }
+		if damage == 7 { s.appleNames[55] = 0 }
+		if damage == 8 { s.appleNames[59] = 1 }
+		if damage == 9 { s.appleNames[65] = 2 }
+		if damage == 10 { s.appleNames[73] = 12 }
+		if damage == 11 { s.appleNames[77] = 18 }
+		model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject malformed Apple headers, atoms, buckets, strings and DIE references")
+	}
+	s = dwarfAppleFixture(false, false, false)
+	model, e = dwarf.DecodeInfoLimit(s, 8); t.expect(e == nil and model != nil, "information fits Apple index budget fixture")
+	model, e = dwarf.DecodeLimit(s, 8); t.expect(e != nil and model == nil, "bound Apple index records")
+	for length = 1; length < len(s.appleNames) - 1; length += 1
+	{
+		copy = new dwarf.Sections; copy.info = s.info; copy.abbrev = s.abbrev; copy.strings = s.strings; copy.appleNames = s.appleNames[0:length]
+		model, e = dwarf.Decode(copy); t.expect(e != nil and model == nil, "reject truncated Apple index without partial model")
+	}
+}
+
+fn dwarfNameFixture(bigEndian:bool, wide:bool, hashed:bool) dwarf.Sections
+{
+	s = dwarfFixture([1,17,1,0,0,2,36,0,0,0,0], [1,2,2,0], bigEndian, wide, 5)
+	s.strings = dwarfBytes([0,82,79,79,84,0,70,79,79,0,102,111,111,0,195,159,0])
+	abbrev = dwarfBytes([1,17,3,19,4,25,0,0,2,36,1,11,3,19,4,19,5,7,128,64,15,0,0,0,170,187])
+	die:uint64 = 12; width:int64 = 4; if wide { die = 24; width = 8 }
+	pool = bytes(0); append(pool, byte(1)); dwarfNumber(pool, die, 4, bigEndian); append(pool, byte(0))
+	for i = 0; i < 2; i += 1
+	{
+		append(pool, byte(2)); append(pool, byte(0)); dwarfNumber(pool, die + uint64(i + 1), 4, bigEndian)
+		dwarfNumber(pool, 0, 4, bigEndian); dwarfNumber(pool, (~uint64(0)) - uint64(i), 8, bigEndian)
+		append(pool, byte(129)); append(pool, byte(1))
+	}
+	append(pool, byte(0))
+	body = bytes(0); dwarfNumber(body, 5, 2, bigEndian); dwarfNumber(body, 0x1234, 2, bigEndian)
+	for value = [1,0,0,int64(hashed),4,len(abbrev),3] { dwarfNumber(body, uint64(value), 4, bigEndian) }
+	for value = [88,0,89,204] { append(body, byte(value)) }
+	dwarfNumber(body, 0, width, bigEndian)
+	if hashed
+	{
+		dwarfNumber(body, 1, 4, bigEndian)
+		for hash = [2090695081,193491849,193491849,5866503] { dwarfNumber(body, uint64(hash), 4, bigEndian) }
+	}
+	for offset = [1,6,10,14] { dwarfNumber(body, uint64(offset), width, bigEndian) }
+	for offset = [0,6,26,6] { dwarfNumber(body, uint64(offset), width, bigEndian) }
+	for value = abbrev { append(body, value) }; for value = pool { append(body, value) }
+	s.names = dwarfContribution(body, wide, bigEndian); ret s
+}
+
+fn testDwarfNameIndexes(t:test.Tester)
+{
+	for bigEndian = [false,true] { for wide = [false,true] { for hashed = [false,true]
+	{
+		s = dwarfNameFixture(bigEndian, wide, hashed); info, e = dwarf.Decode(s)
+		t.expect(e == nil and info != nil and len(info.nameIndexes) == 1, "name-index formats, byte orders and optional hash table")
+		if e != nil or info == nil { if e != nil { eprintln(e.str()) }; continue }
+		table = info.nameIndexes[0]
+		t.expect(table.headerPadding == 0x1234 and len(table.augmentation) == 3 and table.augmentation[1] == 0 and table.augmentationPadding[0] == 204, "preserve augmentation bytes and padding")
+		t.expect(len(table.abbreviations) == 2 and table.abbreviationPadding[0] == 170 and len(table.entries) == 3 and len(table.terminators) == 2, "retain abbreviation declarations, all pool records and terminators")
+		t.expect(table.names[0].text == "ROOT" and table.names[1].text == "FOO" and table.names[3].text == "ß" and table.names[1].hashVerified == hashed and !table.names[3].hashVerified, "case-folded ASCII and preserved Unicode name hashes")
+		t.expect(len(table.names[1].entries) == 2 and table.names[1].entries[0] == table.names[3].entries[0] and table.names[1].entries[1] == table.names[2].entries[0], "shared entry lists and suffixes retain pool indexes")
+		t.expect(table.entries[1].dieKnown and table.entries[1].unit == 0 and table.entries[1].entry == 1 and table.entries[1].parent == 0, "resolve unit, DIE and indexed parent boundaries")
+		t.expect(table.entries[1].values[3].value == ~uint64(0) and table.entries[1].values[4].name == 8192 and table.entries[1].values[4].value == 129, "retain unsigned type hashes and unknown variable-width columns")
+	} } }
+	s = dwarfNameFixture(false, false, true); second = dwarfNameFixture(false, true, false)
+	for i = 0; i < 8; i += 1 { second.names[48 + i] = byte(len(s.info) >> (i * 8)) }
+	for value = second.info { append(s.info, value) }
+	for value = second.names { append(s.names, value) }
+	info, e = dwarf.Decode(s); t.expect(e == nil and info != nil and len(info.nameIndexes) == 2 and info.nameIndexes[1].offset > 0, "multiple name-index contributions with independent formats")
+}
+
+fn testDwarfNameIndexErrors(t:test.Tester)
+{
+	base = dwarfNameFixture(false, false, true); decoded, valid = dwarf.Decode(base)
+	t.expect(valid == nil and decoded != nil, "valid name-index mutation fixture")
+	if valid != nil or decoded == nil { ret }; table = decoded.nameIndexes[0]
+	for damage = 0; damage < 17; damage += 1
+	{
+		s = dwarfNameFixture(false, false, true)
+		if damage == 0 { s.names[4] = 4 }
+		if damage == 1 { s.names[8] = 255 }
+		if damage == 2 { s.names[32] = 255 }
+		if damage == 3 { s.names[28] = 255 }
+		if damage == 4 { s.names[40] = 1 }
+		if damage == 5 { s.names[44] = 2 }
+		if damage == 6 { s.names[48] = 0 }
+		if damage == 7 { s.names[64] = 255 }
+		if damage == 8 { s.names[80] = 1 }
+		if damage == 9 { s.names[table.abbreviationOffset + 8] = 1 }
+		if damage == 10 { s.names[table.abbreviationOffset + 3] = 1 }
+		if damage == 11 { s.names[table.abbreviationOffset + 5] = 19 }
+		if damage == 12 { s.names[table.poolOffset] = 127 }
+		if damage == 13 { s.names[table.poolOffset + 7] = 1 }
+		if damage == 14 { s.names[table.poolOffset + 8] = 1 }
+		if damage == 15 { s.names[table.poolOffset + 12] = 7 }
+		if damage == 16 { s.names[table.poolOffset + 12] = 6 }
+		model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject malformed name-index headers, arrays, forms, lists, selectors and parent cycles")
+	}
+	for length = 4; length < len(base.names); length += 1
+	{
+		s = dwarfNameFixture(false, false, true); s.names = s.names[0:length]
+		for i = 0; i < 4; i += 1 { s.names[i] = byte((length - 4) >> (i * 8)) }
+		model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject truncated name index with repaired contribution length")
+	}
+	model, e = dwarf.DecodeInfoLimit(base, 10); t.expect(e == nil and model != nil, "information fits name-index budget fixture")
+	model, e = dwarf.DecodeLimit(base, 10); t.expect(e != nil and model == nil, "combined budget covers name-index arrays and records")
+}
+
+fn dwarfNameTypeFixture(bigEndian:bool, wide:bool, foreign:bool) dwarf.Sections
+{
+	width:int64 = 4; die:uint64 = 25; if wide { width = 8; die = 41 }
+	s = new dwarf.Sections; s.bigEndian = bigEndian; s.strings = dwarfBytes([120,0])
+	if !foreign
+	{
+		s.abbrev = dwarfBytes([1,65,1,0,0,2,36,0,0,0,0]); body = bytes(0)
+		dwarfNumber(body, 5, 2, bigEndian); append(body, byte(2)); append(body, byte(8))
+		dwarfNumber(body, 0, width, bigEndian); dwarfNumber(body, ~uint64(0), 8, bigEndian); dwarfNumber(body, die, width, bigEndian)
+		append(body, byte(1)); append(body, byte(2)); append(body, byte(0)); s.info = dwarfContribution(body, wide, bigEndian)
+	}
+	abbrev = dwarfBytes([1,36,2,11,3,19,4,25,0,0,0]); body = bytes(0)
+	dwarfNumber(body, 5, 2, bigEndian); dwarfNumber(body, 0, 2, bigEndian)
+	for value = [0,int64(!foreign),int64(foreign),0,1,len(abbrev),0] { dwarfNumber(body, uint64(value), 4, bigEndian) }
+	if foreign { dwarfNumber(body, ~uint64(0), 8, bigEndian); die = 0xfffffff0 }
+	else { dwarfNumber(body, 0, width, bigEndian) }
+	dwarfNumber(body, 0, width, bigEndian); dwarfNumber(body, 0, width, bigEndian)
+	for value = abbrev { append(body, value) }
+	append(body, byte(1)); append(body, byte(0)); dwarfNumber(body, die, 4, bigEndian); append(body, byte(0))
+	s.names = dwarfContribution(body, wide, bigEndian); ret s
+}
+
+fn testDwarfNameTypeUnits(t:test.Tester)
+{
+	for bigEndian = [false,true] { for wide = [false,true] { for foreign = [false,true]
+	{
+		s = dwarfNameTypeFixture(bigEndian, wide, foreign); info, e = dwarf.Decode(s)
+		t.expect(e == nil and info != nil and len(info.nameIndexes) == 1, "local and foreign type-unit name indexes in both formats and byte orders")
+		if e != nil or info == nil { if e != nil { eprintln(e.str()) }; continue }
+		entry = info.nameIndexes[0].entries[0]
+		if foreign { t.expect(entry.foreignType and entry.foreignSignature == ~uint64(0) and !entry.dieKnown and entry.unit == -1 and entry.dieOffset == 0xfffffff0, "retain foreign type signatures and relative DIE offsets without opening files") }
+		else { t.expect(entry.dieKnown and entry.unit == 0 and entry.entry == 1 and info.units[0].type == 2, "resolve local type-unit headers and DIE boundaries") }
+		table = info.nameIndexes[0]; s.names[table.poolOffset + 1] = 1
+		model, problem = dwarf.Decode(s); t.expect(problem != nil and model == nil, "reject type-unit selector past local and foreign tables")
+	} } }
+	s = dwarfNameTypeFixture(false, false, false); compilation = dwarfFixture([1,17,0,0,0,0], [1], false, false, 5)
+	s.info = compilation.info; s.abbrev = compilation.abbrev
+	model, e = dwarf.Decode(s); t.expect(e != nil and model == nil, "reject compilation unit in the local type-unit table")
+}

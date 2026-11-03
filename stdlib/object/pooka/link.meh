@@ -1,0 +1,264 @@
+@mod pooka
+
+class linkPlace
+{
+	segment:int64
+	offset:int64
+}
+
+class linkUnit
+{
+	object:Object
+	places:[]linkPlace
+}
+
+class linkSymbol
+{
+	unit:int64
+	index:int64
+}
+
+class linkTarget
+{
+	segment:int64
+	offset:uint64
+}
+
+class enclFixup
+{
+	destination:int64
+	segment:int64
+	offset:int64
+}
+
+fn alignLink(value:int64, alignment:int64) int64 { ret (value + alignment - 1) / alignment * alignment }
+
+fn linkDefinitions(units:[]linkUnit) map[string]linkSymbol, error
+{
+	definitions = new(map[string]linkSymbol)
+	for unitIndex, unit = units
+	{
+		for index, symbol = unit.object.symbols
+		{
+			if symbol.section == Undefined or symbol.binding == Local { continue }
+			previous, found = definitions[symbol.name]
+			if found
+			{
+				old = units[previous.unit].object.symbols[previous.index]
+				if old.binding == Global and symbol.binding == Global { ret definitions, pookaError("duplicate global definition '" + symbol.name + "'") }
+				if old.binding == Global or symbol.binding == Weak { continue }
+			}
+			ref = new linkSymbol; ref.unit = unitIndex; ref.index = index
+			definitions[symbol.name] = ref
+		}
+	}
+	ret definitions, nil
+}
+
+fn resolveLinkSymbol(units:[]linkUnit, unitIndex:int64, symbolIndex:int64, definitions:map[string]linkSymbol) linkTarget, error
+{
+	unit = units[unitIndex]
+	symbol = unit.object.symbols[symbolIndex]
+	if symbol.binding != Local
+	{
+		definition, found = definitions[symbol.name]
+		if found { unit = units[definition.unit]; symbol = unit.object.symbols[definition.index] }
+		else if symbol.binding == Weak and symbol.section == Undefined
+		{
+			target = new linkTarget; target.segment = -1
+			ret target, nil
+		}
+	}
+	if symbol.section == Undefined { ret nil, pookaError("unresolved symbol '" + symbol.name + "'") }
+	target = new linkTarget
+	if symbol.section == Absolute { target.segment = -1; target.offset = symbol.value; ret target, nil }
+	place = unit.places[symbol.section]
+	target.segment = place.segment
+	target.offset = uint64(place.offset) + symbol.value
+	ret target, nil
+}
+
+fn linkLayout(objects:[]Object, limit:int64, sharedImage:bool) []linkUnit, int64, int64, int64, error
+{
+	units = new([]linkUnit)
+	codeSize:int64 = 0; dataSize:int64 = 0
+	for o = objects
+	{
+		e = validateObject(o)
+		if e != nil { ret units, 0, 0, 0, e }
+		unit = new linkUnit; unit.object = o; unit.places = new([]linkPlace)
+		for section = o.sections
+		{
+			if section.alignment > 4096 { ret units, 0, 0, 0, pookaError("section alignment exceeds image base alignment") }
+			place = new linkPlace
+			place.segment = 1
+			if section.kind == "CODE"
+			{
+				place.segment = 0; place.offset = alignLink(codeSize, section.alignment)
+				if place.offset > limit or Size(section) > uint64(limit - place.offset) { ret units, 0, 0, 0, pookaError("ENCL code exceeds segment limit") }
+				codeSize = place.offset + int64(Size(section))
+			}
+			else if section.kind == "DATA"
+			{
+				place.offset = alignLink(dataSize, section.alignment)
+				if place.offset > limit or Size(section) > uint64(limit - place.offset) { ret units, 0, 0, 0, pookaError("ENCL data exceeds segment limit") }
+				dataSize = place.offset + int64(Size(section))
+			}
+			append(unit.places, place)
+		}
+		append(units, unit)
+	}
+	memorySize = dataSize
+	for unit = units
+	{
+		for i, section = unit.object.sections
+		{
+			if section.kind != "BSS " { continue }
+			place = unit.places[i]; place.offset = alignLink(memorySize, section.alignment)
+			if place.offset > limit or Size(section) > uint64(limit - place.offset) { ret units, 0, 0, 0, pookaError("ENCL data/BSS exceeds segment limit") }
+			memorySize = place.offset + int64(Size(section))
+		}
+	}
+	ret units, codeSize, dataSize, memorySize, nil
+}
+
+fn linkRelocations(units:[]linkUnit, definitions:map[string]linkSymbol, code:[]byte, data:[]byte, memorySize:int64, sharedImage:bool) []enclFixup, error
+{
+	fixups = new([]enclFixup)
+	dataBase:int64 = 0
+	if sharedImage { dataBase = alignLink(len(code), 4096) }
+	for unitIndex, unit = units
+	{
+		for relocation = unit.object.relocations
+		{
+			place = unit.places[relocation.section]
+			destination = place.offset + int64(relocation.offset)
+			target, e = resolveLinkSymbol(units, unitIndex, relocation.symbol, definitions)
+			if e != nil { ret fixups, e }
+			if sharedImage and target.segment == 1 { target.offset += uint64(dataBase) }
+			if relocation.operation == Abs64 and target.segment != -1
+			{
+				if place.segment != 1 { ret fixups, pookaError("ENCL cannot apply load-time pointer fixups to code") }
+				offset, ae = relocationAddress(target.offset, relocation.addend)
+				if ae != nil { ret fixups, ae }
+				segment = target.segment
+				if sharedImage
+				{
+					segment = 0
+					if offset >= uint64(dataBase) { segment = 1; offset -= uint64(dataBase) }
+				}
+				limit = len(code)
+				if segment == 1 { limit = memorySize }
+				if offset >= uint64(limit) or destination % 8 != 0 { ret fixups, pookaError("invalid ENCL data pointer fixup") }
+				fixup = new enclFixup; fixup.destination = destination; fixup.segment = segment; fixup.offset = int64(offset)
+				append(fixups, fixup)
+				maximum:int64 = 256
+				if sharedImage { maximum = 4294967295 / 16 }
+				if len(fixups) > maximum { ret fixups, pookaError("ENCL fixup count exceeds format limit") }
+				// Pointers are materialised only by the loader at its chosen bases.
+				writeNumber(data, destination, 8, 0)
+				continue
+			}
+			if relocation.operation != Abs64 and ((!sharedImage and (place.segment != 0 or target.segment != 0)) or target.segment == -1)
+			{ ret fixups, pookaError("ENCL instruction relocations must stay within code") }
+			bytes = code
+			if place.segment == 1 { bytes = data }
+			if relocation.operation == Abs64
+			{
+				e = Apply(bytes, destination, Abs64, target.offset, uint64(destination), relocation.addend)
+			}
+			else
+			{
+				address = destination
+				if place.segment == 1 { address += dataBase }
+				e = Apply(bytes, destination, relocation.operation, target.offset, uint64(address), relocation.addend)
+			}
+			if e != nil { ret fixups, e }
+		}
+	}
+	ret fixups, nil
+}
+
+class enclImage
+{
+	code:[]byte
+	data:[]byte
+	memorySize:int64
+	entry:uint64
+	fixups:[]enclFixup
+}
+
+fn prepareEnclImage(objects:[]Object, entry:string, minimumABI:int64, sharedImage:bool) enclImage, error
+{
+	maximumABI:int64 = 3
+	limit:int64 = 4096
+	if sharedImage { maximumABI = 4; limit = 4294967295 }
+	if len(objects) == 0 or minimumABI < 1 or minimumABI > maximumABI { ret nil, pookaError("missing objects or unsupported userspace ABI") }
+	units, codeSize, dataSize, memorySize, e = linkLayout(objects, limit, sharedImage)
+	if e != nil { ret nil, e }
+	definitions, de = linkDefinitions(units)
+	if de != nil { ret nil, de }
+	definition, found = definitions[entry]
+	if !found { ret nil, pookaError("entry symbol not found: '" + entry + "'") }
+	entryObject = units[definition.unit].object
+	entrySymbol = entryObject.symbols[definition.index]
+	if entrySymbol.section < 0 or entryObject.sections[entrySymbol.section].kind != "CODE" or
+		entrySymbol.value >= Size(entryObject.sections[entrySymbol.section])
+	{ ret nil, pookaError("entry must point inside its code section") }
+	entryTarget, ee = resolveLinkSymbol(units, definition.unit, definition.index, definitions)
+	if ee != nil { ret nil, ee }
+	if entryTarget.segment != 0 or entryTarget.offset >= uint64(codeSize) or entryTarget.offset % 4 != 0
+	{ ret nil, pookaError("entry must point to a code instruction") }
+	code = bytes(codeSize); data = bytes(dataSize)
+	for unit = units
+	{
+		for i, section = unit.object.sections
+		{
+			place = unit.places[i]
+			if section.kind == "CODE" { copyBytes(code, place.offset, section.data) }
+			else if section.kind == "DATA" { copyBytes(data, place.offset, section.data) }
+		}
+	}
+	fixups, fe = linkRelocations(units, definitions, code, data, memorySize, sharedImage)
+	if fe != nil { ret nil, fe }
+	image = new enclImage
+	image.code = code; image.data = data; image.memorySize = memorySize
+	image.entry = entryTarget.offset; image.fixups = fixups
+	ret image, nil
+}
+
+// Link resolves POOKA objects into legacy ENCL v1/v2. MinimumABI is 1–3;
+// data raises it to at least 2. Code/data placement and page/fixup limits
+// remain unchanged. Use LinkChunked for the SDK's revision 3 image contract.
+fn Link(objects:[]Object, entry:string, minimumABI:int64) []byte, error
+{
+	image, e = prepareEnclImage(objects, entry, minimumABI, false)
+	if e != nil { ret bytes(0), e }
+	code = image.code; data = image.data; memorySize = image.memorySize; fixups = image.fixups
+	codeSize = len(code); dataSize = len(data)
+	format:int64 = 1; header:int64 = 32
+	if memorySize > 0 or len(fixups) > 0 { format = 2; header = 48; if minimumABI < 2 { minimumABI = 2 } }
+	dataAt = alignLink(header + codeSize, 16)
+	fixupsAt = alignLink(dataAt + dataSize, 16)
+	length = header + codeSize
+	if format == 2 { length = fixupsAt + len(fixups) * 16 }
+	out = bytes(length)
+	copyBytes(out, 0, strbytes("ENCL"))
+	writeNumber(out, 4, 2, uint64(format)); writeNumber(out, 6, 2, uint64(header))
+	writeNumber(out, 12, 4, image.entry); writeNumber(out, 16, 4, uint64(codeSize))
+	writeNumber(out, 20, 4, uint64(dataSize)); writeNumber(out, 24, 4, uint64(memorySize - dataSize))
+	writeNumber(out, 30, 2, uint64(minimumABI))
+	copyBytes(out, header, code)
+	if format == 2
+	{
+		writeNumber(out, 32, 2, uint64(len(fixups))); writeNumber(out, 34, 2, 16); writeNumber(out, 36, 4, uint64(fixupsAt))
+		copyBytes(out, dataAt, data)
+		for i, fixup = fixups
+		{
+			at = fixupsAt + i * 16
+			writeNumber(out, at, 4, uint64(fixup.destination)); writeNumber(out, at + 4, 2, uint64(fixup.segment))
+			writeNumber(out, at + 8, 4, uint64(fixup.offset))
+		}
+	}
+	ret out, nil
+}

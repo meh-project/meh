@@ -1,0 +1,109 @@
+@mod macholink
+@inc macho
+@inc strings
+
+fn linkPersistentLocalAlias(symbol:macho.Symbol) bool
+{
+	ret symbol.kind == macho.SymbolSection and !symbol.external and (symbol.descriptor & macho.SymbolWeakDefinition) == 0 and !strings.HasPrefix(symbol.name, "L") and !strings.HasPrefix(symbol.name, "ltmp")
+}
+
+fn linkLosingWeakDefinition(units:[]Unit, resolution:Resolution, unit:int64, symbol:int64) bool
+{
+	input = units[unit].object.symbols[symbol]
+	if !input.external or !linkWeakDefinition(input) { ret false }
+	selected = resolution.definitions[input.name]
+	ret selected != nil and (selected.unit != unit or selected.symbol != symbol)
+}
+
+fn linkHasCoalescedWeakDefinitions(units:[]Unit, resolution:Resolution) bool
+{
+	for unit, input = units
+	{
+		for symbol, _ = input.object.symbols { if linkLosingWeakDefinition(units, resolution, unit, symbol) { ret true } }
+	}
+	ret false
+}
+
+// Calls and GOT loads stay local when a selected weak definition shares its
+// body with a strong section alias or persistent local label. Absolute
+// weak-name pointers still coalesce; assembler temporary labels do not bind it.
+fn linkWeakLocalBindings(units:[]Unit, resolution:Resolution, partition:InputAtoms) map[string]bool, error
+{
+	local = new(map[string]bool)
+	if partition == nil
+	{
+		computed, e = PartitionAtoms(units); if e != nil { ret local, e }
+		partition = computed
+	}
+	strong = new([]bool); for _ = partition.atoms { append(strong, false) }
+	for unitIndex, unit = units
+	{
+		for symbolIndex, symbol = unit.object.symbols
+		{
+			if symbol.kind != macho.SymbolSection or (symbol.descriptor & macho.SymbolWeakDefinition) != 0 { continue }
+			if symbol.external
+			{
+				selected = resolution.definitions[symbol.name]
+				if selected == nil or selected.unit != unitIndex or selected.symbol != symbolIndex { continue }
+			}
+			else if !linkPersistentLocalAlias(symbol) { continue }
+			index = partition.symbols[unitIndex][symbolIndex]
+			if index < 0 or index >= len(strong) { ret local, linkError("invalid strong alias atom") }
+			strong[index] = true
+		}
+	}
+	for name, definition = resolution.definitions
+	{
+		symbol = units[definition.unit].object.symbols[definition.symbol]
+		if symbol.kind != macho.SymbolSection or (symbol.descriptor & macho.SymbolWeakDefinition) == 0 { continue }
+		index = partition.symbols[definition.unit][definition.symbol]
+		if index < 0 or index >= len(strong) { ret local, linkError("invalid weak alias atom") }
+		if strong[index] { local[name] = true }
+	}
+	ret local, nil
+}
+
+// CoalescedAtoms identifies losing weak definitions after symbol selection.
+// Aliases can still require the original body; reachability handles those
+// references separately from retention of the coalesced weak name itself.
+fn CoalescedAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution) []bool, error
+{
+	if partition == nil or resolution == nil or len(partition.symbols) != len(units) { ret nil, linkError("invalid weak coalescing input") }
+	discarded = new([]bool)
+	for _ = partition.atoms { append(discarded, false) }
+	for name, selected = resolution.definitions
+	{
+		if selected == nil or selected.unit < 0 or selected.unit >= len(units) or units[selected.unit] == nil or units[selected.unit].object == nil or selected.symbol < 0 or selected.symbol >= len(units[selected.unit].object.symbols) { ret nil, linkError("invalid selected definition for weak coalescing: '" + name + "'") }
+	}
+	for unitIndex, unit = units
+	{
+		if unit == nil or unit.object == nil or len(partition.symbols[unitIndex]) != len(unit.object.symbols) { ret nil, linkError("invalid weak coalescing unit") }
+		for symbolIndex, symbol = unit.object.symbols
+		{
+			if symbol == nil { ret nil, linkError("invalid weak coalescing symbol") }
+			if symbol.kind != macho.SymbolSection { continue }
+			atom = partition.symbols[unitIndex][symbolIndex]
+			if atom < 0 or atom >= len(discarded) { ret nil, linkError("invalid weak atom mapping") }
+		}
+	}
+	for unitIndex, unit = units
+	{
+		for symbolIndex, symbol = unit.object.symbols
+		{
+			if !linkLosingWeakDefinition(units, resolution, unitIndex, symbolIndex) { continue }
+			message = "weak-definition coalescing is not yet supported for '" + symbol.name + "'"
+			if symbol.kind != macho.SymbolSection or (unit.object.flags & macho.SubsectionsViaSymbols) == 0 { ret nil, linkError(message) }
+			if symbol.section < 1 or symbol.section > len(unit.object.sections) { ret nil, linkError("invalid losing weak section") }
+			kind = unit.object.sections[symbol.section - 1].flags & 255
+			if kind != 0 and kind != 1 { ret nil, linkError(message) }
+			atomIndex = partition.symbols[unitIndex][symbolIndex]
+			if atomIndex < 0 or atomIndex >= len(partition.atoms) { ret nil, linkError("invalid losing weak atom mapping") }
+			selected = resolution.definitions[symbol.name]
+			if selected.unit == unitIndex and partition.symbols[selected.unit][selected.symbol] == atomIndex { continue }
+			atom = partition.atoms[atomIndex]
+			if atom == nil or atom.start < 0 or uint64(atom.start) > symbol.value { ret nil, linkError(message) }
+			discarded[atomIndex] = true
+		}
+	}
+	ret discarded, nil
+}

@@ -1,0 +1,157 @@
+@inc object/pooka
+
+fn requireLimit(ok:bool, message:string)
+{
+	if !ok { eprintln("pooka limits: {}", message); exit(1) }
+}
+
+fn decodeEncoded(o:pooka.Object) pooka.Object
+{
+	data, e = pooka.Encode(o)
+	requireLimit(e == nil, "encode")
+	decoded, de = pooka.Decode(data)
+	requireLimit(de == nil and decoded != nil, "decode")
+	ret decoded
+}
+
+fn testIdentifiers()
+{
+	for length = 4; length <= 9; length += 1
+	{
+		o = new pooka.Object
+		chunk = new pooka.Chunk
+		for i = 0; i < length; i += 1 { chunk.kind += "x" }
+		append(o.metadata, chunk)
+		data, e = pooka.Encode(o)
+		layout:int64 = 0
+		if length > 4 { layout = 1 }; if length > 8 { layout = 2 }
+		requireLimit(e == nil and int64(data[6]) == layout, "each ID width selects its own layout")
+		decoded = decodeEncoded(o)
+		requireLimit(decoded.metadata[0].kind == chunk.kind, "ID preserved")
+	}
+	o = new pooka.Object
+	chunk = new pooka.Chunk
+	for i = 0; i < 127; i += 1 { chunk.kind += "æ" }
+	chunk.kind += "x" // 255 UTF-8 bytes, rather than 255 code points.
+	append(o.metadata, chunk)
+	data, e = pooka.Encode(o)
+	// POOK header 16, META header 13, then the child ID byte at 29.
+	requireLimit(e == nil and data[6] == 2 and data[29] == 255, "freeform ID length is exactly one byte")
+	decoded = decodeEncoded(o)
+	requireLimit(decoded.metadata[0].kind == chunk.kind, "255-byte ID preserved")
+	chunk.kind += "x"
+	_, tooLong = pooka.Encode(o)
+	requireLimit(tooLong != nil, "256-byte ID rejected")
+	chunk.kind = ""
+	_, empty = pooka.Encode(o)
+	requireLimit(empty != nil, "empty ID rejected")
+	data[29] = 0
+	_, zero = pooka.Decode(data)
+	requireLimit(zero != nil, "zero ID length rejected")
+}
+
+fn testBssWidth(size:uint64, layout:int64)
+{
+	o = new pooka.Object
+	bss = new pooka.Section; bss.kind = "BSS "; bss.permissions = 3
+	bss.size = size; bss.alignment = 2147483648
+	append(o.sections, bss)
+	symbol = new pooka.Symbol; symbol.name = "end"; symbol.section = 0; symbol.value = size
+	append(o.symbols, symbol)
+	data, e = pooka.Encode(o)
+	if e != nil { eprintln("BSS {}: {}", size, e.str()); exit(1) }
+	requireLimit(int64(data[6]) == layout and len(data) < 256, "BSS " + size.str() + " uses layout " + data[6].str() + ", expected " + layout.str())
+	decoded = decodeEncoded(o)
+	requireLimit(pooka.Size(decoded.sections[0]) == size and decoded.symbols[0].value == size, "full unsigned size and value preserved")
+	requireLimit(decoded.sections[0].alignment == 2147483648, "highest u32 power-of-two alignment")
+	meta = new pooka.Chunk; meta.kind = "freeform-ID"; append(o.metadata, meta)
+	decoded = decodeEncoded(o)
+	requireLimit(pooka.Size(decoded.sections[0]) == size, "freeform retains u64 BSS sizes")
+	bss.alignment = 4294967296
+	_, invalid = pooka.Encode(o)
+	requireLimit(invalid != nil, "alignment outside u32 rejected")
+}
+
+fn testFullWidths()
+{
+	testBssWidth(4294967295, 0)
+	testBssWidth(4294967296, 1)
+	testBssWidth(~uint64(0), 1)
+	o = new pooka.Object
+	section = new pooka.Section; section.kind = "DATA"; section.permissions = 3; section.data = bytes(8)
+	append(o.sections, section)
+	symbol = new pooka.Symbol; symbol.name = "absolute"; symbol.section = pooka.Absolute
+	append(o.symbols, symbol)
+	r = new pooka.Relocation; r.operation = pooka.Abs64; r.offset = ~uint64(0); append(o.relocations, r)
+	_, invalidOffset = pooka.Encode(o)
+	requireLimit(invalidOffset != nil, "u64 offset cannot wrap into a valid field")
+}
+
+fn testWrappers()
+{
+	o = new pooka.Object
+	root = new pooka.Chunk; root.kind = "META"; append(o.metadata, root)
+	cursor = root
+	for i = 0; i < 512; i += 1
+	{
+		child = new pooka.Chunk; child.kind = "META"
+		append(cursor.children, child); cursor = child
+	}
+	decoded = decodeEncoded(o)
+	cursor = decoded.metadata[0]
+	for i = 0; i < 512; i += 1 { requireLimit(len(cursor.children) == 1, "deep wrapper preserved"); cursor = cursor.children[0] }
+	requireLimit(len(cursor.children) == 0, "deep leaf reached")
+	// A shared subtree has two encodings but no ancestor cycle.
+	shared = new pooka.Chunk; shared.kind = "TEST"
+	append(root.children, shared); append(root.children, shared)
+	decoded = decodeEncoded(o)
+	requireLimit(len(decoded.metadata[0].children) == 3, "shared subtree accepted")
+	// Use a direct ancestor cycle in the source object.
+	append(root.children, root)
+	_, cyclic = pooka.Encode(o)
+	requireLimit(cyclic != nil, "cyclic wrappers rejected without a depth cap")
+	root.children = new([]pooka.Chunk)
+	o = new pooka.Object
+	for i = 0; i < 4097; i += 1 { child = new pooka.Chunk; child.kind = "TEST"; append(o.metadata, child) }
+	decoded = decodeEncoded(o)
+	requireLimit(len(decoded.metadata) == 4097, "more than 4096 chunks")
+}
+
+fn testLargeObjects()
+{
+	o = new pooka.Object
+	section = new pooka.Section; section.kind = "DATA"; section.permissions = 3
+	section.data = bytes(67108865); section.data[67108864] = 23
+	append(o.sections, section)
+	decoded = decodeEncoded(o)
+	requireLimit(len(decoded.sections[0].data) == 67108865 and decoded.sections[0].data[67108864] == 23, "more than 64 MiB")
+	o = new pooka.Object
+	symbol = new pooka.Symbol; symbol.name = "x"; symbol.section = pooka.Absolute
+	for i = 0; i < 262145; i += 1 { append(o.symbols, symbol) }
+	decoded = decodeEncoded(o)
+	requireLimit(len(decoded.symbols) == 262145, "more than 262144 symbols")
+	o = new pooka.Object
+	section = new pooka.Section; section.kind = "DATA"; section.permissions = 3; section.data = bytes(262145 * 8)
+	append(o.sections, section); append(o.symbols, symbol)
+	for i = 0; i < 262145; i += 1
+	{
+		r = new pooka.Relocation; r.operation = pooka.Abs64; r.offset = uint64(i * 8)
+		append(o.relocations, r)
+	}
+	decoded = decodeEncoded(o)
+	requireLimit(len(decoded.relocations) == 262145 and decoded.relocations[262144].offset == 2097152, "more than 262144 relocations")
+}
+
+fn main()
+{
+	if len(argv) == 1 and argv[0] == "large"
+	{
+		testLargeObjects()
+		println("POOKA objects above the former byte and record caps pass")
+		ret
+	}
+	testIdentifiers()
+	testFullWidths()
+	testWrappers()
+	println("POOKA per-layout widths, unsigned sizes and deep wrappers pass")
+}

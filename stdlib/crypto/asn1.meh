@@ -1,0 +1,310 @@
+@mod crypto
+
+// asn1: a strict, bounded DER reader. Values retain their encoded content so
+// certificate parsers can interpret domain-specific fields without another
+// copy. BER indefinite lengths and non-canonical DER encodings are rejected.
+
+// DerValue is one parsed DER element, retaining its encoded bytes and
+// decoded children.
+class DerValue
+{
+	tagClass:byte
+	tagNumber:int64
+	constructed:bool
+	encoded:[]byte
+	content:[]byte
+	children:[]DerValue
+	fn init()
+	{
+		self.tagClass = 0
+		self.tagNumber = 0
+		self.constructed = false
+		self.encoded = bytes(0)
+		self.content = bytes(0)
+		self.children = new([]DerValue)
+	}
+	// IsUniversal reports whether the value has the given universal tag number.
+	fn IsUniversal(number:int64) bool
+	{
+		ret self.tagClass == 0 and self.tagNumber == number
+	}
+	// IsSequence reports whether the value is a constructed SEQUENCE.
+	fn IsSequence() bool
+	{
+		ret self.IsUniversal(16) and self.constructed
+	}
+	// IsSet reports whether the value is a constructed SET.
+	fn IsSet() bool
+	{
+		ret self.IsUniversal(17) and self.constructed
+	}
+	// Child returns the child at index, or nil when out of range.
+	fn Child(index:int64) DerValue
+	{
+		if index < 0 or index >= len(self.children)
+		{
+			ret nil
+		}
+		ret self.children[index]
+	}
+}
+
+// ParseDER parses a single, strict DER value from data and rejects trailing
+// bytes, BER indefinite lengths and non-canonical encodings.
+fn ParseDER(data:[]byte) DerValue, error
+{
+	if len(data) == 0
+	{
+		ret nil, error("asn1: empty DER input")
+	}
+	value, parsedEnd, e = derParseAt(data, 0, len(data), 0)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if parsedEnd != len(data)
+	{
+		ret nil, error("asn1: trailing data after DER value")
+	}
+	ret value, nil
+}
+
+fn derParseAt(data:[]byte, start:int64, limit:int64, depth:int64) DerValue, int64, error
+{
+	if depth > 32
+	{
+		ret nil, start, error("asn1: maximum nesting depth exceeded")
+	}
+	if start >= limit
+	{
+		ret nil, start, error("asn1: truncated identifier")
+	}
+	pos = start
+	first = data[pos]
+	pos += 1
+	if first == 0
+	{
+		ret nil, start, error("asn1: end-of-contents tag is not DER")
+	}
+	tagClassValue:byte = (first >> 6) & 3
+	constructed = (first & 32) != 0
+	tagNumber:int64 = int(first & 31)
+	if tagNumber == 31
+	{
+		if pos >= limit
+		{
+			ret nil, start, error("asn1: truncated high-tag identifier")
+		}
+		if data[pos] == 128
+		{
+			ret nil, start, error("asn1: non-minimal high-tag identifier")
+		}
+		tagNumber = 0
+		tagBytes = 0
+		terminated = false
+		for
+		{
+			if pos >= limit or tagBytes >= 5
+			{
+				ret nil, start, error("asn1: invalid high-tag identifier")
+			}
+			b = data[pos]
+			pos += 1
+			tagBytes += 1
+			tagNumber = (tagNumber << 7) | int(b & 127)
+			if tagNumber > 2147483647
+			{
+				ret nil, start, error("asn1: high-tag identifier is too large")
+			}
+			if (b & 128) == 0
+			{
+				terminated = true
+				break
+			}
+		}
+		if !terminated
+		{
+			ret nil, start, error("asn1: unterminated high-tag identifier")
+		}
+		if tagNumber < 31
+		{
+			ret nil, start, error("asn1: non-minimal high-tag identifier")
+		}
+	}
+	if pos >= limit
+	{
+		ret nil, start, error("asn1: truncated length")
+	}
+	lengthByte = data[pos]
+	pos += 1
+	length:int64 = 0
+	if lengthByte < 128
+	{
+		length = int(lengthByte)
+	}
+	else
+	{
+		lengthBytes = int(lengthByte & 127)
+		if lengthBytes == 0
+		{
+			ret nil, start, error("asn1: indefinite length is not DER")
+		}
+		if lengthBytes > 4 or pos + lengthBytes > limit
+		{
+			ret nil, start, error("asn1: invalid length encoding")
+		}
+		if data[pos] == 0
+		{
+			ret nil, start, error("asn1: non-minimal length encoding")
+		}
+		for i = 0; i < lengthBytes; i += 1
+		{
+			length = (length << 8) | int(data[pos + i])
+		}
+		if length < 128
+		{
+			ret nil, start, error("asn1: long length used for short value")
+		}
+		pos += lengthBytes
+	}
+	if length > 16777216
+	{
+		ret nil, start, error("asn1: element exceeds size limit")
+	}
+	if length > limit - pos
+	{
+		ret nil, start, error("asn1: truncated content")
+	}
+	contentStart = pos
+	contentEnd = pos + length
+	value = new DerValue
+	value.tagClass = tagClassValue
+	value.tagNumber = tagNumber
+	value.constructed = constructed
+	value.encoded = data[start:contentEnd]
+	value.content = data[contentStart:contentEnd]
+	if tagClassValue == 0
+	{
+		e = derValidateUniversal(value)
+		if e != nil
+		{
+			ret nil, start, e
+		}
+	}
+	if constructed
+	{
+		childPos = contentStart
+		for childPos < contentEnd
+		{
+			if len(value.children) >= 4096
+			{
+				ret nil, start, error("asn1: too many child elements")
+			}
+			child, next, ce = derParseAt(data, childPos, contentEnd, depth + 1)
+			if ce != nil
+			{
+				ret nil, start, ce
+			}
+			append(value.children, child)
+			childPos = next
+		}
+	}
+	ret value, contentEnd, nil
+}
+
+fn derValidateUniversal(value:DerValue) error
+{
+	if value.tagNumber == 16 or value.tagNumber == 17
+	{
+		if !value.constructed
+		{
+			ret error("asn1: SEQUENCE or SET must be constructed")
+		}
+		ret nil
+	}
+	if value.constructed
+	{
+		ret error("asn1: primitive universal value must not be constructed")
+	}
+	if value.tagNumber == 1
+	{
+		if len(value.content) != 1 or (value.content[0] != 0 and value.content[0] != 255)
+		{
+			ret error("asn1: invalid DER BOOLEAN")
+		}
+	}
+	else if value.tagNumber == 2 or value.tagNumber == 10
+	{
+		if !derValidInteger(value.content)
+		{
+			ret error("asn1: invalid DER INTEGER")
+		}
+	}
+	else if value.tagNumber == 3
+	{
+		if !derValidBitString(value.content)
+		{
+			ret error("asn1: invalid DER BIT STRING")
+		}
+	}
+	else if value.tagNumber == 5
+	{
+		if len(value.content) != 0
+		{
+			ret error("asn1: NULL must be empty")
+		}
+	}
+	else if value.tagNumber == 6
+	{
+		if !derValidOID(value.content)
+		{
+			ret error("asn1: invalid DER OBJECT IDENTIFIER")
+		}
+	}
+	ret nil
+}
+
+fn derValidInteger(data:[]byte) bool
+{
+	if len(data) == 0
+	{
+		ret false
+	}
+	if len(data) > 1 and ((data[0] == 0 and (data[1] & 128) == 0) or (data[0] == 255 and (data[1] & 128) != 0))
+	{
+		ret false
+	}
+	ret true
+}
+
+fn derValidBitString(data:[]byte) bool
+{
+	if len(data) == 0 or data[0] > 7
+	{
+		ret false
+	}
+	if data[0] != 0 and (data[len(data) - 1] & ((1 << uint(data[0])) - 1)) != 0
+	{
+		ret false
+	}
+	ret true
+}
+
+fn derValidOID(data:[]byte) bool
+{
+	if len(data) == 0
+	{
+		ret false
+	}
+	inSubidentifier = false
+	for i = 0; i < len(data); i += 1
+	{
+		b = data[i]
+		if !inSubidentifier and b == 128
+		{
+			ret false
+		}
+		inSubidentifier = (b & 128) != 0
+	}
+	ret !inSubidentifier
+}

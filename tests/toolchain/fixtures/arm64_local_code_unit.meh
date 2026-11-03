@@ -1,0 +1,113 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+// Keep synthetic address locals distinct from real tuple leaf metadata.
+fn arm64WideTupleWords(t:SType) int64
+{
+	if t.localShape == Arm64LocalAddress { ret 3 }
+	if t.kind != TK.Tuple { ret 0 }
+	if t.width != 0 { ret t.width }
+	words = cleanupWords(t); if words <= 2 { ret 0 }; ret words
+}
+fn arm64SupportedPairTuple(t:SType, s:Arm64State) bool { ret t != nil and t.localShape == Arm64LocalPair }
+fn arm64ScalarFloatType(t:SType) bool { ret t != nil and (t.localShape == Arm64LocalFloat or (t.kind == TK.Float and (t.width == 32 or t.width == 64))) }
+fn arm64IntegerType(t:SType) bool { ret t != nil and (t.kind == TK.Int or t.kind == TK.UInt) and (t.width == 8 or t.width == 16 or t.width == 32 or t.width == 64) }
+
+fn localFragments(items:[]arm64obj.Item) string
+{
+	localCacheControls()
+	for kind = [Arm64LocalWord, Arm64LocalFloat, Arm64LocalPair, Arm64LocalAddress]
+	{
+		for offset = [-8, 1, 16777216, 9223372036854775800]
+		{
+			code, err = arm64LocalReadCode(offset, kind)
+			requireCode(code == nil and err != nil, "invalid local home")
+		}
+	}
+	bad, invalidKind = arm64LocalReadCode(0, 99)
+	requireCode(bad == nil and invalidKind != nil, "invalid local read kind")
+	addresses = ["  mov x0, sp\n", "  mov x0, sp\n  add x0, x0, #8\n", "  mov x0, sp\n  add x0, x0, #1, lsl #12\n", "  mov x0, sp\n  add x0, x0, #7, lsl #12\n  add x0, x0, #4072\n"]
+	reference = ""
+	for index, offset = [int64(0), int64(8), int64(4096), int64(32744)]
+	{
+		for kind = [Arm64LocalWord, Arm64LocalFloat, Arm64LocalPair, Arm64LocalAddress]
+		{
+			s = new Arm64State; s.locals["value"] = offset / 8
+			typ = new SType; typ.localShape = kind
+			code = arm64LocalExpressionCode("value", typ, s)
+			body, err = arm64CodeItemsResult(code)
+			requireCode(err == nil and code.complete and len(s.error) == 0, "typed local expression")
+			name = "_local_" + kind.str() + "_" + offset.str()
+			append(items, arm64obj.Label(name)); reference += name + ":\n"
+			for item = body { append(items, item) }
+			if kind == Arm64LocalAddress { reference += addresses[index] }
+			else if kind == Arm64LocalFloat { reference += "  ldr d0, [sp, #" + offset.str() + "]\n" }
+			else
+			{
+				reference += "  ldr x0, [sp, #" + offset.str() + "]\n"
+				if kind == Arm64LocalPair { reference += "  ldr x1, [sp, #" + (offset + 8).str() + "]\n" }
+			}
+			retInstruction = new arm64.Instruction; retInstruction.opcode = arm64.RET; retInstruction.rn = arm64.GPR(30, 64)
+			append(items, arm64obj.Instruction(retInstruction, nil)); reference += "  ret\n"
+		}
+	}
+	s = new Arm64State; s.locals["value"] = 1; s.scalarRegisters["value"] = "x11"; s.floatRegisters["value"] = "d16"
+	typ = new SType; typ.localShape = Arm64LocalWord
+	code = arm64LocalExpressionCode("value", typ, s)
+	requireCode(code.complete and arm64CodeText(code) == "  mov x0, x11\n" and codeText(code) == "  orr x0, xzr, x11\n", "typed integer register cache retained with legacy alias")
+	typ.localShape = Arm64LocalFloat; code = arm64LocalExpressionCode("value", typ, s)
+	requireCode(code.complete and codeText(code) == "  fmov d0, d16\n", "typed float register cache retained")
+	for kind = [Arm64LocalPair, Arm64LocalAddress]
+	{
+		typ.localShape = kind; code = arm64LocalExpressionCode("value", typ, s)
+		requireCode(code.complete, "aggregate storage takes precedence over scalar caches")
+	}
+	typ.localShape = Arm64LocalWord; s.scalarRegisters["value"] = "x0"
+	requireCode(codeText(arm64LocalExpressionCode("value", typ, s)) == "", "matching cached result needs no move")
+	code = arm64LocalExpressionCode("missing", typ, s)
+	requireCode(s.error == "unknown integer or boolean local 'missing'", "missing local error preserved")
+	ret reference
+}
+
+fn localCacheControls()
+{
+	for name = ["", "w0", "sp", "x31", "x-1", "x00", "x01", "x1x", "x0, x1"]
+	{
+		register, err = arm64IntegerCacheRegister(name)
+		requireCode(register == nil and err != nil, "invalid integer cache identifier")
+	}
+	for number = [int64(0), int64(9), int64(11), int64(30)]
+	{
+		name = "x" + number.str(); register, err = arm64IntegerCacheRegister(name)
+		requireCode(err == nil and register.number == number and register.width == 64, "integer cache identifier")
+		for destination = [int64(0), int64(9), int64(30)]
+		{
+			s = new Arm64State; s.scalarRegisters["v"] = name
+			code = arm64IntegerLocalCode("v", arm64.GPR(destination, 64), s)
+			expected = "  mov x" + destination.str() + ", " + name + "\n"; if destination == number { expected = "" }
+			requireCode(code.complete and s.error == "" and arm64CodeText(code) == expected, "typed integer cache move and self-move elision: " + expected + "actual: " + arm64CodeText(code) + " error: " + s.error)
+		}
+	}
+	missing:arm64.Register = nil
+	for bad = [missing, arm64.GPR(31, 64), arm64.GPR(0, 32), arm64.SIMD(0, 64), arm64.SP(64)]
+	{
+		s = new Arm64State; code = arm64IntegerLocalCode("v", bad, s)
+		requireCode(len(s.error) > 0 and len(code.parts) == 0, "invalid integer local destination")
+	}
+	for cache = ["d0", "d16", "d31"]
+	{
+		s = new Arm64State; s.floatRegisters["v"] = cache
+		code = arm64FloatLocalStoreCode("v", -1, s)
+		requireCode(code.complete and s.error == "" and arm64CodeText(code) == "  fmov " + cache + ", d0\n", "floating cache store precedes unused home, retaining self moves")
+	}
+	s = new Arm64State; s.scalarRegisters["v"] = "bad"
+	code = arm64IntegerLocalCode("v", arm64.GPR(0, 64), s); requireCode(len(s.error) > 0, "invalid cached integer reports an error")
+	s = new Arm64State; s.floatRegisters["v"] = "bad"
+	code = arm64FloatLocalStoreCode("v", 0, s); requireCode(len(s.error) > 0, "invalid cached floating destination reports an error")
+	s = new Arm64State; s.locals["v"] = 1
+	code = arm64IntegerLocalCode("v", arm64.GPR(9, 64), s)
+	requireCode(code.complete and s.error == "" and arm64CodeText(code) == "  ldr x9, [sp, #8]\n", "uncached integer home")
+	code = arm64FloatLocalStoreCode("v", 1, s)
+	requireCode(code.complete and s.error == "" and arm64CodeText(code) == "  str d0, [sp, #8]\n", "uncached widened float home")
+}

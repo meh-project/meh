@@ -1,0 +1,127 @@
+@mod mehc
+@dot compiler
+
+fn arm64MatchExpressionType(n:Node, s:Arm64State) SType
+{
+	cached = s.localTypes[n.text2 + ".result"]
+	if cached != nil { ret cached }
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	result = new SType(TK.Invalid, 0, "")
+	for c = n.extra
+	{
+		scope = arm64CopyLocalScope(s)
+		s.locals = scope.locals
+		s.localTypes = scope.types
+		if (c.text == "OK" or c.text == "Err") and len(n.parts) == 1
+		{
+			sig = arm64CallSignature(n.parts[0], s)
+			if sig != nil and len(sig.results) == 2 and len(c.parts) > 0
+			{
+				index = 0
+				binding = c.parts[0].text
+				if c.text == "Err" { index = 1; if binding == "_" and len(c.parts) == 2 { binding = c.parts[1].text } }
+				if binding != "_" { s.localTypes[binding] = sig.results[index] }
+			}
+		}
+		if c.text == "type" and len(c.parts) > 0
+		{
+			info:StructInfo = nil
+			if len(n.parts) == 1 { info = arm64ClassInfo(arm64ExprType(n.parts[0], s), s) }
+			if info != nil and info.isVariant
+			{
+				index = arm64VariantCaseIndex(c, info)
+				if index >= 0
+				{
+					for i, field = info.variantCases[index].fields
+					{
+						if i < len(c.parts) and c.parts[i].text != "_" { s.localTypes[c.parts[i].text] = field.typ }
+					}
+				}
+			}
+			else { s.localTypes[c.parts[0].text] = arm64DeclaredType(c.text2, s) }
+		}
+		if len(c.more) == 1 { result = arm64ExprType(c.more[0], s) }
+		s.locals = parentLocals
+		s.localTypes = parentTypes
+		if result.kind != TK.Invalid and result.kind != TK.Nil { break }
+	}
+	ret result
+}
+
+// Collect expression children in the enclosing scope; statement bodies collect
+// their expressions after entering the corresponding branch or loop scope.
+fn arm64CollectExpressionMatches(n:Node, s:Arm64State)
+{
+	if n.kind == N.Lambda { ret }
+	if n.kind == N.MatchExpr { arm64CollectMatchExpression(n, s); ret }
+	for child = n.parts { arm64CollectExpressionMatches(child, s) }
+	for child = n.extra { arm64CollectExpressionMatches(child, s) }
+	for child = n.more { arm64CollectExpressionMatches(child, s) }
+	frame = arm64TupleCallFrame(n, s)
+	if frame != nil { s.tupleCallFrames[arm64StatementKey(n)] = frame }
+}
+
+fn arm64CollectStatementExpressions(n:Node, s:Arm64State)
+{
+	if n.kind == N.Block or n.kind == N.Defer or n.kind == N.Select { ret }
+	if n.kind == N.For
+	{
+		for child = n.parts { arm64CollectStatementExpressions(child, s) }
+		ret
+	}
+	for child = n.parts { arm64CollectExpressionMatches(child, s) }
+	if n.kind == N.MatchStmt
+	{
+		for c = n.extra { for pattern = c.parts { arm64CollectExpressionMatches(pattern, s) } }
+		ret
+	}
+	if n.kind == N.If { ret }
+	for child = n.extra { arm64CollectExpressionMatches(child, s) }
+	for child = n.more { arm64CollectExpressionMatches(child, s) }
+}
+
+fn arm64CollectMatchExpression(n:Node, s:Arm64State)
+{
+	if len(n.text2) == 0 { n.text2 = "$match-expression-" + s.nextLabel.str(); s.nextLabel += 1 }
+	_, collected = s.locals[n.text2 + ".result"]
+	if collected { ret }
+	for subject = n.parts { arm64CollectExpressionMatches(subject, s) }
+	typ = arm64MatchExpressionType(n, s)
+	if !arm64LocalValueType(typ, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support match expression result type '" + typ.name + "' at " + s.sourcePath + ":" + n.line.str()
+		ret
+	}
+	s.locals[n.text2 + ".result"] = s.localCount
+	s.localTypes[n.text2 + ".result"] = typ
+	s.localCount += arm64ABIWords(typ)
+	lowered = new Node(N.MatchStmt)
+	lowered.text2 = n.text2 + ".subject"
+	lowered.line = n.line
+	lowered.source = n.source
+	lowered.parts = n.parts
+	for c = n.extra
+	{
+		if len(c.more) != 1 { s.error = "malformed match expression arm at " + s.sourcePath + ":" + c.line.str(); ret }
+		arm = new Node(N.MatchCase)
+		arm.text = c.text
+		arm.text2 = c.text2
+		arm.line = c.line
+		arm.source = c.source
+		arm.parts = c.parts
+		assignment = new Node(N.Assign)
+		assignment.line = c.line
+		assignment.source = c.source
+		target = new Node(N.Name)
+		target.text = n.text2 + ".result"
+		append(assignment.parts, target)
+		append(assignment.parts, c.more[0])
+		append(arm.tail, assignment)
+		append(lowered.extra, arm)
+		for pattern = c.parts { arm64CollectExpressionMatches(pattern, s) }
+	}
+	s.matchExpressions[n.text2] = lowered
+	if arm64IsResultMatch(lowered) { arm64CollectResultMatch(lowered, s) }
+	else { arm64CollectValueMatch(lowered, s) }
+}

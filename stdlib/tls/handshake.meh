@@ -1,0 +1,498 @@
+@mod tls
+@inc os
+@inc crypto
+@inc net
+@inc rand
+
+// handshake: the TLS 1.2 client handshake — ClientHello through both
+// Finished messages — plus the PRF and key schedule. Only the ECDHE_RSA
+// suites (AES-128-GCM and ChaCha20-Poly1305) over X25519 are offered.
+
+const handshakeClientHello:int64 = 1
+const handshakeServerHello:int64 = 2
+const handshakeEndOfEarlyData:int64 = 5
+const handshakeCertificate:int64 = 11
+const handshakeServerKeyExchange:int64 = 12
+const handshakeServerHelloDone:int64 = 14
+const handshakeClientKeyExchange:int64 = 16
+const handshakeFinished:int64 = 20
+
+const tlsGroupX25519:int64 = 0x001D
+const sigAlgRSA_PKCS1_SHA256:int64 = 0x0401
+const sigAlgRSA_PKCS1_SHA384:int64 = 0x0501
+const sigAlgRSA_PKCS1_SHA512:int64 = 0x0601
+
+// tlsPRF is the TLS 1.2 pseudo-random function: P_hash over HMAC-SHA256 of
+// the secret, seeded with label and seed.
+fn tlsPRF(secret:[]byte, label:string, seed:[]byte, length:int64) []byte
+{
+	s = tlsJoin(strbytes(label), seed)
+	a = crypto.HMACSHA256(secret, s)
+	out = new([]byte)
+	for len(out) < length
+	{
+		block = crypto.HMACSHA256(secret, tlsJoin(a, s))
+		for i = 0; i < len(block); i += 1
+		{
+			append(out, block[i])
+		}
+		a = crypto.HMACSHA256(secret, a)
+	}
+	ret out[0:length]
+}
+
+fn handshakeFrame(msgType:int64, body:[]byte) []byte
+{
+	out = bytes(4 + len(body))
+	out[0] = tlsByte(msgType)
+	l = u24be(len(body))
+	out[1] = l[0]
+	out[2] = l[1]
+	out[3] = l[2]
+	for i = 0; i < len(body); i += 1
+	{
+		out[4 + i] = body[i]
+	}
+	ret out
+}
+
+// HandshakeState carries everything the client handshake needs across its
+// records and messages.
+class HandshakeState
+{
+	host:string
+	conn:net.Conn
+	buffer:SocketBuffer
+	clientRandom:[]byte
+	serverRandom:[]byte
+	suite:int64
+	messages:[]byte
+	leftover:[]byte
+	leaf:crypto.X509Certificate
+	intermediates:[]crypto.X509Certificate
+	serverParams:[]byte
+	signature:[]byte
+	signatureAlg:int64
+	serverPublic:[]byte
+	clientPublic:[]byte
+	masterSecret:[]byte
+	cipher:RecordCipher
+	fn init(conn:net.Conn, host:string)
+	{
+		self.host = host
+		self.conn = conn
+		self.buffer = new SocketBuffer(conn)
+		self.messages = bytes(0)
+		self.leftover = bytes(0)
+		self.intermediates = new([]crypto.X509Certificate)
+		self.cipher = new RecordCipher
+	}
+}
+
+fn appendHandshake(state:HandshakeState, msgType:int64, body:[]byte)
+{
+	state.messages = tlsJoin(state.messages, handshakeFrame(msgType, body))
+}
+
+fn sendHandshake(state:HandshakeState, msgType:int64, body:[]byte) error
+{
+	appendHandshake(state, msgType, body)
+	ret writeRecord(state.conn, state.cipher, TLSRecordHandshake, handshakeFrame(msgType, body))
+}
+
+// readHandshake returns the next handshake message, buffering records that
+// carry several messages. Each message joins the transcript.
+fn readHandshake(state:HandshakeState) int64, []byte, error
+{
+	for
+	{
+		if len(state.leftover) >= 4
+		{
+			msglen = be24(state.leftover, 1)
+			if len(state.leftover) >= 4 + msglen
+			{
+				msgType = int(state.leftover[0])
+				body = state.leftover[4:4 + msglen]
+				state.leftover = state.leftover[4 + msglen:len(state.leftover)]
+				appendHandshake(state, msgType, body)
+				ret msgType, body, nil
+			}
+		}
+		ctype, payload, e = readRecord(state.buffer, state.cipher)
+		if e != nil
+		{
+			ret 0, bytes(0), e
+		}
+		if ctype == TLSRecordHandshake
+		{
+			state.leftover = tlsJoin(state.leftover, payload)
+			continue
+		}
+		ret 0, bytes(0), error("tls: expected handshake record")
+	}
+}
+
+
+fn pointFormatsExtension() []byte
+{
+	body = bytes(0)
+	append(body, 1)
+	append(body, 0)
+	ret tlsJoin(u16be(0x000B), tlsJoin(u16be(len(body)), body))
+}
+
+
+fn parseServerHello(state:HandshakeState, body:[]byte) error
+{
+	if len(body) < 38
+	{
+		ret error("tls: short server hello")
+	}
+	if be16(body, 0) != tlsRecordVersion
+	{
+		ret error("tls: server does not speak TLS 1.2")
+	}
+	state.serverRandom = body[2:34]
+	downgrade = Tls13RejectDowngrade(state.serverRandom, TLS12Version, true)
+	if downgrade != nil
+	{
+		ret downgrade
+	}
+	offset = 34
+	if offset >= len(body)
+	{
+		ret error("tls: truncated server hello")
+	}
+	sidLen = int(body[offset])
+	offset = offset + 1 + sidLen
+	if offset + 3 > len(body)
+	{
+		ret error("tls: truncated server hello session")
+	}
+	suite = be16(body, offset)
+	if suite != TLSCipherAES128GCM and suite != TLSCipherChaCha20
+	{
+		ret error("tls: server selected unsupported cipher suite")
+	}
+	state.suite = suite
+	offset = offset + 2
+	if body[offset] != 0
+	{
+		ret error("tls: server selected a compression method")
+	}
+	ret nil
+}
+
+fn parseServerCertificate(state:HandshakeState, body:[]byte) error
+{
+	if len(body) < 3
+	{
+		ret error("tls: short certificate message")
+	}
+	listLen = be24(body, 0)
+	offset = 3
+	limit = 3 + listLen
+	if limit > len(body)
+	{
+		ret error("tls: truncated certificate list")
+	}
+	first = true
+	for offset < limit
+	{
+		if offset + 3 > limit
+		{
+			ret error("tls: truncated certificate length")
+		}
+		certLen = be24(body, offset)
+		offset = offset + 3
+		if offset + certLen > limit
+		{
+			ret error("tls: truncated certificate body")
+		}
+		der = body[offset:offset + certLen]
+		offset = offset + certLen
+		cert, e = crypto.ParseX509(der)
+		if e != nil
+		{
+			ret error("tls: server sent an invalid certificate")
+		}
+		if first
+		{
+			state.leaf = cert
+			first = false
+		}
+		else
+		{
+			append(state.intermediates, cert)
+		}
+	}
+	if state.leaf == nil
+	{
+		ret error("tls: server sent no certificate")
+	}
+	ret nil
+}
+
+fn parseServerKeyExchange(state:HandshakeState, body:[]byte) error
+{
+	if len(body) < 4
+	{
+		ret error("tls: short server key exchange")
+	}
+	if int(body[0]) != 3
+	{
+		ret error("tls: unsupported ECDH curve type")
+	}
+	if be16(body, 1) != tlsGroupX25519
+	{
+		ret error("tls: unsupported ECDH curve")
+	}
+	pubLen = int(body[3])
+	if len(body) < 4 + pubLen + 4
+	{
+		ret error("tls: truncated server key exchange point")
+	}
+	state.serverPublic = body[4:4 + pubLen]
+	offset = 4 + pubLen
+	state.serverParams = body[0:offset]
+	state.signatureAlg = be16(body, offset)
+	offset = offset + 2
+	sigLen = be16(body, offset)
+	offset = offset + 2
+	if offset + sigLen > len(body)
+	{
+		ret error("tls: truncated server key exchange signature")
+	}
+	state.signature = body[offset:offset + sigLen]
+	ret nil
+}
+
+// verifyServerSignature checks the ECDHE signature against the leaf's public
+// key, over client_random, server_random and the server parameters.
+fn verifyServerSignature(state:HandshakeState) error
+{
+	if state.leaf == nil or state.leaf.publicKey == nil
+	{
+		ret error("tls: no server certificate for key exchange")
+	}
+	signed = tlsJoin(state.clientRandom, state.serverRandom)
+	signed = tlsJoin(signed, state.serverParams)
+	ok = false
+	if state.signatureAlg == sigAlgRSA_PKCS1_SHA256
+	{
+		ok = crypto.RSAVerifySHA256(state.leaf.publicKey, crypto.SHA256(signed), state.signature)
+	}
+	else if state.signatureAlg == sigAlgRSA_PKCS1_SHA384
+	{
+		ok = crypto.RSAVerifySHA384(state.leaf.publicKey, crypto.SHA384(signed), state.signature)
+	}
+	else if state.signatureAlg == sigAlgRSA_PKCS1_SHA512
+	{
+		ok = crypto.RSAVerifySHA512(state.leaf.publicKey, crypto.SHA512(signed), state.signature)
+	}
+	else if state.signatureAlg == 0x0804
+	{
+		ok = crypto.RSAVerifyPSSSHA256(state.leaf.publicKey, crypto.SHA256(signed), state.signature)
+	}
+	else
+	{
+		ret error("tls: unsupported signature algorithm")
+	}
+	if !ok
+	{
+		ret error("tls: server key exchange signature verification failed")
+	}
+	ret nil
+}
+
+// deriveKeys computes the pre-master secret over X25519 and runs the TLS 1.2
+// key schedule, filling the RecordCipher.
+fn deriveKeys(state:HandshakeState) error
+{
+	privateKey, pe = rand.Bytes(32)
+	if pe != nil
+	{
+		ret pe
+	}
+	clientPublic, ce = crypto.X25519Public(privateKey)
+	if ce != nil
+	{
+		ret ce
+	}
+	state.clientPublic = clientPublic
+	preMaster, xe = crypto.X25519Shared(privateKey, state.serverPublic)
+	if xe != nil
+	{
+		ret xe
+	}
+	state.masterSecret = tlsPRF(preMaster, "master secret", tlsJoin(state.clientRandom, state.serverRandom), 48)
+	keyLength = 32
+	if state.suite == TLSCipherAES128GCM
+	{
+		keyLength = 16
+	}
+	ivLength = 4
+	if state.suite == TLSCipherChaCha20 { ivLength = 12 }
+	block = tlsPRF(state.masterSecret, "key expansion", tlsJoin(state.serverRandom, state.clientRandom), keyLength * 2 + ivLength * 2)
+	state.cipher.suite = state.suite
+	state.cipher.writeKey = block[0:keyLength]
+	state.cipher.readKey = block[keyLength:keyLength * 2]
+	state.cipher.writeIV = block[keyLength * 2:keyLength * 2 + ivLength]
+	state.cipher.readIV = block[keyLength * 2 + ivLength:keyLength * 2 + ivLength * 2]
+	ret nil
+}
+
+fn sendChangeCipherSpec(state:HandshakeState) error
+{
+	payload = bytes(0)
+	append(payload, 1)
+	e = writeRecord(state.conn, state.cipher, TLSRecordChangeCipherSpec, payload)
+	if e != nil
+	{
+		ret e
+	}
+	state.cipher.writeEncrypted = true
+	ret nil
+}
+
+fn sendFinished(state:HandshakeState) error
+{
+	verify = tlsPRF(state.masterSecret, "client finished", crypto.SHA256(state.messages), 12)
+	appendHandshake(state, handshakeFinished, verify)
+	e = writeRecord(state.conn, state.cipher, TLSRecordHandshake, handshakeFrame(handshakeFinished, verify))
+	ret e
+}
+
+fn readServerFinished(state:HandshakeState) error
+{
+	for
+	{
+		ctype, payload, e = readRecord(state.buffer, state.cipher)
+		if e != nil
+		{
+			ret e
+		}
+		if ctype == TLSRecordChangeCipherSpec
+		{
+			if len(payload) != 1 or payload[0] != 1
+			{
+				ret error("tls: invalid change cipher spec")
+			}
+			state.cipher.readEncrypted = true
+			continue
+		}
+		if ctype == TLSRecordHandshake
+		{
+			state.leftover = tlsJoin(state.leftover, payload)
+			msgType, body, he = readHandshake(state)
+			if he != nil
+			{
+				ret he
+			}
+			if msgType != handshakeFinished
+			{
+				ret error("tls: expected finished from server")
+			}
+			transcript = state.messages[0:len(state.messages) - 16]
+			expected = tlsPRF(state.masterSecret, "server finished", crypto.SHA256(transcript), 12)
+			if !crypto.ConstantTimeEqual(expected, body)
+			{
+				ret error("tls: server finished verification failed")
+			}
+			ret nil
+		}
+		ret error("tls: expected change cipher spec from server")
+	}
+}
+
+// tls12NegotiatedHandshake continues the client handshake over the original TCP
+// connection, verifying the server certificate chain against store and
+// returning a ready SecureConn.
+fn tls12NegotiatedHandshake(live:Tls13LiveState, hello:[]byte, serverHello:[]byte, store:crypto.TrustStore) SecureConn, error
+{
+	state = new HandshakeState(live.conn, live.host)
+	state.buffer = live.buffer
+	state.leftover = live.leftover
+	state.messages = live.messages
+	state.clientRandom = hello[2:34]
+	pe = parseServerHello(state, serverHello)
+	if pe != nil { ret nil, pe }
+	selected, ae = tls12ServerExtensions(serverHello, live.protocols)
+	if ae != nil { ret nil, ae }
+
+	msgType, body, re = readHandshake(state)
+	if re != nil or msgType != handshakeCertificate
+	{
+		ret nil, error("tls: expected certificate message")
+	}
+	ce = parseServerCertificate(state, body)
+	if ce != nil
+	{
+		ret nil, ce
+	}
+
+	ve = verifyServerCertificate(state.host, state.leaf, state.intermediates, store)
+	if ve != nil
+	{
+		ret nil, ve
+	}
+
+	msgType, body, re = readHandshake(state)
+	if re != nil or msgType != handshakeServerKeyExchange
+	{
+		ret nil, error("tls: expected server key exchange")
+	}
+	ke = parseServerKeyExchange(state, body)
+	if ke != nil
+	{
+		ret nil, ke
+	}
+	se = verifyServerSignature(state)
+	if se != nil
+	{
+		ret nil, se
+	}
+
+	msgType, body, re = readHandshake(state)
+	if re != nil or msgType != handshakeServerHelloDone
+	{
+		ret nil, error("tls: expected server hello done")
+	}
+
+	dk = deriveKeys(state)
+	if dk != nil
+	{
+		ret nil, dk
+	}
+
+	keyEx = bytes(0)
+	append(keyEx, 32)
+	for i = 0; i < len(state.clientPublic); i += 1
+	{
+		append(keyEx, state.clientPublic[i])
+	}
+	cke = sendHandshake(state, handshakeClientKeyExchange, keyEx)
+	if cke != nil
+	{
+		ret nil, cke
+	}
+	cs = sendChangeCipherSpec(state)
+	if cs != nil
+	{
+		ret nil, cs
+	}
+	fe = sendFinished(state)
+	if fe != nil
+	{
+		ret nil, fe
+	}
+	sf = readServerFinished(state)
+	if sf != nil
+	{
+		ret nil, sf
+	}
+
+	secure = new SecureConn(state.conn, state.host, state.buffer, state.cipher)
+	secure.selectedProtocol = selected
+	ret secure, nil
+}

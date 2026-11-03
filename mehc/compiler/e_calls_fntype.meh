@@ -1,0 +1,184 @@
+@mod compiler
+@dot syntax
+
+extend class Analyzer
+{
+	fn rejectBorrowedTransfer(value:VarInfo, name:string) bool
+	{
+		// A borrow-qualified parameter may be reassigned to a fresh owned
+		// value. In that case VarInfo.owned is the current ownership state,
+		// while ownership retains the parameter's original qualifier.
+		if value == nil or value.owned or (value.ownership != "borrowed" and value.typ.ownership != "borrow:")
+		{
+			ret false
+		}
+		self.error("cannot transfer borrowed value '" + name + "'")
+		ret true
+	}
+
+	fn consumeTakenArgument(args:[]Node, index:int64, transferOwned:bool)
+	{
+		// Taking function-value calls and direct calls both move named managed
+		// arguments, including generated capture-cell fields. The transfer node
+		// makes clearing the source storage explicit to both emitters.
+		binding = self.bindingExpressionName(args[index])
+		if binding == "" { ret }
+		value = self.bindingExpressionVariable(args[index])
+		label = self.bindingExpressionLabel(args[index])
+		cell = self.deferCellInstance(args[index])
+		if self.rejectBorrowedTransfer(value, label) { ret }
+		if value == nil or value.moved { ret }
+		textValue = value.typ.kind == TK.Str or value.typ.kind == TK.Err
+		managedValue = self.managedType(value.typ) or textValue
+		// A plain record in a cell owns heap storage too, even though records
+		// are copied by ordinary variable arguments rather than refcounted.
+		cellRecord = cell != nil and value.typ.kind == TK.Struct
+		if !value.owned and !managedValue and !cellRecord { ret }
+		if self.hasBorrowOf(binding)
+		{
+			self.error("cannot consume '" + label + "' while it is borrowed")
+			ret
+		}
+		if transferOwned or managedValue or cellRecord
+		{
+			args[index] = self.takenBindingExpression(args[index])
+		}
+		value.moved = true
+		if self.nilCheck and cell != nil { self.nilFacts[binding] = false }
+	}
+
+	fn analyseFnValueArguments(fnType:string, args:[]Node)
+	{
+		rawParams = functionTypeNames(fnType, false)
+		params = self.fnTypeParams(fnType)
+		variadic = len(rawParams) > 0 and isVariadicParam(rawParams[len(rawParams) - 1])
+		fixed = len(params)
+		if variadic { fixed -= 1 }
+		spread = len(args) > 0 and args[len(args) - 1].flag
+		badArity = false
+		if spread and !variadic
+		{
+			self.error("function value is not variadic; cannot spread its last argument")
+			badArity = true
+		}
+		else if spread and len(args) != fixed + 1
+		{
+			self.error("function value expects " + (fixed + 1).str() + " arguments with a spread, got " + len(args).str())
+			badArity = true
+		}
+		else if variadic and !spread and len(args) < fixed
+		{
+			self.error("function value expects at least " + fixed.str() + " arguments, got " + len(args).str())
+			badArity = true
+		}
+		else if !variadic and len(args) != len(params)
+		{
+			self.error("wrong number of arguments to function value; expected " + params.len().str() + ", got " + args.len().str())
+			badArity = true
+		}
+		for i = 0; i < len(args); i += 1
+		{
+			arg = self.analyseExpr(args[i])
+			param:SType = nil
+			if i < fixed { param = params[i] }
+			else if variadic and i == fixed
+			{
+				if args[i].flag { param = params[len(params) - 1] }
+				else { param = self.storedTypeFromName(variadicElement(rawParams[len(rawParams) - 1])) }
+			}
+			else if variadic and i > fixed { param = self.storedTypeFromName(variadicElement(rawParams[len(rawParams) - 1])) }
+			if param != nil and !self.assignable(param, arg, args[i])
+			{
+				self.error("argument " + (i + 1).str() + " to function value requires " + typeName(param) + ", got " + typeName(arg))
+			}
+			if i < fixed { self.checkUniqueHandleArgument(args[i], arg, param) }
+			if param != nil and self.affineType(param) and self.affineListElementAccess(args[i]) and !StrHasPrefix(param.ownership, "borrow")
+			{
+				self.error("cannot pass an affine resource borrowed from a list to an owning parameter")
+			}
+			if !badArity and param != nil and param.ownership == "take:" and (args[i].kind == N.Name or self.deferCellInstance(args[i]) != nil)
+			{
+				self.consumeTakenArgument(args, i, true)
+			}
+		}
+	}
+
+	fn fnValueResult(fnType:string) SType
+	{
+		results = self.fnTypeResults(fnType)
+		if len(results) == 1
+		{
+			ret results[0]
+		}
+		ret makeType(TK.Invalid)
+	}
+	fn functionSignatureTypeKey(sig:FnSig) string
+	{
+		params = new([]string)
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			// Preserve variadic spelling and resolved ownership qualifiers.
+			name = sig.paramNames[i]
+			if !isVariadicParam(name)
+			{
+				_, typeName = splitNameType(name)
+				if isVariadicParam(typeName) { name = typeName }
+				else { name = self.fnTypeKey(sig.params[i]) }
+			}
+			append(params, name)
+		}
+		results = new([]string)
+		for i = 0; i < len(sig.results); i += 1
+		{
+			resultKey = self.fnTypeKey(sig.results[i])
+			if i < len(sig.borrowResultParameters) and sig.borrowResultParameters[i] >= 0
+			{
+				resultKey = "borrow(@" + sig.borrowResultParameters[i].str() + "):" + resultKey
+			}
+			append(results, resultKey)
+		}
+		ret encodeFnType(params, results)
+	}
+
+	fn fnTypeResults(fnType:string) []SType
+	{
+		out = new([]SType)
+		for name = fnTypeResultNames(fnType) { append(out, self.storedTypeFromName(name)) }
+		ret out
+	}
+
+	// fnTypeParams splits an encoded fn type into its parameter types.
+	fn fnTypeParams(fnType:string) []SType
+	{
+		out = new([]SType)
+		for name = functionTypeNames(fnType, false) { append(out, self.storedTypeFromName(name)) }
+		ret out
+	}
+}
+
+// Split result spellings without resolving types or synthesising interfaces.
+fn fnTypeResultNames(fnType:string) []string
+{
+	ret functionTypeNames(fnType, true)
+}
+
+// fnValueResultKey keeps borrowed-result provenance in function-value types.
+// Function types omit parameter names, so the encoded form uses the source
+// parameter's position while synthesized invoke methods retain its name.
+fn fnValueResultKey(a:Analyzer, resultName:string, params:[]Node, indexed:bool) string
+{
+	t = a.typeFromName(resultName)
+	key = a.fnTypeKey(t)
+	sig = new FnSig
+	sig.resultNames = new([]string)
+	append(sig.resultNames, resultName)
+	source = IrBorrowResultSourceAt(sig, 0)
+	if source == "" { ret key }
+	for i = 0; i < len(params); i += 1
+	{
+		if params[i].text != source { continue }
+		if indexed { ret "borrow(@" + i.str() + "):" + key }
+		ret "borrow(" + source + "):" + key
+	}
+	ret key
+}

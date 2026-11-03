@@ -1,0 +1,416 @@
+@mod big
+
+// big: magnitude arithmetic on little-endian uint64 limbs, ported from the
+// former native bignum runtime so the module runs entirely
+// in Meh. Magnitudes carry no leading zero limbs; zero is the empty list. The
+// 64x64->128 products the C code formed with unsigned __int128 are split here
+// into 32-bit halves, so no runtime support is needed.
+
+// mulhi returns the high 64 bits of a * b (Hacker's Delight 8-2). Every
+// intermediate product fits in uint64, so no carry is lost.
+fn mulhi(a:uint64, b:uint64) uint64
+{
+	aL = a & uint(0xFFFFFFFF)
+	aH = a >> 32
+	bL = b & uint(0xFFFFFFFF)
+	bH = b >> 32
+	t = aL * bL
+	w1 = t >> 32
+	t = aH * bL + w1
+	w2 = t & uint(0xFFFFFFFF)
+	w1 = t >> 32
+	t = aL * bH + w2
+	ret aH * bH + w1 + (t >> 32)
+}
+
+// magMulAdd returns the high and low 64 bits of a * b + add + carry. The
+// value fits in 128 bits (every addend is below 2^64), so the carry into the
+// high word is exact; hi can never wrap.
+fn magMulAdd(a:uint64, b:uint64, add:uint64, carry:uint64) uint64, uint64
+{
+	lo = a * b
+	hi = mulhi(a, b)
+	s = lo + add
+	if s < lo
+	{
+		hi += 1
+	}
+	lo = s
+	s = lo + carry
+	if s < lo
+	{
+		hi += 1
+	}
+	lo = s
+	ret lo, hi
+}
+
+// magCmp compares two magnitudes, returning -1, 0 or 1. Leading zero limbs
+// (e.g. a fixed-width remainder) are skipped.
+fn magCmp(a:[]uint64, b:[]uint64) int64
+{
+	na = len(a)
+	nb = len(b)
+	for na > 0 and a[na - 1] == 0
+	{
+		na -= 1
+	}
+	for nb > 0 and b[nb - 1] == 0
+	{
+		nb -= 1
+	}
+	if na != nb
+	{
+		if na < nb
+		{
+			ret -1
+		}
+		ret 1
+	}
+	for i = na - 1; i >= 0; i -= 1
+	{
+		if a[i] != b[i]
+		{
+			if a[i] < b[i]
+			{
+				ret -1
+			}
+			ret 1
+		}
+	}
+	ret 0
+}
+
+// magTrim drops leading zero limbs, returning a fresh empty list when nothing
+// remains so a trimmed magnitude never keeps a longer backing array alive.
+fn magTrim(xs:[]uint64) []uint64
+{
+	n = len(xs)
+	for n > 0 and xs[n - 1] == 0
+	{
+		n -= 1
+	}
+	if n == 0
+	{
+		ret new([]uint64)
+	}
+	ret xs[0:n]
+}
+
+// magAdd returns a + b.
+fn magAdd(a:[]uint64, b:[]uint64) []uint64
+{
+	na = len(a)
+	nb = len(b)
+	n = na
+	if nb > n
+	{
+		n = nb
+	}
+	out = new([]uint64)
+	carry:uint64 = 0
+	for i = 0; i < n; i += 1
+	{
+		av:uint64 = 0
+		if i < na
+		{
+			av = a[i]
+		}
+		bv:uint64 = 0
+		if i < nb
+		{
+			bv = b[i]
+		}
+		// sum = av + bv + carry as a 128-bit add; the carry stays 0 or 1
+		// because sum == 2^64-1 implies av + bv did not wrap.
+		sum = av + bv
+		hi:uint64 = 0
+		if sum < av
+		{
+			hi = 1
+		}
+		prev = sum
+		sum = sum + carry
+		if sum < prev
+		{
+			hi += 1
+		}
+		append(out, sum)
+		carry = hi
+	}
+	if carry != 0
+	{
+		append(out, carry)
+	}
+	ret magTrim(out)
+}
+
+// magSub returns a - b; the caller guarantees a >= b as magnitudes.
+fn magSub(a:[]uint64, b:[]uint64) []uint64
+{
+	na = len(a)
+	nb = len(b)
+	out = new([]uint64)
+	borrow:uint64 = 0
+	for i = 0; i < na; i += 1
+	{
+		av = a[i]
+		bv:uint64 = 0
+		if i < nb
+		{
+			bv = b[i]
+		}
+		d = av - bv
+		br:uint64 = 0
+		if av < bv
+		{
+			br = 1
+		}
+		if borrow == 1
+		{
+			if d == 0
+			{
+				br = 1
+			}
+			d = d - 1
+		}
+		append(out, d)
+		borrow = br
+	}
+	ret magTrim(out)
+}
+
+// magMul returns a * b (schoolbook).
+fn magMul(a:[]uint64, b:[]uint64) []uint64
+{
+	na = len(a)
+	nb = len(b)
+	if na == 0 or nb == 0
+	{
+		ret new([]uint64)
+	}
+	out = new([]uint64)
+	for i = 0; i < na + nb; i += 1
+	{
+		append(out, uint(0))
+	}
+	for j = 0; j < nb; j += 1
+	{
+		if b[j] == 0
+		{
+			continue
+		}
+		carry:uint64 = 0
+		for i = 0; i < na; i += 1
+		{
+			lo, hi = magMulAdd(a[i], b[j], out[i + j], carry)
+			out[i + j] = lo
+			carry = hi
+		}
+		// The top column is touched only by this row (later rows write
+		// higher indices), so it is still zero here.
+		out[na + j] = carry
+	}
+	ret magTrim(out)
+}
+
+// magSubFixed subtracts b from the fixed-width remainder rem in place;
+// requires rem >= b. The remainder keeps its width so the division loop can
+// keep shifting it left by one bit.
+fn magSubFixed(rem:[]uint64, b:[]uint64)
+{
+	na = len(rem)
+	nb = len(b)
+	borrow:uint64 = 0
+	for i = 0; i < na; i += 1
+	{
+		av = rem[i]
+		bv:uint64 = 0
+		if i < nb
+		{
+			bv = b[i]
+		}
+		d = av - bv
+		br:uint64 = 0
+		if av < bv
+		{
+			br = 1
+		}
+		if borrow == 1
+		{
+			if d == 0
+			{
+				br = 1
+			}
+			d = d - 1
+		}
+		rem[i] = d
+		borrow = br
+	}
+}
+
+// magDivMod returns the quotient and remainder of a / b as magnitudes; b
+// must be non-zero.
+fn magDivMod(a:[]uint64, b:[]uint64) []uint64, []uint64
+{
+	na = len(a)
+	nb = len(b)
+	if nb == 0
+	{
+		eprintln("big: integer division by zero")
+		exit(1)
+	}
+	if na < nb or magCmp(a, b) < 0
+	{
+		ret new([]uint64), a
+	}
+	rem = new([]uint64)
+	quo = new([]uint64)
+	for i = 0; i < na; i += 1
+	{
+		append(rem, uint(0))
+		append(quo, uint(0))
+	}
+	// Binary long division: for every bit from the top, shift the remainder
+	// left, bring in the next bit of the dividend, and subtract the divisor
+	// when it fits. Slower than Knuth D but much easier to get right.
+	bits = na * 64
+	for bits > 0
+	{
+		if ((a[(bits - 1) / 64] >> uint((bits - 1) % 64)) & uint(1)) != 0
+		{
+			break
+		}
+		bits -= 1
+	}
+	for bit = bits - 1; bit >= 0; bit -= 1
+	{
+		carry:uint64 = 0
+		for i = 0; i < na; i += 1
+		{
+			next = rem[i] >> uint(63)
+			rem[i] = (rem[i] << uint(1)) | carry
+			carry = next
+		}
+		rem[0] = rem[0] | ((a[bit / 64] >> uint(bit % 64)) & uint(1))
+		if magCmp(rem, b) >= 0
+		{
+			magSubFixed(rem, b)
+			quo[bit / 64] = quo[bit / 64] | (uint(1) << uint(bit % 64))
+		}
+	}
+	ret magTrim(quo), magTrim(rem)
+}
+
+fn magFixed(value:[]uint64, width:int64) []uint64
+{
+	out = new([]uint64)
+	for i = 0; i < width; i += 1
+	{
+		v:uint64 = 0
+		if i < len(value) { v = value[i] }
+		append(out, v)
+	}
+	ret out
+}
+
+fn magMontInverseWord(word:uint64) uint64
+{
+	inv:uint64 = 1
+	for i = 0; i < 6; i += 1 { inv = inv * (uint(2) - word * inv) }
+	ret uint(0) - inv
+}
+
+fn magMontReduce(product:[]uint64, modulus:[]uint64, nInv:uint64, width:int64) []uint64
+{
+	t = magFixed(product, width * 2 + 1)
+	for i = 0; i < width; i += 1
+	{
+		m = t[i] * nInv; carry:uint64 = 0
+		for j = 0; j < width; j += 1
+		{
+			lo, hi = magMulAdd(modulus[j], m, t[i + j], carry)
+			t[i + j] = lo; carry = hi
+		}
+		index = i + width; sum = t[index] + carry
+		overflow:bool = sum < t[index]; t[index] = sum; index += 1
+		for overflow and index < len(t)
+		{
+			next = t[index] + uint(1); overflow = next == 0; t[index] = next; index += 1
+		}
+	}
+	out = t[width:width + width]
+	if t[width * 2] != 0
+	{
+		rMinusN = new([]uint64)
+		for i = 0; i < width; i += 1 { append(rMinusN, uint(0)) }
+		append(rMinusN, uint(1))
+		rMinusN = magSub(rMinusN, modulus)
+		out = magAdd(out, rMinusN)
+	}
+	if magCmp(out, modulus) >= 0 { out = magSub(out, modulus) }
+	ret magFixed(out, width)
+}
+
+fn magMontMul(a:[]uint64, b:[]uint64, modulus:[]uint64, nInv:uint64, width:int64) []uint64
+{
+	ret magMontReduce(magMul(a, b), modulus, nInv, width)
+}
+
+fn magMontDoubleMod(value:[]uint64, modulus:[]uint64, width:int64) []uint64
+{
+	out = magAdd(value, value)
+	if magCmp(out, modulus) >= 0 { out = magSub(out, modulus) }
+	ret magFixed(out, width)
+}
+
+fn magMontModPow(base:[]uint64, exponent:[]uint64, modulus:[]uint64) []uint64
+{
+	width = len(modulus); modulusFixed = magFixed(modulus, width)
+	nInv = magMontInverseWord(modulusFixed[0])
+	r2 = magFixed(new([]uint64), width); r2[0] = 1
+	for i = 0; i < width * 128; i += 1 { r2 = magMontDoubleMod(r2, modulusFixed, width) }
+	one = magFixed(new([]uint64), width); one[0] = 1
+	result = magMontMul(one, r2, modulusFixed, nInv, width)
+	factor = magMontMul(magFixed(base, width), r2, modulusFixed, nInv, width)
+	bits = len(exponent) * 64
+	for bits > 0 and ((exponent[(bits - 1) / 64] >> uint((bits - 1) % 64)) & uint(1)) == 0 { bits -= 1 }
+	for bit = bits - 1; bit >= 0; bit -= 1
+	{
+		result = magMontMul(result, result, modulusFixed, nInv, width)
+		if ((exponent[bit / 64] >> uint(bit % 64)) & uint(1)) != 0 { result = magMontMul(result, factor, modulusFixed, nInv, width) }
+	}
+	ret magMontMul(result, one, modulusFixed, nInv, width)
+}
+
+// magModPow returns base^exponent mod modulus by square-and-multiply over
+// the exponent's bits from the top.
+fn magModPow(base:[]uint64, exponent:[]uint64, modulus:[]uint64) []uint64
+{
+	_, factor = magDivMod(base, modulus)
+	if len(modulus) > 0 and (modulus[0] & uint(1)) != 0 { ret magMontModPow(factor, exponent, modulus) }
+	result = new([]uint64)
+	append(result, uint(1))
+	ne = len(exponent)
+	bits = ne * 64
+	for bits > 0
+	{
+		if ((exponent[(bits - 1) / 64] >> uint((bits - 1) % 64)) & uint(1)) != 0
+		{
+			break
+		}
+		bits -= 1
+	}
+	for bit = bits - 1; bit >= 0; bit -= 1
+	{
+		sq = magMul(result, result)
+		_, sq = magDivMod(sq, modulus)
+		result = sq
+		if ((exponent[bit / 64] >> uint(bit % 64)) & uint(1)) != 0
+		{
+			prod = magMul(result, factor)
+			_, result = magDivMod(prod, modulus)
+		}
+	}
+	ret result
+}

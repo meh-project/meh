@@ -1,0 +1,394 @@
+@mod runtime
+
+// Host helpers built on the fixed-arity raw syscall ABI. Platform files
+// provide syscall numbers and structure constants; a zero number means that
+// the platform does not expose that operation through this layer.
+
+fn syscallHostBufferString(data:uint64, capacity:int64) string
+{
+	length = 0
+	for length < capacity and rawLoad8(data, length) != 0
+	{
+		length += 1
+	}
+	value = bytes(length)
+	items = syscallListData(value)
+	for i = 0; i < length; i += 1
+	{
+		rawStore8(items, i, rawLoad8(data, i))
+	}
+	ret str(value, 0, length)
+}
+
+fn syscallHostCwd() string, error
+{
+	if SyscallGetcwd == 0
+	{
+		if SyscallFcntl == 0
+		{
+			ret "", error("cwd unavailable on this target")
+		}
+		fd, openError = syscallOpenPrivateFd(".", "r", 0)
+		if openError != nil
+		{
+			ret "", openError
+		}
+		data = rawAlloc(1024)
+		result = syscall(SyscallFcntl, uint(fd), FcntlGetpath, data, 0, 0, 0)
+		closeError = syscallClose(fd)
+		if result < 0
+		{
+			rawFree(data)
+			ret "", syscallError(result)
+		}
+		value = syscallHostBufferString(data, 1024)
+		rawFree(data)
+		if closeError != nil { ret value, closeError }
+		ret value, nil
+	}
+	capacity = 256
+	for
+	{
+		data = rawAlloc(capacity)
+		result = syscall(SyscallGetcwd, data, uint(capacity), 0, 0, 0, 0)
+		if result < 0
+		{
+			rawFree(data)
+			if result == -4 { continue }
+			if result != -34 { ret "", syscallError(result) }
+			if capacity > 4611686018427387903 { ret "", error("cwd buffer size overflow") }
+			capacity *= 2
+			continue
+		}
+		value = syscallHostBufferString(data, capacity)
+		rawFree(data)
+		if len(value) + 1 < capacity or result == 0
+		{
+			ret value, nil
+		}
+		if capacity > 4611686018427387903 { ret "", error("cwd buffer size overflow") }
+		capacity *= 2
+	}
+}
+
+fn syscallHostSysctlString(first:int64, second:int64) string, error
+{
+	if SyscallSysctl == 0
+	{
+		ret "", error("sysctl unavailable on this target")
+	}
+	mib = rawAlloc(8)
+	rawStore32(mib, 0, uint(first))
+	rawStore32(mib, 4, uint(second))
+	data = rawAlloc(256)
+	length = rawAlloc(8)
+	rawStore64(length, 0, 256)
+	result = syscall(SyscallSysctl, mib, 2, data, length, 0, 0)
+	if result < 0
+	{
+		rawFree(length)
+		rawFree(data)
+		rawFree(mib)
+		ret "", syscallError(result)
+	}
+	size = rawLoad64(length, 0)
+	if size > 0 and rawLoad8(data, size - 1) == 0
+	{
+		size -= 1
+	}
+	value = syscallHostBufferString(data, size)
+	rawFree(length)
+	rawFree(data)
+	rawFree(mib)
+	ret value, nil
+}
+
+fn syscallHostHostname() string, error
+{
+	if SyscallGethostname != 0
+	{
+		capacity = 256
+		data = rawAlloc(capacity)
+		result = syscall(SyscallGethostname, data, uint(capacity), 0, 0, 0, 0)
+		if result < 0
+		{
+			rawFree(data)
+			ret "", syscallError(result)
+		}
+		value = syscallHostBufferString(data, capacity)
+		rawFree(data)
+		ret value, nil
+	}
+	// Darwin exposes hostname through the kern.hostname sysctl rather than a
+	// current direct syscall.
+	value, e = syscallHostSysctlString(1, 10)
+	ret value, e
+}
+
+fn syscallHostUnamePart(data:uint64, field:int64, fieldSize:int64) string
+{
+	ret syscallHostBufferString(data + uint(field * fieldSize), fieldSize)
+}
+
+fn syscallHostUname() []string, error
+{
+	if SyscallUname != 0
+	{
+		fieldSize = UnameFieldSize
+		data = rawAlloc(fieldSize * UnameFieldStorageCount)
+		result = syscall(SyscallUname, data, 0, 0, 0, 0, 0)
+		if result < 0
+		{
+			rawFree(data)
+			ret new([]string), syscallError(result)
+		}
+		parts = new([]string)
+		for i = 0; i < UnameFieldCount; i += 1
+		{
+			append(parts, syscallHostUnamePart(data, i, fieldSize))
+		}
+		rawFree(data)
+		ret parts, nil
+	}
+	// Darwin's libc uname is backed by sysctl values. Keep the same five-field
+	// public contract as the POSIX uname structure.
+	parts = new([]string)
+	values = [[1, 1], [1, 10], [1, 2], [1, 4], [6, 1]]
+	for pair = values
+	{
+		value, e = syscallHostSysctlString(pair[0], pair[1])
+		if e != nil
+		{
+			ret new([]string), e
+		}
+		append(parts, value)
+	}
+	ret parts, nil
+}
+
+fn syscallHostIsatty(fd:int64) bool
+{
+	if SyscallIoctl == 0
+	{
+		ret false
+	}
+	if !syscallNativeInt(fd) { ret false }
+	data = rawAlloc(128)
+	result = syscall(SyscallIoctl, uint(fd), IoctlIsattyRequest, data, 0, 0, 0)
+	rawFree(data)
+	ret result >= 0
+}
+
+fn syscallHostTerminalSize(fd:int64) int64, int64, error
+{
+	if SyscallIoctl == 0 or IoctlWinsizeRequest == 0
+	{
+		ret 0, 0, error("terminal size unavailable on this target")
+	}
+	if !syscallNativeInt(fd) { ret 0, 0, error("descriptor exceeds native range") }
+	data = rawAlloc(8)
+	result = syscall(SyscallIoctl, uint(fd), IoctlWinsizeRequest, data, 0, 0, 0)
+	if result < 0
+	{
+		rawFree(data)
+		ret 0, 0, syscallError(result)
+	}
+	rows = int(rawLoad32(data, 0)) & 65535
+	columns = int(rawLoad32(data, 0) >> 16) & 65535
+	rawFree(data)
+	ret columns, rows, nil
+}
+
+fn syscallHostTerminalState(fd:int64) []byte, error
+{
+	if SyscallIoctl == 0 or IoctlTermiosGet == 0 { ret new([]byte), error("terminal state unavailable on this target") }
+	if !syscallNativeInt(fd) { ret new([]byte), error("descriptor exceeds native range") }
+	data = rawAlloc(TermiosSize)
+	for i = 0; i < TermiosSize; i += 1 { rawStore8(data, i, 0) }
+	result = syscall(SyscallIoctl, uint(fd), IoctlTermiosGet, data, 0, 0, 0)
+	if result < 0 { rawFree(data); ret new([]byte), syscallError(result) }
+	value = bytes(TermiosSize)
+	items = syscallListData(value)
+	for i = 0; i < TermiosSize; i += 1 { rawStore8(items, i, rawLoad8(data, i)) }
+	rawFree(data)
+	ret value, nil
+}
+
+fn syscallHostSetTerminalState(fd:int64, value:[]byte) error
+{
+	if SyscallIoctl == 0 or IoctlTermiosSet == 0 { ret error("terminal state unavailable on this target") }
+	if len(value) != TermiosSize { ret error("invalid terminal state") }
+	if !syscallNativeInt(fd) { ret error("descriptor exceeds native range") }
+	result = syscall(SyscallIoctl, uint(fd), IoctlTermiosSet, syscallListData(value), 0, 0, 0)
+	ret syscallError(result)
+}
+
+// syscallHostRawTerminalState makes an independent byte-at-a-time raw state.
+fn syscallHostRawTerminalState(value:[]byte) []byte, error
+{
+	if len(value) != TermiosSize { ret new([]byte), error("invalid terminal state") }
+	raw = bytes(TermiosSize)
+	items = syscallListData(raw)
+	for i = 0; i < TermiosSize; i += 1 { rawStore8(items, i, rawLoad8(syscallListData(value), i)) }
+	iflag:uint64 = uint(rawLoad32(items, TermiosIflagOffset))
+	oflag:uint64 = uint(rawLoad32(items, TermiosOflagOffset))
+	lflag:uint64 = uint(rawLoad32(items, TermiosLflagOffset))
+	rawStore32(items, TermiosIflagOffset, iflag & ~(TermiosIgnbrk | TermiosBrkint | TermiosIgnpar | TermiosParmrk | TermiosInpck | TermiosIstrip | TermiosInlcr | TermiosIgncr | TermiosIcrnl | TermiosIxOn | TermiosIxOff | TermiosIxAny))
+	rawStore32(items, TermiosOflagOffset, oflag & ~TermiosOpost)
+	rawStore32(items, TermiosLflagOffset, lflag & ~(TermiosIcanon | TermiosEcho | TermiosEchonl | TermiosIsig | TermiosIexten))
+	cflag:uint64 = uint(rawLoad32(items, TermiosCflagOffset))
+	rawStore32(items, TermiosCflagOffset, (cflag & ~(TermiosCsize | TermiosParenb)) | TermiosCs8)
+	rawStore8(items, TermiosControlOffset + TermiosVminIndex, 1)
+	rawStore8(items, TermiosControlOffset + TermiosVtimeIndex, 0)
+	ret raw, nil
+}
+
+// syscallHostTerminalMode returns an independent state with semantic terminal
+// controls applied. The platform layout stays private to this module.
+fn syscallHostTerminalMode(value:[]byte, canonical:bool, echo:bool, signals:bool,
+	input:bool, output:bool) []byte, error
+{
+	if len(value) != TermiosSize { ret new([]byte), error("invalid terminal state") }
+	result = bytes(TermiosSize)
+	items = syscallListData(result)
+	for i = 0; i < TermiosSize; i += 1 { rawStore8(items, i, rawLoad8(syscallListData(value), i)) }
+	iflag:uint64 = uint(rawLoad32(items, TermiosIflagOffset))
+	oflag:uint64 = uint(rawLoad32(items, TermiosOflagOffset))
+	lflag:uint64 = uint(rawLoad32(items, TermiosLflagOffset))
+	if canonical { lflag |= TermiosIcanon } else { lflag &= ~TermiosIcanon }
+	if echo { lflag |= TermiosEcho } else { lflag &= ~TermiosEcho }
+	if signals { lflag |= TermiosIsig } else { lflag &= ~TermiosIsig }
+	if input { iflag |= TermiosIcrnl | TermiosIxOn } else { iflag &= ~(TermiosIcrnl | TermiosIxOn) }
+	if output { oflag |= TermiosOpost } else { oflag &= ~TermiosOpost }
+	rawStore32(items, TermiosIflagOffset, iflag)
+	rawStore32(items, TermiosOflagOffset, oflag)
+	rawStore32(items, TermiosLflagOffset, lflag)
+	if !canonical { rawStore8(items, TermiosControlOffset + TermiosVminIndex, 1); rawStore8(items, TermiosControlOffset + TermiosVtimeIndex, 0) }
+	ret result, nil
+}
+
+fn syscallHostTerminalControlIndex(name:string) int64
+{
+	if name == "interrupt" { ret TermiosInterruptIndex }
+	if name == "quit" { ret TermiosQuitIndex }
+	if name == "erase" { ret TermiosEraseIndex }
+	if name == "kill" { ret TermiosKillIndex }
+	if name == "eof" { ret TermiosEofIndex }
+	if name == "min" { ret TermiosVminIndex }
+	if name == "time" { ret TermiosVtimeIndex }
+	ret -1
+}
+
+fn syscallHostTerminalControl(value:[]byte, name:string) int64, error
+{
+	if len(value) != TermiosSize { ret 0, error("invalid terminal state") }
+	index = syscallHostTerminalControlIndex(name)
+	if index < 0 { ret 0, error("unknown terminal control character") }
+	ret int(rawLoad8(syscallListData(value), TermiosControlOffset + index)), nil
+}
+
+fn syscallHostSetTerminalControl(value:[]byte, name:string, character:int64) []byte, error
+{
+	if len(value) != TermiosSize { ret new([]byte), error("invalid terminal state") }
+	if character < 0 or character > 255 { ret new([]byte), error("terminal control character must be a byte") }
+	index = syscallHostTerminalControlIndex(name)
+	if index < 0 { ret new([]byte), error("unknown terminal control character") }
+	result = bytes(TermiosSize)
+	items = syscallListData(result)
+	for i = 0; i < TermiosSize; i += 1 { rawStore8(items, i, rawLoad8(syscallListData(value), i)) }
+	rawStore8(items, TermiosControlOffset + index, uint(character))
+	ret result, nil
+}
+
+fn syscallHostForegroundGroup(fd:int64) int64, error
+{
+	if SyscallIoctl == 0 or IoctlGetForegroundGroup == 0 { ret -1, error("terminal foreground group unavailable on this target") }
+	if !syscallNativeInt(fd) { ret -1, error("descriptor exceeds native range") }
+	data = rawAlloc(8)
+	result = syscall(SyscallIoctl, uint(fd), IoctlGetForegroundGroup, data, 0, 0, 0)
+	if result < 0 { rawFree(data); ret -1, syscallError(result) }
+	group = int(rawLoad32(data, 0))
+	rawFree(data)
+	ret group, nil
+}
+
+fn syscallHostSetForegroundGroup(fd:int64, group:int64) error
+{
+	if group <= 0 { ret error("process group must be positive") }
+	if SyscallIoctl == 0 or IoctlSetForegroundGroup == 0 { ret error("terminal foreground group unavailable on this target") }
+	if !syscallNativeInt(fd) or !syscallNativeInt(group) { ret error("terminal group argument exceeds native range") }
+	data = rawAlloc(8)
+	rawStore32(data, 0, uint(group))
+	result = syscall(SyscallIoctl, uint(fd), IoctlSetForegroundGroup, data, 0, 0, 0)
+	rawFree(data)
+	ret syscallError(result)
+}
+
+fn syscallHostRandom(n:int64) []uint8, error
+{
+	if n < 0
+	{
+		n = 0
+	}
+	data = bytes(n)
+	if n == 0
+	{
+		ret data, nil
+	}
+	items = syscallListData(data)
+	if RandomMaxChunk == 0
+	{
+		offset = 0
+		for offset < n
+		{
+			result = syscall(SyscallGetrandom, items + uint(offset), uint(n - offset), 0, 0, 0, 0)
+			if result < 0
+			{
+				ret new([]uint8), syscallError(result)
+			}
+			if result == 0
+			{
+				ret new([]uint8), error("random source returned no data")
+			}
+			offset += result
+		}
+		ret data, nil
+	}
+	if RandomMaxChunk != 0
+	{
+		// Darwin and OpenBSD getentropy accept at most 256 bytes per call.
+		offset = 0
+		for offset < n
+		{
+			chunk = n - offset
+			if chunk > 256 { chunk = 256 }
+			result = syscall(SyscallGetrandom, items + uint(offset), uint(chunk), 0, 0, 0, 0)
+			if result < 0
+			{
+				ret new([]uint8), syscallError(result)
+			}
+			offset += chunk
+		}
+		ret data, nil
+	}
+	ret new([]uint8), error("random source unavailable on this target")
+}
+
+fn syscallHostStrerror(err:int64) string
+{
+	if err == 0 { ret "success" }
+	if err == 1 { ret "operation not permitted" }
+	if err == 2 { ret "no such file or directory" }
+	if err == 5 { ret "input/output error" }
+	if err == 9 { ret "bad file descriptor" }
+	if err == 11 { ret "resource temporarily unavailable" }
+	if err == 12 { ret "cannot allocate memory" }
+	if err == 13 { ret "permission denied" }
+	if err == 14 { ret "bad address" }
+	if err == 17 { ret "file exists" }
+	if err == 20 { ret "not a directory" }
+	if err == 21 { ret "is a directory" }
+	if err == 22 { ret "invalid argument" }
+	if err == 4 { ret "interrupted system call" }
+	ret "errno " + err.str()
+}

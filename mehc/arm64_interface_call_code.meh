@@ -1,0 +1,167 @@
+@mod mehc
+@dot compiler
+@dot strings
+@inc arm64
+
+// Keep receiver capture, argument evaluation, dispatch and cleanup in order.
+// Statement consumers format this same fragment through the legacy adapter.
+fn arm64InterfaceCallCode(n:Node, s:Arm64State, depth:int64, resultCount:int64) Arm64Code
+{
+	ret arm64InterfaceCallWithReturnCaptureCode(n, s, depth, resultCount, nil)
+}
+
+fn arm64InterfaceCallWithReturnCaptureCode(n:Node, s:Arm64State, depth:int64, resultCount:int64, capture:Node) Arm64Code
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	receiverType = arm64ExprType(n.parts[0], s)
+	interfaceInfo = arm64InterfaceInfo(receiverType, s)
+	methodIndex = arm64InterfaceMethodIndex(receiverType, n.text, s)
+	if interfaceInfo == nil or methodIndex < 0
+	{
+		s.error = "Darwin/arm64 direct backend cannot resolve interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+		ret new Arm64Code
+	}
+	methodSig = arm64InterfaceCallSignature(interfaceInfo.methods[n.text], s)
+	arguments = arm64InterfaceCallArguments(n, methodSig, s)
+	if len(methodSig.params) != len(arguments)
+	{
+		s.error = "Darwin/arm64 direct backend cannot lower arguments for interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+		ret new Arm64Code
+	}
+	if len(methodSig.results) != resultCount
+	{
+		s.error = "Darwin/arm64 direct backend requires a matching interface result count for method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+		ret new Arm64Code
+	}
+	if resultCount > 1
+	{
+		for result = methodSig.results
+		{
+			if !arm64ABIValueType(result, s) and !arm64PlainStructType(result, s)
+			{
+				s.error = "Darwin/arm64 direct backend does not support result type '" + arm64TypeKey(result) + "' for interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+				ret new Arm64Code
+			}
+		}
+	}
+	for parameterIndex, parameter = methodSig.params
+	{
+		if arm64ManagedPairTuple(parameter, s)
+		{
+			if parameter.ownership != "borrow:" and !HasPrefix(receiverType.name, "fn:")
+			{
+				s.error = "Darwin/arm64 direct backend requires an explicit borrow contract for managed tuple parameter " + (parameterIndex + 1).str() + " through interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+				ret new Arm64Code
+			}
+			// Borrowed pair locals stay owned by the caller. Fresh pair
+			// expressions are supported only where the shared temporary cleanup
+			// path can release both managed lanes.
+			if parameter.ownership == "borrow:" and !arm64TupleArgumentIsLocal(arguments[parameterIndex]) and !arm64BorrowedTupleTemporaryArgument(arguments[parameterIndex], methodSig, parameterIndex, s)
+			{
+				s.error = "Darwin/arm64 direct backend requires a local value for borrowed managed tuple arguments at " + s.sourcePath + ":" + arm64TupleSourceLine(arguments[parameterIndex], s).str()
+				ret new Arm64Code
+			}
+		}
+		if arm64ManagedWideTuple(parameter, s) and !HasPrefix(receiverType.name, "fn:")
+		{
+			s.error = "Darwin/arm64 direct backend does not support managed wide tuple parameters through interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+			ret new Arm64Code
+		}
+		if !arm64ABIValueType(parameter, s) and !arm64ManagedWideTuple(parameter, s) and !arm64PlainStructType(parameter, s)
+		{
+			s.error = "Darwin/arm64 direct backend does not support parameter type '" + arm64TypeKey(parameter) + "' for interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+			ret new Arm64Code
+		}
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	code = arm64InterfaceValueCode(n.parts[0], receiverType, s, depth + 1)
+	arm64CodeAppend(code, arm64NilGuardCode(arm64.GPR(1, 64), n, s))
+	indexedReceiver = arm64InterfaceReferenceType(receiverType, s)
+	if indexedReceiver and !HasPrefix(receiverType.name, "fn:") { arm64CodeAppend(code, arm64NilGuardCode(arm64.GPR(0, 64), n, s)) }
+	if indexedReceiver { arm64CodeAppend(code, arm64OwnInterfaceCode(n.parts[0], receiverType, s, depth + 1)) }
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), base + 8, s))
+	arm64CodeAppend(code, arm64RegisterBorrowedArgumentTemporariesCode(arguments, methodSig, s, depth, 2))
+	scratchWord = int64(2)
+	for i = 0; i < len(arguments); i += 1
+	{
+		if !arm64CanPassArgument(methodSig.params[i], arguments[i], s)
+		{
+			s.error = "Darwin/arm64 direct backend cannot pass argument " + (i + 1).str() + " to interface method '" + n.text + "' at " + s.sourcePath + ":" + line.str()
+			ret new Arm64Code
+		}
+		offset = base + scratchWord * 8
+		arm64CodeAppend(code, arm64StoreInterfaceCallArgumentCode(arguments[i], methodSig.params[i], methodSig, i, s, depth + 1, offset))
+		if arm64ManagedWideTuple(methodSig.params[i], s) and !arm64BorrowedWideParameter(methodSig, i, s) { arm64CodeAppend(code, arm64OwnWideTupleSlotCode(arguments[i], methodSig.params[i], offset, depth + 2, s)) }
+		if arm64ConsumesStringParameter(methodSig, i)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			arm64CodeAppend(code, arm64OwnStringCode(arguments[i], methodSig.params[i], s, depth + 1))
+		}
+		if arm64ClassArgumentReference(arguments[i], methodSig.params[i], methodSig, s)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			arm64CodeAppend(code, arm64OwnClassCode(arguments[i], methodSig.params[i], s, depth + 1))
+		}
+		arm64CodeAppend(code, arm64ActivateBorrowedArgumentTemporaryCode(arguments, methodSig, s, depth, 2, offset))
+		scratchWord += arm64ABIWords(methodSig.params[i])
+	}
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 8, s))
+	add = arm64StackImmediate(arm64.ADDImm, arm64.GPR(9, 64), arm64.GPR(9, 64), (methodIndex + 1) * 8, 0)
+	arm64CodeAppend(code, arm64CodeInstructions([add]))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(16, 64), arm64.GPR(9, 64), 0, s))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	argumentsABI = new Arm64MehABIArguments(arm64InterfaceABIParameters(methodSig))
+	load, err = argumentsABI.loadSplitCode(base, base + 16)
+	if err != nil { s.error = err.str(); ret new Arm64Code }; arm64CodeAppend(code, load)
+	// Wider tuple expressions return an address. Multi-result assignments keep
+	// their result area at statement depth zero, separate from arguments.
+	wideResult = resultCount == 1 and arm64WideTupleWords(methodSig.results[0]) > 0
+	resultBase = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+	if arm64IndirectResults(methodSig.results)
+	{
+		buffer = s.scratchBase * 8; if wideResult { buffer = resultBase }
+		arm64CodeAppend(code, arm64StackAddressCode(8, buffer, s))
+	}
+	invoke = new arm64.Instruction; invoke.opcode = arm64.BLR; invoke.rn = arm64.GPR(16, 64)
+	if s.cancellationTemporaryStride > 0 and arm64InterfaceTransfersReceiver(methodSig)
+	{
+		owners = arm64BorrowedArgumentOwners(arguments, methodSig, s, depth, 2)
+		count = len(owners.offsets) + 1
+		flag = s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride + 1 + count * 3 + len(owners.offsets)
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), flag * 8, s))
+	}
+	arm64CodeAppend(code, arm64CodeInstructions([invoke]))
+	// Forwarding returns need the borrowed source before cleanup creates an
+	// owned copy. Capturing that copy would return storage freed on exit.
+	if capture != nil { arm64CodeAppend(code, arm64CaptureBorrowedReturnCode(capture, methodSig, s.scratchBase * 8, s)) }
+	resultRegisterBase = s.scratchBase * 8; if resultCount == 1 { resultRegisterBase = resultBase }
+	if !arm64IndirectResults(methodSig.results) { arm64CodeAppend(code, arm64CallResultRegistersCode(methodSig.results, resultRegisterBase, true, s)) }
+	arm64CodeAppend(code, arm64CleanupBorrowedStringArgumentsCode(arguments, methodSig, s, depth, 2))
+	if indexedReceiver and !arm64InterfaceTransfersReceiver(methodSig) { arm64CodeAppend(code, arm64CleanupInterfaceListReceiverCode(methodSig, s, depth)) }
+	if resultCount == 1
+	{
+		owners = arm64BorrowedArgumentOwners(arguments, methodSig, s, depth, 2)
+		if s.cancellationTemporaryStride > 0 and len(arm64CallResultCancellationOwners(methodSig, 0, owners.protectResult, s).offsets) > 0
+		{
+			arm64CodeAppend(code, arm64ForgetCallResultRootsCode(methodSig, owners.protectResult, depth, s))
+			if !arm64IndirectResults(methodSig.results) { arm64CodeAppend(code, arm64CallResultRegistersCode(methodSig.results, resultBase, false, s)) }
+		}
+	}
+	if wideResult
+	{
+		if !arm64IndirectResults(methodSig.results) { arm64CodeAppend(code, arm64CallResultRegistersCode(methodSig.results, resultBase, true, s)) }
+		arm64CodeAppend(code, arm64StackAddressCode(0, resultBase, s))
+	}
+	ret code
+}
+
+// Keep an indexed receiver alive when argument calls replace its list entry.
+fn arm64CleanupInterfaceListReceiverCode(sig:FnSig, s:Arm64State, depth:int64) Arm64Code
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	release = arm64CodeJoin([arm64ClearOwnerHomeCode(base / 8, 2, s), arm64ReleaseInterfaceMatchCode(s)])
+	if arm64IndirectResults(sig.results) { ret release }
+	ret arm64CodeJoin([arm64CallResultRegistersCode(sig.results, base + 16, true, s), release, arm64CallResultRegistersCode(sig.results, base + 16, false, s)])
+}

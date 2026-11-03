@@ -1,0 +1,179 @@
+@mod os
+
+fn osFileInfo(path:string, follow:bool) FileInfo, error
+{
+	if !syscallPathValid(path) { ret nil, syscallError(-22) }
+	data = rawAlloc(512)
+	flags:uint64 = 0
+	if !follow { flags = 0x100 } // AT_SYMLINK_NOFOLLOW.
+	result = syscall(SyscallStatx, uint(AtFdcwd), syscallStringData(path), flags, uint(StatxBasicStats | 0x800), data, 0)
+	if result < 0
+	{
+		rawFree(data)
+		ret nil, syscallError(result)
+	}
+	info = osDecodeFileInfo(data, Base(path))
+	rawFree(data)
+	ret info, nil
+}
+
+// Encode Linux dev_t from statx's separate major and minor fields.
+fn osStatxDevice(data:uint64) int64
+{
+	major = uint(rawLoad32(data, 136))
+	minor = uint(rawLoad32(data, 140))
+	ret int(((major & 0xfff) << 8) | ((major & 0xfffff000) << 32) | (minor & 0xff) | ((minor & 0xffffff00) << 12))
+}
+
+// Descriptor metadata uses the same native layout as pathname metadata.
+fn osDescriptorInfo(fd:int64, name:string) FileInfo, error
+{
+	if !syscallNativeInt(fd) { ret nil, error("descriptor exceeds native range") }
+	if fd < 0 { ret nil, syscallError(-9) }
+	data = rawAlloc(512)
+	empty = rawAlloc(1)
+	rawStore8(empty, 0, 0)
+	result = syscall(SyscallStatx, uint(fd), empty, 0x1000, uint(StatxBasicStats | 0x800), data, 0) // AT_EMPTY_PATH.
+	rawFree(empty)
+	if result < 0
+	{
+		rawFree(data)
+		ret nil, syscallError(result)
+	}
+	info = osDecodeFileInfo(data, name)
+	rawFree(data)
+	ret info, nil
+}
+
+fn osDecodeFileInfo(data:uint64, name:string) FileInfo
+{
+	info = new FileInfo(name)
+	info.Size = rawLoad64(data, 40)
+	info.Mode = rawLoad16(data, 28)
+	info.Modified = osFileInfoTime(data, 112)
+	info.Accessed = osFileInfoTime(data, 64)
+	info.Changed = osFileInfoTime(data, 96)
+	if (rawLoad32(data, 0) & 0x800) != 0 { info.Created = osFileInfoTime(data, 80) }
+	info.UID = rawLoad32(data, 20)
+	info.GID = rawLoad32(data, 24)
+	info.Device = osStatxDevice(data)
+	info.Inode = rawLoad64(data, 32)
+	info.Links = rawLoad32(data, 16)
+	info.Blocks = rawLoad64(data, 48)
+	info.BlockSize = rawLoad32(data, 4)
+	ret info
+}
+
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	if !syscallPathValid(path) { ret 0, 0, 0, syscallError(-22) }
+	data = rawAlloc(256)
+	result = syscall(SyscallStatx, uint(AtFdcwd), syscallStringData(path), 0, uint(StatxBasicStats), data, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, StatxModeOffset) % 65536
+	size = rawLoad64(data, StatxSizeOffset)
+	mtime = rawLoad64(data, StatxMtimeOffset)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	if !syscallPathValid(path) { ret 0, 0, 22, syscallError(-22) }
+	data = rawAlloc(256)
+	result = syscall(SyscallStatx, uint(AtFdcwd), syscallStringData(path), 0, uint(StatxBasicStats), data, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = int(rawLoad32(data, 136)) * 4294967296 + int(rawLoad32(data, 140))
+	inode = rawLoad64(data, 32)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = syscallOpenPrivateFd(path, "r", 0)
+	if e != nil
+	{
+			ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdents64, uint(fd), buffer, 8192, 0, 0, 0)
+		if count < 0 or count > 8192
+		{
+			Close(fd)
+			rawFree(buffer)
+			if count > 8192 { ret new([]string), error("invalid directory byte count") }; ret new([]string), syscallError(count)
+		}
+		if count == 0
+		{
+			break
+		}
+		offset = 0
+		for offset < count
+		{
+			if count - offset < 19
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid linux directory entry")
+			}
+			record = rawLoad32(buffer, offset + 16) % 65536
+			if record < 20 or record > count - offset
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid linux directory entry")
+			}
+			nameLength = 0
+			for
+			{
+				if nameLength >= record - 19 or rawLoad8(buffer, offset + 19 + nameLength) == 0
+				{
+					break
+				}
+				nameLength += 1
+			}
+			if nameLength >= record - 19
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid linux directory entry")
+			}
+			if nameLength > 0
+			{
+				nameBytes = bytes(nameLength)
+				nameItems = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(nameItems, j, rawLoad8(buffer, offset + 19 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(buffer)
+	if ce != nil
+	{
+		ret new([]string), ce
+	}
+	ret names, nil
+}

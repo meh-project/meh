@@ -1,0 +1,107 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn compoundType(kind:int64, width:int64) SType
+{
+	t = new SType; t.kind = kind; t.width = width; ret t
+}
+fn compoundNode(op:string, kind:int64, text:string) Node
+{
+	n = new Node; n.text = op; n.source = "compound"; n.line = 41
+	left = new Node; left.kind = N.Name; left.text = "target"
+	right = new Node; right.kind = kind; right.text = text; right.value = 7; right.expectedDepth = 1
+	n.parts = [left, right]; ret n
+}
+fn compoundBinaryReference(op:string, signed:bool) string
+{
+	match op
+	{
+		case "+": ret "  add x0, x9, x0\n"
+		case "-": ret "  sub x0, x9, x0\n"
+		case "*": ret "  mul x0, x9, x0\n"
+		case "/": { if signed { ret "  sdiv x0, x9, x0\n" }; ret "  udiv x0, x9, x0\n" }
+		case "%": { if signed { ret "  sdiv x10, x9, x0\n  msub x0, x10, x0, x9\n" }; ret "  udiv x10, x9, x0\n  msub x0, x10, x0, x9\n" }
+		case "&": ret "  and x0, x9, x0\n"
+		case "|": ret "  orr x0, x9, x0\n"
+		case "^": ret "  eor x0, x9, x0\n"
+		case "<<": ret "  lsl x0, x9, x0\n"
+		case ">>": { if signed { ret "  asr x0, x9, x0\n" }; ret "  lsr x0, x9, x0\n" }
+	}
+	requireCode(false, "unknown compound reference operator"); ret ""
+}
+fn integerCompoundFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
+{
+	reference = ""; count = int64(0)
+	for kind = [TK.Int, TK.UInt]
+	{
+		for index, width = [int64(8), 16, 32, 64]
+		{
+			normalise = ["  sxtb x0, w0\n", "  sxth x0, w0\n", "  sxtw x0, w0\n", ""][index]
+			if kind == TK.UInt { normalise = ["  uxtb w0, w0\n", "  uxth w0, w0\n", "  mov w0, w0\n", ""][index] }
+			for op = ["+", "-"]
+			{
+				for value = [int64(1), -1, 4095, -4095]
+				{
+					s = new Arm64State; n = compoundNode(op, N.IntLit, value.str())
+					slot = int64(0); if value < 0 { slot = 4095 }
+					code = arm64LocalImmediateCompoundCode(n, slot, compoundType(kind, width), s)
+					requireCode(code != nil and code.complete and s.error == "", "immediate compound stays structured")
+					instruction = "add"; if op == "-" { instruction = "sub" }
+					magnitude = value; if value < 0 { magnitude = -value; if instruction == "add" { instruction = "sub" } else { instruction = "add" } }
+					text = "  ldr x9, [sp, #" + (slot * 8).str() + "]\n  " + instruction + " x0, x9, #" + magnitude.str() + "\n" + normalise + "  str x0, [sp, #" + (slot * 8).str() + "]\n"
+					reference += normaliseFunction(program, items, "_compound_immediate_" + count.str(), code, text); count += 1
+				}
+			}
+		}
+	}
+	for text = ["0", "4096", "-4096", "-9223372036854775808", "9223372036854775808", "bad"]
+	{
+		s = new Arm64State; code = arm64LocalImmediateCompoundCode(compoundNode("+", N.IntLit, text), 0, compoundType(TK.Int, 64), s)
+		requireCode(code == nil and s.error == "", "immediate compound leaves ineligible literals to general lowering")
+	}
+	s = new Arm64State; n = compoundNode("+", N.IntLit, "1"); s.ubsan = true
+	requireCode(arm64LocalImmediateCompoundCode(n, 0, compoundType(TK.Int, 64), s) == nil, "UBSan disables immediate compounds")
+	s.ubsan = false; n.text = "*"
+	requireCode(arm64LocalImmediateCompoundCode(n, 0, compoundType(TK.Int, 64), s) == nil, "multiply uses general lowering")
+	n.text = "+"; n.parts[1].kind = N.Name
+	requireCode(arm64LocalImmediateCompoundCode(n, 0, compoundType(TK.Int, 64), s) == nil, "immediate compound requires literal")
+	for kind = [TK.Int, TK.UInt]
+	{
+		for op = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+		{
+			for cache = ["", "x0", "x11"]
+			{
+				s = new Arm64State; s.locals["right"] = 3; s.localTypes["right"] = compoundType(kind, 64); s.scalarRegisters["right"] = cache
+				n = compoundNode(op, N.Name, "right"); code = arm64LocalNameCompoundCode(n, 2, compoundType(kind, 64), s)
+				requireCode(code != nil and code.complete and s.error == "", "name compound stays structured")
+				load = "  ldr x0, [sp, #24]\n"; if cache == "x0" { load = "" }; if cache == "x11" { load = "  mov x0, x11\n" }
+				text = "  ldr x9, [sp, #16]\n" + load + compoundBinaryReference(op, kind == TK.Int) + "  str x0, [sp, #16]\n"
+				reference += normaliseFunction(program, items, "_compound_name_" + count.str(), code, text); count += 1
+			}
+		}
+	}
+	for register = ["x0", "x9", "x11", "x30"]
+	{
+		for op = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+		{
+			s = new Arm64State; s.scalarRegisters["target"] = register; s.localTypes["right"] = compoundType(TK.Int, 64)
+			n = compoundNode(op, N.Name, "right"); expressionTrace = new([]string)
+			code = arm64CachedIntegerCompoundCode(n, compoundType(TK.Int, 64), s)
+			requireCode(code != nil and code.complete and s.error == "" and Join(expressionTrace, ",") == "value,type,tuple", "cached compound evaluates RHS once before moving target")
+			text = "  mov x0, #7\n  mov x9, " + register + "\n" + compoundBinaryReference(op, true) + "  mov " + register + ", x0\n"
+			reference += normaliseFunction(program, items, "_compound_cached_" + count.str(), code, text); count += 1
+		}
+	}
+	s = new Arm64State; s.scalarRegisters["target"] = "x11"; s.localTypes["right"] = compoundType(TK.Int, 64); n = compoundNode("+", N.Name, "right")
+	rawExpression = true; code = arm64CachedIntegerCompoundCode(n, compoundType(TK.Int, 64), s); rawExpression = false
+	requireCode(code != nil and !code.complete, "cached compound preserves raw child boundary")
+	for typ = [compoundType(TK.Int, 32), compoundType(TK.UInt, 64)] { requireCode(arm64CachedIntegerCompoundCode(n, typ, s) == nil, "cached compound retains signed int64 restriction") }
+	n.parts[1].kind = N.Call
+	requireCode(arm64CachedIntegerCompoundCode(n, compoundType(TK.Int, 64), s) == nil, "cached compound rejects side-effecting RHS")
+	n.parts[1].kind = N.Name; n.text = "=="
+	requireCode(arm64CachedIntegerCompoundCode(n, compoundType(TK.Int, 64), s) == nil and arm64LocalNameCompoundCode(n, 0, compoundType(TK.Int, 64), s) == nil, "compound comparison remains ineligible")
+	n.text = "+"; s.localTypes["right"] = compoundType(TK.UInt, 64)
+	requireCode(arm64LocalNameCompoundCode(n, 0, compoundType(TK.Int, 64), s) == nil, "name compound requires matching signedness")
+	ret reference
+}

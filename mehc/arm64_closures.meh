@@ -1,0 +1,159 @@
+@mod mehc
+@dot compiler
+
+fn arm64CaptureMember(name:string) Node
+{
+	receiver = new Node(N.Name)
+	receiver.text = "self"
+	member = new Node(N.Member)
+	member.text = name
+	append(member.parts, receiver)
+	ret member
+}
+
+fn arm64ManualWideCaptureOwnedSource(n:Node, s:Arm64State) bool
+{
+	if n == nil or n.boundGlobal != "" or n.kind != N.Name or s.currentSignature == nil or s.currentSignature.ownership != "manual" { ret false }
+	if arm64ManualOwnedTupleLocal(n, s) { ret true }
+	if s.manualBorrowedTupleLanes[n.text] { ret false }
+	for index, parameter = s.currentFunction.extra
+	{
+		if parameter.text == n.text and index < len(s.currentSignature.params) and s.currentSignature.params[index].ownership == "take:" { ret true }
+	}
+	ret false
+}
+
+fn arm64ClosureScope(names:map[string]bool) map[string]bool
+{
+	copy = new(map[string]bool)
+	for name, value = names { copy[name] = value }
+	ret copy
+}
+
+fn arm64LowerClosureBody(body:[]Node, info:StructInfo, parameters:[]Node)
+{
+	captures = new(map[string]bool)
+	for field = info.fields { captures[field.name] = true }
+	locals = new(map[string]bool)
+	for parameter = parameters { locals[parameter.text] = true }
+	for node = body { arm64LowerCaptureNode(node, captures, locals) }
+}
+
+fn arm64LowerCaptureNode(n:Node, captures:map[string]bool, locals:map[string]bool)
+{
+	// Nested lambdas have their own synthesised invoke body. Their construction
+	// reads captures from this invocation's locals or self fields.
+	if n.kind == N.Lambda { ret }
+	if n.kind == N.Name and n.boundGlobal == "" and captures[n.text] and !locals[n.text]
+	{
+		n.kind = N.Member
+		n.parts = arm64CaptureMember(n.text).parts
+		ret
+	}
+	if n.kind == N.Call and captures[n.text] and !locals[n.text]
+	{
+		n.kind = N.CallIndirect
+		n.extra = n.parts
+		n.parts = [arm64CaptureMember(n.text)]
+		for argument = n.extra { arm64LowerCaptureNode(argument, captures, locals) }
+		ret
+	}
+	if n.kind == N.VarDecl
+	{
+		for value = n.parts { arm64LowerCaptureNode(value, captures, locals) }
+		if n.boundGlobal == "" and captures[n.text] and !locals[n.text] and len(n.extra) == 0 and len(n.parts) == 1
+		{
+			n.kind = N.Assign
+			n.parts = [arm64CaptureMember(n.text), n.parts[0]]
+		}
+		else if n.boundGlobal == "" { locals[n.text] = true }
+		ret
+	}
+	if n.kind == N.MultiAssign
+	{
+		for value = n.parts { arm64LowerCaptureNode(value, captures, locals) }
+		assignment = new Node(N.MultiAssign)
+		assignment.parts = n.parts
+		assignment.extra = new([]Node)
+		assignment.source = n.source
+		assignment.line = n.line
+		writes = new([]Node)
+		for target = n.extra
+		{
+			if target.boundGlobal == "" and captures[target.text] and !locals[target.text]
+			{
+				name = new Node(N.Name)
+				name.text = "$closure-result-" + len(locals).str()
+				locals[name.text] = true
+				append(assignment.extra, name)
+				write = new Node(N.Assign)
+				write.parts = [arm64CaptureMember(target.text), name]
+				write.source = n.source
+				write.line = n.line
+				append(writes, write)
+			}
+			else { append(assignment.extra, target); if target.boundGlobal == "" { locals[target.text] = true } }
+		}
+		if len(writes) > 0
+		{
+			n.kind = N.Block
+			n.parts = [assignment]
+			for write = writes { append(n.parts, write) }
+			n.extra = new([]Node)
+		}
+		ret
+	}
+	if n.kind == N.If
+	{
+		for condition = n.parts { arm64LowerCaptureNode(condition, captures, locals) }
+		thenLocals = arm64ClosureScope(locals)
+		elseLocals = arm64ClosureScope(locals)
+		for statement = n.extra { arm64LowerCaptureNode(statement, captures, thenLocals) }
+		for statement = n.more { arm64LowerCaptureNode(statement, captures, elseLocals) }
+		ret
+	}
+	if arm64ListIteration(n)
+	{
+		for collection = n.parts[0].parts { arm64LowerCaptureNode(collection, captures, locals) }
+		loopLocals = arm64ClosureScope(locals)
+		loopLocals[n.parts[0].text] = true
+		for statement = n.tail { arm64LowerCaptureNode(statement, captures, loopLocals) }
+		ret
+	}
+	if n.kind == N.For
+	{
+		if len(n.parts) == 1 and n.parts[0].kind == N.MultiAssign
+		{
+			for collection = n.extra { arm64LowerCaptureNode(collection, captures, locals) }
+			loopLocals = arm64ClosureScope(locals)
+			for binding = n.parts[0].extra { loopLocals[binding.text] = true }
+			for statement = n.tail { arm64LowerCaptureNode(statement, captures, loopLocals) }
+			ret
+		}
+		for child = n.parts { arm64LowerCaptureNode(child, captures, locals) }
+		for child = n.extra { arm64LowerCaptureNode(child, captures, locals) }
+		for child = n.more { arm64LowerCaptureNode(child, captures, locals) }
+		loopLocals = arm64ClosureScope(locals)
+		for statement = n.tail { arm64LowerCaptureNode(statement, captures, loopLocals) }
+		ret
+	}
+	if n.kind == N.MatchStmt
+	{
+		for subject = n.parts { arm64LowerCaptureNode(subject, captures, locals) }
+		for arm = n.extra
+		{
+			armLocals = arm64ClosureScope(locals)
+			if arm.text == "OK" or arm.text == "Err"
+			{
+				for binding = arm.parts { armLocals[binding.text] = true }
+			}
+			else { for pattern = arm.parts { arm64LowerCaptureNode(pattern, captures, locals) } }
+			for statement = arm.tail { arm64LowerCaptureNode(statement, captures, armLocals) }
+		}
+		ret
+	}
+	for child = n.parts { arm64LowerCaptureNode(child, captures, locals) }
+	for child = n.extra { arm64LowerCaptureNode(child, captures, locals) }
+	for child = n.more { arm64LowerCaptureNode(child, captures, locals) }
+	for child = n.tail { arm64LowerCaptureNode(child, captures, locals) }
+}

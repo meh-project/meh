@@ -1,0 +1,146 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@dot strings
+
+enum TK { Tuple Buffer Mutex WaitGroup Str Interface Class Struct Chan List UInt }
+class SType { kind:int64; name:string; words:int64 }
+class Arm64State
+{
+	collectionCallbacks:[]SType
+	trace:[]string
+	nextLabel:int64
+	usesInterfaceChannels:bool
+	usesCoroutines:bool
+	error:string
+	sourcePath:string
+	sourceLine:int64
+	rawCallback:Arm64Code
+	fn init() { self.collectionCallbacks = new([]SType); self.trace = new([]string); self.nextLabel = 20 }
+}
+fn requireSelection(ok:bool, message:string) { if !ok { eprintln("callback selection: " + message); exit(1) } }
+fn diagnosticMessage(message:string) { eprintln(message) }
+fn diagnosticExit(code:int64) { exit(code) }
+fn arm64TypeKey(t:SType) string { ret t.name }
+fn arm64LabelComponent(name:string) string { ret name }
+fn arm64UseClassDealloc(t:SType, s:Arm64State) { append(s.trace, "use:" + t.name) }
+fn arm64StringType(t:SType) bool { ret t.kind == TK.Str }
+fn arm64InterfaceListElement(t:SType, s:Arm64State) bool { ret t.kind == TK.Interface }
+fn arm64ClassType(t:SType, s:Arm64State) bool { ret t.kind == TK.Class }
+fn arm64PlainStructType(t:SType, s:Arm64State) bool { ret t.kind == TK.Struct }
+fn arm64ManagedPairTuple(t:SType, s:Arm64State) bool { ret t.name == "pair" }
+fn arm64MapTupleValueSupported(t:SType, s:Arm64State) bool { ret t.words >= 3 }
+fn arm64ManagedChannelWideTuple(t:SType, s:Arm64State) bool { ret t.words >= 3 }
+fn arm64WideTupleWords(t:SType) int64 { ret t.words }
+fn arm64ABIWords(t:SType) int64 { ret t.words }
+fn arm64CancellationTupleCallbackCode(t:SType, words:int64, frame:int64, label:string, s:Arm64State) Arm64Code { ret selectedCleanup("cancel_tuple", s) }
+fn arm64RegisterCoroutineWrapper(name:string, body:Arm64Code, s:Arm64State) bool
+{
+	append(s.trace, "wrapper:" + name)
+	s.rawCallback = body
+	ret true
+}
+fn selectedCleanup(name:string, s:Arm64State) Arm64Code
+{
+	label = "Lselected" + s.nextLabel.str(); s.nextLabel += 1
+	append(s.trace, name + ":" + label)
+	ret arm64CodeJoin([arm64LabelCode(label), arm64CallCode("_selected_" + name)])
+}
+fn arm64AggregateCleanupCallbackCode(t:SType, symbol:string, heapBox:bool, finishing:bool, s:Arm64State) Arm64Code
+{
+	append(s.trace, "aggregate:" + t.name + ":" + heapBox.str() + ":" + finishing.str())
+	name = "interface"
+	if t.kind == TK.Tuple { name = "tuple" }
+	if !heapBox { name = "inline_" + name }
+	if finishing { name += "_finish" }
+	ret arm64CleanupCallbackCode(selectedCleanup(name, s))
+}
+fn arm64ReleaseClassCode(t:SType, s:Arm64State) Arm64Code { ret selectedCleanup("class", s) }
+fn arm64ReleaseStructCode(t:SType, s:Arm64State) Arm64Code { ret selectedCleanup("record", s) }
+fn arm64ReleaseChannelCode(t:SType, s:Arm64State) Arm64Code { ret selectedCleanup("channel", s) }
+fn arm64ReleaseInterfaceMatchCode(s:Arm64State) Arm64Code { ret selectedCleanup("interface_match", s) }
+fn arm64ReleaseCollectionCode(t:SType, s:Arm64State) Arm64Code
+{
+	child = new SType; child.kind = TK.Buffer; child.name = "child"
+	arm64CollectionCallback(child, s, false)
+	ret selectedCleanup("nested", s)
+}
+fn selectionState() Arm64State
+{
+	s = new Arm64State
+	for kind = [TK.Buffer, TK.Mutex, TK.WaitGroup, TK.Str, TK.Interface, TK.Class, TK.Struct, TK.Chan, TK.List]
+	{
+		t = new SType; t.kind = kind; t.name = "kind" + kind.str(); append(s.collectionCallbacks, t)
+	}
+	for name = ["pair", "wide"] { t = new SType; t.kind = TK.Tuple; t.name = name; t.words = 4; if name == "pair" { t.words = 2 }; append(s.collectionCallbacks, t) }
+	ret s
+}
+fn main()
+{
+	// A frame hands the callback a pointer to a slot. Raw C buffers need the
+	// same load-and-clear adapter as other slot owners before their raw free.
+	raw = new SType; raw.kind = TK.UInt; raw.name = "$c.call.raw"
+	for attempt = 0; attempt < 2; attempt += 1
+	{
+		state = new Arm64State; state.nextLabel += attempt
+		name = arm64CancellationSlotCallback(raw, state)
+		requireSelection(name == "Lmeh_cancel_raw." + (20 + attempt).str(), "raw owner selects a local slot wrapper")
+		requireSelection(Join(state.trace, ",") == "wrapper:" + name, "raw slot wrapper is registered")
+		operations = new([]arm64obj.Item)
+		for part = state.rawCallback.parts { for item = part.items { if item.kind == arm64obj.ItemInstruction { append(operations, item) } } }
+		requireSelection(len(operations) == 4, "raw callback has four structured operations")
+		move = operations[0].instruction
+		load = operations[1].instruction
+		clear = operations[2].instruction
+		requireSelection(move.opcode == arm64.ORRReg and move.rd.number == 9 and move.rn.kind == arm64.RegisterZero and move.rm.number == 0, "raw callback preserves the slot address")
+		requireSelection(load.opcode == arm64.LDR and load.rd.number == 0 and load.memory.base.number == 9 and load.memory.offset == 0, "raw callback loads its allocated buffer")
+		requireSelection(clear.opcode == arm64.STR and clear.rd.kind == arm64.RegisterZero and clear.memory.base.number == 9 and clear.memory.offset == 0, "raw callback clears the slot before freeing")
+		requireSelection(operations[3].instruction.opcode == arm64.B and operations[3].expression.symbol == "_mehfn.runtimeRawFree", "raw callback frees through a dynamic-capable branch")
+		requireSelection(state.error == "", "raw slot callback emits valid instructions")
+	}
+	for enabled = [false, true]
+	{
+		current = selectionState(); current.usesCoroutines = enabled
+		sections, err = arm64CollectionCallbacks(current); requireSelection(err == nil, "typed collection selectors")
+		actual, err = arm64GeneratedSectionsText(sections); requireSelection(err == nil, "collection view")
+		requireSelection(len(current.collectionCallbacks) == 12 and len(sections) == 14, "nested callback and two inline tuple adapters retained")
+		trace = Join(current.trace, ",")
+		for name = ["kind" + TK.Interface.str(), "pair", "wide"]
+		{
+			requireSelection(Contains(trace, "aggregate:" + name + ":true:false"), "heap callback retains its complete type")
+			requireSelection(Contains(actual, "_meh.collection.release" + name + ".finish:") == enabled, "heap finish callback follows coroutine policy")
+		}
+		for name = ["pair", "wide"]
+		{
+			requireSelection(Contains(trace, "aggregate:" + name + ":false:false"), "map callback retains inline storage")
+			requireSelection(Contains(actual, "_meh.collection.release" + name + ".mapslot.finish:") == enabled, "inline finish callback follows coroutine policy")
+		}
+		entries = int64(0); seen = new(map[string]bool)
+		for section = sections
+		{
+			for item = section.items
+			{
+				if item.kind != arm64obj.ItemLabel or !HasPrefix(item.name, "_meh.collection.release") { continue }
+				requireSelection(!seen[item.name], "each callback entry is emitted once")
+				seen[item.name] = true; entries += 1
+			}
+		}
+		expected = int64(26); if enabled { expected += 5 }
+		requireSelection(entries == expected, "each slot, heap and required finish callback is retained")
+		for operation = ["bufferFree", "mtxFree", "wgFree", "strRelease"] { requireSelection(Contains(actual, "_mehfn." + operation), "primitive cleanup dispatch: " + operation) }
+		for operation = ["class", "record", "channel", "nested"] { requireSelection(Contains(actual, "_selected_" + operation), "managed cleanup dispatch: " + operation) }
+	}
+	for enabled = [false, true]
+	{
+		current = new Arm64State; current.usesInterfaceChannels = enabled
+		sections, err = arm64ChannelCallbacks(current); requireSelection(err == nil, "typed interface channel selector")
+		actual, err = arm64GeneratedSectionsText(sections); requireSelection(err == nil, "channel view")
+		if enabled { requireSelection(len(sections) == 1 and Contains(actual, "stp xzr, xzr, [x9]") and Contains(actual, "_selected_interface_match"), "channel clears the actual pair before releasing its owner") }
+		else { requireSelection(len(sections) == 0 and actual == "", "unused channel callback stays absent") }
+	}
+	current = selectionState(); current.error = "injected cleanup failure"
+	sections, err = arm64CollectionCallbacks(current); requireSelection(sections == nil and err != nil, "collection cleanup errors propagate")
+	current = new Arm64State; current.usesInterfaceChannels = true; current.error = "injected cleanup failure"
+	sections, err = arm64ChannelCallbacks(current); requireSelection(sections == nil and err != nil, "channel cleanup errors propagate")
+	println("callback selectors: type dispatch, nested registration, persisted aggregate slots and errors pass")
+}

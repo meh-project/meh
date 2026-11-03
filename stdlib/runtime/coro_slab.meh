@@ -1,0 +1,252 @@
+@mod runtime
+
+// Coroutine descriptor slab policy. Meh owns allocation, statistics, locking,
+// shared head, batch size and descriptor linking.
+
+const coroSlabBatch:int64 = 256
+mut coroSlabHead:uint64 = 0
+mut coroSlabLock:uint64 = 0
+mut coroSlabStatsEnabled:bool = false
+mut coroSlabStatsBytes:uint64 = 0
+mut coroSlabStatsChunks:uint64 = 0
+mut coroSlabStatsLocks:uint64 = 0
+mut coroSlabStatsRefills:uint64 = 0
+mut coroSlabStatsLocalHits:uint64 = 0
+const coroSlabWorkerCacheMax:int64 = 64
+
+fn coroSlabInit()
+{
+	if coroSlabLock == uint(0)
+	{
+		coroSlabLock = rawAlloc(4)
+		rawStore32(coroSlabLock, 0, 0)
+		if runtimeDiagnosticsEnabled
+		{
+			coroSlabStatsEnabled = false
+			value, present = envGet("MEH_CORO_STATS")
+			coroSlabStatsEnabled = present and value != "" and value != "0"
+		}
+		if runtimeDiagnosticsEnabled and coroSlabStatsEnabled
+		{
+			coroSlabStatsBytes = rawAlloc(8)
+			coroSlabStatsChunks = rawAlloc(8)
+			coroSlabStatsLocks = rawAlloc(8)
+			coroSlabStatsRefills = rawAlloc(8)
+			coroSlabStatsLocalHits = rawAlloc(8)
+			rawStore64(coroSlabStatsBytes, 0, 0)
+			rawStore64(coroSlabStatsChunks, 0, 0)
+			rawStore64(coroSlabStatsLocks, 0, 0)
+			rawStore64(coroSlabStatsRefills, 0, 0)
+			rawStore64(coroSlabStatsLocalHits, 0, 0)
+		}
+	}
+}
+
+fn coroSlabAlloc(batch:int64) uint64
+{
+	if batch <= 0
+	{
+		ret 0
+	}
+	bytes = uint(batch * CoroSlabStride)
+	block = rawAlloc(bytes)
+	if runtimeDiagnosticsEnabled and coroSlabStatsEnabled
+	{
+		_ = rawAtomicAdd64(coroSlabStatsBytes, bytes)
+		_ = rawAtomicAdd64(coroSlabStatsChunks, 1)
+	}
+	ret block
+}
+
+fn coroSlabStride() int64
+{
+	ret CoroSlabStride
+}
+
+fn coroSlabStatsBytesValue() int64
+{
+	if coroSlabStatsBytes == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSlabStatsBytes, 0)
+}
+
+fn coroSlabStatsChunksValue() int64
+{
+	if coroSlabStatsChunks == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSlabStatsChunks, 0)
+}
+
+fn coroSlabStatsAdd(counter:uint64, delta:int64)
+{
+	if coroSlabStatsEnabled and counter != uint(0)
+	{
+		_ = rawAtomicAdd64(counter, delta)
+	}
+}
+
+fn coroSlabStatsLocksValue() int64
+{
+	if coroSlabStatsLocks == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSlabStatsLocks, 0)
+}
+
+fn coroSlabStatsRefillsValue() int64
+{
+	if coroSlabStatsRefills == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSlabStatsRefills, 0)
+}
+
+fn coroSlabStatsLocalHitsValue() int64
+{
+	if coroSlabStatsLocalHits == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSlabStatsLocalHits, 0)
+}
+
+fn coroSlabTake() uint64
+{
+	coroLockAcquire(coroSlabLock)
+	if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsLocks, 1) }
+	coro = coroSlabHead
+	if coro == uint(0)
+	{
+		block = coroSlabAlloc(coroSlabBatch)
+		stride = coroSlabStride()
+		head:uint64 = 0
+		tail:uint64 = 0
+		for i = 0; i < coroSlabBatch; i += 1
+		{
+			coro = block + uint(i) * uint(stride)
+			if tail == uint(0)
+			{
+				tail = coro
+			}
+			rawStorePtr(coro, CoroDescriptorScheduleNextOffset, head)
+			head = coro
+		}
+		rawStorePtr(tail, CoroDescriptorScheduleNextOffset, coroSlabHead)
+		coroSlabHead = head
+	}
+	coro = coroSlabHead
+	coroSlabHead = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	coroLockRelease(coroSlabLock)
+	ret coro
+}
+
+// Worker-local slab storage uses the descriptor pool state at offsets 32/40:
+// a private LIFO head and count. The global slab list is only touched during
+// refill, so repeated first-use spawns do not reacquire coroSlabLock.
+fn coroSlabWorkerPop(state:uint64) uint64
+{
+	head = rawLoadPtr(state, 32)
+	if head == uint(0)
+	{
+		ret 0
+	}
+	rawStorePtr(state, 32, rawLoadPtr(head, CoroDescriptorScheduleNextOffset))
+	rawStore64(state, 40, rawLoad64(state, 40) - 1)
+	rawStorePtr(head, CoroDescriptorScheduleNextOffset, 0)
+	if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsLocalHits, 1) }
+	ret head
+}
+
+fn coroSlabWorkerPush(state:uint64, coro:uint64)
+{
+	if state == uint(0) or coro == uint(0)
+	{
+		ret
+	}
+	if rawLoad64(state, 40) >= coroSlabWorkerCacheMax
+	{
+		coroSlabWorkerFlush(state)
+	}
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset,
+		rawLoadPtr(state, 32))
+	rawStorePtr(state, 32, coro)
+	rawStore64(state, 40, rawLoad64(state, 40) + 1)
+}
+
+fn coroSlabWorkerRefill(state:uint64, capacity:int64) int64
+{
+	if capacity <= 0 or capacity > coroSlabWorkerCacheMax
+	{
+		ret 0
+	}
+	coroLockAcquire(coroSlabLock)
+	if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsLocks, 1) }
+	if coroSlabHead == uint(0)
+	{
+		block = coroSlabAlloc(coroSlabBatch)
+		stride = coroSlabStride()
+		head:uint64 = 0
+		tail:uint64 = 0
+		for i = 0; i < coroSlabBatch; i += 1
+		{
+			coro = block + uint(i) * uint(stride)
+			if tail == uint(0) { tail = coro }
+			rawStorePtr(coro, CoroDescriptorScheduleNextOffset, head)
+			head = coro
+		}
+		rawStorePtr(tail, CoroDescriptorScheduleNextOffset, coroSlabHead)
+		coroSlabHead = head
+	}
+	count:int64 = 1
+	head = coroSlabHead
+	tail = head
+	for count < capacity
+	{
+		next = rawLoadPtr(tail, CoroDescriptorScheduleNextOffset)
+		if next == uint(0) { break }
+		tail = next
+		count += 1
+	}
+	if head != uint(0)
+	{
+		next = rawLoadPtr(tail, CoroDescriptorScheduleNextOffset)
+		rawStorePtr(tail, CoroDescriptorScheduleNextOffset, 0)
+		rawStorePtr(state, 32, head)
+		rawStore64(state, 40, count)
+		coroSlabHead = next
+		if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsRefills, 1) }
+	}
+	coroLockRelease(coroSlabLock)
+	ret count
+}
+
+fn coroSlabWorkerFlush(state:uint64)
+{
+	if state == uint(0) or rawLoad64(state, 40) <= 0
+	{
+		ret
+	}
+	coroLockAcquire(coroSlabLock)
+	if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsLocks, 1) }
+	head = rawLoadPtr(state, 32)
+	tail = head
+	for tail != uint(0)
+	{
+		next = rawLoadPtr(tail, CoroDescriptorScheduleNextOffset)
+		if next == uint(0) { break }
+		tail = next
+	}
+	if tail != uint(0)
+	{
+		rawStorePtr(tail, CoroDescriptorScheduleNextOffset, coroSlabHead)
+		coroSlabHead = head
+	}
+	rawStorePtr(state, 32, 0)
+	rawStore64(state, 40, 0)
+	coroLockRelease(coroSlabLock)
+}
+
+fn coroSlabPut(coro:uint64)
+{
+	if coro == uint(0)
+	{
+		ret
+	}
+	coroLockAcquire(coroSlabLock)
+	if runtimeDiagnosticsEnabled { coroSlabStatsAdd(coroSlabStatsLocks, 1) }
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, coroSlabHead)
+	coroSlabHead = coro
+	coroLockRelease(coroSlabLock)
+}

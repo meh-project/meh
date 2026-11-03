@@ -1,0 +1,228 @@
+@mod macholink
+@inc macho
+@inc object
+@inc sort
+@inc strings
+
+// linkLiveImage combines selection, reachability, placement and image writing
+// for retained atoms.
+fn linkLiveImage(inputs:[]Input, options:LinkImageOptions) []byte, error
+{
+	initial = new([]string); if options.image.kind == ImageExecutable { append(initial, options.entry) }
+	selection, e = SelectInputs(inputs, initial); if e != nil { ret nil, e }
+	ret linkAtomImage(selection, options)
+}
+
+// Atom placement also removes coalesced weak bodies in non-dead-stripped links.
+fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions) []byte, error
+{
+	linkInputVersionDiagnostics(selection.units, options)
+	image = linkImageOptions(options.image)
+	e = linkReserveSymbols(image, options.symbolPolicy); if e != nil { ret nil, e }
+	roots = new([]string)
+	if image.kind == ImageExecutable { append(roots, options.entry) }
+	units = selection.units; initial = selection.resolution
+	if linkHasDebugInputs(units) and (!options.debugMap or options.symbolPolicy == SymbolsNone) { ret nil, linkError("debug inputs require debug maps and retained symbols") }
+	e = linkValidateTLS(units, initial); if e != nil { ret nil, e }
+	unwind, e = linkCollectUnwind(units, initial); if e != nil { ret nil, e }
+	for unit = units
+	{
+		if !options.deadStrip { continue }
+		for section = unit.object.sections
+		{
+			if linkInputMetadata(section) { continue }
+			kind = section.flags & 255
+			if (section.flags & 0x02000000) != 0 or section.segment == "__DWARF" or section.segment == "__LD" or (section.segment == "__TEXT" and (section.name == "__eh_frame" or section.name == "__unwind_info")) { ret nil, linkError("dead stripping debug and unwind sections is not yet supported") }
+			if (section.flags & 0x08000000) != 0 { ret nil, linkError("dead stripping live-support sections is not yet supported") }
+			if section.segment == "__OBJC" or strings.HasPrefix(section.name, "__objc_") or strings.HasPrefix(section.name, "__swift5_") or ((section.segment == "__DATA" or section.segment == "__DATA_CONST") and (section.name == "__dyld" or section.name == "__program_vars")) { ret nil, linkError("dead stripping runtime metadata sections is not yet supported") }
+			if kind == 6 or kind == 7 or kind == 8 or kind == 11 or kind == 13 or kind == 15 or kind == 16 or kind == 20 or kind == 21 or kind > 22 { ret nil, linkError("dead stripping unsupported section type " + kind.str()) }
+			if kind == 22 { ret nil, linkError("dead stripping init-offset sections is not yet supported") }
+			if section.segment == "__TEXT" and (section.name == "__constructor" or section.name == "__destructor") { ret nil, linkError("dead stripping legacy constructor sections is not yet supported") }
+		}
+	}
+	if image.kind == ImageDylib or !options.deadStrip
+	{
+		for name, definition = initial.definitions
+		{
+			symbol = units[definition.unit].object.symbols[definition.symbol]
+			if !options.deadStrip or !linkHiddenDefinition(symbol) { append(roots, name) }
+		}
+		sort.Sort(roots)
+	}
+	partition, e = PartitionAtoms(units); if e != nil { ret nil, e }
+	reach, e = traceAtoms(units, partition, initial, roots, !options.deadStrip); if e != nil { ret nil, e }
+	unwind, e = linkLiveUnwind(unwind, partition, reach); if e != nil { ret nil, e }
+	resolution = initial
+	if options.deadStrip { resolution, e = ResolutionForLiveReferences(initial, reach); if e != nil { ret nil, e } }
+	e = linkWeakExports(units, resolution, image, partition, reach.live); if e != nil { ret nil, e }
+	dynamicIndex, e = IndexDynamic(options.libraries); if e != nil { ret nil, e }
+	dynamic, e = ResolveDynamic(dynamicIndex, options.roots, resolution); if e != nil { ret nil, e }
+	e = linkDynamicDiagnostics(dynamic, options); if e != nil { ret nil, e }
+	if len(dynamic.unresolved) != 0 and !options.dynamicLookup { ret nil, linkError("undefined symbol '" + dynamic.unresolved[0] + "'") }
+	for name = dynamic.unresolved { binding = new DynamicMatch; binding.name = name; dynamic.matches[name] = binding }
+	ordinals = new(map[string]int64); ordinals[""] = -2
+	for index, dependency = image.dependencies
+	{
+		if dependency == nil { ret nil, linkError("invalid image dependency") }
+		if ordinals[dependency.name] == 0 { ordinals[dependency.name] = index + 1 }
+	}
+	for name = resolution.unresolved
+	{
+		binding = dynamic.matches[name]; if binding == nil { ret nil, linkError("missing dynamic symbol '" + name + "'") }
+		if ordinals[binding.installName] == 0
+		{
+			dependency = new ImageDependency; dependency.name = binding.installName
+			dependency.currentVersion = binding.currentVersion; dependency.compatibilityVersion = binding.compatibilityVersion
+			append(image.dependencies, dependency); ordinals[binding.installName] = len(image.dependencies)
+		}
+	}
+	slots, e = linkGatherLiveSlots(units, resolution, dynamic, partition, reach.live); if e != nil { ret nil, e }
+	atomPlan, e = PlanLiveAtoms(units, partition, reach); if e != nil { ret nil, e }
+	plan = atomPlan.sections
+	gotSection:MergedSection = nil; stubSection:MergedSection = nil
+	if slots.gotSize > 0 { gotSection, e = linkSyntheticSection(plan, "__DATA", "__meh_got", slots.gotSize, 3, 0); if e != nil { ret nil, e } }
+	if slots.stubSize > 0 { stubSection, e = linkSyntheticSection(plan, "__TEXT", "__meh_stubs", slots.stubSize, 2, 0x80000400); if e != nil { ret nil, e } }
+	ehFrames, e = linkReserveEH(plan, units, unwind); if e != nil { ret nil, e }
+	unwindSection, e = linkReserveUnwind(plan, unwind); if e != nil { ret nil, e }
+	commonOffsets = new(map[string]uint64); commonMerged:MergedSection = nil
+	if len(reach.commons) > 0
+	{
+		for section = plan.sections { if section.segment == "__DATA" and section.name == "__common" { commonMerged = section } }
+		if commonMerged == nil { commonMerged = new MergedSection; commonMerged.segment = "__DATA"; commonMerged.name = "__common"; commonMerged.flags = 1; append(plan.sections, commonMerged) }
+		if !sectionIsZeroFill(commonMerged.flags) { ret nil, linkError("common storage conflicts with a file-backed section") }
+		for name = reach.commons
+		{
+			definition = resolution.definitions[name]
+			if definition == nil or definition.commonAlignment < 0 or definition.commonAlignment > 31 { ret nil, linkError("invalid common symbol alignment") }
+			offset, ae = layoutAlign(uint64(commonMerged.size), uint64(1) << definition.commonAlignment)
+			if ae != nil or offset > uint64(9223372036854775807) or definition.commonSize > uint64(9223372036854775807) - offset { ret nil, linkError("common storage exceeds limit") }
+			commonOffsets[name] = offset; commonMerged.size = int64(offset + definition.commonSize)
+			if definition.commonAlignment > commonMerged.alignment { commonMerged.alignment = definition.commonAlignment }
+		}
+	}
+	segments = ["__TEXT"]; hasDataConst = false; hasData = false
+	for section = plan.sections
+	{
+		if section.segment == "__DATA_CONST" { hasDataConst = true }
+		else if section.segment == "__DATA" { hasData = true }
+		else if section.segment != "__TEXT" { ret nil, linkError("unsupported input segment '" + section.segment + "'") }
+	}
+	if hasDataConst { append(segments, "__DATA_CONST") }; if hasData { append(segments, "__DATA") }
+	header, e = ImageHeaderSize(plan, segments, image); if e != nil { ret nil, e }
+	reserve, e = layoutAdd(uint64(header), options.headerPadding); if e != nil { ret nil, e }
+	order = linkSectionOrder(plan)
+	layout, e = PlaceSegments(plan, segments, order, options.imageBase, options.pageSize, reserve); if e != nil { ret nil, e }
+	addresses, e = AddressLiveAtoms(atomPlan, layout); if e != nil { ret nil, e }
+	commons = new(map[string]uint64)
+	if commonMerged != nil
+	{
+		base, _, _, ce = linkPlacedAddress(plan, layout, commonMerged); if ce != nil { ret nil, ce }
+		for name = reach.commons { value, ae = layoutAdd(base, commonOffsets[name]); if ae != nil { ret nil, ae }; commons[name] = value }
+	}
+	allocations = new RelocationAllocations
+	for unitIndex, unit = units
+	{
+		for symbolIndex, _ = unit.object.symbols
+		{
+			name, ne = linkUnresolvedName(unit, symbolIndex, units, resolution); if ne != nil { ret nil, ne }
+			if len(name) > 0 and dynamic.matches[name] != nil { allocations.externals[RelocationSymbolKey(unitIndex, symbolIndex)] = uint64(0) }
+		}
+	}
+	gotBase = uint64(0); gotSegment:int64 = -1; gotSegmentBase = uint64(0); stubBase = uint64(0)
+	if gotSection != nil { gotBase, gotSegment, gotSegmentBase, e = linkPlacedAddress(plan, layout, gotSection); if e != nil { ret nil, e } }
+	if stubSection != nil { stubBase, _, _, e = linkPlacedAddress(plan, layout, stubSection); if e != nil { ret nil, e } }
+	for slot = slots.items
+	{
+		value, ae = layoutAdd(gotBase, uint64(slot.gotOffset)); if ae != nil { ret nil, ae }; allocations.got[slot.key] = value
+		allocations.tlv[slot.key] = value
+		if slot.hasStub { value, ae = layoutAdd(stubBase, uint64(slot.stubOffset)); if ae != nil { ret nil, ae }; allocations.branches[slot.key] = value }
+	}
+	if image.kind == ImageExecutable
+	{
+		entry = resolution.definitions[options.entry]; if entry == nil { ret nil, linkError("entry symbol is undefined") }
+		value, found, ae = LiveObjectSymbolAddress(units, addresses, resolution, entry.unit, entry.symbol, commons)
+		if ae != nil { ret nil, ae }; if !found { ret nil, linkError("entry symbol has no live address") }; image.entryAddress = value
+	}
+	exportNames = new([]string); for name, _ = resolution.definitions { append(exportNames, name) }; sort.Sort(exportNames)
+	exports = new([]object.MachOExport)
+	strongNames = new([]string)
+	liveAbsolutes = new(map[string]bool); for name = reach.absolutes { liveAbsolutes[name] = true }
+	for name = exportNames
+	{
+		definition = resolution.definitions[name]; symbol = units[definition.unit].object.symbols[definition.symbol]
+		value, found, ae = LiveObjectSymbolAddress(units, addresses, resolution, definition.unit, definition.symbol, commons)
+		if ae != nil { ret nil, ae }
+		if !found
+		{
+			if image.kind == ImageDylib and !linkHiddenDefinition(symbol) { ret nil, linkError("export has no live address: '" + name + "'") }
+			continue
+		}
+		resolved, se = linkDefinitionSymbol(units, resolution, name); if se != nil { ret nil, se }
+		if options.deadStrip and resolved.kind == macho.SymbolAbsolute and !liveAbsolutes[name] { continue }
+		if !linkWeakDefinition(symbol) { append(strongNames, name) }
+		if linkHiddenDefinition(symbol) { continue }
+		export = new object.MachOExport; export.name = name
+		exportSection, _, te = linkSymbolSection(units, resolution, definition.unit, definition.symbol); if te != nil { ret nil, te }
+		if exportSection != nil and (exportSection.flags & 255) == linkThreadVariables { export.flags |= 1 }
+		if linkWeakDefinition(symbol) { export.flags |= 4 }
+		if resolved.kind == macho.SymbolAbsolute { export.flags = 2; export.value = value }
+		else { if value < options.imageBase { ret nil, linkError("export address precedes image base") }; export.value = value - options.imageBase }
+		append(exports, export)
+	}
+	if options.symbolPolicy != SymbolsNone
+	{
+		table, e = linkCollectSymbols(options, image, units, addresses, layout, resolution, commons, dynamic, ordinals, reach); if e != nil { ret nil, e }
+		image.symbolTable = table
+	}
+	trie, e = EncodeExportTrie(exports, len(image.dependencies)); if e != nil { ret nil, e }
+	content, e = ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { ret nil, e }
+	e = linkWriteEH(ehFrames, plan, layout, addresses, content); if e != nil { ret nil, e }
+	e = linkWriteUnwind(unwind, unwindSection, plan, addresses, options.imageBase, content); if e != nil { ret nil, e }
+	e = linkPatchTLS(plan, layout, content); if e != nil { ret nil, e }
+	fixups, e = CollectLivePointerFixups(units, addresses, layout, resolution, dynamic, ordinals, image.kind); if e != nil { ret nil, e }
+	if gotSection != nil
+	{
+		gotIndex:int64 = -1; for index, section = plan.sections { if section == gotSection { gotIndex = index } }
+		if gotIndex < 0 { ret nil, linkError("missing generated GOT") }
+		for slot = slots.items
+		{
+			location, le = layoutAdd(gotBase, uint64(slot.gotOffset)); if le != nil { ret nil, le }
+			segment = gotSegment; if image.kind == ImageExecutable { segment += 1 }
+			if slot.binding != nil
+			{
+				bind = new DyldBind; bind.segment = segment; bind.offset = location - gotSegmentBase
+				bind.ordinal = ordinals[slot.binding.installName]; bind.symbol = slot.binding.name; bind.weakImport = slot.weakImport; append(fixups.binds, bind)
+				if slot.binding.weak { append(fixups.weakBinds, linkWeakImportBinding(bind)) }
+			}
+			else
+			{
+				value, found, ae = LiveObjectSymbolAddress(units, addresses, resolution, slot.unit, slot.symbol, commons)
+				if ae != nil { ret nil, ae }; if !found { ret nil, linkError("GOT symbol has no live address") }
+				imagePut(content[gotIndex], slot.gotOffset, 8, value)
+				if len(slot.weakDefinition) > 0 { append(fixups.weakBinds, linkWeakPointerBinding(segment, location - gotSegmentBase, slot.weakDefinition, 0)) }
+				probe = new macho.Relocation; probe.external = true; probe.target = slot.symbol
+				needs, ne = linkNeedsRebase(units[slot.unit], probe, units, resolution); if ne != nil { ret nil, ne }
+				if needs { rebase = new DyldRebase; rebase.segment = segment; rebase.offset = location - gotSegmentBase; append(fixups.rebases, rebase) }
+			}
+		}
+	}
+	if stubSection != nil
+	{
+		stubIndex:int64 = -1; for index, section = plan.sections { if section == stubSection { stubIndex = index } }
+		if stubIndex < 0 { ret nil, linkError("missing generated stubs") }
+		for slot = slots.items
+		{
+			if !slot.hasStub { continue }
+			stubAddress, se = layoutAdd(stubBase, uint64(slot.stubOffset)); if se != nil { ret nil, se }
+			gotAddress, ge = layoutAdd(gotBase, uint64(slot.gotOffset)); if ge != nil { ret nil, ge }
+			se = linkStub(content[stubIndex], slot.stubOffset, stubAddress, gotAddress); if se != nil { ret nil, se }
+		}
+	}
+	segmentSizes = new([]uint64); if image.kind == ImageExecutable { append(segmentSizes, options.imageBase) }
+	for segment = layout.segments { append(segmentSizes, segment.virtualSize) }
+	dyld, e = EncodeDyldInfo(segmentSizes, len(image.dependencies), fixups.rebases, fixups.binds); if e != nil { ret nil, e }
+	strongOverrides = linkStrongWeakOverrides(strongNames, dynamicIndex, options.roots)
+	weak, e = EncodeWeakBindings(segmentSizes, fixups.weakBinds, strongOverrides); if e != nil { ret nil, e }
+	weak.hasStrongDefinitions = linkHasExportedWeakOverride(strongOverrides, exports); dyld.weak = weak
+	ret EncodeImage(plan, layout, content, image, options.pageSize, dyld, trie)
+}

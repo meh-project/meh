@@ -1,0 +1,122 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64FormatListCode(count:int64, slot:int64, s:Arm64State) Arm64Code
+{
+	code = arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, arm64.GPR(1, 64), nil, 0, 0)])
+	if count > 0 { code = arm64CodeJoin([arm64IntegerCode(count * 8, s), arm64CallCode("_mehfn.runtimeRawAlloc"), arm64RawMoveCode(1)]) }
+	arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(count, s), arm64CallCode("_mehfn.listNew"), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), slot, s)])); ret code
+}
+
+fn arm64FormatItemCode(slot:int64, index:int64, register:arm64.Register, s:Arm64State) Arm64Code
+{
+	ret arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), slot, s), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(9, 64), 24, s), arm64RawValueCode(8, true, register, arm64.GPR(9, 64), index * 8, s)])
+}
+
+// Keep packed argument tags, descriptor indices and ownership transfers in the
+// shared renderer's ABI order. Layout and instruction encoding stay separate.
+fn arm64FormatCallCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	if len(n.parts) == 0 or arm64ExprType(n.parts[0], s).kind != TK.Str
+	{
+		s.error = "Darwin/arm64 direct backend requires a string argument to format at " + s.sourcePath + ":" + line.str()
+		ret new Arm64Code
+	}
+	counts = [int64((len(n.parts) - 1) * 2), int64(0), int64(0), int64(0), int64(0)]
+	kinds = new([]int64)
+	for i = 1; i < len(n.parts); i += 1
+	{
+		t = arm64ExprType(n.parts[i], s)
+		kind = arm64FormatKind(t, s)
+		if kind < 0
+		{
+			s.error = "Darwin/arm64 direct backend does not support format argument " + i.str() + " of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + line.str()
+			ret new Arm64Code
+		}
+		append(kinds, kind)
+		if kind == 4 { counts[1] += 1 }
+		else if kind == 5 { counts[2] += 1 }
+		else if kind == 7 { counts[3] += 1 }
+		else if kind == 100 { counts[4] += 1 }
+	}
+	if counts[3] > 93
+	{
+		s.error = "Darwin/arm64 direct backend supports at most 93 list arguments to format at " + s.sourcePath + ":" + line.str()
+		ret new Arm64Code
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	code = arm64CodeJoin([arm64ExpressionCode(n.parts[0], s, depth + 1), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s)])
+	// Borrowed format strings need a reference for the consuming renderer.
+	stringCleanup = arm64ReleaseStringTemporaryCode(n.parts[0], s)
+	if stringCleanup == nil or len(stringCleanup.parts) == 0 { arm64CodeAppend(code, arm64CallCode("_mehfn.strRetain")) }
+	for i = 0; i < len(counts); i += 1
+	{
+		slot = base + (i + 1) * 8
+		if i == 0 or counts[i] > 0 { arm64CodeAppend(code, arm64FormatListCode(counts[i], slot, s)) }
+		else { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), slot, s)) }
+	}
+	indices = [int64(0), int64(0), int64(0), int64(0), int64(0)]
+	for i = 0; i < len(kinds); i += 1
+	{
+		kind = kinds[i]
+		t = arm64ExprType(n.parts[i + 1], s)
+		arm64CodeAppend(code, arm64CodeJoin([arm64ExpressionCode(n.parts[i + 1], s, depth + 1), arm64NormaliseCode(t)]))
+		if kind == 4
+		{
+			arm64CodeAppend(code, arm64CodeJoin([arm64FormatItemCode(base + 16, indices[1], arm64.SIMD(0, 64), s), arm64IntegerCode(indices[1], s)]))
+			indices[1] += 1
+		}
+		else if kind == 5
+		{
+			arm64CodeAppend(code, arm64FormatItemCode(base + 24, indices[2], arm64.GPR(0, 64), s))
+			// String-list elements transfer owned temporaries or retain borrows.
+			stringCleanup = arm64ReleaseStringTemporaryCode(n.parts[i + 1], s)
+			if stringCleanup == nil or len(stringCleanup.parts) == 0 { arm64CodeAppend(code, arm64CallCode("_mehfn.strRetain")) }
+			arm64CodeAppend(code, arm64IntegerCode(indices[2], s))
+			indices[2] += 1
+		}
+		arm64CodeAppend(code, arm64FormatItemCode(base + 8, i * 2 + 1, arm64.GPR(0, 64), s))
+		if kind == 7 or kind == 100
+		{
+			listIndex = int64(3)
+			descriptor = arm64TypeKey(arm64ListElementFor(t, s))
+			if kind == 100 { listIndex = 4; descriptor = t.name }
+			arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(kind + indices[listIndex], s), arm64FormatItemCode(base + 8, i * 2, arm64.GPR(0, 64), s)]))
+			arm64CodeAppend(code, arm64CodeJoin([arm64StringValueCode(descriptor, s), arm64FormatItemCode(base + (listIndex + 1) * 8, indices[listIndex], arm64.GPR(0, 64), s)]))
+			indices[listIndex] += 1
+		}
+		else { arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(kind, s), arm64FormatItemCode(base + 8, i * 2, arm64.GPR(0, 64), s)])) }
+	}
+	for i = 1; i <= 5; i += 1 { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s), arm64CallCode("_mehfn.listRetain")])) }
+	if n.text == "format" { arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, arm64.GPR(6, 64), nil, 0, 0)])) }
+	else
+	{
+		fd = int64(1); if n.text == "eprint" or n.text == "eprintln" { fd = 2 }
+		mask, err = arm64.LogicalMask(uint64(1), 64)
+		if err != nil { s.error = err.str(); ret new Arm64Code }
+		flip = new arm64.Instruction; flip.opcode = arm64.EORImm; flip.rd = arm64.GPR(6, 64); flip.rn = arm64.GPR(0, 64); flip.logical = mask
+		arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(fd, s), arm64CallCode("_mehfn.fmtDestinationAnsi"), arm64CodeInstructions([flip])]))
+	}
+	for i = 0; i <= 5; i += 1 { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(i, 64), arm64.SP(64), base + i * 8, s)) }
+	arm64CodeAppend(code, arm64CodeJoin([arm64CallCode("_mehfn.fmtRender"), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 48, s)]))
+	// The renderer borrows packed collections. Destroy owned argument temporaries
+	// after rendering, while their saved pointers remain in the packed list.
+	for i = 0; i < len(kinds); i += 1
+	{
+		if kinds[i] != 7 and kinds[i] != 100 { continue }
+		cleanup = arm64ReleaseCollectionTemporaryCode(n.parts[i + 1], s)
+		if cleanup == nil or len(cleanup.parts) == 0 { continue }
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 8, s), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(9, 64), 24, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), (i * 2 + 1) * 8, s), cleanup]))
+	}
+	for i = 1; i <= 5; i += 1
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s))
+		if i >= 3 { arm64CodeAppend(code, arm64ReleaseCallbackCode("_mehfn.strRelease", true, s)) }
+		else { arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, arm64.GPR(1, 64), nil, 0, 0)])) }
+		arm64CodeAppend(code, arm64CallCode("_mehfn.listRelease"))
+	}
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 48, s)); ret code
+}

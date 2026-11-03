@@ -1,0 +1,191 @@
+@mod runtime
+
+// Capture owns the launched child and both read descriptors until it returns.
+// Launchers resolve progress/forwarding policy before starting the child, then
+// share the same draining, output bounds, error cleanup and terminal wait.
+fn runtimeCaptureProcess(pid:int64, outFd:int64, errFd:int64, progress:string,
+	forwardOutput:bool, plainProgress:bool, isOrchestrator:bool) []string, error
+{
+	out = bytesNew(0)
+	err = bytesNew(0)
+	outOpen = true
+	errOpen = true
+	buffer = bytesNew(4096)
+	mask = ProcessPollInput | ProcessPollError | ProcessPollHangup | ProcessPollInvalid
+	spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+	spinnerIndex:int64 = 0
+	terminalProgress = syscallHostIsatty(2) or isOrchestrator
+	showProgress = len(progress) > 0 and (!plainProgress or isOrchestrator)
+	progressLineActive = false
+	if showProgress
+	{
+		if terminalProgress
+		{
+			_, _ = syscallWriteStr(2, "\r\e[2K" + spinner[spinnerIndex])
+			progressLineActive = true
+		}
+		else
+		{
+			_, _ = syscallWriteStr(2, progress + "\n")
+		}
+	}
+	progressStarted = clock()
+	for outOpen or errOpen
+	{
+		outEvents:int64 = 0
+		errEvents:int64 = 0
+		pollError:error = nil
+		if outOpen and errOpen
+		{
+			outEvents, errEvents, pollError = syscallPollTwo(outFd, errFd, 25)
+		}
+		else if outOpen
+		{
+			outEvents, _, pollError = syscallPollTwo(outFd, -1, 25)
+		}
+		else
+		{
+			_, errEvents, pollError = syscallPollTwo(-1, errFd, 25)
+		}
+		if pollError != nil
+		{
+			failed, failure = processCaptureAbort(pid, outFd, errFd, pollError)
+			ret failed, failure
+		}
+		if showProgress and clock() - progressStarted >= 250
+		{
+			if terminalProgress
+			{
+				_, _ = syscallWriteStr(2, "\r\e[2K" + spinner[spinnerIndex])
+				progressLineActive = true
+			}
+			else
+			{
+				_, _ = syscallWriteStr(2, progress + "\n")
+			}
+			spinnerIndex = (spinnerIndex + 1) % len(spinner)
+			progressStarted = clock()
+		}
+		if outOpen and (outEvents & mask) != 0
+		{
+			n:int64 = 0
+			readError:error = nil
+			outLength = len(out)
+			if outLength < ProcessCaptureLimit
+			{
+				capacity = rawLoad64(rawAddr(out), 16)
+				if outLength >= capacity
+				{
+					bytesGrow(rawAddr(out), outLength)
+					capacity = rawLoad64(rawAddr(out), 16)
+				}
+				readCount = capacity - outLength
+				remaining = ProcessCaptureLimit - outLength
+				if readCount > remaining
+				{
+					readCount = remaining
+				}
+				n, readError = syscallReadInto(outFd, rawLoadPtr(rawAddr(out), 24) + uint(outLength), readCount)
+			}
+			else
+			{
+				bytesSetlen(rawAddr(buffer), 4096)
+				n, readError = syscallRead(outFd, buffer)
+			}
+			if readError != nil
+			{
+				failed, failure = processCaptureAbort(pid, outFd, errFd, readError)
+				ret failed, failure
+			}
+			if n > 0 and outLength < ProcessCaptureLimit
+			{
+				rawStore64(rawAddr(out), 8, outLength + n)
+			}
+			if n <= 0
+			{
+				closeError = processCaptureClose(outFd)
+				if closeError != nil
+				{
+					failed, failure = processCaptureAbort(pid, -1, errFd, closeError)
+					ret failed, failure
+				}
+				outFd = -1
+				outOpen = false
+			}
+		}
+		if errOpen and (errEvents & mask) != 0
+		{
+			n:int64 = 0
+			errData:uint = 0
+			readError:error = nil
+			errLength = len(err)
+			if errLength < ProcessCaptureLimit
+			{
+				capacity = rawLoad64(rawAddr(err), 16)
+				if errLength >= capacity
+				{
+					bytesGrow(rawAddr(err), errLength)
+					capacity = rawLoad64(rawAddr(err), 16)
+				}
+				readCount = capacity - errLength
+				remaining = ProcessCaptureLimit - errLength
+				if readCount > remaining
+				{
+					readCount = remaining
+				}
+				errData = rawLoadPtr(rawAddr(err), 24) + uint(errLength)
+				n, readError = syscallReadInto(errFd, errData, readCount)
+			}
+			else
+			{
+				bytesSetlen(rawAddr(buffer), 4096)
+				errData = rawLoadPtr(rawAddr(buffer), 24)
+				n, readError = syscallRead(errFd, buffer)
+			}
+			if readError != nil
+			{
+				failed, failure = processCaptureAbort(pid, outFd, errFd, readError)
+				ret failed, failure
+			}
+			if n > 0 and forwardOutput
+			{
+				if progressLineActive
+				{
+					// Forwarded child output must start on a fresh line rather
+					// than being appended to the live spinner.
+					_, _ = syscallWriteStr(2, "\r\e[2K")
+					progressLineActive = false
+				}
+				_ = syscall(SyscallWrite, uint(2), errData, uint(n), 0, 0, 0)
+			}
+			if n > 0 and errLength < ProcessCaptureLimit
+			{
+				rawStore64(rawAddr(err), 8, errLength + n)
+			}
+			if n <= 0
+			{
+				closeError = processCaptureClose(errFd)
+				if closeError != nil
+				{
+					failed, failure = processCaptureAbort(pid, outFd, -1, closeError)
+					ret failed, failure
+				}
+				errFd = -1
+				errOpen = false
+			}
+		}
+	}
+	status, waitError = processCaptureWait(pid)
+	if waitError != nil { ret new([]string), waitError }
+	if progressLineActive
+	{
+		// The caller may write its next status immediately after the child
+		// exits, so clear the spinner before returning.
+		_, _ = syscallWriteStr(2, "\r\e[2K")
+	}
+	result = new([]string)
+	append(result, str(out, 0, len(out)))
+	append(result, str(err, 0, len(err)))
+	append(result, status.str())
+	ret result, nil
+}

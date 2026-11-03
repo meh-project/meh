@@ -1,0 +1,112 @@
+@mod arm64
+
+const LDP:int64 = 176
+const STP:int64 = 177
+const LDPSW:int64 = 178
+const SignedOffset:int64 = 6
+
+fn pairMemoryInstruction(i:Instruction) bool { ret i.opcode >= LDP and i.opcode <= LDPSW }
+
+fn pairMemoryControl(i:Instruction) int64, int64, error
+{
+	r = i.rd; t = i.rt2
+	if r == nil or t == nil { ret 0, 0, instructionError("missing pair data register") }
+	load = int64(1)
+	if i.opcode == STP { load = 0 }
+	if r.kind == RegisterSIMD
+	{
+		if i.opcode == LDPSW or !validSIMD(r) or !validSIMD(t) or r.width != t.width or r.width < 32
+		{
+			ret 0, 0, instructionError("invalid SIMD pair data registers")
+		}
+		bytes = r.width / 8
+		ret ((memoryScale(bytes) - 2) << 30) | 0x04000000 | (load << 22), bytes, nil
+	}
+	if !validGPR(r, r.width, false, true) or !validGPR(t, r.width, false, true) { ret 0, 0, instructionError("invalid GP pair data registers") }
+	bytes = r.width / 8
+	opc = int64(0)
+	if r.width == 64 { opc = 2 }
+	if i.opcode == LDPSW
+	{
+		if r.width != 64 { ret 0, 0, instructionError("LDPSW requires X data registers") }
+		opc = 1; bytes = 4
+	}
+	ret (opc << 30) | (load << 22), bytes, nil
+}
+
+fn encodePairMemory(i:Instruction) uint32, error
+{
+	control, bytes, err = pairMemoryControl(i)
+	if err != nil { ret 0, err }
+	err = validateAddressedMemoryOperands(i)
+	if err != nil { ret 0, err }
+	m = i.memory
+	if m.index != nil or m.extension != 0 or m.scaled { ret 0, instructionError("unexpected pair index operand") }
+	mode = int64(2)
+	if m.mode == PreIndex { mode = 3 }
+	else if m.mode == PostIndex { mode = 1 }
+	else if m.mode != SignedOffset { ret 0, instructionError("unsupported pair address mode") }
+	field, fieldErr = signedField(m.offset, 7, bytes)
+	if fieldErr != nil { ret 0, fieldErr }
+	if i.opcode != STP and i.rd.number == i.rt2.number { ret 0, instructionError("pair load destinations overlap") }
+	if m.mode != SignedOffset and i.rd.kind != RegisterSIMD and m.base.number != 31 and
+		(m.base.number == i.rd.number or m.base.number == i.rt2.number)
+	{
+		ret 0, instructionError("pair writeback overlaps data register")
+	}
+	word = 0x28000000 | control | (mode << 23) | (field << 15) | (i.rt2.number << 10) | (m.base.number << 5) | i.rd.number
+	ret uint32(word), nil
+}
+
+fn decodePairMemory(encoded:uint32) Instruction, error
+{
+	word = int64(encoded)
+	opc = (word >> 30) & 3
+	vector = (word & 0x04000000) != 0
+	load = (word & 0x00400000) != 0
+	i = new Instruction
+	i.opcode = STP
+	if load { i.opcode = LDP }
+	if vector
+	{
+		if opc == 3 { ret nil, instructionError("reserved SIMD pair size") }
+		width = int64(32) << opc
+		i.rd = SIMD(word & 31, width)
+		i.rt2 = SIMD((word >> 10) & 31, width)
+	}
+	else
+	{
+		width = int64(32)
+		if opc == 2 { width = 64 }
+		else if opc == 1 and load { width = 64; i.opcode = LDPSW }
+		else if opc != 0 { ret nil, instructionError("unsupported or reserved GP pair operation") }
+		i.rd = decodedGPR(word & 31, width, false)
+		i.rt2 = decodedGPR((word >> 10) & 31, width, false)
+	}
+	_, bytes, controlErr = pairMemoryControl(i)
+	if controlErr != nil { ret nil, controlErr }
+	fieldMode = (word >> 23) & 3
+	if fieldMode == 0 { ret nil, instructionError("unsupported non-temporal pair transfer") }
+	mode = SignedOffset
+	if fieldMode == 1 { mode = PostIndex }
+	if fieldMode == 3 { mode = PreIndex }
+	i.memory = new MemoryOperand(decodedGPR((word >> 5) & 31, 64, true), mode, signedValue((word >> 15) & 127, 7) * bytes)
+	check, err = encodePairMemory(i)
+	if err != nil or check != encoded { ret nil, instructionError("reserved or constrained pair encoding") }
+	ret i, nil
+}
+
+fn formatPairMemory(i:Instruction) string
+{
+	names = ["ldp", "stp", "ldpsw"]
+	m = i.memory
+	address = "[" + registerName(m.base)
+	if m.mode == PostIndex { address += "], #" + m.offset.str() }
+	else
+	{
+		if m.offset != 0 or m.mode == PreIndex { address += ", #" + m.offset.str() }
+		address += "]"
+		if m.mode == PreIndex { address += "!" }
+	}
+	ret names[i.opcode - LDP] + " " + registerName(i.rd) + ", " + registerName(i.rt2) + ", " + address
+}

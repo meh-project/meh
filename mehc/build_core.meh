@@ -1,0 +1,2483 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+@inc ar
+@inc gzip
+@inc macholink
+@inc object
+
+// verifyIr checks the generated module before it enters LLVM's optimisation
+// pipeline. Keeping this separate makes malformed IR fail at the source of
+// the problem instead of surfacing later as an opaque optimisation error.
+fn verifyIr(input:string, o:BuildOptions) bool
+{
+	opt = findTool("opt")
+	args = [opt, "--passes=verify", "--disable-output", input]
+	printVerbose(o, args)
+	so, se, code, cerr = runCmd(args)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: LLVM IR verification failed")
+		showOut(so, se)
+		ret false
+	}
+	ret true
+}
+
+// optimiseIr runs LLVM's module pipeline after verification. llc performs
+// backend optimisation, but it does not replace the IR-level pipeline used by
+// the stage1 compiler.
+fn optimiseIr(input:string, tmp:string, seed:int64, o:BuildOptions, pruneExecutable:bool) string
+{
+	if !verifyIr(input, o) { ret "" }
+	opt = findTool("opt")
+	output = tmp + "/mehc-" + intToStr(seed) + ".bc"
+	args = new([]string)
+	append(args, opt)
+	args = llvmCpuArgs(args, o)
+	policy, _ = optimisationPolicy(o.optimisation)
+	if pruneExecutable
+	{
+		append(args, "--passes=globaldce,default<O" + policy.irLevel + ">")
+	}
+	else
+	{
+		append(args, "--O" + policy.irLevel)
+	}
+	append(args, input)
+	append(args, "-o")
+	append(args, output)
+	printVerbose(o, args)
+	so, se, code, cerr = runCmd(args)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: LLVM IR optimisation failed")
+		showOut(so, se)
+		Remove(output)
+		ret ""
+	}
+	ret output
+}
+
+fn buildWorkspace() string
+{
+	ret Tempdir() + "/mehc-build-" + Pid().str() + "-" + nano().str()
+}
+
+fn cleanupBuildWorkspace(path:string)
+{
+	if !Exists(path) { ret }
+	err = removeTree(path)
+	if len(err) > 0
+	{
+		diagnosticMessage("error: could not remove temporary build workspace '" + path + "': " + err)
+	}
+}
+
+fn runParallelCommands(commands:[][]string) bool
+{
+	if len(commands) == 0 { ret true }
+	pids = new([]int64)
+	ok = true
+	for args = commands
+	{
+		if currentBuildTools != nil { currentBuildTools.command(args) }
+		pid, err = spawnBuildTool(args)
+		if err != nil
+		{
+			clearBuildProgress()
+			diagnosticMessage("error: could not start LLVM command: " + err.str())
+			ok = false
+			continue
+		}
+		append(pids, pid)
+	}
+	for pid = pids
+	{
+		if len(buildProgressLabel()) == 0
+		{
+			if Waitpid(pid) != 0 { ok = false }
+			continue
+		}
+		status = WaitTimeout(pid, 250)
+		for status == -1
+		{
+			reportBuildTick()
+			status = WaitTimeout(pid, 250)
+		}
+		if status != 0 { ok = false }
+	}
+	ret ok
+}
+
+fn llvmShardCount(o:BuildOptions) int64
+{
+	if o.llvmShardCountValue > 0 { ret o.llvmShardCountValue }
+	value, present = Getenv("MEH_LLVM_SHARDS")
+	if present
+	{
+		count = atoi(value)
+		if count >= 1 and count <= 16 { o.llvmShardCountValue = count; ret count }
+		ret 1
+	}
+	value, present = Getenv("MEHPROCS")
+	if present
+	{
+		count = atoi(value)
+		if count >= 1 and count <= 16 { o.llvmShardCountValue = count; ret count }
+	}
+	tool = findPathTool("getconf")
+	if len(tool) == 0 { o.llvmShardCountValue = 1; ret 1 }
+	tool = requiredExecutable("getconf", tool, hostTriple())
+	o.llvmShardQueryIdentity = executableIdentity(tool)
+	so, _, code, err = runCmd([tool, "_NPROCESSORS_ONLN"])
+	count = 1
+	if len(err) == 0 and code == "0" { count = atoi(Trim(so)) }
+	if count > 10 { count = 10 }
+	if count < 1 { count = 1 }
+	o.llvmShardCountValue = count
+	ret count
+}
+
+fn shouldShardExecutableIr(ir:string, o:BuildOptions) bool
+{
+	value, explicit = Getenv("MEH_LLVM_SHARDS")
+	if explicit
+	{
+		count = atoi(value)
+		ret count > 1 and count <= 16
+	}
+	ret len(ir) >= 1000000 and llvmShardCount(o) > 1
+}
+
+fn executableIrShards(input:string, tmp:string, seed:int64, o:BuildOptions) []string
+{
+	failed = new([]string)
+	count = llvmShardCount(o)
+	if count <= 1 { ret failed }
+	opt = findTool("opt")
+	toolDir = dirOf(opt)
+	extract = toolDir + "/llvm-extract"
+	nm = toolDir + "/llvm-nm"
+	if !IsExecutable(extract) or !IsExecutable(nm) { ret failed }
+	nmArgs = [nm, "--defined-only", "--format=posix", input]
+	so, se, code, err = runCmd(nmArgs)
+	if len(err) > 0 or code != "0" { showOut(so, se); ret failed }
+	functions = new([]string)
+	for line = Split(so, "\n")
+	{
+		fields = Split(Trim(line), " ")
+		if len(fields) < 2 or (fields[1] != "T" and fields[1] != "t") { continue }
+		name = fields[0]
+		if isAppleTarget(selectedTarget(o)) and StrHasPrefix(name, "_")
+		{
+			name = Substring(name, 1, len(name) - 1)
+		}
+		append(functions, name)
+	}
+	if len(functions) < count { ret failed }
+	shardFunctions = new([][]string)
+	for i = 0; i < count; i += 1 { append(shardFunctions, new([]string)) }
+	for i = 0; i < len(functions); i += 1 { append(shardFunctions[i % count], functions[i]) }
+	commands = new([][]string)
+	paths = new([]string)
+	for i = 0; i < count; i += 1
+	{
+		path = tmp + "/mehc-" + intToStr(seed) + ".shard-" + i.str() + ".bc"
+		append(paths, path)
+		command = [extract]
+		if i == 0
+		{
+			append(command, "--delete")
+			for shard = 1; shard < count; shard += 1
+			{
+				for name = shardFunctions[shard] { append(command, "--func=" + name) }
+			}
+		}
+		else
+		{
+			for name = shardFunctions[i] { append(command, "--func=" + name) }
+		}
+		append(command, input)
+		append(command, "-o")
+		append(command, path)
+		append(commands, command)
+	}
+	if !runParallelCommands(commands) { ret failed }
+	ret paths
+}
+
+// assemblyExportedSymbols returns the C/LLVM names exported by a runtime
+// assembly asset. Darwin spells these with a leading underscore in assembly;
+// LLVM IR deliberately does not. The parser is intentionally narrow: runtime
+// assets use .globl, .global or .weak declarations and user-provided assets
+// are never passed through this pruning path.
+fn assemblyExportedSymbols(path:string) []string
+{
+	content, err = Readfile(path)
+	if err != nil { ret new([]string) }
+	ret assemblyTextExportedSymbols(content)
+}
+
+fn assemblyTextExportedSymbols(content:string) []string
+{
+	out = new([]string)
+	for line = Split(content, "\n")
+	{
+		line = Trim(line)
+		prefix = ""
+		if StrHasPrefix(line, ".globl ") { prefix = ".globl " }
+		else if StrHasPrefix(line, ".global ") { prefix = ".global " }
+		else if StrHasPrefix(line, ".weak ") { prefix = ".weak " }
+		if len(prefix) == 0 { continue }
+		symbol = Trim(Substring(line, len(prefix), len(line) - len(prefix)))
+		// Directives have one symbol; discard an accidental trailing comment.
+		at = IndexOf(symbol, " ")
+		if at >= 0 { symbol = Substring(symbol, 0, at) }
+		at = IndexOf(symbol, "\t")
+		if at >= 0 { symbol = Substring(symbol, 0, at) }
+		if StrHasPrefix(symbol, "_") { symbol = Substring(symbol, 1, len(symbol) - 1) }
+		if len(symbol) > 0 { append(out, symbol) }
+	}
+	ret out
+}
+
+fn nativeSourceFilename(name:string) bool
+{
+	ret len(nativeSourceKind(name)) > 0
+}
+
+fn hasObjectiveCSource(assembly:[]AssemblyDirective) bool
+{
+	for asset = assembly
+	{
+		if asset.kind == "objc" or asset.kind == "objcpp" { ret true }
+	}
+	ret false
+}
+
+// buildNeedsNativeBridge reports whether this build has actual native input.
+// Runtime extern declarations alone do not expose the public bridge ABI.
+fn buildNeedsNativeBridge(file:string, assembly:[]AssemblyDirective) bool
+{
+	for asset = assembly
+	{
+		if asset.kind == "c" or asset.kind == "cpp" or asset.kind == "objc" or asset.kind == "objcpp" { ret true }
+	}
+	sourceDir = dirOf(file)
+	if Isdir(file) { sourceDir = file }
+	if len(sourceDir) == 0 { sourceDir = "." }
+	entries, err = Readdir(sourceDir)
+	if err != nil { ret false }
+	for entry = entries { if nativeSourceFilename(entry) { ret true } }
+	ret false
+}
+
+// runtimeAssemblyRoots collects identifiers crossing the LLVM/runtime
+// assembly boundary. They receive the same deterministic short names in both
+// inputs, while user assembly and the public C bridge remain untouched.
+fn runtimeAssemblyRoots(assembly:[]AssemblyDirective) map[string]bool
+{
+	roots = new(map[string]bool)
+	for asset = assembly
+	{
+		if !Contains(asset.path, "/runtime/asm/") or Contains(asset.path, "/bridge_alias_") { continue }
+		content, err = assemblyAssetText(asset)
+		if err != nil { continue }
+		bs = strbytes(content)
+		i = 0
+		for i < len(bs)
+		{
+			c = bs[i]
+			start = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 46 or c == 36
+			if !start { i += 1; continue }
+			j = i + 1
+			for j < len(bs)
+			{
+				c = bs[j]
+				part = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+					(c >= 48 and c <= 57) or c == 95 or c == 46 or c == 36
+				if !part { break }
+				j += 1
+			}
+			name = str(bs, i, j - i)
+			if StrHasPrefix(name, "_") { name = Substring(name, 1, len(name) - 1) }
+			if len(name) > 0 and name != "strlen" and name != "bzero"
+			{
+				roots[name] = true
+				if StrHasPrefix(name, "meh") or StrHasPrefix(name, "var.") or StrHasPrefix(name, "mehfn.")
+				{
+					roots["defined:" + name] = true
+				}
+			}
+			i = j
+		}
+	}
+	ret roots
+}
+
+fn renamedRuntimeSymbol(symbol:string, nativeNames:map[string]string) string
+{
+	renamed, present = nativeNames["@" + symbol]
+	if !present or len(renamed) < 2 { ret symbol }
+	ret Substring(renamed, 1, len(renamed) - 1)
+}
+
+// runtimeAssemblyRenameMap keeps only names which deliberately cross between
+// generated LLVM and Meh runtime assembly. Other anonymous LLVM identifiers
+// can happen to resemble assembly tokens, but must never rewrite them.
+fn runtimeAssemblyRenameMap(names:map[string]string, roots:map[string]bool) map[string]string
+{
+	out = new(map[string]string)
+	for original, anonymous = names
+	{
+		if len(original) < 2 { continue }
+		symbol = Substring(original, 1, len(original) - 1)
+		if roots["defined:" + symbol] { out[original] = anonymous }
+	}
+	ret out
+}
+
+// pruneRuntimeAssembly selects runtime objects from the generated object's
+// unresolved native symbols. Plain @asm/@impl assets supplied by a project
+// stay unconditional: only stdlib/runtime assembly is demand-driven.
+fn pruneRuntimeAssembly(assembly:[]AssemblyDirective, objPaths:[]string, needsBridge:bool, nativeNames:map[string]string) []AssemblyDirective
+{
+	undefined = new(map[string]bool)
+	for objPath = objPaths
+	{
+		symbols, symbolsOK = objectUndefinedSymbols(objPath)
+		if !symbolsOK { ret assembly }
+		for symbol, _ = symbols { undefined[symbol] = true }
+	}
+	out = new([]AssemblyDirective)
+	for asset = assembly
+	{
+		already = false
+		for selected = out
+		{
+			if selected.path == asset.path { already = true }
+		}
+		if already { continue }
+		if !Contains(asset.path, "/runtime/asm/")
+		{
+			append(out, asset)
+			continue
+		}
+		if needsBridge and Contains(asset.path, "/bridge_alias_")
+		{
+			append(out, asset)
+			continue
+		}
+		assetLive = false
+		if len(asset.symbol) > 0 and undefined[renamedRuntimeSymbol(asset.symbol, nativeNames)] { assetLive = true }
+		for symbol = assemblyAssetExportedSymbols(asset)
+		{
+			if undefined[renamedRuntimeSymbol(symbol, nativeNames)]
+			{
+				assetLive = true
+				break
+			}
+		}
+		if assetLive { append(out, asset) }
+	}
+	ret out
+}
+
+// withoutRuntimeAssembly keeps the native runtime implementation in the
+// external runtime dylib. Project-owned assembly remains part of the image.
+fn withoutRuntimeAssembly(assembly:[]AssemblyDirective) []AssemblyDirective
+{
+	out = new([]AssemblyDirective)
+	for asset = assembly
+	{
+		if !Contains(asset.path, "/runtime/asm/") { append(out, asset) }
+	}
+	ret out
+}
+
+class NativeCompileJob
+{
+	index:int64
+	source:string
+	kind:string
+	output:string
+	args:[]string
+}
+
+class NativeCompileResult
+{
+	index:int64
+	source:string
+	output:string
+	stdout:string
+	stderr:string
+	code:string
+	error:string
+}
+
+fn runNativeCompile(args:[]string) NativeCompileResult
+{
+	result = new NativeCompileResult
+	out, e = Run(args)
+	if e != nil
+	{
+		result.error = e.str()
+	}
+	else if len(out) >= 3
+	{
+		result.stdout = out[0]
+		result.stderr = out[1]
+		result.code = out[2]
+	}
+	else { result.error = "native compiler returned no process status" }
+	ret result
+}
+
+fn compileNativeJobs(jobs:[]NativeCompileJob) []NativeCompileResult
+{
+	results = new([]NativeCompileResult)
+	if len(jobs) == 0
+	{
+		ret results
+	}
+	for job = jobs
+	{
+		args = new([]string)
+		for arg = job.args { append(args, arg) }
+		result = runNativeCompile(args)
+		result.index = job.index
+		result.source = job.source
+		result.output = job.output
+		append(results, result)
+	}
+	ret results
+}
+
+fn nativeCompileFailed(results:[]NativeCompileResult, o:BuildOptions) bool
+{
+	for result = results
+	{
+		if len(result.error) > 0 or result.code != "0"
+		{
+			reportBuildErrorLine(o)
+			diagnosticMessage("error: compiling '" + result.source + "' failed")
+			showOut(result.stdout, result.stderr)
+			ret true
+		}
+	}
+	ret false
+}
+
+fn nativeResultAt(results:[]NativeCompileResult, index:int64) NativeCompileResult
+{
+	for result = results
+	{
+		if result.index == index
+		{
+			ret result
+		}
+	}
+	ret new NativeCompileResult
+}
+
+fn freestandingFormatHas(o:BuildOptions, want:string) bool
+{
+	if o.outputFormat == "elf,raw" { ret want == "elf" or want == "raw" }
+	ret o.outputFormat == want
+}
+
+fn freestandingOutputExists(stem:string, o:BuildOptions) bool
+{
+	if freestandingFormatHas(o, "pooka") and Exists(stem + ".pook") { ret true }
+	if (freestandingFormatHas(o, "encl") or freestandingFormatHas(o, "encl3")) and Exists(stem + ".encl") { ret true }
+	if freestandingFormatHas(o, "elf") and Exists(stem + ".elf") { ret true }
+	if freestandingFormatHas(o, "raw") and Exists(stem + ".img") { ret true }
+	if freestandingFormatHas(o, "gzip") and Exists(stem + ".img") { ret true }
+	ret false
+}
+
+fn publishFreestandingFile(source:string, destination:string) bool
+{
+	err = Rename(source, destination)
+	if err == nil { ret true }
+	if !copyFile(source, destination)
+	{
+		diagnosticMessage("error: publishing freestanding output failed: " + err.str())
+		ret false
+	}
+	Remove(source)
+	ret true
+}
+
+fn validateFreestandingElf(path:string, triple:string, o:BuildOptions) bool
+{
+	data, readErr = ReadfileBytes(path)
+	if readErr != nil or !artifactMatchesTarget(data, triple)
+	{
+		diagnosticMessage("error: linked output is not a valid AArch64 ELF image")
+		ret false
+	}
+	readelf = requiredLlvmTool("llvm-readelf", "", triple)
+	program, programErr, programCode, programRunErr = runCmd([readelf, "-l", path])
+	if len(programRunErr) > 0 or programCode != "0"
+	{
+		diagnosticMessage("error: could not inspect freestanding ELF program headers")
+		showOut(program, programErr)
+		ret false
+	}
+	if Contains(program, "INTERP")
+	{
+		diagnosticMessage("error: freestanding ELF must not contain a dynamic loader")
+		ret false
+	}
+	nm = requiredLlvmTool("llvm-nm", "", triple)
+	undefined, undefinedErr, undefinedCode, undefinedRunErr = runCmd([nm, "--undefined-only", path])
+	if len(undefinedRunErr) > 0 or undefinedCode != "0"
+	{
+		diagnosticMessage("error: could not inspect freestanding ELF symbols")
+		showOut(undefined, undefinedErr)
+		ret false
+	}
+	if len(Trim(undefined)) > 0
+	{
+		diagnosticMessage("error: freestanding ELF contains undefined symbols")
+		showOut(undefined, "")
+		ret false
+	}
+	defined, definedErr, definedCode, definedRunErr = runCmd([nm, "--defined-only", path])
+	if len(definedRunErr) > 0 or definedCode != "0"
+	{
+		diagnosticMessage("error: could not inspect freestanding ELF entry symbols")
+		showOut(defined, definedErr)
+		ret false
+	}
+	entryFound = false
+	for line = Split(defined, "\n")
+	{
+		fields = Fields(Trim(line))
+		if len(fields) > 0 and fields[len(fields) - 1] == o.entry
+		{
+			entryFound = true
+			break
+		}
+	}
+	if !entryFound
+	{
+		diagnosticMessage("error: freestanding ELF does not define entry symbol '" + o.entry + "'")
+		ret false
+	}
+	ret true
+}
+
+// buildFreestandingCore links a user-supplied startup object and the generated
+// Meh object directly with LLD. No hosted compiler driver or runtime objects
+// enter this path.
+fn buildFreestandingCore(file:string, o:BuildOptions, triple:string, ir:string, outStem:string, assembly:[]AssemblyDirective) int64
+{
+	if usesPookaWriter(o) { ret buildPookaCore(o, triple, ir, outStem, assembly) }
+	if o.outputFormat == "encl" { ret buildEnclCore(o, triple, ir, outStem, assembly) }
+	tmp = buildWorkspace()
+	if Mkdirall(tmp, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create build directory")
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmp)
+	seed = nano()
+	llPath = tmp + "/mehc-" + seed.str() + ".ll"
+	objPath = tmp + "/mehc-" + seed.str() + ".o"
+	if Writefile(llPath, ir) != nil
+	{
+		diagnosticMessage("error: could not write LLVM IR")
+		ret 1
+	}
+	inputPath = optimiseIr(llPath, tmp, seed, o, false)
+	if len(inputPath) == 0 { ret 1 }
+	llc = findTool("llc")
+	policy, _ = optimisationPolicy(o.optimisation)
+	llcArgs = [llc, "-filetype=obj", "-O" + policy.backendLevel, "-relocation-model=static", "--mtriple=" + triple]
+	llcArgs = llvmCpuArgs(llcArgs, o)
+	for arg = o.extraArgs { append(llcArgs, arg) }
+	append(llcArgs, inputPath); append(llcArgs, "-o"); append(llcArgs, objPath)
+	printVerbose(o, llcArgs)
+	so, se, code, runErr = runCmd(llcArgs)
+	if len(runErr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: llc failed")
+		showOut(so, se)
+		ret 1
+	}
+	objects = [objPath]
+	jobs = new([]NativeCompileJob)
+	cc = findCTool()
+	if o.runtimeMode == "minimal" or o.runtimeMode == "basic"
+	{
+		runtime = findStdlib(o.stdlib) + "/runtime/asm/" + o.runtimeMode + "_arm64.S"
+		if !Exists(runtime)
+		{
+			diagnosticMessage("error: " + o.runtimeMode + " freestanding runtime asset is missing")
+			ret 1
+		}
+		append(assembly, new AssemblyDirective("asm", "", triple, runtime))
+	}
+	for asset = assembly
+	{
+		if asset.kind != "asm"
+		{
+			diagnosticMessage("error: native C and C++ sources are not available in freestanding mode")
+			ret 1
+		}
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = asset.path
+		job.kind = "asm"
+		job.output = tmp + "/mehc-asm-" + job.index.str() + ".o"
+		job.args = [cc, "-c", "--target=" + triple, asset.path, "-o", job.output]
+		append(jobs, job)
+		append(objects, job.output)
+	}
+	if len(jobs) > 0
+	{
+		results = compileNativeJobs(jobs)
+		if nativeCompileFailed(results, o) { ret 1 }
+	}
+	elfTemp = tmp + "/kernel.elf"
+	linker = requiredLinker(triple, o.linker)
+	link = [linker, "-T", o.linkerScript, "-e", o.entry, "--no-undefined", "--gc-sections", "-o", elfTemp]
+	for object = objects { append(link, object) }
+	printVerbose(o, link)
+	so, se, code, runErr = runLinkCmd(link, "BUILD " + outStem + ": linking", o)
+	if len(runErr) > 0 or code != "0"
+	{
+		if o.runtimeMode == "minimal" and (Contains(so, "__meh_heap_start") or Contains(se, "__meh_heap_start") or Contains(so, "__meh_heap_end") or Contains(se, "__meh_heap_end"))
+		{
+			diagnosticMessage("error: minimal freestanding runtime requires linker symbols __meh_heap_start and __meh_heap_end")
+		}
+		diagnosticMessage("error: linking freestanding ELF failed")
+		showOut(so, se)
+		ret 1
+	}
+	if Contains(se, "cannot find entry symbol")
+	{
+		diagnosticMessage("error: linker entry symbol '" + o.entry + "' was not found")
+		showOut(so, se)
+		ret 1
+	}
+	if !validateFreestandingElf(elfTemp, triple, o) { ret 1 }
+	elfPath = outStem + ".elf"
+	rawPath = outStem + ".img"
+	if freestandingFormatHas(o, "elf")
+	{
+		if !publishFreestandingFile(elfTemp, elfPath) { ret 1 }
+		if reproduceBinary(elfPath) != 0 { ret 1 }
+	}
+	sourceElf = elfTemp
+	if freestandingFormatHas(o, "elf") { sourceElf = elfPath }
+	if freestandingFormatHas(o, "raw") or freestandingFormatHas(o, "gzip")
+	{
+		rawTemp = tmp + "/kernel.img"
+		objcopy = requiredLlvmTool("llvm-objcopy", "", triple)
+		objcopyArgs = [objcopy, "-O", "binary", sourceElf, rawTemp]
+		printVerbose(o, objcopyArgs)
+		so, se, code, runErr = runCmd(objcopyArgs)
+		if len(runErr) > 0 or code != "0"
+		{
+			diagnosticMessage("error: generating the raw freestanding image failed")
+			showOut(so, se)
+			ret 1
+		}
+		if freestandingFormatHas(o, "gzip")
+		{
+			raw, readErr = ReadfileBytes(rawTemp)
+			if readErr != nil
+			{
+				diagnosticMessage("error: reading the raw freestanding image failed")
+				ret 1
+			}
+			compressed = gzip.Gzip(raw)
+			if Writefile(rawPath, str(compressed, 0, len(compressed))) != nil
+			{
+				diagnosticMessage("error: generating the gzip freestanding image failed")
+				ret 1
+			}
+		}
+		else if !publishFreestandingFile(rawTemp, rawPath) { ret 1 }
+	}
+	if Exists(elfTemp) { Remove(elfTemp) }
+	if freestandingFormatHas(o, "elf") { reportBuildArtifact(elfPath, o) }
+	if freestandingFormatHas(o, "raw") { reportBuildArtifact(rawPath, o) }
+	if freestandingFormatHas(o, "gzip") { reportBuildArtifact(rawPath, o) }
+	ret 0
+}
+
+fn buildCore(file:string, o:BuildOptions, triple:string, ir:string, outPath:string, links:[]LinkDirective, dynlibs:[]string, bridge:string, assembly:[]AssemblyDirective, nativeNames:map[string]string) int64
+{
+	if o.freestanding
+	{
+		ret buildFreestandingCore(file, o, triple, ir, outPath, assembly)
+	}
+	tmp = buildWorkspace()
+	makeErr = Mkdirall(tmp, 0o755)
+	if makeErr != nil
+	{
+		diagnosticMessage("error: could not create build directory: " + makeErr.str())
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmp)
+	seed = nano()
+	llPath = tmp + "/mehc-" + intToStr(seed) + ".ll"
+	objPath = tmp + "/mehc-" + intToStr(seed) + ".o"
+	werr = Writefile(llPath, ir)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + werr.str())
+		Remove(llPath)
+		ret 1
+	}
+	reportBuildPhase(outPath, "optimising LLVM IR", o)
+	optProfileStart = TracePhaseBegin(outPath, "opt")
+	inputPath = optimiseIr(llPath, tmp, seed, o, true)
+	if len(inputPath) == 0
+	{
+		TracePhaseEnd(outPath, "opt", optProfileStart, false)
+		Remove(llPath)
+		Remove(objPath)
+		ret 1
+	}
+	TracePhaseEnd(outPath, "opt", optProfileStart, true)
+	TraceFileSize(inputPath, "optimised-ir-bytes")
+	feedbackPolicy, _ = optimisationPolicy(o.optimisation)
+	feedbackCheck = coroutineMorestackName(nativeNames)
+	if stackCheckFeedbackEnabled(feedbackPolicy, ir, feedbackCheck) and !hasSanitizer(o, "thread")
+	{
+		reportBuildPhase(outPath, "repairing coroutine stack checks", o)
+		inputPath = repairCoroutineStackReserves(inputPath, tmp, seed, o, triple, feedbackCheck)
+	}
+	if !emitLlvmAssemblySidecar(inputPath, outPath, o, triple) { ret 1 }
+	inputPaths = [inputPath]
+	if shouldShardExecutableIr(ir, o) and !hasSanitizer(o, "thread")
+	{
+		partitionProfileStart = TracePhaseBegin(outPath, "partition")
+		shards = executableIrShards(inputPath, tmp, seed, o)
+		if len(shards) > 0 { inputPaths = shards }
+		TracePhaseEnd(outPath, "partition", partitionProfileStart, len(shards) > 0)
+	}
+	TraceMetric(outPath, "llvm-shards", len(inputPaths), "shards")
+	llc = findTool("llc")
+	policy, _ = optimisationPolicy(o.optimisation)
+	llcCommands = new([][]string)
+	objPaths = new([]string)
+	for shard = 0; shard < len(inputPaths); shard += 1
+	{
+		llcArgs = new([]string)
+		if hasSanitizer(o, "thread")
+		{
+			append(llcArgs, findCTool()); append(llcArgs, "-x"); append(llcArgs, "ir"); append(llcArgs, "-c")
+			append(llcArgs, "-O" + policy.backendLevel); append(llcArgs, "-fsanitize=thread"); append(llcArgs, "-fPIC")
+			if len(triple) > 0 { append(llcArgs, "--target=" + triple) }
+		}
+		else
+		{
+			append(llcArgs, llc); append(llcArgs, "-filetype=obj"); append(llcArgs, "-O" + policy.backendLevel)
+			append(llcArgs, "-relocation-model=pic")
+			llcArgs = reserveCoroutineStackRegister(llcArgs, triple)
+			if len(triple) > 0 { append(llcArgs, "--mtriple=" + triple) }
+		}
+		llcArgs = llvmCpuArgs(llcArgs, o)
+		for arg = o.extraArgs { append(llcArgs, arg) }
+		output = tmp + "/mehc-" + intToStr(seed) + "-" + shard.str() + ".o"
+		append(objPaths, output)
+		append(llcArgs, inputPaths[shard]); append(llcArgs, "-o"); append(llcArgs, output)
+		printVerbose(o, llcArgs)
+		append(llcCommands, llcArgs)
+	}
+	objPath = objPaths[0]
+	reportBuildPhase(outPath, "generating native object", o)
+	llcProfileStart = TracePhaseBegin(outPath, "llc")
+	if !runParallelCommands(llcCommands)
+	{
+		TracePhaseEnd(outPath, "llc", llcProfileStart, false)
+		reportBuildErrorLine(o)
+		diagnosticMessage("error: llc failed")
+		Remove(llPath)
+		Remove(objPath)
+		ret 1
+	}
+	TracePhaseEnd(outPath, "llc", llcProfileStart, true)
+	TraceFilesSize(objPaths, "object-bytes")
+	if len(o.externalRuntimePath) > 0 { assembly = withoutRuntimeAssembly(assembly) }
+	else { assembly = pruneRuntimeAssembly(assembly, objPaths, len(bridge) > 0, nativeNames) }
+	assemblyNames = runtimeAssemblyRenameMap(nativeNames, runtimeAssemblyRoots(assembly))
+	// The runtime is part of the Meh prelude and target assembly. Stage 2 does
+	// not carry a C++ runtime fallback; an unported target fails before any
+	// native objects are linked.
+	compiler = findLinkCompiler()
+	reportBuildPhase(outPath, "preparing runtime", o)
+	runtimeProfileStart = TracePhaseBegin(outPath, "runtime")
+	if !hasMehNativeRuntime(triple)
+	{
+		TracePhaseEnd(outPath, "runtime", runtimeProfileStart, false)
+		targetName = triple
+		if len(targetName) == 0 { targetName = hostTriple() }
+		diagnosticMessage("error: Meh runtime is not implemented for target '" + targetName + "'")
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		ret 1
+	}
+	TracePhaseEnd(outPath, "runtime", runtimeProfileStart, true)
+	// Sibling native sources in the primary source's directory are compiled into
+	// the program so extern functions can be implemented through the bridge.
+	cObjects = new([]string)
+	cppObjects = new([]string)
+	assemblyObjects = new([]string)
+	compileJobs = new([]NativeCompileJob)
+	nativeSourceRequested = false
+	overriddenSymbols = new([]string)
+	for i = 0; i < len(assembly); i += 1
+	{
+		if assembly[i].kind == "asm" and len(assembly[i].symbol) > 0 { append(overriddenSymbols, assembly[i].symbol) }
+	}
+	bridgeDir = ""
+	if len(bridge) > 0
+	{
+		bridgeDir = tmp + "/mehc-bridge-" + intToStr(seed)
+		makeErr = Mkdirall(bridgeDir, 0o755)
+		if makeErr != nil
+		{
+			diagnosticMessage("error: could not create bridge directory: " + makeErr.str())
+			Remove(llPath)
+			Remove(inputPath)
+			Remove(objPath)
+			ret 1
+		}
+		werr = Writefile(bridgeDir + "/meh_bridge.h", bridge)
+		if werr != nil
+		{
+			diagnosticMessage("error: writing the bridge header failed: " + werr.str())
+			Remove(llPath)
+			Remove(inputPath)
+			Remove(objPath)
+			ret 1
+		}
+		sourceDir = dirOf(file)
+		if Isdir(file)
+		{
+			sourceDir = file
+		}
+		if len(sourceDir) == 0
+		{
+			sourceDir = "."
+		}
+		// Decide this before emitting compatibility aliases: assembly metadata
+		// may list the aliases before an explicit C/C++ source.
+		for i = 0; i < len(assembly); i += 1
+		{
+			if assembly[i].kind == "c" or assembly[i].kind == "cpp" or assembly[i].kind == "objc" or assembly[i].kind == "objcpp"
+			{
+				nativeSourceRequested = true
+			}
+		}
+		compiledNativeSources = new(map[string]bool)
+		for i = 0; i < len(assembly); i += 1
+		{
+			if assembly[i].kind == "asm" { continue }
+			overridden = false
+			for j = 0; j < len(overriddenSymbols); j += 1 { if overriddenSymbols[j] == assembly[i].symbol { overridden = true } }
+			if overridden { continue }
+			sourcePath = canonicalPath(assembly[i].path)
+			if compiledNativeSources[sourcePath] { continue }
+			compiledNativeSources[sourcePath] = true
+			if assembly[i].kind == "cpp" or assembly[i].kind == "objcpp"
+			{
+				nativeSourceRequested = true
+				job = new NativeCompileJob
+				job.index = len(compileJobs)
+				job.source = assembly[i].path
+				job.kind = assembly[i].kind
+				job.output = tmp + "/mehc-c-" + intToStr(seed) + "-" + job.index.str() + ".o"
+				job.args = new([]string)
+				append(job.args, nativeCompiler(o, true))
+				append(job.args, "-x")
+				if assembly[i].kind == "objcpp" { append(job.args, "objective-c++") }
+				else { append(job.args, "c++") }
+				append(job.args, "-c")
+				append(job.args, "-O2")
+				append(job.args, "-I" + bridgeDir)
+				append(job.args, "-I" + dirOf(assembly[i].path))
+				if len(triple) > 0 { append(job.args, "--target=" + triple) }
+				for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+				for flag = targetLibraryArgs(o.sysroot) { append(job.args, flag) }
+				append(job.args, job.source)
+				append(job.args, "-o")
+				append(job.args, job.output)
+				if hasSanitizer(o, "thread") { append(job.args, "-fsanitize=thread") }
+				printVerbose(o, job.args)
+				append(compileJobs, job)
+				continue
+			}
+			nativeSourceRequested = true
+			job = new NativeCompileJob
+			job.index = len(compileJobs)
+			job.source = assembly[i].path
+			job.kind = assembly[i].kind
+			job.output = tmp + "/mehc-c-" + intToStr(seed) + "-" + job.index.str() + ".o"
+			job.args = new([]string)
+			append(job.args, nativeCompiler(o, false))
+			append(job.args, "-x")
+			if assembly[i].kind == "objc" { append(job.args, "objective-c") }
+			else { append(job.args, "c") }
+			append(job.args, "-c")
+			append(job.args, "-O2")
+			append(job.args, "-I" + bridgeDir)
+			append(job.args, "-I" + dirOf(assembly[i].path))
+			if len(triple) > 0
+			{
+				append(job.args, "--target=" + triple)
+			}
+			for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+			for flag = targetLibraryArgs(o.sysroot) { append(job.args, flag) }
+			append(job.args, job.source)
+			append(job.args, "-o")
+			append(job.args, job.output)
+			if hasSanitizer(o, "thread") { append(job.args, "-fsanitize=thread") }
+			printVerbose(o, job.args)
+			append(compileJobs, job)
+		}
+	}
+	for i = 0; i < len(assembly); i += 1
+	{
+		if assembly[i].kind != "asm" { continue }
+		// Compatibility aliases are only needed when the generated bridge is
+		// present.  Keeping them out of pure Meh links avoids dragging their C
+		// allocator aliases (and libc) into the self-hosted compiler.  Explicit
+		// C/C++ FFI still gets the complete compatibility layer.
+		if !nativeSourceRequested and Contains(assembly[i].path, "/runtime/asm/bridge_alias_") { continue }
+		job = new NativeCompileJob
+		job.index = len(compileJobs)
+		job.source = assembly[i].path
+		argumentSource = job.source
+		rewrite = len(assemblyNames) > 0 and Contains(job.source, "/runtime/asm/") and !Contains(job.source, "/bridge_alias_")
+		if assembly[i].captured or rewrite
+		{
+			content, readError = assemblyAssetText(assembly[i])
+			if readError != nil { diagnosticMessage("error: reading runtime assembly failed: " + readError.str()); ret 1 }
+			if rewrite { content = rewriteAssemblyIdentifiers(content, assemblyNames) }
+			owned, writeError = materializeAssemblyText(content, tmp, seed, job.index)
+			if writeError != nil { diagnosticMessage("error: materialising runtime assembly failed: " + writeError.str()); ret 1 }
+			argumentSource = owned
+		}
+		job.kind = "asm"
+		job.output = tmp + "/mehc-asm-" + intToStr(seed) + "-" + job.index.str() + ".o"
+		job.args = new([]string)
+		// The runtime assembly uses LLVM-compatible global .set aliases;
+		// GNU as drops those aliases from the object symbol table. Keep the
+		// target C/C++ compiler for source files, but assemble .s with clang.
+		asmComp = findCTool()
+		append(job.args, asmComp)
+		append(job.args, "-c")
+		if len(triple) > 0 { append(job.args, "--target=" + triple) }
+		for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		append(job.args, argumentSource)
+		append(job.args, "-o")
+		append(job.args, job.output)
+		if hasSanitizer(o, "thread") { append(job.args, "-fsanitize=thread") }
+		append(compileJobs, job)
+	}
+	reportBuildPhase(outPath, "compiling native sources", o)
+	nativeProfileStart = TracePhaseBegin(outPath, "native-sources")
+	compileResults = compileNativeJobs(compileJobs)
+	if nativeCompileFailed(compileResults, o)
+	{
+		TracePhaseEnd(outPath, "native-sources", nativeProfileStart, false)
+		for job = compileJobs { Remove(job.output) }
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		removeNativeArtifacts(cObjects, cppObjects, assemblyObjects, bridgeDir)
+		ret 1
+	}
+	TracePhaseEnd(outPath, "native-sources", nativeProfileStart, true)
+	for job = compileJobs
+	{
+		result = nativeResultAt(compileResults, job.index)
+		if job.kind == "c" or job.kind == "objc" { append(cObjects, result.output) }
+		else if job.kind == "cpp" or job.kind == "objcpp" { append(cppObjects, result.output) }
+		else { append(assemblyObjects, result.output) }
+	}
+	linkOut = outPath
+	tmpLinkDir = ""
+	// The linker embeds the output basename in Darwin's ad-hoc signature and
+	// derives the LC_UUID from content. A stable basename inside the unique
+	// workspace preserves reproducibility on every platform.
+	tmpLinkDir = tmp + "/link"
+	makeErr = Mkdirall(tmpLinkDir, 0o755)
+	if makeErr != nil
+	{
+		diagnosticMessage("error: could not create link directory: " + makeErr.str())
+		for job = compileJobs { Remove(job.output) }
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		removeNativeArtifacts(cObjects, cppObjects, assemblyObjects, bridgeDir)
+		ret 1
+	}
+	linkOut = tmpLinkDir + "/meh_link"
+	if o.debugInfo and isAppleTarget(triple) { linkOut = PathJoin(tmpLinkDir, Base(outPath)) }
+	// Dormant IR declarations do not require a sanitizer. Inspect actual
+	// object references, including explicit native sources, after optimisation.
+	raceObjects = new([]string)
+	for path = objPaths { append(raceObjects, path) }
+	for path = cObjects { append(raceObjects, path) }
+	for path = cppObjects { append(raceObjects, path) }
+	for path = assemblyObjects { append(raceObjects, path) }
+	needsThreadSanitizer = hasSanitizer(o, "thread") or objectsRequireThreadSanitizer(raceObjects)
+	link = executableDriverLinkArguments(o, compiler, triple, raceObjects, links, dynlibs, linkOut, len(cppObjects) > 0, needsThreadSanitizer)
+	if o.darwinDriverPlan != nil
+	{
+		plan = o.darwinDriverPlan
+		driverPolicy = executableDriverLinkArguments(o, compiler, triple, [plan.input], links, dynlibs, plan.output, len(cppObjects) > 0, needsThreadSanitizer)
+		link = applyDarwinDriverPlan(o, driverPolicy, raceObjects, linkOut, link)
+	}
+	printVerbose(o, link)
+	reportBuildPhase(outPath, "linking", o)
+	linkProfileStart = TracePhaseBegin(outPath, "link")
+	so, se, code, cerr = runLinkCmd(link, "BUILD " + outPath + ": linking", o)
+	if len(cerr) > 0 or code != "0"
+	{
+		TracePhaseEnd(outPath, "link", linkProfileStart, false)
+		reportBuildErrorLine(o)
+		diagnosticMessage("error: linking failed")
+		showOut(so, se)
+		Remove(llPath)
+		Remove(objPath)
+		Remove(linkOut)
+		removeNativeArtifacts(cObjects, cppObjects, assemblyObjects, bridgeDir)
+		if tmpLinkDir != ""
+		{
+			RemoveDir(tmpLinkDir)
+		}
+		ret 1
+	}
+	TracePhaseEnd(outPath, "link", linkProfileStart, true)
+	debugBundle = ""
+	if o.debugInfo and isAppleTarget(triple)
+	{
+		debugBundle = linkOut + ".dSYM"
+		if !generateDarwinDebugBundle(linkOut, debugBundle, o)
+		{
+			Remove(linkOut)
+			if tmpLinkDir != "" { RemoveDir(tmpLinkDir) }
+			ret 1
+		}
+	}
+	Remove(llPath)
+	Remove(inputPath)
+	Remove(objPath)
+	removeNativeArtifacts(cObjects, cppObjects, assemblyObjects, bridgeDir)
+	finaliseProfileStart = TracePhaseBegin(outPath, "finalise")
+	if !stripBinary(linkOut, o) or !restoreDarwinObjectImage(linkOut, o)
+	{
+		TracePhaseEnd(outPath, "finalise", finaliseProfileStart, false)
+		Remove(linkOut)
+		if tmpLinkDir != "" { RemoveDir(tmpLinkDir) }
+		ret 1
+	}
+	linkedData, linkedReadError = ReadfileBytes(linkOut)
+	if linkedReadError != nil or !linkedImageMatchesTarget(linkedData, triple, false)
+	{
+		TracePhaseEnd(outPath, "finalise", finaliseProfileStart, false)
+		Remove(linkOut)
+		if tmpLinkDir != "" { RemoveDir(tmpLinkDir) }
+		diagnosticMessage("error: linked output has incompatible format or machine for target '" + triple + "'")
+		ret 1
+	}
+	if !publishDarwinDebugImage(linkOut, outPath, linkedData, debugBundle, "", o)
+	{
+		TracePhaseEnd(outPath, "finalise", finaliseProfileStart, false)
+		Remove(linkOut)
+		if tmpLinkDir != "" { RemoveDir(tmpLinkDir) }
+		ret 1
+	}
+	if tmpLinkDir != ""
+	{
+		RemoveDir(tmpLinkDir)
+	}
+	if !isMehkControllerBuild()
+	{
+		reportBuildArtifact(outPath, o)
+	}
+	TraceFileSize(outPath, "binary-bytes")
+	TracePhaseEnd(outPath, "finalise", finaliseProfileStart, true)
+	ret 0
+}
+
+// removeNativeArtifacts removes compiled native objects and the bridge
+// directory after linking (success or failure).
+fn removeNativeArtifacts(cObjects:[]string, cppObjects:[]string, assemblyObjects:[]string, bridgeDir:string)
+{
+	for i = 0; i < len(cObjects); i += 1
+	{
+		Remove(cObjects[i])
+	}
+	for i = 0; i < len(cppObjects); i += 1
+	{
+		Remove(cppObjects[i])
+	}
+	for i = 0; i < len(assemblyObjects); i += 1
+	{
+		Remove(assemblyObjects[i])
+	}
+	if len(bridgeDir) > 0
+	{
+		Remove(bridgeDir + "/meh_bridge.h")
+		Remove(bridgeDir)
+	}
+}
+
+// reproduceBinary makes a linked Mach-O binary byte-reproducible. The linker
+// randomises the LC_UUID and embeds the output name in its ad-hoc signature;
+// linking to the fixed basename "meh_link" inside the cache (see the link path
+// above) fixes the identifier and the content-hash UUID. Every target also
+// needs its executable bit restored after the atomic output move.
+fn reproduceBinary(outPath:string) int64
+{
+	chmodArgs = new([]string)
+	append(chmodArgs, "chmod")
+	append(chmodArgs, "+x")
+	append(chmodArgs, outPath)
+	_, chmodErr, chmodCode, chmodRunErr = runCmd(chmodArgs)
+	if len(chmodRunErr) > 0 or chmodCode != "0"
+	{
+		diagnosticMessage("error: setting executable permissions failed: " + chmodRunErr + chmodErr)
+		ret 1
+	}
+	ret 0
+}
+
+fn cmdBuildFiles(files:[]string, o:BuildOptions) int64
+{
+	// Resolve project defaults in cmdBuild before validating its tools.
+	if len(files) == 0 { ret cmdBuild(".", o) }
+	if len(files) == 1 { ret cmdBuild(files[0], o) }
+	for file = files { prepareSourceVersions(file,o) }
+	o = prepareBuildTarget(o)
+	validateBuildTools(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	primary = files[0]
+	profileStart = TracePhaseBegin(primary, "source-load")
+	selected = new([]string)
+	for file = files
+	{
+		file = trimTrailingSlash(file)
+		if Isdir(file)
+		{
+			diagnosticMessage("error: multiple-source builds accept files, not directory '" + file + "'")
+			TracePhaseEnd(primary, "source-load", profileStart, false)
+			ret 1
+		}
+		append(selected, file)
+	}
+	sourceInputs = new SourceInputs
+	items, errors = capturedSourceFileItems(selected, sourceInputs)
+	if len(errors) > 0
+	{
+		for message = errors { diagnosticMessage(message) }
+		TracePhaseEnd(primary, "source-load", profileStart, false)
+		ret 1
+	}
+	TracePhaseEnd(primary, "source-load", profileStart, true)
+	ret buildCapturedItems(items, primary, "", o, selected, sourceInputs)
+}
+
+fn suffixedBuildOutput(path:string, suffix:string) string
+{
+	if len(suffix) == 0 { ret path }
+	extension = Ext(path)
+	base = path
+	if len(extension) > 0 { base = Substring(path, 0, len(path) - len(extension)) }
+	if HasSuffix(base, "-" + suffix) { ret path }
+	ret base + "-" + suffix + extension
+}
+
+// cmdBuildTargets expands a comma-separated target list into independent
+// builds. Each build retains the ordinary cache and optimisation pipeline but
+// receives a distinct output suffix so artefacts cannot overwrite each other.
+fn cmdBuildTargets(files:[]string, o:BuildOptions) int64
+{
+	if IndexOf(o.target, ",") < 0 { ret cmdBuildFiles(files, o) }
+	targets = new([]string)
+	seen = new(map[string]bool)
+	for entry = Split(o.target, ",")
+	{
+		entry = Trim(entry)
+		if len(entry) == 0
+		{
+			diagnosticMessage("error: empty target in --target list")
+			ret 1
+		}
+		target, targetError = canonicalTriple(entry)
+		if len(targetError) > 0
+		{
+			diagnosticMessage("error: " + targetError)
+			ret 1
+		}
+		if seen[target]
+		{
+			diagnosticMessage("error: duplicate target '" + entry + "'")
+			ret 1
+		}
+		seen[target] = true
+		append(targets, target)
+	}
+	for target = targets
+	{
+		no = cloneBuildOptions(o)
+		no.target = target
+		no.outputSuffix = targetCacheLeaf(target)
+		if cmdBuildFiles(files, no) != 0 { ret 1 }
+	}
+	ret 0
+}
+
+fn cmdBuild(file:string, o:BuildOptions) int64
+{
+	prepareSourceVersions(file,o)
+	o = prepareBuildTarget(o)
+	if Isdir(trimTrailingSlash(file)) { o = checkoutBuildOptions(trimTrailingSlash(file), o) }
+	validateBuildTools(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	// Normalise directory arguments before testing them.  On macOS the
+	// directory predicate does not consistently accept a trailing slash, so
+	// `mehc build stdlib/` was mistaken for a source file.
+	file = trimTrailingSlash(file)
+	if Isdir(file)
+	{
+		ret buildProjectDir(file, o)
+	}
+	profileStart = TracePhaseBegin(file, "source-load")
+	sourceInputs = new SourceInputs
+	content, rerr = sourceInputs.read(file)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + rerr.str())
+		TracePhaseEnd(file, "source-load", profileStart, false)
+		ret 1
+	}
+	items, ok = parseSourceFor(content, file)
+	if !ok
+	{
+		TracePhaseEnd(file, "source-load", profileStart, false)
+		ret 1
+	}
+	for item = items
+	{
+		item.source = file
+	}
+	TracePhaseEnd(file, "source-load", profileStart, true)
+	sourceInputs.markRoot(file)
+	ret buildCapturedItems(items, file, "", o, nil, sourceInputs)
+}
+
+// buildItems analyses, emits and links a merged item list. primary is the
+// source path @inc resolves from; for a project build it is the directory.
+// project holds the source-directory view of the mehkfile target when primary
+// is a project directory.
+fn buildItems(items:[]Node, primary:string, specPath:string, o:BuildOptions) int64
+{
+	ret buildLoadedItems(items, primary, specPath, o, nil)
+}
+
+// buildLoadedItems keeps an explicit source group from loading siblings again.
+fn buildLoadedItems(items:[]Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string) int64
+{
+	ret buildCapturedItems(items, primary, specPath, o, loaded, new SourceInputs)
+}
+
+fn buildCapturedItems(items:[]Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string, sourceInputs:SourceInputs) int64
+{
+	o.cacheOutput = nil
+	o.cacheLogicalOutput = ""
+	o.linkInputs = nil
+	o.darwinConfig = nil
+	o.darwinDriverPlan = nil
+	o.validatedLibraries = new([]DynLib)
+	o.darwinObjectInputs = new([]DarwinObjectInput)
+	o.darwinOsoPrefix = ""
+	o.darwinObjectSigner = ""
+	o.darwinSearchInputs = nil
+	o.temporaryLibraries = new([]string)
+	defer cleanupTemporaryLibraries(o)
+	o.arm64Producer = ""
+	o.darwinImageOutput = false
+	o = prepareBuildTarget(o)
+	previousTools = beginBuildToolInputs(o)
+	// AST-only inputs cannot publish an entry. Validate tools normally, but
+	// avoid acquiring identities which this invocation can never reuse.
+	if !sourceInputs.captured() { o.toolInputs.complete = false }
+	o.llvmShardCountValue = 0
+	o.llvmShardQueryIdentity = ""
+	defer restoreBuildToolInputs(previousTools)
+	validateBuildTools(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	stdlib = stdlibOrDiePath(o.stdlib)
+	isProject = len(specPath) > 0
+	project = new Project
+	moduleSources = new(map[string]string)
+	if isProject
+	{
+		project, perr = sourceProject(specPath)
+		if len(perr) > 0
+		{
+			diagnosticMessage("error: " + perr)
+			ret 1
+		}
+		if Exists(specPath + "/meh.mod")
+		{
+			moduleSources, moduleError = resolveModuleGraph(specPath, items, "")
+			if len(moduleError) > 0 { diagnosticMessage("error: " + moduleError); ret 1 }
+		}
+		else
+		{
+			moduleSources, moduleErrors = resolveModules(project)
+			for i = 0; i < len(moduleErrors); i += 1 { diagnosticMessage("error: " + moduleErrors[i]) }
+			if len(moduleErrors) > 0 { ret 1 }
+		}
+	}
+	else if o.sourceDirectory and Exists(dirOf(primary) + "/meh.mod")
+	{
+		moduleSources, moduleError = resolveModuleGraph(dirOf(primary), items, "")
+		if len(moduleError) > 0 { diagnosticMessage("error: " + moduleError); ret 1 }
+	}
+	baseDir = primary
+	if !isProject
+	{
+		baseDir = dirOf(primary)
+	}
+	a = new Analyzer(stdlib, baseDir, workspaceRoot(baseDir), primary)
+	a.sourceInputs = sourceInputs
+	a.setTarget(selectedTarget(o))
+	a.setFreestanding(o.freestanding)
+	a.setRuntimeMinimal(o.runtimeMode == "minimal")
+	a.setRuntimeBasic(o.runtimeMode == "basic")
+	a.setTestMode(o.testMode)
+	a.setModuleSources(moduleSources)
+	blocks = collectBuildBlocks(items)
+	if o.freestanding and len(blocks) > 0
+	{
+		diagnosticMessage("error: @build blocks are not available in freestanding mode")
+		ret 1
+	}
+	buildValues, blockError = runBuildBlocks(blocks, primary, o)
+	if len(blockError) > 0
+	{
+		diagnosticMessage("error: " + blockError)
+		ret 1
+	}
+	a.setBuildValues(buildValues)
+	if isProject or o.sourceDirectory or len(loaded) > 0
+	{
+		a.skipSiblings = true
+	}
+	if len(loaded) > 0 { a.markProjectLoaded(loaded) }
+	if o.sourceDirectory
+	{
+		// Plain directories are parsed as one unit before analysis.  Mark every
+		// source path as loaded so an @inc of a sibling does not register it
+		// again.
+		files = new([]string)
+		for i = 0; i < len(items); i += 1
+		{
+			if len(items[i].source) > 0
+			{
+				append(files, items[i].source)
+			}
+		}
+		a.markProjectLoaded(files)
+	}
+	if isProject
+	{
+		files, ferr = projectFiles(baseDir, selectedTarget(o))
+		if len(ferr) > 0
+		{
+			diagnosticMessage("error: " + ferr)
+			ret 1
+		}
+		a.markProjectLoaded(files)
+	}
+	aok = a.run(items)
+	if !aok
+	{
+		diagnosticAnalysisFailure(a)
+		ret 1
+	}
+	providerInputs = ensureDarwinInputFiles(o)
+	if providerInputs != nil
+	{
+		inputError = captureDarwinLibraries(a.dynlibs, providerInputs)
+		if inputError != nil { diagnosticMessage("error: " + inputError.str()); ret 1 }
+	}
+	libraryItems = items
+	items = a.emissionItems(items)
+	links = collectLinks(items)
+	isProject = len(specPath) > 0
+	_, entrySig = a.entryFunction()
+	libraryMode = entrySig == nil and !hasTopLevelStatements(libraryItems)
+	if o.freestanding { libraryMode = false }
+	o.darwinImageOutput = isDarwinArm64Backend(o) and !o.freestanding and !isDarwinArm64ObjectOnly(o) and (!libraryMode or o.sharedLibrary)
+	outPath = o.output
+	if len(outPath) == 0
+	{
+		if isProject
+		{
+			dir = trimTrailingSlash(project.directory)
+			if libraryMode
+			{
+				libName = project.libraryName
+				if len(libName) == 0
+				{
+					libName = project.moduleName
+				}
+				if len(libName) == 0
+				{
+					libName = "library"
+				}
+				outPath = dir + "/" + libName + ".lib"
+			}
+			else
+			{
+				binName = project.binaryName
+				if len(binName) == 0
+				{
+					binName = dirName(dir)
+				}
+				outPath = dir + "/" + binName
+			}
+		}
+		else
+		{
+			outPath = stemName(primary)
+		}
+	}
+	outPath = suffixedBuildOutput(outPath, o.outputSuffix)
+	if o.freestanding and freestandingOutputExists(outPath, o) and !o.force
+	{
+		diagnosticMessage("freestanding output already exists (use --force to overwrite): '" + outPath + "'")
+		ret 1
+	}
+	triple = selectedTarget(o)
+	if o.emitAsm and !isDarwinArm64Target(triple)
+	{
+		diagnosticMessage("error: --emit-asm currently requires a Darwin/ARM64 target")
+		ret 1
+	}
+	assembly, aerr = collectAssembly(items, primary, triple, stdlib)
+	if len(aerr) > 0
+	{
+		diagnosticMessage("error: " + aerr)
+		ret 1
+	}
+	if !runtimePolicySourceReady(a, o) { ret 1 }
+	assembly = runtimePolicyAssembly(assembly, o, a.runtimeSourcePath)
+	compilerPath = ""
+	if a.moduleName == "mehc" and isCompilerProject(Dir(primary)) { compilerPath = Dir(primary) }
+	captureError = captureOwnedAssembly(assembly, a.runtimeSourcePath, compilerPath, a.sourceInputs)
+	if len(captureError) > 0 { diagnosticMessage("error: " + captureError); ret 1 }
+	if o.freestanding
+	{
+		if len(links) > 0
+		{
+			diagnosticMessage("error: @link is not available in freestanding mode")
+			ret 1
+		}
+		for asset = assembly
+		{
+			if asset.kind != "asm"
+			{
+				diagnosticMessage("error: native C and C++ sources are not available in freestanding mode")
+				ret 1
+			}
+		}
+	}
+	if hasObjectiveCSource(assembly) and !isAppleHost()
+	{
+		diagnosticMessage("error: Objective-C and Objective-C++ sources require a macOS compiler host")
+		ret 1
+	}
+	o.nativeObjectiveC = hasObjectiveCSource(assembly)
+	markNativeCompilers(o, assembly)
+	cacheDir = buildCacheDir(primary, isProject, o)
+	artifact = stemName(outPath)
+	sources = new([]string)
+	// Track resolved inputs for foreign-source admission. The cache key uses
+	// the analyser's owned source and asset snapshots, without a workspace scan.
+	loadedSources = new([]string)
+	for path, _ = a.loadedPaths { append(loadedSources, path) }
+	loadedSources = SortStrings(loadedSources)
+	seenSources = new(map[string]bool)
+	for i = 0; i < len(sources); i += 1 { seenSources[sources[i]] = true }
+	for i = 0; i < len(loadedSources); i += 1
+	{
+		if seenSources[loadedSources[i]] { continue }
+		seenSources[loadedSources[i]] = true
+		append(sources, loadedSources[i])
+	}
+	// Selected assembly must be represented in the admitted input set.
+	for asset = assembly
+	{
+		if seenSources[asset.path] { continue }
+		seenSources[asset.path] = true
+		append(sources, asset.path)
+	}
+	sources = cacheEmbeddedSources(sources, a.embedNodes)
+	foreignCacheable = !cacheForeignInputs(assembly, o.libraryNativeSources, sources, a.runtimeSourcePath)
+	flags = ""
+	objectOnly = isDarwinArm64ObjectOnly(o)
+
+	staticLibrary = libraryMode and !o.sharedLibrary
+	libraryName = ""
+	if libraryMode
+	{
+		libraryName = libraryNameFromOutput(outPath)
+		if len(o.libraryNameOverride) > 0 { libraryName = o.libraryNameOverride }
+		if !objectOnly and libraryHeaderConflicts(outPath)
+		{
+			diagnosticMessage("error: library output conflicts with generated header '" + libraryHeaderPath(outPath) + "'")
+			ret 1
+		}
+	}
+	// Native source builds use installed shared libraries. Cross builds
+	// generate target libraries; declarative builds supply plan-wide paths.
+	if !isDarwinArm64Backend(o) and !o.freestanding and (!libraryMode or o.sharedLibrary) and
+		o.sharedRuntime == "external" and len(o.externalRuntimePath) == 0 and
+		!o.libraryWholeObject
+	{
+		if nativeMehTarget(triple)
+		{
+			runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), o, !o.staticStdlib)
+			if len(runtime) == 0 { ret 1 }
+			o.externalRuntimePath = runtime
+			o.externalStdlibPath = stdlibLibrary
+		}
+		else
+		{
+			runtime, runtimeRC = buildExternalSharedRuntime(dirOf(outPath), o)
+			if runtimeRC != 0 { ret runtimeRC }
+			o.externalRuntimePath = runtime
+			if !o.staticStdlib
+			{
+				stdlibLibrary, stdlibRC = buildExternalSharedStdlib(dirOf(outPath), o, runtime)
+				if stdlibRC != 0 { ret stdlibRC }
+				o.externalStdlibPath = stdlibLibrary
+			}
+		}
+	}
+	// Bind shared stdlib functions before ARM64 reachability and emission.
+	if isDarwinArm64Backend(o) and !o.freestanding and (!libraryMode or o.sharedLibrary) and
+		o.sharedRuntime == "external" and !o.staticStdlib and len(o.externalRuntimePath) == 0 and len(o.externalStdlibPath) == 0 and
+		!o.libraryWholeObject and !objectOnly and nativeMehTarget(triple)
+	{
+		runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), o, true)
+		if len(runtime) == 0 { ret 1 }
+		o.externalRuntimePath = runtime; o.externalStdlibPath = stdlibLibrary
+	}
+	if !installedProviderInputsValid(o) or !runtimeProviderPathsValid(o) { ret 1 }
+	darwinPlan:Arm64ModulePlan = nil
+	scalarModule:Arm64ScalarModule = nil
+	if isDarwinArm64Backend(o)
+	{
+		if o.staticRuntime and len(o.externalRuntimePath) == 0 and !objectOnly and !o.libraryWholeObject
+		{
+			runtime, runtimeRC = buildDarwinArm64StaticRuntime(o)
+			if runtimeRC != 0 { ret runtimeRC }
+			o.externalRuntimePath = runtime
+		}
+		if arm64CanDeferCachePreparation(o, assembly, foreignCacheable)
+		{
+			// The producer and assembly set are fixed without native reachability.
+			// Keep the ordinary captured-input key and validate all tool/providers.
+			if len(o.externalRuntimePath) > 0 { assembly = withoutRuntimeAssembly(assembly) }
+			o.nativeObjectiveC = hasObjectiveCSource(assembly)
+			markNativeCompilers(o, assembly)
+			o.arm64Producer = arm64NativeProducer
+			validateBuildTools(o)
+		}
+		else
+		{
+			prepared, selected, selectedAssets, prepareCode = arm64PrepareBuild(a, items, libraryItems, libraryMode, libraryName, outPath, o, assembly)
+			if prepareCode != 0 { ret prepareCode }
+			darwinPlan = prepared; scalarModule = selected; assembly = selectedAssets
+		}
+	}
+	// Resolve LLVM static-library dependencies before freezing their identity,
+	// just as native module preparation resolves them above.
+	if !isDarwinArm64Backend(o) and staticLibrary and isDarwinArm64Target(triple) and o.staticRuntime and !o.libraryWholeObject and len(o.externalRuntimePath) == 0
+	{
+		runtime, runtimeRC = buildDarwinArm64StaticRuntime(o)
+		if runtimeRC != 0 { ret runtimeRC }
+		o.externalRuntimePath = runtime
+		assembly = withoutRuntimeAssembly(assembly)
+	}
+	if !o.freestanding { flags = buildFlags(o) + cacheField(libraryName) + cacheField(a.moduleName) + cacheField(libraryMode.str()) + cacheField(Base(outPath)) }
+	flags += cacheField(cacheEmbeddedLayout(a.embedNodes))
+	flags += cacheField(cacheResolvedBuildValues(buildValues))
+	flags += cacheField(o.planIdentity)
+	providerCacheable = foreignCacheable
+	o.validatedLibraries = a.dynlibs
+	if usesDirectDarwinLink(o) and !objectOnly and !staticLibrary
+	{
+		files = ensureDarwinInputFiles(o)
+		fileError = captureDarwinLibraries(a.dynlibs, files)
+		if fileError != nil { diagnosticMessage("error: " + fileError.str()); ret 1 }
+		providerIdentity, reusable = darwinResolvedProviderIdentity(o, triple, links, a.dynlibPaths(), files)
+		flags += cacheField(providerIdentity); providerCacheable = foreignCacheable and reusable
+		if usesInternalDarwinLink(o) { files.seal() }
+	}
+	else if isAppleHost() and isDarwinArm64Target(triple) and !objectOnly and !staticLibrary and foreignCacheable
+	{
+		files = ensureDarwinInputFiles(o)
+		fileError = captureDarwinLibraries(a.dynlibs, files)
+		if fileError != nil { diagnosticMessage("error: " + fileError.str()); ret 1 }
+		providerIdentity, reusable = darwinDriverProviderIdentity(o, triple, links, a.dynlibPaths(), outPath, files)
+		flags += cacheField(providerIdentity); providerCacheable = reusable
+	}
+	if isDarwinArm64Target(triple) and staticLibrary
+	{
+		files = ensureDarwinInputFiles(o)
+		if files == nil { files = new macholink.DarwinInputFiles }
+		dependencyIdentity, reusable = darwinStaticDependencyIdentity(o, files)
+		flags += cacheField(dependencyIdentity); providerCacheable = foreignCacheable and reusable
+		files.seal(); o.linkInputs = files
+	}
+	identity = ""
+	debugCompanion = o.debugInfo and (isDarwinArm64Backend(o) or (isAppleTarget(triple) and (!libraryMode or o.sharedLibrary)))
+	if o.toolInputs != nil and !o.toolInputs.complete { providerCacheable = false }
+	if !foreignCacheable { TraceMetric(outPath, "cache-foreign-inputs-incomplete", 1, "modules") }
+	if !providerCacheable { TraceMetric(outPath, "cache-provider-inputs-incomplete", 1, "modules") }
+	if !a.sourceInputs.captured() { TraceMetric(outPath, "cache-source-inputs-incomplete", 1, "modules") }
+	if !o.freestanding and !objectOnly and !debugCompanion and providerCacheable and a.sourceInputs.freeze()
+	{
+		compilerIdentity, identityError = executingCompilerContentHash()
+		if identityError == nil
+		{
+			version = o.sharedCompilerVersion
+			if len(version) == 0 { version = SourceVersion(Dir(primary)) }
+			identity = cacheCapturedKey(a.sourceInputs, flags, version, compilerIdentity)
+		}
+		else { diagnosticMessage("warning: could not identify active compiler for cache: " + identityError.str()) }
+		if len(identity) > 0
+		{
+			o.cacheOutput = new BuildCacheRecord; o.cacheOutput.identity = identity
+			o.cacheOutput.publicationRename = executingCompilerRename
+		}
+	}
+	if !objectOnly and !o.force and !o.freestanding
+	{
+		// Debug companions need linked objects which are removed after dsymutil.
+		// Keep the native bypass; LLVM Apple images also cannot restore a
+		// complete debug output from the image-only cache record.
+		if providerCacheable and !debugCompanion and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit, executingCompilerRename)
+		{
+			reportBuildCached(outPath, o)
+			ret 0
+		}
+		// A stale artifact is rebuilt in place: the output exists but its
+		// cache record no longer matches the sources or flags, so the
+		// previous build is out of date. Only a foreign single-file output
+		// (no cache record at all) keeps the overwrite guard, mirroring the
+		// C++ driver: a file that this build system never produced must not
+		// be clobbered without --force.
+		// Generated providers belong to their requesting plan even when its
+		// foreign inputs prevent a reusable image-cache record.
+		generatedProvider = o.libraryWholeObject and (o.libraryNameOverride == "meh_runtime" or o.libraryNameOverride == "meh_std")
+		if Exists(outPath) and !isProject and !o.sourceDirectory and !o.cacheOutputOwned and !generatedProvider and !hasCacheKey(cacheDir, artifact) and !hasTargetCacheKey(primary, isProject, artifact)
+		{
+			diagnosticMessage("'" + outPath + "' already exists (use --force to overwrite)")
+			ret 1
+		}
+	}
+	reportBuildStart(primary, outPath, o)
+	o.toolInputs.executing = o.cacheOutput != nil and len(o.cacheOutput.identity) > 0
+	if isDarwinArm64Backend(o)
+	{
+		if darwinPlan == nil
+		{
+			prepared, selected, selectedAssets, prepareCode = arm64PrepareBuild(a, items, libraryItems, libraryMode, libraryName, outPath, o, assembly)
+			if prepareCode != 0 { ret prepareCode }
+			darwinPlan = prepared; scalarModule = selected; assembly = selectedAssets
+		}
+		rc = buildDarwinArm64(darwinPlan, scalarModule, outPath, o, assembly)
+		if rc == 0 and !objectOnly and providerCacheable
+		{
+			if !a.sourceInputs.valid { TraceMetric(outPath, "cache-source-publication-incomplete", 1, "modules") }
+			else if !cacheLinkInputsComplete(o) { TraceMetric(outPath, "cache-provider-publication-incomplete", 1, "modules") }
+			else if !cacheBuildToolsComplete(o) { TraceMetric(outPath, "cache-tool-publication-incomplete", 1, "modules") }
+			else { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) }
+		}
+		ret rc
+	}
+	nativeBridge = buildNeedsNativeBridge(primary, assembly)
+	nativeRoots = runtimeAssemblyRoots(assembly)
+	reportBuildPhase(outPath, "generating LLVM IR", o)
+	progress:fn () bool = nil
+	if !o.quiet and !o.verbose and Isatty(2) { progress = reportBuildTick }
+	ir, bridge, libraryHeader, nativeNames, ierr = emitIr(items, libraryItems, primary, o, a.functions, a.dynlibAbiSymbols, a.dynlibTypeIds, a.intrinsicModules, a.dynlibs, a.runtimeSourcePath, buildValues, libraryMode, libraryName, a.moduleName, nativeBridge, nativeRoots, progress)
+	if len(ierr) > 0
+	{
+		reportBuildErrorLine(o)
+		diagnosticMessage("error: " + ierr)
+		ret 1
+	}
+	TraceMetric(primary, "ir-bytes", len(ir), "bytes")
+	TraceMetric(primary, "ir-lines", strings.Count(ir, "\n"), "lines")
+	TraceMetric(primary, "ir-functions", strings.Count(ir, "\ndefine "), "functions")
+	TraceMetric(primary, "generic-instances", len(a.instances), "instances")
+	if libraryMode
+	{
+		exportedFunctions = libraryExportedFunctionsFromItems(libraryItems, primary, libraryName, a.moduleName)
+		rc = buildLibrary(primary, o, triple, ir, outPath, assembly, links, a.dynlibPaths(), bridge, libraryHeader, exportedFunctions)
+		if rc == 0 and providerCacheable
+		{
+			if a.sourceInputs.valid and cacheLinkInputsComplete(o) and cacheBuildToolsComplete(o) { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) }
+		}
+		ret rc
+	}
+	hasSyscall = false
+	for i = 0; i < len(items); i += 1 { if items[i].kind == N.ExternFn and items[i].text == "meh_syscall6" { hasSyscall = true } }
+	if hasSyscall and len(assembly) == 0
+	{
+		diagnosticMessage("error: raw syscall primitive is unavailable for target '" + triple + "'")
+		ret 1
+	}
+	rc = buildCore(primary, o, triple, ir, outPath, links, a.dynlibPaths(), bridge, assembly, nativeNames)
+	if rc == 0 and !o.freestanding and providerCacheable
+	{
+		if !a.sourceInputs.valid { TraceMetric(outPath, "cache-source-publication-incomplete", 1, "modules") }
+		else if !cacheLinkInputsComplete(o) { TraceMetric(outPath, "cache-provider-publication-incomplete", 1, "modules") }
+		else if !cacheBuildToolsComplete(o) { TraceMetric(outPath, "cache-tool-publication-incomplete", 1, "modules") }
+		else { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, false, false, o.emitAsm, o.cacheRecordLimit) }
+	}
+	ret rc
+}
+
+// buildProjectDir builds a directory through its mehkfile when present. Plain
+// source directories are intentionally supported for root-controlled
+// workspaces, whose one controller owns every production target.
+fn buildProjectDir(dir:string, o:BuildOptions) int64
+{
+	dir = trimTrailingSlash(dir)
+	if Exists(dir + "/meh.mod")
+	{
+		manifest, err = readModuleManifest(dir, true)
+		if len(err) > 0 { diagnosticMessage("error: " + err); ret 1 }
+		if o.modulePathExplicit and o.modulePath != manifest.name
+		{
+			diagnosticMessage("error: --module-path disagrees with meh.mod")
+			ret 1
+		}
+		o.modulePath = manifest.name
+	}
+	if Exists(dir + "/mehkfile")
+	{
+		ret buildProjectDirMehk(dir, o)
+	}
+	ret buildSourceDirectory(dir, o)
+}
+
+fn buildSourceDirectory(dir:string, o:BuildOptions) int64
+{
+	files, ferr = projectFiles(dir, selectedTarget(o))
+	if len(ferr) > 0
+	{
+		diagnosticMessage("error: " + ferr)
+		ret 1
+	}
+	if len(files) == 0
+	{
+		diagnosticMessage("error: no Meh sources found in '" + dir + "'")
+		ret 1
+	}
+	sourceInputs = new SourceInputs
+	items, errors = capturedSourceFileItems(files, sourceInputs)
+	if len(errors) > 0
+	{
+		for message = errors { diagnosticMessage(message) }
+		ret 1
+	}
+	o.sourceDirectory = true
+	if len(o.output) == 0 { o.output = sourceDirectoryOutput(files) }
+	ret buildCapturedItems(items, files[0], "", o, nil, sourceInputs)
+}
+
+fn writeLibraryHeader(outPath:string, contents:string) bool
+{
+	if len(contents) == 0 { ret true }
+	if libraryHeaderConflicts(outPath)
+	{
+		diagnosticMessage("error: library output conflicts with generated header '" + libraryHeaderPath(outPath) + "'")
+		ret false
+	}
+	path = libraryHeaderPath(outPath)
+	tmp, err = writeArtifactTemporary(path, strbytes(contents), 0o644)
+	if err != nil
+	{
+		diagnosticMessage("error: could not write library header '" + path + "': " + err.str())
+		ret false
+	}
+	defer Remove(tmp)
+	err = Rename(tmp, path)
+	if err != nil
+	{
+		diagnosticMessage("error: could not publish library header '" + path + "': " + err.str())
+		ret false
+	}
+	ret true
+}
+
+fn libraryExportedFunctionsFromItems(items:[]Node, primary:string, libraryName:string, libraryModule:string) []string
+{
+	out = new([]string)
+	seen = new(map[string]bool)
+	root = primary
+	if !Isdir(root) { root = dirOf(primary) }
+	for item = items
+	{
+		if item.kind != N.Function or len(item.text) == 0 or dirOf(item.source) != root { continue }
+		// The embeddable interpreter has a deliberately small C ABI. Keep its
+		// extraction roots in the API module so a script-lib build does not
+		// retain every exported compiler helper.
+		if libraryName == "mehscript" and Base(item.source) != "script_api.meh" { continue }
+		// Parsed functions keep ownership overrides in text2; emission nodes
+		// use it for the module. An explicit ownership mode is still a root.
+		if len(item.text2) > 0 and item.text2 != "auto" and item.text2 != "manual" and item.text2 != "main" and item.text2 != libraryModule and item.text2 != libraryName { continue }
+		first = strbytes(item.text)[0]
+		if first < 65 or first > 90 or seen[item.text] { continue }
+		seen[item.text] = true
+		append(out, libraryName + "." + item.text)
+	}
+	ret out
+}
+
+fn libraryFunctionObjectName(function:string) string
+{
+	dot = IndexOf(function, ".")
+	if dot >= 0 { function = Substring(function, dot + 1, len(function) - dot - 1) }
+	if len(function) == 0 { function = "function" }
+	ret function + ".o"
+}
+
+fn buildLibraryFunctionObjects(inputPath:string, tmp:string, seed:int64, o:BuildOptions, triple:string, functions:[]string) []string, bool
+{
+	out = new([]string)
+	if len(functions) == 0 { ret out, true }
+	opt = findTool("opt")
+	extract = dirOf(opt) + "/llvm-extract"
+	if !Exists(extract)
+	{
+		diagnosticMessage("error: llvm-extract is required to split static-library functions")
+		ret out, false
+	}
+	llc = findTool("llc")
+	policy, _ = optimisationPolicy(o.optimisation)
+	llcArgs = new([]string)
+	for i = 0; i < len(functions); i += 1
+	{
+		part = tmp + "/" + libraryFunctionObjectName(functions[i])
+		partBc = part + ".bc"
+		partObj = part
+		args = [extract, "--recursive", "--func=" + functions[i], inputPath, "-o", partBc]
+		so, se, code, err = runCmd(args)
+		if len(err) > 0 or code != "0"
+		{
+			diagnosticMessage("error: could not extract library function '" + functions[i] + "'")
+			showOut(so, se)
+			for path = out { Remove(path) }
+			Remove(partBc)
+			Remove(partObj)
+			ret new([]string), false
+		}
+		if hasSanitizer(o, "thread")
+		{
+			llcArgs = [findCTool(), "-x", "ir", "-c", "-O" + policy.backendLevel, "-fsanitize=thread", "-fPIC"]
+			if len(triple) > 0 { append(llcArgs, "--target=" + triple) }
+		}
+		else
+		{
+			llcArgs = [llc, "-filetype=obj", "-O" + policy.backendLevel, "-relocation-model=pic"]
+			if len(triple) > 0 { append(llcArgs, "--mtriple=" + triple) }
+		}
+		llcArgs = llvmCpuArgs(llcArgs, o)
+		for arg = o.extraArgs { append(llcArgs, arg) }
+		append(llcArgs, partBc)
+		append(llcArgs, "-o")
+		append(llcArgs, partObj)
+		so, se, code, err = runCmd(llcArgs)
+		Remove(partBc)
+		if len(err) > 0 or code != "0"
+		{
+			diagnosticMessage("error: llc failed for library function '" + functions[i] + "'")
+			showOut(so, se)
+			Remove(partObj)
+			for path = out { Remove(path) }
+			ret new([]string), false
+		}
+		append(out, partObj)
+	}
+	ret out, true
+}
+
+fn buildLibrary(primary:string, o:BuildOptions, triple:string, ir:string, outPath:string, assembly:[]AssemblyDirective, links:[]LinkDirective, dynlibs:[]string, bridge:string, libraryHeader:string, exportedFunctions:[]string) int64
+{
+	if len(o.externalRuntimePath) > 0 { assembly = withoutRuntimeAssembly(assembly) }
+	tmp = buildWorkspace()
+	makeErr = Mkdirall(tmp, 0o755)
+	if makeErr != nil
+	{
+		diagnosticMessage("error: could not create build directory: " + makeErr.str())
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmp)
+	seed = nano()
+	llPath = tmp + "/mehc-" + intToStr(seed) + ".ll"
+	objPath = tmp + "/mehc-" + intToStr(seed) + ".o"
+	werr = Writefile(llPath, ir)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + werr.str())
+		ret 1
+	}
+	inputPath = optimiseIr(llPath, tmp, seed, o, !o.libraryWholeObject)
+	if len(inputPath) == 0
+	{
+		Remove(llPath)
+		Remove(objPath)
+		ret 1
+	}
+	if !emitLlvmAssemblySidecar(inputPath, outPath, o, triple) { ret 1 }
+	llc = findTool("llc")
+	llcArgs = new([]string)
+	policy, _ = optimisationPolicy(o.optimisation)
+	if hasSanitizer(o, "thread")
+	{
+		llcArgs = [findCTool(), "-x", "ir", "-c", "-O" + policy.backendLevel, "-fsanitize=thread", "-fPIC"]
+		if len(triple) > 0 { append(llcArgs, "--target=" + triple) }
+	}
+	else
+	{
+		append(llcArgs, llc)
+		append(llcArgs, "-filetype=obj")
+		append(llcArgs, "-O" + policy.backendLevel)
+		// PIC so the emitted object links into a position-independent executable;
+		// llc defaults to static relocations, which fail on Linux's default PIE
+		// link (R_X86_64_32 against .rodata).
+		append(llcArgs, "-relocation-model=pic")
+		llcArgs = reserveCoroutineStackRegister(llcArgs, triple)
+		if len(triple) > 0 { append(llcArgs, "--mtriple=" + triple) }
+	}
+	llcArgs = llvmCpuArgs(llcArgs, o)
+	for i = 0; i < len(o.extraArgs); i += 1
+	{
+		append(llcArgs, o.extraArgs[i])
+	}
+	append(llcArgs, inputPath)
+	append(llcArgs, "-o")
+	append(llcArgs, objPath)
+	printVerbose(o, llcArgs)
+	so, se, code, cerr = runCmd(llcArgs)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: llc failed")
+		showOut(so, se)
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		ret 1
+	}
+	functionObjects = new([]string)
+	if !o.sharedLibrary
+	{
+		roots = exportedFunctions
+		// Function extraction leaves shared globals as declarations. Preserve
+		// their definitions and initialisers in one object when present.
+		wholeObject = o.libraryWholeObject or libraryHasGlobalDefinitions(ir)
+		if wholeObject { roots = new([]string) }
+		functionObjects, functionsOK = buildLibraryFunctionObjects(inputPath, tmp, seed, o, triple, roots)
+		if wholeObject { append(functionObjects, objPath) }
+		if !functionsOK
+		{
+			Remove(llPath)
+			Remove(inputPath)
+			Remove(objPath)
+			ret 1
+		}
+	}
+	dependencyObjects = [objPath]
+	if len(functionObjects) > 0 { dependencyObjects = functionObjects }
+	nativeObjects, nativeOK = buildLibraryNativeObjects(o, triple, tmp, seed, dependencyObjects, assembly, bridge)
+	if !nativeOK
+	{
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		for functionObject = functionObjects { Remove(functionObject) }
+		ret 1
+	}
+	if o.sharedLibrary
+	{
+		needsCpp = false
+		for asset = assembly { if asset.kind == "cpp" or asset.kind == "objcpp" { needsCpp = true } }
+		rc = linkSharedLibrary(o, triple, objPath, nativeObjects, links, dynlibs, outPath, needsCpp, libraryHeader)
+		Remove(llPath)
+		Remove(inputPath)
+		Remove(objPath)
+		for nativeObject = nativeObjects { Remove(nativeObject) }
+		if o.cacheOutput != nil { o.cacheOutput.header = strbytes(libraryHeader) }
+		if rc == 0 and !(o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)) and !writeLibraryHeader(outPath, libraryHeader) { ret 1 }
+		ret rc
+	}
+	objects = new([]string)
+	for functionObject = functionObjects { append(objects, functionObject) }
+	for nativeObject = nativeObjects { append(objects, nativeObject) }
+	if o.staticRuntime and len(o.externalRuntimePath) > 0 and staticLibraryNeedsRuntime(objects)
+	{
+		dependencies, dependenciesOK = staticLibraryDependencyObjects(o, o.externalRuntimePath, tmp, "runtime")
+		if !dependenciesOK { ret 1 }
+		for dependency = dependencies { append(objects, dependency) }
+	}
+	rc = writeStaticLibrary(objects, tmp, triple, outPath, libraryHeader, o)
+	Remove(llPath)
+	Remove(inputPath)
+	if !o.libraryWholeObject { Remove(objPath) }
+	for functionObject = functionObjects { if functionObject != objPath { Remove(functionObject) } }
+	for nativeObject = nativeObjects { Remove(nativeObject) }
+	ret rc
+}
+
+// populateArchive collects the global definitions which make a static archive
+// linkable without delegating its index creation to llvm-ar.
+fn populateArchive(archive:ar.Archive, objects:[]string, triple:string) bool
+{
+	for path = objects
+	{
+		data, readError = ReadfileBytes(path)
+		if readError != nil
+		{
+			diagnosticMessage("error: could not read object for archive: " + readError.str())
+			ret false
+		}
+		member = ar.NewMember(Base(path), data)
+		append(archive.members, member)
+		parsed, parseError = object.Parse(data)
+		if parseError != nil
+		{
+			diagnosticMessage("error: could not inspect archive object " + path + ": " + parseError.str())
+			ret false
+		}
+		if !relocatableObjectMatchesTarget(data, parsed, triple)
+		{
+			diagnosticMessage("error: archive object " + path + " has incompatible format, machine or kind for target '" + triple + "'")
+			ret false
+		}
+		for definition = parsed.symbols
+		{
+			if !definition.defined or !definition.external or len(definition.name) == 0 { continue }
+			symbol = new ar.Symbol
+			symbol.name = definition.name
+			symbol.member = len(archive.members) - 1
+			append(archive.symbols, symbol)
+		}
+	}
+	ret true
+}
+
+fn objectMatchesTarget(parsed:object.Object, triple:string) bool
+{
+	bits:int64 = 64
+	if HasPrefix(triple, "arm-") { bits = 32 }
+	if parsed == nil or parsed.bits != bits { ret false }
+	if isAppleTarget(triple)
+	{
+		if parsed.format != object.FormatMachO { ret false }
+		version = macosTargetVersion(triple)
+		if parsed.platform != 1 or parsed.minOS != macosVersionEncoding(version) { ret false }
+		if HasPrefix(triple, "aarch64-") or HasPrefix(triple, "arm64-") { ret parsed.machine == 16777228 }
+		if HasPrefix(triple, "x86_64-") { ret parsed.machine == 16777223 }
+		ret false
+	}
+	if Contains(triple, "-linux-")
+	{
+		if parsed.format != object.FormatELF { ret false }
+		if HasPrefix(triple, "aarch64-") { ret parsed.machine == 183 }
+		if HasPrefix(triple, "x86_64-") { ret parsed.machine == 62 }
+		if HasPrefix(triple, "arm-") { ret parsed.machine == 40 }
+		if HasPrefix(triple, "riscv64-") { ret parsed.machine == 243 }
+		if HasPrefix(triple, "systemz-") { ret parsed.machine == 22 }
+		ret false
+	}
+	if Contains(triple, "-freebsd") or Contains(triple, "-netbsd") or Contains(triple, "-openbsd")
+	{
+		if parsed.format != object.FormatELF { ret false }
+		if HasPrefix(triple, "aarch64-") { ret parsed.machine == 183 }
+		if HasPrefix(triple, "x86_64-") { ret parsed.machine == 62 }
+		ret false
+	}
+	if triple == "aarch64-none-elf"
+	{
+		ret parsed.format == object.FormatELF and parsed.machine == 183
+	}
+	if Contains(triple, "windows")
+	{
+		if parsed.format != object.FormatCOFF and parsed.format != object.FormatPE { ret false }
+		if HasPrefix(triple, "aarch64-") { ret parsed.machine == 43620 }
+		if HasPrefix(triple, "x86_64-") { ret parsed.machine == 34404 }
+		ret false
+	}
+	ret false
+}
+
+// macosTargetVersion extracts the normalised deployment target from the
+// versioned LLVM triple prepared by prepareMacosTarget.
+fn macosTargetVersion(triple:string) string
+{
+	marker = "-apple-macos"
+	position = IndexOf(triple, marker)
+	if position < 0 { ret "" }
+	ret Substring(triple, position + len(marker), len(triple) - position - len(marker))
+}
+
+fn macosVersionEncoding(version:string) int64
+{
+	normal, err = macosVersion(version)
+	if len(err) > 0 { ret 0 }
+	parts = Split(normal, ".")
+	major, majorOK = parseInt(parts[0])
+	minor, minorOK = parseInt(parts[1])
+	if !majorOK or !minorOK { ret 0 }
+	ret (major << 16) | (minor << 8)
+}
+
+// Static archives contain relocatable members, never already linked images.
+fn relocatableObjectMatchesTarget(data:[]byte, parsed:object.Object, triple:string) bool
+{
+	if !objectMatchesTarget(parsed, triple) { ret false }
+	if parsed.format == object.FormatCOFF { ret true }
+	if parsed.format == object.FormatMachO
+	{ ret len(data) >= 16 and data[12] == 1 and data[13] == 0 and data[14] == 0 and data[15] == 0 }
+	if parsed.format == object.FormatELF
+	{
+		if len(data) < 18 { ret false }
+		if data[5] == 1 { ret data[16] == 1 and data[17] == 0 }
+		if data[5] == 2 { ret data[16] == 0 and data[17] == 1 }
+	}
+	ret false
+}
+
+// PIE executables use ET_DYN too; static PIE has no interpreter segment.
+fn elfLinkedImageMatchesKind(data:[]byte, shared:bool) bool
+{
+	image, e = object.ParseELFImage(data)
+	if e != nil { ret false }
+	if image.type == 2 { ret !shared }
+	if image.type != 3 { ret false }
+	executable = false
+	for program = image.programs { if program.type == 3 { executable = true } }
+	for table = image.dynamicTables
+	{
+		for entry = table.entries
+		{ if entry.tag == 0x6ffffffb and (entry.value & uint64(0x08000000)) != uint64(0) { executable = true } }
+	}
+	ret shared != executable
+}
+
+// artifactMatchesTarget validates a linked image or every member of a static
+// archive. Linked Mach-O output must be thin, and Windows images must be PE
+// rather than relocatable COFF objects.
+fn artifactMatchesTarget(data:[]byte, triple:string) bool
+{
+	archive, err = ar.Parse(data)
+	if err == nil
+	{
+		if len(archive.members) == 0 { ret false }
+		for member = archive.members
+		{
+			parsed, parseErr = object.Parse(member.data)
+			if parseErr != nil or !relocatableObjectMatchesTarget(member.data, parsed, triple) { ret false }
+		}
+		ret true
+	}
+	parsed, parseErr = object.Parse(data)
+	if parseErr != nil or len(parsed.slices) != 0 { ret false }
+	if !objectMatchesTarget(parsed, triple) { ret false }
+	if Contains(triple, "windows") { ret parsed.format == object.FormatPE }
+	ret true
+}
+
+// A compatible relocatable object or archive is not a completed link. Match
+// each target's executable/shared-image markers before admitting output.
+fn linkedImageMatchesTarget(data:[]byte, triple:string, shared:bool) bool
+{
+	parsed, e = object.Parse(data)
+	if e != nil or !objectMatchesTarget(parsed, triple) { ret false }
+	if parsed.format == object.FormatELF { ret elfLinkedImageMatchesKind(data, shared) }
+	if parsed.format == object.FormatMachO
+	{
+		if len(data) < 16 { ret false }
+		kind = int64(2) // MH_EXECUTE
+		if shared { kind = 6 } // MH_DYLIB
+		ret int64(data[12]) == kind and data[13] == 0 and data[14] == 0 and data[15] == 0
+	}
+	if parsed.format == object.FormatPE
+	{
+		if len(data) < 64 { ret false }
+		pe = int64(data[60]) | (int64(data[61]) << 8) | (int64(data[62]) << 16) | (int64(data[63]) << 24)
+		if pe < 64 or pe > len(data) - 24 { ret false }
+		flags = int64(data[pe + 22]) | (int64(data[pe + 23]) << 8)
+		ret (flags & 2) != 0 and ((flags & 0x2000) != 0) == shared
+	}
+	ret false
+}
+
+// linkSharedLibrary publishes the C-facing Meh ABI as a platform shared
+// library. The IR and selected runtime assembly are already PIC, so they can
+// be linked directly without a target-level dependency API.
+fn linkSharedLibrary(o:BuildOptions, triple:string, object:string, nativeObjects:[]string, links:[]LinkDirective, dynlibs:[]string, outPath:string, needsCpp:bool, libraryHeader:string) int64
+{
+	tmpDir = buildWorkspace()
+	if Mkdirall(tmpDir, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create shared-library build workspace")
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmpDir)
+	linkOut = PathJoin(tmpDir, "meh_link")
+	logicalOutput = outPath
+	if len(o.cacheLogicalOutput) > 0 { logicalOutput = o.cacheLogicalOutput }
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o) { linkOut = PathJoin(tmpDir, Base(logicalOutput)) }
+	args, argumentError = sharedLibraryLinkArguments(o, triple, object, nativeObjects, links, dynlibs, logicalOutput, linkOut, needsCpp)
+	if argumentError != nil { diagnosticMessage("error: " + argumentError.str()); ret 1 }
+	if o.darwinDriverPlan != nil
+	{
+		plan = o.darwinDriverPlan
+		policy, policyError = sharedLibraryLinkArguments(o, triple, plan.input, new([]string), links, dynlibs, logicalOutput, plan.output, needsCpp)
+		if policyError != nil { o.cacheOutput = nil }
+		else
+		{
+			objects = [object]; for path = nativeObjects { append(objects, path) }
+			args = applyDarwinDriverPlan(o, policy, objects, linkOut, args)
+		}
+	}
+	printVerbose(o, args)
+	permitDarwinDerivedObjects(o, object, nativeObjects)
+	so, se, code, err = runSelectedDarwinLink(o, args)
+	if len(err) > 0 or code != "0"
+	{
+		Remove(linkOut)
+		diagnosticMessage("error: linking shared library failed")
+		showOut(so, se)
+		ret 1
+	}
+	debugBundle = ""
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)
+	{
+		debugBundle = linkOut + ".dSYM"
+		if !generateDarwinDebugBundle(linkOut, debugBundle, o) { ret 1 }
+	}
+	if !isDarwinArm64Backend(o)
+	{
+		if !stripBinary(linkOut, o) or !restoreDarwinObjectImage(linkOut, o) { Remove(linkOut); ret 1 }
+	}
+	data, readError = ReadfileBytes(linkOut)
+	if readError != nil or !linkedImageMatchesTarget(data, triple, true)
+	{
+		Remove(linkOut)
+		diagnosticMessage("error: linked shared library has incompatible format or machine for target '" + triple + "'")
+		ret 1
+	}
+	if !publishDarwinDebugImage(linkOut, outPath, data, debugBundle, libraryHeader, o) { Remove(linkOut); ret 1 }
+	if len(o.cacheLogicalOutput) == 0 { reportBuildArtifact(outPath, o) }
+	ret 0
+}
+
+// buildLibraryNativeObjects compiles the native objects needed by an archive.
+// Runtime assembly is selected from the generated object's undefined symbols;
+// command-owned C wrappers are explicit BuildOptions inputs.
+fn buildLibraryNativeObjects(o:BuildOptions, triple:string, tmp:string, seed:int64,
+	objPaths:[]string, assembly:[]AssemblyDirective, bridge:string) []string, bool
+{
+	undefined = new(map[string]bool)
+	for objPath = objPaths
+	{
+		one, symbolsOK = objectUndefinedSymbols(objPath)
+		if !symbolsOK
+		{
+			diagnosticMessage("error: could not inspect native library dependencies")
+			ret new([]string), false
+		}
+		for symbol, _ = one { undefined[symbol] = true }
+	}
+	selected = new([]AssemblyDirective)
+	for asset = assembly
+	{
+		if asset.kind != "asm"
+		{
+			append(selected, asset)
+			continue
+		}
+		needed = o.libraryWholeObject and Contains(asset.path, "/runtime/asm/")
+		if !needed { needed = !Contains(asset.path, "/runtime/asm/") }
+		for symbol = assemblyAssetExportedSymbols(asset) { if undefined[symbol] { needed = true } }
+		if !needed { continue }
+		duplicate = false
+		for existing = selected { if existing.path == asset.path { duplicate = true } }
+		if !duplicate { append(selected, asset) }
+	}
+	jobs = new([]NativeCompileJob)
+	compiledSources = new(map[string]bool)
+	bridgeDir = ""
+	if len(bridge) > 0
+	{
+		bridgeDir = tmp + "/bridge"
+		if Mkdirall(bridgeDir, 0o755) != nil or Writefile(bridgeDir + "/meh_bridge.h", bridge) != nil
+		{
+			diagnosticMessage("error: writing the bridge header failed")
+			ret new([]string), false
+		}
+	}
+	for asset = selected
+	{
+		path = canonicalPath(asset.path)
+		if compiledSources[path] { continue }
+		compiledSources[path] = true
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = asset.path
+		job.kind = asset.kind
+		job.output = tmp + "/mehc-lib-native-" + intToStr(seed) + "-" + job.index.str() + ".o"
+		if asset.kind == "asm"
+		{
+			job.args = nativeAssemblyArguments(o, triple)
+		}
+		else
+		{
+			job.args = new([]string)
+			append(job.args, nativeCompiler(o, asset.kind == "cpp" or asset.kind == "objcpp"))
+			append(job.args, "-x")
+			if asset.kind == "cpp" { append(job.args, "c++") }
+			else if asset.kind == "objcpp" { append(job.args, "objective-c++") }
+			else if asset.kind == "objc" { append(job.args, "objective-c") }
+			else { append(job.args, "c") }
+			append(job.args, "-c"); append(job.args, "-O2"); append(job.args, "-fPIC")
+			if len(bridgeDir) > 0 { append(job.args, "-I" + bridgeDir) }
+		}
+		if asset.kind != "asm" or !usesDirectDarwinLink(o)
+		{
+			if len(triple) > 0 { append(job.args, "--target=" + triple) }
+			for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		}
+		if asset.kind != "asm" { append(job.args, "-I" + dirOf(asset.path)) }
+		argumentSource = job.source
+		if asset.kind == "asm" and asset.captured
+		{
+			owned, writeError = materializeAssemblyText(asset.capturedText, tmp, seed, job.index)
+			if writeError != nil { diagnosticMessage("error: materialising runtime assembly failed: " + writeError.str()); ret new([]string), false }
+			argumentSource = owned
+		}
+		append(job.args, argumentSource)
+		append(job.args, "-o")
+		append(job.args, job.output)
+		printVerbose(o, job.args)
+		append(jobs, job)
+	}
+	for source = o.libraryNativeSources
+	{
+		path = canonicalPath(source)
+		if compiledSources[path] { continue }
+		compiledSources[path] = true
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = source
+		job.kind = "c"
+		job.output = tmp + "/mehc-lib-native-" + intToStr(seed) + "-" + job.index.str() + ".o"
+		job.args = [nativeCompiler(o, false), "-x", "c", "-c", "-O2", "-fPIC", "-I" + dirOf(source)]
+		if len(triple) > 0 { append(job.args, "--target=" + triple) }
+		for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		for flag = targetLibraryArgs(o.sysroot) { append(job.args, flag) }
+		append(job.args, job.source)
+		append(job.args, "-o")
+		append(job.args, job.output)
+		printVerbose(o, job.args)
+		append(jobs, job)
+	}
+	results = compileNativeJobs(jobs)
+	if nativeCompileFailed(results, o)
+	{
+		for job = jobs { Remove(job.output) }
+		ret new([]string), false
+	}
+	out = new([]string)
+	for job = jobs { append(out, job.output) }
+	ret out, true
+}
+
+// objectsRequireThreadSanitizer ignores declarations eliminated by codegen.
+fn objectsRequireThreadSanitizer(paths:[]string) bool
+{
+	for path = paths
+	{
+		symbols, ok = objectUndefinedSymbols(path)
+		if !ok
+		{
+			diagnosticMessage("error: could not inspect sanitizer references in " + path)
+			diagnosticExit(1)
+		}
+		for symbol, present = symbols
+		{
+			// objectUndefinedSymbols removes only Darwin’s ABI prefix.
+			if present and StrHasPrefix(symbol, "__tsan_") { ret true }
+		}
+	}
+	ret false
+}
+
+// objectUndefinedSymbols returns normalised undefined names from a native
+// object. Darwin's leading underscore is removed to match @asm declarations.
+fn objectUndefinedSymbols(path:string) map[string]bool, bool
+{
+	out = new(map[string]bool)
+	data, readError = ReadfileBytes(path)
+	if readError != nil
+	{
+		diagnosticMessage("error: could not read object " + path + ": " + readError.str())
+		ret out, false
+	}
+	parsed, parseError = object.Parse(data)
+	if parseError != nil
+	{
+		diagnosticMessage("error: could not inspect object " + path + ": " + parseError.str())
+		ret out, false
+	}
+	for entry = parsed.symbols
+	{
+		if entry.defined { continue }
+		symbol = entry.name
+		if parsed.format == object.FormatMachO and StrHasPrefix(symbol, "_") { symbol = Substring(symbol, 1, len(symbol) - 1) }
+		if len(symbol) > 0 { out[symbol] = true }
+	}
+	ret out, true
+}
+
+// collectBuildBlocks returns the statement lists of any @build directives.

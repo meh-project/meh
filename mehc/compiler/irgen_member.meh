@@ -1,0 +1,749 @@
+@dot strings
+@dot os
+@mod compiler
+
+extend class IrGen
+{
+	fn genVariantConstructor(n:Node, typeName:string, info:StructInfo) ExprValue
+	{
+		tag = atoi(n.text2)
+		caseInfo:VariantCaseInfo = nil
+		for i = 0; i < len(info.variantCases); i += 1
+		{
+			if i == tag
+			{
+				caseInfo = info.variantCases[i]
+			}
+		}
+		if caseInfo == nil
+		{
+			ret new ExprValue("zeroinitializer", new SType(TK.Struct, 0, typeName))
+		}
+		valueType = new SType(TK.Struct, 0, typeName)
+		// Plain structs, including variants, are passed by value. llvmType()
+		// describes the pointer-shaped storage used by ordinary references;
+		// constructor storage needs the actual aggregate typedef.
+		typeText = self.structAggType(typeName)
+		raw = self.temp()
+		self.emit("  " + raw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + typeName + ", ptr null, i32 1) to i64))")
+		slot = self.temp()
+		self.emit("  " + slot + " = inttoptr i64 " + raw + " to ptr")
+		self.emit("  store " + typeText + " zeroinitializer, ptr " + slot + ", align 8")
+		tagPtr = self.temp()
+		self.emit("  " + tagPtr + " = getelementptr inbounds " + typeText + ", ptr " + slot + ", i32 0, i32 0")
+		self.emit("  store i32 " + tag.str() + ", ptr " + tagPtr + ", align 4")
+		payloadPtr = self.temp()
+		self.emit("  " + payloadPtr + " = getelementptr inbounds " + typeText + ", ptr " + slot + ", i32 0, i32 1, i32 0")
+		offset:int64 = 0
+		for i = 0; i < len(caseInfo.fields) and i < len(n.extra); i += 1
+		{
+			fieldPtr = payloadPtr
+			if offset > 0
+			{
+				fieldPtr = self.temp()
+				self.emit("  " + fieldPtr + " = getelementptr i8, ptr " + payloadPtr + ", i64 " + offset.str())
+			}
+			arg = self.genExpr(n.extra[i])
+			arg = self.coerceTo(arg, caseInfo.fields[i].typ)
+			if (arg.typ.kind == TK.Interface or self.isRefCounted(arg.typ)) and !arg.owned
+			{
+				if arg.typ.kind == TK.Interface { self.emitInterfaceRetain(arg.value) }
+				else { self.emitManagedRetain(arg.value, arg.typ) }
+			}
+			self.emit("  store " + self.llvmType(arg.typ) + " " + arg.value + ", ptr " + fieldPtr + ", align 1")
+			offset = offset + self.elementSize(caseInfo.fields[i].typ)
+		}
+		result = new ExprValue(slot, valueType)
+		result.owned = true
+		ret result
+	}
+
+	fn genMemberCall(n:Node) ExprValue
+	{
+		// A module-qualified call pkg.Name(...): the object is an imported
+		// module name, not a value. Emit the bare function.
+		if len(n.parts) > 0 and n.parts[0].kind == N.Name and n.parts[0].text != "build"
+		{
+			pkg = n.parts[0].text
+			variantInfo, isVariant = self.structs[pkg]
+			if isVariant and variantInfo.isVariant and len(n.text2) > 0
+			{
+				ret self.genVariantConstructor(n, pkg, variantInfo)
+			}
+			if pkg == "os" and n.text == "Progname"
+			{
+				plain = new Node(N.Call)
+				plain.text = n.text
+				plain.parts = n.extra
+				ret self.genCall(plain)
+			}
+			key = pkg + "." + n.text
+			_, mHas = self.functions[key]
+			owner = self.intrinsicModules[n.text]
+			shadowed = self.slotTypes[pkg] != nil
+			if (mHas or owner == pkg) and !shadowed
+			{
+				plain = new Node(N.Call)
+				plain.text = key
+				plain.parts = n.extra
+				ret self.genCall(plain)
+			}
+		}
+		// The build.* pseudo-object embeds compile-time values: target metadata,
+		// the build time and the project's version.
+		if len(n.parts) > 0 and n.parts[0].kind == N.Name and n.parts[0].text == "build"
+		{
+			if n.text == "Time"
+			{
+				slit = self.stringLiteral(Format("%Y-%m-%d %H:%M:%S", now()))
+				ret new ExprValue(slit, makeType(TK.Str))
+			}
+			if n.text == "Version"
+			{
+				version = self.sourceVersion
+				if len(version) == 0 { version = SourceVersion(Dir(self.programPath)) }
+				slit = self.stringLiteral(version)
+				ret new ExprValue(slit, makeType(TK.Str))
+			}
+			if n.text == "OS"
+			{
+				slit = self.stringLiteral(self.buildTargetOS())
+				ret new ExprValue(slit, makeType(TK.Str))
+			}
+			if n.text == "Arch"
+			{
+				slit = self.stringLiteral(self.buildTargetArch())
+				ret new ExprValue(slit, makeType(TK.Str))
+			}
+			if self.buildValuePresent[n.text]
+			{
+				slit = self.stringLiteral(self.buildValues[n.text])
+				ret new ExprValue(slit, makeType(TK.Str))
+			}
+		}
+		// obj.Method(args) on a class instance.
+		if len(n.parts) > 0 and n.text != "str"
+		{
+			objProbe = self.objTypeOf(n.parts[0])
+			if objProbe.kind == TK.List and (n.text == "append" or n.text == "len" or n.text == "cap")
+			{
+				if n.text == "append"
+				{
+					call = new Node(N.Call)
+					call.text = "append"
+					append(call.parts, n.parts[0])
+					append(call.parts, n.extra[0])
+					ret self.genListAppend(call)
+				}
+			obj = self.genExpr(n.parts[0])
+			if n.text == "len"
+			{
+				r = self.listLength(obj.value)
+				if obj.owned { self.emitFieldRelease(obj.value, obj.typ) }
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			if n.text == "cap"
+			{
+				r = self.listCapacity(obj.value)
+				if obj.owned { self.emitFieldRelease(obj.value, obj.typ) }
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			}
+			if objProbe.kind == TK.Map and (n.text == "len" or n.text == "delete")
+			{
+				obj = self.genExpr(n.parts[0])
+				if n.text == "len"
+				{
+					r = self.temp()
+					ma = self.temp()
+					self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+					self.emit("  " + r + " = call i64 @mehfn.mapLen(i64 " + ma + ")")
+					if obj.owned { self.emitFieldRelease(obj.value, obj.typ) }
+					ret new ExprValue(r, makeType(TK.Int))
+				}
+				self.ownCollectionReceiver(obj)
+				mapKeyValue = self.genExpr(n.extra[0])
+				keyT = self.typeFromTypeName(mapKeyType(obj.typ))
+				if keyT.kind == TK.Float { mapKeyValue = self.coerceTo(mapKeyValue, keyT) }
+				keySlot = self.temp()
+				self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+				self.emit("  store " + self.llvmType(keyT) + " " + mapKeyValue.value + ", ptr " + keySlot + ", align 8")
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+				ka = self.temp()
+				self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+				self.emit("  call void @mehfn.mapDelete(i64 " + ma + ", i64 " + ka + ")")
+				self.releaseOwnedTemp(mapKeyValue)
+				self.releaseOwnedTemp(obj)
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if objProbe.kind == TK.Set and (n.text == "add" or n.text == "contains" or n.text == "delete" or n.text == "len")
+			{
+				obj = self.genExpr(n.parts[0])
+				if n.text == "len"
+				{
+					r = self.temp()
+					sa = self.temp()
+					self.emit("  " + sa + " = ptrtoint ptr " + obj.value + " to i64")
+					self.emit("  " + r + " = call i64 @mehfn.setLen(i64 " + sa + ")")
+					self.releaseOwnedTemp(obj)
+					ret new ExprValue(r, makeType(TK.Int))
+				}
+				elemT = self.typeFromTypeName(setElementType(obj.typ))
+				arg = self.genExpr(n.extra[0])
+				if elemT.kind == TK.Float { arg = self.coerceTo(arg, elemT) }
+				val = self.listWord(arg)
+				slot = self.temp()
+				self.emit("  " + slot + " = alloca i64, align 8")
+				self.emit("  store i64 " + val + ", ptr " + slot + ", align 8")
+				if n.text == "add"
+				{
+					self.emitStoreValueRetain(arg, elemT)
+					sa = self.temp()
+					self.emit("  " + sa + " = ptrtoint ptr " + obj.value + " to i64")
+					ka = self.temp()
+					self.emit("  " + ka + " = ptrtoint ptr " + slot + " to i64")
+					self.emit("  call void @mehfn.setAdd(i64 " + sa + ", i64 " + ka + ")")
+					self.releaseOwnedTemp(obj)
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				if n.text == "contains"
+				{
+					r = self.temp()
+					sa = self.temp()
+					self.emit("  " + sa + " = ptrtoint ptr " + obj.value + " to i64")
+					ka = self.temp()
+					self.emit("  " + ka + " = ptrtoint ptr " + slot + " to i64")
+					self.emit("  " + r + " = call i64 @mehfn.setHas(i64 " + sa + ", i64 " + ka + ")")
+					self.releaseOwnedTemp(arg)
+					self.releaseOwnedTemp(obj)
+					ok = self.temp()
+					self.emit("  " + ok + " = icmp ne i64 " + r + ", 0")
+					ret new ExprValue(ok, makeType(TK.Bool))
+				}
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + obj.value + " to i64")
+				ka = self.temp()
+				self.emit("  " + ka + " = ptrtoint ptr " + slot + " to i64")
+				self.emit("  call void @mehfn.setDelete(i64 " + sa + ", i64 " + ka + ")")
+				self.releaseOwnedTemp(arg)
+				self.releaseOwnedTemp(obj)
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if objProbe.kind == TK.Str and n.text == "len"
+			{
+				obj = self.genExpr(n.parts[0])
+				r = self.strLength(obj)
+				if obj.owned
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + obj.value + " to i64")
+					self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+				}
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			if objProbe.kind == TK.Mutex and (n.text == "lock" or n.text == "unlock" or n.text == "trylock")
+			{
+				obj = self.genExpr(n.parts[0])
+				self.markCoro()
+				oa = self.temp()
+				self.emit("  " + oa + " = ptrtoint ptr " + obj.value + " to i64")
+				if n.text == "trylock"
+				{
+					r = self.temp()
+					self.emit("  " + r + " = call i1 @mehfn.mtxTrylock(i64 " + oa + ")")
+					ret new ExprValue(r, makeType(TK.Bool))
+				}
+				if n.text == "lock"
+				{
+					self.emit("  call void @mehfn.mtxLock(i64 " + oa + ")")
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				self.emit("  call void @mehfn.mtxUnlock(i64 " + oa + ")")
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if objProbe.kind == TK.WaitGroup and (n.text == "add" or n.text == "done" or n.text == "join" or n.text == "count")
+			{
+				obj = self.genExpr(n.parts[0])
+				self.markCoro()
+				oa = self.temp()
+				self.emit("  " + oa + " = ptrtoint ptr " + obj.value + " to i64")
+				if n.text == "count"
+				{
+					r = self.temp()
+					self.emit("  " + r + " = call i64 @mehfn.wgCount(i64 " + oa + ")")
+					ret new ExprValue(r, makeType(TK.Int))
+				}
+				if n.text == "join"
+				{
+					self.emit("  call void @mehfn.wgWait(i64 " + oa + ")")
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				if n.text == "done"
+				{
+					self.emit("  call void @mehfn.wgDone(i64 " + oa + ")")
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				arg = self.genExpr(n.extra[0])
+				self.emit("  call void @mehfn.wgAdd(i64 " + oa + ", i64 " + arg.value + ")")
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if objProbe.kind == TK.Buffer
+			{
+				obj = self.genExpr(n.parts[0])
+				oa = self.temp()
+				self.emit("  " + oa + " = ptrtoint ptr " + obj.value + " to i64")
+				if n.text == "append"
+				{
+					arg = self.genExpr(n.extra[0])
+					da = self.temp()
+					self.emit("  " + da + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  call void @mehfn.bufferAppend(i64 " + oa + ", i64 " + da + ")")
+					self.releaseOwnedTemp(arg)
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				if n.text == "appendByte"
+				{
+					arg = self.genExpr(n.extra[0])
+					self.emit("  call void @mehfn.bufferAppendByte(i64 " + oa + ", i64 " + arg.value + ")")
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				if n.text == "reset"
+				{
+					self.emit("  call void @mehfn.bufferReset(i64 " + oa + ")")
+					ret new ExprValue("0", makeType(TK.Void))
+				}
+				if n.text == "len"
+				{
+					r = self.temp()
+					self.emit("  " + r + " = call i64 @mehfn.bufferLen(i64 " + oa + ")")
+					ret new ExprValue(r, makeType(TK.Int))
+				}
+				if n.text == "cap"
+				{
+					r = self.temp()
+					self.emit("  " + r + " = call i64 @mehfn.bufferCap(i64 " + oa + ")")
+					ret new ExprValue(r, makeType(TK.Int))
+				}
+				if n.text == "freeze"
+				{
+					r = self.temp()
+					self.emit("  " + r + " = call ptr @mehfn.bufferFreeze(i64 " + oa + ")")
+					v = new ExprValue(r, new SType(TK.List, 0, "list:uint8"))
+					v.owned = true
+					ret v
+				}
+			}
+			if objProbe.kind == TK.Chan and (n.text == "send" or n.text == "recv" or n.text == "close")
+			{
+				obj = self.genExpr(n.parts[0])
+				self.markCoro()
+				elemT = self.typeFromTypeName(chanElementType(obj.typ))
+if n.text == "close"
+			{
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.chanClose(i64 " + ca + ")")
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if n.text == "recv"
+			{
+				slot = self.channelSlot(elemT)
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + obj.value + " to i64")
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + slot + " to i64")
+				r = self.channelReceive(ca, sa, slot, elemT)
+					loadedValueReg = self.temp()
+					self.emit("  " + loadedValueReg + " = load " + self.llvmType(elemT) + ", ptr " + slot + ", align 8")
+					self.channelSlotFree(sa)
+					ev = new ExprValue(loadedValueReg, elemT)
+					if self.isManaged(elemT) { ev.owned = true }
+					ret ev
+				}
+				// send
+				channelValue = self.prepareChannelSend(n.extra[0], elemT)
+				slot = self.channelSlot(elemT)
+				self.emit("  store " + self.llvmType(elemT) + " " + channelValue.value + ", ptr " + slot + ", align 8")
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + obj.value + " to i64")
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + slot + " to i64")
+				release = self.channelElementRelease(elemT)
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + release + " to i64")
+				self.emit("  call void @mehfn.chanSendOwned(i64 " + ca + ", i64 " + sa + ", i64 " + ra + ")")
+				self.channelSlotFree(sa)
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			if objProbe.kind == TK.Interface and objProbe.name != ""
+			{
+				obj = self.genExpr(n.parts[0])
+				iface, hasIface = self.interfaces[objProbe.name]
+				if hasIface
+				{
+					methodIdx = self.ifaceMethodIndex(objProbe.name, n.text)
+					if methodIdx >= 0
+					{
+						sig = iface.methods[n.text]
+						// Dispatch: data = iface[0], itab = iface[1], fn =
+						// itab[1+idx]; retain the interface, call with data.
+						data = self.temp()
+						self.emit("  " + data + " = extractvalue %meh.iface " + obj.value + ", 0")
+						itabRaw = self.temp()
+						self.emit("  " + itabRaw + " = extractvalue %meh.iface " + obj.value + ", 1")
+						self.emitEnsureNonNull(itabRaw, n.line)
+						if !StrHasPrefix(objProbe.name, "fn:") { self.emitEnsureNonNull(data, n.line) }
+						itabPtr = self.temp()
+						self.emit("  " + itabPtr + " = bitcast ptr " + itabRaw + " to ptr")
+						fnSlot = self.temp()
+						self.emit("  " + fnSlot + " = getelementptr ptr, ptr " + itabPtr + ", i64 " + (methodIdx + 1).str())
+						fnPtr = self.temp()
+						self.emit("  " + fnPtr + " = load ptr, ptr " + fnSlot + ", align 8")
+						// Root the receiver before arguments can replace its source.
+						manualReceiverRetained = false
+						if !self.freestanding and !obj.owned
+						{
+							self.emitInterfaceRetain(obj.value)
+							manualReceiverRetained = sig != nil and sig.ownership == "manual"
+						}
+						args = ""
+						ownedBorrowedArgs = new([]ExprValue)
+						borrowedSourceTemporary = false
+						variadic = sig != nil and sigVariadic(sig)
+						fix = 0
+						if sig != nil
+						{
+							fix = sigFixedParamCount(sig)
+						}
+						packed = new ExprValue("", makeType(TK.Invalid))
+						spreadIdx = -1
+						if variadic and len(n.extra) > 0 and n.extra[len(n.extra) - 1].flag
+						{
+							spreadIdx = len(n.extra) - 1
+						}
+						for i = 0; i < len(n.extra); i += 1
+						{
+							if variadic and i >= fix and i != spreadIdx
+							{
+								packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+								args = args + self.argSep(args) + "ptr " + packed.value
+								break
+							}
+							arg = self.genExpr(n.extra[i])
+							arg = self.ownMethodRecordArgument(arg, sig, i)
+							parameterName = ""
+							if sig != nil and i < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[i]) }
+							consumed = self.methodParamConsumesFor(sig, arg.typ, parameterName)
+							if sig != nil and i < len(sig.paramNames)
+							{
+								parameterName, pty = splitNameType(sig.paramNames[i])
+								pt = self.typeFromTypeName(pty)
+								consumed = self.methodParamConsumesFor(sig, pt, parameterName)
+								if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
+								else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
+							}
+							if irBorrowsParameter(sig, parameterName) and arg.owned
+							{
+								borrowedSourceTemporary = true
+							}
+							if consumed and self.needsArgRetainValue(arg)
+							{
+								self.emitManagedRetain(arg.value, arg.typ)
+							}
+							else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
+							{
+								self.rootCancellationTemporary(arg)
+								append(ownedBorrowedArgs, arg)
+							}
+							args = args + self.argSep(args) + self.llvmType(arg.typ) + " " + arg.value
+						}
+						if variadic and spreadIdx < 0 and len(packed.value) == 0
+						{
+							packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+							args = args + self.argSep(args) + "ptr " + packed.value
+						}
+						sig = iface.methods[n.text]
+						retTy = "void"
+						if sig != nil
+						{
+							retTy = self.fnResultType(sig)
+						}
+						callArgs = "ptr " + data
+						if len(args) > 0
+						{
+							callArgs = callArgs + ", " + args
+						}
+						// The packed variadic list transfers to the callee,
+						// which releases its parameter.
+						r = self.temp()
+						if retTy == "void"
+						{
+							self.emit("  call void " + fnPtr + "(" + callArgs + ")")
+							self.releaseBorrowedMethodTemps(ownedBorrowedArgs, packed)
+							if manualReceiverRetained { self.emitInterfaceRelease(obj.value) }
+							ret new ExprValue("0", makeType(TK.Void))
+						}
+						self.emit("  " + r + " = call " + retTy + " " + fnPtr + "(" + callArgs + ")")
+						rt = makeType(TK.Invalid)
+						if sig != nil and len(sig.resultNames) == 1
+						{
+							rt = self.typeFromTypeName(sig.resultNames[0])
+						}
+						ev = new ExprValue(r, rt)
+						if borrowedSourceTemporary and len(sig.resultNames) > 1 { ev.owned = true }
+						if len(sig.resultNames) == 1 and len(irBorrowResultSource(sig)) == 0 and (self.isManaged(rt) or rt.kind == TK.Err)
+						{
+							ev.owned = true
+						}
+						ev = self.ownBorrowedResultTuple(ev, sig)
+						ev = self.ownBorrowedMethodResult(ev, sig, borrowedSourceTemporary)
+						roots = new([]ExprValue)
+						if len(ownedBorrowedArgs) > 0 or packed.owned or manualReceiverRetained { roots = self.rootOwnedCallResults(ev, sig) }
+						self.releaseBorrowedMethodTemps(ownedBorrowedArgs, packed)
+						if manualReceiverRetained { self.emitInterfaceRelease(obj.value) }
+						self.unrootOwnedCallResults(roots)
+						ret ev
+					}
+				}
+			}
+			cn = ""
+			if objProbe.kind == TK.Struct and objProbe.name != ""
+			{
+				cn = self.resolveTypeName(objProbe.name)
+			}
+			if objProbe.kind == TK.Struct and objProbe.name != ""
+			{
+				info, has = self.structs[cn]
+				if has
+				{
+					obj = self.genExpr(n.parts[0])
+					sig, hasM = info.methods[n.text]
+					if hasM
+					{
+						// A nil receiver aborts before the call with a labelled
+						// nil-dereference diagnostic.
+						self.emitEnsureNonNull(obj.value, n.line)
+						borrowSource = irBorrowResultSource(sig)
+						borrowedSelf = irBorrowsParameter(sig, "self")
+						// Secure the receiver before arguments can replace its owning field.
+						manualReceiverRetained = false
+						receiverOwner = obj
+						if !self.freestanding and !obj.owned and !borrowedSelf
+						{
+							ra = self.temp()
+							self.emit("  " + ra + " = ptrtoint ptr " + obj.value + " to i64")
+							self.emit("  call void @mehfn.retain(i64 " + ra + ")")
+							receiverOwner = new ExprValue(obj.value, obj.typ)
+							receiverOwner.owned = true
+							manualReceiverRetained = sig.ownership == "manual"
+						}
+						// A later argument can park before the receiver reaches the
+						// callee. Track that owned reference until its transfer.
+						self.rootCancellationTemporary(receiverOwner)
+						variadic = sig != nil and sigVariadic(sig)
+						fix = 0
+						if sig != nil
+						{
+							fix = sigFixedParamCount(sig)
+						}
+						packed = new ExprValue("", makeType(TK.Invalid))
+						spreadIdx = -1
+						if variadic and len(n.extra) > 0 and n.extra[len(n.extra) - 1].flag
+						{
+							spreadIdx = len(n.extra) - 1
+						}
+						args = ""
+						ownedBorrowedArgs = new([]ExprValue)
+						borrowedSourceTemporary = false
+						for i = 0; i < len(n.extra); i += 1
+						{
+							// A spread passes the list through as the last
+							// argument; the variadic tail is packed.
+							if variadic and i >= fix and i != spreadIdx
+							{
+								packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+								args = args + self.argSep(args) + "ptr " + packed.value
+								break
+							}
+							arg = self.genExpr(n.extra[i])
+							arg = self.ownMethodRecordArgument(arg, sig, i)
+							parameterName = ""
+							if sig != nil and i < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[i]) }
+							consumed = self.methodParamConsumesFor(sig, arg.typ, parameterName)
+							if sig != nil and i < len(sig.paramNames)
+							{
+								parameterName, pty = splitNameType(sig.paramNames[i])
+								pt = self.typeFromTypeName(pty)
+								consumed = self.methodParamConsumesFor(sig, pt, parameterName)
+								if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
+								else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
+							}
+							if irBorrowsParameter(sig, parameterName) and arg.owned
+							{
+								borrowedSourceTemporary = true
+							}
+							if consumed and self.needsArgRetainValue(arg)
+							{
+								self.emitManagedRetain(arg.value, arg.typ)
+							}
+							else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
+							{
+								self.rootCancellationTemporary(arg)
+								append(ownedBorrowedArgs, arg)
+							}
+							args = args + self.argSep(args) + self.llvmType(arg.typ) + " " + arg.value
+						}
+						// A variadic call with no tail arguments still passes an
+						// empty list.
+						if variadic and spreadIdx < 0 and len(packed.value) == 0
+						{
+							packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+							args = args + self.argSep(args) + "ptr " + packed.value
+						}
+						retTy = self.fnResultType(sig)
+						if (borrowedSelf or sig.ownership == "manual") and obj.owned
+						{
+							append(ownedBorrowedArgs, obj)
+						}
+						// The packed variadic list transfers to the callee,
+						// which releases its parameter.
+						if !borrowedSelf and sig.ownership != "manual" and receiverOwner.cancellationSlot != "" { self.forgetCancellationOwner(receiverOwner.cancellationSlot) }
+						r = self.temp()
+						if retTy == "void"
+						{
+							self.emit("  call void @" + cn + "_" + n.text + "(ptr " + obj.value + self.argSep(args) + args + ")")
+							self.releaseBorrowedMethodTemps(ownedBorrowedArgs, packed)
+							if manualReceiverRetained
+							{
+								if receiverOwner.cancellationSlot != "" { self.forgetCancellationOwner(receiverOwner.cancellationSlot) }
+								self.emitCompilerOwnedRelease(obj.value, obj.typ)
+							}
+							ret new ExprValue("0", makeType(TK.Void))
+						}
+						self.emit("  " + r + " = call " + retTy + " @" + cn + "_" + n.text + "(ptr " + obj.value + self.argSep(args) + args + ")")
+						rt = self.typeFromTypeName(sig.resultNames[0])
+						mv = new ExprValue(r, rt)
+						if len(sig.resultNames) > 1 and (borrowedSourceTemporary or borrowedSelf and obj.owned) { mv.owned = true }
+						if len(sig.resultNames) == 1 and borrowSource == "self" and obj.owned and self.isManaged(rt)
+						{
+							self.emitManagedRetain(r, rt)
+							mv.owned = true
+						}
+						else if len(sig.resultNames) == 1 and len(borrowSource) == 0 and self.isManaged(rt)
+						{
+							mv.owned = true
+						}
+						mv = self.ownBorrowedResultTuple(mv, sig)
+						mv = self.ownBorrowedMethodResult(mv, sig, borrowedSourceTemporary)
+						roots = new([]ExprValue)
+						if len(ownedBorrowedArgs) > 0 or packed.owned or manualReceiverRetained { roots = self.rootOwnedCallResults(mv, sig) }
+						self.releaseBorrowedMethodTemps(ownedBorrowedArgs, packed)
+						if manualReceiverRetained
+						{
+							if receiverOwner.cancellationSlot != "" { self.forgetCancellationOwner(receiverOwner.cancellationSlot) }
+							self.emitCompilerOwnedRelease(obj.value, obj.typ)
+						}
+						self.unrootOwnedCallResults(roots)
+						ret mv
+					}
+					else
+					{
+						// A function-typed field called as a function, e.g.
+						// obj.handler(args): load the field and dispatch its
+						// invoke method through the interface.
+						fidx = -1
+						for i = 0; i < len(info.fieldNames); i += 1
+						{
+							if info.fieldNames[i] == n.text
+							{
+								fidx = i
+							}
+						}
+						if fidx >= 0 and StrHasPrefix(info.fields[fidx].typ.name, "fn:")
+						{
+							fld = self.fieldAddress(cn, info, info.fieldNames[fidx], obj.value)
+							ifaceVal = self.temp()
+							self.emit("  " + ifaceVal + " = load %meh.iface, ptr " + fld + ", align 8")
+							callee = self.classFieldValue(ifaceVal, info.fields[fidx].typ, obj, cn)
+							ret self.dispatchFnValue(callee, n.extra)
+						}
+					}
+				}
+			}
+		}
+		// obj.str() converts a number or bool to a string.
+		if n.text == "str"
+		{
+			obj = self.genExpr(n.parts[0])
+			if obj.typ.kind == TK.Str
+			{
+				ret obj
+			}
+			if obj.typ.kind == TK.Err
+			{
+				isNil = self.temp()
+				self.emit("  " + isNil + " = icmp eq ptr " + obj.value + ", null")
+				empty = self.stringLiteral("")
+				value = self.temp()
+				self.emit("  " + value + " = select i1 " + isNil + ", ptr " + empty + ", ptr " + obj.value)
+				obj.value = value
+				obj.typ = makeType(TK.Str)
+				ret obj
+			}
+			if obj.typ.kind == TK.Bool
+			{
+				lit = "true"
+				if obj.value == "false"
+				{
+					lit = "false"
+				}
+				if obj.value == "true" or obj.value == "false"
+				{
+					slit = self.stringLiteral(lit)
+					ret new ExprValue(slit, new SType(TK.Str, 0, ""))
+				}
+				// A computed bool: select the string at runtime.
+				tt = self.stringLiteral("true")
+				ff = self.stringLiteral("false")
+				sel = self.temp()
+				self.emit("  " + sel + " = select i1 " + obj.value + ", ptr " + tt + ", ptr " + ff)
+				ev = new ExprValue(sel, makeType(TK.Str))
+				ev.owned = true
+				ret ev
+			}
+			r = self.temp()
+			if obj.typ.kind == TK.Int
+			{
+				self.emit("  " + r + " = call ptr @mehfn.fmtIntString(i64 " + obj.value + ")")
+			}
+			else if obj.typ.kind == TK.UInt
+			{
+				self.emit("  " + r + " = call ptr @mehfn.fmtUintString(i64 " + obj.value + ")")
+			}
+			else
+			{
+				self.emit("  " + r + " = call ptr @mehfn.fmtFloatString(double " + obj.value + ")")
+			}
+			v = new ExprValue(r, new SType(TK.Str, 0, ""))
+			v.owned = true
+			ret v
+		}
+		ret new ExprValue("0", makeType(TK.Void))
+	}
+
+	fn buildTargetOS() string
+	{
+		target = self.targetTriple
+		if len(self.buildMetadataTarget) > 0 { target = self.buildMetadataTarget }
+		ret BuildTargetOS(target)
+	}
+
+	fn buildTargetArch() string
+	{
+		target = self.targetTriple
+		if len(self.buildMetadataTarget) > 0 { target = self.buildMetadataTarget }
+		ret BuildTargetArch(target)
+	}
+
+}

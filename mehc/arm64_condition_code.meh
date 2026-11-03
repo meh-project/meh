@@ -1,0 +1,123 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+
+fn arm64ConditionalTargetCode(condition:int64, label:string) Arm64Code
+{
+	branch = new arm64.Instruction; branch.opcode = arm64.BCond; branch.condition = condition
+	ret arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])
+}
+
+fn arm64TruthBranchCode(n:Node, label:string, s:Arm64State, whenTrue:bool) Arm64Code
+{
+	value = arm64ExpressionCode(n, s, 1)
+	if s.optimiseMachine
+	{
+		branch = new arm64.Instruction; branch.opcode = arm64.CBZ; branch.rd = arm64.GPR(0, 64)
+		if whenTrue { branch.opcode = arm64.CBNZ }
+		ret arm64CodeJoin([value, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])])
+	}
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSImm; compare.rd = arm64.ZR(64); compare.rn = arm64.GPR(0, 64)
+	condition = int64(0); if whenTrue { condition = 1 }
+	ret arm64CodeJoin([value, arm64CodeInstructions([compare]), arm64ConditionalTargetCode(condition, label)])
+}
+
+fn arm64EvenModuloBranchCode(n:Node, label:string, s:Arm64State, whenTrue:bool) Arm64Code, bool
+{
+	if n.kind != N.Binary or (n.text != "==" and n.text != "!=") or len(n.parts) != 2 or
+		n.parts[0].kind != N.Binary or n.parts[0].text != "%" or len(n.parts[0].parts) != 2 or
+		n.parts[0].parts[1].kind != N.IntLit or n.parts[0].parts[1].value != 2 or
+		n.parts[1].kind != N.IntLit or n.parts[1].value != 0 { ret nil, false }
+	if !arm64IntegerType(arm64ExprType(n.parts[0].parts[0], s)) { ret nil, false }
+	value = arm64ExpressionCode(n.parts[0].parts[0], s, 1)
+	branch = new arm64.Instruction; branch.opcode = arm64.TBZ; branch.rd = arm64.GPR(0, 64)
+	if (n.text == "==") != whenTrue { branch.opcode = arm64.TBNZ }
+	ret arm64CodeJoin([value, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])]), true
+}
+
+// A built-in full-word conversion of literal zero has no observable effects.
+// Calls through a same-named binding retain their normal evaluation.
+fn arm64ConditionZero(n:Node, s:Arm64State) bool
+{
+	if len(n.extra) != 0 or len(n.more) != 0 or len(n.tail) != 0 { ret false }
+	if n.kind == N.IntLit { ret n.value == 0 and len(n.parts) == 0 }
+	if n.kind != N.Call or len(n.parts) != 1 or
+		(n.text != "int" and n.text != "int64" and n.text != "uint" and n.text != "uint64" and n.text != "uintptr") or
+		s.signatures[n.text] != nil or s.localTypes[n.text] != nil or s.globalTypes[n.text] != nil { ret false }
+	child = n.parts[0]
+	ret child.kind == N.IntLit and child.value == 0 and len(child.parts) == 0 and
+		len(child.extra) == 0 and len(child.more) == 0 and len(child.tail) == 0
+}
+
+fn arm64BranchFalseCode(n:Node, label:string, s:Arm64State) Arm64Code
+{
+	ret arm64ConditionBranchCode(n, label, s, false)
+}
+
+// A condition needs only control flow. Preserve left-to-right short-circuit
+// evaluation and test non-zero Boolean words without materialising negation.
+fn arm64ConditionBranchCode(n:Node, label:string, s:Arm64State, whenTrue:bool) Arm64Code
+{
+	if s.optimiseMachine
+	{
+		if n.kind == N.Group and len(n.parts) == 1 { ret arm64ConditionBranchCode(n.parts[0], label, s, whenTrue) }
+		if n.kind == N.Unary and n.text == "!" and len(n.parts) == 1 and arm64ExprType(n.parts[0], s).kind == TK.Bool
+		{
+			ret arm64ConditionBranchCode(n.parts[0], label, s, !whenTrue)
+		}
+		if n.kind == N.Binary and (n.text == "and" or n.text == "or") and len(n.parts) == 2
+		{
+			if arm64ExprType(n.parts[0], s).kind != TK.Bool or arm64ExprType(n.parts[1], s).kind != TK.Bool
+			{
+				s.error = "Darwin/arm64 direct backend requires boolean logical operands"; ret new Arm64Code
+			}
+			if (n.text == "or") == whenTrue
+			{
+				left = arm64ConditionBranchCode(n.parts[0], label, s, whenTrue)
+				right = arm64ConditionBranchCode(n.parts[1], label, s, whenTrue)
+				ret arm64CodeJoin([left, right])
+			}
+			finish = arm64Label(s)
+			left = arm64ConditionBranchCode(n.parts[0], finish, s, !whenTrue)
+			right = arm64ConditionBranchCode(n.parts[1], label, s, whenTrue)
+			ret arm64CodeJoin([left, right, arm64LabelCode(finish)])
+		}
+	}
+	if n.kind != N.Binary or len(n.parts) != 2 { ret arm64TruthBranchCode(n, label, s, whenTrue) }
+	modulo, optimised = arm64EvenModuloBranchCode(n, label, s, whenTrue)
+	if optimised { ret modulo }
+	left = n.parts[0]; right = n.parts[1]
+	zero = s.optimiseMachine and (n.text == "==" or n.text == "!=") and arm64ConditionZero(right, s)
+	if !s.optimiseMachine and left.kind != N.IntLit and !(left.kind == N.Name and arm64LocalNodeType(left, s) != nil) { ret arm64TruthBranchCode(n, label, s, whenTrue) }
+	simpleRight = zero or right.kind == N.IntLit or (right.kind == N.Name and arm64LocalNodeType(right, s) != nil)
+	// The existing x9-safe integer forms also keep a comparison's saved LHS.
+	// Evaluate the RHS normally, retaining conversion and signedness rules.
+	if !simpleRight and s.optimiseMachine { simpleRight = arm64IntegerValueKeepsX9(right, s, 0) }
+	if !simpleRight { ret arm64TruthBranchCode(n, label, s, whenTrue) }
+	leftType = arm64ExprType(left, s); rightType = arm64ExprType(right, s)
+	if !arm64IntegerType(leftType) or !arm64IntegerType(rightType) or !arm64SupportedOperator(n.text, true) { ret arm64TruthBranchCode(n, label, s, whenTrue) }
+	condition = int64(1)
+	match n.text
+	{
+		case "==": condition = 1
+		case "!=": condition = 0
+		case "<": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 10 } else { condition = 2 }
+		case "<=": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 12 } else { condition = 8 }
+		case ">": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 13 } else { condition = 9 }
+		case ">=": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 11 } else { condition = 3 }
+		default: ret arm64TruthBranchCode(n, label, s, whenTrue)
+	}
+	if whenTrue { condition ^= 1 }
+	first = arm64ExpressionCode(left, s, 2)
+	if zero
+	{
+		branch = new arm64.Instruction; branch.opcode = arm64.CBZ; branch.rd = arm64.GPR(0, 64)
+		if (n.text == "==") != whenTrue { branch.opcode = arm64.CBNZ }
+		ret arm64CodeJoin([first, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])])
+	}
+	second = arm64ExpressionCode(right, s, 2)
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSReg
+	compare.rd = arm64.ZR(64); compare.rn = arm64.GPR(9, 64); compare.rm = arm64.GPR(0, 64)
+	ret arm64CodeJoin([first, arm64BinaryRegisterSaveCode(), second, arm64CodeInstructions([compare]), arm64ConditionalTargetCode(condition, label)])
+}

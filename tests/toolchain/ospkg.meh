@@ -1,0 +1,260 @@
+// Tests for the os path helpers and whole-file policy. The file case uses a
+// per-process temporary path and removes it before returning.
+@inc os
+@inc test
+
+class osSignalProbe
+{
+	events:[]int64
+	fn init() { self.events = new([]int64) }
+}
+
+fn receiveOsSignalCallbacks(done:chan[int64]) { <-done; <-done }
+
+fn testOspkg(t:test.Tester)
+{
+	// Separators.
+	t.equalStr(os.Separator, "/", "separator is a slash")
+	t.equalStr(os.ListSeparator, ":", "listSeparator is a colon")
+
+	// Clean: lexical only, mirrors Go's filepath.Clean.
+	t.equalStr(os.Clean(""), ".", "clean empty")
+	t.equalStr(os.Clean("/"), "/", "clean root")
+	t.equalStr(os.Clean("."), ".", "clean dot")
+	t.equalStr(os.Clean(".."), "..", "clean dotdot")
+	t.equalStr(os.Clean("../.."), "../..", "clean leading dotdots survive")
+	t.equalStr(os.Clean("a"), "a", "clean single component")
+	t.equalStr(os.Clean("a/b"), "a/b", "clean nested")
+	t.equalStr(os.Clean("a//b"), "a/b", "clean collapses separators")
+	t.equalStr(os.Clean("a/./b"), "a/b", "clean drops dot")
+	t.equalStr(os.Clean("a/../b"), "b", "clean resolves dotdot")
+	t.equalStr(os.Clean("/../a"), "/a", "clean drops dotdot at root")
+	t.equalStr(os.Clean("/a/./b/../c/"), "/a/c", "clean full case")
+	t.equalStr(os.Clean("a/../../b"), "../b", "clean backs past the start")
+
+	// IsAbs.
+	t.expect(os.IsAbs("/"), "isAbs root")
+	t.expect(os.IsAbs("/a/b"), "isAbs rooted")
+	t.expect(!os.IsAbs("a/b"), "isAbs relative")
+	t.expect(!os.IsAbs(""), "isAbs empty")
+
+	// SplitPath: dir keeps its trailing separator and path = dir + file.
+	dir, file = os.SplitPath("a/b.txt")
+	t.equalStr(dir, "a/", "splitPath dir keeps separator")
+	t.equalStr(file, "b.txt", "splitPath file")
+	t.equalStr(dir + file, "a/b.txt", "splitPath recombines")
+	d2, f2 = os.SplitPath("a")
+	t.equalStr(d2, "", "splitPath bare dir empty")
+	t.equalStr(f2, "a", "splitPath bare file is path")
+	d3, f3 = os.SplitPath("/")
+	t.equalStr(d3, "/", "splitPath root dir")
+	t.equalStr(f3, "", "splitPath root file empty")
+	d4, f4 = os.SplitPath("/a/b")
+	t.equalStr(d4, "/a/", "splitPath rooted dir")
+	t.equalStr(f4, "b", "splitPath rooted file")
+	d5, f5 = os.SplitPath("")
+	t.equalStr(d5, "", "splitPath empty dir")
+	t.equalStr(f5, "", "splitPath empty file")
+
+	// AbsPath: relative joins the working directory, absolute cleans.
+	wd, we = os.Cwd()
+	t.expect(we == nil, "cwd succeeds")
+	abs, ae = os.AbsPath("sub")
+	t.expect(ae == nil, "absPath succeeds")
+	t.expect(os.IsAbs(abs), "absPath result is absolute")
+	t.equalStr(abs, os.Clean(os.PathJoin(wd, "sub")), "absPath joins cwd and cleans")
+	abs2, ae2 = os.AbsPath("/already/abs/")
+	t.expect(ae2 == nil, "absPath absolute succeeds")
+	t.equalStr(abs2, "/already/abs", "absPath cleans absolute input")
+
+	// Rel: relative paths walk up from base, "." when equal, error on mixed
+	// absoluteness.
+	r, re = os.Rel("/a/b", "/a/b/c")
+	t.expect(re == nil, "rel succeeds")
+	t.equalStr(r, "c", "rel descends")
+	r2, re2 = os.Rel("/a/b/c", "/a/b")
+	t.expect(re2 == nil, "rel up succeeds")
+	t.equalStr(r2, "..", "rel climbs one level")
+	r3, re3 = os.Rel("/a", "/b")
+	t.expect(re3 == nil, "rel across roots succeeds")
+	t.equalStr(r3, "../b", "rel across roots")
+	r4, re4 = os.Rel("/a/b", "/a/b")
+	t.expect(re4 == nil, "rel equal succeeds")
+	t.equalStr(r4, ".", "rel equal is dot")
+	r5, re5 = os.Rel("a", "a/b")
+	t.expect(re5 == nil, "rel relative succeeds")
+	t.equalStr(r5, "b", "rel relative paths")
+	r6, re6 = os.Rel("/a", "a")
+	t.expect(re6 != nil, "rel mixed absoluteness errors")
+	r7, re7 = os.Rel("/", "/a")
+	t.expect(re7 == nil, "rel from root succeeds")
+	t.equalStr(r7, "a", "rel from root")
+
+	// ToSlash/FromSlash are identities on the Unix separator.
+	t.equalStr(os.ToSlash("a/b"), "a/b", "toSlash identity")
+	t.equalStr(os.FromSlash("a/b"), "a/b", "fromSlash identity")
+	t.equalStr(os.FromSlash(os.ToSlash("a/b/c")), "a/b/c", "slash round trip")
+
+	// Ext only considers the final path component and handles bare names.
+	t.equalStr(os.Ext("x.go"), ".go", "ext bare single-character base")
+	t.equalStr(os.Ext("a.txt"), ".txt", "ext bare name")
+	t.equalStr(os.Ext("src/main.meh"), ".meh", "ext nested name")
+	t.equalStr(os.Ext("src/.gitignore"), "", "ext dotfile")
+
+	// SameFile follows links and compares filesystem identity.
+	base = os.Tempdir() + "/meh-os-identity-" + os.Pid().str()
+	first = base + "-first"
+	second = base + "-second"
+	hard = base + "-hard"
+	symlink = base + "-symlink"
+	blocked = base + "-blocked"
+	os.Remove(first)
+	os.Remove(second)
+	os.Remove(hard)
+	os.Remove(symlink)
+	os.Remove(blocked + "/child")
+	os.RemoveDir(blocked)
+	t.expect(os.Writefile(first, "first") == nil, "sameFile fixture first")
+	t.expect(os.Writefile(second, "second") == nil, "sameFile fixture second")
+	info, infoError = os.StatInfo(first)
+	t.expect(infoError == nil and info.Name == os.Base(first) and info.Size == 5 and info.IsRegular(), "statInfo reports regular-file metadata")
+	t.expect(info != nil and info.UID == os.Uid() and info.GID == os.Gid() and info.Links >= 1 and info.BlockSize > 0, "statInfo reports ownership and storage metadata")
+	t.expect(info != nil and info.Modified > 0 and info.Accessed > 0 and info.Changed > 0, "statInfo reports nanosecond timestamps")
+	same, sameError = os.SameFile(first, first)
+	t.expect(sameError == nil and same, "sameFile identical path")
+	same, sameError = os.SameFile(first, second)
+	t.expect(sameError == nil and !same, "sameFile distinct files")
+	t.expect(os.Symlink(first, symlink) == nil, "sameFile symlink fixture")
+	linkInfo, linkInfoError = os.Lstat(symlink)
+	t.expect(linkInfoError == nil and linkInfo.IsSymlink(), "lstat preserves symlink metadata")
+
+	// Signal callbacks are delivered later on a normal Meh coroutine, never in
+	// the raw signal handler. Each callback returns an error so failures remain
+	// visible rather than terminating signal delivery.
+	probe = new osSignalProbe
+	signalDone = new(chan[int64], 2)
+	firstHandle, signalError = os.OnSignal(os.SIGUSR1, fn (_:int64) error
+	{
+		append(probe.events, 1)
+		signalDone <- 1
+		ret nil
+	})
+	secondHandle, secondSignalError = os.OnSignal(os.SIGUSR1, fn (_:int64) error
+	{
+		append(probe.events, 2)
+		signalDone <- 2
+		ret nil
+	})
+	t.expect(signalError == nil and secondSignalError == nil and firstHandle != nil and secondHandle != nil, "onSignal registers callbacks")
+	if signalError == nil and secondSignalError == nil
+	{
+		receiver = co receiveOsSignalCallbacks(signalDone)
+		signalError = os.Signal(os.Pid(), os.SIGUSR1)
+		delivered = wait(receiver, 1000)
+		if !delivered { cancel(receiver) }
+		t.expect(signalError == nil and delivered and len(probe.events) == 2 and probe.events[0] == 1 and probe.events[1] == 2, "onSignal queues callbacks in registration order")
+		t.expect(firstHandle.Cancel() == nil and firstHandle.Cancel() == nil and secondHandle.Cancel() == nil, "signal cancellation is idempotent")
+	}
+	_, killSignalError = os.OnSignal(os.SIGKILL, fn (_:int64) error { ret nil })
+	t.expect(killSignalError != nil, "onSignal rejects uncatchable signals")
+	same, sameError = os.SameFile(first, symlink)
+	t.expect(sameError == nil and same, "sameFile follows symlinks")
+	linkResult, linkError = os.Run(["ln", first, hard])
+	t.expect(linkError == nil and len(linkResult) == 3 and linkResult[2] == "0", "sameFile hard-link fixture")
+	same, sameError = os.SameFile(first, hard)
+	t.expect(sameError == nil and same, "sameFile recognises hard links")
+	same, sameError = os.SameFile(first, base + "-missing")
+	t.expect(sameError == nil and !same, "sameFile missing destination")
+	same, sameError = os.SameFile(base + "-missing", first)
+	t.expect(sameError != nil and !same, "sameFile missing source errors")
+	t.expect(os.Mkdir(blocked, 0o700) == nil, "sameFile blocked fixture")
+	t.expect(os.Writefile(blocked + "/child", "child") == nil, "sameFile blocked child")
+	t.expect(os.Chmod(blocked, 0) == nil, "sameFile blocks destination lookup")
+	same, sameError = os.SameFile(first, blocked + "/child")
+	t.expect(sameError != nil and !same, "sameFile propagates destination errors")
+	_ = os.Chmod(blocked, 0o700)
+
+	// CreateTemp produces unique, writable files without overwriting names.
+	oldMask = os.Umask(0)
+	tempFile, tempPath, tempError = os.CreateTemp(os.Tempdir(), "meh-os-*.tmp", 0o600)
+	_ = os.Umask(oldMask)
+	t.expect(tempError == nil and tempFile != nil, "createTemp with star")
+	tempBase = os.Base(tempPath)
+	tempBaseBytes = strbytes(tempBase)
+	t.expect(len(tempBaseBytes) == 27 and str(tempBaseBytes, 0, 7) == "meh-os-" and str(tempBaseBytes, 23, 4) == ".tmp", "createTemp replaces final star")
+	if tempFile != nil
+	{
+		written, writeError = tempFile.writeStr("temporary")
+		t.expect(writeError == nil and written == 9, "createTemp file is writable")
+		t.expect(tempFile.close() == nil, "createTemp file closes")
+		contents, readError = os.Readfile(tempPath)
+		t.expect(readError == nil and contents == "temporary", "createTemp preserves writes")
+		modeInfo, modeError = os.StatInfo(tempPath)
+		t.expect(modeError == nil and modeInfo != nil and modeInfo.Permissions() == 0o600, "createTemp applies permissions")
+	}
+	tempFile2, tempPath2, tempError2 = os.CreateTemp("", "meh-os-no-star-", 0o600)
+	t.expect(tempError2 == nil and tempFile2 != nil and os.Dir(tempPath2) == os.Clean(os.Tempdir()), "createTemp appends token and uses Tempdir")
+	t.expect(len(os.Base(tempPath2)) == 31, "createTemp appends a hexadecimal token")
+	if tempFile2 != nil { _ = tempFile2.close() }
+	t.expect(tempPath != tempPath2, "createTemp names are unique")
+	occupied = base + "-occupied"
+	t.expect(os.Writefile(occupied, "keep") == nil, "createTemp occupied fixture")
+	tempFile3, tempPath3, tempError3 = os.CreateTemp(os.Tempdir(), os.Base(occupied), 0o600)
+	t.expect(tempError3 == nil and tempFile3 != nil and tempPath3 != occupied, "createTemp avoids an occupied base name")
+	if tempFile3 != nil { _ = tempFile3.close() }
+	kept, keptError = os.Readfile(occupied)
+	t.expect(keptError == nil and kept == "keep", "createTemp does not overwrite occupied files")
+	badFile, badPath, badError = os.CreateTemp(os.Tempdir(), "bad/name", 0o600)
+	t.expect(badError != nil and badFile == nil and badPath == "", "createTemp rejects separators")
+	nul = bytes(1)
+	nul[0] = byte(0)
+	badFile, badPath, badError = os.CreateTemp(os.Tempdir(), "bad" + str(nul), 0o600)
+	t.expect(badError != nil and badFile == nil and badPath == "", "createTemp rejects NUL")
+	names = new([]string)
+	for i = 0; i < 32; i += 1
+	{
+		uniqueFile, uniquePath, uniqueError = os.CreateTemp(os.Tempdir(), "meh-os-unique-*", 0o600)
+		unique = uniqueError == nil and uniqueFile != nil
+		for prior = names { if prior == uniquePath { unique = false } }
+		t.expect(unique, "createTemp repeated name is unique")
+		if uniqueFile != nil { _ = uniqueFile.close() }
+		append(names, uniquePath)
+	}
+
+	for name = names { _ = os.Remove(name) }
+	_ = os.Remove(tempPath)
+	_ = os.Remove(tempPath2)
+	_ = os.Remove(tempPath3)
+	_ = os.Remove(occupied)
+	_ = os.Remove(symlink)
+	_ = os.Remove(hard)
+	_ = os.Remove(first)
+	_ = os.Remove(second)
+	_ = os.Remove(blocked + "/child")
+	_ = os.RemoveDir(blocked)
+}
+
+// Whole-file output policy is independently selectable with --run OsWholeFile.
+fn testOsWholeFile(t:test.Tester)
+{
+	// Whole-file policy is implemented in Meh over the descriptor primitives.
+	path = os.Tempdir() + "/meh-os-policy-" + os.Pid().str()
+	os.Remove(path)
+	payloadBytes = bytes(9000)
+	for i = 0; i < len(payloadBytes); i += 1 { payloadBytes[i] = byte(i % 256) }
+	payload = str(payloadBytes)
+	we = os.Writefile(path, payload)
+	t.expect(we == nil, "writefile succeeds")
+	contents, re = os.Readfile(path)
+	t.expect(re == nil and contents == payload, "readfile preserves large binary contents including NUL")
+	we2 = os.Writefile(path, "short")
+	contents2, re2 = os.Readfile(path)
+	t.expect(we2 == nil and re2 == nil and contents2 == "short", "writefile truncates")
+	emptyContents:string
+	emptyWrite = os.Writefile(path, emptyContents)
+	emptyReadback, emptyRead = os.Readfile(path)
+	t.expect(emptyWrite == nil and emptyRead == nil and len(emptyReadback) == 0, "writefile truncates to a default empty string")
+	os.Remove(path)
+	missing, me = os.Readfile(path)
+	t.expect(me != nil and len(missing) == 0, "readfile reports missing file")
+}

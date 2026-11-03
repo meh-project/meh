@@ -1,0 +1,88 @@
+@mod macholink
+@inc macho
+
+// Debug sections stay in the original objects for dsymutil. Their relocations
+// describe source ranges and must not become roots in the runtime image.
+fn linkDebugSection(section:macho.Section) bool
+{
+	ret !linkUnwindMetadata(section) and (section.segment == "__DWARF" or (section.flags & 0x02000000) != 0)
+}
+
+fn linkInputMetadata(section:macho.Section) bool { ret linkDebugSection(section) or linkUnwindMetadata(section) }
+
+fn linkDebugUnit(unit:Unit) bool
+{
+	for section = unit.object.sections { if linkDebugSection(section) { ret true } }
+	ret false
+}
+
+fn linkHasDebugInputs(units:[]Unit) bool
+{
+	for unit = units { if linkDebugUnit(unit) { ret true } }
+	ret false
+}
+
+fn linkDebugRecord(name:string, kind:int64, section:int64, value:uint64) ImageSymbol
+{
+	record = new ImageSymbol; record.name = name; record.type = kind; record.section = section; record.value = value
+	ret record
+}
+
+// Function extents end at the next ordinary symbol in their original section.
+// Alternate entries share their containing function; assembler temporaries do
+// not shorten it. Require the whole range to retain its original contiguity.
+fn linkDebugFunctionSize(unit:Unit, owner:int64, symbol:macho.Symbol, addresses:LiveAtomAddresses, address:uint64) uint64, error
+{
+	section = unit.object.sections[symbol.section - 1]; end = uint64(len(section.data))
+	for next = unit.object.symbols
+	{
+		if next.kind != macho.SymbolSection or next.section != symbol.section or next.value <= symbol.value or linkTemporarySymbol(next.name) or (next.descriptor & macho.SymbolAlternateEntry) != 0 { continue }
+		if next.value < end { end = next.value }
+	}
+	if symbol.value > end { ret 0, linkError("debug function lies outside its input section") }
+	for index = addresses.plan.partition.sections[owner][symbol.section - 1]
+	{
+		atom = addresses.plan.partition.atoms[index]; start = uint64(atom.start); finish = start + uint64(atom.size)
+		if finish <= symbol.value or start >= end { continue }
+		if !addresses.present[index] { ret 0, linkError("debug function crosses a discarded atom") }
+		if start < symbol.value { start = symbol.value }
+		expected, e = layoutAdd(address, start - symbol.value); if e != nil { ret 0, e }
+		actual, e = layoutAdd(addresses.addresses[index], start - uint64(atom.start)); if e != nil { ret 0, e }
+		if actual != expected { ret 0, linkError("debug function is not contiguous after layout") }
+	}
+	ret end - symbol.value, nil
+}
+
+// N_OSO identifies the object; N_FUN pairs carry linked function ranges and
+// N_STSYM carries data addresses. dsymutil reads source names and types from
+// that object's DWARF, so no guessed N_SO source filename is necessary.
+fn linkCollectDebugSymbols(symbols:[]ImageSymbol, units:[]Unit, addresses:LiveAtomAddresses, ordinals:[]int64) error
+{
+	for owner, unit = units
+	{
+		if !linkDebugUnit(unit) { continue }
+		records = new([]ImageSymbol)
+		for symbol = unit.object.symbols
+		{
+			if symbol.kind != macho.SymbolSection or linkTemporarySymbol(symbol.name) { continue }
+			section = unit.object.sections[symbol.section - 1]; if linkInputMetadata(section) { continue }
+			address, found, e = LiveInputAddress(addresses, owner, symbol.section - 1, int64(symbol.value)); if e != nil { ret e }; if !found { continue }
+			atom, e = atomAt(addresses.plan.partition, owner, symbol.section - 1, int64(symbol.value)); if e != nil { ret e }
+			ordinal = ordinals[addresses.plan.placements[atom].section]
+			if (section.flags & 0x80000400) != 0
+			{
+				size, e = linkDebugFunctionSize(unit, owner, symbol, addresses, address); if e != nil { ret e }
+				if size == 0 { continue }
+				append(records, linkDebugRecord(symbol.name, 0x24, ordinal, address))
+				append(records, linkDebugRecord("", 0x24, 0, size))
+			}
+			else { append(records, linkDebugRecord(symbol.name, 0x26, ordinal, address)) }
+		}
+		if len(records) == 0 { continue }
+		object = linkDebugRecord(unit.name, 0x66, 0, unit.debugTimestamp); object.descriptor = 1
+		append(symbols, object)
+		for record = records { append(symbols, record) }
+		append(symbols, linkDebugRecord("", 0x64, 1, 0))
+	}
+	ret nil
+}

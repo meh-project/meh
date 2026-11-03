@@ -1,0 +1,1399 @@
+@mod runtime
+@inc ansi
+
+// fmt: the format engine behind print/eprint/println and the format builtin,
+// ported from the former native format engine. Integer, string and float
+// rendering all live in Meh. The compiler packs the printed
+// values into three parallel lists: args holds (kind, value) int64 pairs
+// where a float or string argument's value is its index into floats or strs.
+
+// fmtDestinationAnsi reports whether a destination accepts ANSI colour tokens.
+fn fmtDestinationAnsi(fd:int64) bool
+{
+	_, noColor = envGet("NO_COLOR")
+	if noColor
+	{
+		ret false
+	}
+	ret syscallHostIsatty(fd)
+}
+
+// fmtStdoutAnsi preserves the stdout policy interface.
+fn fmtStdoutAnsi() bool { ret fmtDestinationAnsi(1) }
+
+// FmtSpec holds one parsed format verb with its flags and width.
+class FmtSpec
+{
+	verb:int64
+	left:int64
+	plus:int64
+	space:int64
+	zero:int64
+	alt:int64
+	width:int64
+	prec:int64
+}
+
+fn newFmtSpec() FmtSpec
+{
+	s = new FmtSpec
+	s.verb = 118
+	s.prec = -1
+	ret s
+}
+
+// fmtRenderIntValue and fmtRenderFloatValue are the typed fast paths used by
+// compiler-generated print calls. Keeping the conversion in Meh lets those
+// calls go through the raw syscall writer without a variadic libc formatter.
+fn fmtRenderIntValue(value:int64) string
+{
+	out = new([]byte)
+	s = newFmtSpec()
+	s.verb = 100
+	fmtEmitInt(out, value, s)
+	ret str(out, 0, len(out))
+}
+
+fn fmtRenderFloatValue(value:float64) string
+{
+	out = new([]byte)
+	s = newFmtSpec()
+	s.verb = 103
+	fmtEmitFloat(out, value, s)
+	ret str(out, 0, len(out))
+}
+
+// fmtRender renders format, consuming args (packed kind/value int64 pairs,
+// float and string values as indices into floats and strs). Placeholders with
+// no matching argument are left literally in place, so arbitrary text printed
+// through the format family never loses braces.
+fn fmtRender(format:string, args:[]int64, floats:[]float64, strs:[]string, listTypes:[]string, mapTypes:[]string, strip:bool) string
+{
+	out = new([]byte)
+	fmtRenderInto(out, format, args, floats, strs, listTypes, mapTypes, strip)
+	ret str(out, 0, len(out))
+}
+
+// fmtRenderInto writes formatted output into a byte list.
+fn fmtRenderInto(out:[]byte, format:string, args:[]int64, floats:[]float64, strs:[]string, listTypes:[]string, mapTypes:[]string, strip:bool)
+{
+	fmtTraverse(out, format, len(args) / 2, strip, fn (target:[]byte, index:int64, spec:FmtSpec)
+	{
+		fmtEmitArg(target, args, floats, strs, listTypes, mapTypes, index, spec)
+	})
+}
+
+// fmtTraverse shares template syntax with hosts whose values use another representation.
+fn fmtTraverse(out:[]byte, format:string, argCount:int64, strip:bool, render:fn ([]byte, int64, FmtSpec))
+{
+	bs = strbytes(format)
+	n = len(bs)
+	argIndex = 0
+	i = 0
+	for i < n
+	{
+		b = int(bs[i])
+		if b == 123
+		{
+			if i + 1 < n and int(bs[i + 1]) == 123
+			{
+				append(out, 123)
+				i += 2
+				continue
+			}
+			close = -1
+			for j = i + 1; j < n; j += 1
+			{
+				if int(bs[j]) == 125
+				{
+					close = j
+					break
+				}
+			}
+			if close < 0
+			{
+				append(out, 123)
+				i += 1
+				continue
+			}
+			content = str(bs, i + 1, close - i - 1)
+			i = close + 1
+			if len(content) == 0
+			{
+				if argIndex >= argCount
+				{
+					appendStr(out, "{}")
+					continue
+				}
+				render(out, argIndex, newFmtSpec())
+				argIndex += 1
+				continue
+			}
+			if strbytes(content)[0] == 58
+			{
+				if argIndex >= argCount
+				{
+					appendStr(out, "{" + content + "}")
+					continue
+				}
+				spec = fmtParseSpec(str(strbytes(content), 1, len(content) - 1))
+				render(out, argIndex, spec)
+				argIndex += 1
+				continue
+			}
+			name = content
+			modifier = ""
+			colon = fmtIndex(content, 58)
+			if colon >= 0
+			{
+				name = str(strbytes(content), 0, colon)
+				modifier = str(strbytes(content), colon + 1, len(content) - colon - 1)
+			}
+			code, tokenError = ansi.Token(name)
+			if tokenError == nil
+			{
+				if !strip
+				{
+					appendStr(out, code)
+				}
+				continue
+			}
+			if name == "fg" or name == "bg"
+			{
+				index, valid = fmtColourNumber(modifier)
+				if valid
+				{
+					if name == "fg" { code, tokenError = ansi.Foreground(index) }
+					else { code, tokenError = ansi.Background(index) }
+					if tokenError == nil
+					{
+						if !strip { appendStr(out, code) }
+						continue
+					}
+				}
+			}
+			tok = fmtTimeToken(name, modifier)
+			if len(tok) > 0
+			{
+				appendStr(out, tok)
+				continue
+			}
+			// Unknown token is left literally in place.
+			appendStr(out, "{" + content + "}")
+			continue
+		}
+		if b == 125
+		{
+			if i + 1 < n and int(bs[i + 1]) == 125
+			{
+				append(out, 125)
+				i += 2
+				continue
+			}
+			append(out, 125)
+			i += 1
+			continue
+		}
+		if b == 37 and i + 1 < n and int(bs[i + 1]) == 37
+		{
+			append(out, 37)
+			i += 2
+			continue
+		}
+		append(out, bs[i])
+		i += 1
+	}
+}
+
+// fmtEmitArg renders one argument into out. Kinds: 0 nil, 1 bool, 2 int,
+// 3 uint, 4 float, 5 string, 6 error and 7+ list descriptors.
+fn fmtEmitArg(out:[]byte, args:[]int64, floats:[]float64, strs:[]string, listTypes:[]string, mapTypes:[]string, index:int64, s:FmtSpec)
+{
+	kind = args[index * 2]
+	value = args[index * 2 + 1]
+	if kind == 0
+	{
+		fmtEmitString(out, "nil", s)
+	}
+	else if kind == 1
+	{
+		if value != 0
+		{
+			fmtEmitString(out, "true", s)
+		}
+		else
+		{
+			fmtEmitString(out, "false", s)
+		}
+	}
+	else if kind == 2
+	{
+		fmtEmitInt(out, value, s)
+	}
+	else if kind == 3
+	{
+		fmtEmitUint(out, uint(value), s)
+	}
+	else if kind == 4
+	{
+		fmtEmitFloat(out, floats[value], s)
+	}
+	else if kind == 5 or kind == 6
+	{
+		fmtEmitString(out, strs[value], s)
+	}
+	else if kind >= 7
+	{
+		if kind >= 100
+		{
+			fmtEmitMap(out, uint(value), mapTypes[kind - 100], s)
+		}
+		else
+		{
+			fmtEmitList(out, uint(value), listTypes[kind - 7], s)
+		}
+	}
+	else
+	{
+		fmtEmitString(out, "nil", s)
+	}
+}
+
+// fmtMapType splits map:key:value descriptors produced by the compiler.
+fn fmtMapType(descriptor:string) string, string
+{
+	first = fmtIndex(descriptor, 58)
+	if first < 0 { ret "", "" }
+	second = fmtIndex(str(strbytes(descriptor), first + 1, len(descriptor) - first - 1), 58)
+	if second < 0 { ret "", "" }
+	second = second + first + 1
+	ret str(strbytes(descriptor), first + 1, second - first - 1), str(strbytes(descriptor), second + 1, len(descriptor) - second - 1)
+}
+
+fn fmtEmitMapValue(out:[]byte, slot:uint64, typeName:string, s:FmtSpec)
+{
+	if typeName == "string" or typeName == "error"
+	{
+		// The map owns this slot. Retain the local before its cleanup runs.
+		value:string = rawLoad(slot, uint64(0))
+		fmtEmitQuotedString(out, value)
+	}
+	else if typeName == "bool"
+	{
+		if rawLoad64(slot, 0) != 0 { fmtEmitString(out, "true", s) }
+		else { fmtEmitString(out, "false", s) }
+	}
+	else if typeName == "float32" or typeName == "float64" or typeName == "float"
+	{
+		// Both float widths occupy a widened double slot in collections.
+		value:float64 = rawLoad(slot, uint64(0))
+		fmtEmitFloat(out, value, s)
+	}
+	else if hasPrefix(typeName, "uint") or typeName == "byte"
+	{
+		fmtEmitUint(out, uint(rawLoad64(slot, 0)), s)
+	}
+	else if hasPrefix(typeName, "int")
+	{
+		fmtEmitInt(out, rawLoad64(slot, 0), s)
+	}
+	else if hasPrefix(typeName, "list:")
+	{
+		fmtEmitList(out, rawLoadPtr(slot, 0), str(strbytes(typeName), 5, len(typeName) - 5), s)
+	}
+	else
+	{
+		fmtEmitString(out, "<unformattable>", s)
+	}
+}
+
+fn fmtMapKey(slot:uint64, typeName:string, s:FmtSpec) string
+{
+	out = new([]byte)
+	if typeName == "string"
+	{
+		value:string = rawLoad(slot, uint64(0))
+		fmtEmitQuotedString(out, value)
+	}
+	else if typeName == "bool"
+	{
+		if rawLoad64(slot, 0) != 0 { appendStr(out, "true") }
+		else { appendStr(out, "false") }
+	}
+	else if typeName == "float32" or typeName == "float64" or typeName == "float"
+	{
+		fmtEmitMapValue(out, slot, typeName, s)
+	}
+	else if hasPrefix(typeName, "uint") or typeName == "byte" { fmtEmitUint(out, uint(rawLoad64(slot, 0)), s) }
+	else { fmtEmitInt(out, rawLoad64(slot, 0), s) }
+	ret str(out, 0, len(out))
+}
+
+fn fmtMapValue(slot:uint64, typeName:string, s:FmtSpec) string
+{
+	out = new([]byte)
+	fmtEmitMapValue(out, slot, typeName, s)
+	ret str(out, 0, len(out))
+}
+
+// fmtEmitMap renders entries in lexical order of their rendered key. This
+// makes output independent of the hash table layout and therefore suitable for
+// logs, tests and the default {} formatter.
+fn fmtEmitMap(out:[]byte, addr:uint64, descriptor:string, s:FmtSpec)
+{
+	append(out, 123)
+	if addr == 0
+	{
+		append(out, 125)
+		ret
+	}
+	keyType, valueType = fmtMapType(descriptor)
+	if keyType == "" or valueType == ""
+	{
+		fmtEmitString(out, "<unformattable>", s)
+		append(out, 125)
+		ret
+	}
+	keySize = rawLoad64(addr, 8)
+	valueSize = rawLoad64(addr, 16)
+	cursor = rawAlloc(8)
+	rawStore64(cursor, 0, 0)
+	key = rawAlloc(uint(keySize))
+	value = rawAlloc(uint(valueSize))
+	entries = new([]string)
+	for mapIter(addr, cursor, key, value) != 0
+	{
+		entry = fmtMapKey(key, keyType, s) + ": " + fmtMapValue(value, valueType, s)
+		append(entries, entry)
+	}
+	rawFree(cursor)
+	rawFree(key)
+	rawFree(value)
+	for i = 1; i < len(entries); i += 1
+	{
+		item = entries[i]
+		j = i - 1
+		for j >= 0 and entries[j] > item
+		{
+			entries[j + 1] = entries[j]
+			j = j - 1
+		}
+		entries[j + 1] = item
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		if i > 0 { append(out, 44); append(out, 32) }
+		appendStr(out, entries[i])
+	}
+	append(out, 125)
+}
+
+// fmtEmitQuotedString renders a string as a quoted list element. The escape
+// set is deliberately the same small, readable set accepted by Meh literals.
+fn fmtEmitQuotedString(out:[]byte, value:string)
+{
+	append(out, 34)
+	bs = strbytes(value)
+	for i = 0; i < len(bs); i += 1
+	{
+		b = int(bs[i])
+		if b == 92 { append(out, 92); append(out, 92) }
+		else if b == 34 { append(out, 92); append(out, 34) }
+		else if b == 10 { append(out, 92); append(out, 110) }
+		else if b == 13 { append(out, 92); append(out, 114) }
+		else if b == 9 { append(out, 92); append(out, 116) }
+		else { append(out, bs[i]) }
+	}
+	append(out, 34)
+}
+
+// fmtEmitList renders the homogeneous list at addr. The descriptor is the
+// encoded element type (for example string, int64 or list:string). Lists are
+// passed as raw addresses so the renderer can recurse without taking or
+// releasing an additional reference.
+fn fmtEmitList(out:[]byte, addr:uint64, elementType:string, s:FmtSpec)
+{
+	append(out, 91)
+	if addr == 0
+	{
+		append(out, 93)
+		ret
+	}
+	length = rawLoad64(addr, 8)
+	items = rawLoadPtr(addr, 24)
+	if elementType == "string"
+	{
+		listRetain(addr)
+		values:[]string = rawWrap(addr)
+		for i = 0; i < length; i += 1
+		{
+			if i > 0 { append(out, 44); append(out, 32) }
+			fmtEmitQuotedString(out, values[i])
+		}
+		append(out, 93)
+		ret
+	}
+	if elementType == "float64" or elementType == "float32" or elementType == "float"
+	{
+		listRetain(addr)
+		values:[]float64 = rawWrap(addr)
+		for i = 0; i < length; i += 1
+		{
+			if i > 0 { append(out, 44); append(out, 32) }
+			fmtEmitFloat(out, values[i], s)
+		}
+		append(out, 93)
+		ret
+	}
+	for i = 0; i < length; i += 1
+	{
+		if i > 0 { append(out, 44); append(out, 32) }
+		if elementType == "bool"
+		{
+			if rawLoad64(items, i * 8) != 0 { fmtEmitString(out, "true", s) }
+			else { fmtEmitString(out, "false", s) }
+		}
+		else if elementType == "uint8" or elementType == "byte"
+		{
+			fmtEmitUint(out, uint(rawLoad8(items, i)), s)
+		}
+		else if hasPrefix(elementType, "uint")
+		{
+			fmtEmitUint(out, uint(rawLoad64(items, i * 8)), s)
+		}
+		else if hasPrefix(elementType, "int")
+		{
+			fmtEmitInt(out, rawLoad64(items, i * 8), s)
+		}
+		else if hasPrefix(elementType, "list:")
+		{
+			child = str(strbytes(elementType), 5, len(elementType) - 5)
+			fmtEmitList(out, rawLoadPtr(items, i * 8), child, s)
+		}
+		else
+		{
+			fmtEmitString(out, "<unformattable>", s)
+		}
+	}
+	append(out, 93)
+}
+
+// fmtEmitInt renders a signed integer.
+fn fmtEmitInt(out:[]byte, value:int64, s:FmtSpec)
+{
+	verb = s.verb
+	if verb == 118
+	{
+		verb = 100
+	}
+	if verb == 99
+	{
+		fmtPad(out, fmtChar(value), s)
+		ret
+	}
+	if verb == 98
+	{
+		text = toBase(uint(value), 2, false)
+		if s.alt != 0
+		{
+			text = "0b" + text
+		}
+		fmtPad(out, text, s)
+		ret
+	}
+	if verb == 120 or verb == 88 or verb == 111 or verb == 117
+	{
+		base = 16
+		if verb == 111
+		{
+			base = 8
+		}
+		else if verb == 117
+		{
+			base = 10
+		}
+		text = toBase(uint(value), base, verb == 88)
+		if s.alt != 0 and verb != 117
+		{
+			prefix = "0x"
+			if verb == 88
+			{
+				prefix = "0X"
+			}
+			else if verb == 111
+			{
+				prefix = "0"
+			}
+			text = prefix + text
+		}
+		fmtPad(out, text, s)
+		ret
+	}
+	// Decimal, with an explicit sign when requested.
+	sign = ""
+	if value < 0
+	{
+		sign = "-"
+	}
+	else if s.plus != 0
+	{
+		sign = "+"
+	}
+	else if s.space != 0
+	{
+		sign = " "
+	}
+	mag = uint(value)
+	if value < 0
+	{
+		mag = 0 - mag
+	}
+	digits = toBase(mag, 10, false)
+	text = sign + digits
+	if s.zero != 0 and s.width > len(text)
+	{
+		pad = s.width - len(text)
+		text = sign + repeatStr("0", pad) + digits
+	}
+	fmtPad(out, text, s)
+}
+
+// fmtEmitUint renders an unsigned integer (x, X, o, u, b or decimal).
+fn fmtEmitUint(out:[]byte, value:uint64, s:FmtSpec)
+{
+	verb = s.verb
+	if verb == 118
+	{
+		verb = 117
+	}
+	if verb == 99
+	{
+		fmtPad(out, fmtChar(int(value)), s)
+		ret
+	}
+	base = 10
+	prefix = ""
+	if verb == 120 or verb == 88
+	{
+		base = 16
+		if s.alt != 0
+		{
+			if verb == 88
+			{
+				prefix = "0X"
+			}
+			else
+			{
+				prefix = "0x"
+			}
+		}
+	}
+	else if verb == 111
+	{
+		base = 8
+		if s.alt != 0
+		{
+			prefix = "0"
+		}
+	}
+	else if verb == 98
+	{
+		base = 2
+		if s.alt != 0
+		{
+			prefix = "0b"
+		}
+	}
+	text = prefix + toBase(value, base, verb == 88)
+	fmtPad(out, text, s)
+}
+
+// fmtChar narrows v to a byte and renders it as a one-character string.
+fn fmtChar(v:int64) string
+{
+	out = bytes(1)
+	rawStore8(rawLoadPtr(rawAddr(out), 24), 0, v & 255)
+	ret str(out, 0, 1)
+}
+
+fn fmtFloatDigit(d:int64) string
+{
+	if d == 0 { ret "0" }
+	if d == 1 { ret "1" }
+	if d == 2 { ret "2" }
+	if d == 3 { ret "3" }
+	if d == 4 { ret "4" }
+	if d == 5 { ret "5" }
+	if d == 6 { ret "6" }
+	if d == 7 { ret "7" }
+	if d == 8 { ret "8" }
+	ret "9"
+}
+
+fn fmtFloatHexDigit(d:int64, upper:bool) string
+{
+	if d < 10 { ret fmtFloatDigit(d) }
+	if d == 10
+	{
+		if upper { ret "A" }
+		ret "a"
+	}
+	if d == 11
+	{
+		if upper { ret "B" }
+		ret "b"
+	}
+	if d == 12
+	{
+		if upper { ret "C" }
+		ret "c"
+	}
+	if d == 13
+	{
+		if upper { ret "D" }
+		ret "d"
+	}
+	if d == 14
+	{
+		if upper { ret "E" }
+		ret "e"
+	}
+	if upper { ret "F" }
+	ret "f"
+}
+
+fn fmtFloatNegative(value:float64) bool
+{
+	if value < 0.0 { ret true }
+	if value == 0.0 and 1.0 / value < 0.0 { ret true }
+	ret false
+}
+
+fn fmtFloatRaw(value:float64, count:int64) string, int64
+{
+	if count < 1 { count = 1 }
+	exponent = fmtDecimalExponent(value)
+	scale = fmtDecimalScale(exponent)
+	if scale > value
+	{
+		exponent -= 1
+		scale = fmtDecimalScale(exponent)
+	}
+	else if fmtDecimalScale(exponent + 1) <= value
+	{
+		exponent += 1
+		scale = fmtDecimalScale(exponent)
+	}
+	x = value / scale
+	digits = new([]int64)
+	for i = 0; i <= count; i += 1
+	{
+		// x is non-negative here, so integer conversion is exactly floor(x).
+		digit = int(x)
+		if digit < 0 { digit = 0 }
+		if digit > 9 { digit = 9 }
+		append(digits, digit)
+		x = (x - float(digit)) * 10.0
+	}
+	if digits[count] >= 5
+	{
+		carry = true
+		for i = count - 1; i >= 0; i -= 1
+		{
+			if carry
+			{
+				if digits[i] == 9
+				{
+					digits[i] = 0
+				}
+				else
+				{
+					digits[i] = digits[i] + 1
+					carry = false
+				}
+			}
+		}
+		if carry
+		{
+			digits[0] = 1
+			for i = 1; i < count; i += 1 { digits[i] = 0 }
+			exponent += 1
+		}
+	}
+	text = ""
+	for i = 0; i < count; i += 1
+	{
+		text = text + fmtFloatDigit(digits[i])
+	}
+	ret text, exponent
+}
+
+fn fmtFloatExponent(exponent:int64, upper:bool) string
+{
+	sign = "+"
+	value = exponent
+	if value < 0
+	{
+		sign = "-"
+		value = 0 - value
+	}
+	text = toBase(uint(value), 10, false)
+	if len(text) < 2 { text = "0" + text }
+	marker = "e"
+	if upper { marker = "E" }
+	ret marker + sign + text
+}
+
+fn fmtFloatFixed(value:float64, precision:int64, alternate:bool) string
+{
+	if value == 0.0
+	{
+		if precision == 0 and !alternate { ret "0" }
+		if precision == 0 { ret "0." }
+		ret "0." + repeatStr("0", precision)
+	}
+	digits, exponent = fmtFloatRaw(value, 1 + precision + exponentGuess(value))
+	integerDigits = exponent + 1
+	text = ""
+	if exponent < 0
+	{
+		text = "0"
+	}
+	else
+	{
+		if integerDigits < 1 { integerDigits = 1 }
+		for i = 0; i < integerDigits; i += 1
+		{
+			if i < len(digits) { text = text + str(strbytes(digits), i, 1) }
+			else { text = text + "0" }
+		}
+	}
+	if precision > 0 or alternate
+	{
+		text = text + "."
+		fraction = 0
+		if exponent < 0 { fraction = 0 - exponent - 1 }
+		for i = 0; i < precision; i += 1
+		{
+			if i < fraction { text = text + "0" }
+			else
+			{
+				digit = i - fraction
+				if exponent >= 0 { digit = digit + integerDigits }
+				if digit < len(digits) { text = text + str(strbytes(digits), digit, 1) }
+				else { text = text + "0" }
+			}
+		}
+	}
+	ret text
+}
+
+fn exponentGuess(value:float64) int64
+{
+	ret fmtDecimalExponent(value)
+}
+
+// fmtDecimalExponent and fmtDecimalScale provide the small amount of decimal
+// scaling needed by the formatter without depending on the host libm.  The
+// formatter only calls these for finite, positive values; the loops are
+// bounded by the binary64 exponent range (roughly +/-324).
+fn fmtDecimalExponent(value:float64) int64
+{
+	if value <= 0.0 { ret 0 }
+	exponent = 0
+	x = value
+	if x >= 1.0
+	{
+		for x >= 10.0
+		{
+			x = x / 10.0
+			exponent += 1
+		}
+	}
+	else
+	{
+		for x < 1.0
+		{
+			x = x * 10.0
+			exponent -= 1
+			if exponent < -400 { break }
+		}
+	}
+	ret exponent
+}
+
+fn fmtDecimalScale(exponent:int64) float64
+{
+	scale = 1.0
+	if exponent >= 0
+	{
+		for i = 0; i < exponent; i += 1 { scale = scale * 10.0 }
+	}
+	else
+	{
+		for i = 0; i > exponent; i -= 1 { scale = scale / 10.0 }
+	}
+	ret scale
+}
+
+fn fmtFloatScientific(value:float64, precision:int64, upper:bool, alternate:bool) string
+{
+	digits, exponent = fmtFloatRaw(value, precision + 1)
+	text = str(strbytes(digits), 0, 1)
+	if precision > 0 or alternate
+	{
+		text = text + "."
+		if precision > 0 { text = text + str(strbytes(digits), 1, precision) }
+		if precision > len(digits) - 1 { text = text + repeatStr("0", precision - len(digits) + 1) }
+	}
+	ret text + fmtFloatExponent(exponent, upper)
+}
+
+fn fmtFloatGeneral(value:float64, precision:int64, alternate:bool) string
+{
+	if precision < 1 { precision = 1 }
+	exponent = exponentGuess(value)
+	if exponent >= -4 and exponent < precision
+	{
+		fraction = precision - exponent - 1
+		text = fmtFloatFixed(value, fraction, alternate)
+		if !alternate and fmtIndex(text, 46) >= 0
+		{
+			for len(text) > 0 and text[len(text) - 1] == 48 { text = str(strbytes(text), 0, len(text) - 1) }
+			if len(text) > 0 and text[len(text) - 1] == 46 { text = str(strbytes(text), 0, len(text) - 1) }
+		}
+		ret text
+	}
+	text = fmtFloatScientific(value, precision - 1, false, alternate)
+	if !alternate and fmtIndex(text, 46) >= 0
+	{
+		marker = fmtIndex(text, 101)
+		if marker < 0 { marker = fmtIndex(text, 69) }
+		mantissa = str(strbytes(text), 0, marker)
+		exponentText = str(strbytes(text), marker, len(text) - marker)
+		for len(mantissa) > 0 and mantissa[len(mantissa) - 1] == 48 { mantissa = str(strbytes(mantissa), 0, len(mantissa) - 1) }
+		if len(mantissa) > 0 and mantissa[len(mantissa) - 1] == 46 { mantissa = str(strbytes(mantissa), 0, len(mantissa) - 1) }
+		text = mantissa + exponentText
+	}
+	ret text
+}
+
+fn fmtFloatHex(value:float64, precision:int64, upper:bool, alternate:bool) string
+{
+	if value == 0.0
+	{
+		prefix = "0x"
+		marker = "p"
+		if upper
+		{
+			prefix = "0X"
+			marker = "P"
+		}
+		if precision > 0 or alternate { ret prefix + "0." + repeatStr("0", precision) + marker + "+0" }
+		ret prefix + "0" + marker + "+0"
+	}
+	exponent = 0
+	x = value
+	if x >= 1.0
+	{
+		for x >= 2.0
+		{
+			x = x / 2.0
+			exponent += 1
+		}
+	}
+	else
+	{
+		for x < 1.0
+		{
+			x = x * 2.0
+			exponent -= 1
+			if exponent < -1100 { break }
+		}
+	}
+	x = (x - 1.0) * 16.0
+	count = precision
+	if count < 0 { count = 13 }
+	prefix = "0x"
+	if upper { prefix = "0X" }
+	text = prefix + "1"
+	if count > 0 or alternate
+	{
+		text = text + "."
+		for i = 0; i < count; i += 1
+		{
+			// x is non-negative here, so integer conversion is exactly floor(x).
+			digit = int(x)
+			if digit < 0 { digit = 0 }
+			if digit > 15 { digit = 15 }
+			text = text + fmtFloatHexDigit(digit, upper)
+			x = (x - float(digit)) * 16.0
+		}
+		if precision < 0 and !alternate
+		{
+			for len(text) > 0 and text[len(text) - 1] == 48 { text = str(strbytes(text), 0, len(text) - 1) }
+			if text[len(text) - 1] == 46 { text = str(strbytes(text), 0, len(text) - 1) }
+		}
+	}
+	marker = "p"
+	if upper { marker = "P" }
+	exponentSign = "+"
+	exponentValue = exponent
+	if exponentValue < 0
+	{
+		exponentSign = "-"
+		exponentValue = 0 - exponentValue
+	}
+	ret text + marker + exponentSign + toBase(uint(exponentValue), 10, false)
+}
+
+fn fmtEmitFloat(out:[]byte, value:float64, s:FmtSpec)
+{
+	verb = s.verb
+	if verb == 118 { verb = 103 }
+	negative = fmtFloatNegative(value)
+	if negative { value = -value }
+	body = ""
+	if value != value { body = "nan" }
+	else if value == inf(1) { body = "inf" }
+	else if verb == 102
+	{
+		precision = s.prec
+		if precision < 0 { precision = 6 }
+		body = fmtFloatFixed(value, precision, s.alt != 0)
+	}
+	else if verb == 101
+	{
+		precision = s.prec
+		if precision < 0 { precision = 6 }
+		body = fmtFloatScientific(value, precision, false, s.alt != 0)
+	}
+	else if verb == 69
+	{
+		precision = s.prec
+		if precision < 0 { precision = 6 }
+		body = fmtFloatScientific(value, precision, true, s.alt != 0)
+	}
+	else if verb == 97 or verb == 120 { body = fmtFloatHex(value, s.prec, false, s.alt != 0) }
+	else if verb == 65 or verb == 88 { body = fmtFloatHex(value, s.prec, true, s.alt != 0) }
+	else
+	{
+		precision = s.prec
+		if precision < 0 { precision = 6 }
+		body = fmtFloatGeneral(value, precision, s.alt != 0)
+	}
+	sign = ""
+	if negative { sign = "-" }
+	else if s.plus != 0 { sign = "+" }
+	else if s.space != 0 { sign = " " }
+	text = sign + body
+	if s.width > len(text)
+	{
+		pad = s.width - len(text)
+		if s.left != 0
+		{
+			text = text + repeatStr(" ", pad)
+		}
+		else if s.zero != 0
+		{
+			text = sign + repeatStr("0", pad) + body
+		}
+		else
+		{
+			text = repeatStr(" ", pad) + text
+		}
+	}
+	appendStr(out, text)
+}
+
+// These entry points keep compiler-generated .str() calls on the same
+// Meh-owned formatter as format().
+fn fmtIntString(value:int64) string
+{
+	mag = uint(value)
+	if value < 0
+	{
+		// Unsigned subtraction also represents the magnitude of INT64_MIN.
+		mag = 0 - mag
+		ret "-" + toBase(mag, 10, false)
+	}
+	ret toBase(mag, 10, false)
+}
+
+fn fmtUintString(value:uint64) string
+{
+	ret toBase(value, 10, false)
+}
+
+fn fmtFloatString(value:float64) string
+{
+	out = new([]byte)
+	s = newFmtSpec()
+	s.verb = 103
+	fmtEmitFloat(out, value, s)
+	ret str(out, 0, len(out))
+}
+
+// fmtEmitString renders a string, truncating to the precision when given.
+fn fmtEmitString(out:[]byte, text:string, s:FmtSpec)
+{
+	if s.prec >= 0 and s.prec < len(text)
+	{
+		text = str(strbytes(text), 0, s.prec)
+	}
+	fmtPad(out, text, s)
+}
+
+// fmtPad pads text to the spec width with spaces, or zeros when zero-fill is
+// requested (zero-fill is never combined with left alignment in practice).
+fn fmtPad(out:[]byte, text:string, s:FmtSpec)
+{
+	if s.width <= 0 or len(text) >= s.width
+	{
+		appendStr(out, text)
+		ret
+	}
+	pad = s.width - len(text)
+	fill = " "
+	if s.zero != 0
+	{
+		fill = "0"
+	}
+	if s.left != 0
+	{
+		appendStr(out, text)
+		appendStr(out, repeatStr(fill, pad))
+	}
+	else
+	{
+		appendStr(out, repeatStr(fill, pad))
+		appendStr(out, text)
+	}
+}
+
+// fmtParseSpec parses the flags, width, precision and verb of a {:spec}
+// placeholder, mirroring meh_fmt_parse_spec. A width or precision beyond a
+// million is treated as pathological and capped.
+fn fmtParseSpec(content:string) FmtSpec
+{
+	s = newFmtSpec()
+	bs = strbytes(content)
+	n = len(bs)
+	i = 0
+	for i < n
+	{
+		b = int(bs[i])
+		if b == 45
+		{
+			s.left = 1
+			i += 1
+		}
+		else if b == 43
+		{
+			s.plus = 1
+			i += 1
+		}
+		else if b == 32
+		{
+			s.space = 1
+			i += 1
+		}
+		else if b == 48
+		{
+			s.zero = 1
+			i += 1
+		}
+		else if b == 35
+		{
+			s.alt = 1
+			i += 1
+		}
+		else
+		{
+			break
+		}
+	}
+	for i < n and isDigitByte(int(bs[i]))
+	{
+		if s.width < 1000000
+		{
+			s.width = s.width * 10 + digitVal(int(bs[i]))
+			if s.width > 1000000
+			{
+				s.width = 1000000
+			}
+		}
+		i += 1
+	}
+	if i < n and int(bs[i]) == 46
+	{
+		i += 1
+		s.prec = 0
+		for i < n and isDigitByte(int(bs[i]))
+		{
+			if s.prec < 1000000
+			{
+				s.prec = s.prec * 10 + digitVal(int(bs[i]))
+				if s.prec > 1000000
+				{
+					s.prec = 1000000
+				}
+			}
+			i += 1
+		}
+	}
+	if i < n
+	{
+		s.verb = int(bs[i])
+	}
+	ret s
+}
+
+// toBase renders an unsigned value in the given base (10, 16, 8 or 2).
+fn toBase(v:uint64, base:int64, upper:bool) string
+{
+	if v == 0
+	{
+		ret "0"
+	}
+	digits = "0123456789abcdef"
+	if upper
+	{
+		digits = "0123456789ABCDEF"
+	}
+	out = ""
+	for v != 0
+	{
+		d = int(v % uint(base))
+		out = str(strbytes(digits), d, 1) + out
+		v = v / uint(base)
+	}
+	ret out
+}
+
+// repeatStr returns s repeated n times.
+fn repeatStr(s:string, n:int64) string
+{
+	out = ""
+	for i = 0; i < n; i += 1
+	{
+		out = out + s
+	}
+	ret out
+}
+
+// fmtIndex returns the index of byte ch in s, or -1.
+fn fmtIndex(s:string, ch:int64) int64
+{
+	bs = strbytes(s)
+	for i = 0; i < len(bs); i += 1
+	{
+		if int(bs[i]) == ch
+		{
+			ret i
+		}
+	}
+	ret -1
+}
+
+// hasPrefix reports whether s starts with p.
+fn hasPrefix(s:string, p:string) bool
+{
+	sb = strbytes(s)
+	pb = strbytes(p)
+	if len(pb) > len(sb)
+	{
+		ret false
+	}
+	for i = 0; i < len(pb); i += 1
+	{
+		if sb[i] != pb[i]
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// fmtColourNumber parses one decimal indexed-colour value.
+fn fmtColourNumber(value:string) int64, bool
+{
+	if len(value) == 0 { ret 0, false }
+	index = 0
+	bs = strbytes(value)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] < 48 or bs[i] > 57 { ret 0, false }
+		index = index * 10 + int(bs[i]) - 48
+		if index > 255 { ret 0, false }
+	}
+	ret index, true
+}
+
+// fmtTimeToken renders a date or time token ({date}, {time:utc}, {stamp},
+// {logstamp} and friends) against the current clock, or "" when the name is
+// not a time token.
+fn fmtTimeToken(name:string, modifier:string) string
+{
+	utc = modifier == "utc"
+	epoch = now()
+	c = components(epoch)
+	if utc
+	{
+		c = componentsUTC(epoch)
+	}
+	layout = ""
+	if name == "date"
+	{
+		layout = "%a, %d %b %Y %H:%M:%S GMT"
+	}
+	else if name == "tzdate"
+	{
+		layout = "%a, %d %b %Y %H:%M:%S %Z"
+	}
+	else if name == "time"
+	{
+		layout = "%H:%M:%S"
+	}
+	else if name == "year"
+	{
+		layout = "%Y"
+	}
+	else if name == "day"
+	{
+		layout = "%d"
+	}
+	else if name == "month"
+	{
+		layout = "%B"
+	}
+	else if name == "monthnum"
+	{
+		layout = "%m"
+	}
+	else if name == "dow" or name == "dayofweek"
+	{
+		layout = "%A"
+	}
+	else if name == "hour"
+	{
+		layout = "%H"
+	}
+	else if name == "min"
+	{
+		layout = "%M"
+	}
+	else if name == "sec"
+	{
+		layout = "%S"
+	}
+	else if name == "tzname"
+	{
+		layout = "%Z"
+	}
+	if len(layout) > 0
+	{
+		if name == "tzname"
+		{
+			// strftimeBytes leaves %Z literal; a flat offset renders as UTC.
+			off = fmtTzOffset()
+			if off == 0
+			{
+				ret "UTC"
+			}
+			ret ""
+		}
+		b = strftimeBytes(layout, c)
+		ret str(b, 0, len(b))
+	}
+	if name == "tzoffset"
+	{
+		off = fmtTzOffset()
+		sign = "+"
+		if off < 0
+		{
+			sign = "-"
+			off = -off
+		}
+		ret sign + fmtPadZeros((off / 3600).str(), 2) + ":" + fmtPadZeros(((off % 3600) / 60).str(), 2)
+	}
+	if name == "tzsecs"
+	{
+		ret fmtTzOffset().str()
+	}
+	if name == "stamp"
+	{
+		b = strftimeBytes("%Y-%m-%dT%H:%M:%S", c)
+		usec = (nano() / 1000) % 1000000
+		off = fmtTzOffset()
+		sign = "+"
+		if off < 0
+		{
+			sign = "-"
+			off = -off
+		}
+		ret str(b, 0, len(b)) + "." + fmtPadZeros((usec * 1000).str(), 9) + sign + fmtPadZeros((off / 3600).str(), 2) + ":" + fmtPadZeros(((off % 3600) / 60).str(), 2)
+	}
+	if name == "logstamp"
+	{
+		b = strftimeBytes("%a %b %d %H:%M:%S", c)
+		usec = (nano() / 1000) % 1000000
+		ret str(b, 0, len(b)) + "." + fmtPadZeros(usec.str(), 6) + " " + c[0].str()
+	}
+	ret ""
+}
+
+// fmtTzOffset returns the local time's offset from UTC in seconds at the
+// epoch, a coarse approximation used by the offset tokens.
+fn fmtTzOffset() int64
+{
+	lc = components(0)
+	uc = componentsUTC(0)
+	off = (lc[3] - uc[3]) * 3600 + (lc[4] - uc[4]) * 60
+	ret off
+}
+
+// fmtPadZeros left-pads s with zeros to the given width.
+fn fmtPadZeros(s:string, width:int64) string
+{
+	out = s
+	for len(out) < width
+	{
+		out = "0" + out
+	}
+	ret out
+}
+
+// PrintDestinationAnsi reports the print colour policy for a file descriptor.
+fn PrintDestinationAnsi(fd:int64) bool { ret fmtDestinationAnsi(fd) }
+
+// RenderTemplate adapts shared format traversal to host-defined argument values.
+fn RenderTemplate(format:string, count:int64, strip:bool, render:fn (int64, FmtSpec) string) string
+{
+	out = new([]byte)
+	fmtTraverse(out, format, count, strip, fn (target:[]byte, index:int64, spec:FmtSpec)
+	{
+		appendStr(target, render(index, spec))
+	})
+	ret str(out, 0, len(out))
+}
+
+// RenderScalar renders a host scalar with the native format rules.
+fn RenderScalar(kind:string, integer:int64, floating:float64, text:string, spec:FmtSpec, quoted:bool) string
+{
+	out = new([]byte)
+	if kind == "int" { fmtEmitInt(out, integer, spec) }
+	else if kind == "float" { fmtEmitFloat(out, floating, spec) }
+	else if quoted and kind == "string" { fmtEmitQuotedString(out, text) }
+	else { fmtEmitString(out, text, spec) }
+	ret str(out, 0, len(out))
+}
+
+// DefaultFormatSpec returns the default scalar format specification.
+fn DefaultFormatSpec() FmtSpec { ret newFmtSpec() }
+
+// PrintLiteral writes already rendered bytes completely, without interpreting them.
+fn PrintLiteral(fd:int64, text:string)
+{
+	runtimeWriteLiteral(fd, syscallStringData(text), len(text))
+}

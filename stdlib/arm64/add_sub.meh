@@ -1,0 +1,147 @@
+@mod arm64
+
+const ADDImm:int64 = 32
+const ADDSImm:int64 = 33
+const SUBImm:int64 = 34
+const SUBSImm:int64 = 35
+const ADDReg:int64 = 36
+const ADDSReg:int64 = 37
+const SUBReg:int64 = 38
+const SUBSReg:int64 = 39
+const ADDExt:int64 = 40
+const ADDSExt:int64 = 41
+const SUBExt:int64 = 42
+const SUBSExt:int64 = 43
+
+const LSL:int64 = 0
+const LSR:int64 = 1
+const ASR:int64 = 2
+
+const UXTB:int64 = 0
+const UXTH:int64 = 1
+const UXTW:int64 = 2
+const UXTX:int64 = 3
+const SXTB:int64 = 4
+const SXTH:int64 = 5
+const SXTW:int64 = 6
+const SXTX:int64 = 7
+
+fn addSubInstruction(i:Instruction) bool { ret i.opcode >= ADDImm and i.opcode <= SUBSExt }
+
+fn encodeAddSub(i:Instruction) uint32, error
+{
+	if i.rd == nil { ret 0, instructionError("missing destination register") }
+	width = i.rd.width
+	operation = (i.opcode - ADDImm) % 4
+	flags = (operation & 1) != 0
+	immediate = i.opcode <= SUBSImm
+	extended = i.opcode >= ADDExt
+	if !validGPR(i.rd, width, (immediate or extended) and !flags, flags or (!immediate and !extended))
+	{
+		ret 0, instructionError("invalid destination register role or width")
+	}
+	if !validGPR(i.rn, width, immediate or extended, !immediate and !extended)
+	{
+		ret 0, instructionError("invalid first source register role or width")
+	}
+	if i.condition != 0 or i.bit != 0 { ret 0, instructionError("unexpected operand") }
+	word = int64(0)
+	if immediate
+	{
+		if i.rm != nil or i.shiftKind != LSL or i.extension != 0 { ret 0, instructionError("unexpected register or modifier") }
+		if i.immediate < 0 or i.immediate > 4095 { ret 0, instructionError("immediate out of range") }
+		if i.shift != 0 and i.shift != 12 { ret 0, instructionError("invalid immediate shift") }
+		word = 0x11000000 | (i.immediate << 10)
+		if i.shift == 12 { word |= 0x00400000 }
+	}
+	else if extended
+	{
+		if i.immediate != 0 or i.shiftKind != LSL { ret 0, instructionError("unexpected immediate or shift kind") }
+		if i.extension < UXTB or i.extension > SXTX { ret 0, instructionError("invalid extension") }
+		if i.shift < 0 or i.shift > 4 { ret 0, instructionError("invalid extended-register shift") }
+		sourceWidth = int64(32)
+		if width == 64 and (i.extension == UXTX or i.extension == SXTX) { sourceWidth = 64 }
+		if !validGPR(i.rm, sourceWidth, false, true) { ret 0, instructionError("invalid extended source register role or width") }
+		word = 0x0b200000 | (i.rm.number << 16) | (i.extension << 13) | (i.shift << 10)
+	}
+	else
+	{
+		if i.immediate != 0 or i.extension != 0 { ret 0, instructionError("unexpected immediate or extension") }
+		if !validGPR(i.rm, width, false, true) { ret 0, instructionError("invalid shifted source register role or width") }
+		if i.shiftKind < LSL or i.shiftKind > ASR { ret 0, instructionError("invalid arithmetic shift kind") }
+		if i.shift < 0 or i.shift >= width { ret 0, instructionError("shift out of range") }
+		word = 0x0b000000 | (i.shiftKind << 22) | (i.rm.number << 16) | (i.shift << 10)
+	}
+	if width == 64 { word |= 0x80000000 }
+	if flags { word |= 0x20000000 }
+	if (operation & 2) != 0 { word |= 0x40000000 }
+	word |= (i.rn.number << 5) | i.rd.number
+	ret uint32(word), nil
+}
+
+fn decodeAddSub(encoded:uint32) Instruction, error
+{
+	word = int64(encoded)
+	i = new Instruction
+	width = int64(32)
+	if (word & 0x80000000) != 0 { width = 64 }
+	operation = (word >> 29) & 3
+	flags = (operation & 1) != 0
+	if (word & 0x1f800000) == 0x11000000
+	{
+		i.opcode = ADDImm + operation
+		i.immediate = (word >> 10) & 4095
+		if (word & 0x00400000) != 0 { i.shift = 12 }
+		i.rd = decodedGPR(word & 31, width, !flags)
+		i.rn = decodedGPR((word >> 5) & 31, width, true)
+	}
+	else if (word & 0x1fe00000) == 0x0b200000
+	{
+		i.opcode = ADDExt + operation
+		i.extension = (word >> 13) & 7
+		i.shift = (word >> 10) & 7
+		i.rd = decodedGPR(word & 31, width, !flags)
+		i.rn = decodedGPR((word >> 5) & 31, width, true)
+		sourceWidth = int64(32)
+		if width == 64 and (i.extension == UXTX or i.extension == SXTX) { sourceWidth = 64 }
+		i.rm = decodedGPR((word >> 16) & 31, sourceWidth, false)
+	}
+	else if (word & 0x1f200000) == 0x0b000000
+	{
+		i.opcode = ADDReg + operation
+		i.shiftKind = (word >> 22) & 3
+		i.shift = (word >> 10) & 63
+		i.rd = decodedGPR(word & 31, width, false)
+		i.rn = decodedGPR((word >> 5) & 31, width, false)
+		i.rm = decodedGPR((word >> 16) & 31, width, false)
+	}
+	else { ret nil, instructionError("unsupported or reserved encoding") }
+	// Validate reserved shift fields and require lossless decoding.
+	check, err = encodeAddSub(i)
+	if err != nil or check != encoded { ret nil, instructionError("reserved arithmetic encoding") }
+	ret i, nil
+}
+
+fn formatAddSub(i:Instruction) string
+{
+	names = ["add", "adds", "sub", "subs"]
+	text = names[(i.opcode - ADDImm) % 4] + " " + registerName(i.rd) + ", " + registerName(i.rn) + ", "
+	if i.opcode <= SUBSImm
+	{
+		text += "#" + i.immediate.str()
+		if i.shift != 0 { text += ", lsl #" + i.shift.str() }
+		ret text
+	}
+	text += registerName(i.rm)
+	if i.opcode >= ADDExt
+	{
+		extensions = ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"]
+		ret text + ", " + extensions[i.extension] + " #" + i.shift.str()
+	}
+	if i.shiftKind != LSL or i.shift != 0
+	{
+		shifts = ["lsl", "lsr", "asr"]
+		text += ", " + shifts[i.shiftKind] + " #" + i.shift.str()
+	}
+	ret text
+}

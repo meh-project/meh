@@ -1,0 +1,103 @@
+@mod mehc
+@dot os
+@inc test
+
+mut RecordReadFault:string
+mut RecordReadCloses:int64
+mut RecordReadError:error
+mut RecordReadCloseError:error
+
+class CacheRecordReader
+{
+	real:os.File
+	metadataCalls:int64
+	position:int64
+	fn StatInfo() os.FileInfo, error
+	{
+		self.metadataCalls += 1
+		if RecordReadFault == "stat" or (RecordReadFault == "after-stat" and self.metadataCalls == 2)
+		{ ret nil, RecordReadError }
+		info, e = self.real.StatInfo()
+		if e != nil { ret nil, e }
+		if RecordReadFault == "directory" { info.Mode = 0o040755 }
+		if RecordReadFault == "negative" { info.Size = -1 }
+		if RecordReadFault == "changed" and self.metadataCalls == 2 { info.Changed += 1 }
+		ret info, nil
+	}
+	fn read(data:[]byte) int64, error
+	{
+		if RecordReadFault == "read" or RecordReadFault == "read-close" { ret 0, RecordReadError }
+		if RecordReadFault == "early-eof" { ret 0, nil }
+		if RecordReadFault == "oversized" { ret len(data) + 1, nil }
+		if RecordReadFault == "growth" and self.position == 13 { ret 1, nil }
+		if RecordReadFault == "short" and len(data) > 1
+		{
+			one = bytes(1)
+			count, e = self.real.read(one)
+			if count > 0 { data[0] = one[0] }
+			self.position += count
+			ret count, e
+		}
+		count, e = self.real.read(data)
+		self.position += count
+		ret count, e
+	}
+	fn close() error
+	{
+		RecordReadCloses += 1
+		e = self.real.close()
+		if RecordReadFault == "close" or RecordReadFault == "read-close" { ret RecordReadCloseError }
+		ret e
+	}
+}
+
+fn auditRecordOpen(path:string, mode:string) CacheRecordReader, error
+{
+	if RecordReadFault == "open" { ret nil, RecordReadError }
+	f, e = os.Open(path, mode)
+	if e != nil { ret nil, e }
+	reader = new CacheRecordReader; reader.real = f
+	ret reader, nil
+}
+
+fn readerChecks(t:test.Tester, root:string)
+{
+	path = root + "/reader.entry"
+	prepare(path, "readerpayload")
+	RecordReadError = error("injected cache read failure")
+	RecordReadCloseError = error("injected cache close failure")
+	for mode = ["", "short", "open", "stat", "directory", "negative", "read", "early-eof", "oversized", "growth", "after-stat", "changed", "close", "read-close"]
+	{
+		RecordReadFault = mode; RecordReadCloses = 0
+		data, e = readBuildCacheBytes(path, buildCacheRecordDefaultLimit)
+		if mode == "" or mode == "short"
+		{ t.expect(e == nil and str(data) == "readerpayload", "complete and short cache reads retain exact bytes: " + mode) }
+		else { t.expect(e != nil and len(data) == 0, "failed cache acquisition returns no usable bytes: " + mode) }
+		closes:int64 = 1; if mode == "open" { closes = 0 }
+		t.equal(RecordReadCloses, closes, "cache descriptors close exactly once: " + mode)
+		if mode == "open" or mode == "stat" or mode == "read" or mode == "after-stat" or mode == "read-close"
+		{ t.expect(e == RecordReadError, "primary cache I/O error precedes secondary close failure") }
+		if mode == "close" { t.expect(e == RecordReadCloseError, "cache close errors invalidate otherwise complete reads") }
+	}
+	RecordReadFault = ""
+}
+
+fn recordLimitChecks(t:test.Tester, root:string)
+{
+	path = root + "/limit.entry"
+	old = makeRecord("old limit"); incoming = makeRecord("new limit")
+	encoded, e = encodeBuildCacheRecord(incoming); must(e == nil)
+	for limit = [-1, 0, len(encoded) - 1, len(encoded), len(encoded) + 1, buildCacheRecordMaxLimit, buildCacheRecordMaxLimit + 1]
+	{
+		resetFault(0); must(writeBuildCacheRecord(path, old, buildCacheRecordDefaultLimit))
+		resetFault(0)
+		expected = limit >= len(encoded) and limit <= buildCacheRecordMaxLimit
+		t.expect(writeBuildCacheRecord(path, incoming, limit) == expected, "publication obeys complete encoded size and the maximum limit")
+		wanted = old; if expected { wanted = incoming }
+		t.expect(sameRecord(readBuildCacheRecord(path, wanted.identity, buildCacheRecordDefaultLimit), wanted), "a declined record retains the previous complete entry")
+		if !expected { t.expect(Creates == 0 and Renames == 0, "an invalid or insufficient limit cannot stage or publish bytes") }
+		selected = readBuildCacheRecord(path, incoming.identity, limit)
+		t.expect((selected != nil) == expected, "reader and writer use the same inclusive limit")
+	}
+	resetFault(0)
+}

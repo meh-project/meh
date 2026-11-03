@@ -1,0 +1,559 @@
+@mod compiler
+@dot syntax
+
+// Classify types available without argument analysis or generic instantiation.
+// Signature queries never analyse or rewrite an expression to obtain its type.
+fn scalarDeferInitializerType(n:Node, active:map[string]ScalarDeferBinding, a:Analyzer) SType
+{
+	if n.kind == N.Co { ret new SType(TK.Int, 64, "") }
+	if n.kind == N.Lambda
+	{
+		params = new([]string)
+		for parameter = n.extra
+		{
+			typeName = ""
+			if len(parameter.parts) > 0 { typeName = a.fnTypeKey(a.typeFromName(parameter.parts[0].text)) }
+			append(params, typeName)
+		}
+		results = new([]string)
+		for result = n.more { append(results, fnValueResultKey(a, result.text, n.extra, true)) }
+		ret new SType(TK.Interface, 0, encodeFnType(params, results))
+	}
+	if n.kind == N.IntLit { ret new SType(TK.Int, 64, "") }
+	if n.kind == N.FloatLit { ret new SType(TK.Float, 64, "") }
+	if n.kind == N.RuneLit { ret new SType(TK.Int, 32, "") }
+	if n.kind == N.BoolLit { ret makeType(TK.Bool) }
+	if n.kind == N.StringLit { ret makeType(TK.Str) }
+	if n.kind == N.NilLit { ret makeType(TK.Nil) }
+	if n.kind == N.List
+	{
+		if len(n.parts) == 0 { ret nil }
+		if scalarDeferCoroutineOrigin(n.parts[0], active) != nil { ret nil }
+		element = scalarDeferInitializerType(n.parts[0], active, a)
+		if element == nil or element.nullable or element.ownership != "" { ret nil }
+		plainRecord = false
+		classReference = false
+		taggedVariant = false
+		if element.kind == TK.Struct
+		{
+			info = a.structs[element.name]
+			plainRecord = info != nil and !info.isClass and !info.isVariant
+			classReference = info != nil and info.isClass
+			taggedVariant = info != nil and info.isVariant
+		}
+		errorValue = element.kind == TK.Err
+		if element.kind != TK.Bool and !isNumeric(element) and element.kind != TK.Str and element.kind != TK.Interface and element.kind != TK.List and
+			!plainRecord and !classReference and !errorValue and !taggedVariant { ret nil }
+		key = a.typeKey(element)
+		// Exact primitive, string, interface, nested-list, plain-record,
+		// class-reference, error and tagged-variant facts need no contextual
+		// conversions. Leave mixed aggregate literals to ordinary expression
+		// analysis.
+		for i = 1; i < len(n.parts); i += 1
+		{
+			if scalarDeferCoroutineOrigin(n.parts[i], active) != nil { ret nil }
+			item = scalarDeferInitializerType(n.parts[i], active, a)
+			if item == nil or item.nullable or item.ownership != "" or a.typeKey(item) != key { ret nil }
+			if plainRecord or classReference
+			{
+				if item.kind != TK.Struct { ret nil }
+				itemInfo = a.structs[item.name]
+				if itemInfo == nil or itemInfo.isVariant or itemInfo.isClass != classReference { ret nil }
+			}
+			if taggedVariant
+			{
+				if item.kind != TK.Struct { ret nil }
+				itemInfo = a.structs[item.name]
+				if itemInfo == nil or !itemInfo.isVariant { ret nil }
+			}
+		}
+		ret new SType(TK.List, 0, "list:" + key)
+	}
+	if n.kind == N.New and len(n.extra) > 0
+	{
+		t = a.typeFromName(n.extra[0].text)
+		if t.kind != TK.Invalid { ret t }
+	}
+	if n.kind == N.MatchExpr
+	{
+		if a.matchHasResultPattern(n) { ret scalarDeferResultMatchType(n, active, a) }
+		resultType:SType = nil
+		for arm = n.extra
+		{
+			if arm.text == "type" or len(arm.more) != 1 { ret nil }
+			armType = scalarDeferInitializerType(arm.more[0], active, a)
+			if armType == nil or armType.kind == TK.Invalid { ret nil }
+			if resultType == nil { resultType = armType }
+			else if a.typeKey(resultType) != a.typeKey(armType)
+			{
+				// Match analysis uses the first arm as the result type and permits
+				// scalar conversions and interface upcasts into it. These assignability
+				// cases inspect types only and do not rewrite aggregate literals.
+				assignable = isNumeric(resultType) and isNumeric(armType)
+				if resultType.kind == TK.Interface and (armType.kind == TK.Struct or armType.kind == TK.Interface or armType.kind == TK.Nil) { assignable = true }
+				if !assignable or !a.assignable(resultType, armType, arm.more[0]) { ret nil }
+			}
+		}
+		ret resultType
+	}
+	if n.kind == N.Name
+	{
+		if n.boundGlobal != ""
+		{
+			global = a.globals[n.boundGlobal]
+			if global != nil { ret global.typ }
+			ret nil
+		}
+		local = active[n.text]
+		if local != nil { ret local.valueType }
+		key = a.constantKey(n.text, a.curModule)
+		constant = a.consts[key]
+		owner = a.constModules[key]
+		if constant != nil and !a.primaryBindingHidden(owner)
+		{
+			if a.moduleBindingVisible(owner) { ret constant.typ }
+			ret nil
+		}
+		key = a.globalKey(n.text, a.curModule)
+		global = a.globals[key]
+		owner = a.globalModules[key]
+		if global != nil and !a.globalBindingHidden(owner)
+		{
+			if a.moduleBindingVisible(owner) { ret global.typ }
+			ret nil
+		}
+		if a.enums[n.text] != nil { ret nil }
+		functionName = a.directCallName(n.text)
+		sig = a.functions[functionName]
+		if sig != nil and len(sig.typeParams) == 0 and a.directCallAccessError(functionName, sig) == ""
+		{
+			// Ordinary name analysis resolves this encoding and synthesises
+			// the callback interface later; preflight only retains type facts.
+			ret new SType(TK.Interface, 0, a.functionSignatureTypeKey(sig))
+		}
+		ret nil
+	}
+	if n.kind == N.Call
+	{
+		if n.text == "error" and len(n.parts) == 1 and active[n.text] == nil and a.visibleGlobalCallback(n.text) == nil
+		{
+			argument = scalarDeferInitializerType(n.parts[0], active, a)
+			if argument != nil and argument.kind == TK.Str { ret makeType(TK.Err) }
+			ret nil
+		}
+		if (n.text == "move" or n.text == "take") and len(n.parts) == 1
+		{
+			argument = n.parts[0]
+			for argument.kind == N.Group and len(argument.parts) == 1 { argument = argument.parts[0] }
+			if argument.kind == N.Name
+			{
+				local = active[argument.text]
+				if local != nil { ret local.valueType }
+			}
+			ret nil
+		}
+		if n.text == "len" and len(n.parts) == 1
+		{
+			if active[n.text] != nil or a.visibleGlobalCallback(n.text) != nil { ret nil }
+			ret new SType(TK.Int, 64, "")
+		}
+		if hasEarlyBuiltinCallPrecedence(n.text) { ret nil }
+		local = active[n.text]
+		if local != nil
+		{
+			if local.valueType != nil { ret scalarDeferFnValueResult(local.valueType.name, a) }
+			ret nil
+		}
+		global = a.visibleGlobalCallback(n.text)
+		if global != nil { ret scalarDeferFnValueResult(global.typ.name, a) }
+	}
+	if n.kind == N.Call and isNumericTypeName(n.text) and len(n.parts) == 1
+	{
+		// Numeric conversions have a fixed result type. Visible function-value
+		// bindings shadow these built-ins in the ordinary call analyser.
+		if active[n.text] != nil { ret nil }
+		if a.visibleGlobalCallback(n.text) != nil { ret nil }
+		operand = scalarDeferInitializerType(n.parts[0], active, a)
+		if operand != nil and (isNumeric(operand) or operand.kind == TK.Bool or operand.kind == TK.Str) { ret numericConversionType(n.text) }
+		ret nil
+	}
+	if n.kind == N.Call
+	{
+		if active[n.text] != nil or a.visibleGlobalCallback(n.text) != nil or hasBuiltinCallPrecedence(n.text) { ret nil }
+		name = a.directCallName(n.text)
+		sig = a.functions[name]
+		if sig == nil or a.directCallAccessError(name, sig) != "" { ret nil }
+		if len(sig.typeParams) > 0 { ret scalarDeferGenericResult(sig, n.parts, n.extra, active, a, false) }
+		if len(sig.results) != 1 { ret nil }
+		ret sig.results[0]
+	}
+	if n.kind == N.CallIndirect and len(n.parts) == 1
+	{
+		callee = scalarDeferInitializerType(n.parts[0], active, a)
+		if callee != nil { ret scalarDeferFnValueResult(callee.name, a) }
+		ret nil
+	}
+	if n.kind == N.Member and len(n.parts) == 1
+	{
+		base = n.parts[0]
+		// Namespace member analysis has separate visibility rules. Do not
+		// reinterpret a loaded namespace as a same-spelled global receiver.
+		if base.kind == N.Name and active[base.text] == nil and
+			(base.text == a.moduleName or a.moduleLoaded(base.text)) { ret nil }
+		object = scalarDeferInitializerType(base, active, a)
+		if object != nil { ret a.receiverFieldType(object, n.text) }
+		ret nil
+	}
+	if n.kind == N.Index and len(n.parts) == 2 and n.text2 == ""
+	{
+		object = scalarDeferInitializerType(n.parts[0], active, a)
+		if object == nil { ret nil }
+		if object.kind == TK.List { ret a.typeFromName(listElementType(object)) }
+		if object.kind == TK.Map { ret a.typeFromName(mapValueType(object)) }
+		if object.kind == TK.Str { ret new SType(TK.UInt, 8, "") }
+		ret nil
+	}
+	if (n.kind == N.Slice or (n.kind == N.ColonSubscript and n.text2 == "")) and len(n.parts) > 2
+	{
+		object = scalarDeferInitializerType(n.parts[0], active, a)
+		if object != nil and (object.kind == TK.List or object.kind == TK.Str) { ret object }
+		ret nil
+	}
+	if n.kind == N.Recv and len(n.parts) == 1
+	{
+		channel = scalarDeferInitializerType(n.parts[0], active, a)
+		if channel == nil or channel.kind != TK.Chan { ret nil }
+		element = a.typeFromName(chanElementType(channel))
+		if element.kind != TK.Invalid { ret element }
+		ret nil
+	}
+	if n.kind == N.MemberCall and len(n.parts) == 1 and n.parts[0].kind != N.Name
+	{
+		object = scalarDeferInitializerType(n.parts[0], active, a)
+		if object == nil { ret nil }
+		if n.text == "len" and len(n.extra) == 0 and object.kind == TK.Str
+		{
+			ret new SType(TK.Int, 64, "")
+		}
+		if n.text == "str"
+		{
+			if object.kind == TK.Str or object.kind == TK.Err or object.kind == TK.Bool or isNumeric(object) { ret makeType(TK.Str) }
+			ret nil
+		}
+		if n.text == "deinit" { ret nil }
+		fieldType = a.receiverFunctionFieldType(object, n.text)
+		if fieldType != nil { ret scalarDeferFnValueResult(fieldType.name, a) }
+		sig = a.receiverMethodSignature(object, n.text)
+		if sig == nil or len(sig.typeParams) > 0 or len(sig.results) != 1 { ret nil }
+		ret sig.results[0]
+	}
+	if n.kind == N.MemberCall and len(n.parts) == 1 and n.parts[0].kind == N.Name
+	{
+		module = n.parts[0].text
+		local = active[module]
+		if local != nil
+		{
+			if n.text == "len" and len(n.extra) == 0 and local.valueType != nil and local.valueType.kind == TK.Str
+			{
+				ret new SType(TK.Int, 64, "")
+			}
+			if n.text == "str"
+			{
+				object = local.valueType
+				if object != nil and (object.kind == TK.Str or object.kind == TK.Err or object.kind == TK.Bool or isNumeric(object)) { ret makeType(TK.Str) }
+				ret nil
+			}
+			if n.text == "deinit" { ret nil }
+		}
+		if module == "build" or n.text == "str" or n.text == "deinit" { ret nil }
+		if module == "os" and n.text == "Progname" { ret nil }
+		info = a.structs[module]
+		if info != nil and info.isVariant
+		{
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				caseInfo = info.variantCases[i]
+				if caseInfo.name != n.text { continue }
+				if len(caseInfo.fields) != len(n.extra) { ret nil }
+				for j = 0; j < len(caseInfo.fields); j += 1
+				{
+					actual = scalarDeferInitializerType(n.extra[j], active, a)
+					if actual == nil or a.typeKey(actual) != a.typeKey(caseInfo.fields[j].typ) { ret nil }
+				}
+				ret new SType(TK.Struct, 0, module)
+			}
+			ret nil
+		}
+		sig:FnSig = nil
+		if local != nil
+		{
+			if local.valueType != nil
+			{
+				fieldType = a.receiverFunctionFieldType(local.valueType, n.text)
+				if fieldType != nil { ret scalarDeferFnValueResult(fieldType.name, a) }
+				sig = a.receiverMethodSignature(local.valueType, n.text)
+			}
+		}
+		else
+		{
+			sig = a.moduleCallSignature(module, n.text)
+			if sig != nil
+			{
+				if a.isLowerFirst(n.text) and !a.canTestAccess(module) { ret nil }
+				if len(sig.typeParams) > 0
+				{
+					typeArgs = new([]Node)
+					ret scalarDeferGenericResult(sig, n.extra, typeArgs, active, a, true)
+				}
+			}
+			else
+			{
+				// A recognised namespace with no function is an error, even if
+				// a same-spelled global could otherwise supply a receiver type.
+				if a.functions[module + "." + n.text] == nil and
+					(module == a.moduleName or a.moduleLoaded(module)) { ret nil }
+				object = scalarDeferInitializerType(n.parts[0], active, a)
+				if object != nil
+				{
+					fieldType = a.receiverFunctionFieldType(object, n.text)
+					if fieldType != nil { ret scalarDeferFnValueResult(fieldType.name, a) }
+					sig = a.receiverMethodSignature(object, n.text)
+				}
+			}
+		}
+		if sig == nil or len(sig.typeParams) > 0 or len(sig.results) != 1 { ret nil }
+		ret sig.results[0]
+	}
+	if n.kind == N.Group and len(n.parts) == 1 { ret scalarDeferInitializerType(n.parts[0], active, a) }
+	if n.kind == N.Unary and len(n.parts) == 1
+	{
+		operand = scalarDeferInitializerType(n.parts[0], active, a)
+		if operand == nil { ret nil }
+		ret scalarUnaryResult(n.text, operand)
+	}
+	if n.kind == N.Binary and len(n.parts) == 2
+	{
+		left = scalarDeferInitializerType(n.parts[0], active, a)
+		right = scalarDeferInitializerType(n.parts[1], active, a)
+		if left == nil or right == nil { ret nil }
+		if n.text == "and" or n.text == "or"
+		{
+			if left.kind == TK.Bool and right.kind == TK.Bool { ret makeType(TK.Bool) }
+			ret nil
+		}
+		comparison = scalarComparisonOperator(n.text)
+		if comparison and left.kind == TK.Bool and right.kind == TK.Bool { ret makeType(TK.Bool) }
+		if comparison and left.kind == TK.Str and right.kind == TK.Str { ret makeType(TK.Bool) }
+		if !comparison and !scalarBitwiseOperator(n.text) and n.text != "+" and n.text != "-" and
+			n.text != "*" and n.text != "/" and n.text != "%" { ret nil }
+		if n.text == "+" and left.kind == TK.Str and right.kind == TK.Str { ret makeType(TK.Str) }
+		result = a.scalarNumericBinaryResult(n, left, right)
+		if comparison and result.kind != TK.Invalid { ret makeType(TK.Bool) }
+		ret result
+	}
+	ret nil
+}
+
+// Result-match expressions bind the value or error in each arm. This preflight
+// path handles direct calls whose signature and explicit type arguments are
+// already available; it does not analyse or rewrite the call.
+fn scalarDeferResultMatchType(n:Node, active:map[string]ScalarDeferBinding, a:Analyzer) SType
+{
+	if len(n.parts) != 1 { ret nil }
+	call = n.parts[0]
+	callArgs:[]Node
+	sig:FnSig = nil
+	moduleCall = false
+	if call.kind == N.Call
+	{
+		if active[call.text] != nil or a.visibleGlobalCallback(call.text) != nil or
+			hasEarlyBuiltinCallPrecedence(call.text) or hasBuiltinCallPrecedence(call.text) { ret nil }
+		name = a.directCallName(call.text)
+		sig = a.functions[name]
+		if sig == nil or a.directCallAccessError(name, sig) != "" { ret nil }
+		callArgs = call.parts
+	}
+	else if call.kind == N.MemberCall and len(call.parts) == 1
+	{
+		if call.parts[0].kind == N.Name and active[call.parts[0].text] == nil and
+			(call.parts[0].text == a.moduleName or a.moduleLoaded(call.parts[0].text))
+		{
+			module = call.parts[0].text
+			sig = a.moduleCallSignature(module, call.text)
+			if sig == nil or (a.isLowerFirst(call.text) and !a.canTestAccess(module)) { ret nil }
+			callArgs = call.extra
+			moduleCall = true
+		}
+		else
+		{
+			receiver = scalarDeferInitializerType(call.parts[0], active, a)
+			if receiver == nil { ret nil }
+			sig = a.receiverMethodSignature(receiver, call.text)
+			if sig == nil { ret nil }
+			callArgs = call.extra
+		}
+	}
+	else { ret nil }
+	if len(sig.results) != 2 or sig.results[1].kind != TK.Err { ret nil }
+	resultType = sig.results[0]
+	if len(sig.typeParams) > 0
+	{
+		if call.kind != N.Call and !moduleCall { ret nil }
+		if len(sig.resultNames) == 0 { ret nil }
+		probe = new FnSig
+		probe.typeParams = sig.typeParams
+		probe.paramNames = sig.paramNames
+		probe.resultNames = new([]string)
+		append(probe.resultNames, sig.resultNames[0])
+		typeArgs:[]Node
+		if call.kind == N.Call { typeArgs = call.extra }
+		resultType = scalarDeferGenericResult(probe, callArgs, typeArgs, active, a, moduleCall)
+		if resultType == nil { ret nil }
+	}
+	else if call.kind == N.Call and len(call.extra) > 0 { ret nil }
+	if !sigVariadic(sig) and len(callArgs) != len(sig.paramNames) { ret nil }
+	if sigVariadic(sig) and len(callArgs) < sigFixedParamCount(sig) { ret nil }
+
+	armResultType:SType = nil
+	for arm = n.extra
+	{
+		if (arm.text != "OK" and arm.text != "Err") or len(arm.more) != 1 or len(arm.parts) == 0 { ret nil }
+		binding = arm.parts[0].text
+		if arm.text == "Err" and len(arm.parts) > 1 and binding == "_" { binding = arm.parts[1].text }
+		bindingType = resultType
+		if arm.text == "Err" { bindingType = sig.results[1] }
+		scoped = new(map[string]ScalarDeferBinding)
+		for name, value = active { scoped[name] = value }
+		if binding != "_"
+		{
+			local = new ScalarDeferBinding(nil, false, 0)
+			local.valueType = bindingType
+			scoped[binding] = local
+		}
+		armType = scalarDeferInitializerType(arm.more[0], scoped, a)
+		if armType == nil or armType.kind == TK.Invalid { ret nil }
+		if armResultType == nil { armResultType = armType }
+		else if armResultType.kind == TK.Nil
+		{
+			armType.nullable = true
+			if !a.scalarDeferNullableTypeSupported(armType) { ret nil }
+			armResultType = armType
+		}
+		else if armType.kind == TK.Nil
+		{
+			armResultType.nullable = true
+			if !a.scalarDeferNullableTypeSupported(armResultType) { ret nil }
+		}
+		else if a.typeKey(armResultType) != a.typeKey(armType)
+		{
+			// Result-pattern match analysis keeps the first arm's type and
+			// permits numeric conversions into it, just like ordinary matches.
+			if !isNumeric(armResultType) or !isNumeric(armType) or !a.assignable(armResultType, armType, arm.more[0]) { ret nil }
+		}
+		else if armType.nullable { armResultType.nullable = true }
+	}
+	ret armResultType
+}
+
+// Resolve result-pattern binding types without analysing call arguments.
+// Defer lowering runs before ordinary statement analysis, so loop locals may
+// not yet exist in the analyser's scopes.
+fn scalarDeferMatchResultTypes(call:Node, active:map[string]ScalarDeferBinding, a:Analyzer) []SType
+{
+	for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+	results:[]SType = nil
+	sig:FnSig = nil
+	callArgs:[]Node
+	typeArgs:[]Node
+	moduleCall = false
+	if call.kind == N.Call
+	{
+		local = active[call.text]
+		if local != nil and local.valueType != nil and StrHasPrefix(local.valueType.name, "fn:")
+		{
+			ret scalarDeferFnResultTypes(local.valueType.name, a)
+		}
+		global = a.visibleGlobalCallback(call.text)
+		if global != nil { ret scalarDeferFnResultTypes(global.typ.name, a) }
+		if hasEarlyBuiltinCallPrecedence(call.text) or hasBuiltinCallPrecedence(call.text) { ret new([]SType) }
+		name = a.directCallName(call.text)
+		sig = a.functions[name]
+		if sig == nil or a.directCallAccessError(name, sig) != "" { ret new([]SType) }
+		callArgs = call.parts
+		typeArgs = call.extra
+	}
+	else if call.kind == N.MemberCall and len(call.parts) == 1
+	{
+		if call.parts[0].kind == N.Name and active[call.parts[0].text] == nil and
+			(call.parts[0].text == a.moduleName or a.moduleLoaded(call.parts[0].text))
+		{
+			sig = a.moduleCallSignature(call.parts[0].text, call.text)
+			if sig == nil { ret new([]SType) }
+			callArgs = call.extra
+			moduleCall = true
+		}
+		else
+		{
+			receiver = scalarDeferInitializerType(call.parts[0], active, a)
+			if receiver == nil { ret new([]SType) }
+			sig = a.receiverMethodSignature(receiver, call.text)
+			if sig == nil { ret new([]SType) }
+			callArgs = call.extra
+		}
+	}
+	else if call.kind == N.CallIndirect and len(call.parts) == 1
+	{
+		callee = scalarDeferInitializerType(call.parts[0], active, a)
+		if callee != nil and StrHasPrefix(callee.name, "fn:") { ret scalarDeferFnResultTypes(callee.name, a) }
+		ret new([]SType)
+	}
+	else { ret new([]SType) }
+	if len(sig.typeParams) > 0
+	{
+		if call.kind != N.Call and !moduleCall or len(sig.resultNames) != 2 { ret new([]SType) }
+		probe = new FnSig
+		probe.typeParams = sig.typeParams
+		probe.paramNames = sig.paramNames
+		probe.resultNames = new([]string)
+		append(probe.resultNames, sig.resultNames[0])
+		valueType = scalarDeferGenericResult(probe, callArgs, typeArgs, active, a, moduleCall)
+		if valueType == nil { ret new([]SType) }
+		append(results, valueType)
+		append(results, a.typeFromName(sig.resultNames[1]))
+		ret results
+	}
+	ret sig.results
+}
+
+fn scalarDeferFnResultTypes(fnType:string, a:Analyzer) []SType
+{
+	results = new([]SType)
+	if !StrHasPrefix(fnType, "fn:") { ret results }
+	for name = fnTypeResultNames(fnType)
+	{
+		if name == "bool" { append(results, makeType(TK.Bool)); continue }
+		if isNumericTypeName(name) { append(results, numericConversionType(name)); continue }
+		t = a.typeFromName(name)
+		if t.kind == TK.Invalid { ret new([]SType) }
+		append(results, t)
+	}
+	ret results
+}
+
+fn scalarDeferFnValueResult(fnType:string, a:Analyzer) SType
+{
+	if !StrHasPrefix(fnType, "fn:") { ret nil }
+	results = fnTypeResultNames(fnType)
+	if len(results) != 1 { ret nil }
+	if results[0] == "bool" { ret makeType(TK.Bool) }
+	if isNumericTypeName(results[0]) { ret numericConversionType(results[0]) }
+	resultType = a.typeFromName(results[0])
+	if resultType.kind == TK.Str and a.scalarDeferTypeSupported(a.typeKey(resultType)) { ret resultType }
+	if resultType.kind == TK.Interface and resultType.ownership == "" and a.scalarDeferTypeSupported(a.typeKey(resultType)) { ret resultType }
+	if resultType.kind == TK.Struct and resultType.ownership == ""
+	{
+		info = a.structs[resultType.name]
+		if info != nil and info.isClass and a.scalarDeferTypeSupported(a.typeKey(resultType)) { ret resultType }
+	}
+	ret nil
+}

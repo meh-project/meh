@@ -1,0 +1,99 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64SimpleLocalCallArgumentsCode(n:Node, sig:FnSig, s:Arm64State) Arm64Code
+{
+	if sig == nil or n.kind != N.Call or n.text == "" or len(n.parts) == 0 or len(n.parts) > 8 or
+		arm64CExtern(sig) or arm64MehABIExtern(sig) or len(n.parts) != len(sig.params) or s.functions[n.text] == nil { ret new Arm64Code }
+	code = new Arm64Code
+	for i = 0; i < len(n.parts); i += 1
+	{
+		argument = n.parts[i]; parameter = sig.params[i]
+		if !arm64IntegerType(parameter) { ret new Arm64Code }
+		if argument.kind == N.IntLit
+		{
+			if parameter.width != 64 or !arm64CanPassArgument(parameter, argument, s) { ret new Arm64Code }
+			instructions, err = arm64ConstantInstructions(argument.value, i)
+			if err != nil { s.error = err.str(); ret new Arm64Code }
+			arm64CodeAppend(code, arm64CodeInstructions(instructions)); continue
+		}
+		if argument.kind != N.Name { ret new Arm64Code }
+		t = arm64LocalNodeType(argument, s)
+		if t == nil or t.kind != parameter.kind or t.width != parameter.width { ret new Arm64Code }
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(i, 64), arm64.SP(64), arm64Slot(s, argument.text) * 8, s))
+	}
+	ret code
+}
+
+fn arm64DirectCallCode(n:Node, s:Arm64State, depth:int64, discard:bool) Arm64Code
+{
+	ret arm64DirectCallDispositionCode(n, s, depth, discard, false)
+}
+
+fn arm64DirectCallDispositionCode(n:Node, s:Arm64State, depth:int64, discard:bool, borrowReturn:bool) Arm64Code
+{
+	sig = s.signatures[n.text]
+	if !discard or (sig != nil and len(sig.results) == 0)
+	{
+		inlined, ok = arm64TryInlineScalarCallCode(n, sig, s, depth)
+		if ok { ret inlined }
+	}
+	code = arm64SimpleLocalCallArgumentsCode(n, sig, s)
+	if len(code.parts) == 0 { code = arm64DirectArgumentsCode(n, s, depth) }
+	if len(s.error) > 0 { ret new Arm64Code }
+	if len(sig.results) > 1 or (!discard and len(sig.results) != 1)
+	{
+		s.error = "multi-result call must be assigned directly in the Darwin/arm64 backend"
+		ret new Arm64Code
+	}
+	wideResult = len(sig.results) == 1 and arm64WideTupleWords(sig.results[0]) > 0
+	resultBase = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+	if wideResult and arm64IndirectResults(sig.results) { arm64CodeAppend(code, arm64StackAddressCode(8, resultBase, s)) }
+	arm64CodeAppend(code, arm64CallCode(arm64Symbol(n.text, sig, s.primaryModule)))
+	arm64CodeAppend(code, arm64CleanupBorrowedStringArgumentsCode(arm64DirectCallPartArguments(n, s), sig, s, depth, 0))
+	if wideResult
+	{
+		if !arm64IndirectResults(sig.results) { arm64CodeAppend(code, arm64CallResultRegistersCode(sig.results, resultBase, true, s)) }
+		owners = arm64BorrowedArgumentOwners(arm64DirectCallPartArguments(n, s), sig, s, depth, 0)
+		arm64CodeAppend(code, arm64ForgetCallResultRootsCode(sig, owners.protectResult, depth, s))
+		arm64CodeAppend(code, arm64StackAddressCode(0, resultBase, s)); ret code
+	}
+	largeResult = arm64CExtern(sig) and len(sig.results) == 1 and arm64CRecordLarge(sig.results[0], s)
+	if largeResult { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), arm64CRecordResultOffset(s, depth), s)) }
+	if largeResult and arm64CRecordPacked(sig.results[0], s) { arm64CodeAppend(code, arm64CRecordPackedResultCode(sig.results[0], s, depth)) }
+	if !discard and arm64CExtern(sig) and !largeResult
+	{
+		if arm64CRecordSupported(sig.results[0], s) { arm64CodeAppend(code, arm64CRecordResultCode(sig.results[0], (s.scratchBase + (depth + 1) * s.scratchStride) * 8, s)) }
+		else { arm64CodeAppend(code, arm64CResultCode(sig.results[0], s)) }
+	}
+	if arm64CExtern(sig)
+	{
+		preserveResult = len(sig.results) == 1 and (!discard or largeResult)
+		if len(sig.results) == 1 and !borrowReturn and arm64CResultAcquired(sig, 0, s)
+		{
+			if arm64InterfaceReferenceType(sig.results[0], s) { arm64CodeAppend(code, arm64RetainInterfaceCode(s, depth + 1)) }
+			else if arm64ClassType(sig.results[0], s) { arm64CodeAppend(code, arm64RetainClassCode(s, depth + 1)) }
+			else { arm64CodeAppend(code, arm64RetainCollectionCode(sig.results[0], s, depth + 1)) }
+		}
+		if largeResult { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), arm64CRecordResultOffset(s, depth), s)) }
+		if preserveResult and !borrowReturn
+		{
+			arm64CodeAppend(code, arm64CallResultRegistersCode(sig.results, resultBase, true, s))
+			arm64CodeAppend(code, arm64RegisterCallResultRootsCode(arm64CArgumentOwners(sig, s, depth), sig, resultBase, depth, s))
+			arm64CodeAppend(code, arm64CallResultRegistersCode(sig.results, resultBase, false, s))
+		}
+		arm64CodeAppend(code, arm64CleanupCCallArgumentsDispositionCode(sig, s, depth, preserveResult, preserveResult and !borrowReturn))
+	}
+	if len(sig.results) == 1 and !borrowReturn and (!arm64CExtern(sig) or !discard or largeResult)
+	{
+		owners = arm64BorrowedArgumentOwners(arm64DirectCallPartArguments(n, s), sig, s, depth, 0)
+		if len(arm64CallResultCancellationOwners(sig, resultBase, owners.protectResult, s).offsets) > 0 and s.cancellationTemporaryStride > 0
+		{
+			arm64CodeAppend(code, arm64ForgetCallResultRootsCode(sig, owners.protectResult, depth, s))
+			arm64CodeAppend(code, arm64CallResultRegistersCode(sig.results, resultBase, false, s))
+		}
+	}
+	if !discard { arm64CodeAppend(code, arm64NormaliseCode(sig.results[0])) }
+	ret code
+}

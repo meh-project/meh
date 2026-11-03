@@ -1,0 +1,212 @@
+@inc os
+@inc strings
+@inc json
+
+fn auditManifestKey(item:json.JsonValue) string
+{
+	parts = new([]string)
+	for field = ["name", "module", "params", "results", "runtime", "release", "native", "declare"]
+	{
+		append(parts, json.Marshal(item.Get(field)))
+	}
+	ret strings.Join(parts, "|||MEH-KEY|||")
+}
+
+fn loadAuditManifest(path:string) json.JsonValue, error
+{
+	value, e = readJson(path)
+	if e != nil { ret json.NewNull(), error(path + ": " + e.str()) }
+	if !value.IsArray() { ret json.NewNull(), error(path + ": manifest must be an array") }
+	ret value, nil
+}
+
+fn isNativeRuntime(item:json.JsonValue) bool
+{
+	ret boolValue(item, "native") and strings.HasPrefix(item.Get("runtime").Str(), "meh_")
+}
+
+fn collectAuditFiles(path:string, out:[]string)
+{
+	if os.Isdir(path)
+	{
+		entries, e = os.Readdir(path)
+		if e != nil { ret }
+		for entry = entries { collectAuditFiles(os.PathJoin(path, entry), out) }
+		ret
+	}
+	if !os.Isreg(path) { ret }
+	for suffix = [".o", ".a", ".so", ".dylib"] { if strings.HasSuffix(path, suffix) { ret } }
+	append(out, path)
+}
+
+fn countAuditConsumers(root:string, symbol:string) int64, string
+{
+	files = new([]string)
+	for directory = ["mehc", "stdlib", "tests", "scripts"]
+	{
+		collectAuditFiles(os.PathJoin(root, directory), files)
+	}
+	collectAuditFiles(os.PathJoin(bootstrapRoot(root), "v0"), files)
+	count:int64 = 0
+	names = new([]string)
+	for path = files
+	{
+		text, e = os.Readfile(path)
+		if e != nil { continue }
+		hits = strings.Count(text, symbol)
+		if hits > 0
+		{
+			count += hits
+			append(names, path)
+		}
+	}
+	ret count, strings.Join(names, ",")
+}
+
+fn runtimeDefinitions(source:string, symbol:string) int64
+{
+	count:int64 = 0
+	pos:int64 = 0
+	for
+	{
+		at = strings.IndexOf(str(strbytes(source), pos, len(source) - pos), symbol)
+		if at < 0 { break }
+		at += pos
+		after = at + len(symbol)
+		rest = str(strbytes(source), after, len(source) - after)
+		open = strings.IndexOf(rest, "(")
+		semi = strings.IndexOf(rest, ";")
+		brace = strings.IndexOf(rest, "{")
+		if open >= 0 and brace >= 0 and (semi < 0 or brace < semi) { count += 1 }
+		pos = after
+	}
+	ret count
+}
+
+fn preprocessRuntime(compiler:string, source:string, root:string, target:string, defines:[]string) string, error
+{
+	args = [compiler, "-E", "-P", "-x", "c++", source, "-I", os.PathJoin(bootstrapRoot(root), "v0/runtime")]
+	if len(target) > 0 { append(args, "-target"); append(args, target) }
+	for define = defines { append(args, "-D" + define) }
+	out, e = os.Run(args)
+	if e != nil { ret "", error("cannot run runtime preprocessor " + compiler + ": " + e.str()) }
+	if commandStatus(out) != 0
+	{
+		diagnostic = "exit status " + commandStatus(out).str()
+		if len(out) > 1 and len(strings.Trim(out[1])) > 0 { diagnostic = strings.Trim(out[1]) }
+		ret "", error("runtime preprocessing failed: " + diagnostic)
+	}
+	if len(out) == 0 { ret "", error("runtime preprocessor returned no output") }
+	ret out[0], nil
+}
+
+fn auditRuntime(args:[]string) int64
+{
+	root, e = repoRoot()
+	if e != nil { eprintln("error: " + e.str()); ret 1 }
+	check = false
+	compiler = os.Envstr("CXX", "")
+	if len(compiler) == 0 { compiler = "clang++" }
+	targets = new([]string)
+	defines = new([]string)
+	i = 0
+	for i < len(args)
+	{
+		a = args[i]
+		if a == "--check" { check = true }
+		else if a == "--compiler"
+		{
+			i += 1
+			if i >= len(args) { eprintln("error: --compiler requires a value"); ret 1 }
+			compiler = args[i]
+		}
+		else if strings.HasPrefix(a, "--compiler=") { compiler = str(strbytes(a), 11, len(a) - 11) }
+		else if a == "--target"
+		{
+			i += 1
+			if i >= len(args) { eprintln("error: --target requires a value"); ret 1 }
+			append(targets, args[i])
+		}
+		else if strings.HasPrefix(a, "--target=") { append(targets, str(strbytes(a), 9, len(a) - 9)) }
+		else if a == "--define"
+		{
+			i += 1
+			if i >= len(args) { eprintln("error: --define requires a value"); ret 1 }
+			append(defines, args[i])
+		}
+		else if strings.HasPrefix(a, "--define=") { append(defines, str(strbytes(a), 9, len(a) - 9)) }
+		else if a == "-h" or a == "--help"
+		{
+			println("usage: meh-tools audit-runtime-symbols [--check] [--compiler COMPILER] [--target TRIPLE]... [--define NAME]...")
+			ret 0
+		}
+		else { eprintln("error: unknown option " + a); ret 1 }
+		i += 1
+	}
+	if len(targets) == 0 { append(targets, "") }
+	firstPath = os.PathJoin(root, "mehc/intrinsics.json")
+	secondPath = os.PathJoin(bootstrapRoot(root), "v0/intrinsics.json")
+	first, e = loadAuditManifest(firstPath)
+	if e != nil { eprintln("error: " + e.str()); ret 1 }
+	second, e = loadAuditManifest(secondPath)
+	if e != nil { eprintln("error: " + e.str()); ret 1 }
+	issues = new([]string)
+	if first.Len() != second.Len() { append(issues, "manifest differs from mehc/intrinsics.json: bootstrap/v0/intrinsics.json") }
+	else
+	{
+		for j = 0; j < first.Len(); j += 1
+		{
+			if auditManifestKey(first.At(j)) != auditManifestKey(second.At(j)) { append(issues, "manifest differs from mehc/intrinsics.json: bootstrap/v0/intrinsics.json"); break }
+		}
+	}
+	entries = new([]json.JsonValue)
+	seenSymbols = new([]string)
+	seenNames = new([]string)
+	for j = 0; j < first.Len(); j += 1
+	{
+		item = first.At(j)
+		if !isNativeRuntime(item) { continue }
+		symbol = item.Get("runtime").Str()
+		append(entries, item)
+		found = false
+		for old = seenSymbols
+		{
+			if old == symbol
+			{
+				name = item.Get("name").Str()
+				append(issues, "runtime symbol " + symbol + " is registered by " + strings.Join(seenNames, ", ") + ", " + name)
+				found = true
+			}
+		}
+		if !found { append(seenSymbols, symbol); append(seenNames, item.Get("name").Str()) }
+	}
+	preprocessed = new([]string)
+	for target = targets
+	{
+		text, e = preprocessRuntime(compiler, os.PathJoin(bootstrapRoot(root), "v0/runtime/meh_runtime.cpp"), root, target, defines)
+		if e != nil { eprintln("error: " + e.str()); ret 1 }
+		label = target
+		if len(label) == 0 { label = "host" }
+		append(preprocessed, label + "|||MEH-SOURCE|||" + text)
+	}
+	println("runtime-symbol\tdefinition-count\treference-count\tconsumers")
+	for item = entries
+	{
+		symbol = item.Get("runtime").Str()
+		references, files = countAuditConsumers(root, symbol)
+		for row = preprocessed
+		{
+			parts = strings.SplitN(row, "|||MEH-SOURCE|||", 2)
+			definitions = runtimeDefinitions(parts[1], symbol)
+			println(parts[0] + ":" + symbol + "\t" + definitions.str() + "\t" + references.str() + "\t" + files)
+			if definitions == 0 { append(issues, "native intrinsic " + item.Get("name").Str() + " references undefined runtime symbol " + symbol + " for " + parts[0]) }
+			else if definitions > 1 { append(issues, "runtime symbol " + symbol + " has " + definitions.str() + " definitions after preprocessing for " + parts[0]) }
+		}
+	}
+	if len(issues) > 0
+	{
+		for issue = issues { eprintln("error: " + issue) }
+		if check { ret 1 }
+	}
+	ret 0
+}

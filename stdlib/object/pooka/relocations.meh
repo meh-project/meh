@@ -1,0 +1,105 @@
+@mod pooka
+
+// Abs64 writes an absolute 64-bit address.
+const Abs64:int64 = 1
+// Branch26 resolves a B or BL signed instruction displacement.
+const Branch26:int64 = 2
+// Page21 resolves an ADRP signed page displacement.
+const Page21:int64 = 3
+// Add12 resolves an unshifted ADD immediate page offset.
+const Add12:int64 = 4
+// Ldst8, Ldst16, Ldst32, Ldst64 and Ldst128 resolve scaled memory page offsets.
+const Ldst8:int64 = 5
+const Ldst16:int64 = 6
+const Ldst32:int64 = 7
+const Ldst64:int64 = 8
+const Ldst128:int64 = 9
+
+fn relocationWidth(operation:int64) int64
+{
+	if operation == Abs64 { ret 8 }
+	if operation >= Branch26 and operation <= Ldst128 { ret 4 }
+	ret 0
+}
+
+fn relocationAddress(target:uint64, addend:int64) uint64, error
+{
+	if addend >= 0
+	{
+		amount = uint64(addend)
+		if target > ~uint64(0) - amount { ret 0, pookaError("relocation address overflow") }
+		ret target + amount, nil
+	}
+	amount = uint64(-(addend + 1)) + 1
+	if target < amount { ret 0, pookaError("relocation address underflow") }
+	ret target - amount, nil
+}
+
+// Apply resolves one relocation without changing bytes on failure. Target is
+// the symbol address, place the field's final address, and addend is signed.
+// Operations validate instruction families, field alignment and exact ranges.
+fn Apply(data:[]byte, offset:int64, operation:int64, target:uint64, place:uint64, addend:int64) error
+{
+	width = relocationWidth(operation)
+	if width == 0 or offset < 0 or offset > len(data) - width { ret pookaError("invalid relocation field") }
+	address, e = relocationAddress(target, addend)
+	if e != nil { ret e }
+	if operation == Abs64
+	{
+		if offset % 8 != 0 { ret pookaError("unaligned ABS64 field") }
+		writeNumber(data, offset, 8, address)
+		ret nil
+	}
+	if offset % 4 != 0 or place % 4 != 0 { ret pookaError("unaligned instruction relocation") }
+	instruction = readNumber(data, offset, 4)
+	patched = instruction
+	if operation == Branch26
+	{
+		if (instruction & uint64(0x7c000000)) != uint64(0x14000000) { ret pookaError("BRANCH26 requires B or BL") }
+		if address % 4 != 0 { ret pookaError("unaligned branch target") }
+		delta:int64 = 0
+		if address >= place
+		{
+			if address - place > 134217724 { ret pookaError("branch target out of range") }
+			delta = int64(address - place)
+		}
+		else
+		{
+			if place - address > 134217728 { ret pookaError("branch target out of range") }
+			delta = -int64(place - address)
+		}
+		patched = (instruction & uint64(0xfc000000)) | (uint64(delta / 4) & uint64(0x03ffffff))
+	}
+	else if operation == Page21
+	{
+		if (instruction & uint64(0x9f000000)) != uint64(0x90000000) { ret pookaError("PAGE21 requires ADRP") }
+		pages = int64(address >> 12) - int64(place >> 12)
+		if pages < -1048576 or pages > 1048575 { ret pookaError("ADRP target out of range") }
+		bits = uint64(pages) & uint64(0x1fffff)
+		patched = (instruction & ~uint64(0x60ffffe0)) | ((bits & 3) << 29) | ((bits >> 2) << 5)
+	}
+	else if operation == Add12
+	{
+		if (instruction & uint64(0x7fc00000)) != uint64(0x11000000) { ret pookaError("ADD12 requires unshifted ADD") }
+		patched = (instruction & ~uint64(0x003ffc00)) | ((address & 4095) << 10)
+	}
+	else
+	{
+		if (instruction & uint64(0x3b000000)) != uint64(0x39000000) { ret pookaError("LDST requires unsigned immediate memory access") }
+		size = (instruction >> 30) & 3
+		scale = uint64(1) << size
+		vector = (instruction & uint64(0x04000000)) != 0
+		if vector and (instruction & uint64(0x00800000)) != 0
+		{
+			if size != 0 { ret pookaError("invalid SIMD memory scale") }
+			scale = 16
+		}
+		if !vector and size == 3 and ((instruction >> 22) & 3) >= 2 { ret pookaError("prefetch is not an LDST relocation") }
+		if !vector and size == 2 and ((instruction >> 22) & 3) == 3 { ret pookaError("invalid signed word load") }
+		expected = uint64(1) << (operation - Ldst8)
+		if scale != expected or (address & 4095) % scale != 0 { ret pookaError("LDST scale or target alignment mismatch") }
+		patched = (instruction & ~uint64(0x003ffc00)) | (((address & 4095) / scale) << 10)
+	}
+	writeNumber(data, offset, 4, patched)
+	ret nil
+}
