@@ -45,3 +45,8 @@ For independently buildable subprojects, see the runnable
 
 CLI flags supply settings to all selected plans; explicit mehkfile declarations
 override them locally. Add `--override` when explicit CLI flags should win.
+
+Inspect a source directory's required Meh modules with `mehc modules <dir>`;
+add `--json` for sorted namespaces and source paths as structured data. From
+this checkout, use `mehc modules mehc`. The command follows source imports
+without building targets or running hooks.

@@ -68,12 +68,6 @@ items to their remaining work.
   introduce named constants where shared meaning, reduced duplication and
   clearer names improve readability.
 
-## Wish list: project tooling
-
-- **Source module inventory:** provide a command that walks a Meh source tree,
-  follows its imports and includes, and reports the Meh modules required to
-  build it.
-
 ## Paused native ARM64 coroutine recovery
 
 - Assess additional scalar slot reuse against the verified

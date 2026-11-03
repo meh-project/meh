@@ -12,16 +12,19 @@ fail()
 	exit 1
 }
 
-[ -x "$seed" ] || fail "compiler not found: $seed"
-
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/cache" "$seed" build "$root/mehc" -o "$tmp/mehc" \
+compiler=${MEH_COMPILER:-$tmp/mehc}
+if [ -z "${MEH_COMPILER:-}" ]; then
+	[ -x "$seed" ] || fail "compiler not found: $seed"
+	MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
+		MEH_CACHE_DIR="$tmp/cache" "$seed" build "$root/mehc" -o "$tmp/mehc" \
 		--stdlib "$root/stdlib" --force >"$tmp/build.out" 2>"$tmp/build.err" || {
-	cat "$tmp/build.err" >&2
-	fail "could not build stage2 compiler"
-}
+		cat "$tmp/build.err" >&2
+		fail "could not build stage2 compiler"
+	}
+fi
+[ -x "$compiler" ] || fail "compiler not found: $compiler"
 
-help=$("$tmp/mehc" --help) || fail "stage2 root help failed"
+help=$("$compiler" --help) || fail "stage2 root help failed"
 
 heading_line()
 {
@@ -68,15 +71,15 @@ assert_heading_order \
 
 assert_command_order \
 	new init \
-	check plan dump-ast emit-ir docs \
+	check modules plan dump-ast emit-ir docs \
 	build run testify test bench \
 	install package dist \
 	clean cache doctor tool \
 	script script-lib \
 	help version
 
-cache_help=$("$tmp/mehc" cache --help) || fail "cache help failed"
-tool_help=$("$tmp/mehc" tool --help) || fail "tool help failed"
+cache_help=$("$compiler" cache --help) || fail "cache help failed"
+tool_help=$("$compiler" tool --help) || fail "tool help failed"
 printf '%s\n' "$cache_help" | grep -q '^Commands:$' || fail "cache help is not flat"
 printf '%s\n' "$tool_help" | grep -q '^Commands:$' || fail "tool help is not flat"
 
@@ -87,7 +90,7 @@ fn Add(left:int64, right:int64) int64
 	ret left + right
 }
 EOF
-"$tmp/mehc" docs "$tmp/docs.meh" | grep -Fq '"name":"Add"' \
+"$compiler" docs "$tmp/docs.meh" | grep -Fq '"name":"Add"' \
 	|| fail "piped docs output missing exported function"
 
 abi_dir="$tmp/abi"
@@ -116,7 +119,7 @@ fn ValueOf(value:Value) int64
 	ret value.value
 }
 EOF
-"$tmp/mehc" build --stdlib "$root/stdlib" "$abi_dir" >"$tmp/abi-build.out" 2>"$tmp/abi-build.err" || {
+"$compiler" build --stdlib "$root/stdlib" --static-runtime --static-stdlib "$abi_dir" >"$tmp/abi-build.out" 2>"$tmp/abi-build.err" || {
 	cat "$tmp/abi-build.err" >&2
 	fail "could not build stage2 ABI fixture"
 }
@@ -124,5 +127,5 @@ case "$(uname -s)" in
 Darwin) abi_library="$abi_dir/libcliabi.dylib" ;;
 *) abi_library="$abi_dir/libcliabi.so" ;;
 esac
-"$tmp/mehc" lib abi "$abi_library" | grep -Fq '"schema":"meh-shared-abi/v1"' \
+"$compiler" lib abi "$abi_library" | grep -Fq '"schema":"meh-shared-abi/v1"' \
 	|| fail "piped lib abi output missing schema"
