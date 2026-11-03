@@ -51,6 +51,9 @@ ensure_self()
 	fi
 }
 
+# Share providers within this invocation, keeping compiler and backend identities
+# separate. Programme builds remain forced; isolated acceptance scripts keep
+# their own caches.
 build_and_run()
 {
 	compiler=$1
@@ -58,13 +61,13 @@ build_and_run()
 	fixture=$3
 	if [ "$compiler" = "$seed" ]; then
 		MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-			MEH_CACHE_DIR="$tmp/$name-seed-cache" "$compiler" build $seed_args "$fixture" \
+			MEH_CACHE_DIR="$tmp/seed-${MEH_BACKEND:-native}-cache" "$compiler" build $seed_args "$fixture" \
 				--stdlib "$root/stdlib" -o "$tmp/$name-seed" --force >/dev/null
 		"$tmp/$name-seed"
 		return
 	fi
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB  \
-		MEH_CACHE_DIR="$tmp/$name-self-cache" "$compiler" build --static-runtime --static-stdlib "$fixture" \
+		MEH_CACHE_DIR="$tmp/self-${MEH_BACKEND:-native}-cache" "$compiler" build --static-runtime --static-stdlib "$fixture" \
 			--stdlib "$root/stdlib" -o "$tmp/$name-self" --force >/dev/null
 	"$tmp/$name-self"
 }
@@ -74,7 +77,7 @@ run_self_test()
 	name=$1
 	fixture=$2
 	if ! env -u MEH_RUNTIME -u MEH_RUNTIME_LIB  \
-		MEH_CACHE_DIR="$tmp/$name-cache" "$self" test --static-runtime --static-stdlib \
+		MEH_CACHE_DIR="$tmp/self-${MEH_BACKEND:-native}-cache" "$self" test --static-runtime --static-stdlib \
 			--stdlib "$root/stdlib" "$fixture" >"$tmp/$name.log" 2>&1; then
 		cat "$tmp/$name.log" >&2
 		fail "self-hosted $name tests failed"
