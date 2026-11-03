@@ -64,8 +64,8 @@ for backend in $CORE_BACKENDS; do
 	printf 'gzip core [%s] passed\n' "$backend"
 done
 
-for helper in quick_match match_length match_insert inflate_copy stream_short_copy; do
-	bash "$ROOT/tests/gzip/${helper}_test.sh" "$MEH" || {
+for helper in matchers copies; do
+	bash "$ROOT/tests/gzip/helper_test.sh" "$MEH" "$helper" || {
 		echo "gzip helper [$helper] failed" >&2
 		exit 1
 	}
