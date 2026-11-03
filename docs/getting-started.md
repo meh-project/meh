@@ -39,3 +39,6 @@ Use `mehc --help` for commands and `mehc doctor -T os/arch` to check a target
 link path. Use `--stdlib <path>` to select an external standard-library tree.
 Full language documentation and tutorials live in the separate meh-docs
 checkout; they are unnecessary for building, installation or packaging.
+
+For independently buildable subprojects, see the runnable
+[hierarchical mehkfile example](../examples/build/hierarchy/README.md).

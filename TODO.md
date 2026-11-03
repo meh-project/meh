@@ -3,11 +3,6 @@
 This file lists work still to be done. Remove finished items and trim partial
 items to their remaining work.
 
-## Highest-priority general follow-up
-
-- **Run child mehkfiles:** add a simple mode that discovers `mehkfile` files in
-  subdirectories and runs each child's own build plan.
-
 ## Semantic and assignment hunts
 
 - **Sensible, safe zero-values:** audit variables, constants and every supported
