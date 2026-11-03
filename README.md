@@ -83,3 +83,8 @@ for proportional checks. Full security and platform matrices remain explicit
 release validation.
 
 Licensed under the [MIT licence](LICENSE).
+
+## Release documentation
+
+When tagging a Meh release, tag the `meh-docs` repository with the same version
+if it contains related documentation updates.
