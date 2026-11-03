@@ -88,10 +88,10 @@ test ! -e "$tmp/order"
 run "$compiler" plan "$project" --stdlib "$stdlib"
 rg -q 'Build order: children-first' "$tmp/command.log"
 rg -q 'Child: deep' "$tmp/command.log"
-run plan --opt=balanced
+run plan --opt=balanced --override
 ruby -rjson -e 'p = JSON.parse(File.read(ARGV[0])); t = p.fetch("children")[0].fetch("plan").fetch("projects")[0].fetch("targets")[0]; abort unless t.fetch("configuration").fetch("optimisation").fetch("value") == "balanced"' "$tmp/command.log"
 # Original CLI flags reach every node, including grandchildren.
-run plan --static
+run plan --static --override
 ruby -rjson -e '
  def check(p)
   p.fetch("projects").each do |project|

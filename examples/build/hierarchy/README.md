@@ -17,5 +17,7 @@ children. Clean always visits the parent first. Hierarchical builds reject
 `--output`; declare each target's output in its own plan.
 
 Command-line options apply to every selected plan: `mehc build
-examples/build/hierarchy --static` also builds all children statically. A target's
+examples/build/hierarchy --static` supplies static linking to all children.
+Explicit declarations in each child's mehkfile take precedence locally. Add
+`--override` to give explicitly supplied CLI flags priority instead. A target's
 `Static()` declaration stays within its own mehkfile.

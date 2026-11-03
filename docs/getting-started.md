@@ -42,3 +42,6 @@ checkout; they are unnecessary for building, installation or packaging.
 
 For independently buildable subprojects, see the runnable
 [hierarchical mehkfile example](../examples/build/hierarchy/README.md).
+
+CLI flags supply settings to all selected plans; explicit mehkfile declarations
+override them locally. Add `--override` when explicit CLI flags should win.
