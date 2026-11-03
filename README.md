@@ -64,16 +64,16 @@ the docs checkout.
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
 - [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
 - [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.76.0 development](../meh-docs/changelog/v0.76.0.md)
-- [Repository generators and audits](tools/meh-tools/README.md), [object inspector](tools/mob/README.md) and [linker](tools/mld/README.md)
-- [VS Code extension](editors/vscode/README.md), built and packaged separately
-- [Test fixture dispatcher](tests/meh-test/README.md), built temporarily by shell tests and never installed
+- [Repository generators and audits](../meh-docs/components/tools/meh-tools/README.md), [object inspector](../meh-docs/components/tools/mob/README.md) and [linker](../meh-docs/components/tools/mld/README.md)
+- [VS Code extension](../meh-docs/components/editors/vscode/README.md), built and packaged separately
+- [Test fixture dispatcher](../meh-docs/components/tests/meh-test/README.md), built temporarily by shell tests and never installed
 
 ## Related checkouts and validation
 
 Keep related repositories as siblings for the documentation links above:
 
 - [meh-bootstrap](../meh-bootstrap/README.md): previous compiler snapshots needed to build this project from scratch; `MEH_BOOTSTRAP_ROOT` selects another checkout.
-- [meh-docs](../meh-docs/README.md): all non-basic documentation, including tutorials, books, language guides, reference, design research, audit logs and changelogs.
+- [meh-docs](../meh-docs/README.md): non-basic documentation, component guides, reference, research, audits and changelogs. The wishlist and implementation TODOs stay here.
 - [meh-bench](../meh-bench/README.md): benchmark scripts, programs and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
 - [meh-tests](../meh-tests/README.md): larger test suites, including crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.
 

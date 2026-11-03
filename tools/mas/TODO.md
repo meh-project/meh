@@ -4,7 +4,7 @@
 
 Build `mas` in Meh as a standalone general-purpose AArch64 assembler, initially hosted on macOS Apple Silicon. Produce relocatable Mach-O objects for macOS and POOKA objects for Ennui.
 
-Support LLVM/Apple-style assembly, including macros, privileged architectural instructions, debug information and unwind directives. Extend the existing shared [`arm64` architecture module](../../stdlib/arm64/README.md) for the remaining assembler instruction forms and integrate it with `mas` and `mob`. Native Ennui hosting remains a later stage.
+Support LLVM/Apple-style assembly, including macros, privileged architectural instructions, debug information and unwind directives. Extend the existing shared [`arm64` architecture module](../../../meh-docs/components/stdlib/arm64/README.md) for the remaining assembler instruction forms and integrate it with `mas` and `mob`. Native Ennui hosting remains a later stage.
 
 ## Prerequisites — standalone assembler implementation remains on hold
 
