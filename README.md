@@ -63,7 +63,7 @@ the docs checkout.
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
 - [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
-- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.75.0 development](../meh-docs/changelog/v0.75.0.md)
+- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.76.0 development](../meh-docs/changelog/v0.76.0.md)
 - [Repository generators and audits](tools/meh-tools/README.md), [object inspector](tools/mob/README.md) and [linker](tools/mld/README.md)
 - [VS Code extension](editors/vscode/README.md), built and packaged separately
 - [Test fixture dispatcher](tests/meh-test/README.md), built temporarily by shell tests and never installed

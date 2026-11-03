@@ -3,23 +3,6 @@
 This file lists work still to be done. Remove finished items and trim partial
 items to their remaining work.
 
-## Semantic and assignment hunts
-
-- **Sensible, safe zero-values:** audit variables, constants and every supported
-  type across native/LLVM/script execution and runtime operations. Continue with
-  remaining record/variant operations, collection cases, missing elements,
-  closed-channel results and synchronisation values.
-  Verify reads, calls, copying, mutation and
-  destruction; see the [initial audit](../meh-docs/audits/zero-values-2026-11-02.md)
-  and [continued repairs](../meh-docs/audits/zero-value-hunt-2026-11-02.md).
-- **Pointless assignments:** hunt duplicate initialisation, zero assignments
-  already guaranteed by the language/runtime, overwritten values, self-assignment
-  and unnecessary argument/expression staging. Extend the current scalar
-  dead-store work in small, independently verified steps. Prove absence of an
-  intervening observation and preserve right-hand-side effects, ownership,
-  aliasing, atomic/volatile accesses, roots and cancellation. A safe zero-value
-  alone does not prove that a particular assignment is redundant.
-
 ## Wish list: language design
 
 - **First-class tuple types:** generic inference already supports tuple
