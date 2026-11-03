@@ -33,9 +33,14 @@ fn targets()
 MEH
 printf 'fn main() { println("Meh.") }\n' > "$work/project/main.meh"
 printf 'Meh.\n' > "$work/expected.stdout"
+# The supplied unsuffixed libraries use the auto diagnostic cohort. The static
+# control below still exercises the full runtime.
 if ! env DYLD_LIBRARY_PATH="$work/fallback" MEH_BACKEND= MEH_CACHE_DIR="$work/cache" \
 	"$timeout" -k 5 180 "$compiler" build "$work/project" --stdlib "$stdlib" --opt=balanced --cpu generic \
-	--runtime full --force -o "$work/program" > "$work/build.log" 2>&1; then
+	--runtime auto --force -o "$work/program" > "$work/build.log" 2>&1; then
+	cat "$work/build.log" >&2; exit 1
+fi
+if grep -Fq 'duplicate -rpath' "$work/build.log"; then
 	cat "$work/build.log" >&2; exit 1
 fi
 otool -L "$work/program" > "$work/dependencies.txt"

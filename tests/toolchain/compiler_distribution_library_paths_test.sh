@@ -5,6 +5,7 @@ compiler=${1:?compiler required}
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-compiler-library-paths.XXXXXX")
+work=$(cd "$work" && pwd -P)
 cleanup() { rc=$?; if [[ $rc == 0 ]]; then rm -rf "$work"; else echo "Compiler library path artefacts: $work" >&2; fi; }
 trap cleanup EXIT
 mkdir -p "$work/source/mehc" "$work/source/stdlib/os" "$work/stdlib"
@@ -39,6 +40,10 @@ check() {
 		grep -F "$expected/$library" "$work/loaded" >/dev/null
 	done
 }
+build() {
+	if ! "$@" > "$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi
+	if grep -Fq 'duplicate -rpath' "$work/build.log"; then cat "$work/build.log" >&2; exit 1; fi
+}
 for backend in '' llvm; do
 	# Valid Mach-O images with missing provider exports model an incompatible
 	# leftover generation. They
@@ -48,7 +53,7 @@ for backend in '' llvm; do
 			-Wl,-install_name,@rpath/"$library" -o "$work/source/mehc/$library"
 	done
 	shasum -a 256 "$work/source/mehc/"*.dylib > "$work/stale.sha256"
-	MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/source" \
+	MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" build "$compiler" build "$work/source" \
 		--stdlib "$work/stdlib" --force
 	provider=$(find "$work/source/generated" -name libmeh_std.dylib -print)
 	provider=${provider%/*}
@@ -67,7 +72,7 @@ for backend in '' llvm; do
 	# absolute provider fallback when launched from a different directory.
 	mkdir "$work/ordinary"
 	printf 'fn main() { println("compiler providers ok") }\n' > "$work/ordinary/main.meh"
-	DYLD_LIBRARY_PATH="$provider" MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" "$compiler" build \
+	DYLD_LIBRARY_PATH="$provider" MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" build "$compiler" build \
 		"$work/ordinary/main.meh" --stdlib "$work/stdlib" -o "$work/ordinary/hello" --force
 	check "$work/ordinary/hello" "$provider"
 	cp "$provider/"*.dylib "$work/ordinary/"
@@ -75,7 +80,7 @@ for backend in '' llvm; do
 	rm -r "$work/ordinary"
 	# An explicit output still receives its existing library sidecars.
 	mkdir "$work/explicit"
-	MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/source" \
+	MEH_BACKEND="$backend" MEH_CACHE_DIR="$work/cache" build "$compiler" build "$work/source" \
 		--stdlib "$work/stdlib" -o "$work/explicit/mehc" --force
 	cp -R "$work/explicit" "$work/standalone"
 	check "$work/standalone/mehc" "$work/standalone"
