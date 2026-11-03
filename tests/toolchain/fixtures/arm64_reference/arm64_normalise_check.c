@@ -17,6 +17,11 @@ DECLARE(u32);
 DECLARE(u64);
 extern uint64_t norm_bool(uint64_t);
 extern uint64_t norm_raw_bool(uint64_t);
+extern uint64_t norm_chain_0(void);
+extern uint64_t norm_chain_1(void);
+#define CSET_CASES(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13)
+#define CSET_DECLARE(n) extern uint64_t norm_cset_##n(uint64_t);
+CSET_CASES(CSET_DECLARE)
 
 /* The relocation fixture's unused call still needs its external definition. */
 void external(void) {}
@@ -85,6 +90,10 @@ int check_variant_bindings(void);
 
 int main(void)
 {
+	if (norm_chain_0() != 0 || norm_chain_1() != 2) {
+		fprintf(stderr, "Boolean chain value/flags changed\n");
+		return 1;
+	}
 	if (check_equality_helpers()) return 1;
 	if (check_dealloc_helpers()) return 1;
 	if (check_record_helpers()) return 1;
@@ -111,6 +120,19 @@ int main(void)
 	};
 	for (size_t j = 0; j < sizeof inputs / sizeof inputs[0]; ++j) {
 		uint64_t value = inputs[j];
+		bool negative = (value >> 63) != 0;
+		const bool expected_cset[] = {
+			value != 0, value == 0, false, true, !negative, negative, true, false,
+			value == 0, value != 0, negative, !negative, negative || value == 0, !negative && value != 0
+		};
+#define CSET_FUNCTION(n) norm_cset_##n,
+		uint64_t (*const csets[])(uint64_t) = { CSET_CASES(CSET_FUNCTION) };
+		for (size_t c = 0; c < sizeof csets / sizeof csets[0]; ++c) {
+			if (csets[c](value) != 2 * (uint64_t)expected_cset[c]) {
+				fprintf(stderr, "Boolean producer/flags failed for condition %zu\n", c);
+				return 1;
+			}
+		}
 		if (norm_bool(value) != (value != 0) || norm_raw_bool(value) != (value & 1)) {
 			fprintf(stderr, "Boolean normalisation failed for %#" PRIx64 "\n", value);
 			return 1;
