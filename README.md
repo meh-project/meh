@@ -9,7 +9,8 @@ println("Hello, world!")
 ```
 
 Language documentation lives in [meh-docs](../meh-docs/README.md). This checkout
-contains the active compiler, runtime, standard library, tools and focused tests.
+contains the current compiler, runtime, standard library, examples, tools,
+basic getting-started documentation and focused tests.
 The implementation roadmap is [TODO.md](TODO.md).
 
 ## Build and install
@@ -71,10 +72,10 @@ the docs checkout.
 
 Keep related repositories as siblings for the documentation links above:
 
-- [meh-bootstrap](../meh-bootstrap/README.md): frozen compiler generations; `MEH_BOOTSTRAP_ROOT` selects another checkout.
-- [meh-docs](../meh-docs/README.md): language guides, reference, design research, changelog and audits.
-- [meh-bench](../meh-bench/README.md): benchmarks and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
-- [meh-tests](../meh-tests/README.md): extended crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.
+- [meh-bootstrap](../meh-bootstrap/README.md): previous compiler snapshots needed to build this project from scratch; `MEH_BOOTSTRAP_ROOT` selects another checkout.
+- [meh-docs](../meh-docs/README.md): all non-basic documentation, including tutorials, books, language guides, reference, design research, audit logs and changelogs.
+- [meh-bench](../meh-bench/README.md): benchmark scripts, programs and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
+- [meh-tests](../meh-tests/README.md): larger test suites, including crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.
 
 Focused compiler, sanitiser, coroutine, ABI, linker and runtime regressions stay
 here. Use [test selection and evidence guidance](../meh-docs/test-inventory.md)
