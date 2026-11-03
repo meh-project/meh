@@ -67,17 +67,25 @@ if [ -d "$MEH_PLAN_PROJECT/helper" ]; then mv "$MEH_PLAN_PROJECT/helper" "$MEH_P
 SH
   chmod +x "$tmp/linker with spaces"
   build() { "$limit" -k 5 90 "$compiler" build "$project" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker "$tmp/linker with spaces"; }
+  cp "$project/mehkfile" "$project/initial-plan"
   build > "$tmp/hook-first.log" 2>&1 || { cat "$tmp/hook-first.log" >&2; exit 1; }
   expected=A; if [ "$scenario" = hook_import ]; then expected=Aheld; fi
   test "$(cat "$project/marker")" = "$expected"
   test "$(cat "$project/counter")" = xx
+  # Shell linker wrappers deliberately cannot supply complete provider inputs.
+  # Prove held hooks with the mutation above, then test cache identities with
+  # the internal linker so cache assertions do not depend on an unsafe wrapper.
+  if [ "$scenario" = hook_import ]; then mv "$project/held-helper" "$project/helper"; fi
+  cp "$project/initial-plan" "$project/mehkfile"
+  build_cacheable() { "$limit" -k 5 90 "$compiler" build "$project" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker=mld; }
+  build_cacheable > "$tmp/hook-cache-first.log" 2>&1 || { cat "$tmp/hook-cache-first.log" >&2; exit 1; }
   entry=$(find "$tmp/cache-$scenario" -name probe.entry -type f)
   test -n "$entry"
   head -n 2 "$entry" | tail -n 1 > "$tmp/first.identity"
   find "$tmp/cache-$scenario" -name libmeh_runtime.entry -type f -exec shasum -a 256 {} + > "$tmp/runtime.sha256"
   test -s "$tmp/runtime.sha256"
-  if [ "$scenario" = hook_import ]; then mv "$project/held-helper" "$project/helper"; fi
-  build > "$tmp/hook-next.log" 2>&1 || { cat "$tmp/hook-next.log" >&2; exit 1; }
+  cp "$project/next-plan" "$project/mehkfile"
+  build_cacheable > "$tmp/hook-next.log" 2>&1 || { cat "$tmp/hook-next.log" >&2; exit 1; }
   expected=B; if [ "$scenario" = hook_import ]; then expected=Bheld; fi
   test "$(cat "$project/marker")" = "$expected"
   head -n 2 "$entry" | tail -n 1 > "$tmp/next.identity"
