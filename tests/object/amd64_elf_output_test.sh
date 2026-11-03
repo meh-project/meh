@@ -41,12 +41,13 @@ for backend in $backends; do
 	if [ "$backend" = native ]; then backend=''; fi
 	run env MEH_BACKEND="$backend" "$compiler" build "$source" --stdlib "$root/stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
 	for control in apple llvm; do
-		MEH_AMD64_ELF_CONTROL="$tmp/control-$control.o" MEH_AMD64_ELF_OUTPUT="$tmp/native.o" MEH_AMD64_ELF_BINDINGS="$tmp/bindings-native.o" "$tmp/test"
+		MEH_AMD64_ELF_CONTROL="$tmp/control-$control.o" MEH_AMD64_ELF_OUTPUT="$tmp/native.o" MEH_AMD64_ELF_BINDINGS="$tmp/bindings-native.o" MEH_AMD64_ELF_RUNTIME="$tmp/runtime-native.o" "$tmp/test"
 	done
 	# The running producer emits objects with no tool on PATH; this is not yet
 	# the compiler's full LLVM-free cold-build acceptance gate.
-	run env PATH="$tmp/no-tools" MEH_LLVM_PREFIX="$tmp/no-tools" MEH_AMD64_ELF_OUTPUT="$tmp/no-tools.o" "$tmp/test"
+	run env PATH="$tmp/no-tools" MEH_LLVM_PREFIX="$tmp/no-tools" MEH_AMD64_ELF_OUTPUT="$tmp/no-tools.o" MEH_AMD64_ELF_RUNTIME="$tmp/runtime-no-tools.o" "$tmp/test"
 	run /usr/bin/cmp "$tmp/native.o" "$tmp/no-tools.o"
+	run /usr/bin/cmp "$tmp/runtime-native.o" "$tmp/runtime-no-tools.o"
 	run "$reader" --file-headers --sections --symbols --relocations --expand-relocs "$tmp/native.o"
 	cp "$tmp/command.log" "$tmp/inspection.log"
 	for kind in 64 PC32 PLT32 GOTPCREL REX_GOTPCRELX GOTTPOFF TPOFF32 TPOFF64 DTPOFF32 DTPOFF64 PC64; do rg -q "R_X86_64_$kind " "$tmp/inspection.log"; done

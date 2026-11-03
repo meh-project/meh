@@ -12,7 +12,8 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   the verified control-flow, register and MOV/LEA addressing foundation.
 - Complete remaining ELF metadata/relocation coverage and compiler producer
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
-  ARM64/amd64 structured Mach-O/ELF container and cross-link controls.
+  ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
+  archive/shared-library and initial-exec TLS execution.
 - Lower the analysed frontend into structured amd64 operations, preserving all
   language/runtime/library ABIs, ownership, cancellation and coroutine contracts.
   Prove machine optimisations against explicit instruction effects.
