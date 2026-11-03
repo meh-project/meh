@@ -20,7 +20,8 @@ cp "$root/tests/toolchain/fixtures/cli_operand_errors/main.meh" "$tmp/unit/main.
 # Keep real command/parser/classification code; replace only effect boundaries.
 ruby - "$root/mehc/cli.meh" "$root/mehc/testify.meh" "$root/mehc/check.meh" "$tmp/unit" <<'RUBY'
 cli = File.read(ARGV[0])
-start = cli.index("\tdist = new Command(\"dist\"")
+start = cli.index("\tdist = new args.Command(\"dist\"")
+abort 'dist command registration was not found' unless start
 finish = cli.index("\troot.addCommand(dist)", start)
 abort 'dist command registration was not found' unless start && finish
 command = cli[start...finish + "\troot.addCommand(dist)".length]
