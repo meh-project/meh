@@ -5,6 +5,9 @@ sections, symbols and RELA records. `EncodeAMD64` and `EncodeARM64` select x86_6
 and AArch64; their `Limit` counterparts bound output bytes before allocation.
 No assembler, linker, LLVM library or assembly parser is used by the writer.
 This module is not yet connected to compiler lowering or provider generation.
+Structured amd64 producers use it through
+[`amd64obj.EncodeELF`](../amd64obj/README.md). `ValidateAMD64` checks native
+records and layout without allocating encoded file bytes.
 
 `Object` retains OS ABI/version policy. Section ordinals start at one.
 `Section` retains native flags, alignment exponents, entry size and exact bytes.

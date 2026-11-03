@@ -1,0 +1,338 @@
+@inc amd64obj
+@inc amd64
+@inc elfobj
+@inc object
+@inc binary
+@inc os
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("structured amd64 ELF: " + message); exit(1) }
+}
+
+fn section(p:amd64obj.ELFProgram, name:string, flags:uint64) amd64obj.ELFOutputSection
+{
+	s = new amd64obj.ELFOutputSection(name); s.flags = flags; append(p.sections, s); ret s
+}
+
+fn symbol(p:amd64obj.ELFProgram, name:string, binding:int64, kind:int64, size:uint64, defined:bool) elfobj.Symbol
+{
+	s = new elfobj.Symbol; s.name = name; s.binding = binding; s.type = kind; s.size = size
+	append(p.symbols, new amd64obj.ELFDeclaration(s, defined)); ret s
+}
+
+fn label(s:amd64obj.ELFOutputSection, name:string) { append(s.items, amd64obj.Label(name)) }
+fn simple(op:int64) amd64.Instruction { i = new amd64.Instruction; i.opcode = op; ret i }
+fn branch(op:int64) amd64.Instruction { i = simple(op); i.displacementWidth = 32; ret i }
+
+fn memory(op:int64, rip:bool) amd64.Instruction
+{
+	i = simple(op); i.destination = amd64.GPR(0, 64); i.memory = new amd64.MemoryOperand
+	i.memory.mode = amd64.RIPRelative
+	if !rip { i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(0, 64) }
+	ret i
+}
+
+fn expression(name:string, addend:int64, flavour:int64) amd64obj.Expression
+{
+	e = new amd64obj.Expression(name, addend); e.flavour = flavour; ret e
+}
+
+fn emit(s:amd64obj.ELFOutputSection, i:amd64.Instruction, target:string, addend:int64, flavour:int64)
+{
+	e:amd64obj.Expression = nil; if len(target) > 0 { e = expression(target, addend, flavour) }
+	append(s.items, amd64obj.Instruction(i, e))
+}
+
+fn fixture() amd64obj.ELFProgram
+{
+	p = new amd64obj.ELFProgram; t = section(p, ".text", elfobj.Alloc | elfobj.Exec); t.alignment = 2
+	symbol(p, "value", elfobj.Global, elfobj.NoType, uint64(0), false)
+	symbol(p, "provider", elfobj.Global, elfobj.NoType, uint64(0), false)
+	symbol(p, "read_value", elfobj.Global, elfobj.Function, uint64(8), true)
+	symbol(p, "address", elfobj.Global, elfobj.Function, uint64(8), true)
+	symbol(p, "call_value", elfobj.Global, elfobj.Function, uint64(5), true)
+	symbol(p, "got_value", elfobj.Global, elfobj.Function, uint64(11), true)
+	symbol(p, "local_path", elfobj.Global, elfobj.Function, uint64(139), true)
+	symbol(p, "tls_offset", elfobj.Global, elfobj.Function, uint64(8), true)
+	label(t, "read_value"); emit(t, memory(amd64.MOVLoad, true), "value", 0, amd64obj.Direct); emit(t, simple(amd64.RET), "", 0, 0)
+	label(t, "address"); emit(t, memory(amd64.LEA, true), "value", 8, amd64obj.Direct); emit(t, simple(amd64.RET), "", 0, 0)
+	label(t, "call_value"); emit(t, branch(amd64.JMP), "provider", 0, amd64obj.PLT)
+	label(t, "got_value"); emit(t, memory(amd64.MOVLoad, true), "value", 0, amd64obj.GOTRelaxed)
+	emit(t, memory(amd64.MOVLoad, false), "", 0, 0); emit(t, simple(amd64.RET), "", 0, 0)
+	label(t, "local_path"); emit(t, branch(amd64.JMP), ".Lreturn", 0, 0); append(t.items, amd64obj.Reserve(128)); label(t, ".Lreturn")
+	move = simple(amd64.MOVImm); move.destination = amd64.GPR(0, 32); move.immediate = 42
+	emit(t, move, "", 0, 0); emit(t, simple(amd64.RET), "", 0, 0)
+	label(t, "tls_offset"); emit(t, memory(amd64.MOVLoad, true), "tls", 0, amd64obj.GOTTPOFF); emit(t, simple(amd64.RET), "", 0, 0)
+	d = section(p, ".data", elfobj.Alloc | elfobj.Write)
+	symbol(p, "pointer", elfobj.Global, elfobj.ObjectType, uint64(8), true); label(d, "pointer")
+	append(d.items, amd64obj.Address(8, expression("value", -7, amd64obj.Direct)))
+	for width = [8, 4]
+	{
+		name = "difference64"; addend = int64(7)
+		if width == 4 { name = "difference32"; addend = -7 }
+		symbol(p, name, elfobj.Global, elfobj.ObjectType, uint64(width), true); label(d, name); label(d, ".L" + name)
+		e = expression("value", addend, 0); e.subtract = ".L" + name; append(d.items, amd64obj.Address(width, e))
+	}
+	extra = expression("value", 1, 0); extra.subtract = ".Ldifference64"; append(d.items, amd64obj.Address(4, extra))
+	append(d.items, amd64obj.Address(4, expression("value", 0, amd64obj.GOT)))
+	append(d.items, amd64obj.Address(4, expression("tls", 0, amd64obj.GOTTPOFF)))
+	for flavour = [amd64obj.TPOFF, amd64obj.DTPOFF]
+	{
+		for width = [4, 8] { append(d.items, amd64obj.Address(width, expression("tls", 0, flavour))) }
+	}
+	for addend = [-9223372036854775807 - 1, 9223372036854775807] { append(d.items, amd64obj.Address(8, expression("value", addend, 0))) }
+	weak = symbol(p, "weak_value", elfobj.Weak, elfobj.ObjectType, uint64(8), true); weak.visibility = 2
+	label(d, "weak_value"); append(d.items, amd64obj.Data([byte(19), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0)]))
+	bss = section(p, ".bss", elfobj.Alloc | elfobj.Write); bss.type = elfobj.Nobits; bss.alignment = 3
+	symbol(p, "zero_value", elfobj.Global, elfobj.ObjectType, uint64(32), true); label(bss, "zero_value"); append(bss.items, amd64obj.Reserve(32))
+	tls = section(p, ".tdata", elfobj.Alloc | elfobj.Write | elfobj.TLS)
+	symbol(p, "tls", elfobj.Global, elfobj.TLSType, uint64(8), true); label(tls, "tls")
+	append(tls.items, amd64obj.Data([byte(73), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0)]))
+	debug = section(p, ".debug_str", elfobj.Merge | elfobj.Strings); debug.entrySize = 1
+	append(debug.items, amd64obj.Data(strbytes("structured amd64"))); append(debug.items, amd64obj.Reserve(1))
+	info = section(p, ".debug_addr", uint64(0))
+	append(info.items, amd64obj.Data([byte(12), byte(0), byte(0), byte(0), byte(5), byte(0), byte(8), byte(0)]))
+	append(info.items, amd64obj.Address(8, expression(".Lreturn", 0, 0)))
+	section(p, ".note.GNU-stack", uint64(0))
+	ret p
+}
+
+fn reject(p:amd64obj.ELFProgram)
+{
+	o, err = amd64obj.BuildELFObject(p); require(err != nil and o == nil, "invalid program accepted")
+	data, err = amd64obj.EncodeELF(p); require(err != nil and data == nil, "invalid program encoded")
+}
+
+fn checkBinding()
+{
+	for binding = [elfobj.Local, elfobj.Global, elfobj.Weak]
+	{
+		for visibility = 0; visibility < 4; visibility += 1
+		{
+			p = new amd64obj.ELFProgram; t = section(p, ".text.long_name_for_layout_policy", elfobj.Alloc | elfobj.Exec)
+			s = symbol(p, "target", binding, elfobj.Function, uint64(1), true); s.visibility = visibility
+			emit(t, branch(amd64.JMP), "target", 0, 0); label(t, "target"); emit(t, simple(amd64.RET), "", 0, 0)
+			o, err = amd64obj.BuildELFObject(p); require(err == nil, "binding layout")
+			i, _, err = amd64.Decode(o.sections[0].data); require(err == nil, "binding branch decode")
+			interposable = binding == elfobj.Weak or (binding == elfobj.Global and visibility == 0)
+			if interposable
+			{
+				require(i.displacementWidth == 32 and len(o.sections[0].relocations) == 1, "interposable branch folded")
+				r = o.sections[0].relocations[0]; require(r.type == elfobj.AMD64PLT32 and r.addend == -4 and r.symbol == 0, "interposable PLT/bias")
+			}
+			else { require(i.displacementWidth == 8 and len(o.sections[0].relocations) == 0, "non-interposable branch not resolved") }
+			require(s.section == 0 and s.value == uint64(0) and t.items[0].instruction.displacementWidth == 32, "input mutation")
+		}
+	}
+	p = new amd64obj.ELFProgram; t = section(p, ".text", elfobj.Alloc | elfobj.Exec)
+	emit(t, branch(amd64.JMP), ".Lother", 0, 0)
+	other = section(p, ".text.other", elfobj.Alloc | elfobj.Exec); label(other, ".Lother"); emit(other, simple(amd64.RET), "", 0, 0)
+	o, err = amd64obj.BuildELFObject(p); require(err == nil and len(o.sections[0].relocations) == 1, "cross-section branch relocation")
+	r = o.sections[0].relocations[0]; s = o.symbols[r.symbol]
+	require(r.type == elfobj.AMD64PC32 and r.addend == -4 and s.type == elfobj.SectionType and s.section == 2, "temporary ELF section reference")
+}
+
+fn checkArithmetic()
+{
+	p = new amd64obj.ELFProgram; t = section(p, ".text", elfobj.Alloc | elfobj.Exec)
+	emit(t, memory(amd64.LEA, true), ".Ltarget", -9223372036854775807 - 1, 0)
+	d = section(p, ".data", elfobj.Alloc); append(d.items, amd64obj.Reserve(8)); label(d, ".Ltarget")
+	o, err = amd64obj.BuildELFObject(p)
+	require(err == nil and o.sections[0].relocations[0].addend == -9223372036854775804, "representable addend with overflowing intermediate sum")
+	d.items[0].size = 0; reject(p)
+	p = new amd64obj.ELFProgram; bss = section(p, ".bss", elfobj.Write | elfobj.Alloc); bss.type = elfobj.Nobits
+	append(bss.items, amd64obj.Reserve(0x100000000)); label(bss, ".Lend")
+	debug = section(p, ".debug_addr", uint64(0)); append(debug.items, amd64obj.Address(8, expression(".Lend", -1, 0)))
+	o, err = amd64obj.BuildELFObject(p); require(err == nil and o.sections[0].size == 0x100000000 and len(o.sections[0].data) == 0, "large virtual extent")
+	require(o.sections[1].relocations[0].addend == 0xffffffff and o.symbols[o.sections[1].relocations[0].symbol].section == 1, "virtual section RELA addend")
+	data, err = amd64obj.EncodeELF(p); require(err == nil and len(data) < 4096, "virtual extent allocated bytes")
+	for abi = [0, 2, 3, 9, 12]
+	{
+		p = new amd64obj.ELFProgram; p.osABI = abi; p.abiVersion = 1
+		data, err = amd64obj.EncodeELF(p); require(err == nil, "target ELF header")
+		image, err = object.ParseELFImage(data); require(err == nil and image.osABI == abi and image.abiVersion == 1, "OS ABI identity")
+	}
+}
+
+fn checkInvalid()
+{
+	reject(nil)
+	for field = 0; field < 20; field += 1
+	{
+		p = fixture()
+		if field == 0 { p.symbols[2].symbol.section = 1 }
+		if field == 1 { p.symbols[2].symbol.value = uint64(1) }
+		if field == 2 { p.symbols[2].defined = false }
+		if field == 3 { p.sections[0].items[1].expression.flavour = amd64obj.TLVP }
+		if field == 4 { p.sections[0].items[1].expression.flavour = amd64obj.TPOFF }
+		if field == 5 { p.sections[0].items[1].expression.flavour = amd64obj.GOTTPOFF }
+		if field == 6 { p.symbols[0] = nil }
+		if field == 7 { p.sections[0].flags |= uint64(0x200) }
+		if field == 8 { p.sections[0].type = 17 }
+		if field == 9 { p.osABI = 256 }
+		if field == 10 { p.features = 1 }
+		if field == 11 { p.sections[0].items[1].expression.addend = -9223372036854775807 - 1 }
+		if field == 12 { p.sections[0].items[1].instruction.memory.displacement = 1 }
+		if field == 13 { p.sections[1].items[1].expression.flavour = amd64obj.PLT }
+		if field == 14 { p.sections[1].items[1].expression.subtract = "read_value" }
+		if field == 15 { p.sections[0] = nil }
+		if field == 16 { p.sections[0].items[1].expression.symbol = "missing" }
+		if field == 17 { p.sections[0].alignment = 32 }
+		if field == 18 { p.sections[0].items[1].expression.flavour = amd64obj.GOTRelaxed; p.sections[0].items[1].expression.addend = 1 }
+		if field == 19 { p.sections[0].items[1].instruction.opcode = amd64.LEA; p.sections[0].items[1].expression.flavour = amd64obj.GOTRelaxed }
+		reject(p)
+	}
+}
+
+fn findSection(image:object.ELFImage, name:string) int64
+{
+	for index, s = image.sections { if s.name == name { ret index } }
+	require(false, "missing section " + name); ret -1
+}
+
+fn bindingFixture() amd64obj.ELFProgram
+{
+	p = new amd64obj.ELFProgram
+	start = section(p, ".text.start", elfobj.Alloc | elfobj.Exec)
+	symbol(p, "_start", elfobj.Global, elfobj.Function, uint64(19), true); label(start, "_start")
+	emit(start, branch(amd64.CALL), "replaceable", 0, 0); emit(start, branch(amd64.CALL), "weak_caller", 0, 0)
+	move = simple(amd64.MOVReg); move.destination = amd64.GPR(7, 32); move.source = amd64.GPR(0, 32); emit(start, move, "", 0, 0)
+	move = simple(amd64.MOVImm); move.destination = amd64.GPR(0, 32); move.immediate = 60; emit(start, move, "", 0, 0)
+	emit(start, simple(amd64.SYSCALL), "", 0, 0)
+	d = section(p, ".text.definition", elfobj.Alloc | elfobj.Exec)
+	symbol(p, "replaceable", elfobj.Global, elfobj.Function, uint64(6), true); label(d, "replaceable")
+	move = simple(amd64.MOVImm); move.destination = amd64.GPR(0, 32); move.immediate = 42
+	emit(d, move, "", 0, 0); emit(d, simple(amd64.RET), "", 0, 0)
+	symbol(p, "weak_caller", elfobj.Global, elfobj.Function, uint64(5), true); label(d, "weak_caller"); emit(d, branch(amd64.JMP), "weak_target", 0, 0)
+	weak = symbol(p, "weak_target", elfobj.Weak, elfobj.Function, uint64(6), true); weak.visibility = 2; label(d, "weak_target")
+	move = simple(amd64.MOVImm); move.destination = amd64.GPR(0, 32); move.immediate = 19
+	emit(d, move, "", 0, 0); emit(d, simple(amd64.RET), "", 0, 0)
+	unused = section(p, ".text.unused", elfobj.Alloc | elfobj.Exec)
+	symbol(p, "unused", elfobj.Global, elfobj.Function, uint64(6), true); label(unused, "unused")
+	move = simple(amd64.MOVImm); move.destination = amd64.GPR(0, 32); move.immediate = 99
+	emit(unused, move, "", 0, 0); emit(unused, simple(amd64.RET), "", 0, 0)
+	section(p, ".note.GNU-stack", uint64(0))
+	ret p
+}
+
+fn linkedSymbol(image:object.ELFImage, name:string) object.ELFImageSymbol
+{
+	for table = image.symbolTables
+	{
+		if table.dynamic { continue }
+		for s = table.symbols { if s.name == name { ret s } }
+	}
+	require(false, "missing linked symbol: " + name); ret nil
+}
+
+fn checkLinked(path:string)
+{
+	data, err = os.ReadfileBytes(path); require(err == nil, "read linked control")
+	image, err = object.ParseELFImage(data); require(err == nil, "parse linked control")
+	caller = linkedSymbol(image, "weak_caller"); target = linkedSymbol(image, "weak_target")
+	s = image.sections[caller.sectionIndex]
+	at = int64(s.fileOffset + caller.value - s.address)
+	i, consumed, err = amd64.Decode(data[at:])
+	require(err == nil and i.opcode == amd64.JMP and int64(caller.value) + consumed + i.immediate == int64(target.value), "weak call was bound to superseded definition")
+	s = image.sections[target.sectionIndex]; at = int64(s.fileOffset + target.value - s.address)
+	i, _, err = amd64.Decode(data[at:]); require(err == nil and i.opcode == amd64.MOVImm and i.immediate == 87, "strong definition did not replace weak definition")
+	if image.type == 3
+	{
+		found = false
+		for table = image.relocationTables
+		{
+			if table.symbolTable < 0 { continue }
+			for r = table.relocations
+			{
+				if r.type != 7 { continue }
+				name = image.symbolTables[table.symbolTable].symbols[r.symbolIndex].name
+				if name == "replaceable" { found = true }
+			}
+		}
+		require(found, "default-visible definition lost dynamic interposition")
+	}
+	else
+	{
+		for table = image.symbolTables
+		{
+			for s = table.symbols { require(s.name != "unused", "unused section was not garbage-collected") }
+		}
+	}
+}
+
+fn compare(a:object.ELFImage, b:object.ELFImage, data:[]byte, reference:[]byte)
+{
+	require(a.type == 1 and b.type == 1 and a.machine == b.machine and a.osABI == b.osABI and a.abiVersion == b.abiVersion, "ELF header")
+	for s = a.sections
+	{
+		if s.type == 0 or s.type == 2 or s.type == 3 or s.type == 4 { continue }
+		t = b.sections[findSection(b, s.name)]
+		require(s.type == t.type and s.flags == t.flags and s.size == t.size and s.alignment == t.alignment and s.entrySize == t.entrySize, "section attributes: " + s.name)
+		if s.type != elfobj.Nobits
+		{
+			for offset = uint64(0); offset < s.size; offset += 1 { require(data[int64(s.fileOffset + offset)] == reference[int64(t.fileOffset + offset)], "section bytes: " + s.name) }
+		}
+	}
+	for s = a.symbolTables[0].symbols
+	{
+		if s.name == "" { continue }
+		found = false
+		for t = b.symbolTables[0].symbols
+		{
+			if s.name != t.name { continue }; found = true
+			require(s.value == t.value and s.size == t.size and s.info == t.info and s.other == t.other, "symbol fields: " + s.name)
+			if s.sectionIndex == 0 or s.sectionIndex >= elfobj.Absolute { require(s.sectionIndex == t.sectionIndex, "special symbol index") }
+			else { require(a.sections[s.sectionIndex].name == b.sections[t.sectionIndex].name, "symbol section") }
+		}
+		require(found, "missing independent symbol: " + s.name)
+	}
+	require(len(a.relocationTables) == len(b.relocationTables), "relocation table count")
+	for table = a.relocationTables
+	{
+		target = a.sections[table.targetSection].name; found = false
+		for other = b.relocationTables
+		{
+			if b.sections[other.targetSection].name != target { continue }; found = true
+			require(len(table.relocations) == len(other.relocations), "relocation count: " + target)
+			for index, r = table.relocations
+			{
+				u = other.relocations[index]
+				require(r.offset == u.offset and r.type == u.type and r.addend == u.addend and r.hasAddend and u.hasAddend, "relocation fields: " + target)
+				s = a.symbolTables[table.symbolTable].symbols[r.symbolIndex]; t = b.symbolTables[other.symbolTable].symbols[u.symbolIndex]
+				if (s.info & 15) == elfobj.SectionType
+				{
+					require((t.info & 15) == elfobj.SectionType and a.sections[s.sectionIndex].name == b.sections[t.sectionIndex].name, "section-symbol relocation target")
+				}
+				else { require(s.name == t.name, "named relocation target") }
+			}
+		}
+		require(found, "missing independent relocation table")
+	}
+}
+
+fn main()
+{
+	checkBinding(); checkArithmetic(); checkInvalid()
+	p = fixture(); data, err = amd64obj.EncodeELF(p)
+	if err != nil { eprintln("{}", err); exit(1) }
+	again, err = amd64obj.EncodeELF(p); require(err == nil and binary.Equal(data, again), "determinism")
+	image, err = object.ParseELFImage(data); require(err == nil, "read generated ELF")
+	control = os.Envstr("MEH_AMD64_ELF_CONTROL", "")
+	if len(control) > 0
+	{
+		reference, err = os.ReadfileBytes(control); require(err == nil, "read independent object")
+		parsed, err = object.ParseELFImage(reference); require(err == nil, "parse independent object")
+		compare(image, parsed, data, reference)
+	}
+	output = os.Envstr("MEH_AMD64_ELF_OUTPUT", "")
+	if len(output) > 0 { require(os.Writefile(output, str(data, 0, len(data))) == nil, "write structured ELF") }
+	bindingOutput = os.Envstr("MEH_AMD64_ELF_BINDINGS", "")
+	if len(bindingOutput) > 0
+	{
+		bindingData, err = amd64obj.EncodeELF(bindingFixture()); require(err == nil, "encode binding control")
+		require(os.Writefile(bindingOutput, str(bindingData, 0, len(bindingData))) == nil, "write binding control")
+	}
+	linked = os.Envstr("MEH_AMD64_ELF_LINKED", ""); if len(linked) > 0 { checkLinked(linked) }
+	println("structured amd64 ELF: layout, bindings, RELA, metadata and controls passed")
+}

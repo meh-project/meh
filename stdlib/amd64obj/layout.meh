@@ -1,6 +1,36 @@
 @mod amd64obj
 @inc amd64
-@inc macho
+
+const MaxOutputBytes:int64 = 268435456
+
+// Private layout inputs retain only byte layout and binding policy. Container
+// adapters validate and preserve their own native metadata separately.
+class layoutSymbol
+{
+	name:string
+	defined:bool
+	alternate:bool
+	interposable:bool
+}
+
+class layoutSection
+{
+	alignment:int64
+	zero:bool
+	items:[]Item
+}
+
+class layoutInput
+{
+	sections:[]layoutSection
+	symbols:[]layoutSymbol
+	features:int64
+	perSymbolAtoms:bool
+	elf:bool
+	maxSections:int64
+	maxSymbols:int64
+	fn init() { self.sections = new([]layoutSection); self.symbols = new([]layoutSymbol) }
+}
 
 class labelLocation
 {
@@ -30,10 +60,12 @@ class outputPlan
 {
 	labels:map[string]labelLocation
 	symbols:map[string]int64
+	interposable:map[string]bool
 	sections:[]sectionLayout
 	fn init()
 	{
 		self.labels = new(map[string]labelLocation); self.symbols = new(map[string]int64)
+		self.interposable = new(map[string]bool)
 		self.sections = new([]sectionLayout)
 	}
 }
@@ -45,9 +77,7 @@ fn validName(name:string) bool
 	ret true
 }
 
-fn isZeroFill(flags:int64) bool { kind = flags & 255; ret kind == 1 or kind == 12 or kind == 18 }
-
-fn validateItem(i:Item, zero:bool) error
+fn validateItem(i:Item, zero:bool, elf:bool) error
 {
 	if i == nil or i.kind < ItemInstruction or i.kind > ItemAddress { ret outputError("unknown output operation") }
 	if i.kind != ItemInstruction and i.instruction != nil { ret outputError("unexpected instruction operand") }
@@ -65,7 +95,8 @@ fn validateItem(i:Item, zero:bool) error
 	if i.expression != nil
 	{
 		e = i.expression
-		if !validName(e.symbol) or (len(e.subtract) != 0 and !validName(e.subtract)) or e.flavour < Direct or e.flavour > TLVP { ret outputError("invalid symbolic expression") }
+		maximum = TLVP; if elf { maximum = GOTRelaxed }
+		if !validName(e.symbol) or (len(e.subtract) != 0 and !validName(e.subtract)) or e.flavour < Direct or e.flavour > maximum { ret outputError("invalid symbolic expression") }
 		if i.kind == ItemInstruction and len(e.subtract) != 0 { ret outputError("instruction expression cannot subtract symbols") }
 	}
 	ret nil
@@ -87,9 +118,9 @@ fn relaxable(item:Item) bool
 	ret item.expression != nil and item.expression.flavour == Direct and (item.instruction.opcode == amd64.JMP or item.instruction.opcode == amd64.Jcc)
 }
 
-fn prepare(p:Program) outputPlan, error
+fn prepare(p:layoutInput) outputPlan, error
 {
-	if p == nil or len(p.sections) > 255 or len(p.symbols) > macho.MaxObjectBytes / 16 { ret nil, outputError("invalid program or section/symbol count") }
+	if p == nil or len(p.sections) > p.maxSections or len(p.symbols) > p.maxSymbols { ret nil, outputError("invalid program or section/symbol count") }
 	nop = new amd64.Instruction; nop.opcode = amd64.NOP
 	_, featureErr = amd64.EncodeWithFeatures(nop, p.features)
 	if featureErr != nil { ret nil, featureErr }
@@ -99,16 +130,16 @@ fn prepare(p:Program) outputPlan, error
 		if symbol == nil or !validName(symbol.name) { ret nil, outputError("invalid symbol declaration") }
 		_, duplicate = plan.symbols[symbol.name]
 		if duplicate { ret nil, outputError("duplicate symbol declaration: " + symbol.name) }
-		if symbol.kind == macho.SymbolSection and (symbol.section != 0 or symbol.value != uint64(0)) { ret nil, outputError("section symbol values belong to layout") }
 		plan.symbols[symbol.name] = index
+		plan.interposable[symbol.name] = symbol.interposable
 	}
 	for section = p.sections
 	{
-		if section == nil or !validName(section.name) or !validName(section.segment) or len(section.name) > 16 or len(section.segment) > 16 or section.alignment < 0 or section.alignment > 31 { ret nil, outputError("invalid section") }
+		if section == nil or section.alignment < 0 or section.alignment > 31 { ret nil, outputError("invalid section") }
 		out = new sectionLayout; out.alignment = section.alignment
 		for item = section.items
 		{
-			err = validateItem(item, isZeroFill(section.flags))
+			err = validateItem(item, section.zero, p.elf)
 			if err != nil { ret nil, err }
 			entry = new itemLocation
 			if item.kind == ItemInstruction
@@ -124,7 +155,9 @@ fn prepare(p:Program) outputPlan, error
 					{
 						if encoded[n] != 0 { ret nil, outputError("symbolic instruction requires a zero displacement") }
 					}
-					flavourErr = instructionFlavour(item)
+					flavourErr:error = nil
+					if p.elf { flavourErr = elfInstructionFlavour(item) }
+					else { flavourErr = instructionFlavour(item) }
 					if flavourErr != nil { ret nil, flavourErr }
 					if relaxable(item)
 					{
@@ -141,14 +174,14 @@ fn prepare(p:Program) outputPlan, error
 	ret plan, nil
 }
 
-fn place(p:Program, plan:outputPlan) error
+fn place(p:layoutInput, plan:outputPlan) error
 {
 	plan.labels = new(map[string]labelLocation)
 	fileBytes = int64(0)
 	for sectionIndex, section = p.sections
 	{
 		out = plan.sections[sectionIndex]
-		zero = isZeroFill(section.flags); limit = macho.MaxObjectBytes
+		zero = section.zero; limit = MaxOutputBytes
 		if zero { limit = 9223372036854775807 }
 		position = int64(0); atom = int64(0); anchor = ""
 		for index, item = section.items
@@ -172,10 +205,10 @@ fn place(p:Program, plan:outputPlan) error
 				if found
 				{
 					s = p.symbols[declared]
-					if s.kind != macho.SymbolSection { ret outputError("label conflicts with non-section symbol") }
-					if (s.descriptor & macho.SymbolAlternateEntry) == 0
+					if !s.defined { ret outputError("label conflicts with non-section symbol") }
+					if !s.alternate
 					{
-						if (p.flags & macho.SubsectionsViaSymbols) != 0 { atom += 1 }
+						if p.perSymbolAtoms { atom += 1 }
 						anchor = item.name
 					}
 				}
@@ -189,15 +222,21 @@ fn place(p:Program, plan:outputPlan) error
 		out.size = position
 		if zero { continue }
 		boundary = int64(1) << out.alignment; padding = (boundary - fileBytes % boundary) % boundary
-		if padding > macho.MaxObjectBytes - fileBytes { ret outputError("file-backed sections exceed limit") }
+		if padding > MaxOutputBytes - fileBytes { ret outputError("file-backed sections exceed limit") }
 		fileBytes += padding
-		if out.size > macho.MaxObjectBytes - fileBytes { ret outputError("file-backed sections exceed limit") }
+		if out.size > MaxOutputBytes - fileBytes { ret outputError("file-backed sections exceed limit") }
 		fileBytes += out.size
 	}
 	ret nil
 }
 
-fn layout(p:Program) outputPlan, error
+fn canResolve(plan:outputPlan, name:string, section:int64, atom:int64) bool
+{
+	label, found = plan.labels[name]
+	ret found and label.section == section and label.atom == atom and !plan.interposable[name]
+}
+
+fn planLayout(p:layoutInput) outputPlan, error
 {
 	plan, err = prepare(p)
 	if err != nil { ret nil, err }
@@ -217,8 +256,8 @@ fn layout(p:Program) outputPlan, error
 				field, fieldErr = amd64.DescribeFixup(entry.data)
 				if fieldErr != nil { ret nil, fieldErr }
 				if field.width == 32 { continue }
-				label, local = plan.labels[item.expression.symbol]
-				widen = !local or label.section != sectionIndex + 1 or label.atom != entry.atom
+				label = plan.labels[item.expression.symbol]
+				widen = !canResolve(plan, item.expression.symbol, sectionIndex + 1, entry.atom)
 				if !widen
 				{
 					displacement, diffErr = checkedAdd(label.offset - entry.offset - entry.size, item.expression.addend)

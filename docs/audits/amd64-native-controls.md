@@ -119,3 +119,53 @@ This completes the structured amd64 Mach-O output step. ELF producer integration
 remaining instruction families, analysed-frontend lowering, physical Intel and
 full runtime/ABI acceptance remain in root TODO.md. No compiler was installed
 or release tagged.
+
+## Structured AMD64 ELF64 output
+
+`amd64obj.EncodeELF` and `BuildELFObject` now consume explicit native ELF section
+and symbol declarations plus the shared instruction/data operations. The small
+private layout model was extracted from the Mach-O adapter: it retains byte
+layout and binding policy while each adapter preserves its native metadata.
+No Mach-O relocation or descriptor translation is used for ELF output.
+
+ELF references use explicit RELA addends, accounting for the field-to-instruction
+end bias and temporary-label offsets through local section symbols. Direct,
+PLT, GOT, explicitly relaxable GOT loads and initial/local-exec TLS offset records
+are supported. Data differences resolve within a non-interposable section or
+use PC32/PC64 when the subtracted label belongs to the field's section; other
+unrepresentable expressions fail explicitly. Default-visible global and all weak
+definitions retain relocations. This policy follows the primary
+[ELF symbol binding/visibility specification](https://gabi.xinuos.com/elf/05-symtab.html)
+and was independently checked against static weak replacement and dynamic
+interposition in LLD's actual linked output. Relocation selection was also
+cross-checked with LLVM's primary
+[X86 ELF writer source](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/X86/MCTargetDesc/X86ELFObjectWriter.cpp).
+
+`tests/object/amd64_elf_output_test.sh` passed both native and LLVM host compiler
+backends using the preserved phase-2 compiler identified above. Apple Clang
+21.0.0 and LLVM MC 23.1.4 independently reproduced section bytes/attributes,
+named symbol metadata and eleven relocation kinds, including signed addend
+extremes and PC-relative differences whose base precedes the field. LLVM readobj
+23.1.4 accepted the generated records. Explicitly selected LLD/llvm-ar 23.1.4
+completed relocatable, final, shared-library and archive links. Linked-code
+assertions require a same-section weak call to target the replacement strong
+body; dynamic relocation assertions retain interposition of a default-visible
+definition. Garbage collection removes an independently unused section.
+
+The running standalone producer emitted byte-identical objects with an empty
+PATH and unusable LLVM prefix. This checks internal object production, not the
+compiler's still-outstanding LLVM-free cold-build gate. Unit checks also cover
+all binding/visibility combinations, long section names, cross-section temporary
+references, four-GiB virtual extents, ABI identities, malformed metadata, true
+signed overflow and a representable sum with overflowing intermediate terms.
+The existing structured Mach-O suite passed both host backends and both
+assembler/linker execution controls through Rosetta after the layout extraction.
+
+The first LLVM MC control invocation rejected an unavailable relaxation command
+option. The final controls use normal assembler options and explicit native
+GOTRelaxed policy, checking REX_GOTPCRELX alongside ordinary GOTPCREL records.
+
+Compiler lowering, runtime/provider selection and installed compiler state are
+unchanged. General/local-dynamic TLS production, structured ARM64 ELF, remaining
+metadata/relocation coverage, Linux/BSD/physical Intel execution and full runtime
+acceptance remain outstanding. Cross-linking was not counted as execution.

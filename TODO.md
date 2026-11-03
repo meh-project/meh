@@ -10,10 +10,9 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register and MOV/LEA addressing foundation.
-- Extend the initial ARM64/amd64 ELF64 writer to remaining required metadata and
-  relocation forms, and connect structured producers. Prove native-target
-  object/ABI acceptance beyond the verified structured amd64 Mach-O and cross-ELF
-  container controls.
+- Connect structured ARM64 output to ELF64 and complete remaining ELF metadata
+  and relocation forms. Prove Linux/BSD object/ABI acceptance beyond the verified
+  structured amd64 Mach-O/ELF container and cross-link controls.
 - Lower the analysed frontend into structured amd64 operations, preserving all
   language/runtime/library ABIs, ownership, cancellation and coroutine contracts.
   Prove machine optimisations against explicit instruction effects.

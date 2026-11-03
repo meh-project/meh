@@ -11,7 +11,7 @@ typed memory operands. Other forms are errors. This is an architecture
 foundation, not a native CPU backend.
 
 [`amd64obj`](../amd64obj/README.md) consumes these instructions for structured
-Mach-O output, symbolic reference resolution and branch relaxation.
+Mach-O/ELF output, symbolic reference resolution and branch relaxation.
 
 `Instruction` uses explicit destination/source registers. `GPR(0..15, width)`
 selects an 8/16/32/64-bit view of RAX..R15. `HighByte(0..3)` selects AH..BH;

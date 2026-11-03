@@ -1,10 +1,13 @@
 # Structured AMD64 object output
 
-`@inc amd64obj` constructs native macOS x86_64 objects from typed instructions,
+`@inc amd64obj` constructs native x86_64 Mach-O and ELF64 objects from typed instructions,
 labels, data, alignment, reserve operations and symbolic expressions. `Encode`
 runs no assembler or linker and parses no assembly text. `BuildObject` returns
-the corresponding validated `macho.Object`. Compiler lowering is not yet wired
-to this module; ELF producer integration remains separate work.
+the corresponding validated `macho.Object`. `EncodeELF` and `BuildELFObject` use
+native ELF metadata and the same instruction layout. Compiler lowering is not
+yet wired to this module.
+
+## Mach-O
 
 The interface follows `arm64obj`: append `OutputSection` records to a `Program`,
 declare native `macho.Symbol` records, and append `Instruction`, `Data`, `Label`,
@@ -70,3 +73,75 @@ symbols and all ten native relocation kinds. Apple ld/LLD execute Rosetta
 fixtures covering calls, local references, GOT/TLS, signed addends, dead
 stripping, weak/private symbols, archives and dylibs. This does not establish
 physical Intel or full Meh amd64 runtime/ABI acceptance.
+
+## ELF64
+
+`ELFProgram` contains `ELFOutputSection` records and `ELFDeclaration` symbols.
+Sections carry native ELF names, types, flags, alignment exponents and entry
+sizes, plus the same typed item lists. Names may exceed Mach-O's 16-byte limit.
+`osABI` and `abiVersion` retain the producer's target policy; zero is the default.
+No Mach-O section attributes or symbol descriptors are translated into ELF.
+
+An `ELFDeclaration(nativeSymbol, defined)` preserves an `elfobj.Symbol`'s binding,
+type, visibility and size. Defined declarations require zero input section/value
+and bind their names to labels; layout supplies the actual section and offset.
+Other declarations retain undefined, absolute, common or explicit local section
+symbol fields. Named declarations must be unique. Temporary label references
+use native local section symbols, synthesised when needed, with their byte
+offsets in explicit RELA addends. Inputs remain unchanged.
+
+Sections are independent layout units. Direct references inside one section can
+resolve for temporary/local symbols and strong non-default-visible definitions.
+Default-visible global and all weak definitions retain relocations, including
+weak definitions with hidden visibility, so linking can replace or interpose
+them. Branch relaxation uses these binding rules and the shared monotonic layout.
+
+Direct external branches use PLT32 for global/weak symbols and PC32 for locals.
+RIP-relative direct operands use PC32. `PLT` explicitly selects a disp32 branch.
+`GOT` selects GOTPCREL without relaxation; it supports 64-bit RIP-relative MOV
+loads/LEA and four-byte data references. `GOTRelaxed` permits only 64-bit RIP MOV
+loads with zero source addend and emits REX_GOTPCRELX, allowing compatible
+linkers to relax the reference. All modified references require declared names.
+
+`GOTTPOFF` supports initial-exec TLS offset loads and four-byte data references.
+`TPOFF`/`DTPOFF` support four/eight-byte TLS data offsets; TLS references require
+native TLS symbol declarations. Darwin's `TLVP`, general/local-dynamic TLS and
+other unimplemented forms are explicit errors. These supported reference records
+do not establish complete TLS code lowering or target runtime acceptance.
+
+Instruction RELA addends account for the distance from the field to instruction
+end, leaving encoded fields zero. Data references use native ELF field origins:
+four/eight-byte direct addresses select unsigned absolute relocations, while
+GOT/GOTTPOFF data references are PC-relative to the field address. Signed addends
+retain all 64 bits, with overflow checked after combining temporary offsets and
+PC bias. Final address/displacement range checks belong to the target linker.
+
+Differences between non-interposable labels in one section resolve locally.
+Other differences are representable as PC32/PC64 when the subtracted label is
+non-interposable and lies in the field's section. General two-symbol differences
+are rejected; ELF emission does not translate Mach-O subtractor pairs.
+
+`BuildELFObject` validates the complete `elfobj.Object` without allocating encoded
+file bytes. `EncodeELF` serialises it directly through the native ELF64 writer.
+Zero-fill, debug/unwind bytes, symbol visibility, merge/string entry sizes and
+target ABI fields retain their native representation. Unsupported metadata is
+rejected by the ELF writer.
+
+```sh
+ELF_TEST_LLVM_MC=/path/to/llvm-mc \
+ELF_TEST_READOBJ=/path/to/llvm-readobj \
+ELF_TEST_LLD=/path/to/ld.lld \
+ELF_TEST_AR=/path/to/llvm-ar \
+  sh tests/object/amd64_elf_output_test.sh /path/to/mehc
+```
+
+Controls compare sections, symbols, explicit RELA addends and relocation targets
+with Apple Clang and LLVM MC. LLD partial/final/shared links and archives prove
+weak replacement, dynamic interposition and section garbage collection through
+independent linked-record/code assertions. Unit checks cover binding/visibility,
+cross-section references, signed arithmetic, long section names, target ABI
+identity, large virtual extents, malformed metadata and deterministic output.
+The running producer emits identical objects with an empty tool path. Both host
+compiler backends and the existing Mach-O controls are checked. Linux/BSD and
+physical Intel execution remain outstanding; cross-link checks are not execution
+acceptance or full compiler LLVM-free cold-build acceptance.
