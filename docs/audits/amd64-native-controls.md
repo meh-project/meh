@@ -31,3 +31,9 @@ under both baseline host backends against both independent assemblers. This
 includes all truncation points and decoded operands, signed boundary/addend
 checks, invalid feature masks, malformed prefixes and register write/alias rules.
 No amd64 execution or ABI acceptance is implied by architecture-byte checks.
+
+The next architecture increment adds typed MOV/LEA memory operands. The expanded
+43,509-instruction, 240,315-byte corpus passed both host backends and both
+assemblers, including ModRM/SIB register fields, signed displacement boundaries,
+RIP-relative fixups, high-byte restrictions with extended address registers and
+every truncation point. A freshly rebuilt source compiler also ran the controls.
