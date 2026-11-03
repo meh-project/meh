@@ -5,6 +5,30 @@ items to their remaining work.
 
 Deferred ideas are in the [wish list](docs/wishlist.md).
 
+## Native CPU emission and LLVM independence
+
+- Complete standalone amd64 instruction families, register views, addressing,
+  feature validation, decoding, formatting and fixups with independent assembler
+  controls, malformed-input checks and boundary coverage.
+- Add structured amd64 output with monotonic branch relaxation and atom-aware
+  reference resolution. Complete amd64 Mach-O and ARM64/amd64 ELF64 emission;
+  independently validate relocation, symbol, TLS, debug and unwind records.
+- Lower the analysed frontend into structured amd64 operations, preserving all
+  language/runtime/library ABIs, ownership, cancellation and coroutine contracts.
+  Prove machine optimisations against explicit instruction effects.
+- Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
+  formats, preserving SDK and linker-script contracts without LLVM extraction.
+- Integrate native runtime/stdlib providers, foreign sources, archives, metadata,
+  cache identities and lazy platform-tool selection. Retain explicit compatible
+  tools; isolate LLVM discovery and code generation to WASI after coverage passes.
+- Verify fresh/warm caches and isolated installation with LLVM unavailable,
+  sanitiser contracts, library/foreign boundaries and three fresh self-hosting
+  generations with the established second/third fixpoint comparison.
+- Complete local Darwin ARM64/Rosetta acceptance, matching Linux/BSD hosts and
+  physical Intel execution. Missing hosts are outstanding gates. Verify WASI and
+  LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
+  the wishlist item only after its replacement and acceptance are complete.
+
 ## Paused native ARM64 coroutine recovery
 
 - Assess additional scalar slot reuse against the verified

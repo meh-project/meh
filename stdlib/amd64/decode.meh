@@ -1,0 +1,106 @@
+@mod amd64
+
+// Decode reports the consumed length. Unsupported, reserved or truncated forms
+// return nil, zero and an error; callers retain original bytes for inspection.
+// Redundant prefixes outside the supported canonical subset are rejected.
+fn Decode(data:[]byte) Instruction, int64, error { ret DecodeWithFeatures(data, 0) }
+
+fn decodeError(message:string) Instruction, int64, error { ret nil, 0, instructionError(message) }
+
+fn readImmediate(data:[]byte, at:int64, width:int64) int64
+{
+	value = uint64(0)
+	for n = 0; n < width / 8; n += 1 { value |= uint64(data[at + n]) << (n * 8) }
+	if width < 64 and (value & (uint64(1) << (width - 1))) != 0 { value |= uint64(0xffffffffffffffff) << width }
+	ret int64(value)
+}
+
+// DecodeWithFeatures validates the feature mask before reading input.
+fn DecodeWithFeatures(data:[]byte, features:int64) Instruction, int64, error
+{
+	if features != 0 { ret decodeError("unsupported feature mask") }
+	if len(data) == 0 { ret decodeError("truncated instruction") }
+	at = int64(0)
+	width = int64(32)
+	has66 = false
+	if data[at] == 0x66 { width = 16; has66 = true; at += 1 }
+	if at >= len(data) { ret decodeError("truncated instruction") }
+	rex = int64(0)
+	if data[at] >= 0x40 and data[at] <= 0x4f
+	{
+		rex = int64(data[at]); at += 1
+		if (rex & 8) != 0 { width = 64 }
+	}
+	if at >= len(data) { ret decodeError("truncated instruction") }
+	op = int64(data[at]); at += 1
+	i = new Instruction
+	if op == 0x90 { i.opcode = NOP }
+	else if op == 0xc3 { i.opcode = RET }
+	else if op == 0xcc { i.opcode = INT3 }
+	else if op == 0xe8 or op == 0xe9 or op == 0xeb or (op >= 0x70 and op <= 0x7f)
+	{
+		i.opcode = JMP; i.displacementWidth = 32
+		if op == 0xe8 { i.opcode = CALL }
+		if op == 0xeb or (op >= 0x70 and op <= 0x7f) { i.displacementWidth = 8 }
+		if op >= 0x70 and op <= 0x7f { i.opcode = Jcc; i.condition = op & 15 }
+	}
+	else if op == 0x0f
+	{
+		if at >= len(data) { ret decodeError("truncated instruction") }
+		second = int64(data[at]); at += 1
+		if second == 0x05 { i.opcode = SYSCALL }
+		else if second == 0x0b { i.opcode = UD2 }
+		else if second >= 0x80 and second <= 0x8f { i.opcode = Jcc; i.condition = second & 15; i.displacementWidth = 32 }
+		else { ret decodeError("unsupported two-byte opcode") }
+	}
+	else if op >= 0x50 and op <= 0x5f
+	{
+		if (rex & 14) != 0 { ret decodeError("unsupported stack prefix") }
+		stackWidth = int64(64)
+		if has66 { stackWidth = 16 }
+		i.opcode = PUSH
+		if op >= 0x58 { i.opcode = POP }
+		i.destination = GPR((op & 7) | ((rex & 1) << 3), stackWidth)
+	}
+	else if op >= 0xb0 and op <= 0xbf
+	{
+		if (rex & 6) != 0 { ret decodeError("unsupported immediate prefix") }
+		if op < 0xb8 { width = 8; if has66 or (rex & 8) != 0 { ret decodeError("unsupported byte prefix") } }
+		i.opcode = MOVImm
+		i.destination = decodedRegister((op & 7) | ((rex & 1) << 3), width, rex != 0)
+		if len(data) - at < width / 8 { ret decodeError("truncated immediate") }
+		i.immediate = readImmediate(data, at, width); at += width / 8
+	}
+	else
+	{
+		if op == 0x88 or op == 0x89 { i.opcode = MOVReg }
+		else if op == 0x84 or op == 0x85 { i.opcode = TESTReg }
+		else if op <= 0x39 and (op & 6) == 0 { i.opcode = ADDReg + (op >> 3) }
+		else { ret decodeError("unsupported opcode") }
+		if (op & 1) == 0
+		{
+			width = 8
+			if has66 or (rex & 8) != 0 { ret decodeError("unsupported byte prefix") }
+		}
+		if (rex & 2) != 0 { ret decodeError("unsupported register prefix") }
+		if at >= len(data) { ret decodeError("truncated ModRM") }
+		modrm = int64(data[at]); at += 1
+		if (modrm & 0xc0) != 0xc0 { ret decodeError("unsupported memory operand") }
+		i.destination = decodedRegister((modrm & 7) | ((rex & 1) << 3), width, rex != 0)
+		i.source = decodedRegister(((modrm >> 3) & 7) | ((rex & 4) << 1), width, rex != 0)
+	}
+	if i.opcode <= Jcc
+	{
+		if rex != 0 or has66 { ret decodeError("unsupported instruction prefix") }
+		if relative(i)
+		{
+			if len(data) - at < i.displacementWidth / 8 { ret decodeError("truncated displacement") }
+			i.immediate = readImmediate(data, at, i.displacementWidth); at += i.displacementWidth / 8
+		}
+	}
+	if has66 and (rex & 8) != 0 { ret decodeError("redundant operand-size prefix") }
+	if at > 15 { ret decodeError("instruction exceeds 15 bytes") }
+	err = validate(i)
+	if err != nil { ret nil, 0, err }
+	ret i, at, nil
+}

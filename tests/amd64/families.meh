@@ -1,0 +1,297 @@
+@inc amd64
+@inc os
+@inc object
+@inc strings
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("amd64: {}", message); exit(1) }
+}
+
+fn equalBytes(a:[]byte, b:[]byte) bool
+{
+	if len(a) != len(b) { ret false }
+	for n, value = a { if value != b[n] { ret false } }
+	ret true
+}
+
+fn instruction(op:int64) amd64.Instruction
+{
+	i = new amd64.Instruction; i.opcode = op; ret i
+}
+
+fn branch(op:int64, width:int64, displacement:int64, condition:int64) amd64.Instruction
+{
+	i = instruction(op)
+	i.displacementWidth = width; i.immediate = displacement; i.condition = condition
+	ret i
+}
+
+fn register(op:int64, destination:amd64.Register, source:amd64.Register) amd64.Instruction
+{
+	i = instruction(op); i.destination = destination; i.source = source; ret i
+}
+
+fn reject(i:amd64.Instruction)
+{
+	_, encodeErr = amd64.Encode(i)
+	_, formatErr = amd64.Format(i)
+	require(encodeErr != nil and formatErr != nil, "invalid operands accepted")
+}
+
+fn sameRegister(a:amd64.Register, b:amd64.Register) bool
+{
+	if a == nil { ret b == nil }
+	ret b != nil and a.kind == b.kind and a.width == b.width and a.number == b.number
+}
+
+fn corpus() []amd64.Instruction
+{
+	rows = new([]amd64.Instruction)
+	for op = amd64.NOP; op <= amd64.SYSCALL; op += 1 { append(rows, instruction(op)) }
+	for op = [amd64.JMP, amd64.CALL, amd64.Jcc]
+	{
+		for width = [8, 32]
+		{
+			if op == amd64.CALL and width == 8 { continue }
+			limit = int64(1) << (width - 1)
+			conditions = int64(1)
+			if op == amd64.Jcc { conditions = 16 }
+			for cc = 0; cc < conditions; cc += 1
+			{
+				for displacement = [-limit, -limit + 1, -1, 0, 1, limit - 2, limit - 1] { append(rows, branch(op, width, displacement, cc)) }
+			}
+		}
+	}
+	for number = 0; number < 16; number += 1
+	{
+		for width = [16, 64]
+		{
+			for op = [amd64.PUSH, amd64.POP] { append(rows, register(op, amd64.GPR(number, width), nil)) }
+		}
+	}
+	registers = new([]amd64.Register)
+	for width = [8, 16, 32, 64]
+	{
+		for number = 0; number < 16; number += 1 { append(registers, amd64.GPR(number, width)) }
+	}
+	for number = 0; number < 4; number += 1 { append(registers, amd64.HighByte(number)) }
+	for destination = registers
+	{
+		limit = int64(1) << (destination.width - 1)
+		minimum = -limit
+		maximum = limit - 1
+		if destination.width == 64 { minimum = -9223372036854775807 - 1; maximum = 9223372036854775807 }
+		for value = [minimum, -1, 0, 1, maximum]
+		{
+			i = register(amd64.MOVImm, destination, nil); i.immediate = value; append(rows, i)
+		}
+		for source = registers
+		{
+			if source.width != destination.width { continue }
+			rex = (source.kind == amd64.RegisterGPR and source.number >= 4) or (destination.kind == amd64.RegisterGPR and destination.number >= 4)
+			if rex and (source.kind == amd64.RegisterHighByte or destination.kind == amd64.RegisterHighByte) { continue }
+			for op = amd64.MOVReg; op <= amd64.TESTReg; op += 1
+			{
+				if op == amd64.MOVImm { continue }
+				append(rows, register(op, destination, source))
+			}
+		}
+	}
+	ret rows
+}
+
+fn checkRegisters()
+{
+	for number = 0; number < 16; number += 1
+	{
+		for width = [8, 16, 32, 64]
+		{
+			r = amd64.GPR(number, width)
+			mask, err = amd64.WriteMask(r)
+			expected = uint64(0xffffffffffffffff)
+			if width == 8 { expected = 255 }
+			if width == 16 { expected = 65535 }
+			require(err == nil and mask == expected, "partial write/zero extension mask")
+			require(amd64.Aliases(r, amd64.GPR(number, 64)), "register alias")
+			require(!amd64.Aliases(r, amd64.GPR((number + 1) % 16, 64)), "unrelated register alias")
+		}
+	}
+	for number = 0; number < 4; number += 1
+	{
+		r = amd64.HighByte(number)
+		mask, err = amd64.WriteMask(r)
+		require(err == nil and mask == 0xff00 and amd64.Aliases(r, amd64.GPR(number, 64)), "high-byte alias/write mask")
+	}
+	for r = [amd64.GPR(-1, 64), amd64.GPR(16, 64), amd64.GPR(0, 0), amd64.HighByte(4)]
+	{
+		_, err = amd64.RegisterName(r); require(err != nil, "invalid register name")
+		_, maskErr = amd64.WriteMask(r); require(maskErr != nil, "invalid register write mask")
+		require(!amd64.Aliases(r, r), "invalid register alias")
+	}
+	name, err = amd64.RegisterName(amd64.GPR(4, 8)); require(err == nil and name == "spl", "REX byte spelling")
+	name, err = amd64.RegisterName(amd64.HighByte(0)); require(err == nil and name == "ah", "high-byte spelling")
+}
+
+fn checkInvalid()
+{
+	reject(nil); reject(instruction(0)); reject(instruction(22))
+	for op = [amd64.JMP, amd64.CALL, amd64.Jcc]
+	{
+		for width = [8, 32]
+		{
+			limit = int64(1) << (width - 1)
+			for displacement = [-limit - 1, limit, -9223372036854775807 - 1, 9223372036854775807] { reject(branch(op, width, displacement, 0)) }
+		}
+		for width = [0, 16, 64] { reject(branch(op, width, 0, 0)) }
+	}
+	reject(branch(amd64.CALL, 8, 0, 0))
+	for cc = [-1, 16] { reject(branch(amd64.Jcc, 8, 0, cc)) }
+	reject(branch(amd64.JMP, 8, 0, 1))
+	for op = [amd64.PUSH, amd64.POP]
+	{
+		for width = [0, 8, 32, 128] { reject(register(op, amd64.GPR(0, width), nil)) }
+	}
+	for op = amd64.MOVReg; op <= amd64.TESTReg; op += 1
+	{
+		if op == amd64.MOVImm { continue }
+		reject(register(op, amd64.GPR(0, 64), amd64.GPR(0, 32)))
+		for high = 0; high < 4; high += 1
+		{
+			for number = 4; number < 16; number += 1
+			{
+				reject(register(op, amd64.HighByte(high), amd64.GPR(number, 8)))
+				reject(register(op, amd64.GPR(number, 8), amd64.HighByte(high)))
+			}
+		}
+	}
+	for width = [8, 16, 32]
+	{
+		limit = int64(1) << (width - 1)
+		for value = [-limit - 1, limit]
+		{
+			i = register(amd64.MOVImm, amd64.GPR(0, width), nil); i.immediate = value; reject(i)
+		}
+	}
+	i = instruction(amd64.NOP); i.immediate = 1; reject(i)
+	i = instruction(amd64.RET); i.source = amd64.GPR(0, 64); reject(i)
+	i = instruction(amd64.SYSCALL); i.condition = 1; reject(i)
+	i = branch(amd64.Jcc, 8, 0, 0); i.destination = amd64.GPR(0, 64); reject(i)
+	i = register(amd64.MOVReg, amd64.GPR(0, 64), amd64.GPR(0, 64)); i.immediate = 1; reject(i)
+	for features = [-1, 1, 2, 9223372036854775807]
+	{
+		_, err = amd64.EncodeWithFeatures(instruction(amd64.NOP), features); require(err != nil, "invalid encode features")
+		_, err = amd64.FormatWithFeatures(instruction(amd64.NOP), features); require(err != nil, "invalid format features")
+		_, consumed, err = amd64.DecodeWithFeatures([byte(0x90)], features); require(err != nil and consumed == 0, "invalid decode features")
+	}
+	features, err = amd64.FeaturesForCPU("generic"); require(err == nil and features == 0, "generic profile")
+	_, err = amd64.FeaturesForCPU("unknown"); require(err != nil, "unknown CPU profile")
+	for data = [new([]byte), [byte(0x0f)], [byte(0xff)], [byte(0x67), byte(0x90)], [byte(0x66), byte(0x90)], [byte(0x41), byte(0x90)], [byte(0xf0), byte(0x01), byte(0xc0)], [byte(0x66), byte(0x66), byte(0x90)], [byte(0x48), byte(0x40), byte(0x90)], [byte(0x89), byte(0x00)], [byte(0x66), byte(0x48), byte(0x89), byte(0xc0)]]
+	{
+		decoded, consumed, err = amd64.Decode(data)
+		require(decoded == nil and consumed == 0 and err != nil, "malformed/unsupported bytes decoded")
+	}
+	prefixes = bytes(16)
+	for n = 0; n < len(prefixes); n += 1 { prefixes[n] = byte(0x66) }
+	_, consumed, err = amd64.Decode(prefixes); require(err != nil and consumed == 0, "overlength input decoded")
+}
+
+fn checkFixups()
+{
+	for width = [8, 32]
+	{
+		limit = int64(1) << (width - 1)
+		for op = [amd64.JMP, amd64.Jcc]
+		{
+			data, _ = amd64.Encode(branch(op, width, 0, 3))
+			// JMP has no condition; use its own valid instruction.
+			if op == amd64.JMP { data, _ = amd64.Encode(branch(op, width, 0, 0)) }
+			f, err = amd64.DescribeFixup(data)
+			require(err == nil and f.width == width and f.offset + width / 8 == len(data) and f.instructionLength == len(data), "fixup descriptor")
+			for displacement = [-limit, -1, 0, 1, limit - 1]
+			{
+				patched, patchErr = amd64.PatchDisplacement(data, displacement)
+				decoded, _, decodeErr = amd64.Decode(patched)
+				require(patchErr == nil and decodeErr == nil and decoded.immediate == displacement, "signed displacement patch")
+				require(decoded.opcode == op and (op != amd64.Jcc or decoded.condition == 3), "fixup clobbered opcode/condition")
+				restored, _ = amd64.PatchDisplacement(patched, 0); require(equalBytes(data, restored), "fixup clobbered bytes")
+			}
+			for displacement = [-limit - 1, limit]
+			{
+				_, err = amd64.PatchDisplacement(data, displacement); require(err != nil, "out-of-range fixup")
+			}
+			for address = [uint64(0), uint64(0x1000), uint64(0xfffffffffffffff0)]
+			{
+				patched, err = amd64.ResolvePC(data, address, address + uint64(len(data)))
+				require(err == nil and equalBytes(data, patched), "fixup origin is not instruction end")
+			}
+		}
+	}
+	data, _ = amd64.Encode(branch(amd64.CALL, 32, 0, 0))
+	patched, err = amd64.ResolveFixup(data, 0x1000, 0x1006, -1)
+	require(err == nil and equalBytes(patched, data), "negative target addend")
+	patched, err = amd64.ResolveFixup(data, 0x1000, 0x1004, 1)
+	require(err == nil and equalBytes(patched, data), "positive target addend")
+	for target = [uint64(0), uint64(0x8000000000000000), uint64(0xffffffffffffffff)]
+	{
+		_, err = amd64.ResolvePC(data, 0x1000, target)
+		if target != 0 { require(err != nil, "distant target accepted") }
+	}
+	_, err = amd64.ResolvePC(data, 0xffffffffffffffff, 0); require(err != nil, "instruction end overflow")
+	_, err = amd64.ResolveFixup(data, 0, 0, -1); require(err != nil, "target underflow")
+	_, err = amd64.ResolveFixup(data, 0, 0xffffffffffffffff, 1); require(err != nil, "target overflow")
+	_, err = amd64.ResolveFixup(data, 0, 0, -9223372036854775807 - 1); require(err != nil, "INT64_MIN addend underflow")
+	_, err = amd64.ResolvePC(data, 0xfffffffffffffff0, 0); require(err != nil, "negative address difference overflow")
+	nop, _ = amd64.Encode(instruction(amd64.NOP))
+	_, err = amd64.DescribeFixup(nop); require(err != nil, "nonbranch has fixup")
+	_, err = amd64.PatchDisplacement(nop, 0); require(err != nil, "nonbranch patched")
+}
+
+fn main()
+{
+	checkRegisters(); checkInvalid(); checkFixups()
+	rows = corpus()
+	assembly = new([]string); append(assembly, ".intel_syntax noprefix\n.text\n")
+	allBytes = new([]byte)
+	for index, i = rows
+	{
+		encoded, err = amd64.Encode(i)
+		if err != nil { eprintln("row {}: {}", index, err); exit(1) }
+		decoded, consumed, decodeErr = amd64.Decode(encoded)
+		require(decodeErr == nil and consumed == len(encoded), "decode length")
+		require(decoded.opcode == i.opcode and decoded.immediate == i.immediate and decoded.condition == i.condition and decoded.displacementWidth == i.displacementWidth, "decoded operation/operands")
+		require(sameRegister(decoded.destination, i.destination) and sameRegister(decoded.source, i.source), "decoded register views")
+		roundtrip, roundtripErr = amd64.Encode(decoded)
+		require(roundtripErr == nil and equalBytes(roundtrip, encoded), "round trip changed bytes")
+		for length = 0; length < len(encoded); length += 1
+		{
+			partial, partialLength, partialErr = amd64.Decode(encoded[:length])
+			require(partialErr != nil and partial == nil and partialLength == 0, "truncated instruction produced an operation")
+		}
+		// A decoder consumes exactly one operation from a stream.
+		stream = bytes(len(encoded) + 1)
+		for n, value = encoded { stream[n] = value }
+		stream[len(encoded)] = byte(0xff)
+		_, streamLength, streamErr = amd64.Decode(stream)
+		require(streamErr == nil and streamLength == len(encoded), "decoder consumed following bytes")
+		text, formatErr = amd64.Format(i)
+		require(formatErr == nil, "valid instruction not formatted")
+		append(assembly, text + "\n")
+		for value = encoded { append(allBytes, value) }
+	}
+	output = os.Envstr("MEH_AMD64_ASSEMBLY", "")
+	if len(output) > 0 { require(os.Writefile(output, strings.Join(assembly, "")) == nil, "write reference assembly") }
+	fixture = os.Envstr("MEH_AMD64_OBJECT", "")
+	if len(fixture) > 0
+	{
+		data, readErr = os.ReadfileBytes(fixture); require(readErr == nil, "read reference object")
+		o, objectErr = object.Parse(data); require(objectErr == nil, "parse reference object")
+		section, found = object.FindSection(o, "__TEXT", "__text")
+		require(found and section.size == len(allBytes), "reference instruction stream size")
+		for n, actual = allBytes
+		{
+			if actual != data[section.offset + n] { eprintln("byte {}: native {} reference {}", n, actual, data[section.offset + n]); exit(1) }
+		}
+	}
+	println("amd64 control/register families: {} instructions, {} bytes passed", len(rows), len(allBytes))
+}

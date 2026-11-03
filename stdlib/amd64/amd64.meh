@@ -1,0 +1,165 @@
+@mod amd64
+
+const NOP:int64 = 1
+const RET:int64 = 2
+const INT3:int64 = 3
+const UD2:int64 = 4
+const SYSCALL:int64 = 5
+const JMP:int64 = 6
+const CALL:int64 = 7
+const Jcc:int64 = 8
+const PUSH:int64 = 9
+const POP:int64 = 10
+const MOVReg:int64 = 11
+const MOVImm:int64 = 12
+const ADDReg:int64 = 13
+const ORReg:int64 = 14
+const ADCReg:int64 = 15
+const SBBReg:int64 = 16
+const ANDReg:int64 = 17
+const SUBReg:int64 = 18
+const XORReg:int64 = 19
+const CMPReg:int64 = 20
+const TESTReg:int64 = 21
+
+// Instruction represents supported long-mode forms, without compiler or object
+// policy. Binary operations use destination/source; MOVImm uses destination and
+// immediate (a signed bit pattern for the selected width). Direct branches use
+// immediate as a signed byte displacement from the END of the instruction,
+// and displacementWidth is explicitly 8 or 32. CALL requires 32. Jcc conditions
+// use the architectural 0..15 numbering. Unused operands must be absent/zero.
+class Instruction
+{
+	opcode:int64
+	destination:Register
+	source:Register
+	immediate:int64
+	condition:int64
+	displacementWidth:int64
+}
+
+fn instructionError(message:string) error { ret error("amd64: " + message) }
+
+// FeaturesForCPU returns the implemented optional features of a CPU profile.
+// The current baseline includes no optional instruction families.
+fn FeaturesForCPU(cpu:string) int64, error
+{
+	if cpu == "generic" { ret 0, nil }
+	ret 0, instructionError("unsupported CPU profile: " + cpu)
+}
+
+fn relative(i:Instruction) bool { ret i.opcode == JMP or i.opcode == CALL or i.opcode == Jcc }
+fn binaryRegister(i:Instruction) bool { ret i.opcode == MOVReg or (i.opcode >= ADDReg and i.opcode <= TESTReg) }
+fn fitsSigned(value:int64, width:int64) bool
+{
+	if width == 64 { ret true }
+	limit = int64(1) << (width - 1)
+	ret value >= -limit and value < limit
+}
+
+fn putImmediate(data:[]byte, value:int64, width:int64)
+{
+	for n = 0; n < width / 8; n += 1 { append(data, byte((uint64(value) >> (8 * n)) & 255)) }
+}
+
+fn validate(i:Instruction) error
+{
+	if i == nil { ret instructionError("nil instruction") }
+	if i.opcode < NOP or i.opcode > TESTReg { ret instructionError("unsupported opcode") }
+	if !relative(i) and (i.displacementWidth != 0 or i.condition != 0) { ret instructionError("unexpected branch operand") }
+	if relative(i)
+	{
+		if i.destination != nil or i.source != nil { ret instructionError("unexpected register operand") }
+		if i.displacementWidth != 8 and i.displacementWidth != 32 { ret instructionError("invalid displacement width") }
+		if i.opcode == CALL and i.displacementWidth != 32 { ret instructionError("CALL requires rel32") }
+		if i.opcode != Jcc and i.condition != 0 { ret instructionError("unexpected condition") }
+		if i.condition < 0 or i.condition > 15 { ret instructionError("invalid condition") }
+		if !fitsSigned(i.immediate, i.displacementWidth) { ret instructionError("displacement out of range") }
+		ret nil
+	}
+	if i.opcode >= PUSH
+	{
+		if !validRegister(i.destination) { ret instructionError("invalid destination register") }
+		if binaryRegister(i)
+		{
+			if !validRegister(i.source) or i.source.width != i.destination.width { ret instructionError("incompatible source register") }
+			if (needsREX(i.destination) or needsREX(i.source)) and (i.destination.kind == RegisterHighByte or i.source.kind == RegisterHighByte) { ret instructionError("high-byte register cannot use REX") }
+		}
+		else if i.source != nil { ret instructionError("unexpected source register") }
+		if i.opcode == PUSH or i.opcode == POP
+		{
+			if i.destination.width != 16 and i.destination.width != 64 { ret instructionError("stack register must be 16 or 64 bits") }
+		}
+		if i.opcode == MOVImm
+		{
+			if !fitsSigned(i.immediate, i.destination.width) { ret instructionError("immediate out of signed width") }
+			ret nil
+		}
+	}
+	else if i.destination != nil or i.source != nil { ret instructionError("unexpected register operand") }
+	if i.immediate != 0 { ret instructionError("unexpected immediate") }
+	ret nil
+}
+
+// Encode validates operands and emits one instruction, never assembly text.
+fn Encode(i:Instruction) []byte, error { ret EncodeWithFeatures(i, 0) }
+
+// EncodeWithFeatures rejects unsupported feature bits independently of operands.
+fn EncodeWithFeatures(i:Instruction, features:int64) []byte, error
+{
+	if features != 0 { ret nil, instructionError("unsupported feature mask") }
+	err = validate(i)
+	if err != nil { ret nil, err }
+	data = new([]byte)
+	if i.opcode <= SYSCALL
+	{
+		if i.opcode == NOP { append(data, byte(0x90)) }
+		if i.opcode == RET { append(data, byte(0xc3)) }
+		if i.opcode == INT3 { append(data, byte(0xcc)) }
+		if i.opcode == UD2 { append(data, byte(0x0f)); append(data, byte(0x0b)) }
+		if i.opcode == SYSCALL { append(data, byte(0x0f)); append(data, byte(0x05)) }
+		ret data, nil
+	}
+	if relative(i)
+	{
+		if i.opcode == Jcc
+		{
+			if i.displacementWidth == 8 { append(data, byte(0x70 + i.condition)) }
+			else { append(data, byte(0x0f)); append(data, byte(0x80 + i.condition)) }
+		}
+		else if i.opcode == CALL { append(data, byte(0xe8)) }
+		else if i.displacementWidth == 8 { append(data, byte(0xeb)) }
+		else { append(data, byte(0xe9)) }
+		putImmediate(data, i.immediate, i.displacementWidth)
+		ret data, nil
+	}
+	r = i.destination
+	if r.width == 16 { append(data, byte(0x66)) }
+	rex = int64(0x40)
+	if r.number >= 8 { rex |= 1 }
+	if r.width == 64 and i.opcode != PUSH and i.opcode != POP { rex |= 8 }
+	if i.source != nil and i.source.number >= 8 { rex |= 4 }
+	if rex != 0x40 or needsREX(r) or needsREX(i.source) { append(data, byte(rex)) }
+	if i.opcode == PUSH or i.opcode == POP
+	{
+		op = int64(0x50)
+		if i.opcode == POP { op = 0x58 }
+		append(data, byte(op + registerCode(r)))
+		ret data, nil
+	}
+	if i.opcode == MOVImm
+	{
+		op = int64(0xb8)
+		if r.width == 8 { op = 0xb0 }
+		append(data, byte(op + registerCode(r)))
+		putImmediate(data, i.immediate, r.width)
+		ret data, nil
+	}
+	op = int64(0x89)
+	if i.opcode >= ADDReg and i.opcode <= CMPReg { op = 1 + (i.opcode - ADDReg) * 8 }
+	if i.opcode == TESTReg { op = 0x85 }
+	if r.width == 8 { op -= 1 }
+	append(data, byte(op))
+	append(data, byte(0xc0 | (registerCode(i.source) << 3) | registerCode(r)))
+	ret data, nil
+}
