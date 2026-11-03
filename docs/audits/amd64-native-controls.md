@@ -79,3 +79,43 @@ compressed/link-order metadata and other unimplemented forms remain explicit
 errors. Target Linux/BSD linking/execution, native producer integration,
 LLVM-free cold builds, Ennui/WASI acceptance and the three-generation native
 fixpoint are still outstanding. No target execution was counted as a passing skip.
+
+## Structured AMD64 output
+
+`amd64obj` now constructs Mach-O objects from typed instructions, labels,
+constant data, alignment/reserve operations and symbolic references. Symbolic
+local JMP/Jcc begin short and widen monotonically, recomputing label positions
+and alignment until stable. CALL retains disp32. References across independently
+movable atoms retain relocations; alternate entries share their enclosing atom.
+Temporary references use declared anchors or native section relocations when no
+anchor exists. Debug/BSS references use the container's actual virtual bases.
+
+The new `tests/object/amd64_output_test.sh` passed both existing host compiler
+backends with the preserved phase-2 compiler identified above. Independent
+controls used Apple Clang 21.0.0, LLVM MC/readobj 23.1.4 and LLD 23.1.4. They
+compared meaningful section bytes/attributes, symbols and all ten relocation
+kinds without normalising code or data. Apple ld and LLD executed the native
+and both assembler fixtures through Rosetta, covering normal/tail calls,
+section-local references, GOT/TLS, signed addends, weak/private binding, archives
+and dylibs. Dead-strip checks independently require the unused function to be
+absent and the cross-atom target to remain present.
+
+Unit controls cover all sixteen conditions, forward/backward signed byte
+boundaries, a cascading case requiring three layout passes, alignment changes,
+external short-branch widening, numeric-width policy, atom/alternate-entry
+rules, temporary anchors, local differences, four-GiB virtual extents,
+unrepresentable/overflowing expressions, malformed operations, input
+immutability and deterministic repeated output. The relevant build is the fresh
+standalone test producer under each backend; compiler routing is unchanged.
+
+The unanchored local-reference control exposed Darwin's SIGNED_1/2/4 selection
+for source constants -1/-2/-4, even without trailing instruction bytes. The
+implementation now retains those native kinds and their in-place addends,
+matching both assemblers and linked address checks. The convention was also
+cross-checked with LLVM's primary
+[X86 Mach-O writer source](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/X86/MCTargetDesc/X86MachObjectWriter.cpp).
+
+This completes the structured amd64 Mach-O output step. ELF producer integration,
+remaining instruction families, analysed-frontend lowering, physical Intel and
+full runtime/ABI acceptance remain in root TODO.md. No compiler was installed
+or release tagged.

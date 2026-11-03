@@ -1,0 +1,182 @@
+@mod amd64obj
+@inc amd64
+@inc macho
+
+fn put(data:[]byte, at:int64, width:int64, value:uint64)
+{
+	for i = 0; i < width; i += 1 { data[at + i] = byte((value >> uint64(i * 8)) & uint64(255)) }
+}
+
+fn checkedAdd(a:int64, b:int64) int64, error
+{
+	if (b > 0 and a > 9223372036854775807 - b) or (b < 0 and a < (-9223372036854775807 - 1) - b) { ret 0, outputError("symbol/addend arithmetic overflow") }
+	ret a + b, nil
+}
+
+fn nativeSymbols(p:Program, plan:outputPlan) []macho.Symbol, error
+{
+	symbols = new([]macho.Symbol)
+	for source = p.symbols
+	{
+		s = new macho.Symbol; s.name = source.name; s.kind = source.kind
+		s.value = source.value; s.target = source.target; s.external = source.external
+		s.privateExternal = source.privateExternal; s.descriptor = source.descriptor
+		if s.kind == macho.SymbolSection
+		{
+			label, found = plan.labels[s.name]
+			if !found { ret nil, outputError("section symbol has no label: " + s.name) }
+			s.section = label.section; s.value = uint64(label.offset)
+		}
+		else { s.section = source.section }
+		append(symbols, s)
+	}
+	ret symbols, nil
+}
+
+fn nativeReference(plan:outputPlan, name:string, addend:int64) int64, int64, error
+{
+	index, declared = plan.symbols[name]
+	if declared { ret index, addend, nil }
+	label, found = plan.labels[name]
+	if !found { ret 0, 0, outputError("unknown symbol: " + name) }
+	if len(label.anchor) == 0 { ret 0, 0, outputError("reference needs a declared atom anchor: " + name) }
+	anchor = plan.labels[label.anchor]
+	adjusted, err = checkedAdd(addend, label.offset - anchor.offset)
+	if err != nil { ret 0, 0, err }
+	ret plan.symbols[label.anchor], adjusted, nil
+}
+
+fn relocation(offset:int64, kind:int64, width:int64, pc:bool, external:bool, target:int64) macho.Relocation
+{
+	r = new macho.Relocation; r.offset = offset; r.kind = kind
+	r.length = 2; if width == 8 { r.length = 3 }
+	r.pcRelative = pc; r.external = external; r.target = target
+	ret r
+}
+
+fn instructionFlavour(item:Item) error
+{
+	e = item.expression; i = item.instruction
+	if e.flavour == Direct { ret nil }
+	if i.memory == nil or i.memory.mode != amd64.RIPRelative or i.destination == nil or i.destination.width != 64 { ret outputError("GOT/TLVP requires a 64-bit RIP-relative instruction") }
+	if i.opcode != amd64.MOVLoad and (i.opcode != amd64.LEA or e.flavour != GOT) { ret outputError("unsupported GOT/TLVP instruction") }
+	if e.addend != 0 { ret outputError("GOT/TLVP instruction addends are unsupported") }
+	ret nil
+}
+
+fn signedRelocation(addend:int64) int64
+{
+	// Darwin selects these variants for source constants -1/-2/-4, including
+	// RIP references without trailing instruction bytes. Keep the in-place
+	// addend unchanged; the variants also guide the linker's atom lookup.
+	if addend == -1 { ret macho.AMD64RelocSigned1 }
+	if addend == -2 { ret macho.AMD64RelocSigned2 }
+	if addend == -4 { ret macho.AMD64RelocSigned4 }
+	ret macho.AMD64RelocSigned
+}
+
+fn emitInstruction(section:macho.Section, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, item:Item, at:itemLocation) error
+{
+	data = at.data; e = item.expression
+	if e == nil { copyBytes(section.data, at.offset, data); ret nil }
+	f, fieldErr = amd64.DescribeFixup(data)
+	if fieldErr != nil { ret fieldErr }
+	label, local = plan.labels[e.symbol]
+	if e.flavour == Direct and local and label.section == sectionIndex + 1 and label.atom == at.atom
+	{
+		displacement, diffErr = checkedAdd(label.offset - at.offset - at.size, e.addend)
+		if diffErr != nil { ret diffErr }
+		patched, patchErr = amd64.PatchDisplacement(data, displacement)
+		if patchErr != nil { ret patchErr }
+		copyBytes(section.data, at.offset, patched); ret nil
+	}
+	if f.width != 32 { ret outputError("relocated instruction requires disp32") }
+	kind = signedRelocation(e.addend)
+	if item.instruction.opcode == amd64.JMP or item.instruction.opcode == amd64.Jcc or item.instruction.opcode == amd64.CALL { kind = macho.AMD64RelocBranch }
+	if e.flavour == GOT
+	{
+		kind = macho.AMD64RelocGOT
+		if item.instruction.opcode == amd64.MOVLoad { kind = macho.AMD64RelocGOTLoad }
+	}
+	if e.flavour == TLVP { kind = macho.AMD64RelocTLV }
+	_, declared = plan.symbols[e.symbol]
+	if local and !declared and len(label.anchor) == 0 and e.flavour == Direct
+	{
+		// Local section relocations contain the original object-relative delta.
+		// The container's bases include alignment and virtual zero-fill layout.
+		origin, originErr = checkedAdd(int64(addresses[sectionIndex]), at.offset)
+		if originErr != nil { ret originErr }
+		target, targetErr = checkedAdd(int64(addresses[label.section - 1]), label.offset)
+		if targetErr != nil { ret targetErr }
+		end, endErr = checkedAdd(origin, at.size)
+		if endErr != nil { ret endErr }
+		displacement, diffErr = checkedAdd(target - end, e.addend)
+		if diffErr != nil { ret diffErr }
+		patched, patchErr = amd64.PatchDisplacement(data, displacement)
+		if patchErr != nil { ret patchErr }
+		append(section.relocations, relocation(at.offset + f.offset, kind, 4, true, false, label.section))
+		copyBytes(section.data, at.offset, patched); ret nil
+	}
+	index, addend, targetErr = nativeReference(plan, e.symbol, e.addend)
+	if targetErr != nil { ret targetErr }
+	if e.flavour != Direct and addend != 0 { ret outputError("GOT/TLVP cannot reference an offset from its atom anchor") }
+	patched, patchErr = amd64.PatchDisplacement(data, addend)
+	if patchErr != nil { ret patchErr }
+	append(section.relocations, relocation(at.offset + f.offset, kind, 4, true, true, index))
+	copyBytes(section.data, at.offset, patched)
+	ret nil
+}
+
+fn copyBytes(target:[]byte, at:int64, source:[]byte)
+{
+	for n, value = source { target[at + n] = value }
+}
+
+// BuildObject relaxes branches, resolves references inside one atom and retains
+// relocations between independently movable atoms. Inputs remain unchanged.
+fn BuildObject(p:Program) macho.Object, error { ret buildObject(p, true) }
+
+fn buildObject(p:Program, validateFinal:bool) macho.Object, error
+{
+	plan, err = layout(p)
+	if err != nil { ret nil, err }
+	o = new macho.Object; o.minOS = p.minOS; o.sdk = p.sdk; o.flags = p.flags
+	symbols, symbolErr = nativeSymbols(p, plan)
+	if symbolErr != nil { ret nil, symbolErr }
+	o.symbols = symbols
+	for index, source = p.sections
+	{
+		section = new macho.Section(source.segment, source.name)
+		section.flags = source.flags; section.alignment = plan.sections[index].alignment
+		if isZeroFill(source.flags) { section.size = plan.sections[index].size }
+		else { section.data = bytes(plan.sections[index].size) }
+		append(o.sections, section)
+	}
+	addresses, addressErr = macho.SectionAddressesAMD64(o)
+	if addressErr != nil { ret nil, addressErr }
+	for sectionIndex, source = p.sections
+	{
+		section = o.sections[sectionIndex]
+		for index, item = source.items
+		{
+			at = plan.sections[sectionIndex].items[index]
+			if item.kind == ItemInstruction
+			{
+				instructionErr = emitInstruction(section, plan, addresses, sectionIndex, item, at)
+				if instructionErr != nil { ret nil, instructionErr }
+			}
+			if item.kind == ItemData { copyBytes(section.data, at.offset, item.data) }
+			if item.kind == ItemAddress
+			{
+				dataErr = emitAddress(section, plan, addresses, item, at)
+				if dataErr != nil { ret nil, dataErr }
+			}
+		}
+	}
+	if validateFinal
+	{
+		_, finalErr = macho.SectionAddressesAMD64(o)
+		if finalErr != nil { ret nil, finalErr }
+	}
+	ret o, nil
+}

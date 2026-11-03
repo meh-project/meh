@@ -10,10 +10,10 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register and MOV/LEA addressing foundation.
-- Add structured amd64 output with monotonic branch relaxation and atom-aware
-  reference resolution. Extend the initial ARM64/amd64 ELF64 writer to remaining
-  required metadata/relocation forms; prove native-target object/ABI acceptance
-  beyond the verified Darwin Mach-O and cross-ELF container controls.
+- Extend the initial ARM64/amd64 ELF64 writer to remaining required metadata and
+  relocation forms, and connect structured producers. Prove native-target
+  object/ABI acceptance beyond the verified structured amd64 Mach-O and cross-ELF
+  container controls.
 - Lower the analysed frontend into structured amd64 operations, preserving all
   language/runtime/library ABIs, ownership, cancellation and coroutine contracts.
   Prove machine optimisations against explicit instruction effects.
