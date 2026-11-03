@@ -39,12 +39,6 @@ before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
 and binary size with LLVM where relevant.
 
-- **Portable bulk byte operations:** the completed
-  [byte-loop audit](../meh-docs/audits/semantic-assignment-byte-loops-2026-11-03.md)
-  found a faster raw-memory clone prototype. Design and validate a portable
-  helper with script and minimal-runtime coverage before replacing the pure Meh
-  library path. Keep cryptographic timing, overlap and partial-operation contracts.
-
 ### Coroutine fanout
 
 - **Close the remaining fanout performance gap:** measure current matched
