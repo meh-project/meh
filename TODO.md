@@ -17,6 +17,9 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   reusable stack storage.
 - Compare the hot-path coverage of further slot reuse with the repeated Boolean
   normalisation identified in the [technique audit](../meh-bench/coro/results/call-contract-2026-11-02/frame-audit.md).
+  Start with the three dead comparisons and nine further materialisation
+  candidates in the [follow-up](../meh-docs/audits/coroutine-optimisation-follow-up-2026-11-04.md);
+  re-establish their proofs on structured instructions and CFG labels.
   Prove canonical values and dead NZCV flags before removing comparisons.
   Keep live-range splitting and argument-staging changes as separate experiments;
   general incoming-stack arguments, native-stack allocation and runtime arena
@@ -45,8 +48,10 @@ and binary size with LLVM where relevant.
   ownership classes. Preserve descriptor layout, wrapper frames and lifecycle
   publication; validate the entry on Linux when available.
 - **Reduce shared lifecycle-lock contention:** measure contention and hold time
-  per lock before changing synchronisation. Preserve joining, cancellation,
-  completion, startup and creation-failure guarantees.
+  at individual acquisition sites before changing synchronisation. The
+  [private-copy diagnostics](../meh-docs/audits/coroutine-optimisation-follow-up-2026-11-04.md)
+  put over 99% of ten-worker fanout spin polls on the lifecycle state lock.
+  Preserve joining, cancellation, completion, startup and creation-failure guarantees.
 - **Evaluate scope block reuse:** investigate a cache policy that improves
   matched workloads without multiworker regressions. Preserve scope-pop
   lifetime, ownership and cache-drain checks.
@@ -56,5 +61,8 @@ and binary size with LLVM where relevant.
 
 ## Compiler and dependency audit
 
+- **Reduce temporary lists in Boolean analysis:** test direct item/instruction
+  locals in place of the three-item list at each scanned position. Establish a
+  compiler allocation or timing benefit and preserve identical generated code.
 - **Extend mapped-image cache identity to other hosts:** support targets beyond
   native Darwin/ARM64; keep tools with unestablished runtime inputs non-cacheable.
