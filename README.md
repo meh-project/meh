@@ -86,5 +86,6 @@ Licensed under the [MIT licence](LICENSE).
 
 ## Release documentation
 
-When tagging a Meh release, tag the `meh-docs` repository with the same version
-if it contains related documentation updates.
+When tagging a Meh release, always tag the `meh-docs` repository with the same
+version, even if its contents have not changed. Matching tags identify the
+documentation that belongs to each release.
