@@ -91,6 +91,11 @@ printf '@inc example.com/local/dep\nfn main() { println(dependency.Value) }\n' >
 run "$tmp/alias" --json > "$tmp/alias.json"
 ruby -rjson -e 'p=JSON.parse(File.read(ARGV[0])); abort unless p["modules"].include?({"name"=>"dependency", "files"=>["../dependency/dep.meh"]})' "$tmp/alias.json"
 test ! -e "$tmp/alias/meh.lock"
+# Local and parameter receivers take precedence over the metadata namespace.
+for format in text json; do
+	if [ "$format" = json ]; then set -- --json; else set --; fi
+	run "$root/tests/toolchain/fixtures/build_shadow/main.meh" "$@" > "$tmp/shadow-$format"
+done
 # Generated build values have string types even though inventory never runs
 # their producers. Exercise both output formats with the ordinary build fixture.
 mkdir "$tmp/build-values"
@@ -162,6 +167,8 @@ printf '@mod app\nfn siblingValue() int64 { ret build.SIBLING() }\n' > "$tmp/bui
 reject 'return' "$tmp/build-values/main.meh"
 printf 'println(build.MISSING())\nabsent()\n' > "$tmp/broken.meh"
 reject 'unknown' "$tmp/broken.meh"
+printf 'fn main() { build = 1; build.MISSING() }\n' > "$tmp/broken.meh"
+reject 'cannot call method on non-struct type int64' "$tmp/broken.meh"
 reject 'target' "$project" --target invalid
 printf 'module example.com/local/alias\nmeh v1\nreq example.com/local/dep v1\n' > "$tmp/alias/meh.mod"
 cp "$tmp/alias/meh.mod" "$tmp/manifest-before"

@@ -67,6 +67,28 @@ grep -Fq 'main.meh:1:1: warning: unused function' "$tmp/warnings.log"
 grep -Fq 'main.meh:4:1: warning: unused variable' "$tmp/warnings.log"
 grep -Fq "main.meh:1:1: warning: unused variable 'arg'" "$tmp/warnings.log"
 grep -Fxq '0 errors, 3 warnings' "$tmp/warnings.log"
+# Callbacks are analysed repeatedly for inference, but each source warning is
+# reported once. Different bindings and locations must remain visible.
+cat >"$tmp/warnings/repeated.meh" <<'MEH'
+@mod app
+fn invoke(callback:fn(int64, int64) int64) int64 { ret callback(1, 2) }
+fn main()
+{
+	first = invoke(fn(left:int64, right:int64) int64 { ret 3 })
+	second = invoke(fn(left:int64, right:int64) int64 { ret 4 })
+	println("{} {}", first, second)
+}
+MEH
+"$compiler" check --stdlib "$root/stdlib" "$tmp/warnings/repeated.meh" >"$tmp/out" 2>"$tmp/repeated.log"
+ruby - "$tmp/repeated.log" <<'CHECK'
+text = File.read(ARGV[0])
+reports = text.lines.grep(/: warning:/)
+raise 'duplicate warning' unless reports.uniq == reports
+raise 'distinct warnings lost' unless reports.size == 4
+raise 'source order lost' unless reports[0..1].all? { |r| r.include?(':5:1:') } && reports[2..3].all? { |r| r.include?(':6:1:') }
+raise 'entry point warned' if text.include?('unused function')
+raise 'incorrect totals' unless text.end_with?("0 errors, 4 warnings\n")
+CHECK
 cat >"$tmp/syntax/main.meh" <<'MEH'
 fn main()
 {
@@ -125,7 +147,7 @@ grep -Fq ' ok (' "$tmp/out"
 mkdir "$tmp/external"
 printf 'fn main() {}\n' >"$tmp/external/main.meh"
 printf '#error literal {danger} %%%%\n' >"$tmp/external/bad.c"
-if "$compiler" build --stdlib "$root/stdlib" "$tmp/external" -o "$tmp/external-program" >"$tmp/out" 2>"$tmp/external.log"; then exit 1; fi
+if "$compiler" build --static-runtime --static-stdlib --stdlib "$root/stdlib" "$tmp/external" -o "$tmp/external-program" >"$tmp/out" 2>"$tmp/external.log"; then exit 1; fi
 grep -Fq '{danger} %%' "$tmp/external.log"
 grep -Fq -- '----------------------------------------' "$tmp/external.log"
 grep -Fxq '1 errors, 0 warnings' "$tmp/external.log"
