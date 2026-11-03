@@ -91,6 +91,52 @@ printf '@inc example.com/local/dep\nfn main() { println(dependency.Value) }\n' >
 run "$tmp/alias" --json > "$tmp/alias.json"
 ruby -rjson -e 'p=JSON.parse(File.read(ARGV[0])); abort unless p["modules"].include?({"name"=>"dependency", "files"=>["../dependency/dep.meh"]})' "$tmp/alias.json"
 test ! -e "$tmp/alias/meh.lock"
+# Generated build values have string types even though inventory never runs
+# their producers. Exercise both output formats with the ordinary build fixture.
+mkdir "$tmp/build-values"
+cp "$root/tests/toolchain/build_values.meh" "$tmp/build-values/main.meh"
+run "$tmp/build-values/main.meh" > "$tmp/build-values.txt"
+run "$tmp/build-values/main.meh" --json > "$tmp/build-values.json"
+ruby -rjson -e '
+ p = JSON.parse(File.read(ARGV[0])); abort unless p["schema"] == "mehc-modules/v1"
+ abort unless p["modules"].include?({"name"=>"main", "files"=>["main.meh"]})
+ abort unless File.read(ARGV[1]).include?("main\n  main.meh\n")
+' "$tmp/build-values.json" "$tmp/build-values.txt"
+mkdir "$tmp/build-values/dependency"
+cat > "$tmp/build-values/sibling.meh" <<'MEH'
+@mod app
+@inc ./dependency
+fn siblingValue() string { ret build.SIBLING() + dependency.Value() }
+MEH
+cat > "$tmp/build-values/dependency/value.meh" <<'MEH'
+@mod dependency
+fn Value() string { ret build.IMPORTED() }
+MEH
+# An executable build block would leave a marker if inventory evaluated it.
+cat > "$tmp/build-values/main.meh" <<MEH
+@mod app
+@inc os
+@build
+{
+	file, e = os.Create("$tmp/build-marker", 420)
+	if e != nil { println(e.str()); exit(1) }
+	file.close()
+	println("GREETING=hello")
+}
+println(build.GREETING() + siblingValue())
+MEH
+run "$tmp/build-values/main.meh" > "$tmp/build-side-effect.txt"
+test ! -e "$tmp/build-marker"
+run "$tmp/build-values/main.meh" --json > "$tmp/build-side-effect.json"
+test ! -e "$tmp/build-marker"
+run "$tmp/build-values" --json > "$tmp/build-directory.json"
+test ! -e "$tmp/build-marker"
+cmp "$tmp/build-side-effect.json" "$tmp/build-directory.json"
+ruby -rjson -e '
+ p = JSON.parse(File.read(ARGV[0]))
+ abort unless p["modules"].include?({"name"=>"app", "files"=>%w[main.meh sibling.meh]})
+ abort unless p["modules"].include?({"name"=>"dependency", "files"=>["dependency/value.meh"]})
+' "$tmp/build-side-effect.json"
 reject() {
 	pattern=$1; shift
 	if run "$@" --json > "$tmp/out" 2> "$tmp/error"; then printf 'Invalid inventory accepted\n' >&2; exit 1; fi
@@ -106,6 +152,15 @@ grep -Fq "$tmp/broken.meh" "$tmp/error"
 printf 'fn main( {\n' > "$tmp/broken.meh"
 reject 'error' "$tmp/broken.meh"
 printf 'fn main() { absent() }\n' > "$tmp/broken.meh"
+reject 'unknown' "$tmp/broken.meh"
+printf 'println(build.MISSING("argument"))\n' > "$tmp/broken.meh"
+reject 'build.MISSING() accepts no arguments' "$tmp/broken.meh"
+printf '@mod dependency\nfn Value() string { ret build.IMPORTED(1) }\n' > "$tmp/build-values/dependency/value.meh"
+reject 'build.IMPORTED() accepts no arguments' "$tmp/build-values/main.meh"
+printf '@mod dependency\nfn Value() string { ret build.IMPORTED() }\n' > "$tmp/build-values/dependency/value.meh"
+printf '@mod app\nfn siblingValue() int64 { ret build.SIBLING() }\n' > "$tmp/build-values/sibling.meh"
+reject 'return' "$tmp/build-values/main.meh"
+printf 'println(build.MISSING())\nabsent()\n' > "$tmp/broken.meh"
 reject 'unknown' "$tmp/broken.meh"
 reject 'target' "$project" --target invalid
 printf 'module example.com/local/alias\nmeh v1\nreq example.com/local/dep v1\n' > "$tmp/alias/meh.mod"

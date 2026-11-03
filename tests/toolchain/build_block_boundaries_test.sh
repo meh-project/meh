@@ -12,7 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 limit=$(command -v gtimeout || command -v timeout)
-mkdir "$tmp/cross" "$tmp/object"
+mkdir "$tmp/cross" "$tmp/object" "$tmp/missing"
 cat > "$tmp/cross/main.meh" <<'MEH'
 @mod main
 @build
@@ -26,6 +26,7 @@ cat > "$tmp/cross/main.meh" <<'MEH'
 unknownBuildBoundaryProbe()
 MEH
 cp "$root/tests/toolchain/build_values.meh" "$tmp/object/main.meh"
+sed 's/build.GREETING()/build.MISSING()/' "$root/tests/toolchain/build_values.meh" > "$tmp/missing/main.meh"
 find "$tmp/cross" "$tmp/object" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 for backend in native llvm; do
@@ -41,6 +42,14 @@ for backend in native llvm; do
 	grep -q 'unknownBuildBoundaryProbe' "$tmp/$backend.log" || { cat "$tmp/$backend.log" >&2; exit 1; }
 	if grep -q '@build block failed\|@build output must' "$tmp/$backend.log"; then cat "$tmp/$backend.log" >&2; exit 1; fi
 	printf 'Host block with Linux/x86_64 metadata: %s passed\n' "$backend"
+	# Ordinary builds must still reject keys absent from evaluated block output.
+	if MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 120 "$compiler" build "$tmp/missing/main.meh" \
+		--stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/missing-program" > "$tmp/$backend-missing.log" 2>&1; then
+		echo 'Unknown build value was accepted' >&2; exit 1
+	fi
+	grep -q 'MISSING' "$tmp/$backend-missing.log" || { cat "$tmp/$backend-missing.log" >&2; exit 1; }
+	if grep -q '@build block failed\|@build output must' "$tmp/$backend-missing.log"; then cat "$tmp/$backend-missing.log" >&2; exit 1; fi
+	printf 'Unknown build value rejected: %s passed\n' "$backend"
 done
 MEH_BACKEND= MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 120 "$compiler" build "$tmp/object/main.meh" \
 	--stdlib "$stdlib" --linker mld -o "$tmp/program.o" > "$tmp/object.log" 2>&1 || { cat "$tmp/object.log" >&2; exit 1; }
