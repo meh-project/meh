@@ -7,9 +7,9 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Native CPU emission and LLVM independence
 
-- Complete standalone amd64 instruction families, register views, addressing,
-  feature validation, decoding, formatting and fixups with independent assembler
-  controls, malformed-input checks and boundary coverage.
+- Complete remaining amd64 lowering/runtime instruction families and CPU features,
+  extending independent encoding/decoding/formatting and fixup controls beyond
+  the verified control-flow, register and MOV/LEA addressing foundation.
 - Add structured amd64 output with monotonic branch relaxation and atom-aware
   reference resolution. Complete amd64 Mach-O and ARM64/amd64 ELF64 emission;
   independently validate relocation, symbol, TLS, debug and unwind records.

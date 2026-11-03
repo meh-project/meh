@@ -1,0 +1,217 @@
+@inc amd64
+@inc macho
+@inc os
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("amd64 Mach-O: {}", message); exit(1) }
+}
+
+fn put(data:[]byte, at:int64, width:int64, value:int64)
+{
+	for n = 0; n < width; n += 1 { data[at + n] = byte((uint64(value) >> (n * 8)) & 255) }
+}
+
+fn symbol(o:macho.Object, name:string, section:int64, value:int64) macho.Symbol
+{
+	s = new macho.Symbol; s.name = name; s.external = true
+	if section != 0 { s.kind = macho.SymbolSection; s.section = section; s.value = uint64(value) }
+	append(o.symbols, s); ret s
+}
+
+fn symbolIndex(o:macho.Object, name:string) int64
+{
+	for n, s = o.symbols { if s.name == name { ret n } }
+	require(false, "missing symbol " + name); ret -1
+}
+
+fn relocation(o:macho.Object, s:macho.Section, offset:int64, kind:int64, length:int64, pcRelative:bool, name:string)
+{
+	r = new macho.Relocation; r.offset = offset; r.kind = kind; r.length = length
+	r.pcRelative = pcRelative; r.external = true; r.target = symbolIndex(o, name)
+	append(s.relocations, r)
+}
+
+fn emit(s:macho.Section, i:amd64.Instruction)
+{
+	data, err = amd64.Encode(i); require(err == nil, "instruction fixture")
+	for b = data { append(s.data, b) }
+}
+
+fn simple(op:int64) amd64.Instruction { i = new amd64.Instruction; i.opcode = op; ret i }
+
+fn memory(op:int64, reg:int64, rip:bool) amd64.Instruction
+{
+	i = simple(op); i.destination = amd64.GPR(reg, 64)
+	i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex
+	if rip { i.memory.mode = amd64.RIPRelative }
+	else { i.memory.base = amd64.GPR(0, 64) }
+	ret i
+}
+
+fn reference(o:macho.Object, text:macho.Section, i:amd64.Instruction, kind:int64, name:string)
+{
+	emit(text, i)
+	relocation(o, text, len(text.data) - 4, kind, 2, true, name)
+}
+
+fn fixture() macho.Object
+{
+	o = new macho.Object; o.minOS = 15 << 16
+	text = new macho.Section("__TEXT", "__text"); text.flags = 0x80000400
+	data = new macho.Section("__DATA", "__data"); data.data = bytes(44)
+	bss = new macho.Section("__DATA", "__bss"); bss.flags = 1; bss.alignment = 3; bss.size = 32
+	append(o.sections, text); append(o.sections, data); append(o.sections, bss)
+	for name = ["_value", "_provider", "_tls", "_counter", "_short_value", "_int_value"] { symbol(o, name, 0, 0) }
+	symbol(o, "_read_value", 1, len(text.data)); reference(o, text, memory(amd64.MOVLoad, 0, true), macho.AMD64RelocSigned, "_value"); emit(text, simple(amd64.RET))
+	symbol(o, "_address", 1, len(text.data)); reference(o, text, memory(amd64.LEA, 0, true), macho.AMD64RelocSigned, "_value"); emit(text, simple(amd64.RET))
+	symbol(o, "_call_value", 1, len(text.data))
+	jump = simple(amd64.JMP); jump.displacementWidth = 32
+	reference(o, text, jump, macho.AMD64RelocBranch, "_provider")
+	symbol(o, "_got_value", 1, len(text.data)); reference(o, text, memory(amd64.MOVLoad, 0, true), macho.AMD64RelocGOTLoad, "_value")
+	emit(text, memory(amd64.MOVLoad, 0, false)); emit(text, simple(amd64.RET))
+	symbol(o, "_got_address", 1, len(text.data)); reference(o, text, memory(amd64.LEA, 0, true), macho.AMD64RelocGOT, "_value"); emit(text, simple(amd64.RET))
+	symbol(o, "_tls_value", 1, len(text.data))
+	push = simple(amd64.PUSH); push.destination = amd64.GPR(5, 64); emit(text, push)
+	move = simple(amd64.MOVReg); move.destination = amd64.GPR(5, 64); move.source = amd64.GPR(4, 64); emit(text, move)
+	reference(o, text, memory(amd64.MOVLoad, 7, true), macho.AMD64RelocTLV, "_tls")
+	// CALL [RDI] is outside the initial architecture subset; this container
+	// fixture retains explicit bytes independently checked by both assemblers.
+	append(text.data, byte(0xff)); append(text.data, byte(0x17))
+	emit(text, memory(amd64.MOVLoad, 0, false))
+	pop = simple(amd64.POP); pop.destination = amd64.GPR(5, 64); emit(text, pop); emit(text, simple(amd64.RET))
+	for kind = [macho.AMD64RelocSigned1, macho.AMD64RelocSigned2, macho.AMD64RelocSigned4]
+	{
+		name = "_signed1"; target = "_counter"; immediateWidth = int64(1); value = int64(1)
+		if kind == macho.AMD64RelocSigned2 { name = "_signed2"; target = "_short_value"; immediateWidth = 2; value = 1234 }
+		if kind == macho.AMD64RelocSigned4 { name = "_signed4"; target = "_int_value"; immediateWidth = 4; value = 5678 }
+		symbol(o, name, 1, len(text.data))
+		if immediateWidth == 1 { append(text.data, byte(0x48)); append(text.data, byte(0x83)) }
+		else
+		{
+			if immediateWidth == 2 { append(text.data, byte(0x66)) }
+			append(text.data, byte(0xc7))
+		}
+		append(text.data, byte(0x05))
+		offset = len(text.data)
+		for n = 0; n < 4 + immediateWidth; n += 1 { append(text.data, byte(0)) }
+		put(text.data, offset, 4, -immediateWidth); put(text.data, offset + 4, immediateWidth, value)
+		relocation(o, text, offset, kind, 2, true, target); emit(text, simple(amd64.RET))
+	}
+	symbol(o, "_pointer", 2, 0); put(data.data, 0, 8, 8)
+	symbol(o, "_negative_pointer", 2, 8); put(data.data, 8, 8, -8)
+	relocation(o, data, 0, macho.AMD64RelocUnsigned, 3, false, "_value")
+	relocation(o, data, 8, macho.AMD64RelocUnsigned, 3, false, "_value")
+	for offset = [16, 24]
+	{
+		length = int64(3); addend = int64(7); name = "_difference"
+		if offset == 24 { length = 2; addend = -7; name = "_difference32" }
+		symbol(o, name, 2, offset); put(data.data, offset, int64(1) << length, addend)
+		relocation(o, data, offset, macho.AMD64RelocSubtractor, length, false, "_read_value")
+		relocation(o, data, offset, macho.AMD64RelocUnsigned, length, false, "_pointer")
+	}
+	weak = symbol(o, "_weak_value", 2, 28); weak.descriptor = macho.SymbolWeakDefinition; put(data.data, 28, 8, 42)
+	hidden = symbol(o, "_hidden_value", 2, 36); hidden.privateExternal = true; put(data.data, 36, 8, 19)
+	symbol(o, "_zero_value", 3, 0)
+	ret o
+}
+
+fn compare(a:macho.Object, b:macho.Object)
+{
+	require(a.minOS == b.minOS and a.flags == b.flags, "deployment/flags")
+	require(len(a.sections) == len(b.sections) and len(a.symbols) == len(b.symbols), "section/symbol counts")
+	for index, s = a.sections
+	{
+		t = b.sections[index]
+		require(s.name == t.name and s.segment == t.segment and s.alignment == t.alignment and s.flags == t.flags and s.size == t.size, "section fields")
+		require(len(s.data) == len(t.data) and len(s.relocations) == len(t.relocations), "section data/relocation count")
+		for n, value = s.data { require(value == t.data[n], "section bytes") }
+		for n, r = s.relocations
+		{
+			u = t.relocations[n]
+			require(r.offset == u.offset and r.kind == u.kind and r.length == u.length and r.pcRelative == u.pcRelative and r.external == u.external, "relocation fields")
+			if r.external { require(a.symbols[r.target].name == b.symbols[u.target].name, "relocation symbol remapping") }
+			else { require(r.target == u.target, "local relocation target") }
+		}
+	}
+	for s = a.symbols
+	{
+		t = b.symbols[symbolIndex(b, s.name)]
+		require(s.kind == t.kind and s.section == t.section and s.value == t.value and s.external == t.external and s.privateExternal == t.privateExternal and s.descriptor == t.descriptor and s.target == t.target, "symbol fields: " + s.name)
+	}
+}
+
+fn reject(o:macho.Object)
+{
+	data, err = macho.EncodeAMD64(o); require(err != nil and data == nil, "invalid object accepted")
+}
+
+fn checkInvalid()
+{
+	reject(nil)
+	for field = 0; field < 16; field += 1
+	{
+		o = fixture(); r = o.sections[0].relocations[0]
+		if field == 0 { r.kind = -1 }
+		if field == 1 { r.kind = 10 }
+		if field == 2 { r.length = 1 }
+		if field == 3 { r.length = 3 }
+		if field == 4 { r.pcRelative = false }
+		if field == 5 { r.offset = -1 }
+		if field == 6 { r.offset = len(o.sections[0].data) - 3 }
+		if field == 7 { r.target = len(o.symbols) }
+		if field == 8 { r.external = false; r.target = 4 }
+		if field == 9 { r.external = false; r.target = 0 }
+		if field == 10 { r.kind = macho.AMD64RelocGOT; r.external = false; r.target = 1 }
+		if field == 11 { r.kind = macho.AMD64RelocSubtractor }
+		if field == 12 { append(o.sections[0].relocations, r) }
+		if field == 13 { append(o.sections[2].relocations, r) }
+		if field == 14 { r.kind = macho.AMD64RelocUnsigned }
+		if field == 15 { o.sections[1].relocations[2].kind = macho.AMD64RelocSigned }
+		reject(o)
+	}
+	o = fixture()
+	data, err = macho.EncodeAMD64(o); require(err == nil, "valid object")
+	_, err = macho.EncodeAMD64Limit(o, len(data) - 1); require(err != nil, "output limit")
+	_, err = macho.DecodeARM64(data); require(err != nil, "AMD64 object accepted as ARM64")
+	arm, err = macho.EncodeARM64(new macho.Object); require(err == nil, "empty ARM64 control")
+	_, err = macho.DecodeAMD64(arm); require(err != nil, "ARM64 object accepted as AMD64")
+	for length = 0; length < len(data); length += 1
+	{
+		decoded, err = macho.DecodeAMD64(data[:length]); require(err != nil and decoded == nil, "truncated object")
+	}
+	data[8] = byte(8)
+	_, err = macho.DecodeAMD64(data); require(err != nil, "unsupported subtype accepted")
+}
+
+fn main()
+{
+	checkInvalid()
+	o = fixture()
+	data, err = macho.EncodeAMD64(o); require(err == nil, "encode fixture")
+	decoded, addresses, err = macho.DecodeAMD64WithAddresses(data); require(err == nil, "read native fixture")
+	bases, err = macho.SectionAddressesAMD64(o); require(err == nil and len(bases) == len(addresses), "section addresses")
+	for n, address = addresses { require(address == bases[n], "section base mismatch") }
+	controlPath = os.Envstr("MEH_AMD64_MACHO_CONTROL", "")
+	if len(controlPath) > 0
+	{
+		control, err = os.ReadfileBytes(controlPath); require(err == nil, "read assembler object")
+		reference, err = macho.DecodeAMD64(control); require(err == nil, "decode assembler object")
+		compare(decoded, reference)
+	}
+	output = os.Envstr("MEH_AMD64_MACHO_OUTPUT", "")
+	if len(output) > 0 { require(os.Writefile(output, str(data, 0, len(data))) == nil, "write native object") }
+	// Arbitrary independent objects exercise metadata and local relocations
+	// beyond the hand-built fixture, without assuming their instruction subset.
+	input = os.Envstr("MEH_AMD64_MACHO_ROUNDTRIP", "")
+	if len(input) > 0
+	{
+		bytes, err = os.ReadfileBytes(input); require(err == nil, "read roundtrip object")
+		original, err = macho.DecodeAMD64(bytes); require(err == nil, "decode roundtrip object")
+		reencoded, err = macho.EncodeAMD64(original); require(err == nil, "encode roundtrip object")
+		restored, err = macho.DecodeAMD64(reencoded); require(err == nil, "decode roundtrip output")
+		compare(original, restored)
+		require(os.Writefile(input + ".roundtrip.o", str(reencoded, 0, len(reencoded))) == nil, "write roundtrip object")
+	}
+	println("amd64 Mach-O: native bytes, symbols, relocations and validation passed")
+}

@@ -1,6 +1,6 @@
 # Mach-O relocatable objects
 
-`@inc macho` supplies a bounded, deterministic ARM64/macOS relocatable-object
+`@inc macho` supplies bounded, deterministic ARM64 and amd64 macOS relocatable-object
 writer. It emits `MH_OBJECT`, an unnamed segment, section records, macOS build
 version metadata and grouped symbol/string tables without running external tools.
 
@@ -18,6 +18,14 @@ images, archive extraction and symbol resolution belong to other consumers.
 Create an `Object`, append `Section(segment, name)` and `Symbol` records, then
 call `EncodeARM64`. `EncodeARM64Limit` additionally bounds output bytes before
 allocation. The default limit is 256 MiB. Inputs remain unchanged.
+
+`EncodeAMD64`, `EncodeAMD64Limit`, `DecodeAMD64`, `DecodeAMD64WithAddresses`
+and `SectionAddressesAMD64` are explicit x86_64 entry points using the same
+section/symbol model. They emit generic x86_64 CPU type/subtype and validate
+`AMD64Reloc*` records. The ARM64 entry points and `SectionAddresses` retain their
+existing architecture and validation. CPU subtype specialisations are rejected
+by the amd64 reader; the model does not retain them. Both writers currently
+require a deployment version of at least macOS 11.0.
 
 Sections retain their native flags, byte data and power-of-two alignment
 exponents. Zero-fill sections use `size` and consume no file bytes, including
@@ -59,6 +67,32 @@ Relocated instruction immediate fields must be zero; use an ADDEND record for
 non-zero branch/page constants. This avoids stale bits when linkers fill fields.
 Absolute eight-byte POINTER_TO_GOT is rejected because the current native
 Apple linker and Mach-O LLD do not implement it.
+
+The amd64 relocation constants cover UNSIGNED, SIGNED, BRANCH, GOT_LOAD, GOT,
+SUBTRACTOR, SIGNED_1/2/4 and TLV. PC-relative fields are four bytes and may be
+unaligned; unsigned pointers and subtractor pairs support four/eight bytes.
+SUBTRACTOR is external and immediately precedes a matching UNSIGNED record.
+GOT and TLV references require external symbols. Local signed/branch references
+name sections; local unsigned references may also be absolute. Signed addends
+remain in the original section bytes, including the adjustment for trailing
+instruction bytes in SIGNED_1/2/4. No ARM64 ADDEND records apply to amd64.
+
+Run the independent amd64 container controls on macOS with Rosetta:
+
+```sh
+AMD64_TEST_LLVM_MC=/path/to/llvm-mc \
+AMD64_TEST_READOBJ=/path/to/llvm-readobj \
+AMD64_TEST_LLD=/path/to/ld64.lld \
+  sh tests/object/amd64_macho_test.sh /path/to/mehc
+```
+
+These compare native bytes, symbols and all ten relocation kinds with both
+assemblers, independently inspect records, and link/execute fixtures with Apple
+ld and LLD, archives, dylibs, dead stripping and TLS. Round trips retain a local
+relocation control and C-produced debug/unwind/TLS sections. Malformed objects,
+truncations, architecture/subtype mismatches and limits are rejected. This
+container acceptance does not establish a Meh amd64 lowering backend or physical
+Intel runtime acceptance.
 
 Run `sh tests/object/macho_writer_test.sh /path/to/mehc` on native macOS ARM64.
 The test requires Apple tools and LLVM's independent inspector/Mach-O linker.

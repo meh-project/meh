@@ -37,3 +37,23 @@ The next architecture increment adds typed MOV/LEA memory operands. The expanded
 assemblers, including ModRM/SIB register fields, signed displacement boundaries,
 RIP-relative fixups, high-byte restrictions with extended address registers and
 every truncation point. A freshly rebuilt source compiler also ran the controls.
+
+## AMD64 Mach-O container controls
+
+The explicit amd64 reader/writer passed native and LLVM host producers against
+Apple Clang/LLVM MC controls, independently inspected by LLVM readobj 23.1.4.
+All ten x86_64 relocation kinds retain section bytes, symbol targets and flags.
+Apple ld and explicitly selected LLD 23.1.4 linked and executed the fixtures via
+Rosetta, including GOT, TLS, signed trailing-byte/addend cases, subtractor pairs,
+dead stripping, weak/private binding, BSS, archives and dylibs. Local references
+and C-produced debug/unwind/TLS objects also survived read/write round trips.
+All object truncation points, mismatched architecture/subtype, malformed records
+and output limits were checked. An initial test harness build accidentally
+included sibling foreign fixtures; using the repository's source-group helper
+isolated the test as intended.
+
+The existing ARM64 Mach-O writer suite passed both host backends, independent
+inspection and Apple ld/LLD execution, including archives and dylibs. A fresh
+compiler build with the shared Mach-O changes also passed. This is container
+acceptance on Darwin/Rosetta only: native amd64 compiler lowering, physical Intel
+and Linux/BSD runtime acceptance remain outstanding.
