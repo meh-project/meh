@@ -64,23 +64,6 @@ and binary size with LLVM where relevant.
   equivalent task patterns when measuring registry overhead. Account for
   lexical-scope joining in bare `co` workloads.
 
-## Future test acceleration
-
-After object emission is complete, measure remaining duplication and extend
-existing parallel builds, fixture reuse and library caches. Preserve cold-cache,
-negative, ABI, sanitiser and cross-backend acceptance coverage.
-
-- **Reuse fixture compilations across suites:** identify identical configurations
-  and share results only when inputs, compiler and tool identities match.
-- **Group compatible sanitiser runs:** reuse builds without merging distinct
-  configurations.
-- **Reduce process launches:** batch small tests where semantics permit.
-- **Share runtime/stdlib caches across compatible groups:** retain isolated and
-  cold-cache gates.
-- **Remove duplicate assertions:** preserve coverage of distinct behaviours.
-- **Extend test tiers:** use measured coverage and costs to select regression,
-  smoke and release groups.
-
 ## Compiler and dependency audit
 
 - **Extend mapped-image cache identity to other hosts:** support targets beyond
