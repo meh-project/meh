@@ -23,8 +23,8 @@ both paths, then measures seven alternating pairs. Each clone is allocated,
 compared byte-for-byte and released. The former Clone body remains in the probe
 as `originalClone`; both paths use the same runtime and compiler, so this isolates
 the cloning change rather than attributing allocation improvements to it.
-Measurements ran sequentially without concurrent builds on Darwin ARM64.
-Medians are nanoseconds per clone-and-verify operation:
+Probe executions ran sequentially on Darwin ARM64 after their builds completed.
+The machine was not isolated from other work. Medians are nanoseconds per clone-and-verify operation:
 
 | Backend | Bytes | Former Clone body | Copying slice |
 | --- | ---: | ---: | ---: |
@@ -57,9 +57,16 @@ Both compiled runs require exact output and zero leaks. The same clone fixture
 runs in script mode. The production helpers are also built with the freestanding
 minimal runtime and executed under QEMU when available.
 
-Additional acceptance used the existing interpreter suite and native/LLVM slice
+Additional acceptance used the existing interpreter suite, native/LLVM binary\nlibrary programmes and native/LLVM slice
 boundary tests, plus the combined address/undefined sanitisers. Benchmark runs
-also reported zero leaks.
+also reported zero leaks. The native three-generation static self-hosting gate
+passed in 259 seconds; normalised generations two and three were identical,
+with an unchanged compiler/stdlib source manifest.
+
+Exploratory script execution of the broader
+`binarypkg.meh` fixture reproduced its existing `binary.Join` bounds failure
+with both the original and updated library; the focused clone tests and
+interpreter suite passed.
 
 To reproduce timings, build the probe with `--runtime full --static-runtime
 --static-stdlib --stdlib "$PWD/stdlib" --force`, selecting native or
