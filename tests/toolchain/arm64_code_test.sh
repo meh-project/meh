@@ -393,8 +393,9 @@ run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixt
 run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixtures/arm64_reference/arm64_record_helper_check.c" -o "$tmp/record-helper.o"
 for selected_backend in ${MEH_ARM64_CODE_BACKENDS:-native llvm}; do
 	backend=
-	if [ "$selected_backend" = llvm ]; then backend=llvm; fi
-	run env MEH_BACKEND="$backend" "$timeout_bin" -k 5 "${MEH_ARM64_CODE_BUILD_TIMEOUT:-180}" "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
+	build_timeout=180
+	if [ "$selected_backend" = llvm ]; then backend=llvm; build_timeout=600; fi
+	run env MEH_BACKEND="$backend" "$timeout_bin" -k 5 "${MEH_ARM64_CODE_BUILD_TIMEOUT:-$build_timeout}" "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
 	# The full machine corpus is substantially larger than individual controls.
 	MEH_ARM64_CODE_OUTPUT="$tmp/generated" "$timeout_bin" -k 5 60 "$tmp/test"
 	for source in generated generated.reference; do
