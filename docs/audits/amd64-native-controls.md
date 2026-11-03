@@ -57,3 +57,25 @@ inspection and Apple ld/LLD execution, including archives and dylibs. A fresh
 compiler build with the shared Mach-O changes also passed. This is container
 acceptance on Darwin/Rosetta only: native amd64 compiler lowering, physical Intel
 and Linux/BSD runtime acceptance remain outstanding.
+
+## Initial ELF64 writer controls
+
+The standalone `elfobj` writer passed both native and LLVM host producers for
+amd64 and ARM64. Each imported independent Apple Clang/LLVM MC fixtures and
+C-produced debug/unwind objects into the public model, emitted fresh ELF64 and
+compared meaningful section bytes/attributes, symbol fields, relocation types,
+indexes and explicit signed addends. LLVM readobj accepted the output and LLD
+23.1.4 completed relocatable links with matching provider objects. Controls cover
+GOT/TLS, weak/hidden symbols, local section symbols, signed addend extremes,
+large NOBITS extents, OS ABI identity, malformed fields and output limits.
+The first run identified the x86_64-specific UNWIND section type; explicit
+support now retains it rather than treating it as ordinary PROGBITS.
+
+Fresh compiler SHA-256 after the shared Mach-O changes:
+`6d29f7edefe9ffe48807b3d745c3488127c67faf1f9c5c866233008f810ff614`.
+The ELF module is standalone and is exercised directly by its freshly built
+controls; compiler lowering/provider routing has not changed. ELF groups,
+compressed/link-order metadata and other unimplemented forms remain explicit
+errors. Target Linux/BSD linking/execution, native producer integration,
+LLVM-free cold builds, Ennui/WASI acceptance and the three-generation native
+fixpoint are still outstanding. No target execution was counted as a passing skip.

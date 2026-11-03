@@ -1,0 +1,182 @@
+@inc elfobj
+@inc object
+@inc os
+
+fn require(ok:bool, message:string)
+{
+	if !ok { eprintln("ELF64 writer: {}", message); exit(1) }
+}
+
+fn encode(o:elfobj.Object, machine:int64) []byte, error
+{
+	if machine == elfobj.MachineAMD64 { ret elfobj.EncodeAMD64(o) }
+	ret elfobj.EncodeARM64(o)
+}
+
+fn fixture() elfobj.Object
+{
+	o = new elfobj.Object
+	s = new elfobj.Section(".data"); s.data = bytes(8); s.alignment = 3; s.flags = elfobj.Alloc | elfobj.Write; append(o.sections, s)
+	target = new elfobj.Symbol; target.name = "external"; target.binding = elfobj.Global; append(o.symbols, target)
+	local = new elfobj.Symbol; local.name = "local"; local.binding = elfobj.Local; local.type = elfobj.ObjectType; local.section = 1; local.size = 8; append(o.symbols, local)
+	bss = new elfobj.Section(".bss"); bss.type = elfobj.Nobits; bss.flags = elfobj.Alloc | elfobj.Write; bss.size = 0x100000000; bss.alignment = 31; append(o.sections, bss)
+	r = new elfobj.Relocation; r.type = elfobj.AMD64Abs64; r.symbol = 0; r.addend = -9223372036854775807 - 1; append(s.relocations, r)
+	ret o
+}
+
+fn reject(o:elfobj.Object)
+{
+	data, err = elfobj.EncodeAMD64(o); require(err != nil and data == nil, "invalid object accepted")
+}
+
+fn checkInvalid()
+{
+	reject(nil)
+	for field = 0; field < 23; field += 1
+	{
+		o = fixture()
+		if field == 0 { o.osABI = 256 }
+		if field == 1 { o.abiVersion = -1 }
+		if field == 2 { o.sections[0] = nil }
+		if field == 3 { o.sections[0].name = ".symtab" }
+		if field == 4 { o.sections[0].alignment = 32 }
+		if field == 5 { o.sections[0].size = 7 }
+		if field == 6 { o.sections[1].data = [byte(0)] }
+		if field == 7 { o.sections[0].flags |= uint64(0x800) }
+		if field == 8 { o.sections[0].flags |= elfobj.Merge }
+		if field == 9 { o.sections[0].flags |= elfobj.Strings }
+		if field == 10 { o.symbols[0].binding = elfobj.Local }
+		if field == 11 { o.symbols[1].value = 1 }
+		if field == 12 { o.symbols[1].section = 3 }
+		if field == 13 { o.symbols[1].visibility = 4 }
+		if field == 14 { o.symbols[1].type = elfobj.TLSType }
+		if field == 15 { o.sections[0].relocations[0].type = 5 }
+		if field == 16 { o.sections[0].relocations[0].offset = 1 }
+		if field == 17 { o.sections[0].relocations[0].symbol = 2 }
+		if field == 18 { append(o.sections[1].relocations, o.sections[0].relocations[0]) }
+		if field == 19 { o.sections[0].type = 17 }
+		if field == 20 { o.sections[0].name = "" }
+		if field == 21 { o.symbols[0].section = elfobj.Common; o.symbols[0].value = 3 }
+		if field == 22 { append(o.sections, new elfobj.Section(".rela.data")) }
+		reject(o)
+	}
+	o = fixture()
+	data, err = elfobj.EncodeAMD64(o); require(err == nil and len(data) < 4096, "large NOBITS allocated file bytes")
+	image, err = object.ParseELFImage(data); require(err == nil, "parse generated object")
+	require(image.machine == 62 and image.type == 1 and image.sections[2].size == 0x100000000 and image.sections[2].alignment == 0x80000000, "ELF header/NOBITS policy")
+	require(image.symbolTables[0].localCount == 2 and image.symbolTables[0].symbols[1].name == "local", "stable local symbol grouping")
+	r = image.relocationTables[0].relocations[0]
+	require(r.symbolIndex == 2 and r.addend == -9223372036854775807 - 1 and r.hasAddend, "RELA signed addend/index remapping")
+	_, err = elfobj.EncodeAMD64Limit(o, len(data) - 1); require(err != nil, "output limit")
+	o.sections[0].relocations[0].type = elfobj.ARM64Abs64
+	data, err = elfobj.EncodeARM64(o); require(err == nil, "ARM64 output")
+	image, err = object.ParseELFImage(data); require(err == nil and image.machine == 183, "ARM64 header")
+	o.sections[0].relocations[0].type = elfobj.ARM64Call26; o.sections[0].relocations[0].offset = 1
+	_, err = elfobj.EncodeARM64(o); require(err != nil, "unaligned ARM64 instruction relocation")
+	for abi = [0, 2, 3, 9, 12]
+	{
+		o = new elfobj.Object; o.osABI = abi; o.abiVersion = 1
+		data, err = elfobj.EncodeAMD64(o); require(err == nil, "empty target object")
+		image, err = object.ParseELFImage(data); require(err == nil and image.osABI == abi and image.abiVersion == 1, "target OS ABI")
+	}
+}
+
+// Import independent assembler/compiler objects into the public writer model.
+// Container indexes are mapped explicitly, including local section symbols.
+fn importObject(image:object.ELFImage, data:[]byte) elfobj.Object
+{
+	o = new elfobj.Object; o.osABI = image.osABI; o.abiVersion = image.abiVersion
+	mapping = new(map[int64]int64)
+	for index, s = image.sections
+	{
+		if index == 0 or s.type == 2 or s.type == 3 or s.type == 4 { continue }
+		out = new elfobj.Section(s.name); out.type = s.type; out.flags = s.flags
+		out.entrySize = int64(s.entrySize); out.size = int64(s.size)
+		alignment = s.alignment
+		for alignment > 1 { out.alignment += 1; alignment >>= 1 }
+		if s.type != elfobj.Nobits
+		{
+			for n = uint64(0); n < s.size; n += 1 { append(out.data, data[int64(s.fileOffset + n)]) }
+		}
+		append(o.sections, out); mapping[index] = len(o.sections)
+	}
+	require(len(image.symbolTables) == 1, "independent symbol table count")
+	for index, s = image.symbolTables[0].symbols
+	{
+		if index == 0 { continue }
+		out = new elfobj.Symbol; out.name = s.name; out.binding = s.info >> 4; out.type = s.info & 15
+		out.visibility = s.other; out.value = s.value; out.size = s.size
+		if s.sectionIndex >= elfobj.Absolute or s.sectionIndex == 0 { out.section = s.sectionIndex }
+		else { out.section = mapping[s.sectionIndex] }
+		append(o.symbols, out)
+	}
+	for table = image.relocationTables
+	{
+		out = o.sections[mapping[table.targetSection] - 1]
+		for r = table.relocations
+		{
+			require(r.hasAddend and r.symbolIndex > 0, "independent RELA shape")
+			u = new elfobj.Relocation; u.offset = int64(r.offset); u.type = r.type; u.symbol = r.symbolIndex - 1; u.addend = r.addend
+			append(out.relocations, u)
+		}
+	}
+	ret o
+}
+
+fn findSection(image:object.ELFImage, name:string) int64
+{
+	for n, s = image.sections { if s.name == name { ret n } }
+	require(false, "missing section " + name); ret -1
+}
+
+fn compare(original:object.ELFImage, restored:object.ELFImage, a:[]byte, b:[]byte)
+{
+	require(original.machine == restored.machine and restored.type == 1 and restored.bits == 64 and restored.encoding == 1, "header fields")
+	for s = original.sections
+	{
+		if s.type == 0 or s.type == 2 or s.type == 3 or s.type == 4 { continue }
+		t = restored.sections[findSection(restored, s.name)]
+		require(s.type == t.type and s.flags == t.flags and s.size == t.size and s.alignment == t.alignment and s.entrySize == t.entrySize, "section metadata")
+		if s.type != elfobj.Nobits
+		{
+			for n = uint64(0); n < s.size; n += 1 { require(a[int64(s.fileOffset + n)] == b[int64(t.fileOffset + n)], "section bytes") }
+		}
+	}
+	require(len(original.symbolTables[0].symbols) == len(restored.symbolTables[0].symbols), "symbol count")
+	for n, s = original.symbolTables[0].symbols
+	{
+		t = restored.symbolTables[0].symbols[n]
+		require(s.name == t.name and s.value == t.value and s.size == t.size and s.info == t.info and s.other == t.other, "symbol fields")
+		if s.sectionIndex == 0 or s.sectionIndex >= elfobj.Absolute { require(s.sectionIndex == t.sectionIndex, "special symbol section") }
+		else { require(original.sections[s.sectionIndex].name == restored.sections[t.sectionIndex].name, "symbol section remapping") }
+	}
+	require(len(original.relocationTables) == len(restored.relocationTables), "relocation table count")
+	for n, table = original.relocationTables
+	{
+		u = restored.relocationTables[n]
+		require(original.sections[table.targetSection].name == restored.sections[u.targetSection].name and len(table.relocations) == len(u.relocations), "relocation table target/count")
+		for index, r = table.relocations
+		{
+			t = u.relocations[index]
+			require(r.offset == t.offset and r.type == t.type and r.addend == t.addend and r.symbolIndex == t.symbolIndex and t.hasAddend, "relocation fields")
+		}
+	}
+}
+
+fn main()
+{
+	checkInvalid()
+	input = os.Envstr("MEH_ELF_INPUT", "")
+	if len(input) > 0
+	{
+		data, err = os.ReadfileBytes(input); require(err == nil, "read independent object")
+		image, err = object.ParseELFImage(data); require(err == nil, "parse independent object")
+		o = importObject(image, data)
+		output, err = encode(o, image.machine)
+		if err != nil { eprintln("{}", err); exit(1) }
+		restored, err = object.ParseELFImage(output); require(err == nil, "parse emitted object")
+		compare(image, restored, data, output)
+		require(os.Writefile(input + ".native.o", str(output, 0, len(output))) == nil, "write native ELF object")
+	}
+	println("ELF64 writer: validation, sections, symbols, RELA addends and remapping passed")
+}

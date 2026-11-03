@@ -1,0 +1,174 @@
+@mod elfobj
+
+class sectionPlan
+{
+	name:int64
+	type:int64
+	flags:uint64
+	offset:int64
+	size:int64
+	link:int64
+	info:int64
+	alignment:int64
+	entrySize:int64
+	data:[]byte
+	source:int64
+}
+
+class objectPlan
+{
+	sections:[]sectionPlan
+	symbols:[]int64
+	indices:[]int64
+	symbolNames:[]int64
+	strings:[]byte
+	names:[]byte
+	firstGlobal:int64
+	symbolTable:int64
+	sectionNames:int64
+	headerOffset:int64
+	size:int64
+	limit:int64
+	err:error
+	fn init(limit:int64)
+	{
+		self.limit = limit; self.sections = new([]sectionPlan)
+		self.symbols = new([]int64); self.indices = new([]int64); self.symbolNames = new([]int64)
+		self.strings = new([]byte); self.names = new([]byte)
+		append(self.strings, byte(0)); append(self.names, byte(0))
+	}
+	fn fail(message:string) { if self.err == nil { self.err = objectError(message) } }
+	fn extent(at:int64, size:int64) int64
+	{
+		if at < 0 or size < 0 or at > self.limit or size > self.limit - at { self.fail("output extent exceeds limit"); ret 0 }
+		ret at + size
+	}
+	fn align(at:int64, exponent:int64) int64
+	{
+		boundary = int64(1) << exponent
+		ret self.extent(at, (boundary - at % boundary) % boundary)
+	}
+	fn addString(table:[]byte, value:string) int64
+	{
+		at = len(table)
+		if at >= self.limit or len(value) > self.limit - at - 1 { self.fail("string table exceeds limit"); ret 0 }
+		for n = 0; n < len(value); n += 1 { append(table, byte(value[n])) }
+		append(table, byte(0)); ret at
+	}
+	fn addSection(name:string, kind:int64, alignment:int64, size:int64) sectionPlan
+	{
+		s = new sectionPlan; s.name = self.addString(self.names, name)
+		s.type = kind; s.alignment = alignment; s.size = size; s.source = -1
+		append(self.sections, s); ret s
+	}
+}
+
+fn validName(name:string, empty:bool) bool
+{
+	if !empty and len(name) == 0 { ret false }
+	for n = 0; n < len(name); n += 1 { if name[n] == 0 { ret false } }
+	ret true
+}
+
+fn sectionSize(s:Section) int64
+{
+	if s.type == Nobits { ret s.size }
+	ret len(s.data)
+}
+
+fn validateSymbol(o:Object, s:Symbol) error
+{
+	if s == nil or !validName(s.name, s.type == SectionType) or s.binding < Local or s.binding > Weak or s.type < NoType or s.type > TLSType or s.type == 5 or s.visibility < 0 or s.visibility > 3 { ret objectError("invalid symbol fields") }
+	if s.section == Undefined
+	{
+		if s.binding == Local or s.value != 0 { ret objectError("invalid undefined symbol") }
+	}
+	else if s.section == Common
+	{
+		if s.binding == Local or s.value == 0 or (s.value & (s.value - 1)) != 0 { ret objectError("invalid common alignment/binding") }
+	}
+	else if s.section != Absolute
+	{
+		if s.section < 1 or s.section > len(o.sections) { ret objectError("symbol section out of range") }
+		extent = uint64(sectionSize(o.sections[s.section - 1]))
+		if s.value > extent or s.size > extent - s.value { ret objectError("symbol outside section") }
+		if s.type == TLSType and (o.sections[s.section - 1].flags & TLS) == 0 { ret objectError("TLS symbol requires TLS section") }
+	}
+	if s.type == SectionType and (s.binding != Local or s.section < 1 or s.section > len(o.sections) or s.value != 0 or s.size != 0) { ret objectError("invalid section symbol") }
+	if s.type == File and (s.binding != Local or s.section != Absolute) { ret objectError("invalid file symbol") }
+	ret nil
+}
+
+fn layout(o:Object, machine:int64, limit:int64) objectPlan, error
+{
+	if o == nil or limit < 0 or limit > MaxObjectBytes { ret nil, objectError("invalid object or output limit") }
+	if len(o.sections) > 32000 or len(o.symbols) > limit / 24 or o.osABI < 0 or o.osABI > 255 or o.abiVersion < 0 or o.abiVersion > 255 { ret nil, objectError("invalid header fields or record count") }
+	p = new objectPlan(limit)
+	// Section zero is entirely zero, including alignment and string offset.
+	append(p.sections, new sectionPlan)
+	seen = new(map[string]bool)
+	seen[".symtab"] = true; seen[".strtab"] = true; seen[".shstrtab"] = true
+	for index, s = o.sections
+	{
+		if s == nil or !validName(s.name, false) or s.alignment < 0 or s.alignment > 31 or s.size < 0 or s.entrySize < 0 { ret nil, objectError("invalid section fields") }
+		if seen[s.name] { ret nil, objectError("duplicate/reserved section name") }; seen[s.name] = true
+		if s.type != Progbits and s.type != Nobits and s.type != 7 and s.type != 14 and s.type != 15 and s.type != 16 and (s.type != AMD64Unwind or machine != MachineAMD64) { ret nil, objectError("unsupported section type") }
+		// Link-order/group/compressed sections require metadata absent from this
+		// model. Reject them instead of silently discarding their semantics.
+		if (s.flags & uint64(0xac0)) != 0 or (s.flags & uint64(0xffffffff00000000)) != 0 { ret nil, objectError("unsupported section attributes") }
+		if s.type == Nobits and len(s.data) != 0 { ret nil, objectError("NOBITS section has file data") }
+		if s.type != Nobits and s.size != 0 and s.size != len(s.data) { ret nil, objectError("section size disagrees with data") }
+		if (s.flags & Merge) != 0 and (s.entrySize == 0 or sectionSize(s) % s.entrySize != 0) { ret nil, objectError("invalid merge entry size") }
+		if (s.flags & Strings) != 0 and (s.flags & Merge) == 0 { ret nil, objectError("string section requires merge policy") }
+		err = validateRelocations(o, s, machine); if err != nil { ret nil, err }
+		entry = p.addSection(s.name, s.type, s.alignment, sectionSize(s))
+		entry.flags = s.flags; entry.entrySize = s.entrySize; entry.data = s.data; entry.source = index
+	}
+	for s = o.symbols { err = validateSymbol(o, s); if err != nil { ret nil, err } }
+	for index = 0; index < len(o.symbols); index += 1 { append(p.indices, int64(0)); append(p.symbolNames, int64(0)) }
+	for local = [true, false]
+	{
+		if !local { p.firstGlobal = len(p.symbols) + 1 }
+		for index, s = o.symbols
+		{
+			if (s.binding == Local) != local { continue }
+			p.indices[index] = len(p.symbols) + 1; append(p.symbols, index)
+			p.symbolNames[index] = p.addString(p.strings, s.name)
+		}
+	}
+	p.symbolTable = len(p.sections)
+	table = p.addSection(".symtab", 2, 3, (len(o.symbols) + 1) * 24)
+	table.link = p.symbolTable + 1; table.info = p.firstGlobal; table.entrySize = 24
+	strings = p.addSection(".strtab", 3, 0, len(p.strings)); strings.data = p.strings
+	for index, s = o.sections
+	{
+		if len(s.relocations) == 0 { continue }
+		name = ".rela" + s.name
+		if seen[name] { ret nil, objectError("relocation section name conflicts with input") }; seen[name] = true
+		entry = p.addSection(name, 4, 3, len(s.relocations) * 24)
+		entry.flags = uint64(0x40)
+		entry.link = p.symbolTable; entry.info = index + 1; entry.entrySize = 24; entry.source = index
+	}
+	p.sectionNames = len(p.sections)
+	names = p.addSection(".shstrtab", 3, 0, 0); names.data = p.names; names.size = len(p.names)
+	at = int64(64)
+	for index, entry = p.sections
+	{
+		if index == 0 { continue }
+		if entry.type == Nobits
+		{
+			boundary = int64(1) << entry.alignment
+			entry.offset = at + (boundary - at % boundary) % boundary
+		}
+		else
+		{
+			at = p.align(at, entry.alignment); entry.offset = at
+			at = p.extent(at, entry.size)
+		}
+		if p.err != nil { ret nil, p.err }
+	}
+	p.headerOffset = p.align(at, 3)
+	p.size = p.extent(p.headerOffset, len(p.sections) * 64)
+	if p.err != nil { ret nil, p.err }
+	ret p, nil
+}
