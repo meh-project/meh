@@ -21,11 +21,7 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   Keep live-range splitting and argument-staging changes as separate experiments;
   general incoming-stack arguments, native-stack allocation and runtime arena
   changes remain deferred. Broader recovery acceptance is still outstanding.
-- Complete final acceptance with all eight unchanged workloads at 1, 2, 4 and
-  10 dynamic workers, default arenas and at least eleven alternating pairs;
-  retain fresh LLVM controls, comparable historical results, p95 and peak RSS.
-- Complete the remaining final runtime/context, ownership/cancellation,
-  channel/select and cache acceptance checks against the final candidate.
+- Complete the remaining cache acceptance checks against the final candidate.
 - Refresh and verify the isolated installation with matching native shared
   providers after final compiler changes. Keep the user's installation untouched.
 
