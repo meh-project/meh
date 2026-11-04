@@ -20,11 +20,13 @@ run "${READELF:-readelf}" -h -S -s -r -W "$object"
 cp "$tmp/command.log" "$tmp/inspection.log"
 grep -Fq 'Advanced Micro Devices X86-64' "$tmp/inspection.log"
 grep -Eq '[1-9][0-9]* FUNC +GLOBAL +DEFAULT +[0-9]+ leaf.Six$' "$tmp/inspection.log"
-grep -Fq 'There are no relocations in this file.' "$tmp/inspection.log"
+grep -Fq 'R_X86_64_PC32' "$tmp/inspection.log"
+grep -Fq 'R_X86_64_PLT32' "$tmp/inspection.log"
+grep -Eq 'FUNC +LOCAL +DEFAULT +[0-9]+ meh.private.leaf.bumped$' "$tmp/inspection.log"
 printf 'amd64 leaf scalar execution passed\n' > "$tmp/expected"
-for mode in pie non-pie archive shared; do
+for mode in pie non-pie archive shared shared-override; do
 	case "$mode" in
-		pie) run "${CC:-cc}" -fPIE -pie "$fixtures/driver.c" "$fixtures/registers.S" "$object" -o "$tmp/probe" ;;
+		pie) run "${CC:-cc}" -fPIE -pie "$fixtures/driver.c" "$fixtures/registers.S" "$object" -Wl,--gc-sections -o "$tmp/probe" ;;
 		non-pie) run "${CC:-cc}" -no-pie "$fixtures/driver.c" "$fixtures/registers.S" "$object" -o "$tmp/probe" ;;
 		archive)
 			run "${AR:-ar}" rcs "$tmp/libleaf.a" "$object"
@@ -32,9 +34,11 @@ for mode in pie non-pie archive shared; do
 		shared)
 			run "${CC:-cc}" -shared "$object" -o "$tmp/libleaf.so"
 			run "${CC:-cc}" "$fixtures/driver.c" "$fixtures/registers.S" -L "$tmp" -lleaf "-Wl,-rpath,$tmp" -o "$tmp/probe" ;;
+		shared-override)
+			run "${CC:-cc}" -DLEAF_EXPECT_INTERPOSITION "$fixtures/driver.c" "$fixtures/registers.S" "$fixtures/override.S" "$fixtures/override.c" -L "$tmp" -lleaf "-Wl,-rpath,$tmp" -o "$tmp/probe" ;;
 	esac
 	"$leaf_timeout" -k 2 30 "$tmp/probe" > "$tmp/stdout" 2> "$tmp/stderr" || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
 	cmp "$tmp/expected" "$tmp/stdout"
 	[ ! -s "$tmp/stderr" ] || { cat "$tmp/stderr" >&2; exit 1; }
 done
-printf 'AMD64 leaf Linux records, PIE, non-PIE, archive and shared execution passed\n'
+printf 'AMD64 scalar Linux records, PIE, non-PIE, archive, shared and interposition execution passed\n'

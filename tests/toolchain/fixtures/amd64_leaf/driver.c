@@ -51,11 +51,22 @@ FN(bool, Toggle, (bool));
 FN(int64_t, NoStep, (int64_t));
 FN(int64_t, ExitBlock, (int64_t));
 FN(int64_t, ExitBranches, (bool, int64_t));
+FN(uint64_t, Eight, (uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t));
+FN(int64_t, Seven, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t));
+FN(bool, BoolEight, (bool, bool, bool, bool, bool, bool, bool, bool));
+FN(uint64_t, Calls, (uint64_t, uint64_t));
+FN(uint64_t, CallLoop, (int64_t));
+FN(bool, CallFlag, (bool));
+FN(int64_t, CallCondition, (bool));
+FN(uint64_t, CallEightOdd, (uint64_t));
+FN(uint64_t, CallEightPending, (uint64_t));
+FN(uint64_t, CallOrder, (void));
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "amd64 leaf failed: %s, line %d\n", #x, __LINE__); return 1; } } while (0)
 
 int main(void)
 {
 	CHECK(Minimum() == INT64_MIN); CHECK(Truth());
+	CHECK(CallOrder() == 1793);
 	CHECK(!Dead()); CHECK(DeadOr());
 	CHECK(dirty_flag(UINT64_C(0xdeadbeef00000001)) == 1);
 	CHECK(dirty_flag(UINT64_C(0xdeadbeef00000000)) == 0);
@@ -66,12 +77,16 @@ int main(void)
 		CHECK(Neg(a) == (int64_t)(0 - u)); CHECK(Invert(u) == ~u);
 		CHECK(Locals(a) == (int64_t)(u + 4)); CHECK(Shadow(a) == a); CHECK(FalseLoop(a) == a);
 		CHECK(ExitBlock(a) == a);
+		CHECK(CallEightOdd(u) == u + 1538);
+		CHECK(CallEightPending(u) == u + 1539);
 		CHECK(ExitBranches(true, a) == (int64_t)(u + 1)); CHECK(ExitBranches(false, a) == (int64_t)(u - 1));
 		CHECK(Hoist(true, a) == (int64_t)(u + 3)); CHECK(Hoist(false, a) == (int64_t)(u - 4));
 		for (unsigned j = 0; j < sizeof(values) / sizeof(values[0]); j++) {
 			int64_t b = values[j]; uint64_t v = (uint64_t)b;
 			CHECK(Add(a, b) == (int64_t)(u + v)); CHECK(Sub(a, b) == (int64_t)(u - v));
 			CHECK(Bits(u, v) == ((u & v) ^ (u | v)));
+			CHECK(Calls(u, v) == ((u ^ v) + (((u + 1) << 1) ^ (v + 2))));
+			CHECK(Eight(u, v, 1, 2, 3, 4, 5, 6) == u + (v << 1) + 4 + 16 + 48 + 128 + 320 + 768);
 			CHECK(Compound(u, v) == (((((u & v) | UINT64_C(1)) ^ v) << 1) >> 1));
 			CHECK(SignedLess(a, b) == (a < b)); CHECK(UnsignedLess(u, v) == (u < v));
 			CHECK(Equal(a, b) == (a == b)); CHECK(NotEqual(a, b) == (a != b));
@@ -85,6 +100,9 @@ int main(void)
 	for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) {
 		CHECK(Flag(a) == a); CHECK(Logic(a, b, c) == (a && (b || !c)));
 		CHECK(Toggle(a) == a);
+		CHECK(CallFlag(a) == a); CHECK(CallCondition(a) == a);
+		CHECK(BoolEight(a, b, c, false, false, false, false, true));
+		CHECK(!BoolEight(a, b, c, true, true, true, true, true));
 	}
 	CHECK(Six(1, 2, 4, 3, 5, 6) == 63);
 	CHECK(Six(4, 2, 1, 3, 5, 6) == ((4 - 2) ^ (1 - 3) ^ (5 - 6)));
@@ -109,6 +127,14 @@ int main(void)
 	CHECK(UnsignedRange(UINT64_MAX - 2, UINT64_MAX) == UINT64_MAX - 5);
 	CHECK(UnsignedRange(10, 9) == 0); CHECK(UnsignedRange(0, 10) == 55);
 	CHECK(UnsignedRange(UINT64_MAX, 0) == 0);
+	CHECK(Seven(1, 2, 3, 4, 5, 6, 7) == 12);
+	CHECK(CallLoop(10000) == 20000); CHECK(CallLoop(0) == 0);
+#ifdef LEAF_EXPECT_INTERPOSITION
+	extern unsigned weighted_override_hits;
+	extern uint64_t trace_order;
+	CHECK(weighted_override_hits > 0);
+	CHECK(trace_order == UINT64_C(12345678));
+#endif
 	puts("amd64 leaf scalar execution passed");
 	return 0;
 }

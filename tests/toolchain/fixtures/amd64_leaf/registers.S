@@ -1,12 +1,12 @@
 #ifdef __APPLE__
 #define ENTRY _dirty_flag
 #ifndef LEAF_FLAG_SYMBOL
-#define LEAF_FLAG_SYMBOL _leaf.Flag
+#define LEAF_FLAG_SYMBOL _leaf.CallFlag
 #endif
 #else
 #define ENTRY dirty_flag
 #ifndef LEAF_FLAG_SYMBOL
-#define LEAF_FLAG_SYMBOL leaf.Flag
+#define LEAF_FLAG_SYMBOL leaf.CallFlag
 #endif
 #endif
 .text

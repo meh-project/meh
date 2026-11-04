@@ -40,7 +40,7 @@ for target in darwin/amd64 linux/amd64 freebsd/amd64 netbsd/amd64 openbsd/amd64;
 	esac
 done
 case "$(uname -s):$(uname -m)" in
-	Darwin:*) native darwin/amd64; cmp "$tmp/macho.o" "$tmp/leaf.o"; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; execute "$tmp/probe" ;;
+	Darwin:*) native darwin/amd64; cmp "$tmp/macho.o" "$tmp/leaf.o"; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -Wl,-dead_strip -o "$tmp/probe"; execute "$tmp/probe" ;;
 	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; execute "$tmp/probe" ;;
 	*) printf 'AMD64 leaf objects emitted; matching execution host remains required\n' ;;
 esac
@@ -58,8 +58,8 @@ if [ -n "${AMD64_LEAF_CONTROL_COMPILER:-}" ]; then
 	run "$control_opt" '--passes=default<O2>' "$tmp/control.ll" -o "$tmp/control.bc"
 	run "$control_llc" -filetype=obj "$tmp/control.bc" -o "$tmp/control.o"
 	case "$control_target" in
-		darwin/amd64) run /usr/bin/clang -arch x86_64 '-DLEAF_PREFIX="_mehfn.leaf."' -DLEAF_FLAG_SYMBOL=_mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,-dead_strip -o "$tmp/control" ;;
-		linux/amd64) run "${CC:-cc}" '-DLEAF_PREFIX="mehfn.leaf."' -DLEAF_FLAG_SYMBOL=mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,--gc-sections -o "$tmp/control" ;;
+		darwin/amd64) run /usr/bin/clang -arch x86_64 '-DLEAF_PREFIX="_mehfn.leaf."' -DLEAF_FLAG_SYMBOL=_mehfn.leaf.CallFlag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,-dead_strip -o "$tmp/control" ;;
+		linux/amd64) run "${CC:-cc}" '-DLEAF_PREFIX="mehfn.leaf."' -DLEAF_FLAG_SYMBOL=mehfn.leaf.CallFlag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,--gc-sections -o "$tmp/control" ;;
 	esac
 	execute "$tmp/control"
 	printf 'Independent LLVM leaf expression and ABI control passed\n'
@@ -75,12 +75,24 @@ reject() {
 printf 'fn Exported(a:int64) int64 { ret a * 2 }\n' > "$tmp/main.meh"
 reject 'unsupported binary operator'
 grep -Fq 'main.meh:1:1: error: amd64-native:' "$tmp/reject.log"
-printf 'fn hidden(a:int64) int64 { ret a + 1 }\nfn Exported(a:int64) int64 { ret hidden(a) }\n' > "$tmp/main.meh"
-reject "unsupported expression 'hidden'"
+printf 'fn hidden(a:int64) int64 { ret hidden(a) }\nfn Exported(a:int64) int64 { ret hidden(a) }\n' > "$tmp/main.meh"
+reject 'recursive calls require runtime stack growth'
+printf 'fn first(a:int64) int64 { ret second(a) }\nfn second(a:int64) int64 { ret first(a) }\nfn Exported(a:int64) int64 { ret first(a) }\n' > "$tmp/main.meh"
+reject 'recursive calls require runtime stack growth'
+cat > "$tmp/main.meh" <<'MEH'
+fn weighted(a:uint64,b:uint64,c:uint64,d:uint64,e:uint64,f:uint64,g:uint64,h:uint64) uint64 { ret a + (b << 1) + (c << 2) + (d << 3) + (e << 4) + (f << 5) + (g << 6) + (h << 7) }
+fn Exported(a:uint64,b:uint64,c:uint64,d:uint64,e:uint64,f:uint64,g:uint64,h:uint64) uint64 { ret 1 + weighted(a,b,c,d,e,f,g,h) }
+MEH
+reject 'generated call chain exceeds the scalar stack bound'
+grep -Fq 'main.meh:2:1: error: amd64-native:' "$tmp/reject.log"
+printf 'extern fn foreign(a:int64) int64\nfn Exported(a:int64) int64 { unsafe { ret foreign(a) } }\n' > "$tmp/main.meh"
+reject 'direct calls require a local declared scalar function'
+printf 'fn int64(a:int64) int64 { ret a + 100 }\nfn Exported(a:int64) int64 { ret int64(a) }\n' > "$tmp/main.meh"
+reject 'direct calls require a local declared scalar function'
 printf 'fn Exported(a:float64) float64 { ret a }\n' > "$tmp/main.meh"
 reject 'parameter requires bool, int64 or uint64'
-printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64) int64 { ret g }\n' > "$tmp/main.meh"
-reject 'unsupported leaf function signature'
+printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64,h:int64,i:int64) int64 { ret i }\n' > "$tmp/main.meh"
+reject 'unsupported scalar function signature'
 printf 'fn Exported(a:int64) int64 { defer { _ = a }; ret a }\n' > "$tmp/main.meh"
 reject 'unsupported statement'
 {
@@ -104,18 +116,18 @@ case "$(uname -s):$(uname -m)" in
 esac
 sed 's/ret value29/ret value29 + 1/' "$tmp/main.meh" > "$tmp/expression-bound.meh"
 cp "$tmp/expression-bound.meh" "$tmp/main.meh"
-reject 'expression exceeds the leaf stack bound'
+reject 'expression exceeds the scalar frame bound'
 {
 	printf 'fn Exported() int64 {\n'
 	leaf_local=0
 	while [ "$leaf_local" -le 30 ]; do printf 'value%s:int64 = %s\n' "$leaf_local" "$leaf_local"; leaf_local=$((leaf_local + 1)); done
 	printf 'ret value30 }\n'
 } > "$tmp/main.meh"
-reject 'locals exceed the leaf stack bound'
+reject 'locals exceed the scalar frame bound'
 printf 'mut value:int64 = 1\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/main.meh"
 reject 'module globals are not yet supported'
 printf 'fn main() {}\n' > "$tmp/main.meh"
-reject 'requires a leaf library'
+reject 'requires a scalar library'
 if MEH_BACKEND_OBJECT_ONLY=0 "$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'requires MEH_BACKEND_OBJECT_ONLY=1' "$tmp/reject.log"
 if "$compiler" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
