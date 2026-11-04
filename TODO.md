@@ -46,10 +46,10 @@ and binary size with LLVM where relevant.
   queue costs before extending the direct-call fast path to other arities or
   ownership classes. Preserve descriptor layout, wrapper frames and lifecycle
   publication; validate the entry on Linux when available.
-- **Reduce shared lifecycle-lock contention:** measure contention and hold time
-  at individual acquisition sites before changing synchronisation. The
-  [private-copy diagnostics](../meh-docs/audits/coroutine-optimisation-follow-up-2026-11-04.md)
-  put over 99% of ten-worker fanout spin polls on the lifecycle state lock.
+- **Reduce shared lifecycle-lock contention:** use the
+  [acquisition-site results](../meh-docs/audits/coroutine-optimisation-trials-2026-11-04.md)
+  to evaluate alternative shorter registry critical sections. Require neutral or
+  better matched timings and memory use before changing synchronisation.
   Preserve joining, cancellation, completion, startup and creation-failure guarantees.
 - **Evaluate scope block reuse:** investigate a cache policy that improves
   matched workloads without multiworker regressions. Preserve scope-pop
