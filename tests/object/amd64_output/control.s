@@ -80,6 +80,39 @@ ret
 Limmediate_bad:
 movabs rax,-1
 ret
+.globl _shift_value
+_shift_value:
+movabs rax,-8
+sar rax,1
+shr rax,2
+rol rax,2
+ror rax,2
+mov ecx,63
+shl rax,cl
+sar rax,cl
+mov ecx,64
+cmp rax,-1
+ror rax,cl
+jne Lshift_bad
+jb Lshift_bad
+mov ecx,65
+rcl rax,cl
+jae Lshift_bad
+cmp rax,-2
+jne Lshift_bad
+cmp rax,-1
+rcr rax,cl
+jb Lshift_bad
+cmp rax,-1
+jne Lshift_bad
+shr rax,255
+cmp rax,1
+jne Lshift_bad
+movabs rax,-1
+ret
+Lshift_bad:
+movabs rax,0
+ret
 .data
 .globl _pointer, _negative_pointer, _difference, _difference32, _got_relative
 _pointer:

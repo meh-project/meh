@@ -142,6 +142,29 @@ fn appendImmediates(rows:[]amd64.Instruction, registers:[]amd64.Register)
 	}
 }
 
+fn shift(op:int64, destination:amd64.Register, count:int64, countWidth:int64) amd64.Instruction
+{
+	i = register(op, destination, nil); i.immediate = count; i.immediateWidth = countWidth
+	if op >= amd64.ROLCL { i.source = amd64.GPR(1, 8) }
+	ret i
+}
+
+fn appendShifts(rows:[]amd64.Instruction, registers:[]amd64.Register)
+{
+	for r = registers
+	{
+		for op = amd64.ROLImm; op <= amd64.SARImm; op += 1
+		{
+			for count = [0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 255]
+			{
+				width = int64(8); if count == 1 { width = 0 }
+				append(rows, shift(op, r, count, width))
+			}
+		}
+		for op = amd64.ROLCL; op <= amd64.SARCL; op += 1 { append(rows, shift(op, r, 0, 0)) }
+	}
+}
+
 fn corpus() []amd64.Instruction
 {
 	rows = new([]amd64.Instruction)
@@ -200,6 +223,7 @@ fn corpus() []amd64.Instruction
 	}
 	appendMemory(rows)
 	appendImmediates(rows, registers)
+	appendShifts(rows, registers)
 	ret rows
 }
 
@@ -468,12 +492,18 @@ fn checkImmediates()
 	}
 }
 
+fn referenceText(path:string) []byte
+{
+	data, err = os.ReadfileBytes(path); require(err == nil, "read reference object: " + path)
+	o, err = object.Parse(data); require(err == nil, "parse reference object: " + path)
+	section, found = object.FindSection(o, "__TEXT", "__text"); require(found, "reference text section")
+	ret data[section.offset:section.offset + section.size]
+}
+
 fn checkWideControl()
 {
 	path = os.Envstr("MEH_AMD64_WIDE_OBJECT", ""); if len(path) == 0 { ret }
-	data, err = os.ReadfileBytes(path); require(err == nil, "read wide immediate control")
-	o, err = object.Parse(data); require(err == nil, "parse wide immediate control")
-	section, found = object.FindSection(o, "__TEXT", "__text"); require(found, "wide immediate text section")
+	data = referenceText(path)
 	rows = new([]amd64.Instruction)
 	for width = [16, 32, 64]
 	{
@@ -487,10 +517,10 @@ fn checkWideControl()
 	append(rows, immediate(amd64.ADDImm, amd64.GPR(0, 16), 16, 1))
 	append(rows, immediate(amd64.ORImm, amd64.GPR(0, 32), 32, -1))
 	append(rows, immediate(amd64.CMPImm, amd64.GPR(0, 64), 32, 1))
-	offset = section.offset
+	offset = int64(0)
 	for expected = rows
 	{
-		decoded, used, err = amd64.Decode(data[offset:section.offset + section.size])
+		decoded, used, err = amd64.Decode(data[offset:])
 		require(err == nil and used > 0 and decoded.opcode == expected.opcode and decoded.immediate == expected.immediate and decoded.immediateWidth == expected.immediateWidth and sameRegister(decoded.destination, expected.destination), "independent wide immediate operands/length")
 		if expected.destination.number != 0
 		{
@@ -498,12 +528,69 @@ fn checkWideControl()
 		}
 		offset += used
 	}
-	require(offset == section.offset + section.size, "wide immediate control trailing bytes")
+	require(offset == len(data), "wide immediate control trailing bytes")
+}
+
+fn checkShifts()
+{
+	for op = amd64.ROLImm; op <= amd64.SARCL; op += 1
+	{
+		variable = op >= amd64.ROLCL
+		count = int64(1); if variable { count = 0 }
+		for r = [amd64.GPR(0, 64), amd64.GPR(9, 8), amd64.HighByte(1)]
+		{
+			if variable
+			{
+				for source = [amd64.GPR(0, 8), amd64.GPR(1, 16), amd64.HighByte(1), nil]
+				{
+					i = shift(op, r, 0, 0); i.source = source; reject(i)
+				}
+				reject(shift(op, r, 1, 0)); reject(shift(op, r, 0, 8))
+			}
+			else
+			{
+				for value = [-9223372036854775807 - 1, -1, 256, 9223372036854775807] { reject(shift(op, r, value, 8)) }
+				for width = [-1, 1, 16, 32, 64] { reject(shift(op, r, 1, width)) }
+				for value = [0, 2, 255] { reject(shift(op, r, value, 0)) }
+				i = shift(op, r, 1, 0); i.source = amd64.GPR(1, 8); reject(i)
+			}
+			i = shift(op, r, count, 0); i.condition = 1; reject(i)
+			i = shift(op, r, count, 0); i.displacementWidth = 8; reject(i)
+			i = shift(op, r, count, 0); i.memory = new amd64.MemoryOperand; reject(i)
+			data, err = amd64.Encode(shift(op, r, count, 0)); require(err == nil, "shift fixture encode")
+			_, err = amd64.DescribeFixup(data); require(err != nil, "shift mistaken for PC fixup")
+		}
+		reject(shift(op, nil, count, 0))
+	}
+	for data = [[byte(0xd1), byte(0xf0)], [byte(0xd1), byte(0)], [byte(0x44), byte(0xd3), byte(0xe0)],
+		[byte(0x42), byte(0xd1), byte(0xe0)], [byte(0x66), byte(0xd0), byte(0xe0)],
+		[byte(0x48), byte(0xc0), byte(0xe0), byte(1)], [byte(0x66), byte(0x48), byte(0xd1), byte(0xe0)]]
+	{
+		i, used, err = amd64.Decode(data); require(err != nil and i == nil and used == 0, "unsupported shift decoded")
+	}
+	path = os.Envstr("MEH_AMD64_WIDE_SHIFTS", ""); if len(path) == 0 { ret }
+	data = referenceText(path); offset = int64(0)
+	for r = [amd64.GPR(9, 8), amd64.GPR(9, 16), amd64.GPR(9, 32), amd64.GPR(9, 64), amd64.HighByte(0), amd64.GPR(4, 8)]
+	{
+		for op = amd64.ROLImm; op <= amd64.SARImm; op += 1
+		{
+			expected = shift(op, r, 1, 8)
+			i, used, err = amd64.Decode(data[offset:])
+			require(err == nil and used > 0 and i.opcode == op and i.immediate == 1 and i.immediateWidth == 8 and sameRegister(i.destination, r) and i.source == nil, "explicit count-one control operands")
+			encoded, err = amd64.Encode(expected); require(err == nil and equalBytes(encoded, data[offset:offset + used]), "explicit count-one control bytes")
+			for length = 0; length < used; length += 1
+			{
+				partial, n, err = amd64.Decode(encoded[:length]); require(err != nil and partial == nil and n == 0, "truncated explicit count decoded")
+			}
+			offset += used
+		}
+	}
+	require(offset == len(data), "explicit count-one trailing bytes")
 }
 
 fn main()
 {
-	checkRegisters(); checkInvalid(); checkMemory(); checkFixups(); checkImmediates(); checkWideControl()
+	checkRegisters(); checkInvalid(); checkMemory(); checkFixups(); checkImmediates(); checkWideControl(); checkShifts()
 	rows = corpus()
 	assembly = new([]string); append(assembly, ".intel_syntax noprefix\n.text\n")
 	allBytes = new([]byte)

@@ -20,6 +20,8 @@ export MEH_CACHE_DIR="$tmp/cache"
 "$mc" --version | head -1
 "$clang" -target x86_64-apple-macos15 -mrelax-all -c "$root/tests/amd64/wide_immediates.s" -o "$tmp/wide-apple.o"
 "$mc" -triple=x86_64-apple-macos15 -mc-relax-all -filetype=obj "$root/tests/amd64/wide_immediates.s" -o "$tmp/wide-llvm.o"
+"$clang" -target x86_64-apple-macos15 -c "$root/tests/amd64/wide_shifts.s" -o "$tmp/shifts-apple.o"
+"$mc" -triple=x86_64-apple-macos15 -filetype=obj "$root/tests/amd64/wide_shifts.s" -o "$tmp/shifts-llvm.o"
 for backend in $backends; do
 	if [ "$backend" = native ]; then backend=''; fi
 	if ! MEH_BACKEND="$backend" "$compiler" build "$root/tests/amd64/families.meh" --stdlib "$root/stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force > "$tmp/build.log" 2>&1; then
@@ -28,7 +30,7 @@ for backend in $backends; do
 	fi
 	MEH_AMD64_ASSEMBLY="$tmp/instructions.s" "$tmp/test"
 	"$clang" -target x86_64-apple-macos15 -c "$tmp/instructions.s" -o "$tmp/apple.o"
-	MEH_AMD64_OBJECT="$tmp/apple.o" MEH_AMD64_WIDE_OBJECT="$tmp/wide-apple.o" "$tmp/test"
+	MEH_AMD64_OBJECT="$tmp/apple.o" MEH_AMD64_WIDE_OBJECT="$tmp/wide-apple.o" MEH_AMD64_WIDE_SHIFTS="$tmp/shifts-apple.o" "$tmp/test"
 	"$mc" -triple=x86_64-apple-macos15 -filetype=obj "$tmp/instructions.s" -o "$tmp/llvm.o"
-	MEH_AMD64_OBJECT="$tmp/llvm.o" MEH_AMD64_WIDE_OBJECT="$tmp/wide-llvm.o" "$tmp/test"
+	MEH_AMD64_OBJECT="$tmp/llvm.o" MEH_AMD64_WIDE_OBJECT="$tmp/wide-llvm.o" MEH_AMD64_WIDE_SHIFTS="$tmp/shifts-llvm.o" "$tmp/test"
 done
