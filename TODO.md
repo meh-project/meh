@@ -88,6 +88,20 @@ and binary size with LLVM where relevant.
   equivalent task patterns when measuring registry overhead. Account for
   lexical-scope joining in bare `co` workloads.
 
+### Linker
+
+- **Reduce remaining mld decoding and lookup costs:** use the
+  [linker profiles and accepted allocation trial](../meh-docs/audits/mld-relocation-groups-2026-11-04.md)
+  to evaluate non-allocating fixup classification and local atom-lookup reuse.
+  Atom lookup already uses binary search. Preserve validation, mutable-input
+  semantics and paired relocations; require matched timing and memory checks.
+
+### Compression
+
+- **Profile gzip after fanout and mld:** measure compression and decompression
+  throughput, allocations and memory with matching current builds before
+  choosing further changes.
+
 ## Compiler and dependency audit
 
 - **Extend mapped-image cache identity to other hosts:** support targets beyond
