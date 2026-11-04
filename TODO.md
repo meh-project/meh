@@ -50,6 +50,11 @@ and binary size with LLVM where relevant.
 
 ### Coroutine fanout
 
+- **Reduce channel handoff bookkeeping:** trial the bounded
+  [profile-ranked changes](../meh-docs/audits/coroutine-channel-profile-2026-11-04.md):
+  coalesce LLVM scalar select storage and share the TLS lookup on the empty
+  transfer-cleanup path. Existing eight-byte transfer and two-case select
+  specialisations are already active. Require matched timing/RSS acceptance.
 - **Close the remaining fanout performance gap:** measure current matched
   workloads, migration, allocation, registry and individual locks before
   choosing further arena or scheduler changes.
