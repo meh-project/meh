@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_leaf_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
+tmp=$(mktemp -d /tmp/meh-amd64-leaf-test.XXXXXX)
+cleanup() {
+	result=$?
+	if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'AMD64 leaf artefacts: %s\n' "$tmp" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }
+mkdir "$tmp/no-tools" "$tmp/poison" "$tmp/poison/bin"
+cat > "$tmp/poison/bin/tool" <<'SH'
+#!/bin/sh
+printf '%s\n' "$0" >> "$AMD64_LEAF_TOOL_LOG"
+exit 91
+SH
+chmod +x "$tmp/poison/bin/tool"
+for tool in clang clang++ opt llc llvm-mc llvm-ar llvm-strip llvm-objcopy llvm-readobj llvm-readelf llvm-nm ld.lld ld64.lld; do ln -s tool "$tmp/poison/bin/$tool"; done
+export AMD64_LEAF_TOOL_LOG="$tmp/tools.log"
+cp "$root/tests/toolchain/fixtures/amd64_leaf/main.meh" "$tmp/main.meh"
+export MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$tmp/cache"
+native() {
+	run env PATH="$tmp/no-tools" MEH_LLVM_PREFIX="$tmp/poison" CC="$tmp/missing-cc" CXX="$tmp/missing-cxx" AS="$tmp/missing-as" LD="$tmp/missing-ld" STRIP="$tmp/missing-strip" OBJCOPY="$tmp/missing-objcopy" \
+		"$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target "$1" --linker "$tmp/missing-linker" --force -o "$tmp/leaf.o"
+	[ ! -s "$tmp/tools.log" ] || { cat "$tmp/tools.log" >&2; exit 1; }
+}
+for target in darwin/amd64 linux/amd64 freebsd/amd64 netbsd/amd64 openbsd/amd64; do
+	native "$target"
+	case "$target" in
+		darwin/amd64) cp "$tmp/leaf.o" "$tmp/macho.o" ;;
+		linux/amd64) cp "$tmp/leaf.o" "$tmp/elf.o" ;;
+	esac
+done
+case "$(uname -s):$(uname -m)" in
+	Darwin:*) native darwin/amd64; cmp "$tmp/macho.o" "$tmp/leaf.o"; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; run "$tmp/probe" ;;
+	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; run "$tmp/probe" ;;
+	*) printf 'AMD64 leaf objects emitted; matching execution host remains required\n' ;;
+esac
+if [ -n "${AMD64_LEAF_CONTROL_COMPILER:-}" ]; then
+	control_opt=${AMD64_LEAF_CONTROL_OPT:?Set AMD64_LEAF_CONTROL_OPT for the independent LLVM control}
+	control_llc=${AMD64_LEAF_CONTROL_LLC:?Set AMD64_LEAF_CONTROL_LLC for the independent LLVM control}
+	case "$(uname -s):$(uname -m)" in
+		Darwin:*) control_target=darwin/amd64 ;;
+		Linux:x86_64) control_target=linux/amd64 ;;
+		*) printf 'Independent LLVM execution control needs an amd64 or Rosetta host\n' >&2; exit 1 ;;
+	esac
+	# Scalar IR without hosted startup isolates expression semantics from the
+	# runtime and stack-growth gates which this first leaf subset cannot cover.
+	run env MEH_BACKEND=llvm "$AMD64_LEAF_CONTROL_COMPILER" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target "$control_target" --freestanding --force -o "$tmp/control.ll"
+	run "$control_opt" '--passes=default<O2>' "$tmp/control.ll" -o "$tmp/control.bc"
+	run "$control_llc" -filetype=obj "$tmp/control.bc" -o "$tmp/control.o"
+	case "$control_target" in
+		darwin/amd64) run /usr/bin/clang -arch x86_64 '-DLEAF_PREFIX="_mehfn.leaf."' -DLEAF_FLAG_SYMBOL=_mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,-dead_strip -o "$tmp/control" ;;
+		linux/amd64) run "${CC:-cc}" '-DLEAF_PREFIX="mehfn.leaf."' -DLEAF_FLAG_SYMBOL=mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,--gc-sections -o "$tmp/control" ;;
+	esac
+	run "$tmp/control"
+	printf 'Independent LLVM leaf expression and ABI control passed\n'
+fi
+reject() {
+	expected=$1
+	printf 'keep existing output\n' > "$tmp/leaf.o"
+	cp "$tmp/leaf.o" "$tmp/expected"
+	if "$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 --force -o "$tmp/leaf.o" > "$tmp/reject.log" 2>&1; then cat "$tmp/reject.log" >&2; exit 1; fi
+	grep -Fq "$expected" "$tmp/reject.log" || { cat "$tmp/reject.log" >&2; exit 1; }
+	cmp "$tmp/expected" "$tmp/leaf.o"
+}
+printf 'fn Exported(a:int64) int64 { ret a * 2 }\n' > "$tmp/main.meh"
+reject 'unsupported binary operator'
+grep -Fq 'main.meh:1:1: error: amd64-native:' "$tmp/reject.log"
+printf 'fn hidden(a:int64) int64 { ret a + 1 }\nfn Exported(a:int64) int64 { ret hidden(a) }\n' > "$tmp/main.meh"
+reject "unsupported expression 'hidden'"
+printf 'fn Exported(a:float64) float64 { ret a }\n' > "$tmp/main.meh"
+reject 'parameter requires bool, int64 or uint64'
+printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64) int64 { ret g }\n' > "$tmp/main.meh"
+reject 'unsupported leaf function signature'
+printf 'fn Exported(a:int64) int64 { value = a; ret value }\n' > "$tmp/main.meh"
+reject 'unsupported statement'
+printf 'mut value:int64 = 1\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/main.meh"
+reject 'module globals are not yet supported'
+printf 'fn main() {}\n' > "$tmp/main.meh"
+reject 'requires a leaf library'
+if MEH_BACKEND_OBJECT_ONLY=0 "$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
+grep -Fq 'requires MEH_BACKEND_OBJECT_ONLY=1' "$tmp/reject.log"
+if "$compiler" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
+grep -Fq 'native objects, not LLVM IR' "$tmp/reject.log"
+if "$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target darwin/arm64 > "$tmp/reject.log" 2>&1; then exit 1; fi
+grep -Fq 'requires an amd64' "$tmp/reject.log"
+if [ -n "${AMD64_LEAF_ELF_OUTPUT:-}" ]; then cp "$tmp/elf.o" "$AMD64_LEAF_ELF_OUTPUT"; fi
+printf 'AMD64 leaf native objects, execution, tool independence and rejection controls passed\n'

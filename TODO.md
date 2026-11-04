@@ -19,9 +19,10 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Lower the analysed frontend into structured amd64 operations, preserving all
-  language/runtime/library ABIs, ownership, cancellation and coroutine contracts.
-  Prove machine optimisations against explicit instruction effects.
+- Extend amd64 lowering beyond leaf scalar library objects: narrow/FP scalars,
+  locals, loops, calls, stack arguments, aggregates, ownership, cancellation and
+  coroutine growth/suspension. Complete runtime/library ABIs and prove machine
+  optimisations against explicit instruction effects.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
   formats, preserving SDK and linker-script contracts without LLVM extraction.
 - Integrate native runtime/stdlib providers, foreign sources, archives, metadata,
