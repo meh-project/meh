@@ -365,28 +365,24 @@ meh_relocate_address:
 	retq
 .globl meh_uc_pc
 meh_uc_pc:
-	movq 40(%rdi), %rax
-	movq 168(%rax), %rax
+	// Linux embeds mcontext_t in ucontext_t; these are absolute field offsets.
+	movq 168(%rdi), %rax
 	retq
 .globl meh_uc_sp
 meh_uc_sp:
-	movq 40(%rdi), %rax
-	movq 160(%rax), %rax
+	movq 160(%rdi), %rax
 	retq
 .globl meh_uc_fp
 meh_uc_fp:
-	movq 40(%rdi), %rax
-	movq 120(%rax), %rax
+	movq 120(%rdi), %rax
 	retq
 .globl meh_uc_set_sp
 meh_uc_set_sp:
-	movq 40(%rdi), %rax
-	movq %rsi, 160(%rax)
+	movq %rsi, 160(%rdi)
 	retq
 .globl meh_uc_set_fp
 meh_uc_set_fp:
-	movq 40(%rdi), %rax
-	movq %rsi, 120(%rax)
+	movq %rsi, 120(%rdi)
 	retq
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
