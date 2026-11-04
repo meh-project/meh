@@ -56,8 +56,14 @@ and binary size with LLVM where relevant.
   transfer-cleanup path. Existing eight-byte transfer and two-case select
   specialisations are already active. Require matched timing/RSS acceptance.
 - **Close the remaining fanout performance gap:** measure current matched
-  workloads, migration, allocation, registry and individual locks before
+  workloads, migration, allocation and individual locks before
   choosing further arena or scheduler changes.
+- **Plan compact or paged registry metadata:** the completed
+  [retention matrix](../meh-docs/audits/coroutine-registry-retention-2026-11-04.md)
+  retains 56 MiB in seven arrays at one million issued IDs, even with one task
+  outstanding. Separate completion history from active-task storage; preserve
+  old-ID waits, cancellation and stable parked-join identity. Do not repeat the
+  rejected bulk-copy growth trial.
 - **Extend direct-call argument transport:** find changes with neutral or better
   dynamic-worker timings before extending other arities or ownership classes.
   The [LLVM five-word trial](../meh-docs/audits/coroutine-llvm-five-trial-2026-11-04.md)
