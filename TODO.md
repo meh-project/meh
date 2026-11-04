@@ -38,11 +38,6 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Coroutine correctness
 
-- Preserve parked joins across registry growth. Accepted native/LLVM thread
-  builds retain a freed `joinHeads` slot across suspension and crash at the
-  first growth. Repair both normal resumption and cancellation; the
-  [registry join audit](../meh-docs/audits/coroutine-registry-join-growth-2026-11-04.md)
-  records the reproduction and a partial diagnostic repair.
 - Release managed arguments when cancellation wins before the coroutine wrapper
   starts. A single-worker control run that spawns, cancels and waits on a class
   argument reports zero destructions and one leaked 8-byte class. Keep managed
