@@ -7,6 +7,10 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Native CPU emission and LLVM independence
 
+- Resolve the Linux amd64 LLVM scalar-callback fixture's arena-stack fault.
+  Private stacks pass; arena execution faults before completion. The signal
+  fallback repair prevents repeated-fault hangs but does not establish arena
+  correctness. Keep Linux runtime acceptance outstanding.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register and MOV/LEA addressing foundation.

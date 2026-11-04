@@ -163,32 +163,33 @@ meh_stack_prepare:
 meh_stack_growth_handler:
 	pushq %rbp
 	movq %rsp, %rbp
-	subq $16, %rsp
+	// Keep the saved signal outside the complete kernel sigaction record.
+	subq $48, %rsp
 	movl %edi, -4(%rbp)
 	movq 16(%rsi), %rdi
 	movq %rdx, %rsi
 	callq mehfn.coroStackGrowthSignal
-	testl %eax, %eax
+	testb %al, %al
 	jnz 1f
 	// Restore the default action and re-deliver the signal without libc.
-	leaq -16(%rbp), %rdi
+	leaq -40(%rbp), %rdi
 	xorl %eax, %eax
-	movq $2, %rcx
+	movq $4, %rcx
 	rep stosq
-	movq $0, -16(%rbp)
 	movl -4(%rbp), %edi
-	movq $0, -8(%rbp)
+	leaq -40(%rbp), %rsi
+	xorl %edx, %edx
 	movl $13, %eax
 	movl $8, %r10d
 	syscall
 	movl $39, %eax
 	syscall
-	movl -4(%rbp), %edx
+	movl -4(%rbp), %esi
 	movl %eax, %edi
 	movl $62, %eax
 	syscall
 1:
-	addq $16, %rsp
+	addq $48, %rsp
 	popq %rbp
 	retq
 
