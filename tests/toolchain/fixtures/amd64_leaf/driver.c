@@ -33,6 +33,24 @@ FN(bool, Flag, (bool));
 FN(bool, Logic, (bool, bool, bool));
 FN(int64_t, Six, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t));
 extern uint64_t dirty_flag(uint64_t);
+FN(int64_t, Locals, (int64_t));
+FN(int64_t, Shadow, (int64_t));
+FN(int64_t, Hoist, (bool, int64_t));
+FN(int64_t, Sum, (int64_t));
+FN(int64_t, While, (int64_t));
+FN(int64_t, Numeric, (int64_t));
+FN(int64_t, Forever, (int64_t));
+FN(int64_t, Nested, (int64_t));
+FN(int64_t, Range, (int64_t));
+FN(int64_t, RangeChange, (int64_t));
+FN(uint64_t, UnsignedRange, (uint64_t, uint64_t));
+FN(uint64_t, Compound, (uint64_t, uint64_t));
+FN(int64_t, LoopShadow, (int64_t));
+FN(int64_t, FalseLoop, (int64_t));
+FN(bool, Toggle, (bool));
+FN(int64_t, NoStep, (int64_t));
+FN(int64_t, ExitBlock, (int64_t));
+FN(int64_t, ExitBranches, (bool, int64_t));
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "amd64 leaf failed: %s, line %d\n", #x, __LINE__); return 1; } } while (0)
 
 int main(void)
@@ -46,10 +64,15 @@ int main(void)
 	for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
 		int64_t a = values[i]; uint64_t u = (uint64_t)a;
 		CHECK(Neg(a) == (int64_t)(0 - u)); CHECK(Invert(u) == ~u);
+		CHECK(Locals(a) == (int64_t)(u + 4)); CHECK(Shadow(a) == a); CHECK(FalseLoop(a) == a);
+		CHECK(ExitBlock(a) == a);
+		CHECK(ExitBranches(true, a) == (int64_t)(u + 1)); CHECK(ExitBranches(false, a) == (int64_t)(u - 1));
+		CHECK(Hoist(true, a) == (int64_t)(u + 3)); CHECK(Hoist(false, a) == (int64_t)(u - 4));
 		for (unsigned j = 0; j < sizeof(values) / sizeof(values[0]); j++) {
 			int64_t b = values[j]; uint64_t v = (uint64_t)b;
 			CHECK(Add(a, b) == (int64_t)(u + v)); CHECK(Sub(a, b) == (int64_t)(u - v));
 			CHECK(Bits(u, v) == ((u & v) ^ (u | v)));
+			CHECK(Compound(u, v) == (((((u & v) | UINT64_C(1)) ^ v) << 1) >> 1));
 			CHECK(SignedLess(a, b) == (a < b)); CHECK(UnsignedLess(u, v) == (u < v));
 			CHECK(Equal(a, b) == (a == b)); CHECK(NotEqual(a, b) == (a != b));
 			CHECK(LessEqual(a, b) == (a <= b)); CHECK(Greater(u, v) == (u > v)); CHECK(GreaterEqual(u, v) == (u >= v));
@@ -61,9 +84,31 @@ int main(void)
 	}
 	for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) {
 		CHECK(Flag(a) == a); CHECK(Logic(a, b, c) == (a && (b || !c)));
+		CHECK(Toggle(a) == a);
 	}
 	CHECK(Six(1, 2, 4, 3, 5, 6) == 63);
 	CHECK(Six(4, 2, 1, 3, 5, 6) == ((4 - 2) ^ (1 - 3) ^ (5 - 6)));
+	for (int64_t limit = -3; limit <= 20; limit++) {
+		int64_t sum = 0, range = 0, changed = 0, nested = 0, shadow = 0;
+		for (int64_t i = 0; i < limit; i++) { if (i == 3) continue; if (i == 7) break; sum += i; }
+		for (int64_t i = 0; i <= limit; i++) { if (i == 2) continue; if (i == 6) break; range += i; }
+		for (int64_t i = 0, end = limit; i <= end; i++, end--) changed += i;
+		for (int64_t outer = 0; outer < limit; outer++) {
+			for (int64_t inner = 0; inner < 4; inner++) { if (inner == 1) continue; if (inner == 3) break; nested += outer + inner; }
+			if (outer != 3) nested++;
+			shadow += outer + 10;
+		}
+		CHECK(Sum(limit) == sum); CHECK(Range(limit) == range); CHECK(RangeChange(limit) == changed);
+		CHECK(Nested(limit) == nested); CHECK(LoopShadow(limit) == shadow);
+		CHECK(While(limit) == (limit > 0 ? limit * (limit + 1) / 2 : 0));
+		CHECK(NoStep(limit) == (limit > 0 ? limit * (limit - 1) / 2 : 0));
+		CHECK(Forever(limit) == (limit > 0 ? limit : 0));
+		if (limit >= 0) CHECK(Numeric(limit) == 0);
+	}
+	CHECK(LoopShadow(10000) == 50095000);
+	CHECK(UnsignedRange(UINT64_MAX - 2, UINT64_MAX) == UINT64_MAX - 5);
+	CHECK(UnsignedRange(10, 9) == 0); CHECK(UnsignedRange(0, 10) == 55);
+	CHECK(UnsignedRange(UINT64_MAX, 0) == 0);
 	puts("amd64 leaf scalar execution passed");
 	return 0;
 }

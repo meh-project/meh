@@ -20,7 +20,7 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
 - Extend amd64 lowering beyond leaf scalar library objects: narrow/FP scalars,
-  locals, loops, calls, stack arguments, aggregates, ownership, cancellation and
+  calls, stack arguments, aggregates, ownership, cancellation and
   coroutine growth/suspension. Complete runtime/library ABIs and prove machine
   optimisations against explicit instruction effects.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
@@ -91,5 +91,7 @@ and binary size with LLVM where relevant.
 
 ## Compiler and dependency audit
 
+- Diagnose or declare managed runtime references in plain freestanding LLVM IR;
+  unreachable string locals currently produce undeclared `strRelease` calls.
 - **Extend mapped-image cache identity to other hosts:** support targets beyond
   native Darwin/ARM64; keep tools with unestablished runtime inputs non-cacheable.

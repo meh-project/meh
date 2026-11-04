@@ -13,6 +13,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }
+leaf_timeout=$(command -v gtimeout || command -v timeout || true)
+[ -n "$leaf_timeout" ] || { printf 'A timeout utility is required for loop execution controls\n' >&2; exit 1; }
+execute() { run "$leaf_timeout" -k 2 30 "$@"; }
 mkdir "$tmp/no-tools" "$tmp/poison" "$tmp/poison/bin"
 cat > "$tmp/poison/bin/tool" <<'SH'
 #!/bin/sh
@@ -37,8 +40,8 @@ for target in darwin/amd64 linux/amd64 freebsd/amd64 netbsd/amd64 openbsd/amd64;
 	esac
 done
 case "$(uname -s):$(uname -m)" in
-	Darwin:*) native darwin/amd64; cmp "$tmp/macho.o" "$tmp/leaf.o"; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; run "$tmp/probe" ;;
-	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; run "$tmp/probe" ;;
+	Darwin:*) native darwin/amd64; cmp "$tmp/macho.o" "$tmp/leaf.o"; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; execute "$tmp/probe" ;;
+	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/leaf.o" -o "$tmp/probe"; execute "$tmp/probe" ;;
 	*) printf 'AMD64 leaf objects emitted; matching execution host remains required\n' ;;
 esac
 if [ -n "${AMD64_LEAF_CONTROL_COMPILER:-}" ]; then
@@ -51,14 +54,14 @@ if [ -n "${AMD64_LEAF_CONTROL_COMPILER:-}" ]; then
 	esac
 	# Scalar IR without hosted startup isolates expression semantics from the
 	# runtime and stack-growth gates which this first leaf subset cannot cover.
-	run env MEH_BACKEND=llvm "$AMD64_LEAF_CONTROL_COMPILER" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target "$control_target" --freestanding --force -o "$tmp/control.ll"
+	run env MEH_BACKEND=llvm "$AMD64_LEAF_CONTROL_COMPILER" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target "$control_target" --freestanding --runtime minimal --force -o "$tmp/control.ll"
 	run "$control_opt" '--passes=default<O2>' "$tmp/control.ll" -o "$tmp/control.bc"
 	run "$control_llc" -filetype=obj "$tmp/control.bc" -o "$tmp/control.o"
 	case "$control_target" in
 		darwin/amd64) run /usr/bin/clang -arch x86_64 '-DLEAF_PREFIX="_mehfn.leaf."' -DLEAF_FLAG_SYMBOL=_mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,-dead_strip -o "$tmp/control" ;;
 		linux/amd64) run "${CC:-cc}" '-DLEAF_PREFIX="mehfn.leaf."' -DLEAF_FLAG_SYMBOL=mehfn.leaf.Flag "$root/tests/toolchain/fixtures/amd64_leaf/driver.c" "$root/tests/toolchain/fixtures/amd64_leaf/registers.S" "$tmp/control.o" -Wl,--gc-sections -o "$tmp/control" ;;
 	esac
-	run "$tmp/control"
+	execute "$tmp/control"
 	printf 'Independent LLVM leaf expression and ABI control passed\n'
 fi
 reject() {
@@ -78,8 +81,37 @@ printf 'fn Exported(a:float64) float64 { ret a }\n' > "$tmp/main.meh"
 reject 'parameter requires bool, int64 or uint64'
 printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64) int64 { ret g }\n' > "$tmp/main.meh"
 reject 'unsupported leaf function signature'
-printf 'fn Exported(a:int64) int64 { value = a; ret value }\n' > "$tmp/main.meh"
+printf 'fn Exported(a:int64) int64 { defer { _ = a }; ret a }\n' > "$tmp/main.meh"
 reject 'unsupported statement'
+{
+	printf 'fn Exported() int64 {\n'
+	leaf_local=0
+	while [ "$leaf_local" -lt 30 ]; do printf 'value%s:int64 = %s\n' "$leaf_local" "$leaf_local"; leaf_local=$((leaf_local + 1)); done
+	printf 'ret value29 }\n'
+} > "$tmp/main.meh"
+cat > "$tmp/edge.c" <<'C'
+#include <stdint.h>
+#ifdef __APPLE__
+extern int64_t edge(void) __asm__("_leaf.Exported");
+#else
+extern int64_t edge(void) __asm__("leaf.Exported");
+#endif
+int main(void) { return edge() != 29; }
+C
+case "$(uname -s):$(uname -m)" in
+	Darwin:*) native darwin/amd64; run /usr/bin/clang -arch x86_64 "$tmp/edge.c" "$tmp/leaf.o" -o "$tmp/edge"; execute "$tmp/edge" ;;
+	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$tmp/edge.c" "$tmp/leaf.o" -o "$tmp/edge"; execute "$tmp/edge" ;;
+esac
+sed 's/ret value29/ret value29 + 1/' "$tmp/main.meh" > "$tmp/expression-bound.meh"
+cp "$tmp/expression-bound.meh" "$tmp/main.meh"
+reject 'expression exceeds the leaf stack bound'
+{
+	printf 'fn Exported() int64 {\n'
+	leaf_local=0
+	while [ "$leaf_local" -le 30 ]; do printf 'value%s:int64 = %s\n' "$leaf_local" "$leaf_local"; leaf_local=$((leaf_local + 1)); done
+	printf 'ret value30 }\n'
+} > "$tmp/main.meh"
+reject 'locals exceed the leaf stack bound'
 printf 'mut value:int64 = 1\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/main.meh"
 reject 'module globals are not yet supported'
 printf 'fn main() {}\n' > "$tmp/main.meh"

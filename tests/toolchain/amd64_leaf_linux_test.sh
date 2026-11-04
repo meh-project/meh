@@ -13,6 +13,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }
+leaf_timeout=$(command -v timeout || true)
+[ -n "$leaf_timeout" ] || { printf 'A timeout utility is required for loop execution controls\n' >&2; exit 1; }
 export LC_ALL=C
 run "${READELF:-readelf}" -h -S -s -r -W "$object"
 cp "$tmp/command.log" "$tmp/inspection.log"
@@ -31,7 +33,7 @@ for mode in pie non-pie archive shared; do
 			run "${CC:-cc}" -shared "$object" -o "$tmp/libleaf.so"
 			run "${CC:-cc}" "$fixtures/driver.c" "$fixtures/registers.S" -L "$tmp" -lleaf "-Wl,-rpath,$tmp" -o "$tmp/probe" ;;
 	esac
-	"$tmp/probe" > "$tmp/stdout" 2> "$tmp/stderr" || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
+	"$leaf_timeout" -k 2 30 "$tmp/probe" > "$tmp/stdout" 2> "$tmp/stderr" || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
 	cmp "$tmp/expected" "$tmp/stdout"
 	[ ! -s "$tmp/stderr" ] || { cat "$tmp/stderr" >&2; exit 1; }
 done
