@@ -9,6 +9,8 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
+- Resolve the cold shared-stdlib provider's ambiguous `Object` types before
+  accepting fresh shared-provider builds.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate
