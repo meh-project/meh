@@ -7,6 +7,10 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Coroutine correctness
 
+- Diagnose the Linux/amd64 mixed-argument fixture timeout at 2/4/10 workers.
+  The accepted LLVM control passes at one worker but times out after 30 seconds
+  at higher counts; the [transport audit](../meh-docs/audits/coroutine-llvm-five-trial-2026-11-04.md)
+  records the coverage limit without attributing it to the candidate.
 - Preserve parked joins across registry growth. Accepted native/LLVM thread
   builds retain a freed `joinHeads` slot across suspension and crash at the
   first growth. Repair both normal resumption and cancellation; the
@@ -49,10 +53,12 @@ and binary size with LLVM where relevant.
 - **Close the remaining fanout performance gap:** measure current matched
   workloads, migration, allocation, registry and individual locks before
   choosing further arena or scheduler changes.
-- **Extend direct-call argument transport:** measure allocator, registry and
-  queue costs before extending the direct-call fast path to other arities or
-  ownership classes. Preserve descriptor layout, wrapper frames and lifecycle
-  publication; validate the entry on Linux when available.
+- **Extend direct-call argument transport:** find changes with neutral or better
+  dynamic-worker timings before extending other arities or ownership classes.
+  The [LLVM five-word trial](../meh-docs/audits/coroutine-llvm-five-trial-2026-11-04.md)
+  removes packs and reduces RSS, but remains unpromoted because timing is
+  inconclusive. Preserve descriptor layout, wrapper frames and lifecycle
+  publication; complete Linux multiworker entry validation.
 - **Reduce shared lifecycle-lock contention:** use the
   [acquisition-site results](../meh-docs/audits/coroutine-optimisation-trials-2026-11-04.md)
   to evaluate alternative shorter registry critical sections. Require neutral or
