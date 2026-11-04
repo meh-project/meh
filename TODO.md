@@ -7,6 +7,8 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Native CPU emission and LLVM independence
 
+- Reconcile the frozen Linux seed's embedded/static callback-export limitation
+  with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register and MOV/LEA addressing foundation.
