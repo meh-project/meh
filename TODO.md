@@ -5,22 +5,21 @@ items to their remaining work.
 
 Deferred ideas are in the [wish list](docs/wishlist.md).
 
+## Coroutine correctness
+
+- Release managed arguments when cancellation wins before the coroutine wrapper
+  starts. A single-worker control run that spawns, cancels and waits on a class
+  argument reports zero destructions and one leaked 8-byte class. Keep managed
+  spawn publication unchanged until pre-start cleanup is proved.
+
 ## Paused native ARM64 coroutine recovery
 
-- Assess additional scalar slot reuse against the verified
-  [dead-store candidate](../meh-bench/coro/results/scalar-stores-2026-11-02/README.md).
-  Existing packing still uses interference from original writes, including the
-  removed dead definitions. First report whether recomputing interference after
-  removal shrinks any real frame. Require independent memory-use, lifetime and
-  address-escape proofs; preserve outgoing arguments, roots, cancellation records,
-  alignment, growth and relocation. Register-read contracts do not establish
-  reusable stack storage.
-- Compare the hot-path coverage of further slot reuse with the repeated Boolean
-  normalisation identified in the [technique audit](../meh-bench/coro/results/call-contract-2026-11-02/frame-audit.md).
-  Start with the three dead comparisons and nine further materialisation
-  candidates in the [follow-up](../meh-docs/audits/coroutine-optimisation-follow-up-2026-11-04.md);
-  re-establish their proofs on structured instructions and CFG labels.
-  Prove canonical values and dead NZCV flags before removing comparisons.
+- Evaluate broader scalar recovery against the verified
+  [dead-store candidate](../meh-bench/coro/results/scalar-stores-2026-11-02/README.md)
+  and [technique audit](../meh-bench/coro/results/call-contract-2026-11-02/frame-audit.md).
+  Require independent memory-use, lifetime and address-escape proofs; preserve
+  outgoing arguments, roots, cancellation records, alignment, growth and relocation.
+  Register-read contracts do not establish reusable stack storage.
   Keep live-range splitting and argument-staging changes as separate experiments;
   general incoming-stack arguments, native-stack allocation and runtime arena
   changes remain deferred. Broader recovery acceptance is still outstanding.
@@ -61,8 +60,5 @@ and binary size with LLVM where relevant.
 
 ## Compiler and dependency audit
 
-- **Reduce temporary lists in Boolean analysis:** test direct item/instruction
-  locals in place of the three-item list at each scanned position. Establish a
-  compiler allocation or timing benefit and preserve identical generated code.
 - **Extend mapped-image cache identity to other hosts:** support targets beyond
   native Darwin/ARM64; keep tools with unestablished runtime inputs non-cacheable.
