@@ -217,8 +217,9 @@ meh_process_peak_rss:
 	retq
 .globl meh_native_mutex_lock
 meh_native_mutex_lock:
-	movl $1, %ecx
 1:
+	// syscall destroys RCX, so restore the locked value on every retry.
+	movl $1, %ecx
 	xorl %eax, %eax
 	lock cmpxchgl %ecx, (%rdi)
 	je 2f
@@ -291,6 +292,7 @@ meh_native_cond_wait:
 	movq %rsi, 8(%rsp)
 	movl (%rdi), %eax
 	movl %eax, 16(%rsp)
+	movq 8(%rsp), %rdi
 	callq meh_native_mutex_unlock
 1:
 	movq 0(%rsp), %rdi

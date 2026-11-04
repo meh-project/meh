@@ -3,8 +3,13 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?compiler required}
 stdlib=${2:-$root/stdlib}
-case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
-work=$(mktemp -d "${TMPDIR:-$root/.bench-work}/meh-runtime-callbacks.XXXXXX")
+host="$(uname -s):$(uname -m)"
+case "$host" in
+	Darwin:arm64) backends='native llvm' ;;
+	Linux:x86_64) backends=llvm ;;
+	*) exit 0 ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-runtime-callbacks.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'Runtime callback artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 mkdir "$work/source"
@@ -23,12 +28,12 @@ fn main()
 	println("runtime callback addresses and bounds passed")
 }
 MEH
-for backend in ${MEH_CALLBACK_BACKENDS:-native llvm}; do
+for backend in ${MEH_CALLBACK_BACKENDS:-$backends}; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
 	MEH_BACKEND="$selection" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/source" --stdlib "$stdlib" \
 		--runtime full --static-runtime --static-stdlib --force -o "$work/check" > "$work/$backend.build.log" 2>&1 || { cat "$work/$backend.build.log" >&2; exit 1; }
 	"$work/check"
-	/usr/bin/codesign --verify --strict "$work/check"
+	if [ "$host" = Darwin:arm64 ]; then /usr/bin/codesign --verify --strict "$work/check"; fi
 	MEH_BACKEND="$selection" MEH_CACHE_DIR="$work/cache" "$compiler" build \
 		"$root/tests/toolchain/fixtures/arm64_scalar_callback" --stdlib "$stdlib" \
 		--runtime full --static-runtime --static-stdlib -Obalanced --force -o "$work/scalar" \
@@ -43,7 +48,7 @@ for backend in ${MEH_CALLBACK_BACKENDS:-native llvm}; do
 			printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' | cmp - "$work/scalar.err"
 		done
 	done
-	if [ "$backend" = native ]; then
+	if [ "$host" = Darwin:arm64 ] && [ "$backend" = native ]; then
 		MEH_BACKEND= MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$work/cache" "$compiler" build \
 			"$root/tests/toolchain/fixtures/arm64_scalar_callback" --stdlib "$stdlib" \
 			-Obalanced --force -o "$work/scalar.o" > "$work/scalar.object.log" 2>&1 || {

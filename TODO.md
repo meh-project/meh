@@ -7,10 +7,6 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 
 ## Native CPU emission and LLVM independence
 
-- Resolve the Linux amd64 LLVM scalar-callback fixture's four-worker shutdown
-  hang after printing its expected result. All one-worker arena/private-stack
-  cases pass following the signal/context and frame-chain repairs. Keep full
-  Linux runtime acceptance outstanding.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register and MOV/LEA addressing foundation.

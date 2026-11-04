@@ -11,6 +11,8 @@ uint32_t handler_result;
 extern void meh_stack_growth_handler(int, siginfo_t *, void *);
 extern int check_signal_context(void);
 extern int check_frame_chain(void);
+extern int check_native_mutex(void);
+extern int check_native_condition(void);
 
 // The rest of the context object is linked unchanged, but never entered here.
 // Trap accidental calls to these unrelated runtime entries.
@@ -59,7 +61,9 @@ int main(void)
 	if (setrlimit(RLIMIT_CORE, &limit)) { perror("setrlimit"); return 1; }
 	if (check_signal_context()) return 1;
 	if (check_frame_chain()) return 1;
+	if (check_native_mutex()) return 1;
+	if (check_native_condition()) return 1;
 	if (probe(SIGUSR1, 0) || probe(SIGUSR2, 0) || probe(SIGUSR1, 0x100) || probe(SIGUSR2, 0x101)) return 1;
-	puts("Linux amd64 signal fallback and handled returns passed");
+	puts("Linux amd64 context, frame chains, mutex/condition and signals passed");
 	return 0;
 }
