@@ -528,6 +528,7 @@ meh_relocate_frame_chain:
 	# are still old addresses, so they are validated against the old copied
 	# range [copyLo, oldTop) (rdi, rdx) and then shifted by delta. rcx is the
 	# top of the new stack.
+	leaq (%rdi,%r8), %r9
 	testq %r8, %r8
 	js 4f
 	addq %r8, %rsi
@@ -537,7 +538,7 @@ meh_relocate_frame_chain:
 	negq %r10
 	subq %r10, %rsi
 5:
-	cmpq %rdi, %rsi
+	cmpq %r9, %rsi
 	jb 8f
 	leaq 8(%rsi), %r10
 	cmpq %rcx, %r10

@@ -34,3 +34,33 @@ int check_signal_context(void)
 	}
 	return 0;
 }
+
+extern void meh_relocate_frame_chain(uintptr_t, uintptr_t, uintptr_t, uintptr_t, intptr_t);
+
+int check_frame_chain(void)
+{
+	const struct { size_t old_start, new_start; } cases[] = {{8, 40}, {40, 8}};
+	for (size_t test = 0; test < sizeof(cases) / sizeof(cases[0]); ++test) {
+		uintptr_t image[64], expected[64];
+		for (size_t i = 0; i < 64; ++i) image[i] = 0xa5a50000 + i;
+		uintptr_t *old = image + cases[test].old_start;
+		uintptr_t *moved = image + cases[test].new_start;
+		old[2] = (uintptr_t)&old[7];
+		old[7] = (uintptr_t)&old[13];
+		old[13] = 0;
+		// An identical scalar outside the chain must retain its original bits.
+		old[3] = (uintptr_t)&old[7];
+		memcpy(moved, old, 16 * sizeof(*old));
+		memcpy(expected, image, sizeof(image));
+		expected[cases[test].new_start + 2] = (uintptr_t)&moved[7];
+		expected[cases[test].new_start + 7] = (uintptr_t)&moved[13];
+		intptr_t delta = (char *)moved - (char *)old;
+		meh_relocate_frame_chain((uintptr_t)old, (uintptr_t)&old[2],
+			(uintptr_t)&old[16], (uintptr_t)&moved[16], delta);
+		if (memcmp(image, expected, sizeof(image))) {
+			fprintf(stderr, "frame chain disagrees with expected relocation for delta %ld\n", (long)delta);
+			return 1;
+		}
+	}
+	return 0;
+}
