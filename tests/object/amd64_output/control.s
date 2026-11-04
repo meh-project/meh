@@ -95,6 +95,16 @@ cmp rax,-1
 ror rax,cl
 jne Lshift_bad
 jb Lshift_bad
+cmp rax,-1
+jne Lshift_bad
+movabs rax,0
+cmp rax,1
+ror rax,64
+jae Lshift_bad
+je Lshift_bad
+cmp rax,0
+jne Lshift_bad
+movabs rax,-1
 mov ecx,65
 rcl rax,cl
 jae Lshift_bad
