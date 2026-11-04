@@ -21,7 +21,7 @@ run() {
 }
 export MEH_CACHE_DIR="$tmp/cache"
 . "$root/tests/object/source_groups.sh"
-source=$(object_test_source "$root/tests/object/amd64_output.meh" "$tmp/unit-source")
+source=$(object_test_source "$root/tests/object/amd64_output.meh" "$tmp/unit-source" "$root/tests/object/immediatecheck")
 fixtures="$root/tests/object/amd64_output"
 "$compiler" version
 /usr/bin/clang --version | head -1

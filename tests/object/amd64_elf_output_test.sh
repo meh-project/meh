@@ -22,7 +22,7 @@ run() {
 }
 export MEH_CACHE_DIR="$tmp/cache"
 . "$root/tests/object/source_groups.sh"
-source=$(object_test_source "$root/tests/object/amd64_elf_output.meh" "$tmp/unit-source" "$root/tests/object/elfcheck")
+source=$(object_test_source "$root/tests/object/amd64_elf_output.meh" "$tmp/unit-source" "$root/tests/object/elfcheck" "$root/tests/object/immediatecheck")
 fixtures="$root/tests/object/amd64_elf_output"
 "$compiler" version
 /usr/bin/clang --version | head -1
@@ -48,6 +48,11 @@ for backend in $backends; do
 	run env PATH="$tmp/no-tools" MEH_LLVM_PREFIX="$tmp/no-tools" MEH_AMD64_ELF_OUTPUT="$tmp/no-tools.o" MEH_AMD64_ELF_RUNTIME="$tmp/runtime-no-tools.o" "$tmp/test"
 	run /usr/bin/cmp "$tmp/native.o" "$tmp/no-tools.o"
 	run /usr/bin/cmp "$tmp/runtime-native.o" "$tmp/runtime-no-tools.o"
+	if [ -f "$tmp/runtime-first.o" ]; then
+		run /usr/bin/cmp "$tmp/runtime-first.o" "$tmp/runtime-native.o"
+	else
+		cp "$tmp/runtime-native.o" "$tmp/runtime-first.o"
+	fi
 	run "$reader" --file-headers --sections --symbols --relocations --expand-relocs "$tmp/native.o"
 	cp "$tmp/command.log" "$tmp/inspection.log"
 	for kind in 64 PC32 PLT32 GOTPCREL REX_GOTPCRELX GOTTPOFF TPOFF32 TPOFF64 DTPOFF32 DTPOFF64 PC64; do rg -q "R_X86_64_$kind " "$tmp/inspection.log"; done
@@ -65,4 +70,5 @@ for backend in $backends; do
 	run "$lld" --gc-sections -u _start -e _start "$tmp/libnative.a" "$tmp/override.o" -o "$tmp/archive-program"
 	MEH_AMD64_ELF_LINKED="$tmp/archive-program" "$tmp/test"
 done
+if [ -n "${ELF_TEST_RUNTIME_OUTPUT:-}" ]; then cp "$tmp/runtime-native.o" "$ELF_TEST_RUNTIME_OUTPUT"; fi
 printf 'structured amd64 ELF: assembler controls, RELA, weak replacement, dynamic interposition, garbage collection, archives and shared links passed; target execution outstanding\n'

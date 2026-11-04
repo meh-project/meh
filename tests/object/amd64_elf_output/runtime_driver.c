@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 extern long read_value(void), got_value(void), call_value(void), normal_call(void);
+extern long immediate_value(void);
 extern long sum_eight(long, long, long, long, long, long, long, long);
 extern uintptr_t address(void);
 extern intptr_t tls_offset(void);
@@ -27,6 +28,7 @@ static void *thread_check(void *argument)
 int main(void)
 {
 	CHECK(read_value() == 61 && got_value() == 61 && call_value() == 79);
+	CHECK(immediate_value() == -2147483648L);
 	CHECK(address() == (uintptr_t)provider_address() + 8);
 	CHECK((uintptr_t)pointer == (uintptr_t)provider_address() + 8);
 	const int32_t *relative = relative_address();

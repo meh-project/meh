@@ -64,6 +64,22 @@ mov rbp,rsp
 call _provider
 pop rbp
 ret
+.globl _immediate_value
+_immediate_value:
+movabs rax,4294967296
+test rax,-2147483648
+je Limmediate_bad
+add rax,-1
+add rax,-2147483648
+xor rax,-1
+cmp rax,-2147483648
+jne Limmediate_bad
+test rax,-2147483648
+je Limmediate_bad
+ret
+Limmediate_bad:
+movabs rax,-1
+ret
 .data
 .globl _pointer, _negative_pointer, _difference, _difference32, _got_relative
 _pointer:
