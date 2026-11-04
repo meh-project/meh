@@ -43,6 +43,8 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 On demand after functional acceptance; these investigations do not add release
 gates.
 
+Prioritise coroutine fanout and mld performance, followed by gzip.
+
 After native object emission is complete, profile representative workloads
 before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
@@ -55,9 +57,13 @@ and binary size with LLVM where relevant.
   coalesce LLVM scalar select storage and share the TLS lookup on the empty
   transfer-cleanup path. Existing eight-byte transfer and two-case select
   specialisations are already active. Require matched timing/RSS acceptance.
-- **Close the remaining fanout performance gap:** measure current matched
-  workloads, migration, allocation and individual locks before
-  choosing further arena or scheduler changes.
+- **Plan fanout registration/completion concurrency:** the
+  [focused investigation](../meh-docs/audits/coroutine-fanout-focus-2026-11-04.md)
+  reproduces negative worker scaling and lifecycle-lock hotspots. Preserve
+  handle, join, cancellation and deadlock semantics; keep broader lifecycle
+  changes separate from arena and queue policy. The virgin-store trial remains
+  ambiguous; singleton scope storage regresses ten-worker execution despite
+  reducing allocations. Neither is an accepted baseline.
 - **Plan compact or paged registry metadata:** the completed
   [retention matrix](../meh-docs/audits/coroutine-registry-retention-2026-11-04.md)
   retains 56 MiB in seven arrays at one million issued IDs, even with one task
