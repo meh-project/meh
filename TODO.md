@@ -10,7 +10,9 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 - Release managed arguments when cancellation wins before the coroutine wrapper
   starts. A single-worker control run that spawns, cancels and waits on a class
   argument reports zero destructions and one leaked 8-byte class. Keep managed
-  spawn publication unchanged until pre-start cleanup is proved.
+  spawn publication unchanged until correctness and timing/RSS gates pass. The
+  [captured-spawn trial](../meh-docs/audits/coroutine-capture-cancellation-2026-11-04.md)
+  passed correctness but regressed timing and RSS.
 
 ## Paused native ARM64 coroutine recovery
 
