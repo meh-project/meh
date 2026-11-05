@@ -53,7 +53,8 @@ if [ -n "${AMD64_LEAF_CONTROL_COMPILER:-}" ]; then
 		*) printf 'Independent LLVM execution control needs an amd64 or Rosetta host\n' >&2; exit 1 ;;
 	esac
 	# Scalar IR without hosted startup isolates expression semantics from the
-	# runtime and stack-growth gates which this first leaf subset cannot cover.
+	# runtime and stack-growth gates which this bounded subset cannot cover.
+	# Optimisation removes the proven-nonzero literal division traps.
 	run env MEH_BACKEND=llvm "$AMD64_LEAF_CONTROL_COMPILER" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target "$control_target" --freestanding --runtime minimal --force -o "$tmp/control.ll"
 	run "$control_opt" '--passes=default<O2>' "$tmp/control.ll" -o "$tmp/control.bc"
 	run "$control_llc" -filetype=obj "$tmp/control.bc" -o "$tmp/control.o"
@@ -72,9 +73,11 @@ reject() {
 	grep -Fq "$expected" "$tmp/reject.log" || { cat "$tmp/reject.log" >&2; exit 1; }
 	cmp "$tmp/expected" "$tmp/leaf.o"
 }
-printf 'fn Exported(a:int64) int64 { ret a * 2 }\n' > "$tmp/main.meh"
-reject 'unsupported binary operator'
+printf 'fn Exported(a:int64,b:int64) int64 { ret a / b }\n' > "$tmp/main.meh"
+reject 'checked integer division requires native runtime diagnostics'
 grep -Fq 'main.meh:1:1: error: amd64-native:' "$tmp/reject.log"
+printf 'fn Exported(a:int64) int64 { ret a %% 0 }\n' > "$tmp/main.meh"
+reject 'checked integer division requires native runtime diagnostics'
 printf 'fn hidden(a:int64) int64 { ret hidden(a) }\nfn Exported(a:int64) int64 { ret hidden(a) }\n' > "$tmp/main.meh"
 reject 'recursive calls require runtime stack growth'
 printf 'fn first(a:int64) int64 { ret second(a) }\nfn second(a:int64) int64 { ret first(a) }\nfn Exported(a:int64) int64 { ret first(a) }\n' > "$tmp/main.meh"

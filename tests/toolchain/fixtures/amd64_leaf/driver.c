@@ -118,6 +118,18 @@ FN(double, Float32FromUnsigned, (uint64_t));
 FN(double, FloatFromBool, (bool));
 FN(uint64_t, Scramble, (uint64_t));
 FN(double, FloatRecurrence, (double));
+FN(int64_t, SignedProduct, (int64_t, int64_t));
+FN(uint64_t, UnsignedProduct, (uint64_t, uint64_t));
+FN(int64_t, ProductNarrow, (int64_t, int64_t));
+FN(uint64_t, ProductWide, (uint64_t, uint64_t));
+FN(int64_t, SignedQuotient, (int64_t));
+FN(int64_t, SignedRemainder, (int64_t));
+FN(uint64_t, UnsignedQuotient, (uint64_t));
+FN(uint64_t, UnsignedRemainder, (uint64_t));
+FN(uint64_t, ProductCompound, (uint64_t));
+FN(int64_t, ConstantQuotient, (int64_t));
+FN(int64_t, ConstantRemainder, (int64_t));
+FN(uint64_t, Quotient, (uint64_t));
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "amd64 leaf failed: %s, line %d\n", #x, __LINE__); return 1; } } while (0)
 
 static uint64_t double_bits(double value)
@@ -271,6 +283,21 @@ int main(void)
 		for (int step = 0; step < 64; step++) value = value * 1.00001 + 0.125;
 		CHECK(double_bits(FloatRecurrence(i)) == double_bits(value));
 	}
+	for (unsigned i = 0; i < sizeof narrow_values / sizeof narrow_values[0]; i++) {
+		uint64_t u = narrow_values[i]; int64_t a = (int64_t)u;
+		CHECK(ConstantQuotient(a) == a / 3); CHECK(ConstantRemainder(a) == a % 3);
+		CHECK(Quotient(u) == (u * UINT64_C(17)) / 7);
+		CHECK(SignedQuotient(a) == a / -3); CHECK(SignedRemainder(a) == a % -3);
+		CHECK(UnsignedQuotient(u) == u / 7); CHECK(UnsignedRemainder(u) == u % 7);
+		CHECK(ProductCompound(u) == ((u * UINT64_C(17)) / 7) % 13);
+		for (unsigned j = 0; j < sizeof narrow_values / sizeof narrow_values[0]; j++) {
+			uint64_t v = narrow_values[j]; int64_t b = (int64_t)v;
+			__int128 product = (__int128)a * b;
+			if (product >= INT64_MIN && product <= INT64_MAX) CHECK(SignedProduct(a,b) == (int64_t)product);
+			CHECK(UnsignedProduct(u,v) == u * v);
+		}
+	}
+	CHECK(ProductNarrow(20,20) == -112); CHECK(ProductWide(250,250) == 62500);
 #ifdef LEAF_EXPECT_INTERPOSITION
 	extern unsigned weighted_override_hits;
 	extern uint64_t trace_order;

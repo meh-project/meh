@@ -13,16 +13,18 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   accepting fresh shared-provider builds.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
-  the verified control-flow, register, MOV/LEA addressing, integer-immediate
-  and shift/rotate and scalar SSE2 arithmetic/precision-conversion families.
+  the verified control-flow, register, MOV/LEA addressing, integer-immediate,
+  shift/rotate, scalar SSE2 and integer-product families.
 - Complete remaining ELF metadata/relocation coverage and compiler producer
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Extend bounded amd64 scalar objects with integer multiply/divide/remainder,
-  recursive/indirect/foreign calls, general argument/result ABIs, aggregates,
-  ownership, cancellation and
-  coroutine growth/suspension. Complete runtime/library ABIs and prove machine
+- Complete checked dynamic integer division/remainder diagnostics for native
+  amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
+  minimal/freestanding diagnostic-provider linkage.
+- Extend bounded amd64 scalar objects with recursive/indirect/foreign calls,
+  general argument/result ABIs, aggregates, ownership, cancellation and coroutine
+  growth/suspension. Complete runtime/library ABIs and prove machine
   optimisations against explicit instruction effects.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
   formats, preserving SDK and linker-script contracts without LLVM extraction.
