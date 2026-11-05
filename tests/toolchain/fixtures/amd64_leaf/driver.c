@@ -1,6 +1,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
+#include <string.h>
 
 #ifndef LEAF_PREFIX
 #ifdef __APPLE__
@@ -76,7 +78,54 @@ FN(int64_t, NarrowEight, (int64_t, int64_t, int64_t, uint64_t, uint64_t, uint64_
 FN(uint64_t, NarrowLoop, (void));
 FN(uint64_t, NarrowRange, (void));
 FN(int64_t, DiscardCast, (int64_t));
+FN(double, FloatAdd, (double, double));
+FN(double, FloatSub, (double, double));
+FN(double, FloatMul, (double, double));
+FN(double, FloatDiv, (double, double));
+FN(double, FloatNeg, (double));
+FN(bool, FloatEqual, (double, double));
+FN(bool, FloatNotEqual, (double, double));
+FN(bool, FloatLess, (double, double));
+FN(bool, FloatLessEqual, (double, double));
+FN(bool, FloatGreater, (double, double));
+FN(bool, FloatGreaterEqual, (double, double));
+FN(int64_t, FloatTruth, (double));
+FN(bool, FloatNot, (double));
+FN(double, FloatFromSigned, (int64_t));
+FN(double, FloatFromUnsigned, (uint64_t));
+FN(int64_t, FloatToSigned, (double));
+FN(uint64_t, FloatToUnsigned, (double));
+FN(int64_t, FloatToNarrow, (double));
+FN(double, FloatMixed, (double, uint64_t));
+FN(double, FloatMixedLeft, (uint64_t, double));
+FN(double, FloatLocals, (int64_t));
+FN(double, FloatLiteral, (void));
+FN(double, FloatReturn, (int64_t));
+FN(double, FloatCalls, (double));
+FN(double, FloatImplicitCall, (int64_t));
+FN(double, FloatEight, (double, double, double, double, double, double, double, double));
+FN(double, FloatCallEight, (double));
+FN(double, FloatSevenGP, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double));
+FN(double, FloatCallSevenGP, (int64_t));
+FN(double, FloatAlternating, (double, int64_t, double, int64_t, double, int64_t, double, int64_t));
+FN(double, FloatCallAlternating, (double));
+FN(double, FloatRange, (double, double));
+FN(double, FloatLoop, (double));
+FN(double, Float32Cast, (double));
+FN(double, Float32Call, (double));
+FN(double, Float32Store, (double, double));
+FN(double, Float32FromUnsigned, (uint64_t));
+FN(double, FloatFromBool, (bool));
+FN(uint64_t, Scramble, (uint64_t));
+FN(double, FloatRecurrence, (double));
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "amd64 leaf failed: %s, line %d\n", #x, __LINE__); return 1; } } while (0)
+
+static uint64_t double_bits(double value)
+{
+	uint64_t bits;
+	memcpy(&bits, &value, sizeof bits);
+	return bits;
+}
 
 int main(void)
 {
@@ -162,6 +211,66 @@ int main(void)
 	CHECK(UnsignedRange(UINT64_MAX, 0) == 0);
 	CHECK(Seven(1, 2, 3, 4, 5, 6, 7) == 12);
 	CHECK(CallLoop(10000) == 20000); CHECK(CallLoop(0) == 0);
+	const double floats[] = {0.0, -0.0, 0.5, -0.5, 7.25, -16.125, 0x1p-1074, 0x1p1023, INFINITY, -INFINITY, NAN};
+	for (unsigned i = 0; i < sizeof floats / sizeof floats[0]; i++) {
+		double a = floats[i];
+		CHECK(FloatTruth(a) == (a != 0.0)); CHECK(FloatNot(a) == !(a != 0.0));
+		CHECK(double_bits(FloatNeg(a)) == (double_bits(a) ^ (UINT64_C(1) << 63)));
+		if (isnan(a)) { CHECK(isnan(Float32Cast(a))); CHECK(isnan(Float32Call(a))); }
+		else {
+			CHECK(double_bits(Float32Cast(a)) == double_bits((double)(float)a));
+			CHECK(double_bits(Float32Call(a)) == double_bits((double)(float)a));
+		}
+		for (unsigned j = 0; j < sizeof floats / sizeof floats[0]; j++) {
+			double b = floats[j];
+			CHECK(FloatEqual(a,b) == (a == b)); CHECK(FloatNotEqual(a,b) == (a != b));
+			CHECK(FloatLess(a,b) == (a < b)); CHECK(FloatLessEqual(a,b) == (a <= b));
+			CHECK(FloatGreater(a,b) == (a > b)); CHECK(FloatGreaterEqual(a,b) == (a >= b));
+			double actual[] = {FloatAdd(a,b), FloatSub(a,b), FloatMul(a,b), FloatDiv(a,b)};
+			double expected[] = {a+b, a-b, a*b, a/b};
+			for (unsigned k = 0; k < 4; k++) {
+				if (isnan(expected[k])) CHECK(isnan(actual[k]));
+				else CHECK(double_bits(actual[k]) == double_bits(expected[k]));
+			}
+		}
+	}
+	for (unsigned i = 0; i < sizeof narrow_values / sizeof narrow_values[0]; i++) {
+		uint64_t u = narrow_values[i]; int64_t s = (int64_t)u;
+		CHECK(FloatFromSigned(s) == (double)s); CHECK(FloatFromUnsigned(u) == (double)u);
+		CHECK(FloatMixed(0.25,u) == 0.25 + (double)u); CHECK(FloatMixedLeft(u,0.25) == (double)u - 0.25);
+		CHECK(FloatReturn(s) == (double)s); CHECK(FloatImplicitCall(s) == (double)s + 0.5);
+		CHECK(FloatLocals(s) == ((double)s + 0.25) * 2.0);
+		CHECK(Float32FromUnsigned(u) == (double)(float)(double)u);
+	}
+	const double conversions[] = {0.0, -0.0, 0.5, -0.5, 127.75, 128.5, 255.5, 256.5, -257.25, 0x1p62, -0x1p63};
+	for (unsigned i = 0; i < sizeof conversions / sizeof conversions[0]; i++) {
+		double a = conversions[i]; int64_t s = (int64_t)a;
+		CHECK(FloatToSigned(a) == s); CHECK(FloatToNarrow(a) == (int8_t)s);
+		if (a >= 0.0) CHECK(FloatToUnsigned(a) == (uint64_t)a);
+	}
+	CHECK(FloatToUnsigned(0x1p63) == (UINT64_C(1) << 63));
+	CHECK(FloatToUnsigned(0x1.fffffffffffffp63) == UINT64_C(0xfffffffffffff800));
+	CHECK(FloatLiteral() == 0.12345678901234567); CHECK(FloatCalls(2.25) == 5.5);
+	CHECK(Float32Cast(16777217.0) == 16777216.0); CHECK(Float32Cast(16777219.0) == 16777220.0);
+	CHECK(Float32Cast(0x1p-150) == 0.0); CHECK(Float32Cast(0x1.8p-149) == 0x1p-148);
+	CHECK(Float32Store(16777216.0,1.0) == 16777217.0);
+	CHECK(FloatFromBool(false) == 0.0); CHECK(FloatFromBool(true) == 1.0);
+	CHECK(FloatEight(1,2,3,4,5,6,7,8) == 36); CHECK(FloatCallEight(0.25) == 28.25);
+	CHECK(FloatSevenGP(1,2,3,4,5,6,7,0.5) == 28.5); CHECK(FloatCallSevenGP(1) == 28.5);
+	CHECK(FloatAlternating(8,1,2,3,4,5,6,7) == 4); CHECK(FloatCallAlternating(8) == 4);
+	CHECK(FloatRange(0.5,3.5) == 8); CHECK(FloatRange(4,3) == 0);
+	CHECK(FloatRange(NAN,3) == 0); CHECK(FloatRange(0,NAN) == 0);
+	CHECK(double_bits(FloatLoop(-0.0)) == double_bits(-0.0)); CHECK(FloatLoop(5) == 0.0);
+	for (unsigned i = 0; i < sizeof narrow_values / sizeof narrow_values[0]; i++) {
+		uint64_t value = narrow_values[i];
+		for (int step = 0; step < 64; step++) { value ^= value << 13; value ^= value >> 7; value ^= value << 17; }
+		CHECK(Scramble(narrow_values[i]) == value);
+	}
+	for (int i = 0; i < 128; i++) {
+		double value = i;
+		for (int step = 0; step < 64; step++) value = value * 1.00001 + 0.125;
+		CHECK(double_bits(FloatRecurrence(i)) == double_bits(value));
+	}
 #ifdef LEAF_EXPECT_INTERPOSITION
 	extern unsigned weighted_override_hits;
 	extern uint64_t trace_order;

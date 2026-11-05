@@ -14,13 +14,14 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate
-  and shift/rotate and scalar SSE2 double-precision families.
+  and shift/rotate and scalar SSE2 arithmetic/precision-conversion families.
 - Complete remaining ELF metadata/relocation coverage and compiler producer
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Extend bounded amd64 scalar objects with FP scalars, recursive/indirect/
-  foreign calls, general argument/result ABIs, aggregates, ownership, cancellation and
+- Extend bounded amd64 scalar objects with integer multiply/divide/remainder,
+  recursive/indirect/foreign calls, general argument/result ABIs, aggregates,
+  ownership, cancellation and
   coroutine growth/suspension. Complete runtime/library ABIs and prove machine
   optimisations against explicit instruction effects.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
@@ -62,6 +63,11 @@ After native object emission is complete, profile representative workloads
 before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
 and binary size with LLVM where relevant.
+
+- Address the measured amd64 scalar costs with explicit effect and lifetime
+  proofs: local register allocation, temporary stack traffic, comparison-to-branch
+  selection and call staging. Keep loop/inlining gains separate from these costs
+  in matched LLVM controls; retain public interposition and floating-point order.
 
 ### Coroutine fanout
 
