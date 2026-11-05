@@ -16,7 +16,7 @@ extern result registers_##name args __asm__(ASM_PREFIX "registers." #name)
 DECL(uint64_t,Immediate,(uint64_t)); DECL(uint64_t,Shifts,(uint64_t));
 DECL(uint64_t,Pressure,(uint64_t)); DECL(uint64_t,Across,(uint64_t)); DECL(uint64_t,Order,(uint64_t));
 DECL(int64_t,Branch,(int64_t,int64_t)); DECL(int64_t,FPBranch,(double,double));
-DECL(double,FPPressure,(double)); DECL(double,FP,(double,double)); DECL(double,Round,(double,double)); DECL(double,FPAcross,(double));
+DECL(double,FPCallConstants,(double)); DECL(double,FPPressure,(double)); DECL(double,FP,(double,double)); DECL(double,Round,(double,double)); DECL(double,FPAcross,(double));
 DECL(uint64_t,Cycle,(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t));
 DECL(double,FPCycle,(double,double,double,double));
 static int fail(const char *name) { fprintf(stderr,"pipeline mismatch: %s\n",name); return 1; }
@@ -47,7 +47,7 @@ int main(void)
 	for (unsigned m=0;m<sizeof modes/sizeof *modes;m++) {
 		if (fesetround(modes[m])) continue;
 		for (unsigned i=0;i<sizeof values/sizeof *values;i++) {
-			double a=values[i]; FP_SAME(FPPressure,(a)); FP_SAME(FPAcross,(a)); FP_SAME(FPCycle,(a,0.5,0.25,0.125));
+			double a=values[i]; FP_SAME(FPCallConstants,(a)); FP_SAME(FPPressure,(a)); FP_SAME(FPAcross,(a)); FP_SAME(FPCycle,(a,0.5,0.25,0.125));
 			for (unsigned j=0;j<sizeof values/sizeof *values;j++) {
 				double b=values[j]; FP_SAME(FPBranch,(a,b)); FP_SAME(FP,(a,b)); FP_SAME(Round,(a,b));
 			}
