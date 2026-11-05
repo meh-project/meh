@@ -21,6 +21,32 @@ _load: ldr x9, [x9, _value@PAGEOFF]
 _page_plus: adrp x0, _value@PAGE+4104
 _offset_plus: add x0, x0, _value@PAGEOFF+4104
 _page_minus: adrp x0, _value@PAGE-8
+.globl _store, _loadw, _storew, _loadsw, _loadb, _storeb
+.globl _loadh, _storeh, _loadsbx, _loadsbw, _loadshx, _loadshw
+_store: str x9, [x9, _value@PAGEOFF]
+_loadw: ldr w9, [x9, _value@PAGEOFF]
+_storew: str w9, [x9, _value@PAGEOFF]
+_loadsw: ldrsw x9, [x9, _value@PAGEOFF]
+_loadb: ldrb w9, [x9, _value@PAGEOFF]
+_storeb: strb w9, [x9, _value@PAGEOFF]
+_loadh: ldrh w9, [x9, _value@PAGEOFF]
+_storeh: strh w9, [x9, _value@PAGEOFF]
+_loadsbx: ldrsb x9, [x9, _value@PAGEOFF]
+_loadsbw: ldrsb w9, [x9, _value@PAGEOFF]
+_loadshx: ldrsh x9, [x9, _value@PAGEOFF]
+_loadshw: ldrsh w9, [x9, _value@PAGEOFF]
+.globl _loadvb, _storevb, _loadvh, _storevh, _loadvs, _storevs
+.globl _loadvd, _storevd, _loadvq, _storevq
+_loadvb: ldr b9, [x9, _wide@PAGEOFF]
+_storevb: str b9, [x9, _wide@PAGEOFF]
+_loadvh: ldr h9, [x9, _wide@PAGEOFF]
+_storevh: str h9, [x9, _wide@PAGEOFF]
+_loadvs: ldr s9, [x9, _wide@PAGEOFF]
+_storevs: str s9, [x9, _wide@PAGEOFF]
+_loadvd: ldr d9, [x9, _wide@PAGEOFF]
+_storevd: str d9, [x9, _wide@PAGEOFF]
+_loadvq: ldr q9, [x9, _wide@PAGEOFF]
+_storevq: str q9, [x9, _wide@PAGEOFF]
 .subsections_via_symbols
 EOF
 cat > "$tmp/provider.s" <<'EOF'
@@ -30,7 +56,12 @@ _callee: ret
 .section __DATA,__data
 .p2align 3
 .globl _value
+.quad 0
 _value: .quad 1
+.p2align 4
+.quad 0, 0
+.globl _wide
+_wide: .quad 1, 2
 EOF
 /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/input.s" -o "$tmp/input.o"
 /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/provider.s" -o "$tmp/provider.o"
@@ -99,6 +130,12 @@ cases = [['_branch', '_callee', 2, 0], ['_page', '_value', 3, 0],
          ['_offset', '_value', 4, 0], ['_load', '_value', 4, 0],
          ['_page_plus', '_value', 3, 4104], ['_offset_plus', '_value', 4, 4104],
          ['_page_minus', '_value', 3, -8]]
+%w[_store _loadw _storew _loadsw _loadb _storeb _loadh _storeh _loadsbx _loadsbw _loadshx _loadshw].each do |name|
+  cases << [name, '_value', 4, 0]
+end
+%w[_loadvb _storevb _loadvh _storevh _loadvs _storevs _loadvd _storevd _loadvq _storevq].each do |name|
+  cases << [name, '_wide', 4, 0]
+end
 cases.each do |label, target, kind, addend|
   words = [source, linked].map do |bytes, (address, offset), symbols|
     position = offset + symbols.fetch(label) - address
