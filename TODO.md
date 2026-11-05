@@ -66,11 +66,10 @@ before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
 and binary size with LLVM where relevant.
 
-- Address the measured amd64 scalar costs with explicit effect and lifetime
-  proofs: local register allocation, temporary stack traffic, constant shift
-  selection, comparison-to-branch selection and call staging. Preserve public
-  interposition and floating-point order; distinguish loop/inlining gains in the
-  [matched Linux controls](../meh-docs/audits/amd64-linux-arithmetic-comparison-2026-11-05.md).
+- Complete Linux execution and two independent batches of 18 balanced three-way
+  trials for the implemented amd64 scalar pipelines, then enable the accepted
+  optimisation-policy defaults. Upload approval for the matched host is pending;
+  [implementation and remaining gates](../meh-docs/audits/amd64-scalar-pipeline-2026-11-05.md).
 
 ### Coroutine fanout
 
@@ -98,6 +97,11 @@ and binary size with LLVM where relevant.
   lexical-scope joining in bare `co` workloads.
 
 ## Compiler and dependency audit
+
+- Diagnose native self-build sensitivity to the first source file's imports and
+  the auxiliary LLVM self-build's aggregate/pointer mismatch. Preserve the
+  established source order meanwhile; see the
+  [scalar pipeline build observations](../meh-docs/audits/amd64-scalar-pipeline-2026-11-05.md#build-observations).
 
 - Diagnose or declare managed runtime references in plain freestanding LLVM IR;
   unreachable string locals currently produce undeclared `strRelease` calls.
