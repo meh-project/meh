@@ -68,9 +68,9 @@ and binary size with LLVM where relevant.
 
 - Address the measured amd64 scalar costs with explicit effect and lifetime
   proofs: local register allocation, temporary stack traffic, constant shift
-  selection, comparison-to-branch selection and call staging. Keep loop/inlining
-  gains separate from these costs
-  in matched LLVM controls; retain public interposition and floating-point order.
+  selection, comparison-to-branch selection and call staging. Preserve public
+  interposition and floating-point order; distinguish loop/inlining gains in the
+  [matched Linux controls](../meh-docs/audits/amd64-linux-arithmetic-comparison-2026-11-05.md).
 
 ### Coroutine fanout
 
