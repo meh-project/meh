@@ -1,0 +1,165 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+
+const amd64Flags:uint64 = 281474976710656
+const amd64Memory:uint64 = 562949953421312
+const amd64All:uint64 = 1125899906842623
+
+// Compiler-private operations retain provenance independently of object layout.
+// Purpose 1 is an expression temporary; 2 is observable argument staging.
+class AMD64Operation
+{
+	item:amd64obj.Item
+	home:int64
+	purpose:int64
+	region:int64
+	weight:int64
+	source:string
+	line:int64
+	block:int64
+	uses:uint64
+	defines:uint64
+	liveIn:uint64
+	liveOut:uint64
+	homeUses:uint64
+	homeDefines:uint64
+	homeIn:uint64
+	homeOut:uint64
+	stackDelta:int64
+	trap:bool
+	unknown:bool
+}
+
+extend class AMD64LeafCode
+{
+	fn emit(item:amd64obj.Item)
+	{
+		append(self.items, item)
+		op = new AMD64Operation; op.item = item; op.home = self.operationHome
+		op.purpose = self.operationPurpose; op.region = self.callRegion; op.weight = self.loopWeight
+		op.source = self.source; op.line = self.line; append(self.operations, op)
+	}
+}
+
+fn amd64RegisterMask(r:amd64.Register) uint64
+{
+	if r == nil { ret 0 }
+	if r.kind == amd64.RegisterXMM { ret uint64(1) << (16 + r.number) }
+	ret uint64(1) << r.number
+}
+
+// Partial GP writes never kill the previous full register value. Legacy XMM
+// low and high halves have independent liveness; no AVX upper-state assumptions.
+fn amd64Effects(op:AMD64Operation)
+{
+	op.uses = 0; op.defines = 0; op.homeUses = 0; op.homeDefines = 0; op.unknown = false; op.trap = false; op.stackDelta = 0
+	item = op.item; if item.kind == amd64obj.ItemLabel { ret }
+	i = item.instruction
+	if item.kind != amd64obj.ItemInstruction or i == nil { op.unknown = true; op.uses = amd64All; ret }
+	k = i.opcode; d = amd64RegisterMask(i.destination); s = amd64RegisterMask(i.source)
+	if k == amd64.NOP or k == amd64.JMP { ret }
+	if k == amd64.Jcc { op.uses = amd64Flags; ret }
+	if k == amd64.RET { op.uses = 1 | (uint64(1) << 16) | 16 | 32; ret }
+	if k == amd64.UD2 { op.trap = true; ret }
+	if k == amd64.CALL
+	{
+		// Calls can observe every ABI argument and clobber every caller-saved
+		// register, flags and arbitrary memory, including public interposition.
+		op.uses = amd64All; op.defines = amd64All & ~(uint64(8) | 16 | 32 | (uint64(15) << 12)); op.trap = true; ret
+	}
+	if k == amd64.PUSH or k == amd64.POP
+	{
+		op.uses = 16; op.defines = 16 | amd64Memory
+		if k == amd64.PUSH { op.uses |= d; op.stackDelta = 8 }
+		else { op.uses |= amd64Memory; op.defines |= d; op.stackDelta = -8 }
+		ret
+	}
+	if k == amd64.CQO { op.uses = 1; op.defines = 4; ret }
+	if k == amd64.DIVReg or k == amd64.IDIVReg { op.uses = 5 | d; op.defines = 5 | amd64Flags; op.trap = true; ret }
+	if k == amd64.MOVReg or k == amd64.MOVImm or k == amd64.MOVLoad or k == amd64.LEA
+	{
+		op.uses = s; op.defines = d
+	}
+	else if k == amd64.MOVStore { op.uses = d; op.defines = amd64Memory }
+	else if (k >= amd64.ADDReg and k <= amd64.TESTReg) or (k >= amd64.ADDImm and k <= amd64.TESTImm) or k == amd64.IMULReg
+	{
+		op.uses = d | s; op.defines = d | amd64Flags
+		if k == amd64.CMPReg or k == amd64.TESTReg or k == amd64.CMPImm or k == amd64.TESTImm { op.defines = amd64Flags }
+		if k == amd64.ADCReg or k == amd64.SBBReg or k == amd64.ADCImm or k == amd64.SBBImm { op.uses |= amd64Flags }
+		if d == 16 and k == amd64.SUBImm { op.stackDelta = i.immediate }
+		if d == 16 and k == amd64.ADDImm { op.stackDelta = -i.immediate }
+	}
+	else if k >= amd64.ROLImm and k <= amd64.SARCL
+	{
+		// A masked zero count preserves flags. Carry rotates also read them.
+		op.uses = d | s | amd64Flags; op.defines = d
+		if k <= amd64.SARImm and (i.immediate & 63) != 0 { op.defines |= amd64Flags }
+	}
+	else if k >= amd64.MOVSDReg and k <= amd64.CVTSS2SD
+	{
+		op.uses = s; op.defines = d
+		if k == amd64.MOVSDStore { op.uses = d; op.defines = amd64Memory }
+		if k >= amd64.ADDSD and k <= amd64.DIVSD { op.uses |= d; op.trap = true }
+		if k == amd64.UCOMISD { op.uses |= d; op.defines = amd64Flags; op.trap = true }
+		if k == amd64.XORPD { op.uses |= d | (s << 16) | (d << 16); op.defines |= d << 16 }
+		if k == amd64.MOVQToXMM or k == amd64.MOVSDLoad { op.defines |= d << 16 }
+		if k == amd64.CVTSI2SD or k == amd64.CVTTSD2SI or k == amd64.CVTSD2SS or k == amd64.CVTSS2SD { op.trap = true }
+	}
+	else { op.unknown = true; op.uses = amd64All; ret }
+	if i.destination != nil and i.destination.kind != amd64.RegisterXMM and i.destination.width < 32 and (op.defines & d) != 0
+	{
+		op.uses |= d; op.defines &= ~d
+	}
+	if i.memory != nil
+	{
+		op.uses |= amd64RegisterMask(i.memory.base) | amd64RegisterMask(i.memory.index)
+		if k != amd64.LEA and k != amd64.MOVStore and k != amd64.MOVSDStore { op.uses |= amd64Memory }
+		op.trap = k != amd64.LEA
+	}
+	if op.home > 0
+	{
+		if k == amd64.MOVLoad { op.homeUses = uint64(1) << op.home }
+		if k == amd64.MOVStore { op.homeDefines = uint64(1) << op.home }
+	}
+}
+
+fn amd64Terminal(op:AMD64Operation) bool
+{
+	i = op.item.instruction
+	ret i != nil and (i.opcode == amd64.JMP or i.opcode == amd64.RET or i.opcode == amd64.UD2)
+}
+
+// Each operation has at most a fallthrough and a labelled successor. Bitsets
+// converge over loops without assuming source nesting or a particular layout.
+fn amd64AnalyseOperations(f:AMD64ScalarFunction)
+{
+	labels = new(map[string]int64); block = int64(0)
+	for index, op = f.operations
+	{
+		amd64Effects(op); op.liveIn = 0; op.liveOut = 0; op.homeIn = 0; op.homeOut = 0
+		if op.item.kind == amd64obj.ItemLabel { labels[op.item.name] = index; block += 1 }
+		op.block = block; i = op.item.instruction
+		if i != nil and (amd64Terminal(op) or i.opcode == amd64.Jcc or i.opcode == amd64.CALL) { block += 1 }
+	}
+	changed = true
+	for changed
+	{
+		changed = false
+		for index = len(f.operations) - 1; index >= 0; index -= 1
+		{
+			op = f.operations[index]; out = uint64(0); homes = uint64(0)
+			if !amd64Terminal(op) and index + 1 < len(f.operations) { out = f.operations[index + 1].liveIn; homes = f.operations[index + 1].homeIn }
+			i = op.item.instruction
+			if i != nil and (i.opcode == amd64.JMP or i.opcode == amd64.Jcc)
+			{
+				target, ok = labels[op.item.expression.symbol]
+				if ok { out |= f.operations[target].liveIn; homes |= f.operations[target].homeIn }
+				else { out = amd64All; homes = 0x7fffffff }
+			}
+			input = op.uses | (out & ~op.defines); homeInput = op.homeUses | (homes & ~op.homeDefines)
+			if input != op.liveIn or out != op.liveOut or homes != op.homeOut or homeInput != op.homeIn { changed = true }
+			op.liveIn = input; op.liveOut = out; op.homeIn = homeInput; op.homeOut = homes
+		}
+	}
+}
