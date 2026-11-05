@@ -10,11 +10,16 @@ fn LiveObjectSymbolAddress(units:[]Unit, addresses:LiveAtomAddresses, resolution
 	if symbol == nil { ret 0, false, linkError("invalid live symbol") }
 	if symbol.external
 	{
-		name = symbol.name; seen = new(map[string]bool)
+		// Ordinary definitions need no cycle-tracking table entries.
+		name = symbol.name; seen = new(map[string]bool); hasAliases = false
 		for
 		{
-			if seen[name] { ret 0, false, linkError("indirect symbol cycle involving '" + name + "'") }
-			seen[name] = true; definition = resolution.definitions[name]
+			if hasAliases
+			{
+				if seen[name] { ret 0, false, linkError("indirect symbol cycle involving '" + name + "'") }
+				seen[name] = true
+			}
+			definition = resolution.definitions[name]
 			if definition == nil { ret 0, false, nil }
 			if definition.kind == DefinitionCommon { address, found = commons[name]; ret address, found, nil }
 			unitIndex = definition.unit; symbolIndex = definition.symbol
@@ -22,7 +27,7 @@ fn LiveObjectSymbolAddress(units:[]Unit, addresses:LiveAtomAddresses, resolution
 			symbol = units[unitIndex].object.symbols[symbolIndex]
 			if symbol == nil { ret 0, false, linkError("invalid live symbol definition") }
 			if symbol.kind != macho.SymbolIndirect { break }
-			name = symbol.target
+			if !hasAliases { seen[name] = true; hasAliases = true }; name = symbol.target
 		}
 	}
 	if symbol.kind == macho.SymbolAbsolute { ret symbol.value, true, nil }
@@ -31,7 +36,7 @@ fn LiveObjectSymbolAddress(units:[]Unit, addresses:LiveAtomAddresses, resolution
 	ret LiveInputAddress(addresses, unitIndex, symbol.section - 1, int64(symbol.value))
 }
 
-fn liveRelocationTarget(units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, unitIndex:int64, relocation:macho.Relocation, inPlace:uint64, commons:map[string]uint64, allocations:RelocationAllocations) uint64, error
+fn liveRelocationTarget(units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, unitIndex:int64, relocation:macho.Relocation, inPlace:uint64, commons:map[string]uint64, allocations:RelocationAllocations, values:[]uint64, known:[]bool) uint64, error
 {
 	unit = units[unitIndex]
 	if relocation.kind == macho.RelocAddend { ret 0, nil }
@@ -49,26 +54,29 @@ fn liveRelocationTarget(units:[]Unit, addresses:LiveAtomAddresses, resolution:Re
 		ret address - inPlace, nil
 	}
 	if relocation.target < 0 or relocation.target >= len(unit.object.symbols) { ret 0, linkError("invalid live relocation symbol") }
-	key = RelocationSymbolKey(unitIndex, relocation.target); kind = relocation.kind
+	key = ""; kind = relocation.kind
 	if kind == macho.RelocGOTPage21 or kind == macho.RelocGOTPageOff12 or kind == macho.RelocPointerToGOT
 	{
-		value, found = allocations.got[key]; if !found { ret 0, linkError("missing GOT slot for live relocation") }; ret value, nil
+		key = RelocationSymbolKey(unitIndex, relocation.target); value, found = allocations.got[key]; if !found { ret 0, linkError("missing GOT slot for live relocation") }; ret value, nil
 	}
 	if kind == macho.RelocTLVPPage21 or kind == macho.RelocTLVPPageOff12
 	{
-		value, found = allocations.tlv[key]; if !found { ret 0, linkError("missing TLVP slot for live relocation") }; ret value, nil
+		key = RelocationSymbolKey(unitIndex, relocation.target); value, found = allocations.tlv[key]; if !found { ret 0, linkError("missing TLVP slot for live relocation") }; ret value, nil
 	}
 	if kind == macho.RelocBranch26
 	{
-		value, found = allocations.branches[key]; if found { ret value, nil }
+		key = RelocationSymbolKey(unitIndex, relocation.target); value, found = allocations.branches[key]; if found { ret value, nil }
 	}
+	// Slot overrides above are distinct from ordinary symbol addresses.
+	if known[relocation.target] { ret values[relocation.target], nil }
 	value, found, e = LiveObjectSymbolAddress(units, addresses, resolution, unitIndex, relocation.target, commons)
-	if e != nil { ret 0, e }; if found { ret value, nil }
+	if e != nil { ret 0, e }; if found { values[relocation.target] = value; known[relocation.target] = true; ret value, nil }
 	name, ne = linkUnresolvedName(unit, relocation.target, units, resolution); if ne != nil { ret 0, ne }
 	if len(name) == 0 { ret 0, linkError("live relocation targets a discarded or unallocated symbol") }
+	if len(key) == 0 { key = RelocationSymbolKey(unitIndex, relocation.target) }
 	value, found = allocations.externals[key]
 	if !found { ret 0, linkError("unresolved live relocation symbol '" + name + "'") }
-	ret value, nil
+	values[relocation.target] = value; known[relocation.target] = true; ret value, nil
 }
 
 // ApplyLiveAtomRelocations copies retained bytes and patches relocation fields
@@ -78,11 +86,15 @@ fn ApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resolutio
 {
 	if addresses == nil or addresses.plan == nil or addresses.plan.partition == nil or resolution == nil or allocations == nil or len(units) != len(addresses.plan.partition.sections) { ret nil, linkError("invalid live relocation input") }
 	output, e = LiveAtomBytes(units, addresses.plan); if e != nil { ret nil, e }
-	used = new([]map[int64]bool)
-	for _ = output { append(used, new(map[int64]bool)) }
+	used = new([][]byte)
+	for content = output { append(used, bytes((len(content) + 7) / 8)) }
 	for unitIndex, unit = units
 	{
 		if unit == nil or unit.object == nil { ret nil, linkError("invalid live relocation unit") }
+		// Cache only successful targets, for this unit and application. Separate
+		// presence bits preserve valid zero addresses and mutations between calls.
+		values = new([]uint64); known = new([]bool)
+		for _ = unit.object.symbols { append(values, uint64(0)); append(known, false) }
 		for sectionIndex, section = unit.object.sections
 		{
 			if section == nil { ret nil, linkError("invalid live relocation section") }
@@ -115,16 +127,16 @@ fn ApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resolutio
 				sectionUsed = used[placement.section]
 				for i = 0; i < width; i += 1
 				{
-					key = at + i
-					if sectionUsed[key] { ret nil, linkError("overlapping live relocations") }; sectionUsed[key] = true
+					key = at + i; slot = key / 8; mask = byte(1 << (key % 8))
+					if (sectionUsed[slot] & mask) != 0 { ret nil, linkError("overlapping live relocations") }; sectionUsed[slot] |= mask
 				}
 				inputBytes = section.data; outputBytes = output[placement.section]
 				inPlace = uint64(0); for i = 0; i < width; i += 1 { inPlace |= uint64(inputBytes[first.offset + i]) << (i * 8) }
 				address, present, pe = LiveInputAddress(addresses, unitIndex, sectionIndex, first.offset)
 				if pe != nil { ret nil, pe }; if !present { ret nil, linkError("missing live relocation address") }
-				firstTarget, te = liveRelocationTarget(units, addresses, resolution, unitIndex, first, inPlace, commons, allocations); if te != nil { ret nil, te }
+				firstTarget, te = liveRelocationTarget(units, addresses, resolution, unitIndex, first, inPlace, commons, allocations, values, known); if te != nil { ret nil, te }
 				secondTarget = uint64(0)
-				if second != nil { secondTarget, te = liveRelocationTarget(units, addresses, resolution, unitIndex, second, inPlace, commons, allocations); if te != nil { ret nil, te } }
+				if second != nil { secondTarget, te = liveRelocationTarget(units, addresses, resolution, unitIndex, second, inPlace, commons, allocations, values, known); if te != nil { ret nil, te } }
 				value, re = ResolveRelocation(first, second, inPlace, address, firstTarget, secondTarget); if re != nil { ret nil, re }
 				for i = 0; i < width; i += 1 { outputBytes[at + i] = byte((value >> (i * 8)) & uint64(255)) }
 			}

@@ -10,6 +10,118 @@ fn atomUnit(path:string) macholink.Unit, error
 	ret macholink.DecodeUnit(path, data)
 }
 
+fn testRepeatedLiveRelocationTargets(t:test.Tester)
+{
+	input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(24); append(input.sections, section)
+	root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.external = true
+	alias = new macho.Symbol; alias.name = "_alias"; alias.kind = macho.SymbolIndirect; alias.target = "_value"; alias.external = true
+	constant = new macho.Symbol; constant.name = "_value"; constant.kind = macho.SymbolAbsolute; constant.external = true
+	input.symbols = [root, alias, constant]
+	for offset = [0, 8]
+	{
+		pointer = new macho.Relocation; pointer.offset = offset; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.external = true; pointer.target = 1
+		append(section.relocations, pointer)
+	}
+	units = [new macholink.Unit("repeated-targets.o", input)]
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
+	addresses, e = macholink.AddressLiveAtoms(plan, layout); if e != nil { t.fail(e.str()); ret }
+	commons = new(map[string]uint64); allocations = new macholink.RelocationAllocations
+	key = macholink.RelocationSymbolKey(0, 1)
+	for source = ["absolute", "common", "external"]
+	{
+		for value = [uint64(0), uint64(73), uint64(0xffffffffffffffff), uint64(0)]
+		{
+			alias.target = "_value"; resolution.definitions["_value"].kind = macholink.DefinitionStrong
+			constant.value = value
+			if source == "common" { resolution.definitions["_value"].kind = macholink.DefinitionCommon; commons["_value"] = value }
+			if source == "external" { alias.target = "_missing"; allocations.externals[key] = value }
+			patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+			for offset = [0, 8]
+			{
+				actual = uint64(0); for i = 0; i < 8; i += 1 { actual |= uint64(patched[0][offset + i]) << (8 * i) }
+				t.expect(actual == value, "repeated " + source + " targets observe mutations between applications, including zero")
+			}
+		}
+	}
+	alias.target = "_value"; resolution.definitions["_value"].kind = macholink.DefinitionStrong; constant.value = 73
+	address, found, e = macholink.LiveInputAddress(addresses, 0, 0, 16); if e != nil or !found { t.fail("missing instruction address"); ret }
+	instruction = new macho.Relocation; instruction.offset = 16; instruction.length = 2; instruction.external = true; instruction.target = 1
+	append(section.relocations, instruction)
+	for kind = [macho.RelocBranch26, macho.RelocGOTPage21, macho.RelocGOTPageOff12, macho.RelocTLVPPage21, macho.RelocTLVPPageOff12]
+	{
+		instruction.kind = kind; instruction.pcRelative = kind == macho.RelocBranch26 or kind == macho.RelocGOTPage21 or kind == macho.RelocTLVPPage21
+		word = uint32(0xf9400000); if instruction.pcRelative { word = uint32(0x90000000) }; if kind == macho.RelocBranch26 { word = uint32(0x14000000) }
+		for i = 0; i < 4; i += 1 { section.data[16 + i] = byte(word >> uint32(8 * i)) }
+		target = address + 32
+		allocations.branches[key] = target; allocations.got[key] = target; allocations.tlv[key] = target
+		patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+		expected, e = macholink.ResolveInstructionRelocation(instruction, word, address, target, 0); if e != nil { t.fail(e.str()); ret }
+		actual = uint32(0); for i = 0; i < 4; i += 1 { actual |= uint32(patched[0][16 + i]) << uint32(8 * i) }
+		t.expect(actual == expected, "allocated instruction targets override an earlier ordinary reference to the same symbol")
+	}
+	alias.target = "_alias"
+	_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(e != nil and strings.Contains(e.str(), "indirect symbol cycle involving '_alias'"), "a new alias cycle is not hidden by an earlier successful application")
+	alias.target = "_value"; input.symbols[2] = nil
+	_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(e != nil and strings.Contains(e.str(), "invalid live symbol definition"), "a mutated selected definition is validated again")
+	input.symbols[2] = constant
+	section.relocations = [section.relocations[0], section.relocations[1]]
+	section.relocations[1].external = false; section.relocations[1].target = 1
+	section.data[8] = byte(8); units[0].inputAddresses = [uint64(0)]
+	patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+	expected, found, e = macholink.LiveInputAddress(addresses, 0, 0, 8); if e != nil or !found { t.fail("missing local target address"); ret }
+	actual = uint64(0); for i = 0; i < 8; i += 1 { actual |= uint64(patched[0][8 + i]) << (8 * i) }
+	t.expect(actual == expected, "local targets do not reuse an external symbol with the same numeric index")
+}
+
+fn testLiveRelocationOverlapPositions(t:test.Tester)
+{
+	input = new macho.Object
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(64); append(input.sections, section)
+	root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.external = true
+	target = new macho.Symbol; target.name = "_target"; target.kind = macho.SymbolAbsolute; target.external = true
+	input.symbols = [root, target]
+	units = [new macholink.Unit("overlap-positions.o", input)]
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
+	addresses, e = macholink.AddressLiveAtoms(plan, layout); if e != nil { t.fail(e.str()); ret }
+	base, found, e = macholink.LiveInputAddress(addresses, 0, 0, 0); if e != nil or !found { t.fail("missing overlap fixture address"); ret }
+	allocations = new macholink.RelocationAllocations; allocations.got[macholink.RelocationSymbolKey(0, 1)] = base
+	first = new macho.Relocation; first.target = 1; first.external = true
+	second = new macho.Relocation; second.target = 1; second.external = true
+	section.relocations = [first, second]
+	for firstWidth = [4, 8]
+	{
+		first.length = 3; first.kind = macho.RelocUnsigned; first.pcRelative = false
+		if firstWidth == 4 { first.length = 2; first.kind = macho.RelocPointerToGOT; first.pcRelative = true }
+		for secondWidth = [4, 8]
+		{
+			second.length = 3; second.kind = macho.RelocUnsigned; second.pcRelative = false
+			if secondWidth == 4 { second.length = 2; second.kind = macho.RelocPointerToGOT; second.pcRelative = true }
+			for a = 0; a < 16; a += 1
+			{
+				first.offset = a
+				for b = 0; b < 24; b += 1
+				{
+					second.offset = b
+					_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, new(map[string]uint64), allocations)
+					overlap = a < b + secondWidth and b < a + firstWidth
+					t.expect((!overlap and e == nil) or (overlap and e != nil and strings.Contains(e.str(), "overlapping live relocations")), "overlap detection matches byte intervals at every bit position and width")
+				}
+			}
+		}
+	}
+}
+
 fn testConservativeWeakAliasReferences(t:test.Tester)
 {
 	units = new([]macholink.Unit)
