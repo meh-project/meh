@@ -7,7 +7,7 @@ cpu=${2:?Select an available CPU explicitly}
 pairs=${3:-16}
 case "$pairs" in ''|*[!0-9]*|0) exit 2;; esac
 printf 'workload\tbackend\titerations\telapsed_ns\tchecksum\n'
-for workload in Locals Sum While NoStep LoopShadow CallEightOdd WrapSigned NarrowI32 NarrowU8 Scramble FloatRecurrence; do
+for workload in Locals Sum While NoStep LoopShadow CallEightOdd WrapSigned NarrowI32 NarrowU8 Scramble FloatRecurrence Quotient QuotientWide; do
 	count=10000000
 	case "$workload" in Sum|While|NoStep|LoopShadow|Scramble|FloatRecurrence) count=1000000;; esac
 	# Warm both functions before collecting alternating, order-balanced pairs.

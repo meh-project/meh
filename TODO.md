@@ -67,8 +67,9 @@ standard-library build costs separately. Compare generated programme runtime
 and binary size with LLVM where relevant.
 
 - Address the measured amd64 scalar costs with explicit effect and lifetime
-  proofs: local register allocation, temporary stack traffic, comparison-to-branch
-  selection and call staging. Keep loop/inlining gains separate from these costs
+  proofs: local register allocation, temporary stack traffic, constant shift
+  selection, comparison-to-branch selection and call staging. Keep loop/inlining
+  gains separate from these costs
   in matched LLVM controls; retain public interposition and floating-point order.
 
 ### Coroutine fanout
