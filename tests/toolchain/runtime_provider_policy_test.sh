@@ -4,6 +4,7 @@ case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; e
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/scripts/bench-lib.sh"
 bench_require_root "$root"
+runtime_abi=$(awk '/^const MehRuntimeABIVersion:int64 = / { print $NF }' "$root/mehc/compiler/abi.meh")
 compiler=${1:?usage: runtime_provider_policy_test.sh COMPILER STDLIB}
 stdlib=${2:?usage: runtime_provider_policy_test.sh COMPILER STDLIB}
 # The compiler must embed its own RT/Std: controlled loader paths below are
@@ -28,6 +29,7 @@ fail() { cat "$tmp/build.log" "$tmp/stderr" 2>/dev/null >&2 || true; printf '%s\
 provider()
 {
 	stem=$1; destination=$2; policy=$3; marker=$4; dependency=${5:-}
+	provider_abi=${6:-$runtime_abi}
 	project="$tmp/project-$stem-$policy-$marker"
 	mkdir -p "$project" "$destination"
 	scope=mehfn; entry=MehRuntimeDiagnostics
@@ -35,6 +37,10 @@ provider()
 	cat > "$project/provider.s" <<EOF
 .text
 .p2align 2
+.globl _$scope.${entry}ABI$provider_abi
+_$scope.${entry}ABI$provider_abi:
+	mov x0, #$provider_abi
+	ret
 .globl _$scope.$entry
 _$scope.$entry:
 	mov x0, #$policy
@@ -84,6 +90,7 @@ EOF
 provider meh_runtime "$tmp/good" 0 Auto
 provider meh_runtime "$tmp/wrong" 1 Auto
 provider meh_runtime "$tmp/stale" 0 missing
+provider meh_runtime "$tmp/oldabi" 0 Auto '' "$((runtime_abi - 1))"
 provider meh_runtime_full "$tmp/full" 3 Full
 mkdir "$tmp/mixed"
 cp "$tmp/good/libmeh_runtime.dylib" "$tmp/mixed/"
@@ -110,12 +117,13 @@ for backend in ${MEH_PROVIDER_BACKENDS:-native llvm}; do
 		fi
 		rm "$tmp/program"
 	done
-	for state in stale mixed; do
+	for state in stale mixed oldabi; do
 		set -- --static-stdlib
 		[ "$state" != mixed ] || set --
 		if DYLD_LIBRARY_PATH="$tmp/$state" "$timeout" -k 5 90 "$compiler" build "$tmp/query.meh" --stdlib "$stdlib" "$@" --linker "$backend_linker" --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail "$state provider was accepted"; fi
 		grep -q 'incompatible Meh provider' "$tmp/build.log" || fail 'provider preflight diagnostic missing'
 		if [ "$state" = stale ]; then grep -q 'missing auto diagnostic policy exports' "$tmp/build.log" || fail 'stale provider reason missing'; fi
+		if [ "$state" = oldabi ]; then grep -q 'incompatible runtime ABI identity' "$tmp/build.log" || fail 'old runtime ABI reason missing'; fi
 		if [ "$state" = mixed ]; then grep -q 'incompatible runtime dependency' "$tmp/build.log" || fail 'mixed runtime pair reason missing'; fi
 		[ ! -e "$tmp/program" ] || fail 'rejected provider published an executable'
 	done

@@ -2,6 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime_abi=$(awk '/^const MehRuntimeABIVersion:int64 = / { print $NF }' "$root/mehc/compiler/abi.meh")
 compiler=${1:-${MEH_COMPILER:-$root/mehc/mehc}}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-lib-abi.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -351,7 +352,7 @@ lib="$maths/$(library_name maths)"
 
 grep -q '"schema":"meh-shared-abi/v1"' "$tmp/abi.json" || fail "schema missing"
 grep -q '"sharedAbi":9' "$tmp/abi.json" || fail "shared ABI version missing"
-grep -q '"requiresRuntimeAbi":4' "$tmp/abi.json" || fail "runtime ABI requirement missing"
+grep -q "\"requiresRuntimeAbi\":$runtime_abi" "$tmp/abi.json" || fail "runtime ABI requirement missing"
 grep -q '"modulePath":"example.com/acme/maths"' "$tmp/abi.json" || fail "module path missing"
 grep -q '"typeId":"example.com/acme/maths#Vec@9"' "$tmp/abi.json" || fail "Vec identity missing"
 grep -q '"name":"Vec","size":16,"align":8' "$tmp/abi.json" || fail "Vec layout missing"
@@ -670,7 +671,7 @@ rewrite_contract()
 	output=$3
 old=1
 if [ "$field" = sharedAbi ]; then old=9; fi
-if [ "$field" = requiresRuntimeAbi ]; then old=4; fi
+if [ "$field" = requiresRuntimeAbi ]; then old=$runtime_abi; fi
 	sed "s/\"$field\":$old/\"$field\":$value/" "$tmp/contract.json" >"$tmp/$field.json"
 	[ "$(wc -c <"$tmp/$field.json")" = "$(wc -c <"$tmp/contract.json")" ] || fail "rewritten $field contract changed size"
 	"$llvm_objcopy" --update-section "$abi_section=$tmp/$field.json" "$lib" "$output" || fail "could not rewrite $field contract"

@@ -36,15 +36,6 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
 
-## Coroutine correctness
-
-- Release managed arguments when cancellation wins before the coroutine wrapper
-  starts. A single-worker control run that spawns, cancels and waits on a class
-  argument reports zero destructions and one leaked 8-byte class. Keep managed
-  spawn publication unchanged until correctness and timing/RSS gates pass. The
-  [captured-spawn trial](../meh-docs/audits/coroutine-capture-cancellation-2026-11-04.md)
-  passed correctness but regressed timing and RSS.
-
 ## Paused native ARM64 coroutine recovery
 
 - Evaluate broader scalar recovery against the verified
@@ -57,6 +48,8 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   general incoming-stack arguments, native-stack allocation and runtime arena
   changes remain deferred. Broader recovery acceptance is still outstanding.
 - Complete the remaining cache acceptance checks against the final candidate.
+  Diagnose baseline cache-entry/reuse failures in `installed_provider_inputs_test.sh`
+  and `dynlib_inputs_test.sh` before counting their warm-cache controls.
 - Refresh and verify the isolated installation with matching native shared
   providers after final compiler changes. Keep the user's installation untouched.
 
@@ -72,6 +65,10 @@ and binary size with LLVM where relevant.
 
 ### Coroutine fanout
 
+- Investigate the accepted capture-cleanup repair's measured 0.6–1.3%
+  spawnburst timing cost when optimisation work resumes. Preserve the ownership
+  and cancellation guarantees documented in the
+  [repair controls](../meh-docs/audits/coroutine-blocker-repairs-2026-11-04.md).
 - **Close the remaining fanout performance gap:** measure current matched
   workloads, migration, allocation, registry and individual locks before
   choosing further arena or scheduler changes.

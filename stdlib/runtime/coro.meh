@@ -2034,12 +2034,28 @@ fn RuntimeBenchmarkWorkerIdentity() int64
 fn coroSpawnAcquire(fnAddr:uint64, argPtr:uint64, n:int64,
 	id:int64, metaID:int64) uint64
 {
+	// Decode only packed spawns. Raw spawns keep their common acquisition
+	// and descriptor preparation unchanged. The callback trails the words;
+	// it does not reduce the four-word inline argument capacity.
+	release:uint64 = 0
+	if n < -2
+	{
+		n = -n - 3
+		release = rawLoadPtr(argPtr, n * 8)
+	}
 	if runtimeDiagnosticsEnabled and coroSpawnStatsPacked != uint(0) { _ = rawAtomicAdd64(coroSpawnStatsPacked, 1) }
 	worker = meh_tls_worker_get()
 	pool:uint64 = 0
 	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
-	ret coroAcquire(pool, fnAddr, argPtr, n, id,
+	coro = coroAcquire(pool, fnAddr, argPtr, n, id,
 		metaID, coroUseArena)
+	if release != uint(0)
+	{
+		rawStorePtr(coro, CoroDescriptorCaptureReleaseOffset, release)
+		rawStore32(coro, CoroDescriptorFromSlabOffset,
+			rawLoad32(coro, CoroDescriptorFromSlabOffset) | CoroCapturePendingFlag)
+	}
+	ret coro
 }
 
 fn coroSpawnStatsInit(enabled:bool)
@@ -2618,6 +2634,8 @@ fn coroParkWaitObject(coro:uint64, kind:int64, object:uint64,
 
 fn coroCancelComplete(coro:uint64)
 {
+	// Completion joins the abandoned frame even when it has no destructors.
+	if coroRaceEnabled { raceAcquire(coro + uint(CoroDescriptorStateOffset)) }
 	if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
 	{
 		coroScopeGroupFinish(coro, true)
@@ -2640,7 +2658,7 @@ fn coroCancelComplete(coro:uint64)
 // abandoned frame; join completion is published only after the callbacks run.
 fn coroCancelPrepareComplete(coro:uint64) bool
 {
-	if coroChannelHasReleases(coro)
+	if coroCapturePending(coro) or coroChannelHasReleases(coro)
 	{
 		coroStateSet(coro, CoroStateDone)
 		ret true
@@ -2655,6 +2673,22 @@ fn coroCancelCleanup(coro:uint64)
 	// The parked coroutine published the frame before it stopped executing.
 	// Scheduler fibre switches deliberately provide no implicit race ordering.
 	raceAcquire(coro + uint(CoroDescriptorStateOffset))
+	if coroCapturePending(coro)
+	{
+		// No entry ran to acquire the spawn edge. Claim ownership before a
+		// destructor can park or re-enter cancellation.
+		if coroRaceEnabled { raceCoroutineStart(coro) }
+		release = rawLoadPtr(coro, CoroDescriptorCaptureReleaseOffset)
+		argument = rawLoadPtr(coro, CoroDescriptorArgumentOffset)
+		address = coro + uint(CoroDescriptorFromSlabOffset)
+		for
+		{
+			flags = rawAtomicLoad32(address)
+			if rawAtomicCAS32(address, flags, flags & ~CoroCapturePendingFlag) == flags { break }
+		}
+		rawStorePtr(coro, CoroDescriptorCaptureReleaseOffset, 0)
+		rawCallFn(release, argument)
+	}
 	coroChannelCancel(coro)
 	coroStateLockEnter()
 	coroCancelComplete(coro)

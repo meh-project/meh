@@ -2,6 +2,8 @@
 set -eu
 case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
 compiler=${1:?fresh static compiler required}; stdlib=${2:?frozen standard library required}
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime_abi=$(awk '/^const MehRuntimeABIVersion:int64 = / { print $NF }' "$root/mehc/compiler/abi.meh")
 tmp=$(mktemp -d /tmp/meh-installed-inputs.XXXXXX)
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Installed input artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
@@ -10,10 +12,13 @@ limit=$(command -v gtimeout || command -v timeout)
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 mkdir "$tmp/providers" "$tmp/reference"
 for generation in before after; do
- cat > "$tmp/provider.s" <<'ASM'
+ cat > "$tmp/provider.s" <<ASM
 .text
+.globl _mehfn.MehRuntimeDiagnosticsABI$runtime_abi
+_mehfn.MehRuntimeDiagnosticsABI$runtime_abi: mov x0, #$runtime_abi
+ ret
 .globl _mehfn.MehRuntimeABI
-_mehfn.MehRuntimeABI: mov x0, #4
+_mehfn.MehRuntimeABI: mov x0, #$runtime_abi
  ret
 .globl _mehfn.MehCompilerABI
 _mehfn.MehCompilerABI: mov x0, #9
@@ -38,8 +43,11 @@ ASM
  /usr/bin/ld -dylib -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -install_name @rpath/libmeh_runtime.dylib -o "$tmp/reference/$generation.dylib" "$tmp/provider.o" -lSystem
  done
 for generation in before after; do
- cat > "$tmp/std.s" <<'ASM'
+ cat > "$tmp/std.s" <<ASM
 .text
+.globl _meh_std.MehStdDiagnosticsABI$runtime_abi
+_meh_std.MehStdDiagnosticsABI$runtime_abi: mov x0, #$runtime_abi
+ ret
 .globl _meh_std.MehStdABI
 _meh_std.MehStdABI: mov x0, #9
  ret
