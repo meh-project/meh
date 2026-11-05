@@ -6,6 +6,6 @@ stdlib=${2:-$root/stdlib}
 tmp=$(mktemp -d /tmp/meh-amd64-operations.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/unit"
-cp "$root/mehc/amd64_operations.meh" "$root/tests/toolchain/fixtures/amd64_operations_unit.meh" "$tmp/unit/"
+cp "$root/mehc/amd64_operations.meh" "$root/mehc/amd64_local.meh" "$root/tests/toolchain/fixtures/amd64_operations_unit.meh" "$tmp/unit/"
 if ! "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 "$tmp/check"

@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_pipeline_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+tmp=$(mktemp -d /tmp/meh-amd64-pipeline.XXXXXX)
+cleanup() { result=$?; if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'Pipeline artefacts: %s\n' "$tmp" >&2; fi; }
+trap cleanup EXIT
+run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }
+case "$(uname -s):$(uname -m)" in
+	Darwin:*) target=darwin/amd64 ;;
+	Linux:x86_64) target=linux/amd64 ;;
+	*) printf 'An amd64 execution host or Rosetta is required\n' >&2; exit 1 ;;
+esac
+for pipeline in legacy local registers; do
+	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$tmp/$pipeline.o"
+done
+case "$target" in
+	darwin/amd64) run /usr/bin/clang -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
+	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
+esac
+run "$tmp/check"; cat "$tmp/command.log"
+printf 'keep existing output\n' > "$tmp/output.o"
+cp "$tmp/output.o" "$tmp/expected"
+if MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=invalid "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$tmp/output.o" > "$tmp/reject.log" 2>&1; then exit 1; fi
+grep -Fq 'unknown MEH_AMD64_PIPELINE' "$tmp/reject.log"
+cmp "$tmp/output.o" "$tmp/expected"
