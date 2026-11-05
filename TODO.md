@@ -90,12 +90,20 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce remaining mld relocation-resolution and atom-lookup costs:** profile
-  repeated decoding in instruction relocation resolution and trial local
-  atom-lookup reuse after the accepted
-  [common-instruction validation fast path](../meh-docs/audits/mld-instruction-validation-2026-11-05.md).
-  Atom lookup already uses binary search. Preserve validation, mutable-input
-  semantics and paired relocations; require matched timing and memory checks.
+- **Reduce mld per-reference allocation and lookup:** trial resolved-symbol
+  reuse within one relocation application, indexed by unit/symbol, and avoid
+  string allocation keys for ordinary references. The
+  [comparative investigation](../meh-docs/audits/mld-gap-2026-11-05.md) ranks
+  target lookup, instruction resolution and per-byte overlap maps ahead of
+  copying. Atom lookup already uses binary search. Preserve validation,
+  alias/weak selection, paired relocations and mutations between public calls;
+  require matched timing and memory checks. The scan-only trial saves time but
+  is rejected for a repeatable 64 KiB shared-link RSS increase; retain the
+  accepted implementation until a candidate passes both gates.
+- **Prove addend targets before narrowing retention:** conservative addends
+  retain all eligible selected atoms and explain the small programme's extra
+  code. Require a cross-contribution pointer-arithmetic proof before changing
+  those decisions; keep this separate from representation optimisations.
 
 ### Compression
 
