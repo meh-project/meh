@@ -90,13 +90,14 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Avoid redundant sorting during mld input admission:** the
-  [updated profile](../meh-docs/audits/mld-encoded-fixups-2026-11-05.md) records
-  1.92 s in admission; all 805,013 relocation groups in the main compiler object
-  are already descending. Trial a read-only order precheck in
-  `macho.planRelocations`, retaining the unordered path, exact diagnostic order,
-  pair/overlap checks and fresh output ownership. Require differential ordered,
-  permuted and malformed-input coverage plus matched timing/RSS acceptance.
+- **Release CLI-private input acquisitions before mld image linking:** the
+  [updated profile](../meh-docs/audits/mld-canonical-admission-2026-11-05.md)
+  finds 31.36 MB of logical cached input bytes at `LinkImage`. Prove ownership
+  after input/re-export loading and identity work; preserve caller-owned
+  `DarwinCommandWithInputs` caches, snapshots and archive/member-view lifetimes.
+  Require ownership/dependency tests, instrumentation and matched timing/RSS
+  acceptance. Rescreen the per-trace scan cache only with fresh combined gates;
+  its current retry still increases static RSS and remains rejected.
 - **Reduce remaining mld lookup and allocation costs:** reuse the source atom
   already found during relocation application; atom lookup is already binary
   search. Defer cycle-map construction for ordinary definitions, preserving
