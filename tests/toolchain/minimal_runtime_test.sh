@@ -29,8 +29,36 @@ find_tool()
 	fail "LLVM $name not found"
 }
 
+scope=${1:-all}
+case "$scope" in all|arithmetic) ;; *) fail 'usage: minimal_runtime_test.sh [all|arithmetic]';; esac
+
 [ -x "$compiler" ] || fail "compiler not found: $compiler"
 llvm_nm=$(find_tool llvm-nm)
+llvm_opt=$(find_tool opt)
+llvm_llc=$(find_tool llc)
+check_arithmetic_ir()
+{
+	# Checked arithmetic must produce valid IR even when the minimal runtime
+	# supplies diagnostic hooks externally. Include both expressions and stores.
+	cat > "$tmpd/division.meh" <<-'MEH'
+	fn Constant(a:int64) int64 { ret a / 3 }
+	fn Dynamic(a:int64,b:int64) int64 { ret a / b }
+	fn Compound(a:int64,b:int64) int64 { a %= b; ret a }
+	MEH
+	MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm "$compiler" emit-ir "$tmpd/division.meh" --stdlib "$root/stdlib" \
+		--freestanding -T none/arm64 --runtime minimal -o "$tmpd/division.ll" --force >/dev/null \
+		|| fail "could not emit checked division IR"
+	"$llvm_opt" --passes=verify -disable-output "$tmpd/division.ll" \
+		|| fail "checked division IR failed independent verification"
+	"$llvm_llc" -filetype=obj "$tmpd/division.ll" -o "$tmpd/division.o" \
+		|| fail "could not emit checked division object"
+	"$llvm_nm" --undefined-only "$tmpd/division.o" | grep -q 'mehfn.divZero' \
+		|| fail "dynamic division lost its runtime diagnostic hook"
+	echo "minimal arithmetic IR: ok"
+}
+
+check_arithmetic_ir
+if [ "$scope" = arithmetic ]; then exit 0; fi
 llvm_objdump=$(find_tool llvm-objdump)
 fixture="$root/tests/toolchain/fixtures/freestanding/minimal_objects.meh"
 linker_script="$root/tests/toolchain/fixtures/freestanding/kernel_minimal.ld"
@@ -47,6 +75,7 @@ grep -q '@Point_dealloc' "$tmpd/minimal.ll" || fail "plain struct deallocator lo
 if grep -q 'mehfn.weak' "$tmpd/minimal.ll"; then
 	fail "minimal object IR depends on weak-reference hooks"
 fi
+
 
 MEH_CACHE_DIR="$tmpd/build-cache" "$compiler" build "$fixture" --stdlib "$root/stdlib" \
 	--freestanding -T none/arm64 --runtime minimal --linker-script "$linker_script" \
