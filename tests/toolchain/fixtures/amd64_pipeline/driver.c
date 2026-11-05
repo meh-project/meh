@@ -44,8 +44,10 @@ int main(void)
 	uint64_t nan_bits=UINT64_C(0x7ff0000000000001); double snan; memcpy(&snan,&nan_bits,8);
 	const double values[]={0.0,-0.0,1.0,-1.0,0x1.000001p0,0x1p-1074,0x1p1023,INFINITY,-INFINITY,NAN,snan};
 	const int modes[]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};
+	unsigned tested_modes=0;
 	for (unsigned m=0;m<sizeof modes/sizeof *modes;m++) {
 		if (fesetround(modes[m])) continue;
+		tested_modes++;
 		for (unsigned i=0;i<sizeof values/sizeof *values;i++) {
 			double a=values[i]; FP_SAME(FPCallConstants,(a)); FP_SAME(FPPressure,(a)); FP_SAME(FPAcross,(a)); FP_SAME(FPCycle,(a,0.5,0.25,0.125));
 			for (unsigned j=0;j<sizeof values/sizeof *values;j++) {
@@ -53,8 +55,9 @@ int main(void)
 			}
 		}
 	}
+	if (!tested_modes) return fail("no supported rounding modes tested");
 	#ifdef PIPELINE_INTERPOSITION
 	ORDER(legacy); ORDER(local); ORDER(registers);
 #endif
-	fesetround(FE_TONEAREST); puts("AMD64 pipeline differential results and FP exception flags passed"); return 0;
+	fesetround(FE_TONEAREST); printf("AMD64 pipeline differential results and FP exception flags passed (%u rounding modes)\n",tested_modes); return 0;
 }

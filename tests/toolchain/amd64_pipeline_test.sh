@@ -24,6 +24,15 @@ run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=lo
 cp "$tmp/local.o" "$tmp/expected-local.o"
 run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=registers MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt size --force -o "$tmp/local.o"
 cmp "$tmp/local.o" "$tmp/expected-local.o"
+for policy in none debug balanced speed size aggressive; do
+	expected=registers
+	case "$policy" in none|debug) expected=legacy;; size) expected=local;; esac
+	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$expected" MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt "$policy" --force -o "$tmp/policy.o"
+	cp "$tmp/policy.o" "$tmp/expected-policy.o"
+	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE= MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt "$policy" --force -o "$tmp/policy.o"
+	cmp "$tmp/policy.o" "$tmp/expected-policy.o"
+done
+printf 'AMD64 pipeline policy defaults and override controls passed\n'
 case "$target" in
 	darwin/amd64) run /usr/bin/clang -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
 	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
