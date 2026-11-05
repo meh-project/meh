@@ -1,0 +1,114 @@
+@mod mehc
+@dot compiler
+@inc amd64
+@inc amd64obj
+
+fn amd64RankHomes(f:AMD64ScalarFunction, p:AMD64Promotion)
+{
+	scores = new(map[int64]int64)
+	for slot = 1; slot < len(f.homeTypes); slot += 1
+	{
+		cost = int64(0); if slot <= len(f.sig.params) { cost = 1 }
+		for index, op = f.operations
+		{
+			if index < f.prologueEnd { continue }
+			if op.unknown { ret }
+			if op.home == slot { scores[slot] += op.weight }
+			if amd64Opcode(op) == amd64.CALL and (op.homeOut & (uint64(1) << slot)) != 0 { cost += 2 * op.weight }
+		}
+		scores[slot] -= cost
+	}
+	for
+	{
+		best = int64(0); benefit = int64(0)
+		for slot = 1; slot < len(f.homeTypes); slot += 1
+		{
+			if scores[slot] > benefit and amd64FreeBank(p,f.homeTypes[slot].kind == TK.Float) >= 0 { best = slot; benefit = scores[slot] }
+		}
+		if best == 0 { break }
+		bank = amd64FreeBank(p,f.homeTypes[best].kind == TK.Float); p.homes[best] = bank; p.used |= uint64(1) << bank; scores[best] = 0
+	}
+}
+fn amd64RankLiterals(f:AMD64ScalarFunction, p:AMD64Promotion)
+{
+	scores = new(map[int64]int64); order = new([]int64); callCost = int64(0)
+	for op = f.operations
+	{
+		if op.unknown { ret }
+		if amd64Opcode(op) == amd64.CALL { callCost += 2 * op.weight }
+		if !op.literal or amd64Opcode(op) != amd64.MOVImm { continue }
+		value = op.item.instruction.immediate
+		if scores[value] == 0 { append(order,value) }; scores[value] += op.weight
+	}
+	for
+	{
+		best = int64(-1); benefit = 2 + callCost
+		for index, value = order { if scores[value] > benefit { best = index; benefit = scores[value] } }
+		if best < 0 { break }; bank = amd64FreeBank(p,true); if bank < 0 { break }
+		value = order[best]; p.literals[value] = bank; append(p.literalOrder,value); p.used |= uint64(1) << bank; scores[value] = 0
+	}
+}
+fn amd64MaterialiseLiteral(output:[]AMD64Operation, value:int64, bank:int64, source:AMD64Operation)
+{
+	i = new amd64.Instruction; i.opcode = amd64.MOVImm; i.destination = amd64.GPR(11,64); i.immediate = value
+	append(output,amd64NewOperation(i,source)); append(output,amd64NewOperation(amd64MoveInstruction(bank,11),source))
+}
+
+// Parameter homes are canonical before initialisation. Locals retain their
+// original stores. Live call spills reuse the accepted frame, before ABI writes.
+fn amd64PromoteHomes(f:AMD64ScalarFunction) AMD64Promotion
+{
+	p = new AMD64Promotion; amd64AnalyseOperations(f); amd64RankHomes(f,p); amd64RankLiterals(f,p)
+	calls = new(map[int64]AMD64Operation)
+	for op = f.operations { if amd64Opcode(op) == amd64.CALL { calls[op.region] = op } }
+	bodyStart = f.prologueEnd; output = new([]AMD64Operation); placed = new(map[int64]bool)
+	for index, op = f.operations
+	{
+		if index == bodyStart
+		{
+			for slot = 1; slot <= len(f.sig.params); slot += 1
+			{
+				bank, ok = p.homes[slot]; if ok { append(output,amd64PromotionHome(slot,bank,false,op)) }
+			}
+			for value = p.literalOrder { amd64MaterialiseLiteral(output,value,p.literals[value],op) }
+			f.prologueEnd = len(output)
+		}
+		call = calls[op.region]
+		if op.purpose == 3 and call != nil and !placed[op.region]
+		{
+			for slot = 1; slot < len(f.homeTypes); slot += 1
+			{
+				bank, ok = p.homes[slot]
+				if ok and (call.homeOut & (uint64(1) << slot)) != 0 { append(output,amd64PromotionHome(slot,bank,true,op)) }
+			}
+			placed[op.region] = true
+		}
+		i = op.item.instruction
+		if index >= bodyStart and op.home > 0 and op.home < len(f.homeTypes) and i != nil
+		{
+			bank, ok = p.homes[op.home]
+			if ok and (i.opcode == amd64.MOVLoad or i.opcode == amd64.MOVStore)
+			{
+				d = i.destination.number; source = bank
+				if i.opcode == amd64.MOVStore { source = d; d = bank }
+				amd64Replace(op,amd64MoveInstruction(d,source)); op.home = 0; amd64Effects(op)
+			}
+		}
+		if op.literal and amd64Opcode(op) == amd64.MOVImm
+		{
+			bank, ok = p.literals[op.item.instruction.immediate]
+			if ok { amd64Replace(op,amd64MoveInstruction(op.item.instruction.destination.number,bank)) }
+		}
+		append(output,op)
+		if amd64Opcode(op) == amd64.CALL
+		{
+			for slot = 1; slot < len(f.homeTypes); slot += 1
+			{
+				bank, ok = p.homes[slot]
+				if ok and (op.homeOut & (uint64(1) << slot)) != 0 { append(output,amd64PromotionHome(slot,bank,false,op)) }
+			}
+			for value = p.literalOrder { amd64MaterialiseLiteral(output,value,p.literals[value],op) }
+		}
+	}
+	f.operations = output; ret p
+}

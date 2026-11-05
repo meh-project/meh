@@ -1,0 +1,136 @@
+@mod mehc
+@inc amd64
+
+fn amd64Location(r:amd64.Register) int64
+{
+	if r.kind == amd64.RegisterXMM { ret 16 + r.number }; ret r.number
+}
+fn amd64View(location:int64) amd64.Register
+{
+	if location >= 16 { ret amd64.XMM(location - 16) }; ret amd64.GPR(location,64)
+}
+fn amd64BitCopy(op:AMD64Operation) bool
+{
+	i = op.item.instruction; if i == nil or i.memory != nil { ret false }
+	if i.opcode == amd64.MOVQToXMM or i.opcode == amd64.MOVQFromXMM or i.opcode == amd64.MOVSDReg { ret true }
+	ret i.opcode == amd64.MOVReg and i.destination.width == 64 and i.source.width == 64
+}
+
+// Track equal low 64-bit values only inside a block. Clearing upper XMM bits
+// can become a preserving copy only when those bits are dead on all successors.
+fn amd64ForwardCopies(f:AMD64ScalarFunction)
+{
+	amd64AnalyseOperations(f); versions = new(map[int64]int64); serial = int64(100); block = int64(-1)
+	for index, op = f.operations
+	{
+		if index < f.prologueEnd { continue }
+		if op.block != block { versions = new(map[int64]int64); block = op.block }
+		for location = 0; location < 32; location += 1 { if versions[location] == 0 { serial += 1; versions[location] = serial } }
+		i = op.item.instruction; if i == nil { continue }; fresh = amd64CopyInstruction(i)
+		if amd64BitCopy(op)
+		{
+			d = amd64Location(i.destination); s = amd64Location(i.source); value = versions[s]
+			best = s
+			for candidate = 0; candidate < 32; candidate += 1
+			{
+				if versions[candidate] != value { continue }
+				// Prefer a same-bank copy, then a resident binding/literal.
+				if (candidate >= 16) == (d >= 16) { best = candidate; if candidate >= 18 or candidate == 6 or candidate == 7 or candidate == 8 or candidate == 9 { break } }
+			}
+			if d >= 16 and best >= 16 and i.opcode == amd64.MOVQToXMM and (op.liveOut & (uint64(1) << (d + 16))) != 0 { best = s }
+			fresh = amd64MoveInstruction(d,best); amd64Replace(op,fresh)
+			versions[d] = value
+		}
+		else
+		{
+			// SSE destructive operations may read an equivalent resident source.
+			if i.source != nil and i.source.kind == amd64.RegisterXMM and i.opcode >= amd64.ADDSD and i.opcode <= amd64.UCOMISD
+			{
+				s = amd64Location(i.source)
+				for candidate = 18; candidate < 31; candidate += 1 { if versions[candidate] == versions[s] { fresh.source = amd64View(candidate); break } }
+				amd64Replace(op,fresh)
+			}
+			for location = 0; location < 32; location += 1
+			{
+				if ((op.defines | op.clobbers) & (uint64(1) << location)) != 0 { serial += 1; versions[location] = serial }
+			}
+		}
+		if op.unknown or i.opcode == amd64.CALL { versions = new(map[int64]int64) }
+	}
+}
+
+// Coalesce a destructive scratch computation ending in a copy back to its
+// source. No other access to the source may occur in that interval. Implicit
+// register effects and upper XMM observations reject the entire window.
+fn amd64CoalesceCopies(f:AMD64ScalarFunction) bool
+{
+	amd64AnalyseOperations(f)
+	for start = f.prologueEnd; start < len(f.operations); start += 1
+	{
+		first = f.operations[start]; if !amd64BitCopy(first) { continue }
+		i = first.item.instruction; d = amd64Location(i.destination); s = amd64Location(i.source)
+		if d == s or (d >= 16) != (s >= 16) or d == 4 or d == 5 or s == 4 or s == 5 { continue }
+		mask = uint64(1) << s; dm = uint64(1) << d; upper = uint64(0)
+		if d >= 16 { upper = (mask | dm) << 16 }
+		if (first.liveOut & (mask | upper)) != 0 { continue }
+		end = start + 1
+		for end < len(f.operations)
+		{
+			op = f.operations[end]; current = op.item.instruction
+			if op.block != first.block or op.unknown or current == nil or amd64Opcode(op) == amd64.CALL or (op.liveOut & upper) != 0 { break }
+			if amd64BitCopy(op) and amd64Location(current.destination) == s and amd64Location(current.source) == d and (op.liveOut & dm) == 0
+			{
+				// All intervening references to d must be explicit full views.
+				for index = start; index <= end; index += 1
+				{
+					entry = f.operations[index]; fresh = amd64CopyInstruction(entry.item.instruction)
+					if fresh.destination != nil and amd64Location(fresh.destination) == d { fresh.destination = amd64View(s) }
+					if fresh.source != nil and amd64Location(fresh.source) == d { fresh.source = amd64View(s) }
+					amd64Replace(entry,fresh)
+				}
+				ret true
+			}
+			if ((op.uses | op.defines) & mask) != 0 { break }
+			if (op.defines & dm) != 0 and (op.uses & dm) == 0 { break }
+			if ((op.uses | op.defines) & dm) != 0
+			{
+				explicit = false
+				if current.destination != nil and amd64Location(current.destination) == d
+				{
+					if d < 16 and current.destination.width != 64 { break }; explicit = true
+				}
+				if current.source != nil and amd64Location(current.source) == d
+				{
+					if d < 16 and current.source.width != 64 { break }; explicit = true
+				}
+				if !explicit or current.opcode == amd64.DIVReg or current.opcode == amd64.IDIVReg or current.opcode == amd64.CQO or current.opcode == amd64.RET { break }
+			}
+			end += 1
+		}
+	}
+	ret false
+}
+fn amd64RemoveSelfCopies(f:AMD64ScalarFunction)
+{
+	amd64AnalyseOperations(f); output = new([]AMD64Operation)
+	for index, op = f.operations
+	{
+		if index >= f.prologueEnd and amd64BitCopy(op)
+		{
+			i = op.item.instruction
+			if amd64Location(i.destination) == amd64Location(i.source) { continue }
+		}
+		append(output,op)
+	}
+	f.operations = output
+}
+fn amd64OptimiseRegisters(f:AMD64ScalarFunction)
+{
+	p = amd64PromoteHomes(f); amd64RegisterTemporaries(f,p)
+	for pass = 0; pass < 8; pass += 1
+	{
+		amd64ForwardCopies(f); amd64RemoveSelfCopies(f); amd64OptimiseLocal(f)
+		if !amd64CoalesceCopies(f) { break }; amd64RemoveSelfCopies(f)
+	}
+	amd64OptimiseLocal(f); amd64AnalyseOperations(f); amd64LocalItems(f)
+}
