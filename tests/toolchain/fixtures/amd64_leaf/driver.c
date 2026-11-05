@@ -61,6 +61,21 @@ FN(int64_t, CallCondition, (bool));
 FN(uint64_t, CallEightOdd, (uint64_t));
 FN(uint64_t, CallEightPending, (uint64_t));
 FN(uint64_t, CallOrder, (void));
+FN(int64_t, NarrowI8, (int64_t));
+FN(int64_t, NarrowI16, (int64_t));
+FN(int64_t, NarrowI32, (int64_t));
+FN(uint64_t, NarrowU8, (uint64_t));
+FN(uint64_t, NarrowU16, (uint64_t));
+FN(uint64_t, NarrowU32, (uint64_t));
+FN(int64_t, WrapSigned, (int64_t));
+FN(uint64_t, WrapUnsigned, (uint64_t));
+FN(uint64_t, NarrowReturn, (uint64_t, uint64_t));
+FN(uint64_t, WideIntermediate, (uint64_t, uint64_t));
+FN(uint64_t, NarrowCall, (uint64_t, uint64_t));
+FN(int64_t, NarrowEight, (int64_t, int64_t, int64_t, uint64_t, uint64_t, uint64_t, int64_t, uint64_t));
+FN(uint64_t, NarrowLoop, (void));
+FN(uint64_t, NarrowRange, (void));
+FN(int64_t, DiscardCast, (int64_t));
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "amd64 leaf failed: %s, line %d\n", #x, __LINE__); return 1; } } while (0)
 
 int main(void)
@@ -124,6 +139,24 @@ int main(void)
 		if (limit >= 0) CHECK(Numeric(limit) == 0);
 	}
 	CHECK(LoopShadow(10000) == 50095000);
+	const uint64_t narrow_values[] = {0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536,
+		UINT64_C(0x7fffffff), UINT64_C(0x80000000), UINT64_C(0xffffffff),
+		UINT64_C(0x123456789abcdef0), UINT64_MAX};
+	for (unsigned i = 0; i < sizeof narrow_values / sizeof narrow_values[0]; i++) {
+		uint64_t value = narrow_values[i];
+		int64_t s8 = (int64_t)(value & 255) - ((value & 128) ? 256 : 0);
+		int64_t s16 = (int64_t)(value & 65535) - ((value & 32768) ? 65536 : 0);
+		int64_t s32 = (int64_t)(value & UINT64_C(0xffffffff)) - ((value & UINT64_C(0x80000000)) ? INT64_C(4294967296) : 0);
+		CHECK(NarrowI8((int64_t)value) == s8); CHECK(NarrowI16((int64_t)value) == s16);
+		CHECK(NarrowI32((int64_t)value) == s32);
+		CHECK(NarrowU8(value) == (value & 255)); CHECK(NarrowU16(value) == (value & 65535));
+		CHECK(NarrowU32(value) == (value & UINT64_C(0xffffffff)));
+	}
+	CHECK(WrapSigned(120) == -116); CHECK(WrapUnsigned(250) == 14);
+	CHECK(NarrowReturn(250, 250) == 244); CHECK(WideIntermediate(250, 250) == 500);
+	CHECK(NarrowCall(250, 250) == 500);
+	CHECK(NarrowEight(-5, -32000, -2000000000, 250, 65000, UINT64_C(4000000000), -7, 65535) == INT64_C(2000098773));
+	CHECK(NarrowLoop() == 1521); CHECK(NarrowRange() == 1515); CHECK(DiscardCast(-257) == -257);
 	CHECK(UnsignedRange(UINT64_MAX - 2, UINT64_MAX) == UINT64_MAX - 5);
 	CHECK(UnsignedRange(10, 9) == 0); CHECK(UnsignedRange(0, 10) == 55);
 	CHECK(UnsignedRange(UINT64_MAX, 0) == 0);

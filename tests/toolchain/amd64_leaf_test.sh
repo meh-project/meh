@@ -87,10 +87,8 @@ reject 'generated call chain exceeds the scalar stack bound'
 grep -Fq 'main.meh:2:1: error: amd64-native:' "$tmp/reject.log"
 printf 'extern fn foreign(a:int64) int64\nfn Exported(a:int64) int64 { unsafe { ret foreign(a) } }\n' > "$tmp/main.meh"
 reject 'direct calls require a local declared scalar function'
-printf 'fn int64(a:int64) int64 { ret a + 100 }\nfn Exported(a:int64) int64 { ret int64(a) }\n' > "$tmp/main.meh"
-reject 'direct calls require a local declared scalar function'
 printf 'fn Exported(a:float64) float64 { ret a }\n' > "$tmp/main.meh"
-reject 'parameter requires bool, int64 or uint64'
+reject 'parameter requires a Boolean or integer'
 printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64,h:int64,i:int64) int64 { ret i }\n' > "$tmp/main.meh"
 reject 'unsupported scalar function signature'
 printf 'fn Exported(a:int64) int64 { defer { _ = a }; ret a }\n' > "$tmp/main.meh"
