@@ -1,0 +1,285 @@
+@mod reloccheck
+@inc macho
+@dot macho
+@inc sort
+
+// Freeze the original map/sort planner and record validation as an oracle.
+fn planDiagnostic(message:string) error { ret error("macho: " + message) }
+fn planZeroFill(s:Section) bool { kind = s.flags & 255; ret kind == 1 or kind == 12 or kind == 18 }
+fn referenceInstructionCheck(s:Section, r:Relocation) error
+{
+	word = uint32(0)
+	for i = 0; i < 4; i += 1 { word |= uint32(s.data[r.offset + i]) << uint32(i * 8) }
+	message = instructionDiagnostic(word, r.kind)
+	if len(message) != 0 { ret error(message) }
+	ret nil
+}
+
+fn validateRelocation(o:Object, s:Section, r:Relocation) error
+{
+	if r == nil { ret planDiagnostic("nil relocation") }
+	if r.kind < RelocUnsigned or r.kind > RelocAddend or r.length < 2 or r.length > 3 { ret planDiagnostic("unsupported ARM64 relocation type or length") }
+	if planZeroFill(s) or r.offset < 0 or r.offset > 0x7fffffff or r.offset > len(s.data) or (int64(1) << r.length) > len(s.data) - r.offset
+	{
+		ret planDiagnostic("relocation outside file-backed section")
+	}
+	if r.kind == RelocAddend
+	{
+		if r.external or r.pcRelative or r.length != 2 or r.target < -8388608 or r.target > 8388607 { ret planDiagnostic("invalid ADDEND relocation fields") }
+		ret nil
+	}
+	if r.external
+	{
+		if r.target < 0 or r.target >= len(o.symbols) or r.target > 0xffffff { ret planDiagnostic("relocation symbol index out of range") }
+	}
+	else if r.kind != RelocUnsigned or r.target < 0 or r.target > len(o.sections) { ret planDiagnostic("invalid local relocation target") }
+	if r.kind == RelocUnsigned or r.kind == RelocSubtractor
+	{
+		if r.pcRelative { ret planDiagnostic("pointer/subtractor relocation cannot be PC-relative") }
+		ret nil
+	}
+	if r.kind == RelocPointerToGOT
+	{
+		if r.pcRelative and r.length == 2 { ret nil }
+		ret planDiagnostic("invalid pointer-to-GOT relocation shape")
+	}
+	page = r.kind == RelocPage21 or r.kind == RelocGOTPage21 or r.kind == RelocTLVPPage21
+	if r.length != 2 or r.pcRelative != (page or r.kind == RelocBranch26) { ret planDiagnostic("invalid instruction relocation shape") }
+	if r.offset % 4 != 0 { ret planDiagnostic("unaligned instruction relocation") }
+	ret referenceInstructionCheck(s, r)
+}
+
+fn referenceRelocationPlan(o:Object, s:Section) []Relocation, error
+{
+	if len(s.relocations) > MaxObjectBytes / 8 { ret nil, planDiagnostic("relocation count exceeds limit") }
+	addresses = new([]int64)
+	groups = new(map[int64]int64)
+	for index = 0; index < len(s.relocations); index += 1
+	{
+		r = s.relocations[index]
+		err = validateRelocation(o, s, r)
+		if err != nil { ret nil, err }
+		firstIndex = index
+		if r.kind == RelocSubtractor or r.kind == RelocAddend
+		{
+			if index + 1 >= len(s.relocations) { ret nil, planDiagnostic("unpaired relocation") }
+			next = s.relocations[index + 1]
+			err = validateRelocation(o, s, next)
+			if err != nil { ret nil, err }
+			if next.offset != r.offset or next.length != r.length { ret nil, planDiagnostic("relocation pair fields disagree") }
+			if r.kind == RelocSubtractor and next.kind != RelocUnsigned { ret nil, planDiagnostic("SUBTRACTOR must precede UNSIGNED") }
+			if r.kind == RelocAddend and next.kind != RelocBranch26 and next.kind != RelocPage21 and next.kind != RelocPageOff12 { ret nil, planDiagnostic("ADDEND must precede branch/page relocation") }
+			index += 1
+		}
+		_, duplicate = groups[r.offset]
+		if duplicate { ret nil, planDiagnostic("overlapping relocation fields") }
+		groups[r.offset] = firstIndex
+		append(addresses, r.offset)
+	}
+	// Sort numeric addresses and emit whole groups in descending order, so
+	// pairs stay adjacent. Inputs are never sorted in place.
+	sort.RadixSort(addresses)
+	ordered = new([]Relocation)
+	previous = int64(-1)
+	for index = len(addresses) - 1; index >= 0; index -= 1
+	{
+		firstIndex = groups[addresses[index]]
+		r = s.relocations[firstIndex]
+		if previous >= 0 and r.offset + (int64(1) << r.length) > previous { ret nil, planDiagnostic("overlapping relocation fields") }
+		previous = r.offset
+		append(ordered, r)
+		if r.kind == RelocSubtractor or r.kind == RelocAddend { append(ordered, s.relocations[firstIndex + 1]) }
+	}
+	ret ordered, nil
+}
+
+fn planningRelocation(offset:int64, kind:int64, length:int64) Relocation
+{
+	r = new Relocation; r.offset = offset; r.kind = kind; r.length = length
+	r.external = kind != RelocAddend; r.pcRelative = kind == RelocBranch26
+	if kind == RelocAddend { r.target = 4 }
+	ret r
+}
+
+fn planningObject(order:[]int64) Object
+{
+	o = new Object; s = new Section("__DATA", "__data"); s.data = bytes(96); s.alignment = 3
+	s.data[3] = byte(0x14); append(o.sections, s)
+	symbol = new Symbol; symbol.name = "_target"; symbol.external = true; append(o.symbols, symbol)
+	groups = new([][]Relocation)
+	append(groups, [planningRelocation(64, RelocUnsigned, 3)])
+	append(groups, [planningRelocation(32, RelocUnsigned, 2)])
+	append(groups, [planningRelocation(16, RelocSubtractor, 3), planningRelocation(16, RelocUnsigned, 3)])
+	append(groups, [planningRelocation(0, RelocAddend, 2), planningRelocation(0, RelocBranch26, 2)])
+	for group = order { for r = groups[group] { append(s.relocations, r) } }
+	ret o
+}
+
+fn comparePlanning(o:Object, context:string)
+{
+	s = o.sections[0]; saved = new([]Relocation); for r = s.relocations { append(saved, r) }
+	expected, expectedError = referenceRelocationPlan(o, s)
+	data, actualError = macho.EncodeARM64(o)
+	expectedText = ""; if expectedError != nil { expectedText = expectedError.str() }
+	actualText = ""; if actualError != nil { actualText = actualError.str() }
+	require(expectedText == actualText, context + ": expected '" + expectedText + "', got '" + actualText + "'")
+	require(len(saved) == len(s.relocations), context + ": input length changed")
+	for index, r = saved { require(r == s.relocations[index], context + ": input order changed") }
+	if expectedError != nil { require(data == nil, context + ": failed encoding returned bytes"); ret }
+	decoded, decodeError = macho.DecodeARM64(data); require(decodeError == nil, context + ": decode successful encoding")
+	actual = decoded.sections[0].relocations
+	require(len(actual) == len(expected), context + ": planned record count")
+	for index, r = expected
+	{
+		next = actual[index]
+		require(r.offset == next.offset and r.kind == next.kind and r.length == next.length and r.external == next.external and r.pcRelative == next.pcRelative and r.target == next.target, context + ": planned record fields/order")
+	}
+	second, secondError = macho.EncodeARM64(o)
+	require(secondError == nil and len(second) == len(data), context + ": repeat encoding")
+	for index, value = data { require(second[index] == value, context + ": repeat encoding bytes") }
+}
+
+// CheckPlanning compares the original planner with canonical and unordered
+// public encoding/decoding, including competing validation errors.
+fn CheckPlanning()
+{
+	checks = int64(0)
+	for a = 0; a < 4; a += 1
+	{
+		for b = 0; b < 4; b += 1
+		{
+			if a == b { continue }
+			for c = 0; c < 4; c += 1
+			{
+				if c == a or c == b { continue }
+				for d = 0; d < 4; d += 1
+				{
+					if d == a or d == b or d == c { continue }
+					comparePlanning(planningObject([a,b,c,d]), "group permutation " + checks.str()); checks += 1
+				}
+			}
+		}
+	}
+	for order = [[0,1,2,3], [3,2,1,0], [1,3,0,2]]
+	{
+		for slot = 0; slot < 6; slot += 1
+		{
+			for field = 0; field < 24; field += 1
+			{
+				o = planningObject(order); s = o.sections[0]; r = s.relocations[slot]
+				if field == 0 { s.relocations[slot] = nil }
+				if field == 1 { r.offset = -1 }
+				if field == 2 { r.offset = 0x80000000 }
+				if field == 3 { r.offset = 95 }
+				if field == 4 { r.offset = 96 }
+				if field == 5 { r.offset = 65 }
+				if field == 6 { r.length = 1 }
+				if field == 7 { r.length = 4 }
+				if field == 8 { r.kind = -1 }
+				if field == 9 { r.kind = 11 }
+				if field == 10 { r.target = -1 }
+				if field == 11 { r.target = 0x1000000 }
+				if field == 12 { r.external = false }
+				if field == 13 { r.pcRelative = !r.pcRelative }
+				if field == 14 { r.kind = RelocSubtractor }
+				if field == 15 { r.kind = RelocAddend; r.length = 2; r.target = 0; r.external = false; r.pcRelative = false }
+				if field == 16 { r.kind = RelocUnsigned }
+				if field == 17 { r.offset = 0 }
+				if field == 18 { r.offset = 16 }
+				if field == 19 { r.offset = 20 }
+				if field == 20 { r.length = 2 }
+				if field == 21 { r.target = 8388608 }
+				if field == 22 { r.offset = 63 }
+				if field == 23 { r.target = 1 }
+				comparePlanning(o, "record mutation " + checks.str()); checks += 1
+			}
+		}
+	}
+	for firstWidth = [2,3]
+	{
+		for secondWidth = [2,3]
+		{
+			for distance = -8; distance <= 8; distance += 1
+			{
+				o = planningObject(new([]int64)); s = o.sections[0]
+				append(s.relocations, planningRelocation(32 + distance, RelocUnsigned, firstWidth))
+				append(s.relocations, planningRelocation(32, RelocUnsigned, secondWidth))
+				comparePlanning(o, "overlap/adjacency " + checks.str()); checks += 1
+			}
+		}
+	}
+	// A partial overlap must wait for later record validation; an exact
+	// duplicate is diagnosed before a later malformed record.
+	for duplicate = [false,true]
+	{
+		for invalid = [false,true]
+		{
+			o = planningObject(new([]int64)); s = o.sections[0]; offset = int64(60); if duplicate { offset = 64 }
+			append(s.relocations, planningRelocation(64, RelocUnsigned, 3))
+			append(s.relocations, planningRelocation(offset, RelocUnsigned, 3))
+			last = planningRelocation(0, RelocUnsigned, 3); if invalid { last.length = 1 }; append(s.relocations, last)
+			comparePlanning(o, "competing errors " + checks.str()); checks += 1
+		}
+	}
+	empty = planningObject(new([]int64)); comparePlanning(empty, "empty input"); checks += 1
+	mutated = planningObject([0]); comparePlanning(mutated, "before mutation")
+	mutated.sections[0].relocations[0].offset = 32; comparePlanning(mutated, "after mutation"); checks += 2
+	checkPlanningDecode()
+	println("Mach-O relocation planning: " + checks.str() + " differential cases passed")
+}
+
+fn checkPlanningDecode()
+{
+	template, e = macho.EncodeARM64(planningObject([0,1,2,3])); require(e == nil, "wire planning template")
+	table = U32(template, 160); checks = int64(0)
+	for order = [[0,1,2,3], [3,2,1,0], [1,3,0,2]]
+	{
+		for slot = 0; slot < 6; slot += 1
+		{
+			for field = 0; field < 12; field += 1
+			{
+				o = planningObject(order); s = o.sections[0]; changed = s.relocations[slot]
+				if field == 1 { changed.offset = 96 }
+				if field == 2 { changed.offset = 64 }
+				if field == 3 { changed.length = 0 }
+				if field == 4 { changed.length = 1 }
+				if field == 5 { changed.pcRelative = !changed.pcRelative }
+				if field == 6 { changed.external = !changed.external }
+				if field == 7 { changed.target = 1 }
+				if field == 8 { changed.kind = 11 }
+				if field == 9 { changed.kind = RelocAddend; changed.length = 2; changed.target = -8388608; changed.external = false; changed.pcRelative = false }
+				if field == 10 { changed.kind = RelocSubtractor }
+				if field == 11 { changed.offset = 60 }
+				data = bytes(len(template)); for i, value = template { data[i] = value }
+				for i, r = s.relocations
+				{
+					info = (r.target & 0xffffff) | (r.length << 25) | (r.kind << 28)
+					if r.pcRelative { info |= 1 << 24 }; if r.external { info |= 1 << 27 }
+					for b = 0; b < 4; b += 1
+					{
+						data[table + i * 8 + b] = byte((r.offset >> (8 * b)) & 255)
+						data[table + i * 8 + 4 + b] = byte((info >> (8 * b)) & 255)
+					}
+				}
+				_, expectedError = referenceRelocationPlan(o, s)
+				decoded, actualError = macho.DecodeARM64(data)
+				expectedText = ""; if expectedError != nil { expectedText = expectedError.str() }
+				actualText = ""; if actualError != nil { actualText = actualError.str() }
+				context = "wire mutation " + checks.str()
+				require(expectedText == actualText, context + ": expected '" + expectedText + "', got '" + actualText + "'")
+				if expectedError == nil
+				{
+					actual = decoded.sections[0].relocations; require(len(actual) == len(s.relocations), context + ": record count")
+					for i, r = s.relocations
+					{
+						next = actual[i]
+						require(r.offset == next.offset and r.kind == next.kind and r.length == next.length and r.external == next.external and r.pcRelative == next.pcRelative and r.target == next.target, context + ": decoder preserves original record order and fields")
+					}
+				}
+				else { require(decoded == nil, context + ": failed decoder returned an object") }
+				checks += 1
+			}
+		}
+	}
+	println("Mach-O relocation decoding: " + checks.str() + " differential wire cases passed")
+}
