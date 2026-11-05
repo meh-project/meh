@@ -10,6 +10,47 @@ fn atomUnit(path:string) macholink.Unit, error
 	ret macholink.DecodeUnit(path, data)
 }
 
+fn testConservativeWeakAliasReferences(t:test.Tester)
+{
+	units = new([]macholink.Unit)
+	for index = 0; index < 2; index += 1
+	{
+		input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+		section = new macho.Section("__DATA", "__data"); section.data = bytes(16); append(input.sections, section)
+		weak = new macho.Symbol; weak.name = "_weak"; weak.kind = macho.SymbolSection; weak.section = 1
+		weak.external = true; weak.descriptor = macho.SymbolWeakDefinition; append(input.symbols, weak)
+		if index == 1
+		{
+			alias = new macho.Symbol; alias.name = "_alias"; alias.kind = macho.SymbolSection; alias.section = 1; alias.external = true
+			append(input.symbols, alias)
+			root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.value = 8; root.external = true
+			append(input.symbols, root)
+			pointer = new macho.Relocation; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.offset = 8; pointer.external = true
+			append(section.relocations, pointer); section.data[8] = byte(4)
+		}
+		append(units, new macholink.Unit(index.str(), input))
+	}
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	loser = partition.symbols[1][0]
+	for aliasReference = [false, true, false]
+	{
+		roots = ["_root"]; if aliasReference { append(roots, "_alias") }
+		reach, e = macholink.TraceAtoms(units, partition, resolution, roots); if e != nil { t.fail(e.str()); ret }
+		t.expect(reach.live[partition.symbols[0][0]], "addended weak reference retains the selected definition")
+		t.expect(reach.live[loser] == aliasReference, "conservative marking skips losing weak bodies while explicit aliases retain them")
+	}
+	// The root queues the first all-atom scan before its selected target is
+	// visited. That target then explicitly references the losing body's alias.
+	pointer = new macho.Relocation; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.external = true
+	alias = new macho.Symbol; alias.name = "_alias"; alias.external = true; alias.kind = macho.SymbolUndefined
+	append(units[0].object.symbols, alias); pointer.target = 1; append(units[0].object.sections[0].relocations, pointer)
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(reach.live[partition.symbols[1][0]], "explicit alias references still retain losing bodies after conservative scanning")
+}
+
 fn testAtomPartitions(t:test.Tester)
 {
 	dir = os.Envstr("MEH_MACHO_ATOM_DIR", "")
@@ -242,6 +283,14 @@ fn testAtomReachabilityEdges(t:test.Tester)
 	section.data[0] = byte(40)
 	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
 	t.expect(result.live[partition.symbols[0][2]], "out-of-section local addend retains all atoms")
+	localAgain = new macho.Relocation; localAgain.kind = macho.RelocUnsigned; localAgain.length = 3; localAgain.target = 1; localAgain.offset = 8
+	section.data[8] = byte(40); append(section.relocations, localAgain)
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(result.live[partition.symbols[0][2]], "repeated unusual local addends retain all atoms")
+	section.relocations = [local]; section.data[8] = byte(0); section.data[0] = byte(8)
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(!result.live[partition.symbols[0][2]], "local addend mutation resets conservative retention between calls")
+	section.data[0] = byte(40)
 	_, outside = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, new(map[string]uint64), new macholink.RelocationAllocations)
 	t.expect(outside != nil, "out-of-section local relocation is rejected")
 	section.data[0] = byte(0); section.relocations = new([]macho.Relocation)
@@ -254,6 +303,14 @@ fn testAtomReachabilityEdges(t:test.Tester)
 	addend.target = 4
 	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
 	t.expect(result.live[partition.symbols[0][2]], "external addend retains all atoms conservatively")
+	backAddend = new macho.Relocation; backAddend.offset = 8; backAddend.kind = macho.RelocAddend; backAddend.length = 2; backAddend.target = 4
+	section.relocations = [addend, branch, backAddend, back]
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(result.live[partition.symbols[0][2]], "repeated addended references preserve conservative retention")
+	addend.target = 0; backAddend.target = 0
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(!result.live[partition.symbols[0][2]], "external addend mutation resets conservative retention between calls")
+	addend.target = 4; section.relocations = [addend, branch, back]
 	section.data[3] = byte(0x14); section.data[11] = byte(0x14)
 	plan, e = macholink.PlanLiveAtoms(units, partition, result); if e != nil { t.fail(e.str()); ret }
 	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
