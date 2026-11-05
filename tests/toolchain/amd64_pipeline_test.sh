@@ -20,6 +20,9 @@ case "$target" in
 	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
 esac
 run "$tmp/check"; cat "$tmp/command.log"
+if [ "$target" = linux/amd64 ]; then
+	run sh "$root/tests/toolchain/amd64_pipeline_linux_test.sh" "$tmp"; cat "$tmp/command.log"
+fi
 printf 'keep existing output\n' > "$tmp/output.o"
 cp "$tmp/output.o" "$tmp/expected"
 if MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=invalid "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$tmp/output.o" > "$tmp/reject.log" 2>&1; then exit 1; fi
