@@ -90,18 +90,18 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Release CLI-private input acquisitions before mld image linking:** the
-  [updated profile](../meh-docs/audits/mld-canonical-admission-2026-11-05.md)
-  finds 31.36 MB of logical cached input bytes at `LinkImage`. Prove ownership
-  after input/re-export loading and identity work; preserve caller-owned
-  `DarwinCommandWithInputs` caches, snapshots and archive/member-view lifetimes.
-  Require ownership/dependency tests, instrumentation and matched timing/RSS
-  acceptance. Rescreen the per-trace scan cache only with fresh combined gates;
-  its current retry still increases static RSS and remains rejected.
-- **Reduce remaining mld lookup and allocation costs:** reuse the source atom
-  already found during relocation application; atom lookup is already binary
-  search. Defer cycle-map construction for ordinary definitions, preserving
-  alias-cycle diagnostics and absolute alias names during reachability.
+- **Cache the section byte view during image output:** the
+  [accepted lookup audit](../meh-docs/audits/mld-private-lookups-2026-11-06.md)
+  records repeated ownership work inside `EncodeImage`'s byte-copy loop. Its
+  private three-pair trial improves compiler linking by 6.6% with lower RSS;
+  require complete-image, correctness and full matched timing/RSS acceptance.
+- **Profile remaining admission and tracing costs:** inspect repeated byte-reader
+  ownership and the initial source-atom lookup before choosing the next change.
+  Preserve malformed-input diagnostic order and fresh state for mutable inputs.
+- **Diagnose external archive warm-cache reuse:** the explicit-archive cache
+  test fails with an existing-output error on the fresh unchanged baseline and
+  candidate, starting with native/plain. The lookup audit retains both failures;
+  preserve its cold acquisition, snapshot and unchanged warm-reuse assertions.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
