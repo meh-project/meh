@@ -15,6 +15,15 @@ esac
 for pipeline in legacy local registers; do
 	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$tmp/$pipeline.o"
 done
+cp "$tmp/legacy.o" "$tmp/expected-legacy.o"
+for policy in none debug; do
+	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=registers MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt "$policy" --force -o "$tmp/legacy.o"
+	cmp "$tmp/legacy.o" "$tmp/expected-legacy.o"
+done
+run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=local MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt size --force -o "$tmp/local.o"
+cp "$tmp/local.o" "$tmp/expected-local.o"
+run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE=registers MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$root/tests/toolchain/fixtures/amd64_pipeline/main.meh" --stdlib "$stdlib" --target "$target" --opt size --force -o "$tmp/local.o"
+cmp "$tmp/local.o" "$tmp/expected-local.o"
 case "$target" in
 	darwin/amd64) run /usr/bin/clang -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
 	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
