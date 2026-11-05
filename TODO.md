@@ -60,10 +60,22 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 On demand after functional acceptance; these investigations do not add release
 gates.
 
-After native object emission is complete, profile representative workloads
-before selecting further optimisations. Measure compiler, runtime-library and
-standard-library build costs separately. Compare generated programme runtime
-and binary size with LLVM where relevant.
+The [compiler, runtime and stdlib performance matrix](../meh-docs/investigations/performance-matrix-2026-11-05/README.md)
+retains the target inventory, workloads, identities and raw evidence. Keep
+screening opportunities separate from confirmed optimisation targets; compare
+programme runtime and binary size with LLVM on each host independently.
+
+### Matrix acceptance and baseline blockers
+
+- Resolve fresh shared-stdlib provider generation's ambiguous `Object` imports;
+  retain the successful static-provider control and measure provider construction
+  separately from programme compilation.
+- Diagnose `completion` module resolution's unqualified `Kind` reference on both
+  Darwin ARM64 and Linux amd64. Import resolution is a correctness gate, not
+  execution or performance coverage.
+- Reconcile the retained legacy `embed.New` fixture with the immutable embedded
+  filesystem API, and diagnose the native `timepkg` fixture's unresolved `year`
+  symbol before using either as performance evidence.
 
 ### Coroutine fanout
 
