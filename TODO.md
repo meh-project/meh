@@ -90,9 +90,10 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce remaining mld decoding and lookup costs:** use the
-  [linker profiles and accepted allocation trial](../meh-docs/audits/mld-relocation-groups-2026-11-04.md)
-  to evaluate non-allocating fixup classification and local atom-lookup reuse.
+- **Reduce remaining mld relocation-resolution and atom-lookup costs:** profile
+  repeated decoding in instruction relocation resolution and trial local
+  atom-lookup reuse after the accepted
+  [common-instruction validation fast path](../meh-docs/audits/mld-instruction-validation-2026-11-05.md).
   Atom lookup already uses binary search. Preserve validation, mutable-input
   semantics and paired relocations; require matched timing and memory checks.
 
