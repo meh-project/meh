@@ -90,15 +90,17 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce remaining mld instruction-resolution and admission costs:** trial
-  direct encoded-field patching for common ARM64 relocation instructions,
-  following the [updated profiles](../meh-docs/audits/mld-relocation-state-2026-11-05.md).
-  Preserve the generic fallback, validation order, exact diagnostics, paired
-  relocations and mutable-input semantics. Require matched timing and memory
-  checks. Profile input decoding separately; atom lookup already uses binary
-  search, and source-address lookup still repeats during relocation application.
-  Empty cycle maps still allocate initial storage; defer their construction
-  until needed rather than only skipping entry operations.
+- **Avoid redundant sorting during mld input admission:** the
+  [updated profile](../meh-docs/audits/mld-encoded-fixups-2026-11-05.md) records
+  1.92 s in admission; all 805,013 relocation groups in the main compiler object
+  are already descending. Trial a read-only order precheck in
+  `macho.planRelocations`, retaining the unordered path, exact diagnostic order,
+  pair/overlap checks and fresh output ownership. Require differential ordered,
+  permuted and malformed-input coverage plus matched timing/RSS acceptance.
+- **Reduce remaining mld lookup and allocation costs:** reuse the source atom
+  already found during relocation application; atom lookup is already binary
+  search. Defer cycle-map construction for ordinary definitions, preserving
+  alias-cycle diagnostics and absolute alias names during reachability.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
