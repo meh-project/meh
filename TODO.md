@@ -14,7 +14,7 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate
-  and shift/rotate families.
+  and shift/rotate and scalar SSE2 double-precision families.
 - Complete remaining ELF metadata/relocation coverage and compiler producer
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
