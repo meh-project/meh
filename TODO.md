@@ -24,8 +24,7 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   minimal/freestanding diagnostic-provider linkage.
 - Extend bounded amd64 scalar objects with recursive/indirect/foreign calls,
   general argument/result ABIs, aggregates, ownership, cancellation and coroutine
-  growth/suspension. Complete runtime/library ABIs and prove machine
-  optimisations against explicit instruction effects.
+  growth/suspension. Complete runtime/library ABIs.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding
   formats, preserving SDK and linker-script contracts without LLVM extraction.
 - Integrate native runtime/stdlib providers, foreign sources, archives, metadata,
@@ -65,11 +64,6 @@ After native object emission is complete, profile representative workloads
 before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
 and binary size with LLVM where relevant.
-
-- Complete Linux execution and two independent batches of 18 balanced three-way
-  trials for the implemented amd64 scalar pipelines, then enable the accepted
-  optimisation-policy defaults. Upload approval for the matched host is pending;
-  [implementation and remaining gates](../meh-docs/audits/amd64-scalar-pipeline-2026-11-05.md).
 
 ### Coroutine fanout
 
