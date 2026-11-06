@@ -166,12 +166,14 @@ and binary size with LLVM where relevant.
 
 ### Memory side-task
 
-- **Distinguish live allocations from allocator retention:** separate compiler
-  and linker snapshots place most private memory in anonymous allocations;
-  the compiler reaches 608.6 MiB there versus 14 MiB resident text. The
-  [memory side audit](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
-  records sampled maps without treating them as exact peak-RSS decompositions.
-  Measure live objects and reusable allocator capacity before selecting changes.
+- **Measure live payload and allocation rounding:** the private
+  [capacity probe](../meh-docs/audits/memory-live-capacity-2026-11-06.md)
+  measures 610.1 MiB live compiler block capacity with only 1.2 MiB reusable at
+  its live peak; the linker has 170.6 MiB live and 17.5 MiB reusable. Separate
+  requested payload, headers and size-class rounding, then identify dominant
+  allocation sites and lifetimes before changing layouts or releasing
+  intermediates earlier. These capacities are not exact RSS decompositions.
+  Large free lists at shutdown do not explain the preceding compiler peak.
   The compiler-check baseline peaks near 621 MiB; the target system has 2 GB.
   Performance trials may use up to 10 MB additional peak RSS, as authorised by
   the user. Preserve public ownership and mutations between calls; measure memory
