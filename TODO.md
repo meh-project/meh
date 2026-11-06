@@ -99,8 +99,11 @@ and binary size with LLVM where relevant.
 - **Extend shared byte-copy coverage:** the
   [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
   native throughput to 27–30 GB/s and compiler/linker timings without RSS
-  regression. Trial already-validated image section/linkedit payload copies
-  next; image encoding still takes about 129 ms. Audit growth and consuming
+  regression. The
+  [image-copy trials](../meh-docs/audits/mld-image-copy-trials-2026-11-06.md)
+  improve linking by 7–8% but remain unpromoted under the compiler RSS gate
+  (+16 KiB). Keep that gate unchanged unless the user changes its tolerance.
+  Audit growth and consuming
   append/prepend loops with alias/lifetime proofs before replacing them. Keep
   signing changes separate; its current phase takes about 127 ms.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
@@ -111,7 +114,10 @@ and binary size with LLVM where relevant.
 - **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
   2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
   allocation and validation; the refreshed accepted-copy profile measures
-  decoding at about 280 ms. Separate those costs before choosing a reader
+  decoding at about 280 ms. Measure fixed-width byte-expression
+  specialisation against fresh matching builds including the independently
+  [fixed script method scopes](../meh-docs/audits/script-method-scope-2026-11-06.md).
+  Separate those costs before choosing a reader
   change. Relocation application remains about 335 ms in the preceding coarse
   profile. Keep endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Validate malformed caller-created Unit targets:** a raw external target
