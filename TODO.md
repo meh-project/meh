@@ -90,14 +90,19 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce repeated symbol-table grouping lookups:** trial reusing each
-  `imageSymbolOrder` bucket instead of looking it up again before appending.
-  Preserve duplicate ordering and per-call state; compare both provider modes
-  against `6138eea`. The
+- **Reduce weak-reference traversal work:** the
+  [phase audit](../meh-docs/audits/mld-phase-costs-2026-11-06.md) measures one
+  821,555-record validation scan at about 119 ms. A private early precheck has
+  passed native/LLVM weak-definition, alias and duplicate regressions; its
+  five-pair screen suggests only a 0.5% compiler gain with neutral RSS. Complete
+  the full static/shared timing and correctness gates before retaining it, or
+  trial a sparse weak-reference index built during an existing traversal.
+  Preserve skipped-debug fallbacks, alias handling and first-error precedence;
+  keep scratch state private to each invocation. Loading/selection and remaining
+  relocation application are larger measured targets. The grouping lookup
+  screen is inconclusive, and the
   [checked-copy audit](../meh-docs/audits/mld-checked-copy-trial-2026-11-06.md)
-  records the completed copy trial's RSS rejection and unpromoted string-output
-  variants. Distinguish executable-page growth from allocation peaks before
-  revisiting those variants; retain the existing time/RSS acceptance gates.
+  records the rejected copy trial; retain the existing time/RSS acceptance gates.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
