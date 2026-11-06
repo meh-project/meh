@@ -117,8 +117,12 @@ and binary size with LLVM where relevant.
   increase shared-linker RSS; reusable scalar bounds are already accepted.
   [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
   and [callable runtime leaves](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md)
-  are accepted. Capture the full process before ranking further decoding,
-  relocation or compiler-wide borrowing changes.
+  are accepted. The [whole-process sample](../meh-docs/audits/mld-whole-process-profile-2026-11-06.md)
+  ranks ownership helpers at 34% exclusive, relocation application at 19%
+  inclusive and numeric reads alone at 3%. Trial reuse of the source atom
+  already held in the relocation loop when computing its source address;
+  preserve address-list bounds, overflow diagnostics and first-error ordering.
+  Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
