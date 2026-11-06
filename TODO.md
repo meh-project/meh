@@ -104,8 +104,10 @@ and binary size with LLVM where relevant.
   retain exact tails, overlap, small-copy and freestanding semantics. Validate
   native/LLVM guarded memory, views and compiler workloads as well as mld.
   The [standalone mover trial](../meh-docs/audits/mld-paired-copy-trial-2026-11-06.md)
-  fails compiler type-check timing; trial required string-constructor copies
-  together with the mover before repeating full acceptance.
+  fails compiler type-check timing. The
+  [combined constructor trial](../meh-docs/audits/mld-required-copies-trial-2026-11-06.md)
+  improves timing but increases static linker RSS by 16 KiB; trial only the
+  required `strNew` copy before repeating full acceptance.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
   bounded ranges, owned image/signing buffers and owned input views. Preserve
