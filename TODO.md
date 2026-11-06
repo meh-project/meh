@@ -90,11 +90,11 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Measure private symbol-address lookup costs:** the
-  [symbol-reuse audit](../meh-docs/audits/mld-symbol-reuse-2026-11-06.md) removes
-  repeated liveness walks. Evaluate existing symbol-to-atom mappings on address
-  cache misses before changing binary atom searches; preserve aliases, local
-  offsets, coalesced bodies, slot overrides and public validation.
+- **Trial per-section merged-section lookup reuse:** the
+  [target-cache audit](../meh-docs/audits/mld-target-cache-2026-11-06.md) profiles
+  remaining relocation, symbol-output and layout costs. Measure constructing
+  merged-section keys once per occupied input section in `PlanLiveAtoms`,
+  preserving first-live order, alignment and validation diagnostics.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
