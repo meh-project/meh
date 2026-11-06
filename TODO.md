@@ -90,12 +90,12 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Measure retained-symbol address paths:** the
-  [section-lifetime audit](../meh-docs/audits/mld-section-lifetime-2026-11-06.md)
-  removes repeated section keys and shortens parsed-input lifetimes. Count
-  ordinary local and selected section symbols in `linkCollectSymbols`, then
-  trial their existing atom mappings instead of repeated address searches.
-  Preserve aliases, commons, absolute values and validation diagnostics.
+- **Measure relocation-target cache misses:** the
+  [retained-address audit](../meh-docs/audits/mld-retained-address-2026-11-06.md)
+  removes repeated symbol-output address searches. Count local section targets
+  reaching `liveRelocationTarget` after slot overrides and cache checks; trial
+  their validated atom mappings using existing per-invocation state, preserving
+  GOT/TLVP/branch overrides, addends and public validation.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
