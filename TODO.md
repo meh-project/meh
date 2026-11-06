@@ -100,8 +100,8 @@ and binary size with LLVM where relevant.
   [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
   native throughput to 27–30 GB/s and compiler/linker timings without RSS
   regression. [Checked image payload copies and reusable reader bounds](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
-  are accepted with the user's explicit allowance of up to 16 KiB additional
-  compiler-check RSS; linker/programme memory gates remain unchanged.
+  are accepted. The user now allows up to 10 MB additional peak RSS for
+  performance trials; memory reduction is tracked separately below.
   Audit growth and consuming
   append/prepend loops with alias/lifetime proofs before replacing them. Keep
   signing changes separate; its current phase takes about 127 ms.
@@ -153,6 +153,15 @@ and binary size with LLVM where relevant.
 - **Profile gzip after fanout and mld:** measure compression and decompression
   throughput, allocations and memory with matching current builds before
   choosing further changes.
+
+### Memory side-task
+
+- **Measure compiler and linker memory separately from speed work:** distinguish
+  live allocations, allocator retention and mapped code before selecting changes.
+  The compiler-check baseline peaks near 621 MiB; the target system has 2 GB.
+  Performance trials may use up to 10 MB additional peak RSS, as authorised by
+  the user. Preserve public ownership and mutations between calls; measure memory
+  improvements independently of release timing acceptance.
 
 ## Compiler and dependency audit
 
