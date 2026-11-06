@@ -90,19 +90,18 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce weak-reference traversal work:** the
-  [phase audit](../meh-docs/audits/mld-phase-costs-2026-11-06.md) measures one
-  821,555-record validation scan at about 119 ms. A private early precheck has
-  passed native/LLVM weak-definition, alias and duplicate regressions; its
-  five-pair screen suggests only a 0.5% compiler gain with neutral RSS. Complete
-  the full static/shared timing and correctness gates before retaining it, or
-  trial a sparse weak-reference index built during an existing traversal.
-  Preserve skipped-debug fallbacks, alias handling and first-error precedence;
-  keep scratch state private to each invocation. Loading/selection and remaining
-  relocation application are larger measured targets. The grouping lookup
-  screen is inconclusive, and the
-  [checked-copy audit](../meh-docs/audits/mld-checked-copy-trial-2026-11-06.md)
-  records the rejected copy trial; retain the existing time/RSS acceptance gates.
+- **Reduce temporary relocation storage in tracing:** the
+  [live-state audit](../meh-docs/audits/mld-live-state-2026-11-06.md) measures
+  tracing at about 167 ms. Count per-atom relocation-bucket allocations, then
+  trial contiguous section-relative ranges with the existing bucket fallback
+  for noncontiguous input. Preserve atom/reference order, addend handling and
+  first-error precedence; keep scratch data private to each invocation. Retain
+  the existing timing/RSS gates. Loading/selection (about 485 ms) and remaining
+  relocation application (about 335 ms) are larger subsequent targets.
+- **Validate malformed caller-created Unit targets:** a raw external target
+  index of 999 with five symbols produces a bounds panic on the baseline. The
+  audit retains the failing fixture. Return a bounded diagnostic before indexing
+  while preserving valid dead-reference handling and object-decoder diagnostics.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
