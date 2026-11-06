@@ -1,0 +1,90 @@
+@mod atomcheck
+@inc macho
+@inc macholink
+@inc binary
+@inc test
+
+fn weakReferenceObject() macho.Object
+{
+	input = new macho.Object
+	text = new macho.Section("__TEXT", "__text"); text.data = bytes(16); text.flags = 0x80000400; text.alignment = 2
+	for at = 0; at < 16; at += 4 { text.data[at] = byte(192); text.data[at + 1] = byte(3); text.data[at + 2] = byte(95); text.data[at + 3] = byte(214) }
+	append(input.sections, text)
+	refs = new macho.Section("__DATA", "__refs"); refs.data = bytes(32); refs.flags = 0x10000000; refs.alignment = 3; append(input.sections, refs)
+	for index, name = ["_start", "_first", "_second", "local_strong", "_alias"]
+	{
+		symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.section = 1
+		symbol.value = uint64(index * 4); symbol.external = index != 3
+		if index == 1 or index == 2 { symbol.descriptor = macho.SymbolWeakDefinition | macho.SymbolNoDeadStrip }
+		if index == 4 { symbol.kind = macho.SymbolIndirect; symbol.section = 0; symbol.value = 0; symbol.target = "_second" }
+		append(input.symbols, symbol)
+	}
+	ret input
+}
+
+fn weakReference(section:macho.Section, kind:int64, target:int64, offset:int64) macho.Relocation
+{
+	r = new macho.Relocation; r.kind = kind; r.length = 3; r.external = true; r.target = target; r.offset = offset
+	append(section.relocations, r); ret r
+}
+
+fn linkWeakReferences(input:macho.Object, deadStrip:bool, debug:bool) []byte, error
+{
+	options = new macholink.LinkImageOptions; options.entry = "_start"; options.deadStrip = deadStrip
+	options.symbolPolicy = macholink.SymbolsAll; options.debugMap = debug
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, byte(i + 1)) }
+	ret macholink.LinkImage([macholink.ObjectInput(new macholink.Unit("weak-reference-index.o", input))], options)
+}
+
+// CheckWeakReferences checks original positions and error order when a private
+// index can omit strong references, and rebuilds after caller mutations.
+fn CheckWeakReferences(t:test.Tester)
+{
+	input = weakReferenceObject(); refs = input.sections[1]
+	weakReference(refs, macho.RelocSubtractor, 3, 0)
+	pointer = weakReference(refs, macho.RelocUnsigned, 2, 0)
+	secondError = "macholink: weak-definition coalescing is not yet supported for '_second'"
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == secondError, "a filtered strong predecessor still makes a weak pointer subtraction invalid")
+	pointer.target = 4
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == secondError, "an indirect alias keeps the original predecessor and weak diagnostic")
+
+	refs.relocations = new([]macho.Relocation)
+	weakReference(refs, macho.RelocSubtractor, 2, 0); weakReference(refs, macho.RelocUnsigned, 2, 0)
+	weakReference(refs, macho.RelocSubtractor, 1, 8); weakReference(refs, macho.RelocUnsigned, 1, 8)
+	firstError = "macholink: weak-definition coalescing is not yet supported for '_first'"
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == firstError, "weak-definition order takes precedence over reference order")
+	input.symbols[1].descriptor = 0
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == secondError, "a weak-to-strong mutation between calls rebuilds reference classification")
+	input.symbols[2].descriptor = 0
+	image, e = linkWeakReferences(input, true, false); if e != nil { t.fail(e.str()); ret }
+	again, e = linkWeakReferences(input, true, false); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(image, again) and refs.data[0] == byte(0), "no-weak calls are repeatable and preserve caller bytes")
+	input.symbols[1].descriptor = macho.SymbolWeakDefinition | macho.SymbolNoDeadStrip
+	input.symbols[2].descriptor = macho.SymbolWeakDefinition | macho.SymbolNoDeadStrip
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == firstError, "restoring weak definitions after success restores the first error")
+
+	refs.relocations = new([]macho.Relocation)
+	addend = weakReference(refs, macho.RelocAddend, 1, 0); addend.external = false; addend.length = 2
+	branch = weakReference(refs, macho.RelocBranch26, 2, 0); branch.length = 2; branch.pcRelative = true
+	refs.data[3] = byte(20)
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e != nil and e.str() == "macholink: dynamic branch addends are unsupported", "omitted ADDEND records retain their original branch adjacency")
+
+	input = weakReferenceObject(); refs = input.sections[1]
+	weakReference(refs, macho.RelocUnsigned, 2, 0)
+	dead = new macho.Section("__DATA", "__dead"); dead.data = bytes(8)
+	weakReference(dead, macho.RelocSubtractor, 3, 0); weakReference(dead, macho.RelocUnsigned, 2, 0); append(input.sections, dead)
+	_, e = linkWeakReferences(input, true, false)
+	t.expect(e == nil, "an unsupported weak subtraction in a dead atom is still skipped by liveness")
+
+	input = weakReferenceObject()
+	debug = new macho.Section("__DWARF", "__debug_info"); debug.data = bytes(8)
+	weakReference(debug, macho.RelocUnsigned, 3, -1); append(input.sections, debug)
+	_, e = linkWeakReferences(input, false, true)
+	t.expect(e != nil and e.str() == "macholink: invalid atom offset", "skipped debug rows retain original source-span validation")
+}
