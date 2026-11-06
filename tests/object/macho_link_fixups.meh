@@ -1,3 +1,4 @@
+@inc arm64
 @inc macho
 @inc macholink
 @inc os
@@ -30,7 +31,7 @@ fn testAppleFixups(t:test.Tester)
 		t.expect(patched == uint32(values[4]), "Apple ld relocation bytes for case " + count.str())
 		count += 1
 	}
-	t.expect(count == 7, "all independent linker cases compared")
+	t.expect(count == 29, "all independent linker cases compared")
 }
 
 fn testFixupErrors(t:test.Tester)
@@ -61,4 +62,140 @@ fn testFixupErrors(t:test.Tester)
 	t.expect(e != nil, "GOT offset requires load")
 	_, e = macholink.ResolveInstructionRelocation(r, uint32(0xf9400129), uint64(0x1000), uint64(0x2000), 1)
 	t.expect(e != nil, "GOT addend rejected")
+}
+
+// Freeze the full pre-optimisation decoder path as a differential oracle.
+fn referenceFixupError(message:string) error { ret error("macholink: " + message) }
+
+fn referenceInstructionRelocation(relocation:macho.Relocation, word:uint32, address:uint64, target:uint64, addend:int64) uint32, error
+{
+	if relocation == nil or relocation.length != 2 or !relocation.external { ret 0, referenceFixupError("invalid ARM64 instruction relocation") }
+	kind = relocation.kind
+	page = kind == macho.RelocPage21 or kind == macho.RelocGOTPage21 or kind == macho.RelocTLVPPage21
+	offset = kind == macho.RelocPageOff12 or kind == macho.RelocGOTPageOff12 or kind == macho.RelocTLVPPageOff12
+	if kind != macho.RelocBranch26 and !page and !offset { ret 0, referenceFixupError("unsupported ARM64 instruction relocation") }
+	if relocation.pcRelative != (kind == macho.RelocBranch26 or page) { ret 0, referenceFixupError("invalid ARM64 instruction relocation PC basis") }
+	if addend < -8388608 or addend > 8388607 { ret 0, referenceFixupError("ARM64 relocation addend out of range") }
+	if addend != 0 and kind != macho.RelocBranch26 and kind != macho.RelocPage21 and kind != macho.RelocPageOff12 { ret 0, referenceFixupError("addend is unsupported for GOT or TLVP relocation") }
+	descriptor, e = arm64.DescribeFixup(word)
+	if e != nil or descriptor == nil { ret 0, referenceFixupError("instruction has no compatible relocation field") }
+	if (word & descriptor.mask) != uint32(0) { ret 0, referenceFixupError("instruction relocation requires a zero immediate") }
+	if kind == macho.RelocBranch26 and descriptor.kind != arm64.FixupBranch26 { ret 0, referenceFixupError("BRANCH26 requires B or BL") }
+	if page and descriptor.kind != arm64.FixupADRP21 { ret 0, referenceFixupError("page relocation requires ADRP") }
+	if offset and descriptor.kind != arm64.FixupPageAdd12 and descriptor.kind != arm64.FixupPageMemory12 { ret 0, referenceFixupError("page-offset relocation requires ADD or unsigned-offset memory") }
+	if kind == macho.RelocGOTPageOff12 or kind == macho.RelocTLVPPageOff12
+	{
+		instruction, decodeError = arm64.Decode(word)
+		if decodeError != nil or instruction.opcode != arm64.LDR or instruction.rd.kind == arm64.RegisterSIMD or instruction.rd.width != 64 { ret 0, referenceFixupError("GOT or TLVP page offset requires LDR X") }
+	}
+	patched, patchError = arm64.ResolveFixup(word, address, target, addend)
+	if patchError != nil { ret 0, referenceFixupError("ARM64 relocation: " + patchError.str()) }
+	ret patched, nil
+}
+
+fn compareInstructionFixup(t:test.Tester, r:macho.Relocation, word:uint32, address:uint64, target:uint64, addend:int64) bool
+{
+	expected, expectedError = referenceInstructionRelocation(r, word, address, target, addend)
+	actual, actualError = macholink.ResolveInstructionRelocation(r, word, address, target, addend)
+	expectedText = ""; if expectedError != nil { expectedText = expectedError.str() }
+	actualText = ""; if actualError != nil { actualText = actualError.str() }
+	matches = expectedText == actualText and (expectedError != nil or expected == actual)
+	t.expect(matches, "instruction patch bytes and exact diagnostics match the full decoder")
+	if !matches
+	{
+		shape = "nil"; if r != nil { shape = "kind=" + r.kind.str() + " length=" + r.length.str() + " external=" + r.external.str() + " pcRelative=" + r.pcRelative.str() }
+		t.fail("word=" + word.str() + " " + shape + " address=" + address.str() + " target=" + target.str() + " addend=" + addend.str() + " expectedWord=" + expected.str() + " actualWord=" + actual.str() + " expected=" + expectedText + " actual=" + actualText)
+	}
+	ret matches
+}
+
+fn testInstructionPatchParity(t:test.Tester)
+{
+	words = [uint32(0x14000000), uint32(0x94000000)]
+	for register = 0; register < 32; register += 1 { append(words, uint32(0x90000000) | uint32(register)) }
+	for base = [uint32(0x11000000), uint32(0x91000000), uint32(0xf9400000)]
+	{
+		for registers = 0; registers < 1024; registers += 1 { append(words, base | uint32(registers)) }
+	}
+	for base = [uint32(0x3d000000), uint32(0x3d400000), uint32(0x7d000000), uint32(0x7d400000), uint32(0xbd000000), uint32(0xbd400000), uint32(0xfd000000), uint32(0xfd400000), uint32(0x3d800000), uint32(0x3dc00000), uint32(0x31000000), uint32(0xb1000000), uint32(0xf9000000), uint32(0xb9000000), uint32(0xb9400000), uint32(0xb9800000), uint32(0x79000000), uint32(0x79400000), uint32(0x79800000), uint32(0x79c00000), uint32(0x39000000), uint32(0x39400000), uint32(0x39800000), uint32(0x39c00000)]
+	{
+		for registers = [0, 31, 992, 1023] { append(words, base | uint32(registers)) }
+		for bit = 0; bit < 32; bit += 1 { append(words, base ^ (uint32(1) << uint32(bit))) }
+	}
+	for base = [uint32(0x14000000), uint32(0x94000000), uint32(0x90000000), uint32(0x91000000), uint32(0x11000000), uint32(0xf9400000), uint32(0xf9000000), uint32(0xb9400000), uint32(0x3dc00000), uint32(0xd503201f)]
+	{
+		for bit = 0; bit < 32; bit += 1 { append(words, base ^ (uint32(1) << uint32(bit))) }
+	}
+	state = uint32(1701)
+	for index = 0; index < 1024; index += 1
+	{
+		state ^= state << uint32(13); state ^= state >> uint32(17); state ^= state << uint32(5)
+		append(words, state)
+	}
+	r = new macho.Relocation; r.length = 2; r.external = true
+	for word = words
+	{
+		for kind = [macho.RelocBranch26, macho.RelocPage21, macho.RelocGOTPage21, macho.RelocTLVPPage21, macho.RelocPageOff12, macho.RelocGOTPageOff12, macho.RelocTLVPPageOff12]
+		{
+			r.kind = kind; r.pcRelative = kind == macho.RelocBranch26 or kind == macho.RelocPage21 or kind == macho.RelocGOTPage21 or kind == macho.RelocTLVPPage21
+			if !compareInstructionFixup(t, r, word, uint64(0x100004000), uint64(0x100004238), 0) { ret }
+		}
+	}
+	// Correct instruction families over range/alignment endpoints, addend
+	// bounds, page carries and both ends of the unsigned address space.
+	shapes = [[macho.RelocBranch26, int64(0x14000000)], [macho.RelocBranch26, int64(0x94000000)], [macho.RelocPage21, int64(0x90000000)], [macho.RelocGOTPage21, int64(0x90000000)], [macho.RelocTLVPPage21, int64(0x90000000)], [macho.RelocPageOff12, int64(0x11000000)], [macho.RelocPageOff12, int64(0x91000000)], [macho.RelocPageOff12, int64(0xf9400000)], [macho.RelocGOTPageOff12, int64(0xf9400000)], [macho.RelocTLVPPageOff12, int64(0xf9400000)]]
+	for base = [int64(0x3d000000), int64(0x3d400000), int64(0x7d000000), int64(0x7d400000), int64(0xbd000000), int64(0xbd400000), int64(0xfd000000), int64(0xfd400000), int64(0x3d800000), int64(0x3dc00000), int64(0x31000000), int64(0xb1000000), int64(0xf9000000), int64(0xb9000000), int64(0xb9400000), int64(0xb9800000), int64(0x79000000), int64(0x79400000), int64(0x79800000), int64(0x79c00000), int64(0x39000000), int64(0x39400000), int64(0x39800000), int64(0x39c00000)] { append(shapes, [macho.RelocPageOff12, base]) }
+	for shape = shapes
+	{
+		r.kind = shape[0]; r.pcRelative = r.kind == macho.RelocBranch26 or r.kind == macho.RelocPage21 or r.kind == macho.RelocGOTPage21 or r.kind == macho.RelocTLVPPage21
+		for address = [uint64(0), uint64(1), uint64(0x7ffffffffffffffc), uint64(0x8000000000000000), uint64(0x100000000), uint64(0x100001000), uint64(0xfffffffffffff000), uint64(0xfffffffffffffffc)]
+		{
+			for target = [uint64(0), uint64(1), uint64(3), uint64(4), uint64(7), uint64(8), uint64(4095), uint64(4096), uint64(0x07fffffc), uint64(0x08000000), uint64(0x08000004), uint64(0xf7fffffc), uint64(0xf8000000), uint64(0xffffffff), uint64(0x100000000), uint64(0x100000004), uint64(0x100000fff), uint64(0x107fffffc), uint64(0x108000000), uint64(0x1fffff000), uint64(0x200000000), uint64(0x7ffffffffffffffc), uint64(0x7fffffffffffffff), uint64(0x8000000000000000), uint64(0x8000000000000004), uint64(0xffffffff00000000), uint64(0xfffffffffffff000), uint64(0xfffffffffffffffc), uint64(0xffffffffffffffff)]
+			{
+				for addend = [-8388609, -8388608, -4096, -8, -1, 0, 1, 4, 7, 8, 4096, 8388607, 8388608]
+				{
+					if !compareInstructionFixup(t, r, uint32(shape[1]), address, target, addend) { ret }
+				}
+			}
+		}
+	}
+	// Randomised addresses also exercise varied valid immediate bit patterns.
+	addressState = uint64(1701)
+	for shape = shapes
+	{
+		r.kind = shape[0]; r.pcRelative = r.kind == macho.RelocBranch26 or r.kind == macho.RelocPage21 or r.kind == macho.RelocGOTPage21 or r.kind == macho.RelocTLVPPage21
+		for sample = 0; sample < 256; sample += 1
+		{
+			addressState ^= addressState << 13; addressState ^= addressState >> 7; addressState ^= addressState << 17
+			address = uint64(0x400000000) + (addressState & 0xfffffffc)
+			target = uint64(0x400000000) + ((addressState >> 8) & 0x1ffffffff)
+			if r.kind == macho.RelocBranch26
+			{
+				distance = addressState & 0x0ffffffc; target = address + distance
+				if (addressState & 1) != 0 { target = address - distance }
+			}
+			if !compareInstructionFixup(t, r, uint32(shape[1]), address, target, 0) { ret }
+		}
+	}
+	for length = [0, 1, 2, 3]
+	{
+		r.length = length
+		for external = [false, true]
+		{
+			r.external = external
+			for basis = [false, true]
+			{
+				r.pcRelative = basis
+				for kind = [macho.RelocUnsigned, macho.RelocAddend, macho.RelocBranch26, macho.RelocPage21, macho.RelocPageOff12, macho.RelocGOTPage21, macho.RelocGOTPageOff12]
+				{
+					r.kind = kind
+					for addend = [-9223372036854775807 - 1, 0, 9223372036854775807]
+					{
+						if !compareInstructionFixup(t, r, uint32(0x14000000), uint64(0), uint64(0), addend) { ret }
+					}
+				}
+			}
+		}
+	}
+	t.expect(compareInstructionFixup(t, nil, uint32(0), uint64(0), uint64(0), 0), "nil relocation follows existing diagnostic")
 }

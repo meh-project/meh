@@ -34,6 +34,8 @@ class atomTrace
 	commons:map[string]bool
 	absolutes:map[string]bool
 	coalesced:[]bool
+	allConsidered:bool
+	cacheSymbols:bool
 	fn init(units:[]Unit, partition:InputAtoms, resolution:Resolution)
 	{
 		self.units = units; self.partition = partition; self.resolution = resolution
@@ -62,6 +64,16 @@ fn atomAt(partition:InputAtoms, unit:int64, section:int64, offset:int64) int64, 
 
 extend class atomTrace
 {
+// Conservative retention is monotonic within this trace. Explicit references
+// still use markReferenced, including references to coalesced bodies.
+fn markAll() error
+{
+	if self.allConsidered { ret nil }
+	for index, _ = self.partition.atoms { e = self.mark(index); if e != nil { ret e } }
+	self.allConsidered = true
+	ret nil
+}
+
 fn mark(index:int64) error
 {
 	if index < 0 or index >= len(self.result.live) { ret linkError("invalid referenced atom") }
@@ -78,9 +90,11 @@ fn mark(index:int64) error
 fn markReferenced(index:int64) error
 {
 	if index < 0 or index >= len(self.result.live) { ret linkError("invalid referenced atom") }
+	// Only a successful metadata check can make an atom live in this trace.
+	if self.result.live[index] { ret nil }
 	atom = self.partition.atoms[index]
 	if linkInputMetadata(self.units[atom.unit].object.sections[atom.section]) { ret linkError("debug or unwind input cannot be addressed as ordinary data") }
-	if !self.result.live[index] { self.result.live[index] = true; append(self.queue, index) }
+	self.result.live[index] = true; append(self.queue, index)
 	ret nil
 }
 
@@ -91,13 +105,27 @@ fn symbol(unitIndex:int64, symbolIndex:int64, addended:bool, weak:bool) error
 	if unitIndex < 0 or unitIndex >= len(self.units) or symbolIndex < 0 or symbolIndex >= len(self.units[unitIndex].object.symbols) { ret linkError("invalid atom symbol reference") }
 	symbol = self.units[unitIndex].object.symbols[symbolIndex]
 	if symbol == nil { ret linkError("invalid atom symbol reference") }
+	sourceSymbol = symbolIndex; cached:[]int64 = nil
+	if self.cacheSymbols
+	{
+		cached = self.partition.symbols[unitIndex]; value = cached[sourceSymbol]
+		if value < -1
+		{
+			// A successful cached ordinary binding is already live.
+			if addended { ret self.markAll() }
+			ret nil
+		}
+	}
 	if symbol.external
 	{
-		name = symbol.name; seen = new(map[string]bool)
+		name = symbol.name; trail:linkAliasTrail = nil
 		for
 		{
-			if seen[name] { ret linkError("indirect symbol cycle involving '" + name + "'") }
-			seen[name] = true
+			if trail != nil
+			{
+				if trail.seen[name] { ret linkError("indirect symbol cycle involving '" + name + "'") }
+				trail.seen[name] = true
+			}
 			definition = self.resolution.definitions[name]
 			if definition == nil { self.unresolved[name] = true; if !weak { self.strongUnresolved[name] = true }; ret nil }
 			if definition.kind == DefinitionCommon { self.commons[name] = true; ret nil }
@@ -105,21 +133,48 @@ fn symbol(unitIndex:int64, symbolIndex:int64, addended:bool, weak:bool) error
 			if unitIndex < 0 or unitIndex >= len(self.units) or symbolIndex < 0 or symbolIndex >= len(self.units[unitIndex].object.symbols) { ret linkError("invalid selected atom definition") }
 			symbol = self.units[unitIndex].object.symbols[symbolIndex]
 			if symbol == nil { ret linkError("invalid selected atom definition") }
-			if symbol.kind == macho.SymbolAbsolute { for absolute, _ = seen { self.absolutes[absolute] = true } }
+			if symbol.kind == macho.SymbolAbsolute
+			{
+				if trail == nil { self.absolutes[name] = true }
+				else { for absolute, _ = trail.seen { self.absolutes[absolute] = true } }
+			}
 			if symbol.kind != macho.SymbolIndirect { break }
-			name = symbol.target
+			if trail == nil { trail = new linkAliasTrail(name) }; name = symbol.target
 		}
 	}
 	if symbol.kind == macho.SymbolAbsolute { ret nil }
 	if symbol.kind != macho.SymbolSection { ret linkError("unsupported atom symbol definition") }
 	if unitIndex >= len(self.partition.symbols) or symbolIndex >= len(self.partition.symbols[unitIndex]) { ret linkError("invalid atom symbol mapping") }
-	e = self.markReferenced(self.partition.symbols[unitIndex][symbolIndex]); if e != nil { ret e }
-	if addended
+	atomIndex = self.partition.symbols[unitIndex][symbolIndex]
+	if cached != nil and atomIndex < -1 { atomIndex = (-atomIndex - 2) / 2 }
+	e = self.markReferenced(atomIndex); if e != nil { ret e }
+	if addended { e = self.markAll(); if e != nil { ret e } }
+	// A private fresh partition has only ordinary indices and -1 here.
+	// Cache successful ordinary bindings without allocating a second map:
+	// even encodings restore the original atom, odd encodings restore -1.
+	// Leave a coalesced body's different original mapping untouched.
+	if cached != nil and atomIndex <= 4611686018427387902
 	{
-		for index, _ = self.partition.atoms { e = self.mark(index); if e != nil { ret e } }
-		ret nil
+		original = cached[sourceSymbol]
+		if original == atomIndex { cached[sourceSymbol] = -atomIndex * 2 - 2 }
+		else if original == -1 { cached[sourceSymbol] = -atomIndex * 2 - 3 }
 	}
 	ret nil
+}
+
+// Only the private indexed path enables these encodings. Restore the map
+// before later link stages; a failed trace discards that private partition.
+fn restoreSymbols()
+{
+	for row = self.partition.symbols
+	{
+		for index, value = row
+		{
+			if value >= -1 { continue }
+			packed = -value - 2
+			if (packed & 1) == 0 { row[index] = packed / 2 } else { row[index] = -1 }
+		}
+	}
 }
 
 fn root(name:string) error
@@ -156,8 +211,7 @@ fn relocation(unitIndex:int64, sectionIndex:int64, relocation:macho.Relocation, 
 	if value < base or value - base > uint64(size)
 	{
 		// An unusual local addend can reach beyond its target contribution.
-		for index, _ = self.partition.atoms { e = self.mark(index); if e != nil { ret e } }
-		ret nil
+		ret self.markAll()
 	}
 	index, e = atomAt(self.partition, unitIndex, target, int64(value - base)); if e != nil { ret e }
 	ret self.markReferenced(index)
@@ -169,35 +223,51 @@ fn relocation(unitIndex:int64, sectionIndex:int64, relocation:macho.Relocation, 
 // all atoms conservatively; atom layout and symbol resolution are separate.
 fn TraceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[]string) AtomReachability, error
 {
-	ret traceAtoms(units, partition, resolution, roots, false)
+	ret traceAtoms(units, partition, resolution, roots, false, nil)
 }
 
 // Full coalescing links retain every non-losing atom, independently of roots.
-fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[]string, keepAll:bool) AtomReachability, error
+fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[]string, keepAll:bool, indexed:linkRelocationAtoms) AtomReachability, error
 {
 	if partition == nil or resolution == nil or len(partition.sections) != len(units) or len(partition.symbols) != len(units) { ret nil, linkError("invalid atom reachability input") }
 	trace = new atomTrace(units, partition, resolution)
+	trace.cacheSymbols = indexed != nil
 	coalesced, e = CoalescedAtoms(units, partition, resolution); if e != nil { ret nil, e }
 	trace.coalesced = coalesced
-	relocations = new([]atomRelocations); for _ = partition.atoms { append(relocations, new atomRelocations) }
+	relocations = new([]atomRelocations); for _ = partition.atoms { append(relocations, nil) }
 	for unitIndex, unit = units
 	{
 		if unit == nil or unit.object == nil { ret nil, linkError("invalid atom input object") }
+		sectionIndices:[][]int64 = nil; if indexed != nil { sectionIndices = new([][]int64) }
 		for sectionIndex, section = unit.object.sections
 		{
 			if section == nil { ret nil, linkError("invalid atom input section") }
-			if linkDebugSection(section) { continue }
+			lastIndex = int64(-1); lastStart = int64(0); lastSize = int64(0)
+			indices:[]int64 = nil; if indexed != nil { indices = new([]int64) }
+			if linkDebugSection(section) { if indexed != nil { append(sectionIndices, indices) }; continue }
 			for relocation = section.relocations
 			{
 				if relocation == nil or relocation.length < 2 or relocation.length > 3 or relocation.offset < 0 or relocation.offset > len(section.data) or (int64(1) << relocation.length) > len(section.data) - relocation.offset { ret nil, linkError("invalid atom relocation") }
-				index, e = atomAt(partition, unitIndex, sectionIndex, relocation.offset); if e != nil { ret nil, e }
+				index = lastIndex
+				// Only the private, freshly partitioned link path has this cache.
+				// Half-open bounds send an adjacent atom boundary through atomAt.
+				if indexed == nil or index < 0 or relocation.offset < lastStart or relocation.offset - lastStart >= lastSize
+				{
+					index, e = atomAt(partition, unitIndex, sectionIndex, relocation.offset); if e != nil { ret nil, e }
+				}
 				atom = partition.atoms[index]
 				if relocation.offset - atom.start + (int64(1) << relocation.length) > atom.size { ret nil, linkError("relocation crosses an atom boundary") }
-				append(relocations[index].items, relocation)
+				if indexed != nil { lastIndex = index; lastStart = atom.start; lastSize = atom.size; append(indices, index) }
+				bucket = relocations[index]
+				if bucket == nil { bucket = new atomRelocations; relocations[index] = bucket }
+				append(bucket.items, relocation)
 			}
+			if indexed != nil { append(sectionIndices, indices) }
 		}
+		if indexed != nil { append(indexed.units, sectionIndices) }
 	}
 	for index, atom = partition.atoms { if keepAll or atom.retain { e = trace.mark(index); if e != nil { ret nil, e } } }
+	trace.allConsidered = keepAll
 	for unitIndex, unit = units
 	{
 		for symbolIndex, symbol = unit.object.symbols
@@ -218,7 +288,9 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 	for index = 0; index < len(trace.queue); index += 1
 	{
 		atomIndex = trace.queue[index]; atom = partition.atoms[atomIndex]
-		items = relocations[atomIndex].items
+		bucket = relocations[atomIndex]; if bucket == nil { continue }
+		items = bucket.items
+		symbolAtoms:[]int64 = nil; if indexed != nil { symbolAtoms = partition.symbols[atom.unit] }
 		for i = 0; i < len(items); i += 1
 		{
 			relocation = items[i]; addended = false
@@ -227,9 +299,21 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 				if i + 1 >= len(items) or items[i + 1].offset != relocation.offset { ret nil, linkError("unpaired atom addend") }
 				addended = relocation.target != 0; i += 1; relocation = items[i]
 			}
+			// Ordinary bindings already handled in this private trace need no
+			// repeated symbol walk. UNSIGNED still inspects its in-place addend.
+			if symbolAtoms != nil and relocation.external and relocation.kind != macho.RelocUnsigned and relocation.kind != macho.RelocAddend
+			{
+				target = relocation.target
+				if target >= 0 and target < len(symbolAtoms) and symbolAtoms[target] < -1
+				{
+					if addended { e = trace.markAll(); if e != nil { ret nil, e } }
+					continue
+				}
+			}
 			e = trace.relocation(atom.unit, atom.section, relocation, addended); if e != nil { ret nil, e }
 		}
 	}
+	if indexed != nil { trace.restoreSymbols() }
 	for name, _ = trace.unresolved
 	{
 		append(trace.result.unresolved, name)

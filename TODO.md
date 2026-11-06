@@ -38,6 +38,14 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
 
+## Coroutine validation
+
+- Revalidate the previously timed-out Linux/amd64 mixed-argument fixture at
+  2/4/10 workers against the repaired runtime. The earlier
+  [transport audit](../meh-docs/audits/coroutine-llvm-five-trial-2026-11-04.md)
+  records its one-worker-only coverage; generic coroutine benchmarks do not
+  establish this fixture's multiworker acceptance.
+
 ## Paused native ARM64 coroutine recovery
 
 - Evaluate broader scalar recovery against the verified
@@ -97,6 +105,22 @@ and stdlib paths.
 
 ### Coroutine fanout
 
+- **Reduce shared channel handoff bookkeeping:** trial the TLS lookup reduction
+  on the empty transfer-cleanup path from the
+  [channel profile](../meh-docs/audits/coroutine-channel-profile-2026-11-04.md).
+  Keep LLVM-specific select-storage tuning as reference evidence, outside the
+  replacement optimisation queue. Require matched timing/RSS acceptance.
+- **Plan fanout registration/completion concurrency:** the
+  [focused investigation](../meh-docs/audits/coroutine-fanout-focus-2026-11-04.md)
+  reproduces negative worker scaling and lifecycle-lock hotspots. Preserve
+  handle, join, cancellation and deadlock semantics. Keep lifecycle changes
+  separate from arena/queue policy; neither the ambiguous virgin-store trial
+  nor the regressing singleton scope trial is an accepted baseline.
+- **Plan compact or paged registry metadata:** the completed
+  [retention matrix](../meh-docs/audits/coroutine-registry-retention-2026-11-04.md)
+  retains 56 MiB in seven arrays at one million issued IDs. Separate completion
+  history from active-task storage; preserve old-ID waits, cancellation and
+  stable parked-join identity. Do not repeat the rejected bulk-copy growth trial.
 - Investigate the accepted capture-cleanup repair's measured 0.6–1.3%
   spawnburst timing cost when optimisation work resumes. Preserve the ownership
   and cancellation guarantees documented in the
@@ -123,6 +147,38 @@ and stdlib paths.
 - **Separate ID overhead from scoped scheduling in benchmarks:** compare
   equivalent task patterns when measuring registry overhead. Account for
   lexical-scope joining in bare `co` workloads.
+
+### Linker
+
+- **Measure relocation-target cache misses:** the
+  [retained-address audit](../meh-docs/audits/mld-retained-address-2026-11-06.md)
+  removes repeated symbol-output address searches. Count local section targets
+  reaching `liveRelocationTarget` after slot overrides and cache checks; trial
+  their validated atom mappings using existing per-invocation state, preserving
+  GOT/TLVP/branch overrides, addends and public validation.
+- **Diagnose external archive warm-cache reuse:** the explicit-archive cache
+  test fails with an existing-output error on the fresh unchanged baseline and
+  candidate, starting with native/plain. The lookup audit retains both failures;
+  preserve its cold acquisition, snapshot and unchanged warm-reuse assertions.
+  The [direct-output audit](../meh-docs/audits/mld-direct-output-2026-11-06.md)
+  also reproduces the driver integration's unchanged-warm-build linker invocation
+  on both unchanged writer and candidate after `-Z` support. Keep that assertion
+  intact and distinguish it from the successful external CLI self-hosting.
+- **Handle LLVM/ThreadSanitizer unwind inputs:** the descriptor fixture's
+  explicit mld link rejects CIE augmentation `zPLR` with both baseline and
+  candidate providers. The bounded-input audit retains both failures and the
+  successful Apple-linked instrumented run; preserve diagnostics while adding
+  support separately.
+- **Prove addend targets before narrowing retention:** conservative addends
+  retain all eligible selected atoms and explain the small programme's extra
+  code. Require a cross-contribution pointer-arithmetic proof before changing
+  those decisions; keep this separate from representation optimisations.
+
+### Compression
+
+- **Profile gzip after fanout and mld:** measure compression and decompression
+  throughput, allocations and memory with matching current builds before
+  choosing further changes.
 
 ## Compiler and dependency audit
 

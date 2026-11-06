@@ -12,3 +12,19 @@ source_macho_command_arguments=$(object_test_source "$root/tests/object/macho_co
 MEH_COMMAND_ARGUMENT_DIR="$tmp" MEH_CACHE_DIR="$tmp/cache" "$compiler" test \
 	"$source_macho_command_arguments" --stdlib "$root/stdlib" \
 	--static-runtime --static-stdlib --workers 1 --timeout 30
+policy="$tmp/search-policy"
+for kind in library framework; do
+	set -- -arch arm64 -dylib -platform_version macos 15 15 -syslibroot "$policy/sdk" -o "$policy/apple-output" "$policy/input.o"
+	if [ "$kind" = library ]; then
+		set -- "$@" -lmehpolicy
+		flag=-L; search="$policy/sdk/usr/lib"
+	else
+		set -- "$@" -framework MehPolicy
+		flag=-F; search="$policy/sdk/System/Library/Frameworks"
+	fi
+	/usr/bin/ld "$@"
+	if /usr/bin/ld "$@" -Z > "$policy/apple-$kind-rejected.log" 2>&1; then
+		echo "Apple ld searched implicit $kind paths with -Z" >&2; exit 1
+	fi
+	/usr/bin/ld "$@" -Z "$flag" "$search"
+done

@@ -4,6 +4,9 @@
 @inc os
 @inc strings
 @inc test
+@inc binary
+@inc crypto
+@inc ar
 
 fn commandFixture(t:test.Tester, dir:string) []string
 {
@@ -114,4 +117,215 @@ fn testOptionShapedCommandOperands(t:test.Tester)
 	t.expect(e == nil and output == "-load_hidden" and dylib.installName == "-lto_library", "option-shaped operands retain their positions and values")
 	enabled, e = macholink.DarwinAdHocSigning(arguments)
 	t.expect(e == nil and enabled, "rpath operand does not disable signing")
+}
+
+fn testInputByteCopyOwnership(t:test.Tester)
+{
+	files = new macholink.DarwinInputFiles
+	inputs = new([][]byte); absent:[]byte = nil
+	opaque:[]byte = [byte(0),128,255,17,0,63,254,7,1]
+	append(inputs, absent); append(inputs, bytes(0)); append(inputs, opaque)
+	for input = inputs
+	{
+		length = len(input); cloned = files.copy(input)
+		t.expect(cloned != nil and binary.Equal(cloned, input), "input copies preserve nil, empty and opaque payloads in fresh buffers")
+		if length > 0
+		{
+			first = input[0]; cloned[0] ^= byte(1)
+			t.expect(input[0] == first, "changing a cached-input copy preserves its source")
+		}
+		append(cloned, byte(37))
+		t.expect(len(input) == length, "growing an input copy preserves the source header")
+	}
+	input = new macho.Object
+	first = new macho.Section("__DATA", "__first"); first.data = opaque
+	second = new macho.Section("__DATA", "__second"); second.data = [byte(255)]
+	empty = new macho.Section("__DATA", "__empty"); empty.data = bytes(0)
+	zero = new macho.Section("__DATA", "__bss"); zero.flags = 1; zero.size = 13
+	input.sections = [first, second, empty, zero]
+	encoded, e = macho.EncodeARM64(input); if e != nil { t.fail(e.str()); ret }
+	decoded, e = macho.DecodeARM64(encoded); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(decoded.sections[0].data, opaque) and binary.Equal(decoded.sections[1].data, second.data), "section copying preserves opaque bytes and unaligned short tails")
+	t.expect(decoded.sections[2].data != nil and len(decoded.sections[2].data) == 0 and len(decoded.sections[3].data) == 0 and decoded.sections[3].size == 13, "empty regular sections and zero-fill extents keep their distinct representation")
+	firstOffset, e = binary.U32LE(encoded, 152); if e != nil { t.fail(e.str()); ret }
+	secondOffset, e = binary.U32LE(encoded, 232); if e != nil { t.fail(e.str()); ret }
+	before = encoded[int64(firstOffset)]; decoded.sections[0].data[0] ^= byte(1)
+	t.expect(encoded[int64(firstOffset)] == before, "decoded section mutation preserves the encoded input")
+	encoded[int64(secondOffset)] ^= byte(1)
+	t.expect(decoded.sections[1].data[0] == byte(255), "encoded input mutation preserves decoded section bytes")
+	again, e = macho.DecodeARM64(encoded); if e != nil { t.fail(e.str()); ret }
+	t.expect(again.sections[1].data[0] == byte(254) and decoded.sections[1].data[0] == byte(255), "later decoding observes input mutation without changing an earlier result")
+}
+
+fn testCommandImplicitSearchPolicy(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "") + "/search-policy"
+	sdk = dir + "/sdk"; libraries = sdk + "/usr/lib"; frameworks = sdk + "/System/Library/Frameworks"
+	e = os.Mkdirall(libraries, 0o755); if e != nil { t.fail(e.str()); ret }
+	e = os.Mkdirall(frameworks + "/MehPolicy.framework", 0o755); if e != nil { t.fail(e.str()); ret }
+	header = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: "
+	exports = "\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [_unused_policy]\n...\n"
+	e = os.Writefile(libraries + "/libmehpolicy.tbd", header + "/usr/lib/libmehpolicy.dylib" + exports); if e != nil { t.fail(e.str()); ret }
+	e = os.Writefile(frameworks + "/MehPolicy.framework/MehPolicy.tbd", header + "/System/Library/Frameworks/MehPolicy.framework/MehPolicy" + exports); if e != nil { t.fail(e.str()); ret }
+	base = commandFixture(t, dir); if base == nil { ret }
+	append(base, "-syslibroot"); append(base, sdk)
+	for framework = [false,true]
+	{
+		arguments = base[0:len(base)]
+		flag = "-L"; search = libraries; missing = "library not found for -lmehpolicy"
+		if framework
+		{
+			flag = "-F"; search = frameworks; missing = "framework not found for -framework MehPolicy"
+			append(arguments, "-framework"); append(arguments, "MehPolicy")
+		}
+		else { append(arguments, "-lmehpolicy") }
+		files = new macholink.DarwinInputFiles
+		image, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files)
+		t.expect(image != nil and e == nil, "implicit SDK library and framework directories remain enabled by default")
+		blocked = arguments[0:len(arguments)]; append(blocked, "-Z")
+		image, _, e = macholink.DarwinCommandWithInputs(blocked, nil, files)
+		t.expect(image == nil and e != nil and strings.Contains(e.str(), missing), "-Z disables implicit searches even after a cached acquisition")
+		for joined = [false,true]
+		{
+			explicit = blocked[0:len(blocked)]
+			if joined { append(explicit, flag + search) } else { append(explicit, flag); append(explicit, search) }
+			image, _, e = macholink.DarwinCommandWithInputs(explicit, nil, files)
+			t.expect(image != nil and e == nil, "-Z preserves explicit split and joined search paths")
+		}
+		image, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files)
+		t.expect(image != nil and e == nil, "search policy resets between calls using the same public acquisitions")
+	}
+}
+
+fn testCommandImageOwnership(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	arguments = commandFixture(t, dir); path = dir + "/input.o"
+	input, e = os.ReadfileBytes(path); if e != nil { t.fail(e.str()); ret }
+	files = new macholink.DarwinInputFiles
+	image, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	original = bytes(len(image)); hashInput = bytes(len(image))
+	for i, value = image { original[i] = value; hashInput[i] = value }
+	parsed, e = object.ParseMachOImageLimit(image, len(image)); if e != nil { t.fail(e.str()); ret }
+	uuid = int64(-1); for command = parsed.commands { if command.kind == 0x1b { uuid = command.offset + 8 } }
+	if uuid < 0 { t.fail("missing content UUID"); ret }
+	for i = 0; i < 16; i += 1 { hashInput[uuid + i] = 0 }
+	digest = crypto.SHA256(hashInput); matches = true
+	for i = 0; i < 16; i += 1 { if image[uuid + i] != digest[i] { matches = false } }
+	t.expect(matches, "UUID hashes the final image with only its UUID bytes zeroed")
+	t.expect(binary.Equal(files.contents[path], input), "UUID generation preserves caller-owned provider bytes")
+	image[0] ^= byte(1); image[uuid] ^= byte(1); image[len(image) - 1] ^= byte(1)
+	second, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(second, original), "mutating an earlier result does not affect a repeated command")
+	t.expect(image[0] != original[0] and binary.Equal(files.contents[path], input), "results and provider acquisitions retain independent ownership")
+	dataOffset, e = binary.U32LE(input, 152); if e != nil { t.fail(e.str()); ret }
+	provider = files.contents[path]
+	for i, value = [byte(31), 32, 3, 213] { provider[int64(dataOffset) + i] = value }
+	third, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	t.expect(!binary.Equal(third, second), "mutated public provider bytes change the next command image")
+	t.expect(binary.Equal(second, original), "a later command preserves its earlier result")
+	changed = false; for i = 0; i < 16; i += 1 { if third[uuid + i] != second[uuid + i] { changed = true } }
+	t.expect(changed, "changed emitted bytes receive a new content UUID")
+	for i = 0; i < 4; i += 1 { provider[int64(dataOffset) + i] = input[int64(dataOffset) + i] }
+	fourth, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(fourth, original), "restored provider bytes restore the original image without cached UUID state")
+}
+
+fn testCommandArchiveOwnership(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	base = commandFixture(t, dir)
+	member, e = os.ReadfileBytes(dir + "/input.o"); if e != nil { t.fail(e.str()); ret }
+	archive = ar.New(); archive.format = ar.FormatDarwin; append(archive.members, ar.NewMember("answer.o", member))
+	entry = new ar.Symbol; entry.name = "_answer"; append(archive.symbols, entry)
+	data, e = ar.Encode(archive); if e != nil { t.fail(e.str()); ret }
+	archivePath = dir + "/answers.a"
+	e = os.Writefile(archivePath, str(data, 0, len(data))); if e != nil { t.fail(e.str()); ret }
+	input = new macho.Object; section = new macho.Section("__DATA", "__data"); section.data = bytes(8); append(input.sections, section)
+	imported = new macho.Symbol; imported.name = "_answer"; imported.external = true
+	root = new macho.Symbol; root.name = "_reference"; root.external = true; root.kind = macho.SymbolSection; root.section = 1
+	input.symbols = [imported, root]
+	pointer = new macho.Relocation; pointer.external = true; pointer.target = 0; pointer.kind = macho.RelocUnsigned; pointer.length = 3; append(section.relocations, pointer)
+	objectBytes, e = macho.EncodeARM64(input); if e != nil { t.fail(e.str()); ret }
+	referencePath = dir + "/reference.o"
+	e = os.Writefile(referencePath, str(objectBytes, 0, len(objectBytes))); if e != nil { t.fail(e.str()); ret }
+	for force = [false, true]
+	{
+		arguments = base[0:9]; append(arguments, referencePath)
+		append(arguments, "-dead_strip")
+		if force { append(arguments, "-force_load") }; append(arguments, archivePath)
+		provided = new macholink.DarwinInputFiles
+		expected, _, e = macholink.DarwinCommandWithInputs(arguments, nil, provided); if e != nil { t.fail(e.str()); ret }
+		actual, _, e = macholink.DarwinCommand(arguments); if e != nil { t.fail(e.str()); ret }
+		t.expect(binary.Equal(actual, expected), "private-cache release preserves lazy/forced archive member bytes: " + force.str())
+		t.expect(binary.Equal(provided.contents[archivePath], data) and binary.Equal(provided.contents[referencePath], objectBytes), "provided archive acquisitions remain available after linking")
+	}
+}
+
+fn commandSlotObject(rootName:string, importName:string) macho.Object
+{
+	input = new macho.Object; section = new macho.Section("__TEXT", "__text"); section.flags = 0x80000400; section.alignment = 2
+	for word = [uint32(0x14000000), uint32(0x90000000), uint32(0xf9400000), uint32(0xd65f03c0)]
+	{
+		for b = 0; b < 4; b += 1 { append(section.data, byte(word >> uint32(8 * b))) }
+	}
+	append(input.sections, section)
+	root = new macho.Symbol; root.name = rootName; root.external = true; root.kind = macho.SymbolSection; root.section = 1
+	imported = new macho.Symbol; imported.name = importName; imported.external = true; input.symbols = [root, imported]
+	for index, kind = [macho.RelocBranch26, macho.RelocGOTPage21, macho.RelocGOTPageOff12]
+	{
+		r = new macho.Relocation; r.offset = index * 4; r.kind = kind; r.external = true; r.target = 1; r.length = 2; r.pcRelative = index != 2
+		append(section.relocations, r)
+	}
+	ret input
+}
+
+fn expectCommandSlots(t:test.Tester, image:[]byte, count:int64)
+{
+	parsed, e = object.ParseMachOImageLimit(image, len(image)); if e != nil { t.fail(e.str()); ret }
+	got = int64(-1); stubs = int64(-1)
+	for section = parsed.sections
+	{
+		if section.name == "__meh_got" { got = int64(section.size) }
+		if section.name == "__meh_stubs" { stubs = int64(section.size) }
+	}
+	t.expect(got == count * 8 and stubs == count * 12, "one GOT/stub slot per unit and symbol across repeated relocation kinds")
+}
+
+fn testCommandSlotClassification(t:test.Tester)
+{
+	dir = os.Envstr("MEH_COMMAND_ARGUMENT_DIR", "")
+	arguments = commandFixture(t, dir); inputPath = dir + "/input.o"
+	input = commandSlotObject("_answer", "_import")
+	encoded, e = macho.EncodeARM64(input); if e != nil { t.fail(e.str()); ret }
+	e = os.Writefile(inputPath, str(encoded, 0, len(encoded))); if e != nil { t.fail(e.str()); ret }
+	header = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /usr/lib/libslotreuse.dylib\nexports:\n  - targets: [ arm64-macos ]\n"
+	stub = header + "    symbols: [_import, _other]\n...\n"; stubPath = dir + "/libslotreuse.tbd"
+	e = os.Writefile(stubPath, stub); if e != nil { t.fail(e.str()); ret }
+	append(arguments, "-L" + dir); append(arguments, "-lslotreuse")
+	append(arguments, "-dead_strip")
+	files = new macholink.DarwinInputFiles
+	original, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	expectCommandSlots(t, original, 1)
+	second = commandSlotObject("_second", "_other")
+	secondBytes, e = macho.EncodeARM64(second); if e != nil { t.fail(e.str()); ret }
+	secondPath = dir + "/second.o"; e = os.Writefile(secondPath, str(secondBytes, 0, len(secondBytes))); if e != nil { t.fail(e.str()); ret }
+	two = arguments[0:len(arguments)]; append(two, secondPath)
+	image, _, e = macholink.DarwinCommandWithInputs(two, nil, files); if e != nil { t.fail(e.str()); ret }
+	expectCommandSlots(t, image, 2)
+	for index, kind = [macho.RelocPage21, macho.RelocTLVPPage21]
+	{
+		input.sections[0].relocations[1].kind = kind
+		invalid, e = macho.EncodeARM64(input); if e != nil { t.fail(e.str()); ret }; files.contents[inputPath] = invalid
+		_, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files)
+		message = "direct page relocation to a dynamic symbol is unsupported"; if index == 1 { message = "TLVP relocation requires a thread-local export" }
+		t.expect(e != nil and strings.Contains(e.str(), message), "cached classification retains validation for each later relocation kind")
+	}
+	files.contents[inputPath] = encoded
+	files.contents[stubPath] = strbytes(header + "    thread-local-symbols: [_import, _other]\n...\n")
+	_, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files)
+	t.expect(e != nil and strings.Contains(e.str(), "thread-local export requires a TLVP relocation"), "classification observes provider metadata mutations between calls")
+	files.contents[stubPath] = strbytes(stub)
+	restored, _, e = macholink.DarwinCommandWithInputs(arguments, nil, files); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(restored, original), "restored inputs regenerate the original slot image after failed calls")
 }

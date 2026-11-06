@@ -18,10 +18,9 @@ class linkSlot
 class linkSlots
 {
 	items:[]linkSlot
-	byKey:map[string]linkSlot
 	gotSize:int64
 	stubSize:int64
-	fn init() { self.items = new([]linkSlot); self.byKey = new(map[string]linkSlot) }
+	fn init() { self.items = new([]linkSlot) }
 }
 
 // Returns the unresolved name behind an external symbol or alias, or an
@@ -33,54 +32,76 @@ fn linkUnresolvedName(unit:Unit, symbolIndex:int64, units:[]Unit, resolution:Res
 	if symbol == nil { ret "", linkError("invalid relocation symbol") }
 	if !symbol.external { ret "", nil }
 	name = symbol.name
-	seen = new(map[string]bool)
+	trail:linkAliasTrail = nil
 	for
 	{
-		if seen[name] { ret "", linkError("indirect symbol cycle involving '" + name + "'") }
-		seen[name] = true
+		if trail != nil
+		{
+			if trail.seen[name] { ret "", linkError("indirect symbol cycle involving '" + name + "'") }
+			trail.seen[name] = true
+		}
 		definition = resolution.definitions[name]
 		if definition == nil { ret name, nil }
 		if definition.unit < 0 or definition.unit >= len(units) or definition.symbol < 0 or definition.symbol >= len(units[definition.unit].object.symbols) { ret "", linkError("invalid selected symbol definition") }
 		selected = units[definition.unit].object.symbols[definition.symbol]
 		if selected.kind != macho.SymbolIndirect { ret "", nil }
-		name = selected.target
+		if trail == nil { trail = new linkAliasTrail(name) }; name = selected.target
 	}
 }
 
 fn linkGatherSlots(units:[]Unit, resolution:Resolution, dynamic:DynamicResolution) linkSlots, error
 {
-	ret linkGatherLiveSlots(units, resolution, dynamic, nil, nil)
+	ret linkGatherLiveSlots(units, resolution, dynamic, nil, nil, nil)
 }
 
-fn linkGatherLiveSlots(units:[]Unit, resolution:Resolution, dynamic:DynamicResolution, partition:InputAtoms, live:[]bool) linkSlots, error
+fn linkGatherLiveSlots(units:[]Unit, resolution:Resolution, dynamic:DynamicResolution, partition:InputAtoms, live:[]bool, indexed:linkRelocationAtoms) linkSlots, error
 {
 	slots = new linkSlots
 	localWeak, le = linkWeakLocalBindings(units, resolution, partition); if le != nil { ret nil, le }
 	weakNames = new(map[string]bool); for name = resolution.weakUnresolved { weakNames[name] = true }
 	for unitIndex, unit = units
 	{
+		// Classification is stable during this gather, but never across calls.
+		names = new([]string); weakDefinitions = new([]string); bindings = new([]DynamicMatch)
+		classified = new([]byte); symbolSlots = new([]linkSlot)
+		for _ = unit.object.symbols
+		{
+			append(names, ""); append(weakDefinitions, ""); append(bindings, nil)
+			append(classified, byte(0)); append(symbolSlots, nil)
+		}
 		for sectionIndex, section = unit.object.sections
 		{
+			indices:[]int64 = nil; if indexed != nil { indices = indexed.units[unitIndex][sectionIndex] }
 			for index, relocation = section.relocations
 			{
 				if relocation == nil { ret nil, linkError("invalid relocation") }
 				if partition != nil
 				{
-					atomIndex, ae = atomAt(partition, unitIndex, sectionIndex, relocation.offset); if ae != nil { ret nil, ae }
+					atomIndex, ae = linkIndexedAtom(indices, index, partition, unitIndex, sectionIndex, relocation.offset); if ae != nil { ret nil, ae }
 					if atomIndex >= len(live) { ret nil, linkError("invalid live relocation mapping") }
 					if !live[atomIndex] { continue }
 				}
 				if !relocation.external or relocation.kind == macho.RelocAddend { continue }
-				name, e = linkUnresolvedName(unit, relocation.target, units, resolution)
-				if e != nil { ret nil, e }
-				binding:DynamicMatch = nil
-				if len(name) > 0
+				targetIndex = relocation.target
+				if targetIndex < 0 or targetIndex >= len(classified) { ret nil, linkError("invalid relocation symbol index") }
+				name = ""; weakDefinition = ""; binding:DynamicMatch = nil
+				if classified[targetIndex] != byte(0)
 				{
-					binding = dynamic.matches[name]
-					if binding == nil { ret nil, linkError("undefined symbol '" + name + "'") }
+					name = names[targetIndex]; weakDefinition = weakDefinitions[targetIndex]; binding = bindings[targetIndex]
 				}
-				weakDefinition, we = linkWeakDefinitionName(unit, relocation.target, units, resolution); if we != nil { ret nil, we }
-				if localWeak[weakDefinition] { weakDefinition = "" }
+				else
+				{
+					name, e = linkUnresolvedName(unit, targetIndex, units, resolution); if e != nil { ret nil, e }
+					if len(name) > 0
+					{
+						binding = dynamic.matches[name]
+						if binding == nil { ret nil, linkError("undefined symbol '" + name + "'") }
+					}
+					weakDefinition, we = linkWeakDefinitionName(unit, targetIndex, units, resolution); if we != nil { ret nil, we }
+					if localWeak[weakDefinition] { weakDefinition = "" }
+					names[targetIndex] = name; weakDefinitions[targetIndex] = weakDefinition; bindings[targetIndex] = binding
+					classified[targetIndex] = byte(1)
+				}
 				kind = relocation.kind
 				tlv = kind == macho.RelocTLVPPage21 or kind == macho.RelocTLVPPageOff12
 				if tlv
@@ -104,16 +125,16 @@ fn linkGatherLiveSlots(units:[]Unit, resolution:Resolution, dynamic:DynamicResol
 				if stub and index > 0 and section.relocations[index - 1].kind == macho.RelocAddend and section.relocations[index - 1].target != 0 { ret nil, linkError("dynamic branch addends are unsupported") }
 				got = tlv or kind == macho.RelocGOTPage21 or kind == macho.RelocGOTPageOff12 or kind == macho.RelocPointerToGOT
 				if !stub and !got { continue }
-				key = RelocationSymbolKey(unitIndex, relocation.target)
-				slot = slots.byKey[key]
+				slot = symbolSlots[targetIndex]
 				if slot == nil
 				{
 					if slots.gotSize > macho.MaxObjectBytes - 8 { ret nil, linkError("GOT exceeds limit") }
+					key = RelocationSymbolKey(unitIndex, targetIndex)
 					slot = new linkSlot; slot.key = key; slot.unit = unitIndex; slot.symbol = relocation.target
 					slot.binding = binding; slot.gotOffset = slots.gotSize; slots.gotSize += 8
 					slot.weakDefinition = weakDefinition
 					slot.weakImport = weakNames[name]
-					slots.byKey[key] = slot; append(slots.items, slot)
+					symbolSlots[targetIndex] = slot; append(slots.items, slot)
 				}
 				if stub and !slot.hasStub
 				{
@@ -149,9 +170,9 @@ fn linkPlacedAddress(plan:SectionPlan, layout:SegmentPlan, target:MergedSection)
 
 fn linkStub(output:[]byte, offset:int64, address:uint64, slot:uint64) error
 {
-	page, e = arm64.ResolveFixup(uint32(0x90000010), address, slot, 0)
+	page, e = linkPatchInstructionField(uint32(0x90000010), address, slot, 0, arm64.FixupADRP21, 4096)
 	if e != nil { ret linkError("dynamic stub page: " + e.str()) }
-	load, e = arm64.ResolveFixup(uint32(0xf9400210), address + uint64(4), slot, 0)
+	load, e = linkPatchInstructionField(uint32(0xf9400210), address + uint64(4), slot, 0, arm64.FixupPageMemory12, 8)
 	if e != nil { ret linkError("dynamic stub load: " + e.str()) }
 	imagePut(output, offset, 4, uint64(page)); imagePut(output, offset + 4, 4, uint64(load)); imagePut(output, offset + 8, 4, 0xd61f0200)
 	ret nil

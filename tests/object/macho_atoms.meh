@@ -1,5 +1,7 @@
 @inc macho
 @inc macholink
+@inc object
+@inc binary
 @inc os
 @inc strings
 @inc test
@@ -8,6 +10,293 @@ fn atomUnit(path:string) macholink.Unit, error
 {
 	data, e = os.ReadfileBytes(path); if e != nil { ret nil, e }
 	ret macholink.DecodeUnit(path, data)
+}
+
+fn localityRelocations(offsets:[]int64) []macho.Relocation
+{
+	result = new([]macho.Relocation)
+	for offset = offsets
+	{
+		r = new macho.Relocation; r.offset = offset; r.length = 3
+		r.kind = macho.RelocUnsigned; r.external = true; r.target = 5
+		append(result, r)
+	}
+	ret result
+}
+
+fn localityHasColdSection(data:[]byte) bool, error
+{
+	image, e = object.ParseMachOImageLimit(data, len(data)); if e != nil { ret false, e }
+	for section = image.sections { if section.name == "__cold" { ret true, nil } }
+	ret false, nil
+}
+
+fn testLinkImageSourceAtomLocality(t:test.Tester)
+{
+	object = new macho.Object; object.flags = macho.SubsectionsViaSymbols
+	text = new macho.Section("__TEXT", "__text"); text.data = [byte(0xc0),3,95,214]
+	data = new macho.Section("__DATA", "__data"); data.data = bytes(48)
+	extra = new macho.Section("__DATA", "__extra"); extra.data = bytes(8)
+	object.sections = [text, data, extra]
+	main = new macho.Symbol; main.name = "_main"; main.kind = macho.SymbolSection; main.section = 1; main.external = true
+	append(object.symbols, main)
+	for index, offset = [0,16,32]
+	{
+		s = new macho.Symbol; s.name = "_data" + index.str(); s.kind = macho.SymbolSection
+		s.section = 2; s.value = uint64(offset); s.external = true; append(object.symbols, s)
+	}
+	tail = new macho.Symbol; tail.name = "_extra"; tail.kind = macho.SymbolSection; tail.section = 3; tail.external = true
+	value = new macho.Symbol; value.name = "_value"; value.kind = macho.SymbolAbsolute; value.value = uint64(0x1234); value.external = true
+	append(object.symbols, tail); append(object.symbols, value)
+	zero:[]int64 = [0]; ordered:[]int64 = [0,8,16,24,32,40]
+	extra.relocations = localityRelocations(zero)
+	unit = new macholink.Unit("locality.o", object); input = macholink.ObjectInput(unit)
+	options = new macholink.LinkImageOptions; options.deadStrip = true; options.symbolPolicy = macholink.SymbolsAll
+	options.image.kind = macholink.ImageDylib; options.image.installName = "/tmp/locality.dylib"; options.image.sdk = 15 << 16
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, byte(i + 1)) }
+	reference:[]byte = nil
+	for index, offsets = [[0,8,16,24,32,40], [40,32,24,16,8,0], [32,0,40,8,16,24]]
+	{
+		data.relocations = localityRelocations(offsets)
+		image, e = macholink.LinkImage([input], options); if e != nil { t.fail("locality order " + index.str() + ": " + e.str()); ret }
+		if index == 0 { reference = image }
+		else { t.expect(binary.Equal(reference, image), "source lookup preserves boundaries, backward jumps and section resets") }
+	}
+	for index, offsets = [[8,12], [0,48]]
+	{
+		data.relocations = localityRelocations(offsets)
+		_, e = macholink.LinkImage([input], options)
+		expected = "macholink: relocation crosses an atom boundary"
+		if index == 1 { expected = "macholink: invalid atom relocation" }
+		t.expect(e != nil and e.str() == expected, "source lookup preserves spatial validation after a valid reference")
+	}
+	data.relocations = localityRelocations(ordered)
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(reference, image), "source lookup state is fresh after failed links")
+	prefix = new macho.Object; prefix.flags = macho.SubsectionsViaSymbols
+	section = new macho.Section("__DATA", "__prefix"); section.data = bytes(8); append(prefix.sections, section)
+	symbol = new macho.Symbol; symbol.name = "_prefix"; symbol.kind = macho.SymbolSection; symbol.section = 1; symbol.external = true; append(prefix.symbols, symbol)
+	_, e = macholink.LinkImage([macholink.ObjectInput(new macholink.Unit("prefix.o", prefix)), input], options)
+	t.expect(e == nil and input.unit == unit and unit.object == object, "inserting a unit rebuilds atom indices without consuming caller-owned inputs")
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(reference, image), "removing the prefix restores the original complete image")
+	cold = new macho.Section("__DATA", "__cold"); cold.data = bytes(8); append(object.sections, cold)
+	local = new macho.Symbol; local.name = "_cold"; local.kind = macho.SymbolSection; local.section = 4; append(object.symbols, local)
+	value.kind = macho.SymbolSection; value.section = 3; value.value = 0
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	found, pe = localityHasColdSection(image)
+	t.expect(pe == nil and !found, "ordinary repeated references leave an unrelated local section discarded")
+	text.data = [byte(0),0,0,20]
+	addend = new macho.Relocation; addend.kind = macho.RelocAddend; addend.length = 2; addend.target = 4
+	branch = new macho.Relocation; branch.kind = macho.RelocBranch26; branch.length = 2; branch.target = 5; branch.external = true; branch.pcRelative = true
+	text.relocations = [addend, branch]
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	found, pe = localityHasColdSection(image)
+	t.expect(pe == nil and found, "a paired branch addend after ordinary references retains the unrelated local section")
+	text.data = [byte(0xc0),3,95,214]; text.relocations = new([]macho.Relocation)
+	data.data[8] = byte(1)
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	found, pe = localityHasColdSection(image)
+	t.expect(pe == nil and found, "an addend after an ordinary reference retains the otherwise discarded section")
+	data.data[8] = byte(0); value.kind = macho.SymbolIndirect; value.section = 0; value.target = "_extra"
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	found, pe = localityHasColdSection(image)
+	t.expect(pe == nil and !found, "alias mutation starts with fresh resolution and retention state")
+	value.target = "_value"
+	_, e = macholink.LinkImage([input], options)
+	t.expect(e != nil and strings.Contains(e.str(), "indirect symbol cycle"), "a cycle introduced after a successful call is still rejected")
+	value.kind = macho.SymbolAbsolute; value.value = uint64(0x1234); value.target = ""
+	image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(reference, image), "restoring the definition after a failed alias call restores the complete image")
+}
+
+fn testRepeatedLiveRelocationTargets(t:test.Tester)
+{
+	input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(24); append(input.sections, section)
+	root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.external = true
+	alias = new macho.Symbol; alias.name = "_alias"; alias.kind = macho.SymbolIndirect; alias.target = "_value"; alias.external = true
+	constant = new macho.Symbol; constant.name = "_value"; constant.kind = macho.SymbolAbsolute; constant.external = true
+	input.symbols = [root, alias, constant]
+	for offset = [0, 8]
+	{
+		pointer = new macho.Relocation; pointer.offset = offset; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.external = true; pointer.target = 1
+		append(section.relocations, pointer)
+	}
+	units = [new macholink.Unit("repeated-targets.o", input)]
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
+	addresses, e = macholink.AddressLiveAtoms(plan, layout); if e != nil { t.fail(e.str()); ret }
+	commons = new(map[string]uint64); allocations = new macholink.RelocationAllocations
+	key = macholink.RelocationSymbolKey(0, 1)
+	for source = ["absolute", "common", "external"]
+	{
+		for value = [uint64(0), uint64(73), uint64(0xffffffffffffffff), uint64(0)]
+		{
+			alias.target = "_value"; resolution.definitions["_value"].kind = macholink.DefinitionStrong
+			constant.value = value
+			if source == "common" { resolution.definitions["_value"].kind = macholink.DefinitionCommon; commons["_value"] = value }
+			if source == "external" { alias.target = "_missing"; allocations.externals[key] = value }
+			patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+			for offset = [0, 8]
+			{
+				actual = uint64(0); for i = 0; i < 8; i += 1 { actual |= uint64(patched[0][offset + i]) << (8 * i) }
+				t.expect(actual == value, "repeated " + source + " targets observe mutations between applications, including zero")
+			}
+		}
+	}
+	alias.target = "_value"; resolution.definitions["_value"].kind = macholink.DefinitionStrong; constant.value = 73
+	address, found, e = macholink.LiveInputAddress(addresses, 0, 0, 16); if e != nil or !found { t.fail("missing instruction address"); ret }
+	instruction = new macho.Relocation; instruction.offset = 16; instruction.length = 2; instruction.external = true; instruction.target = 1
+	append(section.relocations, instruction)
+	for kind = [macho.RelocBranch26, macho.RelocGOTPage21, macho.RelocGOTPageOff12, macho.RelocTLVPPage21, macho.RelocTLVPPageOff12]
+	{
+		instruction.kind = kind; instruction.pcRelative = kind == macho.RelocBranch26 or kind == macho.RelocGOTPage21 or kind == macho.RelocTLVPPage21
+		word = uint32(0xf9400000); if instruction.pcRelative { word = uint32(0x90000000) }; if kind == macho.RelocBranch26 { word = uint32(0x14000000) }
+		for i = 0; i < 4; i += 1 { section.data[16 + i] = byte(word >> uint32(8 * i)) }
+		target = address + 32
+		allocations.branches[key] = target; allocations.got[key] = target; allocations.tlv[key] = target
+		patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+		expected, e = macholink.ResolveInstructionRelocation(instruction, word, address, target, 0); if e != nil { t.fail(e.str()); ret }
+		actual = uint32(0); for i = 0; i < 4; i += 1 { actual |= uint32(patched[0][16 + i]) << uint32(8 * i) }
+		t.expect(actual == expected, "allocated instruction targets override an earlier ordinary reference to the same symbol")
+	}
+	// Branch-slot absence is reusable only within one application. A later
+	// invocation may add an override for a previously ordinary target.
+	instruction.kind = macho.RelocBranch26; instruction.pcRelative = true
+	branchAgain = new macho.Relocation; branchAgain.offset = 20; branchAgain.length = 2; branchAgain.kind = macho.RelocBranch26; branchAgain.external = true; branchAgain.pcRelative = true; branchAgain.target = 1
+	append(section.relocations, branchAgain); constant.value = address + 32
+	for at = [16, 20] { section.data[at] = byte(0); section.data[at + 1] = byte(0); section.data[at + 2] = byte(0); section.data[at + 3] = byte(0x14) }
+	for useSlot = [false, true, false]
+	{
+		allocations.branches = new(map[string]uint64); expectedTarget = constant.value
+		if useSlot { expectedTarget = address + 64; allocations.branches[key] = expectedTarget }
+		patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+		for at = [16, 20]
+		{
+			expected, e = macholink.ResolveInstructionRelocation(instruction, uint32(0x14000000), address + uint64(at - 16), expectedTarget, 0); if e != nil { t.fail(e.str()); ret }
+			actual = uint32(0); for i = 0; i < 4; i += 1 { actual |= uint32(patched[0][at + i]) << uint32(8 * i) }
+			t.expect(actual == expected, "branch-slot mutations between applications override repeated ordinary targets")
+		}
+	}
+	constant.value = 73
+	alias.target = "_alias"
+	_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(e != nil and strings.Contains(e.str(), "indirect symbol cycle involving '_alias'"), "a new alias cycle is not hidden by an earlier successful application")
+	alias.target = "_value"; input.symbols[2] = nil
+	_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(e != nil and strings.Contains(e.str(), "invalid live symbol definition"), "a mutated selected definition is validated again")
+	input.symbols[2] = constant
+	section.relocations = [section.relocations[0], section.relocations[1]]
+	section.relocations[1].external = false; section.relocations[1].target = 1
+	section.data[8] = byte(8); units[0].inputAddresses = [uint64(0)]
+	patched, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations); if e != nil { t.fail(e.str()); ret }
+	expected, found, e = macholink.LiveInputAddress(addresses, 0, 0, 8); if e != nil or !found { t.fail("missing local target address"); ret }
+	actual = uint64(0); for i = 0; i < 8; i += 1 { actual |= uint64(patched[0][8 + i]) << (8 * i) }
+	t.expect(actual == expected, "local targets do not reuse an external symbol with the same numeric index")
+	section.relocations[1].external = true
+	storedAddresses = addresses.addresses
+	addresses.addresses = new([]uint64)
+	_, _, expectedError = macholink.LiveInputAddress(addresses, 0, 0, 0)
+	_, actualError = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(expectedError != nil and actualError != nil and expectedError.str() == actualError.str(), "reusing the source atom preserves missing-address validation")
+	addresses.addresses = storedAddresses; originalAddress = addresses.addresses[0]
+	addresses.addresses[0] = uint64(0xffffffffffffffff)
+	_, _, expectedError = macholink.LiveInputAddress(addresses, 0, 0, 8)
+	_, actualError = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, commons, allocations)
+	t.expect(expectedError != nil and actualError != nil and expectedError.str() == actualError.str(), "reusing the source atom preserves address-overflow diagnostics")
+	addresses.addresses[0] = originalAddress
+}
+
+fn testLiveRelocationOverlapPositions(t:test.Tester)
+{
+	for size = [int64(31),64] { checkLiveRelocationOverlapPositions(t, size) }
+}
+
+fn checkLiveRelocationOverlapPositions(t:test.Tester, size:int64)
+{
+	input = new macho.Object
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(size); append(input.sections, section)
+	root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.external = true
+	target = new macho.Symbol; target.name = "_target"; target.kind = macho.SymbolAbsolute; target.external = true
+	input.symbols = [root, target]
+	units = [new macholink.Unit("overlap-positions.o", input)]
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
+	addresses, e = macholink.AddressLiveAtoms(plan, layout); if e != nil { t.fail(e.str()); ret }
+	base, found, e = macholink.LiveInputAddress(addresses, 0, 0, 0); if e != nil or !found { t.fail("missing overlap fixture address"); ret }
+	allocations = new macholink.RelocationAllocations; allocations.got[macholink.RelocationSymbolKey(0, 1)] = base
+	first = new macho.Relocation; first.target = 1; first.external = true
+	second = new macho.Relocation; second.target = 1; second.external = true
+	section.relocations = [first, second]
+	for firstWidth = [4, 8]
+	{
+		first.length = 3; first.kind = macho.RelocUnsigned; first.pcRelative = false
+		if firstWidth == 4 { first.length = 2; first.kind = macho.RelocPointerToGOT; first.pcRelative = true }
+		for secondWidth = [4, 8]
+		{
+			second.length = 3; second.kind = macho.RelocUnsigned; second.pcRelative = false
+			if secondWidth == 4 { second.length = 2; second.kind = macho.RelocPointerToGOT; second.pcRelative = true }
+			for a = 0; a < 16; a += 1
+			{
+				first.offset = a
+				for b = 0; b < 24; b += 1
+				{
+					second.offset = b
+					_, e = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, new(map[string]uint64), allocations)
+					overlap = a < b + secondWidth and b < a + firstWidth
+					t.expect((!overlap and e == nil) or (overlap and e != nil and strings.Contains(e.str(), "overlapping live relocations")), "overlap detection matches byte intervals at every bit position and width")
+				}
+			}
+		}
+	}
+}
+
+fn testConservativeWeakAliasReferences(t:test.Tester)
+{
+	units = new([]macholink.Unit)
+	for index = 0; index < 2; index += 1
+	{
+		input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+		section = new macho.Section("__DATA", "__data"); section.data = bytes(16); append(input.sections, section)
+		weak = new macho.Symbol; weak.name = "_weak"; weak.kind = macho.SymbolSection; weak.section = 1
+		weak.external = true; weak.descriptor = macho.SymbolWeakDefinition; append(input.symbols, weak)
+		if index == 1
+		{
+			alias = new macho.Symbol; alias.name = "_alias"; alias.kind = macho.SymbolSection; alias.section = 1; alias.external = true
+			append(input.symbols, alias)
+			root = new macho.Symbol; root.name = "_root"; root.kind = macho.SymbolSection; root.section = 1; root.value = 8; root.external = true
+			append(input.symbols, root)
+			pointer = new macho.Relocation; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.offset = 8; pointer.external = true
+			append(section.relocations, pointer); section.data[8] = byte(4)
+		}
+		append(units, new macholink.Unit(index.str(), input))
+	}
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	loser = partition.symbols[1][0]
+	for aliasReference = [false, true, false]
+	{
+		roots = ["_root"]; if aliasReference { append(roots, "_alias") }
+		reach, e = macholink.TraceAtoms(units, partition, resolution, roots); if e != nil { t.fail(e.str()); ret }
+		t.expect(reach.live[partition.symbols[0][0]], "addended weak reference retains the selected definition")
+		t.expect(reach.live[loser] == aliasReference, "conservative marking skips losing weak bodies while explicit aliases retain them")
+	}
+	// The root queues the first all-atom scan before its selected target is
+	// visited. That target then explicitly references the losing body's alias.
+	pointer = new macho.Relocation; pointer.kind = macho.RelocUnsigned; pointer.length = 3; pointer.external = true
+	alias = new macho.Symbol; alias.name = "_alias"; alias.external = true; alias.kind = macho.SymbolUndefined
+	append(units[0].object.symbols, alias); pointer.target = 1; append(units[0].object.sections[0].relocations, pointer)
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(reach.live[partition.symbols[1][0]], "explicit alias references still retain losing bodies after conservative scanning")
 }
 
 fn testAtomPartitions(t:test.Tester)
@@ -242,6 +531,14 @@ fn testAtomReachabilityEdges(t:test.Tester)
 	section.data[0] = byte(40)
 	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
 	t.expect(result.live[partition.symbols[0][2]], "out-of-section local addend retains all atoms")
+	localAgain = new macho.Relocation; localAgain.kind = macho.RelocUnsigned; localAgain.length = 3; localAgain.target = 1; localAgain.offset = 8
+	section.data[8] = byte(40); append(section.relocations, localAgain)
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(result.live[partition.symbols[0][2]], "repeated unusual local addends retain all atoms")
+	section.relocations = [local]; section.data[8] = byte(0); section.data[0] = byte(8)
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(!result.live[partition.symbols[0][2]], "local addend mutation resets conservative retention between calls")
+	section.data[0] = byte(40)
 	_, outside = macholink.ApplyLiveAtomRelocations(units, addresses, resolution, new(map[string]uint64), new macholink.RelocationAllocations)
 	t.expect(outside != nil, "out-of-section local relocation is rejected")
 	section.data[0] = byte(0); section.relocations = new([]macho.Relocation)
@@ -254,6 +551,14 @@ fn testAtomReachabilityEdges(t:test.Tester)
 	addend.target = 4
 	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
 	t.expect(result.live[partition.symbols[0][2]], "external addend retains all atoms conservatively")
+	backAddend = new macho.Relocation; backAddend.offset = 8; backAddend.kind = macho.RelocAddend; backAddend.length = 2; backAddend.target = 4
+	section.relocations = [addend, branch, backAddend, back]
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(result.live[partition.symbols[0][2]], "repeated addended references preserve conservative retention")
+	addend.target = 0; backAddend.target = 0
+	result, e = macholink.TraceAtoms(units, partition, resolution, ["_entry"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(!result.live[partition.symbols[0][2]], "external addend mutation resets conservative retention between calls")
+	addend.target = 4; section.relocations = [addend, branch, back]
 	section.data[3] = byte(0x14); section.data[11] = byte(0x14)
 	plan, e = macholink.PlanLiveAtoms(units, partition, result); if e != nil { t.fail(e.str()); ret }
 	layout, e = macholink.PlaceSegments(plan.sections, ["__TEXT", "__DATA"], [int64(0)], uint64(0x100000000), uint64(16384), uint64(512)); if e != nil { t.fail(e.str()); ret }
@@ -297,14 +602,17 @@ fn testLiveAbsoluteDefinitions(t:test.Tester)
 	constant = new macho.Symbol; constant.name = "_constant"; constant.external = true; constant.kind = macho.SymbolAbsolute; constant.value = uint64(42)
 	alias = new macho.Symbol; alias.name = "_alias"; alias.external = true; alias.kind = macho.SymbolIndirect; alias.target = "_constant"
 	unused = new macho.Symbol; unused.name = "_unused"; unused.external = true; unused.kind = macho.SymbolAbsolute; unused.value = uint64(99)
-	input.symbols = [root, constant, alias, unused]
+	alias2 = new macho.Symbol; alias2.name = "_alias2"; alias2.external = true; alias2.kind = macho.SymbolIndirect; alias2.target = "_alias"
+	alias3 = new macho.Symbol; alias3.name = "_alias3"; alias3.external = true; alias3.kind = macho.SymbolIndirect; alias3.target = "_alias2"
+	input.symbols = [root, constant, alias, unused, alias2, alias3]
 	unit = new macholink.Unit("absolute.o", input)
 	units = [unit]
-	for index, expected = ["", "_alias,_constant", "_constant", "_alias,_constant", "_constant"]
+	for index, expected = ["", "_alias,_constant", "_constant", "_alias,_constant", "_constant", "_alias,_alias2,_alias3,_constant"]
 	{
 		roots = ["_root"]
 		if index == 2 { roots = ["_constant"] }
 		if index == 3 { roots = ["_alias"] }
+		if index == 5 { roots = ["_alias3"] }
 		section.relocations = new([]macho.Relocation); constant.descriptor = 0
 		if index == 1
 		{
@@ -317,6 +625,17 @@ fn testLiveAbsoluteDefinitions(t:test.Tester)
 		reach, e = macholink.TraceAtoms(units, partition, resolution, roots); if e != nil { t.fail(e.str()); ret }
 		t.expect(strings.Join(reach.absolutes, ",") == expected, "absolute liveness case " + index.str())
 	}
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	resolution, e = macholink.ResolveSymbols(units, ["_alias3"]); if e != nil { t.fail(e.str()); ret }
+	alias2.target = "_alias3"
+	_, e = macholink.TraceAtoms(units, partition, resolution, ["_alias3"])
+	t.expect(e != nil and strings.Contains(e.str(), "indirect symbol cycle involving '_alias3'"), "lazy alias tracking detects a new multi-hop cycle")
+	alias2.target = "_alias"; resolution.definitions["_alias2"].unit = 99
+	_, e = macholink.TraceAtoms(units, partition, resolution, ["_alias3"])
+	t.expect(e != nil and e.str() == "macholink: invalid selected definition for weak coalescing: '_alias2'", "lazy alias tracking preserves earlier selected-definition validation")
+	resolution.definitions["_alias2"].unit = 0
+	reach, e = macholink.TraceAtoms(units, partition, resolution, ["_alias3"]); if e != nil { t.fail(e.str()); ret }
+	t.expect(strings.Join(reach.absolutes, ",") == "_alias,_alias2,_alias3,_constant", "alias state is fresh after failed earlier traces")
 }
 
 fn testLiveZeroFill(t:test.Tester)
@@ -471,4 +790,171 @@ fn testUniversalArchiveSelection(t:test.Tester)
 	setBigNumber(mismatch, 8, 4, uint64(0x0100000c)); setBigNumber(mismatch, 16, 4, uint64(28)); setBigNumber(mismatch, 20, 4, uint64(32))
 	setLittleNumber(mismatch, 28, 4, uint64(0xfeedfacf)); setLittleNumber(mismatch, 32, 4, uint64(0x01000007))
 	_, e = macholink.SelectDarwinARM64Slice(mismatch); t.expect(e != nil, "thin Mach-O CPU must match universal table")
+}
+
+fn testNegativePublicAtomMappings(t:test.Tester)
+{
+	input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(8); append(input.sections, section)
+	symbol = new macho.Symbol; symbol.name = "_root"; symbol.kind = macho.SymbolSection; symbol.section = 1; symbol.external = true; append(input.symbols, symbol)
+	units = [new macholink.Unit("negative.o", input)]
+	resolution, e = macholink.ResolveSymbols(units, ["_root"]); if e != nil { t.fail(e.str()); ret }
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	original = partition.symbols[0][0]
+	for value = [int64(-1),-2,-3,-129]
+	{
+		partition.symbols[0][0] = value
+		_, e = macholink.TraceAtoms(units, partition, resolution, ["_root"])
+		t.expect(e != nil and e.str() == "macholink: invalid weak atom mapping", "negative caller mappings retain their validation error")
+		t.expect(partition.symbols[0][0] == value, "a failed public trace preserves the caller's mapping")
+	}
+	partition.symbols[0][0] = original
+	live, e = macholink.TraceAtoms(units, partition, resolution, ["_root"])
+	t.expect(e == nil and live != nil and live.live[original], "a repaired public mapping succeeds after failed calls")
+}
+
+fn testLiveAtomSectionReuse(t:test.Tester)
+{
+	units = new([]macholink.Unit)
+	for unitIndex, names = [["__unused", "__first", "__second"], ["__first"]]
+	{
+		input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+		for sectionIndex, name = names
+		{
+			size = int64(8); if name == "__first" { size = 24; if unitIndex == 1 { size = 16 } }
+			section = new macho.Section("__DATA", name); section.data = bytes(size); section.alignment = 3
+			if unitIndex == 1 { section.alignment = 4 }; append(input.sections, section)
+			for offset = 0; offset <= size; offset += 8
+			{
+				symbol = new macho.Symbol; symbol.kind = macho.SymbolSection; symbol.section = sectionIndex + 1; symbol.value = uint64(offset)
+				append(input.symbols, symbol)
+			}
+		}
+		append(units, new macholink.Unit("section-reuse-" + unitIndex.str(), input))
+	}
+	partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+	reach = new macholink.AtomReachability
+	for atom = partition.atoms { append(reach.live, (atom.unit == 0 and atom.section == 2) or (atom.section == 1 and atom.start >= 8) or (atom.unit == 1 and atom.start >= 8)) }
+	plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(plan.sections.sections) == 2 and plan.sections.sections[0].name == "__first" and plan.sections.sections[1].name == "__second", "fully discarded sections do not change first-live output order")
+	t.expect(plan.sections.sections[0].size == 32 and plan.sections.sections[0].alignment == 4, "later units merge into output section zero with stronger alignment")
+	for atomIndex, atom = partition.atoms
+	{
+		if atom.unit == 0 and atom.section == 1 and atom.start >= 8 { t.expect(plan.placements[atomIndex].offset == atom.start - 8, "repeated live atoms and terminal atom retain input order") }
+		if atom.unit == 1 and atom.start >= 8 { t.expect(plan.placements[atomIndex].section == 0 and plan.placements[atomIndex].offset == atom.start + 16, "merging a later input section preserves its alignment phase") }
+	}
+	units[1].object.sections[0].name = "__third"
+	changed, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(changed.sections.sections) == 3 and changed.sections.sections[0].size == 16 and changed.sections.sections[2].name == "__third" and changed.sections.sections[2].size == 16, "section-name mutations between calls rebuild merged lookups")
+	units[1].object.sections[0].name = "__first"
+	indexes = partition.sections[0][1]; saved = indexes[2]; indexes[2] = indexes[1]
+	_, e = macholink.PlanLiveAtoms(units, partition, reach)
+	t.expect(e != nil and e.str() == "macholink: invalid or duplicate atom mapping", "a duplicate after the first live atom is still validated")
+	indexes[2] = saved
+	recovered, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(recovered.sections.sections) == 2 and recovered.sections.sections[0].size == 32, "restoring mappings after failure starts with fresh merged lookups")
+	for atomIndex = partition.sections[0][0] { reach.live[atomIndex] = true }
+	changed, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+	t.expect(len(changed.sections.sections) == 3 and changed.sections.sections[0].name == "__unused" and changed.sections.sections[1].name == "__first", "newly live sections rebuild output indices between calls")
+}
+
+fn testLiveAtomMappingBoundaries(t:test.Tester)
+{
+	empty, e = macholink.PlanLiveAtoms(new([]macholink.Unit), new macholink.InputAtoms, new macholink.AtomReachability)
+	t.expect(e == nil and len(empty.placements) == 0, "an empty atom mapping is valid")
+	for count = [int64(1),7,8,9,15,16,17,63,64,65,127,128,129]
+	{
+		input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+		section = new macho.Section("__DATA", "__data"); section.data = bytes(count); append(input.sections, section)
+		for offset = 1; offset < count; offset += 1
+		{
+			symbol = new macho.Symbol; symbol.kind = macho.SymbolSection; symbol.section = 1; symbol.value = uint64(offset); append(input.symbols, symbol)
+		}
+		units = [new macholink.Unit("mapping-boundary", input)]
+		partition, e = macholink.PartitionAtoms(units); if e != nil { t.fail(e.str()); ret }
+		reach = new macholink.AtomReachability; for _ = partition.atoms { append(reach.live, true) }
+		plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+		t.expect(len(plan.placements) == count and plan.sections.sections[0].size == count, "complete mappings span byte and word boundaries")
+		indexes = partition.sections[0][0]
+		for probeIndex, probe = [-int64(1),0,count - 1,count]
+		{
+			if count == 1 and probeIndex == 2 { continue }
+			invalid = new([]int64); for index = indexes { append(invalid, index) }; append(invalid, probe)
+			partition.sections[0][0] = invalid
+			_, e = macholink.PlanLiveAtoms(units, partition, reach)
+			t.expect(e != nil and e.str() == "macholink: invalid or duplicate atom mapping", "duplicate and out-of-range mappings after a valid prefix are rejected")
+		}
+		partition.sections[0][0] = indexes
+		plan, e = macholink.PlanLiveAtoms(units, partition, reach); if e != nil { t.fail(e.str()); ret }
+		t.expect(plan.sections.sections[0].size == count, "restored mappings recover after validation failures")
+		orphan:macholink.Atom = nil; append(partition.atoms, orphan); append(reach.live, false)
+		_, e = macholink.PlanLiveAtoms(units, partition, reach)
+		t.expect(e != nil and e.str() == "macholink: unmapped input atom", "an unmapped atom after a complete section is rejected")
+	}
+}
+
+fn testRetainedSectionAddresses(t:test.Tester)
+{
+	input = new macho.Object; input.flags = macho.SubsectionsViaSymbols
+	section = new macho.Section("__DATA", "__data"); section.data = bytes(16); section.alignment = 3; append(input.sections, section)
+	for index, name = ["_begin", "local_inside", "_middle", "local_end", "_end", "_alias", "_absolute", "_common"]
+	{
+		symbol = new macho.Symbol; symbol.name = name; symbol.kind = macho.SymbolSection; symbol.section = 1; symbol.external = strings.HasPrefix(name, "_")
+		if index == 1 { symbol.value = 4; symbol.descriptor = macho.SymbolAlternateEntry }
+		if index == 2 { symbol.value = 8 }
+		if index == 3 or index == 4 { symbol.value = 16 }
+		if index == 3 { symbol.descriptor = macho.SymbolNoDeadStrip }
+		if index == 5 { symbol.kind = macho.SymbolIndirect; symbol.section = 0; symbol.target = "_begin" }
+		if index == 6 { symbol.kind = macho.SymbolAbsolute; symbol.section = 0 }
+		if index == 7 { symbol.kind = macho.SymbolUndefined; symbol.section = 0; symbol.value = 8 }
+		append(input.symbols, symbol)
+	}
+	references = new macho.Section("__DATA", "__refs"); references.data = bytes(32); references.alignment = 3; references.flags = 0x10000000
+	references.data[8] = byte(1); references.data[24] = byte(1)
+	for index, target = [int64(1),1,3,3]
+	{
+		r = new macho.Relocation; r.kind = macho.RelocUnsigned; r.length = 3; r.external = true; r.target = target; r.offset = index * 8
+		append(references.relocations, r)
+	}
+	append(input.sections, references)
+	wrapped = macholink.ObjectInput(new macholink.Unit("retained-addresses.o", input))
+	options = new macholink.LinkImageOptions; options.deadStrip = true; options.symbolPolicy = macholink.SymbolsAll
+	options.image.kind = macholink.ImageDylib; options.image.installName = "/tmp/retained-addresses.dylib"; options.image.sdk = 15 << 16
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, byte(i + 1)) }
+	reference:[]byte = nil
+	for round = 0; round < 2; round += 1
+	{
+		middle = uint64(8); absolute = uint64(0); inside = uint64(4)
+		if round == 1 { inside = 6; input.symbols[1].value = inside; middle = 12; absolute = ~uint64(0); input.symbols[2].value = middle; input.symbols[5].target = "_middle"; input.symbols[6].value = absolute }
+		data, e = macholink.LinkImage([wrapped], options); if e != nil { t.fail(e.str()); ret }
+		if round == 0 { reference = data }
+		image, e = object.ParseMachOImageLimit(data, len(data)); if e != nil { t.fail(e.str()); ret }
+		base = uint64(0); common = uint64(0)
+		for output = image.sections { if output.name == "__data" { base = output.address }; if output.name == "__common" { common = output.address } }
+		expected = new(map[string]uint64); expected["_begin"] = base; expected["local_inside"] = base + inside; expected["_middle"] = base + middle
+		expected["local_end"] = base + 16; expected["_end"] = base + 16; expected["_alias"] = base; expected["_absolute"] = absolute; expected["_common"] = common
+		if round == 1 { expected["_alias"] = base + middle }
+		actual = new(map[string]uint64); kinds = new(map[string]int64)
+		for symbol = image.symbols { actual[symbol.name] = symbol.value; kinds[symbol.name] = symbol.type & 14 }
+		for name, value = expected { found, present = actual[name]; t.expect(present and found == value, "retained address preserves " + name + " after symbol mutations") }
+		t.expect(kinds["_absolute"] == macho.SymbolAbsolute and kinds["_common"] == macho.SymbolSection, "absolute and common symbols retain their distinct native kinds")
+		at = int64(-1); for output = image.sections { if output.name == "__refs" { at = output.fileOffset } }
+		if at < 0 { t.fail("missing retained pointer section"); ret }
+		for index, expectedPointer = [base + inside, base + inside + 1, base + 16, base + 17]
+		{
+			actualPointer = uint64(0); for byteIndex = 0; byteIndex < 8; byteIndex += 1 { actualPointer |= uint64(data[at + index * 8 + byteIndex]) << (byteIndex * 8) }
+			t.expect(actualPointer == expectedPointer, "repeated local section targets preserve inside/end offsets and independent in-place addends")
+		}
+	}
+	input.symbols[1].value = 4; input.symbols[2].value = 8; input.symbols[5].target = "_begin"; input.symbols[6].value = 0
+	restored, e = macholink.LinkImage([wrapped], options); if e != nil { t.fail(e.str()); ret }
+	t.expect(binary.Equal(reference, restored), "restored retained definitions produce the original complete image")
+	input.symbols[5].target = "_alias"
+	_, e = macholink.LinkImage([wrapped], options)
+	t.expect(e != nil and strings.Contains(e.str(), "indirect symbol cycle"), "an alias cycle introduced after successful symbol collection remains an error")
+	input.symbols[5].target = "_begin"; options.symbolPolicy = macholink.SymbolsExternal
+	data, e = macholink.LinkImage([wrapped], options); if e != nil { t.fail(e.str()); ret }
+	image, e = object.ParseMachOImageLimit(data, len(data)); if e != nil { t.fail(e.str()); ret }
+	locals = false; for symbol = image.symbols { if symbol.name == "local_inside" or symbol.name == "local_end" { locals = true } }
+	t.expect(!locals and len(image.symbols) == 6, "external-only collection excludes locals after full collection and a failed call")
 }
