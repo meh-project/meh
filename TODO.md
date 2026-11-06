@@ -90,14 +90,15 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Cache the section byte view during image output:** the
-  [accepted lookup audit](../meh-docs/audits/mld-private-lookups-2026-11-06.md)
-  records repeated ownership work inside `EncodeImage`'s byte-copy loop. Its
-  private three-pair trial improves compiler linking by 6.6% with lower RSS;
-  require complete-image, correctness and full matched timing/RSS acceptance.
-- **Profile remaining admission and tracing costs:** inspect repeated byte-reader
-  ownership and the initial source-atom lookup before choosing the next change.
-  Preserve malformed-input diagnostic order and fresh state for mutable inputs.
+- **Reduce remaining admission and tracing costs:** the
+  [image-copy audit](../meh-docs/audits/mld-image-copy-2026-11-06.md) records a
+  private reader-cache trial improving compiler linking by about 2%, with
+  unchanged RSS. Count initial source-atom lookup locality before selecting a
+  larger change. Preserve diagnostic order and fresh state for mutable inputs;
+  require full correctness and matched timing/RSS gates before promotion.
+- **Prove last-use ownership of decoded CLI units:** inspect references retaining
+  the decoded graph after pointer-fixup collection, then measure a private
+  release trial. Preserve caller-owned inputs, contexts and archive lifetimes.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
