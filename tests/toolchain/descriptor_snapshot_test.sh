@@ -13,6 +13,7 @@ ruby - "$root" "$tmp/unit" <<'RUBY'
 root, unit = ARGV
 body = File.read(root + '/stdlib/os/snapshot.meh').sub('@mod os', '@mod descriptorproof')
 body = body.gsub(/\bFileInfo\b/, 'os.FileInfo').gsub('ReadfileBytesInfo(', 'proofReadfileBytesInfo(').gsub('osSameFileSnapshot(', 'proofSameFileSnapshot(')
+body = body.gsub(/\bFile\b/, 'SnapshotFile').gsub('io.DefaultReadAllLimit', 'snapshotReadLimit()')
 body = body.gsub('OpenFile(', 'snapshotOpen(').gsub('io.ReadAllBytes(', 'snapshotReadAll(')
 File.write(unit + '/snapshot.meh', body)
 [['mehc/compiler/source_inputs.meh', 'compiler'], ['stdlib/macholink/darwin_input_files.meh', 'macholink']].each do |file, mod|
