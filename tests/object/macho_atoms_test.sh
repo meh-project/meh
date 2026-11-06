@@ -181,6 +181,7 @@ RUBY
 export MEH_CACHE_DIR="$tmp/cache" MEH_MACHO_ATOM_DIR="$tmp"
 mkdir "$tmp/unit"
 cp "$root/tests/object/macho_atoms.meh" "$tmp/unit/main.meh"
+cp -R "$root/tests/object/atomcheck" "$tmp/unit/"
 for backend in '' llvm; do
 	MEH_BACKEND="$backend" "$compiler" test "$tmp/unit/main.meh" --stdlib "$root/stdlib" --static-runtime --static-stdlib --workers 1 --timeout 60
 	LC_ALL=C sort "$tmp/expected" > "$tmp/expected.sorted"
