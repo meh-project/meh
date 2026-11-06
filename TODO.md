@@ -45,6 +45,11 @@ gates.
 
 Prioritise coroutine fanout and mld performance, followed by gzip.
 
+Audit hot-path byte loops and string/byte conversions before choosing structural
+performance changes. Separate fixed-width loads/stores, bulk copies/fills and
+required byte-wise algorithms. Record operation/byte counts, available bulk
+helpers and boundary/alias coverage alongside allocation and lookup costs.
+
 After native object emission is complete, profile representative workloads
 before selecting further optimisations. Measure compiler, runtime-library and
 standard-library build costs separately. Compare generated programme runtime
