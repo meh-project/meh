@@ -1,0 +1,57 @@
+@mod atomcheck
+@inc macho
+@inc macholink
+@inc binary
+@inc test
+
+fn rangeRelocation(offset:int64, addend:bool) macho.Relocation
+{
+	r = new macho.Relocation; r.offset = offset; r.length = 2
+	if addend { r.kind = macho.RelocAddend; r.target = 4 }
+	else { r.kind = macho.RelocBranch26; r.target = 3; r.external = true; r.pcRelative = true }
+	ret r
+}
+
+// CheckTraceRanges exercises source-order ranges and their interleaved fallback
+// through the private link path, without depending on its representation.
+fn CheckTraceRanges(t:test.Tester)
+{
+	object = new macho.Object; object.flags = macho.SubsectionsViaSymbols
+	text = new macho.Section("__TEXT", "__text"); text.data = bytes(32); text.alignment = 2; text.flags = 0x80000400
+	for at = 0; at < 32; at += 4 { text.data[at + 3] = byte(20) }
+	append(object.sections, text)
+	for index, name = ["_start", "_middle", "_last", "_destination"]
+	{
+		s = new macho.Symbol; s.name = name; s.kind = macho.SymbolSection; s.section = 1
+		s.value = uint64(index * 8); s.external = true; s.descriptor = macho.SymbolNoDeadStrip
+		append(object.symbols, s)
+	}
+	records = new([]macho.Relocation); append(records, rangeRelocation(0, true))
+	for at = 0; at < 32; at += 4 { append(records, rangeRelocation(at, false)) }
+	input = macholink.ObjectInput(new macholink.Unit("trace-ranges.o", object))
+	options = new macholink.LinkImageOptions; options.entry = "_start"; options.symbolPolicy = macholink.SymbolsAll
+	for i = 0; i < 16; i += 1 { append(options.image.uuid, byte(i + 1)) }
+	for deadStrip = [false, true]
+	{
+		options.deadStrip = deadStrip; reference:[]byte = nil
+		for index, order = [[0,1,2,3,4,5,6,7,8], [0,1,3,5,7,2,4,6,8], [7,8,5,6,3,4,0,1,2]]
+		{
+			text.relocations = new([]macho.Relocation); for at = order { append(text.relocations, records[at]) }
+			image, e = macholink.LinkImage([input], options); if e != nil { t.fail("trace range order " + index.str() + ": " + e.str()); ret }
+			if index == 0 { reference = image }
+			else { t.expect(binary.Equal(reference, image), "interleaved and reversed atom ranges preserve addend pairs and complete images") }
+		}
+		// This range ends with ADDEND; the next original record belongs to a
+		// different atom and must not supply its missing partner.
+		text.relocations = [records[0], records[3]]
+		_, e = macholink.LinkImage([input], options)
+		t.expect(e != nil and e.str() == "macholink: unpaired atom addend", "a range cannot consume another atom's record as an addend partner")
+		// A later source-span error still precedes the queued addend error.
+		bad = rangeRelocation(32, false); append(text.relocations, bad)
+		_, e = macholink.LinkImage([input], options)
+		t.expect(e != nil and e.str() == "macholink: invalid atom relocation", "initial source validation precedes range traversal errors")
+		text.relocations = records
+		image, e = macholink.LinkImage([input], options); if e != nil { t.fail(e.str()); ret }
+		t.expect(binary.Equal(reference, image) and text.data[3] == byte(20), "repairing the caller's list rebuilds ranges without consuming input bytes")
+	}
+}
