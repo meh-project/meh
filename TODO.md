@@ -67,31 +67,29 @@ programme runtime and binary size with LLVM on each host independently.
 
 ### Matrix optimisation queue
 
-The [retained findings](../meh-docs/investigations/performance-matrix-2026-11-05/PROVISIONAL-FINDINGS.md)
-separate measured costs, proposed remedies and correctness/coverage blockers.
+The [replacement performance matrix](../meh-docs/investigations/performance-matrix-2026-11-05/README.md)
+retains the full evidence and prioritised backlog. LLVM is a reference/control;
+optimisation work targets the native replacement and its shared compiler, runtime
+and stdlib paths.
 
-- **Compiler:** investigate repeated IR scans in `patchStackReserve`. Two bounded
-  captures put string search on 51.5–63.5% of running stacks and reserve patching
-  on 31.7–42.5%; these overlap and are not whole-build percentages. Preserve stack
-  reserve accounting, exact output and self-hosting fixpoints.
-- **Compiler, native amd64:** address the confirmed bounded loop and call costs.
-  Current register-pipeline/LLVM ratios reach about 19x for loop kernels, 6.5x for
-  summation and 3.8x for a private FP call. Preserve interposable public calls,
-  integer overflow and bit-exact FP contracts. Keep native full-programme lowering
-  coverage separate from these scalar-object results.
-- **Runtime:** investigate ownership and allocation costs with lifetime proofs.
-  List retain/release use 20.7–26.9% of self sample weight in the compiler captures;
-  allocation/lock counts require separate interpretation. Do not infer contention
-  from acquisition counts or assume references are removable.
-- **Stdlib:** investigate string search setup and repeated text construction,
-  JSON number conversion/marshalling, hex encoding, sorting and UTF-8 decoding.
-  Use their validated kernels, separate confirmation batches and normal-artifact
-  profiles before estimating benefit or selecting a remedy.
+- **Compiler:** attribute and reduce the native build-cache hit path, which still
+  takes about ten seconds for the representative programme despite a verified hit.
+  Preserve source, provider, tool, SDK and link-option invalidation contracts.
+- **Native amd64:** reduce the confirmed bounded loop and call costs. Register
+  pipeline/LLVM ratios reach about 19x for loops, 6.5x for summation and 3.8x for
+  a private FP call. Preserve public-call interposition, wrapping arithmetic,
+  exact FP and ABI controls; keep full-programme lowering coverage separate.
+- **Runtime:** investigate ownership and transient allocation costs using native
+  profiles and lifetime proofs. Distinguish class counters from list/string
+  activity, and acquisition counts from measured contention.
+- **Stdlib:** prioritise native JSON marshalling and number conversion, followed
+  by measured string, hex, UTF-8, sorting and big-integer costs. Preserve exact
+  numerical/output and ownership contracts; validate proposed remedies separately.
 - **Correctness and coverage:** resolve shared-provider `Object` ambiguity,
-  `completion`'s unqualified `Kind`, native time's unresolved `year`, LLVM OS
-  `meh_syscall6`, qualified-receiver invalid IR and compound-field evaluation order.
-  Reconcile the INI duplicate-key and OS inherited-group fixture assumptions.
-  Diagnose Linux profiler signal failures; unavailable attribution remains unknown.
+  `completion`'s unqualified `Kind`, native time's unresolved `year` and compound
+  field evaluation order. Reconcile INI/OS fixture assumptions and diagnose
+  unresolved image and runtime-profiler failures. Retain LLVM-only anomalies as
+  reference limitations rather than replacement optimisation tasks.
 
 ### Coroutine fanout
 
