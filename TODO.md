@@ -90,12 +90,12 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Measure relocation-target cache misses:** the
-  [retained-address audit](../meh-docs/audits/mld-retained-address-2026-11-06.md)
-  removes repeated symbol-output address searches. Count local section targets
-  reaching `liveRelocationTarget` after slot overrides and cache checks; trial
-  their validated atom mappings using existing per-invocation state, preserving
-  GOT/TLVP/branch overrides, addends and public validation.
+- **Trial bounded block copying for live atoms:** the
+  [relocation-miss audit](../meh-docs/audits/mld-relocation-misses-2026-11-06.md)
+  removes local-symbol address searches. The remaining byte-copy loop in
+  `LiveAtomBytes` is visible in the profile. Inspect access to the existing
+  runtime byte mover before adding a helper; preserve range diagnostics,
+  zero-sized atoms, alignment, independent buffers and caller-owned inputs.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
