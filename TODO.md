@@ -90,15 +90,18 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Use bulk copying for validated byte ranges:** the
-  [locality audit](../meh-docs/audits/mld-trace-locality-2026-11-06.md) retains a
-  private section/cache-copy trial improving compiler linking by about 8%, with
-  unchanged RSS. Preserve independent buffers, empty/nil results, diagnostics
-  and public snapshot behaviour; require full correctness and timing/RSS gates.
 - **Reduce regular-file snapshot accumulation:** `ReadfileBytesInfo` already
   knows the opened regular file's size, but appends every byte through
-  `ReadAmountBytes`. Trial bounded direct reads while preserving EOF probing,
-  partial-data results, read limits, metadata checks and close-error precedence.
+  `ReadAmountBytes`. The [bounded-read screen](../meh-docs/audits/mld-bulk-copy-trial-2026-11-06.md)
+  reaches 3.49 seconds with 112 descriptor checks, but builds on the rejected
+  bulk-copy trial. Compare bounded reading alone and combined byte-copy removal
+  against the retained baseline. Preserve EOF probing, partial-data results,
+  read limits, metadata checks and close-error precedence; require full gates.
+- **Measure repeated atom-marking work:** stack samples show metadata
+  classification below repeated `markReferenced` calls. Count already-live
+  requests and occupied relocation buckets before changing either path.
+  Preserve validation, aliases, weak/coalesced references and fresh invocation
+  state for mutable public inputs.
 - **Measure cached-target return routing:** 693,738 of 821,552 target-helper
   calls return an existing ordinary address. Preserve GOT/TLVP overrides,
   branch slots, local targets and diagnostic order before changing that path.
