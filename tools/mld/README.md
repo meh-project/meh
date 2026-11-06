@@ -8,7 +8,8 @@ Apple linker dialect for Mach-O object and archive inputs. It supports
 executable and dylib output, platform versions, entry and install names,
 runtime search paths, dynamic lookup, `-force_load`, `-needed_library`, and
 `-L`/`-l` searches for archives, dylibs and SDK text stubs, and `-F`/`-framework`
-searches. It supports `-dead_strip` for supported object and archive inputs,
+searches. `-Z` disables implicit library and framework directories while
+preserving explicit `-L` and `-F` paths. It supports `-dead_strip` for supported object and archive inputs,
 including initializer and terminator pointer sections. Strong thread-local
 descriptors, initialised and zero-filled storage, and TLVP imports and exports
 are supported. Compact and supported PC-relative DWARF frame records produce
