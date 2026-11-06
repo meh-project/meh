@@ -1,11 +1,14 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
 // Exercise the private ABI independently of either compiler's call lowering.
 extern uintptr_t class_alloc(int64_t) __asm__("_mehfn.classAlloc");
 extern void retain(uintptr_t) __asm__("_mehfn.retain");
+extern void list_retain(uintptr_t) __asm__("_mehfn.listRetain");
+extern void string_retain(uintptr_t) __asm__("_mehfn.strRetain");
 extern void release(uintptr_t, uintptr_t) __asm__("_mehfn.release");
 extern uintptr_t string_new(uintptr_t) __asm__("_mehfn.strFromCstring");
 extern void string_release(uintptr_t) __asm__("_mehfn.strRelease");
@@ -133,10 +136,48 @@ static int check_boolean_padding(void)
 	return 0;
 }
 
+struct reference_work {
+	void (*retain)(uintptr_t);
+	uintptr_t value, immortal;
+};
+
+static void *retain_worker(void *argument)
+{
+	__asm__ volatile("mov x28, xzr" ::: "x28");
+	const struct reference_work *work = argument;
+	for (int i = 0; i < 10000; ++i) {
+		work->retain(0);
+		work->retain(work->immortal);
+		work->retain(work->value);
+	}
+	return NULL;
+}
+
+static int reference_counters(void)
+{
+	void (*retainers[])(uintptr_t) = {retain, list_retain, string_retain};
+	for (unsigned kind = 0; kind < sizeof(retainers) / sizeof(retainers[0]); ++kind) {
+		uint32_t value = 1, immortal = UINT32_C(2147483647);
+		struct reference_work work = {retainers[kind], (uintptr_t)&value, (uintptr_t)&immortal};
+		pthread_t threads[4];
+		int started = 0, failed = 0;
+		for (; started < 4; ++started) {
+			if (pthread_create(&threads[started], NULL, retain_worker, &work)) break;
+		}
+		for (int i = 0; i < started; ++i) failed |= pthread_join(threads[i], NULL) != 0;
+		if (started != 4 || failed || value != 40001 || immortal != UINT32_C(2147483647)) {
+			fprintf(stderr, "runtime retain %u: threads %d, references %u, immortal %u\n", kind, started, value, immortal);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int main(void)
 {
 	// Meh reserves x28 for coroutine context. A foreign entry has no context.
 	__asm__ volatile("mov x28, xzr" ::: "x28");
+	if (reference_counters()) return 10;
 	// Initialise process-lifetime environment roots before tracking test objects.
 	environment_init();
 	leak_enable();
