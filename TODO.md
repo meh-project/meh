@@ -78,10 +78,10 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** reduce the confirmed bounded loop and call costs. Register
-  pipeline/LLVM ratios reach about 19x for loops, 6.5x for summation and 3.8x for
-  a private FP call. Preserve public-call interposition, wrapping arithmetic,
-  exact FP and ABI controls; keep full-programme lowering coverage separate.
+- **Native amd64:** continue pure-loop simplification and scalar-call transport
+  after the verified [GP operand forwarding](../meh-docs/audits/amd64-gp-forwarding-2026-11-06.md).
+  Preserve public-call interposition, wrapping arithmetic, exact FP and ABI
+  controls; keep full-programme lowering coverage separate.
 - **Runtime:** investigate ownership and transient allocation costs using native
   profiles and lifetime proofs. Distinguish class counters from list/string
   activity, and acquisition counts from measured contention.
