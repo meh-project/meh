@@ -90,14 +90,12 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Recover the copy-loop gain without increasing shared-provider RSS:** the
-  [copy-offset trial](../meh-docs/audits/mld-copy-offset-trial-2026-11-06.md) improves
-  compiler links by 16%, but its confirmed 16 KiB shared RSS increase prevents
-  promotion. Measure private input lifetimes; preserve public ownership and
-  overlap diagnostics. The earlier patching stage includes byte copying.
-- **Measure cached-target return routing:** 693,738 of 821,552 target-helper
-  calls return an existing ordinary address. Preserve GOT/TLVP overrides,
-  branch slots, local targets and diagnostic order before changing that path.
+- **Compact private relocation indices and cache traced symbol atoms:** the
+  [input-lifetime audit](../meh-docs/audits/mld-input-lifetimes-2026-11-06.md)
+  identifies remaining symbol-trace work. The fixed compiler input has 821,555
+  source indices but only 17,051 runs. Trial per-invocation run encoding and
+  ordinary-symbol caching; preserve arbitrary record order, aliases, addend
+  retention, diagnostic order and caller mutations between invocations.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
