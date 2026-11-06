@@ -90,10 +90,11 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce relocation patching overhead:** the
-  [bounded-input audit](../meh-docs/audits/mld-bounded-inputs-2026-11-06.md) records about
-  0.88 seconds in patching. Measure field-range overlap marking against the
-  current byte loop; preserve public overlap validation and diagnostic order.
+- **Recover the copy-loop gain without increasing shared-provider RSS:** the
+  [copy-offset trial](../meh-docs/audits/mld-copy-offset-trial-2026-11-06.md) improves
+  compiler links by 16%, but its confirmed 16 KiB shared RSS increase prevents
+  promotion. Measure private input lifetimes; preserve public ownership and
+  overlap diagnostics. The earlier patching stage includes byte copying.
 - **Measure cached-target return routing:** 693,738 of 821,552 target-helper
   calls return an existing ordinary address. Preserve GOT/TLVP overrides,
   branch slots, local targets and diagnostic order before changing that path.
