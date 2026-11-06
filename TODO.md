@@ -115,10 +115,12 @@ and binary size with LLVM where relevant.
   allocation and validation; the refreshed accepted-copy profile measures
   decoding at about 280 ms. Unrolled expressions have no clear static gain and
   increase shared-linker RSS; reusable scalar bounds are already accepted.
-  Trial hoisting stable relocation input/output byte references and overlap-map
-  references before compiler-wide borrowing changes. The accepted-baseline CPU
-  sample ranks retain/release traffic in the captured latter portion; relocation
-  application takes about 335 ms in the preceding coarse profile. Preserve
+  [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
+  are accepted. Test whether the existing stack-free runtime leaf proof can also
+  improve ordinary callable retain/release helpers, which still save a frame
+  around simple atomic operations, before compiler-wide borrowing changes.
+  The earlier CPU sample ranks retain/release traffic in its captured latter
+  portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Diagnose intermittent Apple weak-absolute output:** identical inputs and
   command arguments omit the private strong weak-binding override once in
@@ -156,8 +158,12 @@ and binary size with LLVM where relevant.
 
 ### Memory side-task
 
-- **Measure compiler and linker memory separately from speed work:** distinguish
-  live allocations, allocator retention and mapped code before selecting changes.
+- **Distinguish live allocations from allocator retention:** separate compiler
+  and linker snapshots place most private memory in anonymous allocations;
+  the compiler reaches 608.6 MiB there versus 14 MiB resident text. The
+  [memory side audit](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
+  records sampled maps without treating them as exact peak-RSS decompositions.
+  Measure live objects and reusable allocator capacity before selecting changes.
   The compiler-check baseline peaks near 621 MiB; the target system has 2 GB.
   Performance trials may use up to 10 MB additional peak RSS, as authorised by
   the user. Preserve public ownership and mutations between calls; measure memory
