@@ -78,10 +78,15 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** continue pure-loop simplification and scalar-call transport
-  after the verified [GP operand forwarding](../meh-docs/audits/amd64-gp-forwarding-2026-11-06.md).
+- **Native amd64:** extend the verified [countdown-sum lowering](../meh-docs/audits/amd64-countdown-sum-2026-11-06.md)
+  to other independently proven pure recurrences, and measure scalar-call transport.
   Preserve public-call interposition, wrapping arithmetic, exact FP and ABI
   controls; keep full-programme lowering coverage separate.
+- **Native amd64 correctness:** diagnose incoming narrow signed C arguments.
+  An independent `int8` loop probe returns -3 for input -3 where zero is expected,
+  including with the previous compiler; verify the other narrow widths too.
+  The [retained baseline repro](../meh-docs/audits/amd64-countdown-sum-2026-11-06/diagnostics/narrow-abi/)
+  is separate from countdown-sum eligibility and performance evidence.
 - **Runtime:** investigate ownership and transient allocation costs using native
   profiles and lifetime proofs. Distinguish class counters from list/string
   activity, and acquisition counts from measured contention.

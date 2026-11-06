@@ -7,6 +7,8 @@ tmp=$(mktemp -d /tmp/meh-amd64-pipeline.XXXXXX)
 cleanup() { result=$?; if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'Pipeline artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }
+pipeline_timeout=$(command -v gtimeout || command -v timeout || true)
+[ -n "$pipeline_timeout" ] || { printf 'A timeout utility is required for loop execution controls\n' >&2; exit 1; }
 case "$(uname -s):$(uname -m)" in
 	Darwin:*) target=darwin/amd64 ;;
 	Linux:x86_64) target=linux/amd64 ;;
@@ -37,7 +39,7 @@ case "$target" in
 	darwin/amd64) run /usr/bin/clang -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
 	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
 esac
-run "$tmp/check"; cat "$tmp/command.log"
+run "$pipeline_timeout" -k 2 30 "$tmp/check"; cat "$tmp/command.log"
 if [ "$target" = linux/amd64 ]; then
 	run sh "$root/tests/toolchain/amd64_pipeline_linux_test.sh" "$tmp"; cat "$tmp/command.log"
 fi

@@ -19,6 +19,11 @@ DECL(int64_t,Branch,(int64_t,int64_t)); DECL(int64_t,FPBranch,(double,double));
 DECL(double,FPCallConstants,(double)); DECL(double,FPPressure,(double)); DECL(double,FP,(double,double)); DECL(double,Round,(double,double)); DECL(double,FPAcross,(double));
 DECL(uint64_t,Cycle,(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t));
 DECL(double,FPCycle,(double,double,double,double));
+DECL(int64_t,Countdown,(int64_t,int64_t)); DECL(int64_t,CountdownCounter,(int64_t));
+DECL(uint64_t,UnsignedCountdown,(uint64_t,uint64_t)); DECL(uint64_t,UnsignedCountdownCounter,(uint64_t));
+DECL(int64_t,CountdownReverse,(int64_t)); DECL(int64_t,CountdownStep,(int64_t));
+DECL(int64_t,CountdownBound,(int64_t)); DECL(int64_t,CountdownTail,(int64_t));
+DECL(int64_t,CountdownAlias,(int64_t)); DECL(int8_t,CountdownNarrow,(int64_t));
 static int fail(const char *name) { fprintf(stderr,"pipeline mismatch: %s\n",name); return 1; }
 static uint64_t bits(double value) { uint64_t b; memcpy(&b,&value,8); return b; }
 #define SAME(name,args) do { uint64_t want=(uint64_t)legacy_##name args; if ((uint64_t)local_##name args!=want || (uint64_t)registers_##name args!=want) return fail(#name); } while(0)
@@ -33,8 +38,53 @@ static uint64_t bits(double value) { uint64_t b; memcpy(&b,&value,8); return b; 
 extern uint64_t pipeline_order;
 #define ORDER(prefix) do { pipeline_order=0; (void)prefix##_Order(0); if (pipeline_order!=123456) return fail("left-to-right call order"); } while(0)
 #endif
+static int countdown_checks(void)
+{
+	const uint64_t seeds[]={0,UINT64_MAX,UINT64_C(1)<<63};
+	for (int64_t n=-3;n<=128;n++) {
+		uint64_t sum=0,reverse=0,step=0,bound=0,tail=0;
+		for (int64_t i=n;i>0;i--) { sum+=(uint64_t)i; reverse+=(uint64_t)(i-1); tail+=(uint64_t)i+2; if(i>1)bound+=(uint64_t)i; }
+		for (int64_t i=n;i>0;i-=2)step+=(uint64_t)i;
+		uint8_t narrow_sum=0; for(int i=(int8_t)n;i>0;i--)narrow_sum+=(uint8_t)i;
+		SAME(CountdownReverse,(n)); SAME(CountdownStep,(n)); SAME(CountdownBound,(n)); SAME(CountdownTail,(n)); SAME(CountdownNarrow,(n));
+		if ((uint64_t)registers_CountdownReverse(n)!=reverse)return fail("countdown reversed order oracle");
+		if ((uint64_t)registers_CountdownStep(n)!=step)return fail("countdown step oracle");
+		if ((uint64_t)registers_CountdownBound(n)!=bound)return fail("countdown bound oracle");
+		if ((uint64_t)registers_CountdownTail(n)!=tail)return fail("countdown extra statement oracle");
+		if ((uint8_t)registers_CountdownNarrow((int8_t)n)!=narrow_sum)return fail("narrow countdown oracle");
+		SAME(CountdownCounter,(n)); if(registers_CountdownCounter(n)!=(n>0?0:n))return fail("signed countdown final counter");
+		for (unsigned s=0;s<sizeof seeds/sizeof *seeds;s++) {
+			SAME(Countdown,(n,(int64_t)seeds[s]));
+			if ((uint64_t)registers_Countdown(n,(int64_t)seeds[s])!=seeds[s]+sum)return fail("signed countdown wrapping oracle");
+			if(n>=0) {
+				SAME(UnsignedCountdown,((uint64_t)n,seeds[s])); SAME(UnsignedCountdownCounter,((uint64_t)n));
+				if(registers_UnsignedCountdown((uint64_t)n,seeds[s])!=seeds[s]+sum || registers_UnsignedCountdownCounter((uint64_t)n)!=0)return fail("unsigned countdown oracle");
+			}
+		}
+	}
+	// Aliasing the counter is a different recurrence; avoid its infinite n=1.
+	for (uint64_t n=2;n<=7;n++) {
+		uint64_t want=n; while(want && !(want>>63))want=want*2-1;
+		SAME(CountdownAlias,((int64_t)n)); if((uint64_t)registers_CountdownAlias((int64_t)n)!=want)return fail("aliased countdown recurrence");
+	}
+	// Huge bounds execute only the proven closed form, under the harness timeout.
+	const uint64_t limits[]={UINT64_C(0x7fffffff),UINT64_C(0x100000000),INT64_MAX,UINT64_C(1)<<63,UINT64_MAX-1,UINT64_MAX};
+	uint64_t state=UINT64_C(0x123456789abcdef);
+	for(unsigned i=0;i<sizeof limits/sizeof *limits+64;i++) {
+		state=state*UINT64_C(6364136223846793005)+1;
+		uint64_t n=i<sizeof limits/sizeof *limits?limits[i]:state; uint64_t sum=(uint64_t)(((__uint128_t)n*((__uint128_t)n+1))/2);
+		for(unsigned s=0;s<sizeof seeds/sizeof *seeds;s++) {
+			if(registers_UnsignedCountdown(n,seeds[s])!=seeds[s]+sum || registers_UnsignedCountdownCounter(n)!=0)return fail("full-width unsigned countdown oracle");
+			int64_t signed_n=(int64_t)n;
+			uint64_t want=seeds[s]+(signed_n>0?sum:0);
+			if((uint64_t)registers_Countdown(signed_n,(int64_t)seeds[s])!=want || registers_CountdownCounter(signed_n)!=(signed_n>0?0:signed_n))return fail("full-width signed countdown oracle");
+		}
+	}
+	return 0;
+}
 int main(void)
 {
+	if(countdown_checks())return 1;
 	const uint64_t integers[]={0,1,127,128,UINT32_MAX,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for (unsigned i=0;i<sizeof integers/sizeof *integers;i++) {
 		uint64_t a=integers[i]; SAME(Immediate,(a)); SAME(Shifts,(a)); SAME(Pressure,(a)); SAME(Across,(a)); SAME(Order,(a));
