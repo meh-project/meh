@@ -45,10 +45,11 @@ gates.
 
 Prioritise coroutine fanout and mld performance, followed by gzip.
 
-Audit hot-path byte loops and string/byte conversions before choosing structural
-performance changes. Separate fixed-width loads/stores, bulk copies/fills and
+Audit copy necessity, hot-path byte loops and string/byte conversions before
+choosing structural performance changes. Separate fixed-width loads/stores, bulk copies/fills and
 required byte-wise algorithms. Record operation/byte counts, available bulk
-helpers and boundary/alias coverage alongside allocation and lookup costs.
+helpers, ownership/lifetime proofs and boundary/alias coverage alongside
+allocation and lookup costs.
 
 After native object emission is complete, profile representative workloads
 before selecting further optimisations. Measure compiler, runtime-library and
@@ -95,14 +96,23 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce temporary relocation storage in tracing:** the
-  [live-state audit](../meh-docs/audits/mld-live-state-2026-11-06.md) measures
-  tracing at about 167 ms. Count per-atom relocation-bucket allocations, then
-  trial contiguous section-relative ranges with the existing bucket fallback
-  for noncontiguous input. Preserve atom/reference order, addend handling and
-  first-error precedence; keep scratch data private to each invocation. Retain
-  the existing timing/RSS gates. Loading/selection (about 485 ms) and remaining
-  relocation application (about 335 ms) are larger subsequent targets.
+- **Improve shared byte-copy throughput:** the
+  [byte audit](../meh-docs/audits/mld-byte-operations-2026-11-06.md) measures a
+  19.5 MB native copy at 5.57 ms aligned and 18.19 ms with mismatched alignment,
+  versus about 0.4–0.46 ms for native memmove. Trial baseline A64 paired
+  general-register loads/stores and unrolled blocks without CPU dispatch;
+  retain exact tails, overlap, small-copy and freestanding semantics. Validate
+  native/LLVM guarded memory, views and compiler workloads as well as mld.
+- **Remove unnecessary copying before widening it:** reuse Darwin archive-index
+  string-table slices within one parse; investigate signing page hashes over
+  bounded ranges, owned image/signing buffers and owned input views. Preserve
+  public input independence, backing-storage lifetimes and first-error order.
+  Keep these trials separate from primitive changes and retention decisions.
+- **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
+  2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
+  allocation and validation. Separate those costs before choosing a reader
+  change. Relocation application remains about 335 ms in the preceding coarse
+  profile. Keep endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Validate malformed caller-created Unit targets:** a raw external target
   index of 999 with five symbols produces a bounds panic on the baseline. The
   audit retains the failing fixture. Return a bounded diagnostic before indexing
