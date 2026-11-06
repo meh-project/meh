@@ -90,18 +90,13 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce regular-file snapshot accumulation:** `ReadfileBytesInfo` already
-  knows the opened regular file's size, but appends every byte through
-  `ReadAmountBytes`. The [bounded-read screen](../meh-docs/audits/mld-bulk-copy-trial-2026-11-06.md)
-  reaches 3.49 seconds with 112 descriptor checks, but builds on the rejected
-  bulk-copy trial. Compare bounded reading alone and combined byte-copy removal
-  against the retained baseline. Preserve EOF probing, partial-data results,
-  read limits, metadata checks and close-error precedence; require full gates.
-- **Measure repeated atom-marking work:** stack samples show metadata
-  classification below repeated `markReferenced` calls. Count already-live
-  requests and occupied relocation buckets before changing either path.
-  Preserve validation, aliases, weak/coalesced references and fresh invocation
-  state for mutable public inputs.
+- **Verify direct binary output:** the private writer in the
+  [bounded-input audit](../meh-docs/audits/mld-bounded-inputs-2026-11-06.md)
+  reaches 3.14 seconds with lower RSS. Test short writes, zero progress, invalid
+  counts and close-error precedence, then run full correctness and timing gates.
+- **Reduce relocation patching overhead:** the same audit records about
+  0.88 seconds in patching. Measure field-range overlap marking against the
+  current byte loop; preserve public overlap validation and diagnostic order.
 - **Measure cached-target return routing:** 693,738 of 821,552 target-helper
   calls return an existing ordinary address. Preserve GOT/TLVP overrides,
   branch slots, local targets and diagnostic order before changing that path.
@@ -109,6 +104,11 @@ and binary size with LLVM where relevant.
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
   preserve its cold acquisition, snapshot and unchanged warm-reuse assertions.
+- **Handle LLVM/ThreadSanitizer unwind inputs:** the descriptor fixture's
+  explicit mld link rejects CIE augmentation `zPLR` with both baseline and
+  candidate providers. The bounded-input audit retains both failures and the
+  successful Apple-linked instrumented run; preserve diagnostics while adding
+  support separately.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
