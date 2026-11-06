@@ -75,6 +75,9 @@ and stdlib paths.
 - **Compiler:** attribute and reduce the native build-cache hit path, which still
   takes about ten seconds for the representative programme despite a verified hit.
   Preserve source, provider, tool, SDK and link-option invalidation contracts.
+- **Native ARM64 compiler:** investigate register-copy analysis and ownership
+  traffic during function emission, which takes about 46 seconds in the separate
+  phase diagnostic. Preserve register effects, liveness and lifetime contracts.
 - **Native amd64:** reduce the confirmed bounded loop and call costs. Register
   pipeline/LLVM ratios reach about 19x for loops, 6.5x for summation and 3.8x for
   a private FP call. Preserve public-call interposition, wrapping arithmetic,
