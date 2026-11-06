@@ -150,12 +150,18 @@ and stdlib paths.
 
 ### Linker
 
-- **Measure relocation-target cache misses:** the
-  [retained-address audit](../meh-docs/audits/mld-retained-address-2026-11-06.md)
-  removes repeated symbol-output address searches. Count local section targets
-  reaching `liveRelocationTarget` after slot overrides and cache checks; trial
-  their validated atom mappings using existing per-invocation state, preserving
-  GOT/TLVP/branch overrides, addends and public validation.
+- **Reduce temporary relocation storage in tracing:** the
+  [live-state audit](../meh-docs/audits/mld-live-state-2026-11-06.md) measures
+  tracing at about 167 ms. Count per-atom relocation-bucket allocations, then
+  trial contiguous section-relative ranges with the existing bucket fallback
+  for noncontiguous input. Preserve atom/reference order, addend handling and
+  first-error precedence; keep scratch data private to each invocation. Retain
+  the existing timing/RSS gates. Loading/selection (about 485 ms) and remaining
+  relocation application (about 335 ms) are larger subsequent targets.
+- **Validate malformed caller-created Unit targets:** a raw external target
+  index of 999 with five symbols produces a bounds panic on the baseline. The
+  audit retains the failing fixture. Return a bounded diagnostic before indexing
+  while preserving valid dead-reference handling and object-decoder diagnostics.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
