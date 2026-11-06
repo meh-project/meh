@@ -90,12 +90,14 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Trial bounded block copying for live atoms:** the
-  [relocation-miss audit](../meh-docs/audits/mld-relocation-misses-2026-11-06.md)
-  removes local-symbol address searches. The remaining byte-copy loop in
-  `LiveAtomBytes` is visible in the profile. Inspect access to the existing
-  runtime byte mover before adding a helper; preserve range diagnostics,
-  zero-sized atoms, alignment, independent buffers and caller-owned inputs.
+- **Reduce repeated symbol-table grouping lookups:** trial reusing each
+  `imageSymbolOrder` bucket instead of looking it up again before appending.
+  Preserve duplicate ordering and per-call state; compare both provider modes
+  against `6138eea`. The
+  [checked-copy audit](../meh-docs/audits/mld-checked-copy-trial-2026-11-06.md)
+  records the completed copy trial's RSS rejection and unpromoted string-output
+  variants. Distinguish executable-page growth from allocation peaks before
+  revisiting those variants; retain the existing time/RSS acceptance gates.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
