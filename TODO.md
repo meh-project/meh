@@ -90,12 +90,11 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Compact private relocation indices and cache traced symbol atoms:** the
-  [input-lifetime audit](../meh-docs/audits/mld-input-lifetimes-2026-11-06.md)
-  identifies remaining symbol-trace work. The fixed compiler input has 821,555
-  source indices but only 17,051 runs. Trial per-invocation run encoding and
-  ordinary-symbol caching; preserve arbitrary record order, aliases, addend
-  retention, diagnostic order and caller mutations between invocations.
+- **Measure private symbol-address lookup costs:** the
+  [symbol-reuse audit](../meh-docs/audits/mld-symbol-reuse-2026-11-06.md) removes
+  repeated liveness walks. Evaluate existing symbol-to-atom mappings on address
+  cache misses before changing binary atom searches; preserve aliases, local
+  offsets, coalesced bodies, slot overrides and public validation.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
