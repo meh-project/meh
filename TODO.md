@@ -90,15 +90,18 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Reduce remaining admission and tracing costs:** the
-  [image-copy audit](../meh-docs/audits/mld-image-copy-2026-11-06.md) records a
-  private reader-cache trial improving compiler linking by about 2%, with
-  unchanged RSS. Count initial source-atom lookup locality before selecting a
-  larger change. Preserve diagnostic order and fresh state for mutable inputs;
-  require full correctness and matched timing/RSS gates before promotion.
-- **Prove last-use ownership of decoded CLI units:** inspect references retaining
-  the decoded graph after pointer-fixup collection, then measure a private
-  release trial. Preserve caller-owned inputs, contexts and archive lifetimes.
+- **Use bulk copying for validated byte ranges:** the
+  [locality audit](../meh-docs/audits/mld-trace-locality-2026-11-06.md) retains a
+  private section/cache-copy trial improving compiler linking by about 8%, with
+  unchanged RSS. Preserve independent buffers, empty/nil results, diagnostics
+  and public snapshot behaviour; require full correctness and timing/RSS gates.
+- **Reduce regular-file snapshot accumulation:** `ReadfileBytesInfo` already
+  knows the opened regular file's size, but appends every byte through
+  `ReadAmountBytes`. Trial bounded direct reads while preserving EOF probing,
+  partial-data results, read limits, metadata checks and close-error precedence.
+- **Measure cached-target return routing:** 693,738 of 821,552 target-helper
+  calls return an existing ordinary address. Preserve GOT/TLVP overrides,
+  branch slots, local targets and diagnostic order before changing that path.
 - **Diagnose external archive warm-cache reuse:** the explicit-archive cache
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
