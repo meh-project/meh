@@ -96,20 +96,13 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Improve shared byte-copy throughput:** the
-  [byte audit](../meh-docs/audits/mld-byte-operations-2026-11-06.md) measures a
-  19.5 MB native copy at 5.57 ms aligned and 18.19 ms with mismatched alignment,
-  versus about 0.4–0.46 ms for native memmove. Trial baseline A64 paired
-  general-register loads/stores and unrolled blocks without CPU dispatch;
-  retain exact tails, overlap, small-copy and freestanding semantics. Validate
-  native/LLVM guarded memory, views and compiler workloads as well as mld.
-  The [standalone mover trial](../meh-docs/audits/mld-paired-copy-trial-2026-11-06.md)
-  fails compiler type-check timing. The
-  [combined constructor trial](../meh-docs/audits/mld-required-copies-trial-2026-11-06.md)
-  improves timing but increases static linker RSS by 16 KiB; the
-  [strNew-only trial](../meh-docs/audits/mld-strnew-copy-trial-2026-11-06.md)
-  increases shared linker RSS by 16 KiB. Trial indexed addressing to reduce
-  pointer-update instructions before repeating full acceptance.
+- **Extend shared byte-copy coverage:** the
+  [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
+  native throughput to 27–30 GB/s and compiler/linker timings without RSS
+  regression. Trial already-validated image section/linkedit payload copies
+  next; image encoding still takes about 129 ms. Audit growth and consuming
+  append/prepend loops with alias/lifetime proofs before replacing them. Keep
+  signing changes separate; its current phase takes about 127 ms.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
   bounded ranges, owned image/signing buffers and owned input views. Preserve
@@ -117,7 +110,8 @@ and binary size with LLVM where relevant.
   Keep these trials separate from primitive changes and retention decisions.
 - **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
   2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
-  allocation and validation. Separate those costs before choosing a reader
+  allocation and validation; the refreshed accepted-copy profile measures
+  decoding at about 280 ms. Separate those costs before choosing a reader
   change. Relocation application remains about 335 ms in the preceding coarse
   profile. Keep endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Validate malformed caller-created Unit targets:** a raw external target
