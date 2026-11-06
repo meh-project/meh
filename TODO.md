@@ -116,9 +116,9 @@ and binary size with LLVM where relevant.
   decoding at about 280 ms. Unrolled expressions have no clear static gain and
   increase shared-linker RSS; reusable scalar bounds are already accepted.
   [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
-  are accepted. Test whether the existing stack-free runtime leaf proof can also
-  improve ordinary callable retain/release helpers, which still save a frame
-  around simple atomic operations, before compiler-wide borrowing changes.
+  and [callable runtime leaves](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md)
+  are accepted. Capture the full process before ranking further decoding,
+  relocation or compiler-wide borrowing changes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
@@ -145,6 +145,14 @@ and binary size with LLVM where relevant.
   candidate providers. The bounded-input audit retains both failures and the
   successful Apple-linked instrumented run; preserve diagnostics while adding
   support separately.
+- **Reconcile native runtime callback exports:** the full runtime ABI group
+  reports four LLVM-only `.dealloc.finish` symbols on both accepted baseline and
+  callable-leaf candidate. Preserve its export-parity assertion; actual private
+  C ABI and concurrent retain controls pass. See the
+  [callable-leaf audit](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md).
+- **Diagnose LLVM mixed-ownership function values:** the native group passes,
+  but the LLVM executable raises a bus error on baseline and candidate. Keep
+  the failing assertion and frozen evidence in the callable-leaf audit.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
