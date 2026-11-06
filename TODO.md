@@ -90,11 +90,8 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- **Verify direct binary output:** the private writer in the
-  [bounded-input audit](../meh-docs/audits/mld-bounded-inputs-2026-11-06.md)
-  reaches 3.14 seconds with lower RSS. Test short writes, zero progress, invalid
-  counts and close-error precedence, then run full correctness and timing gates.
-- **Reduce relocation patching overhead:** the same audit records about
+- **Reduce relocation patching overhead:** the
+  [bounded-input audit](../meh-docs/audits/mld-bounded-inputs-2026-11-06.md) records about
   0.88 seconds in patching. Measure field-range overlap marking against the
   current byte loop; preserve public overlap validation and diagnostic order.
 - **Measure cached-target return routing:** 693,738 of 821,552 target-helper
@@ -104,6 +101,10 @@ and binary size with LLVM where relevant.
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
   preserve its cold acquisition, snapshot and unchanged warm-reuse assertions.
+  The [direct-output audit](../meh-docs/audits/mld-direct-output-2026-11-06.md)
+  also reproduces the driver integration's unchanged-warm-build linker invocation
+  on both unchanged writer and candidate after `-Z` support. Keep that assertion
+  intact and distinguish it from the successful external CLI self-hosting.
 - **Handle LLVM/ThreadSanitizer unwind inputs:** the descriptor fixture's
   explicit mld link rejects CIE augmentation `zPLR` with both baseline and
   candidate providers. The bounded-input audit retains both failures and the
