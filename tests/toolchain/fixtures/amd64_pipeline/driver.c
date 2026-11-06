@@ -32,6 +32,20 @@ DECL(uint64_t,ArgU16,(uint16_t)); DECL(uint64_t,CallU16,(uint16_t));
 DECL(uint64_t,ArgU32,(uint32_t)); DECL(uint64_t,CallU32,(uint32_t));
 DECL(int64_t,ArgStack,(int8_t,int16_t,int32_t,uint8_t,uint16_t,uint32_t,int8_t,uint16_t));
 DECL(uint64_t,CallWideU8,(uint8_t,uint8_t));
+DECL(int64_t,Ascending,(int64_t,int64_t));
+DECL(int64_t,AscendingBody,(int64_t,int64_t));
+DECL(int64_t,AscendingShadow,(int64_t,int64_t));
+DECL(int64_t,AscendingOne,(int64_t,int64_t));
+DECL(int64_t,AscendingMax,(int64_t,int64_t));
+DECL(uint64_t,AscendingUnsigned,(uint64_t,uint64_t));
+DECL(uint64_t,AscendingUnsignedBody,(uint64_t,uint64_t));
+DECL(uint64_t,AscendingUnsignedShadow,(uint64_t,uint64_t));
+DECL(int64_t,AscendingStart,(int64_t));
+DECL(int64_t,AscendingStep,(int64_t));
+DECL(int64_t,AscendingExtra,(int64_t));
+DECL(int64_t,AscendingLimit,(int64_t));
+DECL(int64_t,AscendingIndex,(int64_t));
+DECL(int64_t,AscendingShadowIndex,(int64_t));
 static int fail(const char *name) { fprintf(stderr,"pipeline mismatch: %s\n",name); return 1; }
 static uint64_t bits(double value) { uint64_t b; memcpy(&b,&value,8); return b; }
 #define SAME(name,args) do { uint64_t want=(uint64_t)legacy_##name args; if ((uint64_t)local_##name args!=want || (uint64_t)registers_##name args!=want) return fail(#name); } while(0)
@@ -73,6 +87,39 @@ static int narrow_checks(void)
 #ifdef PIPELINE_INTERPOSITION
  if(pipeline_stack_probe(legacy_ArgStack)!=INT64_C(2000098773) || pipeline_stack_probe(local_ArgStack)!=INT64_C(2000098773) || pipeline_stack_probe(registers_ArgStack)!=INT64_C(2000098773))return fail("noncanonical narrow stack slots");
 #endif
+ return 0;
+}
+static int ascending_checks(void)
+{
+ const uint64_t seeds[]={0,UINT64_MAX,UINT64_C(1)<<63};
+ for(int64_t n=-3;n<=128;n++) {
+  uint64_t sum=0,shadow=0,one=0,large=0,start=0,step=0,extra=0,changed=0;
+  for(int64_t i=0;i<n;i++) {sum+=(uint64_t)i;shadow+=(uint64_t)i+10;one+=(uint64_t)i+1;large+=(uint64_t)i+INT64_MAX;extra+=(uint64_t)i+1;}
+  for(int64_t i=1;i<n;i++)start+=(uint64_t)i+10;
+  for(int64_t i=0;i<n;i+=2)step+=(uint64_t)i;
+  for(int64_t i=0,end=n;i<end;i++,end--)changed+=(uint64_t)i;
+  SAME(AscendingStart,(n));SAME(AscendingStep,(n));SAME(AscendingExtra,(n));SAME(AscendingLimit,(n));SAME(AscendingIndex,(n));SAME(AscendingShadowIndex,(n));
+  if((uint64_t)registers_AscendingStart(n)!=start || (uint64_t)registers_AscendingStep(n)!=step || (uint64_t)registers_AscendingExtra(n)!=extra || (uint64_t)registers_AscendingLimit(n)!=changed)return fail("ascending near-miss oracle");
+  if(registers_AscendingIndex(n)!=(n>0?n:0) || registers_AscendingShadowIndex(n)!=(n>0?n:0))return fail("ascending final index and shadow identities");
+  for(unsigned j=0;j<sizeof seeds/sizeof *seeds;j++) {
+   int64_t seed=(int64_t)seeds[j];SAME(Ascending,(n,seed));SAME(AscendingBody,(n,seed));SAME(AscendingShadow,(n,seed));SAME(AscendingOne,(n,seed));SAME(AscendingMax,(n,seed));
+   if((uint64_t)registers_Ascending(n,seed)!=seeds[j]+sum || (uint64_t)registers_AscendingBody(n,seed)!=seeds[j]+sum || (uint64_t)registers_AscendingShadow(n,seed)!=seeds[j]+shadow || (uint64_t)registers_AscendingOne(n,seed)!=seeds[j]+one || (uint64_t)registers_AscendingMax(n,seed)!=seeds[j]+large)return fail("ascending signed sum oracle");
+   if(n>=0) {SAME(AscendingUnsigned,((uint64_t)n,seeds[j]));SAME(AscendingUnsignedBody,((uint64_t)n,seeds[j]));SAME(AscendingUnsignedShadow,((uint64_t)n,seeds[j]));if(registers_AscendingUnsigned((uint64_t)n,seeds[j])!=seeds[j]+sum || registers_AscendingUnsignedBody((uint64_t)n,seeds[j])!=seeds[j]+sum || registers_AscendingUnsignedShadow((uint64_t)n,seeds[j])!=seeds[j]+sum-(uint64_t)n)return fail("ascending unsigned sum oracle");}
+  }
+ }
+ const uint64_t limits[]={UINT64_C(0x7fffffff),UINT64_C(0x100000000),INT64_MAX,UINT64_C(1)<<63,UINT64_MAX-1,UINT64_MAX};
+ uint64_t state=UINT64_C(0x123456789abcdef);
+ for(unsigned i=0;i<sizeof limits/sizeof *limits+64;i++) {
+  state=state*UINT64_C(6364136223846793005)+1;uint64_t n=i<sizeof limits/sizeof *limits?limits[i]:state;
+  uint64_t sum=(uint64_t)(((__uint128_t)n*(n-1))/2);
+  for(unsigned j=0;j<sizeof seeds/sizeof *seeds;j++) {
+   uint64_t seed=seeds[j];
+   if(registers_AscendingUnsigned(n,seed)!=seed+sum || registers_AscendingUnsignedBody(n,seed)!=seed+sum || registers_AscendingUnsignedShadow(n,seed)!=seed+sum-n)return fail("full-width unsigned ascending oracle");
+   int64_t sn=(int64_t)n;uint64_t want=seed+(sn>0?sum:0);
+   if((uint64_t)registers_Ascending(sn,(int64_t)seed)!=want || (uint64_t)registers_AscendingBody(sn,(int64_t)seed)!=want || (uint64_t)registers_AscendingShadow(sn,(int64_t)seed)!=want+(sn>0?n*10:0) || (uint64_t)registers_AscendingOne(sn,(int64_t)seed)!=want+(sn>0?n:0) || (uint64_t)registers_AscendingMax(sn,(int64_t)seed)!=want+(sn>0?n*INT64_MAX:0))return fail("full-width signed ascending oracle");
+   if(registers_AscendingIndex(sn)!=(sn>0?sn:0) || registers_AscendingShadowIndex(sn)!=(sn>0?sn:0))return fail("full-width final ascending index");
+  }
+ }
  return 0;
 }
 static int countdown_checks(void)
@@ -121,7 +168,7 @@ static int countdown_checks(void)
 }
 int main(void)
 {
-	if(narrow_checks() || countdown_checks())return 1;
+	if(narrow_checks() || countdown_checks() || ascending_checks())return 1;
 	const uint64_t integers[]={0,1,127,128,UINT32_MAX,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for (unsigned i=0;i<sizeof integers/sizeof *integers;i++) {
 		uint64_t a=integers[i]; SAME(Immediate,(a)); SAME(Shifts,(a)); SAME(Pressure,(a)); SAME(Across,(a)); SAME(Order,(a));

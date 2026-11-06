@@ -78,8 +78,9 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** extend the verified [countdown-sum lowering](../meh-docs/audits/amd64-countdown-sum-2026-11-06.md)
-  to other independently proven pure recurrences, and measure scalar-call transport.
+- **Native amd64:** close the remaining `Sum` and scalar-call gaps after the
+  verified [ascending sums and C ABI repair](../meh-docs/audits/amd64-ascending-sums-2026-11-06.md).
+  Extend pure recurrence coverage only with independent full-width and lifetime proofs.
   Preserve public-call interposition, wrapping arithmetic, exact FP and ABI
   controls; keep full-programme lowering coverage separate.
 - **Runtime:** investigate ownership and transient allocation costs using native
@@ -100,6 +101,10 @@ and stdlib paths.
   spawnburst timing cost when optimisation work resumes. Preserve the ownership
   and cancellation guarantees documented in the
   [repair controls](../meh-docs/audits/coroutine-blocker-repairs-2026-11-04.md).
+- **Linux coroutine follow-up:** attribute the measured fanout/channel gaps and
+  single-worker lifecycle sensitivity to configured worker count in the
+  [Meh/Go comparison](../meh-docs/audits/linux-amd64-coroutines-go-2026-11-06.md).
+  Full coroutine programmes still use LLVM on amd64; CPU attribution remains open.
 - **Close the remaining fanout performance gap:** measure current matched
   workloads, migration, allocation, registry and individual locks before
   choosing further arena or scheduler changes.
