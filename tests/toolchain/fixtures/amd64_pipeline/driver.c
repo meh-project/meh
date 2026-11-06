@@ -24,6 +24,14 @@ DECL(uint64_t,UnsignedCountdown,(uint64_t,uint64_t)); DECL(uint64_t,UnsignedCoun
 DECL(int64_t,CountdownReverse,(int64_t)); DECL(int64_t,CountdownStep,(int64_t));
 DECL(int64_t,CountdownBound,(int64_t)); DECL(int64_t,CountdownTail,(int64_t));
 DECL(int64_t,CountdownAlias,(int64_t)); DECL(int8_t,CountdownNarrow,(int64_t));
+DECL(int64_t,ArgI8,(int8_t)); DECL(int64_t,CallI8,(int8_t));
+DECL(int64_t,ArgI16,(int16_t)); DECL(int64_t,CallI16,(int16_t));
+DECL(int64_t,ArgI32,(int32_t)); DECL(int64_t,CallI32,(int32_t));
+DECL(uint64_t,ArgU8,(uint8_t)); DECL(uint64_t,CallU8,(uint8_t));
+DECL(uint64_t,ArgU16,(uint16_t)); DECL(uint64_t,CallU16,(uint16_t));
+DECL(uint64_t,ArgU32,(uint32_t)); DECL(uint64_t,CallU32,(uint32_t));
+DECL(int64_t,ArgStack,(int8_t,int16_t,int32_t,uint8_t,uint16_t,uint32_t,int8_t,uint16_t));
+DECL(uint64_t,CallWideU8,(uint8_t,uint8_t));
 static int fail(const char *name) { fprintf(stderr,"pipeline mismatch: %s\n",name); return 1; }
 static uint64_t bits(double value) { uint64_t b; memcpy(&b,&value,8); return b; }
 #define SAME(name,args) do { uint64_t want=(uint64_t)legacy_##name args; if ((uint64_t)local_##name args!=want || (uint64_t)registers_##name args!=want) return fail(#name); } while(0)
@@ -36,8 +44,37 @@ static uint64_t bits(double value) { uint64_t b; memcpy(&b,&value,8); return b; 
 } while(0)
 #ifdef PIPELINE_INTERPOSITION
 extern uint64_t pipeline_order;
+typedef int64_t (*narrow_stack_fn)(int8_t,int16_t,int32_t,uint8_t,uint16_t,uint32_t,int8_t,uint16_t);
+extern int64_t pipeline_stack_probe(narrow_stack_fn);
 #define ORDER(prefix) do { pipeline_order=0; (void)prefix##_Order(0); if (pipeline_order!=123456) return fail("left-to-right call order"); } while(0)
 #endif
+#ifdef PIPELINE_INTERPOSITION
+#define NARROW_RESULT(input) UINT64_C(0xfedcba98fffffffd)
+#else
+#define NARROW_RESULT(input) (input)
+#endif
+#define CHECK_NARROW(suffix,type) do { \
+ type input=(type)values[i]; SAME(Arg##suffix,(input)); SAME(Call##suffix,(input)); \
+ if((uint64_t)registers_Arg##suffix(input)!=(uint64_t)input || \
+    (uint64_t)registers_Call##suffix(input)!=(uint64_t)(type)NARROW_RESULT(input))return fail("narrow " #suffix " C boundary"); \
+} while(0)
+static int narrow_checks(void)
+{
+ SAME(CallWideU8,(250,250)); if(registers_CallWideU8(250,250)!=244)return fail("public narrow argument expression");
+ const uint64_t values[]={0,1,127,128,255,256,32767,32768,65535,65536,UINT32_MAX,UINT64_C(1)<<31,UINT64_MAX-2,UINT64_MAX};
+ for(unsigned i=0;i<sizeof values/sizeof *values;i++) {
+  CHECK_NARROW(I8,int8_t); CHECK_NARROW(I16,int16_t); CHECK_NARROW(I32,int32_t);
+  CHECK_NARROW(U8,uint8_t); CHECK_NARROW(U16,uint16_t); CHECK_NARROW(U32,uint32_t);
+  int8_t a=(int8_t)values[i],g=(int8_t)(values[i]^127); int16_t b=(int16_t)(values[i]^12345); int32_t c=(int32_t)values[i];
+  uint8_t d=(uint8_t)values[i]; uint16_t e=(uint16_t)values[i],h=(uint16_t)(values[i]^65535); uint32_t f=(uint32_t)values[i];
+  SAME(ArgStack,(a,b,c,d,e,f,g,h));
+  if(registers_ArgStack(a,b,c,d,e,f,g,h)!=(int64_t)a+b+c+d+e+f+g+h)return fail("narrow stack arguments");
+ }
+#ifdef PIPELINE_INTERPOSITION
+ if(pipeline_stack_probe(legacy_ArgStack)!=INT64_C(2000098773) || pipeline_stack_probe(local_ArgStack)!=INT64_C(2000098773) || pipeline_stack_probe(registers_ArgStack)!=INT64_C(2000098773))return fail("noncanonical narrow stack slots");
+#endif
+ return 0;
+}
 static int countdown_checks(void)
 {
 	const uint64_t seeds[]={0,UINT64_MAX,UINT64_C(1)<<63};
@@ -84,7 +121,7 @@ static int countdown_checks(void)
 }
 int main(void)
 {
-	if(countdown_checks())return 1;
+	if(narrow_checks() || countdown_checks())return 1;
 	const uint64_t integers[]={0,1,127,128,UINT32_MAX,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for (unsigned i=0;i<sizeof integers/sizeof *integers;i++) {
 		uint64_t a=integers[i]; SAME(Immediate,(a)); SAME(Shifts,(a)); SAME(Pressure,(a)); SAME(Across,(a)); SAME(Order,(a));

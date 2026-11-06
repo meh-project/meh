@@ -73,4 +73,77 @@ registers.FPPick:
 	ret
 .Lunaligned:
 	ud2
+
+# Public narrow returns leave the unused upper bits deliberately noncanonical.
+.globl legacy.RetI8,local.RetI8,registers.RetI8
+.type legacy.RetI8,@function
+legacy.RetI8:
+.type local.RetI8,@function
+local.RetI8:
+.type registers.RetI8,@function
+registers.RetI8:
+.globl legacy.RetI16,local.RetI16,registers.RetI16
+.type legacy.RetI16,@function
+legacy.RetI16:
+.type local.RetI16,@function
+local.RetI16:
+.type registers.RetI16,@function
+registers.RetI16:
+.globl legacy.RetI32,local.RetI32,registers.RetI32
+.type legacy.RetI32,@function
+legacy.RetI32:
+.type local.RetI32,@function
+local.RetI32:
+.type registers.RetI32,@function
+registers.RetI32:
+.globl legacy.RetU8,local.RetU8,registers.RetU8
+.type legacy.RetU8,@function
+legacy.RetU8:
+.type local.RetU8,@function
+local.RetU8:
+.type registers.RetU8,@function
+registers.RetU8:
+.globl legacy.RetU16,local.RetU16,registers.RetU16
+.type legacy.RetU16,@function
+legacy.RetU16:
+.type local.RetU16,@function
+local.RetU16:
+.type registers.RetU16,@function
+registers.RetU16:
+.globl legacy.RetU32,local.RetU32,registers.RetU32
+.type legacy.RetU32,@function
+legacy.RetU32:
+.type local.RetU32,@function
+local.RetU32:
+.type registers.RetU32,@function
+registers.RetU32:
+	movabsq $0xfedcba98fffffffd,%rax
+	ret
+.globl pipeline_stack_probe
+.type pipeline_stack_probe,@function
+pipeline_stack_probe:
+	movq %rdi,%r11
+	subq $24,%rsp
+	movabsq $0xdeadbeef000000f9,%rax
+	movq %rax,0(%rsp)
+	movabsq $0xabadcafebabeffff,%rax
+	movq %rax,8(%rsp)
+	movl $-5,%edi
+	movl $-32000,%esi
+	movl $-2000000000,%edx
+	movl $250,%ecx
+	movl $65000,%r8d
+	movl $4000000000,%r9d
+	call *%r11
+	addq $24,%rsp
+	ret
+.globl legacy.InspectU8,local.InspectU8,registers.InspectU8
+.type legacy.InspectU8,@function
+.type local.InspectU8,@function
+.type registers.InspectU8,@function
+legacy.InspectU8:
+local.InspectU8:
+registers.InspectU8:
+	movl %edi,%eax
+	ret
 .section .note.GNU-stack,"",@progbits
