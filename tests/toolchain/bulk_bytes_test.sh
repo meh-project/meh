@@ -16,7 +16,8 @@ ruby - "$fixture" > "$work/main.meh" <<'RUBY'
 root = ARGV.fetch(0)
 puts File.read("#{root}/clone.meh").sub('fn main()', 'fn checkClones()')
 puts File.read("#{root}/memory.meh").sub('fn main()', 'fn checkMemory()')
-puts 'fn main() { checkClones(); checkMemory() }'
+puts File.read("#{root}/copy.meh").sub('fn main()', 'fn checkCopies()')
+puts 'fn main() { checkClones(); checkMemory(); checkCopies() }'
 RUBY
 unset MEH_RUNTIME MEH_RUNTIME_LIB MEH_BACKEND MEH_BACKEND_OBJECT_ONLY MEH_LEAK MEH_CORO_STATS
 for backend in native llvm; do
@@ -30,13 +31,17 @@ for backend in native llvm; do
 		cat "$work/stdout" "$work/stderr" >&2; exit 1
 	fi
 	printf '%s\n' 'byte clones: independent values and empty allocations passed' \
-		'bulk bytes: guarded bounds, alignments, overlap and clearing passed' | cmp - "$work/stdout"
+		'bulk bytes: guarded bounds, alignments, overlap and clearing passed' \
+		'checked byte copy: bounds, overlap and nil slices passed' | cmp - "$work/stdout"
 	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' | cmp - "$work/stderr"
 	printf 'bulk bytes: %s passed\n' "$backend"
 done
 "$timeout" -k 5 60 "$compiler" script --stdlib "$root/stdlib" "$fixture/clone.meh" > "$work/script.stdout" 2> "$work/script.stderr"
 printf 'byte clones: independent values and empty allocations passed\n' | cmp - "$work/script.stdout"
 test ! -s "$work/script.stderr"
+"$timeout" -k 5 120 "$compiler" script --stdlib "$root/stdlib" "$fixture/copy.meh" > "$work/copy-script.stdout" 2> "$work/copy-script.stderr"
+printf 'checked byte copy: bounds, overlap and nil slices passed\n' | cmp - "$work/copy-script.stdout"
+test ! -s "$work/copy-script.stderr"
 # Compile the production helpers themselves with the minimal freestanding
 # runtime, without loading the hosted runtime or coroutine assembly.
 mkdir "$work/freestanding"
