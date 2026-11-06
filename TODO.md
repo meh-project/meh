@@ -65,17 +65,33 @@ retains the target inventory, workloads, identities and raw evidence. Keep
 screening opportunities separate from confirmed optimisation targets; compare
 programme runtime and binary size with LLVM on each host independently.
 
-### Matrix acceptance and baseline blockers
+### Matrix optimisation queue
 
-- Resolve fresh shared-stdlib provider generation's ambiguous `Object` imports;
-  retain the successful static-provider control and measure provider construction
-  separately from programme compilation.
-- Diagnose `completion` module resolution's unqualified `Kind` reference on both
-  Darwin ARM64 and Linux amd64. Import resolution is a correctness gate, not
-  execution or performance coverage.
-- Reconcile the retained legacy `embed.New` fixture with the immutable embedded
-  filesystem API, and diagnose the native `timepkg` fixture's unresolved `year`
-  symbol before using either as performance evidence.
+The [retained findings](../meh-docs/investigations/performance-matrix-2026-11-05/PROVISIONAL-FINDINGS.md)
+separate measured costs, proposed remedies and correctness/coverage blockers.
+
+- **Compiler:** investigate repeated IR scans in `patchStackReserve`. Two bounded
+  captures put string search on 51.5–63.5% of running stacks and reserve patching
+  on 31.7–42.5%; these overlap and are not whole-build percentages. Preserve stack
+  reserve accounting, exact output and self-hosting fixpoints.
+- **Compiler, native amd64:** address the confirmed bounded loop and call costs.
+  Current register-pipeline/LLVM ratios reach about 19x for loop kernels, 6.5x for
+  summation and 3.8x for a private FP call. Preserve interposable public calls,
+  integer overflow and bit-exact FP contracts. Keep native full-programme lowering
+  coverage separate from these scalar-object results.
+- **Runtime:** investigate ownership and allocation costs with lifetime proofs.
+  List retain/release use 20.7–26.9% of self sample weight in the compiler captures;
+  allocation/lock counts require separate interpretation. Do not infer contention
+  from acquisition counts or assume references are removable.
+- **Stdlib:** investigate string search setup and repeated text construction,
+  JSON number conversion/marshalling, hex encoding, sorting and UTF-8 decoding.
+  Use their validated kernels, separate confirmation batches and normal-artifact
+  profiles before estimating benefit or selecting a remedy.
+- **Correctness and coverage:** resolve shared-provider `Object` ambiguity,
+  `completion`'s unqualified `Kind`, native time's unresolved `year`, LLVM OS
+  `meh_syscall6`, qualified-receiver invalid IR and compound-field evaluation order.
+  Reconcile the INI duplicate-key and OS inherited-group fixture assumptions.
+  Diagnose Linux profiler signal failures; unavailable attribution remains unknown.
 
 ### Coroutine fanout
 
