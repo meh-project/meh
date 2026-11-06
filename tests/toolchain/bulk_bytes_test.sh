@@ -49,7 +49,7 @@ ruby - "$root/stdlib/runtime" "$fixture/minimal.meh" > "$work/freestanding/main.
 root = ARGV.fetch(0)
 sources = [root + '/byte_memory.meh']
 if File.file?(root + '/byte_move_arm64.meh')
- sources += [root + '/byte_move.meh', root + '/byte_move_arm64.meh']
+ sources += [root + '/byte_move_portable/move.meh', root + '/byte_move_arm64.meh']
 end
 sources.each { |path| puts File.read(path).sub("@mod runtime\n", '').gsub(/^fn /, "@unsafe\nfn ") }
 unless File.file?(root + '/byte_move_arm64.meh')
@@ -69,7 +69,7 @@ if ! MEH_CACHE_DIR="$work/cache" "$timeout" -k 5 240 "$compiler" build "$work/fr
 	cat "$work/minimal.build.log" >&2; exit 1
 fi
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
-	"$timeout" -k 5 60 qemu-system-aarch64 -machine virt -cpu cortex-a76 -m 128M \
+	"$timeout" -k 5 60 qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 128M \
 		-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$work/minimal.elf"
 	printf 'bulk bytes: minimal runtime execution passed\n'
 else
