@@ -105,14 +105,16 @@ and binary size with LLVM where relevant.
   Audit consuming append/prepend loops with alias/lifetime proofs before
   replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
   counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
-  regression; leave it unpromoted. The [equal-word comparison trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
-  leaves compiler linking unresolved. Its 3.33 million comparisons are mostly
-  short or differ in the first word. Measure helper-entry and temporary-register
-  costs before another loop trial: callable leaves currently exclude narrow
-  integer results, and copy forwarding covers memory operands rather than
-  general arithmetic sources. Prove narrow-result ABI and partial-register,
-  flag, call, label and stack behaviour before changing those passes. Keep
-  signing changes separate; its current phase takes about 127 ms.
+  regression; leave it unpromoted. Keep signing changes separate; its current
+  phase takes about 127 ms.
+- **Reduce comparison entry and remaining temporary-register costs:** the
+  [equal-word trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
+  leaves compiler linking unresolved; its 3.33 million comparisons are mostly
+  short or differ in the first word. [Arithmetic source forwarding](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md)
+  is accepted. Measure the remaining helper-entry cost before another loop
+  trial. Callable leaves still exclude narrow integer results; preserve
+  narrow-result ABI, partial-register, flag, call, label and stack behaviour,
+  and retain all programme controls when extending those proofs.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
   bounded ranges, owned image/signing buffers and owned input views. Preserve
@@ -149,8 +151,9 @@ and binary size with LLVM where relevant.
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Diagnose intermittent Apple weak-absolute output:** identical inputs and
-  command arguments omit the private strong weak-binding override once in
-  eleven diagnostic links. The existing assertion fails intermittently while
+  command arguments omit strong weak-binding overrides: private in the earlier
+  diagnostic and normal in the [arithmetic-forwarding trial](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md).
+  The existing assertion fails intermittently while
   baseline/candidate mld signed images match. Preserve the assertion and
   [recorded reference failure](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
   while finding a deterministic Apple oracle.
@@ -194,7 +197,7 @@ and binary size with LLVM where relevant.
 
 - **Measure allocation sizes, types and lifetimes at the live peak:** the
   [payload probe](../meh-docs/audits/memory-live-payload-2026-11-07.md)
-  splits 610.2 MiB compiler capacity into 373.5 MiB payload, 112.6 MiB headers
+  splits 610.2 MiB compiler-check capacity into 373.5 MiB payload, 112.6 MiB headers
   and 124.2 MiB rounding across 7.4 million live allocations. Rank fewer live
   objects, earlier intermediate release and additional aligned size classes
   from requested-size and object-type distributions before changing layouts.
@@ -202,7 +205,11 @@ and binary size with LLVM where relevant.
   compiler capacity is reusable at its live peak, versus 17.5 MiB for the linker.
   These capacities are not exact RSS decompositions; large free lists at
   shutdown do not explain the preceding compiler peak.
-  The compiler-check baseline peaks near 621 MiB; the target system has 2 GB.
+  Locate the full native-build peak separately: later control self-builds report
+  about 3.17 GiB maximum RSS, versus roughly 622 MiB for checking. The existing
+  payload decomposition does not cover that full-build peak. Identify its
+  phase before attributing it to instruction objects or allocator caches.
+  The target system has 2 GB.
   Performance trials may use up to 10 MB additional peak RSS, as authorised by
   the user. Preserve public ownership and mutations between calls; measure memory
   improvements independently of release timing acceptance.
