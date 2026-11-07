@@ -102,9 +102,12 @@ and binary size with LLVM where relevant.
   regression. [Checked image payload copies and reusable reader bounds](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
   are accepted. The user now allows up to 10 MB additional peak RSS for
   performance trials; memory reduction is tracked separately below.
-  Audit growth and consuming append/prepend loops with alias/lifetime proofs
-  before replacing them. In `bytesGrow`, preserve logical-length copying for
-  views and capacity copying for owners when using the existing bulk mover. Keep
+  Audit consuming append/prepend loops with alias/lifetime proofs before
+  replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
+  counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
+  regression; leave it unpromoted. Investigate string comparison's 3.4%
+  exclusive profile share, preserving nil ordering, canonical results,
+  binary bytes, alignment and bounded reads. Keep
   signing changes separate; its current phase takes about 127 ms.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
