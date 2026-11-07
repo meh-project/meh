@@ -169,12 +169,15 @@ and binary size with LLVM where relevant.
   zero-count costs, code placement and changes outside the five hot entries
   before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
   atomic ordering, exclusions and all programme controls.
-  Trial local descriptor/offset reuse in `macho.validateRelocationInstruction`:
-  the validation census counts 813,534 calls and 3,254,136 byte loads per
-  compiler link. Preserve its four byte reads, first-error order and input
-  lifetimes; inspect removed ownership calls before timing. This is separate
-  from rejected generic numeric-reader unrolling. Audit remaining
-  per-relocation byte reads/writes before broader borrowing.
+  The [profile after instruction-buffer reuse](../meh-docs/audits/mld-instruction-buffer-profile-2026-11-07.md)
+  attributes 17.2% inclusive samples to decoding. Count aligned relocation-table
+  eligibility before a whole-record load trial: 823,385 records currently use
+  two four-byte signed-size calls each. Preserve table-span validation, field
+  values, first-error order and a generic path for unaligned/native-byte-order
+  mismatches; LLVM raw loads require physical alignment. Hoist stable private
+  row counts/bases within the call, retaining no cache across mutable inputs.
+  Keep this separate from rejected generic numeric-reader unrolling. Audit
+  remaining per-relocation byte reads/writes before broader borrowing.
   Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
