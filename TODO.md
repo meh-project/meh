@@ -138,9 +138,9 @@ and binary size with LLVM where relevant.
   are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
   ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
   live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
-  The [fresh caller attribution](../meh-docs/audits/mld-stable-operands-profile-2026-11-07.md)
-  finds 30.0% ownership-helper self samples, led by decoding, slot collection
-  and string sorting.
+  The [profile after checked signing copies](../meh-docs/audits/mld-signing-copy-profile-2026-11-07.md)
+  finds 29.9% ownership-helper self samples, led by decoding, atom tracing,
+  relocation grouping, slot collection and string sorting.
   The [borrowed-list trial](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
   removes scalar-read reference pairs but remains unpromoted after unresolved
   static follow-ups. Keep its committed lifetime coverage; do not repeat it
