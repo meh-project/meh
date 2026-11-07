@@ -152,9 +152,11 @@ and binary size with LLVM where relevant.
   The [owning class-list read trial](../meh-docs/audits/mld-class-list-read-trial-2026-11-07.md)
   preserves loaded-element ownership and improves compiler linking by 1.7%,
   but remains unpromoted after an unresolved small-link follow-up. Keep its
-  committed destruction-count tests; do not repeat it unchanged. Inspect
-  readonly class arguments in private relocation validation next, counting
-  removed calls and any added frame/cleanup work before timing. A fresh
+  committed destruction-count tests; do not repeat it unchanged. The
+  [readonly validation-argument trial](../meh-docs/audits/mld-relocation-borrows-2026-11-07.md)
+  covers 5.74 million argument-ownership requests and improves compiler linking,
+  but remains unpromoted after an unresolved shared small-link follow-up.
+  Keep that trial separate and do not repeat it unchanged. A fresh
   eleven-pair LLVM-generated diagnostic remains slower than native (1.84×
   compiler linking); switching backends does not close the gap.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
@@ -167,7 +169,12 @@ and binary size with LLVM where relevant.
   zero-count costs, code placement and changes outside the five hot entries
   before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
   atomic ordering, exclusions and all programme controls.
-  Audit remaining per-relocation byte reads/writes before broader borrowing.
+  Trial local descriptor/offset reuse in `macho.validateRelocationInstruction`:
+  the validation census counts 813,534 calls and 3,254,136 byte loads per
+  compiler link. Preserve its four byte reads, first-error order and input
+  lifetimes; inspect removed ownership calls before timing. This is separate
+  from rejected generic numeric-reader unrolling. Audit remaining
+  per-relocation byte reads/writes before broader borrowing.
   Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
