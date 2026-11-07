@@ -175,14 +175,16 @@ and binary size with LLVM where relevant.
 
 ### Memory side-task
 
-- **Measure live payload and allocation rounding:** the private
-  [capacity probe](../meh-docs/audits/memory-live-capacity-2026-11-06.md)
-  measures 610.1 MiB live compiler block capacity with only 1.2 MiB reusable at
-  its live peak; the linker has 170.6 MiB live and 17.5 MiB reusable. Separate
-  requested payload, headers and size-class rounding, then identify dominant
-  allocation sites and lifetimes before changing layouts or releasing
-  intermediates earlier. These capacities are not exact RSS decompositions.
-  Large free lists at shutdown do not explain the preceding compiler peak.
+- **Measure allocation sizes, types and lifetimes at the live peak:** the
+  [payload probe](../meh-docs/audits/memory-live-payload-2026-11-07.md)
+  splits 610.2 MiB compiler capacity into 373.5 MiB payload, 112.6 MiB headers
+  and 124.2 MiB rounding across 7.4 million live allocations. Rank fewer live
+  objects, earlier intermediate release and additional aligned size classes
+  from requested-size and object-type distributions before changing layouts.
+  The linker has 127.0 MiB payload within 170.6 MiB live capacity. Only 1.2 MiB
+  compiler capacity is reusable at its live peak, versus 17.5 MiB for the linker.
+  These capacities are not exact RSS decompositions; large free lists at
+  shutdown do not explain the preceding compiler peak.
   The compiler-check baseline peaks near 621 MiB; the target system has 2 GB.
   Performance trials may use up to 10 MB additional peak RSS, as authorised by
   the user. Preserve public ownership and mutations between calls; measure memory
