@@ -141,10 +141,13 @@ and binary size with LLVM where relevant.
   live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
   The [fresh caller attribution](../meh-docs/audits/mld-ownership-callers-2026-11-07.md)
   finds 31.4% ownership-helper self samples spread across application callers.
-  Investigate stable primitive reads through borrowed list parameters next:
-  prove caller lifetime, replacement ownership and cancellation before extending
-  the existing local-read proof. Keep side-effectful indices, managed elements
-  and TSAN outside that trial; require executed ownership and boundary coverage.
+  The [borrowed-list trial](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  removes scalar-read reference pairs but remains unpromoted after unresolved
+  static follow-ups. Keep its committed lifetime coverage; do not repeat it
+  unchanged. Next investigate repeated parent-field results, including
+  `addresses.plan.partition`, in live relocation application. Prove a fresh
+  owning local's lifetime and cache point after existing validation, preserve
+  first-error order, and observe caller mutations between invocations.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
@@ -192,6 +195,11 @@ and binary size with LLVM where relevant.
 - **Diagnose LLVM mixed-ownership function values:** the native group passes,
   but the LLVM executable raises a bus error on baseline and candidate. Keep
   the failing assertion and frozen evidence in the callable-leaf audit.
+- **Preserve borrowed list field arguments across LLVM callbacks:** a callback
+  replaces the field before an explicitly borrowing free function reads its
+  list parameter. Native passes; accepted and candidate LLVM fail the same
+  assertion. Keep the [frozen reproducer and logs](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  and the separate consuming-call and implicit-method controls intact.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
