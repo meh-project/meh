@@ -14,7 +14,7 @@ class AMD64LeafCode
 	source:string
 	line:int64
 }
-class AMD64ScalarFunction { operations:[]AMD64Operation; items:[]amd64obj.Item; prologueEnd:int64; stackBytes:int64 }
+class AMD64ScalarFunction { operations:[]AMD64Operation; items:[]amd64obj.Item; prologueEnd:int64; stackBytes:int64; frameParameters:[]int64 }
 fn requireAMD64(ok:bool, message:string) { if !ok { eprintln(message); exit(1) } }
 fn operation(k:int64, d:amd64.Register, s:amd64.Register) AMD64Operation
 {
@@ -89,12 +89,103 @@ fn main()
 	requireAMD64(amd64Opcode(push) == amd64.PUSH, "pending values remain on the stack across calls")
 	known = operation(amd64.CALL,nil,nil); known.knownCall = true; known.argumentUses = uint64(1) << 7; amd64Effects(known)
 	requireAMD64((known.uses & (uint64(1) << 7)) != 0 and (known.uses & (uint64(1) << 8)) == 0, "known calls observe ABI arguments without inventing non-argument register uses")
-	gpForwardingChecks(); branchSimplificationChecks(); argumentCycleChecks(); stackProofChecks(); println("AMD64 effects, liveness, local selection, register and argument proofs passed")
+	gpForwardingChecks(); branchSimplificationChecks(); argumentCycleChecks(); stackProofChecks(); zeroFlowChecks(); frameRemovalChecks()
+	println("AMD64 effects, liveness, local selection, register and argument proofs passed")
 
 
 }
 
 fn amd64PromoteHomes(f:AMD64ScalarFunction) AMD64Promotion { ret new AMD64Promotion }
+
+fn zeroFlowChecks()
+{
+	for value = [int64(-1),0,1,2147483647,2147483648,4294967295,4294967296]
+	{
+		literal = operation(amd64.MOVImm,amd64.GPR(0,64),nil); literal.item.instruction.immediate = value
+		f = new AMD64ScalarFunction; f.operations = [literal,operation(amd64.RET,nil,nil)]
+		amd64AnalyseOperations(f); amd64ImmediateSelection(f)
+		requireAMD64((literal.item.instruction.destination.width == 32) == (value >= 0 and value <= 2147483647),"compact MOV materialisation preserves full-width values and the encoder range")
+	}
+	for liveFlags = [false,true]
+	{
+		for opcode = [int64(amd64.ADDReg),amd64.SUBReg,amd64.IMULReg]
+		{
+			zero = operation(amd64.MOVImm,amd64.GPR(10,64),nil)
+			arithmetic = operation(opcode,amd64.GPR(0,64),amd64.GPR(10,64))
+			f = new AMD64ScalarFunction; f.operations = [zero,arithmetic]
+			if liveFlags { append(f.operations,branchOperation(amd64.Jcc,"done")) }
+			append(f.operations,labelOperation("done")); append(f.operations,operation(amd64.RET,nil,nil))
+			amd64AnalyseOperations(f); amd64FoldZeroes(f)
+			requireAMD64((amd64Opcode(arithmetic) == opcode) == liveFlags,"zero folds preserve live arithmetic flags")
+		}
+	}
+	for value = [int64(0),1]
+	{
+		zero = operation(amd64.MOVImm,amd64.GPR(10,64),nil)
+		write = operation(amd64.MOVImm,amd64.GPR(10,64),nil); write.item.instruction.immediate = value
+		add = operation(amd64.ADDReg,amd64.GPR(0,64),amd64.GPR(10,64))
+		f = new AMD64ScalarFunction
+		f.operations = [zero,operation(amd64.TESTReg,amd64.GPR(0,64),amd64.GPR(0,64)),branchOperation(amd64.Jcc,"join"),write,labelOperation("join"),add,operation(amd64.RET,nil,nil)]
+		amd64AnalyseOperations(f); amd64FoldZeroes(f)
+		requireAMD64((amd64Opcode(add) == amd64.MOVReg) == (value == 0),"zero facts intersect every predecessor at joins")
+	}
+	zero = operation(amd64.MOVImm,amd64.GPR(10,64),nil)
+	add = operation(amd64.ADDReg,amd64.GPR(0,64),amd64.GPR(10,64))
+	f = new AMD64ScalarFunction; f.operations = [zero,labelOperation("loop"),add,branchOperation(amd64.JMP,"loop")]
+	amd64AnalyseOperations(f); amd64FoldZeroes(f)
+	requireAMD64(amd64Opcode(add) == amd64.ADDReg,"back edges reject forward-only zero proofs")
+	literal = operation(amd64.MOVImm,amd64.GPR(10,64),nil); literal.item.instruction.immediate = 7
+	f.operations = [literal,labelOperation("loop"),branchOperation(amd64.JMP,"loop")]
+	amd64AnalyseOperations(f); amd64ImmediateSelection(f)
+	requireAMD64(literal.item.instruction.destination.width == 64,"compact literals leave retained loop layouts unchanged")
+}
+
+fn parameterLoad(slot:int64, destination:int64) AMD64Operation
+{
+	op = operation(amd64.MOVLoad,amd64.GPR(destination,64),nil); op.home = slot
+	i = op.item.instruction; i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex
+	i.memory.base = amd64.GPR(5,64); i.memory.displacement = -8 * slot; amd64Effects(op); ret op
+}
+fn frameFixture(parameters:[]int64) AMD64ScalarFunction
+{
+	f = new AMD64ScalarFunction; f.frameParameters = parameters; f.stackBytes = 8 + len(parameters) * 8
+	f.operations = [labelOperation("entry"),operation(amd64.PUSH,amd64.GPR(5,64),nil),operation(amd64.MOVReg,amd64.GPR(5,64),amd64.GPR(4,64))]
+	for bank = parameters { append(f.operations,operation(amd64.PUSH,amd64.GPR(bank,64),nil)) }
+	f.prologueEnd = len(f.operations); ret f
+}
+fn frameReturn(f:AMD64ScalarFunction)
+{
+	append(f.operations,operation(amd64.MOVReg,amd64.GPR(4,64),amd64.GPR(5,64)))
+	append(f.operations,operation(amd64.POP,amd64.GPR(5,64),nil)); append(f.operations,operation(amd64.RET,nil,nil))
+}
+fn frameRemovalChecks()
+{
+	f = frameFixture([int64(7)]); append(f.operations,labelOperation("again")); append(f.operations,parameterLoad(1,0)); append(f.operations,branchOperation(amd64.JMP,"again")); frameReturn(f)
+	amd64AnalyseOperations(f); requireAMD64(!amd64TrimFrame(f,new AMD64Promotion),"retained loops keep their accepted frame layout")
+	f = frameFixture([int64(7)]); append(f.operations,operation(amd64.DIVReg,amd64.GPR(10,64),nil)); frameReturn(f)
+	amd64AnalyseOperations(f); requireAMD64(!amd64TrimFrame(f,new AMD64Promotion),"trapping operations retain their accepted frame layout")
+	f = frameFixture([int64(7)]); append(f.operations,parameterLoad(1,0)); frameReturn(f)
+	amd64AnalyseOperations(f); requireAMD64(amd64TrimFrame(f,new AMD64Promotion) and amd64VerifyStack(f),"unused parameter storage leaves a verified frame pointer")
+	requireAMD64(len(f.operations) == 7 and f.prologueEnd == 3,"parameter home bypass removes its push without removing the frame pointer")
+	for call = [false,true]
+	{
+		f = frameFixture([int64(7)]); op = parameterLoad(1,0)
+		if call { op = operation(amd64.CALL,nil,nil) } else { op.item.instruction.opcode = amd64.MOVStore; amd64Effects(op) }
+		append(f.operations,op); frameReturn(f); amd64AnalyseOperations(f)
+		requireAMD64(!amd64TrimFrame(f,new AMD64Promotion) and amd64Opcode(f.operations[3]) == amd64.PUSH,"calls and writable homes retain their complete frame")
+	}
+	f = frameFixture([int64(7),6]); append(f.operations,parameterLoad(1,6)); append(f.operations,parameterLoad(2,7)); f.prologueEnd = len(f.operations)
+	append(f.operations,operation(amd64.MOVReg,amd64.GPR(0,64),amd64.GPR(6,64)))
+	append(f.operations,operation(amd64.ADDReg,amd64.GPR(0,64),amd64.GPR(7,64))); frameReturn(f)
+	p = new AMD64Promotion; p.homes[1] = 6; p.homes[2] = 7; amd64AnalyseOperations(f)
+	requireAMD64(amd64TrimFrame(f,p) and amd64VerifyStack(f),"parameter copy cycles preserve a valid frame")
+	values = new(map[int64]int64); values[7] = 11; values[6] = 19
+	for position = 3; position < f.prologueEnd; position += 1
+	{
+		i = f.operations[position].item.instruction; values[i.destination.number] = values[i.source.number]
+	}
+	requireAMD64(values[6] == 11 and values[7] == 19,"parameter initialisation evaluates every incoming register before overwriting it")
+}
 
 fn branchOperation(opcode:int64, target:string) AMD64Operation
 {

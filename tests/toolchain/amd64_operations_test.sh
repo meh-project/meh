@@ -7,5 +7,7 @@ tmp=$(mktemp -d /tmp/meh-amd64-operations.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/unit"
 cp "$root/mehc/amd64_operations.meh" "$root/mehc/amd64_local.meh" "$root/mehc/amd64_scalar_argument_copies.meh" "$root/mehc/amd64_register_helpers.meh" "$root/mehc/amd64_register_forwarding.meh" "$root/mehc/amd64_temporaries.meh" "$root/mehc/amd64_stack_verify.meh" "$root/tests/toolchain/fixtures/amd64_operations_unit.meh" "$tmp/unit/"
+cp "$root/mehc/amd64_scalar_zeroes.meh" "$tmp/unit/"
+cp "$root/mehc/amd64_scalar_frames.meh" "$tmp/unit/"
 if ! "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 "$tmp/check"
