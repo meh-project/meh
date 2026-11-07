@@ -123,9 +123,13 @@ and binary size with LLVM where relevant.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
-  no clear preliminary linker gain and remains unpromoted. Investigate
-  callable runtime release helpers with a proven frame-free cold tail call;
-  keep tail bodies out of inlining and preserve ABI, ordering and exclusions.
+  no clear preliminary linker gain and remains unpromoted. The
+  [callable release-tail trial](../meh-docs/audits/mld-callable-release-tails-2026-11-07.md)
+  improves compiler linking by 3.3% and checking by 2.5%, but is rejected after
+  confirmed depth/fanout/spawnlocal regressions. Isolate individual helpers,
+  zero-count costs, code placement and changes outside the five hot entries
+  before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
+  atomic ordering, exclusions and all programme controls.
   Audit remaining per-relocation byte reads/writes before broader borrowing.
   Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
