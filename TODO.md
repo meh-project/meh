@@ -121,8 +121,12 @@ and binary size with LLVM where relevant.
   ranks ownership helpers at 34% exclusive, relocation application at 19%
   inclusive and numeric reads alone at 3% on the preceding baseline.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
-  is accepted. Audit remaining per-relocation byte reads/writes and numeric
-  homes in hot generated functions before broader compiler borrowing changes.
+  is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
+  activates preserved registers after isolating a cold map lookup, but shows
+  no clear preliminary linker gain and remains unpromoted. Investigate
+  callable runtime release helpers with a proven frame-free cold tail call;
+  keep tail bodies out of inlining and preserve ABI, ordering and exclusions.
+  Audit remaining per-relocation byte reads/writes before broader borrowing.
   Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
