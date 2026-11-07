@@ -105,9 +105,13 @@ and binary size with LLVM where relevant.
   Audit consuming append/prepend loops with alias/lifetime proofs before
   replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
   counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
-  regression; leave it unpromoted. Investigate string comparison's 3.4%
-  exclusive profile share, preserving nil ordering, canonical results,
-  binary bytes, alignment and bounded reads. Keep
+  regression; leave it unpromoted. The [equal-word comparison trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
+  leaves compiler linking unresolved. Its 3.33 million comparisons are mostly
+  short or differ in the first word. Measure helper-entry and temporary-register
+  costs before another loop trial: callable leaves currently exclude narrow
+  integer results, and copy forwarding covers memory operands rather than
+  general arithmetic sources. Prove narrow-result ABI and partial-register,
+  flag, call, label and stack behaviour before changing those passes. Keep
   signing changes separate; its current phase takes about 127 ms.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
