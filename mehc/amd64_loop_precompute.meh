@@ -1,0 +1,227 @@
+@mod mehc
+@dot compiler
+@inc amd64
+@inc amd64obj
+
+// Analysis owns values and outcomes; no output is emitted until every proof
+// succeeds. Unknown values, effects and exhausted budgets retain loop lowering.
+class AMD64LoopOutcomes
+{
+	types:ScalarExpressionTypes
+	loop:Node
+	index:int64
+	limit:int64
+	kind:int64
+	visits:int64
+	valid:bool
+	locals:map[int64]bool
+	values:map[int64]uint64
+	accumulators:[]int64
+	deltas:map[int64]uint64
+	columns:[][]uint64
+	indices:[]uint64
+	indexObserved:bool
+	fn init(types:ScalarExpressionTypes)
+	{
+		self.types = types; self.valid = true
+		self.locals = new(map[int64]bool); self.values = new(map[int64]uint64)
+		self.accumulators = new([]int64); self.deltas = new(map[int64]uint64)
+		self.columns = new([][]uint64); self.indices = new([]uint64)
+	}
+	fn visit() bool
+	{
+		self.visits += 1
+		if self.visits > 1024 { self.valid = false }
+		ret self.valid
+	}
+	fn identity(n:Node) int64
+	{
+		b = self.types.Binding(n)
+		if b == nil or b.typ.width != 64 or b.typ.kind != self.kind { self.valid = false; ret 0 }
+		ret b.identity
+	}
+	fn expression(n:Node) uint64
+	{
+		if !self.visit() { ret 0 }
+		if n.kind == N.IntLit or n.kind == N.BoolLit { ret uint64(n.value) }
+		if n.kind == N.Name
+		{
+			id = self.identity(n); value, known = self.values[id]
+			if !known { self.valid = false }; ret value
+		}
+		if n.kind == N.Unary and n.text == "-" and len(n.parts) == 1 { ret uint64(0) - self.expression(n.parts[0]) }
+		if n.kind != N.Binary or len(n.parts) != 2 { self.valid = false; ret 0 }
+		a = self.expression(n.parts[0]); b = self.expression(n.parts[1]); op = n.text
+		if op == "+" { ret a + b }; if op == "-" { ret a - b }; if op == "*" { ret a * b }
+		result = false
+		if op == "==" { result = a == b } else if op == "!=" { result = a != b }
+		else if self.kind == TK.UInt
+		{
+			if op == "<" { result = a < b } else if op == "<=" { result = a <= b }
+			else if op == ">" { result = a > b } else if op == ">=" { result = a >= b }
+			else { self.valid = false }
+		}
+		else
+		{
+			if op == "<" { result = int64(a) < int64(b) } else if op == "<=" { result = int64(a) <= int64(b) }
+			else if op == ">" { result = int64(a) > int64(b) } else if op == ">=" { result = int64(a) >= int64(b) }
+			else { self.valid = false }
+		}
+		if result { ret 1 }; ret 0
+	}
+	fn inspectExpression(n:Node)
+	{
+		if !self.visit() { ret }
+		if n.kind == N.IntLit or n.kind == N.BoolLit { ret }
+		if n.kind == N.Name
+		{
+			id = self.identity(n); if id != self.index and !self.locals[id] { self.valid = false }; ret
+		}
+		if n.kind == N.Unary and n.text == "-" and len(n.parts) == 1 { self.inspectExpression(n.parts[0]); ret }
+		if n.kind == N.Binary and len(n.parts) == 2
+		{
+			op = n.text
+			if op == "+" or op == "-" or op == "*" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+			{
+				self.inspectExpression(n.parts[0]); self.inspectExpression(n.parts[1]); ret
+			}
+		}
+		self.valid = false
+	}
+	// Inspect both arms, including those not selected during interpretation.
+	fn inspect(nodes:[]Node)
+	{
+		for n = nodes
+		{
+			if !self.visit() { ret }
+			if n.coFlag != 0 or n.coLoopFlag != 0 { self.valid = false; ret }
+			if n.kind == N.CommentLine or n.kind == N.Break or n.kind == N.Continue { continue }
+			if n.kind == N.VarDecl and len(n.parts) <= 1 and !n.flag and n.text != "_"
+			{
+				id = self.identity(n)
+				if id == self.index or id == self.limit { self.valid = false; ret }
+				self.locals[id] = true
+				if len(n.parts) == 1 { self.inspectExpression(n.parts[0]) }; continue
+			}
+			if n.kind == N.Compound and n.text == "+" and len(n.parts) == 2 and n.parts[0].kind == N.Name
+			{
+				id = self.identity(n.parts[0])
+				if id == self.index or id == self.limit { self.valid = false; ret }
+				self.inspectExpression(n.parts[1])
+				continue
+			}
+			if n.kind == N.If and len(n.parts) == 1 { self.inspectExpression(n.parts[0]); self.inspect(n.extra); self.inspect(n.more); continue }
+			if n.kind == N.Block and !n.flag { self.inspect(n.parts); continue }
+			self.valid = false; ret
+		}
+	}
+	// Local declarations must belong exclusively to this body. This also rejects
+	// a VarDecl-shaped reassignment of a binding declared outside the loop.
+	fn outside(nodes:[]Node)
+	{
+		for n = nodes
+		{
+			if !self.visit() { ret }
+			if n == self.loop { continue }
+			b = self.types.Binding(n)
+			if b != nil and self.locals[b.identity] { self.valid = false; ret }
+			if b != nil and b.identity == self.index { self.indexObserved = true }
+			self.outside(n.parts); self.outside(n.extra); self.outside(n.more); self.outside(n.tail)
+		}
+	}
+	// 0 falls through, 1 breaks and 2 continues. All arithmetic wraps at 64 bits.
+	fn execute(nodes:[]Node) int64
+	{
+		for n = nodes
+		{
+			if !self.visit() { ret 0 }
+			if n.kind == N.CommentLine { continue }
+			if n.kind == N.Break { ret 1 }; if n.kind == N.Continue { ret 2 }
+			if n.kind == N.VarDecl
+			{
+				value = uint64(0); if len(n.parts) == 1 { value = self.expression(n.parts[0]) }
+				self.values[self.identity(n)] = value; continue
+			}
+			if n.kind == N.Compound
+			{
+				id = self.identity(n.parts[0]); value = self.expression(n.parts[1])
+				if self.locals[id]
+				{
+					old, known = self.values[id]; if !known { self.valid = false; ret 0 }
+					self.values[id] = old + value
+				}
+				else
+				{
+					_, known = self.deltas[id]
+					if !known { append(self.accumulators,id); self.deltas[id] = 0 }
+					self.deltas[id] += value
+				}
+				continue
+			}
+			transfer = int64(0)
+			if n.kind == N.If
+			{
+				if self.expression(n.parts[0]) != 0 { transfer = self.execute(n.extra) }
+				else { transfer = self.execute(n.more) }
+			}
+			else if n.kind == N.Block { transfer = self.execute(n.parts) }
+			else { self.valid = false; ret 0 }
+			if !self.valid or transfer != 0 { ret transfer }
+		}
+		ret 0
+	}
+	fn snapshot(index:uint64)
+	{
+		// New accumulators may first be reached in a later iteration.
+		for len(self.columns) < len(self.accumulators)
+		{
+			column = new([]uint64)
+			for index = 0; index < len(self.indices); index += 1 { append(column,0) }; append(self.columns,column)
+		}
+		for column, id = self.accumulators { append(self.columns[column],self.deltas[id]) }
+		append(self.indices,index)
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn boundedLoopPlan(n:Node) AMD64LoopOutcomes
+	{
+		if self.pipeline != "registers" or n.flag or len(n.parts) != 1 or len(n.extra) != 1 or len(n.more) != 1 { ret nil }
+		init = n.parts[0]; test = n.extra[0]; step = n.more[0]
+		if init.kind != N.VarDecl or len(init.parts) != 1 or init.parts[0].kind != N.IntLit or init.parts[0].value != 0 { ret nil }
+		if test.kind != N.Binary or test.text != "<" or len(test.parts) != 2 or test.parts[0].kind != N.Name { ret nil }
+		bound = test.parts[1]; if bound.kind != N.Name and bound.kind != N.IntLit { ret nil }
+		if step.kind != N.Compound or step.text != "+" or len(step.parts) != 2 or step.parts[0].kind != N.Name or step.parts[1].kind != N.IntLit or step.parts[1].value != 1 { ret nil }
+		b = self.types.Binding(init); if b == nil or b.typ.width != 64 or (b.typ.kind != TK.Int and b.typ.kind != TK.UInt) { ret nil }
+		p = new AMD64LoopOutcomes(self.types); p.loop = n; p.kind = b.typ.kind; p.index = b.identity
+		if p.identity(test.parts[0]) != p.index or p.identity(step.parts[0]) != p.index { ret nil }
+		if bound.kind == N.Name { p.limit = p.identity(bound); if p.limit == p.index { ret nil } }
+		p.inspect(n.tail); p.outside(self.currentFunction.node.tail)
+		if !p.valid { ret nil }
+		p.snapshot(0); terminal = false
+		for index = 0; index <= 16; index += 1
+		{
+			if bound.kind == N.IntLit
+			{
+				if p.kind == TK.Int and int64(index) >= bound.value { terminal = true; break }
+				if p.kind == TK.UInt and uint64(index) >= uint64(bound.value) { terminal = true; break }
+			}
+			p.values = new(map[int64]uint64); p.values[p.index] = uint64(index)
+			transfer = p.execute(n.tail); if !p.valid { ret nil }
+			final = uint64(index + 1); if transfer == 1 { final = uint64(index); terminal = true }
+			p.snapshot(final); if terminal { break }
+		}
+		if !terminal { ret nil }
+		// Every observable result must agree before merging saturated end cases.
+		for len(p.indices) > 1
+		{
+			last = len(p.indices) - 1; equal = !p.indexObserved or p.indices[last] == p.indices[last - 1]
+			for column = p.columns { equal = equal and column[last] == column[last - 1] }
+			if !equal { break }
+			p.indices = p.indices[:last]
+			for index, column = p.columns { p.columns[index] = column[:last] }
+		}
+		ret p
+	}
+}
