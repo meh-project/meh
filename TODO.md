@@ -105,8 +105,11 @@ and binary size with LLVM where relevant.
   Audit consuming append/prepend loops with alias/lifetime proofs before
   replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
   counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
-  regression; leave it unpromoted. Keep signing changes separate; its current
-  phase takes about 127 ms.
+  regression; leave it unpromoted. Keep signing changes separate. The
+  [fresh profile](../meh-docs/audits/mld-stable-operands-profile-2026-11-07.md)
+  attributes 8.5% inclusive samples to signing. Count its full-image byte copy
+  and trial the existing checked bulk-copy helper before changing ownership or
+  page-hash APIs; preserve input independence and exact signed output.
 - **Reduce comparison entry and remaining temporary-register costs:** the
   [equal-word trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
   leaves compiler linking unresolved; its 3.33 million comparisons are mostly
@@ -139,15 +142,17 @@ and binary size with LLVM where relevant.
   are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
   ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
   live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
-  The [fresh caller attribution](../meh-docs/audits/mld-ownership-callers-2026-11-07.md)
-  finds 31.4% ownership-helper self samples spread across application callers.
+  The [fresh caller attribution](../meh-docs/audits/mld-stable-operands-profile-2026-11-07.md)
+  finds 30.0% ownership-helper self samples, led by decoding, slot collection
+  and string sorting.
   The [borrowed-list trial](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
   removes scalar-read reference pairs but remains unpromoted after unresolved
   static follow-ups. Keep its committed lifetime coverage; do not repeat it
-  unchanged. Next investigate repeated parent-field results, including
-  `addresses.plan.partition`, in live relocation application. Prove a fresh
-  owning local's lifetime and cache point after existing validation, preserve
-  first-error order, and observe caller mutations between invocations.
+  unchanged. [Stable relocation parents and scalar byte operands](../meh-docs/audits/mld-stable-relocation-operands-2026-11-07.md)
+  are accepted and eliminate 6.67 million temporary reference pairs per compiler
+  link. Count remaining ownership arguments before broader borrowing. Omitting
+  a managed-list receiver reference must still retain the loaded element; do
+  not reuse the primitive finish path unchanged.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
