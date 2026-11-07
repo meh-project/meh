@@ -5,6 +5,13 @@ items to their remaining work.
 
 Deferred ideas are in the [wish list](docs/wishlist.md).
 
+Compiler and standard-library changes must remain buildable by the latest
+frozen v3 bootstrap through its native backend. Verify the first-hop compiler
+and its native mld output; the
+[compatibility audit](../meh-docs/audits/mld-v3-bootstrap-compatibility-2026-11-08.md)
+records the required explicit symbol-table result types. Keep this gate alongside
+performance acceptance, with fresh matching providers and unchanged installed tools.
+
 ## Coroutine correctness
 
 - Diagnose the Linux/amd64 mixed-argument fixture timeout at 2/4/10 workers.
