@@ -149,6 +149,14 @@ and binary size with LLVM where relevant.
   link. Count remaining ownership arguments before broader borrowing. Omitting
   a managed-list receiver reference must still retain the loaded element; do
   not reuse the primitive finish path unchanged.
+  The [owning class-list read trial](../meh-docs/audits/mld-class-list-read-trial-2026-11-07.md)
+  preserves loaded-element ownership and improves compiler linking by 1.7%,
+  but remains unpromoted after an unresolved small-link follow-up. Keep its
+  committed destruction-count tests; do not repeat it unchanged. Inspect
+  readonly class arguments in private relocation validation next, counting
+  removed calls and any added frame/cleanup work before timing. A fresh
+  eleven-pair LLVM-generated diagnostic remains slower than native (1.84×
+  compiler linking); switching backends does not close the gap.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
