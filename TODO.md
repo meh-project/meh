@@ -86,8 +86,9 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** close the remaining `Sum` and scalar-call gaps after the
-  verified [ascending sums and C ABI repair](../meh-docs/audits/amd64-ascending-sums-2026-11-06.md).
+- **Native amd64:** reduce remaining `Sum` zero-initialisation/temporary traffic
+  and scalar-call staging after the measured
+  [branch cleanup](../meh-docs/audits/amd64-branch-cleanup-2026-11-07.md).
   Extend pure recurrence coverage only with independent full-width and lifetime proofs.
   Preserve public-call interposition, wrapping arithmetic, exact FP and ABI
   controls; keep full-programme lowering coverage separate.
