@@ -102,14 +102,20 @@ and binary size with LLVM where relevant.
   regression. [Checked image payload copies and reusable reader bounds](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
   are accepted. The user now allows up to 10 MB additional peak RSS for
   performance trials; memory reduction is tracked separately below.
-  Audit growth and consuming
-  append/prepend loops with alias/lifetime proofs before replacing them. Keep
+  Audit growth and consuming append/prepend loops with alias/lifetime proofs
+  before replacing them. In `bytesGrow`, preserve logical-length copying for
+  views and capacity copying for owners when using the existing bulk mover. Keep
   signing changes separate; its current phase takes about 127 ms.
 - **Remove unnecessary copying before widening it:** reuse Darwin archive-index
   string-table slices within one parse; investigate signing page hashes over
   bounded ranges, owned image/signing buffers and owned input views. Preserve
   public input independence, backing-storage lifetimes and first-error order.
   Keep these trials separate from primitive changes and retention decisions.
+  The [symbol string copy trials](../meh-docs/audits/mld-symbol-string-copy-trials-2026-11-07.md)
+  remain unpromoted: planned allocation has an unresolved small-link gate;
+  direct string copying improves compiler linking by 1.9% but confirms a 1.0%
+  pingpong regression. Establish the programme effect before revisiting the
+  runtime addition; do not repeat unchanged trials or weaken controls.
 - **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
   2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
   allocation and validation; the refreshed accepted-copy profile measures
@@ -117,9 +123,9 @@ and binary size with LLVM where relevant.
   increase shared-linker RSS; reusable scalar bounds are already accepted.
   [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
   and [callable runtime leaves](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md)
-  are accepted. The [whole-process sample](../meh-docs/audits/mld-whole-process-profile-2026-11-06.md)
-  ranks ownership helpers at 34% exclusive, relocation application at 19%
-  inclusive and numeric reads alone at 3% on the preceding baseline.
+  are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
+  ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
+  live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
