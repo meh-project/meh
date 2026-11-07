@@ -105,11 +105,7 @@ and binary size with LLVM where relevant.
   Audit consuming append/prepend loops with alias/lifetime proofs before
   replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
   counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
-  regression; leave it unpromoted. Keep signing changes separate. The
-  [fresh profile](../meh-docs/audits/mld-stable-operands-profile-2026-11-07.md)
-  attributes 8.5% inclusive samples to signing. Count its full-image byte copy
-  and trial the existing checked bulk-copy helper before changing ownership or
-  page-hash APIs; preserve input independence and exact signed output.
+  regression; leave it unpromoted.
 - **Reduce comparison entry and remaining temporary-register costs:** the
   [equal-word trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
   leaves compiler linking unresolved; its 3.33 million comparisons are mostly
