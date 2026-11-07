@@ -125,6 +125,10 @@ and binary size with LLVM where relevant.
   direct string copying improves compiler linking by 1.9% but confirms a 1.0%
   pingpong regression. Establish the programme effect before revisiting the
   runtime addition; do not repeat unchanged trials or weaken controls.
+  The [relocation-span trial](../meh-docs/audits/mld-relocation-spans-2026-11-07.md)
+  avoids 823,385 temporary reference copies and saves about 15.5 MiB linker RSS,
+  but remains unpromoted after an unresolved shared small-link follow-up.
+  Keep its committed interleaving/mutation coverage; do not repeat it unchanged.
 - **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
   2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
   allocation and validation; the refreshed accepted-copy profile measures
@@ -135,6 +139,12 @@ and binary size with LLVM where relevant.
   are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
   ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
   live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
+  The [fresh caller attribution](../meh-docs/audits/mld-ownership-callers-2026-11-07.md)
+  finds 31.4% ownership-helper self samples spread across application callers.
+  Investigate stable primitive reads through borrowed list parameters next:
+  prove caller lifetime, replacement ownership and cancellation before extending
+  the existing local-read proof. Keep side-effectful indices, managed elements
+  and TSAN outside that trial; require executed ownership and boundary coverage.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
