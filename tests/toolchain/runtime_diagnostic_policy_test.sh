@@ -24,7 +24,7 @@ for backend in ${MEH_POLICY_BACKENDS:-native llvm}; do
 		set -- --runtime auto --strip never
 		case "$mode" in
 			symbols) set -- "$@" --profile-symbols ;;
-			unoptimised) set -- "$@" -O 0 ;;
+			unoptimised) set -- "$@" --opt none ;;
 			full) set -- --runtime full --strip never ;;
 		esac
 		if [ "$backend" = native ]; then set -- "$@" --linker mld

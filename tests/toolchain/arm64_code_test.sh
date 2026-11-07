@@ -95,6 +95,7 @@ sed -n '/^fn arm64OwnReassignedStructParametersCode(/,/^}/p' "$root/mehc/arm64_s
 cp "$root/tests/toolchain/fixtures/arm64_function_setup_code_unit.meh" "$tmp/unit/"
 cp "$root/mehc/arm64_machine.meh" "$root/mehc/arm64_machine_effects.meh" "$root/mehc/arm64_machine_code.meh" "$root/mehc/arm64_machine_frames.meh" "$root/mehc/arm64_code_queries.meh" "$root/mehc/arm64_machine_function.meh" "$root/mehc/arm64_machine_cfg.meh" "$root/mehc/arm64_machine_colour.meh" "$root/mehc/arm64_machine_rewrite.meh" "$root/tests/toolchain/fixtures/arm64_machine_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_cfg_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_colour_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_rewrite_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_frames_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_code_unit.meh" "$tmp/unit/"
 cp "$root/tests/toolchain/fixtures/arm64_allocation_code_unit.meh" "$tmp/unit/"
+cp "$root/tests/toolchain/fixtures/arm64_arithmetic_copy_code_unit.meh" "$tmp/unit/"
 sed -e '/^@dot compiler$/d' -e 's/arm64Symbol(/scratchHomeSymbol(/g' "$root/mehc/arm64_scalar_stack_homes.meh" > "$tmp/unit/scalar_stack_homes.meh"
 sed '/^@dot compiler$/d' "$root/mehc/arm64_machine_locals.meh" > "$tmp/unit/machine_locals.meh"
 cp "$root/mehc/arm64_register_copies.meh" "$tmp/unit/"

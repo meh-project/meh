@@ -103,6 +103,16 @@ and stdlib paths.
   field evaluation order. Reconcile INI/OS fixture assumptions and diagnose
   unresolved image and runtime-profiler failures. Retain LLVM-only anomalies as
   reference limitations rather than replacement optimisation tasks.
+Audit copy necessity, hot-path byte loops and string/byte conversions before
+choosing structural performance changes. Separate fixed-width loads/stores, bulk copies/fills and
+required byte-wise algorithms. Record operation/byte counts, available bulk
+helpers, ownership/lifetime proofs and boundary/alias coverage alongside
+allocation and lookup costs.
+
+After native object emission is complete, profile representative workloads
+before selecting further optimisations. Measure compiler, runtime-library and
+standard-library build costs separately. Compare generated programme runtime
+and binary size with LLVM where relevant.
 
 ### Coroutine fanout
 
@@ -151,14 +161,81 @@ and stdlib paths.
 
 ### Linker
 
-- **Reduce temporary relocation storage in tracing:** the
-  [live-state audit](../meh-docs/audits/mld-live-state-2026-11-06.md) measures
-  tracing at about 167 ms. Count per-atom relocation-bucket allocations, then
-  trial contiguous section-relative ranges with the existing bucket fallback
-  for noncontiguous input. Preserve atom/reference order, addend handling and
-  first-error precedence; keep scratch data private to each invocation. Retain
-  the existing timing/RSS gates. Loading/selection (about 485 ms) and remaining
-  relocation application (about 335 ms) are larger subsequent targets.
+- **Extend shared byte-copy coverage:** the
+  [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
+  native throughput to 27–30 GB/s and compiler/linker timings without RSS
+  regression. [Checked image payload copies and reusable reader bounds](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
+  are accepted. The user now allows up to 10 MB additional peak RSS for
+  performance trials; memory reduction is tracked separately below.
+  Audit consuming append/prepend loops with alias/lifetime proofs before
+  replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
+  counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
+  regression; leave it unpromoted.
+- **Reduce comparison entry and remaining temporary-register costs:** the
+  [equal-word trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
+  leaves compiler linking unresolved; its 3.33 million comparisons are mostly
+  short or differ in the first word. [Arithmetic source forwarding](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md)
+  is accepted. Measure the remaining helper-entry cost before another loop
+  trial. Callable leaves still exclude narrow integer results; preserve
+  narrow-result ABI, partial-register, flag, call, label and stack behaviour,
+  and retain all programme controls when extending those proofs.
+- **Remove unnecessary copying before widening it:** reuse Darwin archive-index
+  string-table slices within one parse; investigate signing page hashes over
+  bounded ranges, owned image/signing buffers and owned input views. Preserve
+  public input independence, backing-storage lifetimes and first-error order.
+  Keep these trials separate from primitive changes and retention decisions.
+  The [symbol string copy trials](../meh-docs/audits/mld-symbol-string-copy-trials-2026-11-07.md)
+  remain unpromoted: planned allocation has an unresolved small-link gate;
+  direct string copying improves compiler linking by 1.9% but confirms a 1.0%
+  pingpong regression. Establish the programme effect before revisiting the
+  runtime addition; do not repeat unchanged trials or weaken controls.
+  The [relocation-span trial](../meh-docs/audits/mld-relocation-spans-2026-11-07.md)
+  avoids 823,385 temporary reference copies and saves about 15.5 MiB linker RSS,
+  but remains unpromoted after an unresolved shared small-link follow-up.
+  Keep its committed interleaving/mutation coverage; do not repeat it unchanged.
+- **Reduce fixed-width decoding and relocation overhead:** the byte audit counts
+  2.21 million numeric reads over 8.4 MB; decoding takes about 308 ms including
+  allocation and validation; the refreshed accepted-copy profile measures
+  decoding at about 280 ms. Unrolled expressions have no clear static gain and
+  increase shared-linker RSS; reusable scalar bounds are already accepted.
+  [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
+  and [callable runtime leaves](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md)
+  are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
+  ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
+  live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
+  The [profile after checked signing copies](../meh-docs/audits/mld-signing-copy-profile-2026-11-07.md)
+  finds 29.9% ownership-helper self samples, led by decoding, atom tracing,
+  relocation grouping, slot collection and string sorting.
+  The [borrowed-list trial](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  removes scalar-read reference pairs but remains unpromoted after unresolved
+  static follow-ups. Keep its committed lifetime coverage; do not repeat it
+  unchanged. [Stable relocation parents and scalar byte operands](../meh-docs/audits/mld-stable-relocation-operands-2026-11-07.md)
+  are accepted and eliminate 6.67 million temporary reference pairs per compiler
+  link. Count remaining ownership arguments before broader borrowing. Omitting
+  a managed-list receiver reference must still retain the loaded element; do
+  not reuse the primitive finish path unchanged.
+  [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
+  is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
+  activates preserved registers after isolating a cold map lookup, but shows
+  no clear preliminary linker gain and remains unpromoted. The
+  [callable release-tail trial](../meh-docs/audits/mld-callable-release-tails-2026-11-07.md)
+  improves compiler linking by 3.3% and checking by 2.5%, but is rejected after
+  confirmed depth/fanout/spawnlocal regressions. Isolate individual helpers,
+  zero-count costs, code placement and changes outside the five hot entries
+  before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
+  atomic ordering, exclusions and all programme controls.
+  Audit remaining per-relocation byte reads/writes before broader borrowing.
+  Prove alignment before using LLVM fixed-width raw loads on object bytes.
+  The earlier CPU sample ranks retain/release traffic in its captured latter
+  portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
+  lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
+- **Diagnose intermittent Apple weak-absolute output:** identical inputs and
+  command arguments omit strong weak-binding overrides: private in the earlier
+  diagnostic and normal in the [arithmetic-forwarding trial](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md).
+  The existing assertion fails intermittently while
+  baseline/candidate mld signed images match. Preserve the assertion and
+  [recorded reference failure](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
+  while finding a deterministic Apple oracle.
 - **Validate malformed caller-created Unit targets:** a raw external target
   index of 999 with five symbols produces a bounds panic on the baseline. The
   audit retains the failing fixture. Return a bounded diagnostic before indexing
@@ -176,6 +253,19 @@ and stdlib paths.
   candidate providers. The bounded-input audit retains both failures and the
   successful Apple-linked instrumented run; preserve diagnostics while adding
   support separately.
+- **Reconcile native runtime callback exports:** the full runtime ABI group
+  reports four LLVM-only `.dealloc.finish` symbols on both accepted baseline and
+  callable-leaf candidate. Preserve its export-parity assertion; actual private
+  C ABI and concurrent retain controls pass. See the
+  [callable-leaf audit](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md).
+- **Diagnose LLVM mixed-ownership function values:** the native group passes,
+  but the LLVM executable raises a bus error on baseline and candidate. Keep
+  the failing assertion and frozen evidence in the callable-leaf audit.
+- **Preserve borrowed list field arguments across LLVM callbacks:** a callback
+  replaces the field before an explicitly borrowing free function reads its
+  list parameter. Native passes; accepted and candidate LLVM fail the same
+  assertion. Keep the [frozen reproducer and logs](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  and the separate consuming-call and implicit-method controls intact.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
   code. Require a cross-contribution pointer-arithmetic proof before changing
@@ -186,6 +276,27 @@ and stdlib paths.
 - **Profile gzip after fanout and mld:** measure compression and decompression
   throughput, allocations and memory with matching current builds before
   choosing further changes.
+
+### Memory side-task
+
+- **Measure allocation sizes, types and lifetimes at the live peak:** the
+  [payload probe](../meh-docs/audits/memory-live-payload-2026-11-07.md)
+  splits 610.2 MiB compiler-check capacity into 373.5 MiB payload, 112.6 MiB headers
+  and 124.2 MiB rounding across 7.4 million live allocations. Rank fewer live
+  objects, earlier intermediate release and additional aligned size classes
+  from requested-size and object-type distributions before changing layouts.
+  The linker has 127.0 MiB payload within 170.6 MiB live capacity. Only 1.2 MiB
+  compiler capacity is reusable at its live peak, versus 17.5 MiB for the linker.
+  These capacities are not exact RSS decompositions; large free lists at
+  shutdown do not explain the preceding compiler peak.
+  Locate the full native-build peak separately: later control self-builds report
+  about 3.17 GiB maximum RSS, versus roughly 622 MiB for checking. The existing
+  payload decomposition does not cover that full-build peak. Identify its
+  phase before attributing it to instruction objects or allocator caches.
+  The target system has 2 GB.
+  Performance trials may use up to 10 MB additional peak RSS, as authorised by
+  the user. Preserve public ownership and mutations between calls; measure memory
+  improvements independently of release timing acceptance.
 
 ## Compiler and dependency audit
 

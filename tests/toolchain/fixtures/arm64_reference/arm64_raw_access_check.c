@@ -23,9 +23,43 @@ extern uint64_t raw_owner_0(uint64_t, uint64_t), raw_owner_1(uint64_t, uint64_t)
 #define DECL_MEM_WIDTH(w) DECL_MEM(w,0) DECL_MEM(w,1) DECL_MEM(w,2) DECL_MEM(w,3) DECL_MEM(w,4) DECL_MEM(w,5)
 DECL_MEM_WIDTH(1) DECL_MEM_WIDTH(2) DECL_MEM_WIDTH(4) DECL_MEM_WIDTH(8)
 
+#define ARITH_SCENARIOS(M, w, o) M(w,o,0) M(w,o,1) M(w,o,2)
+#define ARITH_OPS(M, w) \
+	ARITH_SCENARIOS(M,w,0) ARITH_SCENARIOS(M,w,1) ARITH_SCENARIOS(M,w,2) ARITH_SCENARIOS(M,w,3) \
+	ARITH_SCENARIOS(M,w,4) ARITH_SCENARIOS(M,w,5) ARITH_SCENARIOS(M,w,6) ARITH_SCENARIOS(M,w,7) \
+	ARITH_SCENARIOS(M,w,8) ARITH_SCENARIOS(M,w,9) ARITH_SCENARIOS(M,w,10) ARITH_SCENARIOS(M,w,11) \
+	ARITH_SCENARIOS(M,w,12) ARITH_SCENARIOS(M,w,13) ARITH_SCENARIOS(M,w,14) ARITH_SCENARIOS(M,w,15) \
+	ARITH_SCENARIOS(M,w,16) ARITH_SCENARIOS(M,w,17) ARITH_SCENARIOS(M,w,18) ARITH_SCENARIOS(M,w,19) \
+	ARITH_SCENARIOS(M,w,20) ARITH_SCENARIOS(M,w,21) ARITH_SCENARIOS(M,w,22) ARITH_SCENARIOS(M,w,23)
+#define DECL_ARITH(w,o,s) \
+	extern uint64_t copy_arithmetic_##w##_##o##_##s##_base(uint64_t, uint64_t, uint64_t, uint64_t *); \
+	extern uint64_t copy_arithmetic_##w##_##o##_##s##_optimised(uint64_t, uint64_t, uint64_t, uint64_t *);
+ARITH_OPS(DECL_ARITH,32) ARITH_OPS(DECL_ARITH,64)
+
 int check_raw_access(void)
 {
 	const uint64_t branch_words[] = {0, 1, 7, 0x8000000000000000ULL, 0x123456789abcdef0ULL, UINT64_MAX};
+	struct {
+		uint64_t (*base)(uint64_t, uint64_t, uint64_t, uint64_t *);
+		uint64_t (*optimised)(uint64_t, uint64_t, uint64_t, uint64_t *);
+	} arithmetic[] = {
+#define ARITH_PAIR(w,o,s) {copy_arithmetic_##w##_##o##_##s##_base, copy_arithmetic_##w##_##o##_##s##_optimised},
+		ARITH_OPS(ARITH_PAIR,32) ARITH_OPS(ARITH_PAIR,64)
+	};
+	for (size_t row = 0; row < sizeof arithmetic / sizeof *arithmetic; row++) {
+		for (size_t a = 0; a < sizeof branch_words / sizeof *branch_words; a++) {
+			for (size_t b = 0; b < sizeof branch_words / sizeof *branch_words; b++) {
+				for (size_t c = 0; c < sizeof branch_words / sizeof *branch_words; c++) {
+					uint64_t base_flags[4], optimised_flags[4];
+					uint64_t base = arithmetic[row].base(branch_words[a], branch_words[b], branch_words[c], base_flags);
+					uint64_t optimised = arithmetic[row].optimised(branch_words[a], branch_words[b], branch_words[c], optimised_flags);
+					if (base != optimised || memcmp(base_flags, optimised_flags, sizeof base_flags)) {
+						fprintf(stderr, "arithmetic copy result/flags failed: %zu/%zu/%zu/%zu\n", row, a, b, c); return 1;
+					}
+				}
+			}
+		}
+	}
 	for (size_t i = 0; i < sizeof branch_words / sizeof *branch_words; i++) {
 		if (dead_store_0(0, branch_words[i], 3, 4) != branch_words[i] ||
 			dead_store_1(1, branch_words[i], 3, 4) != branch_words[i] ||

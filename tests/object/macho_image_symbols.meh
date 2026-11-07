@@ -1,4 +1,5 @@
 @inc macholink
+@inc binary
 @inc object
 @inc os
 
@@ -68,6 +69,23 @@ fn writeSymbolImage(dir:string, dylib:bool, empty:bool)
 	code = [byte(224),2,128,210,48,0,128,210,1,16,0,212,64,5,128,82,192,3,95,214]
 	encoded, e = macholink.EncodeImage(plan, layout, [code, data], options, 16384, dyld, trie)
 	if e != nil { eprintln(e.str()); exit(1) }
+	// Encoded images retain independent payload storage. A later call must
+	// observe changes to the same public input objects without altering it.
+	snapshot = binary.Clone(encoded)
+	payloads = [code, data, dyld.rebase, dyld.bind, dyld.weak.data, trie]
+	if options.symbolTable != nil { append(payloads, options.symbolTable.symbols); append(payloads, options.symbolTable.strings) }
+	for payload = payloads
+	{
+		if len(payload) == 0 { continue }
+		saved = payload[0]; payload[0] = byte(1); if saved == byte(1) { payload[0] = byte(2) }
+		requireSymbols(binary.Equal(encoded, snapshot), "encoded payload independence")
+		payload[0] = saved
+	}
+	savedCode = code[0]; code[0] = byte(0)
+	changed, changedError = macholink.EncodeImage(plan, layout, [code, data], options, 16384, dyld, trie)
+	requireSymbols(changedError == nil and !binary.Equal(changed, encoded), "repeated encoding observes payload mutation")
+	requireSymbols(binary.Equal(encoded, snapshot), "repeated encoding preserves previous image")
+	code[0] = savedCode
 	requireSymbols(os.Writefile(dir + "/" + name + ".image", str(encoded, 0, len(encoded))) == nil, "write symbol image")
 	// Malformed prepared tables must fail before image allocation.
 	invalid = new macholink.ImageSymbolTable; options.symbolTable = invalid
@@ -78,9 +96,33 @@ fn writeSymbolImage(dir:string, dylib:bool, empty:bool)
 	_, e = macholink.ImageHeaderSize(plan, ["__TEXT", "__DATA"], options); requireSymbols(e != nil, "mismatched encoded count")
 }
 
+fn checkSymbolStringOwnership()
+{
+	content = bytes(4097)
+	for index = 0; index < len(content); index += 1 { content[index] = byte(97 + index % 26) }
+	content[0] = 0xc3; content[1] = 0xa5; content[2048] = 0xff
+	name = str(content, 0, len(content)); nul = str([byte(0)], 0, 1)
+	alias = imageSymbol("_alias_growth", 11, 0, 0, 0); alias.target = name
+	symbols = [imageSymbol(name, 3, 0, 1, 0), alias, imageSymbol(name, 2, 0, 2, 0), imageSymbol("", 0x64, 0, 0, 0)]
+	table, e = macholink.EncodeImageSymbols(symbols, new([]uint64), new([]uint64), 0)
+	requireSymbols(e == nil and binary.Equal(table.strings, strbytes(nul + name + nul + alias.name + nul)), "long binary names, repeated names, indirect targets and terminators")
+	snapshot = table.strings[:]
+	for index = [int64(0),2] { symbols[index].name = "_replacement" }; alias.target = "_replacement"
+	fresh, e = macholink.EncodeImageSymbols(symbols, new([]uint64), new([]uint64), 0)
+	expected = strbytes(nul + "_replacement" + nul + alias.name + nul)
+	requireSymbols(e == nil and binary.Equal(fresh.strings, expected) and binary.Equal(table.strings, snapshot), "repeated encoding observes name/target mutation and preserves earlier strings")
+	fresh.strings[1] = 0
+	again, e = macholink.EncodeImageSymbols(symbols, new([]uint64), new([]uint64), 0)
+	requireSymbols(e == nil and binary.Equal(again.strings, expected) and binary.Equal(table.strings, snapshot), "returned strings are independently owned between calls")
+	append(symbols, imageSymbol("", 3, 0, 0, -1))
+	_, e = macholink.EncodeImageSymbols(symbols, new([]uint64), new([]uint64), 0)
+	requireSymbols(e != nil and e.str() == "macholink: invalid image symbol fields", "late invalid fields retain precedence over invalid names")
+}
+
 fn main()
 {
 	dir = os.Envstr("MEH_IMAGE_SYMBOL_DIR", ""); requireSymbols(len(dir) > 0, "fixture directory")
+	checkSymbolStringOwnership()
 	high = uint64(0x8000000000000000)
 	alias = imageSymbol("_alias", 11, 0, 0, 0); alias.target = "_alpha"
 	symbols = [imageSymbol("_z_import", 1, 0, 0, 256), imageSymbol("same", 14, 1, 0x1004, 0), imageSymbol("_zeta", 15, 2, high + 4, 128),
