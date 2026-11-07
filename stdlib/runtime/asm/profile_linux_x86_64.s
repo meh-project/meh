@@ -3,8 +3,8 @@
 .Lmeh_profile_signal:
 	pushq %rbp
 	movq %rsp, %rbp
-	movq 40(%rdx), %r10
-	movq 168(%r10), %r10
+	# Linux stores mcontext inline: gregs[REG_RIP] is at ucontext + 168.
+	movq 168(%rdx), %r10
 	movq var.profileEnabled@GOTPCREL(%rip), %r11
 	cmpq $0, (%r11)
 	je 9f
