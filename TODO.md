@@ -86,22 +86,21 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** reduce remaining `Sum` zero-initialisation/temporary traffic
-  and scalar-call staging after the measured
-  [branch cleanup](../meh-docs/audits/amd64-branch-cleanup-2026-11-07.md).
-  Extend pure recurrence coverage only with independent full-width and lifetime proofs.
-  Preserve public-call interposition, wrapping arithmetic, exact FP and ABI
-  controls; keep full-programme lowering coverage separate.
+- **Native amd64:** investigate the remaining selection/dispatch cost of `Sum`
+  (about 2.5 ns/call; the 2 ns stretch target remains open) after the
+  [bounded-loop, affine and private-call round](../meh-docs/audits/amd64-scalar-2026-11-08.md).
+  Preserve public interposition, wrapping arithmetic, exact FP and ABI controls;
+  require independent batches and layout controls for further wins. Keep
+  full-programme lowering coverage separate.
 - **Runtime:** investigate ownership and transient allocation costs using native
   profiles and lifetime proofs. Distinguish class counters from list/string
   activity, and acquisition counts from measured contention.
 - **Stdlib:** prioritise native JSON marshalling and number conversion, followed
   by measured string, hex, UTF-8, sorting and big-integer costs. Preserve exact
   numerical/output and ownership contracts; validate proposed remedies separately.
-- **Correctness and coverage:** resolve shared-provider `Object` ambiguity,
-  `completion`'s unqualified `Kind`, native time's unresolved `year` and compound
-  field evaluation order. Reconcile INI/OS fixture assumptions and diagnose
-  unresolved image and runtime-profiler failures. Retain LLVM-only anomalies as
+- **Correctness and coverage:** resolve native time's unresolved `year` and
+  compound field evaluation order. Reconcile INI/OS fixture assumptions and diagnose
+  remaining image and profiler failures beyond the repaired Linux amd64 signal context. Retain LLVM-only anomalies as
   reference limitations rather than replacement optimisation tasks.
 Audit copy necessity, hot-path byte loops and string/byte conversions before
 choosing structural performance changes. Separate fixed-width loads/stores, bulk copies/fills and
@@ -160,6 +159,11 @@ and binary size with LLVM where relevant.
   lexical-scope joining in bare `co` workloads.
 
 ### Linker
+
+- Profile the remaining Linux amd64 mld/LLD gap with the repaired sampler. The
+  [remote comparison](../meh-docs/audits/mld-remote-lld-2026-11-08.md) records
+  unsigned compiler links around 17.3 s versus 0.18 s. Keep signing on/off,
+  CPU/RSS and output-validation controls separate; perf remains unavailable.
 
 - **Extend shared byte-copy coverage:** the
   [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
@@ -299,6 +303,11 @@ and binary size with LLVM where relevant.
   improvements independently of release timing acceptance.
 
 ## Compiler and dependency audit
+
+- Repair LLVM's undefined final-index IR after body-step loops and its signed
+  affine wrapping failure for `i + INT64_MAX`. Keep the independent native
+  oracles and unchanged optimisation controls from the
+  [scalar audit](../meh-docs/audits/amd64-scalar-2026-11-08.md).
 
 - Diagnose native self-build sensitivity to the first source file's imports and
   the auxiliary LLVM self-build's aggregate/pointer mismatch. Preserve the
