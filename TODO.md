@@ -168,8 +168,10 @@ and binary size with LLVM where relevant.
 - Investigate scalar SHA-256 cost in Linux amd64 mld. The repaired sampler
   attributes 87 of 166 unsigned-link samples to SHA-256 routines; input identity
   and content UUID hashing remain active without signing. The
-  [remote comparison](../meh-docs/audits/mld-remote-lld-2026-11-08.md) records
-  compiler links around 17.3 s versus 0.18 s. Require independent hash correctness
+  [refreshed comparison](../meh-docs/audits/mld-remote-refresh-2026-11-08.md) records
+  unsigned compiler links at 15.52–15.70 s versus 192–204 ms on frozen inputs,
+  and 10.21–10.40 s versus 122–130 ms on fresh pooled inputs. Keep the corpora
+  and historical results separate. Require independent hash correctness
   and matched linker timing/output controls; perf remains unavailable.
 
 - **Extend shared byte-copy coverage:** the
