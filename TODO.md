@@ -165,10 +165,12 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- Profile the remaining Linux amd64 mld/LLD gap with the repaired sampler. The
+- Investigate scalar SHA-256 cost in Linux amd64 mld. The repaired sampler
+  attributes 87 of 166 unsigned-link samples to SHA-256 routines; input identity
+  and content UUID hashing remain active without signing. The
   [remote comparison](../meh-docs/audits/mld-remote-lld-2026-11-08.md) records
-  unsigned compiler links around 17.3 s versus 0.18 s. Keep signing on/off,
-  CPU/RSS and output-validation controls separate; perf remains unavailable.
+  compiler links around 17.3 s versus 0.18 s. Require independent hash correctness
+  and matched linker timing/output controls; perf remains unavailable.
 
 - **Extend shared byte-copy coverage:** the
   [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
