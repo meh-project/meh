@@ -5,12 +5,17 @@ items to their remaining work.
 
 Deferred ideas are in the [wish list](docs/wishlist.md).
 
+Compiler and standard-library changes must remain buildable by the latest
+frozen v3 bootstrap through its native backend. Verify the first-hop compiler
+and its native mld output; the
+[compatibility audit](../meh-docs/audits/mld-v3-bootstrap-compatibility-2026-11-08.md)
+records the required explicit symbol-table result types. Keep this gate alongside
+performance acceptance, with fresh matching providers and unchanged installed tools.
+
 ## Native CPU emission and LLVM independence
 
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
-- Resolve the cold shared-stdlib provider's ambiguous `Object` types before
-  accepting fresh shared-provider builds.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate,
@@ -218,6 +223,16 @@ and binary size with LLVM where relevant.
   link. Count remaining ownership arguments before broader borrowing. Omitting
   a managed-list receiver reference must still retain the loaded element; do
   not reuse the primitive finish path unchanged.
+  The [owning class-list read trial](../meh-docs/audits/mld-class-list-read-trial-2026-11-07.md)
+  preserves loaded-element ownership and improves compiler linking by 1.7%,
+  but remains unpromoted after an unresolved small-link follow-up. Keep its
+  committed destruction-count tests; do not repeat it unchanged. The
+  [readonly validation-argument trial](../meh-docs/audits/mld-relocation-borrows-2026-11-07.md)
+  covers 5.74 million argument-ownership requests and improves compiler linking,
+  but remains unpromoted after an unresolved shared small-link follow-up.
+  Keep that trial separate and do not repeat it unchanged. A fresh
+  eleven-pair LLVM-generated diagnostic remains slower than native (1.84×
+  compiler linking); switching backends does not close the gap.
   [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
   is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
   activates preserved registers after isolating a cold map lookup, but shows
@@ -228,8 +243,18 @@ and binary size with LLVM where relevant.
   zero-count costs, code placement and changes outside the five hot entries
   before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
   atomic ordering, exclusions and all programme controls.
+  [Aligned relocation-record decoding](../meh-docs/audits/mld-relocation-records-2026-11-07.md)
+  is accepted, replacing 1,646,770 four-byte reader calls with aligned word
+  loads while preserving generic fallbacks and all 64 alignment layouts.
+  Compiler linking remains 12.09× LLD in the same eleven-round cohort.
+  The separate CPU diagnostic attributes most of the gap to user-space work.
+  Trial redundant receiver protection for simple scalar class-field stores:
+  generated decoder code retains/releases and repeatedly nil-checks the receiver
+  for six ordinary assignments per record. Prove an owning local receiver and
+  side-effect-free scalar RHS before omitting protection; preserve the first
+  nil check and existing callback, borrowed, compound and instrumented paths.
+  Count actual eligible stores and measure full compiler/programme effects.
   Audit remaining per-relocation byte reads/writes before broader borrowing.
-  Prove alignment before using LLVM fixed-width raw loads on object bytes.
   The earlier CPU sample ranks retain/release traffic in its captured latter
   portion; relocation application takes about 335 ms in the preceding coarse profile. Preserve
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
