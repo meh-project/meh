@@ -91,8 +91,13 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** investigate the remaining selection/dispatch cost of `Sum`
-  (about 2.5 ns/call; the 2 ns stretch target remains open) after the
+- **Native amd64:** trial the [profile-ranked experiments](../meh-docs/audits/amd64-native-profile-refresh-2026-11-08.md):
+  bounded private FP expressions, private integer budget simplification,
+  loop-live GP transport across preserved public calls, post-inline home
+  coalescing and exact FP constant materialisation. Require a matching
+  interposable reference before claiming a public-call transport win.
+  Keep `Sum` selection/dispatch investigation separate (about 2.5 ns/call;
+  the 2 ns stretch target remains open) after the
   [bounded-loop, affine and private-call round](../meh-docs/audits/amd64-scalar-2026-11-08.md).
   Preserve public interposition, wrapping arithmetic, exact FP and ABI controls;
   require independent batches and layout controls for further wins. Keep
