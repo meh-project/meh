@@ -55,6 +55,7 @@ static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 	}
 	return 0;
 }
+#include "preserved.h"
 int main(void)
 {
 	struct {const char *name;uint64_t (*fn)(uint64_t,uint64_t);enum kind kind;} cases[]={
@@ -68,5 +69,6 @@ int main(void)
 	if(Float(17.25)!=18.25)return 1;
 	if(FPBoundary(1.25)!=7.5 || FPOver(1.25)!=11.25 || FPNarrow(1.25)!=2.5 || FPConvert(1.25)!=1.0)return 1;
 	if(floating_checks())return 1;
+	if(preserved_checks())return 1;
 	puts("Scalar calls passed independent full-width and private carrier references");return 0;
 }

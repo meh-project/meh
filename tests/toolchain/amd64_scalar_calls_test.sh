@@ -9,6 +9,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 cp "$root/tests/toolchain/fixtures/amd64_scalar_calls/main.meh" "$work/main.meh"
+cp "$root/tests/toolchain/fixtures/amd64_scalar_calls/preserved.h" "$work/preserved.h"
+cp "$root/tests/toolchain/fixtures/amd64_scalar_calls/preserved.S" "$work/preserved.S"
 cp "$root/tests/toolchain/fixtures/amd64_scalar_calls/driver.c" "$work/driver.c"
 cp "$root/tests/toolchain/fixtures/amd64_scalar_calls/interposition.c" "$work/interposition.c"
 timeout=$(command -v gtimeout || command -v timeout)
@@ -20,11 +22,11 @@ for pipeline in legacy registers; do
 		for helper in fpOver fpNarrow fpConvert; do grep -q "private.calls.$helper" "$work/command.log"; done
 		if grep -q 'private.calls.fpBoundary' "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
 	fi
-	case "$target" in darwin/*) run /usr/bin/clang -arch x86_64 -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -o "$work/check";; *) run "${CC:-cc}" -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -lm -o "$work/check";; esac
+	case "$target" in darwin/*) run /usr/bin/clang -arch x86_64 -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/preserved.S" "$work/calls.o" -o "$work/check";; *) run "${CC:-cc}" -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/preserved.S" "$work/calls.o" -lm -o "$work/check";; esac
 	run "$timeout" -k 2 30 "$work/check"; cat "$work/command.log"
 	if [ "$target" = linux/amd64 ]; then
 		run "${CC:-cc}" -shared "$work/calls.o" -o "$work/libcalls.so"
-		run "${CC:-cc}" -O2 -Wall -Wextra -Werror "$work/interposition.c" -L"$work" -lcalls "-Wl,-rpath,$work" -o "$work/interposition"
+		run "${CC:-cc}" -O2 -Wall -Wextra -Werror "$work/interposition.c" "$work/preserved.S" -L"$work" -lcalls "-Wl,-rpath,$work" -o "$work/interposition"
 		run "$timeout" -k 2 30 "$work/interposition"; cat "$work/command.log"
 	fi
 done
