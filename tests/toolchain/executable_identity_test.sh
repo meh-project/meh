@@ -13,7 +13,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 printf '@dot os\n' > "$tmp/main.meh"
 sed '/^@mod /d' "$source_root/mehc/build_hash.meh" >> "$tmp/main.meh"
-if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then sed '/^@mod /d' "$source_root/mehc/build_digest_linux.meh" >> "$tmp/main.meh"; fi
+if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then sed '/^@mod /d; /^@inc crypto$/d' "$source_root/mehc/build_digest_linux.meh" >> "$tmp/main.meh"; fi
 awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh" >> "$tmp/main.meh"
 cat >> "$tmp/main.meh" <<'MEH'
 fn referenceHash(seed:int64, data:[]byte) int64
