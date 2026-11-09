@@ -92,10 +92,12 @@ and stdlib paths.
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
 - **Native amd64:** trial the [profile-ranked experiments](../meh-docs/audits/amd64-native-profile-refresh-2026-11-08.md):
-  private integer budget simplification,
-  loop-live GP transport across preserved public calls, post-inline home
-  coalescing and exact FP constant materialisation. Require a matching
+  loop-live GP transport across preserved public calls and exact FP constant
+  materialisation. Require a matching
   interposable reference before claiming a public-call transport win.
+  Revisit post-inline home traffic only after proving that it limits a primary
+  workload; the [staging trial](../meh-docs/audits/amd64-callfp-budget-2026-11-09.md)
+  misses the 5% gate. Do not repeat it unchanged.
   Keep `Sum` selection/dispatch investigation separate (about 2.5 ns/call;
   the 2 ns stretch target remains open) after the
   [bounded-loop, affine and private-call round](../meh-docs/audits/amd64-scalar-2026-11-08.md).
@@ -337,6 +339,11 @@ and binary size with LLVM where relevant.
   improvements independently of release timing acceptance.
 
 ## Compiler and dependency audit
+
+- Diagnose the existing amd64 registers-pipeline stack-verifier rejection for
+  signed private-call cancellation (`helper(n)-helper(n)+seed`). Preserve the
+  matching baseline/candidate diagnostics in the
+  [CallFP/Budget audit](../meh-docs/audits/amd64-callfp-budget-2026-11-09.md).
 
 - Repair LLVM's undefined final-index IR after body-step loops and its signed
   affine wrapping failure for `i + INT64_MAX`. Keep the independent native

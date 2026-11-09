@@ -10,12 +10,14 @@
 #endif
 #define DECL(n) extern uint64_t n(uint64_t,uint64_t) __asm__(PREFIX "calls." #n)
 DECL(Boolean); DECL(Staging); DECL(Expression); DECL(Carrier); DECL(Once); DECL(Budget);
+DECL(Affine); DECL(Cancellation); DECL(Limit);
 extern double Float(double) __asm__(PREFIX "calls.Float");
 extern double Ordered(double,double) __asm__(PREFIX "calls.Ordered");
 extern double FPBoundary(double) __asm__(PREFIX "calls.FPBoundary");
 extern double FPOver(double) __asm__(PREFIX "calls.FPOver");
 extern double FPNarrow(double) __asm__(PREFIX "calls.FPNarrow");
 extern double FPConvert(double) __asm__(PREFIX "calls.FPConvert");
+extern double FPUnusedFlags(double,double) __asm__(PREFIX "calls.FPUnusedFlags");
 static uint64_t bits(double d) { uint64_t u; memcpy(&u,&d,sizeof u); return u; }
 static double value(uint64_t u) { double d; memcpy(&d,&u,sizeof d); return d; }
 static int floating_checks(void)
@@ -24,6 +26,8 @@ static int floating_checks(void)
 	const int modes[]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};
 	for(unsigned m=0;m<sizeof modes/sizeof *modes;m++) {
 		if(fesetround(modes[m])) return 1;
+		feclearexcept(FE_ALL_EXCEPT);
+		if(FPUnusedFlags(1.25,0.0)!=2.5 || fetestexcept(FE_ALL_EXCEPT)!=FE_DIVBYZERO) return 1;
 		for(unsigned x=0;x<sizeof inputs/sizeof *inputs;x++)for(unsigned y=0;y<sizeof inputs/sizeof *inputs;y++) {
 			volatile double a=value(inputs[x]),b=value(inputs[y]);
 			feclearexcept(FE_ALL_EXCEPT);
@@ -36,7 +40,7 @@ static int floating_checks(void)
 	}
 	return fesetround(FE_TONEAREST);
 }
-enum kind { STAGING,EXPRESSION,CARRIER,ONCE,BUDGET };
+enum kind { STAGING,EXPRESSION,CARRIER,ONCE,BUDGET,AFFINE,CANCEL,LIMIT };
 static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 {
 	switch(k) {
@@ -45,13 +49,16 @@ static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 	case CARRIER:return (uint64_t)((int64_t)(int8_t)n*2+(int64_t)(int8_t)seed*2);
 	case ONCE:return 2*(n*7+3);
 	case BUDGET:return 5*(n*3+1)+4*(seed*3+1);
+	case AFFINE:return -3*n+5*seed-1;
+	case CANCEL:return seed;
+	case LIMIT:return 65*n+seed;
 	}
 	return 0;
 }
 int main(void)
 {
 	struct {const char *name;uint64_t (*fn)(uint64_t,uint64_t);enum kind kind;} cases[]={
-	{"Staging",Staging,STAGING},{"Expression",Expression,EXPRESSION},{"Carrier",Carrier,CARRIER},{"Once",Once,ONCE},{"Budget",Budget,BUDGET}};
+	{"Staging",Staging,STAGING},{"Expression",Expression,EXPRESSION},{"Carrier",Carrier,CARRIER},{"Once",Once,ONCE},{"Budget",Budget,BUDGET},{"Affine",Affine,AFFINE},{"Cancellation",Cancellation,CANCEL},{"Limit",Limit,LIMIT}};
 	const uint64_t bounds[]={0,1,127,128,255,256,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for(unsigned c=0;c<sizeof cases/sizeof *cases;c++)for(unsigned n=0;n<sizeof bounds/sizeof *bounds;n++)for(unsigned s=0;s<sizeof bounds/sizeof *bounds;s++) {
 	 uint64_t got=cases[c].fn(bounds[n],bounds[s]),want=reference(cases[c].kind,bounds[n],bounds[s]);
