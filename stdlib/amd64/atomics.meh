@@ -1,0 +1,67 @@
+@mod amd64
+
+// Locked memory forms needed by the raw runtime primitives. The register in
+// destination occupies ModRM.reg; CMPXCHG additionally uses implicit EAX/RAX.
+const LockXADD:int64 = 68
+const LockCMPXCHG:int64 = 69
+const PAUSE:int64 = 70
+
+fn atomicInstruction(i:Instruction) bool { ret i.opcode >= LockXADD and i.opcode <= PAUSE }
+
+fn validateAtomic(i:Instruction) error
+{
+	if i.source != nil or i.immediate != 0 or i.immediateWidth != 0 or i.condition != 0 or i.displacementWidth != 0 { ret instructionError("unexpected atomic operand") }
+	if i.opcode == PAUSE
+	{
+		if i.destination != nil or i.memory != nil { ret instructionError("PAUSE takes no operands") }; ret nil
+	}
+	if !validRegister(i.destination) or i.destination.kind != RegisterGPR or (i.destination.width != 32 and i.destination.width != 64) { ret instructionError("locked operation requires a 32/64-bit GPR") }
+	probe = new Instruction; probe.opcode = MOVStore; probe.destination = i.destination; probe.memory = i.memory
+	ret validateMemory(probe)
+}
+
+fn encodeAtomic(i:Instruction) []byte
+{
+	if i.opcode == PAUSE { ret [byte(0xf3),byte(0x90)] }
+	data = [byte(0xf0)]; r = i.destination; m = i.memory; rex = int64(0x40)
+	if r.width == 64 { rex |= 8 }; if r.number >= 8 { rex |= 4 }
+	if m.base != nil and m.base.number >= 8 { rex |= 1 }
+	if m.index != nil and m.index.number >= 8 { rex |= 2 }
+	if rex != 0x40 { append(data,byte(rex)) }
+	append(data,byte(0x0f)); op = byte(0xc1); if i.opcode == LockCMPXCHG { op = byte(0xb1) }; append(data,op)
+	ret encodeAddress(data,m,registerCode(r))
+}
+
+fn decodeAtomic(data:[]byte) Instruction, int64, error
+{
+	if data[0] == byte(0xf3)
+	{
+		if len(data) < 2 or data[1] != byte(0x90) { ret decodeError("unsupported PAUSE prefix") }
+		i = new Instruction; i.opcode = PAUSE; ret i, 2, nil
+	}
+	at = int64(1); rex = int64(0); width = int64(32)
+	if at < len(data) and data[at] >= byte(0x40) and data[at] <= byte(0x4f)
+	{
+		rex = int64(data[at]); at += 1; if (rex & 8) != 0 { width = 64 }
+	}
+	if len(data) - at < 3 or data[at] != byte(0x0f) { ret decodeError("truncated or unsupported locked instruction") }
+	op = int64(data[at + 1]); modrm = int64(data[at + 2]); at += 3
+	if (op != 0xc1 and op != 0xb1) or (modrm & 0xc0) == 0xc0 { ret decodeError("locked instruction requires supported memory form") }
+	i = new Instruction; i.opcode = LockXADD; if op == 0xb1 { i.opcode = LockCMPXCHG }
+	i.destination = GPR(((modrm >> 3) & 7) | ((rex & 4) << 1),width)
+	m, end, err = decodeMemory(data,at,modrm,rex); if err != nil { ret nil, 0, err }; i.memory = m
+	err = validateAtomic(i); if err != nil { ret nil, 0, err }
+	encoded = encodeAtomic(i)
+	if end > 15 or len(encoded) != end { ret decodeError("noncanonical locked instruction") }
+	for n, value = encoded { if value != data[n] { ret decodeError("noncanonical locked prefix or addressing") } }
+	ret i, end, nil
+}
+
+fn formatAtomic(i:Instruction) string
+{
+	if i.opcode == PAUSE { ret "pause" }
+	name = "xadd"; if i.opcode == LockCMPXCHG { name = "cmpxchg" }
+	width = "dword"; if i.destination.width == 64 { width = "qword" }
+	register, _ = RegisterName(i.destination)
+	ret "lock " + name + " " + width + " ptr " + formatAddress(i.memory) + ", " + register
+}
