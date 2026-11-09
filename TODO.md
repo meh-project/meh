@@ -92,8 +92,8 @@ and stdlib paths.
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
 - **Native amd64:** investigate the ordered CallFP recurrence and remaining
-  FP/GP transport around inline returns using the refreshed
-  [preserved-call audit](../meh-docs/audits/amd64-preserved-elf-2026-11-09.md).
+  FP/GP transport around inline returns using the
+  [latest amd64 audit](../meh-docs/audits/amd64-loop-copy-forwarding-2026-11-09.md).
   Constants are already promoted. Do not repeat the rejected staging-removal
   trial unchanged. Keep `Sum` selection/dispatch investigation separate
   (about 2.5 ns/call; the 2 ns stretch target remains open). Preserve exact FP,
