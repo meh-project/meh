@@ -16,3 +16,16 @@ MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$tmp/source" --stdlib "$stdlib" --
 "$tmp/check" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 cat "$tmp/run.log"
 grep -Fxq 'Compiler SHA-256 matches portable digests and preserves input (91 checks)' "$tmp/run.log"
+records=0
+while read -r tag size offset sha224 sha256; do
+	[ "$tag" = PORTABLE ] || continue
+	LC_ALL=C awk -v size="$size" -v offset="$offset" 'BEGIN { for (i=offset; i<offset+size; i++) printf "%c", i%251 }' > "$tmp/input"
+	for bits in 224 256; do
+		want=$(shasum -a "$bits" "$tmp/input"); want=${want%% *}
+		actual=$sha256; [ "$bits" != 224 ] || actual=$sha224
+		[ "$actual" = "$want" ] || { printf 'Independent SHA-%s mismatch: size=%s offset=%s\n' "$bits" "$size" "$offset" >&2; exit 1; }
+	done
+	records=$((records+1))
+done < "$tmp/run.log"
+[ "$records" = 45 ]
+printf 'Portable SHA-224/SHA-256 match independent digests for 45 boundary and offset cases\n'

@@ -172,15 +172,6 @@ and binary size with LLVM where relevant.
 
 ### Linker
 
-- Investigate scalar SHA-256 cost in Linux amd64 mld. The repaired sampler
-  attributes 87 of 166 unsigned-link samples to SHA-256 routines; input identity
-  and content UUID hashing remain active without signing. The
-  [refreshed comparison](../meh-docs/audits/mld-remote-refresh-2026-11-08.md) records
-  unsigned compiler links at 15.52–15.70 s versus 192–204 ms on frozen inputs,
-  and 10.21–10.40 s versus 122–130 ms on fresh pooled inputs. Keep the corpora
-  and historical results separate. Require independent hash correctness
-  and matched linker timing/output controls; perf remains unavailable.
-
 - **Extend shared byte-copy coverage:** the
   [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
   native throughput to 27–30 GB/s and compiler/linker timings without RSS
@@ -339,6 +330,11 @@ and binary size with LLVM where relevant.
   improvements independently of release timing acceptance.
 
 ## Compiler and dependency audit
+
+- Reconcile unused `meh_profile_install` and `meh_profile_disable` declarations
+  with the non-debug IR anonymisation assertion. The assertion fails identically
+  before and after the owned-assembly dependency fix; retain its strict check
+  and the [SHA/linker audit](../meh-docs/audits/mld-sha256-2026-11-09.md) evidence.
 
 - Diagnose the existing amd64 registers-pipeline stack-verifier rejection for
   signed private-call cancellation (`helper(n)-helper(n)+seed`). Preserve the
