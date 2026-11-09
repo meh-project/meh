@@ -17,8 +17,9 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend the bounded scalar Linux executable path with runtime foundations,
-  owned values/modules, fresh native providers and the native amd64
+  Extend [scalar globals and writable ELF storage](../meh-docs/audits/amd64-native-globals-2026-11-09/README.md)
+  with raw-memory operations, atomics and the minimal-runtime entry contract,
+  then owned values/modules, fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
   covers entry, local calls and static ELF writing; imports and runtime/provider
   linkage remain unsupported. Retain explicit LLVM reference builds and the same
