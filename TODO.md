@@ -91,19 +91,21 @@ and stdlib paths.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
-- **Native amd64:** trial the [profile-ranked experiments](../meh-docs/audits/amd64-native-profile-refresh-2026-11-08.md):
-  loop-live GP transport across preserved public calls and exact FP constant
-  materialisation. Require a matching
-  interposable reference before claiming a public-call transport win.
-  Revisit post-inline home traffic only after proving that it limits a primary
-  workload; the [staging trial](../meh-docs/audits/amd64-callfp-budget-2026-11-09.md)
-  misses the 5% gate. Do not repeat it unchanged.
-  Keep `Sum` selection/dispatch investigation separate (about 2.5 ns/call;
-  the 2 ns stretch target remains open) after the
-  [bounded-loop, affine and private-call round](../meh-docs/audits/amd64-scalar-2026-11-08.md).
-  Preserve public interposition, wrapping arithmetic, exact FP and ABI controls;
-  require independent batches and layout controls for further wins. Keep
-  full-programme lowering coverage separate.
+- **Native amd64:** investigate the ordered CallFP recurrence and remaining
+  FP/GP transport around inline returns using the refreshed
+  [preserved-call audit](../meh-docs/audits/amd64-preserved-elf-2026-11-09.md).
+  Constants are already promoted. Do not repeat the rejected staging-removal
+  trial unchanged. Keep `Sum` selection/dispatch investigation separate
+  (about 2.5 ns/call; the 2 ns stretch target remains open). Preserve exact FP,
+  public interposition and ABI controls; require repeatable runtime gains with
+  no reproducible runtime or peak-memory loss, including independent batches
+  and layout controls. Full-programme native lowering remains separate.
+- **Native scalar cache:** integrate the scalar-object branch with the general
+  artefact cache; the current bypass affects both Mach-O and ELF builds.
+- **Compiler ELF:** investigate provider-metadata parsing and duplicate validated
+  object layouts as separate remedies. The [diagnosis and bounded copy trial](../meh-docs/audits/amd64-preserved-elf-2026-11-09.md)
+  retain measured costs. Require a representative build gain before promoting
+  the payload-copy trial; isolated bulk-copy throughput alone is insufficient.
 - **Runtime:** investigate ownership and transient allocation costs using native
   profiles and lifetime proofs. Distinguish class counters from list/string
   activity, and acquisition counts from measured contention.
