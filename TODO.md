@@ -331,6 +331,12 @@ and binary size with LLVM where relevant.
 
 ## Compiler and dependency audit
 
+- Base LLVM standard-library implementation linkage on the selected source
+  root rather than the literal `/stdlib/` path component. Renaming an isolated
+  stdlib snapshot retains otherwise unused implementations and enlarges Linux
+  mld. Preserve the matched-path timing and output controls in the
+  [SHA/linker audit](../meh-docs/audits/mld-sha256-2026-11-09.md).
+
 - Reconcile unused `meh_profile_install` and `meh_profile_disable` declarations
   with the non-debug IR anonymisation assertion. The assertion fails identically
   before and after the owned-assembly dependency fix; retain its strict check
