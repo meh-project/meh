@@ -14,6 +14,14 @@ performance acceptance, with fresh matching providers and unchanged installed to
 
 ## Native CPU emission and LLVM independence
 
+- Bring native amd64 to the release-build independence of native Darwin ARM64:
+  ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
+  `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
+  Start with an ordinary scalar Linux executable and native entry/linking, then
+  runtime foundations, owned values/modules, fresh native providers and the
+  three-generation fixpoint. Retain explicit LLVM reference builds and the same
+  foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
+  does not satisfy this goal.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
@@ -34,7 +42,8 @@ performance acceptance, with fresh matching providers and unchanged installed to
   formats, preserving SDK and linker-script contracts without LLVM extraction.
 - Integrate native runtime/stdlib providers, foreign sources, archives, metadata,
   cache identities and lazy platform-tool selection. Retain explicit compatible
-  tools; isolate LLVM discovery and code generation to WASI after coverage passes.
+  tools; remove mandatory LLVM discovery from supported native builds after
+  coverage passes. Keep WASI and explicit LLVM backend requirements separate.
 - Verify fresh/warm caches and isolated installation with LLVM unavailable,
   sanitiser contracts, library/foreign boundaries and three fresh self-hosting
   generations with the established second/third fixpoint comparison.
@@ -88,6 +97,14 @@ and stdlib paths.
 - **Compiler:** attribute and reduce the native build-cache hit path, which still
   takes about ten seconds for the representative programme despite a verified hit.
   Preserve source, provider, tool, SDK and link-option invalidation contracts.
+  The [broader profile and rejected reader trial](../meh-docs/audits/amd64-broad-profile-2026-11-09/README.md)
+  identify chunk assembly as a candidate, but its buffer cleanup is rejected by
+  the `mehkfile` script analyser. Preserve script compatibility before promotion.
+- **Shared analysis:** reduce measured module-loading and analyser allocations
+  before further instruction tuning. Attribute repeated lookups, temporary
+  containers, string/byte copies and ownership traffic; inclusive allocation
+  phases overlap. Use the broader profile's per-phase counts and unchanged
+  amd64 object controls to select a bounded trial.
 - **Native ARM64 compiler:** investigate register-copy analysis and ownership
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
