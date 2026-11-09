@@ -344,11 +344,6 @@ and binary size with LLVM where relevant.
   before and after the owned-assembly dependency fix; retain its strict check
   and the [SHA/linker audit](../meh-docs/audits/mld-sha256-2026-11-09.md) evidence.
 
-- Diagnose the existing amd64 registers-pipeline stack-verifier rejection for
-  signed private-call cancellation (`helper(n)-helper(n)+seed`). Preserve the
-  matching baseline/candidate diagnostics in the
-  [CallFP/Budget audit](../meh-docs/audits/amd64-callfp-budget-2026-11-09.md).
-
 - Repair LLVM's undefined final-index IR after body-step loops and its signed
   affine wrapping failure for `i + INT64_MAX`. Keep the independent native
   oracles and unchanged optimisation controls from the

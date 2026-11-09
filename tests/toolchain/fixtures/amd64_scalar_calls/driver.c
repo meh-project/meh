@@ -10,7 +10,7 @@
 #endif
 #define DECL(n) extern uint64_t n(uint64_t,uint64_t) __asm__(PREFIX "calls." #n)
 DECL(Boolean); DECL(Staging); DECL(Expression); DECL(Carrier); DECL(Once); DECL(Budget);
-DECL(Affine); DECL(Cancellation); DECL(Limit);
+DECL(Affine); DECL(Cancellation); DECL(SignedCancellation); DECL(Limit);
 extern double Float(double) __asm__(PREFIX "calls.Float");
 extern double Ordered(double,double) __asm__(PREFIX "calls.Ordered");
 extern double FPBoundary(double) __asm__(PREFIX "calls.FPBoundary");
@@ -59,7 +59,7 @@ static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 int main(void)
 {
 	struct {const char *name;uint64_t (*fn)(uint64_t,uint64_t);enum kind kind;} cases[]={
-	{"Staging",Staging,STAGING},{"Expression",Expression,EXPRESSION},{"Carrier",Carrier,CARRIER},{"Once",Once,ONCE},{"Budget",Budget,BUDGET},{"Affine",Affine,AFFINE},{"Cancellation",Cancellation,CANCEL},{"Limit",Limit,LIMIT}};
+	{"Staging",Staging,STAGING},{"Expression",Expression,EXPRESSION},{"Carrier",Carrier,CARRIER},{"Once",Once,ONCE},{"Budget",Budget,BUDGET},{"Affine",Affine,AFFINE},{"Cancellation",Cancellation,CANCEL},{"SignedCancellation",SignedCancellation,CANCEL},{"Limit",Limit,LIMIT}};
 	const uint64_t bounds[]={0,1,127,128,255,256,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for(unsigned c=0;c<sizeof cases/sizeof *cases;c++)for(unsigned n=0;n<sizeof bounds/sizeof *bounds;n++)for(unsigned s=0;s<sizeof bounds/sizeof *bounds;s++) {
 	 uint64_t got=cases[c].fn(bounds[n],bounds[s]),want=reference(cases[c].kind,bounds[n],bounds[s]);
