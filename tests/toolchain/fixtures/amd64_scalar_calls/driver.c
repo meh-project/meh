@@ -1,6 +1,8 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <fenv.h>
 #ifdef __APPLE__
 #define PREFIX "_"
 #else
@@ -9,6 +11,31 @@
 #define DECL(n) extern uint64_t n(uint64_t,uint64_t) __asm__(PREFIX "calls." #n)
 DECL(Boolean); DECL(Staging); DECL(Expression); DECL(Carrier); DECL(Once); DECL(Budget);
 extern double Float(double) __asm__(PREFIX "calls.Float");
+extern double Ordered(double,double) __asm__(PREFIX "calls.Ordered");
+extern double FPBoundary(double) __asm__(PREFIX "calls.FPBoundary");
+extern double FPOver(double) __asm__(PREFIX "calls.FPOver");
+extern double FPNarrow(double) __asm__(PREFIX "calls.FPNarrow");
+extern double FPConvert(double) __asm__(PREFIX "calls.FPConvert");
+static uint64_t bits(double d) { uint64_t u; memcpy(&u,&d,sizeof u); return u; }
+static double value(uint64_t u) { double d; memcpy(&d,&u,sizeof d); return d; }
+static int floating_checks(void)
+{
+	const uint64_t inputs[]={0,UINT64_C(1)<<63,1,UINT64_C(0x000fffffffffffff),UINT64_C(0x0010000000000000),UINT64_C(0x3ff0000000000000),UINT64_C(0x7fefffffffffffff),UINT64_C(0x7ff0000000000000),UINT64_C(0xfff0000000000000),UINT64_C(0x7ff8000000001234),UINT64_C(0x7ff0000000001234)};
+	const int modes[]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};
+	for(unsigned m=0;m<sizeof modes/sizeof *modes;m++) {
+		if(fesetround(modes[m])) return 1;
+		for(unsigned x=0;x<sizeof inputs/sizeof *inputs;x++)for(unsigned y=0;y<sizeof inputs/sizeof *inputs;y++) {
+			volatile double a=value(inputs[x]),b=value(inputs[y]);
+			feclearexcept(FE_ALL_EXCEPT);
+			volatile double product=a*b,negative=-product,difference=a-b,quotient=negative/difference,want=quotient+a;
+			int flags=fetestexcept(FE_ALL_EXCEPT);
+			feclearexcept(FE_ALL_EXCEPT);
+			double got=Ordered(a,b); int actual=fetestexcept(FE_ALL_EXCEPT);
+			if(bits(got)!=bits(want) || actual!=flags) { fprintf(stderr,"Ordered FP mode=%d x=%u y=%u bits=%"PRIx64"/%"PRIx64" flags=%x/%x\n",modes[m],x,y,bits(got),bits(want),actual,flags); return 1; }
+		}
+	}
+	return fesetround(FE_TONEAREST);
+}
 enum kind { STAGING,EXPRESSION,CARRIER,ONCE,BUDGET };
 static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 {
@@ -32,5 +59,7 @@ int main(void)
 	}
 	if(Boolean(17,17)!=1 || Boolean(17,31)!=0)return 1;
 	if(Float(17.25)!=18.25)return 1;
+	if(FPBoundary(1.25)!=7.5 || FPOver(1.25)!=11.25 || FPNarrow(1.25)!=2.5 || FPConvert(1.25)!=1.0)return 1;
+	if(floating_checks())return 1;
 	puts("Scalar calls passed independent full-width and private carrier references");return 0;
 }

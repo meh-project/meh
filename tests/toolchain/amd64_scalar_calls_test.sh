@@ -15,7 +15,12 @@ timeout=$(command -v gtimeout || command -v timeout)
 case "$(uname -s):$(uname -m)" in Darwin:*) target=darwin/amd64;; Linux:x86_64) target=linux/amd64;; *) exit 1;; esac
 for pipeline in legacy registers; do
 	run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$work/calls.o"
-	case "$target" in darwin/*) run /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -o "$work/check";; *) run "${CC:-cc}" -O2 -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -o "$work/check";; esac
+	if [ "$pipeline" = registers ]; then
+		run nm "$work/calls.o"
+		for helper in fpOver fpNarrow fpConvert; do grep -q "private.calls.$helper" "$work/command.log"; done
+		if grep -q 'private.calls.fpBoundary' "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
+	fi
+	case "$target" in darwin/*) run /usr/bin/clang -arch x86_64 -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -o "$work/check";; *) run "${CC:-cc}" -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror "$work/driver.c" "$work/calls.o" -lm -o "$work/check";; esac
 	run "$timeout" -k 2 30 "$work/check"; cat "$work/command.log"
 	if [ "$target" = linux/amd64 ]; then
 		run "${CC:-cc}" -shared "$work/calls.o" -o "$work/libcalls.so"

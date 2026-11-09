@@ -92,7 +92,7 @@ and stdlib paths.
   traffic during function emission, which takes about 46 seconds in the separate
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
 - **Native amd64:** trial the [profile-ranked experiments](../meh-docs/audits/amd64-native-profile-refresh-2026-11-08.md):
-  bounded private FP expressions, private integer budget simplification,
+  private integer budget simplification,
   loop-live GP transport across preserved public calls, post-inline home
   coalescing and exact FP constant materialisation. Require a matching
   interposable reference before claiming a public-call transport win.
