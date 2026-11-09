@@ -17,9 +17,11 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Start with an ordinary scalar Linux executable and native entry/linking, then
-  runtime foundations, owned values/modules, fresh native providers and the
-  three-generation fixpoint. Retain explicit LLVM reference builds and the same
+  Extend the bounded scalar Linux executable path with runtime foundations,
+  owned values/modules, fresh native providers and the native amd64
+  three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
+  covers entry, local calls and static ELF writing; imports and runtime/provider
+  linkage remain unsupported. Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
@@ -118,7 +120,8 @@ and stdlib paths.
   no reproducible runtime or peak-memory loss, including independent batches
   and layout controls. Full-programme native lowering remains separate.
 - **Native scalar cache:** integrate the scalar-object branch with the general
-  artefact cache; the current bypass affects both Mach-O and ELF builds.
+  artefact cache; the current bypass affects Mach-O/ELF objects and the bounded
+  Linux executable path.
 - **Compiler ELF:** investigate provider-metadata parsing and duplicate validated
   object layouts as separate remedies. The [diagnosis and bounded copy trial](../meh-docs/audits/amd64-preserved-elf-2026-11-09.md)
   retain measured costs. Require a representative build gain before promoting
