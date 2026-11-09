@@ -26,17 +26,43 @@ fn amd64ResidentGP(versions:map[int64]int64, register:amd64.Register) amd64.Regi
 	ret register
 }
 
+// Reuse only a typed, most-recent argument store while its bits still reside
+// in a register. Staging storage and stack adjustments remain unchanged.
+fn amd64ForwardStagedValue(op:AMD64Operation, versions:map[int64]int64, slot:int64, value:int64) bool
+{
+	i = op.item.instruction
+	if i == nil or i.opcode != amd64.MOVLoad or op.item.expression != nil or i.source != nil or i.immediate != 0 or i.condition != 0 or i.displacementWidth != 0 or op.home != slot or i.destination.kind != amd64.RegisterGPR or i.destination.width != 64 or i.destination.number == 4 or i.destination.number == 5 { ret false }
+	m = i.memory
+	if m == nil or m.mode != amd64.BaseIndex or m.base == nil or m.base.kind != amd64.RegisterGPR or m.base.width != 64 or m.base.number != 5 or m.index != nil or m.scale != 0 or m.displacement != -8 * slot { ret false }
+	for bank = 0; bank < 32; bank += 1
+	{
+		if bank == 4 or bank == 5 or versions[bank] != value { continue }
+		op.home = 0; amd64Replace(op,amd64MoveInstruction(i.destination.number,bank)); ret true
+	}
+	ret false
+}
+
 // Track equal low 64-bit values only inside a block. Clearing upper XMM bits
 // can become a preserving copy only when those bits are dead on all successors.
 fn amd64ForwardCopies(f:AMD64ScalarFunction)
 {
-	amd64AnalyseOperations(f); versions = new(map[int64]int64); serial = int64(100); block = int64(-1)
+	amd64AnalyseOperations(f); versions = new(map[int64]int64); serial = int64(100); block = int64(-1); stagedSlot = int64(0); stagedValue = int64(0)
 	for index, op = f.operations
 	{
 		if index < f.prologueEnd { continue }
-		if op.block != block { versions = new(map[int64]int64); block = op.block }
+		if op.block != block { versions = new(map[int64]int64); block = op.block; stagedSlot = 0 }
 		for location = 0; location < 32; location += 1 { if versions[location] == 0 { serial += 1; versions[location] = serial } }
-		i = op.item.instruction; if i == nil { continue }; fresh = amd64CopyInstruction(i)
+		i = op.item.instruction; if i == nil { continue }
+		if stagedSlot > 0 and i.opcode == amd64.MOVLoad
+		{
+			if amd64ForwardStagedValue(op,versions,stagedSlot,stagedValue) { i = op.item.instruction }
+		}
+		if i.opcode == amd64.PUSH and op.weight > 1 and op.purpose == 2 and op.frameWords > 0
+		{
+			stagedSlot = op.frameWords; stagedValue = versions[amd64Location(i.destination)]
+		}
+		else if op.unknown or ((op.defines | op.clobbers) & amd64Memory) != 0 or ((op.uses | op.defines) & 16) != 0 { stagedSlot = 0 }
+		fresh = amd64CopyInstruction(i)
 		if amd64BitCopy(op)
 		{
 			// In weighted loops, a dead GP intermediate can disappear before choosing its resident
@@ -160,11 +186,25 @@ fn amd64RemoveSelfCopies(f:AMD64ScalarFunction)
 		{
 			i = op.item.instruction
 			if amd64Location(i.destination) == amd64Location(i.source) { continue }
+			if op.weight > 1 and amd64Location(i.destination) != 4 and amd64Location(i.destination) != 5 and (op.liveOut & op.defines) == 0 { continue }
 		}
 		append(output,op)
 	}
 	f.operations = output
 }
+// Final selection changes only dead upper lanes. Keep full-width copies out
+// of the earlier low-half equivalence transformations.
+fn amd64FinalRegisterCopies(f:AMD64ScalarFunction)
+{
+	for op = f.operations
+	{
+		i = op.item.instruction
+		if op.weight <= 1 or i == nil or i.opcode != amd64.MOVSDReg { continue }
+		if (op.liveOut & (amd64RegisterMask(i.destination) << 16)) != 0 { continue }
+		fresh = amd64CopyInstruction(i); fresh.opcode = amd64.MOVAPD; amd64Replace(op,fresh)
+	}
+}
+
 fn amd64OptimiseRegisters(f:AMD64ScalarFunction)
 {
 	for op = f.operations { if op.unknown { ret } }
@@ -176,5 +216,5 @@ fn amd64OptimiseRegisters(f:AMD64ScalarFunction)
 	}
 	amd64OptimiseLocal(f); amd64AnalyseOperations(f)
 	if amd64TrimFrame(f,p) { amd64ForwardCopies(f); amd64RemoveSelfCopies(f); amd64OptimiseLocal(f) }
-	amd64AnalyseOperations(f); amd64LocalItems(f)
+	amd64AnalyseOperations(f); amd64FinalRegisterCopies(f); amd64LocalItems(f)
 }
