@@ -19,7 +19,7 @@ fn amd64NativeOptions(o:BuildOptions) bool
 {
 	value, _ = Getenv("MEH_BACKEND_OBJECT_ONLY")
 	message = ""
-	if value != "1" { message = "requires MEH_BACKEND_OBJECT_ONLY=1 while lowering coverage is incomplete" }
+	if value != "1" and targetOsName(selectedTarget(o)) != "linux" { message = "requires MEH_BACKEND_OBJECT_ONLY=1 while lowering coverage is incomplete" }
 	else if o.freestanding or o.sharedLibrary or o.libraryWholeObject or len(o.libraryNativeSources) > 0 { message = "currently supports ordinary scalar library objects only" }
 	else if o.debugInfo or o.emitAsm or o.profileSymbols or o.leakcheck or len(o.sanitizers) > 0 { message = "does not yet support debug, assembly sidecars, profiling or instrumentation" }
 	if message == "" { ret true }
@@ -140,7 +140,21 @@ fn amd64LeafFunction(n:Node, sig:FnSig, code:AMD64LeafCode)
 fn buildAMD64NativeLeaf(a:Analyzer, items:[]Node, primary:string, output:string, libraryMode:bool, o:BuildOptions) int64
 {
 	if !amd64NativeOptions(o) { ret 1 }
-	if !libraryMode or len(a.dynlibs) > 0
+	objectOnly, _ = Getenv("MEH_BACKEND_OBJECT_ONLY")
+	if libraryMode and objectOnly != "1"
+	{
+		diagnosticMessage("error: amd64-native requires MEH_BACKEND_OBJECT_ONLY=1 while lowering coverage is incomplete"); ret 1
+	}
+	if !libraryMode and objectOnly == "1"
+	{
+		diagnosticMessage("error: amd64-native object-only output requires a scalar library without main"); ret 1
+	}
+	if !libraryMode and !amd64ScalarExecutableOptions(o) { ret 1 }
+	if !libraryMode and hasTopLevelStatements(items)
+	{
+		diagnosticMessage("error: amd64-native executable does not yet support top-level statements"); ret 1
+	}
+	if len(a.dynlibs) > 0
 	{
 		diagnosticMessage("error: amd64-native currently requires a scalar library without globals or dynamic-library contracts"); ret 1
 	}
@@ -154,18 +168,50 @@ fn buildAMD64NativeLeaf(a:Analyzer, items:[]Node, primary:string, output:string,
 	}
 	for n = items
 	{
+		if !libraryMode and n.kind == N.Directive and (n.text == "inc" or n.text == "dot" or n.text == "testinc") and dirOf(n.source) == dirOf(primary)
+		{
+			code.fail(n, "executable imports require native module initialisation"); diagnosticMessage(code.error); ret 1
+		}
+		if !libraryMode and n.kind == N.Directive and (n.text == "link" or n.text == "impl" or n.text == "use")
+		{
+			code.fail(n, "executable foreign/link directives are not yet supported"); diagnosticMessage(code.error); ret 1
+		}
 		if n.kind == N.Directive and (n.text == "asm" or n.text == "embed")
 		{
 			code.fail(n, "assembly or embedded assets are not yet supported"); diagnosticMessage(code.error); ret 1
 		}
 	}
+	if !libraryMode
+	{
+		assets, assetError = collectAssembly(items, primary, selectedTarget(o), a.stdlibDir)
+		if assetError != "" { diagnosticMessage("error: " + assetError); ret 1 }
+		if len(assets) > 0 { diagnosticMessage("error: amd64-native executable native source assets are not yet supported"); ret 1 }
+	}
 	name = libraryNameFromOutput(output)
 	if o.libraryNameOverride != "" { name = o.libraryNameOverride }
-	roots = libraryExportedFunctionsFromItems(items, primary, name, a.moduleName)
-	if len(roots) == 0 { diagnosticMessage("error: amd64-native library has no exported scalar functions"); ret 1 }
+	roots = new([]string)
+	if libraryMode
+	{
+		roots = libraryExportedFunctionsFromItems(items, primary, name, a.moduleName)
+		if len(roots) == 0 { diagnosticMessage("error: amd64-native library has no exported scalar functions"); ret 1 }
+	}
 	mach = new amd64obj.Program; mach.minOS = macosVersionEncoding(macosTargetVersion(selectedTarget(o)))
 	elf = new amd64obj.ELFProgram
 	module = new AMD64ScalarModule(a, isAppleTarget(selectedTarget(o))); code.module = module
+	if !libraryMode
+	{
+		entry, entrySig = a.entryFunction()
+		if entry == nil or entrySig == nil or len(entrySig.params) != 0 or len(entrySig.results) > 1 or
+			(len(entrySig.results) == 1 and entrySig.results[0].kind != TK.Int and entrySig.results[0].kind != TK.UInt)
+		{
+			diagnosticMessage("error: amd64-native executable requires parameterless main returning an integer or no value"); ret 1
+		}
+		key = "main"; if a.primaryModule() != "main" { key = a.primaryModule() + ".main" }
+		f = module.function(key)
+		if f == nil { diagnosticMessage("error: amd64-native executable requires an ordinary local main"); ret 1 }
+		f.exported = true
+		append(elf.sections, amd64ScalarEntry(f.symbol, len(entrySig.results) > 0))
+	}
 	for symbol = roots
 	{
 		functionName = Substring(symbol, len(name) + 1, len(symbol) - len(name) - 1)
@@ -233,10 +279,18 @@ fn buildAMD64NativeLeaf(a:Analyzer, items:[]Node, primary:string, output:string,
 		}
 		else
 		{
-			elfSection = new amd64obj.ELFOutputSection(".text." + f.symbol); elfSection.flags = elfobj.Alloc | elfobj.Exec; elfSection.alignment = 4; elfSection.items = f.items
-			append(elf.sections, elfSection)
+			if libraryMode
+			{
+				elfSection = new amd64obj.ELFOutputSection(".text." + f.symbol); elfSection.flags = elfobj.Alloc | elfobj.Exec; elfSection.alignment = 4; elfSection.items = f.items
+				append(elf.sections, elfSection)
+			}
+			else
+			{
+				append(elf.sections[0].items, amd64obj.Align(4))
+				for item = f.items { append(elf.sections[0].items, item) }
+			}
 			elfSymbol = new elfobj.Symbol; elfSymbol.name = f.symbol; elfSymbol.binding = elfobj.Local
-			if f.exported { elfSymbol.binding = elfobj.Global }; elfSymbol.type = elfobj.Function
+			if libraryMode and f.exported { elfSymbol.binding = elfobj.Global }; elfSymbol.type = elfobj.Function
 			append(elf.symbols, new amd64obj.ELFDeclaration(elfSymbol, true))
 		}
 	}
@@ -244,11 +298,16 @@ fn buildAMD64NativeLeaf(a:Analyzer, items:[]Node, primary:string, output:string,
 	if isAppleTarget(selectedTarget(o)) { data, encodeError = amd64obj.Encode(mach) }
 	else
 	{
-		append(elf.sections, new amd64obj.ELFOutputSection(".note.GNU-stack"))
-		data, encodeError = amd64LeafELF(elf)
+		if libraryMode
+		{
+			append(elf.sections, new amd64obj.ELFOutputSection(".note.GNU-stack"))
+			data, encodeError = amd64LeafELF(elf)
+		}
+		else { data, encodeError = amd64ScalarELFImage(elf) }
 	}
 	if encodeError != nil { diagnosticMessage("error: " + encodeError.str()); ret 1 }
-	if !restoreCachedOutput(output, data, 0o644) { diagnosticMessage("error: could not publish native amd64 object '" + output + "'"); ret 1 }
+	mode:int64 = 0o644; if !libraryMode { mode = 0o755 }
+	if !restoreCachedOutput(output, data, mode) { diagnosticMessage("error: could not publish native amd64 output '" + output + "'"); ret 1 }
 	ret 0
 }
 

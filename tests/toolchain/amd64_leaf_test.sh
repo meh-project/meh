@@ -129,6 +129,7 @@ printf 'mut value:int64 = 1\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/mai
 reject 'module globals are not yet supported'
 printf 'fn main() {}\n' > "$tmp/main.meh"
 reject 'requires a scalar library'
+printf 'fn Exported() int64 { ret 1 }\n' > "$tmp/main.meh"
 if MEH_BACKEND_OBJECT_ONLY=0 "$compiler" build "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'requires MEH_BACKEND_OBJECT_ONLY=1' "$tmp/reject.log"
 if "$compiler" emit-ir "$tmp/main.meh" --stdlib "$stdlib" --target linux/amd64 > "$tmp/reject.log" 2>&1; then exit 1; fi
