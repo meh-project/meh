@@ -1,0 +1,106 @@
+@mod mehc
+@dot compiler
+@dot strings
+@inc amd64
+@inc amd64obj
+@inc elfobj
+
+// Global identities are the qualified bindings selected by analysis, never
+// spelling-based local lookups. Validate even declarations with no references.
+fn amd64GlobalInitialiser(n:Node, t:SType) uint64, bool
+{
+	if n == nil { ret uint64(0), true }
+	if n.kind == N.Group and len(n.parts) == 1 { ret amd64GlobalInitialiser(n.parts[0], t) }
+	if t.kind == TK.Bool and n.kind == N.BoolLit { if n.value != 0 { ret uint64(1), true }; ret uint64(0), true }
+	if t.kind != TK.Bool and n.kind == N.IntLit { ret uint64(n.value), true }
+	if t.kind == TK.Int and n.kind == N.Unary and n.text == "-" and len(n.parts) == 1
+	{
+		value, ok = amd64GlobalInitialiser(n.parts[0], t); ret uint64(0) - value, ok
+	}
+	ret uint64(0), false
+}
+
+extend class AMD64ScalarModule
+{
+	fn globalSymbol(key:string) string
+	{
+		owner = self.analyser.primaryModule()
+		if !HasPrefix(key, owner + ".") { key = owner + "." + key }
+		ret "var." + key
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn prepareGlobals(target:string, items:[]Node, primary:string) bool
+	{
+		a = self.module.analyser
+		for n = a.moduleGlobals
+		{
+			if a.globalModules[n.text] != a.primaryModule() { continue }
+			info = a.globals[n.text]; t:SType = nil; if info != nil { t = info.typ }
+			if targetOsName(target) != "linux" { self.fail(n, "module globals require Linux amd64 ELF output"); ret false }
+			if t == nil or (t.kind != TK.Bool and !((t.kind == TK.Int or t.kind == TK.UInt) and t.width == 64)) or n.section != "" or n.align != 0
+			{
+				self.fail(n, "module global requires int64, uint64 or bool without storage attributes"); ret false
+			}
+			initial:Node = nil; if len(n.parts) == 1 { initial = n.parts[0] }
+			_, ok = amd64GlobalInitialiser(initial, t)
+			if len(n.parts) > 1 or !ok { self.fail(n, "module global requires a literal scalar initialiser"); ret false }
+			self.module.globals[n.text] = t
+		}
+		if len(self.module.globals) > 0
+		{
+			for n = items
+			{
+				if n.kind == N.Directive and (n.text == "inc" or n.text == "dot" or n.text == "testinc") and dirOf(n.source) == dirOf(primary)
+				{ self.fail(n, "global imports require native module initialisation"); ret false }
+			}
+		}
+		ret true
+	}
+
+	fn emitGlobals(program:amd64obj.ELFProgram)
+	{
+		if len(self.module.globals) == 0 { ret }
+		data = new amd64obj.ELFOutputSection(".data"); data.flags = elfobj.Alloc | elfobj.Write
+		bss = new amd64obj.ELFOutputSection(".bss"); bss.flags = elfobj.Alloc | elfobj.Write; bss.type = elfobj.Nobits
+		for n = self.module.analyser.moduleGlobals
+		{
+			t = self.module.globals[n.text]; if t == nil { continue }
+			initial:Node = nil; if len(n.parts) == 1 { initial = n.parts[0] }
+			value, _ = amd64GlobalInitialiser(initial, t)
+			section = data; if value == uint64(0) { section = bss }
+			width = int64(8); if t.kind == TK.Bool { width = 1 }
+			if width == 8 { section.alignment = 3; append(section.items, amd64obj.Align(3)) }
+			name = self.module.globalSymbol(n.text); append(section.items, amd64obj.Label(name))
+			if value == uint64(0) { append(section.items, amd64obj.Reserve(width)) }
+			else
+			{
+				word = bytes(width)
+				for i = 0; i < width; i += 1 { word[i] = byte((value >> (8 * i)) & 255) }
+				append(section.items, amd64obj.Data(word))
+			}
+			symbol = new elfobj.Symbol; symbol.name = name; symbol.binding = elfobj.Local; symbol.type = elfobj.ObjectType; symbol.size = uint64(width)
+			append(program.symbols, new amd64obj.ELFDeclaration(symbol, true))
+		}
+		if len(data.items) > 0 { append(program.sections, data) }
+		if len(bss.items) > 0 { append(program.sections, bss) }
+	}
+
+	fn globalMemory(op:int64, n:Node)
+	{
+		t = self.module.globals[n.boundGlobal]
+		if t == nil { self.fail(n, "global access requires a supported primary-module binding"); ret }
+		width = int64(64)
+		if t.kind == TK.Bool
+		{
+			width = 8
+			if op == amd64.MOVLoad { self.immediate(0, 0) } else { self.normaliseBoolean(0) }
+		}
+		i = new amd64.Instruction; i.opcode = op; i.destination = amd64.GPR(0, width)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.RIPRelative
+		self.emit(amd64obj.Instruction(i, new amd64obj.Expression(self.module.globalSymbol(n.boundGlobal), 0)))
+		if t.kind == TK.Bool and op == amd64.MOVLoad { self.normaliseBoolean(0) }
+	}
+}

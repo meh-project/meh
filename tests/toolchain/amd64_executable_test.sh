@@ -98,15 +98,15 @@ printf '@link linux m\nfn main() {}\n' > "$work/reject.meh"
 reject 'executable foreign/link directives are not yet supported'
 printf '@inc strings\nfn main() {}\n' > "$work/reject.meh"
 reject 'executable imports require native module initialisation'
-printf 'mut counter:int64 = 1\nfn main() int64 { ret counter }\n' > "$work/reject.meh"
-reject 'module globals are not yet supported'
+printf 'mut counter:int64 = 1 + 2\nfn main() int64 { ret counter }\n' > "$work/reject.meh"
+reject 'module global requires a literal scalar initialiser'
 printf 'fn recurse() int64 { ret recurse() }\nfn main() int64 { ret recurse() }\n' > "$work/reject.meh"
 reject 'recursive calls require runtime stack growth'
 printf 'fn main() {}\n' > "$work/reject.meh"
 for option in '--runtime=full' '--static-runtime' '--static-stdlib' '--linker=/missing' '--shared-runtime=external'; do
 	reject 'executables currently require Linux scalar code' "$option"
 done
-MEH_BACKEND_OBJECT_ONLY=1 reject 'object-only output requires a scalar library'
+(MEH_BACKEND_OBJECT_ONLY=1 reject 'object-only output requires a scalar library')
 printf 'int native_asset;\n' > "$work/native.c"
 reject 'executable native source assets are not yet supported'
 rm "$work/native.c"

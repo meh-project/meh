@@ -125,8 +125,8 @@ reject 'expression exceeds the scalar frame bound'
 	printf 'ret value30 }\n'
 } > "$tmp/main.meh"
 reject 'locals exceed the scalar frame bound'
-printf 'mut value:int64 = 1\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/main.meh"
-reject 'module globals are not yet supported'
+printf 'mut value:int64 = 1 + 2\nfn Exported(a:int64) int64 { ret a }\n' > "$tmp/main.meh"
+reject 'module global requires a literal scalar initialiser'
 printf 'fn main() {}\n' > "$tmp/main.meh"
 reject 'requires a scalar library'
 printf 'fn Exported() int64 { ret 1 }\n' > "$tmp/main.meh"
