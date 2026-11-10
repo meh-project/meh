@@ -17,8 +17,8 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [native minimal allocation](../meh-docs/audits/amd64-minimal-allocator-2026-11-10/README.md)
-  with byte/aggregate helpers, runtime startup, indirect/foreign calls and owned values/modules,
+  Extend the [native byte-routine foundation](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md)
+  with aggregate values, runtime startup, indirect/foreign calls and owned values/modules,
   then fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
   covers entry, local calls and static ELF writing; imports and full runtime/provider
@@ -37,6 +37,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
+- Repair LLVM narrow scalar C extern result widths, including signed `int32`
+  `memcmp` results currently called as words. The control and candidate reproduce
+  the failure in the [byte-routine audit](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md);
+  its LLVM semantic comparison uses an explicit signed-word adapter.
 - Complete checked dynamic integer division/remainder diagnostics for native
   amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
   minimal/freestanding diagnostic-provider linkage.

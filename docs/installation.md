@@ -363,7 +363,7 @@ This bounded path has no automatic startup, hosted runtime or owned values;
 `--runtime none` rejects allocation. Unused allocation support adds no helper or
 heap requirement. Existing Linux scalar executables retain their direct writer.
 
-Native freestanding `--runtime basic` and `--runtime minimal` also provide byte
+Native amd64 freestanding `--runtime basic` and `--runtime minimal` also provide byte
 routines through these existing extern declarations:
 
 ```meh
