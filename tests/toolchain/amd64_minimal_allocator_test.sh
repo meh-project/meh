@@ -49,6 +49,17 @@ cp "$work/project/kernel.ld" "$work/aligned.ld"
 sed 's/__meh_heap_start = [.]\;/__meh_heap_start = . + 3;/' "$work/aligned.ld" > "$work/project/kernel.ld"
 run build; execute 0
 cp "$work/aligned.ld" "$work/project/kernel.ld"
+# An empty aligned heap admits only zero-size allocations. Inverted bounds
+# fail even for zero size, before any cursor is published.
+printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { if rawAlloc(0) != rawSymbolAddress("__meh_heap_start") { ret 1 }; ret 0 }\n' > "$work/project/main.meh"
+sed 's/[.] += 4096/. += 0/' "$work/aligned.ld" > "$work/project/kernel.ld"
+run build; execute 0; execute 0
+printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { address = rawAlloc(1); ret int64(address) }\n' > "$work/project/main.meh"
+run build; execute 132
+printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { address = rawAlloc(0); ret int64(address) }\n' > "$work/project/main.meh"
+sed 's/__meh_heap_end = [.]\;/__meh_heap_end = __meh_heap_start - 1;/' "$work/aligned.ld" > "$work/project/kernel.ld"
+run build; execute 132
+cp "$work/aligned.ld" "$work/project/kernel.ld"
 for expression in 'rawAlloc(4097)' 'rawAlloc(uint64(18446744073709551615))' 'rawAlloc(-1)'; do
  printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { address = %s; ret int64(address) }\n' "$expression" > "$work/project/main.meh"
  run build; execute 132
