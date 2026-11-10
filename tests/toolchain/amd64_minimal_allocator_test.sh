@@ -43,7 +43,9 @@ for pipeline in legacy local registers; do
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/$pipeline.o" "$root/tests/toolchain/fixtures/amd64_minimal_allocator/driver.c"
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$root/tests/toolchain/fixtures/amd64_minimal_allocator/driver.c" "$work/$pipeline.o" -o "$work/driver"; run "$work/driver"
  fi
+ cp "$work/command.log" "$work/$pipeline-driver.log"
 done
+export AMD64_ALLOC_OBJECT="$work/control.o"
 cp "$work/project/kernel.ld" "$work/aligned.ld"
 # Align a deliberately misaligned heap start; the usable extent remains whole.
 sed 's/__meh_heap_start = [.]\;/__meh_heap_start = . + 3;/' "$work/aligned.ld" > "$work/project/kernel.ld"
@@ -68,12 +70,14 @@ done
 printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { rawFree(0); ret 0 }\n' > "$work/project/main.meh"
 sed 's/__meh_heap_start = [.]\;//; s/__meh_heap_end = [.]\;//' "$work/aligned.ld" > "$work/project/kernel.ld"
 run build; execute 0
+rejections=0
 reject() {
  expected=$1; shift
  cp "$work/kernel.elf" "$work/expected"
  if build "$@" > "$work/reject.log" 2>&1; then cat "$work/reject.log" >&2; exit 1; fi
  grep -Eq "$expected" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
  cmp "$work/expected" "$work/kernel.elf"
+ rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
 cp "$root/tests/toolchain/fixtures/amd64_minimal_allocator/main.meh" "$work/project/main.meh"
 reject 'requires linker symbols|undefined symbol'

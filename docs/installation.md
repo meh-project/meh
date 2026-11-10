@@ -358,7 +358,7 @@ The script must provide `__meh_heap_start` and `__meh_heap_end` for allocation;
 the initial heap start is rounded up to 16-byte alignment. Exhaustion or address/
 size overflow traps before advancing the cursor. Allocation is safe across
 concurrent callers; free does not reclaim storage. Zero-size allocation returns
-the current aligned cursor, including an exhausted heap's end pointer.
+the current aligned cursor, which may equal the heap end.
 This bounded path has no automatic startup, hosted runtime or owned values;
 `--runtime none` rejects allocation. Unused allocation support adds no helper or
 heap requirement. Existing Linux scalar executables retain their direct writer.
