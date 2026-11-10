@@ -37,7 +37,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -103,6 +103,17 @@ printf '}\nfn KernelMain() int64 { p = new Wide{' >> "$work/project/main.meh"
 index=0; while [ "$index" -lt 16 ]; do if [ "$index" != 0 ]; then printf ',' >> "$work/project/main.meh"; fi; printf 'field%s:1' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
 printf '}; ret p.field0 }\n' >> "$work/project/main.meh"
 reject 'expression exceeds the scalar frame bound'
+printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 16 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nfn KernelMain() int64 { ret int64((new Wide) == (new Wide)) }\n' >> "$work/project/main.meh"
+reject 'expression exceeds the scalar frame bound'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn KernelMain() int64 { ret int64((new Pair) == (new Other)) }\n' > "$work/project/main.meh"
+reject 'same plain type|cannot compare|incompatible'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { value:Pair }\nfn KernelMain() int64 { ret int64((new Bad) == (new Bad)) }\n' > "$work/project/main.meh"
+reject 'record fields require|plain scalar or nested aggregate'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn KernelMain() int64 { ret int64((new Pair) == (new Pair)) }\n' > "$work/project/main.meh"
+reject 'supported analysed scalar|analysed supported scalar' --runtime minimal
+reject 'supported analysed scalar|analysed supported scalar' --runtime none
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64; y:int64 }\nfn KernelMain() int64 { ret ' > "$work/project/main.meh"
 index=0; while [ "$index" -lt 32 ]; do printf '(new Pair{x:1,y:' >> "$work/project/main.meh"; index=$((index+1)); done
 printf '0' >> "$work/project/main.meh"
@@ -117,7 +128,7 @@ done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure narrow narrow-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
