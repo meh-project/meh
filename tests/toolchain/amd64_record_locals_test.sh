@@ -37,7 +37,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -57,7 +57,7 @@ reject() {
  cmp "$work/expected" "$work/kernel.elf"
  rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
-for field in 'value:int32' 'value:float32' 'value:string' 'value:Pair'; do
+for field in 'value:string' 'value:Pair'; do
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { _ = (new Bad); ret 0 }\n' "$field" > "$work/project/main.meh"
  reject 'record fields require|plain scalar or nested aggregate'
 done
@@ -67,7 +67,19 @@ reject 'supported analysed scalar|analysed supported scalar' --runtime none
 cp "$fixture/temporary.meh" "$work/project/main.meh"
 reject 'unsupported expression' --runtime minimal
 reject 'unsupported expression' --runtime none
-for field in 'value:int32' 'value:float32' 'value:string' 'value:Pair'; do
+cp "$fixture/narrow.meh" "$work/project/main.meh"
+reject 'supported analysed scalar|analysed supported scalar' --runtime minimal
+reject 'supported analysed scalar|analysed supported scalar' --runtime none
+for types in int8:int64 uint16:uint64 float32:float64; do
+ field=${types%:*}; parameter=${types#*:}
+ for form in constructor assignment; do
+  body='_ = new Bad{value:seed}'
+  if [ "$form" = assignment ]; then body='p = new Bad; p.value = seed'; fi
+  printf '@asm none/amd64 "start.S"\nstruct Bad { value:%s }\nfn Wrong(seed:%s) int64 { %s; ret 0 }\nfn KernelMain() int64 { ret Wrong(1) }\n' "$field" "$parameter" "$body" > "$work/project/main.meh"
+  reject 'field .* requires|cannot assign'
+ done
+done
+for field in 'value:string' 'value:Pair'; do
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { p = new Bad; ret 0 }\n' "$field" > "$work/project/main.meh"
  reject 'record fields require|plain scalar or nested aggregate' --runtime basic
 done
@@ -105,11 +117,11 @@ done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
-  run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
+  run "$AMD64_RAW_LLC" -filetype=obj -relocation-model=pic "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
   source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi
   driver "$work/llvm/$corpus.o" "$source"
   cp "$work/command.log" "$work/llvm-$corpus-driver.log"
