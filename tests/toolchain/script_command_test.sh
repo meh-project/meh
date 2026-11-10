@@ -37,12 +37,35 @@ MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtim
 printf 'Meh\n' > "$tmp/expected"
 cmp "$tmp/expected" "$tmp/output" || fail "public script command output differs"
 
-cat > "$tmp/facade.meh" <<'EOF'
-@dot os
+cat > "$tmp/qualified-regex.meh" <<'MEH'
+@inc strings
 fn main()
 {
-	lookup = Envstr
-	println("facade {} {}", Envstr("MEH_SCRIPT_FACADE_TEST", "missing"), lookup("MEH_SCRIPT_FACADE_TEST", "missing"))
+ for pattern = ["a+", "("]
+ {
+  matched, matchError = strings.Match(pattern, "aaa")
+  found, findError = strings.Find(pattern, "aaa")
+  if pattern == "(" { if matchError == nil or findError == nil { exit(1) } }
+  else { if !matched or found != "aaa" or matchError != nil or findError != nil { exit(2) } }
+ }
+ matcher = strings.Match
+ matched, problem = matcher("a+", "aaa")
+ if !matched or problem != nil { exit(3) }
+ println("qualified regex ok")
+}
+MEH
+"$meh" script "$tmp/qualified-regex.meh" > "$tmp/regex-output" 2> "$tmp/regex-error" || {
+ cat "$tmp/regex-error" >&2
+ fail "qualified regular expressions failed"
+}
+grep -Fxq 'qualified regex ok' "$tmp/regex-output" || fail "qualified regular expression output differs"
+
+cat > "$tmp/facade.meh" <<'EOF'
+@inc os
+fn main()
+{
+	lookup = os.Envstr
+	println("facade {} {}", os.Envstr("MEH_SCRIPT_FACADE_TEST", "missing"), lookup("MEH_SCRIPT_FACADE_TEST", "missing"))
 }
 EOF
 MEH_SCRIPT_FACADE_TEST=host "$meh" script "$tmp/facade.meh" > "$tmp/facade-output" 2> "$tmp/facade-error" || {
@@ -113,10 +136,10 @@ cat > "$tmp/blocked.meh" <<'EOF'
 fn main() { net.DialUDP("127.0.0.1", 1, 1) }
 EOF
 cat > "$tmp/blocked-value.meh" <<'EOF'
-@dot net
+@inc net
 fn main()
 {
-	dial = DialUDP
+	dial = net.DialUDP
 	dial("127.0.0.1", 1, 1)
 }
 EOF
