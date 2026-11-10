@@ -17,7 +17,7 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [basic scalar-field records](../meh-docs/audits/amd64-record-narrow-2026-11-10/README.md)
+  Extend [basic records and value equality](../meh-docs/audits/amd64-record-equality-2026-11-10/README.md)
   with nested records, aggregate-valued temporaries, record call ABIs and minimal heap semantics,
   then runtime startup, indirect/foreign calls and owned values/modules,
   followed by fresh native providers and the native amd64
@@ -42,6 +42,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   `memcmp` results currently called as words. The control and candidate reproduce
   the failure in the [byte-routine audit](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md);
   its LLVM semantic comparison uses an explicit signed-word adapter.
+- Make LLVM boolean scalar exports interoperable with C `_Bool` callers.
+  The [record-equality audit](../meh-docs/audits/amd64-record-equality-2026-11-10/README.md)
+  reproduces non-canonical `i1` return bytes with byte-identical control/candidate
+  LLVM objects. Its direct semantic controls return explicit words in both backends.
 - Check type compatibility when the shared analyser hoists branch declarations.
   The [record-local audit](../meh-docs/audits/amd64-record-locals-2026-11-10/README.md)
   reproduces mixed record/scalar acceptance and invalid LLVM IR with the control;
@@ -67,6 +71,11 @@ performance acceptance, with fresh matching providers and unchanged installed to
   candidate in the runtime-foundations audit. Verify WASI and
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
+
+## Module imports
+
+- Remove the legacy `@dot` language feature after maintained source and tooling
+  use qualified imports. Preserve frozen-bootstrap compatibility during migration.
 
 ## Coroutine validation
 
