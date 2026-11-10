@@ -380,5 +380,19 @@ overlap in either direction. Zero-length calls access no memory. Helpers use
 native byte instructions and need no heap; `basic` rejects allocation. These
 are internal implementations selected from analysed declarations, not general
 foreign calls. Runtime none, other prototypes and unrelated extern calls retain
-their existing unsupported boundary. Aggregate values and automatic startup
-remain subsequent work.
+their existing unsupported boundary. Automatic startup remains subsequent work.
+
+Native amd64 `--runtime basic` also supports flat plain-struct locals with
+`int64`, `uint64`, `bool` and `float64` fields. Constructors zero unspecified
+fields; local assignments copy values independently. Field reads, assignments
+and compound assignments preserve analysed bindings and lexical shadowing.
+Initializer expressions run once in source order before replacing a value, so
+reconstruction can read its old fields safely.
+
+These records use typed frame homes within the existing stack bound; they do
+not expose an addressable layout or record ABI. The 30-word frame limit counts
+fields, scalar locals and temporary/argument staging. Record parameters,
+returns, globals, nesting, methods, unions, variants, address-taking and bare
+uninitialised record locals remain unsupported. Runtime none/minimal retain
+their preceding record boundary; minimal heap allocation semantics are a
+separate extension. Branch-merged bindings must have a consistent record type.

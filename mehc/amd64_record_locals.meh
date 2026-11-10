@@ -1,0 +1,122 @@
+@mod mehc
+@dot compiler
+@inc amd64
+
+// Record homes are compiler-private scalar fields, never an addressable ABI
+// layout. Their identities lie above every analysed source binding identity.
+class AMD64RecordHome
+{
+	first:int64
+	name:string
+	info:StructInfo
+}
+
+class AMD64RecordHomes
+{
+	bindings:map[int64]AMD64RecordHome
+	fn init() { self.bindings = new(map[int64]AMD64RecordHome) }
+}
+
+fn amd64RecordFieldType(t:SType) bool
+{
+	ret t != nil and (t.kind == TK.Bool or ((t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float) and t.width == 64))
+}
+
+fn amd64RecordFieldIndex(info:StructInfo,name:string) int64
+{
+	for index, field = info.fields { if field.name == name { ret index } }; ret -1
+}
+
+extend class AMD64LeafCode
+{
+	fn collectRecordHome(n:Node,binding:ScalarExpressionBinding)
+	{
+		if self.homes[binding.identity] != 0 { self.fail(n,"incompatible types for a record binding"); ret }
+		if self.recordHomes != nil and self.recordHomes.bindings[binding.identity] != nil
+		{
+			known = self.recordHomes.bindings[binding.identity]
+			if known.name != binding.typ.name or binding.typ.nullable or binding.typ.ownership != "" { self.fail(n,"incompatible types for a record binding") }
+			ret
+		}
+		t = binding.typ; info = self.module.analyser.structs[t.name]
+		if !self.module.basicRuntime or t.nullable or t.ownership != "" or info == nil or info.isClass or info.isUnion or info.isVariant or len(info.methods) != 0 or len(info.fields) == 0
+		{ self.fail(n,"record locals require a nonempty plain struct without methods in freestanding basic mode"); ret }
+		for field = info.fields
+		{
+			if !amd64RecordFieldType(field.typ) { self.fail(n,"record fields require int64, uint64, bool or float64"); ret }
+		}
+		if self.homeCount + len(info.fields) > 30 { self.fail(n,"record fields exceed the scalar frame bound"); ret }
+		if self.recordHomes == nil { self.recordHomes = new AMD64RecordHomes }
+		home = new AMD64RecordHome; home.first = self.homeCount + 1; home.name = t.name; home.info = info
+		self.recordHomes.bindings[binding.identity] = home
+		for field = info.fields
+		{
+			self.homeCount += 1; append(self.homeTypes,field.typ)
+			append(self.homeIdentities,self.module.analyser.nextManualBindingIdentity + self.homeCount)
+		}
+	}
+	fn recordHome(n:Node) AMD64RecordHome
+	{
+		for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind != N.Name or n.boundGlobal != "" or self.recordHomes == nil { ret nil }
+		binding = self.types.Binding(n); if binding == nil or binding.typ.kind != TK.Struct { ret nil }; ret self.recordHomes.bindings[binding.identity]
+	}
+	fn recordField(n:Node) int64, SType
+	{
+		if n.kind != N.Member or len(n.parts) != 1 or n.boundGlobal != "" { ret 0,nil }
+		home = self.recordHome(n.parts[0]); if home == nil { ret 0,nil }
+		index = amd64RecordFieldIndex(home.info,n.text)
+		if index < 0 { self.fail(n,"missing analysed record field"); ret 0,nil }
+		ret home.first + index, home.info.fields[index].typ
+	}
+	fn recordStore(slot:int64,t:SType)
+	{
+		if t.kind == TK.Bool { self.normaliseBoolean(0) }; self.home(amd64.MOVStore,slot,0)
+	}
+	fn recordDeclaration(n:Node,binding:ScalarExpressionBinding)
+	{
+		home = self.recordHomes.bindings[binding.identity]
+		if home == nil { self.fail(n,"missing record binding homes"); ret }
+		if len(n.parts) != 1 { self.fail(n,"record local requires a constructor or local copy"); ret }
+		value = n.parts[0]; for value.kind == N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		if value.kind == N.New
+		{
+			t = self.types.Type(value)
+			if t == nil or t.name != home.name or value.text != "" or len(value.parts) != 0
+			{ self.fail(n,"record constructor requires its analysed plain type without allocator or arguments"); ret }
+			// Stage all fields in source order before changing the destination.
+			// Reconstructing a value from its old fields must be simultaneous.
+			for member = value.more
+			{
+				if len(member.parts) != 2 { self.fail(n,"unsupported record initializer"); ret }
+				index = amd64RecordFieldIndex(home.info,member.parts[0].text)
+				if index < 0 { self.fail(n,"missing analysed record initializer field"); ret }
+				self.expression(member.parts[1]); self.coerceDouble(self.types.Type(member.parts[1]),home.info.fields[index].typ)
+				if home.info.fields[index].typ.kind == TK.Bool { self.normaliseBoolean(0) }
+				if !self.rawStage(n) { ret }
+			}
+			self.immediate(0,0); for index, _ = home.info.fields { self.home(amd64.MOVStore,home.first + index,0) }
+			for index = len(value.more) - 1; index >= 0; index -= 1
+			{
+				field = amd64RecordFieldIndex(home.info,value.more[index].parts[0].text)
+				self.rawPop(0); self.recordStore(home.first + field,home.info.fields[field].typ)
+			}
+			ret
+		}
+		source = self.recordHome(value)
+		if source == nil or source.name != home.name { self.fail(n,"record copy requires a local value of the same plain type"); ret }
+		for index, field = home.info.fields { self.home(amd64.MOVLoad,source.first + index,0); self.recordStore(home.first + index,field.typ) }
+	}
+	fn recordAssignment(n:Node) bool
+	{
+		slot, t = self.recordField(n.parts[0]); if slot == 0 { ret false }
+		self.expression(n.parts[1]); self.coerceDouble(self.types.Type(n.parts[1]),t); self.recordStore(slot,t); ret true
+	}
+	fn recordCompound(n:Node) bool
+	{
+		slot, t = self.recordField(n.parts[0]); if slot == 0 { ret false }
+		self.home(amd64.MOVLoad,slot,0); if !self.pushTemporary(n) { ret true }
+		self.expression(n.parts[1]); self.rawPop(10); self.binaryValues(n,n.text,t,self.types.Type(n.parts[1]))
+		self.recordStore(slot,t); ret true
+	}
+}

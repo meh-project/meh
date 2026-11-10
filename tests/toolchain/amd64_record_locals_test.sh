@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
+linker=${AMD64_FREESTANDING_LD:?explicit ELF linker required}
+clang=${AMD64_FREESTANDING_CC:-/usr/bin/clang}
+work=$(mktemp -d /tmp/meh-amd64-records.XXXXXX)
+cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Record artefacts: %s\n' "$work" >&2; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_record_locals"
+mkdir -p "$work/project" "$work/deny/bin"
+cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$work/project/"
+# Record values use frame homes and need no heap symbols or runtime provider.
+sed 's/__meh_heap_start = [.]\;//; s/__meh_heap_end = [.]\;//' "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" > "$work/project/kernel.ld"
+cat > "$work/linker" <<'LINK'
+#!/bin/sh
+for argument; do case "$argument" in */mehc-native.o) cp "$argument" "$AMD64_RECORD_OBJECT";; esac; done
+exec "$AMD64_RECORD_LINKER" "$@"
+LINK
+chmod +x "$work/linker"
+cat > "$work/deny/bin/blocked" <<'DENY'
+#!/bin/sh
+printf '%s\n' "$0" >> "$AMD64_RECORD_TOOL_LOG"
+exit 97
+DENY
+chmod +x "$work/deny/bin/blocked"
+for tool in opt llc llvm-as llvm-link llvm-readelf llvm-nm; do ln -s blocked "$work/deny/bin/$tool"; done
+export AMD64_RECORD_LINKER="$linker" AMD64_RECORD_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
+build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
+execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
+driver() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/driver"; run "$work/driver"
+ fi
+}
+for pipeline in legacy local registers; do
+ export MEH_AMD64_PIPELINE="$pipeline"
+ for corpus in main plain; do
+  cp "$fixture/$corpus.meh" "$work/project/main.meh"
+  export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
+  run build; execute
+  cp "$work/kernel.elf" "$work/$pipeline-$corpus.elf"
+  source="$fixture/driver.c"; if [ "$corpus" = plain ]; then source="$fixture/plain-driver.c"; fi
+  driver "$work/$pipeline-$corpus.o" "$source"
+  cp "$work/command.log" "$work/$pipeline-$corpus-driver.log"
+ done
+done
+export AMD64_RECORD_OBJECT="$work/control.o"
+rejections=0
+reject() {
+ expected=$1; shift
+ cp "$work/kernel.elf" "$work/expected"
+ if build "$@" > "$work/reject.log" 2>&1; then cat "$work/reject.log" >&2; exit 1; fi
+ grep -Eq "$expected" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+ cmp "$work/expected" "$work/kernel.elf"
+ rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
+}
+cp "$fixture/main.meh" "$work/project/main.meh"
+reject 'supported analysed scalar|analysed supported scalar' --runtime minimal
+reject 'supported analysed scalar|analysed supported scalar' --runtime none
+for field in 'value:int32' 'value:float32' 'value:string' 'value:Pair'; do
+ printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { p = new Bad; ret 0 }\n' "$field" > "$work/project/main.meh"
+ reject 'record fields require|plain scalar or nested aggregate' --runtime basic
+done
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn KernelMain() int64 { p:Pair; ret p.x }\n' > "$work/project/main.meh"
+reject 'record local requires a constructor or local copy'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Read(p:Pair) int64 { ret p.x }\nfn KernelMain() int64 { p = new Pair{x:1}; ret Read(p) }\n' > "$work/project/main.meh"
+reject 'parameter requires a supported scalar type|call parameter requires a supported scalar type'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair { ret new Pair }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'result requires a supported scalar type'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@unsafe fn KernelMain() int64 { p = new Pair; ret int64(rawAddr(p)) }\n' > "$work/project/main.meh"
+reject "unsupported raw primitive 'rawAddr'"
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nmut Global:Pair\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'module global requires int64, uint64 or bool'
+printf '@asm none/amd64 "start.S"\nstruct Big {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 31 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nfn KernelMain() int64 { p = new Big; ret p.field0 }\n' >> "$work/project/main.meh"
+reject 'record fields exceed the scalar frame bound'
+printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 16 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nfn KernelMain() int64 { p = new Wide{' >> "$work/project/main.meh"
+index=0; while [ "$index" -lt 16 ]; do if [ "$index" != 0 ]; then printf ',' >> "$work/project/main.meh"; fi; printf 'field%s:1' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}; ret p.field0 }\n' >> "$work/project/main.meh"
+reject 'expression exceeds the scalar frame bound'
+for pair in 'new Pair{x:7}|5' '5|new Pair{x:7}' 'new Pair{x:7}|new Other{x:9}'; do
+ first=${pair%%|*}; second=${pair#*|}
+ printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn Mixed(flag:bool) int64 { if flag { p = %s } else { p = %s }; _ = p; ret 0 }\nfn KernelMain() int64 { ret Mixed(false) }\n' "$first" "$second" > "$work/project/main.meh"
+ reject 'incompatible types for a record binding'
+done
+test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
+if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ mkdir "$work/llvm"
+ for corpus in main plain; do
+  cp "$fixture/$corpus.meh" "$work/project/main.meh"
+  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
+  run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
+  run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
+  source="$fixture/driver.c"; if [ "$corpus" = plain ]; then source="$fixture/plain-driver.c"; fi
+  driver "$work/llvm/$corpus.o" "$source"
+  cp "$work/command.log" "$work/llvm-$corpus-driver.log"
+ done
+fi
+printf 'Native amd64 record locals: all pipelines, independent C/LLVM controls, value copies, fields, scope and rejection controls pass\n'
