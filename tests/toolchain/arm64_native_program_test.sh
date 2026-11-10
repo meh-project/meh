@@ -8,7 +8,7 @@ case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$runtime" in /*) ;; *) runtime="$PWD/$runtime" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-native-program.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-native-program.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Native program artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -17,9 +17,9 @@ run() {
 }
 mkdir "$tmp/unit" "$tmp/unit/compiler"
 cp "$root/mehc/arm64_native_program.meh" "$root/mehc/arm64_native_startup.meh" "$root/mehc/arm64_constants.meh" "$root/mehc/arm64_data.meh" "$root/mehc/arm64_instruction_output.meh" "$root/tests/toolchain/fixtures/arm64_native_program/unit.meh" "$tmp/unit/"
-printf '@mod mehc\n@dot compiler\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/identity.meh"
+printf '@mod mehc\n@inc compiler\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/identity.meh"
 sed -n '/^fn arm64LibraryIdentityConstant(/,/^}/p; /^fn arm64LibraryIdentityInstructions(/,/^}/p' "$root/mehc/arm64_library_identity.meh" >> "$tmp/unit/identity.meh"
-printf '@mod mehc\n@dot compiler\n' > "$tmp/unit/startup_needs_runtime.meh"
+printf '@mod mehc\n@inc compiler\n' > "$tmp/unit/startup_needs_runtime.meh"
 sed -n '/^fn arm64RuntimeSymbols(/,/^}/p; /^fn arm64AssemblyNeedsRuntime(/,/^}/p' "$root/mehc/arm64_startup.meh" >> "$tmp/unit/startup_needs_runtime.meh"
 cp "$root/tests/toolchain/fixtures/arm64_native_program/startup_reference.meh" "$tmp/unit/"
 cp -R "$root/tests/object/reloccheck" "$tmp/unit/"
@@ -30,18 +30,19 @@ class SType { kind:int64; width:int64; name:string; fn init(kind:int64, width:in
 class FnSig { params:[]SType; results:[]SType; module:string; isExtern:bool; abiSymbol:string; fn init() { self.params = new([]SType); self.results = new([]SType) } }
 MEH
 sed -n '/^const MehSharedABIVersion/p; /^const MehRuntimeABIVersion/p' "$root/mehc/compiler/abi.meh" >> "$tmp/unit/compiler/types.meh"
-printf '@mod mehc\n@dot compiler\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/helpers.meh"
+printf '@mod mehc\n@inc compiler\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/helpers.meh"
 for helper in arm64Label arm64IntegerType; do sed -n "/^fn $helper(/,/^}/p" "$root/mehc/arm64_backend.meh" >> "$tmp/unit/helpers.meh"; done
 sed -n '/^fn arm64ObjectImportsRuntime(/,/^}/p' "$root/mehc/arm64_library_policy.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64GlobalAddressInstructions/,$p' "$root/mehc/arm64_shared_imports.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64FrameWord(/,/^}/p' "$root/mehc/arm64_frame_instructions.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64StackImmediate(/,/^}/p' "$root/mehc/arm64_stack_instructions.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn compilerAbiValue/p; /^fn stdlibAbiValue/p' "$root/mehc/stdlib_version.meh" >> "$tmp/unit/helpers.meh"
-for source in "$tmp/unit/"*.meh; do sed -i '' 's|^@dot compiler$|@dot ./compiler|' "$source"; done
+for source in "$tmp/unit/"*.meh; do sed -i '' 's|^@inc compiler$|@inc ./compiler|' "$source"; done
 timeout=$(command -v gtimeout || command -v timeout)
 mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
 run /usr/bin/clang -c "$root/tests/toolchain/fixtures/arm64_native_program/arguments.c" -o "$tmp/arguments.o"
 sed -n '/^const Arm64CodeFeatures:/p' "$root/mehc/arm64_code.meh" >> "$tmp/unit/arm64_instruction_output.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 for backend in '' llvm; do
 	run env MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
 	for mode in auto full leak; do

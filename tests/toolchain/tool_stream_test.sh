@@ -102,32 +102,32 @@ cat > "$tmp/bare.meh" <<'MEH'
 fn main() { _ = Contains("abc", "a") }
 MEH
 check_imports "$tmp/bare.meh"
-grep -q '^@dot strings$' "$tmp/bare.meh" || fail "bare call needs a dot import"
+grep -q '^@inc strings$' "$tmp/bare.meh" || fail "bare call needs a qualified import"
 cat > "$tmp/qualified.meh" <<'MEH'
 @inc strings
 fn main() { _ = strings.Contains("abc", "a"); _ = Contains("abc", "b") }
 MEH
 check_imports "$tmp/qualified.meh"
 grep -q '^@inc strings$' "$tmp/qualified.meh" || fail "qualified import was lost"
-grep -q '^@dot strings$' "$tmp/qualified.meh" || fail "qualified import hid bare use"
+grep -q '^@inc strings$' "$tmp/qualified.meh" || fail "bare use was not qualified"
 cat > "$tmp/dot.meh" <<'MEH'
-@dot strings
-fn main() { _ = Contains("abc", "a") }
+@inc strings
+fn main() { _ = strings.Contains("abc", "a") }
 MEH
 check_imports "$tmp/dot.meh"
-[ "$(grep -c '^@dot strings$' "$tmp/dot.meh")" = 1 ] || fail "existing dot import repeated"
+[ "$(grep -c '^@inc strings$' "$tmp/dot.meh")" = 1 ] || fail "existing qualified import repeated"
 cat > "$tmp/transitive.meh" <<'MEH'
 @inc os
 fn main() { _ = os.Pid(); _ = Contains("abc", "a") }
 MEH
 check_imports "$tmp/transitive.meh"
-grep -q '^@dot strings$' "$tmp/transitive.meh" || fail "transitive dependency hid bare use"
+grep -q '^@inc strings$' "$tmp/transitive.meh" || fail "transitive dependency hid bare use"
 cat > "$tmp/shadow.meh" <<'MEH'
 fn invoke(Contains:fn(string, string) bool) bool { ret Contains("abc", "a") }
 fn main() { Contains = fn(a:string, b:string) bool { ret a == b }; _ = invoke(Contains) }
 MEH
 check_imports "$tmp/shadow.meh"
-if grep -q '^@dot ' "$tmp/shadow.meh"; then fail "local shadow gained an import"; fi
+if grep -q '^@inc ' "$tmp/shadow.meh"; then fail "local shadow gained an import"; fi
 mkdir "$tmp/siblings"
 cat > "$tmp/siblings/main.meh" <<'MEH'
 @mod sample
@@ -138,6 +138,37 @@ cat > "$tmp/siblings/helper.meh" <<'MEH'
 fn Contains(a:string, b:string) bool { ret a == b }
 MEH
 check_imports "$tmp/siblings/main.meh"
-if grep -q '^@dot ' "$tmp/siblings/main.meh"; then fail "sibling declaration gained an import"; fi
+if grep -q '^@inc ' "$tmp/siblings/main.meh"; then fail "sibling declaration gained an import"; fi
+
+cat > "$tmp/types-and-values.meh" <<'MEH'
+// Preserve Contains and Command in comments and strings.
+fn command() []Command { ret [new Command("Contains", "Command")] }
+fn main() { callback = Contains; _ = callback("abc", "a"); _ = command() }
+MEH
+check_imports "$tmp/types-and-values.meh"
+grep -Fq '[]args.Command' "$tmp/types-and-values.meh" || fail "result type was not qualified"
+grep -Fq 'new args.Command' "$tmp/types-and-values.meh" || fail "constructor was not qualified"
+grep -Fq 'strings.Contains' "$tmp/types-and-values.meh" || fail "function reference was not qualified"
+grep -Fq '"Contains", "Command"' "$tmp/types-and-values.meh" || fail "literal text changed"
+cat > "$tmp/branch-shadow.meh" <<'MEH'
+fn main()
+{
+ if true { Contains = fn(a:string,b:string) bool { ret a == b } }
+ else { Contains = fn(a:string,b:string) bool { ret a != b } }
+ _ = Contains("abc", "a")
+}
+MEH
+check_imports "$tmp/branch-shadow.meh"
+if grep -q '^@inc ' "$tmp/branch-shadow.meh"; then fail "hoisted local gained an import"; fi
+
+cat > "$tmp/namespace-shadow.meh" <<'MEH'
+fn main() { strings = 1; _ = Contains("abc", "a"); println(strings) }
+MEH
+cp "$tmp/namespace-shadow.meh" "$tmp/shadow-original.meh"
+if "$tmp/mehshape" "$tmp/namespace-shadow.meh" >"$tmp/shadow.out" 2>"$tmp/shadow.err"; then
+ fail "namespace collision was silently rewritten"
+fi
+cmp "$tmp/namespace-shadow.meh" "$tmp/shadow-original.meh" || fail "namespace collision replaced source"
+grep -q 'hidden by local name' "$tmp/shadow.err" || fail "namespace collision lacks diagnostic"
 
 echo "tool_stream_test: ok"

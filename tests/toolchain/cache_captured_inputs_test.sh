@@ -3,17 +3,18 @@ set -eu
 compiler=${1:?usage: cache_captured_inputs_test.sh COMPILER FROZEN_STDLIB}
 stdlib=${2:?frozen standard library required}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-cache-captured.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-cache-captured.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$tmp"; else printf 'Captured cache artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data"
 cp "$root/tests/toolchain/fixtures/cache_captured_inputs.meh" "$tmp/unit/main.meh"
 sed -e 's/^@mod compiler$/@mod mehc/' -e 's/os.ReadfileBytes(/capturedReadfileBytes(/g' -e 's/os.ReadfileBytesInfo(/capturedReadfileBytesInfo(/g' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
-sed '/^@dot compiler$/d' "$root/mehc/build_cache_inputs.meh" > "$tmp/unit/identity.meh"
+sed '/^@inc compiler$/d' "$root/mehc/build_cache_inputs.meh" > "$tmp/unit/identity.meh"
 cp "$root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
 cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
 { printf '@mod mehc\n'; sed -n '/^fn cacheRecordHex(/,/^}/p' "$root/mehc/build_cache_record.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"; } > "$tmp/unit/validation.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

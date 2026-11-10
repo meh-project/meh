@@ -14,7 +14,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$tmp/unit/main.meh"
-{ printf '@mod mehc\n@dot strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; } > "$tmp/unit/selection.meh"
+{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; } > "$tmp/unit/selection.meh"
+# Rebase production OS dependencies onto the controlled launcher stubs.
+sed -i '' 's/os\.//g' "$tmp/unit/selection.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 shasum -a 256 "$0" "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$root/mehc/build_tool_inputs.meh" "$root/mehc/native_tools.meh" "$root/mehc/llvm_tools.meh" > "$tmp/repository.sha256"

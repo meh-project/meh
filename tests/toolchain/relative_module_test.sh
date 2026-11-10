@@ -9,10 +9,10 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/project/local" "$tmp/project/helper"
 touch "$tmp/project/mehkfile"
 printf '%s\n' '@inc ./local' 'fn main() { println(local.Value()) }' >"$tmp/project/main.meh"
-printf '%s\n' '@mod local' '@dot helper' 'fn Value() string { ret HelperValue() }' >"$tmp/project/local/local.meh"
+printf '%s\n' '@mod local' '@inc helper' 'fn Value() string { ret helper.HelperValue() }' >"$tmp/project/local/local.meh"
 printf '%s\n' '@mod helper' 'fn HelperValue() string { ret "relative-module" }' >"$tmp/project/helper/helper.meh"
 
-MEH_CACHE_DIR="$tmp/cache" "$compiler" build --stdlib "$stdlib" "$tmp/project/main.meh" \
+MEH_CACHE_DIR="$tmp/cache" "$compiler" build --static-runtime --static-stdlib --stdlib "$stdlib" "$tmp/project/main.meh" \
 	-o "$tmp/project/app" --force >"$tmp/build.log" 2>&1 || {
 	cat "$tmp/build.log" >&2
 	exit 1
@@ -32,7 +32,7 @@ MEH_CACHE_DIR="$tmp/cache-bare" "$compiler" check --stdlib "$stdlib" "$tmp/proje
 	cat "$tmp/check.log" >&2
 	exit 1
 }
-MEH_CACHE_DIR="$tmp/cache-bare" "$compiler" build --stdlib "$stdlib" "$tmp/project/src/main.meh" \
+MEH_CACHE_DIR="$tmp/cache-bare" "$compiler" build --static-runtime --static-stdlib --stdlib "$stdlib" "$tmp/project/src/main.meh" \
 	-o "$tmp/project/src/app" --force >"$tmp/build-bare.log" 2>&1 || {
 	cat "$tmp/build-bare.log" >&2
 	exit 1

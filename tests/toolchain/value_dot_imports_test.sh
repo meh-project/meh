@@ -5,8 +5,8 @@ compiler=${1:?usage: value_dot_imports_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-value-dot-imports.XXXXXX)
-cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Value dot-import artefacts: %s\n' "$tmp" >&2; fi; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-value-dot-imports.XXXXXX")
+cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Qualified value artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 timeout=$(command -v gtimeout || command -v timeout)
@@ -31,23 +31,23 @@ for order in left-first right-first; do
 	printf '@mod value_namespaces\n@inc ./%s\n@inc ./%s\nfn main() { right.Value = 99 }\n' "$first" "$second" > "$tmp/project/main.meh"
 	reject 'cannot assign to constant' "$order qualified constant write"
 done
-# A qualified member must never fall back to an unrelated dot import.
-printf '@mod value_namespaces\n@inc ./empty\n@dot ./right\nfn main() int64 { ret empty.Value }\n' > "$tmp/project/main.meh"
+# A qualified member must never fall back to an unrelated qualified import.
+printf '@mod value_namespaces\n@inc ./empty\n@inc ./right\nfn main() int64 { ret empty.Value }\n' > "$tmp/project/main.meh"
 reject 'error: cannot access member of non-struct type invalid type' 'unrelated qualified member'
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
 	for order in left-first right-first; do
 		for kind in constant global; do
 			printf '@mod value_namespaces\n@inc ./hidden\n' > "$tmp/project/main.meh"
-			left=inc; right=dot; expected=22
-			if [ "$kind" = global ]; then left=dot; right=inc; expected=11; fi
+			left=inc; right=inc; expected=22; owner=right
+			if [ "$kind" = global ]; then left=inc; right=inc; expected=11; owner=left; fi
 			if [ "$order" = left-first ]; then
 				printf '@%s ./left\n@%s ./right\n' "$left" "$right" >> "$tmp/project/main.meh"
 			else printf '@%s ./right\n@%s ./left\n' "$right" "$left" >> "$tmp/project/main.meh"; fi
 			cat >> "$tmp/project/main.meh" <<EOF
 fn main() int64
 {
-	if Value != $expected { ret 1 }
+	if $owner.Value != $expected { ret 1 }
 	if left.Value != 11 or left.Get() != 11 { ret 2 }
 	if right.Value != 22 or right.Get() != 22 or right.GetNext(99) != 23 { ret 3 }
 	ret 0
@@ -63,4 +63,4 @@ EOF
 		done
 	done
 done
-printf 'Value dot imports: 8 native/LLVM executions and 5 assignment/member rejections passed\n'
+printf 'Qualified value imports: 8 native/LLVM executions and 5 assignment/member rejections passed\n'

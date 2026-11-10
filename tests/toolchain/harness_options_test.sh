@@ -5,7 +5,7 @@ compiler=${1:?usage: harness_options_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-harness-options.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-harness-options.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Harness option artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -21,7 +21,7 @@ spies = File.read(ARGV[3])
 {
  'executeHarness(' => 'executeHarnessSpied(', 'stopHarnessChild(' => 'stopHarnessChildSpied(',
  'child:process.Process' => 'child:AuditChild', 'process.New(' => 'auditNew(',
- 'Spawn(' => 'auditSpawn(', 'Waitpid(' => 'auditWaitpid(',
+ 'os.Spawn(' => 'auditSpawn(', 'os.Waitpid(' => 'auditWaitpid(',
  'clock(' => 'auditClock(', 'sleep(' => 'auditSleep('
 }.each { |boundary, spy| spies = spies.gsub(boundary, spy) }
 File.write(ARGV[2] + '/process_spied.meh', spies)
@@ -61,6 +61,7 @@ MEH
 export MEH_CACHE_DIR="$tmp/cache"
 for backend in native llvm; do
  selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
  if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$tmp/unit-bin" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
  if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
  if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/unit-bin" execute "$tmp/child.sh" "$tmp/survived" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi

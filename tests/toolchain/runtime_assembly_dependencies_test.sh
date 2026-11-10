@@ -3,15 +3,16 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: runtime_assembly_dependencies_test.sh COMPILER [STDLIB]}
 stdlib=${2:-$root/stdlib}
-work=$(mktemp -d /tmp/meh-assembly-dependencies.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-assembly-dependencies.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'Assembly dependency artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 mkdir "$work/unit"
-sed '/^@dot compiler$/d' "$root/mehc/runtime_assembly_reachability.meh" > "$work/unit/reachability.meh"
-printf '@mod mehc\n@dot strings\n' > "$work/unit/helpers.meh"
-sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build_core.meh" | sed 's/StrHasPrefix/HasPrefix/g' >> "$work/unit/helpers.meh"
+sed '/^@inc compiler$/d' "$root/mehc/runtime_assembly_reachability.meh" > "$work/unit/reachability.meh"
+printf '@mod mehc\n@inc strings\n' > "$work/unit/helpers.meh"
+sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build_core.meh" | sed 's/syntax.StrHasPrefix/strings.HasPrefix/g' >> "$work/unit/helpers.meh"
 sed -n '/^fn renamedRuntimeSymbol(/,/^}/p' "$root/mehc/build_core.meh" >> "$work/unit/helpers.meh"
 cp "$root/tests/toolchain/fixtures/runtime_assembly_dependencies.meh" "$work/unit/main.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
 if ! MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/check" > "$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi
 "$work/check"
 mkdir "$work/owned"

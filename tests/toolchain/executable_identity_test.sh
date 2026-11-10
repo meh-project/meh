@@ -11,7 +11,7 @@ tmp=$(mktemp -d "$test_tmp/codex-meh-executable-identity.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$tmp"; else printf 'Executable identity artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-printf '@dot os\n' > "$tmp/main.meh"
+printf '@inc os\n' > "$tmp/main.meh"
 sed '/^@mod /d' "$source_root/mehc/build_hash.meh" >> "$tmp/main.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then sed '/^@mod /d; /^@inc crypto$/d' "$source_root/mehc/build_digest_linux.meh" >> "$tmp/main.meh"; fi
 awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh" >> "$tmp/main.meh"
@@ -38,20 +38,20 @@ fn main() int64
 			}
 		}
 	}
-	path, _ = Getenv("MEH_HASH_TEST_PATH")
+	path, _ = os.Getenv("MEH_HASH_TEST_PATH")
 	for size = [0, 1, 2, 65535, 65536, 65537, 67108865]
 	{
 		input = path + "-" + size.str()
 		actual, hashError = executableContentHash(input)
 		if hashError != nil { println(hashError.str()); ret 1 }
-		expected, readError = Readfile(input + ".expected")
+		expected, readError = os.Readfile(input + ".expected")
 		if readError != nil or actual != expected { println("streamed identity differs at size {}", size); ret 1 }
 		again, hashError = executableContentHash(input)
 		if hashError != nil or actual != again { println("unchanged identity differs"); ret 1 }
 	}
-	if Writefile(path, "Aa") != nil { ret 1 }
+	if os.Writefile(path, "Aa") != nil { ret 1 }
 	first, firstError = executableContentHash(path)
-	if Writefile(path, "B@") != nil { ret 1 }
+	if os.Writefile(path, "B@") != nil { ret 1 }
 	second, secondError = executableContentHash(path)
 	if firstError != nil or secondError != nil or first == second { println("equal-length tool collision"); ret 1 }
 	_, missingError = executableContentHash(path + ".missing")
@@ -82,7 +82,7 @@ mkdir "$tmp/io" "$tmp/io-data"
 cp "$root/tests/toolchain/fixtures/executable_identity_io/main.meh" "$tmp/io/main.meh"
 cp "$source_root/mehc/build_hash.meh" "$tmp/io/build_hash.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/io/digest.meh"; fi
-{ printf '@mod mehc\n'; awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh"; } > "$tmp/io/hash.meh"
+{ printf '@mod mehc\n'; awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh"; } | sed 's/os.Open(/Open(/' > "$tmp/io/hash.meh"
 find "$tmp/io" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$tmp/main.meh" "$compiler" >> "$tmp/frozen.sha256"
 shasum -a 256 "$tmp"/binary-* >> "$tmp/frozen.sha256"

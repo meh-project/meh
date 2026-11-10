@@ -18,7 +18,7 @@ cp "$root/mehc/tool_code_identity.meh" "$work/unit/code.meh"
 cp "$root/mehc/build_digest_linux.meh" "$work/unit/digest.meh"
 cp "$root/mehc/tool_image_dependencies.meh" "$root/tests/toolchain/fixtures/tool_dependency_metadata.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_code_identity.meh" "$work/unit/main.meh"
-{ printf '@mod mehc\n@dot os\n@inc io\n'; sed -n '/^const buildCacheRecordMaxLimit:/p; /^fn readBuildCacheBytes(/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$work/unit/read.meh"
+{ printf '@mod mehc\n@inc os\n@inc io\n'; sed -n '/^const buildCacheRecordMaxLimit:/p; /^fn readBuildCacheBytes(/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$work/unit/read.meh"
 ruby "$root/tests/toolchain/fixtures/tool_code_identity.rb" "$work/data"
 ruby "$root/tests/toolchain/fixtures/tool_dependency_metadata.rb" "$work/data"
 linker=$(/usr/bin/xcrun --find ld)
@@ -31,6 +31,7 @@ for file in /usr/bin/touch "$linker" "$compiler"; do
 	[ -n "$hash" ]
 	printf '%s\tcontains\t%s\n' "$name" "$hash" >> "$work/data/cases.tsv"
 done
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
 find "$work/unit" "$work/data" "$stdlib" -type f -exec shasum -a 256 {} + > "$work/frozen.sha256"
 shasum -a 256 "$compiler" >> "$work/frozen.sha256"
 [ -n "$cache" ] || cache="$work/cache"

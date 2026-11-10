@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: arm64_teardown_field_unit_test.sh COMPILER FROZEN_STDLIB [CACHE_DIR]}
 stdlib=${2:?frozen standard library required}
 cache=${3:-}
-tmp=$(mktemp -d /tmp/meh-teardown-field.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-teardown-field.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Teardown field artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -21,6 +21,7 @@ cp "$root/tests/toolchain/fixtures/arm64_teardown_field_unit.meh" "$tmp/unit/mai
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout)
 unset MEH_LEAK
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
 MEH_LEAK=1 "$limit" -k 2 15 "$tmp/check" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 cat "$tmp/run.log"

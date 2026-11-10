@@ -142,7 +142,7 @@ fn targets() { p = mehk.Project("local/library")
     types = (root / "mehc/compiler/a_types.meh").read_text()
     sort = types[types.index("fn SortStrings"):types.index("// validUtf8")]
     source = work / "versions.meh"
-    source.write_text('@dot strings\n' + manifest + resolver + sort + '''
+    source.write_text('@inc strings\n' + manifest + resolver + sort + '''
 fn compilerVersion() string { ret "dev-dirty" }
 fn main()
 {

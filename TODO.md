@@ -74,8 +74,23 @@ performance acceptance, with fresh matching providers and unchanged installed to
 
 ## Module imports
 
-- Remove the legacy `@dot` language feature after maintained source and tooling
-  use qualified imports. Preserve frozen-bootstrap compatibility during migration.
+- Remove deprecated `@dot` syntax and flat imported aliases. Include collection
+  constructors, whose type lookup still accepts an unqualified imported type.
+  Preserve frozen-bootstrap compatibility; see the
+  [qualified-import migration audit](../meh-docs/audits/qualified-imports-2026-11-10/README.md).
+
+## Acceptance fixture maintenance
+
+- Refresh stale extracted ARM64 startup, library-identity, global-address and
+  cancellation fixtures, and Darwin linker/provider fixture dependencies.
+  Restore publication diagnostics and package-batch SHA-256/preparation dependencies, and reconcile harness
+  defaults with the current explicit linker policy. The import-migration audit
+  records matching failures against the untouched compiler and sources.
+- Reconcile project-root import lookup with the relative-module test: both
+  compilers currently select the competing nested module.
+- Reconcile the scaffold archive size guard with the packaged provider payload.
+- Revalidate the full-compiler ARM64 call-contract LLVM run; native metadata
+  checks pass, but LLVM optimisation exceeded its 600-second test limit.
 
 ## Coroutine validation
 

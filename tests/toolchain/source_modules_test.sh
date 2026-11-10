@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?compiler path required}
-tmp=$(mktemp -d /tmp/meh-source-modules.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-source-modules.XXXXXX")
 tmp=$(CDPATH= cd -- "$tmp" && pwd -P)
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Module inventory artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
@@ -15,8 +15,8 @@ printf 'invalid mehkfile: must not run\n' > "$project/mehkfile"
 cat > "$project/main.meh" <<'MEH'
 @mod app
 @inc ./storage
-@dot ./bridge
-fn main() { println(records.Code + Bridge() + sibling()) }
+@inc ./bridge
+fn main() { println(records.Code + bridge.Bridge() + sibling()) }
 MEH
 cat > "$project/sibling.meh" <<'MEH'
 @mod app

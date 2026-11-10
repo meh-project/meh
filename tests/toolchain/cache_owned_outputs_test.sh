@@ -3,13 +3,14 @@ set -eu
 compiler=${1:?usage: cache_owned_outputs_test.sh COMPILER FROZEN_STDLIB}
 stdlib=${2:?frozen standard library required}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-cache-owned.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-cache-owned.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Owned cache artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data"
 cp "$root/tests/toolchain/fixtures/cache_owned_outputs.meh" "$tmp/unit/main.meh"
-sed -e '/^@dot os$/d' -e 's/Chmod(/proofChmod(/g' -e 's/Rename(/proofRename(/g' -e 's/ReadfileBytes(/proofRead(/g' -e 's/restoreCachedOutput(/proofRestore(/g' "$root/mehc/build_cache_outputs.meh" > "$tmp/unit/outputs.meh"
+sed -e '/^@inc os$/d' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Rename(/proofRename(/g' -e 's/os.ReadfileBytes(/proofRead(/g' -e 's/restoreCachedOutput(/proofRestore(/g' "$root/mehc/build_cache_outputs.meh" > "$tmp/unit/outputs.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

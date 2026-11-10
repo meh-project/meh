@@ -13,6 +13,10 @@ contains the current compiler, runtime, standard library, examples, tools,
 basic getting-started documentation and focused tests.
 The implementation roadmap is [TODO.md](TODO.md).
 
+Use `@inc module` and qualify imported names as `module.Name`. Legacy flat
+imports are deprecated and scheduled for removal.
+
+
 ## Build and install
 
 With a working compiler, run from this checkout:

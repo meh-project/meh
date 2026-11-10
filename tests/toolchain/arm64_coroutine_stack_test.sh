@@ -6,7 +6,7 @@ case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-coroutine-stack.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-coroutine-stack.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Coroutine stack artefacts: %s\n' "$tmp" >&2; fi
@@ -26,6 +26,7 @@ cp -R "$root/tests/object/reloccheck" "$tmp/unit/"
 timeout=$(command -v gtimeout || command -v timeout)
 mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
 sed -n '/^const Arm64CodeFeatures:/p' "$root/mehc/arm64_code.meh" >> "$tmp/unit/arm64_instruction_output.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 for backend in '' llvm; do
 	run env MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 180 "$compiler" build "$tmp/unit" \
 		--stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force

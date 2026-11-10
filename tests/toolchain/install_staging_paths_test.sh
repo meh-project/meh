@@ -21,11 +21,12 @@ functions = [['build_install_transaction.meh', 'stageInstallPaths'], ['build_ins
 end
 source = functions.join("\n\n")
 source = source.gsub('copyPath(', 'auditCopy(').gsub('reportInstallItem(', 'auditReport(').gsub('diagnosticMessage(', 'auditDiagnostic(')
-File.write(output, "@dot os\n@dot json\n@dot strings\n" + source + "\n")
+File.write(output, "@inc os\n@inc json\n@inc strings\n" + source + "\n")
 RUBY
 export MEH_CACHE_DIR="$tmp/cache"
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
 	if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi

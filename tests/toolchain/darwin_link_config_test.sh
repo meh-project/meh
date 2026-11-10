@@ -4,7 +4,7 @@ compiler=${1:?usage: darwin_link_config_test.sh COMPILER FROZEN_STDLIB [SOURCE_R
 stdlib=${2:?frozen standard library required}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 source_root=${3:-"$root"}
-tmp=$(mktemp -d /tmp/meh-held-link-config.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-held-link-config.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Held linker configuration artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -14,9 +14,10 @@ sed -e 's/appletools.DeveloperDirectory(/auditDeveloperDirectory(/g' -e 's/apple
 cp "$source_root/mehc/darwin_link_description.meh" "$tmp/unit/description.meh"
 cp "$source_root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
-{ printf '@mod mehc\n@dot os\n@dot strings\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$source_root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p; /^fn splitColon(/,/^}/p' "$source_root/mehc/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$source_root/mehc/compiler/a_types.meh"; } > "$tmp/unit/helpers.meh"
+{ printf '@mod mehc\n@inc os\n@inc strings\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$source_root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p; /^fn splitColon(/,/^}/p' "$source_root/mehc/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$source_root/mehc/compiler/a_types.meh"; } > "$tmp/unit/helpers.meh"
 # splitColon uses the compiler's existing path separator constant.
 printf '@mod mehc\nconst mehPathColon:uint64 = 58\n' > "$tmp/unit/constants.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

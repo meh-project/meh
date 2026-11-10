@@ -21,7 +21,7 @@ metadata_source=${MEH_PROVIDER_METADATA_SOURCE:-"$root/mehc/runtime_provider_met
 { printf '@mod mehc\n@inc object\n'; sed -n '/^fn runtimeProviderMetadata(/,/^}/p' "$metadata_source"; } > "$tmp/unit/provider_metadata.meh"
 
 cp "$root/tests/toolchain/fixtures/darwin_provider_identity_unit.meh" "$tmp/unit/unit.meh"
-printf '@mod mehc\n@dot crypto\n@dot os\n@inc macholink\n@inc ar\n' > "$tmp/unit/helpers.meh"
+printf '@mod mehc\n@inc crypto\n@inc os\n@inc macholink\n@inc ar\n' > "$tmp/unit/helpers.meh"
 sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh" >> "$tmp/unit/helpers.meh"
 printf '@inc io\n' >> "$tmp/unit/helpers.meh"
 sed -n '/^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh" >> "$tmp/unit/helpers.meh"
@@ -39,6 +39,7 @@ for generation in before after; do
  /usr/bin/as -arch arm64 -mmacosx-version-min=15.0 "$tmp/metadata/provider.s" -o "$tmp/metadata/provider.o"
  /usr/bin/ld -dylib -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -lSystem -install_name @rpath/libmeh_runtime.dylib "$tmp/metadata/provider.o" -o "$tmp/metadata/$generation.dylib"
 done
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 [ -n "$cache" ] || cache="$tmp/cache"

@@ -31,6 +31,7 @@ for backend in ${MEH_DEPTH_BACKENDS:-native llvm}; do
 	set --
 	if [ "$backend" = native ]; then set -- --linker mld
 	elif [ -n "${MEH_TEST_LLVM_LINKER:-}" ]; then set -- --linker "$MEH_TEST_LLVM_LINKER"; fi
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 120 "$compiler" build "$tmp/unit/unit.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --strip never "$@" --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	for mode in condition arm; do
 		if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" "$mode" > "$tmp/stdout" 2> "$tmp/stderr"; then cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; fi

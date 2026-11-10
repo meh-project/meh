@@ -19,6 +19,7 @@ find_tool() {
 }
 run_build() {
 	local log=$1; shift
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! "$timeout_bin" -k 5 180 "$compiler" build "$@" --stdlib "$root/stdlib" > "$log" 2>&1; then
 		cat "$log" >&2; return 1
 	fi

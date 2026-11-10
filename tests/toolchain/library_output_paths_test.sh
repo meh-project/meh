@@ -6,15 +6,16 @@ backend=${3:-native}
 case "$backend" in native) selection=; linker=mld ;; llvm) selection=llvm; linker=/usr/bin/ld ;; *) exit 2 ;; esac
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-library-output-paths.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-library-output-paths.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$tmp"; else printf 'Library output path artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data" "$tmp/source"
 cp "$root/tests/toolchain/fixtures/library_output_paths/main.meh" "$tmp/unit/main.meh"
 cp "$root/mehc/build_output_paths.meh" "$tmp/unit/paths.meh"
-{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn dirOf(/,/^}/p; /^fn stemName(/,/^}/p; /^fn libraryNameFromOutput(/,/^}/p' "$root/mehc/build_tools.meh"; sed -n '/^fn writeLibraryHeader(/,/^}/p' "$root/mehc/build_core.meh" | sed -e 's/= Rename(/= auditHeaderRename(/' -e 's/nano()/int64(1)/'; sed -n '/^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/= CreateTemp(/= auditHeaderCreateTemp(/'; } > "$tmp/unit/publisher.meh"
+{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn dirOf(/,/^}/p; /^fn stemName(/,/^}/p; /^fn libraryNameFromOutput(/,/^}/p' "$root/mehc/build_tools.meh"; sed -n '/^fn writeLibraryHeader(/,/^}/p' "$root/mehc/build_core.meh" | sed -e 's/= os.Rename(/= auditHeaderRename(/' -e 's/nano()/int64(1)/'; sed -n '/^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/= os.CreateTemp(/= auditHeaderCreateTemp(/'; } > "$tmp/unit/publisher.meh"
 printf '@mod output_paths\nfn Value() int64 { ret 17 }\n' > "$tmp/source/main.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$tmp/source" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="$tmp/cache"

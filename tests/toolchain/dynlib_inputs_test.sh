@@ -15,7 +15,7 @@ cp "$root/tests/toolchain/fixtures/dynlib_inputs/main.meh" "$root/tests/toolchai
 cp "$root/tests/toolchain/fixtures/dynlib_inputs/contract.meh" "$tmp/unit/"
 cp "$root/tests/toolchain/fixtures/dynlib_inputs/writer_values.meh" "$tmp/unit/"
 {
- printf '@mod mehc\n@dot strings\n'
+ printf '@mod mehc\n@inc strings\n'
  sed -n '/^enum TK$/,/^}/p; /^class SType$/,/^}/p' "$source_root/mehc/compiler/a_types.meh"
  sed -n '/^class AbiIdentity$/,/^}/p' "$source_root/mehc/compiler/abi.meh"
  for helper in abiScalarTag abiHandleType abiTypeId abiHandleTypeId abiInterfaceTypeId abiOwnership abiHandleOwnership abiStringOwnership abiErrorOwnership abiContainerKind abiContainerOwnership abiContainerRetain abiContainerRelease abiJsonString; do
@@ -81,11 +81,11 @@ cp "$tmp/unit/analyzer.meh" "$tmp/unit/dynlib.meh" "$tmp/unit/source_inputs.meh"
 cp "$tmp/unit/dynlib_contract.meh" "$tmp/unit/dynlib_image.meh" "$tmp/link-unit/"
 cp "$root/tests/toolchain/fixtures/dynlib_inputs/link.meh" "$tmp/link-unit/main.meh"
 cp "$root/tests/toolchain/fixtures/dynlib_inputs/search.meh" "$tmp/link-unit/search_test.meh"
-sed '/^@dot compiler$/d' "$source_root/mehc/darwin_library_inputs.meh" > "$tmp/link-unit/library_inputs.meh"
+sed '/^@inc compiler$/d' "$source_root/mehc/darwin_library_inputs.meh" > "$tmp/link-unit/library_inputs.meh"
 cp "$source_root/mehc/darwin_object_inputs.meh" "$tmp/link-unit/object_inputs.meh"
 cp "$source_root/mehc/darwin_search_inputs.meh" "$tmp/link-unit/search_inputs.meh"
-{ printf '@mod mehc\n@dot strings\n'; sed -n '/^fn darwinProviderNumber(/,/^}/p; /^fn darwinProviderHasParentPath(/,/^}/p' "$source_root/mehc/darwin_provider_identity.meh"; } > "$tmp/link-unit/argument_roles.meh"
-{ printf '@mod mehc\n@dot os\n@inc macholink\n'; sed -n '/^fn ensureDarwinInputFiles(/,/^}/p; /^fn readProviderImage(/,/^}/p; /^fn providerInputPath(/,/^}/p; /^fn cacheLinkInputsComplete(/,/^}/p' "$source_root/mehc/build_link_inputs.meh"; } > "$tmp/link-unit/provider_inputs.meh"
+{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn darwinProviderNumber(/,/^}/p; /^fn darwinProviderHasParentPath(/,/^}/p' "$source_root/mehc/darwin_provider_identity.meh"; } > "$tmp/link-unit/argument_roles.meh"
+{ printf '@mod mehc\n@inc os\n@inc macholink\n'; sed -n '/^fn ensureDarwinInputFiles(/,/^}/p; /^fn readProviderImage(/,/^}/p; /^fn providerInputPath(/,/^}/p; /^fn cacheLinkInputsComplete(/,/^}/p' "$source_root/mehc/build_link_inputs.meh"; } > "$tmp/link-unit/provider_inputs.meh"
 printf '.text\n.globl _main\n_main:\n stp x29, x30, [sp, #-16]!\n mov x29, sp\n bl _Before\n ldp x29, x30, [sp], #16\n ret\n' > "$tmp/consumer.s"
 /usr/bin/as -arch arm64 -g -mmacosx-version-min=15.0 "$tmp/consumer.s" -o "$tmp/data/consumer.o"
 for value in 17 23; do
@@ -103,6 +103,8 @@ printf '%s\n' "$@" > "$MEH_DYNLIB_LINK_ARGS"
 exec /usr/bin/ld "$@"
 LINK
 chmod +x "$tmp/selected linker"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/link-unit"
 find "$tmp/unit" "$tmp/link-unit" "$tmp/cli-source" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

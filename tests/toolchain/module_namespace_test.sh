@@ -22,15 +22,15 @@ const hiddenConstant:int64 = 5
 mut hiddenGlobal:int64 = 8
 fn hiddenFunction() int64 { ret hiddenConstant }
 MEH
-cat > "$tmp/dot.meh" <<'MEH'
-@dot ./storage
+cat > "$tmp/qualified.meh" <<'MEH'
+@inc ./storage
 @inc records
 fn main()
 {
-	value = new Record{code:7}
-	Global = value
-	if Global.code != 7 or Label != "namespace" or alternate.Other != 9 { exit(1) }
-	println("dot namespace ok")
+	value = new records.Record{code:7}
+	records.Global = value
+	if records.Global.code != 7 or records.Label != "namespace" or alternate.Other != 9 { exit(1) }
+	println("qualified namespace ok")
 }
 MEH
 cat > "$tmp/test.meh" <<'MEH'
@@ -68,12 +68,12 @@ MEH
 for backend in llvm darwin-arm64
 do
 	MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" \
-		"$timeout" -k 5 60 "$compiler" build "$tmp/dot.meh" -o "$tmp/$backend" \
+		"$timeout" -k 5 60 "$compiler" build "$tmp/qualified.meh" -o "$tmp/$backend" \
 		--stdlib "$stdlib" --static-runtime --static-stdlib --force > "$tmp/$backend.log" 2>&1 || {
 		cat "$tmp/$backend.log" >&2; exit 1
 	}
 	"$timeout" -k 2 10 "$tmp/$backend" > "$tmp/$backend.stdout" 2> "$tmp/$backend.stderr"
-	printf 'dot namespace ok\n' > "$tmp/expected"
+	printf 'qualified namespace ok\n' > "$tmp/expected"
 	cmp "$tmp/expected" "$tmp/$backend.stdout"
 	[ ! -s "$tmp/$backend.stderr" ]
 	MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" \

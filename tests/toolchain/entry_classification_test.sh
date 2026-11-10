@@ -26,7 +26,7 @@ timeout=$(command -v gtimeout || command -v timeout)
 cp -R "$root/tests/toolchain/fixtures/entry_classification" "$tmp/fixtures"
 mkdir "$tmp/unit"
 cp "$tmp/fixtures/unit.meh" "$tmp/unit/unit.meh"
-printf '@mod main\n@dot syntax\n' > "$tmp/unit/producer.meh"
+printf '@mod main\n@inc syntax\n' > "$tmp/unit/producer.meh"
 sed -n '/^fn IsModuleVariableDeclaration(/,/^}/p' "$root/mehc/compiler/declaration_kinds.meh" >> "$tmp/unit/producer.meh"
 sed -n '/^fn hasEntryPoint(/,/^}/p; /^fn hasTopLevelStatements(/,/^}/p' "$root/mehc/build_spec.meh" >> "$tmp/unit/producer.meh"
 for variant in plain typed blank zero library; do
@@ -40,6 +40,7 @@ for variant in plain typed blank zero library; do
 done
 mkdir "$tmp/rejected"
 printf 'fn main() {}\nvalue = 17\n' > "$tmp/rejected/main.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/fixtures" "$tmp/unit" "$tmp/plain" "$tmp/typed" "$tmp/blank" "$tmp/zero" "$tmp/library" "$tmp/rejected" \
 	-type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 printf 'initialiser ran\n' > "$tmp/initialiser.stdout"

@@ -26,7 +26,7 @@ cp "$root/mehc/tool_image_dependencies.meh" "$root/mehc/tool_dependencies_darwin
 sed -e 's/^fn platformToolCapture(/fn actualPlatformToolCapture(/' \
 	-e 's/code = posix_spawn(/code = proofSpawn(/' \
 	"$root/mehc/tool_execution_darwin_arm64.meh" > "$work/unit/native.meh"
-{ printf '@mod mehc\n@dot os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$work/unit/content.meh"
+{ printf '@mod mehc\n@inc os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$work/unit/content.meh"
 native_linker=$(/usr/bin/xcrun --find ld)
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 mkdir "$work/reference"
@@ -77,6 +77,7 @@ for backend in ${MEH_TOOL_EXECUTION_BACKENDS:-native llvm}; do
 	mkfifo "$work/$backend/fifo"
 	ruby -e 'File.open(ARGV[0], "wb") { |f| f.truncate(1073741825) }' "$work/$backend/oversized"
 done
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
 find "$work/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$work/frozen.sha256"
 find "$work/reference" -type f -exec shasum -a 256 {} + >> "$work/frozen.sha256"
 for backend in ${MEH_TOOL_EXECUTION_BACKENDS:-native llvm}; do

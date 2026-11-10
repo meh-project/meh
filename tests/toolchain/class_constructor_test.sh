@@ -13,7 +13,7 @@ timeout=${MEH_TIMEOUT:-gtimeout}
 mkdir "$tmp/lookup"
 cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/main.meh"
 {
-	printf '@mod mehc\n@dot strings\n'
+	printf '@mod mehc\n@inc strings\n'
 	awk '/^fn arm64ClassInfo\(/ { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64_backend.meh"
 	for declaration in 'enum TK' 'class SType'; do
 		awk -v start="$declaration" '$0==start { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/compiler/a_types.meh"
@@ -21,8 +21,9 @@ cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/mai
 	for name in arm64TypeName arm64TypeKey arm64QualifiedNameSuffix arm64DeclaredType; do
 		awk -v start="fn $name(" 'index($0,start)==1 { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64_backend.meh"
 	done
-	sed '/^@mod /d; /^@dot /d' "$root/mehc/arm64_declared_names.meh"
+	sed '/^@mod /d; /^@inc /d' "$root/mehc/arm64_declared_names.meh"
 } > "$tmp/lookup/helper.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/lookup"
 for backend in '' llvm; do
 	MEH_BACKEND=$backend MEH_CACHE_DIR="$tmp/lookup-cache" "$timeout" -k 5 180 "$compiler" build \
 		"$tmp/lookup" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
@@ -39,7 +40,7 @@ build_run()
 	label=$1
 	source=$2
 	MEH_CACHE_DIR="$tmp/$label-cache" "$timeout" -k 5 60 "$compiler" build \
-		"$source" --stdlib "$stdlib" -o "$tmp/$label" --force >"$tmp/build.log" 2>&1 || {
+		"$source" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/$label" --force >"$tmp/build.log" 2>&1 || {
 		cat "$tmp/build.log" >&2
 		exit 1
 	}
@@ -87,13 +88,7 @@ EOF
 printf '%s\n' 'qualified constructors ok' >"$tmp/expected"
 MEH_BACKEND=llvm build_run qualified "$tmp/project/main.meh"
 
-# Keep the existing flat import form covered too.
-sed -e 's/@inc local/@dot local/' -e 's/new local.Application/new Application/g' \
-	"$tmp/project/main.meh" >"$tmp/project/flat.meh"
-MEH_BACKEND=llvm build_run flat "$tmp/project/flat.meh"
-
 if [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ]; then
 	MEH_BACKEND= build_run direct-qualified "$tmp/project/main.meh"
-	MEH_BACKEND= build_run direct-flat "$tmp/project/flat.meh"
 fi
 echo "class_constructor_test: ok"

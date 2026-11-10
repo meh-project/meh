@@ -15,7 +15,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/shared_library_finalisation_unit.meh" "$tmp/unit/main.meh"
-{ printf '@mod mehc\n'; sed -n '/^fn linkSharedLibrary(/,/^}/p' "$root/mehc/build_core.meh"; sed -n '/^fn shouldStrip(/,/^}/p' "$root/mehc/build_tools.meh"; } > "$tmp/unit/actual.meh"
+{ printf '@mod mehc\n'; sed -n '/^fn linkSharedLibrary(/,/^}/p' "$root/mehc/build_core.meh"; sed -n '/^fn shouldStrip(/,/^}/p' "$root/mehc/build_tools.meh"; } | sed -e 's/os.Mkdirall(/Mkdirall(/g' -e 's/os.PathJoin(/PathJoin(/g' -e 's/os.Base(/Base(/g' -e 's/os.ReadfileBytes(/ReadfileBytes(/g' -e 's/os.Remove(/Remove(/g' > "$tmp/unit/actual.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" "$0" "$root/tests/toolchain/fixtures/shared_library_finalisation_unit.meh" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

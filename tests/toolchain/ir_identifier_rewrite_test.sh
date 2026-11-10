@@ -12,7 +12,7 @@ trap cleanup EXIT
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/ir_identifier_rewrite_unit.meh" "$tmp/unit/"
 # Exercise the production lexical helpers without importing the whole compiler.
-printf '@mod mehc\n@dot strings\n@dot syntax\n' > "$tmp/unit/rewrite.meh"
+printf '@mod mehc\n@inc strings\n@inc syntax\n' > "$tmp/unit/rewrite.meh"
 awk '
 	/^fn llvmIdentifierAt\(/ { copying=1; found++ }
 	/^fn llvmDefinitionName\(/ { copying=0 }
@@ -24,6 +24,7 @@ awk '
 timeout_bin=$(command -v gtimeout || command -v timeout)
 for backend in '' llvm; do
 	name=${backend:-direct}
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! MEH_BACKEND=$backend MEH_CACHE_DIR="$tmp/cache" "$timeout_bin" -k 5 180 "$compiler" build "$tmp/unit" \
 		--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
 		-o "$tmp/$name" --force > "$tmp/$name.build.log" 2>&1; then

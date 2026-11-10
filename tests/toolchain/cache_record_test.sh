@@ -21,7 +21,7 @@ cp "$source_root/mehc/build_hash.meh" "$tmp/unit/build_hash.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
 ruby - "$source_root" "$tmp/unit" <<'RUBY'
 root, unit = ARGV
-record = File.read(root + '/mehc/build_cache_record.meh').gsub(/\bRename\(/, 'auditRename(').gsub('nano()', 'auditNano()').gsub('Open(', 'auditRecordOpen(')
+record = File.read(root + '/mehc/build_cache_record.meh').gsub(/\bos\.Rename\(/, 'auditRename(').gsub('nano()', 'auditNano()').gsub('os.Open(', 'auditRecordOpen(')
 File.write(unit + '/record.meh', record)
 sets = {
  'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
@@ -33,9 +33,9 @@ sets.each do |file, names|
  content = File.read(root + '/mehc/' + file)
  functions = names.map do |name|
   fn = content[/^fn #{name}\(.*?^\}/m] or abort "missing #{name}"
-  fn = fn.gsub('Create(', 'auditCreate(') if name == 'writeArtifactBytes'
-  fn = fn.gsub('CreateTemp(', 'auditCreateTemp(') if name == 'writeArtifactTemporary'
-  fn = fn.gsub('Rename(', 'auditOutputRename(').gsub('Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'restoreGuardedCachedOutput'
+  fn = fn.gsub('os.Create(', 'auditCreate(') if name == 'writeArtifactBytes'
+  fn = fn.gsub('os.CreateTemp(', 'auditCreateTemp(') if name == 'writeArtifactTemporary'
+  fn = fn.gsub('os.Rename(', 'auditOutputRename(').gsub('os.Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'restoreGuardedCachedOutput'
   fn
  end
  File.write(unit + '/' + file, "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + functions.join("\n") + "\n")
@@ -51,6 +51,7 @@ body = source[/^\t\tif o\.cacheOutput != nil \{ o\.cacheOutput\.assembly = strby
 text += "fn scalarAssemblyPublication(assembly:string, outPath:string, o:BuildOptions) int64\n{\n\tif o.emitAsm\n\t{\n#{body}\n\t}\n\tret 0\n}\n"
 File.write(unit + '/native_publication.meh', text)
 RUBY_SIDECARS
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="$tmp/cache" MEH_BACKEND=

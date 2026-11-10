@@ -6,7 +6,7 @@ stdlib=${2:?provide a full physically frozen stdlib containing the driver repair
 cache=${3:-}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-mld-driver.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-mld-driver.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'MLD driver artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -17,7 +17,7 @@ extract() {
 }
 # Preserve complete current production function bodies; replace dependencies only.
 {
-	printf '@mod driverproof\n@dot strings\n@dot os\n@inc darwinlink\n'
+	printf '@mod driverproof\n@inc strings\n@inc os\n@inc darwinlink\n'
 	sed -n '/^class LinkDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	sed -n '/^class AssemblyDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	extract "$root/mehc/build_tools.meh" isAppleTarget
@@ -38,12 +38,13 @@ extract() {
 	extract "$root/mehc/darwin_internal_link.meh" darwinDriverLinkFlags
 	extract "$root/mehc/build_tools.meh" commandResult
 	extract "$root/mehc/build_tools.meh" reportSuccessfulLinkWarnings
-	extract "$root/mehc/build_tools.meh" runLinkCmd | sed -e 's/os\.RunProgress(/proofRunProgress(/g' -e 's/Run(/proofRun(/g' -e 's/Isatty(/proofIsatty(/g'
-	extract "$root/mehc/darwin_internal_link.meh" runSelectedDarwinLink | sed -e 's/runCmd(/proofRunCmd(/g' -e 's/macholink\.DarwinCommandWithWarnings(/proofDarwinCommandWithWarnings(/g' -e 's/Writefile(/proofWritefile(/g' -e 's/Chmod(/proofChmod(/g' -e 's/Remove(/proofRemove(/g'
+	extract "$root/mehc/build_tools.meh" runLinkCmd | sed -e 's/os\.RunProgress(/proofRunProgress(/g' -e 's/os.Run(/proofRun(/g' -e 's/os.Isatty(/proofIsatty(/g'
+	extract "$root/mehc/darwin_internal_link.meh" runSelectedDarwinLink | sed -e 's/runCmd(/proofRunCmd(/g' -e 's/macholink\.DarwinCommandWithWarnings(/proofDarwinCommandWithWarnings(/g' -e 's/os.Writefile(/proofWritefile(/g' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Remove(/proofRemove(/g'
 } > "$tmp/unit/production.meh"
 grep -q '^fn runLinkCmd(' "$tmp/unit/production.meh"
 grep -q '^fn runSelectedDarwinLink(' "$tmp/unit/production.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 export MEH_CACHE_DIR="$cache"
 unset MEH_LEAK
 limit=$(command -v gtimeout || command -v timeout || true)

@@ -20,6 +20,7 @@ mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
 sed -n '/^const Arm64CodeFeatures:/p' "$root/mehc/arm64_code.meh" >> "$tmp/unit/arm64_instruction_output.meh"
 for backend in '' llvm; do
 	name=${backend:-direct}
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	MEH_BACKEND=$backend MEH_CACHE_DIR="$tmp/cache" "$timeout_bin" -k 5 180 "$compiler" build "$tmp/unit" \
 		--stdlib "$stdlib" --static-runtime --static-stdlib --emit-asm -o "$tmp/$name" --force \
 		> "$tmp/$name.log" 2>&1 || { cat "$tmp/$name.log" >&2; exit 1; }

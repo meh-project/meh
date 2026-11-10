@@ -5,7 +5,7 @@ compiler=${1:?usage: cli_operand_errors_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-cli-operand-errors.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-cli-operand-errors.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'CLI operand error artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -26,11 +26,11 @@ finish = cli.index("\troot.addCommand(dist)", start)
 abort 'dist command registration was not found' unless start && finish
 command = cli[start...finish + "\troot.addCommand(dist)".length]
 {
-	'Exists(' => 'auditExists(', 'diagnosticMessage(' => 'auditDiagnosticMessage(',
+	'os.Exists(' => 'auditExists(', 'diagnosticMessage(' => 'auditDiagnosticMessage(',
 	'diagnosticExit(' => 'auditExit(', 'cmdDist(' => 'auditCompilerDist(',
 	'cmdModuleDist(' => 'auditModuleDist('
 }.each { |effect, spy| command = command.gsub(effect, spy) }
-File.write(ARGV[3] + '/dist.meh', "@mod mehc\nfn buildDistProof() Command\n{\n\troot = new Command(\"mehc\", \"probe\")\n" + command + "\n\tret root\n}\n")
+File.write(ARGV[3] + '/dist.meh', "@mod mehc\nfn buildDistProof() args.Command\n{\n\troot = new args.Command(\"mehc\", \"probe\")\n" + command + "\n\tret root\n}\n")
 testify = File.read(ARGV[1]).gsub('diagnosticMessage(', 'auditDiagnosticMessage(')
 File.write(ARGV[3] + '/testify.meh', testify)
 parser = File.read(ARGV[2])[/^fn parseSourceFor\(.*?^\}/m]
@@ -41,6 +41,7 @@ RUBY
 export MEH_CACHE_DIR="$tmp/cache"
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
 	if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" "$tmp/good" "$tmp/mixed" "$tmp/mixed/bad.meh" "$tmp/missing.meh" "$tmp/empty" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi

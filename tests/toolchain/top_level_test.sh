@@ -29,20 +29,20 @@ fail()
 cp -R "$root/tests/toolchain/fixtures/record_interface/records" "$tmp/records"
 cat > "$tmp/imported.meh" <<'EOF'
 @mod script_fixture
-@dot ./records
+@inc ./records
 
-fn scriptWorker(value:ImportedRecordProbe)
+fn scriptWorker(value:records.ImportedRecordProbe)
 {
 	if value.read() != 8 { exit(3) }
 }
 if true
 {
-	value = Make(7)
+	value = records.Make(7)
 	if value.leaf.source.read() != 7 { exit(1) }
 }
-if ImportedRecordInterfaceDeaths != 1 { exit(2) }
-if true { co scriptWorker(new ImportedRecordProbe(8)) }
-if ImportedRecordInterfaceDeaths != 2 { exit(4) }
+if records.ImportedRecordInterfaceDeaths != 1 { exit(2) }
+if true { co scriptWorker(new records.ImportedRecordProbe(8)) }
+if records.ImportedRecordInterfaceDeaths != 2 { exit(4) }
 defer println("imported script ok")
 EOF
 

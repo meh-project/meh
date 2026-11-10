@@ -6,13 +6,14 @@
 // and make the exit code 1, but never crash.
 //
 // The @inc fixer: names used but not declared locally and not exported by an
-// @dot'd module are looked up in the stdlib
+// imported module are looked up in the stdlib
 // symbol table (index.meh); missing stdlib imports are reported and, when
 // rewriting, inserted with the other directives at the top of the file.
 @inc syntax
 @inc os
 @inc io
 @inc ./index
+@inc ./qualified_imports
 @inc args
 @inc strings
 @inc sort
@@ -145,69 +146,6 @@ fn containsName(names:[]string, name:string) bool
 		}
 	}
 	ret false
-}
-
-// collectUses walks a node and appends every bare name that could come from
-// another module: called functions, class names in new, and type names.
-fn collectUses(n:syntax.Node, out:[]string)
-{
-	collectScopedUses(n, out, new([]string))
-}
-
-// Each child sequence has its own bindings; declarations affect later siblings.
-fn collectUseSequence(nodes:[]syntax.Node, out:[]string, parent:[]string)
-{
-	local = new([]string)
-	for name = parent { append(local, name) }
-	for node = nodes
-	{
-		collectScopedUses(node, out, local)
-		if node.kind == syntax.N.VarDecl or node.kind == syntax.N.Param { append(local, node.text) }
-		if node.kind == syntax.N.MultiAssign
-		{
-			for name = node.extra { append(local, name.text) }
-		}
-	}
-}
-
-fn collectScopedUses(n:syntax.Node, out:[]string, local:[]string)
-{
-	if n.kind == syntax.N.Call and !containsName(local, n.text)
-	{
-		append(out, n.text)
-	}
-	else if n.kind == syntax.N.New
-	{
-		if len(n.extra) > 0 and !isContainerType(n.extra[0].text)
-		{
-			append(out, n.extra[0].text)
-		}
-	}
-	else if n.kind == syntax.N.Type
-	{
-		t = baseTypeName(n.text)
-		if !isPrimitiveType(t) { append(out, t) }
-	}
-	bound = new([]string)
-	for name = local { append(bound, name) }
-	if n.kind == syntax.N.Function or n.kind == syntax.N.Method or n.kind == syntax.N.Lambda
-	{
-		for param = n.extra { if param.kind == syntax.N.Param { append(bound, param.text) } }
-		for param = n.tparams { append(bound, param.text) }
-	}
-	collectUseSequence(n.parts, out, bound)
-	if n.kind == syntax.N.For
-	{
-		for init = n.parts
-		{
-			if init.kind == syntax.N.VarDecl { append(bound, init.text) }
-			if init.kind == syntax.N.MultiAssign { for name = init.extra { append(bound, name.text) } }
-		}
-	}
-	collectUseSequence(n.extra, out, bound)
-	collectUseSequence(n.more, out, bound)
-	collectUseSequence(n.tail, out, bound)
-	collectUseSequence(n.tparams, out, bound)
 }
 
 // isContainerType reports whether a canonical type is a generic container
@@ -428,59 +366,22 @@ fn siblingItems(items:[]syntax.Node, path:string) []syntax.Node
 	ret out
 }
 
-// missingInc returns modules needed by bare names. Only dot imports make
-// exports available unqualified; dependencies do not enter the caller's scope.
-fn missingInc(items:[]syntax.Node, path:string) []string
+// missingInc finds namespaces required by unresolved bare references. Existing
+// qualified imports do not make their declarations available without a prefix.
+fn missingInc(references:[]ImportReference,items:[]syntax.Node,path:string) []string
 {
-	local = syntax.DeclaredNames(items)
-	incs = incNames(items, "inc")
-	dots = incNames(items, "dot")
-	used = new([]string)
-	for i = 0; i < len(items); i += 1
+	dots = incNames(items,"dot"); for name = incNames(siblingItems(items,path),"dot") { append(dots,name) }
+	missing = new([]string); own = moduleName(items)
+	for reference = references
 	{
-		collectUses(items[i], used)
-	}
-	siblings = siblingItems(items, path)
-	ln = syntax.DeclaredNames(siblings)
-	for n = ln { append(local, n) }
-	ins = incNames(siblings, "inc")
-	for n = ins { append(incs, n) }
-	ds = incNames(siblings, "dot")
-	for n = ds { append(dots, n) }
-	missing = new([]string)
-	selfMod = moduleName(items)
-	for name = used
-	{
-		if containsName(local, name) or containsName(incs, name)
-		{
-			continue
-		}
-		mod = stdlibModule(name)
-		if mod == ""
-		{
-			continue
-		}
-		// A file must not @inc its own module: names the module itself
-		// declares (including intrinsic symbols the module owns) are in
-		// scope without an import, and a self-inc confuses the C++ driver's
-		// module resolution.
-		if len(selfMod) > 0 and selfMod == mod
-		{
-			continue
-		}
-		if containsName(dots, mod)
-		{
-			continue
-		}
-		if !containsName(missing, mod)
-		{
-			append(missing, mod)
-		}
+		owner = stdlibModule(reference.name)
+		if owner == "" or owner == own or containsName(dots,owner) or containsName(missing,owner) { continue }
+		append(missing,owner)
 	}
 	ret missing
 }
 
-// insertDirectives adds @dot lines after the file's existing directive block.
+// insertDirectives adds qualified @inc lines after the file's existing directive block.
 fn insertDirectives(src:string, missing:[]string) string
 {
 	lines = StrLines(src)
@@ -504,7 +405,7 @@ fn insertDirectives(src:string, missing:[]string) string
 	}
 	for m = missing
 	{
-		out = out + "@dot " + m + "\n"
+		out = out + "@inc " + m + "\n"
 	}
 	if idx < len(lines) and len(missing) > 0
 	{
@@ -906,7 +807,17 @@ fn main()
 		problems += len(unused)
 		if fixInc
 		{
-			missing = missingInc(items, path)
+			references = importReferences(items,path)
+			missing = missingInc(references,items,path)
+			if len(missing) > 0 and mode != "print"
+			{
+				qualified, qe = qualifiedImportSource(out,items,references,missing)
+				if qe != nil { eprintln("mehshape: {}: {}",path,qe); problems += 1; continue }
+				out = qualified
+				imports = incNames(items,"inc"); needed = new([]string)
+				for owner = missing { if !containsName(imports,owner) { append(needed,owner) } }
+				out = insertDirectives(out,needed)
+			}
 		}
 		if fixCase
 		{
@@ -938,7 +849,7 @@ fn main()
 			}
 			for m = missing
 			{
-				println("+ @dot {}", m)
+				println("+ @inc {}", m)
 			}
 			continue
 		}
@@ -947,10 +858,6 @@ fn main()
 			// Pure formatting for editors; no @inc insertion.
 			problems += writeOut(path, out)
 			continue
-		}
-		if len(missing) > 0
-		{
-			out = insertDirectives(out, missing)
 		}
 		if out != src
 		{
@@ -964,7 +871,7 @@ fn main()
 			{
 				for m = missing
 				{
-					eprintln("{}: added @dot {}", path, m)
+					eprintln("{}: qualified @inc {}", path, m)
 				}
 			}
 		}

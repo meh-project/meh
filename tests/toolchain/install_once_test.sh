@@ -13,8 +13,9 @@ functions = [['build_report.meh', 'reportInstallItem'], ['build_commands.meh', '
 	abort "expected one #{name}" unless matches.length == 1
 	matches.first
 end
-File.write(output, "@inc strings\n@dot os\n@dot json\n@dot strings\n" + functions.join("\n\n") + "\n")
+File.write(output, "@inc strings\n@inc os\n@inc json\n" + functions.join("\n\n") + "\n")
 RUBY
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 "$compiler" build "$tmp/unit" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/test" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 "$tmp/test" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log"; exit 1; }
 grep -Fxq 'INSTALL file: tool -> /opt/meh/bin/tool' "$tmp/run.log"

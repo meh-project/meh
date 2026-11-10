@@ -17,7 +17,7 @@ for kind in class enum interface; do
 	body=body.meh
 	if [ "$kind" = class ]; then cp "$root/tests/toolchain/fixtures/type_visibility/visible/main.meh" "$tmp/project/visible/main.meh"; else cp "$root/tests/toolchain/fixtures/type_visibility/$kind.meh" "$tmp/project/visible/main.meh"; body=${kind}_body.meh; fi
 for order in hidden-first visible-first; do
-	if [ "$order" = hidden-first ]; then printf '@inc ./hidden\n@dot ./visible\n' > "$tmp/project/main.meh"; else printf '@dot ./visible\n@inc ./hidden\n' > "$tmp/project/main.meh"; fi
+	if [ "$order" = hidden-first ]; then printf '@inc ./hidden\n@inc ./visible\n' > "$tmp/project/main.meh"; else printf '@inc ./visible\n@inc ./hidden\n' > "$tmp/project/main.meh"; fi
 	cat "$root/tests/toolchain/fixtures/type_visibility/$body" >> "$tmp/project/main.meh"
 	"$limit" -k 2 30 "$compiler" check "$tmp/project/main.meh" --stdlib "$stdlib" > "$tmp/check.log" 2>&1 || { cat "$tmp/check.log" >&2; exit 1; }
 	for backend in ${MEH_TYPE_VISIBILITY_BACKENDS:-native llvm}; do
@@ -35,7 +35,7 @@ done
 mkdir "$tmp/stored"
 cp -R "$root/tests/toolchain/fixtures/stored_types/alpha" "$root/tests/toolchain/fixtures/stored_types/beta" "$root/tests/toolchain/fixtures/stored_types/consumer" "$tmp/stored/"
 for order in alpha-first beta-first; do
-	if [ "$order" = alpha-first ]; then printf '@dot ./alpha\n@dot ./beta\n' > "$tmp/stored/main.meh"; else printf '@dot ./beta\n@dot ./alpha\n' > "$tmp/stored/main.meh"; fi
+	if [ "$order" = alpha-first ]; then printf '@inc ./alpha\n@inc ./beta\n' > "$tmp/stored/main.meh"; else printf '@inc ./beta\n@inc ./alpha\n' > "$tmp/stored/main.meh"; fi
 	cat "$root/tests/toolchain/fixtures/stored_types/body.meh" >> "$tmp/stored/main.meh"
 	"$limit" -k 2 30 "$compiler" check "$tmp/stored/main.meh" --stdlib "$stdlib" > "$tmp/stored-$order.check.log" 2>&1 || { cat "$tmp/stored-$order.check.log" >&2; exit 1; }
 	for backend in ${MEH_TYPE_VISIBILITY_BACKENDS:-native llvm}; do
@@ -55,13 +55,11 @@ reject() {
 }
 printf '@inc ./hidden\nfn main() { c = new Command(7) }\n' > "$tmp/project/main.meh"
 reject "requires qualification: module 'hidden'"
-printf '@dot ./hidden\n@dot ./visible\nfn main() { c = new Command(7) }\n' > "$tmp/project/main.meh"
-reject "ambiguous type name 'Command' from dot imports"
-for declaration in 'values:[]Token = alpha.Values()' 'values = new([]Token)'; do
-	printf '@dot ./alpha\n@dot ./beta\nfn main() { %s }\n' "$declaration" > "$tmp/stored/main.meh"
-	reject "ambiguous type name 'Token' from dot imports" "$tmp/stored/main.meh"
-done
+printf '@inc ./hidden\n@inc ./visible\nfn main() { c = new Command(7) }\n' > "$tmp/project/main.meh"
+reject "requires qualification"
+printf '@inc ./alpha\n@inc ./beta\nfn main() { values:[]Token = alpha.Values() }\n' > "$tmp/stored/main.meh"
+reject "requires qualification" "$tmp/stored/main.meh"
 for invocation in 'beta.Sum(new alpha.Token(1))' 'sum = beta.Summer(); sum(new alpha.Token(1))'; do
-	printf '@dot ./alpha\n@dot ./beta\nfn main() { %s }\n' "$invocation" > "$tmp/stored/main.meh"
+	printf '@inc ./alpha\n@inc ./beta\nfn main() { %s }\n' "$invocation" > "$tmp/stored/main.meh"
 	reject "requires struct beta.Token" "$tmp/stored/main.meh"
 done

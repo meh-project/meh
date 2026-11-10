@@ -5,7 +5,7 @@ compiler=${1:?usage: remove_tree_test.sh COMPILER FROZEN_STDLIB [CACHE_DIR] [REC
 stdlib=${2:?frozen stdlib required}
 cache=${3:-}
 receipts=${4:-}
-tmp=$(mktemp -d /tmp/meh-remove-tree.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-remove-tree.XXXXXX")
 cleanup()
 {
 	status=$?
@@ -20,9 +20,9 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/remove_tree/main.meh" "$tmp/unit/main.meh"
 {
-	printf '@mod cleanupcheck\n@dot os\n@dot strings\n'
+	printf '@mod cleanupcheck\n@inc os\n@inc strings\n'
 	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d' |
-		sed -e 's/Lstat(/cleanupLstat(/g' -e 's/Readdir(/cleanupReaddir(/g' -e 's/Remove(/cleanupRemove(/g' -e 's/RemoveDir(/cleanupRemoveDir(/g'
+		sed -e 's/os.Lstat(/cleanupLstat(/g' -e 's/os.Readdir(/cleanupReaddir(/g' -e 's/os.Remove(/cleanupRemove(/g' -e 's/os.RemoveDir(/cleanupRemoveDir(/g'
 } > "$tmp/unit/actual.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout || true)
@@ -31,6 +31,7 @@ unset MEH_LEAK
 for backend in ${MEH_REMOVE_TREE_BACKENDS:-native llvm}; do
 	selection=; linker=--linker=mld
 	if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	if ! MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --strip never $linker -o "$tmp/check" > "$tmp/$backend.build.log" 2>&1; then
 		cat "$tmp/$backend.build.log" >&2; exit 1
 	fi

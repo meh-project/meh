@@ -43,7 +43,7 @@ assert.strictEqual(failed.code, 3);
 assert.strictEqual(failed.stderr, "shape failed");
 
 const sourceText = [
-	"@dot os",
+	"@inc os",
 	"@manual",
 	"const Limit:int64 = 2",
 	"mut calls:int64 = 0",

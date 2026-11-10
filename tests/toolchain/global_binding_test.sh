@@ -5,7 +5,7 @@ compiler=${1:?usage: global_binding_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-global-binding.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-global-binding.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Global binding artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -37,8 +37,8 @@ for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
 	for order in decoy-first values-first; do
 		printf 'Global binding execution: %s/%s\n' "$backend" "$order"
-		if [ "$order" = decoy-first ]; then printf '@mod global_binding\n@inc ./decoy\n@dot ./values\n' > "$tmp/project/main.meh"
-		else printf '@mod global_binding\n@dot ./values\n@inc ./decoy\n' > "$tmp/project/main.meh"; fi
+		if [ "$order" = decoy-first ]; then printf '@mod global_binding\n@inc ./decoy\n@inc ./values\n' > "$tmp/project/main.meh"
+		else printf '@mod global_binding\n@inc ./values\n@inc ./decoy\n' > "$tmp/project/main.meh"; fi
 		sed '1,3d' "$fixture/compiled/main.meh" >> "$tmp/project/main.meh"
 		if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/project/main.meh" \
 			--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --workers 2 --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi

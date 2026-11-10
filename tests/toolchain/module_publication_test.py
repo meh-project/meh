@@ -10,38 +10,38 @@ root = Path(__file__).resolve().parents[2]
 compiler = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix="meh-publication-") as temporary:
     work = Path(temporary)
-    source = (root / "mehc/module_publication.meh").read_text().replace("@mod mehc", "@dot strings")
+    source = (root / "mehc/module_publication.meh").read_text().replace("@mod mehc", "@inc strings")
     resolver = (root / "mehc/module_resolver.meh").read_text()
     atomic = resolver[resolver.index("fn atomicModuleFile"):resolver.index("fn moduleLockText")]
     commands = (root / "mehc/build_commands.meh").read_text()
     cleanup = commands[commands.index("fn removeTree("):commands.index("fn cmdTool(")]
-    source = (source + atomic + cleanup).replace("Rename(", "testRename(")
+    source = (source + atomic + cleanup).replace("os.Rename(", "testRename(")
     source += '''
 fn testRename(source:string, destination:string) error
 {
- mode, _ = Getenv("PUBLICATION_MODE")
- if HasSuffix(destination, "/DONE") and mode == "done-fails" { ret error("injected completion marker failure") }
- if HasSuffix(source, "1.new") and mode != "success" and mode != "done-fails" { ret error("injected publication failure") }
- if HasSuffix(source, "0.new") and mode == "interrupt"
+ mode, _ = os.Getenv("PUBLICATION_MODE")
+ if strings.HasSuffix(destination, "/DONE") and mode == "done-fails" { ret error("injected completion marker failure") }
+ if strings.HasSuffix(source, "1.new") and mode != "success" and mode != "done-fails" { ret error("injected publication failure") }
+ if strings.HasSuffix(source, "0.new") and mode == "interrupt"
  {
   result = os.Rename(source, destination)
   if result != nil { ret result }
   exit(42)
  }
- if Contains(source, ".tmp-") and mode == "rollback-fails" { ret error("injected rollback failure") }
+ if strings.Contains(source, ".tmp-") and mode == "rollback-fails" { ret error("injected rollback failure") }
  ret os.Rename(source, destination)
 }
 fn main()
 {
- dir, _ = Getenv("PUBLICATION_DIR")
+ dir, _ = os.Getenv("PUBLICATION_DIR")
  first, err = publicationInput(dir + "/first")
  if len(err) > 0 { println(err); exit(1) }
  second, err = publicationInput(dir + "/second")
  if len(err) > 0 { println(err); exit(1) }
  first.content = "new first"
  second.content = "new second"
- mode, _ = Getenv("PUBLICATION_MODE")
- if mode == "changed" or mode == "created" { Writefile(dir + "/first", "concurrent edit") }
+ mode, _ = os.Getenv("PUBLICATION_MODE")
+ if mode == "changed" or mode == "created" { os.Writefile(dir + "/first", "concurrent edit") }
  result = publishFiles(dir + "/pending", [first, second])
  println(result)
 }

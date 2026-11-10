@@ -7,7 +7,7 @@ source_root=${3:-"$root"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$source_root" in /*) ;; *) source_root="$PWD/$source_root" ;; esac
-tmp=$(mktemp -d /tmp/meh-cache-identity.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-cache-identity.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Cache identity artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -16,12 +16,13 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/cache_identity/main.meh" "$tmp/unit/main.meh"
 cp "$source_root/mehc/build_hash.meh" "$tmp/unit/build_hash.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
-sed 's/@dot compiler/@dot syntax/' "$source_root/mehc/build_cache_embeds.meh" > "$tmp/unit/build_cache_embeds.meh"
+sed 's/@inc compiler/@inc syntax/' "$source_root/mehc/build_cache_embeds.meh" > "$tmp/unit/build_cache_embeds.meh"
 # Exercise actual snapshot ownership and key construction; only fixture input
 # acquisition and compiler location are controlled by the test.
 sed 's/^@mod compiler$/@mod mehc/' "$source_root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
 { printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$source_root/mehc/build_cache_inputs.meh"; sed -n '/^fn cacheRecordHex(/,/^}/p' "$source_root/mehc/build_cache_record.meh"; } > "$tmp/unit/cache_key.meh"
 { printf '@mod mehc\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$source_root/mehc/native_tools.meh"; } > "$tmp/unit/executable.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="${MEH_CACHE_IDENTITY_CACHE:-$tmp/cache}"

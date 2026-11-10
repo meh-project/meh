@@ -194,9 +194,9 @@ for label in stage1 stage2; do
 	reject no_narrowing 'interface Broad {}; fn main() { x:Broad = new Good; if x has C { x.Do() } }' 'has no method'
 	reject_import explicit $'@inc caps\nclass Bad {}\nfn need[T:caps.Labelled](x:T) {}\nfn main() { need[Bad](new Bad) }' 'missing or incompatible'
 	reject_import inferred $'@inc caps\nclass Bad {}\nfn need[T:caps.Labelled](x:T) {}\nfn main() { need(new Bad) }' 'missing or incompatible'
-	reject_import bare_has $'@inc caps\nfn main() { result = nil has Labelled }' 'requires qualification'
+	reject_import bare_has $'@inc caps\nfn main() { result = nil has caps.Labelled }' 'requires qualification'
 	reject_import bare_constraint $'@inc caps\nfn need[T:Labelled](x:T) {}' 'requires qualification'
-	reject_import duplicate $'@dot caps\ncapability Twice { View caps.View }' 'duplicate interface'
+	reject_import duplicate $'@inc caps\ncapability Twice { View caps.View }' 'duplicate interface'
 	reject_import composition $'@inc caps\ncapability Nested { caps.Labelled }' 'must name an interface'
 	reject_import value_type $'@inc caps\nfn main() { value:caps.Labelled = nil }' 'unknown type|cannot initialise'
 

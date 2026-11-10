@@ -17,7 +17,7 @@ cp "$root/tests/toolchain/fixtures/arm64_callback_selection_unit.meh" \
 	"$root/mehc/arm64_code.meh" "$root/mehc/arm64_instruction_output.meh" \
 	"$root/mehc/arm64_control_code.meh" "$root/mehc/arm64_raw_access_code.meh" \
 	"$root/mehc/arm64_stack_instructions.meh" "$tmp/unit/"
-printf '@mod mehc\n@inc arm64\n@inc arm64obj\n@dot strings\n' > "$tmp/unit/selected.meh"
+printf '@mod mehc\n@inc arm64\n@inc arm64obj\n@inc strings\n' > "$tmp/unit/selected.meh"
 sed -n '/^fn arm64CollectionCallbacks(/,/^}/p; /^fn arm64CollectionCallback(/,/^}/p' "$root/mehc/arm64_collection_lifetimes.meh" >> "$tmp/unit/selected.meh"
 sed -n '/^fn arm64ChannelCallbacks(/,/^}/p' "$root/mehc/arm64_channels.meh" >> "$tmp/unit/selected.meh"
 sed -n '/^fn arm64MapTupleSlotCallback(/,/^}/p' "$root/mehc/arm64_map_tuples.meh" >> "$tmp/unit/selected.meh"
@@ -27,6 +27,7 @@ sed -n '/^fn arm64CRawCallOwner(/,/^}/p' "$producer/arm64_c_call_owners.meh" >> 
 sed -n '/^fn arm64RawValueCode(/,/^}/p; /^fn arm64RawMoveCode(/,/^}/p' "$root/mehc/arm64_raw_scalar_code.meh" >> "$tmp/unit/selected.meh"
 sed -n '/^fn arm64PlainCodeLabel/,$p' "$root/mehc/arm64_output_code.meh" >> "$tmp/unit/selected.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 for backend in '' llvm; do

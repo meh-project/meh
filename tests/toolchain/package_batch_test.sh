@@ -38,24 +38,24 @@ esac
 # All archive/staging/identity bodies are production code. Configuration seams
 # describe a content-only declarative project; injected failures affect only
 # selected process/publication boundaries, never archive construction.
-sed -e 's/@mod mehc/@mod packageproof/' -e '/^@dot compiler$/d' \
+sed -e 's/@mod mehc/@mod packageproof/' -e '/^@inc compiler$/d' \
 	-e 's/^fn runPackageArchive(/fn actualRunPackageArchive(/' \
 	-e 's/err = runPackageArchive(/err = proofArchive(/' \
-	-e 's/publicationError = Rename(/publicationError = proofPublishRename(/' \
+	-e 's/publicationError = os.Rename(/publicationError = proofPublishRename(/' \
 	"$root/mehc/build_package.meh" > "$tmp/unit/prepared.meh"
 {
-	printf '@mod packageproof\n@dot os\n@dot strings\n@dot json\n@inc binary\n@inc io\n@dot crypto\n'
+	printf '@mod packageproof\n@inc os\n@inc strings\n@inc json\n@inc binary\n@inc io\n@inc crypto\n'
 	sed -n '/^const mehPathSlash:/p; /^const mehPathColon:/p' "$root/mehc/build_spec.meh"
 	for name in installPkg stageDeclarativeProjects copyDir copyFile projectBase baseName isLibArtifact installPath moduleBase safeInstallDestination packageTar canonicalPackageFormat isCompilerProject packageCachePath packageCacheHit writePackageCache copyCompilerStdlib; do
 		if [ "$name" = copyFile ]; then
-			sed -n '/^fn copyFile(/,/^}/p' "$root/mehc/build_install.meh" | sed -e 's/Readfile(/proofCopyReadfile(/g' -e 's/Mkdirall(/proofCopyMkdirall(/g' -e 's/StatInfo(/proofCopyStatInfo(/g' -e 's/Chmod(/proofCopyChmod(/g' -e 's/Rename(/proofCopyRename(/g' -e 's/nano()/int64(1)/g'
+			sed -n '/^fn copyFile(/,/^}/p' "$root/mehc/build_install.meh" | sed -e 's/os.Readfile(/proofCopyReadfile(/g' -e 's/os.Mkdirall(/proofCopyMkdirall(/g' -e 's/os.StatInfo(/proofCopyStatInfo(/g' -e 's/os.Chmod(/proofCopyChmod(/g' -e 's/os.Rename(/proofCopyRename(/g' -e 's/nano()/int64(1)/g'
 		else
 			sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_install.meh"
 		fi
 	done
 	sed -n '/^fn graphTargets(/,/^}/p; /^class TargetSpec$/,/^}/p' "$root/mehc/build_mehk.meh"
 	sed -n '/^fn trimTrailingSlash(/,/^}/p' "$root/mehc/build_spec.meh"
-	sed -n '/^fn cacheField(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/CreateTemp(/proofCopyCreateTemp(/g'
+	sed -n '/^fn cacheField(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
 	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
 	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d'
 	sed -n '/^fn stageInstallPaths(/,/^}/p' "$root/mehc/build_install_transaction.meh"
@@ -63,10 +63,11 @@ sed -e 's/@mod mehc/@mod packageproof/' -e '/^@dot compiler$/d' \
 	sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"
 } > "$tmp/unit/actual.meh"
-sed -e 's/@mod mehc/@mod packageproof/' -e 's/renameError = Rename(/renameError = proofRecordRename(/' "$root/mehc/build_cache_record.meh" > "$tmp/unit/record.meh"
+sed -e 's/@mod mehc/@mod packageproof/' -e 's/renameError = os.Rename(/renameError = proofRecordRename(/' "$root/mehc/build_cache_record.meh" > "$tmp/unit/record.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout || true)
 [ -n "$limit" ] || { echo 'timeout command required' >&2; exit 1; }
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/source.sha256"
 shasum -a 256 "$compiler" >> "$tmp/source.sha256"
 unset MEH_LEAK

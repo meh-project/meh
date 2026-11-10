@@ -2,14 +2,15 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?compiler path required}; stdlib=${2:?frozen standard library required}
-tmp=$(mktemp -d /tmp/meh-driver-plan-unit.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-driver-plan-unit.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Driver plan artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/darwin_driver_plan/main.meh" "$tmp/unit/main.meh"
-sed -e '/^fn darwinDriverArguments(/,$d' -e '/^@inc macholink$/d' -e '/^@dot os$/d' "$root/mehc/darwin_driver_plan.meh" > "$tmp/unit/plan.meh"
+sed -e '/^fn darwinDriverArguments(/,$d' -e '/^@inc macholink$/d' -e '/^@inc os$/d' "$root/mehc/darwin_driver_plan.meh" > "$tmp/unit/plan.meh"
 sed -n '/^fn applyDarwinDriverPlan(/,/^}/p' "$root/mehc/darwin_driver_plan.meh" >> "$tmp/unit/plan.meh"
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

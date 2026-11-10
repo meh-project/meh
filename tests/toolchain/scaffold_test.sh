@@ -104,8 +104,8 @@ args_help=$("$args_project/args-project" --help)
 echo "$args_help" | grep -q -- '--name' || fail "args template help misses --name"
 echo "$args_help" | grep -q -- '-n' || fail "args template help misses -n"
 grep -q '^@inc args$' "$args_project/main.meh" || fail "args template misses args import"
-grep -q '^@dot args$' "$args_project/main.meh" || fail "args template misses args dot import"
-grep -q 'root = new Command' "$args_project/main.meh" || fail "args template does not use Command"
+grep -q '^@inc args$' "$args_project/main.meh" || fail "args template misses args qualified import"
+grep -q 'root = new args.Command' "$args_project/main.meh" || fail "args template does not use Command"
 
 library_project="$TMP/library-project"
 run_meh new --template library "$library_project" >/dev/null || fail "new with library template failed"
@@ -131,7 +131,7 @@ run_meh init -t web "$web_project" >/dev/null || fail "init with web template fa
 run_meh check "$web_project" >/dev/null || fail "web template did not check"
 run_meh build "$web_project" --force >/dev/null || fail "web template did not build"
 grep -q '^@inc http$' "$web_project/main.meh" || fail "web template misses http import"
-grep -q '^@dot http$' "$web_project/main.meh" || fail "web template misses http dot import"
+grep -q '^@inc http$' "$web_project/main.meh" || fail "web template misses http qualified import"
 grep -q 'ListenAndServe("127.0.0.1", 8080' "$web_project/main.meh" || fail "web template listener is wrong"
 grep -q 'Hello, Meh!' "$web_project/main.meh" || fail "web template greeting is wrong"
 

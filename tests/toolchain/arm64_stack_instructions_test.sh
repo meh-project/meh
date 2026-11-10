@@ -5,7 +5,7 @@ stdlib=${2:?standard library path required}
 baseline=${3:-}
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-stack-instructions.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-stack-instructions.XXXXXX")
 cleanup() {
 	status=$?
 	if ((status == 0)); then rm -rf "$tmp"; else printf 'Stack instruction artefacts: %s\n' "$tmp" >&2; fi
@@ -25,6 +25,7 @@ mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
 sed -n '/^const Arm64CodeFeatures:/p' "$root/mehc/arm64_code.meh" >> "$tmp/unit/arm64_instruction_output.meh"
 for backend in '' llvm; do
 	name=${backend:-direct}
+ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	run env MEH_BACKEND="$backend" "$timeout_bin" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --emit-asm -o "$tmp/$name" --force
 	MEH_ARM64_ASSEMBLY="$tmp/instructions.s" "$timeout_bin" -k 5 30 "$tmp/$name" "$tmp/check.s"
 	run /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/instructions.s" -o "$tmp/apple.o"
