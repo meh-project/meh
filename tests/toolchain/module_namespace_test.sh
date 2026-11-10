@@ -103,4 +103,42 @@ set -e
 [ "$collision_rc" = 1 ] && grep -q 'private constant' "$tmp/collision.log" && grep -Fq "$tmp/collision.meh:4" "$tmp/collision.log" || {
 	cat "$tmp/collision.log" >&2; exit 1
 }
+# All imported declaration kinds require qualification; owning-module names
+# and the runtime prelude remain usable without a qualifier.
+mkdir "$tmp/api"
+cat > "$tmp/api/api.meh" <<'MEH'
+@mod api
+fn Function() int64 { ret Constant }
+const Constant:int64 = 7
+mut Global:int64 = 8
+struct Record { value:int64 }
+class Object { value:int64 }
+union Choice { value:int64 }
+enum State { Ready }
+interface View { fn Name() string }
+capability Named { View }
+fn Own() { a = new([]Record); b = Function; println(Global); println(State.Ready) }
+MEH
+while IFS='|' read -r bare qualified; do
+	for spelling in bare qualified; do
+		body=$bare; if [ "$spelling" = qualified ]; then body=$qualified; fi
+		printf '@inc ./api\nfn main() { %s }\n' "$body" > "$tmp/names.meh"
+		status=0
+		"$timeout" -k 2 30 "$compiler" check "$tmp/names.meh" --stdlib "$stdlib" > "$tmp/names.log" 2>&1 || status=$?
+		if [ "$spelling" = bare ]; then
+			[ "$status" = 1 ] && grep -Eq 'unqualified|requires qualification' "$tmp/names.log" || { cat "$tmp/names.log" >&2; exit 1; }
+		elif [ "$status" != 0 ]; then cat "$tmp/names.log" >&2; exit 1; fi
+	done
+done <<'CASES'
+Function()|api.Function()
+callback = Function|callback = api.Function
+println(Global)|println(api.Global)
+println(Constant)|println(api.Constant)
+value:Record|value:api.Record
+value:Object|value:api.Object
+value:Choice|value:api.Choice
+println(State.Ready)|println(api.State.Ready)
+value:View|value:api.View
+value = nil has Named|value = nil has api.Named
+CASES
 printf 'module_namespace_test: ok\n'

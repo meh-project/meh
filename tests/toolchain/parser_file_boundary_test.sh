@@ -45,6 +45,38 @@ for fixture in invalid_zero_alignment invalid_orphan_directive; do
 	if [ "$fixture" = invalid_zero_alignment ]; then message='@align requires a positive power of two'; fi
 	reject check "$tmp/project/main.meh" "$message"
 done
+# Removed imports fail before resolution, even when unused or nonexistent.
+printf '@mod broken\nfn imported( {\n' > "$tmp/project/broken/value.meh"
+for path in broken ./broken missing ./missing; do
+	for layout in direct transitive; do
+		printf '@dot %s\nfn main() {}\n' "$path" > "$tmp/project/main.meh"
+		if [ "$layout" = transitive ]; then
+			mkdir -p "$tmp/project/bridge"
+			cp "$tmp/project/main.meh" "$tmp/project/bridge/bridge.meh"
+			printf '@inc ./bridge\nfn main() {}\n' > "$tmp/project/main.meh"
+		fi
+		for mode in check dump-ast script build; do
+			# dump-ast intentionally parses only the primary file.
+			if [ "$layout" = transitive ] && [ "$mode" = dump-ast ]; then continue; fi
+			printf 'existing output\n' > "$tmp/sentinel"
+			cp "$tmp/sentinel" "$tmp/result"
+			status=0
+			set -- "$compiler" "$mode" "$tmp/project/main.meh"
+			if [ "$mode" != dump-ast ]; then set -- "$@" --stdlib "$stdlib"; fi
+			if [ "$mode" = build ]; then set -- "$@" --force -o "$tmp/result"; fi
+			"$timeout" -k 2 30 "$@" > "$tmp/output" 2> "$tmp/error" || status=$?
+			[ "$status" = 1 ] && grep -Fq '@dot has been removed; use @inc and qualify imported names.' "$tmp/error" || {
+				cat "$tmp/output" "$tmp/error" >&2; exit 1
+			}
+			if grep -Eq 'could not find|expected parameter|unsafe @inc' "$tmp/error"; then cat "$tmp/error" >&2; exit 1; fi
+			cmp "$tmp/sentinel" "$tmp/result"
+		done
+	done
+done
+# Recovery stops at the directive line and still diagnoses the following line.
+printf '@dot ./missing\n}\n' > "$tmp/recovery.meh"
+reject check "$tmp/recovery.meh" '@dot has been removed'
+grep -Fq "unexpected '}' at top level" "$tmp/error"
 cp "$root/tests/syntax/shape.meh" "$tmp/unit/shape.meh"
 cat > "$tmp/unit/main.meh" <<'EOF'
 @inc test

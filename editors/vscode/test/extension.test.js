@@ -66,7 +66,10 @@ assert.strictEqual(symbols[4].kind, KIND.CAPABILITY);
 assert.deepStrictEqual(symbols[5].children.map((symbol) => symbol.name), ["Method"]);
 
 const grammar = JSON.parse(fs.readFileSync(path.join(__dirname, "../syntaxes/meh.tmLanguage.json"), "utf8"));
-assert.ok(grammar.repository.directives.match.includes("dot|use|link|asm|embed|manual|auto|unsafe|build"));
+assert.ok(grammar.repository.directives.match.includes("inc|use|link|asm|embed|manual|auto|unsafe|build"));
+const directivePattern = new RegExp(grammar.repository.directives.match);
+assert.ok(directivePattern.test("@inc strings"));
+assert.ok(!directivePattern.test("@dot strings"));
 assert.ok(grammar.repository.keywords.match.includes("mut|fn") && grammar.repository.keywords.match.includes("variant|capability") && grammar.repository.keywords.match.includes("wait|has"));
 assert.ok(grammar.repository.operators.patterns[0].match.includes("<<=") && grammar.repository.operators.patterns[0].match.includes("%="));
 assert.ok(JSON.stringify(grammar.repository.strings).includes("e|n|r|t"));

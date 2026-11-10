@@ -63,3 +63,12 @@ for invocation in 'beta.Sum(new alpha.Token(1))' 'sum = beta.Summer(); sum(new a
 	printf '@inc ./alpha\n@inc ./beta\nfn main() { %s }\n' "$invocation" > "$tmp/stored/main.meh"
 	reject "requires struct beta.Token" "$tmp/stored/main.meh"
 done
+# Constructors must check source types before returning collection types.
+printf '\nenum Key { Value }\n' >> "$tmp/project/hidden/main.meh"
+for type in '[]Command' 'set[Key]' 'map[Key]int64' 'chan[Command]' 'map[string]Command' '[][]Command' '[]map[string]Command' 'map[string][]Command' 'chan[[]Command]' '[]fn(Command) Command'; do
+	printf '@inc ./hidden\nfn main() { value = new(%s) }\n' "$type" > "$tmp/project/main.meh"
+	reject "requires qualification: module 'hidden'"
+	qualified=$(printf '%s' "$type" | sed -e 's/Command/hidden.Command/g' -e 's/Key/hidden.Key/g')
+	printf '@inc ./hidden\nfn main() { value = new(%s) }\n' "$qualified" > "$tmp/project/main.meh"
+	"$limit" -k 2 30 "$compiler" check "$tmp/project/main.meh" --stdlib "$stdlib" > "$tmp/check.log" 2>&1 || { cat "$tmp/check.log" >&2; exit 1; }
+done
