@@ -161,6 +161,12 @@ MEH
 check_imports "$tmp/branch-shadow.meh"
 if grep -q '^@inc ' "$tmp/branch-shadow.meh"; then fail "hoisted local gained an import"; fi
 
+cat > "$tmp/later-namespace-shadow.meh" <<'MEH'
+fn main() { _ = Contains("abc", "a"); strings = 1; println(strings) }
+MEH
+check_imports "$tmp/later-namespace-shadow.meh"
+grep -Fq 'strings.Contains' "$tmp/later-namespace-shadow.meh" || fail "later declaration hid an earlier import reference"
+
 cat > "$tmp/namespace-shadow.meh" <<'MEH'
 fn main() { strings = 1; _ = Contains("abc", "a"); println(strings) }
 MEH
