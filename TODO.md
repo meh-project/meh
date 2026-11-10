@@ -17,13 +17,13 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend the [raw-memory, atomic and freestanding entry foundations](../meh-docs/audits/amd64-runtime-foundations-2026-11-10/README.md)
-  with allocation, runtime startup, indirect/foreign calls and owned values/modules,
+  Extend [native minimal allocation](../meh-docs/audits/amd64-minimal-allocator-2026-11-10/README.md)
+  with byte/aggregate helpers, runtime startup, indirect/foreign calls and owned values/modules,
   then fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
-  covers entry, local calls and static ELF writing; imports and runtime/provider
+  covers entry, local calls and static ELF writing; imports and full runtime/provider
   linkage remain unsupported. The freestanding slice accepts user-owned `_start`,
-  assembly and linker scripts for `none/amd64`, without automatic providers.
+  assembly and linker scripts for `none/amd64`, without automatic startup/full-runtime providers.
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
