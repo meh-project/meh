@@ -17,9 +17,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend the [native byte-routine foundation](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md)
-  with aggregate values, runtime startup, indirect/foreign calls and owned values/modules,
-  then fresh native providers and the native amd64
+  Extend [basic plain-record locals](../meh-docs/audits/amd64-record-locals-2026-11-10/README.md)
+  with nested/narrow/temporary records, record call ABIs and minimal heap semantics,
+  then runtime startup, indirect/foreign calls and owned values/modules,
+  followed by fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
   covers entry, local calls and static ELF writing; imports and full runtime/provider
   linkage remain unsupported. The freestanding slice accepts user-owned `_start`,
@@ -41,6 +42,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   `memcmp` results currently called as words. The control and candidate reproduce
   the failure in the [byte-routine audit](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md);
   its LLVM semantic comparison uses an explicit signed-word adapter.
+- Check type compatibility when the shared analyser hoists branch declarations.
+  The [record-local audit](../meh-docs/audits/amd64-record-locals-2026-11-10/README.md)
+  reproduces mixed record/scalar acceptance and invalid LLVM IR with the control;
+  native basic record lowering now rejects incompatible binding shapes.
 - Complete checked dynamic integer division/remainder diagnostics for native
   amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
   minimal/freestanding diagnostic-provider linkage.
