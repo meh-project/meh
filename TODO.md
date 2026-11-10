@@ -17,8 +17,8 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [basic record locals and temporary projections](../meh-docs/audits/amd64-record-temporaries-2026-11-10/README.md)
-  with nested/narrow records, aggregate-valued temporaries, record call ABIs and minimal heap semantics,
+  Extend [basic scalar-field records](../meh-docs/audits/amd64-record-narrow-2026-11-10/README.md)
+  with nested records, aggregate-valued temporaries, record call ABIs and minimal heap semantics,
   then runtime startup, indirect/foreign calls and owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
