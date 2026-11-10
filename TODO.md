@@ -86,6 +86,13 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Revalidate the full-compiler ARM64 call-contract LLVM run; native metadata
   checks pass, but LLVM optimisation exceeded its 600-second test limit.
 
+## Floating-point verification
+
+- Investigate native float32 global storage in `script_binding_test.sh`. The
+  untouched compiler/stdlib and the import-removal candidate both exit 1 at the
+  first comparison in `float_globals/main.meh`; see the
+  [removal audit](../meh-docs/audits/remove-dot-2026-11-10/README.md).
+
 ## Coroutine validation
 
 - Revalidate the previously timed-out Linux/amd64 mixed-argument fixture at
