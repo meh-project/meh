@@ -349,3 +349,16 @@ reject hosted modules, top-level executable statements, `@link`, native C/C++
 sources, sanitizers and shared or full runtime options. Unsafe Arm64 cache,
 system-register, symbol-address and function-placement facilities are available
 for these builds; no Raspberry Pi-specific compiler behaviour is implied.
+
+The experimental native amd64 backend also accepts `none/amd64` ELF builds
+with user-owned `_start` assembly and a linker script. Select it explicitly with
+`MEH_BACKEND=amd64-native`. Its scalar `--runtime minimal` path emits a native
+16-byte-aligned bump allocator for `rawAlloc`, with no-op `rawFree`, when used.
+The script must provide `__meh_heap_start` and `__meh_heap_end` for allocation;
+the initial heap start is rounded up to 16-byte alignment. Exhaustion or address/
+size overflow traps before advancing the cursor. Allocation is safe across
+concurrent callers; free does not reclaim storage. Zero-size allocation returns
+the current aligned cursor, including an exhausted heap's end pointer.
+This bounded path has no automatic startup, hosted runtime or owned values;
+`--runtime none` rejects allocation. Unused allocation support adds no helper or
+heap requirement. Existing Linux scalar executables retain their direct writer.
