@@ -362,3 +362,23 @@ the current aligned cursor, which may equal the heap end.
 This bounded path has no automatic startup, hosted runtime or owned values;
 `--runtime none` rejects allocation. Unused allocation support adds no helper or
 heap requirement. Existing Linux scalar executables retain their direct writer.
+
+Native freestanding `--runtime basic` and `--runtime minimal` also provide byte
+routines through these existing extern declarations:
+
+```meh
+extern fn memcpy(destination:uint64,source:uint64,count:uint64) uint64
+extern fn memmove(destination:uint64,source:uint64,count:uint64) uint64
+extern fn memset(destination:uint64,value:int32,count:uint64) uint64
+extern fn memcmp(left:uint64,right:uint64,count:uint64) int32
+```
+
+Addresses and lengths use words; `memset` takes a C `int`, and `memcmp` returns
+a C `int`. Copy, move and fill return the destination address; comparison uses
+unsigned bytes and returns a negative, zero or positive result. Move handles
+overlap in either direction. Zero-length calls access no memory. Helpers use
+native byte instructions and need no heap; `basic` rejects allocation. These
+are internal implementations selected from analysed declarations, not general
+foreign calls. Runtime none, other prototypes and unrelated extern calls retain
+their existing unsupported boundary. Aggregate values and automatic startup
+remain subsequent work.

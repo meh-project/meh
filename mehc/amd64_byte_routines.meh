@@ -1,0 +1,91 @@
+@mod mehc
+@dot compiler
+@dot strings
+@inc amd64
+
+fn amd64ByteRoutine(name:string) bool
+{
+	ret name == "memcpy" or name == "memmove" or name == "memset" or name == "memcmp"
+}
+
+fn amd64ByteSignature(name:string,sig:FnSig) bool
+{
+	if len(sig.params) != 3 or len(sig.results) != 1 or len(sig.typeParams) != 0 or sig.naked or sig.noreturn or sig.section != "" or sig.align != 0 { ret false }
+	if len(sig.paramNames) > 0 and HasPrefix(sig.paramNames[len(sig.paramNames) - 1],"...") { ret false }
+	for index, t = sig.params
+	{
+		kind = TK.UInt; width = int64(64); if name == "memset" and index == 1 { kind = TK.Int; width = 32 }
+		if t.kind != kind or t.width != width { ret false }
+	}
+	kind = TK.UInt; width = int64(64); if name == "memcmp" { kind = TK.Int; width = 32 }
+	ret sig.results[0].kind == kind and sig.results[0].width == width
+}
+
+extend class AMD64LeafCode
+{
+	fn scalarProvider(n:Node,key:string,provider:string,symbol:string,sig:FnSig) AMD64ScalarFunction
+	{
+		known = self.module.functions[key]; if known != nil { ret known }
+		for previous = self.module.order
+		{
+			if previous.symbol == symbol { self.fail(n,"native helper symbol conflicts with a declared function"); ret nil }
+		}
+		f = new AMD64ScalarFunction; f.key = key; f.provider = provider; f.symbol = symbol; f.node = n; f.sig = sig
+		self.module.functions[key] = f; append(self.module.order,f); ret f
+	}
+	fn byteCall(n:Node,name:string,allowVoid:bool) bool
+	{
+		sig = self.module.analyser.functions[name]
+		if sig == nil or !sig.isExtern or sig.rawMehABI or sig.abiSymbol != "" { ret false }
+		owner = sig.module; primary = self.module.analyser.moduleName
+		if owner == "" { owner = "main" }; if primary == "" { primary = "main" }
+		if owner != primary { ret false }
+		bare = name; if HasPrefix(bare,owner + ".") { bare = Substring(bare,len(owner) + 1,len(bare) - len(owner) - 1) }
+		if !amd64ByteRoutine(bare) { ret false }
+		if !self.module.freestanding or (!self.module.minimalRuntime and !self.module.basicRuntime)
+		{ self.fail(n,"byte routines require freestanding runtime basic or minimal"); ret true }
+		if !amd64ByteSignature(bare,sig) { self.fail(n,"byte routine requires its canonical scalar C signature"); ret true }
+		key = "$bytes." + bare; f = self.module.functions[key]
+		if f == nil
+		{
+			helper = new FnSig; helper.params = sig.params; helper.results = sig.results
+			f = self.scalarProvider(n,key,bare,bare,helper); if f == nil { ret true }
+		}
+		self.scalarCall(n,f,allowVoid); ret true
+	}
+	fn byteMemory(op:int64,register:int64,base:int64)
+	{
+		i = new amd64.Instruction; i.opcode = op; i.destination = amd64.GPR(register,8)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(base,64); self.instruction(i)
+	}
+	fn byteProvider(name:string)
+	{
+		done = self.label(); loop = self.label(); forward = self.label()
+		if name != "memcmp" { self.registers(amd64.MOVReg,0,7) }
+		self.registers(amd64.TESTReg,2,2); self.branch(amd64.Jcc,4,done)
+		if name == "memmove"
+		{
+			self.registers(amd64.CMPReg,7,6); self.branch(amd64.Jcc,6,forward)
+			self.registers(amd64.ADDReg,7,2); self.registers(amd64.ADDReg,6,2)
+			self.mark(loop); self.minimalImmediate(amd64.SUBImm,7,1); self.minimalImmediate(amd64.SUBImm,6,1)
+			self.byteMemory(amd64.MOVLoad,10,6); self.byteMemory(amd64.MOVStore,10,7)
+			self.minimalImmediate(amd64.SUBImm,2,1); self.branch(amd64.Jcc,5,loop); self.branch(amd64.JMP,0,done)
+			loop = self.label()
+		}
+		self.mark(forward); self.mark(loop)
+		if name == "memcmp"
+		{
+			different = self.label(); self.immediate(0,0); self.immediate(10,0)
+			self.byteMemory(amd64.MOVLoad,0,7); self.byteMemory(amd64.MOVLoad,10,6)
+			self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,5,different)
+			self.minimalImmediate(amd64.ADDImm,7,1); self.minimalImmediate(amd64.ADDImm,6,1)
+			self.minimalImmediate(amd64.SUBImm,2,1); self.branch(amd64.Jcc,5,loop)
+			self.mark(done); self.immediate(0,0); self.simple(amd64.RET)
+			self.mark(different); self.registers(amd64.SUBReg,0,10); self.simple(amd64.RET); ret
+		}
+		if name == "memset" { self.byteMemory(amd64.MOVStore,6,7) }
+		else { self.byteMemory(amd64.MOVLoad,10,6); self.byteMemory(amd64.MOVStore,10,7); self.minimalImmediate(amd64.ADDImm,6,1) }
+		self.minimalImmediate(amd64.ADDImm,7,1); self.minimalImmediate(amd64.SUBImm,2,1); self.branch(amd64.Jcc,5,loop)
+		self.mark(done); self.simple(amd64.RET)
+	}
+}
