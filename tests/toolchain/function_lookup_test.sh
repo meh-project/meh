@@ -5,7 +5,7 @@ compiler=${1:?usage: function_lookup_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-function-lookup.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-function-lookup.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Function lookup artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -31,23 +31,28 @@ for order in hidden-first visible-first; do
 	first=hidden; second=visible; if [ "$order" = visible-first ]; then first=visible; second=hidden; fi
 	printf '@inc ./%s\n@inc ./%s\nfn main() { callback = Pick }\n' "$first" "$second" > "$tmp/reject/main.meh"
 	reject 'was imported with @inc' "$order hidden reference"
-	printf '@dot ./%s\n@dot ./%s\n' "$first" "$second" > "$tmp/reject/main.meh"
-	if [ "$first" = hidden ]; then printf 'fn main() { Pick(1) }\n' >> "$tmp/reject/main.meh"
-	else printf 'fn main() { Pick("x") }\n' >> "$tmp/reject/main.meh"; fi
+	printf '@inc ./%s\n@inc ./%s\n' "$first" "$second" > "$tmp/reject/main.meh"
+	if [ "$first" = hidden ]; then printf 'fn main() { hidden.Pick(1) }\n' >> "$tmp/reject/main.meh"
+	else printf 'fn main() { visible.Pick("x") }\n' >> "$tmp/reject/main.meh"; fi
 	reject 'argument 1' "$order does not search another signature"
 done
-printf '@dot ./visible\nfn main() { callback = privatePick }\n' > "$tmp/reject/main.meh"
+printf '@inc ./visible\nfn main() { callback = visible.privatePick }\n' > "$tmp/reject/main.meh"
 reject 'lowercase functions are private' 'private function reference'
-printf '@dot ./visible\nfn main() { callback = Echo }\n' > "$tmp/reject/main.meh"
+printf '@inc ./visible\nfn main() { callback = visible.Echo }\n' > "$tmp/reject/main.meh"
 reject 'cannot take a reference to the generic function' 'generic function reference'
-printf '@inc ./empty\n@dot ./visible\nfn main() { empty.Pick(1) }\n' > "$tmp/reject/main.meh"
+printf '@inc ./empty\n@inc ./visible\nfn main() { empty.Pick(1) }\n' > "$tmp/reject/main.meh"
 reject "unknown function 'empty.Pick'" 'qualified owner has no fallback'
+printf '@inc ./visible\nfn main() { visible.Pick[int64](1) }\n' > "$tmp/reject/main.meh"
+reject 'does not accept type arguments' 'nongeneric qualified call'
+printf '@inc ./visible\nfn main() { visible.Echo[int64, string](1) }\n' > "$tmp/reject/main.meh"
+reject 'wrong number of type arguments' 'qualified generic arity'
+
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
 	for order in hidden-first visible-first; do
 		printf 'Function lookup execution: %s/%s\n' "$backend" "$order"
-		if [ "$order" = hidden-first ]; then printf '@mod function_lookup\n@inc ./hidden\n@dot ./visible\n' > "$tmp/project/main.meh"
-		else printf '@mod function_lookup\n@dot ./visible\n@inc ./hidden\n' > "$tmp/project/main.meh"; fi
+		if [ "$order" = hidden-first ]; then printf '@mod function_lookup\n@inc ./hidden\n@inc ./visible\n' > "$tmp/project/main.meh"
+		else printf '@mod function_lookup\n@inc ./visible\n@inc ./hidden\n' > "$tmp/project/main.meh"; fi
 		sed '1,3d' "$root/tests/toolchain/fixtures/function_lookup/main.meh" >> "$tmp/project/main.meh"
 		if ! MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 90 "$compiler" build "$tmp/project/main.meh" \
 			--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --workers 2 --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
@@ -60,4 +65,4 @@ for backend in native llvm; do
 		rm "$tmp/test"
 	done
 done
-printf 'Function lookup: both import orders, 7 visibility/signature rejections and 4 native/LLVM executions passed\n'
+printf 'Function lookup: both import orders, 9 visibility/signature rejections and 4 native/LLVM executions passed\n'
