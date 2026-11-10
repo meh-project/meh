@@ -72,13 +72,6 @@ performance acceptance, with fresh matching providers and unchanged installed to
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
 
-## Module imports
-
-- Remove deprecated `@dot` syntax and flat imported aliases. Include collection
-  constructors, whose type lookup still accepts an unqualified imported type.
-  Preserve frozen-bootstrap compatibility; see the
-  [qualified-import migration audit](../meh-docs/audits/qualified-imports-2026-11-10/README.md).
-
 ## Acceptance fixture maintenance
 
 - Refresh stale extracted ARM64 startup, library-identity, global-address and

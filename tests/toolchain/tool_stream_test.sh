@@ -43,6 +43,13 @@ assert_error_streams()
 
 build_tool mehshape
 
+for path in strings ./missing; do
+	printf '@dot %s\nfn main() {}\n' "$path" > "$tmp/removed.meh"
+	cp "$tmp/removed.meh" "$tmp/removed.original"
+	assert_error_streams mehshape "$tmp/removed.meh"
+	grep -Fq '@dot has been removed; use @inc and qualify imported names.' "$tmp/mehshape.err" || fail "missing removed import diagnostic"
+	cmp "$tmp/removed.original" "$tmp/removed.meh" || fail "removed import replaced the source"
+done
 cat > "$tmp/duplicate-inc.meh" <<'EOF'
 @inc strings
 @inc strings
