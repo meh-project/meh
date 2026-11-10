@@ -62,6 +62,12 @@ reject() {
  rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
 reject 'byte routines require freestanding runtime basic or minimal' --runtime none
+mkdir "$work/hosted"
+printf 'extern fn memcpy(a:uint64,b:uint64,n:uint64) uint64\nfn Copy(a:uint64,b:uint64,n:uint64) uint64 { ret memcpy(a,b,n) }\n' > "$work/hosted/main.meh"
+printf 'preserve object\n' > "$work/hosted.o"; cp "$work/hosted.o" "$work/hosted.expected"
+if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --force -o "$work/hosted.o" > "$work/hosted-reject.log" 2>&1; then cat "$work/hosted-reject.log" >&2; exit 1; fi
+grep -q 'byte routines require freestanding runtime basic or minimal' "$work/hosted-reject.log"
+cmp "$work/hosted.expected" "$work/hosted.o"
 for declaration in 'memcpy(a:uint64,b:uint64,n:uint32) uint64' 'memmove(a:uint64,b:uint64,n:uint64) int64' 'memset(a:uint64,b:int32,n:uint64) int64' 'memcmp(a:uint64,b:int32,n:uint64) int32'; do
  printf 'extern fn %s\n@asm none/amd64 "start.S"\nfn KernelMain() int64 { ret int64(%s(0,0,0)) }\n' "$declaration" "${declaration%%(*}" > "$work/project/main.meh"
  reject 'canonical scalar C signature' --runtime basic
