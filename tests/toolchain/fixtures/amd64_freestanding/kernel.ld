@@ -5,5 +5,5 @@ SECTIONS {
  .text : { KEEP(*(.text._start)) *(.text*) } :text
  . = ALIGN(0x1000);
  .data : { *(.data*) } :data
- .bss (NOLOAD) : { *(.bss*) *(COMMON) } :data
+ .bss (NOLOAD) : { *(.bss*) *(COMMON) . = ALIGN(8); __meh_heap_start = .; . += 32; __meh_heap_end = .; } :data
 }

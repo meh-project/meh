@@ -52,6 +52,10 @@ reject 'freestanding scalar output currently requires ELF' --format raw
 reject 'runtime none or minimal' --runtime basic
 reject 'runtime none or minimal' --runtime full
 reject 'entry symbol' --entry missing_entry
+cp "$work/project/kernel.ld" "$work/script.expected"
+sed '/__meh_heap_start/s/__meh_heap_start/__missing_heap_start/' "$work/script.expected" > "$work/project/kernel.ld"
+reject 'undefined symbol' --runtime minimal
+cp "$work/script.expected" "$work/project/kernel.ld"
 printf 'int unwanted_native;\n' > "$work/project/foreign.c"
 reject 'native C and C++ sources are not available' --runtime minimal
 rm "$work/project/foreign.c"
