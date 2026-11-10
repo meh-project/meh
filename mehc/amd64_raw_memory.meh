@@ -1,0 +1,113 @@
+@mod mehc
+@dot compiler
+@dot strings
+@inc amd64
+@inc amd64obj
+
+fn amd64RawWidth(name:string) int64
+{
+	if HasSuffix(name,"8") { ret 8 }; if HasSuffix(name,"16") { ret 16 }; if HasSuffix(name,"32") { ret 32 }
+	if HasSuffix(name,"64") or name == "rawLoadPtr" or name == "rawStorePtr" { ret 64 }; ret 0
+}
+
+extend class AMD64LeafCode
+{
+	// Raw operands have observable evaluation order. Stage every scalar once
+	// before consuming registers, including calls in later operands.
+	fn rawOperands(n:Node) bool
+	{
+		for part = n.parts
+		{
+			t = self.types.Type(part)
+			if t == nil or (t.kind != TK.Int and t.kind != TK.UInt) { self.fail(part,"raw memory operands require analysed integer scalars"); ret false }
+		}
+		for part = n.parts { self.expression(part); if !self.rawStage(n) { ret false } }
+		ret self.error == ""
+	}
+	fn rawStage(n:Node) bool
+	{
+		purpose = self.operationPurpose; self.operationPurpose = 2
+		ok = self.pushTemporary(n); self.operationPurpose = purpose; ret ok
+	}
+	fn rawPop(register:int64) { self.stack(amd64.POP,register); self.depth -= 1 }
+
+	fn rawAccess(op:int64, width:int64, barrier:bool)
+	{
+		if op == amd64.MOVLoad and width < 32 { self.immediate(0,0) }
+		i = new amd64.Instruction; i.opcode = op; i.destination = amd64.GPR(0,width)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(11,64)
+		self.instruction(i); self.operations[len(self.operations) - 1].memoryBarrier = barrier
+	}
+	fn rawSymbol(n:Node)
+	{
+		if len(n.parts) != 1 or n.parts[0].kind != N.StringLit { self.fail(n,"rawSymbolAddress requires a literal primary-global symbol"); ret }
+		name = DecodeString(n.parts[0].text)
+		for key, _ = self.module.globals
+		{
+			if self.module.globalSymbol(key) != name { continue }
+			i = new amd64.Instruction; i.opcode = amd64.LEA; i.destination = amd64.GPR(0,64)
+			i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.RIPRelative
+			self.emit(amd64obj.Instruction(i,new amd64obj.Expression(name,0))); ret
+		}
+		self.fail(n,"rawSymbolAddress requires a defined primary-global symbol")
+	}
+	fn rawCall(n:Node, allowVoid:bool)
+	{
+		name = n.text
+		if name == "rawSymbolAddress" { self.rawSymbol(n); ret }
+		if name == "rawCpuRelax" { self.simple(amd64.PAUSE); ret }
+		if name == "rawAtomicAdd32" or name == "rawAtomicAdd64" or name == "rawAtomicCAS32" or name == "rawAtomicLoad32" or name == "rawAtomicLoad64"
+		{ self.rawAtomic(n); ret }
+		storing = HasPrefix(name,"rawStore"); loading = HasPrefix(name,"rawLoad")
+		width = amd64RawWidth(name)
+		if name == "rawLoad" or name == "rawStore" { self.rawTyped(n,storing,allowVoid); ret }
+		if (!storing and !loading) or width == 0 { self.fail(n,"unsupported raw primitive '" + name + "'"); ret }
+		if storing and !allowVoid { self.fail(n,"raw stores have no scalar result"); ret }
+		if !self.rawOperands(n) { ret }
+		if storing { self.rawPop(0) }; self.rawPop(10); self.rawPop(11)
+		self.registers(amd64.ADDReg,11,10)
+		op = amd64.MOVLoad; if storing { op = amd64.MOVStore }
+		self.rawAccess(op,width,Contains(name,"Volatile"))
+	}
+	fn rawTyped(n:Node, storing:bool, allowVoid:bool)
+	{
+		t = self.types.Type(n); if storing { t = self.types.Type(n.parts[2]) }
+		if !amd64LeafType(t) { self.fail(n,"typed raw memory currently requires a supported scalar value"); ret }
+		if storing and !allowVoid { self.fail(n,"raw stores have no scalar result"); ret }
+		for index = 0; index < 2; index += 1
+		{
+			self.expression(n.parts[index]); if !self.rawStage(n) { ret }
+		}
+		if storing
+		{
+			self.expression(n.parts[2])
+			self.narrow(t); if t.kind == TK.Bool { self.normaliseBoolean(0) }
+		}
+		self.rawPop(10); self.rawPop(11); self.registers(amd64.ADDReg,11,10)
+		// Generic scalar slots follow Meh storage: numeric words, one-byte bool.
+		width = int64(64); if t.kind == TK.Bool { width = 8 }
+		op = amd64.MOVLoad; if storing { op = amd64.MOVStore }; self.rawAccess(op,width,false)
+		if !storing
+		{
+			self.narrow(t); if t.kind == TK.Bool { self.normaliseBoolean(0) }
+		}
+	}
+	fn rawAtomic(n:Node)
+	{
+		if !self.rawOperands(n) { ret }
+		name = n.text; width = amd64RawWidth(name)
+		if HasPrefix(name,"rawAtomicLoad") { self.rawPop(11); self.rawAccess(amd64.MOVLoad,width,true); ret }
+		if name == "rawAtomicCAS32"
+		{
+			self.rawPop(10); self.rawPop(0); self.rawPop(11)
+			i = new amd64.Instruction; i.opcode = amd64.LockCMPXCHG; i.destination = amd64.GPR(10,32)
+			i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(11,64); self.instruction(i)
+			self.narrow(new SType(TK.Int,32,"")); ret
+		}
+		self.rawPop(0); self.rawPop(11); self.registers(amd64.MOVReg,10,0)
+		i = new amd64.Instruction; i.opcode = amd64.LockXADD; i.destination = amd64.GPR(10,width)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(11,64); self.instruction(i)
+		i = new amd64.Instruction; i.opcode = amd64.ADDReg; i.destination = amd64.GPR(10,width); i.source = amd64.GPR(0,width); self.instruction(i)
+		self.registers(amd64.MOVReg,0,10); if width == 32 { self.narrow(new SType(TK.Int,32,"")) }
+	}
+}
