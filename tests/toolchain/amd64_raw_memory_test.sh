@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
-work=$(mktemp -d /tmp/meh-amd64-raw.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-raw.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Raw memory artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM

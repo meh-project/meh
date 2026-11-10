@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
 linker=${AMD64_FREESTANDING_LD:?explicit ELF linker required}
 clang=${AMD64_FREESTANDING_CC:-/usr/bin/clang}
-work=$(mktemp -d /tmp/meh-amd64-bytes.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-bytes.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Byte routine artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
