@@ -17,12 +17,14 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [scalar globals and writable ELF storage](../meh-docs/audits/amd64-native-globals-2026-11-09/README.md)
-  with raw-memory operations, atomics and the minimal-runtime entry contract,
-  then owned values/modules, fresh native providers and the native amd64
+  Extend the [raw-memory, atomic and freestanding entry foundations](../meh-docs/audits/amd64-runtime-foundations-2026-11-10/README.md)
+  with allocation, runtime startup, indirect/foreign calls and owned values/modules,
+  then fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
   covers entry, local calls and static ELF writing; imports and runtime/provider
-  linkage remain unsupported. Retain explicit LLVM reference builds and the same
+  linkage remain unsupported. The freestanding slice accepts user-owned `_start`,
+  assembly and linker scripts for `none/amd64`, without automatic providers.
+  Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
@@ -51,7 +53,9 @@ performance acceptance, with fresh matching providers and unchanged installed to
   sanitiser contracts, library/foreign boundaries and three fresh self-hosting
   generations with the established second/third fixpoint comparison.
 - Complete local Darwin ARM64/Rosetta acceptance, matching Linux/BSD hosts and
-  physical Intel execution. Missing hosts are outstanding gates. Verify WASI and
+  physical Intel execution. Missing hosts are outstanding gates. Repair the
+  existing WASI `meh_current_fp` analysis failure, reproduced by the control and
+  candidate in the runtime-foundations audit. Verify WASI and
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
 
