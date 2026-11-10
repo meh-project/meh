@@ -37,12 +37,12 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain; do
+ for corpus in main plain temporary temporary-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
   cp "$work/kernel.elf" "$work/$pipeline-$corpus.elf"
-  source="$fixture/driver.c"; if [ "$corpus" = plain ]; then source="$fixture/plain-driver.c"; fi
+  source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi
   driver "$work/$pipeline-$corpus.o" "$source"
   cp "$work/command.log" "$work/$pipeline-$corpus-driver.log"
  done
@@ -57,9 +57,16 @@ reject() {
  cmp "$work/expected" "$work/kernel.elf"
  rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
+for field in 'value:int32' 'value:float32' 'value:string' 'value:Pair'; do
+ printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { _ = (new Bad); ret 0 }\n' "$field" > "$work/project/main.meh"
+ reject 'record fields require|plain scalar or nested aggregate'
+done
 cp "$fixture/main.meh" "$work/project/main.meh"
 reject 'supported analysed scalar|analysed supported scalar' --runtime minimal
 reject 'supported analysed scalar|analysed supported scalar' --runtime none
+cp "$fixture/temporary.meh" "$work/project/main.meh"
+reject 'unsupported expression' --runtime minimal
+reject 'unsupported expression' --runtime none
 for field in 'value:int32' 'value:float32' 'value:string' 'value:Pair'; do
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { p = new Bad; ret 0 }\n' "$field" > "$work/project/main.meh"
  reject 'record fields require|plain scalar or nested aggregate' --runtime basic
@@ -84,6 +91,12 @@ printf '}\nfn KernelMain() int64 { p = new Wide{' >> "$work/project/main.meh"
 index=0; while [ "$index" -lt 16 ]; do if [ "$index" != 0 ]; then printf ',' >> "$work/project/main.meh"; fi; printf 'field%s:1' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
 printf '}; ret p.field0 }\n' >> "$work/project/main.meh"
 reject 'expression exceeds the scalar frame bound'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64; y:int64 }\nfn KernelMain() int64 { ret ' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 32 ]; do printf '(new Pair{x:1,y:' >> "$work/project/main.meh"; index=$((index+1)); done
+printf '0' >> "$work/project/main.meh"
+index=0; while [ "$index" -lt 32 ]; do printf '}).x' >> "$work/project/main.meh"; index=$((index+1)); done
+printf ' }\n' >> "$work/project/main.meh"
+reject 'expression exceeds the scalar frame bound'
 for pair in 'new Pair{x:7}|5' '5|new Pair{x:7}' 'new Pair{x:7}|new Other{x:9}'; do
  first=${pair%%|*}; second=${pair#*|}
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn Mixed(flag:bool) int64 { if flag { p = %s } else { p = %s }; _ = p; ret 0 }\nfn KernelMain() int64 { ret Mixed(false) }\n' "$first" "$second" > "$work/project/main.meh"
@@ -92,14 +105,14 @@ done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain; do
+ for corpus in main plain temporary temporary-pure; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
   run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
-  source="$fixture/driver.c"; if [ "$corpus" = plain ]; then source="$fixture/plain-driver.c"; fi
+  source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi
   driver "$work/llvm/$corpus.o" "$source"
   cp "$work/command.log" "$work/llvm-$corpus-driver.log"
  done
 fi
-printf 'Native amd64 record locals: all pipelines, independent C/LLVM controls, value copies, fields, scope and rejection controls pass\n'
+printf 'Native amd64 records: all pipelines, independent C/LLVM controls, locals, temporaries, fields, scope and rejection controls pass\n'
