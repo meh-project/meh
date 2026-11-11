@@ -37,7 +37,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -123,12 +123,12 @@ reject 'expression exceeds the scalar frame bound'
 for pair in 'new Pair{x:7}|5' '5|new Pair{x:7}' 'new Pair{x:7}|new Other{x:9}'; do
  first=${pair%%|*}; second=${pair#*|}
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn Mixed(flag:bool) int64 { if flag { p = %s } else { p = %s }; _ = p; ret 0 }\nfn KernelMain() int64 { ret Mixed(false) }\n' "$first" "$second" > "$work/project/main.meh"
- reject 'incompatible types for a record binding'
+ reject 'incompatible branch declaration'
 done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"

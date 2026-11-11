@@ -38,10 +38,6 @@ performance acceptance, with fresh matching providers and unchanged installed to
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Check type compatibility when the shared analyser hoists branch declarations.
-  The [record-local audit](../meh-docs/audits/amd64-record-locals-2026-11-10/README.md)
-  reproduces mixed record/scalar acceptance and invalid LLVM IR with the control;
-  native basic record lowering now rejects incompatible binding shapes.
 - Complete checked dynamic integer division/remainder diagnostics for native
   amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
   minimal/freestanding diagnostic-provider linkage.
