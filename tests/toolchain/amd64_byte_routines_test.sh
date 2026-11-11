@@ -82,14 +82,11 @@ run build --runtime none; execute
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- # The baseline LLVM backend calls narrow C results as words. Its explicit
- # comparison adapter returns a signed word; native comparisons use libc directly.
- sed 's/memcmp(/mehByteCompare(/g; /^extern fn mehByteCompare/s/) int32$/) int64/' "$fixture/main.meh" > "$work/project/main.meh"
+ cp "$fixture/main.meh" "$work/project/main.meh"
  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/control.ll"
  run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/control.ll" -o "$work/llvm/control.bc"
  run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/control.bc" -o "$work/llvm/control.o"
- cat "$fixture/driver.c" "$fixture/reference.c" > "$work/llvm/driver.c"
- driver "$work/llvm/control.o" "$work/llvm/driver.c"
+ driver "$work/llvm/control.o" "$fixture/driver.c"
  cp "$work/command.log" "$work/llvm-driver.log"
 fi
 printf 'Native amd64 byte routines: all pipelines, libc/LLVM controls, guard pages, overlap, ordering and rejection controls pass\n'

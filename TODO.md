@@ -38,14 +38,6 @@ performance acceptance, with fresh matching providers and unchanged installed to
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Repair LLVM narrow scalar C extern result widths, including signed `int32`
-  `memcmp` results currently called as words. The control and candidate reproduce
-  the failure in the [byte-routine audit](../meh-docs/audits/amd64-byte-routines-2026-11-10/README.md);
-  its LLVM semantic comparison uses an explicit signed-word adapter.
-- Make LLVM boolean scalar exports interoperable with C `_Bool` callers.
-  The [record-equality audit](../meh-docs/audits/amd64-record-equality-2026-11-10/README.md)
-  reproduces non-canonical `i1` return bytes with byte-identical control/candidate
-  LLVM objects. Its direct semantic controls return explicit words in both backends.
 - Check type compatibility when the shared analyser hoists branch declarations.
   The [record-local audit](../meh-docs/audits/amd64-record-locals-2026-11-10/README.md)
   reproduces mixed record/scalar acceptance and invalid LLVM IR with the control;
