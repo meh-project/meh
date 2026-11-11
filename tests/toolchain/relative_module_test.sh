@@ -3,8 +3,16 @@ set -eu
 
 compiler=$1
 stdlib=$2
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-relative-module.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+# workspaceRoot deliberately honours the outermost mehkfile. Keep this
+# standalone project outside a caller's repository-local TMPDIR.
+tmp=$(mktemp -d /tmp/meh-relative-module.XXXXXX)
+cleanup()
+{
+	status=$?
+	if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$tmp"; else echo "relative module artefacts: $tmp" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 mkdir -p "$tmp/project/local" "$tmp/project/helper"
 touch "$tmp/project/mehkfile"
@@ -38,6 +46,26 @@ MEH_CACHE_DIR="$tmp/cache-bare" "$compiler" build --static-runtime --static-stdl
 	exit 1
 }
 [ "$($tmp/project/src/app)" = project-module ]
+
+# An explicit relative import still selects the competing nested module.
+printf '%s\n' '@inc ./tui' 'fn main() { println(tui.Value()) }' >"$tmp/project/src/main.meh"
+MEH_CACHE_DIR="$tmp/cache-relative" "$compiler" build --static-runtime --static-stdlib --stdlib "$stdlib" "$tmp/project/src/main.meh" \
+	-o "$tmp/project/src/app" --force >"$tmp/build-relative.log" 2>&1 || {
+	cat "$tmp/build-relative.log" >&2
+	exit 1
+}
+[ "$($tmp/project/src/app)" = nested-module ]
+
+# Standard modules win over a project module with the same bare name.
+mkdir "$tmp/project/strings"
+printf '%s\n' '@mod strings' 'fn HasPrefix(value:string,prefix:string) bool { ret false }' >"$tmp/project/strings/strings.meh"
+printf '%s\n' '@inc strings' 'fn main() { println(strings.HasPrefix("prefix","pre")) }' >"$tmp/project/src/main.meh"
+MEH_CACHE_DIR="$tmp/cache-standard" "$compiler" build --static-runtime --static-stdlib --stdlib "$stdlib" "$tmp/project/src/main.meh" \
+	-o "$tmp/project/src/app" --force >"$tmp/build-standard.log" 2>&1 || {
+	cat "$tmp/build-standard.log" >&2
+	exit 1
+}
+[ "$($tmp/project/src/app)" = true ]
 
 # Primary-module bindings must not capture local declarations in an import.
 mkdir -p "$tmp/project/bindings"
