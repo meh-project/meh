@@ -14,6 +14,9 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 sed '/^@inc compiler$/d' "$root/mehc/arm64_cancellation_frame_bound.meh" > "$tmp/unit/bound.meh"
+sed -e 's/^@mod compiler$/@mod mehc/' "$root/mehc/compiler/assignment_values.meh" > "$tmp/unit/assignments.meh"
+printf '@mod mehc\n' > "$tmp/unit/extern.meh"
+sed -n '/^fn arm64CExtern(/,/^}/p' "$root/mehc/arm64_c_extern.meh" >> "$tmp/unit/extern.meh"
 cp "$root/tests/toolchain/fixtures/arm64_cancellation_arity_unit.meh" "$tmp/unit/main.meh"
 printf 'cancellation arity bounds ok\n' > "$tmp/expected"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
