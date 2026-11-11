@@ -23,6 +23,8 @@ cp "$root/tests/toolchain/fixtures/package_batch/"*.meh "$tmp/unit/"
 for source in build_tool_inputs build_hash tool_execution tool_code_identity; do
 	sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/$source.meh"
 done
+platform=$(uname -s | tr '[:upper:]' '[:lower:]')
+sed 's/@mod mehc/@mod packageproof/' "$root/mehc/build_digest_$platform.meh" > "$tmp/unit/digest.meh"
 case "$(uname -s):$(uname -m)" in
 	Darwin:arm64)
 		{

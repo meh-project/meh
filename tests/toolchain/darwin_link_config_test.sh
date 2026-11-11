@@ -12,9 +12,11 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/darwin_link_config/main.meh" "$tmp/unit/main.meh"
 sed -e 's/appletools.DeveloperDirectory(/auditDeveloperDirectory(/g' -e 's/appletools.ToolchainDirectories(/auditToolchainDirectories(/g' "$source_root/mehc/darwin_link_config.meh" > "$tmp/unit/config.meh"
 cp "$source_root/mehc/darwin_link_description.meh" "$tmp/unit/description.meh"
+cp "$source_root/mehc/executable_library_paths.meh" "$tmp/unit/library_paths.meh"
 cp "$source_root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
 { printf '@mod mehc\n@inc os\n@inc strings\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$source_root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p; /^fn splitColon(/,/^}/p' "$source_root/mehc/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$source_root/mehc/compiler/a_types.meh"; } > "$tmp/unit/helpers.meh"
+sed -n '/^fn isAppleTarget(/,/^}/p; /^fn listContains(/,/^}/p; /^fn canonicalPath(/,/^}/p' "$source_root/mehc/build_tools.meh" >> "$tmp/unit/helpers.meh"
 # splitColon uses the compiler's existing path separator constant.
 printf '@mod mehc\nconst mehPathColon:uint64 = 58\n' > "$tmp/unit/constants.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
