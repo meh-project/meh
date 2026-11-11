@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory(prefix="meh-publication-") as temporary:
     cleanup = commands[commands.index("fn removeTree("):commands.index("fn cmdTool(")]
     source = (source + atomic + cleanup).replace("os.Rename(", "testRename(")
     source += '''
+fn diagnosticMessage(message:string) { eprintln(message) }
 fn testRename(source:string, destination:string) error
 {
  mode, _ = os.Getenv("PUBLICATION_MODE")
@@ -49,7 +50,8 @@ fn main()
     (work / "test.meh").write_text(source)
     env = dict(os.environ, MEH_CACHE_DIR=str(work / "cache"))
     build = subprocess.run([str(compiler), "build", str(work / "test.meh"),
-                            "--stdlib", str(root / "stdlib"), "-o", str(work / "test")],
+                            "--stdlib", str(root / "stdlib"), "--static-runtime", "--static-stdlib",
+                            "-o", str(work / "test")],
                            env=env, text=True, capture_output=True, timeout=240)
     assert build.returncode == 0, build.stdout + build.stderr
     for mode in ("success", "failure", "absent", "changed", "created", "rollback-fails", "interrupt", "done-fails"):

@@ -246,9 +246,31 @@ if grep -Eq '(^|/)\.meh(/|$)' "$TMP/package-list"; then
 	fail "package included a compiler cache directory"
 fi
 grep -q 'hello-project/share/hello-project/assets/nested/value.txt' "$TMP/package-list" || fail "package misses ordinary nested asset"
-size=$(wc -c <"$archive")
-# The shared runtime and standard library currently compress to about 1.7 MiB.
-test "$size" -lt 2097152 || fail "default package archive is unexpectedly large ($size bytes)"
+# Generated content has a small budget; provider payload must match the
+# declared installation exactly, independently of its compression ratio.
+case "$package_os" in darwin) provider_extension=dylib ;; *) provider_extension=so ;; esac
+for provider in runtime std; do
+	member="hello-project/lib/libmeh_$provider.$provider_extension"
+	test "$(grep -Fxc "$member" "$TMP/package-list")" = 1 || fail "package must contain exactly one $provider provider"
+done
+mkdir "$TMP/package-content"
+tar -xzf "$archive" -C "$TMP/package-content" || fail "could not inspect package payload"
+ruby - "$TMP/package-content/hello-project" "$prefix" "$provider_extension" <<'RUBY' || fail "package content or provider payload differs"
+root, installed, extension = ARGV
+providers = %w[runtime std].map { |name| "lib/libmeh_#{name}.#{extension}" }
+generated_bytes = 0
+Dir.glob("#{root}/**/*").select { |path| File.file?(path) }.each do |path|
+	relative = path.delete_prefix(root + '/')
+	if providers.include?(relative)
+		raise "provider differs: #{relative}" unless File.size(path) > 0 && File.binread(path) == File.binread("#{installed}/#{relative}")
+	elsif File.basename(path).match?(/\Alibmeh_(runtime|std).*\.(dylib|so)\z/)
+		raise "unexpected provider: #{relative}"
+	else
+		generated_bytes += File.size(path)
+	end
+end
+raise "generated content exceeds 2 MiB: #{generated_bytes}" unless generated_bytes < 2 * 1024 * 1024
+RUBY
 
 existing_dir="$TMP/existing-dir"
 mkdir "$existing_dir"

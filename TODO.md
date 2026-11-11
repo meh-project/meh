@@ -64,10 +64,9 @@ performance acceptance, with fresh matching providers and unchanged installed to
 
 - Refresh stale extracted ARM64 startup and cancellation fixtures, and Darwin
   linker/provider fixture dependencies.
-  Restore publication diagnostics and reconcile harness defaults with the current explicit linker
-  policy. The import-migration audit records matching failures against the
+  Reconcile harness defaults with the current explicit linker policy.
+  The import-migration audit records matching failures against the
   untouched compiler and sources.
-- Reconcile the scaffold archive size guard with the packaged provider payload.
 - Revalidate the full-compiler ARM64 call-contract LLVM run; native metadata
   checks pass, but LLVM optimisation exceeded its 600-second test limit.
 
