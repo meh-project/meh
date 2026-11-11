@@ -66,8 +66,8 @@ performance acceptance, with fresh matching providers and unchanged installed to
 
 ## Acceptance fixture maintenance
 
-- Refresh stale extracted ARM64 startup, library-identity, global-address and
-  cancellation fixtures, and Darwin linker/provider fixture dependencies.
+- Refresh stale extracted ARM64 startup and cancellation fixtures, and Darwin
+  linker/provider fixture dependencies.
   Restore publication diagnostics and package-batch SHA-256/preparation
   dependencies, and reconcile harness defaults with the current explicit linker
   policy. The import-migration audit records matching failures against the

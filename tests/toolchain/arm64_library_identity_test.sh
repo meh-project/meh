@@ -21,7 +21,7 @@ run() {
 mkdir "$tmp/unit"
 # Extract the pure typed producer, excluding compiler-state integration.
 printf '@mod mehc\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/identity.meh"
-sed -n '/^fn arm64LibraryIdentityConstant(/,/^}/p; /^fn arm64LibraryIdentityInstructions(/,/^}/p' \
+sed -n '/^fn arm64LibraryIdentityConstant(/,/^}/p; /^fn arm64LibraryIdentityInstructions(/,/^}/p; /^fn arm64LibraryIdentityComparison(/,/^}/p' \
 	"$root/mehc/arm64_library_identity.meh" >> "$tmp/unit/identity.meh"
 cp "$root/mehc/arm64_constants.meh" "$root/mehc/arm64_instruction_output.meh" \
 	"$root/tests/toolchain/fixtures/arm64_library_identity_unit.meh" "$tmp/unit/"
