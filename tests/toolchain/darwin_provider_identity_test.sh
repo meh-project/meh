@@ -17,6 +17,7 @@ ln -s "$tmp/remote/sub" "$tmp/sdk/usr/lib/jump"
 cp "$root/mehc/darwin_provider_identity.meh" "$tmp/unit/identity.meh"
 { printf '@mod mehc\n'; sed -n '/^class DarwinSearchInputs/,/^}/p' "$root/mehc/darwin_search_inputs.meh"; } > "$tmp/unit/search_inputs.meh"
 cp "$root/mehc/build_link_inputs.meh" "$tmp/unit/link_inputs.meh"
+cp "$root/mehc/build_digest_darwin.meh" "$tmp/unit/digest.meh"
 metadata_source=${MEH_PROVIDER_METADATA_SOURCE:-"$root/mehc/runtime_provider_metadata.meh"}
 { printf '@mod mehc\n@inc object\n'; sed -n '/^fn runtimeProviderMetadata(/,/^}/p' "$metadata_source"; } > "$tmp/unit/provider_metadata.meh"
 

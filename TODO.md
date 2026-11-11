@@ -94,6 +94,27 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Refresh and verify the isolated installation with matching native shared
   providers after final compiler changes. Keep the user's installation untouched.
 
+## Compiler cache and 2 GB builds
+
+- Attribute cache-hit latency and cold-build memory separately, including
+  loading, analysis, emission, linking and child tools. Remove unnecessary
+  cache-hit work while retaining source, tool, provider, SDK and link-option
+  invalidation. The [earlier profile and rejected reader trial](../meh-docs/audits/amd64-broad-profile-2026-11-09/README.md)
+  identify chunk assembly; preserve script compatibility before promotion.
+- Add memory-aware admission for existing concurrent compiler jobs using
+  effective CPU availability, host/container limits, current headroom and
+  conservative workload measurements. Default to one job when capacity is
+  unknown. Report capacity in verbose output and diagnose serial over-budget
+  builds. Keep logical LLVM shards separate from simultaneous execution;
+  preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and programme `--workers` semantics.
+- Reduce the serial/shared peak as necessary. After native Linux amd64
+  independence, prove cold matching native providers and a three-generation
+  fixpoint on 2 GB without swap or OOM termination. A concurrency cap alone
+  does not meet this gate. Missing constrained-host evidence stays outstanding.
+- Use eleven paired timing/RSS trials and twenty-one-pair follow-ups for
+  ambiguous results. Preserve normal-concurrency performance; the +10 MB
+  trial allowance does not relax the 2 GB completion gate.
+
 ## Performance follow-up
 
 On demand after functional acceptance; these investigations do not add release
@@ -111,12 +132,6 @@ retains the full evidence and prioritised backlog. LLVM is a reference/control;
 optimisation work targets the native replacement and its shared compiler, runtime
 and stdlib paths.
 
-- **Compiler:** attribute and reduce the native build-cache hit path, which still
-  takes about ten seconds for the representative programme despite a verified hit.
-  Preserve source, provider, tool, SDK and link-option invalidation contracts.
-  The [broader profile and rejected reader trial](../meh-docs/audits/amd64-broad-profile-2026-11-09/README.md)
-  identify chunk assembly as a candidate, but its buffer cleanup is rejected by
-  the `mehkfile` script analyser. Preserve script compatibility before promotion.
 - **Shared analysis:** reduce measured module-loading and analyser allocations
   before further instruction tuning. Attribute repeated lookups, temporary
   containers, string/byte copies and ownership traffic; inclusive allocation
