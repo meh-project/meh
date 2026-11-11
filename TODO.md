@@ -62,12 +62,12 @@ performance acceptance, with fresh matching providers and unchanged installed to
 
 ## Acceptance fixture maintenance
 
-- Refresh remaining Darwin linker/provider fixture dependencies.
-  Reconcile harness defaults with the current explicit linker policy.
-  The import-migration audit records matching failures against the
-  untouched compiler and sources.
 - Revalidate the full-compiler ARM64 call-contract LLVM run; native metadata
-  checks pass, but LLVM optimisation exceeded its 600-second test limit.
+  checks pass, but LLVM again exceeds the unchanged 600-second limit during
+  optimisation after emitting 459 MB of IR in 277 seconds. The
+  [reliability audit](../meh-docs/audits/compiler-reliability-2026-11-11/README.md)
+  retains per-backend phases, resource evidence and reproduction instructions.
+  This resource gate remains open; a timeout is not an execution pass.
 
 ## Coroutine validation
 
