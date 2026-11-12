@@ -24,7 +24,7 @@ struct box {
 _Static_assert(sizeof(struct empty)==4,"empty layout");
 _Static_assert(sizeof(struct box)==56,"box layout");
 struct allocation { uintptr_t address; uint64_t size; bool freed; };
-static struct allocation allocations[64];
+static struct allocation allocations[128];
 static unsigned count,freed;
 static bool failed;
 static uintptr_t expected_frees[2];
@@ -39,12 +39,12 @@ void release(uintptr_t address,void (*deallocator)(uintptr_t)) __asm__("mehfn.re
 static unsigned find(uintptr_t address)
 {
  for (unsigned i=0;i<count;i++) if (allocations[i].address==address) return i;
- if (count==64) __builtin_trap();
+ if (count==128) __builtin_trap();
  allocations[count]=(struct allocation){address,0,false}; return count++;
 }
 uintptr_t allocate(uint64_t size) __asm__("mehfn.classAlloc");
 #if HEAP_OVERRIDE
-static _Alignas(16) unsigned char arena[4096];
+static _Alignas(16) unsigned char arena[8192];
 static size_t cursor;
 uintptr_t allocate(uint64_t size)
 {
@@ -103,6 +103,8 @@ static void check_empty(struct empty *p,int32_t refs)
 {
  if ((p ? p->refs:0)!=refs) failed=true;
 }
+struct empty *CView(struct empty *p) { return p; }
+bool CBorrowCheck(struct empty *p,int64_t expected) { check_empty(p,(int32_t)expected); return true; }
 double CFloat(struct empty *p,int64_t expected)
 {
  check_empty(p,(int32_t)expected); return 1.0000000000000002;
@@ -134,6 +136,11 @@ int64_t COrder(struct empty *p,int64_t witness)
 #if HEAP_HOST_DRIVER
 extern int64_t kernel(void) __asm__("mehfn.KernelMain");
 #if !HEAP_NIL_CHECK
+extern struct empty *view(struct empty *) __asm__("mehfn.View");
+extern struct empty *implicit_view(struct empty *) __asm__("mehfn.ImplicitView");
+extern struct empty *borrow_forward(struct empty *) __asm__("mehfn.BorrowForward");
+extern struct empty *borrow_last(struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *) __asm__("mehfn.BorrowLast");
+extern struct empty *take_pass(struct empty *) __asm__("mehfn.TakePass");
 extern struct empty *make_empty(bool) __asm__("mehfn.Make");
 extern struct empty *echo_empty(struct empty *) __asm__("mehfn.Echo");
 extern void consume_empty(struct empty *) __asm__("mehfn.Consume");
@@ -159,22 +166,29 @@ static void *reference_worker(void *unused)
 int main(void)
 {
  int64_t result=kernel();
- if (result || !Report(49)) {
+ if (result || !Report(67)) {
   fprintf(stderr,"heap case=%lld allocations=%u frees=%u provider failure=%d\n",(long long)result,count,freed,failed);
   return result ? (int)result:99;
  }
 #if !HEAP_NIL_CHECK
  struct empty *p=make_empty(true); if (!p || p->refs!=1) return 105;
  struct empty *q=echo_empty(p); if (q!=p || q->refs!=1) return 106;
- consume_empty(q); if (!Report(50)) return 107;
+ consume_empty(q); if (!Report(68)) return 107;
  p=make_empty(true); if (!p || p->refs!=1) return 108;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
- if (!nine(p,p,p,p,p,p,p,p,p) || !Report(51)) return 109;
+ if (!nine(p,p,p,p,p,p,p,p,p) || !Report(69)) return 109;
  if (make_empty(false)) return 110;
  p=make_empty(true); if (!p || p->refs!=1) return 111;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
  q=last(p,p,p,p,p,p,p,p,p); if (q!=p || q->refs!=1) return 112;
- consume_empty(q); if (!Report(52)) return 113;
+ consume_empty(q); if (!Report(70)) return 113;
+ p=make_empty(true); if (!p || p->refs!=1) return 114;
+ if (view(p)!=p || implicit_view(p)!=p || borrow_forward(p)!=p || borrow_last(p,p,p,p,p,p,p,p,p)!=p || p->refs!=1) return 115;
+ if (view(NULL) || borrow_forward(NULL) || borrow_last(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)) return 119;
+ consume_empty(p); if (!Report(71)) return 116;
+ p=make_empty(true); q=take_pass(p); if (q!=p || q->refs!=1) return 117;
+ consume_empty(q); if (!Report(72)) return 118;
+
 
 #endif
  pthread_t threads[4];

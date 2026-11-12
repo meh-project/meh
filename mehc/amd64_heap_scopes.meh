@@ -2,6 +2,7 @@
 @inc compiler
 @inc syntax
 @inc amd64
+@inc strings
 
 // A binding belongs to the lowest lexical scope containing its declaration
 // and uses. Analysed branch aliases therefore keep their hoisted lifetime.
@@ -15,12 +16,15 @@ class AMD64HeapScopes
 	order:[]int64
 	current:int64
 	parameters:int64
+	borrowedParameters:map[int64]bool
+	retainedParameters:[]int64
 	loopScope:int64
 	used:bool
 	fn init()
 	{
 		self.parents = [int64(0)]; self.entries = new(map[uint64]int64); self.loops = new(map[uint64]int64)
 		self.owners = new(map[int64]int64); self.types = new(map[int64]compiler.SType); self.order = new([]int64)
+		self.borrowedParameters = new(map[int64]bool); self.retainedParameters = new([]int64)
 	}
 	fn child(parent:int64) int64 { append(self.parents,parent); ret len(self.parents) - 1 }
 	fn common(first:int64,second:int64) int64
@@ -44,7 +48,8 @@ extend class AMD64LeafCode
 	{
 		if !self.heapClassType(t) { self.fail(n,"heap value requires an analysed class type"); ret nil }
 		info = self.module.analyser.structs[t.name]
-		if len(info.methods) != 0 or info.isUnion or info.isVariant or t.ownership != ""
+		qualifier = t.ownership
+		if len(info.methods) != 0 or info.isUnion or info.isVariant or (qualifier != "" and qualifier != "borrow:" and qualifier != "take:" and !strings.HasPrefix(qualifier,"borrow("))
 		{ self.fail(n,"native heap classes require scalar fields without methods or ownership qualifiers"); ret nil }
 		for field = info.fields
 		{
@@ -57,7 +62,26 @@ extend class AMD64LeafCode
 		if self.module == nil or !self.module.minimalRuntime { ret }
 		self.heap = new AMD64HeapScopes
 		self.heap.parameters = self.heap.child(0)
-		for parameter = function.extra { self.heapPlanNode(parameter,self.heap.parameters) }
+		for index, parameter = function.extra
+		{
+			self.heapPlanNode(parameter,self.heap.parameters)
+			binding = self.types.Binding(parameter)
+			t = self.currentFunction.sig.params[index]; if !self.heapClassType(t) { continue }
+			identity = -index - 1
+			if binding != nil { identity = binding.identity }
+			else if parameter.text == "_"
+			{
+				self.heap.used = true; append(self.heap.order,identity)
+				self.heap.owners[identity] = self.heap.parameters; self.heap.types[identity] = t
+			}
+			else { self.fail(parameter,"class parameter requires an analysed binding"); ret }
+			if !self.heapBorrowsParameter(self.currentFunction.sig,index) { continue }
+			assigned = false
+			name = compiler.ParameterBindingName(parameter.text,index)
+			for statement = function.tail { if compiler.IrAssignsParameter(statement,name) { assigned = true; break } }
+			if assigned { append(self.heap.retainedParameters,identity) }
+			else { self.heap.borrowedParameters[identity] = true }
+		}
 		root = self.heap.child(self.heap.parameters); self.heapPlanList(function.tail,root)
 		if !self.heap.used { self.heap = nil; ret }
 		if self.currentFunction.sig.ownership == "manual" { self.fail(function,"native heap classes require automatic ownership"); ret }
@@ -117,7 +141,7 @@ extend class AMD64LeafCode
 	{
 		for identity = self.heap.order
 		{
-			if self.heap.owners[identity] != scope { continue }
+			if self.heap.owners[identity] != scope or self.heap.borrowedParameters[identity] { continue }
 			self.home(amd64.MOVLoad,self.homes[identity],0); self.heapRelease(n,self.heap.types[identity])
 			self.immediate(0,0); self.home(amd64.MOVStore,self.homes[identity],0)
 		}

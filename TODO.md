@@ -26,8 +26,8 @@ trials until native providers and compiler self-hosting pass their gates.
   beyond [bounded flat addressable locals](../meh-docs/compiler-status.md),
   [bounded flat parameter addresses](../meh-docs/compiler-status.md)
   and [bounded nested addresses](../meh-docs/compiler-status.md)
-  to borrowed/multiple record results, public record exports
-  and borrowed class calls, managed fields and method lifetimes.
+  to borrowed/multiple record results, public record exports, class results
+  borrowed without a named source, managed fields and method lifetimes.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
