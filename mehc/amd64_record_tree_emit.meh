@@ -1,0 +1,134 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+extend class AMD64LeafCode
+{
+	fn defaultRecordTree(tree:AMD64RecordTree)
+	{
+		storage = amd64RecordStorage(tree.layout)
+		for index, field = tree.layout.info.fields
+		{
+			child = tree.children[index]
+			if child != nil { self.defaultRecordTree(child); self.frameMemory(amd64.LEA,child.base,0) }
+			else { self.immediate(0,0) }
+			self.recordArgumentMemory(amd64.MOVStore,5,tree.base + storage.offsets[index],field.typ)
+		}
+	}
+	fn copyRecordTree(tree:AMD64RecordTree,n:syntax.Node)
+	{
+		zero = self.label(); done = self.label()
+		self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,zero)
+		if !self.rawStage(n) { ret }; pointer = self.homeCount + self.depth
+		storage = amd64RecordStorage(tree.layout)
+		for index, field = tree.layout.info.fields
+		{
+			self.frameMemory(amd64.MOVLoad,-8 * pointer,11)
+			self.recordArgumentMemory(amd64.MOVLoad,11,storage.offsets[index],field.typ)
+			self.recordArgumentMemory(amd64.MOVStore,5,tree.base + storage.offsets[index],field.typ)
+		}
+		for index, child = tree.children
+		{
+			if child == nil { continue }
+			self.recordArgumentMemory(amd64.MOVLoad,5,tree.base + storage.offsets[index],tree.layout.info.fields[index].typ)
+			self.copyRecordTree(child,n); if self.error != "" { ret }
+			self.recordArgumentMemory(amd64.MOVStore,5,tree.base + storage.offsets[index],tree.layout.info.fields[index].typ)
+		}
+		self.rawPop(11); self.frameMemory(amd64.LEA,tree.base,0)
+		self.branch(amd64.JMP,0,done); self.mark(zero); self.immediate(0,0); self.mark(done)
+	}
+	fn fillRecordTree(tree:AMD64RecordTree,slots:[]int64,first:int64)
+	{
+		storage = amd64RecordStorage(tree.layout)
+		for index, field = tree.layout.info.fields
+		{
+			child = tree.children[index]
+			if child != nil
+			{
+				self.fillRecordTree(child,slots,first + tree.layout.offsets[index]); self.frameMemory(amd64.LEA,child.base,0)
+			}
+			else { self.frameMemory(amd64.MOVLoad,-8 * slots[first + tree.layout.offsets[index]],0) }
+			self.recordArgumentMemory(amd64.MOVStore,5,tree.base + storage.offsets[index],field.typ)
+		}
+	}
+	fn unpackRecordTree(tree:AMD64RecordTree,base:int64,offsets:[]int64,first:int64)
+	{
+		storage = amd64RecordStorage(tree.layout)
+		for index, field = tree.layout.info.fields
+		{
+			child = tree.children[index]; lane = first + tree.layout.offsets[index]
+			if child != nil
+			{
+				self.unpackRecordTree(child,base,offsets,lane); self.frameMemory(amd64.LEA,child.base,0)
+			}
+			else { self.recordArgumentMemory(amd64.MOVLoad,5,base + offsets[lane],field.typ) }
+			self.recordArgumentMemory(amd64.MOVStore,5,tree.base + storage.offsets[index],field.typ)
+		}
+	}
+	fn emitRecordTree(plan:AMD64RecordTreePlan)
+	{
+		n = plan.value
+		if n.kind == syntax.N.Name
+		{
+			if !plan.materialized { self.recordTreeViewPointer(n); ret }
+			home = self.recordHome(n); before = self.depth; slots = new([]int64)
+			for index, _ = plan.layout.types
+			{
+				self.recordLoad(home.first + index); if !self.rawStage(n) { ret }; append(slots,self.homeCount + self.depth)
+			}
+			self.fillRecordTree(plan.storage,slots,0)
+			for self.depth > before { self.rawPop(11) }
+			self.frameMemory(amd64.LEA,plan.storage.base,0); ret
+		}
+		if n.kind == syntax.N.Member
+		{
+			self.emitRecordTree(plan.input); if self.error != "" { ret }
+			index = amd64RecordFieldIndex(plan.input.layout.info,n.text)
+			self.recordArgumentMemory(amd64.MOVLoad,0,amd64RecordStorage(plan.input.layout).offsets[index],plan.input.layout.info.fields[index].typ); ret
+		}
+		if n.kind == syntax.N.Call
+		{
+			self.recordCallInto(n,plan.layout,plan.resultBase); if self.error != "" { ret }
+			if plan.layout.nested
+			{ self.unpackRecordTree(plan.storage,plan.resultBase,amd64RecordResultStorage(plan.layout).offsets,0) }
+			self.frameMemory(amd64.LEA,plan.storage.base,0); ret
+		}
+		if n.kind != syntax.N.New { self.fail(n,"unsupported private record expression"); ret }
+		self.defaultRecordTree(plan.storage); storage = amd64RecordStorage(plan.layout)
+		for ordinal, member = n.more
+		{
+			index = amd64RecordFieldIndex(plan.layout.info,member.parts[0].text); field = plan.layout.info.fields[index]
+			part = plan.members[ordinal]
+			if part != nil
+			{
+				self.emitRecordTree(part)
+				if plan.copies[ordinal] != nil { self.copyRecordTree(plan.copies[ordinal],member) }
+			}
+			else
+			{
+				self.expression(member.parts[1]); self.coerceDouble(self.types.Type(member.parts[1]),field.typ); self.narrow(field.typ)
+				if field.typ.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+			}
+			if self.error != "" { ret }
+			self.recordArgumentMemory(amd64.MOVStore,5,plan.storage.base + storage.offsets[index],field.typ)
+		}
+		self.frameMemory(amd64.LEA,plan.storage.base,0)
+	}
+	fn emitRecordTreeStoreValue(plan:AMD64RecordTreeStore,n:syntax.Node)
+	{
+		self.emitRecordTree(plan.value)
+		if self.error == "" and plan.copy != nil { self.copyRecordTree(plan.copy,n) }
+	}
+	fn storeRecordTree(n:syntax.Node,home:AMD64RecordHome,first:int64,layout:AMD64RecordLayout)
+	{
+		plan = self.recordHomes.treeStores[amd64RecordAddressKey(n)]
+		if plan == nil { self.fail(n,"missing private record store plan"); ret }
+		self.emitRecordTreeStoreValue(plan,n); if self.error != "" { ret }
+		if first == home.first and layout.name == home.layout.name { self.frameMemory(amd64.MOVStore,-8 * home.pointer,0); ret }
+		self.frameMemory(amd64.MOVLoad,-8 * home.pointer,11)
+		offset = self.recordTreeChildOffset(home.layout,first - home.first,layout)
+		if offset < 0 { self.fail(n,"missing private record member store"); ret }
+		self.recordArgumentMemory(amd64.MOVStore,11,offset,new compiler.SType(compiler.TK.UInt,64,""))
+	}
+}
