@@ -2,6 +2,7 @@
 
 - Use `/tmp/meh-build` as the single temporary build and validation workspace.
   The repository's `build` path may be a compatibility symlink to it.
+  Export `TMPDIR=/tmp/meh-build` for validation tools that honour `TMPDIR`.
 - Clean obsolete contents when tasks change. Do not accumulate per-checkpoint
   caches, source snapshots or completed test directories.
 - Stay below 5 GB (5,000,000,000 bytes). Warn at 4 GB.

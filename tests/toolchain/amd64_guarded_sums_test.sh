@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: amd64_guarded_sums_test.sh COMPILER [STDLIB]}
 stdlib=${2:-$root/stdlib}
-work=$(mktemp -d /tmp/meh-amd64-guarded.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-guarded.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Guarded sum artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM

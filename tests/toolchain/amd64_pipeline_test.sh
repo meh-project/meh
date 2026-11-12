@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: amd64_pipeline_test.sh COMPILER [STDLIB]}
 stdlib=${2:-$root/stdlib}
-tmp=$(mktemp -d /tmp/meh-amd64-pipeline.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-pipeline.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'Pipeline artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 run() { if ! "$@" > "$tmp/command.log" 2>&1; then cat "$tmp/command.log" >&2; exit 1; fi; }

@@ -5,7 +5,7 @@ compiler=${1:?usage: amd64_leaf_test.sh COMPILER [STDLIB]}
 stdlib=${2:-$root/stdlib}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-amd64-leaf-test.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-leaf-test.XXXXXX")
 cleanup() {
 	result=$?
 	if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'AMD64 leaf artefacts: %s\n' "$tmp" >&2; fi

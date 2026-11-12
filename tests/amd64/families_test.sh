@@ -7,7 +7,7 @@ backends=${2:-'native llvm'}
 # They are not production compiler discovery policy.
 clang=${AMD64_TEST_CLANG:-/usr/bin/clang}
 mc=${AMD64_TEST_LLVM_MC:?Set AMD64_TEST_LLVM_MC to an independent llvm-mc executable}
-tmp=$(mktemp -d /tmp/meh-amd64-families.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-families.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'amd64 test artefacts: %s\n' "$tmp" >&2; fi

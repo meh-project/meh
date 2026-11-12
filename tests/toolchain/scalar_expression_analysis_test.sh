@@ -5,7 +5,7 @@ compiler=${1:?usage: scalar_expression_analysis_test.sh COMPILER [STDLIB]}
 stdlib=${2:-$root/stdlib}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-scalar-analysis.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-scalar-analysis.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Scalar analysis artefacts: %s\n' "$tmp" >&2; fi
