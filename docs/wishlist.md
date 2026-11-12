@@ -23,7 +23,7 @@ Deferred language, toolchain and compiler ideas.
 - **Reconcile Apple weak-symbol reference controls:** investigate the unchanged
   weak-absolute `auto` override and weak-override masking/live assertions, which
   fail against Apple ld before comparing Meh output. Retain the independent
-  assertions; see [source-isolation evidence](../../meh-docs/audits/remaining-defects-2026-11-02.md).
+  assertions; see [source-isolation evidence](../../meh-docs/compiler-status.md).
 - **Complete Ennui integration:** implement startup, ABI and memory handling
   using Ennui's canonical SDK definitions.
 - **Finish WASI support later:** reconcile platform module overrides, missing

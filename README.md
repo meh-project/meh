@@ -89,7 +89,7 @@ the docs checkout.
 Keep related repositories as siblings for the documentation links above:
 
 - [meh-bootstrap](../meh-bootstrap/README.md): previous compiler snapshots needed to build this project from scratch; `MEH_BOOTSTRAP_ROOT` selects another checkout.
-- [meh-docs](../meh-docs/README.md): non-basic documentation, component guides, reference, research, audits and changelogs. The wishlist and implementation TODOs stay here.
+- [meh-docs](../meh-docs/README.md): language documentation, component guides, reference, current findings and changelogs. The wishlist and implementation TODOs stay here.
 - [meh-bench](../meh-bench/README.md): benchmark scripts, programs and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
 - [meh-tests](../meh-tests/README.md): larger test suites, including crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.
 

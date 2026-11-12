@@ -7,4 +7,4 @@ See [Getting started](getting-started.md) for build and usage commands and
 The language specification, tutorials, release history and audits are maintained
 in the separate meh-docs repository.
 
-Compiler measurements and reports live in the [meh-docs report index](../../meh-docs/audits/README.md).
+Compiler measurements and reports live in the [meh-docs report index](../../meh-docs/compiler-status.md).

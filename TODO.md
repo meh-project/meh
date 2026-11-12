@@ -8,7 +8,7 @@ Deferred ideas are in the [wish list](docs/wishlist.md).
 Compiler and standard-library changes must remain buildable by the latest
 frozen v3 bootstrap through its native backend. Verify the first-hop compiler
 and its native mld output; the
-[compatibility audit](../meh-docs/audits/mld-v3-bootstrap-compatibility-2026-11-08.md)
+[compatibility audit](../meh-docs/compiler-status.md)
 records the required explicit symbol-table result types. Keep this gate alongside
 performance acceptance, with fresh matching providers and unchanged installed tools.
 
@@ -20,19 +20,19 @@ trials until native providers and compiler self-hosting pass their gates.
 
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
-  `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
-  and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
-  beyond [bounded flat addressable locals](../meh-docs/audits/amd64-record-addresses-2026-11-12/README.md),
-  [bounded flat parameter addresses](../meh-docs/audits/amd64-parameter-addresses-2026-11-12/README.md)
-  and [bounded nested addresses](../meh-docs/audits/amd64-nested-addresses-2026-11-12/README.md)
+  `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/compiler-status.md).
+  Extend [nested values and private record parameters](../meh-docs/compiler-status.md)
+  and [owned private results](../meh-docs/compiler-status.md)
+  beyond [bounded flat addressable locals](../meh-docs/compiler-status.md),
+  [bounded flat parameter addresses](../meh-docs/compiler-status.md)
+  and [bounded nested addresses](../meh-docs/compiler-status.md)
   to borrowed/multiple record results, public record exports
   and minimal heap semantics. Extend the bounded
-  [SysV foreign data-record calls](../meh-docs/audits/amd64-sysv-records-2026-11-12/README.md)
+  [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
   then runtime startup, indirect calls and owned values/modules,
   followed by fresh native providers and the native amd64
-  three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
+  three-generation fixpoint. The [first executable slice](../meh-docs/compiler-status.md)
   covers entry, local calls and static ELF writing; imports and full runtime/provider
   linkage remain unsupported. The freestanding slice accepts user-owned `_start`,
   assembly and linker scripts for `none/amd64`, without automatic startup/full-runtime providers.
@@ -55,7 +55,7 @@ trials until native providers and compiler self-hosting pass their gates.
 - Extend heap-free basic owned-result storage to union/variant values before
   enabling their direct or nested result layouts. Retain the explicit analysis
   rejection until independent lifetime controls pass; see the
-  [plain-result ABI audit](../meh-docs/audits/basic-record-results-2026-11-12/README.md).
+  [plain-result ABI audit](../meh-docs/compiler-status.md).
 - Extend bounded amd64 scalar objects with recursive/indirect/foreign calls,
   general argument/result ABIs, aggregates, ownership, cancellation and coroutine
   growth/suspension. Complete runtime/library ABIs.
@@ -80,7 +80,7 @@ trials until native providers and compiler self-hosting pass their gates.
 - Revalidate the full-compiler ARM64 call-contract LLVM run; native metadata
   checks pass, but LLVM again exceeds the unchanged 600-second limit during
   optimisation after emitting 459 MB of IR in 277 seconds. The
-  [reliability audit](../meh-docs/audits/compiler-reliability-2026-11-11/README.md)
+  [reliability audit](../meh-docs/compiler-status.md)
   retains per-backend phases, resource evidence and reproduction instructions.
   This resource gate remains open; a timeout is not an execution pass.
 
@@ -88,7 +88,7 @@ trials until native providers and compiler self-hosting pass their gates.
 
 - Revalidate the previously timed-out Linux/amd64 mixed-argument fixture at
   2/4/10 workers against the repaired runtime. The earlier
-  [transport audit](../meh-docs/audits/coroutine-llvm-five-trial-2026-11-04.md)
+  [transport audit](../meh-docs/compiler-status.md)
   records its one-worker-only coverage; generic coroutine benchmarks do not
   establish this fixture's multiworker acceptance.
 
@@ -114,7 +114,7 @@ trials until native providers and compiler self-hosting pass their gates.
 - Attribute cache-hit latency and cold-build memory separately, including
   loading, analysis, emission, linking and child tools. Remove unnecessary
   cache-hit work while retaining source, tool, provider, SDK and link-option
-  invalidation. The [earlier profile and rejected reader trial](../meh-docs/audits/amd64-broad-profile-2026-11-09/README.md)
+  invalidation. The [earlier profile and rejected reader trial](../meh-docs/compiler-status.md)
   identify chunk assembly; preserve script compatibility before promotion.
 - Add memory-aware admission for existing concurrent compiler jobs using
   effective CPU availability, host/container limits, current headroom and
@@ -131,10 +131,10 @@ trials until native providers and compiler self-hosting pass their gates.
   trial allowance does not relax the 2 GB completion gate.
 
 - Attribute the small pooled forced-build wall-cost signal in the
-  [native owned-result checkpoint](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
+  [native owned-result checkpoint](../meh-docs/compiler-status.md)
   before final compiler-performance acceptance; its twenty-one-pair follow-up
   is neutral, while the pooled wall interval remains above parity. Recheck the
-  [narrow-record transport trial](../meh-docs/audits/amd64-narrow-addresses-2026-11-12/README.md)
+  [narrow-record transport trial](../meh-docs/compiler-status.md)
   alongside it: pooled wall is +0.28%, with an interval touching parity and a
   neutral follow-up median; timing resolution leaves that signal unresolved.
 
@@ -143,14 +143,14 @@ trials until native providers and compiler self-hosting pass their gates.
 On demand after functional acceptance; these investigations do not add release
 gates.
 
-The [compiler, runtime and stdlib performance matrix](../meh-docs/investigations/performance-matrix-2026-11-05/README.md)
+The [compiler, runtime and stdlib performance matrix](../meh-docs/compiler-status.md)
 retains the target inventory, workloads, identities and raw evidence. Keep
 screening opportunities separate from confirmed optimisation targets; compare
 programme runtime and binary size with LLVM on each host independently.
 
 ### Matrix optimisation queue
 
-The [replacement performance matrix](../meh-docs/investigations/performance-matrix-2026-11-05/README.md)
+The [replacement performance matrix](../meh-docs/compiler-status.md)
 retains the full evidence and prioritised backlog. LLVM is a reference/control;
 optimisation work targets the native replacement and its shared compiler, runtime
 and stdlib paths.
@@ -165,7 +165,7 @@ and stdlib paths.
   phase diagnostic. Preserve register effects, liveness and lifetime contracts.
 - **Native amd64:** reduce the remaining ordered CallFP recurrence and
   FP/GP transport (about 4 ns/call above LLVM in the latest cohort) using the
-  [latest amd64 audit](../meh-docs/audits/amd64-unused-staging-2026-11-09.md).
+  [latest amd64 audit](../meh-docs/compiler-status.md).
   Extend frame elimination to loops/FP parameters only with a complete CFG/home
   proof. Keep `Sum` selection/dispatch investigation separate
   (about 2.5 ns/call; the 2 ns stretch target remains open). Preserve exact FP,
@@ -176,7 +176,7 @@ and stdlib paths.
   artefact cache; the current bypass affects Mach-O/ELF objects and the bounded
   Linux executable path.
 - **Compiler ELF:** investigate provider-metadata parsing and duplicate validated
-  object layouts as separate remedies. The [diagnosis and bounded copy trial](../meh-docs/audits/amd64-preserved-elf-2026-11-09.md)
+  object layouts as separate remedies. The [diagnosis and bounded copy trial](../meh-docs/compiler-status.md)
   retain measured costs. Require a representative build gain before promoting
   the payload-copy trial; isolated bulk-copy throughput alone is insufficient.
 - **Runtime:** investigate ownership and transient allocation costs using native
@@ -204,27 +204,27 @@ and binary size with LLVM where relevant.
 
 - **Reduce shared channel handoff bookkeeping:** trial the TLS lookup reduction
   on the empty transfer-cleanup path from the
-  [channel profile](../meh-docs/audits/coroutine-channel-profile-2026-11-04.md).
+  [channel profile](../meh-docs/compiler-status.md).
   Keep LLVM-specific select-storage tuning as reference evidence, outside the
   replacement optimisation queue. Require matched timing/RSS acceptance.
 - **Plan fanout registration/completion concurrency:** the
-  [focused investigation](../meh-docs/audits/coroutine-fanout-focus-2026-11-04.md)
+  [focused investigation](../meh-docs/compiler-status.md)
   reproduces negative worker scaling and lifecycle-lock hotspots. Preserve
   handle, join, cancellation and deadlock semantics. Keep lifecycle changes
   separate from arena/queue policy; neither the ambiguous virgin-store trial
   nor the regressing singleton scope trial is an accepted baseline.
 - **Plan compact or paged registry metadata:** the completed
-  [retention matrix](../meh-docs/audits/coroutine-registry-retention-2026-11-04.md)
+  [retention matrix](../meh-docs/compiler-status.md)
   retains 56 MiB in seven arrays at one million issued IDs. Separate completion
   history from active-task storage; preserve old-ID waits, cancellation and
   stable parked-join identity. Do not repeat the rejected bulk-copy growth trial.
 - Investigate the accepted capture-cleanup repair's measured 0.6–1.3%
   spawnburst timing cost when optimisation work resumes. Preserve the ownership
   and cancellation guarantees documented in the
-  [repair controls](../meh-docs/audits/coroutine-blocker-repairs-2026-11-04.md).
+  [repair controls](../meh-docs/compiler-status.md).
 - **Linux coroutine follow-up:** attribute the measured fanout/channel gaps and
   single-worker lifecycle sensitivity to configured worker count in the
-  [Meh/Go comparison](../meh-docs/audits/linux-amd64-coroutines-go-2026-11-06.md).
+  [Meh/Go comparison](../meh-docs/compiler-status.md).
   Full coroutine programmes still use LLVM on amd64; CPU attribution remains open.
 - **Close the remaining fanout performance gap:** measure current matched
   workloads, migration, allocation, registry and individual locks before
@@ -234,7 +234,7 @@ and binary size with LLVM where relevant.
   ownership classes. Preserve descriptor layout, wrapper frames and lifecycle
   publication; validate the entry on Linux when available.
 - **Reduce shared lifecycle-lock contention:** use the
-  [acquisition-site results](../meh-docs/audits/coroutine-optimisation-trials-2026-11-04.md)
+  [acquisition-site results](../meh-docs/compiler-status.md)
   to evaluate alternative shorter registry critical sections. Require neutral or
   better matched timings and memory use before changing synchronisation.
   Preserve joining, cancellation, completion, startup and creation-failure guarantees.
@@ -248,19 +248,19 @@ and binary size with LLVM where relevant.
 ### Linker
 
 - **Extend shared byte-copy coverage:** the
-  [accepted A64 mover](../meh-docs/audits/mld-indexed-copy-2026-11-06.md) improves
+  [accepted A64 mover](../meh-docs/compiler-status.md) improves
   native throughput to 27–30 GB/s and compiler/linker timings without RSS
-  regression. [Checked image payload copies and reusable reader bounds](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
+  regression. [Checked image payload copies and reusable reader bounds](../meh-docs/compiler-status.md)
   are accepted. The user now allows up to 10 MB additional peak RSS for
   performance trials; memory reduction is tracked separately below.
   Audit consuming append/prepend loops with alias/lifetime proofs before
-  replacing them. The [growth-copy trial](../meh-docs/audits/mld-byte-growth-trial-2026-11-07.md)
+  replacing them. The [growth-copy trial](../meh-docs/compiler-status.md)
   counts only 2.72 MB copied in compiler linking and confirms a 0.35% small-link
   regression; leave it unpromoted.
 - **Reduce comparison entry and remaining temporary-register costs:** the
-  [equal-word trial](../meh-docs/audits/mld-string-word-prefix-trial-2026-11-07.md)
+  [equal-word trial](../meh-docs/compiler-status.md)
   leaves compiler linking unresolved; its 3.33 million comparisons are mostly
-  short or differ in the first word. [Arithmetic source forwarding](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md)
+  short or differ in the first word. [Arithmetic source forwarding](../meh-docs/compiler-status.md)
   is accepted. Measure the remaining helper-entry cost before another loop
   trial. Callable leaves still exclude narrow integer results; preserve
   narrow-result ABI, partial-register, flag, call, label and stack behaviour,
@@ -270,12 +270,12 @@ and binary size with LLVM where relevant.
   bounded ranges, owned image/signing buffers and owned input views. Preserve
   public input independence, backing-storage lifetimes and first-error order.
   Keep these trials separate from primitive changes and retention decisions.
-  The [symbol string copy trials](../meh-docs/audits/mld-symbol-string-copy-trials-2026-11-07.md)
+  The [symbol string copy trials](../meh-docs/compiler-status.md)
   remain unpromoted: planned allocation has an unresolved small-link gate;
   direct string copying improves compiler linking by 1.9% but confirms a 1.0%
   pingpong regression. Establish the programme effect before revisiting the
   runtime addition; do not repeat unchanged trials or weaken controls.
-  The [relocation-span trial](../meh-docs/audits/mld-relocation-spans-2026-11-07.md)
+  The [relocation-span trial](../meh-docs/compiler-status.md)
   avoids 823,385 temporary reference copies and saves about 15.5 MiB linker RSS,
   but remains unpromoted after an unresolved shared small-link follow-up.
   Keep its committed interleaving/mutation coverage; do not repeat it unchanged.
@@ -284,43 +284,43 @@ and binary size with LLVM where relevant.
   allocation and validation; the refreshed accepted-copy profile measures
   decoding at about 280 ms. Unrolled expressions have no clear static gain and
   increase shared-linker RSS; reusable scalar bounds are already accepted.
-  [Stable relocation buffer references](../meh-docs/audits/mld-relocation-buffer-refs-2026-11-06.md)
-  and [callable runtime leaves](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md)
-  are accepted. The [refreshed accepted profile](../meh-docs/audits/mld-accepted-profile-2026-11-07.md)
+  [Stable relocation buffer references](../meh-docs/compiler-status.md)
+  and [callable runtime leaves](../meh-docs/compiler-status.md)
+  are accepted. The [refreshed accepted profile](../meh-docs/compiler-status.md)
   ranks ownership helpers at 31.6% exclusive, decoding at 17.6% inclusive,
   live relocation at 17.1% inclusive and symbol processing at 12.2% inclusive.
-  The [profile after checked signing copies](../meh-docs/audits/mld-signing-copy-profile-2026-11-07.md)
+  The [profile after checked signing copies](../meh-docs/compiler-status.md)
   finds 29.9% ownership-helper self samples, led by decoding, atom tracing,
   relocation grouping, slot collection and string sorting.
-  The [borrowed-list trial](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  The [borrowed-list trial](../meh-docs/compiler-status.md)
   removes scalar-read reference pairs but remains unpromoted after unresolved
   static follow-ups. Keep its committed lifetime coverage; do not repeat it
-  unchanged. [Stable relocation parents and scalar byte operands](../meh-docs/audits/mld-stable-relocation-operands-2026-11-07.md)
+  unchanged. [Stable relocation parents and scalar byte operands](../meh-docs/compiler-status.md)
   are accepted and eliminate 6.67 million temporary reference pairs per compiler
   link. Count remaining ownership arguments before broader borrowing. Omitting
   a managed-list receiver reference must still retain the loaded element; do
   not reuse the primitive finish path unchanged.
-  The [owning class-list read trial](../meh-docs/audits/mld-class-list-read-trial-2026-11-07.md)
+  The [owning class-list read trial](../meh-docs/compiler-status.md)
   preserves loaded-element ownership and improves compiler linking by 1.7%,
   but remains unpromoted after an unresolved small-link follow-up. Keep its
   committed destruction-count tests; do not repeat it unchanged. The
-  [readonly validation-argument trial](../meh-docs/audits/mld-relocation-borrows-2026-11-07.md)
+  [readonly validation-argument trial](../meh-docs/compiler-status.md)
   covers 5.74 million argument-ownership requests and improves compiler linking,
   but remains unpromoted after an unresolved shared small-link follow-up.
   Keep that trial separate and do not repeat it unchanged. A fresh
   eleven-pair LLVM-generated diagnostic remains slower than native (1.84×
   compiler linking); switching backends does not close the gap.
-  [Source-atom reuse](../meh-docs/audits/mld-source-atom-reuse-2026-11-07.md)
-  is accepted. A [nested-scalar trial](../meh-docs/audits/mld-nested-scalars-trial-2026-11-07.md)
+  [Source-atom reuse](../meh-docs/compiler-status.md)
+  is accepted. A [nested-scalar trial](../meh-docs/compiler-status.md)
   activates preserved registers after isolating a cold map lookup, but shows
   no clear preliminary linker gain and remains unpromoted. The
-  [callable release-tail trial](../meh-docs/audits/mld-callable-release-tails-2026-11-07.md)
+  [callable release-tail trial](../meh-docs/compiler-status.md)
   improves compiler linking by 3.3% and checking by 2.5%, but is rejected after
   confirmed depth/fanout/spawnlocal regressions. Isolate individual helpers,
   zero-count costs, code placement and changes outside the five hot entries
   before a narrower trial. Keep tail bodies out of inlining and preserve ABI,
   atomic ordering, exclusions and all programme controls.
-  [Aligned relocation-record decoding](../meh-docs/audits/mld-relocation-records-2026-11-07.md)
+  [Aligned relocation-record decoding](../meh-docs/compiler-status.md)
   is accepted, replacing 1,646,770 four-byte reader calls with aligned word
   loads while preserving generic fallbacks and all 64 alignment layouts.
   Compiler linking remains 12.09× LLD in the same eleven-round cohort.
@@ -337,10 +337,10 @@ and binary size with LLVM where relevant.
   lifetimes, endian, alignment, bounds, diagnostics and interpreter behaviour.
 - **Diagnose intermittent Apple weak-absolute output:** identical inputs and
   command arguments omit strong weak-binding overrides: private in the earlier
-  diagnostic and normal in the [arithmetic-forwarding trial](../meh-docs/audits/mld-arithmetic-copy-forwarding-2026-11-07.md).
+  diagnostic and normal in the [arithmetic-forwarding trial](../meh-docs/compiler-status.md).
   The existing assertion fails intermittently while
   baseline/candidate mld signed images match. Preserve the assertion and
-  [recorded reference failure](../meh-docs/audits/mld-image-bounds-2026-11-06.md)
+  [recorded reference failure](../meh-docs/compiler-status.md)
   while finding a deterministic Apple oracle.
 - **Validate malformed caller-created Unit targets:** a raw external target
   index of 999 with five symbols produces a bounds panic on the baseline. The
@@ -350,7 +350,7 @@ and binary size with LLVM where relevant.
   test fails with an existing-output error on the fresh unchanged baseline and
   candidate, starting with native/plain. The lookup audit retains both failures;
   preserve its cold acquisition, snapshot and unchanged warm-reuse assertions.
-  The [direct-output audit](../meh-docs/audits/mld-direct-output-2026-11-06.md)
+  The [direct-output audit](../meh-docs/compiler-status.md)
   also reproduces the driver integration's unchanged-warm-build linker invocation
   on both unchanged writer and candidate after `-Z` support. Keep that assertion
   intact and distinguish it from the successful external CLI self-hosting.
@@ -363,14 +363,14 @@ and binary size with LLVM where relevant.
   reports four LLVM-only `.dealloc.finish` symbols on both accepted baseline and
   callable-leaf candidate. Preserve its export-parity assertion; actual private
   C ABI and concurrent retain controls pass. See the
-  [callable-leaf audit](../meh-docs/audits/mld-callable-runtime-leaves-2026-11-06.md).
+  [callable-leaf audit](../meh-docs/compiler-status.md).
 - **Diagnose LLVM mixed-ownership function values:** the native group passes,
   but the LLVM executable raises a bus error on baseline and candidate. Keep
   the failing assertion and frozen evidence in the callable-leaf audit.
 - **Preserve borrowed list field arguments across LLVM callbacks:** a callback
   replaces the field before an explicitly borrowing free function reads its
   list parameter. Native passes; accepted and candidate LLVM fail the same
-  assertion. Keep the [frozen reproducer and logs](../meh-docs/audits/mld-borrowed-list-read-trial-2026-11-07.md)
+  assertion. Keep the [frozen reproducer and logs](../meh-docs/compiler-status.md)
   and the separate consuming-call and implicit-method controls intact.
 - **Prove addend targets before narrowing retention:** conservative addends
   retain all eligible selected atoms and explain the small programme's extra
@@ -386,7 +386,7 @@ and binary size with LLVM where relevant.
 ### Memory side-task
 
 - **Measure allocation sizes, types and lifetimes at the live peak:** the
-  [payload probe](../meh-docs/audits/memory-live-payload-2026-11-07.md)
+  [payload probe](../meh-docs/compiler-status.md)
   splits 610.2 MiB compiler-check capacity into 373.5 MiB payload, 112.6 MiB headers
   and 124.2 MiB rounding across 7.4 million live allocations. Rank fewer live
   objects, earlier intermediate release and additional aligned size classes
@@ -410,22 +410,22 @@ and binary size with LLVM where relevant.
   root rather than the literal `/stdlib/` path component. Renaming an isolated
   stdlib snapshot retains otherwise unused implementations and enlarges Linux
   mld. Preserve the matched-path timing and output controls in the
-  [SHA/linker audit](../meh-docs/audits/mld-sha256-2026-11-09.md).
+  [SHA/linker audit](../meh-docs/compiler-status.md).
 
 - Reconcile unused `meh_profile_install` and `meh_profile_disable` declarations
   with the non-debug IR anonymisation assertion. The assertion fails identically
   before and after the owned-assembly dependency fix; retain its strict check
-  and the [SHA/linker audit](../meh-docs/audits/mld-sha256-2026-11-09.md) evidence.
+  and the [SHA/linker audit](../meh-docs/compiler-status.md) evidence.
 
 - Repair LLVM's undefined final-index IR after body-step loops and its signed
   affine wrapping failure for `i + INT64_MAX`. Keep the independent native
   oracles and unchanged optimisation controls from the
-  [scalar audit](../meh-docs/audits/amd64-scalar-2026-11-08.md).
+  [scalar audit](../meh-docs/compiler-status.md).
 
 - Diagnose native self-build sensitivity to the first source file's imports and
   the auxiliary LLVM self-build's aggregate/pointer mismatch. Preserve the
   established source order meanwhile; see the
-  [scalar pipeline build observations](../meh-docs/audits/amd64-scalar-pipeline-2026-11-05.md#build-observations).
+  [scalar pipeline build observations](../meh-docs/compiler-status.md).
 
 - Diagnose or declare managed runtime references in plain freestanding LLVM IR;
   unreachable string locals currently produce undeclared `strRelease` calls.
