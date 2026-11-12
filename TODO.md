@@ -20,8 +20,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
   and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
   with addressable local layouts and borrowed/multiple record results,
-  SysV argument/result classification, public record call ABIs and minimal heap semantics,
-  then runtime startup, indirect/foreign calls and owned values/modules,
+  public record export ABIs and minimal heap semantics. Extend the bounded
+  [SysV foreign data-record calls](../meh-docs/audits/amd64-sysv-records-2026-11-12/README.md)
+  to hosted linkage and general signatures,
+  then runtime startup, indirect calls and owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
   covers entry, local calls and static ELF writing; imports and full runtime/provider

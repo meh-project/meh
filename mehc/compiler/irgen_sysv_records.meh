@@ -1,0 +1,148 @@
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	fn sysVRecordSignature(sig:FnSig) bool
+	{
+		if !SysVAMD64(self.targetTriple) or sig == nil or sig.rawMehABI or sig.abiSymbol != "" or len(sig.resultNames) > 1 { ret false }
+		found = false
+		for name = sig.paramNames
+		{
+			_, type = splitNameType(name); t = self.typeFromTypeName(type)
+			if isVariadicParam(type) or t.kind == TK.Interface or t.kind == TK.Tuple { ret false }
+			if self.isPlainStruct(t)
+			{
+				if !SysVDataRecord(t,self.structs) { ret false }; found = true
+			}
+		}
+		for name = sig.resultNames
+		{
+			t = self.typeFromTypeName(name)
+			if t.kind == TK.Interface or t.kind == TK.Tuple { ret false }
+			if self.isPlainStruct(t)
+			{
+				if !SysVDataRecord(t,self.structs) { ret false }; found = true
+			}
+		}
+		ret found
+	}
+	fn sysVParameters(sig:FnSig) []SType
+	{
+		out = new([]SType)
+		for name = sig.paramNames { _, type = splitNameType(name); append(out,self.typeFromTypeName(type)) }
+		ret out
+	}
+	fn sysVResult(sig:FnSig) SType
+	{
+		if len(sig.resultNames) == 0 { ret makeType(TK.Void) }
+		ret self.typeFromTypeName(sig.resultNames[0])
+	}
+	fn sysVWordType(record:SysVRecord,index:int64) string
+	{
+		if record.classes[index] == 2 { ret "double" }
+		bytes = record.layout.size - index * 8; if bytes > 8 { bytes = 8 }
+		ret "i" + (bytes * 8).str()
+	}
+	fn sysVReturnType(t:SType,record:SysVRecord) string
+	{
+		if record == nil { ret self.cScalarResultAttributes(t) + self.cScalarResultType(t) }
+		if record.memory { ret "void" }
+		if len(record.classes) == 1 { ret self.sysVWordType(record,0) }
+		ret "{" + self.sysVWordType(record,0) + ", " + self.sysVWordType(record,1) + "}"
+	}
+	fn sysVRecordDeclaration(n:syntax.Node,sig:FnSig)
+	{
+		parameters = self.sysVParameters(sig); result = self.sysVResult(sig)
+		plan = SysVClassifyCall(parameters,result,self.structs); args = ""
+		if plan.result != nil and plan.result.memory { args = "ptr sret(" + self.libraryCRecordType(result.name) + ") align 8" }
+		for index, t = parameters
+		{
+			a = plan.arguments[index]
+			if a.record == nil { args += self.argSep(args) + self.llvmType(t); continue }
+			if a.stackOffset >= 0 { args += self.argSep(args) + "ptr byval(" + self.libraryCRecordType(t.name) + ") align 8"; continue }
+			for word, _ = a.record.classes { args += self.argSep(args) + self.sysVWordType(a.record,word) }
+		}
+		append(self.externDecls,"declare " + self.sysVReturnType(result,plan.result) + " @" + self.bridgeExternName(n.text) + "(" + args + ")")
+	}
+	fn sysVBuffer(bytes:int64,stable:bool,ownership:CCallOwnership) string
+	{
+		// Only buffers whose addresses cross C calls need callback-stable storage.
+		if self.usesCoro and stable { ret self.cRawBuffer(bytes.str(),false,ownership) }
+		out = self.temp(); self.emit("  " + out + " = alloca [" + bytes.str() + " x i8], align 8"); ret out
+	}
+	fn sysVWordAddress(buffer:string,index:int64) string
+	{
+		if index == 0 { ret buffer }
+		out = self.temp(); self.emit("  " + out + " = getelementptr i8, ptr " + buffer + ", i64 " + (index * 8).str()); ret out
+	}
+	fn genSysVRecordCall(n:syntax.Node,name:string,sig:FnSig) ExprValue
+	{
+		parameters = self.sysVParameters(sig); result = self.sysVResult(sig)
+		plan = SysVClassifyCall(parameters,result,self.structs)
+		ownership = new CCallOwnership; args = ""; output = ""
+		if plan.result != nil
+		{
+			output = self.sysVBuffer((plan.result.layout.size + 7) / 8 * 8,plan.result.memory,ownership)
+			if plan.result.memory { args = "ptr sret(" + self.libraryCRecordType(result.name) + ") align 8 " + output }
+		}
+		for index, node = n.parts
+		{
+			value = self.prepareCArgument(self.genExpr(node),parameters[index],index,sig,ownership)
+			a = plan.arguments[index]
+			if a.record == nil
+			{
+				if value.typ.kind == TK.Str or value.typ.kind == TK.Err { args += self.argSep(args) + "ptr " + self.cStringData(value) }
+				else { args += self.argSep(args) + self.llvmType(value.typ) + " " + value.value }
+				continue
+			}
+			bytes = (a.record.layout.size + 7) / 8 * 8
+			buffer = self.sysVBuffer(bytes,a.stackOffset >= 0,ownership)
+			self.emit("  store [" + bytes.str() + " x i8] zeroinitializer, ptr " + buffer + ", align 8")
+			packed = self.temp(); self.libraryRecordToC(value.typ,value.value,packed,false)
+			self.emit("  store " + self.libraryCRecordType(value.typ.name) + " " + packed + ", ptr " + buffer + ", align 8")
+			if a.stackOffset >= 0 { args += self.argSep(args) + "ptr byval(" + self.libraryCRecordType(value.typ.name) + ") align 8 " + buffer; continue }
+			for word, _ = a.record.classes
+			{
+				type = self.sysVWordType(a.record,word); address = self.sysVWordAddress(buffer,word)
+				part = self.temp(); self.emit("  " + part + " = load " + type + ", ptr " + address + ", align 8")
+				args += self.argSep(args) + type + " " + part
+			}
+		}
+		type = self.sysVReturnType(result,plan.result); value = self.temp(); prefix = ""
+		if type != "void" { prefix = value + " = " }
+		self.emit("  " + prefix + "call " + type + " @" + self.bridgeExternName(name) + "(" + args + ")")
+		if plan.result != nil
+		{
+			if !plan.result.memory
+			{
+				for word, _ = plan.result.classes
+				{
+					part = value; wordType = self.sysVWordType(plan.result,word)
+					if len(plan.result.classes) > 1 { part = self.temp(); self.emit("  " + part + " = extractvalue " + type + " " + value + ", " + word.str()) }
+					address = self.sysVWordAddress(output,word); self.emit("  store " + wordType + " " + part + ", ptr " + address + ", align 8")
+				}
+			}
+			if !self.runtimeBasic or CRecordHasNestedFields(self.structs[result.name],self.structs)
+			{
+				packed = self.temp(); self.emit("  " + packed + " = load " + self.libraryCRecordType(result.name) + ", ptr " + output + ", align 8")
+				if self.runtimeBasic { output = self.basicRecordFromC(result,packed) }
+				else
+				{
+					conversions = new([]string); output = self.libraryRecordFromC(result,packed,self.temp(),conversions,false)
+					for line = conversions { self.emit(line) }
+				}
+			}
+			v = new ExprValue(output,result); v.owned = true; ret self.finishCCall(v,sig,ownership)
+		}
+		if result.kind == TK.Void { ret self.finishCCall(new ExprValue("0",result),sig,ownership) }
+		if (result.kind == TK.Int or result.kind == TK.UInt) and self.cScalarResultType(result) != self.llvmType(result)
+		{
+			wide = self.temp(); op = "zext"; if result.kind == TK.Int { op = "sext" }
+			self.emit("  " + wide + " = " + op + " " + self.cScalarResultType(result) + " " + value + " to " + self.llvmType(result)); value = wide
+		}
+		if result.kind == TK.Str or result.kind == TK.Err { value = self.wrapCString(value,result) }
+		v = new ExprValue(value,result); if self.isManaged(result) or result.kind == TK.Err { v.owned = true }
+		ret self.finishCCall(v,sig,ownership)
+	}
+}

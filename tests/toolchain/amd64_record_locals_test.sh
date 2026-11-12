@@ -18,9 +18,11 @@ sed 's/__meh_heap_start = [.]\;//; s/__meh_heap_end = [.]\;//' "$root/tests/tool
 cat > "$work/linker" <<'LINK'
 #!/bin/sh
 for argument; do case "$argument" in */mehc-native.o) cp "$argument" "$AMD64_RECORD_OBJECT";; esac; done
+if [ -n "${AMD64_RECORD_FOREIGN_PROVIDER:-}" ]; then set -- "$@" "$AMD64_RECORD_FOREIGN_PROVIDER"; fi
 exec "$AMD64_RECORD_LINKER" "$@"
 LINK
 chmod +x "$work/linker"
+run "$clang" --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -O2 -c "$fixture/foreign-provider.c" -o "$work/foreign-provider.o"
 cat > "$work/deny/bin/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_RECORD_TOOL_LOG"
@@ -32,6 +34,10 @@ export AMD64_RECORD_LINKER="$linker" AMD64_RECORD_TOOL_LOG="$work/tools.log" MEH
 build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
 execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
 driver() {
+ if [ "$(basename "$2")" = foreign-driver.c ]; then
+  cat "$fixture/foreign-provider.c" "$2" > "$work/foreign-driver.c"
+  set -- "$1" "$work/foreign-driver.c"
+ fi
  if [ "$record_provider" = minimal ]; then
   cat "$fixture/minimal-provider.c" "$2" > "$work/driver-source.c"
   set -- "$1" "$work/driver-source.c"
@@ -42,7 +48,9 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow foreign; do
+  unset AMD64_RECORD_FOREIGN_PROVIDER
+  if [ "$corpus" = foreign ]; then export AMD64_RECORD_FOREIGN_PROVIDER="$work/foreign-provider.o"; fi
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -52,6 +60,7 @@ for pipeline in legacy local registers; do
   cp "$work/command.log" "$work/$pipeline-$corpus-driver.log"
  done
 done
+unset AMD64_RECORD_FOREIGN_PROVIDER
 export AMD64_RECORD_OBJECT="$work/control.o"
 rejections=0
 reject() {
@@ -175,10 +184,10 @@ reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   modes=basic
-  case "$corpus" in nested|arguments|nested-arguments) modes='basic minimal';; esac
+  case "$corpus" in nested|arguments|nested-arguments|foreign) modes='basic minimal';; esac
   for reference_runtime in $modes; do
    stem="$work/llvm/$reference_runtime/$corpus"
    run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$stem.ll"
@@ -200,5 +209,15 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
    fi
   done
  done
+fi
+# Optional hosted control uses the production provider/link pipeline.
+if [ -n "${AMD64_HOSTED_LLVM_RUNNER:-}" ]; then
+ mkdir -p "$work/hosted"
+ sed '/^@asm none\/amd64 /d' "$fixture/foreign.meh" > "$work/hosted/main.meh"
+ printf '\nextern fn exit(code:int64)\nfn main() { exit(KernelMain()) }\n' >> "$work/hosted/main.meh"
+ cp "$fixture/foreign-provider.c" "$work/hosted/provider.c"
+ run env MEH_BACKEND=llvm "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --static-runtime --static-stdlib --runtime full --strip never --force -o "$work/hosted-control"
+ run "$AMD64_HOSTED_LLVM_RUNNER" "$work/hosted-control"
+ cp "$work/command.log" "$work/hosted-control-run.log"
 fi
 printf 'Native amd64 records: all pipelines, independent C/LLVM controls, locals, temporaries, fields, scope and rejection controls pass\n'

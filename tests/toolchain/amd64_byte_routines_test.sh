@@ -73,7 +73,7 @@ for declaration in 'memcpy(a:uint64,b:uint64,n:uint32) uint64' 'memmove(a:uint64
  reject 'canonical scalar C signature' --runtime basic
 done
 printf 'extern fn unrelated(a:uint64,b:uint64,n:uint64) uint64\n@asm none/amd64 "start.S"\nfn KernelMain() int64 { ret int64(unrelated(0,0,0)) }\n' > "$work/project/main.meh"
-reject 'direct calls require a local declared scalar function' --runtime basic
+reject 'undefined (symbol|reference).*unrelated' --runtime basic
 printf '@asm none/amd64 "start.S"\n@unsafe fn KernelMain() int64 { ret int64(rawAlloc(1)) }\n' > "$work/project/main.meh"
 reject 'basic freestanding runtime does not provide heap allocation' --runtime basic
 # A local function with a libc spelling retains its analysed source target.
