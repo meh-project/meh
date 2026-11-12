@@ -12,9 +12,10 @@ trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_division"
 mkdir -p "$work/project" "$work/deny"
-cp "$fixture/main.meh" "$fixture/trap.S" "$work/project/"
+cp "$fixture/main.meh" "$work/project/"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" "$work/project/"
 sed 's/mehfn.KernelMain/mehfn.division.KernelMain/' "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" > "$work/project/start.S"
+cp "$work/project/start.S" "$work/normal-start.S"
 ruby - "$fixture/main.meh" "$fixture/driver.c" "$work/driver.c" <<'RUBY'
 name=nil;lines=[]
 File.readlines(ARGV[0]).each_with_index do |line,index|
@@ -42,22 +43,43 @@ driver() {
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/driver.c" "$1" -o "$work/check"; run "$work/check"; fi
 }
 execute() {
- if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi
+ expected=${1:-0}; result=0
+ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf" > "$work/command.log" 2>&1 || result=$?
+ else "$work/kernel.elf" > "$work/command.log" 2>&1 || result=$?; fi
+ if [ "$result" != "$expected" ]; then cat "$work/command.log" >&2; printf 'Expected exit %s, got %s\n' "$expected" "$result" >&2; exit 1; fi
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
  for mode in basic minimal; do
   export AMD64_DIVISION_OBJECT="$work/$pipeline-$mode.o"
   run build "$mode"; execute; driver "$AMD64_DIVISION_OBJECT"
+  # The native fallback works without assembly or C diagnostic providers.
+  sed 's/mehfn.division.KernelMain/mehfn.division.LiteralZero/' "$work/normal-start.S" > "$work/project/start.S"
+  run build "$mode"; execute 132
+  # A strong explicitly supplied assembly provider supersedes the fallback.
+  { printf '@asm none/amd64 "trap.S"\n'; cat "$fixture/main.meh"; } > "$work/project/main.meh"
+  cp "$fixture/trap.S" "$work/project/trap.S"
+  run build "$mode"; execute 86
+  cp "$fixture/main.meh" "$work/project/main.meh"; rm "$work/project/trap.S"
+  cp "$work/normal-start.S" "$work/project/start.S"
  done
 done
 test ! -s "$work/tools.log"
-# Missing providers and unsupported runtime modes must preserve prior output.
+# Include the generated fatal callee's return address in the stack bound.
+stress() {
+ printf '@mod division\n@asm none/amd64 "start.S"\nfn KernelMain(a:int64,b:int64) int64 {\n' > "$work/project/main.meh"
+ index=0
+ while [ "$index" -lt "$1" ]; do printf 'value%s:int64 = %s\n' "$index" "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+ printf 'ret a / b }\n' >> "$work/project/main.meh"
+}
+stress 26; run build minimal
 cp "$work/kernel.elf" "$work/expected.elf"
-printf '.text\n' > "$work/project/trap.S"
+stress 27
 if build minimal > "$work/reject.log" 2>&1; then exit 1; fi
-grep -Fq 'undefined symbol: mehfn.divZero' "$work/reject.log"; cmp "$work/expected.elf" "$work/kernel.elf"
-cp "$fixture/trap.S" "$work/project/trap.S"
+grep -Fq 'scalar stack bound' "$work/reject.log"; cmp "$work/expected.elf" "$work/kernel.elf"
+cp "$fixture/main.meh" "$work/project/main.meh"
+# Unsupported runtime modes must preserve prior output.
+cp "$work/kernel.elf" "$work/expected.elf"
 if build none > "$work/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'checked integer division requires native runtime diagnostics' "$work/reject.log"; cmp "$work/expected.elf" "$work/kernel.elf"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
@@ -76,4 +98,4 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
 else
  printf 'LLVM comparison not run: set AMD64_RAW_OPT and AMD64_RAW_LLC\n'
 fi
-printf 'Native amd64 checked division/remainder: three pipelines, basic/minimal providers and direct C ABI controls pass\n'
+printf 'Native amd64 division: three pipelines, automatic fatal providers, strong C/assembly overrides and stack bounds pass\n'
