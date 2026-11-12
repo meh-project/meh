@@ -42,7 +42,6 @@ trials until native providers and compiler self-hosting pass their gates.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
-  including checked raw-lane tuple results,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate,
   shift/rotate, scalar SSE2, integer-product and register bit-scan/byte-swap families.

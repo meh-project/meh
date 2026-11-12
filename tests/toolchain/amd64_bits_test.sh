@@ -15,9 +15,10 @@ ruby - "$work/project/main.meh" <<'RUBY'
 operations={'Add'=>'Add','Sub'=>'Sub','Mul'=>'Mul','Div'=>'Div','Rem'=>'Rem','Shl'=>'Shl','Shr'=>'Shr','Min'=>'Min','Max'=>'Max','SatAdd'=>'AddSaturating','SatSub'=>'SubSaturating','SatMul'=>'MulSaturating'}
 rows=[]
 [8,16,32,64].each{|width|operations.each{|name,raw|rows << "@unsafe fn #{name}#{width}(a:uint64,b:uint64) uint64 { ret raw#{raw}#{width}(a,b) }"}}
+[8,16,32,64].each{|width|%w[Add Sub Mul Div Rem Shl Shr].each{|op|rows << "@unsafe fn Check#{op}#{width}(a:uint64,b:uint64,part:uint64) uint64 { value,failed=raw#{op}Checked#{width}(a,b); if part != 0 { ret uint64(failed) }; ret value }"}}
 File.open(ARGV[0],'a'){|f|f.write("\n"+rows.join("\n")+"\n")}
 RUBY
-cat "$fixture/crc.c" "$fixture/binary.c" "$fixture/driver.c" > "$work/native-driver.c"
+cat "$fixture/crc.c" "$fixture/binary.c" "$fixture/checked.c" "$fixture/driver.c" > "$work/native-driver.c"
 cat > "$work/deny/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_BITS_TOOL_LOG"
@@ -61,4 +62,4 @@ if [ "${AMD64_BITS_ARM_CONTROL:-0}" = 1 ]; then
 fi
 if "$compiler" check "$root/tests/reject/raw_ctz_float.meh" --stdlib "$stdlib" > "$work/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'rawCtz64() requires an integer value' "$work/reject.log"
-printf 'Native amd64 unary/binary lanes and CRC: all pipelines and independent C controls pass\n'
+printf 'Native amd64 unary/binary/checked lanes and CRC: all pipelines and independent C controls pass\n'
