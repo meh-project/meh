@@ -37,7 +37,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -57,7 +57,7 @@ reject() {
  cmp "$work/expected" "$work/kernel.elf"
  rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
-for field in 'value:string' 'value:Pair'; do
+for field in 'value:string' 'value:[]int64'; do
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { _ = (new Bad); ret 0 }\n' "$field" > "$work/project/main.meh"
  reject 'record fields require|plain scalar or nested aggregate'
 done
@@ -79,7 +79,7 @@ for types in int8:int64 uint16:uint64 float32:float64; do
   reject 'field .* requires|cannot assign'
  done
 done
-for field in 'value:string' 'value:Pair'; do
+for field in 'value:string' 'value:[]int64'; do
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { %s }\nfn KernelMain() int64 { p = new Bad; ret 0 }\n' "$field" > "$work/project/main.meh"
  reject 'record fields require|plain scalar or nested aggregate' --runtime basic
 done
@@ -109,7 +109,7 @@ printf '}\nfn KernelMain() int64 { ret int64((new Wide) == (new Wide)) }\n' >> "
 reject 'expression exceeds the scalar frame bound'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn KernelMain() int64 { ret int64((new Pair) == (new Other)) }\n' > "$work/project/main.meh"
 reject 'same plain type|cannot compare|incompatible'
-printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Bad { value:Pair }\nfn KernelMain() int64 { ret int64((new Bad) == (new Bad)) }\n' > "$work/project/main.meh"
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:string }\nstruct Bad { value:Pair }\nfn KernelMain() int64 { ret int64((new Bad) == (new Bad)) }\n' > "$work/project/main.meh"
 reject 'record fields require|plain scalar or nested aggregate'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn KernelMain() int64 { ret int64((new Pair) == (new Pair)) }\n' > "$work/project/main.meh"
 reject 'supported analysed scalar|analysed supported scalar' --runtime minimal
@@ -125,12 +125,25 @@ for pair in 'new Pair{x:7}|5' '5|new Pair{x:7}' 'new Pair{x:7}|new Other{x:9}'; 
  printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Other { x:int64 }\nfn Mixed(flag:bool) int64 { if flag { p = %s } else { p = %s }; _ = p; ret 0 }\nfn KernelMain() int64 { ret Mixed(false) }\n' "$first" "$second" > "$work/project/main.meh"
  reject 'incompatible branch declaration'
 done
+for field in 'value:string' 'value:[]int64'; do
+ printf '@asm none/amd64 "start.S"\nstruct Inner { %s }\nstruct Outer { inner:Inner }\nfn KernelMain() int64 { p = new Outer; ret 0 }\n' "$field" > "$work/project/main.meh"
+ reject 'record fields require|plain scalar or nested aggregate'
+done
+printf '@asm none/amd64 "start.S"\nstruct Cycle { value:Cycle }\nfn KernelMain() int64 { p:Cycle; ret 0 }\n' > "$work/project/main.meh"
+reject 'recursive record layout|recursively contains itself'
+printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 16 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nstruct Outer { left:Wide; right:Wide }\nfn KernelMain() int64 { p = new Outer; ret 0 }\n' >> "$work/project/main.meh"
+reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
+  # LLVM nested records need minimal allocator declarations. The common C
+  # driver provides that runtime ABI; no record semantics are adapted.
+  reference_runtime=basic; if [ "$corpus" = nested ]; then reference_runtime=minimal; fi
+  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
   run "$AMD64_RAW_LLC" -filetype=obj -relocation-model=pic "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
   source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi

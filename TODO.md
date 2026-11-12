@@ -17,8 +17,9 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Bring native amd64 to the release-build independence of native Darwin ARM64:
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
-  Extend [basic records and value equality](../meh-docs/audits/amd64-record-equality-2026-11-10/README.md)
-  with nested records, aggregate-valued temporaries, record call ABIs and minimal heap semantics,
+  Extend [nested record locals and constructor projections](../meh-docs/audits/amd64-nested-records-2026-11-12/README.md)
+  with addressable layouts, general aggregate-valued expressions, SysV
+  argument/result classification, record call ABIs and minimal heap semantics,
   then runtime startup, indirect/foreign calls and owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. The [first executable slice](../meh-docs/audits/amd64-native-executable-2026-11-09/README.md)
@@ -41,6 +42,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Complete checked dynamic integer division/remainder diagnostics for native
   amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
   minimal/freestanding diagnostic-provider linkage.
+- Repair LLVM basic-mode nested-record allocation declarations. The
+  [nested-record audit](../meh-docs/audits/amd64-nested-records-2026-11-12/README.md)
+  retains the undefined `mehfn.runtimeRawAlloc` reproducer; minimal-mode LLVM
+  controls pass with a matching allocator provider.
 - Extend bounded amd64 scalar objects with recursive/indirect/foreign calls,
   general argument/result ABIs, aggregates, ownership, cancellation and coroutine
   growth/suspension. Complete runtime/library ABIs.
