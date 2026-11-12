@@ -20,7 +20,7 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
   and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
   beyond [bounded flat addressable locals](../meh-docs/audits/amd64-record-addresses-2026-11-12/README.md)
-  to addressable nested records and narrow integers, parameter/temporary
+  to addressable nested records, parameter/temporary
   address lifetimes, borrowed/multiple record results, public record exports
   and minimal heap semantics. Extend the bounded
   [SysV foreign data-record calls](../meh-docs/audits/amd64-sysv-records-2026-11-12/README.md)
@@ -34,6 +34,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
+- Preserve owned C record-result address identity when initialising an
+  addressed basic local. A direct sret-provider probe returns 1 natively and
+  0 with LLVM because native clones the owned result buffer instead of
+  transferring it; see the [transport audit](../meh-docs/audits/amd64-narrow-addresses-2026-11-12/README.md).
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
@@ -128,7 +132,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Attribute the small pooled forced-build wall-cost signal in the
   [native owned-result checkpoint](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
   before final compiler-performance acceptance; its twenty-one-pair follow-up
-  is neutral, while the pooled wall interval remains above parity.
+  is neutral, while the pooled wall interval remains above parity. Recheck the
+  [narrow-record transport trial](../meh-docs/audits/amd64-narrow-addresses-2026-11-12/README.md)
+  alongside it: pooled wall is +0.28%, with an interval touching parity and a
+  neutral follow-up median; timing resolution leaves that signal unresolved.
 
 ## Performance follow-up
 

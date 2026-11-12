@@ -24,6 +24,7 @@ LINK
 chmod +x "$work/linker"
 run "$clang" --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -O2 -c "$fixture/foreign-provider.c" -o "$work/foreign-provider.o"
 run "$clang" --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -O2 -c "$fixture/addresses-provider.c" -o "$work/addresses-provider.o"
+run "$clang" --target=x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -O2 -c "$fixture/addresses-narrow-provider.c" -o "$work/addresses-narrow-provider.o"
 cat > "$work/deny/bin/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_RECORD_TOOL_LOG"
@@ -36,7 +37,7 @@ build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "
 execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
 driver() {
  case "$(basename "$2")" in
-  foreign-driver.c|addresses-driver.c)
+  foreign-driver.c|addresses-driver.c|addresses-narrow-driver.c)
    corpus_driver=$(basename "$2" -driver.c)
    cat "$fixture/$corpus_driver-provider.c" "$2" > "$work/$corpus_driver-driver.c"
    set -- "$1" "$work/$corpus_driver-driver.c"
@@ -52,9 +53,9 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow foreign addresses; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow foreign addresses addresses-narrow; do
   unset AMD64_RECORD_FOREIGN_PROVIDER
-  case "$corpus" in foreign|addresses) export AMD64_RECORD_FOREIGN_PROVIDER="$work/$corpus-provider.o";; esac
+  case "$corpus" in foreign|addresses|addresses-narrow) export AMD64_RECORD_FOREIGN_PROVIDER="$work/$corpus-provider.o";; esac
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -196,10 +197,6 @@ struct Outer { pair:Pair }"
  printf '@asm none/amd64 "start.S"\n%s\n%s\nfn KernelMain() int64 { ret 0 }\n' "$source" "$body" > "$work/project/main.meh"
  reject 'rawAddr requires a flat record local'
 done
-for field in int8 uint8 int16 uint16 int32 uint32; do
- printf '@asm none/amd64 "start.S"\nstruct Small { value:%s }\n@unsafe fn KernelMain() int64 { p = new Small; ret int64(rawAddr(p)) }\n' "$field" > "$work/project/main.meh"
- reject 'addressable record integers currently require 64-bit storage'
-done
 printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
 index=0; while [ "$index" -lt 16 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
 printf '}\n@unsafe fn KernelMain() int64 { p = new Wide; ret int64(rawAddr(p)) }\n' >> "$work/project/main.meh"
@@ -207,7 +204,7 @@ reject 'addressable record storage exceeds the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign addresses; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign addresses addresses-narrow; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   modes=basic
   case "$corpus" in nested|arguments|nested-arguments|foreign) modes='basic minimal';; esac
@@ -223,7 +220,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
    record_provider=none; if [ "$reference_runtime" = minimal ]; then record_provider=minimal; fi
    driver "$stem.o" "$source"
    cp "$work/command.log" "$work/llvm-$reference_runtime-$corpus-driver.log"
-   if [ "$corpus" = basic-results ] || [ "$corpus" = addresses ]; then
+   if [ "$corpus" = basic-results ] || [ "$corpus" = addresses ] || [ "$corpus" = addresses-narrow ]; then
     # Keep forwarding calls intact: optimisation must not hide frame escapes.
     run "$AMD64_RAW_OPT" -passes=verify "$stem.ll" -o "$stem-unoptimised.bc"
     run "$AMD64_RAW_LLC" -O0 -filetype=obj -relocation-model=pic "$stem-unoptimised.bc" -o "$stem-unoptimised.o"
