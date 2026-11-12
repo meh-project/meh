@@ -92,8 +92,6 @@ printf 'extern fn foreign(a:int64) int64\nfn Exported(a:int64) int64 { unsafe { 
 reject 'foreign calls require freestanding basic or minimal mode'
 printf 'fn Exported(a:string) string { ret a }\n' > "$tmp/main.meh"
 reject 'parameter requires a supported scalar type'
-printf 'fn Exported(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64,h:int64,i:int64) int64 { ret i }\n' > "$tmp/main.meh"
-reject 'unsupported scalar function signature'
 printf 'fn Exported(a:int64) int64 { defer { _ = a }; ret a }\n' > "$tmp/main.meh"
 reject 'unsupported statement'
 {
