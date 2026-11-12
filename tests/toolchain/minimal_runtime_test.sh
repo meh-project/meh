@@ -3,7 +3,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${MEH_COMPILER:-$root/mehc/mehc}
-tmpd=$(mktemp -d)
+tmpd=$(mktemp -d "${TMPDIR:-/tmp}/meh-minimal-runtime.XXXXXX")
 trap 'rm -rf "$tmpd"' EXIT HUP INT TERM
 
 fail()
@@ -72,6 +72,8 @@ grep -q 'call void @mehfn.retain' "$tmpd/minimal.ll" || fail "class retain lower
 grep -q 'call void @mehfn.release' "$tmpd/minimal.ll" || fail "class release lowering missing"
 grep -q '@Counter_dealloc' "$tmpd/minimal.ll" || fail "class deallocator lowering missing"
 grep -q '@Point_dealloc' "$tmpd/minimal.ll" || fail "plain struct deallocator lowering missing"
+"$llvm_opt" --passes=verify -disable-output "$tmpd/minimal.ll" \
+	|| fail "minimal object IR failed independent verification"
 if grep -q 'mehfn.weak' "$tmpd/minimal.ll"; then
 	fail "minimal object IR depends on weak-reference hooks"
 fi
@@ -83,6 +85,10 @@ MEH_CACHE_DIR="$tmpd/build-cache" "$compiler" build "$fixture" --stdlib "$root/s
 	|| fail "could not link minimal object fixture"
 [ -z "$("$llvm_nm" --undefined-only "$tmpd/minimal.elf")" ] \
 	|| fail "minimal object ELF has undefined symbols"
+for symbol in divZero nilDeref; do
+	"$llvm_nm" --defined-only "$tmpd/minimal.elf" | grep -q "mehfn.$symbol" \
+		|| fail "minimal runtime lacks $symbol diagnostic"
+done
 "$llvm_objdump" -d "$tmpd/minimal.elf" >"$tmpd/minimal.dis"
 grep -q 'ldaxr' "$tmpd/minimal.dis" || fail "minimal runtime retain/release is not atomic"
 grep -q 'stlxr' "$tmpd/minimal.dis" || fail "minimal runtime retain/release lacks atomic stores"

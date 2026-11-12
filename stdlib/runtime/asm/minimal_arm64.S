@@ -140,6 +140,14 @@ mehfn.release:
 3:
 	ret
 
+	// Minimal diagnostics share the existing fatal halt. Location arguments
+	// are accepted by the ABI but require no hosted output facilities.
+	.global mehfn.divZero
+	.type mehfn.divZero, %function
+mehfn.divZero:
+	.global mehfn.nilDeref
+	.type mehfn.nilDeref, %function
+mehfn.nilDeref:
 	.global mehfn.runtimeAbort
 	.type mehfn.runtimeAbort, %function
 mehfn.runtimeAbort:
