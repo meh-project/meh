@@ -19,8 +19,10 @@ performance acceptance, with fresh matching providers and unchanged installed to
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
   Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
   and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
-  with addressable local layouts and borrowed/multiple record results,
-  public record export ABIs and minimal heap semantics. Extend the bounded
+  beyond [bounded flat addressable locals](../meh-docs/audits/amd64-record-addresses-2026-11-12/README.md)
+  to addressable nested records and narrow integers, parameter/temporary
+  address lifetimes, borrowed/multiple record results, public record exports
+  and minimal heap semantics. Extend the bounded
   [SysV foreign data-record calls](../meh-docs/audits/amd64-sysv-records-2026-11-12/README.md)
   to hosted linkage and general signatures,
   then runtime startup, indirect calls and owned values/modules,
