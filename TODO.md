@@ -69,9 +69,7 @@ trials until native providers and compiler self-hosting pass their gates.
   sanitiser contracts, library/foreign boundaries and three fresh self-hosting
   generations with the established second/third fixpoint comparison.
 - Complete local Darwin ARM64/Rosetta acceptance, matching Linux/BSD hosts and
-  physical Intel execution. Missing hosts are outstanding gates. Repair the
-  existing WASI `meh_current_fp` analysis failure, reproduced by the control and
-  candidate in the runtime-foundations audit. Verify WASI and
+  physical Intel execution. Missing hosts are outstanding gates. Verify WASI and
   LLVM-free POOKA/ENCL separately. Update support/tool documentation and remove
   the wishlist item only after its replacement and acceptance are complete.
 
