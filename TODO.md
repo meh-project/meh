@@ -42,10 +42,12 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Complete checked dynamic integer division/remainder diagnostics for native
   amd64. Resolve the baseline minimal-runtime `nilDeref` IR failure and validate
   minimal/freestanding diagnostic-provider linkage.
-- Repair LLVM basic-mode nested-record allocation declarations. The
-  [nested-record audit](../meh-docs/audits/amd64-nested-records-2026-11-12/README.md)
-  retains the undefined `mehfn.runtimeRawAlloc` reproducer; minimal-mode LLVM
-  controls pass with a matching allocator provider.
+- Complete owned aggregate-result storage for heap-free basic mode. Nested
+  owned results are rejected until caller-owned result storage is implemented.
+  The [basic-record audit](../meh-docs/audits/llvm-basic-records-2026-11-12/README.md)
+  also retains the preceding flat-result lifetime failure: a C caller's stack
+  clobber overwrites the returned record. The existing Arm64 fixture only
+  establishes heap-free IR and linking; it does not validate returned values.
 - Extend bounded amd64 scalar objects with recursive/indirect/foreign calls,
   general argument/result ABIs, aggregates, ownership, cancellation and coroutine
   growth/suspension. Complete runtime/library ABIs.

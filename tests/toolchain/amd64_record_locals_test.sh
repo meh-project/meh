@@ -10,6 +10,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_record_locals"
+record_provider=none
 mkdir -p "$work/project" "$work/deny/bin"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$work/project/"
 # Record values use frame homes and need no heap symbols or runtime provider.
@@ -31,7 +32,7 @@ export AMD64_RECORD_LINKER="$linker" AMD64_RECORD_TOOL_LOG="$work/tools.log" MEH
 build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
 execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
 driver() {
- if [ "$corpus" = nested ] || [ "$corpus" = arguments ] || [ "$corpus" = nested-arguments ]; then
+ if [ "$record_provider" = minimal ]; then
   cat "$fixture/minimal-provider.c" "$2" > "$work/driver-source.c"
   set -- "$1" "$work/driver-source.c"
  fi
@@ -105,6 +106,10 @@ printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64; y:int64 }\nstruct Inne
 reject 'generated call chain exceeds the scalar stack bound'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair { ret new Pair }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'result requires a supported scalar type'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Make() Outer { ret new Outer }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'cannot return an owned nested record without caller-owned result storage'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Empty() Outer? { ret (nil) }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'return value 1 must be struct Outer, got nil'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@unsafe fn KernelMain() int64 { p = new Pair; ret int64(rawAddr(p)) }\n' > "$work/project/main.meh"
 reject "unsupported raw primitive 'rawAddr'"
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nmut Global:Pair\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
@@ -153,18 +158,24 @@ printf '}\nstruct Outer { left:Wide; right:Wide }\nfn KernelMain() int64 { p = n
 reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
- mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments; do
+ mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments basic-lifetimes; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
-  # LLVM nested records need minimal allocator declarations. The common C
-  # driver provides that runtime ABI; no record semantics are adapted.
-  reference_runtime=basic; if [ "$corpus" = nested ] || [ "$corpus" = arguments ] || [ "$corpus" = nested-arguments ]; then reference_runtime=minimal; fi
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
-  run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
-  run "$AMD64_RAW_LLC" -filetype=obj -relocation-model=pic "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
-  source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi
-  driver "$work/llvm/$corpus.o" "$source"
-  cp "$work/command.log" "$work/llvm-$corpus-driver.log"
+  modes=basic
+  case "$corpus" in nested|arguments|nested-arguments) modes='basic minimal';; esac
+  for reference_runtime in $modes; do
+   stem="$work/llvm/$reference_runtime/$corpus"
+   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$stem.ll"
+   if [ "$reference_runtime" = basic ] && grep -Eq 'runtimeRawAlloc|runtimeRawFree|__meh_heap_' "$stem.ll"; then
+    printf 'Basic record IR depends on heap storage: %s\n' "$corpus" >&2; exit 1
+   fi
+   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$stem.ll" -o "$stem.bc"
+   run "$AMD64_RAW_LLC" -filetype=obj -relocation-model=pic "$stem.bc" -o "$stem.o"
+   source="$fixture/driver.c"; if [ "$corpus" != main ]; then source="$fixture/$corpus-driver.c"; fi
+   record_provider=none; if [ "$reference_runtime" = minimal ]; then record_provider=minimal; fi
+   driver "$stem.o" "$source"
+   cp "$work/command.log" "$work/llvm-$reference_runtime-$corpus-driver.log"
+  done
  done
 fi
 printf 'Native amd64 records: all pipelines, independent C/LLVM controls, locals, temporaries, fields, scope and rejection controls pass\n'
