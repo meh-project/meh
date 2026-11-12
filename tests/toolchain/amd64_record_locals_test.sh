@@ -38,7 +38,7 @@ export AMD64_RECORD_LINKER="$linker" AMD64_RECORD_TOOL_LOG="$work/tools.log" MEH
 build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
 execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
 driver() {
- if [ "$(basename "$2")" = addresses-owned-driver.c ] || [ "$(basename "$2")" = addresses-parameters-driver.c ]; then
+ if [ "$(basename "$2")" = addresses-owned-driver.c ] || [ "$(basename "$2")" = addresses-parameters-driver.c ] || [ "$(basename "$2")" = addresses-temporaries-driver.c ]; then
   run "$linker" -r "$1" "$work/owned-provider.o" -o "$work/owned-driver.o"
   set -- "$work/owned-driver.o" "$2"
  fi
@@ -59,7 +59,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow foreign addresses addresses-narrow addresses-owned addresses-parameters; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow foreign addresses addresses-narrow addresses-owned addresses-parameters addresses-temporaries; do
   unset AMD64_RECORD_FOREIGN_PROVIDER
   case "$corpus" in foreign|addresses|addresses-narrow) export AMD64_RECORD_FOREIGN_PROVIDER="$work/$corpus-provider.o";; esac
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
@@ -146,7 +146,7 @@ for shape in union variant; do
 done
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Empty() Outer? { ret (nil) }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'return value 1 must be struct Outer, got nil'
-printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@unsafe fn KernelMain() int64 { ret int64(rawAddr(new Pair)) }\n' > "$work/project/main.meh"
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\n@unsafe fn KernelMain() int64 { ret int64(rawAddr(new Outer)) }\n' > "$work/project/main.meh"
 reject "rawAddr requires a flat record local"
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nmut Global:Pair\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'module global requires int64, uint64 or bool'
@@ -212,7 +212,7 @@ reject 'addressable record storage exceeds the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign addresses addresses-narrow addresses-owned addresses-parameters; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign addresses addresses-narrow addresses-owned addresses-parameters addresses-temporaries; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   modes=basic
   case "$corpus" in nested|arguments|nested-arguments|foreign) modes='basic minimal';; esac
@@ -228,7 +228,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
    record_provider=none; if [ "$reference_runtime" = minimal ]; then record_provider=minimal; fi
    driver "$stem.o" "$source"
    cp "$work/command.log" "$work/llvm-$reference_runtime-$corpus-driver.log"
-   if [ "$corpus" = basic-results ] || [ "$corpus" = addresses ] || [ "$corpus" = addresses-narrow ] || [ "$corpus" = addresses-owned ] || [ "$corpus" = addresses-parameters ]; then
+   if [ "$corpus" = basic-results ] || [ "$corpus" = addresses ] || [ "$corpus" = addresses-narrow ] || [ "$corpus" = addresses-owned ] || [ "$corpus" = addresses-parameters ] || [ "$corpus" = addresses-temporaries ]; then
     # Keep forwarding calls intact: optimisation must not hide frame escapes.
     run "$AMD64_RAW_OPT" -passes=verify "$stem.ll" -o "$stem-unoptimised.bc"
     run "$AMD64_RAW_LLC" -O0 -filetype=obj -relocation-model=pic "$stem-unoptimised.bc" -o "$stem-unoptimised.o"
