@@ -1,0 +1,125 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+
+// A binding belongs to the lowest lexical scope containing its declaration
+// and uses. Analysed branch aliases therefore keep their hoisted lifetime.
+class AMD64HeapScopes
+{
+	parents:[]int64
+	entries:map[uint64]int64
+	loops:map[uint64]int64
+	owners:map[int64]int64
+	types:map[int64]compiler.SType
+	order:[]int64
+	current:int64
+	loopScope:int64
+	used:bool
+	fn init()
+	{
+		self.parents = [int64(0)]; self.entries = new(map[uint64]int64); self.loops = new(map[uint64]int64)
+		self.owners = new(map[int64]int64); self.types = new(map[int64]compiler.SType); self.order = new([]int64)
+	}
+	fn child(parent:int64) int64 { append(self.parents,parent); ret len(self.parents) - 1 }
+	fn common(first:int64,second:int64) int64
+	{
+		for a = first; a != 0; a = self.parents[a]
+		{
+			for b = second; b != 0; b = self.parents[b] { if a == b { ret a } }
+		}
+		ret 0
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn heapClassType(t:compiler.SType) bool
+	{
+		if self.module == nil or !self.module.minimalRuntime or t == nil or t.kind != compiler.TK.Struct { ret false }
+		info = self.module.analyser.structs[t.name]; ret info != nil and info.isClass
+	}
+	fn heapClassInfo(n:syntax.Node,t:compiler.SType) compiler.StructInfo
+	{
+		if !self.heapClassType(t) { self.fail(n,"heap value requires an analysed class type"); ret nil }
+		info = self.module.analyser.structs[t.name]
+		if len(info.methods) != 0 or info.isUnion or info.isVariant or t.ownership != ""
+		{ self.fail(n,"native heap classes require scalar fields without methods or ownership qualifiers"); ret nil }
+		for field = info.fields
+		{
+			if !amd64LeafType(field.typ) { self.fail(n,"native heap class fields require scalar values"); ret nil }
+		}
+		ret info
+	}
+	fn prepareHeapScopes(function:syntax.Node)
+	{
+		if self.module == nil or !self.module.minimalRuntime { ret }
+		self.heap = new AMD64HeapScopes
+		root = self.heap.child(0); self.heapPlanList(function.tail,root)
+		if !self.heap.used { self.heap = nil; ret }
+		if self.currentFunction.sig.ownership == "manual" { self.fail(function,"native heap classes require automatic ownership"); ret }
+		for identity = self.heap.order { _ = self.heapClassInfo(function,self.heap.types[identity]) }
+	}
+	fn heapPlanList(nodes:[]syntax.Node,scope:int64)
+	{
+		if len(nodes) != 0 { self.heap.entries[amd64RecordAddressKey(nodes[0])] = scope }
+		for n = nodes
+		{
+			self.heapPlanNode(n,scope)
+			if n.kind == syntax.N.Return or n.kind == syntax.N.Break or n.kind == syntax.N.Continue { ret }
+		}
+	}
+	fn heapPlanNode(n:syntax.Node,scope:int64)
+	{
+		binding = self.types.Binding(n)
+		if binding != nil and self.heapClassType(binding.typ) and self.homes[binding.identity] != 0
+		{
+			self.heap.used = true; owner = self.heap.owners[binding.identity]
+			if owner == 0 { append(self.heap.order,binding.identity); self.heap.owners[binding.identity] = scope; self.heap.types[binding.identity] = binding.typ }
+			else { self.heap.owners[binding.identity] = self.heap.common(owner,scope) }
+		}
+		if n.kind == syntax.N.New and self.heapClassType(self.types.Type(n)) { self.heap.used = true }
+		if n.kind == syntax.N.If
+		{
+			for value = n.parts { self.heapPlanNode(value,scope) }
+			if len(n.parts) == 1 and n.parts[0].kind == syntax.N.BoolLit
+			{
+				if n.parts[0].value != 0 { self.heapPlanList(n.extra,self.heap.child(scope)) }
+				else { self.heapPlanList(n.more,self.heap.child(scope)) }; ret
+			}
+			self.heapPlanList(n.extra,self.heap.child(scope)); self.heapPlanList(n.more,self.heap.child(scope)); ret
+		}
+		if n.kind == syntax.N.For
+		{
+			loop = self.heap.child(scope); self.heap.loops[amd64RecordAddressKey(n)] = loop
+			self.heapPlanList(n.parts,loop); for value = n.extra { self.heapPlanNode(value,loop) }
+			if !n.flag and len(n.extra) == 1 and n.extra[0].kind == syntax.N.BoolLit and n.extra[0].value == 0 { ret }
+			self.heapPlanList(n.more,loop); self.heapPlanList(n.tail,self.heap.child(loop)); ret
+		}
+		if n.kind == syntax.N.Block and !n.flag { self.heapPlanList(n.parts,self.heap.child(scope)); ret }
+		for value = n.parts { self.heapPlanNode(value,scope) }
+		for value = n.extra { self.heapPlanNode(value,scope) }
+		for value = n.more { self.heapPlanNode(value,scope) }
+		for value = n.tail { self.heapPlanNode(value,scope) }
+	}
+	fn heapInitialiseScope(scope:int64)
+	{
+		for identity = self.heap.order
+		{
+			if self.heap.owners[identity] == scope { self.immediate(0,0); self.home(amd64.MOVStore,self.homes[identity],0) }
+		}
+	}
+	fn heapCleanupScope(n:syntax.Node,scope:int64)
+	{
+		for identity = self.heap.order
+		{
+			if self.heap.owners[identity] != scope { continue }
+			self.home(amd64.MOVLoad,self.homes[identity],0); self.heapRelease(n,self.heap.types[identity])
+			self.immediate(0,0); self.home(amd64.MOVStore,self.homes[identity],0)
+		}
+	}
+	fn heapCleanupUntil(n:syntax.Node,stop:int64)
+	{
+		for scope = self.heap.current; scope != 0 and scope != stop; scope = self.heap.parents[scope] { self.heapCleanupScope(n,scope) }
+	}
+}

@@ -1,0 +1,166 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+
+fn amd64HeapOwned(n:syntax.Node) bool
+{
+	if n.kind == syntax.N.Group and len(n.parts) == 1 { ret amd64HeapOwned(n.parts[0]) }
+	if n.kind == syntax.N.New or n.kind == syntax.N.NilLit { ret true }
+	ret n.kind == syntax.N.Call and (n.text == "rawWrap" or n.text == "share" or n.text == "move" or n.text == "take")
+}
+
+extend class AMD64LeafCode
+{
+	fn heapTemporary(slot:int64,register:int64)
+	{
+		self.frameMemory(amd64.MOVLoad,-8 * slot,register)
+		self.operations[len(self.operations) - 1].memoryBarrier = true
+	}
+	fn heapFieldOffset(info:compiler.StructInfo,index:int64) int64
+	{
+		offset = int64(4)
+		for i = 0; i <= index; i += 1
+		{
+			size = compiler.CRecordFieldSize(info.fields[i].typ)
+			if offset % size != 0 { offset += size - offset % size }
+			if i == index { ret offset }; offset += size
+		}
+		ret offset
+	}
+	fn heapClassSize(info:compiler.StructInfo) int64
+	{
+		size = int64(4); alignment = int64(4)
+		for i, field = info.fields
+		{
+			width = compiler.CRecordFieldSize(field.typ); size = self.heapFieldOffset(info,i) + width
+			if width > alignment { alignment = width }
+		}
+		if size % alignment != 0 { size += alignment - size % alignment }; ret size
+	}
+	fn heapExpression(n:syntax.Node) bool
+	{
+		if self.module == nil or !self.module.minimalRuntime { ret false }
+		if n.kind == syntax.N.NilLit { self.immediate(0,0); ret true }
+		if n.kind == syntax.N.Member and len(n.parts) == 1 and self.heapClassType(self.types.Type(n.parts[0]))
+		{ self.heapReadField(n); ret true }
+		t = self.types.Type(n); if !self.heapClassType(t) { ret false }
+		if self.heapClassInfo(n,t) == nil { ret true }
+		if n.kind == syntax.N.Name { self.home(amd64.MOVLoad,self.bindingSlot(n),0); ret true }
+		if n.kind == syntax.N.Group and len(n.parts) == 1 { self.expression(n.parts[0]); ret true }
+		if n.kind == syntax.N.New
+		{
+			if len(n.parts) != 0 or n.text != "" { self.fail(n,"native heap constructors require an unpooled class without an initialiser"); ret true }
+			info = self.heapClassInfo(n,t); if info == nil { ret true }
+			self.immediate(7,self.heapClassSize(info)); self.heapCall(n,self.heapProvider(n,"classAlloc"),uint64(1) << 7)
+			if self.error != "" or !self.rawStage(n) { ret true }
+			for index, field = info.fields
+			{
+				self.heapTemporary(self.homeCount + self.depth,11); self.immediate(0,0)
+				self.recordArgumentMemory(amd64.MOVStore,11,self.heapFieldOffset(info,index),field.typ)
+			}
+			self.rawPop(0); ret true
+		}
+		if n.kind == syntax.N.Call and len(n.parts) == 1
+		{
+			if n.text == "rawWrap" and self.types.RawCall(n) { self.expression(n.parts[0]); ret true }
+			if n.text == "share"
+			{
+				self.expression(n.parts[0]); if !amd64HeapOwned(n.parts[0]) { self.heapRetain(n) }; ret true
+			}
+			if n.text == "move" or n.text == "take"
+			{
+				value = n.parts[0]; for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+				if value.kind != syntax.N.Name { self.fail(n,"native class moves require a local binding"); ret true }
+				self.expression(value); self.registers(amd64.MOVReg,11,0); self.immediate(0,0)
+				self.home(amd64.MOVStore,self.bindingSlot(value),0); self.registers(amd64.MOVReg,0,11); ret true
+			}
+		}
+		self.fail(n,"unsupported native heap class expression"); ret true
+	}
+	fn heapNilGuard(n:syntax.Node)
+	{
+		ready = self.label(); self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,5,ready)
+		self.diagnosticCall(n,"nilDeref"); self.mark(ready)
+	}
+	fn heapField(n:syntax.Node) compiler.StructInfo, int64
+	{
+		info = self.heapClassInfo(n,self.types.Type(n.parts[0])); if info == nil { ret nil, -1 }
+		for index, field = info.fields { if field.name == n.text { ret info,index } }
+		self.fail(n,"missing analysed class field"); ret nil, -1
+	}
+	fn heapReadField(n:syntax.Node)
+	{
+		info,index = self.heapField(n); if info == nil { ret }
+		owned = amd64HeapOwned(n.parts[0]); self.expression(n.parts[0]); if self.error != "" { ret }
+		if owned and !self.rawStage(n) { ret }
+		self.heapNilGuard(n); self.registers(amd64.MOVReg,11,0)
+		self.recordArgumentMemory(amd64.MOVLoad,11,self.heapFieldOffset(info,index),info.fields[index].typ)
+		if info.fields[index].typ.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+		if owned
+		{
+			owner = self.homeCount + self.depth; if !self.rawStage(n) { ret }
+			self.heapTemporary(owner,0); self.heapRelease(n,self.types.Type(n.parts[0]))
+			self.rawPop(0); self.rawPop(11)
+		}
+	}
+	fn heapReplace(n:syntax.Node,target:syntax.Node,value:syntax.Node,t:compiler.SType)
+	{
+		if value == nil { self.immediate(0,0) }
+		else { self.expression(value); if !amd64HeapOwned(value) { self.heapRetain(n) } }
+		if self.error != "" or !self.rawStage(n) { ret }
+		slot = self.bindingSlot(target); self.home(amd64.MOVLoad,slot,11); self.home(amd64.MOVStore,slot,0)
+		self.registers(amd64.MOVReg,0,11); self.heapRelease(n,t); self.rawPop(0)
+	}
+	fn heapDeclaration(n:syntax.Node) bool
+	{
+		if self.module == nil or !self.module.minimalRuntime { ret false }
+		if n.text == "_" and len(n.parts) == 1 { ret self.heapDiscard(n.parts[0]) }
+		binding = self.types.Binding(n); if binding == nil or !self.heapClassType(binding.typ) { ret false }
+		if len(n.parts) > 1 { self.fail(n,"class declaration requires a single value"); ret true }
+		value:syntax.Node = nil; if len(n.parts) == 1 { value = n.parts[0] }
+		self.heapReplace(n,n,value,binding.typ); ret true
+	}
+	fn heapDiscard(n:syntax.Node) bool
+	{
+		if self.module == nil or !self.module.minimalRuntime { ret false }
+		if n.kind == syntax.N.Call and n.text == "free" and len(n.parts) == 1 and self.heapClassType(self.types.Type(n.parts[0]))
+		{
+			value = n.parts[0]; for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+			if value.kind != syntax.N.Name and !amd64HeapOwned(value) { self.fail(n,"native class free requires a local owner or owned temporary"); ret true }
+			self.expression(value); self.heapRelease(n,self.types.Type(value))
+			if value.kind == syntax.N.Name { self.immediate(0,0); self.home(amd64.MOVStore,self.bindingSlot(value),0) }; ret true
+		}
+		t = self.types.Type(n); if !self.heapClassType(t) { ret false }
+		self.expression(n); if amd64HeapOwned(n) { self.heapRelease(n,t) }; ret true
+	}
+	fn heapAssignment(n:syntax.Node) bool
+	{
+		if self.module == nil or !self.module.minimalRuntime or (n.kind != syntax.N.Assign and n.kind != syntax.N.Compound) or len(n.parts) != 2 { ret false }
+		left = n.parts[0]; binding = self.types.Binding(left)
+		if binding != nil and self.heapClassType(binding.typ)
+		{
+			if n.kind != syntax.N.Assign or left.kind != syntax.N.Name { self.fail(n,"class assignment requires a local binding"); ret true }
+			self.heapReplace(n,left,n.parts[1],binding.typ); ret true
+		}
+		if left.kind != syntax.N.Member or len(left.parts) != 1 or !self.heapClassType(self.types.Type(left.parts[0])) { ret false }
+		info,index = self.heapField(left); if info == nil { ret true }
+		ownerType = self.types.Type(left.parts[0]); fieldType = info.fields[index].typ; offset = self.heapFieldOffset(info,index)
+		self.expression(left.parts[0]); if !amd64HeapOwned(left.parts[0]) { self.heapRetain(n) }
+		if self.error != "" or !self.rawStage(n) { ret true }; owner = self.homeCount + self.depth
+		self.expression(n.parts[1]); if self.error != "" { ret true }
+		if n.kind == syntax.N.Compound
+		{
+			if !self.rawStage(n) { ret true }
+			self.heapTemporary(owner,0); self.heapNilGuard(left); self.registers(amd64.MOVReg,11,0)
+			self.recordArgumentMemory(amd64.MOVLoad,11,offset,fieldType); self.registers(amd64.MOVReg,10,0); self.rawPop(0)
+			self.binaryValues(n,n.text,fieldType,self.types.Type(n.parts[1]))
+		}
+		else { self.coerceDouble(self.types.Type(n.parts[1]),fieldType) }
+		self.narrow(fieldType); if fieldType.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+		if !self.rawStage(n) { ret true }
+		self.heapTemporary(owner,0); self.heapNilGuard(left); self.registers(amd64.MOVReg,11,0); self.rawPop(0)
+		self.recordArgumentMemory(amd64.MOVStore,11,offset,fieldType)
+		self.heapTemporary(owner,0); self.heapRelease(n,ownerType); self.rawPop(11); ret true
+	}
+}

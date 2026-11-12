@@ -1,0 +1,107 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+@inc amd64obj
+
+extend class AMD64LeafCode
+{
+	fn heapProvider(n:syntax.Node,name:string) AMD64ScalarFunction
+	{
+		key = "$minimal." + name; known = self.module.functions[key]; if known != nil { ret known }
+		sig = new compiler.FnSig; sig.params = [new compiler.SType(compiler.TK.UInt,64,"")]
+		if name == "release" { append(sig.params,new compiler.SType(compiler.TK.UInt,64,"")) }
+		if name == "classAlloc" or name == "rawAlloc" { append(sig.results,new compiler.SType(compiler.TK.UInt,64,"")) }
+		symbol = "mehfn." + name
+		if name == "rawAlloc" { symbol = "mehfn.runtimeRawAlloc" }
+		if name == "rawFree" { symbol = "mehfn.runtimeRawFree" }
+		f = self.scalarProvider(n,key,name,symbol,sig)
+		if f != nil and name != "rawAlloc" { f.weak = true }
+		ret f
+	}
+	// Arguments are already in their SysV registers. All caller-held values
+	// remain in described homes or staged stack words across the call.
+	fn heapCall(n:syntax.Node,f:AMD64ScalarFunction,uses:uint64)
+	{
+		if f == nil or self.error != "" { ret }
+		before = self.depth; region = self.callRegion; purpose = self.operationPurpose
+		self.regions += 1; self.callRegion = self.regions; self.operationPurpose = 3
+		if ((self.homeCount + self.depth) & 1) != 0 { if !self.pushTemporary(n) { ret } }
+		edge = new AMD64ScalarCallEdge; edge.target = f.key; edge.stackBytes = 16 + 8 * (self.homeCount + self.depth)
+		edge.source = self.source; edge.line = n.line; append(self.currentFunction.calls,edge)
+		i = new amd64.Instruction; i.opcode = amd64.CALL; i.displacementWidth = 32
+		self.emit(amd64obj.Instruction(i,new amd64obj.Expression(f.symbol,0)))
+		call = self.operations[len(self.operations) - 1]; call.knownCall = true; call.argumentUses = uses; call.frameWords = self.homeCount + before
+		for self.depth > before { self.rawPop(11) }
+		self.callRegion = region; self.operationPurpose = purpose
+	}
+	fn heapRetain(n:syntax.Node)
+	{
+		if !self.rawStage(n) { ret }; self.registers(amd64.MOVReg,7,0)
+		self.heapCall(n,self.heapProvider(n,"retain"),uint64(1) << 7); self.rawPop(0)
+	}
+	fn heapDeallocator(n:syntax.Node,t:compiler.SType) AMD64ScalarFunction
+	{
+		if self.heapClassInfo(n,t) == nil { ret nil }
+		key = "$heap.free." + t.name; f = self.module.functions[key]
+		if f == nil
+		{
+			sig = new compiler.FnSig; sig.params = [new compiler.SType(compiler.TK.UInt,64,"")]
+			f = self.scalarProvider(n,key,"heapFree","meh.dealloc." + t.name,sig)
+		}
+		release = self.heapProvider(n,"release"); if release == nil or f == nil { ret nil }
+		for edge = release.calls { if edge.target == key { ret f } }
+		edge = new AMD64ScalarCallEdge; edge.target = key; edge.stackBytes = 16; edge.source = self.source; edge.line = n.line
+		append(release.calls,edge); ret f
+	}
+	fn heapRelease(n:syntax.Node,t:compiler.SType)
+	{
+		f = self.heapDeallocator(n,t); if f == nil { ret }
+		self.registers(amd64.MOVReg,7,0)
+		i = new amd64.Instruction; i.opcode = amd64.LEA; i.destination = amd64.GPR(6,64)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.RIPRelative
+		self.emit(amd64obj.Instruction(i,new amd64obj.Expression(f.symbol,0)))
+		self.heapCall(n,self.heapProvider(n,"release"),(uint64(1) << 7) | (uint64(1) << 6))
+	}
+	fn heapMemory(op:int64,register:int64,base:int64,width:int64)
+	{
+		i = new amd64.Instruction; i.opcode = op; i.destination = amd64.GPR(register,width)
+		i.memory = new amd64.MemoryOperand; i.memory.mode = amd64.BaseIndex; i.memory.base = amd64.GPR(base,64); self.instruction(i)
+		self.operations[len(self.operations) - 1].memoryBarrier = true
+	}
+	fn heapProviderFrame()
+	{
+		self.homeCount = 0; self.depth = 0; self.maximumWords = 0
+		self.stack(amd64.PUSH,5); self.registers(amd64.MOVReg,5,4); self.prologueEnd = len(self.operations)
+		self.currentFunction.stackBytes = 8
+	}
+	fn heapRuntimeProvider(f:AMD64ScalarFunction) bool
+	{
+		if f.provider == "classAlloc" or f.provider == "heapFree"
+		{
+			self.heapProviderFrame(); name = "rawFree"; if f.provider == "classAlloc" { name = "rawAlloc" }
+			provider = self.heapProvider(f.node,name); if provider == nil { ret true }
+			if name == "rawFree" { provider.weak = true }
+			self.heapCall(f.node,provider,uint64(1) << 7)
+			if f.provider == "classAlloc" { self.immediate(11,1); self.heapMemory(amd64.MOVStore,11,0,32) }
+			self.finish(); ret true
+		}
+		if f.provider != "retain" and f.provider != "release" { ret false }
+		if f.provider == "release" { self.heapProviderFrame() }
+		done = self.label(); retry = self.label()
+		self.registers(amd64.TESTReg,7,7); self.branch(amd64.Jcc,4,done)
+		self.registers(amd64.MOVReg,11,7); self.heapMemory(amd64.MOVLoad,0,11,32); self.immediate(10,2147483647)
+		self.mark(retry); self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,4,done)
+		self.registers(amd64.MOVReg,1,0); delta = int64(1); if f.provider == "release" { delta = -1 }
+		self.minimalImmediate(amd64.ADDImm,1,delta)
+		self.heapMemory(amd64.LockCMPXCHG,1,11,32); self.branch(amd64.Jcc,5,retry)
+		if f.provider == "release"
+		{
+			self.registers(amd64.TESTReg,1,1); self.branch(amd64.Jcc,5,done)
+			self.registers(amd64.TESTReg,6,6); self.branch(amd64.Jcc,4,done)
+			i = new amd64.Instruction; i.opcode = amd64.CALLReg; i.destination = amd64.GPR(6,64); self.instruction(i)
+			call = self.operations[len(self.operations) - 1]; call.knownCall = true; call.argumentUses = (uint64(1) << 7) | (uint64(1) << 6)
+		}
+		self.mark(done); if f.provider == "release" { self.finish() } else { self.simple(amd64.RET) }; ret true
+	}
+}
