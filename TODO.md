@@ -34,10 +34,6 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
-- Preserve owned C record-result address identity when initialising an
-  addressed basic local. A direct sret-provider probe returns 1 natively and
-  0 with LLVM because native clones the owned result buffer instead of
-  transferring it; see the [transport audit](../meh-docs/audits/amd64-narrow-addresses-2026-11-12/README.md).
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
