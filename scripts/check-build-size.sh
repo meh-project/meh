@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-directory=${1:-$root/build}
+directory=${1:-/tmp/meh-build}
 if [ ! -d "$directory" ]; then
 	if [ ! -e "$directory" ]; then exit 0; fi
 	printf 'error: build output path is not a directory\n' >&2
