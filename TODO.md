@@ -44,7 +44,7 @@ trials until native providers and compiler self-hosting pass their gates.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
   extending independent encoding/decoding/formatting and fixup controls beyond
   the verified control-flow, register, MOV/LEA addressing, integer-immediate,
-  shift/rotate, scalar SSE2 and integer-product families.
+  shift/rotate, scalar SSE2, integer-product and register bit-scan/byte-swap families.
 - Complete remaining ELF metadata/relocation coverage and compiler producer
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,

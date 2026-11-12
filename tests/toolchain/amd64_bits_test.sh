@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
+mkdir -p /tmp/meh-build
+work=$(mktemp -d /tmp/meh-build/amd64-bits.XXXXXX)
+cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Bit artefacts: %s\n' "$work" >&2; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_bits"
+mkdir -p "$work/project" "$work/deny"
+cp "$fixture/main.meh" "$work/project/"
+cat > "$work/deny/blocked" <<'DENY'
+#!/bin/sh
+printf '%s\n' "$0" >> "$AMD64_BITS_TOOL_LOG"
+exit 97
+DENY
+chmod +x "$work/deny/blocked"
+for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
+export AMD64_BITS_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
+driver() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
+}
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target linux/amd64 --strip never --force -o "$work/bits.o"
+ driver "$work/bits.o" "$fixture/driver.c"
+done
+test ! -s "$work/tools.log"
+if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/reference.ll"
+ printf '#define BITS_PREFIX "mehfn.bits."\n' > "$work/driver.c"; cat "$fixture/driver.c" >> "$work/driver.c"
+ for optimisation in O0 O2; do
+  passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"
+  run "$AMD64_RAW_LLC" "-$optimisation" -filetype=obj -relocation-model=pic "$work/reference.bc" -o "$work/reference.o"
+  driver "$work/reference.o" "$work/driver.c"
+ done
+fi
+if "$compiler" check "$root/tests/reject/raw_ctz_float.meh" --stdlib "$stdlib" > "$work/reject.log" 2>&1; then exit 1; fi
+grep -Fq 'rawCtz64() requires an integer value' "$work/reject.log"
+printf 'Native amd64 unary bit lanes: all pipelines and independent C controls pass\n'
