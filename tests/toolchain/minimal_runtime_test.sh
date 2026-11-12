@@ -38,15 +38,19 @@ llvm_opt=$(find_tool opt)
 llvm_llc=$(find_tool llc)
 check_arithmetic_ir()
 {
-	# Checked arithmetic must produce valid IR even when the minimal runtime
-	# supplies diagnostic hooks externally. Include both expressions and stores.
+	# Both freestanding providers must resolve checked arithmetic diagnostics.
+	# Include expressions and stores; verify IR before attempting the link.
 	cat > "$tmpd/division.meh" <<-'MEH'
+	@asm none/arm64 "start.S"
 	fn Constant(a:int64) int64 { ret a / 3 }
 	fn Dynamic(a:int64,b:int64) int64 { ret a / b }
 	fn Compound(a:int64,b:int64) int64 { a %= b; ret a }
+	fn KernelMain() { _ = Dynamic(27,3); for {} }
 	MEH
+	cp "$root/tests/toolchain/fixtures/freestanding/start.S" "$tmpd/start.S"
+	for mode in basic minimal; do
 	MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm "$compiler" emit-ir "$tmpd/division.meh" --stdlib "$root/stdlib" \
-		--freestanding -T none/arm64 --runtime minimal -o "$tmpd/division.ll" --force >/dev/null \
+		--freestanding -T none/arm64 --runtime "$mode" -o "$tmpd/division.ll" --force >/dev/null \
 		|| fail "could not emit checked division IR"
 	"$llvm_opt" --passes=verify -disable-output "$tmpd/division.ll" \
 		|| fail "checked division IR failed independent verification"
@@ -54,7 +58,12 @@ check_arithmetic_ir()
 		|| fail "could not emit checked division object"
 	"$llvm_nm" --undefined-only "$tmpd/division.o" | grep -q 'mehfn.divZero' \
 		|| fail "dynamic division lost its runtime diagnostic hook"
-	echo "minimal arithmetic IR: ok"
+	MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm "$compiler" build "$tmpd/division.meh" --stdlib "$root/stdlib" \
+		--freestanding -T none/arm64 --runtime "$mode" --linker-script "$root/tests/toolchain/fixtures/freestanding/kernel_minimal.ld" \
+		-o "$tmpd/division" --force >/dev/null || fail "could not link $mode division diagnostics"
+	[ -z "$("$llvm_nm" --undefined-only "$tmpd/division.elf")" ] || fail "$mode division ELF has undefined symbols"
+	echo "$mode arithmetic IR and diagnostic linkage: ok"
+	done
 }
 
 check_arithmetic_ir

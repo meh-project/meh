@@ -60,6 +60,12 @@ memset:
 	// divide-by-zero, nil dereference and bounds failure respectively.
 	meh_basic_fatal mehfn.runtimeAbort, 0x4d00
 	meh_basic_fatal mehfn.runtimeOverflow, 0x4d01
+	.global mehfn.divZero
+	.type mehfn.divZero, %function
+mehfn.divZero:
 	meh_basic_fatal mehfn.runtimeDivideByZero, 0x4d02
+	.global mehfn.nilDeref
+	.type mehfn.nilDeref, %function
+mehfn.nilDeref:
 	meh_basic_fatal mehfn.runtimeNil, 0x4d03
 	meh_basic_fatal mehfn.runtimeBounds, 0x4d04

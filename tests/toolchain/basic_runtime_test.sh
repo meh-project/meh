@@ -3,7 +3,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${MEH_COMPILER:-$root/mehc/mehc}
-tmpd=$(mktemp -d)
+tmpd=$(mktemp -d "${TMPDIR:-/tmp}/meh-basic-runtime.XXXXXX")
 trap 'rm -rf "$tmpd"' EXIT HUP INT TERM
 
 fail()
