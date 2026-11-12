@@ -1,0 +1,163 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+extend class AMD64LeafCode
+{
+	fn ownedRecordFieldCall(n:syntax.Node) syntax.Node
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind != syntax.N.Call or self.foreignSignature(n) == nil { ret nil }
+		ret n
+	}
+	fn reserveOwnedRecordField(n:syntax.Node,layout:AMD64RecordLayout)
+	{
+		if layout.nested or self.recordHomes.ownedFields[amd64RecordAddressKey(n)] != 0 { ret }
+		self.recordHomes.ownedFields[amd64RecordAddressKey(n)] = self.reserveRecordStorage(n,compiler.CRecordSize(layout.info))
+	}
+	fn collectRecordFieldAlias(n:syntax.Node,first:int64,layout:AMD64RecordLayout)
+	{
+		for home = self.recordHomes.aliases { if home.first == first { ret } }
+		if self.homeCount >= 30 { self.fail(n,"owned record fields exceed the scalar frame bound"); ret }
+		self.homeCount += 1; append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
+		home = new AMD64RecordHome; home.first = first; home.pointer = self.homeCount; home.conditional = true
+		home.name = layout.name; home.layout = layout; home.info = layout.info
+		append(self.recordHomes.aliases,home); self.recordHomes.addressed = true
+	}
+	fn collectConstructorFieldAliases(value:syntax.Node,first:int64,layout:AMD64RecordLayout)
+	{
+		for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		if value.kind != syntax.N.New { ret }
+		for member = value.more
+		{
+			index = amd64RecordFieldIndex(layout.info,member.parts[0].text); child = layout.children[index]
+			if child == nil or child.nested { continue }
+			call = self.ownedRecordFieldCall(member.parts[1]); if call == nil { continue }
+			self.reserveOwnedRecordField(call,child); self.collectRecordFieldAlias(call,first + layout.offsets[index],child)
+		}
+	}
+	fn collectOwnedRecordFields(nodes:[]syntax.Node)
+	{
+		if self.module == nil or !self.module.basicRuntime { ret }
+		for n = nodes
+		{
+			if n.kind == syntax.N.If
+			{
+				for left = n.extra
+				{
+					if left.kind != syntax.N.VarDecl or left.value == 1 or len(left.extra) != 0 { continue }
+					binding = self.types.Binding(left); if binding == nil or binding.typ.kind != compiler.TK.Struct { continue }
+					for right = n.more
+					{
+						if right.kind != syntax.N.VarDecl or right.value == 1 or len(right.extra) != 0 { continue }
+						other = self.types.Binding(right)
+						if self.recordHomes != nil and other != nil and other.identity == binding.identity { self.recordHomes.hoisted[binding.identity] = true }
+					}
+				}
+			}
+			if n.kind == syntax.N.VarDecl and len(n.parts) == 1
+			{
+				home = self.recordHome(n)
+				// A declaration node has binding metadata, but is not a Name view.
+				binding = self.types.Binding(n)
+				if binding != nil and self.recordHomes != nil { home = self.recordHomes.bindings[binding.identity] }
+				if home != nil and home.layout.nested { self.collectConstructorFieldAliases(n.parts[0],home.first,home.layout) }
+			}
+			if n.kind == syntax.N.Assign and len(n.parts) == 2
+			{
+				home, first, layout = self.recordView(n.parts[0])
+				if home != nil and (first != home.first or layout.name != home.layout.name)
+				{
+					call = self.ownedRecordFieldCall(n.parts[1])
+					if call != nil and !layout.nested { self.reserveOwnedRecordField(call,layout); self.collectRecordFieldAlias(call,first,layout) }
+				}
+			}
+			if n.kind == syntax.N.New
+			{
+				t = self.types.Type(n)
+				if t != nil and t.kind == compiler.TK.Struct
+				{
+					layout = self.recordLayout(n,t); if layout == nil { ret }
+					for member = n.more
+					{
+						index = amd64RecordFieldIndex(layout.info,member.parts[0].text); child = layout.children[index]
+						if child == nil or child.nested { continue }
+						call = self.ownedRecordFieldCall(member.parts[1]); if call != nil { self.reserveOwnedRecordField(call,child) }
+					}
+				}
+			}
+			if self.error != "" { ret }
+			self.collectOwnedRecordFields(n.parts)
+			if n.kind == syntax.N.If and len(n.parts) == 1 and n.parts[0].kind == syntax.N.BoolLit
+			{
+				if n.parts[0].value != 0 { self.collectOwnedRecordFields(n.extra) } else { self.collectOwnedRecordFields(n.more) }
+				continue
+			}
+			self.collectOwnedRecordFields(n.extra)
+			if n.kind == syntax.N.For and !n.flag and len(n.extra) == 1 and n.extra[0].kind == syntax.N.BoolLit and n.extra[0].value == 0 { continue }
+			self.collectOwnedRecordFields(n.more); self.collectOwnedRecordFields(n.tail)
+			if n.kind == syntax.N.Return or n.kind == syntax.N.Break or n.kind == syntax.N.Continue { ret }
+		}
+	}
+	fn ownedRecordFieldSlots(n:syntax.Node,layout:AMD64RecordLayout) []int64
+	{
+		base = self.recordHomes.ownedFields[amd64RecordAddressKey(n)]; self.recordCallInto(n,layout,base)
+		slots = new([]int64); if self.error != "" { ret slots }
+		for index, t = layout.types
+		{
+			self.recordArgumentMemory(amd64.MOVLoad,5,base + compiler.CRecordFieldOffset(layout.info,index),t)
+			if t.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+			if !self.rawStage(n) { ret slots }; append(slots,self.homeCount + self.depth)
+		}
+		ret slots
+	}
+	fn refreshOwnedRecordFields(n:syntax.Node,layout:AMD64RecordLayout,slots:[]int64)
+	{
+		for member = n.more
+		{
+			index = amd64RecordFieldIndex(layout.info,member.parts[0].text); child = layout.children[index]
+			if child == nil or child.nested { continue }
+			call = self.ownedRecordFieldCall(member.parts[1]); if call == nil { continue }
+			base = self.recordHomes.ownedFields[amd64RecordAddressKey(call)]; if base == 0 { continue }
+			for lane, t = child.types
+			{
+				self.recordArgumentMemory(amd64.MOVLoad,5,base + compiler.CRecordFieldOffset(child.info,lane),t)
+				if t.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+				self.frameMemory(amd64.MOVStore,-8 * slots[layout.offsets[index] + lane],0)
+			}
+		}
+	}
+	fn clearRecordFieldAliases(first:int64,layout:AMD64RecordLayout)
+	{
+		if self.recordHomes == nil { ret }
+		for home = self.recordHomes.aliases
+		{
+			if home.first < first or home.first >= first + len(layout.types) { continue }
+			self.immediate(0,0); self.frameMemory(amd64.MOVStore,-8 * home.pointer,0)
+		}
+	}
+	fn bindRecordFieldAlias(value:syntax.Node,first:int64)
+	{
+		call = self.ownedRecordFieldCall(value); if call == nil { ret }
+		base = self.recordHomes.ownedFields[amd64RecordAddressKey(call)]; if base == 0 { ret }
+		for home = self.recordHomes.aliases
+		{
+			if home.first != first { continue }
+			self.frameMemory(amd64.LEA,base,0); self.frameMemory(amd64.MOVStore,-8 * home.pointer,0)
+		}
+	}
+	fn bindOwnedRecordFields(value:syntax.Node,first:int64,layout:AMD64RecordLayout)
+	{
+		if self.recordHomes == nil or len(self.recordHomes.aliases) == 0 { ret }
+		for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		if value.kind == syntax.N.Call { self.bindRecordFieldAlias(value,first); ret }
+		if value.kind != syntax.N.New { ret }
+		for member = value.more
+		{
+			index = amd64RecordFieldIndex(layout.info,member.parts[0].text)
+			if layout.children[index] != nil and !layout.children[index].nested
+			{ self.bindRecordFieldAlias(member.parts[1],first + layout.offsets[index]) }
+		}
+	}
+}
