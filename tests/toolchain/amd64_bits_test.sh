@@ -17,7 +17,7 @@ rows=[]
 [8,16,32,64].each{|width|operations.each{|name,raw|rows << "@unsafe fn #{name}#{width}(a:uint64,b:uint64) uint64 { ret raw#{raw}#{width}(a,b) }"}}
 File.open(ARGV[0],'a'){|f|f.write("\n"+rows.join("\n")+"\n")}
 RUBY
-cat "$fixture/binary.c" "$fixture/driver.c" > "$work/native-driver.c"
+cat "$fixture/crc.c" "$fixture/binary.c" "$fixture/driver.c" > "$work/native-driver.c"
 cat > "$work/deny/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_BITS_TOOL_LOG"
@@ -37,7 +37,7 @@ done
 test ! -s "$work/tools.log"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/reference.ll"
- printf '#define BITS_PREFIX "mehfn.bits."\n' > "$work/driver.c"; cat "$work/native-driver.c" >> "$work/driver.c"
+ printf '#define BITS_PREFIX "mehfn.bits."\n#define BITS_PRIVATE_ABI 1\n' > "$work/driver.c"; cat "$work/native-driver.c" >> "$work/driver.c"
  for optimisation in O0 O2; do
   passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
   run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"
@@ -47,4 +47,4 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
 fi
 if "$compiler" check "$root/tests/reject/raw_ctz_float.meh" --stdlib "$stdlib" > "$work/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'rawCtz64() requires an integer value' "$work/reject.log"
-printf 'Native amd64 unary/binary lanes: all pipelines and independent C controls pass\n'
+printf 'Native amd64 unary/binary lanes and CRC: all pipelines and independent C controls pass\n'

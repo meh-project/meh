@@ -60,6 +60,7 @@ static int check(uint64_t value)
 }
 int main(void)
 {
+	if (check_crc_primitives()) return 1;
 	if (check_binary_lanes()) return 1;
 	uint64_t seed=UINT64_C(0x0123456789abcdef);
 	if (check(0) || check(UINT64_MAX) || check(seed)) return 1;
