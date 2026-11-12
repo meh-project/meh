@@ -45,6 +45,20 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   driver "$work/reference.o" "$work/driver.c"
  done
 fi
+if [ "${AMD64_BITS_ARM_CONTROL:-0}" = 1 ]; then
+ case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) printf 'ARM LLVM execution control requires a Darwin ARM64 host\n' >&2; exit 1;; esac
+ : "${AMD64_RAW_OPT:?explicit opt required for ARM LLVM controls}" "${AMD64_RAW_LLC:?explicit llc required for ARM LLVM controls}"
+ run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target darwin/arm64 --force -o "$work/arm.ll"
+ printf '#define BITS_PREFIX "_mehfn.bits."\n#define BITS_PRIVATE_ABI 1\n' > "$work/arm-driver.c"; cat "$work/native-driver.c" >> "$work/arm-driver.c"
+ for optimisation in O0 O2; do
+  passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/arm.ll" -o "$work/arm.bc"
+  run "$AMD64_RAW_LLC" "-$optimisation" -mattr=+crc -filetype=obj -relocation-model=pic "$work/arm.bc" -o "$work/arm.o"
+  run "${AMD64_BITS_HOST_CC:-/usr/bin/clang}" -std=c11 -O2 -Wall -Wextra -Werror "$work/arm-driver.c" "$work/arm.o" -o "$work/arm-check"
+  run "$work/arm-check"
+ done
+ printf 'ARM LLVM raw primitive C controls pass at O0/O2\n'
+fi
 if "$compiler" check "$root/tests/reject/raw_ctz_float.meh" --stdlib "$stdlib" > "$work/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'rawCtz64() requires an integer value' "$work/reject.log"
 printf 'Native amd64 unary/binary lanes and CRC: all pipelines and independent C controls pass\n'
