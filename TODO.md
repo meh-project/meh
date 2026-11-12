@@ -34,7 +34,8 @@ trials until native providers and compiler self-hosting pass their gates.
   then hosted runtime startup, typed indirect calls and owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete imported module initialisation and full
-  runtime/provider linkage beyond the bounded minimal startup.
+  runtime/provider linkage beyond minimal startup. Complete recursive calls and
+  runtime stack growth beyond Linux minimal process frames.
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
