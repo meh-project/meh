@@ -20,8 +20,9 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
   and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
   beyond [bounded flat addressable locals](../meh-docs/audits/amd64-record-addresses-2026-11-12/README.md)
-  to addressable nested records, parameter/temporary
-  address lifetimes, borrowed/multiple record results, public record exports
+  and [bounded flat parameter addresses](../meh-docs/audits/amd64-parameter-addresses-2026-11-12/README.md)
+  to addressable nested records, temporary address lifetimes,
+  borrowed/multiple record results, public record exports
   and minimal heap semantics. Extend the bounded
   [SysV foreign data-record calls](../meh-docs/audits/amd64-sysv-records-2026-11-12/README.md)
   to hosted linkage and general signatures,

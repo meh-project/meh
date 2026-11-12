@@ -1,0 +1,105 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+fn amd64MarkParameterAddresses(nodes:[]syntax.Node,identities:[]int64,flags:[]bool,types:compiler.ScalarExpressionTypes)
+{
+	for n = nodes
+	{
+		if n.kind == syntax.N.Call and n.text == "rawAddr" and types.RawCall(n) and len(n.parts) == 1
+		{
+			value = n.parts[0]; for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+			binding = types.Binding(value)
+			if binding != nil
+			{
+				for index, identity = identities { if identity != 0 and identity == binding.identity { flags[index] = true } }
+			}
+		}
+		amd64MarkParameterAddresses(n.parts,identities,flags,types)
+		if n.kind == syntax.N.If and len(n.parts) == 1 and n.parts[0].kind == syntax.N.BoolLit
+		{
+			if n.parts[0].value != 0 { amd64MarkParameterAddresses(n.extra,identities,flags,types) }
+			else { amd64MarkParameterAddresses(n.more,identities,flags,types) }
+			continue
+		}
+		amd64MarkParameterAddresses(n.extra,identities,flags,types)
+		if n.kind == syntax.N.For and !n.flag and len(n.extra) == 1 and n.extra[0].kind == syntax.N.BoolLit and n.extra[0].value == 0 { continue }
+		amd64MarkParameterAddresses(n.more,identities,flags,types); amd64MarkParameterAddresses(n.tail,identities,flags,types)
+		if n.kind == syntax.N.Return or n.kind == syntax.N.Break or n.kind == syntax.N.Continue { ret }
+	}
+}
+
+extend class AMD64ScalarModule
+{
+	fn parameterAddresses(name:string) []bool
+	{
+		sig = self.analyser.functions[name]; node = self.analyser.functionNodes[name]
+		if sig == nil or node == nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol != "" { ret nil }
+		owner = sig.module; primary = self.analyser.moduleName
+		if owner == "" { owner = "main" }; if primary == "" { primary = "main" }
+		if owner != primary { ret nil }
+		hasRecord = false; for t = sig.params { if t.kind == compiler.TK.Struct { hasRecord = true } }
+		if !hasRecord { ret nil }
+		key = amd64RecordAddressKey(node); known, found = self.parameterAddressCache[key]; if found { ret known }
+		identities = new([]int64); flags = new([]bool)
+		for index, parameter = node.extra
+		{
+			identity = int64(0)
+			if index < len(sig.params) and sig.params[index].kind == compiler.TK.Struct
+			{
+				binding = self.analyser.scalarExpressionTypes.Binding(parameter)
+				if binding != nil { identity = binding.identity }
+			}
+			append(identities,identity); append(flags,false)
+		}
+		amd64MarkParameterAddresses(node.tail,identities,flags,self.analyser.scalarExpressionTypes)
+		any = false; for flag = flags { if flag { any = true } }
+		if !any { flags = nil }
+		self.parameterAddressCache[key] = flags; ret flags
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn collectRecordCallStorage(n:syntax.Node)
+	{
+		if n.kind != syntax.N.Call or self.module == nil { ret }
+		target = self.types.CallTarget(n); flags = self.module.parameterAddresses(target)
+		if len(flags) == 0 { ret }
+		if len(n.parts) != len(flags) { self.fail(n,"unsupported scalar call signature"); ret }
+		sig = self.module.analyser.functions[target]; bases = new([]int64)
+		for index, flag = flags
+		{
+			base = int64(0)
+			if flag
+			{
+				layout = self.recordLayout(n,sig.params[index]); if layout == nil { ret }
+				if layout.nested { self.fail(n,"parameter addresses require flat record arguments"); ret }
+				base = self.reserveRecordStorage(n,compiler.CRecordSize(layout.info))
+				if self.error != "" { ret }
+			}
+			append(bases,base)
+		}
+		self.recordHomes.callStorage[amd64RecordAddressKey(n)] = bases
+	}
+	fn recordArgumentAt(n:syntax.Node,t:compiler.SType,base:int64)
+	{
+		layout = self.recordLayout(n,t); if layout == nil { ret }
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind == syntax.N.Call { self.recordCallInto(n,layout,base) }
+		else
+		{
+			before = self.depth; slots = self.recordValueSlots(n,layout); if self.error != "" { ret }
+			for word = int64(0); word < (compiler.CRecordSize(layout.info) + 7) / 8; word += 1
+			{ self.immediate(0,0); self.frameMemory(amd64.MOVStore,base + word * 8,0) }
+			for index, field = layout.info.fields
+			{
+				self.frameMemory(amd64.MOVLoad,-8 * slots[index],0)
+				self.recordArgumentMemory(amd64.MOVStore,5,base + compiler.CRecordFieldOffset(layout.info,index),field.typ)
+			}
+			for self.depth > before { self.rawPop(11) }
+		}
+		self.frameMemory(amd64.LEA,base,0)
+	}
+}
