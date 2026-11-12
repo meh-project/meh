@@ -1,6 +1,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef HEAP_NIL_CHECK
+#define HEAP_NIL_CHECK 0
+#endif
 #ifndef HEAP_OVERRIDE
 #define HEAP_OVERRIDE 0
 #endif
@@ -39,10 +42,10 @@ static unsigned find(uintptr_t address)
  if (count==64) __builtin_trap();
  allocations[count]=(struct allocation){address,0,false}; return count++;
 }
+uintptr_t allocate(uint64_t size) __asm__("mehfn.classAlloc");
 #if HEAP_OVERRIDE
 static _Alignas(16) unsigned char arena[4096];
 static size_t cursor;
-uintptr_t allocate(uint64_t size) __asm__("mehfn.classAlloc");
 uintptr_t allocate(uint64_t size)
 {
  if (size>64 || cursor+64>sizeof arena) __builtin_trap();
@@ -95,6 +98,39 @@ uint64_t Mutate(uint64_t address)
  if (p->refs!=2) failed=true;
  p->wide=1000; return 5;
 }
+#if !HEAP_NIL_CHECK
+static void check_empty(struct empty *p,int32_t refs)
+{
+ if ((p ? p->refs:0)!=refs) failed=true;
+}
+double CFloat(struct empty *p,int64_t expected)
+{
+ check_empty(p,(int32_t)expected); return 1.0000000000000002;
+}
+int8_t CSmall(struct empty *p) { check_empty(p,1); return -128; }
+bool CBool(struct empty *p) { check_empty(p,1); return true; }
+void CZero(struct empty *p) { check_empty(p,1); }
+struct empty *COwned(struct empty *p) { retain((uintptr_t)p); return p; }
+struct empty *CNew(bool flag) { return flag ? (struct empty *)allocate(4):NULL; }
+void CDispose(struct empty *a,struct empty *b)
+{
+ check_empty(a,1); check_empty(b,1); Expect((uintptr_t)a,(uintptr_t)b);
+}
+struct empty *CMany(struct empty *a,struct empty *b,struct empty *c,struct empty *d,struct empty *e,struct empty *f,struct empty *g,struct empty *h,struct empty *i)
+{
+ struct empty *args[]={a,b,c,d,e,f,g,h,i};
+ for (unsigned n=0;n<9;n++) check_empty(args[n],1);
+ retain((uintptr_t)a); return a;
+}
+int64_t Witness(uint64_t address,int64_t expected)
+{
+ check_empty((struct empty *)(uintptr_t)address,(int32_t)expected); return 17;
+}
+int64_t COrder(struct empty *p,int64_t witness)
+{
+ check_empty(p,2); if (witness!=17) failed=true; return 47;
+}
+#endif
 #if HEAP_HOST_DRIVER
 extern int64_t kernel(void) __asm__("mehfn.KernelMain");
 #if !HEAP_NIL_CHECK
@@ -123,22 +159,22 @@ static void *reference_worker(void *unused)
 int main(void)
 {
  int64_t result=kernel();
- if (result || !Report(29)) {
+ if (result || !Report(49)) {
   fprintf(stderr,"heap case=%lld allocations=%u frees=%u provider failure=%d\n",(long long)result,count,freed,failed);
   return result ? (int)result:99;
  }
 #if !HEAP_NIL_CHECK
  struct empty *p=make_empty(true); if (!p || p->refs!=1) return 105;
  struct empty *q=echo_empty(p); if (q!=p || q->refs!=1) return 106;
- consume_empty(q); if (!Report(30)) return 107;
+ consume_empty(q); if (!Report(50)) return 107;
  p=make_empty(true); if (!p || p->refs!=1) return 108;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
- if (!nine(p,p,p,p,p,p,p,p,p) || !Report(31)) return 109;
+ if (!nine(p,p,p,p,p,p,p,p,p) || !Report(51)) return 109;
  if (make_empty(false)) return 110;
  p=make_empty(true); if (!p || p->refs!=1) return 111;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
  q=last(p,p,p,p,p,p,p,p,p); if (q!=p || q->refs!=1) return 112;
- consume_empty(q); if (!Report(32)) return 113;
+ consume_empty(q); if (!Report(52)) return 113;
 
 #endif
  pthread_t threads[4];
@@ -152,9 +188,6 @@ int main(void)
  retain(0); release(0,callback);
  return concurrent_refs==INT32_MAX && callbacks==1 ? 0:104;
 }
-#endif
-#ifndef HEAP_NIL_CHECK
-#define HEAP_NIL_CHECK 0
 #endif
 static bool witnessed;
 uint64_t NilWitness(void) { witnessed=true; return 17; }

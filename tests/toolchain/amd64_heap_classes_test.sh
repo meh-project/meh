@@ -82,7 +82,7 @@ fixtures = {
  'signature'=>["class Box { value:int64 }\nfn Produce(p:Box) borrow(p) Box { ret p }\nfn KernelMain() int64 { ret 0 }",'borrowed class results require their separate lifetime ABI'],
  'borrowed'=>["class Box { value:int64 }\nfn Read(p:borrow[Box]) int64 { ret p.value }\nfn KernelMain() int64 { ret 0 }",'native heap classes require scalar fields without methods or ownership qualifiers'],
  'manual-call'=>["class Box { value:int64 }\n@manual fn Consume(p:Box) {}\nfn KernelMain() int64 { ret 0 }",'native class calls require automatic ownership'],
- 'foreign'=>["class Box { value:int64 }\nextern fn Foreign(p:Box) Box\n@unsafe fn KernelMain() int64 { p = Foreign(new Box); ret int64(rawAddr(p)) }",'foreign class calls require their separate ownership ABI']
+ 'foreign'=>["class Box { value:int64 }\nextern fn Foreign(p:Box) borrow(p) Box\n@unsafe fn KernelMain() int64 { p = Foreign(new Box); ret int64(rawAddr(p)) }",'native heap classes require scalar fields without methods or ownership qualifiers']
 }
 fixtures.each do |name,(source,message)|
  File.write(File.join(ARGV[0],name+'.meh'),source+"\n")
