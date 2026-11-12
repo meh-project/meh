@@ -49,8 +49,8 @@ trials until native providers and compiler self-hosting pass their gates.
   integration. Prove Linux/BSD object/ABI acceptance beyond the verified
   ARM64/amd64 structured Mach-O/ELF controls and initial Linux amd64 C ABI,
   archive/shared-library and initial-exec TLS execution.
-- Complete checked dynamic integer division/remainder diagnostics for native
-  amd64 and validate its minimal/freestanding diagnostic-provider linkage.
+- Complete hosted diagnostic-provider linkage for native amd64 integer
+  division/remainder beyond the verified freestanding basic/minimal boundary.
 - Extend heap-free basic owned-result storage to union/variant values before
   enabling their direct or nested result layouts. Retain the explicit analysis
   rejection until independent lifetime controls pass; see the
