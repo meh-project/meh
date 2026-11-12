@@ -107,7 +107,17 @@ reject 'generated call chain exceeds the scalar stack bound'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair { ret new Pair }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'result requires a supported scalar type'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Make() Outer { ret new Outer }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
-reject 'cannot return an owned nested record without caller-owned result storage'
+reject 'result requires a supported scalar type'
+for shape in union variant; do
+ declaration='union Choice { number:int64; bits:uint64 }'
+ if [ "$shape" = variant ]; then declaration='variant Choice { Value(number:int64); Empty }'; fi
+ for nesting in direct nested; do
+  result=Choice; outer=''
+  if [ "$nesting" = nested ]; then result=Outer; outer='struct Outer { choice:Choice }'; fi
+  printf '@asm none/amd64 "start.S"\n%s\n%s\nfn Copy(value:%s) %s { ret value }\nfn KernelMain() int64 { ret 0 }\n' "$declaration" "$outer" "$result" "$result" > "$work/project/main.meh"
+  reject 'owned results require plain scalar or nested plain record storage'
+ done
+done
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Empty() Outer? { ret (nil) }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'return value 1 must be struct Outer, got nil'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@unsafe fn KernelMain() int64 { p = new Pair; ret int64(rawAddr(p)) }\n' > "$work/project/main.meh"
@@ -159,7 +169,7 @@ reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments basic-lifetimes; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments basic-lifetimes basic-results; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   modes=basic
   case "$corpus" in nested|arguments|nested-arguments) modes='basic minimal';; esac
@@ -175,6 +185,13 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
    record_provider=none; if [ "$reference_runtime" = minimal ]; then record_provider=minimal; fi
    driver "$stem.o" "$source"
    cp "$work/command.log" "$work/llvm-$reference_runtime-$corpus-driver.log"
+   if [ "$corpus" = basic-results ]; then
+    # Keep forwarding calls intact: optimisation must not hide frame escapes.
+    run "$AMD64_RAW_OPT" -passes=verify "$stem.ll" -o "$stem-unoptimised.bc"
+    run "$AMD64_RAW_LLC" -O0 -filetype=obj -relocation-model=pic "$stem-unoptimised.bc" -o "$stem-unoptimised.o"
+    driver "$stem-unoptimised.o" "$source"
+    cp "$work/command.log" "$work/llvm-$reference_runtime-$corpus-unoptimised-driver.log"
+   fi
   done
  done
 fi
