@@ -31,13 +31,17 @@ export AMD64_RECORD_LINKER="$linker" AMD64_RECORD_TOOL_LOG="$work/tools.log" MEH
 build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
 execute() { if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf"; else run "$work/kernel.elf"; fi; }
 driver() {
+ if [ "$corpus" = nested ] || [ "$corpus" = arguments ]; then
+  cat "$fixture/minimal-provider.c" "$2" > "$work/driver-source.c"
+  set -- "$1" "$work/driver-source.c"
+ fi
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2"
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/driver"; run "$work/driver"
  fi
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -85,8 +89,18 @@ for field in 'value:string' 'value:[]int64'; do
 done
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn KernelMain() int64 { p:Pair; ret p.x }\n' > "$work/project/main.meh"
 reject 'record local requires a constructor or local copy'
-printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Read(p:Pair) int64 { ret p.x }\nfn KernelMain() int64 { p = new Pair{x:1}; ret Read(p) }\n' > "$work/project/main.meh"
-reject 'parameter requires a supported scalar type|call parameter requires a supported scalar type'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Read(p:Outer) int64 { ret p.pair.x }\nfn KernelMain() int64 { p = new Outer; ret Read(p) }\n' > "$work/project/main.meh"
+reject 'record parameters require flat plain values'
+for ownership in borrow take; do
+ printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Read(p:%s[Pair]) int64 { ret p.x }\nfn KernelMain() int64 { ret 0 }\n' "$ownership" > "$work/project/main.meh"
+ reject 'record values require a nonempty plain struct without methods in freestanding basic mode'
+done
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@manual fn Read(p:Pair) int64 { ret p.x }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'record parameters require flat plain values'
+printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 10 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nfn Read(p:Wide) int64 { ret p.field0 }\nfn KernelMain() int64 { p = new Wide; ret Read(p) }\n' >> "$work/project/main.meh"
+reject 'expression exceeds the scalar frame bound'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair { ret new Pair }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'result requires a supported scalar type'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\n@unsafe fn KernelMain() int64 { p = new Pair; ret int64(rawAddr(p)) }\n' > "$work/project/main.meh"
@@ -138,11 +152,11 @@ reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   # LLVM nested records need minimal allocator declarations. The common C
   # driver provides that runtime ABI; no record semantics are adapted.
-  reference_runtime=basic; if [ "$corpus" = nested ]; then reference_runtime=minimal; fi
+  reference_runtime=basic; if [ "$corpus" = nested ] || [ "$corpus" = arguments ]; then reference_runtime=minimal; fi
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$work/llvm/$corpus.ll"
   run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/$corpus.ll" -o "$work/llvm/$corpus.bc"
   run "$AMD64_RAW_LLC" -filetype=obj -relocation-model=pic "$work/llvm/$corpus.bc" -o "$work/llvm/$corpus.o"
