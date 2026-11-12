@@ -36,10 +36,6 @@ performance acceptance, with fresh matching providers and unchanged installed to
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
-- Complete externally observed owned C aggregate buffers for plain local bindings,
-  projected/discarded calls and owned arguments. The
-  [owned-field lifetime audit](../meh-docs/audits/amd64-owned-fields-2026-11-12/README.md)
-  retains independent C/LLVM reproducers; fix these before expanding nested address admission.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation
   with bootstrap fixtures before final self-hosting acceptance.
 - Complete remaining amd64 lowering/runtime instruction families and CPU features,
