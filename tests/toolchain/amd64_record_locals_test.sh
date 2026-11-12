@@ -42,7 +42,7 @@ driver() {
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   export AMD64_RECORD_OBJECT="$work/$pipeline-$corpus.o"
   run build; execute
@@ -104,10 +104,16 @@ printf '}\nfn Read(p:Wide) int64 { ret p.field0 }\nfn KernelMain() int64 { p = n
 reject 'expression exceeds the scalar frame bound'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64; y:int64 }\nstruct Inner { pair:Pair; a:int64; b:int64 }\nstruct Outer { inner:Inner }\nfn Equal(p:Outer,q:Outer) bool { ret p == q }\nfn KernelMain() int64 { ret int64(Equal(new Outer,new Outer)) }\n' > "$work/project/main.meh"
 reject 'generated call chain exceeds the scalar stack bound'
-printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair { ret new Pair }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
-reject 'result requires a supported scalar type'
-printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Make() Outer { ret new Outer }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
-reject 'result requires a supported scalar type'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make() Pair,int64 { ret new Pair,0 }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'unsupported scalar function signature'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn View(value:Pair) borrow(value) Pair { ret value }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'borrowed record results require their separate lifetime ABI'
+printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nfn Make(n:int64) Pair { if n == 0 { ret new Pair }; ret Make(n-1) }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
+reject 'recursive|cycle'
+printf '@asm none/amd64 "start.S"\nstruct Wide {\n' > "$work/project/main.meh"
+index=0; while [ "$index" -lt 31 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
+printf '}\nfn Make() Wide { ret new Wide }\nfn KernelMain() int64 { ret 0 }\n' >> "$work/project/main.meh"
+reject 'record fields exceed the scalar frame bound'
 for shape in union variant; do
  declaration='union Choice { number:int64; bits:uint64 }'
  if [ "$shape" = variant ]; then declaration='variant Choice { Value(number:int64); Empty }'; fi
@@ -169,7 +175,7 @@ reject 'record fields exceed the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
- for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments basic-lifetimes basic-results; do
+ for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
   modes=basic
   case "$corpus" in nested|arguments|nested-arguments) modes='basic minimal';; esac

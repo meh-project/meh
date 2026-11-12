@@ -18,7 +18,8 @@ performance acceptance, with fresh matching providers and unchanged installed to
   ordinary programmes, runtime, stdlib and compiler self-hosting without LLVM IR,
   `opt` or `llc`. Follow the [delivery slices and acceptance gates](../meh-docs/investigations/amd64-native-independence/README.md).
   Extend [nested values and private record parameters](../meh-docs/audits/amd64-nested-arguments-2026-11-12/README.md)
-  with addressable local layouts and aggregate-valued calls/results,
+  and [owned private results](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
+  with addressable local layouts and borrowed/multiple record results,
   SysV argument/result classification, public record call ABIs and minimal heap semantics,
   then runtime startup, indirect/foreign calls and owned values/modules,
   followed by fresh native providers and the native amd64
@@ -119,6 +120,11 @@ performance acceptance, with fresh matching providers and unchanged installed to
 - Use eleven paired timing/RSS trials and twenty-one-pair follow-ups for
   ambiguous results. Preserve normal-concurrency performance; the +10 MB
   trial allowance does not relax the 2 GB completion gate.
+
+- Attribute the small pooled forced-build wall-cost signal in the
+  [native owned-result checkpoint](../meh-docs/audits/amd64-record-results-2026-11-12/README.md)
+  before final compiler-performance acceptance; its twenty-one-pair follow-up
+  is neutral, while the pooled wall interval remains above parity.
 
 ## Performance follow-up
 
