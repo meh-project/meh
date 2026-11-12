@@ -79,7 +79,10 @@ fixtures = {
  'methods'=>["class Box { value:int64; fn read() int64 { ret self.value } }\n@unsafe fn KernelMain() int64 { p = new Box; ret p.value }",'native heap classes require scalar fields without methods or ownership qualifiers'],
  'managed'=>["class Box { value:string }\n@unsafe fn KernelMain() int64 { p = new Box; ret int64(rawAddr(p)) }",'minimal freestanding runtime supports only data-only class and struct fields'],
  'manual'=>["class Box { value:int64 }\n@manual @unsafe fn KernelMain() int64 { p = new Box; free(p); ret 0 }",'native heap classes require automatic ownership'],
- 'signature'=>["class Box { value:int64 }\nfn Produce() Box { ret new Box }\nfn KernelMain() int64 { ret 0 }",'record values require a nonempty plain struct without methods in freestanding basic mode']
+ 'signature'=>["class Box { value:int64 }\nfn Produce(p:Box) borrow(p) Box { ret p }\nfn KernelMain() int64 { ret 0 }",'borrowed class results require their separate lifetime ABI'],
+ 'borrowed'=>["class Box { value:int64 }\nfn Read(p:borrow[Box]) int64 { ret p.value }\nfn KernelMain() int64 { ret 0 }",'native heap classes require scalar fields without methods or ownership qualifiers'],
+ 'manual-call'=>["class Box { value:int64 }\n@manual fn Consume(p:Box) {}\nfn KernelMain() int64 { ret 0 }",'native class calls require automatic ownership'],
+ 'foreign'=>["class Box { value:int64 }\nextern fn Foreign(p:Box) Box\n@unsafe fn KernelMain() int64 { p = Foreign(new Box); ret int64(rawAddr(p)) }",'foreign class calls require their separate ownership ABI']
 }
 fixtures.each do |name,(source,message)|
  File.write(File.join(ARGV[0],name+'.meh'),source+"\n")
@@ -87,7 +90,7 @@ fixtures.each do |name,(source,message)|
 end
 RUBY
 for pipeline in legacy local registers; do
- for fixture in methods managed manual signature; do
+ for fixture in methods managed manual signature borrowed manual-call foreign; do
   if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" CC="$clang" "$compiler" build "$work/project/$fixture.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime minimal --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/rejected" > "$work/reject.log" 2>&1; then
    printf 'Unexpectedly accepted heap case: %s\n' "$fixture" >&2; exit 1
   fi

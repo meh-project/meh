@@ -24,6 +24,13 @@ struct allocation { uintptr_t address; uint64_t size; bool freed; };
 static struct allocation allocations[64];
 static unsigned count,freed;
 static bool failed;
+static uintptr_t expected_frees[2];
+static unsigned remaining_frees;
+void Expect(uint64_t first,uint64_t second)
+{
+ if (remaining_frees) failed=true;
+ expected_frees[0]=first; expected_frees[1]=second; remaining_frees=2;
+}
 void retain(uintptr_t address) __asm__("mehfn.retain");
 void release(uintptr_t address,void (*deallocator)(uintptr_t)) __asm__("mehfn.release");
 static unsigned find(uintptr_t address)
@@ -60,6 +67,10 @@ void raw_free(uintptr_t address)
 {
  unsigned i=find(address);
  if (allocations[i].freed || *(int32_t *)address!=0) failed=true;
+ if (remaining_frees) {
+  if (address!=expected_frees[2-remaining_frees]) failed=true;
+  remaining_frees--;
+ }
  allocations[i].freed=true; freed++;
  // Caller results and staged owners must survive volatile register clobbers.
  __asm__ volatile("mov $17,%%rax; mov $19,%%rdi; mov $23,%%rsi; mov $29,%%r10; mov $31,%%r11; pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1"
@@ -77,7 +88,7 @@ bool Verify(uint64_t address,int64_t kind,int64_t refs)
   p->wide==(kind==2 ? UINT64_C(1005):UINT64_C(18364758544493064720)) &&
   p->single==1.0000000000000002 && p->rounded==1.0;
 }
-bool Report(int64_t expected) { return !failed && freed==(uint64_t)expected; }
+bool Report(int64_t expected) { return !failed && !remaining_frees && freed==(uint64_t)expected; }
 uint64_t Mutate(uint64_t address)
 {
  struct box *p=(struct box *)(uintptr_t)address;
@@ -86,6 +97,13 @@ uint64_t Mutate(uint64_t address)
 }
 #if HEAP_HOST_DRIVER
 extern int64_t kernel(void) __asm__("mehfn.KernelMain");
+#if !HEAP_NIL_CHECK
+extern struct empty *make_empty(bool) __asm__("mehfn.Make");
+extern struct empty *echo_empty(struct empty *) __asm__("mehfn.Echo");
+extern void consume_empty(struct empty *) __asm__("mehfn.Consume");
+extern struct empty *last(struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *) __asm__("mehfn.Last");
+extern bool nine(struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *,struct empty *) __asm__("mehfn.Nine");
+#endif
 static int32_t concurrent_refs=1;
 static unsigned callbacks;
 static void callback(uintptr_t address)
@@ -105,10 +123,24 @@ static void *reference_worker(void *unused)
 int main(void)
 {
  int64_t result=kernel();
- if (result || !Report(20)) {
+ if (result || !Report(29)) {
   fprintf(stderr,"heap case=%lld allocations=%u frees=%u provider failure=%d\n",(long long)result,count,freed,failed);
   return result ? (int)result:99;
  }
+#if !HEAP_NIL_CHECK
+ struct empty *p=make_empty(true); if (!p || p->refs!=1) return 105;
+ struct empty *q=echo_empty(p); if (q!=p || q->refs!=1) return 106;
+ consume_empty(q); if (!Report(30)) return 107;
+ p=make_empty(true); if (!p || p->refs!=1) return 108;
+ for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
+ if (!nine(p,p,p,p,p,p,p,p,p) || !Report(31)) return 109;
+ if (make_empty(false)) return 110;
+ p=make_empty(true); if (!p || p->refs!=1) return 111;
+ for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
+ q=last(p,p,p,p,p,p,p,p,p); if (q!=p || q->refs!=1) return 112;
+ consume_empty(q); if (!Report(32)) return 113;
+
+#endif
  pthread_t threads[4];
  for (unsigned i=0;i<4;i++) if (pthread_create(&threads[i],NULL,reference_worker,NULL)) return 100;
  for (unsigned i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 101;
