@@ -31,12 +31,10 @@ trials until native providers and compiler self-hosting pass their gates.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
-  then runtime startup, typed indirect calls and owned values/modules,
+  then hosted runtime startup, typed indirect calls and owned values/modules,
   followed by fresh native providers and the native amd64
-  three-generation fixpoint. The [first executable slice](../meh-docs/compiler-status.md)
-  covers entry, local calls and static ELF writing; imports and full runtime/provider
-  linkage remain unsupported. The freestanding slice accepts user-owned `_start`,
-  assembly and linker scripts for `none/amd64`, without automatic startup/full-runtime providers.
+  three-generation fixpoint. Complete imported module initialisation and full
+  runtime/provider linkage beyond the bounded minimal startup.
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
