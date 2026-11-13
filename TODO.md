@@ -28,7 +28,7 @@ trials until native providers and compiler self-hosting pass their gates.
   and [bounded nested addresses](../meh-docs/compiler-status.md)
   to hosted executables and non-Linux targets; complete class results
   borrowed without a named source and remaining managed fields. Complete class
-  manual initialisers/destructors and `borrow(self)` calls with later arguments.
+  manual initialisers/destructors.
   Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, plain-record methods and manual ownership. Complete hosted strings:
   private concat-helper call allocation parity, byte-buffer/rune conversions,
