@@ -102,6 +102,22 @@ API(struct deep,DeepEcho,(struct deep));
 API(struct deep,DeepBorrow,(struct deep));
 API(struct nested,Zero,(void));
 API(int8_t,Narrow,(struct pair,int8_t,bool));
+struct words { uint64_t value; bool flag; };
+struct records { struct pair pair; struct tiny tiny; };
+struct owned_many { struct owned owned; struct box *box; bool flag; };
+struct borrow_many { struct owned owned; struct box *box; };
+struct from_box { struct box *box; struct owned owned; };
+API(struct words,Words,(uint64_t));
+API(struct mixed,MixedPair,(void));
+API(struct doubles,FloatPair,(void));
+API(struct doubles,Converted,(void));
+API(struct tiny,BoolPack,(void));
+API(struct flags,Bool17,(void));
+API(struct records,Records,(uint64_t));
+API(struct owned_many,OwnedMany,(uint64_t));
+API(struct borrow_many,BorrowMany,(struct owned,struct box *));
+API(struct from_box,FromBox,(struct box *));
+API(struct records,ManyArgs,(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,struct pair,double,double,double,double,double,double,double,double,double,uint64_t));
 static struct owned input(uint64_t seed)
 {
  struct box *b=(void *)allocate(sizeof *b);b->refs=1;b->value=seed;
@@ -200,6 +216,33 @@ int main(void)
   plan(16,1);
   if(Narrow(p,-128,(seed&1)!=0)!=((seed&1)?-128:-127)) fail("narrow C arguments");
   balanced();
+  struct words words=Words(seed);
+  if(words.value!=(uint8_t)(seed+255) || words.flag!=!!(seed&1)) fail("tuple integer/bool result");
+  m=MixedPair();if(m.number!=-128 || m.fraction!=1.0000000000000002) fail("tuple mixed result");
+  d=FloatPair();if(d.first!=1.25 || d.second!=1.0000000000000002) fail("tuple SSE result");
+  d=Converted();if(d.first!=18446744073709551616.0 || d.second != -128.0) fail("forwarded result coercions");
+  t=BoolPack();if(!t.a || t.b || !t.c) fail("packed boolean tuple");
+  memset(&guarded,0x5a,sizeof guarded);guarded.value=Bool17();
+  for(unsigned i=0;i<17;i++) if(guarded.value.values[i]!=(i%2==0)) fail("17-byte boolean tuple");
+  for(unsigned i=0;i<sizeof guarded.canary;i++) if(guarded.canary[i]!=0x5a) fail("tuple sret overwrite");
+  balanced();
+  plan(16,1);plan(3,1);struct records records=Records(seed);
+  if(records.pair.first!=seed || records.pair.second!=seed+1 || !records.tiny.a || records.tiny.b || !records.tiny.c) fail("inline record tuple");
+  balanced();
+  plan(16,1);plan(16,1);plan(3,1);
+  records=ManyArgs(1,2,3,4,5,6,7,(struct pair){seed,seed+1},1,2,3,4,5,6,7,8,9,8);
+  if(records.pair.first!=seed+36 || records.pair.second!=seed+46 || !records.tiny.a || records.tiny.b || !records.tiny.c) fail("tuple GP/SSE/stack arguments");
+  balanced();
+  plan(16,3);struct owned_many owners=OwnedMany(seed);
+  if(owners.owned.box!=owners.box || owners.box->refs!=2 || owners.box->value!=seed || owners.owned.tag!=seed+1 || !owners.flag) fail("owned tuple transfer");
+  owners.box->refs-=2;deallocate((uintptr_t)owners.box);balanced();
+  plan(16,1);o=input(seed);struct borrow_many loan=BorrowMany(o,o.box);
+  if(loan.owned.box!=o.box || loan.box!=o.box || loan.owned.tag!=o.tag || o.box->refs!=1) fail("borrowed C tuple");
+  deallocate((uintptr_t)o.box);balanced();
+  plan(16,1);o=input(seed);struct from_box from=FromBox(o.box);
+  if(from.box!=o.box || from.owned.box!=o.box || from.owned.tag!=1 || o.box->refs!=2) fail("mixed tuple ownership");
+  o.box->refs-=2;deallocate((uintptr_t)o.box);balanced();
+
 
  }
  return 0;

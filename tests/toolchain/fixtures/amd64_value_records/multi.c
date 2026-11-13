@@ -11,7 +11,7 @@ static void prepare(void)
  switch(kind) {
  case 1: case 5: break;
  case 2: for(unsigned i=0;i<5;i++) add(16,i==0);break;
- case 3: for(unsigned i=0;i<10;i++) add(16,i==0 || i==2);break;
+ case 3: for(unsigned i=0;i<12;i++) add(16,i==0 || i==2);break;
  case 4: for(unsigned i=0;i<5;i++) add(16,i==0 || i==2);break;
  case 6: for(unsigned i=0;i<12;i++) add(16,i%3==0);break;
  default: fail("unknown multiple-result case");

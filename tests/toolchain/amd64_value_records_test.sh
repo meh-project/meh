@@ -70,11 +70,12 @@ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pi
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/imports-image"; else run "$work/imports-image"; fi
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/multi-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/multi-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/multi-image"; else run "$work/multi-image"; fi
- for rejection in imported-global export-multiple managed borrowed-class class-methods class-cycle owned-borrow recursive nullable field-move free; do
+ for rejection in imported-global foreign-multiple managed borrowed-class class-methods class-cycle owned-borrow recursive nullable field-move free; do
   case "$rejection" in
    imported-global) body='@inc ./bad
 fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64 or bool without storage attributes';;
-   export-multiple) body='fn Export(p:Point) uint64,uint64 { ret p.value,p.value }'; message='native multiple-result exports require their C tuple bridge';;
+   foreign-multiple) body='extern fn Foreign() uint64,uint64
+fn Export(p:Point) uint64 { a,b=Foreign(); ret p.value+a+b }'; message='native multiple-result C calls require their tuple bridge';;
    managed) body='struct Outer { points:[]Point }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime supports only data-only class and struct fields';;
    borrowed-class) body='class Box { value:uint64 }
@@ -126,4 +127,4 @@ printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
  done
 
 fi
-printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports, imported values and rejection controls pass\n'
+printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports, imported values, multiple results and rejection controls pass\n'
