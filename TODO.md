@@ -34,6 +34,7 @@ trials until native providers and compiler self-hosting pass their gates.
   private concat-helper call allocation parity, rune conversions,
   formatting and mutable globals.
   Complete hosted lists: remaining element types and provider integration.
+  Complete hosted maps: iteration, compound stores, remaining entry types and provider integration.
   Complete hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
@@ -42,7 +43,8 @@ trials until native providers and compiler self-hosting pass their gates.
   then hosted runtime startup, callable-valued captures, managed callback signatures,
   foreign callable pairs and remaining owned values/modules,
   followed by fresh native providers and the native amd64
-  three-generation fixpoint. Complete managed module-global storage and lifetime handling beyond scalar globals.
+  three-generation fixpoint. Complete remaining managed globals, nonliteral initialisers and provider ownership
+  beyond nil class/list/map handles.
   Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
   runtime stack growth beyond Linux minimal process frames.
