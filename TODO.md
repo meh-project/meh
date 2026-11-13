@@ -42,7 +42,8 @@ trials until native providers and compiler self-hosting pass their gates.
   then hosted runtime startup, callable-valued captures, managed callback signatures,
   foreign callable pairs and remaining owned values/modules,
   followed by fresh native providers and the native amd64
-  three-generation fixpoint. Complete managed module-global storage and lifetime handling beyond scalar globals.
+  three-generation fixpoint. Complete remaining managed globals, nonliteral initialisers and provider ownership
+  beyond nil class/list handles.
   Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
   runtime stack growth beyond Linux minimal process frames.
