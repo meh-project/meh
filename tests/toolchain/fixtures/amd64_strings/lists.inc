@@ -21,8 +21,8 @@ void list_retain(uintptr_t p) {
 void list_release(uintptr_t address,
                   uintptr_t callback) __asm__("mehfn.listRelease");
 void list_release(uintptr_t address, uintptr_t callback) {
-  if (callback)
-    fail("scalar list callback");
+  if (callback == (uintptr_t)str_release)
+    fail("list callback must preserve wrapper identity");
   if (!address)
     return;
   struct scalar_list *p = (void *)address;
@@ -32,7 +32,17 @@ void list_release(uintptr_t address, uintptr_t callback) {
   if (p->refs <= 0)
     fail("list reference count");
   if (--p->refs == 0) {
+    for (int64_t i = 0; callback && i < p->length; ++i) {
+      uintptr_t value = (uintptr_t)p->items[i];
+      p->items[i] = 0;
+      expected_list_value = value;
+      in_list_callback = true;
+      ((void (*)(uintptr_t))callback)(value);
+      in_list_callback = false;
+      ++list_callback_count;
+    }
     raw_free((uintptr_t)p->items);
+
     raw_free(address);
   }
   CLOBBER();
@@ -272,4 +282,35 @@ static void byte_list_controls(void) {
   bytes_release((uintptr_t)view);
   if (ByteEcho(NULL))
     fail("nil byte ABI");
+}
+static void string_list_controls(void) {
+  struct text *a = (void *)make((const unsigned char *)"first", 5, NULL, 0);
+  struct text *b = (void *)make((const unsigned char *)"second", 6, NULL, 0);
+  uint64_t *items = (void *)raw_alloc(16);
+  items[0] = (uintptr_t)a;
+  items[1] = (uintptr_t)b;
+  struct scalar_list *p = (void *)list_new(2, (uintptr_t)items);
+  list_retain((uintptr_t)p);
+  if (StringListEcho(p) != p || p->refs != 2)
+    fail("string list pointer ABI");
+  list_release((uintptr_t)p,
+               0); /* The separate returned list owner is consumed. */
+  struct text *value = StringListAt(p, 0);
+  if (value != a || a->refs != 2 || p->refs != 1)
+    fail("string list indexed owner");
+  str_release((uintptr_t)value);
+  value = ErrorListAt(p, 1);
+  if (value != b || b->refs != 2)
+    fail("error list indexed owner");
+  str_release((uintptr_t)value);
+  struct pair pair = StringListPair(p);
+  if (pair.a != a || pair.b != b || a->refs != 2 || b->refs != 2)
+    fail("string list tuple ABI");
+  str_release((uintptr_t)pair.a);
+  str_release((uintptr_t)pair.b);
+  /* C owns this header; dispose its two element owners explicitly. Source
+     lists separately exercise generated element callbacks and their ABI. */
+  str_release((uintptr_t)a);
+  str_release((uintptr_t)b);
+  list_release((uintptr_t)p, 0);
 }

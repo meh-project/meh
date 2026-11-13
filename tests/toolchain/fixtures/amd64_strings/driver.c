@@ -22,6 +22,9 @@ static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
 static unsigned count, freed, concats, appends, prepends;
+static bool in_list_callback;
+static uintptr_t expected_list_value;
+static unsigned list_callback_count;
 static unsigned death_phase;
 static uintptr_t dying_outer, dying_text, dying_child, dying_record,
     dying_record_text;
@@ -221,6 +224,8 @@ void str_retain(uintptr_t p) {
 }
 void str_release(uintptr_t p) __asm__("mehfn.strRelease");
 void str_release(uintptr_t p) {
+  if (in_list_callback && p != expected_list_value)
+    fail("list callback word ABI");
   if (!p || *(int32_t *)p == INT32_MAX)
     return;
   (void)index_of(p);
@@ -679,6 +684,16 @@ struct byte_pair {
 extern struct byte_pair
 BytePair(struct byte_list *) __asm__("strings.BytePair");
 static void byte_list_controls(void);
+extern uint64_t StringLists(void) __asm__("strings.StringLists");
+extern struct text *StringListAt(struct scalar_list *,
+                                 int64_t) __asm__("strings.StringListAt");
+extern struct text *ErrorListAt(struct scalar_list *,
+                                int64_t) __asm__("strings.ErrorListAt");
+extern struct scalar_list *
+StringListEcho(struct scalar_list *) __asm__("strings.StringListEcho");
+extern struct pair
+StringListPair(struct scalar_list *) __asm__("strings.StringListPair");
+static void string_list_controls(void);
 int main(void) {
   for (unsigned i = 0; i < 32; i++) {
     struct text *literal = Literal();
@@ -708,6 +723,7 @@ int main(void) {
     conversions();
     scalar_list_controls();
     byte_list_controls();
+    string_list_controls();
     if (ErrorDefault() || ErrorEcho(NULL))
       fail("null error ABI");
     struct text *error =
@@ -750,6 +766,12 @@ int main(void) {
       r = ScalarLists();
     if (!r)
       r = ByteLists();
+    if (!r) {
+      unsigned before_callbacks = list_callback_count;
+      r = StringLists();
+      if (!r && list_callback_count == before_callbacks)
+        fail("missing list element callbacks");
+    }
     if (!r)
       r = Mutation();
     if (!r)
