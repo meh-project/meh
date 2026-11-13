@@ -33,6 +33,8 @@ trials until native providers and compiler self-hosting pass their gates.
   nullable plain fields, plain-record methods and manual ownership. Complete hosted strings:
   private concat-helper call allocation parity, byte-buffer/rune conversions,
   formatting and mutable globals.
+  Complete hosted lists beyond scalar word storage: byte and managed elements,
+  collection loops, slicing, compound stores and provider integration.
   Complete hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
