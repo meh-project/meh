@@ -1,0 +1,85 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64obj
+
+class AMD64FunctionCallSite
+{
+	caller:AMD64ScalarFunction
+	key:string
+	bytes:int64
+	source:string
+	line:int64
+}
+
+fn amd64FunctionKey(sig:compiler.FnSig) string
+{
+	key=""
+	for index,p=sig.params { if index!=0 { key+=p.kind.str()+":"+p.width.str()+";" } }
+	key+=">"; for r=sig.results { key+=r.kind.str()+":"+r.width.str()+";" }; ret key
+}
+
+extend class AMD64ScalarModule
+{
+	fn recordFunctionCall(caller:AMD64ScalarFunction,sig:compiler.FnSig,bytes:int64,source:string,line:int64)
+	{
+		site=new AMD64FunctionCallSite; site.caller=caller; site.key=amd64FunctionKey(sig)
+		site.bytes=bytes; site.source=source; site.line=line; append(self.functionCalls,site)
+	}
+	fn recordFunctionDrop(caller:AMD64ScalarFunction,bytes:int64,source:string,line:int64)
+	{
+		site=new AMD64FunctionCallSite; site.caller=caller; site.key="$drop"
+		site.bytes=bytes; site.source=source; site.line=line; append(self.functionCalls,site)
+	}
+	fn completeFunctionCalls()
+	{
+		// All constructed adapters are retained by their tables. Conservatively
+		// account for every compatible target at each indirect call site, so
+		// recursive generated calls retain the ordinary stack-growth rejection.
+		for site=self.functionCalls
+		{
+			for target=self.functionTargets[site.key]
+			{
+				edge=new AMD64ScalarCallEdge; edge.target=target; edge.stackBytes=site.bytes
+				edge.source=site.source; edge.line=site.line; append(site.caller.calls,edge)
+			}
+		}
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn functionReference(n:syntax.Node)
+	{
+		t=self.types.Type(n); sig=self.functionSignature(n,t); if sig==nil { ret }
+		name="__fnref_"+n.text; info=self.module.analyser.structs[name]
+		if info==nil or len(info.fields)!=0 or info.methods["invoke"]==nil or info.methods["invoke"].ownership=="manual"
+		{ self.fail(n,"native function references require an automatic fieldless adapter"); ret }
+		invoke=self.module.function("$method."+name+".invoke")
+		if invoke==nil { self.fail(n,"missing analysed function reference adapter"); ret }
+		valueType=new compiler.SType(compiler.TK.Struct,0,name); drop=self.heapDeallocator(n,valueType); if drop==nil { ret }
+		key=t.name+"/"+name; table=self.module.functionTables[key]
+		if table==""
+		{
+			table="LmehFunction"+len(self.module.functionTables).str(); self.module.functionTables[key]=table
+			descriptor=table+".methods"
+			keys=compiler.ConformanceMethodKeys(info.methods,new(map[string]string)); strings=new([]string)
+			for method=keys { self.stringLiteral(method); append(strings,self.module.stringLiterals["literal:"+method]) }
+			append(self.module.stringObjects,amd64obj.Align(3)); append(self.module.stringObjects,amd64obj.Label(descriptor))
+			bytes=new([]byte); for shift=int64(0); shift<64; shift+=8 { append(bytes,byte(uint64(len(keys))>>uint64(shift))) }
+			append(self.module.stringObjects,amd64obj.Data(bytes))
+			for symbol=strings { append(self.module.stringObjects,amd64obj.Address(8,new amd64obj.Expression(symbol,0))) }
+			append(self.module.stringObjects,amd64obj.Align(3)); append(self.module.stringObjects,amd64obj.Label(table))
+			for symbol=[drop.symbol,invoke.symbol,descriptor] { append(self.module.stringObjects,amd64obj.Address(8,new amd64obj.Expression(symbol,0))) }
+			append(self.module.functionRoots,drop.key); append(self.module.functionRoots,invoke.key)
+			targetKey=amd64FunctionKey(sig); targets=self.module.functionTargets[targetKey]
+			if targets==nil { targets=new([]string); self.module.functionTargets[targetKey]=targets }
+			append(targets,invoke.key)
+			drops=self.module.functionTargets["$drop"]
+			if drops==nil { drops=new([]string); self.module.functionTargets["$drop"]=drops }; append(drops,drop.key)
+		}
+		arguments=len(self.operations); self.immediate(7,self.heapClassSize(info))
+		self.heapCall(n,self.heapProvider(n,"classAlloc"),uint64(1)<<7,arguments)
+		self.stringAddress(table,2)
+	}
+}
