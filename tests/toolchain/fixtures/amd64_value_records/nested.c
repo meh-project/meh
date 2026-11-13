@@ -34,7 +34,7 @@ static void live(uintptr_t address) { if(freed[index_of(address)]) fail("read fr
 bool Check(uintptr_t address,int64_t small,bool mark)
 {
  live(address);const struct private_pair *p=(void *)address;live((uintptr_t)p->left);live((uintptr_t)p->right);
- return p->left!=p->right && p->left->small==small && p->mark==mark;
+ return p->left!=p->right && p->left->small==small && p->mark==mark && p->left->flag==mark && p->left->value==(mark ? 1.0000000000000002 : 0.0) && !p->right->flag && p->right->value==0.0;
 }
 bool Independent(uintptr_t first,uintptr_t second)
 {
@@ -43,7 +43,11 @@ bool Independent(uintptr_t first,uintptr_t second)
  return a!=b && a->left!=b->left && a->left!=b->right && a->right!=b->left && a->right!=b->right;
 }
 bool EmptyLeft(uintptr_t address) { live(address);return ((struct private_pair *)address)->left==NULL; }
-struct pair CPair(struct pair p) { p.left.small++;p.right.small++;return p; }
+struct pair CPair(struct pair p)
+{
+ if(p.left.flag!=(kind==7) || p.left.value!=(kind==7 ? 1.0000000000000002 : 0.0) || p.right.flag || p.right.value!=0.0 || !p.mark) fail("C nested scalar fields");
+ p.left.small++;p.right.small++;return p;
+}
 struct parent CParent(struct parent p) { p.pair.left.small+=2;return p; }
 struct flags CFlags(struct flags p) { p.head=!p.head;p.tail=!p.tail;p.bits.a=!p.bits.a;p.bits.b=!p.bits.b;return p; }
 struct envelope CEnvelope(struct envelope p) { p.child.value+=7;return p; }
