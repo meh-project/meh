@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static unsigned allocations, frees, retains, releases;
+static unsigned allocations, frees, retains, releases, allocated_bytes;
 #define CLOBBER()                                                              \
   __asm__ volatile(                                                            \
       "mov $17,%%rax; mov $19,%%rdx; mov $23,%%rdi; mov $29,%%rsi; mov "       \
@@ -18,11 +18,12 @@ static void require(bool ok, const char *what) {
 }
 uintptr_t allocate(uint64_t size) __asm__("mehfn.classAlloc");
 uintptr_t allocate(uint64_t size) {
-  require(size == 4, "fieldless allocation size");
+  require(size == 4 || size == 16, "callable and capture allocation size");
   int32_t *p = calloc(1, size);
   require(p != NULL, "allocation");
   *p = 1;
   ++allocations;
+  allocated_bytes += (unsigned)size;
   return (uintptr_t)p;
 }
 void retain(uintptr_t p) __asm__("mehfn.retain");
@@ -55,6 +56,12 @@ void destroy(uintptr_t p) {
 }
 void weak_nil(uintptr_t p) __asm__("mehfn.weakNil");
 void weak_nil(uintptr_t p) { require(p != 0, "weak cleanup receiver"); }
+void nil_deref(uintptr_t file, int64_t line) __asm__("mehfn.nilDeref");
+void nil_deref(uintptr_t file, int64_t line) {
+  (void)file;
+  fprintf(stderr, "unexpected nil capture at line %ld\n", line);
+  abort();
+}
 
 #define DECLARE(name) extern int64_t name(void) __asm__("callbacks." #name)
 DECLARE(Local);
@@ -74,11 +81,20 @@ DECLARE(Nil);
 DECLARE(Loop);
 DECLARE(Equality);
 DECLARE(Discard);
+DECLARE(ClosureLocal);
+DECLARE(ClosureMutate);
+DECLARE(ClosureReturned);
+DECLARE(ClosureShadow);
+DECLARE(ClosureNested);
+DECLARE(ClosureLoop);
+DECLARE(ClosureEmpty);
+DECLARE(ClosureFloating);
+DECLARE(ClosureOwner);
 extern int64_t Branch(bool) __asm__("callbacks.Branch");
 struct test {
   const char *name;
   int64_t (*run)(void);
-  unsigned allocations;
+  unsigned allocations, bytes;
 };
 struct table {
   void (*drop)(uintptr_t);
@@ -101,27 +117,39 @@ extern struct callable Stacked(int64_t, int64_t, int64_t, int64_t, int64_t,
                                struct callable,
                                int64_t) __asm__("callbacks.Stacked");
 int main(void) {
-  const struct test tests[] = {{"local", Local, 1},
-                               {"alias", Alias, 1},
-                               {"replace", Replace, 2},
-                               {"move", Move, 1},
-                               {"share", Share, 1},
-                               {"owned argument", OwnedArgument, 1},
-                               {"borrowed temporary", BorrowedTemporary, 1},
-                               {"borrowed local", BorrowedLocal, 1},
-                               {"owned local", OwnedLocal, 1},
-                               {"returned", Returned, 1},
-                               {"taken", Taken, 1},
-                               {"borrowed result", BorrowedResult, 1},
-                               {"borrowed reassignment", BorrowedReassign, 2},
-                               {"nil", Nil, 0},
-                               {"loop", Loop, 4},
-                               {"equality", Equality, 5},
-                               {"discard", Discard, 2}};
+  const struct test tests[] = {
+      {"local", Local, 1, 0},
+      {"alias", Alias, 1, 0},
+      {"replace", Replace, 2, 0},
+      {"move", Move, 1, 0},
+      {"share", Share, 1, 0},
+      {"owned argument", OwnedArgument, 1, 0},
+      {"borrowed temporary", BorrowedTemporary, 1, 0},
+      {"borrowed local", BorrowedLocal, 1, 0},
+      {"owned local", OwnedLocal, 1, 0},
+      {"returned", Returned, 1, 0},
+      {"taken", Taken, 1, 0},
+      {"borrowed result", BorrowedResult, 1, 0},
+      {"borrowed reassignment", BorrowedReassign, 2, 0},
+      {"nil", Nil, 0, 0},
+      {"loop", Loop, 4, 0},
+      {"equality", Equality, 5, 0},
+      {"discard", Discard, 2, 0},
+      {"closure local", ClosureLocal, 1, 16},
+      {"closure mutation", ClosureMutate, 1, 16},
+      {"closure result", ClosureReturned, 1, 16},
+      {"closure shadow", ClosureShadow, 1, 16},
+      {"nested closure", ClosureNested, 2, 32},
+      {"closure loop", ClosureLoop, 3, 48},
+      {"empty closure", ClosureEmpty, 1, 4},
+      {"floating closure", ClosureFloating, 1, 16},
+      {"owned capture", ClosureOwner, 2, 32}};
   for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
-    allocations = frees = retains = releases = 0;
+    allocations = frees = retains = releases = allocated_bytes = 0;
     int64_t result = tests[i].run();
     if (result != 42 || allocations != tests[i].allocations ||
+        allocated_bytes !=
+            (tests[i].bytes ? tests[i].bytes : 4 * tests[i].allocations) ||
         frees != allocations || releases != retains + allocations) {
       fprintf(stderr,
               "%s: result=%ld allocations=%u frees=%u retains=%u releases=%u\n",
@@ -130,12 +158,12 @@ int main(void) {
     }
   }
   for (unsigned flag = 0; flag < 2; ++flag) {
-    allocations = frees = retains = releases = 0;
+    allocations = frees = retains = releases = allocated_bytes = 0;
     require(Branch(flag) == 42, "branch result");
     require(allocations == 1 && frees == 1 && releases == retains + 1,
             "branch ownership");
   }
-  allocations = frees = retains = releases = 0;
+  allocations = frees = retains = releases = allocated_bytes = 0;
   struct callable callback = Maker();
   require(callback.data && callback.table && callback.table->drop &&
               callback.table->invoke,

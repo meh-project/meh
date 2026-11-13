@@ -180,7 +180,7 @@ done <<'TYPED_REJECTIONS'
 fn Unsupported(callback:borrow[fn(string) string]) { callback("value") }|native callable arguments currently require scalar values
 fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require a scalar or void result
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values currently require scalar or callable host signatures
-fn Unsupported() int64 { seed:int64=2; callback=fn(value:int64) int64 { ret value+seed }; ret callback(40) }|native callable value requires a local binding or declared function reference
+fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|native heap class fields require scalar, class or plain record values
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
 extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
@@ -205,7 +205,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   typed_driver "$work/typed.o"
  done
  run "$work/typed-reference" "$fixture/owned.meh" "$stdlib" "$work/owned-callables.ll" callbacks
- roots=callbacks.Local,callbacks.Alias,callbacks.Replace,callbacks.Move,callbacks.Share,callbacks.OwnedArgument,callbacks.BorrowedTemporary,callbacks.BorrowedLocal,callbacks.OwnedLocal,callbacks.Returned,callbacks.Taken,callbacks.BorrowedResult,callbacks.BorrowedReassign,callbacks.Nil,callbacks.Branch,callbacks.Loop,callbacks.Equality,callbacks.Discard,callbacks.Maker,callbacks.Empty,callbacks.Pass,callbacks.Stacked
+ roots=callbacks.Local,callbacks.Alias,callbacks.Replace,callbacks.Move,callbacks.Share,callbacks.OwnedArgument,callbacks.BorrowedTemporary,callbacks.BorrowedLocal,callbacks.OwnedLocal,callbacks.Returned,callbacks.Taken,callbacks.BorrowedResult,callbacks.BorrowedReassign,callbacks.Nil,callbacks.Branch,callbacks.Loop,callbacks.Equality,callbacks.Discard,callbacks.Maker,callbacks.Empty,callbacks.Pass,callbacks.Stacked,callbacks.ClosureLocal,callbacks.ClosureMutate,callbacks.ClosureReturned,callbacks.ClosureShadow,callbacks.ClosureNested,callbacks.ClosureLoop,callbacks.ClosureEmpty,callbacks.ClosureFloating,callbacks.ClosureOwner
  run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/owned-callables.ll" -o "$work/owned-callables.bc"
  for level in 0 2; do
   passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
