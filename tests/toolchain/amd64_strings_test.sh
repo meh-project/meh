@@ -10,7 +10,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_strings"
-cat "$fixture/driver.c" "$fixture/lists.inc" > "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" > "$work/driver.c"
 mkdir "$work/project" "$work/deny"
 : > "$work/mehkfile"
 cp "$fixture/main.meh" "$work/main.meh"
@@ -62,6 +62,8 @@ while IFS='|' read -r source diagnostic; do
  fi
  if ! grep -F "$diagnostic" "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
 done <<'CASES'
+fn Unsupported() string { ret str([byte(65)],0.5,1) }|str() start must be an integer
+fn Unsupported() string { ret str([byte(65)],0,1.5) }|str() count must be an integer
 fn Unsupported() { for value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Unsupported() { for _,value="abc" {} }|native collection iteration currently requires supported hosted lists
 class Item { children:[]Item } fn Unsupported() []Item { ret [new Item] }|recursive owned class cleanup requires runtime stack growth
@@ -77,7 +79,7 @@ cp "$fixture/reference.meh" "$work/project/main.meh"
 run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
 opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
-roots=mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
+roots=mehfn.NewBytes,mehfn.StringBytes,mehfn.BytesString,mehfn.BytesRangeString,mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
 run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
 sed 's/strings[.]/mehfn./g' "$work/driver.c" > "$work/reference-driver.c"
 for level in 0 2; do

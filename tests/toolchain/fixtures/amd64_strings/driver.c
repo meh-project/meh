@@ -710,6 +710,7 @@ struct byte_pair {
 extern struct byte_pair
 BytePair(struct byte_list *) __asm__("strings.BytePair");
 static void byte_list_controls(void);
+static void byte_string_controls(void);
 extern uint64_t ManagedLists(void) __asm__("strings.ManagedLists");
 extern uint64_t StringLists(void) __asm__("strings.StringLists");
 extern struct text *StringListAt(struct scalar_list *,
@@ -750,6 +751,7 @@ int main(void) {
     conversions();
     scalar_list_controls();
     byte_list_controls();
+    byte_string_controls();
     string_list_controls();
     if (ErrorDefault() || ErrorEcho(NULL))
       fail("null error ABI");
