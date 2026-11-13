@@ -32,7 +32,7 @@ trials until native providers and compiler self-hosting pass their gates.
   Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, plain-record methods and manual ownership. Complete hosted strings:
   private concat-helper call allocation parity, rune conversions,
-  formatting and mutable globals.
+  formatting.
   Complete hosted lists: remaining element types and provider integration.
   Complete hosted maps: compound stores, remaining entry types and provider integration.
   Complete hosted allocation/lifetime support
@@ -44,7 +44,7 @@ trials until native providers and compiler self-hosting pass their gates.
   foreign callable pairs and remaining owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete remaining managed globals, nonliteral initialisers and provider ownership
-  beyond nil class/list/map handles.
+  beyond nil class/list/map handles and static string/error values.
   Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
   runtime stack growth beyond Linux minimal process frames.
