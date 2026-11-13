@@ -116,6 +116,8 @@ static void check_list_bounds(void *pointer, int64_t length, bool packed) {
       fail("list bounds control");
   }
 }
+extern struct scalar_list *ScalarSlice(struct scalar_list *, int64_t,
+                                       int64_t) __asm__("strings.ScalarSlice");
 static void scalar_list_controls(void) {
   static uint64_t words[2] = {17, 23};
   static struct scalar_list immortal = {INT32_MAX, 2, 2, words};
@@ -129,6 +131,20 @@ static void scalar_list_controls(void) {
   items[0] = UINT64_C(0x8000000000000000);
   items[1] = 37;
   struct scalar_list *p = (void *)list_new(2, (uintptr_t)items);
+  unsigned allocated = count;
+  struct scalar_list *copy = ScalarSlice(p, 0, INT64_MAX);
+  if (count != allocated + 2 || copy == p || copy->refs != 1 ||
+      copy->length != 2 || copy->capacity != 2 || copy->items == p->items ||
+      copy->items[0] != items[0] || copy->items[1] != 37 || p->refs != 1)
+    fail("scalar slice C ABI/allocation");
+  list_release((uintptr_t)copy, 0);
+  allocated = count;
+  copy = ScalarSlice(NULL, INT64_MIN, INT64_MAX);
+  if (!copy || count != allocated + 2 || copy->length || copy->capacity ||
+      copy->refs != 1)
+    fail("nil scalar slice C ABI/allocation");
+  list_release((uintptr_t)copy, 0);
+
   list_retain((uintptr_t)p);
   if (ScalarListEcho(p) != p || p->refs != 2 || ScalarListAt(p, 0) != INT64_MIN)
     fail("list scalar ABI");
@@ -249,6 +265,21 @@ void bytes_append(uintptr_t address, int64_t value) {
   p->items[p->length++] = (unsigned char)value;
   CLOBBER();
 }
+uintptr_t bytes_slice(uintptr_t address, int64_t start,
+                      int64_t count) __asm__("mehfn.bytesSlice");
+uintptr_t bytes_slice(uintptr_t address, int64_t start, int64_t count) {
+  const struct byte_list *source = (const void *)address;
+  if (!source || start < 0 || count <= 0 || start >= source->length)
+    return bytes_new(0);
+  if (count > source->length - start)
+    count = source->length - start;
+  struct byte_list *result = (void *)bytes_new(count);
+  memcpy(result->items, source->items + start, (size_t)count);
+  CLOBBER();
+  return (uintptr_t)result;
+}
+extern struct byte_list *ByteSlice(struct byte_list *, int64_t,
+                                   int64_t) __asm__("strings.ByteSlice");
 struct byte_list *CByteView(struct byte_list *p) { return p; }
 static void byte_list_controls(void) {
   unsigned allocated = count, released = freed;
@@ -269,6 +300,24 @@ static void byte_list_controls(void) {
   if (p->length != 4 || p->capacity != 4 || p->refs != 1 ||
       p->storage->refs != 1 || memcmp(p->items, "\0\1\376\377", 4))
     fail("byte literal layout");
+  allocated = count;
+  struct byte_list *copy = ByteSlice(p, -9, INT64_MAX);
+  if (count != allocated + 3 || copy == p || copy->refs != 1 ||
+      copy->length != 4 || copy->capacity != 4 || copy->items == p->items ||
+      memcmp(copy->items, p->items, 4) || copy->view ||
+      copy->storage->refs != 1)
+    fail("byte slice C ABI/allocation");
+  copy->items[0] = 128;
+  if (p->items[0] != 0)
+    fail("byte slice independence");
+  bytes_release((uintptr_t)copy);
+  allocated = count;
+  copy = ByteSlice(NULL, INT64_MIN, INT64_MAX);
+  if (!copy || count != allocated + 3 || copy->length || copy->capacity ||
+      copy->refs != 1)
+    fail("nil byte slice C ABI/allocation");
+  bytes_release((uintptr_t)copy);
+
   list_retain((uintptr_t)p);
   if (ByteEcho(p) != p || p->refs != 2)
     fail("byte echo ABI");
