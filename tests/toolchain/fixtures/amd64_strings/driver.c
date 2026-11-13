@@ -20,6 +20,42 @@ static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
 static unsigned count, freed, concats, appends, prepends;
+static unsigned method_cleanup_phase;
+static uintptr_t method_other, method_text, method_record, method_source;
+void MethodSource(uint64_t address) { method_source = address; }
+bool MethodReference(uint64_t address, int64_t expected) {
+  return *(int32_t *)(uintptr_t)address == expected;
+}
+void MethodObserve(uint64_t other, uint64_t text, uint64_t record) {
+  if (method_cleanup_phase || record == method_source ||
+      *(int32_t *)(uintptr_t)other != 1)
+    abort();
+  method_other = other;
+  method_text = text;
+  method_record = record;
+  method_cleanup_phase = 1;
+}
+void MethodAfter(void) {
+  if (method_cleanup_phase != 4)
+    abort();
+  method_cleanup_phase = 0;
+}
+static bool constructor_tracking;
+static unsigned constructor_events;
+static uintptr_t constructor_owner;
+void ConstructorEvent(uint64_t mark) {
+  if (mark != ++constructor_events)
+    abort();
+  if (mark == 2) {
+    const uint64_t *owner = (const void *)constructor_owner;
+    const struct text *text = (const void *)(uintptr_t)owner[1];
+    const uintptr_t *cell = (const void *)(uintptr_t)owner[3];
+    if (*(const int32_t *)owner != 2 || !text || text->length || owner[2] ||
+        !cell || ((const struct text *)cell[0])->length || cell[1] ||
+        owner[4] || owner[5])
+      abort();
+  }
+}
 static uintptr_t string_base(const unsigned char *data) {
   uintptr_t result;
   memcpy(&result, data - 8, sizeof result);
@@ -62,6 +98,17 @@ void raw_free(uintptr_t p) __asm__("mehfn.runtimeRawFree");
 void raw_free(uintptr_t p) {
   if (!p)
     return;
+  if (method_cleanup_phase) {
+    unsigned expected = p == method_text     ? 1
+                        : p == method_other  ? 2
+                        : p == method_record ? 3
+                                             : 0;
+    if (expected) {
+      if (method_cleanup_phase != expected)
+        abort();
+      ++method_cleanup_phase;
+    }
+  }
   unsigned i = index_of(p);
   live[i] = false;
   freed++;
@@ -73,6 +120,11 @@ uintptr_t class_alloc(uint64_t n) __asm__("mehfn.classAlloc");
 uintptr_t class_alloc(uint64_t n) {
   uintptr_t p = raw_alloc(n);
   *(int32_t *)p = 1;
+  if (constructor_tracking && n == 48) {
+    constructor_tracking = false;
+    constructor_owner = p;
+    ConstructorEvent(1);
+  }
   return p;
 }
 void retain(uintptr_t p) __asm__("mehfn.retain");
@@ -423,6 +475,7 @@ extern int64_t Length(struct text *) __asm__("strings.Length");
 extern uint8_t Byte(struct text *, int64_t) __asm__("strings.Byte");
 extern uint64_t Run(void) __asm__("strings.Run");
 extern uint64_t Methods(void) __asm__("strings.Methods");
+extern uint64_t Constructors(void) __asm__("strings.Constructors");
 extern double NilMethod(void) __asm__("strings.NilMethod");
 static void check_nil_method(void) {
   expecting_nil_method = true;
@@ -526,7 +579,13 @@ int main(void) {
     builders();
     slices();
     check_nil_method();
-    uint64_t r = Methods();
+    constructor_tracking = true;
+    constructor_events = 0;
+    uint64_t r = Constructors();
+    if (constructor_tracking || constructor_events != 5)
+      fail("constructor allocation/evaluation order");
+    if (!r)
+      r = Methods();
     if (!r)
       r = Mutation();
     if (!r)
