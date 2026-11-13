@@ -21,10 +21,18 @@ struct text {
 static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
+static unsigned value_kind[4096];
 static unsigned count, freed, concats, appends, prepends;
 static bool in_list_callback;
 static uintptr_t expected_list_value;
+static unsigned expected_list_kind;
 static unsigned list_callback_count;
+static unsigned list_deaths;
+static int64_t list_death_sum;
+void ListBoxDeath(int64_t value) {
+  ++list_deaths;
+  list_death_sum += value;
+}
 static unsigned death_phase;
 static uintptr_t dying_outer, dying_text, dying_child, dying_record,
     dying_record_text;
@@ -95,6 +103,13 @@ static unsigned index_of(uintptr_t p) {
   fail("dead/untracked allocation");
   return 0;
 }
+static void callback_argument(uintptr_t p, unsigned kind) {
+  if (in_list_callback && expected_list_kind == kind) {
+    if (p != expected_list_value)
+      fail("list callback word ABI");
+    in_list_callback = false;
+  }
+}
 static void death_step(unsigned expected) {
   if (death_phase != expected)
     fail("destructor cleanup order");
@@ -145,6 +160,7 @@ uintptr_t raw_alloc(uint64_t size) {
   memset(p, 0xa5, (size_t)size);
   blocks[count] = p;
   sizes[count] = (size_t)size;
+  value_kind[count] = 0;
   live[count++] = true;
   return (uintptr_t)p;
 }
@@ -185,6 +201,7 @@ void raw_free(uintptr_t p) {
 uintptr_t class_alloc(uint64_t n) __asm__("mehfn.classAlloc");
 uintptr_t class_alloc(uint64_t n) {
   uintptr_t p = raw_alloc(n);
+  value_kind[index_of(p)] = 2;
   *(int32_t *)p = 1;
   if (constructor_tracking && n == 48) {
     constructor_tracking = false;
@@ -202,6 +219,7 @@ void retain(uintptr_t p) {
 }
 void release(uintptr_t p, void (*drop)(uintptr_t)) __asm__("mehfn.release");
 void release(uintptr_t p, void (*drop)(uintptr_t)) {
+  callback_argument(p, 2);
   if (p && *(int32_t *)p != INT32_MAX) {
     (void)index_of(p);
     if (--*(int32_t *)p == 0)
@@ -224,8 +242,7 @@ void str_retain(uintptr_t p) {
 }
 void str_release(uintptr_t p) __asm__("mehfn.strRelease");
 void str_release(uintptr_t p) {
-  if (in_list_callback && p != expected_list_value)
-    fail("list callback word ABI");
+  callback_argument(p, 1);
   if (!p || *(int32_t *)p == INT32_MAX)
     return;
   (void)index_of(p);
@@ -242,6 +259,7 @@ static uintptr_t make(const unsigned char *a, size_t alen,
   size_t len = alen + blen;
   uintptr_t base = raw_alloc(24 + len + 1);
   struct text *s = (void *)raw_alloc(sizeof *s);
+  value_kind[index_of((uintptr_t)s)] = 1;
   s->refs = 1;
   s->data = (void *)(base + 24);
   s->capacity = len + 1;
@@ -343,6 +361,7 @@ uintptr_t prepend_string(uintptr_t a, uintptr_t b) {
     head = 16;
   uintptr_t base = raw_alloc(8 + head + cap);
   struct text *r = (void *)raw_alloc(sizeof *r);
+  value_kind[index_of((uintptr_t)r)] = 1;
   r->refs = 1;
   r->data = (void *)(base + 8 + head);
   r->capacity = cap;
@@ -684,6 +703,7 @@ struct byte_pair {
 extern struct byte_pair
 BytePair(struct byte_list *) __asm__("strings.BytePair");
 static void byte_list_controls(void);
+extern uint64_t ManagedLists(void) __asm__("strings.ManagedLists");
 extern uint64_t StringLists(void) __asm__("strings.StringLists");
 extern struct text *StringListAt(struct scalar_list *,
                                  int64_t) __asm__("strings.StringListAt");
@@ -771,6 +791,14 @@ int main(void) {
       r = StringLists();
       if (!r && list_callback_count == before_callbacks)
         fail("missing list element callbacks");
+    }
+    if (!r) {
+      unsigned before_deaths = list_deaths;
+      int64_t before_sum = list_death_sum;
+      r = ManagedLists();
+      if (!r && (list_deaths != before_deaths + 3 ||
+                 list_death_sum != before_sum + 123))
+        fail("list class destructor count/value");
     }
     if (!r)
       r = Mutation();

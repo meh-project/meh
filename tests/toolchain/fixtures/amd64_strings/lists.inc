@@ -7,6 +7,7 @@ struct scalar_list {
 uintptr_t list_new(int64_t count, uintptr_t items) __asm__("mehfn.listNew");
 uintptr_t list_new(int64_t count, uintptr_t items) {
   struct scalar_list *p = (void *)raw_alloc(sizeof *p);
+  value_kind[index_of((uintptr_t)p)] = 3;
   p->refs = 1;
   p->length = p->capacity = count;
   p->items = (void *)items;
@@ -21,6 +22,7 @@ void list_retain(uintptr_t p) {
 void list_release(uintptr_t address,
                   uintptr_t callback) __asm__("mehfn.listRelease");
 void list_release(uintptr_t address, uintptr_t callback) {
+  callback_argument(address, 3);
   if (callback == (uintptr_t)str_release)
     fail("list callback must preserve wrapper identity");
   if (!address)
@@ -35,10 +37,27 @@ void list_release(uintptr_t address, uintptr_t callback) {
     for (int64_t i = 0; callback && i < p->length; ++i) {
       uintptr_t value = (uintptr_t)p->items[i];
       p->items[i] = 0;
+      bool saved_pending = in_list_callback;
+      uintptr_t saved_value = expected_list_value;
+      unsigned saved_kind = expected_list_kind;
+      unsigned kind = value ? 1 : 0, block = count;
+      for (unsigned j = 0; j < count; ++j)
+        if (live[j] && (uintptr_t)blocks[j] == value) {
+          block = j;
+          kind = value_kind[j];
+          break;
+        }
       expected_list_value = value;
+      expected_list_kind = kind;
       in_list_callback = true;
       ((void (*)(uintptr_t))callback)(value);
-      in_list_callback = false;
+      if (kind && in_list_callback)
+        fail("missing typed list callback");
+      if (!kind && block < count && live[block])
+        fail("list record box was not released");
+      in_list_callback = saved_pending;
+      expected_list_value = saved_value;
+      expected_list_kind = saved_kind;
       ++list_callback_count;
     }
     raw_free((uintptr_t)p->items);
@@ -170,6 +189,7 @@ uintptr_t bytes_new(int64_t n) {
   memset(items, 0, (size_t)n);
   struct byte_storage *s = storage_new(items);
   struct byte_list *p = (void *)raw_alloc(sizeof *p);
+  value_kind[index_of((uintptr_t)p)] = 3;
   p->refs = 1;
   p->length = p->capacity = n;
   p->items = items;
@@ -180,6 +200,7 @@ uintptr_t bytes_new(int64_t n) {
 }
 void bytes_release(uintptr_t address) __asm__("mehfn.bytesRelease");
 void bytes_release(uintptr_t address) {
+  callback_argument(address, 3);
   if (!address)
     return;
   struct byte_list *p = (void *)address;
