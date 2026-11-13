@@ -17,7 +17,7 @@ cp -R "$root/tests/toolchain/fixtures/teardown_cancellation" "$tmp/source"
 find "$tmp/source" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
-cases=${MEH_TEARDOWN_CASES:-'plain class class-pair record pair-assignment list interface-list interface-overwrite tuple-list tuple-overwrite map map-overwrite interface-map interface-map-overwrite tuple-map tuple-map-overwrite any any-record interface-channel tuple-channel manual-tuple manual-interface'}
+cases=${MEH_TEARDOWN_CASES:-'plain string-slice string-slice-temporary string-slice-field class class-pair record pair-assignment list interface-list interface-overwrite tuple-list tuple-overwrite map map-overwrite interface-map interface-map-overwrite tuple-map tuple-map-overwrite any any-record interface-channel tuple-channel manual-tuple manual-interface'}
 case " $cases " in *' plain '*) ;; *) cases="plain $cases" ;; esac
 failed=0
 : > "$tmp/counts.tsv"
