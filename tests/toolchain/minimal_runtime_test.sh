@@ -30,12 +30,10 @@ find_tool()
 }
 
 scope=${1:-all}
-case "$scope" in all|arithmetic) ;; *) fail 'usage: minimal_runtime_test.sh [all|arithmetic]';; esac
+case "$scope" in all|arithmetic|symbols) ;; *) fail 'usage: minimal_runtime_test.sh [all|arithmetic|symbols]';; esac
 
 [ -x "$compiler" ] || fail "compiler not found: $compiler"
-llvm_nm=$(find_tool llvm-nm)
 llvm_opt=$(find_tool opt)
-llvm_llc=$(find_tool llc)
 check_arithmetic_ir()
 {
 	# Both freestanding providers must resolve checked arithmetic diagnostics.
@@ -66,6 +64,26 @@ check_arithmetic_ir()
 	done
 }
 
+check_runtime_symbols()
+{
+ mkdir "$tmpd/symbols"
+ for mode in basic minimal; do
+  names='divZero nilDeref'
+  if [ "$mode" = minimal ]; then names="$names runtimeRawAlloc runtimeRawFree classAlloc retain release runtimeAbort strRetain strRelease"; fi
+  : > "$tmpd/symbols/main.meh"
+  for name in $names; do printf 'fn %s(value:uint64) uint64 { ret value+1 }\n' "$name" >> "$tmpd/symbols/main.meh"; done
+  for target in linux/amd64 none/arm64; do
+   MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm "$compiler" emit-ir "$tmpd/symbols/main.meh" --stdlib "$root/stdlib" --freestanding --runtime "$mode" --target "$target" --force -o "$tmpd/symbols.ll" > "$tmpd/symbols.log" 2>&1 || { cat "$tmpd/symbols.log" >&2; fail 'could not emit runtime helper shadows'; }
+   "$llvm_opt" --passes=verify -disable-output "$tmpd/symbols.ll" || fail 'runtime helper shadow IR failed verification'
+   for name in $names; do grep -Fq "define i64 @mehfn.main.$name(" "$tmpd/symbols.ll" || fail "missing distinct source symbol $name"; done
+  done
+ done
+ echo 'Runtime helper shadows: basic/minimal AMD64/ARM64 IR verified'
+}
+check_runtime_symbols
+if [ "$scope" = symbols ]; then exit 0; fi
+llvm_nm=$(find_tool llvm-nm)
+llvm_llc=$(find_tool llc)
 check_arithmetic_ir
 if [ "$scope" = arithmetic ]; then exit 0; fi
 llvm_objdump=$(find_tool llvm-objdump)
