@@ -30,7 +30,8 @@ trials until native providers and compiler self-hosting pass their gates.
   borrowed without a named source, managed fields and method lifetimes.
   Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, methods and manual ownership. Complete hosted strings:
-  private concat-helper call allocation parity, conversions and mutable globals.
+  private concat-helper call allocation parity, error/byte-buffer/rune conversions,
+  formatting and mutable globals.
   Complete hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
