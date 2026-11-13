@@ -117,6 +117,96 @@ uintptr_t concat(uintptr_t a, uintptr_t b) {
   struct text *x = (void *)a, *y = (void *)b;
   return make(x->data, (size_t)x->length, y->data, (size_t)y->length);
 }
+uintptr_t append_string(uintptr_t a, uintptr_t b) __asm__("mehfn.strAppend");
+uintptr_t append_string(uintptr_t a, uintptr_t b) {
+  struct text *x = (void *)a, *y = (void *)b;
+  uint64_t alen = x->length, blen = y->length;
+  if (x->refs == 1 && x->capacity) {
+    uint64_t cap = x->capacity;
+    while (cap < alen + blen + 1)
+      cap = cap < 16 ? 16 : cap * 2;
+    if (cap != x->capacity) {
+      uintptr_t base = raw_alloc(24 + cap),
+                oldbase = *(uintptr_t *)(x->data - 8);
+      unsigned char *data = (void *)(base + 24);
+      memcpy(data, x->data, (size_t)alen);
+      raw_free(oldbase);
+      x->data = data;
+      x->capacity = cap;
+      *(uintptr_t *)(data - 8) = base;
+    }
+    memmove((void *)(x->data + alen), y->data, (size_t)blen);
+    ((unsigned char *)x->data)[alen + blen] = 0;
+    x->length = alen + blen;
+    return a;
+  }
+  uintptr_t result = make(x->data, (size_t)alen, y->data, (size_t)blen);
+  str_release(a);
+  return result;
+}
+uintptr_t slice_string(uintptr_t address, int64_t lo,
+                       int64_t hi) __asm__("mehfn.strSlice");
+uintptr_t slice_string(uintptr_t address, int64_t lo, int64_t hi) {
+  if (!address)
+    return make(NULL, 0, NULL, 0);
+  struct text *s = (void *)address;
+  if (s->refs != INT32_MAX)
+    (void)index_of(address);
+  int64_t n = (int64_t)s->length,
+          start = lo < 0   ? 0
+                  : lo > n ? n
+                           : lo,
+          end = hi < 0   ? n
+                : hi > n ? n
+                         : hi;
+  return make(s->data + start, end > start ? (size_t)(end - start) : 0, NULL,
+              0);
+}
+extern struct text *Range(struct text *, int64_t,
+                          int64_t) __asm__("strings.Range");
+extern struct text *From(struct text *, int64_t) __asm__("strings.From");
+extern struct text *Until(struct text *, int64_t) __asm__("strings.Until");
+extern struct text *All(struct text *) __asm__("strings.All");
+extern struct text *SliceTemporary(void) __asm__("strings.SliceTemporary");
+extern struct text *SliceSnapshot(void) __asm__("strings.SliceSnapshot");
+extern uint64_t Mutation(void) __asm__("strings.Mutation");
+static void slices(void) {
+  static const unsigned char bytes[] = {'a', 0, 0xc3, 0xb8, 'z'};
+  struct text *input = (void *)make(bytes, sizeof bytes, NULL, 0);
+  const struct {
+    int64_t lo, hi;
+    size_t start, len;
+  } cases[] = {{0, 5, 0, 5},   {1, 4, 1, 3},
+               {-1, -1, 0, 5}, {INT64_MIN, INT64_MAX, 0, 5},
+               {3, 2, 3, 0},   {INT64_MAX, INT64_MIN, 5, 0},
+               {-2, 2, 0, 2},  {2, INT64_MAX, 2, 3},
+               {5, 5, 5, 0}};
+  for (size_t j = 0; j < sizeof cases / sizeof cases[0]; j++) {
+    struct text *r = Range(input, cases[j].lo, cases[j].hi);
+    if (r == input || r->refs != 1 || r->length != cases[j].len ||
+        memcmp(r->data, bytes + cases[j].start, cases[j].len))
+      fail("slice content/ownership");
+    str_release((uintptr_t)r);
+  }
+  struct text *a = From(input, 2), *b = Until(input, 2), *c = All(input),
+              *d = Range(NULL, 0, 5);
+  if (a->length != 3 || memcmp(a->data, bytes + 2, 3) || b->length != 2 ||
+      memcmp(b->data, bytes, 2) || c->length != 5 ||
+      memcmp(c->data, bytes, 5) || d->length != 0 || input->refs != 1)
+    fail("omitted/nil slice");
+  str_release((uintptr_t)a);
+  str_release((uintptr_t)b);
+  str_release((uintptr_t)c);
+  str_release((uintptr_t)d);
+  str_release((uintptr_t)input);
+  a = SliceTemporary();
+  b = SliceSnapshot();
+  if (a->length != 4 || memcmp(a->data, "empo", 4) || b->length != 3 ||
+      memcmp(b->data, "bcd", 3))
+    fail("temporary/mutating slice");
+  str_release((uintptr_t)a);
+  str_release((uintptr_t)b);
+}
 int32_t cmp(uintptr_t a, uintptr_t b) __asm__("mehfn.strCmp");
 int32_t cmp(uintptr_t a, uintptr_t b) {
   const struct text *x = (void *)a, *y = (void *)b;
@@ -209,7 +299,10 @@ int main(void) {
     str_release((uintptr_t)project);
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
-    uint64_t r = Run();
+    slices();
+    uint64_t r = Mutation();
+    if (!r)
+      r = Run();
     if (!r)
       r = Foreign();
     if (r) {
