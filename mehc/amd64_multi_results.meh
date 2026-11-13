@@ -1,0 +1,94 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+
+extend class AMD64LeafCode
+{
+	fn hasMultiResult(sig:compiler.FnSig) bool { ret self.module.processFrames and sig!=nil and len(sig.results)>1 }
+	// Each private lane is a word containing a scalar or an owned pointer.
+	// Public C tuples have a separate layout and are not admitted here.
+	fn multiCall(n:syntax.Node,callee:AMD64ScalarFunction,forward:compiler.FnSig) int64
+	{
+		for t=callee.sig.results { self.immediate(0,0); if !self.rawStage(n) { ret 0 } }
+		base=-8*(self.homeCount+self.depth)
+		self.frameMemory(amd64.LEA,base,0); if !self.rawStage(n) { ret 0 }
+		self.scalarCallResults(n,callee,true,self.homeCount+self.depth,forward); ret base
+	}
+	fn multiAcquireResults(n:syntax.Node,sig:compiler.FnSig,resultSlot:int64,forward:compiler.FnSig) []int64
+	{
+		originals=new([]int64)
+		for index,t=sig.results
+		{
+			original=int64(0); borrowed=self.heapBorrowResultAt(sig,index)>=0
+			if forward!=nil and self.heapBorrowResultAt(forward,index)>=0
+			{
+				if !borrowed { self.fail(n,"borrowed forwarding requires a borrowed result lane"); ret originals }
+				source=self.heapBorrowResultAt(sig,index)
+				if self.heapRecordType(sig.params[source]) and self.heapBorrowTemporary(n.parts[source])
+				{ self.fail(n,"borrowed record forwarding requires a stable source argument"); ret originals }
+				self.heapTemporary(resultSlot,11); self.frameResultLoad(11,index)
+				if !self.rawStage(n) { ret originals }; original=self.homeCount+self.depth
+			}
+			append(originals,original)
+			if !borrowed or !self.heapValueType(t) { continue }
+			self.heapTemporary(resultSlot,11); self.frameResultLoad(11,index); self.heapAcquire(n,t)
+			self.heapTemporary(resultSlot,11); self.frameResultStore(11,index)
+		}
+		ret originals
+	}
+	fn multiRestoreResults(n:syntax.Node,sig:compiler.FnSig,resultSlot:int64,originals:[]int64)
+	{
+		for index,slot=originals
+		{
+			if slot==0 { continue }
+			self.heapTemporary(resultSlot,11); self.frameResultLoad(11,index); self.heapRelease(n,sig.results[index])
+			self.heapTemporary(slot,0); self.heapTemporary(resultSlot,11); self.frameResultStore(11,index)
+		}
+	}
+	fn frameResultLoad(base:int64,index:int64)
+	{ self.recordArgumentMemory(amd64.MOVLoad,base,8*index,new compiler.SType(compiler.TK.UInt,64,"")) }
+	fn frameResultStore(base:int64,index:int64)
+	{ self.recordArgumentMemory(amd64.MOVStore,base,8*index,new compiler.SType(compiler.TK.UInt,64,"")) }
+	fn multiReturn(n:syntax.Node)
+	{
+		sig=self.currentFunction.sig; values=n.parts
+		if len(values)==1 and values[0].kind==syntax.N.Tuple { values=values[0].parts }
+		base=int64(0)
+		if len(values)==1 and values[0].kind==syntax.N.Call
+		{
+			callee=self.module.function(self.types.CallTarget(values[0]))
+			if callee==nil or len(callee.sig.results)!=len(sig.results) { self.fail(n,"multiple-result forwarding requires an analysed local call"); ret }
+			base=self.multiCall(values[0],callee,sig)
+		}
+		else
+		{
+			if len(values)!=len(sig.results) { self.fail(n,"multiple return requires one value per result lane"); ret }
+			slots=new([]int64)
+			for index,value=values
+			{
+				t=sig.results[index]; self.expression(value); self.coerceDouble(self.types.Type(value),t); self.narrow(t)
+				if t.kind==compiler.TK.Bool { self.normaliseBoolean(0) }
+				if self.heapValueType(t)
+				{
+					if self.heapBorrowResultAt(sig,index)<0 { if !self.heapOwned(value) { self.heapAcquire(n,t) } }
+					else if self.heapOwned(value) { self.fail(value,"borrowed result lanes require stable source aliases"); ret }
+				}
+				if !self.rawStage(n) { ret }; append(slots,self.homeCount+self.depth)
+			}
+			for index,slot=slots
+			{
+				self.heapTemporary(slot,0); self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+			}
+		}
+		if base!=0
+		{
+			for index,t=sig.results
+			{
+				self.frameMemory(amd64.MOVLoad,base+8*index,0); self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+			}
+		}
+		if self.heap!=nil { self.heapCleanupUntil(n,0) }
+		self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),0); self.finish()
+	}
+}
