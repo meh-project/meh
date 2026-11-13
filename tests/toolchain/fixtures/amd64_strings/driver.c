@@ -18,6 +18,20 @@ static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
 static unsigned count, freed, concats, appends, prepends;
+static uintptr_t string_base(const unsigned char *data) {
+  uintptr_t result;
+  memcpy(&result, data - 8, sizeof result);
+  return result;
+}
+static void store_base(const unsigned char *data, uintptr_t base) {
+  memcpy((void *)(data - 8), &base, sizeof base);
+}
+static unsigned field_events;
+void FieldEvent(uint64_t mark) {
+  if (mark != ++field_events)
+    abort();
+}
+extern uint64_t FieldUpdates(void) __asm__("strings.FieldUpdates");
 static void fail(const char *s) {
   fprintf(stderr, "strings: %s\n", s);
   abort();
@@ -88,8 +102,7 @@ void str_release(uintptr_t p) {
   (void)index_of(p);
   struct text *s = (void *)p;
   if (--s->refs == 0) {
-    uintptr_t data =
-        s->capacity ? *(uintptr_t *)(s->data - 8) : (uintptr_t)s->data;
+    uintptr_t data = s->capacity ? string_base(s->data) : (uintptr_t)s->data;
     raw_free(data);
     raw_free(p);
   }
@@ -104,7 +117,7 @@ static uintptr_t make(const unsigned char *a, size_t alen,
   s->data = (void *)(base + 24);
   s->capacity = len + 1;
   s->length = len;
-  *(uintptr_t *)(s->data - 8) = base;
+  store_base(s->data, base);
   if (alen)
     memcpy((void *)s->data, a, alen);
   if (blen)
@@ -132,14 +145,13 @@ uintptr_t append_string(uintptr_t a, uintptr_t b) {
     while (cap < alen + blen + 1)
       cap = cap < 16 ? 16 : cap * 2;
     if (cap != x->capacity) {
-      uintptr_t base = raw_alloc(24 + cap),
-                oldbase = *(uintptr_t *)(x->data - 8);
+      uintptr_t base = raw_alloc(24 + cap), oldbase = string_base(x->data);
       unsigned char *data = (void *)(base + 24);
       memcpy(data, x->data, (size_t)alen);
       raw_free(oldbase);
       x->data = data;
       x->capacity = cap;
-      *(uintptr_t *)(data - 8) = base;
+      store_base(data, base);
     }
     memmove((void *)(x->data + alen), y->data, (size_t)blen);
     ((unsigned char *)x->data)[alen + blen] = 0;
@@ -160,12 +172,12 @@ uintptr_t prepend_string(uintptr_t a, uintptr_t b) {
     (void)index_of(b);
   uint64_t alen = x->length, blen = y->length;
   if (x->refs == 1 && x->capacity) {
-    uintptr_t base = *(uintptr_t *)(x->data - 8);
+    uintptr_t base = string_base(x->data);
     if ((uintptr_t)x->data - base - 8 >= blen) {
       unsigned char *data = (unsigned char *)x->data - blen;
       memmove(data, y->data, (size_t)blen);
       data[alen + blen] = 0;
-      *(uintptr_t *)(data - 8) = base;
+      store_base(data, base);
       x->data = data;
       x->length = alen + blen;
       return a;
@@ -185,7 +197,7 @@ uintptr_t prepend_string(uintptr_t a, uintptr_t b) {
   r->data = (void *)(base + 8 + head);
   r->capacity = cap;
   r->length = len;
-  *(uintptr_t *)(r->data - 8) = base;
+  store_base(r->data, base);
   memcpy((void *)r->data, y->data, (size_t)blen);
   memcpy((void *)(r->data + blen), x->data, (size_t)alen);
   ((unsigned char *)r->data)[len] = 0;
@@ -240,6 +252,9 @@ static void builders(void) {
       memcmp(result->data, "oldvaluetailend", 15))
     fail("prefix source snapshot");
   str_release((uintptr_t)result);
+  field_events = 0;
+  if (FieldUpdates() || field_events != 4)
+    fail("field order/ownership");
   if (PrependCase())
     fail("prepend identity/alias/headroom");
 }

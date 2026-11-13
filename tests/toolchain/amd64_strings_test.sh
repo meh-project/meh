@@ -29,6 +29,16 @@ for pipeline in legacy local registers; do
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/strings.o"
  driver "$work/strings.o" "$fixture/driver.c"
 done
+mkdir "$work/reject"
+cat > "$work/reject/main.meh" <<'MEH'
+class Box { text:string }
+fn Fresh() Box { ret new Box }
+@manual fn Run() { Fresh().text+="x" }
+MEH
+if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
+ printf 'Native manual string field update was accepted\n' >&2; exit 1
+fi
+if ! grep -E 'native (heap classes|string field updates) require automatic ownership' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 # Generate reference IR through production analysis and IrGen. External runtime
 # providers use the same C ledger; internalise only uncalled library definitions.
@@ -38,7 +48,7 @@ cp "$fixture/reference.meh" "$work/project/main.meh"
 run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
 opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
-roots=mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase
+roots=mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates
 run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
 sed 's/strings[.]/mehfn./g' "$fixture/driver.c" > "$work/reference-driver.c"
 for level in 0 2; do
