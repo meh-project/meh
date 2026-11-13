@@ -1,0 +1,150 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+
+// Frame constructors and heap copies have the same public data layout. A flag
+// beside each pointer binding records whether that binding owns a heap block.
+class AMD64ValueRecords
+{
+	flags:map[int64]int64
+	constructors:map[uint64]int64
+	declarations:map[int64]uint64
+	hoisted:map[int64]bool
+	fn init() { self.flags=new(map[int64]int64); self.constructors=new(map[uint64]int64); self.declarations=new(map[int64]uint64); self.hoisted=new(map[int64]bool) }
+}
+
+extend class AMD64LeafCode
+{
+	fn heapRecordType(t:compiler.SType) bool
+	{
+		if self.module==nil or !self.module.processFrames or t==nil or t.kind!=compiler.TK.Struct { ret false }
+		info=self.module.analyser.structs[t.name]; ret info!=nil and !info.isClass
+	}
+	fn heapValueType(t:compiler.SType) bool { ret self.heapClassType(t) or self.heapRecordType(t) }
+	fn heapValueInfo(n:syntax.Node,t:compiler.SType) compiler.StructInfo
+	{
+		if !self.heapRecordType(t) { ret self.heapClassInfo(n,t) }
+		info=self.module.analyser.structs[t.name]
+		if info.isUnion or info.isVariant or len(info.methods)!=0 or len(info.fields)==0 or t.nullable
+		{ self.fail(n,"minimal records require nonempty plain scalar fields without methods or nullable storage"); ret nil }
+		for field=info.fields { if !amd64LeafType(field.typ) { self.fail(n,"minimal record fields require scalar values"); ret nil } }
+		ret info
+	}
+	fn prepareValueRecords(function:syntax.Node)
+	{
+		if self.module==nil or !self.module.processFrames { ret }
+		self.valueRecords=new AMD64ValueRecords
+		for index,parameter=function.extra
+		{
+			t=self.currentFunction.sig.params[index]; if !self.heapRecordType(t) { continue }
+			identity=-index-1; binding=self.types.Binding(parameter); if binding!=nil { identity=binding.identity }
+			self.valueReserveFlag(parameter,identity); self.valueRecords.declarations[identity]=1
+		}
+		self.collectValueStorage(function.tail)
+	}
+	fn valueReserveFlag(n:syntax.Node,identity:int64)
+	{
+		if self.valueRecords.flags[identity]!=0 { ret }
+		base=self.reserveRecordStorage(n,8); self.valueRecords.flags[identity]=-base/8
+	}
+	fn collectValueStorage(nodes:[]syntax.Node)
+	{
+		for n=nodes
+		{
+			binding=self.types.Binding(n)
+			if binding!=nil and self.heapRecordType(binding.typ)
+			{
+				self.valueReserveFlag(n,binding.identity)
+				if n.kind==syntax.N.VarDecl and self.valueRecords.declarations[binding.identity]==0 { self.valueRecords.declarations[binding.identity]=amd64RecordAddressKey(n) }
+			}
+			if n.kind==syntax.N.New and self.heapRecordType(self.types.Type(n))
+			{
+				info=self.heapValueInfo(n,self.types.Type(n)); if info==nil { ret }
+				self.valueRecords.constructors[amd64RecordAddressKey(n)]=self.reserveRecordStorage(n,compiler.CRecordSize(info))
+			}
+			if n.kind==syntax.N.If
+			{
+				for first=n.extra
+				{
+					if first.kind!=syntax.N.VarDecl or first.value==1 or len(first.extra)!=0 { continue }
+					binding=self.types.Binding(first); if binding==nil or !self.heapRecordType(binding.typ) { continue }
+					if self.valueRecords.declarations[binding.identity]!=0 { continue }
+					for second=n.more
+					{
+						if second.kind!=syntax.N.VarDecl or second.value==1 or len(second.extra)!=0 { continue }
+						other=self.types.Binding(second)
+						if other!=nil and other.identity==binding.identity { self.valueRecords.hoisted[binding.identity]=true }
+					}
+				}
+			}
+			self.collectValueStorage(n.parts)
+			if n.kind==syntax.N.If and len(n.parts)==1 and n.parts[0].kind==syntax.N.BoolLit
+			{
+				if n.parts[0].value!=0 { self.collectValueStorage(n.extra) } else { self.collectValueStorage(n.more) }; continue
+			}
+			self.collectValueStorage(n.extra)
+			if n.kind==syntax.N.For and !n.flag and len(n.extra)==1 and n.extra[0].kind==syntax.N.BoolLit and n.extra[0].value==0 { continue }
+			self.collectValueStorage(n.more); self.collectValueStorage(n.tail)
+			if n.kind==syntax.N.Return or n.kind==syntax.N.Break or n.kind==syntax.N.Continue { ret }
+		}
+	}
+	fn valueFlag(identity:int64,owned:bool)
+	{
+		if self.valueRecords==nil { ret }; slot=self.valueRecords.flags[identity]; if slot==0 { ret }
+		value=int64(0); if owned { value=1 }; self.immediate(11,value); self.home(amd64.MOVStore,slot,11)
+	}
+	fn valueInitialiseParameters(n:syntax.Node)
+	{
+		if self.valueRecords==nil { ret }
+		for index,parameter=n.extra
+		{
+			if !self.heapRecordType(self.currentFunction.sig.params[index]) { continue }
+			identity=-index-1; binding=self.types.Binding(parameter); if binding!=nil { identity=binding.identity }
+			self.valueFlag(identity,!self.heapBorrowsParameter(self.currentFunction.sig,index))
+		}
+	}
+	fn heapAcquire(n:syntax.Node,t:compiler.SType)
+	{
+		if self.heapRecordType(t) { self.valueCopy(n,t) } else { self.heapRetain(n) }
+	}
+	fn valueFree(n:syntax.Node)
+	{
+		done=self.label(); self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,done)
+		self.registers(amd64.MOVReg,7,0); provider=self.heapProvider(n,"rawFree"); if provider!=nil { provider.weak=true }
+		self.heapCall(n,provider,uint64(1)<<7); self.mark(done)
+	}
+	fn valueCleanupBinding(n:syntax.Node,identity:int64)
+	{
+		slot=self.valueRecords.flags[identity]; done=self.label()
+		self.home(amd64.MOVLoad,slot,11); self.registers(amd64.TESTReg,11,11); self.branch(amd64.Jcc,4,done)
+		self.valueFree(n); self.mark(done)
+	}
+	fn valueReplace(n:syntax.Node,target:syntax.Node,value:syntax.Node,t:compiler.SType)
+	{
+		binding=self.types.Binding(target); if binding==nil { self.fail(n,"record assignment requires an analysed local binding"); ret }
+		owned=true
+		if value==nil { self.valueZero(n,t) }
+		else
+		{
+			self.expression(value)
+			fresh=self.valueConstructor(value)
+			if n.kind==syntax.N.VarDecl and fresh and self.valueKeepsFrame(n,binding.identity)
+			{ owned=false }
+			else if !self.heapOwned(value) { self.valueCopy(n,t) }
+		}
+		if self.error!="" or !self.rawStage(n) { ret }
+		slot=self.bindingSlot(target); self.home(amd64.MOVLoad,slot,0); self.valueCleanupBinding(n,binding.identity)
+		self.heapTemporary(self.homeCount+self.depth,0); self.home(amd64.MOVStore,slot,0)
+		self.valueFlag(binding.identity,owned); self.rawPop(0)
+	}
+	fn valueConstructor(n:syntax.Node) bool
+	{
+		for n.kind==syntax.N.Group and len(n.parts)==1 { n=n.parts[0] }
+		ret n.kind==syntax.N.New and self.heapRecordType(self.types.Type(n))
+	}
+	fn valueKeepsFrame(n:syntax.Node,identity:int64) bool
+	{
+		ret self.valueRecords.declarations[identity]==amd64RecordAddressKey(n) and !self.valueRecords.hoisted[identity]
+	}
+}
