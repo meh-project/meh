@@ -75,7 +75,7 @@ mut global:[]int64=new([]int64) fn Unsupported() int64 { ret 0 }|module global r
 fn Unsupported() { values=new(map[string]string); values["key"]+="tail" }|native map compound stores are not yet supported
 fn Unsupported() { values=new(map[string]string); for key,value=values {} }|native collection iteration currently requires supported hosted lists
 struct Value { word:int64 } fn Unsupported() { values=new(map[string]Value) }|native maps currently require scalar or string keys and values
-@manual fn Unsupported() int64 { values=new(map[string]string); ret len(values) }|native heap classes require automatic ownership
+@manual fn Unsupported() int64 { values=new(map[string]string); length=len(values); free(values); ret length }|native heap classes require automatic ownership
 CASES
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 # Generate reference IR through production analysis and IrGen. External runtime
