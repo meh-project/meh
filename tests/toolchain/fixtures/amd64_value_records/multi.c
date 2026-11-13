@@ -11,6 +11,8 @@ struct c_views { struct box *a,*b; bool ok; };
 static unsigned views_calls;
 void CViews(struct box *p,struct c_views *out)
 { if(!RefBox((uintptr_t)p,views_calls++%3==0 ? 1 : 3,p->value)) fail("C argument holds");*out=(struct c_views){p,p,true}; }
+void CForwardViews(struct box *p,struct c_views *out)
+{ if(!RefBox((uintptr_t)p,views_calls++%3==0 ? 2 : 3,p->value)) fail("forwarded C argument holds");*out=(struct c_views){p,p,true}; }
 struct c_pair { uint64_t first,second; };
 struct c_nest { struct c_pair pair; bool flag; };
 struct c_records { struct c_nest nest; struct c_pair pair; bool ok; };
@@ -20,19 +22,21 @@ struct c_cell { struct box *box; uint64_t tag; };
 struct c_owned { struct box *box; struct c_cell cell; bool ok; };
 void COwned(struct box *p,struct c_owned *out)
 { if(!RefBox((uintptr_t)p,1,p->value)) fail("C owned argument");p->refs+=2;*out=(struct c_owned){p,{p,p->value+1},true}; }
-static unsigned case_count(void) { return 10; }
+void CParts(struct box *p,struct c_owned *out)
+{ if(!RefBox((uintptr_t)p,2,p->value)) fail("C mixed argument");p->refs++;*out=(struct c_owned){p,{p,p->value+1},true}; }
+static unsigned case_count(void) { return 15; }
 static void prepare(void)
 {
  count=allocated=frees=views_calls=0;end=(uintptr_t)(heap+cursor);
  switch(kind) {
- case 1: case 5: case 7: break;
+ case 1: case 5: case 7: case 11: break;
  case 2: for(unsigned i=0;i<5;i++) add(16,i==0);break;
  case 3: for(unsigned i=0;i<12;i++) add(16,i==0 || i==2);break;
  case 4: for(unsigned i=0;i<5;i++) add(16,i==0 || i==2);break;
  case 6: for(unsigned i=0;i<12;i++) add(16,i%3==0);break;
- case 8: add(16,true);break;
- case 9: for(unsigned i=0;i<6;i++) add(16,false);break;
- case 10: for(unsigned i=0;i<4;i++) add(16,i%2==0);break;
+ case 8: case 12: add(16,true);break;
+ case 9: case 13: for(unsigned i=0;i<6;i++) add(16,false);break;
+ case 10: case 14: case 15: for(unsigned i=0;i<4;i++) add(16,i%2==0);break;
  default: fail("unknown multiple-result case");
  }
 }
