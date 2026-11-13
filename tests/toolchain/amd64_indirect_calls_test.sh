@@ -182,6 +182,8 @@ fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); 
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values currently require scalar or callable host signatures
 fn Unsupported() int64 { seed:int64=2; callback=fn(value:int64) int64 { ret value+seed }; ret callback(40) }|native callable value requires a local binding or declared function reference
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
+extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
+extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
 TYPED_REJECTIONS
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 controls='C only (LLVM tools not configured)'
