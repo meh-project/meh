@@ -9,3 +9,5 @@
 - Run `sh scripts/check-build-size.sh` before and after large validation runs.
   At the limit, clear obsolete generated work before starting another build.
 - Preserve live jobs, required comparison inputs and the latest verified compiler.
+- Consolidate documentation at capability or release milestones. Keep interim
+  status and test details in Git or temporary workspace notes, not `meh-docs`.
