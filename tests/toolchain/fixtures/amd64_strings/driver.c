@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -126,6 +127,27 @@ static uintptr_t make(const unsigned char *a, size_t alen,
   return (uintptr_t)s;
 }
 uintptr_t concat(uintptr_t a, uintptr_t b) __asm__("mehfn.strConcat");
+uintptr_t signed_text(int64_t value) __asm__("mehfn.fmtIntString");
+uintptr_t signed_text(int64_t value) {
+  char bytes[32];
+  int n = snprintf(bytes, sizeof bytes, "%" PRId64, value);
+  return make((const unsigned char *)bytes, (size_t)n, NULL, 0);
+}
+uintptr_t unsigned_text(uint64_t value) __asm__("mehfn.fmtUintString");
+uintptr_t unsigned_text(uint64_t value) {
+  char bytes[32];
+  int n = snprintf(bytes, sizeof bytes, "%" PRIu64, value);
+  return make((const unsigned char *)bytes, (size_t)n, NULL, 0);
+}
+static uint64_t expected_float;
+uintptr_t float_text(double value) __asm__("mehfn.fmtFloatString");
+uintptr_t float_text(double value) {
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  if (bits != expected_float)
+    fail("formatter floating argument bits");
+  return make((const unsigned char *)"float", 5, NULL, 0);
+}
 uintptr_t concat(uintptr_t a, uintptr_t b) {
   ++concats;
   struct text *x = (void *)a, *y = (void *)b;
@@ -376,8 +398,11 @@ struct pair {
 extern struct pair Pair(struct text *) __asm__("strings.Pair");
 static void check_text(struct text *s, const char *want) {
   size_t n = strlen(want);
-  if (!s || s->length != n || memcmp(s->data, want, n))
+  if (!s || s->length != n || memcmp(s->data, want, n)) {
+    fprintf(stderr, "wanted '%s', got '%.*s'\n", want, s ? (int)s->length : 0,
+            s ? (const char *)s->data : "");
     fail("text mismatch");
+  }
 }
 extern uint64_t Foreign(void) __asm__("strings.Foreign");
 extern struct text *Literal(void) __asm__("strings.Literal");
@@ -387,6 +412,67 @@ extern struct text *Join(struct text *, struct text *) __asm__("strings.Join");
 extern int64_t Length(struct text *) __asm__("strings.Length");
 extern uint8_t Byte(struct text *, int64_t) __asm__("strings.Byte");
 extern uint64_t Run(void) __asm__("strings.Run");
+extern struct text *SignedText(int64_t) __asm__("strings.SignedText");
+extern struct text *UnsignedText(uint64_t) __asm__("strings.UnsignedText");
+extern struct text *NarrowText(int64_t) __asm__("strings.NarrowText");
+extern struct text *ByteText(uint64_t) __asm__("strings.ByteText");
+extern struct text *FloatText(double) __asm__("strings.FloatText");
+extern struct text *RoundedText(double) __asm__("strings.RoundedText");
+extern struct text *BoolText(bool) __asm__("strings.BoolText");
+extern struct text *IdentityText(struct text *) __asm__("strings.IdentityText");
+extern struct text *
+ConversionLifetime(int64_t) __asm__("strings.ConversionLifetime");
+static void checked_conversion(struct text *s, const char *want) {
+  check_text(s, want);
+  str_release((uintptr_t)s);
+}
+static void conversions(void) {
+  const int64_t signed_cases[] = {0, -1, INT64_MIN, INT64_MAX};
+  const uint64_t unsigned_cases[] = {0, UINT64_C(1) << 63, UINT64_MAX};
+  char want[32];
+  for (size_t j = 0; j < sizeof signed_cases / sizeof signed_cases[0]; ++j) {
+    snprintf(want, sizeof want, "%" PRId64, signed_cases[j]);
+    checked_conversion(SignedText(signed_cases[j]), want);
+  }
+  for (size_t j = 0; j < sizeof unsigned_cases / sizeof unsigned_cases[0];
+       ++j) {
+    snprintf(want, sizeof want, "%" PRIu64, unsigned_cases[j]);
+    checked_conversion(UnsignedText(unsigned_cases[j]), want);
+  }
+  checked_conversion(NarrowText(-128), "-128");
+  checked_conversion(NarrowText(384), "-128");
+  checked_conversion(ByteText(255), "255");
+  checked_conversion(ByteText(511), "255");
+  checked_conversion(BoolText(false), "false");
+  checked_conversion(BoolText(true), "true");
+  const uint64_t float_cases[] = {0,
+                                  UINT64_C(0x8000000000000000),
+                                  UINT64_C(0x3ff199999999999a),
+                                  UINT64_C(0xbff199999999999a),
+                                  UINT64_C(0x0000000000000001),
+                                  UINT64_C(0x7fefffffffffffff),
+                                  UINT64_C(0x7ff0000000000000),
+                                  UINT64_C(0xfff0000000000000),
+                                  UINT64_C(0x7ff8000000001234)};
+  for (size_t j = 0; j < sizeof float_cases / sizeof float_cases[0]; ++j) {
+    double value;
+    memcpy(&value, &float_cases[j], sizeof value);
+    expected_float = float_cases[j];
+    checked_conversion(FloatText(value), "float");
+    double rounded = (double)(float)value;
+    memcpy(&expected_float, &rounded, sizeof rounded);
+    checked_conversion(RoundedText(value), "float");
+  }
+  struct text *input = (void *)make((const unsigned char *)"owned", 5, NULL, 0);
+  retain((
+      uintptr_t)input); /* Transfer a separate owner to the source parameter. */
+  struct text *output = IdentityText(input);
+  if (input != output || input->refs != 2)
+    fail("identity conversion ownership");
+  str_release((uintptr_t)input);
+  checked_conversion(output, "owned");
+  checked_conversion(ConversionLifetime(-17), "-17falsetrue");
+}
 int main(void) {
   for (unsigned i = 0; i < 32; i++) {
     struct text *literal = Literal();
@@ -413,6 +499,7 @@ int main(void) {
     str_release((uintptr_t)project);
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
+    conversions();
     builders();
     slices();
     uint64_t r = Mutation();
