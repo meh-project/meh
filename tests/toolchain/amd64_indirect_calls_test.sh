@@ -12,6 +12,7 @@ trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_indirect_calls"
 mkdir -p "$work/project" "$work/deny"
+: > "$work/mehkfile"
 cp "$fixture/main.meh" "$fixture/callback.S" "$work/project/"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" "$work/project/"
 cat > "$work/linker" <<'LINK'
@@ -149,4 +150,50 @@ C
   else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/owned-driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
  done
 fi
-printf 'Native amd64 callbacks: all pipelines, freestanding/process minimal, source symbols, ownership and C/LLVM controls pass\n'
+# Hosted typed callbacks use the public data/itab pair. The C invoke routines
+# consume the dispatch hold, poison all volatile registers and check exact
+# reference counts, including replacement of the original owner by an argument.
+mkdir "$work/typed"
+cp "$fixture/typed.meh" "$work/typed/main.meh"
+typed_driver() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$fixture/typed-driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$fixture/typed-driver.c" "$1" -o "$work/typed-driver"; run "$work/typed-driver"; fi
+}
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/callbacks.o"
+ typed_driver "$work/callbacks.o"
+done
+while IFS='|' read -r source diagnostic; do
+ printf '%s\n' "$source" > "$work/typed/main.meh"
+ rc=0
+ env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/typed-rejection.log" 2>&1 || rc=$?
+ if [ "$rc" -ne 1 ] || ! grep -Fq "$diagnostic" "$work/typed-rejection.log" || [ -e "$work/rejected.o" ]; then cat "$work/typed-rejection.log" >&2; exit 1; fi
+done <<'TYPED_REJECTIONS'
+fn Unsupported(callback:fn(int64) int64) int64 { ret callback(1) }|native callable parameters currently require explicit borrowing
+fn Unsupported(callback:borrow[fn(string) string]) { callback("value") }|native callable arguments currently require scalar values
+fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require a scalar or void result
+struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable parameters currently require scalar host signatures
+fn Target(value:int64) int64 { ret value } fn Accept(callback:borrow[fn(int64) int64]) int64 { ret callback(1) } fn Unsupported() int64 { ret Accept(Target) }|native callable values currently require a local borrowed parameter
+TYPED_REJECTIONS
+[ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
+controls='C only (LLVM tools not configured)'
+if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ mkdir "$work/typed-reference-project"
+ cp "$root"/mehc/*.meh "$work/typed-reference-project/"
+ cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/typed-reference-project/"
+ cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/typed-reference-project/main.meh"
+ run "$compiler" build "$work/typed-reference-project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/typed-reference"
+ # Use production C exports: whole-object private Meh signatures deliberately
+ # retain LLVM's aggregate ABI and cannot serve as direct C boundary controls.
+ run "$work/typed-reference" "$fixture/typed.meh" "$stdlib" "$work/typed.ll" callbacks
+ roots=callbacks.Invoke,callbacks.Grouped,callbacks.Forward,callbacks.Twice,callbacks.Boundary,callbacks.Narrow,callbacks.Boolean,callbacks.Widened,callbacks.ByteArgument,callbacks.UnsignedArgument,callbacks.ByteResult,callbacks.UnsignedResult,callbacks.Floating,callbacks.FloatWidth,callbacks.Nothing,callbacks.Ordered,callbacks.Stacked
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/typed.ll" -o "$work/typed.bc"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/typed.bc" -o "$work/typed-optimised.bc"
+  run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/typed-optimised.bc" -o "$work/typed.o"
+  typed_driver "$work/typed.o"
+ done
+ controls='C and LLVM O0/O2'
+fi
+printf 'Native amd64 callbacks: raw and borrowed typed calls, all pipelines, %s controls and exact lifetimes pass\n' "$controls"
