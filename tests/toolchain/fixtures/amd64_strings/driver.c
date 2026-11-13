@@ -17,7 +17,7 @@ struct text {
 static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
-static unsigned count, freed;
+static unsigned count, freed, concats, appends, prepends;
 static void fail(const char *s) {
   fprintf(stderr, "strings: %s\n", s);
   abort();
@@ -114,11 +114,17 @@ static uintptr_t make(const unsigned char *a, size_t alen,
 }
 uintptr_t concat(uintptr_t a, uintptr_t b) __asm__("mehfn.strConcat");
 uintptr_t concat(uintptr_t a, uintptr_t b) {
+  ++concats;
   struct text *x = (void *)a, *y = (void *)b;
+  if (x->refs != INT32_MAX)
+    (void)index_of(a);
+  if (y->refs != INT32_MAX)
+    (void)index_of(b);
   return make(x->data, (size_t)x->length, y->data, (size_t)y->length);
 }
 uintptr_t append_string(uintptr_t a, uintptr_t b) __asm__("mehfn.strAppend");
 uintptr_t append_string(uintptr_t a, uintptr_t b) {
+  ++appends;
   struct text *x = (void *)a, *y = (void *)b;
   uint64_t alen = x->length, blen = y->length;
   if (x->refs == 1 && x->capacity) {
@@ -143,6 +149,99 @@ uintptr_t append_string(uintptr_t a, uintptr_t b) {
   uintptr_t result = make(x->data, (size_t)alen, y->data, (size_t)blen);
   str_release(a);
   return result;
+}
+uintptr_t prepend_string(uintptr_t a, uintptr_t b) __asm__("mehfn.strPrepend");
+uintptr_t prepend_string(uintptr_t a, uintptr_t b) {
+  ++prepends;
+  struct text *x = (void *)a, *y = (void *)b;
+  if (x->refs != INT32_MAX)
+    (void)index_of(a);
+  if (y->refs != INT32_MAX)
+    (void)index_of(b);
+  uint64_t alen = x->length, blen = y->length;
+  if (x->refs == 1 && x->capacity) {
+    uintptr_t base = *(uintptr_t *)(x->data - 8);
+    if ((uintptr_t)x->data - base - 8 >= blen) {
+      unsigned char *data = (unsigned char *)x->data - blen;
+      memmove(data, y->data, (size_t)blen);
+      data[alen + blen] = 0;
+      *(uintptr_t *)(data - 8) = base;
+      x->data = data;
+      x->length = alen + blen;
+      return a;
+    }
+  }
+  uint64_t len = alen + blen, cap = x->capacity;
+  if (cap < 16)
+    cap = 16;
+  while (cap < len + 1 + 16)
+    cap *= 2;
+  uint64_t head = len + 1;
+  if (head < 16)
+    head = 16;
+  uintptr_t base = raw_alloc(8 + head + cap);
+  struct text *r = (void *)raw_alloc(sizeof *r);
+  r->refs = 1;
+  r->data = (void *)(base + 8 + head);
+  r->capacity = cap;
+  r->length = len;
+  *(uintptr_t *)(r->data - 8) = base;
+  memcpy((void *)r->data, y->data, (size_t)blen);
+  memcpy((void *)(r->data + blen), x->data, (size_t)alen);
+  ((unsigned char *)r->data)[len] = 0;
+  str_release(a);
+  return (uintptr_t)r;
+}
+extern struct text *Chain(struct text *, struct text *, struct text *,
+                          struct text *) __asm__("strings.Chain");
+extern struct text *Prepend(struct text *,
+                            struct text *) __asm__("strings.Prepend");
+extern struct text *ChainSnapshot(void) __asm__("strings.ChainSnapshot");
+extern struct text *PrefixSnapshot(void) __asm__("strings.PrefixSnapshot");
+extern uint64_t PrependCase(void) __asm__("strings.PrependCase");
+static void builders(void) {
+  struct text *input = (void *)make((const unsigned char *)"a", 1, NULL, 0);
+  unsigned start = count;
+  concats = appends = prepends = 0;
+  struct text *result = Chain(input, input, input, input);
+  if (result != (void *)blocks[start + 1] || result->length != 4 ||
+      memcmp(result->data, "aaaa", 4) || input->refs != 1 ||
+      count - start != 3 || concats != 1 || appends != 2 || prepends)
+    fail("chained concatenation allocation plan");
+  str_release((uintptr_t)result);
+  str_release((uintptr_t)input);
+  struct text prefix = {INT32_MAX, (const unsigned char *)"pre", 0, 3};
+  for (unsigned shared = 0; shared < 2; shared++) {
+    input = (void *)make((const unsigned char *)"base", 4, NULL, 0);
+    if (shared)
+      str_retain((uintptr_t)input);
+    start = count;
+    concats = appends = prepends = 0;
+    result = Prepend(input, &prefix);
+    if (result->length != 7 || memcmp(result->data, "prebase", 7) ||
+        (shared ? result == input || input->length != 4 || input->refs != 1 ||
+                      count - start != 2
+                : result != input || count != start) ||
+        prepends != 1 || concats || appends)
+      fail("prepend allocation plan");
+    if (shared)
+      str_release((uintptr_t)input);
+    str_release((uintptr_t)result);
+  }
+  concats = appends = prepends = 0;
+  result = ChainSnapshot();
+  if (concats != 3 || appends || prepends || result->length != 13 ||
+      memcmp(result->data, "oldvaluetail!", 13))
+    fail("chain source snapshot");
+  str_release((uintptr_t)result);
+  concats = appends = prepends = 0;
+  result = PrefixSnapshot();
+  if (concats != 1 || appends || prepends != 2 || result->length != 15 ||
+      memcmp(result->data, "oldvaluetailend", 15))
+    fail("prefix source snapshot");
+  str_release((uintptr_t)result);
+  if (PrependCase())
+    fail("prepend identity/alias/headroom");
 }
 uintptr_t slice_string(uintptr_t address, int64_t lo,
                        int64_t hi) __asm__("mehfn.strSlice");
@@ -299,6 +398,7 @@ int main(void) {
     str_release((uintptr_t)project);
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
+    builders();
     slices();
     uint64_t r = Mutation();
     if (!r)
