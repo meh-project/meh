@@ -54,6 +54,21 @@ MEH
  if ! grep -F 'native C error-record boundaries are not yet supported' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
 done
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
+while IFS='|' read -r source diagnostic; do
+ printf '%s\n' "$source" > "$work/reject/main.meh"
+ if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
+  printf 'Unsupported native list case was accepted: %s\n' "$source" >&2; exit 1
+ fi
+ if ! grep -F "$diagnostic" "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
+done <<'CASES'
+fn Unsupported() []string { ret ["text"] }|native lists currently require non-byte scalar elements
+fn Unsupported() []byte { ret [byte(1)] }|native lists currently require non-byte scalar elements
+@manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
+struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
+fn Unsupported() { value=[int64(1)]; value[0]+=1 }|native list compound stores are not yet supported
+fn Unsupported() []int64 { value=[int64(1)]; ret value[:] }|unsupported native list expression
+CASES
+[ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 # Generate reference IR through production analysis and IrGen. External runtime
 # providers use the same C ledger; internalise only uncalled library definitions.
 cp "$root"/mehc/*.meh "$work/project/"
@@ -62,7 +77,7 @@ cp "$fixture/reference.meh" "$work/project/main.meh"
 run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
 opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
-roots=mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
+roots=mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
 run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
 sed 's/strings[.]/mehfn./g' "$fixture/driver.c" > "$work/reference-driver.c"
 for level in 0 2; do

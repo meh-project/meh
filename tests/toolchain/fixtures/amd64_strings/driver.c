@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 struct text {
   int32_t refs;
   const unsigned char *data;
@@ -644,6 +646,22 @@ static void conversions(void) {
   checked_conversion(output, "owned");
   checked_conversion(ConversionLifetime(-17), "-17falsetrue");
 }
+extern uint64_t ScalarLists(void) __asm__("strings.ScalarLists");
+extern struct scalar_list *
+ScalarListDefault(void) __asm__("strings.ScalarListDefault");
+extern struct scalar_list *
+ScalarListEcho(struct scalar_list *) __asm__("strings.ScalarListEcho");
+extern int64_t ScalarListAt(struct scalar_list *,
+                            int64_t) __asm__("strings.ScalarListAt");
+extern double ScalarListFloatAt(struct scalar_list *,
+                                int64_t) __asm__("strings.ScalarListFloatAt");
+struct scalar_pair {
+  struct scalar_list *a;
+  uint64_t n;
+};
+extern struct scalar_pair
+ScalarListPair(struct scalar_list *) __asm__("strings.ScalarListPair");
+static void scalar_list_controls(void);
 int main(void) {
   for (unsigned i = 0; i < 32; i++) {
     struct text *literal = Literal();
@@ -671,6 +689,7 @@ int main(void) {
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
     conversions();
+    scalar_list_controls();
     if (ErrorDefault() || ErrorEcho(NULL))
       fail("null error ABI");
     struct text *error =
@@ -710,6 +729,8 @@ int main(void) {
     if (!r)
       r = BorrowedReceivers();
     if (!r)
+      r = ScalarLists();
+    if (!r)
       r = Mutation();
     if (!r)
       r = Run();
@@ -727,4 +748,111 @@ int main(void) {
   }
   puts("managed string controls passed");
   return 0;
+}
+
+struct scalar_list {
+  int32_t refs;
+  int64_t length, capacity;
+  uint64_t *items;
+};
+uintptr_t list_new(int64_t count, uintptr_t items) __asm__("mehfn.listNew");
+uintptr_t list_new(int64_t count, uintptr_t items) {
+  struct scalar_list *p = (void *)raw_alloc(sizeof *p);
+  p->refs = 1;
+  p->length = p->capacity = count;
+  p->items = (void *)items;
+  CLOBBER();
+  return (uintptr_t)p;
+}
+void list_retain(uintptr_t p) __asm__("mehfn.listRetain");
+void list_retain(uintptr_t p) {
+  retain(p);
+  CLOBBER();
+}
+void list_release(uintptr_t address,
+                  uintptr_t callback) __asm__("mehfn.listRelease");
+void list_release(uintptr_t address, uintptr_t callback) {
+  if (callback)
+    fail("scalar list callback");
+  if (!address)
+    return;
+  struct scalar_list *p = (void *)address;
+  (void)index_of(address);
+  if (p->refs <= 0)
+    fail("list reference count");
+  if (--p->refs == 0) {
+    raw_free((uintptr_t)p->items);
+    raw_free(address);
+  }
+  CLOBBER();
+}
+void list_grow(uintptr_t address, int64_t length) __asm__("mehfn.listGrow");
+void list_grow(uintptr_t address, int64_t length) {
+  struct scalar_list *p = (void *)address;
+  (void)index_of(address);
+  int64_t capacity = p->capacity ? 2 * p->capacity : 4;
+  while (capacity <= length)
+    capacity *= 2;
+  uint64_t *items = (void *)raw_alloc((uint64_t)capacity * 8);
+  if (p->capacity)
+    memcpy(items, p->items, (size_t)p->capacity * 8);
+  raw_free((uintptr_t)p->items);
+  p->items = items;
+  p->capacity = capacity;
+  CLOBBER();
+}
+struct scalar_list *CListView(struct scalar_list *p) { return p; }
+static struct scalar_list *expected_list;
+static int64_t expected_index;
+void list_bounds(uintptr_t address, int64_t index) __asm__("mehfn.listBounds");
+void list_bounds(uintptr_t address, int64_t index) {
+  if (address != (uintptr_t)expected_list || index != expected_index)
+    fail("list bounds arguments");
+  _Exit(74);
+}
+static void scalar_list_controls(void) {
+  if (ScalarListDefault() || ScalarListEcho(NULL))
+    fail("nil list ABI");
+  uint64_t *items = (void *)raw_alloc(16);
+  items[0] = UINT64_C(0x8000000000000000);
+  items[1] = 37;
+  struct scalar_list *p = (void *)list_new(2, (uintptr_t)items);
+  list_retain((uintptr_t)p);
+  if (ScalarListEcho(p) != p || p->refs != 2 || ScalarListAt(p, 0) != INT64_MIN)
+    fail("list scalar ABI");
+  list_release((uintptr_t)p, 0);
+  struct scalar_pair pair = ScalarListPair(p);
+  if (pair.a != p || pair.n != 2 || p->refs != 2)
+    fail("list tuple ABI");
+  list_release((uintptr_t)pair.a, 0);
+  const uint64_t bits[] = {0,
+                           UINT64_C(0x8000000000000000),
+                           UINT64_C(0x3ff199999999999a),
+                           UINT64_C(0x7fefffffffffffff),
+                           UINT64_C(0x7ff0000000000000),
+                           UINT64_C(0x7ff8000000001234)};
+  for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i) {
+    p->items[0] = bits[i];
+    double value = ScalarListFloatAt(p, 0);
+    uint64_t actual;
+    memcpy(&actual, &value, sizeof actual);
+    if (actual != bits[i] || p->refs != 1)
+      fail("list floating ABI");
+  }
+  for (unsigned i = 0; i < 3; ++i) {
+    expected_list = i == 2 ? NULL : p;
+    expected_index = i == 0 ? -1 : i == 1 ? 2 : 0;
+    pid_t child = fork();
+    if (child < 0)
+      fail("list bounds fork");
+    if (!child) {
+      (void)ScalarListAt(expected_list, expected_index);
+      _Exit(75);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 74)
+      fail("list bounds control");
+  }
+  list_release((uintptr_t)p, 0);
 }
