@@ -11,6 +11,10 @@ cp "$root/mehc/amd64_scalar_zeroes.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_scalar_frames.meh" "$tmp/unit/"
 for file in amd64_preserved_homes amd64_promotion; do sed '/^@inc compiler$/d' "$root/mehc/$file.meh" > "$tmp/unit/$file.meh"; done
 cp "$root/tests/toolchain/fixtures/amd64_preserved_homes_unit.meh" "$tmp/unit/"
+{
+ printf '@mod mehc\n'
+ sed -n '/^fn amd64ParameterHome(/,/^}/p' "$root/mehc/amd64_scalar_module.meh"
+} > "$tmp/unit/amd64_parameter_home.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 if ! "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 "$tmp/check"
