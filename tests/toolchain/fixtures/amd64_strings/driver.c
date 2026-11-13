@@ -21,6 +21,12 @@ static size_t sizes[4096];
 static bool live[4096];
 static unsigned count, freed, concats, appends, prepends;
 static unsigned method_cleanup_phase;
+static bool method_take;
+void MethodTakeMode(bool value) {
+  if (method_cleanup_phase)
+    abort();
+  method_take = value;
+}
 static uintptr_t method_other, method_text, method_record, method_source;
 void MethodSource(uint64_t address) { method_source = address; }
 bool MethodReference(uint64_t address, int64_t expected) {
@@ -99,8 +105,8 @@ void raw_free(uintptr_t p) {
   if (!p)
     return;
   if (method_cleanup_phase) {
-    unsigned expected = p == method_text     ? 1
-                        : p == method_other  ? 2
+    unsigned expected = p == method_text     ? (method_take ? 2 : 1)
+                        : p == method_other  ? (method_take ? 1 : 2)
                         : p == method_record ? 3
                                              : 0;
     if (expected) {
