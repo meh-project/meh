@@ -1,0 +1,227 @@
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+struct text {
+  int32_t refs;
+  const unsigned char *data;
+  uint64_t capacity, length;
+};
+#define CLOBBER()                                                              \
+  __asm__ volatile(                                                            \
+      "mov $17,%%rax; mov $19,%%rdi; mov $23,%%rsi; mov $29,%%r10; mov "       \
+      "$31,%%r11; pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1" ::                   \
+          : "rax", "rdi", "rsi", "r10", "r11", "xmm0", "xmm1", "memory");
+static void *blocks[4096];
+static size_t sizes[4096];
+static bool live[4096];
+static unsigned count, freed;
+static void fail(const char *s) {
+  fprintf(stderr, "strings: %s\n", s);
+  abort();
+}
+static unsigned index_of(uintptr_t p) {
+  for (unsigned i = count; i > 0; i--)
+    if ((uintptr_t)blocks[i - 1] == p && live[i - 1])
+      return i - 1;
+  fail("dead/untracked allocation");
+  return 0;
+}
+uintptr_t raw_alloc(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
+uintptr_t raw_alloc(uint64_t size) {
+  if (count == 4096)
+    fail("capacity");
+  void *p = malloc(size ? (size_t)size : 1);
+  if (!p)
+    abort();
+  memset(p, 0xa5, (size_t)size);
+  blocks[count] = p;
+  sizes[count] = (size_t)size;
+  live[count++] = true;
+  return (uintptr_t)p;
+}
+void raw_free(uintptr_t p) __asm__("mehfn.runtimeRawFree");
+void raw_free(uintptr_t p) {
+  if (!p)
+    return;
+  unsigned i = index_of(p);
+  live[i] = false;
+  freed++;
+  memset((void *)p, 0xdd, sizes[i]); /* Quarantine until the iteration ends, so
+                                        stale reads see poison. */
+  CLOBBER();
+}
+uintptr_t class_alloc(uint64_t n) __asm__("mehfn.classAlloc");
+uintptr_t class_alloc(uint64_t n) {
+  uintptr_t p = raw_alloc(n);
+  *(int32_t *)p = 1;
+  return p;
+}
+void retain(uintptr_t p) __asm__("mehfn.retain");
+void retain(uintptr_t p) {
+  if (p && *(int32_t *)p != INT32_MAX) {
+    (void)index_of(p);
+    ++*(int32_t *)p;
+  }
+}
+void release(uintptr_t p, void (*drop)(uintptr_t)) __asm__("mehfn.release");
+void release(uintptr_t p, void (*drop)(uintptr_t)) {
+  if (p && *(int32_t *)p != INT32_MAX) {
+    (void)index_of(p);
+    if (--*(int32_t *)p == 0)
+      drop(p);
+  }
+}
+void weak_nil(uintptr_t p) __asm__("mehfn.weakNil");
+void weak_nil(uintptr_t p) { (void)index_of(p); }
+void str_retain(uintptr_t p) __asm__("mehfn.strRetain");
+void str_retain(uintptr_t p) {
+  retain(p);
+  CLOBBER();
+}
+void str_release(uintptr_t p) __asm__("mehfn.strRelease");
+void str_release(uintptr_t p) {
+  if (!p || *(int32_t *)p == INT32_MAX)
+    return;
+  (void)index_of(p);
+  struct text *s = (void *)p;
+  if (--s->refs == 0) {
+    uintptr_t data =
+        s->capacity ? *(uintptr_t *)(s->data - 8) : (uintptr_t)s->data;
+    raw_free(data);
+    raw_free(p);
+  }
+  CLOBBER();
+}
+static uintptr_t make(const unsigned char *a, size_t alen,
+                      const unsigned char *b, size_t blen) {
+  size_t len = alen + blen;
+  uintptr_t base = raw_alloc(24 + len + 1);
+  struct text *s = (void *)raw_alloc(sizeof *s);
+  s->refs = 1;
+  s->data = (void *)(base + 24);
+  s->capacity = len + 1;
+  s->length = len;
+  *(uintptr_t *)(s->data - 8) = base;
+  if (alen)
+    memcpy((void *)s->data, a, alen);
+  if (blen)
+    memcpy((void *)(s->data + alen), b, blen);
+  ((unsigned char *)s->data)[len] = 0;
+  return (uintptr_t)s;
+}
+uintptr_t concat(uintptr_t a, uintptr_t b) __asm__("mehfn.strConcat");
+uintptr_t concat(uintptr_t a, uintptr_t b) {
+  struct text *x = (void *)a, *y = (void *)b;
+  return make(x->data, (size_t)x->length, y->data, (size_t)y->length);
+}
+int32_t cmp(uintptr_t a, uintptr_t b) __asm__("mehfn.strCmp");
+int32_t cmp(uintptr_t a, uintptr_t b) {
+  const struct text *x = (void *)a, *y = (void *)b;
+  if (!a || !b)
+    return a == b ? 0 : a ? 1 : -1;
+  size_t n = (size_t)(x->length < y->length ? x->length : y->length);
+  int r = memcmp(x->data, y->data, n);
+  return r                        ? (r < 0 ? -1 : 1)
+         : x->length == y->length ? 0
+         : x->length < y->length  ? -1
+                                  : 1;
+}
+uint64_t byte_at(uintptr_t a, int64_t i) __asm__("mehfn.strByte");
+uint64_t byte_at(uintptr_t a, int64_t i) {
+  struct text *s = (void *)a;
+  if (!a || i < 0 || (uint64_t)i >= s->length)
+    fail("bounds");
+  return s->data[i];
+}
+void nil_deref(uintptr_t file, int64_t line) __asm__("mehfn.nilDeref");
+void nil_deref(uintptr_t file, int64_t line) {
+  (void)file;
+  (void)line;
+  fail("nil");
+}
+uintptr_t from_c(uintptr_t data) __asm__("mehfn.strFromCstring");
+uintptr_t from_c(uintptr_t data) {
+  const unsigned char *s = (void *)data;
+  if (!s)
+    fail("null C string must use the immortal empty string");
+  return make(s, strlen((const char *)s), NULL, 0);
+}
+const char *CView(const char *s) { return s ? s + 3 : NULL; }
+const char *CNull(void) { return NULL; }
+struct parts {
+  const char *a;
+  uint64_t n;
+  const char *b;
+};
+void CParts(const char *s, struct parts *out) {
+  out->a = s;
+  out->n = 37;
+  out->b = s + 4;
+}
+extern struct text *Constant(void) __asm__("strings.Constant");
+extern struct text *Default(void) __asm__("strings.Default");
+extern struct text *Project(void) __asm__("strings.Project");
+extern struct text *Snapshot(void) __asm__("strings.Snapshot");
+extern struct text *Move(void) __asm__("strings.Move");
+struct pair {
+  struct text *a, *b;
+};
+extern struct pair Pair(struct text *) __asm__("strings.Pair");
+static void check_text(struct text *s, const char *want) {
+  size_t n = strlen(want);
+  if (!s || s->length != n || memcmp(s->data, want, n))
+    fail("text mismatch");
+}
+extern uint64_t Foreign(void) __asm__("strings.Foreign");
+extern struct text *Literal(void) __asm__("strings.Literal");
+extern struct text *Echo(struct text *) __asm__("strings.Echo");
+extern struct text *Borrow(struct text *) __asm__("strings.Borrow");
+extern struct text *Join(struct text *, struct text *) __asm__("strings.Join");
+extern int64_t Length(struct text *) __asm__("strings.Length");
+extern uint8_t Byte(struct text *, int64_t) __asm__("strings.Byte");
+extern uint64_t Run(void) __asm__("strings.Run");
+int main(void) {
+  for (unsigned i = 0; i < 32; i++) {
+    struct text *literal = Literal();
+    if (literal->refs != INT32_MAX || literal->length != 5 ||
+        memcmp(literal->data, "hello", 5))
+      fail("literal");
+    struct text *s = Join(literal, literal);
+    if (s->refs != 1 || s->length != 10 || Echo(s) != s || Borrow(s) != s ||
+        s->refs != 1 || Length(s) != 10 || Byte(s, 4) != 'o' ||
+        Length(NULL) != 0)
+      fail("public ABI");
+    str_release((uintptr_t)s);
+    check_text(Constant(), "constant");
+    check_text(Default(), "");
+    struct text *project = Project(), *snapshot = Snapshot(), *moved = Move();
+    check_text(project, "temporary");
+    check_text(snapshot, "oldvaluetail");
+    check_text(moved, "move");
+    struct pair pair = Pair(project);
+    check_text(pair.a, "temporary");
+    check_text(pair.b, "temporary!");
+    str_release((uintptr_t)pair.a);
+    str_release((uintptr_t)pair.b);
+    str_release((uintptr_t)project);
+    str_release((uintptr_t)snapshot);
+    str_release((uintptr_t)moved);
+    uint64_t r = Run();
+    if (!r)
+      r = Foreign();
+    if (r) {
+      fprintf(stderr, "Run=%llu\n", (unsigned long long)r);
+      return 1;
+    }
+    if (count != freed)
+      fail("leak");
+    for (unsigned j = 0; j < count; j++)
+      free(blocks[j]);
+    count = freed = 0;
+  }
+  puts("managed string controls passed");
+  return 0;
+}

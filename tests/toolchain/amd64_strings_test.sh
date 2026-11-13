@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler";; esac
+case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib";; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-strings.XXXXXX")
+cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'String artefacts: %s\n' "$work" >&2; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_strings"
+mkdir "$work/project" "$work/deny"
+: > "$work/mehkfile"
+cp "$fixture/main.meh" "$work/main.meh"
+cat > "$work/deny/blocked" <<'DENY'
+#!/bin/sh
+printf '%s\n' "$0" >> "$AMD64_STRING_TOOL_LOG"
+exit 97
+DENY
+chmod +x "$work/deny/blocked"
+for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
+export AMD64_STRING_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
+driver() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
+}
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/strings.o"
+ driver "$work/strings.o" "$fixture/driver.c"
+done
+[ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
+# Generate reference IR through production analysis and IrGen. External runtime
+# providers use the same C ledger; internalise only uncalled library definitions.
+cp "$root"/mehc/*.meh "$work/project/"
+cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/project/"
+cp "$fixture/reference.meh" "$work/project/main.meh"
+run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
+run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
+opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
+roots=mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move
+run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
+sed 's/strings[.]/mehfn./g' "$fixture/driver.c" > "$work/reference-driver.c"
+for level in 0 2; do
+ run "$llc" -O"$level" -filetype=obj -relocation-model=pic "$work/reference.bc" -o "$work/reference.o"
+ driver "$work/reference.o" "$work/reference-driver.c"
+done
+printf 'Native amd64 strings: ownership, fields, operations, C buffers and tuples pass with LLVM O0/O2 controls\n'
