@@ -33,6 +33,13 @@ void ListBoxDeath(int64_t value) {
   ++list_deaths;
   list_death_sum += value;
 }
+static int64_t loop_deaths;
+int64_t LoopDeaths(void) { return loop_deaths; }
+void LoopDeath(int64_t value) {
+  if (value != loop_deaths % 2 + 1)
+    abort();
+  ++loop_deaths;
+}
 static unsigned death_phase;
 static uintptr_t dying_outer, dying_text, dying_child, dying_record,
     dying_record_text;

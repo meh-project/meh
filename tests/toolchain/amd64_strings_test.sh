@@ -62,6 +62,8 @@ while IFS='|' read -r source diagnostic; do
  fi
  if ! grep -F "$diagnostic" "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
 done <<'CASES'
+fn Unsupported() { for value="abc" {} }|native collection iteration currently requires supported hosted lists
+fn Unsupported() { for _,value="abc" {} }|native collection iteration currently requires supported hosted lists
 class Item { children:[]Item } fn Unsupported() []Item { ret [new Item] }|recursive owned class cleanup requires runtime stack growth
 @manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
 struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
