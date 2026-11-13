@@ -248,8 +248,10 @@ void str_retain(uintptr_t p) {
   CLOBBER();
 }
 void str_release(uintptr_t p) __asm__("mehfn.strRelease");
+static void text_global_release(uintptr_t p);
 void str_release(uintptr_t p) {
   callback_argument(p, 1);
+  text_global_release(p);
   if (!p || *(int32_t *)p == INT32_MAX)
     return;
   (void)index_of(p);
@@ -694,6 +696,7 @@ extern struct scalar_pair
 ScalarListPair(struct scalar_list *) __asm__("strings.ScalarListPair");
 static void scalar_list_controls(void);
 static void map_controls(void);
+static void global_text_controls(void);
 static void global_list_controls(void);
 extern uint64_t ByteLists(void) __asm__("strings.ByteLists");
 struct byte_list;
@@ -754,6 +757,7 @@ int main(void) {
     conversions();
     scalar_list_controls();
     map_controls();
+    global_text_controls();
     global_list_controls();
     byte_list_controls();
     byte_string_controls();
