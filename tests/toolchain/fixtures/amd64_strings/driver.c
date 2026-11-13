@@ -20,6 +20,9 @@ static void *blocks[4096];
 static size_t sizes[4096];
 static bool live[4096];
 static unsigned count, freed, concats, appends, prepends;
+static unsigned death_phase;
+static uintptr_t dying_outer, dying_text, dying_child, dying_record,
+    dying_record_text;
 static unsigned method_cleanup_phase;
 static bool method_take;
 void MethodTakeMode(bool value) {
@@ -87,6 +90,46 @@ static unsigned index_of(uintptr_t p) {
   fail("dead/untracked allocation");
   return 0;
 }
+static void death_step(unsigned expected) {
+  if (death_phase != expected)
+    fail("destructor cleanup order");
+  ++death_phase;
+}
+void OuterDeath(uint64_t address, uint64_t text, uint64_t child,
+                uint64_t record) {
+  const struct text *label = (const void *)(uintptr_t)text;
+  const uintptr_t *cell = (const void *)(uintptr_t)record;
+  const uint64_t *inner = (const void *)(uintptr_t)child;
+  (void)index_of(address);
+  (void)index_of(child);
+  (void)index_of(record);
+  if (*(int32_t *)(uintptr_t)address != INT32_MAX || *(int32_t *)inner != 1 ||
+      inner[1] != 17 || label->length != 6 ||
+      memcmp(label->data, "deinit", 6) || cell[1] != 41 ||
+      ((const struct text *)cell[0])->length != 6 ||
+      memcmp(((const struct text *)cell[0])->data, "record", 6))
+    fail("destructor observed dead fields or wrong header");
+  dying_outer = address;
+  dying_text = text;
+  dying_child = child;
+  dying_record = record;
+  dying_record_text = cell[0];
+  death_step(0);
+}
+void ChildDeath(uint64_t address) {
+  if (address != dying_child || *(int32_t *)(uintptr_t)address != INT32_MAX)
+    fail("nested destructor header");
+  death_step(2);
+}
+bool CheckDeath(uint64_t expected) {
+  bool matches = death_phase == expected;
+  if (matches && expected == 9) {
+    death_phase = 0;
+    dying_outer = dying_text = dying_child = dying_record = dying_record_text =
+        0;
+  }
+  return matches;
+}
 uintptr_t raw_alloc(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
 uintptr_t raw_alloc(uint64_t size) {
   if (count == 4096)
@@ -104,6 +147,18 @@ void raw_free(uintptr_t p) __asm__("mehfn.runtimeRawFree");
 void raw_free(uintptr_t p) {
   if (!p)
     return;
+  if (death_phase) {
+    if (p == dying_text)
+      death_step(1);
+    else if (p == dying_child)
+      death_step(4);
+    else if (p == dying_record_text)
+      death_step(5);
+    else if (p == dying_record)
+      death_step(6);
+    else if (p == dying_outer)
+      death_step(8);
+  }
   if (method_cleanup_phase) {
     unsigned expected = p == method_text     ? (method_take ? 2 : 1)
                         : p == method_other  ? (method_take ? 1 : 2)
@@ -149,7 +204,14 @@ void release(uintptr_t p, void (*drop)(uintptr_t)) {
   }
 }
 void weak_nil(uintptr_t p) __asm__("mehfn.weakNil");
-void weak_nil(uintptr_t p) { (void)index_of(p); }
+void weak_nil(uintptr_t p) {
+  (void)index_of(p);
+  if (death_phase && (p == dying_child || p == dying_outer)) {
+    if (*(int32_t *)p != INT32_MAX)
+      fail("destructor weak invalidation header");
+    death_step(p == dying_child ? 3 : 7);
+  }
+}
 void str_retain(uintptr_t p) __asm__("mehfn.strRetain");
 void str_retain(uintptr_t p) {
   retain(p);
@@ -482,6 +544,7 @@ extern uint8_t Byte(struct text *, int64_t) __asm__("strings.Byte");
 extern uint64_t Run(void) __asm__("strings.Run");
 extern uint64_t Methods(void) __asm__("strings.Methods");
 extern uint64_t Constructors(void) __asm__("strings.Constructors");
+extern uint64_t Destructors(void) __asm__("strings.Destructors");
 extern double NilMethod(void) __asm__("strings.NilMethod");
 static void check_nil_method(void) {
   expecting_nil_method = true;
@@ -592,6 +655,8 @@ int main(void) {
       fail("constructor allocation/evaluation order");
     if (!r)
       r = Methods();
+    if (!r)
+      r = Destructors();
     if (!r)
       r = Mutation();
     if (!r)

@@ -66,10 +66,15 @@ void release(uintptr_t address,void (*deallocator)(uintptr_t))
 }
 #endif
 void raw_free(uintptr_t address) __asm__("mehfn.runtimeRawFree");
+static unsigned pending_deinit;
+void EmptyDied(void) { pending_deinit++; }
 void raw_free(uintptr_t address)
 {
  unsigned i=find(address);
- if (allocations[i].freed || *(int32_t *)address!=0) failed=true;
+ int32_t refs=*(int32_t *)address;
+ if (allocations[i].freed || (refs!=0 && refs!=INT32_MAX) ||
+     (refs==INT32_MAX ? pending_deinit!=1 : pending_deinit!=0)) failed=true;
+ if (refs==INT32_MAX) pending_deinit=0;
  if (remaining_frees) {
   if (address!=expected_frees[2-remaining_frees]) failed=true;
   remaining_frees--;
@@ -166,28 +171,28 @@ static void *reference_worker(void *unused)
 int main(void)
 {
  int64_t result=kernel();
- if (result || !Report(67)) {
+ if (result || !Report(68)) {
   fprintf(stderr,"heap case=%lld allocations=%u frees=%u provider failure=%d\n",(long long)result,count,freed,failed);
   return result ? (int)result:99;
  }
 #if !HEAP_NIL_CHECK
  struct empty *p=make_empty(true); if (!p || p->refs!=1) return 105;
  struct empty *q=echo_empty(p); if (q!=p || q->refs!=1) return 106;
- consume_empty(q); if (!Report(68)) return 107;
+ consume_empty(q); if (!Report(69)) return 107;
  p=make_empty(true); if (!p || p->refs!=1) return 108;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
- if (!nine(p,p,p,p,p,p,p,p,p) || !Report(69)) return 109;
+ if (!nine(p,p,p,p,p,p,p,p,p) || !Report(70)) return 109;
  if (make_empty(false)) return 110;
  p=make_empty(true); if (!p || p->refs!=1) return 111;
  for (unsigned i=0;i<8;i++) retain((uintptr_t)p);
  q=last(p,p,p,p,p,p,p,p,p); if (q!=p || q->refs!=1) return 112;
- consume_empty(q); if (!Report(70)) return 113;
+ consume_empty(q); if (!Report(71)) return 113;
  p=make_empty(true); if (!p || p->refs!=1) return 114;
  if (view(p)!=p || implicit_view(p)!=p || borrow_forward(p)!=p || borrow_last(p,p,p,p,p,p,p,p,p)!=p || p->refs!=1) return 115;
  if (view(NULL) || borrow_forward(NULL) || borrow_last(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)) return 119;
- consume_empty(p); if (!Report(71)) return 116;
+ consume_empty(p); if (!Report(72)) return 116;
  p=make_empty(true); q=take_pass(p); if (q!=p || q->refs!=1) return 117;
- consume_empty(q); if (!Report(72)) return 118;
+ consume_empty(q); if (!Report(73)) return 118;
 
 
 #endif

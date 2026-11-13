@@ -99,9 +99,11 @@ fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime s
    borrowed-class) body='class Box { value:uint64 }
 struct Outer { box:borrow[Box] }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal managed record fields require ordinary ownership';;
-   class-destructors) body='class Box { value:uint64; fn deinit() {} }
+   class-destructors) body='@manual
+@mod manualdeath
+class Box { value:uint64; fn deinit() {} }
 struct Outer { box:Box }
-fn Run() uint64 { p=new Outer; ret 0 }'; message='native heap classes require data fields without destructors or unsupported ownership qualifiers';;
+@auto fn Run() uint64 { p=new Outer; ret 0 }'; message='native class destructors require automatic ownership, no arguments and no result';;
    class-cycle) body='class Loop { next:Loop }
 fn Run() uint64 { p=new Loop; ret 0 }'; message='recursive owned class cleanup requires runtime stack growth';;
    owned-borrow) body='class Box { value:uint64 }
