@@ -23,6 +23,23 @@ static void plan(unsigned size,unsigned repeat)
   add((uintptr_t)(heap+cursor),size);cursor+=(size+15)&~15u;
  }
 }
+#ifdef RECORD_CLASS_HOSTED
+static unsigned actual_cursor;
+uintptr_t runtime_allocate(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
+uintptr_t runtime_allocate(uint64_t size)
+{
+ uintptr_t result=(uintptr_t)(heap+actual_cursor);
+ if(!size) return result;
+ unsigned i=0;while(i<count && addresses[i]!=result) i++;
+ if(i==count || sizes[i]!=size) fail("hosted allocation plan");
+ actual_cursor+=(unsigned)(size+15)&~15u;return result;
+}
+uintptr_t class_allocate(uint64_t size) __asm__("mehfn.classAlloc");
+uintptr_t class_allocate(uint64_t size)
+{ uintptr_t result=runtime_allocate(size);*(int32_t *)result=1;return result; }
+void nil_deref(uintptr_t file,int64_t line) __asm__("mehfn.nilDeref");
+void nil_deref(uintptr_t file,int64_t line) { (void)file;(void)line;fail("nil dereference"); }
+#endif
 static uintptr_t allocate(uint64_t size)
 {
  static _Alignas(16) unsigned char external[8192];static unsigned used;

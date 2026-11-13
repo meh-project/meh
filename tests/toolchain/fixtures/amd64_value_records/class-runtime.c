@@ -19,6 +19,9 @@ static unsigned seed,kind,cursor,count,allocated,frees;
 static uintptr_t addresses[128],end;
 static unsigned sizes[128];
 static bool classes[128],freed[128];
+#ifdef RECORD_CLASS_HOSTED
+static uintptr_t weak_slots[128];
+#endif
 static void fail(const char *message) { fprintf(stderr,"record classes seed=%u case=%u: %s\n",seed,kind,message);abort(); }
 static unsigned index_of(uintptr_t address)
 {
@@ -68,17 +71,34 @@ uintptr_t class_allocate(uint64_t size) __asm__("mehfn.classAlloc");
 uintptr_t class_allocate(uint64_t size)
 {
  if(allocated>=count || !classes[allocated]) fail("class allocation sequence");
- uintptr_t address=allocate(size);(*(int32_t *)address)=1;return address;
+ uintptr_t address=allocate(size);(*(int32_t *)address)=1;
+#ifdef RECORD_CLASS_HOSTED
+ weak_slots[index_of(address)]=address;
+#endif
+ return address;
 }
 #endif
 void raw_free(uintptr_t address) __asm__("mehfn.runtimeRawFree");
 void raw_free(uintptr_t address)
 {
  unsigned i=index_of(address);if(freed[i]) fail("duplicate free");
+#ifdef RECORD_CLASS_HOSTED
+ if(weak_slots[i]) fail("free with live weak reference");
+#endif
  if(classes[i] && (*(int32_t *)address)!=0) fail("free live class");
  before_free(i);freed[i]=true;frees++;memset((void *)address,0xdd,sizes[i]);
  __asm__ volatile("mov $17,%%rax; mov $19,%%rdi; mov $23,%%rsi; mov $29,%%r10; mov $31,%%r11; pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1" :::"rax","rdi","rsi","r10","r11","xmm0","xmm1","memory");
 }
+#ifdef RECORD_CLASS_HOSTED
+void weak_nil(uintptr_t address) __asm__("mehfn.weakNil");
+void weak_nil(uintptr_t address)
+{
+ unsigned i=index_of(address);if(freed[i]) fail("clear weak reference after free");
+ if(classes[i] && (*(int32_t *)address!=0 || weak_slots[i]!=address)) fail("clear live/cleared class weak reference");
+ weak_slots[i]=0;
+ __asm__ volatile("mov $17,%%rax; mov $19,%%rdi; mov $23,%%rsi; mov $29,%%r10; mov $31,%%r11; pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1" :::"rax","rdi","rsi","r10","r11","xmm0","xmm1","memory");
+}
+#endif
 void nil_deref(uintptr_t file,int64_t line) __asm__("mehfn.nilDeref");
 void nil_deref(uintptr_t file,int64_t line) { (void)file;(void)line;fail("nil dereference"); }
 extern uint64_t Run(uint64_t,uint64_t) __asm__(VALUE_PREFIX "Run");

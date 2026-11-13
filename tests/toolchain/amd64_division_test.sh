@@ -39,8 +39,9 @@ for tool in opt llc llvm-as llvm-link llvm-readelf llvm-nm; do ln -s blocked "$w
 export AMD64_DIVISION_LINKER="$linker" AMD64_DIVISION_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
 build() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime "$1" --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel"; }
 driver() {
- if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$work/driver.c"
- else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/driver.c" "$1" -o "$work/check"; run "$work/check"; fi
+ driver_source=${2:-$work/driver.c}
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$driver_source"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$driver_source" "$1" -o "$work/check"; run "$work/check"; fi
 }
 execute() {
  expected=${1:-0}; result=0
@@ -48,6 +49,11 @@ execute() {
  else "$work/kernel.elf" > "$work/command.log" 2>&1 || result=$?; fi
  if [ "$result" != "$expected" ]; then cat "$work/command.log" >&2; printf 'Expected exit %s, got %s\n' "$expected" "$result" >&2; exit 1; fi
 }
+mkdir "$work/hosted"
+# Preserve line numbers for the same diagnostic-provider assertions.
+sed 's/^@asm.*$//; s/^@unsafe @unchecked.*$//' "$fixture/main.meh" > "$work/hosted/main.meh"
+printf '#define MEH_HOSTED 1\n#define DIVISION_SOURCE_SUFFIX "/hosted/main.meh"\n' > "$work/hosted-driver.c"
+sed 's/mehfn[.]division[.]/division./g' "$work/driver.c" >> "$work/hosted-driver.c"
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
  for mode in basic minimal; do
@@ -63,6 +69,8 @@ for pipeline in legacy local registers; do
   cp "$fixture/main.meh" "$work/project/main.meh"; rm "$work/project/trap.S"
   cp "$work/normal-start.S" "$work/project/start.S"
  done
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/division.o"
+ driver "$work/division.o" "$work/hosted-driver.c"
 done
 test ! -s "$work/tools.log"
 # Include the generated fatal callee's return address in the stack bound.

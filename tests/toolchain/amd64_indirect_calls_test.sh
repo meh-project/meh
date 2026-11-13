@@ -83,10 +83,12 @@ for pipeline in legacy local registers; do
  if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/programme"; else run "$work/programme"; fi
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/qualified/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/project/kernel.ld" --force -o "$work/qualified-programme"
  if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/qualified-programme"; else run "$work/qualified-programme"; fi
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/library/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --force -o "$work/callbacks.o"
+ for runtime in minimal full; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/library/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime "$runtime" --force -o "$work/callbacks.o"
  run "$linker" -r "$work/callbacks.o" "$work/provider.o" -o "$work/combined.o"
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$work/process-driver.c"
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/process-driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
+ done
  # A misspelled external symbol must fail linking without replacing output.
  cp "$work/process/main.meh" "$work/process/accepted"
  sed 's/ClobberCallback/MissingCallback/' "$work/process/accepted" > "$work/process/main.meh"

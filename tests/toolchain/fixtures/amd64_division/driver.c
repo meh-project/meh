@@ -11,6 +11,9 @@
 #ifndef CHECK_RETURNING_PROVIDER
 #define CHECK_RETURNING_PROVIDER 1
 #endif
+#ifndef DIVISION_SOURCE_SUFFIX
+#define DIVISION_SOURCE_SUFFIX "/project/main.meh"
+#endif
 #define SIGNED(name) extern int64_t name(int64_t,int64_t) __asm__("mehfn.division." #name)
 #define UNSIGNED(name) extern uint64_t name(uint64_t,uint64_t) __asm__("mehfn.division." #name)
 SIGNED(Quotient);SIGNED(Remainder);SIGNED(CompoundQuotient);SIGNED(CompoundRemainder);SIGNED(Ordered);SIGNED(Unchecked);
@@ -39,7 +42,9 @@ void division_zero(uint64_t file,int64_t line)
 {
 	if (trapping<0) return;
 	const char *path=(const char *)(uintptr_t)file;
-	if (!trapping || !path || !strstr(path,"/project/main.meh") || ((uintptr_t)__builtin_frame_address(0)&15)) abort();
+	if (!trapping || !path || !strstr(path,DIVISION_SOURCE_SUFFIX) || ((uintptr_t)__builtin_frame_address(0)&15)) {
+		fputs("division trap source/alignment mismatch\n",stderr);abort();
+	}
 	trap_line=line;
 	siglongjmp(checkpoint,1);
 }
@@ -54,7 +59,9 @@ static int normal(uint64_t a,uint64_t b)
 	if (x==INT64_MIN && y==-1) y=1;
 	CHECK(Quotient(x,y)==x/y);CHECK(Remainder(x,y)==x%y);
 	CHECK(CompoundQuotient(x,y)==x/y);CHECK(CompoundRemainder(x,y)==x%y);
+#ifndef MEH_HOSTED
 	CHECK(Unchecked(x,y)==x/y);
+#endif
 	CHECK(Ordered(x,y)==x/y);CHECK(ReadEvaluations()==12);
 	/* Keep the addition defined, while retaining a pending integer/FP value. */
 	int64_t pending=x/y>INT64_MAX-7 ? -7 : 7;

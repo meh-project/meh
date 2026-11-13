@@ -26,8 +26,7 @@ trials until native providers and compiler self-hosting pass their gates.
   beyond [bounded flat addressable locals](../meh-docs/compiler-status.md),
   [bounded flat parameter addresses](../meh-docs/compiler-status.md)
   and [bounded nested addresses](../meh-docs/compiler-status.md)
-  to multiple/borrowed record results, public record/tuple exports and C tuple
-  calls outside Linux minimal mode; complete class results
+  to hosted executables and non-Linux targets; complete class results
   borrowed without a named source, managed fields and method lifetimes.
   Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, methods and manual ownership. Complete hosted allocation,

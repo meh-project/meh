@@ -47,6 +47,15 @@ for pipeline in legacy local registers; do
  cp "$work/command.log" "$work/$pipeline-driver.log"
 done
 export AMD64_BYTE_OBJECT="$work/control.o"
+# Hosted client objects keep the same libc contracts without a minimal runtime.
+mkdir "$work/hosted"
+sed '/^@asm/d' "$fixture/main.meh" > "$work/hosted/main.meh"
+printf '#define BYTE_PREFIX "bytes."\n' > "$work/hosted-driver.c"
+cat "$fixture/driver.c" >> "$work/hosted-driver.c"
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/bytes.o"
+ driver "$work/bytes.o" "$work/hosted-driver.c"
+done
 # Helper routines need no allocator or heap symbols for zero-length calls.
 sed 's/__meh_heap_start = [.]\;//; s/__meh_heap_end = [.]\;//' "$work/project/kernel.ld" > "$work/no-heap.ld"
 cp "$work/no-heap.ld" "$work/project/kernel.ld"
@@ -62,7 +71,6 @@ reject() {
  rejections=$((rejections+1)); cp "$work/reject.log" "$work/reject-$rejections.log"
 }
 reject 'byte routines require freestanding runtime basic or minimal' --runtime none
-mkdir "$work/hosted"
 printf 'extern fn memcpy(a:uint64,b:uint64,n:uint64) uint64\nfn Copy(a:uint64,b:uint64,n:uint64) uint64 { ret memcpy(a,b,n) }\n' > "$work/hosted/main.meh"
 printf 'preserve object\n' > "$work/hosted.o"; cp "$work/hosted.o" "$work/hosted.expected"
 if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --force -o "$work/hosted.o" > "$work/hosted-reject.log" 2>&1; then cat "$work/hosted-reject.log" >&2; exit 1; fi

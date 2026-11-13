@@ -43,20 +43,40 @@ driver() {
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
 }
 for pipeline in legacy local registers; do
+ for runtime in minimal full; do
  for corpus in values foreign nested classes owned exports imports multi; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
-  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --force -o "$work/$corpus.o"
+  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime "$runtime" --force -o "$work/$corpus.o"
+  if [ "$runtime" = full ] && [ -n "${AMD64_RAW_NM:-}" ]; then
+   run "$AMD64_RAW_NM" --defined-only "$work/$corpus.o"
+   if grep -E 'mehfn[.](classAlloc|retain|release|weakNil|runtimeRawAlloc|runtimeRawFree|nilDeref|divZero)$|meh[.]minimal[.]heapCursor|__meh_heap_(start|end)' "$work/command.log" > /dev/null; then
+    printf 'Hosted object defines a runtime fallback\n' >&2; cat "$work/command.log" >&2; exit 1
+   fi
+   run "$AMD64_RAW_NM" --undefined-only "$work/$corpus.o"
+   if grep -E '__meh_heap_(start|end)$' "$work/command.log" > /dev/null; then
+    printf 'Hosted object requires minimal heap bounds\n' >&2; exit 1
+   fi
+  fi
   if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ] || [ "$corpus" = multi ]; then
    printf '#define VALUE_PREFIX "%s."\n' "$corpus" > "$work/$corpus-driver.c"
+   if [ "$runtime" = full ]; then printf '#define RECORD_CLASS_REFERENCE 1\n#define RECORD_CLASS_HOSTED 1\n' >> "$work/$corpus-driver.c"; fi
    cat "$fixture/class-runtime.c" "$source" >> "$work/$corpus-driver.c"; source="$work/$corpus-driver.c"
+  fi
+  if [ "$runtime" = full ] && [ "$corpus" = exports ]; then
+   printf '#define RECORD_CLASS_HOSTED 1\n#define RECORD_CLASS_OVERRIDE 1\n' > "$work/hosted-exports.c"
+   cat "$source" >> "$work/hosted-exports.c"; source="$work/hosted-exports.c"
+  fi
+  if [ "$runtime" = full ] && { [ "$corpus" = values ] || [ "$corpus" = foreign ] || [ "$corpus" = nested ] || [ "$corpus" = exports ]; }; then
+   cat "$source" "$fixture/empty-weak.c" > "$work/weak-driver.c"; source="$work/weak-driver.c"
   fi
   driver "$work/$corpus.o" "$source"
 
-  if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ] || [ "$corpus" = multi ] || [ "$corpus" = exports ]; then
+  if [ "$runtime" = minimal ] && { [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ] || [ "$corpus" = multi ] || [ "$corpus" = exports ]; }; then
    printf '#define RECORD_CLASS_OVERRIDE 1\n' > "$work/classes-override.c"; cat "$source" >> "$work/classes-override.c"
    driver "$work/$corpus.o" "$work/classes-override.c"
   fi
+ done
  done
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" CC="${AMD64_FREESTANDING_CC:-/usr/bin/clang}" "$compiler" build "$work/programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/programme-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/programme-image"; else run "$work/programme-image"; fi
@@ -106,6 +126,9 @@ fn Run() uint64 { p=new Outer; q=move(p.point); ret q.value }'; message='move() 
 done
 test ! -s "$work/tools.log"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ # Both native modes use the same source/value ABI and C ownership providers.
+ # Keep the existing freestanding LLVM semantic control; hosted LLVM builds
+ # also embed runtime bodies and are a separate provider-integration gate.
  for corpus in values foreign nested classes owned imports multi; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
@@ -125,4 +148,4 @@ printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
  done
 
 fi
-printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports, imported values, multiple results and rejection controls pass\n'
+printf 'Native amd64 value records: minimal/hosted objects, layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports, imported values, multiple results and rejection controls pass\n'
