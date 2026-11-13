@@ -34,7 +34,7 @@ trials until native providers and compiler self-hosting pass their gates.
   private concat-helper call allocation parity, byte-buffer/rune conversions,
   formatting and mutable globals.
   Complete hosted lists: remaining element types,
-  collection loops, slicing, compound stores and provider integration.
+  collection loops, slicing and provider integration.
   Complete hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
