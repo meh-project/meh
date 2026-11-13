@@ -29,9 +29,10 @@ trials until native providers and compiler self-hosting pass their gates.
   to hosted executables and non-Linux targets; complete class results
   borrowed without a named source, managed fields and method lifetimes.
   Complete minimal values with strings, collections and other managed fields,
-  nullable plain fields, methods and manual ownership. Complete hosted allocation,
-  string append, slicing, conversions and mutable globals,
-  lifetime support and public C exports beyond data/class-handle foreign bridges.
+  nullable plain fields, methods and manual ownership. Complete hosted string
+  field append, prepend, chained concatenation allocation/lifetime parity,
+  conversions and mutable globals. Complete hosted allocation/lifetime support
+  and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
