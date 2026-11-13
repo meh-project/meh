@@ -507,6 +507,15 @@ uintptr_t from_c(uintptr_t data) {
 }
 const char *CView(const char *s) { return s ? s + 3 : NULL; }
 const char *CNull(void) { return NULL; }
+const char *CError(const char *s) { return s; }
+const char *CErrorNull(void) { return NULL; }
+struct error_parts {
+  const char *a, *b;
+};
+void CErrorPair(const char *s, struct error_parts *out) {
+  out->a = s;
+  out->b = NULL;
+}
 struct parts {
   const char *a;
   uint64_t n;
@@ -526,6 +535,11 @@ struct pair {
   struct text *a, *b;
 };
 extern struct pair Pair(struct text *) __asm__("strings.Pair");
+extern uint64_t Errors(void) __asm__("strings.Errors");
+extern struct text *ErrorDefault(void) __asm__("strings.ErrorDefault");
+extern struct text *ErrorEcho(struct text *) __asm__("strings.ErrorEcho");
+extern struct pair ErrorPair(struct text *) __asm__("strings.ErrorPair");
+extern struct text *ErrorText(struct text *) __asm__("strings.ErrorText");
 static void check_text(struct text *s, const char *want) {
   size_t n = strlen(want);
   if (!s || s->length != n || memcmp(s->data, want, n)) {
@@ -645,6 +659,26 @@ int main(void) {
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
     conversions();
+    if (ErrorDefault() || ErrorEcho(NULL))
+      fail("null error ABI");
+    struct text *error =
+        (void *)make((const unsigned char *)"error", 5, NULL, 0);
+    retain((uintptr_t)error);
+    if (ErrorEcho(error) != error || error->refs != 2)
+      fail("error result ownership");
+    str_release((uintptr_t)error);
+    struct pair errors = ErrorPair(error);
+    if (errors.a != error || errors.b || error->refs != 2)
+      fail("error tuple ABI");
+    str_release((uintptr_t)errors.a);
+    struct text *message = ErrorText(error);
+    if (message != error || error->refs != 2)
+      fail("error text ownership");
+    str_release((uintptr_t)message);
+    str_release((uintptr_t)error);
+    message = ErrorText(NULL);
+    check_text(message, "");
+    str_release((uintptr_t)message);
     builders();
     slices();
     check_nil_method();
@@ -657,6 +691,8 @@ int main(void) {
       r = Methods();
     if (!r)
       r = Destructors();
+    if (!r)
+      r = Errors();
     if (!r)
       r = Mutation();
     if (!r)
