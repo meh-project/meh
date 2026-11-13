@@ -693,6 +693,7 @@ struct scalar_pair {
 extern struct scalar_pair
 ScalarListPair(struct scalar_list *) __asm__("strings.ScalarListPair");
 static void scalar_list_controls(void);
+static void map_controls(void);
 static void global_list_controls(void);
 extern uint64_t ByteLists(void) __asm__("strings.ByteLists");
 struct byte_list;
@@ -752,6 +753,7 @@ int main(void) {
     str_release((uintptr_t)moved);
     conversions();
     scalar_list_controls();
+    map_controls();
     global_list_controls();
     byte_list_controls();
     byte_string_controls();
