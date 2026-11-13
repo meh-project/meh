@@ -76,7 +76,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
 fi
 ruby - "$work/project" <<'RUBY'
 fixtures = {
- 'methods'=>["class Box { value:int64; fn read() int64 { ret self.value } }\n@unsafe fn KernelMain() int64 { p = new Box; ret p.value }",'native heap classes require scalar fields without methods or ownership qualifiers'],
+ 'methods'=>["class Box { value:int64; fn read() int64 { ret self.value } }\n@unsafe fn KernelMain() int64 { p = new Box; ret p.value }",'native heap classes require data fields without methods or unsupported ownership qualifiers'],
  'managed'=>["class Box { value:string }\n@unsafe fn KernelMain() int64 { p = new Box; ret int64(rawAddr(p)) }",'minimal freestanding runtime supports only data-only class and struct fields'],
  'manual'=>["class Box { value:int64 }\n@manual @unsafe fn KernelMain() int64 { p = new Box; free(p); ret 0 }",'native heap classes require automatic ownership'],
  'signature'=>["class Box { value:int64 }\nfn Produce(p:Box) borrow(p) Box { ret new Box }\nfn KernelMain() int64 { ret 0 }","borrowed result must return its source parameter 'p'"],

@@ -28,7 +28,7 @@ trials until native providers and compiler self-hosting pass their gates.
   and [bounded nested addresses](../meh-docs/compiler-status.md)
   to borrowed/multiple record results, public record exports, class results
   borrowed without a named source, managed fields and method lifetimes.
-  Complete minimal records with strings, collections and other managed fields,
+  Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, methods and manual ownership. Complete hosted allocation,
   lifetime support and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
@@ -37,7 +37,7 @@ trials until native providers and compiler self-hosting pass their gates.
   then hosted runtime startup, typed indirect calls and owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete imported module initialisation and full
-  runtime/provider linkage beyond minimal startup. Complete recursive calls and
+  runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
   runtime stack growth beyond Linux minimal process frames.
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
