@@ -559,6 +559,8 @@ extern uint64_t Run(void) __asm__("strings.Run");
 extern uint64_t Methods(void) __asm__("strings.Methods");
 extern uint64_t Constructors(void) __asm__("strings.Constructors");
 extern uint64_t Destructors(void) __asm__("strings.Destructors");
+extern uint64_t
+FallibleConstructors(void) __asm__("strings.FallibleConstructors");
 extern double NilMethod(void) __asm__("strings.NilMethod");
 static void check_nil_method(void) {
   expecting_nil_method = true;
@@ -693,6 +695,8 @@ int main(void) {
       r = Destructors();
     if (!r)
       r = Errors();
+    if (!r)
+      r = FallibleConstructors();
     if (!r)
       r = Mutation();
     if (!r)

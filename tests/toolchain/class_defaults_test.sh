@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: class_defaults_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-class-defaults.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-class-defaults.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Class default artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -44,4 +44,18 @@ for declaration in 'value = new Fallible' 'value:Fallible = new Fallible' '_ = n
 	if "$compiler" check "$tmp/single.meh" --stdlib "$root/stdlib" > "$tmp/rejected" 2>&1; then echo "accepted single-result fallible construction: $declaration" >&2; exit 1; fi
 	grep -Fq 'new with a fallible init returns both the object and an error; assign them together' "$tmp/rejected" || { cat "$tmp/rejected" >&2; exit 1; }
 done
+while IFS='|' read -r construction diagnostic; do
+	cat > "$tmp/arguments.meh" <<MEH
+class Fallible { fn init(value:int64) error { ret nil } }
+fn main() { _,_ = $construction }
+MEH
+	if "$compiler" check "$tmp/arguments.meh" --stdlib "$root/stdlib" > "$tmp/rejected" 2>&1; then echo "accepted invalid fallible construction: $construction" >&2; exit 1; fi
+	grep -Fq "$diagnostic" "$tmp/rejected" || { cat "$tmp/rejected" >&2; exit 1; }
+done <<'CASES'
+new Fallible|expects 1 arguments, got 0
+new Fallible(1,2)|expects 1 arguments, got 2
+new Fallible("text")|requires int64, got string
+new Fallible(missing)|unknown variable 'missing'
+pool.new Fallible(1)|allocator pool 'pool' is not active
+CASES
 printf 'Class defaults: native/LLVM ownership, initializer policy, nullable fields, imported globals and script execution passed\n'
