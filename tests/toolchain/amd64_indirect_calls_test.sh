@@ -43,6 +43,61 @@ for pipeline in legacy local registers; do
   driver "$AMD64_CALLBACK_OBJECT"
  done
 done
+# Use the same callback corpus and direct C controls in ordinary Linux minimal
+# startup and library objects. Function aliases must retain address-only bodies.
+mkdir "$work/process" "$work/library"
+sed '/^@asm.*start[.]S/d; s/@asm none\/amd64/@asm linux\/amd64/' "$fixture/main.meh" > "$work/process/main.meh"
+cat >> "$work/process/main.meh" <<'MEH'
+@asm linux/amd64 "ownership.S"
+class Box { value:int64 }
+extern fn Frees() int64
+@unsafe fn OwnerStore(address:uint64) { rawStore64(address,8,rawLoad64(address,8)+1) }
+@unsafe fn release(address:uint64) { OwnerStore(address) }
+@unsafe fn ownedCallback() int64
+{
+ p=new Box; p.value=41
+ callback=rawSymbolAddress("mehfn.main.release")
+ if callback!=rawSymbolAddress("mehfn.main.release") { ret -1 }
+ _ = rawSymbolAddress("mehfn.main.release")
+ rawCallFn(callback,rawAddr(p))
+ ret p.value
+}
+fn main() int64
+{
+ if KernelMain()!=0 { ret 91 }
+ if ownedCallback()!=42 or Frees()!=1 { ret 92 }
+ ret 0
+}
+MEH
+cp "$root/tests/toolchain/fixtures/amd64_minimal_startup/provider.S" "$work/process/ownership.S"
+cp "$fixture/callback.S" "$work/process/"
+sed '/^@asm/d; s/mehfn[.]MehCallback/callbacks.MehCallback/g' "$fixture/main.meh" > "$work/library/main.meh"
+sed 's/"mehfn[.]" #name/"callbacks." #name/' "$fixture/driver.c" > "$work/process-driver.c"
+mkdir "$work/qualified"
+printf '@mod hooks\n' > "$work/qualified/main.meh"
+sed 's/"mehfn[.]main[.]release"/"mehfn.hooks.release"/g; s/"mehfn[.]MehCallback"/"mehfn.hooks.MehCallback"/g' "$work/process/main.meh" >> "$work/qualified/main.meh"
+cp "$work/process/callback.S" "$work/process/ownership.S" "$work/qualified/"
+for pipeline in legacy local registers; do
+ export MEH_AMD64_PIPELINE="$pipeline"
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/process/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/project/kernel.ld" --force -o "$work/programme"
+ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/programme"; else run "$work/programme"; fi
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/qualified/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/project/kernel.ld" --force -o "$work/qualified-programme"
+ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/qualified-programme"; else run "$work/qualified-programme"; fi
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/library/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --force -o "$work/callbacks.o"
+ run "$linker" -r "$work/callbacks.o" "$work/provider.o" -o "$work/combined.o"
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$work/process-driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/process-driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
+ # A misspelled external symbol must fail linking without replacing output.
+ cp "$work/process/main.meh" "$work/process/accepted"
+ sed 's/ClobberCallback/MissingCallback/' "$work/process/accepted" > "$work/process/main.meh"
+ cp "$work/programme" "$work/expected-programme"
+ if env MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/process/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/project/kernel.ld" --force -o "$work/programme" > "$work/process-reject.log" 2>&1; then
+  printf 'Unexpectedly linked missing callback\n' >&2; exit 1
+ fi
+ grep -Fq MissingCallback "$work/process-reject.log" || { cat "$work/process-reject.log" >&2; exit 1; }
+ cmp "$work/expected-programme" "$work/programme"
+ mv "$work/process/accepted" "$work/process/main.meh"
+done
 test ! -s "$work/tools.log"
 reject() {
  expected=$1; mode=$2
@@ -73,4 +128,23 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   done
  done
 fi
-printf 'Native amd64 callbacks: all pipelines, basic/minimal and independent callback controls pass\n'
+if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ # Independent C ownership providers validate the mixed callback/class source.
+ sed '/^extern int64_t programme/,$d' "$root/tests/toolchain/fixtures/amd64_minimal_startup/driver.c" > "$work/owned-driver.c"
+ cat >> "$work/owned-driver.c" <<'C'
+extern int64_t programme(void) __asm__("mehfn.RunOwned");
+int main(void) { return programme()!=0 || Frees()!=1; }
+C
+ mkdir "$work/owned-reference"
+ sed '/^@asm/d; s/^fn main()/fn RunOwned()/' "$work/process/main.meh" > "$work/owned-reference/main.meh"
+ run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/owned-reference/main.meh" --stdlib "$stdlib" --freestanding --runtime minimal --target linux/amd64 --force -o "$work/owned.ll"
+ for optimisation in O0 O2; do
+  passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/owned.ll" -o "$work/owned.bc"
+  run "$AMD64_RAW_LLC" "-$optimisation" -filetype=obj -relocation-model=pic "$work/owned.bc" -o "$work/owned.o"
+  run "$linker" -r "$work/owned.o" "$work/provider.o" -o "$work/combined.o"
+  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$work/owned-driver.c"
+  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/owned-driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
+ done
+fi
+printf 'Native amd64 callbacks: all pipelines, freestanding/process minimal, source symbols, ownership and C/LLVM controls pass\n'
