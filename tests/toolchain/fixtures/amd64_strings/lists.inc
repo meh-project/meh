@@ -390,3 +390,35 @@ static void string_list_controls(void) {
   str_release((uintptr_t)b);
   list_release((uintptr_t)p, 0);
 }
+extern void GlobalListSet(int64_t) __asm__("strings.GlobalListSet");
+extern struct scalar_list *GlobalListGet(void) __asm__("strings.GlobalListGet");
+extern void GlobalListClear(void) __asm__("strings.GlobalListClear");
+extern uint64_t GlobalLists(void) __asm__("strings.GlobalLists");
+static void global_list_controls(void) {
+  if (GlobalListGet())
+    fail("cold nil list global");
+  unsigned before = count, before_freed = freed;
+  GlobalListSet(40);
+  struct scalar_list *kept = GlobalListGet();
+  if (!kept || kept->refs != 2 || kept->length != 2 || kept->items[0] != 40 ||
+      kept->items[1] != 41)
+    fail("global list C export lifetime");
+  GlobalListSet(90);
+  if (kept->refs != 1 || kept->items[0] != 40)
+    fail("replaced list global owner");
+  GlobalListClear();
+  if (GlobalListGet())
+    fail("cleared list global");
+  list_release((uintptr_t)kept, 0);
+  if (count != before + 4 || freed != before_freed + 4)
+    fail("global list allocation/free parity");
+  unsigned before_deaths = list_deaths;
+  int64_t before_sum = list_death_sum;
+  uint64_t result = GlobalLists();
+  if (result) {
+    fprintf(stderr, "global lists: %llu\n", (unsigned long long)result);
+    fail("global list semantics");
+  }
+  if (list_deaths != before_deaths + 2 || list_death_sum != before_sum + 30)
+    fail("global managed-list teardown");
+}
