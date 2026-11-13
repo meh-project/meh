@@ -17,6 +17,26 @@ static struct test_map *map_checked(uintptr_t address) {
   (void)index_of(address);
   return (void *)address;
 }
+int64_t map_iter(uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+    __asm__("mehfn.mapIter");
+int64_t map_iter(uintptr_t address, uintptr_t cursor, uintptr_t key,
+                 uintptr_t value) {
+  if (!address)
+    return 0;
+  struct test_map *p = map_checked(address);
+  int64_t *index = (void *)cursor;
+  for (int64_t i = *index; i < p->capacity; ++i)
+    if (p->hashes[i] && p->hashes[i] != UINT64_MAX) {
+      memcpy((void *)key, p->keys + i * p->key_size, (size_t)p->key_size);
+      memcpy((void *)value, p->values + i * p->value_size,
+             (size_t)p->value_size);
+      *index = i + 1;
+      CLOBBER();
+      return 1;
+    }
+  CLOBBER();
+  return 0;
+}
 static uint64_t map_hash(struct test_map *p, const void *key) {
   const unsigned char *bytes = key;
   int64_t length = p->key_size;
@@ -201,6 +221,12 @@ extern uint64_t MapWidths(void) __asm__("strings.MapWidths");
 extern uint64_t MapBorrowed(void) __asm__("strings.MapBorrowed");
 extern uint64_t MapForeign(void) __asm__("strings.MapForeign");
 static void map_controls(void) {
+  extern uint64_t MapLoops(void) __asm__("strings.MapLoops");
+  uint64_t loop_result = MapLoops();
+  if (loop_result) {
+    fprintf(stderr, "map loops: %llu\n", (unsigned long long)loop_result);
+    fail("map iteration semantics");
+  }
   unsigned before_borrow = count, freed_borrow = freed;
   if (MapBorrowed())
     fail("C borrowed map temporary result");
