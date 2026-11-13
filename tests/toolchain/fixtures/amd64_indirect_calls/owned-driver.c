@@ -4,6 +4,12 @@
 #include <stdlib.h>
 
 static unsigned allocations, frees, retains, releases, allocated_bytes;
+static int64_t expected_global = -1;
+extern int64_t GlobalRead(void) __asm__("callbacks.GlobalRead");
+extern void GlobalSet(int64_t) __asm__("callbacks.GlobalSet");
+extern void GlobalClear(void) __asm__("callbacks.GlobalClear");
+void ExpectGlobal(int64_t value) { expected_global = value; }
+
 #define CLOBBER()                                                              \
   __asm__ volatile(                                                            \
       "mov $17,%%rax; mov $19,%%rdx; mov $23,%%rdi; mov $29,%%rsi; mov "       \
@@ -49,6 +55,9 @@ void release(uintptr_t p, void (*drop)(uintptr_t)) {
 }
 void destroy(uintptr_t p) __asm__("mehfn.runtimeRawFree");
 void destroy(uintptr_t p) {
+  if (expected_global >= 0)
+    require(GlobalRead() == expected_global,
+            "publish before destructor re-entry");
   require(*(int32_t *)p == 0, "destroy final owner");
   ++frees;
   free((void *)p);
@@ -90,6 +99,10 @@ DECLARE(ClosureLoop);
 DECLARE(ClosureEmpty);
 DECLARE(ClosureFloating);
 DECLARE(ClosureOwner);
+DECLARE(GlobalLifetime);
+DECLARE(GlobalAlias);
+DECLARE(GlobalShadow);
+DECLARE(GlobalReentry);
 extern int64_t Branch(bool) __asm__("callbacks.Branch");
 struct test {
   const char *name;
@@ -117,6 +130,7 @@ extern struct callable Stacked(int64_t, int64_t, int64_t, int64_t, int64_t,
                                struct callable,
                                int64_t) __asm__("callbacks.Stacked");
 int main(void) {
+  require(GlobalRead() == 0, "cold nil global storage");
   const struct test tests[] = {
       {"local", Local, 1, 0},
       {"alias", Alias, 1, 0},
@@ -143,9 +157,14 @@ int main(void) {
       {"closure loop", ClosureLoop, 3, 48},
       {"empty closure", ClosureEmpty, 1, 4},
       {"floating closure", ClosureFloating, 1, 16},
-      {"owned capture", ClosureOwner, 2, 32}};
+      {"owned capture", ClosureOwner, 2, 32},
+      {"global lifetime", GlobalLifetime, 1, 16},
+      {"global alias", GlobalAlias, 1, 16},
+      {"global shadow", GlobalShadow, 2, 32},
+      {"global re-entry", GlobalReentry, 2, 32}};
   for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
     allocations = frees = retains = releases = allocated_bytes = 0;
+    expected_global = -1;
     int64_t result = tests[i].run();
     if (result != 42 || allocations != tests[i].allocations ||
         allocated_bytes !=
@@ -157,6 +176,14 @@ int main(void) {
       return 1;
     }
   }
+  expected_global = -1;
+  allocations = frees = retains = releases = allocated_bytes = 0;
+  GlobalSet(42);
+  require(allocations == 1 && frees == 0 && GlobalRead() == 42,
+          "global survives C export return");
+  GlobalClear();
+  require(frees == 1 && releases == retains + 1 && GlobalRead() == 0,
+          "C clears global owner");
   for (unsigned flag = 0; flag < 2; ++flag) {
     allocations = frees = retains = releases = allocated_bytes = 0;
     require(Branch(flag) == 42, "branch result");

@@ -155,7 +155,7 @@ done
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nstruct Outer { pair:Pair }\nfn Empty() Outer? { ret (nil) }\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
 reject 'return value 1 must be struct Outer, got nil'
 printf '@asm none/amd64 "start.S"\nstruct Pair { x:int64 }\nmut Global:Pair\nfn KernelMain() int64 { ret 0 }\n' > "$work/project/main.meh"
-reject 'module global requires int64, uint64 or bool'
+reject 'module global requires int64, uint64, bool'
 printf '@asm none/amd64 "start.S"\nstruct Big {\n' > "$work/project/main.meh"
 index=0; while [ "$index" -lt 31 ]; do printf ' field%s:int64\n' "$index" >> "$work/project/main.meh"; index=$((index+1)); done
 printf '}\nfn KernelMain() int64 { p = new Big; ret p.field0 }\n' >> "$work/project/main.meh"

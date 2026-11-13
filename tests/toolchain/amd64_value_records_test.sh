@@ -93,7 +93,7 @@ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$
  for rejection in imported-global managed borrowed-class class-destructors class-cycle owned-borrow recursive nullable field-move free; do
   case "$rejection" in
    imported-global) body='@inc ./bad
-fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64 or bool without storage attributes';;
+fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64, bool or an ordinary hosted class handle without storage attributes';;
    managed) body='struct Outer { points:[]Point }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime supports only data-only class and struct fields';;
    borrowed-class) body='class Box { value:uint64 }
