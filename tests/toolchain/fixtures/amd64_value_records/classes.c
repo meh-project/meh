@@ -15,6 +15,8 @@
 _Alignas(16) unsigned char heap[1048576] __asm__("__meh_heap_start");
 __asm__(".globl __meh_heap_end\n.set __meh_heap_end, __meh_heap_start + 1048576");
 struct box { int32_t refs; uint64_t value; };
+struct floatbox { int32_t refs; double value; };
+struct floatonly { struct floatbox *box; };
 struct holder { struct box *first,*second; bool mark; };
 struct wrap { struct holder holder; bool tail; };
 struct only { struct box *box; };
@@ -38,7 +40,13 @@ bool RefBox(uintptr_t address,int64_t refs,uint64_t value)
  unsigned i=index_of(address);if(!classes[i] || freed[i]) fail("invalid class storage");
  const struct box *b=(void *)address;return b->refs==refs && b->value==value;
 }
-bool Same(uintptr_t first,uintptr_t second) { return first==second; }
+bool RefFloat(uintptr_t address,int64_t refs,double value)
+{
+ unsigned i=index_of(address);if(!classes[i] || freed[i]) fail("invalid floating class storage");
+ const struct floatbox *b=(void *)address;return b->refs==refs && b->value==value;
+}
+bool Same
+(uintptr_t first,uintptr_t second) { return first==second; }
 uintptr_t Immortal(void) { return (uintptr_t)&permanent; }
 void retain(uintptr_t address) __asm__("mehfn.retain");
 void release(uintptr_t address,void (*destroy)(uintptr_t)) __asm__("mehfn.release");
@@ -74,6 +82,7 @@ struct wrap CWrap(struct wrap p)
  if(!p.tail || !RefBox((uintptr_t)p.holder.first,4,seed+42)) fail("C nested record hold");
  retain((uintptr_t)p.holder.first);retain((uintptr_t)p.holder.second);p.tail=false;return p;
 }
+struct floatonly CFloatOnly(struct floatonly p) { if(!RefFloat((uintptr_t)p.box,3,1.25)) fail("class fields must classify as pointers");retain((uintptr_t)p.box);return p; }
 struct only COnly(struct only p) { if(!RefBox((uintptr_t)p.box,6,seed+41)) fail("C GP argument");retain((uintptr_t)p.box);return p; }
 struct mix CMix(struct mix p) { if(!RefBox((uintptr_t)p.box,7,seed+41)) fail("C GP/SSE argument");retain((uintptr_t)p.box);p.scalar*=2;return p; }
 struct reverse CReverse(struct reverse p) { if(!RefBox((uintptr_t)p.box,8,seed+41)) fail("C SSE/GP argument");retain((uintptr_t)p.box);p.scalar*=3;return p; }
@@ -146,12 +155,13 @@ static void prepare(void)
   break;
  case 6: for(unsigned i=0;i<4;i++) holder();add(16,false);for(unsigned i=0;i<3;i++) holder();break;
  case 7: add(8,false);add(16,true);add(16,true);add(8,false);break;
+ case 8: add(16,true);for(unsigned i=0;i<3;i++) add(8,false);break;
  default: fail("invalid case");
  }
 }
 int main(void)
 {
- for(seed=0;seed<32;seed++) for(kind=1;kind<=7;kind++) {
+ for(seed=0;seed<32;seed++) for(kind=1;kind<=8;kind++) {
   prepare();uintptr_t expected=end;end=0;uint64_t result=Run(seed,kind);
   if(result || frees!=count || end!=expected) {
    fprintf(stderr,"record classes seed=%u case=%u result=%llu frees=%u/%u extent=%llu/%llu\n",seed,kind,(unsigned long long)result,frees,count,(unsigned long long)end,(unsigned long long)expected);return 1;
