@@ -9,13 +9,19 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_value_records"
-mkdir "$work/project" "$work/programme" "$work/reject" "$work/deny" "$work/foreign" "$work/nested" "$work/nested-programme" "$work/classes" "$work/class-programme" "$work/owned" "$work/owned-programme" "$work/exports"
+mkdir "$work/project" "$work/programme" "$work/reject" "$work/deny" "$work/foreign" "$work/nested" "$work/nested-programme" "$work/classes" "$work/class-programme" "$work/owned" "$work/owned-programme" "$work/exports" "$work/imports" "$work/imports-programme"
 cp "$fixture/main.meh" "$work/project/"
 cp "$fixture/foreign.meh" "$work/foreign/main.meh"
 cp "$fixture/nested.meh" "$work/nested/main.meh"
 cp "$fixture/classes.meh" "$work/classes/main.meh"
 cp "$fixture/owned.meh" "$work/owned/main.meh"
 cp "$fixture/exports.meh" "$work/exports/main.meh"
+cp "$fixture/imports.meh" "$work/imports/main.meh"
+cp "$fixture/imports-main.meh" "$work/imports-programme/main.meh"
+cp -R "$fixture/imports/." "$work/imports/"
+cp -R "$fixture/imports/." "$work/imports-programme/"
+mkdir "$work/reject/bad"
+printf '@mod bad\nmut value:float64=1.25\n' > "$work/reject/bad/bad.meh"
 cp "$fixture/owned-main.meh" "$work/owned-programme/main.meh"
 cp "$fixture/classes-main.meh" "$work/class-programme/main.meh"
 cp "$fixture/nested-main.meh" "$work/nested-programme/main.meh"
@@ -35,17 +41,17 @@ driver() {
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
 }
 for pipeline in legacy local registers; do
- for corpus in values foreign nested classes owned exports; do
+ for corpus in values foreign nested classes owned exports imports; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
   run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --force -o "$work/$corpus.o"
-  if [ "$corpus" = classes ] || [ "$corpus" = owned ]; then
+  if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ]; then
    printf '#define VALUE_PREFIX "%s."\n' "$corpus" > "$work/$corpus-driver.c"
    cat "$fixture/class-runtime.c" "$source" >> "$work/$corpus-driver.c"; source="$work/$corpus-driver.c"
   fi
   driver "$work/$corpus.o" "$source"
 
-  if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = exports ]; then
+  if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ] || [ "$corpus" = exports ]; then
    printf '#define RECORD_CLASS_OVERRIDE 1\n' > "$work/classes-override.c"; cat "$source" >> "$work/classes-override.c"
    driver "$work/$corpus.o" "$work/classes-override.c"
   fi
@@ -58,8 +64,12 @@ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pi
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/class-image"; else run "$work/class-image"; fi
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/owned-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/owned-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/owned-image"; else run "$work/owned-image"; fi
- for rejection in export-multiple managed borrowed-class class-methods class-cycle owned-borrow recursive nullable field-move free; do
+run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/imports-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/imports-image"
+if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/imports-image"; else run "$work/imports-image"; fi
+ for rejection in imported-global export-multiple managed borrowed-class class-methods class-cycle owned-borrow recursive nullable field-move free; do
   case "$rejection" in
+   imported-global) body='@inc ./bad
+fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64 or bool without storage attributes';;
    export-multiple) body='fn Export(p:Point) uint64,uint64 { ret p.value,p.value }'; message='unsupported scalar function signature or attributes';;
    managed) body='struct Outer { points:[]Point }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime supports only data-only class and struct fields';;
@@ -93,12 +103,12 @@ fn Run() uint64 { p=new Outer; q=move(p.point); ret q.value }'; message='move() 
 done
 test ! -s "$work/tools.log"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
- for corpus in values foreign nested classes owned; do
+ for corpus in values foreign nested classes owned imports; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/$corpus.ll"
 printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
-  if [ "$corpus" = classes ] || [ "$corpus" = owned ]; then
+  if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ]; then
    printf '#define RECORD_CLASS_REFERENCE 1\n' >> "$work/$corpus-reference.c"
    cat "$fixture/class-runtime.c" >> "$work/$corpus-reference.c"
   fi
@@ -112,4 +122,4 @@ printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
  done
 
 fi
-printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports and rejection controls pass\n'
+printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership, public SysV exports, imported values and rejection controls pass\n'

@@ -35,7 +35,7 @@ trials until native providers and compiler self-hosting pass their gates.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
-  then hosted runtime startup, typed indirect calls and owned values/modules,
+  then hosted runtime startup, typed indirect calls and remaining owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
