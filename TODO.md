@@ -31,7 +31,7 @@ trials until native providers and compiler self-hosting pass their gates.
   manual/fallible initialisers, manual destructors and `borrow(self)` calls with later arguments.
   Complete minimal values with strings, collections and other managed fields,
   nullable plain fields, plain-record methods and manual ownership. Complete hosted strings:
-  private concat-helper call allocation parity, error/byte-buffer/rune conversions,
+  private concat-helper call allocation parity, byte-buffer/rune conversions,
   formatting and mutable globals.
   Complete hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
