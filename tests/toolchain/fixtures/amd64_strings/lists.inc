@@ -1,3 +1,9 @@
+void division_zero(uint64_t file, int64_t line) __asm__("mehfn.divZero");
+void division_zero(uint64_t file, int64_t line) {
+  (void)file;
+  (void)line;
+  fail("unexpected division by zero");
+}
 /* Appended to driver.c by the harness; shares its allocation ledger. */
 struct scalar_list {
   int32_t refs;

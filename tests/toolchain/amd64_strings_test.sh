@@ -65,7 +65,6 @@ done <<'CASES'
 class Item { children:[]Item } fn Unsupported() []Item { ret [new Item] }|recursive owned class cleanup requires runtime stack growth
 @manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
 struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
-fn Unsupported() { value=[int64(1)]; value[0]+=1 }|native list compound stores are not yet supported
 fn Unsupported() []int64 { value=[int64(1)]; ret value[:] }|unsupported native list expression
 CASES
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
