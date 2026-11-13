@@ -184,6 +184,7 @@ fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add;
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
 extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
+@manual fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret len([int64(1)])+callback(1) }|native heap classes require automatic ownership
 TYPED_REJECTIONS
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 controls='C only (LLVM tools not configured)'
