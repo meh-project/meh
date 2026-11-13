@@ -188,6 +188,8 @@ extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Forei
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() bool { ret global==nil }|native managed global reads require automatic ownership
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() { global=nil }|native managed global updates require automatic ownership
 class State { value:int64 } mut global:State=new State fn Unsupported() int64 { ret 0 }|module global requires a literal scalar initialiser or nil managed handle
+mut callback:fn(string) string fn Unsupported() int64 { ret 0 }|native callable arguments currently require scalar values
+mut callback:fn(int64) int64 @manual fn Unsupported() { callback=nil }|native managed global updates require automatic ownership
 TYPED_REJECTIONS
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 controls='C only (LLVM tools not configured)'
@@ -209,7 +211,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   typed_driver "$work/typed.o"
  done
  run "$work/typed-reference" "$fixture/owned.meh" "$stdlib" "$work/owned-callables.ll" callbacks
- roots=callbacks.Local,callbacks.Alias,callbacks.Replace,callbacks.Move,callbacks.Share,callbacks.OwnedArgument,callbacks.BorrowedTemporary,callbacks.BorrowedLocal,callbacks.OwnedLocal,callbacks.Returned,callbacks.Taken,callbacks.BorrowedResult,callbacks.BorrowedReassign,callbacks.Nil,callbacks.Branch,callbacks.Loop,callbacks.Equality,callbacks.Discard,callbacks.Maker,callbacks.Empty,callbacks.Pass,callbacks.Stacked,callbacks.ClosureLocal,callbacks.ClosureMutate,callbacks.ClosureReturned,callbacks.ClosureShadow,callbacks.ClosureNested,callbacks.ClosureLoop,callbacks.ClosureEmpty,callbacks.ClosureFloating,callbacks.ClosureOwner,callbacks.GlobalLifetime,callbacks.GlobalAlias,callbacks.GlobalShadow,callbacks.GlobalReentry,callbacks.GlobalRead,callbacks.GlobalSet,callbacks.GlobalClear
+ roots=callbacks.GlobalCallbackGet,callbacks.GlobalCallbackSet,callbacks.GlobalCallbackClear,callbacks.GlobalCallbackRead,callbacks.GlobalCallableLifetime,callbacks.GlobalCallableAlias,callbacks.GlobalCallableShare,callbacks.GlobalCallableReturn,callbacks.GlobalCallableShadow,callbacks.GlobalCallableCapture,callbacks.GlobalCallableReplacement,callbacks.Local,callbacks.Alias,callbacks.Replace,callbacks.Move,callbacks.Share,callbacks.OwnedArgument,callbacks.BorrowedTemporary,callbacks.BorrowedLocal,callbacks.OwnedLocal,callbacks.Returned,callbacks.Taken,callbacks.BorrowedResult,callbacks.BorrowedReassign,callbacks.Nil,callbacks.Branch,callbacks.Loop,callbacks.Equality,callbacks.Discard,callbacks.Maker,callbacks.Empty,callbacks.Pass,callbacks.Stacked,callbacks.ClosureLocal,callbacks.ClosureMutate,callbacks.ClosureReturned,callbacks.ClosureShadow,callbacks.ClosureNested,callbacks.ClosureLoop,callbacks.ClosureEmpty,callbacks.ClosureFloating,callbacks.ClosureOwner,callbacks.GlobalLifetime,callbacks.GlobalAlias,callbacks.GlobalShadow,callbacks.GlobalReentry,callbacks.GlobalRead,callbacks.GlobalSet,callbacks.GlobalClear
  run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/owned-callables.ll" -o "$work/owned-callables.bc"
  for level in 0 2; do
   passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
