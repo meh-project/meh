@@ -1,0 +1,118 @@
+@mod compiler
+
+class MinimalRecordFlag
+{
+	flag:string
+	initial:bool
+	fn init(flag:string,initial:bool) { self.flag=flag; self.initial=initial }
+}
+class MinimalRecordState
+{
+	flags:map[string]MinimalRecordFlag
+	order:[]MinimalRecordFlag
+	fn init() { self.flags=new(map[string]MinimalRecordFlag); self.order=new([]MinimalRecordFlag) }
+}
+
+extend class IrGen
+{
+	fn minimalRecordType(t:SType) bool
+	{
+		if !self.runtimeMinimal or self.currentOwnership=="manual" or t==nil or t.kind!=TK.Struct { ret false }
+		info=self.structs[t.name]
+		if info==nil or info.isClass or info.isUnion or info.isVariant or len(info.methods)!=0 or len(info.fields)==0 { ret false }
+		for field=info.fields
+		{
+			kind=field.typ.kind
+			if kind!=TK.Bool and kind!=TK.Int and kind!=TK.UInt and kind!=TK.Float { ret false }
+		}
+		ret true
+	}
+	// The definition header identifies a generated body, including nested helpers
+	// and library wrappers. Scope restoration does not invalidate its slot flags.
+	fn minimalRecordState(create:bool) MinimalRecordState
+	{
+		if len(self.fnOut)==0 { ret nil }
+		key=self.fnOut[0]; state=self.minimalRecordStates[key]
+		if state==nil and create { state=new MinimalRecordState; self.minimalRecordStates[key]=state }
+		ret state
+	}
+	fn minimalRecordFlag(slot:string,initial:bool) string
+	{
+		state=self.minimalRecordState(true); known=state.flags[slot]; if known!=nil { ret known.flag }
+		flag=self.temp(); self.emit("  " + flag + " = alloca i1, align 1")
+		value=new MinimalRecordFlag(flag,initial); state.flags[slot]=value; append(state.order,value); ret flag
+	}
+	fn initialiseMinimalRecordFlags()
+	{
+		if !self.runtimeMinimal { ret }
+		state=self.minimalRecordState(false); if state==nil { ret }
+		lines=new([]string); inEntry=false; initialised=false
+		for line=self.fnOut
+		{
+			if inEntry and !initialised and !self.isAllocaLine(line)
+			{
+				for value=state.order
+				{
+					initial="false"; if value.initial { initial="true" }
+					append(lines,"  store i1 " + initial + ", ptr " + value.flag + ", align 1")
+				}
+				initialised=true
+			}
+			append(lines,line); if line=="entry:" { inEntry=true }
+		}
+		self.fnOut=lines
+	}
+	fn releaseMinimalRecord(value:string,t:SType,owned:string)
+	{
+		release=self.newLabel("record.release"); done=self.newLabel("record.release.done")
+		self.emit("  br i1 " + owned + ", label %" + release + ", label %" + done)
+		self.emitBlock(release); self.emitFieldRelease(value,t)
+		self.emit("  br label %" + done); self.emitBlock(done)
+	}
+	fn storeMinimalRecord(slot:string,name:string,t:SType,value:ExprValue,stack:bool) bool
+	{
+		if !self.minimalRecordType(t) { ret false }
+		initial=self.paramSlots[name] and self.slotOwned(name)
+		flag=self.minimalRecordFlag(slot,initial)
+		old=self.temp(); owned=self.temp()
+		self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+		self.emit("  " + owned + " = load i1, ptr " + flag + ", align 1")
+		self.emit("  store ptr " + value.value + ", ptr " + slot + ", align 8")
+		next="true"; if stack { next="false" }
+		self.emit("  store i1 " + next + ", ptr " + flag + ", align 1")
+		self.releaseMinimalRecord(old,t,owned)
+		ownedSlot=false
+		for local=self.managed { if self.slots[local]==slot { ownedSlot=true } }
+		for parameter=self.fnManaged { if self.slots[parameter]==slot { ownedSlot=true } }
+		for scope=self.scopeStack
+		{
+			for local=scope.managed { if scope.slots[local]==slot { ownedSlot=true } }
+		}
+		if !ownedSlot
+		{
+			if self.paramSlots[name] { self.manageParameter(name) } else { self.manageLocal(name) }
+		}
+		ret true
+	}
+	fn releaseMinimalRecordSlot(slot:string,t:SType) bool
+	{
+		if !self.minimalRecordType(t) { ret false }
+		flag=self.minimalRecordFlag(slot,true); owned=self.temp(); value=self.temp()
+		self.emit("  " + owned + " = load i1, ptr " + flag + ", align 1")
+		self.emit("  " + value + " = load ptr, ptr " + slot + ", align 8")
+		self.releaseMinimalRecord(value,t,owned)
+		self.emit("  store i1 false, ptr " + flag + ", align 1"); ret true
+	}
+	fn moveMinimalRecord(slot:string,name:string,t:SType,value:string) string
+	{
+		flag=self.minimalRecordFlag(slot,self.paramSlots[name] and self.slotOwned(name))
+		owned=self.temp(); self.emit("  " + owned + " = load i1, ptr " + flag + ", align 1")
+		original=self.currentBlock; copy=self.newLabel("record.move.copy"); done=self.newLabel("record.move.done")
+		self.emit("  br i1 " + owned + ", label %" + done + ", label %" + copy)
+		self.emitBlock(copy); copied=self.copyStructValue(value,t.name); copiedBlock=self.currentBlock
+		self.emit("  br label %" + done); self.emitBlock(done)
+		result=self.temp()
+		self.emit("  " + result + " = phi ptr [ " + value + ", %" + original + " ], [ " + copied + ", %" + copiedBlock + " ]")
+		self.emit("  store i1 false, ptr " + flag + ", align 1"); ret result
+	}
+}
