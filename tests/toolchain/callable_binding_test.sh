@@ -30,7 +30,7 @@ cp -R "$root/tests/toolchain/fixtures/callable_binding/generic_module" "$tmp/pro
 find "$tmp/projects" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 if [ "$mode" != llvm ]; then
-	for name in intrinsic source_override module_intrinsic dot_import measured co_calls generic_module; do
+	for name in intrinsic source_override module_intrinsic qualified_import measured co_calls generic_module; do
 		if ! "$timeout" -k 2 30 "$compiler" check "$tmp/projects/$name/main.meh" --stdlib "$stdlib" > "$tmp/$name.check.log" 2>&1; then
 			cat "$tmp/$name.check.log" >&2; exit 1
 		fi
