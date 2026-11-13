@@ -90,7 +90,7 @@ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pi
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/imports-image"; else run "$work/imports-image"; fi
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/multi-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/multi-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/multi-image"; else run "$work/multi-image"; fi
- for rejection in imported-global managed borrowed-class class-methods class-cycle owned-borrow recursive nullable field-move free; do
+ for rejection in imported-global managed borrowed-class class-initialisers class-cycle owned-borrow recursive nullable field-move free; do
   case "$rejection" in
    imported-global) body='@inc ./bad
 fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64 or bool without storage attributes';;
@@ -99,9 +99,9 @@ fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime s
    borrowed-class) body='class Box { value:uint64 }
 struct Outer { box:borrow[Box] }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal managed record fields require ordinary ownership';;
-   class-methods) body='class Box { value:uint64; fn Value() uint64 { ret self.value } }
+   class-initialisers) body='class Box { value:uint64; fn init() { self.value=7 } }
 struct Outer { box:Box }
-fn Run() uint64 { p=new Outer; ret 0 }'; message='native heap classes require data fields without methods or unsupported ownership qualifiers';;
+fn Run() uint64 { p=new Outer; ret 0 }'; message='native heap classes require data fields without initialisers, destructors or unsupported ownership qualifiers';;
    class-cycle) body='class Loop { next:Loop }
 fn Run() uint64 { p=new Loop; ret 0 }'; message='recursive owned class cleanup requires runtime stack growth';;
    owned-borrow) body='class Box { value:uint64 }

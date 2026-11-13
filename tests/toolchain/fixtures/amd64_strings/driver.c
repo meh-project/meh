@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -363,9 +364,18 @@ uint64_t byte_at(uintptr_t a, int64_t i) {
   return s->data[i];
 }
 void nil_deref(uintptr_t file, int64_t line) __asm__("mehfn.nilDeref");
+static jmp_buf nil_method;
+static bool expecting_nil_method;
+static unsigned method_arguments;
+int64_t MethodArgument(void) {
+  ++method_arguments;
+  return 1;
+}
 void nil_deref(uintptr_t file, int64_t line) {
   (void)file;
   (void)line;
+  if (expecting_nil_method)
+    longjmp(nil_method, 1);
   fail("nil");
 }
 uintptr_t from_c(uintptr_t data) __asm__("mehfn.strFromCstring");
@@ -412,6 +422,19 @@ extern struct text *Join(struct text *, struct text *) __asm__("strings.Join");
 extern int64_t Length(struct text *) __asm__("strings.Length");
 extern uint8_t Byte(struct text *, int64_t) __asm__("strings.Byte");
 extern uint64_t Run(void) __asm__("strings.Run");
+extern uint64_t Methods(void) __asm__("strings.Methods");
+extern double NilMethod(void) __asm__("strings.NilMethod");
+static void check_nil_method(void) {
+  expecting_nil_method = true;
+  method_arguments = 0;
+  if (setjmp(nil_method) == 0) {
+    (void)NilMethod();
+    fail("nil method returned");
+  }
+  expecting_nil_method = false;
+  if (method_arguments)
+    fail("nil method evaluated arguments");
+}
 extern struct text *SignedText(int64_t) __asm__("strings.SignedText");
 extern struct text *UnsignedText(uint64_t) __asm__("strings.UnsignedText");
 extern struct text *NarrowText(int64_t) __asm__("strings.NarrowText");
@@ -502,7 +525,10 @@ int main(void) {
     conversions();
     builders();
     slices();
-    uint64_t r = Mutation();
+    check_nil_method();
+    uint64_t r = Methods();
+    if (!r)
+      r = Mutation();
     if (!r)
       r = Run();
     if (!r)
