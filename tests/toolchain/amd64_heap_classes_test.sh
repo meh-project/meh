@@ -78,7 +78,6 @@ ruby - "$work/project" <<'RUBY'
 fixtures = {
  'manual-initialisers'=>["@manual\n@mod manualinit\nclass Box { value:int64; fn init() { self.value=7 } }\n@auto @unsafe fn KernelMain() int64 { p = new Box; ret p.value }",'native class initialisers require automatic ownership and no result'],
  'manual-destructors'=>["@manual\n@mod manualdeath\nclass Box { value:int64; fn deinit() {} }\n@auto @unsafe fn KernelMain() int64 { p = new Box; ret p.value }",'native class destructors require automatic ownership, no arguments and no result'],
- 'borrowed-receiver-arguments'=>["class Box { value:int64; fn View(value:int64) borrow(self) Box { ret self } }\nfn KernelMain() int64 { p=new Box; p.View(1); ret 0 }",'native borrowed-receiver methods with arguments require receiver lifetime support'],
  'managed'=>["class Box { value:string }\n@unsafe fn KernelMain() int64 { p = new Box; ret int64(rawAddr(p)) }",'minimal freestanding runtime supports only data-only class and struct fields'],
  'manual'=>["class Box { value:int64 }\n@manual @unsafe fn KernelMain() int64 { p = new Box; free(p); ret 0 }",'native heap classes require automatic ownership'],
  'signature'=>["class Box { value:int64 }\nfn Produce(p:Box) borrow(p) Box { ret new Box }\nfn KernelMain() int64 { ret 0 }","borrowed result must return its source parameter 'p'"],
@@ -91,7 +90,7 @@ fixtures.each do |name,(source,message)|
 end
 RUBY
 for pipeline in legacy local registers; do
- for fixture in manual-initialisers manual-destructors borrowed-receiver-arguments managed manual signature bare manual-call; do
+ for fixture in manual-initialisers manual-destructors managed manual signature bare manual-call; do
   if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" CC="$clang" "$compiler" build "$work/project/$fixture.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime minimal --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/rejected" > "$work/reject.log" 2>&1; then
    printf 'Unexpectedly accepted heap case: %s\n' "$fixture" >&2; exit 1
   fi

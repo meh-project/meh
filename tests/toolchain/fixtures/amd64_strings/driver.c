@@ -562,6 +562,8 @@ extern uint64_t Destructors(void) __asm__("strings.Destructors");
 extern uint64_t
 FallibleConstructors(void) __asm__("strings.FallibleConstructors");
 extern double NilMethod(void) __asm__("strings.NilMethod");
+extern uint64_t NilBorrowedMethod(void) __asm__("strings.NilBorrowedMethod");
+extern uint64_t BorrowedReceivers(void) __asm__("strings.BorrowedReceivers");
 static void check_nil_method(void) {
   expecting_nil_method = true;
   method_arguments = 0;
@@ -572,6 +574,14 @@ static void check_nil_method(void) {
   expecting_nil_method = false;
   if (method_arguments)
     fail("nil method evaluated arguments");
+  expecting_nil_method = true;
+  if (setjmp(nil_method) == 0) {
+    (void)NilBorrowedMethod();
+    fail("nil borrowed method returned");
+  }
+  expecting_nil_method = false;
+  if (method_arguments)
+    fail("nil borrowed method evaluated arguments");
 }
 extern struct text *SignedText(int64_t) __asm__("strings.SignedText");
 extern struct text *UnsignedText(uint64_t) __asm__("strings.UnsignedText");
@@ -697,6 +707,8 @@ int main(void) {
       r = Errors();
     if (!r)
       r = FallibleConstructors();
+    if (!r)
+      r = BorrowedReceivers();
     if (!r)
       r = Mutation();
     if (!r)
