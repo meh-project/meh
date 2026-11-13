@@ -28,9 +28,9 @@ trials until native providers and compiler self-hosting pass their gates.
   and [bounded nested addresses](../meh-docs/compiler-status.md)
   to borrowed/multiple record results, public record exports, class results
   borrowed without a named source, managed fields and method lifetimes.
-  Complete minimal records with managed/nullable fields, methods and manual
-  ownership. Complete hosted allocation, lifetime support and public C exports
-  beyond data-only foreign-call bridges.
+  Complete minimal records with strings, collections and other managed fields,
+  nullable plain fields, methods and manual ownership. Complete hosted allocation,
+  lifetime support and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,

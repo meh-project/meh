@@ -9,10 +9,12 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_value_records"
-mkdir "$work/project" "$work/programme" "$work/reject" "$work/deny" "$work/foreign" "$work/nested" "$work/nested-programme"
+mkdir "$work/project" "$work/programme" "$work/reject" "$work/deny" "$work/foreign" "$work/nested" "$work/nested-programme" "$work/classes" "$work/class-programme"
 cp "$fixture/main.meh" "$work/project/"
 cp "$fixture/foreign.meh" "$work/foreign/main.meh"
 cp "$fixture/nested.meh" "$work/nested/main.meh"
+cp "$fixture/classes.meh" "$work/classes/main.meh"
+cp "$fixture/classes-main.meh" "$work/class-programme/main.meh"
 cp "$fixture/nested-main.meh" "$work/nested-programme/main.meh"
 cat "$fixture/main.meh" "$fixture/main-entry.meh.txt" > "$work/programme/main.meh"
 cp "$fixture/provider.S" "$work/programme/"
@@ -30,21 +32,33 @@ driver() {
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
 }
 for pipeline in legacy local registers; do
- for corpus in values foreign nested; do
+ for corpus in values foreign nested classes; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
   run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --force -o "$work/$corpus.o"
   driver "$work/$corpus.o" "$source"
+  if [ "$corpus" = classes ]; then
+   printf '#define RECORD_CLASS_OVERRIDE 1\n' > "$work/classes-override.c"; cat "$source" >> "$work/classes-override.c"
+   driver "$work/$corpus.o" "$work/classes-override.c"
+  fi
  done
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" CC="${AMD64_FREESTANDING_CC:-/usr/bin/clang}" "$compiler" build "$work/programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/programme-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/programme-image"; else run "$work/programme-image"; fi
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/nested-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/nested-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/nested-image"; else run "$work/nested-image"; fi
- for rejection in export managed recursive nullable field-move free; do
+run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/class-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/class-image"
+if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/class-image"; else run "$work/class-image"; fi
+ for rejection in export managed borrowed-class class-methods recursive nullable field-move free; do
   case "$rejection" in
    export) body='fn Export(p:Point) uint64 { ret p.value }'; message='minimal record exports require their C by-value bridge';;
    managed) body='struct Outer { points:[]Point }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime supports only data-only class and struct fields';;
+   borrowed-class) body='class Box { value:uint64 }
+struct Outer { box:borrow[Box] }
+fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal managed record fields require ordinary ownership';;
+   class-methods) body='class Box { value:uint64; fn Value() uint64 { ret self.value } }
+struct Outer { box:Box }
+fn Run() uint64 { p=new Outer; ret 0 }'; message='native heap classes require scalar fields without methods or ownership qualifiers';;
    recursive) body='struct Outer { next:Outer }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='recursively contains itself';;
    nullable) body='struct Outer { point:Point? }
@@ -64,11 +78,13 @@ fn Run() uint64 { p=new Outer; q=move(p.point); ret q.value }'; message='move() 
 done
 test ! -s "$work/tools.log"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
- for corpus in values foreign nested; do
+ for corpus in values foreign nested classes; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
   run env MEH_BACKEND=llvm "$compiler" emit-ir "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/$corpus.ll"
-  printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"; cat "$source" >> "$work/$corpus-reference.c"
+printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
+  if [ "$corpus" = classes ]; then printf '#define RECORD_CLASS_REFERENCE 1\n' >> "$work/$corpus-reference.c"; fi
+  cat "$source" >> "$work/$corpus-reference.c"
   for optimisation in O0 O2; do
    passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
    run "$AMD64_RAW_OPT" "--passes=$passes" "$work/$corpus.ll" -o "$work/$corpus.bc"
@@ -78,4 +94,4 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  done
 
 fi
-printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested ownership and rejection controls pass\n'
+printf 'Native amd64 value records: layout, frame/heap storage, copies, private/C calls, nested/class ownership and rejection controls pass\n'
