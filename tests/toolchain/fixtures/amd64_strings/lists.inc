@@ -1,0 +1,275 @@
+/* Appended to driver.c by the harness; shares its allocation ledger. */
+struct scalar_list {
+  int32_t refs;
+  int64_t length, capacity;
+  uint64_t *items;
+};
+uintptr_t list_new(int64_t count, uintptr_t items) __asm__("mehfn.listNew");
+uintptr_t list_new(int64_t count, uintptr_t items) {
+  struct scalar_list *p = (void *)raw_alloc(sizeof *p);
+  p->refs = 1;
+  p->length = p->capacity = count;
+  p->items = (void *)items;
+  CLOBBER();
+  return (uintptr_t)p;
+}
+void list_retain(uintptr_t p) __asm__("mehfn.listRetain");
+void list_retain(uintptr_t p) {
+  retain(p);
+  CLOBBER();
+}
+void list_release(uintptr_t address,
+                  uintptr_t callback) __asm__("mehfn.listRelease");
+void list_release(uintptr_t address, uintptr_t callback) {
+  if (callback)
+    fail("scalar list callback");
+  if (!address)
+    return;
+  struct scalar_list *p = (void *)address;
+  if (p->refs == INT32_MAX)
+    return;
+  (void)index_of(address);
+  if (p->refs <= 0)
+    fail("list reference count");
+  if (--p->refs == 0) {
+    raw_free((uintptr_t)p->items);
+    raw_free(address);
+  }
+  CLOBBER();
+}
+void list_grow(uintptr_t address, int64_t length) __asm__("mehfn.listGrow");
+void list_grow(uintptr_t address, int64_t length) {
+  struct scalar_list *p = (void *)address;
+  (void)index_of(address);
+  int64_t capacity = p->capacity ? 2 * p->capacity : 4;
+  while (capacity <= length)
+    capacity *= 2;
+  uint64_t *items = (void *)raw_alloc((uint64_t)capacity * 8);
+  if (p->capacity)
+    memcpy(items, p->items, (size_t)p->capacity * 8);
+  raw_free((uintptr_t)p->items);
+  p->items = items;
+  p->capacity = capacity;
+  CLOBBER();
+}
+struct scalar_list *CListView(struct scalar_list *p) { return p; }
+static struct scalar_list *expected_list;
+static int64_t expected_index;
+void list_bounds(uintptr_t address, int64_t index) __asm__("mehfn.listBounds");
+void list_bounds(uintptr_t address, int64_t index) {
+  if (address != (uintptr_t)expected_list || index != expected_index)
+    fail("list bounds arguments");
+  _Exit(74);
+}
+static void check_list_bounds(void *pointer, int64_t length, bool packed) {
+  for (unsigned i = 0; i < 3; ++i) {
+    expected_list = i == 2 ? NULL : pointer;
+    expected_index = i == 0 ? -1 : i == 1 ? length : 0;
+    pid_t child = fork();
+    if (child < 0)
+      fail("list bounds fork");
+    if (!child) {
+      if (packed)
+        (void)ByteAt((void *)expected_list, expected_index);
+      else
+        (void)ScalarListAt(expected_list, expected_index);
+      _Exit(75);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 74)
+      fail("list bounds control");
+  }
+}
+static void scalar_list_controls(void) {
+  static uint64_t words[2] = {17, 23};
+  static struct scalar_list immortal = {INT32_MAX, 2, 2, words};
+  if (ScalarListEcho(&immortal) != &immortal ||
+      ScalarListAt(&immortal, 1) != 23 || immortal.refs != INT32_MAX)
+    fail("immortal list ABI");
+
+  if (ScalarListDefault() || ScalarListEcho(NULL))
+    fail("nil list ABI");
+  uint64_t *items = (void *)raw_alloc(16);
+  items[0] = UINT64_C(0x8000000000000000);
+  items[1] = 37;
+  struct scalar_list *p = (void *)list_new(2, (uintptr_t)items);
+  list_retain((uintptr_t)p);
+  if (ScalarListEcho(p) != p || p->refs != 2 || ScalarListAt(p, 0) != INT64_MIN)
+    fail("list scalar ABI");
+  list_release((uintptr_t)p, 0);
+  struct scalar_pair pair = ScalarListPair(p);
+  if (pair.a != p || pair.n != 2 || p->refs != 2)
+    fail("list tuple ABI");
+  list_release((uintptr_t)pair.a, 0);
+  const uint64_t bits[] = {0,
+                           UINT64_C(0x8000000000000000),
+                           UINT64_C(0x3ff199999999999a),
+                           UINT64_C(0x7fefffffffffffff),
+                           UINT64_C(0x7ff0000000000000),
+                           UINT64_C(0x7ff8000000001234)};
+  for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i) {
+    p->items[0] = bits[i];
+    double value = ScalarListFloatAt(p, 0);
+    uint64_t actual;
+    memcpy(&actual, &value, sizeof actual);
+    if (actual != bits[i] || p->refs != 1)
+      fail("list floating ABI");
+  }
+  check_list_bounds(p, p->length, false);
+  list_release((uintptr_t)p, 0);
+}
+struct byte_storage {
+  int32_t refs;
+  unsigned char *items;
+};
+struct byte_list {
+  int32_t refs;
+  int64_t length, capacity;
+  unsigned char *items;
+  struct byte_storage *storage;
+  uint64_t view;
+};
+_Static_assert(sizeof(struct byte_storage) == 16, "byte storage layout");
+_Static_assert(sizeof(struct byte_list) == 48, "byte header layout");
+_Static_assert(offsetof(struct byte_list, storage) == 32 &&
+                   offsetof(struct byte_list, view) == 40,
+               "byte private layout");
+static struct byte_storage *storage_new(unsigned char *items) {
+  struct byte_storage *s = (void *)raw_alloc(sizeof *s);
+  s->refs = 1;
+  s->items = items;
+  return s;
+}
+static void storage_release(struct byte_storage *s) {
+  if (!s)
+    return;
+  (void)index_of((uintptr_t)s);
+  if (s->refs <= 0)
+    fail("byte storage references");
+  if (--s->refs == 0) {
+    raw_free((uintptr_t)s->items);
+    raw_free((uintptr_t)s);
+  }
+}
+uintptr_t bytes_new(int64_t n) __asm__("mehfn.bytesNew");
+uintptr_t bytes_new(int64_t n) {
+  if (n < 0)
+    n = 0;
+  unsigned char *items = (void *)raw_alloc((uint64_t)n);
+  memset(items, 0, (size_t)n);
+  struct byte_storage *s = storage_new(items);
+  struct byte_list *p = (void *)raw_alloc(sizeof *p);
+  p->refs = 1;
+  p->length = p->capacity = n;
+  p->items = items;
+  p->storage = s;
+  p->view = 0;
+  CLOBBER();
+  return (uintptr_t)p;
+}
+void bytes_release(uintptr_t address) __asm__("mehfn.bytesRelease");
+void bytes_release(uintptr_t address) {
+  if (!address)
+    return;
+  struct byte_list *p = (void *)address;
+  (void)index_of(address);
+  if (p->refs <= 0)
+    fail("byte list references");
+  if (--p->refs == 0) {
+    struct byte_storage *s = p->storage;
+    raw_free(address);
+    storage_release(s);
+  }
+  CLOBBER();
+}
+void bytes_append(uintptr_t address,
+                  int64_t value) __asm__("mehfn.bytesAppend");
+void bytes_append(uintptr_t address, int64_t value) {
+  if (!address)
+    return;
+  struct byte_list *p = (void *)address;
+  (void)index_of(address);
+  if (p->length >= p->capacity) {
+    int64_t capacity;
+    if (p->view)
+      capacity = p->capacity < 4 ? 4 : p->capacity;
+    else
+      capacity = p->capacity ? 2 * p->capacity : 4;
+    while (capacity <= p->length)
+      capacity *= 2;
+    unsigned char *items = (void *)raw_alloc((uint64_t)capacity);
+    size_t count = (size_t)(p->view ? p->length : p->capacity);
+    if (count)
+      memcpy(items, p->items, count);
+    struct byte_storage *s = storage_new(items), *old = p->storage;
+    p->items = items;
+    p->storage = s;
+    p->capacity = capacity;
+    p->view = 0;
+    storage_release(old);
+  }
+  p->items[p->length++] = (unsigned char)value;
+  CLOBBER();
+}
+struct byte_list *CByteView(struct byte_list *p) { return p; }
+static void byte_list_controls(void) {
+  unsigned allocated = count, released = freed;
+  struct byte_list *empty = ByteNew();
+  if (count - allocated != 3)
+    fail("empty byte allocations");
+  if (empty->length || empty->capacity || empty->refs != 1 ||
+      empty->storage->refs != 1 || empty->view)
+    fail("empty byte header");
+  bytes_release((uintptr_t)empty);
+  if (freed - released != 3)
+    fail("empty byte releases");
+  allocated = count;
+  released = freed;
+  struct byte_list *p = ByteLiteral();
+  if (count - allocated != 5 || freed - released != 2)
+    fail("byte literal allocations");
+  if (p->length != 4 || p->capacity != 4 || p->refs != 1 ||
+      p->storage->refs != 1 || memcmp(p->items, "\0\1\376\377", 4))
+    fail("byte literal layout");
+  list_retain((uintptr_t)p);
+  if (ByteEcho(p) != p || p->refs != 2)
+    fail("byte echo ABI");
+  bytes_release((uintptr_t)p);
+  struct byte_pair pair = BytePair(p);
+  if (pair.a != p || pair.b != p || p->refs != 3)
+    fail("byte pair ABI");
+  bytes_release((uintptr_t)pair.a);
+  bytes_release((uintptr_t)pair.b);
+  for (unsigned i = 0; i < 4; ++i) {
+    const uint8_t expected[] = {0, 1, 254, 255};
+    if (ByteAt(p, (int64_t)i) != expected[i])
+      fail("packed byte ABI");
+  }
+  check_list_bounds(p, p->length, true);
+  struct byte_list *view = (void *)raw_alloc(sizeof *view);
+  view->refs = 1;
+  view->length = view->capacity = 2;
+  view->items = p->items + 1;
+  view->storage = p->storage;
+  ++view->storage->refs;
+  view->view = 1;
+  ByteSet(view, 0, 128);
+  if (ByteAt(p, 1) != 128 || ByteAt(p, 2) != 254 || ByteAt(p, 3) != 255)
+    fail("byte view store");
+  allocated = count;
+  released = freed;
+  ByteAppend(view, 17);
+  if (count - allocated != 2 || freed != released || view->refs != 1)
+    fail("byte view allocation ownership");
+  if (view->view || view->length != 3 || view->capacity != 4 ||
+      view->items == p->items + 1 || p->storage->refs != 1 ||
+      view->storage->refs != 1 || ByteAt(view, 2) != 17 || ByteAt(p, 2) != 254)
+    fail("byte view growth");
+  bytes_release((uintptr_t)p);
+  if (ByteAt(view, 0) != 128 || ByteAt(view, 1) != 254 || ByteAt(view, 2) != 17)
+    fail("detached view lifetime");
+  bytes_release((uintptr_t)view);
+  if (ByteEcho(NULL))
+    fail("nil byte ABI");
+}
