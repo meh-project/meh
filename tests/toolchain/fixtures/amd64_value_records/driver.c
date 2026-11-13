@@ -65,7 +65,7 @@ int main(void)
 {
  for(unsigned i=0;i<sizeof heap;i++) heap[i]=0xa5;
  for(unsigned seed=0;seed<32;seed++) {
-  begin(32,32);finish(Run(seed));
+  begin(32,36);finish(Run(seed));
   begin(16,7);finish(RunTiny());
  }
  puts("Value records: layout, independent copies, borrowed/owned calls, moves and exact heap lifetime pass");return 0;
