@@ -9,6 +9,7 @@
 - Run `sh scripts/check-build-size.sh` before and after large validation runs.
   At the limit, clear obsolete generated work before starting another build.
 - Preserve live jobs, required comparison inputs and the latest verified compiler.
-- Make one consolidated documentation update per milestone: a grouped cluster
-  of operations that is implemented, stable and improved. Keep interim status
-  and test details in Git or temporary workspace notes, not `meh-docs`.
+- Keep permanent documentation at the broad capability and public-contract level.
+  Do not add reports for individual features or implementation milestones.
+  Explain changes, reasoning and verification in Git commit messages; keep
+  temporary test evidence in the build workspace, not `meh-docs`.
