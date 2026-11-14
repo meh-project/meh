@@ -60,3 +60,8 @@ int main(void) {
   puts("map replacement preserves stack addresses across callback migration");
   return 0;
 }
+void unused_map_string(uintptr_t value) __asm__("mehfn.strRelease");
+void unused_map_string(uintptr_t value) {
+  (void)value;
+  fail("unexpected string release");
+}
