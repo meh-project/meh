@@ -35,7 +35,9 @@ cat "$fixture/result_match_each_native.meh" >> "$work/probe/main.meh"
 cat "$fixture/result_matches.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_intrinsics.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_intrinsics.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" > "$work/driver.c"
+cat "$fixture/runtime_environment.meh" >> "$work/probe/main.meh"
+cat "$fixture/runtime_environment.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"

@@ -99,3 +99,90 @@ for pipeline in legacy local registers; do
  fi
 done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
+# Reuse the same production roots and migration policy for the environment
+# output boundary. LLVM migrates in both lookup and publication; the native
+# producer is deliberately nonmigrating, and publication still moves its stack.
+run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing migration policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing retired-stack cleanup" unless policy.scan("free(active);").length==1; policy=policy.sub("free(active);","retired_stacks[migrations] = active;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/environment_policy.inc" "$work/environment-driver.c"
+cp "$fixture/environment_probe.s" "$work/environment-support.s"
+for symbol in meh_morestack meh_relocate_address meh_current_fp; do
+ awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/environment-support.s"
+done
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/environment-support.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/environment-support.s" -o "$work/environment-support.o"
+environment_execute() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$work/environment-driver.c";
+ else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/environment-driver.c" "$1" -o "$work/environment-check" && "$work/environment-check"; fi
+}
+for mode in full omit-entry-root omit-publisher-root; do
+ run ruby "$fixture/map_runtime_ir.rb" "$work/full.ll" "$work/environment-$mode.ll" "$mode" environment
+ run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.envGetInto,mehfn.runtimeEnvSetInto,mehfn.runtimeEnvUnsetInto "$work/environment-$mode.ll" -o "$work/environment-$mode.bc"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/environment-$mode.bc" -o "$work/environment.bc"
+  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/environment.bc" -o "$work/environment.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/environment.o" "$work/rootabi.o" "$work/environment-support.o" -o "$work/environment-combined.o"
+  if [ "$mode" = full ]; then
+   run environment_execute "$work/environment-combined.o"
+   printf 'PASS runtime environment output migration: LLVM O%s\n' "$level"
+  else
+   result=0
+   environment_execute "$work/environment-combined.o" > "$work/environment-negative.log" 2>&1 || result=$?
+   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=2 ' "$work/environment-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 3 ]; then
+    cat "$work/environment-negative.log" >&2; printf 'Missing environment output root was not detected\n' >&2; exit 1
+   fi
+  fi
+ done
+done
+run ruby "$fixture/environment_runtime_source.rb" "$stdlib" "$work" "$version"
+cp "$work/environment-support.s" "$work/environment-native-support.s"
+cat >> "$work/environment-native-support.s" <<'ASM'
+.text
+.globl mehfn.envGetInto
+mehfn.envGetInto:
+ jmp nativeEnvironment.Run
+.globl mehfn.runtimeEnvSetInto
+mehfn.runtimeEnvSetInto:
+ jmp nativeEnvironment.Set
+.globl mehfn.runtimeEnvUnsetInto
+mehfn.runtimeEnvUnsetInto:
+ jmp nativeEnvironment.Unset
+.globl strRetain
+strRetain:
+ jmp mehfn.strRetain
+ASM
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/environment-native-support.s" -o "$work/environment-native-support.o"
+sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/environment-native-support.s" > "$work/environment-no-roots.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/environment-no-roots.s" -o "$work/environment-no-roots.o"
+run ruby -e 'path=ARGV[0]; File.write(path,"#define NATIVE_ENVIRONMENT 1\n"+File.read(path))' "$work/environment-driver.c"
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/environment-provider/main.meh" --stdlib "$work/environment-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeEnvironment.o"
+ for mode in full no-roots; do
+  support="$work/environment-native-support.o"; if [ "$mode" = no-roots ]; then support="$work/environment-no-roots.o"; fi
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeEnvironment.o" "$work/rootabi.o" "$support" -o "$work/environment-native.o"
+  if [ "$mode" = full ]; then
+   run environment_execute "$work/environment-native.o"
+   printf 'PASS runtime environment output migration: native %s\n' "$pipeline"
+  else
+   result=0
+   environment_execute "$work/environment-native.o" > "$work/environment-negative.log" 2>&1 || result=$?
+   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=1 ' "$work/environment-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 3 ]; then
+    cat "$work/environment-negative.log" >&2; printf 'Missing native environment roots were not detected\n' >&2; exit 1
+   fi
+  fi
+ done
+done
+mkdir "$work/environment-client"
+printf 'fn Run() int64 { value,present=envGet("key"); if present { ret len(value) }; ret -1 }\n' > "$work/environment-client/main.meh"
+cp "$work/environment-stdlib/runtime/runtime.meh" "$work/environment-original.meh"
+for mode in missing wrong-type; do
+ run ruby -e 'text=File.read(ARGV[0]); pattern=/@unsafe fn envGetInto\(.*?^}\n/m; abort "missing environment ABI entry" unless text.match?(pattern); replacement=ARGV[2]=="missing" ? "" : "fn envGetInto(result:int64,key:string) {}\n"; File.write(ARGV[1],text.sub(pattern,replacement))' "$work/environment-original.meh" "$work/environment-stdlib/runtime/runtime.meh" "$mode"
+ if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/environment-client/main.meh" --stdlib "$work/environment-stdlib" --target linux/amd64 --runtime full --force -o "$work/environment-rejected.o" > "$work/environment-rejected.log" 2>&1; then
+  printf 'Incompatible environment output provider was accepted\n' >&2; exit 1
+ fi
+ diagnostic='native environment calls require a matching output provider'
+ if [ "$mode" = wrong-type ]; then diagnostic='native environment output provider has an incompatible signature'; fi
+ if ! grep -F "$diagnostic" "$work/environment-rejected.log" > /dev/null || [ -e "$work/environment-rejected.o" ]; then cat "$work/environment-rejected.log" >&2; exit 1; fi
+done
+[ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
