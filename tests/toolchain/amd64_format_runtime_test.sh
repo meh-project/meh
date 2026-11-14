@@ -109,6 +109,19 @@ for pipeline in legacy local registers; do
   printf 'PASS production native buffer provider: %s LLVM O%s dependencies\n' "$pipeline" "$level"
  done
 done
+mkdir "$work/list-contract"
+printf '@inc runtime\nfn Probe() { _=runtimeEnvironment() }\n' > "$work/list-contract/main.meh"
+while IFS= read -r declaration; do
+ printf '@mod runtime\n%s\n' "$declaration" > "$work/buffer-stdlib/runtime/list-contract.meh"
+ rm -f "$work/rejected-list.o"
+ if native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/list-contract/main.meh" --stdlib "$work/buffer-stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected-list.o" > "$work/rejected.log" 2>&1; then
+  printf 'Incompatible environment enumeration provider was accepted\n' >&2; exit 1
+ fi
+ if ! grep -F 'native environment enumeration requires its analysed owned string-list contract' "$work/rejected.log" > /dev/null || [ -e "$work/rejected-list.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
+done <<'CONTRACTS'
+fn runtimeEnvironment() []int64 { ret [int64(7)] }
+@manual fn runtimeEnvironment() []string { ret ["value"] }
+CONTRACTS
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"
  for backend in llvm amd64-native; do
