@@ -45,7 +45,9 @@ cat "$fixture/buffers.meh" >> "$work/probe/main.meh"
 cat "$fixture/buffers.meh" >> "$work/host/main.meh"
 cat "$fixture/any_values.meh" >> "$work/probe/main.meh"
 cat "$fixture/any_values.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" > "$work/driver.c"
+cat "$fixture/map_any.meh" >> "$work/probe/main.meh"
+cat "$fixture/map_any.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/map_any.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
