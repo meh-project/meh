@@ -237,6 +237,7 @@ static void managed_map_controls(void);
 static void runtime_intrinsic_controls(void);
 static void runtime_environment_controls(void);
 static void scalar_matches_controls(void);
+static void scalar_union_controls(void);
 static void string_matches_controls(void);
 static void buffer_controls(void);
 static void any_value_controls(void);
@@ -253,6 +254,7 @@ int64_t NativeEntry(void) {
   runtime_intrinsic_controls();
   runtime_environment_controls();
   scalar_matches_controls();
+  scalar_union_controls();
   string_matches_controls();
   buffer_controls();
   any_value_controls();
