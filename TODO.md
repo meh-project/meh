@@ -35,7 +35,8 @@ trials until native providers and compiler self-hosting pass their gates.
   native formatting-provider integration.
   Complete hosted lists: remaining element types and provider integration.
   Complete hosted maps: compound stores, remaining entry types and provider integration.
-  Complete native defer scopes and exit cleanup, hosted allocation/lifetime support
+  Complete repeated ordinary native defers with dynamic callback storage and
+  cancellation cleanup, hosted allocation/lifetime support
   and public C exports beyond data/class-handle foreign bridges.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)

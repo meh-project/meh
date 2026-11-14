@@ -16,6 +16,12 @@ class AMD64HeapScopes
 	order:[]int64
 	current:int64
 	parameters:int64
+	functionScope:int64
+	iterationScope:int64
+	deferSlot:int64
+	deferVisible:map[int64]bool
+	deferOwners:map[int64]int64
+	deferFlags:map[int64][]int64
 	borrowedParameters:map[int64]bool
 	retainedParameters:[]int64
 	loopScope:int64
@@ -26,6 +32,7 @@ class AMD64HeapScopes
 		self.parents = [int64(0)]; self.entries = new(map[uint64]int64); self.loops = new(map[uint64]int64)
 		self.owners = new(map[int64]int64); self.types = new(map[int64]compiler.SType); self.order = new([]int64)
 		self.borrowedParameters = new(map[int64]bool); self.retainedParameters = new([]int64)
+		self.deferOwners=new(map[int64]int64); self.deferFlags=new(map[int64][]int64)
 	}
 	fn child(parent:int64) int64 { append(self.parents,parent); ret len(self.parents) - 1 }
 	fn common(first:int64,second:int64) int64
@@ -110,7 +117,7 @@ extend class AMD64LeafCode
 			if assigned { append(self.heap.retainedParameters,identity) }
 			else { self.heap.borrowedParameters[identity] = true }
 		}
-		root = self.heap.child(self.heap.parameters); self.heapPlanList(function.tail,root)
+		root = self.heap.child(self.heap.parameters); self.heap.functionScope=root; self.heapPlanList(function.tail,root)
 		if !self.heap.used { self.heap = nil; ret }
 		if self.currentFunction.sig.ownership == "manual"
 		{
@@ -131,12 +138,30 @@ extend class AMD64LeafCode
 	}
 	fn heapPlanNode(n:syntax.Node,scope:int64)
 	{
+		if n.kind==syntax.N.Defer
+		{
+			// Ordinary cleanup outlives its registration block. Planning its
+			// reads at function scope extends the referenced binding owners;
+			// locals declared within a deferred block keep their own scope.
+			if n.flag { scope=self.heap.iterationScope } else { scope=self.heap.functionScope }
+			previous=self.heap.deferSlot; visible=self.heap.deferVisible
+			self.heap.deferSlot=0; self.heap.deferVisible=new(map[int64]bool)
+			for identity=self.heap.order { self.heap.deferVisible[identity]=true }
+			for entry=self.defers { if entry.node==n { self.heap.deferSlot=entry.slot; break } }
+			self.heapPlanList(n.parts,self.heap.child(scope))
+			self.heap.deferSlot=previous; self.heap.deferVisible=visible; ret
+		}
 		binding = self.types.Binding(n)
 		if binding != nil and self.heapValueType(binding.typ) and self.homes[binding.identity] != 0
 		{
 			self.heap.used = true; owner = self.heap.owners[binding.identity]
 			if owner == 0 { append(self.heap.order,binding.identity); self.heap.owners[binding.identity] = scope; self.heap.types[binding.identity] = binding.typ }
-			else { self.heap.owners[binding.identity] = self.heap.common(owner,scope) }
+			else { self.planDeferredOwner(binding.identity,owner,scope); self.heap.owners[binding.identity] = self.heap.common(owner,scope) }
+		}
+		if self.heap.deferSlot!=0
+		{
+			selected=self.types.Callable(n)
+			if selected!=nil and selected.node!=n { self.heapPlanNode(selected.node,scope) }
 		}
 		if n.kind == syntax.N.New and self.heapValueType(self.types.Type(n)) { self.heap.used = true; self.heap.automaticValues=true }
 		if n.kind == syntax.N.List and self.listType(self.types.Type(n)) { self.heap.used = true; self.heap.automaticValues=true }
@@ -157,7 +182,9 @@ extend class AMD64LeafCode
 			loop = self.heap.child(scope); self.heap.loops[amd64RecordAddressKey(n)] = loop
 			self.heapPlanList(n.parts,loop); for value = n.extra { self.heapPlanNode(value,loop) }
 			if !n.flag and len(n.extra) == 1 and n.extra[0].kind == syntax.N.BoolLit and n.extra[0].value == 0 { ret }
-			self.heapPlanList(n.more,loop); self.heapPlanList(n.tail,self.heap.child(loop)); ret
+			self.heapPlanList(n.more,loop)
+			previous=self.heap.iterationScope; self.heap.iterationScope=self.heap.child(loop)
+			self.heapPlanList(n.tail,self.heap.iterationScope); self.heap.iterationScope=previous; ret
 		}
 		if n.kind == syntax.N.Block and !n.flag { self.heapPlanList(n.parts,self.heap.child(scope)); ret }
 		for value = n.parts { self.heapPlanNode(value,scope) }
@@ -180,12 +207,22 @@ extend class AMD64LeafCode
 	{
 		for identity = self.heap.order
 		{
-			if self.heap.owners[identity] != scope or self.heap.borrowedParameters[identity] { continue }
+			if (self.heap.owners[identity] != scope and self.heap.deferOwners[identity]!=scope) or self.heap.borrowedParameters[identity] { continue }
+			skip=""
+			if self.heap.owners[identity]!=scope
+			{
+				skip=self.label()
+				for slot=self.heap.deferFlags[identity]
+				{
+					self.frameMemory(amd64.MOVLoad,-8*slot,0); self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,5,skip)
+				}
+			}
 			self.home(amd64.MOVLoad,self.homes[identity],0)
 			if self.functionType(self.heap.types[identity]) { self.home(amd64.MOVLoad,self.functionTables[identity],2) }
 			if self.heapRecordType(self.heap.types[identity]) { self.valueCleanupBinding(n,identity) }
 			else { self.heapRelease(n,self.heap.types[identity]) }
 			self.immediate(0,0); self.home(amd64.MOVStore,self.homes[identity],0); self.valueFlag(identity,false)
+			if skip!="" { self.mark(skip) }
 		}
 	}
 	fn heapCleanupUntil(n:syntax.Node,stop:int64)
