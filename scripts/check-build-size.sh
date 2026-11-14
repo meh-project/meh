@@ -6,7 +6,17 @@ if [ ! -d "$directory" ]; then
 	printf 'error: build output path is not a directory\n' >&2
 	exit 1
 fi
-report=$(du -sk "$directory") || { printf 'error: cannot measure build directory\n' >&2; exit 1; }
+attempt=1
+while ! report=$(du -sk "$directory" 2>&1); do
+	# Compiler jobs remove their temporary trees while this scan is running.
+	# Retry an interrupted scan, but keep persistent errors fatal and visible.
+	if [ "$attempt" -ge 3 ]; then
+		printf '%s\nerror: cannot measure build directory\n' "$report" >&2
+		exit 1
+	fi
+	attempt=$((attempt + 1))
+	sleep 1
+done
 size_kib=${report%%[!0-9]*}
 case "$size_kib" in ''|*[!0-9]*) printf 'error: invalid build size report\n' >&2; exit 1;; esac
 bytes=$((size_kib * 1024))
