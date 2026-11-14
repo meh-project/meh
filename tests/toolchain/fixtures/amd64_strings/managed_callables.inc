@@ -8,6 +8,13 @@ extern struct text *ManagedStack(struct managed_callable,struct text *) __asm__(
 struct managed_box { int32_t refs; struct text *text; };
 extern int64_t ManagedClassBorrow(struct managed_callable,struct managed_box *) __asm__("strings.ManagedClassBorrow");
 extern int64_t ManagedClassTake(struct managed_callable,struct managed_box *) __asm__("strings.ManagedClassTake");
+extern int64_t ManagedFunctionAuto(struct managed_callable,struct managed_callable) __asm__("strings.ManagedFunctionAuto");
+extern int64_t ManagedFunctionManual(struct managed_callable,struct managed_callable) __asm__("strings.ManagedFunctionManual");
+int64_t CtorMarker(void) {
+	CLOBBER();
+	__asm__ volatile("xor %%edx,%%edx" ::: "rdx","cc");
+	return 31;
+}
 static void managed_drop(uintptr_t address) { fail("borrowed callable was destroyed"); (void)address; }
 static void managed_consume(uintptr_t env) {
 	if (*(int32_t *)env!=2) fail("managed invoke receiver hold");
@@ -56,8 +63,14 @@ static int64_t managed_class_taken(uintptr_t env,struct managed_box *value) {
 	str_release((uintptr_t)value->text); raw_free((uintptr_t)value);
 	return length;
 }
+static int64_t managed_function_borrowed(uintptr_t env,struct managed_callable value) {
+	int64_t refs=*(int32_t *)value.data;
+	managed_consume(env);
+	return refs;
+}
+static int64_t managed_scalar(uintptr_t env,int64_t value) { managed_consume(env); return value+1; }
 static void managed_callback_controls(void) {
-	for (int64_t i=0; i<16; ++i) {
+	for (int64_t i=0; i<19; ++i) {
 		int64_t result=ManagedCallbacks(i);
 		if (result!=42) {
 			fprintf(stderr,"managed callback case %lld returned %lld\n",(long long)i,(long long)result);
@@ -90,6 +103,12 @@ static void managed_callback_controls(void) {
 	if (ManagedClassBorrow(callback,box)!=5 || box->refs!=1) fail("managed class borrow ABI");
 	table.invoke=managed_class_taken;
 	if (ManagedClassTake(callback,box)!=5) fail("managed class take ABI");
+	struct managed_table argument_table={managed_drop,managed_scalar,NULL};
+	struct managed_callable argument={class_alloc(8),(uintptr_t)&argument_table};
+	table.invoke=managed_function_borrowed;
+	if (ManagedFunctionAuto(callback,argument)!=2 || ManagedFunctionManual(callback,argument)!=1 || *(int32_t *)argument.data!=1)
+		fail("automatic/manual borrowed callable holds");
+	raw_free(argument.data);
 	if (*(int32_t *)env!=1) fail("unbalanced managed callback receiver hold");
 	raw_free(env);
 }
