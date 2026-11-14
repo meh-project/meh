@@ -1,9 +1,21 @@
 #include <math.h>
+#include <string.h>
 #include <stdio.h>
 static void scalar_match_expect(const char *label,int64_t actual,int64_t expected) {
   if (actual!=expected) {
     fprintf(stderr,"scalar match %s: got %lld, expected %lld\n",label,(long long)actual,(long long)expected);
     abort();
+  }
+}
+static void scalar_special_inf(const char *backend,double value,int64_t sign) {
+  if (!isinf(value) || !!signbit(value)!=(sign<0)) {
+    fprintf(stderr,"%s infinity for sign %lld: %a\n",backend,(long long)sign,value); abort();
+  }
+}
+static void scalar_special_nan(const char *backend,double value) {
+  uint64_t bits=0; memcpy(&bits,&value,sizeof bits);
+  if (!isnan(value) || bits!=UINT64_C(0x7ff8000000000000)) {
+    fprintf(stderr,"%s quiet NaN: %llx\n",backend,(unsigned long long)bits); abort();
   }
 }
 #ifndef SCALAR_MATCH_PREFIX
@@ -18,6 +30,8 @@ extern int64_t prefix##Reverse(int64_t,double) __asm__(symbol "ScalarMatchRevers
 extern int64_t prefix##MixedU(double,uint64_t) __asm__(symbol "ScalarMatchMixedU"); \
 extern int64_t prefix##Bool(_Bool) __asm__(symbol "ScalarMatchBool"); \
 extern int64_t prefix##Default(int64_t) __asm__(symbol "ScalarMatchDefault"); \
+extern double prefix##Inf(int64_t) __asm__(symbol "ScalarMatchInf"); \
+extern double prefix##Nan(void) __asm__(symbol "ScalarMatchNan"); \
 extern int64_t prefix##Checks(void) __asm__(symbol "ScalarMatchChecks")
 SCALAR_MATCH_DECL(native_match, SCALAR_MATCH_PREFIX);
 #ifndef SCALAR_MATCH_SINGLE
@@ -29,12 +43,21 @@ static void scalar_matches_controls(void) {
   for (unsigned i=0; i<sizeof integers/sizeof integers[0]; ++i) {
     int64_t value=integers[i], expected=(value==-7 || value==0) ? 11 : value==7 ? 12 : 13;
     scalar_match_expect("native integer",native_matchInt(value),expected);
+    scalar_special_inf("native",native_matchInf(value),value);
+#ifndef SCALAR_MATCH_SINGLE
+    scalar_special_inf("LLVM",reference_matchInf(value),value);
+#endif
+
     scalar_match_expect("native leading default",native_matchDefault(value),value==7 ? 42 : 41);
 #ifndef SCALAR_MATCH_SINGLE
     scalar_match_expect("LLVM integer",reference_matchInt(value),expected);
     scalar_match_expect("LLVM leading default",reference_matchDefault(value),value==7 ? 42 : 41);
 #endif
   }
+  scalar_special_nan("native",native_matchNan());
+#ifndef SCALAR_MATCH_SINGLE
+  scalar_special_nan("LLVM",reference_matchNan());
+#endif
   const uint64_t unsigneds[] = {0,1,UINT64_C(0x8000000000000000),UINT64_MAX};
   for (unsigned i=0; i<sizeof unsigneds/sizeof unsigneds[0]; ++i) {
     uint64_t value=unsigneds[i]; int64_t expected=value==0 ? 21 : value==UINT64_MAX ? 22 : 23;
