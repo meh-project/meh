@@ -7,6 +7,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern int64_t Run(void) __asm__("formatprobe.Run");
+extern int64_t GlobalTuples(void) __asm__("formatprobe.GlobalTuples");
+extern int64_t ReferenceGlobalTuples(void) __asm__("mehfn.GlobalTuples");
+extern int64_t CallableTuples(void) __asm__("formatprobe.CallableTuples");
+extern int64_t ReferenceCallableTuples(void) __asm__("mehfn.CallableTuples");
+extern int64_t TupleObjectMark(void) __asm__("formatprobe.TupleObjectMark");
+extern int64_t ReferenceTupleObjectMark(void) __asm__("mehfn.TupleObjectMark");
+static int64_t (*tuple_read_mark)(void);
+static unsigned tuple_observations;
+void TupleObserveReplacement(void) {
+  if (!tuple_read_mark || tuple_read_mark() != 2)
+    abort();
+  ++tuple_observations;
+}
 extern int64_t MetadataCheck(void) __asm__("formatprobe.MetadataCheck");
 extern int64_t ReferenceMetadataCheck(void) __asm__("mehfn.MetadataCheck");
 extern _Bool
@@ -118,6 +131,26 @@ static void check(FILE *file, const unsigned char *expected, size_t size) {
   }
 }
 int64_t NativeEntry(void) {
+  tuple_read_mark = TupleObjectMark;
+  tuple_observations = 0;
+  int64_t tuple_result = GlobalTuples();
+  if (tuple_observations != 1)
+    abort();
+  if (!tuple_result) {
+    tuple_read_mark = ReferenceTupleObjectMark;
+    tuple_observations = 0;
+    tuple_result = ReferenceGlobalTuples();
+    if (tuple_observations != 1)
+      abort();
+  }
+  if (!tuple_result)
+    tuple_result = CallableTuples();
+  if (!tuple_result)
+    tuple_result = ReferenceCallableTuples();
+  if (tuple_result) {
+    fprintf(stderr, "tuple control failed: %lld\n", (long long)tuple_result);
+    abort();
+  }
   metadata_controls();
   exit_controls();
   FILE *out = tmpfile(), *err = tmpfile();
