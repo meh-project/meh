@@ -133,9 +133,23 @@ static void check(FILE *file, const unsigned char *expected, size_t size) {
     abort();
   }
 }
+extern int64_t
+TupleBranchReturns(void) __asm__("formatprobe.TupleBranchReturns");
+extern int64_t
+ReferenceTupleBranchReturns(void) __asm__("mehfn.TupleBranchReturns");
+extern int64_t TupleInterfaceIO(void) __asm__("formatprobe.TupleInterfaceIO");
+extern int64_t
+ReferenceTupleInterfaceIO(void) __asm__("mehfn.TupleInterfaceIO");
 static void interface_controls(void);
+static void tuple_interface_controls(void);
+static void managed_map_controls(void);
 int64_t NativeEntry(void) {
+  if (TupleBranchReturns() || ReferenceTupleBranchReturns() ||
+      TupleInterfaceIO() || ReferenceTupleInterfaceIO())
+    abort();
   interface_controls();
+  tuple_interface_controls();
+  managed_map_controls();
   tuple_read_mark = TupleObjectMark;
   tuple_observations = 0;
   int64_t tuple_result = GlobalTuples();
