@@ -234,6 +234,7 @@ void release(uintptr_t p, void (*drop)(uintptr_t)) {
   }
 }
 void weak_nil(uintptr_t p) __asm__("mehfn.weakNil");
+static void weak_invalidate(uintptr_t p);
 void weak_nil(uintptr_t p) {
   (void)index_of(p);
   if (death_phase && (p == dying_child || p == dying_outer)) {
@@ -241,6 +242,8 @@ void weak_nil(uintptr_t p) {
       fail("destructor weak invalidation header");
     death_step(p == dying_child ? 3 : 7);
   }
+  weak_invalidate(p);
+  CLOBBER();
 }
 void str_retain(uintptr_t p) __asm__("mehfn.strRetain");
 void str_retain(uintptr_t p) {
@@ -699,6 +702,8 @@ static void map_controls(void);
 static void global_text_controls(void);
 static void startup_controls(void);
 static void owned_map_controls(void);
+static void weak_controls(void);
+static void literal_number_controls(void);
 static void global_list_controls(void);
 extern uint64_t ByteLists(void) __asm__("strings.ByteLists");
 struct byte_list;
@@ -762,6 +767,8 @@ int main(void) {
     map_controls();
     global_text_controls();
     owned_map_controls();
+    weak_controls();
+  literal_number_controls();
     global_list_controls();
     byte_list_controls();
     byte_string_controls();
