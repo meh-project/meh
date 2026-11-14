@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_format_runtime_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-format.XXXXXX")
+cleanup() {
+ rc=$?
+ if [ "$rc" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work";
+ else printf 'Format artefacts: %s\n' "$work" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_format"
+mkdir "$work/probe" "$work/host" "$work/deny"
+: > "$work/mehkfile"
+cp "$fixture/main.meh" "$work/probe/main.meh"
+cp "$fixture/host.meh" "$work/host/main.meh"
+cat > "$work/deny/blocked" <<'BLOCK'
+#!/bin/sh
+printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
+exit 97
+BLOCK
+chmod +x "$work/deny/blocked"
+for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
+export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
+# A fresh LLVM runtime is an execution oracle, separate from the native
+# programme emission below. Export its actual definitions for archive-style
+# linkage; keep every body, signature and public data layout unchanged.
+run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/host/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/runtime.ll"
+run ruby -e 'source=File.read(ARGV[0]); File.write(ARGV[1],source.gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "))' "$work/runtime.ll" "$work/provider.ll"
+run "${LLVM_OPT:-opt}" '--passes=default<O2>,verify' "$work/provider.ll" -o "$work/provider.bc"
+run "${LLVM_LLC:-llc}" -O2 -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider.o"
+set -- "$work/provider.o"
+for name in context_linux_x86_64 errno_alias_linux_x86_64 bridge_alias_linux_x86_64 syscall_linux_x86_64 callback_address_linux_x86_64 crc32_available_linux_x86_64 crc32_native_linux_x86_64 crc32_update_linux_x86_64 profile_linux_x86_64; do
+ run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$stdlib/runtime/asm/$name.s" -o "$work/$name.o"
+ set -- "$@" "$work/$name.o"
+done
+driver() {
+ # A cross runner must link libm/libdl and set MEH_LEAK=1, MEHPROCS=1.
+ if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$1" "$fixture/driver.c";
+ else
+  run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$fixture/driver.c" "$1" -lm -ldl -o "$work/check"
+  run env MEHPROCS=1 MEH_LEAK=1 "$work/check"
+ fi
+}
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/formatprobe.o"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$@" -o "$work/combined.o"
+ driver "$work/combined.o"
+ printf "meh leak report: 0 object(s) never freed (0 bytes total)\n" > "$work/expected.log"
+ if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
+ printf 'PASS native formatting with fresh LLVM runtime: %s\n' "$pipeline"
+done
+[ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }

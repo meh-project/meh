@@ -1997,28 +1997,6 @@ extend class IrGen
 		ret v
 	}
 
-	// unescapeFmtPercent turns the format engine's %% escape back into a single
-	// percent for literal format strings emitted directly (the engine's only
-	// percent special case).
-	fn unescapeFmtPercent(s:string) string
-	{
-		bs = strbytes(s)
-		out = new([]byte)
-		for i = 0; i < len(bs); i += 1
-		{
-			if bs[i] == 37 and i + 1 < len(bs) and bs[i + 1] == 37
-			{
-				append(out, bs[i])
-				i += 1
-			}
-			else
-			{
-				append(out, bs[i])
-			}
-		}
-		ret str(out, 0, len(out))
-	}
-
 	fn genFormatCall(n:syntax.Node) ExprValue
 	{
 		newline = n.text == "println" or n.text == "eprintln"
@@ -2046,40 +2024,24 @@ extend class IrGen
 		// program that only prints literals never links the format engine.
 		// Otherwise a fully-constant call (literal nil/bool/string args with
 		// {} placeholders) is folded the same way.
-		if n.parts[0].kind == syntax.N.StringLit
+		constOut,constOk=FoldLiteralFormat(n.parts)
+		if constOk
 		{
-			lit = syntax.DecodeString(n.parts[0].text)
-			constOut = ""
-			constOk = false
-			if !hasSubstr(lit, "{") and !hasSubstr(lit, "}")
+			if n.text=="format"
 			{
-				constOut = self.unescapeFmtPercent(lit)
-				constOk = true
+				v=new ExprValue(self.stringLiteral(constOut),makeType(TK.Str)); v.owned=true; ret v
 			}
-			else
-			{
-				folded, fok = foldFmt(lit, n.parts)
-				constOut = folded
-				constOk = fok
-			}
-			if constOk
-			{
-				if n.text == "format"
-				{
-					slit = self.stringLiteral(constOut)
-					v = new ExprValue(slit, makeType(TK.Str))
-					v.owned = true
-					ret v
-				}
-				self.emitStaticOut(toErr, constOut)
-				ret new ExprValue("0", makeType(TK.Void))
-			}
+			self.emitStaticOut(toErr,constOut); ret new ExprValue("0",makeType(TK.Void))
 		}
 		fmt = self.genExpr(n.parts[0])
+		// The callee reference must survive replacement by later argument effects.
+		formatReference=self.holdFormatReference(fmt)
+		self.rootCancellationTemporary(fmt)
 		// Nested format calls set their own output mode during expression emission.
 		self.curNewline = newline
 		nargs = 0
 		ownedArgs = new([]ExprValue)
+		compilerArgs=new([]bool); stringReferences=new([]ExprValue)
 		argsList = "null"
 		floatsList = "null"
 		strsList = "null"
@@ -2091,11 +2053,20 @@ extend class IrGen
 			argValues = new([]ExprValue)
 			for i = 1; i < len(n.parts); i += 1
 			{
-				arg = self.genExpr(n.parts[i])
-				append(argValues, arg)
-				if arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
+				arg = self.genExpr(n.parts[i]); cleanup=arg; compilerOwned=false
+				if arg.typ.kind==TK.Str or arg.typ.kind==TK.Err
 				{
-					append(ownedArgs, arg)
+					append(stringReferences,self.holdFormatReference(arg))
+				}
+				else if !arg.owned and (arg.typ.kind==TK.List or arg.typ.kind==TK.Map)
+				{
+					cleanup=self.holdFormatReference(arg); compilerOwned=true
+				}
+				self.rootCancellationTemporary(arg)
+				append(argValues,arg)
+				if cleanup.owned and (self.isManaged(cleanup.typ) or cleanup.typ.kind==TK.Err)
+				{
+					append(ownedArgs,cleanup); append(compilerArgs,compilerOwned)
 				}
 			}
 			nf = 0
@@ -2187,11 +2158,6 @@ extend class IrGen
 					sslot = self.temp()
 					self.emit("  " + sslot + " = getelementptr ptr, ptr " + strItems + ", i64 " + si.str())
 					self.emit("  store ptr " + arg.value + ", ptr " + sslot + ", align 8")
-					// The list holds its own reference; the caller's original
-					// reference is released as before.
-					ra = self.temp()
-					self.emit("  " + ra + " = ptrtoint ptr " + arg.value + " to i64")
-					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
 					self.emit("  store i64 " + si.str() + ", ptr " + valueSlot + ", align 8")
 					si += 1
 				}
@@ -2247,6 +2213,7 @@ extend class IrGen
 				ia = self.temp()
 				self.emit("  " + ia + " = ptrtoint ptr " + strItems + " to i64")
 				self.emit("  " + strsList + " = call ptr @mehfn.listNew(i64 " + ns.str() + ", i64 " + ia + ")")
+				self.unrootOwnedCallResults(stringReferences)
 			}
 			if nl > 0
 			{
@@ -2284,12 +2251,6 @@ extend class IrGen
 		// Managed arguments are retained for the callee, which releases its
 		// parameters; the caller keeps its own references for the releases
 		// after the call.
-		if fmt.typ.kind == TK.Str
-		{
-			ra = self.temp()
-			self.emit("  " + ra + " = ptrtoint ptr " + fmt.value + " to i64")
-			self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
-		}
 		ia = self.temp()
 		self.emit("  " + ia + " = ptrtoint ptr " + argsList + " to i64")
 		self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
@@ -2317,9 +2278,12 @@ extend class IrGen
 			self.emit("  " + ia + " = ptrtoint ptr " + mapTypesList + " to i64")
 			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
 		}
+		self.forgetCancellationOwner(formatReference.cancellationSlot)
+		formatReference.cancellationSlot=""
 		result = self.temp()
 		self.requiredRuntimeFunctions["fmtRender"] = true
-		self.emit("  " + result + " = call ptr @mehfn.fmtRender(ptr " + fmt.value + ", ptr " + argsList + ", ptr " + floatsList + ", ptr " + strsList + ", ptr " + listTypesList + ", ptr " + mapTypesList + ", i1 " + strip + ")")
+		self.emit("  " + result + " = call ptr @mehfn.fmtRender(ptr " + fmt.value + ", ptr " + argsList + ", ptr " + floatsList + ", ptr " + strsList + ", ptr " + listTypesList + ", ptr " + mapTypesList + ", i1 zeroext " + strip + ")")
+		rendered=new ExprValue(result,makeType(TK.Str)); rendered.owned=true; self.rootCallValue(rendered)
 		// Release the temporary argument lists after the renderer has read
 		// them; the string list releases the references it held.
 		if len(n.parts) > 1
@@ -2369,29 +2333,18 @@ extend class IrGen
 		}
 		if n.text != "format"
 		{
-			self.emitStringOut(toErr, result)
-			ra = self.temp()
-			self.emit("  " + ra + " = ptrtoint ptr " + result + " to i64")
-			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			self.emitStringOut(toErr,result); self.releaseOwnedTemp(rendered)
 		}
-		// Release owned temporary arguments after the renderer has read them.
-		for i = 0; i < len(ownedArgs); i += 1
+		for i=0; i<len(ownedArgs); i+=1
 		{
-			self.releaseOwnedTemp(ownedArgs[i])
+			if compilerArgs[i] { self.releaseFormatReference(ownedArgs[i]) }
+			else { self.releaseOwnedTemp(ownedArgs[i]) }
 		}
-		// Release the format string only when it is a managed temporary
-		// (a literal or expression result), never a variable's value.
-		if fmt.typ.kind == TK.Str and fmt.owned
+		if fmt.typ.kind==TK.Str and fmt.owned { self.releaseOwnedTemp(fmt) }
+		if n.text=="format"
 		{
-			ra = self.temp()
-			self.emit("  " + ra + " = ptrtoint ptr " + fmt.value + " to i64")
-			self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
-		}
-		if n.text == "format"
-		{
-			fres = new ExprValue(result, makeType(TK.Str))
-			fres.owned = true
-			ret fres
+			self.forgetCancellationOwner(rendered.cancellationSlot); rendered.cancellationSlot=""
+			ret rendered
 		}
 		ret new ExprValue("0", makeType(TK.Void))
 	}
