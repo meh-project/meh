@@ -134,8 +134,10 @@ static void check(FILE *file, const unsigned char *expected, size_t size) {
   }
 }
 static void interface_controls(void);
+static void managed_map_controls(void);
 int64_t NativeEntry(void) {
   interface_controls();
+  managed_map_controls();
   tuple_read_mark = TupleObjectMark;
   tuple_observations = 0;
   int64_t tuple_result = GlobalTuples();

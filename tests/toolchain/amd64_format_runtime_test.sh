@@ -27,7 +27,9 @@ cat "$fixture/tuple_globals.meh" >> "$work/probe/main.meh"
 cat "$fixture/tuple_globals.meh" >> "$work/host/main.meh"
 cat "$fixture/named_interfaces.meh" >> "$work/probe/main.meh"
 cat "$fixture/named_interfaces.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" > "$work/driver.c"
+cat "$fixture/managed_maps.meh" >> "$work/probe/main.meh"
+cat "$fixture/managed_maps.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -76,5 +78,6 @@ mut Text:string="" mut Problem:error=nil @manual fn Unsupported() { Text,Problem
 interface View { fn read() int64,int64 } fn Unsupported(value:borrow[View]) {}|native interface methods require automatic scalar/reference signatures with at most one result
 interface View { fn read() int64 } fn Unsupported() { values=new([]View) }|native list element type is not yet supported
 interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(value:Payload) {}|minimal record fields require scalar values or plain records
+class RecursiveMap { children:map[string]RecursiveMap } fn Unsupported() { _=new RecursiveMap }|recursive calls require runtime stack growth
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
