@@ -51,7 +51,9 @@ cat "$fixture/map_any.meh" >> "$work/probe/main.meh"
 cat "$fixture/map_any.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_embedded.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_embedded.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" > "$work/driver.c"
+cat "$fixture/runtime_descriptors.meh" >> "$work/probe/main.meh"
+cat "$fixture/runtime_descriptors.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" "$fixture/runtime_descriptors.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -147,6 +149,18 @@ while IFS='|' read -r declaration diagnostic; do
 done <<'CONTRACTS'
 fn runtimeEmbeddedFilesAddress() int64 { ret 0 }|native embedded registry address provider has an incompatible signature
 @manual fn runtimeEmbeddedFilesAddress() uint64 { ret uint64(0) }|native embedded registry requires a matching address provider
+CONTRACTS
+printf '@inc runtime\nfn Probe() { syscallDescriptorLock(); syscallDescriptorUnlock() }\n' > "$work/embedded-contract/main.meh"
+while IFS= read -r declaration; do
+ run ruby -e 'input,output,declaration=ARGV; count=0; source=File.read(input).gsub(/^fn syscallDescriptorLock\(\)\n\{\n.*?^}/m) { count+=1; declaration }; abort "expected one descriptor lock" unless count==1; File.write(output,source)' "$stdlib/runtime/descriptor_gate.meh" "$work/embedded-stdlib/runtime/descriptor_gate.meh" "$declaration"
+ rm -f "$work/rejected-descriptor.o"
+ if native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/embedded-contract/main.meh" --stdlib "$work/embedded-stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected-descriptor.o" > "$work/rejected.log" 2>&1; then
+  printf 'Incompatible descriptor gate provider was accepted\n' >&2; exit 1
+ fi
+ if ! grep -F 'native descriptor gates require their analysed automatic void contract' "$work/rejected.log" > /dev/null || [ -e "$work/rejected-descriptor.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
+done <<'CONTRACTS'
+fn syscallDescriptorLock() int64 { ret 1 }
+@manual fn syscallDescriptorLock() {}
 CONTRACTS
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"
