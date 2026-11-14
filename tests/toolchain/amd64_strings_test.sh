@@ -71,7 +71,7 @@ fn Unsupported() string { ret str([byte(65)],0.5,1) }|str() start must be an int
 fn Unsupported() string { ret str([byte(65)],0,1.5) }|str() count must be an integer
 fn Unsupported() { for value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Unsupported() { for _,value="abc" {} }|native collection iteration currently requires supported hosted lists
-class Item { children:[]Item } fn Unsupported() []Item { ret [new Item] }|recursive owned class cleanup requires runtime stack growth
+class Item { children:[]Item } fn Unsupported() []Item { value=new Item; ret [value] }|recursive calls require runtime stack growth
 @manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
 struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
 mut global:[]int64 @manual fn Unsupported() { append(global,int64(1)) }|native managed global updates require automatic ownership
@@ -80,7 +80,7 @@ fn Unsupported() { values=new(map[string]string); values["key"]+="tail" }|native
 struct Value { word:int64 } fn Unsupported() { values=new(map[string]Value) }|native maps currently require scalar or string keys and values
 @manual fn Unsupported() int64 { values=new(map[string]string); length=len(values); free(values); ret length }|native heap classes require automatic ownership
 mut text:string @manual fn Unsupported() { text="changed" }|native managed global updates require automatic ownership
-class Strong { next:Strong } fn Unsupported() { _=new Strong }|recursive owned class cleanup requires runtime stack growth
+class Strong { next:Strong } @unsafe fn Unsupported() { _=new Strong }|recursive calls require runtime stack growth
 class Target { value:int64 } struct WeakRecord { target:weak Target } fn Unsupported() { _=new WeakRecord }|native weak record fields require weak-slot copy and cleanup support
 interface WeakCallback { fn invoke(value:int64) int64 } class WeakInterface { callback:weak WeakCallback } fn Unsupported() { _=new WeakInterface }|native weak fields require hosted ordinary class targets
 struct Payload { value:int64 } class ManagedCallback { callback:fn(Payload) string } fn Unsupported() { _=new ManagedCallback }|native callable arguments require scalar or reference values

@@ -1,0 +1,31 @@
+require 'fileutils'
+stdlib, output, diagnostics = ARGV
+abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
+files=%w[rc alloc lists collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
+names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget]
+renames=names.to_h { |name| [name,name[0].upcase+name[1..-1]] }
+text="@mod provider\nextern fn runtimeRawAlloc(size:uint64) uint64\nextern fn meh_tls_coro_get() uint64\nextern fn meh_runtime_callback_address(index:int64) uint64\nextern fn memoryStatsAdd(index:int64,delta:int64)\nextern fn leakRegister(address:uint64,kind:int64,size:int64)\nextern fn leakUnregister(address:uint64)\n"
+text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTrackingEnabled:bool=#{diagnostics}\n"
+constants={}
+[File.read("#{stdlib}/runtime/memory_stats.meh"),File.read("#{stdlib}/runtime/callback_addresses.meh"),files].each do |source|
+ source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String)Callback|CoroDescriptorChannelCleanupOffset):int64 = (\d+)$/).each { |key,value| constants[key]=Integer(value) }
+end
+constants.each { |name,value| text+="const #{name}:int64=#{value}\n" }
+names.each do |name|
+ body=files[/^fn #{name}\(.*?^}/m]
+ # The capability's compact definition has its closing brace on the same line.
+ body=files[/^fn #{name}\([^\n]+\n/] if name=='MehRuntimeAmd64CallbackFrames'
+ abort "missing production #{name}" unless body
+ renames.each { |from,to| body=body.gsub(/\b#{Regexp.escape(from)}\b/,to) }
+ text+='@unsafe '+body+"\n"
+end
+FileUtils.mkdir_p("#{output}/provider")
+File.write("#{output}/provider/main.meh",text)
+File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n")
+File.open("#{output}/bridges.s",'w') do |f|
+ f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
+ names.each do |name|
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease listTeardownFinish].include?(name)
+  f.puts ".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{renames.fetch(name)}"
+ end
+end

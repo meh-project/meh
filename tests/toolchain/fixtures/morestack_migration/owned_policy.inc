@@ -1,0 +1,105 @@
+struct owned_node { int32_t refs; int64_t value; uint64_t bits; uintptr_t next,children; };
+_Static_assert(sizeof(struct owned_node)==40,"owned class layout");
+extern uint64_t RunOwned(int64_t,uint64_t,int64_t) __asm__(PREFIX "RunOwned");
+extern int64_t OwnedDeaths(void) __asm__(PREFIX "OwnedDeaths");
+extern int64_t OwnedMismatch(void) __asm__(PREFIX "OwnedMismatch");
+extern uint64_t run_owned(uint64_t,uint64_t,uint64_t);
+static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
+static uintptr_t *owned_current;
+static void *owned_blocks[8192];
+static size_t owned_sizes[8192];
+static unsigned char owned_live[8192],owned_registered[8192];
+static unsigned owned_count,owned_freed,owned_nodes;
+static int64_t owned_next_free;
+static uint64_t owned_stats[16];
+uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return (uintptr_t)owned_current; }
+uintptr_t owned_alloc(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
+uintptr_t owned_alloc(uint64_t size) {
+ if (owned_count==8192) fail("owned allocation tracking capacity");
+ void *p=malloc(size ? size : 1); if (!p) fail("owned allocation");
+ if (active && (uintptr_t)p>=(uintptr_t)active && (uintptr_t)p<moving_top) fail("allocator returned a movable address");
+ memset(p,0xA5,size);
+ owned_blocks[owned_count]=p; owned_sizes[owned_count]=size; owned_registered[owned_count]=0; owned_live[owned_count++]=1;
+ return (uintptr_t)p;
+}
+void owned_free(uintptr_t address) __asm__("mehfn.runtimeRawFree");
+void owned_free(uintptr_t address) {
+ if (!address) return;
+ unsigned i=0; for (;i<owned_count && (uintptr_t)owned_blocks[i]!=address;++i) {}
+ if (i==owned_count || !owned_live[i]) fail("unknown/double owned free");
+ if (owned_registered[i]) fail("free before leak unregistration");
+ if (owned_sizes[i]==sizeof(struct owned_node)) {
+  struct owned_node *p=(void *)address;
+  if (p->refs!=INT32_MAX || p->value!=owned_next_free++ || p->next || p->children)
+   fail("class cleanup order, header or detached fields");
+  ++owned_nodes;
+ }
+ owned_live[i]=0; ++owned_freed; memset((void *)address,0xDD,owned_sizes[i]);
+}
+void memoryStatsAdd(int64_t index,int64_t delta) { if(index<0 || index>=16 || delta<0) fail("diagnostic ABI"); owned_stats[index]+=(uint64_t)delta; }
+static unsigned owned_index(uintptr_t address) {
+ unsigned i=0; for(;i<owned_count && (uintptr_t)owned_blocks[i]!=address;++i) {}
+ if(i==owned_count || !owned_live[i]) fail("diagnostic address is not live");
+ return i;
+}
+void leakRegister(uint64_t address,int64_t kind,int64_t size) {
+ unsigned i=owned_index(address);
+ if(owned_registered[i] || size<0 || (uint64_t)size!=owned_sizes[i] ||
+    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)))
+  fail("duplicate or malformed leak registration");
+ owned_registered[i]=1;
+}
+void leakUnregister(uint64_t address) {
+ unsigned i=owned_index(address);
+ if(!owned_registered[i]) fail("unregistered diagnostic object");
+ owned_registered[i]=0;
+}
+void owned_weak(uintptr_t address) __asm__("mehfn.weakNil");
+void owned_weak(uintptr_t address) { (void)address; }
+void owned_nil(uint64_t file,int64_t line) __asm__("mehfn.nilDeref");
+void owned_nil(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected nil"); }
+void unavailable_callback(uint64_t value) { (void)value; fail("unsupported runtime callback used"); }
+void unused_resume(uint64_t x) __asm__("mehfn.resumeOwnedTeardown");
+void unused_channel(uint64_t x) __asm__("mehfn.chanTeardownFinish");
+void unused_map(uint64_t x) __asm__("mehfn.mapTeardownFinish");
+void unused_any(uint64_t x) __asm__("mehfn.anyBoxTeardownFinish");
+void unused_string(uint64_t x) __asm__("mehfn.strRelease");
+void unused_resume(uint64_t x) { unavailable_callback(x); }
+void unused_channel(uint64_t x) { unavailable_callback(x); }
+void unused_map(uint64_t x) { unavailable_callback(x); }
+void unused_any(uint64_t x) { unavailable_callback(x); }
+void unused_string(uint64_t x) { unavailable_callback(x); }
+static void owned_controls(void) {
+ const unsigned depths[]={0,1,4,160};
+ unsigned moves=2;
+#ifdef LLVM_CONTROL
+ moves=1;
+#endif
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<4;++mode) for(unsigned d=0;d<4;++d) {
+  unsigned n=depths[d],nodes=n+(mode==3); uint64_t bait=UINT64_C(0x8123456789abcdef);
+  uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+  if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
+  uint64_t value;
+#ifndef LLVM_CONTROL
+  if(moving) value=run_owned(n,bait,mode); else
+#endif
+  value=RunOwned(n,bait,mode);
+  uint64_t wanted=0;
+  if(mode==3) wanted=(uint64_t)n*(n+1)/2+n+1;
+  else for(unsigned i=n;i>0;--i) wanted=wanted*17+i;
+  if(value!=wanted || OwnedDeaths()!=nodes || OwnedMismatch() || owned_nodes!=nodes || owned_count!=owned_freed || owned_coro[OWNED_CLEANUP_OFFSET/8])
+   fail("owned recursion result, lifetime or cleanup registration");
+  #if OWNED_DIAGNOSTICS
+  if(owned_stats[10]-destroys!=nodes) fail("class destruction statistics");
+#endif
+  if(moving && n==160 && migrations<2) fail("missing owned stack migration");
+  if(moving) { free(active); active=NULL; limit=0; }
+  for(unsigned i=0;i<owned_count;++i) { free(owned_blocks[i]); }
+  owned_count=owned_freed=0;
+ }
+ owned_current=NULL;
+#if OWNED_DIAGNOSTICS
+ if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
+#endif
+ puts("owned cleanup: recursive classes/lists, shared children, heap locals, native providers and moving stacks pass");
+}

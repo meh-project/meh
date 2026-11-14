@@ -1,0 +1,98 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+@inc compiler
+
+extend class AMD64ScalarModule
+{
+	fn ownedCallbackProvider(symbol:string) bool
+	{
+		for name=["classAlloc","retain","release","runtimeRawAlloc","runtimeRawFree","weakNil","weakStore","weakClear","nilDeref","listNew","listGrow","listRetain","listRelease","strRetain","strRelease"]
+		{ if symbol=="mehfn."+name { ret true } }; ret false
+	}
+	fn heapLifecycleReceiver(f:AMD64ScalarFunction,index:int64) bool
+	{
+		if index!=0 or len(f.sig.params)==0 or f.node==nil { ret false }
+		t=f.sig.params[0]
+		if t.kind!=compiler.TK.Struct { ret false }
+		ret self.methodSignatures[f.node.text]!=nil and
+			(f.node.text=="$method."+t.name+".init" or f.node.text=="$method."+t.name+".deinit")
+	}
+	// No caller can inject a movable reference: entries take/return scalars,
+	// and only private constructors/destructors receive heap objects. Raw and
+	// addressable expressions, other methods and foreign callback paths stay
+	// rejected. Thus saved values are scalars or stable allocator-backed data;
+	// the provider contract covers the intervening runtime callback frames.
+	fn ownedRecursiveFrames() bool
+	{
+		for symbol=self.entrySymbols { if !self.ownedCallbackProvider(symbol) { ret false } }
+		for _,t=self.globals { if !amd64LeafType(t) { ret false } }
+		for f=self.order
+		{
+			if f.stackBytes>stackCheckMargin-48 { ret false }
+			if f.provider!="" and f.provider!="heapFree" and f.provider!="listElementRelease" { ret false }
+			if f.provider==""
+			{
+				if f.sig.unsafe or self.rootUnsafeNode(f.node) { ret false }
+				for index,t=f.sig.params { if !amd64LeafType(t) and !self.heapLifecycleReceiver(f,index) { ret false } }
+				for t=f.sig.results { if !amd64LeafType(t) { ret false } }
+			}
+			for op=f.operations
+			{
+				i=op.item.instruction; if i==nil { continue }
+				if i.opcode==amd64.CALLReg { ret false }
+				if i.opcode==amd64.LEA and i.memory!=nil and i.memory.base!=nil and (i.memory.base.number==5 or i.memory.base.number==4) { ret false }
+				if i.opcode==amd64.MOVReg and i.source!=nil and i.source.number==5 and i.destination.number!=4 { ret false }
+			}
+		}
+		ret true
+	}
+	fn addOwnedStackChecks() bool
+	{
+		for f=self.order
+		{
+			provider=f.provider!=""; homes=amd64ReservedHomeWords(f)
+			code=new AMD64LeafCode(self.analyser.scalarExpressionTypes); code.module=self; code.currentFunction=f
+			code.operations=new([]AMD64Operation); code.source=f.node.source; code.line=f.node.line
+			for op=f.operations { if op.region>code.regions { code.regions=op.region } }
+			for index=0; index<f.prologueEnd; index+=1 { append(code.operations,f.operations[index]) }
+			if provider
+			{
+				if homes!=0 or f.prologueEnd<3 { self.error="error: amd64-native: unsupported cleanup provider entry"; ret false }
+				// Two words preserve alignment. Save RDI before either runtime
+				// call can clobber it; the original body consumes this snapshot.
+				code.stack(amd64.PUSH,7); code.minimalImmediate(amd64.SUBImm,4,8); homes=2
+			}
+			code.homeCount=homes; code.maximumWords=homes
+			sig=new compiler.FnSig; append(sig.results,new compiler.SType(compiler.TK.UInt,64,""))
+			contract=code.externalRuntimeProvider(f.node,"$stack.callbackFrames","mehfn.MehRuntimeAmd64CallbackFrames",sig)
+			if contract==nil { self.error=code.error; ret false }
+			// Use an ordinary function relocation, including for shared providers,
+			// and reject a provider advertising a different callback margin.
+			code.heapCall(f.node,contract,0,len(code.operations))
+			compare=new amd64.Instruction; compare.opcode=amd64.CMPImm
+			compare.destination=amd64.GPR(0,64); compare.immediateWidth=32; compare.immediate=stackCheckMargin
+			code.instruction(compare); compatible=".Lamd64.owned.frames."+f.key
+			code.branch(amd64.Jcc,4,compatible); code.simple(amd64.UD2); code.mark(compatible)
+			frame=f.stackBytes; if provider { frame+=16 }
+			code.scalarStackCheck(f,frame+2*stackCheckMargin+16)
+			if provider { code.frameMemory(amd64.MOVLoad,-8,7) }
+			for index=f.prologueEnd; index<len(f.operations); index+=1
+			{
+				op=f.operations[index]; i=op.item.instruction
+				if provider and i!=nil
+				{
+					if i.memory!=nil and i.memory.base!=nil and i.memory.base.number==5 and i.memory.displacement<0 { i.memory.displacement-=16 }
+					if amd64CallOpcode(i.opcode) { op.frameWords+=2 }
+				}
+				append(code.operations,op)
+			}
+			if code.error!="" { self.error=code.error; ret false }
+			f.operations=code.operations; f.items=new([]amd64obj.Item)
+			for op=f.operations { append(f.items,op.item) }
+			if 8+8*code.maximumWords>frame { frame=8+8*code.maximumWords }
+			f.stackBytes=frame; f.registersOptimised=true
+		}
+		ret true
+	}
+}
