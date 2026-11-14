@@ -10,10 +10,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_strings"
-cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" > "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" "$fixture/owned_maps.inc" > "$work/driver.c"
 mkdir "$work/project" "$work/deny"
 : > "$work/mehkfile"
-cat "$fixture/main.meh" "$fixture/startup.meh" > "$work/main.meh"
+cat "$fixture/main.meh" "$fixture/startup.meh" "$fixture/owned_maps.meh" > "$work/main.meh"
 cat > "$work/deny/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_STRING_TOOL_LOG"
@@ -41,19 +41,23 @@ if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=
  printf 'Native manual string field update was accepted\n' >&2; exit 1
 fi
 if ! grep -E 'native (heap classes|string field updates) require automatic ownership' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
-for boundary in export foreign; do
- cat > "$work/reject/main.meh" <<'MEH'
-struct Result { failure:error }
-MEH
- if [ "$boundary" = export ]; then
-  printf 'fn Export(value:Result) Result { ret value }\n' >> "$work/reject/main.meh"
- else
-  printf 'extern fn CResult(value:Result) Result\nfn Call() { CResult(new Result) }\n' >> "$work/reject/main.meh"
- fi
- if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
-  printf 'Native C error-record %s boundary was accepted\n' "$boundary" >&2; exit 1
- fi
- if ! grep -F 'native C error-record boundaries are not yet supported' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
+for family in error map; do
+ for boundary in export foreign; do
+  for direction in parameter result; do
+   if [ "$family" = error ]; then field=failure:error; else field=values:map[string]string; fi
+   printf 'struct Result { %s }\n' "$field" > "$work/reject/main.meh"
+   case "$boundary:$direction" in
+    export:parameter) printf 'fn Export(value:Result) {}\n';;
+    export:result) printf 'fn Export() Result { ret new Result }\n';;
+    foreign:parameter) printf 'extern fn CResult(value:Result)\nfn Call() { CResult(new Result) }\n';;
+    foreign:result) printf 'extern fn CResult() Result\nfn Call() { _=CResult() }\n';;
+   esac >> "$work/reject/main.meh"
+   if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
+    printf 'Native C %s-record %s %s was accepted\n' "$family" "$boundary" "$direction" >&2; exit 1
+   fi
+   if ! grep -F "native C $family-record boundaries are not yet supported" "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
+  done
+ done
 done
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 while IFS='|' read -r source diagnostic; do
@@ -76,6 +80,7 @@ fn Unsupported() { values=new(map[string]string); values["key"]+="tail" }|native
 struct Value { word:int64 } fn Unsupported() { values=new(map[string]Value) }|native maps currently require scalar or string keys and values
 @manual fn Unsupported() int64 { values=new(map[string]string); length=len(values); free(values); ret length }|native heap classes require automatic ownership
 mut text:string @manual fn Unsupported() { text="changed" }|native managed global updates require automatic ownership
+class Target { value:int64 } class WeakOwner { target:weak Target } fn Unsupported() int64 { target=new Target; owner=new WeakOwner; owner.target=target; target=nil; if owner.target!=nil { ret 1 }; ret 0 }|native weak class fields require runtime weak-slot support
 CASES
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 # Generate reference IR through production analysis and IrGen. External runtime
@@ -86,7 +91,7 @@ cp "$fixture/reference.meh" "$work/project/main.meh"
 run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
 opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
-roots=mehfn.StartupNumber,mehfn.StartupFirstRead,mehfn.StartupValues,mehfn.StartupClear,mehfn.GlobalTextValues,mehfn.GlobalTextGet,mehfn.GlobalTextSet,mehfn.GlobalErrorGet,mehfn.GlobalErrorSet,mehfn.GlobalStaticGet,mehfn.MapLoops,mehfn.MapBorrowed,mehfn.MapForeign,mehfn.MapFloat,mehfn.MapWidths,mehfn.Maps,mehfn.MapFresh,mehfn.MapEcho,mehfn.MapLookup,mehfn.GlobalLists,mehfn.GlobalListSet,mehfn.GlobalListGet,mehfn.GlobalListClear,mehfn.ConstantBoolean,mehfn.RuneValue,mehfn.ConstantUnsigned,mehfn.ConstantSigned,mehfn.ConstantFloat,mehfn.NewBytes,mehfn.StringBytes,mehfn.BytesString,mehfn.BytesRangeString,mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
+roots=mehfn.OwnedMapFields,mehfn.MapFieldFresh,mehfn.MapFieldDrop,mehfn.MapFieldView,mehfn.MapFieldSet,mehfn.StartupNumber,mehfn.StartupFirstRead,mehfn.StartupValues,mehfn.StartupClear,mehfn.GlobalTextValues,mehfn.GlobalTextGet,mehfn.GlobalTextSet,mehfn.GlobalErrorGet,mehfn.GlobalErrorSet,mehfn.GlobalStaticGet,mehfn.MapLoops,mehfn.MapBorrowed,mehfn.MapForeign,mehfn.MapFloat,mehfn.MapWidths,mehfn.Maps,mehfn.MapFresh,mehfn.MapEcho,mehfn.MapLookup,mehfn.GlobalLists,mehfn.GlobalListSet,mehfn.GlobalListGet,mehfn.GlobalListClear,mehfn.ConstantBoolean,mehfn.RuneValue,mehfn.ConstantUnsigned,mehfn.ConstantSigned,mehfn.ConstantFloat,mehfn.NewBytes,mehfn.StringBytes,mehfn.BytesString,mehfn.BytesRangeString,mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
 run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
 sed 's/strings[.]/mehfn./g' "$work/driver.c" > "$work/reference-driver.c"
 for level in 0 2; do

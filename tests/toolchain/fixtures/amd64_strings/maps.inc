@@ -8,6 +8,7 @@ struct test_map {
   unsigned char *keys, *values;
   void (*release_key)(uintptr_t), (*release_value)(uintptr_t);
 };
+static void map_field_release(uintptr_t address);
 _Static_assert(sizeof(struct test_map) == 88, "map layout");
 _Static_assert(offsetof(struct test_map, release_value) == 80,
                "map callback layout");
@@ -73,6 +74,7 @@ uintptr_t map_new(int64_t key_size, int64_t value_size, int64_t strings,
       (value_size != 1 && value_size != 8) || (strings != 0 && strings != 1))
     fail("map constructor ABI");
   struct test_map *p = (void *)raw_alloc(sizeof *p);
+  value_kind[index_of((uintptr_t)p)] = 4;
   memset(p, 0, sizeof *p);
   p->refs = 1;
   p->key_size = key_size;
@@ -191,6 +193,8 @@ void map_retain(uintptr_t address) {
 }
 void map_release(uintptr_t) __asm__("mehfn.mapRelease");
 void map_release(uintptr_t address) {
+  callback_argument(address, 4);
+  map_field_release(address);
   if (address) {
     struct test_map *p = map_checked(address);
     if (p->refs <= 0)
