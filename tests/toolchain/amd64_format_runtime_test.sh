@@ -41,7 +41,9 @@ cat "$fixture/scalar_matches.meh" >> "$work/probe/main.meh"
 cat "$fixture/scalar_matches.meh" >> "$work/host/main.meh"
 cat "$fixture/string_matches.meh" >> "$work/probe/main.meh"
 cat "$fixture/string_matches.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" > "$work/driver.c"
+cat "$fixture/buffers.meh" >> "$work/probe/main.meh"
+cat "$fixture/buffers.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -50,6 +52,8 @@ BLOCK
 chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
+# Override explicit tool paths as well as PATH during native emission.
+native() { env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" LLVM_AS="$work/deny/llvm-as" LLVM_LINK="$work/deny/llvm-link" MEH_BACKEND=amd64-native "$@"; }
 # A fresh LLVM runtime is an execution oracle, separate from the native
 # programme emission below. Export its actual definitions for archive-style
 # linkage; keep every body, signature and public data layout unchanged.
@@ -78,8 +82,8 @@ driver() {
  fi
 }
 for pipeline in legacy local registers; do
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/formatprobe.o"
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/declarations/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/declaredshadow.o"
+ run native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/formatprobe.o"
+ run native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/declarations/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/declaredshadow.o"
  for level in 0 2; do
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$work/declaredshadow.o" "$work/provider-$level.o" "$@" -o "$work/combined.o"
   driver "$work/combined.o"
@@ -88,6 +92,39 @@ for pipeline in legacy local registers; do
   printf 'PASS native hosted operations with fresh LLVM runtime: %s LLVM O%s\n' "$pipeline" "$level"
  done
 done
+version=$("$compiler" --version)
+run ruby "$fixture/buffer_runtime.rb" "$stdlib" "$work" "$version" "$work/provider.ll"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/buffer-support.s" -o "$work/buffer-support.o"
+for level in 0 2; do
+ passes=sccp,simplifycfg,verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+ run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/without-buffers.ll" -o "$work/provider.bc"
+ run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/without-buffers-$level.o"
+done
+for pipeline in legacy local registers; do
+ run native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/buffer-provider/main.meh" --stdlib "$work/buffer-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeBuffer.o"
+ for level in 0 2; do
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$work/declaredshadow.o" "$work/without-buffers-$level.o" "$work/nativeBuffer.o" "$work/buffer-support.o" "$@" -o "$work/combined.o"
+  driver "$work/combined.o"
+  if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
+  printf 'PASS production native buffer provider: %s LLVM O%s dependencies\n' "$pipeline" "$level"
+ done
+done
+while IFS='|' read -r source diagnostic; do
+ printf '%s\n' "$source" > "$work/probe/main.meh"
+ for backend in llvm amd64-native; do
+  rm -f "$work/analysis-rejected.o"
+  if env MEH_BACKEND="$backend" MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/analysis-rejected.o" > "$work/rejected.log" 2>&1; then
+   printf 'Invalid buffer operation was accepted by %s: %s\n' "$backend" "$source" >&2; exit 1
+  fi
+  if ! grep -F "$diagnostic" "$work/rejected.log" > /dev/null || [ -e "$work/analysis-rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
+ done
+done <<'CASES'
+fn Unsupported() { value=new(buffer); value.append([int64(1)]); free(value) }|buffer.append() requires a []byte argument
+fn Unsupported() { value=new(buffer); value.appendByte(1.5); free(value) }|buffer.appendByte() requires an integer argument
+fn destroy(value:take[buffer]) []byte { free(value); ret [byte(1)] } fn Unsupported() { value=new(buffer); value.append(destroy(value)) }|cannot consume a buffer receiver while evaluating its arguments
+fn destroy(value:take[buffer]) int64 { free(value); ret 1 } fn Unsupported() { value=new(buffer); value.appendByte(destroy(value)) }|cannot consume a buffer receiver while evaluating its arguments
+fn Unsupported() { value=new(buffer); alias=value; free(alias) }|affine resource cannot be copied
+CASES
 mkdir "$work/basic"
 cp "$fixture/scalar_matches.meh" "$work/basic/main.meh"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$work/basic/start.S"
@@ -105,7 +142,7 @@ cat "$fixture/scalar_matches.inc" >> "$work/basic-driver.c"
 printf '\nint main(void) { scalar_matches_controls(); return 0; }\n' >> "$work/basic-driver.c"
 export SCALAR_MATCH_OBJECT="$work/basic-matches.o" SCALAR_MATCH_LINKER="${AMD64_FREESTANDING_LD:-ld.lld}"
 for pipeline in legacy local registers; do
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_AMD64_PIPELINE="$pipeline" CC="${AMD64_RAW_CLANG:-clang}" "$compiler" build "$work/basic/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/basic-linker" --linker-script "$work/basic/kernel.ld" --force -o "$work/basic-program"
+ run native MEH_BACKEND_OBJECT_ONLY= MEH_AMD64_PIPELINE="$pipeline" CC="${AMD64_RAW_CLANG:-clang}" "$compiler" build "$work/basic/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/basic-linker" --linker-script "$work/basic/kernel.ld" --force -o "$work/basic-program"
  if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/basic-program.elf"; else run "$work/basic-program.elf"; fi
  if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$work/basic-matches.o" "$work/basic-driver.c";
  else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/basic-driver.c" "$work/basic-matches.o" -o "$work/basic-check"; run "$work/basic-check"; fi
@@ -113,7 +150,7 @@ for pipeline in legacy local registers; do
 done
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"
- if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejected.log" 2>&1; then
+ if native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejected.log" 2>&1; then
   printf 'Unsupported native hosted case was accepted: %s\n' "$source" >&2; exit 1
  fi
  if ! grep -F "$diagnostic" "$work/rejected.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
@@ -130,6 +167,7 @@ fn Unsupported(value:int64) { match value { default: {}; ?: {} } }|match require
 fn Unsupported(value:int64) { match value { case "wrong": {} } }|match case value string cannot be compared
 class MatchPayload { value:int64 } fn Unsupported(value:MatchPayload) { match value { case nil: {} } }|native value matches require scalar or string subjects
 @manual fn Unsupported() { match "value" { case "value": {} } }|native string matches require automatic ownership
+@manual fn Unsupported(value:buffer) { value.freeze() }|native buffer freeze requires automatic list ownership
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
 # Keep this LLVM limitation explicit: it is not an execution pass. Native
