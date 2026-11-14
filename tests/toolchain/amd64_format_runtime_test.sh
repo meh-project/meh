@@ -37,7 +37,11 @@ cat "$fixture/runtime_intrinsics.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_intrinsics.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_environment.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_environment.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" > "$work/driver.c"
+cat "$fixture/scalar_matches.meh" >> "$work/probe/main.meh"
+cat "$fixture/scalar_matches.meh" >> "$work/host/main.meh"
+cat "$fixture/string_matches.meh" >> "$work/probe/main.meh"
+cat "$fixture/string_matches.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -84,6 +88,29 @@ for pipeline in legacy local registers; do
   printf 'PASS native hosted operations with fresh LLVM runtime: %s LLVM O%s\n' "$pipeline" "$level"
  done
 done
+mkdir "$work/basic"
+cp "$fixture/scalar_matches.meh" "$work/basic/main.meh"
+cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$work/basic/start.S"
+cp "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" "$work/basic/kernel.ld"
+printf '\n@asm none/amd64 "start.S"\nfn KernelMain() int64 { ret ScalarMatchChecks() }\n' >> "$work/basic/main.meh"
+cat > "$work/basic-linker" <<'LINK'
+#!/bin/sh
+set -eu
+for argument; do case "$argument" in */mehc-native.o) cp "$argument" "$SCALAR_MATCH_OBJECT";; esac; done
+exec "$SCALAR_MATCH_LINKER" "$@"
+LINK
+chmod +x "$work/basic-linker"
+printf '#include <stdint.h>\n#include <stdlib.h>\n#define SCALAR_MATCH_SINGLE 1\n#define SCALAR_MATCH_PREFIX "mehfn."\n' > "$work/basic-driver.c"
+cat "$fixture/scalar_matches.inc" >> "$work/basic-driver.c"
+printf '\nint main(void) { scalar_matches_controls(); return 0; }\n' >> "$work/basic-driver.c"
+export SCALAR_MATCH_OBJECT="$work/basic-matches.o" SCALAR_MATCH_LINKER="${AMD64_FREESTANDING_LD:-ld.lld}"
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_AMD64_PIPELINE="$pipeline" CC="${AMD64_RAW_CLANG:-clang}" "$compiler" build "$work/basic/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime basic --linker "$work/basic-linker" --linker-script "$work/basic/kernel.ld" --force -o "$work/basic-program"
+ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/basic-program.elf"; else run "$work/basic-program.elf"; fi
+ if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$work/basic-matches.o" "$work/basic-driver.c";
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/basic-driver.c" "$work/basic-matches.o" -o "$work/basic-check"; run "$work/basic-check"; fi
+ printf 'PASS native basic scalar matches: %s\n' "$pipeline"
+done
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"
  if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejected.log" 2>&1; then
@@ -99,6 +126,10 @@ interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(v
 fn result() int64,error { ret 1,nil } fn Unsupported() { match result() { OK(first): _=first; OK(second): _=second; Err(_): {} } }|native result matches require distinct OK and Err arms
 struct Payload { value:int64 } fn result() Payload,error { ret new Payload,nil } fn Unsupported() { match result() { OK(value): _=value; Err(_): {} } }|native result match values require scalar or supported reference lanes
 class RecursiveMap { children:map[string]RecursiveMap } fn Unsupported() { _=new RecursiveMap }|recursive calls require runtime stack growth
+fn Unsupported(value:int64) { match value { default: {}; ?: {} } }|match requires at most one default case
+fn Unsupported(value:int64) { match value { case "wrong": {} } }|match case value string cannot be compared
+class MatchPayload { value:int64 } fn Unsupported(value:MatchPayload) { match value { case nil: {} } }|native value matches require scalar or string subjects
+@manual fn Unsupported() { match "value" { case "value": {} } }|native string matches require automatic ownership
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
 # Keep this LLVM limitation explicit: it is not an execution pass. Native
