@@ -15,10 +15,11 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_format"
-mkdir "$work/probe" "$work/host" "$work/deny"
+mkdir "$work/probe" "$work/host" "$work/deny" "$work/declarations"
 : > "$work/mehkfile"
 cp "$fixture/main.meh" "$work/probe/main.meh"
 cp "$fixture/host.meh" "$work/host/main.meh"
+cp "$fixture/runtime_declarations.meh" "$work/declarations/main.meh"
 cat "$fixture/process_exit.meh" >> "$work/probe/main.meh"
 cat "$fixture/process_exit.meh" >> "$work/host/main.meh"
 cat "$fixture/build_metadata.meh" >> "$work/probe/main.meh"
@@ -32,7 +33,9 @@ cat "$fixture/managed_maps.meh" >> "$work/host/main.meh"
 cat "$fixture/result_matches.meh" >> "$work/probe/main.meh"
 cat "$fixture/result_match_each_native.meh" >> "$work/probe/main.meh"
 cat "$fixture/result_matches.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" > "$work/driver.c"
+cat "$fixture/runtime_intrinsics.meh" >> "$work/probe/main.meh"
+cat "$fixture/runtime_intrinsics.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -70,8 +73,9 @@ driver() {
 }
 for pipeline in legacy local registers; do
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/formatprobe.o"
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/declarations/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/declaredshadow.o"
  for level in 0 2; do
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$work/provider-$level.o" "$@" -o "$work/combined.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$work/declaredshadow.o" "$work/provider-$level.o" "$@" -o "$work/combined.o"
   driver "$work/combined.o"
   printf "meh leak report: 0 object(s) never freed (0 bytes total)\n" > "$work/expected.log"
   if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
