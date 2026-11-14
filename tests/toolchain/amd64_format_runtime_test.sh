@@ -43,13 +43,20 @@ export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 # linkage; keep every body, signature and public data layout unchanged.
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/host/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/runtime.ll"
 run ruby -e 'source=File.read(ARGV[0]); File.write(ARGV[1],source.gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "))' "$work/runtime.ll" "$work/provider.ll"
-run "${LLVM_OPT:-opt}" '--passes=default<O2>,verify' "$work/provider.ll" -o "$work/provider.bc"
-run "${LLVM_LLC:-llc}" -O2 -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider.o"
-set -- "$work/provider.o"
+for level in 0 2; do
+ # Fold disabled sanitiser branches before O0 code generation, so inert
+ # runtime wrappers do not acquire a dependency on the TSAN library.
+ passes=sccp,simplifycfg,verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+ run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/provider.ll" -o "$work/provider.bc"
+ run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider-$level.o"
+done
+set --
 for name in context_linux_x86_64 errno_alias_linux_x86_64 bridge_alias_linux_x86_64 syscall_linux_x86_64 callback_address_linux_x86_64 crc32_available_linux_x86_64 crc32_native_linux_x86_64 crc32_update_linux_x86_64 profile_linux_x86_64; do
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$stdlib/runtime/asm/$name.s" -o "$work/$name.o"
  set -- "$@" "$work/$name.o"
 done
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$stdlib/os/asm/signal_linux_x86_64.s" -o "$work/signal_linux_x86_64.o"
+set -- "$@" "$work/signal_linux_x86_64.o"
 driver() {
  # A cross runner must link libm/libdl and set MEH_LEAK=1, MEHPROCS=1.
  if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$1" "$work/driver.c";
@@ -60,11 +67,13 @@ driver() {
 }
 for pipeline in legacy local registers; do
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/formatprobe.o"
- run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$@" -o "$work/combined.o"
- driver "$work/combined.o"
- printf "meh leak report: 0 object(s) never freed (0 bytes total)\n" > "$work/expected.log"
- if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
- printf 'PASS native hosted operations with fresh LLVM runtime: %s\n' "$pipeline"
+ for level in 0 2; do
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/formatprobe.o" "$work/provider-$level.o" "$@" -o "$work/combined.o"
+  driver "$work/combined.o"
+  printf "meh leak report: 0 object(s) never freed (0 bytes total)\n" > "$work/expected.log"
+  if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
+  printf 'PASS native hosted operations with fresh LLVM runtime: %s LLVM O%s\n' "$pipeline" "$level"
+ done
 done
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"

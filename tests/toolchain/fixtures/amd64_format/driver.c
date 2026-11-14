@@ -140,12 +140,18 @@ ReferenceTupleBranchReturns(void) __asm__("mehfn.TupleBranchReturns");
 extern int64_t TupleInterfaceIO(void) __asm__("formatprobe.TupleInterfaceIO");
 extern int64_t
 ReferenceTupleInterfaceIO(void) __asm__("mehfn.TupleInterfaceIO");
+extern int64_t
+ByteSetLengthControl(void) __asm__("formatprobe.ByteSetLengthControl");
+extern int64_t
+ReferenceByteSetLengthControl(void) __asm__("mehfn.ByteSetLengthControl");
 static void interface_controls(void);
 static void tuple_interface_controls(void);
 static void managed_map_controls(void);
 int64_t NativeEntry(void) {
   if (TupleBranchReturns() || ReferenceTupleBranchReturns() ||
       TupleInterfaceIO() || ReferenceTupleInterfaceIO())
+    abort();
+  if (ByteSetLengthControl() || ReferenceByteSetLengthControl())
     abort();
   interface_controls();
   tuple_interface_controls();
