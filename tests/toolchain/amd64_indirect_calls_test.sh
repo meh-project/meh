@@ -187,7 +187,6 @@ extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Forei
 @manual fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret len([int64(1)])+callback(1) }|native heap classes require automatic ownership
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() bool { ret global==nil }|native managed global reads require automatic ownership
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() { global=nil }|native managed global updates require automatic ownership
-class State { value:int64 } mut global:State=new State fn Unsupported() int64 { ret 0 }|module global requires a literal scalar initialiser or nil managed handle
 mut callback:fn(string) string fn Unsupported() int64 { ret 0 }|native callable arguments currently require scalar values
 mut callback:fn(int64) int64 @manual fn Unsupported() { callback=nil }|native managed global updates require automatic ownership
 TYPED_REJECTIONS

@@ -697,6 +697,8 @@ ScalarListPair(struct scalar_list *) __asm__("strings.ScalarListPair");
 static void scalar_list_controls(void);
 static void map_controls(void);
 static void global_text_controls(void);
+static void startup_controls(void);
+static void owned_map_controls(void);
 static void global_list_controls(void);
 extern uint64_t ByteLists(void) __asm__("strings.ByteLists");
 struct byte_list;
@@ -729,6 +731,7 @@ StringListPair(struct scalar_list *) __asm__("strings.StringListPair");
 static void string_list_controls(void);
 static void scalar_constant_controls(void);
 int main(void) {
+  startup_controls();
   for (unsigned i = 0; i < 32; i++) {
     struct text *literal = Literal();
     if (literal->refs != INT32_MAX || literal->length != 5 ||
@@ -758,6 +761,7 @@ int main(void) {
     scalar_list_controls();
     map_controls();
     global_text_controls();
+    owned_map_controls();
     global_list_controls();
     byte_list_controls();
     byte_string_controls();
