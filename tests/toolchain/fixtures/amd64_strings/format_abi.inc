@@ -7,7 +7,13 @@ extern struct text *FormatMapLifetime(void) __asm__("strings.FormatMapLifetime")
 extern struct text *FormatIntegerExpressions(void) __asm__("strings.FormatIntegerExpressions");
 extern int64_t FormatShadow(void) __asm__("strings.FormatShadow");
 extern struct text *FormatStatic(void) __asm__("strings.FormatStatic");
+#ifdef LLVM_PRIVATE_ABI
+/* Private Meh integer lanes are widened words. The native public declaration
+   below deliberately keeps narrow C arguments to test entry normalisation. */
+extern struct text *FormatScalar(bool,int64_t,uint64_t,double,struct text *) __asm__("strings.FormatScalar");
+#else
 extern struct text *FormatScalar(bool,int8_t,uint16_t,double,struct text *) __asm__("strings.FormatScalar");
+#endif
 extern struct text *FormatCollections(void) __asm__("strings.FormatCollections");
 extern void FormatDynamic(struct text *,int64_t) __asm__("strings.FormatDynamic");
 extern void FormatIgnored(struct text *) __asm__("strings.FormatIgnored");
