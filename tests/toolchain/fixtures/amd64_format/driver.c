@@ -241,6 +241,7 @@ static void string_matches_controls(void);
 static void buffer_controls(void);
 static void any_value_controls(void);
 static void map_any_controls(void);
+static void embedded_controls(void);
 int64_t NativeEntry(void) {
   if (TupleBranchReturns() || ReferenceTupleBranchReturns() ||
       TupleInterfaceIO() || ReferenceTupleInterfaceIO())
@@ -255,6 +256,7 @@ int64_t NativeEntry(void) {
   buffer_controls();
   any_value_controls();
   map_any_controls();
+  embedded_controls();
   int64_t (*matches[])(void) = {
       ResultMatchControls,    ReferenceResultMatchControls,
       ResultMatchCollections, ReferenceResultMatchCollections,
