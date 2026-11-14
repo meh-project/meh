@@ -1,0 +1,89 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+@inc compiler
+@inc syntax
+
+extend class AMD64ScalarModule
+{
+	// Scalar homes contain no relocatable addresses. Keep addressable records,
+	// managed values and callback/foreign frames rejected until their precise
+	// root records are emitted. The margin must cover a callee's saved homes
+	// before its check, including the return address and call alignment.
+	fn scalarRecursiveFrames() bool
+	{
+		if len(self.entrySymbols)!=0 { ret false }
+		for _,t=self.globals { if !amd64LeafType(t) { ret false } }
+		for f=self.order
+		{
+			if f.provider!="" or f.stackBytes>stackCheckMargin-16 { ret false }
+			for t=f.sig.params { if !amd64LeafType(t) { ret false } }
+			for t=f.sig.results { if !amd64LeafType(t) { ret false } }
+			for index,t=f.homeTypes { if index!=0 and !amd64LeafType(t) { ret false } }
+			for op=f.operations
+			{
+				i=op.item.instruction; if i==nil { continue }
+				if i.opcode==amd64.CALLReg { ret false }
+				if i.opcode==amd64.LEA and i.memory!=nil and i.memory.base!=nil and i.memory.base.number==5 { ret false }
+				if i.opcode==amd64.MOVReg and i.source!=nil and i.source.number==5 and i.destination.number!=4 { ret false }
+			}
+		}
+		ret true
+	}
+	fn addScalarStackChecks() bool
+	{
+		for f=self.order
+		{
+			code=new AMD64LeafCode(self.analyser.scalarExpressionTypes); code.module=self; code.currentFunction=f
+			code.operations=new([]AMD64Operation)
+			code.source=f.node.source; code.line=f.node.line
+			for op=f.operations { if op.region>code.regions { code.regions=op.region } }
+			// Recover the reserved homes from the original untransformed prefix.
+			bytes=int64(0)
+			for index=1; index<f.prologueEnd; index+=1
+			{
+				i=f.operations[index].item.instruction; if i==nil { continue }
+				if i.opcode==amd64.PUSH { bytes+=8 }
+				if i.opcode==amd64.SUBImm and i.destination.number==4 { bytes+=i.immediate }
+			}
+			code.homeCount=(bytes-8)/8; code.maximumWords=code.homeCount
+			code.scalarStackCheck(f, f.stackBytes+stackCheckMargin+16)
+			if code.error!="" { self.error=code.error; ret false }
+			output=new([]AMD64Operation)
+			for index=0; index<f.prologueEnd; index+=1 { append(output,f.operations[index]) }
+			for op=code.operations { append(output,op) }
+			for index=f.prologueEnd; index<len(f.operations); index+=1 { append(output,f.operations[index]) }
+			// Checks belong to the body: promoted parameter homes must be
+			// initialised before either runtime call can spill their registers.
+			f.operations=output; f.items=new([]amd64obj.Item)
+			for op=output { append(f.items,op.item) }
+			if 8+8*code.maximumWords>f.stackBytes { f.stackBytes=8+8*code.maximumWords }
+		}
+		ret true
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn stackRuntimeCall(n:syntax.Node,symbol:string,arguments:int64)
+	{
+		sig=new compiler.FnSig; word=new compiler.SType(compiler.TK.UInt,64,""); uses=uint64(0)
+		if symbol=="meh_stack_limit" { sig.results=[word] } else { sig.params=[word]; uses=uint64(1)<<7 }
+		provider=self.externalRuntimeProvider(n,"$stack."+symbol,symbol,sig)
+		self.heapCall(n,provider,uses,arguments)
+	}
+	fn scalarStackCheck(f:AMD64ScalarFunction,reserve:int64)
+	{
+		self.stackRuntimeCall(f.node,"meh_stack_limit",len(self.operations))
+		done=".Lamd64.stack."+f.key+".done"; grow=".Lamd64.stack."+f.key+".grow"
+		self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,done)
+		self.registers(amd64.MOVReg,11,4); self.registers(amd64.SUBReg,11,0)
+		self.branch(amd64.Jcc,2,grow)
+		i=new amd64.Instruction; i.opcode=amd64.CMPImm; i.destination=amd64.GPR(11,64)
+		i.immediateWidth=32; i.immediate=reserve; self.instruction(i)
+		self.branch(amd64.Jcc,3,done)
+		self.mark(grow); arguments=len(self.operations); self.immediate(7,reserve)
+		self.stackRuntimeCall(f.node,"meh_morestack",arguments)
+		self.mark(done)
+	}
+}
