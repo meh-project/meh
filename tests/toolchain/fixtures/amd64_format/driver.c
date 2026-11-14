@@ -144,6 +144,40 @@ extern int64_t
 ByteSetLengthControl(void) __asm__("formatprobe.ByteSetLengthControl");
 extern int64_t
 ReferenceByteSetLengthControl(void) __asm__("mehfn.ByteSetLengthControl");
+extern const struct metadata_text *
+RuntimeProgramName(void) __asm__("formatprobe.RuntimeProgramName");
+extern const struct metadata_text *
+ReferenceRuntimeProgramName(void) __asm__("mehfn.RuntimeProgramName");
+extern void RuntimeProgramArgs(int64_t,
+                               uintptr_t) __asm__("mehfn.runtimeSetArgs");
+extern void RuntimeProgramTextDrop(uintptr_t) __asm__("mehfn.strRelease");
+extern int64_t
+RuntimeProgramNameLength(void) __asm__("formatprobe.RuntimeProgramNameLength");
+extern int64_t ReferenceRuntimeProgramNameLength(void) __asm__(
+    "mehfn.RuntimeProgramNameLength");
+static void program_name_controls(void) {
+  const char *args[] = {"native-program-name", NULL};
+  const struct metadata_text *(*getters[])(void) = {
+      RuntimeProgramName, ReferenceRuntimeProgramName};
+  int64_t (*lengths[])(void) = {RuntimeProgramNameLength,
+                                ReferenceRuntimeProgramNameLength};
+  for (unsigned i = 0; i < 2; ++i) {
+    RuntimeProgramArgs(1, (uintptr_t)args);
+    if (lengths[i]() != 19)
+      abort();
+    const struct metadata_text *name = getters[i]();
+    if (!name || name->length != 19 || memcmp(name->data, args[0], 19))
+      abort();
+    RuntimeProgramTextDrop((uintptr_t)name);
+    RuntimeProgramArgs(0, 0);
+    if (lengths[i]() != 0)
+      abort();
+    name = getters[i]();
+    if (!name || name->length)
+      abort();
+    RuntimeProgramTextDrop((uintptr_t)name);
+  }
+}
 static void interface_controls(void);
 static void tuple_interface_controls(void);
 static void managed_map_controls(void);
@@ -153,6 +187,7 @@ int64_t NativeEntry(void) {
     abort();
   if (ByteSetLengthControl() || ReferenceByteSetLengthControl())
     abort();
+  program_name_controls();
   interface_controls();
   tuple_interface_controls();
   managed_map_controls();
