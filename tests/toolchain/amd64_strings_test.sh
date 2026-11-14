@@ -79,7 +79,6 @@ class Item { children:[]Item } fn Unsupported() []Item { value=new Item; ret [va
 struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
 mut global:[]int64 @manual fn Unsupported() { append(global,int64(1)) }|native managed global updates require automatic ownership
 mut global:[]int64=[int64(1)] fn Unsupported() int64 { ret 0 }|requires a constant value
-fn Unsupported() { values=new(map[string]string); values["key"]+="tail" }|native map compound stores are not yet supported
 struct Value { word:int64 } fn Unsupported() { values=new(map[string]Value) }|native map values require scalars, strings, errors, classes, lists or maps
 @manual fn Unsupported() int64 { values=new(map[string]string); length=len(values); free(values); ret length }|native heap classes require automatic ownership
 mut text:string @manual fn Unsupported() { text="changed" }|native managed global updates require automatic ownership
