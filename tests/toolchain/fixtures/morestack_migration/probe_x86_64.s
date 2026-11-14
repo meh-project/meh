@@ -19,6 +19,9 @@ _probe:
 	mov $0x666, %r9
 	mov $0x777, %rbx
 	mov $0x888, %r15
+	mov $0x999, %r12
+	mov $0xaaa, %r13
+	mov $0xbbb, %r14
 	call _meh_morestack
 	xor %eax, %eax
 	cmp $0x111, %rdi
@@ -61,6 +64,25 @@ _probe:
 	je 10f
 	or $512, %eax
 10:
+	cmp $0x999, %r12
+	je 11f
+	or $1024, %eax
+11:
+	cmp $0xaaa, %r13
+	je 12f
+	or $2048, %eax
+12:
+	cmp $0xbbb, %r14
+	je 13f
+	or $4096, %eax
+13:
+	// Darwin reserves R15 for the stack limit; Linux keeps it in TLS.
+.ifdef MEH_LINUX_TLS
+	cmp $0x888, %r15
+	je 14f
+	or $8192, %eax
+14:
+.endif
 	mov _original_sp(%rip), %rsp
 	add $8, %rsp
 	pop %r15
