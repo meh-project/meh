@@ -1,32 +1,115 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 extern int64_t Run(void) __asm__("formatprobe.Run");
-static void check(FILE *file,const unsigned char *expected,size_t size) {
- unsigned char bytes[1024];
- if(fseek(file,0,SEEK_SET)!=0) abort();
- size_t count=fread(bytes,1,sizeof bytes,file);
- if(ferror(file) || count!=size || memcmp(bytes,expected,size)) {
-  fprintf(stderr,"format output mismatch: got %zu bytes, expected %zu\n",count,size);
-  if(count) fwrite(bytes,1,count,stderr);
-  abort();
- }
+extern void ExitStatus(int64_t) __asm__("formatprobe.ProcessExitStatus");
+extern void ExitUnsigned(int64_t) __asm__("formatprobe.ProcessExitUnsigned");
+extern void
+ExitExpression(int64_t) __asm__("formatprobe.ProcessExitExpression");
+extern void ExitEffect(int64_t) __asm__("formatprobe.ProcessExitEffect");
+extern int64_t ExitShadow(void) __asm__("formatprobe.ProcessExitShadow");
+extern void ReferenceExitStatus(int64_t) __asm__("mehfn.ProcessExitStatus");
+extern void ReferenceExitUnsigned(int64_t) __asm__("mehfn.ProcessExitUnsigned");
+extern void
+ReferenceExitExpression(int64_t) __asm__("mehfn.ProcessExitExpression");
+extern void ReferenceExitEffect(int64_t) __asm__("mehfn.ProcessExitEffect");
+extern int64_t ReferenceExitShadow(void) __asm__("mehfn.ProcessExitShadow");
+static void process_exit(void (*action)(int64_t), int64_t value,
+                         unsigned status, const char *expected) {
+  int pipefd[2];
+  if (pipe(pipefd) != 0 || fflush(NULL) != 0)
+    abort();
+  pid_t child = fork();
+  if (child < 0)
+    abort();
+  if (child == 0) {
+    close(pipefd[0]);
+    if (dup2(pipefd[1], 1) < 0)
+      _exit(221);
+    close(pipefd[1]);
+    action(value);
+    _exit(222);
+  }
+  close(pipefd[1]);
+  unsigned char output[64];
+  size_t count = 0;
+  for (;;) {
+    ssize_t size = read(pipefd[0], output + count, sizeof output - count);
+    if (size < 0 && errno == EINTR)
+      continue;
+    if (size < 0)
+      abort();
+    if (size == 0)
+      break;
+    count += (size_t)size;
+    if (count == sizeof output)
+      abort();
+  }
+  close(pipefd[0]);
+  int result;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &result, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != child || !WIFEXITED(result) ||
+      (unsigned)WEXITSTATUS(result) != status || count != strlen(expected) ||
+      memcmp(output, expected, count))
+    abort();
+}
+static void exit_controls(void) {
+  const int64_t values[] = {0, 37, -1, 257, INT64_MIN + 42, INT64_MAX};
+  for (unsigned i = 0; i < sizeof values / sizeof values[0]; ++i) {
+    unsigned code = (uint8_t)values[i];
+    process_exit(ExitStatus, values[i], code, "entered\n");
+    process_exit(ReferenceExitStatus, values[i], code, "entered\n");
+    process_exit(ExitUnsigned, values[i], code, "");
+    process_exit(ReferenceExitUnsigned, values[i], code, "");
+  }
+  process_exit(ExitExpression, 127, 128, "");
+  process_exit(ReferenceExitExpression, 127, 128, "");
+  process_exit(ExitEffect, 73, 73, "argument\n");
+  process_exit(ReferenceExitEffect, 73, 73, "argument\n");
+  if (ExitShadow() != 41 || ReferenceExitShadow() != 41)
+    abort();
+}
+static void check(FILE *file, const unsigned char *expected, size_t size) {
+  unsigned char bytes[1024];
+  if (fseek(file, 0, SEEK_SET) != 0)
+    abort();
+  size_t count = fread(bytes, 1, sizeof bytes, file);
+  if (ferror(file) || count != size || memcmp(bytes, expected, size)) {
+    fprintf(stderr, "format output mismatch: got %zu bytes, expected %zu\n",
+            count, size);
+    if (count)
+      fwrite(bytes, 1, count, stderr);
+    abort();
+  }
 }
 int64_t NativeEntry(void) {
- FILE *out=tmpfile(),*err=tmpfile();
- int saved_out=dup(1),saved_err=dup(2);
- if(!out || !err || saved_out<0 || saved_err<0 || fflush(NULL)!=0 ||
-    dup2(fileno(out),1)<0 || dup2(fileno(err),2)<0) abort();
- int64_t result=Run();
- if(fflush(NULL)!=0 || dup2(saved_out,1)<0 || dup2(saved_err,2)<0) abort();
- close(saved_out); close(saved_err);
- const unsigned char expected_out[]="literal %\nwidth=128 256\ni=-3 u=65535 f=1.25 b=true s=\xc2\xb5 e=bad\n"
-  "[1, 2]\n[[1, 2], [3]]\n{\"a\": 1, \"b\": 2}\nowned value:7\nplain colour\nnul:\0:end\n\n";
- const unsigned char expected_err[]="stderr 17\n";
- check(out,expected_out,sizeof expected_out-1); check(err,expected_err,sizeof expected_err-1);
- if(fclose(out)!=0 || fclose(err)!=0 || result) abort();
- return 0;
+  exit_controls();
+  FILE *out = tmpfile(), *err = tmpfile();
+  int saved_out = dup(1), saved_err = dup(2);
+  if (!out || !err || saved_out < 0 || saved_err < 0 || fflush(NULL) != 0 ||
+      dup2(fileno(out), 1) < 0 || dup2(fileno(err), 2) < 0)
+    abort();
+  int64_t result = Run();
+  if (fflush(NULL) != 0 || dup2(saved_out, 1) < 0 || dup2(saved_err, 2) < 0)
+    abort();
+  close(saved_out);
+  close(saved_err);
+  const unsigned char expected_out[] =
+      "literal %\nwidth=128 256\ni=-3 u=65535 f=1.25 b=true s=\xc2\xb5 e=bad\n"
+      "[1, 2]\n[[1, 2], [3]]\n{\"a\": 1, \"b\": 2}\nowned value:7\nplain "
+      "colour\nnul:\0:end\n\n";
+  const unsigned char expected_err[] = "stderr 17\n";
+  check(out, expected_out, sizeof expected_out - 1);
+  check(err, expected_err, sizeof expected_err - 1);
+  if (fclose(out) != 0 || fclose(err) != 0 || result)
+    abort();
+  return 0;
 }

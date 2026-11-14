@@ -19,6 +19,8 @@ mkdir "$work/probe" "$work/host" "$work/deny"
 : > "$work/mehkfile"
 cp "$fixture/main.meh" "$work/probe/main.meh"
 cp "$fixture/host.meh" "$work/host/main.meh"
+cat "$fixture/process_exit.meh" >> "$work/probe/main.meh"
+cat "$fixture/process_exit.meh" >> "$work/host/main.meh"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -53,6 +55,11 @@ for pipeline in legacy local registers; do
  driver "$work/combined.o"
  printf "meh leak report: 0 object(s) never freed (0 bytes total)\n" > "$work/expected.log"
  if ! cmp "$work/expected.log" "$work/command.log"; then cat "$work/command.log" >&2; exit 1; fi
- printf 'PASS native formatting with fresh LLVM runtime: %s\n' "$pipeline"
+ printf 'PASS native formatting and process exit with fresh LLVM runtime: %s\n' "$pipeline"
 done
+printf 'fn Unsupported() { exit(1.5) }\n' > "$work/probe/main.meh"
+if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/probe/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejected.log" 2>&1; then
+ printf 'Native floating exit status was accepted\n' >&2; exit 1
+fi
+if ! grep -F 'native exit requires an integer status' "$work/rejected.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
