@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,7 +133,9 @@ static void check(FILE *file, const unsigned char *expected, size_t size) {
     abort();
   }
 }
+static void interface_controls(void);
 int64_t NativeEntry(void) {
+  interface_controls();
   tuple_read_mark = TupleObjectMark;
   tuple_observations = 0;
   int64_t tuple_result = GlobalTuples();

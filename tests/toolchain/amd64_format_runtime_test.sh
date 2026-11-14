@@ -25,6 +25,9 @@ cat "$fixture/build_metadata.meh" >> "$work/probe/main.meh"
 cat "$fixture/build_metadata.meh" >> "$work/host/main.meh"
 cat "$fixture/tuple_globals.meh" >> "$work/probe/main.meh"
 cat "$fixture/tuple_globals.meh" >> "$work/host/main.meh"
+cat "$fixture/named_interfaces.meh" >> "$work/probe/main.meh"
+cat "$fixture/named_interfaces.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -47,9 +50,9 @@ for name in context_linux_x86_64 errno_alias_linux_x86_64 bridge_alias_linux_x86
 done
 driver() {
  # A cross runner must link libm/libdl and set MEH_LEAK=1, MEHPROCS=1.
- if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$1" "$fixture/driver.c";
+ if [ -n "${AMD64_FORMAT_RUNNER:-}" ]; then run "$AMD64_FORMAT_RUNNER" "$1" "$work/driver.c";
  else
-  run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$fixture/driver.c" "$1" -lm -ldl -o "$work/check"
+  run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$work/driver.c" "$1" -lm -ldl -o "$work/check"
   run env MEHPROCS=1 MEH_LEAK=1 "$work/check"
  fi
 }
@@ -70,5 +73,8 @@ while IFS='|' read -r source diagnostic; do
 done <<'CASES'
 fn Unsupported() { exit(1.5) }|native exit requires an integer status
 mut Text:string="" mut Problem:error=nil @manual fn Unsupported() { Text,Problem="changed",nil }|native managed global updates require automatic ownership
+interface View { fn read() int64,int64 } fn Unsupported(value:borrow[View]) {}|native interface methods require automatic scalar/reference signatures with at most one result
+interface View { fn read() int64 } fn Unsupported() { values=new([]View) }|native list element type is not yet supported
+interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(value:Payload) {}|minimal record fields require scalar values or plain records
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
