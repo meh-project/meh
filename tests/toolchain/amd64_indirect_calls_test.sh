@@ -180,7 +180,7 @@ done <<'TYPED_REJECTIONS'
 fn Unsupported(callback:borrow[fn(string) string]) { callback("value") }|native callable arguments currently require scalar values
 fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require a scalar or void result
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values currently require scalar or callable host signatures
-fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|native heap class fields require scalar, class or plain record values
+fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|recursive calls require runtime stack growth
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
 extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
