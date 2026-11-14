@@ -8,7 +8,7 @@ amd64 output controls passing. Current findings are in
 
 ## Native CPU backends
 
-- Finish amd64 lowering: build metadata, remaining managed fields and collection
+- Finish amd64 lowering: `@build` values, remaining managed fields and collection
   types, callable captures/interfaces, repeated ordinary defers, managed globals
   and imported-module initialisation.
 - Complete value ownership: manual class initialisers/destructors, nullable and
