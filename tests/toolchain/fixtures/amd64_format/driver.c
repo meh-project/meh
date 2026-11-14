@@ -11,6 +11,8 @@ extern int64_t GlobalTuples(void) __asm__("formatprobe.GlobalTuples");
 extern int64_t ReferenceGlobalTuples(void) __asm__("mehfn.GlobalTuples");
 extern int64_t CallableTuples(void) __asm__("formatprobe.CallableTuples");
 extern int64_t ReferenceCallableTuples(void) __asm__("mehfn.CallableTuples");
+extern int64_t TupleWidths(void) __asm__("formatprobe.TupleWidths");
+extern int64_t ReferenceTupleWidths(void) __asm__("mehfn.TupleWidths");
 extern int64_t TupleObjectMark(void) __asm__("formatprobe.TupleObjectMark");
 extern int64_t ReferenceTupleObjectMark(void) __asm__("mehfn.TupleObjectMark");
 static int64_t (*tuple_read_mark)(void);
@@ -147,6 +149,10 @@ int64_t NativeEntry(void) {
     tuple_result = CallableTuples();
   if (!tuple_result)
     tuple_result = ReferenceCallableTuples();
+  if (!tuple_result)
+    tuple_result = TupleWidths();
+  if (!tuple_result)
+    tuple_result = ReferenceTupleWidths();
   if (tuple_result) {
     fprintf(stderr, "tuple control failed: %lld\n", (long long)tuple_result);
     abort();
