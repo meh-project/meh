@@ -43,7 +43,9 @@ cat "$fixture/string_matches.meh" >> "$work/probe/main.meh"
 cat "$fixture/string_matches.meh" >> "$work/host/main.meh"
 cat "$fixture/buffers.meh" >> "$work/probe/main.meh"
 cat "$fixture/buffers.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" > "$work/driver.c"
+cat "$fixture/any_values.meh" >> "$work/probe/main.meh"
+cat "$fixture/any_values.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -181,6 +183,10 @@ fn Unsupported(value:int64) { match value { case "wrong": {} } }|match case valu
 class MatchPayload { value:int64 } fn Unsupported(value:MatchPayload) { match value { case nil: {} } }|native value matches require scalar or string subjects
 @manual fn Unsupported() { match "value" { case "value": {} } }|native string matches require automatic ownership
 @manual fn Unsupported(value:buffer) { value.freeze() }|native buffer freeze requires automatic list ownership
+fn Unsupported() { AnyForeign(1) } extern fn AnyForeign(value:any)|native C any arguments require pair ownership lowering
+fn Unsupported() { _=AnyForeign() } extern fn AnyForeign() any|native C any results require pair ownership lowering
+class BorrowedAny { value:borrow[any] } fn Unsupported() { _=new BorrowedAny }|native owned class fields require ordinary ownership
+fn Unsupported() any,int64 { ret 1,2 }|native callable result pairs require multi-lane return storage
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
 # Keep this LLVM limitation explicit: it is not an execution pass. Native
