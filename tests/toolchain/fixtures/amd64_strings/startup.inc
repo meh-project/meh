@@ -4,9 +4,9 @@ extern uint64_t StartupValues(void) __asm__("strings.StartupValues");
 extern void StartupClear(void) __asm__("strings.StartupClear");
 static unsigned startup_events;
 void StartupStep(int64_t value) {
-  const int64_t order[] = {11, 23, 29};
-  const unsigned allocated[] = {4, 9, 10};
-  if (startup_events >= 3 || value != order[startup_events] ||
+  const int64_t order[] = {11, 23, 29, 41};
+  const unsigned allocated[] = {4, 9, 10, 11};
+  if (startup_events >= 4 || value != order[startup_events] ||
       count != allocated[startup_events] || freed || StartupNumber() != 68 ||
       StartupFirstRead() != (startup_events ? 11 : 0))
     fail("global constructor order/publication");
@@ -14,9 +14,9 @@ void StartupStep(int64_t value) {
   CLOBBER();
 }
 static void startup_controls(void) {
-  if (startup_events != 3)
+  if (startup_events != 4)
     fail("constructors must run before C main, including unread values");
-  if (count != 10 || freed)
+  if (count != 12 || freed)
     fail("global constructor allocation parity");
   uint64_t result = StartupValues();
   if (result) {
@@ -24,7 +24,7 @@ static void startup_controls(void) {
     fail("global constructor values");
   }
   StartupClear();
-  if (count != 10 || freed != count || startup_events != 3)
+  if (count != 12 || freed != count || startup_events != 4)
     fail("global constructor lifetime");
   for (unsigned i = 0; i < count; ++i)
     free(blocks[i]);
