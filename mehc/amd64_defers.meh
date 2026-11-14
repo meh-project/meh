@@ -1,0 +1,109 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc amd64
+
+// Activation belongs to a registration site; values remain in their analysed
+// binding homes until cleanup. Repeated ordinary sites are lowered by analysis
+// to its existing dynamic callback stack.
+class AMD64DeferredStatement
+{
+	node:syntax.Node
+	loop:syntax.Node
+	slot:int64
+	registered:bool
+}
+
+extend class AMD64LeafCode
+{
+	// Keep the original lexical release when registration is not reached.
+	// A reached site holds the binding home, rather than a snapshot of its value.
+	fn planDeferredOwner(identity:int64,owner:int64,scope:int64)
+	{
+		if self.heap.deferSlot==0
+		{
+			if self.heap.deferOwners[identity]!=0
+			{ self.heap.deferOwners[identity]=self.heap.common(self.heap.deferOwners[identity],scope) }
+			ret
+		}
+		if !self.heap.deferVisible[identity] { ret }
+		if self.heap.deferOwners[identity]==0 and self.heap.common(owner,scope)!=owner
+		{ self.heap.deferOwners[identity]=owner; self.heap.deferFlags[identity]=new([]int64) }
+		if self.heap.deferOwners[identity]==0 { ret }
+		for slot=self.heap.deferFlags[identity] { if slot==self.heap.deferSlot { ret } }
+		append(self.heap.deferFlags[identity],self.heap.deferSlot)
+	}
+	fn prepareDefers(nodes:[]syntax.Node,loop:syntax.Node)
+	{
+		for n=nodes
+		{
+			if n.kind==syntax.N.Function or n.kind==syntax.N.Method or n.kind==syntax.N.Lambda { continue }
+			if n.kind==syntax.N.Defer
+			{
+				if len(n.parts)!=1 { self.fail(n,"defer requires one analysed statement"); ret }
+				if n.flag and loop==nil { self.fail(n,"defer each requires an enclosing loop"); ret }
+				if !n.flag and loop!=nil { self.fail(n,"repeated ordinary defers require native dynamic callback storage"); ret }
+				if self.homeCount>=self.frameWordLimit() { self.fail(n,"defer exceeds the scalar frame bound"); ret }
+				entry=new AMD64DeferredStatement; entry.node=n
+				if n.flag { entry.loop=loop }
+				self.homeCount+=1; entry.slot=self.homeCount
+				append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
+				append(self.defers,entry); continue
+			}
+			inner=loop; if n.kind==syntax.N.For { inner=n }
+			self.prepareDefers(n.parts,inner); self.prepareDefers(n.extra,inner)
+			self.prepareDefers(n.more,inner); self.prepareDefers(n.tail,inner)
+		}
+	}
+	fn initialiseDefers(loop:syntax.Node)
+	{
+		for entry=self.defers
+		{
+			if loop!=nil and entry.loop!=loop { continue }
+			self.immediate(0,0); self.frameMemory(amd64.MOVStore,-8*entry.slot,0)
+		}
+	}
+	fn registerDefer(n:syntax.Node)
+	{
+		for entry=self.defers
+		{
+			if entry.node!=n { continue }
+			entry.registered=true; self.immediate(0,1); self.frameMemory(amd64.MOVStore,-8*entry.slot,0); ret
+		}
+		self.fail(n,"defer registration was not collected")
+	}
+	fn emitDeferred(entry:AMD64DeferredStatement)
+	{
+		if !entry.registered { ret }
+		skip=self.label(); self.frameMemory(amd64.MOVLoad,-8*entry.slot,0)
+		self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,skip)
+		self.immediate(0,0); self.frameMemory(amd64.MOVStore,-8*entry.slot,0)
+		// A return in the deferred body must not emit this same body recursively.
+		entry.registered=false; self.statements(entry.node.parts); entry.registered=true
+		self.mark(skip)
+	}
+	fn emitIterationDefers(loop:syntax.Node)
+	{
+		for i=len(self.defers)-1; i>=0; i-=1
+		{ if self.defers[i].loop==loop and loop!=nil { self.emitDeferred(self.defers[i]) } }
+	}
+	fn emitReturnDefers()
+	{
+		// Innermost active iterations leave before function-return cleanup.
+		for i=len(self.defers)-1; i>=0; i-=1
+		{ if self.defers[i].loop!=nil { self.emitDeferred(self.defers[i]) } }
+		for i=len(self.defers)-1; i>=0; i-=1
+		{ if self.defers[i].loop==nil { self.emitDeferred(self.defers[i]) } }
+	}
+	fn isIterationBody(nodes:[]syntax.Node) bool
+	{
+		ret self.deferLoop!=nil and len(nodes)>0 and len(self.deferLoop.tail)>0 and nodes[0]==self.deferLoop.tail[0]
+	}
+	fn finishStatementDefers(nodes:[]syntax.Node,ended:bool)
+	{
+		if ended or len(nodes)==0 { ret }
+		if self.isIterationBody(nodes) { self.emitIterationDefers(self.deferLoop) }
+		body=self.currentFunction.node.tail
+		if len(body)>0 and nodes[0]==body[0] { self.emitReturnDefers() }
+	}
+}

@@ -739,6 +739,7 @@ static void string_list_controls(void);
 static void scalar_constant_controls(void);
 static void argv_controls(void);
 static void format_abi_controls(void);
+static void defer_controls(void);
 int main(void) {
   startup_controls();
   for (unsigned i = 0; i < 32; i++) {
@@ -769,6 +770,7 @@ int main(void) {
     conversions();
     argv_controls();
     format_abi_controls();
+    defer_controls();
     scalar_list_controls();
     map_controls();
     global_text_controls();

@@ -92,8 +92,11 @@ printf 'extern fn foreign(a:int64) int64\nfn Exported(a:int64) int64 { unsafe { 
 reject 'foreign calls require freestanding basic or minimal mode'
 printf 'fn Exported(a:string) string { ret a }\n' > "$tmp/main.meh"
 reject 'parameter requires a supported scalar type'
-printf 'fn Exported(a:int64) int64 { defer { _ = a }; ret a }\n' > "$tmp/main.meh"
-reject 'unsupported statement'
+cp "$root/tests/toolchain/fixtures/amd64_leaf/defer.meh" "$tmp/main.meh"
+case "$(uname -s):$(uname -m)" in
+	Darwin:*) native darwin/amd64; run /usr/bin/clang -arch x86_64 "$root/tests/toolchain/fixtures/amd64_leaf/defer.c" "$tmp/leaf.o" -o "$tmp/defer"; execute "$tmp/defer" ;;
+	Linux:x86_64) native linux/amd64; run "${CC:-cc}" "$root/tests/toolchain/fixtures/amd64_leaf/defer.c" "$tmp/leaf.o" -o "$tmp/defer"; execute "$tmp/defer" ;;
+esac
 {
 	printf 'fn Exported() int64 {\n'
 	leaf_local=0
