@@ -7,6 +7,33 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern int64_t Run(void) __asm__("formatprobe.Run");
+extern int64_t MetadataCheck(void) __asm__("formatprobe.MetadataCheck");
+extern int64_t ReferenceMetadataCheck(void) __asm__("mehfn.MetadataCheck");
+extern _Bool
+MetadataShadowCheck(void) __asm__("formatprobe.MetadataShadowCheck");
+extern _Bool
+ReferenceMetadataShadowCheck(void) __asm__("mehfn.MetadataShadowCheck");
+struct metadata_text {
+  int32_t references;
+  const unsigned char *data;
+  uint64_t capacity, length;
+};
+extern const struct metadata_text *
+MetadataVersion(void) __asm__("formatprobe.MetadataVersion");
+extern const struct metadata_text *
+ReferenceMetadataVersion(void) __asm__("mehfn.MetadataVersion");
+static void metadata_controls(void) {
+  if (MetadataCheck() || ReferenceMetadataCheck() || !MetadataShadowCheck() ||
+      !ReferenceMetadataShadowCheck())
+    abort();
+  const struct metadata_text *native = MetadataVersion(),
+                             *reference = ReferenceMetadataVersion();
+  if (!native || !reference || native->references != INT32_MAX ||
+      reference->references != INT32_MAX || !native->length ||
+      native->length != reference->length ||
+      memcmp(native->data, reference->data, native->length))
+    abort();
+}
 extern void ExitStatus(int64_t) __asm__("formatprobe.ProcessExitStatus");
 extern void ExitUnsigned(int64_t) __asm__("formatprobe.ProcessExitUnsigned");
 extern void
@@ -91,6 +118,7 @@ static void check(FILE *file, const unsigned char *expected, size_t size) {
   }
 }
 int64_t NativeEntry(void) {
+  metadata_controls();
   exit_controls();
   FILE *out = tmpfile(), *err = tmpfile();
   int saved_out = dup(1), saved_err = dup(2);
