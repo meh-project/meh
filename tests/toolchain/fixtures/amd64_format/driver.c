@@ -235,6 +235,7 @@ static void interface_controls(void);
 static void tuple_interface_controls(void);
 static void managed_map_controls(void);
 static void runtime_intrinsic_controls(void);
+static void runtime_environment_controls(void);
 int64_t NativeEntry(void) {
   if (TupleBranchReturns() || ReferenceTupleBranchReturns() ||
       TupleInterfaceIO() || ReferenceTupleInterfaceIO())
@@ -243,6 +244,7 @@ int64_t NativeEntry(void) {
     abort();
   program_name_controls();
   runtime_intrinsic_controls();
+  runtime_environment_controls();
   int64_t (*matches[])(void) = {
       ResultMatchControls,    ReferenceResultMatchControls,
       ResultMatchCollections, ReferenceResultMatchCollections,
