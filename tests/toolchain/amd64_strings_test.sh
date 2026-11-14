@@ -10,10 +10,12 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_strings"
-cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" "$fixture/owned_maps.inc" "$fixture/weak_fields.inc" "$fixture/literal_capacity.inc" "$fixture/callable_fields.inc" "$fixture/managed_callables.inc" > "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" "$fixture/owned_maps.inc" "$fixture/weak_fields.inc" "$fixture/literal_capacity.inc" "$fixture/callable_fields.inc" "$fixture/managed_callables.inc" "$fixture/argv.inc" > "$work/driver.c"
 mkdir "$work/project" "$work/deny"
 : > "$work/mehkfile"
-cat "$fixture/main.meh" "$fixture/startup.meh" "$fixture/owned_maps.meh" "$fixture/weak_fields.meh" "$fixture/literal_capacity.meh" "$fixture/callable_fields.meh" "$fixture/managed_callables.meh" > "$work/main.meh"
+cat "$fixture/main.meh" "$fixture/startup.meh" "$fixture/owned_maps.meh" "$fixture/weak_fields.meh" "$fixture/literal_capacity.meh" "$fixture/callable_fields.meh" "$fixture/managed_callables.meh" "$fixture/argv.meh" > "$work/main.meh"
+run ruby "$fixture/native_argv.rb" "$stdlib" "$work/argv-provider.inc"
+cat "$work/argv-provider.inc" >> "$work/main.meh"
 cat > "$work/deny/blocked" <<'DENY'
 #!/bin/sh
 printf '%s\n' "$0" >> "$AMD64_STRING_TOOL_LOG"
@@ -95,7 +97,7 @@ cp "$fixture/reference.meh" "$work/project/main.meh"
 run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
 opt=${LLVM_OPT:-opt}; llc=${LLVM_LLC:-llc}
-roots=mehfn.ManagedFunctionAuto,mehfn.ManagedFunctionManual,mehfn.ManagedClassBorrow,mehfn.ManagedClassTake,mehfn.ManagedCallbacks,mehfn.ManagedInvoke,mehfn.ManagedBorrow,mehfn.ManagedTemporary,mehfn.ManagedStack,mehfn.CallableFresh,mehfn.CallableDrop,mehfn.CallableSet,mehfn.CallableClear,mehfn.CallableInvoke,mehfn.CallableFields,mehfn.LiteralNumbers,mehfn.WeakFreshOwner,mehfn.WeakFreshTarget,mehfn.WeakDropOwner,mehfn.WeakDropTarget,mehfn.WeakSet,mehfn.WeakView,mehfn.WeakFreshSelf,mehfn.WeakDropSelf,mehfn.WeakCase,mehfn.OwnedMapFields,mehfn.MapFieldFresh,mehfn.MapFieldDrop,mehfn.MapFieldView,mehfn.MapFieldSet,mehfn.StartupNumber,mehfn.StartupFirstRead,mehfn.StartupValues,mehfn.StartupClear,mehfn.GlobalTextValues,mehfn.GlobalTextGet,mehfn.GlobalTextSet,mehfn.GlobalErrorGet,mehfn.GlobalErrorSet,mehfn.GlobalStaticGet,mehfn.MapLoops,mehfn.MapBorrowed,mehfn.MapForeign,mehfn.MapFloat,mehfn.MapWidths,mehfn.Maps,mehfn.MapFresh,mehfn.MapEcho,mehfn.MapLookup,mehfn.GlobalLists,mehfn.GlobalListSet,mehfn.GlobalListGet,mehfn.GlobalListClear,mehfn.ConstantBoolean,mehfn.RuneValue,mehfn.ConstantUnsigned,mehfn.ConstantSigned,mehfn.ConstantFloat,mehfn.NewBytes,mehfn.StringBytes,mehfn.BytesString,mehfn.BytesRangeString,mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
+roots=mehfn.ArgCount,mehfn.ArgAt,mehfn.ArgValues,mehfn.ArgSnapshot,mehfn.ArgShadow,mehfn.ArgDiscard,mehfn.ArgDrop,mehfn.NativeSetArgs,mehfn.NativeStartupArgv,mehfn.ManagedFunctionAuto,mehfn.ManagedFunctionManual,mehfn.ManagedClassBorrow,mehfn.ManagedClassTake,mehfn.ManagedCallbacks,mehfn.ManagedInvoke,mehfn.ManagedBorrow,mehfn.ManagedTemporary,mehfn.ManagedStack,mehfn.CallableFresh,mehfn.CallableDrop,mehfn.CallableSet,mehfn.CallableClear,mehfn.CallableInvoke,mehfn.CallableFields,mehfn.LiteralNumbers,mehfn.WeakFreshOwner,mehfn.WeakFreshTarget,mehfn.WeakDropOwner,mehfn.WeakDropTarget,mehfn.WeakSet,mehfn.WeakView,mehfn.WeakFreshSelf,mehfn.WeakDropSelf,mehfn.WeakCase,mehfn.OwnedMapFields,mehfn.MapFieldFresh,mehfn.MapFieldDrop,mehfn.MapFieldView,mehfn.MapFieldSet,mehfn.StartupNumber,mehfn.StartupFirstRead,mehfn.StartupValues,mehfn.StartupClear,mehfn.GlobalTextValues,mehfn.GlobalTextGet,mehfn.GlobalTextSet,mehfn.GlobalErrorGet,mehfn.GlobalErrorSet,mehfn.GlobalStaticGet,mehfn.MapLoops,mehfn.MapBorrowed,mehfn.MapForeign,mehfn.MapFloat,mehfn.MapWidths,mehfn.Maps,mehfn.MapFresh,mehfn.MapEcho,mehfn.MapLookup,mehfn.GlobalLists,mehfn.GlobalListSet,mehfn.GlobalListGet,mehfn.GlobalListClear,mehfn.ConstantBoolean,mehfn.RuneValue,mehfn.ConstantUnsigned,mehfn.ConstantSigned,mehfn.ConstantFloat,mehfn.NewBytes,mehfn.StringBytes,mehfn.BytesString,mehfn.BytesRangeString,mehfn.ScalarSlice,mehfn.ByteSlice,mehfn.ManagedLists,mehfn.StringLists,mehfn.StringListAt,mehfn.ErrorListAt,mehfn.StringListEcho,mehfn.StringListPair,mehfn.ByteLists,mehfn.ByteNew,mehfn.ByteLiteral,mehfn.ByteEcho,mehfn.ByteAt,mehfn.ByteSet,mehfn.ByteAppend,mehfn.BytePair,mehfn.ScalarListFloatAt,mehfn.ScalarLists,mehfn.ScalarListDefault,mehfn.ScalarListEcho,mehfn.ScalarListAt,mehfn.ScalarListPair,mehfn.BorrowedReceivers,mehfn.NilBorrowedMethod,mehfn.FallibleConstructors,mehfn.Errors,mehfn.ErrorDefault,mehfn.ErrorEcho,mehfn.ErrorPair,mehfn.ErrorText,mehfn.Destructors,mehfn.Constructors,mehfn.Methods,mehfn.NilMethod,mehfn.Run,mehfn.Literal,mehfn.Echo,mehfn.Borrow,mehfn.Join,mehfn.Length,mehfn.Byte,mehfn.Foreign,mehfn.Forward,mehfn.Constant,mehfn.Default,mehfn.Project,mehfn.Snapshot,mehfn.Pair,mehfn.Move,mehfn.Range,mehfn.From,mehfn.Until,mehfn.All,mehfn.SliceTemporary,mehfn.SliceSnapshot,mehfn.Mutation,mehfn.Chain,mehfn.Prepend,mehfn.ChainSnapshot,mehfn.PrefixSnapshot,mehfn.PrependCase,mehfn.FieldUpdates,mehfn.SignedText,mehfn.UnsignedText,mehfn.NarrowText,mehfn.ByteText,mehfn.FloatText,mehfn.RoundedText,mehfn.BoolText,mehfn.IdentityText,mehfn.ConversionLifetime
 run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list="$roots" "$work/reference.ll" -o "$work/reference.bc"
 sed 's/strings[.]/mehfn./g' "$work/driver.c" > "$work/reference-driver.c"
 for level in 0 2; do
@@ -104,4 +106,65 @@ for level in 0 2; do
  run "$llc" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
  driver "$work/reference.o" "$work/reference-driver.c"
 done
+# Check module globals, constants and functions with the builtin's name.
+mkdir "$work/shadow"
+cat > "$work/shadow-driver.c" <<'C'
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+extern void ShadowClear(void) __asm__("argvshadow.ShadowClear");
+extern int64_t Shadow(void) __asm__("argvshadow.Shadow");
+void shadow_retain(uintptr_t value) __asm__("mehfn.listRetain");
+void shadow_release(uintptr_t value,uintptr_t callback) __asm__("mehfn.listRelease");
+void shadow_string(uintptr_t value) __asm__("mehfn.strRelease");
+struct shadow_list { int32_t refs; int64_t length,capacity; uintptr_t *items; };
+static unsigned shadow_live;
+uintptr_t shadow_new(int64_t count,uintptr_t items) __asm__("mehfn.listNew");
+void shadow_grow(uintptr_t address,int64_t length) __asm__("mehfn.listGrow");
+uintptr_t shadow_new(int64_t count,uintptr_t items) {
+ struct shadow_list *p=calloc(1,sizeof *p); if(!p) abort();
+ p->refs=1; p->length=p->capacity=count; p->items=(void *)items; ++shadow_live; return (uintptr_t)p;
+}
+void shadow_grow(uintptr_t address,int64_t length) {
+ struct shadow_list *p=(void *)address; int64_t capacity=p->capacity ? p->capacity*2 : 4;
+ while(capacity<=length) capacity*=2;
+ p->items=realloc(p->items,(size_t)capacity*8); if(!p->items) abort(); p->capacity=capacity;
+}
+void shadow_retain(uintptr_t value) {
+ if(value && *(int32_t *)value!=INT32_MAX) { if(*(int32_t *)value<=0) abort(); ++*(int32_t *)value; }
+}
+void shadow_release(uintptr_t value,uintptr_t callback) {
+ if(!value || *(int32_t *)value==INT32_MAX) return;
+ struct shadow_list *p=(void *)value; if(p->refs<=0) abort();
+ if(--p->refs==0) {
+  for(int64_t i=0;callback && i<p->length;++i) ((void (*)(uintptr_t))callback)(p->items[i]);
+  free(p->items); free(p); if(!shadow_live) abort(); --shadow_live;
+ }
+}
+void shadow_string(uintptr_t value) { if(value && *(int32_t *)value!=INT32_MAX) abort(); }
+int main(void) { if(Shadow()!=EXPECTED) abort(); ShadowClear(); if(shadow_live) abort(); return 0; }
+C
+while IFS='|' read -r expected source; do
+ printf '@mod argvshadow\n%s\n' "$source" > "$work/shadow/main.meh"
+ printf '#define EXPECTED %s\n' "$expected" > "$work/shadow.c"
+ cat "$work/shadow-driver.c" >> "$work/shadow.c"
+ for pipeline in legacy local registers; do
+  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/shadow/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/argvshadow.o"
+  driver "$work/argvshadow.o" "$work/shadow.c"
+ done
+ run "$work/reference" "$work/shadow/main.meh" "$stdlib" "$work/shadow.ll" argvshadow
+ run "$opt" --passes=internalize,globaldce,verify --internalize-public-api-list=argvshadow.Shadow,argvshadow.ShadowClear "$work/shadow.ll" -o "$work/shadow.bc"
+ cp "$work/shadow.c" "$work/shadow-reference.c"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "$opt" "--passes=$passes" "$work/shadow.bc" -o "$work/shadow-optimised.bc"
+  run "$llc" -O"$level" -filetype=obj -relocation-model=pic "$work/shadow-optimised.bc" -o "$work/shadow-reference.o"
+  driver "$work/shadow-reference.o" "$work/shadow-reference.c"
+ done
+done <<'CASES'
+1|mut argv:[]string=["global"] fn Shadow() int64 { ret len(argv) } fn ShadowClear() { argv=nil }
+73|const argv:int64=73 fn Shadow() int64 { ret argv } fn ShadowClear() {}
+41|fn argv() int64 { ret 41 } fn Shadow() int64 { ret argv() } fn ShadowClear() {}
+CASES
+[ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 printf 'Native amd64 strings: ownership, fields, operations, C buffers and tuples pass with LLVM O0/O2 controls\n'

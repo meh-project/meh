@@ -737,6 +737,7 @@ extern struct pair
 StringListPair(struct scalar_list *) __asm__("strings.StringListPair");
 static void string_list_controls(void);
 static void scalar_constant_controls(void);
+static void argv_controls(void);
 int main(void) {
   startup_controls();
   for (unsigned i = 0; i < 32; i++) {
@@ -765,6 +766,7 @@ int main(void) {
     str_release((uintptr_t)snapshot);
     str_release((uintptr_t)moved);
     conversions();
+    argv_controls();
     scalar_list_controls();
     map_controls();
     global_text_controls();
