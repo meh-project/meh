@@ -5,6 +5,7 @@
 
 static unsigned allocations, frees, retains, releases, allocated_bytes;
 static int64_t expected_global = -1;
+static void callable_global_destroy(uintptr_t p);
 extern int64_t GlobalRead(void) __asm__("callbacks.GlobalRead");
 extern void GlobalSet(int64_t) __asm__("callbacks.GlobalSet");
 extern void GlobalClear(void) __asm__("callbacks.GlobalClear");
@@ -55,6 +56,7 @@ void release(uintptr_t p, void (*drop)(uintptr_t)) {
 }
 void destroy(uintptr_t p) __asm__("mehfn.runtimeRawFree");
 void destroy(uintptr_t p) {
+  callable_global_destroy(p);
   if (expected_global >= 0)
     require(GlobalRead() == expected_global,
             "publish before destructor re-entry");
@@ -103,6 +105,13 @@ DECLARE(GlobalLifetime);
 DECLARE(GlobalAlias);
 DECLARE(GlobalShadow);
 DECLARE(GlobalReentry);
+DECLARE(GlobalCallableLifetime);
+DECLARE(GlobalCallableAlias);
+DECLARE(GlobalCallableShare);
+DECLARE(GlobalCallableReturn);
+DECLARE(GlobalCallableShadow);
+DECLARE(GlobalCallableCapture);
+DECLARE(GlobalCallableReplacement);
 extern int64_t Branch(bool) __asm__("callbacks.Branch");
 struct test {
   const char *name;
@@ -118,6 +127,34 @@ struct callable {
   uintptr_t data;
   const struct table *table;
 };
+extern struct callable GlobalCallbackGet(void)
+    __asm__("callbacks.GlobalCallbackGet");
+extern void GlobalCallbackSet(struct callable)
+    __asm__("callbacks.GlobalCallbackSet");
+extern void GlobalCallbackClear(void) __asm__("callbacks.GlobalCallbackClear");
+extern int64_t GlobalCallbackRead(int64_t)
+    __asm__("callbacks.GlobalCallbackRead");
+static uintptr_t watched_callable;
+static struct callable expected_callable;
+static void callable_global_destroy(uintptr_t p) {
+  if (!watched_callable || watched_callable != p)
+    return;
+  watched_callable = 0;
+  struct callable current = GlobalCallbackGet();
+  require(current.data == expected_callable.data &&
+              current.table == expected_callable.table,
+          "publish both callable lanes before destructor re-entry");
+  release(current.data, current.table->drop);
+}
+static void c_callable_drop(uintptr_t p) { destroy(p); }
+static int64_t c_callable_invoke(uintptr_t p, int64_t value) {
+  require(*(int32_t *)p >= 2, "global C callable dispatch hold");
+  release(p, c_callable_drop);
+  CLOBBER();
+  return value + 5;
+}
+static const struct table c_callable_table = {
+    c_callable_drop, c_callable_invoke, NULL};
 struct string {
   int32_t refs;
   const unsigned char *data;
@@ -131,6 +168,9 @@ extern struct callable Stacked(int64_t, int64_t, int64_t, int64_t, int64_t,
                                int64_t) __asm__("callbacks.Stacked");
 int main(void) {
   require(GlobalRead() == 0, "cold nil global storage");
+  struct callable cold = GlobalCallbackGet();
+  require(!cold.data && !cold.table && GlobalCallbackRead(40) == 0,
+          "cold canonical nil callable global");
   const struct test tests[] = {
       {"local", Local, 1, 0},
       {"alias", Alias, 1, 0},
@@ -161,7 +201,14 @@ int main(void) {
       {"global lifetime", GlobalLifetime, 1, 16},
       {"global alias", GlobalAlias, 1, 16},
       {"global shadow", GlobalShadow, 2, 32},
-      {"global re-entry", GlobalReentry, 2, 32}};
+      {"global re-entry", GlobalReentry, 2, 32},
+      {"global callable lifetime", GlobalCallableLifetime, 1, 4},
+      {"global callable alias", GlobalCallableAlias, 1, 4},
+      {"global callable share", GlobalCallableShare, 1, 4},
+      {"global callable result", GlobalCallableReturn, 1, 4},
+      {"global callable shadow", GlobalCallableShadow, 2, 8},
+      {"global callable capture", GlobalCallableCapture, 2, 32},
+      {"global callable replacement", GlobalCallableReplacement, 2, 8}};
   for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
     allocations = frees = retains = releases = allocated_bytes = 0;
     expected_global = -1;
@@ -184,6 +231,31 @@ int main(void) {
   GlobalClear();
   require(frees == 1 && releases == retains + 1 && GlobalRead() == 0,
           "C clears global owner");
+  allocations = frees = retains = releases = allocated_bytes = 0;
+  struct callable old = Maker();
+  struct callable next = {allocate(4), &c_callable_table};
+  GlobalCallbackSet(old);
+  require(*(int32_t *)old.data == 2, "borrowed global callable store");
+  release(old.data, old.table->drop);
+  watched_callable = old.data;
+  expected_callable = next;
+  GlobalCallbackSet(next);
+  require(!watched_callable && frees == 1 && *(int32_t *)next.data == 2,
+          "global callable replacement ownership");
+  struct callable view = GlobalCallbackGet();
+  require(view.data == next.data && view.table == next.table &&
+              *(int32_t *)next.data == 3,
+          "owned callable global result");
+  release(view.data, view.table->drop);
+  require(GlobalCallbackRead(37) == 42 && *(int32_t *)next.data == 2,
+          "C callable stored in global");
+  GlobalCallbackClear();
+  cold = GlobalCallbackGet();
+  require(!cold.data && !cold.table && *(int32_t *)next.data == 1,
+          "clear both callable lanes");
+  release(next.data, next.table->drop);
+  require(allocations == 2 && frees == 2 && releases == retains + 2,
+          "C callable global balanced ownership");
   for (unsigned flag = 0; flag < 2; ++flag) {
     allocations = frees = retains = releases = allocated_bytes = 0;
     require(Branch(flag) == 42, "branch result");
