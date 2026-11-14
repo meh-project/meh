@@ -47,7 +47,8 @@ trials until native providers and compiler self-hosting pass their gates.
   beyond class/list/map/callable initialisers and static string/error values.
   Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete managed/indirect recursion,
-  owned-type cleanup graphs and precise frame roots beyond checked scalar call graphs.
+  owned-type cleanup graphs and precise frame roots beyond checked scalar and
+  flat borrowed-class call graphs.
   Retain explicit LLVM reference builds and the same
   foreign-source/platform-tool allowances as ARM64. Scalar-object speed alone
   does not satisfy this goal.
@@ -67,7 +68,8 @@ trials until native providers and compiler self-hosting pass their gates.
   enabling their direct or nested result layouts. Retain the explicit analysis
   rejection until independent lifetime controls pass; see the
   [plain-result ABI audit](../meh-docs/compiler-status.md).
-- Extend checked amd64 scalar recursion to managed, addressable, large and foreign/indirect frames,
+- Extend checked amd64 recursion beyond scalar and flat borrowed-class frames to
+  owned managed values, addressable, large and foreign/indirect frames,
   general argument/result ABIs, aggregates, ownership, cancellation and coroutine
   growth/suspension. Complete runtime/library ABIs.
 - Extend structured ARM64 emission to Linux/BSD and existing Ennui/freestanding

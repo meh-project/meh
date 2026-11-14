@@ -12,6 +12,26 @@ extern uint64_t BitRecur(int64_t, uint64_t) __asm__(PREFIX "BitRecur");
 extern int64_t MutualA(int64_t) __asm__(PREFIX "MutualA");
 extern uint64_t run_moving(uint64_t, uint64_t, uint64_t);
 uintptr_t moving_top, host_sp, moving_depth, moving_bait, moving_mode;
+#ifdef FRAME_ROOTS_CONTROL
+#include <sys/wait.h>
+#include <unistd.h>
+struct root_cell { int32_t refs; int64_t value; uint64_t bits; };
+_Static_assert(sizeof(struct root_cell) == 24, "root cell runtime layout");
+extern uint64_t Borrowed(int64_t, struct root_cell *, uint64_t) __asm__(PREFIX "Borrowed");
+extern uint64_t BorrowedStack(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+                             struct root_cell *,int64_t,uint64_t) __asm__(PREFIX "BorrowedStack");
+extern double BorrowedFloat(int64_t,struct root_cell *,double,double) __asm__(PREFIX "BorrowedFloat");
+#ifndef LLVM_CONTROL
+static uint64_t coro[(CORO_SIZE+7)/8], exec[(EXEC_SIZE+7)/8];
+#endif
+static uintptr_t current_coro;
+uintptr_t moving_cell;
+uintptr_t meh_stack_limit(void);
+uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return current_coro; }
+extern void RootRelocate(uint64_t,uint64_t,int64_t) __asm__("rootabi.RootRelocate");
+void root_nil(uint64_t file, int64_t line) __asm__("mehfn.nilDeref");
+void root_nil(uint64_t file, int64_t line) { (void)file; (void)line; _Exit(74); }
+#endif
 static unsigned char emergency[262144] __attribute__((aligned(16)));
 static unsigned char *active;
 static size_t capacity;
@@ -62,14 +82,32 @@ uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
 		*(uintptr_t *)(fp + delta) = parent ? parent + delta : 0;
 		fp = parent;
 	}
+#if defined(FRAME_ROOTS_CONTROL) && !defined(LLVM_CONTROL)
+	RootRelocate(entry,moving_top,delta);
+#endif
+	// Keep the stale-pointer control observable even when the C optimiser
+	// removes ordinary stores immediately preceding free().
+	volatile unsigned char *retired = active;
+	for (size_t i=0; i<capacity; ++i) retired[i]=0xA5;
 	free(active);
 	active = next; capacity = next_capacity; moving_top = next_top;
+#ifdef FRAME_ROOTS_CONTROL
+	moving_cell = moving_top - 32;
+#endif
 	limit = moved - 2048;
 	if (++migrations > 128) fail("excessive migrations");
 	return moved;
 }
 static int64_t expected(int64_t n) { return 34 + 34*n + n*(n+1)/2; }
 int main(void) {
+#ifdef FRAME_ROOTS_CONTROL
+	pid_t child = fork();
+	if (child < 0) fail("fork");
+	if (!child) { (void)Borrowed(0,NULL,0); _Exit(79); }
+	int status = 0;
+	if (waitpid(child,&status,0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 74)
+		fail("borrowed nil diagnostic C boundary");
+#endif
 	const int64_t depths[] = {0,1,3,40,160};
 	for (unsigned i = 0; i < sizeof depths / sizeof depths[0]; ++i) {
 		int64_t n = depths[i];
@@ -80,19 +118,46 @@ int main(void) {
 			        (long long)n, (long long)value, (long long)expected(n), (long long)mutual, (unsigned long long)bits);
 			fail("ordinary GP/FP/stack recursion");
 		}
+#ifdef FRAME_ROOTS_CONTROL
+		struct root_cell node = {INT32_MAX,11,UINT64_C(0x8123456789abcdef)};
+		uint64_t wanted = node.bits + 11*(n+1);
+		if (Borrowed(n,&node,node.bits) != wanted ||
+		    BorrowedStack(1,2,3,4,5,6,&node,n,node.bits) != wanted+21 ||
+		    BorrowedFloat(n,&node,0.5,1.25) != 12.75+14*n || node.refs!=INT32_MAX)
+			fail("borrowed pointer/stack argument ABI");
+#endif
 	}
 #ifndef LLVM_CONTROL
 	if (!queries) fail("missing stack checks");
-	for (unsigned mode = 0; mode < 2; ++mode) {
+	unsigned modes = 2;
+#ifdef FRAME_ROOTS_CONTROL
+	modes = 5;
+#endif
+	for (unsigned mode = 0; mode < modes; ++mode) {
 		capacity = 65536; active = malloc(capacity);
 		if (!active) fail("initial stack allocation");
 		moving_top = (uintptr_t)active + capacity;
 		uintptr_t bait = moving_top - 128;
+#ifdef FRAME_ROOTS_CONTROL
+		memset(coro,0,sizeof coro); memset(exec,0,sizeof exec);
+		coro[0] = (uintptr_t)exec; current_coro = (uintptr_t)coro;
+		moving_cell = moving_top - 32;
+		*(struct root_cell *)moving_cell = (struct root_cell){INT32_MAX,11,bait};
+#endif
 		// The second case enters below the logical limit, exercising the
 		// unsigned subtraction's borrow path before any user body executes.
 		limit = moving_top - (mode ? 16 : 2048); migrations = 0;
 		uint64_t result = run_moving(160,bait,mode);
-		if (result != (mode ? bait : (uint64_t)expected(160)) || migrations < 2)
+		uint64_t wanted = mode ? bait : (uint64_t)expected(160);
+#ifdef FRAME_ROOTS_CONTROL
+		if (mode>=2) wanted = bait+11*161+(mode==3 ? 21 : 0);
+		if (mode==4) { double fp = 12.75+14*160; memcpy(&wanted,&fp,sizeof wanted); }
+		if (exec[ROOT_OFFSET/8]) fail("unbalanced frame root chain");
+		if (((struct root_cell *)moving_cell)->bits!=bait || ((struct root_cell *)moving_cell)->refs!=INT32_MAX)
+			fail("numeric payload relocation or borrowed ownership");
+		current_coro=0;
+#endif
+		if (result != wanted || migrations < 2)
 			fail("moved frames/arguments or numeric address lookalike");
 		free(active); active = NULL; limit = 0;
 	}
