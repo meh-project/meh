@@ -2,10 +2,12 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 extern int64_t Run(void) __asm__("formatprobe.Run");
 extern int64_t GlobalTuples(void) __asm__("formatprobe.GlobalTuples");
@@ -62,8 +64,9 @@ extern void
 ReferenceExitExpression(int64_t) __asm__("mehfn.ProcessExitExpression");
 extern void ReferenceExitEffect(int64_t) __asm__("mehfn.ProcessExitEffect");
 extern int64_t ReferenceExitShadow(void) __asm__("mehfn.ProcessExitShadow");
-static void process_exit(void (*action)(int64_t), int64_t value,
-                         unsigned status, const char *expected) {
+static void process_control(void (*action)(int64_t), int64_t value,
+                            unsigned status, const char *expected,
+                            int descriptor, int expected_signal, _Bool prefix) {
   int pipefd[2];
   if (pipe(pipefd) != 0 || fflush(NULL) != 0)
     abort();
@@ -71,15 +74,20 @@ static void process_exit(void (*action)(int64_t), int64_t value,
   if (child < 0)
     abort();
   if (child == 0) {
+    if (expected_signal) {
+      const struct rlimit limit = {0, 0};
+      if (setrlimit(RLIMIT_CORE, &limit) != 0)
+        _exit(223);
+    }
     close(pipefd[0]);
-    if (dup2(pipefd[1], 1) < 0)
+    if (dup2(pipefd[1], descriptor) < 0)
       _exit(221);
     close(pipefd[1]);
     action(value);
     _exit(222);
   }
   close(pipefd[1]);
-  unsigned char output[64];
+  unsigned char output[4096];
   size_t count = 0;
   for (;;) {
     ssize_t size = read(pipefd[0], output + count, sizeof output - count);
@@ -99,10 +107,18 @@ static void process_exit(void (*action)(int64_t), int64_t value,
   do {
     waited = waitpid(child, &result, 0);
   } while (waited < 0 && errno == EINTR);
-  if (waited != child || !WIFEXITED(result) ||
-      (unsigned)WEXITSTATUS(result) != status || count != strlen(expected) ||
-      memcmp(output, expected, count))
+  if (waited != child)
     abort();
+  _Bool valid = expected_signal ? WIFSIGNALED(result) && WTERMSIG(result) == expected_signal
+                                : WIFEXITED(result) && (unsigned)WEXITSTATUS(result) == status;
+  size_t size = strlen(expected);
+  if (!valid || (prefix ? count < size : count != size) ||
+      memcmp(output, expected, size))
+    abort();
+}
+static void process_exit(void (*action)(int64_t), int64_t value,
+                         unsigned status, const char *expected) {
+  process_control(action, value, status, expected, 1, 0, 0);
 }
 static void exit_controls(void) {
   const int64_t values[] = {0, 37, -1, 257, INT64_MIN + 42, INT64_MAX};

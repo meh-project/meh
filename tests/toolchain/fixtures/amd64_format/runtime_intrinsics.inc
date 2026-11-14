@@ -10,7 +10,10 @@ extern void prefix##Unregister(uint64_t) __asm__(symbol "RuntimeUnregister"); \
 extern int64_t prefix##Shadow(void) __asm__(symbol "RuntimeIntrinsicShadow"); \
 extern int64_t prefix##Calendar(int64_t, int64_t) __asm__(symbol "RuntimeCalendar"); \
 extern int64_t prefix##Parts(int64_t, int64_t) __asm__(symbol "RuntimeCalendarParts"); \
-extern int64_t prefix##Year(int64_t) __asm__(symbol "RuntimeCanonicalYear")
+extern int64_t prefix##Year(int64_t) __asm__(symbol "RuntimeCanonicalYear"); \
+extern void prefix##Abort(int64_t) __asm__(symbol "RuntimeAbort"); \
+extern void prefix##StringTrap(int64_t) __asm__(symbol "RuntimeStringTrap"); \
+extern void prefix##Stderr(int64_t) __asm__(symbol "RuntimeRawStderr")
 RUNTIME_DECL(native_runtime, "formatprobe.");
 RUNTIME_DECL(reference_runtime, "mehfn.");
 #undef RUNTIME_DECL
@@ -21,6 +24,17 @@ static void runtime_stats_check(struct runtime_leak_stats before, int64_t count,
     abort();
 }
 static void runtime_intrinsic_controls(void) {
+  void (*aborts[])(int64_t) = {native_runtimeAbort, reference_runtimeAbort};
+  void (*traps[])(int64_t) = {native_runtimeStringTrap, reference_runtimeStringTrap};
+  void (*writers[])(int64_t) = {native_runtimeStderr, reference_runtimeStderr};
+  const char raw[] = "raw!\n";
+  for (unsigned i = 0; i < sizeof aborts / sizeof aborts[0]; ++i) {
+    process_control(aborts[i], 0, 0, "", 2, SIGABRT, 0);
+    process_control(traps[i], -1, 0,
+                    "runtime: nil dereference (string index)\nruntime: backtrace:\n",
+                    2, SIGABRT, 1);
+    process_control(writers[i], (intptr_t)raw, 0, raw, 2, 0, 0);
+  }
   if (runtime_declared_shadow() != 37)
     abort();
   void (*registers[])(uint64_t, int64_t, int64_t) = {
