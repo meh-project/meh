@@ -44,7 +44,7 @@ trials until native providers and compiler self-hosting pass their gates.
   foreign callable pairs and remaining owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete remaining managed globals, nonliteral initialisers and provider ownership
-  beyond nil class/list/map handles and static string/error values.
+  beyond nil class/list/map/callable handles and static string/error values.
   Complete imported module initialisation and full
   runtime/provider linkage beyond minimal startup. Complete recursive calls and owned-type cleanup graphs with
   runtime stack growth beyond Linux minimal process frames.
