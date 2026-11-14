@@ -705,6 +705,7 @@ static void owned_map_controls(void);
 static void weak_controls(void);
 static void literal_number_controls(void);
 static void callable_field_controls(void);
+static void managed_callback_controls(void);
 static void global_list_controls(void);
 extern uint64_t ByteLists(void) __asm__("strings.ByteLists");
 struct byte_list;
@@ -771,6 +772,7 @@ int main(void) {
     weak_controls();
     literal_number_controls();
     callable_field_controls();
+    managed_callback_controls();
     global_list_controls();
     byte_list_controls();
     byte_string_controls();

@@ -177,9 +177,10 @@ while IFS='|' read -r source diagnostic; do
  env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/typed-rejection.log" 2>&1 || rc=$?
  if [ "$rc" -ne 1 ] || ! grep -Fq "$diagnostic" "$work/typed-rejection.log" || [ -e "$work/rejected.o" ]; then cat "$work/typed-rejection.log" >&2; exit 1; fi
 done <<'TYPED_REJECTIONS'
-fn Unsupported(callback:borrow[fn(string) string]) { callback("value") }|native callable arguments currently require scalar values
-fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require a scalar or void result
-struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values currently require scalar or callable host signatures
+struct Record { value:int64 } fn Unsupported(callback:borrow[fn(Record) int64]) int64 { ret callback(new Record) }|native callable arguments require scalar or reference values
+fn Unsupported(callback:borrow[fn(value:borrow[string]) borrow(value) string],value:borrow[string]) int64 { ret len(callback(value)) }|native callable results require scalar or owned reference values
+fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require at most one result
+struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values require scalar or reference host signatures
 fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|recursive calls require runtime stack growth
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
@@ -187,7 +188,7 @@ extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Forei
 @manual fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret len([int64(1)])+callback(1) }|native heap classes require automatic ownership
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() bool { ret global==nil }|native managed global reads require automatic ownership
 class State { value:int64 } mut global:State=nil @manual fn Unsupported() { global=nil }|native managed global updates require automatic ownership
-mut callback:fn(string) string fn Unsupported() int64 { ret 0 }|native callable arguments currently require scalar values
+struct Record { value:int64 } mut callback:fn(Record) int64 fn Unsupported() int64 { ret 0 }|native callable arguments require scalar or reference values
 mut callback:fn(int64) int64 @manual fn Unsupported() { callback=nil }|native managed global updates require automatic ownership
 TYPED_REJECTIONS
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }

@@ -40,7 +40,8 @@ trials until native providers and compiler self-hosting pass their gates.
   Extend the bounded
   [SysV foreign data-record calls](../meh-docs/compiler-status.md)
   to hosted linkage and general signatures,
-  then full hosted runtime startup, callable-valued captures, managed callback signatures,
+  then full hosted runtime startup, callable-valued captures, callback plain-record
+  arguments and borrowed/plain-record/multiple results,
   foreign callable pairs and remaining owned values/modules,
   followed by fresh native providers and the native amd64
   three-generation fixpoint. Complete remaining managed global types, nonstatic string initialisers and provider ownership
