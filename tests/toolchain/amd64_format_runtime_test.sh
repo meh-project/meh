@@ -75,7 +75,7 @@ while IFS='|' read -r source diagnostic; do
 done <<'CASES'
 fn Unsupported() { exit(1.5) }|native exit requires an integer status
 mut Text:string="" mut Problem:error=nil @manual fn Unsupported() { Text,Problem="changed",nil }|native managed global updates require automatic ownership
-interface View { fn read() int64,int64 } fn Unsupported(value:borrow[View]) {}|native interface methods require automatic scalar/reference signatures with at most one result
+interface Result { fn read() int64 } interface View { fn read() Result,int64 } fn Unsupported(value:borrow[View]) {}|native interface result pairs require multi-lane return storage
 interface View { fn read() int64 } fn Unsupported() { values=new([]View) }|native list element type is not yet supported
 interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(value:Payload) {}|minimal record fields require scalar values or plain records
 class RecursiveMap { children:map[string]RecursiveMap } fn Unsupported() { _=new RecursiveMap }|recursive calls require runtime stack growth

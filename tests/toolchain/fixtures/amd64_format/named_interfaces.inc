@@ -260,3 +260,63 @@ static void interface_controls(void) {
   }
 }
 #undef INTERFACE_API_VALUE
+
+extern struct interface_pair
+NativeTupleInterfaceFresh(int64_t) __asm__("formatprobe.TupleInterfaceFresh");
+extern void NativeTupleInterfaceDrop(struct interface_pair) __asm__(
+    "formatprobe.TupleInterfaceDrop");
+extern int64_t
+NativeTupleInterfaceControl(void) __asm__("formatprobe.TupleInterfaceControl");
+extern int64_t
+ReferenceTupleInterfaceControl(void) __asm__("mehfn.TupleInterfaceControl");
+extern void
+NativeTupleInterfaceNil(void) __asm__("formatprobe.TupleInterfaceNil");
+extern void ReferenceTupleInterfaceNil(void) __asm__("mehfn.TupleInterfaceNil");
+static unsigned tuple_interface_deaths;
+static int64_t tuple_interface_sum;
+void TupleInterfaceDeath(int64_t value) {
+  ++tuple_interface_deaths;
+  tuple_interface_sum += value;
+}
+struct tuple_interface_read_result {
+  int64_t count;
+  const struct metadata_text *problem;
+};
+struct tuple_interface_bytes {
+  int32_t references;
+  int64_t length, capacity;
+  const unsigned char *data;
+  uintptr_t storage, view;
+};
+static void tuple_interface_controls(void) {
+  int64_t (*controls[])(void) = {NativeTupleInterfaceControl,
+                                 ReferenceTupleInterfaceControl};
+  for (unsigned i = 0; i < 2; ++i) {
+    unsigned deaths = tuple_interface_deaths;
+    int64_t sum = tuple_interface_sum;
+    if (controls[i]() || tuple_interface_deaths != deaths + 3 ||
+        tuple_interface_sum != sum + 63)
+      abort();
+  }
+  // Call an actual native method table entry using its private result pointer.
+  // The method consumes the receiver hold, as it does through source dispatch.
+  struct interface_pair view = NativeTupleInterfaceFresh(41);
+  const struct tuple_interface_bytes buffer = {
+      INT32_MAX, 3, 3, (const unsigned char *)"abc", 0, 0};
+  struct tuple_interface_read_result result = {0};
+  typedef void (*read_method)(struct tuple_interface_read_result *, uintptr_t,
+                              const struct tuple_interface_bytes *, int64_t);
+  InterfaceRetain(view.data);
+  ((read_method)view.table[2])(&result, view.data, &buffer, 7);
+  if (result.count != 51 || *(int32_t *)view.data != 1)
+    abort();
+  interface_text(result.problem, "tuple:41");
+  InterfaceStringRelease((uintptr_t)result.problem);
+  unsigned deaths = tuple_interface_deaths;
+  int64_t sum = tuple_interface_sum;
+  NativeTupleInterfaceDrop(view);
+  if (tuple_interface_deaths != deaths + 1 || tuple_interface_sum != sum + 41)
+    abort();
+  interface_nil(NativeTupleInterfaceNil);
+  interface_nil(ReferenceTupleInterfaceNil);
+}
