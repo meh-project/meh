@@ -66,4 +66,36 @@ for level in 0 2; do
   cat "$work/no-roots.log" >&2; printf 'Missing map frame registration was not detected\n' >&2; exit 1
  fi
 done
+# Compile the same production map body natively using only its declared
+# dependencies. Keep SDK discovery/version checks and the public map layout.
+version=$("$compiler" --version)
+run ruby "$fixture/map_runtime_source.rb" "$stdlib" "$work" "$version"
+cp "$work/support.s" "$work/native-support.s"
+cat >> "$work/native-support.s" <<'ASM'
+.text
+.globl mehfn.mapSet
+mehfn.mapSet:
+ jmp nativeMap.Run
+.globl mapGrow
+mapGrow:
+ jmp mehfn.mapGrow
+.globl mapNilDeref
+mapNilDeref:
+ jmp mehfn.mapNilDeref
+ASM
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/native-support.s" -o "$work/native-support.o"
+sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/native-support.s" > "$work/native-no-roots.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/native-no-roots.s" -o "$work/native-no-roots-support.o"
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/native-provider/main.meh" --stdlib "$work/native-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeMap.o"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeMap.o" "$work/rootabi.o" "$work/native-support.o" -o "$work/native-combined.o"
+ run execute "$work/native-combined.o"
+ printf 'PASS runtime map replacement callback migration: native %s\n' "$pipeline"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeMap.o" "$work/rootabi.o" "$work/native-no-roots-support.o" -o "$work/native-no-roots.o"
+ status=0
+ execute "$work/native-no-roots.o" > "$work/native-no-roots.log" 2>&1 || status=$?
+ if [ "$status" != 1 ] || ! grep -F 'runtime map frames: replacement pointers or numeric payload changed (moves=1 ' "$work/native-no-roots.log" > /dev/null; then
+  cat "$work/native-no-roots.log" >&2; printf 'Missing native map frame registration was not detected\n' >&2; exit 1
+ fi
+done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
