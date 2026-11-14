@@ -29,6 +29,9 @@ cat "$fixture/named_interfaces.meh" >> "$work/probe/main.meh"
 cat "$fixture/named_interfaces.meh" >> "$work/host/main.meh"
 cat "$fixture/managed_maps.meh" >> "$work/probe/main.meh"
 cat "$fixture/managed_maps.meh" >> "$work/host/main.meh"
+cat "$fixture/result_matches.meh" >> "$work/probe/main.meh"
+cat "$fixture/result_match_each_native.meh" >> "$work/probe/main.meh"
+cat "$fixture/result_matches.meh" >> "$work/host/main.meh"
 cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
@@ -87,6 +90,20 @@ mut Text:string="" mut Problem:error=nil @manual fn Unsupported() { Text,Problem
 interface Result { fn read() int64 } interface View { fn read() Result,int64 } fn Unsupported(value:borrow[View]) {}|native interface result pairs require multi-lane return storage
 interface View { fn read() int64 } fn Unsupported() { values=new([]View) }|native list element type is not yet supported
 interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(value:Payload) {}|minimal record fields require scalar values or plain records
+fn result() int64,error { ret 1,nil } fn Unsupported() { match result() { OK(first): _=first; OK(second): _=second; Err(_): {} } }|native result matches require distinct OK and Err arms
+struct Payload { value:int64 } fn result() Payload,error { ret new Payload,nil } fn Unsupported() { match result() { OK(value): _=value; Err(_): {} } }|native result match values require scalar or supported reference lanes
 class RecursiveMap { children:map[string]RecursiveMap } fn Unsupported() { _=new RecursiveMap }|recursive calls require runtime stack growth
 CASES
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
+# Keep this LLVM limitation explicit: it is not an execution pass. Native
+# nested case captures are executed above with independent C observations.
+mkdir "$work/llvm-reject"
+cat > "$work/llvm-reject/main.meh" <<'MEH'
+class Payload { value:int64 }
+fn result() Payload,error { ret new Payload,nil }
+fn Unsupported() { for i=0; i<1; i+=1 { match result() { OK(value): defer each { _=value.value }; Err(_): {} } } }
+MEH
+if env MEH_BACKEND=llvm "$compiler" emit-ir "$work/llvm-reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/llvm-rejected.ll" > "$work/llvm-rejected.log" 2>&1; then
+ printf 'LLVM nested defer-each capture limitation changed; update its control\n' >&2; exit 1
+fi
+if ! grep -F 'defer each cannot capture a nested block local' "$work/llvm-rejected.log" > /dev/null || [ -e "$work/llvm-rejected.ll" ]; then cat "$work/llvm-rejected.log" >&2; exit 1; fi
