@@ -85,12 +85,8 @@ fi
 [ ! -s "$work/blocked.log" ] || { cat "$work/blocked.log" >&2; exit 1; }
 # Keep the ordinary LLVM numeric/ABI oracle independent of native stack checks.
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
-	mkdir "$work/project"
-	cp "$root"/mehc/*.meh "$work/project/"
-	cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/project/"
-	cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/project/main.meh"
-	run "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
-	run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
+	run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/main.meh" --stdlib "$stdlib" \
+		--freestanding --runtime none --target linux/amd64 --force -o "$work/reference.ll"
 	run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify \
 		--internalize-public-api-list=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA "$work/reference.ll" -o "$work/reference.bc"
 	printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/reference.c"
