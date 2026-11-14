@@ -4,6 +4,7 @@ extern struct text *FormatTemplateLifetime(void) __asm__("strings.FormatTemplate
 extern struct text *FormatStringLifetime(void) __asm__("strings.FormatStringLifetime");
 extern struct text *FormatListLifetime(void) __asm__("strings.FormatListLifetime");
 extern struct text *FormatMapLifetime(void) __asm__("strings.FormatMapLifetime");
+extern struct text *FormatIntegerExpressions(void) __asm__("strings.FormatIntegerExpressions");
 extern int64_t FormatShadow(void) __asm__("strings.FormatShadow");
 extern struct text *FormatStatic(void) __asm__("strings.FormatStatic");
 extern struct text *FormatScalar(bool,int8_t,uint16_t,double,struct text *) __asm__("strings.FormatScalar");
@@ -61,7 +62,12 @@ uintptr_t format_render(uintptr_t fmt,uintptr_t args,uintptr_t floats,uintptr_t 
      !map || map->refs!=3 || map->length!=1) fail("format collection lifetime/value");
   for(unsigned i=0;i<2;++i) { check_text((void *)(uintptr_t)l->items[i],"int64"); check_text((void *)(uintptr_t)m->items[i],"map:string:int64"); }
   (void)format_packet(floats,0); (void)format_packet(strs,0);
- } else if(format_mode==9 || format_mode==10 || format_mode==11) {
+ } else if(format_mode==12) {
+  check_text(template,"wide:{} {} {} {}"); struct scalar_list *a=format_packet(args,8), *f=format_packet(floats,2);
+  const uint64_t words[]={2,128,3,256,4,0,4,1};
+  if(memcmp(a->items,words,sizeof words) || f->items[0]!=UINT64_C(0x4170000010000000) || f->items[1]!=UINT64_C(0x4170000000000000))
+   fail("format widened intermediates and explicit rounding");
+  (void)format_packet(strs,0); (void)format_packet(lists,0); (void)format_packet(maps,0); } else if(format_mode==9 || format_mode==10 || format_mode==11) {
   check_text(template,"{} {}"); struct scalar_list *a=format_packet(args,4);
   if(a->items[2]!=2 || a->items[3]!=9) fail("format later argument evaluation");
   (void)format_packet(floats,0);
@@ -134,5 +140,6 @@ static void format_abi_controls(void) {
  format_mode=9; value=FormatStringLifetime(); check_text(value,"rendered"); str_release((uintptr_t)value);
  format_mode=10; value=FormatListLifetime(); check_text(value,"rendered"); str_release((uintptr_t)value);
  format_mode=11; value=FormatMapLifetime(); check_text(value,"rendered"); str_release((uintptr_t)value);
- if(format_calls!=15 || format_ansi_queries!=4) fail("format renderer/output dispatch count");
+ format_mode=12; value=FormatIntegerExpressions(); check_text(value,"rendered"); str_release((uintptr_t)value);
+ if(format_calls!=16 || format_ansi_queries!=4) fail("format renderer/output dispatch count");
 }

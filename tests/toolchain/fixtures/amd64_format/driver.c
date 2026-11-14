@@ -23,7 +23,7 @@ int64_t NativeEntry(void) {
  int64_t result=Run();
  if(fflush(NULL)!=0 || dup2(saved_out,1)<0 || dup2(saved_err,2)<0) abort();
  close(saved_out); close(saved_err);
- const unsigned char expected_out[]="literal %\ni=-3 u=65535 f=1.25 b=true s=\xc2\xb5 e=bad\n"
+ const unsigned char expected_out[]="literal %\nwidth=128 256\ni=-3 u=65535 f=1.25 b=true s=\xc2\xb5 e=bad\n"
   "[1, 2]\n[[1, 2], [3]]\n{\"a\": 1, \"b\": 2}\nowned value:7\nplain colour\nnul:\0:end\n\n";
  const unsigned char expected_err[]="stderr 17\n";
  check(out,expected_out,sizeof expected_out-1); check(err,expected_err,sizeof expected_err-1);
