@@ -178,6 +178,43 @@ static void program_name_controls(void) {
     RuntimeProgramTextDrop((uintptr_t)name);
   }
 }
+extern int64_t
+ResultMatchControls(void) __asm__("formatprobe.ResultMatchControls");
+extern int64_t
+ReferenceResultMatchControls(void) __asm__("mehfn.ResultMatchControls");
+extern int64_t
+ResultMatchCollections(void) __asm__("formatprobe.ResultMatchCollections");
+extern int64_t
+ReferenceResultMatchCollections(void) __asm__("mehfn.ResultMatchCollections");
+extern int64_t ResultMatchEach(void) __asm__("formatprobe.ResultMatchEach");
+extern int64_t ReferenceResultMatchEach(void) __asm__("mehfn.ResultMatchEach");
+void ResultMatchInspect(const void *value, int64_t references) {
+  /* Counts include the temporary hold used while C borrows its argument. */
+  if (!value || *(const int32_t *)value != references) {
+    fprintf(stderr, "result match references: expected %lld, got %lld\n",
+            (long long)references,
+            (long long)(value ? *(const int32_t *)value : -1));
+    abort();
+  }
+}
+struct result_match_foreign {
+  int64_t value;
+  const char *problem;
+};
+void ResultMatchForeign(_Bool ok, struct result_match_foreign *result) {
+  *result =
+      (struct result_match_foreign){ok ? 41 : -7, ok ? NULL : "foreign bad"};
+}
+extern int64_t
+ResultMatchEachNative(void) __asm__("formatprobe.ResultMatchEachNative");
+static unsigned result_match_each_observations;
+void ResultMatchEachObserve(int64_t item, int64_t before, int64_t now,
+                            int64_t mark) {
+  ++result_match_each_observations;
+  if (item != (int64_t)result_match_each_observations ||
+      now != before + (item % 2 ? 1 : 0) || mark != (item % 2 ? 11 : 23))
+    abort();
+}
 static void interface_controls(void);
 static void tuple_interface_controls(void);
 static void managed_map_controls(void);
@@ -188,6 +225,21 @@ int64_t NativeEntry(void) {
   if (ByteSetLengthControl() || ReferenceByteSetLengthControl())
     abort();
   program_name_controls();
+  int64_t (*matches[])(void) = {
+      ResultMatchControls,    ReferenceResultMatchControls,
+      ResultMatchCollections, ReferenceResultMatchCollections,
+      ResultMatchEach,        ReferenceResultMatchEach};
+  for (unsigned i = 0; i < sizeof(matches) / sizeof(matches[0]); ++i) {
+    int64_t result = matches[i]();
+    if (result) {
+      fprintf(stderr, "result match control %u failed: %lld\n", i,
+              (long long)result);
+      abort();
+    }
+  }
+  result_match_each_observations = 0;
+  if (ResultMatchEachNative() != 6 || result_match_each_observations != 6)
+    abort();
   interface_controls();
   tuple_interface_controls();
   managed_map_controls();
