@@ -4,6 +4,9 @@ extern void run_collection(uintptr_t);
 #ifndef RAW_OPERAND_PREFIX
 #define RAW_OPERAND_PREFIX "rawOperands."
 #endif
+#ifndef RAW_OPERAND_POINTER_ALIASES
+#define RAW_OPERAND_POINTER_ALIASES 1
+#endif
 extern uint64_t raw_load(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "Load");
 extern void raw_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "Store");
 extern uint64_t typed_load(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TypedLoad");
@@ -11,6 +14,11 @@ extern void typed_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TypedSto
 extern uint64_t atomic_add(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "AtomicAdd");
 extern uintptr_t reference_load(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ReferenceLoad");
 extern void reference_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ReferenceStore");
+extern uint64_t pointer_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerAlias");
+extern uint64_t mixed_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "MixedAlias");
+extern uint64_t scalar_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ScalarAlias");
+extern uint64_t pointer_difference(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerDifference");
+extern uint64_t compound_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "CompoundAlias");
 struct raw_text { int32_t references; const char *data; uint64_t capacity,length; };
 static struct raw_text input={1,"raw",0,3};
 static uintptr_t literal;
@@ -48,7 +56,15 @@ void raw_release_check(uintptr_t value) {
   } else if(value && !immortal_text(value)) ++bad_owner;
 }
 int main(void) {
-  const uintptr_t targets[]={(uintptr_t)raw_load,(uintptr_t)raw_store,(uintptr_t)typed_load,(uintptr_t)typed_store,(uintptr_t)atomic_add,(uintptr_t)reference_load,(uintptr_t)reference_store};
+  const uintptr_t targets[]={
+    (uintptr_t)raw_load,(uintptr_t)raw_store,(uintptr_t)typed_load,
+    (uintptr_t)typed_store,(uintptr_t)atomic_add,(uintptr_t)reference_load,
+    (uintptr_t)reference_store,
+#if RAW_OPERAND_POINTER_ALIASES
+    (uintptr_t)pointer_alias,(uintptr_t)mixed_alias,(uintptr_t)mixed_alias,
+    (uintptr_t)scalar_alias,(uintptr_t)pointer_difference,(uintptr_t)compound_alias,
+#endif
+  };
   unsigned failures=0;
   for(unsigned op=0;op<sizeof targets/sizeof targets[0];++op) {
     capacity=65536; active=malloc(capacity); if(!active) fail("stack allocation");
@@ -59,8 +75,20 @@ int main(void) {
     memset(collection_args,0,sizeof collection_args); memset(collection_kinds,0,sizeof collection_kinds);
     memset(collection_initial,0,sizeof collection_initial);
     collection_kinds[0]=1; collection_args[1]=moving_bait; collection_initial[0]=17;
-    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op>=5;
-    if(op>=5) collection_initial[0]=(uintptr_t)&input;
+    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op==5 || op==6;
+    if(op==5 || op==6) collection_initial[0]=(uintptr_t)&input;
+    if(op>=7) {
+      collection_initial[0]=moving_top-24;
+      collection_initial[1]=11;
+      collection_initial[2]=17;
+    }
+    if(op==8 || op==9) {
+      collection_args[1]=op==8;
+      collection_initial[0]=moving_top-16;
+      collection_initial[1]=moving_bait;
+    }
+    if(op==10 || op==11) collection_initial[0]=moving_bait;
+    if(op==11) collection_initial[1]=0;
     run_collection(targets[op]);
     raw_owner_moves=0;
     bool valid=migrations==1+owner_calls && !exec[ROOT_OFFSET/8] && !frame_allocations &&
@@ -74,13 +102,14 @@ int main(void) {
       valid &= input.references==1;
       raw_release_check((uintptr_t)&input);
       valid &= input.references==0;
-    } else {
+    } else if(op==6) {
       valid &= input.references==0 && literal && collection_output[0]==literal;
       if(literal && collection_output[0]==literal) {
         const struct raw_text *text=(const void *)literal;
         valid &= text->references==INT32_MAX && text->length==3 && !memcmp(text->data,"raw",3);
       }
-    }
+    } else if(op==9 || op==10 || op==11) valid &= collection_result==moving_bait;
+    else valid &= collection_result==17;
     valid &= !bad_owner;
     if(!valid) { fprintf(stderr,"raw operand %u: wrong result after moves=%u\n",op,migrations); ++failures; }
     free(active); for(unsigned i=0;i<migrations;++i) free(retired_stacks[i]);
