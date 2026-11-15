@@ -10,7 +10,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_strings"
-cat "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" "$fixture/owned_maps.inc" "$fixture/weak_fields.inc" "$fixture/literal_capacity.inc" "$fixture/callable_fields.inc" "$fixture/managed_callables.inc" "$fixture/argv.inc" "$fixture/format_abi.inc" "$fixture/defers.inc" > "$work/driver.c"
+cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$fixture/driver.c" "$fixture/lists.inc" "$fixture/byte_strings.inc" "$fixture/scalar_constants.inc" "$fixture/maps.inc" "$fixture/global_text.inc" "$fixture/startup.inc" "$fixture/owned_maps.inc" "$fixture/weak_fields.inc" "$fixture/literal_capacity.inc" "$fixture/callable_fields.inc" "$fixture/managed_callables.inc" "$fixture/argv.inc" "$fixture/format_abi.inc" "$fixture/defers.inc" > "$work/driver.c"
 mkdir "$work/project" "$work/deny"
 : > "$work/mehkfile"
 cat "$fixture/main.meh" "$fixture/startup.meh" "$fixture/owned_maps.meh" "$fixture/weak_fields.meh" "$fixture/literal_capacity.meh" "$fixture/callable_fields.meh" "$fixture/managed_callables.meh" "$fixture/argv.meh" "$fixture/format_abi.meh" "$fixture/defers.meh" > "$work/main.meh"

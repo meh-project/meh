@@ -13,6 +13,7 @@ run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; 
 fixture="$root/tests/toolchain/fixtures/amd64_indirect_calls"
 mkdir -p "$work/project" "$work/deny"
 : > "$work/mehkfile"
+cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$fixture/driver.c" > "$work/driver.c"
 cp "$fixture/main.meh" "$fixture/callback.S" "$work/project/"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" "$work/project/"
 cat > "$work/linker" <<'LINK'
@@ -32,8 +33,8 @@ run "$clang" --target=x86_64-unknown-none-elf -c "$fixture/callback.S" -o "$work
 build() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --runtime "$1" --linker "$work/linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel"; }
 driver() {
  run "$linker" -r "$1" "$work/provider.o" -o "$work/combined.o"
- if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$fixture/driver.c"
- else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$fixture/driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$work/driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/driver.c" "$work/combined.o" -o "$work/driver"; run "$work/driver"; fi
 }
 for pipeline in legacy local registers; do
  export MEH_AMD64_PIPELINE="$pipeline"
@@ -73,7 +74,7 @@ MEH
 cp "$root/tests/toolchain/fixtures/amd64_minimal_startup/provider.S" "$work/process/ownership.S"
 cp "$fixture/callback.S" "$work/process/"
 sed '/^@asm/d; s/mehfn[.]MehCallback/callbacks.MehCallback/g' "$fixture/main.meh" > "$work/library/main.meh"
-sed 's/"mehfn[.]" #name/"callbacks." #name/' "$fixture/driver.c" > "$work/process-driver.c"
+sed 's/"mehfn[.]" #name/"callbacks." #name/' "$work/driver.c" > "$work/process-driver.c"
 mkdir "$work/qualified"
 printf '@mod hooks\n' > "$work/qualified/main.meh"
 sed 's/"mehfn[.]main[.]release"/"mehfn.hooks.release"/g; s/"mehfn[.]MehCallback"/"mehfn.hooks.MehCallback"/g' "$work/process/main.meh" >> "$work/qualified/main.meh"
