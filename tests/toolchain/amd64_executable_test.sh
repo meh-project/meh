@@ -98,8 +98,8 @@ printf '@link linux m\nfn main() {}\n' > "$work/reject.meh"
 reject 'executable foreign/link directives are not yet supported'
 printf '@inc strings\nfn main() {}\n' > "$work/reject.meh"
 reject 'executable imports require native module initialisation'
-printf 'mut counter:int64 = 1 + 2\nfn main() int64 { ret counter }\n' > "$work/reject.meh"
-reject 'module global requires a literal scalar initialiser'
+printf 'mut counter:int64 = 1 / 0\nfn main() int64 { ret counter }\n' > "$work/reject.meh"
+reject 'module global requires a constant scalar initialiser'
 printf 'fn recurse() int64 { ret recurse() }\nfn main() int64 { ret recurse() }\n' > "$work/reject.meh"
 reject 'recursive calls require runtime stack growth'
 printf 'fn main() {}\n' > "$work/reject.meh"
