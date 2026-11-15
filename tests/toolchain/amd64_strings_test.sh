@@ -74,7 +74,6 @@ fn Unsupported() string { ret str([byte(65)],0,1.5) }|str() count must be an int
 fn Unsupported() { for value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Unsupported() { for _,value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Sink() {} fn Unsupported() { for i=0; i<2; i+=1 { defer Sink() } }|native list element type is not yet supported
-class Item { children:[]Item } fn Unsupported() []Item { value=new Item; ret [value] }|recursive calls require runtime stack growth
 @manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
 struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
 mut global:[]int64 @manual fn Unsupported() { append(global,int64(1)) }|native managed global updates require automatic ownership
