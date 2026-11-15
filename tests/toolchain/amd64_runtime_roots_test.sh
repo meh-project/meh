@@ -13,6 +13,11 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_runtime_roots"
+printf '#define NATIVE_ROOTS 1\n' > "$work/native-caller.c"
+cat "$fixture/caller.c" >> "$work/native-caller.c"
+awk '$0=="meh_current_fp:" { found=1; print ".text\n.globl meh_current_fp" } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
 mkdir "$work/compiler" "$work/wrapper" "$work/deny"
 cp "$root"/mehc/*.meh "$work/compiler/"
 cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/compiler/"
@@ -37,12 +42,14 @@ native() {
 	run env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" "$@"
 }
 execute() {
-	if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$fixture/caller.c"
-	else run "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$fixture/caller.c" "$1" -o "$work/check"; run "$work/check"; fi
+	caller=${2:-$fixture/caller.c}
+	run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$1" "$work/support.o" -o "$work/combined.o"
+	if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$caller"
+	else run "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$caller" "$work/combined.o" -o "$work/check"; run "$work/check"; fi
 }
 for pipeline in legacy local registers; do
 	native
-	execute "$work/runtime.o"
+	execute "$work/runtime.o" "$work/native-caller.c"
 	printf 'PASS whole-runtime roots and C ABI: %s\n' "$pipeline"
 done
 # Unreachable unsupported bodies remain absent from ordinary wrapper objects,

@@ -30,7 +30,7 @@ for symbol in meh_morestack meh_relocate_address meh_current_fp; do
 done
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
-sed 's/call rootabi.RootPush/nop/' "$work/support.s" > "$work/no-roots.s"
+sed 's/jmp rootabi.RootPush/ret/' "$work/support.s" > "$work/no-roots.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/no-roots.s" -o "$work/no-roots.o"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
@@ -73,7 +73,7 @@ for pipeline in legacy local registers; do
  for mode in full no-roots; do
   support="$work/support.o"; if [ "$mode" = no-roots ]; then support="$work/no-roots.o"; fi
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/collection.o" "$work/rootabi.o" "$support" -o "$work/combined.o"
-  if [ "$mode" = full ]; then run execute "$work/combined.o" "$work/driver.c"; printf 'PASS collection registered-slot migration: native %s\n' "$pipeline";
+  if [ "$mode" = full ]; then run execute "$work/combined.o" "$work/driver.c"; printf 'PASS collection entry migration: native %s\n' "$pipeline";
   else expect_missing "$work/combined.o" "$work/driver.c"; fi
  done
 done
