@@ -246,6 +246,7 @@ static void any_value_controls(void);
 static void pair_list_controls(void);
 static void raw_owned_controls(void);
 static void runtime_handle_controls(void);
+static void owned_set_controls(void);
 static void map_any_controls(void);
 static void embedded_controls(void);
 static void descriptor_controls(void);
@@ -269,6 +270,7 @@ int64_t NativeEntry(void) {
   pair_list_controls();
   raw_owned_controls();
   runtime_handle_controls();
+  owned_set_controls();
   map_any_controls();
   embedded_controls();
   descriptor_controls();
