@@ -37,6 +37,8 @@ amd64 output controls passing. Current findings are in
 - Reconcile native/LLVM runtime callback export parity (`.dealloc.finish`).
 - Repair LLVM mixed-ownership function-value crashes and borrowed list-field
   lifetimes when callbacks replace the field.
+- Fix LLVM channel-list slicing, which increments the channel element-size
+  field as if it were a reference count.
 - Repair LLVM final-index IR after body-step loops and signed affine wrapping
   for `i + INT64_MAX`.
 - Make LLVM stdlib linkage independent of a literal `/stdlib/` path component.
