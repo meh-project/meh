@@ -8,6 +8,9 @@ struct owned_string { int32_t refs; uintptr_t data; int64_t capacity,length; };
 _Static_assert(sizeof(struct owned_string)==32,"owned string layout");
 static uintptr_t owned_string_address;
 static uint64_t owned_string_bits;
+uintptr_t owned_argv_sp,owned_argv_calls;
+extern void owned_set_args(int64_t,uintptr_t) __asm__("provider.RuntimeSetArgs");
+static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","eeeee",NULL};
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
 static uintptr_t *owned_current;
 static void *owned_blocks[8192];
@@ -19,6 +22,11 @@ static uint64_t owned_stats[16];
 uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return (uintptr_t)owned_current; }
 uintptr_t owned_alloc(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
 uintptr_t owned_alloc(uint64_t size) {
+ uintptr_t sp; __asm__ volatile("mov %%rsp,%0" : "=r"(sp));
+ if(owned_argv_sp && (sp>owned_argv_sp || owned_argv_sp-sp>768)) {
+  fprintf(stderr,"argv provider stack: entry=%llx allocator=%llx bytes=%lld\n",(unsigned long long)owned_argv_sp,(unsigned long long)sp,(long long)(owned_argv_sp-sp));
+  fail("argv provider exceeds callback frame margin");
+ }
  if (owned_count==8192) fail("owned allocation tracking capacity");
  void *p=malloc(size ? size : 1); if (!p) fail("owned allocation");
  if (active && (uintptr_t)p>=(uintptr_t)active && (uintptr_t)p<moving_top) fail("allocator returned a movable address");
@@ -56,7 +64,17 @@ static unsigned owned_index(uintptr_t address) {
 }
 void leakRegister(uint64_t address,int64_t kind,int64_t size) {
  unsigned i=owned_index(address);
- int string=kind==0 && address==owned_string_address && size==56 && owned_sizes[i]==32;
+ int string=0;
+ if(kind==0 && owned_sizes[i]==32) {
+  struct owned_string *s=(void *)(uintptr_t)address;
+  string=size==56+s->capacity;
+  if(address!=owned_string_address) {
+   int matched=0;
+   for(unsigned a=1;a<6;++a) if(s->length==(int64_t)strlen(owned_argv_values[a]) &&
+       !memcmp((void *)s->data,owned_argv_values[a],(size_t)s->length)) matched=1;
+   if(!matched || s->refs!=1 || s->capacity<s->length+1) fail("argv string layout or copied payload");
+  }
+ }
  if(owned_registered[i] || size<0 || (!string && ((uint64_t)size!=owned_sizes[i] ||
     !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)))))
   fail("duplicate or malformed leak registration");
@@ -88,12 +106,16 @@ static void owned_controls(void) {
 #ifdef LLVM_CONTROL
  moves=1;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<11;++mode) for(unsigned d=0;d<4;++d) {
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<12;++mode) for(unsigned d=0;d<4;++d) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
   owned_string_address=0;
-  if(mode>=9) {
+  owned_argv_sp=0;
+  owned_argv_calls=0;
+  unsigned args=d<2 ? d : 5;
+  if(mode==11) owned_set_args(args+1,(uintptr_t)owned_argv_values);
+  if(mode==9 || mode==10) {
    /* Transfer one owned, capacity-zero string to the ordinary source parameter.
       Its payload resembles a stack address but must remain bit-for-bit intact. */
    uintptr_t data=owned_alloc(8); owned_string_bits=bait; memcpy((void *)data,&bait,8);
@@ -106,9 +128,11 @@ static void owned_controls(void) {
   if(moving) value=run_owned(n,bait,mode,owned_string_address); else
 #endif
   value=RunOwned(n,bait,mode,owned_string_address);
+  if(owned_argv_calls!=(mode==11 ? n+1 : 0) || owned_argv_sp) fail("argv provider call/return contract");
   uint64_t wanted=0;
   if(mode==3 || mode==4) wanted=(uint64_t)n*(n+1)/2+n+1;
   else if(mode==6) wanted=n+1;
+  else if(mode==11) wanted=(uint64_t)(n+1)*args;
   else if(mode>=9) wanted=8;
   else if(mode>=5) wanted=1;
   else for(unsigned i=n;i>0;--i) wanted=wanted*17+i;
