@@ -8,6 +8,8 @@ struct owned_string { int32_t refs; uintptr_t data; int64_t capacity,length; };
 _Static_assert(sizeof(struct owned_string)==32,"owned string layout");
 static uintptr_t owned_string_address;
 static uint64_t owned_string_bits;
+static int64_t owned_string_length;
+extern int32_t owned_compare(uint64_t,uint64_t) __asm__("provider.StrCmp");
 uintptr_t owned_argv_sp,owned_argv_calls;
 extern void owned_set_args(int64_t,uintptr_t) __asm__("provider.RuntimeSetArgs");
 static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","eeeee",NULL};
@@ -42,7 +44,7 @@ void owned_free(uintptr_t address) {
  if (owned_registered[i]) fail("free before leak unregistration");
  if (address==owned_string_address) {
   struct owned_string *p=(void *)address;
-  if(p->refs || p->capacity || p->length!=8) fail("string cleanup header");
+  if(p->refs || p->capacity || p->length!=owned_string_length) fail("string cleanup header");
  }
  if (owned_sizes[i]==8) {
   uint64_t bits; memcpy(&bits,(void *)address,8);
@@ -102,11 +104,15 @@ void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
 static void owned_controls(void) {
  const unsigned depths[]={0,1,4,160};
+ const unsigned char compare_bytes[][8]={"","middle","middle",{'m','i','d','d','l','e','z','z'},{'m','i',0,'d','l','e'},{255}};
+ const unsigned compare_lengths[]={0,4,6,8,6,1};
+ struct owned_string middle={INT32_MAX,(uintptr_t)"middle",0,6};
+ if(owned_compare(0,0)!=0) fail("nil comparison result");
  unsigned moves=2;
 #ifdef LLVM_CONTROL
  moves=1;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<12;++mode) for(unsigned d=0;d<4;++d) {
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<19;++mode) for(unsigned d=0;d<4;++d) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
@@ -115,14 +121,24 @@ static void owned_controls(void) {
   owned_argv_calls=0;
   unsigned args=d<2 ? d : 5;
   if(mode==11) owned_set_args(args+1,(uintptr_t)owned_argv_values);
-  if(mode==9 || mode==10) {
+  int compare=-1;
+  if(mode==9 || mode==10 || mode>=13) {
    /* Transfer one owned, capacity-zero string to the ordinary source parameter.
       Its payload resembles a stack address but must remain bit-for-bit intact. */
-   uintptr_t data=owned_alloc(8); owned_string_bits=bait; memcpy((void *)data,&bait,8);
+   uintptr_t data=owned_alloc(8); owned_string_bits=bait; owned_string_length=8;
+   if(mode>=13) {
+    unsigned c=mode-13; owned_string_length=compare_lengths[c];
+    memcpy(&owned_string_bits,compare_bytes[c],8);
+    size_t common=owned_string_length<6 ? (size_t)owned_string_length : 6;
+    compare=memcmp(compare_bytes[c],"middle",common);
+    if(!compare) compare=(owned_string_length>6)-(owned_string_length<6);
+   }
+   memcpy((void *)data,&owned_string_bits,8);
    owned_string_address=owned_alloc(32); struct owned_string *s=(void *)owned_string_address;
-   s->refs=1; s->data=data; s->capacity=0; s->length=8;
+   s->refs=1; s->data=data; s->capacity=0; s->length=owned_string_length;
    if(OWNED_DIAGNOSTICS) leakRegister(owned_string_address,0,56);
   }
+  if(mode>=12 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
   uint64_t value;
 #ifndef LLVM_CONTROL
   if(moving) value=run_owned(n,bait,mode,owned_string_address); else
@@ -132,6 +148,7 @@ static void owned_controls(void) {
   uint64_t wanted=0;
   if(mode==3 || mode==4) wanted=(uint64_t)n*(n+1)/2+n+1;
   else if(mode==6) wanted=n+1;
+  else if(mode>=12) wanted=(uint64_t)(n+1)*(compare<0 ? 35 : compare>0 ? 44 : 26);
   else if(mode==11) wanted=(uint64_t)(n+1)*args;
   else if(mode>=9) wanted=8;
   else if(mode>=5) wanted=1;
