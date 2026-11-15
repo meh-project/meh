@@ -7,7 +7,9 @@ extend class AMD64ScalarModule
 {
 	fn ownedCallbackProvider(symbol:string) bool
 	{
-		for name=["classAlloc","retain","release","runtimeRawAlloc","runtimeRawFree","weakNil","weakStore","weakClear","nilDeref","listNew","listGrow","listRetain","listRelease","strRetain","strRelease"]
+		// List indexing's failure path aborts; emitted code also traps if its
+		// diagnostic unexpectedly returns, just as the nil guard does.
+		for name=["classAlloc","retain","release","runtimeRawAlloc","runtimeRawFree","weakNil","weakStore","weakClear","nilDeref","listBounds","listNew","listGrow","listRetain","listRelease","strRetain","strRelease"]
 		{ if symbol=="mehfn."+name { ret true } }; ret false
 	}
 	fn heapLifecycleReceiver(f:AMD64ScalarFunction,index:int64) bool
@@ -18,31 +20,40 @@ extend class AMD64ScalarModule
 		ret self.methodSignatures[f.node.text]!=nil and
 			(f.node.text=="$method."+t.name+".init" or f.node.text=="$method."+t.name+".deinit")
 	}
-	// No caller can inject a movable reference: entries take/return scalars,
-	// and only private constructors/destructors receive heap objects. Raw and
-	// addressable expressions, other methods and foreign callback paths stay
-	// rejected. Thus saved values are scalars or stable allocator-backed data;
-	// the provider contract covers the intervening runtime callback frames.
+	fn ownedRecursiveType(t:compiler.SType) bool
+	{
+		if amd64LeafType(t) { ret true }
+		if t==nil or (t.ownership!="" and t.ownership!="take:") { ret false }
+		if t.kind==compiler.TK.List { ret true }
+		if t.kind!=compiler.TK.Struct { ret false }
+		info=self.analyser.structs[t.name]; ret info!=nil and info.isClass and !info.isUnion and !info.isVariant
+	}
+	fn rejectOwnedFrame(reason:string) bool
+	{ self.ownedStackRejection=reason; ret false }
+	// Ordinary/take handles transfer ownership of stable heap storage. Explicit
+	// borrows, raw/addressable expressions and foreign callback paths still need
+	// precise roots. The provider contract covers allocator callback frames.
 	fn ownedRecursiveFrames() bool
 	{
-		for symbol=self.entrySymbols { if !self.ownedCallbackProvider(symbol) { ret false } }
-		for _,t=self.globals { if !amd64LeafType(t) { ret false } }
+		self.ownedStackRejection=""
+		for symbol=self.entrySymbols { if !self.ownedCallbackProvider(symbol) { ret self.rejectOwnedFrame("unsupported callback "+symbol) } }
+		for name,t=self.globals { if !amd64LeafType(t) { ret self.rejectOwnedFrame("unsupported global "+name) } }
 		for f=self.order
 		{
-			if f.stackBytes>stackCheckMargin-48 { ret false }
-			if f.provider!="" and f.provider!="heapFree" and f.provider!="listElementRelease" { ret false }
+			if f.stackBytes>stackCheckMargin-48 { ret self.rejectOwnedFrame(f.key+": frame "+f.stackBytes.str()+" exceeds "+(stackCheckMargin-48).str()+" bytes") }
+			if f.provider!="" and f.provider!="heapFree" and f.provider!="listElementRelease" { ret self.rejectOwnedFrame(f.key+": unsupported provider "+f.provider) }
 			if f.provider==""
 			{
-				if f.sig.unsafe or self.rootUnsafeNode(f.node) { ret false }
-				for index,t=f.sig.params { if !amd64LeafType(t) and !self.heapLifecycleReceiver(f,index) { ret false } }
-				for t=f.sig.results { if !amd64LeafType(t) { ret false } }
+				if f.sig.unsafe or self.rootUnsafeNode(f.node) { ret self.rejectOwnedFrame(f.key+": unsafe/raw memory operations") }
+				for index,t=f.sig.params { if !self.ownedRecursiveType(t) and !self.heapLifecycleReceiver(f,index) { ret self.rejectOwnedFrame(f.key+": unsupported parameter "+index.str()+" ("+t.name+" "+t.ownership+")") } }
+				for t=f.sig.results { if !self.ownedRecursiveType(t) { ret self.rejectOwnedFrame(f.key+": unsupported result ("+t.name+" "+t.ownership+")") } }
 			}
 			for op=f.operations
 			{
 				i=op.item.instruction; if i==nil { continue }
-				if i.opcode==amd64.CALLReg { ret false }
-				if i.opcode==amd64.LEA and i.memory!=nil and i.memory.base!=nil and (i.memory.base.number==5 or i.memory.base.number==4) { ret false }
-				if i.opcode==amd64.MOVReg and i.source!=nil and i.source.number==5 and i.destination.number!=4 { ret false }
+				if i.opcode==amd64.CALLReg { ret self.rejectOwnedFrame(f.key+": indirect callback") }
+				if i.opcode==amd64.LEA and i.memory!=nil and i.memory.base!=nil and (i.memory.base.number==5 or i.memory.base.number==4) { ret self.rejectOwnedFrame(f.key+": addressable stack storage") }
+				if i.opcode==amd64.MOVReg and i.source!=nil and i.source.number==5 and i.destination.number!=4 { ret self.rejectOwnedFrame(f.key+": raw frame pointer") }
 			}
 		}
 		ret true
