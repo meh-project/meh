@@ -1,9 +1,13 @@
 struct owned_node { int32_t refs; int64_t value; uint64_t bits; uintptr_t next,children; };
 _Static_assert(sizeof(struct owned_node)==40,"owned class layout");
-extern uint64_t RunOwned(int64_t,uint64_t,int64_t) __asm__(PREFIX "RunOwned");
+extern uint64_t RunOwned(int64_t,uint64_t,int64_t,uintptr_t) __asm__(PREFIX "RunOwned");
 extern int64_t OwnedDeaths(void) __asm__(PREFIX "OwnedDeaths");
 extern int64_t OwnedMismatch(void) __asm__(PREFIX "OwnedMismatch");
-extern uint64_t run_owned(uint64_t,uint64_t,uint64_t);
+extern uint64_t run_owned(uint64_t,uint64_t,uint64_t,uintptr_t);
+struct owned_string { int32_t refs; uintptr_t data; int64_t capacity,length; };
+_Static_assert(sizeof(struct owned_string)==32,"owned string layout");
+static uintptr_t owned_string_address;
+static uint64_t owned_string_bits;
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
 static uintptr_t *owned_current;
 static void *owned_blocks[8192];
@@ -28,6 +32,14 @@ void owned_free(uintptr_t address) {
  unsigned i=0; for (;i<owned_count && (uintptr_t)owned_blocks[i]!=address;++i) {}
  if (i==owned_count || !owned_live[i]) fail("unknown/double owned free");
  if (owned_registered[i]) fail("free before leak unregistration");
+ if (address==owned_string_address) {
+  struct owned_string *p=(void *)address;
+  if(p->refs || p->capacity || p->length!=8) fail("string cleanup header");
+ }
+ if (owned_sizes[i]==8) {
+  uint64_t bits; memcpy(&bits,(void *)address,8);
+  if(bits!=owned_string_bits) fail("string payload changed during migration");
+ }
  if (owned_sizes[i]==sizeof(struct owned_node)) {
   struct owned_node *p=(void *)address;
   if (p->refs!=INT32_MAX || p->value!=owned_next_free++ || p->next || p->children)
@@ -44,8 +56,9 @@ static unsigned owned_index(uintptr_t address) {
 }
 void leakRegister(uint64_t address,int64_t kind,int64_t size) {
  unsigned i=owned_index(address);
- if(owned_registered[i] || size<0 || (uint64_t)size!=owned_sizes[i] ||
-    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)))
+ int string=kind==0 && address==owned_string_address && size==56 && owned_sizes[i]==32;
+ if(owned_registered[i] || size<0 || (!string && ((uint64_t)size!=owned_sizes[i] ||
+    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)))))
   fail("duplicate or malformed leak registration");
  owned_registered[i]=1;
 }
@@ -65,30 +78,38 @@ void unused_resume(uint64_t x) __asm__("mehfn.resumeOwnedTeardown");
 void unused_channel(uint64_t x) __asm__("mehfn.chanTeardownFinish");
 void unused_map(uint64_t x) __asm__("mehfn.mapTeardownFinish");
 void unused_any(uint64_t x) __asm__("mehfn.anyBoxTeardownFinish");
-void unused_string(uint64_t x) __asm__("mehfn.strRelease");
 void unused_resume(uint64_t x) { unavailable_callback(x); }
 void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
-void unused_string(uint64_t x) { unavailable_callback(x); }
 static void owned_controls(void) {
  const unsigned depths[]={0,1,4,160};
  unsigned moves=2;
 #ifdef LLVM_CONTROL
  moves=1;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<9;++mode) for(unsigned d=0;d<4;++d) {
-  unsigned n=depths[d],nodes=mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<11;++mode) for(unsigned d=0;d<4;++d) {
+  unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
+  owned_string_address=0;
+  if(mode>=9) {
+   /* Transfer one owned, capacity-zero string to the ordinary source parameter.
+      Its payload resembles a stack address but must remain bit-for-bit intact. */
+   uintptr_t data=owned_alloc(8); owned_string_bits=bait; memcpy((void *)data,&bait,8);
+   owned_string_address=owned_alloc(32); struct owned_string *s=(void *)owned_string_address;
+   s->refs=1; s->data=data; s->capacity=0; s->length=8;
+   if(OWNED_DIAGNOSTICS) leakRegister(owned_string_address,0,56);
+  }
   uint64_t value;
 #ifndef LLVM_CONTROL
-  if(moving) value=run_owned(n,bait,mode); else
+  if(moving) value=run_owned(n,bait,mode,owned_string_address); else
 #endif
-  value=RunOwned(n,bait,mode);
+  value=RunOwned(n,bait,mode,owned_string_address);
   uint64_t wanted=0;
   if(mode==3 || mode==4) wanted=(uint64_t)n*(n+1)/2+n+1;
   else if(mode==6) wanted=n+1;
+  else if(mode>=9) wanted=8;
   else if(mode>=5) wanted=1;
   else for(unsigned i=n;i>0;--i) wanted=wanted*17+i;
   if(value!=wanted || OwnedDeaths()!=nodes || OwnedMismatch() || owned_nodes!=nodes || owned_count!=owned_freed || owned_coro[OWNED_CLEANUP_OFFSET/8])
@@ -105,5 +126,5 @@ static void owned_controls(void) {
 #if OWNED_DIAGNOSTICS
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
 #endif
- puts("owned cleanup: recursive classes/lists, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
+ puts("owned cleanup: recursive classes/lists/strings, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
 }
