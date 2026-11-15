@@ -9,8 +9,46 @@ extern void raw_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "Store");
 extern uint64_t typed_load(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TypedLoad");
 extern void typed_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TypedStore");
 extern uint64_t atomic_add(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "AtomicAdd");
+extern uintptr_t reference_load(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ReferenceLoad");
+extern void reference_store(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ReferenceStore");
+struct raw_text { int32_t references; const char *data; uint64_t capacity,length; };
+static struct raw_text input={1,"raw",0,3};
+static uintptr_t literal;
+uintptr_t raw_owner_moves;
+static unsigned bad_owner,owner_calls,frame_allocations;
+static int immortal_text(uintptr_t value) {
+  // Missing roots read the retired stack's poison word. Keep that control
+  // semantic, without dereferencing its deliberately invalid pointer.
+  if(!value || value==UINT64_C(0x5A5A5A5A5A5A5A5A)) return 0;
+  const struct raw_text *text=(const void *)value;
+  return text->references==INT32_MAX &&
+      (!text->length || (text->length==3 && !memcmp(text->data,"raw",3)));
+}
+uintptr_t raw_alloc(uintptr_t size) __asm__("mehfn.runtimeRawAlloc");
+uintptr_t raw_alloc(uintptr_t size) {
+  if(size!=32) fail("unexpected frame allocation size");
+  void *value=malloc(size); if(!value) fail("frame allocation");
+  ++frame_allocations; return (uintptr_t)value;
+}
+void raw_free(uintptr_t value) __asm__("mehfn.runtimeRawFree");
+void raw_free(uintptr_t value) {
+  if(!value || !frame_allocations) fail("frame allocation ownership");
+  --frame_allocations; free((void *)value);
+}
+void raw_retain_check(uintptr_t value) {
+  ++owner_calls;
+  if(value==(uintptr_t)&input) ++input.references;
+  else if(!immortal_text(value)) ++bad_owner;
+  else if(((const struct raw_text *)value)->length) literal=value;
+}
+void raw_release_check(uintptr_t value) {
+  ++owner_calls;
+  if(value==(uintptr_t)&input) {
+    if(input.references<=0) ++bad_owner; else --input.references;
+  } else if(value && !immortal_text(value)) ++bad_owner;
+}
 int main(void) {
-  const uintptr_t targets[]={(uintptr_t)raw_load,(uintptr_t)raw_store,(uintptr_t)typed_load,(uintptr_t)typed_store,(uintptr_t)atomic_add};
+  const uintptr_t targets[]={(uintptr_t)raw_load,(uintptr_t)raw_store,(uintptr_t)typed_load,(uintptr_t)typed_store,(uintptr_t)atomic_add,(uintptr_t)reference_load,(uintptr_t)reference_store};
   unsigned failures=0;
   for(unsigned op=0;op<sizeof targets/sizeof targets[0];++op) {
     capacity=65536; active=malloc(capacity); if(!active) fail("stack allocation");
@@ -21,11 +59,29 @@ int main(void) {
     memset(collection_args,0,sizeof collection_args); memset(collection_kinds,0,sizeof collection_kinds);
     memset(collection_initial,0,sizeof collection_initial);
     collection_kinds[0]=1; collection_args[1]=moving_bait; collection_initial[0]=17;
+    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op>=5;
+    if(op>=5) collection_initial[0]=(uintptr_t)&input;
     run_collection(targets[op]);
-    bool valid=migrations==1 && !exec[ROOT_OFFSET/8];
+    raw_owner_moves=0;
+    bool valid=migrations==1+owner_calls && !exec[ROOT_OFFSET/8] && !frame_allocations &&
+        !coro[(CORO_SIZE-8)/8];
     if(op==0 || op==2) valid &= collection_result==17;
     else if(op==4) valid &= collection_result==17+moving_bait && collection_output[0]==17+moving_bait;
-    else valid &= collection_output[0]==moving_bait;
+    else if(op<5) valid &= collection_output[0]==moving_bait;
+    else if(op==5) {
+      valid &= collection_result==(uintptr_t)&input && input.references==2;
+      if(collection_result==(uintptr_t)&input) raw_release_check(collection_result);
+      valid &= input.references==1;
+      raw_release_check((uintptr_t)&input);
+      valid &= input.references==0;
+    } else {
+      valid &= input.references==0 && literal && collection_output[0]==literal;
+      if(literal && collection_output[0]==literal) {
+        const struct raw_text *text=(const void *)literal;
+        valid &= text->references==INT32_MAX && text->length==3 && !memcmp(text->data,"raw",3);
+      }
+    }
+    valid &= !bad_owner;
     if(!valid) { fprintf(stderr,"raw operand %u: wrong result after moves=%u\n",op,migrations); ++failures; }
     free(active); for(unsigned i=0;i<migrations;++i) free(retired_stacks[i]);
     active=NULL; limit=0;
