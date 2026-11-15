@@ -1,0 +1,24 @@
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+/* Ordinary C stacks do not migrate. Keep an unexpected growth call fatal. */
+uintptr_t meh_stack_limit(void) { return 0; }
+void meh_morestack(void) { abort(); }
+
+extern int64_t state __asm__("var.runtimeRootState");
+extern int64_t lower(int64_t) __asm__("mehfn.lowerValue");
+extern int64_t unused(void) __asm__("mehfn.unreferencedValue");
+extern int8_t signed_result(void) __asm__("mehfn.signedResult");
+extern uint8_t unsigned_result(void) __asm__("mehfn.unsignedResult");
+extern bool invert(bool) __asm__("mehfn.invert");
+struct pair { int64_t value; bool negative; };
+extern struct pair pair(int64_t) __asm__("mehfn.pair");
+int main(void) {
+	if(state!=17 || lower(2)!=19 || unused()!=51) return 1;
+	state=-5; if(lower(7)!=2) return 2;
+	if(signed_result()!=-7 || unsigned_result()!=255 || !invert(false) || invert(true)) return 3;
+	struct pair a=pair(-9),b=pair(8);
+	if(a.value!=-8 || !a.negative || b.value!=9 || b.negative) return 4;
+	return 0;
+}
