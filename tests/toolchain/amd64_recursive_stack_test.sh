@@ -142,22 +142,32 @@ MEH
 		cat "$work/rejection.log" >&2; exit 1
 	fi
 fi
-# A frame that can exhaust the callee-entry margin needs a check before its
-# reserved homes. Keep that combination rejected until the prefix supports it.
-awk 'BEGIN {
-	printf "fn Recursive(n:int64";
-	for (i=0; i<96; i++) printf ",a%d:int64",i;
-	printf ") int64 { if n<=0 { ret a0 }; ret Recursive(n-1";
-	for (i=0; i<96; i++) printf ",a%d",i;
-	print ") }";
-}' > "$work/reject/main.meh"
-if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 \
-	"$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force \
-	-o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
-	printf 'Oversized recursive frame was accepted\n' >&2; exit 1
-fi
-if ! grep -F 'recursive calls require runtime stack growth' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then
-	cat "$work/rejection.log" >&2; exit 1
+# A large scalar frame must migrate before reserving its homes. Keep 96
+# locals live across recursion and reuse the mixed-argument/migration policy.
+if [ "$rooted" != 1 ]; then
+	mkdir "$work/large"
+	run ruby "$fixture/large_scalar_source.rb" "$fixture/recursive.meh" "$fixture/recursive_policy.c" "$work/large"
+	for pipeline in legacy local registers; do
+		mkdir "$work/large/$pipeline"
+		run env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" LLVM_AS="$work/deny/llvm-as" LLVM_LINK="$work/deny/llvm-link" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" \
+			"$compiler" build "$work/large/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/large/$pipeline/recursion.o"
+		run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/large/$pipeline/recursion.o" "$work/support.o" -o "$work/large/$pipeline/combined.o"
+		driver "$work/large/$pipeline/combined.o" "$work/large/driver.c"
+		printf 'PASS large recursive scalar frame: %s\n' "$pipeline"
+	done
+	if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+		run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/large/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/large/reference.ll"
+		run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.LargeParams "$work/large/reference.ll" -o "$work/large/reference.bc"
+		printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/large/reference.c"
+		cat "$work/large/driver.c" >> "$work/large/reference.c"
+		for level in 0 2; do
+			passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+			run "$AMD64_RAW_OPT" "--passes=$passes" "$work/large/reference.bc" -o "$work/large/optimised.bc"
+			run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/large/optimised.bc" -o "$work/large/reference.o"
+			driver "$work/large/reference.o" "$work/large/reference.c"
+			printf 'PASS large recursive scalar numeric control: LLVM O%s\n' "$level"
+		done
+	fi
 fi
 [ ! -s "$work/blocked.log" ] || { cat "$work/blocked.log" >&2; exit 1; }
 # Keep the ordinary LLVM numeric/ABI oracle independent of native stack checks.
