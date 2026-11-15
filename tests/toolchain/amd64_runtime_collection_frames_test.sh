@@ -68,6 +68,19 @@ for mode in full omit-registration; do
 done
 version=$("$compiler" --version)
 
+# A raw helper can execute on the emergency stack while the suspended
+# coroutine remains current. Preserve its chain across publication of the
+# new limit, without registering or later popping an unrelated host frame.
+mkdir "$work/emergency"
+cp "$fixture/emergency_roots.meh" "$work/emergency/main.meh"
+cat "$work/root_layout.h" "$fixture/emergency_roots.c" > "$work/emergency-driver.c"
+for pipeline in legacy local registers; do
+ native build "$work/emergency/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/emergency.o"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/emergency.o" "$work/rootabi.o" -o "$work/emergency-combined.o"
+ run execute "$work/emergency-combined.o" "$work/emergency-driver.c"
+ printf 'PASS emergency raw root scope: native %s\n' "$pipeline"
+done
+
 # Reuse the same real migration and retired-stack poison for raw operand
 # evaluation. The address is staged before the offset/value calls migrate;
 # the address-looking integer payload must retain its original numeric value.

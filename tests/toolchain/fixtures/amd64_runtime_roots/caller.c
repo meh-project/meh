@@ -62,7 +62,8 @@ int main(void) {
 	if(!task_ordered() || task_order!=12 || joined!=-7 || task_timeout!=8) return 12;
 	if(builtin_map(256,7)!=263 || held!=dropped || root_pushes!=root_pops) return 13;
 #ifdef NATIVE_ROOTS
-	if(!held || root_pushes!=2) return 14;
+	/* The bounded entry still probes roots; the raw body sees the zero limit. */
+	if(!held || root_pushes!=1) return 14;
 #endif
 	return 0;
 }
