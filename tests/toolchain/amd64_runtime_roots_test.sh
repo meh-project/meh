@@ -61,6 +61,9 @@ for declaration in '@unsafe fn runtimeRawAlloc(size:uint64) float64 { ret 1.0 }'
 	run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing allocator" unless s.sub!(/^@unsafe fn runtimeRawAlloc\([^\n]+$/,ARGV[1]); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$declaration"
 	reject 'native local runtime provider ABI mismatch: mehfn.runtimeRawAlloc'
 done
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing calendar provider" unless s.sub!(/^fn localYear\([^\n]+$/,"fn localYear(epoch:int64) float64 { ret 1.0 }"); File.write(p,s)' "$work/stdlib/runtime/runtime.meh"
+reject 'native local runtime provider ABI mismatch: mehfn.localYear'
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
