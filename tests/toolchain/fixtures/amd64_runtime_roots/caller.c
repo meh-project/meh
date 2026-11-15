@@ -14,6 +14,7 @@ extern int64_t unused(void) __asm__("mehfn.unreferencedValue");
 extern int8_t signed_result(void) __asm__("mehfn.signedResult");
 extern uint8_t unsigned_result(void) __asm__("mehfn.unsignedResult");
 extern bool invert(bool) __asm__("mehfn.invert");
+extern int64_t builtin_year(int64_t) __asm__("mehfn.builtinYearProbe");
 struct pair { int64_t value; bool negative; };
 extern struct pair pair(int64_t) __asm__("mehfn.pair");
 int main(void) {
@@ -25,5 +26,6 @@ int main(void) {
 	uintptr_t p=raw_allocation();
 	if(!p || *(uint64_t *)p!=0x1234) return 5;
 	free((void *)p);
+	if(builtin_year(-7)!=1993 || builtin_year(13)!=2013) return 6;
 	return 0;
 }
