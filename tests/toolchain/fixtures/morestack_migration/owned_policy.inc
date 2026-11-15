@@ -58,6 +58,8 @@ void owned_weak(uintptr_t address) __asm__("mehfn.weakNil");
 void owned_weak(uintptr_t address) { (void)address; }
 void owned_nil(uint64_t file,int64_t line) __asm__("mehfn.nilDeref");
 void owned_nil(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected nil"); }
+void owned_bounds(uint64_t list,int64_t index) __asm__("mehfn.listBounds");
+void owned_bounds(uint64_t list,int64_t index) { (void)list; (void)index; fail("unexpected list bounds"); }
 void unavailable_callback(uint64_t value) { (void)value; fail("unsupported runtime callback used"); }
 void unused_resume(uint64_t x) __asm__("mehfn.resumeOwnedTeardown");
 void unused_channel(uint64_t x) __asm__("mehfn.chanTeardownFinish");
@@ -75,8 +77,8 @@ static void owned_controls(void) {
 #ifdef LLVM_CONTROL
  moves=1;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<4;++mode) for(unsigned d=0;d<4;++d) {
-  unsigned n=depths[d],nodes=n+(mode==3); uint64_t bait=UINT64_C(0x8123456789abcdef);
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<9;++mode) for(unsigned d=0;d<4;++d) {
+  unsigned n=depths[d],nodes=mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
   uint64_t value;
@@ -85,7 +87,9 @@ static void owned_controls(void) {
 #endif
   value=RunOwned(n,bait,mode);
   uint64_t wanted=0;
-  if(mode==3) wanted=(uint64_t)n*(n+1)/2+n+1;
+  if(mode==3 || mode==4) wanted=(uint64_t)n*(n+1)/2+n+1;
+  else if(mode==6) wanted=n+1;
+  else if(mode>=5) wanted=1;
   else for(unsigned i=n;i>0;--i) wanted=wanted*17+i;
   if(value!=wanted || OwnedDeaths()!=nodes || OwnedMismatch() || owned_nodes!=nodes || owned_count!=owned_freed || owned_coro[OWNED_CLEANUP_OFFSET/8])
    fail("owned recursion result, lifetime or cleanup registration");
@@ -101,5 +105,5 @@ static void owned_controls(void) {
 #if OWNED_DIAGNOSTICS
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
 #endif
- puts("owned cleanup: recursive classes/lists, shared children, heap locals, native providers and moving stacks pass");
+ puts("owned cleanup: recursive classes/lists, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
 }
