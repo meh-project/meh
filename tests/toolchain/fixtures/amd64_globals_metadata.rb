@@ -20,17 +20,22 @@ strings=sections[names]; strings=object[strings[4],strings[5]]
 name=->(n){strings[n..].split("\0",2).first}
 byname=sections.to_h{|s|[name.call(s[0]),s]}
 data=byname.fetch('.data'); bss=byname.fetch('.bss')
-raise 'storage metadata' unless data[1]==1 && bss[1]==8 && data[2]==3 && bss[2]==3 && data[8]==8 && bss[8]==8 && data[5]==40 && bss[5]==9
+raise 'storage metadata' unless data[1]==1 && bss[1]==8 && data[2]==3 && bss[2]==3 && data[8]==8 && bss[8]==8 && data[5]==56 && bss[5]==9
 symtab=byname.fetch('.symtab'); strtab=sections[symtab[6]]; strtab=object[strtab[4],strtab[5]]
 symbols=(symtab[5]/24).times.map do |n|
  at=symtab[4]+n*24; name,info,_,section,value,size=object[at,24].unpack('VCCvQ<2')
  [strtab[name..].split("\0",2).first,info,section,value,size]
 end
 globals=symbols.select{|s|s[0].start_with?('var.globals.')}
-raise 'global symbol count' unless globals.size==7
+raise 'global symbol count' unless globals.size==9
+expected={'Initial'=>(1<<64)-73,'zero'=>0,'maximum'=>(1<<64)-1,'minimum'=>1<<63,
+ 'enabled'=>1,'Disabled'=>0,'trailing'=>17,'real'=>[1.0].pack('E').unpack1('Q<'),
+ 'single'=>[16777219.0].pack('E').unpack1('Q<')}
 globals.each do |s|
  raise 'global binding/type/alignment' unless s[1]==1 && [1,8].include?(s[4]) && s[3]%s[4]==0
  section=sections[s[2]]; raise 'symbol extent' unless s[3]+s[4]<=section[5]
+ value=section[1]==8 ? 0 : object[section[4]+s[3],s[4]].unpack1(s[4]==1 ? 'C' : 'Q<')
+ raise "folded global bits: #{s[0]}" unless value==expected.fetch(s[0].delete_prefix('var.globals.'))
 end
 relocations=0
 sections.select{|s|s[1]==4}.each do |s|
