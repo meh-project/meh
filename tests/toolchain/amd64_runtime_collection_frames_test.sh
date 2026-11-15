@@ -90,6 +90,32 @@ migrateRaw:
  mov %rbp,%rsp
  pop %rbp
  ret
+.globl mehfn.strRetain
+mehfn.strRetain:
+ push %rbp
+ mov %rsp,%rbp
+ call raw_retain_check
+ cmpq $0,raw_owner_moves(%rip)
+ je 1f
+ xor %edi,%edi
+ call migrateRaw
+1:
+ mov %rbp,%rsp
+ pop %rbp
+ ret
+.globl mehfn.strRelease
+mehfn.strRelease:
+ push %rbp
+ mov %rsp,%rbp
+ call raw_release_check
+ cmpq $0,raw_owner_moves(%rip)
+ je 1f
+ xor %edi,%edi
+ call migrateRaw
+1:
+ mov %rbp,%rsp
+ pop %rbp
+ ret
 ASM
 # The production migration assembly follows the collection bridges in support.s.
 for symbol in meh_morestack meh_relocate_address meh_current_fp; do
@@ -107,18 +133,19 @@ for pipeline in legacy local registers; do
   if [ "$mode" = full ]; then run execute "$work/raw-operands-combined.o" "$work/raw-operands.c";
   else
    result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
-   failures=$(grep -c 'raw operand .*wrong result after moves=1' "$work/raw-operands-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$failures" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
+   failures=$(grep -c 'raw operand .*wrong result after moves=' "$work/raw-operands-negative.log" || true)
+   scalars=$(grep -c 'raw operand [0-4]: wrong result after moves=1' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 7 ] || [ "$scalars" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
   fi
  done
  printf 'PASS raw operand migration: native %s\n' "$pipeline"
 done
-run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/raw-operands-full.ll"
+run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/raw-operands-original.ll"
 printf '#define RAW_OPERAND_PREFIX "mehfn."\n' > "$work/raw-operands-reference.c"
 cat "$work/raw-operands.c" >> "$work/raw-operands-reference.c"
 for mode in full omit-registration; do
- run ruby "$fixture/map_runtime_ir.rb" "$work/raw-operands-full.ll" "$work/raw-operands-$mode.ll" "$mode" raw-operands
- run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Load,mehfn.Store,mehfn.TypedLoad,mehfn.TypedStore,mehfn.AtomicAdd "$work/raw-operands-$mode.ll" -o "$work/raw-operands.bc"
+ run ruby "$fixture/map_runtime_ir.rb" "$work/raw-operands-original.ll" "$work/raw-operands-$mode.ll" "$mode" raw-operands
+ run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Load,mehfn.Store,mehfn.TypedLoad,mehfn.TypedStore,mehfn.AtomicAdd,mehfn.ReferenceLoad,mehfn.ReferenceStore "$work/raw-operands-$mode.ll" -o "$work/raw-operands.bc"
  for level in 0 2; do
   passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
   run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/raw-operands.bc" -o "$work/raw-operands-optimised.bc"
@@ -127,8 +154,9 @@ for mode in full omit-registration; do
   if [ "$mode" = full ]; then run execute "$work/raw-operands-combined.o" "$work/raw-operands-reference.c"; printf 'PASS raw operand migration: LLVM O%s\n' "$level";
   else
    result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands-reference.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
-   failures=$(grep -c 'raw operand .*wrong result after moves=1' "$work/raw-operands-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$failures" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing LLVM raw operand roots were not detected\n' >&2; exit 1; fi
+   failures=$(grep -c 'raw operand .*wrong result after moves=' "$work/raw-operands-negative.log" || true)
+   scalars=$(grep -c 'raw operand [0-4]: wrong result after moves=1' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 7 ] || [ "$scalars" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing LLVM raw operand roots were not detected\n' >&2; exit 1; fi
   fi
  done
 done
