@@ -47,7 +47,7 @@ int main(void) {
   capacity = 65536; active = malloc(capacity);
   if (!active) fail("environment stack allocation");
   moving_top = (uintptr_t)active + capacity; moving_bait = moving_top - 128;
-  limit = (uintptr_t)active; migrations = 0;
+  limit = moving_top - 16; migrations = 0;
   memset(coro, 0, sizeof coro); memset(exec, 0, sizeof exec);
   coro[0] = (uintptr_t)exec; current_coro = (uintptr_t)coro;
   environment_key = (uintptr_t)&input;
@@ -55,9 +55,9 @@ int main(void) {
   const struct environment_text *text = (const void *)environment_value;
   unsigned expected_moves =
 #ifdef NATIVE_ENVIRONMENT
-      1;
-#else
       2;
+#else
+      3;
 #endif
   if (migrations != expected_moves || environment_found != (environment_operation != 1) ||
       environment_marker != moving_bait || exec[ROOT_OFFSET / 8] ||
