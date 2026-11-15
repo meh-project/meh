@@ -67,6 +67,72 @@ for mode in full omit-registration; do
  done
 done
 version=$("$compiler" --version)
+
+# Reuse the same real migration and retired-stack poison for raw operand
+# evaluation. The address is staged before the offset/value calls migrate;
+# the address-looking integer payload must retain its original numeric value.
+mkdir "$work/raw-operands"
+cp "$fixture/raw_operands.meh" "$work/raw-operands/main.meh"
+run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_operands_policy.inc" "$work/raw-operands.c"
+run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl mapGrow"; abort "missing support boundary" unless source.include?(marker); File.write(ARGV[1],source.split(marker,2)[0])' "$work/support.s" "$work/raw-operands.s"
+# Preserve the scalar return word without registering it as an address.
+cat >> "$work/raw-operands.s" <<'ASM'
+.text
+.globl migrateRaw
+migrateRaw:
+ push %rbp
+ mov %rsp,%rbp
+ push %rdi
+ sub $8,%rsp
+ mov $1024,%edi
+ call meh_morestack
+ mov -8(%rbp),%rax
+ mov %rbp,%rsp
+ pop %rbp
+ ret
+ASM
+# The production migration assembly follows the collection bridges in support.s.
+for symbol in meh_morestack meh_relocate_address meh_current_fp; do
+ awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/raw-operands.s"
+done
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/raw-operands.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/raw-operands.s" -o "$work/raw-operands-support.o"
+sed 's/jmp rootabi.RootPush/ret/' "$work/raw-operands.s" > "$work/raw-operands-no-roots.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/raw-operands-no-roots.s" -o "$work/raw-operands-no-roots.o"
+for pipeline in legacy local registers; do
+ native build "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rawOperands.o"
+ for mode in full no-roots; do
+  support="$work/raw-operands-support.o"; if [ "$mode" = no-roots ]; then support="$work/raw-operands-no-roots.o"; fi
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/rawOperands.o" "$work/rootabi.o" "$support" -o "$work/raw-operands-combined.o"
+  if [ "$mode" = full ]; then run execute "$work/raw-operands-combined.o" "$work/raw-operands.c";
+  else
+   result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
+   failures=$(grep -c 'raw operand .*wrong result after moves=1' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
+  fi
+ done
+ printf 'PASS raw operand migration: native %s\n' "$pipeline"
+done
+run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/raw-operands-full.ll"
+printf '#define RAW_OPERAND_PREFIX "mehfn."\n' > "$work/raw-operands-reference.c"
+cat "$work/raw-operands.c" >> "$work/raw-operands-reference.c"
+for mode in full omit-registration; do
+ run ruby "$fixture/map_runtime_ir.rb" "$work/raw-operands-full.ll" "$work/raw-operands-$mode.ll" "$mode" raw-operands
+ run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Load,mehfn.Store,mehfn.TypedLoad,mehfn.TypedStore,mehfn.AtomicAdd "$work/raw-operands-$mode.ll" -o "$work/raw-operands.bc"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/raw-operands.bc" -o "$work/raw-operands-optimised.bc"
+  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/raw-operands-optimised.bc" -o "$work/raw-operands-reference.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/raw-operands-reference.o" "$work/rootabi.o" "$work/raw-operands-support.o" -o "$work/raw-operands-combined.o"
+  if [ "$mode" = full ]; then run execute "$work/raw-operands-combined.o" "$work/raw-operands-reference.c"; printf 'PASS raw operand migration: LLVM O%s\n' "$level";
+  else
+   result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands-reference.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
+   failures=$(grep -c 'raw operand .*wrong result after moves=1' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing LLVM raw operand roots were not detected\n' >&2; exit 1; fi
+  fi
+ done
+done
+
 run ruby "$fixture/map_runtime_source.rb" "$stdlib" "$work" "$version" collections
 for pipeline in legacy local registers; do
  native build "$work/collections-provider/main.meh" --stdlib "$work/collections-stdlib" --target linux/amd64 --runtime full --force -o "$work/collection.o"

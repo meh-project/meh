@@ -5,6 +5,7 @@ environment_body=%w[envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto
 keep=%w[mehfn.mapSet mehfn.mapHash mehfn.mapKeysEqual mehfn.hashBytes]
 keep=%w[mehfn.setAdd mehfn.setHash mehfn.setKeysEqual mehfn.hashBytes] if ARGV[3]=='set'
 keep=%w[hashBytes mapHash mapKeysEqual mapSet mapGet mapDelete mapIter setHash setKeysEqual setAdd setHas setDelete setIter].map { |name| 'mehfn.'+name } if ARGV[3]=='collections'
+keep=%w[mehfn.Load mehfn.Store mehfn.TypedLoad mehfn.TypedStore mehfn.AtomicAdd] if ARGV[3]=='raw-operands'
 if ARGV[3]=='environment'
  keep=%w[mehfn.envGetInto mehfn.runtimeEnvSetInto mehfn.runtimeEnvUnsetInto mehfn.envPairInto]
 end
@@ -35,7 +36,7 @@ source=source.gsub(/^define [^\n]+\n.*?^}\n/m) do |body|
   end
   keep.include?(name) ? body.sub(/^define internal /,'define ') : body
  else
-  header.sub(/^define (?:internal )?/,'declare ').sub(/ \{\s*$/,"\n")
+  header.sub(/^define (?:internal |weak )?/,'declare ').sub(/ \{\s*$/,"\n")
  end
 end
 abort "missing production runtime definitions" unless found.keys.sort==keep.sort
