@@ -223,6 +223,7 @@ fn Unsupported(value:int64) { match value { case "wrong": {} } }|match case valu
 class MatchPayload { value:int64 } fn Unsupported(value:MatchPayload) { match value { case nil: {} } }|native value matches require scalar or string subjects
 @manual fn Unsupported() { match "value" { case "value": {} } }|native string matches require automatic ownership
 @manual fn Unsupported(value:buffer) { value.freeze() }|native buffer freeze requires automatic list ownership
+class BufferEscape { value:buffer } fn makeBufferEscape() BufferEscape { ret new BufferEscape } fn Unsupported() buffer { ret makeBufferEscape().value }|native buffer handles from temporary classes require a scoped buffer operation
 fn Unsupported() { AnyForeign(1) } extern fn AnyForeign(value:any)|native C any arguments require pair ownership lowering
 fn Unsupported() { _=AnyForeign() } extern fn AnyForeign() any|native C any results require pair ownership lowering
 class BorrowedAny { value:borrow[any] } fn Unsupported() { _=new BorrowedAny }|native owned class fields require ordinary ownership
