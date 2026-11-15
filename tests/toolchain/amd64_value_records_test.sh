@@ -39,8 +39,9 @@ chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
 export AMD64_VALUE_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
 driver() {
- if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2"
- else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$2" "$1" -o "$work/check"; run "$work/check"; fi
+ cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$2" > "$work/hosted-driver.c"
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$work/hosted-driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/hosted-driver.c" "$1" -o "$work/check"; run "$work/check"; fi
 }
 for pipeline in legacy local registers; do
  for runtime in minimal full; do
