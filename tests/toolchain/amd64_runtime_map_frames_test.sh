@@ -170,8 +170,9 @@ for pipeline in legacy local registers; do
 done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
 # Reuse the same production roots and migration policy for the environment
-# output boundary. LLVM migrates in both lookup and publication; the native
-# producer is deliberately nonmigrating, and publication still moves its stack.
+# output boundary. Force the generated entry check to migrate before the body
+# receives its output address. LLVM also migrates in lookup and publication;
+# the native fixture producer is nonmigrating, and publication moves its stack.
 run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing migration policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing retired-stack cleanup" unless policy.scan("free(active);").length==1; policy=policy.sub("free(active);","retired_stacks[migrations] = active;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/environment_policy.inc" "$work/environment-driver.c"
 cp "$fixture/environment_probe.s" "$work/environment-support.s"
 for symbol in meh_morestack meh_relocate_address meh_current_fp; do
@@ -183,7 +184,7 @@ environment_execute() {
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$work/environment-driver.c";
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/environment-driver.c" "$1" -o "$work/environment-check" && "$work/environment-check"; fi
 }
-for mode in full omit-entry-root omit-publisher-root; do
+for mode in full omit-entry-root omit-publisher-root omit-entry-registration; do
  run ruby "$fixture/map_runtime_ir.rb" "$work/full.ll" "$work/environment-$mode.ll" "$mode" environment
  run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.envGetInto,mehfn.runtimeEnvSetInto,mehfn.runtimeEnvUnsetInto "$work/environment-$mode.ll" -o "$work/environment-$mode.bc"
  for level in 0 2; do
@@ -197,7 +198,7 @@ for mode in full omit-entry-root omit-publisher-root; do
   else
    result=0
    environment_execute "$work/environment-combined.o" > "$work/environment-negative.log" 2>&1 || result=$?
-   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=2 ' "$work/environment-negative.log" || true)
+   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=3 ' "$work/environment-negative.log" || true)
    if [ "$result" != 1 ] || [ "$failures" != 3 ]; then
     cat "$work/environment-negative.log" >&2; printf 'Missing environment output root was not detected\n' >&2; exit 1
    fi
@@ -236,7 +237,7 @@ for pipeline in legacy local registers; do
   else
    result=0
    environment_execute "$work/environment-native.o" > "$work/environment-negative.log" 2>&1 || result=$?
-   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=1 ' "$work/environment-negative.log" || true)
+   failures=$(grep -cF 'runtime environment frames: result or marker changed (moves=2 ' "$work/environment-negative.log" || true)
    if [ "$result" != 1 ] || [ "$failures" != 3 ]; then
     cat "$work/environment-negative.log" >&2; printf 'Missing native environment roots were not detected\n' >&2; exit 1
    fi
