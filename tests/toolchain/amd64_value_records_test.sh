@@ -90,7 +90,7 @@ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pi
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/imports-image"; else run "$work/imports-image"; fi
 run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/multi-programme/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime minimal --linker "$linker" --linker-script "$work/heap.ld" --force -o "$work/multi-image"
 if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$work/multi-image"; else run "$work/multi-image"; fi
- for rejection in imported-global managed borrowed-class class-destructors class-cycle owned-borrow recursive nullable field-move free; do
+ for rejection in imported-global managed borrowed-class class-destructors class-cycle owned-borrow recursive nullable union-managed union-record-arm union-c-record union-foreign field-move free; do
   case "$rejection" in
    imported-global) body='@inc ./bad
 fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64, bool or a supported hosted managed handle without storage attributes';;
@@ -113,6 +113,16 @@ fn Run() uint64 { p=new Outer; ret 0 }'; message='native owned class fields requ
 fn Run() uint64 { p=new Outer; ret 0 }'; message='recursively contains itself';;
    nullable) body='struct Outer { point:Point? }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal records require nonempty plain fields without methods or nullable storage';;
+   union-managed) body='union Choice { text:string; bits:uint64 }
+fn Run() uint64 { value=new Choice; ret value.bits }'; message="union field 'text' cannot be a managed type";;
+   union-record-arm) body='union Choice { point:Point; bits:uint64 }
+fn Run() uint64 { value=new Choice; ret value.bits }'; message='native scalar unions require ordinary scalar fields';;
+   union-c-record) body='union Choice { bits:uint64 }
+struct Outer { choice:Choice }
+fn Run(value:borrow[Outer]) uint64 { ret value.choice.bits }'; message='native C records containing unions require opaque field ownership lowering';;
+   union-foreign) body='union Choice { bits:uint64 }
+extern fn Other(value:borrow[Choice]) uint64
+fn Run() uint64 { value=new Choice; ret Other(value) }'; message='native foreign union calls require pointer ownership lowering';;
    field-move) body='struct Outer { point:Point }
 fn Run() uint64 { p=new Outer; q=move(p.point); ret q.value }'; message='move() accepts one variable argument';;
    free) body='fn Run() uint64 { p=new Point; free(p); ret 0 }'; message='cannot free a struct value';;
