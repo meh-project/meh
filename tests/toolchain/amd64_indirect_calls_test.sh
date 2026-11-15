@@ -179,7 +179,7 @@ while IFS='|' read -r source diagnostic; do
 done <<'TYPED_REJECTIONS'
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(Record) int64]) int64 { ret callback(new Record) }|native callable arguments require scalar or reference values
 fn Unsupported(callback:borrow[fn(value:borrow[string]) borrow(value) string],value:borrow[string]) int64 { ret len(callback(value)) }|native callable results require scalar or owned reference values
-fn Unsupported(callback:borrow[fn(int64) int64,int64]) int64 { a,b=callback(1); ret a+b }|native callables require at most one result
+fn Unsupported(callback:borrow[fn(int64) any,int64]) { a,b=callback(1) }|native callable result pairs require multi-lane return storage
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values require scalar or reference host signatures
 fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|recursive calls require runtime stack growth
 fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
