@@ -19,6 +19,20 @@ extern uint64_t mixed_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "Mixe
 extern uint64_t scalar_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ScalarAlias");
 extern uint64_t pointer_difference(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerDifference");
 extern uint64_t compound_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "CompoundAlias");
+extern uint64_t expression_alias(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ExpressionAlias");
+extern uint64_t mixed_expression(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "MixedExpression");
+extern uint64_t foreign_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ForeignArgument");
+extern uint64_t foreign_stack_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ForeignStackArgument");
+extern uint64_t direct_expression(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "DirectExpression");
+extern uint64_t inline_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "InlineArgument");
+extern uint64_t compound_expression(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "CompoundExpression");
+int64_t readRaw(uintptr_t address,uintptr_t offset) {
+  int64_t value; memcpy(&value,(const void *)(address+offset),sizeof value); return value;
+}
+int64_t readRawStack(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f,uintptr_t address,uintptr_t offset) {
+  if(a!=1 || b!=2 || c!=3 || d!=4 || e!=5 || f!=6) fail("raw stack argument ABI");
+  return readRaw(address,offset);
+}
 struct raw_text { int32_t references; const char *data; uint64_t capacity,length; };
 static struct raw_text input={1,"raw",0,3};
 static uintptr_t literal;
@@ -63,6 +77,9 @@ int main(void) {
 #if RAW_OPERAND_POINTER_ALIASES
     (uintptr_t)pointer_alias,(uintptr_t)mixed_alias,(uintptr_t)mixed_alias,
     (uintptr_t)scalar_alias,(uintptr_t)pointer_difference,(uintptr_t)compound_alias,
+    (uintptr_t)expression_alias,(uintptr_t)mixed_expression,(uintptr_t)mixed_expression,
+    (uintptr_t)foreign_argument,(uintptr_t)foreign_stack_argument,
+    (uintptr_t)direct_expression,(uintptr_t)inline_argument,(uintptr_t)compound_expression,
 #endif
   };
   unsigned failures=0;
@@ -82,8 +99,8 @@ int main(void) {
       collection_initial[1]=11;
       collection_initial[2]=17;
     }
-    if(op==8 || op==9) {
-      collection_args[1]=op==8;
+    if(op==8 || op==9 || op==14 || op==15) {
+      collection_args[1]=op==8 || op==14;
       collection_initial[0]=moving_top-16;
       collection_initial[1]=moving_bait;
     }
@@ -108,7 +125,8 @@ int main(void) {
         const struct raw_text *text=(const void *)literal;
         valid &= text->references==INT32_MAX && text->length==3 && !memcmp(text->data,"raw",3);
       }
-    } else if(op==9 || op==10 || op==11) valid &= collection_result==moving_bait;
+    } else if(op==9 || op==10 || op==11 || op==15) valid &= collection_result==moving_bait;
+    else if(op==16 || op==17 || op==19) valid &= collection_result==11;
     else valid &= collection_result==17;
     valid &= !bad_owner;
     if(!valid) { fprintf(stderr,"raw operand %u: wrong result after moves=%u\n",op,migrations); ++failures; }

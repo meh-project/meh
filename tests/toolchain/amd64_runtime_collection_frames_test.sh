@@ -148,7 +148,8 @@ for pipeline in legacy local registers; do
    result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
    failures=$(grep -c 'raw operand .*wrong result after moves=' "$work/raw-operands-negative.log" || true)
    scalars=$(grep -c 'raw operand [0-4]: wrong result after moves=1' "$work/raw-operands-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$failures" != 10 ] || [ "$scalars" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
+   numeric=$(grep -Ec 'raw operand (9|10|11|15): wrong result' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 17 ] || [ "$scalars" != 5 ] || [ "$numeric" != 0 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
   fi
  done
  printf 'PASS raw operand migration: native %s\n' "$pipeline"
