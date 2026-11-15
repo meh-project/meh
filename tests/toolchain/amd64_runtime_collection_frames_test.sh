@@ -171,23 +171,88 @@ for pipeline in legacy local registers; do
   else expect_missing "$work/combined.o" "$work/driver.c"; fi
  done
 done
+# Exercise production byte helpers (including the relative portable import)
+# and owned string constructors with caller-frame input and output buffers.
+run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing poison loop" unless policy.sub!("retired[i]=0x5A;","retired[i]=0x5A;\n\tretired[capacity-1]=0;"); abort "missing stack limit update" unless policy.sub!("limit = moved - 2048;","limit = (uintptr_t)active;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/buffer_policy.inc" "$work/buffer-driver.c"
+printf '#define BUFFER_LLVM 1\n' > "$work/buffer-reference.c"
+cat "$work/buffer-driver.c" >> "$work/buffer-reference.c"
+run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl mapGrow"; abort "missing support boundary" unless source.include?(marker); source=source.split(marker,2)[0]; abort "missing word address selectors" unless source.scan("lea (%rsp,%rax,8)").length==4; File.write(ARGV[1],source.gsub("lea (%rsp,%rax,8)","lea (%rsp,%rax,1)"))' "$fixture/collection_probe.s" "$work/buffer-support.s"
+cat >> "$work/buffer-support.s" <<'ASM'
+.text
+.globl mehfn.runtimeRawAlloc
+mehfn.runtimeRawAlloc:
+ push %rbp
+ mov %rsp,%rbp
+ call buffer_alloc
+ push %rax
+ sub $8,%rsp
+ mov $1024,%edi
+ call meh_morestack
+ mov -8(%rbp),%rax
+ mov %rbp,%rsp
+ pop %rbp
+ ret
+ASM
+for symbol in meh_morestack meh_relocate_address meh_current_fp; do
+ awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/buffer-support.s"
+done
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/buffer-support.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/buffer-support.s" -o "$work/buffer-support.o"
+sed 's/jmp rootabi.RootPush/ret/' "$work/buffer-support.s" > "$work/buffer-no-roots.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/buffer-no-roots.s" -o "$work/buffer-no-roots.o"
+expect_buffer_missing() {
+ result=0; execute "$1" "$2" > "$work/buffer-negative.log" 2>&1 || result=$?
+ # Fourteen cases require relocated addresses. Alias, non-positive lengths
+ # and null/empty string controls still have their declared semantics.
+ failures=$(grep -c 'buffer entry .*wrong result after moves=' "$work/buffer-negative.log" || true)
+ if [ "$result" != 1 ] || [ "$failures" != 14 ]; then cat "$work/buffer-negative.log" >&2; printf 'Missing buffer entry roots were not detected\n' >&2; exit 1; fi
+}
+run ruby "$fixture/buffer_runtime_source.rb" "$stdlib" "$work" "$version"
+for pipeline in legacy local registers; do
+ native build "$work/buffer-provider/main.meh" --stdlib "$work/buffer-stdlib" --target linux/amd64 --runtime full --force -o "$work/buffer.o"
+ for mode in full no-roots; do
+  support="$work/buffer-support.o"; if [ "$mode" = no-roots ]; then support="$work/buffer-no-roots.o"; fi
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/buffer.o" "$work/rootabi.o" "$support" -o "$work/buffer-combined.o"
+  if [ "$mode" = full ]; then run execute "$work/buffer-combined.o" "$work/buffer-driver.c"; printf 'PASS buffer entry migration: native %s\n' "$pipeline";
+  else expect_buffer_missing "$work/buffer-combined.o" "$work/buffer-driver.c"; fi
+ done
+done
+entries=mehfn.bytesMoveRaw,mehfn.bytesMovePortableRaw,mehfn.bytesCopyUnalignedRaw,mehfn.bytesZeroRaw,mehfn.strNew,mehfn.strFromCstring
+for mode in full omit-buffer-entry-registration; do
+ run ruby "$fixture/map_runtime_ir.rb" "$work/full.ll" "$work/buffer-$mode.ll" "$mode" buffers
+ run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify "--internalize-public-api-list=$entries" "$work/buffer-$mode.ll" -o "$work/buffer.bc"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/buffer.bc" -o "$work/buffer-optimised.bc"
+  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/buffer-optimised.bc" -o "$work/buffer-reference.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/buffer-reference.o" "$work/rootabi.o" "$work/buffer-support.o" -o "$work/buffer-combined.o"
+  if [ "$mode" = full ]; then run execute "$work/buffer-combined.o" "$work/buffer-reference.c"; printf 'PASS buffer entry migration: LLVM O%s\n' "$level";
+  else expect_buffer_missing "$work/buffer-combined.o" "$work/buffer-reference.c"; fi
+ done
+done
+
 mkdir -p "$work/schema-stdlib/runtime" "$work/schema-source"
 cp "$work/collections-stdlib/runtime/manifest.json" "$work/schema-stdlib/runtime/manifest.json"
 ln -s "$stdlib/os" "$work/schema-stdlib/os"
-while IFS='|' read -r declaration caller; do
+while IFS='|' read -r entry declaration caller; do
  printf '@mod runtime\n%s\n' "$declaration" > "$work/schema-stdlib/runtime/runtime.meh"
  printf '@inc runtime\n@mod runtime\n%s\n' "$caller" > "$work/schema-source/main.meh"
  if native_command build "$work/schema-source/main.meh" --stdlib "$work/schema-stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejected.log" 2>&1; then
   printf 'Incompatible raw frame ABI was accepted\n' >&2; exit 1
  fi
- if ! grep -F 'incompatible runtime hashBytes frame signature' "$work/rejected.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
+ if ! grep -F "incompatible runtime $entry frame signature" "$work/rejected.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
 done <<'CASES'
-fn hashBytes(data:uint64,count:float64) uint64 { ret uint64(0) }|fn Schema(data:uint64) uint64 { ret hashBytes(data,8.0) }
-fn hashBytes(data:int64,count:int64) uint64 { ret uint64(0) }|fn Schema(data:int64) uint64 { ret hashBytes(data,8) }
-fn hashBytes(data:uint64,count:int64) bool { ret false }|fn Schema(data:uint64) bool { ret hashBytes(data,8) }
-fn hashBytes(data:uint64,count:int64,extra:uint64) uint64 { ret extra }|fn Schema(data:uint64) uint64 { ret hashBytes(data,8,uint64(0)) }
-fn hashBytes(data:uint32,count:int64) uint64 { ret uint64(data) }|fn Schema(data:uint32) uint64 { ret hashBytes(data,8) }
-fn hashBytes(data:uint64,count:int64) uint32 { ret uint32(0) }|fn Schema(data:uint64) uint32 { ret hashBytes(data,8) }
+hashBytes|fn hashBytes(data:uint64,count:float64) uint64 { ret uint64(0) }|fn Schema(data:uint64) uint64 { ret hashBytes(data,8.0) }
+hashBytes|fn hashBytes(data:int64,count:int64) uint64 { ret uint64(0) }|fn Schema(data:int64) uint64 { ret hashBytes(data,8) }
+hashBytes|fn hashBytes(data:uint64,count:int64) bool { ret false }|fn Schema(data:uint64) bool { ret hashBytes(data,8) }
+hashBytes|fn hashBytes(data:uint64,count:int64,extra:uint64) uint64 { ret extra }|fn Schema(data:uint64) uint64 { ret hashBytes(data,8,uint64(0)) }
+hashBytes|fn hashBytes(data:uint32,count:int64) uint64 { ret uint64(data) }|fn Schema(data:uint32) uint64 { ret hashBytes(data,8) }
+hashBytes|fn hashBytes(data:uint64,count:int64) uint32 { ret uint32(0) }|fn Schema(data:uint64) uint32 { ret hashBytes(data,8) }
+bytesMoveRaw|fn bytesMoveRaw(destination:uint64,source:uint64,count:uint64) {}|fn Schema(destination:uint64,source:uint64) { bytesMoveRaw(destination,source,uint64(8)) }
+bytesZeroRaw|fn bytesZeroRaw(destination:uint32,count:int64) {}|fn Schema(destination:uint32) { bytesZeroRaw(destination,8) }
+strNew|fn strNew(data:uint64,length:int64) uint64 { ret uint64(0) }|fn Schema(data:uint64) uint64 { ret strNew(data,8) }
+strNew|fn strNew(data:uint64,length:uint32) string { ret "" }|fn Schema(data:uint64) string { ret strNew(data,uint32(8)) }
+strFromCstring|fn strFromCstring(data:int64) string { ret "" }|fn Schema(data:int64) string { ret strFromCstring(data) }
 CASES
 # A matching name outside the selected SDK grants no raw-frame authority.
 printf '@mod runtime\nfn Anchor() {}\n' > "$work/schema-stdlib/runtime/runtime.meh"

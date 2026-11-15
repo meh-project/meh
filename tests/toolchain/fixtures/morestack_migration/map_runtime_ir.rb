@@ -6,6 +6,8 @@ keep=%w[mehfn.mapSet mehfn.mapHash mehfn.mapKeysEqual mehfn.hashBytes]
 keep=%w[mehfn.setAdd mehfn.setHash mehfn.setKeysEqual mehfn.hashBytes] if ARGV[3]=='set'
 keep=%w[hashBytes mapHash mapKeysEqual mapSet mapGet mapDelete mapIter setHash setKeysEqual setAdd setHas setDelete setIter].map { |name| 'mehfn.'+name } if ARGV[3]=='collections'
 keep=%w[mehfn.Load mehfn.Store mehfn.TypedLoad mehfn.TypedStore mehfn.AtomicAdd mehfn.ReferenceLoad mehfn.ReferenceStore mehfn.MovedString mehfn.coroFrameRegister mehfn.coroFrameForget mehfn.coroFrameRelease frame_release_frame_string] if ARGV[3]=='raw-operands'
+buffer_entries=%w[bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw bytesZeroRaw strNew strFromCstring].map { |name| 'mehfn.'+name }
+keep=buffer_entries+%w[strAlloc strLeakRegister leakRegister leakIsEnabled leakLockEnter leakLockExit].map { |name| 'mehfn.'+name } if ARGV[3]=='buffers'
 if ARGV[3]=='environment'
  keep=%w[mehfn.envGetInto mehfn.runtimeEnvSetInto mehfn.runtimeEnvUnsetInto mehfn.envPairInto]
 end
@@ -16,6 +18,11 @@ source=source.gsub(/^define [^\n]+\n.*?^}\n/m) do |body|
  if keep.include?(name) || keep.include?(entry)
   found[name]=true if keep.include?(name)
   body=body.gsub(/^  call void @mehfn\.coroRootsPush\([^\n]+\n/,'') if ARGV[2]=='omit-registration'
+  if ARGV[2]=='omit-buffer-entry-registration' && buffer_entries.include?(name)
+   abort 'missing protected buffer entry' unless body.include?('@meh.private.runtime.frame.')
+   abort 'missing buffer entry push/pop pair' unless body.scan(/^  call void @mehfn\.coroRoots(?:Push|Pop)\([^\n]*\n/).length==2
+   body=body.gsub(/^  call void @mehfn\.coroRoots(?:Push|Pop)\([^\n]*\n/,'')
+  end
   if ARGV[2]=='omit-entry-registration' && environment_body.keys.any? { |entry_name| name=='mehfn.'+entry_name }
    abort 'missing protected environment entry' unless body.include?('@meh.private.runtime.frame.')
    omitted=body.scan(/^  call void @mehfn\.coroRootsPush\([^\n]+\n/).length
