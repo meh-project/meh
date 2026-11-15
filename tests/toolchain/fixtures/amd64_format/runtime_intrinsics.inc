@@ -11,6 +11,8 @@ extern int64_t prefix##Shadow(void) __asm__(symbol "RuntimeIntrinsicShadow"); \
 extern int64_t prefix##Calendar(int64_t, int64_t) __asm__(symbol "RuntimeCalendar"); \
 extern int64_t prefix##Parts(int64_t, int64_t) __asm__(symbol "RuntimeCalendarParts"); \
 extern int64_t prefix##Year(int64_t) __asm__(symbol "RuntimeCanonicalYear"); \
+extern _Bool prefix##Missing(int64_t) __asm__(symbol "RuntimeTaskMissing"); \
+extern _Bool prefix##TaskPrecedence(void) __asm__(symbol "RuntimeTaskPrecedence"); \
 extern void prefix##Abort(int64_t) __asm__(symbol "RuntimeAbort"); \
 extern void prefix##StringTrap(int64_t) __asm__(symbol "RuntimeStringTrap"); \
 extern void prefix##Stderr(int64_t) __asm__(symbol "RuntimeRawStderr")
@@ -24,6 +26,12 @@ static void runtime_stats_check(struct runtime_leak_stats before, int64_t count,
     abort();
 }
 static void runtime_intrinsic_controls(void) {
+  if (!native_runtimeTaskPrecedence() || !reference_runtimeTaskPrecedence())
+    abort();
+  const int64_t absent_ids[]={-1,2147483647LL};
+  for(unsigned i=0;i<sizeof absent_ids/sizeof absent_ids[0];++i)
+    if(!native_runtimeMissing(absent_ids[i]) || !reference_runtimeMissing(absent_ids[i]))
+      abort();
   void (*aborts[])(int64_t) = {native_runtimeAbort, reference_runtimeAbort};
   void (*traps[])(int64_t) = {native_runtimeStringTrap, reference_runtimeStringTrap};
   void (*writers[])(int64_t) = {native_runtimeStderr, reference_runtimeStderr};

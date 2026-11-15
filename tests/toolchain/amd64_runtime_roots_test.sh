@@ -64,6 +64,11 @@ done
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing calendar provider" unless s.sub!(/^fn localYear\([^\n]+$/,"fn localYear(epoch:int64) float64 { ret 1.0 }"); File.write(p,s)' "$work/stdlib/runtime/runtime.meh"
 reject 'native local runtime provider ABI mismatch: mehfn.localYear'
+for entry in cancel joinTimeout; do
+	cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+	run ruby -e 'p=ARGV[0]; name=ARGV[1]; s=File.read(p); replacement="fn cancel(id:int64) bool { ret false }"; replacement="fn joinTimeout(id:int64,timeout:int64) int64 { ret timeout+id }" if name=="joinTimeout"; abort "missing task provider" unless s.sub!(/^fn #{name}\([^\n]+$/,replacement); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$entry"
+	reject "native local runtime provider ABI mismatch: mehfn.$entry"
+done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
