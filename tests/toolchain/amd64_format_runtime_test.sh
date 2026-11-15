@@ -59,7 +59,9 @@ cat "$fixture/runtime_embedded.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_embedded.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_descriptors.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_descriptors.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/scalar_unions.inc" "$fixture/callable_results.inc" "$fixture/float_globals.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" "$fixture/runtime_descriptors.inc" > "$work/driver.c"
+cat "$fixture/runtime_profile.meh" >> "$work/probe/main.meh"
+cat "$fixture/runtime_profile.meh" >> "$work/host/main.meh"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/scalar_unions.inc" "$fixture/callable_results.inc" "$fixture/float_globals.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" "$fixture/runtime_descriptors.inc" "$fixture/runtime_profile.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -167,6 +169,20 @@ while IFS= read -r declaration; do
 done <<'CONTRACTS'
 fn syscallDescriptorLock() int64 { ret 1 }
 @manual fn syscallDescriptorLock() {}
+CONTRACTS
+cp "$stdlib/runtime/embed.meh" "$work/embedded-stdlib/runtime/embed.meh"
+cp "$stdlib/runtime/descriptor_gate.meh" "$work/embedded-stdlib/runtime/descriptor_gate.meh"
+printf '@inc os\nfn Probe() { os.ProfileStop() }\n' > "$work/embedded-contract/main.meh"
+while IFS= read -r declaration; do
+ run ruby -e 'input,output,declaration=ARGV; count=0; source=File.read(input).gsub(/^fn profileDisable\(\)\n\{\n.*?^}/m) { count+=1; declaration }; abort "expected one profiler stop" unless count==1; File.write(output,source)' "$stdlib/runtime/profile.meh" "$work/embedded-stdlib/runtime/profile.meh" "$declaration"
+ rm -f "$work/rejected-profile.o"
+ if native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/embedded-contract/main.meh" --stdlib "$work/embedded-stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected-profile.o" > "$work/rejected.log" 2>&1; then
+  printf 'Incompatible profiler provider was accepted\n' >&2; exit 1
+ fi
+ if ! grep -F 'native profiler stop requires its analysed automatic void contract' "$work/rejected.log" > /dev/null || [ -e "$work/rejected-profile.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
+done <<'CONTRACTS'
+fn profileDisable() int64 { ret 1 }
+@manual fn profileDisable() {}
 CONTRACTS
 while IFS='|' read -r source diagnostic; do
  printf '%s\n' "$source" > "$work/probe/main.meh"
