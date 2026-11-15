@@ -19,6 +19,7 @@ mkdir "$work/source" "$work/deny"
 : > "$work/mehkfile"
 printf 'fn main() { values=map[int64]int64{7:11}; values[7]=22 }\n' > "$work/source/main.meh"
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
+native() { run env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" LLVM_AS="$work/deny/llvm-as" LLVM_LINK="$work/deny/llvm-link" "$@"; }
 # Keep the actual runtime bodies and signatures; externalise unrelated helpers
 # so a controlled callback can migrate and poison its caller's stack image.
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/source/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/full.ll"
@@ -39,7 +40,7 @@ exit 97
 BLOCK
 chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
-run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/rootabi/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rootabi.o"
+native MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/rootabi/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rootabi.o"
 execute() {
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$work/driver.c";
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/driver.c" "$1" -o "$work/check" && "$work/check"; fi
@@ -87,7 +88,7 @@ run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/nati
 sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/native-support.s" > "$work/native-no-roots.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/native-no-roots.s" -o "$work/native-no-roots-support.o"
 for pipeline in legacy local registers; do
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/native-provider/main.meh" --stdlib "$work/native-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeMap.o"
+ native MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/native-provider/main.meh" --stdlib "$work/native-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeMap.o"
  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeMap.o" "$work/rootabi.o" "$work/native-support.o" -o "$work/native-combined.o"
  run execute "$work/native-combined.o"
  printf 'PASS runtime map replacement callback migration: native %s\n' "$pipeline"
@@ -153,7 +154,7 @@ run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/set-
 sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/set-native-support.s" > "$work/set-no-roots.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/set-no-roots.s" -o "$work/set-no-roots-support.o"
 for pipeline in legacy local registers; do
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/set-provider/main.meh" --stdlib "$work/set-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeSet.o"
+ native MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/set-provider/main.meh" --stdlib "$work/set-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeSet.o"
  for mode in native no-roots; do
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeSet.o" "$work/rootabi.o" "$work/set-$mode-support.o" -o "$work/set-native-combined.o"
   if [ "$mode" = native ]; then
@@ -225,7 +226,7 @@ sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/envi
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/environment-no-roots.s" -o "$work/environment-no-roots.o"
 run ruby -e 'path=ARGV[0]; File.write(path,"#define NATIVE_ENVIRONMENT 1\n"+File.read(path))' "$work/environment-driver.c"
 for pipeline in legacy local registers; do
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/environment-provider/main.meh" --stdlib "$work/environment-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeEnvironment.o"
+ native MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/environment-provider/main.meh" --stdlib "$work/environment-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeEnvironment.o"
  for mode in full no-roots; do
   support="$work/environment-native-support.o"; if [ "$mode" = no-roots ]; then support="$work/environment-no-roots.o"; fi
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeEnvironment.o" "$work/rootabi.o" "$support" -o "$work/environment-native.o"
