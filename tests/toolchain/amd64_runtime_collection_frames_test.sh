@@ -148,13 +148,15 @@ for pipeline in legacy local registers; do
    result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
    failures=$(grep -c 'raw operand .*wrong result after moves=' "$work/raw-operands-negative.log" || true)
    scalars=$(grep -c 'raw operand [0-4]: wrong result after moves=1' "$work/raw-operands-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$failures" != 7 ] || [ "$scalars" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
+   if [ "$result" != 1 ] || [ "$failures" != 10 ] || [ "$scalars" != 5 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
   fi
  done
  printf 'PASS raw operand migration: native %s\n' "$pipeline"
 done
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/raw-operands-original.ll"
-printf '#define RAW_OPERAND_PREFIX "mehfn."\n' > "$work/raw-operands-reference.c"
+# LLVM does not yet track local raw-pointer provenance. Its reference
+# controls retain the seven staged operand cases; alias cases are native-only.
+printf '#define RAW_OPERAND_PREFIX "mehfn."\n#define RAW_OPERAND_POINTER_ALIASES 0\n' > "$work/raw-operands-reference.c"
 cat "$work/raw-operands.c" >> "$work/raw-operands-reference.c"
 for mode in full omit-registration; do
  run ruby "$fixture/map_runtime_ir.rb" "$work/raw-operands-original.ll" "$work/raw-operands-$mode.ll" "$mode" raw-operands
