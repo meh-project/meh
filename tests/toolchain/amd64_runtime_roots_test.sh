@@ -49,10 +49,18 @@ done
 # but a whole-runtime request must analyse and reject them before publication.
 printf '\nfn unsupportedHidden() { for value="abc" {} }\n' >> "$work/stdlib/runtime/runtime.meh"
 native ordinary
-printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
-if env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
-grep -F 'native collection iteration currently requires supported hosted lists' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
-cmp "$work/expected" "$work/runtime.o"
+reject() {
+	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
+	if env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
+	grep -F "$1" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+	cmp "$work/expected" "$work/runtime.o"
+}
+reject 'native collection iteration currently requires supported hosted lists'
+for declaration in '@unsafe fn runtimeRawAlloc(size:uint64) float64 { ret 1.0 }' '@unsafe fn runtimeRawAlloc(size:uint64) bool { ret false }' '@unsafe fn runtimeRawAlloc(size:[]byte) uint64 { ret 1 }' '@unsafe fn runtimeRawAlloc(size:uint64,extra:uint64) uint64 { ret size+extra }'; do
+	cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+	run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing allocator" unless s.sub!(/^@unsafe fn runtimeRawAlloc\([^\n]+$/,ARGV[1]); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$declaration"
+	reject 'native local runtime provider ABI mismatch: mehfn.runtimeRawAlloc'
+done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then

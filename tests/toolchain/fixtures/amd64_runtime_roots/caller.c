@@ -5,6 +5,8 @@
 /* Ordinary C stacks do not migrate. Keep an unexpected growth call fatal. */
 uintptr_t meh_stack_limit(void) { return 0; }
 void meh_morestack(void) { abort(); }
+uintptr_t allocateRaw(uint64_t size) { return (uintptr_t)calloc(1,(size_t)size); }
+extern uintptr_t raw_allocation(void) __asm__("mehfn.rawAllocationProbe");
 
 extern int64_t state __asm__("var.runtimeRootState");
 extern int64_t lower(int64_t) __asm__("mehfn.lowerValue");
@@ -20,5 +22,8 @@ int main(void) {
 	if(signed_result()!=-7 || unsigned_result()!=255 || !invert(false) || invert(true)) return 3;
 	struct pair a=pair(-9),b=pair(8);
 	if(a.value!=-8 || !a.negative || b.value!=9 || b.negative) return 4;
+	uintptr_t p=raw_allocation();
+	if(!p || *(uint64_t *)p!=0x1234) return 5;
+	free((void *)p);
 	return 0;
 }
