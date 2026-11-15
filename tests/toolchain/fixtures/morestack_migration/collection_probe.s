@@ -68,18 +68,7 @@ run_collection:
  ret
 .globl mehfn.coroRootsPush
 mehfn.coroRootsPush:
- push %rbp
- mov %rsp,%rbp
- call rootabi.RootPush
- call collection_needs_move
- test %eax,%eax
- je 5f
- mov $1024,%edi
- call meh_morestack
-5:
- mov %rbp,%rsp
- pop %rbp
- ret
+ jmp rootabi.RootPush
 .globl mehfn.coroRootsPop
 mehfn.coroRootsPop:
  jmp rootabi.RootPop

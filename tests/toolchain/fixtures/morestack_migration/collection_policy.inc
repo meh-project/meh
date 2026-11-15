@@ -19,13 +19,6 @@ extern void SetAdd(uintptr_t,uintptr_t) __asm__(COLLECTION_SYMBOL(SetAdd,setAdd)
 extern int64_t SetHas(uintptr_t,uintptr_t) __asm__(COLLECTION_SYMBOL(SetHas,setHas));
 extern void SetDelete(uintptr_t,uintptr_t) __asm__(COLLECTION_SYMBOL(SetDelete,setDelete));
 extern int64_t SetIter(uintptr_t,uintptr_t,uintptr_t) __asm__(COLLECTION_SYMBOL(SetIter,setIter));
-int collection_needs_move(void) {
-#ifdef COLLECTION_LLVM
- return 0;
-#else
- return migrations==0;
-#endif
-}
 void unexpected_collection(uintptr_t value) { (void)value; fail("unexpected collection dependency"); }
 void map_grow(uintptr_t value) __asm__("mehfn.mapGrow");
 void map_grow(uintptr_t value) { unexpected_collection(value); }
@@ -55,11 +48,7 @@ int main(void) {
   uintptr_t set[]={1,8,0,1,16,(uintptr_t)hashes,(uintptr_t)keys,0};
   capacity=65536; active=malloc(capacity); if(!active) fail("stack allocation");
   moving_top=(uintptr_t)active+capacity; moving_bait=moving_top-128; values[index]=moving_bait;
-#ifdef COLLECTION_LLVM
   limit=moving_top-16;
-#else
-  limit=(uintptr_t)active;
-#endif
   migrations=0; memset(coro,0,sizeof coro); memset(exec,0,sizeof exec);
   coro[0]=(uintptr_t)exec; current_coro=(uintptr_t)coro;
   memset(collection_args,0,sizeof collection_args); memset(collection_kinds,0,sizeof collection_kinds);

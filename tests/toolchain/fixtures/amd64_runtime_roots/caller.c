@@ -5,6 +5,20 @@
 /* Ordinary C stacks do not migrate. Keep an unexpected growth call fatal. */
 uintptr_t meh_stack_limit(void) { return 0; }
 void meh_morestack(void) { abort(); }
+static unsigned root_pushes,root_pops;
+void root_push(uintptr_t block) __asm__("rootPushProbe");
+void root_push(uintptr_t block) {
+	const uintptr_t *record=(const uintptr_t *)block;
+#ifdef NATIVE_ROOTS
+	if(record[1]!=2) abort();
+#else
+	if(!record[1] || record[1]>16) abort();
+#endif
+	for(uintptr_t i=0;i<record[1];++i) if(record[3+2*i]!=8) abort();
+	++root_pushes;
+}
+void root_pop(void) __asm__("rootPopProbe");
+void root_pop(void) { ++root_pops; }
 uintptr_t allocateRaw(uint64_t size) { return (uintptr_t)calloc(1,(size_t)size); }
 extern uintptr_t raw_allocation(void) __asm__("mehfn.rawAllocationProbe");
 
@@ -15,6 +29,9 @@ extern int8_t signed_result(void) __asm__("mehfn.signedResult");
 extern uint8_t unsigned_result(void) __asm__("mehfn.unsignedResult");
 extern bool invert(bool) __asm__("mehfn.invert");
 extern int64_t builtin_year(int64_t) __asm__("mehfn.builtinYearProbe");
+extern int64_t held __asm__("var.mapHeld");
+extern int64_t dropped __asm__("var.mapDropped");
+extern int64_t builtin_map(uintptr_t,int64_t) __asm__("mehfn.builtinMapRead");
 extern int64_t joined __asm__("var.taskJoined");
 extern int64_t cancelled __asm__("var.taskCancelled");
 extern int64_t task_timeout __asm__("var.taskTimeout");
@@ -43,5 +60,9 @@ int main(void) {
 	if(!task_cancel_timeout(-3,0) || cancelled!=-3 || joined!=-3 || task_timeout!=0) return 10;
 	if(task_cancel_timeout(9,0) || cancelled!=9 || joined!=9 || task_timeout!=0) return 11;
 	if(!task_ordered() || task_order!=12 || joined!=-7 || task_timeout!=8) return 12;
+	if(builtin_map(256,7)!=263 || held!=dropped || root_pushes!=root_pops) return 13;
+#ifdef NATIVE_ROOTS
+	if(!held || root_pushes!=2) return 14;
+#endif
 	return 0;
 }
