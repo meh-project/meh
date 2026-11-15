@@ -99,6 +99,75 @@ for pipeline in legacy local registers; do
  fi
 done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
+# Set growth also holds a caller's key slot across allocation. Reuse the
+# migration policy; the address-looking key must remain an ordinary integer.
+run ruby -e 's=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing migration policy boundary" unless s.include?(marker); File.write(ARGV[3],File.read(ARGV[1])+s.split(marker,2)[0]+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/set_policy.inc" "$work/set-driver.c"
+run ruby -e 's=File.read(ARGV[0]).gsub("run_map","run_set").gsub("map_argument","set_argument").gsub("mehfn.mapSet","mehfn.setAdd"); abort "missing key slot setup" unless s.sub!(" movq $7,(%rsp)\n mov moving_bait(%rip),%rax\n mov %rax,8(%rsp)"," mov moving_bait(%rip),%rax\n mov %rax,(%rsp)"); File.write(ARGV[1],s)' "$work/support.s" "$work/set-support.s"
+cat >> "$work/set-support.s" <<'ASM'
+.text
+.globl mehfn.setGrow
+.globl setGrow
+mehfn.setGrow:
+setGrow:
+ jmp map_callback
+.globl mehfn.trapWrite
+mehfn.trapWrite:
+ jmp trapWrite
+.globl mehfn.runtimeAbort
+mehfn.runtimeAbort:
+ jmp runtimeAbort
+ASM
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/set-support.s" -o "$work/set-support.o"
+set_execute() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$work/set-driver.c";
+ else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/set-driver.c" "$1" -o "$work/set-check" && "$work/set-check"; fi
+}
+for mode in full omit-incoming-roots; do
+ run ruby "$fixture/map_runtime_ir.rb" "$work/full.ll" "$work/set-$mode.ll" "$mode" set
+ run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.setAdd "$work/set-$mode.ll" -o "$work/set-base.bc"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/set-base.bc" -o "$work/set.bc"
+  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/set.bc" -o "$work/set.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/set.o" "$work/rootabi.o" "$work/set-support.o" -o "$work/set-combined.o"
+  if [ "$mode" = full ]; then
+   run set_execute "$work/set-combined.o"
+   printf 'PASS runtime set growth migration: LLVM O%s\n' "$level"
+  else
+   result=0; set_execute "$work/set-combined.o" > "$work/set-negative.log" 2>&1 || result=$?
+   if [ "$result" != 1 ] || ! grep -F 'runtime set frames: key slot changed (moves=1 ' "$work/set-negative.log" > /dev/null; then
+    cat "$work/set-negative.log" >&2; printf 'Missing LLVM set key root was not detected\n' >&2; exit 1
+   fi
+  fi
+ done
+done
+run ruby "$fixture/map_runtime_source.rb" "$stdlib" "$work" "$version" set
+cp "$work/set-support.s" "$work/set-native-support.s"
+cat >> "$work/set-native-support.s" <<'ASM'
+.text
+.globl mehfn.setAdd
+mehfn.setAdd:
+ jmp nativeSet.Run
+ASM
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/set-native-support.s" -o "$work/set-native-support.o"
+sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/set-native-support.s" > "$work/set-no-roots.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/set-no-roots.s" -o "$work/set-no-roots-support.o"
+for pipeline in legacy local registers; do
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/set-provider/main.meh" --stdlib "$work/set-stdlib" --target linux/amd64 --runtime full --force -o "$work/nativeSet.o"
+ for mode in native no-roots; do
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/nativeSet.o" "$work/rootabi.o" "$work/set-$mode-support.o" -o "$work/set-native-combined.o"
+  if [ "$mode" = native ]; then
+   run set_execute "$work/set-native-combined.o"
+   printf 'PASS runtime set growth migration: native %s\n' "$pipeline"
+  else
+   result=0; set_execute "$work/set-native-combined.o" > "$work/set-negative.log" 2>&1 || result=$?
+   if [ "$result" != 1 ] || ! grep -F 'runtime set frames: key slot changed (moves=1 ' "$work/set-negative.log" > /dev/null; then
+    cat "$work/set-negative.log" >&2; printf 'Missing native set key root was not detected\n' >&2; exit 1
+   fi
+  fi
+ done
+done
+[ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
 # Reuse the same production roots and migration policy for the environment
 # output boundary. LLVM migrates in both lookup and publication; the native
 # producer is deliberately nonmigrating, and publication still moves its stack.
