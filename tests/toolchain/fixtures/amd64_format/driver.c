@@ -239,6 +239,7 @@ static void runtime_environment_controls(void);
 static void scalar_matches_controls(void);
 static void scalar_union_controls(void);
 static void callable_result_controls(void);
+static void float_global_controls(void);
 static void string_matches_controls(void);
 static void buffer_controls(void);
 static void any_value_controls(void);
@@ -257,6 +258,7 @@ int64_t NativeEntry(void) {
   scalar_matches_controls();
   scalar_union_controls();
   callable_result_controls();
+  float_global_controls();
   string_matches_controls();
   buffer_controls();
   any_value_controls();

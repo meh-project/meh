@@ -51,12 +51,17 @@ execute() {
 	fi
 }
 # Isolate the data-only and BSS-only layouts, including the default module.
-for spec in signed unsigned bool zero; do
+for spec in signed unsigned bool zero real single single-zero negative-zero; do
 	case "$spec" in
 		signed) declaration='mut state:int64 = (-9223372036854775808)'; check='if state != -9223372036854775808 { ret 1 }; state = 9223372036854775807; if state != 9223372036854775807 { ret 2 }';;
 		unsigned) declaration='mut state:uint64 = (18446744073709551615)'; check='if state != 18446744073709551615 { ret 1 }; state += 1; if state != 0 { ret 2 }';;
 		bool) declaration='mut state:bool = (true)'; check='if !state { ret 1 }; state = false; if state { ret 2 }';;
 		zero) declaration='mut state:bool'; check='if state { ret 1 }; state = true; if !state { ret 2 }';;
+		real) declaration='mut state:float64=1.0000000000000002'; check='if state!=1.0000000000000002 { ret 1 }; state=2; state/=2; if state!=1.0 { ret 2 }';;
+		single) declaration='mut state:float32=16777217.0'; check='if state!=16777217.0 { ret 1 }; state=float32(16777217.0); if state!=16777216.0 { ret 2 }; state+=float32(1.0); if state!=16777217.0 { ret 3 }';;
+		single-zero) declaration='mut state:float32'; check='if state!=0.0 { ret 1 }; state=16777217.0; if state!=16777217.0 { ret 2 }';;
+		negative-zero) declaration='mut state:float64=-0.0'; check='if 1.0/state!=inf(-1) { ret 1 }; state=0.0; if 1.0/state!=inf(1) { ret 2 }';;
+
 	esac
 	printf '%s\nfn main() int64 { %s; ret 0 }\n' "$declaration" "$check" > "$work/cases/case.meh"
 	for pipeline in legacy local registers; do
@@ -70,7 +75,7 @@ for value in 3 9; do
 	run env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/cases/case.meh" --stdlib "$stdlib" --target linux/amd64 --strip never -o "$work/case"
 	execute "$work/case"
 done
-for declaration in 'mut unused:int64 = 1 + 2' 'mut unused:bool = !true' 'mut unused:[]int64 = [1]' 'mut unused:int64 = helper()' 'mut unused:uint64 = -1' 'mut unused:float64 = 1.0' 'mut unused:string = "owned"'; do
+for declaration in 'mut unused:int64 = 1 + 2' 'mut unused:bool = !true' 'mut unused:[]int64 = [1]' 'mut unused:int64 = helper()' 'mut unused:uint64 = -1' 'mut unused:float64 = helper()' 'mut unused:float32 = float32(1.0)' 'mut unused:string = "owned"'; do
 	printf '%s\nfn helper() int64 { ret 2 }\nfn main() {}\n' "$declaration" > "$work/cases/reject.meh"
 	printf 'preserve output\n' > "$work/rejected"; cp "$work/rejected" "$work/expected"
 	if env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/cases/reject.meh" --stdlib "$stdlib" --target linux/amd64 --force -o "$work/rejected" > "$work/reject.log" 2>&1; then cat "$work/reject.log" >&2; exit 1; fi
