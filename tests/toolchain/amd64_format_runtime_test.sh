@@ -52,7 +52,9 @@ cat "$fixture/string_matches.meh" >> "$work/host/main.meh"
 cat "$fixture/buffers.meh" >> "$work/probe/main.meh"
 cat "$fixture/buffers.meh" >> "$work/host/main.meh"
 cat "$fixture/any_values.meh" >> "$work/probe/main.meh"
+cat "$fixture/pair_lists.meh" >> "$work/probe/main.meh"
 cat "$fixture/any_values.meh" >> "$work/host/main.meh"
+cat "$fixture/pair_lists.meh" >> "$work/host/main.meh"
 cat "$fixture/map_any.meh" >> "$work/probe/main.meh"
 cat "$fixture/map_any.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_embedded.meh" >> "$work/probe/main.meh"
@@ -61,7 +63,7 @@ cat "$fixture/runtime_descriptors.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_descriptors.meh" >> "$work/host/main.meh"
 cat "$fixture/runtime_profile.meh" >> "$work/probe/main.meh"
 cat "$fixture/runtime_profile.meh" >> "$work/host/main.meh"
-cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/scalar_unions.inc" "$fixture/callable_results.inc" "$fixture/float_globals.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" "$fixture/runtime_descriptors.inc" "$fixture/runtime_profile.inc" > "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/named_interfaces.inc" "$fixture/managed_maps.inc" "$fixture/runtime_intrinsics.inc" "$fixture/runtime_environment.inc" "$fixture/scalar_matches.inc" "$fixture/string_matches.inc" "$fixture/buffers.inc" "$fixture/any_values.inc" "$fixture/pair_lists.inc" "$fixture/scalar_unions.inc" "$fixture/callable_results.inc" "$fixture/float_globals.inc" "$fixture/map_any.inc" "$fixture/runtime_embedded.inc" "$fixture/runtime_descriptors.inc" "$fixture/runtime_profile.inc" > "$work/driver.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -233,7 +235,6 @@ done <<'CASES'
 fn Unsupported() { exit(1.5) }|native exit requires an integer status
 mut Text:string="" mut Problem:error=nil @manual fn Unsupported() { Text,Problem="changed",nil }|native managed global updates require automatic ownership
 interface Result { fn read() int64 } interface View { fn read() Result,int64 } fn Unsupported(value:borrow[View]) {}|native interface result pairs require multi-lane return storage
-interface View { fn read() int64 } fn Unsupported() { values=new([]View) }|native list element type is not yet supported
 interface View { fn read() int64 } struct Payload { view:View } fn Unsupported(value:Payload) {}|minimal record fields require scalar values or plain records
 fn result() int64,error { ret 1,nil } fn Unsupported() { match result() { OK(first): _=first; OK(second): _=second; Err(_): {} } }|native result matches require distinct OK and Err arms
 struct Payload { value:int64 } fn result() Payload,error { ret new Payload,nil } fn Unsupported() { match result() { OK(value): _=value; Err(_): {} } }|native result match values require scalar or supported reference lanes
