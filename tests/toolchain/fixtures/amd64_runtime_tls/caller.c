@@ -8,6 +8,8 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <string.h>
+#include <time.h>
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
@@ -16,6 +18,9 @@ extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
 extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
+extern void arena_assign(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "ArenaAssign");
+extern void arena_clear(int64_t,uintptr_t) __asm__(TLS_PREFIX "ArenaClear");
+extern uint64_t clock_value(int64_t) __asm__(TLS_PREFIX "Clock");
 #ifdef RAW_TLS_CONTROL
 extern uint64_t raw_worker(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "RawWorker");
 #endif
@@ -40,6 +45,17 @@ CALLBACK_ANCHOR(anyBoxTeardownFinish,5)
 CALLBACK_ANCHOR(strRelease,6)
 static pthread_barrier_t barrier;
 static _Atomic unsigned failures;
+static void leaf_failure(const char *operation,int64_t depth) {
+	fprintf(stderr,"runtime leaf %s depth=%lld: wrong result\n",operation,(long long)depth);
+	atomic_fetch_add(&failures,1);
+}
+static void word(unsigned char *p,size_t offset,uint64_t value) { memcpy(p+offset,&value,8); }
+static void flag(unsigned char *p,size_t offset,uint32_t value) { memcpy(p+offset,&value,4); }
+static int system_clock(uint64_t *value) {
+	struct timespec now;
+	if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&now)) return 0;
+	*value=(uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec; return 1;
+}
 static void *run(void *argument) {
 	uintptr_t id=(uintptr_t)argument;
 	uint64_t value=UINT64_C(0x8123456789000000)+4096*id,context=value+2048;
@@ -67,6 +83,23 @@ static void *run(void *argument) {
 		}
 		for(unsigned kind=0;kind<sizeof queries/sizeof queries[0];++kind)
 			if(query(n,kind)!=queries[kind]) atomic_fetch_add(&failures,1);
+		unsigned char actual[ARENA_EXEC_SIZE+32] __attribute__((aligned(16))),expected[sizeof actual];
+		unsigned char *exec=actual+16,*wanted=expected+16;
+		uint64_t slot=value+8192,stride=UINT64_C(0xfedcba9876543210);
+		memset(actual,0x5A,sizeof actual); memcpy(expected,actual,sizeof actual);
+		word(wanted,ARENA_GUARD_OFFSET,slot); word(wanted,ARENA_STACK_OFFSET,slot);
+		word(wanted,ARENA_USABLE_OFFSET,stride); word(wanted,ARENA_RESERVATION_OFFSET,stride);
+		word(wanted,ARENA_COMMITTED_OFFSET,0); word(wanted,ARENA_SCRUB_OFFSET,0); flag(wanted,ARENA_FLAG_OFFSET,1);
+		arena_assign(n,(uintptr_t)exec,slot,stride);
+		if(memcmp(actual,expected,sizeof actual)) leaf_failure("arena assign",n);
+		memset(actual,0xA5,sizeof actual); memcpy(expected,actual,sizeof actual);
+		word(wanted,ARENA_GUARD_OFFSET,0); word(wanted,ARENA_STACK_OFFSET,0);
+		word(wanted,ARENA_USABLE_OFFSET,0); word(wanted,ARENA_SCRUB_OFFSET,0); flag(wanted,ARENA_FLAG_OFFSET,0);
+		arena_clear(n,(uintptr_t)exec);
+		if(memcmp(actual,expected,sizeof actual)) leaf_failure("arena clear",n);
+		uint64_t before=0,after=0; int first=system_clock(&before);
+		uint64_t observed=clock_value(n); int last=system_clock(&after);
+		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
@@ -86,6 +119,6 @@ int main(void) {
 		for(unsigned i=0;i<count;++i) if(pthread_join(threads[i],NULL)) return 1;
 		if(pthread_barrier_destroy(&barrier)) return 1;
 	}
-	if(failures) { fprintf(stderr,"native TLS: %u isolation or recursive ABI failures\n",(unsigned)failures); return 1; }
+	if(failures) { fprintf(stderr,"runtime leaves: %u isolation or recursive ABI failures\n",(unsigned)failures); return 1; }
 	return 0;
 }
