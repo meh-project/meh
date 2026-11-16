@@ -106,6 +106,36 @@ void unused_resume(uint64_t x) { unavailable_callback(x); }
 void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
+#ifdef OWNED_EXPORT_CONTROL
+struct export_pair { uintptr_t items,problem; };
+struct export_wide { double real; uint64_t word; };
+struct export_memory { uint64_t a,b,c; };
+struct export_float_pair { double a,b; };
+extern struct export_pair ExportPair(int64_t,uint64_t,uintptr_t) __asm__(PREFIX "ExportPair");
+extern uint64_t ConsumeExportPair(uintptr_t,uintptr_t,int64_t) __asm__(PREFIX "ConsumeExportPair");
+extern struct export_wide ExportWide(int64_t,double,double,double,double,double,double,double,double,double,
+                                     uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(PREFIX "ExportWide");
+extern struct export_memory ExportMemory(int64_t,uint64_t) __asm__(PREFIX "ExportMemory");
+extern uint64_t CheckExportMemory(int64_t,uint64_t) __asm__(PREFIX "CheckExportMemory");
+extern struct export_float_pair ExportFloatPair(int64_t,double,double) __asm__(PREFIX "ExportFloatPair");
+extern struct export_pair run_export_pair(int64_t,uint64_t,uintptr_t);
+extern struct export_wide run_export_wide(int64_t,double,double,double,double,double,double,double,double,double,
+                                        uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+extern uint64_t run_export_memory(int64_t,uint64_t);
+extern struct export_float_pair run_export_fp(int64_t,double,double);
+uint64_t check_export_memory(int64_t n,uint64_t bait) {
+#ifdef LLVM_CONTROL
+ return CheckExportMemory(n,bait);
+#else
+ /* Force a described frame chain around this caller-created result area. */
+ void *volatile frame=__builtin_frame_address(0); (void)frame;
+ struct export_memory result=ExportMemory(n,bait);
+ if(result.a!=bait+(uint64_t)n || result.b!=result.a+1 || result.c!=result.a+2)
+  fail("C memory result changed across stack growth");
+ return result.a;
+#endif
+}
+#endif
 static void owned_controls(void) {
 #ifdef OWNED_MIXED_CONTROL
  /* The unsafe source captures a live parent frame, including when LLVM
@@ -138,7 +168,11 @@ static void owned_controls(void) {
   unsigned args=d<2 ? d : 5;
   if(mode==11) owned_set_args(args+1,(uintptr_t)owned_argv_values);
   int compare=-1;
-  if(mode==9 || mode==10 || (mode>=13 && mode<19) || (mode>=22 && mode<=24)) {
+  if(mode==9 || mode==10 || (mode>=13 && mode<19) || (mode>=22 && mode<=24)
+#ifdef OWNED_EXPORT_CONTROL
+     || mode==7
+#endif
+     ) {
    /* Transfer one owned, capacity-zero string to the ordinary source parameter.
       Its payload resembles a stack address but must remain bit-for-bit intact. */
    uintptr_t data=owned_alloc(8); owned_string_bits=bait; owned_string_length=8;
@@ -156,6 +190,31 @@ static void owned_controls(void) {
   }
   if(mode>=12 && mode<19 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
   uint64_t value;
+#ifdef OWNED_EXPORT_CONTROL
+  if(mode==7) {
+   struct export_pair pair;
+   struct export_wide wide;
+   struct export_float_pair floating;
+#ifndef LLVM_CONTROL
+   if(moving) {
+    pair=run_export_pair(n,bait,owned_string_address);
+    wide=run_export_wide(n,1.5,2.5,3.5,4.5,5.5,6.5,7.5,8.5,9.5,1,2,3,4,5,bait);
+    if(run_export_memory(n,bait)!=bait+n) fail("C moving memory result");
+    floating=run_export_fp(n,3.25,6.5);
+   } else
+#endif
+   {
+    pair=ExportPair(n,bait,owned_string_address);
+    wide=ExportWide(n,1.5,2.5,3.5,4.5,5.5,6.5,7.5,8.5,9.5,1,2,3,4,5,bait);
+    if(check_export_memory(n,bait)!=bait+n) fail("C stationary memory result");
+    floating=ExportFloatPair(n,3.25,6.5);
+   }
+   if(!pair.items || (pair.problem!=0)!=(n>0)) fail("C managed result lanes");
+   if(wide.real!=49.5+n || wide.word!=bait+15+n) fail("C mixed GP/SSE result or incoming stack argument");
+   if(floating.a!=3.25+n || floating.b!=6.5+2*n) fail("C two-SSE result lanes");
+   value=ConsumeExportPair(pair.items,pair.problem,n>0 ? 8 : 0);
+  } else
+#endif
 #ifndef LLVM_CONTROL
   if(moving) value=run_owned(n,bait,mode,owned_string_address); else
 #endif
