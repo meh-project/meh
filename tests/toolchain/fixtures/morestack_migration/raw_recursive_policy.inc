@@ -12,6 +12,7 @@ extern uint64_t raw_float(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREF
 extern uint64_t raw_alias(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawAlias");
 #ifdef RAW_FRAME_ADDRESS_CONTROL
 extern uint64_t raw_frame(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawFrame");
+extern uint64_t raw_context_frame(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawContextFrame");
 #endif
 #ifdef RAW_NUMERIC_TUPLE_CONTROL
 extern uint64_t raw_tuple(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawNumericTuple");
@@ -19,8 +20,8 @@ extern uint64_t raw_tuple(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREF
 static uint64_t raw_expected(unsigned op,int64_t n,uint64_t bait) {
 	if(op==0 || op==3 || op==4) return 11*(uint64_t)(n+1);
 #ifdef RAW_FRAME_ADDRESS_CONTROL
-	if(op==7) return 11*(uint64_t)(n+1);
-	if(op==8) return 8;
+	if(op==7 || op==8) return 11*(uint64_t)(n+1);
+	if(op==9) return 8;
 #else
 	if(op==7) return 8;
 #endif
@@ -32,7 +33,7 @@ int main(void) {
 	uint64_t (*const targets[])(uintptr_t,uint64_t,int64_t)={raw_direct,raw_result,raw_numeric,
 		raw_mutual,raw_stack,raw_float,raw_alias
 #ifdef RAW_FRAME_ADDRESS_CONTROL
-		,raw_frame
+		,raw_frame,raw_context_frame
 #endif
 #ifdef RAW_NUMERIC_TUPLE_CONTROL
 		,raw_tuple

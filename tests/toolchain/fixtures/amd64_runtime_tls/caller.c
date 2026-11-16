@@ -12,12 +12,15 @@
 #include <time.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <stddef.h>
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
 #endif
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
+extern uint64_t context_sp(int64_t,uintptr_t) __asm__(TLS_PREFIX "Context");
+extern void prepare_context(int64_t,uintptr_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Prepare");
 extern uint64_t stack_limit(int64_t,uint64_t) __asm__(TLS_PREFIX "StackLimit");
 extern int64_t kernel(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Kernel");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
@@ -62,6 +65,30 @@ static int system_clock(uint64_t *value) {
 	struct timespec now;
 	if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&now)) return 0;
 	*value=(uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec; return 1;
+}
+struct context_prefix { uint64_t rbx,rbp,r12,r13,r14,r15,sp,pc,limit; };
+_Static_assert(sizeof(struct context_prefix)==72 && offsetof(struct context_prefix,sp)==48,"Linux amd64 context ABI");
+static void check_context(int64_t depth) {
+	struct { uint64_t before[2]; struct context_prefix context; uint64_t after[2]; } actual,expected;
+	const uint64_t values[]={0,1,UINT64_MAX,UINT64_C(0x8123456789abcdef),(uintptr_t)&actual};
+	for(unsigned i=0;i<sizeof values/sizeof values[0];++i) {
+		memset(&actual,0x5a,sizeof actual); memcpy(&expected,&actual,sizeof actual);
+		actual.context.sp=expected.context.sp=values[i];
+		if(context_sp(depth,(uintptr_t)&actual.context)!=values[i] || memcmp(&actual,&expected,sizeof actual))
+			leaf_failure("context stack pointer",depth);
+	}
+	const uint64_t inputs[][4]={
+		{0,0,0,0},{UINT64_MAX,1,UINT64_C(0x8123456789abcdef),7},
+		{1,7,UINT64_MAX,UINT64_MAX},{UINT64_C(0xfedcba9876543210),8,1,0},
+		{(uintptr_t)&actual,(uintptr_t)(&actual+1),(uintptr_t)prepare_context,UINT64_C(0x8123456789abcdef)}
+	};
+	for(unsigned i=0;i<sizeof inputs/sizeof inputs[0];++i) {
+		memset(&actual,0xa5,sizeof actual); memcpy(&expected,&actual,sizeof actual);
+		expected.context.rbx=inputs[i][0]; expected.context.r15=0;
+		expected.context.sp=inputs[i][1]-8; expected.context.pc=inputs[i][2]; expected.context.limit=inputs[i][3];
+		prepare_context(depth,(uintptr_t)&actual.context,inputs[i][0],inputs[i][1],inputs[i][2],inputs[i][3]);
+		if(memcmp(&actual,&expected,sizeof actual)) leaf_failure("context preparation",depth);
+	}
 }
 static void check_kernel(int64_t depth) {
 	const uint64_t bait=UINT64_C(0xfedcba9876543210);
@@ -163,6 +190,7 @@ static void *run(void *argument) {
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		check_memory(n);
 		check_kernel(n);
+		check_context(n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
