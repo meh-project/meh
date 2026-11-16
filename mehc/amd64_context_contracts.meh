@@ -1,0 +1,125 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+@inc compiler
+
+fn amd64ContextSymbol(symbol:string) bool
+{ ret symbol=="meh_tls_coro_set" or symbol=="meh_ctx_switch" or symbol=="meh_ctx_restore" }
+
+extend class AMD64ScalarModule
+{
+	fn includeContextResumeProvider(f:AMD64ScalarFunction)
+	{
+		if self.runtimeContextBridge(f)!="meh_coro_park_context" { ret }
+		for name,sig=self.analyser.functions
+		{
+			node=self.analyser.functionNodes[name]
+			if node!=nil and sig.module=="runtime" and compiler.RuntimePolicyName(node.text)=="coroRootsResume" and
+				compiler.RuntimePolicySource(node.source,self.analyser.runtimeSourcePath) { self.function(name); ret }
+		}
+	}
+	fn contextResumeProvider() bool
+	{
+		for f=self.order
+		{
+			if f.node==nil or f.sig.module!="runtime" or compiler.RuntimePolicyName(f.node.text)!="coroRootsResume" or
+				!compiler.RuntimePolicySource(f.node.source,self.analyser.runtimeSourcePath) { continue }
+			if f.sig.isExtern or f.sig.rawMehABI or f.sig.abiSymbol!="" or len(f.sig.typeParams)!=0 or len(f.sig.params)!=1 or len(f.sig.results)!=0 { ret false }
+			t=f.sig.params[0]; ret t.kind==compiler.TK.UInt and t.width==64 and !t.nullable and t.ownership==""
+		}
+		ret false
+	}
+	fn runtimeContextCallback(symbol:string) bool
+	{
+		if symbol=="meh_ctx_switch" { ret self.runtimeLeafSignature(symbol,[compiler.TK.UInt,compiler.TK.UInt],compiler.TK.Void) }
+		if symbol=="meh_tls_coro_set" or symbol=="meh_ctx_restore"
+		{ ret self.runtimeLeafSignature(symbol,[compiler.TK.UInt],compiler.TK.Void) }
+		ret false
+	}
+	fn runtimeContextBridge(f:AMD64ScalarFunction) string
+	{
+		if f.node==nil or f.sig.module!="runtime" or !compiler.RuntimePolicySource(f.node.source,self.analyser.runtimeSourcePath) { ret "" }
+		name=compiler.RuntimePolicyName(f.node.text)
+		if name!="meh_coro_context_run" and name!="meh_coro_park_context" and name!="meh_coro_start_context" { ret "" }
+		count=int64(1); if name=="meh_coro_context_run" { count=2 }
+		if f.provider!="" or f.sig.isExtern or f.sig.rawMehABI or f.sig.abiSymbol!="" or len(f.sig.typeParams)!=0 or
+			len(f.sig.params)!=count or len(f.sig.results)!=0 { ret "" }
+		for t=f.sig.params { if t.kind!=compiler.TK.UInt or t.width!=64 or t.nullable or t.ownership!="" { ret "" } }
+		ret name
+	}
+	fn validateRuntimeContextCalls() bool
+	{
+		for f=self.order
+		{
+			for op=f.operations
+			{
+				i=op.item.instruction
+				if i==nil or !amd64CallOpcode(i.opcode) or op.item.expression==nil { continue }
+				symbol=op.item.expression.symbol; if !amd64ContextSymbol(symbol) { continue }
+				bridge=self.runtimeContextBridge(f)
+				allowed=self.hostedRuntime and self.runtimeContextCallback(symbol)
+				if symbol=="meh_tls_coro_set" { allowed=allowed and bridge=="meh_coro_context_run" }
+				else if symbol=="meh_ctx_restore" { allowed=allowed and bridge=="meh_coro_start_context" }
+				else { allowed=allowed and (bridge=="meh_coro_context_run" or bridge=="meh_coro_park_context") }
+				if !allowed
+				{
+					self.error=f.node.source+":"+f.node.line.str()+":1: error: amd64-native: coroutine context calls require the selected runtime bridge and exact word ABI"
+					ret false
+				}
+				self.contextSwitchCalls=true
+			}
+		}
+		if self.contextSwitchCalls and !self.contextResumeProvider()
+		{ self.error="error: amd64-native: coroutine switching requires the matching coroRootsResume provider"; ret false }
+		ret true
+	}
+	fn guardSchedulerContextEntry(f:AMD64ScalarFunction) bool
+	{
+		if self.runtimeContextBridge(f)!="meh_coro_context_run" { ret true }
+		// Registration before publication belongs to the scheduler. A nonzero
+		// limit would attach this frame to a different coroutine's root chain.
+		code=new AMD64LeafCode(self.analyser.scalarExpressionTypes); code.module=self; code.currentFunction=f
+		code.operations=new([]AMD64Operation)
+		code.source=f.node.source; code.line=f.node.line
+		code.homeCount=amd64ReservedHomeWords(f); code.maximumWords=code.homeCount
+		code.stackRuntimeCall(f.node,"meh_stack_limit",0)
+		code.registers(amd64.TESTReg,0,0); ready=".Lamd64.scheduler.entry."+f.key
+		code.branch(amd64.Jcc,4,ready); code.simple(amd64.UD2); code.mark(ready)
+		if code.error!="" { self.error=code.error; ret false }
+		output=new([]AMD64Operation)
+		for index=0; index<f.prologueEnd; index+=1 { append(output,f.operations[index]) }
+		for op=code.operations { append(output,op) }
+		for index=f.prologueEnd; index<len(f.operations); index+=1 { append(output,f.operations[index]) }
+		// Body metadata is indexed by the original operation stream. Keep
+		// allocation accounting separate from the guard's temporary call pad.
+		boundary=f.prologueEnd; shift=len(code.operations)
+		temps=new(map[int64][]int64); flags=new(map[int64][]int64); depths=new(map[int64]int64)
+		for index,slots=f.rootCallTemps { key=index; if key>=boundary { key+=shift }; temps[key]=slots }
+		for index,slots=f.rootCallTempFlags { key=index; if key>=boundary { key+=shift }; flags[key]=slots }
+		for index,depth=f.returnDepths { key=index; if key>=boundary { key+=shift }; depths[key]=depth }
+		f.rootCallTemps=temps; f.rootCallTempFlags=flags; f.returnDepths=depths
+		f.prologueFrameEnd=boundary; f.prologueEnd+=shift; f.operations=output
+		f.items=new([]amd64obj.Item); for op=output { append(f.items,op.item) }
+		ret true
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn restoreSuspendedRoots(f:AMD64ScalarFunction,op:AMD64Operation,base:int64,registered:int64,index:int64)
+	{
+		if self.module.runtimeContextBridge(f)!="meh_coro_park_context" or op.item.expression==nil or op.item.expression.symbol!="meh_ctx_switch" { ret }
+		// The scheduler resets its per-run root head before resuming. The
+		// suspended record still contains the complete previous chain: restore
+		// its head without overwriting that link, including cancellation handoff.
+		ready=".Lamd64.roots.resume."+f.key+"."+index.str()
+		self.frameMemory(amd64.MOVLoad,registered,10); self.registers(amd64.TESTReg,10,10)
+		self.branch(amd64.Jcc,4,ready)
+		// The original switch call has not yet removed staged arguments or
+		// its alignment pad. Resume at that actual depth, not the body depth.
+		before=self.depth; self.depth=op.frameWords+(op.frameWords&1)-self.homeCount
+		if self.depth<0 { self.fail(f.node,"missing suspended context call depth"); ret }
+		arguments=len(self.operations); self.frameMemory(amd64.LEA,base,7)
+		self.frameRootCall(f.node,"coroRootsResume",arguments); self.depth=before; self.mark(ready)
+	}
+}
