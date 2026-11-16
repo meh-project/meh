@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <stddef.h>
+#include <ucontext.h>
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
@@ -20,6 +21,9 @@
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t context_sp(int64_t,uintptr_t) __asm__(TLS_PREFIX "Context");
+extern uint64_t signal_word(int64_t,uintptr_t,_Bool) __asm__(TLS_PREFIX "Signal");
+extern void signal_write(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "SignalWrite");
+extern uint64_t signal_limit(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "SignalLimit");
 extern void prepare_context(int64_t,uintptr_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Prepare");
 extern void relocate_frames(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,int64_t) __asm__(TLS_PREFIX "Frames");
 extern void relocate_context(int64_t,uintptr_t,uint64_t,uint64_t,int64_t) __asm__(TLS_PREFIX "ContextMove");
@@ -70,6 +74,31 @@ static int system_clock(uint64_t *value) {
 }
 struct context_prefix { uint64_t rbx,rbp,r12,r13,r14,r15,sp,pc,limit; };
 _Static_assert(sizeof(struct context_prefix)==72 && offsetof(struct context_prefix,sp)==48,"Linux amd64 context ABI");
+_Static_assert(offsetof(ucontext_t,uc_mcontext.gregs[REG_RSP])==160 &&
+	offsetof(ucontext_t,uc_mcontext.gregs[REG_RBP])==120,"Linux amd64 signal ABI");
+static void check_signal(int64_t depth) {
+	struct { uint64_t before[2]; ucontext_t context; uint64_t after[2]; } actual,expected;
+	const uint64_t values[]={0,1,UINT64_MAX,UINT64_C(0x8123456789abcdef),(uintptr_t)&actual};
+	for(unsigned s=0;s<sizeof values/sizeof values[0];++s) {
+		for(unsigned f=0;f<sizeof values/sizeof values[0];++f) {
+			memset(&actual,0xa5,sizeof actual);
+			word((unsigned char *)&actual.context,offsetof(ucontext_t,uc_mcontext.gregs[REG_RSP]),values[s]);
+			word((unsigned char *)&actual.context,offsetof(ucontext_t,uc_mcontext.gregs[REG_RBP]),values[f]);
+			memcpy(&expected,&actual,sizeof actual);
+			if(signal_word(depth,(uintptr_t)&actual.context,0)!=values[s] ||
+				signal_word(depth,(uintptr_t)&actual.context,1)!=values[f] || memcmp(&actual,&expected,sizeof actual))
+				leaf_failure("signal context read",depth);
+			signal_write(depth,(uintptr_t)&actual.context,values[f],values[s]);
+			word((unsigned char *)&expected.context,offsetof(ucontext_t,uc_mcontext.gregs[REG_RSP]),values[f]);
+			word((unsigned char *)&expected.context,offsetof(ucontext_t,uc_mcontext.gregs[REG_RBP]),values[s]);
+			if(memcmp(&actual,&expected,sizeof actual)) leaf_failure("signal context write",depth);
+			// On Linux the context operand is unused: this updates the TLS
+			// limit that sigreturn preserves, without touching ucontext_t.
+			if(signal_limit(depth,values[f],values[s])!=values[s] || meh_tls_stack_limit_get() ||
+				memcmp(&actual,&expected,sizeof actual)) leaf_failure("signal stack limit",depth);
+		}
+	}
+}
 static void check_context(int64_t depth) {
 	struct { uint64_t before[2]; struct context_prefix context; uint64_t after[2]; } actual,expected;
 	const uint64_t values[]={0,1,UINT64_MAX,UINT64_C(0x8123456789abcdef),(uintptr_t)&actual};
@@ -252,6 +281,7 @@ static void *run(void *argument) {
 		check_memory(n);
 		check_kernel(n);
 		check_context(n);
+		check_signal(n);
 		check_relocation(n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
