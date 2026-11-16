@@ -249,20 +249,59 @@ meh_native_mutex_unlock:
 1:
 	retq
 .globl meh_native_thread_create
+.globl meh_native_thread_create_host
 meh_native_thread_create:
-	// pthread supplies a complete libc TLS block as well as this object's
-	// local-exec Meh TLS storage.  A raw clone with CLONE_SETTLS replaces
-	// libc's thread pointer and makes allocator calls in the worker unsafe.
-	subq $8, %rsp
-	callq pthread_create
-	addq $8, %rsp
-	retq
+meh_native_thread_create_host:
+	movq pthread_create@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_thread_call
 .globl meh_native_thread_join
+.globl meh_native_thread_join_host
 meh_native_thread_join:
-	subq $8, %rsp
-	callq pthread_join
-	addq $8, %rsp
+meh_native_thread_join_host:
+	movq pthread_join@GOTPCREL(%rip), %r11
+.Lmeh_native_thread_call:
+	// libc has no Meh frame budget and cannot participate in copied-stack
+	// growth. Borrow the suspended scheduler stack while the caller's image
+	// stays stationary. pthread starts callbacks only on the new OS thread.
+	// Preserve the public ABI, including all callee-saved registers and the
+	// signed int -> int64 result. These host aliases reject older providers
+	// at link time when selected by the native compiler.
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	movq %rsp, %rbx
+	movq %r11, %r13
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:16(%r10), %r12
+	testq %r12, %r12
+	je 2f
+	movq %fs:8(%r10), %rax
+	testq %rax, %rax
+	je 3f
+	movq 8(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	movq 48(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	// Leave the scheduler's entire SysV red zone intact and align before
+	// CALL. The context image itself is read-only throughout the borrow.
+	subq $128, %rax
+	andq $-16, %rax
+	movq %rax, %rsp
+	movq $0, %fs:16(%r10)
+2:
+	callq *%r13
+	movslq %eax, %rax
+	movq %rbx, %rsp
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %r12, %fs:16(%r10)
+	popq %r13
+	popq %r12
+	popq %rbx
 	retq
+3:
+	ud2
 .globl meh_native_cond_signal
 meh_native_cond_signal:
 	lock incl (%rdi)
