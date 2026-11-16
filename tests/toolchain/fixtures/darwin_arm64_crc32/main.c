@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +87,6 @@ int main(void)
 		meh_crc32_ieee_update_native(NULL, 0, seed) != (uint32_t)seed ||
 		meh_crc32_ieee_update_native(NULL, 4096, seed) != (uint32_t)seed) return 1;
 	if (failed) return 1;
-	puts("darwin ARM64 CRC: independent reference, seeds, splits, alignment and guards pass");
+	puts("runtime IEEE CRC32: independent reference, seeds, splits, alignment and guards pass");
 	return 0;
 }

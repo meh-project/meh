@@ -1,12 +1,6 @@
 .text
 .globl meh_crc32_ieee_available_native
 meh_crc32_ieee_available_native:
-	pushq %rbx
+	# The software IEEE provider is safe on every amd64 CPU.
 	movl $1, %eax
-	xorl %ecx, %ecx
-	cpuid
-	btl $20, %ecx
-	setc %al
-	movzbl %al, %eax
-	popq %rbx
-	ret
+	retq
