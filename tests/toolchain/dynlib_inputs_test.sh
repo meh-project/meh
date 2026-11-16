@@ -83,6 +83,7 @@ cp "$root/tests/toolchain/fixtures/dynlib_inputs/link.meh" "$tmp/link-unit/main.
 cp "$root/tests/toolchain/fixtures/dynlib_inputs/search.meh" "$tmp/link-unit/search_test.meh"
 sed '/^@inc compiler$/d' "$source_root/mehc/darwin_library_inputs.meh" > "$tmp/link-unit/library_inputs.meh"
 cp "$source_root/mehc/darwin_object_inputs.meh" "$tmp/link-unit/object_inputs.meh"
+{ printf '@mod mehc\n@inc os\n@inc io\n'; sed -n '/^const buildCacheRecordMaxLimit:/p; /^fn readBuildCacheBytes(/,/^}/p' "$source_root/mehc/build_cache_record.meh"; } > "$tmp/link-unit/artifact_reader.meh"
 cp "$source_root/mehc/darwin_search_inputs.meh" "$tmp/link-unit/search_inputs.meh"
 { printf '@mod mehc\n@inc strings\n'; sed -n '/^fn darwinProviderNumber(/,/^}/p; /^fn darwinProviderHasParentPath(/,/^}/p' "$source_root/mehc/darwin_provider_identity.meh"; } > "$tmp/link-unit/argument_roles.meh"
 { printf '@mod mehc\n@inc os\n@inc macholink\n'; sed -n '/^fn ensureDarwinInputFiles(/,/^}/p; /^fn readProviderImage(/,/^}/p; /^fn providerInputPath(/,/^}/p; /^fn cacheLinkInputsComplete(/,/^}/p' "$source_root/mehc/build_link_inputs.meh"; } > "$tmp/link-unit/provider_inputs.meh"

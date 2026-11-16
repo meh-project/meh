@@ -77,6 +77,7 @@ for backend in ${MEH_CACHE_RECORD_BACKENDS:-native llvm}; do
  selection=; linker=--linker=mld
  if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
  mkdir -p "$tmp/data-$backend/key-stdlib/mehk"
+ ruby -e 'File.open(ARGV.fetch(0), "wb") { |file| file.truncate(1_073_741_825) }' "$tmp/data-$backend/oversized-artifact"
  if ! MEH_BACKEND="$selection" "$timeout" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
  if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
  if ! MEH_LEAK=1 "$timeout" -k 2 180 "$tmp/test" "$tmp/data-$backend" "$tmp/artifacts/17" "$tmp/artifacts/23" "$tmp/artifacts/libcache_fixture.lib" "$tmp/artifacts/cache_fixture.h" "$tmp/artifacts/libcache_fixture.lib.s" "$tmp/artifacts/libcache_shared.dylib" "$tmp/artifacts/cache_shared.h" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi
