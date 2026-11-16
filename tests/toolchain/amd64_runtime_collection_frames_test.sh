@@ -181,7 +181,7 @@ done
 # entry check can migrate. Reuse the real root provider, copying policy and
 # poison controls; LLVM's independent C controls use a stationary host stack.
 mkdir "$work/raw-recursive"
-cp "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
+
 run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_recursive_policy.inc" "$work/raw-recursive.c"
 run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl migrateRaw"; abort "missing raw support boundary" unless source.include?(marker); File.write(ARGV[1],source.split(marker,2)[0])' "$work/raw-operands.s" "$work/raw-recursive.s"
 for symbol in meh_morestack meh_relocate_address; do
@@ -193,6 +193,14 @@ sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/raw-
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/raw-recursive-no-roots.s" -o "$work/raw-recursive-no-roots.o"
 printf '#define LLVM_CONTROL 1\n#define RAW_RECURSIVE_HOST_CONTROL 1\n' > "$work/raw-recursive-host.c"
 cat "$work/raw-recursive.c" >> "$work/raw-recursive-host.c"
+# Exercise the same public controls with bounded and large frames. The latter
+# also carries all FP register lanes plus an FP argument on the caller stack.
+for frame in bounded large; do
+ if [ "$frame" = large ]; then
+  run ruby "$fixture/large_raw_source.rb" "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
+ else
+  cp "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
+ fi
 for pipeline in legacy local registers; do
  native build "$work/raw-recursive/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rawRecursive.o"
  for mode in full no-roots; do
@@ -208,7 +216,7 @@ for pipeline in legacy local registers; do
    if [ "$result" != 1 ] || [ "$pointers" != 6 ] || [ "$numeric" != 0 ]; then cat "$work/raw-recursive-negative.log" >&2; printf 'Missing recursive raw roots were not detected\n' >&2; exit 1; fi
   fi
  done
- printf 'PASS raw recursive migration and C ABI: native %s\n' "$pipeline"
+ printf 'PASS raw recursive migration and C ABI (%s): native %s\n' "$frame" "$pipeline"
 done
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-recursive/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/raw-recursive.ll"
 run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias "$work/raw-recursive.ll" -o "$work/raw-recursive.bc"
@@ -219,7 +227,8 @@ for level in 0 2; do
  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/raw-recursive.bc" -o "$work/raw-recursive-optimised.bc"
  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/raw-recursive-optimised.bc" -o "$work/raw-recursive-reference.o"
  run execute "$work/raw-recursive-reference.o" "$work/raw-recursive-reference.c"
- printf 'PASS raw recursive C ABI: LLVM O%s\n' "$level"
+ printf 'PASS raw recursive C ABI (%s): LLVM O%s\n' "$frame" "$level"
+done
 done
 
 run ruby "$fixture/map_runtime_source.rb" "$stdlib" "$work" "$version" collections
