@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_runtime_tls_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-tls.XXXXXX")
+cleanup() {
+ result=$?
+ if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work";
+ else printf 'TLS artefacts: %s\n' "$work" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_runtime_tls"
+mkdir "$work/source" "$work/deny"
+: > "$work/mehkfile"
+cp "$fixture/main.meh" "$work/source/main.meh"
+cp -R "$stdlib" "$work/stdlib"
+rm -rf "$work/stdlib/runtime"
+mkdir "$work/stdlib/runtime"
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+# Preserve the production TLS layout and leaf instruction sequences. No C
+# semantic wrappers implement the accessors or adapt their public word ABI.
+awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
+for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit; do
+ awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
+done
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
+margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
+[ -n "$margin" ] || { printf 'Missing native callback margin\n' >&2; exit 1; }
+printf '#define CALLBACK_MARGIN %s\n' "$margin" > "$work/caller.c"
+cat "$fixture/caller.c" >> "$work/caller.c"
+cat > "$work/deny/blocked" <<'BLOCK'
+#!/bin/sh
+printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
+exit 97
+BLOCK
+chmod +x "$work/deny/blocked"
+for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
+export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
+native() { env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="${pipeline:-legacy}" "$compiler" build "$work/source/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$1"; }
+execute() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$2";
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check"; run "$work/check"; fi
+}
+for mode in scalar raw; do
+ cp "$fixture/main.meh" "$work/source/main.meh"
+ : > "$work/current.c"
+ if [ "$mode" = raw ]; then cat "$fixture/raw.meh" >> "$work/source/main.meh"; printf '#define RAW_TLS_CONTROL 1\n' > "$work/current.c"; fi
+ cat "$work/caller.c" >> "$work/current.c"
+ for pipeline in legacy local registers; do
+  run native "$work/tls.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/tls.o" "$work/support.o" -o "$work/combined.o"
+  execute "$work/combined.o" "$work/current.c"
+  printf 'PASS runtime TLS: native %s %s at 2/4/10 threads\n' "$pipeline" "$mode"
+ done
+done
+cp "$fixture/main.meh" "$work/source/main.meh"
+reject() {
+ printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
+ if native "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unverified TLS recursion contract was accepted\n' >&2; exit 1; fi
+ grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log" >&2; exit 1; }
+ cmp "$work/expected.o" "$work/rejected.o"
+}
+while IFS='|' read -r original replacement; do
+ cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+ run ruby -e 'p,original,replacement=ARGV; s=File.read(p); abort "missing TLS declaration" unless s.sub!(original,replacement); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$original" "$replacement"
+ reject
+done <<'DECLARATIONS'
+extern fn meh_tls_worker_get() uint64|extern fn meh_tls_worker_get() uint32
+extern fn meh_tls_worker_get() uint64|extern fn meh_tls_worker_get() float64
+extern fn meh_tls_coro_get() uint64|extern fn meh_tls_coro_get() int64
+extern fn meh_tls_worker_set(value:uint64)|extern fn meh_tls_worker_set(value:uint64) uint64
+DECLARATIONS
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
+run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing coroutine recursion" unless s.sub!("ret ReadCoroutine(n-1,value)","meh_tls_coro_set(value); ret ReadCoroutine(n-1,value)"); File.write(p,s)' "$work/stdlib/runtime/runtime.meh"
+reject
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+printf 'extern fn meh_tls_worker_get() uint64\nfn Worker(n:int64) uint64 { if n<=0 { ret meh_tls_worker_get() }; ret Worker(n-1) }\n' > "$work/source/main.meh"
+reject
+cp "$fixture/main.meh" "$work/source/main.meh"
+# Freestanding references cannot import the reserved runtime module. Flatten
+# only its module boundary; retain every source body and direct TLS call.
+mkdir "$work/reference"
+run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$fixture/runtime.meh" "$fixture/main.meh" "$fixture/raw.meh" "$work/reference/main.meh"
+run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker "$work/control.ll" -o "$work/control.bc"
+printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
+cat "$work/caller.c" >> "$work/reference.c"
+for level in 0 2; do
+ passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+ run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
+ run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference.o" "$work/support.o" -o "$work/combined.o"
+ execute "$work/combined.o" "$work/reference.c"
+ printf 'PASS runtime TLS: LLVM O%s at 2/4/10 threads\n' "$level"
+done
+[ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
