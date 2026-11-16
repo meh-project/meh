@@ -8,11 +8,14 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #ifndef THREAD_PREFIX
 #define THREAD_PREFIX "threads."
 #endif
 extern int64_t thread_call(int64_t,_Bool,uintptr_t,uintptr_t,uintptr_t) __asm__(THREAD_PREFIX "Call");
+extern int64_t image_call(int64_t,uintptr_t,uintptr_t) __asm__(THREAD_PREFIX "Image");
+extern int64_t meh_native_dladdr_host(uintptr_t,uintptr_t);
 extern int64_t meh_native_thread_create(uintptr_t,uintptr_t,uintptr_t,uintptr_t);
 extern int64_t meh_native_thread_join(uintptr_t,uintptr_t);
 extern uintptr_t meh_tls_coro_get(void),meh_tls_worker_get(void),meh_tls_stack_limit_get(void);
@@ -24,6 +27,7 @@ uint64_t callback_frames(void) { return 768; }
 void meh_morestack(uint64_t size) { (void)size; fputs("unexpected thread-control growth\n",stderr); _Exit(70); }
 int __real_pthread_create(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
 int __real_pthread_join(pthread_t,void **);
+int __real_dladdr(const void *,Dl_info *);
 struct control { uintptr_t low,high,coro,worker; unsigned calls; int inject; };
 static _Thread_local struct control *active;
 static atomic_uint failures;
@@ -45,6 +49,10 @@ int __wrap_pthread_join(pthread_t thread,void **result) {
 	if(active) { inspect_stack(); if(active->inject) return -19; }
 	return __real_pthread_join(thread,result);
 }
+int __wrap_dladdr(const void *address,Dl_info *information) {
+	if(active) inspect_stack();
+	return __real_dladdr(address,information);
+}
 static void *child(void *argument) {
 	if(meh_tls_coro_get() || meh_tls_worker_get() || meh_tls_stack_limit_get()) atomic_fetch_add(&failures,1);
 	// Exercise libc allocation with the new thread's actual TLS block.
@@ -52,9 +60,17 @@ static void *child(void *argument) {
 	memset(bytes,0xa5,4096); free(bytes);
 	return argument;
 }
-struct invocation { int direct; _Bool join; uintptr_t thread,entry,argument; int64_t depth; };
+struct invocation { int direct; _Bool join; uintptr_t thread,entry,argument; int64_t depth; int lookup; };
 static int64_t invoke(void *argument) {
 	struct invocation *call=argument;
+	if(call->lookup) {
+		// Keep the C output buffer on the actual calling stack. The bridge
+		// must write it without relocating or replacing that caller's image.
+		Dl_info information={0};
+		int64_t status=call->direct ? meh_native_dladdr_host(call->entry,(uintptr_t)&information) :
+			image_call(call->depth,call->entry,(uintptr_t)&information);
+		memcpy((void *)call->argument,&information,sizeof information); return status;
+	}
 	if(!call->direct) return thread_call(call->depth,call->join,call->thread,call->entry,call->argument);
 	if(call->join) return meh_native_thread_join(call->thread,call->argument);
 	return meh_native_thread_create(call->thread,0,call->entry,call->argument);
@@ -71,7 +87,7 @@ static void check(unsigned id,int direct,int tiny,int inject,int64_t depth) {
 	active=&control;
 	pthread_t thread=0; void *result=NULL;
 	uintptr_t value=UINT64_C(0x8123456700000000)+id;
-	struct invocation call={direct,0,(uintptr_t)&thread,(uintptr_t)child,value,depth};
+	struct invocation call={direct,0,(uintptr_t)&thread,(uintptr_t)child,value,depth,0};
 	int64_t status=tiny ? thread_on_stack(control.high,invoke,&call,scheduler) : invoke(&call);
 	if(status!=(inject ? -17 : 0)) atomic_fetch_add(&failures,1);
 	if(!inject) { call.join=1; call.thread=(uintptr_t)thread; call.argument=(uintptr_t)&result; }
@@ -80,6 +96,25 @@ static void check(unsigned id,int direct,int tiny,int inject,int64_t depth) {
 	if(status!=(inject ? -19 : 0) || (!inject && (uintptr_t)result!=value)) atomic_fetch_add(&failures,1);
 	if(control.calls!=2 || meh_tls_stack_limit_get()!=limit || meh_tls_coro_get()!=control.coro ||
 		meh_tls_worker_get()!=control.worker) atomic_fetch_add(&failures,1);
+	int lookup=1;
+#ifdef LLVM_CONTROL
+	// The LLVM source boundary calls public libc directly. Compare it on the
+	// host stack; direct bridge controls still exercise the tiny stack.
+	if(tiny && !direct) lookup=0;
+#endif
+	if(!inject && lookup) {
+		const uintptr_t addresses[]={0,UINTPTR_MAX,(uintptr_t)printf,(uintptr_t)child};
+		unsigned calls=control.calls;
+		for(unsigned i=0;i<sizeof addresses/sizeof addresses[0];++i) {
+			Dl_info expected={0},actual={0};
+			int wanted=__real_dladdr((void *)addresses[i],&expected);
+			call.lookup=1; call.entry=addresses[i]; call.argument=(uintptr_t)&actual;
+			status=tiny ? thread_on_stack(control.high,invoke,&call,scheduler) : invoke(&call);
+			if(status!=wanted || memcmp(&actual,&expected,sizeof actual)) atomic_fetch_add(&failures,1);
+		}
+		if(control.calls!=calls+4 || meh_tls_stack_limit_get()!=limit || meh_tls_coro_get()!=control.coro ||
+			meh_tls_worker_get()!=control.worker) atomic_fetch_add(&failures,1);
+	}
 	for(unsigned i=0;i<9;++i) if(i!=6 && scheduler[i]) atomic_fetch_add(&failures,1);
 	active=NULL; meh_tls_coro_set(0); meh_tls_worker_set(0); meh_tls_stack_limit_set(0);
 	if(munmap(mapping,size+2*page)) _Exit(72);
@@ -98,7 +133,7 @@ static int check_invalid_context(void) {
 			if(shape==2) descriptor[1]=(uintptr_t)scheduler;
 			meh_tls_coro_set(shape ? (uintptr_t)descriptor : 0); meh_tls_stack_limit_set(1);
 			pthread_t thread=0;
-			struct invocation call={direct,0,(uintptr_t)&thread,(uintptr_t)child,0,0};
+			struct invocation call={direct,0,(uintptr_t)&thread,(uintptr_t)child,0,0,0};
 			(void)invoke(&call); _Exit(73);
 		}
 		int status;

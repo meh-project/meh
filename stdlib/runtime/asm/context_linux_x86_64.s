@@ -253,16 +253,21 @@ meh_native_mutex_unlock:
 meh_native_thread_create:
 meh_native_thread_create_host:
 	movq pthread_create@GOTPCREL(%rip), %r11
-	jmp .Lmeh_native_thread_call
+	jmp .Lmeh_native_host_call
+.globl meh_native_dladdr_host
+meh_native_dladdr_host:
+	movq dladdr@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
 .globl meh_native_thread_join
 .globl meh_native_thread_join_host
 meh_native_thread_join:
 meh_native_thread_join_host:
 	movq pthread_join@GOTPCREL(%rip), %r11
-.Lmeh_native_thread_call:
+.Lmeh_native_host_call:
 	// libc has no Meh frame budget and cannot participate in copied-stack
 	// growth. Borrow the suspended scheduler stack while the caller's image
-	// stays stationary. pthread starts callbacks only on the new OS thread.
+	// stays stationary. pthread starts callbacks only on the new OS thread;
+	// dladdr examines loader metadata without re-entering Meh.
 	// Preserve the public ABI, including all callee-saved registers and the
 	// signed int -> int64 result. These host aliases reject older providers
 	// at link time when selected by the native compiler.

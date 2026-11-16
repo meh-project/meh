@@ -16,6 +16,7 @@
 #include <ucontext.h>
 
 static int check_profile(unsigned count);
+static void check_cstring(int64_t depth);
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
@@ -314,6 +315,7 @@ static void *run(void *argument) {
 		uint64_t observed=clock_value(n); int last=system_clock(&after);
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		check_memory(n);
+		check_cstring(n);
 		check_kernel(n);
 		check_crc(n);
 		check_context(n);

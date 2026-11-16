@@ -1,5 +1,20 @@
 #include <signal.h>
 #include <sys/time.h>
+extern uint64_t cstring_length(int64_t,uintptr_t) __asm__(TLS_PREFIX "Length");
+static void check_cstring(int64_t depth) {
+	size_t page=(size_t)sysconf(_SC_PAGESIZE);
+	unsigned char *mapping=mmap(NULL,3*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+	if(mapping==MAP_FAILED || mprotect(mapping+page,page,PROT_READ|PROT_WRITE)) _Exit(74);
+	const size_t lengths[]={0,1,15,page-1};
+	for(unsigned i=0;i<sizeof lengths/sizeof lengths[0];++i) {
+		size_t length=lengths[i]; unsigned char *text=mapping+2*page-length-1;
+		memset(text,0xff,length); text[length]=0;
+		uint64_t expected=0; while(text[expected]) ++expected;
+		if(cstring_length(depth,(uintptr_t)text)!=expected ||
+			cstring_length(depth,(uintptr_t)(text+length))!=0) leaf_failure("C string length",depth);
+	}
+	if(munmap(mapping,3*page)) _Exit(74);
+}
 extern int64_t profile_call(int64_t,int64_t,_Bool) __asm__(TLS_PREFIX "Profile");
 extern int64_t meh_profile_install(int64_t);
 extern void meh_profile_disable(void);
