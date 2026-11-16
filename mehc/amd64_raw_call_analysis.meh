@@ -1,0 +1,139 @@
+@mod mehc
+@inc compiler
+@inc syntax
+
+// Private calls transport roles separately from word values. Public exports
+// retain their C ABI; only internal calls select a role-aware body.
+class AMD64RawCallRoles
+{
+	node:syntax.Node
+	sig:compiler.FnSig
+	parameters:[]bool
+	candidates:map[int64]bool
+	result:bool
+	multiple:bool
+	cloneKey:string
+}
+
+fn amd64RawWordType(t:compiler.SType) bool
+{ ret t!=nil and (t.kind==compiler.TK.UInt or t.kind==compiler.TK.Int) and t.width==64 }
+
+extend class AMD64ScalarModule
+{
+	fn rawCallContract(n:syntax.Node) AMD64RawCallRoles
+	{
+		if !self.hostedRuntime or n==nil or self.analyser.scalarExpressionTypes.RawCall(n) { ret nil }
+		node=self.analyser.functionNodes[self.analyser.scalarExpressionTypes.CallTarget(n)]
+		if node==nil { ret nil }; ret self.rawCallRoles[amd64RecordAddressKey(node)]
+	}
+	fn prepareRawCallRoles()
+	{
+		self.rawCallRoles=new(map[uint64]AMD64RawCallRoles); self.rawRoleOrder=new([]AMD64RawCallRoles)
+		if !self.hostedRuntime { ret }
+		for name,node=self.analyser.functionNodes
+		{
+			sig=self.analyser.functions[name]
+			if sig==nil or node==nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol!="" { continue }
+			key=amd64RecordAddressKey(node); if self.rawCallRoles[key]!=nil { continue }
+			c=new AMD64RawCallRoles; c.node=node; c.sig=sig
+			c.parameters=new([]bool); c.candidates=new(map[int64]bool)
+			for t=sig.params { append(c.parameters,false) }
+			self.rawCallRoles[key]=c; append(self.rawRoleOrder,c)
+		}
+		code=new AMD64LeafCode(self.analyser.scalarExpressionTypes); code.module=self
+		changed=true
+		for changed
+		{
+			changed=false
+			for c=self.rawRoleOrder
+			{
+				for index,parameter=c.node.extra
+				{
+					if index>=len(c.parameters) or !c.parameters[index] { continue }
+					binding=code.types.Binding(parameter)
+					if binding!=nil and !c.candidates[binding.identity] { c.candidates[binding.identity]=true; changed=true }
+				}
+				if code.scanRawCallRoles(c.node.tail,c) { changed=true }
+			}
+		}
+	}
+	fn rawRoleFunction(f:AMD64ScalarFunction) AMD64ScalarFunction
+	{
+		if !self.hostedRuntime or f.provider!="" or f.rawRoles!=nil { ret f }
+		c=self.rawCallRoles[amd64RecordAddressKey(f.node)]; if c==nil { ret f }
+		needed=c.result; for flag=c.parameters { if flag { needed=true } }
+		if !needed { ret f }
+		if c.cloneKey!="" { ret self.functions[c.cloneKey] }
+		body=new AMD64ScalarFunction; body.key=f.key+".$roles"; body.symbol="meh.private."+body.key
+		body.node=f.node; body.sig=f.sig; body.rawRoles=c
+		c.cloneKey=body.key; self.functions[body.key]=body; append(self.order,body)
+		ret body
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn scanRawCallRoles(nodes:[]syntax.Node,c:AMD64RawCallRoles) bool
+	{
+		changed=false
+		for n=nodes
+		{
+			if n.kind==syntax.N.Lambda { continue }
+			binding=self.types.Binding(n); value:syntax.Node=nil
+			if n.kind==syntax.N.VarDecl and len(n.parts)==1 { value=n.parts[0] }
+			if n.kind==syntax.N.Compound and len(n.parts)==2 { binding=self.types.Binding(n.parts[0]); value=n }
+			if n.boundGlobal=="" and binding!=nil and value!=nil and !c.candidates[binding.identity] and self.mayRawPointer(value,c.candidates)
+			{ c.candidates[binding.identity]=true; changed=true }
+			if n.kind==syntax.N.Return and len(n.parts)==1 and len(c.sig.results)==1 and amd64RawWordType(c.sig.results[0]) and !c.result and self.mayRawPointer(n.parts[0],c.candidates)
+			{ c.result=true; changed=true }
+			if n.kind==syntax.N.Return and len(c.sig.results)>1 and !c.multiple
+			{
+				values=n.parts
+				if len(values)==1
+				{
+					value=values[0]; for value.kind==syntax.N.Group and len(value.parts)==1 { value=value.parts[0] }
+					if value.kind==syntax.N.Tuple { values=value.parts }
+					else
+					{
+						target=self.module.rawCallContract(value)
+						if target!=nil and target.multiple { c.multiple=true; changed=true }
+					}
+				}
+				if len(values)==len(c.sig.results)
+				{
+					for index,value=values
+					{
+						if amd64RawWordType(c.sig.results[index]) and self.mayRawPointer(value,c.candidates)
+						{ c.multiple=true; changed=true }
+					}
+				}
+			}
+			if n.kind==syntax.N.Call or n.kind==syntax.N.MemberCall
+			{
+				target=self.module.rawCallContract(n)
+				if target!=nil
+				{
+					arguments=n.parts
+					if n.kind==syntax.N.MemberCall
+					{
+						arguments=n.extra
+						if self.types.MethodCall(n) { arguments=[n.parts[0]]; for argument=n.extra { append(arguments,argument) } }
+					}
+					if len(arguments)==len(target.parameters)
+					{
+						for index,argument=arguments
+						{
+							if !target.parameters[index] and amd64RawWordType(target.sig.params[index]) and self.mayRawPointer(argument,c.candidates)
+							{ target.parameters[index]=true; changed=true }
+						}
+					}
+				}
+			}
+			if self.scanRawCallRoles(n.parts,c) { changed=true }
+			if self.scanRawCallRoles(n.extra,c) { changed=true }
+			if self.scanRawCallRoles(n.more,c) { changed=true }
+			if self.scanRawCallRoles(n.tail,c) { changed=true }
+		}
+		ret changed
+	}
+}

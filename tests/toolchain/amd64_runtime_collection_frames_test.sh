@@ -148,12 +148,30 @@ for pipeline in legacy local registers; do
    result=0; execute "$work/raw-operands-combined.o" "$work/raw-operands.c" > "$work/raw-operands-negative.log" 2>&1 || result=$?
    failures=$(grep -c 'raw operand .*wrong result after moves=' "$work/raw-operands-negative.log" || true)
    scalars=$(grep -c 'raw operand [0-4]: wrong result after moves=1' "$work/raw-operands-negative.log" || true)
-   numeric=$(grep -Ec 'raw operand (9|10|11|15): wrong result' "$work/raw-operands-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$failures" != 17 ] || [ "$scalars" != 5 ] || [ "$numeric" != 0 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
+   numeric=$(grep -Ec 'raw operand (9|10|11|15|23|25|27|31): wrong result' "$work/raw-operands-negative.log" || true)
+   if [ "$result" != 1 ] || [ "$failures" != 27 ] || [ "$scalars" != 5 ] || [ "$numeric" != 0 ]; then cat "$work/raw-operands-negative.log" >&2; printf 'Missing raw operand roots were not detected\n' >&2; exit 1; fi
   fi
  done
  printf 'PASS raw operand migration: native %s\n' "$pipeline"
 done
+# Do not silently discard pointer roles at an unfinished tuple boundary.
+# Keep direct, grouped, forwarded and parameter-derived results diagnostic.
+mkdir "$work/raw-reject"
+while IFS='|' read -r declaration caller; do
+ printf '%s\n%s\n' "$declaration" "$caller" > "$work/raw-reject/main.meh"
+ printf 'preserve raw role output\n' > "$work/raw-rejected.o"
+ cp "$work/raw-rejected.o" "$work/raw-expected.o"
+ if native_command build "$work/raw-reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/raw-rejected.o" > "$work/rejected.log" 2>&1; then
+  printf 'Raw pointer tuple was accepted without result roles\n' >&2; exit 1
+ fi
+ grep -F 'private raw-word multiple results require result-role lowering' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log" >&2; exit 1; }
+ cmp "$work/raw-expected.o" "$work/raw-rejected.o"
+done <<'CASES'
+@unsafe fn Pair(address:uint64) uint64,uint64 { ret rawLoadPtr(address,0),uint64(1) }|fn Use(address:uint64) uint64 { first,second=Pair(address); ret first+second }
+@unsafe fn Pair(address:uint64) uint64,uint64 { ret (rawLoadPtr(address,0)),uint64(1) }|fn Use(address:uint64) uint64 { first,second=Pair(address); ret first+second }
+@unsafe fn Base(address:uint64) uint64,uint64 { ret rawLoadPtr(address,0),uint64(1) }; fn Pair(address:uint64) uint64,uint64 { ret (Base(address)) }|fn Use(address:uint64) uint64 { first,second=Pair(address); ret first+second }
+fn Pair(p:uint64) uint64,uint64 { ret p,uint64(1) }|@unsafe fn Use(address:uint64) uint64 { p=rawLoadPtr(address,0); first,second=Pair(p); ret first+second }
+CASES
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-operands/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --shared-runtime embedded --static-runtime --static-stdlib -O debug --force -o "$work/raw-operands-original.ll"
 # LLVM does not yet track local raw-pointer provenance. Its reference
 # controls retain the seven staged operand cases; alias cases are native-only.

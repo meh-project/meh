@@ -26,6 +26,20 @@ extern uint64_t foreign_stack_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_P
 extern uint64_t direct_expression(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "DirectExpression");
 extern uint64_t inline_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "InlineArgument");
 extern uint64_t compound_expression(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "CompoundExpression");
+extern uint64_t pointer_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerArgument");
+extern uint64_t pointer_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerResult");
+extern uint64_t scalar_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ScalarArgument");
+extern uint64_t pointer_forward(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerForward");
+extern uint64_t scalar_forward(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ScalarForward");
+extern uint64_t mixed_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "MixedResult");
+extern uint64_t stack_argument(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "StackArgument");
+extern uint64_t pointer_chain(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "PointerChain");
+extern uint64_t deferred_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "DeferredResult");
+extern uint64_t public_forward(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ForwardValue");
+extern uint64_t no_argument_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "NoArgumentResult");
+extern uint64_t borrow_cleanup_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "BorrowCleanupResult");
+extern uint64_t owned_cleanup_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "OwnedCleanupResult");
+uintptr_t pointerSource(void) { return moving_top-32; }
 int64_t readRaw(uintptr_t address,uintptr_t offset) {
   int64_t value; memcpy(&value,(const void *)(address+offset),sizeof value); return value;
 }
@@ -80,6 +94,11 @@ int main(void) {
     (uintptr_t)expression_alias,(uintptr_t)mixed_expression,(uintptr_t)mixed_expression,
     (uintptr_t)foreign_argument,(uintptr_t)foreign_stack_argument,
     (uintptr_t)direct_expression,(uintptr_t)inline_argument,(uintptr_t)compound_expression,
+    (uintptr_t)pointer_argument,(uintptr_t)pointer_result,(uintptr_t)scalar_argument,
+    (uintptr_t)pointer_forward,(uintptr_t)scalar_forward,(uintptr_t)mixed_result,
+    (uintptr_t)mixed_result,(uintptr_t)stack_argument,(uintptr_t)pointer_chain,
+    (uintptr_t)deferred_result,(uintptr_t)public_forward,(uintptr_t)no_argument_result,
+    (uintptr_t)borrow_cleanup_result,(uintptr_t)owned_cleanup_result,
 #endif
   };
   unsigned failures=0;
@@ -92,7 +111,7 @@ int main(void) {
     memset(collection_args,0,sizeof collection_args); memset(collection_kinds,0,sizeof collection_kinds);
     memset(collection_initial,0,sizeof collection_initial);
     collection_kinds[0]=1; collection_args[1]=moving_bait; collection_initial[0]=17;
-    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op==5 || op==6;
+    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op==5 || op==6 || op==33 || op==34;
     if(op==5 || op==6) collection_initial[0]=(uintptr_t)&input;
     if(op>=7) {
       collection_initial[0]=moving_top-24;
@@ -106,9 +125,12 @@ int main(void) {
     }
     if(op==10 || op==11) collection_initial[0]=moving_bait;
     if(op==11) collection_initial[1]=0;
+    if(op==23 || op==25 || op==27 || op==31) collection_initial[0]=moving_bait;
+    if(op==27) collection_args[1]=0;
+    if(op==31) { collection_kinds[0]=0; collection_args[0]=moving_bait; }
     run_collection(targets[op]);
     raw_owner_moves=0;
-    bool valid=migrations==1+owner_calls && !exec[ROOT_OFFSET/8] && !frame_allocations &&
+    bool valid=migrations==1+owner_calls+(op==24 || op==25 || op==29) && !exec[ROOT_OFFSET/8] && !frame_allocations &&
         !coro[(CORO_SIZE-8)/8];
     if(op==0 || op==2) valid &= collection_result==17;
     else if(op==4) valid &= collection_result==17+moving_bait && collection_output[0]==17+moving_bait;
@@ -125,8 +147,8 @@ int main(void) {
         const struct raw_text *text=(const void *)literal;
         valid &= text->references==INT32_MAX && text->length==3 && !memcmp(text->data,"raw",3);
       }
-    } else if(op==9 || op==10 || op==11 || op==15) valid &= collection_result==moving_bait;
-    else if(op==16 || op==17 || op==19) valid &= collection_result==11;
+    } else if(op==9 || op==10 || op==11 || op==15 || op==23 || op==25 || op==27 || op==31) valid &= collection_result==moving_bait;
+    else if(op==16 || op==17 || op==19 || op>=21) valid &= collection_result==11;
     else valid &= collection_result==17;
     valid &= !bad_owner;
     if(!valid) { fprintf(stderr,"raw operand %u: wrong result after moves=%u\n",op,migrations); ++failures; }
