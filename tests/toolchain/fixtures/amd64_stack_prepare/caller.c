@@ -9,6 +9,14 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef OWNED_PREPARE
+extern uint64_t prepare_owned(int64_t,uintptr_t,uint64_t) __asm__("mehfn.PrepareOwned");
+static void check_owned(int64_t depth,uintptr_t id);
+static void finish_owned(void);
+#endif
 
 extern uint64_t prepare(int64_t,uint64_t) __asm__("mehfn.Prepare");
 #ifdef RAW_PREPARE
@@ -59,6 +67,9 @@ static void *worker(void *argument)
 	for(unsigned i=0;i<sizeof depths/sizeof depths[0];++i) {
 		int64_t n=depths[i];
 		assert(prepare(n,id)==id+(uint64_t)n);
+#ifdef OWNED_PREPARE
+		check_owned(n,id);
+#endif
 #ifdef RAW_PREPARE
 		assert(prepare_raw(n,(uintptr_t)&p)==11*(uint64_t)(n+1));
 #endif
@@ -70,6 +81,9 @@ static void *worker(void *argument)
 		assert(hash_bytes(0,0)==UINT64_C(1469598103934665603));
 		#endif
 	}
+#ifdef OWNED_PREPARE
+	finish_owned();
+#endif
 	state.ss_flags=SS_DISABLE;
 	assert(!sigaltstack(&state,NULL));
 	meh_tls_alt_stack_set(0);
