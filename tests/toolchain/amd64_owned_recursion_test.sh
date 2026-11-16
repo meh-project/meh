@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
-case "$variant" in ordinary|ordinary-globals|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -21,11 +21,14 @@ driver() {
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; if [ "$variant" = ordinary-globals ]; then base_variant=ordinary; fi
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing owned recursion" unless s.sub!(/^fn ownedRecur\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_globals.meh"
+fi
+if [ "$variant" = ordinary-borrowed ]; then
+ run ruby -e 'p=ARGV[0]; s=File.read(p); replacement="if n<=0 { aliases=[value,value]; text=\"borrow\"; words=[text,text]; if borrowedOwnedRound(384,value,aliases,text,words,ownedBait,uint64(19))!=385 { ownedMismatch+=1 }; ret 1 }"; abort "missing owned recursive base" unless s.sub!("if n<=0 { ret 1 }",replacement); File.write(p,s+"\n"+File.read(ARGV[1]))' "$work/main.meh" "$fixture/borrowed_owned.meh"
 fi
 
 if [ "$base_variant" != ordinary ]; then

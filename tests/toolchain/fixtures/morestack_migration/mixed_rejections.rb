@@ -13,7 +13,8 @@ cases = {
 		'unsupported mixed address/callback expression'],
 	'indirect' => ['@unsafe fn IndirectMixed(n:int64,p:uint64) uint64 { if n>0 { rawCallFn(p,p) }; ret p }',
 		'unsupported mixed address/callback expression'],
-	'borrow' => ['fn BorrowMixed(value:borrow[string],n:int64) uint64 { if n<=0 { ret uint64(len(value)) }; ret BorrowMixed(value,n-1) }',
+	'borrow' => ['struct BorrowCell { value:uint64 }
+fn BorrowMixed(value:borrow[BorrowCell],n:int64) uint64 { if n<=0 { ret value.value }; ret BorrowMixed(value,n-1) }',
 		'unsupported mixed parameter']
 }
 cases.each do |name, (body, error)|

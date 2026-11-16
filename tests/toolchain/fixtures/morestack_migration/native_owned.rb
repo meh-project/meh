@@ -1,15 +1,18 @@
 require 'fileutils'
 stdlib, output, diagnostics, extra = ARGV
 abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
-abort 'unknown owned provider extension' unless extra.nil? || extra == 'concat' || extra == 'bootstrap'
+abort 'unknown owned provider extension' unless extra.nil? || extra == 'concat' || extra == 'bootstrap' || extra == 'borrowed'
 files=%w[rc alloc lists strings host byte_move_x86_64 byte_move_portable/move collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
 names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strCmpSign runtimeSetArgs runtimeStartupArgv strAlloc strLeakRegister strNew strFromCstring bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget coroRootsPush coroRootsPop]
 names << 'strConcat' unless extra.nil?
 if extra == 'bootstrap'
  files += File.read("#{stdlib}/runtime/teardown.meh")
- files += File.read("#{stdlib}/runtime/bytes.meh") + File.read("#{stdlib}/runtime/byte_memory.meh")
  names += %w[beginOwnedTeardown endOwnedTeardown]
+end
+if extra == 'bootstrap' || extra == 'borrowed'
+ files += File.read("#{stdlib}/runtime/bytes.meh") + File.read("#{stdlib}/runtime/byte_memory.meh")
  names += %w[bytesNew bytesWrap bytesGrow bytesAppend bytesRelease bytesStorageNew bytesStorageRelease bytesZeroRaw]
+ names << 'bytesSetlen' if extra == 'borrowed'
 end
 renames=names.to_h { |name| [name,name[0].upcase+name[1..-1]] }
 text="@mod provider\nextern fn runtimeRawAlloc(size:uint64) uint64\nextern fn meh_tls_coro_get() uint64\nextern fn meh_runtime_callback_address(index:int64) uint64\nextern fn memoryStatsAdd(index:int64,delta:int64)\nextern fn leakRegister(address:uint64,kind:int64,size:int64)\nextern fn leakUnregister(address:uint64)\n"
@@ -37,7 +40,7 @@ File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OW
 File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  names.each do |name|
-  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease].include?(name)
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen].include?(name)
   if name=='runtimeStartupArgv'
    # Clear the measurement after return: later list teardown allocations are
    # outside this provider and may run after recursive callers have unwound.
