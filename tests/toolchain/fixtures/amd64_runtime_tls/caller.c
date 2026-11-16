@@ -20,6 +20,8 @@
 #endif
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
+extern uint64_t entry(int64_t,_Bool) __asm__(TLS_PREFIX "Entry");
+extern void meh_coro_bootstrap(void),meh_coro_worker_thread_trampoline(void);
 extern uint64_t context_sp(int64_t,uintptr_t) __asm__(TLS_PREFIX "Context");
 extern uint64_t signal_word(int64_t,uintptr_t,_Bool) __asm__(TLS_PREFIX "Signal");
 extern void signal_write(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "SignalWrite");
@@ -59,6 +61,12 @@ CALLBACK_ANCHOR(listTeardownFinish,3)
 CALLBACK_ANCHOR(mapTeardownFinish,4)
 CALLBACK_ANCHOR(anyBoxTeardownFinish,5)
 CALLBACK_ANCHOR(strRelease,6)
+// Only address resolution is under test. The assembly targets are retained
+// unchanged; entering either target would require the full scheduler contract.
+void unexpected_bootstrap(void) __asm__("mehfn.coroStart");
+void unexpected_worker(void) __asm__("mehfn.coroNativeWorkerThread");
+void unexpected_bootstrap(void) { fputs("address getter entered bootstrap\n",stderr); exit(1); }
+void unexpected_worker(void) { fputs("address getter entered worker\n",stderr); exit(1); }
 static pthread_barrier_t barrier;
 static _Atomic unsigned failures;
 static void leaf_failure(const char *operation,int64_t depth) {
@@ -244,6 +252,8 @@ static void *run(void *argument) {
 	const int64_t queries[]={sysconf(_SC_PAGESIZE),processors,syscall(SYS_gettid)};
 	for(unsigned index=0;index<sizeof depths/sizeof depths[0];++index) {
 		int64_t n=depths[index];
+		if(entry(n,0)!=(uintptr_t)meh_coro_bootstrap || entry(n,1)!=(uintptr_t)meh_coro_worker_thread_trampoline)
+			leaf_failure("coroutine entry address",n);
 		/* Small limits admit host recursion. Full-width words are tested at
 		 * depth zero, with restoration before the next checked function. */
 		uint64_t limit=16+id;
