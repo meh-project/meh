@@ -21,10 +21,11 @@ cp -R "$stdlib" "$work/stdlib"
 rm -rf "$work/stdlib/runtime"
 mkdir "$work/stdlib/runtime"
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+cp "$frames/context_sp_abi.meh" "$work/stdlib/runtime/context_sp_abi.meh"
 # Preserve the production layout and leaf instruction sequences. No C
 # semantic wrappers implement the accessors or adapt their public word ABI.
 awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
-for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_tls_stack_limit_set meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns meh_memmove_bytes meh_memzero_bytes meh_current_fp meh_relocate_address; do
+for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_tls_stack_limit_set meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns meh_memmove_bytes meh_memzero_bytes meh_current_fp meh_relocate_address meh_coro_context_sp; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
 cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
@@ -111,6 +112,13 @@ extern fn meh_current_fp() uint64|extern fn meh_current_fp() float64
 extern fn meh_relocate_address(address:uint64,delta:int64) uint64|extern fn meh_relocate_address(address:uint64,delta:int64) int64
 extern fn meh_relocate_address(address:uint64,delta:int64) uint64|extern fn meh_relocate_address(address:uint64,delta:int32) uint64|int32
 FRAMES
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
+cp "$fixture/main.meh" "$work/source/main.meh"
+for result in uint32 int64; do
+ run ruby -e 's=File.read(ARGV[0]); abort "missing context getter ABI" unless s.sub!("context:uint64) uint64","context:uint64) "+ARGV[2]); File.write(ARGV[1],s)' "$frames/context_sp_abi.meh" "$work/stdlib/runtime/context_sp_abi.meh" "$result"
+ reject
+done
+cp "$frames/context_sp_abi.meh" "$work/stdlib/runtime/context_sp_abi.meh"
 cp "$fixture/main.meh" "$work/source/main.meh"
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
@@ -133,17 +141,19 @@ printf 'extern fn meh_memzero_bytes(destination:uint64,count:uint64)\nfn Zero(n:
 reject
 printf 'extern fn meh_current_fp() uint64\nfn Frame(n:int64) uint64 { value=uint64(meh_current_fp()); if n<=0 { ret value }; ret Frame(n-1) }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_coro_context_sp(context:uint64) uint64\nfn Context(n:int64,context:uint64) uint64 { if n<=0 { ret meh_coro_context_sp(context) }; ret Context(n-1,context) }\n' > "$work/source/main.meh"
+reject
 printf 'extern fn meh_relocate_address(address:uint64,delta:int64) uint64\nfn Relocate(n:int64,address:uint64) uint64 { value=uint64(meh_relocate_address(address,8)); if n<=0 { ret value }; ret Relocate(n-1,address) }\n' > "$work/source/main.meh"
 reject
 cp "$fixture/main.meh" "$work/source/main.meh"
 # Freestanding references cannot import the reserved runtime module. Flatten
 # only its module boundary; retain every source body and direct TLS call.
 mkdir "$work/reference"
-cat "$fixture/runtime.meh" "$frames/frame_address_runtime.meh" > "$work/reference/runtime.meh"
+cat "$fixture/runtime.meh" "$frames/context_sp_abi.meh" "$frames/frame_address_runtime.meh" > "$work/reference/runtime.meh"
 cat "$fixture/raw.meh" "$frames/frame_address_calls.meh" > "$work/reference/raw.meh"
-run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$work/reference/runtime.meh" "$fixture/main.meh" "$work/reference/raw.meh" "$work/reference/main.meh"
+run ruby -e 'runtime=File.read(ARGV[0]).gsub(/^@mod runtime\n/,""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$work/reference/runtime.meh" "$fixture/main.meh" "$work/reference/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.Context,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do

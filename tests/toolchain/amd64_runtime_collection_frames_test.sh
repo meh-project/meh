@@ -184,7 +184,7 @@ mkdir "$work/raw-recursive"
 
 run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],"#define RAW_NUMERIC_TUPLE_CONTROL 1\n"+File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_recursive_policy.inc" "$work/raw-recursive.c"
 run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl migrateRaw"; abort "missing raw support boundary" unless source.include?(marker); File.write(ARGV[1],source.split(marker,2)[0])' "$work/raw-operands.s" "$work/raw-recursive.s"
-for symbol in meh_morestack meh_relocate_address meh_current_fp; do
+for symbol in meh_morestack meh_relocate_address meh_current_fp meh_coro_context_sp; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/raw-recursive.s"
 done
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/raw-recursive.s"
@@ -209,17 +209,20 @@ for frame in bounded large frame-addresses; do
   rm -rf "$work/frame-stdlib/runtime"; mkdir "$work/frame-stdlib/runtime"
   printf '@mod runtime\n' > "$work/frame-stdlib/runtime/runtime.meh"
   cat "$fixture/frame_address_runtime.meh" >> "$work/frame-stdlib/runtime/runtime.meh"
+  cp "$fixture/context_sp_abi.meh" "$work/frame-stdlib/runtime/context_sp_abi.meh"
+  sed '/^@mod runtime$/d' "$fixture/context_sp_abi.meh" > "$work/frame-runtime.meh"
+  cat "$fixture/frame_address_runtime.meh" >> "$work/frame-runtime.meh"
   printf '@inc runtime\n' >> "$work/raw-recursive/main.meh"
   cat "$fixture/frame_address_calls.meh" >> "$work/raw-recursive/main.meh"
-  recursive_stdlib="$work/frame-stdlib"; missing_pointers=8
+  recursive_stdlib="$work/frame-stdlib"; missing_pointers=9
   printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-driver.c"
   cat "$work/raw-recursive.c" >> "$work/frame-driver.c"; recursive_driver="$work/frame-driver.c"
   printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-host.c"
   cat "$work/raw-recursive-host.c" >> "$work/frame-host.c"; recursive_host="$work/frame-host.c"
-  run ruby -e 'runtime=File.read(ARGV[0]); source=File.read(ARGV[1]).sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[2],runtime+source)' "$fixture/frame_address_runtime.meh" "$work/raw-recursive/main.meh" "$work/frame-reference.meh"
-  recursive_source="$work/frame-reference.meh"; recursive_exports="$recursive_exports,mehfn.RawFrame"
+  run ruby -e 'runtime=File.read(ARGV[0]); source=File.read(ARGV[1]).sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[2],runtime+source)' "$work/frame-runtime.meh" "$work/raw-recursive/main.meh" "$work/frame-reference.meh"
+  recursive_source="$work/frame-reference.meh"; recursive_exports="$recursive_exports,mehfn.RawFrame,mehfn.RawContextFrame"
   : > "$work/frame-leaves.s"
-  for symbol in meh_current_fp meh_relocate_address; do
+  for symbol in meh_current_fp meh_relocate_address meh_coro_context_sp; do
    awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/frame-leaves.s"
   done
   printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/frame-leaves.s"
