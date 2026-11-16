@@ -16,6 +16,7 @@
 #endif
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
+extern uint64_t stack_limit(int64_t,uint64_t) __asm__(TLS_PREFIX "StackLimit");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
 extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
 extern void arena_assign(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "ArenaAssign");
@@ -101,6 +102,13 @@ static void *run(void *argument) {
 	const int64_t queries[]={sysconf(_SC_PAGESIZE),processors,syscall(SYS_gettid)};
 	for(unsigned index=0;index<sizeof depths/sizeof depths[0];++index) {
 		int64_t n=depths[index];
+		/* Small limits admit host recursion. Full-width words are tested at
+		 * depth zero, with restoration before the next checked function. */
+		uint64_t limit=16+id;
+		if(stack_limit(n,limit)!=limit+(uint64_t)n || meh_tls_stack_limit_get()) leaf_failure("stack limit",n);
+		const uint64_t limits[]={0,1,UINT64_MAX,UINT64_C(0x8123456789abcdef)};
+		for(unsigned item=0;item<sizeof limits/sizeof limits[0];++item)
+			if(stack_limit(0,limits[item])!=limits[item] || meh_tls_stack_limit_get()) leaf_failure("stack limit word",0);
 		if(worker(n,value)!=value+(uint64_t)n || coroutine(n,context)!=context ||
 			meh_tls_worker_get()!=value || meh_tls_coro_get()!=context || meh_tls_stack_limit_get())
 			atomic_fetch_add(&failures,1);
