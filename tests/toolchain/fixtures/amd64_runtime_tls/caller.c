@@ -21,6 +21,8 @@ extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t context_sp(int64_t,uintptr_t) __asm__(TLS_PREFIX "Context");
 extern void prepare_context(int64_t,uintptr_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Prepare");
+extern void relocate_frames(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,int64_t) __asm__(TLS_PREFIX "Frames");
+extern void relocate_context(int64_t,uintptr_t,uint64_t,uint64_t,int64_t) __asm__(TLS_PREFIX "ContextMove");
 extern uint64_t stack_limit(int64_t,uint64_t) __asm__(TLS_PREFIX "StackLimit");
 extern int64_t kernel(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Kernel");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
@@ -88,6 +90,65 @@ static void check_context(int64_t depth) {
 		expected.context.sp=inputs[i][1]-8; expected.context.pc=inputs[i][2]; expected.context.limit=inputs[i][3];
 		prepare_context(depth,(uintptr_t)&actual.context,inputs[i][0],inputs[i][1],inputs[i][2],inputs[i][3]);
 		if(memcmp(&actual,&expected,sizeof actual)) leaf_failure("context preparation",depth);
+	}
+}
+static void check_relocation(int64_t depth) {
+	const int64_t deltas[]={0,1,-1,4096,-4096,INT64_MIN,INT64_MAX};
+	const uint64_t base=UINT64_C(0x8123456789abc000),top=base+512;
+	const uint64_t values[]={0,base-1,base,top-1,top,UINT64_MAX};
+	for(unsigned d=0;d<sizeof deltas/sizeof deltas[0];++d) {
+		uint64_t delta=(uint64_t)deltas[d];
+		for(unsigned s=0;s<sizeof values/sizeof values[0];++s) {
+			for(unsigned l=0;l<sizeof values/sizeof values[0];++l) {
+				struct { uint64_t before[2]; struct context_prefix context; uint64_t after[2]; } actual,expected;
+				memset(&actual,0xa5,sizeof actual);
+				for(unsigned r=0;r<6;++r) word((unsigned char *)&actual.context,r*8,values[r]);
+				actual.context.sp=values[s]; actual.context.limit=values[l]; actual.context.pc=base+16;
+				memcpy(&expected,&actual,sizeof actual);
+				for(unsigned r=0;r<6;++r) {
+					uint64_t value=values[r];
+					if(value>=base && value<top) word((unsigned char *)&expected.context,r*8,value+delta);
+				}
+				// The established context ABI adjusts the limit only when SP
+				// belongs to the old range. PC and surrounding bytes never move.
+				if(values[s]>=base && values[s]<top) {
+					expected.context.sp+=delta;
+					if(values[l]>=base && values[l]<top) expected.context.limit+=delta;
+				}
+				relocate_context(depth,(uintptr_t)&actual.context,base,top,deltas[d]);
+				if(memcmp(&actual,&expected,sizeof actual)) leaf_failure("context relocation",depth);
+			}
+		}
+		uint64_t actual[66],expected[66];
+		uint64_t new_base=(uintptr_t)&actual[1],new_top=(uintptr_t)&actual[65];
+		uint64_t old_base=new_base-delta,old_top=new_top-delta;
+		// Addresses are virtual old-stack words. Adding delta maps them
+		// onto this real buffer, including signed extreme deltas.
+		const size_t starts[]={0,8,16,63,64};
+		for(unsigned test=0;test<sizeof starts/sizeof starts[0];++test) {
+			for(size_t i=0;i<66;++i) actual[i]=old_base+8*i;
+			actual[9]=old_base+16*8; actual[17]=old_base+24*8;
+			actual[25]=old_top; actual[64]=old_top;
+			memcpy(expected,actual,sizeof actual);
+			size_t start=starts[test];
+			uint64_t fp=old_base+start*8;
+			for(size_t offset=start;offset<64;) {
+				uint64_t saved=expected[offset+1];
+				if(saved<old_base || saved>=old_top) break;
+				expected[offset+1]=saved+delta;
+				offset=(size_t)((saved-old_base)/8);
+			}
+			relocate_frames(depth,old_base,fp,old_top,new_top,deltas[d]);
+			if(memcmp(actual,expected,sizeof actual)) leaf_failure("frame chain relocation",depth);
+		}
+		// No complete saved word exists before the copied base or in
+		// the final seven bytes. Neither case may dereference or write.
+		const uint64_t outside[]={old_base-8,old_top-7};
+		for(unsigned i=0;i<sizeof outside/sizeof outside[0];++i) {
+			memcpy(expected,actual,sizeof actual);
+			relocate_frames(depth,old_base,outside[i],old_top,new_top,deltas[d]);
+			if(memcmp(actual,expected,sizeof actual)) leaf_failure("frame chain boundary",depth);
+		}
 	}
 }
 static void check_kernel(int64_t depth) {
@@ -191,6 +252,7 @@ static void *run(void *argument) {
 		check_memory(n);
 		check_kernel(n);
 		check_context(n);
+		check_relocation(n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
