@@ -6,7 +6,7 @@ stdlib=${2:-$root/stdlib}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler";; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib";; esac
 variant=${3:-scalar}
-case "$variant" in scalar|owned|borrowed) ;; *) printf 'Unknown context variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in scalar|owned|borrowed|borrowed-errors) ;; *) printf 'Unknown context variant: %s\n' "$variant" >&2; exit 2;; esac
 fixture="$root/tests/toolchain/fixtures/amd64_context_switch"
 frames="$root/tests/toolchain/fixtures/morestack_migration"
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-context-switch.XXXXXX")
@@ -27,11 +27,11 @@ run ruby "$fixture/prepare.rb" "$stdlib" "$fixture" "$work" "$variant"
 run ruby "$frames/native_roots.rb" "$stdlib" "$work" resume
 provider_object=''
 if [ "$variant" != scalar ]; then
-	extension=concat; if [ "$variant" = borrowed ]; then extension=borrowed; fi
+	extension=concat; case "$variant" in borrowed*) extension=borrowed;; esac
 	run ruby "$frames/native_owned.rb" "$stdlib" "$work" false "$extension"
 	run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop].each {|name| s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
 	cat "$work/root_layout.h" "$work/owned-layout.h" > "$work/caller.c"
-	if [ "$variant" = borrowed ]; then printf '#define BORROWED_CONTEXT_CONTROL 1\n' >> "$work/caller.c"; fi
+	case "$variant" in borrowed*) printf '#define BORROWED_CONTEXT_CONTROL 1\n' >> "$work/caller.c";; esac
 	run ruby -e 's=File.read(ARGV[0]); abort "missing provider boundary" unless s.sub!("/* OWNED_CONTEXT_PROVIDERS */",File.read(ARGV[1])); File.open(ARGV[2],"a") {|f| f.write(s)}' "$fixture/caller.c" "$fixture/owned.c" "$work/caller.c"
 else
 	cat "$work/root_layout.h" "$fixture/caller.c" > "$work/caller.c"
