@@ -28,6 +28,7 @@ for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_cor
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
 cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
+cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/support.s"
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
 margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
@@ -80,6 +81,8 @@ extern fn meh_tls_worker_set(value:uint64)|extern fn meh_tls_worker_set(value:ui
 extern fn meh_tls_stack_limit_get() uint64|extern fn meh_tls_stack_limit_get() uint32
 extern fn meh_tls_stack_limit_get() uint64|extern fn meh_tls_stack_limit_get() float64
 extern fn meh_tls_stack_limit_set(value:uint64)|extern fn meh_tls_stack_limit_set(value:uint64) uint64
+extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64|extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) uint64
+extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64|extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int32
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int64) uint32
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int64) float64
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:uint64) uint64|uint64
@@ -118,6 +121,8 @@ printf 'extern fn meh_tls_worker_get() uint64\nfn Worker(n:int64) uint64 { if n<
 reject
 printf 'extern fn meh_tls_stack_limit_set(value:uint64)\nfn Limit(n:int64,value:uint64) { meh_tls_stack_limit_set(value); if n>0 { Limit(n-1,value) } }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64\nfn Kernel(n:int64) int64 { if n<=0 { ret meh_syscall6(0,0,0,0,0,0,0) }; ret Kernel(n-1) }\n' > "$work/source/main.meh"
+reject
 printf 'extern fn meh_runtime_callback_address(index:int64) uint64\nfn Callback(n:int64,index:int64) uint64 { if n<=0 { ret meh_runtime_callback_address(index) }; ret Callback(n-1,index) }\n' > "$work/source/main.meh"
 reject
 printf 'extern fn meh_native_page_size() int64\nfn Query(n:int64) int64 { if n<=0 { ret meh_native_page_size() }; ret Query(n-1) }\n' > "$work/source/main.meh"
@@ -138,7 +143,7 @@ cat "$fixture/runtime.meh" "$frames/frame_address_runtime.meh" > "$work/referenc
 cat "$fixture/raw.meh" "$frames/frame_address_calls.meh" > "$work/reference/raw.meh"
 run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$work/reference/runtime.meh" "$fixture/main.meh" "$work/reference/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.StackLimit,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do

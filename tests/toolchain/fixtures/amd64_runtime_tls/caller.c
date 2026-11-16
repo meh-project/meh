@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
+#include <sys/mman.h>
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
@@ -17,6 +19,7 @@
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t stack_limit(int64_t,uint64_t) __asm__(TLS_PREFIX "StackLimit");
+extern int64_t kernel(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Kernel");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
 extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
 extern void arena_assign(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "ArenaAssign");
@@ -59,6 +62,28 @@ static int system_clock(uint64_t *value) {
 	struct timespec now;
 	if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&now)) return 0;
 	*value=(uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec; return 1;
+}
+static void check_kernel(int64_t depth) {
+	const uint64_t bait=UINT64_C(0xfedcba9876543210);
+	if(kernel(depth,SYS_getpid,bait,1,2,3,4,5)!=getpid() ||
+		kernel(depth,SYS_gettid,bait,1,2,3,4,5)!=syscall(SYS_gettid) ||
+		kernel(depth,UINT64_MAX,bait,1,2,3,4,5)!=-ENOSYS)
+		leaf_failure("kernel result",depth);
+	uint64_t page=(uint64_t)sysconf(_SC_PAGESIZE);
+	int64_t address=kernel(depth,SYS_mmap,0,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,UINT64_MAX,0);
+	if(address<=0 || (uint64_t)address%page) { leaf_failure("kernel mmap",depth); return; }
+	unsigned char *data=(void *)(uintptr_t)address;
+	memset(data,0x5a,(size_t)page);
+	if(kernel(depth,SYS_mprotect,(uint64_t)address,page,PROT_READ,bait,4,5)!=0 || data[0]!=0x5a || data[page-1]!=0x5a)
+		leaf_failure("kernel mprotect",depth);
+	if(kernel(depth,SYS_munmap,(uint64_t)address,page,bait,3,4,5)!=0) leaf_failure("kernel munmap",depth);
+	/* A misaligned sixth kernel operand must reach R9 through the SysV
+	 * stack argument. A lost operand would instead allocate a mapping. */
+	address=kernel(depth,SYS_mmap,0,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,UINT64_MAX,1);
+	if(address!=-EINVAL) {
+		if(address>0) munmap((void *)(uintptr_t)address,(size_t)page);
+		leaf_failure("kernel stack operand",depth);
+	}
 }
 static void check_memory(int64_t depth) {
 	const size_t lengths[]={0,1,7,8,15,16,31,32,65,129};
@@ -137,6 +162,7 @@ static void *run(void *argument) {
 		uint64_t observed=clock_value(n); int last=system_clock(&after);
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		check_memory(n);
+		check_kernel(n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
