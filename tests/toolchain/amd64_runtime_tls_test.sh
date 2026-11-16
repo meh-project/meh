@@ -23,7 +23,7 @@ cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 # Preserve the production TLS layout and leaf instruction sequences. No C
 # semantic wrappers implement the accessors or adapt their public word ABI.
 awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
-for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit; do
+for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
 cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
@@ -78,6 +78,10 @@ extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int64) float64
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:uint64) uint64|uint64
 extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int32) uint64|int32
+extern fn meh_native_page_size() int64|extern fn meh_native_page_size() uint64
+extern fn meh_native_processor_count() int64|extern fn meh_native_processor_count() int32
+extern fn meh_native_thread_id() uint64|extern fn meh_native_thread_id() int64
+extern fn meh_tls_multiworker_transition()|extern fn meh_tls_multiworker_transition() uint64
 DECLARATIONS
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
@@ -88,13 +92,15 @@ printf 'extern fn meh_tls_worker_get() uint64\nfn Worker(n:int64) uint64 { if n<
 reject
 printf 'extern fn meh_runtime_callback_address(index:int64) uint64\nfn Callback(n:int64,index:int64) uint64 { if n<=0 { ret meh_runtime_callback_address(index) }; ret Callback(n-1,index) }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_native_page_size() int64\nfn Query(n:int64) int64 { if n<=0 { ret meh_native_page_size() }; ret Query(n-1) }\n' > "$work/source/main.meh"
+reject
 cp "$fixture/main.meh" "$work/source/main.meh"
 # Freestanding references cannot import the reserved runtime module. Flatten
 # only its module boundary; retain every source body and direct TLS call.
 mkdir "$work/reference"
 run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$fixture/runtime.meh" "$fixture/main.meh" "$fixture/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker,mehfn.Callback "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker,mehfn.Callback,mehfn.Query "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do
