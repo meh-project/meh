@@ -106,6 +106,7 @@ done <<'MEH'
 class Box { value:int64 } @unsafe fn Recursive(n:int64) int64 { box=new Box; if n<=0 { ret box.value }; ret Recursive(n-1) }
 struct Record { value:int64 } fn Recursive(n:int64) int64 { value=new Record{value:n}; if n<=0 { ret value.value }; ret Recursive(n-1) }
 extern fn Foreign(n:int64) int64 fn Recursive(n:int64) int64 { if n<=0 { ret Foreign(n) }; ret Recursive(n-1) }
+extern fn Foreign(p:uint64) uint64 @unsafe fn Recursive(n:int64,address:uint64) uint64 { p=rawLoadPtr(address,0); if n<=0 { ret Foreign(p) }; ret Recursive(n-1,address) }
 MEH
 if [ "$rooted" = 1 ]; then
 	while IFS= read -r source; do
