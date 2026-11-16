@@ -52,6 +52,29 @@ for pipeline in legacy local registers; do
 	execute "$work/runtime.o" "$work/native-caller.c"
 	printf 'PASS whole-runtime roots and C ABI: %s\n' "$pipeline"
 done
+
+# Link real root-chain maintenance into the same provider as a recursive raw
+# call graph. Extracted standalone helpers cannot expose self-registration.
+migration="$root/tests/toolchain/fixtures/morestack_migration"
+run ruby "$migration/native_roots.rb" "$stdlib" "$work"
+run ruby -e 'source=File.read(ARGV[0]); body=source[/@unsafe fn RootRelocate\(.*?^}/m] or abort "missing root relocation body"; source=source.sub(body,"").sub("fn RootPush(","fn coroRootsPush(").sub("fn RootPop(","fn coroRootsPop("); File.write(ARGV[2],"@mod runtime\n"+source+File.read(ARGV[1]))' "$work/rootabi/main.meh" "$migration/raw_recursive.meh" "$work/root-maintenance-runtime.meh"
+cp "$work/root-maintenance-runtime.meh" "$work/stdlib/runtime/runtime.meh"
+run env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/rootabi/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rootabi.o"
+run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl mapGrow"; abort "missing collection support boundary" unless source.include?(marker); source=source.split(marker,2)[0]; %w[Push Pop].each {|name| entry=".globl mehfn.coroRoots#{name}\nmehfn.coroRoots#{name}:\n jmp rootabi.Root#{name}\n"; abort "missing root bridge" unless source.sub!(entry,"")}; File.write(ARGV[1],source)' "$migration/collection_probe.s" "$work/root-maintenance.s"
+for symbol in meh_morestack meh_relocate_address; do
+	awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/root-maintenance.s"
+done
+printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/root-maintenance.s"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/root-maintenance.s" -o "$work/root-maintenance-support.o"
+run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing migration policy" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison" unless policy.sub!("0xA5","0x5A"); abort "missing retired storage" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],"#define RAW_RECURSIVE_PREFIX \"mehfn.\"\n"+File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$migration/recursive_policy.c" "$work/root_layout.h" "$migration/raw_recursive_policy.inc" "$work/root-maintenance.c"
+for pipeline in legacy local registers; do
+	native
+	run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/runtime.o" "$work/rootabi.o" "$work/root-maintenance-support.o" -o "$work/root-maintenance-combined.o"
+	if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/root-maintenance-combined.o" "$work/root-maintenance.c";
+	else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/root-maintenance.c" "$work/root-maintenance-combined.o" -o "$work/check"; run "$work/check"; fi
+	printf 'PASS whole-runtime root maintenance: %s\n' "$pipeline"
+done
+cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 # Unreachable unsupported bodies remain absent from ordinary wrapper objects,
 # but a whole-runtime request must analyse and reject them before publication.
 printf '\nfn unsupportedHidden() { for value="abc" {} }\n' >> "$work/stdlib/runtime/runtime.meh"
