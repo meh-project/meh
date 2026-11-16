@@ -10,15 +10,22 @@ extern uint64_t raw_mutual(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PRE
 extern uint64_t raw_stack(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawStack");
 extern uint64_t raw_float(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawFloat");
 extern uint64_t raw_alias(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawAlias");
+#ifdef RAW_FRAME_ADDRESS_CONTROL
+extern uint64_t raw_frame(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawFrame");
+#endif
 static uint64_t raw_expected(unsigned op,int64_t n,uint64_t bait) {
-	if(op==0 || op==3 || op==4) return 11*(uint64_t)(n+1);
+	if(op==0 || op==3 || op==4 || op==7) return 11*(uint64_t)(n+1);
 	if(op==2 || op==6) return bait;
 	if(op==5) return 11+(uint64_t)n;
 	return 11;
 }
 int main(void) {
 	uint64_t (*const targets[])(uintptr_t,uint64_t,int64_t)={raw_direct,raw_result,raw_numeric,
-		raw_mutual,raw_stack,raw_float,raw_alias};
+		raw_mutual,raw_stack,raw_float,raw_alias
+#ifdef RAW_FRAME_ADDRESS_CONTROL
+		,raw_frame
+#endif
+	};
 	const int64_t depths[]={0,1,40,160};
 	unsigned failures=0;
 	for(unsigned op=0;op<sizeof targets/sizeof targets[0];++op) {

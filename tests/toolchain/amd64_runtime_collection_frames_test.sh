@@ -184,7 +184,7 @@ mkdir "$work/raw-recursive"
 
 run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_recursive_policy.inc" "$work/raw-recursive.c"
 run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl migrateRaw"; abort "missing raw support boundary" unless source.include?(marker); File.write(ARGV[1],source.split(marker,2)[0])' "$work/raw-operands.s" "$work/raw-recursive.s"
-for symbol in meh_morestack meh_relocate_address; do
+for symbol in meh_morestack meh_relocate_address meh_current_fp; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/raw-recursive.s"
 done
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/raw-recursive.s"
@@ -193,39 +193,67 @@ sed -e 's/jmp rootabi.RootPush/ret/' -e 's/jmp rootabi.RootPop/ret/' "$work/raw-
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/raw-recursive-no-roots.s" -o "$work/raw-recursive-no-roots.o"
 printf '#define LLVM_CONTROL 1\n#define RAW_RECURSIVE_HOST_CONTROL 1\n' > "$work/raw-recursive-host.c"
 cat "$work/raw-recursive.c" >> "$work/raw-recursive-host.c"
-# Exercise the same public controls with bounded and large frames. The latter
-# also carries all FP register lanes plus an FP argument on the caller stack.
-for frame in bounded large; do
+# Share the public controls across bounded, large and captured-address frames.
+# Large frames also carry all FP register lanes and a stack-passed FP argument.
+for frame in bounded large frame-addresses; do
+ recursive_stdlib="$stdlib"; recursive_driver="$work/raw-recursive.c"; recursive_host="$work/raw-recursive-host.c"
+ recursive_source="$work/raw-recursive/main.meh"; missing_pointers=6
+ recursive_exports=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias
  if [ "$frame" = large ]; then
   run ruby "$fixture/large_raw_source.rb" "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
  else
   cp "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
  fi
+ if [ "$frame" = frame-addresses ]; then
+  cp -R "$stdlib" "$work/frame-stdlib"
+  rm -rf "$work/frame-stdlib/runtime"; mkdir "$work/frame-stdlib/runtime"
+  printf '@mod runtime\n' > "$work/frame-stdlib/runtime/runtime.meh"
+  cat "$fixture/frame_address_runtime.meh" >> "$work/frame-stdlib/runtime/runtime.meh"
+  printf '@inc runtime\n' >> "$work/raw-recursive/main.meh"
+  cat "$fixture/frame_address_calls.meh" >> "$work/raw-recursive/main.meh"
+  recursive_stdlib="$work/frame-stdlib"; missing_pointers=7
+  printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-driver.c"
+  cat "$work/raw-recursive.c" >> "$work/frame-driver.c"; recursive_driver="$work/frame-driver.c"
+  printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-host.c"
+  cat "$work/raw-recursive-host.c" >> "$work/frame-host.c"; recursive_host="$work/frame-host.c"
+  run ruby -e 'runtime=File.read(ARGV[0]); source=File.read(ARGV[1]).sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[2],runtime+source)' "$fixture/frame_address_runtime.meh" "$work/raw-recursive/main.meh" "$work/frame-reference.meh"
+  recursive_source="$work/frame-reference.meh"; recursive_exports="$recursive_exports,mehfn.RawFrame"
+  : > "$work/frame-leaves.s"
+  for symbol in meh_current_fp meh_relocate_address; do
+   awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/frame-leaves.s"
+  done
+  printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/frame-leaves.s"
+  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/frame-leaves.s" -o "$work/frame-leaves.o"
+ fi
 for pipeline in legacy local registers; do
- native build "$work/raw-recursive/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rawRecursive.o"
+ native build "$work/raw-recursive/main.meh" --stdlib "$recursive_stdlib" --target linux/amd64 --runtime full --force -o "$work/rawRecursive.o"
  for mode in full no-roots; do
   support="$work/raw-recursive-support.o"; if [ "$mode" = no-roots ]; then support="$work/raw-recursive-no-roots.o"; fi
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/rawRecursive.o" "$work/rootabi.o" "$support" -o "$work/raw-recursive-combined.o"
   if [ "$mode" = full ]; then
-   run execute "$work/raw-recursive-combined.o" "$work/raw-recursive.c"
-   run execute "$work/raw-recursive-combined.o" "$work/raw-recursive-host.c"
+   run execute "$work/raw-recursive-combined.o" "$recursive_driver"
+   run execute "$work/raw-recursive-combined.o" "$recursive_host"
   else
-   result=0; execute "$work/raw-recursive-combined.o" "$work/raw-recursive.c" > "$work/raw-recursive-negative.log" 2>&1 || result=$?
+   result=0; execute "$work/raw-recursive-combined.o" "$recursive_driver" > "$work/raw-recursive-negative.log" 2>&1 || result=$?
    pointers=$(grep -c 'raw recursion .* depth=160: wrong result after moves=' "$work/raw-recursive-negative.log" || true)
    numeric=$(grep -c 'raw recursion 2 ' "$work/raw-recursive-negative.log" || true)
-   if [ "$result" != 1 ] || [ "$pointers" != 6 ] || [ "$numeric" != 0 ]; then cat "$work/raw-recursive-negative.log" >&2; printf 'Missing recursive raw roots were not detected\n' >&2; exit 1; fi
+   if [ "$result" != 1 ] || [ "$pointers" != "$missing_pointers" ] || [ "$numeric" != 0 ]; then cat "$work/raw-recursive-negative.log" >&2; printf 'Missing recursive raw roots were not detected\n' >&2; exit 1; fi
   fi
  done
  printf 'PASS raw recursive migration and C ABI (%s): native %s\n' "$frame" "$pipeline"
 done
-run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/raw-recursive/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/raw-recursive.ll"
-run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias "$work/raw-recursive.ll" -o "$work/raw-recursive.bc"
+run env MEH_BACKEND=llvm "$compiler" emit-ir "$recursive_source" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/raw-recursive.ll"
+run "${LLVM_OPT:-opt}" --passes=internalize,globaldce,verify "--internalize-public-api-list=$recursive_exports" "$work/raw-recursive.ll" -o "$work/raw-recursive.bc"
 printf '#define RAW_RECURSIVE_PREFIX "mehfn."\n' > "$work/raw-recursive-reference.c"
-cat "$work/raw-recursive-host.c" >> "$work/raw-recursive-reference.c"
+cat "$recursive_host" >> "$work/raw-recursive-reference.c"
 for level in 0 2; do
  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
  run "${LLVM_OPT:-opt}" "--passes=$passes" "$work/raw-recursive.bc" -o "$work/raw-recursive-optimised.bc"
  run "${LLVM_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/raw-recursive-optimised.bc" -o "$work/raw-recursive-reference.o"
+ if [ "$frame" = frame-addresses ]; then
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/raw-recursive-reference.o" "$work/frame-leaves.o" -o "$work/frame-reference.o"
+  cp "$work/frame-reference.o" "$work/raw-recursive-reference.o"
+ fi
  run execute "$work/raw-recursive-reference.o" "$work/raw-recursive-reference.c"
  printf 'PASS raw recursive C ABI (%s): LLVM O%s\n' "$frame" "$level"
 done
