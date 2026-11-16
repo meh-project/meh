@@ -24,6 +24,8 @@ extern uint64_t clock_value(int64_t) __asm__(TLS_PREFIX "Clock");
 extern void memory_bytes(int64_t,uintptr_t,uintptr_t,uint64_t,_Bool) __asm__(TLS_PREFIX "Memory");
 #ifdef RAW_TLS_CONTROL
 extern uint64_t raw_worker(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "RawWorker");
+extern uint64_t raw_frame(uintptr_t,uint64_t,int64_t) __asm__(TLS_PREFIX "RawFrame");
+extern uint64_t relocate(int64_t,uint64_t,int64_t) __asm__(TLS_PREFIX "Relocate");
 #endif
 extern uintptr_t meh_tls_worker_get(void),meh_tls_coro_get(void),meh_tls_stack_limit_get(void);
 extern void meh_tls_worker_set(uintptr_t),meh_tls_coro_set(uintptr_t);
@@ -132,6 +134,12 @@ static void *run(void *argument) {
 		uintptr_t cell=11,address=(uintptr_t)&cell;
 		if(raw_worker(n,(uintptr_t)&address,value)!=11*(uint64_t)(n+1) || meh_tls_worker_get()!=value)
 			atomic_fetch_add(&failures,1);
+		if(raw_frame((uintptr_t)&address,value,n)!=11*(uint64_t)(n+1)) leaf_failure("frame address",n);
+		const uint64_t addresses[]={0,1,UINT64_MAX,UINT64_C(0x8123456789abcdef)};
+		const int64_t deltas[]={0,1,-1,INT64_MIN,INT64_MAX};
+		for(unsigned a=0;a<sizeof addresses/sizeof addresses[0];++a)
+			for(unsigned d=0;d<sizeof deltas/sizeof deltas[0];++d)
+				if(relocate(n,addresses[a],deltas[d])!=addresses[a]+(uint64_t)deltas[d]) leaf_failure("address relocation",n);
 #endif
 	}
 	meh_tls_worker_set(0); meh_tls_coro_set(0);
