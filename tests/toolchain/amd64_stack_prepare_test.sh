@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_stack_prepare_test.sh COMPILER [STDLIB] [all|owned]}
+compiler=${1:?usage: amd64_stack_prepare_test.sh COMPILER [STDLIB] [all|owned|globals]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-all}
-case "$variant" in all) modes='scalar raw wrapper owned';; owned) modes=owned;; *) printf 'Unknown preparation variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in all) modes='scalar raw wrapper owned globals';; owned) modes=owned;; globals) modes=globals;; *) printf 'Unknown preparation variant: %s\n' "$variant" >&2; exit 2;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-stack-prepare.XXXXXX")
 cleanup() {
 	rc=$?
@@ -54,17 +54,18 @@ execute() {
 provider_object=''; support_object="$work/support.o"
 combine() { run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$1" "$support_object" $provider_object -o "$work/combined.o"; }
 for mode in $modes; do
-	source="$fixture/runtime.meh"; if [ "$mode" = wrapper ] || [ "$mode" = owned ]; then source="$fixture/wrapper.meh"; fi
+	source="$fixture/runtime.meh"; if [ "$mode" = wrapper ] || [ "$mode" = owned ] || [ "$mode" = globals ]; then source="$fixture/wrapper.meh"; fi
 	cp "$source" "$work/stdlib/runtime/runtime.meh"
 	: > "$work/caller.c"
 	if [ "$mode" = raw ]; then cat "$fixture/raw.meh" >> "$work/stdlib/runtime/runtime.meh"; printf '#define RAW_PREPARE 1\n' > "$work/caller.c"; fi
-	if [ "$mode" = wrapper ] || [ "$mode" = owned ]; then
+	if [ "$mode" = wrapper ] || [ "$mode" = owned ] || [ "$mode" = globals ]; then
 		printf '#define WRAPPER_PREPARE 1\n' > "$work/caller.c"
 		run ruby -e 's=File.read(ARGV[0]); body=s[/^fn hashBytes\(.*?^}/m] or abort "missing byte hash"; File.open(ARGV[1],"a") {|f| f.puts body}' "$stdlib/runtime/maps.meh" "$work/stdlib/runtime/runtime.meh"
 	fi
 	cat "$fixture/caller.c" >> "$work/caller.c"
-	if [ "$mode" = owned ]; then
+	if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 		run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing wrapped hash" unless s.sub!("fn hashBytes(","fn BootstrapHashBytesBody("); File.write(p,s+File.read(ARGV[1]))' "$work/stdlib/runtime/runtime.meh" "$fixture/owned.meh"
+		if [ "$mode" = globals ]; then cat "$fixture/globals.meh" >> "$work/stdlib/runtime/runtime.meh"; printf "#define GLOBAL_PREPARE 1\n" > "$work/global-caller.c"; cat "$work/caller.c" >> "$work/global-caller.c"; mv "$work/global-caller.c" "$work/caller.c"; fi
 		run ruby "$root/tests/toolchain/fixtures/morestack_migration/native_owned.rb" "$stdlib" "$work" false bootstrap
 		run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop MehRuntimeAmd64CallbackFrames].each {|name| abort "missing owned bridge #{name}" unless s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
 		cat "$work/support.s" "$work/bridges.s" "$stdlib/runtime/asm/callback_address_linux_x86_64.s" > "$work/owned-support.s"
@@ -75,7 +76,7 @@ for mode in $modes; do
 		cat "$fixture/owned.c" >> "$work/owned-caller.c"; mv "$work/owned-caller.c" "$work/caller.c"
 	fi
 	for pipeline in legacy local registers; do
-		if [ "$mode" = owned ]; then
+		if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 			run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/provider/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$work/provider.o"
 			provider_object="$work/provider.o"
 		fi
@@ -83,13 +84,13 @@ for mode in $modes; do
 		printf 'PASS native stack preparation: %s %s at 2/4/10 threads and OOM\n' "$pipeline" "$mode"
 	done
 	if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
-		if [ "$mode" = owned ]; then
+		if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 			run env MEH_BACKEND=llvm "$work/driver" "$work/provider/main.meh" "$work/stdlib" "$work/provider.ll" full 0 llvm-provider
 		fi
 		run env MEH_BACKEND=llvm "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/control.ll" full 0 llvm
 		# The stationary-host root providers are supplied by the C control.
 		run ruby -e 's=File.read(ARGV[0]).gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "); s+="\ndeclare void @mehfn.coroRootsPush(i64)\ndeclare void @mehfn.coroRootsPop()\n"; File.write(ARGV[1],s)' "$work/control.ll" "$work/public.ll"
-		if [ "$mode" = owned ]; then
+		if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 			# This extracted runtime places its managed providers in another
 			# object. Declare the helper call types used by production IrGen.
 			cat > "$work/owned-declarations.ll" <<'OWNED_DECLARATIONS'
@@ -111,6 +112,10 @@ declare void @mehfn.nilDeref(i64,i64)
 declare void @mehfn.listBounds(i64,i64)
 declare i64 @mehfn.beginOwnedTeardown(i64,i64)
 declare void @mehfn.endOwnedTeardown(i64)
+declare ptr @mehfn.bytesNew(i64)
+declare void @mehfn.bytesGrow(i64,i64)
+declare void @mehfn.bytesAppend(i64,i64)
+declare void @mehfn.bytesRelease(i64)
 OWNED_DECLARATIONS
 			cat "$work/owned-declarations.ll" >> "$work/public.ll"
 			cat "$work/owned-declarations.ll" >> "$work/provider.ll"
@@ -119,7 +124,7 @@ OWNED_DECLARATIONS
 			passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
 			run "$AMD64_RAW_OPT" "--passes=$passes" "$work/public.ll" -o "$work/control.bc"
 			run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/control.bc" -o "$work/control.o"
-			if [ "$mode" = owned ]; then
+			if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 				run "$AMD64_RAW_OPT" "--passes=$passes" "$work/provider.ll" -o "$work/provider.bc"
 				run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider-llvm.o"
 				provider_object="$work/provider-llvm.o"
@@ -129,7 +134,7 @@ OWNED_DECLARATIONS
 		done
 	fi
 done
-if [ "$mode" = owned ]; then provider_object="$work/provider.o"; fi
+if [ "$mode" = owned ] || [ "$mode" = globals ]; then provider_object="$work/provider.o"; fi
 cp "$work/caller.c" "$work/positive-caller.c"
 run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing bootstrap query" unless s.sub!("ret 1536","budget:uint64=1536; ret budget"); File.write(p,s)' "$work/stdlib/runtime/native_amd64_contracts.meh"
 run native; combine "$work/runtime.o"; run execute
@@ -165,7 +170,7 @@ if native > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
 grep -F 'stack preparation requires supported frame roots' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
 cmp "$work/expected" "$work/runtime.o"
 rm "$work/stdlib/runtime/unsupported_record.meh"
-if [ "$mode" = owned ]; then
+if [ "$mode" = owned ] || [ "$mode" = globals ]; then
 	# Generated growth calls must not legitimise a mismatched or untrusted
 	# source declaration sharing their assembly symbol.
 	for contract in result narrow source; do
@@ -183,6 +188,14 @@ if [ "$mode" = owned ]; then
 	done
 	cp "$work/saved-runtime.meh" "$work/stdlib/runtime/runtime.meh"
 	cp "$work/saved-wrapper.meh" "$work/wrapper/main.meh"
+fi
+if [ "$mode" = globals ]; then
+	printf '\nstruct UnsupportedGlobalRecord { value:int64 }\nmut unsupportedOwnedGlobal:UnsupportedGlobalRecord\n' >> "$work/stdlib/runtime/runtime.meh"
+	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
+	if native > "$work/rejected.log" 2>&1; then printf 'Unverified global representation accepted\n' >&2; exit 1; fi
+	grep -F 'module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle' "$work/rejected.log" >/dev/null || { cat "$work/rejected.log"; exit 1; }
+	cmp "$work/expected" "$work/runtime.o"
+	cp "$work/saved-runtime.meh" "$work/stdlib/runtime/runtime.meh"
 fi
 printf '#define OMIT_OOM 1\n' > "$work/caller.c"; cat "$work/positive-caller.c" >> "$work/caller.c"
 for contract in missing incompatible; do

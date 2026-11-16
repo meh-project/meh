@@ -75,6 +75,9 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
    int matched=0;
    for(unsigned a=1;a<6;++a) if(s->length==(int64_t)strlen(owned_argv_values[a]) &&
        !memcmp((void *)s->data,owned_argv_values[a],(size_t)s->length)) matched=1;
+#ifdef OWNED_GLOBAL_CONTROL
+   if(s->length==12 && !memcmp((void *)s->data,"globalglobal",12)) matched=1;
+#endif
    if(!matched || s->refs!=1 || s->capacity<s->length+1) fail("argv string layout or copied payload");
   }
  }

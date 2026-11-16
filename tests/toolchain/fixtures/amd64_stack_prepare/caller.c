@@ -17,6 +17,11 @@ extern uint64_t prepare_owned(int64_t,uintptr_t,uint64_t) __asm__("mehfn.Prepare
 static void check_owned(int64_t depth,uintptr_t id);
 static void finish_owned(void);
 #endif
+#ifdef GLOBAL_PREPARE
+extern void globals_init(uintptr_t,uint64_t) __asm__("mehfn.BootstrapGlobalsInit");
+extern uint64_t globals_read(int64_t,uint64_t) __asm__("mehfn.BootstrapGlobalsRead");
+extern void globals_clear(void) __asm__("mehfn.BootstrapGlobalsClear");
+#endif
 
 extern uint64_t prepare(int64_t,uint64_t) __asm__("mehfn.Prepare");
 #ifdef RAW_PREPARE
@@ -69,6 +74,9 @@ static void *worker(void *argument)
 		assert(prepare(n,id)==id+(uint64_t)n);
 #ifdef OWNED_PREPARE
 		check_owned(n,id);
+#ifdef GLOBAL_PREPARE
+		assert(globals_read(n,UINT64_C(0x8123456789abcdef))==(uint64_t)n);
+#endif
 #endif
 #ifdef RAW_PREPARE
 		assert(prepare_raw(n,(uintptr_t)&p)==11*(uint64_t)(n+1));
@@ -119,6 +127,11 @@ int main(void)
 	check_query();
 	check_oom();
 #endif
+#ifdef GLOBAL_PREPARE
+	uint64_t global_counter[5]={0,0,0,UINT64_C(0x8123456789abcdef),0};
+	globals_init((uintptr_t)global_counter,global_counter[3]);
+	assert(!global_counter[0]);
+#endif
 	const unsigned counts[]={2,4,10};
 	for(unsigned item=0;item<sizeof counts/sizeof counts[0];++item) {
 		thread_count=counts[item]; pthread_t threads[10];
@@ -127,5 +140,15 @@ int main(void)
 		for(unsigned i=0;i<thread_count;++i) assert(!pthread_join(threads[i],NULL));
 		assert(!pthread_barrier_destroy(&barrier));
 	}
+#ifdef GLOBAL_PREPARE
+	assert(!global_counter[0]);
+	globals_clear();
+	assert(global_counter[0]==1 && global_counter[1]==3 && !global_counter[2] && global_counter[4]==4);
+	finish_owned();
+	uintptr_t stack=meh_tls_alt_stack_get(); assert(stack);
+	stack_t state={0}; state.ss_flags=SS_DISABLE;
+	assert(!sigaltstack(&state,NULL)); meh_tls_alt_stack_set(0);
+	assert(!munmap((void *)stack,262144));
+#endif
 	return 0;
 }

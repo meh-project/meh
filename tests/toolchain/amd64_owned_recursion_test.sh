@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
-case "$variant" in ordinary|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -21,9 +21,14 @@ driver() {
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
+base_variant=$variant; if [ "$variant" = ordinary-globals ]; then base_variant=ordinary; fi
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
-if [ "$variant" != ordinary ]; then
+if [ "$variant" = ordinary-globals ]; then
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing owned recursion" unless s.sub!(/^fn ownedRecur\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_globals.meh"
+fi
+
+if [ "$base_variant" != ordinary ]; then
  cat "$fixture/mixed_owned.meh" >> "$work/main.meh"
  run ruby -e 'p=ARGV[0]; s=File.read(p); marker="ownedDeaths=0; ownedHash=0; ownedMismatch=0; ownedBait=bait"; abort "missing owned entry reset" unless s.sub!(marker,marker+"\n if mode==26 { ret runNumericTuple(n,bait) }; if mode==24 { ret runMixedTupleOwned(n,bait,move(text)) }; if mode==25 { ret runMixedNumeric(n,bait) }; if mode>=19 { ret runMixedOwned(n,bait,mode,move(text)) }"); File.write(p,s)' "$work/main.meh"
  if [ "$variant" = mixed-large ]; then run ruby "$fixture/large_mixed_source.rb" "$work/main.meh" "$work/large-main.meh"; mv "$work/large-main.meh" "$work/main.meh"; fi
@@ -46,11 +51,12 @@ native_command() {
   "$compiler" build "$1" --stdlib "$native_stdlib" --target linux/amd64 --runtime full --force -o "$2"
 }
 native() { run native_command "$@"; }
-native_stdlib="$stdlib"; if [ "$variant" != ordinary ]; then native_stdlib="$work/stdlib"; fi
+native_stdlib="$stdlib"; if [ "$base_variant" != ordinary ]; then native_stdlib="$work/stdlib"; fi
 for diagnostics in false true; do
- run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"
+ if [ "$variant" = ordinary-globals ]; then run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" concat; else run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"; fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
- if [ "$variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
  printf 'static void owned_controls(void);\n' >> "$work/driver.c"
  sed '/^int main(void) {/a\
@@ -92,7 +98,7 @@ for diagnostics in false true; do
    [ "$rc" = 132 ] || { cat "$work/contract.log"; printf 'Incompatible provider did not trap\n' >&2; exit 1; }
   fi
  done
- if [ "$variant" != ordinary ]; then
+ if [ "$base_variant" != ordinary ]; then
   sed 's/^ jmp provider.CoroRootsPush$/ ret/' "$work/bridges.s" > "$work/no-roots.s"
   cat "$work/base.s" >> "$work/no-roots.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/no-roots.s" -o "$work/no-roots.o"
@@ -111,14 +117,14 @@ for diagnostics in false true; do
    run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
   fi
   reference_source="$work/main.meh"
-  if [ "$variant" != ordinary ]; then
+  if [ "$base_variant" != ordinary ]; then
    run ruby -e 'source=File.read(ARGV[0]).sub("@inc runtime\n","").gsub("runtime.CurrentFrame()","mixedCurrentFrame()").gsub("runtime.SelectWord(","mixedSelectWord("); runtime=File.read(ARGV[1]).sub("@mod runtime\n","").gsub("CurrentFrame()","mixedCurrentFrame()").gsub("SelectWord(","mixedSelectWord("); File.write(ARGV[2],runtime+source)' "$work/main.meh" "$fixture/mixed_runtime.meh" "$work/reference-main.meh"
    reference_source="$work/reference-main.meh"
   fi
   run "$work/reference" "$reference_source" "$stdlib" "$work/reference.ll"
   run "$work/reference" "$work/provider/main.meh" "$stdlib" "$work/provider.ll" provider
   cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
-  if [ "$variant" != ordinary ]; then
+  if [ "$base_variant" != ordinary ]; then
    awk '$0=="meh_current_fp:" { found=1; print ".text\n.globl meh_current_fp" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
   fi
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/reference-support.s" -o "$work/reference-support.o"
@@ -126,7 +132,7 @@ for diagnostics in false true; do
   cat "$work/driver.c" >> "$work/reference.c"
   for part in reference provider; do
    roots=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.RunOwned,mehfn.OwnedDeaths,mehfn.OwnedMismatch
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
@@ -141,7 +147,7 @@ for diagnostics in false true; do
   done
  fi
 done
-if [ "$variant" != ordinary ]; then
+if [ "$base_variant" != ordinary ]; then
  run ruby "$fixture/mixed_rejections.rb" "$work/main.meh" "$work/rejections"
  for rejected in large address indirect borrow; do
   printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
