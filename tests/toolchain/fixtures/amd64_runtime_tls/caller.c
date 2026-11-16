@@ -10,6 +10,7 @@
 #endif
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
+extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
 #ifdef RAW_TLS_CONTROL
 extern uint64_t raw_worker(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "RawWorker");
 #endif
@@ -24,6 +25,14 @@ void unexpected_root(uint64_t block) __asm__("mehfn.coroRootsPush");
 void unexpected_pop(void) __asm__("mehfn.coroRootsPop");
 void unexpected_root(uint64_t block) { (void)block; fputs("TLS host control registered coroutine roots\n",stderr); exit(1); }
 void unexpected_pop(void) { fputs("TLS host control popped coroutine roots\n",stderr); exit(1); }
+// Independent C anchors identify the production assembly table's entries.
+#define CALLBACK_ANCHOR(name,value) uint64_t name(void) __asm__("mehfn." #name); uint64_t name(void) { return value; }
+CALLBACK_ANCHOR(resumeOwnedTeardown,1)
+CALLBACK_ANCHOR(chanTeardownFinish,2)
+CALLBACK_ANCHOR(listTeardownFinish,3)
+CALLBACK_ANCHOR(mapTeardownFinish,4)
+CALLBACK_ANCHOR(anyBoxTeardownFinish,5)
+CALLBACK_ANCHOR(strRelease,6)
 static pthread_barrier_t barrier;
 static _Atomic unsigned failures;
 static void *run(void *argument) {
@@ -34,11 +43,19 @@ static void *run(void *argument) {
 	int rc=pthread_barrier_wait(&barrier);
 	if(rc && rc!=PTHREAD_BARRIER_SERIAL_THREAD) atomic_fetch_add(&failures,1);
 	const int64_t depths[]={0,1,40,160};
+	const uintptr_t callbacks[]={(uintptr_t)resumeOwnedTeardown,(uintptr_t)chanTeardownFinish,
+		(uintptr_t)listTeardownFinish,(uintptr_t)mapTeardownFinish,(uintptr_t)anyBoxTeardownFinish,(uintptr_t)strRelease};
+	const int64_t indices[]={INT64_MIN,-1,0,1,2,3,4,5,6,INT64_MAX};
 	for(unsigned index=0;index<sizeof depths/sizeof depths[0];++index) {
 		int64_t n=depths[index];
 		if(worker(n,value)!=value+(uint64_t)n || coroutine(n,context)!=context ||
 			meh_tls_worker_get()!=value || meh_tls_coro_get()!=context || meh_tls_stack_limit_get())
 			atomic_fetch_add(&failures,1);
+		for(unsigned item=0;item<sizeof indices/sizeof indices[0];++item) {
+			int64_t key=indices[item]; uintptr_t expected=0;
+			if(key>=0 && (uint64_t)key<sizeof callbacks/sizeof callbacks[0]) expected=callbacks[key];
+			if(callback(n,key)!=expected) atomic_fetch_add(&failures,1);
+		}
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
 		if(raw_worker(n,(uintptr_t)&address,value)!=11*(uint64_t)(n+1) || meh_tls_worker_get()!=value)

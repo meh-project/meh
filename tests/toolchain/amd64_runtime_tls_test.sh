@@ -26,6 +26,7 @@ awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s"
 for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
+cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
 margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
@@ -64,15 +65,19 @@ reject() {
  grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log" >&2; exit 1; }
  cmp "$work/expected.o" "$work/rejected.o"
 }
-while IFS='|' read -r original replacement; do
+while IFS='|' read -r original replacement conversion; do
  cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
- run ruby -e 'p,original,replacement=ARGV; s=File.read(p); abort "missing TLS declaration" unless s.sub!(original,replacement); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$original" "$replacement"
+ run ruby -e 'p,original,replacement,conversion=ARGV; s=File.read(p); abort "missing leaf declaration" unless s.sub!(original,replacement); unless conversion.empty?; abort "missing callback operand" unless s.sub!("meh_runtime_callback_address(index)","meh_runtime_callback_address(#{conversion}(index))"); end; File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$original" "$replacement" "$conversion"
  reject
 done <<'DECLARATIONS'
 extern fn meh_tls_worker_get() uint64|extern fn meh_tls_worker_get() uint32
 extern fn meh_tls_worker_get() uint64|extern fn meh_tls_worker_get() float64
 extern fn meh_tls_coro_get() uint64|extern fn meh_tls_coro_get() int64
 extern fn meh_tls_worker_set(value:uint64)|extern fn meh_tls_worker_set(value:uint64) uint64
+extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int64) uint32
+extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int64) float64
+extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:uint64) uint64|uint64
+extern fn meh_runtime_callback_address(index:int64) uint64|extern fn meh_runtime_callback_address(index:int32) uint64|int32
 DECLARATIONS
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
@@ -81,13 +86,15 @@ reject
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf 'extern fn meh_tls_worker_get() uint64\nfn Worker(n:int64) uint64 { if n<=0 { ret meh_tls_worker_get() }; ret Worker(n-1) }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_runtime_callback_address(index:int64) uint64\nfn Callback(n:int64,index:int64) uint64 { if n<=0 { ret meh_runtime_callback_address(index) }; ret Callback(n-1,index) }\n' > "$work/source/main.meh"
+reject
 cp "$fixture/main.meh" "$work/source/main.meh"
 # Freestanding references cannot import the reserved runtime module. Flatten
 # only its module boundary; retain every source body and direct TLS call.
 mkdir "$work/reference"
 run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$fixture/runtime.meh" "$fixture/main.meh" "$fixture/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker,mehfn.Callback "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do
