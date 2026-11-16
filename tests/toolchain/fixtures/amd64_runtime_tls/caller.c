@@ -333,10 +333,58 @@ static void *run(void *argument) {
 	meh_tls_worker_set(0); meh_tls_coro_set(0);
 	return NULL;
 }
+extern void sync_value(int64_t,int64_t,uintptr_t,uintptr_t) __asm__(TLS_PREFIX "Sync");
+extern void meh_native_mutex_lock(uintptr_t),meh_native_mutex_unlock(uintptr_t);
+extern void meh_native_cond_signal(uintptr_t),meh_native_cond_broadcast(uintptr_t);
+extern void meh_native_cond_wait(uintptr_t,uintptr_t);
+struct sync_state { uint32_t mutex,condition; unsigned ready,released,woke; uint64_t total; int direct; };
+static void sync_operation(struct sync_state *state,int kind) {
+	uintptr_t mutex=(uintptr_t)&state->mutex,condition=(uintptr_t)&state->condition;
+	if(!state->direct) { sync_value(40,kind,kind<2 ? mutex : condition,mutex); return; }
+	if(kind==0) meh_native_mutex_lock(mutex);
+	else if(kind==1) meh_native_mutex_unlock(mutex);
+	else if(kind==2) meh_native_cond_signal(condition);
+	else if(kind==3) meh_native_cond_broadcast(condition);
+	else meh_native_cond_wait(condition,mutex);
+}
+static void *sync_waiter(void *argument) {
+	struct sync_state *state=argument;
+	for(unsigned i=0;i<100;++i) {
+		sync_operation(state,0); ++state->total; sync_operation(state,1);
+	}
+	sync_operation(state,0); ++state->ready;
+	while(!state->released) sync_operation(state,4);
+	++state->woke; sync_operation(state,1);
+	if(meh_tls_coro_get() || meh_tls_worker_get() || meh_tls_stack_limit_get())
+		atomic_fetch_add(&failures,1);
+	return NULL;
+}
+static int check_sync(unsigned count,int direct) {
+	struct sync_state state={0}; state.direct=direct;
+	pthread_t threads[10];
+	// A deadlock is a failed control, never a successful timeout.
+	alarm(30);
+	for(unsigned i=0;i<count;++i) if(pthread_create(&threads[i],NULL,sync_waiter,&state)) return 1;
+	for(;;) {
+		sync_operation(&state,0);
+		if(state.ready==count) break;
+		sync_operation(&state,1); sched_yield();
+	}
+	state.released=1; sync_operation(&state,count==1 ? 2 : 3); sync_operation(&state,1);
+	for(unsigned i=0;i<count;++i) if(pthread_join(threads[i],NULL)) return 1;
+	alarm(0);
+	if(state.woke!=count || state.total!=100*count || state.mutex || state.condition!=1) {
+		fprintf(stderr,"synchronisation failed: threads=%u direct=%d ready=%u woke=%u total=%llu\n",
+			count,direct,state.ready,state.woke,(unsigned long long)state.total); return 1;
+	}
+	return 0;
+}
 int main(void) {
+	for(int direct=0;direct<=1;++direct) if(check_sync(1,direct)) return 1;
 	const unsigned counts[]={2,4,10};
 	for(unsigned index=0;index<sizeof counts/sizeof counts[0];++index) {
 		unsigned count=counts[index]; pthread_t threads[10];
+		for(int direct=0;direct<=1;++direct) if(check_sync(count,direct)) return 1;
 		if(pthread_barrier_init(&barrier,NULL,count)) return 1;
 		for(unsigned i=0;i<count;++i) if(pthread_create(&threads[i],NULL,run,(void *)(uintptr_t)(i+1))) return 1;
 		for(unsigned i=0;i<count;++i) if(pthread_join(threads[i],NULL)) return 1;
