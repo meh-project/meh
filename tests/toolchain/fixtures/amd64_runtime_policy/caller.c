@@ -34,13 +34,7 @@ int main(void)
 	assert(global_value() && user());
 	unsigned before=limit_reads;
 	assert(callback_frames()==EXPECTED_CALLBACK_MARGIN);
-#ifndef LLVM_POLICY_CONTROL
-	/* Native callers query before reserving growth headroom. LLVM callers
-	 * do not use this native capability and may emit their normal check. */
 	assert(limit_reads==before);
-#else
-	(void)before;
-#endif
 	assert(owned_recur(NULL,4)==7);
 #endif
 	assert(workers()==EXPECTED_WORKERS);

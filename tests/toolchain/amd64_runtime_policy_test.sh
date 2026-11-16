@@ -60,9 +60,6 @@ for mode in auto full; do
 			printf 'PASS runtime policy %s workers=%s: %s\n' "$mode" "$workers" "$pipeline"
 		done
 		if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
-			cp "$work/caller.c" "$work/native-caller.c"
-			printf '#define LLVM_POLICY_CONTROL 1\n' > "$work/caller.c"
-			cat "$work/native-caller.c" >> "$work/caller.c"
 			run env MEH_BACKEND=llvm "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/control.ll" "$mode" "$workers" llvm
 			# The small runtime fixture supplies its nil-list providers in C.
 			# Declare their production word ABIs for the extracted LLVM module.
