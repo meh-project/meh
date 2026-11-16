@@ -25,7 +25,8 @@ static void require(bool ok, const char *what) {
 }
 uintptr_t allocate(uint64_t size) __asm__("mehfn.classAlloc");
 uintptr_t allocate(uint64_t size) {
-  require(size == 4 || size == 16, "callable and capture allocation size");
+  require(size == 4 || size == 16 || size == 24 || size == 32,
+          "callable and capture allocation size");
   int32_t *p = calloc(1, size);
   require(p != NULL, "allocation");
   *p = 1;
@@ -112,6 +113,10 @@ DECLARE(GlobalCallableReturn);
 DECLARE(GlobalCallableShadow);
 DECLARE(GlobalCallableCapture);
 DECLARE(GlobalCallableReplacement);
+DECLARE(ClosureCallableCapture);
+DECLARE(ClosureCallableReturned);
+DECLARE(ClosureCallableOwner);
+DECLARE(ClosureInterfaceCapture);
 extern int64_t Branch(bool) __asm__("callbacks.Branch");
 struct test {
   const char *name;
@@ -127,6 +132,9 @@ struct callable {
   uintptr_t data;
   const struct table *table;
 };
+extern struct callable CaptureMaker(void) __asm__("callbacks.CaptureMaker");
+extern struct callable MakeCallableCapture(struct callable)
+    __asm__("callbacks.MakeCallableCapture");
 extern struct callable GlobalCallbackGet(void)
     __asm__("callbacks.GlobalCallbackGet");
 extern void GlobalCallbackSet(struct callable)
@@ -171,6 +179,16 @@ int main(void) {
   struct callable cold = GlobalCallbackGet();
   require(!cold.data && !cold.table && GlobalCallbackRead(40) == 0,
           "cold canonical nil callable global");
+  struct callable original = CaptureMaker();
+  struct callable capture = MakeCallableCapture(original);
+  struct callable *stored = (void *)(capture.data + 8);
+  require(stored->data == original.data && stored->table == original.table,
+          "capture publishes both callable lanes");
+  release(original.data, original.table->drop);
+  release(capture.data, capture.table->drop);
+  require(allocations == 2 && allocated_bytes == 28 && frees == 2 &&
+              releases == retains + allocations,
+          "captured callable C boundary lifetime");
   const struct test tests[] = {
       {"local", Local, 1, 0},
       {"alias", Alias, 1, 0},
@@ -208,7 +226,11 @@ int main(void) {
       {"global callable result", GlobalCallableReturn, 1, 4},
       {"global callable shadow", GlobalCallableShadow, 2, 8},
       {"global callable capture", GlobalCallableCapture, 2, 32},
-      {"global callable replacement", GlobalCallableReplacement, 2, 8}};
+      {"global callable replacement", GlobalCallableReplacement, 2, 8},
+      {"captured callable replacement", ClosureCallableCapture, 3, 32},
+      {"returned callable capture", ClosureCallableReturned, 2, 28},
+      {"callable and owner capture", ClosureCallableOwner, 3, 52},
+      {"interface capture", ClosureInterfaceCapture, 2, 40}};
   for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
     allocations = frees = retains = releases = allocated_bytes = 0;
     expected_global = -1;
