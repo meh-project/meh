@@ -21,6 +21,8 @@
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t entry(int64_t,_Bool) __asm__(TLS_PREFIX "Entry");
+extern int64_t crc_available(int64_t) __asm__(TLS_PREFIX "CrcAvailable");
+extern int64_t crc_value(int64_t,uintptr_t,int64_t,int64_t,_Bool) __asm__(TLS_PREFIX "Crc");
 extern void meh_coro_bootstrap(void),meh_coro_worker_thread_trampoline(void);
 extern uint64_t context_sp(int64_t,uintptr_t) __asm__(TLS_PREFIX "Context");
 extern uint64_t signal_word(int64_t,uintptr_t,_Bool) __asm__(TLS_PREFIX "Signal");
@@ -72,6 +74,27 @@ static _Atomic unsigned failures;
 static void leaf_failure(const char *operation,int64_t depth) {
 	fprintf(stderr,"runtime leaf %s depth=%lld: wrong result\n",operation,(long long)depth);
 	atomic_fetch_add(&failures,1);
+}
+static void check_crc(int64_t depth) {
+	const unsigned char *data=(const unsigned char *)"123456789";
+	if(crc_available(depth)!=1 || crc_value(depth,(uintptr_t)data,9,0,0)!=INT64_C(0xcbf43926))
+		leaf_failure("IEEE CRC32",depth);
+	for(int64_t split=0;split<=9;++split) {
+		int64_t state=crc_value(depth,(uintptr_t)data,split,UINT32_MAX,1);
+		state=crc_value(depth,(uintptr_t)(data+split),9-split,state,1);
+		if(((uint64_t)state^UINT32_MAX)!=UINT64_C(0xcbf43926)) leaf_failure("incremental IEEE CRC32",depth);
+	}
+	const int64_t seeds[]={0,1,UINT32_MAX,INT64_MAX,INT64_MIN,-1};
+	const int64_t empty[]={0,-1,INT64_MIN};
+	for(unsigned i=0;i<sizeof seeds/sizeof seeds[0];++i) {
+		for(unsigned j=0;j<sizeof empty/sizeof empty[0];++j) {
+			if(crc_value(depth,(uintptr_t)data,empty[j],seeds[i],0)!=0 ||
+				crc_value(depth,(uintptr_t)data,empty[j],seeds[i],1)!=(uint32_t)seeds[i])
+				leaf_failure("empty IEEE CRC32",depth);
+		}
+		if(crc_value(depth,0,9,seeds[i],0)!=0 || crc_value(depth,0,9,seeds[i],1)!=(uint32_t)seeds[i])
+			leaf_failure("absent IEEE CRC32 range",depth);
+	}
 }
 static void word(unsigned char *p,size_t offset,uint64_t value) { memcpy(p+offset,&value,8); }
 static void flag(unsigned char *p,size_t offset,uint32_t value) { memcpy(p+offset,&value,4); }
@@ -290,6 +313,7 @@ static void *run(void *argument) {
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		check_memory(n);
 		check_kernel(n);
+		check_crc(n);
 		check_context(n);
 		check_signal(n);
 		check_relocation(n);
