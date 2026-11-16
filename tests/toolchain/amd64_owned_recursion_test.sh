@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-errors|ordinary-exports|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-errors|ordinary-exports|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -21,15 +22,16 @@ driver() {
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-errors|ordinary-exports) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing owned recursion" unless s.sub!(/^fn ownedRecur\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_globals.meh"
 fi
-if [ "$variant" = ordinary-borrowed ]; then
+if [ "$borrowed" = 1 ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); replacement="if n<=0 { aliases=[value,value]; text=\"borrow\"; words=[text,text]; if borrowedOwnedRound(384,value,aliases,text,words,ownedBait,uint64(19))!=385 { ownedMismatch+=1 }; ret 1 }"; abort "missing owned recursive base" unless s.sub!("if n<=0 { ret 1 }",replacement); File.write(p,s+"\n"+File.read(ARGV[1]))' "$work/main.meh" "$fixture/borrowed_owned.meh"
 fi
+if [ "$variant" = ordinary-borrowed-large ]; then run ruby "$fixture/large_borrowed_source.rb" "$work/main.meh"; fi
 if [ "$variant" = ordinary-errors ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_errors.meh"
 fi
@@ -65,9 +67,10 @@ for diagnostics in false true; do
   run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp provider.CoroRootsPop", " pxor %xmm1,%xmm1\n jmp provider.CoroRootsPop"); File.write(p,s)' "$work/bridges.s"
  fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
+ if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-exports ]; then printf '#define OWNED_EXPORT_CONTROL 1\n' >> "$work/driver.c"; fi
- if [ "$variant" = ordinary-borrowed ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$borrowed" = 1 ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
  printf 'static void owned_controls(void);\n' >> "$work/driver.c"
@@ -76,7 +79,7 @@ for diagnostics in false true; do
  cat "$fixture/owned_policy.inc" >> "$work/driver.c"
  cat "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
  if [ "$variant" = ordinary-exports ]; then cat "$fixture/exports_probe.s" >> "$work/base.s"; fi
- if [ "$variant" = ordinary-borrowed ]; then cat "$fixture/borrowed_probe.s" >> "$work/base.s"; fi
+ if [ "$borrowed" = 1 ]; then cat "$fixture/borrowed_probe.s" >> "$work/base.s"; fi
  awk '$0=="meh_morestack:" { found=1; print ".text\n.globl meh_morestack" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
  for symbol in meh_current_fp meh_relocate_address; do
   awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
@@ -147,7 +150,7 @@ for diagnostics in false true; do
   for part in reference provider; do
    roots=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.RunOwned,mehfn.OwnedDeaths,mehfn.OwnedMismatch
    if [ "$variant" = ordinary-exports ] && [ "$part" = reference ]; then roots=$roots,mehfn.ExportPair,mehfn.ConsumeExportPair,mehfn.ExportWide,mehfn.ExportMemory,mehfn.ExportFloatPair,mehfn.CheckExportMemory; fi
-   if [ "$variant" = ordinary-borrowed ] && [ "$part" = reference ]; then roots=$roots,mehfn.BorrowedOwnerAlias; fi
+   if [ "$borrowed" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.BorrowedOwnerAlias; fi
    if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
