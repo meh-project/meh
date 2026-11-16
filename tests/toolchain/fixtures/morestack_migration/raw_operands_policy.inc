@@ -39,6 +39,30 @@ extern uint64_t public_forward(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "F
 extern uint64_t no_argument_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "NoArgumentResult");
 extern uint64_t borrow_cleanup_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "BorrowCleanupResult");
 extern uint64_t owned_cleanup_result(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "OwnedCleanupResult");
+extern uint64_t tuple_direct(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleDirect");
+extern uint64_t tuple_grouped(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleGrouped");
+extern uint64_t tuple_forward(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleForward");
+extern uint64_t tuple_parameter(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleParameter");
+extern uint64_t tuple_mixed(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleMixed");
+extern uint64_t tuple_deferred(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleDeferred");
+extern uint64_t tuple_evaluation(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleEvaluation");
+extern uint64_t tuple_borrow_cleanup(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleBorrowCleanup");
+extern uint64_t tuple_owned_cleanup(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleOwnedCleanup");
+extern uint64_t numeric_tuple_cleanup(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "NumericTupleCleanup");
+extern uint64_t tuple_later_lane(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleLaterLane");
+extern uint64_t parallel_evaluation(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ParallelEvaluation");
+extern uint64_t parallel_scalar_overwrite(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "ParallelScalarOverwrite");
+extern uint64_t tuple_scalar_overwrite(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "TupleScalarOverwrite");
+#if RAW_OPERAND_POINTER_ALIASES
+struct raw_pair { uintptr_t pointer; uint64_t bits; };
+extern struct raw_pair public_tuple(uintptr_t,uint64_t) __asm__(RAW_OPERAND_PREFIX "DeferredPair");
+static uint64_t c_tuple_control(uintptr_t address,uint64_t bait) {
+  struct raw_pair result=public_tuple(address,bait);
+  if(result.pointer!=moving_top-24 || result.bits!=bait) return 0;
+  uint64_t value; memcpy(&value,(const void *)result.pointer,8);
+  return value;
+}
+#endif
 uintptr_t pointerSource(void) { return moving_top-32; }
 int64_t readRaw(uintptr_t address,uintptr_t offset) {
   int64_t value; memcpy(&value,(const void *)(address+offset),sizeof value); return value;
@@ -99,6 +123,12 @@ int main(void) {
     (uintptr_t)mixed_result,(uintptr_t)stack_argument,(uintptr_t)pointer_chain,
     (uintptr_t)deferred_result,(uintptr_t)public_forward,(uintptr_t)no_argument_result,
     (uintptr_t)borrow_cleanup_result,(uintptr_t)owned_cleanup_result,
+    (uintptr_t)tuple_direct,(uintptr_t)tuple_grouped,(uintptr_t)tuple_forward,
+    (uintptr_t)tuple_parameter,(uintptr_t)tuple_mixed,(uintptr_t)tuple_mixed,
+    (uintptr_t)tuple_deferred,(uintptr_t)tuple_evaluation,
+    (uintptr_t)tuple_borrow_cleanup,(uintptr_t)tuple_owned_cleanup,(uintptr_t)c_tuple_control,
+    (uintptr_t)numeric_tuple_cleanup,(uintptr_t)tuple_later_lane,(uintptr_t)parallel_evaluation,
+    (uintptr_t)parallel_scalar_overwrite,(uintptr_t)tuple_scalar_overwrite,
 #endif
   };
   unsigned failures=0;
@@ -111,7 +141,7 @@ int main(void) {
     memset(collection_args,0,sizeof collection_args); memset(collection_kinds,0,sizeof collection_kinds);
     memset(collection_initial,0,sizeof collection_initial);
     collection_kinds[0]=1; collection_args[1]=moving_bait; collection_initial[0]=17;
-    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op==5 || op==6 || op==33 || op==34;
+    input.references=1; literal=0; bad_owner=0; owner_calls=0; raw_owner_moves=op==5 || op==6 || op==33 || op==34 || op==43 || op==44 || op==46;
     if(op==5 || op==6) collection_initial[0]=(uintptr_t)&input;
     if(op>=7) {
       collection_initial[0]=moving_top-24;
@@ -125,8 +155,8 @@ int main(void) {
     }
     if(op==10 || op==11) collection_initial[0]=moving_bait;
     if(op==11) collection_initial[1]=0;
-    if(op==23 || op==25 || op==27 || op==31) collection_initial[0]=moving_bait;
-    if(op==27) collection_args[1]=0;
+    if(op==23 || op==25 || op==27 || op==31 || op==40) collection_initial[0]=moving_bait;
+    if(op==27 || op==40) collection_args[1]=0;
     if(op==31) { collection_kinds[0]=0; collection_args[0]=moving_bait; }
     run_collection(targets[op]);
     raw_owner_moves=0;
@@ -147,7 +177,7 @@ int main(void) {
         const struct raw_text *text=(const void *)literal;
         valid &= text->references==INT32_MAX && text->length==3 && !memcmp(text->data,"raw",3);
       }
-    } else if(op==9 || op==10 || op==11 || op==15 || op==23 || op==25 || op==27 || op==31) valid &= collection_result==moving_bait;
+    } else if(op==9 || op==10 || op==11 || op==15 || op==23 || op==25 || op==27 || op==31 || op==40 || op==46 || op==49 || op==50) valid &= collection_result==moving_bait;
     else if(op==16 || op==17 || op==19 || op>=21) valid &= collection_result==11;
     else valid &= collection_result==17;
     valid &= !bad_owner;

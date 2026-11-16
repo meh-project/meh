@@ -10,9 +10,16 @@ extend class AMD64LeafCode
 	// Public C tuples have a separate layout and are not admitted here.
 	fn multiCall(n:syntax.Node,callee:AMD64ScalarFunction,forward:compiler.FnSig) int64
 	{
+		callee=self.module.rawRoleFunction(callee)
+		roles=amd64RawMultipleResults(callee.rawRoles)
+		if roles { for t=callee.sig.results { self.immediate(0,0); if !self.rawStage(n) { ret 0 } } }
 		for t=callee.sig.results { self.immediate(0,0); if !self.rawStage(n) { ret 0 } }
 		base=-8*(self.homeCount+self.depth)
 		self.frameMemory(amd64.LEA,base,0); if !self.rawStage(n) { ret 0 }
+		// Argument evaluation and owner cleanup can move the output area even
+		// when every returned lane is numeric.
+		self.rawAddressTemporary()
+		if roles { self.markRawMultiTemps(n,base) }
 		self.scalarCallResults(n,callee,true,self.homeCount+self.depth,forward); ret base
 	}
 	fn multiAcquireResults(n:syntax.Node,sig:compiler.FnSig,resultSlot:int64,forward:compiler.FnSig) []int64
@@ -58,10 +65,12 @@ extend class AMD64LeafCode
 			value=values[0]; for value.kind==syntax.N.Group and len(value.parts)==1 { value=value.parts[0] }
 			if value.kind==syntax.N.Tuple { values=value.parts } else { values=[value] }
 		}
-		base=int64(0); forwarded:compiler.FnSig=nil
+		base=int64(0); forwarded:compiler.FnSig=nil; forwardedCall:syntax.Node=nil
+		slots=new([]int64)
 		if len(values)==1 and (values[0].kind==syntax.N.Call or self.isInterfaceCall(values[0]) or self.types.Callable(values[0])!=nil)
 		{
 			call=values[0]; callee:AMD64ScalarFunction=nil
+			forwardedCall=call
 			if self.types.Callable(call)!=nil
 			{
 				forwarded=self.functionSignature(call,self.types.Callable(call).typ); if forwarded==nil { ret }
@@ -87,7 +96,6 @@ extend class AMD64LeafCode
 		else
 		{
 			if len(values)!=len(sig.results) { self.fail(n,"multiple return requires one value per result lane"); ret }
-			slots=new([]int64)
 			for index,value=values
 			{
 				t=sig.results[index]; self.expression(value); self.coerceDouble(self.types.Type(value),t); self.narrow(t)
@@ -97,11 +105,7 @@ extend class AMD64LeafCode
 					if self.heapBorrowResultAt(sig,index)<0 { if !self.heapOwned(value) { self.heapAcquire(n,t) } }
 					else if self.heapOwned(value) { self.fail(value,"borrowed result lanes require stable source aliases"); ret }
 				}
-				if !self.rawStage(n) { ret }; append(slots,self.homeCount+self.depth)
-			}
-			for index,slot=slots
-			{
-				self.heapTemporary(slot,0); self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+				if !self.pushRawExpressionTemporary(n,value,t) { ret }; append(slots,self.homeCount+self.depth)
 			}
 		}
 		if base!=0
@@ -111,11 +115,26 @@ extend class AMD64LeafCode
 				self.frameMemory(amd64.MOVLoad,base+8*index,0)
 				self.coerceDouble(forwarded.results[index],t); self.narrow(t)
 				if t.kind==compiler.TK.Bool { self.normaliseBoolean(0) }
-				self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+				flags=self.rawMultiCallResults[amd64RecordAddressKey(forwardedCall)]; flag=int64(0)
+				if index<len(flags) and amd64RawWordType(forwarded.results[index]) { flag=flags[index] }
+				if !self.pushRawMultiTemporary(n,t,flag) { ret }; append(slots,self.homeCount+self.depth)
 			}
 		}
 		self.emitReturnDefers()
 		if self.heap!=nil { self.heapCleanupUntil(n,0) }
+		// Publish only after every migration-capable cleanup. Values and their
+		// dynamic roles have independent, rooted staging until this point.
+		for index,slot=slots
+		{
+			self.heapTemporary(slot,0); self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+			if amd64RawMultipleResults(self.currentFunction.rawRoles)
+			{
+				flag=self.rawTemporaryRole(slot)
+				if flag!=0 and amd64RawWordType(sig.results[index]) { self.frameMemory(amd64.MOVLoad,-8*flag,10) }
+				else { self.immediate(10,0) }
+				self.rawRoleMemory(amd64.MOVStore,11,8*(len(sig.results)+index),10)
+			}
+		}
 		self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),0); self.finish()
 		// The return discards its staging at runtime. Subsequent branch bodies
 		// must start at the incoming depth, while the recorded peak stays intact.
