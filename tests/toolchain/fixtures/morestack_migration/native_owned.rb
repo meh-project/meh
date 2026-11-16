@@ -9,7 +9,7 @@ text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTra
 text+="mut runtimeArgc:int64=0\nmut runtimeArgv:uint64=0\n"
 constants={}
 [File.read("#{stdlib}/runtime/memory_stats.meh"),File.read("#{stdlib}/runtime/callback_addresses.meh"),File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh"),files].each do |source|
- source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset):int64 = (\d+)$/).each { |key,value| constants[key]=Integer(value) }
+ source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each { |key,value| constants[key]=Integer(value) }
 end
 constants.each { |name,value| text+="const #{name}:int64=#{value}\n" }
 names.each do |name|
@@ -22,7 +22,7 @@ names.each do |name|
 end
 FileUtils.mkdir_p("#{output}/provider")
 File.write("#{output}/provider/main.meh",text)
-File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n")
+File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n#define OWNED_EXEC_SIZE #{constants.fetch('CoroExecSize')}\n#define OWNED_ROOT_OFFSET #{constants.fetch('CoroExecRootsOffset')}\n")
 File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  names.each do |name|

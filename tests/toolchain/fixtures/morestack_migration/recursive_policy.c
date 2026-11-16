@@ -37,6 +37,12 @@ static unsigned char *active;
 static size_t capacity;
 static uintptr_t limit;
 static unsigned migrations, queries;
+#if defined(OWNED_MIXED_CONTROL) || defined(OWNED_ROOT_CONTROL)
+extern void MixedRootRelocate(uint64_t,uint64_t,int64_t) __asm__("rootabi.RootRelocate");
+#endif
+#ifdef OWNED_MIXED_CONTROL
+static void *owned_retired[128];
+#endif
 
 static void fail(const char *message) {
 	fprintf(stderr, "recursive stack: %s\n", message);
@@ -85,11 +91,19 @@ uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
 #if defined(FRAME_ROOTS_CONTROL) && !defined(LLVM_CONTROL)
 	RootRelocate(entry,moving_top,delta);
 #endif
+#if (defined(OWNED_MIXED_CONTROL) || defined(OWNED_ROOT_CONTROL)) && !defined(LLVM_CONTROL)
+	MixedRootRelocate(entry,moving_top,delta);
+#endif
 	// Keep the stale-pointer control observable even when the C optimiser
 	// removes ordinary stores immediately preceding free().
 	volatile unsigned char *retired = active;
 	for (size_t i=0; i<capacity; ++i) retired[i]=0xA5;
+#ifdef OWNED_MIXED_CONTROL
+	if(migrations>=128) fail("retired stack capacity");
+	owned_retired[migrations]=active;
+#else
 	free(active);
+#endif
 	active = next; capacity = next_capacity; moving_top = next_top;
 #ifdef FRAME_ROOTS_CONTROL
 	moving_cell = moving_top - 32;
@@ -167,6 +181,9 @@ int main(void) {
 		if (result != wanted || migrations < 2)
 			fail("moved frames/arguments or numeric address lookalike");
 		free(active); active = NULL; limit = 0;
+#ifdef OWNED_MIXED_CONTROL
+		for(unsigned i=0;i<migrations;++i) free(owned_retired[i]);
+#endif
 	}
 	puts("native recursive stack: direct/mutual calls, GP/FP/stack arguments and repeated migration pass");
 #else

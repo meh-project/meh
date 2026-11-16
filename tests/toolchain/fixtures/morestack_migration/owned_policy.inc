@@ -14,6 +14,7 @@ uintptr_t owned_argv_sp,owned_argv_calls;
 extern void owned_set_args(int64_t,uintptr_t) __asm__("provider.RuntimeSetArgs");
 static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","eeeee",NULL};
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
+static uintptr_t owned_exec[(OWNED_EXEC_SIZE+7)/8];
 static uintptr_t *owned_current;
 static void *owned_blocks[8192];
 static size_t owned_sizes[8192];
@@ -103,6 +104,11 @@ void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
 static void owned_controls(void) {
+#ifdef OWNED_MIXED_CONTROL
+ /* The unsafe source captures a live parent frame, including when LLVM
+    inlines its small wrapper into the public entry. Keep this C parent. */
+ void *volatile current_frame=__builtin_frame_address(0); (void)current_frame;
+#endif
  const unsigned depths[]={0,1,4,160};
  const unsigned char compare_bytes[][8]={"","middle","middle",{'m','i','d','d','l','e','z','z'},{'m','i',0,'d','l','e'},{255}};
  const unsigned compare_lengths[]={0,4,6,8,6,1};
@@ -112,9 +118,16 @@ static void owned_controls(void) {
 #ifdef LLVM_CONTROL
  moves=1;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<19;++mode) for(unsigned d=0;d<4;++d) {
+ unsigned modes=19;
+#ifdef OWNED_MIXED_CONTROL
+ modes=26;
+#endif
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
+  if(mode==19) nodes=n+1;
+  if(mode==20 || mode==21 || mode==25) nodes=1;
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+  memset(owned_exec,0,sizeof owned_exec); owned_coro[0]=(uintptr_t)owned_exec;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
   owned_string_address=0;
   owned_argv_sp=0;
@@ -122,11 +135,11 @@ static void owned_controls(void) {
   unsigned args=d<2 ? d : 5;
   if(mode==11) owned_set_args(args+1,(uintptr_t)owned_argv_values);
   int compare=-1;
-  if(mode==9 || mode==10 || mode>=13) {
+  if(mode==9 || mode==10 || (mode>=13 && mode<19) || (mode>=22 && mode<=24)) {
    /* Transfer one owned, capacity-zero string to the ordinary source parameter.
       Its payload resembles a stack address but must remain bit-for-bit intact. */
    uintptr_t data=owned_alloc(8); owned_string_bits=bait; owned_string_length=8;
-   if(mode>=13) {
+   if(mode>=13 && mode<19) {
     unsigned c=mode-13; owned_string_length=compare_lengths[c];
     memcpy(&owned_string_bits,compare_bytes[c],8);
     size_t common=owned_string_length<6 ? (size_t)owned_string_length : 6;
@@ -138,7 +151,7 @@ static void owned_controls(void) {
    s->refs=1; s->data=data; s->capacity=0; s->length=owned_string_length;
    if(OWNED_DIAGNOSTICS) leakRegister(owned_string_address,0,56);
   }
-  if(mode>=12 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
+  if(mode>=12 && mode<19 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
   uint64_t value;
 #ifndef LLVM_CONTROL
   if(moving) value=run_owned(n,bait,mode,owned_string_address); else
@@ -146,20 +159,30 @@ static void owned_controls(void) {
   value=RunOwned(n,bait,mode,owned_string_address);
   if(owned_argv_calls!=(mode==11 ? n+1 : 0) || owned_argv_sp) fail("argv provider call/return contract");
   uint64_t wanted=0;
-  if(mode==3 || mode==4) wanted=(uint64_t)n*(n+1)/2+n+1;
+  if(mode==3 || mode==4 || mode==19) wanted=(uint64_t)n*(n+1)/2+n+1;
+  else if(mode==25) wanted=n+1;
+  else if(mode==20 || mode==21) wanted=1;
+  else if(mode>=22) wanted=8;
   else if(mode==6) wanted=n+1;
   else if(mode>=12) wanted=(uint64_t)(n+1)*(compare<0 ? 35 : compare>0 ? 44 : 26);
   else if(mode==11) wanted=(uint64_t)(n+1)*args;
   else if(mode>=9) wanted=8;
   else if(mode>=5) wanted=1;
   else for(unsigned i=n;i>0;--i) wanted=wanted*17+i;
-  if(value!=wanted || OwnedDeaths()!=nodes || OwnedMismatch() || owned_nodes!=nodes || owned_count!=owned_freed || owned_coro[OWNED_CLEANUP_OFFSET/8])
+  if(value!=wanted || OwnedDeaths()!=nodes || OwnedMismatch() || owned_nodes!=nodes || owned_count!=owned_freed || owned_coro[OWNED_CLEANUP_OFFSET/8] || owned_exec[OWNED_ROOT_OFFSET/8]) {
+   fprintf(stderr,"owned mode=%u depth=%u moving=%u value=%llu expected=%llu deaths=%lld/%u mismatch=%lld allocations=%u/%u roots=%llu\n",mode,n,moving,(unsigned long long)value,(unsigned long long)wanted,(long long)OwnedDeaths(),nodes,(long long)OwnedMismatch(),owned_freed,owned_count,(unsigned long long)owned_exec[OWNED_ROOT_OFFSET/8]);
    fail("owned recursion result, lifetime or cleanup registration");
+  }
   #if OWNED_DIAGNOSTICS
   if(owned_stats[10]-destroys!=nodes) fail("class destruction statistics");
 #endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
-  if(moving) { free(active); active=NULL; limit=0; }
+  if(moving) {
+   free(active); active=NULL; limit=0;
+#ifdef OWNED_MIXED_CONTROL
+   for(unsigned i=0;i<migrations;++i) free(owned_retired[i]);
+#endif
+  }
   for(unsigned i=0;i<owned_count;++i) { free(owned_blocks[i]); }
   owned_count=owned_freed=0;
  }
