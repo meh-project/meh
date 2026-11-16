@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|mixed]}
 stdlib=${2:-$root/stdlib}
+variant=${3:-ordinary}
+case "$variant" in ordinary|mixed) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -21,6 +23,14 @@ driver() {
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
+if [ "$variant" = mixed ]; then
+ cat "$fixture/mixed_owned.meh" >> "$work/main.meh"
+ run ruby -e 'p=ARGV[0]; s=File.read(p); marker="ownedDeaths=0; ownedHash=0; ownedMismatch=0; ownedBait=bait"; abort "missing owned entry reset" unless s.sub!(marker,marker+"\n if mode==24 { ret runMixedTupleOwned(n,bait,move(text)) }; if mode==25 { ret runMixedNumeric(n,bait) }; if mode>=19 { ret runMixedOwned(n,bait,mode,move(text)) }"); File.write(p,s)' "$work/main.meh"
+ cp -R "$stdlib" "$work/stdlib"
+ rm -rf "$work/stdlib/runtime"; mkdir "$work/stdlib/runtime"
+ cp "$fixture/mixed_runtime.meh" "$work/stdlib/runtime/runtime.meh"
+fi
+run ruby "$fixture/native_roots.rb" "$stdlib" "$work"
 mkdir "$work/deny"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
@@ -30,29 +40,37 @@ BLOCK
 chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld; do ln -s blocked "$work/deny/$tool"; done
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
-native() {
- run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" \
-  "$compiler" build "$1" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$2"
+native_command() {
+ env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" \
+  "$compiler" build "$1" --stdlib "$native_stdlib" --target linux/amd64 --runtime full --force -o "$2"
 }
+native() { run native_command "$@"; }
+native_stdlib="$stdlib"; if [ "$variant" = mixed ]; then native_stdlib="$work/stdlib"; fi
 for diagnostics in false true; do
  run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"
- cat "$work/owned-layout.h" > "$work/driver.c"
+ printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
+ if [ "$variant" = mixed ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
+ cat "$work/owned-layout.h" >> "$work/driver.c"
  printf 'static void owned_controls(void);\n' >> "$work/driver.c"
  sed '/^int main(void) {/a\
  owned_controls();' "$fixture/recursive_policy.c" >> "$work/driver.c"
  cat "$fixture/owned_policy.inc" >> "$work/driver.c"
  cat "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
  awk '$0=="meh_morestack:" { found=1; print ".text\n.globl meh_morestack" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
+ for symbol in meh_current_fp meh_relocate_address; do
+  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
+ done
  cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/base.s"
  printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/base.s"
  cat "$work/base.s" "$work/bridges.s" > "$work/support.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
+ pipeline=legacy; native "$work/rootabi/main.meh" "$work/rootabi.o"
  for pipeline in legacy local registers; do
   native "$work/main.meh" "$work/recursion.o"
   native "$work/provider/main.meh" "$work/provider.o"
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/support.o" -o "$work/combined.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/support.o" -o "$work/combined.o"
   run driver "$work/combined.o" "$work/driver.c"
-  printf 'PASS owned recursion: %s diagnostics=%s\n' "$pipeline" "$diagnostics"
+  printf 'PASS owned recursion: %s diagnostics=%s variant=%s\n' "$pipeline" "$diagnostics" "$variant"
  done
  # Missing and incompatible callback-frame providers must fail explicitly.
  # Only the completed final link or the execution trap counts, never a timeout.
@@ -64,7 +82,7 @@ for diagnostics in false true; do
   fi
   cat "$work/base.s" >> "$work/contract.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/contract.s" -o "$work/contract-support.o"
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/contract-support.o" -o "$work/contract.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" -o "$work/contract.o"
   rc=0
   driver "$work/contract.o" "$work/driver.c" > "$work/contract.log" 2>&1 || rc=$?
   if [ "$contract" = missing ]; then
@@ -73,6 +91,14 @@ for diagnostics in false true; do
    [ "$rc" = 132 ] || { cat "$work/contract.log"; printf 'Incompatible provider did not trap\n' >&2; exit 1; }
   fi
  done
+ if [ "$variant" = mixed ]; then
+  sed 's/^ jmp provider.CoroRootsPush$/ ret/' "$work/bridges.s" > "$work/no-roots.s"
+  cat "$work/base.s" >> "$work/no-roots.s"
+  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/no-roots.s" -o "$work/no-roots.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/no-roots.o" -o "$work/no-roots-combined.o"
+  rc=0; driver "$work/no-roots-combined.o" "$work/driver.c" > "$work/no-roots.log" 2>&1 || rc=$?
+  [ "$rc" = 134 ] && grep -F 'owned recursion result, lifetime or cleanup registration' "$work/no-roots.log" > /dev/null || { cat "$work/no-roots.log"; printf 'Missing mixed roots were not detected\n' >&2; exit 1; }
+ fi
  # The same source and C expectations serve as the ordinary LLVM ABI/lifetime oracle.
  if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   if [ ! -x "$work/reference" ]; then
@@ -83,9 +109,17 @@ for diagnostics in false true; do
    : > "$work/reference-project/mehkfile"
    run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
   fi
-  run "$work/reference" "$work/main.meh" "$stdlib" "$work/reference.ll"
+  reference_source="$work/main.meh"
+  if [ "$variant" = mixed ]; then
+   run ruby -e 'source=File.read(ARGV[0]).sub("@inc runtime\n","").gsub("runtime.CurrentFrame()","mixedCurrentFrame()").gsub("runtime.SelectWord(","mixedSelectWord("); runtime=File.read(ARGV[1]).sub("@mod runtime\n","").gsub("CurrentFrame()","mixedCurrentFrame()").gsub("SelectWord(","mixedSelectWord("); File.write(ARGV[2],runtime+source)' "$work/main.meh" "$fixture/mixed_runtime.meh" "$work/reference-main.meh"
+   reference_source="$work/reference-main.meh"
+  fi
+  run "$work/reference" "$reference_source" "$stdlib" "$work/reference.ll"
   run "$work/reference" "$work/provider/main.meh" "$stdlib" "$work/provider.ll" provider
   cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
+  if [ "$variant" = mixed ]; then
+   awk '$0=="meh_current_fp:" { found=1; print ".text\n.globl meh_current_fp" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
+  fi
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/reference-support.s" -o "$work/reference-support.o"
   printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/reference.c"
   cat "$work/driver.c" >> "$work/reference.c"
@@ -102,8 +136,18 @@ for diagnostics in false true; do
    done
    run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/reference-support.o" -o "$work/llvm.o"
    run driver "$work/llvm.o" "$work/reference.c"
-   printf 'PASS owned recursion: LLVM O%s diagnostics=%s\n' "$level" "$diagnostics"
+   printf 'PASS owned recursion: LLVM O%s diagnostics=%s variant=%s\n' "$level" "$diagnostics" "$variant"
   done
  fi
 done
+if [ "$variant" = mixed ]; then
+ run ruby "$fixture/mixed_rejections.rb" "$work/main.meh" "$work/rejections"
+ for rejected in large address indirect borrow; do
+  printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
+  if native_command "$work/rejections/$rejected.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unsupported mixed frame was accepted: %s\n' "$rejected" >&2; exit 1; fi
+  grep -Fq -f "$work/rejections/$rejected.error" "$work/rejected.log" || { cat "$work/rejected.log"; exit 1; }
+  cmp "$work/expected.o" "$work/rejected.o"
+ done
+ printf 'PASS mixed recursion rejection and output-preservation controls\n'
+fi
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }
