@@ -47,6 +47,13 @@ execute() {
 	if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$work/combined.o" "$caller"
 	else run "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$caller" "$work/combined.o" -o "$work/check"; run "$work/check"; fi
 }
+reject() {
+	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
+	if env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
+	grep -F "$1" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+	cmp "$work/expected" "$work/runtime.o"
+}
+
 for pipeline in legacy local registers; do
 	native
 	execute "$work/runtime.o" "$work/native-caller.c"
@@ -74,17 +81,15 @@ for pipeline in legacy local registers; do
 	else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/root-maintenance.c" "$work/root-maintenance-combined.o" -o "$work/check"; run "$work/check"; fi
 	printf 'PASS whole-runtime root maintenance: %s\n' "$pipeline"
 done
+# Root maintenance cannot invoke growth or register itself. A large body must
+# therefore fail admission rather than borrow the ordinary large-entry prefix.
+run ruby -e 'require ARGV[0]+"/large_frames"; source=File.read(ARGV[1]); source=large_frames(source,["coroRootsPush"],"block") {|_,body,checksum| [body+"\nif #{checksum}!=4560 { ret }\n",nil]}; File.write(ARGV[2],source)' "$migration" "$work/root-maintenance-runtime.meh" "$work/stdlib/runtime/runtime.meh"
+reject 'recursive calls require runtime stack growth'
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 # Unreachable unsupported bodies remain absent from ordinary wrapper objects,
 # but a whole-runtime request must analyse and reject them before publication.
 printf '\nfn unsupportedHidden() { for value="abc" {} }\n' >> "$work/stdlib/runtime/runtime.meh"
 native ordinary
-reject() {
-	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
-	if env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
-	grep -F "$1" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
-	cmp "$work/expected" "$work/runtime.o"
-}
 reject 'native collection iteration currently requires supported hosted lists'
 for declaration in '@unsafe fn runtimeRawAlloc(size:uint64) float64 { ret 1.0 }' '@unsafe fn runtimeRawAlloc(size:uint64) bool { ret false }' '@unsafe fn runtimeRawAlloc(size:[]byte) uint64 { ret 1 }' '@unsafe fn runtimeRawAlloc(size:uint64,extra:uint64) uint64 { ret size+extra }'; do
 	cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"

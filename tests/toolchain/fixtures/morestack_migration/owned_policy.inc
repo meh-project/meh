@@ -120,7 +120,7 @@ static void owned_controls(void) {
 #endif
  unsigned modes=19;
 #ifdef OWNED_MIXED_CONTROL
- modes=26;
+ modes=27;
 #endif
  for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
