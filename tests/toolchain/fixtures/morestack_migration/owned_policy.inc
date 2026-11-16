@@ -107,6 +107,9 @@ void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
 #ifdef OWNED_BORROW_CONTROL
+#ifndef OWNED_BORROW_DEPTH
+#define OWNED_BORROW_DEPTH 384
+#endif
 extern uint64_t BorrowedOwnerAlias(int64_t,struct owned_node *) __asm__(PREFIX "BorrowedOwnerAlias");
 extern uint64_t run_borrowed_alias(int64_t,uint64_t);
 uint64_t check_borrowed_alias(int64_t n,uint64_t bait) {
@@ -176,10 +179,10 @@ static void owned_controls(void) {
   if(mode==3) {
    uint64_t aliased;
 #ifndef LLVM_CONTROL
-   if(moving) { limit=moving_top-2048; aliased=run_borrowed_alias(n+384,bait); } else
+   if(moving) { limit=moving_top-2048; aliased=run_borrowed_alias(n+OWNED_BORROW_DEPTH,bait); } else
 #endif
-   aliased=check_borrowed_alias(n+384,bait);
-   if(aliased!=bait+14*(n+385)) fail("borrowed C alias result");
+   aliased=check_borrowed_alias(n+OWNED_BORROW_DEPTH,bait);
+   if(aliased!=bait+14*(n+OWNED_BORROW_DEPTH+1)) fail("borrowed C alias result");
   }
 #endif
   if(owned_argv_calls!=(mode==11 ? n+1 : 0) || owned_argv_sp) fail("argv provider call/return contract");
