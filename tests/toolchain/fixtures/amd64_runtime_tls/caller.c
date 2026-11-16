@@ -1,9 +1,13 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
@@ -11,6 +15,7 @@
 extern uint64_t worker(int64_t,uint64_t) __asm__(TLS_PREFIX "Worker");
 extern uint64_t coroutine(int64_t,uint64_t) __asm__(TLS_PREFIX "Coroutine");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
+extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
 #ifdef RAW_TLS_CONTROL
 extern uint64_t raw_worker(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "RawWorker");
 #endif
@@ -46,6 +51,10 @@ static void *run(void *argument) {
 	const uintptr_t callbacks[]={(uintptr_t)resumeOwnedTeardown,(uintptr_t)chanTeardownFinish,
 		(uintptr_t)listTeardownFinish,(uintptr_t)mapTeardownFinish,(uintptr_t)anyBoxTeardownFinish,(uintptr_t)strRelease};
 	const int64_t indices[]={INT64_MIN,-1,0,1,2,3,4,5,6,INT64_MAX};
+	cpu_set_t available; CPU_ZERO(&available);
+	int64_t processors=1;
+	if(!sched_getaffinity(0,sizeof available,&available)) { processors=CPU_COUNT(&available); if(processors<1) processors=1; }
+	const int64_t queries[]={sysconf(_SC_PAGESIZE),processors,syscall(SYS_gettid)};
 	for(unsigned index=0;index<sizeof depths/sizeof depths[0];++index) {
 		int64_t n=depths[index];
 		if(worker(n,value)!=value+(uint64_t)n || coroutine(n,context)!=context ||
@@ -56,6 +65,9 @@ static void *run(void *argument) {
 			if(key>=0 && (uint64_t)key<sizeof callbacks/sizeof callbacks[0]) expected=callbacks[key];
 			if(callback(n,key)!=expected) atomic_fetch_add(&failures,1);
 		}
+		for(unsigned kind=0;kind<sizeof queries/sizeof queries[0];++kind)
+			if(query(n,kind)!=queries[kind]) atomic_fetch_add(&failures,1);
+		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
 		if(raw_worker(n,(uintptr_t)&address,value)!=11*(uint64_t)(n+1) || meh_tls_worker_get()!=value)
