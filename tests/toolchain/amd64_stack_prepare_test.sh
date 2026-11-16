@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_stack_prepare_test.sh COMPILER [STDLIB]}
+compiler=${1:?usage: amd64_stack_prepare_test.sh COMPILER [STDLIB] [all|owned]}
 stdlib=${2:-$root/stdlib}
+variant=${3:-all}
+case "$variant" in all) modes='scalar raw wrapper owned';; owned) modes=owned;; *) printf 'Unknown preparation variant: %s\n' "$variant" >&2; exit 2;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-stack-prepare.XXXXXX")
 cleanup() {
 	rc=$?
@@ -49,34 +51,85 @@ execute() {
 	if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$work/combined.o" "$work/caller.c"
 	else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$work/caller.c" "$work/combined.o" -o "$work/check" && "$work/check"; fi
 }
-combine() { run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$1" "$work/support.o" -o "$work/combined.o"; }
-for mode in scalar raw wrapper; do
-	source="$fixture/runtime.meh"; if [ "$mode" = wrapper ]; then source="$fixture/wrapper.meh"; fi
+provider_object=''; support_object="$work/support.o"
+combine() { run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$1" "$support_object" $provider_object -o "$work/combined.o"; }
+for mode in $modes; do
+	source="$fixture/runtime.meh"; if [ "$mode" = wrapper ] || [ "$mode" = owned ]; then source="$fixture/wrapper.meh"; fi
 	cp "$source" "$work/stdlib/runtime/runtime.meh"
 	: > "$work/caller.c"
 	if [ "$mode" = raw ]; then cat "$fixture/raw.meh" >> "$work/stdlib/runtime/runtime.meh"; printf '#define RAW_PREPARE 1\n' > "$work/caller.c"; fi
-	if [ "$mode" = wrapper ]; then
+	if [ "$mode" = wrapper ] || [ "$mode" = owned ]; then
 		printf '#define WRAPPER_PREPARE 1\n' > "$work/caller.c"
 		run ruby -e 's=File.read(ARGV[0]); body=s[/^fn hashBytes\(.*?^}/m] or abort "missing byte hash"; File.open(ARGV[1],"a") {|f| f.puts body}' "$stdlib/runtime/maps.meh" "$work/stdlib/runtime/runtime.meh"
 	fi
 	cat "$fixture/caller.c" >> "$work/caller.c"
+	if [ "$mode" = owned ]; then
+		run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing wrapped hash" unless s.sub!("fn hashBytes(","fn BootstrapHashBytesBody("); File.write(p,s+File.read(ARGV[1]))' "$work/stdlib/runtime/runtime.meh" "$fixture/owned.meh"
+		run ruby "$root/tests/toolchain/fixtures/morestack_migration/native_owned.rb" "$stdlib" "$work" false bootstrap
+		run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop MehRuntimeAmd64CallbackFrames].each {|name| abort "missing owned bridge #{name}" unless s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
+		cat "$work/support.s" "$work/bridges.s" "$stdlib/runtime/asm/callback_address_linux_x86_64.s" > "$work/owned-support.s"
+		run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/owned-support.s" -o "$work/owned-support.o"
+		support_object="$work/owned-support.o"
+		printf '#define OWNED_PREPARE 1\n' > "$work/owned-caller.c"; cat "$work/caller.c" >> "$work/owned-caller.c"
+		run ruby -e 's=File.read(ARGV[0]); abort "missing allocation owner" unless s.sub!(/^static struct allocations \*current_allocations\(void\) \{.*?^}/m,"static _Thread_local struct allocations bootstrap_allocations;\nstatic struct allocations *current_allocations(void) { return &bootstrap_allocations; }"); File.open(ARGV[1],"a") {|f| f.write(s)}' "$root/tests/toolchain/fixtures/amd64_context_switch/owned.c" "$work/owned-caller.c"
+		cat "$fixture/owned.c" >> "$work/owned-caller.c"; mv "$work/owned-caller.c" "$work/caller.c"
+	fi
 	for pipeline in legacy local registers; do
+		if [ "$mode" = owned ]; then
+			run env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/provider/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$work/provider.o"
+			provider_object="$work/provider.o"
+		fi
 		run native; combine "$work/runtime.o"; run execute
 		printf 'PASS native stack preparation: %s %s at 2/4/10 threads and OOM\n' "$pipeline" "$mode"
 	done
 	if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+		if [ "$mode" = owned ]; then
+			run env MEH_BACKEND=llvm "$work/driver" "$work/provider/main.meh" "$work/stdlib" "$work/provider.ll" full 0 llvm-provider
+		fi
 		run env MEH_BACKEND=llvm "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/control.ll" full 0 llvm
 		# The stationary-host root providers are supplied by the C control.
 		run ruby -e 's=File.read(ARGV[0]).gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "); s+="\ndeclare void @mehfn.coroRootsPush(i64)\ndeclare void @mehfn.coroRootsPop()\n"; File.write(ARGV[1],s)' "$work/control.ll" "$work/public.ll"
+		if [ "$mode" = owned ]; then
+			# This extracted runtime places its managed providers in another
+			# object. Declare the helper call types used by production IrGen.
+			cat > "$work/owned-declarations.ll" <<'OWNED_DECLARATIONS'
+declare i64 @mehfn.classAlloc(i64)
+declare void @mehfn.retain(i64)
+declare void @mehfn.release(i64,i64)
+declare ptr @mehfn.listNew(i64,i64)
+declare void @mehfn.listGrow(i64,i64)
+declare void @mehfn.listRetain(i64)
+declare void @mehfn.listRelease(i64,i64)
+declare void @mehfn.strRetain(i64)
+declare void @mehfn.strRelease(i64)
+declare ptr @mehfn.strConcat(i64,i64)
+declare i32 @mehfn.strCmp(i64,i64)
+declare i64 @mehfn.runtimeRawAlloc(i64)
+declare void @mehfn.runtimeRawFree(i64)
+declare void @mehfn.weakNil(i64)
+declare void @mehfn.nilDeref(i64,i64)
+declare void @mehfn.listBounds(i64,i64)
+declare i64 @mehfn.beginOwnedTeardown(i64,i64)
+declare void @mehfn.endOwnedTeardown(i64)
+OWNED_DECLARATIONS
+			cat "$work/owned-declarations.ll" >> "$work/public.ll"
+			cat "$work/owned-declarations.ll" >> "$work/provider.ll"
+		fi
 		for level in 0 2; do
 			passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
 			run "$AMD64_RAW_OPT" "--passes=$passes" "$work/public.ll" -o "$work/control.bc"
 			run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/control.bc" -o "$work/control.o"
+			if [ "$mode" = owned ]; then
+				run "$AMD64_RAW_OPT" "--passes=$passes" "$work/provider.ll" -o "$work/provider.bc"
+				run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider-llvm.o"
+				provider_object="$work/provider-llvm.o"
+			fi
 			combine "$work/control.o"; run execute
 			printf 'PASS LLVM stack preparation: O%s %s at 2/4/10 threads and OOM\n' "$level" "$mode"
 		done
 	fi
 done
+if [ "$mode" = owned ]; then provider_object="$work/provider.o"; fi
 cp "$work/caller.c" "$work/positive-caller.c"
 run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing bootstrap query" unless s.sub!("ret 1536","budget:uint64=1536; ret budget"); File.write(p,s)' "$work/stdlib/runtime/native_amd64_contracts.meh"
 run native; combine "$work/runtime.o"; run execute
@@ -112,6 +165,25 @@ if native > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
 grep -F 'stack preparation requires supported frame roots' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
 cmp "$work/expected" "$work/runtime.o"
 rm "$work/stdlib/runtime/unsupported_record.meh"
+if [ "$mode" = owned ]; then
+	# Generated growth calls must not legitimise a mismatched or untrusted
+	# source declaration sharing their assembly symbol.
+	for contract in result narrow source; do
+		cp "$work/saved-runtime.meh" "$work/stdlib/runtime/runtime.meh"
+		cp "$work/saved-wrapper.meh" "$work/wrapper/main.meh"
+		case "$contract" in
+		 result) printf '\nextern fn meh_morestack(request:uint64) uint64\n' >> "$work/stdlib/runtime/runtime.meh";;
+		 narrow) printf '\nextern fn meh_morestack(request:uint32)\n' >> "$work/stdlib/runtime/runtime.meh";;
+		 source) printf '\nextern fn meh_morestack(request:uint64)\n' >> "$work/wrapper/main.meh";;
+		esac
+		printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
+		if native > "$work/rejected.log" 2>&1; then printf 'Unverified growth declaration accepted\n' >&2; exit 1; fi
+		grep -F 'unsupported callback meh_morestack' "$work/rejected.log" >/dev/null || { cat "$work/rejected.log"; exit 1; }
+		cmp "$work/expected" "$work/runtime.o"
+	done
+	cp "$work/saved-runtime.meh" "$work/stdlib/runtime/runtime.meh"
+	cp "$work/saved-wrapper.meh" "$work/wrapper/main.meh"
+fi
 printf '#define OMIT_OOM 1\n' > "$work/caller.c"; cat "$work/positive-caller.c" >> "$work/caller.c"
 for contract in missing incompatible; do
 	cp "$stdlib/runtime/native_amd64_contracts.meh" "$work/stdlib/runtime/native_amd64_contracts.meh"
