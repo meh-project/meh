@@ -182,7 +182,7 @@ done
 # poison controls; LLVM's independent C controls use a stationary host stack.
 mkdir "$work/raw-recursive"
 
-run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_recursive_policy.inc" "$work/raw-recursive.c"
+run ruby -e 'source=File.read(ARGV[0]); marker="static int64_t expected("; abort "missing policy boundary" unless source.include?(marker); policy=source.split(marker,2)[0]; abort "missing poison byte" unless policy.sub!("0xA5","0x5A"); abort "missing retired-stack cleanup" unless policy.sub!("free(active);","retired_stacks[migrations]=active;"); abort "missing headroom" unless policy.sub!("limit = moved - 2048;","limit = moved - reserve - 2048;"); File.write(ARGV[3],"#define RAW_NUMERIC_TUPLE_CONTROL 1\n"+File.read(ARGV[1])+"static void *retired_stacks[128];\n"+policy+File.read(ARGV[2]))' "$fixture/recursive_policy.c" "$work/root_layout.h" "$fixture/raw_recursive_policy.inc" "$work/raw-recursive.c"
 run ruby -e 'source=File.read(ARGV[0]); marker=".text\n.globl migrateRaw"; abort "missing raw support boundary" unless source.include?(marker); File.write(ARGV[1],source.split(marker,2)[0])' "$work/raw-operands.s" "$work/raw-recursive.s"
 for symbol in meh_morestack meh_relocate_address meh_current_fp; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/raw-recursive.s"
@@ -197,12 +197,12 @@ cat "$work/raw-recursive.c" >> "$work/raw-recursive-host.c"
 # Large frames also carry all FP register lanes and a stack-passed FP argument.
 for frame in bounded large frame-addresses; do
  recursive_stdlib="$stdlib"; recursive_driver="$work/raw-recursive.c"; recursive_host="$work/raw-recursive-host.c"
- recursive_source="$work/raw-recursive/main.meh"; missing_pointers=6
- recursive_exports=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias
+ recursive_source="$work/raw-recursive/main.meh"; missing_pointers=7
+ recursive_exports=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias,mehfn.RawNumericTuple
+ cat "$fixture/raw_recursive.meh" "$fixture/raw_numeric_tuple.meh" > "$work/raw-recursive/main.meh"
  if [ "$frame" = large ]; then
-  run ruby "$fixture/large_raw_source.rb" "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
- else
-  cp "$fixture/raw_recursive.meh" "$work/raw-recursive/main.meh"
+  run ruby "$fixture/large_raw_source.rb" "$work/raw-recursive/main.meh" "$work/raw-recursive/large.meh"
+  mv "$work/raw-recursive/large.meh" "$work/raw-recursive/main.meh"
  fi
  if [ "$frame" = frame-addresses ]; then
   cp -R "$stdlib" "$work/frame-stdlib"
@@ -211,7 +211,7 @@ for frame in bounded large frame-addresses; do
   cat "$fixture/frame_address_runtime.meh" >> "$work/frame-stdlib/runtime/runtime.meh"
   printf '@inc runtime\n' >> "$work/raw-recursive/main.meh"
   cat "$fixture/frame_address_calls.meh" >> "$work/raw-recursive/main.meh"
-  recursive_stdlib="$work/frame-stdlib"; missing_pointers=7
+  recursive_stdlib="$work/frame-stdlib"; missing_pointers=8
   printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-driver.c"
   cat "$work/raw-recursive.c" >> "$work/frame-driver.c"; recursive_driver="$work/frame-driver.c"
   printf '#define RAW_FRAME_ADDRESS_CONTROL 1\n' > "$work/frame-host.c"

@@ -2,11 +2,12 @@ require 'fileutils'
 source = File.read(ARGV.fetch(0))
 output = ARGV.fetch(1)
 FileUtils.mkdir_p(output)
-locals = (0...96).map { |i| "word#{i}=bait+uint64(#{i})" }.join(';')
-checksum = (0...96).map { |i| "(word#{i}-bait)" }.join('+')
+parameters = (0...25).map { |i| "p#{i}:uint64" }.join(',')
+values = (0...25).map { |i| "uint64(rawLoad64(p#{i},0))" }.join('+')
+arguments = Array.new(25, 'p').join(',')
 cases = {
-	'large' => ["fn LargeMixed(n:int64,bait:uint64) uint64 { #{locals}; if n<=0 { ret bait }; result=LargeMixed(n-1,bait); if #{checksum}!=4560 { ret 0 }; ret result }",
-		'mixed frame exceeds bounded entry margin'],
+	'large' => ["@unsafe fn WideMixed(#{parameters}) uint64 { ret #{values} }\n@unsafe fn WideMixedCaller() uint64 { p=runtime.CurrentFrame(); ret WideMixed(#{arguments}) }",
+		'mixed entry roots exceed bounded entry margin'],
 	'address' => ['struct MixedCell { value:int64 }
 @unsafe fn AddressMixed(n:int64) int64 { value=new MixedCell{value:7}; p=rawAddr(value); if n<=0 { ret int64(rawLoad64(p,0)) }; ret AddressMixed(n-1) }',
 		'unsupported mixed address/callback expression'],
