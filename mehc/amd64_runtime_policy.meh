@@ -1,0 +1,115 @@
+@mod mehc
+@inc compiler
+@inc syntax
+
+extend class AMD64ScalarModule
+{
+	// Apply build policy after analysis, before any native layout or call-graph
+	// planning. Bound identities, rather than spellings, distinguish constants
+	// from parameters and locals with the same name.
+	fn prepareRuntimePolicy(o:BuildOptions) bool
+	{
+		a=self.analyser
+		for key,declaration=a.constNodes
+		{
+			if declaration==nil or a.constModules[key]!="runtime" or !compiler.RuntimePolicySource(declaration.source,a.runtimeSourcePath) { continue }
+			replacement=nativeRuntimeConstant(declaration,"runtime",a.runtimeSourcePath,o)
+			if replacement==declaration { continue }
+			info=a.consts[key]; literal=replacement.parts[0]
+			if info==nil or info.typ==nil { ret false }
+			t=info.typ
+			if t.nullable or t.ownership!="" or (literal.kind==syntax.N.BoolLit and t.kind!=compiler.TK.Bool) or
+				(literal.kind==syntax.N.IntLit and (t.kind!=compiler.TK.Int or t.width!=64)) { ret false }
+			entry=new compiler.ScalarExpressionType; entry.node=literal; entry.typ=t
+			a.scalarExpressionTypes.types[amd64RecordAddressKey(literal)]=entry
+			a.constNodes[key]=replacement
+		}
+		visited=new(map[uint64]bool)
+		for _,node=a.functionNodes
+		{
+			if node!=nil and compiler.RuntimePolicySource(node.source,a.runtimeSourcePath) { self.pruneRuntimePolicyNode(node,visited) }
+		}
+		for _,methods=a.methodNodes
+		{
+			for node=methods
+			{
+				if compiler.RuntimePolicySource(node.source,a.runtimeSourcePath) { self.pruneRuntimePolicyNode(node,visited) }
+			}
+		}
+		ret true
+	}
+
+	fn runtimePolicyBoolean(n:syntax.Node,active:map[string]bool) int64
+	{
+		if n==nil { ret -1 }
+		if n.kind==syntax.N.BoolLit { if n.value!=0 { ret 1 }; ret 0 }
+		if n.boundConstant!=""
+		{
+			key=n.boundConstant; info=self.analyser.consts[key]; declaration=self.analyser.constNodes[key]
+			if active[key] or info==nil or info.typ.kind!=compiler.TK.Bool or declaration==nil or len(declaration.parts)!=1 { ret -1 }
+			active[key]=true; value=self.runtimePolicyBoolean(declaration.parts[0],active); delete(active,key); ret value
+		}
+		if n.kind==syntax.N.Group and len(n.parts)==1 { ret self.runtimePolicyBoolean(n.parts[0],active) }
+		if n.kind==syntax.N.Unary and n.text=="!" and len(n.parts)==1
+		{ value=self.runtimePolicyBoolean(n.parts[0],active); if value>=0 { ret 1-value }; ret -1 }
+		if n.kind==syntax.N.Binary and len(n.parts)==2 and (n.text=="and" or n.text=="or")
+		{
+			left=self.runtimePolicyBoolean(n.parts[0],active)
+			// An unknown left operand may have effects, even with a known right.
+			if left<0 { ret -1 }
+			if n.text=="and" and left==0 { ret 0 }
+			if n.text=="or" and left==1 { ret 1 }
+			ret self.runtimePolicyBoolean(n.parts[1],active)
+		}
+		ret -1
+	}
+
+	fn pruneRuntimePolicyNode(n:syntax.Node,visited:map[uint64]bool)
+	{
+		key=amd64RecordAddressKey(n); if visited[key] { ret }; visited[key]=true
+		value=self.runtimePolicyBoolean(n,new(map[string]bool))
+		if value>=0 and n.kind!=syntax.N.BoolLit
+		{
+			n.kind=syntax.N.BoolLit; n.value=value; n.text="false"; if value!=0 { n.text="true" }
+			n.boundConstant=""; n.boundGlobal=""; n.boundEnum=""
+			n.parts=nil; n.extra=nil; n.more=nil; n.tail=nil; ret
+		}
+		n.parts=self.pruneRuntimePolicyList(n.parts,visited)
+		if n.kind==syntax.N.If and len(n.parts)==1 and n.parts[0].kind==syntax.N.BoolLit
+		{
+			if n.parts[0].value!=0 { n.more=nil } else { n.extra=nil }
+		}
+		n.extra=self.pruneRuntimePolicyList(n.extra,visited)
+		n.more=self.pruneRuntimePolicyList(n.more,visited)
+		n.tail=self.pruneRuntimePolicyList(n.tail,visited)
+	}
+
+	fn pruneRuntimePolicyList(nodes:[]syntax.Node,visited:map[uint64]bool) []syntax.Node
+	{
+		result=new([]syntax.Node)
+		for node=nodes
+		{
+			self.pruneRuntimePolicyNode(node,visited); append(result,node)
+			if amd64RuntimePolicyTerminal(node) { break }
+		}
+		ret result
+	}
+}
+
+fn amd64RuntimePolicyTerminal(n:syntax.Node) bool
+{
+	if n.kind==syntax.N.Return or n.kind==syntax.N.Break or n.kind==syntax.N.Continue { ret true }
+	if n.kind==syntax.N.Block and !n.flag { ret amd64RuntimePolicyListTerminal(n.parts) }
+	if n.kind!=syntax.N.If or len(n.parts)!=1 { ret false }
+	if n.parts[0].kind==syntax.N.BoolLit
+	{
+		if n.parts[0].value!=0 { ret amd64RuntimePolicyListTerminal(n.extra) }
+		ret amd64RuntimePolicyListTerminal(n.more)
+	}
+	ret amd64RuntimePolicyListTerminal(n.extra) and amd64RuntimePolicyListTerminal(n.more)
+}
+
+fn amd64RuntimePolicyListTerminal(nodes:[]syntax.Node) bool
+{
+	ret len(nodes)>0 and amd64RuntimePolicyTerminal(nodes[len(nodes)-1])
+}
