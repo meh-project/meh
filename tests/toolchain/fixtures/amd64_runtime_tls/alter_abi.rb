@@ -2,6 +2,7 @@ path, original, replacement, conversion = ARGV
 source = File.read(path)
 abort 'missing leaf declaration' unless source.sub!(original, replacement)
 casts = {
+  'profile-interval' => ['meh_profile_install(interval)', 'meh_profile_install(int32(interval))'],
   'crc-length' => ['meh_crc32_ieee_native(data,length)', 'meh_crc32_ieee_native(data,int32(length))'],
   'crc-seed' => ['meh_crc32_ieee_update_native(data,length,crc)', 'meh_crc32_ieee_update_native(data,length,uint64(crc))'],
   'crc-native-result' => ['ret meh_crc32_ieee_native(data,length)', 'ret int64(meh_crc32_ieee_native(data,length))'],

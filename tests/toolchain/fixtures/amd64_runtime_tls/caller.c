@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <ucontext.h>
 
+static int check_profile(unsigned count);
+
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
 #endif
@@ -384,6 +386,7 @@ int main(void) {
 	const unsigned counts[]={2,4,10};
 	for(unsigned index=0;index<sizeof counts/sizeof counts[0];++index) {
 		unsigned count=counts[index]; pthread_t threads[10];
+		if(check_profile(count)) { fprintf(stderr,"profiling controls failed at %u threads\n",count); return 1; }
 		for(int direct=0;direct<=1;++direct) if(check_sync(count,direct)) return 1;
 		if(pthread_barrier_init(&barrier,NULL,count)) return 1;
 		for(unsigned i=0;i<count;++i) if(pthread_create(&threads[i],NULL,run,(void *)(uintptr_t)(i+1))) return 1;
