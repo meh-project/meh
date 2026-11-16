@@ -26,9 +26,11 @@ cp "$frames/signal_context_abi.meh" "$work/stdlib/runtime/signal_context_abi.meh
 # Preserve the production layout and leaf instruction sequences. No C
 # semantic wrappers implement the accessors or adapt their public word ABI.
 awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
-for symbol in meh_native_mutex_lock meh_native_mutex_unlock meh_native_cond_signal meh_native_cond_broadcast meh_native_cond_wait meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_tls_stack_limit_set meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns meh_memmove_bytes meh_memzero_bytes meh_current_fp meh_relocate_address meh_coro_context_sp meh_ctx_prepare meh_uc_sp meh_uc_fp meh_uc_set_sp meh_uc_set_fp meh_uc_set_stack_limit meh_relocate_frame_chain meh_relocate_context meh_coro_bootstrap_address meh_coro_worker_thread_address meh_coro_bootstrap meh_coro_worker_thread_trampoline; do
+for symbol in strlen meh_native_mutex_lock meh_native_mutex_unlock meh_native_cond_signal meh_native_cond_broadcast meh_native_cond_wait meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_tls_stack_limit_set meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns meh_memmove_bytes meh_memzero_bytes meh_current_fp meh_relocate_address meh_coro_context_sp meh_ctx_prepare meh_uc_sp meh_uc_fp meh_uc_set_sp meh_uc_set_fp meh_uc_set_stack_limit meh_relocate_frame_chain meh_relocate_context meh_coro_bootstrap_address meh_coro_worker_thread_address meh_coro_bootstrap meh_coro_worker_thread_trampoline; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
+cat "$stdlib/runtime/asm/profile_linux_x86_64.s" >> "$work/support.s"
+printf "\n.globl control_profile_signal\n.set control_profile_signal,.Lmeh_profile_signal\n" >> "$work/support.s"
 cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
 cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/support.s"
 for kind in native update available; do cat "$stdlib/runtime/asm/crc32_${kind}_linux_x86_64.s" >> "$work/support.s"; done
@@ -38,7 +40,7 @@ margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root
 [ -n "$margin" ] || { printf 'Missing native callback margin\n' >&2; exit 1; }
 printf '#define CALLBACK_MARGIN %s\n' "$margin" > "$work/caller.c"
 run ruby -e 'source=File.read(ARGV[0]); names={"EXEC_SIZE"=>"Size","STACK_OFFSET"=>"StackOffset","RESERVATION_OFFSET"=>"ReservationOffset","COMMITTED_OFFSET"=>"CommittedOffset","FLAG_OFFSET"=>"ArenaOffset","USABLE_OFFSET"=>"UsableOffset","GUARD_OFFSET"=>"GuardOffset","SCRUB_OFFSET"=>"ScrubOffset"}; File.open(ARGV[1],"a") {|f| names.each {|macro,name| value=source[/^const CoroExec#{name}:int64 = (\d+)$/,1] or abort "missing arena #{name}"; f.puts "#define ARENA_#{macro} #{value}"}}' "$stdlib/runtime/syscall_linux_x86_64.meh" "$work/caller.c"
-cat "$fixture/caller.c" >> "$work/caller.c"
+cat "$fixture/caller.c" "$fixture/profile.c" >> "$work/caller.c"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -77,6 +79,12 @@ while IFS='|' read -r original replacement conversion; do
  run ruby "$fixture/alter_abi.rb" "$work/stdlib/runtime/runtime.meh" "$original" "$replacement" "$conversion"
  reject
 done <<'DECLARATIONS'
+extern fn strlen(value:uint64) uint64|extern fn strlen(value:uint64) int64
+extern fn strlen(value:uint64) uint64|extern fn strlen(value:uint64) uint32
+extern fn strlen(value:uint64) uint64|extern fn strlen(value:uint32) uint64|cstring-value
+extern fn meh_profile_install(interval:int64) int64|extern fn meh_profile_install(interval:int64) uint64
+extern fn meh_profile_install(interval:int64) int64|extern fn meh_profile_install(interval:int32) int64|profile-interval
+extern fn meh_profile_disable()|extern fn meh_profile_disable() uint64
 extern fn meh_native_mutex_lock(mutex:uint64)|extern fn meh_native_mutex_lock(mutex:uint64) uint64
 extern fn meh_native_mutex_unlock(mutex:uint64)|extern fn meh_native_mutex_unlock(mutex:uint64) int64
 extern fn meh_native_cond_signal(condition:uint64)|extern fn meh_native_cond_signal(condition:uint64) uint64
@@ -211,6 +219,12 @@ for symbol in meh_native_mutex_lock meh_native_mutex_unlock meh_native_cond_sign
 done
 printf 'extern fn meh_native_cond_wait(condition:uint64,mutex:uint64)\nfn Sync(n:int64) { if n<=0 { meh_native_cond_wait(0,0); ret }; Sync(n-1) }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_profile_install(interval:int64) int64\nfn Profile(n:int64) int64 { if n<=0 { ret meh_profile_install(0) }; ret Profile(n-1) }\n' > "$work/source/main.meh"
+reject
+printf 'extern fn meh_profile_disable()\nfn Profile(n:int64) { if n<=0 { meh_profile_disable(); ret }; Profile(n-1) }\n' > "$work/source/main.meh"
+reject
+printf 'extern fn strlen(value:uint64) uint64\nfn Length(n:int64,value:uint64) uint64 { if n<=0 { ret strlen(value) }; ret Length(n-1,value) }\n' > "$work/source/main.meh"
+reject
 cp "$fixture/main.meh" "$work/source/main.meh"
 # Freestanding references cannot import the reserved runtime module. Flatten
 # only its module boundary; retain every source body and direct TLS call.
@@ -219,7 +233,7 @@ cat "$fixture/runtime.meh" "$frames/context_sp_abi.meh" "$frames/signal_context_
 cat "$fixture/raw.meh" "$frames/frame_address_calls.meh" > "$work/reference/raw.meh"
 run ruby -e 'runtime=File.read(ARGV[0]).gsub(/^@mod runtime\n/,""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$work/reference/runtime.meh" "$fixture/main.meh" "$work/reference/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Sync,mehfn.Worker,mehfn.Coroutine,mehfn.Entry,mehfn.Crc,mehfn.CrcAvailable,mehfn.Context,mehfn.Signal,mehfn.SignalWrite,mehfn.SignalLimit,mehfn.Prepare,mehfn.Frames,mehfn.ContextMove,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Length,mehfn.Profile,mehfn.Sync,mehfn.Worker,mehfn.Coroutine,mehfn.Entry,mehfn.Crc,mehfn.CrcAvailable,mehfn.Context,mehfn.Signal,mehfn.SignalWrite,mehfn.SignalLimit,mehfn.Prepare,mehfn.Frames,mehfn.ContextMove,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do

@@ -15,6 +15,9 @@
 #include <stddef.h>
 #include <ucontext.h>
 
+static int check_profile(unsigned count);
+static void check_cstring(int64_t depth);
+
 #ifndef TLS_PREFIX
 #define TLS_PREFIX "tls."
 #endif
@@ -312,6 +315,7 @@ static void *run(void *argument) {
 		uint64_t observed=clock_value(n); int last=system_clock(&after);
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
 		check_memory(n);
+		check_cstring(n);
 		check_kernel(n);
 		check_crc(n);
 		check_context(n);
@@ -384,6 +388,7 @@ int main(void) {
 	const unsigned counts[]={2,4,10};
 	for(unsigned index=0;index<sizeof counts/sizeof counts[0];++index) {
 		unsigned count=counts[index]; pthread_t threads[10];
+		if(check_profile(count)) { fprintf(stderr,"profiling controls failed at %u threads\n",count); return 1; }
 		for(int direct=0;direct<=1;++direct) if(check_sync(count,direct)) return 1;
 		if(pthread_barrier_init(&barrier,NULL,count)) return 1;
 		for(unsigned i=0;i<count;++i) if(pthread_create(&threads[i],NULL,run,(void *)(uintptr_t)(i+1))) return 1;
