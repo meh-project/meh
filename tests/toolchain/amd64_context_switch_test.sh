@@ -6,7 +6,7 @@ stdlib=${2:-$root/stdlib}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler";; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib";; esac
 variant=${3:-scalar}
-case "$variant" in scalar|owned) ;; *) printf 'Unknown context variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in scalar|owned|borrowed|borrowed-errors) ;; *) printf 'Unknown context variant: %s\n' "$variant" >&2; exit 2;; esac
 fixture="$root/tests/toolchain/fixtures/amd64_context_switch"
 frames="$root/tests/toolchain/fixtures/morestack_migration"
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-context-switch.XXXXXX")
@@ -26,10 +26,12 @@ rm -rf "$work/stdlib/runtime"; mkdir "$work/stdlib/runtime"
 run ruby "$fixture/prepare.rb" "$stdlib" "$fixture" "$work" "$variant"
 run ruby "$frames/native_roots.rb" "$stdlib" "$work" resume
 provider_object=''
-if [ "$variant" = owned ]; then
-	run ruby "$frames/native_owned.rb" "$stdlib" "$work" false concat
+if [ "$variant" != scalar ]; then
+	extension=concat; case "$variant" in borrowed*) extension=borrowed;; esac
+	run ruby "$frames/native_owned.rb" "$stdlib" "$work" false "$extension"
 	run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop].each {|name| s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
 	cat "$work/root_layout.h" "$work/owned-layout.h" > "$work/caller.c"
+	case "$variant" in borrowed*) printf '#define BORROWED_CONTEXT_CONTROL 1\n' >> "$work/caller.c";; esac
 	run ruby -e 's=File.read(ARGV[0]); abort "missing provider boundary" unless s.sub!("/* OWNED_CONTEXT_PROVIDERS */",File.read(ARGV[1])); File.open(ARGV[2],"a") {|f| f.write(s)}' "$fixture/caller.c" "$fixture/owned.c" "$work/caller.c"
 else
 	cat "$work/root_layout.h" "$fixture/caller.c" > "$work/caller.c"
@@ -43,7 +45,7 @@ done
 for helper in Push Pop Resume; do
 	printf '\n.text\n.globl mehfn.coroRoots%s\nmehfn.coroRoots%s:\n jmp rootabi.Root%s\n' "$helper" "$helper" "$helper" >> "$work/base.s"
 done
-if [ "$variant" = owned ]; then
+if [ "$variant" != scalar ]; then
 	cat "$work/bridges.s" "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/base.s"
 fi
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/base.s"
@@ -68,7 +70,7 @@ execute() {
 	else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 run native "$work/rootabi/main.meh" "$work/rootabi.o"
-if [ "$variant" = owned ]; then run native "$work/provider/main.meh" "$work/provider.o"; provider_object="$work/provider.o"; fi
+if [ "$variant" != scalar ]; then run native "$work/provider/main.meh" "$work/provider.o"; provider_object="$work/provider.o"; fi
 for pipeline in legacy local registers; do
 	run native "$work/source/main.meh" "$work/switches.o"
 	for mode in native no-resume; do
@@ -117,7 +119,7 @@ cp "$fixture/main.meh" "$work/source/main.meh"
 cp "$work/runtime-original.meh" "$work/stdlib/runtime/runtime.meh"
 # The LLVM controls execute the same bridges and live-value programme on
 # stationary coroutine stacks. Native controls additionally copy/poison them.
-if [ "$variant" = owned ]; then
+if [ "$variant" != scalar ]; then
 	mkdir "$work/reference-project"
 	cp "$root"/mehc/*.meh "$work/reference-project/"
 	cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/reference-project/"
@@ -126,7 +128,7 @@ if [ "$variant" = owned ]; then
 	run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 	run "$work/reference" "$work/reference.meh" "$stdlib" "$work/control.ll"
 	run "$work/reference" "$work/provider/main.meh" "$stdlib" "$work/provider.ll" provider
-	provider_roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish
+	provider_roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BytesSetlen,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish
 	run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify "--internalize-public-api-list=$provider_roots" "$work/provider.ll" -o "$work/provider-base.bc"
 else
 	run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
@@ -136,7 +138,7 @@ for level in 0 2; do
 	passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
 	run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
 	run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/control.o"
-	if [ "$variant" = owned ]; then
+	if [ "$variant" != scalar ]; then
 		run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/provider-base.bc" -o "$work/provider.bc"
 		run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/provider.bc" -o "$work/provider-llvm.o"
 		provider_object="$work/provider-llvm.o"

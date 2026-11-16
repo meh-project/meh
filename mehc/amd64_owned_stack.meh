@@ -14,7 +14,7 @@ extend class AMD64ScalarModule
 		// paths and returns stable heap handles, never movable frame addresses.
 		// String comparison and concatenation consume stable heap addresses;
 		// concatenation allocates through the same callback-frame provider.
-		for name=["classAlloc","retain","release","runtimeRawAlloc","runtimeRawFree","runtimeStartupArgv","weakNil","weakStore","weakClear","nilDeref","listBounds","listNew","listGrow","listRetain","listRelease","strRetain","strRelease","strCmp","strConcat"]
+		for name=["classAlloc","retain","release","runtimeRawAlloc","runtimeRawFree","runtimeStartupArgv","weakNil","weakStore","weakClear","nilDeref","listBounds","listNew","listGrow","listRetain","listRelease","strRetain","strRelease","strCmp","strConcat","bytesNew","bytesGrow","bytesAppend","bytesRelease","bytesSetlen"]
 		{ if symbol=="mehfn."+name { ret true } }; ret false
 	}
 	fn heapLifecycleReceiver(f:AMD64ScalarFunction,index:int64) bool
@@ -30,19 +30,36 @@ extend class AMD64ScalarModule
 		if amd64LeafType(t) { ret true }
 		if t==nil or (t.ownership!="" and t.ownership!="take:") { ret false }
 		if t.kind==compiler.TK.List or t.kind==compiler.TK.Str { ret true }
+		// Hosted errors share the string header and its retain/release ABI.
+		if t.kind==compiler.TK.Err { ret self.hostedRuntime }
 		if t.kind!=compiler.TK.Struct { ret false }
 		info=self.analyser.structs[t.name]; ret info!=nil and info.isClass and !info.isUnion and !info.isVariant
 	}
+	// These handles point to heap headers even when borrowed. Their owners stay
+	// alive in caller frames; copying the stack must neither relocate nor retain
+	// them. Value records can instead point into a frame and need precise roots.
+	fn recursiveHeapHandle(t:compiler.SType) bool
+	{
+		if !self.managedRuntime() or t==nil { ret false }
+		if t.kind==compiler.TK.List or t.kind==compiler.TK.Str { ret true }
+		if t.kind==compiler.TK.Err { ret self.hostedRuntime }
+		if t.kind!=compiler.TK.Struct { ret false }
+		info=self.analyser.structs[t.name]; ret info!=nil and info.isClass and !info.isUnion and !info.isVariant
+	}
+	fn recursiveParameterType(t:compiler.SType) bool
+	{ ret self.ownedRecursiveType(t) or (t!=nil and t.ownership=="borrow:" and self.recursiveHeapHandle(t)) }
 	fn rejectOwnedFrame(reason:string) bool
 	{ self.ownedStackRejection=reason; ret false }
-	// Ordinary/take handles transfer ownership of stable heap storage. Explicit
-	// borrows, raw/addressable expressions and foreign callback paths still need
-	// precise roots. The provider contract covers allocator callback frames.
+	// Borrowed heap parameters rely on their callers' owners. Borrowed results,
+	// frame addresses and foreign callbacks still need separate contracts.
+	// The provider contract covers allocator callback frames.
 	fn ownedRecursiveFrames() bool
 	{
 		self.ownedStackRejection=""
 		for symbol=self.entrySymbols { if !self.ownedCallbackProvider(symbol) { ret self.rejectOwnedFrame("unsupported callback "+symbol) } }
-		for name,t=self.globals { if !amd64LeafType(t) { ret self.rejectOwnedFrame("unsupported global "+name) } }
+		// Managed globals hold stable heap handles outside the copied stack.
+		// Apply the same ownership/type contract as ordinary frame handles.
+		for name,t=self.globals { if !self.ownedRecursiveType(t) { ret self.rejectOwnedFrame("unsupported global "+name) } }
 		for f=self.order
 		{
 			if f.stackBytes>stackCheckMargin-48 { ret self.rejectOwnedFrame(f.key+": frame "+f.stackBytes.str()+" exceeds "+(stackCheckMargin-48).str()+" bytes") }
@@ -50,7 +67,7 @@ extend class AMD64ScalarModule
 			if f.provider==""
 			{
 				if f.sig.unsafe or self.rootUnsafeNode(f.node) { ret self.rejectOwnedFrame(f.key+": unsafe/raw memory operations") }
-				for index,t=f.sig.params { if !self.ownedRecursiveType(t) and !self.heapLifecycleReceiver(f,index) { ret self.rejectOwnedFrame(f.key+": unsupported parameter "+index.str()+" ("+t.name+" "+t.ownership+")") } }
+				for index,t=f.sig.params { if !self.recursiveParameterType(t) and !self.heapLifecycleReceiver(f,index) { ret self.rejectOwnedFrame(f.key+": unsupported parameter "+index.str()+" ("+t.name+" "+t.ownership+")") } }
 				for t=f.sig.results { if !self.ownedRecursiveType(t) { ret self.rejectOwnedFrame(f.key+": unsupported result ("+t.name+" "+t.ownership+")") } }
 			}
 			for op=f.operations
@@ -71,7 +88,7 @@ extend class AMD64ScalarModule
 	{
 		if f.runtimeContractLeaf { ret true }
 		if rooted and f.rawRootMaintenance { ret true }
-		provider=f.provider!=""; homes=amd64ReservedHomeWords(f); entry=f.prologueEnd
+		provider=f.provider!="" and f.provider!="recordExport"; homes=amd64ReservedHomeWords(f); entry=f.prologueEnd
 		if rooted and f.rawRootBody!=0 { entry=f.rawRootBody; homes=f.rawRootHomes }
 		code=new AMD64LeafCode(self.analyser.scalarExpressionTypes); code.module=self; code.currentFunction=f
 		code.operations=new([]AMD64Operation); code.source=f.node.source; code.line=f.node.line

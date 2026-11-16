@@ -69,6 +69,7 @@ static void check_case(int64_t depth) {
 	put(coro,0,(uintptr_t)exec); put(coro,272,top-32); put(coro,280,(uint64_t)depth);
 #ifdef OWNED_CONTEXT_CONTROL
 	struct allocations *allocations=calloc(1,sizeof *allocations); if(!allocations) _Exit(74);
+	unsigned suspended_frees=0;
 	put(coro,288,(uintptr_t)allocations);
 #endif
 	meh_ctx_prepare((uintptr_t)exec,(uintptr_t)coro,top,meh_coro_bootstrap_address(),base+4096);
@@ -86,7 +87,11 @@ static void check_case(int64_t depth) {
 			fail("wrong suspend/resume or host TLS restoration"); break;
 		}
 #ifdef OWNED_CONTEXT_CONTROL
-		if(phase<3 && (get(coro,296) || !allocations->count || allocations->freed))
+		if(phase==1) suspended_frees=allocations->freed;
+#ifndef BORROWED_CONTEXT_CONTROL
+		if(suspended_frees) fail("owned values released before suspension");
+#endif
+		if(phase<3 && (get(coro,296) || allocations->count==allocations->freed || allocations->freed!=suspended_frees))
 			fail("owned values released while suspended");
 #endif
 #ifndef LLVM_CONTROL
