@@ -94,7 +94,14 @@ uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
 #ifdef FRAME_ROOTS_CONTROL
 	moving_cell = moving_top - 32;
 #endif
+	// Owned callbacks can reserve different frame sizes. Keep the same
+	// pressure-test slack beyond their requested headroom, as production
+	// growth does, rather than consuming that slack with the frame itself.
+#ifdef OWNED_STACK_CONTROL
+	limit = moved - reserve - 2048;
+#else
 	limit = moved - 2048;
+#endif
 	if (++migrations > 128) fail("excessive migrations");
 	return moved;
 }
