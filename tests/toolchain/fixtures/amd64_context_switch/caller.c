@@ -28,6 +28,7 @@ static void fail(const char *message) { fprintf(stderr,"context switching: %s\n"
 void meh_morestack(uint64_t reserve) { (void)reserve; fputs("unexpected context-control growth\n",stderr); _Exit(73); }
 static void put(unsigned char *p,size_t offset,uint64_t value) { memcpy(p+offset,&value,8); }
 static uint64_t get(const unsigned char *p,size_t offset) { uint64_t value; memcpy(&value,p+offset,8); return value; }
+/* OWNED_CONTEXT_PROVIDERS */
 #ifndef LLVM_CONTROL
 static unsigned chain_length(uintptr_t head,uintptr_t base,uintptr_t top) {
 	unsigned count=0;
@@ -66,6 +67,10 @@ static void check_case(int64_t depth) {
 	if(!stack) { fail("stack allocation"); return; }
 	uintptr_t base=(uintptr_t)stack,top=base+size;
 	put(coro,0,(uintptr_t)exec); put(coro,272,top-32); put(coro,280,(uint64_t)depth);
+#ifdef OWNED_CONTEXT_CONTROL
+	struct allocations *allocations=calloc(1,sizeof *allocations); if(!allocations) _Exit(74);
+	put(coro,288,(uintptr_t)allocations);
+#endif
 	meh_ctx_prepare((uintptr_t)exec,(uintptr_t)coro,top,meh_coro_bootstrap_address(),base+4096);
 	for(unsigned phase=1;phase<=3;++phase) {
 		// Execute the production scheduler's per-run reset on the host stack.
@@ -80,6 +85,10 @@ static void check_case(int64_t depth) {
 		if(meh_tls_coro_get() || meh_tls_stack_limit_get() || get(coro,256)!=phase) {
 			fail("wrong suspend/resume or host TLS restoration"); break;
 		}
+#ifdef OWNED_CONTEXT_CONTROL
+		if(phase<3 && (get(coro,296) || !allocations->count || allocations->freed))
+			fail("owned values released while suspended");
+#endif
 #ifndef LLVM_CONTROL
 		uintptr_t head=get(exec,ROOT_OFFSET);
 		if(phase<3 && chain_length(head,base,top)<2) {
@@ -100,6 +109,13 @@ static void check_case(int64_t depth) {
 #endif
 	}
 	if(get(coro,264)!=11+127*(uint64_t)(depth+1)) fail("wrong live GP/FP/stack argument or relocated frame address");
+#ifdef OWNED_CONTEXT_CONTROL
+	if(get(coro,296)!=(uint64_t)(depth+1) || get(coro,304)) fail("wrong owned destruction count or payload");
+	if(!allocations->count || allocations->freed!=allocations->count) fail("owned context leaked allocations");
+	if(get(coro,OWNED_CLEANUP_OFFSET)) fail("owned context left teardown registrations");
+	for(unsigned i=0;i<allocations->count;++i) free(allocations->blocks[i].pointer);
+	free(allocations);
+#endif
 	free(retired); free(stack);
 }
 static void *thread(void *unused) {
