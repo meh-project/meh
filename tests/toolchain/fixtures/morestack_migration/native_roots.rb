@@ -11,7 +11,9 @@ constants = {}
 end
 program = "extern fn meh_tls_coro_get() uint64\nextern fn meh_relocate_address(address:uint64,delta:int64) uint64\n"
 constants.each { |name, value| program << "const #{name}:int64=#{value}\n" }
-%w[Push Pop Relocate].each do |suffix|
+suffixes = %w[Push Pop Relocate]
+suffixes << 'Resume' if ARGV[2] == 'resume'
+suffixes.each do |suffix|
 	name = "coroRoots#{suffix}"
 	body = source[/^fn #{name}\(.*?^}/m] or abort "missing #{name}"
 	program << '@unsafe ' + body.sub("fn #{name}(", "fn Root#{suffix}(") + "\n"

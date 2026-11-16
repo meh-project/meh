@@ -69,7 +69,7 @@ cp "$fixture/main.meh" "$work/source/main.meh"
 reject() {
  printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
  if native "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unverified runtime leaf contract was accepted\n' >&2; exit 1; fi
- grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log" >&2; exit 1; }
+ grep -F "${1:-recursive calls require runtime stack growth}" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log" >&2; exit 1; }
  cmp "$work/expected.o" "$work/rejected.o"
 }
 while IFS='|' read -r original replacement conversion; do
@@ -154,7 +154,7 @@ cp "$fixture/main.meh" "$work/source/main.meh"
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
 run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing coroutine recursion" unless s.sub!("ret ReadCoroutine(n-1,value)","meh_tls_coro_set(value); ret ReadCoroutine(n-1,value)"); File.write(p,s)' "$work/stdlib/runtime/runtime.meh"
-reject
+reject 'coroutine context calls require the selected runtime bridge and exact word ABI'
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf 'extern fn meh_tls_worker_get() uint64\nfn Worker(n:int64) uint64 { if n<=0 { ret meh_tls_worker_get() }; ret Worker(n-1) }\n' > "$work/source/main.meh"
 reject
