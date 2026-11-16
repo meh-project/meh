@@ -14,9 +14,16 @@ extern void early(void) __asm__("mehfn.earlyGuard");
 extern int64_t branch(void) __asm__("mehfn.branchValue");
 extern bool disabled(void) __asm__("mehfn.disabledCalls");
 extern int64_t effects(bool) __asm__("mehfn.effects");
+extern uint64_t callback_frames(void) __asm__("mehfn.MehRuntimeAmd64CallbackFrames");
+extern int64_t owned_recur(void *,int64_t) __asm__("mehfn.OwnedRecur");
+void list_retain(uint64_t p) __asm__("mehfn.listRetain");
+void list_release(uint64_t p,uint64_t release_fn) __asm__("mehfn.listRelease");
+void list_retain(uint64_t p) { if(p) abort(); }
+void list_release(uint64_t p,uint64_t release_fn) { if(p || release_fn) abort(); }
 bool unavailablePolicyCall(void) { abort(); }
 /* These controls run on a stationary C stack. Growth is an unexpected call. */
-uintptr_t meh_stack_limit(void) { return 0; }
+static unsigned limit_reads;
+uintptr_t meh_stack_limit(void) { ++limit_reads; return 0; }
 void meh_morestack(void) { abort(); }
 
 int main(void)
@@ -25,6 +32,10 @@ int main(void)
 	assert(tracking()==EXPECTED_DIAGNOSTICS);
 #if EXPECTED_DIAGNOSTICS
 	assert(global_value() && user());
+	unsigned before=limit_reads;
+	assert(callback_frames()==EXPECTED_CALLBACK_MARGIN);
+	assert(limit_reads==before);
+	assert(owned_recur(NULL,4)==7);
 #endif
 	assert(workers()==EXPECTED_WORKERS);
 	assert(!race() && !shadow(false) && shadow(true));

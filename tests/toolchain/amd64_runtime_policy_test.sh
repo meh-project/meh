@@ -43,8 +43,14 @@ for mode in auto full; do
 	# Auto scalar objects do not yet admit hosted globals. Check their policy
 	# independently; exercise global initialisation and effects in full mode.
 	if [ "$mode" = full ]; then cp "$fixture/hosted.meh" "$work/stdlib/runtime/hosted.meh"; fi
+	if [ "$mode" = full ]; then
+		run ruby -e 's=File.read(ARGV[0]); query=s[/^fn MehRuntimeAmd64CallbackFrames\(\) uint64 \{[^\n]+\}$/] or abort "missing callback-frame query"; File.open(ARGV[1],"a") {|f| f.puts query}' "$stdlib/runtime/rc.meh" "$work/stdlib/runtime/hosted.meh"
+	fi
 	for workers in 0 4; do
 		printf '#define EXPECTED_DIAGNOSTICS %s\n#define EXPECTED_WORKERS %s\n' "$diagnostics" "$workers" > "$work/caller.c"
+		margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
+		[ -n "$margin" ] || { printf 'Missing native callback margin\n' >&2; exit 1; }
+		printf '#define EXPECTED_CALLBACK_MARGIN %s\n' "$margin" >> "$work/caller.c"
 		cat "$fixture/caller.c" >> "$work/caller.c"
 		for pipeline in legacy local registers; do
 			run env PATH="$work/deny:$PATH" LLVM_OPT="$work/deny/opt" LLVM_LLC="$work/deny/llc" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" "$mode" "$workers" native
@@ -55,7 +61,9 @@ for mode in auto full; do
 		done
 		if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
 			run env MEH_BACKEND=llvm "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/control.ll" "$mode" "$workers" llvm
-			run ruby -e 's=File.read(ARGV[0]); File.write(ARGV[1],s.gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "))' "$work/control.ll" "$work/public.ll"
+			# The small runtime fixture supplies its nil-list providers in C.
+			# Declare their production word ABIs for the extracted LLVM module.
+			run ruby -e 's=File.read(ARGV[0]).gsub(/^define internal (?=[^\n]*@mehfn\.)/,"define "); s+="\ndeclare void @mehfn.listRetain(i64)\ndeclare void @mehfn.listRelease(i64, i64)\n"; File.write(ARGV[1],s)' "$work/control.ll" "$work/public.ll"
 			for level in 0 2; do
 				passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
 				run "$AMD64_RAW_OPT" "--passes=$passes" "$work/public.ll" -o "$work/control.bc"
@@ -65,6 +73,14 @@ for mode in auto full; do
 			done
 		fi
 	done
+done
+for query in signature call frame; do
+	cp "$fixture/hosted.meh" "$work/stdlib/runtime/hosted.meh"
+	run ruby -e 'kind=ARGV[0]; body="fn MehRuntimeAmd64CallbackFrames() int64 { ret 768 }"; if kind=="call"; body="extern fn contractProbe() uint64\nfn MehRuntimeAmd64CallbackFrames() uint64 { ret contractProbe() }"; elsif kind=="frame"; names=(0...96).map {|i| "home#{i}"}; body="fn MehRuntimeAmd64CallbackFrames() uint64 {\n"+names.each_with_index.map {|n,i| "#{n}=#{i}"}.join("\n")+"\nret uint64("+names.join("+")+"-4560)+768\n}"; end; File.open(ARGV[1],"a") {|f| f.puts body}' "$query" "$work/stdlib/runtime/hosted.meh"
+	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
+	if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$work/driver" "$work/wrapper/main.meh" "$work/stdlib" "$work/runtime.o" full 0 native > "$work/rejected.log" 2>&1; then cat "$work/rejected.log"; exit 1; fi
+	grep -F 'callback-frame query requires a bounded non-calling uint64() runtime entry' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+	cmp "$work/expected" "$work/runtime.o"
 done
 rm -f "$work/stdlib/runtime/hosted.meh"
 # Zero workers and disabled instrumentation leave declared runtime defaults
