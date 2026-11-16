@@ -63,4 +63,18 @@ case "$(uname -s):$(uname -m)" in
 		;;
 esac
 
+case "$(uname -s):$(uname -m)" in
+	Darwin:*)
+		clang -arch x86_64 -O2 -std=c11 -Wall -Wextra -Werror \
+			"$root/tests/toolchain/fixtures/darwin_arm64_crc32/main.c" \
+			"$tmp/crc32_native_darwin_x86_64.o" "$tmp/crc32_update_darwin_x86_64.o" \
+			-o "$tmp/crc32-amd64-test"
+		if arch -x86_64 /usr/bin/true 2>/dev/null; then
+			arch -x86_64 "$tmp/crc32-amd64-test"
+		else
+			printf 'SKIP Darwin amd64 CRC execution: Intel host or Rosetta required\n'
+		fi
+		;;
+esac
+
 echo "darwin runtime assembly: x86_64 and arm64 sources compile and export required symbols"

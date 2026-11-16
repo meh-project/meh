@@ -2,27 +2,29 @@
 .globl meh_crc32_ieee_native
 meh_crc32_ieee_native:
 	testq %rsi, %rsi
-	je 2f
+	jle 3f
 	testq %rdi, %rdi
-	je 2f
+	je 3f
+	# SSE4.2 CRC32 computes Castagnoli, not the IEEE polynomial.
 	movl $-1, %eax
 1:
-	cmpq $8, %rsi
-	jb 3f
-	crc32q (%rdi), %rax
-	addq $8, %rdi
-	subq $8, %rsi
-	jmp 1b
-3:
-	testq %rsi, %rsi
-	je 4f
-	crc32b (%rdi), %eax
+	movzbl (%rdi), %ecx
+	xorl %ecx, %eax
+	movl $8, %ecx
+2:
+	movl %eax, %edx
+	andl $1, %edx
+	negl %edx
+	shrl $1, %eax
+	andl $0xedb88320, %edx
+	xorl %edx, %eax
+	decl %ecx
+	jnz 2b
 	incq %rdi
 	decq %rsi
-	jne 3b
-4:
+	jnz 1b
 	notl %eax
-	ret
-2:
+	retq
+3:
 	xorl %eax, %eax
-	ret
+	retq

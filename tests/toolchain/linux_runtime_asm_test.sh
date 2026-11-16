@@ -49,4 +49,15 @@ do
 	done
 done
 
+crc_source="$root/tests/toolchain/fixtures/darwin_arm64_crc32/main.c"
+if [ -n "${AMD64_RAW_RUNNER:-}" ]; then
+	"${AMD64_FREESTANDING_LD:-ld.lld}" -r "$tmp/crc32_native_linux_x86_64.o" "$tmp/crc32_update_linux_x86_64.o" -o "$tmp/crc32.o"
+	"$AMD64_RAW_RUNNER" "$tmp/crc32.o" "$crc_source"
+elif [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
+	"${CC:-cc}" -O2 -std=c11 -Wall -Wextra -Werror "$crc_source" "$tmp/crc32_native_linux_x86_64.o" "$tmp/crc32_update_linux_x86_64.o" -o "$tmp/crc32-test"
+	"$tmp/crc32-test"
+else
+	printf 'SKIP Linux amd64 CRC execution: Linux host or AMD64_RAW_RUNNER required\n'
+fi
+
 echo "linux runtime assembly: x86_64 and arm64 sources compile and export required symbols"

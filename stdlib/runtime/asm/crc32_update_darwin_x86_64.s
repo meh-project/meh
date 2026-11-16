@@ -1,11 +1,11 @@
 .text
 .globl _meh_crc32_ieee_update_native
 _meh_crc32_ieee_update_native:
+	movl %edx, %eax
 	testq %rsi, %rsi
-	je 4f
+	jle 4f
 	testq %rdi, %rdi
 	je 4f
-	movl %edx, %eax
 1:
 	movzbl (%rdi), %ecx
 	xorl %ecx, %eax
