@@ -23,7 +23,7 @@ cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 # Preserve the production layout and leaf instruction sequences. No C
 # semantic wrappers implement the accessors or adapt their public word ABI.
 awk '/^\.text$/ { exit } { print }' "$stdlib/runtime/asm/context_linux_x86_64.s" > "$work/support.s"
-for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns; do
+for symbol in meh_tls_worker_get meh_tls_worker_set meh_tls_coro_get meh_tls_coro_set meh_tls_stack_limit_get meh_stack_limit meh_native_page_size meh_native_processor_count meh_native_thread_id meh_tls_multiworker_transition meh_arena_assign meh_arena_clear meh_monotonic_ns meh_memmove_bytes meh_memzero_bytes; do
  awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END { if(!found) exit 1 }' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/support.s"
 done
 cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/support.s"
@@ -87,6 +87,8 @@ extern fn meh_arena_assign(exec:uint64,slot:uint64,stride:uint64)|extern fn meh_
 extern fn meh_arena_clear(exec:uint64)|extern fn meh_arena_clear(exec:uint64) uint64
 extern fn meh_monotonic_ns() uint64|extern fn meh_monotonic_ns() int64
 extern fn meh_monotonic_ns() uint64|extern fn meh_monotonic_ns() uint32
+extern fn meh_memmove_bytes(destination:uint64,source:uint64,count:uint64)|extern fn meh_memmove_bytes(destination:uint64,source:uint64,count:uint64) uint64
+extern fn meh_memzero_bytes(destination:uint64,count:uint64)|extern fn meh_memzero_bytes(destination:uint64,count:uint64) float64
 DECLARATIONS
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 printf '\nextern fn meh_tls_coro_set(value:uint64)\n' >> "$work/stdlib/runtime/runtime.meh"
@@ -101,13 +103,15 @@ printf 'extern fn meh_native_page_size() int64\nfn Query(n:int64) int64 { if n<=
 reject
 printf 'extern fn meh_arena_clear(exec:uint64)\nfn ArenaClear(n:int64,exec:uint64) { if n<=0 { meh_arena_clear(exec); ret }; ArenaClear(n-1,exec) }\n' > "$work/source/main.meh"
 reject
+printf 'extern fn meh_memzero_bytes(destination:uint64,count:uint64)\nfn Zero(n:int64,destination:uint64,count:uint64) { meh_memzero_bytes(destination,count); if n>0 { Zero(n-1,destination,count) } }\n' > "$work/source/main.meh"
+reject
 cp "$fixture/main.meh" "$work/source/main.meh"
 # Freestanding references cannot import the reserved runtime module. Flatten
 # only its module boundary; retain every source body and direct TLS call.
 mkdir "$work/reference"
 run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$fixture/runtime.meh" "$fixture/main.meh" "$fixture/raw.meh" "$work/reference/main.meh"
 run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock "$work/control.ll" -o "$work/control.bc"
+run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Worker,mehfn.Coroutine,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory "$work/control.ll" -o "$work/control.bc"
 printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
 cat "$work/caller.c" >> "$work/reference.c"
 for level in 0 2; do

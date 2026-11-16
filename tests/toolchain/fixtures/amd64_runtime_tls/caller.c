@@ -21,6 +21,7 @@ extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
 extern void arena_assign(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "ArenaAssign");
 extern void arena_clear(int64_t,uintptr_t) __asm__(TLS_PREFIX "ArenaClear");
 extern uint64_t clock_value(int64_t) __asm__(TLS_PREFIX "Clock");
+extern void memory_bytes(int64_t,uintptr_t,uintptr_t,uint64_t,_Bool) __asm__(TLS_PREFIX "Memory");
 #ifdef RAW_TLS_CONTROL
 extern uint64_t raw_worker(int64_t,uintptr_t,uint64_t) __asm__(TLS_PREFIX "RawWorker");
 #endif
@@ -55,6 +56,31 @@ static int system_clock(uint64_t *value) {
 	struct timespec now;
 	if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&now)) return 0;
 	*value=(uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec; return 1;
+}
+static void check_memory(int64_t depth) {
+	const size_t lengths[]={0,1,7,8,15,16,31,32,65,129};
+	// Forward/backward overlap, identical addresses, disjoint ranges and
+	// clearing all retain the untouched bytes on both sides of the range.
+	const size_t offsets[][2]={{32,40},{40,32},{32,32},{256,32},{32,0}};
+	for(unsigned mode=0;mode<sizeof offsets/sizeof offsets[0];++mode) {
+		for(unsigned item=0;item<sizeof lengths/sizeof lengths[0];++item) {
+			unsigned char actual[512],expected[sizeof actual];
+			for(size_t i=0;i<sizeof actual;++i) actual[i]=(unsigned char)(i*37+11);
+			memcpy(expected,actual,sizeof actual);
+			size_t count=lengths[item],destination=offsets[mode][0],source=offsets[mode][1];
+			for(int64_t i=0;i<=depth;++i) {
+				if(mode==4) memset(expected+destination,0,count);
+				else memmove(expected+destination,expected+source,count);
+			}
+			memory_bytes(depth,(uintptr_t)(actual+destination),(uintptr_t)(actual+source),count,mode==4);
+			if(memcmp(actual,expected,sizeof actual)) {
+				fprintf(stderr,"runtime byte operation mode=%u count=%zu depth=%lld\n",mode,count,(long long)depth);
+				atomic_fetch_add(&failures,1);
+			}
+		}
+	}
+	// The production ABI permits absent addresses for an empty range.
+	memory_bytes(depth,0,0,0,0); memory_bytes(depth,0,0,0,1);
 }
 static void *run(void *argument) {
 	uintptr_t id=(uintptr_t)argument;
@@ -100,6 +126,7 @@ static void *run(void *argument) {
 		uint64_t before=0,after=0; int first=system_clock(&before);
 		uint64_t observed=clock_value(n); int last=system_clock(&after);
 		if(first && last ? observed<before || observed>after : observed!=0) leaf_failure("monotonic clock",n);
+		check_memory(n);
 		if(meh_tls_worker_get()!=value || meh_tls_coro_get()!=context) atomic_fetch_add(&failures,1);
 #ifdef RAW_TLS_CONTROL
 		uintptr_t cell=11,address=(uintptr_t)&cell;
