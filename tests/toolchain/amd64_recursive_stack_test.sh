@@ -120,10 +120,8 @@ if [ "$rooted" = 1 ]; then
 			cat "$work/rejection.log" >&2; exit 1
 		fi
 	done <<'MEH'
-class Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) int64 { alias=node; if n<=0 { ret alias.value }; ret Recursive(n-1,node) }
-class Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) int64 { alias:borrow[Data]=node; if n<=0 { ret alias.value }; ret Recursive(n-1,alias)+alias.value }
-class Data { text:string } fn Recursive(n:int64,node:borrow[Data]) int64 { if n<=0 { ret len(node.text) }; ret Recursive(n-1,node) }
-class Data { value:int64 } @unsafe fn Recursive(n:int64,node:borrow[Data]) int64 { if n<=0 { ret node.value }; ret Recursive(n-1,node) }
+struct Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) int64 { if n<=0 { ret node.value }; ret Recursive(n-1,node) }
+class Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) borrow(node) Data { if n<=0 { ret node }; ret Recursive(n-1,node) }
 MEH
 	# The original homes fit the entry margin, but their precise root table
 	# does not. Reject that enlarged frame before writing an object.

@@ -106,6 +106,18 @@ void unused_resume(uint64_t x) { unavailable_callback(x); }
 void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
 void unused_any(uint64_t x) { unavailable_callback(x); }
+#ifdef OWNED_BORROW_CONTROL
+extern uint64_t BorrowedOwnerAlias(int64_t,struct owned_node *) __asm__(PREFIX "BorrowedOwnerAlias");
+extern uint64_t run_borrowed_alias(int64_t,uint64_t);
+uint64_t check_borrowed_alias(int64_t n,uint64_t bait) {
+ void *volatile frame=__builtin_frame_address(0); (void)frame;
+ struct owned_node node={INT32_MAX,7,bait,0,0};
+ uint64_t value=BorrowedOwnerAlias(n,&node);
+ if(value!=bait+14*(uint64_t)(n+1) || node.refs!=INT32_MAX || node.value!=7 || node.bits!=bait)
+  fail("borrowed C frame header or local aliases lost during migration");
+ return value;
+}
+#endif
 static void owned_controls(void) {
 #ifdef OWNED_MIXED_CONTROL
  /* The unsafe source captures a live parent frame, including when LLVM
@@ -160,6 +172,16 @@ static void owned_controls(void) {
   if(moving) value=run_owned(n,bait,mode,owned_string_address); else
 #endif
   value=RunOwned(n,bait,mode,owned_string_address);
+#ifdef OWNED_BORROW_CONTROL
+  if(mode==3) {
+   uint64_t aliased;
+#ifndef LLVM_CONTROL
+   if(moving) { limit=moving_top-2048; aliased=run_borrowed_alias(n+384,bait); } else
+#endif
+   aliased=check_borrowed_alias(n+384,bait);
+   if(aliased!=bait+14*(n+385)) fail("borrowed C alias result");
+  }
+#endif
   if(owned_argv_calls!=(mode==11 ? n+1 : 0) || owned_argv_sp) fail("argv provider call/return contract");
   uint64_t wanted=0;
   if(mode==3 || mode==4 || mode==19) wanted=(uint64_t)n*(n+1)/2+n+1;

@@ -62,6 +62,7 @@ for diagnostics in false true; do
  if [ "$variant" = ordinary-globals ]; then run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" concat; else run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"; fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
  if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-borrowed ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
  printf 'static void owned_controls(void);\n' >> "$work/driver.c"
@@ -69,6 +70,7 @@ for diagnostics in false true; do
  owned_controls();' "$fixture/recursive_policy.c" >> "$work/driver.c"
  cat "$fixture/owned_policy.inc" >> "$work/driver.c"
  cat "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
+ if [ "$variant" = ordinary-borrowed ]; then cat "$fixture/borrowed_probe.s" >> "$work/base.s"; fi
  awk '$0=="meh_morestack:" { found=1; print ".text\n.globl meh_morestack" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
  for symbol in meh_current_fp meh_relocate_address; do
   awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
@@ -138,6 +140,7 @@ for diagnostics in false true; do
   cat "$work/driver.c" >> "$work/reference.c"
   for part in reference provider; do
    roots=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.RunOwned,mehfn.OwnedDeaths,mehfn.OwnedMismatch
+   if [ "$variant" = ordinary-borrowed ] && [ "$part" = reference ]; then roots=$roots,mehfn.BorrowedOwnerAlias; fi
    if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
