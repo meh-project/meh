@@ -1,0 +1,343 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn collectionElement(collection:SType) SType
+	{
+		if collection.kind == TK.List
+		{
+			ret self.storedTypeFromName(listElementType(collection))
+		}
+		if collection.kind == TK.Chan
+		{
+			ret self.storedTypeFromName(chanElementType(collection))
+		}
+		if collection.kind == TK.Str
+		{
+			ret new SType(TK.Int, 32, "")
+		}
+		if collection.kind == TK.Set
+		{
+			ret self.storedTypeFromName(setElementType(collection))
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	fn analyseFor(n:syntax.Node)
+	{
+		beforeFlow = self.flowContinues
+		// Collection form: for x = list  (the list lives on the init's value).
+		if len(n.parts) == 1 and len(n.extra) == 0 and len(n.more) == 0 and n.parts[0].kind == syntax.N.VarDecl and len(n.parts[0].parts) > 0 and len(n.parts[0].extra) == 0
+		{
+			init = n.parts[0]
+			collection = self.analyseExpr(init.parts[0])
+			if collection.kind == TK.Map
+			{
+				self.error("a map for loop requires a key and value variable: for k,v=map")
+				ret
+			}
+			element = self.collectionElement(collection)
+			if element.kind == TK.Invalid
+			{
+				self.error("for over a collection requires a list, channel, string or set, got " + typeName(collection))
+				ret
+			}
+			self.pushScope()
+			loopValue = new VarInfo(element, false)
+			loopValue.declarationLine = init.line
+			loopValue.declarationSource = self.diagnosticPath()
+			self.declareVariable(init.text, loopValue)
+			self.recordScalarBinding(init,init.text)
+			if self.affineType(element) { loopValue.ownership = "borrowed" }
+			self.loopDepth = self.loopDepth + 1
+			self.analyseStatements(n.tail)
+			self.loopDepth = self.loopDepth - 1
+			self.popScope()
+			self.flowContinues = beforeFlow
+			ret
+		}
+		// Map and indexed collection forms: for k, v = m / for i, v = list.
+		if len(n.parts) == 1 and len(n.extra) == 1 and len(n.more) == 0 and n.parts[0].kind == syntax.N.MultiAssign
+		{
+			multi = n.parts[0]
+			names = new([]string)
+			for j = 0; j < len(multi.extra); j += 1
+			{
+				append(names, multi.extra[j].text)
+			}
+			collection = self.analyseExpr(n.extra[0])
+			self.curLine = n.line
+			self.pushScope()
+			if collection.kind == TK.Map
+			{
+				if len(names) != 2
+				{
+					self.error("a map for loop requires a key and value variable: for k,v=map")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(self.storedTypeFromName(mapKeyType(collection)), false))
+					self.declareVariable(names[1], new VarInfo(self.storedTypeFromName(mapValueType(collection)), false))
+					self.recordScalarBinding(multi.extra[0],names[0]); self.recordScalarBinding(multi.extra[1],names[1])
+				}
+			}
+			else if collection.kind == TK.List
+			{
+				if len(names) != 2
+				{
+					self.error("an indexed collection loop requires an index and a value variable: for i,v=list")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(new SType(TK.Int, 64, ""), false))
+					loopValue = new VarInfo(self.storedTypeFromName(listElementType(collection)), false)
+					self.declareVariable(names[1], loopValue)
+					self.recordScalarBinding(multi.extra[0],names[0]); self.recordScalarBinding(multi.extra[1],names[1])
+					if self.affineType(loopValue.typ) { loopValue.ownership = "borrowed" }
+				}
+			}
+			else if collection.kind == TK.Str
+			{
+				if len(names) != 2
+				{
+					self.error("an indexed collection loop requires an index and a value variable: for i,v=list")
+				}
+				else
+				{
+					self.declareVariable(names[0], new VarInfo(new SType(TK.Int, 64, ""), false))
+					self.declareVariable(names[1], new VarInfo(new SType(TK.Int, 32, ""), false))
+				}
+			}
+			else
+			{
+				self.error("for over a collection requires a list, channel, string or set, got " + typeName(collection))
+			}
+			self.loopDepth = self.loopDepth + 1
+			self.analyseStatements(n.tail)
+			self.loopDepth = self.loopDepth - 1
+			self.popScope()
+			self.flowContinues = beforeFlow
+			ret
+		}
+		for init = n.parts { self.analyseStatement(init) }
+		if len(n.extra) > 0
+		{
+			// The `for x : range` form or a condition.
+			loopExpr = self.analyseExpr(n.extra[0])
+			if n.flag and len(n.parts) > 0 and n.parts[0].kind == syntax.N.VarDecl
+			{
+				// range form: the loop variable must be numeric.
+				init = n.parts[0]
+				v = self.findVariable(init.text)
+				if v == nil
+				{
+					self.error("unknown loop variable '" + init.text + "'")
+				}
+				else if !isNumeric(v.typ)
+				{
+					self.error("range for loop variable must be numeric")
+				}
+				else if !self.assignable(v.typ, loopExpr, n.extra[0])
+				{
+					self.error("range end must fit the loop variable type " + typeName(v.typ))
+				}
+			}
+			else if loopExpr.kind != TK.Bool and !isNumeric(loopExpr) and loopExpr.kind != TK.Struct
+			{
+				self.error("for condition must be bool, numeric, or a struct")
+			}
+		}
+		if len(n.more) > 0
+		{
+			self.analyseStatement(n.more[0])
+		}
+		beforeLoop = self.cloneScopes()
+		self.loopDepth = self.loopDepth + 1
+		self.pushScope()
+		self.analyseStatements(n.tail)
+		self.popScope()
+		self.loopDepth = self.loopDepth - 1
+		afterLoop = self.cloneScopes()
+		self.mergeBranchScopes(beforeLoop, afterLoop, beforeLoop)
+		self.flowContinues = beforeFlow
+	}
+
+	fn analyseMatchStatement(n:syntax.Node)
+	{
+		beforeFlow = self.flowContinues
+		// Result patterns: match <call returning value+error> { OK(v): ... Err(e): ... }
+		if self.matchHasResultPattern(n)
+		{
+			self.analyseResultMatch(n)
+			ret
+		}
+		subject = self.analyseExpr(n.parts[0])
+		if len(n.extra) == 0
+		{
+			self.error("match requires at least one case")
+			ret
+		}
+		self.checkMatchDefaults(n.extra)
+		self.checkVariantExhaustive(subject, n.extra)
+		typePattern = false
+		variantSubject = false
+		if subject.kind == TK.Struct
+		{
+			variantInfo, variantFound = self.structs[subject.name]
+			variantSubject = variantFound and variantInfo.isVariant
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			if n.extra[i].text == "type"
+			{
+				typePattern = true
+			}
+		}
+		if typePattern and subject.kind != TK.Interface and !variantSubject
+		{
+			self.error("type patterns require an interface subject, got " + typeName(subject))
+			ret
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			self.pushScope()
+			if self.analyseVariantCase(subject, c)
+			{
+				self.analyseStatements(c.tail)
+				self.popScope()
+				continue
+			}
+			start = self.matchValueStart(c)
+			if c.text == "type"
+			{
+				if len(c.parts) > 1
+				{
+					self.error("interface type patterns allow at most one binding")
+					self.popScope()
+					continue
+				}
+				binding = ""
+				if len(c.parts) == 1 { binding = c.parts[0].text }
+				self.checkBareTypeRef(c.text2)
+				bindingType = self.typeFromName(c.text2)
+				if typePattern and (bindingType.kind != TK.Struct or !self.typeSatisfiesInterface(bindingType, subject.name))
+				{
+					self.error("type " + c.text2 + " does not satisfy interface " + subject.name)
+				}
+				else if binding != "" and binding != "_" and bindingType.kind != TK.Invalid
+				{
+					self.declareVariable(binding, new VarInfo(bindingType, false))
+				}
+				start = 1
+			}
+			self.analyseMatchValues(subject, c, start)
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+
+	fn analyseResultMatch(n:syntax.Node)
+	{
+		beforeFlow = self.flowContinues
+		results = self.resolveCallResults(n.parts[0])
+		if len(results) != 2 or results[1].kind != TK.Err
+		{
+			self.error("result patterns require a call returning a value and an error")
+			ret
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			if c.text != "OK" and c.text != "Err"
+			{
+				self.error("result pattern matches cannot mix value cases or defaults")
+				continue
+			}
+			bound = results[0]
+			if c.text == "Err"
+			{
+				bound = results[1]
+			}
+			self.pushScope()
+			binding = c.parts[0].text
+			if c.text == "Err" and len(c.parts) > 1 and binding == "_"
+			{
+				binding = c.parts[1].text
+			}
+			if binding != "_"
+			{
+				self.declareVariable(binding, new VarInfo(bound, false))
+				pattern=c.parts[0]
+				if c.text=="Err" and len(c.parts)>1 and pattern.text=="_" { pattern=c.parts[1] }
+				self.recordScalarBinding(pattern,binding)
+			}
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+
+	fn analyseSelect(n:syntax.Node)
+	{
+		beforeFlow = self.flowContinues
+		if len(n.extra) == 0
+		{
+			self.error("select requires at least one case")
+			ret
+		}
+		defaults = 0
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			self.flowContinues = beforeFlow
+			if c.text == "default"
+			{
+				defaults += 1
+				if defaults > 1
+				{
+					self.error("select allows at most one default case")
+				}
+				self.pushScope()
+				self.analyseStatements(c.tail)
+				self.popScope()
+				continue
+			}
+			channel = self.analyseExpr(c.parts[0])
+			if channel.kind != TK.Chan
+			{
+				self.error("select case requires a channel, got " + typeName(channel))
+			}
+			element = self.storedTypeFromName(chanElementType(channel))
+			if c.text == "send" and len(c.more) > 0
+			{
+				value = self.analyseExpr(c.more[0])
+				if self.expressionIsPooled(c.more[0]) { self.error("pooled value cannot escape its pool") }
+				if element.kind != TK.Invalid and value.kind != TK.Invalid and !self.assignable(element, value, c.more[0])
+				{
+					self.error("cannot send " + typeName(value) + " on a channel of " + typeName(element))
+				}
+			}
+			self.pushScope()
+			if c.text == "recv" and len(c.extra) > 0
+			{
+				destVar = self.findVariable(c.extra[0].text)
+				if destVar == nil
+				{
+					self.error("unknown variable '" + c.extra[0].text + "'")
+				}
+				else if !self.assignable(destVar.typ, element, nil)
+				{
+					self.error("cannot receive " + typeName(element) + " into " + typeName(destVar.typ) + " variable '" + c.extra[0].text + "'")
+				}
+			}
+			self.analyseStatements(c.tail)
+			self.popScope()
+		}
+		self.flowContinues = beforeFlow
+	}
+}

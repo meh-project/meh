@@ -1,0 +1,612 @@
+@mod compiler
+@inc syntax
+@inc os
+@inc strings
+
+extend class Analyzer
+{
+	// analyseRawCall types the raw-memory primitives, mirroring the C++
+	// analyser: rawAlloc/rawLoad*/rawStore*/rawAddr have fixed signatures and
+	// rawWrap resolves its result type from the expression context (the
+	// expectedType set by the return, assignment and declaration sites).
+	fn analyseRawCall(n:syntax.Node) SType
+	{
+		if !self.currentUnsafe and !self.rawSourceTrusted()
+		{
+			self.error("raw memory operations require an unsafe function")
+			ret makeType(TK.Invalid)
+		}
+		if self.scalarExpressionTypes != nil { self.scalarExpressionTypes.recordRawCall(n) }
+		name = n.text
+		if name == "rawSmc"
+		{
+			if len(n.parts) != 4
+			{
+				self.error("rawSmc() accepts a function and three uint64 arguments")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < 4; i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error("rawSmc() requires uint64 arguments") }
+			}
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error("rawSmc() is only available in freestanding Arm64 mode")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawSvc"
+		{
+			if len(n.parts) != 5
+			{
+				self.error("rawSvc() accepts a number and four uint64 arguments")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < 5; i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error("rawSvc() requires uint64 arguments") }
+			}
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error("rawSvc() is only available in freestanding Arm64 mode")
+			}
+			ret new SType(TK.Tuple, 0, "tuple:uint64,uint64")
+		}
+		if name == "rawAsm" or name == "rawAsmBranch"
+		{
+			branch = name == "rawAsmBranch"
+			if len(n.parts) < 1
+			{
+				self.error(name + "() requires a literal assembly statement")
+				ret makeType(TK.Invalid)
+			}
+			if n.parts[0].kind != syntax.N.StringLit
+			{
+				self.error(name + "() requires a compile-time assembly string")
+				ret makeType(TK.Invalid)
+			}
+			instruction = strings.Trim(syntax.DecodeString(n.parts[0].text))
+			if len(instruction) == 0
+			{
+				self.error(name + "() requires a non-empty assembly statement")
+			}
+			else if strings.Contains(instruction, ";") or strings.Contains(instruction, "\n") or strings.Contains(instruction, "\r")
+			{
+				self.error(name + "() accepts one assembly statement, not multiple statements")
+			}
+			if branch and !strings.Contains(instruction, "{{taken}}")
+			{
+				self.error("rawAsmBranch() requires the {{taken}} placeholder")
+			}
+			templateCheck = instruction
+			if branch { templateCheck = strings.Replace(templateCheck, "{{taken}}", "") }
+			for placeholder = 0; placeholder < 256; placeholder += 1
+			{
+				templateCheck = strings.Replace(templateCheck, "{{" + placeholder.str() + "}}", "")
+			}
+			if strings.Contains(templateCheck, "{{") or strings.Contains(templateCheck, "}}")
+			{
+				self.error(name + "() has an invalid operand placeholder")
+			}
+			outputs = 0
+			inputsSeen = false
+			clobbersSeen = false
+			for i = 1; i < len(n.parts); i += 1
+			{
+				d = n.parts[i]
+				if d.kind != syntax.N.Call or (d.text != "asmIn" and d.text != "asmOut" and d.text != "asmInOut" and d.text != "asmClobber")
+				{
+					if d.kind == syntax.N.StringLit
+					{
+						self.error(name + "() accepts one assembly statement")
+					}
+					else
+					{
+						self.error(name + "() operands must be asmIn, asmOut, asmInOut or asmClobber descriptors")
+					}
+					continue
+				}
+				if clobbersSeen and d.text != "asmClobber"
+				{
+					self.error(name + "() clobbers must follow all register operands")
+				}
+				if d.text == "asmIn"
+				{
+					inputsSeen = true
+					if len(d.parts) != 2 or d.parts[0].kind != syntax.N.StringLit or syntax.DecodeString(d.parts[0].text) != "r"
+					{
+						self.error("asmIn() requires the literal GPR constraint \"r\" and one value")
+					}
+					else
+					{
+						v = self.analyseExpr(d.parts[1])
+						if (v.kind != TK.Int and v.kind != TK.UInt) or v.width != 64 { self.error("asmIn() requires a 64-bit integer value") }
+					}
+				}
+				else if d.text == "asmOut"
+				{
+					outputs += 1
+					if inputsSeen { self.error(name + "() output operands must precede inputs") }
+					if len(d.parts) != 1 or d.parts[0].kind != syntax.N.StringLit or syntax.DecodeString(d.parts[0].text) != "=r" { self.error("asmOut() requires the literal GPR constraint \"=r\"") }
+				}
+				else if d.text == "asmInOut"
+				{
+					outputs += 1
+					if inputsSeen { self.error(name + "() output operands must precede inputs") }
+					if len(d.parts) != 2 or d.parts[0].kind != syntax.N.StringLit or syntax.DecodeString(d.parts[0].text) != "+r"
+					{
+						self.error("asmInOut() requires the literal GPR constraint \"+r\" and one value")
+					}
+					else
+					{
+						v = self.analyseExpr(d.parts[1])
+						if (v.kind != TK.Int and v.kind != TK.UInt) or v.width != 64 { self.error("asmInOut() requires a 64-bit integer value") }
+					}
+				}
+				else
+				{
+					clobbersSeen = true
+					if len(d.parts) != 1 or d.parts[0].kind != syntax.N.StringLit
+					{
+						self.error("asmClobber() requires one literal clobber name")
+					}
+					else
+					{
+						c = syntax.DecodeString(d.parts[0].text)
+						if c == "memory" { self.error("rawAsm() already has an implicit memory clobber") }
+						else
+						{
+							validClobber = c == "cc"
+							for register = 0; register <= 30; register += 1
+							{
+								if c == "x" + register.str() { validClobber = true }
+							}
+							if !validClobber { self.error("asmClobber() accepts only cc or xN") }
+						}
+					}
+				}
+			}
+			if outputs > 1 { self.error(name + "() supports exactly one GPR output or in-out operand") }
+			if branch and outputs != 0 { self.error("rawAsmBranch() does not support output operands") }
+			if !self.freestanding or !self.rawArm64Target()
+			{
+				self.error(name + "() is only available in freestanding Arm64 mode")
+			}
+			if branch { ret makeType(TK.Bool) }
+			if outputs == 1 { ret new SType(TK.Int, 64, "") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAlloc"
+		{
+			if self.runtimeBasic
+			{
+				self.error("basic freestanding runtime does not provide heap allocation")
+			}
+			if len(n.parts) != 1
+			{
+				self.error("rawAlloc() accepts a size argument")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if !isNumeric(a)
+			{
+				self.error("rawAlloc() requires a numeric size")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawFree"
+		{
+			if self.runtimeBasic
+			{
+				self.error("basic freestanding runtime does not provide heap allocation")
+			}
+			if len(n.parts) != 1
+			{
+				self.error("rawFree() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawFree() requires a uint64 address")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAddr"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAddr() accepts one value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind == TK.Int or a.kind == TK.UInt or a.kind == TK.Float or a.kind == TK.Bool
+			{
+				self.error("rawAddr() requires a pointer-like value, got " + typeName(a))
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawWrap"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawWrap() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			self.analyseExpr(n.parts[0])
+			if self.expectedType.kind == TK.Invalid
+			{
+				self.error("rawWrap() must appear where its result type is known (a return value or a typed assignment)")
+				ret makeType(TK.Invalid)
+			}
+			ret self.expectedType
+		}
+		if name == "rawLoad"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawLoad() accepts an address and an offset")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt or a.width != 64 { self.error("rawLoad() requires a uint64 address") }
+			if o.kind != TK.UInt or o.width != 64 { self.error("rawLoad() requires a uint64 offset") }
+			if !rawStorableType(self.expectedType)
+			{
+				self.error("rawLoad() must appear in a typed storable-value context")
+				ret makeType(TK.Invalid)
+			}
+			ret self.expectedType
+		}
+		if name == "rawStore"
+		{
+			if len(n.parts) != 3
+			{
+				self.error("rawStore() accepts an address, an offset and a value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			v = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt or a.width != 64 { self.error("rawStore() requires a uint64 address") }
+			if o.kind != TK.UInt or o.width != 64 { self.error("rawStore() requires a uint64 offset") }
+			if !rawStorableType(v) { self.error("rawStore() requires a concrete storable value") }
+			ret makeType(TK.Invalid)
+		}
+		if isRawLanePrimitive(name) and name != "rawCtz64"
+		{
+			op = rawLaneOperation(name)
+			need = 2
+			if op == "bswap" or op == "clz" or op == "ctz" or op == "popcount" { need = 1 }
+			if len(n.parts) != need
+			{
+				self.error(name + "() accepts " + need.str() + " uint64 argument(s)")
+				ret makeType(TK.Invalid)
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				v = self.analyseExpr(n.parts[i])
+				if v.kind != TK.UInt or v.width != 64 { self.error(name + "() requires uint64 arguments") }
+			}
+			if rawLaneChecked(name)
+			{
+				ret new SType(TK.Tuple, 0, "tuple:uint64,bool")
+			}
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawCtz64"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawCtz64() accepts one value")
+				ret makeType(TK.Invalid)
+			}
+			v = self.analyseExpr(n.parts[0])
+			if v.kind != TK.Int and v.kind != TK.UInt and v.kind != TK.Invalid
+			{
+				self.error("rawCtz64() requires an integer value")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawCRC32Byte" or name == "rawCRC32Word"
+		{
+			if len(n.parts) != 3
+			{
+				self.error(name + "() accepts a CRC, a value and a polynomial")
+				ret makeType(TK.Invalid)
+			}
+			integers = true
+			for part = n.parts
+			{
+				t = self.analyseExpr(part)
+				if t.kind != TK.Int and t.kind != TK.UInt and t.kind != TK.Invalid { integers = false }
+			}
+			if !integers
+			{
+				self.error(name + "() requires integer CRC, value and polynomial arguments")
+			}
+			ret new SType(TK.UInt, 32, "")
+		}
+		if name == "rawLoad8" or name == "rawLoad16" or name == "rawLoad32" or name == "rawLoad64" or name == "rawLoadU64" or name == "rawLoadPtr" or name == "rawLoadVolatile8" or name == "rawLoadVolatile16" or name == "rawLoadVolatile32" or name == "rawLoadVolatile64"
+		{
+			if len(n.parts) != 2
+			{
+				self.error(name + "() accepts an address and an offset")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error(name + "() requires a uint64 address")
+			}
+			if !isNumeric(o)
+			{
+				self.error(name + "() requires a numeric offset")
+			}
+			if name == "rawLoadPtr" or name == "rawLoadU64"
+			{
+				ret new SType(TK.UInt, 64, "")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawStore8" or name == "rawStore16" or name == "rawStore32" or name == "rawStore64" or name == "rawStorePtr" or name == "rawStoreVolatile8" or name == "rawStoreVolatile16" or name == "rawStoreVolatile32" or name == "rawStoreVolatile64"
+		{
+			if len(n.parts) != 3
+			{
+				self.error(name + "() accepts an address, an offset and a value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			o = self.analyseExpr(n.parts[1])
+			v = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error(name + "() requires a uint64 address")
+			}
+			if !isNumeric(o)
+			{
+				self.error(name + "() requires a numeric offset")
+			}
+			if !isNumeric(v)
+			{
+				self.error(name + "() requires a numeric value")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawAtomicAdd32"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawAtomicAdd32() accepts an address and a delta")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			deltaType = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicAdd32() requires a uint64 address")
+			}
+			if !isNumeric(deltaType)
+			{
+				self.error("rawAtomicAdd32() requires a numeric delta")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicAdd64"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawAtomicAdd64() accepts an address and a delta")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			deltaType = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicAdd64() requires a uint64 address")
+			}
+			if !isNumeric(deltaType)
+			{
+				self.error("rawAtomicAdd64() requires a numeric delta")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicCAS32"
+		{
+			if len(n.parts) != 3
+			{
+				self.error("rawAtomicCAS32() accepts an address, an expected value and a replacement value")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			expected = self.analyseExpr(n.parts[1])
+			replacement = self.analyseExpr(n.parts[2])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicCAS32() requires a uint64 address")
+			}
+			if !isNumeric(expected) or !isNumeric(replacement)
+			{
+				self.error("rawAtomicCAS32() requires numeric expected and replacement values")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicLoad32"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAtomicLoad32() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicLoad32() requires a uint64 address")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawAtomicLoad64"
+		{
+			if len(n.parts) != 1
+			{
+				self.error("rawAtomicLoad64() accepts one address")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawAtomicLoad64() requires a uint64 address")
+			}
+			ret new SType(TK.Int, 64, "")
+		}
+		if name == "rawCpuRelax"
+		{
+			if len(n.parts) != 0
+			{
+				self.error("rawCpuRelax() accepts no arguments")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawDmb" or name == "rawDsb" or name == "rawIsb"
+		{
+			if len(n.parts) != 0
+			{
+				self.error(name + "() accepts no arguments")
+			}
+			if !self.rawArm64Target()
+			{
+				self.error(name + "() is only available on Arm64 targets")
+			}
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawCacheClean" or name == "rawCacheInvalidate" or name == "rawCacheCleanInvalidate"
+		{
+			if len(n.parts) != 2 { self.error(name + "() accepts an address and a length"); ret makeType(TK.Invalid) }
+			a = self.analyseExpr(n.parts[0]); l = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt or a.width != 64 or l.kind != TK.UInt or l.width != 64 { self.error(name + "() requires uint64 address and length") }
+			if !self.rawArm64Target() { self.error(name + "() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawReadSysReg"
+		{
+			if len(n.parts) != 1 { self.error("rawReadSysReg() accepts one register name"); ret makeType(TK.Invalid) }
+			if n.parts[0].kind != syntax.N.StringLit or !self.rawRegisterName(syntax.DecodeString(n.parts[0].text)) { self.error("rawReadSysReg() requires a valid compile-time register name") }
+			if !self.rawArm64Target() { self.error("rawReadSysReg() is only available on Arm64 targets") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawWriteSysReg"
+		{
+			if len(n.parts) != 2 { self.error("rawWriteSysReg() accepts a register name and uint64 value"); ret makeType(TK.Invalid) }
+			if len(n.parts) > 0 and (n.parts[0].kind != syntax.N.StringLit or !self.rawRegisterName(syntax.DecodeString(n.parts[0].text))) { self.error("rawWriteSysReg() requires a valid compile-time register name") }
+			if len(n.parts) > 1 { v = self.analyseExpr(n.parts[1]); if v.kind != TK.UInt or v.width != 64 { self.error("rawWriteSysReg() requires a uint64 value") } }
+			if !self.rawArm64Target() { self.error("rawWriteSysReg() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawSetStackPointer"
+		{
+			if len(n.parts) != 1 { self.error("rawSetStackPointer() accepts one uint64 value"); ret makeType(TK.Invalid) }
+			if len(n.parts) > 0 { v = self.analyseExpr(n.parts[0]); if v.kind != TK.UInt or v.width != 64 { self.error("rawSetStackPointer() requires a uint64 value") } }
+			if !self.rawArm64Target() { self.error("rawSetStackPointer() is only available on Arm64 targets") }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawWaitForInterrupt" or name == "rawExceptionReturn"
+		{
+			if len(n.parts) != 0 { self.error(name + "() accepts no arguments") }
+			if !self.rawArm64Target() { self.error(name + "() is only available on Arm64 targets") }
+			if name == "rawExceptionReturn" { self.flowContinues = false }
+			ret makeType(TK.Invalid)
+		}
+		if name == "rawSymbolAddress"
+		{
+			if len(n.parts) != 1 { self.error("rawSymbolAddress() accepts one linker-symbol name"); ret makeType(TK.Invalid) }
+			if n.parts[0].kind != syntax.N.StringLit or !self.rawLinkerSymbol(syntax.DecodeString(n.parts[0].text)) { self.error("rawSymbolAddress() requires a valid compile-time linker-symbol name") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawEmbeddedAddress" or name == "rawEmbeddedSize"
+		{
+			if len(n.parts) != 1 { self.error(name + "() accepts one embedded path"); ret makeType(TK.Invalid) }
+			if !self.freestanding { self.error(name + "() is only available in freestanding builds") }
+			if n.parts[0].kind != syntax.N.StringLit
+			{
+				self.error(name + "() requires a compile-time embedded path")
+				ret new SType(TK.UInt, 64, "")
+			}
+			path = syntax.DecodeString(n.parts[0].text)
+			asset, found = self.rawEmbeddedAsset(path)
+			if !found { self.error(name + "() requires an @embed asset") }
+			else if asset.value != 0 { self.error(name + "() requires @embed compression \"none\"") }
+			ret new SType(TK.UInt, 64, "")
+		}
+		if name == "rawCallFn"
+		{
+			if len(n.parts) != 2
+			{
+				self.error("rawCallFn() accepts a function address and an argument")
+				ret makeType(TK.Invalid)
+			}
+			a = self.analyseExpr(n.parts[0])
+			arg = self.analyseExpr(n.parts[1])
+			if a.kind != TK.UInt and a.kind != TK.Int and a.kind != TK.Invalid
+			{
+				self.error("rawCallFn() requires a uint64 function address")
+			}
+			if arg.kind != TK.UInt and arg.kind != TK.Int and arg.kind != TK.Invalid
+			{
+				self.error("rawCallFn() requires a uint64 argument address")
+			}
+			ret makeType(TK.Invalid)
+		}
+		ret makeType(TK.Invalid)
+	}
+
+	fn rawSourceTrusted() bool
+	{
+		if len(self.currentSource) == 0 or len(self.stdlibDir) == 0 { ret false }
+		root = self.stdlibDir
+		source = self.currentSource
+		if !os.IsAbs(root)
+		{
+			cwd, cwdErr = os.Cwd()
+			if cwdErr == nil { root = os.Clean(os.PathJoin(cwd, root)) }
+		}
+		if !os.IsAbs(source)
+		{
+			cwd, cwdErr = os.Cwd()
+			if cwdErr == nil { source = os.Clean(os.PathJoin(cwd, source)) }
+		}
+		if strbytes(root)[len(root) - 1] != 47 { root = root + "/" }
+		ret strings.HasPrefix(source, root)
+	}
+
+	fn rawArm64Target() bool
+	{
+		ret strings.Contains(self.targetTriple, "arm64") or strings.Contains(self.targetTriple, "aarch64")
+	}
+
+	fn rawRegisterName(name:string) bool
+	{
+		if len(name) == 0 { ret false }
+		for b = strbytes(name)
+		{
+			if !(b >= 48 and b <= 57) and !(b >= 65 and b <= 90) and !(b >= 97 and b <= 122) and b != 95 { ret false }
+		}
+		ret true
+	}
+
+	fn rawLinkerSymbol(name:string) bool
+	{
+		if len(name) == 0 { ret false }
+		bs = strbytes(name)
+		for i = 0; i < len(bs); i += 1
+		{
+			b = bs[i]
+			if !(b >= 48 and b <= 57) and !(b >= 65 and b <= 90) and !(b >= 97 and b <= 122) and b != 95 and b != 46 and b != 36 { ret false }
+			if i == 0 and b >= 48 and b <= 57 { ret false }
+		}
+		ret true
+	}
+}

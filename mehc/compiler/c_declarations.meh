@@ -1,0 +1,691 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn analyseVarDecl(n:syntax.Node)
+	{
+		self.analyseVariableDeclaration(n)
+		self.recordScalarBinding(n, n.text)
+	}
+
+	fn analyseVariableDeclaration(n:syntax.Node)
+	{
+		name = n.text
+		if len(n.extra) > 0 and syntax.StrHasPrefix(n.extra[0].text, "weak:")
+		{
+			self.error("weak references are only allowed on fields, not variables")
+		}
+		if name == "_"
+		{
+			if len(n.parts) > 0
+			{
+				self.analyseExpr(n.parts[0])
+				self.trackDiscardedCoroutine(n.parts[0])
+			}
+			ret
+		}
+		// A `x = v` (or `const x`) that names a module const is a redeclaration
+		// of that const, not a fresh variable.
+		globalName = self.globalKey(name, self.curModule)
+		if n.boundGlobal != "" { globalName = n.boundGlobal }
+		gi, isGlobalName = self.globals[globalName]
+		constantName = self.constantKey(name, self.curModule)
+		_, isConstName = self.consts[constantName]
+		ownsGlobal = isGlobalName and self.globalModules[globalName] == self.curModule
+		if n.boundGlobal == "" and self.findVariable(name) == nil and isConstName and !ownsGlobal and !self.primaryBindingHidden(self.constModules[constantName])
+		{
+			owner = self.constModules[constantName]
+			if owner == "" or owner == self.curModule or owner == "runtime"
+			{
+				self.error("cannot redeclare '" + name + "': it is a module constant")
+				ret
+			}
+		}
+		// A `x = v` that names a module-level `var` is an assignment to the
+		// global, not a fresh local declaration.
+		globalAssignment = n.boundGlobal != "" or (len(n.extra) == 0 and !n.flag and self.findVariable(name) == nil)
+		if globalAssignment and isGlobalName and !self.globalBindingHidden(self.globalModules[globalName]) and (n.boundGlobal != "" or !self.privateImportedGlobal(name,self.globalModules[globalName]))
+		{
+			owner = self.globalModules[globalName]
+			if n.boundGlobal != "" or self.moduleBindingVisible(owner)
+			{
+				n.text = globalName
+				n.boundGlobal = globalName
+				if len(n.parts) == 0
+				{
+					self.error("cannot redeclare '" + name + "': it is a module global")
+					ret
+				}
+				inferred = self.analyseExpr(n.parts[0])
+				if self.expressionIsPooled(n.parts[0]) { self.error("pooled value cannot escape its pool") }
+				declared = ""
+				if len(n.extra) > 0
+				{
+					declared = n.extra[0].text
+				}
+				if declared != ""
+				{
+					dt = self.typeFromName(declared)
+					if !self.assignable(dt, inferred, n.parts[0])
+					{
+						self.error("cannot assign " + typeName(inferred) + " to global '" + name + "' of type " + typeName(dt))
+					}
+				}
+				else if !self.assignable(gi.typ, inferred, n.parts[0])
+				{
+					self.error("cannot assign " + typeName(inferred) + " to global '" + name + "' of type " + typeName(gi.typ))
+				}
+				ret
+			}
+			self.error("cannot assign '" + name + "': module '" + owner + "' was imported with @inc; use '" + owner + "." + name + "'")
+			ret
+		}
+		declared = ""
+		if len(n.extra) > 0
+		{
+			declared = n.extra[0].text
+		}
+		if len(n.parts) == 0
+		{
+			if declared == ""
+			{
+				self.error("a declaration without a value requires a type")
+				ret
+			}
+			self.checkBareTypeRef(declared)
+			t = self.typeFromName(declared)
+			if t.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "'")
+			}
+			initialiser = self.bindingDefaultInitialiser(n, t)
+			if initialiser != nil
+			{
+				append(n.parts, initialiser)
+				self.analyseVarDecl(n)
+				ret
+			}
+			v = new VarInfo(t, n.flag)
+			v.owned = false
+			v.initialised = true
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+			ret
+		}
+		if declared != ""
+		{
+			self.checkBareTypeRef(declared)
+			self.expectedType = self.typeFromName(declared)
+		}
+		inferred = self.analyseExpr(n.parts[0])
+		self.expectedType = makeType(TK.Invalid)
+		declType = makeType(TK.Invalid)
+		if declared != ""
+		{
+			self.checkBareTypeRef(declared)
+			declType = self.typeFromName(declared)
+			if declType.kind == TK.Invalid
+			{
+				self.error("unknown type '" + declared + "'")
+			}
+		}
+		t = inferred
+		if declared != ""
+		{
+			t = declType
+		}
+		if t.kind != TK.Invalid and !self.assignable(t, inferred, n.parts[0])
+		{
+			self.error("cannot initialise '" + name + "' as " + typeName(t) + " with " + typeName(inferred))
+		}
+		if self.affineCopy(n.parts[0], t) { self.error("affine resource cannot be copied; use move() to transfer it") }
+		typed = declared != "" or n.flag
+		if typed
+		{
+			if self.findInScope(name) != nil
+			{
+				self.error("cannot redeclare '" + name + "' in the same scope")
+			}
+			v = new VarInfo(t, n.flag)
+			self.updateBorrowState(v, n.parts[0], inferred)
+			v.aliasOf = self.classAliasName(n.parts[0], t)
+			v.owned = self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred) or self.consumeManualAssignment(n.parts[0])
+			v.pooled = self.expressionIsPooled(n.parts[0])
+			v.region = self.expressionRegion(n.parts[0])
+			self.updateCoroutineState(v, n.parts[0])
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+			ret
+		}
+		existing = self.findVariable(name)
+		if existing != nil
+		{
+			if self.hasBorrowOf(name) { self.error("cannot mutate a value while it is borrowed") }
+			if existing.constant
+			{
+				self.error("cannot assign to constant '" + name + "'")
+			}
+			else if self.expressionIsPooled(n.parts[0]) and !existing.pooled
+			{
+				self.error("pooled value cannot escape its pool")
+			}
+			else if !self.assignable(existing.typ, inferred, n.parts[0])
+			{
+				self.error("cannot assign " + typeName(inferred) + " to " + typeName(existing.typ) + " variable '" + name + "'")
+			}
+			if existing.coroutine and !existing.moved and len(existing.coroutineBorrowedOwners) > 0
+			{
+				preservesTask = false
+				if n.parts[0].kind == syntax.N.Name
+				{
+					sourceTask = self.bindingExpressionVariable(n.parts[0])
+					preservesTask = sourceTask != nil and sourceTask.coroutine and self.sameCoroutineIdentitySet(existing.coroutineIdentities, sourceTask.coroutineIdentities)
+				}
+				if !preservesTask { self.error("cannot overwrite coroutine handle '" + name + "' while its borrowed task is active") }
+			}
+			self.updateCoroutineState(existing, n.parts[0])
+			if n.parts[0].kind == syntax.N.Co { existing.initialised = true; existing.moved = false }
+			else if existing.coroutine { existing.moved = false }
+			if n.parts[0].kind != syntax.N.Co
+			{
+				existing.initialised = true
+				existing.moved = false
+				existing.maybeMoved = false
+			}
+			self.updateBorrowState(existing, n.parts[0], inferred)
+			existing.aliasOf = self.classAliasName(n.parts[0], existing.typ)
+			existing.affine = self.affineType(existing.typ)
+			existing.region = self.expressionRegion(n.parts[0])
+			if existing.affine { existing.ownership = "affine" }
+			if self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred)
+			{
+				existing.owned = true
+				existing.unique = true
+			}
+			else { existing.unique = false }
+		}
+		else
+		{
+			v = new VarInfo(t, n.flag)
+			self.updateBorrowState(v, n.parts[0], inferred)
+			v.aliasOf = self.classAliasName(n.parts[0], t)
+			v.owned = self.expressionCreatesOwned(n.parts[0]) or self.expressionCreatesManualTuple(n.parts[0], inferred) or self.consumeManualAssignment(n.parts[0])
+			v.pooled = self.expressionIsPooled(n.parts[0])
+			v.region = self.expressionRegion(n.parts[0])
+			self.updateCoroutineState(v, n.parts[0])
+			v.declarationLine = n.line
+			v.declarationSource = self.diagnosticPath()
+			self.declareVariable(name, v)
+		}
+	}
+
+	// branchUntypedDecl finds where the statement list declares name as an
+	// untyped `name = value` local, matching IrGen.hoistBranchLocals.
+	fn branchUntypedDecl(stmts:[]syntax.Node, name:string) syntax.Node
+	{
+		for i = 0; i < len(stmts); i += 1
+		{
+			s = stmts[i]
+			if s.kind == syntax.N.VarDecl and s.text == name and s.value != 1 and len(s.parts) > 0 and len(s.extra) == 0
+			{
+				ret s
+			}
+		}
+		ret nil
+	}
+
+	// hoistBranchVariables makes a name declared without a type in both branches
+	// visible after the if, matching the code generator's shared slot. A typed or
+	// single-branch declaration stays scoped to its branch.
+	fn hoistBranchVariables(thenStmts:[]syntax.Node, elseStmts:[]syntax.Node, thenLocals:map[string]VarInfo, elseLocals:map[string]VarInfo)
+	{
+		for name, info = thenLocals
+		{
+			_, efound = elseLocals[name]
+			if !efound { continue }
+			first = self.branchUntypedDecl(thenStmts, name)
+			second = self.branchUntypedDecl(elseStmts, name)
+			if first == nil or second == nil { continue }
+			if self.findInScope(name) != nil { continue }
+			other = elseLocals[name]
+			// The first branch fixes the shared slot's analysed type. Check the
+			// other binding as an assignment before publishing or aliasing it;
+			// its initialiser is no longer an untyped literal at this boundary.
+			if info.typ.ownership != other.typ.ownership or !self.assignable(info.typ, other.typ, nil)
+			{
+				self.error("incompatible branch declaration for '" + name + "': cannot assign " + typeName(other.typ) + " to " + typeName(info.typ))
+				continue
+			}
+			// Lowering must allocate the shared type, including callable values
+			// whose bare function initialisers have no local slot to infer from.
+			first.text2 = self.typeKey(info.typ)
+			second.text2 = first.text2
+			self.declareVariable(name, info)
+			if self.scalarExpressionTypes != nil
+			{
+				self.scalarExpressionTypes.mergeBindings(info.bindingIdentity, elseLocals[name].bindingIdentity)
+			}
+		}
+	}
+
+	// resolveCallResults returns the result types of a call or method call
+	// expression, or an empty list when the callee is unknown. It mirrors the
+	// callee resolution used by multi-value assignment.
+	fn resolveCallResults(call:syntax.Node) []SType
+	{
+		if call.kind == syntax.N.Group and len(call.parts) == 1 { ret self.resolveCallResults(call.parts[0]) }
+		self.normaliseGlobalCallback(call)
+		if call.kind == syntax.N.CallIndirect and len(call.parts) == 1
+		{
+			self.analyseIndirectCall(call)
+			callee = self.analyseExpr(call.parts[0])
+			if syntax.StrHasPrefix(callee.name, "fn:") { ret self.fnTypeResults(callee.name) }
+			ret new([]SType)
+		}
+		if call.kind == syntax.N.Call
+		{
+			if rawLaneChecked(call.text)
+			{
+				self.analyseRawCall(call)
+				out = new([]SType)
+				append(out, self.typeFromName("uint64"))
+				append(out, self.typeFromName("bool"))
+				ret out
+			}
+			if call.text == "rawSvc"
+			{
+				self.analyseRawCall(call)
+				out = new([]SType)
+				append(out, self.typeFromName("uint64"))
+				append(out, self.typeFromName("uint64"))
+				ret out
+			}
+			fv = self.findVariable(call.text)
+			if fv != nil
+			{
+				if syntax.StrHasPrefix(fv.typ.name, "fn:")
+				{
+					self.analyseCall(call)
+					ret self.fnTypeResults(fv.typ.name)
+				}
+				self.error("cannot call a value of type " + typeName(fv.typ) + "; a function value is required")
+				ret new([]SType)
+			}
+			sig = self.checkCall(call)
+			if sig == nil { ret new([]SType) }
+			if self.scalarExpressionTypes != nil and self.scalarExpressionTypes.heapClasses { self.scalarExpressionTypes.recordCall(call) }
+			ret sig.results
+		}
+		if call.kind == syntax.N.MemberCall and len(call.parts) > 0 and call.parts[0].kind == syntax.N.Name and call.parts[0].text != "build"
+		{
+			pkg = call.parts[0].text
+			_, qualified = self.functions[pkg + "." + call.text]
+			if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg) or qualified)
+			{
+				self.analyseMemberCall(call)
+				sig, has = self.functions[pkg + "." + call.text]
+				if !has
+				{
+					self.error("unknown function '" + pkg + "." + call.text + "'")
+					ret new([]SType)
+				}
+				ret sig.results
+			}
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil { ret new([]SType) }
+			ret sig.results
+		}
+		if call.kind == syntax.N.MemberCall and len(call.parts) > 0
+		{
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil { ret new([]SType) }
+			ret sig.results
+		}
+		ret new([]SType)
+	}
+
+	fn analyseMultiAssign(n:syntax.Node)
+	{
+		if len(n.parts) == 1
+		{
+			value = n.parts[0]
+			for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+			if value.kind == syntax.N.Tuple { n.parts[0] = value }
+		}
+		if len(n.parts) == 1 { self.normaliseGlobalCallback(n.parts[0]) }
+		names = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			append(names, n.extra[i].text)
+		}
+		results = new([]SType)
+		pooledMapValueResult = false
+		borrowedAffineMapValueResult = false
+		// A single call-like expression, or a pack of expressions.
+		if len(n.parts) == 1 and (n.parts[0].kind == syntax.N.Tuple or n.parts[0].kind == syntax.N.Name)
+		{
+			elements = new([]SType)
+			if n.parts[0].kind == syntax.N.Tuple
+			{
+				for j = 0; j < len(n.parts[0].parts); j += 1 { append(elements, self.analyseExpr(n.parts[0].parts[j])) }
+			}
+			else
+			{
+				whole = self.analyseExpr(n.parts[0])
+				if whole.kind == TK.Tuple
+				{
+					for key = tupleTypeParts(whole.name) { append(elements, self.storedTypeFromName(key)) }
+				}
+			}
+			for j = 0; j < len(elements); j += 1 { append(results, elements[j]) }
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Call
+		{
+			call = n.parts[0]
+			if rawLaneChecked(call.text)
+			{
+				self.analyseRawCall(call)
+				append(results, self.typeFromName("uint64"))
+				append(results, self.typeFromName("bool"))
+			}
+			else if call.text == "rawSvc"
+			{
+				self.analyseRawCall(call)
+				append(results, self.typeFromName("uint64"))
+				append(results, self.typeFromName("uint64"))
+			}
+			else
+			{
+			funcVariable = self.findVariable(call.text)
+			if funcVariable != nil
+			{
+				if syntax.StrHasPrefix(funcVariable.typ.name, "fn:")
+				{
+					self.analyseCall(call)
+					results = self.fnTypeResults(funcVariable.typ.name)
+				}
+				else
+				{
+					self.error("cannot call a value of type " + typeName(funcVariable.typ) + "; a function value is required")
+					ret
+				}
+			}
+			else
+			{
+				sig = self.checkCall(call)
+				if sig == nil
+				{
+					ret
+				}
+				if self.runtimeBasic and sig.isExtern and sig.abiSymbol == "" and len(sig.results) > 1
+				{
+					for result = sig.results
+					{
+						if result.kind != TK.Struct or !self.isPlainStruct(result.name) { continue }
+						info = self.structs[result.name]
+						if CRecordNestedScalars(info, self.structs)
+						{
+							self.error("extern fn '" + call.text + "' cannot return a C record in a tuple in the basic freestanding runtime because reconstructing the private record requires heap storage")
+							ret
+						}
+					}
+				}
+				if self.scalarExpressionTypes != nil and self.scalarExpressionTypes.heapClasses { self.scalarExpressionTypes.recordCall(call) }
+				results = sig.results
+			}
+			}
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == syntax.N.CallIndirect
+		{
+			results = self.resolveCallResults(n.parts[0])
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == syntax.N.MemberCall and len(n.parts[0].parts) > 0 and n.parts[0].parts[0].kind == syntax.N.Name and n.parts[0].parts[0].text != "build"
+		{
+			call = n.parts[0]
+			pkg = call.parts[0].text
+			_, qualified = self.functions[pkg + "." + call.text]
+			if self.findVariable(pkg) == nil and (pkg == self.moduleName or self.moduleLoaded(pkg) or qualified)
+			{
+				self.analyseMemberCall(call)
+				mSig, mHas = self.functions[pkg + "." + call.text]
+				if !mHas
+				{
+					self.error("unknown function '" + pkg + "." + call.text + "'")
+					ret
+				}
+				results = mSig.results
+			}
+			else
+			{
+				// A method call on a variable receiver, including self.
+				object = self.analyseExpr(call.parts[0])
+				sig = self.checkMethodCall(call, object)
+				if sig == nil
+				{
+					ret
+				}
+				results = sig.results
+			}
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == syntax.N.MemberCall and len(n.parts[0].parts) > 0 and !(n.parts[0].parts[0].kind == syntax.N.Name and n.parts[0].parts[0].text == "build" and self.findVariable("build") == nil)
+		{
+			// A method call on a compound receiver, e.g. new Pair(...).split().
+			call = n.parts[0]
+			object = self.analyseExpr(call.parts[0])
+			sig = self.checkMethodCall(call, object)
+			if sig == nil
+			{
+				ret
+			}
+			results = sig.results
+		}
+		else if len(n.parts) == 1 and n.parts[0].kind == syntax.N.New
+		{
+			created = n.parts[0]
+			createdType=self.analyseNewValue(created,true)
+			if self.scalarExpressionTypes!=nil { self.scalarExpressionTypes.record(created,createdType) }
+			ty=createdType.name
+			info = self.structs[ty]
+			fallible = false
+			if info != nil
+			{
+				init, hasInit = info.methods["init"]
+				if hasInit and len(init.results) == 1 and init.results[0].kind == TK.Err
+				{
+					fallible = true
+				}
+			}
+			if fallible
+			{
+				append(results, new SType(TK.Struct, 0, ty))
+				append(results, makeType(TK.Err))
+			}
+			else
+			{
+				self.error("new " + ty + " with a non-fallible init returns a single value; assign it without an error")
+				ret
+			}
+		}
+		else if len(n.parts) == 1 and (n.parts[0].kind == syntax.N.Index or n.parts[0].kind == syntax.N.ColonSubscript)
+		{
+			indexed = n.parts[0]
+			if indexed.kind == syntax.N.ColonSubscript
+			{
+				object = self.analyseExpr(indexed.parts[0])
+				spelling = indexed.text2
+				if spelling == "" and len(indexed.parts) > 2 { spelling = self.typeSpelling(indexed.parts[2]) }
+				resolved = self.typeFromName(spelling)
+				if object.kind == TK.Map and resolved.kind != TK.Invalid
+				{
+					indexed.text2 = spelling
+					indexed.kind = syntax.N.Index
+					parts = new([]syntax.Node)
+					append(parts, indexed.parts[0])
+					append(parts, indexed.parts[1])
+					indexed.parts = parts
+				}
+			}
+			if indexed.kind != syntax.N.Index
+			{
+				self.error("multiple assignment from indexing requires a map")
+				ret
+			}
+			object = self.analyseExpr(indexed.parts[0])
+			index = self.analyseExpr(indexed.parts[1])
+			if object.kind != TK.Map
+			{
+				self.error("multiple assignment from indexing requires a map")
+				ret
+			}
+			keyType = self.storedTypeFromName(mapKeyType(object))
+			if !self.assignable(keyType, index, indexed.parts[1])
+			{
+				self.error("map key must be " + typeName(keyType) + ", got " + typeName(index))
+			}
+			if indexed.text2 != ""
+			{
+				valueType = self.storedTypeFromName(mapValueType(object))
+				if valueType.kind != TK.Interface or valueType.name != "any" { self.error("typed map lookup requires map values of type any") }
+				asserted=self.typeFromName(indexed.text2)
+				append(results,asserted)
+				// Two-value map lookup bypasses analyseExpr(indexed). Preserve its
+				// resolved assertion type for object emission, including import names.
+				if self.scalarExpressionTypes!=nil { self.scalarExpressionTypes.record(indexed,asserted) }
+			}
+			else
+			{
+				valueType = self.storedTypeFromName(mapValueType(object))
+				append(results, valueType)
+				borrowedAffineMapValueResult = self.affineType(valueType)
+			}
+			pooledMapValueResult = self.expressionIsPooled(indexed.parts[0])
+			append(results, makeType(TK.Bool))
+		}
+		else
+		{
+			for i = 0; i < len(n.parts); i += 1
+			{
+				append(results, self.analyseExpr(n.parts[i]))
+			}
+		}
+		if len(results) != len(names)
+		{
+			self.error("expression returns " + results.len().str() + " values, but " + names.len().str() + " names were given")
+		}
+		count = len(results)
+		if len(names) < count
+		{
+			count = len(names)
+		}
+		manualSource:VarInfo = nil
+		manualSourceOwned = false
+		if self.currentOwnership == "manual" and len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
+		{
+			manualSource = self.bindingExpressionVariable(n.parts[0])
+			manualSourceOwned = manualSource != nil and manualSource.owned and !manualSource.moved and !manualSource.maybeMoved
+		}
+		// Resolve every origin before a destination can overwrite another RHS
+		// binding, just as tuple values are evaluated before any stores.
+		returnSources = new([]string)
+		for i = 0; i < count; i += 1
+		{
+			origin = ""
+			if len(n.parts) > 1 { origin = self.storedBorrowReturnOrigin(n.parts[i], results[i], 0) }
+			else if len(n.parts) == 1
+			{
+				value = n.parts[0]
+				if value.kind == syntax.N.Tuple and i < len(value.parts) { origin = self.storedBorrowReturnOrigin(value.parts[i], results[i], 0) }
+				else { origin = self.storedBorrowReturnOrigin(value, results[i], i) }
+			}
+			append(returnSources, origin)
+		}
+		for i = 0; i < count; i += 1
+		{
+			if names[i] == "_"
+			{
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i])
+				{
+					self.error("owned tuple value '" + n.parts[0].text + "' is discarded in manual function")
+					manualSource.moved = true
+				}
+				continue
+			}
+			target = n.extra[i]
+			existing = self.bindingExpressionVariable(target)
+			if existing == nil
+			{
+				globalName = self.globalKey(names[i], self.curModule)
+				if target.boundGlobal != "" { globalName = target.boundGlobal }
+				global = self.globals[globalName]
+				owner = self.globalModules[globalName]
+				if global != nil and !self.globalBindingHidden(owner) and (target.boundGlobal != "" or !self.privateImportedGlobal(names[i],owner))
+				{
+					if target.boundGlobal == "" and !self.moduleBindingVisible(owner)
+					{
+						self.error("cannot assign '" + names[i] + "': module '" + owner + "' was imported with @inc; use '" + owner + "." + names[i] + "'")
+						continue
+					}
+					target.text = globalName
+					target.boundGlobal = globalName
+					if !self.assignable(global.typ, results[i], nil) { self.error("cannot assign " + typeName(results[i]) + " to global '" + names[i] + "' of type " + typeName(global.typ)) }
+					if i == 0 and pooledMapValueResult { self.error("pooled value cannot escape its pool") }
+					if i == 0 and borrowedAffineMapValueResult { self.error("borrowed value cannot escape into an owning destination") }
+					continue
+				}
+				constantName = self.constantKey(names[i], self.curModule)
+				if self.consts[constantName] != nil and self.moduleBindingVisible(self.constModules[constantName])
+				{
+					self.error("cannot assign to constant '" + names[i] + "'")
+					continue
+				}
+			}
+			if existing != nil
+			{
+				existing.borrowReturnSource = returnSources[i]
+				if !self.borrowReturnStorageAlias(existing.typ, results[i]) { existing.borrowReturnSource = "" }
+				if existing.constant
+				{
+					self.error("cannot assign to constant '" + names[i] + "'")
+				}
+				else if !self.assignable(existing.typ, results[i], nil)
+				{
+					self.error("cannot assign " + typeName(results[i]) + " to " + typeName(existing.typ) + " variable '" + names[i] + "'")
+				}
+				if i == 0 and pooledMapValueResult and !existing.pooled { self.error("pooled value cannot escape its pool") }
+				if i == 0 and pooledMapValueResult { existing.pooled = true }
+				if i == 0 and borrowedAffineMapValueResult
+				{
+					existing.ownership = "borrowed"
+					existing.owned = false
+				}
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i]) { existing.owned = true }
+			}
+			else
+			{
+				variable = new VarInfo(results[i], false)
+				variable.borrowReturnSource = returnSources[i]
+				variable.declarationLine = n.line
+				variable.declarationSource = self.diagnosticPath()
+				if manualSourceOwned and self.manualTupleContainsOwnedValue(results[i]) { variable.owned = true }
+				if i == 0 and pooledMapValueResult { variable.pooled = true }
+				self.declareVariable(names[i], variable)
+				if i == 0 and borrowedAffineMapValueResult
+				{
+					variable.ownership = "borrowed"
+					variable.owned = false
+				}
+			}
+		}
+		if manualSourceOwned { manualSource.moved = true }
+		for target = n.extra
+		{
+			if target.kind == syntax.N.Name { self.recordScalarBinding(target,target.text) }
+		}
+		self.recordAssignmentTypes(n,results)
+	}
+}

@@ -28,11 +28,10 @@ amd64 output controls passing. Current findings are in
   integration, including Linux/BSD ABI coverage.
 - Extend structured ARM64 emission to Linux/BSD and Ennui/freestanding targets.
 
-## Source organisation — after the next amd64 unit
+## Source organisation
 
-- After completing and verifying the next amd64 implementation/correctness unit,
-  review method spacing and split oversized classes into focused `extend` files.
-  Fix mehshape first if it removes the required blank lines between methods.
+- Continue splitting oversized analyser, lowering and build-driver sources into
+  focused files as those areas are changed. Preserve method spacing and comments.
 
 ## Correctness repairs
 
