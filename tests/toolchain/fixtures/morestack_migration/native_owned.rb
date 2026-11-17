@@ -2,13 +2,13 @@ require 'fileutils'
 stdlib, output, diagnostics, extra = ARGV
 extra=nil if extra==''
 abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
-abort 'unknown owned provider extension' unless extra.nil? || %w[concat bootstrap borrowed boxed buffers].include?(extra)
+abort 'unknown owned provider extension' unless extra.nil? || %w[concat bootstrap borrowed boxed buffers collections].include?(extra)
 files=%w[rc alloc lists strings host byte_move_x86_64 byte_move_portable/move collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
 names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strCmpSign runtimeSetArgs runtimeStartupArgv strAlloc strLeakRegister strNew strFromCstring bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget coroRootsPush coroRootsPop]
 # Compile nonmoving root maintenance in its existing independent unit. Renamed
 # copies in this allocating/callback module would register their own chain.
 names -= %w[coroRootsPush coroRootsPop]
-if extra == 'boxed'
+if %w[boxed collections].include?(extra)
  files += File.read("#{stdlib}/runtime/coro.meh")
  names += %w[anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish]
 end
@@ -26,30 +26,56 @@ if extra == 'buffers'
  files += File.read("#{stdlib}/runtime/buffer.meh")
  names += %w[bufferNew bufferFree bufferReset bufferLen bufferCap bufferReserve bufferAppend bufferAppendByte bufferFreeze]
 end
+collection_names=%w[hashBytes mapHash mapKeysEqual mapGrow mapNew mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapFree mapTeardownRun mapTeardownFinish mapTeardown setHash setKeysEqual setGrow setNew setAdd setHas setDelete setLen setIter setRetain setRelease setFree]
+collection_bridges=%w[mapNew mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapTeardownFinish setNew setAdd setHas setDelete setLen setIter setRetain setRelease]
+if extra == 'collections'
+ files += File.read("#{stdlib}/runtime/maps.meh") + File.read("#{stdlib}/runtime/sets.meh")
+ names += collection_names
+ # The isolated provider uses a failure-only nil diagnostic, with production
+ # stderr/abort paths. Full backtrace/formatter acceptance belongs to the
+ # complete runtime producer; no positive collection path reaches this hook.
+ traps=File.read("#{stdlib}/runtime/traps.meh")
+ %w[trapWrite runtimeAbort].each do |name|
+  body=traps[/^fn #{name}\(.*?^}/m] or abort "missing production #{name}"
+  files+="\n"+body+"\n"
+ end
+ files += File.read("#{stdlib}/runtime/syscall.meh")
+ files += "\nfn mapNilDeref(kind:string) { trapWrite(kind); runtimeAbort() }\n"
+ names += %w[trapWrite runtimeAbort syscall mapNilDeref]
+end
 renames=names.to_h { |name| [name,name[0].upcase+name[1..-1]] }
 text="@mod provider\nextern fn runtimeRawAlloc(size:uint64) uint64\nextern fn meh_tls_coro_get() uint64\nextern fn meh_runtime_callback_address(index:int64) uint64\nextern fn memoryStatsAdd(index:int64,delta:int64)\nextern fn leakRegister(address:uint64,kind:int64,size:int64)\nextern fn leakUnregister(address:uint64)\n"
+text+="extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64\n" if extra=='collections'
 text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTrackingEnabled:bool=#{diagnostics}\n"
 text+="mut runtimeArgc:int64=0\nmut runtimeArgv:uint64=0\n"
 constants={}
 [File.read("#{stdlib}/runtime/memory_stats.meh"),File.read("#{stdlib}/runtime/callback_addresses.meh"),File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh"),files].each do |source|
- source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume|Any)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each do |key,value|
+ source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume|Any|Map)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each do |key,value|
   next if key=='teardownResumeCallback' && extra!='bootstrap'
-  next if key=='teardownAnyCallback' && extra!='boxed'
+  next if key=='teardownMapCallback' && extra!='collections'
+  next if key=='teardownAnyCallback' && !%w[boxed collections].include?(extra)
   constants[key]=Integer(value)
  end
 end
 constants.each { |name,value| text+="const #{name}:int64=#{value}\n" }
+if extra=='collections'
+ source=File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh")
+ %w[Write Getpid Kill Exit].each do |name|
+  declaration=source[/^const Syscall#{name}:uint64 = \d+$/] or abort "missing syscall #{name}"
+  text+=declaration+"\n"
+ end
+end
 names.each do |name|
  body=files[/^fn #{name}\(.*?^}/m]
  # The capability's compact definition has its closing brace on the same line.
- body=files[/^fn #{name}\([^\n]+\n/] if name=='MehRuntimeAmd64CallbackFrames'
+ body=files[/^fn #{name}\([^\n]+\n/] if name=='MehRuntimeAmd64CallbackFrames' || name=='mapNilDeref'
  abort "missing production #{name}" unless body
  renames.each { |from,to| body=body.gsub(/\b#{Regexp.escape(from)}\b/,to) }
  text+='@unsafe '+body+"\n"
 end
 FileUtils.mkdir_p("#{output}/provider")
 File.write("#{output}/provider/main.meh",text)
-if %w[boxed buffers].include?(extra)
+if %w[boxed buffers collections].include?(extra)
  # Exercise the runtime producer with original names and source authority.
  originals=renames.invert
  runtime=text.gsub(/\b(?:#{originals.keys.map { |key| Regexp.escape(key) }.join('|')})\b/) { |name| originals.fetch(name) }.sub('@mod provider','@mod runtime').gsub('@unsafe ','')
@@ -79,7 +105,7 @@ File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  %w[Push Pop].each { |suffix| f.puts ".globl mehfn.coroRoots#{suffix}\nmehfn.coroRoots#{suffix}:\n jmp rootabi.Root#{suffix}" }
  names.each do |name|
-  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name)
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name) || (extra=='collections' && collection_bridges.include?(name))
   if name=='runtimeStartupArgv'
    # Clear the measurement after return: later list teardown allocations are
    # outside this provider and may run after recursive callers have unwound.

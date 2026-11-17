@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
 open_calls=0; case "$variant" in ordinary-open-callables|ordinary-open-interfaces) open_calls=1;; esac
-runtime_provider=0; case "$variant" in ordinary-boxed|ordinary-buffers) runtime_provider=1;; esac
+runtime_provider=0; case "$variant" in ordinary-boxed|ordinary-buffers|ordinary-collections) runtime_provider=1;; esac
 borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -23,6 +23,12 @@ driver() {
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$2";
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
+collection_nil_control() {
+ if [ "$variant" != ordinary-collections ]; then return; fi
+ printf '#define OWNED_COLLECTION_NIL_CONTROL 1\n' > "$work/nil.c"; cat "$2" >> "$work/nil.c"
+ rc=0; driver "$1" "$work/nil.c" > "$work/nil.log" 2>&1 || rc=$?
+ if [ "$rc" != 134 ] || ! grep -F 'map write' "$work/nil.log" > /dev/null || grep -F 'nil map returned' "$work/nil.log" > /dev/null; then cat "$work/nil.log"; exit 1; fi
+}
 reference_compiler() {
  if [ -x "$work/reference" ]; then return; fi
  mkdir "$work/reference-project"
@@ -33,7 +39,7 @@ reference_compiler() {
  run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
@@ -50,6 +56,9 @@ if [ "$variant" = ordinary-boxed ]; then
 fi
 if [ "$variant" = ordinary-buffers ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_buffers.meh"
+fi
+if [ "$variant" = ordinary-collections ]; then
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_collections.meh"
 fi
 if [ "$variant" = ordinary-borrowed-large ]; then run ruby "$fixture/large_borrowed_source.rb" "$work/main.meh"; fi
 if [ "$variant" = ordinary-errors ]; then
@@ -109,13 +118,14 @@ if [ "$runtime_provider" = 1 ]; then
  reference_compiler
 fi
 for diagnostics in $diagnostic_modes; do
- extension=""; case "$variant" in ordinary-globals) extension=concat;; ordinary-boxed) extension=boxed;; ordinary-buffers) extension=buffers;; esac
+ extension=""; case "$variant" in ordinary-globals) extension=concat;; ordinary-boxed) extension=boxed;; ordinary-buffers) extension=buffers;; ordinary-collections) extension=collections;; esac
  run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" "$extension"
  if [ "$variant" = ordinary-exports ]; then
   run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp rootabi.RootPop", " pxor %xmm1,%xmm1\n jmp rootabi.RootPop"); File.write(p,s)' "$work/bridges.s"
  fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
  if [ "$runtime_provider" = 1 ]; then printf '#define OWNED_NATIVE_PROVIDER 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-collections ]; then printf '#define OWNED_COLLECTION_CONTROL 1\n#define OWNED_ANY_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-buffers ]; then printf '#define OWNED_BUFFER_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-boxed ]; then printf '#define OWNED_ANY_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
@@ -141,12 +151,17 @@ for diagnostics in $diagnostic_modes; do
   awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
  done
  cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/base.s"
+ if [ "$variant" = ordinary-collections ]; then cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/base.s"; fi
  printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/base.s"
  bridges="$work/bridges.s"; if [ "$runtime_provider" = 1 ]; then bridges="$work/native-bridges.s"; fi
  cat "$work/base.s" "$bridges" > "$work/support.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
  pipeline=legacy; native "$work/rootabi/main.meh" "$work/rootabi.o"
  for pipeline in legacy local registers; do
+  if [ "$variant" = ordinary-collections ]; then
+   native "$fixture/scalar_collections.meh" "$work/scalar-collections.o"
+   run ruby -e 's=File.binread(ARGV[0]); %w[meh_morestack mehfn.MehRuntimeAmd64CallbackFrames].each { |name| abort "missing scalar collection frame check: #{name}" unless s.include?(name+"\0") }' "$work/scalar-collections.o"
+  fi
   native "$work/main.meh" "$work/recursion.o"
   if [ "$runtime_provider" = 1 ]; then
    run native_provider "$work/provider.o"
@@ -158,6 +173,7 @@ for diagnostics in $diagnostic_modes; do
   fi
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/support.o" "$@" -o "$work/combined.o"
   run driver "$work/combined.o" "$work/driver.c"
+  collection_nil_control "$work/combined.o" "$work/driver.c"
   printf 'PASS owned recursion: %s diagnostics=%s variant=%s\n' "$pipeline" "$diagnostics" "$variant"
   if [ "$variant" = ordinary-buffers ]; then
    # Buffer transport also works under the unchanged default callable policy.
@@ -167,6 +183,13 @@ for diagnostics in $diagnostic_modes; do
    printf 'PASS closed-policy buffer recursion: %s\n' "$pipeline"
   fi
  done
+ if [ "$variant" = ordinary-collections ]; then
+  printf 'preserve output\n' > "$work/closed-collections.o"; cp "$work/closed-collections.o" "$work/expected-closed.o"
+  if (export MEH_AMD64_CALLABLE_ABI=closed; native_command "$fixture/scalar_collections.meh" "$work/closed-collections.o") > "$work/closed-collections.log" 2>&1; then printf 'Closed collection recursion was accepted\n' >&2; exit 1; fi
+  grep -F 'recursive calls require runtime stack growth' "$work/closed-collections.log" > /dev/null || { cat "$work/closed-collections.log"; exit 1; }
+  cmp "$work/expected-closed.o" "$work/closed-collections.o"
+  printf 'PASS scalar collection frame admission and closed-policy output preservation\n'
+ fi
  if [ "$runtime_provider" = 1 ]; then
   # A checked SDK must reject an unproved dependency, preserving old output.
   cp "$work/provider-stdlib/runtime/runtime.meh" "$work/provider-original.meh"
@@ -229,6 +252,7 @@ for diagnostics in $diagnostic_modes; do
    run "$work/reference" "$work/readers/main.meh" "$stdlib" "$work/readers.ll"
   fi
   cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
+  if [ "$variant" = ordinary-collections ]; then cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/reference-support.s"; fi
   symbols=meh_relocate_address
   if [ "$base_variant" != ordinary ]; then symbols="$symbols meh_current_fp"; fi
   for symbol in $symbols; do
@@ -245,7 +269,7 @@ for diagnostics in $diagnostic_modes; do
    if [ "$open_calls" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
    if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
    if [ "$part" = readers ]; then roots=mehfn.readers.$reader_symbol; fi
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze,provider.MapNew,provider.MapRetain,provider.MapRelease,provider.MapSet,provider.MapGet,provider.MapDelete,provider.MapLen,provider.MapIter,provider.MapTeardownFinish,provider.SetNew,provider.SetRetain,provider.SetRelease,provider.SetAdd,provider.SetHas,provider.SetDelete,provider.SetLen,provider.SetIter; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
@@ -257,6 +281,7 @@ for diagnostics in $diagnostic_modes; do
    set --; if [ "$open_calls" = 1 ]; then set -- "$work/makers-llvm.o" "$work/readers-llvm.o"; fi
    run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/rootabi.o" "$work/reference-support.o" "$@" -o "$work/llvm.o"
    run driver "$work/llvm.o" "$work/reference.c"
+   collection_nil_control "$work/llvm.o" "$work/reference.c"
    printf 'PASS owned recursion: LLVM O%s diagnostics=%s variant=%s\n' "$level" "$diagnostics" "$variant"
    if [ "$variant" = ordinary-exports ]; then printf 'LLVM three-word results: source semantics checked; direct C sret ABI remains unsupported\n'; fi
   done
