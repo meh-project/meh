@@ -1,0 +1,288 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	// emitGlobals emits every module-level `var` as a mutable global, folding
+	// its constant initialiser. Scalars and pointers use their LLVM type; the
+	// meh.str struct holds string values (referenced by address).
+	fn emitGlobals()
+	{
+		for i = 0; i < len(self.moduleGlobals); i += 1
+		{
+			n = self.moduleGlobals[i]
+			if n.text2 == ""
+			{
+				continue
+			}
+			t = self.typeFromTypeName(n.text2)
+			lines = new([]string)
+			if len(n.parts) > 0 and IsNilLiteral(n.parts[0])
+			{
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " zeroinitializer")
+			}
+			else if len(n.parts) > 0 and self.foldGlobal(n.parts[0], t, "var." + n.text, lines)
+			{
+				for j = 0; j < len(lines); j += 1
+				{
+					append(self.globals, lines[j])
+				}
+			}
+			else if t.kind == TK.Str
+			{
+				// Match the seed compiler: an omitted string initialiser uses the
+				// immortal empty string, so it is safe to read immediately.
+				empty = self.stringLiteral("")
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + "i64 ptrtoint (ptr " + empty + " to i64), align 8")
+			}
+			else
+			{
+				// No foldable initialiser: zero-init the global.
+				append(self.globals, "@var." + n.text + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " zeroinitializer")
+			}
+			self.varGlobals[n.text] = "@var." + n.text
+			self.varTypes[n.text] = t
+		}
+	}
+
+	// A freestanding image has no dynamic symbol interposition. LLVM must use
+	// direct references rather than a GOT that the image writer cannot resolve.
+	fn mutableGlobalStorage() string
+	{
+		if self.freestanding { ret "dso_local global " }
+		ret "global "
+	}
+
+	// foldGlobal emits the mutable global(s) for a constant expression of the
+	// given type under the given name, mirroring foldConst.
+	fn foldGlobal(n:syntax.Node, t:SType, name:string, lines:[]string) bool
+	{
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool or t.kind == TK.Float
+		{
+			v, ok = foldScalar(self, n)
+			if t.kind == TK.Float { v, ok = self.foldFloatConstant(n) }
+			if !ok
+			{
+				ret false
+			}
+			if t.kind == TK.Float { v = llvmFloat(v) }
+			append(lines, "@" + name + " = " + self.mutableGlobalStorage() + self.llvmType(t) + " " + v)
+			ret true
+		}
+		if t.kind == TK.Str
+		{
+			// A mutable string global holds a pointer to an immortal pooled
+			// string; reassignment stores a new pointer and releases the old.
+			value, ok = FoldStaticString(n, self.constNodes)
+			if !ok { ret false }
+			l = strbytes(value).len()
+			append(lines, "@" + name + ".data = private unnamed_addr constant [" + (l + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+			append(lines, "@" + name + ".init = private constant %meh.str { i32 2147483647, ptr @" + name + ".data, i64 0, i64 " + l.str() + " }")
+			append(lines, "@" + name + " = " + self.mutableGlobalStorage() + "ptr @" + name + ".init")
+			ret true
+		}
+		ret false
+	}
+
+	// emitConsts emits every module const as an immutable global. The resolved
+	// type is read from the node's text2 annotation (set by the analyser).
+	fn emitConsts()
+	{
+		for i = 0; i < len(self.moduleConsts); i += 1
+		{
+			n = self.moduleConsts[i]
+			if n.text2 == ""
+			{
+				continue
+			}
+			t = self.typeFromTypeName(n.text2)
+			lines = new([]string)
+			policyName = RuntimePolicyName(n.text)
+			if RuntimePolicySource(n.source, self.stdlibSources["runtime"]) and (policyName == "runtimeDiagnosticsEnabled" or policyName == "runtimeLeakTrackingEnabled" or
+				(self.fixedWorkers > 0 and policyName == "coroFixedWorkerTotal") or
+				(self.race and policyName == "coroRaceEnabled"))
+			{
+				value = self.fixedWorkers.str()
+				if policyName == "runtimeDiagnosticsEnabled" { value = self.runtimeTelemetry.str() }
+				if policyName == "runtimeLeakTrackingEnabled" { value = (self.runtimeTelemetry or self.leakcheck).str() }
+				if policyName == "coroRaceEnabled" { value = "true" }
+				append(lines, "@" + "const." + n.text + " = private constant " + self.llvmType(t) + " " + value)
+				for j = 0; j < len(lines); j += 1 { append(self.globals, lines[j]) }
+				self.constGlobals[n.text] = "@const." + n.text
+				self.constTypes[n.text] = t
+				self.constValues[n.text] = value
+				continue
+			}
+			if !self.foldConst(n.parts[0], t, "const." + n.text, lines)
+			{
+				if t.kind == TK.Float
+				{
+					self.irError = "could not evaluate floating constant '" + n.text + "' at " + n.source + ":" + n.line.str()
+					ret
+				}
+				if t.kind==TK.Int or t.kind==TK.UInt or t.kind==TK.Bool
+				{ self.irError="could not evaluate scalar constant '"+n.text+"' at "+n.source+":"+n.line.str(); ret }
+				continue
+			}
+			for j = 0; j < len(lines); j += 1
+			{
+				append(self.globals, lines[j])
+			}
+			self.constGlobals[n.text] = "@const." + n.text
+			self.constTypes[n.text] = t
+			// Cache the scalar value so a constant can reference it flat.
+			if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool or t.kind == TK.Float
+			{
+				v, ok = foldScalar(self, n.parts[0])
+				if t.kind == TK.Float { v, ok = self.foldFloatConstant(n.parts[0]) }
+				if ok
+				{
+					self.constValues[n.text] = v
+				}
+			}
+		}
+	}
+
+	// foldConst emits the IR global(s) for a constant expression of the given
+	// type under the given name. Data globals (list backing arrays, string
+	// bytes) are appended to lines too.
+	fn foldConst(n:syntax.Node, t:SType, name:string, lines:[]string) bool
+	{
+		if t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Bool
+		{
+			v, ok = foldScalar(self, n)
+			if !ok
+			{
+				ret false
+			}
+			append(lines, "@" + name + " = private constant " + self.llvmType(t) + " " + v)
+			ret true
+		}
+		if t.kind == TK.Float
+		{
+			v, ok = self.foldFloatConstant(n)
+			if !ok
+			{
+				ret false
+			}
+			append(lines, "@" + name + " = private constant " + self.llvmType(t) + " " + llvmFloat(v))
+			ret true
+		}
+		if t.kind == TK.Str
+		{
+			// The const global holds the meh.str struct value; references use
+			// its address directly (a string value is a pointer to the struct).
+			value, ok = FoldStaticString(n, self.constNodes)
+			if !ok { ret false }
+			l = strbytes(value).len()
+			append(lines, "@" + name + ".data = private unnamed_addr constant [" + (l + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+			append(lines, "@" + name + " = private constant %meh.str { i32 2147483647, ptr @" + name + ".data, i64 0, i64 " + l.str() + " }")
+			ret true
+		}
+		if t.kind == TK.List
+		{
+			element = self.typeFromTypeName(str(strbytes(t.name), 5, len(t.name) - 5))
+			items = new([]string)
+			ok = true
+			if n.kind == syntax.N.List
+			{
+				for i = 0; i < len(n.parts); i += 1
+				{
+					v, vok = foldScalar(self, n.parts[i])
+					if element.kind == TK.Float { v, vok = self.foldFloatConstant(n.parts[i]) }
+					if !vok
+					{
+						ok = false
+					}
+					else
+					{
+						if element.kind == TK.Float { v = "bitcast (double " + llvmFloat(v) + " to i64)" }
+						append(items, "i64 " + v)
+					}
+				}
+			}
+			else if n.kind == syntax.N.New and syntax.StrHasPrefix(n.extra[0].text, "list:")
+			{
+				// Empty list literal.
+				ok = true
+			}
+			else
+			{
+				ok = false
+			}
+			if !ok
+			{
+				ret false
+			}
+			count = len(items)
+			if count == 0
+			{
+				append(lines, "@" + name + ".data = private constant [0 x i64] zeroinitializer")
+			}
+			else
+			{
+				joined = ""
+				for i = 0; i < len(items); i += 1
+				{
+					if i > 0
+					{
+						joined = joined + ", "
+					}
+					joined = joined + items[i]
+				}
+				append(lines, "@" + name + ".data = private constant [" + count.str() + " x i64] [" + joined + "]")
+			}
+			append(lines, "@" + name + " = private constant %meh.list { i32 2147483647, i64 " + count.str() + ", i64 " + count.str() + ", ptr getelementptr inbounds ([" + count.str() + " x i64], ptr @" + name + ".data, i64 0, i64 0) }")
+			ret true
+		}
+		if t.kind == TK.Struct
+		{
+			info, hasInfo = self.structs[t.name]
+			if !hasInfo
+			{
+				ret false
+			}
+			fields = new([]string)
+			for i = 0; i < len(info.fields); i += 1
+			{
+				fld = info.fields[i]
+				fieldType = self.llvmType(fld.typ)
+				value = "zeroinitializer"
+				if n.kind == syntax.N.New and len(n.more) > 0
+				{
+					for j = 0; j < len(n.more); j += 1
+					{
+						me = n.more[j]
+						if len(me.parts) > 0 and me.parts[0].kind == syntax.N.Name and me.parts[0].text == fld.name
+						{
+							fv, fok = foldScalar(self, me.parts[1])
+							if fld.typ.kind == TK.Float { fv, fok = self.foldFloatConstant(me.parts[1]) }
+							if fok
+							{
+								if fld.typ.kind == TK.Float { fv = llvmFloat(fv) }
+								value = fv
+							}
+						}
+					}
+				}
+				append(fields, fieldType + " " + value)
+			}
+			joined = ""
+			for i = 0; i < len(fields); i += 1
+			{
+				if i > 0
+				{
+					joined = joined + ", "
+				}
+				joined = joined + fields[i]
+			}
+			append(lines, "@" + name + " = private constant %" + t.name + " { " + joined + " }")
+			ret true
+		}
+		ret false
+	}
+
+
+	// ---- functions ----------------------------------------------------------
+}

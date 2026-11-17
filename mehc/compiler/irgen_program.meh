@@ -1,0 +1,513 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	// Call the user entry with its declared type and retain its process status.
+	fn emitMainStatusCall(resultType:string) string
+	{
+		if resultType == "void"
+		{
+			self.emit("  call void @meh.user.main()")
+			ret "0"
+		}
+		self.emit("  %meh.main.result = call " + resultType + " @meh.user.main()")
+		self.emit("  %meh.main.status = trunc " + resultType + " %meh.main.result to i32")
+		ret "%meh.main.status"
+	}
+
+	// ---- program ------------------------------------------------------------
+
+	fn genProgram(items:[]syntax.Node, name:string) string
+	{
+		// Mark the root source before registering flattened imports. Without this,
+		// nodes from an unannotated program can inherit the last imported module.
+		self.programPath = name
+		registerProfileStart = TracePhaseBegin(name, "ir-register")
+		self.registerModules(items)
+		self.registerFunctions(items)
+		// Function and interface signatures are registered before classes so
+		// calls can resolve in either declaration order. Their type probes must
+		// not retain an unresolved result from before the class table exists.
+		self.typeCache = new(map[string]SType)
+		self.registerStructs(items)
+		self.typeCache = new(map[string]SType)
+		self.normaliseCResultSignatures()
+		self.emitExternDeclarations(items)
+		self.prepareInterfaceMetadata()
+		// Native-stack programs do not need the coroutine stack-growth
+		// trampoline.  Determine this before emitting any function prologue;
+		// runtime sources contain coroutine implementations themselves, but
+		// are not roots unless the user program actually uses `co`.
+		if !self.usesCoro
+		{
+			for n = items
+			{
+				if !self.runtimeNode(n) and self.nodeHasCo(n)
+				{
+					self.usesCoro = true
+					self.runtimeFull = true
+					break
+				}
+			}
+		}
+		TracePhaseEnd(name, "ir-register", registerProfileStart, true)
+
+		declarationsProfileStart = TracePhaseBegin(name, "ir-declarations")
+		self.emit("; ModuleID = '" + name + "'")
+		self.emit("source_filename = \"" + name + "\"")
+		self.emit("target datalayout = \"" + self.dataLayout() + "\"")
+		self.emit("target triple = \"" + self.targetTriple + "\"")
+		self.emit("")
+		self.emit("%meh.str = type { i32, ptr, i64, i64 }")
+		self.emit("%meh.list = type { i32, i64, i64, ptr }")
+		self.emit("%meh.iface = type { ptr, ptr }")
+		// isSend is i64, not i32: a 32-bit field leaves four padding bytes that
+		// the frame-root relocation scan could mistake for a stack address.
+		self.emit("%meh.select_case = type { ptr, i64, ptr, ptr }")
+		for i = 0; i < len(self.typeDefs); i += 1
+		{
+			self.emit(self.typeDefs[i])
+		}
+		self.emit("")
+		// Declarations.
+		declLines = strbytes(irDeclares(self.usesCoro and !self.freestanding))
+		start = 0
+		for i = 0; i <= len(declLines); i += 1
+		{
+			if i == len(declLines) or declLines[i] == 10
+			{
+				if i > start
+				{
+					self.emit(str(declLines, start, i - start))
+				}
+				start = i + 1
+			}
+		}
+		self.emit("")
+		self.emit(self.stderrSym() + " = external global ptr, align 8")
+		emittedExterns = new(map[string]bool)
+		for i = 0; i < len(self.externDecls); i += 1
+		{
+			declaration = self.externDecls[i]
+			// Modules can import the same C prototype, including runtime externs.
+			// Keep different prototypes visible to LLVM's conflict checks.
+			if emittedExterns[declaration] { continue }
+			emittedExterns[declaration] = true
+			self.emit(declaration)
+		}
+		if self.runtimeMinimal or self.runtimeBasic
+		{
+			self.emit("declare void @mehfn.divZero(i64, i64)")
+			self.emit("declare void @mehfn.nilDeref(i64, i64)")
+		}
+		if self.runtimeMinimal
+		{
+			self.emit("declare i64 @mehfn.runtimeRawAlloc(i64)")
+			self.emit("declare void @mehfn.runtimeRawFree(i64)")
+			self.emit("declare i64 @mehfn.classAlloc(i64)")
+			self.emit("declare void @mehfn.retain(i64)")
+			self.emit("declare void @mehfn.release(i64, i64)")
+			self.emit("declare void @mehfn.runtimeAbort()")
+			self.emit("declare void @mehfn.strRetain(i64)")
+			self.emit("declare void @mehfn.strRelease(i64)")
+		}
+		if self.externalRuntime
+		{
+			self.rawStringLiteral("error: incompatible Meh runtime ABI\n")
+			self.rawStringLiteral("error: incompatible Meh shared ABI in runtime\n")
+			self.rawStringLiteral("error: incompatible Meh diagnostic provider flavour\n")
+			self.emit("declare i64 @write(i32, ptr, i64)")
+			self.emit("declare i64 @mehfn.MehCompilerABI()")
+			self.emit("declare i64 @mehfn.MehRuntimeDiagnostics()")
+			// Channel operations are emitted directly by channel expressions.
+			// Keep their runtime labels stable rather than anonymising imports.
+			self.emit("declare ptr @mehfn.chanNew(i64, i64)")
+			self.emit("declare void @mehfn.chanSend(i64, i64)")
+			self.emit("declare void @mehfn.chanSendOwned(i64, i64, i64)")
+			self.emit("declare i1 @mehfn.chanRecv(i64, i64)")
+			self.emit("declare i1 @mehfn.chanRecvOwned(i64, i64, i64)")
+			self.emit("declare void @mehfn.chanClose(i64)")
+			self.emit("declare void @mehfn.chanFree(i64, i64)")
+			self.emitRuntimeDeclarations(items)
+		}
+		if self.externalStdlib
+		{
+			self.rawStringLiteral("error: incompatible Meh standard-library ABI\n")
+			self.rawStringLiteral("error: incompatible Meh diagnostic provider flavour\n")
+			self.emit("declare i64 @meh_std.MehStdABI()")
+			self.emit("declare i64 @meh_std.MehStdDiagnostics()")
+			self.emitStdlibDeclarations(items)
+		}
+		TracePhaseEnd(name, "ir-declarations", declarationsProfileStart, true)
+
+		// Module consts are emitted as immutable globals, alongside the string
+		// globals that their initialisers may reference.
+		globalsProfileStart = TracePhaseBegin(name, "ir-globals")
+		self.registerConsts(items)
+		self.emitConsts()
+		self.emitEmbedded(items)
+		self.emitGlobals()
+		self.emit("")
+		TracePhaseEnd(name, "ir-globals", globalsProfileStart, true)
+
+		topLevelProfileStart = TracePhaseBegin(name, "ir-top-level")
+		hasMain = false
+		mainSig:FnSig = nil
+		topHasCo = self.usesCoro
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.Function and n.text == "main"
+			{
+				key = n.text
+				if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+				sig = self.functions[key]
+				if self.isProgramEntry(n.text, sig) { hasMain = true; mainSig = sig }
+			}
+			if n.kind != syntax.N.Directive and n.kind != syntax.N.Mod and n.kind != syntax.N.Inc and
+				n.kind != syntax.N.Use and n.kind != syntax.N.Link and n.kind != syntax.N.Build and
+				n.kind != syntax.N.Function and n.kind != syntax.N.ExternFn and n.kind != syntax.N.Method and
+				n.kind != syntax.N.Struct and n.kind != syntax.N.Class and n.kind != syntax.N.Union and
+				n.kind != syntax.N.Variant and n.kind != syntax.N.Extension and n.kind != syntax.N.Enum and
+				n.kind != syntax.N.Interface and n.kind != syntax.N.Capability
+			{
+				if self.nodeHasCo(n) { topHasCo = true }
+			}
+		}
+		self.emit("@print.format = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1")
+		self.emit("@print.format.p = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1")
+		self.emit("")
+		self.fnOut = new([]string)
+		self.functionsOut = new([]string)
+		self.inFunction = true
+		// Top-level statements form meh.user.main. Give them a function
+		// context so division and modulo can read the signature's unchecked
+		// flag; a nil signature used to abort codegen.
+		self.current = new FnSig
+		self.current.module = self.primaryModule
+		self.poolStack = new([]string)
+		self.poolNames = new([]string)
+		self.poolScopeDepth = new([]int64)
+		self.poolCoroScopes = new([]bool)
+		self.scopedCoro = topHasCo
+		if !hasMain and !self.freestanding and !self.libraryMode
+		{
+			// Top-level statements run in meh.user.main.
+			self.emit("define void @meh.user.main() " + self.userFunctionAttributes() + " {")
+			self.emit("entry:")
+			self.emitStackCheck()
+			if topHasCo
+			{
+				self.scopeBegin()
+			}
+			// Module constants and globals have already been emitted as IR globals.
+			self.fnDefers = new([]DeferredStatement)
+			self.prepareFunctionDefers(items)
+			// Do not lower the prelude's declarations as executable top-level
+			// statements: doing so initialises every runtime constant in a small
+			// program and drags its managed-string cleanup path into main.
+			for i = 0; i < len(items); i += 1
+			{
+				n = items[i]
+				if n.kind == syntax.N.VarDecl and (n.flag or n.value == 1)
+				{
+					continue
+				}
+				if n.kind == syntax.N.CommentLine { continue }
+				if n.line > 0 { self.curLine = n.line }
+				self.genStmt(n)
+			}
+			if !self.returned
+			{
+				self.emitDefers()
+				if topHasCo
+				{
+					self.scopePopTo()
+				}
+				self.releaseManaged()
+				self.endPools()
+				self.emit("  ret void")
+			}
+			self.emit("}")
+			self.emit("")
+		}
+		self.finishFunction()
+		TracePhaseEnd(name, "ir-top-level", topLevelProfileStart, true)
+
+		functionsProfileStart = TracePhaseBegin(name, "ir-functions")
+		formatterHelpers = new(map[string]syntax.Node)
+		for i = 0; i < len(items); i += 1
+		{
+			if self.progress != nil and i % 16 == 0 { self.progress() }
+			n = items[i]
+			if n.kind == syntax.N.Function
+			{
+				// Formatter helpers have compiler-reserved runtime symbols. Select
+				// them by that stable identity: installed module loading may discard
+				// source paths and local @mod markers before IR generation.
+				if self.isFormatterRuntimeHelper(n.text) and self.runtimeNode(n)
+				{
+					formatterHelpers[n.text] = n
+					continue
+				}
+				if (!self.externalRuntime or !self.runtimeNode(n)) and
+					(!self.externalStdlib or !self.stdlibNode(n)) { self.genFunction(n); self.emitLibraryCTuple(n) }
+			}
+			else if n.kind == syntax.N.Class
+			{
+				if self.externalRuntime and self.runtimeNode(n) { continue }
+				for j = 0; j < len(n.tail); j += 1
+				{
+					if n.tail[j].kind == syntax.N.Method
+					{
+						self.genMethod(n.text, n.tail[j])
+					}
+				}
+				self.genClassDealloc(n.text, n)
+			}
+			else if n.kind == syntax.N.Struct or n.kind == syntax.N.Union or n.kind == syntax.N.Variant
+			{
+				if !self.externalRuntime or !self.runtimeNode(n) { self.genDataDealloc(n.text, n) }
+			}
+			else if n.kind == syntax.N.Extension
+			{
+				if self.externalRuntime and self.runtimeNode(n) { continue }
+				for j = 0; j < len(n.tail); j += 1
+				{
+					if n.tail[j].kind == syntax.N.Method
+					{
+						self.genMethod(n.text, n.tail[j])
+					}
+				}
+			}
+		}
+		for helper = ["fmtRender", "fmtRenderIntValue", "fmtRenderFloatValue"]
+		{
+			if !self.requiredRuntimeFunctions[helper] and !self.libraryWholeObject { continue }
+			node, present = formatterHelpers[helper]
+			if !present
+			{
+				if self.irError == "" { self.irError = "loaded runtime does not define required formatter helper '" + helper + "'" }
+				continue
+			}
+			if !self.externalRuntime { self.genFunction(node) }
+		}
+		TracePhaseEnd(name, "ir-functions", functionsProfileStart, true)
+		self.emitStructGlobalDefaults()
+
+		finaliseProfileStart = TracePhaseBegin(name, "ir-finalise")
+		self.inFunction = false
+		// String globals were discovered during function emission; they must
+		// precede the function definitions.
+		for i = 0; i < len(self.globals); i += 1
+		{
+			append(self.out, self.globals[i])
+		}
+		self.emit("")
+		for i = 0; i < len(self.functionsOut); i += 1
+		{
+			append(self.out, self.functionsOut[i])
+		}
+		if self.freestanding and !self.runtimeMinimal and !self.runtimeBasic
+		{
+			self.emit("define ptr @memset(ptr %dest, i32 %value, i64 %length) {")
+			self.emit("entry:")
+			self.emit("  %empty = icmp eq i64 %length, 0")
+			self.emit("  br i1 %empty, label %done, label %loop")
+			self.emit("loop:")
+			self.emit("  %offset = phi i64 [ 0, %entry ], [ %next, %loop ]")
+			self.emit("  %byte = trunc i32 %value to i8")
+			self.emit("  %at = getelementptr i8, ptr %dest, i64 %offset")
+			self.emit("  store volatile i8 %byte, ptr %at, align 1")
+			self.emit("  %next = add i64 %offset, 1")
+			self.emit("  %more = icmp ult i64 %next, %length")
+			self.emit("  br i1 %more, label %loop, label %done")
+			self.emit("done:")
+			self.emit("  ret ptr %dest")
+			self.emit("}")
+			self.emit("")
+		}
+		for i = 0; i < len(self.stubs); i += 1
+		{
+			append(self.out, self.stubs[i])
+		}
+		for i = 0; i < len(self.wrappers); i += 1
+		{
+			append(self.out, self.wrappers[i])
+		}
+		if !self.libraryMode and !self.freestanding
+		{
+			mainResultType = "void"
+			if hasMain { mainResultType = self.fnResultType(mainSig) }
+			if self.usesCoro
+			{
+				if mainResultType != "void" { self.emit("@meh.main.exit.status = internal global i32 0, align 4") }
+				self.emit("define void @meh.runtime.main.wrapper(ptr %ignored) #0 {")
+				self.emit("entry:")
+				status = self.emitMainStatusCall(mainResultType)
+				if mainResultType != "void" { self.emit("  store i32 " + status + ", ptr @meh.main.exit.status, align 4") }
+				self.emit("  ret void")
+				self.emit("}")
+				self.emit("")
+			}
+			self.emit("define i32 @main(i32 %0, ptr %1, ptr %2) #0 {")
+			self.emit("entry:")
+			if self.externalRuntime
+			{
+				self.emitRuntimeAbiCheck()
+				self.emitCompilerAbiCheck()
+				self.emitDiagnosticsCheck(false)
+			}
+			if self.externalStdlib { self.emitStdlibAbiCheck(); self.emitDiagnosticsCheck(true) }
+			self.emit("  %runtime.argc = zext i32 %0 to i64")
+			self.emit("  call void @mehfn.runtimeSetArgs(i64 %runtime.argc, ptr %1)")
+			self.emit("  call void @mehfn.runtimeSetEnvironment(ptr %2)")
+			// Only embedded assets need eager runtime state. The allocator is lazy,
+			// so a literal-only program can start without constructing managed
+			// runtime containers or its ARC machinery.
+			if len(self.embeddedCalls) > 0 and !self.runtimeFull
+			{
+				self.emit("  call void @mehfn.runtimeStartupBase()")
+			}
+			if self.runtimeFull
+			{
+				self.emit("  call void @mehfn.runtimeStartup()")
+				if self.runtimeTelemetry
+				{
+					self.emit("  call void @mehfn.runtimeTelemetryStartup()")
+				}
+				if self.leakcheck
+				{
+					self.emit("  call void @mehfn.runtimeLeakStartup()")
+				}
+			}
+			else if self.leakcheck
+			{
+				self.emit("  call void @mehfn.runtimeLeakStartup()")
+			}
+			for i = 0; i < len(self.embeddedCalls); i += 1
+			{
+				self.emit(self.embeddedCalls[i])
+			}
+			mainStatus = "0"
+			if self.usesCoro
+			{
+				self.emit("  call void @mehfn.coroRuntimeMain(i64 ptrtoint (ptr @meh.user.main to i64), i64 ptrtoint (ptr @meh.runtime.main.wrapper to i64))")
+				if mainResultType != "void"
+				{
+					self.emit("  %meh.main.status = load i32, ptr @meh.main.exit.status, align 4")
+					mainStatus = "%meh.main.status"
+				}
+			}
+			else
+			{
+				mainStatus = self.emitMainStatusCall(mainResultType)
+			}
+			if self.runtimeFull
+			{
+				if self.runtimeTelemetry
+				{
+					self.emit("  call void @mehfn.runtimeTelemetryShutdown()")
+				}
+				else if self.leakcheck
+				{
+					self.emit("  call void @mehfn.runtimeLeakShutdown()")
+				}
+			}
+			else if self.leakcheck
+			{
+				self.emit("  call void @mehfn.runtimeLeakShutdown()")
+			}
+			self.emit("  ret i32 " + mainStatus)
+			self.emit("}")
+			self.emit("")
+		}
+		else if self.libraryMode
+		{
+			// Static consumers have no generated process main. Always expose the
+			// wrapper's initialisation target, even when this archive has no
+			// embedded assets.
+			linkage = ""
+			if len(self.embeddedCalls) == 0 { linkage = "weak " }
+			self.emit("define " + linkage + "void @meh.library.init() #0 {")
+			self.emit("entry:")
+			if len(self.embeddedCalls) > 0
+			{
+				self.emit("  call void @mehfn.runtimeStartupBase()")
+			}
+			for i = 0; i < len(self.embeddedCalls); i += 1
+			{
+				self.emit(self.embeddedCalls[i])
+			}
+			self.emit("  ret void")
+			self.emit("}")
+			self.emit("")
+		}
+		attributeValues = "\"frame-pointer\"=\"all\""
+		if self.optimiseSize { attributeValues = "optsize " + attributeValues }
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			features = "+reserve-x28,+crc"
+			// LLVM gates the architectural SMC encoding behind +el3. This is a
+			// code-generation feature, not a claim that the generated kernel runs
+			// at EL3: SMCCC callers execute SMC from lower exception levels.
+			if self.freestanding { features = features + ",+el3" }
+			attributeValues = attributeValues + " \"target-features\"=\"" + features + "\""
+		}
+		else if self.containsStr(self.targetTriple, "x86_64") and !self.containsStr(self.targetTriple, "linux")
+		{
+			attributeValues = attributeValues + " \"target-features\"=\"+reserve-r15\""
+		}
+		runtimeAttributeValues = attributeValues
+		// Omitting sanitize_thread suppresses ordinary accesses, but LLVM still
+		// instruments atomic instructions. Private runtime locks must not add
+		// ordering between user coroutines; public completion bridges use #1.
+		if self.race { runtimeAttributeValues = "disable_sanitizer_instrumentation " + runtimeAttributeValues }
+		self.emit("attributes #0 = { " + runtimeAttributeValues + " }")
+		if self.race
+		{
+			self.emit("attributes #1 = { sanitize_thread " + attributeValues + " }")
+		}
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			self.emit("!0 = !{!\"x28\"}")
+		}
+		else if self.containsStr(self.targetTriple, "x86_64") and !self.containsStr(self.targetTriple, "linux")
+		{
+			self.emit("!0 = !{!\"r15\"}")
+		}
+		if self.debugInfo
+		{
+			self.emit("!llvm.dbg.cu = !{!900000}")
+			self.emit("!llvm.module.flags = !{!900001, !900002}")
+			self.emit("!900000 = distinct !DICompileUnit(language: DW_LANG_C, file: !900003, producer: \"mehc\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
+			self.emit("!900001 = !{i32 2, !\"Debug Info Version\", i32 3}")
+			self.emit("!900002 = !{i32 2, !\"Dwarf Version\", i32 5}")
+			self.emit("!900003 = !DIFile(filename: \"" + self.programPath + "\", directory: \".\")")
+			self.emit("!900004 = !DISubroutineType(types: !{})")
+			for id = self.debugMetadata
+			{
+				debugId, _ = parseInt(id)
+				self.emit("!" + id + " = distinct !DISubprogram(name: \"meh\", scope: !900003, file: !900003, line: 1, type: !900004, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !900000)")
+				self.emit("!" + (debugId + 100000).str() + " = !DILocation(line: 1, column: 0, scope: !" + id + ")")
+			}
+		}
+		TracePhaseEnd(name, "ir-finalise", finaliseProfileStart, true)
+		joinProfileStart = TracePhaseBegin(name, "ir-join")
+		result = self.joinOut()
+		TracePhaseEnd(name, "ir-join", joinProfileStart, true)
+		ret result
+	}
+
+	fn joinOut() string
+	{
+		s = ""
+		for i = 0; i < len(self.out); i += 1
+		{
+			s = s + self.out[i] + "\n"
+		}
+		ret s
+	}
+}

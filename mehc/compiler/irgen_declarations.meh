@@ -1,0 +1,294 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	fn emitExternDeclarations(items:[]syntax.Node)
+	{
+		self.curModule = ""
+		for n = items
+		{
+			if n.kind == syntax.N.Directive and n.text == "mod"
+			{
+				self.curModule = n.text2
+				continue
+			}
+			if n.kind == syntax.N.ExternFn { self.emitExternDecl(n) }
+		}
+	}
+
+	// emitExternDecl records the LLVM declaration for an extern function so the
+	// module references the bare C symbol. String params are char* and string
+	// results are char* (wrapped at the call site). Symbols already declared by
+	// the runtime preamble (strlen, strcmp, memcpy, ...) are skipped.
+	fn emitExternDecl(n:syntax.Node)
+	{
+		key = n.text
+		if self.curModule != "" and self.curModule != "main" { key = self.curModule + "." + n.text }
+		sig = self.functions[key]
+		if sig == nil { sig = self.functions[n.text] }
+		if sig == nil
+		{
+			ret
+		}
+		if self.isDeclared(n.text)
+		{
+			ret
+		}
+		if self.sysVRecordSignature(sig) { self.sysVRecordDeclaration(n,sig); ret }
+		params = ""
+		largeRecordResult:SType = nil
+		if len(sig.abiSymbol) == 0 and len(sig.resultNames) == 1
+		{
+			resultType = self.typeFromTypeName(sig.resultNames[0])
+			if self.libraryCRecordLarge(resultType)
+			{
+				largeRecordResult = resultType
+				sretType = "%" + resultType.name
+				if self.libraryCRecordNested(resultType) { sretType = self.libraryCRecordType(resultType.name) }
+				params = "ptr sret(" + sretType + ") align 8"
+			}
+		}
+		if len(sig.abiSymbol) > 0
+		{
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if len(params) > 0 { params = params + ", " }
+				_, pty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(pty))
+			}
+			append(self.externDecls, "declare " + self.fnResultType(sig) + " @" + sig.abiSymbol + "(" + params + ")")
+			ret
+		}
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			if len(params) > 0
+			{
+				params = params + ", "
+			}
+			_, pty = splitNameType(sig.paramNames[i])
+			pt = self.typeFromTypeName(pty)
+			lt = self.llvmType(pt)
+			if pt.kind == TK.Str
+			{
+				lt = "ptr"
+			}
+			else if self.cInterfaceArgumentType(pt) != "" { lt = self.cInterfaceArgumentType(pt) }
+			else if self.isPlainStruct(pt)
+			{
+				cRecordType = self.libraryCRecordArgumentType(pt)
+				if len(cRecordType) > 0 { lt = cRecordType }
+			}
+			params = params + lt
+		}
+		retTy = "void"
+		if largeRecordResult != nil
+		{
+			retTy = "void"
+		}
+		else if len(sig.resultNames) == 1
+		{
+			rt = self.typeFromTypeName(sig.resultNames[0])
+			retTy = self.cScalarResultAttributes(rt) + self.cScalarResultType(rt)
+			if rt.kind == TK.Str or rt.kind == TK.Err
+			{
+				retTy = "ptr"
+			}
+			else if self.isPlainStruct(rt)
+			{
+				// Supported scalar-word records use the C ABI's word or HFA
+				// coercion type rather than the private aggregate spelling.
+				cRecordType = self.libraryCRecordResultType(rt)
+				if len(cRecordType) > 0 { retTy = cRecordType }
+				else { retTy = self.structAggType(rt.name) }
+			}
+		}
+		else if len(sig.resultNames) > 1
+		{
+			// A multi-value extern fills an out-struct passed as a final
+			// pointer argument, matching the C++ driver's bridge ABI.
+			if len(params) > 0
+			{
+				params = params + ", "
+			}
+			params = params + "ptr"
+		}
+		symbol = self.bridgeExternName(n.text)
+		if len(sig.abiSymbol) > 0 { symbol = sig.abiSymbol }
+		append(self.externDecls, "declare " + retTy + " @" + symbol + "(" + params + ")")
+	}
+
+	// isDeclared reports whether a C symbol is already declared by the runtime
+	// preamble (irDeclares), so an extern declaration would be a duplicate.
+	fn isDeclared(name:string) bool
+	{
+		decl = irDeclares(false)
+		if self.containsStr(decl, "@" + name + "(") or self.containsStr(decl, "@" + name + " (")
+		{
+			ret true
+		}
+		ret false
+	}
+
+	fn paramNamesFrom(n:syntax.Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			append(out, p.text + ":" + ty)
+		}
+		ret out
+	}
+
+	fn resultNamesFrom(n:syntax.Node) []string
+	{
+		out = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			append(out, n.more[i].text)
+		}
+		ret out
+	}
+
+	fn typeFromTypeName(name:string) SType
+	{
+		t, has = self.typeCache[name]
+		if has
+		{
+			ret t
+		}
+		t = self.resolveTypeFromTypeName(name)
+		self.typeCache[name] = t
+		ret t
+	}
+
+	fn resolveTypeFromTypeName(name:string) SType
+	{
+		for qualifier = ["take", "borrow", "shared", "sync"]
+		{
+			prefix = qualifier + ":"
+			if !syntax.StrHasPrefix(name, prefix) { continue }
+			base = self.typeFromTypeName(strings.Substring(name, len(prefix), len(name) - len(prefix)))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = prefix
+			out.nullable = base.nullable
+			ret out
+		}
+		if syntax.StrHasPrefix(name, "optional:")
+		{
+			base = self.typeFromTypeName(strings.Substring(name, 9, len(name) - 9))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = base.ownership
+			out.nullable = true
+			ret out
+		}
+		if name == "any"
+		{
+			ret new SType(TK.Interface, 0, "any")
+		}
+		if syntax.StrHasPrefix(name, "iface:")
+		{
+			ret self.typeFromTypeName(str(strbytes(name), 6, len(name) - 6))
+		}
+		if syntax.StrHasPrefix(name, "borrow(")
+		{
+			bs = strbytes(name)
+			separator = -1
+			for i = 7; i + 1 < len(bs); i += 1
+			{
+				if bs[i] == 41 and bs[i + 1] == compilerPathColon
+				{
+					separator = i
+					break
+				}
+			}
+			if separator < 0
+			{
+				ret makeType(TK.Invalid)
+			}
+			base = self.typeFromTypeName(str(bs, separator + 2, len(bs) - separator - 2))
+			out = new SType(base.kind, base.width, base.name)
+			out.ownership = strings.Substring(name, 0, separator + 2)
+			out.nullable = base.nullable
+			ret out
+		}
+		// A variadic parameter resolves to its concrete list type.
+		if isVariadicParam(name)
+		{
+			ret self.typeFromTypeName(variadicListType(name))
+		}
+		if syntax.StrHasPrefix(name, "weak:")
+		{
+			ret self.typeFromTypeName(str(strbytes(name), 5, len(name) - 5))
+		}
+		// Container and function types carry their own embedded type names
+		// (e.g. list:syntax.Node); they must not fall into the module-qualified
+		// resolution below, which would resolve the whole string as a struct.
+		if syntax.StrHasPrefix(name, "tuple:")
+		{
+			ret new SType(TK.Tuple, 0, name)
+		}
+		if syntax.StrHasPrefix(name, "list:") or syntax.StrHasPrefix(name, "map:") or syntax.StrHasPrefix(name, "chan:") or syntax.StrHasPrefix(name, "set:") or syntax.StrHasPrefix(name, "fn:")
+		{
+			ret irTypeFromName(name)
+		}
+		_, hasEnum = self.enums[name]
+		if hasEnum
+		{
+			ret new SType(TK.Int, 64, "")
+		}
+		_, hasStruct = self.structs[name]
+		if hasStruct
+		{
+			ret new SType(TK.Struct, 0, name)
+		}
+		_, hasIface = self.interfaces[name]
+		if hasIface
+		{
+			ret new SType(TK.Interface, 0, name)
+		}
+		// A module-qualified type mod.Type: resolve to the bare name that keys
+		// the struct/interface/enum tables.
+		dot = strIndexOf(name, ".")
+		if dot >= 0
+		{
+			tn = str(strbytes(name), dot + 1, len(name) - dot - 1)
+			_, hs = self.structs[tn]
+			_, hi = self.interfaces[tn]
+			_, he = self.enums[tn]
+			if hs or hi or he
+			{
+				ret self.typeFromTypeName(tn)
+			}
+		}
+		ret irTypeFromName(name)
+	}
+
+	// resolveTypeName maps a module-qualified type name to its bare name, or
+	// leaves an unqualified name unchanged.
+	fn resolveTypeName(name:string) string
+	{
+		if self.structs[name] != nil or self.interfaces[name] != nil { ret name }
+		dot = strIndexOf(name, ".")
+		if dot < 0
+		{
+			ret name
+		}
+		tn = str(strbytes(name), dot + 1, len(name) - dot - 1)
+		_, hs = self.structs[tn]
+		_, hi = self.interfaces[tn]
+		_, he = self.enums[tn]
+		if hs or hi or he
+		{
+			ret tn
+		}
+		ret name
+	}
+}

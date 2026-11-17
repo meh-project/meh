@@ -1,0 +1,174 @@
+@inc strings
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	// isIntrinsic reports whether name is a table-driven syscall intrinsic.
+	fn isIntrinsic(name:string) bool
+	{
+		ret self.findSpec(name) != nil
+	}
+
+	fn findSpec(name:string) IntrinsicSpec
+	{
+		ret FindIntrinsicSpec(IntrinsicCallName(name, self.intrinsicModules))
+	}
+
+	// genSyscall emits a table-driven intrinsic call, mirroring the C++
+	// generateSyscallIntrinsic: the arguments are generated in order, passed
+	// straight through to the runtime symbol, and any owned temporaries named
+	// in the spec are released after the call. Multi-value intrinsics return
+	// the aggregate register for genMultiCallAssign to split.
+	fn genSyscall(n:syntax.Node, name:string) ExprValue
+	{
+		spec = self.findSpec(name)
+		if spec == nil
+		{
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		consumesManagedArgs = IntrinsicConsumesManagedArguments(name)
+		holds = new([]ExprValue)
+		argList = ""
+		for i = 0; i < len(n.parts); i += 1
+		{
+			arg = self.genExpr(n.parts[i])
+			if consumesManagedArgs or IntrinsicBorrowsArgument(spec, i)
+			{
+				arg = self.holdIntrinsicCallValue(arg)
+				if arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err) { append(holds, arg) }
+			}
+			if i > 0
+			{
+				argList = argList + ", "
+			}
+			if name == "SetLen" and i == 0
+			{
+				// The byte list passes as its uint64 address.
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + arg.value + " to i64")
+				argList = argList + "i64 " + ca
+			}
+			else
+			{
+				argList = argList + self.llvmType(arg.typ) + " " + arg.value
+			}
+		}
+		if consumesManagedArgs { self.transferIntrinsicCallHolds(holds) }
+		if len(spec.results) == 0
+		{
+			self.emit("  call void " + spec.runtime + "(" + argList + ")")
+			if !consumesManagedArgs { self.releaseIntrinsicCallHolds(holds) }
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		retType = self.llvmType(self.typeFromTypeName(spec.results[0]))
+		if len(spec.results) > 1
+		{
+			retType = self.fnResultTypeFromNames(spec.results)
+		}
+		r = self.temp()
+		self.emit("  " + r + " = call " + retType + " " + spec.runtime + "(" + argList + ")")
+		rt = self.typeFromTypeName(spec.results[0])
+		if len(spec.results) > 1
+		{
+			// Multi-value: the aggregate register is split by the caller.
+			rt = new SType(TK.Struct, 0, r)
+		}
+		v = new ExprValue(r, rt)
+		if len(spec.results) > 1 { v.resultSignature = self.fnTypeResultSignature(spec.results) }
+		if self.isManaged(rt)
+		{
+			v.owned = true
+		}
+		if !consumesManagedArgs and len(holds) > 0
+		{
+			roots = self.rootOwnedCallResults(v, v.resultSignature)
+			self.releaseIntrinsicCallHolds(holds)
+			self.unrootOwnedCallResults(roots)
+		}
+		ret v
+	}
+
+	// genNumericConversion emits numeric type-name conversions.
+	fn genNumericConversion(n:syntax.Node) ExprValue
+	{
+		name = n.text
+		arg = self.genExpr(n.parts[0])
+		rt = numericConversionType(name)
+		if arg.typ.kind == TK.Str
+		{
+			runtime = "@mehfn.atoi"
+			parsedT = makeType(TK.Int)
+			if rt.kind == TK.UInt
+			{
+				runtime = "@mehfn.atou"
+				parsedT = makeType(TK.UInt)
+			}
+			else if rt.kind == TK.Float
+			{
+				runtime = "@mehfn.atof"
+				parsedT = makeType(TK.Float)
+			}
+			// The int/uint/float parse functions are Meh functions that
+			// release their string parameter, so the caller retains the
+			// argument and nothing is released after the call, exactly like a
+			// direct atoi(s)/atou(s)/atof(s) call.
+			ra = self.temp()
+			self.emit("  " + ra + " = ptrtoint ptr " + arg.value + " to i64")
+			self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+			r = self.temp()
+			self.emit("  " + r + " = call " + self.llvmType(parsedT) + " " + runtime + "(ptr " + arg.value + ")")
+			arg = new ExprValue(r, parsedT)
+		}
+		if rt.kind == TK.Float
+		{
+			value = arg.value
+			if arg.typ.kind != TK.Float
+			{
+				integer = arg.value
+				conv = "sitofp"
+				if arg.typ.kind == TK.UInt or arg.typ.kind == TK.Bool { conv = "uitofp" }
+				if arg.typ.kind == TK.Bool
+				{
+					z = self.temp()
+					self.emit("  " + z + " = zext i1 " + arg.value + " to i64")
+					integer = z
+				}
+				value = self.temp()
+				self.emit("  " + value + " = " + conv + " i64 " + integer + " to double")
+			}
+			if rt.width == 32
+			{
+				narrow = self.temp()
+				self.emit("  " + narrow + " = fptrunc double " + value + " to float")
+				value = self.temp()
+				self.emit("  " + value + " = fpext float " + narrow + " to double")
+			}
+			ret new ExprValue(value, rt)
+		}
+		value = arg.value
+		if arg.typ.kind == TK.Float
+		{
+			conv = "fptosi"
+			if rt.kind == TK.UInt { conv = "fptoui" }
+			value = self.temp()
+			self.emit("  " + value + " = " + conv + " double " + arg.value + " to i64")
+		}
+		else if arg.typ.kind == TK.Bool
+		{
+			value = self.temp()
+			self.emit("  " + value + " = zext i1 " + arg.value + " to i64")
+		}
+		if rt.width < 64
+		{
+			narrow = self.temp()
+			self.emit("  " + narrow + " = trunc i64 " + value + " to i" + rt.width.str())
+			widened = self.temp()
+			ext = "zext"
+			if rt.kind == TK.Int { ext = "sext" }
+			self.emit("  " + widened + " = " + ext + " i" + rt.width.str() + " " + narrow + " to i64")
+			value = widened
+		}
+		ret new ExprValue(value, rt)
+	}
+}

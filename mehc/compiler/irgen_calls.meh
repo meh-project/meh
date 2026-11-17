@@ -1,0 +1,650 @@
+@inc strings
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	fn genCall(n:syntax.Node) ExprValue
+	{
+		name = n.text
+		if (name == "wait" or name == "cancel") and (len(n.parts) == 1 or len(n.parts) == 2)
+		{
+			id = self.genExpr(n.parts[0])
+			self.markCoro()
+			idValue = id.value
+			runtimeName = "cancel"
+			if name == "wait" { runtimeName = "join" }
+			if len(n.parts) == 1
+			{
+				self.emit("  call void @mehfn." + runtimeName + "(i64 " + idValue + ")")
+				ret new ExprValue("0", makeType(TK.Void))
+			}
+			timeout = self.genExpr(n.parts[1])
+			timeoutValue = timeout.value
+			result = self.temp()
+			timeoutName = "cancelTimeout"
+			if name == "wait" { timeoutName = "joinTimeout" }
+			self.emit("  " + result + " = call i1 @mehfn." + timeoutName + "(i64 " + idValue + ", i64 " + timeoutValue + ")")
+			ret new ExprValue(result, makeType(TK.Bool))
+		}
+		if name == "benchmark.CoroPoolStart" or name == "benchmark.CoroPoolWake" or
+			name == "benchmark.CoroDisableNativeWorkers" or name == "benchmark.CoroForcePublication" or
+			name == "benchmark.CoroRestorePublication" or name == "benchmark.CoroWorkerIdentity"
+		{
+			self.markCoro()
+		}
+		if (name == "move" or name == "take") and len(n.parts) == 1 and n.parts[0].kind == syntax.N.Member
+		{
+			// Analysis inserts this transfer for a taking capture-cell argument.
+			field = n.parts[0]
+			obj = self.genExpr(field.parts[0])
+			cn = self.resolveTypeName(obj.typ.name)
+			info = self.structs[cn]
+			t = info.fields[self.fieldIndex(info, field.text)].typ
+			slot = self.fieldAddress(cn, info, field.text, obj.value)
+			value = self.temp()
+			alignment = self.irTypeAlign(self.llvmType(t))
+			self.emit("  " + value + " = load " + self.llvmType(t) + ", ptr " + slot + ", align " + alignment.str())
+			self.storeZeroAligned(slot, t, alignment)
+			v = new ExprValue(value, t)
+			v.owned = true
+			v.unique = true
+			ret v
+		}
+		if (name == "move" or name == "take") and len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
+		{
+			nameNode = n.parts[0]
+			key = nameNode.text
+			if nameNode.boundGlobal != "" { key = nameNode.boundGlobal }
+			slot, hasSlot = self.slots[key]
+			t = self.slotTypes[key]
+			if nameNode.boundGlobal != "" { hasSlot = false }
+			if !hasSlot
+			{
+				slot, hasGlobal = self.varGlobals[key]
+				if !hasGlobal
+				{
+					self.irError = name + "() requires a mutable variable"
+					ret new ExprValue("0", makeType(TK.Invalid))
+				}
+				t = self.varTypes[key]
+			}
+			value = self.temp()
+			self.emit("  " + value + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+			self.storeZero(slot, t)
+			self.forgetCancellationOwner(slot)
+			v = new ExprValue(value, t)
+			v.owned = true
+			v.unique = true
+			v.stack = false
+			if self.minimalRecordType(t)
+			{
+				v.value=self.moveMinimalRecord(slot,key,t,value); ret v
+			}
+			if self.slotStack[nameNode.text] and self.isValueStruct(t)
+			{
+				value = self.copyStructValue(value, t.name)
+				v.value = value
+				v.stack = false
+			}
+			ret v
+		}
+		if name == "share" and len(n.parts) == 1
+		{
+			v = self.genExpr(n.parts[0])
+			if self.isManagedTuple(v.typ)
+			{
+				if !v.owned { v.value = self.secureManagedTuple(v.value, v.typ) }
+			}
+			else if self.isValueStruct(v.typ)
+			{
+				if !v.owned { v.value = self.copyStructValue(v.value, v.typ.name) }
+			}
+			else if (self.isManaged(v.typ) or v.typ.kind == TK.Interface) and !v.owned { self.emitManagedRetain(v.value, v.typ) }
+			v.owned = true
+			// share() creates an additional owner; the result is therefore not
+			// unique even when its source was a fresh value.
+			v.unique = false
+			ret v
+		}
+		if name == "detach" and len(n.parts) == 1
+		{
+			// Detachment consumes the source slot and removes its child from the
+			// current scope before the handle is discarded.
+			if n.parts[0].kind == syntax.N.Name
+			{
+				slot, hasSlot = self.slots[n.parts[0].text]
+				if n.parts[0].boundGlobal != "" { slot = self.varGlobals[n.parts[0].boundGlobal]; hasSlot = slot != "" }
+				if hasSlot
+				{
+					t = self.slotTypes[n.parts[0].text]
+					if n.parts[0].boundGlobal != "" { t = self.varTypes[n.parts[0].boundGlobal] }
+					if t == nil { t = makeType(TK.Int) }
+					value = self.temp()
+					self.emit("  " + value + " = load " + self.llvmType(t) + ", ptr " + slot + ", align 8")
+					self.scopeDetach(value)
+					self.storeZero(slot, t)
+				}
+			}
+			else
+			{
+				detachedExpression = self.genExpr(n.parts[0])
+				self.scopeDetach(detachedExpression.value)
+			}
+			ret new ExprValue("0", makeType(TK.Invalid))
+		}
+		// Calling a function-typed variable dispatches through its itab.
+		vt = self.slotTypes[name]
+		if vt != nil and syntax.StrHasPrefix(vt.name, "fn:")
+		{
+			slot = self.slot(name)
+			reg = self.temp()
+			self.emit("  " + reg + " = load %meh.iface, ptr " + slot + ", align 8")
+			callee = new ExprValue(reg, vt)
+			ret self.dispatchFnValue(callee, n.parts)
+		}
+		if name == "println" or name == "print" or name == "eprint" or name == "eprintln" or name == "format"
+		{
+			ret self.genFormatCall(n)
+		}
+		if name == "error"
+		{
+			if len(n.parts) > 0
+			{
+				// The argument is a string expression (validated at analysis);
+				// the error object is that string. The return path retains a
+				// borrowed value, mirroring the C++ codegen.
+				arg = self.genExpr(n.parts[0])
+				value = new ExprValue(arg.value, makeType(TK.Err))
+				value.owned = arg.owned
+				ret value
+			}
+			ret new ExprValue("null", makeType(TK.Err))
+		}
+		if name == "type"
+		{
+			arg = self.genExpr(n.parts[0])
+			if arg.owned { self.emitFieldRelease(arg.value, arg.typ) }
+			lit = self.stringLiteral(self.typeName(arg.typ))
+			ret new ExprValue(lit, new SType(TK.Str, 0, ""))
+		}
+		if name == "len"
+		{
+			arg = self.genExpr(n.parts[0])
+			if arg.typ.kind == TK.Str
+			{
+				r = self.strLength(arg)
+				if arg.owned
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+				}
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			if arg.typ.kind == TK.List
+			{
+				r = self.listLength(arg.value)
+				if arg.owned
+				{
+					self.emitFieldRelease(arg.value, arg.typ)
+				}
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			if arg.typ.kind == TK.Map
+			{
+				r = self.temp()
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + arg.value + " to i64")
+				self.emit("  " + r + " = call i64 @mehfn.mapLen(i64 " + ma + ")")
+				if arg.owned
+				{
+					ma = self.temp()
+					self.emit("  " + ma + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  call void @mehfn.mapRelease(i64 " + ma + ")")
+				}
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			if arg.typ.kind == TK.Set
+			{
+				r = self.temp()
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + arg.value + " to i64")
+				self.emit("  " + r + " = call i64 @mehfn.setLen(i64 " + sa + ")")
+				if arg.owned
+				{
+					sa = self.temp()
+					self.emit("  " + sa + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  call void @mehfn.setRelease(i64 " + sa + ")")
+				}
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			ret new ExprValue("0", makeType(TK.Int))
+		}
+		if name == "cap"
+		{
+			arg = self.genExpr(n.parts[0])
+			if arg.typ.kind == TK.List
+			{
+				r = self.listCapacity(arg.value)
+				if arg.owned { self.emitFieldRelease(arg.value, arg.typ) }
+				ret new ExprValue(r, makeType(TK.Int))
+			}
+			ret new ExprValue("0", makeType(TK.Int))
+		}
+		if name == "list"
+		{
+			ret self.genListNew(n)
+		}
+		if name == "append"
+		{
+			ret self.genListAppend(n)
+		}
+		if name == "set"
+		{
+			ret self.genSetLiteral(n)
+		}
+		if name == "delete"
+		{
+			col = self.genExpr(n.parts[0])
+			if col.typ.kind == TK.Map { self.ownCollectionReceiver(col) }
+			key = self.genExpr(n.parts[1])
+			keyT = makeType(TK.Int)
+			if col.typ.kind == TK.Map
+			{
+				keyT = self.typeFromTypeName(mapKeyType(col.typ))
+			}
+			else if col.typ.kind == TK.Set
+			{
+				keyT = self.typeFromTypeName(setElementType(col.typ))
+			}
+			if keyT.kind == TK.Float { key = self.coerceTo(key, keyT) }
+			keySlot = self.temp()
+			self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+			self.emit("  store " + self.llvmType(keyT) + " " + key.value + ", ptr " + keySlot + ", align 8")
+			ca = self.temp()
+			self.emit("  " + ca + " = ptrtoint ptr " + col.value + " to i64")
+			ka = self.temp()
+			self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+			if col.typ.kind == TK.Set
+			{
+				self.emit("  call void @mehfn.setDelete(i64 " + ca + ", i64 " + ka + ")")
+			}
+			else
+			{
+				self.emit("  call void @mehfn.mapDelete(i64 " + ca + ", i64 " + ka + ")")
+			}
+			self.releaseOwnedTemp(key)
+			self.releaseOwnedTemp(col)
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		if name == "free"
+		{
+			obj = self.genExpr(n.parts[0])
+			binding = n.parts[0]
+			unionValue = self.isValueStruct(obj.typ) and self.structs[obj.typ.name].isUnion
+			if unionValue
+			{
+				for binding.kind == syntax.N.Group and len(binding.parts) == 1 { binding = binding.parts[0] }
+				// Field reads borrow their owner's storage. Consume a value copy
+				// unless this expression transfers a named local/global binding.
+				if binding.kind != syntax.N.Name and self.structGlobalKey(binding) == "" and !obj.owned
+				{
+					obj.value = self.copyStructValue(obj.value, obj.typ.name)
+					obj.owned = true
+				}
+			}
+			if obj.typ.kind == TK.Map
+			{
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.mapRelease(i64 " + ma + ")")
+			}
+			else if obj.typ.kind == TK.Set
+			{
+				sa = self.temp()
+				self.emit("  " + sa + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.setFree(i64 " + sa + ")")
+			}
+			else if obj.typ.kind == TK.List
+			{
+				la = self.temp()
+				self.emit("  " + la + " = ptrtoint ptr " + obj.value + " to i64")
+				if self.isByteList(obj.typ)
+				{
+					self.emit("  call void @mehfn.bytesRelease(i64 " + la + ")")
+				}
+				else
+				{
+					rel = self.listElementRelease(self.listElemType(obj.typ))
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + rel + " to i64")
+					self.emit("  call void @mehfn.listRelease(i64 " + la + ", i64 " + ra + ")")
+				}
+			}
+			else if obj.typ.kind == TK.Chan
+			{
+				elemT = self.typeFromTypeName(chanElementType(obj.typ))
+				rel = self.channelElementRelease(elemT)
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + obj.value + " to i64")
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + rel + " to i64")
+				self.emit("  call void @mehfn.chanFree(i64 " + ca + ", i64 " + ra + ")")
+				self.markCoro()
+			}
+			else if obj.typ.kind == TK.Mutex
+			{
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.mtxFree(i64 " + ma + ")")
+				self.markCoro()
+			}
+			else if obj.typ.kind == TK.WaitGroup
+			{
+				wa = self.temp()
+				self.emit("  " + wa + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.wgFree(i64 " + wa + ")")
+				self.markCoro()
+			}
+			else if obj.typ.kind == TK.Buffer
+			{
+				ba = self.temp()
+				self.emit("  " + ba + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.bufferFree(i64 " + ba + ")")
+			}
+			else if obj.typ.kind == TK.Struct
+			{
+				if unionValue { self.emitCompilerOwnedRelease(obj.value, obj.typ) }
+				else if !obj.stack
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + obj.value + " to i64")
+					rb = self.temp()
+					self.emit("  " + rb + " = ptrtoint ptr @" + obj.typ.name + "_dealloc to i64")
+					self.emit("  call void @mehfn.release(i64 " + ra + ", i64 " + rb + ")")
+				}
+			}
+			// The freed object is no longer valid: null the variable slot so a
+			// later end-of-scope release is a no-op instead of a double free,
+			// matching the C++ codegen.
+			if binding.boundGlobal != ""
+			{
+				slot = self.varGlobals[binding.boundGlobal]
+				self.emit("  store " + self.llvmType(obj.typ) + " null, ptr " + slot + ", align 8")
+			}
+			else if binding.kind == syntax.N.Name
+			{
+				name = binding.text
+				_, hasSlot = self.slots[name]
+				if hasSlot
+				{
+					slot = self.slot(name)
+					self.emit("  store " + self.llvmType(obj.typ) + " null, ptr " + slot + ", align 8")
+				}
+			}
+			if unionValue and binding.boundGlobal == ""
+			{
+				key = self.structGlobalKey(binding)
+				globalSlot = self.varGlobals[key]
+				if key != "" and globalSlot != "" { self.emit("  store ptr null, ptr " + globalSlot + ", align 8") }
+			}
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		if name == "close"
+		{
+			obj = self.genExpr(n.parts[0])
+			if obj.typ.kind == TK.Chan
+			{
+				ca = self.temp()
+				self.emit("  " + ca + " = ptrtoint ptr " + obj.value + " to i64")
+				self.emit("  call void @mehfn.chanClose(i64 " + ca + ")")
+				self.markCoro()
+			}
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		// Builtin intrinsics with known runtime entry points.
+		if name == "exit"
+		{
+			code = self.genExpr(n.parts[0])
+			// Integer expressions already use the canonical i64 representation,
+			// including narrowed values and class fields.
+			self.emit("  call void @mehfn.runtimeExit(i64 " + code.value + ")")
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		if isNumericTypeName(name)
+		{
+			ret self.genNumericConversion(n)
+		}
+		if name == "inf"
+		{
+			sign = self.genExpr(n.parts[0])
+			negative = self.temp()
+			self.emit("  " + negative + " = icmp slt i64 " + sign.value + ", 0")
+			value = self.temp()
+			self.emit("  " + value + " = select i1 " + negative + ", double 0xFFF0000000000000, double 0x7FF0000000000000")
+			ret new ExprValue(value, makeType(TK.Float))
+		}
+		if name == "nan"
+		{
+			ret new ExprValue("0x7FF8000000000000", makeType(TK.Float))
+		}
+		if isRawPrimitive(name)
+		{
+			ret self.genRawCall(n, name)
+		}
+		if name == "str" or name == "strbytes"
+		{
+			ret self.genStrBytes(n, name)
+		}
+		sig = self.callSignature(name)
+		// Registered declarations remain authoritative when source/module data
+		// has been stripped from root nodes before emission.
+		if self.isIntrinsic(name) and sig == nil
+		{
+			ret self.genSyscall(n, IntrinsicCallName(name, self.intrinsicModules))
+		}
+		// A user function.
+		if sig != nil and sig.isExtern and len(sig.abiSymbol) == 0
+		{
+			ret self.genExternCall(n, name, sig)
+		}
+		argList = ""
+		borrowSource = irBorrowResultSource(sig)
+		borrowSourceTemporary = false
+		borrowedTemps = new([]ExprValue)
+		fix = 0
+		if sig != nil
+		{
+			fix = sigFixedParamCount(sig)
+		}
+		variadic = sig != nil and sigVariadic(sig)
+		packedList = new ExprValue("", makeType(TK.Invalid))
+		spreadIdx = -1
+		if variadic and len(n.parts) > 0 and n.parts[len(n.parts) - 1].flag
+		{
+			spreadIdx = len(n.parts) - 1
+		}
+		for i = 0; i < len(n.parts); i += 1
+		{
+			borrowedParam = false
+			pname = ""
+			if i > 0
+			{
+				argList = argList + ", "
+			}
+			// A spread passes the list through as the last argument; the
+			// variadic tail is packed into a fresh caller-owned list.
+			if variadic and i >= fix and i != spreadIdx
+			{
+				packedList = self.packVariadic(n.parts, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+				argList = argList + "ptr " + packedList.value
+				break
+			}
+			arg = self.genExpr(n.parts[i])
+			if sig != nil and i < len(sig.paramNames)
+			{
+				pname, pty = splitNameType(sig.paramNames[i])
+				if isVariadicParam(pty)
+				{
+					pty = variadicListType(pty)
+				}
+				pt = self.typeFromTypeName(pty)
+				borrowedParam = sig.ownership == "manual" and pt.ownership != "take:" or pt.ownership == "borrow:" or irBorrowsParameter(sig, pname)
+				arg = self.coerceTo(arg, pt)
+			if arg.typ.kind == TK.Nil
+			{
+				if pt.kind == TK.Interface
+				{
+					arg = self.coerceTo(arg, pt)
+				}
+				else
+				{
+					// A nil literal adopts the parameter's pointer type.
+					arg = new ExprValue("null", pt)
+				}
+			}
+			if pt.kind == TK.Struct and arg.typ.kind == TK.Struct and !arg.owned and !borrowedParam
+			{
+				psinfo, pshas = self.structs[pt.name]
+				if pshas and !psinfo.isClass
+				{
+					// Plain structs and unions are passed by value: copy so the
+					// callee's mutations do not reach the caller's object.
+					copied = self.copyStructValue(arg.value, pt.name)
+					arg = new ExprValue(copied, pt)
+				}
+			}
+			}
+			// Retain borrowed managed arguments; the callee releases its
+			// parameters. An owned temporary (new, a fresh concat, a method
+			// return) transfers its reference to the callee instead, so the
+			// callee's parameter release frees it.
+			if arg.typ.kind == TK.Tuple { arg = self.ownMethodRecordArgument(arg, sig, i) }
+			if borrowedParam and arg.owned
+			{
+				self.rootCancellationTemporary(arg)
+				append(borrowedTemps, arg)
+				if irBorrowsParameter(sig, pname) { borrowSourceTemporary = true }
+			}
+			if !borrowedParam and (sig == nil or sig.ownership != "manual") and self.needsArgRetainValue(arg)
+			{
+				self.emitManagedRetain(arg.value, arg.typ)
+			}
+			argList = argList + self.llvmType(arg.typ) + " " + arg.value
+		}
+		// A variadic call with no tail arguments still passes an empty list.
+		if variadic and spreadIdx < 0 and len(packedList.value) == 0
+		{
+			packedList = self.packVariadic(n.parts, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+			if len(argList) > 0
+			{
+				argList = argList + ", "
+			}
+			argList = argList + "ptr " + packedList.value
+		}
+		if len(packedList.value) > 0
+		{
+			pname, pty = splitNameType(sig.paramNames[len(sig.paramNames) - 1])
+			pt = self.typeFromTypeName(pty)
+			if sig.ownership == "manual" and pt.ownership != "take:" or pt.ownership == "borrow:" or irBorrowsParameter(sig, pname)
+			{
+				self.rootCancellationTemporary(packedList)
+				append(borrowedTemps, packedList)
+				if irBorrowsParameter(sig, pname) { borrowSourceTemporary = true }
+			}
+		}
+		retType = "void"
+		callName = self.userFunctionName(name, sig)
+		if sig != nil and len(sig.abiSymbol) > 0 { callName = "@" + sig.abiSymbol }
+		if self.isProgramEntry(name, sig)
+		{
+			callName = "@meh.user.main"
+		}
+		if sig != nil
+		{
+			retType = self.fnResultType(sig)
+		}
+		// Owning parameters receive the packed list's reference. Borrowed packs
+		// stay in borrowedTemps for cleanup after securing any borrowed result.
+		r = self.temp()
+		if retType == "void"
+		{
+			self.emit("  call void " + callName + "(" + argList + ")")
+			for tempValue = borrowedTemps { self.releaseOwnedTemp(tempValue) }
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		argList = self.basicResultArguments(sig,argList)
+		self.emit("  " + r + " = call " + retType + " " + callName + "(" + argList + ")")
+		rt = makeType(TK.Void)
+		if sig != nil and len(sig.resultNames) == 1
+		{
+			rt = self.typeFromTypeName(sig.resultNames[0])
+		}
+		else if sig != nil and len(sig.resultNames) > 1
+		{
+			// Multi-value call: the result is the struct register.
+			rt = new SType(TK.Struct, 0, r)
+		}
+		v = new ExprValue(r, rt)
+		if sig != nil and borrowSourceTemporary and len(sig.resultNames) > 1 { v.owned = true }
+		if len(borrowSource) > 0 and borrowSourceTemporary and self.isManagedTuple(rt)
+		{
+			v.value = self.secureManagedTuple(r, rt)
+			v.owned = true
+		}
+		else if len(borrowSource) > 0 and borrowSourceTemporary and self.isValueStruct(rt)
+		{
+			v.value = self.copyStructValue(r, rt.name)
+			v.owned = true
+		}
+		else if len(borrowSource) > 0 and borrowSourceTemporary and self.isManaged(rt)
+		{
+			self.emitManagedRetain(r, rt)
+			v.owned = true
+		}
+		else if len(borrowSource) == 0 and self.isManaged(rt)
+		{
+			v.owned = true
+		}
+		v = self.ownBorrowedResultTuple(v, sig)
+		roots = new([]ExprValue)
+		if len(borrowedTemps) > 0 { roots = self.rootOwnedCallResults(v, sig) }
+		for tempValue = borrowedTemps { self.releaseOwnedTemp(tempValue) }
+		self.unrootOwnedCallResults(roots)
+		ret self.basicCallResult(v,sig)
+	}
+
+	// fnResultTypeFromNames builds the LLVM aggregate type for a list of
+	// result type names.
+	fn fnResultTypeFromNames(names:[]string) string
+	{
+		out = "{"
+		for i = 0; i < len(names); i += 1
+		{
+			if i > 0
+			{
+				out = out + ", "
+			}
+			out = out + self.llvmType(self.typeFromTypeName(names[i]))
+		}
+		ret out + "}"
+	}
+
+	// genFnVarMultiAssign emits a, b = f(...) through a function value,
+	// dispatching and splitting the multi-value aggregate.
+	fn genFnVarMultiAssign(n:syntax.Node, vt:SType)
+	{
+		call = n.parts[0]
+		slot = self.slot(call.text)
+		reg = self.temp()
+		self.emit("  " + reg + " = load %meh.iface, ptr " + slot + ", align 8")
+		callee = new ExprValue(reg, vt)
+		result = self.dispatchFnValue(callee, call.parts)
+		results = self.fnTypeResultNames(vt.name)
+		structType = self.fnResultTypeFromNames(results)
+		resultTypes = new([]SType)
+		for name = results { append(resultTypes, self.typeFromTypeName(name)) }
+		self.genMultiAssignResults(n, result, structType, resultTypes)
+	}
+}
