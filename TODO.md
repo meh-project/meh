@@ -89,6 +89,7 @@ amd64 output controls passing. Current findings are in
 
 ## After functional acceptance
 
+- Avoid quadratic diagnostic ordering so large error sets report promptly.
 - Profile native compiler, linker, runtime and stdlib workloads before selecting
   optimisations; compare generated-programme runtime and binary size with LLVM.
 - Use eleven paired timing/RSS trials, with twenty-one-pair follow-ups when
