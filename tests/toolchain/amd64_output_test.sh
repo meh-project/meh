@@ -38,7 +38,7 @@ driver() {
 }
 link() {
  output=$1; object=$2; probe=$3; shift 3
- run "${AMD64_FREESTANDING_LD:-ld.lld}" -r --wrap=meh_syscall6 --wrap=meh_stack_limit --wrap=meh_tls_stack_limit_get --wrap=meh_tls_stack_limit_set --wrap=meh_tls_alt_stack_get --wrap=meh_tls_coro_get --wrap=mehfn.coroMorestack "$object" "$probe" "$scalar_object" "$archive" "$@" -o "$output"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r --wrap=meh_syscall6 --wrap=meh_stack_limit --wrap=meh_tls_stack_limit_get --wrap=meh_tls_stack_limit_set --wrap=meh_tls_alt_stack_get --wrap=meh_tls_coro_get --wrap=mehfn.coroMorestack "$object" "$probe" "$scalar_object" "$work/aes.o" "$archive" "$@" -o "$output"
 }
 ruby - "$work/stdlib" "$work/driver.c" <<'RUBY'
 root,output=ARGV
@@ -66,8 +66,10 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" "$fixture/crypto.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/stdlib/crypto/asm/aes_linux_x86_64.s" -o "$work/aes.o"
+printf '#define OUTPUT_AES_DISABLED 1\n' > "$work/aes-disabled.c"; cat "$work/driver.c" >> "$work/aes-disabled.c"
 mkdir "$work/scalar"
 scalar_object="$work/scalar/output.o"
 for pipeline in legacy local registers; do
@@ -79,6 +81,10 @@ for pipeline in legacy local registers; do
  link "$work/combined.o" "$work/output.o" "$work/probe.o"
  run driver "$work/combined.o" "$work/driver.c"
  printf 'PASS production output, process arguments, ownership, C ABI, partial writes and moving stacks: %s\n' "$pipeline"
+ if [ -n "${AMD64_AES_DISABLED_RUNNER:-}" ]; then
+  run "$AMD64_AES_DISABLED_RUNNER" "$work/combined.o" "$work/aes-disabled.c"
+  printf 'PASS AES-disabled CPU and ownership: %s\n' "$pipeline"
+ fi
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$fixture/shape/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$work/shape.o"
  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/shape.o" "$archive" -o "$work/shape-combined.o"
  run driver "$work/shape-combined.o" "$fixture/shape/driver.c"
@@ -132,6 +138,48 @@ RUBY
  cmp "$work/forged.o" "$work/forged.expected"
  printf 'PASS generated stack helper rejects source declaration: %s\n' "$symbol"
 done
+# Keep malformed SDK calls analysable, then require native ABI rejection.
+mkdir "$work/aes-original"
+aes_files='aes_hardware aes_cpu_x86_64 aes_core aes_gcm_core aes_ghash'
+for file in $aes_files; do cp "$work/stdlib/crypto/$file.meh" "$work/aes-original/"; done
+restore_aes() { for file in $aes_files; do cp "$work/aes-original/$file.meh" "$work/stdlib/crypto/$file.meh"; done; }
+while IFS='|' read -r original replacement operation; do
+ restore_aes
+ run ruby "$fixture/alter_crypto_abi.rb" "$work/stdlib" "$original" "$replacement" "$operation"
+ printf 'preserve output\n' > "$work/aes-rejected.o"; cp "$work/aes-rejected.o" "$work/aes-expected.o"
+ if native "$work/aes-rejected.o" > "$work/aes-rejected.log" 2>&1; then printf 'Malformed AES ABI was accepted\n' >&2; exit 1; fi
+ symbol=${original#extern fn }; symbol=${symbol%%(*}
+ grep -F "unsupported callback $symbol" "$work/aes-rejected.log" > /dev/null || { cat "$work/aes-rejected.log"; exit 1; }
+ cmp "$work/aes-rejected.o" "$work/aes-expected.o"
+done <<'AES_CONTRACTS'
+extern fn meh_aes_subbyte(value:int64) int64|extern fn meh_aes_subbyte(value:int64) uint64|subbyte
+extern fn meh_aes_subbyte(value:int64) int64|extern fn meh_aes_subbyte(value:int64) int32|subbyte
+extern fn meh_aes_encrypt(keys:uint64, rounds:int64, input:uint64, output:uint64)|extern fn meh_aes_encrypt(keys:uint64, rounds:uint64, input:uint64, output:uint64)|rounds:uint64
+extern fn meh_aes_encrypt(keys:uint64, rounds:int64, input:uint64, output:uint64)|extern fn meh_aes_encrypt(keys:uint64, rounds:int32, input:uint64, output:uint64)|rounds:int32
+extern fn meh_aes_encrypt(keys:uint64, rounds:int64, input:uint64, output:uint64)|extern fn meh_aes_encrypt(keys:uint64, rounds:int64, input:uint64, output:uint64) int64|none
+extern fn meh_aes_product(a:uint64, b:uint64, output:uint64)|extern fn meh_aes_product(a:int64, b:uint64, output:uint64)|product:int64
+extern fn meh_aes_product(a:uint64, b:uint64, output:uint64)|extern fn meh_aes_product(a:uint32, b:uint64, output:uint64)|product:uint32
+extern fn meh_aes_product(a:uint64, b:uint64, output:uint64)|extern fn meh_aes_product(a:uint64, b:uint64, output:uint64) uint64|none
+extern fn meh_aes_x86_available() int64|extern fn meh_aes_x86_available() uint64|available
+extern fn meh_aes_x86_available() int64|extern fn meh_aes_x86_available() int32|available
+AES_CONTRACTS
+restore_aes
+printf 'PASS AES SDK word ABI rejection and output preservation\n'
+# Matching names and a crypto namespace outside the SDK confer no leaf contract.
+for symbol in meh_aes_subbyte meh_aes_encrypt meh_aes_product meh_aes_x86_available; do
+ case "$symbol" in
+  meh_aes_subbyte) declaration='extern fn meh_aes_subbyte(value:int64) int64'; call='ret meh_aes_subbyte(0)';;
+  meh_aes_encrypt) declaration='extern fn meh_aes_encrypt(keys:uint64,rounds:int64,input:uint64,output:uint64)'; call='meh_aes_encrypt(0,10,0,0); ret 0';;
+  meh_aes_product) declaration='extern fn meh_aes_product(a:uint64,b:uint64,output:uint64)'; call='meh_aes_product(0,0,0); ret 0';;
+  *) declaration='extern fn meh_aes_x86_available() int64'; call='ret meh_aes_x86_available()';;
+ esac
+ printf '@mod crypto\n%s\nfn Forged(n:int64) int64 { if n>0 { ret Forged(n-1) }; %s }\n' "$declaration" "$call" > "$work/forged/main.meh"
+ printf 'preserve output\n' > "$work/forged.o"; cp "$work/forged.o" "$work/forged.expected"
+ if native "$work/forged.o" "$work/forged/main.meh" > "$work/forged.log" 2>&1; then printf 'Project AES declaration gained an SDK contract\n' >&2; exit 1; fi
+ grep -F "unsupported callback $symbol" "$work/forged.log" > /dev/null || { cat "$work/forged.log"; exit 1; }
+ cmp "$work/forged.o" "$work/forged.expected"
+done
+printf 'PASS AES source identity rejection\n'
 # Changes to the SDK must fail before an existing provider is replaced.
 cp "$archive" "$work/expected.a"
 while IFS='|' read -r name file; do
@@ -210,8 +258,8 @@ printf 'PASS output contracts, closed policy and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run "$work/reference" "$fixture/scalar_profile/main.meh" "$work/stdlib" "$work/scalar.ll"
  run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.ScalarStopProfiler "$work/scalar.ll" -o "$work/scalar.bc"
- run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.StopProfiler,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
+ run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll" "" source-stdlib
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.StopProfiler,mehfn.CryptoBlock,mehfn.CryptoSeal,mehfn.CryptoOpen,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"
@@ -225,6 +273,11 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   link "$work/llvm.o" "$work/llvm-consumer.o" "$work/llvm-probe.o"
   run driver "$work/llvm.o" "$work/llvm.c"
   printf 'PASS LLVM O%s caller with production native runtime: output and lifetime\n' "$level"
+  if [ -n "${AMD64_AES_DISABLED_RUNNER:-}" ]; then
+   printf '#define OUTPUT_AES_DISABLED 1\n' > "$work/llvm-aes-disabled.c"; cat "$work/llvm.c" >> "$work/llvm-aes-disabled.c"
+   run "$AMD64_AES_DISABLED_RUNNER" "$work/llvm.o" "$work/llvm-aes-disabled.c"
+   printf 'PASS AES-disabled CPU and ownership: LLVM O%s\n' "$level"
+  fi
  done
 fi
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }

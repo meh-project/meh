@@ -27,6 +27,8 @@ extern void run_embedded(void);
 void output_embedded(void);
 extern void run_profile(void);
 void output_profile(void);
+extern void run_crypto(void);
+void output_crypto(void);
 static unsigned calendar_mode;
 static int64_t output_calendar_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static int64_t output_time_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -110,7 +112,10 @@ int main(void) {
  const char *no_color[]={"NO_COLOR=1",NULL}; environment_set((uintptr_t)no_color);
  if(output_ansi(1) || output_ansi(2)) fail("NO_COLOR terminal query");
  environment_set(0); environment_shutdown(); check_empty();
- unsigned moving_start=0,mode_start=0,mode_end=15;
+ unsigned moving_start=0,mode_start=0,mode_end=16;
+#ifdef OUTPUT_AES_DISABLED
+ mode_start=15;mode_end=16;
+#endif
 #ifdef OUTPUT_BAD_ENTRY
  const unsigned provider_modes[]={0,0,0,0,4,6,7,8,9,10,11,12,13,14};
  if(OUTPUT_BAD_ENTRY<=0 || OUTPUT_BAD_ENTRY>=sizeof provider_modes/sizeof provider_modes[0]) fail("unknown provider control");
@@ -148,7 +153,8 @@ int main(void) {
    else if(mode==11) { if(moving) run_calendar(); else output_calendar(); }
    else if(mode==12) { if(moving) run_descriptor_gate(); else output_descriptor_gate(); }
    else if(mode==13) { if(moving) run_embedded(); else output_embedded(); }
-   else { if(moving) run_profile(); else output_profile(); }
+   else if(mode==14) { if(moving) run_profile(); else output_profile(); }
+   else { if(moving) run_crypto(); else output_crypto(); }
    limit=0; output_current=0;
    environment_shutdown();
    check_empty();

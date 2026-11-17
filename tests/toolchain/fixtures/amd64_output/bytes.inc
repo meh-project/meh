@@ -6,7 +6,10 @@ extern struct output_bytes *ByteSlice(int64_t,struct output_bytes *,int64_t,int6
 extern void ByteDrop(struct output_bytes *) __asm__(OUTPUT_PREFIX "ByteDrop");
 static void bytes_expect(struct output_bytes *value,const unsigned char *data,int64_t length) {
  if(!value || value->refs!=1 || value->length!=length || value->capacity!=length || !value->storage || value->view)
-  fail("slice result layout or ownership");
+  {
+   if(value) fprintf(stderr,"bytes refs=%d length=%lld capacity=%lld expected=%lld\n",value->refs,(long long)value->length,(long long)value->capacity,(long long)length);
+   fail("slice result layout or ownership");
+  }
  if(length && memcmp(value->items,data,(size_t)length)) fail("slice result bytes");
 }
 static __attribute__((noinline)) void bytes_direct(unsigned mode) {
