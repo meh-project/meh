@@ -211,6 +211,8 @@ extern fn meh_current_fp() uint64 fn FrameMaker() fn() uint64 { ret fn() uint64 
 extern fn meh_current_fp() uint64 fn FrameMaker() fn() uint64,int64 { ret fn() uint64,int64 { ret meh_current_fp(),7 } }|checked callable entries cannot transport raw-word address roles
 extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64 { ret rawLoad64(address,0) } @unsafe fn UseFrame() int64 { callback=rawRead; ret callback(meh_current_fp()) }|checked callable arguments cannot carry raw-word addresses
 extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64 { ret rawLoad64(address,0) } @unsafe fn UseFrame() int64 { callback=rawRead; address=meh_current_fp(); ret callback(address) }|checked callable arguments cannot carry raw-word addresses
+extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64,int64 { ret int64(rawLoad64(address,0)),7 } @unsafe fn UseFrame() int64 { callback=rawRead; first,second=callback(meh_current_fp()); ret first+second }|checked callable arguments cannot carry raw-word addresses
+extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64,int64 { ret int64(rawLoad64(address,0)),7 } @unsafe fn UseFrame() int64,int64 { callback=rawRead; ret callback(meh_current_fp()) }|checked callable arguments cannot carry raw-word addresses
 RAW_CALLABLES
  printf 'PASS checked callable ABI and output-preserving configuration rejection\n'
 fi
