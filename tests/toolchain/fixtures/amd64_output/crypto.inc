@@ -103,14 +103,17 @@ void output_crypto(void) {
   crypto_keep(key);crypto_keep(nonce);crypto_keep(aad);crypto_keep(expected);
   struct output_crypto_result opened=CryptoOpen(40,key,nonce,aad,expected);
 #ifdef OUTPUT_AES_DISABLED
-  if(!opened.problem) fail("AES-disabled open succeeded");bytes_expect((void *)opened.data,NULL,0);
+  if(!opened.problem) fail("AES-disabled open succeeded");
+  bytes_expect((void *)opened.data,NULL,0);
 #else
-  if(opened.problem) fail("AES open rejected a valid vector");bytes_expect((void *)opened.data,plain->items,plain->length);
+  if(opened.problem) fail("AES open rejected a valid vector");
+  bytes_expect((void *)opened.data,plain->items,plain->length);
 #endif
   bytes_release(opened.data);string_release(opened.problem);
   expected->items[0]^=1;crypto_keep(key);crypto_keep(nonce);crypto_keep(aad);crypto_keep(expected);
   opened=CryptoOpen(2,key,nonce,aad,expected);
-  if(!opened.problem) fail("AES accepted tampering");bytes_expect((void *)opened.data,NULL,0);bytes_release(opened.data);string_release(opened.problem);
+  if(!opened.problem) fail("AES accepted tampering");
+  bytes_expect((void *)opened.data,NULL,0);bytes_release(opened.data);string_release(opened.problem);
   crypto_owned(key);crypto_owned(nonce);crypto_owned(aad);crypto_owned(plain);crypto_owned(expected);
   bytes_release((uintptr_t)key);bytes_release((uintptr_t)nonce);bytes_release((uintptr_t)aad);bytes_release((uintptr_t)plain);bytes_release((uintptr_t)expected);bytes_release((uintptr_t)sealed);
  }

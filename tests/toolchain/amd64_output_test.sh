@@ -33,8 +33,10 @@ export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_AM
 produce() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$work/reference" "$work/runtime.meh" "$work/stdlib" "$work/runtime.a" meh_runtime native-runtime-archive; }
 native() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "${2:-$fixture/main.meh}" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$1"; }
 driver() {
+ # The synthetic stack mover walks C frames as well as generated Meh frames.
+ # Custom runners must preserve frame pointers when compiling these callers.
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$2";
- else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
+ else "${CC:-cc}" -std=c11 -O2 -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 link() {
  output=$1; object=$2; probe=$3; shift 3
