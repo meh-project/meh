@@ -19,7 +19,10 @@ static uintptr_t *owned_current;
 static void *owned_blocks[8192];
 static size_t owned_sizes[8192];
 static unsigned char owned_live[8192],owned_registered[8192];
-static unsigned owned_count,owned_freed,owned_nodes;
+static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks;
+#ifdef OWNED_CALLABLE_CONTROL
+static int owned_callable_mode;
+#endif
 static int64_t owned_next_free;
 static uint64_t owned_stats[16];
 uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return (uintptr_t)owned_current; }
@@ -57,6 +60,20 @@ void owned_free(uintptr_t address) {
    fail("class cleanup order, header or detached fields");
   ++owned_nodes;
  }
+#ifdef OWNED_CALLABLE_CONTROL
+ /* Other modes allocate list payloads of these sizes. Mode 9 contains only
+    the string and the two known callable capture layouts. */
+ if (owned_callable_mode && (owned_sizes[i]==16 || owned_sizes[i]==24)) {
+  int32_t refs; uintptr_t capture;
+  memcpy(&refs,(void *)address,4); memcpy(&capture,(void *)(address+8),8);
+  if(refs || capture) fail("callable cleanup header or detached capture");
+  if(owned_sizes[i]==24) {
+   memcpy(&capture,(void *)(address+16),8);
+   if(capture) fail("callable table capture was not detached");
+  }
+  ++owned_callbacks;
+ }
+#endif
  owned_live[i]=0; ++owned_freed; memset((void *)address,0xDD,owned_sizes[i]);
 }
 void memoryStatsAdd(int64_t index,int64_t delta) { if(index<0 || index>=16 || delta<0) fail("diagnostic ABI"); owned_stats[index]+=(uint64_t)delta; }
@@ -82,7 +99,11 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
   }
  }
  if(owned_registered[i] || size<0 || (!string && ((uint64_t)size!=owned_sizes[i] ||
-    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)))))
+    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)
+#ifdef OWNED_CALLABLE_CONTROL
+      || (owned_callable_mode && kind==4 && (size==16 || size==24))
+#endif
+    ))))
   fail("duplicate or malformed leak registration");
  owned_registered[i]=1;
 }
@@ -174,7 +195,10 @@ static void owned_controls(void) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   if(mode==19) nodes=n+1;
   if(mode==20 || mode==21 || mode==25) nodes=1;
-  uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+  uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=owned_callbacks=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+#ifdef OWNED_CALLABLE_CONTROL
+  owned_callable_mode=mode==9;
+#endif
   memset(owned_exec,0,sizeof owned_exec); owned_coro[0]=(uintptr_t)owned_exec;
   if (moving) { capacity=65536; active=malloc(capacity); if(!active) fail("owned stack allocation"); moving_top=(uintptr_t)active+capacity; bait=moving_top-128; limit=moving_top-2048; migrations=0; }
   owned_string_address=0;
@@ -261,7 +285,10 @@ static void owned_controls(void) {
    fail("owned recursion result, lifetime or cleanup registration");
   }
   #if OWNED_DIAGNOSTICS
-  if(owned_stats[10]-destroys!=nodes) fail("class destruction statistics");
+  if(owned_stats[10]-destroys!=nodes+owned_callbacks) fail("class destruction statistics");
+#endif
+#ifdef OWNED_CALLABLE_CONTROL
+  if(owned_callbacks!=(mode==9 ? n+3 : 0)) fail("callable allocation/destruction count");
 #endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {

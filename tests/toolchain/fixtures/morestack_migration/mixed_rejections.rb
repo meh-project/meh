@@ -13,6 +13,8 @@ cases = {
 		'unsupported mixed address/callback expression'],
 	'indirect' => ['@unsafe fn IndirectMixed(n:int64,p:uint64) uint64 { if n>0 { rawCallFn(p,p) }; ret p }',
 		'unsupported mixed address/callback expression'],
+	'capture' => ['@unsafe fn CapturedFrame(n:int64) uint64 { p=runtime.CurrentFrame(); callback=fn() uint64 { ret p }; if n>0 { _=CapturedFrame(n-1) }; ret callback() }',
+		'unsupported mixed address/callback expression'],
 	'borrow' => ['struct BorrowCell { value:uint64 }
 fn BorrowMixed(value:borrow[BorrowCell],n:int64) uint64 { if n<=0 { ret value.value }; ret BorrowMixed(value,n-1) }',
 		'unsupported mixed parameter']

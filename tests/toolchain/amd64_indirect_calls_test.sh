@@ -182,8 +182,7 @@ struct Record { value:int64 } fn Unsupported(callback:borrow[fn(Record) int64]) 
 fn Unsupported(callback:borrow[fn(value:borrow[string]) borrow(value) string],value:borrow[string]) int64 { ret len(callback(value)) }|native callable results require scalar or owned reference values
 fn Unsupported(callback:borrow[fn(int64) any,int64]) { a,b=callback(1) }|native callable result pairs require multi-lane return storage
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values require scalar or reference host signatures
-fn Add(value:int64) int64 { ret value+2 } fn Unsupported() int64 { callback=Add; closure=fn(value:int64) int64 { ret callback(value) }; ret closure(40) }|recursive calls require runtime stack growth
-fn Recursive(value:int64) int64 { callback=Recursive; ret callback(value) }|recursive calls require runtime stack growth
+fn Unsupported(callback:fn(int64) int64,value:int64) int64 { if value>0 { ret Unsupported(callback,value-1) }; ret callback(value) }|open callable frame boundary
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
 extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
 @manual fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret len([int64(1)])+callback(1) }|native heap classes require automatic ownership

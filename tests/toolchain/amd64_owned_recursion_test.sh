@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
 borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -22,7 +22,7 @@ driver() {
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
@@ -34,6 +34,9 @@ fi
 if [ "$variant" = ordinary-borrowed-large ]; then run ruby "$fixture/large_borrowed_source.rb" "$work/main.meh"; fi
 if [ "$variant" = ordinary-errors ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_errors.meh"
+fi
+if [ "$variant" = ordinary-callables ]; then
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_callables.meh"
 fi
 if [ "$variant" = ordinary-exports ]; then cat "$fixture/exports.meh" >> "$work/main.meh"; fi
 
@@ -70,6 +73,7 @@ for diagnostics in false true; do
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-exports ]; then printf '#define OWNED_EXPORT_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-callables ]; then printf '#define OWNED_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$borrowed" = 1 ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
@@ -167,9 +171,24 @@ for diagnostics in false true; do
   done
  fi
 done
+if [ "$variant" = ordinary-callables ]; then
+ while IFS='|' read -r source diagnostic; do
+  cat "$work/main.meh" > "$work/rejected.meh"; printf '\n%s\n' "$source" >> "$work/rejected.meh"
+  printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
+  if native_command "$work/rejected.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unsupported callable frame was accepted\n' >&2; exit 1; fi
+  grep -F "$diagnostic" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+  cmp "$work/expected.o" "$work/rejected.o"
+ done <<'CASES'
+fn unknownCallback(callback:fn(uint64,int64) uint64,n:int64) uint64 { if n>0 { ret unknownCallback(callback,n-1) }; ret callback(uint64(1),n) } fn UnknownCallback(n:int64) uint64 { ret unknownCallback(nil,n) }|indirect mixed callback
+fn borrowedCallback(callback:borrow[fn() string],n:int64) string { if n>0 { ret borrowedCallback(callback,n-1) }; ret callback() } fn BorrowCallback(n:int64) string { callback=fn() string { ret "borrow" }; ret borrowedCallback(callback,n) }|unsupported mixed parameter
+fn OpenCallback(callback:fn() string,n:int64) string { if n>0 { ret OpenCallback(callback,n-1) }; ret callback() }|open callable frame boundary
+class OpenHolder { callback:fn() string } fn OpenCallback(value:OpenHolder,n:int64) string { if n>0 { ret OpenCallback(value,n-1) }; ret value.callback() }|open callable frame boundary
+CASES
+ printf 'PASS unknown and borrowed callable rejection controls\n'
+fi
 if [ "$base_variant" != ordinary ]; then
  run ruby "$fixture/mixed_rejections.rb" "$work/main.meh" "$work/rejections"
- for rejected in large address indirect borrow; do
+ for rejected in large address indirect capture borrow; do
   printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
   if native_command "$work/rejections/$rejected.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unsupported mixed frame was accepted: %s\n' "$rejected" >&2; exit 1; fi
   grep -Fq -f "$work/rejections/$rejected.error" "$work/rejected.log" || { cat "$work/rejected.log"; exit 1; }
