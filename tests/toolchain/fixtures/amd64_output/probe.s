@@ -33,4 +33,5 @@ entry run_environment,output_environment
 entry run_registry,output_registry
 entry run_time,output_time
 entry run_bytes,output_bytes
+entry run_calendar,output_calendar
 .section .note.GNU-stack,"",@progbits

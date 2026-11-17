@@ -38,7 +38,7 @@ amd64 output controls passing. Current findings are in
 - Define simple, memorable rules for operator precedence, associativity and
   evaluation order, including calls and assignments; document them and enforce
   them consistently across native backends, LLVM and the interpreter.
-- Repair native time's unresolved `year` and compound field evaluation order.
+- Repair compound field evaluation order.
 - Return a diagnostic for out-of-range caller-created linker Unit targets.
 - Support ThreadSanitizer unwind inputs with CIE augmentation `zPLR`.
 - Diagnose intermittent Apple weak-absolute binding differences.
