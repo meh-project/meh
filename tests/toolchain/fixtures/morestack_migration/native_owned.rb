@@ -2,7 +2,7 @@ require 'fileutils'
 stdlib, output, diagnostics, extra = ARGV
 extra=nil if extra==''
 abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
-abort 'unknown owned provider extension' unless extra.nil? || %w[concat bootstrap borrowed boxed buffers collections].include?(extra)
+abort 'unknown owned provider extension' unless extra.nil? || %w[concat strings bootstrap borrowed boxed buffers collections].include?(extra)
 files=%w[rc alloc lists strings host byte_move_x86_64 byte_move_portable/move collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
 names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strCmpSign runtimeSetArgs runtimeStartupArgv strAlloc strLeakRegister strNew strFromCstring bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget coroRootsPush coroRootsPop]
 # Compile nonmoving root maintenance in its existing independent unit. Renamed
@@ -13,11 +13,12 @@ if %w[boxed collections].include?(extra)
  names += %w[anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish]
 end
 names << 'strConcat' unless extra.nil?
+names += %w[strAppend strPrepend strSlice strByte strBytes strFromBytes] if extra=='strings'
 if extra == 'bootstrap'
  files += File.read("#{stdlib}/runtime/teardown.meh")
  names += %w[beginOwnedTeardown endOwnedTeardown]
 end
-if %w[bootstrap borrowed buffers].include?(extra)
+if %w[bootstrap borrowed buffers strings].include?(extra)
  files += File.read("#{stdlib}/runtime/bytes.meh") + File.read("#{stdlib}/runtime/byte_memory.meh")
  names += %w[bytesNew bytesWrap bytesGrow bytesAppend bytesRelease bytesStorageNew bytesStorageRelease bytesZeroRaw]
  names << 'bytesSetlen' if extra == 'borrowed'
@@ -46,6 +47,7 @@ end
 renames=names.to_h { |name| [name,name[0].upcase+name[1..-1]] }
 text="@mod provider\nextern fn runtimeRawAlloc(size:uint64) uint64\nextern fn meh_tls_coro_get() uint64\nextern fn meh_runtime_callback_address(index:int64) uint64\nextern fn memoryStatsAdd(index:int64,delta:int64)\nextern fn leakRegister(address:uint64,kind:int64,size:int64)\nextern fn leakUnregister(address:uint64)\n"
 text+="extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64\n" if extra=='collections'
+text+="extern fn strBounds(value:uint64,index:int64)\nextern fn leakResize(value:uint64,size:int64)\n" if extra=='strings'
 text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTrackingEnabled:bool=#{diagnostics}\n"
 text+="mut runtimeArgc:int64=0\nmut runtimeArgv:uint64=0\n"
 constants={}
@@ -105,7 +107,13 @@ File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  %w[Push Pop].each { |suffix| f.puts ".globl mehfn.coroRoots#{suffix}\nmehfn.coroRoots#{suffix}:\n jmp rootabi.Root#{suffix}" }
  names.each do |name|
-  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name) || (extra=='collections' && collection_bridges.include?(name))
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat strAppend strPrepend strSlice strByte strBytes strFromBytes runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name) || (extra=='collections' && collection_bridges.include?(name))
+  if extra=='strings' && %w[strAppend strPrepend strSlice strByte strBytes strFromBytes].include?(name)
+   # Check the complete bounded provider/allocator prefix against the margin
+   # advertised to recursive callers, including the LLVM O0 reference.
+   f.puts ".globl mehfn.#{name}\nmehfn.#{name}:\n mov %rsp,owned_string_sp(%rip)\n sub $8,%rsp\n call provider.#{renames.fetch(name)}\n add $8,%rsp\n movq $0,owned_string_sp(%rip)\n ret"
+   next
+  end
   if name=='runtimeStartupArgv'
    # Clear the measurement after return: later list teardown allocations are
    # outside this provider and may run after recursive callers have unwound.
