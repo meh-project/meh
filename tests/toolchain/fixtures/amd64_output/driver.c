@@ -27,6 +27,8 @@ extern void run_embedded(void);
 void output_embedded(void);
 extern void run_profile(void);
 void output_profile(void);
+extern void run_records(void);
+void output_records(void);
 extern void run_crypto(void);
 void output_crypto(void);
 static unsigned calendar_mode;
@@ -112,7 +114,7 @@ int main(void) {
  const char *no_color[]={"NO_COLOR=1",NULL}; environment_set((uintptr_t)no_color);
  if(output_ansi(1) || output_ansi(2)) fail("NO_COLOR terminal query");
  environment_set(0); environment_shutdown(); check_empty();
- unsigned moving_start=0,mode_start=0,mode_end=16;
+ unsigned moving_start=0,mode_start=0,mode_end=17;
 #ifdef OUTPUT_AES_DISABLED
  mode_start=15;mode_end=16;
 #endif
@@ -154,7 +156,8 @@ int main(void) {
    else if(mode==12) { if(moving) run_descriptor_gate(); else output_descriptor_gate(); }
    else if(mode==13) { if(moving) run_embedded(); else output_embedded(); }
    else if(mode==14) { if(moving) run_profile(); else output_profile(); }
-   else { if(moving) run_crypto(); else output_crypto(); }
+   else if(mode==15) { if(moving) run_crypto(); else output_crypto(); }
+   else { if(moving) run_records(); else output_records(); }
    limit=0; output_current=0;
    environment_shutdown();
    check_empty();

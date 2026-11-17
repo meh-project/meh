@@ -38,4 +38,5 @@ entry run_descriptor_gate,output_descriptor_gate
 entry run_embedded,output_embedded
 entry run_profile,output_profile
 entry run_crypto,output_crypto
+entry run_records,output_records
 .section .note.GNU-stack,"",@progbits
