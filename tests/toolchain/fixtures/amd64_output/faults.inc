@@ -1,5 +1,6 @@
 extern int64_t output_kernel_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__("meh_syscall6");
 int64_t __wrap_meh_syscall6(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4,uint64_t a5) {
+ if(number==CLOCK_SYSCALL || number==SLEEP_SYSCALL) return output_time_syscall(number,a0,a1,a2,a3,a4,a5);
  if(fault_enabled && number==WRITE_SYSCALL) {
   if(a0==2) {
    static const char message[]="runtime: print write failed\n";

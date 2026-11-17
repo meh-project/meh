@@ -11,6 +11,9 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_output"
+providers='runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname
+envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment
+leakRegister leakUnregister leakResize nano now clock sleep'
 if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
 else
  mkdir "$work/project"
@@ -40,8 +43,9 @@ link() {
 ruby - "$work/stdlib" "$work/driver.c" <<'RUBY'
 root,output=ARGV
 source=File.read(root+'/runtime/syscall_linux_x86_64.meh')+File.read(root+'/runtime/coro_exec.meh')
-fields={'ROOT_OFFSET'=>'CoroExecRootsOffset','EXEC_SIZE'=>'CoroExecSize','CORO_SIZE'=>'CoroDescriptorChannelCleanupOffset','STACK_OFFSET'=>'CoroExecStackOffset','RESERVATION_OFFSET'=>'CoroExecReservationOffset','COMMITTED_OFFSET'=>'CoroExecCommittedOffset','ARENA_OFFSET'=>'CoroExecArenaOffset','USABLE_OFFSET'=>'CoroExecUsableOffset','WRITE_SYSCALL'=>'SyscallWrite','EXIT_SYSCALL'=>'SyscallExit'}
+fields={'ROOT_OFFSET'=>'CoroExecRootsOffset','EXEC_SIZE'=>'CoroExecSize','CORO_SIZE'=>'CoroDescriptorChannelCleanupOffset','STACK_OFFSET'=>'CoroExecStackOffset','RESERVATION_OFFSET'=>'CoroExecReservationOffset','COMMITTED_OFFSET'=>'CoroExecCommittedOffset','ARENA_OFFSET'=>'CoroExecArenaOffset','USABLE_OFFSET'=>'CoroExecUsableOffset','WRITE_SYSCALL'=>'SyscallWrite','EXIT_SYSCALL'=>'SyscallExit','CLOCK_SYSCALL'=>'SyscallClockGettime','SLEEP_SYSCALL'=>'SyscallNanosleep','MONOTONIC_CLOCK'=>'ClockMonotonic'}
 File.open(output,'w') do |f|
+ f.puts '#define _POSIX_C_SOURCE 200809L'
  fields.each do |macro,name|
   value=source[/^const #{name}:(?:int|uint)64 = (\d+)$/,1] or abort "missing current platform layout: #{name}"
   f.puts "#define #{macro} #{Integer(value)+(macro=='CORO_SIZE' ? 8 : 0)}"
@@ -62,7 +66,7 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
 for pipeline in legacy local registers; do
  # Keep the archive path separate from the producer's diagnostics.
@@ -82,8 +86,8 @@ for pipeline in legacy local registers; do
  printf 'PASS native imported environment wrappers and ownership: %s\n' "$pipeline"
  run driver "$archive" "$fixture/registry/driver.c"
  printf 'PASS native registry concurrency with real TLS: %s\n' "$pipeline"
- for symbol in runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment leakRegister leakUnregister leakResize; do
-  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; *) kind=6;; esac
+ for symbol in $providers; do
+  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; *) kind=6;; esac
   printf '.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n.section .note.GNU-stack,"",@progbits\n' "$symbol" "$symbol" "$symbol" > "$work/wrapper.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
   link "$work/untagged.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol" "$work/wrapper.o"
@@ -99,7 +103,7 @@ for pipeline in legacy local registers; do
  printf 'PASS returning exit provider traps: %s\n' "$pipeline"
 done
 # A missing required entry must fail at the final link, before any execution.
-for symbol in runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment leakRegister leakUnregister leakResize; do
+for symbol in $providers; do
  link "$work/missing.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol"
  rc=0; driver "$work/missing.o" "$work/driver.c" > "$work/missing.log" 2>&1 || rc=$?
  if [ "$rc" != 1 ] || ! grep -E 'undefined symbol:|undefined reference to' "$work/missing.log" > /dev/null || ! grep -F "__wrap_mehfn.$symbol" "$work/missing.log" > /dev/null; then cat "$work/missing.log"; printf 'Missing output provider was accepted\n' >&2; exit 1; fi
@@ -128,6 +132,10 @@ runtimeEnvironment|host
 leakRegister|leaks
 leakUnregister|leaks
 leakResize|leaks
+nano|syscall_time
+now|syscall_time
+clock|syscall_time
+sleep|syscall_time
 PROVIDERS
 printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
 if (export MEH_AMD64_CALLABLE_ABI=closed; native "$work/rejected.o") > "$work/rejected.log" 2>&1; then printf 'Closed recursive output was accepted\n' >&2; exit 1; fi
@@ -136,7 +144,7 @@ cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange "$work/consumer.ll" -o "$work/base.bc"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"

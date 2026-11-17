@@ -31,4 +31,5 @@ entry run_c_renderer,output_c_renderer
 entry run_arguments,output_arguments
 entry run_environment,output_environment
 entry run_registry,output_registry
+entry run_time,output_time
 .section .note.GNU-stack,"",@progbits
