@@ -27,10 +27,15 @@ static int owned_callable_mode;
 struct open_callable { uintptr_t data,table; };
 #ifdef LLVM_CONTROL
 #define OPEN_MAKER "mehfn.makers.MakeReader"
-#define OPEN_READER "mehfn.readers.ReadFn"
+#define OPEN_READER_PREFIX "mehfn.readers."
 #else
 #define OPEN_MAKER "makers.MakeReader"
-#define OPEN_READER "readers.ReadFn"
+#define OPEN_READER_PREFIX "readers."
+#endif
+#ifdef OWNED_OPEN_INTERFACE_CONTROL
+#define OPEN_READER OPEN_READER_PREFIX "ReadView"
+#else
+#define OPEN_READER OPEN_READER_PREFIX "ReadFn"
 #endif
 extern struct open_callable OpenMakeReader(uintptr_t) __asm__(OPEN_MAKER);
 extern uint64_t OpenReadFn(struct open_callable,int64_t) __asm__(OPEN_READER);
