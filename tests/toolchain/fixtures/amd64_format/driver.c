@@ -26,6 +26,7 @@ void TupleObserveReplacement(void) {
   ++tuple_observations;
 }
 extern int64_t MetadataCheck(void) __asm__("formatprobe.MetadataCheck");
+extern int64_t BuildValuesCheck(void) __asm__("formatprobe.BuildValuesCheck");
 extern int64_t ReferenceMetadataCheck(void) __asm__("mehfn.MetadataCheck");
 extern _Bool
 MetadataShadowCheck(void) __asm__("formatprobe.MetadataShadowCheck");
@@ -318,6 +319,8 @@ int64_t NativeEntry(void) {
     abort();
   }
   metadata_controls();
+  if (BuildValuesCheck())
+    abort();
   exit_controls();
   FILE *out = tmpfile(), *err = tmpfile();
   int saved_out = dup(1), saved_err = dup(2);
