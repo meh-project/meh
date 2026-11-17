@@ -195,11 +195,21 @@ printf '#define LLVM_CONTROL 1\n#define RAW_RECURSIVE_HOST_CONTROL 1\n' > "$work
 cat "$work/raw-recursive.c" >> "$work/raw-recursive-host.c"
 # Share the public controls across bounded, large and captured-address frames.
 # Large frames also carry all FP register lanes and a stack-passed FP argument.
-for frame in bounded large frame-addresses; do
+recursive_callable_abi=${MEH_AMD64_CALLABLE_ABI:-closed}
+for frame in bounded large frame-addresses callbacks; do
  recursive_stdlib="$stdlib"; recursive_driver="$work/raw-recursive.c"; recursive_host="$work/raw-recursive-host.c"
  recursive_source="$work/raw-recursive/main.meh"; missing_pointers=7
  recursive_exports=mehfn.RawDirect,mehfn.RawResult,mehfn.RawNumeric,mehfn.RawMutual,mehfn.RawStack,mehfn.RawFloat,mehfn.RawAlias,mehfn.RawNumericTuple
  cat "$fixture/raw_recursive.meh" "$fixture/raw_numeric_tuple.meh" > "$work/raw-recursive/main.meh"
+ if [ "$frame" = callbacks ]; then
+  export MEH_AMD64_CALLABLE_ABI=checked
+  cat "$fixture/raw_callbacks.meh" >> "$work/raw-recursive/main.meh"
+  printf '#define RAW_CALLBACK_CONTROL 1\n' > "$work/callback-driver.c"
+  cat "$work/raw-recursive.c" >> "$work/callback-driver.c"; recursive_driver="$work/callback-driver.c"
+  printf '#define RAW_CALLBACK_CONTROL 1\n' > "$work/callback-host.c"
+  cat "$work/raw-recursive-host.c" >> "$work/callback-host.c"; recursive_host="$work/callback-host.c"
+  recursive_exports="$recursive_exports,mehfn.RawCallbacks,mehfn.CallbackRead,mehfn.CallbackAddress,mehfn.CallbackResult,mehfn.RawInvoke"; missing_pointers=8
+ fi
  if [ "$frame" = large ]; then
   run ruby "$fixture/large_raw_source.rb" "$work/raw-recursive/main.meh" "$work/raw-recursive/large.meh"
   mv "$work/raw-recursive/large.meh" "$work/raw-recursive/main.meh"
@@ -262,6 +272,7 @@ for level in 0 2; do
  printf 'PASS raw recursive C ABI (%s): LLVM O%s\n' "$frame" "$level"
 done
 done
+export MEH_AMD64_CALLABLE_ABI=$recursive_callable_abi
 
 run ruby "$fixture/map_runtime_source.rb" "$stdlib" "$work" "$version" collections
 for pipeline in legacy local registers; do
