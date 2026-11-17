@@ -1,12 +1,17 @@
 require 'fileutils'
 stdlib, output, diagnostics, extra = ARGV
+extra=nil if extra==''
 abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
-abort 'unknown owned provider extension' unless extra.nil? || extra == 'concat' || extra == 'bootstrap' || extra == 'borrowed'
+abort 'unknown owned provider extension' unless extra.nil? || %w[concat bootstrap borrowed boxed].include?(extra)
 files=%w[rc alloc lists strings host byte_move_x86_64 byte_move_portable/move collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
 names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strCmpSign runtimeSetArgs runtimeStartupArgv strAlloc strLeakRegister strNew strFromCstring bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget coroRootsPush coroRootsPop]
 # Compile nonmoving root maintenance in its existing independent unit. Renamed
 # copies in this allocating/callback module would register their own chain.
 names -= %w[coroRootsPush coroRootsPop]
+if extra == 'boxed'
+ files += File.read("#{stdlib}/runtime/coro.meh")
+ names += %w[anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish]
+end
 names << 'strConcat' unless extra.nil?
 if extra == 'bootstrap'
  files += File.read("#{stdlib}/runtime/teardown.meh")
@@ -23,8 +28,9 @@ text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTra
 text+="mut runtimeArgc:int64=0\nmut runtimeArgv:uint64=0\n"
 constants={}
 [File.read("#{stdlib}/runtime/memory_stats.meh"),File.read("#{stdlib}/runtime/callback_addresses.meh"),File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh"),files].each do |source|
- source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each do |key,value|
+ source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume|Any)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each do |key,value|
   next if key=='teardownResumeCallback' && extra!='bootstrap'
+  next if key=='teardownAnyCallback' && extra!='boxed'
   constants[key]=Integer(value)
  end
 end
@@ -39,12 +45,37 @@ names.each do |name|
 end
 FileUtils.mkdir_p("#{output}/provider")
 File.write("#{output}/provider/main.meh",text)
+if extra == 'boxed'
+ # Exercise the runtime producer with original names and source authority.
+ originals=renames.invert
+ runtime=text.gsub(/\b(?:#{originals.keys.map { |key| Regexp.escape(key) }.join('|')})\b/) { |name| originals.fetch(name) }.sub('@mod provider','@mod runtime').gsub('@unsafe ','')
+ # Bind the allocator intrinsic to its canonical runtime entry, and compile
+ # diagnostics from production source rather than unproved foreign bridges.
+ runtime=runtime.gsub(/^extern fn (?:runtimeRawAlloc|memoryStatsAdd|leakRegister|leakUnregister)\([^\n]*\n/,'').gsub(/\bruntimeRawAlloc\(/,'rawAlloc(')
+ runtime+="mut memoryStatsEnabled:bool=false\nmut memoryStatsData:uint64=0\nmut leakHead:uint64=0\nmut leakEnabled:uint64=0\nmut leakLock:uint64=0\n"
+ {'memory_stats'=>%w[memoryStatsAdd], 'leaks'=>%w[leakIsEnabled leakLockEnter leakLockExit leakRegister leakUnregister]}.each do |file,functions|
+  source=File.read("#{stdlib}/runtime/#{file}.meh")
+  functions.each do |name|
+   body=source[/^fn #{name}\(.*?^}/m] or abort "missing production #{name}"
+   runtime+=body+"\n"
+  end
+ end
+ # Supply telemetry storage while retaining the production atomic counter path.
+ runtime+="fn OwnedTestStats(storage:uint64) { memoryStatsData=storage; memoryStatsEnabled=true }\n"
+ %w[coroRootsPush coroRootsPop].each do |name|
+  body=files[/^fn #{name}\(.*?^}/m] or abort "missing production #{name}"
+  runtime+=body+"\n"
+ end
+ FileUtils.mkdir_p("#{output}/provider-stdlib/runtime")
+ File.write("#{output}/provider-stdlib/runtime/runtime.meh",runtime)
+ File.write("#{output}/native-bridges.s",".text\n")
+end
 File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n#define OWNED_EXEC_SIZE #{constants.fetch('CoroExecSize')}\n#define OWNED_ROOT_OFFSET #{constants.fetch('CoroExecRootsOffset')}\n")
 File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  %w[Push Pop].each { |suffix| f.puts ".globl mehfn.coroRoots#{suffix}\nmehfn.coroRoots#{suffix}:\n jmp rootabi.Root#{suffix}" }
  names.each do |name|
-  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen].include?(name)
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish].include?(name)
   if name=='runtimeStartupArgv'
    # Clear the measurement after return: later list teardown allocations are
    # outside this provider and may run after recursive callers have unwound.

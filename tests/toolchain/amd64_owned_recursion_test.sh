@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
 open_calls=0; case "$variant" in ordinary-open-callables|ordinary-open-interfaces) open_calls=1;; esac
 borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -22,8 +22,17 @@ driver() {
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$2";
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
+reference_compiler() {
+ if [ -x "$work/reference" ]; then return; fi
+ mkdir "$work/reference-project"
+ cp "$root"/mehc/*.meh "$work/reference-project/"
+ cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/reference-project/"
+ cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/reference-project/main.meh"
+ : > "$work/reference-project/mehkfile"
+ run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
+}
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
@@ -31,6 +40,10 @@ if [ "$variant" = ordinary-globals ]; then
 fi
 if [ "$borrowed" = 1 ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); replacement="if n<=0 { aliases=[value,value]; text=\"borrow\"; words=[text,text]; if borrowedOwnedRound(384,value,aliases,text,words,ownedBait,uint64(19))!=385 { ownedMismatch+=1 }; ret 1 }"; abort "missing owned recursive base" unless s.sub!("if n<=0 { ret 1 }",replacement); File.write(p,s+"\n"+File.read(ARGV[1]))' "$work/main.meh" "$fixture/borrowed_owned.meh"
+fi
+if [ "$variant" = ordinary-boxed ]; then
+ export MEH_AMD64_CALLABLE_ABI=checked
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_boxed.meh"
 fi
 if [ "$variant" = ordinary-borrowed-large ]; then run ruby "$fixture/large_borrowed_source.rb" "$work/main.meh"; fi
 if [ "$variant" = ordinary-errors ]; then
@@ -77,13 +90,26 @@ native_command() {
   "$compiler" build "$1" --stdlib "$native_stdlib" --target linux/amd64 --runtime full --force -o "$2"
 }
 native() { run native_command "$@"; }
+native_provider() {
+ env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$work/reference" "$work/provider-wrapper/main.meh" "$work/provider-stdlib" "$1" meh_runtime native-runtime
+}
 native_stdlib="$stdlib"; if [ "$base_variant" != ordinary ]; then native_stdlib="$work/stdlib"; fi
-for diagnostics in false true; do
- if [ "$variant" = ordinary-globals ]; then run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" concat; else run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"; fi
+diagnostic_modes='false true'
+if [ "$variant" = ordinary-boxed ]; then
+ # Hosted runtime objects currently use the full diagnostic cohort.
+ diagnostic_modes=true
+ cp -R "$stdlib" "$work/provider-stdlib"; rm -rf "$work/provider-stdlib/runtime"
+ mkdir "$work/provider-wrapper"; printf '@mod runtime\n@inc runtime\n' > "$work/provider-wrapper/main.meh"
+ reference_compiler
+fi
+for diagnostics in $diagnostic_modes; do
+ extension=""; case "$variant" in ordinary-globals) extension=concat;; ordinary-boxed) extension=boxed;; esac
+ run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" "$extension"
  if [ "$variant" = ordinary-exports ]; then
   run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp rootabi.RootPop", " pxor %xmm1,%xmm1\n jmp rootabi.RootPop"); File.write(p,s)' "$work/bridges.s"
  fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
+ if [ "$variant" = ordinary-boxed ]; then printf '#define OWNED_ANY_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-exports ]; then printf '#define OWNED_EXPORT_CONTROL 1\n' >> "$work/driver.c"; fi
@@ -108,12 +134,15 @@ for diagnostics in false true; do
  done
  cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" >> "$work/base.s"
  printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/base.s"
- cat "$work/base.s" "$work/bridges.s" > "$work/support.s"
+ bridges="$work/bridges.s"; if [ "$variant" = ordinary-boxed ]; then bridges="$work/native-bridges.s"; fi
+ cat "$work/base.s" "$bridges" > "$work/support.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
  pipeline=legacy; native "$work/rootabi/main.meh" "$work/rootabi.o"
  for pipeline in legacy local registers; do
   native "$work/main.meh" "$work/recursion.o"
-  native "$work/provider/main.meh" "$work/provider.o"
+  if [ "$variant" = ordinary-boxed ]; then
+   run native_provider "$work/provider.o"
+  else native "$work/provider/main.meh" "$work/provider.o"; fi
   set --
   if [ "$open_calls" = 1 ]; then
    native "$work/makers/main.meh" "$work/makers.o"; native "$work/readers/main.meh" "$work/readers.o"
@@ -123,17 +152,37 @@ for diagnostics in false true; do
   run driver "$work/combined.o" "$work/driver.c"
   printf 'PASS owned recursion: %s diagnostics=%s variant=%s\n' "$pipeline" "$diagnostics" "$variant"
  done
+ if [ "$variant" = ordinary-boxed ]; then
+  # A checked SDK must reject an unproved dependency, preserving old output.
+  cp "$work/provider-stdlib/runtime/runtime.meh" "$work/provider-original.meh"
+  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing telemetry setup" unless s.sub!("memoryStatsData=storage; memoryStatsEnabled=true","memoryStatsData=storage; memoryStatsEnabled=true; BoxForeign()"); File.write(p,s+"\nextern fn BoxForeign()\n")' "$work/provider-stdlib/runtime/runtime.meh"
+  printf 'preserve output\n' > "$work/rejected-provider.o"; cp "$work/rejected-provider.o" "$work/expected-provider.o"
+  if native_provider "$work/rejected-provider.o" > "$work/rejected-provider.log" 2>&1; then printf 'Unproved checked runtime dependency was accepted\n' >&2; exit 1; fi
+  grep -F 'checked runtime callbacks require supported frame contracts' "$work/rejected-provider.log" > /dev/null || { cat "$work/rejected-provider.log"; exit 1; }
+  cmp "$work/expected-provider.o" "$work/rejected-provider.o"
+  mv "$work/provider-original.meh" "$work/provider-stdlib/runtime/runtime.meh"
+  printf 'PASS checked runtime dependency rejection and output preservation\n'
+ fi
  # Missing and incompatible callback-frame providers must fail explicitly.
  # Only the completed final link or the execution trap counts, never a timeout.
- for contract in missing incompatible; do
-  if [ "$contract" = missing ]; then
+ contracts='missing incompatible'; if [ "$variant" = ordinary-boxed ]; then contracts="$contracts untagged"; fi
+ for contract in $contracts; do
+  contract_option=""; if [ "$variant" = ordinary-boxed ]; then contract_option=--wrap=mehfn.MehRuntimeAmd64CallbackFrames; fi
+  if [ "$variant" = ordinary-boxed ]; then
+   cp "$bridges" "$work/contract.s"
+   if [ "$contract" = incompatible ]; then printf '\n.text\n.globl __wrap_mehfn.MehRuntimeAmd64CallbackFrames\n__wrap_mehfn.MehRuntimeAmd64CallbackFrames:\n xor %%eax,%%eax\n ret\n' >> "$work/contract.s"; fi
+   if [ "$contract" = untagged ]; then
+    contract_option=--wrap=mehfn.anyBoxRelease
+    printf '\n.text\n.globl __wrap_mehfn.anyBoxRelease\n__wrap_mehfn.anyBoxRelease:\n jmp __real_mehfn.anyBoxRelease\n' >> "$work/contract.s"
+   fi
+  elif [ "$contract" = missing ]; then
    sed '/^ jmp provider.MehRuntimeAmd64CallbackFrames$/d; /^.globl mehfn.MehRuntimeAmd64CallbackFrames$/d; /^mehfn.MehRuntimeAmd64CallbackFrames:$/d' "$work/bridges.s" > "$work/contract.s"
   else
    sed 's/^ jmp provider.MehRuntimeAmd64CallbackFrames$/ xor %eax,%eax; ret/' "$work/bridges.s" > "$work/contract.s"
   fi
   cat "$work/base.s" >> "$work/contract.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/contract.s" -o "$work/contract-support.o"
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" "$@" -o "$work/contract.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r $contract_option "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" "$@" -o "$work/contract.o"
   rc=0
   driver "$work/contract.o" "$work/driver.c" > "$work/contract.log" 2>&1 || rc=$?
   if [ "$contract" = missing ]; then
@@ -152,14 +201,7 @@ for diagnostics in false true; do
  fi
  # The same source and C expectations serve as the ordinary LLVM ABI/lifetime oracle.
  if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
-  if [ ! -x "$work/reference" ]; then
-   mkdir "$work/reference-project"
-   cp "$root"/mehc/*.meh "$work/reference-project/"
-   cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/reference-project/"
-   cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/reference-project/main.meh"
-   : > "$work/reference-project/mehkfile"
-   run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
-  fi
+  reference_compiler
   reference_source="$work/main.meh"
   if [ "$base_variant" != ordinary ]; then
    run ruby -e 'source=File.read(ARGV[0]).sub("@inc runtime\n","").gsub("runtime.CurrentFrame()","mixedCurrentFrame()").gsub("runtime.SelectWord(","mixedSelectWord("); runtime=File.read(ARGV[1]).sub("@mod runtime\n","").gsub("CurrentFrame()","mixedCurrentFrame()").gsub("SelectWord(","mixedSelectWord("); File.write(ARGV[2],runtime+source)' "$work/main.meh" "$fixture/mixed_runtime.meh" "$work/reference-main.meh"
@@ -188,7 +230,7 @@ for diagnostics in false true; do
    if [ "$open_calls" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
    if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
    if [ "$part" = readers ]; then roots=mehfn.readers.$reader_symbol; fi
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
@@ -212,7 +254,8 @@ if [ "$open_calls" = 1 ]; then
  cmp "$work/expected.o" "$work/rejected.o"
  while IFS='|' read -r source diagnostic; do
   printf '%s\n' "$source" > "$work/raw-callable.meh"
-  if native_command "$work/raw-callable.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Raw-word callable transport was accepted\n' >&2; exit 1; fi
+  rejection_abi=${MEH_AMD64_CALLABLE_ABI:-closed}; case "$source" in 'fn OpenBox'*) rejection_abi=closed;; esac
+  if MEH_AMD64_CALLABLE_ABI="$rejection_abi" native_command "$work/raw-callable.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Raw-word callable transport was accepted\n' >&2; exit 1; fi
   grep -F "$diagnostic" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
   cmp "$work/expected.o" "$work/rejected.o"
  done <<'RAW_CALLABLES'

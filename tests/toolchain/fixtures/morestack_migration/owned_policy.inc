@@ -9,9 +9,16 @@ _Static_assert(sizeof(struct owned_string)==32,"owned string layout");
 static uintptr_t owned_string_address;
 static uint64_t owned_string_bits;
 static int64_t owned_string_length;
+#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+extern int32_t owned_compare(uint64_t,uint64_t) __asm__("mehfn.strCmp");
+extern void owned_set_args(int64_t,uintptr_t) __asm__("mehfn.runtimeSetArgs");
+extern void owned_test_stats(uintptr_t) __asm__("mehfn.OwnedTestStats");
+extern void owned_leak_register(uintptr_t,int64_t,int64_t) __asm__("mehfn.leakRegister");
+#else
 extern int32_t owned_compare(uint64_t,uint64_t) __asm__("provider.StrCmp");
-uintptr_t owned_argv_sp,owned_argv_calls;
 extern void owned_set_args(int64_t,uintptr_t) __asm__("provider.RuntimeSetArgs");
+#endif
+uintptr_t owned_argv_sp,owned_argv_calls;
 static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","eeeee",NULL};
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
 static uintptr_t owned_exec[(OWNED_EXEC_SIZE+7)/8];
@@ -19,7 +26,10 @@ static uintptr_t *owned_current;
 static void *owned_blocks[8192];
 static size_t owned_sizes[8192];
 static unsigned char owned_live[8192],owned_registered[8192];
-static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks;
+static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks,owned_boxes,owned_box_contexts,owned_box_unregistrations;
+#ifdef OWNED_ANY_CONTROL
+extern void any_teardown(uint64_t) __asm__("mehfn.anyBoxTeardownFinish");
+#endif
 #ifdef OWNED_CALLABLE_CONTROL
 static int owned_callable_mode;
 #endif
@@ -73,6 +83,22 @@ void owned_free(uintptr_t address) {
   struct owned_string *p=(void *)address;
   if(p->refs || p->capacity || p->length!=owned_string_length) fail("string cleanup header");
  }
+#ifdef OWNED_ANY_CONTROL
+ if (owned_sizes[i]==32 && address!=owned_string_address) {
+  uint32_t refs; uintptr_t release,descriptor,payload;
+  memcpy(&refs,(void *)address,4); memcpy(&release,(void *)(address+8),8);
+  memcpy(&descriptor,(void *)(address+16),8); memcpy(&payload,(void *)(address+24),8);
+  if(!refs && !release && !descriptor && !payload) { ++owned_boxes; }
+  else {
+   unsigned owner=0; for(;owner<owned_count && (uintptr_t)owned_blocks[owner]!=release;++owner) {}
+   uint64_t next; memcpy(&next,(void *)address,8);
+   if(next || owner==owned_count || !owned_live[owner] || owned_sizes[owner]!=32 ||
+      descriptor!=(uintptr_t)any_teardown || payload || owned_coro[OWNED_CLEANUP_OFFSET/8])
+    fail("boxed cleanup context or detached payload");
+   ++owned_box_contexts;
+  }
+ }
+#endif
  if (owned_sizes[i]==8) {
   uint64_t bits; memcpy(&bits,(void *)address,8);
   if(bits!=owned_string_bits) fail("string payload changed during migration");
@@ -132,7 +158,21 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
 }
 void leakUnregister(uint64_t address) {
  unsigned i=owned_index(address);
- if(!owned_registered[i]) fail("unregistered diagnostic object");
+ if(!owned_registered[i]) {
+#ifdef OWNED_ANY_CONTROL
+  /* Production boxes use raw allocation. The production registry permits
+     their generic release to unregister an address without a tracking entry. */
+  if(owned_sizes[i]==32 && address!=owned_string_address) {
+   uint32_t refs; uintptr_t release,descriptor,payload;
+   memcpy(&refs,(void *)address,4); memcpy(&release,(void *)(address+8),8);
+   memcpy(&descriptor,(void *)(address+16),8); memcpy(&payload,(void *)(address+24),8);
+   if(!refs && release && !descriptor && payload==owned_string_address) {
+    ++owned_box_unregistrations; return;
+   }
+  }
+#endif
+  fail("unregistered diagnostic object");
+ }
  owned_registered[i]=0;
 }
 void owned_weak(uintptr_t address) __asm__("mehfn.weakNil");
@@ -149,7 +189,9 @@ void unused_any(uint64_t x) __asm__("mehfn.anyBoxTeardownFinish");
 void unused_resume(uint64_t x) { unavailable_callback(x); }
 void unused_channel(uint64_t x) { unavailable_callback(x); }
 void unused_map(uint64_t x) { unavailable_callback(x); }
+#ifndef OWNED_ANY_CONTROL
 void unused_any(uint64_t x) { unavailable_callback(x); }
+#endif
 #ifdef OWNED_EXPORT_CONTROL
 struct export_pair { uintptr_t items,problem; };
 struct export_wide { double real; uint64_t word; };
@@ -196,6 +238,9 @@ uint64_t check_borrowed_alias(int64_t n,uint64_t bait) {
 }
 #endif
 static void owned_controls(void) {
+#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+ owned_test_stats((uintptr_t)owned_stats);
+#endif
 #ifdef OWNED_MIXED_CONTROL
  /* The unsafe source captures a live parent frame, including when LLVM
     inlines its small wrapper into the public entry. Keep this C parent. */
@@ -214,11 +259,16 @@ static void owned_controls(void) {
 #ifdef OWNED_MIXED_CONTROL
  modes=27;
 #endif
- for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=0;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
+ unsigned first_mode=0;
+#ifdef OWNED_ANY_CONTROL
+ /* The boxed case uses the existing string-owner path and exact heap ledger. */
+ first_mode=9; modes=10;
+#endif
+ for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=first_mode;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   if(mode==19) nodes=n+1;
   if(mode==20 || mode==21 || mode==25) nodes=1;
-  uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=owned_callbacks=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+  uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=owned_callbacks=owned_boxes=owned_box_contexts=owned_box_unregistrations=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
 #ifdef OWNED_CALLABLE_CONTROL
   owned_callable_mode=mode==9;
 #endif
@@ -248,7 +298,13 @@ static void owned_controls(void) {
    memcpy((void *)data,&owned_string_bits,8);
    owned_string_address=owned_alloc(32); struct owned_string *s=(void *)owned_string_address;
    s->refs=1; s->data=data; s->capacity=0; s->length=owned_string_length;
-   if(OWNED_DIAGNOSTICS) leakRegister(owned_string_address,0,56);
+   if(OWNED_DIAGNOSTICS) {
+#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+    owned_leak_register(owned_string_address,0,56);
+#else
+    leakRegister(owned_string_address,0,56);
+#endif
+   }
   }
   if(mode>=12 && mode<19 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
   uint64_t value;
@@ -317,7 +373,7 @@ static void owned_controls(void) {
    fail("owned recursion result, lifetime or cleanup registration");
   }
   #if OWNED_DIAGNOSTICS
-  if(owned_stats[10]-destroys!=nodes+owned_callbacks) fail("class destruction statistics");
+  if(owned_stats[10]-destroys!=nodes+owned_callbacks+owned_boxes) fail("class destruction statistics");
 #endif
 #ifdef OWNED_CALLABLE_CONTROL
 #ifdef OWNED_OPEN_CALLABLE_CONTROL
@@ -325,6 +381,13 @@ static void owned_controls(void) {
 #else
   if(owned_callbacks!=(mode==9 ? n+3 : 0)) fail("callable allocation/destruction count");
 #endif
+#endif
+#ifdef OWNED_ANY_CONTROL
+  unsigned expected_unregistrations=0;
+#ifdef LLVM_CONTROL
+  expected_unregistrations=1;
+#endif
+  if(owned_boxes!=1 || owned_box_contexts!=1 || owned_box_unregistrations!=expected_unregistrations) fail("boxed allocation/destruction count");
 #endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {
@@ -343,5 +406,9 @@ static void owned_controls(void) {
 #if OWNED_DIAGNOSTICS
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
 #endif
+#ifdef OWNED_ANY_CONTROL
+ puts("boxed cleanup: owned/borrowed recursion, payload lifetime, native providers and moving stacks pass");
+#else
  puts("owned cleanup: recursive classes/lists/strings, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
+#endif
 }
