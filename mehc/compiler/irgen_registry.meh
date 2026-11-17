@@ -1,0 +1,367 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	fn registerStructs(items:[]syntax.Node)
+	{
+		// Pass 1: register every struct, class and union name first so a field
+		// whose type is another type resolves regardless of declaration order.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.Struct or n.kind == syntax.N.Class or n.kind == syntax.N.Union or n.kind == syntax.N.Variant
+			{
+				info = new StructInfo
+				info.isClass = n.kind == syntax.N.Class
+				info.isUnion = n.kind == syntax.N.Union
+				info.isVariant = n.kind == syntax.N.Variant
+				self.structs[n.text] = info
+			}
+		}
+		// Pass 2: populate fields, methods and type definitions.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind != syntax.N.Struct and n.kind != syntax.N.Class and n.kind != syntax.N.Union and n.kind != syntax.N.Variant
+			{
+				continue
+			}
+			info = self.structs[n.text]
+			if info.isVariant
+			{
+				// Semantic analysis normally owns this metadata. Keep a fallback
+				// for direct IR generation, but never append a second copy.
+				if len(info.variantCases) == 0
+				{
+					for j = 0; j < len(n.extra); j += 1
+					{
+						c = n.extra[j]
+						caseInfo = new VariantCaseInfo(c.text, j)
+						for k = 0; k < len(c.extra); k += 1
+						{
+							f = c.extra[k]
+							typeName = ""
+							if len(f.parts) > 0 { typeName = f.parts[0].text }
+							append(caseInfo.fields, new FieldInfo(f.text, self.typeFromTypeName(typeName)))
+							append(caseInfo.typeNames, typeName)
+						}
+						append(info.variantCases, caseInfo)
+					}
+				}
+				payloadSize = 1
+				for j = 0; j < len(info.variantCases); j += 1
+				{
+					caseSize:int64 = 0
+					for k = 0; k < len(info.variantCases[j].fields); k += 1
+					{
+						caseSize = caseSize + self.elementSize(info.variantCases[j].fields[k].typ)
+					}
+					if caseSize > payloadSize { payloadSize = caseSize }
+				}
+				td = "{ i32" + ", [" + payloadSize.str() + " x i8]" + " }"
+				append(self.typeDefs, "%" + n.text + " = type " + td)
+				continue
+			}
+			fieldTypes = ""
+			for j = 0; j < len(n.extra); j += 1
+			{
+				f = n.extra[j]
+				fname = f.text
+				ftype = ""
+				if len(f.parts) > 0
+				{
+					ftype = f.parts[0].text
+				}
+				if syntax.StrHasPrefix(ftype, "weak:")
+				{
+					self.weakFields[n.text + "." + fname] = true
+				}
+				ft = self.typeFromTypeName(ftype)
+				append(info.fields, new FieldInfo(fname, ft))
+				append(info.fieldNames, fname)
+				if len(fieldTypes) > 0
+				{
+					fieldTypes = fieldTypes + ", "
+				}
+				fieldTypes = fieldTypes + self.llvmType(ft)
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.module = self.sourceModules[m.source]
+				if sig.module == "" { sig.module = self.sourceModules[n.source] }
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				if m.flag
+				{
+					sig.ownership = m.text2
+					sig.unsafe = m.value != 0
+					sig.unchecked = m.unchecked
+				}
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+			td = ""
+			if info.isUnion
+			{
+				// Inline record arms need metadata from every declaration.
+				continue
+			}
+			else if info.isClass
+			{
+				td = "{ i32"
+				if len(fieldTypes) > 0
+				{
+					td = td + ", " + fieldTypes
+				}
+				td = td + " }"
+			}
+			else
+			{
+				// Plain structs are value types: no reference-count header.
+				td = "{ " + fieldTypes + " }"
+			}
+			append(self.typeDefs, "%" + n.text + " = type " + td)
+		}
+		for n = items
+		{
+			if n.kind == syntax.N.Union { append(self.typeDefs, "%" + n.text + " = type " + self.structAggType(n.text)) }
+		}
+		// Merge extend-class methods into their base class so method calls and
+		// the function register see them, mirroring mergeExtensions.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind != syntax.N.Extension
+			{
+				continue
+			}
+			info, has = self.structs[n.text]
+			if !has
+			{
+				continue
+			}
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.module = self.sourceModules[m.source]
+				if sig.module == "" { sig.module = self.sourceModules[n.source] }
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+		}
+	}
+
+	fn ownershipForSource(source:string, module:string) string
+	{
+		ownership = self.sourceOwnerships[source]
+		if ownership == "" { ownership = self.moduleOwnerships[module] }
+		if ownership == "" { ownership = "auto" }
+		ret ownership
+	}
+
+	fn registerModules(items:[]syntax.Node)
+	{
+		// Preserve ownership declared by real source headers before synthetic
+		// module directives and flattened sibling nodes are visited.
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.Directive and n.text == "mod" and n.source != ""
+			{
+				ownership = "auto"
+				if n.value == 1 { ownership = "manual" }
+				self.moduleOwnerships[n.text2] = ownership
+				self.sourceModules[n.source] = n.text2
+				self.sourceOwnerships[n.source] = ownership
+			}
+		}
+		module = ""
+		ownership = "auto"
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.Directive
+			{
+				if n.text == "mod"
+				{
+					self.loadedModules[n.text2] = true
+					self.moduleName = n.text2
+					module = n.text2
+					ownership = "auto"
+					if n.value == 1 { ownership = "manual" }
+					if n.source != ""
+					{
+						self.moduleOwnerships[module] = ownership
+						self.moduleOwnership = ownership
+					}
+				}
+				else if n.text == "inc" or n.text == "testinc"
+				{
+					self.loadedFiles[n.text2] = true
+				}
+			}
+			if n.source != ""
+			{
+				if self.sourceModules[n.source] == "" and module != "" { self.sourceModules[n.source] = module }
+				if self.sourceOwnerships[n.source] == "" { self.sourceOwnerships[n.source] = "auto" }
+			}
+		}
+	}
+
+	fn registerFunctions(items:[]syntax.Node)
+	{
+		self.curModule = ""
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.Directive and n.text == "mod"
+			{
+				self.curModule = n.text2
+				if n.source != "" { self.sourceModules[n.source] = self.curModule }
+				continue
+			}
+			if n.source != "" { self.sourceModules[n.source] = self.curModule }
+			if n.kind == syntax.N.Function or n.kind == syntax.N.ExternFn
+			{
+				sig = new FnSig
+				sig.paramNames = self.paramNamesFrom(n)
+				sig.resultNames = self.resultNamesFrom(n)
+				sig.isExtern = n.kind == syntax.N.ExternFn
+				sig.module = self.curModule
+				sig.source = n.source
+				sig.ownership = self.ownershipForSource(n.source, sig.module)
+				if len(n.text2) > 0 and (n.text2 == "manual" or n.text2 == "auto")
+				{
+					sig.ownership = n.text2
+				}
+				sig.unsafe = n.value != 0
+				sig.naked = n.naked
+				sig.noreturn = n.noreturn
+				sig.unchecked = n.unchecked
+				sig.section = syntax.DecodeString(n.section)
+				sig.align = n.align
+				n.text2 = sig.module
+				key = n.text
+				if sig.module != "" and sig.module != "main"
+				{
+					key = sig.module + "." + n.text
+				}
+				// The analyser resolved a @dynlib-bound extern to a Meh ABI
+				// symbol; carry only that linker label into the fresh IR signature.
+				sig.abiSymbol = self.dynlibAbiSymbols[key]
+				self.functions[key] = sig
+				if self.functions[n.text] == nil
+				{
+					self.functions[n.text] = sig
+				}
+				p0 = ""
+				p1 = ""
+				pt0 = ""
+				pt1 = ""
+				if len(sig.paramNames) == 2
+				{
+					p0, pt0 = splitNameType(sig.paramNames[0])
+					p1, pt1 = splitNameType(sig.paramNames[1])
+				}
+				if n.kind == syntax.N.Function and len(sig.paramNames) == 2 and len(sig.resultNames) == 1
+					and pt0 == "string" and pt1 == "string" and sig.resultNames[0] == "string"
+					and len(n.tail) == 1 and n.tail[0].kind == syntax.N.Return and len(n.tail[0].parts) == 1
+				{
+					rhs = n.tail[0].parts[0]
+					if rhs.kind == syntax.N.Binary and rhs.text == "+" and rhs.parts[0].kind == syntax.N.Name and rhs.parts[1].kind == syntax.N.Name
+						and rhs.parts[0].text == p0 and rhs.parts[1].text == p1
+					{
+						self.simpleConcat[key] = true
+					}
+				}
+			}
+			else if n.kind == syntax.N.Enum
+			{
+				table = new(map[string]int64)
+				next = 0
+				for j = 0; j < len(n.extra); j += 1
+				{
+					e = n.extra[j]
+					if e.flag
+					{
+						next = e.value
+					}
+					table[e.text] = next
+					next = next + 1
+				}
+				self.enums[n.text] = table
+				self.enumModules[n.text] = self.curModule
+			}
+			else if n.kind == syntax.N.Interface
+			{
+				info = new InterfaceInfo
+			for j = 0; j < len(n.tail); j += 1
+			{
+				m = n.tail[j]
+				sig = new FnSig
+				sig.paramNames = self.paramNamesFrom(m)
+				sig.resultNames = self.resultNamesFrom(m)
+				for r = 0; r < len(sig.resultNames); r += 1
+				{
+					append(sig.results, self.typeFromTypeName(sig.resultNames[r]))
+				}
+				info.methods[m.text] = sig
+			}
+				self.interfaces[n.text] = info
+				self.interfaceModules[n.text] = self.curModule
+				if self.curModule == "" { self.interfaceModules[n.text] = "main" }
+			}
+		}
+	}
+
+	// ---- module consts ------------------------------------------------------
+
+	fn registerConsts(items:[]syntax.Node)
+	{
+		self.moduleConsts = new([]syntax.Node)
+		self.moduleGlobals = new([]syntax.Node)
+		for i = 0; i < len(items); i += 1
+		{
+			n = items[i]
+			if n.kind == syntax.N.VarDecl and n.flag
+			{
+				if self.runtimePolicyDisabled(n) { continue }
+				append(self.moduleConsts, n)
+				self.constNodes[n.text] = n
+				// Forward references need the resolved declaration type before
+				// any constant value has been emitted or cached.
+				self.constTypes[n.text] = self.typeFromTypeName(n.text2)
+			}
+			else if n.kind == syntax.N.VarDecl and n.value == 1
+			{
+				if self.runtimePolicyDisabled(n) { continue }
+				if self.externalRuntime and self.runtimeNode(n)
+				{
+					t = self.typeFromTypeName(n.text2)
+					self.emit("@var." + n.text + " = external global " + self.llvmType(t))
+					self.varGlobals[n.text] = "@var." + n.text
+					self.varTypes[n.text] = t
+				}
+				else { append(self.moduleGlobals, n) }
+				self.globalNodes[n.text] = n
+			}
+		}
+	}
+}

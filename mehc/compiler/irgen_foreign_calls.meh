@@ -1,0 +1,351 @@
+@inc strings
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	// wrapCString converts an extern C string field to a managed value. A null
+	// pointer must not be wrapped: strFromCstring would allocate a fresh empty
+	// string that is never released. A null string field becomes the immortal
+	// empty string; a null error field stays nil.
+	fn wrapCString(raw:string, rt:SType) string
+	{
+		nullLabel = self.newLabel("cstr.null")
+		wrapLabel = self.newLabel("cstr.wrap")
+		doneLabel = self.newLabel("cstr.done")
+		isNull = self.temp()
+		self.emit("  " + isNull + " = icmp eq ptr " + raw + ", null")
+		self.emit("  br i1 " + isNull + ", label %" + nullLabel + ", label %" + wrapLabel)
+		self.emitBlock(wrapLabel)
+		fa = self.temp()
+		self.emit("  " + fa + " = ptrtoint ptr " + raw + " to i64")
+		wrapped = self.temp()
+		self.emit("  " + wrapped + " = call ptr @mehfn.strFromCstring(i64 " + fa + ")")
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nullLabel)
+		nullValue = "null"
+		if rt.kind != TK.Err
+		{
+			nullValue = self.stringLiteral("")
+		}
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi ptr [ " + nullValue + ", %" + nullLabel + " ], [ " + wrapped + ", %" + wrapLabel + " ]")
+		ret result
+	}
+
+	// genExternCall emits a call to an extern (C-ABI) function. String
+	// parameters are passed as their data pointers (borrowed, no retain), and
+	// string/error results are wrapped with meh_str_from_cstring. The callee
+	// keeps its exact C symbol so it binds to the runtime or an @use header.
+	fn genExternCall(n:syntax.Node, name:string, sig:FnSig) ExprValue
+	{
+		if self.sysVRecordSignature(sig) { ret self.genSysVRecordCall(n,name,sig) }
+		argList = ""
+		ownership = new CCallOwnership()
+		for i = 0; i < len(n.parts); i += 1
+		{
+			arg = self.genExpr(n.parts[i])
+			param:SType = nil
+			if i < len(sig.params)
+			{
+				param = sig.params[i]
+			}
+			else if i < len(sig.paramNames)
+			{
+				_, paramName = splitNameType(sig.paramNames[i])
+				param = self.typeFromTypeName(paramName)
+			}
+			arg = self.prepareCArgument(arg, param, i, sig, ownership)
+			if i > 0
+			{
+				argList = argList + ", "
+			}
+			if arg.typ.kind == TK.Str or arg.typ.kind == TK.Err
+			{
+				d = self.cStringData(arg)
+				argList = argList + "ptr " + d
+			}
+			else if self.isPlainStruct(arg.typ)
+			{
+				// A plain struct crosses by value: mehc holds plain structs as
+				// heap pointers, so load the aggregate the C side expects.
+				aggTy = self.structAggType(arg.typ.name)
+				cRecordType = self.libraryCRecordArgumentType(arg.typ)
+				if len(cRecordType) > 0
+				{
+					value = self.temp()
+					valueType = aggTy
+					if self.libraryCRecordNested(arg.typ)
+					{
+						valueType = self.libraryCRecordType(arg.typ.name)
+						value = self.libraryRecordToC(arg.typ, arg.value, value + ".nested", false)
+					}
+					else { self.emit("  " + value + " = load " + aggTy + ", ptr " + arg.value + ", align 8") }
+					if cRecordType == "ptr"
+					{
+						bytes = self.libraryCRecordArgumentBytes(arg.typ)
+						buffer = ""
+						if self.usesCoro { buffer = self.cRawBuffer(bytes.str(), false, ownership) }
+						else
+						{
+							buffer = self.temp()
+							if self.libraryCRecordNested(arg.typ) { self.emit("  " + buffer + " = alloca [" + bytes.str() + " x i8], align 8") }
+							else { self.emit("  " + buffer + " = alloca %" + arg.typ.name + ", align 8") }
+						}
+						self.emit("  store " + valueType + " " + value + ", ptr " + buffer + ", align 1")
+						argList = argList + "ptr " + buffer
+					}
+					else
+					{
+						bytes = self.libraryCRecordArgumentBytes(arg.typ)
+						buffer = self.temp()
+						self.emit("  " + buffer + " = alloca [" + bytes.str() + " x i8], align 8")
+						self.emit("  store [" + bytes.str() + " x i8] zeroinitializer, ptr " + buffer + ", align 8")
+						self.emit("  store " + valueType + " " + value + ", ptr " + buffer + ", align 1")
+						cValue = self.temp()
+						self.emit("  " + cValue + " = load " + cRecordType + ", ptr " + buffer + ", align 8")
+						argList = argList + cRecordType + " " + cValue
+					}
+				}
+				else
+				{
+					val = self.temp()
+					self.emit("  " + val + " = load " + aggTy + ", ptr " + arg.value + ", align 8")
+					argList = argList + aggTy + " " + val
+				}
+			}
+			else
+			{
+				cInterfaceType = self.cInterfaceArgumentType(arg.typ)
+				if cInterfaceType != "" { argList += cInterfaceType + " " + self.cInterfaceArgument(arg) }
+				else { argList = argList + self.llvmType(arg.typ) + " " + arg.value }
+			}
+		}
+		callName = "@" + self.bridgeExternName(name)
+		if len(sig.abiSymbol) > 0 { callName = "@" + sig.abiSymbol }
+		r = self.temp()
+		if len(sig.resultNames) == 0
+		{
+			self.emit("  call void " + callName + "(" + argList + ")")
+			ret self.finishCCall(new ExprValue("0", makeType(TK.Void)), sig, ownership)
+		}
+		retTy = "void"
+		if len(sig.resultNames) == 1
+		{
+			rt1 = self.typeFromTypeName(sig.resultNames[0])
+			if self.isPlainStruct(rt1)
+			{
+				// Use the same C ABI coercion as the deferred declaration.
+				cRecordType = self.libraryCRecordResultType(rt1)
+				if len(cRecordType) > 0 { retTy = cRecordType }
+				else { retTy = self.structAggType(rt1.name) }
+			}
+			else
+			{
+				retTy = self.cScalarResultAttributes(rt1) + self.cScalarResultType(rt1)
+			}
+		}
+		// A multi-value extern fills an out-struct passed as a final argument.
+		// The buffer uses the C layout (a plain struct result occupies its
+		// by-value aggregate); the returned aggregate uses the mehc convention
+		// (struct fields as pointers to heap copies), which is what the
+		// multi-assign extractvalue expects. String/error fields are wrapped
+		// with meh_str_from_cstring and an error field maps NULL to a nil error.
+		if len(sig.resultNames) > 1
+		{
+			cStructType = self.fnExternCResultType(sig)
+			mStructType = self.fnResultType(sig)
+			buf = self.temp()
+			self.emit("  " + buf + " = alloca " + cStructType + ", align 8")
+			sep = ""
+			if len(argList) > 0
+			{
+				sep = ", "
+			}
+			self.emit("  call void " + callName + "(" + argList + sep + "ptr " + buf + ")")
+			agg = self.temp()
+			self.emit("  " + agg + " = load " + cStructType + ", ptr " + buf + ", align 8")
+			cur = "undef"
+			convertedOwners = new([]bool)
+			for i = 0; i < len(sig.resultNames); i += 1
+			{
+				rt = self.typeFromTypeName(sig.resultNames[i])
+				append(convertedOwners, self.isPlainStruct(rt) or rt.kind == TK.Str or rt.kind == TK.Err)
+				f = self.temp()
+				self.emit("  " + f + " = extractvalue " + cStructType + " " + agg + ", " + i.str())
+				if self.isPlainStruct(rt)
+				{
+					// The C tuple contains inline records, while Meh stores
+					// records as pointers to private aggregates. Reconstruct the
+					// private record (including nested children) before packing
+					// the internal multi-result value.
+					conversions = new([]string)
+					heap = self.libraryRecordFromC(rt, f, self.temp(), conversions, false)
+					for line = conversions { self.emit(line) }
+					next = self.temp()
+					self.emit("  " + next + " = insertvalue " + mStructType + " " + cur + ", ptr " + heap + ", " + i.str())
+					cur = next
+					continue
+				}
+				if rt.kind == TK.Str or rt.kind == TK.Err
+				{
+					wrapped = self.wrapCString(f, rt)
+					next = self.temp()
+					self.emit("  " + next + " = insertvalue " + mStructType + " " + cur + ", ptr " + wrapped + ", " + i.str())
+					cur = next
+					continue
+				}
+				next = self.temp()
+				self.emit("  " + next + " = insertvalue " + mStructType + " " + cur + ", " + self.llvmType(rt) + " " + f + ", " + i.str())
+				cur = next
+			}
+
+			rt = new SType(TK.Struct, 0, cur)
+			value = new ExprValue(cur, rt)
+			value.resultSignature = sig
+			value.borrowedResultOwners = convertedOwners
+			value.rawResultValue = cur
+			ret self.finishCCall(value, sig, ownership)
+		}
+		if len(sig.resultNames) == 1
+		{
+			largeResultType = self.typeFromTypeName(sig.resultNames[0])
+			if self.libraryCRecordLarge(largeResultType)
+			{
+				bytes = "ptrtoint (ptr getelementptr (%" + largeResultType.name + ", ptr null, i32 1) to i64)"
+				nested = self.libraryCRecordNested(largeResultType)
+				if nested { bytes = self.libraryCRecordArgumentBytes(largeResultType).str() }
+				heap = self.cRawBuffer(bytes, !nested, ownership)
+				sretType = "%" + largeResultType.name
+				if self.libraryCRecordNested(largeResultType) { sretType = self.libraryCRecordType(largeResultType.name) }
+				arguments = "ptr sret(" + sretType + ") align 8 " + heap
+				if len(argList) > 0 { arguments += ", " + argList }
+				self.emit("  call void " + callName + "(" + arguments + ")")
+				if self.libraryCRecordNested(largeResultType)
+				{
+					cType = self.libraryCRecordType(largeResultType.name)
+					cValue = self.temp()
+					self.emit("  " + cValue + " = load " + cType + ", ptr " + heap + ", align 1")
+					conversions = new([]string)
+					privateValue = self.libraryRecordFromC(largeResultType, cValue, self.temp(), conversions, false)
+					for line = conversions { self.emit(line) }
+
+
+					result = new ExprValue(privateValue, largeResultType)
+					result.owned = true
+					ret self.finishCCall(result, sig, ownership)
+				}
+
+				result = new ExprValue(heap, largeResultType)
+				result.owned = true
+				ret self.finishCCall(result, sig, ownership)
+			}
+		}
+	self.emit("  " + r + " = call " + retTy + " " + callName + "(" + argList + ")")
+	rt = makeType(TK.Invalid)
+	if len(sig.resultNames) == 1
+	{
+		rt = self.typeFromTypeName(sig.resultNames[0])
+	}
+	else
+	{
+		rt = new SType(TK.Struct, 0, r)
+	}
+	if (rt.kind == TK.Int or rt.kind == TK.UInt) and self.cScalarResultType(rt) != self.llvmType(rt)
+	{
+		wide = self.temp()
+		op = "zext"; if rt.kind == TK.Int { op = "sext" }
+		self.emit("  " + wide + " = " + op + " " + self.cScalarResultType(rt) + " " + r + " to " + self.llvmType(rt))
+		r = wide
+	}
+	// A plain struct result arrives as the by-value aggregate; mehc stores
+	// plain structs as heap blocks, so copy the aggregate into one.
+	if rt.kind == TK.Struct and self.isPlainStruct(rt)
+	{
+		aggTy = self.structAggType(rt.name)
+		aggregate = r
+		cRecordType = self.libraryCRecordResultType(rt)
+		if len(cRecordType) > 0
+		{
+			bytes = self.libraryCRecordArgumentBytes(rt)
+			buffer = self.temp()
+			self.emit("  " + buffer + " = alloca [" + bytes.str() + " x i8], align 8")
+			self.emit("  store [" + bytes.str() + " x i8] zeroinitializer, ptr " + buffer + ", align 8")
+			self.emit("  store " + cRecordType + " " + r + ", ptr " + buffer + ", align 8")
+			if self.libraryCRecordNested(rt)
+			{
+				cType = self.libraryCRecordType(rt.name)
+				cValue = self.temp()
+				self.emit("  " + cValue + " = load " + cType + ", ptr " + buffer + ", align 1")
+				conversions = new([]string)
+				privateValue = self.libraryRecordFromC(rt, cValue, self.temp(), conversions, false)
+				for line = conversions { self.emit(line) }
+
+				ev = new ExprValue(privateValue, rt)
+				ev.owned = true
+				ret self.finishCCall(ev, sig, ownership)
+			}
+			aggregate = self.temp()
+			self.emit("  " + aggregate + " = load " + aggTy + ", ptr " + buffer + ", align 8")
+		}
+		heap = self.temp()
+		if self.runtimeBasic
+		{
+			self.emit("  " + heap + " = alloca %" + rt.name + ", align 8")
+		}
+		else
+		{
+			heapRaw = self.temp()
+			self.emit("  " + heapRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 ptrtoint (ptr getelementptr (%" + rt.name + ", ptr null, i32 1) to i64))")
+			self.emit("  " + heap + " = inttoptr i64 " + heapRaw + " to ptr")
+		}
+		self.emit("  store " + aggTy + " " + aggregate + ", ptr " + heap + ", align 8")
+
+		ev = new ExprValue(heap, rt)
+		ev.owned = true
+		ret self.finishCCall(ev, sig, ownership)
+	}
+	// Wrap string results: the C function returns char* which is not a
+	// meh.str; strFromCstring copies it into a managed string. A null return
+	// yields the immortal empty string, or nil for an error.
+	if rt.kind == TK.Str or rt.kind == TK.Err
+	{
+		wrapped = self.wrapCString(r, rt)
+
+		ev = new ExprValue(wrapped, rt)
+		ev.owned = true
+		ret self.finishCCall(ev, sig, ownership)
+	}
+
+		ev = new ExprValue(r, rt)
+		if self.isManaged(rt)
+		{
+			ev.owned = true
+		}
+		ret self.finishCCall(ev, sig, ownership)
+	}
+
+	// fnExternCResultType describes the native C out-struct used by extern
+	// multi-results. Plain records use their inline C layout; scalar-only tuples
+	// retain the established fnExternResultType representation.
+	fn fnExternCResultType(sig:FnSig) string
+	{
+		hasRecord = false
+		for resultName = sig.resultNames
+		{
+			if self.isPlainStruct(self.typeFromTypeName(resultName)) { hasRecord = true }
+		}
+		if !hasRecord { ret self.fnExternResultType(sig) }
+		out = "{"
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if i > 0 { out += ", " }
+			rt = self.typeFromTypeName(sig.resultNames[i])
+			if self.isPlainStruct(rt) { out += self.libraryCRecordType(rt.name) }
+			else { out += self.llvmType(rt) }
+		}
+		ret out + "}"
+	}
+}

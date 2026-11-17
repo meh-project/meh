@@ -1,0 +1,589 @@
+@inc strings
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	// genStrBytes emits str(list), str(list, start, count) and strbytes(string)
+	// conversions through the Meh runtime functions. The collection/string
+	// argument is passed by address (borrowed): the Meh callee never touches
+	// its reference count, so an owned temporary is released here afterwards
+	// exactly like the C runtime it replaces.
+	fn genStrBytes(n:syntax.Node, name:string) ExprValue
+	{
+		if name == "str"
+		{
+			bs = self.genExpr(n.parts[0])
+			holds = new([]ExprValue)
+			if len(n.parts) > 1 { bs = self.holdIntrinsicCallValue(bs); append(holds, bs) }
+			else if bs.owned { self.rootCallValue(bs); append(holds, bs) }
+			startValue = ""
+			countValue = ""
+			if len(n.parts) == 1
+			{
+				missing = self.temp()
+				nilLabel = self.newLabel("str.bytes.nil")
+				valueLabel = self.newLabel("str.bytes.value")
+				doneLabel = self.newLabel("str.bytes.length")
+				self.emit("  " + missing + " = icmp eq ptr " + bs.value + ", null")
+				self.emit("  br i1 " + missing + ", label %" + nilLabel + ", label %" + valueLabel)
+				self.emitBlock(valueLabel)
+				lengthField = self.temp()
+				self.emit("  " + lengthField + " = getelementptr inbounds nuw %meh.list, ptr " + bs.value + ", i32 0, i32 1")
+				length = self.temp()
+				self.emit("  " + length + " = load i64, ptr " + lengthField + ", align 8")
+				self.emit("  br label %" + doneLabel)
+				self.emitBlock(nilLabel)
+				self.emit("  br label %" + doneLabel)
+				self.emitBlock(doneLabel)
+				selectedLength = self.temp()
+				self.emit("  " + selectedLength + " = phi i64 [ 0, %" + nilLabel + " ], [ " + length + ", %" + valueLabel + " ]")
+				startValue = "0"
+				countValue = selectedLength
+			}
+			else
+			{
+				start = self.genExpr(n.parts[1])
+				count = self.genExpr(n.parts[2])
+				startValue = start.value
+				countValue = count.value
+			}
+			ba = self.temp()
+			self.emit("  " + ba + " = ptrtoint " + self.llvmType(bs.typ) + " " + bs.value + " to i64")
+			r = self.temp()
+			self.emit("  " + r + " = call ptr @mehfn.strFromBytes(i64 " + ba + ", i64 " + startValue + ", i64 " + countValue + ")")
+			v = new ExprValue(r, makeType(TK.Str))
+			v.owned = true
+			if len(holds) > 0
+			{
+				roots = self.rootOwnedCallResults(v, nil)
+				self.releaseIntrinsicCallHolds(holds)
+				self.unrootOwnedCallResults(roots)
+			}
+			ret v
+		}
+		s = self.genExpr(n.parts[0])
+		sa = self.temp()
+		self.emit("  " + sa + " = ptrtoint " + self.llvmType(s.typ) + " " + s.value + " to i64")
+		r = self.temp()
+		self.emit("  " + r + " = call ptr @mehfn.strBytes(i64 " + sa + ")")
+		if s.owned
+		{
+			self.releaseOwnedTemp(s)
+		}
+		v = new ExprValue(r, new SType(TK.List, 0, "list:uint8"))
+		v.owned = true
+		ret v
+	}
+
+	fn genFormatCall(n:syntax.Node) ExprValue
+	{
+		newline = n.text == "println" or n.text == "eprintln"
+		self.curNewline = newline
+		toErr = n.text == "eprint" or n.text == "eprintln"
+		if len(n.parts) == 0
+		{
+			// A bare println()/eprintln() prints just the newline.
+			self.emitStaticOut(toErr, "")
+			ret new ExprValue("0", makeType(TK.Void))
+		}
+		// Render single values through the same typed argument path as {}.
+		if len(n.parts) == 1 and n.text != "format" and self.inferExprType(n.parts[0]).kind != TK.Str
+		{
+			call = new syntax.Node(syntax.N.Call)
+			call.text = n.text
+			call.line = n.line
+			formatString = new syntax.Node(syntax.N.StringLit)
+			formatString.text = "\"{}\""
+			call.parts = [formatString, n.parts[0]]
+			ret self.genFormatCall(call)
+		}
+		// A literal format string with no placeholders or tokens needs no
+		// renderer: emit it directly (%% is unescaped at compile time), so a
+		// program that only prints literals never links the format engine.
+		// Otherwise a fully-constant call (literal nil/bool/string args with
+		// {} placeholders) is folded the same way.
+		constOut,constOk=FoldLiteralFormat(n.parts)
+		if constOk
+		{
+			if n.text=="format"
+			{
+				v=new ExprValue(self.stringLiteral(constOut),makeType(TK.Str)); v.owned=true; ret v
+			}
+			self.emitStaticOut(toErr,constOut); ret new ExprValue("0",makeType(TK.Void))
+		}
+		fmt = self.genExpr(n.parts[0])
+		// The callee reference must survive replacement by later argument effects.
+		formatReference=self.holdFormatReference(fmt)
+		self.rootCancellationTemporary(fmt)
+		// Nested format calls set their own output mode during expression emission.
+		self.curNewline = newline
+		nargs = 0
+		ownedArgs = new([]ExprValue)
+		compilerArgs=new([]bool); stringReferences=new([]ExprValue)
+		argsList = "null"
+		floatsList = "null"
+		strsList = "null"
+		listTypesList = "null"
+		mapTypesList = "null"
+		if len(n.parts) > 1
+		{
+			nargs = len(n.parts) - 1
+			argValues = new([]ExprValue)
+			for i = 1; i < len(n.parts); i += 1
+			{
+				arg = self.genExpr(n.parts[i]); cleanup=arg; compilerOwned=false
+				if arg.typ.kind==TK.Str or arg.typ.kind==TK.Err
+				{
+					append(stringReferences,self.holdFormatReference(arg))
+				}
+				else if !arg.owned and (arg.typ.kind==TK.List or arg.typ.kind==TK.Map)
+				{
+					cleanup=self.holdFormatReference(arg); compilerOwned=true
+				}
+				self.rootCancellationTemporary(arg)
+				append(argValues,arg)
+				if cleanup.owned and (self.isManaged(cleanup.typ) or cleanup.typ.kind==TK.Err)
+				{
+					append(ownedArgs,cleanup); append(compilerArgs,compilerOwned)
+				}
+			}
+			nf = 0
+			self.curNewline = newline
+			ns = 0
+			nl = 0
+			nm = 0
+			for i = 0; i < nargs; i += 1
+			{
+				if argValues[i].typ.kind == TK.Float
+				{
+					nf += 1
+				}
+				else if argValues[i].typ.kind == TK.Str or argValues[i].typ.kind == TK.Err
+				{
+					ns += 1
+				}
+				else if argValues[i].typ.kind == TK.List
+				{
+					nl += 1
+				}
+				else if argValues[i].typ.kind == TK.Map
+				{
+					nm += 1
+				}
+			}
+			// The renderer is a Meh function, so the packed arguments travel
+			// as managed lists: (kind, value) int64 pairs with float and string
+			// values as indices, plus parallel float, string and list-type lists.
+			argItemsRaw = self.temp()
+			self.emit("  " + argItemsRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (nargs * 16).str() + ")")
+			argItems = self.temp()
+			self.emit("  " + argItems + " = inttoptr i64 " + argItemsRaw + " to ptr")
+			floatItems = ""
+			if nf > 0
+			{
+				floatRaw = self.temp()
+				self.emit("  " + floatRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (nf * 8).str() + ")")
+				floatItems = self.temp()
+				self.emit("  " + floatItems + " = inttoptr i64 " + floatRaw + " to ptr")
+			}
+			strItems = ""
+			if ns > 0
+			{
+				strRaw = self.temp()
+				self.emit("  " + strRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (ns * 8).str() + ")")
+				strItems = self.temp()
+				self.emit("  " + strItems + " = inttoptr i64 " + strRaw + " to ptr")
+			}
+			listTypeItems = ""
+			mapTypeItems = ""
+			if nl > 0
+			{
+				listTypeRaw = self.temp()
+				self.emit("  " + listTypeRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (nl * 8).str() + ")")
+				listTypeItems = self.temp()
+				self.emit("  " + listTypeItems + " = inttoptr i64 " + listTypeRaw + " to ptr")
+			}
+			if nm > 0
+			{
+				mapTypeRaw = self.temp()
+				self.emit("  " + mapTypeRaw + " = call i64 @mehfn.runtimeRawAlloc(i64 " + (nm * 8).str() + ")")
+				mapTypeItems = self.temp()
+				self.emit("  " + mapTypeItems + " = inttoptr i64 " + mapTypeRaw + " to ptr")
+			}
+			fi = 0
+			si = 0
+			li = 0
+			mi = 0
+			for i = 0; i < nargs; i += 1
+			{
+				arg = argValues[i]
+				kind = self.fmtKind(arg.typ)
+				kindSlot = self.temp()
+				valueSlot = self.temp()
+				self.emit("  " + kindSlot + " = getelementptr i64, ptr " + argItems + ", i64 " + (i * 2).str())
+				self.emit("  " + valueSlot + " = getelementptr i64, ptr " + argItems + ", i64 " + (i * 2 + 1).str())
+				self.emit("  store i64 " + kind.str() + ", ptr " + kindSlot + ", align 8")
+				if arg.typ.kind == TK.Float
+				{
+					fslot = self.temp()
+					self.emit("  " + fslot + " = getelementptr double, ptr " + floatItems + ", i64 " + fi.str())
+					self.emit("  store double " + arg.value + ", ptr " + fslot + ", align 8")
+					self.emit("  store i64 " + fi.str() + ", ptr " + valueSlot + ", align 8")
+					fi += 1
+				}
+				else if arg.typ.kind == TK.Str or arg.typ.kind == TK.Err
+				{
+					sslot = self.temp()
+					self.emit("  " + sslot + " = getelementptr ptr, ptr " + strItems + ", i64 " + si.str())
+					self.emit("  store ptr " + arg.value + ", ptr " + sslot + ", align 8")
+					self.emit("  store i64 " + si.str() + ", ptr " + valueSlot + ", align 8")
+					si += 1
+				}
+				else if arg.typ.kind == TK.List
+				{
+					self.emit("  store i64 " + (7 + li).str() + ", ptr " + kindSlot + ", align 8")
+					r = self.temp()
+					self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  store i64 " + r + ", ptr " + valueSlot + ", align 8")
+					typeLit = self.stringLiteral(self.listElemTypeName(arg.typ))
+					typeSlot = self.temp()
+					self.emit("  " + typeSlot + " = getelementptr ptr, ptr " + listTypeItems + ", i64 " + li.str())
+					self.emit("  store ptr " + typeLit + ", ptr " + typeSlot + ", align 8")
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + typeLit + " to i64")
+					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+					li += 1
+				}
+				else if arg.typ.kind == TK.Map
+				{
+					self.emit("  store i64 " + (100 + mi).str() + ", ptr " + kindSlot + ", align 8")
+					r = self.temp()
+					self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+					self.emit("  store i64 " + r + ", ptr " + valueSlot + ", align 8")
+					typeLit = self.stringLiteral(arg.typ.name)
+					typeSlot = self.temp()
+					self.emit("  " + typeSlot + " = getelementptr ptr, ptr " + mapTypeItems + ", i64 " + mi.str())
+					self.emit("  store ptr " + typeLit + ", ptr " + typeSlot + ", align 8")
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + typeLit + " to i64")
+					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+					mi += 1
+				}
+				else
+				{
+					self.emit("  store i64 " + self.fmtValue(arg) + ", ptr " + valueSlot + ", align 8")
+				}
+			}
+			argsList = self.temp()
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + argItems + " to i64")
+			self.emit("  " + argsList + " = call ptr @mehfn.listNew(i64 " + (nargs * 2).str() + ", i64 " + ia + ")")
+			if nf > 0
+			{
+				floatsList = self.temp()
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + floatItems + " to i64")
+				self.emit("  " + floatsList + " = call ptr @mehfn.listNew(i64 " + nf.str() + ", i64 " + ia + ")")
+			}
+			if ns > 0
+			{
+				strsList = self.temp()
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + strItems + " to i64")
+				self.emit("  " + strsList + " = call ptr @mehfn.listNew(i64 " + ns.str() + ", i64 " + ia + ")")
+				self.unrootOwnedCallResults(stringReferences)
+			}
+			if nl > 0
+			{
+				listTypesList = self.temp()
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + listTypeItems + " to i64")
+				self.emit("  " + listTypesList + " = call ptr @mehfn.listNew(i64 " + nl.str() + ", i64 " + ia + ")")
+			}
+			if nm > 0
+			{
+				mapTypesList = self.temp()
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + mapTypeItems + " to i64")
+				self.emit("  " + mapTypesList + " = call ptr @mehfn.listNew(i64 " + nm.str() + ", i64 " + ia + ")")
+			}
+		}
+		if len(n.parts) <= 1
+		{
+			// No arguments: pass an empty list so the renderer never sees a
+			// nil list (len() on one would trap).
+			argsList = self.temp()
+			self.emit("  " + argsList + " = call ptr @mehfn.listNew(i64 0, i64 0)")
+		}
+		strip = "false"
+		if n.text != "format"
+		{
+			ansi = self.temp()
+			x = self.temp()
+			fd = "1"
+			if toErr { fd = "2" }
+			self.emit("  " + ansi + " = call i1 @mehfn.fmtDestinationAnsi(i64 " + fd + ")")
+			self.emit("  " + x + " = xor i1 " + ansi + ", true")
+			strip = x
+		}
+		// Managed arguments are retained for the callee, which releases its
+		// parameters; the caller keeps its own references for the releases
+		// after the call.
+		ia = self.temp()
+		self.emit("  " + ia + " = ptrtoint ptr " + argsList + " to i64")
+		self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		if floatsList != "null"
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + floatsList + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		if strsList != "null"
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + strsList + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		if listTypesList != "null"
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + listTypesList + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		if mapTypesList != "null"
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + mapTypesList + " to i64")
+			self.emit("  call void @mehfn.listRetain(i64 " + ia + ")")
+		}
+		self.forgetCancellationOwner(formatReference.cancellationSlot)
+		formatReference.cancellationSlot=""
+		result = self.temp()
+		self.requiredRuntimeFunctions["fmtRender"] = true
+		self.emit("  " + result + " = call ptr @mehfn.fmtRender(ptr " + fmt.value + ", ptr " + argsList + ", ptr " + floatsList + ", ptr " + strsList + ", ptr " + listTypesList + ", ptr " + mapTypesList + ", i1 zeroext " + strip + ")")
+		rendered=new ExprValue(result,makeType(TK.Str)); rendered.owned=true; self.rootCallValue(rendered)
+		// Release the temporary argument lists after the renderer has read
+		// them; the string list releases the references it held.
+		if len(n.parts) > 1
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + argsList + " to i64")
+			self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 0)")
+			if floatsList != "null"
+			{
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + floatsList + " to i64")
+				self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 0)")
+			}
+			if strsList != "null"
+			{
+				strRel = self.listElementRelease(makeType(TK.Str))
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + strsList + " to i64")
+				ib = self.temp()
+				self.emit("  " + ib + " = ptrtoint ptr " + strRel + " to i64")
+				self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 " + ib + ")")
+			}
+			if listTypesList != "null"
+			{
+				strRel = self.listElementRelease(makeType(TK.Str))
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + listTypesList + " to i64")
+				ib = self.temp()
+				self.emit("  " + ib + " = ptrtoint ptr " + strRel + " to i64")
+				self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 " + ib + ")")
+			}
+			if mapTypesList != "null"
+			{
+				strRel = self.listElementRelease(makeType(TK.Str))
+				ia = self.temp()
+				self.emit("  " + ia + " = ptrtoint ptr " + mapTypesList + " to i64")
+				ib = self.temp()
+				self.emit("  " + ib + " = ptrtoint ptr " + strRel + " to i64")
+				self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 " + ib + ")")
+			}
+		}
+		else
+		{
+			ia = self.temp()
+			self.emit("  " + ia + " = ptrtoint ptr " + argsList + " to i64")
+			self.emit("  call void @mehfn.listRelease(i64 " + ia + ", i64 0)")
+		}
+		if n.text != "format"
+		{
+			self.emitStringOut(toErr,result); self.releaseOwnedTemp(rendered)
+		}
+		for i=0; i<len(ownedArgs); i+=1
+		{
+			if compilerArgs[i] { self.releaseFormatReference(ownedArgs[i]) }
+			else { self.releaseOwnedTemp(ownedArgs[i]) }
+		}
+		if fmt.typ.kind==TK.Str and fmt.owned { self.releaseOwnedTemp(fmt) }
+		if n.text=="format"
+		{
+			self.forgetCancellationOwner(rendered.cancellationSlot); rendered.cancellationSlot=""
+			ret rendered
+		}
+		ret new ExprValue("0", makeType(TK.Void))
+	}
+
+	// emitStaticOut writes immutable literal storage through the complete writer.
+	fn emitStaticOut(toErr:bool, value:string)
+	{
+		if self.curNewline
+		{
+			value = value + "\n"
+		}
+		data = self.rawStringLiteral(value)
+		bytes = strbytes(value)
+		ptr = self.temp()
+		self.emit("  " + ptr + " = getelementptr inbounds [" + (len(bytes) + 1).str() + " x i8], ptr " + data + ", i64 0, i64 0")
+		address = self.temp()
+		self.emit("  " + address + " = ptrtoint ptr " + ptr + " to i64")
+		fd = "1"
+		if toErr { fd = "2" }
+		self.emit("  call void @mehfn.runtimeWriteLiteral(i64 " + fd + ", i64 " + address + ", i64 " + len(bytes).str() + ")")
+	}
+
+	// emitStringOut borrows a rendered string and writes its full byte length.
+	fn emitStringOut(toErr:bool, value:string)
+	{
+		fd = "1"
+		if toErr { fd = "2" }
+		data = self.temp()
+		self.emit("  " + data + " = getelementptr inbounds %meh.str, ptr " + value + ", i32 0, i32 1")
+		ptr = self.temp()
+		self.emit("  " + ptr + " = load ptr, ptr " + data)
+		address = self.temp()
+		self.emit("  " + address + " = ptrtoint ptr " + ptr + " to i64")
+		length = self.temp()
+		self.emit("  " + length + " = getelementptr inbounds %meh.str, ptr " + value + ", i32 0, i32 3")
+		count = self.temp()
+		self.emit("  " + count + " = load i64, ptr " + length)
+		self.emit("  call void @mehfn.runtimeWriteLiteral(i64 " + fd + ", i64 " + address + ", i64 " + count + ")")
+		if self.curNewline { self.emitStaticOut(toErr, "") }
+	}
+
+	fn containsStr(hay:string, needle:string) bool
+	{
+		hb = strbytes(hay)
+		nb = strbytes(needle)
+		if len(nb) == 0
+		{
+			ret true
+		}
+		for i = 0; i < len(hb) - len(nb) + 1; i += 1
+		{
+			allEqual = true
+			for j = 0; j < len(nb); j += 1
+			{
+				if hb[i + j] != nb[j]
+				{
+					allEqual = false
+				}
+			}
+			if allEqual
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// The data layout string must match the target: Mach-O (with 32-bit
+	// function pointers) on Apple, ELF elsewhere.
+	fn dataLayout() string
+	{
+		if self.containsStr(self.targetTriple, "darwin") or self.containsStr(self.targetTriple, "apple") or self.containsStr(self.targetTriple, "macos") or self.containsStr(self.targetTriple, "freebsd")
+		{
+			ret "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+		}
+		ret "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128"
+	}
+
+	// Darwin exposes the standard error stream as the __stderrp variable
+	// rather than a plain stderr symbol, matching how clang lowers <cstdio>.
+	fn stderrSym() string
+	{
+		if self.containsStr(self.targetTriple, "darwin") or self.containsStr(self.targetTriple, "apple") or self.containsStr(self.targetTriple, "macos") or self.containsStr(self.targetTriple, "freebsd")
+		{
+			ret "@__stderrp"
+		}
+		ret "@stderr"
+	}
+
+	fn fmtKind(t:SType) int64
+	{
+		if t.kind == TK.Bool
+		{
+			ret 1
+		}
+		if t.kind == TK.Int
+		{
+			ret 2
+		}
+		if t.kind == TK.UInt
+		{
+			ret 3
+		}
+		if t.kind == TK.Float
+		{
+			ret 4
+		}
+		if t.kind == TK.Str or t.kind == TK.Err
+		{
+			ret 5
+		}
+		if t.kind == TK.List
+		{
+			ret 7
+		}
+		if t.kind == TK.Map
+		{
+			ret 100
+		}
+		ret 0
+	}
+
+	fn fmtValue(arg:ExprValue) string
+	{
+		if arg.typ.kind == TK.Str
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+			ret r
+		}
+		if arg.typ.kind == TK.Bool
+		{
+			r = self.temp()
+			self.emit("  " + r + " = zext i1 " + arg.value + " to i64")
+			ret r
+		}
+		if arg.typ.kind == TK.Float
+		{
+			r = self.temp()
+			self.emit("  " + r + " = bitcast double " + arg.value + " to i64")
+			ret r
+		}
+		if arg.typ.kind == TK.Err
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+			ret r
+		}
+		if arg.typ.kind == TK.List
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+			ret r
+		}
+		if arg.typ.kind == TK.Map
+		{
+			r = self.temp()
+			self.emit("  " + r + " = ptrtoint ptr " + arg.value + " to i64")
+			ret r
+		}
+		ret arg.value
+	}
+}

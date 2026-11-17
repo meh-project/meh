@@ -1,0 +1,165 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	fn runtimeNode(n:syntax.Node) bool
+	{
+		// Root-program declarations always belong to this compilation unit. The
+		// flattened item stream may leave sourceModules pointing at the last
+		// imported module, which can otherwise hide these definitions when the
+		// runtime is linked externally.
+		if n.source != "" and n.source == self.programPath { ret false }
+		// The executable entry point belongs to the program, never an external
+		// runtime. genProgram still emits a launcher that calls @meh.user.main.
+		if n.kind == syntax.N.Function and n.text == "main" { ret false }
+		// Closure classes are synthesised for this compilation unit. Their
+		// source metadata can point at a runtime node, but they are never supplied
+		// by the prebuilt runtime.
+		if n.kind == syntax.N.Class and strings.HasPrefix(n.text, "__closure") { ret false }
+		if n.kind == syntax.N.Function or n.kind == syntax.N.ExternFn
+		{
+			// Generic instances are compiled for their concrete call sites; the
+			// prebuilt runtime archive cannot provide arbitrary specialisations.
+			if strings.IndexOf(n.text, "$") >= 0 { ret false }
+			// Registered signatures carry the module identity used for symbol
+			// emission. Source paths can be shared by generated nodes and become
+			// ambiguous after module loading, so they must not override it.
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil { sig = self.functions[n.text] }
+			if sig != nil { ret sig.module == "runtime" }
+			if n.source != "" { ret self.sourceModules[n.source] == "runtime" }
+			ret self.runtimeFunctions[n.text]
+		}
+		// Parsed nodes retain source identity. Prefer it over a bare function
+		// name because generated user closures can reuse runtime closure names.
+		if n.source != "" { ret self.sourceModules[n.source] == "runtime" }
+		ret false
+	}
+
+	fn stdlibNode(n:syntax.Node) bool
+	{
+		if len(n.source) == 0 or self.runtimeNode(n) { ret false }
+		// A generic instance is generated for the importing program and is
+		// absent from the prebuilt standard library.
+		if strings.IndexOf(n.text, "$") >= 0 { ret false }
+		module = self.sourceModules[n.source]
+		path = self.stdlibSources[module]
+		ret len(path) > 0 and (n.source == path or strings.HasPrefix(n.source, path + "/"))
+	}
+
+	fn emitStdlibDeclarations(items:[]syntax.Node)
+	{
+		for n = items
+		{
+			if n.kind != syntax.N.Function or !self.stdlibNode(n) { continue }
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil { continue }
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0 { params = params + ", " }
+				_, ty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(ty))
+			}
+			params = self.basicResultParameters(sig,params)
+			self.emit("declare " + self.fnResultType(sig) + " " + self.userFunctionName(n.text, sig) + "(" + params + ")")
+		}
+	}
+
+	fn isFormatterRuntimeHelper(name:string) bool
+	{
+		ret name == "fmtRender" or name == "fmtRenderIntValue" or name == "fmtRenderFloatValue"
+	}
+
+	// emitRuntimeDeclarations imports every runtime function under the same
+	// private LLVM ABI used by the runtime dylib. Runtime functions call each
+	// other freely, so declarations are emitted as one closed set.
+	fn emitRuntimeDeclarations(items:[]syntax.Node)
+	{
+		for n = items
+		{
+			if n.kind == syntax.N.Class and self.runtimeNode(n)
+			{
+				self.emit("declare void @" + n.text + "_dealloc(ptr)")
+				continue
+			}
+			if n.kind != syntax.N.Function or !self.runtimeNode(n) { continue }
+			if n.text == "chanNew" or n.text == "chanSend" or n.text == "chanSendOwned" or n.text == "chanRecv" or n.text == "chanRecvOwned" or n.text == "chanClose" or n.text == "chanFree" { continue }
+			key = n.text
+			if n.text2 != "" and n.text2 != "main" { key = n.text2 + "." + n.text }
+			sig = self.functions[key]
+			if sig == nil or sig.module != "runtime" { continue }
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0 { params = params + ", " }
+				_, ty = splitNameType(sig.paramNames[i])
+				params = params + self.llvmType(self.typeFromTypeName(ty))
+			}
+			params = self.basicResultParameters(sig,params)
+			self.emit("declare " + self.fnResultType(sig) + " " + self.userFunctionName(n.text, sig) + "(" + params + ")")
+		}
+	}
+
+	// emitRuntimeAbiCheck makes the loaded runtime prove its ABI before any
+	// scheduler or allocator entry point is called. It is deliberately in the
+	// generated process entry so a swapped dylib cannot initialise partial
+	// runtime state before rejection.
+	fn emitRuntimeAbiCheck()
+	{
+		sig = self.functions["runtime.MehRuntimeABI"]
+		if sig == nil { ret }
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 " + self.userFunctionName("MehRuntimeABI", sig) + "()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + MehRuntimeABIVersion.str())
+		self.emit("  br i1 " + ok + ", label %runtime.abi.ok, label %runtime.abi.bad")
+		self.emit("runtime.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh runtime ABI\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("runtime.abi.ok:")
+	}
+
+	fn emitStdlibAbiCheck()
+	{
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 @meh_std.MehStdABI()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + self.stdlibABI.str())
+		self.emit("  br i1 " + ok + ", label %stdlib.abi.ok, label %stdlib.abi.bad")
+		self.emit("stdlib.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh standard-library ABI\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("stdlib.abi.ok:")
+	}
+
+	fn emitCompilerAbiCheck()
+	{
+		value = self.temp()
+		ok = self.temp()
+		self.emit("  " + value + " = call i64 @mehfn.MehCompilerABI()")
+		self.emit("  " + ok + " = icmp uge i64 " + value + ", " + self.compilerABI.str())
+		self.emit("  br i1 " + ok + ", label %compiler.abi.ok, label %compiler.abi.bad")
+		self.emit("compiler.abi.bad:")
+		self.emitAbiFailure("error: incompatible Meh shared ABI in runtime\n")
+		self.emit("  call void @mehfn.runtimeAbort()")
+		self.emit("  unreachable")
+		self.emit("compiler.abi.ok:")
+	}
+
+	fn emitAbiFailure(message:string)
+	{
+		data = self.rawStringLiteral(message)
+		ptr = self.temp()
+		self.emit("  " + ptr + " = getelementptr inbounds [" + (len(strbytes(message)) + 1).str() + " x i8], ptr " + data + ", i64 0, i64 0")
+		self.emit("  call i64 @write(i32 2, ptr " + ptr + ", i64 " + len(strbytes(message)).str() + ")")
+	}
+}

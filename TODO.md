@@ -6,13 +6,6 @@ amd64 output controls passing. Current findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
-## After the next amd64 implementation/correctness unit
-
-- Overhaul source layout after native provider packaging is implemented and
-  verified: separate class methods with blank lines and split oversized class
-  implementations into cohesive `extend` files. Check mehshape first and fix
-  any formatter behaviour that removes method spacing.
-
 ## Native CPU backends
 
 - Finish amd64 lowering: remaining managed fields and collection
