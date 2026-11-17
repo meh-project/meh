@@ -8,12 +8,15 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
 fixture="$root/tests/toolchain/fixtures/amd64_hosted"
-mkdir "$work/project" "$work/control" "$work/deny"
+mkdir "$work/project" "$work/control" "$work/deny" "$work/llvm"
+mkdir "$work/llvm/bin"
 cp "$fixture/main.meh" "$work/project/"; cp -R "$fixture/imported" "$work/project/"
 : > "$work/project/mehkfile"; : > "$work/control/mehkfile"
 printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$MEH_DENIED_TOOL_LOG"\nexit 97\n' > "$work/deny/blocked"
 chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
+# The selected C driver and target strip tool must also bypass LLVM discovery.
+for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extract; do ln -s "$work/deny/blocked" "$work/llvm/bin/$tool"; done
 # Custom runners must forward MEH_HOSTED_VALUE and MEH_LEAK.
 export MEH_LEAK=0
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
@@ -25,10 +28,11 @@ build() (
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
  if [ -n "$linker" ]; then set -- "$@" --linker "$linker"; fi
  if [ "${AMD64_HOSTED_STATIC:-}" = 1 ]; then set -- "$@" --static; fi
- env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI="$abi" MEH_AMD64_PIPELINE="$pipeline" "$compiler" "$@"
+ env PATH="$work/deny:$PATH" MEH_LLVM_PREFIX="$work/llvm" STRIP="${AMD64_HOSTED_STRIP:-${STRIP:-}}" MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI="$abi" MEH_AMD64_PIPELINE="$pipeline" "$compiler" "$@"
 )
 execute() {
  image=$1; wanted=$2; stdout=$3; stderr=$4; shift 4
+ ruby "$fixture/check_elf.rb" "$image"
  result=0
  if [ -n "${AMD64_HOSTED_RUNNER:-}" ]; then "$AMD64_HOSTED_RUNNER" "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
  else "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?; fi
@@ -66,10 +70,13 @@ if build "$work/control/main.meh" "$work/programme" > "$work/reject.log" 2>&1; t
 grep -Fq 'native hosted executables require MEH_AMD64_CALLABLE_ABI=checked' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 cmp "$work/programme" "$work/expected-image"
 abi=checked
-printf '#!/bin/sh\nexit 91\n' > "$work/link-fail"; chmod +x "$work/link-fail"
-original_linker=$linker; linker="$work/link-fail"
+export MEH_HOSTED_LINK_FAILURE_LOG="$work/link-failure.log"
+printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$MEH_HOSTED_LINK_FAILURE_LOG"\nexit 91\n' > "$work/linker's failure"; chmod +x "$work/linker's failure"
+original_linker=$linker; linker="$work/linker's failure"
 if build "$work/control/main.meh" "$work/programme" > "$work/reject.log" 2>&1; then printf 'Failed linker published an image\n' >&2; exit 1; fi
 grep -Fq 'linking native hosted executable failed' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+printf '%s\n' "$linker" > "$work/expected-linker"
+cmp "$work/expected-linker" "$work/link-failure.log" || { cat "$work/reject.log" >&2; printf 'Selected linker or argv-zero binding changed\n' >&2; exit 1; }
 cmp "$work/programme" "$work/expected-image"; linker=$original_linker
 printf 'PASS native hosted admission/link failure preserves output\n'
 # Keep the malformed SDK analysable, then exercise startup's exact ABI check.
