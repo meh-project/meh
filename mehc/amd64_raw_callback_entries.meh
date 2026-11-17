@@ -1,0 +1,106 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc strings
+@inc amd64
+@inc amd64obj
+
+// The public entry keeps its ordinary C ABI. Checked raw dispatch skips its
+// five-byte jump and enters a private body with an R10 address-role packet.
+const amd64RawCallableEntryTag:int64=0x3348454d00841f0f
+const amd64RawCallableEntryOffset:int64=13
+
+extend class AMD64ScalarModule
+{
+	fn collectRawCallbackSymbols(nodes:[]syntax.Node,names:map[string]bool)
+	{
+		for n=nodes
+		{
+			if self.analyser.scalarExpressionTypes.RawCall(n) and n.text=="rawSymbolAddress" and len(n.parts)==1 and n.parts[0].kind==syntax.N.StringLit
+			{ names[syntax.DecodeString(n.parts[0].text)]=true }
+			self.collectRawCallbackSymbols(n.parts,names); self.collectRawCallbackSymbols(n.extra,names)
+			self.collectRawCallbackSymbols(n.more,names); self.collectRawCallbackSymbols(n.tail,names)
+		}
+	}
+	fn rawCallbackNode(name:string) syntax.Node
+	{
+		for f=self.order { if f.exported and f.symbol==name { ret f.node } }
+		if !strings.HasPrefix(name,"mehfn.") { ret nil }
+		key=strings.Substring(name,6,len(name)-6)
+		node=self.analyser.functionNodes[key]
+		if node==nil and strings.HasPrefix(key,"main.") { node=self.analyser.functionNodes[strings.Substring(key,5,len(key)-5)] }
+		if node==nil and self.runtimeProvider { node=self.analyser.functionNodes["runtime."+key] }
+		ret node
+	}
+	fn prepareRawCallbackRoles()
+	{
+		if !self.checkedCallableABI or !self.hostedRuntime { ret }
+		names=new(map[string]bool)
+		for c=self.rawRoleOrder { self.collectRawCallbackSymbols(c.node.tail,names) }
+		if self.runtimeProvider
+		{
+			for name=["resumeOwnedTeardown","chanTeardownFinish","listTeardownFinish","mapTeardownFinish","anyBoxTeardownFinish","strRelease"]
+			{ names["mehfn."+name]=true }
+		}
+		for name,_=names
+		{
+			node=self.rawCallbackNode(name); if node==nil { continue }
+			c=self.rawCallRoles[amd64RecordAddressKey(node)]; if c==nil { continue }
+			if len(c.sig.params)!=1 or len(c.sig.results)!=0 { continue }
+			t=c.sig.params[0]
+			if !amd64RawWordType(t) or t.ownership!="" or t.nullable { continue }
+			c.rawCallback=true; c.parameters[0]=true
+		}
+	}
+	fn prepareRawCallbackFunction(f:AMD64ScalarFunction)
+	{
+		if !self.checkedCallableABI or !self.hostedRuntime or f.rawRoles!=nil or f.rawCallbackTarget!="" { ret }
+		c=self.rawCallRoles[amd64RecordAddressKey(f.node)]; if c==nil or !c.rawCallback { ret }
+		body=f
+		if f.provider=="runtimeEntry" { body=self.functions[f.wrappedKey] }
+		if body==nil or body.provider!="" { ret }
+		body=self.rawRoleFunction(body)
+		f.rawCallbackTarget=body.key; self.callableFrames=true
+		append(self.functionRoots,body.key)
+	}
+	fn markRawCallbackEntry(f:AMD64ScalarFunction)
+	{
+		body=self.functions[f.rawCallbackTarget]
+		items=new([]amd64obj.Item); append(items,f.items[0])
+		append(items,amd64obj.Data([byte(0x0f),0x1f,0x84,0x00,0x4d,0x45,0x48,0x33]))
+		publicBody=f.symbol+".raw.public"
+		// A requested disp32 instruction can still be shortened by layout.
+		// Emit fixed relative fields so the private ABI entry stays at +13.
+		for target=[publicBody,self.symbol(body)]
+		{
+			fixup=publicBody+".jump."+len(items).str()
+			append(items,amd64obj.Data([byte(0xe9)])); append(items,amd64obj.Label(fixup))
+			e=new amd64obj.Expression(target,-4); e.subtract=fixup
+			append(items,amd64obj.Address(4,e))
+		}
+		append(items,amd64obj.Label(publicBody))
+		for index=1; index<len(f.items); index+=1 { append(items,f.items[index]) }
+		f.items=items
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn checkRawCallableEntry(n:syntax.Node,target:int64,packet:int64)
+	{
+		self.module.callableFrames=true
+		done=self.label(); raw=self.label(); typed=self.label()
+		self.stackRuntimeCall(n,"meh_stack_limit",len(self.operations))
+		self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,done)
+		self.heapTemporary(target,11); self.listMemory(amd64.MOVLoad,11,0,0)
+		self.immediate(10,amd64RawCallableEntryTag); self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,4,raw)
+		self.immediate(10,amd64CallableEntryTag); self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,4,typed)
+		self.simple(amd64.UD2)
+		self.mark(raw); self.heapTemporary(target,11); self.minimalImmediate(amd64.ADDImm,11,amd64RawCallableEntryOffset)
+		self.home(amd64.MOVStore,target,11); self.branch(amd64.JMP,0,done)
+		// Existing typed destructors consume stable heap handles and have no
+		// private role packet. A frame-address argument needs the raw entry.
+		self.mark(typed); self.home(amd64.MOVLoad,packet,10); self.registers(amd64.TESTReg,10,10)
+		self.branch(amd64.Jcc,4,done); self.simple(amd64.UD2); self.mark(done)
+	}
+}

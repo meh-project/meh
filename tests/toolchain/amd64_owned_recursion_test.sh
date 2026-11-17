@@ -81,7 +81,7 @@ native_stdlib="$stdlib"; if [ "$base_variant" != ordinary ]; then native_stdlib=
 for diagnostics in false true; do
  if [ "$variant" = ordinary-globals ]; then run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" concat; else run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics"; fi
  if [ "$variant" = ordinary-exports ]; then
-  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp provider.CoroRootsPop", " pxor %xmm1,%xmm1\n jmp provider.CoroRootsPop"); File.write(p,s)' "$work/bridges.s"
+  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp rootabi.RootPop", " pxor %xmm1,%xmm1\n jmp rootabi.RootPop"); File.write(p,s)' "$work/bridges.s"
  fi
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
@@ -143,7 +143,7 @@ for diagnostics in false true; do
   fi
  done
  if [ "$base_variant" != ordinary ]; then
-  sed 's/^ jmp provider.CoroRootsPush$/ ret/' "$work/bridges.s" > "$work/no-roots.s"
+  sed 's/^ jmp rootabi.RootPush$/ ret/' "$work/bridges.s" > "$work/no-roots.s"
   cat "$work/base.s" >> "$work/no-roots.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/no-roots.s" -o "$work/no-roots.o"
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/no-roots.o" -o "$work/no-roots-combined.o"
@@ -172,9 +172,11 @@ for diagnostics in false true; do
    run "$work/reference" "$work/readers/main.meh" "$stdlib" "$work/readers.ll"
   fi
   cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
-  if [ "$base_variant" != ordinary ]; then
-   awk '$0=="meh_current_fp:" { found=1; print ".text\n.globl meh_current_fp" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
-  fi
+  symbols=meh_relocate_address
+  if [ "$base_variant" != ordinary ]; then symbols="$symbols meh_current_fp"; fi
+  for symbol in $symbols; do
+   awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
+  done
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/reference-support.s" -o "$work/reference-support.o"
   printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/reference.c"
   cat "$work/driver.c" >> "$work/reference.c"
@@ -186,7 +188,7 @@ for diagnostics in false true; do
    if [ "$open_calls" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
    if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
    if [ "$part" = readers ]; then roots=mehfn.readers.$reader_symbol; fi
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
@@ -196,7 +198,7 @@ for diagnostics in false true; do
     run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/$part.bc" -o "$work/$part-llvm.o"
    done
    set --; if [ "$open_calls" = 1 ]; then set -- "$work/makers-llvm.o" "$work/readers-llvm.o"; fi
-   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/reference-support.o" "$@" -o "$work/llvm.o"
+   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/rootabi.o" "$work/reference-support.o" "$@" -o "$work/llvm.o"
    run driver "$work/llvm.o" "$work/reference.c"
    printf 'PASS owned recursion: LLVM O%s diagnostics=%s variant=%s\n' "$level" "$diagnostics" "$variant"
    if [ "$variant" = ordinary-exports ]; then printf 'LLVM three-word results: source semantics checked; direct C sret ABI remains unsupported\n'; fi
@@ -247,7 +249,10 @@ if [ "$base_variant" != ordinary ]; then
  run ruby "$fixture/mixed_rejections.rb" "$work/main.meh" "$work/rejections"
  for rejected in large address indirect capture borrow; do
   printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
-  if native_command "$work/rejections/$rejected.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unsupported mixed frame was accepted: %s\n' "$rejected" >&2; exit 1; fi
+  rejection_abi=${MEH_AMD64_CALLABLE_ABI:-closed}
+  # The opaque-dispatch rejection covers the closed policy.
+  if [ "$rejected" = indirect ]; then rejection_abi=closed; fi
+  if MEH_AMD64_CALLABLE_ABI="$rejection_abi" native_command "$work/rejections/$rejected.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Unsupported mixed frame was accepted: %s\n' "$rejected" >&2; exit 1; fi
   grep -Fq -f "$work/rejections/$rejected.error" "$work/rejected.log" || { cat "$work/rejected.log"; exit 1; }
   cmp "$work/expected.o" "$work/rejected.o"
  done

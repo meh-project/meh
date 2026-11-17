@@ -10,6 +10,15 @@ extern uint64_t raw_mutual(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PRE
 extern uint64_t raw_stack(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawStack");
 extern uint64_t raw_float(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawFloat");
 extern uint64_t raw_alias(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawAlias");
+#ifdef RAW_CALLBACK_CONTROL
+#include <signal.h>
+extern uint64_t raw_callbacks(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawCallbacks");
+extern void raw_callback_read(uintptr_t) __asm__(RAW_RECURSIVE_PREFIX "CallbackRead");
+extern uintptr_t raw_callback_address(void) __asm__(RAW_RECURSIVE_PREFIX "CallbackAddress");
+extern uint64_t raw_callback_result(void) __asm__(RAW_RECURSIVE_PREFIX "CallbackResult");
+extern void raw_invoke(uintptr_t,uintptr_t) __asm__(RAW_RECURSIVE_PREFIX "RawInvoke");
+static void raw_foreign(uintptr_t address) { ++*(uint64_t *)address; }
+#endif
 #ifdef RAW_FRAME_ADDRESS_CONTROL
 extern uint64_t raw_frame(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawFrame");
 extern uint64_t raw_context_frame(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawContextFrame");
@@ -20,6 +29,9 @@ extern uint64_t raw_signal_fp(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_
 extern uint64_t raw_tuple(uintptr_t,uint64_t,int64_t) __asm__(RAW_RECURSIVE_PREFIX "RawNumericTuple");
 #endif
 static uint64_t raw_expected(unsigned op,int64_t n,uint64_t bait) {
+	#ifdef RAW_CALLBACK_CONTROL
+	if(op==8) return 11*(uint64_t)(n+1);
+	#endif
 	if(op==0 || op==3 || op==4) return 11*(uint64_t)(n+1);
 #ifdef RAW_FRAME_ADDRESS_CONTROL
 	if(op>=7 && op<=10) return 11*(uint64_t)(n+1);
@@ -32,6 +44,21 @@ static uint64_t raw_expected(unsigned op,int64_t n,uint64_t bait) {
 	return 11;
 }
 int main(void) {
+#ifdef RAW_CALLBACK_CONTROL
+	uint64_t word=11;
+	if(raw_callback_address()!=(uintptr_t)raw_callback_read) fail("raw callback public symbol identity");
+	raw_callback_read((uintptr_t)&word);
+	if(raw_callback_result()!=11) fail("raw callback direct C ABI");
+	raw_invoke((uintptr_t)raw_foreign,(uintptr_t)&word);
+	if(word!=12) fail("raw callback C callee ABI");
+#ifndef LLVM_CONTROL
+	pid_t child=fork(); if(child<0) fail("raw callback contract fork");
+	if(!child) { limit=1; raw_invoke((uintptr_t)raw_foreign,(uintptr_t)&word); _exit(99); }
+	int status=0;
+	if(waitpid(child,&status,0)!=child || !WIFSIGNALED(status) || WTERMSIG(status)!=SIGILL)
+		fail("untagged raw movable-stack callback was not rejected");
+#endif
+#endif
 	uint64_t (*const targets[])(uintptr_t,uint64_t,int64_t)={raw_direct,raw_result,raw_numeric,
 		raw_mutual,raw_stack,raw_float,raw_alias
 #ifdef RAW_FRAME_ADDRESS_CONTROL
@@ -39,6 +66,9 @@ int main(void) {
 #endif
 #ifdef RAW_NUMERIC_TUPLE_CONTROL
 		,raw_tuple
+#endif
+#ifdef RAW_CALLBACK_CONTROL
+		,raw_callbacks
 #endif
 	};
 	const int64_t depths[]={0,1,40,160};
