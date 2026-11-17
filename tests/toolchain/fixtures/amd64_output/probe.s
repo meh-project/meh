@@ -39,4 +39,5 @@ entry run_embedded,output_embedded
 entry run_profile,output_profile
 entry run_crypto,output_crypto
 entry run_records,output_records
+entry run_channels,output_channels
 .section .note.GNU-stack,"",@progbits

@@ -16,8 +16,8 @@ amd64 output controls passing. Current findings are in
   Keep unsupported layouts explicitly rejected until lifetime controls pass.
 - Complete public/foreign call ABIs, aggregate and multiple results, callbacks,
   indirect recursion and precise frame roots.
-- Complete scheduler startup, diagnostics, TLS, coroutine/channel support, stack
-  growth and cancellation cleanup. Preserve runtime layouts and lifetimes.
+- Complete coroutine spawning and managed channel payloads, diagnostics, TLS,
+  stack growth and cancellation cleanup. Preserve runtime layouts and lifetimes.
 - Build fresh runtime/stdlib providers natively; integrate foreign sources,
   archives, metadata, provider discovery and required platform tools.
 - Prove Linux amd64 self-hosting with LLVM code-generation tools denied: fresh

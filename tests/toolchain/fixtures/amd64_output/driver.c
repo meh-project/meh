@@ -29,6 +29,8 @@ extern void run_profile(void);
 void output_profile(void);
 extern void run_records(void);
 void output_records(void);
+extern void run_channels(void);
+void output_channels(void);
 extern void run_crypto(void);
 void output_crypto(void);
 static unsigned calendar_mode;
@@ -114,12 +116,12 @@ int main(void) {
  const char *no_color[]={"NO_COLOR=1",NULL}; environment_set((uintptr_t)no_color);
  if(output_ansi(1) || output_ansi(2)) fail("NO_COLOR terminal query");
  environment_set(0); environment_shutdown(); check_empty();
- unsigned moving_start=0,mode_start=0,mode_end=17;
+ unsigned moving_start=0,mode_start=0,mode_end=18;
 #ifdef OUTPUT_AES_DISABLED
  mode_start=15;mode_end=16;
 #endif
 #ifdef OUTPUT_BAD_ENTRY
- const unsigned provider_modes[]={0,0,0,0,4,6,7,8,9,10,11,12,13,14};
+ const unsigned provider_modes[]={0,0,0,0,4,6,7,8,9,10,11,12,13,14,17};
  if(OUTPUT_BAD_ENTRY<=0 || OUTPUT_BAD_ENTRY>=sizeof provider_modes/sizeof provider_modes[0]) fail("unknown provider control");
  moving_start=1; mode_start=provider_modes[OUTPUT_BAD_ENTRY]; mode_end=mode_start+1;
 #elif defined(OUTPUT_RETURNING_EXIT)
@@ -157,7 +159,8 @@ int main(void) {
    else if(mode==13) { if(moving) run_embedded(); else output_embedded(); }
    else if(mode==14) { if(moving) run_profile(); else output_profile(); }
    else if(mode==15) { if(moving) run_crypto(); else output_crypto(); }
-   else { if(moving) run_records(); else output_records(); }
+   else if(mode==16) { if(moving) run_records(); else output_records(); }
+   else { if(moving) run_channels(); else output_channels(); }
    limit=0; output_current=0;
    environment_shutdown();
    check_empty();

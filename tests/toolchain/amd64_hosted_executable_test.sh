@@ -2,6 +2,8 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
+timeout_tool=$(command -v gtimeout || command -v timeout || true)
+[ -n "$timeout_tool" ] || { printf 'Hosted controls require timeout\n' >&2; exit 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-hosted.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Hosted artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
@@ -17,8 +19,8 @@ chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
 # The selected C driver and target strip tool must also bypass LLVM discovery.
 for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extract; do ln -s "$work/deny/blocked" "$work/llvm/bin/$tool"; done
-# Custom runners must forward MEH_HOSTED_VALUE and MEH_LEAK.
-export MEH_LEAK=0
+# Custom runners must forward these environment values and signal exit statuses.
+export MEH_LEAK=0 MEH_STACK_SIZE=16384
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
 linker=${AMD64_HOSTED_LINKER:-}
 build() (
@@ -30,12 +32,16 @@ build() (
  if [ "${AMD64_HOSTED_STATIC:-}" = 1 ]; then set -- "$@" --static; fi
  env PATH="$work/deny:$PATH" MEH_LLVM_PREFIX="$work/llvm" STRIP="${AMD64_HOSTED_STRIP:-${STRIP:-}}" MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI="$abi" MEH_AMD64_PIPELINE="$pipeline" "$compiler" "$@"
 )
-execute() {
- image=$1; wanted=$2; stdout=$3; stderr=$4; shift 4
+capture() {
+ image=$1; shift
  ruby "$fixture/check_elf.rb" "$image"
  result=0
- if [ -n "${AMD64_HOSTED_RUNNER:-}" ]; then "$AMD64_HOSTED_RUNNER" "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
- else "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?; fi
+ if [ -n "${AMD64_HOSTED_RUNNER:-}" ]; then "$timeout_tool" -k 5 20 "$AMD64_HOSTED_RUNNER" "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
+ else "$timeout_tool" -k 5 20 "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?; fi
+}
+execute() {
+ image=$1; wanted=$2; stdout=$3; stderr=$4; shift 4
+ capture "$image" "$@"
  if [ "$result" != "$wanted" ] || ! cmp -s "$stdout" "$work/stdout" || ! cmp -s "$stderr" "$work/stderr"; then
   printf 'Hosted execution status %s, expected %s\n' "$result" "$wanted" >&2
   cat "$work/stdout" "$work/stderr" >&2; exit 1
@@ -51,16 +57,28 @@ for pipeline in legacy local registers; do
  execute "$work/programme" 37 "$work/expected" "$work/leak-expected" 'two words' 'å'
  MEH_LEAK=0; export MEH_LEAK
  printf 'PASS native hosted startup, argv, environment, imports, records and ownership: %s\n' "$pipeline"
+ for startup in plain scheduler; do
  while IFS='|' read -r body status; do
-  printf '%b\n' "$body" > "$work/control/main.meh"
+  printf '%b\n' "$body" > "$work/control/template.meh"
+  if [ "$startup" = scheduler ]; then sed 's/STARTUP/channel=new(chan[int64]); close(channel); free(channel);/' "$work/control/template.meh" > "$work/control/main.meh"
+  else sed 's/STARTUP//' "$work/control/template.meh" > "$work/control/main.meh"; fi
+  rm "$work/control/template.meh"
   run build "$work/control/main.meh" "$work/control-image"
   execute "$work/control-image" "$status" "$work/empty" "$work/empty"
  done <<'CASES'
-@mod voidmain\nfn main() {}|0
-fn main() int8 { ret -128 }|128
-fn main() uint64 { ret 18446744073709551615 }|255
+@mod voidmain\nfn main() { STARTUP }|0
+fn main() int8 { STARTUP ret -128 }|128
+fn main() uint64 { STARTUP ret 18446744073709551615 }|255
 CASES
- printf 'PASS native hosted void, narrow signed and wide unsigned main results: %s\n' "$pipeline"
+ printf 'PASS native hosted void, narrow signed and wide unsigned main results: %s %s\n' "$pipeline" "$startup"
+ done
+ printf 'fn main() { channel=new(chan[int64]); _=<-channel }\n' > "$work/control/main.meh"
+ run build "$work/control/main.meh" "$work/deadlock"
+ capture "$work/deadlock"
+ if [ "$result" != 134 ] || [ -s "$work/stdout" ] || ! grep -Fq 'runtime: deadlock detected, 1 coroutine(s) blocked:' "$work/stderr" || ! grep -Fq 'receiving from a channel' "$work/stderr"; then
+  cat "$work/stdout" "$work/stderr" >&2; printf 'Hosted channel deadlock status %s, expected 134\n' "$result" >&2; exit 1
+ fi
+ printf 'PASS native hosted channel deadlock detection: %s\n' "$pipeline"
 done
 # Failed admission and failed final links must preserve a previously valid image.
 cp "$work/programme" "$work/expected-image"

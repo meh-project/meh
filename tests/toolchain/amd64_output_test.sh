@@ -13,7 +13,7 @@ run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; 
 fixture="$root/tests/toolchain/fixtures/amd64_output"
 providers='runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname
 envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment
-leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday syscallDescriptorLock syscallDescriptorUnlock runtimeEmbeddedFilesAddress profileDisable'
+leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday syscallDescriptorLock syscallDescriptorUnlock runtimeEmbeddedFilesAddress profileDisable chanNew chanClose chanFree chanSendOwned chanRecvOwned coroChannelTransferAcquire coroChannelTransferRelease'
 if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
 else
  mkdir "$work/project"
@@ -68,7 +68,7 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" "$fixture/crypto.inc" "$fixture/records.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" "$fixture/crypto.inc" "$fixture/records.inc" "$fixture/channels.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/stdlib/crypto/asm/aes_linux_x86_64.s" -o "$work/aes.o"
 printf '#define OUTPUT_AES_DISABLED 1\n' > "$work/aes-disabled.c"; cat "$work/driver.c" >> "$work/aes-disabled.c"
@@ -98,7 +98,7 @@ for pipeline in legacy local registers; do
  run driver "$archive" "$fixture/registry/driver.c"
  printf 'PASS native registry concurrency with real TLS: %s\n' "$pipeline"
  for symbol in $providers; do
-  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; syscallDescriptorLock|syscallDescriptorUnlock) kind=11;; runtimeEmbeddedFilesAddress) kind=12;; profileDisable) kind=13;; *) kind=6;; esac
+  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; syscallDescriptorLock|syscallDescriptorUnlock) kind=11;; runtimeEmbeddedFilesAddress) kind=12;; profileDisable) kind=13;; chan*|coroChannel*) kind=14;; *) kind=6;; esac
   printf '.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n.section .note.GNU-stack,"",@progbits\n' "$symbol" "$symbol" "$symbol" > "$work/wrapper.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
   link "$work/untagged.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol" "$work/wrapper.o"
@@ -223,6 +223,13 @@ syscallDescriptorLock|descriptor_gate
 syscallDescriptorUnlock|descriptor_gate
 runtimeEmbeddedFilesAddress|embed
 profileDisable|profile
+chanNew|chan
+chanClose|chan
+chanFree|chan
+chanSendOwned|chan
+chanRecvOwned|chan
+coroChannelTransferAcquire|coro_exec
+coroChannelTransferRelease|coro_exec
 PROVIDERS
 # A matching word signature cannot authorise a result derived from a frame.
 cp "$work/stdlib/runtime/embed.meh" "$work/embed-original.meh"
@@ -257,11 +264,19 @@ if (export MEH_AMD64_CALLABLE_ABI=closed; native "$work/rejected.o") > "$work/re
 grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
 cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
+mkdir "$work/channel-reject"
+for element in string '[]int64' 'chan[int64]'; do
+ printf 'fn Reject() { channel=new(chan[%s],1); free(channel) }\n' "$element" > "$work/channel-reject/main.meh"
+ if native "$work/rejected.o" "$work/channel-reject/main.meh" > "$work/rejected.log" 2>&1; then printf 'Unsupported channel payload was accepted\n' >&2; exit 1; fi
+ grep -F 'native channel payload requires a supported scalar element' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+ cmp "$work/rejected.o" "$work/expected.o"
+done
+printf 'PASS unsupported channel payload rejection and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run "$work/reference" "$fixture/scalar_profile/main.meh" "$work/stdlib" "$work/scalar.ll"
  run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.ScalarStopProfiler "$work/scalar.ll" -o "$work/scalar.bc"
  run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll" "" source-stdlib
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.StopProfiler,mehfn.CryptoBlock,mehfn.CryptoSeal,mehfn.CryptoOpen,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop,mehfn.RecordFrames,mehfn.RecordName,mehfn.RecordNameRead,mehfn.RecordNames,mehfn.RecordXML "$work/consumer.ll" -o "$work/base.bc"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.StopProfiler,mehfn.CryptoBlock,mehfn.CryptoSeal,mehfn.CryptoOpen,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop,mehfn.RecordFrames,mehfn.RecordName,mehfn.RecordNameRead,mehfn.RecordNames,mehfn.RecordXML,mehfn.ChannelI8,mehfn.ChannelI16,mehfn.ChannelI32,mehfn.ChannelI64,mehfn.ChannelU8,mehfn.ChannelU16,mehfn.ChannelU32,mehfn.ChannelU64,mehfn.ChannelBool,mehfn.ChannelF32,mehfn.ChannelF64,mehfn.ChannelDefaults,mehfn.ChannelWidened "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"
