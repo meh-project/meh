@@ -26,6 +26,9 @@ cat "$fixture/process_exit.meh" >> "$work/probe/main.meh"
 cat "$fixture/process_exit.meh" >> "$work/host/main.meh"
 cat "$fixture/build_metadata.meh" >> "$work/probe/main.meh"
 cat "$fixture/build_metadata.meh" >> "$work/host/main.meh"
+# emit-ir does not execute build blocks; exercise evaluated values through the
+# normal native build, with the C caller checking their exact results.
+cat "$fixture/build_values.meh" >> "$work/probe/main.meh"
 cat "$fixture/tuple_globals.meh" >> "$work/probe/main.meh"
 cat "$fixture/tuple_globals.meh" >> "$work/host/main.meh"
 cat "$fixture/named_interfaces.meh" >> "$work/probe/main.meh"
@@ -202,6 +205,10 @@ while IFS='|' read -r source diagnostic; do
   if ! grep -F "$diagnostic" "$work/rejected.log" > /dev/null || [ -e "$work/analysis-rejected.o" ]; then cat "$work/rejected.log" >&2; exit 1; fi
  done
 done <<'CASES'
+@build { println("VALUE=x") } fn Unsupported() string { ret build.MISSING() }|MISSING
+@build { println("VALUE=x") } fn Unsupported() string { ret build.VALUE(1) }|build.VALUE() accepts no arguments
+@build { println("VALUE=x"); println("VALUE=y") } fn Unsupported() {}|duplicate @build output key 'VALUE'
+@build { println("VALUE=x") } @build { println("VALUE=y") } fn Unsupported() {}|duplicate @build output key 'VALUE'
 fn Unsupported() { value=new(buffer); value.append([int64(1)]); free(value) }|buffer.append() requires a []byte argument
 fn Unsupported() { value=new(buffer); value.appendByte(1.5); free(value) }|buffer.appendByte() requires an integer argument
 fn destroy(value:take[buffer]) []byte { free(value); ret [byte(1)] } fn Unsupported() { value=new(buffer); value.append(destroy(value)) }|cannot consume a buffer receiver while evaluating its arguments
