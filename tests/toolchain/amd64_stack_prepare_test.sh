@@ -67,7 +67,7 @@ for mode in $modes; do
 		run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing wrapped hash" unless s.sub!("fn hashBytes(","fn BootstrapHashBytesBody("); File.write(p,s+File.read(ARGV[1]))' "$work/stdlib/runtime/runtime.meh" "$fixture/owned.meh"
 		if [ "$mode" = globals ]; then cat "$fixture/globals.meh" >> "$work/stdlib/runtime/runtime.meh"; printf "#define GLOBAL_PREPARE 1\n" > "$work/global-caller.c"; cat "$work/caller.c" >> "$work/global-caller.c"; mv "$work/global-caller.c" "$work/caller.c"; fi
 		run ruby "$root/tests/toolchain/fixtures/morestack_migration/native_owned.rb" "$stdlib" "$work" false bootstrap
-		run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop MehRuntimeAmd64CallbackFrames].each {|name| abort "missing owned bridge #{name}" unless s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
+		run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop MehRuntimeAmd64CallbackFrames].each {|name| abort "missing owned bridge #{name}" unless s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp #{name=="MehRuntimeAmd64CallbackFrames" ? "provider.MehRuntimeAmd64CallbackFrames" : "rootabi.Root"+(name=="coroRootsPush" ? "Push" : "Pop")}\n", "")}; File.write(p,s)' "$work/bridges.s"
 		cat "$work/support.s" "$work/bridges.s" "$stdlib/runtime/asm/callback_address_linux_x86_64.s" > "$work/owned-support.s"
 		run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/owned-support.s" -o "$work/owned-support.o"
 		support_object="$work/owned-support.o"

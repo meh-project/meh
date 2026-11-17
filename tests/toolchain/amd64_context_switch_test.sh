@@ -29,7 +29,7 @@ provider_object=''
 if [ "$variant" != scalar ]; then
 	extension=concat; case "$variant" in borrowed*) extension=borrowed;; esac
 	run ruby "$frames/native_owned.rb" "$stdlib" "$work" false "$extension"
-	run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop].each {|name| s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp provider.#{name[0].upcase+name[1..-1]}\n", "")}; File.write(p,s)' "$work/bridges.s"
+	run ruby -e 'p=ARGV[0]; s=File.read(p); %w[coroRootsPush coroRootsPop].each {|name| s.sub!(".globl mehfn.#{name}\nmehfn.#{name}:\n jmp rootabi.Root#{name=="coroRootsPush" ? "Push" : "Pop"}\n", "")}; File.write(p,s)' "$work/bridges.s"
 	cat "$work/root_layout.h" "$work/owned-layout.h" > "$work/caller.c"
 	case "$variant" in borrowed*) printf '#define BORROWED_CONTEXT_CONTROL 1\n' >> "$work/caller.c";; esac
 	run ruby -e 's=File.read(ARGV[0]); abort "missing provider boundary" unless s.sub!("/* OWNED_CONTEXT_PROVIDERS */",File.read(ARGV[1])); File.open(ARGV[2],"a") {|f| f.write(s)}' "$fixture/caller.c" "$fixture/owned.c" "$work/caller.c"

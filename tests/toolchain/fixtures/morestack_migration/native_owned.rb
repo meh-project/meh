@@ -4,6 +4,9 @@ abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
 abort 'unknown owned provider extension' unless extra.nil? || extra == 'concat' || extra == 'bootstrap' || extra == 'borrowed'
 files=%w[rc alloc lists strings host byte_move_x86_64 byte_move_portable/move collection_teardown coro_exec].map { |n| File.read("#{stdlib}/runtime/#{n}.meh") }.join("\n")
 names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strCmpSign runtimeSetArgs runtimeStartupArgv strAlloc strLeakRegister strNew strFromCstring bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw listTeardownFree listTeardownRun listTeardownFinish listTeardown coroChannelRegister coroChannelForget coroRootsPush coroRootsPop]
+# Compile nonmoving root maintenance in its existing independent unit. Renamed
+# copies in this allocating/callback module would register their own chain.
+names -= %w[coroRootsPush coroRootsPop]
 names << 'strConcat' unless extra.nil?
 if extra == 'bootstrap'
  files += File.read("#{stdlib}/runtime/teardown.meh")
@@ -39,6 +42,7 @@ File.write("#{output}/provider/main.meh",text)
 File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n#define OWNED_EXEC_SIZE #{constants.fetch('CoroExecSize')}\n#define OWNED_ROOT_OFFSET #{constants.fetch('CoroExecRootsOffset')}\n")
 File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
+ %w[Push Pop].each { |suffix| f.puts ".globl mehfn.coroRoots#{suffix}\nmehfn.coroRoots#{suffix}:\n jmp rootabi.Root#{suffix}" }
  names.each do |name|
   next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen].include?(name)
   if name=='runtimeStartupArgv'
