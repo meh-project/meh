@@ -9,3 +9,7 @@ void fixtureRootsPush(uint64_t block) __asm__("mehfn.coroRootsPush");
 void fixtureRootsPush(uint64_t block) { (void)block; }
 void fixtureRootsPop(void) __asm__("mehfn.coroRootsPop");
 void fixtureRootsPop(void) {}
+uint64_t fixtureCallbackFrames(void) __asm__("mehfn.MehRuntimeAmd64CallbackFrames");
+uint64_t fixtureCallbackFrames(void) { return 768; }
+void fixtureMorestack(uint64_t reserve) __asm__("meh_morestack");
+void fixtureMorestack(uint64_t reserve) { (void)reserve; __builtin_trap(); }

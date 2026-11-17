@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
 borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -22,7 +22,7 @@ driver() {
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
@@ -35,8 +35,16 @@ if [ "$variant" = ordinary-borrowed-large ]; then run ruby "$fixture/large_borro
 if [ "$variant" = ordinary-errors ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_errors.meh"
 fi
-if [ "$variant" = ordinary-callables ]; then
+if [ "$variant" = ordinary-callables ] || [ "$variant" = ordinary-open-callables ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_callables.meh"
+fi
+if [ "$variant" = ordinary-open-callables ]; then
+ export MEH_AMD64_CALLABLE_ABI=checked
+ mkdir "$work/makers" "$work/readers"
+ cp "$fixture/open_callable_reader.meh" "$work/readers/main.meh"
+ printf '\nfn ResetOpen() { ownedDeaths=0; ownedHash=0; ownedMismatch=0 }\n' >> "$work/main.meh"
+ # Make the independently compiled callback exceed the bounded entry margin.
+ run ruby -e 's=File.read(ARGV[0]); body=(0...96).map { |i| "slot#{i}:int64=#{i}" }.join("; "); sum=(0...96).map { |i| "slot#{i}" }.join("+"); abort "missing callback" unless s.sub!("ret value",body+"; if #{sum}!=4560 { ret \"\" }; ret value"); File.write(ARGV[1],s)' "$fixture/open_callable_maker.meh" "$work/makers/main.meh"
 fi
 if [ "$variant" = ordinary-exports ]; then cat "$fixture/exports.meh" >> "$work/main.meh"; fi
 
@@ -73,7 +81,8 @@ for diagnostics in false true; do
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-globals ]; then printf '#define OWNED_GLOBAL_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-exports ]; then printf '#define OWNED_EXPORT_CONTROL 1\n' >> "$work/driver.c"; fi
- if [ "$variant" = ordinary-callables ]; then printf '#define OWNED_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-callables ] || [ "$variant" = ordinary-open-callables ]; then printf '#define OWNED_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-open-callables ]; then printf '#define OWNED_OPEN_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$borrowed" = 1 ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
@@ -81,7 +90,9 @@ for diagnostics in false true; do
  sed '/^int main(void) {/a\
  owned_controls();' "$fixture/recursive_policy.c" >> "$work/driver.c"
  cat "$fixture/owned_policy.inc" >> "$work/driver.c"
+ if [ "$variant" = ordinary-open-callables ]; then cat "$fixture/open_callable_policy.inc" >> "$work/driver.c"; fi
  cat "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
+ if [ "$variant" = ordinary-open-callables ]; then cat "$fixture/open_callable_probe.s" >> "$work/base.s"; fi
  if [ "$variant" = ordinary-exports ]; then cat "$fixture/exports_probe.s" >> "$work/base.s"; fi
  if [ "$borrowed" = 1 ]; then cat "$fixture/borrowed_probe.s" >> "$work/base.s"; fi
  awk '$0=="meh_morestack:" { found=1; print ".text\n.globl meh_morestack" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/base.s"
@@ -96,7 +107,12 @@ for diagnostics in false true; do
  for pipeline in legacy local registers; do
   native "$work/main.meh" "$work/recursion.o"
   native "$work/provider/main.meh" "$work/provider.o"
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/support.o" -o "$work/combined.o"
+  set --
+  if [ "$variant" = ordinary-open-callables ]; then
+   native "$work/makers/main.meh" "$work/makers.o"; native "$work/readers/main.meh" "$work/readers.o"
+   set -- "$work/makers.o" "$work/readers.o"
+  fi
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/support.o" "$@" -o "$work/combined.o"
   run driver "$work/combined.o" "$work/driver.c"
   printf 'PASS owned recursion: %s diagnostics=%s variant=%s\n' "$pipeline" "$diagnostics" "$variant"
  done
@@ -110,7 +126,7 @@ for diagnostics in false true; do
   fi
   cat "$work/base.s" >> "$work/contract.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/contract.s" -o "$work/contract-support.o"
-  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" -o "$work/contract.o"
+  run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" "$@" -o "$work/contract.o"
   rc=0
   driver "$work/contract.o" "$work/driver.c" > "$work/contract.log" 2>&1 || rc=$?
   if [ "$contract" = missing ]; then
@@ -144,6 +160,10 @@ for diagnostics in false true; do
   fi
   run "$work/reference" "$reference_source" "$stdlib" "$work/reference.ll"
   run "$work/reference" "$work/provider/main.meh" "$stdlib" "$work/provider.ll" provider
+  if [ "$variant" = ordinary-open-callables ]; then
+   run "$work/reference" "$work/makers/main.meh" "$stdlib" "$work/makers.ll"
+   run "$work/reference" "$work/readers/main.meh" "$stdlib" "$work/readers.ll"
+  fi
   cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
   if [ "$base_variant" != ordinary ]; then
    awk '$0=="meh_current_fp:" { found=1; print ".text\n.globl meh_current_fp" } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
@@ -151,26 +171,49 @@ for diagnostics in false true; do
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/reference-support.s" -o "$work/reference-support.o"
   printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/reference.c"
   cat "$work/driver.c" >> "$work/reference.c"
-  for part in reference provider; do
+  parts='reference provider'; if [ "$variant" = ordinary-open-callables ]; then parts="$parts makers readers"; fi
+  for part in $parts; do
    roots=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.RunOwned,mehfn.OwnedDeaths,mehfn.OwnedMismatch
    if [ "$variant" = ordinary-exports ] && [ "$part" = reference ]; then roots=$roots,mehfn.ExportPair,mehfn.ConsumeExportPair,mehfn.ExportWide,mehfn.ExportMemory,mehfn.ExportFloatPair,mehfn.CheckExportMemory; fi
    if [ "$borrowed" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.BorrowedOwnerAlias; fi
+   if [ "$variant" = ordinary-open-callables ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
+   if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
+   if [ "$part" = readers ]; then roots=mehfn.readers.ReadFn; fi
    if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.CoroRootsPush,provider.CoroRootsPop; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
    passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
-   for part in reference provider; do
+   for part in $parts; do
     run "$AMD64_RAW_OPT" "--passes=$passes" "$work/$part-base.bc" -o "$work/$part.bc"
     run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/$part.bc" -o "$work/$part-llvm.o"
    done
-   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/reference-support.o" -o "$work/llvm.o"
+   set --; if [ "$variant" = ordinary-open-callables ]; then set -- "$work/makers-llvm.o" "$work/readers-llvm.o"; fi
+   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/reference-support.o" "$@" -o "$work/llvm.o"
    run driver "$work/llvm.o" "$work/reference.c"
    printf 'PASS owned recursion: LLVM O%s diagnostics=%s variant=%s\n' "$level" "$diagnostics" "$variant"
    if [ "$variant" = ordinary-exports ]; then printf 'LLVM three-word results: source semantics checked; direct C sret ABI remains unsupported\n'; fi
   done
  fi
 done
+if [ "$variant" = ordinary-open-callables ]; then
+ printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
+ if (MEH_AMD64_CALLABLE_ABI=invalid native_command "$work/readers/main.meh" "$work/rejected.o") > "$work/rejected.log" 2>&1; then printf 'Unknown callable ABI was accepted\n' >&2; exit 1; fi
+ grep -F 'unknown MEH_AMD64_CALLABLE_ABI' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+ cmp "$work/expected.o" "$work/rejected.o"
+ while IFS='|' read -r source diagnostic; do
+  printf '%s\n' "$source" > "$work/raw-callable.meh"
+  if native_command "$work/raw-callable.meh" "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Raw-word callable transport was accepted\n' >&2; exit 1; fi
+  grep -F "$diagnostic" "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+  cmp "$work/expected.o" "$work/rejected.o"
+ done <<'RAW_CALLABLES'
+extern fn meh_current_fp() uint64 fn FrameMaker() fn() uint64 { ret fn() uint64 { ret meh_current_fp() } }|checked callable entries cannot transport raw-word address roles
+extern fn meh_current_fp() uint64 fn FrameMaker() fn() uint64,int64 { ret fn() uint64,int64 { ret meh_current_fp(),7 } }|checked callable entries cannot transport raw-word address roles
+extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64 { ret rawLoad64(address,0) } @unsafe fn UseFrame() int64 { callback=rawRead; ret callback(meh_current_fp()) }|checked callable arguments cannot carry raw-word addresses
+extern fn meh_current_fp() uint64 @unsafe fn rawRead(address:uint64) int64 { ret rawLoad64(address,0) } @unsafe fn UseFrame() int64 { callback=rawRead; address=meh_current_fp(); ret callback(address) }|checked callable arguments cannot carry raw-word addresses
+RAW_CALLABLES
+ printf 'PASS checked callable ABI and output-preserving configuration rejection\n'
+fi
 if [ "$variant" = ordinary-callables ]; then
  while IFS='|' read -r source diagnostic; do
   cat "$work/main.meh" > "$work/rejected.meh"; printf '\n%s\n' "$source" >> "$work/rejected.meh"
@@ -184,7 +227,7 @@ fn borrowedCallback(callback:borrow[fn() string],n:int64) string { if n>0 { ret 
 fn OpenCallback(callback:fn() string,n:int64) string { if n>0 { ret OpenCallback(callback,n-1) }; ret callback() }|open callable frame boundary
 class OpenHolder { callback:fn() string } fn OpenCallback(value:OpenHolder,n:int64) string { if n>0 { ret OpenCallback(value,n-1) }; ret value.callback() }|open callable frame boundary
 CASES
- printf 'PASS unknown and borrowed callable rejection controls\n'
+ printf 'PASS borrowed callable rejection control\n'
 fi
 if [ "$base_variant" != ordinary ]; then
  run ruby "$fixture/mixed_rejections.rb" "$work/main.meh" "$work/rejections"
