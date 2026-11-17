@@ -14,6 +14,8 @@ fixture="$root/tests/toolchain/fixtures/amd64_indirect_calls"
 mkdir -p "$work/project" "$work/deny"
 : > "$work/mehkfile"
 cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$fixture/driver.c" > "$work/driver.c"
+cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$fixture/typed-driver.c" > "$work/typed-driver.c"
+cat "$root/tests/toolchain/fixtures/hosted_no_coroutine.inc" "$fixture/owned-driver.c" > "$work/typed-owned-driver.c"
 cp "$fixture/main.meh" "$fixture/callback.S" "$work/project/"
 cp "$root/tests/toolchain/fixtures/amd64_freestanding/start.S" "$root/tests/toolchain/fixtures/amd64_freestanding/kernel.ld" "$work/project/"
 cat > "$work/linker" <<'LINK'
@@ -158,12 +160,12 @@ mkdir "$work/typed" "$work/owned-callables"
 cp "$fixture/owned.meh" "$work/owned-callables/main.meh"
 cp "$fixture/typed.meh" "$work/typed/main.meh"
 typed_driver() {
- if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$fixture/typed-driver.c"
- else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$fixture/typed-driver.c" "$1" -o "$work/typed-driver"; run "$work/typed-driver"; fi
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$work/typed-driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/typed-driver.c" "$1" -o "$work/typed-driver"; run "$work/typed-driver"; fi
 }
 owned_driver() {
- if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$fixture/owned-driver.c"
- else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$fixture/owned-driver.c" "$1" -o "$work/owned-driver"; run "$work/owned-driver"; fi
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then run "$AMD64_RAW_RUNNER" "$1" "$work/typed-owned-driver.c"
+ else run "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$work/typed-owned-driver.c" "$1" -o "$work/owned-driver"; run "$work/owned-driver"; fi
 }
 for pipeline in legacy local registers; do
  run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/callbacks.o"

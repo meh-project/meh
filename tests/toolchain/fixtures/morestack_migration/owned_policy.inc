@@ -23,6 +23,24 @@ static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks;
 #ifdef OWNED_CALLABLE_CONTROL
 static int owned_callable_mode;
 #endif
+#ifdef OWNED_OPEN_CALLABLE_CONTROL
+struct open_callable { uintptr_t data,table; };
+#ifdef LLVM_CONTROL
+#define OPEN_MAKER "mehfn.makers.MakeReader"
+#define OPEN_READER "mehfn.readers.ReadFn"
+#else
+#define OPEN_MAKER "makers.MakeReader"
+#define OPEN_READER "readers.ReadFn"
+#endif
+extern struct open_callable OpenMakeReader(uintptr_t) __asm__(OPEN_MAKER);
+extern uint64_t OpenReadFn(struct open_callable,int64_t) __asm__(OPEN_READER);
+extern void ResetOpen(void) __asm__(PREFIX "ResetOpen");
+extern uint64_t run_open_callable(uint64_t,uintptr_t);
+static uint64_t open_case(uint64_t n,uintptr_t text);
+#ifndef LLVM_CONTROL
+static void open_contract_controls(void);
+#endif
+#endif
 static int64_t owned_next_free;
 static uint64_t owned_stats[16];
 uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return (uintptr_t)owned_current; }
@@ -229,6 +247,15 @@ static void owned_controls(void) {
   }
   if(mode>=12 && mode<19 && owned_compare(owned_string_address,(uintptr_t)&middle)!=((compare>0)-(compare<0))) fail("C signed comparison result");
   uint64_t value;
+#ifdef OWNED_OPEN_CALLABLE_CONTROL
+  if(mode==9) {
+   ResetOpen();
+#ifndef LLVM_CONTROL
+   if(moving) value=run_open_callable(n,owned_string_address); else
+#endif
+   value=open_case(n,owned_string_address);
+  } else
+#endif
 #ifdef OWNED_EXPORT_CONTROL
   if(mode==7) {
    struct export_pair pair;
@@ -288,7 +315,11 @@ static void owned_controls(void) {
   if(owned_stats[10]-destroys!=nodes+owned_callbacks) fail("class destruction statistics");
 #endif
 #ifdef OWNED_CALLABLE_CONTROL
+#ifdef OWNED_OPEN_CALLABLE_CONTROL
+  if(owned_callbacks!=(mode==9 ? 1u : 0u)) fail("open callable allocation/destruction count");
+#else
   if(owned_callbacks!=(mode==9 ? n+3 : 0)) fail("callable allocation/destruction count");
+#endif
 #endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {
@@ -301,6 +332,9 @@ static void owned_controls(void) {
   owned_count=owned_freed=0;
  }
  owned_current=NULL;
+#if defined(OWNED_OPEN_CALLABLE_CONTROL) && !defined(LLVM_CONTROL)
+ open_contract_controls();
+#endif
 #if OWNED_DIAGNOSTICS
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
 #endif
