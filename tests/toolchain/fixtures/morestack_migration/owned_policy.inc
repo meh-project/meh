@@ -9,7 +9,7 @@ _Static_assert(sizeof(struct owned_string)==32,"owned string layout");
 static uintptr_t owned_string_address;
 static uint64_t owned_string_bits;
 static int64_t owned_string_length;
-#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+#if defined(OWNED_NATIVE_PROVIDER) && !defined(LLVM_CONTROL)
 extern int32_t owned_compare(uint64_t,uint64_t) __asm__("mehfn.strCmp");
 extern void owned_set_args(int64_t,uintptr_t) __asm__("mehfn.runtimeSetArgs");
 extern void owned_test_stats(uintptr_t) __asm__("mehfn.OwnedTestStats");
@@ -27,6 +27,9 @@ static void *owned_blocks[8192];
 static size_t owned_sizes[8192];
 static unsigned char owned_live[8192],owned_registered[8192];
 static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks,owned_boxes,owned_box_contexts,owned_box_unregistrations;
+#ifdef OWNED_BUFFER_CONTROL
+static unsigned owned_buffers;
+#endif
 #ifdef OWNED_ANY_CONTROL
 extern void any_teardown(uint64_t) __asm__("mehfn.anyBoxTeardownFinish");
 #endif
@@ -83,6 +86,16 @@ void owned_free(uintptr_t address) {
   struct owned_string *p=(void *)address;
   if(p->refs || p->capacity || p->length!=owned_string_length) fail("string cleanup header");
  }
+#ifdef OWNED_BUFFER_CONTROL
+ if(owned_sizes[i]==24) {
+  uintptr_t data; int64_t length,capacity;
+  memcpy(&data,(void *)address,8); memcpy(&length,(void *)(address+8),8); memcpy(&capacity,(void *)(address+16),8);
+  unsigned owner=0; for(;owner<owned_count && (uintptr_t)owned_blocks[owner]!=data;++owner) {}
+  if(length || capacity<=0 || owner==owned_count || owned_live[owner] || owned_sizes[owner]!=(uint64_t)capacity)
+   fail("affine buffer header or payload cleanup order");
+  ++owned_buffers;
+ }
+#endif
 #ifdef OWNED_ANY_CONTROL
  if (owned_sizes[i]==32 && address!=owned_string_address) {
   uint32_t refs; uintptr_t release,descriptor,payload;
@@ -99,7 +112,11 @@ void owned_free(uintptr_t address) {
   }
  }
 #endif
- if (owned_sizes[i]==8) {
+ if (owned_sizes[i]==8
+#ifdef OWNED_BUFFER_CONTROL
+     && owned_string_address && address==((struct owned_string *)owned_string_address)->data
+#endif
+     ) {
   uint64_t bits; memcpy(&bits,(void *)address,8);
   if(bits!=owned_string_bits) fail("string payload changed during migration");
  }
@@ -134,6 +151,15 @@ static unsigned owned_index(uintptr_t address) {
 void leakRegister(uint64_t address,int64_t kind,int64_t size) {
  unsigned i=owned_index(address);
  int string=0;
+ int byte_storage=0;
+#ifdef OWNED_BUFFER_CONTROL
+ if(kind==1 && owned_sizes[i]==16) {
+  uint32_t refs; uintptr_t items;
+  memcpy(&refs,(void *)(uintptr_t)address,4); memcpy(&items,(void *)(uintptr_t)(address+8),8);
+  unsigned data=owned_index(items);
+  byte_storage=refs==1 && size>=16 && (uint64_t)(size-16)<=owned_sizes[data];
+ }
+#endif
  if(kind==0 && owned_sizes[i]==32) {
   struct owned_string *s=(void *)(uintptr_t)address;
   string=size==56+s->capacity;
@@ -147,7 +173,7 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
    if(!matched || s->refs!=1 || s->capacity<s->length+1) fail("argv string layout or copied payload");
   }
  }
- if(owned_registered[i] || size<0 || (!string && ((uint64_t)size!=owned_sizes[i] ||
+ if(owned_registered[i] || size<0 || (!string && !byte_storage && ((uint64_t)size!=owned_sizes[i] ||
     !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)
 #ifdef OWNED_CALLABLE_CONTROL
       || (owned_callable_mode && kind==4 && (size==16 || size==24))
@@ -238,7 +264,7 @@ uint64_t check_borrowed_alias(int64_t n,uint64_t bait) {
 }
 #endif
 static void owned_controls(void) {
-#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+#if defined(OWNED_NATIVE_PROVIDER) && !defined(LLVM_CONTROL)
  owned_test_stats((uintptr_t)owned_stats);
 #endif
 #ifdef OWNED_MIXED_CONTROL
@@ -260,8 +286,8 @@ static void owned_controls(void) {
  modes=27;
 #endif
  unsigned first_mode=0;
-#ifdef OWNED_ANY_CONTROL
- /* The boxed case uses the existing string-owner path and exact heap ledger. */
+#if defined(OWNED_ANY_CONTROL) || defined(OWNED_BUFFER_CONTROL)
+ /* The heap transport cases uses the existing string-owner path and exact heap ledger. */
  first_mode=9; modes=10;
 #endif
  for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=first_mode;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
@@ -269,6 +295,9 @@ static void owned_controls(void) {
   if(mode==19) nodes=n+1;
   if(mode==20 || mode==21 || mode==25) nodes=1;
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=owned_callbacks=owned_boxes=owned_box_contexts=owned_box_unregistrations=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
+#ifdef OWNED_BUFFER_CONTROL
+  owned_buffers=0;
+#endif
 #ifdef OWNED_CALLABLE_CONTROL
   owned_callable_mode=mode==9;
 #endif
@@ -299,7 +328,7 @@ static void owned_controls(void) {
    owned_string_address=owned_alloc(32); struct owned_string *s=(void *)owned_string_address;
    s->refs=1; s->data=data; s->capacity=0; s->length=owned_string_length;
    if(OWNED_DIAGNOSTICS) {
-#if defined(OWNED_ANY_CONTROL) && !defined(LLVM_CONTROL)
+#if defined(OWNED_NATIVE_PROVIDER) && !defined(LLVM_CONTROL)
     owned_leak_register(owned_string_address,0,56);
 #else
     leakRegister(owned_string_address,0,56);
@@ -389,6 +418,9 @@ static void owned_controls(void) {
 #endif
   if(owned_boxes!=1 || owned_box_contexts!=1 || owned_box_unregistrations!=expected_unregistrations) fail("boxed allocation/destruction count");
 #endif
+#ifdef OWNED_BUFFER_CONTROL
+  if(owned_buffers!=1) fail("affine buffer allocation/destruction count");
+#endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {
    free(active); active=NULL; limit=0;
@@ -404,10 +436,22 @@ static void owned_controls(void) {
  open_contract_controls();
 #endif
 #if OWNED_DIAGNOSTICS
+#ifdef OWNED_BUFFER_CONTROL
+ /* Buffers have no reference count. LLVM retains the byte-list local once
+    when returning it from bufferFreeze; native emission transfers it. */
+ uint64_t expected_retains=0;
+#ifdef LLVM_CONTROL
+ expected_retains=sizeof depths/sizeof depths[0];
+#endif
+ if(owned_stats[8]!=expected_retains || owned_stats[9] || owned_stats[10]) fail("buffer/list reference counting statistics");
+#else
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
+#endif
 #endif
 #ifdef OWNED_ANY_CONTROL
  puts("boxed cleanup: owned/borrowed recursion, payload lifetime, native providers and moving stacks pass");
+#elif defined(OWNED_BUFFER_CONTROL)
+ puts("affine buffer cleanup: recursive moves/borrows, freeze/reuse, native providers and moving stacks pass");
 #else
  puts("owned cleanup: recursive classes/lists/strings, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
 #endif
