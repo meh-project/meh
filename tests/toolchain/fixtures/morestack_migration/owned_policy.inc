@@ -23,9 +23,15 @@ static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","e
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
 static uintptr_t owned_exec[(OWNED_EXEC_SIZE+7)/8];
 static uintptr_t *owned_current;
-static void *owned_blocks[8192];
-static size_t owned_sizes[8192];
-static unsigned char owned_live[8192],owned_registered[8192];
+#ifdef OWNED_NUMERIC_CONTROL
+#define OWNED_MAX_BLOCKS 65536
+static unsigned owned_format_specs;
+#else
+#define OWNED_MAX_BLOCKS 8192
+#endif
+static void *owned_blocks[OWNED_MAX_BLOCKS];
+static size_t owned_sizes[OWNED_MAX_BLOCKS];
+static unsigned char owned_live[OWNED_MAX_BLOCKS],owned_registered[OWNED_MAX_BLOCKS];
 static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks,owned_boxes,owned_box_contexts,owned_box_unregistrations;
 #ifdef OWNED_BUFFER_CONTROL
 static unsigned owned_buffers;
@@ -80,7 +86,7 @@ uintptr_t owned_alloc(uint64_t size) {
   fprintf(stderr,"provider stack: entry=%llx allocator=%llx bytes=%lld\n",(unsigned long long)entry,(unsigned long long)sp,(long long)(entry-sp));
   fail("provider exceeds callback frame margin");
  }
- if (owned_count==8192) fail("owned allocation tracking capacity");
+ if (owned_count==OWNED_MAX_BLOCKS) fail("owned allocation tracking capacity");
  void *p=malloc(size ? size : 1); if (!p) fail("owned allocation");
  if (active && (uintptr_t)p>=(uintptr_t)active && (uintptr_t)p<moving_top) fail("allocator returned a movable address");
  memset(p,0xA5,size);
@@ -162,14 +168,26 @@ void owned_free(uintptr_t address) {
  }
 #endif
  if (owned_sizes[i]==8
-#ifdef OWNED_BUFFER_CONTROL
+#if defined(OWNED_BUFFER_CONTROL) || defined(OWNED_NUMERIC_CONTROL)
      && owned_string_address && address==((struct owned_string *)owned_string_address)->data
 #endif
      ) {
   uint64_t bits; memcpy(&bits,(void *)address,8);
   if(bits!=owned_string_bits) fail("string payload changed during migration");
  }
- if (owned_sizes[i]==sizeof(struct owned_node)) {
+#ifdef OWNED_NUMERIC_CONTROL
+ if(owned_sizes[i]==72 && *(int32_t *)address==0) {
+  int64_t *fields=(void *)address;
+  if(fields[1]!=103 || fields[2] || fields[3] || fields[4] || fields[5] || fields[6] || fields[7] || fields[8]!=-1)
+   fail("formatter specification layout or lifetime");
+  ++owned_format_specs;
+ }
+#endif
+ if (owned_sizes[i]==sizeof(struct owned_node)
+#ifdef OWNED_NUMERIC_CONTROL
+     && ((struct owned_node *)address)->refs==INT32_MAX
+#endif
+     ) {
   struct owned_node *p=(void *)address;
   if (p->refs!=INT32_MAX || p->value!=owned_next_free++ || p->next || p->children)
    fail("class cleanup order, header or detached fields");
@@ -235,7 +253,11 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
   }
  }
  if(owned_registered[i] || size<0 || (!string && !byte_storage && ((uint64_t)size!=owned_sizes[i] ||
-    !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)
+    !((kind==4 && size==40)
+#ifdef OWNED_NUMERIC_CONTROL
+      || (kind==4 && size==72)
+#endif
+      || (kind==1 && size>=32 && (size-32)%8==0)
 #ifdef OWNED_COLLECTION_CONTROL
       || (kind==2 && size==88) || (kind==3 && size==64)
 #endif
@@ -278,6 +300,10 @@ void owned_weak(uintptr_t address) { (void)address; }
 void owned_nil(uint64_t file,int64_t line) __asm__("mehfn.nilDeref");
 void owned_nil(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected nil"); }
 void strBounds(uint64_t value,int64_t index) { (void)value; (void)index; fail("unexpected string bounds failure"); }
+#if defined(LLVM_CONTROL) && defined(OWNED_NUMERIC_CONTROL)
+void owned_divzero(uint64_t file,int64_t line) __asm__("mehfn.divZero");
+void owned_divzero(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected numeric division by zero"); }
+#endif
 void owned_bounds(uint64_t list,int64_t index) __asm__("mehfn.listBounds");
 void owned_bounds(uint64_t list,int64_t index) { (void)list; (void)index; fail("unexpected list bounds"); }
 void unavailable_callback(uint64_t value) { (void)value; fail("unsupported runtime callback used"); }
@@ -366,11 +392,14 @@ static void owned_controls(void) {
  modes=27;
 #endif
  unsigned first_mode=0;
-#if defined(OWNED_ANY_CONTROL) || defined(OWNED_BUFFER_CONTROL) || defined(OWNED_COLLECTION_CONTROL)
+#if defined(OWNED_ANY_CONTROL) || defined(OWNED_BUFFER_CONTROL) || defined(OWNED_COLLECTION_CONTROL) || defined(OWNED_NUMERIC_CONTROL)
  /* The heap transport cases uses the existing string-owner path and exact heap ledger. */
  first_mode=9; modes=10;
 #endif
  for (unsigned moving=0;moving<moves;++moving) for(unsigned mode=first_mode;mode<modes;++mode) for(unsigned d=0;d<4;++d) {
+#ifdef OWNED_NUMERIC_CONTROL
+  owned_format_specs=0;
+#endif
   unsigned n=depths[d],nodes=mode>=9 ? 0 : mode>=5 ? 1 : n+(mode>=3); uint64_t bait=UINT64_C(0x8123456789abcdef);
   if(mode==19) nodes=n+1;
   if(mode==20 || mode==21 || mode==25) nodes=1;
@@ -485,7 +514,17 @@ static void owned_controls(void) {
    fail("owned recursion result, lifetime or cleanup registration");
   }
   #if OWNED_DIAGNOSTICS
-  if(owned_stats[10]-destroys!=nodes+owned_callbacks+owned_boxes) fail("class destruction statistics");
+  if(owned_stats[10]-destroys!=nodes+owned_callbacks+owned_boxes
+#ifdef OWNED_NUMERIC_CONTROL
+     +owned_format_specs
+#endif
+     ) {
+   fprintf(stderr,"class stats delta=%llu nodes=%u callbacks=%u boxes=%u\n",(unsigned long long)(owned_stats[10]-destroys),nodes,owned_callbacks,owned_boxes);
+#ifdef OWNED_NUMERIC_CONTROL
+   fprintf(stderr,"formatter specs=%u depth=%u moving=%u\n",owned_format_specs,n,moving);
+#endif
+   fail("class destruction statistics");
+  }
 #endif
 #ifdef OWNED_CALLABLE_CONTROL
 #ifdef OWNED_OPEN_CALLABLE_CONTROL
@@ -506,6 +545,9 @@ static void owned_controls(void) {
 #endif
 #ifdef OWNED_COLLECTION_CONTROL
   if(owned_maps!=3 || owned_sets!=2 || owned_map_contexts!=2 || owned_map_registrations!=2) fail("collection allocation/destruction count");
+#endif
+#ifdef OWNED_NUMERIC_CONTROL
+  if(owned_format_specs!=2*n+1) fail("formatter allocation/destruction count");
 #endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {

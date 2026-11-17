@@ -58,6 +58,30 @@ static bool check_string_tracking(void) {
  str_release(value); str_release(prefix); str_release(a); str_release(b);
  return check_stats(0,0);
 }
+extern uint64_t numeric_int(int64_t) __asm__("mehfn.fmtIntString");
+extern uint64_t numeric_uint(uint64_t) __asm__("mehfn.fmtUintString");
+extern uint64_t numeric_float(double) __asm__("mehfn.fmtFloatString");
+static bool numeric_text(uint64_t value,const char *expected) {
+ meh_str *text=(void *)(uintptr_t)value;
+ bool matches=text && text->length==strlen(expected) && !memcmp(text->data,expected,text->length);
+ str_release(value);
+ for(int64_t kind=0;kind<=4;++kind) { struct leak_stats stats=leak_stats(kind); if(stats.count || stats.bytes) return false; }
+ return matches;
+}
+static bool check_numeric_entries(void) {
+ uintptr_t entries[]={(uintptr_t)numeric_int,(uintptr_t)numeric_uint,(uintptr_t)numeric_float};
+ for(size_t i=0;i<sizeof entries/sizeof entries[0];++i) {
+  uint64_t tag;memcpy(&tag,(void *)entries[i],8);
+  if(tag!=UINT64_C(0x3148454d00841f0f)) { fprintf(stderr,"missing checked numeric entry %zu\n",i);return false; }
+ }
+ struct {int64_t value;const char *text;} signed_cases[]={ {0,"0"},{INT64_MIN,"-9223372036854775808"},{INT64_MAX,"9223372036854775807"} };
+ struct {uint64_t value;const char *text;} unsigned_cases[]={ {0,"0"},{UINT64_MAX,"18446744073709551615"} };
+ struct {double value;const char *text;} real_cases[]={ {0,"0"},{-0.0,"-0"},{0.1,"0.1"},{1.25,"1.25"},{-1.25,"-1.25"},{1e20,"1e+20"},{0x1p-1074,"4.94066e-324"},{-0x1p-1074,"-4.94066e-324"},{0x1p-1022,"2.22507e-308"} };
+ for(size_t i=0;i<sizeof signed_cases/sizeof signed_cases[0];++i) if(!numeric_text(numeric_int(signed_cases[i].value),signed_cases[i].text)) return false;
+ for(size_t i=0;i<sizeof unsigned_cases/sizeof unsigned_cases[0];++i) if(!numeric_text(numeric_uint(unsigned_cases[i].value),unsigned_cases[i].text)) return false;
+ for(size_t i=0;i<sizeof real_cases/sizeof real_cases[0];++i) if(!numeric_text(numeric_float(real_cases[i].value),real_cases[i].text)) return false;
+ return true;
+}
 #ifdef EXPECT_SOURCE_PROBE
 extern int64_t source_probe(void) __asm__("mehfn.NativeArchiveProbe");
 #endif
@@ -76,6 +100,7 @@ int main(void) {
  if(str_compare(a,b)!=-1 || str_compare(b,a)!=1 || str_compare(a,a)!=0) return 4;
  str_release(a); str_release(b);
  if(!check_string_tracking()) return 6;
+ if(!check_numeric_entries()) return 7;
  puts("fresh native runtime archive: C aliases, startup, TLS, allocation, maps, booleans and signed string results pass");
  return 0;
 }
