@@ -37,6 +37,7 @@ amd64 output controls passing. Current findings are in
 - Reconcile native/LLVM runtime callback export parity (`.dealloc.finish`).
 - Repair LLVM mixed-ownership function-value crashes and borrowed list-field
   lifetimes when callbacks replace the field.
+- Restore LLVM runtime archive ABI wrapper exports and matching C headers.
 - Use the SysV C output-pointer ABI for LLVM three-word multiple-result exports.
 - Fix LLVM channel-list slicing, which increments the channel element-size
   field as if it were a reference count.
