@@ -30,8 +30,6 @@ amd64 output controls passing. Current findings are in
 
 ## Correctness repairs
 
-- Preserve analysed numeric types in interpreted tuple assignments, including
-  signed/unsigned integer-to-float stores.
 - Repair native time's unresolved `year` and compound field evaluation order.
 - Return a diagnostic for out-of-range caller-created linker Unit targets.
 - Support ThreadSanitizer unwind inputs with CIE augmentation `zPLR`.

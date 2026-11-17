@@ -131,4 +131,38 @@ if "$compiler" script --stdlib "$root/stdlib" "$tmp/byte-bounds.meh" > "$tmp/byt
 fi
 grep -Fq 'script byte index is out of range' "$tmp/byte-bounds.err" || fail "byte assignment bounds diagnostic missing"
 
+# Plans and after hooks reuse analysis through a separate interpreter entry.
+# Reuse the numeric controls rather than maintain a second set of examples.
+mkdir "$tmp/plan"
+{
+	printf '@inc mehk\n@inc os\n'
+	sed '/^fn main()/,$d' "$root/tests/script/numeric_parsing.meh"
+	cat <<'MEH'
+fn verifyAssignments()
+{
+	if !tupleNumericAssignments() or !tupleStoreShapes(false) or !tupleStoreShapes(true) { exit(73) }
+}
+fn targets()
+{
+	verifyAssignments()
+	p=mehk.Project("example.test/typed-assignment")
+	b=p.Binary("probe"); b.Source("main.meh")
+	mehk.AddProject(p)
+}
+fn configure() { verifyAssignments() }
+fn after()
+{
+	verifyAssignments()
+	path,_=os.Getenv("MEH_ASSIGNMENT_MARKER")
+	if os.Writefile(path,"ok")!=nil { exit(74) }
+}
+MEH
+} > "$tmp/plan/mehkfile"
+printf 'fn main() int64 { ret 17 }\n' > "$tmp/plan/main.meh"
+MEH_ASSIGNMENT_MARKER="$tmp/plan/marker" MEH_CACHE_DIR="$tmp/plan-cache" "$compiler" build "$tmp/plan" --stdlib "$root/stdlib" --runtime none --static-runtime --static-stdlib --force > "$tmp/plan.log" 2>&1 || {
+	cat "$tmp/plan.log" >&2
+	fail "declarative assignment context failed"
+}
+test "$(cat "$tmp/plan/marker")" = ok || fail "after hook did not use its analysed assignment types"
+
 echo "script interpreter: ok"
