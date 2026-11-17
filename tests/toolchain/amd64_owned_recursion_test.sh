@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large]}
+compiler=${1:?usage: amd64_owned_recursion_test.sh COMPILER [STDLIB] [ordinary|ordinary-strings|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large]}
 stdlib=${2:-$root/stdlib}
 variant=${3:-ordinary}
 open_calls=0; case "$variant" in ordinary-open-callables|ordinary-open-interfaces) open_calls=1;; esac
 runtime_provider=0; case "$variant" in ordinary-boxed|ordinary-buffers|ordinary-collections) runtime_provider=1;; esac
 borrowed=0; case "$variant" in ordinary-borrowed|ordinary-borrowed-large) borrowed=1;; esac
-case "$variant" in ordinary|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
+case "$variant" in ordinary|ordinary-strings|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections|mixed|mixed-large) ;; *) printf 'Unknown owned recursion variant: %s\n' "$variant" >&2; exit 2;; esac
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-owned-recursion.XXXXXX")
@@ -39,7 +39,7 @@ reference_compiler() {
  run "$compiler" build "$work/reference-project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 }
 fixture="$root/tests/toolchain/fixtures/morestack_migration"
-base_variant=$variant; case "$variant" in ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections) base_variant=ordinary;; esac
+base_variant=$variant; case "$variant" in ordinary-strings|ordinary-globals|ordinary-borrowed|ordinary-borrowed-large|ordinary-errors|ordinary-exports|ordinary-callables|ordinary-open-callables|ordinary-open-interfaces|ordinary-boxed|ordinary-buffers|ordinary-collections) base_variant=ordinary;; esac
 : > "$work/mehkfile"
 cat "$fixture/recursive.meh" "$fixture/owned.meh" > "$work/main.meh"
 if [ "$variant" = ordinary-globals ]; then
@@ -53,6 +53,9 @@ if [ "$runtime_provider" = 1 ]; then
 fi
 if [ "$variant" = ordinary-boxed ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_boxed.meh"
+fi
+if [ "$variant" = ordinary-strings ]; then
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_strings.meh"
 fi
 if [ "$variant" = ordinary-buffers ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_buffers.meh"
@@ -118,7 +121,7 @@ if [ "$runtime_provider" = 1 ]; then
  reference_compiler
 fi
 for diagnostics in $diagnostic_modes; do
- extension=""; case "$variant" in ordinary-globals) extension=concat;; ordinary-boxed) extension=boxed;; ordinary-buffers) extension=buffers;; ordinary-collections) extension=collections;; esac
+ extension=""; case "$variant" in ordinary-strings) extension=strings;; ordinary-globals) extension=concat;; ordinary-boxed) extension=boxed;; ordinary-buffers) extension=buffers;; ordinary-collections) extension=collections;; esac
  run ruby "$fixture/native_owned.rb" "$stdlib" "$work" "$diagnostics" "$extension"
  if [ "$variant" = ordinary-exports ]; then
   run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing root pop bridge" unless s.sub!(" jmp rootabi.RootPop", " pxor %xmm1,%xmm1\n jmp rootabi.RootPop"); File.write(p,s)' "$work/bridges.s"
@@ -126,6 +129,7 @@ for diagnostics in $diagnostic_modes; do
  printf '#define OWNED_ROOT_CONTROL 1\n' > "$work/driver.c"
  if [ "$runtime_provider" = 1 ]; then printf '#define OWNED_NATIVE_PROVIDER 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-collections ]; then printf '#define OWNED_COLLECTION_CONTROL 1\n#define OWNED_ANY_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-strings ]; then printf '#define OWNED_STRING_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-buffers ]; then printf '#define OWNED_BUFFER_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-boxed ]; then printf '#define OWNED_ANY_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$variant" = ordinary-borrowed-large ]; then printf '#define OWNED_BORROW_DEPTH 16\n' >> "$work/driver.c"; fi
@@ -224,7 +228,7 @@ for diagnostics in $diagnostic_modes; do
   rc=0
   driver "$work/contract.o" "$work/driver.c" > "$work/contract.log" 2>&1 || rc=$?
   if [ "$contract" = missing ]; then
-   [ "$rc" = 1 ] && grep -F 'undefined reference to' "$work/contract.log" > /dev/null && grep -F 'mehfn.MehRuntimeAmd64CallbackFrames' "$work/contract.log" > /dev/null || { cat "$work/contract.log"; exit 1; }
+   [ "$rc" = 1 ] && grep -E 'undefined reference to|undefined symbol:' "$work/contract.log" > /dev/null && grep -F 'mehfn.MehRuntimeAmd64CallbackFrames' "$work/contract.log" > /dev/null || { cat "$work/contract.log"; exit 1; }
   else
    [ "$rc" = 132 ] || { cat "$work/contract.log"; printf 'Incompatible provider did not trap\n' >&2; exit 1; }
   fi
@@ -269,7 +273,7 @@ for diagnostics in $diagnostic_modes; do
    if [ "$open_calls" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
    if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
    if [ "$part" = readers ]; then roots=mehfn.readers.$reader_symbol; fi
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze,provider.MapNew,provider.MapRetain,provider.MapRelease,provider.MapSet,provider.MapGet,provider.MapDelete,provider.MapLen,provider.MapIter,provider.MapTeardownFinish,provider.SetNew,provider.SetRetain,provider.SetRelease,provider.SetAdd,provider.SetHas,provider.SetDelete,provider.SetLen,provider.SetIter; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.StrAppend,provider.StrPrepend,provider.StrSlice,provider.StrByte,provider.StrBytes,provider.StrFromBytes,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze,provider.MapNew,provider.MapRetain,provider.MapRelease,provider.MapSet,provider.MapGet,provider.MapDelete,provider.MapLen,provider.MapIter,provider.MapTeardownFinish,provider.SetNew,provider.SetRetain,provider.SetRelease,provider.SetAdd,provider.SetHas,provider.SetDelete,provider.SetLen,provider.SetIter; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do

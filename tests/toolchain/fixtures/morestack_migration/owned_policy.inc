@@ -18,7 +18,7 @@ extern void owned_leak_register(uintptr_t,int64_t,int64_t) __asm__("mehfn.leakRe
 extern int32_t owned_compare(uint64_t,uint64_t) __asm__("provider.StrCmp");
 extern void owned_set_args(int64_t,uintptr_t) __asm__("provider.RuntimeSetArgs");
 #endif
-uintptr_t owned_argv_sp,owned_argv_calls;
+uintptr_t owned_argv_sp,owned_argv_calls,owned_string_sp;
 static const char *owned_argv_values[]={"compiler","a","bbb","ccccccccc","dd","eeeee",NULL};
 static uintptr_t owned_coro[(OWNED_CLEANUP_OFFSET+15)/8];
 static uintptr_t owned_exec[(OWNED_EXEC_SIZE+7)/8];
@@ -75,9 +75,10 @@ uintptr_t meh_tls_coro_get(void) { (void)meh_stack_limit(); return (uintptr_t)ow
 uintptr_t owned_alloc(uint64_t size) __asm__("mehfn.runtimeRawAlloc");
 uintptr_t owned_alloc(uint64_t size) {
  uintptr_t sp; __asm__ volatile("mov %%rsp,%0" : "=r"(sp));
- if(owned_argv_sp && (sp>owned_argv_sp || owned_argv_sp-sp>768)) {
-  fprintf(stderr,"argv provider stack: entry=%llx allocator=%llx bytes=%lld\n",(unsigned long long)owned_argv_sp,(unsigned long long)sp,(long long)(owned_argv_sp-sp));
-  fail("argv provider exceeds callback frame margin");
+ uintptr_t entry=owned_string_sp ? owned_string_sp : owned_argv_sp;
+ if(entry && (sp>entry || entry-sp>768)) {
+  fprintf(stderr,"provider stack: entry=%llx allocator=%llx bytes=%lld\n",(unsigned long long)entry,(unsigned long long)sp,(long long)(entry-sp));
+  fail("provider exceeds callback frame margin");
  }
  if (owned_count==8192) fail("owned allocation tracking capacity");
  void *p=malloc(size ? size : 1); if (!p) fail("owned allocation");
@@ -200,7 +201,7 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
  unsigned i=owned_index(address);
  int string=0;
  int byte_storage=0;
-#ifdef OWNED_BUFFER_CONTROL
+#if defined(OWNED_BUFFER_CONTROL) || defined(OWNED_STRING_CONTROL)
  if(kind==1 && owned_sizes[i]==16) {
   uint32_t refs; uintptr_t items;
   memcpy(&refs,(void *)(uintptr_t)address,4); memcpy(&items,(void *)(uintptr_t)(address+8),8);
@@ -210,13 +211,25 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
 #endif
  if(kind==0 && owned_sizes[i]==32) {
   struct owned_string *s=(void *)(uintptr_t)address;
+#ifdef OWNED_STRING_CONTROL
+  if(address==owned_string_address) string=size==56+s->capacity;
+  else {
+   uintptr_t base; memcpy(&base,(void *)(s->data-8),8);
+   unsigned storage=owned_index(base);
+   string=size==32+(int64_t)owned_sizes[storage];
+  }
+#else
   string=size==56+s->capacity;
+#endif
   if(address!=owned_string_address) {
    int matched=0;
    for(unsigned a=1;a<6;++a) if(s->length==(int64_t)strlen(owned_argv_values[a]) &&
        !memcmp((void *)s->data,owned_argv_values[a],(size_t)s->length)) matched=1;
 #ifdef OWNED_GLOBAL_CONTROL
    if(s->length==12 && !memcmp((void *)s->data,"globalglobal",12)) matched=1;
+#endif
+#ifdef OWNED_STRING_CONTROL
+   matched=1; /* Source and C payload controls verify arbitrary binary strings. */
 #endif
    if(!matched || s->refs!=1 || s->capacity<s->length+1) fail("argv string layout or copied payload");
   }
@@ -232,6 +245,14 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
     ))))
   fail("duplicate or malformed leak registration");
  owned_registered[i]=1;
+}
+void leakResize(uint64_t address,int64_t size) {
+ unsigned i=owned_index(address);
+ if(!owned_registered[i] || owned_sizes[i]!=sizeof(struct owned_string)) fail("resize of untracked string");
+ struct owned_string *s=(void *)(uintptr_t)address;
+ uintptr_t base; memcpy(&base,(void *)(s->data-8),8);
+ unsigned storage=owned_index(base);
+ if(size!=32+(int64_t)owned_sizes[storage]) fail("resized string allocation size");
 }
 void leakUnregister(uint64_t address) {
  unsigned i=owned_index(address);
@@ -256,6 +277,7 @@ void owned_weak(uintptr_t address) __asm__("mehfn.weakNil");
 void owned_weak(uintptr_t address) { (void)address; }
 void owned_nil(uint64_t file,int64_t line) __asm__("mehfn.nilDeref");
 void owned_nil(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected nil"); }
+void strBounds(uint64_t value,int64_t index) { (void)value; (void)index; fail("unexpected string bounds failure"); }
 void owned_bounds(uint64_t list,int64_t index) __asm__("mehfn.listBounds");
 void owned_bounds(uint64_t list,int64_t index) { (void)list; (void)index; fail("unexpected list bounds"); }
 void unavailable_callback(uint64_t value) { (void)value; fail("unsupported runtime callback used"); }
