@@ -15,6 +15,9 @@ extern void run_environment(void);
 void output_environment(void);
 extern void run_registry(void);
 void output_registry(void);
+extern void run_time(void);
+void output_time(void);
+static int64_t output_time_syscall(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 extern void source_write(int64_t,uint64_t,int64_t) __asm__("mehfn.runtimeWriteLiteral");
 extern void leak_enable(void) __asm__("mehfn.leakEnable");
 extern void environment_shutdown(void) __asm__("mehfn.runtimeEnvShutdown");
@@ -95,9 +98,9 @@ int main(void) {
  const char *no_color[]={"NO_COLOR=1",NULL}; environment_set((uintptr_t)no_color);
  if(output_ansi(1) || output_ansi(2)) fail("NO_COLOR terminal query");
  environment_set(0); environment_shutdown(); check_empty();
- unsigned moving_start=0,mode_start=0,mode_end=9;
+ unsigned moving_start=0,mode_start=0,mode_end=10;
 #ifdef OUTPUT_BAD_ENTRY
- moving_start=1; mode_start=OUTPUT_BAD_ENTRY>=7 ? 8 : (OUTPUT_BAD_ENTRY==6 ? 7 : (OUTPUT_BAD_ENTRY==5 ? 6 : (OUTPUT_BAD_ENTRY==4 ? 4 : 0))); mode_end=mode_start+1;
+ moving_start=1; mode_start=OUTPUT_BAD_ENTRY>=8 ? 9 : (OUTPUT_BAD_ENTRY==7 ? 8 : (OUTPUT_BAD_ENTRY==6 ? 7 : (OUTPUT_BAD_ENTRY==5 ? 6 : (OUTPUT_BAD_ENTRY==4 ? 4 : 0)))); mode_end=mode_start+1;
 #elif defined(OUTPUT_RETURNING_EXIT)
  mode_start=4; mode_end=5;
 #endif
@@ -125,7 +128,8 @@ int main(void) {
    else if(mode==5) { if(moving) run_c_renderer(); else output_c_renderer(); }
    else if(mode==6) { if(moving) run_arguments(); else output_arguments(); }
    else if(mode==7) { if(moving) run_environment(); else output_environment(); }
-   else { if(moving) run_registry(); else output_registry(); }
+   else if(mode==8) { if(moving) run_registry(); else output_registry(); }
+   else { if(moving) run_time(); else output_time(); }
    limit=0; output_current=0;
    environment_shutdown();
    check_empty();
