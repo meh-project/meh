@@ -1,0 +1,812 @@
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	fn genMultiAssign(n:syntax.Node)
+	{
+		if len(n.parts) == 1
+		{
+			values = AssignmentValues(n)
+			flat = len(values) > 0
+			for value = values { if self.inferExprType(value).kind == TK.Tuple { flat = false } }
+			if flat
+			{
+				assignment = new syntax.Node(syntax.N.MultiAssign)
+				assignment.source = n.source; assignment.line = n.line
+				assignment.extra = n.extra
+				for value = values { append(assignment.parts, value) }
+				self.genMultiAssign(assignment)
+				ret
+			}
+		}
+		if len(n.parts) == 1 and (n.parts[0].kind == syntax.N.Tuple or n.parts[0].kind == syntax.N.Name)
+		{
+			result = self.genExpr(n.parts[0])
+			resultTypes = new([]SType)
+			if result.typ.kind == TK.Tuple
+			{
+				resultTypes = self.tupleElementTypes(result.typ)
+			}
+			if len(resultTypes) > 0
+			{
+				self.genMultiAssignResults(n, result, self.llvmType(result.typ), resultTypes)
+				ret
+			}
+		}
+		// v, ok = m[k] : a comma-ok map read.
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Index
+		{
+			obj = self.genExpr(n.parts[0].parts[0])
+			if obj.typ.kind == TK.Map
+			{
+				self.ownCollectionReceiver(obj)
+				key = self.genExpr(n.parts[0].parts[1])
+				keyT = self.typeFromTypeName(mapKeyType(obj.typ))
+				if keyT.kind == TK.Float { key = self.coerceTo(key, keyT) }
+				storedT = self.typeFromTypeName(mapValueType(obj.typ))
+				valueT = storedT
+				keySlot = self.temp()
+				self.emit("  " + keySlot + " = alloca " + self.llvmType(keyT) + ", align 8")
+				self.emit("  store " + self.llvmType(keyT) + " " + key.value + ", ptr " + keySlot + ", align 8")
+				valueSlot = self.temp()
+				self.emit("  " + valueSlot + " = alloca " + self.llvmType(storedT) + ", align 8")
+				found = self.temp()
+				ma = self.temp()
+				self.emit("  " + ma + " = ptrtoint ptr " + obj.value + " to i64")
+				ka = self.temp()
+				self.emit("  " + ka + " = ptrtoint ptr " + keySlot + " to i64")
+				va = self.temp()
+				self.emit("  " + va + " = ptrtoint ptr " + valueSlot + " to i64")
+				self.emit("  " + found + " = call i64 @mehfn.mapGet(i64 " + ma + ", i64 " + ka + ", i64 " + va + ")")
+				// meh_map_get borrows the key, so an owned key temporary must
+				// release its construction reference here.
+				if key.owned and self.isRefCounted(keyT)
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + key.value + " to i64")
+					self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+				}
+				v = self.temp()
+				self.emit("  " + v + " = load " + self.llvmType(storedT) + ", ptr " + valueSlot + ", align 8")
+				if n.parts[0].text2 != ""
+				{
+					asserted = self.typeFromTypeName(n.parts[0].text2)
+					itab = self.temp()
+					self.emit("  " + itab + " = extractvalue %meh.iface " + v + ", 1")
+					matches = self.anyTypeMatches(itab, asserted)
+					foundOK = self.temp()
+					self.emit("  " + foundOK + " = icmp ne i64 " + found + ", 0")
+					both = self.temp()
+					self.emit("  " + both + " = and i1 " + foundOK + ", " + matches)
+					data = self.temp()
+					self.emit("  " + data + " = extractvalue %meh.iface " + v + ", 0")
+					box = self.temp()
+					self.emit("  " + box + " = ptrtoint ptr " + data + " to i64")
+					payload = self.temp()
+					self.emit("  " + payload + " = call i64 @mehfn.anyBoxPayload(i64 " + box + ")")
+					payloadPtr = self.temp()
+					self.emit("  " + payloadPtr + " = inttoptr i64 " + payload + " to ptr")
+					zeroSlot = self.temp()
+					self.emit("  " + zeroSlot + " = alloca " + self.llvmType(asserted) + ", align 8")
+					self.emit("  store " + self.zeroValue(asserted) + ", ptr " + zeroSlot + ", align 8")
+					safePayload = self.temp()
+					self.emit("  " + safePayload + " = select i1 " + both + ", ptr " + payloadPtr + ", ptr " + zeroSlot)
+					loaded = self.temp()
+					self.emit("  " + loaded + " = load " + self.llvmType(asserted) + ", ptr " + safePayload + ", align 8")
+					assertedResult = self.temp()
+					self.emit("  " + assertedResult + " = select i1 " + both + ", " + self.llvmType(asserted) + " " + loaded + ", " + self.zeroValue(asserted))
+					if self.isValueStruct(asserted) and n.extra[0].text != "_" { assertedResult = self.copyAssertedStruct(assertedResult, both, asserted) }
+					v = assertedResult
+					valueT = asserted
+					found = both
+				}
+				// meh_map_get borrows the value (the map owns it); a refcounted
+				// or interface value must be retained so the receiving variable
+				// owns the reference. Strings are retained by the per-name
+				// store below, so only the other refcounted types need it here.
+				// A discarded result borrows the map's value and needs no copy.
+				if n.extra[0].text != "_" and n.parts[0].text2 == "" and self.isValueStruct(valueT) { v = self.copyMapRecord(v, valueT.name) }
+				if n.extra[0].text != "_" and self.isManagedTuple(valueT) { v = self.secureManagedTuple(v, valueT) }
+				if n.extra[0].text != "_" and valueT.kind != TK.Str and (self.isRefCounted(valueT) or valueT.kind == TK.Interface)
+				{
+					self.emitManagedRetain(v, valueT)
+				}
+				ok = self.temp()
+				if n.parts[0].text2 != ""
+				{
+					self.emit("  " + ok + " = or i1 " + found + ", false")
+				}
+				else
+				{
+					self.emit("  " + ok + " = icmp ne i64 " + found + ", 0")
+				}
+				// Store each name. The first is the value, the second the ok
+				// flag; _ names are skipped.
+				for i = 0; i < len(n.extra); i += 1
+				{
+					name = n.extra[i].text
+					if name == "_"
+					{
+						continue
+					}
+					vt = valueT
+					rv = v
+					if i > 0
+					{
+						vt = makeType(TK.Bool)
+						rv = ok
+					}
+					if i == 0 and valueT.kind == TK.Str
+					{
+						missed = self.temp()
+						if n.parts[0].text2 != ""
+						{
+							self.emit("  " + missed + " = xor i1 " + found + ", true")
+						}
+						else
+						{
+							self.emit("  " + missed + " = icmp eq i64 " + found + ", 0")
+						}
+						empty = self.stringLiteral("")
+						sel = self.temp()
+						self.emit("  " + sel + " = select i1 " + missed + ", ptr " + empty + ", ptr " + v)
+						rv = sel
+					}
+					if n.extra[i].boundGlobal != ""
+					{
+						value = new ExprValue(rv, vt)
+						value.owned = i == 0 and vt.kind != TK.Str and self.isTracked(vt)
+						self.storeGlobalValue(n.extra[i].boundGlobal, value)
+						continue
+					}
+					_, existing = self.slots[name]
+					slot = self.slot(name)
+					if !existing
+					{
+						slot = self.declareSlot(name)
+						self.emit("  " + slot + " = alloca " + self.llvmType(vt) + ", align 8")
+						self.storeZero(slot, vt)
+						self.slotTypes[name] = vt
+						if vt.kind == TK.Str
+						{
+							self.manageLocal(name)
+						}
+					}
+					if existing and isNumeric(vt)
+					{
+						coerced = self.coerceTo(new ExprValue(rv, vt), self.slotTypes[name])
+						rv = coerced.value
+						vt = self.slotTypes[name]
+					}
+					if vt.kind == TK.Str
+					{
+						ra = self.temp()
+						self.emit("  " + ra + " = ptrtoint ptr " + rv + " to i64")
+						self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+						old = self.temp()
+						self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+						self.emit("  store ptr " + rv + ", ptr " + slot + ", align 8")
+						ra = self.temp()
+						self.emit("  " + ra + " = ptrtoint ptr " + old + " to i64")
+						self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+					}
+					else if self.isManagedTuple(vt)
+					{
+						// The map read secured every lane above. Transfer those
+						// references to the slot and release its previous tuple.
+						value = new ExprValue(rv, vt)
+						value.owned = true
+						borrowed = existing and self.paramSlots[name] and !self.slotOwned(name)
+						self.storeScalarTuple(slot, vt, value, borrowed)
+						if !existing { self.manageLocal(name) }
+						else if borrowed { self.manageParameter(name) }
+					}
+					else if self.isRefCounted(vt) or vt.kind == TK.Interface or self.isValueStruct(vt)
+					{
+						// The value was retained above (or by the string store);
+						// the slot now owns it, so release the previous slot
+						// value and manage the slot for end-of-scope release.
+						if !existing
+						{
+							self.manageLocal(name)
+						}
+						if vt.kind == TK.Interface
+						{
+							old = self.temp()
+							self.emit("  " + old + " = load %meh.iface, ptr " + slot + ", align 8")
+							self.emit("  store %meh.iface " + rv + ", ptr " + slot + ", align 8")
+							self.emitInterfaceRelease(old)
+						}
+						else
+						{
+							old = self.temp()
+							self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+							self.emit("  store ptr " + rv + ", ptr " + slot + ", align 8")
+							self.emitFieldRelease(old, vt)
+						}
+					}
+					else
+					{
+						self.emit("  store " + self.llvmType(vt) + " " + self.emitNarrowedInt(rv, vt) + ", ptr " + slot + ", align 8")
+					}
+				}
+				self.releaseOwnedTemp(obj)
+				ret
+			}
+		}
+		// a, b = new Cow(...) : a fallible init returns the object and the
+		// init error, one value per name.
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.New
+		{
+			self.genNewMultiAssign(n)
+			ret
+		}
+		// a, b = f() : the function returns a struct; extract per name.
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Call
+		{
+			self.genMultiCallAssign(n)
+			ret
+		}
+		// a, b = pkg.f() : a module-qualified call returning a struct.
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.MemberCall and len(n.parts[0].parts) > 0 and n.parts[0].parts[0].kind == syntax.N.Name and n.parts[0].parts[0].text != "build"
+		{
+			call = n.parts[0]
+			pkg = call.parts[0].text
+			moduleCallKey = pkg + "." + call.text
+			_, mHas = self.functions[moduleCallKey]
+			owner = self.intrinsicModules[call.text]
+			shadowed = self.slotTypes[pkg] != nil
+			if (mHas or owner == pkg) and !shadowed
+			{
+				plain = new syntax.Node(syntax.N.Call)
+				plain.text = moduleCallKey
+				plain.parts = call.extra
+				n.parts[0] = plain
+				self.genMultiCallAssign(n)
+				ret
+			}
+		}
+		// a, b = obj.f() : a method call (self or instance receiver) whose
+		// results lower to a struct aggregate, mirroring the module path.
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.MemberCall and len(n.parts[0].parts) > 0 and !(n.parts[0].parts[0].kind == syntax.N.Name and n.parts[0].parts[0].text == "build" and self.slotTypes["build"] == nil and self.varTypes["build"] == nil)
+		{
+			call = n.parts[0]
+			objProbe = self.objTypeOf(call.parts[0])
+			if objProbe.kind == TK.Struct
+			{
+				info, has = self.structs[objProbe.name]
+				if has
+				{
+					sig, hasM = info.methods[call.text]
+					if hasM and len(sig.resultNames) >= 2
+					{
+						self.genMultiMethodCallAssign(n, call, sig)
+						ret
+					}
+				}
+			}
+			else if objProbe.kind == TK.Interface
+			{
+				iface, hasIface = self.interfaces[objProbe.name]
+				if hasIface
+				{
+					sig, hasM = iface.methods[call.text]
+					if hasM and len(sig.resultNames) >= 2
+					{
+						self.genMultiMethodCallAssign(n, call, sig)
+						ret
+					}
+				}
+			}
+		}
+		// Function fields and indirect calls can also return an aggregate.
+		if len(n.parts) == 1 and (n.parts[0].kind == syntax.N.MemberCall or n.parts[0].kind == syntax.N.CallIndirect)
+		{
+			resultType = self.inferExprType(n.parts[0])
+			if resultType.kind == TK.Tuple
+			{
+				result = self.genExpr(n.parts[0])
+				self.genMultiAssignResults(n, result, self.llvmType(resultType), self.tupleElementTypes(resultType))
+				ret
+			}
+		}
+		// Evaluate every right-hand side first, so a swap (a, b = b, a) works.
+		values = new([]ExprValue)
+		for i = 0; i < len(n.parts); i += 1
+		{
+			value = self.genExpr(n.parts[i])
+			target = self.slotTypes[n.extra[i].text]
+			if n.extra[i].boundGlobal != "" { target = self.varTypes[n.extra[i].boundGlobal] }
+			if target == nil { target = self.varTypes[n.extra[i].text] }
+			if target != nil and target.kind == TK.Interface { value = self.coerceTo(value, target) }
+			// Secure every copy before any destination can release its old
+			// value. This also keeps swaps and repeated aliases independent.
+			if (self.currentOwnership != "manual" or n.extra[i].boundGlobal == "" and self.manualCompilerDestination(n.extra[i].text, value.typ)) and !value.owned
+			{
+				if self.isValueStruct(value.typ)
+				{
+					value = new ExprValue(self.copyStructValue(value.value, value.typ.name), value.typ)
+					value.owned = true
+				}
+				else if self.isManaged(value.typ)
+				{
+					self.emitManagedRetain(value.value, value.typ)
+					value.owned = true
+				}
+			}
+			// Later RHS evaluation or releasing an old destination can park.
+			// Keep each staged owner rooted until its destination accepts it.
+			self.rootCallValue(value)
+			append(values, value)
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			name = n.extra[i].text
+			if name == "_"
+			{
+				self.releaseOwnedTemp(values[i])
+				continue
+			}
+			value = values[i]
+			if n.extra[i].boundGlobal != ""
+			{
+				self.storeGlobalValue(n.extra[i].boundGlobal, value)
+				continue
+			}
+			_, existing = self.slots[name]
+			vt = value.typ
+			if existing
+			{
+				vt = self.slotTypes[name]
+			}
+			global = self.varGlobals[name]
+			isGlobal = !existing and global != ""
+			slot = ""
+			if isGlobal { vt = self.varTypes[name]; slot = global }
+			else { slot = self.slot(name) }
+			if !existing and !isGlobal
+			{
+				slot = self.declareSlot(name)
+				self.emit("  " + slot + " = alloca " + self.llvmType(vt) + ", align 8")
+				self.storeZero(slot, vt)
+				self.slotTypes[name] = vt
+				if self.isTracked(vt)
+				{
+					self.manageLocal(name)
+				}
+			}
+			if isNumeric(value.typ) and isNumeric(vt)
+			{
+				value.value = self.emitNarrowedInt(value.value, value.typ)
+				value = self.coerceTo(value, vt)
+			}
+			if (self.currentOwnership != "manual" or self.ownsManualCompilerBinding(name)) and self.isTracked(vt)
+			{
+				borrowed = existing and self.paramSlots[name] and !self.slotOwned(name)
+				old = self.temp()
+				self.emit("  " + old + " = load " + self.llvmType(vt) + ", ptr " + slot + ", align 8")
+				self.emit("  store " + self.llvmType(vt) + " " + value.value + ", ptr " + slot + ", align 8")
+				self.forgetCancellationOwner(value.cancellationSlot)
+				if borrowed { self.manageParameter(name) }
+				else if self.ownsManualCompilerBinding(name) { self.emitCompilerOwnedRelease(old, vt) }
+				else { self.emitFieldRelease(old, vt) }
+			}
+			else
+			{
+				self.emit("  store " + self.llvmType(vt) + " " + self.emitNarrowedInt(value.value, vt) + ", ptr " + slot + ", align 8")
+				self.forgetCancellationOwner(value.cancellationSlot)
+			}
+		}
+	}
+
+	fn genMultiCallAssign(n:syntax.Node)
+	{
+		call = n.parts[0]
+		// Calling a function-typed variable: dispatch and split the aggregate.
+		vt = self.slotTypes[call.text]
+		if vt != nil and syntax.StrHasPrefix(vt.name, "fn:")
+		{
+			self.genFnVarMultiAssign(n, vt)
+			ret
+		}
+		sig, hasSig = self.functions[call.text]
+		spec = self.findSpec(call.text)
+		result = self.genCall(call)
+		hasMulti = false
+		if rawLaneChecked(call.text)
+		{
+			hasMulti = true
+		}
+		else if call.text == "rawSvc"
+		{
+			hasMulti = true
+		}
+		else if hasSig and len(sig.resultNames) >= 2
+		{
+			hasMulti = true
+		}
+		else if spec != nil and len(spec.results) >= 2
+		{
+			hasMulti = true
+		}
+		if !hasMulti
+		{
+			ret
+		}
+		structType = ""
+		resultTypes = new([]SType)
+		if rawLaneChecked(call.text)
+		{
+			structType = "{ i64, i1 }"
+			append(resultTypes, self.typeFromTypeName("uint64"))
+			append(resultTypes, self.typeFromTypeName("bool"))
+		}
+		else if call.text == "rawSvc"
+		{
+			structType = "{ i64, i64 }"
+			append(resultTypes, self.typeFromTypeName("uint64"))
+			append(resultTypes, self.typeFromTypeName("uint64"))
+		}
+		else if hasSig
+		{
+			structType = self.fnResultType(sig)
+			for i = 0; i < len(sig.resultNames); i += 1
+			{
+				append(resultTypes, self.typeFromTypeName(sig.resultNames[i]))
+			}
+		}
+		else
+		{
+			structType = self.fnResultTypeFromNames(spec.results)
+			for i = 0; i < len(spec.results); i += 1
+			{
+				append(resultTypes, self.typeFromTypeName(spec.results[i]))
+			}
+		}
+		self.genMultiAssignResults(n, result, structType, resultTypes)
+	}
+
+	// multiCallValue emits a call that returns several values and returns its
+	// aggregate value with the aggregate type and the field types.
+	fn multiCallValue(call:syntax.Node) ExprValue, string, []SType
+	{
+		if call.kind == syntax.N.Group and len(call.parts) == 1 { ret self.multiCallValue(call.parts[0]) }
+		structType = ""
+		resultTypes = new([]SType)
+		resultType = self.inferExprType(call)
+		if call.kind == syntax.N.Call
+		{
+			functionType = self.slotTypes[call.text]
+			if functionType != nil { resultType = self.inferFnResultType(functionType) }
+		}
+		if resultType.kind == TK.Tuple
+		{
+			ret self.genExpr(call), self.llvmType(resultType), self.tupleElementTypes(resultType)
+		}
+		if call.kind == syntax.N.Call
+		{
+			sig, hasSig = self.functions[call.text]
+			if !hasSig
+			{
+				ret self.genCall(call), "", resultTypes
+			}
+			structType = self.fnResultType(sig)
+			for i = 0; i < len(sig.resultNames); i += 1
+			{
+				append(resultTypes, self.typeFromTypeName(sig.resultNames[i]))
+			}
+			ret self.genCall(call), structType, resultTypes
+		}
+		if call.kind == syntax.N.MemberCall and len(call.parts) > 0 and call.parts[0].kind == syntax.N.Name and self.slotTypes[call.parts[0].text] == nil
+		{
+			key = call.parts[0].text + "." + call.text
+			sig, hasSig = self.functions[key]
+			if hasSig
+			{
+				structType = self.fnResultType(sig)
+				for i = 0; i < len(sig.resultNames); i += 1
+				{
+					append(resultTypes, self.typeFromTypeName(sig.resultNames[i]))
+				}
+				plain = new syntax.Node(syntax.N.Call)
+				plain.text = key
+				plain.parts = call.extra
+				ret self.genCall(plain), structType, resultTypes
+			}
+		}
+		if call.kind == syntax.N.MemberCall and len(call.parts) > 0
+		{
+			objProbe = self.objTypeOf(call.parts[0])
+			sig:FnSig = nil
+			if objProbe.kind == TK.Struct
+			{
+				info, has = self.structs[objProbe.name]
+				if has
+				{
+					method, hasM = info.methods[call.text]
+					if hasM { sig = method }
+				}
+			}
+			else if objProbe.kind == TK.Interface
+			{
+				iface, hasIface = self.interfaces[objProbe.name]
+				if hasIface
+				{
+					method, hasM = iface.methods[call.text]
+					if hasM { sig = method }
+				}
+			}
+			if sig != nil
+			{
+				structType = self.fnResultType(sig)
+				for i = 0; i < len(sig.resultNames); i += 1
+				{
+					append(resultTypes, self.typeFromTypeName(sig.resultNames[i]))
+				}
+				ret self.genMemberCall(call), structType, resultTypes
+			}
+		}
+		ret self.genCall(call), "", resultTypes
+	}
+
+	// genMultiReturn emits `ret f()` for a call whose results are forwarded as
+	// the function's own results, transferring ownership to the caller.
+	fn genMultiReturn(call:syntax.Node)
+	{
+		result, structType, resultTypes = self.multiCallValue(call)
+		result = self.restoreForwardedBorrowedResults(result)
+		if structType != "" and structType == self.currentRetType and !self.hasBasicRecordResults(self.current)
+		{
+			self.emitDefers()
+			if self.scopedCoro { self.scopePopTo() }
+			self.releaseManaged()
+			self.endPools()
+			self.emit("  ret " + self.currentRetType + " " + result.value)
+			self.terminated = true
+			ret
+		}
+		agg = ""
+		for i = 0; i < len(self.currentResults); i += 1
+		{
+			rt = self.typeFromTypeName(self.currentResults[i])
+			field = self.temp()
+			self.emit("  " + field + " = extractvalue " + structType + " " + result.value + ", " + i.str())
+			v = new ExprValue(field, resultTypes[i])
+			v.owned = true
+			v = self.coerceTo(v, rt)
+			v.value = self.emitNarrowedInt(v.value, rt)
+			vt = v.value
+			if v.typ.kind == TK.Nil
+			{
+				vt = "null"
+			}
+			next = self.temp()
+			base = "undef"
+			if agg != ""
+			{
+				base = agg
+			}
+			vt = self.basicReturnRecord(vt,i)
+			self.emit("  " + next + " = insertvalue " + self.currentRetType + " " + base + ", " + self.llvmType(rt) + " " + vt + ", " + i.str())
+			agg = next
+		}
+		self.emitDefers()
+		if self.scopedCoro { self.scopePopTo() }
+		self.releaseManaged()
+		self.endPools()
+		self.emit("  ret " + self.currentRetType + " " + agg)
+		self.terminated = true
+	}
+
+	// genNewMultiAssign emits `a, b = new Cow(...)`: a fallible init returns
+	// the object and its error, one value per name. `_` names release the
+	// value; fresh slots are tracked like the single-assign path.
+	fn genNewMultiAssign(n:syntax.Node)
+	{
+		values = self.genNewValues(n.parts[0])
+		for i = 0; i < len(n.extra); i += 1
+		{
+			name = n.extra[i].text
+			if i >= len(values)
+			{
+				break
+			}
+			vt = values[i].typ
+			value = values[i]
+			if name == "_"
+			{
+				if self.isTracked(vt)
+				{
+					self.emitFieldRelease(value.value, vt)
+				}
+				continue
+			}
+			if n.extra[i].boundGlobal != ""
+			{
+				self.storeGlobalValue(n.extra[i].boundGlobal, value)
+				continue
+			}
+			_, existing = self.slots[name]
+			slot = self.slot(name)
+			if !existing
+			{
+				slot = self.declareSlot(name)
+				self.emit("  " + slot + " = alloca " + self.llvmType(vt) + ", align 8")
+				self.storeZero(slot, vt)
+				self.slotTypes[name] = vt
+				if self.isTracked(vt)
+				{
+					self.manageLocal(name)
+				}
+			}
+			if vt.kind == TK.Str
+			{
+				if !value.owned
+				{
+					ra = self.temp()
+					self.emit("  " + ra + " = ptrtoint ptr " + value.value + " to i64")
+					self.emit("  call void @mehfn.strRetain(i64 " + ra + ")")
+				}
+				old = self.temp()
+				self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+				self.emit("  store ptr " + value.value + ", ptr " + slot + ", align 8")
+				ra = self.temp()
+				self.emit("  " + ra + " = ptrtoint ptr " + old + " to i64")
+				self.emit("  call void @mehfn.strRelease(i64 " + ra + ")")
+			}
+			else if self.isTracked(vt)
+			{
+				if !value.owned
+				{
+					self.emitManagedRetain(value.value, vt)
+				}
+				old = self.temp()
+				self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+				self.emit("  store ptr " + value.value + ", ptr " + slot + ", align 8")
+				self.emitFieldRelease(old, vt)
+			}
+			else
+			{
+				self.emit("  store " + self.llvmType(vt) + " " + self.emitNarrowedInt(value.value, vt) + ", ptr " + slot + ", align 8")
+			}
+		}
+	}
+
+	// genMultiAssignResults stores the fields of a multi-value aggregate into
+	// the multi-assign target names, one field per name.
+	fn genMultiAssignResults(n:syntax.Node, result:ExprValue, structType:string, resultTypes:[]SType)
+	{
+		// A tuple name borrows its lanes. Secure every lane before destination
+		// replacement or discards can release an alias of the source.
+		if self.currentOwnership != "manual" and self.isManagedTuple(result.typ) and !result.owned
+		{
+			result.value = self.secureManagedTuple(result.value, result.typ)
+			result.owned = true
+		}
+		// A manual invocation formal owns its call hold even when other manual
+		// bindings are aliases. Secure replacements before releasing any target.
+		for i, target = n.extra
+		{
+			if i >= len(resultTypes) { break }
+			if target.text == "_" or target.boundGlobal != "" or !self.manualCompilerDestination(target.text, resultTypes[i]) { continue }
+			borrowed = !result.owned
+			if result.resultSignature != nil
+			{
+				borrowed = IrBorrowResultSourceAt(result.resultSignature, i) != "" and !self.ownsBorrowedResult(result, i)
+			}
+			if borrowed
+			{
+				field = self.temp()
+				self.emit("  " + field + " = extractvalue " + structType + " " + result.value + ", " + i.str())
+				self.emitManagedRetain(field, resultTypes[i])
+				self.markBorrowedResultOwned(result, i)
+			}
+		}
+		roots = self.rootOwnedResultFields(result, structType, resultTypes, result.resultSignature)
+		ownedErrors = false
+		if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Call
+		{
+			sig = self.functions[n.parts[0].text]
+			ownedErrors = sig != nil and sig.isExtern and len(sig.abiSymbol) == 0
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			name = n.extra[i].text
+			if name == "_"
+			{
+				self.unrootOwnedCallResultAt(roots, i)
+				if i < len(resultTypes) and self.ownsResultLane(result, result.resultSignature, i) and
+					(self.isTracked(resultTypes[i]) or ownedErrors and resultTypes[i].kind == TK.Err) and
+					(self.currentOwnership != "manual" or self.manualImplicitType(resultTypes[i]) or
+					resultTypes[i].kind == TK.Err or self.ownsBorrowedResult(result, i))
+				{
+					extracted = self.temp()
+					self.emit("  " + extracted + " = extractvalue " + structType + " " + result.value + ", " + i.str())
+					self.emitCompilerOwnedRelease(extracted, resultTypes[i])
+				}
+				continue
+			}
+			if i >= len(resultTypes)
+			{
+				break
+			}
+			vt = resultTypes[i]
+			if n.extra[i].boundGlobal != ""
+			{
+				extracted = self.temp()
+				self.emit("  " + extracted + " = extractvalue " + structType + " " + result.value + ", " + i.str())
+				value = new ExprValue(self.emitNarrowedInt(extracted, vt), vt)
+				value.owned = self.ownsResultLane(result, result.resultSignature, i)
+				if i < len(roots) and roots[i] != nil { value.cancellationSlot = roots[i].cancellationSlot }
+				self.storeGlobalValue(n.extra[i].boundGlobal, value)
+				self.unrootOwnedCallResultAt(roots, i)
+				continue
+			}
+			_, existing = self.slots[name]
+			slot = self.slot(name)
+			if !existing
+			{
+				slot = self.declareSlot(name)
+				self.emit("  " + slot + " = alloca " + self.llvmType(vt) + ", align 8")
+				self.storeZero(slot, vt)
+				self.slotTypes[name] = vt
+				if self.isTracked(vt)
+				{
+					self.manageLocal(name)
+				}
+			}
+			extracted = self.temp()
+			self.emit("  " + extracted + " = extractvalue " + structType + " " + result.value + ", " + i.str())
+			if existing and isNumeric(vt)
+			{
+				// Preserve the source lane's width before widening its type.
+				extracted = self.emitNarrowedInt(extracted, vt)
+				coerced = self.coerceTo(new ExprValue(extracted, vt), self.slotTypes[name])
+				extracted = coerced.value
+				vt = self.slotTypes[name]
+			}
+			if self.isTracked(vt)
+			{
+				if existing and self.paramSlots[name] and !self.slotOwned(name)
+				{
+					// Reassigning a borrowed parameter: the stored result is
+					// owned by this function, so the caller's old value must
+					// not be released and the slot is released at function end.
+					self.emit("  store " + self.llvmType(vt) + " " + extracted + ", ptr " + slot + ", align 8")
+					self.manageParameter(name)
+					self.unrootOwnedCallResultAt(roots, i)
+				}
+				else
+				{
+					old = self.temp()
+					self.emit("  " + old + " = load " + self.llvmType(vt) + ", ptr " + slot + ", align 8")
+					self.emit("  store " + self.llvmType(vt) + " " + extracted + ", ptr " + slot + ", align 8")
+					self.unrootOwnedCallResultAt(roots, i)
+					if self.ownsManualCompilerBinding(name) { self.emitCompilerOwnedRelease(old, vt) }
+					else { self.emitFieldRelease(old, vt) }
+				}
+			}
+			else
+			{
+				self.emit("  store " + self.llvmType(vt) + " " + self.emitNarrowedInt(extracted, vt) + ", ptr " + slot + ", align 8")
+			}
+		}
+		self.unrootOwnedCallResults(roots)
+	}
+
+	// genMultiMethodCallAssign emits `a, b = obj.f()`: a method call whose
+	// results lower to a struct aggregate, split one field per name. The
+	// receiver is emitted by genMemberCall.
+	fn genMultiMethodCallAssign(n:syntax.Node, call:syntax.Node, sig:FnSig)
+	{
+		structType = self.fnResultTypeFromNames(sig.resultNames)
+		resultTypes = new([]SType)
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			append(resultTypes, self.typeFromTypeName(sig.resultNames[i]))
+		}
+		result = self.genMemberCall(call)
+		self.genMultiAssignResults(n, result, structType, resultTypes)
+	}
+}

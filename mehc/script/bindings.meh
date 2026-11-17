@@ -1,0 +1,278 @@
+@mod script
+@inc syntax
+
+extend class Engine
+{
+	fn fail(n:syntax.Node, message:string)
+	{
+		if len(self.error) > 0 { ret }
+		where = n.source
+		if len(where) == 0 { where = self.analyser.primaryPath }
+		if n.line > 0 { self.error = where + ":" + n.line.str() + ":1: error: " + message } else { self.error = where + ": script: " + message }
+	}
+
+	fn push()
+	{
+		append(self.frames, new(map[string]Value))
+	}
+
+	// Calls share programme globals but cannot read or assign caller locals.
+	fn enterFunction() []map[string]Value
+	{
+		caller = self.frames
+		self.frames = new([]map[string]Value)
+		if len(caller) > 0 { append(self.frames, caller[0]) }
+		self.push()
+		ret caller
+	}
+
+	fn pop()
+	{
+		if len(self.frames) == 0 { ret }
+		kept = new([]map[string]Value)
+		for i = 0; i < len(self.frames) - 1; i += 1
+		{
+			append(kept, self.frames[i])
+		}
+		self.frames = kept
+	}
+
+	fn currentModule() string
+	{
+		if len(self.modules) == 0 { ret "main" }
+		ret self.modules[len(self.modules) - 1]
+	}
+
+	fn pushModule(module:string)
+	{
+		if len(module) == 0 { module = "main" }
+		append(self.modules, module)
+	}
+
+	fn popModule()
+	{
+		if len(self.modules) <= 1 { ret }
+		self.modules = self.modules[0:len(self.modules) - 1]
+	}
+
+	fn put(name:string, value:Value)
+	{
+		if len(self.frames) == 0 { self.push() }
+		self.frames[len(self.frames) - 1][name] = self.copyValue(value)
+	}
+
+	fn set(name:string, value:Value) bool
+	{
+		for i = len(self.frames) - 1; i >= 0; i -= 1
+		{
+			_, ok = self.frames[i][name]
+			if ok { self.storeFrameValue(self.frames[i], name, value); ret true }
+		}
+		ret false
+	}
+
+	fn storeFrameValue(frame:map[string]Value, name:string, value:Value)
+	{
+		stored = frame[name]
+		if stored != nil and stored.kind == "binding" { stored.list[0] = self.copyValue(value) }
+		else { frame[name] = self.copyValue(value) }
+	}
+
+	fn get(n:syntax.Node) Value
+	{
+		if n.boundGlobal != "" { ret self.boundGlobalValue(n) }
+		value, found = self.lookup(n.text)
+		if found { ret value }
+		self.fail(n, "unknown script value '" + n.text + "'")
+		ret new Value
+	}
+
+	fn boundGlobalValue(n:syntax.Node) Value
+	{
+		if len(self.frames) == 0 { self.fail(n, "global storage is unavailable"); ret new Value }
+		key = n.boundGlobal
+		value, found = self.frames[0][key]
+		if found { if value.kind == "binding" { ret value.list[0] }; ret value }
+		declaration = self.analyser.globalNodes[key]
+		if declaration == nil { self.fail(n, "unknown script global '" + key + "'"); ret new Value }
+		if self.resolvingGlobals[key]
+		{
+			self.fail(declaration, "cyclic script global initializer '" + key + "'")
+			ret new Value
+		}
+		self.resolvingGlobals[key] = true
+		frames = self.frames
+		self.frames = new([]map[string]Value)
+		append(self.frames, frames[0])
+		self.pushModule(self.analyser.globalModules[key])
+		if len(declaration.parts) > 0 { value = self.expr(declaration.parts[0]) }
+		else
+		{
+			info = self.analyser.globals[key]
+			if info != nil and info.typ.nullable { value = new Value }
+			else { value = self.zeroValue(declaration.text2) }
+		}
+		self.popModule()
+		self.frames = frames
+		self.resolvingGlobals[key] = false
+		if len(self.error) > 0 { ret new Value }
+		self.frames[0][key] = self.copyValue(value)
+		ret self.frames[0][key]
+	}
+
+	fn setBoundGlobal(n:syntax.Node, value:Value)
+	{
+		if len(self.frames) > 0
+		{
+			_, found = self.frames[0][n.boundGlobal]
+			if !found and self.analyser.globalNodes[n.boundGlobal] != nil
+			{
+				self.boundGlobalValue(n)
+				if len(self.error) > 0 { ret }
+				found = true
+			}
+			if found { self.storeFrameValue(self.frames[0], n.boundGlobal, value); ret }
+		}
+		self.fail(n, "assignment to unknown script global '" + n.boundGlobal + "'")
+	}
+
+	fn frameValue(name:string) Value, bool
+	{
+		for i = len(self.frames) - 1; i >= 0; i -= 1
+		{
+			v, ok = self.frames[i][name]
+			if ok { if v.kind == "binding" { ret v.list[0], true }; ret v, true }
+		}
+		ret new Value, false
+	}
+
+	fn lookup(name:string) Value, bool
+	{
+		value, local = self.frameValue(name)
+		if local { ret value, true }
+		key = self.analyser.constantKey(name, self.currentModule())
+		if self.analyser.constNodes[key] != nil { ret self.constantValue(key), true }
+		_, known = self.analyser.functions[name]
+		if known { ret self.functionValue(self.canonicalFunction(name, self.currentModule())), true }
+		ret new Value, false
+	}
+
+	// Resolve dependencies in the declaring module, without caller locals.
+	// Cache by analyser key so colliding names in different modules stay distinct.
+	fn constantValue(key:string) Value
+	{
+		value, found = self.constants[key]
+		if found { ret value }
+		declaration = self.analyser.constNodes[key]
+		if self.resolvingConstants[key]
+		{
+			self.fail(declaration, "cyclic script constant '" + key + "'")
+			ret new Value
+		}
+		if len(declaration.parts) != 1
+		{
+			self.fail(declaration, "invalid script constant '" + key + "'")
+			ret new Value
+		}
+		self.resolvingConstants[key] = true
+		frames = self.frames
+		self.frames = new([]map[string]Value)
+		self.pushModule(self.analyser.constModules[key])
+		value = self.expr(declaration.parts[0])
+		self.popModule()
+		self.frames = frames
+		self.resolvingConstants[key] = false
+		if len(self.error) == 0 { self.constants[key] = value }
+		ret value
+	}
+
+	fn functionValue(name:string) Value
+	{
+		v = new Value
+		v.kind = "function"
+		v.functionName = name
+		v.functionParams = new([]string)
+		v.captures = new(map[string]Value)
+		ret v
+	}
+
+	fn lambdaValue(n:syntax.Node) Value
+	{
+		v = new Value
+		v.kind = "function"
+		v.functionBody = n.tail
+		v.functionParams = new([]string)
+		v.captures = new(map[string]Value)
+		for parameter = n.extra { append(v.functionParams, parameter.text) }
+		self.captureValues(n.tail, v.captures)
+		ret v
+	}
+
+	fn captureValues(nodes:[]syntax.Node, captures:map[string]Value)
+	{
+		names = new([]string)
+		seen = new(map[string]bool)
+		self.captureNames(nodes, names, seen)
+		for name = names
+		{
+			value, found = self.lookup(name)
+			if found { captures[name] = self.copyValue(value) }
+		}
+	}
+
+	fn captureNames(nodes:[]syntax.Node, names:[]string, seen:map[string]bool)
+	{
+		for n = nodes
+		{
+			if n.kind == syntax.N.Type or n.kind == syntax.N.Param or n.kind == syntax.N.Field or n.kind == syntax.N.Directive { continue }
+			if n.kind == syntax.N.Name
+			{
+				if n.boundGlobal != "" { continue }
+				_, local = self.frameValue(n.text)
+				if local
+				{
+					if !seen[n.text] { seen[n.text] = true; append(names, n.text) }
+				}
+				continue
+			}
+			// Calls store an unqualified callee name in text rather than in
+			// parts. A local function value therefore has to be captured too.
+			if n.kind == syntax.N.Call
+			{
+				if n.text != ""
+				{
+					value, local = self.frameValue(n.text)
+					if local and value.kind == "function" and !seen[n.text] { seen[n.text] = true; append(names, n.text) }
+				}
+			}
+			self.captureNames(n.parts, names, seen)
+			self.captureNames(n.extra, names, seen)
+			self.captureNames(n.more, names, seen)
+			self.captureNames(n.tail, names, seen)
+		}
+	}
+
+	fn invokeValue(value:Value, args:[]Value, argNodes:[]syntax.Node, site:syntax.Node) Value
+	{
+		if value.kind != "function"
+		{
+			self.fail(site, "attempt to call a non-function value")
+			ret new Value
+		}
+		if len(value.functionName) > 0 { ret self.invokeFunction(value.functionName, args, argNodes, site) }
+		caller = self.enterFunction()
+		for name, captured = value.captures { self.put(name, captured) }
+		append(self.deferred, new([]Deferred))
+		if len(value.functionParams) != len(args)
+		{
+			self.fail(site, "wrong number of function arguments")
+		}
+		for i = 0; i < len(value.functionParams) and i < len(args); i += 1 { self.put(value.functionParams[i], args[i]) }
+		flow = self.statements(value.functionBody)
+		self.runDeferred()
+		self.frames = caller
+		if len(flow.values) == 1 { ret flow.values[0] }
+		if len(flow.values) > 1 { ret self.tupleValue(flow.values) }
+		ret new Value
+	}
+}

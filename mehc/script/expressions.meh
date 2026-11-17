@@ -1,0 +1,307 @@
+@mod script
+@inc syntax
+@inc compiler
+@inc strings
+
+extend class Engine
+{
+	fn exprs(nodes:[]syntax.Node) []Value
+	{
+		out = new([]Value)
+		for i = 0; i < len(nodes); i += 1 { append(out, self.expr(nodes[i])) }
+		ret out
+	}
+
+	fn expr(n:syntax.Node) Value
+	{
+		if len(self.error) > 0 { ret new Value }
+		if n.boundGlobal != "" { ret self.boundGlobalValue(n) }
+		if len(n.boundConstant) > 0 { ret self.constantValue(n.boundConstant) }
+		if n.kind == syntax.N.StringLit { ret self.stringValue(syntax.DecodeString(n.text)) }
+		if n.kind == syntax.N.IntLit { ret self.intValue(n.value) }
+		if n.kind == syntax.N.FloatLit { ret self.floatValue(n.fvalue) }
+		if n.kind == syntax.N.RuneLit { ret self.intValue(compiler.DecodeRuneLiteral(n.text)) }
+		if n.kind == syntax.N.BoolLit { ret self.boolValue(n.value != 0) }
+		if n.kind == syntax.N.NilLit { ret new Value }
+		if n.kind == syntax.N.Name { ret self.get(n) }
+		if n.kind == syntax.N.Group { ret self.expr(n.parts[0]) }
+		if n.kind == syntax.N.List
+		{
+			v = new Value
+			v.kind = "list"
+			v.list = new([]Value)
+			for part = n.parts { append(v.list, self.copyValue(self.expr(part))) }
+			ret v
+		}
+		if n.kind == syntax.N.Tuple { ret self.tupleValue(self.exprs(n.parts)) }
+		if n.kind == syntax.N.Member
+		{
+			if n.boundEnum != ""
+			{
+				enumInfo = self.analyser.enums[n.boundEnum]
+				if enumInfo != nil
+				{
+					entry, found = enumInfo.entries[n.text]
+					if found { ret self.intValue(entry) }
+				}
+				self.fail(n, "missing resolved enum member '" + n.boundEnum + "." + n.text + "'")
+				ret new Value
+			}
+			if len(n.parts) == 0 { self.fail(n, "invalid member expression"); ret new Value }
+			if n.parts[0].kind == syntax.N.Name
+			{
+				module = n.parts[0].text
+				_, local = self.frameValue(module)
+				if !local and (module == self.analyser.moduleName or self.analyser.moduleLoaded(module))
+				{
+					key = self.analyser.constantKey(n.text, module)
+					if self.analyser.constNodes[key] != nil and self.analyser.constModules[key] == module { ret self.constantValue(key) }
+				}
+			}
+			object = self.expr(n.parts[0])
+			if object.kind == "object" { value, ok = self.readObjectField(object, n.text); if ok { ret value } }
+			self.fail(n, "unknown script field '" + n.text + "'")
+			ret new Value
+		}
+		if n.kind == syntax.N.Unary
+		{
+			v = self.expr(n.parts[0])
+			if n.text == "!" { ret self.boolValue(!self.truth(v)) }
+			if n.text == "-" and v.kind == "int" { ret self.intValue(-v.integer) }
+			if n.text == "-" and v.kind == "float" { ret self.floatValue(-v.floating) }
+			if n.text == "~" and v.kind == "int" { ret self.intValue(-v.integer - 1) }
+			self.fail(n, "unsupported unary operation '" + n.text + "'")
+			ret new Value
+		}
+		if n.kind == syntax.N.Binary { ret self.binary(n) }
+		if n.kind == syntax.N.Index
+		{
+			container = self.expr(n.parts[0])
+			index = self.expr(n.parts[1])
+			if container.kind == "list" and index.kind == "int" and index.integer >= 0 and index.integer < len(container.list) { ret container.list[index.integer] }
+			if container.kind == "string" and index.kind == "int" and index.integer >= 0 and index.integer < len(container.text) { ret self.intValue(int(container.text[index.integer])) }
+			if container.kind == "bytes" and index.kind == "int" and index.integer >= 0 and index.integer < len(container.text) { ret self.intValue(int(container.text[index.integer])) }
+			if container.kind == "map"
+			{
+				value, _ = self.mapLookup(container, index, n.text2)
+				ret value
+			}
+			self.fail(n, "script index is out of range")
+			ret new Value
+		}
+		if n.kind == syntax.N.Slice
+		{
+			container = self.expr(n.parts[0]); low = self.expr(n.parts[1]); high = self.expr(n.parts[2])
+			if n.text2 == "byte-slice" { ret self.byteSlice(n, container, low, high) }
+			if low.kind == "nil" { low = self.intValue(0) }
+			if high.kind == "nil"
+			{
+				if container.kind == "string" or container.kind == "bytes" { high = self.intValue(len(container.text)) }
+				if container.kind == "list" { high = self.intValue(len(container.list)) }
+			}
+			if container.kind == "string" and low.kind == "int" and high.kind == "int" { ret self.stringValue(str(strbytes(container.text), low.integer, high.integer - low.integer)) }
+			if container.kind == "list" and low.kind == "int" and high.kind == "int"
+			{
+				out = self.listValue(); for i = low.integer; i < high.integer and i < len(container.list); i += 1 { append(out.list, container.list[i]) }; ret out
+			}
+			self.fail(n, "unsupported script slice")
+			ret new Value
+		}
+		if n.kind == syntax.N.New { ret self.newValue(n) }
+		if n.kind == syntax.N.MatchExpr { ret self.matchExpr(n) }
+		if n.kind == syntax.N.Lambda { ret self.lambdaValue(n) }
+		if n.kind == syntax.N.CallIndirect
+		{
+			if len(n.parts) == 0 { self.fail(n, "invalid indirect call"); ret new Value }
+			callee = self.expr(n.parts[0])
+			ret self.invokeValue(callee, self.exprs(n.extra), n.extra, n)
+		}
+		if n.kind == syntax.N.Call { ret self.call(n) }
+		if n.kind == syntax.N.MemberCall { ret self.memberCall(n) }
+		self.fail(n, "unsupported expression in script mode")
+		ret new Value
+	}
+
+	fn newValue(n:syntax.Node) Value
+	{
+		if len(n.extra) == 0 { self.fail(n, "new requires a type"); ret new Value }
+		typ = n.extra[0].text
+		// Analysis rejects arguments to new([]T).
+		if strings.HasPrefix(typ, "list:") { ret self.listValue() }
+		if strings.HasPrefix(typ, "map:")
+		{
+			v = self.mapValue(typ)
+			for i = 0; i < len(n.more); i += 1 { self.mapPut(v, self.expr(n.more[i].parts[0]), self.expr(n.more[i].parts[1])) }
+			ret v
+		}
+		if strings.HasPrefix(typ, "set:") { ret self.setValue(typ) }
+		v = self.objectDefaults(typ)
+		info, found = self.analyser.structs[typ]
+		for i = 0; i < len(n.more); i += 1
+		{
+			field = n.more[i]
+			if len(field.parts) == 2 { self.writeObjectField(v, field.parts[0].text, self.expr(field.parts[1])) }
+		}
+		if found and compiler.ClassConstructionCallsInit(n, info)
+		{
+			result = self.callMethod(v, "init", self.exprs(n.parts), n)
+			if len(info.methods["init"].results) == 1 { ret self.tupleValue([v, result]) }
+		}
+		ret v
+	}
+
+	fn matchExpr(n:syntax.Node) Value
+	{
+		if len(n.parts) == 0 { ret new Value }
+		subject = self.expr(n.parts[0])
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if len(c.more) == 0 { continue }
+			if c.text == "default" { ret self.expr(c.more[0]) }
+			if c.text == "type"
+			{
+				if subject.kind == "object" and subject.text == c.text2
+				{
+					self.push()
+					if len(c.parts) > 0 and c.parts[0].text != "_" { self.put(c.parts[0].text, subject) }
+					result = self.expr(c.more[0])
+					self.pop()
+					ret result
+				}
+				continue
+			}
+			if c.text == "OK" or c.text == "Err"
+			{
+				if subject.kind != "tuple" or len(subject.list) < 2 { continue }
+				matched = c.text == "OK" and subject.list[1].kind == "nil" or c.text == "Err" and subject.list[1].kind != "nil"
+				if !matched { continue }
+				self.push()
+				binding = ""
+				if len(c.parts) > 0 { binding = c.parts[0].text }
+				if c.text == "Err" and len(c.parts) > 1 and binding == "_" { binding = c.parts[1].text }
+				if len(binding) > 0 and binding != "_"
+				{
+					if c.text == "OK" { self.put(binding, subject.list[0]) } else { self.put(binding, subject.list[1]) }
+				}
+				result = self.expr(c.more[0])
+				self.pop()
+				ret result
+			}
+			for j = 0; j < len(c.parts); j += 1 { if self.equal(subject, self.expr(c.parts[j])) { ret self.expr(c.more[0]) } }
+		}
+		ret new Value
+	}
+
+	fn binary(n:syntax.Node) Value
+	{
+		left = self.expr(n.parts[0])
+		if n.text == "and" { if !self.truth(left) { ret self.boolValue(false) }; ret self.boolValue(self.truth(self.expr(n.parts[1]))) }
+		if n.text == "or" { if self.truth(left) { ret self.boolValue(true) }; ret self.boolValue(self.truth(self.expr(n.parts[1]))) }
+		if n.text == "has" { ret self.boolValue(self.hasRequirements(left, n.more)) }
+		right = self.expr(n.parts[1])
+		if n.text == "==" { ret self.boolValue(self.equal(left, right)) }
+		if n.text == "!=" { ret self.boolValue(!self.equal(left, right)) }
+		if left.kind == "int" and right.kind == "int"
+		{
+			if n.text == "+" { ret self.intValue(left.integer + right.integer) }
+			if n.text == "-" { ret self.intValue(left.integer - right.integer) }
+			if n.text == "*" { ret self.intValue(left.integer * right.integer) }
+			if n.text == "/" and right.integer != 0 { ret self.intValue(left.integer / right.integer) }
+			if n.text == "%" and right.integer != 0 { ret self.intValue(left.integer % right.integer) }
+			if n.text == "&" { ret self.intValue(left.integer & right.integer) }
+			if n.text == "|" { ret self.intValue(left.integer | right.integer) }
+			if n.text == "^" { ret self.intValue(left.integer ^ right.integer) }
+			if n.text == "<<" { ret self.intValue(left.integer << right.integer) }
+			if n.text == ">>" { ret self.intValue(left.integer >> right.integer) }
+			if n.text == "<" { ret self.boolValue(left.integer < right.integer) }
+			if n.text == "<=" { ret self.boolValue(left.integer <= right.integer) }
+			if n.text == ">" { ret self.boolValue(left.integer > right.integer) }
+			if n.text == ">=" { ret self.boolValue(left.integer >= right.integer) }
+		}
+		if n.text == "+" and left.kind == "string" and right.kind == "string" { ret self.stringValue(left.text + right.text) }
+		if left.kind == "int" and right.kind == "float" { left = self.floatValue(float(left.integer)) }
+		if left.kind == "float" and right.kind == "int" { right = self.floatValue(float(right.integer)) }
+		if left.kind == "float" and right.kind == "float"
+		{
+			if n.text == "+" { ret self.floatValue(left.floating + right.floating) }
+			if n.text == "-" { ret self.floatValue(left.floating - right.floating) }
+			if n.text == "*" { ret self.floatValue(left.floating * right.floating) }
+			if n.text == "/" { ret self.floatValue(left.floating / right.floating) }
+			if n.text == "<" { ret self.boolValue(left.floating < right.floating) }
+			if n.text == "<=" { ret self.boolValue(left.floating <= right.floating) }
+			if n.text == ">" { ret self.boolValue(left.floating > right.floating) }
+			if n.text == ">=" { ret self.boolValue(left.floating >= right.floating) }
+		}
+		self.fail(n, "unsupported binary operation '" + n.text + "'")
+		ret new Value
+	}
+
+	// hasRequirements uses the analyser's resolved interface requirements.  An
+	// interpreted interface value retains its concrete object, so the same
+	// structural method test covers both class and interface operands.
+	fn hasRequirements(value:Value, requirements:[]syntax.Node) bool
+	{
+		if value.kind != "object" { ret false }
+		info, found = self.analyser.structs[value.text]
+		if !found or !info.isClass { ret false }
+		for i = 0; i < len(requirements); i += 1
+		{
+			iface, known = self.analyser.interfaces[requirements[i].text]
+			if !known or !compiler.InterfaceMethodsConform(info.methods, iface.methods) { ret false }
+		}
+		ret true
+	}
+
+	fn equal(left:Value, right:Value) bool
+	{
+		if left.kind != right.kind { ret false }
+		if left.kind == "nil" { ret true }
+		if left.kind == "string" { ret left.text == right.text }
+		if left.kind == "int" { ret left.integer == right.integer }
+		if left.kind == "bool" { ret left.boolean == right.boolean }
+		if left.kind == "float" { ret left.floating == right.floating }
+		if left.kind == "object" and left.text == right.text
+		{
+			info = self.analyser.structs[left.text]
+			if info != nil and info.isUnion
+			{
+				if len(left.storage) != len(right.storage) { ret false }
+				for i, item = left.storage { if item != right.storage[i] { ret false } }
+				ret true
+			}
+			if info != nil and !info.isClass and !info.isVariant
+			{
+				for field = info.fields
+				{
+					a, _ = self.readObjectField(left, field.name)
+					b, _ = self.readObjectField(right, field.name)
+					if !self.equal(a, b) { ret false }
+				}
+				ret true
+			}
+		}
+		ret left == right
+	}
+
+	fn prepareListAppend(list:Value, site:syntax.Node)
+	{
+		if list.kind == "nil"
+		{
+			list.list = new([]Value)
+			list.kind = "list"
+		}
+		if list.kind != "list" { self.fail(site, "append requires a list in script mode") }
+	}
+
+	fn appendExpression(receiver:syntax.Node, item:syntax.Node, site:syntax.Node) Value
+	{
+		list = self.expr(receiver)
+		// Compiled append publishes a fresh nil-list header before the item
+		// expression runs. That expression may inspect or replace the binding.
+		self.prepareListAppend(list, site)
+		value = self.expr(item)
+		if len(self.error) == 0 { append(list.list, self.copyValue(value)) }
+		ret new Value
+	}
+}

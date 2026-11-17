@@ -28,14 +28,10 @@ amd64 output controls passing. Current findings are in
   integration, including Linux/BSD ABI coverage.
 - Extend structured ARM64 emission to Linux/BSD and Ennui/freestanding targets.
 
-## Source organisation
-
-- After the next verified amd64 implementation/correctness unit, review spacing
-  between class methods and fix mehshape if it removes the intended blank lines.
-  Use `extend` to split large classes into cohesive files where appropriate.
-
 ## Correctness repairs
 
+- Preserve analysed numeric types in interpreted tuple assignments, including
+  signed/unsigned integer-to-float stores.
 - Repair native time's unresolved `year` and compound field evaluation order.
 - Return a diagnostic for out-of-range caller-created linker Unit targets.
 - Support ThreadSanitizer unwind inputs with CIE augmentation `zPLR`.
@@ -61,8 +57,9 @@ amd64 output controls passing. Current findings are in
   assertions within an established resource budget.
 - Validate Linux mixed-argument coroutines at 2/4/10 workers, including completion,
   cancellation and ownership.
-- Repair provider/dynlib warm-cache tests (`installed_provider_inputs_test.sh`,
-  `dynlib_inputs_test.sh`) and external-archive unchanged-build reuse.
+- Refresh shared-provider fixture setup and repair provider/dynlib warm-cache
+  tests (`installed_provider_inputs_test.sh`, `dynlib_inputs_test.sh`) and
+  external-archive unchanged-build reuse.
 - Verify source, tool, provider, SDK and link-option cache invalidation, native
   scalar-object cache integration and mapped-image identities on other hosts.
 - Verify isolated installation with freshly matching providers and LLVM absent.

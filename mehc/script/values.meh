@@ -1,0 +1,299 @@
+@mod script
+@inc json
+@inc strings
+
+extend class Engine
+{
+	fn truth(v:Value) bool
+	{
+		if v.kind == "bool" { ret v.boolean }
+		if v.kind == "nil" { ret false }
+		if v.kind == "int" { ret v.integer != 0 }
+		if v.kind == "string" { ret len(v.text) > 0 }
+		ret true
+	}
+
+	fn stringValue(s:string) Value
+	{
+		v = new Value
+		v.kind = "string"
+		v.text = s
+		ret v
+	}
+
+	fn intValue(i:int64) Value
+	{
+		v = new Value
+		v.kind = "int"
+		v.integer = i
+		ret v
+	}
+
+	fn floatValue(v:float64) Value
+	{
+		out = new Value
+		out.kind = "float"
+		out.floating = v
+		ret out
+	}
+
+	fn errorValue(message:string) Value
+	{
+		out = new Value
+		out.kind = "error"
+		out.text = message
+		ret out
+	}
+
+	fn tupleValue(values:[]Value) Value
+	{
+		out = new Value
+		out.kind = "tuple"
+		out.list = values
+		ret out
+	}
+
+	fn jsonValue(value:json.JsonValue) Value
+	{
+		out = new Value
+		out.kind = "json"
+		out.project = value
+		ret out
+	}
+
+	fn valueText(v:Value) string
+	{
+		if v.kind == "string" or v.kind == "bytes" or v.kind == "error" { ret v.text }
+		if v.kind == "int" { ret v.integer.str() }
+		if v.kind == "float" { ret v.floating.str() }
+		if v.kind == "bool" { if v.boolean { ret "true" }; ret "false" }
+		ret "nil"
+	}
+
+	fn listStrings(v:Value) []string
+	{
+		out = new([]string)
+		if v.kind != "list" { ret out }
+		for i = 0; i < len(v.list); i += 1 { append(out, self.valueText(v.list[i])) }
+		ret out
+	}
+
+	fn boolValue(b:bool) Value
+	{
+		v = new Value
+		v.kind = "bool"
+		v.boolean = b
+		ret v
+	}
+
+	// Composite constructors allocate only the storage their kind uses, so a
+	// scalar Value costs one small object instead of three slices, four maps
+	// and a JSON handle.
+	fn listValue() Value
+	{
+		v = new Value
+		v.kind = "list"
+		v.list = new([]Value)
+		ret v
+	}
+
+	fn mapValue(typ:string) Value
+	{
+		v = new Value
+		v.kind = "map"
+		v.text = typ
+		v.values = new(map[string]Value)
+		v.keys = new([]string)
+		v.keyOrder = new([]string)
+		v.keyDisplays = new(map[string]string)
+		v.mapKeys = new(map[string]Value)
+		ret v
+	}
+
+	fn setValue(typ:string) Value
+	{
+		v = new Value
+		v.kind = "set"
+		v.text = typ
+		v.values = new(map[string]Value)
+		v.keys = new([]string)
+		v.keyOrder = new([]string)
+		v.keyDisplays = new(map[string]string)
+		ret v
+	}
+
+	fn objectValue(typ:string) Value
+	{
+		v = new Value
+		v.kind = "object"
+		v.text = typ
+		v.fields = new(map[string]Value)
+		ret v
+	}
+
+	fn objectDefaults(typ:string) Value
+	{
+		v = self.objectValue(typ)
+		info, found = self.analyser.structs[typ]
+		if found and info.isUnion { v.storage = bytes(self.unionStorageSize(info)); ret v }
+		if found
+		{
+			for field = info.fields
+			{
+				if field.typ.nullable { v.fields[field.name] = new Value }
+				else { v.fields[field.name] = self.zeroValue(self.analyser.typeKey(field.typ)) }
+			}
+		}
+		ret v
+	}
+
+	// Structs are inline values in Meh; classes, lists, maps and interfaces are
+	// references. The interpreter stores all of them behind Value, so copy only
+	// the struct-shaped objects when a binding is assigned or passed.
+	fn copyValue(value:Value) Value
+	{
+		// Nil has no shared identity. Append may materialise a list in its
+		// owning cell, so copied nil bindings need independent cells.
+		if value.kind == "nil" { ret new Value }
+		if value.kind == "tuple"
+		{
+			items = new([]Value)
+			for item = value.list { append(items, self.copyValue(item)) }
+			ret self.tupleValue(items)
+		}
+		if value.kind != "object" { ret value }
+		info, found = self.analyser.structs[value.text]
+		if !found or info.isClass or info.isVariant { ret value }
+		out = self.objectValue(value.text)
+		if info.isUnion
+		{
+			out.storage = bytes(len(value.storage))
+			for i, item = value.storage { out.storage[i] = item }
+			ret out
+		}
+		for field = info.fields
+		{
+			child, _ = self.readObjectField(value, field.name)
+			out.fields[field.name] = self.copyValue(child)
+		}
+		ret out
+	}
+
+	fn mapKey(value:Value) string
+	{
+		if value.kind == "object" { ret "object:" + value.text + ":" + self.valueText(value) }
+		ret value.kind + ":" + self.valueText(value)
+	}
+
+	fn mapPut(container:Value, key:Value, value:Value)
+	{
+		canonical = self.mapKey(key)
+		_, exists = container.values[canonical]
+		if !exists
+		{
+			append(container.keyOrder, canonical)
+			append(container.keys, self.valueText(key))
+		}
+		container.keyDisplays[canonical] = self.valueText(key)
+		container.mapKeys[canonical] = key
+		container.values[canonical] = self.copyValue(value)
+	}
+
+	fn mapDelete(container:Value, key:Value)
+	{
+		canonical = self.mapKey(key)
+		_, exists = container.values[canonical]
+		if !exists { ret }
+		delete(container.values, canonical)
+		delete(container.keyDisplays, canonical)
+		if container.kind == "map" { delete(container.mapKeys, canonical) }
+		keptOrder = new([]string)
+		keptDisplay = new([]string)
+		for remaining = container.keyOrder
+		{
+			if remaining != canonical
+			{
+				append(keptOrder, remaining)
+				append(keptDisplay, container.keyDisplays[remaining])
+			}
+		}
+		container.keyOrder = keptOrder
+		container.keys = keptDisplay
+	}
+
+	fn typedValue(value:Value, typeName:string) bool
+	{
+		if value.kind == "nil" { ret false }
+		if typeName == "any" { ret true }
+		if typeName == "string" { ret value.kind == "string" }
+		if typeName == "bool" { ret value.kind == "bool" }
+		if typeName == "float" or typeName == "float32" or typeName == "float64" { ret value.kind == "float" }
+		if typeName == "int" or typeName == "int8" or typeName == "int16" or typeName == "int32" or typeName == "int64" or typeName == "rune" { ret value.kind == "int" }
+		if typeName == "uint" or typeName == "uint8" or typeName == "uint16" or typeName == "uint32" or typeName == "uint64" or typeName == "byte" { ret value.kind == "int" }
+		if strings.HasPrefix(typeName, "[]") or strings.HasPrefix(typeName, "list:") { ret value.kind == "list" }
+		if value.kind == "object" { ret value.text == typeName }
+		ret false
+	}
+
+	fn zeroValue(typeName:string) Value
+	{
+		if strings.HasPrefix(typeName, "optional:") { ret new Value }
+		if typeName == "string" { ret self.stringValue("") }
+		if typeName == "bool" { ret self.boolValue(false) }
+		if typeName == "float" or typeName == "float32" or typeName == "float64" { ret self.floatValue(0.0) }
+		if typeName == "any" or typeName == "error" { ret new Value }
+		if strings.HasPrefix(typeName, "[]") or strings.HasPrefix(typeName, "list:") { ret new Value }
+		if strings.HasPrefix(typeName, "set:") { ret self.setValue(typeName) }
+		if typeName == "int" or typeName == "int8" or typeName == "int16" or typeName == "int32" or typeName == "int64" or typeName == "rune" or typeName == "uint" or typeName == "uint8" or typeName == "uint16" or typeName == "uint32" or typeName == "uint64" or typeName == "byte" { ret self.intValue(0) }
+		if self.analyser.enums[typeName] != nil { ret self.intValue(0) }
+		info = self.analyser.structs[typeName]
+		if info != nil and !info.isClass and !info.isVariant { ret self.objectDefaults(typeName) }
+		ret new Value
+	}
+
+	// Missing entries expose storage zeroes, not declaration defaults: a set
+	// or list reference stays nil rather than allocating a fresh collection.
+	fn missingMapValue(typeName:string) Value
+	{
+		if strings.HasPrefix(typeName, "list:") or strings.HasPrefix(typeName, "[]") or strings.HasPrefix(typeName, "set:") { ret new Value }
+		ret self.zeroValue(typeName)
+	}
+
+	fn mapLookup(container:Value, index:Value, asserted:string) Value, bool
+	{
+		value, found = container.values[self.mapKey(index)]
+		if found and len(asserted) > 0 and !self.typedValue(value, asserted) { found = false }
+		if found { ret value, true }
+		typeName = asserted
+		if len(typeName) == 0
+		{
+			parts = strings.SplitN(container.text, ":", 3)
+			if len(parts) == 3 { typeName = parts[2] }
+		}
+		ret self.missingMapValue(typeName), false
+	}
+
+	fn errorResult(err:error) Value
+	{
+		if err == nil { ret new Value }
+		ret self.errorValue(err.str())
+	}
+
+	fn valueError(value:string, err:error) Value
+	{
+		values = new([]Value); append(values, self.stringValue(value)); append(values, self.errorResult(err)); ret self.tupleValue(values)
+	}
+
+	fn stringsError(items:[]string, err:error) Value
+	{
+		values = new([]Value); list = self.listValue(); for i = 0; i < len(items); i += 1 { append(list.list, self.stringValue(items[i])) }; append(values, list); append(values, self.errorResult(err)); ret self.tupleValue(values)
+	}
+
+	fn display(v:Value) string
+	{
+		if v.kind == "string" { ret v.text }
+		if v.kind == "int" { ret v.integer.str() }
+		if v.kind == "bool" { if v.boolean { ret "true" }; ret "false" }
+		ret "nil"
+	}
+}
