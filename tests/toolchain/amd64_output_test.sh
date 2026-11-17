@@ -13,7 +13,7 @@ run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; 
 fixture="$root/tests/toolchain/fixtures/amd64_output"
 providers='runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname
 envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment
-leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday syscallDescriptorLock syscallDescriptorUnlock runtimeEmbeddedFilesAddress'
+leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday syscallDescriptorLock syscallDescriptorUnlock runtimeEmbeddedFilesAddress profileDisable'
 if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
 else
  mkdir "$work/project"
@@ -31,14 +31,14 @@ chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_AMD64_CALLABLE_ABI=checked
 produce() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$work/reference" "$work/runtime.meh" "$work/stdlib" "$work/runtime.a" meh_runtime native-runtime-archive; }
-native() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$fixture/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$1"; }
+native() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "${2:-$fixture/main.meh}" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$1"; }
 driver() {
  if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$2";
  else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
 }
 link() {
  output=$1; object=$2; probe=$3; shift 3
- run "${AMD64_FREESTANDING_LD:-ld.lld}" -r --wrap=meh_syscall6 --wrap=meh_stack_limit --wrap=meh_tls_stack_limit_get --wrap=meh_tls_stack_limit_set --wrap=meh_tls_alt_stack_get --wrap=meh_tls_coro_get --wrap=mehfn.coroMorestack "$object" "$probe" "$archive" "$@" -o "$output"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r --wrap=meh_syscall6 --wrap=meh_stack_limit --wrap=meh_tls_stack_limit_get --wrap=meh_tls_stack_limit_set --wrap=meh_tls_alt_stack_get --wrap=meh_tls_coro_get --wrap=mehfn.coroMorestack "$object" "$probe" "$scalar_object" "$archive" "$@" -o "$output"
 }
 ruby - "$work/stdlib" "$work/driver.c" <<'RUBY'
 root,output=ARGV
@@ -66,12 +66,15 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
+mkdir "$work/scalar"
+scalar_object="$work/scalar/output.o"
 for pipeline in legacy local registers; do
  # Keep the archive path separate from the producer's diagnostics.
  produce > "$work/provider.txt" 2> "$work/provider.log" || { cat "$work/provider.log"; exit 1; }
  archive=$(sed -n '1p' "$work/provider.txt"); [ -f "$archive" ]
+ run native "$scalar_object" "$fixture/scalar_profile/main.meh"
  run native "$work/output.o"
  link "$work/combined.o" "$work/output.o" "$work/probe.o"
  run driver "$work/combined.o" "$work/driver.c"
@@ -87,7 +90,7 @@ for pipeline in legacy local registers; do
  run driver "$archive" "$fixture/registry/driver.c"
  printf 'PASS native registry concurrency with real TLS: %s\n' "$pipeline"
  for symbol in $providers; do
-  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; syscallDescriptorLock|syscallDescriptorUnlock) kind=11;; runtimeEmbeddedFilesAddress) kind=12;; *) kind=6;; esac
+  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; syscallDescriptorLock|syscallDescriptorUnlock) kind=11;; runtimeEmbeddedFilesAddress) kind=12;; profileDisable) kind=13;; *) kind=6;; esac
   printf '.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n.section .note.GNU-stack,"",@progbits\n' "$symbol" "$symbol" "$symbol" > "$work/wrapper.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
   link "$work/untagged.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol" "$work/wrapper.o"
@@ -108,6 +111,26 @@ for symbol in $providers; do
  rc=0; driver "$work/missing.o" "$work/driver.c" > "$work/missing.log" 2>&1 || rc=$?
  if [ "$rc" != 1 ] || ! grep -E 'undefined symbol:|undefined reference to' "$work/missing.log" > /dev/null || ! grep -F "__wrap_mehfn.$symbol" "$work/missing.log" > /dev/null; then cat "$work/missing.log"; printf 'Missing output provider was accepted\n' >&2; exit 1; fi
  printf 'PASS missing output provider link rejection: %s\n' "$symbol"
+done
+# Compiler-generated stack helpers must not authorise source-defined aliases.
+mkdir "$work/forged"
+for declaration in 'extern fn meh_stack_limit() uint64' 'extern fn meh_morestack(reserve:uint64)'; do
+ cp "$fixture/scalar_profile/main.meh" "$work/forged/main.meh"
+ printf '\n%s\n' "$declaration" >> "$work/forged/main.meh"
+ run ruby - "$work/forged/main.meh" "$declaration" <<'RUBY'
+path,declaration=ARGV;source=File.read(path)
+call=declaration.include?('meh_stack_limit') ? '_ = meh_stack_limit()' : 'meh_morestack(0)'
+abort 'missing scalar stop call' unless source.sub!('profileDisable()',call+'; profileDisable()')
+File.write(path,source)
+RUBY
+ printf 'preserve output\n' > "$work/forged.o"; cp "$work/forged.o" "$work/forged.expected"
+ if native "$work/forged.o" "$work/forged/main.meh" > "$work/forged.log" 2>&1; then
+  printf 'Source declaration gained a generated stack contract\n' >&2; exit 1
+ fi
+ symbol=${declaration#extern fn }; symbol=${symbol%%(*}
+ grep -F "unsupported callback $symbol" "$work/forged.log" > /dev/null || { cat "$work/forged.log"; exit 1; }
+ cmp "$work/forged.o" "$work/forged.expected"
+ printf 'PASS generated stack helper rejects source declaration: %s\n' "$symbol"
 done
 # Changes to the SDK must fail before an existing provider is replaced.
 cp "$archive" "$work/expected.a"
@@ -149,6 +172,7 @@ localYearday|host
 syscallDescriptorLock|descriptor_gate
 syscallDescriptorUnlock|descriptor_gate
 runtimeEmbeddedFilesAddress|embed
+profileDisable|profile
 PROVIDERS
 # A matching word signature cannot authorise a result derived from a frame.
 cp "$work/stdlib/runtime/embed.meh" "$work/embed-original.meh"
@@ -184,8 +208,10 @@ grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /d
 cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ run "$work/reference" "$fixture/scalar_profile/main.meh" "$work/stdlib" "$work/scalar.ll"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.ScalarStopProfiler "$work/scalar.ll" -o "$work/scalar.bc"
  run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.StopProfiler,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"
@@ -193,6 +219,9 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
   run "$AMD64_RAW_OPT" "--passes=$passes" "$work/base.bc" -o "$work/consumer.bc"
   run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/consumer.bc" -o "$work/llvm-consumer.o"
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/scalar.bc" -o "$work/scalar-optimised.bc"
+  scalar_object="$work/llvm-scalar.o"
+  run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/scalar-optimised.bc" -o "$scalar_object"
   link "$work/llvm.o" "$work/llvm-consumer.o" "$work/llvm-probe.o"
   run driver "$work/llvm.o" "$work/llvm.c"
   printf 'PASS LLVM O%s caller with production native runtime: output and lifetime\n' "$level"
