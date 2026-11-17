@@ -185,7 +185,7 @@ cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.PeakResidentBytes,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate,mehfn.EmbeddedAddress,mehfn.EmbeddedHold,mehfn.EmbeddedHas,mehfn.EmbeddedDrop "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"

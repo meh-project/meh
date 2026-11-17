@@ -1,4 +1,6 @@
 #include <time.h>
+#include <sys/resource.h>
+extern int64_t PeakResidentBytes(int64_t) __asm__(OUTPUT_PREFIX "PeakResidentBytes");
 extern int64_t RunTime(int64_t) __asm__(OUTPUT_PREFIX "RunTime");
 extern void TimeSleep(int64_t) __asm__(OUTPUT_PREFIX "TimeSleep");
 extern int64_t source_nano(void) __asm__("mehfn.nano");
@@ -37,6 +39,12 @@ static __attribute__((noinline)) void time_c_call(unsigned which) {
  if(actual<before/scale || actual>after/scale) fail("time units or signed result differ from POSIX");
 }
 void output_time(void) {
+ void *volatile frame=__builtin_frame_address(0);(void)frame;
+ struct rusage before,after;
+ if(getrusage(RUSAGE_SELF,&before)) fail("peak RSS before");
+ int64_t resident=PeakResidentBytes(40);
+ if(getrusage(RUSAGE_SELF,&after) || resident<=0 || resident%1024 ||
+    resident<(int64_t)before.ru_maxrss*1024 || resident>(int64_t)after.ru_maxrss*1024) fail("peak RSS bytes on moving stack");
  if(RunTime(40)) fail("recursive time calls");
  for(unsigned which=0;which<3;++which) time_c_call(which);
  time_mode=1;time_clocks=0;time_sleeps=0;

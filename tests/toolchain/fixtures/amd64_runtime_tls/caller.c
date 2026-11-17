@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <stddef.h>
 #include <ucontext.h>
+#include <sys/resource.h>
 
 static int check_profile(unsigned count);
 static void check_cstring(int64_t depth);
@@ -38,6 +39,7 @@ extern uint64_t stack_limit(int64_t,uint64_t) __asm__(TLS_PREFIX "StackLimit");
 extern int64_t kernel(int64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "Kernel");
 extern uint64_t callback(int64_t,int64_t) __asm__(TLS_PREFIX "Callback");
 extern int64_t query(int64_t,int64_t) __asm__(TLS_PREFIX "Query");
+extern int64_t peak_rss(int64_t) __asm__(TLS_PREFIX "PeakRSS");
 extern void arena_assign(int64_t,uintptr_t,uint64_t,uint64_t) __asm__(TLS_PREFIX "ArenaAssign");
 extern void arena_clear(int64_t,uintptr_t) __asm__(TLS_PREFIX "ArenaClear");
 extern uint64_t clock_value(int64_t) __asm__(TLS_PREFIX "Clock");
@@ -278,6 +280,12 @@ static void *run(void *argument) {
 	const int64_t queries[]={sysconf(_SC_PAGESIZE),processors,syscall(SYS_gettid)};
 	for(unsigned index=0;index<sizeof depths/sizeof depths[0];++index) {
 		int64_t n=depths[index];
+		struct rusage rss_before,rss_after;
+		if(getrusage(RUSAGE_SELF,&rss_before)) { leaf_failure("peak RSS before",n); continue; }
+		int64_t resident=peak_rss(n);
+		if(getrusage(RUSAGE_SELF,&rss_after) || resident<=0 || resident%1024 ||
+			resident<(int64_t)rss_before.ru_maxrss*1024 || resident>(int64_t)rss_after.ru_maxrss*1024)
+			leaf_failure("peak RSS bytes",n);
 		if(entry(n,0)!=(uintptr_t)meh_coro_bootstrap || entry(n,1)!=(uintptr_t)meh_coro_worker_thread_trampoline)
 			leaf_failure("coroutine entry address",n);
 		/* Small limits admit host recursion. Full-width words are tested at
