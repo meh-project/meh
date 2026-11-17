@@ -56,6 +56,7 @@ static size_t fault_progress,fault_error_progress;
 static uint64_t fault_fd,fault_count;
 #if !defined(OUTPUT_BAD_ENTRY) && !defined(OUTPUT_RETURNING_EXIT)
 static void output_fault_cases(void);
+static void output_oom_cases(void);
 #endif
 uintptr_t __wrap_meh_tls_coro_get(void) { return output_current; }
 static void output_stack_bounds(void) {
@@ -198,6 +199,7 @@ int main(void) {
  }
 #if !defined(OUTPUT_BAD_ENTRY) && !defined(OUTPUT_RETURNING_EXIT)
  output_fault_cases();
+ output_oom_cases();
 #endif
  puts("production output: literals, renderer, C stack bytes, ownership, exit and moving stacks pass");
  return 0;

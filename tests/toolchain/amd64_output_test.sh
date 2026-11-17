@@ -68,7 +68,7 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" "$fixture/crypto.inc" "$fixture/records.inc" "$fixture/channels.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" "$fixture/embedded.inc" "$fixture/profile.inc" "$fixture/crypto.inc" "$fixture/records.inc" "$fixture/channels.inc" "$fixture/oom.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/stdlib/crypto/asm/aes_linux_x86_64.s" -o "$work/aes.o"
 printf '#define OUTPUT_AES_DISABLED 1\n' > "$work/aes-disabled.c"; cat "$work/driver.c" >> "$work/aes-disabled.c"

@@ -55,7 +55,7 @@ if extra=='numeric'
  # entries share the formatter's allocating path on failing arithmetic.
  files+=File.read("#{stdlib}/runtime/traps.meh")+File.read("#{stdlib}/runtime/current_frame.meh")
  files+=File.read("#{stdlib}/runtime/syscall.meh")
- names+=%w[trapWrite runtimeAbort syscall strBounds divZero nilDeref trapAt backtrace runtimeBacktraceBounds runtimeCurrentCoro runtimeCurrentFrame]
+ names+=%w[trapWrite trapWriteUint runtimeAbort syscall strBounds divZero nilDeref trapAt backtrace runtimeBacktraceBounds runtimeCurrentCoro runtimeCurrentFrame]
  files+=File.read("#{stdlib}/runtime/strftime.meh"); names << "appendStr"
  fmt=File.read("#{stdlib}/runtime/fmt.meh")
  available=fmt.scan(/^fn (\w+)\(/).flatten
