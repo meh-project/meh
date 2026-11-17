@@ -1,3 +1,11 @@
+// Scalar-only checked frames use their independently compiled producer.
+#ifdef OWNED_SOURCE_DIAGNOSTICS
+#ifdef LLVM_CONTROL
+extern int64_t scalar_diagnostic(int64_t,int64_t) __asm__("mehfn.Divide");
+#else
+extern int64_t scalar_diagnostic(int64_t,int64_t) __asm__("scalar_diagnostics.Divide");
+#endif
+#endif
 struct owned_node { int32_t refs; int64_t value; uint64_t bits; uintptr_t next,children; };
 _Static_assert(sizeof(struct owned_node)==40,"owned class layout");
 extern uint64_t RunOwned(int64_t,uint64_t,int64_t,uintptr_t) __asm__(PREFIX "RunOwned");
@@ -298,9 +306,11 @@ void leakUnregister(uint64_t address) {
 void owned_weak(uintptr_t address) __asm__("mehfn.weakNil");
 void owned_weak(uintptr_t address) { (void)address; }
 void owned_nil(uint64_t file,int64_t line) __asm__("mehfn.nilDeref");
+#ifndef OWNED_SOURCE_DIAGNOSTICS
 void owned_nil(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected nil"); }
+#endif
 void strBounds(uint64_t value,int64_t index) { (void)value; (void)index; fail("unexpected string bounds failure"); }
-#if defined(LLVM_CONTROL) && defined(OWNED_NUMERIC_CONTROL)
+#if defined(LLVM_CONTROL) && defined(OWNED_NUMERIC_CONTROL) && !defined(OWNED_SOURCE_DIAGNOSTICS)
 void owned_divzero(uint64_t file,int64_t line) __asm__("mehfn.divZero");
 void owned_divzero(uint64_t file,int64_t line) { (void)file; (void)line; fail("unexpected numeric division by zero"); }
 #endif
@@ -367,6 +377,12 @@ uint64_t check_borrowed_alias(int64_t n,uint64_t bait) {
 static void owned_controls(void) {
 #if defined(OWNED_NATIVE_PROVIDER) && !defined(LLVM_CONTROL)
  owned_test_stats((uintptr_t)owned_stats);
+#endif
+#ifdef OWNED_DIAGNOSTIC_KIND
+ source_diagnostic_control();
+#endif
+#ifdef OWNED_SOURCE_DIAGNOSTICS
+ if(scalar_diagnostic(4,2)!=12) fail("scalar diagnostic frame arguments or result");
 #endif
 #ifdef OWNED_COLLECTION_NIL_CONTROL
  uint64_t key=0,value=0;

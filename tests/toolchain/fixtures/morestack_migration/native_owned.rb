@@ -1,4 +1,10 @@
 require 'fileutils'
+
+def rename_identifiers(source, names)
+ # Keep production literals and comments intact while isolating entry names.
+ source.gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*.*?\*\/|\b[A-Za-z_][A-Za-z_0-9]*\b/m) { |token| names.fetch(token,token) }
+end
+
 stdlib, output, diagnostics, extra = ARGV
 extra=nil if extra==''
 abort 'usage: native_owned.rb STDLIB OUTPUT DIAGNOSTICS' unless diagnostics
@@ -45,15 +51,11 @@ if extra == 'collections'
  names += %w[trapWrite runtimeAbort syscall mapNilDeref]
 end
 if extra=='numeric'
- # Failure-only diagnostics keep this isolated provider independent of the
- # complete backtrace runtime. No successful numeric path reaches them.
- traps=File.read("#{stdlib}/runtime/traps.meh")
- %w[trapWrite runtimeAbort].each do |name|
-  files+="\n"+traps[/^fn #{name}\(.*?^}/m]+"\n"
- end
+ # Compile real diagnostics and frame walking in the numeric provider. These
+ # entries share the formatter's allocating path on failing arithmetic.
+ files+=File.read("#{stdlib}/runtime/traps.meh")+File.read("#{stdlib}/runtime/current_frame.meh")
  files+=File.read("#{stdlib}/runtime/syscall.meh")
- files+="\nfn strBounds(value:uint64,index:int64) { trapWrite(\"numeric bounds\"); runtimeAbort() }\nfn divZero(file:uint64,line:int64) { trapWrite(\"numeric division\"); runtimeAbort() }\n"
- names+=%w[trapWrite runtimeAbort syscall strBounds divZero]
+ names+=%w[trapWrite runtimeAbort syscall strBounds divZero nilDeref trapAt backtrace runtimeBacktraceBounds runtimeCurrentCoro runtimeCurrentFrame]
  files+=File.read("#{stdlib}/runtime/strftime.meh"); names << "appendStr"
  fmt=File.read("#{stdlib}/runtime/fmt.meh")
  available=fmt.scan(/^fn (\w+)\(/).flatten
@@ -71,7 +73,7 @@ renames=names.to_h { |name| [name,name[0].upcase+name[1..-1]] }
 text="@mod provider\nextern fn runtimeRawAlloc(size:uint64) uint64\nextern fn meh_tls_coro_get() uint64\nextern fn meh_runtime_callback_address(index:int64) uint64\nextern fn memoryStatsAdd(index:int64,delta:int64)\nextern fn leakRegister(address:uint64,kind:int64,size:int64)\nextern fn leakUnregister(address:uint64)\n"
 text+="extern fn meh_syscall6(number:uint64,a0:uint64,a1:uint64,a2:uint64,a3:uint64,a4:uint64,a5:uint64) int64\n" if %w[collections numeric].include?(extra)
 text+="extern fn strBounds(value:uint64,index:int64)\nextern fn leakResize(value:uint64,size:int64)\n" if extra=='strings'
-text+="extern fn leakResize(value:uint64,size:int64)\n" if extra=='numeric'
+text+="extern fn leakResize(value:uint64,size:int64)\nextern fn meh_current_fp() uint64\n" if extra=='numeric'
 text+="const runtimeDiagnosticsEnabled:bool=#{diagnostics}\nconst runtimeLeakTrackingEnabled:bool=#{diagnostics}\n"
 text+="mut runtimeArgc:int64=0\nmut runtimeArgv:uint64=0\n"
 if extra=='numeric'
@@ -80,7 +82,7 @@ if extra=='numeric'
 end
 constants={}
 [File.read("#{stdlib}/runtime/memory_stats.meh"),File.read("#{stdlib}/runtime/callback_addresses.meh"),File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh"),files].each do |source|
- source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume|Any|Map)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize):int64 = (\d+)$/).each do |key,value|
+ source.scan(/^const (MemoryStat(?:Retains|Releases|Destroys)|teardown(?:List|String|Resume|Any|Map)Callback|CoroDescriptorChannelCleanupOffset|CoroExecRootsOffset|CoroExecSize|CoroExecStackOffset|CoroExecReservationOffset|CoroExecCommittedOffset|CoroExecArenaOffset|CoroExecUsableOffset):int64 = (\d+)$/).each do |key,value|
   next if key=='teardownResumeCallback' && extra!='bootstrap'
   next if key=='teardownMapCallback' && extra!='collections'
   next if key=='teardownAnyCallback' && !%w[boxed collections].include?(extra)
@@ -98,9 +100,9 @@ end
 names.each do |name|
  body=files[/^fn #{name}\(.*?^}/m]
  # The capability's compact definition has its closing brace on the same line.
- body=files[/^fn #{name}\([^\n]+\n/] if name=='MehRuntimeAmd64CallbackFrames' || %w[mapNilDeref strBounds divZero].include?(name)
+ body=files[/^fn #{name}\([^\n]+\n/] if name=='MehRuntimeAmd64CallbackFrames' || name=='mapNilDeref'
  abort "missing production #{name}" unless body
- renames.each { |from,to| body=body.gsub(/\b#{Regexp.escape(from)}\b/,to) }
+ body=rename_identifiers(body,renames)
  text+='@unsafe '+body+"\n"
 end
 FileUtils.mkdir_p("#{output}/provider")
@@ -108,7 +110,7 @@ File.write("#{output}/provider/main.meh",text)
 if %w[boxed buffers collections numeric].include?(extra)
  # Exercise the runtime producer with original names and source authority.
  originals=renames.invert
- runtime=text.gsub(/\b(?:#{originals.keys.map { |key| Regexp.escape(key) }.join('|')})\b/) { |name| originals.fetch(name) }.sub('@mod provider','@mod runtime').gsub('@unsafe ','')
+ runtime=rename_identifiers(text,originals).sub('@mod provider','@mod runtime').gsub('@unsafe ','')
  # Bind the allocator intrinsic to its canonical runtime entry, and compile
  # diagnostics from production source rather than unproved foreign bridges.
  runtime=runtime.gsub(/^extern fn (?:runtimeRawAlloc|memoryStatsAdd|leakRegister|leakUnregister|leakResize)\([^\n]*\n/,'').gsub(/\bruntimeRawAlloc\(/,'rawAlloc(')
@@ -136,11 +138,18 @@ if %w[boxed buffers collections numeric].include?(extra)
  File.write("#{output}/native-bridges.s",".text\n")
 end
 File.write("#{output}/owned-layout.h","#define OWNED_STACK_CONTROL 1\n#define OWNED_DIAGNOSTICS #{diagnostics=='true' ? 1 : 0}\n#define OWNED_CLEANUP_OFFSET #{constants.fetch('CoroDescriptorChannelCleanupOffset')}\n#define OWNED_EXEC_SIZE #{constants.fetch('CoroExecSize')}\n#define OWNED_ROOT_OFFSET #{constants.fetch('CoroExecRootsOffset')}\n")
+if extra=='numeric'
+ File.open("#{output}/owned-layout.h",'a') do |header|
+  %w[Stack Reservation Committed Arena Usable].each do |field|
+   header.puts "#define OWNED_STACK_#{field.upcase} #{constants.fetch('CoroExec'+field+'Offset')}"
+  end
+ end
+end
 File.open("#{output}/bridges.s",'w') do |f|
  f.puts ".text\n.globl runtimeRawAlloc\nruntimeRawAlloc:\n jmp mehfn.runtimeRawAlloc"
  %w[Push Pop].each { |suffix| f.puts ".globl mehfn.coroRoots#{suffix}\nmehfn.coroRoots#{suffix}:\n jmp rootabi.Root#{suffix}" }
  names.each do |name|
-  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat strAppend strPrepend strSlice strByte strBytes strFromBytes runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name) || (extra=='collections' && collection_bridges.include?(name)) || (extra=='numeric' && %w[fmtIntString fmtUintString fmtFloatString].include?(name))
+  next unless %w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGrow listRetain listRelease strRetain strRelease strCmp strConcat strAppend strPrepend strSlice strByte strBytes strFromBytes runtimeStartupArgv listTeardownFinish coroRootsPush coroRootsPop beginOwnedTeardown endOwnedTeardown bytesNew bytesGrow bytesAppend bytesRelease bytesSetlen anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish bufferNew bufferFree bufferReset bufferLen bufferCap bufferAppend bufferAppendByte bufferFreeze].include?(name) || (extra=='collections' && collection_bridges.include?(name)) || (extra=='numeric' && %w[fmtIntString fmtUintString fmtFloatString nilDeref divZero].include?(name))
   if extra=='strings' && %w[strAppend strPrepend strSlice strByte strBytes strFromBytes].include?(name)
    # Check the complete bounded provider/allocator prefix against the margin
    # advertised to recursive callers, including the LLVM O0 reference.

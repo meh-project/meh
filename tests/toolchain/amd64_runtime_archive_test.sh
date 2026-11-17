@@ -18,10 +18,13 @@ mkdir "$work/project" "$work/deny"
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 unset MEH_BACKEND_OBJECT_ONLY
 : > "$work/mehkfile"
+if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
+else
 cp "$root"/mehc/*.meh "$work/project/"
 cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/project/"
 cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/project/main.meh"
 run env -u MEH_BACKEND "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
+fi
 cp -R "$stdlib" "$work/stdlib"
 cat > "$work/deny/blocked" <<'BLOCK'
 #!/bin/sh

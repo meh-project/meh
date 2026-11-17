@@ -105,6 +105,9 @@ uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
 	free(active);
 #endif
 	active = next; capacity = next_capacity; moving_top = next_top;
+#ifdef OWNED_SOURCE_DIAGNOSTICS
+	owned_diagnostic_bounds();
+#endif
 #ifdef FRAME_ROOTS_CONTROL
 	moving_cell = moving_top - 32;
 #endif

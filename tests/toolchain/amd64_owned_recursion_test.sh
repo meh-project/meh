@@ -29,8 +29,42 @@ collection_nil_control() {
  rc=0; driver "$1" "$work/nil.c" > "$work/nil.log" 2>&1 || rc=$?
  if [ "$rc" != 134 ] || ! grep -F 'map write' "$work/nil.log" > /dev/null || grep -F 'nil map returned' "$work/nil.log" > /dev/null; then cat "$work/nil.log"; exit 1; fi
 }
+source_diagnostics() {
+ if [ "$variant" != ordinary-numeric ]; then return; fi
+ moves='0 1'; if [ "$3" = llvm ]; then moves=0; fi
+ for kind in 0 1; do
+  message='integer division by zero'; source_line=$(awk '/ret 17\/kind/ {print NR}' "$work/main.meh")
+  if [ "$kind" = 1 ]; then message='nil dereference'; source_line=$(awk '/ret value.value$/ {line=NR} END {print line}' "$work/main.meh"); fi
+  for moving in $moves; do for c_path in 0 1 2; do
+   if [ "$kind" = 1 ] && [ "$c_path" = 2 ]; then continue; fi
+   printf '#define OWNED_DIAGNOSTIC_KIND %s\n' "$kind" > "$work/diagnostic.c"
+   if [ "$moving" = 1 ]; then printf '#define OWNED_DIAGNOSTIC_MOVING 1\n' >> "$work/diagnostic.c"; fi
+   path="$work/main.meh:$source_line"
+   if [ "$c_path" = 1 ]; then printf '#define OWNED_DIAGNOSTIC_C_PATH 1\n' >> "$work/diagnostic.c"; path='caller-frame.meh:73'; fi
+   if [ "$c_path" = 2 ]; then
+    printf '#define OWNED_DIAGNOSTIC_C_PATH 1\n#define OWNED_DIAGNOSTIC_SCALAR 1\n' >> "$work/diagnostic.c"
+    path="$work/scalar.meh:3"
+   fi
+   cat "$2" >> "$work/diagnostic.c"
+   rc=0; driver "$1" "$work/diagnostic.c" > "$work/diagnostic.log" 2>&1 || rc=$?
+   if [ "$rc" != 134 ] || ! grep -F "runtime: $message at $path" "$work/diagnostic.log" > /dev/null || ! grep -F 'runtime: backtrace:' "$work/diagnostic.log" > /dev/null; then cat "$work/diagnostic.log"; exit 1; fi
+   frame=0
+   if [ "$moving" = 1 ]; then frame=5; if [ "$c_path" != 0 ]; then frame=3; fi; fi
+   if ! grep -F "  #$frame at " "$work/diagnostic.log" > /dev/null; then cat "$work/diagnostic.log"; printf 'Incomplete diagnostic backtrace\n' >&2; exit 1; fi
+   printf 'PASS source diagnostic: %s kind=%s moving=%s C-path=%s\n' "$3" "$kind" "$moving" "$c_path"
+  done; done
+ done
+ if [ "$3" = native ]; then
+  printf '#define OWNED_DIAGNOSTIC_KIND 0\n#define OWNED_DIAGNOSTIC_MOVING 1\n#define OWNED_DIAGNOSTIC_C_PATH 1\n#define OWNED_DIAGNOSTIC_SCALAR 1\n#define OWNED_DIAGNOSTIC_SCALAR_POSITIVE 1\n' > "$work/diagnostic.c"
+  cat "$2" >> "$work/diagnostic.c"
+  run driver "$1" "$work/diagnostic.c"
+  grep -F 'scalar arguments survive stack growth' "$work/command.log" > /dev/null || { cat "$work/command.log"; exit 1; }
+  printf 'PASS large scalar frame arguments across stack growth\n'
+ fi
+}
 reference_compiler() {
  if [ -x "$work/reference" ]; then return; fi
+ if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference"; return; fi
  mkdir "$work/reference-project"
  cp "$root"/mehc/*.meh "$work/reference-project/"
  cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/reference-project/"
@@ -59,6 +93,7 @@ if [ "$variant" = ordinary-strings ]; then
 fi
 if [ "$variant" = ordinary-numeric ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_numeric.meh"
+ run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing owned reset" unless s.sub!("ownedBait=bait","ownedBait=bait; if mode==27 or mode==28 { ret uint64(numericDiagnostic(n,mode-27)) }"); File.write(p,s)' "$work/main.meh"
 fi
 if [ "$variant" = ordinary-buffers ]; then
  run ruby -e 'p=ARGV[0]; s=File.read(p); abort "missing string recursion" unless s.sub!(/^fn ownedParameterString\(.*?^}/m,File.read(ARGV[1])); File.write(p,s)' "$work/main.meh" "$fixture/owned_buffers.meh"
@@ -95,6 +130,9 @@ if [ "$base_variant" != ordinary ]; then
  cp -R "$stdlib" "$work/stdlib"
  rm -rf "$work/stdlib/runtime"; mkdir "$work/stdlib/runtime"
  cp "$fixture/mixed_runtime.meh" "$work/stdlib/runtime/runtime.meh"
+fi
+if [ "$variant" = ordinary-numeric ]; then
+ run ruby -e 'locals=(0...96).map { |i| "slot#{i}:int64=#{i}" }.join("; "); sum=(0...96).map { |i| "slot#{i}" }.join("+"); File.write(ARGV[0],"fn Divide(n:int64,divisor:int64) int64\n{ #{locals}; if #{sum}!=4560 { ret -1 }; if n>0 { ret Divide(n-1,divisor)+1 }\nret 17/divisor\n}\n")' "$work/scalar.meh"
 fi
 run ruby "$fixture/native_roots.rb" "$stdlib" "$work"
 mkdir "$work/deny"
@@ -143,14 +181,15 @@ for diagnostics in $diagnostic_modes; do
  if [ "$open_calls" = 1 ]; then printf '#define OWNED_OPEN_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$borrowed" = 1 ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
- if [ "$variant" = ordinary-numeric ]; then printf '#define OWNED_NUMERIC_CONTROL 1\n#define OWNED_STRING_CONTROL 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-numeric ]; then printf '#define OWNED_NUMERIC_CONTROL 1\n#define OWNED_STRING_CONTROL 1\n#define OWNED_SOURCE_DIAGNOSTICS 1\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
- printf 'static void owned_controls(void);\n' >> "$work/driver.c"
+ printf '#ifdef OWNED_SOURCE_DIAGNOSTICS\nstatic void owned_diagnostic_bounds(void);\n#ifdef OWNED_DIAGNOSTIC_KIND\nstatic void source_diagnostic_control(void);\n#endif\n#endif\nstatic void owned_controls(void);\n' >> "$work/driver.c"
  sed '/^int main(void) {/a\
  owned_controls();' "$fixture/recursive_policy.c" >> "$work/driver.c"
- cat "$fixture/owned_policy.inc" >> "$work/driver.c"
+ cat "$fixture/owned_policy.inc" "$fixture/diagnostic_policy.inc" >> "$work/driver.c"
  if [ "$open_calls" = 1 ]; then cat "$fixture/open_callable_policy.inc" >> "$work/driver.c"; fi
- cat "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
+ if [ "$variant" = ordinary-numeric ]; then cat "$fixture/diagnostic_probe.s" > "$work/diagnostic.s"; else : > "$work/diagnostic.s"; fi
+ cat "$work/diagnostic.s" "$fixture/recursive_probe.s" "$fixture/owned_probe.s" > "$work/base.s"
  if [ "$open_calls" = 1 ]; then sed "s/readers.ReadFn/readers.$reader_symbol/g" "$fixture/open_callable_probe.s" >> "$work/base.s"; fi
  if [ "$variant" = ordinary-exports ]; then cat "$fixture/exports_probe.s" >> "$work/base.s"; fi
  if [ "$borrowed" = 1 ]; then cat "$fixture/borrowed_probe.s" >> "$work/base.s"; fi
@@ -170,18 +209,20 @@ for diagnostics in $diagnostic_modes; do
    native "$fixture/scalar_collections.meh" "$work/scalar-collections.o"
    run ruby -e 's=File.binread(ARGV[0]); %w[meh_morestack mehfn.MehRuntimeAmd64CallbackFrames].each { |name| abort "missing scalar collection frame check: #{name}" unless s.include?(name+"\0") }' "$work/scalar-collections.o"
   fi
+  scalar_object=""; if [ "$variant" = ordinary-numeric ]; then native "$work/scalar.meh" "$work/scalar_diagnostics.o"; scalar_object="$work/scalar_diagnostics.o"; fi
   native "$work/main.meh" "$work/recursion.o"
   if [ "$runtime_provider" = 1 ]; then
    run native_provider "$work/provider.o"
   else native "$work/provider/main.meh" "$work/provider.o"; fi
-  set --
+  set --; if [ -n "$scalar_object" ]; then set -- "$scalar_object"; fi
   if [ "$open_calls" = 1 ]; then
    native "$work/makers/main.meh" "$work/makers.o"; native "$work/readers/main.meh" "$work/readers.o"
-   set -- "$work/makers.o" "$work/readers.o"
+   set -- "$@" "$work/makers.o" "$work/readers.o"
   fi
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/support.o" "$@" -o "$work/combined.o"
   run driver "$work/combined.o" "$work/driver.c"
   collection_nil_control "$work/combined.o" "$work/driver.c"
+  source_diagnostics "$work/combined.o" "$work/driver.c" native
   printf 'PASS owned recursion: %s diagnostics=%s variant=%s\n' "$pipeline" "$diagnostics" "$variant"
   if [ "$variant" = ordinary-buffers ]; then
    # Buffer transport also works under the unchanged default callable policy.
@@ -209,6 +250,14 @@ for diagnostics in $diagnostic_modes; do
   grep -F 'numeric runtime entry requires its ordinary scalar-to-string signature' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
   cmp "$work/expected.o" "$work/rejected.o"
   mv "$work/numeric-original.meh" "$work/provider-stdlib/runtime/runtime.meh"
+  for name in divZero nilDeref; do
+   cp "$work/provider-stdlib/runtime/runtime.meh" "$work/diagnostic-original.meh"
+   run ruby -e 'p,name=ARGV; s=File.read(p); abort "missing source diagnostic" unless s.sub!("fn #{name}(file:uint64, line:int64)","fn #{name}(file:uint64, line:int32)"); File.write(p,s)' "$work/provider-stdlib/runtime/runtime.meh" "$name"
+   if native_provider "$work/rejected.o" > "$work/rejected.log" 2>&1; then printf 'Incompatible diagnostic prototype was accepted\n' >&2; exit 1; fi
+   grep -F 'diagnostic runtime entry requires its ordinary source-location signature' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+   cmp "$work/expected.o" "$work/rejected.o"
+   mv "$work/diagnostic-original.meh" "$work/provider-stdlib/runtime/runtime.meh"
+  done
   printf 'PASS numeric policy, prototype and output-preservation controls\n'
  fi
  if [ "$runtime_provider" = 1 ]; then
@@ -225,13 +274,13 @@ for diagnostics in $diagnostic_modes; do
  # Missing and incompatible callback-frame providers must fail explicitly.
  # Only the completed final link or the execution trap counts, never a timeout.
  contracts='missing incompatible'; if [ "$variant" = ordinary-boxed ]; then contracts="$contracts untagged"; fi
- if [ "$variant" = ordinary-numeric ]; then contracts="$contracts fmtIntString fmtUintString fmtFloatString"; fi
+ if [ "$variant" = ordinary-numeric ]; then contracts="$contracts fmtIntString fmtUintString fmtFloatString divZero nilDeref"; fi
  for contract in $contracts; do
   contract_option=""; if [ "$runtime_provider" = 1 ]; then contract_option=--wrap=mehfn.MehRuntimeAmd64CallbackFrames; fi
   if [ "$runtime_provider" = 1 ]; then
    cp "$bridges" "$work/contract.s"
    if [ "$contract" = incompatible ]; then printf '\n.text\n.globl __wrap_mehfn.MehRuntimeAmd64CallbackFrames\n__wrap_mehfn.MehRuntimeAmd64CallbackFrames:\n xor %%eax,%%eax\n ret\n' >> "$work/contract.s"; fi
-   case "$contract" in fmtIntString|fmtUintString|fmtFloatString)
+   case "$contract" in fmtIntString|fmtUintString|fmtFloatString|divZero|nilDeref)
     contract_option="--wrap=mehfn.$contract"
     printf '\n.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n' "$contract" "$contract" "$contract" >> "$work/contract.s";; esac
    if [ "$contract" = untagged ]; then
@@ -247,7 +296,12 @@ for diagnostics in $diagnostic_modes; do
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/contract.s" -o "$work/contract-support.o"
   run "${AMD64_FREESTANDING_LD:-ld.lld}" -r $contract_option "$work/recursion.o" "$work/provider.o" "$work/rootabi.o" "$work/contract-support.o" "$@" -o "$work/contract.o"
   rc=0
-  driver "$work/contract.o" "$work/driver.c" > "$work/contract.log" 2>&1 || rc=$?
+  contract_driver="$work/driver.c"
+  case "$contract" in divZero|nilDeref)
+   kind=0; if [ "$contract" = nilDeref ]; then kind=1; fi
+   printf '#define OWNED_DIAGNOSTIC_KIND %s\n#define OWNED_DIAGNOSTIC_MOVING 1\n' "$kind" > "$work/contract-driver.c"
+   cat "$work/driver.c" >> "$work/contract-driver.c"; contract_driver="$work/contract-driver.c";; esac
+  driver "$work/contract.o" "$contract_driver" > "$work/contract.log" 2>&1 || rc=$?
   if [ "$contract" = missing ]; then
    [ "$rc" = 1 ] && grep -E 'undefined reference to|undefined symbol:' "$work/contract.log" > /dev/null && grep -F 'mehfn.MehRuntimeAmd64CallbackFrames' "$work/contract.log" > /dev/null || { cat "$work/contract.log"; exit 1; }
   else
@@ -277,17 +331,18 @@ for diagnostics in $diagnostic_modes; do
    run "$work/reference" "$work/makers/main.meh" "$stdlib" "$work/makers.ll"
    run "$work/reference" "$work/readers/main.meh" "$stdlib" "$work/readers.ll"
   fi
-  cat "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
+  cat "$work/diagnostic.s" "$stdlib/runtime/asm/callback_address_linux_x86_64.s" "$work/bridges.s" > "$work/reference-support.s"
   if [ "$variant" = ordinary-collections ] || [ "$variant" = ordinary-numeric ]; then cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/reference-support.s"; fi
   symbols=meh_relocate_address
-  if [ "$base_variant" != ordinary ]; then symbols="$symbols meh_current_fp"; fi
+  if [ "$base_variant" != ordinary ] || [ "$variant" = ordinary-numeric ]; then symbols="$symbols meh_current_fp"; fi
   for symbol in $symbols; do
    awk -v symbol="$symbol" '$0==symbol ":" { found=1; print ".text\n.globl " symbol } found && /^.globl / { exit } found { print } END {if(!found) exit 1}' "$stdlib/runtime/asm/context_linux_x86_64.s" >> "$work/reference-support.s"
   done
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/reference-support.s" -o "$work/reference-support.o"
   printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/reference.c"
   cat "$work/driver.c" >> "$work/reference.c"
-  parts='reference provider'; if [ "$open_calls" = 1 ]; then parts="$parts makers readers"; fi
+  if [ "$variant" = ordinary-numeric ]; then run "$work/reference" "$work/scalar.meh" "$stdlib" "$work/scalar.ll"; fi
+  parts='reference provider'; if [ "$variant" = ordinary-numeric ]; then parts="$parts scalar"; fi; if [ "$open_calls" = 1 ]; then parts="$parts makers readers"; fi
   for part in $parts; do
    roots=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.RunOwned,mehfn.OwnedDeaths,mehfn.OwnedMismatch
    if [ "$variant" = ordinary-exports ] && [ "$part" = reference ]; then roots=$roots,mehfn.ExportPair,mehfn.ConsumeExportPair,mehfn.ExportWide,mehfn.ExportMemory,mehfn.ExportFloatPair,mehfn.CheckExportMemory; fi
@@ -295,7 +350,8 @@ for diagnostics in $diagnostic_modes; do
    if [ "$open_calls" = 1 ] && [ "$part" = reference ]; then roots=$roots,mehfn.ResetOpen; fi
    if [ "$part" = makers ]; then roots=mehfn.makers.MakeReader; fi
    if [ "$part" = readers ]; then roots=mehfn.readers.$reader_symbol; fi
-   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.StrAppend,provider.StrPrepend,provider.StrSlice,provider.StrByte,provider.StrBytes,provider.StrFromBytes,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze,provider.MapNew,provider.MapRetain,provider.MapRelease,provider.MapSet,provider.MapGet,provider.MapDelete,provider.MapLen,provider.MapIter,provider.MapTeardownFinish,provider.SetNew,provider.SetRetain,provider.SetRelease,provider.SetAdd,provider.SetHas,provider.SetDelete,provider.SetLen,provider.SetIter,provider.FmtIntString,provider.FmtUintString,provider.FmtFloatString; fi
+   if [ "$part" = scalar ]; then roots=mehfn.Divide; fi
+   if [ "$part" = provider ]; then roots=provider.MehRuntimeAmd64CallbackFrames,provider.Retain,provider.Release,provider.ClassAlloc,provider.ListNew,provider.ListGrow,provider.ListRetain,provider.ListRelease,provider.StrRetain,provider.StrRelease,provider.StrCmp,provider.StrConcat,provider.StrAppend,provider.StrPrepend,provider.StrSlice,provider.StrByte,provider.StrBytes,provider.StrFromBytes,provider.RuntimeSetArgs,provider.RuntimeStartupArgv,provider.ListTeardownFinish,provider.AnyBoxAlloc,provider.AnyBoxPayload,provider.AnyBoxRelease,provider.AnyBoxTeardownFinish,provider.BytesNew,provider.BytesGrow,provider.BytesAppend,provider.BytesRelease,provider.BufferNew,provider.BufferFree,provider.BufferReset,provider.BufferLen,provider.BufferCap,provider.BufferAppend,provider.BufferAppendByte,provider.BufferFreeze,provider.MapNew,provider.MapRetain,provider.MapRelease,provider.MapSet,provider.MapGet,provider.MapDelete,provider.MapLen,provider.MapIter,provider.MapTeardownFinish,provider.SetNew,provider.SetRetain,provider.SetRelease,provider.SetAdd,provider.SetHas,provider.SetDelete,provider.SetLen,provider.SetIter,provider.FmtIntString,provider.FmtUintString,provider.FmtFloatString,provider.NilDeref,provider.DivZero; fi
    run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify "--internalize-public-api-list=$roots" "$work/$part.ll" -o "$work/$part-base.bc"
   done
   for level in 0 2; do
@@ -305,9 +361,11 @@ for diagnostics in $diagnostic_modes; do
     run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/$part.bc" -o "$work/$part-llvm.o"
    done
    set --; if [ "$open_calls" = 1 ]; then set -- "$work/makers-llvm.o" "$work/readers-llvm.o"; fi
+   if [ "$variant" = ordinary-numeric ]; then set -- "$@" "$work/scalar-llvm.o"; fi
    run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference-llvm.o" "$work/provider-llvm.o" "$work/rootabi.o" "$work/reference-support.o" "$@" -o "$work/llvm.o"
    run driver "$work/llvm.o" "$work/reference.c"
    collection_nil_control "$work/llvm.o" "$work/reference.c"
+   source_diagnostics "$work/llvm.o" "$work/reference.c" llvm
    printf 'PASS owned recursion: LLVM O%s diagnostics=%s variant=%s\n' "$level" "$diagnostics" "$variant"
    if [ "$variant" = ordinary-exports ]; then printf 'LLVM three-word results: source semantics checked; direct C sret ABI remains unsupported\n'; fi
   done
