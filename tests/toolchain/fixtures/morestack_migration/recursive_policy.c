@@ -38,7 +38,10 @@ static size_t capacity;
 static uintptr_t limit;
 static unsigned migrations, queries;
 #if defined(OWNED_MIXED_CONTROL) || defined(OWNED_ROOT_CONTROL)
-extern void MixedRootRelocate(uint64_t,uint64_t,int64_t) __asm__("rootabi.RootRelocate");
+#ifndef ROOT_RELOCATE_SYMBOL
+#define ROOT_RELOCATE_SYMBOL "rootabi.RootRelocate"
+#endif
+extern void MixedRootRelocate(uint64_t,uint64_t,int64_t) __asm__(ROOT_RELOCATE_SYMBOL);
 #endif
 #ifdef OWNED_MIXED_CONTROL
 static void *owned_retired[128];
@@ -64,13 +67,19 @@ uintptr_t meh_stack_limit(void) {
 uintptr_t meh_tls_stack_limit_get(void) { return limit; }
 void meh_tls_stack_limit_set(uintptr_t value) { limit = value; }
 uintptr_t meh_tls_alt_stack_get(void) { return (uintptr_t)emergency; }
-uintptr_t policy(uint64_t, uintptr_t, uintptr_t) __asm__("mehfn.coroMorestack");
+#ifndef MORESTACK_SYMBOL
+#define MORESTACK_SYMBOL "mehfn.coroMorestack"
+#endif
+uintptr_t policy(uint64_t, uintptr_t, uintptr_t) __asm__(MORESTACK_SYMBOL);
+#ifndef MAX_STACK_RESERVE
+#define MAX_STACK_RESERVE 4096
+#endif
 uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
-	if (limit || !old_limit || reserve < 768 || reserve > 4096 ||
+	if (limit || !old_limit || reserve < 768 || reserve > MAX_STACK_RESERVE ||
 	    entry < (uintptr_t)active || entry >= moving_top || (entry & 15))
 		fail("migration entry/limit/reserve ABI");
 	size_t bytes = moving_top - entry, next_capacity = capacity;
-	while (next_capacity < bytes + 8192)
+	while (next_capacity < bytes + 8192 + (reserve>4096 ? reserve : 0))
 		next_capacity *= 2;
 	unsigned char *next = malloc(next_capacity);
 	if (!next) fail("allocation");
@@ -105,8 +114,8 @@ uintptr_t policy(uint64_t reserve, uintptr_t entry, uintptr_t old_limit) {
 	free(active);
 #endif
 	active = next; capacity = next_capacity; moving_top = next_top;
-#ifdef OWNED_SOURCE_DIAGNOSTICS
-	owned_diagnostic_bounds();
+#ifdef STACK_BOUNDS_CHANGED
+	STACK_BOUNDS_CHANGED();
 #endif
 #ifdef FRAME_ROOTS_CONTROL
 	moving_cell = moving_top - 32;

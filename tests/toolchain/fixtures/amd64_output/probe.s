@@ -1,0 +1,31 @@
+.text
+.macro entry name,target
+.globl \name
+.type \name,@function
+\name:
+ push %rbp
+ push %rbx
+ push %r12
+ push %r13
+ push %r14
+ push %r15
+ mov %rsp,host_sp(%rip)
+ mov moving_top(%rip),%rsp
+ xor %ebp,%ebp
+ call \target
+ mov host_sp(%rip),%rsp
+ pop %r15
+ pop %r14
+ pop %r13
+ pop %r12
+ pop %rbx
+ pop %rbp
+ ret
+.size \name,.-\name
+.endm
+entry run_output,output.RunOutput
+entry run_values,output.OutputValues
+entry run_exit,output.OutputExit
+entry run_stack_bytes,output_stack_bytes
+entry run_c_renderer,output_c_renderer
+.section .note.GNU-stack,"",@progbits

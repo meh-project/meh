@@ -181,7 +181,7 @@ for diagnostics in $diagnostic_modes; do
  if [ "$open_calls" = 1 ]; then printf '#define OWNED_OPEN_CALLABLE_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$borrowed" = 1 ]; then printf '#define OWNED_BORROW_CONTROL 1\n' >> "$work/driver.c"; fi
  if [ "$base_variant" != ordinary ]; then printf '#define OWNED_MIXED_CONTROL 1\n' >> "$work/driver.c"; fi
- if [ "$variant" = ordinary-numeric ]; then printf '#define OWNED_NUMERIC_CONTROL 1\n#define OWNED_STRING_CONTROL 1\n#define OWNED_SOURCE_DIAGNOSTICS 1\n' >> "$work/driver.c"; fi
+ if [ "$variant" = ordinary-numeric ]; then printf '#define OWNED_NUMERIC_CONTROL 1\n#define OWNED_STRING_CONTROL 1\n#define OWNED_SOURCE_DIAGNOSTICS 1\n#define STACK_BOUNDS_CHANGED owned_diagnostic_bounds\n' >> "$work/driver.c"; fi
  cat "$work/owned-layout.h" >> "$work/driver.c"
  printf '#ifdef OWNED_SOURCE_DIAGNOSTICS\nstatic void owned_diagnostic_bounds(void);\n#ifdef OWNED_DIAGNOSTIC_KIND\nstatic void source_diagnostic_control(void);\n#endif\n#endif\nstatic void owned_controls(void);\n' >> "$work/driver.c"
  sed '/^int main(void) {/a\

@@ -1,0 +1,137 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_output_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler";; esac
+case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib";; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-output.XXXXXX")
+cleanup() { rc=$?; if [ "$rc" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Output artefacts: %s\n' "$work" >&2; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; exit 1; fi; }
+fixture="$root/tests/toolchain/fixtures/amd64_output"
+if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
+else
+ mkdir "$work/project"
+ cp "$root"/mehc/*.meh "$work/project/"
+ cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/project/"
+ cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/project/main.meh"
+ : > "$work/project/mehkfile"
+ run env -u MEH_BACKEND "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
+fi
+cp -R "$stdlib" "$work/stdlib"
+printf '@mod runtime\n@inc runtime\n' > "$work/runtime.meh"
+mkdir "$work/deny"
+printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$MEH_DENIED_TOOL_LOG"\nexit 97\n' > "$work/deny/blocked"
+chmod +x "$work/deny/blocked"
+for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
+export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_AMD64_CALLABLE_ABI=checked
+produce() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_AMD64_PIPELINE="$pipeline" "$work/reference" "$work/runtime.meh" "$work/stdlib" "$work/runtime.a" meh_runtime native-runtime-archive; }
+native() { env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$fixture/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$1"; }
+driver() {
+ if [ -n "${AMD64_RAW_RUNNER:-}" ]; then "$AMD64_RAW_RUNNER" "$1" "$2";
+ else "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$2" "$1" -o "$work/check" && "$work/check"; fi
+}
+link() {
+ output=$1; object=$2; probe=$3; shift 3
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r --wrap=meh_syscall6 --wrap=meh_stack_limit --wrap=meh_tls_stack_limit_get --wrap=meh_tls_stack_limit_set --wrap=meh_tls_alt_stack_get --wrap=meh_tls_coro_get --wrap=mehfn.coroMorestack "$object" "$probe" "$archive" "$@" -o "$output"
+}
+ruby - "$work/stdlib" "$work/driver.c" <<'RUBY'
+root,output=ARGV
+source=File.read(root+'/runtime/syscall_linux_x86_64.meh')+File.read(root+'/runtime/coro_exec.meh')
+fields={'ROOT_OFFSET'=>'CoroExecRootsOffset','EXEC_SIZE'=>'CoroExecSize','CORO_SIZE'=>'CoroDescriptorChannelCleanupOffset','STACK_OFFSET'=>'CoroExecStackOffset','RESERVATION_OFFSET'=>'CoroExecReservationOffset','COMMITTED_OFFSET'=>'CoroExecCommittedOffset','ARENA_OFFSET'=>'CoroExecArenaOffset','USABLE_OFFSET'=>'CoroExecUsableOffset','WRITE_SYSCALL'=>'SyscallWrite','EXIT_SYSCALL'=>'SyscallExit'}
+File.open(output,'w') do |f|
+ fields.each do |macro,name|
+  value=source[/^const #{name}:(?:int|uint)64 = (\d+)$/,1] or abort "missing current platform layout: #{name}"
+  f.puts "#define #{macro} #{Integer(value)+(macro=='CORO_SIZE' ? 8 : 0)}"
+ end
+end
+RUBY
+cat >> "$work/driver.c" <<'C'
+#define OWNED_ROOT_CONTROL 1
+#define OWNED_STACK_CONTROL 1
+#define MAX_STACK_RESERVE 65536
+#define ROOT_RELOCATE_SYMBOL "mehfn.coroRootsRelocate"
+#define MORESTACK_SYMBOL "__wrap_mehfn.coroMorestack"
+#define STACK_BOUNDS_CHANGED output_stack_bounds
+#define meh_stack_limit __wrap_meh_stack_limit
+#define meh_tls_stack_limit_get __wrap_meh_tls_stack_limit_get
+#define meh_tls_stack_limit_set __wrap_meh_tls_stack_limit_set
+#define meh_tls_alt_stack_get __wrap_meh_tls_alt_stack_get
+static void output_stack_bounds(void);
+C
+sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" >> "$work/driver.c"
+run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
+for pipeline in legacy local registers; do
+ # Keep the archive path separate from the producer's diagnostics.
+ produce > "$work/provider.txt" 2> "$work/provider.log" || { cat "$work/provider.log"; exit 1; }
+ archive=$(sed -n '1p' "$work/provider.txt"); [ -f "$archive" ]
+ run native "$work/output.o"
+ link "$work/combined.o" "$work/output.o" "$work/probe.o"
+ run driver "$work/combined.o" "$work/driver.c"
+ printf 'PASS production output, ownership, C ABI, partial writes and moving stacks: %s\n' "$pipeline"
+ run env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" "$compiler" build "$fixture/shape/main.meh" --stdlib "$work/stdlib" --target linux/amd64 --runtime full --force -o "$work/shape.o"
+ run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/shape.o" "$archive" -o "$work/shape-combined.o"
+ run driver "$work/shape-combined.o" "$fixture/shape/driver.c"
+ printf 'PASS native syntax.Shape execution and ownership: %s\n' "$pipeline"
+ for symbol in runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit; do
+  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; esac
+  printf '.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n.section .note.GNU-stack,"",@progbits\n' "$symbol" "$symbol" "$symbol" > "$work/wrapper.s"
+  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
+  link "$work/untagged.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol" "$work/wrapper.o"
+  printf '#define OUTPUT_BAD_ENTRY %s\n' "$kind" > "$work/contract.c"; cat "$work/driver.c" >> "$work/contract.c"
+  run driver "$work/untagged.o" "$work/contract.c"
+  printf 'PASS untagged output provider rejection: %s %s\n' "$pipeline" "$symbol"
+ done
+ printf '.text\n.globl __wrap_mehfn.runtimeExit\n__wrap_mehfn.runtimeExit:\n .byte 0x0f,0x1f,0x84,0x00,0x4d,0x45,0x48,0x31\n ret\n.section .note.GNU-stack,"",@progbits\n' > "$work/wrapper.s"
+ run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
+ link "$work/returning.o" "$work/output.o" "$work/probe.o" --wrap=mehfn.runtimeExit "$work/wrapper.o"
+ printf '#define OUTPUT_RETURNING_EXIT 1\n' > "$work/contract.c"; cat "$work/driver.c" >> "$work/contract.c"
+ run driver "$work/returning.o" "$work/contract.c"
+ printf 'PASS returning exit provider traps: %s\n' "$pipeline"
+done
+# A missing required entry must fail at the final link, before any execution.
+for symbol in runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit; do
+ link "$work/missing.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol"
+ rc=0; driver "$work/missing.o" "$work/driver.c" > "$work/missing.log" 2>&1 || rc=$?
+ if [ "$rc" != 1 ] || ! grep -E 'undefined symbol:|undefined reference to' "$work/missing.log" > /dev/null || ! grep -F "__wrap_mehfn.$symbol" "$work/missing.log" > /dev/null; then cat "$work/missing.log"; printf 'Missing output provider was accepted\n' >&2; exit 1; fi
+ printf 'PASS missing output provider link rejection: %s\n' "$symbol"
+done
+# Changes to the SDK must fail before an existing provider is replaced.
+cp "$archive" "$work/expected.a"
+while IFS='|' read -r name file; do
+ cp "$work/stdlib/runtime/$file.meh" "$work/original.meh"
+ run ruby -e 'p,name=ARGV;s=File.read(p);abort "missing provider" unless s.sub!(/^fn #{name}\(/,"@unsafe fn #{name}(");File.write(p,s)' "$work/stdlib/runtime/$file.meh" "$name"
+ if produce > "$work/rejected.log" 2>&1; then printf 'Unsafe output provider was accepted\n' >&2; exit 1; fi
+ grep -E 'ordinary (byte-output|declared) signature' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+ cmp "$archive" "$work/expected.a"
+ mv "$work/original.meh" "$work/stdlib/runtime/$file.meh"
+done <<'PROVIDERS'
+runtimeWriteLiteral|syscall_os
+fmtRender|fmt
+fmtDestinationAnsi|fmt
+runtimeExit|traps
+PROVIDERS
+printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
+if (export MEH_AMD64_CALLABLE_ABI=closed; native "$work/rejected.o") > "$work/rejected.log" 2>&1; then printf 'Closed recursive output was accepted\n' >&2; exit 1; fi
+grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+cmp "$work/rejected.o" "$work/expected.o"
+printf 'PASS output contracts, closed policy and output preservation\n'
+if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit "$work/consumer.ll" -o "$work/base.bc"
+ sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
+ run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
+ printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"
+ for level in 0 2; do
+  passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+  run "$AMD64_RAW_OPT" "--passes=$passes" "$work/base.bc" -o "$work/consumer.bc"
+  run "$AMD64_RAW_LLC" -O"$level" -filetype=obj -relocation-model=pic "$work/consumer.bc" -o "$work/llvm-consumer.o"
+  link "$work/llvm.o" "$work/llvm-consumer.o" "$work/llvm-probe.o"
+  run driver "$work/llvm.o" "$work/llvm.c"
+  printf 'PASS LLVM O%s caller with production native runtime: output and lifetime\n' "$level"
+ done
+fi
+[ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
