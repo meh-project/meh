@@ -30,4 +30,5 @@ entry run_stack_bytes,output_stack_bytes
 entry run_c_renderer,output_c_renderer
 entry run_arguments,output_arguments
 entry run_environment,output_environment
+entry run_registry,output_registry
 .section .note.GNU-stack,"",@progbits
