@@ -30,6 +30,16 @@ static unsigned owned_count,owned_freed,owned_nodes,owned_callbacks,owned_boxes,
 #ifdef OWNED_BUFFER_CONTROL
 static unsigned owned_buffers;
 #endif
+#ifdef OWNED_COLLECTION_CONTROL
+static unsigned owned_maps,owned_sets,owned_map_contexts,owned_map_registrations,owned_collection_depth;
+static uint64_t owned_map_capacity;
+extern void map_teardown(uint64_t) __asm__("mehfn.mapTeardownFinish");
+#ifdef LLVM_CONTROL
+extern void collection_nil(uint64_t,uintptr_t,uintptr_t) __asm__("provider.MapSet");
+#else
+extern void collection_nil(uint64_t,uintptr_t,uintptr_t) __asm__("mehfn.mapSet");
+#endif
+#endif
 #ifdef OWNED_ANY_CONTROL
 extern void any_teardown(uint64_t) __asm__("mehfn.anyBoxTeardownFinish");
 #endif
@@ -86,6 +96,35 @@ void owned_free(uintptr_t address) {
   struct owned_string *p=(void *)address;
   if(p->refs || p->capacity || p->length!=owned_string_length) fail("string cleanup header");
  }
+#ifdef OWNED_COLLECTION_CONTROL
+ if(owned_sizes[i]==88 || owned_sizes[i]==64) {
+  uint32_t refs; uint64_t fields[11]={0};
+  memcpy(&refs,(void *)address,4); memcpy(fields,(void *)address,owned_sizes[i]);
+  unsigned map=owned_sizes[i]==88,flag=(unsigned)fields[map ? 3 : 2];
+  uint64_t count=fields[map ? 4 : 3],capacity=fields[map ? 5 : 4];
+  uint64_t expected_count=flag ? 1u : owned_collection_depth;
+  if(map && fields[2]==16) expected_count=0;
+  if(refs || fields[1]!=8 || (map && fields[2]!=8 && fields[2]!=16) || flag>1 ||
+     capacity<16 || (capacity&(capacity-1)) || count!=expected_count)
+   fail("collection header or ownership count");
+  unsigned first=map ? 6 : 5,arrays=map ? 3 : 2;
+  for(unsigned a=first;a<first+arrays;++a) {
+   unsigned data=0; for(;data<owned_count && (uintptr_t)owned_blocks[data]!=fields[a];++data) {}
+   uint64_t width=map && a==8 ? fields[2] : 8;
+   if(data==owned_count || owned_live[data] || owned_sizes[data]!=capacity*width)
+    fail("collection array layout or cleanup order");
+  }
+  if(map) { ++owned_maps; if(fields[10]) owned_map_capacity=capacity; }
+  else ++owned_sets;
+ }
+ if(owned_sizes[i]==24) {
+  uint64_t fields[3]; memcpy(fields,(void *)address,sizeof fields);
+  unsigned owner=0; for(;owner<owned_count && (uintptr_t)owned_blocks[owner]!=fields[0];++owner) {}
+  if(owner==owned_count || owned_live[owner] || owned_sizes[owner]!=88 || fields[1]!=owned_map_capacity || fields[2])
+   fail("map teardown continuation or cleanup order");
+  ++owned_map_contexts;
+ }
+#endif
 #ifdef OWNED_BUFFER_CONTROL
  if(owned_sizes[i]==24) {
   uintptr_t data; int64_t length,capacity;
@@ -105,10 +144,19 @@ void owned_free(uintptr_t address) {
   else {
    unsigned owner=0; for(;owner<owned_count && (uintptr_t)owned_blocks[owner]!=release;++owner) {}
    uint64_t next; memcpy(&next,(void *)address,8);
+#ifdef OWNED_COLLECTION_CONTROL
+   if(descriptor==(uintptr_t)map_teardown) {
+    if(next || owner==owned_count || !owned_live[owner] || owned_sizes[owner]!=24 || payload || owned_coro[OWNED_CLEANUP_OFFSET/8])
+     fail("map cleanup registration");
+    ++owned_map_registrations;
+   } else
+#endif
+   {
    if(next || owner==owned_count || !owned_live[owner] || owned_sizes[owner]!=32 ||
       descriptor!=(uintptr_t)any_teardown || payload || owned_coro[OWNED_CLEANUP_OFFSET/8])
     fail("boxed cleanup context or detached payload");
    ++owned_box_contexts;
+   }
   }
  }
 #endif
@@ -175,6 +223,9 @@ void leakRegister(uint64_t address,int64_t kind,int64_t size) {
  }
  if(owned_registered[i] || size<0 || (!string && !byte_storage && ((uint64_t)size!=owned_sizes[i] ||
     !((kind==4 && size==40) || (kind==1 && size>=32 && (size-32)%8==0)
+#ifdef OWNED_COLLECTION_CONTROL
+      || (kind==2 && size==88) || (kind==3 && size==64)
+#endif
 #ifdef OWNED_CALLABLE_CONTROL
       || (owned_callable_mode && kind==4 && (size==16 || size==24))
 #endif
@@ -214,7 +265,9 @@ void unused_map(uint64_t x) __asm__("mehfn.mapTeardownFinish");
 void unused_any(uint64_t x) __asm__("mehfn.anyBoxTeardownFinish");
 void unused_resume(uint64_t x) { unavailable_callback(x); }
 void unused_channel(uint64_t x) { unavailable_callback(x); }
+#ifndef OWNED_COLLECTION_CONTROL
 void unused_map(uint64_t x) { unavailable_callback(x); }
+#endif
 #ifndef OWNED_ANY_CONTROL
 void unused_any(uint64_t x) { unavailable_callback(x); }
 #endif
@@ -267,6 +320,11 @@ static void owned_controls(void) {
 #if defined(OWNED_NATIVE_PROVIDER) && !defined(LLVM_CONTROL)
  owned_test_stats((uintptr_t)owned_stats);
 #endif
+#ifdef OWNED_COLLECTION_NIL_CONTROL
+ uint64_t key=0,value=0;
+ collection_nil(0,(uintptr_t)&key,(uintptr_t)&value);
+ fail("nil map returned");
+#endif
 #ifdef OWNED_MIXED_CONTROL
  /* The unsafe source captures a live parent frame, including when LLVM
     inlines its small wrapper into the public entry. Keep this C parent. */
@@ -286,7 +344,7 @@ static void owned_controls(void) {
  modes=27;
 #endif
  unsigned first_mode=0;
-#if defined(OWNED_ANY_CONTROL) || defined(OWNED_BUFFER_CONTROL)
+#if defined(OWNED_ANY_CONTROL) || defined(OWNED_BUFFER_CONTROL) || defined(OWNED_COLLECTION_CONTROL)
  /* The heap transport cases uses the existing string-owner path and exact heap ledger. */
  first_mode=9; modes=10;
 #endif
@@ -297,6 +355,9 @@ static void owned_controls(void) {
   uint64_t destroys=owned_stats[10]; (void)destroys; owned_next_free=0; owned_nodes=owned_callbacks=owned_boxes=owned_box_contexts=owned_box_unregistrations=0; memset(owned_coro,0,sizeof owned_coro); owned_current=owned_coro;
 #ifdef OWNED_BUFFER_CONTROL
   owned_buffers=0;
+#endif
+#ifdef OWNED_COLLECTION_CONTROL
+  owned_maps=owned_sets=owned_map_contexts=owned_map_registrations=0; owned_collection_depth=n; owned_map_capacity=0;
 #endif
 #ifdef OWNED_CALLABLE_CONTROL
   owned_callable_mode=mode==9;
@@ -421,6 +482,9 @@ static void owned_controls(void) {
 #ifdef OWNED_BUFFER_CONTROL
   if(owned_buffers!=1) fail("affine buffer allocation/destruction count");
 #endif
+#ifdef OWNED_COLLECTION_CONTROL
+  if(owned_maps!=3 || owned_sets!=2 || owned_map_contexts!=2 || owned_map_registrations!=2) fail("collection allocation/destruction count");
+#endif
   if(moving && n==160 && migrations<2) fail("missing owned stack migration");
   if(moving) {
    free(active); active=NULL; limit=0;
@@ -444,14 +508,20 @@ static void owned_controls(void) {
  expected_retains=sizeof depths/sizeof depths[0];
 #endif
  if(owned_stats[8]!=expected_retains || owned_stats[9] || owned_stats[10]) fail("buffer/list reference counting statistics");
+#elif defined(OWNED_COLLECTION_CONTROL)
+ /* Containers use specialised release paths; their boxed payload exercises
+    the generic release/destruction counters as well. */
+ if(!owned_stats[9] || !owned_stats[10]) fail("missing boxed collection diagnostic path");
 #else
  if(!owned_stats[9] || !owned_stats[10]) fail("missing native diagnostic provider path");
 #endif
 #endif
-#ifdef OWNED_ANY_CONTROL
+#if defined(OWNED_ANY_CONTROL) && !defined(OWNED_COLLECTION_CONTROL)
  puts("boxed cleanup: owned/borrowed recursion, payload lifetime, native providers and moving stacks pass");
 #elif defined(OWNED_BUFFER_CONTROL)
  puts("affine buffer cleanup: recursive moves/borrows, freeze/reuse, native providers and moving stacks pass");
+#elif defined(OWNED_COLLECTION_CONTROL)
+ puts("collection cleanup: recursive maps/sets, owned values, scalar bits, native providers and moving stacks pass");
 #else
  puts("owned cleanup: recursive classes/lists/strings, shared children, owned arguments/results, heap locals, native providers and moving stacks pass");
 #endif
