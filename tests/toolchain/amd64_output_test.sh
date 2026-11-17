@@ -13,7 +13,7 @@ run() { if ! "$@" > "$work/command.log" 2>&1; then cat "$work/command.log" >&2; 
 fixture="$root/tests/toolchain/fixtures/amd64_output"
 providers='runtimeWriteLiteral fmtRender fmtDestinationAnsi runtimeExit Progname
 envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto runtimeEnvironment
-leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday'
+leakRegister leakUnregister leakResize nano now clock sleep bytesSlice osLocal localYear localMonth localDay localHour localMinute localSecond localWeekday localYearday syscallDescriptorLock syscallDescriptorUnlock'
 if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "$work/reference";
 else
  mkdir "$work/project"
@@ -66,7 +66,7 @@ cat >> "$work/driver.c" <<'C'
 static void output_stack_bounds(void);
 C
 sed '/^static int64_t expected(/,$d' "$root/tests/toolchain/fixtures/morestack_migration/recursive_policy.c" >> "$work/driver.c"
-cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" >> "$work/driver.c"
+cat "$fixture/driver.c" "$fixture/faults.inc" "$fixture/arguments.inc" "$fixture/environment.inc" "$fixture/registry.inc" "$fixture/time.inc" "$fixture/bytes.inc" "$fixture/calendar.inc" "$fixture/descriptor_gate.inc" >> "$work/driver.c"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$fixture/probe.s" -o "$work/probe.o"
 for pipeline in legacy local registers; do
  # Keep the archive path separate from the producer's diagnostics.
@@ -87,7 +87,7 @@ for pipeline in legacy local registers; do
  run driver "$archive" "$fixture/registry/driver.c"
  printf 'PASS native registry concurrency with real TLS: %s\n' "$pipeline"
  for symbol in $providers; do
-  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; *) kind=6;; esac
+  case "$symbol" in runtimeWriteLiteral) kind=1;; fmtRender) kind=2;; fmtDestinationAnsi) kind=3;; runtimeExit) kind=4;; Progname) kind=5;; leak*) kind=7;; nano|now|clock|sleep) kind=8;; bytesSlice) kind=9;; osLocal|localYear|localMonth|localDay|localHour|localMinute|localSecond|localWeekday|localYearday) kind=10;; syscallDescriptorLock|syscallDescriptorUnlock) kind=11;; *) kind=6;; esac
   printf '.text\n.globl __wrap_mehfn.%s\n__wrap_mehfn.%s:\n jmp __real_mehfn.%s\n.section .note.GNU-stack,"",@progbits\n' "$symbol" "$symbol" "$symbol" > "$work/wrapper.s"
   run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/wrapper.s" -o "$work/wrapper.o"
   link "$work/untagged.o" "$work/output.o" "$work/probe.o" "--wrap=mehfn.$symbol" "$work/wrapper.o"
@@ -146,7 +146,25 @@ localMinute|host
 localSecond|host
 localWeekday|host
 localYearday|host
+syscallDescriptorLock|descriptor_gate
+syscallDescriptorUnlock|descriptor_gate
 PROVIDERS
+# Releasing an inherited gate cannot enter an allocator or another callback.
+cp "$work/stdlib/runtime/descriptor_gate.meh" "$work/gate-original.meh"
+for action in 'clock()' '_ = rawAlloc(1)'; do
+ run ruby - "$work/stdlib/runtime/descriptor_gate.meh" "$action" <<'RUBY'
+path,action=ARGV
+source=File.read(path)
+body="\t_ = rawAtomicCAS32(allocLock + 4, 1, 0)"
+abort 'missing descriptor release' unless source.sub!(body,"\t#{action}\n"+body)
+File.write(path,source)
+RUBY
+ if produce > "$work/rejected.log" 2>&1; then printf 'Calling descriptor release was accepted\n' >&2; exit 1; fi
+ grep -F 'descriptor unlock requires a bounded non-calling automatic void() runtime entry' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+ cmp "$archive" "$work/expected.a"
+ cp "$work/gate-original.meh" "$work/stdlib/runtime/descriptor_gate.meh"
+done
+printf 'PASS descriptor release rejects callbacks and allocation\n'
 printf 'preserve output\n' > "$work/rejected.o"; cp "$work/rejected.o" "$work/expected.o"
 if (export MEH_AMD64_CALLABLE_ABI=closed; native "$work/rejected.o") > "$work/rejected.log" 2>&1; then printf 'Closed recursive output was accepted\n' >&2; exit 1; fi
 grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
@@ -154,7 +172,7 @@ cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
 if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  run "$work/reference" "$fixture/main.meh" "$work/stdlib" "$work/consumer.ll"
- run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField "$work/consumer.ll" -o "$work/base.bc"
+ run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.RunOutput,mehfn.OutputValues,mehfn.OutputExit,mehfn.ProcessName,mehfn.ProcessArgs,mehfn.ProcessDrop,mehfn.RunEnvironment,mehfn.RegistryChange,mehfn.RunTime,mehfn.TimeSleep,mehfn.ByteSlice,mehfn.ByteDrop,mehfn.LocalTime,mehfn.LocalTimeDrop,mehfn.LocalTimeField,mehfn.DescriptorGate "$work/consumer.ll" -o "$work/base.bc"
  sed 's/output\.RunOutput/mehfn.RunOutput/; s/output\.OutputValues/mehfn.OutputValues/; s/output\.OutputExit/mehfn.OutputExit/' "$fixture/probe.s" > "$work/llvm-probe.s"
  run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/llvm-probe.s" -o "$work/llvm-probe.o"
  printf '#define OUTPUT_LLVM_CONTROL 1\n#define OUTPUT_PREFIX "mehfn."\n' > "$work/llvm.c"; cat "$work/driver.c" >> "$work/llvm.c"

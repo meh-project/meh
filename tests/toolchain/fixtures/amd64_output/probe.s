@@ -34,4 +34,5 @@ entry run_registry,output_registry
 entry run_time,output_time
 entry run_bytes,output_bytes
 entry run_calendar,output_calendar
+entry run_descriptor_gate,output_descriptor_gate
 .section .note.GNU-stack,"",@progbits
