@@ -174,17 +174,17 @@ for pipeline in legacy local registers; do
  owned_driver "$work/callbacks.o"
 done
 
-while IFS='|' read -r source diagnostic; do
+while IFS='|' read -r source diagnostic callable_abi; do
  printf '%s\n' "$source" > "$work/typed/main.meh"
  rc=0
- env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/typed-rejection.log" 2>&1 || rc=$?
+ env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_CALLABLE_ABI="${callable_abi:-${MEH_AMD64_CALLABLE_ABI:-closed}}" "$compiler" build "$work/typed/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/typed-rejection.log" 2>&1 || rc=$?
  if [ "$rc" -ne 1 ] || ! grep -Fq "$diagnostic" "$work/typed-rejection.log" || [ -e "$work/rejected.o" ]; then cat "$work/typed-rejection.log" >&2; exit 1; fi
 done <<'TYPED_REJECTIONS'
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(Record) int64]) int64 { ret callback(new Record) }|native callable arguments require scalar or reference values
 fn Unsupported(callback:borrow[fn(value:borrow[string]) borrow(value) string],value:borrow[string]) int64 { ret len(callback(value)) }|native callable results require scalar or owned reference values
 fn Unsupported(callback:borrow[fn(int64) any,int64]) { a,b=callback(1) }|native callable result pairs require multi-lane return storage
 struct Record { value:int64 } fn Unsupported(callback:borrow[fn(int64) int64],value:Record) int64 { ret callback(value.value) }|native callable values require scalar or reference host signatures
-fn Unsupported(callback:fn(int64) int64,value:int64) int64 { if value>0 { ret Unsupported(callback,value-1) }; ret callback(value) }|open callable frame boundary
+fn Unsupported(callback:fn(int64) int64,value:int64) int64 { if value>0 { ret Unsupported(callback,value-1) }; ret callback(value) }|open callable frame boundary|closed
 extern fn Foreign(callback:borrow[fn(int64) int64]) int64 fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret Foreign(callback) }|native C callable arguments require pair ownership lowering
 extern fn Foreign() fn(int64) int64 fn Unsupported() fn(int64) int64 { ret Foreign() }|native C callable results require pair ownership lowering
 @manual fn Unsupported(callback:borrow[fn(int64) int64]) int64 { ret len([int64(1)])+callback(1) }|native heap classes require automatic ownership
