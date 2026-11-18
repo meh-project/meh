@@ -1,0 +1,191 @@
+@mod runtime
+
+// Full-runtime memory tracing uses bounded raw storage, never managed values
+// while recording. One diagnostic lock orders allocation lifetimes and the
+// actual reference-count operations; timings are not performance measurements.
+const MemoryTraceRecordSize:int64 = 128
+mut memoryTraceSlots:int64 = 65536
+mut memoryTraceEnabled:bool = false
+mut memoryTraceLock:uint64 = 0
+mut memoryTraceBuffer:uint64 = 0
+mut memoryTraceRegistry:uint64 = 0
+mut memoryTraceCapacity:int64 = 0
+mut memoryTraceEvents:int64 = 0
+mut memoryTraceDropped:int64 = 0
+mut memoryTraceOverflow:int64 = 0
+mut memoryTraceNextID:int64 = 0
+mut memoryTraceLive:int64 = 0
+mut memoryTraceLiveBytes:int64 = 0
+mut memoryTracePeakBytes:int64 = 0
+mut memoryTraceAllocatedBytes:int64 = 0
+
+fn memoryTraceEnter() { for rawAtomicCAS32(memoryTraceLock, 0, 1) != 0 {} }
+fn memoryTraceExit() { _ = rawAtomicCAS32(memoryTraceLock, 1, 0) }
+
+// Tombstones preserve probe chains when the allocator reuses an address.
+fn memoryTraceSlot(ptr:uint64, insert:bool) uint64
+{
+	if ptr == 0 { ret 0 }
+	index = (ptr >> 4) & uint(memoryTraceSlots - 1)
+	vacant:uint64
+	for count = 0; count < memoryTraceSlots; count += 1
+	{
+		slot = memoryTraceRegistry + index * 32
+		key = rawLoadPtr(slot, 0)
+		if key == ptr { ret slot }
+		if key == 1 and vacant == 0 { vacant = slot }
+		if key == 0 { if insert { if vacant != 0 { ret vacant }; ret slot }; ret 0 }
+		index = (index + 1) & uint(memoryTraceSlots - 1)
+	}
+	if insert { ret vacant }; ret 0
+}
+fn memoryTraceID(ptr:uint64) uint64
+{
+	slot = memoryTraceSlot(ptr, false)
+	if slot == 0 { ret 0 }; ret rawLoadPtr(slot, 8)
+}
+
+// Caller holds the trace lock. Stack reads follow the existing bounded
+// backtrace policy; eight return PCs identify helpers and their source caller.
+fn memoryTraceRecord(kind:int64, ptr:uint64, id:uint64, detail:uint64, value:uint64)
+{
+	index = memoryTraceEvents; memoryTraceEvents += 1
+	if index >= memoryTraceCapacity { memoryTraceDropped += 1; ret }
+	record = memoryTraceBuffer + uint(index * MemoryTraceRecordSize)
+	rawStore64(record, 0, int(runtimeMonotonic()))
+	rawStore64(record, 8, int(id)); rawStore64(record, 16, int(ptr))
+	rawStore64(record, 24, int(detail)); rawStore64(record, 32, int(value))
+	coro = runtimeCurrentCoro()
+	rawStore64(record, 40, int(coro)); rawStore64(record, 48, int(runtimeThreadID())); rawStore64(record, 56, kind)
+	for i = 0; i < 8; i += 1 { rawStore64(record, 64 + i * 8, 0) }
+	fp = runtimeCurrentFrame(); lower, top = runtimeBacktraceBounds(coro)
+	limit = 1; if coro != 0 { limit = 8 }
+	for i = 0; i < limit and fp != 0; i += 1
+	{
+		if (fp & 7) != 0 or fp > 0xffffffffffffffef { break }
+		if coro != 0 and (lower == 0 or fp < lower or fp + 16 > top) { break }
+		rawStore64(record, 64 + i * 8, int(rawLoadPtr(fp, 8)))
+		next = rawLoadPtr(fp, 0); if next <= fp { break }; fp = next
+	}
+}
+fn memoryTraceAllocate(ptr:uint64, requested:uint64, capacity:uint64, reused:bool)
+{
+	if !memoryTraceEnabled { ret }
+	memoryTraceEnter()
+	memoryTraceNextID += 1; id = uint(memoryTraceNextID)
+	slot = memoryTraceSlot(ptr, true)
+	if slot == 0 { memoryTraceOverflow += 1; id = 0 }
+	else
+	{
+		rawStorePtr(slot, 0, ptr); rawStorePtr(slot, 8, id)
+		rawStore64(slot, 16, int(requested)); rawStore64(slot, 24, int(capacity))
+		memoryTraceLive += 1; memoryTraceLiveBytes += int(requested)
+		if memoryTraceLiveBytes > memoryTracePeakBytes { memoryTracePeakBytes = memoryTraceLiveBytes }
+	}
+	memoryTraceAllocatedBytes += int(requested)
+	memoryTraceRecord(1, ptr, id, requested, capacity)
+	if reused { memoryTraceRecord(9, ptr, id, capacity, 0) }
+	memoryTraceExit()
+}
+fn memoryTraceFree(ptr:uint64)
+{
+	if !memoryTraceEnabled { ret }
+	memoryTraceEnter(); slot = memoryTraceSlot(ptr, false); id:uint64
+	if slot != 0
+	{
+		id = rawLoadPtr(slot, 8); memoryTraceLive -= 1
+		memoryTraceLiveBytes -= rawLoad64(slot, 16); rawStorePtr(slot, 0, 1)
+	}
+	memoryTraceRecord(2, ptr, id, 0, 0); memoryTraceExit()
+}
+fn memoryTraceRef(ptr:uint64, delta:int64) int64
+{
+	if !memoryTraceEnabled { ret rawAtomicAdd32(ptr, delta) }
+	memoryTraceEnter()
+	after = rawAtomicAdd32(ptr, delta); kind = 3; if delta < 0 { kind = 4 }
+	memoryTraceRecord(kind, ptr, memoryTraceID(ptr), uint(after - delta), uint(after))
+	memoryTraceExit(); ret after
+}
+fn memoryTraceObject(ptr:uint64, kind:int64, size:int64)
+{
+	if !memoryTraceEnabled { ret }
+	memoryTraceEnter(); memoryTraceRecord(8, ptr, memoryTraceID(ptr), uint(kind), uint(size)); memoryTraceExit()
+}
+fn memoryTraceDestroy(ptr:uint64, destructor:uint64, id:uint64, ending:bool) uint64
+{
+	if !memoryTraceEnabled { ret 0 }
+	memoryTraceEnter(); kind = 5
+	if ending { kind = 6 } else { id = memoryTraceID(ptr) }
+	memoryTraceRecord(kind, ptr, id, destructor, 0); memoryTraceExit(); ret id
+}
+fn memoryTraceCopy(destination:uint64, source:uint64, count:int64)
+{
+	if !memoryTraceEnabled { ret }
+	memoryTraceEnter(); memoryTraceRecord(7, source, memoryTraceID(source), destination, uint(count)); memoryTraceExit()
+}
+fn memoryTraceStart()
+{
+	path, present = envGet("MEH_MEMORY_TRACE_OUTPUT")
+	if !present or path == "" { ret }
+	capacity = 100000
+	value, configured = envGet("MEH_MEMORY_TRACE_MAX_EVENTS")
+	if configured
+	{
+		parsed, ok = parseInt(value)
+		if !ok or parsed < 1 or parsed > 1000000 { trapWrite("meh memory trace: MAX_EVENTS must be 1..1000000\n"); runtimeAbort() }
+		capacity = parsed
+	}
+	value, configured = envGet("MEH_MEMORY_TRACE_MAX_OBJECTS")
+	if configured
+	{
+		parsed, ok = parseInt(value)
+		if !ok or parsed < 1 or parsed > 1048576 or (parsed & (parsed - 1)) != 0
+		{ trapWrite("meh memory trace: MAX_OBJECTS must be a power of two in 1..1048576\n"); runtimeAbort() }
+		memoryTraceSlots = parsed
+	}
+	memoryTraceCapacity = capacity
+	memoryTraceLock = rawAlloc(4); rawStore32(memoryTraceLock, 0, 0)
+	memoryTraceBuffer = rawAlloc(uint(capacity * MemoryTraceRecordSize))
+	memoryTraceRegistry = rawAlloc(uint(memoryTraceSlots * 32))
+	for i = 0; i < memoryTraceSlots; i += 1 { rawStore64(memoryTraceRegistry, i * 32, 0) }
+	memoryTraceEnabled = true
+}
+// The binary stream starts with a 128-byte little-endian header, then fixed
+// 128-byte records. Shutdown formatting runs after recording is disabled.
+fn memoryTraceStop()
+{
+	if !memoryTraceEnabled { ret }
+	memoryTraceEnabled = false
+	path, _ = envGet("MEH_MEMORY_TRACE_OUTPUT")
+	fd, e = syscallOpenFd(path, "w", 0o600)
+	if e != nil { trapWrite("meh memory trace: cannot open output\n"); runtimeAbort() }
+	header = rawAlloc(128)
+	for i = 0; i < 16; i += 1 { rawStore64(header, i * 8, 0) }
+	// Magic is the bytes MEHMEM01.
+	rawStore64(header, 0, 0x31304d454d48454d)
+	rawStore64(header, 8, MemoryTraceRecordSize)
+	retained = memoryTraceEvents; if retained > memoryTraceCapacity { retained = memoryTraceCapacity }
+	rawStore64(header, 16, retained); rawStore64(header, 24, memoryTraceEvents)
+	rawStore64(header, 32, memoryTraceDropped); rawStore64(header, 40, memoryTraceOverflow)
+	rawStore64(header, 48, memoryTraceLive); rawStore64(header, 56, memoryTraceLiveBytes)
+	rawStore64(header, 64, memoryTracePeakBytes); rawStore64(header, 72, memoryTraceAllocatedBytes)
+	// Static builds use this known runtime symbol to recover the executable slide.
+	rawStore64(header, 80, int(meh_runtime_callback_address(teardownStringCallback)))
+	rawStore64(header, 88, memoryTraceSlots); rawStore64(header, 96, memoryTraceCapacity)
+	memoryTraceWrite(fd, header, 128)
+	memoryTraceWrite(fd, memoryTraceBuffer, retained * MemoryTraceRecordSize)
+	if syscallClose(fd) != nil { trapWrite("meh memory trace: output close failed\n"); runtimeAbort() }
+	rawFree(header); rawFree(memoryTraceBuffer); rawFree(memoryTraceRegistry); rawFree(memoryTraceLock)
+	memoryTraceBuffer = 0; memoryTraceRegistry = 0; memoryTraceLock = 0
+}
+fn memoryTraceWrite(fd:int64, address:uint64, size:int64)
+{
+	position:int64
+	for position < size
+	{
+		n = syscall(SyscallWrite, uint(fd), address + uint(position), uint(size - position), 0, 0, 0)
+		if n == -4 { continue }
+		if n <= 0 { trapWrite("meh memory trace: output write failed\n"); runtimeAbort() }
+		position += n
+	}
+}

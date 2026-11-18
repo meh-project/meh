@@ -6,6 +6,15 @@ amd64 output controls passing. Current findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
+## Memory tracing
+
+- Resolve the LLVM full-runtime concurrent `bytesZeroRaw` crash, reproducible
+  with the unmodified runtime, before enabling LLVM trace acceptance.
+
+- Add exact type/source metadata, ownership boundaries, typed channel handoffs
+  and language-pool activity to the bounded runtime trace.
+- Preserve partial captures across abnormal termination.
+
 ## Native CPU backends
 
 - Finish amd64 lowering: remaining managed fields and collection

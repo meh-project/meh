@@ -75,6 +75,13 @@ targets; FreeBSD embeds the Meh libraries statically. Distribution scripts
 require a self-hosting fixpoint. Builds, installation and packaging do not need
 the docs checkout.
 
+## Memory operation tracing
+
+Use `--runtime full` with `MEH_MEMORY_TRACE_OUTPUT` to capture bounded allocation,
+ARC, lifetime, copy and allocator-reuse records. The offline decoder reports
+operation counts and user call sites; ordinary builds omit the instrumentation.
+See [memory tracing](docs/memory-tracing.md) for commands, controls and coverage.
+
 ## Documentation and tools
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
