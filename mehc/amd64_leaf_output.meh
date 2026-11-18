@@ -348,19 +348,18 @@ fn buildAMD64NativeLeaf(a:compiler.Analyzer, items:[]syntax.Node, primary:string
 		f = module.order[index]; code.currentFunction = f
 		if f.provider=="runtimeEntry" { continue }
 		code.trackRootCalls=false
-		code.items = new([]amd64obj.Item); code.operations = new([]AMD64Operation); code.mark(module.symbol(f))
+		code.operations = new([]AMD64Operation); code.mark(module.symbol(f))
 		if f.provider == "recordExport" { code.valueExport(f) } else if f.provider != "" { code.minimalProvider(f) } else { amd64LeafFunction(f.node, f.sig, code) }
 		if code.error != "" { diagnosticMessage(code.error); ret 1 }
-		f.items = code.items; f.operations = code.operations; f.prologueEnd = code.prologueEnd
+		f.operations = code.operations; f.prologueEnd = code.prologueEnd
 		f.constantData = code.constantData
 		f.homeTypes = code.homeTypes; f.homeIdentities = code.homeIdentities
 	}
 	exportsOK = module.lowerValueExports(code)
 	compiler.TracePhaseEnd(output, "amd64-lower", lowerStarted, exportsOK)
 	if !exportsOK { diagnosticMessage(module.error); ret 1 }
-	// Functions own their lowered streams. Drop the builder's final aliases
-	// before register replacement can leave old instruction lists retained.
-	if code.pipeline == "registers" { code.items = nil; code.operations = nil }
+	// Functions own their lowered streams.
+	code.operations = nil
 	validateStarted = compiler.TracePhaseBegin(output, "amd64-validate")
 	if !module.validateRuntimeContextCalls() { diagnosticMessage(module.error); ret 1 }
 	if !module.validateCoroutineValues() { diagnosticMessage(module.error); ret 1 }
@@ -382,47 +381,49 @@ fn buildAMD64NativeLeaf(a:compiler.Analyzer, items:[]syntax.Node, primary:string
 		if !f.emitted { f.operations = nil; continue }
 		amd64PrepareFrameAnalysis(f)
 		amd64AnalyseOperations(f)
+		before:[]amd64obj.Item = nil
 		if code.pipeline != "legacy" and !f.registersOptimised
 		{
-			before:[]amd64obj.Item = nil; if code.pipeline == "local" { before = f.items }; amd64OptimiseLocal(f)
+			if code.pipeline == "local" { before = amd64OperationItems(f.operations) }
+			amd64OptimiseLocal(f)
 			if code.pipeline == "registers" and f.stackBytes <= 512 { amd64OptimiseRegisters(f) }
-			if code.pipeline == "local"
-			{
-				oldSize = amd64LocalTextSize(before); newSize = amd64LocalTextSize(f.items)
-				if oldSize < 0 or newSize < 0 or newSize > oldSize { f.items = before }
-			}
 		}
 		if code.pipeline != "legacy" and !amd64VerifyStack(f) { code.fail(f.node, "transformed stack exceeds the accepted scalar frame or alignment"); diagnosticMessage(code.error); ret 1 }
-		// Object construction uses the final items, independent of the operations.
+		functionItems = amd64OperationItems(f.operations)
 		f.operations = nil
+		if before != nil
+		{
+			oldSize = amd64LocalTextSize(before); newSize = amd64LocalTextSize(functionItems)
+			if oldSize < 0 or newSize < 0 or newSize > oldSize { functionItems = before }
+		}
 		if module.scalarStackChecks or module.rootedStackChecks or module.ownedStackChecks or module.rawStackChecks
 		{
-			if f.rawCallbackTarget!="" { module.markRawCallbackEntry(f) }
-			else if f.callableEntry { amd64MarkCallableEntry(f) }
+			if f.rawCallbackTarget!="" { functionItems = module.rawCallbackEntryItems(f, functionItems) }
+			else if f.callableEntry { functionItems = amd64CallableEntryItems(functionItems) }
 		}
 		if len(f.rawSymbols) > 0
 		{
 			aliased = new([]amd64obj.Item)
 			for symbol = f.rawSymbols { append(aliased,amd64obj.Label(symbol)) }
-			for item = f.items { append(aliased,item) }; f.items = aliased
+			for item = functionItems { append(aliased,item) }; functionItems = aliased
 		}
 		if len(f.constantData) > 0
 		{
-			last = f.items[len(f.items) - 1].instruction
+			last = functionItems[len(functionItems) - 1].instruction
 			if last == nil or (last.opcode != amd64.RET and last.opcode != amd64.UD2 and last.opcode != amd64.JMP)
 			{
-				i = new amd64.Instruction; i.opcode = amd64.UD2; append(f.items,amd64obj.Instruction(i,nil))
+				i = new amd64.Instruction; i.opcode = amd64.UD2; append(functionItems,amd64obj.Instruction(i,nil))
 			}
-			for item = f.constantData { append(f.items,item) }
+			for item = f.constantData { append(functionItems,item) }
 		}
 		if isAppleTarget(selectedTarget(o))
 		{
 			section = new amd64obj.OutputSection("__TEXT", "__text"); section.flags = 0x80000400; section.alignment = 4
-			section.items = f.items
+			section.items = functionItems
 			// Mach-O functions share the text section; external symbols retain
 			// atom boundaries for dead stripping and independent movement.
 			if len(mach.sections) == 0 { append(mach.sections, section) }
-			else { for item = f.items { append(mach.sections[0].items, item) } }
+			else { for item = functionItems { append(mach.sections[0].items, item) } }
 			declaration = new macho.Symbol; declaration.name = module.symbol(f); declaration.kind = macho.SymbolSection; declaration.external = f.exported
 			append(mach.symbols, declaration)
 		}
@@ -430,14 +431,14 @@ fn buildAMD64NativeLeaf(a:compiler.Analyzer, items:[]syntax.Node, primary:string
 		{
 			if libraryMode or o.freestanding or minimalStartup or hostedStartup
 			{
-				elfSection = new amd64obj.ELFOutputSection(".text." + f.symbol); elfSection.flags = elfobj.Alloc | elfobj.Exec; elfSection.alignment = 4; elfSection.items = f.items
+				elfSection = new amd64obj.ELFOutputSection(".text." + f.symbol); elfSection.flags = elfobj.Alloc | elfobj.Exec; elfSection.alignment = 4; elfSection.items = functionItems
 				if o.freestanding { amd64FreestandingSection(elfSection,f.node) }
 				append(elf.sections, elfSection)
 			}
 			else
 			{
 				append(elf.sections[0].items, amd64obj.Align(4))
-				for item = f.items { append(elf.sections[0].items, item) }
+				for item = functionItems { append(elf.sections[0].items, item) }
 			}
 			elfSymbol = new elfobj.Symbol; elfSymbol.name = f.symbol; elfSymbol.binding = elfobj.Local
 			if (libraryMode or o.freestanding or minimalStartup or hostedStartup) and f.exported { elfSymbol.binding = elfobj.Global }; elfSymbol.type = elfobj.Function
