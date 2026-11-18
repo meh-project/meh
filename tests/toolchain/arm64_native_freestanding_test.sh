@@ -118,11 +118,64 @@ run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target non
 # The runtime-free Linux and FreeBSD paths use the same scalar functions and
 # data, with a target-specific process entry and ELF OS ABI.
 mkdir "$work/hosted"
-cat > "$work/hosted/main.meh" <<'MEH'
+cat > "$work/hosted/foreign.S" <<'ASM'
+.text
+.globl foreign_bool
+.type foreign_bool,%function
+foreign_bool:
+	orr x0, x0, #0x100
+	ret
+.globl foreign_sum
+.type foreign_sum,%function
+foreign_sum:
+	cmp x0, #9
+	b.ne 1f
+	cmp x1, #2
+	b.ne 1f
+	cmp x2, #3
+	b.ne 1f
+	cmp x3, #4
+	b.ne 1f
+	cmp x4, #5
+	b.ne 1f
+	cmp x5, #6
+	b.ne 1f
+	cmp x6, #7
+	b.ne 1f
+	cmp x7, #33
+	b.ne 1f
+	add x0, x0, x7
+	ret
+1:
+	mov x0, #0
+	ret
+ASM
+cat > "$work/hosted/body.in" <<'MEH'
+extern fn foreign_bool(value:bool) bool
+extern fn foreign_sum(a:int64, b:int64, c:int64, d:int64, e:int64, f:int64, g:int64, h:int64) int64
+
 mut value:int64 = 39
 fn bump(step:int64) int64 { value += step; ret value }
-fn main() int64 { ret bump(3) }
+fn Check() int64
+{
+	if foreign_bool(false) or !foreign_bool(true) { ret -1 }
+	if foreign_sum(9, 2, 3, 4, 5, 6, 7, 33) != 42 { ret -2 }
+	ret bump(3)
+}
 MEH
+{
+	printf '%s\n' '@asm linux/arm64 "foreign.S"' '@asm freebsd/arm64 "foreign.S"'
+	cat "$work/hosted/body.in"
+	printf '%s\n' 'fn main() int64 { ret Check() }'
+} > "$work/hosted/main.meh"
+cp "$work/bare/start.S" "$work/hosted/start.S"
+{
+	printf '%s\n' '@asm none/arm64 "foreign.S"' '@asm none/arm64 "start.S"'
+	cat "$work/hosted/body.in"
+	printf '%s\n' 'fn Entry() int64 { ret Check() }'
+} > "$work/hosted/bare.meh"
+run "$compiler" build "$work/hosted/bare.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/hosted/bare"
 for platform in linux freebsd; do
 	run "$compiler" build "$work/hosted/main.meh" --stdlib "$root/stdlib" \
 		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform"
@@ -282,7 +335,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	for format in ennui globals assets svc; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf"; do
+	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
