@@ -149,17 +149,61 @@ foreign_sum:
 1:
 	mov x0, #0
 	ret
+.globl foreign_i8
+.type foreign_i8,%function
+foreign_i8:
+	sxtb w0, w0
+	cmn w0, #7
+	b.ne 2f
+	mov x0, #0x181
+	ret
+2:
+	mov x0, #0
+	ret
+.globl foreign_u16
+.type foreign_u16,%function
+foreign_u16:
+	mov x0, #0x1ffff
+	ret
+.globl foreign_i32
+.type foreign_i32,%function
+foreign_i32:
+	mov x0, #0x180000000
+	ret
 ASM
 cat > "$work/hosted/body.in" <<'MEH'
 extern fn foreign_bool(value:bool) bool
 extern fn foreign_sum(a:int64, b:int64, c:int64, d:int64, e:int64, f:int64, g:int64, h:int64) int64
+extern fn foreign_i8(value:int8) int8
+extern fn foreign_u16() uint16
+extern fn foreign_i32() int32
 
 mut value:int64 = 39
+mut small:int8 = -7
+mut medium:uint16
+mut large:uint32 = 0x80000000
+
 fn bump(step:int64) int64 { value += step; ret value }
+fn change(value:uint8) uint8
+{
+	ret value + uint8(2)
+}
+
+fn wide(value:uint8) uint64 { ret uint64(value) }
+
 fn Check() int64
 {
 	if foreign_bool(false) or !foreign_bool(true) { ret -1 }
 	if foreign_sum(9, 2, 3, 4, 5, 6, 7, 33) != 42 { ret -2 }
+	if int64(foreign_i8(small)) != -127 { ret -3 }
+	medium = foreign_u16()
+	if uint64(medium) != 65535 { ret -4 }
+	medium += uint16(2)
+	if uint64(medium) != 1 { ret -5 }
+	if int64(foreign_i32()) != -2147483648 or uint64(large) != 2147483648 { ret -6 }
+	if uint64(change(uint8(255))) != 1 { ret -7 }
+	if uint64(~medium) != uint64(-2) or uint16(~medium) != uint16(65534) or int64(-small) != 7 { ret -8 }
+	if wide(uint8(255) + uint8(2)) != 257 { ret -9 }
 	ret bump(3)
 }
 MEH
