@@ -64,6 +64,7 @@ begin
    if kind == 7
     copied_bytes += value; row[:bytes] += value
    end
+   object_info = objects[id]
    case kind
    when 1
     objects[id] = {id: id, address: address, bytes: detail, capacity: value, allocated_ns: time, site: site, kind: 'raw'} if id != 0
@@ -86,7 +87,18 @@ begin
     object[:kind] = {0 => 'string', 1 => 'list_or_byte_storage', 2 => 'map', 3 => 'set', 4 => 'class'}.fetch(detail, 'unknown') if object
    end
    if options[:events] && (!options[:site] || site.include?(options[:site]))
-    records << {sequence: sequence, time_ns: time, event: name, object_id: id, address: address, detail: detail, value: value, coroutine_address: coroutine == 0 ? nil : coroutine, worker_thread: worker, frames: frames}
+    object_info ||= objects[id]
+    record = {sequence: sequence, time_ns: time, event: name, object_id: id, address: address, detail: detail, value: value, coroutine_address: coroutine == 0 ? nil : coroutine, worker_thread: worker, frames: frames}
+    record[:runtime_kind] = object_info[:kind] if object_info
+    case kind
+    when 1 then record.merge!(requested_bytes: detail, capacity_bytes: value)
+    when 3, 4 then record.merge!(refcount_before: detail, refcount_after: value)
+    when 5, 6 then record.merge!(callback_address: detail, callback: symbolise.call(detail + 1))
+    when 7 then record.merge!(source_address: address, destination_address: detail, copied_bytes: value)
+    when 8 then record.merge!(category_code: detail, logical_size_bytes: value)
+    when 9 then record[:block_capacity_bytes] = detail
+    end
+    records << record
    end
   end
   summary = {

@@ -17,7 +17,13 @@ raise 'Missing thread context' unless events.all? { |event| event.fetch('worker_
 raise 'Non-monotonic records' unless events.map { |event| event.fetch('time_ns') }.each_cons(2).all? { |a, b| a <= b }
 raise 'Missing user call-site attribution' unless events.any? { |event| event.fetch('frames').any? { |frame| frame.include?('traceWorker+') } }
 raise 'Missing copy accounting' unless normal.fetch('copied_bytes') >= 12
+reference = events.find { |event| event['event'] == 'retain' }
+raise 'Missing named reference fields' unless reference.fetch('refcount_before') == reference.fetch('detail') && reference.fetch('refcount_after') == reference.fetch('value')
+copy = events.find { |event| event['event'] == 'copy' }
+raise 'Missing named copy fields' unless copy.fetch('source_address') == copy.fetch('address') && copy.fetch('destination_address') == copy.fetch('detail') && copy.fetch('copied_bytes') == copy.fetch('value')
 raise 'Invalid live/peak accounting' unless normal.fetch('peak_live_requested_bytes') >= normal.fetch('live_requested_bytes_at_stop')
 raise 'Missing lifetime tracking' unless normal.fetch('longest_completed_lifetimes').any? { |object| object.fetch('lifetime_ns') > 0 }
 raise 'Truncation not reported' unless !truncated.fetch('complete') && truncated.fetch('retained_events') == 8 && truncated.fetch('dropped_events') > 0
 raise 'Registry overflow not reported' unless !overflow.fetch('complete') && overflow.fetch('registry_overflows') > 0
+raise 'Untracked allocations need ID zero' unless overflow.fetch('events').any? { |event| event['event'] == 'allocation' && event['object_id'] == 0 }
+raise 'Untracked allocation claimed as live' if overflow.fetch('largest_live_allocations_in_capture').any? { |object| object.fetch('id') == 0 }
