@@ -83,7 +83,7 @@ CASES
  MEH_LEAK=1; export MEH_LEAK
  for workers in 2 4 10; do
   execute "$work/coroutines" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
-  printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth and cancellation: %s workers=%s\n' "$pipeline" "$workers"
+  printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
  MEH_LEAK=0; export MEH_LEAK
 done
@@ -100,8 +100,9 @@ fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires
 fn worker() { value=17.str(); println(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() { defer println("cleanup") }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
 CASES
-printf 'PASS native coroutine unsupported results, owned frames, temporaries and deferred cleanup diagnostics\n'
+printf 'PASS native coroutine unsupported results, ownership, deferred cleanup and consumed handle diagnostics\n'
 # Failed admission and failed final links must preserve a previously valid image.
 cp "$work/programme" "$work/expected-image"
 printf 'fn main() int64 { ret 0 }\n' > "$work/control/main.meh"
