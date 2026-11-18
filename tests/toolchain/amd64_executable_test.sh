@@ -118,9 +118,50 @@ test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 printf 'Native amd64 executables: 12 executions, deterministic rebuilds, ELF permissions and rejection controls pass without external code-generation/link tools\n'
 
 if [ "$(uname -s)" = Darwin ]; then
+	cat > "$work/cases/foreign.meh" <<'MEH'
+extern fn abs(value:int32) int32
+extern fn fma(a:float64,b:float64,c:float64) float64
+fn main() int64
+{
+	if abs(int32(-73)) != int32(73) { ret 1 }
+	if fma(1.25, 2.0, -1.0) != 1.5 { ret 2 }
+	ret 73
+}
+MEH
+	mkdir "$work/c-call"
+	cat > "$work/c-call/main.meh" <<'MEH'
+extern fn abi_narrow() int8
+extern fn abi_unsigned() uint16
+extern fn abi_bool(value:bool) bool
+extern fn abi_wide(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64,
+	x:float32,y:float64,z:float64,u:float64,v:float64,w:float64,r:float64,s:float64,t:float64) float32
+fn Check() int64
+{
+	if abi_narrow() != int8(-73) or abi_unsigned() != uint16(65531) { ret 1 }
+	if !abi_bool(false) or abi_bool(true) { ret 2 }
+	if abi_wide(1,2,3,4,5,6,7,16777217.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0) != 16777219.0 { ret 3 }
+	ret 0
+}
+MEH
+	cat > "$work/c-call/control.c" <<'C'
+#include <stdbool.h>
+#include <stdint.h>
+int8_t abi_narrow(void) { return -73; }
+uint16_t abi_unsigned(void) { return 65531; }
+bool abi_bool(bool value) { return !value; }
+/* Both Meh float widths use C double at this boundary. */
+double abi_wide(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g,
+                double x, double y, double z, double u, double v, double w, double r, double s, double t) {
+    return (a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 &&
+            x == 16777217.0 && y == 2.0 && z == 3.0 && u == 4.0 && v == 5.0 &&
+            w == 6.0 && r == 7.0 && s == 8.0 && t == 9.0) ? 16777219.0 : 0.0;
+}
+extern int64_t check(void) __asm__("_c-call.Check");
+int main(void) { return (int)check(); }
+C
 	for pipeline in legacy local registers; do
 		export MEH_AMD64_PIPELINE="$pipeline"
-		for spec in calls:73 void:0 named:255 wide:1; do
+		for spec in calls:73 void:0 named:255 wide:1 foreign:73; do
 			name=${spec%:*}; expected=${spec#*:}; image="$work/macos-$name-$pipeline"
 			run "$compiler" build "$work/cases/$name.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$image"
 			test -x "$image"
@@ -132,6 +173,9 @@ RUBY
 			/usr/bin/arch -x86_64 "$image" || actual=$?
 			test "$actual" = "$expected" || { printf 'macOS %s: expected exit %s, got %s\n' "$spec" "$expected" "$actual" >&2; exit 1; }
 		done
+		run env MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/c-call/main.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$work/c-call.o"
+		run /usr/bin/clang -arch x86_64 -Wall -Wextra -Werror -Wl,-dead_strip "$work/c-call/control.c" "$work/c-call.o" -o "$work/c-control"
+		run /usr/bin/arch -x86_64 "$work/c-control"
 	done
 	printf 'preserve output\n' > "$work/rejected"
 	cp "$work/rejected" "$work/expected"
@@ -143,6 +187,10 @@ RUBY
 	if "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --runtime full -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
 	grep -Fq 'macOS executables currently require scalar code' "$work/reject.log"
 	cmp "$work/expected" "$work/rejected"
+	printf 'extern fn managed_argument(value:string)\nfn main() { managed_argument("value") }\n' > "$work/cases/managed.meh"
+	if "$compiler" build "$work/cases/managed.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'macOS native C calls require scalar arguments' "$work/reject.log"
+	cmp "$work/expected" "$work/rejected"
 	test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-	printf 'Native macOS amd64 executables passed all pipelines, strip and failure controls with LLVM code generation denied\n'
+	printf 'Native macOS amd64 executables and scalar C calls passed all pipelines with LLVM code generation denied\n'
 fi
