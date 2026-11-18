@@ -195,6 +195,7 @@ ASM
 extern fn abi_narrow() int8
 extern fn abi_unsigned() uint16
 extern fn abi_bool(value:bool) bool
+extern fn _abi_prefixed() int64
 extern fn abi_wide(a:int64,b:int64,c:int64,d:int64,e:int64,f:int64,g:int64,
 	x:float32,y:float64,z:float64,u:float64,v:float64,w:float64,r:float64,s:float64,t:float64) float32
 fn Check() int64
@@ -202,6 +203,7 @@ fn Check() int64
 	if abi_narrow() != int8(-73) or abi_unsigned() != uint16(65531) { ret 1 }
 	if !abi_bool(false) or abi_bool(true) { ret 2 }
 	if abi_wide(1,2,3,4,5,6,7,16777217.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0) != 16777219.0 { ret 3 }
+	if _abi_prefixed() != 73 { ret 4 }
 	ret 0
 }
 MEH
@@ -211,6 +213,7 @@ MEH
 int8_t abi_narrow(void) { return -73; }
 uint16_t abi_unsigned(void) { return 65531; }
 bool abi_bool(bool value) { return !value; }
+int64_t _abi_prefixed(void) { return 73; }
 /* Both Meh float widths use C double at this boundary. */
 double abi_wide(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g,
                 double x, double y, double z, double u, double v, double w, double r, double s, double t) {
@@ -260,6 +263,11 @@ RUBY
 	printf 'extern fn managed_argument(value:string)\nfn main() { managed_argument("value") }\n' > "$work/cases/managed.meh"
 	if "$compiler" build "$work/cases/managed.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
 	grep -Fq 'macOS native C calls require scalar arguments' "$work/reject.log"
+	cmp "$work/expected" "$work/rejected"
+	printf '@asm darwin/amd64 "context.s"\nextern fn meh_ctx_switch(from:uint64, to:uint64)\nfn main() { meh_ctx_switch(0, 0) }\n' > "$work/cases/context.meh"
+	printf '.text\n.globl _meh_ctx_switch\n_meh_ctx_switch:\n\tretq\n' > "$work/cases/context.s"
+	if "$compiler" build "$work/cases/context.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'coroutine context calls require the selected runtime bridge and exact word ABI' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 	cmp "$work/expected" "$work/rejected"
 	printf '\nmut Text:string = "owned module state"\n' >> "$work/modules/left/left.meh"
 	if "$compiler" build "$work/modules/main.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
