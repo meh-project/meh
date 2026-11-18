@@ -10,7 +10,7 @@ cleanup() {
 trap cleanup EXIT
 clang=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_FREESTANDING_CC:-}" aarch64-none-elf)
 linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_FREESTANDING_LD:-}" aarch64-none-elf)
-mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare"
+mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals"
 cat > "$work/deny/bin/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -35,8 +35,28 @@ fn Entry() int64
 MEH
 {
 	printf '%s\n' '@asm none/arm64 "start.S"'
-	cat "$work/ennui/main.meh"
+	cat <<'GLOBALS'
+@inc ./storage
+mut saved:int64
+mut seen:bool
+
+fn Entry() int64
+{
+	if saved != 0 or seen { ret -1 }
+	Value:int64 = 1
+	storage.Value += Value
+	saved = storage.Value
+	seen = true
+	if !seen { ret -2 }
+	ret saved
+}
+GLOBALS
 } > "$work/bare/main.meh"
+cat > "$work/bare/storage/main.meh" <<'MEH'
+@mod storage
+const base:int64 = 40
+mut Value:int64 = base + 1
+MEH
 cat > "$work/bare/start.S" <<'ASM'
 .section .text._start,"ax",%progbits
 .p2align 2
@@ -71,26 +91,47 @@ for format in pooka encl encl3; do
 done
 test "$(head -c4 "$work/ennui/pooka.pook")" = POOK
 test "$(head -c4 "$work/ennui/encl.encl")" = ENCL
-ruby - "$work/ennui" <<'RUBY'
-dir = ARGV.fetch(0)
-data = File.binread(File.join(dir, 'encl3.encl'))
-abort 'Invalid ENCL image' unless data[0, 4] == 'ENCL' && data[4, 4].unpack1('V') == data.bytesize - 8
-parts = {}
-at = 8
-while at < data.bytesize
-  name = data[at, 4]
-  size = data[at + 4, 4].unpack1('V')
-  abort 'Invalid ENCL chunk' if parts.key?(name) || size > data.bytesize - at - 8
-  parts[name] = data[at + 8, size]
-  at += 8 + size + (size & 1)
+sed '1d' "$work/bare/main.meh" > "$work/globals/main.meh"
+cp -R "$work/bare/storage" "$work/globals/"
+run "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/globals/encl3"
+ruby - "$work/ennui" "$work/globals" <<'RUBY_ENCL'
+ARGV.each_with_index do |dir, index|
+  data = File.binread(File.join(dir, 'encl3.encl'))
+  abort 'Invalid ENCL image' unless data[0, 8] == 'ENCL' + [data.bytesize - 8].pack('V')
+  parts = {}
+  at = 8
+  while at < data.bytesize
+    name, size = data[at, 8].unpack('a4V')
+    payload = data[at + 8, size]
+    abort 'Invalid ENCL chunk' if parts.key?(name) || payload.nil? || payload.bytesize != size
+    parts[name] = payload
+    at += 8 + size + (size & 1)
+  end
+  keys = %w[HEAD BUID CODE]
+  keys += ['DATA', 'BSS '] if index == 1
+  abort 'Invalid ENCL chunks' unless parts.keys == keys
+  version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
+  code = parts.fetch('CODE')
+  abort 'Invalid ENCL entry' unless [version, abi, isa, flags] == [3, 2, 1, 0] && entry % 4 == 0 && entry < code.bytesize
+  File.binwrite(File.join(dir, 'code.bin'), code)
+  assembly = <<~ASM
+    .text
+    .balign 4096
+    .globl mehfn.Entry
+    .set mehfn.Entry, code + #{entry}
+    code:
+    .incbin "code.bin"
+  ASM
+  if index == 1
+    abort 'Invalid ENCL initialised data' unless parts.fetch('DATA') == [41].pack('Q<')
+    abort 'Invalid ENCL zero-fill storage' unless parts.fetch('BSS ') == [9].pack('V')
+    File.binwrite(File.join(dir, 'data.bin'), parts.fetch('DATA'))
+    assembly += ".balign 4096\n.incbin \"data.bin\"\n.zero 9\n"
+  end
+  File.write(File.join(dir, 'code.S'), assembly)
 end
-abort 'Invalid ENCL chunks' unless parts.keys == %w[HEAD BUID CODE]
-version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
-code = parts.fetch('CODE')
-abort 'Invalid ENCL entry' unless [version, abi, isa, flags] == [3, 2, 1, 0] && entry % 4 == 0 && entry < code.bytesize
-File.binwrite(File.join(dir, 'code.bin'), code)
-File.write(File.join(dir, 'code.S'), ".text\n.p2align 2\n.globl mehfn.Entry\n.set mehfn.Entry, code + #{entry}\ncode:\n.incbin \"code.bin\"\n")
-RUBY
+RUBY_ENCL
 
 cp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
 cat > "$work/ennui/main.meh" <<'MEH'
@@ -102,14 +143,29 @@ if "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target enn
 fi
 grep -F 'unsupported freestanding scalar signature' "$work/reject.log"
 cmp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
+cat > "$work/globals/main.meh" <<'MEH'
+mut invalid:float64 = 1.0
+fn Entry() int64 { ret 42 }
+MEH
+cp "$work/globals/encl3.encl" "$work/globals/saved.encl"
+if "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 --force -o "$work/globals/encl3" > "$work/reject.log" 2>&1; then
+	echo 'Unsupported native global compiled' >&2; exit 1
+fi
+grep -F "unsupported freestanding scalar global" "$work/reject.log"
+cmp "$work/globals/encl3.encl" "$work/globals/saved.encl"
 test ! -s "$MEH_DENIED_TOOL_LOG"
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	(cd "$work/ennui" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
+	for format in ennui globals; do
+		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
+	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	run "$linker" -T "$work/bare/kernel.ld" -o "$work/ennui/boot.elf" "$work/bare/start.o" "$work/ennui/code.o"
-	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf"; do
+	for format in ennui globals; do
+		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
+	done
+	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
