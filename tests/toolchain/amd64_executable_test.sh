@@ -258,7 +258,7 @@ RUBY
 	run "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --force -o "$work/stripped"
 	run /usr/bin/arch -x86_64 "$work/stripped"
 	if "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --runtime full -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
-	grep -Fq 'macOS executables currently require scalar code' "$work/reject.log"
+	grep -Fq 'native hosted executables require --static-runtime --static-stdlib' "$work/reject.log"
 	cmp "$work/expected" "$work/rejected"
 	printf 'extern fn managed_argument(value:string)\nfn main() { managed_argument("value") }\n' > "$work/cases/managed.meh"
 	if "$compiler" build "$work/cases/managed.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi

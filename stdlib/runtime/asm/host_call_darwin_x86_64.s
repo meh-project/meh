@@ -1,0 +1,58 @@
+.text
+.subsections_via_symbols
+.globl _meh_native_thread_create_host
+_meh_native_thread_create_host:
+	movq _pthread_create@GOTPCREL(%rip), %r11
+	jmp Lmeh_native_host_call
+.globl _meh_native_thread_join_host
+_meh_native_thread_join_host:
+	movq _pthread_join@GOTPCREL(%rip), %r11
+	jmp Lmeh_native_host_call
+.globl _meh_native_dladdr_host
+_meh_native_dladdr_host:
+	movq _dladdr@GOTPCREL(%rip), %r11
+	jmp Lmeh_native_host_call
+.globl _meh_native_flock_host
+_meh_native_flock_host:
+	movq _flock@GOTPCREL(%rip), %r11
+Lmeh_native_host_call:
+	// Darwin keeps the active stack limit in the saved context register.
+	pushq %rbx
+	pushq %r13
+	pushq %r15
+	movq %rsp, %rbx
+	movq %r11, %r13
+	testq %r15, %r15
+	je 1f
+	// The TLV getter can clobber the four forwarded integer arguments.
+	pushq %rdi
+	pushq %rsi
+	pushq %rdx
+	pushq %rcx
+	callq _meh_tls_coro_get
+	testq %rax, %rax
+	je 2f
+	movq 8(%rax), %rax
+	testq %rax, %rax
+	je 2f
+	movq 48(%rax), %rax
+	testq %rax, %rax
+	je 2f
+	popq %rcx
+	popq %rdx
+	popq %rsi
+	popq %rdi
+	subq $128, %rax
+	andq $-16, %rax
+	movq %rax, %rsp
+	xorq %r15, %r15
+1:
+	callq *%r13
+	movslq %eax, %rax
+	movq %rbx, %rsp
+	popq %r15
+	popq %r13
+	popq %rbx
+	retq
+2:
+	ud2

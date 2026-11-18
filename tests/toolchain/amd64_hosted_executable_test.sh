@@ -34,6 +34,8 @@ export MEH_LEAK=0 MEH_STACK_SIZE=16384 MEH_ARENA=1
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
 target=${AMD64_HOSTED_TARGET:-linux/amd64}
 linker=${AMD64_HOSTED_LINKER:-}
+darwin=false
+case "$target" in darwin/amd64|darwin/x86_64) darwin=true;; esac
 build() (
  source=$1; output=$2; shift 2
  set -- build "$source" --stdlib "$stdlib" --target "$target" --runtime "${runtime_mode:-full}" --static-runtime --static-stdlib --force -o "$output" "$@"
@@ -45,9 +47,14 @@ build() (
 )
 capture() {
  image=$1; shift
- ruby "$fixture/check_elf.rb" "$image" "$target"
+ if $darwin; then
+  ruby -e 'abort "expected a macOS amd64 executable" unless File.binread(ARGV[0],16).unpack("V4").values_at(0,1,3)==[0xfeedfacf,0x01000007,2]' "$image"
+ else
+  ruby "$fixture/check_elf.rb" "$image" "$target"
+ fi
  result=0
  if [ -n "${AMD64_HOSTED_RUNNER:-}" ]; then "$timeout_tool" -k 5 20 "$AMD64_HOSTED_RUNNER" "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
+ elif $darwin; then "$timeout_tool" -k 5 20 /usr/bin/arch -x86_64 "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
  else "$timeout_tool" -k 5 20 "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?; fi
 }
 execute() {
@@ -68,6 +75,7 @@ printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$work/lea
 abi=checked
 # Static provider requests must agree between plans and actual directory builds.
 while IFS='|' read -r flags static; do
+ if $darwin && [ "$static" = true ]; then continue; fi
  set -- $flags
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
  if ! env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target "$target" --runtime full --json "$@" > "$work/plan.json" 2> "$work/plan.log"; then
@@ -202,7 +210,7 @@ export MEH_HOSTED_LINK_FAILURE_LOG="$work/link-failure.log"
 printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$MEH_HOSTED_LINK_FAILURE_LOG"\nexit 91\n' > "$work/linker's failure"; chmod +x "$work/linker's failure"
 original_linker=$linker; linker="$work/linker's failure"
 if build "$work/control/main.meh" "$work/programme" > "$work/reject.log" 2>&1; then printf 'Failed linker published an image\n' >&2; exit 1; fi
-grep -Fq 'linking native hosted executable failed' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+grep -Eq 'linking native (hosted|macOS amd64) executable failed' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 printf '%s\n' "$linker" > "$work/expected-linker"
 cmp "$work/expected-linker" "$work/link-failure.log" || { cat "$work/reject.log" >&2; printf 'Selected linker or argv-zero binding changed\n' >&2; exit 1; }
 cmp "$work/programme" "$work/expected-image"; linker=$original_linker
