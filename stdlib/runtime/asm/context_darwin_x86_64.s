@@ -279,6 +279,7 @@ _meh_native_cond_wait:
 	movq %rsi, 8(%rsp)
 	movl (%rdi), %eax
 	movl %eax, 16(%rsp)
+	movq %rsi, %rdi
 	callq _meh_native_mutex_unlock
 1:
 	movq 0(%rsp), %rdi
@@ -330,6 +331,7 @@ _meh_stage2_cond_wait:
 	movq %rsi, 8(%rsp)
 	movl (%rdi), %eax
 	movl %eax, 16(%rsp)
+	movq %rsi, %rdi
 	callq _meh_stage2_mutex_unlock
 1:
 	movq 0(%rsp), %rdi
@@ -354,9 +356,10 @@ _meh_stage2_cond_wait:
 	retq
 .globl _meh_stage2_mutex_lock
 _meh_stage2_mutex_lock:
-	xorl %eax, %eax
 	movl $1, %ecx
 1:
+	// A failed cmpxchg loads the held value into EAX.
+	xorl %eax, %eax
 	lock cmpxchgl %ecx, (%rdi)
 	je 2f
 	pause

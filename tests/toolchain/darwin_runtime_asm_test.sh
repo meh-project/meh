@@ -71,8 +71,21 @@ case "$(uname -s):$(uname -m)" in
 			-o "$tmp/crc32-amd64-test"
 		if arch -x86_64 /usr/bin/true 2>/dev/null; then
 			arch -x86_64 "$tmp/crc32-amd64-test"
+			awk '
+				/^\.globl / {
+					emit = ($2 ~ /^_meh_stage2_(mutex|cond)_/)
+				}
+				emit { print }
+			' "$root/stdlib/runtime/asm/context_darwin_x86_64.s" > "$tmp/scheduler-lock.s"
+			clang -arch x86_64 -O2 -std=c11 -Wall -Wextra -Werror -pthread \
+				"$root/tests/toolchain/fixtures/darwin_amd64_scheduler/lock.c" \
+				"$tmp/scheduler-lock.s" "$root/stdlib/runtime/asm/syscall_darwin_x86_64.s" \
+				-o "$tmp/scheduler-lock-test"
+			arch -x86_64 "$tmp/scheduler-lock-test"
+			printf 'Darwin amd64 scheduler mutex and condition wait pass\n'
 		else
 			printf 'SKIP Darwin amd64 CRC execution: Intel host or Rosetta required\n'
+			printf 'SKIP Darwin amd64 scheduler mutex execution: Intel host or Rosetta required\n'
 		fi
 		;;
 esac
