@@ -265,10 +265,10 @@ grep -F 'recursive calls require runtime stack growth' "$work/rejected.log" > /d
 cmp "$work/rejected.o" "$work/expected.o"
 printf 'PASS output contracts, closed policy and output preservation\n'
 mkdir "$work/channel-reject"
-for element in string '[]int64' 'chan[int64]'; do
+for element in '[]int64' 'chan[int64]'; do
  printf 'fn Reject() { channel=new(chan[%s],1); free(channel) }\n' "$element" > "$work/channel-reject/main.meh"
  if native "$work/rejected.o" "$work/channel-reject/main.meh" > "$work/rejected.log" 2>&1; then printf 'Unsupported channel payload was accepted\n' >&2; exit 1; fi
- grep -F 'native channel payload requires a supported scalar element' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
+ grep -F 'native channel payload requires a supported scalar or checked string element' "$work/rejected.log" > /dev/null || { cat "$work/rejected.log"; exit 1; }
  cmp "$work/rejected.o" "$work/expected.o"
 done
 printf 'PASS unsupported channel payload rejection and output preservation\n'

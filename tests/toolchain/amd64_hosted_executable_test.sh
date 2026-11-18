@@ -135,13 +135,13 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_collections; do
+ for owners in owned_strings owned_collections string_channels; do
   run build "$fixture/$owners/main.meh" "$work/$owners"
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
    for workers in 2 4 10; do
     execute_workers "$work/$owners" "$workers"
-    printf 'PASS native coroutine %s, branches, cancellation and recursive stack growth: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
+    printf 'PASS native coroutine %s: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
    done
   done
  done
@@ -164,6 +164,7 @@ fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { values=[1,2]; value=values[<-channel]; println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { values=[1,2]; append(values,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[string]) { value=channel.recv()+channel.recv(); println(value) }\nfn main() { channel=new(chan[string],2); channel<-"a"; channel<-"b"; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn use(value:string) { println(value) }\nfn worker() { value=17.str(); use(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() { defer println("cleanup") }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
