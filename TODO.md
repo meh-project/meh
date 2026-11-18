@@ -40,6 +40,8 @@ amd64 output controls passing. Current findings are in
   evaluation order, including calls and assignments; document them and enforce
   them consistently across native backends, LLVM and the interpreter.
 - Repair compound field evaluation order.
+- Instrument generated memory accesses for ASan; current interception checks do
+  not detect out-of-bounds raw Meh loads and stores.
 - Return a diagnostic for out-of-range caller-created linker Unit targets.
 - Support ThreadSanitizer unwind inputs with CIE augmentation `zPLR`.
 - Diagnose intermittent Apple weak-absolute binding differences.
