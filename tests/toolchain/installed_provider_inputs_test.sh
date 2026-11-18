@@ -4,7 +4,7 @@ case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
 compiler=${1:?fresh static compiler required}; stdlib=${2:?frozen standard library required}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 runtime_abi=$(awk '/^const MehRuntimeABIVersion:int64 = / { print $NF }' "$root/mehc/compiler/abi.meh")
-tmp=$(mktemp -d /tmp/meh-installed-inputs.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-installed-inputs.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Installed input artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -110,6 +110,10 @@ if [ -f "$tmp/foreign.c" ]; then shasum -a 256 "$tmp/foreign.c" >> "$tmp/frozen.
 shasum -a 256 "$compiler" "$tmp/query.meh" "$tmp/query-stdlib.meh" "$tmp/selected linker" "$tmp/reference/before.dylib" "$tmp/reference/after.dylib" "$tmp/reference/std-before.dylib" "$tmp/reference/std-after.dylib" >> "$tmp/frozen.sha256"
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
 export MEH_PROVIDER_ORIGINAL="$tmp/providers/libmeh_runtime.dylib" MEH_PROVIDER_SAVED="$tmp/providers/saved.dylib" MEH_PROVIDER_REPLACEMENT="$tmp/reference/after.dylib" MEH_PROVIDER_ARGUMENTS="$tmp/arguments" MEH_PROVIDER_COPY="$tmp/copy"
+build_cached_provider_probe() {
+ env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH LD_LIBRARY_PATH="$tmp/providers" MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" \
+  "$limit" -k 5 90 "$compiler" build "$source" --stdlib "$stdlib" $embed --linker /usr/bin/ld --strip never -o "$image" > "$tmp/cache.log" 2>&1 || { cat "$tmp/cache.log" >&2; exit 1; }
+}
 for kind in ${MEH_INSTALLED_INPUT_KINDS:-runtime stdlib}; do
  source="$tmp/query.meh"; embed=--static-stdlib
  export MEH_PROVIDER_ORIGINAL="$tmp/providers/libmeh_runtime.dylib" MEH_PROVIDER_REPLACEMENT="$tmp/reference/after.dylib"
@@ -133,23 +137,31 @@ for backend in ${MEH_INSTALLED_INPUT_BACKENDS:-native llvm}; do
  mv "$MEH_PROVIDER_SAVED" "$MEH_PROVIDER_ORIGINAL"
  actual=0; DYLD_LIBRARY_PATH="$tmp/providers" "$limit" -k 2 10 "$tmp/program-$kind-$backend" || actual=$?
  [ "$actual" = 8 ] || { printf 'held runtime executable returned %s, expected 8\n' "$actual" >&2; exit 1; }
+ # The mutation wrapper executes arbitrary commands and cannot attest its
+ # linker inputs for reuse. Its held-input assertions are about that link.
+ if [ -d "$tmp/cache-$kind-$backend" ]; then
+  entry=$(find "$tmp/cache-$kind-$backend" -name "program-$kind-$backend.entry" -type f -print)
+  [ -z "$entry" ] || { printf 'custom linker published an executable cache entry\n' >&2; exit 1; }
+ fi
  if [ "${MEH_INSTALLED_INPUT_FOREIGN:-0}" = 1 ]; then
-  if [ -d "$tmp/cache-$kind-$backend" ]; then
-   entries=$(find "$tmp/cache-$kind-$backend" -name '*.entry' -type f -print)
-   [ -z "$entries" ] || { printf 'foreign-source build published a cache entry\n' >&2; exit 1; }
-  fi
   printf 'Installed provider inputs: %s/%s foreign-source driver operands stayed frozen\n' "$kind" "$backend"
   continue
  fi
- find "$tmp/cache-$kind-$backend" -name '*.entry' -type f -exec shasum -a 256 {} + > "$tmp/entries.sha256"
- find "$tmp/cache-$kind-$backend" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/entries.stat"
- rm "$tmp/arguments" "$tmp/copy"
- MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache-$kind-$backend" DYLD_LIBRARY_PATH="$tmp/providers" "$limit" -k 5 90 "$compiler" build "$source" --stdlib "$stdlib" $embed --linker "$tmp/selected linker" --strip never -o "$tmp/program-$kind-$backend" > "$tmp/$kind-$backend.log" 2>&1 || { cat "$tmp/$kind-$backend.log" >&2; exit 1; }
- grep -Fq "BUILD $tmp/program-$kind-$backend: up to date (cached)" "$tmp/$kind-$backend.log" || { cat "$tmp/$kind-$backend.log" >&2; exit 1; }
- [ ! -e "$tmp/arguments" ] || { printf 'warm cache executed selected linker\n' >&2; exit 1; }
- shasum -a 256 -c "$tmp/entries.sha256" > "$tmp/entry-check.log"
- find "$tmp/cache-$kind-$backend" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/entries-after.stat"
- cmp "$tmp/entries.stat" "$tmp/entries-after.stat"
+ # LD_LIBRARY_PATH selects the fixture providers without overriding dyld's
+ # loader environment for the compiler and its attested linker process.
+ cache="$tmp/reuse-cache-$kind-$backend"; image="$tmp/cached-$kind-$backend"
+ build_cached_provider_probe
+ entry=$(find "$cache" -name "cached-$kind-$backend.entry" -type f -print)
+ [ -f "$entry" ] || { printf 'missing installed-provider executable cache entry\n' >&2; exit 1; }
+ shasum -a 256 "$entry" > "$tmp/entry.sha256"
+ stat -f '%i %m %c %z' "$entry" > "$tmp/entry.stat"
+ build_cached_provider_probe
+ grep -Fq "BUILD $image: up to date (cached)" "$tmp/cache.log" || { cat "$tmp/cache.log" >&2; exit 1; }
+ shasum -a 256 -c "$tmp/entry.sha256" > "$tmp/entry-check.log"
+ stat -f '%i %m %c %z' "$entry" > "$tmp/entry-after.stat"
+ cmp "$tmp/entry.stat" "$tmp/entry-after.stat"
+ actual=0; DYLD_LIBRARY_PATH="$tmp/providers" "$limit" -k 2 10 "$image" || actual=$?
+ [ "$actual" = 8 ] || { printf 'cached provider executable returned %s, expected 8\n' "$actual" >&2; exit 1; }
  printf 'Installed provider inputs: %s/%s replacement during linking and warm reuse passed\n' "$kind" "$backend"
 done
 done

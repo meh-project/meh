@@ -71,9 +71,7 @@ amd64 output controls passing. Current findings are in
 
 - Resolve the full-compiler ARM64 LLVM call-contract timeout; complete execution
   assertions within an established resource budget.
-- Refresh shared-provider fixture setup and repair provider/dynlib warm-cache
-  tests (`installed_provider_inputs_test.sh`, `dynlib_inputs_test.sh`) and
-  external-archive unchanged-build reuse.
+- Restore unchanged-build reuse for external archives.
 - Verify source, tool, provider, SDK and link-option cache invalidation, native
   scalar-object cache integration and mapped-image identities on other hosts.
 - Verify isolated installation with freshly matching providers and LLVM absent.

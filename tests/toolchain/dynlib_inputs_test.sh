@@ -129,6 +129,9 @@ if [ "${MEH_DYNLIB_INPUT_LINK:-1}" = 1 ]; then
  [ "$actual" = 17 ] || { printf 'External held library executable returned %s, expected 17\n' "$actual" >&2; exit 1; }
 fi
 if [ "${MEH_DYNLIB_INPUT_CLI:-1}" = 1 ]; then
+ build_cached_dynlib_probe() {
+  MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$tmp/cli-source/main.meh" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --strip never --linker /usr/bin/ld -o "$image" > "$tmp/cache.log" 2>&1 || { cat "$tmp/cache.log" >&2; exit 1; }
+ }
  export MEH_DYNLIB_MUTATE_PATH="$tmp/data/current.dylib" MEH_DYNLIB_BACKUP="$tmp/data/current.saved" MEH_DYNLIB_REPLACEMENT="$tmp/data/after.dylib" MEH_DYNLIB_LINK_ARGS="$tmp/arguments"
  for backend in ${MEH_DYNLIB_CLI_BACKENDS:-native llvm}; do
   selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
@@ -145,15 +148,25 @@ if [ "${MEH_DYNLIB_INPUT_CLI:-1}" = 1 ]; then
   cp -p "$tmp/data/before.dylib" "$tmp/data/libfixture.dylib"
   actual=0; "$limit" -k 2 10 "$tmp/cli-$backend" || actual=$?
   [ "$actual" = 17 ] || { printf 'CLI held-library executable returned %s\n' "$actual" >&2; exit 1; }
-  find "$tmp/cache-cli-$backend" -name '*.entry' -type f -exec shasum -a 256 {} + > "$tmp/cli-entry.sha256"
-  find "$tmp/cache-cli-$backend" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cli-entry.stat"
-  rm "$tmp/arguments"
-  MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache-cli-$backend" "$limit" -k 5 90 "$compiler" build "$tmp/cli-source/main.meh" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --strip never --linker "$tmp/selected linker" -o "$tmp/cli-$backend" > "$tmp/cli-$backend.log" 2>&1 || { cat "$tmp/cli-$backend.log" >&2; exit 1; }
-  grep -Fq "BUILD $tmp/cli-$backend: up to date (cached)" "$tmp/cli-$backend.log" || { cat "$tmp/cli-$backend.log" >&2; exit 1; }
-  [ ! -e "$tmp/arguments" ] || { printf 'warm cache invoked selected linker\n' >&2; exit 1; }
+  if [ -d "$tmp/cache-cli-$backend" ]; then
+   entry=$(find "$tmp/cache-cli-$backend" -name "cli-$backend.entry" -type f -print)
+   [ -z "$entry" ] || { printf 'custom linker published an executable cache entry\n' >&2; exit 1; }
+  fi
+  # The mutation wrapper is deliberately opaque to tool attestation. Use the
+  # normal Apple linker for the separate unchanged-input reuse control.
+  cache="$tmp/cache-warm-$backend"; image="$tmp/cached-$backend"
+  build_cached_dynlib_probe
+  entry=$(find "$cache" -name "cached-$backend.entry" -type f -print)
+  [ -f "$entry" ] || { printf 'missing dynlib executable cache entry\n' >&2; exit 1; }
+  shasum -a 256 "$entry" > "$tmp/cli-entry.sha256"
+  stat -f '%i %m %c %z' "$entry" > "$tmp/cli-entry.stat"
+  build_cached_dynlib_probe
+  grep -Fq "BUILD $image: up to date (cached)" "$tmp/cache.log" || { cat "$tmp/cache.log" >&2; exit 1; }
   shasum -a 256 -c "$tmp/cli-entry.sha256" > "$tmp/cli-entry-check.log"
-  find "$tmp/cache-cli-$backend" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cli-entry-after.stat"
+  stat -f '%i %m %c %z' "$entry" > "$tmp/cli-entry-after.stat"
   cmp "$tmp/cli-entry.stat" "$tmp/cli-entry-after.stat"
+  actual=0; "$limit" -k 2 10 "$image" || actual=$?
+  [ "$actual" = 17 ] || { printf 'Cached dynlib executable returned %s, expected 17\n' "$actual" >&2; exit 1; }
   printf 'Held @dynlib CLI: %s replacement during external linking and unchanged warm reuse passed\n' "$backend"
  done
 fi
