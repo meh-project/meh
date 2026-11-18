@@ -16,6 +16,25 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 fail() { printf 'shared C ABI: %s\n' "$*" >&2; exit 1; }
+# A compiler-layout project builds its own provider from the selected SDK.
+# Keep both consumers on that provider so a developer's installation cannot
+# supply the runtime by accident or prevent the ABI assertions from running.
+mkdir -p "$tmp/provider/mehc"
+ln -s "$stdlib" "$tmp/provider/stdlib"
+cat > "$tmp/provider/mehc/mehkfile" <<'MEH'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("example.com/abi/provider")
+	b = p.Binary("probe")
+	b.Source("main.meh")
+	mehk.AddProject(p)
+}
+MEH
+printf 'fn main() {}\n' > "$tmp/provider/mehc/main.meh"
+MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/provider-cache" gtimeout -k 5 150 "$mehc" build "$tmp/provider/mehc" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/provider.log" 2>&1 || { cat "$tmp/provider.log" >&2; fail 'could not build the shared runtime fixture'; }
+export DYLD_LIBRARY_PATH="$tmp/provider/mehc/darwin-arm64/auto"
+[ -f "$DYLD_LIBRARY_PATH/libmeh_runtime.dylib" ] || fail 'shared runtime fixture missing'
 mkdir -p "$tmp/library" "$tmp/consumer"
 cat > "$tmp/library/mehkfile" <<'MEH'
 @inc mehk
