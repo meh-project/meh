@@ -245,6 +245,27 @@ RUBY_ELF
 # Ennui needs neither an assembler nor a system linker for the same scalar code.
 rm "$work/deny/bin/clang"
 for name in clang clang++ ld.lld llvm-objcopy; do ln -s blocked "$work/deny/bin/$name"; done
+cat > "$work/hosted/floats.meh" <<'MEH'
+mut stored:float32 = 16777217.0
+
+fn scale(bias:int64, value:float64) float64
+{
+	ret value * 2.0 + float64(bias)
+}
+
+fn main() int64
+{
+	if float64(stored) != 16777217.0 { ret 1 }
+	if float64(float32(stored)) != 16777216.0 { ret 2 }
+	stored = 4.25
+	if scale(2, float64(stored)) != 10.5 { ret 3 }
+	ret int64(scale(2, 20.0))
+}
+MEH
+for platform in linux freebsd; do
+	run "$compiler" build "$work/hosted/floats.meh" --stdlib "$root/stdlib" --opt=balanced \
+		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform-floats"
+done
 for format in pooka encl encl3; do
 	run "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 		--runtime none --format "$format" -o "$work/ennui/$format"
