@@ -10,7 +10,7 @@ cleanup() {
 trap cleanup EXIT
 clang=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_FREESTANDING_CC:-}" aarch64-none-elf)
 linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_FREESTANDING_LD:-}" aarch64-none-elf)
-mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals" "$work/assets"
+mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals" "$work/assets" "$work/svc"
 cat > "$work/deny/bin/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -65,6 +65,10 @@ cat > "$work/bare/start.S" <<'ASM'
 _start:
 	mov x3, #0x41000000
 	mov sp, x3
+	adrp x3, vectors
+	add x3, x3, :lo12:vectors
+	msr vbar_el1, x3
+	isb
 	bl mehfn.Entry
 	cmp x0, #42
 	cset x2, ne
@@ -77,6 +81,35 @@ _start:
 result:
 	.quad 0x20026
 	.quad 1
+.section .text.vectors,"ax",%progbits
+.balign 2048
+vectors:
+	b supervisor
+	.space 508
+	b supervisor
+	.space 1532
+supervisor:
+	mrs x9, esr_el1
+	lsr x9, x9, #26
+	cmp x9, #0x15
+	b.ne supervisor_failure
+	cmp x8, #7
+	b.ne supervisor_failure
+	cmp x0, #11
+	b.ne supervisor_failure
+	cmp x1, #12
+	b.ne supervisor_failure
+	cmp x2, #13
+	b.ne supervisor_failure
+	cmp x3, #14
+	b.ne supervisor_failure
+	mov x0, #42
+	mov x3, #29
+	eret
+supervisor_failure:
+	mov x0, #1
+	mov x3, #0
+	eret
 ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
@@ -146,7 +179,31 @@ fn Entry() int64
 MEH
 run "$compiler" build "$work/assets/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 	--runtime none --format encl3 -o "$work/assets/encl3"
-ruby - "$work/ennui" "$work/globals" "$work/assets" <<'RUBY_ENCL'
+cat > "$work/svc/main.meh" <<'MEH'
+mut order:uint64
+mut received:uint64
+
+fn arg(value:uint64) uint64
+{
+	order = order * 10 + value
+	ret value + 10
+}
+
+@unsafe
+fn Entry() int64
+{
+	received, status = rawSvc(uint64(7), arg(1), arg(2), arg(3), arg(4))
+	if order != 1234 or received != 42 or status != 29 { ret -6 }
+	_, status = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	if status != 29 { ret -7 }
+	value, _ = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	_, _ = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	ret int64(value)
+}
+MEH
+run "$compiler" build "$work/svc/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/svc/encl3"
+ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" <<'RUBY_ENCL'
 ARGV.each do |dir|
   kind = File.basename(dir)
   data = File.binread(File.join(dir, 'encl3.encl'))
@@ -162,6 +219,7 @@ ARGV.each do |dir|
   end
   keys = %w[HEAD BUID CODE]
   keys += ['DATA', 'BSS '] if kind == 'globals'
+  keys << 'BSS ' if kind == 'svc'
   abort 'Invalid ENCL chunks' unless parts.keys == keys
   version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
   code = parts.fetch('CODE')
@@ -184,6 +242,9 @@ ARGV.each do |dir|
     abort 'Invalid ENCL zero-fill storage' unless parts.fetch('BSS ') == [9].pack('V')
     File.binwrite(File.join(dir, 'data.bin'), parts.fetch('DATA'))
     assembly += ".balign 4096\n.incbin \"data.bin\"\n.zero 9\n"
+  elsif kind == 'svc'
+    abort 'Invalid supervisor test zero-fill storage' unless parts.fetch('BSS ') == [16].pack('V')
+    assembly += ".balign 4096\n.zero 16\n"
   end
   File.write(File.join(dir, 'code.S'), assembly)
 end
@@ -214,14 +275,14 @@ test ! -s "$MEH_DENIED_TOOL_LOG"
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	for format in ennui globals assets; do
+	for format in ennui globals assets svc; do
 		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
 	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	for format in ennui globals assets; do
+	for format in ennui globals assets svc; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf"; do
+	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
