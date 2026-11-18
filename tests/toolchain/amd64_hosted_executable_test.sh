@@ -118,6 +118,12 @@ CASES
   cat "$work/stdout" "$work/stderr" >&2; printf 'Hosted channel deadlock status %s, expected 134\n' "$result" >&2; exit 1
  fi
  printf 'PASS native hosted channel deadlock detection: %s\n' "$pipeline"
+ run build "$fixture/script/main.meh" "$work/script"
+ printf 'script 15\ndone 3\n' > "$work/script-expected"
+ MEH_LEAK=1; export MEH_LEAK
+ execute "$work/script" 0 "$work/script-expected" "$work/leak-expected"
+ MEH_LEAK=0; export MEH_LEAK
+ printf 'PASS native top-level script imports, locals, ownership and deferred cleanup: %s\n' "$pipeline"
  run build "$fixture/coroutines/main.meh" "$work/coroutines"
  MEH_LEAK=1; export MEH_LEAK
  for workers in 2 4 10; do
