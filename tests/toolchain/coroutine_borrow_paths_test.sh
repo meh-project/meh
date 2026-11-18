@@ -31,7 +31,7 @@ build_object()
 	output=$3
 	log=$4
 	MEH_BACKEND="${backend#darwin-arm64}" MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$tmp/cache-$backend-$(basename "$output")" \
-		"$timeout" -k 5 90 "$compiler" build "$source" --stdlib "$stdlib" --force -o "$output" > "$log" 2>&1
+		"$timeout" -k 5 90 "$compiler" build "$source" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$output" > "$log" 2>&1
 }
 
 positive="$MEH_BENCH_ROOT/darwin-arm64/borrowed-record-coroutines.meh"
