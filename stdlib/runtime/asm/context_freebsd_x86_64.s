@@ -64,7 +64,7 @@ meh_tls_coro_set:
 .globl meh_tls_stack_limit_get
 .type meh_tls_stack_limit_get,@function
 meh_tls_stack_limit_get:
-	movq %r15, %rax
+	movq %fs:meh_tls_state@TPOFF+16, %rax
 	retq
 .size meh_tls_stack_limit_get, .-meh_tls_stack_limit_get
 .globl meh_stack_limit
@@ -75,7 +75,7 @@ meh_stack_limit:
 .globl meh_tls_stack_limit_set
 .type meh_tls_stack_limit_set,@function
 meh_tls_stack_limit_set:
-	movq %rdi, %r15
+	movq %rdi, %fs:meh_tls_state@TPOFF+16
 	retq
 .size meh_tls_stack_limit_set, .-meh_tls_stack_limit_set
 .globl meh_tls_alt_stack_get
@@ -285,25 +285,26 @@ meh_uc_set_fp:
 	retq
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
-	movq %rsi, 136(%rdi)
+	// The interrupted context keeps its original general registers.
+	movq %rsi, %fs:meh_tls_state@TPOFF+16
 	retq
 .globl meh_arena_assign
 meh_arena_assign:
-	movq %rsi, 104(%rdi)
-	movq %rsi, 64(%rdi)
-	movq %rdx, 96(%rdi)
-	movq %rdx, 72(%rdi)
-	movq $0, 80(%rdi)
-	movq $0, 112(%rdi)
-	movl $1, 88(%rdi)
+	movq %rsi, 112(%rdi)
+	movq %rsi, 72(%rdi)
+	movq %rdx, 104(%rdi)
+	movq %rdx, 80(%rdi)
+	movq $0, 88(%rdi)
+	movq $0, 120(%rdi)
+	movl $1, 96(%rdi)
 	retq
 .globl meh_arena_clear
 meh_arena_clear:
-	movq $0, 104(%rdi)
-	movq $0, 64(%rdi)
-	movq $0, 96(%rdi)
 	movq $0, 112(%rdi)
-	movl $0, 88(%rdi)
+	movq $0, 72(%rdi)
+	movq $0, 104(%rdi)
+	movq $0, 120(%rdi)
+	movl $0, 96(%rdi)
 	retq
 
 .globl meh_monotonic_ns
@@ -342,8 +343,8 @@ meh_stack_grow_more:
 	movq %rdi, %r12
 	movq %rsi, %r13
 	movq %rdx, %r14
-	movq 64(%r12), %r15
-	movq 80(%r12), %rax
+	movq 72(%r12), %r15
+	movq 88(%r12), %rax
 	movq %rax, 0(%rsp)
 	movq %rax, 8(%rsp)
 1:
@@ -372,7 +373,7 @@ meh_stack_grow_more:
 	jmp 1b
 4:
 	movq 8(%rsp), %rax
-	movq %rax, 80(%r12)
+	movq %rax, 88(%r12)
 	addq $16, %rsp
 	popq %r15
 	popq %r14
@@ -478,9 +479,9 @@ meh_relocate_context:
 3:
 	movq 48(%rdi), %r9
 	cmpq %rsi, %r9
-	jb 6f
+	jb 9f
 	cmpq %rdx, %r9
-	jae 6f
+	jae 9f
 	testq %rcx, %rcx
 	js 7f
 	addq %rcx, %r9
@@ -491,6 +492,14 @@ meh_relocate_context:
 	subq %r10, %r9
 8:
 	movq %r9, 48(%rdi)
+9:
+	movq 64(%rdi), %r9
+	cmpq %rsi, %r9
+	jb 6f
+	cmpq %rdx, %r9
+	jae 6f
+	addq %rcx, %r9
+	movq %r9, 64(%rdi)
 6:
 	retq
 .globl meh_ctx_switch
@@ -506,6 +515,8 @@ meh_ctx_switch:
 	movq %rax, 48(%rdi)
 	movq (%rsp), %rax
 	movq %rax, 56(%rdi)
+	movq %fs:meh_tls_state@TPOFF+16, %rax
+	movq %rax, 64(%rdi)
 	movq 0(%rsi), %rbx
 	movq 8(%rsi), %rbp
 	movq 16(%rsi), %r12
@@ -514,6 +525,8 @@ meh_ctx_switch:
 	movq 40(%rsi), %r15
 	movq 48(%rsi), %rsp
 	movq 56(%rsi), %rax
+	movq 64(%rsi), %r11
+	movq %r11, %fs:meh_tls_state@TPOFF+16
 	jmp *%rax
 .size meh_ctx_switch, .-meh_ctx_switch
 .globl meh_ctx_restore
@@ -527,6 +540,8 @@ meh_ctx_restore:
 	movq 40(%rdi), %r15
 	movq 48(%rdi), %rsp
 	movq 56(%rdi), %rax
+	movq 64(%rdi), %r11
+	movq %r11, %fs:meh_tls_state@TPOFF+16
 	jmp *%rax
 .size meh_ctx_restore, .-meh_ctx_restore
 .globl meh_ctx_prepare
@@ -535,7 +550,8 @@ meh_ctx_prepare:
 	subq $8, %rdx
 	movq %rdx, 48(%rdi)
 	movq %rcx, 56(%rdi)
-	movq %r8, 40(%rdi)
+	movq $0, 40(%rdi)
+	movq %r8, 64(%rdi)
 	retq
 .globl meh_coro_context_sp
 .type meh_coro_context_sp,@function
@@ -568,7 +584,6 @@ meh_coro_worker_thread_address:
 .globl meh_coro_worker_thread_trampoline
 .type meh_coro_worker_thread_trampoline,@function
 meh_coro_worker_thread_trampoline:
-	xorq %r15, %r15
 	jmp mehfn.coroNativeWorkerThread
 .size meh_coro_worker_thread_trampoline, .-meh_coro_worker_thread_trampoline
 .globl meh_runtime_entry_adapter
@@ -576,7 +591,6 @@ meh_runtime_entry_adapter:
 	jmpq *%rdi
 .globl meh_runtime_main
 meh_runtime_main:
-	xorq %r15, %r15
 	pushq %r12
 	movq %rdi, %r12
 	callq mehfn.runtimeStartup
@@ -587,7 +601,6 @@ meh_runtime_main:
 	retq
 .globl meh_runtime_main_simple
 meh_runtime_main_simple:
-	xorq %r15, %r15
 	pushq %r12
 	movq %rdi, %r12
 	callq mehfn.runtimeStartup
@@ -613,8 +626,9 @@ meh_morestack:
 	mov %rbx, -80(%rbp)
 	mov 8(%rbp), %rbx
 	mov %rbx, -72(%rbp)
-	mov %r15, -8(%rbp)
-	xor %r15, %r15
+	movq %fs:meh_tls_state@TPOFF+16, %rax
+	movq %rax, -8(%rbp)
+	movq $0, %fs:meh_tls_state@TPOFF+16
 	// Keep the migration frame on the old stack, but run the policy-side
 	// migration on the per-thread emergency stack when the old arena slot is
 	// nearly exhausted.
