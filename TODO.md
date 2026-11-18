@@ -6,6 +6,13 @@ amd64 output controls passing. Current findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
+## Priority investigations
+
+- Review `feature/memory-operation-trace` before the next ARC profiling pass.
+  Use the Butterd capture to identify allocation, copy and ARC hotspots by call
+  site. See `docs/memory-tracing.md` on the branch. Validate amd64 and LLVM
+  separately before claiming broader support.
+
 ## Native CPU backends
 
 - Finish amd64 lowering: remaining managed fields and collection
