@@ -30,7 +30,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny
 # The selected C driver and target strip tool must also bypass LLVM discovery.
 for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extract; do ln -s "$work/deny/blocked" "$work/llvm/bin/$tool"; done
 # Custom runners must forward these environment values and signal exit statuses.
-export MEH_LEAK=0 MEH_STACK_SIZE=16384
+export MEH_LEAK=0 MEH_STACK_SIZE=16384 MEH_ARENA=1
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
 linker=${AMD64_HOSTED_LINKER:-}
 build() (
@@ -130,10 +130,19 @@ CASES
   execute "$work/coroutines" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
+ run build "$fixture/owned_strings/main.meh" "$work/owned-strings"
+ for arena in 1 0; do
+  MEH_ARENA=$arena; export MEH_ARENA
+  for workers in 2 4 10; do
+   execute "$work/owned-strings" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
+   printf 'PASS native coroutine local strings, branches, return values, cancellation and recursive stack growth: %s workers=%s arena=%s\n' "$pipeline" "$workers" "$arena"
+  done
+ done
+ MEH_ARENA=1; export MEH_ARENA
  MEH_LEAK=0; export MEH_LEAK
 done
-# Until cancellation can unwind owned frames, reject both local owners and
-# unnamed managed operands rather than accepting a leaking coroutine body.
+# Keep unsupported owner types and unnamed managed operands rejected until
+# their cancellation cleanup is implemented alongside named string homes.
 while IFS='|' read -r body diagnostic; do
  printf '%b\n' "$body" > "$work/control/main.meh"
  if build "$work/control/main.meh" "$work/rejected" > "$work/reject.log" 2>&1; then
@@ -142,8 +151,11 @@ while IFS='|' read -r body diagnostic; do
  grep -Fq "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 done <<'CASES'
 fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
-fn worker() { value=17.str(); println(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker() { value=[1,2]; println(len(value)) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn use(value:string) { println(value) }\nfn worker() { value=17.str(); use(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() { defer println("cleanup") }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
 CASES
