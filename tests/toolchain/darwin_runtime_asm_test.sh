@@ -83,9 +83,15 @@ case "$(uname -s):$(uname -m)" in
 				-o "$tmp/scheduler-lock-test"
 			arch -x86_64 "$tmp/scheduler-lock-test"
 			printf 'Darwin amd64 scheduler mutex and condition wait pass\n'
+			clang -arch x86_64 -O2 -std=c11 -Wall -Wextra -Werror -Wl,-dead_strip \
+				"$root/tests/toolchain/fixtures/darwin_amd64_scheduler/host_call.c" \
+				"$tmp/host_call_darwin_x86_64.o" -o "$tmp/host-call-test"
+			arch -x86_64 "$tmp/host-call-test"
+			printf 'Darwin amd64 host-stack bridge preserves C results\n'
 		else
 			printf 'SKIP Darwin amd64 CRC execution: Intel host or Rosetta required\n'
 			printf 'SKIP Darwin amd64 scheduler mutex execution: Intel host or Rosetta required\n'
+			printf 'SKIP Darwin amd64 host-stack execution: Intel host or Rosetta required\n'
 		fi
 		;;
 esac
