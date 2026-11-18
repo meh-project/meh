@@ -77,7 +77,7 @@ cp "$archive" "$work/verified.a"
 cp "$(dirname "$archive")/meh_runtime.h" "$work/verified.h"
 policy=closed
 if produce > "$work/negative.log" 2>&1; then printf 'Closed ABI unexpectedly packaged a native runtime\n' >&2; exit 1; fi
-grep -q 'amd64-native library packaging requires a checked full Linux runtime archive' "$work/negative.log"
+grep -q 'amd64-native library packaging requires a checked Linux runtime archive in auto or full mode' "$work/negative.log"
 [ ! -s "$work/denied.log" ]
 cmp "$archive" "$work/verified.a"
 cmp "$(dirname "$archive")/meh_runtime.h" "$work/verified.h"

@@ -35,7 +35,7 @@ export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HO
 linker=${AMD64_HOSTED_LINKER:-}
 build() (
  source=$1; output=$2; shift 2
- set -- build "$source" --stdlib "$stdlib" --target linux/amd64 --runtime full --static-runtime --static-stdlib --force -o "$output" "$@"
+ set -- build "$source" --stdlib "$stdlib" --target linux/amd64 --runtime "${runtime_mode:-full}" --static-runtime --static-stdlib --force -o "$output" "$@"
  if [ -n "${AMD64_HOSTED_CC:-}" ]; then set -- "$@" --cc "$AMD64_HOSTED_CC"; fi
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
  if [ -n "$linker" ]; then set -- "$@" --linker "$linker"; fi
@@ -151,6 +151,18 @@ CASES
  MEH_ARENA=1; export MEH_ARENA
  MEH_LEAK=0; export MEH_LEAK
 done
+# A release provider must omit telemetry and ignore diagnostic environment
+# controls while preserving the same managed operations and hosted startup.
+runtime_mode=auto
+run build "$work/project" "$work/release"
+MEH_LEAK=1; export MEH_LEAK
+execute "$work/release" 37 "$work/expected" "$work/empty" 'two words' 'å'
+MEH_LEAK=0; export MEH_LEAK
+if strings "$work/release" | grep -Eq 'MEH_MEMORY_TRACE|MEH_CORO_TRACE|MEH_PROFILE_OUTPUT|meh leak report:'; then
+ printf 'Release executable retained optional runtime diagnostics\n' >&2; exit 1
+fi
+unset runtime_mode
+printf 'PASS native hosted release runtime policy and diagnostic exclusion\n'
 # Keep unsupported owner types and unnamed managed operands rejected until
 # their cancellation cleanup is implemented alongside named collection homes.
 while IFS='|' read -r body diagnostic; do
