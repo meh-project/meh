@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: elf_image_reader_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-elf-image-reader.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-elf-image-reader.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'ELF image reader artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -47,6 +47,28 @@ for variant in undefined empty; do
 done
 ruby "$root/tests/object/elf_image_reader/sectionless.rb" "$tmp" "$dump"
 ruby "$root/tests/object/elf_image_reader/dynamic_relocations.rb" "$tmp"
+cat >"$tmp/ifunc.c" <<'C'
+static int implementation(void) { return 37; }
+static int (*resolve(void))(void) { return implementation; }
+int selected(void) __attribute__((ifunc("resolve")));
+int entry(void) { return selected(); }
+C
+"$cc" --target=x86_64-unknown-freebsd -fno-pie -c "$tmp/ifunc.c" -o "$tmp/ifunc-input"
+"$linker" -static -e entry "$tmp/ifunc-input" -o "$tmp/freebsd-ifunc.exe"
+ruby - "$tmp" <<'RUBY'
+dir = ARGV.fetch(0)
+bytes = File.binread(File.join(dir, 'freebsd-ifunc.exe'))
+offset = bytes.byteslice(40, 8).unpack1('Q<')
+width, count = bytes.byteslice(58, 4).unpack('v2')
+section = count.times.map { |i| bytes.byteslice(offset + i * width, width) }.find do |s|
+  s.byteslice(4, 4).unpack1('V') == 4 && s.byteslice(40, 4).unpack1('V').zero?
+end
+abort 'missing symbol-free relocation section' unless section
+record = section.byteslice(24, 8).unpack1('Q<')
+abort 'missing symbol-free IRELATIVE record' unless bytes.byteslice(record + 8, 8).unpack1('Q<') == 37
+bytes[record + 12, 4] = [1].pack('V')
+File.binwrite(File.join(dir, 'bad-ifunc-missing-symbol.elf'), bytes)
+RUBY
 for image in "$tmp"/wire-*.elf "$tmp"/*.o "$tmp"/*.so "$tmp"/*.exe "$tmp"/*.pie; do
 	"$dump" --elf-output-style=JSON --file-header --sections --program-headers --symbols --dyn-symbols --relocations --expand-relocs --dynamic-table "$image" > "$image.json"
 	ruby "$root/tests/object/elf_image_reader/reference.rb" "$image.json" "$image" > "$image.expected"

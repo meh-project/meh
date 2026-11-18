@@ -56,6 +56,7 @@ class ELFRelocationReference
         end
       end
       symbol_table = current && kind != 19 ? @symbols.index { |s| s[:section] == section.fetch('Link') } : -1
+      symbol_table = -1 if symbol_table.nil? && section.fetch('Link').zero? && rows.all? { |r| r[3].zero? }
       raise 'reference symbol table is missing' if symbol_table.nil?
       { section: section.fetch('Index'), symbols: kind == 19 ? -1 : section.fetch('Link'), target: section.fetch('Info'),
         kind: kind, offset: section.fetch('Offset'), size: section.fetch('Size'), entry: section.fetch('EntrySize'),
