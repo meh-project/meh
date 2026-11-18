@@ -102,7 +102,7 @@ reject 'native local runtime provider ABI mismatch: mehfn.localYear'
 for entry in cancel joinTimeout; do
 	cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
 	run ruby -e 'p=ARGV[0]; name=ARGV[1]; s=File.read(p); replacement="fn cancel(id:int64) bool { ret false }"; replacement="fn joinTimeout(id:int64,timeout:int64) int64 { ret timeout+id }" if name=="joinTimeout"; abort "missing task provider" unless s.sub!(/^fn #{name}\([^\n]+$/,replacement); File.write(p,s)' "$work/stdlib/runtime/runtime.meh" "$entry"
-	reject "native local runtime provider ABI mismatch: mehfn.$entry"
+	reject "native coroutine runtime entry requires its ordinary declared signature: $entry"
 done
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
