@@ -129,9 +129,12 @@ CASES
  execute "$work/script" 0 "$work/script-expected" "$work/leak-expected"
  MEH_LEAK=0; export MEH_LEAK
  printf 'PASS native top-level script imports, locals, ownership and deferred cleanup: %s\n' "$pipeline"
+ run build "$fixture/script_coroutines/main.meh" "$work/script-coroutines"
  run build "$fixture/coroutines/main.meh" "$work/coroutines"
  MEH_LEAK=1; export MEH_LEAK
  for workers in 2 4 10; do
+  execute_workers "$work/script-coroutines" "$workers"
+  printf 'PASS native top-level coroutine ownership and cancellation: %s workers=%s\n' "$pipeline" "$workers"
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
