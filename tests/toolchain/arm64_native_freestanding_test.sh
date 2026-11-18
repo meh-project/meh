@@ -224,6 +224,20 @@ for platform in linux freebsd; do
 	run "$compiler" build "$work/hosted/main.meh" --stdlib "$root/stdlib" \
 		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform"
 done
+minimal="$root/tests/toolchain/fixtures/arm64_elf_minimal"
+for platform in linux freebsd; do
+	run "$compiler" build "$minimal/main.meh" --stdlib "$root/stdlib" --opt=balanced \
+		--target "$platform/arm64" --runtime minimal --linker "$linker" --linker-script "$minimal/layout.ld" \
+		-o "$work/hosted/$platform-minimal"
+done
+sed 's/\. += 0x4000;/\. += 0;/' "$minimal/layout.ld" > "$work/hosted/empty-heap.ld"
+if "$compiler" build "$minimal/main.meh" --stdlib "$root/stdlib" --target linux/arm64 \
+	--runtime minimal --linker "$linker" --linker-script "$work/hosted/empty-heap.ld" \
+	-o "$work/hosted/rejected-minimal" > "$work/reject.log" 2>&1; then
+	echo 'Unmapped minimal heap accepted' >&2; exit 1
+fi
+grep -F 'minimal ARM64 ELF heap must be' "$work/reject.log"
+test ! -e "$work/hosted/rejected-minimal"
 ruby - "$work/hosted" <<'RUBY_ELF'
 dir = ARGV.fetch(0)
 { 'linux' => [0, 93], 'freebsd' => [9, 1] }.each do |name, (abi, syscall)|
@@ -390,6 +404,22 @@ fi
 grep -F "unsupported freestanding scalar global" "$work/reject.log"
 cmp "$work/globals/encl3.encl" "$work/globals/saved.encl"
 test ! -s "$MEH_DENIED_TOOL_LOG"
+
+case "$(uname -sm)" in
+	'Linux aarch64'|'Linux arm64') native_platform=linux ;;
+	'FreeBSD aarch64'|'FreeBSD arm64') native_platform=freebsd ;;
+	*) native_platform= ;;
+esac
+if [ -n "$native_platform" ]; then
+	for suffix in '' -floats -minimal; do
+		result=0
+		"$work/hosted/$native_platform$suffix" || result=$?
+		if [ "$result" != 42 ]; then
+			printf 'Native ARM64 %s%s returned %s (expected 42)\n' "$native_platform" "$suffix" "$result" >&2
+			exit 1
+		fi
+	done
+fi
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)

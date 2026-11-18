@@ -3,6 +3,7 @@
 @inc arm64obj
 @inc compiler
 @inc elfobj
+@inc object
 @inc os
 @inc strings
 @inc syntax
@@ -13,16 +14,43 @@ fn arm64ELFProcessTarget(target:string) bool
 	ret strings.HasPrefix(target, "aarch64-") and (osName == "linux" or osName == "freebsd")
 }
 
+fn arm64ELFMinimalProcess(o:BuildOptions) bool
+{
+	ret !o.freestanding and o.runtimeMode == "minimal" and arm64ELFProcessTarget(selectedTarget(o))
+}
+
+fn arm64ELFMappedHeap(image:object.ELFImage) bool
+{
+	start = uint64(0)
+	end = uint64(0)
+	for table = image.symbolTables
+	{
+		if table.dynamic { continue }
+		for symbol = table.symbols
+		{
+			if symbol.name == "__meh_heap_start" { start = symbol.value }
+			else if symbol.name == "__meh_heap_end" { end = symbol.value }
+		}
+	}
+	if start == 0 or end <= start or start % 16 != 0 or end - start < 16 { ret false }
+	for segment = image.programs
+	{
+		if segment.type != 1 or (segment.flags & 2) == 0 or start < segment.address { continue }
+		if start - segment.address >= segment.fileSize and end - segment.address <= segment.memorySize { ret true }
+	}
+	ret false
+}
+
 fn arm64ELFProcessEntry(program:arm64obj.ELFProgram, a:compiler.Analyzer, target:string) error
 {
 	entry, sig = a.entryFunction()
 	if entry == nil or !arm64ScalarSignature(sig, true) or len(sig.params) != 0 or sig.isExtern
 	{ ret error("native ARM64 ELF process requires main() with an optional scalar result") }
-	arm64ELFStart(program, target, arm64ELFFunctionSymbol(entry.text, sig), len(sig.results) > 0)
+	arm64ELFStart(program, target, arm64ELFFunctionSymbol(entry.text, sig), len(sig.results) > 0, "")
 	ret nil
 }
 
-fn arm64ELFStart(program:arm64obj.ELFProgram, target:string, entrySymbol:string, returnsStatus:bool)
+fn arm64ELFStart(program:arm64obj.ELFProgram, target:string, entrySymbol:string, returnsStatus:bool, initialiser:string)
 {
 	// The kernel supplies an aligned stack. Terminate the frame chain before
 	// entering Meh code and pass its result to the target's process exit.
@@ -31,6 +59,7 @@ fn arm64ELFStart(program:arm64obj.ELFProgram, target:string, entrySymbol:string,
 	append(text.items, arm64obj.Label("_start"))
 	append(text.items, arm64obj.Instruction(arm64WideConstant(arm64.MOVZ, arm64.GPR(29, 64), 0, 0), nil))
 	call = new arm64.Instruction; call.opcode = arm64.BL
+	if initialiser != "" { append(text.items, arm64obj.Instruction(call, new arm64obj.Expression(initialiser, 0))) }
 	append(text.items, arm64obj.Instruction(call, new arm64obj.Expression(entrySymbol, 0)))
 	if !returnsStatus
 	{ append(text.items, arm64obj.Instruction(arm64WideConstant(arm64.MOVZ, arm64.GPR(0, 64), 0, 0), nil)) }
@@ -58,8 +87,13 @@ fn buildARM64ELFProcess(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOptions
 		diagnosticMessage("error: '" + output + "' already exists (use --force to overwrite)")
 		ret 1
 	}
-	if arm64ELFHasFloatingPoint(a)
+	if arm64ELFMinimalProcess(o) or arm64ELFHasFloatingPoint(a)
 	{
+		if len(a.embedNodes) > 0
+		{
+			diagnosticMessage("error: native ARM64 ELF managed lowering does not support embedded asset registration")
+			ret 1
+		}
 		plan, status = arm64PrepareModule(a, items, new([]syntax.Node), false, "", output, o)
 		if status != 0 { ret status }
 		for name, sig = plan.state.signatures
@@ -84,6 +118,7 @@ fn buildARM64ELFProcess(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOptions
 
 fn arm64LinkELFProcess(o:BuildOptions, target:string, output:string, assets:[]compiler.AssemblyDirective, tmp:string, object:string) int64
 {
+	minimal = arm64ELFMinimalProcess(o)
 	objects, compiled = compileStaticELFAssembly(o, target, assets, tmp)
 	if !compiled { ret 1 }
 	image = tmp + "/image"
@@ -91,6 +126,7 @@ fn arm64LinkELFProcess(o:BuildOptions, target:string, output:string, assets:[]co
 	emulation = "aarch64elf"
 	if targetOsName(target) == "freebsd" { emulation = "aarch64elf_fbsd" }
 	link = [linker, "-m", emulation, "-static", "-e", "_start", "--no-undefined", "-o", image, object]
+	if minimal { append(link, "-T"); append(link, o.linkerScript) }
 	for asset = objects { append(link, asset) }
 	printVerbose(o, link)
 	so, se, status, runError = runLinkCmd(link, "BUILD " + output + ": linking", o)
