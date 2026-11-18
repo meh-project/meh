@@ -1,0 +1,548 @@
+@mod runtime
+
+const coroScopeBlockCapacity:int64 = 64
+
+// Scope records combine the lexical frame and its child group. The record is
+// [previous, first block, last block, tracked count, group lock, child count,
+// waiter head, parked-child head, embedded waiter node, owner/guard state,
+// discovery budget, cache link]. A block is [next, count, 64 task handles].
+const CoroScopePreviousOffset:int64 = 0
+const CoroScopeFirstBlockOffset:int64 = 8
+const CoroScopeLastBlockOffset:int64 = 16
+const CoroScopeTrackedCountOffset:int64 = 24
+const CoroScopeLockOffset:int64 = 32
+// Offset 36 is padding after the 32-bit group lock.  It records whether a
+// child has ever been attached, so an untouched scope record cannot be
+// referenced by another coroutine and can be reclaimed without its lock.
+const CoroScopeSharedOffset:int64 = 36
+const CoroScopeChildCountOffset:int64 = 40
+const CoroScopeWaiterHeadOffset:int64 = 48
+const CoroScopeParkedOffset:int64 = 56
+const CoroScopeWaiterNodeOffset:int64 = 64
+const CoroScopeOwnerOffset:int64 = 80
+const CoroScopeDiscoveryBudgetOffset:int64 = 88
+const CoroScopeRecordSize:int64 = 104
+const CoroScopeOwnerFlag:int64 = 1
+const CoroScopeGuardUnit:int64 = 2
+
+fn coroScopeGroupLockEnter(group:uint64)
+{
+	if coroCountsUseAtomic()
+	{
+		coroLockAcquire(group + uint(CoroScopeLockOffset))
+	}
+}
+
+fn coroScopeGroupLockExit(group:uint64)
+{
+	if coroCountsUseAtomic()
+	{
+		coroLockRelease(group + uint(CoroScopeLockOffset))
+	}
+}
+fn coroScopeCurrent() uint64
+{
+	ret meh_tls_coro_get()
+}
+
+fn coroScopeCurrentID() int64
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret -1 }
+	ret int(rawLoad64(coro, CoroDescriptorIDOffset))
+}
+
+fn coroScopeFrameGet(coro:uint64) uint64
+{
+	if coro == uint(0) { ret 0 }
+	ret rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+}
+
+fn coroScopeFrameSet(coro:uint64, frame:uint64)
+{
+	if coro == uint(0) { ret }
+	rawStorePtr(coro, CoroDescriptorScopeRootOffset, frame)
+}
+
+fn coroScopePush()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	previous = coroScopeFrameGet(coro)
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	frame = coroPoolScopeRecordTake(pool)
+	if frame == uint(0) { frame = rawAlloc(CoroScopeRecordSize) }
+	rawStorePtr(frame, CoroScopePreviousOffset, previous)
+	rawStorePtr(frame, CoroScopeFirstBlockOffset, 0)
+	rawStorePtr(frame, CoroScopeLastBlockOffset, 0)
+	rawStore64(frame, CoroScopeTrackedCountOffset, 0)
+	rawStore32(frame, CoroScopeLockOffset, 0)
+	rawStore32(frame, CoroScopeSharedOffset, 0)
+	rawStore64(frame, CoroScopeChildCountOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterHeadOffset, 0)
+	rawStorePtr(frame, CoroScopeParkedOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterNodeOffset, 0)
+	rawStorePtr(frame, CoroScopeWaiterNodeOffset + 8, 0)
+	rawStore64(frame, CoroScopeOwnerOffset, 1)
+	budget = coroConfiguredWorkerTotal() - 1
+	if budget < 0 { budget = 0 }
+	rawStore64(frame, CoroScopeDiscoveryBudgetOffset, budget)
+	coroScopeFrameSet(coro, frame)
+}
+
+fn coroScopeTrack(child:int64)
+{
+	if child < 0 { ret }
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	if frame == uint(0)
+	{
+		ret
+	}
+	tail = rawLoadPtr(frame, CoroScopeLastBlockOffset)
+	count = rawLoad64(frame, CoroScopeTrackedCountOffset)
+	if tail == uint(0) or count >= coroScopeBlockCapacity
+	{
+		block = rawAlloc(16 + coroScopeBlockCapacity * 8)
+		rawStorePtr(block, 0, uint(0))
+		rawStore64(block, 8, 0)
+		if tail == uint(0)
+		{
+			rawStorePtr(frame, CoroScopeFirstBlockOffset, block)
+		}
+		else
+		{
+			rawStorePtr(tail, 0, block)
+		}
+		tail = block
+		rawStorePtr(frame, CoroScopeLastBlockOffset, tail)
+		count = 0
+	}
+	rawStore64(tail, 16 + count * 8, uint(child))
+	rawStore64(tail, 8, count + 1)
+	rawStore64(frame, CoroScopeTrackedCountOffset, count + 1)
+}
+
+fn coroScopeDetach(child:int64)
+{
+	if child < 0 { ret }
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	for frame != uint(0)
+	{
+		block = rawLoadPtr(frame, CoroScopeFirstBlockOffset)
+		for block != uint(0)
+		{
+			count = rawLoad64(block, 8)
+			for i = 0; i < count; i += 1
+			{
+				if rawLoad64(block, 16 + i * 8) == child
+				{
+					last = count - 1
+					rawStore64(block, 16 + i * 8, rawLoad64(block, 16 + last * 8))
+					rawStore64(block, 8, last)
+					if block == rawLoadPtr(frame, CoroScopeLastBlockOffset)
+					{
+						rawStore64(frame, CoroScopeTrackedCountOffset, last)
+					}
+					ret
+				}
+			}
+			block = rawLoadPtr(block, 0)
+		}
+		frame = rawLoadPtr(frame, 0)
+	}
+}
+
+fn coroScopeGroupCurrent(coro:uint64) uint64
+{
+	if coro == uint(0) { ret 0 }
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group != uint(0) { ret group }
+	frame = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+	if frame == uint(0)
+	{
+		ret 0
+	}
+	ret frame
+}
+
+// Child counts stay scalar until the scheduler enters multi-worker mode.  The
+// concurrent path uses one atomic counter; atomic add returns the value after
+// the update, allowing completion to detect a zero transition without first
+// taking the group lock.
+fn coroScopeChildCountLoad(group:uint64) int64
+{
+	if group == uint(0) { ret 0 }
+	address = group + uint(CoroScopeChildCountOffset)
+	if coroCountsUseAtomic()
+	{
+		if coroRaceEnabled { ret raceAtomicLoad64(address) }
+		ret rawAtomicLoad64(address)
+	}
+	ret rawLoad64(address, 0)
+}
+
+fn coroScopeChildCountAdjust(group:uint64, delta:int64) int64
+{
+	if group == uint(0) { ret 0 }
+	address = group + uint(CoroScopeChildCountOffset)
+	if coroCountsUseAtomic() { ret raceAtomicAdd64(address, delta) }
+	count = rawLoad64(address, 0) + delta
+	if count < 0 { count = 0 }
+	rawStore64(address, 0, count)
+	ret count
+}
+
+fn coroScopeGroupAdd(coro:uint64, group:uint64)
+{
+	if coro == uint(0) or group == uint(0) { ret }
+	if coroCountsUseAtomic()
+	{
+		// The descriptor is not published until after this function returns, so
+		// attaching it and charging the group needs no group lock.
+		// Publish the monotonic sharing mark first: once the descriptor is
+		// visible, its group may be reclaimed by another worker.
+		rawStore32(group, CoroScopeSharedOffset, 1)
+		rawStorePtr(coro, CoroDescriptorScopeGroupOffset, group)
+		coroScopeChildCountAdjust(group, 1)
+		if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsScopedChildren, 1) }
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	rawStore32(group, CoroScopeSharedOffset, 1)
+	rawStorePtr(coro, CoroDescriptorScopeGroupOffset, group)
+	coroScopeChildCountAdjust(group, 1)
+	if runtimeDiagnosticsEnabled { schedStatsAdd(SchedStatsScopedChildren, 1) }
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeParkLink(coro:uint64)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0)
+	{
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	previous = rawLoadPtr(group, CoroScopeParkedOffset)
+	// The new head has no predecessor; the old head points back to it.
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, 0)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, previous)
+	if previous != uint(0)
+	{
+		rawStorePtr(previous, CoroDescriptorWakeNextOffset, coro)
+	}
+	rawStorePtr(group, CoroScopeParkedOffset, coro)
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeParkUnlink(coro:uint64)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0)
+	{
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	previous = rawLoadPtr(coro, CoroDescriptorWakeNextOffset)
+	// A non-zero previous link must point back to this descriptor.  The head
+	// check covers the singleton case and makes repeated/unlinked cleanup a
+	// harmless no-op.
+	if previous == uint(0)
+	{
+		if rawLoadPtr(group, CoroScopeParkedOffset) != coro
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+	}
+	else if rawLoadPtr(previous, CoroDescriptorScheduleNextOffset) != coro
+	{
+			coroScopeGroupLockExit(group)
+			ret
+	}
+	next = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	if previous == uint(0) { rawStorePtr(group, CoroScopeParkedOffset, next) }
+	else { rawStorePtr(previous, CoroDescriptorScheduleNextOffset, next) }
+	if next != uint(0) { rawStorePtr(next, CoroDescriptorWakeNextOffset, previous) }
+	// WakeNext is also the pending-wake queue link.  Clear both links before
+	// the caller reuses this descriptor for that queue.
+	rawStorePtr(coro, CoroDescriptorWakeNextOffset, 0)
+	rawStorePtr(coro, CoroDescriptorScheduleNextOffset, 0)
+	coroScopeGroupLockExit(group)
+}
+
+fn coroScopeRecordRelease(record:uint64)
+{
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	if record != uint(0) and !coroPoolScopeRecordPut(pool, record)
+	{
+		rawFree(record)
+	}
+}
+
+fn coroScopeRecordReclaim(record:uint64)
+{
+	if record == uint(0) { ret }
+	// An untouched record has never been published through a child
+	// descriptor.  No worker can retain it, so clearing the owner and putting
+	// it back in the local cache needs no group lock.
+	if rawLoad32(record, CoroScopeSharedOffset) == 0
+	{
+		rawStore64(record, CoroScopeOwnerOffset, 0)
+		coroScopeRecordRelease(record)
+		ret
+	}
+	// Scope workers may retain a guard pointer after the lexical owner has
+	// returned.  Mark the owner gone, but keep the record alive until the last
+	// guard and child have left it.
+	coroScopeGroupLockEnter(record)
+	state = rawLoad64(record, CoroScopeOwnerOffset)
+	rawStore64(record, CoroScopeOwnerOffset, state & ~CoroScopeOwnerFlag)
+	guards = state / CoroScopeGuardUnit
+	children = coroScopeChildCountLoad(record)
+	if guards != 0 or children != 0
+	{
+		coroScopeGroupLockExit(record)
+		ret
+	}
+	coroScopeGroupLockExit(record)
+	coroScopeRecordRelease(record)
+}
+
+// Called by completion and cancellation. Scoped completion uses only the
+// owning group lock; registered completion is called under the lifecycle lock.
+fn coroScopeGroupFinish(coro:uint64, unlinkParked:bool)
+{
+	group = rawLoadPtr(coro, CoroDescriptorScopeGroupOffset)
+	if group == uint(0) { ret }
+	// Completion stores Done before entering this helper, so the state alone
+	// cannot tell whether the descriptor was linked in the parked-child list.
+	// Normal completion is reached by a running coroutine and cannot retain a
+	// parked-list link. Cancellation may race a park transition, so it keeps
+	// the defensive unlink scan.
+	if unlinkParked { coroScopeParkUnlink(coro) }
+	rawStorePtr(coro, CoroDescriptorScopeGroupOffset, 0)
+	coroScopeGroupComplete(group)
+	// Keep this finishing child live until its scope waiter is runnable.
+	// Scoped completion bypasses the lifecycle lock: publishing the lower
+	// live count first can let an idle worker mistake the parked owner for
+	// a deadlock while this worker is still about to wake it.
+	coroCountsDelta(-1, 0)
+}
+
+fn coroScopeGroupComplete(group:uint64)
+{
+	if coroCountsUseAtomic()
+	{
+		// A zero transition is only provisional: an owner or another child may
+		// add work before the group lock is acquired.  Recheck while locked
+		// before snapshotting waiters or ownerless state.
+		count = coroScopeChildCountAdjust(group, -1)
+		if count != 0 { ret }
+		coroScopeGroupLockEnter(group)
+		if coroScopeChildCountLoad(group) != 0
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+		coroScopeGroupFinishWake(group)
+		ret
+	}
+	coroScopeGroupLockEnter(group)
+	count = coroScopeChildCountAdjust(group, -1)
+	if count != 0
+	{
+		coroScopeGroupLockExit(group)
+		ret
+	}
+	coroScopeGroupFinishWake(group)
+}
+
+fn coroScopeGroupFinishWake(group:uint64)
+{
+	slot = group + uint(CoroScopeWaiterHeadOffset)
+	node = rawLoadPtr(slot, 0)
+	rawStorePtr(slot, 0, 0)
+	waiter:uint64 = 0
+	if node != uint(0)
+	{
+		// There is exactly one embedded waiter per scope. Snapshot and clear
+		// it while the record is locked; the record may be reclaimed as soon
+		// as the lock is released.
+		waiter = rawLoadPtr(node, 0)
+		rawStorePtr(node, 0, 0)
+		rawStorePtr(node, 8, 0)
+	}
+	ownerState = rawLoad64(group, CoroScopeOwnerOffset)
+	ownerless = (ownerState & CoroScopeOwnerFlag) == 0
+	coroScopeGroupLockExit(group)
+	if waiter != uint(0) { coroTryWake(waiter) }
+	if ownerless { coroScopeRecordReclaim(group) }
+}
+
+fn coroScopePark(coro:uint64, group:uint64, node:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, 4, group, 0, 0, node)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, 4) }
+	// The owner has no lifecycle lock here. Publish Parking and the embedded
+	// waiter while the record lock is held, then release only that lock before
+	// handing control to the scheduler.
+	coroScopeGroupLockExit(group)
+	meh_coro_park_context(coro)
+}
+
+fn coroScopeGroupWait(group:uint64)
+{
+	if group == uint(0) { ret }
+	current = coroScopeCurrent()
+	if current == uint(0) { ret }
+	for
+	{
+		// Avoid taking the lock for the common already-empty case.  The locked
+		// recheck below closes the race with a concurrent child completion.
+		if coroScopeChildCountLoad(group) == 0 { ret }
+		coroScopeGroupLockEnter(group)
+		count = coroScopeChildCountLoad(group)
+		if count == 0
+		{
+			coroScopeGroupLockExit(group)
+			ret
+		}
+		slot = group + uint(CoroScopeWaiterHeadOffset)
+		node = group + uint(CoroScopeWaiterNodeOffset)
+		rawStorePtr(node, 0, current)
+		rawStorePtr(node, 8, rawLoadPtr(slot, 0))
+		rawStorePtr(slot, 0, node)
+		// Keep the record in ScopeRoot through this boundary so cancellation can
+		// identify and detach the owner chain.
+		coroScopePark(current, group, node)
+		coroScopeGroupLockEnter(group)
+		waitNodeUnlinkSlot(slot, node)
+		rawStorePtr(node, 0, 0)
+		rawStorePtr(node, 8, 0)
+		coroScopeGroupLockExit(group)
+	}
+}
+
+fn coroScopeWaitCancel(coro:uint64, group:uint64, node:uint64)
+{
+	if group == uint(0) or node == uint(0) { ret }
+	coroScopeGroupLockEnter(group)
+	waitNodeUnlinkSlot(group + uint(CoroScopeWaiterHeadOffset), node)
+	rawStorePtr(node, 0, 0)
+	rawStorePtr(node, 8, 0)
+	coroScopeGroupLockExit(group)
+}
+
+// A cancelled owner will not return through its generated scope epilogue.
+// Detach its record chain before descriptor recycling; records with children
+// remain owned by those children and are reclaimed by their last completion.
+fn coroScopeOwnerCancel(coro:uint64)
+{
+	if coro == uint(0) { ret }
+	record = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+	if record == uint(0) { ret }
+	rawStorePtr(coro, CoroDescriptorScopeRootOffset, 0)
+	for record != uint(0)
+	{
+		previous = rawLoadPtr(record, CoroScopePreviousOffset)
+		rawStorePtr(record, CoroScopePreviousOffset, 0)
+		block = rawLoadPtr(record, CoroScopeFirstBlockOffset)
+		for block != uint(0)
+		{
+			next = rawLoadPtr(block, 0)
+			rawFree(block)
+			block = next
+		}
+		rawStorePtr(record, CoroScopeFirstBlockOffset, 0)
+		rawStorePtr(record, CoroScopeLastBlockOffset, 0)
+		rawStore64(record, CoroScopeTrackedCountOffset, 0)
+		coroScopeGroupLockEnter(record)
+		state = rawLoad64(record, CoroScopeOwnerOffset)
+		rawStore64(record, CoroScopeOwnerOffset,
+			state & ~CoroScopeOwnerFlag)
+		count = coroScopeChildCountLoad(record)
+		coroScopeGroupLockExit(record)
+		if count == 0 { coroScopeRecordReclaim(record) }
+		record = previous
+	}
+}
+
+fn coroScopePop()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	frame = coroScopeFrameGet(coro)
+	if frame == uint(0)
+	{
+		ret
+	}
+	previous = rawLoadPtr(frame, CoroScopePreviousOffset)
+	group = frame
+	block = rawLoadPtr(frame, CoroScopeFirstBlockOffset)
+	for block != uint(0)
+	{
+		count = rawLoad64(block, 8)
+		for i = 0; i < count; i += 1
+		{
+			value = rawLoad64(block, 16 + i * 8)
+			join(int(value))
+		}
+		next = rawLoadPtr(block, 0)
+		// join can suspend and owner cancellation walks this chain. Unlink the
+		// completed block before returning it to the allocator.
+		rawStorePtr(frame, CoroScopeFirstBlockOffset, next)
+		rawFree(block)
+		block = next
+	}
+	rawStorePtr(frame, CoroScopeLastBlockOffset, 0)
+	rawStore64(frame, CoroScopeTrackedCountOffset, 0)
+	coroScopeGroupWait(group)
+	coroScopeFrameSet(coro, previous)
+	coroScopeRecordReclaim(frame)
+}
+
+fn coroScopePopAll()
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	for
+	{
+		hasFrame = coroScopeFrameGet(coro) != uint(0)
+		if !hasFrame { ret }
+		coroScopePop()
+	}
+}
+
+// coroScopeFrame returns the current coroutine's innermost lexical frame, so a
+// function can record the frame it was entered with.
+fn coroScopeFrame() uint64
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret 0 }
+	ret coroScopeFrameGet(coro)
+}
+
+// coroScopePopTo pops the frames a function pushed, stopping at the frame it
+// was entered with. Popping to the root instead would tear down the caller's
+// frames and join children that belong to it.
+fn coroScopePopTo(base:uint64)
+{
+	coro = coroScopeCurrent()
+	if coro == uint(0) { ret }
+	for
+	{
+		frame = coroScopeFrameGet(coro)
+		if frame == base or frame == uint(0) { ret }
+		coroScopePop()
+	}
+}

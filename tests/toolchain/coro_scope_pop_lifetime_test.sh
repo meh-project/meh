@@ -15,7 +15,9 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-perl -0777 - "$stdlib/runtime/coro.meh" "$stdlib/runtime/coro_exec.meh" > "$tmp/functions.meh" <<'PERL'
+scope_source="$stdlib/runtime/coro_scope.meh"
+if [[ ! -f "$scope_source" ]]; then scope_source="$stdlib/runtime/coro.meh"; fi
+perl -0777 - "$scope_source" "$stdlib/runtime/coro_exec.meh" > "$tmp/functions.meh" <<'PERL'
 use strict; use warnings;
 open my $in, '<', $ARGV[0] or die $!; local $/; my $source = <$in>;
 my @constants = $source =~ /^(const CoroScope\w+:.*)$/mg;
