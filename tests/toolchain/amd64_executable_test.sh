@@ -157,6 +157,39 @@ mut base:int64 = 1
 fn Step(value:int64) int64 { ret value - base }
 MEH
 	printf '@mod right\nmut Counter:int64 = 50\nfn Read() int64 { ret Counter }\n' > "$work/modules/right/right.meh"
+	mkdir -p "$work/providers/dependency"
+	cat > "$work/providers/main.meh" <<'MEH'
+@inc ./dependency
+fn main() int64
+{
+	if !dependency.Check() { ret 1 }
+	ret 73
+}
+MEH
+	cat > "$work/providers/dependency/links.meh" <<'MEH'
+@mod dependency
+@link darwin z framework CoreFoundation
+@link linux UnavailableLibrary framework UnavailableFramework
+@asm darwin/amd64 "provider.s"
+@asm linux/amd64 "unused.s"
+@impl c assemblyHelper "fallback.c"
+@impl asm darwin/amd64 assemblyHelper "provider.s"
+extern fn assemblyHelper(value:int64) int64
+extern fn CFAbsoluteTimeGetCurrent() float64
+extern fn compressBound(size:uint64) uint64
+fn Check() bool
+{
+	ret assemblyHelper(68) == 73 and CFAbsoluteTimeGetCurrent() > 0.0 and compressBound(100) >= 100
+}
+MEH
+	cat > "$work/providers/dependency/provider.s" <<'ASM'
+.text
+.globl _assemblyHelper
+_assemblyHelper:
+	leaq 5(%rdi), %rax
+	retq
+ASM
+	printf '#error Assembly must take precedence\n' > "$work/providers/dependency/fallback.c"
 	mkdir "$work/c-call"
 	cat > "$work/c-call/main.meh" <<'MEH'
 extern fn abi_narrow() int8
@@ -206,6 +239,10 @@ RUBY
 		actual=0
 		/usr/bin/arch -x86_64 "$work/macos-modules-$pipeline" || actual=$?
 		test "$actual" = 73 || { printf 'macOS scalar modules: expected exit 73, got %s\n' "$actual" >&2; exit 1; }
+		run "$compiler" build "$work/providers/main.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$work/macos-providers-$pipeline"
+		actual=0
+		/usr/bin/arch -x86_64 "$work/macos-providers-$pipeline" || actual=$?
+		test "$actual" = 73 || { printf 'macOS foreign providers: expected exit 73, got %s\n' "$actual" >&2; exit 1; }
 		run env MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/c-call/main.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$work/c-call.o"
 		run /usr/bin/clang -arch x86_64 -Wall -Wextra -Werror -Wl,-dead_strip "$work/c-call/control.c" "$work/c-call.o" -o "$work/c-control"
 		run /usr/bin/arch -x86_64 "$work/c-control"
@@ -228,6 +265,13 @@ RUBY
 	if "$compiler" build "$work/modules/main.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
 	grep -Fq 'module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 	cmp "$work/expected" "$work/rejected"
+	if "$compiler" build "$work/providers/main.meh" --stdlib "$stdlib" --target darwin/amd64 --cc /usr/bin/false -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'provider.s' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+	cmp "$work/expected" "$work/rejected"
+	printf 'int sibling_source;\n' > "$work/providers/unsupported.c"
+	if "$compiler" build "$work/providers/main.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'require .s or .S assembly for foreign source assets' "$work/reject.log"
+	cmp "$work/expected" "$work/rejected"
 	test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-	printf 'Native macOS amd64 executables, static scalar imports and scalar C calls passed all pipelines with LLVM code generation denied\n'
+	printf 'Native macOS amd64 executables, scalar C calls and foreign providers passed all pipelines with LLVM code generation denied\n'
 fi
