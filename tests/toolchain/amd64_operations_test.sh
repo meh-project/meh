@@ -9,6 +9,7 @@ mkdir "$tmp/unit"
 cp "$root/mehc/amd64_operations.meh" "$root/mehc/amd64_local.meh" "$root/mehc/amd64_scalar_argument_copies.meh" "$root/mehc/amd64_register_helpers.meh" "$root/mehc/amd64_register_forwarding.meh" "$root/mehc/amd64_temporaries.meh" "$root/mehc/amd64_stack_verify.meh" "$root/tests/toolchain/fixtures/amd64_operations_unit.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_scalar_zeroes.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_scalar_frames.meh" "$tmp/unit/"
+cp "$root/mehc/amd64_frame_operands.meh" "$tmp/unit/"
 for file in amd64_preserved_homes amd64_promotion; do sed '/^@inc compiler$/d' "$root/mehc/$file.meh" > "$tmp/unit/$file.meh"; done
 cp "$root/tests/toolchain/fixtures/amd64_preserved_homes_unit.meh" "$tmp/unit/"
 {
