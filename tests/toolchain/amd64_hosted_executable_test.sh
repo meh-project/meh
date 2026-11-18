@@ -116,10 +116,10 @@ for pipeline in legacy local registers; do
   execute "$work/control-image" "$status" "$work/empty" "$work/empty"
  done <<'CASES'
 @mod voidmain\nfn main() { STARTUP }|0
-fn main() int8 { STARTUP ret -128 }|128
-fn main() uint64 { STARTUP ret 18446744073709551615 }|255
+fn status() int8 { ret -128 }\nfn main() int { STARTUP value=int(status()); if value!=-128 { ret 1 }; ret value }|128
+fn status() uint64 { ret 18446744073709551615 }\nfn main() int { STARTUP value=int(status()); if value!=-1 { ret 1 }; ret value }|255
 CASES
- printf 'PASS native hosted void, narrow signed and wide unsigned main results: %s %s\n' "$pipeline" "$startup"
+ printf 'PASS native hosted void main and exit status from narrow signed and wide unsigned calls: %s %s\n' "$pipeline" "$startup"
  done
  printf 'fn main() { channel=new(chan[int64]); _=<-channel }\n' > "$work/control/main.meh"
  run build "$work/control/main.meh" "$work/deadlock"
