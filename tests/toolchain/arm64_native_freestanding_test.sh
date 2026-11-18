@@ -10,7 +10,7 @@ cleanup() {
 trap cleanup EXIT
 clang=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_FREESTANDING_CC:-}" aarch64-none-elf)
 linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_FREESTANDING_LD:-}" aarch64-none-elf)
-mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals"
+mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals" "$work/assets"
 cat > "$work/deny/bin/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -95,8 +95,30 @@ sed '1d' "$work/bare/main.meh" > "$work/globals/main.meh"
 cp -R "$work/bare/storage" "$work/globals/"
 run "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 	--runtime none --format encl3 -o "$work/globals/encl3"
-ruby - "$work/ennui" "$work/globals" <<'RUBY_ENCL'
-ARGV.each_with_index do |dir, index|
+printf '\377\200\000\052\231\000\000\000' > "$work/assets/constant.bin"
+: > "$work/assets/empty.bin"
+cat > "$work/assets/main.meh" <<'MEH'
+@embed compression "none"
+@embed "constant.bin"
+@embed "empty.bin"
+
+fn offset() int64 { ret 3 }
+
+@unsafe
+fn Entry() int64
+{
+	if rawEmbeddedSize("constant.bin") != 8 or rawEmbeddedSize("empty.bin") != 0 { ret -3 }
+	address = rawEmbeddedAddress("constant.bin")
+	if rawLoad8(address, 0) != 255 or rawLoadVolatile16(address, 0) != 0x80ff { ret -4 }
+	if rawLoadVolatile32(address, 0) != 0x2a0080ff or rawLoadU64(address, 0) != 0x992a0080ff { ret -5 }
+	ret int64(rawLoadVolatile8(address, offset()))
+}
+MEH
+run "$compiler" build "$work/assets/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/assets/encl3"
+ruby - "$work/ennui" "$work/globals" "$work/assets" <<'RUBY_ENCL'
+ARGV.each do |dir|
+  kind = File.basename(dir)
   data = File.binread(File.join(dir, 'encl3.encl'))
   abort 'Invalid ENCL image' unless data[0, 8] == 'ENCL' + [data.bytesize - 8].pack('V')
   parts = {}
@@ -109,11 +131,15 @@ ARGV.each_with_index do |dir, index|
     at += 8 + size + (size & 1)
   end
   keys = %w[HEAD BUID CODE]
-  keys += ['DATA', 'BSS '] if index == 1
+  keys += ['DATA', 'BSS '] if kind == 'globals'
   abort 'Invalid ENCL chunks' unless parts.keys == keys
   version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
   code = parts.fetch('CODE')
   abort 'Invalid ENCL entry' unless [version, abi, isa, flags] == [3, 2, 1, 0] && entry % 4 == 0 && entry < code.bytesize
+  if kind == 'assets'
+    asset = File.binread(File.join(dir, 'constant.bin'))
+    abort 'Missing read-only embedded bytes' unless code.include?(asset)
+  end
   File.binwrite(File.join(dir, 'code.bin'), code)
   assembly = <<~ASM
     .text
@@ -123,7 +149,7 @@ ARGV.each_with_index do |dir, index|
     code:
     .incbin "code.bin"
   ASM
-  if index == 1
+  if kind == 'globals'
     abort 'Invalid ENCL initialised data' unless parts.fetch('DATA') == [41].pack('Q<')
     abort 'Invalid ENCL zero-fill storage' unless parts.fetch('BSS ') == [9].pack('V')
     File.binwrite(File.join(dir, 'data.bin'), parts.fetch('DATA'))
@@ -158,14 +184,14 @@ test ! -s "$MEH_DENIED_TOOL_LOG"
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	for format in ennui globals; do
+	for format in ennui globals assets; do
 		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
 	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	for format in ennui globals; do
+	for format in ennui globals assets; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf"; do
+	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
