@@ -204,17 +204,59 @@ meh_native_mutex_unlock:
 	xchgl %eax, (%rdi)
 	retq
 .globl meh_native_thread_create
+.globl meh_native_thread_create_host
 meh_native_thread_create:
-	subq $8, %rsp
-	callq pthread_create
-	addq $8, %rsp
-	retq
+meh_native_thread_create_host:
+	movq pthread_create@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
+.globl meh_native_dladdr_host
+meh_native_dladdr_host:
+	movq dladdr@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
+.globl meh_native_flock_host
+meh_native_flock_host:
+	movq flock@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
 .globl meh_native_thread_join
+.globl meh_native_thread_join_host
 meh_native_thread_join:
-	subq $8, %rsp
-	callq pthread_join
-	addq $8, %rsp
+meh_native_thread_join_host:
+	movq pthread_join@GOTPCREL(%rip), %r11
+.Lmeh_native_host_call:
+	// Keep foreign libc frames on the suspended host stack. These entries
+	// do not run Meh code on the calling thread or move its coroutine stack.
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	movq %rsp, %rbx
+	movq %r11, %r13
+	movq %fs:meh_tls_state@TPOFF+16, %r12
+	testq %r12, %r12
+	je 2f
+	movq %fs:meh_tls_state@TPOFF+8, %rax
+	testq %rax, %rax
+	je 3f
+	movq 8(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	movq 48(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	subq $128, %rax
+	andq $-16, %rax
+	movq %rax, %rsp
+	movq $0, %fs:meh_tls_state@TPOFF+16
+2:
+	callq *%r13
+	movslq %eax, %rax
+	movq %rbx, %rsp
+	movq %r12, %fs:meh_tls_state@TPOFF+16
+	popq %r13
+	popq %r12
+	popq %rbx
 	retq
+3:
+	ud2
 .globl meh_native_cond_signal
 meh_native_cond_signal:
 	lock incl (%rdi)

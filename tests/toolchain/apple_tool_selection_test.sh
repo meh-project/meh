@@ -14,7 +14,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$tmp/unit/main.meh"
-{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeLinuxAMD64Tools(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; sed -n '/^fn stripTool(/,/^}/p; /^fn nativeAssemblyArguments(/,/^}/p' "$root/mehc/darwin_utilities.meh"; } > "$tmp/unit/selection.meh"
+{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeHostedAMD64Tools(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn amd64HostedTarget(/,/^}/p' "$root/mehc/amd64_hosted_executable.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; sed -n '/^fn stripTool(/,/^}/p; /^fn nativeAssemblyArguments(/,/^}/p' "$root/mehc/darwin_utilities.meh"; } > "$tmp/unit/selection.meh"
 # Rebase production OS dependencies onto the controlled launcher stubs.
 sed -i '' 's/os\.//g' "$tmp/unit/selection.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"

@@ -102,10 +102,10 @@ if [ -n "${AMD64_GLOBALS_OPT:-}" ] && [ -n "${AMD64_GLOBALS_LLC:-}" ]; then
 	printf 'Independent LLVM global semantics control passes\n'
 fi
 printf 'Native amd64 globals: isolated layouts, fresh process state, current initialisers and rejection controls pass\n'
-for target in darwin/amd64 freebsd/amd64 netbsd/amd64 openbsd/amd64; do
+for target in darwin/amd64 netbsd/amd64 openbsd/amd64; do
 	printf 'preserve output\n' > "$work/rejected"; cp "$work/rejected" "$work/expected"
 	if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/object/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$work/rejected" > "$work/reject.log" 2>&1; then cat "$work/reject.log" >&2; exit 1; fi
-	grep -Fq 'module globals require Linux amd64 ELF output' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+	grep -Fq 'module globals require amd64 ELF output' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 	cmp "$work/expected" "$work/rejected"
 done
 printf '@inc strings\nmut unused:int64 = 1\nfn Get() int64 { ret unused }\n' > "$work/object/import.meh"

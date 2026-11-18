@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
 timeout_tool=$(command -v gtimeout || command -v timeout || true)
 [ -n "$timeout_tool" ] || { printf 'Hosted controls require timeout\n' >&2; exit 1; }
-work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-hosted.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-amd64-hosted.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Hosted artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -32,10 +32,11 @@ for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extr
 # Custom runners must forward these values, MEHPROCS and signal exit statuses.
 export MEH_LEAK=0 MEH_STACK_SIZE=16384 MEH_ARENA=1
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
+target=${AMD64_HOSTED_TARGET:-linux/amd64}
 linker=${AMD64_HOSTED_LINKER:-}
 build() (
  source=$1; output=$2; shift 2
- set -- build "$source" --stdlib "$stdlib" --target linux/amd64 --runtime "${runtime_mode:-full}" --static-runtime --static-stdlib --force -o "$output" "$@"
+ set -- build "$source" --stdlib "$stdlib" --target "$target" --runtime "${runtime_mode:-full}" --static-runtime --static-stdlib --force -o "$output" "$@"
  if [ -n "${AMD64_HOSTED_CC:-}" ]; then set -- "$@" --cc "$AMD64_HOSTED_CC"; fi
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
  if [ -n "$linker" ]; then set -- "$@" --linker "$linker"; fi
@@ -44,7 +45,7 @@ build() (
 )
 capture() {
  image=$1; shift
- ruby "$fixture/check_elf.rb" "$image"
+ ruby "$fixture/check_elf.rb" "$image" "$target"
  result=0
  if [ -n "${AMD64_HOSTED_RUNNER:-}" ]; then "$timeout_tool" -k 5 20 "$AMD64_HOSTED_RUNNER" "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?
  else "$timeout_tool" -k 5 20 "$image" "$@" > "$work/stdout" 2> "$work/stderr" || result=$?; fi
@@ -68,7 +69,8 @@ abi=checked
 # Static provider requests must agree between plans and actual directory builds.
 while IFS='|' read -r flags static; do
  set -- $flags
- run env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target linux/amd64 --runtime full --json "$@"
+ if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
+ run env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target "$target" --runtime full --json "$@"
  ruby -rjson - "$work/command.log" "$static" <<'RUBY'
 configuration=JSON.parse(File.read(ARGV[0])).fetch('projects')[0].fetch('targets')[0].fetch('configuration')
 {'sharedRuntime'=>'embedded','stdlibLink'=>'embedded','static'=>ARGV[1]}.each do |key,value|
@@ -84,7 +86,8 @@ printf 'preserved output\n' > "$work/preserved"
 while IFS='|' read -r flags diagnostic; do
  set -- $flags
  cp "$work/preserved" "$work/rejected"
- if env MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked "$compiler" build "$work/project" --stdlib "$stdlib" --target linux/amd64 --runtime full "$@" -o "$work/rejected" > "$work/reject.log" 2>&1; then
+ if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
+ if env MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked "$compiler" build "$work/project" --stdlib "$stdlib" --target "$target" --runtime full "$@" -o "$work/rejected" > "$work/reject.log" 2>&1; then
   printf 'Conflicting runtime policy was accepted: %s\n' "$flags" >&2; exit 1
  fi
  grep -Fq -- "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
