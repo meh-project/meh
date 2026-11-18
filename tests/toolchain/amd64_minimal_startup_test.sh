@@ -67,7 +67,7 @@ reject 'requires --linker-script' --linker-script ''
 reject 'linker script does not exist' --linker-script "$work/missing.ld"
 reject 'does not support entry' --entry other
 reject 'does not support entry' --format elf
-reject 'does not support entry' --static-runtime
+reject 'does not support entry' --static-runtime --static-stdlib
 reject 'currently require Linux scalar code' --stdlib "$stdlib" --linker-script "$work/heap.ld" --runtime auto
 # Invalid heap contracts fail linking and preserve the existing destination.
 sed 's/__meh_heap_start = [.]\;//; s/__meh_heap_end = [.]\;//' "$work/heap.ld" > "$work/missing-bounds.ld"
