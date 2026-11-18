@@ -82,6 +82,36 @@ sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
 	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
 
+# The runtime-free Linux and FreeBSD paths use the same scalar functions and
+# data, with a target-specific process entry and ELF OS ABI.
+mkdir "$work/hosted"
+cat > "$work/hosted/main.meh" <<'MEH'
+mut value:int64 = 39
+fn bump(step:int64) int64 { value += step; ret value }
+fn main() int64 { ret bump(3) }
+MEH
+for platform in linux freebsd; do
+	run "$compiler" build "$work/hosted/main.meh" --stdlib "$root/stdlib" \
+		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform"
+done
+ruby - "$work/hosted" <<'RUBY_ELF'
+dir = ARGV.fetch(0)
+{ 'linux' => [0, 93], 'freebsd' => [9, 1] }.each do |name, (abi, syscall)|
+  image = File.binread(File.join(dir, name))
+  abort "wrong #{name} executable format" unless image.start_with?("\x7fELF".b) &&
+    image.byteslice(4, 4).bytes == [2, 1, 1, abi] && image.byteslice(16, 4).unpack('v2') == [2, 183]
+  entry, offset = image.byteslice(24, 16).unpack('Q<2')
+  size, count = image.byteslice(54, 4).unpack('v2')
+  headers = count.times.map { |i| image.byteslice(offset + i * size, 56).unpack('V2Q<6') }
+  abort "unexpected dynamic segment in #{name}" if headers.any? { |h| [2, 3].include?(h[0]) }
+  load = headers.find { |type, flags, _, address, _, bytes| type == 1 && flags == 5 && entry >= address && entry + 16 <= address + bytes }
+  abort "missing executable entry in #{name}" unless load
+  start = image.byteslice(load[2] + entry - load[3], 16).unpack('V4')
+  abort "wrong process entry in #{name}" unless start[0] == 0xd280001d &&
+    start[1] & 0xfc000000 == 0x94000000 && start[2] == (0xd2800008 | syscall << 5) && start[3] == 0xd4000001
+end
+RUBY_ELF
+
 # Ennui needs neither an assembler nor a system linker for the same scalar code.
 rm "$work/deny/bin/clang"
 for name in clang clang++ ld.lld llvm-objcopy; do ln -s blocked "$work/deny/bin/$name"; done
