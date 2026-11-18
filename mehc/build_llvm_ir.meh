@@ -1,0 +1,154 @@
+@mod mehc
+@inc os
+@inc strings
+@inc syntax
+
+// verifyIr checks the generated module before it enters LLVM's optimisation
+// pipeline. Keeping this separate makes malformed IR fail at the source of
+// the problem instead of surfacing later as an opaque optimisation error.
+fn verifyIr(input:string, o:BuildOptions) bool
+{
+	opt = findTool("opt")
+	args = [opt, "--passes=verify", "--disable-output", input]
+	printVerbose(o, args)
+	so, se, code, cerr = runCmd(args)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: LLVM IR verification failed")
+		showOut(so, se)
+		ret false
+	}
+	ret true
+}
+
+// optimiseIr runs LLVM's module pipeline after verification. llc performs
+// backend optimisation, but it does not replace the IR-level pipeline used by
+// the stage1 compiler.
+fn optimiseIr(input:string, tmp:string, seed:int64, o:BuildOptions, pruneExecutable:bool) string
+{
+	if !verifyIr(input, o) { ret "" }
+	opt = findTool("opt")
+	output = tmp + "/mehc-" + intToStr(seed) + ".bc"
+	args = new([]string)
+	append(args, opt)
+	args = llvmCpuArgs(args, o)
+	policy, _ = optimisationPolicy(o.optimisation)
+	if pruneExecutable
+	{
+		append(args, "--passes=globaldce,default<O" + policy.irLevel + ">")
+	}
+	else
+	{
+		append(args, "--O" + policy.irLevel)
+	}
+	append(args, input)
+	append(args, "-o")
+	append(args, output)
+	printVerbose(o, args)
+	so, se, code, cerr = runCmd(args)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: LLVM IR optimisation failed")
+		showOut(so, se)
+		os.Remove(output)
+		ret ""
+	}
+	ret output
+}
+
+fn llvmShardCount(o:BuildOptions) int64
+{
+	if o.llvmShardCountValue > 0 { ret o.llvmShardCountValue }
+	value, present = os.Getenv("MEH_LLVM_SHARDS")
+	if present
+	{
+		count = atoi(value)
+		if count >= 1 and count <= 16 { o.llvmShardCountValue = count; ret count }
+		ret 1
+	}
+	value, present = os.Getenv("MEHPROCS")
+	if present
+	{
+		count = atoi(value)
+		if count >= 1 and count <= 16 { o.llvmShardCountValue = count; ret count }
+	}
+	tool = findPathTool("getconf")
+	if len(tool) == 0 { o.llvmShardCountValue = 1; ret 1 }
+	tool = requiredExecutable("getconf", tool, hostTriple())
+	o.llvmShardQueryIdentity = executableIdentity(tool)
+	so, _, code, err = runCmd([tool, "_NPROCESSORS_ONLN"])
+	count = 1
+	if len(err) == 0 and code == "0" { count = atoi(strings.Trim(so)) }
+	if count > 10 { count = 10 }
+	if count < 1 { count = 1 }
+	o.llvmShardCountValue = count
+	ret count
+}
+
+fn shouldShardExecutableIr(ir:string, o:BuildOptions) bool
+{
+	value, explicit = os.Getenv("MEH_LLVM_SHARDS")
+	if explicit
+	{
+		count = atoi(value)
+		ret count > 1 and count <= 16
+	}
+	ret len(ir) >= 1000000 and llvmShardCount(o) > 1
+}
+
+fn executableIrShards(input:string, tmp:string, seed:int64, o:BuildOptions) []string
+{
+	failed = new([]string)
+	count = llvmShardCount(o)
+	if count <= 1 { ret failed }
+	opt = findTool("opt")
+	toolDir = dirOf(opt)
+	extract = toolDir + "/llvm-extract"
+	nm = toolDir + "/llvm-nm"
+	if !os.IsExecutable(extract) or !os.IsExecutable(nm) { ret failed }
+	nmArgs = [nm, "--defined-only", "--format=posix", input]
+	so, se, code, err = runCmd(nmArgs)
+	if len(err) > 0 or code != "0" { showOut(so, se); ret failed }
+	functions = new([]string)
+	for line = strings.Split(so, "\n")
+	{
+		fields = strings.Split(strings.Trim(line), " ")
+		if len(fields) < 2 or (fields[1] != "T" and fields[1] != "t") { continue }
+		name = fields[0]
+		if isAppleTarget(selectedTarget(o)) and syntax.StrHasPrefix(name, "_")
+		{
+			name = strings.Substring(name, 1, len(name) - 1)
+		}
+		append(functions, name)
+	}
+	if len(functions) < count { ret failed }
+	shardFunctions = new([][]string)
+	for i = 0; i < count; i += 1 { append(shardFunctions, new([]string)) }
+	for i = 0; i < len(functions); i += 1 { append(shardFunctions[i % count], functions[i]) }
+	commands = new([][]string)
+	paths = new([]string)
+	for i = 0; i < count; i += 1
+	{
+		path = tmp + "/mehc-" + intToStr(seed) + ".shard-" + i.str() + ".bc"
+		append(paths, path)
+		command = [extract]
+		if i == 0
+		{
+			append(command, "--delete")
+			for shard = 1; shard < count; shard += 1
+			{
+				for name = shardFunctions[shard] { append(command, "--func=" + name) }
+			}
+		}
+		else
+		{
+			for name = shardFunctions[i] { append(command, "--func=" + name) }
+		}
+		append(command, input)
+		append(command, "-o")
+		append(command, path)
+		append(commands, command)
+	}
+	if !runParallelCommands(commands) { ret failed }
+	ret paths
+}
