@@ -41,21 +41,27 @@ class labelLocation
 	anchor:string
 }
 
-class itemLocation
-{
-	offset:int64
-	size:int64
-	atom:int64
-	data:[]byte
-}
-
+// Offsets and encodings share the producer's item order. ELF sections use
+// atom zero throughout and need no per-item atom table.
 class sectionLayout
 {
 	size:int64
 	alignment:int64
-	items:[]itemLocation
+	offsets:[]int64
+	atoms:[]int64
+	encodings:[][]byte
 
-	fn init() { self.items = new([]itemLocation) }
+	fn init()
+	{
+		self.offsets = new([]int64)
+		self.encodings = new([][]byte)
+	}
+
+	fn itemAtom(index:int64) int64
+	{
+		if self.atoms == nil { ret 0 }
+		ret self.atoms[index]
+	}
 }
 
 class outputPlan
@@ -141,16 +147,17 @@ fn prepare(p:layoutInput) outputPlan, error
 	{
 		if section == nil or section.alignment < 0 or section.alignment > 31 { ret nil, outputError("invalid section") }
 		out = new sectionLayout; out.alignment = section.alignment
+		if p.perSymbolAtoms { out.atoms = new([]int64) }
 		for item = section.items
 		{
 			err = validateItem(item, section.zero, p.elf)
 			if err != nil { ret nil, err }
-			entry = new itemLocation
+			data:[]byte = nil
 			if item.kind == ItemInstruction
 			{
 				encoded, encodeErr = amd64.EncodeWithFeatures(item.instruction, p.features)
 				if encodeErr != nil { ret nil, encodeErr }
-				entry.data = encoded
+				data = encoded
 				if item.expression != nil
 				{
 					field, fieldErr = amd64.DescribeFixup(encoded)
@@ -167,11 +174,12 @@ fn prepare(p:layoutInput) outputPlan, error
 					{
 						short, shortErr = branchEncoding(item.instruction, 8, p.features)
 						if shortErr != nil { ret nil, shortErr }
-						entry.data = short
+						data = short
 					}
 				}
 			}
-			append(out.items, entry)
+			append(out.offsets, 0); append(out.encodings, data)
+			if p.perSymbolAtoms { append(out.atoms, 0) }
 		}
 		append(plan.sections, out)
 	}
@@ -190,15 +198,15 @@ fn place(p:layoutInput, plan:outputPlan) error
 		position = int64(0); atom = int64(0); anchor = ""
 		for index, item = section.items
 		{
-			entry = out.items[index]; entry.offset = position; entry.atom = atom; entry.size = 0
-			if item.kind == ItemInstruction { entry.size = len(entry.data) }
-			if item.kind == ItemData { entry.size = len(item.data) }
-			if item.kind == ItemReserve { entry.size = item.size }
-			if item.kind == ItemAddress { entry.size = item.width }
+			out.offsets[index] = position; size = int64(0)
+			if item.kind == ItemInstruction { size = len(out.encodings[index]) }
+			if item.kind == ItemData { size = len(item.data) }
+			if item.kind == ItemReserve { size = item.size }
+			if item.kind == ItemAddress { size = item.width }
 			if item.kind == ItemAlign
 			{
 				boundary = int64(1) << item.alignment
-				entry.size = (boundary - position % boundary) % boundary
+				size = (boundary - position % boundary) % boundary
 				if item.alignment > out.alignment { out.alignment = item.alignment }
 			}
 			if item.kind == ItemLabel
@@ -218,10 +226,10 @@ fn place(p:layoutInput, plan:outputPlan) error
 				}
 				label = new labelLocation; label.section = sectionIndex + 1; label.offset = position
 				label.atom = atom; label.anchor = anchor; plan.labels[item.name] = label
-				entry.atom = atom
 			}
-			if position > limit or entry.size > limit - position { ret outputError("section extent exceeds limit") }
-			position += entry.size
+			if p.perSymbolAtoms { out.atoms[index] = atom }
+			if position > limit or size > limit - position { ret outputError("section extent exceeds limit") }
+			position += size
 		}
 		out.size = position
 		if zero { continue }
@@ -253,18 +261,19 @@ fn planLayout(p:layoutInput) outputPlan, error
 		changed = false
 		for sectionIndex, section = p.sections
 		{
+			out = plan.sections[sectionIndex]
 			for index, item = section.items
 			{
 				if item.kind != ItemInstruction or !relaxable(item) { continue }
-				entry = plan.sections[sectionIndex].items[index]
-				field, fieldErr = amd64.DescribeFixup(entry.data)
+				data = out.encodings[index]
+				field, fieldErr = amd64.DescribeFixup(data)
 				if fieldErr != nil { ret nil, fieldErr }
 				if field.width == 32 { continue }
 				label = plan.labels[item.expression.symbol]
-				widen = !canResolve(plan, item.expression.symbol, sectionIndex + 1, entry.atom)
+				widen = !canResolve(plan, item.expression.symbol, sectionIndex + 1, out.itemAtom(index))
 				if !widen
 				{
-					displacement, diffErr = checkedAdd(label.offset - entry.offset - entry.size, item.expression.addend)
+					displacement, diffErr = checkedAdd(label.offset - out.offsets[index] - len(data), item.expression.addend)
 					if diffErr != nil { ret nil, diffErr }
 					widen = displacement < -128 or displacement > 127
 				}
@@ -272,7 +281,7 @@ fn planLayout(p:layoutInput) outputPlan, error
 				{
 					wide, wideErr = branchEncoding(item.instruction, 32, p.features)
 					if wideErr != nil { ret nil, wideErr }
-					entry.data = wide; changed = true
+					out.encodings[index] = wide; changed = true
 				}
 			}
 		}
