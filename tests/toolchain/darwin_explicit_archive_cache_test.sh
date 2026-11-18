@@ -2,7 +2,7 @@
 set -eu
 case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
 compiler=${1:?compiler required}; stdlib=${2:?frozen standard library required}
-tmp=$(mktemp -d /tmp/meh-explicit-archive.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-explicit-archive.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Explicit archive artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -60,11 +60,16 @@ export MEH_ARCHIVE_PATH="$archive" MEH_ARCHIVE_REPLACEMENT="$tmp/value-23.a" MEH
 unset MEH_LEAK
 dwarfdump=$(/usr/bin/xcrun --find dwarfdump)
 build_pass() {
- MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache-$backend-$form" "$limit" -k 5 90 "$compiler" build "$tmp/source" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --profile release --strip never $debug_options $sdk_options --linker "$tmp/selected linker" -o "$output"
+ MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache-$backend-$form" "$limit" -k 5 90 "$compiler" build "$tmp/source" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --profile release --strip never $debug_options $sdk_options --linker "$linker" -o "$output" "$@"
 }
-restore_sdk() { cp "$tmp/expected-sdk/SDKSettings.json" "$tmp/expected-sdk/SDKSettings.plist" "$tmp/expected-sdk/Entitlements.plist" "$tmp/sdk/"; }
+expect_value() {
+ actual=0; "$limit" -k 2 10 "$output" || actual=$?
+ [ "$actual" = "$1" ] || { printf '%s/%s returned %s, expected %s\n' "$backend" "$form" "$actual" "$1" >&2; exit 1; }
+}
+restore_sdk() {
+ cp "$tmp/expected-sdk/SDKSettings.json" "$tmp/expected-sdk/SDKSettings.plist" "$tmp/expected-sdk/Entitlements.plist" "$tmp/sdk/"; }
 for form in ${MEH_EXPLICIT_ARCHIVE_FORMS:-plain force search sdksearch sdkconfig debug}; do
- passes='cold warm'; debug_options=; sdk_options=
+ debug_options=; sdk_options=
  archive="$tmp/providers with spaces/libfixture.a"
  unset MEH_ARCHIVE_SDK_SOURCE
  if [ "$form" = sdksearch ] || [ "$form" = sdkconfig ]; then archive="$tmp/sdk/opt/selected/libfixture.a"; sdk_options="--sysroot $tmp/sdk"; fi
@@ -72,7 +77,7 @@ for form in ${MEH_EXPLICIT_ARCHIVE_FORMS:-plain force search sdksearch sdkconfig
   export MEH_ARCHIVE_SDK_SOURCE="$tmp/sdk" MEH_ARCHIVE_SDK_EXPECTED="$tmp/expected-sdk" MEH_ARCHIVE_SDK_JSON_REPLACEMENT="$tmp/replacement-settings.json" MEH_ARCHIVE_SDK_PLIST_REPLACEMENT="$tmp/replacement-settings.plist"
  fi
  export MEH_ARCHIVE_PATH="$archive"
- if [ "$form" = debug ]; then passes=cold; debug_options='--debug-info --opt debug'; fi
+ if [ "$form" = debug ]; then debug_options='--debug-info --opt debug'; fi
  flag="'$archive'"; if [ "$form" = force ]; then flag="-Wl,-force_load,'$archive'"; fi
  if [ "$form" = search ]; then flag="-L '$tmp/providers with spaces' -lfixture"; fi
  if [ "$form" = sdksearch ] || [ "$form" = sdkconfig ]; then flag="-L /opt/selected -lfixture"; fi
@@ -94,72 +99,82 @@ MEH
   restore_sdk
   cp -p "$tmp/value-17.a" "$archive"
   output="$tmp/$backend-$form"
-  for pass in $passes; do
-   build_pass > "$tmp/$backend-$form-$pass.log" 2>&1 || { cat "$tmp/$backend-$form-$pass.log" >&2; exit 1; }
-   actual=0; "$limit" -k 2 10 "$output" || actual=$?
-   [ "$actual" = 17 ] || { printf '%s/%s/%s consumed replacement archive: returned %s, expected 17\n' "$backend" "$form" "$pass" "$actual" >&2; exit 1; }
-   if [ "$pass" = cold ]; then
-    cmp "$archive" "$tmp/value-23.a"
-    if [ "$form" = search ] || [ "$form" = sdksearch ] || [ "$form" = sdkconfig ]; then
-     grep -Fq '/directories/' "$tmp/arguments"
-     sed -n '\|/directories/|p' "$tmp/arguments" > "$tmp/private-paths"
-    else
-     grep -Eq '/inputs/.*\.a$' "$tmp/arguments"
-     sed -n '\|/inputs/.*\.a$|p' "$tmp/arguments" > "$tmp/private-paths"
-    fi
-    while IFS= read -r private; do
-     [ ! -e "$private" ] || { printf 'private archive was not cleaned: %s\n' "$private" >&2; exit 1; }
-    done < "$tmp/private-paths"
-    if [ "$form" = debug ]; then
-     "$limit" -k 2 15 "$dwarfdump" --verify "$output.dSYM" > "$tmp/$backend-debug.verify" 2>&1 || { cat "$tmp/$backend-debug.verify" >&2; exit 1; }
-     "$dwarfdump" --debug-line "$output.dSYM" > "$tmp/$backend-debug.lines"
-     grep -Fq 'archive-input.s' "$tmp/$backend-debug.lines"
-     continue
-    fi
-    cp -p "$tmp/value-17.a" "$archive"
-    restore_sdk
-    "$limit" -k 2 20 /usr/bin/dsymutil "$output" -o "$output.late.dSYM" > "$tmp/$backend-$form-late.log" 2>&1 || { cat "$tmp/$backend-$form-late.log" >&2; exit 1; }
-    "$dwarfdump" --debug-line "$output.late.dSYM" > "$tmp/$backend-$form-late.lines"
-    grep -Fq 'archive-input.s' "$tmp/$backend-$form-late.lines"
-    rm "$tmp/arguments"
-    find "$tmp/cache-$backend-$form" -name "$backend-$form.entry" -type f -exec cp {} "$tmp/first-$backend-$form.entry" \;
-    find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec shasum -a 256 {} + > "$tmp/cache.sha256"
-    find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.stat"
-   else
-    if ! grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$form-$pass.log"; then
-     cat "$tmp/$backend-$form-$pass.log" >&2
-     printf 'expected unchanged warm reuse; first identity: ' >&2
-     sed -n '2p' "$tmp/first-$backend-$form.entry" >&2
-     exit 1
-    fi
-    [ ! -e "$tmp/arguments" ]
-    shasum -a 256 -c "$tmp/cache.sha256" > "$tmp/cache.verify.log"
-    find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.after.stat"
-    cmp "$tmp/cache.stat" "$tmp/cache.after.stat"
-   fi
-  done
+  linker="$tmp/selected linker"
+  build_pass > "$tmp/$backend-$form-cold.log" 2>&1 || { cat "$tmp/$backend-$form-cold.log" >&2; exit 1; }
+  expect_value 17
+  if [ -d "$tmp/cache-$backend-$form" ] && [ -n "$(find "$tmp/cache-$backend-$form" -name "$backend-$form.entry" -print -quit)" ]; then
+   printf '%s: opaque linker produced a reusable cache entry\n' "$backend" >&2; exit 1
+  fi
+  cmp "$archive" "$tmp/value-23.a"
+  if [ "$form" = search ] || [ "$form" = sdksearch ] || [ "$form" = sdkconfig ]; then
+   grep -Fq '/directories/' "$tmp/arguments"
+   sed -n '\|/directories/|p' "$tmp/arguments" > "$tmp/private-paths"
+  else
+   grep -Eq '/inputs/.*\.a$' "$tmp/arguments"
+   sed -n '\|/inputs/.*\.a$|p' "$tmp/arguments" > "$tmp/private-paths"
+  fi
+  while IFS= read -r private; do
+   [ ! -e "$private" ] || { printf 'private archive was not cleaned: %s\n' "$private" >&2; exit 1; }
+  done < "$tmp/private-paths"
+  if [ "$form" = debug ]; then
+   "$limit" -k 2 15 "$dwarfdump" --verify "$output.dSYM" > "$tmp/$backend-debug.verify" 2>&1 || { cat "$tmp/$backend-debug.verify" >&2; exit 1; }
+   "$dwarfdump" --debug-line "$output.dSYM" > "$tmp/$backend-debug.lines"
+   grep -Fq 'archive-input.s' "$tmp/$backend-debug.lines"
+   printf 'Explicit archive: %s debug maps survive through dSYM generation\n' "$backend"
+   rm -rf "$tmp/cache-$backend-$form"
+   continue
+  fi
+  cp -p "$tmp/value-17.a" "$archive"
+  restore_sdk
+  "$limit" -k 2 20 /usr/bin/dsymutil "$output" -o "$output.late.dSYM" > "$tmp/$backend-$form-late.log" 2>&1 || { cat "$tmp/$backend-$form-late.log" >&2; exit 1; }
+  "$dwarfdump" --debug-line "$output.late.dSYM" > "$tmp/$backend-$form-late.lines"
+  grep -Fq 'archive-input.s' "$tmp/$backend-$form-late.lines"
   if [ "$form" = sdkconfig ]; then
    shasum -a 256 "$output" > "$tmp/image.sha256"
    cp "$tmp/replacement-settings.plist" "$tmp/sdk/SDKSettings.plist"
    rm -f "$tmp/arguments"
-   if build_pass > "$tmp/$backend-sdk-metadata-failure.log" 2>&1; then
-    printf 'changed SDK metadata reused the prior image\n' >&2; exit 1
+   if build_pass --force > "$tmp/$backend-sdk-metadata-failure.log" 2>&1; then
+    printf 'changed SDK metadata matched the prior metadata\n' >&2; exit 1
    fi
    grep -Fq 'selected linker: captured SDK metadata differs: SDKSettings.plist' "$tmp/$backend-sdk-metadata-failure.log"
    [ -f "$tmp/arguments" ]
    shasum -a 256 -c "$tmp/image.sha256" > "$tmp/image.verify.log"
-   shasum -a 256 -c "$tmp/cache.sha256" > "$tmp/cache.verify.log"
-   restore_sdk; cp -p "$tmp/value-17.a" "$archive"; rm "$tmp/arguments"
-   build_pass > "$tmp/$backend-sdk-recovery.log" 2>&1 || { cat "$tmp/$backend-sdk-recovery.log" >&2; exit 1; }
-   grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-sdk-recovery.log"
-   [ ! -e "$tmp/arguments" ]
-   shasum -a 256 -c "$tmp/cache.sha256" > "$tmp/cache.verify.log"
+   restore_sdk
+   cp -p "$tmp/value-17.a" "$archive"
   fi
-  if [ "$form" = debug ]; then
-   printf 'Explicit archive: %s debug maps survive through dSYM generation\n' "$backend"
-  else
-   printf 'Explicit archive: %s/%s held generation and unchanged warm reuse passed\n' "$backend" "$form"
+
+  # A shell wrapper has private inputs. Use the recognised system linker to
+  # prove reuse without weakening the input-replacement controls above.
+  linker=/usr/bin/ld
+  output="$tmp/$backend-$form-cached"
+  rm -f "$tmp/arguments"
+  build_pass > "$tmp/$backend-$form-cache-first.log" 2>&1 || { cat "$tmp/$backend-$form-cache-first.log" >&2; exit 1; }
+  expect_value 17
+  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec shasum -a 256 {} + > "$tmp/cache.sha256"
+  test -s "$tmp/cache.sha256"
+  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.stat"
+  build_pass > "$tmp/$backend-$form-warm.log" 2>&1 || { cat "$tmp/$backend-$form-warm.log" >&2; exit 1; }
+  grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$form-warm.log" || { cat "$tmp/$backend-$form-warm.log" >&2; exit 1; }
+  expect_value 17
+  [ ! -e "$tmp/arguments" ]
+  shasum -a 256 -c "$tmp/cache.sha256" > "$tmp/cache.verify.log"
+  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.after.stat"
+  cmp "$tmp/cache.stat" "$tmp/cache.after.stat"
+  if [ "$form" = sdkconfig ]; then
+   /usr/libexec/PlistBuddy -c 'Add :MehArchiveFixture string changed' "$tmp/sdk/SDKSettings.plist"
+   build_pass > "$tmp/$backend-sdk-invalidated.log" 2>&1 || { cat "$tmp/$backend-sdk-invalidated.log" >&2; exit 1; }
+   if grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-sdk-invalidated.log"; then
+    printf '%s: changed SDK metadata reused the prior image\n' "$backend" >&2; exit 1
+   fi
+   expect_value 17
+   restore_sdk
   fi
+  cp -p "$tmp/value-23.a" "$archive"
+  build_pass > "$tmp/$backend-$form-invalidated.log" 2>&1 || { cat "$tmp/$backend-$form-invalidated.log" >&2; exit 1; }
+  expect_value 23
+  rm -rf "$tmp/cache-$backend-$form"
+  printf 'Explicit archive: %s/%s held generation, warm reuse and invalidation passed
+' "$backend" "$form"
  done
  shasum -a 256 -c "$tmp/frozen.sha256" > "$tmp/frozen.verify.log"
 done
