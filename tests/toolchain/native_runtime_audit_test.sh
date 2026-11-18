@@ -104,10 +104,11 @@ if grep -Eq 'callq[[:space:]]+_?sysconf$|b[[:space:]]+_sysconf$' \
 	"$root/stdlib/runtime/asm/context_darwin_arm64.s"; then
 	fail "Darwin context assembly still calls libc sysconf"
 fi
-if grep -Eq 'callq[[:space:]]+_?(sigaction|sigaltstack|signal)$|bl[[:space:]]+_?(sigaction|sigaltstack|signal)$' \
+# Darwin sigaction supplies the signal trampoline required by the kernel.
+if grep -Eq 'callq[[:space:]]+_?(sigaltstack|signal)$|bl[[:space:]]+_?(sigaltstack|signal)$' \
 	"$root/stdlib/runtime/asm/context_darwin_x86_64.s" \
 	"$root/stdlib/runtime/asm/context_darwin_arm64.s"; then
-	fail "Darwin context assembly still calls libc signal setup"
+	fail "Darwin context assembly calls libc sigaltstack or signal"
 fi
 if grep -Eq 'callq[[:space:]]+_raise$|bl[[:space:]]+_raise$' \
 	"$root/stdlib/runtime/asm/context_darwin_x86_64.s" \

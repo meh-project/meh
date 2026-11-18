@@ -185,7 +185,7 @@ _meh_stack_prepare:
 	callq _meh_tls_alt_stack_set
 	leaq -240(%rbp), %rdi
 	xorl %eax, %eax
-	movq $19, %rcx
+	movl $2, %ecx
 	rep stosq
 	leaq _meh_stack_growth_handler(%rip), %rax
 	movq %rax, -240(%rbp)
@@ -193,13 +193,12 @@ _meh_stack_prepare:
 	movl $11, %edi
 	leaq -240(%rbp), %rsi
 	xorl %edx, %edx
-	movl $0x200002e, %eax
-	syscall
+	// libc supplies the kernel-only signal trampoline for this public layout.
+	callq _sigaction
 	movl $10, %edi
 	leaq -240(%rbp), %rsi
 	xorl %edx, %edx
-	movl $0x200002e, %eax
-	syscall
+	callq _sigaction
 	jmp 9f
 8:
 	callq _mehfn.meh_oom
@@ -221,12 +220,11 @@ _meh_stack_growth_handler:
 	jnz 1f
 	movl -4(%rbp), %edi
 	xorl %eax, %eax
-	movq %rax, -16(%rbp)
-	movq %rax, -8(%rbp)
-	leaq -16(%rbp), %rsi
+	movq %rax, -32(%rbp)
+	movq %rax, -24(%rbp)
+	leaq -32(%rbp), %rsi
 	xorl %edx, %edx
-	movl $0x200002e, %eax
-	syscall
+	callq _sigaction
 	// Re-deliver through the BSD kill syscall rather than libc raise.
 	movl $20, %eax
 	orl $0x2000000, %eax
@@ -422,35 +420,37 @@ _meh_relocate_address:
 	addq %rsi, %rdi
 	movq %rdi, %rax
 	retq
+// ucontext_t points to mcontext64 with a 16-byte exception state before
+// the saved x86_thread_state64 registers.
 .globl _meh_uc_pc
 _meh_uc_pc:
 	movq 48(%rdi), %rax
-	movq 192(%rax), %rax
+	movq 144(%rax), %rax
 	retq
 .globl _meh_uc_sp
 _meh_uc_sp:
 	movq 48(%rdi), %rax
-	movq 120(%rax), %rax
+	movq 72(%rax), %rax
 	retq
 .globl _meh_uc_fp
 _meh_uc_fp:
 	movq 48(%rdi), %rax
-	movq 112(%rax), %rax
+	movq 64(%rax), %rax
 	retq
 .globl _meh_uc_set_sp
 _meh_uc_set_sp:
 	movq 48(%rdi), %rax
-	movq %rsi, 120(%rax)
+	movq %rsi, 72(%rax)
 	retq
 .globl _meh_uc_set_fp
 _meh_uc_set_fp:
 	movq 48(%rdi), %rax
-	movq %rsi, 112(%rax)
+	movq %rsi, 64(%rax)
 	retq
 .globl _meh_uc_set_stack_limit
 _meh_uc_set_stack_limit:
 	movq 48(%rdi), %rax
-	movq %rsi, 184(%rax)
+	movq %rsi, 136(%rax)
 	retq
 .globl _meh_arena_assign
 _meh_arena_assign:
