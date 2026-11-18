@@ -25,8 +25,17 @@ export MEH_BACKEND=arm64-elf MEH_LLVM_PREFIX="$work/deny"
 export MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_CACHE_DIR="$work/cache"
 set -- --static-runtime --static-stdlib
 case "$target" in *-linux-*) set -- "$@" --static ;; esac
-"$compiler" build "$root/tests/toolchain/fixtures/arm64_elf_hosted/main.meh" --stdlib "$root/stdlib" \
-	--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never -o "$work/programme" "$@"
+build_programme() {
+	"$compiler" build "$root/tests/toolchain/fixtures/arm64_elf_hosted/main.meh" --stdlib "$root/stdlib" \
+		--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never -o "$work/programme" "$@"
+}
+build_programme "$@"
+if ! build_programme --force "$@" > "$work/warm.log" 2>&1 ||
+	! grep -F 'libmeh_runtime.a: up to date (cached)' "$work/warm.log"; then
+	printf 'Native ARM64 hosted build failed to reuse the runtime archive\n' >&2
+	cat "$work/warm.log" >&2
+	exit 1
+fi
 test ! -s "$MEH_DENIED_TOOL_LOG"
 status=0
 if [ -n "$runner" ]; then "$runner" "$work/programme" > "$work/stdout" || status=$?
@@ -37,4 +46,4 @@ if [ "$status" != 42 ] || ! grep -Fxq '17-native' "$work/stdout"; then
 	cat "$work/stdout" >&2
 	exit 1
 fi
-printf 'Native ARM64 hosted startup, owned strings, C stack arguments and coroutine completion passed\n'
+printf 'Native ARM64 hosted startup, owned strings, C stack arguments, coroutine completion and archive reuse passed\n'
