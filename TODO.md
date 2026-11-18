@@ -6,12 +6,13 @@ amd64 output controls passing. Current findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
-## Priority investigations
+## Memory tracing
 
-- Review `feature/memory-operation-trace` before the next ARC profiling pass.
-  Use the Butterd capture to identify allocation, copy and ARC hotspots by call
-  site. See `docs/memory-tracing.md` on the branch. Validate amd64 and LLVM
-  separately before claiming broader support.
+- Use the Butterd capture to choose targets for the next ARC profiling pass.
+- Validate tracing on Linux amd64. Resolve the LLVM full-runtime concurrent
+  `bytesZeroRaw` crash before accepting LLVM traces.
+- Add source and ownership metadata and preserve partial captures on abnormal
+  termination.
 
 ## Native CPU backends
 
