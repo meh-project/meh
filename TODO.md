@@ -90,6 +90,9 @@ amd64 output controls passing. Current findings are in
 
 ## After functional acceptance
 
+- Profile ARC traffic in real workloads, including redundant retains/releases,
+  copies and refcount contention; reduce ownership overhead while preserving
+  allocation and lifetime contracts.
 - Avoid quadratic diagnostic ordering so large error sets report promptly.
 - Profile native compiler, linker, runtime and stdlib workloads before selecting
   optimisations; compare generated-programme runtime and binary size with LLVM.
