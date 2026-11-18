@@ -79,7 +79,29 @@ CASES
   cat "$work/stdout" "$work/stderr" >&2; printf 'Hosted channel deadlock status %s, expected 134\n' "$result" >&2; exit 1
  fi
  printf 'PASS native hosted channel deadlock detection: %s\n' "$pipeline"
+ run build "$fixture/coroutines/main.meh" "$work/coroutines"
+ MEH_LEAK=1; export MEH_LEAK
+ for workers in 2 4 10; do
+  execute "$work/coroutines" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
+  printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth and cancellation: %s workers=%s\n' "$pipeline" "$workers"
+ done
+ MEH_LEAK=0; export MEH_LEAK
 done
+# Until cancellation can unwind owned frames, reject both local owners and
+# unnamed managed operands rather than accepting a leaking coroutine body.
+while IFS='|' read -r body diagnostic; do
+ printf '%b\n' "$body" > "$work/control/main.meh"
+ if build "$work/control/main.meh" "$work/rejected" > "$work/reject.log" 2>&1; then
+  printf 'Unsupported coroutine was accepted: %s\n' "$body" >&2; exit 1
+ fi
+ grep -Fq "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+done <<'CASES'
+fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
+fn worker() { value=17.str(); println(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker() { defer println("cleanup") }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+CASES
+printf 'PASS native coroutine unsupported results, owned frames, temporaries and deferred cleanup diagnostics\n'
 # Failed admission and failed final links must preserve a previously valid image.
 cp "$work/programme" "$work/expected-image"
 printf 'fn main() int64 { ret 0 }\n' > "$work/control/main.meh"
