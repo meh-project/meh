@@ -130,19 +130,21 @@ CASES
   execute "$work/coroutines" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- run build "$fixture/owned_strings/main.meh" "$work/owned-strings"
- for arena in 1 0; do
-  MEH_ARENA=$arena; export MEH_ARENA
-  for workers in 2 4 10; do
-   execute "$work/owned-strings" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
-   printf 'PASS native coroutine local strings, branches, return values, cancellation and recursive stack growth: %s workers=%s arena=%s\n' "$pipeline" "$workers" "$arena"
+ for owners in owned_strings owned_collections; do
+  run build "$fixture/$owners/main.meh" "$work/$owners"
+  for arena in 1 0; do
+   MEH_ARENA=$arena; export MEH_ARENA
+   for workers in 2 4 10; do
+    execute "$work/$owners" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
+    printf 'PASS native coroutine %s, branches, cancellation and recursive stack growth: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
+   done
   done
  done
  MEH_ARENA=1; export MEH_ARENA
  MEH_LEAK=0; export MEH_LEAK
 done
 # Keep unsupported owner types and unnamed managed operands rejected until
-# their cancellation cleanup is implemented alongside named string homes.
+# their cancellation cleanup is implemented alongside named collection homes.
 while IFS='|' read -r body diagnostic; do
  printf '%b\n' "$body" > "$work/control/main.meh"
  if build "$work/control/main.meh" "$work/rejected" > "$work/reject.log" 2>&1; then
@@ -151,10 +153,12 @@ while IFS='|' read -r body diagnostic; do
  grep -Fq "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 done <<'CASES'
 fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
-fn worker() { value=[1,2]; println(len(value)) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+class Box { value:int64 }\nfn worker() { value=[new Box]; println(len(value)) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[int64]) { values=[1,2]; value=values[<-channel]; println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn worker(channel:chan[int64]) { values=[1,2]; append(values,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn use(value:string) { println(value) }\nfn worker() { value=17.str(); use(value) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() { defer println("cleanup") }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
