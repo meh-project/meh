@@ -71,8 +71,6 @@ amd64 output controls passing. Current findings are in
 
 - Resolve the full-compiler ARM64 LLVM call-contract timeout; complete execution
   assertions within an established resource budget.
-- Validate Linux mixed-argument coroutines at 2/4/10 workers, including completion,
-  cancellation and ownership.
 - Refresh shared-provider fixture setup and repair provider/dynlib warm-cache
   tests (`installed_provider_inputs_test.sh`, `dynlib_inputs_test.sh`) and
   external-archive unchanged-build reuse.

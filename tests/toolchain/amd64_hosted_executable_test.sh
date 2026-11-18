@@ -29,7 +29,7 @@ chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
 # The selected C driver and target strip tool must also bypass LLVM discovery.
 for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extract; do ln -s "$work/deny/blocked" "$work/llvm/bin/$tool"; done
-# Custom runners must forward these environment values and signal exit statuses.
+# Custom runners must forward these values, MEHPROCS and signal exit statuses.
 export MEH_LEAK=0 MEH_STACK_SIZE=16384 MEH_ARENA=1
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
 linker=${AMD64_HOSTED_LINKER:-}
@@ -57,6 +57,11 @@ execute() {
   cat "$work/stdout" "$work/stderr" >&2; exit 1
  fi
 }
+execute_workers() (
+ export MEHPROCS="$2"
+ printf 'workers %s\n' "$MEHPROCS" > "$work/workers-expected"
+ execute "$1" 0 "$work/workers-expected" "$work/leak-expected"
+)
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$work/leak-expected"
 : > "$work/empty"; printf 'hosted two words å\n' > "$work/expected"
 abi=checked
@@ -127,7 +132,7 @@ CASES
  run build "$fixture/coroutines/main.meh" "$work/coroutines"
  MEH_LEAK=1; export MEH_LEAK
  for workers in 2 4 10; do
-  execute "$work/coroutines" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
+  execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
  for owners in owned_strings owned_collections; do
@@ -135,7 +140,7 @@ CASES
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
    for workers in 2 4 10; do
-    execute "$work/$owners" 0 "$work/empty" "$work/leak-expected" --workers "$workers"
+    execute_workers "$work/$owners" "$workers"
     printf 'PASS native coroutine %s, branches, cancellation and recursive stack growth: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
    done
   done
