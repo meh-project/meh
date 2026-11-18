@@ -15,8 +15,18 @@ printf '%s\n' "$0" >> "$AMD64_GLOBALS_TOOL_LOG"
 exit 97
 DENY
 chmod +x "$work/deny/bin/blocked"
-for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld llvm-strip; do ln -s blocked "$work/deny/bin/$tool"; done
+for tool in opt llc llvm-as llvm-link llvm-extract clang clang++ ld ld.lld llvm-strip; do ln -s blocked "$work/deny/bin/$tool"; done
 export AMD64_GLOBALS_TOOL_LOG="$work/tools.log"
+build_native() (
+	target=$1; object_only=$2; shift 2
+	run env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native \
+		MEH_BACKEND_OBJECT_ONLY="$object_only" MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$work/cache" \
+		"$compiler" build --stdlib "$stdlib" --target "$target" --strip never --force "$@"
+	if grep -Eq 'generating LLVM IR|optimising LLVM IR' "$work/command.log"; then
+		cat "$work/command.log" >&2
+		exit 1
+	fi
+)
 mkdir "$work/object" "$work/executable" "$work/cases"
 cp "$root/tests/toolchain/fixtures/amd64_globals.meh" "$work/object/main.meh"
 cp "$work/object/main.meh" "$work/executable/main.meh"
@@ -33,15 +43,33 @@ int main(void) {
  return 0;
 }
 C
+darwin=0
+if [ "$(uname -s)" = Darwin ]; then
+	darwin=1
+	sed 's/__asm__("globals\./__asm__("_globals./g' "$work/driver.c" > "$work/darwin-driver.c"
+fi
 for pipeline in legacy local registers; do
 	mkdir "$work/$pipeline"
-	run env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/object/main.meh" --stdlib "$stdlib" --target linux/amd64 --strip never --force -o "$work/$pipeline/globals.o"
-	run env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/executable/main.meh" --stdlib "$stdlib" --target linux/amd64 --strip never --force -o "$work/$pipeline/image"
+	build_native linux/amd64 1 "$work/object/main.meh" -o "$work/$pipeline/globals.o"
+	build_native linux/amd64 '' "$work/executable/main.meh" -o "$work/$pipeline/image"
 	run ruby "$root/tests/toolchain/fixtures/amd64_globals_metadata.rb" "$work/$pipeline/image" "$work/$pipeline/globals.o"
 	if [ -n "${AMD64_GLOBALS_RUNNER:-}" ]; then run "$AMD64_GLOBALS_RUNNER" "$work/$pipeline/image" "$work/$pipeline/globals.o" "$work/driver.c"
 	elif [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
 		run "${CC:-cc}" -Wall -Wextra -Werror "$work/driver.c" "$work/$pipeline/globals.o" -o "$work/driver"; run "$work/driver"; run "$work/$pipeline/image"
 	else printf 'Linux amd64 or AMD64_GLOBALS_RUNNER required\n' >&2; exit 1
+	fi
+	if [ "$darwin" = 1 ]; then
+		mkdir "$work/$pipeline/globals-darwin"
+		build_native darwin/amd64 1 "$work/object/main.meh" -o "$work/$pipeline/globals-darwin/globals.o"
+		run /usr/bin/otool -l "$work/$pipeline/globals-darwin/globals.o"
+		awk '$1=="sectname" { section=$2 }
+		     section=="__data" && $1=="flags" && $2 ~ /^0x0+$/ { data=1 }
+		     section=="__bss" && $1=="flags" && $2 ~ /^0x0*1$/ { bss=1 }
+		     END { exit !(data && bss) }' "$work/command.log" || { cat "$work/command.log" >&2; exit 1; }
+		run /usr/bin/clang -arch x86_64 -Wl,-dead_strip -Wall -Wextra -Werror "$work/darwin-driver.c" "$work/$pipeline/globals-darwin/globals.o" -o "$work/driver"
+		run /usr/bin/arch -x86_64 "$work/driver"
+		build_native darwin/amd64 '' "$work/executable/main.meh" -o "$work/$pipeline/macos"
+		run /usr/bin/arch -x86_64 "$work/$pipeline/macos"
 	fi
 done
 printf 'Native amd64 globals: all pipelines, executable and C object calls pass\n'
@@ -72,8 +100,12 @@ for spec in signed unsigned bool zero real single single-zero negative-zero prod
 	esac
 	printf '%s\nfn main() int64 { %s; ret 0 }\n' "$declaration" "$check" > "$work/cases/case.meh"
 	for pipeline in legacy local registers; do
-		run env PATH="$work/deny/bin:$PATH" MEH_LLVM_PREFIX="$work/deny" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_AMD64_PIPELINE="$pipeline" MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/cases/case.meh" --stdlib "$stdlib" --target linux/amd64 --strip never --force -o "$work/case"
+		build_native linux/amd64 '' "$work/cases/case.meh" -o "$work/case"
 		execute "$work/case"; execute "$work/case"
+		if [ "$darwin" = 1 ]; then
+			build_native darwin/amd64 '' "$work/cases/case.meh" -o "$work/macos-case"
+			run /usr/bin/arch -x86_64 "$work/macos-case"; run /usr/bin/arch -x86_64 "$work/macos-case"
+		fi
 	done
 done
 # Reuse source/output/cache paths: recompilation must use the current literal.
@@ -102,10 +134,10 @@ if [ -n "${AMD64_GLOBALS_OPT:-}" ] && [ -n "${AMD64_GLOBALS_LLC:-}" ]; then
 	printf 'Independent LLVM global semantics control passes\n'
 fi
 printf 'Native amd64 globals: isolated layouts, fresh process state, current initialisers and rejection controls pass\n'
-for target in darwin/amd64 netbsd/amd64 openbsd/amd64; do
+for target in netbsd/amd64 openbsd/amd64; do
 	printf 'preserve output\n' > "$work/rejected"; cp "$work/rejected" "$work/expected"
 	if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/object/main.meh" --stdlib "$stdlib" --target "$target" --force -o "$work/rejected" > "$work/reject.log" 2>&1; then cat "$work/reject.log" >&2; exit 1; fi
-	grep -Fq 'module globals require amd64 ELF output' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+	grep -Fq 'module globals require amd64 ELF or Mach-O output' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 	cmp "$work/expected" "$work/rejected"
 done
 printf '@inc strings\nmut unused:int64 = 1\nfn Get() int64 { ret unused }\n' > "$work/object/import.meh"
@@ -117,3 +149,4 @@ if env MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 MEH_CACHE_DIR="$work/c
 grep -Fq 'global imports require native module initialisation' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 cmp "$work/expected" "$work/rejected"
 printf 'Native amd64 globals: platform and imported-library boundaries pass\n'
+if [ "$darwin" = 1 ]; then printf 'Native macOS amd64 writable and zero-fill globals passed on Rosetta\n'; fi

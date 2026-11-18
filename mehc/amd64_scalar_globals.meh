@@ -4,6 +4,7 @@
 @inc amd64
 @inc amd64obj
 @inc elfobj
+@inc macho
 @inc syntax
 
 // Global identities are the qualified bindings selected by analysis, never
@@ -60,7 +61,7 @@ extend class AMD64LeafCode
 			if self.module.runtimeProvider and runtimePolicyDisabled(n,a.runtimeSourcePath,o) { continue }
 			if !self.module.processFrames and a.globalModules[n.text] != a.primaryModule() { continue }
 			info = a.globals[n.text]; t:compiler.SType = nil; if info != nil { t = info.typ }
-			if !amd64HostedTarget(target) and target != "x86_64-none-elf" { self.fail(n, "module globals require amd64 ELF output"); ret false }
+			if !self.module.apple and !amd64HostedTarget(target) and target != "x86_64-none-elf" { self.fail(n, "module globals require amd64 ELF or Mach-O output"); ret false }
 			if t == nil or (!self.heapGlobalType(t) and !self.floatGlobalType(t) and t.kind != compiler.TK.Bool and !((t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt) and t.width == 64)) or n.section != "" or n.align != 0
 			{
 				self.fail(n, "module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle without storage attributes"); ret false
@@ -103,11 +104,11 @@ extend class AMD64LeafCode
 		ret true
 	}
 
-	fn emitGlobals(program:amd64obj.ELFProgram)
+	fn emitGlobals(elf:amd64obj.ELFProgram, mach:amd64obj.Program)
 	{
 		if len(self.module.globals) == 0 { ret }
-		data = new amd64obj.ELFOutputSection(".data"); data.flags = elfobj.Alloc | elfobj.Write
-		bss = new amd64obj.ELFOutputSection(".bss"); bss.flags = elfobj.Alloc | elfobj.Write; bss.type = elfobj.Nobits
+		data = new([]amd64obj.Item); dataAlignment = int64(0)
+		bss = new([]amd64obj.Item); bssAlignment = int64(0)
 		for n = self.module.analyser.moduleGlobals
 		{
 			t = self.module.globals[n.text]; if t == nil { continue }
@@ -115,25 +116,63 @@ extend class AMD64LeafCode
 			value, _ = self.scalarGlobalInitialiser(initial, t)
 			textSymbol=""
 			if self.stringType(t) { text,_=self.globalStringInitialiser(n); textSymbol=self.stringSymbol(text,"literal:"+text) }
-			section = data; if value == uint64(0) and textSymbol=="" { section = bss }
+			zero = value == uint64(0) and textSymbol == ""
+			items = data; if zero { items = bss }
 			width = int64(8); if t.kind == compiler.TK.Bool { width = 1 }
 			if self.pairType(t) { width=16 }
-			if width >= 8 { section.alignment = 3; append(section.items, amd64obj.Align(3)) }
-			name = self.module.globalSymbol(n.text); append(section.items, amd64obj.Label(name))
-			if textSymbol!="" { append(section.items,amd64obj.Address(8,new amd64obj.Expression(textSymbol,0))) }
-			else if value == uint64(0) { append(section.items, amd64obj.Reserve(width)) }
+			if width >= 8
+			{
+				if zero { bssAlignment = 3 } else { dataAlignment = 3 }
+				append(items, amd64obj.Align(3))
+			}
+			name = self.module.globalSymbol(n.text); append(items, amd64obj.Label(name))
+			if textSymbol!="" { append(items,amd64obj.Address(8,new amd64obj.Expression(textSymbol,0))) }
+			else if zero { append(items, amd64obj.Reserve(width)) }
 			else
 			{
 				word = bytes(width)
 				for i = 0; i < width; i += 1 { word[i] = byte((value >> (8 * i)) & 255) }
-				append(section.items, amd64obj.Data(word))
+				append(items, amd64obj.Data(word))
 			}
-			symbol = new elfobj.Symbol; symbol.name = name; symbol.binding = elfobj.Local; symbol.type = elfobj.ObjectType; symbol.size = uint64(width)
-			if self.module.runtimeProvider and (self.module.analyser.globalModules[n.text]=="runtime" or self.module.analyser.globalModules[n.text]=="") { symbol.binding=elfobj.Global }
-			append(program.symbols, new amd64obj.ELFDeclaration(symbol, true))
+			if self.module.apple
+			{
+				machSymbol = new macho.Symbol; machSymbol.name = name; machSymbol.kind = macho.SymbolSection
+				append(mach.symbols, machSymbol)
+			}
+			else
+			{
+				elfSymbol = new elfobj.Symbol; elfSymbol.name = name; elfSymbol.binding = elfobj.Local; elfSymbol.type = elfobj.ObjectType; elfSymbol.size = uint64(width)
+				if self.module.runtimeProvider and (self.module.analyser.globalModules[n.text]=="runtime" or self.module.analyser.globalModules[n.text]=="") { elfSymbol.binding=elfobj.Global }
+				append(elf.symbols, new amd64obj.ELFDeclaration(elfSymbol, true))
+			}
 		}
-		if len(data.items) > 0 { append(program.sections, data) }
-		if len(bss.items) > 0 { append(program.sections, bss) }
+		if self.module.apple
+		{
+			if len(data) > 0
+			{
+				section = new amd64obj.OutputSection("__DATA", "__data"); section.items = data; section.alignment = dataAlignment
+				append(mach.sections, section)
+			}
+			if len(bss) > 0
+			{
+				section = new amd64obj.OutputSection("__DATA", "__bss"); section.items = bss; section.alignment = bssAlignment
+				section.flags = 1 // S_ZEROFILL
+				append(mach.sections, section)
+			}
+		}
+		else
+		{
+			if len(data) > 0
+			{
+				section = new amd64obj.ELFOutputSection(".data"); section.items = data; section.alignment = dataAlignment
+				section.flags = elfobj.Alloc | elfobj.Write; append(elf.sections, section)
+			}
+			if len(bss) > 0
+			{
+				section = new amd64obj.ELFOutputSection(".bss"); section.items = bss; section.alignment = bssAlignment
+				section.flags = elfobj.Alloc | elfobj.Write; section.type = elfobj.Nobits; append(elf.sections, section)
+			}
+		}
 	}
 
 	fn globalMemory(op:int64, n:syntax.Node)
