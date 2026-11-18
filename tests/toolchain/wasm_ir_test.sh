@@ -66,7 +66,7 @@ fi
 
 MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm \
 	"$mehc" emit-ir "$root/examples/basics/strings.meh" \
-		-T wasm32-wasi --profile-symbols -o "$tmpd/strings.ll" --force >/dev/null
+		--stdlib "$root/stdlib" -T wasm32-wasi --profile-symbols -o "$tmpd/strings.ll" --force >/dev/null
 "$llvm_opt" --passes=verify -disable-output "$tmpd/strings.ll"
 
 if grep -Eq 'call .*@(strlen|meh_syscall6)\(' "$tmpd/strings.ll"; then
