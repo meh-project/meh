@@ -35,8 +35,7 @@ case " $* " in
 esac
 # A successful build leaves the shared library images the plan would have put
 # in its per-target build directory, because the runtime bundle step reads them
-# from there. Both the folder and the filenames name the platform and
-# architecture, as the compiler's own output does.
+# from there. The compiler puts ordinary providers in the auto flavour.
 target=
 while [ "$#" -gt 0 ]
 do
@@ -49,13 +48,20 @@ darwin/*) ext=dylib ;;
 *) ext=so ;;
 esac
 leaf=${target%%/*}-${target#*/}
-images=$PACKAGE_TEST_ROOT/build/$leaf
+case $target in linux/arm64) leaf=$leaf-12345678 ;; esac
+images=$PACKAGE_TEST_ROOT/build/$leaf/auto
 mkdir -p "$images"
-printf 'runtime image\n' >"$images/libmeh_runtime.$ext"
-printf 'standard library image\n' >"$images/libmeh_std.$ext"
+printf 'runtime image for %s\n' "$target" >"$images/libmeh_runtime.$ext"
+printf 'standard library image for %s\n' "$target" >"$images/libmeh_std.$ext"
 SH
 chmod +x "$tmp/fake-mehc" "$fixture/package"
 cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
+
+# Old flat outputs and diagnostic outputs may remain after earlier builds.
+stale=$fixture/build/darwin-arm64-old
+mkdir -p "$stale" "$stale/full"
+printf 'stale runtime\n' >"$stale/libmeh_runtime.dylib"
+printf 'diagnostic runtime\n' >"$stale/full/libmeh_runtime_full.dylib"
 
 PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none \
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
@@ -90,6 +96,8 @@ do
 	tar -tzf "$archive" >"$tmp/$leaf.list" || fail "could not list $archive"
 	grep -Fqx "lib/libmeh_runtime.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the runtime"
 	grep -Fqx "lib/libmeh_std.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the standard library"
+	[ "$(tar -xOzf "$archive" "lib/libmeh_runtime.$ext")" = "runtime image for $target" ] || fail "$target bundled the wrong runtime"
+	[ "$(tar -xOzf "$archive" "lib/libmeh_std.$ext")" = "standard library image for $target" ] || fail "$target bundled the wrong standard library"
 	installer=$libraries/install-meh-runtime-$leaf.sh
 	[ -x "$installer" ] || fail "missing or unexecutable $target installer"
 	grep -Fq '#--MEH-RUNTIME-ARCHIVE--' "$installer" || fail "$target installer embedded no archive"
