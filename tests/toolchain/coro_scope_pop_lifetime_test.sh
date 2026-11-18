@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-perl -0777 - "$stdlib/runtime/coro.meh" > "$tmp/functions.meh" <<'PERL'
+perl -0777 - "$stdlib/runtime/coro.meh" "$stdlib/runtime/coro_exec.meh" > "$tmp/functions.meh" <<'PERL'
 use strict; use warnings;
 open my $in, '<', $ARGV[0] or die $!; local $/; my $source = <$in>;
 my @constants = $source =~ /^(const CoroScope\w+:.*)$/mg;
@@ -27,6 +27,24 @@ $pop =~ s/\bcoroScope/probeScope/g;
 $pop =~ s/\brawFree\(/probeFree(/g;
 $pop =~ s/\bjoin\(/probeJoin(/g;
 print $pop, "\n";
+open my $layout_in, '<', $ARGV[1] or die $!; my $layout = <$layout_in>;
+my ($descriptor) = $layout =~ /^(const CoroDescriptorScopeGroupOffset:.*)$/m;
+defined $descriptor or die "scope descriptor offset missing\n";
+print $descriptor, "\n";
+for my $name (qw(coroScopeGroupFinish coroScopeGroupComplete coroScopeGroupFinishWake)) {
+ my ($body) = $source =~ /^(fn $name\(.*?^\})/ms;
+ defined $body or die "$name missing\n";
+ $body =~ s/\bcoroScope/completionScope/g;
+ $body =~ s/\bcoroCounts/completionCounts/g;
+ $body =~ s/\bcoroTryWake/completionTryWake/g;
+ print $body, "\n";
+ if ($name eq 'coroScopeGroupFinish') {
+  $body =~ s/^fn completionScopeGroupFinish\(/fn completionOldScopeGroupFinish(/m == 1 or die "finish name changed\n";
+  $body =~ s/^\tcompletionScopeGroupComplete\(group\)\n//m == 1 or die "scope completion missing\n";
+  $body =~ s/(\tcompletionCountsDelta\(-1, 0\)\n)/$1\tcompletionScopeGroupComplete(group)\n/ == 1 or die "live publication missing\n";
+  print $body, "\n";
+ }
+}
 # Mutate only the head advance in the disposable extracted implementation.
 # The negative control must expose stale storage at later join/wait boundaries.
 $pop =~ s/^fn probeScopePop\(/fn probeOldScopePop(/m == 1 or die "pop name changed\n";
@@ -51,7 +69,10 @@ for backend in native llvm; do
 	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
 	cmp "$tmp/expected.stderr" "$tmp/$backend.stderr"
 	[[ $(wc -l < "$tmp/$backend.stdout") -eq 12 ]]
+	status=0
+	"$timeout_bin" -k 5 30 "$tmp/$backend" old-completion > "$tmp/$backend.negative.log" 2>&1 || status=$?
+	[[ $status -eq 31 ]] || { cat "$tmp/$backend.negative.log" >&2; printf 'Unsafe scope completion returned %s, expected 31\n' "$status" >&2; exit 1; }
 done
 cmp "$tmp/native.stdout" "$tmp/llvm.stdout"
 cat "$tmp/native.stdout"
-echo 'scope pop lifetime: native/LLVM boundaries, negative controls and zero leaks passed'
+echo 'scope lifetime: native/LLVM pop chains, completion publication, negative controls and zero leaks passed'
