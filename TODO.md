@@ -20,8 +20,7 @@ amd64 output controls passing. Current findings are in
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.
 - Build fresh runtime/stdlib providers natively; integrate foreign sources,
-  archives, native mehk descriptor builds, metadata, provider discovery and
-  required platform tools.
+  archives, metadata, provider discovery and required platform tools.
 - Prove Linux amd64 self-hosting with LLVM code-generation tools denied: fresh
   providers and three compiler generations, with matching second/third outputs.
   Only then select native amd64 by default; retain explicit LLVM selection.

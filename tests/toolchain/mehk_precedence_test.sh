@@ -5,7 +5,7 @@ compiler=${1:?compiler path required}
 stdlib=${2:-$root/stdlib}
 # The build-path checks use the native internal Darwin linker.
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
-tmp=$(mktemp -d /tmp/meh-precedence.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-precedence.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Precedence artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 export MEH_CACHE_DIR="$tmp/cache"

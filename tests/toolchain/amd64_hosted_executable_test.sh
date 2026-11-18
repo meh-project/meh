@@ -13,7 +13,17 @@ fixture="$root/tests/toolchain/fixtures/amd64_hosted"
 mkdir "$work/project" "$work/control" "$work/deny" "$work/llvm"
 mkdir "$work/llvm/bin"
 cp "$fixture/main.meh" "$work/project/"; cp -R "$fixture/imported" "$work/project/"
-: > "$work/project/mehkfile"; : > "$work/control/mehkfile"
+cat > "$work/project/mehkfile" <<'MEH'
+@inc mehk
+fn targets()
+{
+	p=mehk.Project("example.test/amd64-hosted")
+	b=p.Binary("programme")
+	b.Source(".")
+	mehk.AddProject(p)
+}
+MEH
+: > "$work/control/mehkfile"
 printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$MEH_DENIED_TOOL_LOG"\nexit 97\n' > "$work/deny/blocked"
 chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
@@ -50,8 +60,37 @@ execute() {
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$work/leak-expected"
 : > "$work/empty"; printf 'hosted two words å\n' > "$work/expected"
 abi=checked
+# Static provider requests must agree between plans and actual directory builds.
+while IFS='|' read -r flags static; do
+ set -- $flags
+ run env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target linux/amd64 --runtime full --json "$@"
+ ruby -rjson - "$work/command.log" "$static" <<'RUBY'
+configuration=JSON.parse(File.read(ARGV[0])).fetch('projects')[0].fetch('targets')[0].fetch('configuration')
+{'sharedRuntime'=>'embedded','stdlibLink'=>'embedded','static'=>ARGV[1]}.each do |key,value|
+ abort "wrong #{key}: #{configuration.fetch(key)}" unless configuration.fetch(key).fetch('value')==value
+end
+RUBY
+done <<'CASES'
+--static-runtime --static-stdlib|false
+--static|true
+--shared-runtime embedded --static-stdlib|false
+CASES
+printf 'preserved output\n' > "$work/preserved"
+while IFS='|' read -r flags diagnostic; do
+ set -- $flags
+ cp "$work/preserved" "$work/rejected"
+ if env MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked "$compiler" build "$work/project" --stdlib "$stdlib" --target linux/amd64 --runtime full "$@" -o "$work/rejected" > "$work/reject.log" 2>&1; then
+  printf 'Conflicting runtime policy was accepted: %s\n' "$flags" >&2; exit 1
+ fi
+ grep -Fq -- "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+ cmp "$work/preserved" "$work/rejected"
+done <<'CASES'
+--static --shared-runtime external|--static cannot be combined with --shared-runtime external
+--static-runtime|a shared standard library requires a shared Meh runtime
+CASES
+printf 'PASS native hosted plan provider selection and conflicting runtime policy\n'
 for pipeline in legacy local registers; do
- run build "$work/project/main.meh" "$work/programme" --shared-runtime embedded
+ run build "$work/project" "$work/programme"
  execute "$work/programme" 37 "$work/expected" "$work/empty" 'two words' 'å'
  MEH_LEAK=1; export MEH_LEAK
  execute "$work/programme" 37 "$work/expected" "$work/leak-expected" 'two words' 'å'
