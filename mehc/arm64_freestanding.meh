@@ -1,0 +1,85 @@
+@mod mehc
+@inc arm64obj
+@inc compiler
+@inc elfobj
+@inc os
+@inc syntax
+
+fn arm64ELFOptions(o:BuildOptions) bool
+{
+	message = ""
+	if !o.freestanding or selectedTarget(o) != "aarch64-none-elf" { message = "requires a freestanding ARM64 or Ennui target" }
+	else if o.runtimeMode != "none" { message = "requires --runtime none" }
+	else if standaloneFreestandingFormat(o.outputFormat) and !usesPookaWriter(o) { message = "requires Ennui for POOKA or ENCL output" }
+	else if o.debugInfo or o.emitAsm or o.profileSymbols or len(o.extraArgs) > 0 { message = "does not support debug output, profiling, assembly sidecars or extra compiler arguments" }
+	if message == "" { ret true }
+	diagnosticMessage("error: arm64-elf " + message)
+	ret false
+}
+
+fn arm64ELFFunctionSymbol(name:string, sig:compiler.FnSig) string
+{
+	ret "mehfn." + arm64FunctionKey(name, sig.module, "")
+}
+
+fn arm64FreestandingELF(a:compiler.Analyzer) []byte, error
+{
+	if len(a.moduleGlobals) > 0 or len(a.embedNodes) > 0 or len(a.dynlibs) > 0
+	{
+		ret nil, error("global storage, embedded assets and dynamic libraries require additional native lowering")
+	}
+	s = new Arm64State()
+	s.scalarELF = true; s.analysedScalarTypes = a.scalarExpressionTypes
+	s.primaryModule = a.moduleName; s.signatures = a.functions
+	s.constantNodes = a.constNodes; s.constantModules = a.constModules
+	program = new arm64obj.ELFProgram; program.features = Arm64CodeFeatures
+	text = new arm64obj.ELFOutputSection(".text"); text.flags = elfobj.Alloc | elfobj.Exec; text.alignment = 2
+	append(program.sections, text)
+	keys = new([]string)
+	for name, _ = a.functionNodes { append(keys, name) }
+	seen = new(map[uint64]bool)
+	for name = compiler.SortStrings(keys)
+	{
+		function = a.functionNodes[name]; sig = a.functions[name]
+		if function == nil or function.kind != syntax.N.Function or sig == nil or sig.isExtern { continue }
+		if function.source != sig.source or sig.module == "runtime" { continue }
+		key = arm64StatementKey(function); if seen[key] { continue }; seen[key] = true
+		if !arm64ScalarSignature(sig) or sig.abiSymbol != "" or function.section != "" or function.align != 0
+		{
+			ret nil, error("unsupported freestanding scalar signature or attributes for '" + function.text + "'")
+		}
+		if arm64PrepareFunction(function, sig, s) != 0 { ret nil, error("could not prepare '" + function.text + "'") }
+		context, accepted, prepareError = arm64PrepareScalarFunction(function, sig, s)
+		if prepareError != nil { ret nil, prepareError }
+		if !accepted { ret nil, error("unsupported freestanding scalar body for '" + function.text + "'") }
+		symbol = arm64ELFFunctionSymbol(function.text, sig)
+		emitted, emitError = arm64ScalarFunction(function, sig, context, symbol)
+		if emitError != nil { ret nil, emitError }
+		s.nextLabel = context.nextLabel
+		items, finishError = arm64ScalarFinishFunction(emitted)
+		if finishError != nil { ret nil, finishError }
+		for item = items { append(text.items, item) }
+		declaration = new elfobj.Symbol; declaration.name = symbol; declaration.binding = elfobj.Global; declaration.type = elfobj.Function
+		append(program.symbols, new arm64obj.ELFDeclaration(declaration, true))
+	}
+	if len(program.symbols) == 0 { ret nil, error("no freestanding Meh functions to emit") }
+	append(program.sections, new arm64obj.ELFOutputSection(".note.GNU-stack"))
+	ret arm64obj.EncodeELF(program)
+}
+
+fn buildARM64Freestanding(a:compiler.Analyzer, o:BuildOptions, triple:string, stem:string, assembly:[]compiler.AssemblyDirective) int64
+{
+	if usesPookaWriter(o) and len(assembly) > 0
+	{
+		diagnosticMessage("error: POOKA/ENCL does not accept native assembly assets"); ret 1
+	}
+	data, err = arm64FreestandingELF(a)
+	if err != nil { diagnosticMessage("error: arm64-elf " + err.str()); ret 1 }
+	tmp = buildWorkspace()
+	if os.Mkdirall(tmp, 0o755) != nil { diagnosticMessage("error: could not create native ARM64 build directory"); ret 1 }
+	defer cleanupBuildWorkspace(tmp)
+	if usesPookaWriter(o) { ret publishPookaObject(o, data, tmp, stem) }
+	path = tmp + "/mehc-native.o"
+	if writeArtifactBytes(path, data, 0o644) != nil { diagnosticMessage("error: could not write native ARM64 object"); ret 1 }
+	ret linkFreestandingObject(o, triple, stem, assembly, tmp, path)
+}
