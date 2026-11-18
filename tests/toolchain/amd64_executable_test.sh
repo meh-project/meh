@@ -128,6 +128,35 @@ fn main() int64
 	ret 73
 }
 MEH
+	mkdir -p "$work/modules/left/deep" "$work/modules/right"
+	cat > "$work/modules/main.meh" <<'MEH'
+@inc ./left
+@inc ./right
+mut Counter:int64 = 5
+fn main() int64
+{
+	if left.Bump() != 17 or right.Read() != 50 { ret 1 }
+	if left.Bump() != 18 or left.Counter != 18 or Counter != 5 { ret 2 }
+	ret 73
+}
+MEH
+	cat > "$work/modules/left/left.meh" <<'MEH'
+@mod left
+@inc ./deep
+mut Counter:int64 = deep.Start
+fn Bump() int64
+{
+	Counter += deep.Step(2)
+	ret Counter
+}
+MEH
+	cat > "$work/modules/left/deep/deep.meh" <<'MEH'
+@mod deep
+const Start:int64 = 16
+mut base:int64 = 1
+fn Step(value:int64) int64 { ret value - base }
+MEH
+	printf '@mod right\nmut Counter:int64 = 50\nfn Read() int64 { ret Counter }\n' > "$work/modules/right/right.meh"
 	mkdir "$work/c-call"
 	cat > "$work/c-call/main.meh" <<'MEH'
 extern fn abi_narrow() int8
@@ -173,6 +202,10 @@ RUBY
 			/usr/bin/arch -x86_64 "$image" || actual=$?
 			test "$actual" = "$expected" || { printf 'macOS %s: expected exit %s, got %s\n' "$spec" "$expected" "$actual" >&2; exit 1; }
 		done
+		run "$compiler" build "$work/modules/main.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$work/macos-modules-$pipeline"
+		actual=0
+		/usr/bin/arch -x86_64 "$work/macos-modules-$pipeline" || actual=$?
+		test "$actual" = 73 || { printf 'macOS scalar modules: expected exit 73, got %s\n' "$actual" >&2; exit 1; }
 		run env MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/c-call/main.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$work/c-call.o"
 		run /usr/bin/clang -arch x86_64 -Wall -Wextra -Werror -Wl,-dead_strip "$work/c-call/control.c" "$work/c-call.o" -o "$work/c-control"
 		run /usr/bin/arch -x86_64 "$work/c-control"
@@ -191,6 +224,10 @@ RUBY
 	if "$compiler" build "$work/cases/managed.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
 	grep -Fq 'macOS native C calls require scalar arguments' "$work/reject.log"
 	cmp "$work/expected" "$work/rejected"
+	printf '\nmut Text:string = "owned module state"\n' >> "$work/modules/left/left.meh"
+	if "$compiler" build "$work/modules/main.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+	cmp "$work/expected" "$work/rejected"
 	test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-	printf 'Native macOS amd64 executables and scalar C calls passed all pipelines with LLVM code generation denied\n'
+	printf 'Native macOS amd64 executables, static scalar imports and scalar C calls passed all pipelines with LLVM code generation denied\n'
 fi
