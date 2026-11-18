@@ -70,8 +70,10 @@ abi=checked
 while IFS='|' read -r flags static; do
  set -- $flags
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
- run env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target "$target" --runtime full --json "$@"
- ruby -rjson - "$work/command.log" "$static" <<'RUBY'
+ if ! env MEH_BACKEND=amd64-native "$compiler" plan "$work/project" --stdlib "$stdlib" --target "$target" --runtime full --json "$@" > "$work/plan.json" 2> "$work/plan.log"; then
+  cat "$work/plan.log" >&2; exit 1
+ fi
+ ruby -rjson - "$work/plan.json" "$static" <<'RUBY'
 configuration=JSON.parse(File.read(ARGV[0])).fetch('projects')[0].fetch('targets')[0].fetch('configuration')
 {'sharedRuntime'=>'embedded','stdlibLink'=>'embedded','static'=>ARGV[1]}.each do |key,value|
  abort "wrong #{key}: #{configuration.fetch(key)}" unless configuration.fetch(key).fetch('value')==value
