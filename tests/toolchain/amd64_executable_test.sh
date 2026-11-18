@@ -14,7 +14,7 @@ printf '%s\n' "$0" >> "$MEH_TOOL_LOG"
 exit 97
 SH
 chmod +x "$work/deny/bin/blocked"
-for tool in opt llc llvm-as llvm-link clang clang++ ld ld.lld llvm-strip; do ln -s blocked "$work/deny/bin/$tool"; done
+for tool in opt llc llvm-as llvm-link llvm-extract clang clang++ ld ld.lld llvm-strip; do ln -s blocked "$work/deny/bin/$tool"; done
 export MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY= MEH_LLVM_PREFIX="$work/deny"
 export MEH_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
 export PATH="$work/deny/bin:$PATH"
@@ -103,7 +103,9 @@ reject 'module global requires a constant scalar initialiser'
 printf 'fn recurse() int64 { ret recurse() }\nfn main() int64 { ret recurse() }\n' > "$work/reject.meh"
 reject 'recursive calls require runtime stack growth'
 printf 'fn main() {}\n' > "$work/reject.meh"
-for option in '--runtime=full' '--static-runtime' '--static-stdlib' '--linker=/missing' '--shared-runtime=external'; do
+reject 'native hosted executables require --static-runtime --static-stdlib' --runtime=full
+reject 'a shared standard library requires a shared Meh runtime' --static-runtime
+for option in '--static-stdlib' '--linker=/missing' '--shared-runtime=external'; do
 	reject 'executables currently require Linux scalar code' "$option"
 done
 (MEH_BACKEND_OBJECT_ONLY=1 reject 'object-only output requires a scalar library')
@@ -114,3 +116,33 @@ printf 'fn Exported() int64 { ret 1 }\n' > "$work/reject.meh"
 reject 'requires MEH_BACKEND_OBJECT_ONLY=1'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
 printf 'Native amd64 executables: 12 executions, deterministic rebuilds, ELF permissions and rejection controls pass without external code-generation/link tools\n'
+
+if [ "$(uname -s)" = Darwin ]; then
+	for pipeline in legacy local registers; do
+		export MEH_AMD64_PIPELINE="$pipeline"
+		for spec in calls:73 void:0 named:255 wide:1; do
+			name=${spec%:*}; expected=${spec#*:}; image="$work/macos-$name-$pipeline"
+			run "$compiler" build "$work/cases/$name.meh" --stdlib "$stdlib" --target darwin/amd64 --strip never --force -o "$image"
+			test -x "$image"
+			run ruby - "$image" <<'RUBY'
+magic, cpu, _, kind = File.binread(ARGV.fetch(0), 16).unpack('V4')
+raise 'not a macOS amd64 executable' unless [magic, cpu, kind] == [0xfeedfacf, 0x01000007, 2]
+RUBY
+			actual=0
+			/usr/bin/arch -x86_64 "$image" || actual=$?
+			test "$actual" = "$expected" || { printf 'macOS %s: expected exit %s, got %s\n' "$spec" "$expected" "$actual" >&2; exit 1; }
+		done
+	done
+	printf 'preserve output\n' > "$work/rejected"
+	cp "$work/rejected" "$work/expected"
+	if "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --linker /usr/bin/false -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'linking native macOS amd64 executable failed' "$work/reject.log"
+	cmp "$work/expected" "$work/rejected"
+	run "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --force -o "$work/stripped"
+	run /usr/bin/arch -x86_64 "$work/stripped"
+	if "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --runtime full -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
+	grep -Fq 'macOS executables currently require scalar code' "$work/reject.log"
+	cmp "$work/expected" "$work/rejected"
+	test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
+	printf 'Native macOS amd64 executables passed all pipelines, strip and failure controls with LLVM code generation denied\n'
+fi

@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?compiler path required}
-tmp=$(mktemp -d /tmp/meh-darwin-link-description.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-darwin-link-description.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Darwin link description artefacts: %s\n' "$tmp" >&2; fi
