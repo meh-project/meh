@@ -10,14 +10,17 @@ const amd64All:uint64 = 1125899906842623
 
 fn amd64CallOpcode(opcode:int64) bool { ret opcode == amd64.CALL or opcode == amd64.CALLReg }
 
-// Compiler-private operations retain lowering metadata independently of object layout.
+// Machine instructions stay unwrapped until object preparation. Labels and
+// embedded data already use the object representation.
 // Purpose 1 is an expression temporary; 2 is observable argument staging.
 class AMD64Operation
 {
 	memoryBarrier:bool
 	shiftKnown:bool
 	literal:bool
-	item:amd64obj.Item
+	instruction:amd64.Instruction
+	expression:amd64obj.Expression
+	directive:amd64obj.Item
 	resultUses:uint64
 	// Original frame words at a call, or through a typed temporary push.
 	frameWords:int64
@@ -28,6 +31,8 @@ class AMD64Operation
 	weight:int64
 	callInfo:AMD64CallInfo
 	facts:AMD64OperationFacts
+
+	fn isLabel() bool { ret self.directive != nil and self.directive.kind == amd64obj.ItemLabel }
 }
 
 // A nil callInfo leaves an instruction's call effects conservative.
@@ -72,23 +77,39 @@ class AMD64OperationFacts
 fn amd64OperationItems(operations:[]AMD64Operation) []amd64obj.Item
 {
 	items = new([]amd64obj.Item)
-	for operation = operations { append(items, operation.item) }
+	for operation = operations
+	{
+		if operation.directive != nil { append(items, operation.directive) }
+		else { append(items, amd64obj.Instruction(operation.instruction, operation.expression)) }
+	}
 	ret items
 }
 
 extend class AMD64LeafCode
 {
-	fn emit(item:amd64obj.Item)
+	fn appendOperation(op:AMD64Operation)
 	{
-		op = new AMD64Operation; op.item = item; op.home = self.operationHome
+		op.home = self.operationHome
 		op.literal = self.operationLiteral; op.purpose = self.operationPurpose; op.region = self.callRegion; op.weight = self.loopWeight
 		append(self.operations, op)
-		if self.trackRootCalls and self.currentFunction!=nil and item.instruction!=nil
+	}
+
+	fn emitDirective(item:amd64obj.Item)
+	{
+		op = new AMD64Operation; op.directive = item
+		self.appendOperation(op)
+	}
+
+	fn emitInstruction(i:amd64.Instruction, expression:amd64obj.Expression)
+	{
+		op = new AMD64Operation; op.instruction = i; op.expression = expression
+		self.appendOperation(op)
+		if self.trackRootCalls and self.currentFunction!=nil and i!=nil
 		{
-			i=item.instruction; index=len(self.operations)-1
+			index=len(self.operations)-1
 			// This assembly leaf only adds its scalar delta. Root relocation
 			// itself uses it while rewriting records and must not push records.
-			relocate=item.expression!=nil and item.expression.symbol=="meh_relocate_address"
+			relocate=expression!=nil and expression.symbol=="meh_relocate_address"
 			if amd64CallOpcode(i.opcode) and !relocate and len(self.pointerTemps)>0
 			{
 				slots=new([]int64)
@@ -131,9 +152,9 @@ fn amd64Effects(op:AMD64Operation)
 		op.facts = facts
 	}
 	facts.uses = 0; facts.defines = 0; facts.clobbers = 0; facts.homeUses = 0; facts.homeDefines = 0; facts.unknown = false; facts.trap = false; facts.stackDelta = 0
-	item = op.item; if item.kind == amd64obj.ItemLabel { ret }
-	i = item.instruction
-	if item.kind != amd64obj.ItemInstruction or i == nil { facts.unknown = true; facts.uses = amd64All; ret }
+	if op.isLabel() { ret }
+	i = op.instruction
+	if i == nil { facts.unknown = true; facts.uses = amd64All; ret }
 	k = i.opcode; d = amd64RegisterMask(i.destination); s = amd64RegisterMask(i.source)
 	if k == amd64.PAUSE { facts.uses = amd64Memory; facts.defines = amd64Memory; ret }
 	if k == amd64.LockXADD or k == amd64.LockCMPXCHG
@@ -224,7 +245,7 @@ fn amd64Effects(op:AMD64Operation)
 
 fn amd64Terminal(op:AMD64Operation) bool
 {
-	i = op.item.instruction
+	i = op.instruction
 	ret i != nil and (i.opcode == amd64.JMP or i.opcode == amd64.RET or i.opcode == amd64.UD2)
 }
 
@@ -238,8 +259,8 @@ fn amd64AnalyseOperations(f:AMD64ScalarFunction)
 		amd64Effects(op)
 		facts = op.facts
 		facts.liveIn = 0; facts.liveOut = 0; facts.homeIn = 0; facts.homeOut = 0
-		if op.item.kind == amd64obj.ItemLabel { labels[op.item.name] = index; block += 1 }
-		facts.block = block; i = op.item.instruction
+		if op.isLabel() { labels[op.directive.name] = index; block += 1 }
+		facts.block = block; i = op.instruction
 		if i != nil and (amd64Terminal(op) or i.opcode == amd64.Jcc or amd64CallOpcode(i.opcode)) { block += 1 }
 	}
 	changed = true
@@ -250,10 +271,10 @@ fn amd64AnalyseOperations(f:AMD64ScalarFunction)
 		{
 			op = f.operations[index]; facts = op.facts; out = uint64(0); homes = uint64(0)
 			if !amd64Terminal(op) and index + 1 < len(f.operations) { out = f.operations[index + 1].facts.liveIn; homes = f.operations[index + 1].facts.homeIn }
-			i = op.item.instruction
+			i = op.instruction
 			if i != nil and (i.opcode == amd64.JMP or i.opcode == amd64.Jcc)
 			{
-				target, ok = labels[op.item.expression.symbol]
+				target, ok = labels[op.expression.symbol]
 				if ok { out |= f.operations[target].facts.liveIn; homes |= f.operations[target].facts.homeIn }
 				else { out = amd64All; homes = 0x7fffffff }
 			}
