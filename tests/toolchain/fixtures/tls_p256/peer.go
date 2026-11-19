@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -94,7 +95,9 @@ func main() {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-		output, err := exec.CommandContext(ctx, os.Args[2], port, pemPath, base64.StdEncoding.EncodeToString(pub), base64.StdEncoding.EncodeToString(secret)).CombinedOutput()
+		client := exec.CommandContext(ctx, os.Args[2], port, pemPath, base64.StdEncoding.EncodeToString(pub), base64.StdEncoding.EncodeToString(secret))
+		client.Env = append(client.Environ(), "MEH_TLS_DEBUG=1")
+		output, err := client.CombinedOutput()
 		cancel()
 		listener.Close()
 		if err != nil {
@@ -102,6 +105,9 @@ func main() {
 		}
 		if err := <-served; err != nil {
 			log.Fatalf("%s: %v", test.label, err)
+		}
+		if !strings.Contains(string(output), "TLS connection established with "+tls.VersionName(test.version)+"\n") {
+			log.Fatalf("%s: wrong version in client diagnostics\n%s", test.label, output)
 		}
 		fmt.Println(test.label, "passed")
 	}
