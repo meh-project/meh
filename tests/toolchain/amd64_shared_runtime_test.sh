@@ -92,7 +92,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
 			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
 			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto DefaultFormatSpec RenderScalar coroStateLockEnter coroStateLockExit coroProgramIsDone \
-			syscallStringData syscallListData CopyBytes runtimeRawAlloc; do
+			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
@@ -107,7 +107,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for name in syscallDescriptorPipe syscallDescriptorCloseOnExec syscallPollMany syscallRead syscallWrite syscallCreateExclusive syscallOpenFd syscallSeek syscallReadlinkPath; do
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
-		grep -q 'UND[[:space:]]*mehfn\.syscallClose$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallClose$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
 		if grep -q 'UND[[:space:]]*mehfn\.syscall$' "$work/symbols"; then
 			printf 'Raw syscall unexpectedly uses a movable runtime entry\n' >&2
@@ -132,6 +132,10 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		done
 	fi
 	"$compiler" lib abi "$runtime" > "$work/abi.json"
+	if [ "$fixture" = process_exit ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.runtimeExit$' "$work/symbols"
+	fi
 	grep -q '"runtimeOwnership":"embedded"' "$work/abi.json"
 	for workers in 2 4 10; do
 		# The runner forwards guest stdout, stderr and exit status.
