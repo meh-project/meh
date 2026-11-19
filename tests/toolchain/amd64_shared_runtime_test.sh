@@ -43,6 +43,10 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		grep -q 'UND[[:space:]]*mehfn\.bytesView$' "$work/symbols"
 		grep -q 'UND[[:space:]]*mehfn\.CopyBytes$' "$work/symbols"
 	fi
+	if [ "$fixture" = synchronisation ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		grep -q 'UND[[:space:]]*mehfn\.coroPollingYield$' "$work/symbols"
+	fi
 	if [ "$fixture" = crc_ranges ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		for name in meh_crc32_ieee_available meh_crc32_ieee meh_crc32_ieee_update; do

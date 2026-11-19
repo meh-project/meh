@@ -44,6 +44,11 @@ meh_signal_enqueue:
 	.cfi_adjust_cfa_offset -40
 	ret
 	.cfi_endproc
+.globl meh_signal_restorer_address
+.hidden meh_signal_restorer_address
+meh_signal_restorer_address:
+	leaq meh_signal_restorer(%rip), %rax
+	ret
 .globl meh_signal_restorer
 .hidden meh_signal_restorer
 meh_signal_restorer:
