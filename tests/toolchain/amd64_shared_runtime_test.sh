@@ -53,6 +53,12 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		grep -q 'UND[[:space:]]*meh_native_math_host$' "$work/symbols"
 	fi
+	if [ "$fixture" = synchronous_owners ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		for operation in strConcat strAppend strPrepend; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
+		done
+	fi
 	if [ "$fixture" = embed_assets ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		for symbol in 'mehfn\.embedRegister' 'mehfn\.runtimeEmbedExists' 'mehfn\.runtimeEmbedIsdir' 'meh\.amd64\.embed\.read' 'meh\.amd64\.embed\.readdir'; do
