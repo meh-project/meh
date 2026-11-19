@@ -40,8 +40,8 @@ extend class AMD64LeafCode
 		}
 		owners=len(self.cancellationSlots)
 		self.cancellationResults=self.reserveCancellationResults(sig)
-		self.cancellationCallResults=new(map[uint64][]int64)
-		for n=self.currentFunction.node.tail { self.planCancellationCallResults(n) }
+		self.cancellationTemporaries=new(map[uint64][]int64)
+		for n=self.currentFunction.node.tail { self.planCancellationTemporaries(n) }
 		if self.error!="" { ret }
 		if owners!=len(self.cancellationSlots) { optional=true }
 		if len(self.cancellationSlots)==0 { ret }
@@ -63,28 +63,51 @@ extend class AMD64LeafCode
 		for index,t=sig.results
 		{
 			if amd64LeafType(t) { continue }
-			if self.homeCount>=self.frameWordLimit() { self.fail(self.currentFunction.node,"cancellation results exceed the native frame bound"); ret nil }
 			if slots==nil { slots=new([]int64); for _=sig.results { append(slots,0) } }
-			self.homeCount+=1; slots[index]=self.homeCount
-			append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
-			append(self.cancellationSlots,self.homeCount); append(self.cancellationTypes,t)
+			slots[index]=self.reserveCancellationOwner(t)
+			if slots[index]==0 { ret nil }
 		}
 		ret slots
 	}
 
-	fn planCancellationCallResults(n:syntax.Node)
+	fn reserveCancellationOwner(t:compiler.SType) int64
+	{
+		if self.homeCount>=self.frameWordLimit() { self.fail(self.currentFunction.node,"cancellation temporaries exceed the native frame bound"); ret 0 }
+		self.homeCount+=1
+		append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
+		append(self.cancellationSlots,self.homeCount); append(self.cancellationTypes,t)
+		ret self.homeCount
+	}
+
+	fn planCancellationTemporaries(n:syntax.Node)
 	{
 		if n.kind==syntax.N.Lambda or self.error!="" { ret }
 		call=self.module.coroutineMultiAssignmentCall(n)
 		if call!=nil
 		{
 			sig=self.module.coroutineDeclaredSignature(call)
-			self.cancellationCallResults[amd64RecordAddressKey(n)]=self.reserveCancellationResults(sig)
+			self.cancellationTemporaries[amd64RecordAddressKey(n)]=self.reserveCancellationResults(sig)
 		}
-		for child=n.parts { self.planCancellationCallResults(child) }
-		for child=n.extra { self.planCancellationCallResults(child) }
-		for child=n.more { self.planCancellationCallResults(child) }
-		for child=n.tail { self.planCancellationCallResults(child) }
+		t=self.module.coroutineConstruction(n)
+		if t==nil { t=self.module.coroutineFieldReceiver(n) }
+		if t!=nil { self.cancellationTemporaries[amd64RecordAddressKey(n)]=[self.reserveCancellationOwner(t)] }
+		for child=n.parts { self.planCancellationTemporaries(child) }
+		for child=n.extra { self.planCancellationTemporaries(child) }
+		for child=n.more { self.planCancellationTemporaries(child) }
+		for child=n.tail { self.planCancellationTemporaries(child) }
+	}
+
+	fn cancellationTemporary(n:syntax.Node) int64
+	{
+		if self.cancellationBase==0 { ret 0 }
+		slots=self.cancellationTemporaries[amd64RecordAddressKey(n)]
+		if len(slots)==1 { ret slots[0] }; ret 0
+	}
+
+	fn clearCancellationTemporary(slot:int64)
+	{
+		if slot==0 { ret }
+		self.immediate(11,0); self.frameMemory(amd64.MOVStore,-8*slot,11)
 	}
 
 	fn stageCancellationResult(slots:[]int64,index:int64)
@@ -93,7 +116,7 @@ extend class AMD64LeafCode
 	fn takeCancellationResult(slot:int64)
 	{
 		self.frameMemory(amd64.MOVLoad,-8*slot,0)
-		self.immediate(11,0); self.frameMemory(amd64.MOVStore,-8*slot,11)
+		self.clearCancellationTemporary(slot)
 	}
 
 	fn registerCancellationFrame()
@@ -109,7 +132,7 @@ extend class AMD64LeafCode
 		for index,slot=self.cancellationSlots
 		{
 			callback=self.mapElementRelease(n,self.cancellationTypes[index]); if callback==nil { ret }
-			append(self.module.functionRoots,callback.key)
+			append(self.currentFunction.cancellationCallbacks,callback.key)
 			entry=base+8+24*index
 			self.immediate(0,-8*slot-base); self.frameMemory(amd64.MOVStore,entry,0)
 			self.stringAddress(self.module.symbol(callback),0); self.frameMemory(amd64.MOVStore,entry+8,0)
@@ -158,15 +181,29 @@ extend class AMD64ScalarModule
 {
 	fn skipSynchronousCancellationFrames(suspends:map[string]bool)
 	{
+		nop=new amd64.Instruction; nop.opcode=amd64.NOP
 		for f=self.order
 		{
-			if suspends[f.key] { continue }
-			for region=f.optionalCancellationRegions
+			if suspends[f.key] or len(f.optionalCancellationRegions)==0 { continue }
+			// Keep operation indexes until the frame passes finish, while
+			// removing the unreachable references to release callbacks.
+			index=int64(0); endLabel=""
+			for op=f.operations
 			{
+				if endLabel!=""
+				{
+					if op.isLabel() and op.directive.name==endLabel { endLabel="" }
+					if op.instruction!=nil { op.instruction=nop; op.expression=nil; op.callInfo=nil }
+					continue
+				}
+				if index==len(f.optionalCancellationRegions) { break }
+				region=f.optionalCancellationRegions[index]
+				if op!=region.entry { continue }
 				jump=new amd64.Instruction; jump.opcode=amd64.JMP; jump.displacementWidth=8
-				region.entry.instruction=jump
-				region.entry.expression=new amd64obj.Expression(region.endLabel,0)
+				op.instruction=jump; op.expression=new amd64obj.Expression(region.endLabel,0)
+				endLabel=region.endLabel; index+=1
 			}
+			if index==len(f.optionalCancellationRegions) and endLabel=="" { f.cancellationCallbacks=nil }
 		}
 	}
 }

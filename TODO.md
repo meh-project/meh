@@ -59,8 +59,8 @@ amd64 output controls passing. Current findings are in
   lifetimes when callbacks replace the field.
 - Fix the Darwin ARM64 LLVM `owned_arguments` coroutine crash with
   `--runtime full --opt balanced`. The control passes with `--opt none`.
-- Release pending return values on cancellation in native ARM64 and LLVM.
-  The `owned_results` control leaks a class during single-result cleanup.
+- Release pending results and partially constructed classes on cancellation
+  in native ARM64 and LLVM. Reproduce with `owned_results` and `class_construction`.
 - Restore LLVM runtime archive ABI wrapper exports and matching C headers.
 - Use the SysV C output-pointer ABI for LLVM three-word multiple-result exports.
 - Fix LLVM channel-list slicing, which increments the channel element-size

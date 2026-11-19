@@ -45,11 +45,15 @@ extend class AMD64ScalarModule
 
 	fn coroutineParameter(f:AMD64ScalarFunction,index:int64) bool
 	{
-		t=f.sig.params[index]
-		if amd64LeafType(t) { ret true }
-		if !self.cancellationFrames or f.sig.ownership=="manual" { ret false }
 		// The active deallocation owns borrowed self until its finish callback.
-		if self.suspendingClassReceiver(f,index) { ret true }
+		if self.cancellationFrames and f.sig.ownership!="manual" and self.suspendingClassReceiver(f,index) { ret true }
+		ret self.coroutineOrdinaryParameter(f.sig,f.sig.params[index])
+	}
+
+	fn coroutineOrdinaryParameter(sig:compiler.FnSig,t:compiler.SType) bool
+	{
+		if amd64LeafType(t) { ret true }
+		if !self.cancellationFrames or sig.ownership=="manual" { ret false }
 		ret t.ownership=="" and (t.kind==compiler.TK.Str or (t.kind==compiler.TK.Struct and self.coroutineLocalOwnerType(t)))
 	}
 
@@ -74,10 +78,11 @@ extend class AMD64ScalarModule
 			}
 			if len(values)>1
 			{
-				for value=values { if !self.coroutineOwnerExpression(value) and !self.coroutineScalarNodes(value) { ret false } }
+				for value=values
+				{ if self.coroutineConstruction(amd64CoroutineUngroup(value))==nil and !self.coroutineOwnerExpression(value) and !self.coroutineScalarNodes(value) { ret false } }
 				ret true
 			}
-			if self.coroutineOwnerExpression(values[0]) { ret true }
+			if self.coroutineConstruction(amd64CoroutineUngroup(values[0]))!=nil or self.coroutineOwnerExpression(values[0]) { ret true }
 		}
 		if self.cancellationFrames and n.kind==syntax.N.MultiAssign
 		{
@@ -98,7 +103,7 @@ extend class AMD64ScalarModule
 			if left!=nil and self.coroutineOwnerType(left.typ) { ret self.coroutineOwnerExpression(n.parts[1]) }
 		}
 		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Member and self.coroutineOwnerName(n.parts[0])
-		{ ret false }
+		{ ret self.coroutineFieldReceiver(n)!=nil }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Index and self.coroutineOwnerName(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.parts[1]) }
 		if binding!=nil and !amd64LeafType(binding.typ)
@@ -125,9 +130,56 @@ extend class AMD64ScalarModule
 	{
 		if self.coroutineOwnerInitialiser(value) { ret true }
 		value=amd64CoroutineUngroup(value)
+		if t.kind==compiler.TK.Struct and self.coroutineConstruction(value)!=nil { ret true }
 		if t.kind!=compiler.TK.Str and t.kind!=compiler.TK.Err and t.kind!=compiler.TK.Struct { ret false }
 		sig=self.coroutineDeclaredSignature(value)
 		ret sig!=nil and len(sig.results)==1 and sig.results[0].kind==t.kind and sig.results[0].name==t.name and self.coroutineOwnerCall(value,true)
+	}
+
+	fn coroutineConstruction(n:syntax.Node) compiler.SType
+	{
+		if n.kind!=syntax.N.New or n.text!="" { ret nil }
+		types=self.analyser.scalarExpressionTypes
+		t=types.Type(n)
+		if t==nil or t.kind!=compiler.TK.Struct or !self.coroutineLocalOwnerType(t) { ret nil }
+		info=self.analyser.structs[t.name]
+		if !compiler.ClassConstructionCallsInit(n,info) { ret nil }
+		sig=info.methods["init"]
+		if sig.ownership=="manual" or len(sig.typeParams)!=0 or len(sig.params)!=len(n.parts) or len(sig.results)!=0 { ret nil }
+		for index,arg=n.parts
+		{
+			param=sig.params[index]
+			if amd64LeafType(param)
+			{
+				if !amd64CoroutineScalarOperand(arg) { ret nil }
+			}
+			else
+			{
+				if param.kind!=compiler.TK.Str or param.ownership!="" { ret nil }
+				if arg.kind!=syntax.N.StringLit and (arg.kind!=syntax.N.Name or arg.boundGlobal!="" or types.Binding(arg)==nil) { ret nil }
+			}
+		}
+		ret t
+	}
+
+	fn coroutineFieldReceiver(n:syntax.Node) compiler.SType
+	{
+		if n.kind!=syntax.N.Assign or len(n.parts)!=2 { ret nil }
+		left=n.parts[0]
+		if left.kind!=syntax.N.Member or len(left.parts)!=1 { ret nil }
+		receiver=left.parts[0]
+		if receiver.kind!=syntax.N.Name or receiver.boundGlobal!="" { ret nil }
+		types=self.analyser.scalarExpressionTypes
+		binding=types.Binding(receiver)
+		if binding==nil or binding.typ.kind!=compiler.TK.Struct or !self.coroutineLocalOwnerType(binding.typ) { ret nil }
+		for index,field=self.analyser.structs[binding.typ.name].fields
+		{
+			if field.name!=left.text { continue }
+			if amd64WeakField(self.analyser.structs[binding.typ.name],index) or (!amd64LeafType(field.typ) and !self.coroutineLocalOwnerType(field.typ)) { ret nil }
+			if self.coroutineBindingInitialiser(n.parts[1],field.typ) { ret binding.typ }
+			ret nil
+		}
+		ret nil
 	}
 
 	fn coroutineMultiAssignmentCall(n:syntax.Node) syntax.Node
@@ -169,15 +221,14 @@ extend class AMD64ScalarModule
 		sig=self.coroutineDeclaredSignature(n)
 		if sig==nil or !self.coroutineResults(sig) { ret false }
 		if !managedResults { for t=sig.results { if !amd64LeafType(t) { ret false } } }
-		callee=self.functions[amd64SourceFunctionKey(types.CallTarget(n),sig.module)]
-		if callee==nil or callee.provider!="" or len(n.parts)!=len(callee.sig.params) { ret false }
+		if len(n.parts)!=len(sig.params) { ret false }
 		for index,arg=n.parts
 		{
-			t=callee.sig.params[index]
-			if !self.coroutineParameter(callee,index) or self.suspendingClassReceiver(callee,index) { ret false }
+			t=sig.params[index]
+			if !self.coroutineOrdinaryParameter(sig,t) { ret false }
 			if amd64LeafType(t)
 			{
-				if arg.kind!=syntax.N.Name and arg.kind!=syntax.N.IntLit and arg.kind!=syntax.N.BoolLit and arg.kind!=syntax.N.FloatLit { ret false }
+				if !amd64CoroutineScalarOperand(arg) { ret false }
 			}
 			else if arg.kind!=syntax.N.Name or arg.boundGlobal!="" or types.Binding(arg)==nil { ret false }
 		}
@@ -205,7 +256,11 @@ extend class AMD64ScalarModule
 		t=self.analyser.scalarExpressionTypes.Type(n)
 		if t!=nil and !amd64LeafType(t) and !self.coroutineLocalOwnerType(t) and t.kind!=compiler.TK.Void { ret false }
 		if t!=nil and t.kind==compiler.TK.Struct and n.kind!=syntax.N.Name and n.kind!=syntax.N.New and n.kind!=syntax.N.NilLit and n.kind!=syntax.N.Group { ret false }
-		if n.kind==syntax.N.New and !self.coroutineLocalOwnerType(t) { ret false }
+		if n.kind==syntax.N.New
+		{
+			if !self.coroutineLocalOwnerType(t) { ret false }
+			if t.kind==compiler.TK.Struct and compiler.ClassConstructionCallsInit(n,self.analyser.structs[t.name]) { ret false }
+		}
 		if n.boundGlobal!="" and self.coroutineLocalOwnerType(t) { ret false }
 		if n.kind==syntax.N.MemberCall
 		{
@@ -236,3 +291,6 @@ fn amd64CoroutineUngroup(n:syntax.Node) syntax.Node
 	for n.kind==syntax.N.Group and len(n.parts)==1 { n=n.parts[0] }
 	ret n
 }
+
+fn amd64CoroutineScalarOperand(n:syntax.Node) bool
+{ ret n.kind==syntax.N.Name or n.kind==syntax.N.IntLit or n.kind==syntax.N.BoolLit or n.kind==syntax.N.FloatLit }
