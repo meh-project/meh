@@ -25,7 +25,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm; do
+for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners; do
 	"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh" --stdlib "$root/stdlib" \
 		--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
 		-o "$work/programme"
