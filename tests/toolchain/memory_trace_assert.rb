@@ -16,6 +16,11 @@ raise 'Missing coroutine context' unless events.map { |event| event['coroutine_a
 raise 'Missing thread context' unless events.all? { |event| event.fetch('worker_thread') > 0 }
 raise 'Non-monotonic records' unless events.map { |event| event.fetch('time_ns') }.each_cons(2).all? { |a, b| a <= b }
 raise 'Missing user call-site attribution' unless events.any? { |event| event.fetch('frames').any? { |frame| frame.include?('traceWorker+') } }
+if ENV.fetch('MEH_BACKEND', '') != 'llvm'
+ scalar_store = events.select { |event| event.fetch('frames').any? { |frame| frame.include?('traceScalarStore+') } }
+ raise 'Scalar store was not traced' if scalar_store.empty?
+ raise 'Scalar store retained its list during pure conversion' if scalar_store.any? { |event| event['event'] == 'retain' }
+end
 raise 'Missing copy accounting' unless normal.fetch('copied_bytes') >= 12
 reference = events.find { |event| event['event'] == 'retain' }
 raise 'Missing named reference fields' unless reference.fetch('refcount_before') == reference.fetch('detail') && reference.fetch('refcount_after') == reference.fetch('value')
