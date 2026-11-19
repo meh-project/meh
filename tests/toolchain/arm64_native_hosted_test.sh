@@ -36,14 +36,49 @@ if ! build_programme --force "$@" > "$work/warm.log" 2>&1 ||
 	cat "$work/warm.log" >&2
 	exit 1
 fi
-test ! -s "$MEH_DENIED_TOOL_LOG"
-status=0
-if [ -n "$runner" ]; then "$runner" "$work/programme" > "$work/stdout" || status=$?
-else "$work/programme" > "$work/stdout" || status=$?
-fi
-if [ "$status" != 42 ] || ! grep -Fxq '17-native' "$work/stdout"; then
-	printf 'ARM64 hosted programme returned %s (expected 42)\n' "$status" >&2
-	cat "$work/stdout" >&2
-	exit 1
-fi
+run_programme() {
+	status=0
+	if [ -n "$runner" ]; then "$runner" "$1" > "$work/stdout" || status=$?
+	else "$1" > "$work/stdout" || status=$?
+	fi
+	if [ "$status" != 42 ] || ! grep -Fxq "$2" "$work/stdout"; then
+		printf 'ARM64 hosted programme %s returned %s (expected 42 and %s)\n' "$1" "$status" "$2" >&2
+		cat "$work/stdout" >&2
+		exit 1
+	fi
+}
+run_programme "$work/programme" '17-native'
 printf 'Native ARM64 hosted startup, owned strings, C stack arguments, coroutine completion and archive reuse passed\n'
+
+archive="$root/tests/toolchain/fixtures/arm64_elf_archive"
+mkdir "$work/archive-src"
+cp "$archive/exports.meh" "$work/archive-src/"
+build_archive() {
+	"$compiler" build "$work/archive-src/exports.meh" --stdlib "$root/stdlib" \
+		--target "$target" --runtime none --cc "$cc" --sysroot "$sysroot" -o "$work/libexample.a"
+}
+build_archive
+rm "$work/libexample.a" "$work/example.h"
+build_archive > "$work/archive-warm.log" 2>&1
+grep -F 'libexample.a: up to date (cached)' "$work/archive-warm.log"
+set --
+case "$target" in *-linux-*) set -- -static ;; esac
+"$cc" --target="$target" --sysroot="$sysroot" --ld-path="$linker" -Wall -Wextra -Werror \
+	-I "$work" "$archive/caller.c" "$work/libexample.a" -o "$work/caller" "$@"
+run_programme "$work/caller" 'ARM64 ELF C archive OK'
+mkdir "$work/rejected"
+reject_archive() {
+	if "$compiler" build "$work/rejected/exports.meh" --stdlib "$root/stdlib" \
+		--target "$target" --runtime none --cc "$cc" --sysroot "$sysroot" -o "$work/rejected/libexample.a" > "$work/rejected.log" 2>&1; then
+		printf 'Native ARM64 ELF unexpectedly accepted %s\n' "$1" >&2
+		exit 1
+	fi
+	grep -F "$2" "$work/rejected.log"
+	test ! -e "$work/rejected/libexample.a"
+}
+printf '%s\n' 'fn Message() string { ret "requires an owned result ABI" }' > "$work/rejected/exports.meh"
+reject_archive 'an unsupported C export' "native ARM64 ELF library export 'Message' requires"
+printf '%s\n' 'fn Count(value:int64) int64 { ret len("prefix " + value.str()) }' > "$work/rejected/exports.meh"
+reject_archive 'an archive with an unresolved runtime dependency' 'native ARM64 ELF static library requires the Meh runtime'
+test ! -s "$MEH_DENIED_TOOL_LOG"
+printf 'Native ARM64 ELF static library, generated C header and C calls passed\n'
