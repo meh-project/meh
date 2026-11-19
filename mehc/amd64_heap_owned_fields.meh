@@ -14,12 +14,22 @@ extend class AMD64LeafCode
 
 	// Release fields in source order before freeing the class block. Its last
 	// owner has already changed the refcount to zero in the release provider.
-	fn heapOwnedDeallocator(f:AMD64ScalarFunction)
+	fn heapOwnedDeallocator(f:AMD64ScalarFunction,finish:AMD64ScalarFunction,finishing:bool)
 	{
 		info=self.heapClassInfo(f.node,f.heapType); if info==nil { ret }
 		self.heapProviderFrame(); self.registers(amd64.MOVReg,0,7)
 		if !self.rawStage(f.node) { ret }; owner=self.homeCount+self.depth
-		if info.methods["deinit"]!=nil
+		context=int64(0)
+		if finish!=nil
+		{
+			entry=self.stringProvider(f.node,"beginOwnedTeardown",2,true)
+			self.checkRuntimeCallbackEntry(f.node,entry,false)
+			arguments=len(self.operations); self.heapTemporary(owner,7)
+			self.stringAddress(self.module.symbol(finish),6)
+			self.heapCall(f.node,entry,(uint64(1)<<7)|(uint64(1)<<6),arguments)
+			if !self.rawStage(f.node) { ret }; context=self.homeCount+self.depth
+		}
+		if !finishing and info.methods["deinit"]!=nil
 		{
 			callee=self.module.function("$method."+f.heapType.name+".deinit")
 			if callee==nil { self.fail(f.node,"native class destructor requires an analysed body"); ret }
@@ -38,9 +48,55 @@ extend class AMD64LeafCode
 			{ self.mapReferenceProven(f.node,field.typ,true,true) }
 			else { self.heapRelease(f.node,field.typ) }
 		}
-		self.rawPop(0); self.heapClearWeak(f.node); arguments=len(self.operations); self.registers(amd64.MOVReg,7,0)
+		if context!=0
+		{
+			self.heapTemporary(owner,0); self.heapClearWeak(f.node)
+			entry=self.stringProvider(f.node,"endOwnedTeardown",1,false)
+			self.checkRuntimeCallbackEntry(f.node,entry,false)
+			start=len(self.operations); self.heapTemporary(context,7)
+			self.heapCall(f.node,entry,uint64(1)<<7,start)
+			self.rawPop(11); self.rawPop(0)
+		}
+		else { self.rawPop(0); self.heapClearWeak(f.node) }
+		arguments=len(self.operations); self.registers(amd64.MOVReg,7,0)
 		provider=self.heapProvider(f.node,"rawFree"); if provider!=nil { provider.weak=true }
 		self.heapCall(f.node,provider,uint64(1)<<7,arguments)
 		self.currentFunction.stackBytes=8+8*self.maximumWords; self.finish()
+	}
+
+	fn lowerClassTeardown(f:AMD64ScalarFunction,finish:AMD64ScalarFunction,finishing:bool) bool
+	{
+		f.calls=new([]AMD64ScalarCallEdge)
+		self.currentFunction=f; self.trackRootCalls=false
+		self.source=f.node.source; self.line=f.node.line
+		self.operations=new([]AMD64Operation); self.mark(self.module.symbol(f))
+		self.constantData=nil; self.heap=nil
+		self.heapOwnedDeallocator(f,finish,finishing)
+		if self.error!="" { self.module.error=self.error; ret false }
+		f.operations=self.operations; f.prologueEnd=self.prologueEnd; f.constantData=self.constantData
+		ret true
+	}
+}
+
+extend class AMD64ScalarModule
+{
+	fn prepareClassTeardowns(code:AMD64LeafCode) bool
+	{
+		if !self.coroutineCalls or !self.usesSynchronousRuntimeEntries() { ret true }
+		suspends=self.cancellationSuspension(false,new(map[string]string))
+		work=new([]AMD64ScalarFunction)
+		for f=self.order { if f.provider=="heapFree" and suspends[f.key] { append(work,f) } }
+		for f=work
+		{
+			finish=code.scalarProvider(f.node,f.key+".finish","heapFree",f.symbol+".finish",f.sig)
+			if finish==nil { self.error=code.error; ret false }
+			finish.heapType=f.heapType
+			finish.rawCallbackTarget=finish.key
+			self.requireCallableEntry(finish)
+			append(self.functionRoots,finish.key)
+			if !code.lowerClassTeardown(finish,nil,true) or !code.lowerClassTeardown(f,finish,false) { ret false }
+		}
+		if len(work)>0 { self.completeFunctionCalls("",false); code.operations=nil }
+		ret true
 	}
 }

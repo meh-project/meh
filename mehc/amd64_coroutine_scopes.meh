@@ -17,18 +17,30 @@ extend class AMD64ScalarModule
 {
 	fn validateCoroutineValues() bool
 	{
-		if !self.coroutineCalls { ret true }
+		if !self.coroutineCalls { self.skipSynchronousClassFrames(new(map[string]bool)); ret true }
 		suspends=self.cancellationSuspension(false,new(map[string]string))
+		self.skipSynchronousClassFrames(suspends)
 		for f=self.order
 		{
 			if f.provider!="" or f.sig.module=="runtime" or !suspends[f.key] { continue }
 			supported=true
-			for t=f.sig.params { if !amd64LeafType(t) { supported=false } }
+			for index,t=f.sig.params
+			{
+				// The active deallocation owns self until its finish callback
+				// runs, even when user deinit has parked.
+				if !amd64LeafType(t) and !self.suspendingClassReceiver(f,index) { supported=false }
+			}
 			for t=f.sig.results { if !amd64LeafType(t) { supported=false } }
 			if !supported or !self.coroutineScalarNodes(f.node)
 			{ self.error=f.node.source+":"+f.node.line.str()+":1: error: amd64-native: coroutine owned frames and deferred cleanup require cancellation lowering"; ret false }
 		}
 		ret true
+	}
+
+	fn suspendingClassReceiver(f:AMD64ScalarFunction,index:int64) bool
+	{
+		t=f.sig.params[index]
+		ret index==0 and self.heapLifecycleReceiver(f,index) and f.node.text=="$method."+t.name+".deinit" and t.ownership=="borrow:"
 	}
 
 	fn coroutineScalarNodes(n:syntax.Node) bool
@@ -39,24 +51,26 @@ extend class AMD64ScalarModule
 		if self.cancellationFrames and n.kind==syntax.N.MemberCall and n.text=="send" and len(n.parts)==1 and len(n.extra)==1 and self.channelHasStringPayload(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.extra[0]) }
 		binding=self.analyser.scalarExpressionTypes.Binding(n)
-		if self.cancellationFrames and binding!=nil and self.coroutineOwnerType(binding.typ) and n.boundGlobal=="" and n.kind==syntax.N.VarDecl
+		if self.cancellationFrames and binding!=nil and self.coroutineLocalOwnerType(binding.typ) and n.boundGlobal=="" and n.kind==syntax.N.VarDecl
 		{ ret len(n.parts)==0 or (len(n.parts)==1 and self.coroutineOwnerInitialiser(n.parts[0])) }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Name and n.parts[0].boundGlobal==""
 		{
 			left=self.analyser.scalarExpressionTypes.Binding(n.parts[0])
-			if left!=nil and self.coroutineOwnerType(left.typ) and n.kind==syntax.N.Assign { ret self.coroutineOwnerInitialiser(n.parts[1]) }
+			if left!=nil and self.coroutineLocalOwnerType(left.typ) and n.kind==syntax.N.Assign { ret self.coroutineOwnerInitialiser(n.parts[1]) }
 			if left!=nil and self.coroutineOwnerType(left.typ) { ret self.coroutineOwnerExpression(n.parts[1]) }
 		}
+		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Member and self.coroutineOwnerName(n.parts[0])
+		{ ret false }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Index and self.coroutineOwnerName(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.parts[1]) }
 		if binding!=nil and !amd64LeafType(binding.typ)
-		{ if !self.cancellationFrames or !self.coroutineOwnerType(binding.typ) or n.kind!=syntax.N.Name or n.boundGlobal!="" { ret false } }
+		{ if !self.cancellationFrames or !self.coroutineLocalOwnerType(binding.typ) or n.kind!=syntax.N.Name or n.boundGlobal!="" { ret false } }
 		// Unnamed values can also remain live while a later operand parks.
 		// Literals borrow immortal storage; other managed temporaries need
 		// cancellation cleanup just as named local owners do.
 		t=self.analyser.scalarExpressionTypes.Type(n)
 		if t!=nil and !amd64LeafType(t) and t.kind!=compiler.TK.Void and n.kind!=syntax.N.StringLit
-		{ if !self.cancellationFrames or !self.coroutineOwnerType(t) or n.kind!=syntax.N.Name or n.boundGlobal!="" { ret false } }
+		{ if !self.cancellationFrames or !self.coroutineLocalOwnerType(t) or n.kind!=syntax.N.Name or n.boundGlobal!="" { ret false } }
 		// Formatting and comparisons can retain a borrowed name internally.
 		// Until temporary owners have tables too, none of their operands may
 		// suspend or call user code while that extra reference is live.
@@ -72,7 +86,7 @@ extend class AMD64ScalarModule
 	fn coroutineOwnerName(n:syntax.Node) bool
 	{
 		binding=self.analyser.scalarExpressionTypes.Binding(n)
-		if binding!=nil and self.coroutineOwnerType(binding.typ) { ret true }
+		if binding!=nil and self.coroutineLocalOwnerType(binding.typ) { ret true }
 		for child=n.parts { if self.coroutineOwnerName(child) { ret true } }
 		for child=n.extra { if self.coroutineOwnerName(child) { ret true } }
 		for child=n.more { if self.coroutineOwnerName(child) { ret true } }
@@ -87,12 +101,15 @@ extend class AMD64ScalarModule
 	{
 		if n.kind==syntax.N.Co or n.kind==syntax.N.Recv or n.kind==syntax.N.Lambda or n.kind==syntax.N.Defer { ret false }
 		t=self.analyser.scalarExpressionTypes.Type(n)
-		if t!=nil and !amd64LeafType(t) and !self.coroutineOwnerType(t) and t.kind!=compiler.TK.Void { ret false }
-		if n.kind==syntax.N.New and !self.coroutineOwnerType(t) { ret false }
-		if n.boundGlobal!="" and self.coroutineOwnerType(t) { ret false }
+		if t!=nil and !amd64LeafType(t) and !self.coroutineLocalOwnerType(t) and t.kind!=compiler.TK.Void { ret false }
+		if t!=nil and t.kind==compiler.TK.Struct and n.kind!=syntax.N.Name and n.kind!=syntax.N.New and n.kind!=syntax.N.NilLit and n.kind!=syntax.N.Group { ret false }
+		if n.kind==syntax.N.New and !self.coroutineLocalOwnerType(t) { ret false }
+		if n.boundGlobal!="" and self.coroutineLocalOwnerType(t) { ret false }
 		if n.kind==syntax.N.MemberCall
 		{
 			if len(n.parts)!=1 { ret false }
+			receiver=self.analyser.scalarExpressionTypes.Type(n.parts[0])
+			if receiver!=nil and receiver.kind==compiler.TK.Struct { ret false }
 			if n.text=="str" and len(n.extra)==0 {}
 			else if !self.coroutineOwnerType(self.analyser.scalarExpressionTypes.Type(n.parts[0])) { ret false }
 			else if n.text!="len" and n.text!="cap" and n.text!="append" and n.text!="add" and n.text!="contains" { ret false }

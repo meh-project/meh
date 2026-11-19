@@ -1,6 +1,13 @@
 @mod mehc
 @inc compiler
 @inc amd64
+@inc amd64obj
+
+class AMD64ClassFrameRegion
+{
+	entry:AMD64Operation
+	endLabel:string
+}
 
 extend class AMD64LeafCode
 {
@@ -13,15 +20,20 @@ extend class AMD64LeafCode
 		// The module scan includes not-yet-reached declarations. Preserve
 		// ordinary managed call signatures outside the admitted coroutine
 		// slice; in particular, incoming owners must never be zeroed here.
-		for t=self.currentFunction.sig.params { if !amd64LeafType(t) { ret } }
+		for index,t=self.currentFunction.sig.params
+		{ if !amd64LeafType(t) and !self.module.suspendingClassReceiver(self.currentFunction,index) { ret } }
 		for t=self.currentFunction.sig.results { if !amd64LeafType(t) { ret } }
+		classOnly=true
 		for identity=self.heap.order
 		{
-			if self.heap.borrowedParameters[identity] or !self.module.coroutineOwnerType(self.heap.types[identity]) { continue }
+			t=self.heap.types[identity]
+			if self.heap.borrowedParameters[identity] or !self.module.coroutineLocalOwnerType(t) { continue }
+			if t.kind!=compiler.TK.Struct { classOnly=false }
 			append(self.cancellationSlots,self.homes[identity])
 			append(self.cancellationTypes,self.heap.types[identity])
 		}
 		if len(self.cancellationSlots)==0 { ret }
+		if classOnly { self.currentFunction.classFrameRegions=new([]AMD64ClassFrameRegion) }
 		words=1+3*len(self.cancellationSlots)
 		if words>self.frameWordLimit()-self.homeCount
 		{ self.fail(self.currentFunction.node,"cancellation owners exceed the native frame bound"); ret }
@@ -39,6 +51,7 @@ extend class AMD64LeafCode
 		n=self.currentFunction.node; base=self.cancellationBase
 		self.immediate(0,0)
 		for slot=self.cancellationSlots { self.frameMemory(amd64.MOVStore,-8*slot,0) }
+		endLabel=self.classFrameRegion()
 		self.immediate(0,len(self.cancellationSlots)); self.frameMemory(amd64.MOVStore,base,0)
 		for index,slot=self.cancellationSlots
 		{
@@ -55,12 +68,14 @@ extend class AMD64LeafCode
 		self.runtimeCallbackAddress(release); if !self.rawStage(n) { ret }
 		self.coroutineRuntimeCall(n,"coroFrameRegister",[offset,self.homeCount+self.depth])
 		for self.depth>before { self.rawPop(11) }
+		if endLabel!="" { self.mark(endLabel) }
 	}
 
 	fn forgetCancellationFrame()
 	{
 		if self.currentFunction==nil or self.currentFunction.provider!="" or self.cancellationBase==0 { ret }
 		n=self.currentFunction.node
+		endLabel=self.classFrameRegion()
 		// Registration is forgotten after ordinary scope cleanup, preserving
 		// scalar integer and floating results across the runtime bridge.
 		if !self.rawStage(n) { ret }; self.registers(amd64.MOVReg,0,2); if !self.rawStage(n) { ret }
@@ -68,5 +83,37 @@ extend class AMD64LeafCode
 		self.immediate(0,self.cancellationBase); if !self.rawStage(n) { ret }
 		self.coroutineRuntimeCall(n,"coroFrameForget",[self.homeCount+self.depth])
 		self.rawPop(11); self.rawPop(0); self.floating(amd64.MOVQToXMM,0,0); self.rawPop(2); self.rawPop(0)
+		if endLabel!="" { self.mark(endLabel) }
+	}
+
+	// Leave an instruction slot that can bypass a class-only registration
+	// once lowering proves the function cannot suspend. Keep operation
+	// indexes stable for frame roots and stack-rewrite metadata.
+	fn classFrameRegion() string
+	{
+		if self.currentFunction.classFrameRegions==nil { ret "" }
+		self.simple(amd64.NOP)
+		region=new AMD64ClassFrameRegion
+		region.entry=self.operations[len(self.operations)-1]
+		region.endLabel=self.label()
+		append(self.currentFunction.classFrameRegions,region)
+		ret region.endLabel
+	}
+}
+
+extend class AMD64ScalarModule
+{
+	fn skipSynchronousClassFrames(suspends:map[string]bool)
+	{
+		for f=self.order
+		{
+			if suspends[f.key] { continue }
+			for region=f.classFrameRegions
+			{
+				jump=new amd64.Instruction; jump.opcode=amd64.JMP; jump.displacementWidth=8
+				region.entry.instruction=jump
+				region.entry.expression=new amd64obj.Expression(region.endLabel,0)
+			}
+		}
 	}
 }
