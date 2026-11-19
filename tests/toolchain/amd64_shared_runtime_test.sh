@@ -110,6 +110,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*mehfn\.syscallNetConnectUnix$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallNetAddress$' "$work/symbols"
 	fi
 	if [ "$fixture" = process_calls ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
