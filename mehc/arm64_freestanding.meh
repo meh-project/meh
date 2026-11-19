@@ -8,8 +8,28 @@
 fn arm64ELFOptions(o:BuildOptions) bool
 {
 	message = ""
-	if !o.freestanding or selectedTarget(o) != "aarch64-none-elf" { message = "requires a freestanding ARM64 or Ennui target" }
-	else if o.runtimeMode != "none" { message = "requires --runtime none" }
+	minimal = arm64ELFMinimalProcess(o)
+	if arm64ELFRuntimeArchive(o) { ret true }
+	if arm64ELFHosted(o)
+	{
+		if !o.staticRuntime or !o.staticStdlib or (o.sharedRuntimeExplicit and o.sharedRuntime != "embedded") or
+			o.entryExplicit or o.linkerScriptExplicit or o.formatExplicit or o.debugInfo or o.emitAsm or len(o.extraArgs) > 0 or len(o.sanitizers) > 0
+		{
+			diagnosticMessage("error: hosted ARM64 ELF requires --static-runtime --static-stdlib and ordinary executable options")
+			ret false
+		}
+		ret true
+	}
+	if o.runtimeMode != "none" and !minimal { message = "requires --runtime none, minimal or statically linked full runtime" }
+	else if o.freestanding and selectedTarget(o) != "aarch64-none-elf" { message = "requires a freestanding ARM64 or Ennui target" }
+	else if !o.freestanding and (!arm64ELFProcessTarget(selectedTarget(o)) or o.sharedLibrary or o.libraryWholeObject or
+		o.entryExplicit or (o.linkerScriptExplicit and !minimal) or o.formatExplicit or o.sharedRuntimeExplicit or
+		len(o.linkArgs) > 0 or len(o.frameworks) > 0 or len(o.sanitizers) > 0)
+	{ message = "ARM64 Linux and FreeBSD process builds require an ordinary executable without custom entry, format or providers" }
+	else if minimal and (!o.linkerScriptExplicit or !os.Exists(o.linkerScript))
+	{ message = "minimal runtime requires --linker-script with mapped heap bounds" }
+	else if minimal and (o.staticRuntime or o.staticStdlib or o.staticNative or o.sysrootExplicit or o.leakcheck)
+	{ message = "minimal runtime does not support hosted providers, a sysroot or leak tracking" }
 	else if standaloneFreestandingFormat(o.outputFormat) and !usesPookaWriter(o) { message = "requires Ennui for POOKA or ENCL output" }
 	else if o.debugInfo or o.emitAsm or o.profileSymbols or len(o.extraArgs) > 0 { message = "does not support debug output, profiling, assembly sidecars or extra compiler arguments" }
 	if message == "" { ret true }
@@ -22,29 +42,35 @@ fn arm64ELFFunctionSymbol(name:string, sig:compiler.FnSig) string
 	ret "mehfn." + arm64FunctionKey(name, sig.module, "")
 }
 
-fn arm64FreestandingELF(a:compiler.Analyzer) []byte, error
+fn arm64ScalarELF(a:compiler.Analyzer, processTarget:string, externs:bool) []byte, error
 {
-	if len(a.moduleGlobals) > 0 or len(a.embedNodes) > 0 or len(a.dynlibs) > 0
+	if len(a.dynlibs) > 0
 	{
-		ret nil, error("global storage, embedded assets and dynamic libraries require additional native lowering")
+		ret nil, error("dynamic libraries require additional native lowering")
 	}
 	s = new Arm64State()
 	s.scalarELF = true; s.analysedScalarTypes = a.scalarExpressionTypes
+	s.scalarELFExterns = externs
 	s.primaryModule = a.moduleName; s.signatures = a.functions
 	s.constantNodes = a.constNodes; s.constantModules = a.constModules
 	program = new arm64obj.ELFProgram; program.features = Arm64CodeFeatures
 	text = new arm64obj.ELFOutputSection(".text"); text.flags = elfobj.Alloc | elfobj.Exec; text.alignment = 2
 	append(program.sections, text)
+	storageError = arm64ELFGlobalStorage(program, a, s)
+	if storageError != nil { ret nil, storageError }
+	assetError = arm64ELFAssets(program, a, s)
+	if assetError != nil { ret nil, assetError }
 	keys = new([]string)
 	for name, _ = a.functionNodes { append(keys, name) }
 	seen = new(map[uint64]bool)
+	imports = new(map[string]bool)
 	for name = compiler.SortStrings(keys)
 	{
 		function = a.functionNodes[name]; sig = a.functions[name]
 		if function == nil or function.kind != syntax.N.Function or sig == nil or sig.isExtern { continue }
 		if function.source != sig.source or sig.module == "runtime" { continue }
 		key = arm64StatementKey(function); if seen[key] { continue }; seen[key] = true
-		if !arm64ScalarSignature(sig) or sig.abiSymbol != "" or function.section != "" or function.align != 0
+		if !arm64ScalarSignature(sig, true) or sig.abiSymbol != "" or function.section != "" or function.align != 0
 		{
 			ret nil, error("unsupported freestanding scalar signature or attributes for '" + function.text + "'")
 		}
@@ -59,10 +85,26 @@ fn arm64FreestandingELF(a:compiler.Analyzer) []byte, error
 		items, finishError = arm64ScalarFinishFunction(emitted)
 		if finishError != nil { ret nil, finishError }
 		for item = items { append(text.items, item) }
+		for name, signature = context.signatures
+		{
+			if signature.isExtern { imports[context.symbols[name]] = true }
+		}
 		declaration = new elfobj.Symbol; declaration.name = symbol; declaration.binding = elfobj.Global; declaration.type = elfobj.Function
 		append(program.symbols, new arm64obj.ELFDeclaration(declaration, true))
 	}
-	if len(program.symbols) == 0 { ret nil, error("no freestanding Meh functions to emit") }
+	if len(text.items) == 0 { ret nil, error("no native ARM64 ELF functions to emit") }
+	importNames = new([]string)
+	for name, _ = imports { append(importNames, name) }
+	for name = compiler.SortStrings(importNames)
+	{
+		declaration = new elfobj.Symbol; declaration.name = name; declaration.binding = elfobj.Global; declaration.type = elfobj.Function
+		append(program.symbols, new arm64obj.ELFDeclaration(declaration, false))
+	}
+	if processTarget != ""
+	{
+		entryError = arm64ELFProcessEntry(program, a, processTarget)
+		if entryError != nil { ret nil, entryError }
+	}
 	append(program.sections, new arm64obj.ELFOutputSection(".note.GNU-stack"))
 	ret arm64obj.EncodeELF(program)
 }
@@ -73,7 +115,7 @@ fn buildARM64Freestanding(a:compiler.Analyzer, o:BuildOptions, triple:string, st
 	{
 		diagnosticMessage("error: POOKA/ENCL does not accept native assembly assets"); ret 1
 	}
-	data, err = arm64FreestandingELF(a)
+	data, err = arm64ScalarELF(a, "", !usesPookaWriter(o))
 	if err != nil { diagnosticMessage("error: arm64-elf " + err.str()); ret 1 }
 	tmp = buildWorkspace()
 	if os.Mkdirall(tmp, 0o755) != nil { diagnosticMessage("error: could not create native ARM64 build directory"); ret 1 }

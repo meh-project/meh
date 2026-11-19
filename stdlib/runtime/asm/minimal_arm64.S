@@ -77,9 +77,11 @@ mehfn.runtimeRawAlloc:
 	adrp x2, __meh_heap_start
 	add x2, x2, :lo12:__meh_heap_start
 1:
-	add x0, x0, #15
+	adds x0, x0, #15
+	b.cs mehfn.runtimeAbort
 	and x0, x0, #0xfffffffffffffff0
-	add x3, x2, x0
+	adds x3, x2, x0
+	b.cs mehfn.runtimeAbort
 	adrp x4, __meh_heap_end
 	add x4, x4, :lo12:__meh_heap_end
 	cmp x3, x4

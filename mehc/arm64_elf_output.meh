@@ -1,0 +1,120 @@
+@mod mehc
+@inc arm64obj
+@inc compiler
+@inc elfobj
+@inc macho
+@inc strings
+
+fn arm64ELFHasFloatingPoint(a:compiler.Analyzer) bool
+{
+	for _, info = a.globals
+	{
+		if info != nil and arm64ScalarFloatType(info.typ) { ret true }
+	}
+	if a.scalarExpressionTypes != nil
+	{
+		for _, expression = a.scalarExpressionTypes.types
+		{
+			if expression != nil and arm64ScalarFloatType(expression.typ) { ret true }
+		}
+	}
+	ret false
+}
+
+// The general lowerer still spells C and Meh symbols with the Mach-O prefix.
+fn arm64ELFName(name:string) string
+{
+	if len(name) != 0 and name[0] == 95 { ret strings.Substring(name, 1, len(name) - 1) }
+	ret name
+}
+
+fn arm64ELFOutputSection(source:arm64obj.OutputSection) arm64obj.ELFOutputSection
+{
+	name = source.segment + "/" + source.name
+	target:arm64obj.ELFOutputSection = nil
+	if name == "__TEXT/__text" and source.flags == 0x80000400
+	{
+		target = new arm64obj.ELFOutputSection(".text"); target.flags = elfobj.Alloc | elfobj.Exec
+	}
+	else if name == "__TEXT/__const" and source.flags == 0
+	{
+		target = new arm64obj.ELFOutputSection(".rodata"); target.flags = elfobj.Alloc
+	}
+	else if name == "__DATA/__const" and source.flags == 0
+	{
+		target = new arm64obj.ELFOutputSection(".data.rel.ro"); target.flags = elfobj.Alloc | elfobj.Write
+	}
+	else if name == "__DATA/__data" and source.flags == 0
+	{
+		target = new arm64obj.ELFOutputSection(".data"); target.flags = elfobj.Alloc | elfobj.Write
+	}
+	else if name == "__DATA/__mod_init_func" and source.flags == 9
+	{
+		target = new arm64obj.ELFOutputSection(".init_array")
+		target.flags = elfobj.Alloc | elfobj.Write; target.type = elfobj.InitArray; target.entrySize = 8
+	}
+	if target != nil { target.alignment = source.alignment }
+	ret target
+}
+
+fn arm64EncodeELF(source:arm64obj.Program, main:compiler.FnSig, target:string, kernelEntry:bool) []byte, error
+{
+	program = new arm64obj.ELFProgram; program.features = source.features
+	if targetOsName(target) == "freebsd" { program.osABI = 9 }
+	definitions = new(map[string]elfobj.Symbol)
+	for old = source.symbols
+	{
+		defined = old.kind == macho.SymbolSection
+		weak = old.external and ((defined and old.descriptor == macho.SymbolWeakDefinition) or
+			(!defined and old.descriptor == macho.SymbolWeakReference))
+		if (!defined and old.kind != macho.SymbolUndefined) or (old.descriptor != 0 and !weak) or old.privateExternal
+		{ ret nil, error("unsupported ARM64 ELF symbol attributes for '" + old.name + "'") }
+		symbol = new elfobj.Symbol; symbol.name = arm64ELFName(old.name)
+		if old.external { symbol.binding = elfobj.Global }
+		if weak { symbol.binding = elfobj.Weak }
+		if defined { definitions[old.name] = symbol }
+		append(program.symbols, new arm64obj.ELFDeclaration(symbol, defined))
+	}
+	initialiser = ""
+	for sourceSection = source.sections
+	{
+		section = arm64ELFOutputSection(sourceSection)
+		if section == nil { ret nil, error("unsupported ARM64 ELF section: " + sourceSection.segment + "/" + sourceSection.name) }
+		symbolType = elfobj.ObjectType
+		if (section.flags & elfobj.Exec) != 0 { symbolType = elfobj.Function }
+		for item = sourceSection.items
+		{
+			if item.kind == arm64obj.ItemLabel
+			{
+				symbol = definitions[item.name]
+				if symbol != nil { symbol.type = symbolType }
+				if kernelEntry and item.name == "_meh.globals.defaults" and symbolType == elfobj.Function
+				{ initialiser = arm64ELFName(item.name) }
+				name = arm64ELFName(item.name)
+				if name == item.name { append(section.items, item) }
+				else { append(section.items, arm64obj.Label(name)) }
+			}
+			else if item.expression != nil
+			{
+				old = item.expression
+				if old.flavour != arm64obj.Direct and old.flavour != arm64obj.GOT
+				{ ret nil, error("unsupported ARM64 ELF relocation for '" + old.symbol + "'") }
+				name = arm64ELFName(old.symbol)
+				subtract = arm64ELFName(old.subtract)
+				if name == old.symbol and subtract == old.subtract { append(section.items, item); continue }
+				expression = new arm64obj.Expression(name, old.addend)
+				expression.flavour = old.flavour; expression.subtract = subtract
+				if item.kind == arm64obj.ItemInstruction { append(section.items, arm64obj.Instruction(item.instruction, expression)) }
+				else { append(section.items, arm64obj.Address(item.width, expression)) }
+			}
+			else { append(section.items, item) }
+		}
+		append(program.sections, section)
+	}
+	if kernelEntry
+	{
+		arm64ELFStart(program, target, arm64ELFName(arm64Symbol("main", main, main.module)), len(main.results) != 0, initialiser)
+	}
+	append(program.sections, new arm64obj.ELFOutputSection(".note.GNU-stack"))
+	ret arm64obj.EncodeELF(program)
+}

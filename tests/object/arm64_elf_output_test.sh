@@ -7,7 +7,7 @@ mc=${ELF_TEST_LLVM_MC:?Set ELF_TEST_LLVM_MC}
 reader=${ELF_TEST_READOBJ:?Set ELF_TEST_READOBJ}
 lld=${ELF_TEST_LLD:?Set ELF_TEST_LLD to ld.lld}
 ar=${ELF_TEST_AR:?Set ELF_TEST_AR to a compatible ELF archive tool}
-tmp=$(mktemp -d /tmp/meh-arm64-elf-output.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-arm64-elf-output.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'structured ARM64 ELF artefacts: %s\n' "$tmp" >&2; fi

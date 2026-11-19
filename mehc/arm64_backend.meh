@@ -13,12 +13,12 @@ fn resolvedBackend(o:BuildOptions) string
 	backend, _ = os.Getenv("MEH_BACKEND")
 	if backend == "arm64-elf"
 	{
-		if o.hostBuildBlock { backend = "" }
+		if o.hostBuildBlock and !arm64ELFProcessTarget(selectedTarget(o)) { backend = "" }
 		else
 		{
-			if selectedTarget(o) != "aarch64-none-elf"
+			if selectedTarget(o) != "aarch64-none-elf" and !arm64ELFProcessTarget(selectedTarget(o))
 			{
-				diagnosticMessage("error: MEH_BACKEND=arm64-elf requires a freestanding ARM64 or Ennui target")
+				diagnosticMessage("error: MEH_BACKEND=arm64-elf requires ARM64 Linux, FreeBSD, Ennui or a freestanding ARM64 target")
 				diagnosticExit(1)
 			}
 			ret backend
@@ -84,6 +84,11 @@ class Arm64State
 {
 	analysedScalarTypes:compiler.ScalarExpressionTypes
 	scalarELF:bool
+	scalarELFExterns:bool
+	elfOutput:bool
+	elfKernelEntry:bool
+	minimalRuntime:bool
+	elfAssets:map[string]Arm64ELFAsset
 	emitAssembly:bool
 	libraryMode:bool
 	libraryName:string
@@ -1183,10 +1188,7 @@ fn arm64Symbol(name:string, sig:compiler.FnSig, primaryModule:string) string
 	if sig != nil and sig.isExtern
 	{
 		if len(sig.abiSymbol) > 0 { ret "_" + sig.abiSymbol }
-		functionName = name
-		prefix = sig.module + "."
-		if len(sig.module) > 0 and strings.HasPrefix(functionName, prefix) { functionName = strings.Substring(functionName, len(prefix), len(functionName) - len(prefix)) }
-		ret "_" + functionName
+		ret "_" + arm64CExternName(name, sig)
 	}
 	if name == "main" { ret "_meh.user.main" }
 	if sig != nil and sig.module != "" and sig.module != "main" and sig.module != primaryModule
@@ -1381,6 +1383,12 @@ fn arm64BinaryOperandType(op:string, left:compiler.SType, right:compiler.SType) 
 
 fn arm64ExprType(n:syntax.Node, s:Arm64State) compiler.SType
 {
+	if s.scalarELF and s.analysedScalarTypes != nil
+	{
+		analysed = s.analysedScalarTypes.Type(n)
+		if analysed != nil { ret analysed }
+		if n.text == "rawSvc" and s.analysedScalarTypes.RawCall(n) { ret new compiler.SType(compiler.TK.Tuple, 0, "tuple:uint64,uint64") }
+	}
 	if n.boundGlobal != "" { ret arm64GlobalType(n.boundGlobal, s) }
 	if len(n.boundConstant) > 0 { ret arm64DeclaredType(s.constantNodes[n.boundConstant].text2, s) }
 	if n.kind == syntax.N.Tuple
@@ -3493,8 +3501,8 @@ fn arm64NeedsRuntime(n:syntax.Node) bool
 	ret false
 }
 
-// buildDarwinArm64 selects typed objects or legacy assembly for the analysed program.
-fn buildDarwinArm64(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:string, o:BuildOptions, assets:[]compiler.AssemblyDirective) int64
+// buildArm64Native lowers the analysed program and writes a native object.
+fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:string, o:BuildOptions, assets:[]compiler.AssemblyDirective) int64
 {
 	if scalar != nil { ret arm64BuildScalarObject(plan, scalar, o, outPath, assets) }
 	compiler.TraceMetric(plan.analyzer.primaryPath, "arm64-object-native", 1, "modules")
@@ -3503,6 +3511,7 @@ fn buildDarwinArm64(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 	libraryItems = plan.libraryItems
 	libraryMode = s.libraryMode
 	triple = plan.triple
+	elfOutput = isARM64ELFBackend(o)
 	embedded = plan.embedded
 	rawLibraryEntries = plan.rawLibraryEntries
 	classDeallocAliases = plan.classDeallocAliases
@@ -3707,6 +3716,11 @@ fn buildDarwinArm64(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 		}
 		items, itemError = arm64CodeItemsResult(functionCode)
 		if itemError != nil { diagnosticMessage("error: " + itemError.str()); ret 1 }
+		if elfOutput and !o.emitAsm
+		{
+			items, itemError = arm64obj.PackELFInstructions(items, Arm64CodeFeatures)
+			if itemError != nil { diagnosticMessage("error: " + itemError.str()); ret 1 }
+		}
 		for item = items { append(s.primaryItems, item) }
 		s.scalarRegisters = new(map[string]string)
 	}
@@ -3845,7 +3859,7 @@ fn buildDarwinArm64(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 		}
 		for section = converters { append(s.generatedSections, section) }
 	}
-	else
+	else if !s.elfKernelEntry
 	{
 		entry, entryError = arm64EntryPoint(arm64ReferenceIndex(s, false), s, o, embedded)
 		if entryError != nil { diagnosticMessage("error: " + entryError.str()); ret 1 }
@@ -3920,27 +3934,42 @@ fn buildDarwinArm64(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 		ret 1
 	}
 	objectStarted = compiler.TracePhaseBegin(outPath, "arm64-object")
+	programStarted = compiler.TracePhaseBegin(outPath, "arm64-object-program")
 	program, programError = arm64BuildNativeProgram(s, s.primaryItems, macosVersionEncoding(macosTargetVersion(selectedTarget(o))))
+	compiler.TracePhaseEnd(outPath, "arm64-object-program", programStarted, programError == nil)
 	if programError != nil
 	{
 		diagnosticMessage("error: " + programError.str())
 		compiler.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
 		ret 1
 	}
-	objectData, objectError = arm64obj.Encode(program)
+	objectData:[]byte; objectError:error
+	encodeStarted = compiler.TracePhaseBegin(outPath, "arm64-object-encode")
+	if elfOutput { objectData, objectError = arm64EncodeELF(program, s.signatures["main"], triple, s.elfKernelEntry) }
+	else { objectData, objectError = arm64obj.Encode(program) }
+	compiler.TracePhaseEnd(outPath, "arm64-object-encode", encodeStarted, objectError == nil)
 	if objectError != nil
 	{
 		diagnosticMessage("error: " + objectError.str())
 		compiler.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
 		ret 1
 	}
-	if os.Writefile(obj, str(objectData)) != nil
+	writeError:error = nil
+	if elfOutput { writeError = writeArtifactBytes(obj, objectData, 0o644) }
+	else { writeError = os.Writefile(obj, str(objectData)) }
+	if writeError != nil
 	{
-		diagnosticMessage("error: could not write Darwin/arm64 object")
+		diagnosticMessage("error: could not write native ARM64 object")
 		compiler.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
 		ret 1
 	}
 	compiler.TracePhaseEnd(outPath, "arm64-object", objectStarted, true)
+	if elfOutput
+	{
+		if libraryMode { ret buildArm64Library(a, libraryItems, s, o, triple, tmp, obj, outPath, assets, false, collectLinks(plan.items)) }
+		if s.elfKernelEntry { ret arm64LinkELFProcess(o, triple, outPath, assets, tmp, obj) }
+		ret arm64LinkELFHosted(plan, o, outPath, assets, tmp, obj)
+	}
 	assemblyNeedsRuntime = false
 	if !isDarwinArm64ObjectOnly(o)
 	{

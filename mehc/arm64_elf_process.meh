@@ -1,0 +1,161 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+@inc compiler
+@inc elfobj
+@inc object
+@inc os
+@inc strings
+@inc syntax
+
+fn arm64ELFProcessTarget(target:string) bool
+{
+	osName = targetOsName(target)
+	ret strings.HasPrefix(target, "aarch64-") and (osName == "linux" or osName == "freebsd")
+}
+
+fn arm64ELFMinimalProcess(o:BuildOptions) bool
+{
+	ret !o.freestanding and o.runtimeMode == "minimal" and arm64ELFProcessTarget(selectedTarget(o))
+}
+
+fn arm64ELFHosted(o:BuildOptions) bool
+{
+	ret !o.freestanding and !o.libraryWholeObject and !o.sharedLibrary and arm64ELFProcessTarget(selectedTarget(o)) and
+		(o.runtimeMode == "full" or (o.runtimeMode == "auto" and o.staticRuntime and o.staticStdlib))
+}
+
+fn arm64ELFRuntimeArchive(o:BuildOptions) bool
+{
+	ret isARM64ELFBackend(o) and arm64ELFProcessTarget(selectedTarget(o)) and arm64RuntimeArchive(o) and
+		(o.runtimeMode == "full" or o.runtimeMode == "auto")
+}
+
+fn arm64ELFMappedHeap(image:object.ELFImage) bool
+{
+	start = uint64(0)
+	end = uint64(0)
+	for table = image.symbolTables
+	{
+		if table.dynamic { continue }
+		for symbol = table.symbols
+		{
+			if symbol.name == "__meh_heap_start" { start = symbol.value }
+			else if symbol.name == "__meh_heap_end" { end = symbol.value }
+		}
+	}
+	if start == 0 or end <= start or start % 16 != 0 or end - start < 16 { ret false }
+	for segment = image.programs
+	{
+		if segment.type != 1 or (segment.flags & 2) == 0 or start < segment.address { continue }
+		if start - segment.address >= segment.fileSize and end - segment.address <= segment.memorySize { ret true }
+	}
+	ret false
+}
+
+fn arm64ELFProcessEntry(program:arm64obj.ELFProgram, a:compiler.Analyzer, target:string) error
+{
+	entry, sig = a.entryFunction()
+	if entry == nil or !arm64ScalarSignature(sig, true) or len(sig.params) != 0 or sig.isExtern
+	{ ret error("native ARM64 ELF process requires main() with an optional scalar result") }
+	arm64ELFStart(program, target, arm64ELFFunctionSymbol(entry.text, sig), len(sig.results) > 0, "")
+	ret nil
+}
+
+fn arm64ELFStart(program:arm64obj.ELFProgram, target:string, entrySymbol:string, returnsStatus:bool, initialiser:string)
+{
+	// The kernel supplies an aligned stack. Terminate the frame chain before
+	// entering Meh code and pass its result to the target's process exit.
+	text = new arm64obj.ELFOutputSection(".text.start")
+	text.flags = elfobj.Alloc | elfobj.Exec; text.alignment = 2
+	append(text.items, arm64obj.Label("_start"))
+	append(text.items, arm64obj.Instruction(arm64WideConstant(arm64.MOVZ, arm64.GPR(29, 64), 0, 0), nil))
+	call = new arm64.Instruction; call.opcode = arm64.BL
+	if initialiser != "" { append(text.items, arm64obj.Instruction(call, new arm64obj.Expression(initialiser, 0))) }
+	append(text.items, arm64obj.Instruction(call, new arm64obj.Expression(entrySymbol, 0)))
+	if !returnsStatus
+	{ append(text.items, arm64obj.Instruction(arm64WideConstant(arm64.MOVZ, arm64.GPR(0, 64), 0, 0), nil)) }
+	number = uint64(93)
+	if targetOsName(target) == "freebsd" { number = 1; program.osABI = 9 }
+	append(text.items, arm64obj.Instruction(arm64WideConstant(arm64.MOVZ, arm64.GPR(8, 64), number, 0), nil))
+	exit = new arm64.Instruction; exit.opcode = arm64.SVC
+	append(text.items, arm64obj.Instruction(exit, nil))
+	// UDF #0 if a syscall filter prevents exit from completing.
+	append(text.items, arm64obj.Data(bytes(4)))
+	append(program.sections, text)
+	symbol = new elfobj.Symbol; symbol.name = "_start"; symbol.binding = elfobj.Global; symbol.type = elfobj.Function
+	append(program.symbols, new arm64obj.ELFDeclaration(symbol, true))
+}
+
+fn buildARM64ELFProcess(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOptions, target:string, output:string, assets:[]compiler.AssemblyDirective, links:[]compiler.LinkDirective) int64
+{
+	hosted = arm64ELFHosted(o)
+	if (!hosted and len(links) > 0) or len(a.dynlibs) > 0
+	{
+		diagnosticMessage("error: native ARM64 ELF process builds do not support library dependencies")
+		ret 1
+	}
+	if os.Exists(output) and !o.force
+	{
+		diagnosticMessage("error: '" + output + "' already exists (use --force to overwrite)")
+		ret 1
+	}
+	if hosted
+	{
+		runtime, status = buildNativeStaticRuntime(o)
+		if status != 0 { ret status }
+		o.externalRuntimePath = runtime
+		assets = withoutRuntimeAssembly(assets)
+	}
+	if hosted or arm64ELFMinimalProcess(o) or arm64ELFHasFloatingPoint(a)
+	{
+		if !hosted and len(a.embedNodes) > 0
+		{
+			diagnosticMessage("error: native ARM64 ELF managed lowering does not support embedded asset registration")
+			ret 1
+		}
+		plan, status = arm64PrepareModule(a, items, new([]syntax.Node), false, "", output, o)
+		if status != 0 { ret status }
+		for name, sig = plan.state.signatures
+		{
+			if !hosted and sig.isExtern and (!arm64CExtern(sig) or arm64MehABIExtern(sig) or !arm64ScalarSignature(sig, true))
+			{
+				diagnosticMessage("error: unsupported native ARM64 ELF foreign signature for '" + name + "'")
+				ret 1
+			}
+		}
+		ret buildArm64Native(plan, nil, output, o, assets)
+	}
+	data, e = arm64ScalarELF(a, target, true)
+	if e != nil { diagnosticMessage("error: arm64-elf " + e.str()); ret 1 }
+	tmp = buildWorkspace()
+	if os.Mkdirall(tmp, 0o755) != nil { diagnosticMessage("error: could not create native ARM64 build directory"); ret 1 }
+	defer cleanupBuildWorkspace(tmp)
+	object = tmp + "/mehc-native.o"
+	if writeArtifactBytes(object, data, 0o644) != nil { diagnosticMessage("error: could not write native ARM64 object"); ret 1 }
+	ret arm64LinkELFProcess(o, target, output, assets, tmp, object)
+}
+
+fn arm64LinkELFProcess(o:BuildOptions, target:string, output:string, assets:[]compiler.AssemblyDirective, tmp:string, object:string) int64
+{
+	minimal = arm64ELFMinimalProcess(o)
+	objects, compiled = compileStaticELFAssembly(o, target, assets, tmp)
+	if !compiled { ret 1 }
+	image = tmp + "/image"
+	linker = requiredLinker(target, o.linker)
+	emulation = "aarch64elf"
+	if targetOsName(target) == "freebsd" { emulation = "aarch64elf_fbsd" }
+	link = [linker, "-m", emulation, "-static", "-e", "_start", "--no-undefined", "-o", image, object]
+	if minimal { append(link, "-T"); append(link, o.linkerScript) }
+	for asset = objects { append(link, asset) }
+	printVerbose(o, link)
+	so, se, status, runError = runLinkCmd(link, "BUILD " + output + ": linking", o)
+	if runError != "" or status != "0"
+	{
+		diagnosticMessage("error: linking native ARM64 ELF executable failed"); showOut(so, se); ret 1
+	}
+	if !validateFreestandingElf(image, target, o) { ret 1 }
+	if !publishFreestandingFile(image, output) { ret 1 }
+	reportBuildArtifact(output, o)
+	ret 0
+}

@@ -10,7 +10,7 @@ cleanup() {
 trap cleanup EXIT
 clang=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_FREESTANDING_CC:-}" aarch64-none-elf)
 linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_FREESTANDING_LD:-}" aarch64-none-elf)
-mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare"
+mkdir -p "$work/deny/bin" "$work/ennui" "$work/bare/storage" "$work/globals" "$work/assets" "$work/svc"
 cat > "$work/deny/bin/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -35,8 +35,28 @@ fn Entry() int64
 MEH
 {
 	printf '%s\n' '@asm none/arm64 "start.S"'
-	cat "$work/ennui/main.meh"
+	cat <<'GLOBALS'
+@inc ./storage
+mut saved:int64
+mut seen:bool
+
+fn Entry() int64
+{
+	if saved != 0 or seen { ret -1 }
+	Value:int64 = 1
+	storage.Value += Value
+	saved = storage.Value
+	seen = true
+	if !seen { ret -2 }
+	ret saved
+}
+GLOBALS
 } > "$work/bare/main.meh"
+cat > "$work/bare/storage/main.meh" <<'MEH'
+@mod storage
+const base:int64 = 40
+mut Value:int64 = base + 1
+MEH
 cat > "$work/bare/start.S" <<'ASM'
 .section .text._start,"ax",%progbits
 .p2align 2
@@ -45,6 +65,10 @@ cat > "$work/bare/start.S" <<'ASM'
 _start:
 	mov x3, #0x41000000
 	mov sp, x3
+	adrp x3, vectors
+	add x3, x3, :lo12:vectors
+	msr vbar_el1, x3
+	isb
 	bl mehfn.Entry
 	cmp x0, #42
 	cset x2, ne
@@ -57,40 +81,306 @@ _start:
 result:
 	.quad 0x20026
 	.quad 1
+.section .text.vectors,"ax",%progbits
+.balign 2048
+vectors:
+	b supervisor
+	.space 508
+	b supervisor
+	.space 1532
+supervisor:
+	mrs x9, esr_el1
+	lsr x9, x9, #26
+	cmp x9, #0x15
+	b.ne supervisor_failure
+	cmp x8, #7
+	b.ne supervisor_failure
+	cmp x0, #11
+	b.ne supervisor_failure
+	cmp x1, #12
+	b.ne supervisor_failure
+	cmp x2, #13
+	b.ne supervisor_failure
+	cmp x3, #14
+	b.ne supervisor_failure
+	mov x0, #42
+	mov x3, #29
+	eret
+supervisor_failure:
+	mov x0, #1
+	mov x3, #0
+	eret
 ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
 	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
 
+# The runtime-free Linux and FreeBSD paths use the same scalar functions and
+# data, with a target-specific process entry and ELF OS ABI.
+mkdir "$work/hosted"
+cat > "$work/hosted/foreign.S" <<'ASM'
+.text
+.globl foreign_bool
+.type foreign_bool,%function
+foreign_bool:
+	orr x0, x0, #0x100
+	ret
+.globl foreign_sum
+.type foreign_sum,%function
+foreign_sum:
+	cmp x0, #9
+	b.ne 1f
+	cmp x1, #2
+	b.ne 1f
+	cmp x2, #3
+	b.ne 1f
+	cmp x3, #4
+	b.ne 1f
+	cmp x4, #5
+	b.ne 1f
+	cmp x5, #6
+	b.ne 1f
+	cmp x6, #7
+	b.ne 1f
+	cmp x7, #33
+	b.ne 1f
+	add x0, x0, x7
+	ret
+1:
+	mov x0, #0
+	ret
+.globl foreign_i8
+.type foreign_i8,%function
+foreign_i8:
+	sxtb w0, w0
+	cmn w0, #7
+	b.ne 2f
+	mov x0, #0x181
+	ret
+2:
+	mov x0, #0
+	ret
+.globl foreign_u16
+.type foreign_u16,%function
+foreign_u16:
+	mov x0, #0x1ffff
+	ret
+.globl foreign_i32
+.type foreign_i32,%function
+foreign_i32:
+	mov x0, #0x180000000
+	ret
+ASM
+cat > "$work/hosted/body.in" <<'MEH'
+extern fn foreign_bool(value:bool) bool
+extern fn foreign_sum(a:int64, b:int64, c:int64, d:int64, e:int64, f:int64, g:int64, h:int64) int64
+extern fn foreign_i8(value:int8) int8
+extern fn foreign_u16() uint16
+extern fn foreign_i32() int32
+
+mut value:int64 = 39
+mut small:int8 = -7
+mut medium:uint16
+mut large:uint32 = 0x80000000
+
+fn bump(step:int64) int64 { value += step; ret value }
+fn change(value:uint8) uint8
+{
+	ret value + uint8(2)
+}
+
+fn wide(value:uint8) uint64 { ret uint64(value) }
+
+fn Check() int64
+{
+	if foreign_bool(false) or !foreign_bool(true) { ret -1 }
+	if foreign_sum(9, 2, 3, 4, 5, 6, 7, 33) != 42 { ret -2 }
+	if int64(foreign_i8(small)) != -127 { ret -3 }
+	medium = foreign_u16()
+	if uint64(medium) != 65535 { ret -4 }
+	medium += uint16(2)
+	if uint64(medium) != 1 { ret -5 }
+	if int64(foreign_i32()) != -2147483648 or uint64(large) != 2147483648 { ret -6 }
+	if uint64(change(uint8(255))) != 1 { ret -7 }
+	if uint64(~medium) != uint64(-2) or uint16(~medium) != uint16(65534) or int64(-small) != 7 { ret -8 }
+	if wide(uint8(255) + uint8(2)) != 257 { ret -9 }
+	ret bump(3)
+}
+MEH
+{
+	printf '%s\n' '@asm linux/arm64 "foreign.S"' '@asm freebsd/arm64 "foreign.S"'
+	cat "$work/hosted/body.in"
+	printf '%s\n' 'fn main() int64 { ret Check() }'
+} > "$work/hosted/main.meh"
+cp "$work/bare/start.S" "$work/hosted/start.S"
+{
+	printf '%s\n' '@asm none/arm64 "foreign.S"' '@asm none/arm64 "start.S"'
+	cat "$work/hosted/body.in"
+	printf '%s\n' 'fn Entry() int64 { ret Check() }'
+} > "$work/hosted/bare.meh"
+run "$compiler" build "$work/hosted/bare.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/hosted/bare"
+for platform in linux freebsd; do
+	run "$compiler" build "$work/hosted/main.meh" --stdlib "$root/stdlib" \
+		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform"
+done
+minimal="$root/tests/toolchain/fixtures/arm64_elf_minimal"
+for platform in linux freebsd; do
+	run "$compiler" build "$minimal/main.meh" --stdlib "$root/stdlib" --opt=balanced \
+		--target "$platform/arm64" --runtime minimal --linker "$linker" --linker-script "$minimal/layout.ld" \
+		-o "$work/hosted/$platform-minimal"
+done
+sed 's/\. += 0x4000;/\. += 0;/' "$minimal/layout.ld" > "$work/hosted/empty-heap.ld"
+if "$compiler" build "$minimal/main.meh" --stdlib "$root/stdlib" --target linux/arm64 \
+	--runtime minimal --linker "$linker" --linker-script "$work/hosted/empty-heap.ld" \
+	-o "$work/hosted/rejected-minimal" > "$work/reject.log" 2>&1; then
+	echo 'Unmapped minimal heap accepted' >&2; exit 1
+fi
+grep -F 'minimal ARM64 ELF heap must be' "$work/reject.log"
+test ! -e "$work/hosted/rejected-minimal"
+ruby - "$work/hosted" <<'RUBY_ELF'
+dir = ARGV.fetch(0)
+{ 'linux' => [0, 93], 'freebsd' => [9, 1] }.each do |name, (abi, syscall)|
+  image = File.binread(File.join(dir, name))
+  abort "wrong #{name} executable format" unless image.start_with?("\x7fELF".b) &&
+    image.byteslice(4, 4).bytes == [2, 1, 1, abi] && image.byteslice(16, 4).unpack('v2') == [2, 183]
+  entry, offset = image.byteslice(24, 16).unpack('Q<2')
+  size, count = image.byteslice(54, 4).unpack('v2')
+  headers = count.times.map { |i| image.byteslice(offset + i * size, 56).unpack('V2Q<6') }
+  abort "unexpected dynamic segment in #{name}" if headers.any? { |h| [2, 3].include?(h[0]) }
+  load = headers.find { |type, flags, _, address, _, bytes| type == 1 && flags == 5 && entry >= address && entry + 16 <= address + bytes }
+  abort "missing executable entry in #{name}" unless load
+  start = image.byteslice(load[2] + entry - load[3], 16).unpack('V4')
+  abort "wrong process entry in #{name}" unless start[0] == 0xd280001d &&
+    start[1] & 0xfc000000 == 0x94000000 && start[2] == (0xd2800008 | syscall << 5) && start[3] == 0xd4000001
+end
+RUBY_ELF
+
 # Ennui needs neither an assembler nor a system linker for the same scalar code.
 rm "$work/deny/bin/clang"
 for name in clang clang++ ld.lld llvm-objcopy; do ln -s blocked "$work/deny/bin/$name"; done
+cat > "$work/hosted/floats.meh" <<'MEH'
+mut stored:float32 = 16777217.0
+
+fn scale(bias:int64, value:float64) float64
+{
+	ret value * 2.0 + float64(bias)
+}
+
+fn main() int64
+{
+	if float64(stored) != 16777217.0 { ret 1 }
+	if float64(float32(stored)) != 16777216.0 { ret 2 }
+	stored = 4.25
+	if scale(2, float64(stored)) != 10.5 { ret 3 }
+	ret int64(scale(2, 20.0))
+}
+MEH
+for platform in linux freebsd; do
+	run "$compiler" build "$work/hosted/floats.meh" --stdlib "$root/stdlib" --opt=balanced \
+		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform-floats"
+done
 for format in pooka encl encl3; do
 	run "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 		--runtime none --format "$format" -o "$work/ennui/$format"
 done
 test "$(head -c4 "$work/ennui/pooka.pook")" = POOK
 test "$(head -c4 "$work/ennui/encl.encl")" = ENCL
-ruby - "$work/ennui" <<'RUBY'
-dir = ARGV.fetch(0)
-data = File.binread(File.join(dir, 'encl3.encl'))
-abort 'Invalid ENCL image' unless data[0, 4] == 'ENCL' && data[4, 4].unpack1('V') == data.bytesize - 8
-parts = {}
-at = 8
-while at < data.bytesize
-  name = data[at, 4]
-  size = data[at + 4, 4].unpack1('V')
-  abort 'Invalid ENCL chunk' if parts.key?(name) || size > data.bytesize - at - 8
-  parts[name] = data[at + 8, size]
-  at += 8 + size + (size & 1)
+sed '1d' "$work/bare/main.meh" > "$work/globals/main.meh"
+cp -R "$work/bare/storage" "$work/globals/"
+run "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/globals/encl3"
+printf '\377\200\000\052\231\000\000\000' > "$work/assets/constant.bin"
+: > "$work/assets/empty.bin"
+cat > "$work/assets/main.meh" <<'MEH'
+@embed compression "none"
+@embed "constant.bin"
+@embed "empty.bin"
+
+fn offset() int64 { ret 3 }
+
+@unsafe
+fn Entry() int64
+{
+	if rawEmbeddedSize("constant.bin") != 8 or rawEmbeddedSize("empty.bin") != 0 { ret -3 }
+	address = rawEmbeddedAddress("constant.bin")
+	if rawLoad8(address, 0) != 255 or rawLoadVolatile16(address, 0) != 0x80ff { ret -4 }
+	if rawLoadVolatile32(address, 0) != 0x2a0080ff or rawLoadU64(address, 0) != 0x992a0080ff { ret -5 }
+	ret int64(rawLoadVolatile8(address, offset()))
+}
+MEH
+run "$compiler" build "$work/assets/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/assets/encl3"
+cat > "$work/svc/main.meh" <<'MEH'
+mut order:uint64
+mut received:uint64
+
+fn arg(value:uint64) uint64
+{
+	order = order * 10 + value
+	ret value + 10
+}
+
+@unsafe
+fn Entry() int64
+{
+	received, status = rawSvc(uint64(7), arg(1), arg(2), arg(3), arg(4))
+	if order != 1234 or received != 42 or status != 29 { ret -6 }
+	_, status = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	if status != 29 { ret -7 }
+	value, _ = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	_, _ = rawSvc(uint64(7), uint64(11), uint64(12), uint64(13), uint64(14))
+	ret int64(value)
+}
+MEH
+run "$compiler" build "$work/svc/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 -o "$work/svc/encl3"
+ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" <<'RUBY_ENCL'
+ARGV.each do |dir|
+  kind = File.basename(dir)
+  data = File.binread(File.join(dir, 'encl3.encl'))
+  abort 'Invalid ENCL image' unless data[0, 8] == 'ENCL' + [data.bytesize - 8].pack('V')
+  parts = {}
+  at = 8
+  while at < data.bytesize
+    name, size = data[at, 8].unpack('a4V')
+    payload = data[at + 8, size]
+    abort 'Invalid ENCL chunk' if parts.key?(name) || payload.nil? || payload.bytesize != size
+    parts[name] = payload
+    at += 8 + size + (size & 1)
+  end
+  keys = %w[HEAD BUID CODE]
+  keys += ['DATA', 'BSS '] if kind == 'globals'
+  keys << 'BSS ' if kind == 'svc'
+  abort 'Invalid ENCL chunks' unless parts.keys == keys
+  version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
+  code = parts.fetch('CODE')
+  abort 'Invalid ENCL entry' unless [version, abi, isa, flags] == [3, 2, 1, 0] && entry % 4 == 0 && entry < code.bytesize
+  if kind == 'assets'
+    asset = File.binread(File.join(dir, 'constant.bin'))
+    abort 'Missing read-only embedded bytes' unless code.include?(asset)
+  end
+  File.binwrite(File.join(dir, 'code.bin'), code)
+  assembly = <<~ASM
+    .text
+    .balign 4096
+    .globl mehfn.Entry
+    .set mehfn.Entry, code + #{entry}
+    code:
+    .incbin "code.bin"
+  ASM
+  if kind == 'globals'
+    abort 'Invalid ENCL initialised data' unless parts.fetch('DATA') == [41].pack('Q<')
+    abort 'Invalid ENCL zero-fill storage' unless parts.fetch('BSS ') == [9].pack('V')
+    File.binwrite(File.join(dir, 'data.bin'), parts.fetch('DATA'))
+    assembly += ".balign 4096\n.incbin \"data.bin\"\n.zero 9\n"
+  elsif kind == 'svc'
+    abort 'Invalid supervisor test zero-fill storage' unless parts.fetch('BSS ') == [16].pack('V')
+    assembly += ".balign 4096\n.zero 16\n"
+  end
+  File.write(File.join(dir, 'code.S'), assembly)
 end
-abort 'Invalid ENCL chunks' unless parts.keys == %w[HEAD BUID CODE]
-version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
-code = parts.fetch('CODE')
-abort 'Invalid ENCL entry' unless [version, abi, isa, flags] == [3, 2, 1, 0] && entry % 4 == 0 && entry < code.bytesize
-File.binwrite(File.join(dir, 'code.bin'), code)
-File.write(File.join(dir, 'code.S'), ".text\n.p2align 2\n.globl mehfn.Entry\n.set mehfn.Entry, code + #{entry}\ncode:\n.incbin \"code.bin\"\n")
-RUBY
+RUBY_ENCL
 
 cp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
 cat > "$work/ennui/main.meh" <<'MEH'
@@ -102,14 +392,45 @@ if "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target enn
 fi
 grep -F 'unsupported freestanding scalar signature' "$work/reject.log"
 cmp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
+cat > "$work/globals/main.meh" <<'MEH'
+mut invalid:float64 = 1.0
+fn Entry() int64 { ret 42 }
+MEH
+cp "$work/globals/encl3.encl" "$work/globals/saved.encl"
+if "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	--runtime none --format encl3 --force -o "$work/globals/encl3" > "$work/reject.log" 2>&1; then
+	echo 'Unsupported native global compiled' >&2; exit 1
+fi
+grep -F "unsupported freestanding scalar global" "$work/reject.log"
+cmp "$work/globals/encl3.encl" "$work/globals/saved.encl"
 test ! -s "$MEH_DENIED_TOOL_LOG"
+
+case "$(uname -sm)" in
+	'Linux aarch64'|'Linux arm64') native_platform=linux ;;
+	'FreeBSD aarch64'|'FreeBSD arm64') native_platform=freebsd ;;
+	*) native_platform= ;;
+esac
+if [ -n "$native_platform" ]; then
+	for suffix in '' -floats -minimal; do
+		result=0
+		"$work/hosted/$native_platform$suffix" || result=$?
+		if [ "$result" != 42 ]; then
+			printf 'Native ARM64 %s%s returned %s (expected 42)\n' "$native_platform" "$suffix" "$result" >&2
+			exit 1
+		fi
+	done
+fi
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	(cd "$work/ennui" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
+	for format in ennui globals assets svc; do
+		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
+	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	run "$linker" -T "$work/bare/kernel.ld" -o "$work/ennui/boot.elf" "$work/bare/start.o" "$work/ennui/code.o"
-	for image in "$work/bare/kernel.elf" "$work/ennui/boot.elf"; do
+	for format in ennui globals assets svc; do
+		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
+	done
+	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
