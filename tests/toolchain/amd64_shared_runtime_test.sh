@@ -55,7 +55,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = synchronous_owners ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for operation in strConcat strAppend strPrepend bytesNew bytesAppend listNew listGrow fmtIntString fmtUintString; do
+		for operation in strConcat strAppend strPrepend bytesNew bytesAppend listNew listGrow listReleaseWords fmtIntString fmtUintString; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
