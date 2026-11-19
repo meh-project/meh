@@ -1,6 +1,7 @@
 @mod mehc
 @inc compiler
 @inc syntax
+@inc strings
 
 fn amd64CoroutineNodes(nodes:[]syntax.Node) bool
 {
@@ -51,7 +52,9 @@ extend class AMD64ScalarModule
 		// The caller holds these borrowed arguments until init returns.
 		if self.cancellationFrames and index>0 and t.ownership=="borrow:" and self.coroutineCallOwnerType(t) and
 			self.heapLifecycleReceiver(f,0) and f.node.text=="$method."+f.sig.params[0].name+".init" and f.sig.ownership!="manual" { ret true }
-		ret self.coroutineOrdinaryParameter(f.sig,f.sig.params[index])
+		if self.usesSynchronousRuntimeEntries() and index>0 and t.ownership=="borrow:" and f.sig.ownership!="manual" and
+			self.methodSignatures[f.node.text]!=nil and self.coroutineScalarList(t) { ret true }
+		ret self.coroutineOrdinaryParameter(f.sig,t)
 	}
 
 	fn coroutineOrdinaryParameter(sig:compiler.FnSig,t:compiler.SType) bool
@@ -166,7 +169,15 @@ extend class AMD64ScalarModule
 	fn coroutineCallOwnerType(t:compiler.SType) bool
 	{
 		ret self.coroutineConstructorClass(t) or
-			(t!=nil and t.kind==compiler.TK.List and (t.name=="list:byte" or t.name=="list:uint8"))
+			(t!=nil and t.kind==compiler.TK.List and (t.name=="list:byte" or t.name=="list:uint8")) or
+			(self.usesSynchronousRuntimeEntries() and self.coroutineScalarList(t))
+	}
+
+	fn coroutineScalarList(t:compiler.SType) bool
+	{
+		if t==nil or t.kind!=compiler.TK.List or !strings.HasPrefix(t.name,"list:") { ret false }
+		element=self.analyser.storedTypeFromName(t.name[5:])
+		ret amd64LeafType(element) and !amd64RuntimeHandleType(element)
 	}
 
 	fn coroutineConstructorSignature(n:syntax.Node) compiler.FnSig
@@ -301,13 +312,34 @@ extend class AMD64ScalarModule
 	{
 		if n.kind!=syntax.N.Call { ret nil }
 		types=self.analyser.scalarExpressionTypes
-		if types.MethodCall(n) or types.Callable(n)!=nil or types.RawCall(n) { ret nil }
+		if types.Callable(n)!=nil or types.RawCall(n) { ret nil }
 		sig=self.analyser.functions[types.CallTarget(n)]
 		if sig==nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol!="" or sig.module=="runtime" { ret nil }
+		if types.MethodCall(n) and (!self.usesSynchronousRuntimeEntries() or self.methodSignatures[types.CallTarget(n)]==nil) { ret nil }
 		ret sig
 	}
 
-	// Argument staging has no cancellation table. A declared call can hand
+	// The receiver transfers into the method. The caller holds borrowed scalar
+	// lists while the remaining arguments and the method itself execute.
+	fn coroutineMethodOperands(n:syntax.Node,sig:compiler.FnSig) bool
+	{
+		types=self.analyser.scalarExpressionTypes
+		if sig.ownership=="manual" or len(sig.params)==0 or len(sig.params)!=len(n.parts) { ret false }
+		t=sig.params[0]
+		receiver=n.parts[0]
+		if !self.coroutineConstructorClass(t) or t.ownership!="" or receiver.kind!=syntax.N.Name or receiver.boundGlobal!="" or types.Binding(receiver)==nil { ret false }
+		for index,arg=n.parts
+		{
+			if index==0 { continue }
+			t=sig.params[index]
+			if amd64LeafType(t)
+			{ if !amd64CoroutineScalarOperand(arg) { ret false } }
+			else if t.ownership!="borrow:" or !self.coroutineScalarList(t) or !self.coroutineBindingInitialiser(arg,t) { ret false }
+		}
+		ret true
+	}
+
+	// Ordinary argument staging has no cancellation table. A declared call can hand
 	// its retained arguments to the callee only if evaluating the remaining
 	// operands cannot park or change the bindings used by the call.
 	fn coroutineOwnerCall(n:syntax.Node,managedResults:bool) bool
@@ -317,6 +349,7 @@ extend class AMD64ScalarModule
 		sig=self.coroutineDeclaredSignature(n)
 		if sig==nil or !self.coroutineResults(sig) { ret false }
 		if !managedResults { for t=sig.results { if !amd64LeafType(t) { ret false } } }
+		if types.MethodCall(n) { ret self.coroutineMethodOperands(n,sig) }
 		if len(n.parts)!=len(sig.params) { ret false }
 		for index,arg=n.parts
 		{
