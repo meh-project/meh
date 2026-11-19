@@ -98,7 +98,10 @@ fn Record(a:int64, b:int64, c:int64, d:int64, e:int64, f:int64, g:int64, h:int64
 	ret result
 }
 MEH
-MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libdynargs.dylib" --stdlib "$stdlib" --static-runtime --static-stdlib --force > "$tmp/library/build.log" 2>&1 || { cat "$tmp/library/build.log" >&2; fail "$provider provider build failed"; }
+MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libdynargs.dylib" --stdlib "$stdlib" --runtime full --static-stdlib --force > "$tmp/library/build.log" 2>&1 || { cat "$tmp/library/build.log" >&2; fail "$provider provider build failed"; }
+# If the library build generated the diagnostic runtime, use it for both consumers.
+runtime=$(find "$tmp/library-cache" -name libmeh_runtime_full.dylib -type f -print 2>/dev/null | head -1)
+if [ -n "$runtime" ]; then export DYLD_LIBRARY_PATH="$(dirname "$runtime")"; fi
 cat > "$tmp/ownership.c" <<'C'
 #include <dlfcn.h>
 #include <stdint.h>
@@ -229,9 +232,9 @@ printf 'dynlib stderr ok\n' > "$tmp/expected.stderr"
 check_backend() (
 	backend=$1
 	mkdir -p "$tmp/$backend"
-	MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" gtimeout -k 5 90 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/$backend/consumer" --stdlib "$stdlib" --static-runtime --static-stdlib --force --verbose > "$tmp/$backend/build.log" 2>&1 || { cat "$tmp/$backend/build.log" >&2; fail "$backend consumer build failed"; }
+	MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" gtimeout -k 5 90 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/$backend/consumer" --stdlib "$stdlib" --runtime full --static-stdlib --force --verbose > "$tmp/$backend/build.log" 2>&1 || { cat "$tmp/$backend/build.log" >&2; fail "$backend consumer build failed"; }
 	if [ "$backend" = darwin-arm64 ]; then
-		MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" gtimeout -k 5 90 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/$backend/consumer" --stdlib "$stdlib" --static-runtime --static-stdlib --force --verbose > "$tmp/$backend/warm.log" 2>&1 || { cat "$tmp/$backend/warm.log" >&2; fail 'direct warm build failed'; }
+		MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" gtimeout -k 5 90 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/$backend/consumer" --stdlib "$stdlib" --runtime full --static-stdlib --force --verbose > "$tmp/$backend/warm.log" 2>&1 || { cat "$tmp/$backend/warm.log" >&2; fail 'direct warm build failed'; }
 		if grep -Eq '(^|/)(llvm-mc|opt|llc)( |$)' "$tmp/$backend/warm.log"; then fail 'warm direct build invoked an LLVM code generator'; fi
 	fi
 	if gtimeout -k 2 20 "$tmp/$backend/consumer" > "$tmp/$backend/stdout" 2> "$tmp/$backend/stderr"; then :
