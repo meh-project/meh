@@ -25,30 +25,32 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/string_channels/main.meh" --stdlib "$root/stdlib" \
-	--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
-	-o "$work/programme"
-runtime=$(find "$work" -type f -name libmeh_runtime_full.so)
-test -f "$runtime"
-"$reader" -d "$work/programme" "$runtime" > "$work/dependencies"
-grep -q 'NEEDED.*\[libmeh_runtime_full.so\]' "$work/dependencies"
-grep -q 'SONAME.*\[libmeh_runtime_full.so\]' "$work/dependencies"
-if grep -q TEXTREL "$work/dependencies"; then
-	printf 'Unexpected text relocations in native amd64 shared runtime build\n' >&2
-	exit 1
-fi
-"$compiler" lib abi "$runtime" > "$work/abi.json"
-grep -q '"runtimeOwnership":"embedded"' "$work/abi.json"
-for workers in 2 4 10; do
-	# The runner forwards guest stdout, stderr and exit status.
-	status=0
-	"$runner" "$work/programme" "$runtime" "$workers" > "$work/stdout" 2> "$work/stderr" || status=$?
-	if [ "$status" != 0 ] || [ "$(cat "$work/stdout")" != "workers $workers" ] ||
-		[ "$(cat "$work/stderr")" != 'meh leak report: 0 object(s) never freed (0 bytes total)' ]; then
-		printf 'Native amd64 shared runtime failed with %s workers (exit %s)\n' "$workers" "$status" >&2
-		cat "$work/stdout" "$work/stderr" >&2
+for fixture in string_channels synchronisation; do
+	"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh" --stdlib "$root/stdlib" \
+		--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
+		-o "$work/programme"
+	runtime=$(find "$work" -type f -name libmeh_runtime_full.so)
+	test -f "$runtime"
+	"$reader" -d "$work/programme" "$runtime" > "$work/dependencies"
+	grep -q 'NEEDED.*\[libmeh_runtime_full.so\]' "$work/dependencies"
+	grep -q 'SONAME.*\[libmeh_runtime_full.so\]' "$work/dependencies"
+	if grep -q TEXTREL "$work/dependencies"; then
+		printf 'Unexpected text relocations in native amd64 shared runtime build\n' >&2
 		exit 1
 	fi
+	"$compiler" lib abi "$runtime" > "$work/abi.json"
+	grep -q '"runtimeOwnership":"embedded"' "$work/abi.json"
+	for workers in 2 4 10; do
+		# The runner forwards guest stdout, stderr and exit status.
+		status=0
+		"$runner" "$work/programme" "$runtime" "$workers" > "$work/stdout" 2> "$work/stderr" || status=$?
+		if [ "$status" != 0 ] || [ "$(cat "$work/stdout")" != "workers $workers" ] ||
+			[ "$(cat "$work/stderr")" != 'meh leak report: 0 object(s) never freed (0 bytes total)' ]; then
+			printf 'Native amd64 shared runtime failed for %s with %s workers (exit %s)\n' "$fixture" "$workers" "$status" >&2
+			cat "$work/stdout" "$work/stderr" >&2
+			exit 1
+		fi
+	done
 done
 test ! -s "$MEH_DENIED_TOOL_LOG"
 printf 'Native amd64 shared runtime passed on %s with 2, 4 and 10 workers\n' "$target"
