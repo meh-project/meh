@@ -25,7 +25,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners owned_collections private_map_fields embed_assets descriptors system_io process_calls; do
+for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners owned_collections private_map_fields elf_layout_maps embed_assets descriptors system_io process_calls; do
 	"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh" --stdlib "$root/stdlib" \
 		--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
 		-o "$work/programme"
@@ -59,11 +59,19 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
-	if [ "$fixture" = owned_collections ] || [ "$fixture" = private_map_fields ]; then
+	if [ "$fixture" = owned_collections ] || [ "$fixture" = private_map_fields ] || [ "$fixture" = elf_layout_maps ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for operation in mapGet mapLen mapNew mapRetain mapLastReference mapTeardownFree mapPrepareWrite mapWriteIndex mapWriteCell; do
+		for operation in mapGet mapNew mapRetain mapLastReference mapTeardownFree mapPrepareWrite mapWriteIndex mapWriteCell; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
+		if [ "$fixture" = elf_layout_maps ]; then
+			if grep -Eq 'UND[[:space:]]*mehfn\.map(Release|Set)$' "$work/symbols"; then
+				printf 'ELF layout unexpectedly imports generic map callbacks\n' >&2
+				exit 1
+			fi
+		else
+			grep -q 'UND[[:space:]]*meh\.amd64\.sync\.mapLen$' "$work/symbols"
+		fi
 		"$reader" --dyn-syms --wide "$runtime" > "$work/symbols"
 		awk '$NF == "mehfn.mapIter" { entry = $2 }
 		     $NF == "meh.amd64.sync.mapIter" { alias = $2 }
