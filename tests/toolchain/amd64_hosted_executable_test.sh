@@ -190,6 +190,7 @@ while IFS='|' read -r body diagnostic; do
 done <<'CASES'
 fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
 class Box { value:int64 }\nfn worker() { value=[new Box]; println(len(value)) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
+class Box { value:int64 }\nfn worker(gate:chan[int64]) { box=new Box; values=[box]; item=values[<-gate]; free(item) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
