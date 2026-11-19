@@ -29,9 +29,9 @@ amd64 output controls passing. Current findings are in
   Preserve runtime layouts and lifetimes.
 - Build fresh runtime/stdlib providers natively; integrate foreign sources,
   archives, metadata, provider discovery and required platform tools.
-- Prove Linux amd64 self-hosting with LLVM code-generation tools denied: fresh
-  providers and three compiler generations, with matching second/third outputs.
-  Only then select native amd64 by default; retain explicit LLVM selection.
+- Repeat the Linux amd64 three-generation fixpoint with fresh native runtime
+  and shared stdlib providers and LLVM code-generation tools denied. Select the
+  native backend by default once it passes and retain explicit LLVM selection.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
 - Complete required amd64 instruction families, ELF relocations and producer
   integration, including Linux/BSD ABI coverage.
