@@ -24,6 +24,7 @@ amd64 output controls passing. Current findings are in
   Keep unsupported layouts explicitly rejected until lifetime controls pass.
 - Complete public/foreign call ABIs, aggregate and multiple results, callbacks,
   indirect recursion and precise frame roots.
+- Preserve provider-side destruction when consumers release opaque shared handles.
 - Complete managed/indirect coroutine spawning and remaining managed channel payloads,
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.
