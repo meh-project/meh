@@ -88,6 +88,9 @@ amd64 output controls passing. Current findings are in
 
 - Attribute cache-hit latency and cold-build memory by phase, including child
   tools; remove unnecessary cache-hit work without weakening invalidation.
+- Reduce analysis time on warm builds. Use Butterd's 16.72 s cold and 13.47 s
+  cached builds as a reproducer. Measure source loading, name and type analysis,
+  and native input validation separately before changing the cache path.
 - Bound concurrent compiler jobs using effective CPUs, host/container memory
   limits and measured headroom. Default to one job when capacity is unknown;
   explain capacity in verbose output. Preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and
