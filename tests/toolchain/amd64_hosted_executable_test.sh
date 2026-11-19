@@ -215,6 +215,62 @@ printf '%s\n' "$linker" > "$work/expected-linker"
 cmp "$work/expected-linker" "$work/link-failure.log" || { cat "$work/reject.log" >&2; printf 'Selected linker or argv-zero binding changed\n' >&2; exit 1; }
 cmp "$work/programme" "$work/expected-image"; linker=$original_linker
 printf 'PASS native hosted admission/link failure preserves output\n'
+if ! $darwin; then
+ pipeline=registers
+ mkdir "$work/foreign"
+ cat > "$work/foreign/mehkfile" <<'MEH'
+@inc mehk
+fn targets()
+{
+ p=mehk.Project("example.test/amd64-hosted-foreign")
+ b=p.Binary("foreign")
+ b.Source("main.meh", "boolean.c")
+ mehk.AddProject(p)
+}
+MEH
+ cat > "$work/foreign/main.meh" <<'MEH'
+@impl c foreignSigned "narrow.c"
+extern fn foreignSigned() int8
+extern fn foreignUnsigned() uint8
+extern fn foreignBool(b:bool) bool
+
+fn main() int64
+{
+ if foreignSigned() != -113 or foreignUnsigned() != 251 { ret 1 }
+ if foreignBool(true) or !foreignBool(false) { ret 2 }
+ ret 37
+}
+MEH
+ cat > "$work/foreign/narrow.c" <<'C'
+#include "meh_bridge.h"
+int8_t foreignSigned(void) { return -113; }
+uint8_t foreignUnsigned(void) { return 251; }
+C
+ cat > "$work/foreign/boolean.c" <<'C'
+#include "meh_bridge.h"
+#include <stdlib.h>
+bool foreignBool(bool value)
+{
+ bool *copy = meh_alloc_bytes(sizeof(*copy));
+ if (copy == NULL) abort();
+ *copy = !value;
+ bool result = *copy;
+ free(copy);
+ return result;
+}
+C
+ printf '#error undeclared C source was compiled\n' > "$work/foreign/unused.c"
+ run build "$work/foreign" "$work/foreign-image"
+ execute "$work/foreign-image" 37 "$work/empty" "$work/empty"
+ cp "$work/foreign-image" "$work/expected-foreign"
+ printf '#error broken selected C source\n' > "$work/foreign/boolean.c"
+ if build "$work/foreign" "$work/foreign-image" > "$work/reject.log" 2>&1; then
+  printf 'Failed C compile published an image\n' >&2; exit 1
+ fi
+ grep -Fq 'broken selected C source' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+ cmp "$work/foreign-image" "$work/expected-foreign"
+ printf 'PASS native hosted C sources, narrow C results and boolean boundary\n'
+fi
 # Keep the malformed SDK analysable, then exercise startup's exact ABI check.
 original_stdlib=$stdlib; cp -R "$stdlib" "$work/stdlib"; stdlib="$work/stdlib"
 cp "$stdlib/runtime/host.meh" "$work/host-original.meh"
