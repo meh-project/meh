@@ -24,7 +24,6 @@ amd64 output controls passing. Current findings are in
 - Complete public/foreign call ABIs, aggregate and multiple results, callbacks,
   indirect recursion and precise frame roots.
 - Preserve provider-side destruction when consumers release opaque shared handles.
-- Keep a borrowed class argument alive when a synchronous initialiser replaces its source field.
 - Complete managed/indirect coroutine spawning and remaining managed channel payloads,
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.
@@ -56,8 +55,8 @@ amd64 output controls passing. Current findings are in
 - Support ThreadSanitizer unwind inputs with CIE augmentation `zPLR`.
 - Diagnose intermittent Apple weak-absolute binding differences.
 - Reconcile native/LLVM runtime callback export parity (`.dealloc.finish`).
-- Repair LLVM mixed-ownership function-value crashes and borrowed list-field
-  lifetimes when callbacks replace the field.
+- Repair LLVM mixed-ownership function-value crashes and borrowed class and
+  list-field lifetimes when a call replaces the field.
 - Fix the Darwin ARM64 LLVM `owned_arguments` coroutine crash with
   `--runtime full --opt balanced`. The control passes with `--opt none`.
 - Release pending results and partially constructed classes on cancellation
