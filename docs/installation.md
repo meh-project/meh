@@ -46,10 +46,13 @@ external selections; linker selection under `MEH_BACKEND=llvm` also remains
 external. Runtime and foreign assembly assets invoke Apple Clang directly in
 assembler-only mode, independently of `CC`/`CXX`. This avoids the opaque `as`
 shell launcher and permits cache reuse when its native tool identity is complete.
-C/C++ compilers are selected only for their corresponding foreign sources.
-Darwin/ARM64 runtime and standard-library archives and dylibs use the selected
-native backend, preserving explicit LLVM selection. The stage-1 bootstrap and
-ENCL writer still use `llvm-mc`; other targets retain their LLVM build tools.
+C/C++ compilers are selected for their corresponding foreign sources.
+ARM64 code generation defaults to native on Darwin, Linux, FreeBSD and Ennui.
+Hosted Linux and FreeBSD builds use target C and linker tools to assemble
+runtime assets and link ELF images. The linker also handles default stripping.
+Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
+for code generation through LLVM, including when a requested option is
+unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
 Stage 2 uses its `object` and `ar` modules
 for symbol inspection and archives. The stage-1 bootstrap also needs
 `llvm-nm` and `llvm-ar`; the legacy runtime archive script needs `llvm-ar`.

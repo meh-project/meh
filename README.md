@@ -53,10 +53,12 @@ See the retained [quickstart](docs/getting-started.md) and authoritative
 | --- | --- |
 | macOS ARM64 | Native object emission by default with Apple developer tools; explicit LLVM remains available. |
 | macOS x86_64 | LLVM backend and portable archives. |
-| Linux ARM64 and x86_64 | LLVM backend; cross-links require matching musl toolchains/sysroots. |
-| FreeBSD ARM64 and x86_64 | LLVM builds/archives; native x86_64 acceptance and an ARM64 QEMU light gate are required. Heavy ARM64 suites remain opt-in. |
+| Linux ARM64 | Native code generation by default. Cross-links require a matching target toolchain and sysroot. |
+| Linux x86_64 | LLVM by default. Native hosted builds are available separately. |
+| FreeBSD ARM64 | Native code generation by default. The release checks include the ARM64 QEMU light gate. |
+| FreeBSD x86_64 | LLVM by default. The release checks require execution on FreeBSD x86_64. |
 | WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
-| Ennui and freestanding ARM64 | POOKA/ENCL and kernel output under documented constraints; Ennui startup/ABI integration remains unfinished. |
+| Ennui and freestanding ARM64 | Ennui uses native POOKA/ENCL output by default. Freestanding kernel output follows the documented constraints. |
 
 Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
 contributed LLVM 23 toolchains and acceptance. Windows and embedded devices

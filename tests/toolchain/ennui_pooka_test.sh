@@ -46,6 +46,9 @@ for backend in '' llvm; do
 	cmp "$tmp/expected-leaks" "$tmp/$name.stderr"
 done
 run_build "$tmp/mld.log" "$root/tools/mld/main.meh" --static-runtime --static-stdlib --opt=balanced -o "$tmp/mld"
+# These instruction and intermediate-object checks exercise the LLVM producer.
+# arm64_native_freestanding_test.sh covers execution under native selection.
+export MEH_BACKEND=llvm
 for value in 42 1234605616436508552; do
 	printf 'fn Entry() int64 { ret %s }\n' "$value" > "$tmp/entry.meh"
 	options=("$tmp/entry.meh" --target ennui/arm64 --cpu cortex-a76 --runtime none --opt=balanced)

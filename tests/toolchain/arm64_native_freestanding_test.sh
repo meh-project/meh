@@ -281,7 +281,7 @@ for platform in linux freebsd; do
 		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform-floats"
 done
 for format in pooka encl encl3; do
-	run "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	run env -u MEH_BACKEND "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 		--runtime none --format "$format" -o "$work/ennui/$format"
 done
 test "$(head -c4 "$work/ennui/pooka.pook")" = POOK

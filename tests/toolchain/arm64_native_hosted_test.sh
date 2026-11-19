@@ -21,7 +21,8 @@ exit 97
 SH
 chmod +x "$work/deny/bin/blocked"
 for name in opt llc llvm-as llvm-link llvm-extract llvm-ar; do ln -s blocked "$work/deny/bin/$name"; done
-export MEH_BACKEND=arm64-elf MEH_LLVM_PREFIX="$work/deny"
+unset MEH_BACKEND
+export MEH_LLVM_PREFIX="$work/deny"
 export MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_CACHE_DIR="$work/cache"
 set -- --static-runtime --static-stdlib
 case "$target" in *-linux-*) set -- "$@" --static ;; esac

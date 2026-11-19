@@ -27,16 +27,22 @@ printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
 exit 97
 SH
 chmod +x "$work/deny/bin/blocked"
-for name in opt llc llvm-as llvm-link llvm-extract llvm-ar; do ln -s blocked "$work/deny/bin/$name"; done
-export MEH_BACKEND=arm64-elf MEH_LLVM_PREFIX="$work/deny"
+for name in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s blocked "$work/deny/bin/$name"; done
+unset MEH_BACKEND
+export MEH_LLVM_PREFIX="$work/deny"
 export MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_CACHE_DIR="$work/cache"
 "$compiler" build "$root/tests/toolchain/fixtures/arm64_elf_hosted/main.meh" --stdlib "$root/stdlib" \
 	--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
-	--strip never -o "$work/programme" "$@"
+	-o "$work/programme" "$@"
 runtime=$(find "$work" -type f -name libmeh_runtime_full.so)
 test -f "$runtime"
 "$reader" -d "$work/programme" > "$work/dependencies"
 grep -q 'NEEDED.*\[libmeh_runtime_full.so\]' "$work/dependencies"
+"$reader" -S "$work/programme" > "$work/sections"
+if grep -q '\.symtab' "$work/sections"; then
+	printf 'Default native executable link retained the static symbol table\n' >&2
+	exit 1
+fi
 "$compiler" lib abi "$runtime" > "$work/runtime-abi.json"
 grep -q '"runtimeOwnership":"embedded"' "$work/runtime-abi.json"
 set -- "$work/programme" "$runtime"

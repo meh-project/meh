@@ -35,8 +35,8 @@ amd64 output controls passing. Current findings are in
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
 - Complete required amd64 instruction families, ELF relocations and producer
   integration, including Linux/BSD ABI coverage.
-- Complete ARM64 ELF library and provider integration, and verify native backend
-  selection for normal host and cross builds.
+- Complete remaining ARM64 ELF library configurations and verify tool
+  discovery on target hosts. Cover debug and sanitiser builds separately.
 
 ## Source organisation
 
