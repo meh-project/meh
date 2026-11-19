@@ -25,9 +25,20 @@ extend class AMD64ScalarModule
 			if f.provider!="" or f.sig.module=="runtime" or !suspends[f.key] { continue }
 			supported=true
 			for index,_=f.sig.params { if !self.coroutineParameter(f,index) { supported=false } }
-			for t=f.sig.results { if !amd64LeafType(t) { supported=false } }
+			if !self.coroutineResults(f.sig) { supported=false }
 			if !supported or !self.coroutineScalarNodes(f.node)
 			{ self.error=f.node.source+":"+f.node.line.str()+":1: error: amd64-native: coroutine owned frames and deferred cleanup require cancellation lowering"; ret false }
+		}
+		ret true
+	}
+
+	fn coroutineResults(sig:compiler.FnSig) bool
+	{
+		for index,t=sig.results
+		{
+			if amd64LeafType(t) { continue }
+			if !self.cancellationFrames or sig.ownership=="manual" or t.ownership!="" or compiler.IrBorrowResultSourceAt(sig,index)!="" { ret false }
+			if t.kind!=compiler.TK.Str and t.kind!=compiler.TK.Err and (t.kind!=compiler.TK.Struct or !self.coroutineLocalOwnerType(t)) { ret false }
 		}
 		ret true
 	}
@@ -52,17 +63,38 @@ extend class AMD64ScalarModule
 	{
 		if n.kind==syntax.N.Param { ret true } // The function signature checked the incoming values.
 		if n.kind==syntax.N.Lambda or n.kind==syntax.N.Defer { ret false }
+		if self.cancellationFrames and n.kind==syntax.N.Return and len(n.parts)!=0
+		{
+			values=n.parts
+			if len(values)==1
+			{
+				value=amd64CoroutineUngroup(values[0])
+				if value.kind==syntax.N.Call and self.coroutineOwnerCall(value,true) { ret true }
+				if value.kind==syntax.N.Tuple { values=value.parts }
+			}
+			if len(values)>1
+			{
+				for value=values { if !self.coroutineOwnerExpression(value) and !self.coroutineScalarNodes(value) { ret false } }
+				ret true
+			}
+			if self.coroutineOwnerExpression(values[0]) { ret true }
+		}
+		if self.cancellationFrames and n.kind==syntax.N.MultiAssign
+		{
+			call=self.coroutineMultiAssignmentCall(n)
+			if call!=nil { ret self.coroutineOwnerCall(call,true) }
+		}
 		if self.cancellationFrames and n.kind==syntax.N.Send and len(n.parts)==2 and self.channelHasStringPayload(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.parts[1]) }
 		if self.cancellationFrames and n.kind==syntax.N.MemberCall and n.text=="send" and len(n.parts)==1 and len(n.extra)==1 and self.channelHasStringPayload(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.extra[0]) }
 		binding=self.analyser.scalarExpressionTypes.Binding(n)
 		if self.cancellationFrames and binding!=nil and self.coroutineLocalOwnerType(binding.typ) and n.boundGlobal=="" and n.kind==syntax.N.VarDecl
-		{ ret len(n.parts)==0 or (len(n.parts)==1 and self.coroutineOwnerInitialiser(n.parts[0])) }
+		{ ret len(n.parts)==0 or (len(n.parts)==1 and self.coroutineBindingInitialiser(n.parts[0],binding.typ)) }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Name and n.parts[0].boundGlobal==""
 		{
 			left=self.analyser.scalarExpressionTypes.Binding(n.parts[0])
-			if left!=nil and self.coroutineLocalOwnerType(left.typ) and n.kind==syntax.N.Assign { ret self.coroutineOwnerInitialiser(n.parts[1]) }
+			if left!=nil and self.coroutineLocalOwnerType(left.typ) and n.kind==syntax.N.Assign { ret self.coroutineBindingInitialiser(n.parts[1],left.typ) }
 			if left!=nil and self.coroutineOwnerType(left.typ) { ret self.coroutineOwnerExpression(n.parts[1]) }
 		}
 		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Member and self.coroutineOwnerName(n.parts[0])
@@ -81,7 +113,7 @@ extend class AMD64ScalarModule
 		// Until temporary owners have tables too, none of their operands may
 		// suspend or call user code while that extra reference is live.
 		if (n.kind==syntax.N.Call or n.kind==syntax.N.MemberCall or n.kind==syntax.N.Binary or n.kind==syntax.N.Index) and self.coroutineOwnerName(n)
-		{ ret self.coroutineOwnerExpression(n) or self.coroutineOwnerCall(n) }
+		{ ret self.coroutineOwnerExpression(n) or self.coroutineOwnerCall(n,false) }
 		for child=n.parts { if !self.coroutineScalarNodes(child) { ret false } }
 		for child=n.extra { if !self.coroutineScalarNodes(child) { ret false } }
 		for child=n.more { if !self.coroutineScalarNodes(child) { ret false } }
@@ -89,19 +121,56 @@ extend class AMD64ScalarModule
 		ret true
 	}
 
+	fn coroutineBindingInitialiser(value:syntax.Node,t:compiler.SType) bool
+	{
+		if self.coroutineOwnerInitialiser(value) { ret true }
+		value=amd64CoroutineUngroup(value)
+		if t.kind!=compiler.TK.Str and t.kind!=compiler.TK.Err and t.kind!=compiler.TK.Struct { ret false }
+		sig=self.coroutineDeclaredSignature(value)
+		ret sig!=nil and len(sig.results)==1 and sig.results[0].kind==t.kind and sig.results[0].name==t.name and self.coroutineOwnerCall(value,true)
+	}
+
+	fn coroutineMultiAssignmentCall(n:syntax.Node) syntax.Node
+	{
+		if n.kind!=syntax.N.MultiAssign or len(n.parts)!=1 { ret nil }
+		call=amd64CoroutineUngroup(n.parts[0]); sig=self.coroutineDeclaredSignature(call)
+		if sig==nil or len(sig.results)<2 or len(n.extra)!=len(sig.results) or !self.coroutineResults(sig) { ret nil }
+		managed=false
+		for index,t=sig.results
+		{
+			target=n.extra[index]
+			if target.kind!=syntax.N.Name or target.boundGlobal!="" { ret nil }
+			if amd64LeafType(t) { continue }
+			managed=true
+			if target.text=="_" { continue }
+			binding=self.analyser.scalarExpressionTypes.Binding(target)
+			if binding==nil or !self.coroutineLocalOwnerType(binding.typ) or binding.typ.kind!=t.kind or binding.typ.name!=t.name { ret nil }
+		}
+		if managed { ret call }; ret nil
+	}
+
+	fn coroutineDeclaredSignature(n:syntax.Node) compiler.FnSig
+	{
+		if n.kind!=syntax.N.Call { ret nil }
+		types=self.analyser.scalarExpressionTypes
+		if types.MethodCall(n) or types.Callable(n)!=nil or types.RawCall(n) { ret nil }
+		sig=self.analyser.functions[types.CallTarget(n)]
+		if sig==nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol!="" or sig.module=="runtime" { ret nil }
+		ret sig
+	}
+
 	// Argument staging has no cancellation table. A declared call can hand
 	// its retained arguments to the callee only if evaluating the remaining
 	// operands cannot park or change the bindings used by the call.
-	fn coroutineOwnerCall(n:syntax.Node) bool
+	fn coroutineOwnerCall(n:syntax.Node,managedResults:bool) bool
 	{
-		if n.kind!=syntax.N.Call or !self.cancellationFrames { ret false }
+		if !self.cancellationFrames { ret false }
 		types=self.analyser.scalarExpressionTypes
-		if types.MethodCall(n) or types.Callable(n)!=nil or types.RawCall(n) { ret false }
-		name=types.CallTarget(n); sig=self.analyser.functions[name]
-		if sig==nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol!="" { ret false }
-		callee=self.functions[amd64SourceFunctionKey(name,sig.module)]
-		if callee==nil or callee.provider!="" or callee.sig.module=="runtime" or len(n.parts)!=len(callee.sig.params) { ret false }
-		for t=callee.sig.results { if !amd64LeafType(t) { ret false } }
+		sig=self.coroutineDeclaredSignature(n)
+		if sig==nil or !self.coroutineResults(sig) { ret false }
+		if !managedResults { for t=sig.results { if !amd64LeafType(t) { ret false } } }
+		callee=self.functions[amd64SourceFunctionKey(types.CallTarget(n),sig.module)]
+		if callee==nil or callee.provider!="" or len(n.parts)!=len(callee.sig.params) { ret false }
 		for index,arg=n.parts
 		{
 			t=callee.sig.params[index]
@@ -131,6 +200,7 @@ extend class AMD64ScalarModule
 	// arguments, captures or unnamed results already have cancellation homes.
 	fn coroutineOwnerExpression(n:syntax.Node) bool
 	{
+		if n.kind==syntax.N.NilLit { ret true }
 		if n.kind==syntax.N.Co or n.kind==syntax.N.Recv or n.kind==syntax.N.Lambda or n.kind==syntax.N.Defer { ret false }
 		t=self.analyser.scalarExpressionTypes.Type(n)
 		if t!=nil and !amd64LeafType(t) and !self.coroutineLocalOwnerType(t) and t.kind!=compiler.TK.Void { ret false }
@@ -151,7 +221,7 @@ extend class AMD64ScalarModule
 			if self.analyser.scalarExpressionTypes.CallTarget(n)!="" or self.analyser.scalarExpressionTypes.Callable(n)!=nil { ret false }
 			collection=self.analyser.scalarExpressionTypes.CollectionBuiltin(n)
 			builtin=collection and (n.text=="list" or n.text=="set" or n.text=="append" or n.text=="len" or n.text=="cap" or n.text=="delete" or n.text=="free")
-			if !builtin and !self.analyser.scalarExpressionTypes.Conversion(n) and n.text!="len" and n.text!="print" and n.text!="println" and n.text!="eprint" and n.text!="eprintln" { ret false }
+			if !builtin and !self.analyser.scalarExpressionTypes.Conversion(n) and !self.analyser.scalarExpressionTypes.ErrorConversion(n) and n.text!="len" and n.text!="print" and n.text!="println" and n.text!="eprint" and n.text!="eprintln" { ret false }
 		}
 		for child=n.parts { if !self.coroutineOwnerExpression(child) { ret false } }
 		for child=n.extra { if !self.coroutineOwnerExpression(child) { ret false } }
@@ -159,4 +229,10 @@ extend class AMD64ScalarModule
 		for child=n.tail { if !self.coroutineOwnerExpression(child) { ret false } }
 		ret true
 	}
+}
+
+fn amd64CoroutineUngroup(n:syntax.Node) syntax.Node
+{
+	for n.kind==syntax.N.Group and len(n.parts)==1 { n=n.parts[0] }
+	ret n
 }

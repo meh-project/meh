@@ -2,6 +2,7 @@
 @inc compiler
 @inc amd64
 @inc amd64obj
+@inc syntax
 
 class AMD64CancellationRegion
 {
@@ -15,26 +16,36 @@ extend class AMD64LeafCode
 	{
 		self.cancellationBase=0; self.cancellationSlots=new([]int64)
 		self.cancellationTypes=new([]compiler.SType)
+		self.cancellationResults=nil
 		if self.module==nil { ret }
-		if !self.module.cancellationFrames or self.currentFunction.sig.module=="runtime" or self.heap==nil { ret }
-		managedParameter=false
+		if !self.module.cancellationFrames or self.currentFunction.sig.module=="runtime" { ret }
+		optional=false
 		for index,t=self.currentFunction.sig.params
 		{
 			if !self.module.coroutineParameter(self.currentFunction,index) { ret }
-			if !amd64LeafType(t) and !self.module.suspendingClassReceiver(self.currentFunction,index) { managedParameter=true }
+			if !amd64LeafType(t) and !self.module.suspendingClassReceiver(self.currentFunction,index) { optional=true }
 		}
-		for t=self.currentFunction.sig.results { if !amd64LeafType(t) { ret } }
+		sig=self.currentFunction.sig
+		if !self.module.coroutineResults(sig) { ret }
 		classOnly=true
-		for identity=self.heap.order
+		if self.heap!=nil
 		{
-			t=self.heap.types[identity]
-			if self.heap.borrowedParameters[identity] or !self.module.coroutineLocalOwnerType(t) { continue }
-			if t.kind!=compiler.TK.Struct { classOnly=false }
-			append(self.cancellationSlots,self.homes[identity])
-			append(self.cancellationTypes,self.heap.types[identity])
+			for identity=self.heap.order
+			{
+				t=self.heap.types[identity]
+				if self.heap.borrowedParameters[identity] or !self.module.coroutineLocalOwnerType(t) { continue }
+				if t.kind!=compiler.TK.Struct { classOnly=false }
+				append(self.cancellationSlots,self.homes[identity]); append(self.cancellationTypes,t)
+			}
 		}
+		owners=len(self.cancellationSlots)
+		self.cancellationResults=self.reserveCancellationResults(sig)
+		self.cancellationCallResults=new(map[uint64][]int64)
+		for n=self.currentFunction.node.tail { self.planCancellationCallResults(n) }
+		if self.error!="" { ret }
+		if owners!=len(self.cancellationSlots) { optional=true }
 		if len(self.cancellationSlots)==0 { ret }
-		if classOnly or managedParameter { self.currentFunction.optionalCancellationRegions=new([]AMD64CancellationRegion) }
+		if classOnly or optional { self.currentFunction.optionalCancellationRegions=new([]AMD64CancellationRegion) }
 		words=1+3*len(self.cancellationSlots)
 		if words>self.frameWordLimit()-self.homeCount
 		{ self.fail(self.currentFunction.node,"cancellation owners exceed the native frame bound"); ret }
@@ -44,6 +55,45 @@ extend class AMD64LeafCode
 		// The runtime observes these homes through offsets. They must remain
 		// in memory even when the ordinary binding liveness ends before RET.
 		self.currentFunction.registersOptimised=true
+	}
+
+	fn reserveCancellationResults(sig:compiler.FnSig) []int64
+	{
+		slots:[]int64=nil
+		for index,t=sig.results
+		{
+			if amd64LeafType(t) { continue }
+			if self.homeCount>=self.frameWordLimit() { self.fail(self.currentFunction.node,"cancellation results exceed the native frame bound"); ret nil }
+			if slots==nil { slots=new([]int64); for _=sig.results { append(slots,0) } }
+			self.homeCount+=1; slots[index]=self.homeCount
+			append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
+			append(self.cancellationSlots,self.homeCount); append(self.cancellationTypes,t)
+		}
+		ret slots
+	}
+
+	fn planCancellationCallResults(n:syntax.Node)
+	{
+		if n.kind==syntax.N.Lambda or self.error!="" { ret }
+		call=self.module.coroutineMultiAssignmentCall(n)
+		if call!=nil
+		{
+			sig=self.module.coroutineDeclaredSignature(call)
+			self.cancellationCallResults[amd64RecordAddressKey(n)]=self.reserveCancellationResults(sig)
+		}
+		for child=n.parts { self.planCancellationCallResults(child) }
+		for child=n.extra { self.planCancellationCallResults(child) }
+		for child=n.more { self.planCancellationCallResults(child) }
+		for child=n.tail { self.planCancellationCallResults(child) }
+	}
+
+	fn stageCancellationResult(slots:[]int64,index:int64)
+	{ if index<len(slots) and slots[index]!=0 { self.frameMemory(amd64.MOVStore,-8*slots[index],0) } }
+
+	fn takeCancellationResult(slot:int64)
+	{
+		self.frameMemory(amd64.MOVLoad,-8*slot,0)
+		self.immediate(11,0); self.frameMemory(amd64.MOVStore,-8*slot,11)
 	}
 
 	fn registerCancellationFrame()
