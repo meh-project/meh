@@ -2,9 +2,11 @@
 .globl meh_crc32_ieee_native
 .type meh_crc32_ieee_native,@function
 meh_crc32_ieee_native:
-	movl $-1, %eax
 	testq %rsi, %rsi
+	jle 3f
+	testq %rdi, %rdi
 	je 3f
+	movl $-1, %eax
 1:
 	movzbl (%rdi), %ecx
 	xorl %ecx, %eax
@@ -21,8 +23,9 @@ meh_crc32_ieee_native:
 	incq %rdi
 	decq %rsi
 	jnz 1b
-3:
 	notl %eax
-	cltq
+	retq
+3:
+	xorl %eax, %eax
 	retq
 .size meh_crc32_ieee_native, .-meh_crc32_ieee_native
