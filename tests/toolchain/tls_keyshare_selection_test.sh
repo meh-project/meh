@@ -5,7 +5,7 @@ compiler=${1:?compiler executable required}
 stdlib=${2:-$root/stdlib}
 compiler=$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
 stdlib=$(cd "$stdlib" && pwd)
-tmp=$(mktemp -d /tmp/meh-tls-keyshare.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-tls-keyshare.XXXXXX")
 cleanup() {
 	status=$?
 	if ((status == 0)); then rm -rf "$tmp"; else printf 'TLS key share artefacts: %s\n' "$tmp" >&2; fi
