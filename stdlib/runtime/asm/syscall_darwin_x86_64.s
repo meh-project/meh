@@ -1,5 +1,7 @@
 .text
 .globl _meh_syscall6
+.globl _meh.amd64.syscall6
+_meh.amd64.syscall6:
 _meh_syscall6:
 	subq $24, %rsp
 	movq %rdi, %rax

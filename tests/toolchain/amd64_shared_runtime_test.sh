@@ -103,6 +103,11 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*mehfn\.syscallClose$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
+		if grep -q 'UND[[:space:]]*mehfn\.syscall$' "$work/symbols"; then
+			printf 'Raw syscall unexpectedly uses a movable runtime entry\n' >&2
+			exit 1
+		fi
 	fi
 	if [ "$fixture" = system_io ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
