@@ -53,6 +53,12 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		grep -q 'UND[[:space:]]*mehfn\.coroPollingYield$' "$work/symbols"
 	fi
+	if [ "$fixture" = numeric_strings ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		for operation in atoi atou atof fmtFloatString; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
+		done
+	fi
 	if [ "$fixture" = class_teardown ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		for entry in beginOwnedTeardown endOwnedTeardown; do
