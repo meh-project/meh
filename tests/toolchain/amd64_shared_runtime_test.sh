@@ -41,6 +41,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	if [ "$fixture" = byte_views ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		grep -q 'UND[[:space:]]*mehfn\.bytesView$' "$work/symbols"
+		grep -q 'UND[[:space:]]*mehfn\.CopyBytes$' "$work/symbols"
 	fi
 	if [ "$fixture" = crc_ranges ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
@@ -54,7 +55,9 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = embed_assets ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		grep -q 'UND[[:space:]]*mehfn\.embedRegister$' "$work/symbols"
+		for symbol in 'mehfn\.embedRegister' 'mehfn\.runtimeEmbedExists' 'mehfn\.runtimeEmbedIsdir' 'meh\.amd64\.embed\.read' 'meh\.amd64\.embed\.readdir'; do
+			grep -q "UND[[:space:]]*$symbol\$" "$work/symbols"
+		done
 	fi
 	"$compiler" lib abi "$runtime" > "$work/abi.json"
 	grep -q '"runtimeOwnership":"embedded"' "$work/abi.json"
