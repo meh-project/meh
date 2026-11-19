@@ -55,7 +55,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = numeric_strings ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for operation in atoi atou atof fmtFloatString; do
+		for operation in atoi atou atof fmtFloatString fmtRender; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
