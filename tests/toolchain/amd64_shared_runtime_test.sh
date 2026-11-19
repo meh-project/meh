@@ -92,7 +92,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
 			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
 			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto DefaultFormatSpec RenderScalar coroStateLockEnter coroStateLockExit coroProgramIsDone \
-			syscallStringData syscallListData; do
+			syscallStringData syscallListData CopyBytes runtimeRawAlloc; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
