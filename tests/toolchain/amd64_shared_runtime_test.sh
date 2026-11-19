@@ -25,7 +25,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners owned_collections private_map_fields elf_layout_maps embed_assets descriptors system_io process_calls; do
+for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners owned_collections private_map_fields elf_layout_maps synchronous_runtime embed_assets descriptors system_io process_calls; do
 	"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh" --stdlib "$root/stdlib" \
 		--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
 		-o "$work/programme"
@@ -81,6 +81,14 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		for symbol in 'mehfn\.embedRegister' 'mehfn\.runtimeEmbedExists' 'mehfn\.runtimeEmbedIsdir' 'meh\.amd64\.embed\.read' 'meh\.amd64\.embed\.readdir'; do
 			grep -q "UND[[:space:]]*$symbol\$" "$work/symbols"
+		done
+	fi
+	if [ "$fixture" = synchronous_runtime ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
+			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
+			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
 	if [ "$fixture" = descriptors ]; then
