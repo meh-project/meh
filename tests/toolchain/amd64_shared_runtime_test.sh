@@ -25,7 +25,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners embed_assets descriptors system_io process_calls; do
+for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views crc_ranges libm synchronous_owners owned_collections embed_assets descriptors system_io process_calls; do
 	"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh" --stdlib "$root/stdlib" \
 		--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
 		-o "$work/programme"
@@ -55,9 +55,19 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = synchronous_owners ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for operation in strConcat strAppend strPrepend bytesNew bytesAppend listNew listGrow listReleaseWords listReleaseStrings listLastReference listTeardownFree fmtIntString fmtUintString; do
+		for operation in strConcat strAppend strPrepend strByte bytesNew bytesAppend bytesSlice listNew listGrow listReleaseWords listReleaseStrings listLastReference listTeardownFree fmtIntString fmtUintString; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
+	fi
+	if [ "$fixture" = owned_collections ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		for operation in mapGet mapLen mapNew mapRetain; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
+		done
+		"$reader" --dyn-syms --wide "$runtime" > "$work/symbols"
+		awk '$NF == "mehfn.mapIter" { entry = $2 }
+		     $NF == "meh.amd64.sync.mapIter" { alias = $2 }
+		     END { exit !(entry != "" && entry == alias) }' "$work/symbols"
 	fi
 	if [ "$fixture" = embed_assets ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
