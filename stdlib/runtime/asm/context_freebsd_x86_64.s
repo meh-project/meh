@@ -1,5 +1,7 @@
 .section .tbss,"awT",@nobits
 .p2align 3
+// Initial-exec TLS lets the loader assign each worker its runtime state
+// for both shared and embedded providers.
 meh_tls_state:
 	.zero 32
 
@@ -40,31 +42,36 @@ bzero:
 .globl meh_tls_worker_get
 .type meh_tls_worker_get,@function
 meh_tls_worker_get:
-	movq %fs:meh_tls_state@TPOFF, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:(%r10), %rax
 	retq
 .size meh_tls_worker_get, .-meh_tls_worker_get
 .globl meh_tls_worker_set
 .type meh_tls_worker_set,@function
 meh_tls_worker_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:(%r10)
 	retq
 .size meh_tls_worker_set, .-meh_tls_worker_set
 .globl meh_tls_coro_get
 .type meh_tls_coro_get,@function
 meh_tls_coro_get:
-	movq %fs:meh_tls_state@TPOFF+8, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:8(%r10), %rax
 	retq
 .size meh_tls_coro_get, .-meh_tls_coro_get
 .globl meh_tls_coro_set
 .type meh_tls_coro_set,@function
 meh_tls_coro_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF+8
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:8(%r10)
 	retq
 .size meh_tls_coro_set, .-meh_tls_coro_set
 .globl meh_tls_stack_limit_get
 .type meh_tls_stack_limit_get,@function
 meh_tls_stack_limit_get:
-	movq %fs:meh_tls_state@TPOFF+16, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:16(%r10), %rax
 	retq
 .size meh_tls_stack_limit_get, .-meh_tls_stack_limit_get
 .globl meh_stack_limit
@@ -75,19 +82,22 @@ meh_stack_limit:
 .globl meh_tls_stack_limit_set
 .type meh_tls_stack_limit_set,@function
 meh_tls_stack_limit_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:16(%r10)
 	retq
 .size meh_tls_stack_limit_set, .-meh_tls_stack_limit_set
 .globl meh_tls_alt_stack_get
 .type meh_tls_alt_stack_get,@function
 meh_tls_alt_stack_get:
-	movq %fs:meh_tls_state@TPOFF+24, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:24(%r10), %rax
 	retq
 .size meh_tls_alt_stack_get, .-meh_tls_alt_stack_get
 .globl meh_tls_alt_stack_set
 .type meh_tls_alt_stack_set,@function
 meh_tls_alt_stack_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF+24
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:24(%r10)
 	retq
 .size meh_tls_alt_stack_set, .-meh_tls_alt_stack_set
 
@@ -230,10 +240,12 @@ meh_native_thread_join_host:
 	pushq %r13
 	movq %rsp, %rbx
 	movq %r11, %r13
-	movq %fs:meh_tls_state@TPOFF+16, %r12
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:16(%r10), %r12
 	testq %r12, %r12
 	je 2f
-	movq %fs:meh_tls_state@TPOFF+8, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:8(%r10), %rax
 	testq %rax, %rax
 	je 3f
 	movq 8(%rax), %rax
@@ -245,12 +257,14 @@ meh_native_thread_join_host:
 	subq $128, %rax
 	andq $-16, %rax
 	movq %rax, %rsp
-	movq $0, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq $0, %fs:16(%r10)
 2:
 	callq *%r13
 	movslq %eax, %rax
 	movq %rbx, %rsp
-	movq %r12, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %r12, %fs:16(%r10)
 	popq %r13
 	popq %r12
 	popq %rbx
@@ -329,7 +343,8 @@ meh_uc_set_fp:
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
 	// The interrupted context keeps its original general registers.
-	movq %rsi, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rsi, %fs:16(%r10)
 	retq
 .globl meh_arena_assign
 meh_arena_assign:
@@ -558,7 +573,8 @@ meh_ctx_switch:
 	movq %rax, 48(%rdi)
 	movq (%rsp), %rax
 	movq %rax, 56(%rdi)
-	movq %fs:meh_tls_state@TPOFF+16, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:16(%r10), %rax
 	movq %rax, 64(%rdi)
 	movq 0(%rsi), %rbx
 	movq 8(%rsi), %rbp
@@ -569,7 +585,8 @@ meh_ctx_switch:
 	movq 48(%rsi), %rsp
 	movq 56(%rsi), %rax
 	movq 64(%rsi), %r11
-	movq %r11, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %r11, %fs:16(%r10)
 	jmp *%rax
 .size meh_ctx_switch, .-meh_ctx_switch
 .globl meh_ctx_restore
@@ -584,7 +601,8 @@ meh_ctx_restore:
 	movq 48(%rdi), %rsp
 	movq 56(%rdi), %rax
 	movq 64(%rdi), %r11
-	movq %r11, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %r11, %fs:16(%r10)
 	jmp *%rax
 .size meh_ctx_restore, .-meh_ctx_restore
 .globl meh_ctx_prepare
@@ -669,9 +687,11 @@ meh_morestack:
 	mov %rbx, -80(%rbp)
 	mov 8(%rbp), %rbx
 	mov %rbx, -72(%rbp)
-	movq %fs:meh_tls_state@TPOFF+16, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:16(%r10), %rax
 	movq %rax, -8(%rbp)
-	movq $0, %fs:meh_tls_state@TPOFF+16
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq $0, %fs:16(%r10)
 	// Keep the migration frame on the old stack, but run the policy-side
 	// migration on the per-thread emergency stack when the old arena slot is
 	// nearly exhausted.

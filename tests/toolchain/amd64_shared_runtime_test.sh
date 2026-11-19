@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: amd64_shared_runtime_test.sh COMPILER TARGET SYSROOT RUNNER}
-target=${2:?Linux amd64 target triple required}
+target=${2:?Linux or FreeBSD amd64 target triple required}
 sysroot=${3:?target sysroot required}
 runner=${4:?runner taking the executable, runtime and worker count required}
 cc=$(sh "$root/scripts/llvm-tool.sh" clang "${AMD64_HOSTED_CC:-}" "$target")
@@ -51,4 +51,4 @@ for workers in 2 4 10; do
 	fi
 done
 test ! -s "$MEH_DENIED_TOOL_LOG"
-printf 'Native Linux amd64 shared runtime passed with 2, 4 and 10 workers\n'
+printf 'Native amd64 shared runtime passed on %s with 2, 4 and 10 workers\n' "$target"
