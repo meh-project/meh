@@ -5,7 +5,7 @@ stdlib=${2:?frozen stdlib required}
 cache=${3:-}
 receipts=${4:-}
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-foreign-header.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-foreign-header.XXXXXX")
 cleanup()
 {
 	status=$?
@@ -95,7 +95,9 @@ for backend in $backends; do
    case_label="$mode-$language"
    printf '#define NATIVE_VALUE 17\n' > "$tmp/foreign/value.h"
    build "$case_label-cold" "$tmp/foreign" "$tmp/foreign-$case_label" 17 no
-   build "$case_label-unchanged" "$tmp/foreign" "$tmp/foreign-$case_label" 17 no
+   warm=no
+   if [ "$backend" = native ] && [ "$language" = c ]; then warm=yes; fi
+   build "$case_label-unchanged" "$tmp/foreign" "$tmp/foreign-$case_label" 17 "$warm"
    printf '#define NATIVE_VALUE 29\n' > "$tmp/foreign/value.h"
    build "$case_label-header" "$tmp/foreign" "$tmp/foreign-$case_label" 29 no
    printf '#define NATIVE_VALUE 17\n' > "$tmp/library/value.h"
@@ -111,4 +113,4 @@ for backend in $backends; do
  done
 done
 shasum -a 256 -c "$tmp/frozen.sha256" > "$tmp/frozen.verify.log"
-printf 'Darwin foreign header cache: foreign inputs rebuild; pure Meh reuses cache (%s; %s)\n' "$backends" "$languages"
+printf 'Darwin foreign header cache: unchanged supported builds reuse cache and header changes rebuild (%s; %s)\n' "$backends" "$languages"
