@@ -1,0 +1,120 @@
+@mod mehc
+@inc amd64
+@inc compiler
+@inc syntax
+
+extend class AMD64ScalarModule
+{
+	// Checked map construction is the only way to install callbacks in this
+	// executable. Raw memory and native calls can escape that guarantee.
+	fn verifyClosedMapOrigins() bool
+	{
+		for f=self.order
+		{
+			if f.provider=="" and f.node!=nil and (f.sig.unsafe or self.openMapSource(f.node)) { ret false }
+		}
+		ret true
+	}
+
+	fn openMapSource(n:syntax.Node) bool
+	{
+		types=self.analyser.scalarExpressionTypes
+		if types.RawCall(n) { ret true }
+		if n.kind==syntax.N.Call or n.kind==syntax.N.MemberCall
+		{
+			sig=self.analyser.functions[types.CallTarget(n)]
+			if sig!=nil and sig.isExtern { ret true }
+		}
+		for child=n.parts { if self.openMapSource(child) { ret true } }
+		for child=n.extra { if self.openMapSource(child) { ret true } }
+		for child=n.more { if self.openMapSource(child) { ret true } }
+		for child=n.tail { if self.openMapSource(child) { ret true } }
+		ret false
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn typedMapRelease(n:syntax.Node,t:compiler.SType) AMD64ScalarFunction
+	{
+		key="$map.release."+t.name
+		f=self.module.functions[key]; if f!=nil { ret f }
+		sig=new compiler.FnSig; sig.params=[new compiler.SType(compiler.TK.UInt,64,"")]
+		f=self.scalarProvider(n,key,"mapReleaseTyped","meh.map.release."+len(self.module.order).str(),sig)
+		if f!=nil { f.heapType=t }
+		ret f
+	}
+
+	fn lowerTypedMapRelease(f:AMD64ScalarFunction,fallback:bool)
+	{
+		n=f.node; shape=self.mapShape(n,f.heapType); if shape==nil { ret }
+		self.heapProviderFrame()
+		homes=int64(8); if fallback { homes=2 }
+		self.homeCount=homes; self.maximumWords=homes
+		self.minimalImmediate(amd64.SUBImm,4,homes*8); self.home(amd64.MOVStore,1,7)
+		self.prologueEnd=len(self.operations)
+		if fallback
+		{
+			start=len(self.operations); self.home(amd64.MOVLoad,1,7)
+			if self.heapCall(n,self.stringProvider(n,"mapRelease",1,false),uint64(1)<<7,start)==nil { ret }
+			self.mapCallbacks(n,shape,f.calls[len(f.calls)-1].stackBytes+16)
+		}
+		else { self.emitTypedMapTeardown(n,shape) }
+		f.stackBytes=8+8*self.maximumWords
+		self.finish()
+	}
+
+	fn emitTypedMapTeardown(n:syntax.Node,shape:AMD64MapShape)
+	{
+		keyDrop=self.mapElementRelease(n,shape.key); valueDrop=self.mapElementRelease(n,shape.value)
+		if self.error!="" { ret }
+		done=self.label(); invalid=self.label()
+		self.home(amd64.MOVLoad,1,11)
+		self.registers(amd64.TESTReg,11,11); self.branch(amd64.Jcc,4,done)
+		// Prove that this map still uses its original constructor callbacks
+		// before decrementing its reference count or releasing any payload.
+		for lane,drop=[keyDrop,valueDrop]
+		{
+			self.listMemory(amd64.MOVLoad,11,72+8*lane,0)
+			if drop==nil { self.immediate(10,0) }
+			else { self.stringAddress(self.module.symbol(drop),10) }
+			self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,5,invalid)
+		}
+		arguments=len(self.operations); self.home(amd64.MOVLoad,1,7)
+		self.heapCall(n,self.stringProvider(n,"mapLastReference",1,true),uint64(1)<<7,arguments)
+		self.normaliseBoolean(0); self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,done)
+		// Snapshot capacity, storage and strides in heap/scalar homes.
+		self.home(amd64.MOVLoad,1,11)
+		for i,offset=[int64(40),48,56,64,8,16]
+		{ self.listMemory(amd64.MOVLoad,11,offset,0); self.home(amd64.MOVStore,i+2,0) }
+		if keyDrop!=nil or valueDrop!=nil
+		{
+			loop=self.label(); next=self.label(); finish=self.label()
+			self.immediate(0,0); self.home(amd64.MOVStore,8,0)
+			self.mark(loop)
+			self.home(amd64.MOVLoad,8,0); self.home(amd64.MOVLoad,2,10)
+			self.registers(amd64.CMPReg,0,10); self.branch(amd64.Jcc,3,finish)
+			self.home(amd64.MOVLoad,3,11)
+			for shift=0; shift<3; shift+=1 { self.registers(amd64.ADDReg,0,0) }
+			self.registers(amd64.ADDReg,11,0); self.listMemory(amd64.MOVLoad,11,0,0)
+			self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,next)
+			self.minimalImmediate(amd64.CMPImm,0,-1); self.branch(amd64.Jcc,4,next)
+			for lane,drop=[keyDrop,valueDrop]
+			{
+				if drop==nil { continue }
+				arguments=len(self.operations)
+				self.home(amd64.MOVLoad,8,0); self.home(amd64.MOVLoad,6+lane,10)
+				self.registers(amd64.IMULReg,10,0); self.home(amd64.MOVLoad,4+lane,7)
+				self.registers(amd64.ADDReg,7,10); self.heapCall(n,drop,uint64(1)<<7,arguments)
+			}
+			self.mark(next); self.home(amd64.MOVLoad,8,0)
+			self.minimalImmediate(amd64.ADDImm,0,1); self.home(amd64.MOVStore,8,0)
+			self.branch(amd64.JMP,0,loop); self.mark(finish)
+		}
+		arguments=len(self.operations)
+		for i,reg=[int64(7),6,2,1] { slot=int64(1); if i>0 { slot=i+2 }; self.home(amd64.MOVLoad,slot,reg) }
+		self.heapCall(n,self.stringProvider(n,"mapTeardownFree",4,false),(uint64(1)<<7)|(uint64(1)<<6)|(uint64(1)<<2)|(uint64(1)<<1),arguments)
+		self.branch(amd64.JMP,0,done)
+		self.mark(invalid); self.simple(amd64.UD2); self.mark(done)
+	}
+}

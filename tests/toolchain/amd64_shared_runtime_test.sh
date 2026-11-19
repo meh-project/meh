@@ -61,7 +61,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = owned_collections ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for operation in mapGet mapLen mapNew mapRetain; do
+		for operation in mapGet mapLen mapNew mapRetain mapLastReference mapTeardownFree; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 		"$reader" --dyn-syms --wide "$runtime" > "$work/symbols"
