@@ -17,24 +17,29 @@ extend class AMD64ScalarModule
 {
 	fn validateCoroutineValues() bool
 	{
-		if !self.coroutineCalls { self.skipSynchronousClassFrames(new(map[string]bool)); ret true }
+		if !self.coroutineCalls { self.skipSynchronousCancellationFrames(new(map[string]bool)); ret true }
 		suspends=self.cancellationSuspension(false,new(map[string]string))
-		self.skipSynchronousClassFrames(suspends)
+		self.skipSynchronousCancellationFrames(suspends)
 		for f=self.order
 		{
 			if f.provider!="" or f.sig.module=="runtime" or !suspends[f.key] { continue }
 			supported=true
-			for index,t=f.sig.params
-			{
-				// The active deallocation owns self until its finish callback
-				// runs, even when user deinit has parked.
-				if !amd64LeafType(t) and !self.suspendingClassReceiver(f,index) { supported=false }
-			}
+			for index,_=f.sig.params { if !self.coroutineParameter(f,index) { supported=false } }
 			for t=f.sig.results { if !amd64LeafType(t) { supported=false } }
 			if !supported or !self.coroutineScalarNodes(f.node)
 			{ self.error=f.node.source+":"+f.node.line.str()+":1: error: amd64-native: coroutine owned frames and deferred cleanup require cancellation lowering"; ret false }
 		}
 		ret true
+	}
+
+	fn coroutineParameter(f:AMD64ScalarFunction,index:int64) bool
+	{
+		t=f.sig.params[index]
+		if amd64LeafType(t) { ret true }
+		if !self.cancellationFrames or f.sig.ownership=="manual" { ret false }
+		// The active deallocation owns borrowed self until its finish callback.
+		if self.suspendingClassReceiver(f,index) { ret true }
+		ret t.ownership=="" and (t.kind==compiler.TK.Str or (t.kind==compiler.TK.Struct and self.coroutineLocalOwnerType(t)))
 	}
 
 	fn suspendingClassReceiver(f:AMD64ScalarFunction,index:int64) bool
@@ -45,6 +50,7 @@ extend class AMD64ScalarModule
 
 	fn coroutineScalarNodes(n:syntax.Node) bool
 	{
+		if n.kind==syntax.N.Param { ret true } // The function signature checked the incoming values.
 		if n.kind==syntax.N.Lambda or n.kind==syntax.N.Defer { ret false }
 		if self.cancellationFrames and n.kind==syntax.N.Send and len(n.parts)==2 and self.channelHasStringPayload(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.parts[1]) }
@@ -75,11 +81,37 @@ extend class AMD64ScalarModule
 		// Until temporary owners have tables too, none of their operands may
 		// suspend or call user code while that extra reference is live.
 		if (n.kind==syntax.N.Call or n.kind==syntax.N.MemberCall or n.kind==syntax.N.Binary or n.kind==syntax.N.Index) and self.coroutineOwnerName(n)
-		{ ret self.coroutineOwnerExpression(n) }
+		{ ret self.coroutineOwnerExpression(n) or self.coroutineOwnerCall(n) }
 		for child=n.parts { if !self.coroutineScalarNodes(child) { ret false } }
 		for child=n.extra { if !self.coroutineScalarNodes(child) { ret false } }
 		for child=n.more { if !self.coroutineScalarNodes(child) { ret false } }
 		for child=n.tail { if !self.coroutineScalarNodes(child) { ret false } }
+		ret true
+	}
+
+	// Argument staging has no cancellation table. A declared call can hand
+	// its retained arguments to the callee only if evaluating the remaining
+	// operands cannot park or change the bindings used by the call.
+	fn coroutineOwnerCall(n:syntax.Node) bool
+	{
+		if n.kind!=syntax.N.Call or !self.cancellationFrames { ret false }
+		types=self.analyser.scalarExpressionTypes
+		if types.MethodCall(n) or types.Callable(n)!=nil or types.RawCall(n) { ret false }
+		name=types.CallTarget(n); sig=self.analyser.functions[name]
+		if sig==nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol!="" { ret false }
+		callee=self.functions[amd64SourceFunctionKey(name,sig.module)]
+		if callee==nil or callee.provider!="" or callee.sig.module=="runtime" or len(n.parts)!=len(callee.sig.params) { ret false }
+		for t=callee.sig.results { if !amd64LeafType(t) { ret false } }
+		for index,arg=n.parts
+		{
+			t=callee.sig.params[index]
+			if !self.coroutineParameter(callee,index) or self.suspendingClassReceiver(callee,index) { ret false }
+			if amd64LeafType(t)
+			{
+				if arg.kind!=syntax.N.Name and arg.kind!=syntax.N.IntLit and arg.kind!=syntax.N.BoolLit and arg.kind!=syntax.N.FloatLit { ret false }
+			}
+			else if arg.kind!=syntax.N.Name or arg.boundGlobal!="" or types.Binding(arg)==nil { ret false }
+		}
 		ret true
 	}
 
