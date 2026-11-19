@@ -21,6 +21,10 @@ Lmeh_native_host_int:
 	addq $8, %rsp
 	movslq %eax, %rax
 	retq
+.globl _meh_native_math_host
+_meh_native_math_host:
+	movq %rdi, %r11
+	jmp Lmeh_native_host_call
 .globl _meh_native_sha256_host
 _meh_native_sha256_host:
 	movq _CC_SHA256@GOTPCREL(%rip), %r11
@@ -38,6 +42,10 @@ Lmeh_native_host_call:
 	pushq %rsi
 	pushq %rdx
 	pushq %rcx
+	// The same bridge forwards two double lanes for libm calls.
+	subq $32, %rsp
+	movups %xmm0, (%rsp)
+	movups %xmm1, 16(%rsp)
 	callq _meh_tls_coro_get
 	testq %rax, %rax
 	je 2f
@@ -47,6 +55,9 @@ Lmeh_native_host_call:
 	movq 48(%rax), %rax
 	testq %rax, %rax
 	je 2f
+	movups (%rsp), %xmm0
+	movups 16(%rsp), %xmm1
+	addq $32, %rsp
 	popq %rcx
 	popq %rdx
 	popq %rsi

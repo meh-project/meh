@@ -262,6 +262,10 @@ meh_native_dladdr_host:
 meh_native_flock_host:
 	movq flock@GOTPCREL(%rip), %r11
 	jmp .Lmeh_native_host_call
+.globl meh_native_math_host
+meh_native_math_host:
+	movq %rdi, %r11
+	jmp .Lmeh_native_host_call
 .globl meh_native_thread_join
 .globl meh_native_thread_join_host
 meh_native_thread_join:
