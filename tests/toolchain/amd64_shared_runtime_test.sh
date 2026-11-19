@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_shared_runtime_test.sh COMPILER TARGET SYSROOT RUNNER}
+target=${2:?Linux amd64 target triple required}
+sysroot=${3:?target sysroot required}
+runner=${4:?runner taking the executable, runtime and worker count required}
+cc=$(sh "$root/scripts/llvm-tool.sh" clang "${AMD64_HOSTED_CC:-}" "$target")
+linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${AMD64_HOSTED_LD:-}" "$target")
+reader=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf "${AMD64_HOSTED_READELF:-}" "$target")
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-shared.XXXXXX")
+cleanup() {
+	status=$?
+	if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'amd64 shared runtime test artefacts: %s\n' "$work" >&2; fi
+}
+trap cleanup EXIT
+mkdir -p "$work/deny/bin"
+cat > "$work/deny/bin/blocked" <<'SH'
+#!/bin/sh
+printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
+exit 97
+SH
+chmod +x "$work/deny/bin/blocked"
+for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s blocked "$work/deny/bin/$tool"; done
+export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
+export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
+export PATH="$work/deny/bin:$PATH"
+"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/string_channels/main.meh" --stdlib "$root/stdlib" \
+	--target "$target" --runtime full --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
+	-o "$work/programme"
+runtime=$(find "$work" -type f -name libmeh_runtime_full.so)
+test -f "$runtime"
+"$reader" -d "$work/programme" "$runtime" > "$work/dependencies"
+grep -q 'NEEDED.*\[libmeh_runtime_full.so\]' "$work/dependencies"
+grep -q 'SONAME.*\[libmeh_runtime_full.so\]' "$work/dependencies"
+if grep -q TEXTREL "$work/dependencies"; then
+	printf 'Unexpected text relocations in native amd64 shared runtime build\n' >&2
+	exit 1
+fi
+"$compiler" lib abi "$runtime" > "$work/abi.json"
+grep -q '"runtimeOwnership":"embedded"' "$work/abi.json"
+for workers in 2 4 10; do
+	# The runner forwards guest stdout, stderr and exit status.
+	status=0
+	"$runner" "$work/programme" "$runtime" "$workers" > "$work/stdout" 2> "$work/stderr" || status=$?
+	if [ "$status" != 0 ] || [ "$(cat "$work/stdout")" != "workers $workers" ] ||
+		[ "$(cat "$work/stderr")" != 'meh leak report: 0 object(s) never freed (0 bytes total)' ]; then
+		printf 'Native amd64 shared runtime failed with %s workers (exit %s)\n' "$workers" "$status" >&2
+		cat "$work/stdout" "$work/stderr" >&2
+		exit 1
+	fi
+done
+test ! -s "$MEH_DENIED_TOOL_LOG"
+printf 'Native Linux amd64 shared runtime passed with 2, 4 and 10 workers\n'

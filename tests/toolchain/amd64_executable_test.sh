@@ -103,7 +103,7 @@ reject 'module global requires a constant scalar initialiser'
 printf 'fn recurse() int64 { ret recurse() }\nfn main() int64 { ret recurse() }\n' > "$work/reject.meh"
 reject 'recursive calls require runtime stack growth'
 printf 'fn main() {}\n' > "$work/reject.meh"
-reject 'native hosted executables require --static-runtime --static-stdlib' --runtime=full
+reject 'native hosted executables require --static-stdlib' --runtime=full
 reject 'a shared standard library requires a shared Meh runtime' --static-runtime
 for option in '--static-stdlib' '--linker=/missing' '--shared-runtime=external'; do
 	reject 'executables currently require Linux scalar code' "$option"
@@ -258,7 +258,7 @@ RUBY
 	run "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --force -o "$work/stripped"
 	run /usr/bin/arch -x86_64 "$work/stripped"
 	if "$compiler" build "$work/cases/void.meh" --stdlib "$stdlib" --target darwin/amd64 --runtime full -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
-	grep -Fq 'native hosted executables require --static-runtime --static-stdlib' "$work/reject.log"
+	grep -Fq 'native hosted executables require --static-stdlib' "$work/reject.log"
 	cmp "$work/expected" "$work/rejected"
 	printf 'extern fn managed_argument(value:string)\nfn main() { managed_argument("value") }\n' > "$work/cases/managed.meh"
 	if "$compiler" build "$work/cases/managed.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
