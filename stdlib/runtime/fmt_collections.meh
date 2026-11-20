@@ -1,0 +1,220 @@
+@mod runtime
+
+// fmtMapType splits map:key:value descriptors produced by the compiler.
+fn fmtMapType(descriptor:string) string, string
+{
+	first = fmtIndex(descriptor, 58)
+	if first < 0 { ret "", "" }
+	second = fmtIndex(str(strbytes(descriptor), first + 1, len(descriptor) - first - 1), 58)
+	if second < 0 { ret "", "" }
+	second = second + first + 1
+	ret str(strbytes(descriptor), first + 1, second - first - 1), str(strbytes(descriptor), second + 1, len(descriptor) - second - 1)
+}
+
+fn fmtEmitMapValue(out:[]byte, slot:uint64, typeName:string, s:FmtSpec)
+{
+	if typeName == "string" or typeName == "error"
+	{
+		// The map owns this slot. Retain the local before its cleanup runs.
+		value:string = rawLoad(slot, uint64(0))
+		fmtEmitQuotedString(out, value)
+	}
+	else if typeName == "bool"
+	{
+		if rawLoad64(slot, 0) != 0 { fmtEmitString(out, "true", s) }
+		else { fmtEmitString(out, "false", s) }
+	}
+	else if typeName == "float32" or typeName == "float64" or typeName == "float"
+	{
+		// Both float widths occupy a widened double slot in collections.
+		value:float64 = rawLoad(slot, uint64(0))
+		fmtEmitFloat(out, value, s)
+	}
+	else if hasPrefix(typeName, "uint") or typeName == "byte"
+	{
+		fmtEmitUint(out, uint(rawLoad64(slot, 0)), s)
+	}
+	else if hasPrefix(typeName, "int")
+	{
+		fmtEmitInt(out, rawLoad64(slot, 0), s)
+	}
+	else if hasPrefix(typeName, "list:")
+	{
+		fmtEmitList(out, rawLoadPtr(slot, 0), str(strbytes(typeName), 5, len(typeName) - 5), s)
+	}
+	else
+	{
+		fmtEmitString(out, "<unformattable>", s)
+	}
+}
+
+fn fmtMapKey(slot:uint64, typeName:string, s:FmtSpec) string
+{
+	out = new([]byte)
+	if typeName == "string"
+	{
+		value:string = rawLoad(slot, uint64(0))
+		fmtEmitQuotedString(out, value)
+	}
+	else if typeName == "bool"
+	{
+		if rawLoad64(slot, 0) != 0 { appendStr(out, "true") }
+		else { appendStr(out, "false") }
+	}
+	else if typeName == "float32" or typeName == "float64" or typeName == "float"
+	{
+		fmtEmitMapValue(out, slot, typeName, s)
+	}
+	else if hasPrefix(typeName, "uint") or typeName == "byte" { fmtEmitUint(out, uint(rawLoad64(slot, 0)), s) }
+	else { fmtEmitInt(out, rawLoad64(slot, 0), s) }
+	ret str(out, 0, len(out))
+}
+
+fn fmtMapValue(slot:uint64, typeName:string, s:FmtSpec) string
+{
+	out = new([]byte)
+	fmtEmitMapValue(out, slot, typeName, s)
+	ret str(out, 0, len(out))
+}
+
+// fmtEmitMap renders entries in lexical order of their rendered key. This
+// makes output independent of the hash table layout and therefore suitable for
+// logs, tests and the default {} formatter.
+fn fmtEmitMap(out:[]byte, addr:uint64, descriptor:string, s:FmtSpec)
+{
+	append(out, 123)
+	if addr == 0
+	{
+		append(out, 125)
+		ret
+	}
+	keyType, valueType = fmtMapType(descriptor)
+	if keyType == "" or valueType == ""
+	{
+		fmtEmitString(out, "<unformattable>", s)
+		append(out, 125)
+		ret
+	}
+	keySize = rawLoad64(addr, 8)
+	valueSize = rawLoad64(addr, 16)
+	cursor = rawAlloc(8)
+	rawStore64(cursor, 0, 0)
+	key = rawAlloc(uint(keySize))
+	value = rawAlloc(uint(valueSize))
+	entries = new([]string)
+	for mapIter(addr, cursor, key, value) != 0
+	{
+		entry = fmtMapKey(key, keyType, s) + ": " + fmtMapValue(value, valueType, s)
+		append(entries, entry)
+	}
+	rawFree(cursor)
+	rawFree(key)
+	rawFree(value)
+	for i = 1; i < len(entries); i += 1
+	{
+		item = entries[i]
+		j = i - 1
+		for j >= 0 and entries[j] > item
+		{
+			entries[j + 1] = entries[j]
+			j = j - 1
+		}
+		entries[j + 1] = item
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		if i > 0 { append(out, 44); append(out, 32) }
+		appendStr(out, entries[i])
+	}
+	append(out, 125)
+}
+
+// fmtEmitQuotedString renders a string as a quoted list element. The escape
+// set is deliberately the same small, readable set accepted by Meh literals.
+fn fmtEmitQuotedString(out:[]byte, value:string)
+{
+	append(out, 34)
+	bs = strbytes(value)
+	for i = 0; i < len(bs); i += 1
+	{
+		b = int(bs[i])
+		if b == 92 { append(out, 92); append(out, 92) }
+		else if b == 34 { append(out, 92); append(out, 34) }
+		else if b == 10 { append(out, 92); append(out, 110) }
+		else if b == 13 { append(out, 92); append(out, 114) }
+		else if b == 9 { append(out, 92); append(out, 116) }
+		else { append(out, bs[i]) }
+	}
+	append(out, 34)
+}
+
+// fmtEmitList renders the homogeneous list at addr. The descriptor is the
+// encoded element type (for example string, int64 or list:string). Lists are
+// passed as raw addresses so the renderer can recurse without taking or
+// releasing an additional reference.
+fn fmtEmitList(out:[]byte, addr:uint64, elementType:string, s:FmtSpec)
+{
+	append(out, 91)
+	if addr == 0
+	{
+		append(out, 93)
+		ret
+	}
+	length = rawLoad64(addr, 8)
+	items = rawLoadPtr(addr, 24)
+	if elementType == "string"
+	{
+		listRetain(addr)
+		values:[]string = rawWrap(addr)
+		for i = 0; i < length; i += 1
+		{
+			if i > 0 { append(out, 44); append(out, 32) }
+			fmtEmitQuotedString(out, values[i])
+		}
+		append(out, 93)
+		ret
+	}
+	if elementType == "float64" or elementType == "float32" or elementType == "float"
+	{
+		listRetain(addr)
+		values:[]float64 = rawWrap(addr)
+		for i = 0; i < length; i += 1
+		{
+			if i > 0 { append(out, 44); append(out, 32) }
+			fmtEmitFloat(out, values[i], s)
+		}
+		append(out, 93)
+		ret
+	}
+	for i = 0; i < length; i += 1
+	{
+		if i > 0 { append(out, 44); append(out, 32) }
+		if elementType == "bool"
+		{
+			if rawLoad64(items, i * 8) != 0 { fmtEmitString(out, "true", s) }
+			else { fmtEmitString(out, "false", s) }
+		}
+		else if elementType == "uint8" or elementType == "byte"
+		{
+			fmtEmitUint(out, uint(rawLoad8(items, i)), s)
+		}
+		else if hasPrefix(elementType, "uint")
+		{
+			fmtEmitUint(out, uint(rawLoad64(items, i * 8)), s)
+		}
+		else if hasPrefix(elementType, "int")
+		{
+			fmtEmitInt(out, rawLoad64(items, i * 8), s)
+		}
+		else if hasPrefix(elementType, "list:")
+		{
+			child = str(strbytes(elementType), 5, len(elementType) - 5)
+			fmtEmitList(out, rawLoadPtr(items, i * 8), child, s)
+		}
+		else
+		{
+			fmtEmitString(out, "<unformattable>", s)
+		}
+	}
+	append(out, 93)
+}
