@@ -6,12 +6,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
-## Standard library organisation
-
-- Separate the remaining runtime scheduler responsibilities.
-- Review net, Mach-O linking, gzip, deflate and crypto for mixed responsibilities,
-  clearer dispatch and readable lookup tables.
-
 ## Memory tracing
 
 - Validate tracing on Linux amd64. Resolve the LLVM full-runtime concurrent
