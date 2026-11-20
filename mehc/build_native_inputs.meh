@@ -1,0 +1,317 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc object
+@inc syntax
+
+fn assemblyTextExportedSymbols(content:string) []string
+{
+	out = new([]string)
+	for line = strings.Split(content, "\n")
+	{
+		line = strings.Trim(line)
+		prefix = ""
+		if syntax.StrHasPrefix(line, ".globl ") { prefix = ".globl " }
+		else if syntax.StrHasPrefix(line, ".global ") { prefix = ".global " }
+		else if syntax.StrHasPrefix(line, ".weak ") { prefix = ".weak " }
+		if len(prefix) == 0 { continue }
+		symbol = strings.Trim(strings.Substring(line, len(prefix), len(line) - len(prefix)))
+		// Directives have one symbol; discard an accidental trailing comment.
+		at = strings.IndexOf(symbol, " ")
+		if at >= 0 { symbol = strings.Substring(symbol, 0, at) }
+		at = strings.IndexOf(symbol, "\t")
+		if at >= 0 { symbol = strings.Substring(symbol, 0, at) }
+		if syntax.StrHasPrefix(symbol, "_") { symbol = strings.Substring(symbol, 1, len(symbol) - 1) }
+		if len(symbol) > 0 { append(out, symbol) }
+	}
+	ret out
+}
+
+fn hasObjectiveCSource(assembly:[]compiler.AssemblyDirective) bool
+{
+	for asset = assembly
+	{
+		if asset.kind == "objc" or asset.kind == "objcpp" { ret true }
+	}
+	ret false
+}
+
+// buildNeedsNativeBridge reports whether this build has actual native input.
+// Runtime extern declarations alone do not expose the public bridge ABI.
+fn buildNeedsNativeBridge(assembly:[]compiler.AssemblyDirective) bool
+{
+	for asset = assembly
+	{
+		if asset.kind == "c" or asset.kind == "cpp" or asset.kind == "objc" or asset.kind == "objcpp" { ret true }
+	}
+	ret false
+}
+
+// runtimeAssemblyRoots collects identifiers crossing the LLVM/runtime
+// assembly boundary. They receive the same deterministic short names in both
+// inputs, while user assembly and the public C bridge remain untouched.
+fn runtimeAssemblyRoots(assembly:[]compiler.AssemblyDirective) map[string]bool
+{
+	roots = new(map[string]bool)
+	for asset = assembly
+	{
+		if !strings.Contains(asset.path, "/runtime/asm/") or strings.Contains(asset.path, "/bridge_alias_") { continue }
+		content, err = assemblyAssetText(asset)
+		if err != nil { continue }
+		for name, _ = assemblyTextIdentifiers(content)
+		{
+			if name == "strlen" or name == "bzero" { continue }
+			roots[name] = true
+			if syntax.StrHasPrefix(name, "meh") or syntax.StrHasPrefix(name, "var.") or syntax.StrHasPrefix(name, "mehfn.") { roots["defined:" + name] = true }
+		}
+	}
+	ret roots
+}
+
+fn renamedRuntimeSymbol(symbol:string, nativeNames:map[string]string) string
+{
+	renamed, present = nativeNames["@" + symbol]
+	if !present or len(renamed) < 2 { ret symbol }
+	ret strings.Substring(renamed, 1, len(renamed) - 1)
+}
+
+// runtimeAssemblyRenameMap keeps only names which deliberately cross between
+// generated LLVM and Meh runtime assembly. Other anonymous LLVM identifiers
+// can happen to resemble assembly tokens, but must never rewrite them.
+fn runtimeAssemblyRenameMap(names:map[string]string, roots:map[string]bool) map[string]string
+{
+	out = new(map[string]string)
+	for original, anonymous = names
+	{
+		if len(original) < 2 { continue }
+		symbol = strings.Substring(original, 1, len(original) - 1)
+		if roots["defined:" + symbol] { out[original] = anonymous }
+	}
+	ret out
+}
+
+// pruneRuntimeAssembly selects runtime objects from the generated object's
+// unresolved native symbols. Plain @asm/@impl assets supplied by a project
+// stay unconditional: only stdlib/runtime assembly is demand-driven.
+fn pruneRuntimeAssembly(assembly:[]compiler.AssemblyDirective, objPaths:[]string, needsBridge:bool, nativeNames:map[string]string) []compiler.AssemblyDirective
+{
+	undefined = new(map[string]bool)
+	for objPath = objPaths
+	{
+		symbols, symbolsOK = objectUndefinedSymbols(objPath)
+		if !symbolsOK { ret assembly }
+		for symbol, _ = symbols { undefined[symbol] = true }
+	}
+	ret selectRuntimeAssembly(assembly, undefined, needsBridge, nativeNames)
+}
+
+// withoutRuntimeAssembly keeps the native runtime implementation in the
+// external runtime dylib. Project-owned assembly remains part of the image.
+fn withoutRuntimeAssembly(assembly:[]compiler.AssemblyDirective) []compiler.AssemblyDirective
+{
+	out = new([]compiler.AssemblyDirective)
+	for asset = assembly
+	{
+		if !strings.Contains(asset.path, "/runtime/asm/") { append(out, asset) }
+	}
+	ret out
+}
+
+// removeNativeArtifacts removes compiled native objects and the bridge
+// directory after linking (success or failure).
+fn removeNativeArtifacts(cObjects:[]string, cppObjects:[]string, assemblyObjects:[]string, bridgeDir:string)
+{
+	for i = 0; i < len(cObjects); i += 1
+	{
+		os.Remove(cObjects[i])
+	}
+	for i = 0; i < len(cppObjects); i += 1
+	{
+		os.Remove(cppObjects[i])
+	}
+	for i = 0; i < len(assemblyObjects); i += 1
+	{
+		os.Remove(assemblyObjects[i])
+	}
+	if len(bridgeDir) > 0
+	{
+		os.Remove(bridgeDir + "/meh_bridge.h")
+		os.Remove(bridgeDir)
+	}
+}
+
+// buildLibraryNativeObjects compiles the native objects needed by an archive.
+// Runtime assembly is selected from the generated object's undefined symbols;
+// command-owned C wrappers are explicit BuildOptions inputs.
+fn buildLibraryNativeObjects(o:BuildOptions, triple:string, tmp:string, seed:int64,
+	objPaths:[]string, assembly:[]compiler.AssemblyDirective, bridge:string) []string, bool
+{
+	undefined = new(map[string]bool)
+	for objPath = objPaths
+	{
+		one, symbolsOK = objectUndefinedSymbols(objPath)
+		if !symbolsOK
+		{
+			diagnosticMessage("error: could not inspect native library dependencies")
+			ret new([]string), false
+		}
+		for symbol, _ = one { undefined[symbol] = true }
+	}
+	selected = new([]compiler.AssemblyDirective)
+	for asset = assembly
+	{
+		if asset.kind != "asm"
+		{
+			append(selected, asset)
+			continue
+		}
+		needed = o.libraryWholeObject and strings.Contains(asset.path, "/runtime/asm/")
+		if !needed { needed = !strings.Contains(asset.path, "/runtime/asm/") }
+		for symbol = assemblyAssetExportedSymbols(asset) { if undefined[symbol] { needed = true } }
+		if !needed { continue }
+		duplicate = false
+		for existing = selected { if existing.path == asset.path { duplicate = true } }
+		if !duplicate { append(selected, asset) }
+	}
+	ret buildSelectedNativeObjects(o,triple,tmp,seed,selected,bridge)
+}
+
+fn buildSelectedNativeObjects(o:BuildOptions, triple:string, tmp:string, seed:int64,
+	selected:[]compiler.AssemblyDirective, bridge:string) []string, bool
+{
+	jobs = new([]NativeCompileJob)
+	compiledSources = new(map[string]bool)
+	bridgeDir = ""
+	if len(bridge) > 0
+	{
+		bridgeDir = tmp + "/bridge"
+		if os.Mkdirall(bridgeDir, 0o755) != nil or os.Writefile(bridgeDir + "/meh_bridge.h", bridge) != nil
+		{
+			diagnosticMessage("error: writing the bridge header failed")
+			ret new([]string), false
+		}
+	}
+	for asset = selected
+	{
+		path = canonicalPath(asset.path)
+		if compiledSources[path] { continue }
+		compiledSources[path] = true
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = asset.path
+		job.kind = asset.kind
+		job.output = tmp + "/mehc-lib-native-" + intToStr(seed) + "-" + job.index.str() + ".o"
+		if asset.kind == "asm"
+		{
+			job.args = nativeAssemblyArguments(o, triple)
+		}
+		else
+		{
+			job.args = new([]string)
+			append(job.args, nativeCompiler(o, asset.kind == "cpp" or asset.kind == "objcpp"))
+			append(job.args, "-x")
+			if asset.kind == "cpp" { append(job.args, "c++") }
+			else if asset.kind == "objcpp" { append(job.args, "objective-c++") }
+			else if asset.kind == "objc" { append(job.args, "objective-c") }
+			else { append(job.args, "c") }
+			append(job.args, "-c"); append(job.args, "-O2"); append(job.args, "-fPIC")
+			if len(bridgeDir) > 0 { append(job.args, "-I" + bridgeDir) }
+		}
+		if asset.kind != "asm" or !usesDirectDarwinLink(o)
+		{
+			if len(triple) > 0 and !nativeHostedAMD64Tools(o,triple) and !nativeARM64HostBlock(o, triple)
+			{ append(job.args, "--target=" + triple) }
+			for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		}
+		if asset.kind != "asm" { append(job.args, "-I" + dirOf(asset.path)) }
+		argumentSource = job.source
+		if asset.kind == "asm" and asset.captured
+		{
+			owned, writeError = materializeAssemblyText(asset.capturedText, tmp, seed, job.index)
+			if writeError != nil { diagnosticMessage("error: materialising runtime assembly failed: " + writeError.str()); ret new([]string), false }
+			argumentSource = owned
+		}
+		append(job.args, argumentSource)
+		append(job.args, "-o")
+		append(job.args, job.output)
+		printVerbose(o, job.args)
+		append(jobs, job)
+	}
+	for source = o.libraryNativeSources
+	{
+		path = canonicalPath(source)
+		if compiledSources[path] { continue }
+		compiledSources[path] = true
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = source
+		job.kind = "c"
+		job.output = tmp + "/mehc-lib-native-" + intToStr(seed) + "-" + job.index.str() + ".o"
+		job.args = [nativeCompiler(o, false), "-x", "c", "-c", "-O2", "-fPIC", "-I" + dirOf(source)]
+		if len(triple) > 0 { append(job.args, "--target=" + triple) }
+		for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		for flag = targetLibraryArgs(o.sysroot) { append(job.args, flag) }
+		append(job.args, job.source)
+		append(job.args, "-o")
+		append(job.args, job.output)
+		printVerbose(o, job.args)
+		append(jobs, job)
+	}
+	results = compileNativeJobs(jobs)
+	if nativeCompileFailed(results, o)
+	{
+		for job = jobs { os.Remove(job.output) }
+		ret new([]string), false
+	}
+	out = new([]string)
+	for job = jobs { append(out, job.output) }
+	ret out, true
+}
+
+// objectsRequireThreadSanitizer ignores declarations eliminated by codegen.
+fn objectsRequireThreadSanitizer(paths:[]string) bool
+{
+	for path = paths
+	{
+		symbols, ok = objectUndefinedSymbols(path)
+		if !ok
+		{
+			diagnosticMessage("error: could not inspect sanitizer references in " + path)
+			diagnosticExit(1)
+		}
+		for symbol, present = symbols
+		{
+			// objectUndefinedSymbols removes only Darwin’s ABI prefix.
+			if present and syntax.StrHasPrefix(symbol, "__tsan_") { ret true }
+		}
+	}
+	ret false
+}
+
+// objectUndefinedSymbols returns normalised undefined names from a native
+// object. Darwin's leading underscore is removed to match @asm declarations.
+fn objectUndefinedSymbols(path:string) map[string]bool, bool
+{
+	out = new(map[string]bool)
+	data, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+	if readError != nil
+	{
+		diagnosticMessage("error: could not read object " + path + ": " + readError.str())
+		ret out, false
+	}
+	parsed, parseError = object.Parse(data)
+	if parseError != nil
+	{
+		diagnosticMessage("error: could not inspect object " + path + ": " + parseError.str())
+		ret out, false
+	}
+	for entry = parsed.symbols
+	{
+		if entry.defined { continue }
+		symbol = entry.name
+		if parsed.format == object.FormatMachO and syntax.StrHasPrefix(symbol, "_") { symbol = strings.Substring(symbol, 1, len(symbol) - 1) }
+		if len(symbol) > 0 { out[symbol] = true }
+	}
+	ret out, true
+}

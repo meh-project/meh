@@ -13,7 +13,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data" "$tmp/source"
 cp "$root/tests/toolchain/fixtures/library_output_paths/main.meh" "$tmp/unit/main.meh"
 cp "$root/mehc/build_output_paths.meh" "$tmp/unit/paths.meh"
-{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn dirOf(/,/^}/p; /^fn stemName(/,/^}/p; /^fn libraryNameFromOutput(/,/^}/p' "$root/mehc/build_tools.meh"; sed -n '/^fn writeLibraryHeader(/,/^}/p' "$root/mehc/build_core.meh" | sed -e 's/= os.Rename(/= auditHeaderRename(/' -e 's/nano()/int64(1)/'; sed -n '/^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/= os.CreateTemp(/= auditHeaderCreateTemp(/'; } > "$tmp/unit/publisher.meh"
+{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn dirOf(/,/^}/p; /^fn stemName(/,/^}/p; /^fn libraryNameFromOutput(/,/^}/p' "$root/mehc/build_tools.meh"; sed -n '/^fn writeLibraryHeader(/,/^}/p' "$root/mehc/build_library_publication.meh" | sed -e 's/= os.Rename(/= auditHeaderRename(/' -e 's/nano()/int64(1)/'; sed -n '/^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/= os.CreateTemp(/= auditHeaderCreateTemp(/'; } > "$tmp/unit/publisher.meh"
 printf '@mod output_paths\nfn Value() int64 { ret 17 }\n' > "$tmp/source/main.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$tmp/source" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"

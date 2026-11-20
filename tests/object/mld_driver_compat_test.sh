@@ -30,13 +30,13 @@ extract() {
 	extract "$root/mehc/build_tools.meh" defaultMacosVersion
 	extract "$root/mehc/build_tools.meh" macosVersion
 	extract "$root/mehc/native_tools.meh" markNativeCompilers
-	extract "$root/mehc/build_core.meh" hasObjectiveCSource
+	extract "$root/mehc/build_native_inputs.meh" hasObjectiveCSource
 	extract "$root/mehc/arm64_link_arguments.meh" arm64ExecutableLinkArguments
 	extract "$root/mehc/shared_link_arguments.meh" sharedLibraryLinkArguments
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkDependencies
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkArguments
-	extract "$root/mehc/build_core.meh" macosTargetVersion
-	extract "$root/mehc/build_core.meh" macosVersionEncoding
+	extract "$root/mehc/build_target_image.meh" macosTargetVersion
+	extract "$root/mehc/build_target_image.meh" macosVersionEncoding
 	extract "$root/mehc/darwin_internal_link.meh" darwinDriverLinkFlags
 	extract "$root/mehc/build_tools.meh" commandResult
 	extract "$root/mehc/build_tools.meh" reportSuccessfulLinkWarnings

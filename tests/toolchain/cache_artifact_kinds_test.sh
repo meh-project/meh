@@ -19,13 +19,16 @@ if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc
 ruby - "$source_root" "$tmp/unit" <<'RUBY'
 source, unit = ARGV
 sets = {
- 'build_core' => %w[populateArchive objectMatchesTarget macosTargetVersion macosVersionEncoding artifactMatchesTarget linkedImageMatchesTarget relocatableObjectMatchesTarget elfLinkedImageMatchesKind],
+ 'build_library_publication' => %w[populateArchive],
+ 'build_target_image' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding artifactMatchesTarget linkedImageMatchesTarget relocatableObjectMatchesTarget elfLinkedImageMatchesKind],
  'build_cache' => %w[buildCacheRecordPath writeArtifactFile writeArtifactTemporary writeArtifactBytes cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache],
  'build_tools' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput],
  'build_output_paths' => %w[libraryHeaderPath libraryHeaderConflicts]
 }
 sets.each do |file, names|
-	text = File.read(source+'/mehc/'+file+'.meh')
+	path = source+'/mehc/'+file+'.meh'
+	path = source+'/mehc/build_core.meh' if %w[build_library_publication build_target_image].include?(file) && !File.file?(path)
+	text = File.read(path)
 	functions = names.map do |name|
 		body = text[/^fn #{name}\(.*?^\}/m]
 		abort "missing #{name}" unless body || %w[relocatableObjectMatchesTarget elfLinkedImageMatchesKind].include?(name)

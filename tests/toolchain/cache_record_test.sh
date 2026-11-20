@@ -25,12 +25,14 @@ record = File.read(root + '/mehc/build_cache_record.meh').gsub(/\bos\.Rename\(/,
 File.write(unit + '/record.meh', record)
 sets = {
  'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
- 'build_core.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
+ 'build_target_image.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
  'build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
  'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput]
 }
 sets.each do |file, names|
- content = File.read(root + '/mehc/' + file)
+ path = root + '/mehc/' + file
+ path = root + '/mehc/build_core.meh' if file == 'build_target_image.meh' && !File.file?(path)
+ content = File.read(path)
  functions = names.map do |name|
   fn = content[/^fn #{name}\(.*?^\}/m] or abort "missing #{name}"
   fn = fn.gsub('os.Create(', 'auditCreate(') if name == 'writeArtifactBytes'

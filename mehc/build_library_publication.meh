@@ -1,0 +1,355 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc ar
+@inc object
+@inc syntax
+
+fn writeLibraryHeader(outPath:string, contents:string) bool
+{
+	if len(contents) == 0 { ret true }
+	if libraryHeaderConflicts(outPath)
+	{
+		diagnosticMessage("error: library output conflicts with generated header '" + libraryHeaderPath(outPath) + "'")
+		ret false
+	}
+	path = libraryHeaderPath(outPath)
+	tmp, err = writeArtifactTemporary(path, strbytes(contents), 0o644)
+	if err != nil
+	{
+		diagnosticMessage("error: could not write library header '" + path + "': " + err.str())
+		ret false
+	}
+	defer os.Remove(tmp)
+	err = os.Rename(tmp, path)
+	if err != nil
+	{
+		diagnosticMessage("error: could not publish library header '" + path + "': " + err.str())
+		ret false
+	}
+	ret true
+}
+
+fn libraryExportedFunctionsFromItems(items:[]syntax.Node, primary:string, libraryName:string, libraryModule:string) []string
+{
+	out = new([]string)
+	seen = new(map[string]bool)
+	root = primary
+	if !os.Isdir(root) { root = dirOf(primary) }
+	for item = items
+	{
+		if item.kind != syntax.N.Function or len(item.text) == 0 or dirOf(item.source) != root { continue }
+		// The embeddable interpreter has a deliberately small C ABI. Keep its
+		// extraction roots in the API module so a script-lib build does not
+		// retain every exported compiler helper.
+		if libraryName == "mehscript" and os.Base(item.source) != "script_api.meh" { continue }
+		// Parsed functions keep ownership overrides in text2; emission nodes
+		// use it for the module. An explicit ownership mode is still a root.
+		if len(item.text2) > 0 and item.text2 != "auto" and item.text2 != "manual" and item.text2 != "main" and item.text2 != libraryModule and item.text2 != libraryName { continue }
+		first = strbytes(item.text)[0]
+		if first < 65 or first > 90 or seen[item.text] { continue }
+		seen[item.text] = true
+		append(out, libraryName + "." + item.text)
+	}
+	ret out
+}
+
+fn libraryFunctionObjectName(function:string) string
+{
+	dot = strings.IndexOf(function, ".")
+	if dot >= 0 { function = strings.Substring(function, dot + 1, len(function) - dot - 1) }
+	if len(function) == 0 { function = "function" }
+	ret function + ".o"
+}
+
+fn buildLibraryFunctionObjects(inputPath:string, tmp:string, _:int64, o:BuildOptions, triple:string, functions:[]string) []string, bool
+{
+	out = new([]string)
+	if len(functions) == 0 { ret out, true }
+	opt = findTool("opt")
+	extract = dirOf(opt) + "/llvm-extract"
+	if !os.Exists(extract)
+	{
+		diagnosticMessage("error: llvm-extract is required to split static-library functions")
+		ret out, false
+	}
+	llc = findTool("llc")
+	policy, _ = optimisationPolicy(o.optimisation)
+	llcArgs = new([]string)
+	for i = 0; i < len(functions); i += 1
+	{
+		part = tmp + "/" + libraryFunctionObjectName(functions[i])
+		partBc = part + ".bc"
+		partObj = part
+		args = [extract, "--recursive", "--func=" + functions[i], inputPath, "-o", partBc]
+		so, se, code, err = runCmd(args)
+		if len(err) > 0 or code != "0"
+		{
+			diagnosticMessage("error: could not extract library function '" + functions[i] + "'")
+			showOut(so, se)
+			for path = out { os.Remove(path) }
+			os.Remove(partBc)
+			os.Remove(partObj)
+			ret new([]string), false
+		}
+		if hasSanitizer(o, "thread")
+		{
+			llcArgs = [findCTool(), "-x", "ir", "-c", "-O" + policy.backendLevel, "-fsanitize=thread", "-fPIC"]
+			if len(triple) > 0 { append(llcArgs, "--target=" + triple) }
+		}
+		else
+		{
+			llcArgs = [llc, "-filetype=obj", "-O" + policy.backendLevel, "-relocation-model=pic"]
+			if len(triple) > 0 { append(llcArgs, "--mtriple=" + triple) }
+		}
+		llcArgs = llvmCpuArgs(llcArgs, o)
+		for arg = o.extraArgs { append(llcArgs, arg) }
+		append(llcArgs, partBc)
+		append(llcArgs, "-o")
+		append(llcArgs, partObj)
+		so, se, code, err = runCmd(llcArgs)
+		os.Remove(partBc)
+		if len(err) > 0 or code != "0"
+		{
+			diagnosticMessage("error: llc failed for library function '" + functions[i] + "'")
+			showOut(so, se)
+			os.Remove(partObj)
+			for path = out { os.Remove(path) }
+			ret new([]string), false
+		}
+		append(out, partObj)
+	}
+	ret out, true
+}
+
+fn buildLibrary(_:string, o:BuildOptions, triple:string, ir:string, outPath:string, assembly:[]compiler.AssemblyDirective, links:[]compiler.LinkDirective, dynlibs:[]string, bridge:string, libraryHeader:string, exportedFunctions:[]string) int64
+{
+	if len(o.externalRuntimePath) > 0 { assembly = withoutRuntimeAssembly(assembly) }
+	tmp = buildWorkspace()
+	makeErr = os.Mkdirall(tmp, 0o755)
+	if makeErr != nil
+	{
+		diagnosticMessage("error: could not create build directory: " + makeErr.str())
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmp)
+	seed = nano()
+	llPath = tmp + "/mehc-" + intToStr(seed) + ".ll"
+	objPath = tmp + "/mehc-" + intToStr(seed) + ".o"
+	werr = os.Writefile(llPath, ir)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + werr.str())
+		ret 1
+	}
+	inputPath = optimiseIr(llPath, tmp, seed, o, !o.libraryWholeObject)
+	if len(inputPath) == 0
+	{
+		os.Remove(llPath)
+		os.Remove(objPath)
+		ret 1
+	}
+	if !emitLlvmAssemblySidecar(inputPath, outPath, o, triple) { ret 1 }
+	llc = findTool("llc")
+	llcArgs = new([]string)
+	policy, _ = optimisationPolicy(o.optimisation)
+	if hasSanitizer(o, "thread")
+	{
+		llcArgs = [findCTool(), "-x", "ir", "-c", "-O" + policy.backendLevel, "-fsanitize=thread", "-fPIC"]
+		if len(triple) > 0 { append(llcArgs, "--target=" + triple) }
+	}
+	else
+	{
+		append(llcArgs, llc)
+		append(llcArgs, "-filetype=obj")
+		append(llcArgs, "-O" + policy.backendLevel)
+		// PIC so the emitted object links into a position-independent executable;
+		// llc defaults to static relocations, which fail on Linux's default PIE
+		// link (R_X86_64_32 against .rodata).
+		append(llcArgs, "-relocation-model=pic")
+		llcArgs = reserveCoroutineStackRegister(llcArgs, triple)
+		if len(triple) > 0 { append(llcArgs, "--mtriple=" + triple) }
+	}
+	llcArgs = llvmCpuArgs(llcArgs, o)
+	for i = 0; i < len(o.extraArgs); i += 1
+	{
+		append(llcArgs, o.extraArgs[i])
+	}
+	append(llcArgs, inputPath)
+	append(llcArgs, "-o")
+	append(llcArgs, objPath)
+	printVerbose(o, llcArgs)
+	so, se, code, cerr = runCmd(llcArgs)
+	if len(cerr) > 0 or code != "0"
+	{
+		diagnosticMessage("error: llc failed")
+		showOut(so, se)
+		os.Remove(llPath)
+		os.Remove(inputPath)
+		os.Remove(objPath)
+		ret 1
+	}
+	functionObjects = new([]string)
+	if !o.sharedLibrary
+	{
+		roots = exportedFunctions
+		// Function extraction leaves shared globals as declarations. Preserve
+		// their definitions and initialisers in one object when present.
+		wholeObject = o.libraryWholeObject or libraryHasGlobalDefinitions(ir)
+		if wholeObject { roots = new([]string) }
+		functionObjects, functionsOK = buildLibraryFunctionObjects(inputPath, tmp, seed, o, triple, roots)
+		if wholeObject { append(functionObjects, objPath) }
+		if !functionsOK
+		{
+			os.Remove(llPath)
+			os.Remove(inputPath)
+			os.Remove(objPath)
+			ret 1
+		}
+	}
+	dependencyObjects = [objPath]
+	if len(functionObjects) > 0 { dependencyObjects = functionObjects }
+	nativeObjects, nativeOK = buildLibraryNativeObjects(o, triple, tmp, seed, dependencyObjects, assembly, bridge)
+	if !nativeOK
+	{
+		os.Remove(llPath)
+		os.Remove(inputPath)
+		os.Remove(objPath)
+		for functionObject = functionObjects { os.Remove(functionObject) }
+		ret 1
+	}
+	if o.sharedLibrary
+	{
+		needsCpp = false
+		for asset = assembly { if asset.kind == "cpp" or asset.kind == "objcpp" { needsCpp = true } }
+		rc = linkSharedLibrary(o, triple, objPath, nativeObjects, links, dynlibs, outPath, needsCpp, libraryHeader)
+		os.Remove(llPath)
+		os.Remove(inputPath)
+		os.Remove(objPath)
+		for nativeObject = nativeObjects { os.Remove(nativeObject) }
+		if o.cacheOutput != nil { o.cacheOutput.header = strbytes(libraryHeader) }
+		if rc == 0 and !(o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)) and !writeLibraryHeader(outPath, libraryHeader) { ret 1 }
+		ret rc
+	}
+	objects = new([]string)
+	for functionObject = functionObjects { append(objects, functionObject) }
+	for nativeObject = nativeObjects { append(objects, nativeObject) }
+	if o.staticRuntime and len(o.externalRuntimePath) > 0 and staticLibraryNeedsRuntime(objects)
+	{
+		dependencies, dependenciesOK = staticLibraryDependencyObjects(o, o.externalRuntimePath, tmp, "runtime")
+		if !dependenciesOK { ret 1 }
+		for dependency = dependencies { append(objects, dependency) }
+	}
+	rc = writeStaticLibrary(objects, tmp, triple, outPath, libraryHeader, o)
+	os.Remove(llPath)
+	os.Remove(inputPath)
+	if !o.libraryWholeObject { os.Remove(objPath) }
+	for functionObject = functionObjects { if functionObject != objPath { os.Remove(functionObject) } }
+	for nativeObject = nativeObjects { os.Remove(nativeObject) }
+	ret rc
+}
+
+// populateArchive collects the global definitions which make a static archive
+// linkable without delegating its index creation to llvm-ar.
+fn populateArchive(archive:ar.Archive, objects:[]string, triple:string) bool
+{
+	for path = objects
+	{
+		data, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+		if readError != nil
+		{
+			diagnosticMessage("error: could not read object for archive: " + readError.str())
+			ret false
+		}
+		member = ar.NewMember(os.Base(path), data)
+		append(archive.members, member)
+		parsed, parseError = object.Parse(data)
+		if parseError != nil
+		{
+			diagnosticMessage("error: could not inspect archive object " + path + ": " + parseError.str())
+			ret false
+		}
+		if !relocatableObjectMatchesTarget(data, parsed, triple)
+		{
+			diagnosticMessage("error: archive object " + path + " has incompatible format, machine or kind for target '" + triple + "'")
+			ret false
+		}
+		for definition = parsed.symbols
+		{
+			if !definition.defined or !definition.external or len(definition.name) == 0 { continue }
+			symbol = new ar.Symbol
+			symbol.name = definition.name
+			symbol.member = len(archive.members) - 1
+			append(archive.symbols, symbol)
+		}
+	}
+	ret true
+}
+
+// linkSharedLibrary publishes the C-facing Meh ABI as a platform shared
+// library. The IR and selected runtime assembly are already PIC, so they can
+// be linked directly without a target-level dependency API.
+fn linkSharedLibrary(o:BuildOptions, triple:string, object:string, nativeObjects:[]string, links:[]compiler.LinkDirective, dynlibs:[]string, outPath:string, needsCpp:bool, libraryHeader:string) int64
+{
+	tmpDir = buildWorkspace()
+	if os.Mkdirall(tmpDir, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create shared-library build workspace")
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmpDir)
+	linkOut = os.PathJoin(tmpDir, "meh_link")
+	logicalOutput = outPath
+	if len(o.cacheLogicalOutput) > 0 { logicalOutput = o.cacheLogicalOutput }
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o) { linkOut = os.PathJoin(tmpDir, os.Base(logicalOutput)) }
+	args, argumentError = sharedLibraryLinkArguments(o, triple, object, nativeObjects, links, dynlibs, logicalOutput, linkOut, needsCpp)
+	if argumentError != nil { diagnosticMessage("error: " + argumentError.str()); ret 1 }
+	if isAMD64NativeBackend(o)
+	{
+		prefix, linkerError = amd64HostedLinkerPrefix(o, tmpDir)
+		if linkerError != nil { diagnosticMessage("error: preparing native linker: " + linkerError.str()); ret 1 }
+		if prefix != "" { append(args, "-B" + prefix) }
+	}
+	if o.darwinDriverPlan != nil
+	{
+		plan = o.darwinDriverPlan
+		policy, policyError = sharedLibraryLinkArguments(o, triple, plan.input, new([]string), links, dynlibs, logicalOutput, plan.output, needsCpp)
+		if policyError != nil { o.cacheOutput = nil }
+		else
+		{
+			objects = [object]; for path = nativeObjects { append(objects, path) }
+			args = applyDarwinDriverPlan(o, policy, objects, linkOut, args)
+		}
+	}
+	printVerbose(o, args)
+	permitDarwinDerivedObjects(o, object, nativeObjects)
+	so, se, code, err = runSelectedDarwinLink(o, args)
+	if len(err) > 0 or code != "0"
+	{
+		os.Remove(linkOut)
+		diagnosticMessage("error: linking shared library failed")
+		showOut(so, se)
+		ret 1
+	}
+	debugBundle = ""
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)
+	{
+		debugBundle = linkOut + ".dSYM"
+		if !generateDarwinDebugBundle(linkOut, debugBundle, o) { ret 1 }
+	}
+	if !isDarwinArm64Backend(o)
+	{
+		if (!isARM64ELFBackend(o) and !isAMD64NativeBackend(o) and !stripBinary(linkOut, o)) or !restoreDarwinObjectImage(linkOut, o) { os.Remove(linkOut); ret 1 }
+	}
+	data, readError = readBuildCacheBytes(linkOut, buildCacheRecordMaxLimit)
+	if readError != nil or !linkedImageMatchesTarget(data, triple, true)
+	{
+		os.Remove(linkOut)
+		diagnosticMessage("error: linked shared library has incompatible format or machine for target '" + triple + "'")
+		ret 1
+	}
+	if !publishDarwinDebugImage(linkOut, outPath, data, debugBundle, libraryHeader, o) { os.Remove(linkOut); ret 1 }
+	if len(o.cacheLogicalOutput) == 0 { reportBuildArtifact(outPath, o) }
+	ret 0
+}
