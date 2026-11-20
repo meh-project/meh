@@ -1,0 +1,247 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn analyseNew(n:syntax.Node) SType
+	{ ret self.analyseNewValue(n,false) }
+
+	fn analyseNewValue(n:syntax.Node,allowFallible:bool) SType
+	{
+		if n.text != "" and n.text != "heap"
+		{
+			active = false
+			for i = 0; i < len(self.poolNames); i += 1
+			{
+				if self.poolNames[i] == n.text { active = true }
+			}
+			if !active
+			{
+				self.error("allocator pool '" + n.text + "' is not active")
+			}
+		}
+		ty = ""
+		if len(n.extra) > 0
+		{
+			ty = n.extra[0].text
+		}
+		if !ImplicitClassDefault(n) { self.checkBareTypeRef(ty) }
+		if syntax.StrHasPrefix(ty, "chan:")
+		{
+			if len(n.parts) > 1
+			{
+				self.error("new(chan[T], N) accepts at most a buffer capacity")
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				capacity = self.analyseExpr(n.parts[i])
+				if capacity.kind != TK.Int
+				{
+					self.error("channel capacity must be an int, got " + typeName(capacity))
+				}
+			}
+			ret new SType(TK.Chan, 0, ty)
+		}
+		if syntax.StrHasPrefix(ty, "list:")
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new([]T) accepts no arguments")
+			}
+			ret new SType(TK.List, 0, ty)
+		}
+		if syntax.StrHasPrefix(ty, "set:")
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new(set[T]) accepts no arguments")
+			}
+			element = self.typeFromName(setElementType(new SType(TK.Set, 0, ty)))
+			if element.kind == TK.Invalid
+			{
+				self.error("set needs an element type, e.g. new(set[int64])")
+				ret makeType(TK.Invalid)
+			}
+			elementHashable = element.kind == TK.Int or element.kind == TK.UInt or element.kind == TK.Float or element.kind == TK.Bool or element.kind == TK.Str or element.kind == TK.Err
+			if !elementHashable
+			{
+				self.error("set element type " + typeName(element) + " is not hashable")
+			}
+			ret new SType(TK.Set, 0, ty)
+		}
+		if syntax.StrHasPrefix(ty, "map:")
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new(map[K]V) accepts no arguments")
+			}
+			key = self.typeFromName(mapKeyType(new SType(TK.Map, 0, ty)))
+			value = self.typeFromName(mapValueType(new SType(TK.Map, 0, ty)))
+			if key.kind == TK.Invalid or value.kind == TK.Invalid
+			{
+				self.error("map needs a key and value type, e.g. new(map[string]int64)")
+				ret makeType(TK.Invalid)
+			}
+			keyHashable = key.kind == TK.Int or key.kind == TK.UInt or key.kind == TK.Float or key.kind == TK.Bool or key.kind == TK.Str or key.kind == TK.Err
+			if !keyHashable
+			{
+				self.error("map key type " + typeName(key) + " is not hashable")
+			}
+			for i = 0; i < len(n.more); i += 1
+			{
+				me = n.more[i]
+				literalKey = self.analyseExpr(me.parts[0])
+				literalValue = self.analyseExpr(me.parts[1])
+				if key.kind != TK.Invalid and !self.assignable(key, literalKey, me.parts[0])
+				{
+					self.error("map key must be " + typeName(key) + ", got " + typeName(literalKey))
+				}
+				if value.kind != TK.Invalid and !self.assignable(value, literalValue, me.parts[1])
+				{
+					self.error("map value must be " + typeName(value) + ", got " + typeName(literalValue))
+				}
+			}
+			ret new SType(TK.Map, 0, ty)
+		}
+		if ty == "mutex"
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new(mutex) accepts no arguments")
+			}
+			ret makeType(TK.Mutex)
+		}
+		if ty == "waitgroup"
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new(waitgroup) accepts no arguments")
+			}
+			ret makeType(TK.WaitGroup)
+		}
+		if ty == "buffer"
+		{
+			if len(n.parts) > 1
+			{
+				self.error("new(buffer) accepts at most a capacity")
+			}
+			for i = 0; i < len(n.parts); i += 1
+			{
+				cap = self.analyseExpr(n.parts[i])
+				if cap.kind != TK.Int
+				{
+					self.error("new(buffer) capacity must be an int")
+				}
+			}
+			ret makeType(TK.Buffer)
+		}
+		// A class with an init.
+		typeInfo:SType = nil
+		if ImplicitClassDefault(n) { typeInfo = self.storedTypeFromName(ty) }
+		else { typeInfo = self.typeFromName(ty) }
+		if typeInfo.kind == TK.Invalid
+		{
+			// Report the unresolved type rather than degrading to Invalid: an
+			// Invalid value silently disables checks such as the detached
+			// coroutine mutable-capture rule.
+			self.error("unknown type '" + ty + "'")
+			ret makeType(TK.Invalid)
+		}
+		bt = self.resolveNewTypeName(ty)
+		n.extra[0].text = bt
+		info, hasInfo = self.structs[bt]
+		if !hasInfo
+		{
+			self.error("unknown type '" + ty + "'")
+			ret makeType(TK.Invalid)
+		}
+		if len(n.more) > 0
+		{
+			// Struct field literal: new Point{x: 1, y: 2}.
+			if info.isClass
+			{
+				self.error("field literals are not supported on class " + ty + "; create it with new " + ty + " and assign its fields")
+				ret makeType(TK.Invalid)
+			}
+			seen = new(map[string]bool)
+			for i = 0; i < len(n.more); i += 1
+			{
+				me = n.more[i]
+				fieldName = ""
+				if len(me.parts) > 0 and me.parts[0].kind == syntax.N.Name
+				{
+					fieldName = me.parts[0].text
+				}
+				else
+				{
+					self.error("struct literal requires field: value pairs")
+					continue
+				}
+				if seen[fieldName]
+				{
+					self.error("duplicate field '" + fieldName + "' in " + ty + " literal")
+				}
+				seen[fieldName] = true
+				ft = makeType(TK.Invalid)
+				found = false
+				for j = 0; j < len(info.fields); j += 1
+				{
+					if info.fields[j].name == fieldName
+					{
+						ft = info.fields[j].typ
+						found = true
+					}
+				}
+				if !found
+				{
+					self.error("struct " + ty + " has no field '" + fieldName + "'")
+					continue
+				}
+				value = self.analyseExpr(me.parts[1])
+				if ft.kind != TK.Invalid and value.kind != TK.Invalid and !self.assignable(ft, value, me.parts[1])
+				{
+					self.error("field '" + fieldName + "' requires " + typeName(ft) + ", got " + typeName(value))
+				}
+			}
+			ret new SType(TK.Struct, 0, bt)
+		}
+		init = info.methods["init"]
+		if ImplicitClassDefault(n) { ret new SType(TK.Struct, 0, bt) }
+		if init == nil
+		{
+			if len(n.parts) > 0
+			{
+				self.error("new " + ty + " expects no arguments")
+			}
+			ret new SType(TK.Struct, 0, bt)
+		}
+		if !allowFallible and len(init.results) == 1 and init.results[0].kind == TK.Err
+		{
+			self.error("new with a fallible init returns both the object and an error; assign them together")
+			ret makeType(TK.Invalid)
+		}
+		if len(n.parts) != len(init.params)
+		{
+			self.error("new " + ty + " expects " + init.params.len().str() + " arguments, got " + n.parts.len().str())
+		}
+		count = len(n.parts)
+		if len(init.params) < count
+		{
+			count = len(init.params)
+		}
+		for i = 0; i < count; i += 1
+		{
+			arg = self.analyseExpr(n.parts[i])
+			if self.inPooled and self.managedType(arg) and !self.expressionIsPooled(n.parts[i]) and n.parts[i].kind != syntax.N.StringLit
+			{
+				self.error("cannot pass a managed value to a pooled new")
+			}
+			self.checkUniqueHandleArgument(n.parts[i], arg, init.params[i])
+			if !self.assignable(init.params[i], arg, n.parts[i])
+			{
+				self.error("argument " + (i + 1).str() + " to new " + ty + " requires " + typeName(init.params[i]) + ", got " + typeName(arg))
+			}
+		}
+		ret new SType(TK.Struct, 0, bt)
+	}
+}

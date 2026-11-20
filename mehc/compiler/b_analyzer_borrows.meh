@@ -1,0 +1,377 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn coroutineIdentityIsOnly(identities:[]int64, identity:int64) bool
+	{
+		ret len(identities) == 1 and identities[0] == identity
+	}
+
+	fn sameCoroutineIdentitySet(left:[]int64, right:[]int64) bool
+	{
+		if len(left) != len(right) { ret false }
+		for identity = left
+		{
+			found = false
+			for candidate = right { if candidate == identity { found = true; break } }
+			if !found { ret false }
+		}
+		ret true
+	}
+
+	fn appendCoroutineIdentity(identities:[]int64, identity:int64) []int64
+	{
+		for existing = identities { if existing == identity { ret identities } }
+		append(identities, identity)
+		ret identities
+	}
+
+	fn appendCoroutineOwner(owners:[]string, owner:string) []string
+	{
+		for existing = owners { if existing == owner { ret owners } }
+		append(owners, owner)
+		ret owners
+	}
+
+	fn appendCoroutinePath(paths:[]string, path:string) []string
+	{
+		if len(path) == 0 { ret paths }
+		for existing = paths { if existing == path { ret paths } }
+		append(paths, path)
+		ret paths
+	}
+
+	fn hasOrdinaryBorrowOf(name:string) bool
+	{
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			for _, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if !variable.moved and self.variableBorrowsOwner(variable, name) { ret true }
+			}
+		}
+		ret false
+	}
+
+	fn hasOpaqueCoroutineBorrowOf(name:string) bool
+	{
+		if name == "" { ret false }
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			for _, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if !variable.coroutine or variable.moved { continue }
+				for owner = variable.coroutineBorrowedOpaqueOwners { if owner == name { ret true } }
+			}
+		}
+		ret false
+	}
+
+	fn hasBorrowOf(name:string) bool
+	{
+		if self.manualDeferredBorrowOwners[name] { ret true }
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			for _, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if !variable.moved and self.variableBorrowsOwner(variable, name) { ret true }
+				if variable.coroutine and (!variable.moved or variable.deferredCoroutineBorrow)
+				{
+					for owner = variable.coroutineBorrowedOwners { if owner == name { ret true } }
+				}
+			}
+		}
+		ret false
+	}
+
+	fn completeCoroutineAliases(identity:int64)
+	{
+		for i = 0; i < len(self.scopes); i += 1
+		{
+			for name, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if variable.coroutine and !variable.moved and self.coroutineIdentityIsOnly(variable.coroutineIdentities, identity)
+				{
+					variable.moved = true
+				}
+			}
+		}
+	}
+
+	fn retainDeferredCoroutineBorrow(identity:int64)
+	{
+		for i = 0; i < len(self.scopes); i += 1
+		{
+			for name, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if variable.coroutine and self.coroutineIdentityIsOnly(variable.coroutineIdentities, identity)
+				{
+					variable.deferredCoroutineBorrow = true
+				}
+			}
+		}
+	}
+
+	fn hasBorrowConflict(n:syntax.Node) bool
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if self.deferCellInstance(n) != nil { ret self.hasBorrowOf(n.parts[0].text) }
+		if n.kind == syntax.N.Name { ret self.hasBorrowOf(self.bindingExpressionName(n)) }
+		if n.kind == syntax.N.Member or n.kind == syntax.N.Index or n.kind == syntax.N.ColonSubscript
+		{
+			path = self.coroutineLvaluePath(n)
+			if path == "" { ret false }
+			root = self.coroutineLvalueRoot(n)
+			ordinaryRoot = self.coroutineLvalueSyntacticRoot(n)
+			if self.manualDeferredBorrowOwners[root] or self.manualDeferredBorrowOwners[ordinaryRoot] { ret true }
+			if self.hasOrdinaryBorrowOf(ordinaryRoot) or self.hasOpaqueCoroutineBorrowOf(root) { ret true }
+			for i = len(self.scopes) - 1; i >= 0; i -= 1
+			{
+				for _, variable = self.scopes[i]
+				{
+					variable = self.logicalDeferVariable(variable)
+					if !variable.coroutine or (variable.moved and !variable.deferredCoroutineBorrow) { continue }
+					for borrowedPath = variable.coroutineBorrowedPaths
+					{
+						if path == borrowedPath or syntax.StrHasPrefix(borrowedPath, path + "/") { ret true }
+					}
+				}
+			}
+		}
+		ret false
+	}
+
+	fn coroutineLvaluePath(n:syntax.Node) string
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.boundGlobal != "" { ret self.bindingExpressionName(n) }
+		cell = self.deferCellInstance(n)
+		if cell != nil
+		{
+			if cell.deferValue.borrowSource != "" { ret cell.deferValue.borrowSource }
+			ret n.parts[0].text
+		}
+		if n.kind == syntax.N.Name
+		{
+			value = self.findVariable(n.text)
+			if value != nil and value.borrowSource != "" { ret value.borrowSource }
+			ret n.text
+		}
+		if n.kind == syntax.N.Member and len(n.parts) > 0
+		{
+			base = self.coroutineLvaluePath(n.parts[0])
+			if base == "" { ret "" }
+			ret base + "/m:" + n.text
+		}
+		if (n.kind == syntax.N.Index or n.kind == syntax.N.ColonSubscript) and len(n.parts) > 0
+		{
+			base = self.coroutineLvaluePath(n.parts[0])
+			if base == "" { ret "" }
+			ret base + "/i:*"
+		}
+		ret ""
+	}
+
+	fn coroutineLvalueRoot(n:syntax.Node) string
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if self.deferCellInstance(n) != nil { ret self.coroutinePathRoot(self.coroutineLvaluePath(n)) }
+		if n.kind == syntax.N.Name { ret self.coroutinePathRoot(self.coroutineLvaluePath(n)) }
+		if (n.kind == syntax.N.Member or n.kind == syntax.N.Index or n.kind == syntax.N.ColonSubscript) and len(n.parts) > 0 { ret self.coroutineLvalueRoot(n.parts[0]) }
+		ret ""
+	}
+
+	fn coroutineLvalueSyntacticRoot(n:syntax.Node) string
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if self.deferCellInstance(n) != nil { ret n.parts[0].text }
+		if n.kind == syntax.N.Name { ret self.bindingExpressionName(n) }
+		if (n.kind == syntax.N.Member or n.kind == syntax.N.Index or n.kind == syntax.N.ColonSubscript) and len(n.parts) > 0 { ret self.coroutineLvalueSyntacticRoot(n.parts[0]) }
+		ret ""
+	}
+
+	fn coroutinePathRoot(path:string) string
+	{
+		if path == "" { ret "" }
+		bytes = strbytes(path)
+		for i = 0; i < len(bytes); i += 1 { if bytes[i] == 47 { ret str(bytes, 0, i) } }
+		ret path
+	}
+
+	fn borrowSourceName(n:syntax.Node, t:SType) string
+	{
+		if !syntax.StrHasPrefix(t.ownership, "borrow(") { ret "" }
+		v = self.bindingExpressionVariable(n)
+		if v != nil { ret v.borrowSource }
+		bs = strbytes(t.ownership)
+		separator = -1
+		for i = 7; i + 1 < len(bs); i += 1
+		{
+			if bs[i] == 41 and bs[i + 1] == 58 { separator = i; break }
+		}
+		if separator < 0 { ret "" }
+		source = str(bs, 7, separator - 7)
+		ret self.borrowCallSourceName(n, source)
+	}
+
+	fn variableBorrowsOwner(variable:VarInfo, name:string) bool
+	{
+		if variable.borrowSource == name { ret true }
+		for source = variable.borrowSources { if source == name { ret true } }
+		ret false
+	}
+
+	fn updateBorrowState(variable:VarInfo, value:syntax.Node, typ:SType)
+	{
+		returnSource = self.storedBorrowReturnOrigin(value, typ, 0)
+		if !self.borrowReturnStorageAlias(variable.typ, typ) { returnSource = "" }
+		for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		source = self.borrowSourceName(value, typ)
+		origin:VarInfo = nil
+		if source != "" { origin = self.logicalDeferVariable(self.findVariable(source)) }
+		valueVariable = self.bindingExpressionVariable(value)
+		if valueVariable != nil { origin = valueVariable }
+		sources:[]string
+		if origin != nil and origin.borrowSource != ""
+		{
+			source = origin.borrowSource
+			if len(origin.borrowSources) > 0
+			{
+				sources = new([]string)
+				for owner = origin.borrowSources { append(sources, owner) }
+			}
+		}
+		variable.borrowSource = source
+		variable.borrowSources = sources
+		variable.borrowReturnSource = returnSource
+	}
+
+	fn borrowCallSourceExpression(n:syntax.Node, source:string) syntax.Node
+	{
+		// Signature parameter spellings contain types; declaration analysis
+		// records the argument index for each explicitly borrowed result.
+		sig = self.borrowCallSignature(n)
+		if sig == nil or source == "" { ret nil }
+		args = n.parts
+		if n.kind == syntax.N.MemberCall or n.kind == syntax.N.CallIndirect
+		{
+			args = n.extra
+		}
+		for result = 0; result < len(sig.resultNames); result += 1
+		{
+			if IrBorrowResultSourceAt(sig, result) != source { continue }
+			if result < len(sig.borrowResultParameters)
+			{
+				index = sig.borrowResultParameters[result]
+				if index >= 0 and index < len(args) { ret args[index] }
+			}
+			if source == "self" and n.kind == syntax.N.MemberCall and len(n.parts) > 0 { ret n.parts[0] }
+			ret nil
+		}
+		ret nil
+	}
+
+	fn borrowCallSourceName(n:syntax.Node, source:string) string
+	{
+		value = self.borrowCallSourceExpression(n, source)
+		if value != nil { ret self.bindingExpressionName(value) }
+		ret ""
+	}
+
+	fn borrowCallSignature(n:syntax.Node) FnSig
+	{
+		if n.kind == syntax.N.Call
+		{
+			value = self.findVariable(n.text)
+			if value != nil
+			{
+				if syntax.StrHasPrefix(value.typ.name, "fn:") { ret self.fnValueBorrowSignature(value.typ.name) }
+				ret nil
+			}
+			sig, found = self.functions[n.text]
+			if found { ret sig }
+		}
+		else if n.kind == syntax.N.MemberCall and len(n.parts) > 0
+		{
+			receiver = self.bindingExpressionVariable(n.parts[0])
+			if receiver != nil
+			{
+				ret self.receiverMethodSignature(receiver.typ, n.text)
+			}
+			else if receiver == nil and len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
+			{
+				ret self.moduleCallSignature(n.parts[0].text, n.text)
+			}
+		}
+		else if n.kind == syntax.N.CallIndirect and len(n.parts) > 0
+		{
+			callee = n.parts[0]
+			if callee.kind == syntax.N.Name
+			{
+				value = self.findVariable(callee.text)
+				if value == nil { value = self.globals[self.globalKey(callee.text, self.curModule)] }
+				if value != nil and syntax.StrHasPrefix(value.typ.name, "fn:")
+				{
+					ret self.fnValueBorrowSignature(value.typ.name)
+				}
+			}
+		}
+		ret nil
+	}
+
+	fn borrowCallResultSourceName(n:syntax.Node, result:int64) string
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		sig = self.borrowCallSignature(n)
+		source = IrBorrowResultSourceAt(sig, result)
+		if source == "" { ret "" }
+		value = self.borrowCallSourceExpression(n, source)
+		if value != nil { ret self.bindingExpressionName(value) }
+		ret ""
+	}
+
+	fn fnValueBorrowSignature(fnType:string) FnSig
+	{
+		sig = new FnSig
+		sig.params = self.fnTypeParams(fnType)
+		sig.results = self.fnTypeResults(fnType)
+		sig.resultNames = fnTypeResultNames(fnType)
+		sig.borrowResultParameters = new([]int64)
+		for resultName = sig.resultNames
+		{
+			index = int64(-1)
+			source = IrBorrowResultSourceAt(sig, len(sig.borrowResultParameters))
+			if syntax.StrHasPrefix(source, "@")
+			{
+				parsed, valid = parseInt(str(strbytes(source), 1, len(source) - 1))
+				if valid and parsed >= 0 and parsed < len(sig.params) { index = parsed }
+			}
+			append(sig.borrowResultParameters, index)
+		}
+		if len(sig.borrowResultParameters) == 1 { sig.borrowResultParameter = sig.borrowResultParameters[0] }
+		ret sig
+	}
+
+	fn borrowedCallOwnerName(n:syntax.Node) string
+	{
+		source = IrBorrowResultSourceAt(self.borrowCallSignature(n), 0)
+		if source == "" { ret "" }
+		ret self.borrowCallSourceName(n, source)
+	}
+
+	fn classAliasName(n:syntax.Node, t:SType) string
+	{
+		if t.kind != TK.Struct or syntax.StrHasPrefix(t.ownership, "borrow") { ret "" }
+		v = self.bindingExpressionVariable(n)
+		if v == nil or v.typ.kind != TK.Struct or v.borrowSource != "" or v.moved { ret "" }
+		info, found = self.structs[v.typ.name]
+		if found and info.isClass { ret self.bindingExpressionName(n) }
+		ret ""
+	}
+}

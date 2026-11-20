@@ -17,7 +17,7 @@ mkdir "$tmp/unit"
 cp "$root/mehc/arm64_function_frame.meh" "$root/mehc/arm64_stack_instructions.meh" "$root/mehc/arm64_frame_instructions.meh" "$root/mehc/arm64_instruction_output.meh" "$root/mehc/arm64_code.meh" "$root/mehc/arm64_frame_saved_code.meh" "$root/mehc/arm64_frame_output.meh" "$root/mehc/arm64_output_code.meh" "$root/tests/toolchain/fixtures/arm64_function_frame/"*.meh "$tmp/unit/"
 printf '@mod mehc\n@inc arm64obj\n' > "$tmp/unit/locations.meh"
 sed -n '/^fn arm64DebugLocationCode(/,/^}/p' "$root/mehc/arm64_debug_info.meh" >> "$tmp/unit/locations.meh"
-sed -n '/^fn arm64Label(/,/^}/p' "$root/mehc/arm64_backend.meh" >> "$tmp/unit/locations.meh"
+sed -n '/^fn arm64Label(/,/^}/p' "$root/mehc/arm64_backend_object.meh" >> "$tmp/unit/locations.meh"
 cp -R "$root/tests/object/reloccheck" "$tmp/unit/"
 timeout=$(command -v gtimeout || command -v timeout)
 mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)

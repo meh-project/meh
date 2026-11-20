@@ -1,0 +1,75 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+fn amd64LeafFunction(n:syntax.Node, sig:compiler.FnSig, code:AMD64LeafCode)
+{
+	code.source = n.source
+	code.line = n.line; if code.line <= 0 { code.line = 1 }
+	if sig == nil or sig.isExtern or sig.naked or (!code.module.freestanding and sig.noreturn) or len(sig.typeParams) > 0 or (len(sig.results) > 1 and !code.hasMultiResult(sig)) or (!code.module.freestanding and (n.section != "" or n.align != 0))
+	{
+		code.fail(n, "unsupported scalar function signature or attributes"); ret
+	}
+	for t = sig.params { if !amd64LeafType(t) and !code.recordParameter(n,t,sig) { ret } }
+	if !code.heapSignature(n,sig) { ret }
+	if code.hasRecordResult(sig) and compiler.IrBorrowResultSourceAt(sig,0) != ""
+	{ code.fail(n,"borrowed record results require their separate lifetime ABI"); ret }
+	for t = sig.results { if !amd64LeafType(t) and !code.recordResult(n,t) { ret } }
+	// Keep the order of the in-place AST rewrites.
+	code.lowerResultMatches(n.tail)
+	code.lowerScalarMatches(n.tail)
+	code.lowerMapCompounds(n.tail)
+	code.lowerListLoops(n.tail)
+	code.lowerMapLoops(n.tail)
+	code.prepareMapBindingOrigins(n)
+	code.prepareHomes(n, sig)
+	if code.error != "" { ret }
+	plainParameters = len(sig.params) <= 6 and !code.hasMultiResult(sig)
+	for t = sig.params { if t.width != 64 or (t.kind != compiler.TK.Int and t.kind != compiler.TK.UInt) { plainParameters = false } }
+	for t = sig.results { if t.width != 64 or (t.kind != compiler.TK.Int and t.kind != compiler.TK.UInt) { plainParameters = false } }
+	if plainParameters { code.currentFunction.frameParameters = amd64ScalarLocations(sig.params) }
+	code.stack(amd64.PUSH, 5); code.registers(amd64.MOVReg, 5, 4)
+	// Public C arguments have unspecified upper bits. Private Meh calls retain
+	// the established wider intermediate representation until a store/return.
+	locations = code.resultArgumentLocations(sig)
+	for index = 0; index < len(n.extra); index += 1
+	{
+		location = locations[index]
+		if location < 0
+		{
+			code.frameMemory(amd64.MOVLoad, 16 + 8 * (-location - 1), 0)
+			if sig.params[index].kind == compiler.TK.Bool { code.normaliseBoolean(0) }
+			else if code.currentFunction.exported { code.narrow(sig.params[index]) }
+			code.stack(amd64.PUSH, 0)
+		}
+		else if location >= 16
+		{
+			code.floating(amd64.MOVQFromXMM, 0, location - 16); code.stack(amd64.PUSH, 0)
+		}
+		else if sig.params[index].kind == compiler.TK.Bool or (code.currentFunction.exported and sig.params[index].width < 64)
+		{
+			code.registers(amd64.MOVReg, 0, location)
+			if sig.params[index].kind == compiler.TK.Bool { code.normaliseBoolean(0) } else { code.narrow(sig.params[index]) }
+			code.stack(amd64.PUSH, 0)
+		}
+		else { code.stack(amd64.PUSH, location) }
+	}
+	if code.homeCount > len(sig.params)
+	{
+		allocation = new amd64.Instruction; allocation.opcode = amd64.SUBImm
+		allocation.destination = amd64.GPR(4, 64); allocation.immediateWidth = 32
+		allocation.immediate = 8 * (code.homeCount - len(sig.params)); code.instruction(allocation)
+	}
+	if code.hasRecordResult(sig) or code.hasMultiResult(sig) { code.frameMemory(amd64.MOVStore,-8 * (len(sig.params) + 1),7) }
+	code.saveFunctionTables(n,sig,locations)
+	code.initialiseRawPointerRoles(n)
+	code.prologueEnd = len(code.operations)
+	code.registerCancellationFrame()
+	// Record fields initialise ordinary local homes. Keep those stores in the
+	// body so register promotion sees their definitions before their uses.
+	code.copyRecordParameters(n,sig); code.heapRetainParameters(n); code.initialiseDefers(nil); ended = code.statements(n.tail)
+	if !ended and code.heap != nil { code.heapCleanupScope(n,code.heap.parameters) }
+	if len(sig.results) == 0 and !sig.noreturn { code.finish() } else { code.simple(amd64.UD2) }
+	code.currentFunction.stackBytes = 8 + 8 * code.maximumWords
+}

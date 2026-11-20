@@ -1,0 +1,317 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	// emitStackCheck emits the conditional stack growth prologue used by the
+	// native code generator. Normal entries only read the current limit; the
+	// expensive growth hook runs when the frame is close to the limit.
+	fn emitStackCheck()
+	{
+		if self.freestanding or !self.usesCoro
+		{
+			ret
+		}
+		// Stack migration runs these helpers on the emergency stack. A generated
+		// prologue check there can re-enter meh_morestack while the old coroutine
+		// image is in flight.
+		if self.current != nil and self.current.module == "runtime" and len(self.fnOut) > 0
+		{
+			define = self.fnOut[0]
+			// Native callers ask these primitive capabilities before checking
+			// their own headroom, including when linking an LLVM-built provider.
+			if RuntimePolicySource(self.current.source,self.stdlibSources["runtime"]) and
+				(strings.Contains(define,"@mehfn.MehRuntimeAmd64CallbackFrames(") or strings.Contains(define,"@mehfn.MehRuntimeAmd64BootstrapFrames(")) { ret }
+			if strings.Contains(define, "@mehfn.coroRootsResume(") or strings.Contains(define, "@mehfn.coroRootsRelocate(") or
+				strings.Contains(define, "@mehfn.coroStackCopyArena(") or
+				strings.Contains(define, "@mehfn.coroStackCopyArenaNative(") or
+				strings.Contains(define, "@mehfn.coroStackMigrate(") or
+				strings.Contains(define, "@mehfn.coroStackMigrateNative(") or
+				strings.Contains(define, "@mehfn.coroMorestack(") or
+				strings.Contains(define, "@mehfn.coroStackGrowthSignal(")
+			{
+				ret
+			}
+		}
+		sp = self.temp()
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			self.emit("  " + sp + " = call ptr @llvm.sponentry.p0()")
+		}
+		else
+		{
+			self.emit("  " + sp + " = call ptr @llvm.frameaddress.p0(i32 0)")
+		}
+		spInt = self.temp()
+		self.emit("  " + spInt + " = ptrtoint ptr " + sp + " to i64")
+		limit = self.temp()
+		if self.containsStr(self.targetTriple, "aarch64") or self.containsStr(self.targetTriple, "arm64")
+		{
+			self.emit("  " + limit + " = call i64 @llvm.read_register.i64(metadata !0)")
+		}
+		else if self.containsStr(self.targetTriple, "x86_64") and !self.containsStr(self.targetTriple, "linux")
+		{
+			self.emit("  " + limit + " = call i64 @llvm.read_register.i64(metadata !0)")
+		}
+		else
+		{
+			self.emit("  " + limit + " = call i64 @meh_stack_limit()")
+		}
+		room = self.temp()
+		self.emit("  " + room + " = sub i64 " + spInt + ", " + limit)
+		need = self.temp()
+		self.emit("  " + need + " = icmp slt i64 " + room + ", 768")
+		grow = self.newLabel("stack.grow")
+		body = self.newLabel("stack.body")
+		self.emit("  br i1 " + need + ", label %" + grow + ", label %" + body)
+		self.emitBlock(grow)
+		self.emit("  call void @meh_morestack(i64 768)")
+		self.emit("  br label %" + body)
+		self.emitBlock(body)
+	}
+
+	fn isAllocaLine(line:string) bool
+	{
+		bs = strbytes(line)
+		// An alloca line looks like "  %v<name>_<n> = alloca ...". Match the
+		// alloca keyword with its surrounding " = alloca " context so a store
+		// referencing a slot whose name embeds "alloca" (e.g. %vallocated) is
+		// not mistaken for one.
+		if len(bs) >= 3 and bs[0] == 32 and bs[1] == 32
+		{
+			for i = 2; i + 11 <= len(bs); i += 1
+			{
+				if bs[i] == 32 and bs[i + 1] == 61 and bs[i + 2] == 32
+					and str(bs, i + 3, 6) == "alloca"
+				{
+					ret true
+				}
+			}
+		}
+		ret false
+	}
+
+	// ---- stack reserve ------------------------------------------------------
+
+	// patchStackReserve matches the C++ driver's insertStackCheck: the
+	// prologue check must reserve the function's own alloca bytes plus a
+	// margin, so a large frame migrates before it overruns a dense coroutine
+	// arena slot. The check is emitted before the body, so the constant is
+	// rewritten once every alloca is known.
+	fn patchStackReserve()
+	{
+		if !self.usesCoro { ret }
+		total:int64 = 0
+		for i = 0; i < len(self.fnOut); i += 1
+		{
+			line = self.fnOut[i]
+			if !self.isAllocaLine(line) { continue }
+			at = strings.IndexOf(line, "alloca ")
+			if at < 0 { continue }
+			rest = strings.Substring(line, at + 7, len(line) - (at + 7))
+			comma = strings.IndexOf(rest, ",")
+			if comma < 0
+			{
+				total += self.irTypeSize(rest)
+				continue
+			}
+			typeText = self.irTrim(strings.Substring(rest, 0, comma))
+			after = self.irTrim(strings.Substring(rest, comma + 1, len(rest) - (comma + 1)))
+			if syntax.StrHasPrefix(after, "align")
+			{
+				total += self.irTypeSize(typeText)
+				continue
+			}
+			// Count form: "alloca <ty>, i64 <N>, align 8".
+			sp = strings.IndexOf(after, " ")
+			if sp < 0
+			{
+				total += self.irTypeSize(typeText)
+				continue
+			}
+			countText = self.irTrim(strings.Substring(after, sp + 1, len(after) - (sp + 1)))
+			c2 = strings.IndexOf(countText, ",")
+			if c2 >= 0 { countText = self.irTrim(strings.Substring(countText, 0, c2)) }
+			n = atoi(countText)
+			if n < 1 { n = 1 }
+			total += n * self.irTypeSize(typeText)
+		}
+		if total <= 0 { ret }
+		reserve = total + 768
+		for i = 0; i < len(self.fnOut); i += 1
+		{
+			line = self.fnOut[i]
+			if syntax.StrHasPrefix(line, "  ") and strings.Contains(line, "= icmp slt i64 ") and strings.HasSuffix(line, ", 768")
+			{
+				self.fnOut[i] = strings.Substring(line, 0, len(line) - 3) + reserve.str()
+			}
+			else if strings.Contains(line, "@meh_morestack(i64 768)")
+			{
+				marker = "@meh_morestack(i64 768)"
+				at = strings.IndexOf(line, marker)
+				self.fnOut[i] = strings.Substring(line, 0, at) + "@meh_morestack(i64 " + reserve.str() + ")"
+			}
+		}
+	}
+
+	// hoistAllocas moves every fixed-size alloca outside the entry-block
+	// prologue into that prologue, mirroring the C++ driver's hoistAllocas pass.
+	// This includes late entry-block allocas: coroutine-root setup must not take
+	// the address of a slot before LLVM has seen its definition. An alloca left
+	// inside a loop body is also a dynamic stack allocation that leaks a slot
+	// every iteration, so a dead-body tight loop overflows the stack.
+	// Only constant-size allocas are moved (the "i64 N" form); dynamic-size
+	// ones stay put. Relative order is preserved: moved allocas are reinserted
+	// in the order they were collected immediately after the entry label.
+	fn hoistAllocas()
+	{
+		if len(self.fnOut) == 0
+		{
+			ret
+		}
+		// fnOut contains only the current function. Completed functions are
+		// appended to functionsOut after their allocas have been hoisted.
+		work = self.fnOut
+		entryIdx = -1
+		for i = 0; i < len(work); i += 1
+		{
+			if work[i] == "entry:"
+			{
+				entryIdx = i
+				break
+			}
+		}
+		if entryIdx < 0 { entryIdx = 0 }
+		// Consecutive allocas immediately after entry are already in the
+		// prologue. Every other fixed alloca is collected, even if it occurs
+		// later in the entry block after a call.
+		prologueEnd = entryIdx + 1
+		for prologueEnd < len(work) and self.isAllocaLine(work[prologueEnd])
+		{
+			prologueEnd += 1
+		}
+		collected = new([]string)
+		kept = new([]string)
+		for i = 0; i < len(work); i += 1
+		{
+			line = work[i]
+			if !self.isAllocaLine(line)
+			{
+				append(kept, line)
+				continue
+			}
+			if (i > entryIdx and i < prologueEnd) or !syntax.StrHasPrefix(line, "  %") or !self.isFixedAlloca(line)
+			{
+				append(kept, line)
+				continue
+			}
+			append(collected, line)
+		}
+		if len(collected) == 0
+		{
+			self.fnOut = kept
+			ret
+		}
+		// Rebuild: splice moved allocas immediately after entry. Existing
+		// prologue allocas and all initialisation stores retain their positions.
+		out = new([]string)
+		placed = false
+		for i = 0; i < len(kept); i += 1
+		{
+			append(out, kept[i])
+			if !placed and kept[i] == "entry:"
+			{
+				for j = 0; j < len(collected); j += 1
+				{
+					append(out, collected[j])
+				}
+				placed = true
+			}
+		}
+		if !placed
+		{
+			for j = 0; j < len(collected); j += 1
+			{
+				append(out, collected[j])
+			}
+		}
+		self.fnOut = out
+	}
+
+	fn finishFunction()
+	{
+		self.hoistAllocas()
+		self.initialiseMinimalRecordFlags()
+		self.initialiseFunctionDeferHolds()
+		self.patchCancellationFrames()
+		self.patchCoroutineRoots()
+		self.patchStackReserve()
+		self.patchRuntimeFrameEntry()
+		if self.debugInfo and len(self.fnOut) > 0 and strings.HasPrefix(self.fnOut[0], "define ")
+		{
+			line = self.fnOut[0]
+			at = -1
+			bs = strbytes(line)
+			for i = 0; i + 1 < len(bs); i += 1
+			{
+				if bs[i] == 32 and bs[i + 1] == 123 { at = i }
+			}
+			if at >= 0
+			{
+				id = 900010 + len(self.debugMetadata)
+				self.fnOut[0] = strings.Substring(line, 0, at) + " !dbg !" + id.str() + strings.Substring(line, at, len(line) - at)
+				for i = 1; i < len(self.fnOut); i += 1
+				{
+					if strings.HasPrefix(self.fnOut[i], "  ")
+					{
+						self.fnOut[i] = self.fnOut[i] + ", !dbg !" + (id + 100000).str()
+					}
+				}
+				append(self.debugMetadata, id.str())
+			}
+		}
+		for i = 0; i < len(self.fnOut); i += 1
+		{
+			append(self.functionsOut, self.fnOut[i])
+		}
+		self.fnOut = new([]string)
+		self.inFunction = false
+		self.fnDeferHolds = new(map[string]DeferredOwnedSlot)
+		self.cancelFlags = new(map[string]string)
+		self.cancelTypes = new(map[string]SType)
+		self.cancelSlots = new([]string)
+		self.manualImplicitParameters = new(map[string]SType)
+	}
+
+	fn isFixedAlloca(line:string) bool
+	{
+		// mehc only emits constant-size allocas ("alloca <ty>" or
+		// "alloca <ty>, i64 <const>, align 8"); the array-size form with a
+		// register operand is never produced, so every alloca is hoistable.
+		ret self.isAllocaLine(line)
+	}
+
+	fn slot(name:string) string
+	{
+		s, has = self.slots[name]
+		if has
+		{
+			ret s
+		}
+		self.counter = self.counter + 1
+		s = "%v" + name + "_" + self.counter.str()
+		self.slots[name] = s
+		ret s
+	}
+
+	// declareSlot creates a fresh slot for a variable declaration, so a
+	// redeclaration (e.g. a loop variable in a later scope) gets its own slot.
+	fn declareSlot(name:string) string
+	{
+		self.counter = self.counter + 1
+		s = "%v" + name + "_" + self.counter.str()
+		self.slots[name] = s
+		ret s
+	}
+}

@@ -58,7 +58,9 @@ end
 RUBY
 ruby - "$source_root" "$tmp/unit" <<'RUBY_SIDECARS'
 root, unit = ARGV
-source = File.read(root + '/mehc/arm64_backend.meh')
+path = root + '/mehc/arm64_backend_object.meh'
+path = root + '/mehc/arm64_backend.meh' unless File.file?(path)
+source = File.read(path)
 body = source[/^\tif o\.emitAsm and o\.cacheOutput != nil \{ o\.cacheOutput\.assembly = strbytes\(source\) \}\n\tif o\.emitAsm and [^\n]+\n\t\{\n.*?^\t\}/m] or abort 'missing native assembly publication'
 text = "@mod mehc\nfn generalAssemblyPublication(source:string, outPath:string, o:BuildOptions) int64\n{\n#{body}\n\tret 0\n}\n"
 source = File.read(root + '/mehc/arm64_native_objects.meh')

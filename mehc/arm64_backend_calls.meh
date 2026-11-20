@@ -1,0 +1,232 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc syntax
+
+// Calls receive raw variadic arguments from the analyser. Pack the trailing
+// values into the list parameter expected by the function or method ABI.
+// A final `values...` argument already has that list representation and stays
+// unchanged.
+fn arm64VariadicSignature(sig:compiler.FnSig) bool
+{
+	if sig == nil or len(sig.paramNames) == 0 { ret false }
+	name = sig.paramNames[len(sig.paramNames) - 1]
+	ret strings.HasPrefix(name, "...") or strings.Contains(name, ":...")
+}
+
+fn arm64FixedParameterCount(sig:compiler.FnSig) int64
+{
+	count = len(sig.paramNames)
+	if arm64VariadicSignature(sig) { count -= 1 }
+	ret count
+}
+
+fn arm64PackVariadicArguments(values:[]syntax.Node, sig:compiler.FnSig, n:syntax.Node, s:Arm64State, parameterOffset:int64) []syntax.Node
+{
+	if !arm64VariadicSignature(sig) { ret values }
+	fixed = arm64FixedParameterCount(sig) - parameterOffset
+	if fixed < 0 or len(values) < fixed { ret values }
+	if len(values) > fixed and values[len(values) - 1].flag { ret values }
+	arguments = new([]syntax.Node)
+	for i = 0; i < fixed; i += 1 { append(arguments, values[i]) }
+	if fixed + parameterOffset >= len(sig.params) { ret arguments }
+	list = new syntax.Node(syntax.N.List)
+	list.source = n.source
+	list.line = n.line
+	list.text2 = arm64TypeKey(arm64ListElementFor(sig.params[fixed + parameterOffset], s))
+	for i = fixed; i < len(values); i += 1 { append(list.parts, values[i]) }
+	append(arguments, list)
+	ret arguments
+}
+
+fn arm64InterfaceCallArguments(n:syntax.Node, sig:compiler.FnSig, s:Arm64State) []syntax.Node
+{
+	ret arm64PackVariadicArguments(n.extra, sig, n, s, 0)
+}
+
+fn arm64DirectCallPartArguments(n:syntax.Node, s:Arm64State) []syntax.Node
+{
+	if n.kind == syntax.N.Call { ret arm64PackVariadicArguments(n.parts, s.signatures[n.text], n, s, 0) }
+	ret n.parts
+}
+
+fn arm64InterfaceCallExtraArguments(n:syntax.Node, s:Arm64State) []syntax.Node
+{
+	call = arm64FunctionInvokeCall(n, s)
+	if call != nil
+	{
+		info = arm64InterfaceInfo(arm64ExprType(call.parts[0], s), s)
+		if info != nil { ret arm64InterfaceCallArguments(call, info.methods["invoke"], s) }
+	}
+	if n.kind != syntax.N.MemberCall or len(n.parts) == 0 { ret n.extra }
+	t = arm64ExprType(n.parts[0], s)
+	if t.kind != compiler.TK.Interface { ret arm64PackVariadicArguments(n.extra, arm64CallSignature(n, s), n, s, 1) }
+	info = arm64InterfaceInfo(t, s)
+	if info == nil { ret n.extra }
+	ret arm64InterfaceCallArguments(n, info.methods[n.text], s)
+}
+
+fn arm64NamedFunctionValueCall(n:syntax.Node, s:Arm64State) bool
+{
+	if n.kind != syntax.N.Call { ret false }
+	t = s.localTypes[n.text]
+	if t == nil { t = s.globalTypes[n.text] }
+	ret t != nil and t.kind == compiler.TK.Interface and strings.HasPrefix(t.name, "fn:")
+}
+
+fn arm64MaxCallArity(n:syntax.Node) int64
+{
+	maximum = int64(0)
+	// Indexed operations can hold a receiver across a parking replacement.
+	if n.kind == syntax.N.Index { maximum = 3 }
+	if n.kind == syntax.N.Slice or n.kind == syntax.N.ColonSubscript { maximum = 1 }
+	// A named call may invoke a local function value with an implicit receiver.
+	if n.kind == syntax.N.Call and len(n.parts) + 1 > maximum { maximum = len(n.parts) + 1 }
+	if n.kind == syntax.N.New and len(n.parts) > 0 and len(n.parts) + 1 > maximum { maximum = len(n.parts) + 1 }
+	if n.kind == syntax.N.MemberCall and len(n.parts) > 0 and len(n.extra) + 1 > maximum { maximum = len(n.extra) + 1 }
+	if n.kind == syntax.N.CallIndirect and len(n.parts) > 0 and len(n.extra) + 1 > maximum { maximum = len(n.extra) + 1 }
+	for child = n.parts { value = arm64MaxCallArity(child); if value > maximum { maximum = value } }
+	for child = n.extra { value = arm64MaxCallArity(child); if value > maximum { maximum = value } }
+	for child = n.more { value = arm64MaxCallArity(child); if value > maximum { maximum = value } }
+	for child = n.tail { value = arm64MaxCallArity(child); if value > maximum { maximum = value } }
+	ret maximum
+}
+
+fn arm64MaxResultArity(n:syntax.Node) int64
+{
+	maximum = int64(0)
+	if n.kind == syntax.N.CallIndirect and len(n.parts) > 0 { maximum = 1 }
+	if n.kind == syntax.N.MultiAssign and len(n.extra) > maximum { maximum = len(n.extra) }
+	if n.kind == syntax.N.Return and len(n.parts) > maximum { maximum = len(n.parts) }
+	for child = n.parts { value = arm64MaxResultArity(child); if value > maximum { maximum = value } }
+	for child = n.extra { value = arm64MaxResultArity(child); if value > maximum { maximum = value } }
+	for child = n.more { value = arm64MaxResultArity(child); if value > maximum { maximum = value } }
+	for child = n.tail { value = arm64MaxResultArity(child); if value > maximum { maximum = value } }
+	ret maximum
+}
+
+
+fn arm64FunctionKey(name:string, module:string, primaryModule:string) string
+{
+	if (module == "main" or module == primaryModule) and strings.HasPrefix(name, module + ".") { ret strings.Substring(name, len(module) + 1, len(name) - len(module) - 1) }
+	if module == "" or module == "main" or module == primaryModule { ret name }
+	if strings.HasPrefix(name, module + ".") { ret name }
+	ret module + "." + name
+}
+
+fn arm64Symbol(name:string, sig:compiler.FnSig, primaryModule:string) string
+{
+	if sig != nil and !sig.isExtern and len(sig.abiSymbol) > 0 { ret arm64EncodeSymbol("_" + sig.abiSymbol) }
+	if sig != nil and sig.isExtern
+	{
+		if len(sig.abiSymbol) > 0 { ret "_" + sig.abiSymbol }
+		ret "_" + arm64CExternName(name, sig)
+	}
+	if name == "main" { ret "_meh.user.main" }
+	if sig != nil and sig.module != "" and sig.module != "main" and sig.module != primaryModule
+	{
+		functionName = name
+		prefix = sig.module + "."
+		if strings.HasPrefix(functionName, prefix) { functionName = strings.Substring(functionName, len(prefix), len(functionName) - len(prefix)) }
+		ret arm64EncodeSymbol("_mehfn." + sig.module + "." + functionName)
+	}
+	ret arm64EncodeSymbol("_" + name)
+}
+
+fn arm64CallArguments(n:syntax.Node) []syntax.Node
+{
+	if n.kind == syntax.N.MemberCall { ret n.extra }
+	ret n.parts
+}
+
+fn arm64FunctionReferenceClass(node:syntax.Node, s:Arm64State) string
+{
+	if node == nil or node.kind != syntax.N.Name or s.localTypes[node.text] != nil { ret "" }
+	candidate = "__fnref_" + node.text
+	if s.classTypes[candidate] { ret candidate }
+	for className, isClass = s.classTypes { if isClass and strings.HasSuffix(className, "." + candidate) { ret className } }
+	ret ""
+}
+
+fn arm64ResolveCallKey(n:syntax.Node, currentModule:string, primaryModule:string, a:compiler.Analyzer, signatures:map[string]compiler.FnSig) string
+{
+	name = n.text
+	if n.kind == syntax.N.MemberCall
+	{
+		if len(n.parts) == 0 or n.parts[0].kind != syntax.N.Name { ret "" }
+		name = n.parts[0].text + "." + n.text
+		// Progname is a runtime function exposed as os.Progname by the
+		// analyser, rather than a declaration in the os module.
+		if n.parts[0].text == "os" and n.text == "Progname" { name = n.text }
+	}
+	if n.kind == syntax.N.Call and !strings.HasPrefix(name, currentModule + ".")
+	{
+		localName = arm64FunctionKey(name, currentModule, primaryModule)
+		if signatures[localName] != nil { ret localName }
+	}
+	sig = a.functions[name]
+	if sig == nil
+	{
+		if signatures[name] != nil { ret name }
+		ret ""
+	}
+	key = arm64FunctionKey(n.text, sig.module, primaryModule)
+	if sig.module == "" and compiler.IntrinsicCallName(name, a.intrinsicModules) != name and signatures[name] != nil { ret name }
+	if signatures[key] != nil { ret key }
+	// Analyzer-qualified call names can include the module prefix already.
+	if signatures[name] != nil { ret name }
+	ret ""
+}
+
+fn arm64QualifyCalls(n:syntax.Node, currentModule:string, primaryModule:string, a:compiler.Analyzer, signatures:map[string]compiler.FnSig, names:map[string]bool)
+{
+	if n.kind == syntax.N.For or n.kind == syntax.N.Lambda or n.kind == syntax.N.MatchCase { names = arm64ClosureScope(names) }
+	if n.kind == syntax.N.MatchCase and (n.text == "OK" or n.text == "Err") { for binding = n.parts { names[binding.text] = true } }
+	variableCall = n.kind == syntax.N.Call and names[n.text]
+	if n.kind == syntax.N.MemberCall and len(n.parts) > 0 and n.parts[0].kind == syntax.N.Name and names[n.parts[0].text] { variableCall = true }
+	// The builtin constructs the same owned storage as a bracket literal.
+	// Keep callback variables named list on the indirect-call path.
+	if n.kind == syntax.N.Call and n.text == "list" and !variableCall
+	{
+		n.kind = syntax.N.List
+		n.text = ""
+	}
+	// Coroutine builtins must keep using the shared runtime library registry.
+	if (n.kind == syntax.N.Call or n.kind == syntax.N.MemberCall) and !arm64CoroutineBuiltin(n) and !variableCall
+	{
+		key = arm64ResolveCallKey(n, currentModule, primaryModule, a, signatures)
+		if len(key) > 0
+		{
+			args = arm64CallArguments(n)
+			n.kind = syntax.N.Call
+			n.text = key
+			n.parts = args
+			n.extra = new([]syntax.Node)
+		}
+	}
+	for child = n.parts { arm64QualifyCalls(child, currentModule, primaryModule, a, signatures, names) }
+	if n.kind == syntax.N.MultiAssign { for target = n.extra { if target.kind == syntax.N.Name and target.boundGlobal == "" { names[target.text] = true } } }
+	extraNames = names
+	if n.kind == syntax.N.If { extraNames = arm64ClosureScope(names) }
+	for child = n.extra { arm64QualifyCalls(child, currentModule, primaryModule, a, signatures, extraNames) }
+	moreNames = arm64ClosureScope(names)
+	for child = n.more { arm64QualifyCalls(child, currentModule, primaryModule, a, signatures, moreNames) }
+	tailNames = arm64ClosureScope(names)
+	for child = n.tail { arm64QualifyCalls(child, currentModule, primaryModule, a, signatures, tailNames) }
+	if n.kind == syntax.N.VarDecl or n.kind == syntax.N.Param { names[n.text] = true }
+}
+
+fn arm64CallSignature(call:syntax.Node, s:Arm64State) compiler.FnSig
+{
+	if call.kind == syntax.N.Group and len(call.parts) == 1 { ret arm64CallSignature(call.parts[0], s) }
+	if call.kind == syntax.N.New { ret arm64ConstructorSignature(call, s) }
+	functionCall = arm64FunctionInvokeCall(call, s)
+	if functionCall != nil { call = functionCall }
+	if call.kind == syntax.N.Call { ret s.signatures[call.text] }
+	if call.kind != syntax.N.MemberCall or len(call.parts) == 0 { ret nil }
+	receiver = arm64ExprType(call.parts[0], s)
+	info = arm64InterfaceInfo(receiver, s)
+	if info != nil { ret info.methods[call.text] }
+	ret s.signatures[arm64MethodKey(receiver, call.text, s)]
+}

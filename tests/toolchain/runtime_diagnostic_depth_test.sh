@@ -15,9 +15,10 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/arm64_runtime_policy_depth.meh" "$tmp/unit/unit.meh"
 printf '@mod mehc\n' > "$tmp/unit/actual.meh"
-for function in arm64NodeDepth arm64NodeDepthValue arm64ConstantKey; do
-	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_backend.meh" >> "$tmp/unit/actual.meh"
+for function in arm64NodeDepth arm64NodeDepthValue; do
+	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_backend_locals.meh" >> "$tmp/unit/actual.meh"
 done
+sed -n '/^fn arm64ConstantKey(/,/^}/p' "$root/mehc/arm64_backend_symbols.meh" >> "$tmp/unit/actual.meh"
 for function in arm64ConstantBool arm64ConstantFalseLoop arm64ConstantNatural arm64ConstantBoolValue; do
 	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_constant_branches.meh" >> "$tmp/unit/actual.meh"
 done

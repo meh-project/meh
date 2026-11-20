@@ -1,0 +1,163 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn analyseLambda(n:syntax.Node) SType
+	{
+		self.validateDeclarationNames(n.extra, "parameter", "anonymous function")
+		if n.line <= 0 { n.line = self.curLine }
+		if len(n.source) == 0 { n.source = self.currentSource }
+		params = new([]string)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				self.checkBareTypeRef(p.parts[0].text)
+				ty = self.fnTypeKey(self.typeFromName(p.parts[0].text))
+			}
+			append(params, ty)
+		}
+		results = new([]string)
+		fnResults = new([]string)
+		for i = 0; i < len(n.more); i += 1
+		{
+			self.checkBareTypeRef(n.more[i].text)
+			append(results, fnValueResultKey(self, n.more[i].text, n.extra, false))
+			append(fnResults, fnValueResultKey(self, n.more[i].text, n.extra, true))
+		}
+		// A closure cannot capture self.
+		self.walkSelf(n)
+		fnType = encodeFnType(params, fnResults)
+		self.ensureFnInterface(fnType)
+		// Type the lambda body so its errors are reported.
+		savedManualDefers = self.manualDeferredPaths
+		savedManualDeferScopes = self.manualDeferredPathScopes
+		savedManualDeferConditions = self.manualDeferredPathConditions
+		savedManualPredicate = self.trackManualDeferredPredicate
+		savedManualFloor = self.manualOwnershipScopeFloor
+		savedManualBorrowOwners = self.manualDeferredBorrowOwners
+		self.manualDeferredPaths = self.emptyManualDeferredPaths()
+		self.manualDeferredPathScopes = self.emptyManualDeferredPathScopes()
+		self.manualDeferredPathConditions = self.emptyManualDeferredPathConditions()
+		self.trackManualDeferredPredicate = false
+		self.manualOwnershipScopeFloor = len(self.scopes)
+		savedFunction = self.functionScope
+		savedResultNames = self.currentResultNames
+		savedParameterNames = self.currentParameterNames
+		savedOwnership = self.currentOwnership
+		savedUnsafe = self.currentUnsafe
+		savedLoop = self.loopDepth
+		savedPooled = self.inPooled
+		savedPools = self.poolNames
+		savedExpected = self.expectedType
+		savedLine = self.curLine
+		deferred:DeferredAnalysisState = nil
+		if n.flag { deferred = self.beginDeferredAnalysis() }
+		self.functionScope = true
+		self.currentResultNames = new([]string)
+		self.currentParameterNames = new([]string)
+		self.currentOwnership = self.moduleOwnership
+		self.currentUnsafe = false
+		if n.flag
+		{
+			self.currentOwnership = n.text
+			self.currentUnsafe = n.value != 0
+		}
+		self.loopDepth = 0
+		self.inPooled = false
+		self.poolNames = new([]string)
+		self.expectedType = makeType(TK.Invalid)
+		self.pushScope()
+		declared = new(map[string]bool)
+		for i = 0; i < len(n.extra); i += 1
+		{
+			p = n.extra[i]
+			ty = ""
+			if len(p.parts) > 0
+			{
+				ty = p.parts[0].text
+			}
+			if syntax.StrHasPrefix(ty, "weak:")
+			{
+				self.error("weak references are only allowed on fields, not parameters")
+			}
+			declared[p.text] = true
+			append(self.currentParameterNames, p.text)
+			parameter = new VarInfo(self.typeFromName(ty), false)
+			parameter.borrowReturnSource = p.text
+			self.declareVariable(p.text, parameter)
+		}
+		savedResults = self.currentResults
+		savedReturns = self.currentReturns
+		savedFlow = self.flowContinues
+		self.currentResults = new([]SType)
+		for i = 0; i < len(n.more); i += 1
+		{
+			if syntax.StrHasPrefix(n.more[i].text, "weak:")
+			{
+				self.error("weak references are only allowed on fields, not return values")
+			}
+			append(self.currentResults, self.typeFromName(n.more[i].text))
+			append(self.currentResultNames, n.more[i].text)
+		}
+		self.currentReturns = false
+		self.analyseStatements(n.tail)
+		self.currentResults = savedResults
+		self.manualDeferredPaths = savedManualDefers
+		self.manualDeferredPathScopes = savedManualDeferScopes
+		self.manualDeferredPathConditions = savedManualDeferConditions
+		self.trackManualDeferredPredicate = savedManualPredicate
+		self.manualOwnershipScopeFloor = savedManualFloor
+		self.manualDeferredBorrowOwners = savedManualBorrowOwners
+		self.currentReturns = savedReturns
+		self.flowContinues = savedFlow
+		self.popScope()
+		if n.flag { self.restoreDeferredScopes(deferred) }
+		self.functionScope = savedFunction
+		self.currentResultNames = savedResultNames
+		self.currentParameterNames = savedParameterNames
+		self.currentOwnership = savedOwnership
+		self.currentUnsafe = savedUnsafe
+		self.loopDepth = savedLoop
+		self.inPooled = savedPooled
+		self.poolNames = savedPools
+		self.expectedType = savedExpected
+		self.curLine = savedLine
+		// Synthesise the closure class and record it on the node so the emitter
+		// constructs the value at the expression site.
+		captured = new([]string)
+		self.captureSeen = new(map[string]bool)
+		savedDeferCapture = self.scopedDeferCapture
+		self.scopedDeferCapture = n.flag
+		for i = 0; i < len(n.tail); i += 1
+		{
+			self.collectCaptures(n.tail[i], declared, captured)
+		}
+		self.scopedDeferCapture = savedDeferCapture
+		self.recordScalarClosureCaptures(n,captured)
+		n.text2 = self.synthesizeClosure(n, params, results, fnType, captured)
+		if n.flag { self.endDeferredAnalysis(deferred) }
+		if n.flag and n.text == "manual" { self.transferManualDeferredCoroutines(captured, n) }
+		ret new SType(TK.Interface, 0, fnType)
+	}
+
+	fn analyseIndirectCall(n:syntax.Node) SType
+	{
+		callee = self.analyseExpr(n.parts[0])
+		if syntax.StrHasPrefix(callee.name, "fn:")
+		{
+			self.analyseFnValueArguments(callee.name, n.extra)
+			if self.scalarExpressionTypes!=nil { self.scalarExpressionTypes.recordCallable(n,n.parts[0],callee) }
+			ret self.fnValueResult(callee.name)
+		}
+		for i = 0; i < len(n.extra); i += 1 { self.analyseExpr(n.extra[i]) }
+		if callee.kind != TK.Invalid
+		{
+			self.error("cannot call a value of type " + typeName(callee) + "; a function value is required")
+		}
+		ret makeType(TK.Invalid)
+	}
+}

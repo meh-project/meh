@@ -1,0 +1,464 @@
+@mod compiler
+@inc syntax
+@inc strings
+
+extend class IrGen
+{
+	fn tupleTypeKey(t:SType) string
+	{
+		if t.kind == TK.Struct or t.kind == TK.Tuple { ret tupleLaneKey(t.name) }
+		if t.kind == TK.Interface and syntax.StrHasPrefix(t.name, "fn:") { ret tupleLaneKey(t.name) }
+		if t.kind == TK.Interface { ret tupleLaneKey("iface:" + t.name) }
+		// Built-ins such as len use the default numeric width. Stored tuple
+		// keys must resolve back to that type rather than an invalid int0.
+		if (t.kind == TK.Int or t.kind == TK.UInt or t.kind == TK.Float) and t.width == 0
+		{ ret valueTypeName(t.kind) + "64" }
+		ret tupleLaneKey(typeName(t))
+	}
+
+	fn tupleElementTypes(t:SType) []SType
+	{
+		out = new([]SType)
+		for key = tupleTypeParts(t.name) { append(out, self.typeFromTypeName(key)) }
+		ret out
+	}
+
+	fn irTrim(s:string) string
+	{
+		bs = strbytes(s)
+		lo = 0
+		hi = len(bs)
+		for lo < hi and (bs[lo] == 32 or bs[lo] == 9) { lo += 1 }
+		for hi > lo and (bs[hi - 1] == 32 or bs[hi - 1] == 9) { hi -= 1 }
+		ret str(bs, lo, hi - lo)
+	}
+
+	fn irAlignUp(value:int64, align:int64) int64
+	{
+		if align <= 1 { ret value }
+		rem = value % align
+		if rem == 0 { ret value }
+		ret value + (align - rem)
+	}
+
+	fn irTypeAlign(text:string) int64
+	{
+		s = self.irTrim(text)
+		if s == "i1" or s == "i8" { ret 1 }
+		if s == "i16" { ret 2 }
+		if s == "i32" or s == "float" { ret 4 }
+		if s == "i64" or s == "double" or s == "ptr" { ret 8 }
+		if syntax.StrHasPrefix(s, "%") { ret self.irStructAlign(strings.Substring(s, 1, len(s) - 1)) }
+		if syntax.StrHasPrefix(s, "[") { ret self.irTypeAlign(self.irArrayElement(s)) }
+		if syntax.StrHasPrefix(s, "{") { ret self.irStructBodyAlign(strings.Substring(s, 1, len(s) - 2)) }
+		ret 8
+	}
+
+	fn irTypeSize(text:string) int64
+	{
+		s = self.irTrim(text)
+		if s == "i1" or s == "i8" { ret 1 }
+		if s == "i16" { ret 2 }
+		if s == "i32" or s == "float" { ret 4 }
+		if s == "i64" or s == "double" or s == "ptr" { ret 8 }
+		if syntax.StrHasPrefix(s, "%") { ret self.irStructSize(strings.Substring(s, 1, len(s) - 1)) }
+		if syntax.StrHasPrefix(s, "[")
+		{
+			body = strings.Substring(s, 1, len(s) - 2)
+			at = strings.IndexOf(body, " x ")
+			if at < 0 { ret 8 }
+			n = atoi(self.irTrim(strings.Substring(body, 0, at)))
+			elem = strings.Substring(body, at + 3, len(body) - (at + 3))
+			if n <= 0 { ret 8 }
+			ret n * self.irTypeSize(elem)
+		}
+		if syntax.StrHasPrefix(s, "{") { ret self.irStructBodySize(strings.Substring(s, 1, len(s) - 2)) }
+		ret 8
+	}
+
+	fn irArrayElement(s:string) string
+	{
+		body = strings.Substring(s, 1, len(s) - 2)
+		at = strings.IndexOf(body, " x ")
+		if at < 0 { ret "i8" }
+		ret strings.Substring(body, at + 3, len(body) - (at + 3))
+	}
+
+	fn irStructBodySize(body:string) int64
+	{
+		size, _ = self.irStructBodyLayout(body)
+		ret size
+	}
+
+	fn irStructBodyAlign(body:string) int64
+	{
+		_, align = self.irStructBodyLayout(body)
+		ret align
+	}
+
+	fn irStructBodyLayout(body:string) int64, int64
+	{
+		fields = new([]string)
+		bytes = strbytes(body)
+		start = int64(0)
+		depth = int64(0)
+		for index = 0; index <= len(body); index += 1
+		{
+			if index < len(body)
+			{
+				if bytes[index] == 91 or bytes[index] == 123 or bytes[index] == 40 { depth += 1 }
+				if bytes[index] == 93 or bytes[index] == 125 or bytes[index] == 41 { depth -= 1 }
+				if bytes[index] != 44 or depth != 0 { continue }
+			}
+			append(fields, str(bytes, start, index - start))
+			start = index + 1
+		}
+		offset:int64 = 0
+		maxAlign:int64 = 1
+		for i = 0; i < len(fields); i += 1
+		{
+			f = self.irTrim(fields[i])
+			if len(f) == 0 { continue }
+			fa = self.irTypeAlign(f)
+			fs = self.irTypeSize(f)
+			offset = self.irAlignUp(offset, fa)
+			offset += fs
+			if fa > maxAlign { maxAlign = fa }
+		}
+		ret self.irAlignUp(offset, maxAlign), maxAlign
+	}
+
+	fn irStructSize(name:string) int64
+	{
+		if name == "meh.str" { ret 32 }
+		if name == "meh.list" { ret 32 }
+		if name == "meh.iface" { ret 16 }
+		if name == "meh.select_case" { ret 32 }
+		cached, has = self.structSizes[name]
+		if has { ret cached }
+		self.structSizes[name] = 0
+		size:int64 = 0
+		prefix = "%" + name + " = type "
+		for i = 0; i < len(self.typeDefs); i += 1
+		{
+			line = self.typeDefs[i]
+			if !syntax.StrHasPrefix(line, prefix) { continue }
+			body = self.irTrim(strings.Substring(line, len(prefix), len(line) - len(prefix)))
+			if syntax.StrHasPrefix(body, "{") and strings.HasSuffix(body, "}")
+			{
+				size = self.irStructBodySize(strings.Substring(body, 1, len(body) - 2))
+			}
+			break
+		}
+		self.structSizes[name] = size
+		ret size
+	}
+
+	fn irStructAlign(name:string) int64
+	{
+		if name == "meh.str" or name == "meh.list" or name == "meh.iface" or name == "meh.select_case" { ret 8 }
+		cached, has = self.structAligns[name]
+		if has { ret cached }
+		self.structAligns[name] = 1
+		align:int64 = 1
+		prefix = "%" + name + " = type "
+		for i = 0; i < len(self.typeDefs); i += 1
+		{
+			line = self.typeDefs[i]
+			if !syntax.StrHasPrefix(line, prefix) { continue }
+			body = self.irTrim(strings.Substring(line, len(prefix), len(line) - len(prefix)))
+			if syntax.StrHasPrefix(body, "{") and strings.HasSuffix(body, "}")
+			{
+				align = self.irStructBodyAlign(strings.Substring(body, 1, len(body) - 2))
+			}
+			break
+		}
+		self.structAligns[name] = align
+		ret align
+	}
+
+	// ---- type mapping -------------------------------------------------------
+
+	fn typeName(t:SType) string
+	{
+		if t.kind == TK.Str
+		{
+			ret "string"
+		}
+		if t.kind == TK.Float
+		{
+			ret "float64"
+		}
+		if t.kind == TK.Bool
+		{
+			ret "bool"
+		}
+		if t.kind == TK.UInt
+		{
+			ret "uint64"
+		}
+		if t.kind == TK.Int
+		{
+			ret "int64"
+		}
+		if t.kind == TK.Tuple
+		{
+			ret "tuple"
+		}
+		if t.kind == TK.Interface and syntax.StrHasPrefix(t.name, "fn:")
+		{
+			ret self.fnTypeDisplay(t.name)
+		}
+		if t.kind == TK.Interface
+		{
+			ret t.name
+		}
+		ret "unknown"
+	}
+
+	// fnTypeDisplay renders an encoded fn: type in source syntax, e.g.
+	// "fn (int64) int64".
+	fn fnTypeDisplay(fnType:string) string
+	{
+		params = self.fnTypeParamNames(fnType)
+		results = self.fnTypeResultNames(fnType)
+		out = "fn ("
+		for i = 0; i < len(params); i += 1
+		{
+			if i > 0
+			{
+				out = out + ", "
+			}
+			out = out + self.typeDisplayName(params[i])
+		}
+		out = out + ")"
+		if len(results) > 0
+		{
+			out = out + " "
+			for i = 0; i < len(results); i += 1
+			{
+				if i > 0
+				{
+					out = out + ", "
+				}
+				out = out + self.typeDisplayName(results[i])
+			}
+		}
+		ret out
+	}
+
+	// typeDisplayName maps a type name string to its source form.
+	fn typeDisplayName(name:string) string
+	{
+		if name == "int64" or name == "int"
+		{
+			ret "int64"
+		}
+		if name == "uint64" or name == "uint"
+		{
+			ret "uint64"
+		}
+		if name == "float64" or name == "float"
+		{
+			ret "float64"
+		}
+		if name == "string"
+		{
+			ret "string"
+		}
+		if name == "bool"
+		{
+			ret "bool"
+		}
+		if name == "error"
+		{
+			ret "error"
+		}
+		if syntax.StrHasPrefix(name, "fn:")
+		{
+			ret self.fnTypeDisplay(name)
+		}
+		ret name
+	}
+
+	fn fnResultType(sig:FnSig) string
+	{
+		if len(sig.resultNames) == 0
+		{
+			ret "void"
+		}
+		if len(sig.resultNames) == 1
+		{
+			ret self.llvmType(self.typeFromTypeName(sig.resultNames[0]))
+		}
+		out = "{"
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if i > 0
+			{
+				out = out + ", "
+			}
+			out = out + self.llvmType(self.typeFromTypeName(sig.resultNames[i]))
+		}
+		ret out + "}"
+	}
+
+	// isPlainStruct reports whether t is a plain (non-class, non-union) struct,
+	// whose C ABI crosses the boundary by value.
+	fn isPlainStruct(t:SType) bool
+	{
+		if t.kind != TK.Struct
+		{
+			ret false
+		}
+		info, has = self.structs[t.name]
+		if !has
+		{
+			ret false
+		}
+		ret !info.isClass and !info.isUnion
+	}
+
+	fn stackSafeStruct(info:StructInfo) bool
+	{
+		for i = 0; i < len(info.fields); i += 1
+		{
+			if self.isManaged(info.fields[i].typ) { ret false }
+		}
+		ret true
+	}
+
+	fn needsArgRetainValue(v:ExprValue) bool
+	{
+		ret !v.owned and !v.unique and self.needsArgRetain(v.typ)
+	}
+
+	// structAggType returns the LLVM aggregate type of a plain struct, matching
+	// the %name typedef and the by-value C layout.
+	fn structAggType(name:string) string
+	{
+		info, has = self.structs[name]
+		if !has
+		{
+			ret "ptr"
+		}
+		if info.isUnion
+		{
+			// A union is a byte buffer sized to its largest field.
+			maxSize = 1
+			for i = 0; i < len(info.fields); i += 1
+			{
+				sz = self.elementSize(info.fields[i].typ)
+				inlineSize = UnionInlineRecordSize(info.fields[i].typ, self.structs)
+				if inlineSize > sz { sz = inlineSize }
+				if sz > maxSize
+				{
+					maxSize = sz
+				}
+			}
+			ret "{ [" + maxSize.str() + " x i8] }"
+		}
+		if info.isVariant
+		{
+			payloadSize:int64 = 1
+			for i = 0; i < len(info.variantCases); i += 1
+			{
+				caseSize:int64 = 0
+				for j = 0; j < len(info.variantCases[i].fields); j += 1
+				{
+					caseSize = caseSize + self.elementSize(info.variantCases[i].fields[j].typ)
+				}
+				if caseSize > payloadSize { payloadSize = caseSize }
+			}
+			ret "{ i32, [" + payloadSize.str() + " x i8] }"
+		}
+		out = "{"
+		for i = 0; i < len(info.fields); i += 1
+		{
+			if i > 0
+			{
+				out = out + ", "
+			}
+			out = out + self.llvmType(info.fields[i].typ)
+		}
+		ret out + "}"
+	}
+
+	// fnExternResultType is the C-layout aggregate of a multi-value extern: a
+	// plain struct result occupies its by-value aggregate inside the out-struct.
+	fn fnExternResultType(sig:FnSig) string
+	{
+		out = "{"
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if i > 0
+			{
+				out = out + ", "
+			}
+			rt = self.typeFromTypeName(sig.resultNames[i])
+			if self.isPlainStruct(rt)
+			{
+				out = out + self.structAggType(rt.name)
+			}
+			else
+			{
+				out = out + self.llvmType(rt)
+			}
+		}
+		ret out + "}"
+	}
+
+	fn llvmType(t:SType) string
+	{
+		key = t.kind.str() + "fn:" + t.name
+		cached, has = self.llvmTypeCache[key]
+		if has
+		{
+			ret cached
+		}
+		value = self.resolveLlvmType(t)
+		self.llvmTypeCache[key] = value
+		ret value
+	}
+
+	fn resolveLlvmType(t:SType) string
+	{
+		if t.kind == TK.Tuple
+		{
+			if len(t.name) <= 6 { ret "{}" }
+			parts = tupleTypeParts(t.name)
+			out = "{ "
+			for i = 0; i < len(parts); i += 1
+			{
+				if i > 0 { out = out + ", " }
+				out = out + self.llvmType(self.typeFromTypeName(parts[i]))
+			}
+			ret out + " }"
+		}
+		if t.kind == TK.Int
+		{
+			ret "i64"
+		}
+		if t.kind == TK.UInt
+		{
+			ret "i64"
+		}
+		if t.kind == TK.Float
+		{
+			ret "double"
+		}
+		if t.kind == TK.Bool
+		{
+			ret "i1"
+		}
+		if t.kind == TK.Interface
+		{
+			ret "%meh.iface"
+		}
+		if t.kind == TK.Void or t.kind == TK.Nil
+		{
+			ret "void"
+		}
+		ret "ptr"
+	}
+}

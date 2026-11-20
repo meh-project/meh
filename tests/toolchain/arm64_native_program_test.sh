@@ -31,7 +31,8 @@ class FnSig { params:[]SType; results:[]SType; module:string; isExtern:bool; abi
 MEH
 sed -n '/^const MehSharedABIVersion/p; /^const MehRuntimeABIVersion/p' "$root/mehc/compiler/abi.meh" >> "$tmp/unit/compiler/types.meh"
 printf '@mod mehc\n@inc compiler\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/helpers.meh"
-for helper in arm64Label arm64IntegerType; do sed -n "/^fn $helper(/,/^}/p" "$root/mehc/arm64_backend.meh" >> "$tmp/unit/helpers.meh"; done
+sed -n "/^fn arm64Label(/,/^}/p" "$root/mehc/arm64_backend_object.meh" >> "$tmp/unit/helpers.meh"
+sed -n "/^fn arm64IntegerType(/,/^}/p" "$root/mehc/arm64_backend_layout.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64ObjectImportsRuntime(/,/^}/p' "$root/mehc/arm64_library_policy.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64GlobalAddressInstructions/,$p' "$root/mehc/arm64_shared_imports.meh" >> "$tmp/unit/helpers.meh"
 sed -n '/^fn arm64FrameWord(/,/^}/p' "$root/mehc/arm64_frame_instructions.meh" >> "$tmp/unit/helpers.meh"

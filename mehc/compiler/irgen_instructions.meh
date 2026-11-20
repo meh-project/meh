@@ -1,0 +1,326 @@
+@mod compiler
+@inc syntax
+
+extend class IrGen
+{
+	fn emitBlock(name:string)
+	{
+		self.emit(name + ":")
+		self.currentBlock = name
+		self.terminated = false
+	}
+
+	fn emit(line:string)
+	{
+		if self.inFunction
+		{
+			append(self.fnOut, line)
+			// A moved local can be assigned again without a new declaration.
+			// Stores reacquire its slot's compiler-owned cleanup obligation.
+			if len(self.cancelSlots) > 0 and self.irIsStoreLine(line)
+			{
+				flag = self.cancelFlags[self.irStoreDestination(line)]
+				if flag != "" { append(self.fnOut, "  store i64 1, ptr " + flag + ", align 8") }
+			}
+		}
+		else
+		{
+			append(self.out, line)
+		}
+	}
+
+	fn temp() string
+	{
+		self.counter = self.counter + 1
+		ret "%t" + self.counter.str()
+	}
+
+	fn strData(v:ExprValue) string
+	{
+		d = self.temp()
+		self.emit("  " + d + " = getelementptr inbounds nuw %meh.str, ptr " + v.value + ", i32 0, i32 1")
+		l = self.temp()
+		self.emit("  " + l + " = load ptr, ptr " + d + ", align 8")
+		ret l
+	}
+
+	fn strLength(v:ExprValue) string
+	{
+		nilLabel = self.newLabel("str.len.nil")
+		valueLabel = self.newLabel("str.len.value")
+		doneLabel = self.newLabel("str.len.done")
+		isNil = self.temp()
+		self.emit("  " + isNil + " = icmp eq ptr " + v.value + ", null")
+		self.emit("  br i1 " + isNil + ", label %" + nilLabel + ", label %" + valueLabel)
+		self.emitBlock(valueLabel)
+		field = self.temp()
+		self.emit("  " + field + " = getelementptr inbounds nuw %meh.str, ptr " + v.value + ", i32 0, i32 3")
+		length = self.temp()
+		self.emit("  " + length + " = load i64, ptr " + field + ", align 8")
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(nilLabel)
+		self.emit("  br label %" + doneLabel)
+		self.emitBlock(doneLabel)
+		result = self.temp()
+		self.emit("  " + result + " = phi i64 [ 0, %" + nilLabel + " ], [ " + length + ", %" + valueLabel + " ]")
+		ret result
+	}
+
+	fn strCompare(left:ExprValue, right:ExprValue) string
+	{
+		la = self.temp()
+		self.emit("  " + la + " = ptrtoint ptr " + left.value + " to i64")
+		ra = self.temp()
+		self.emit("  " + ra + " = ptrtoint ptr " + right.value + " to i64")
+		comparison = self.temp()
+		self.emit("  " + comparison + " = call i32 @mehfn.strCmp(i64 " + la + ", i64 " + ra + ")")
+		ret comparison
+	}
+
+	fn cmpPred(op:string) string
+	{
+		if op == "=="
+		{
+			ret "eq"
+		}
+		if op == "!="
+		{
+			ret "ne"
+		}
+		if op == "<"
+		{
+			ret "slt"
+		}
+		if op == "<="
+		{
+			ret "sle"
+		}
+		if op == ">"
+		{
+			ret "sgt"
+		}
+		ret "sge"
+	}
+
+	fn toI1(v:ExprValue) string
+	{
+		if v.typ.kind == TK.Int or v.typ.kind == TK.UInt
+		{
+			r = self.temp()
+			self.emit("  " + r + " = icmp ne " + self.llvmType(v.typ) + " " + v.value + ", 0")
+			ret r
+		}
+		if v.typ.kind == TK.Float
+		{
+			r = self.temp()
+			self.emit("  " + r + " = fcmp une double " + v.value + ", 0.0")
+			ret r
+		}
+		if v.typ.kind == TK.Struct or v.typ.kind == TK.Str or v.typ.kind == TK.List
+			or v.typ.kind == TK.Chan or v.typ.kind == TK.Map or v.typ.kind == TK.Set
+			or v.typ.kind == TK.Err
+		{
+			r = self.temp()
+			self.emit("  " + r + " = icmp ne ptr " + v.value + ", null")
+			ret r
+		}
+		ret v.value
+	}
+
+	fn newLabel(prefix:string) string
+	{
+		self.labelCounter = self.labelCounter + 1
+		ret prefix + "." + self.labelCounter.str()
+	}
+
+	// ---- string literals ----------------------------------------------------
+
+	fn escapeIR(value:string) string
+	{
+		bs = strbytes(value)
+		out = ""
+		for i = 0; i < len(bs); i += 1
+		{
+			c = int(bs[i])
+			if c == 34
+			{
+				out = out + "\\22"
+			}
+			else if c == 92
+			{
+				out = out + "\\5C"
+			}
+			else if c == 10
+			{
+				out = out + "\\0A"
+			}
+			else if c == 13
+			{
+				out = out + "\\0D"
+			}
+			else if c == 9
+			{
+				out = out + "\\09"
+			}
+			else if c < 32
+			{
+				out = out + "\\" + syntax.Hex2(c)
+			}
+			else
+			{
+				out = out + str(bs, i, 1)
+			}
+		}
+		ret out
+	}
+
+	// stringLiteral returns the global name of a deduplicated string literal,
+	// emitting the literal bytes and meh.str wrapper on first use.
+	fn stringLiteral(value:string) string
+	{
+		g, has = self.strings[value]
+		if has
+		{
+			ret g
+		}
+		self.stringCounter = self.stringCounter + 1
+		litName = "@sl." + self.stringCounter.str()
+		strName = "@s." + self.stringCounter.str()
+		self.strings[value] = strName
+		len = strbytes(value).len()
+		append(self.globals, litName + " = private unnamed_addr constant [" + (len + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+		append(self.globals, strName + " = private constant %meh.str { i32 2147483647, ptr " + litName + ", i64 0, i64 " + len.str() + " }")
+		ret strName
+	}
+
+	// rawStringLiteral returns the global name of a deduplicated raw C string
+	// (the bytes only, no meh.str wrapper), for runtime trap diagnostics that
+	// take a file path.
+	fn rawStringLiteral(value:string) string
+	{
+		g, has = self.rawStrings[value]
+		if has
+		{
+			ret g
+		}
+		self.stringCounter = self.stringCounter + 1
+		litName = "@meh.src." + self.stringCounter.str()
+		self.rawStrings[value] = litName
+		len = strbytes(value).len()
+		append(self.globals, litName + " = private unnamed_addr constant [" + (len + 1).str() + " x i8] c\"" + self.escapeIR(value) + "\\00\", align 1")
+		ret litName
+	}
+
+	// trapLocation emits the (file, line) globals for a runtime trap and
+	// returns the two arguments, the file as its uint64 address.
+	fn trapLocation(line:int64) string
+	{
+		path = self.programPath
+		if self.anonymiseIr { path = "source" }
+		fp = self.rawStringLiteral(path)
+		fa = self.temp()
+		self.emit("  " + fa + " = ptrtoint ptr " + fp + " to i64")
+		ret "i64 " + fa + ", i64 " + line.str()
+	}
+
+	// emitCheckedBinOp routes a signed add/sub/mul through the matching
+	// with.overflow intrinsic under --ubsan and traps through
+	// meh_arith_overflow on overflow, mirroring the C++ driver. Returns the
+	// checked result value; the fast path continues in a fresh block.
+	fn emitCheckedBinOp(op:string, lt:string, left:string, right:string, line:int64) string
+	{
+		if line <= 0
+		{
+			line = self.curLine
+		}
+		intrinsic = "@llvm." + op + ".with.overflow." + lt
+		agg = self.temp()
+		self.emit("  " + agg + " = call { " + lt + ", i1 } " + intrinsic + "(" + lt + " " + left + ", " + lt + " " + right + ")")
+		v = self.temp()
+		self.emit("  " + v + " = extractvalue { " + lt + ", i1 } " + agg + ", 0")
+		ov = self.temp()
+		self.emit("  " + ov + " = extractvalue { " + lt + ", i1 } " + agg + ", 1")
+		trap = self.newLabel("ovf.trap")
+		ok = self.newLabel("ovf.ok")
+		self.emit("  br i1 " + ov + ", label %" + trap + ", label %" + ok)
+		self.emitBlock(trap)
+		self.emit("  call void @mehfn.arithOverflow(" + self.trapLocation(line) + ")")
+		self.emit("  unreachable")
+		self.emitBlock(ok)
+		ret v
+	}
+
+	// emitDivZeroGuard branches to a trap that aborts with a labelled
+	// diagnostic when an integer divisor is zero, mirroring the C++ driver's
+	// emitDivZeroGuard. Skipped for floating-point division.
+	fn emitDivZeroGuard(divisor:string, line:int64)
+	{
+		if line <= 0
+		{
+			line = self.curLine
+		}
+		z = self.temp()
+		self.emit("  " + z + " = icmp eq i64 " + divisor + ", 0")
+		trap = self.newLabel("dz.trap")
+		ok = self.newLabel("dz.ok")
+		self.emit("  br i1 " + z + ", label %" + trap + ", label %" + ok)
+		self.emitBlock(trap)
+		self.emit("  call void @mehfn.divZero(" + self.trapLocation(line) + ")")
+		self.emit("  unreachable")
+		self.emitBlock(ok)
+	}
+
+	// emitEnsureNonNull branches to a trap that aborts with a labelled nil
+	// dereference when pointer is null, mirroring the C++ driver's
+	// ensureNonNull, used before member access and method calls on classes.
+	fn emitEnsureNonNull(pointer:string, line:int64)
+	{
+		if line <= 0
+		{
+			line = self.curLine
+		}
+		isNull = self.temp()
+		self.emit("  " + isNull + " = icmp eq ptr " + pointer + ", null")
+		trap = self.newLabel("nn.trap")
+		ok = self.newLabel("nn.ok")
+		self.emit("  br i1 " + isNull + ", label %" + trap + ", label %" + ok)
+		self.emitBlock(trap)
+		self.emit("  call void @mehfn.nilDeref(" + self.trapLocation(line) + ")")
+		self.emit("  unreachable")
+		self.emitBlock(ok)
+	}
+
+	// emitListBoundsCheck branches to a trap that aborts through
+	// meh_list_bounds when a list index is out of range (or the list is nil),
+	// mirroring the C++ driver's listElementSlot. The caller continues in the
+	// ok block.
+	fn emitListBoundsCheck(list:string, index:string)
+	{
+		trap = self.newLabel("list.trap")
+		check = self.newLabel("list.check")
+		ok = self.newLabel("list.ok")
+		nn = self.temp()
+		self.emit("  " + nn + " = icmp eq ptr " + list + ", null")
+		self.emit("  br i1 " + nn + ", label %" + trap + ", label %" + check)
+		self.emitBlock(check)
+		lenF = self.temp()
+		self.emit("  " + lenF + " = getelementptr inbounds nuw %meh.list, ptr " + list + ", i32 0, i32 1")
+		length = self.temp()
+		self.emit("  " + length + " = load i64, ptr " + lenF + ", align 8")
+		low = self.temp()
+		self.emit("  " + low + " = icmp slt i64 " + index + ", 0")
+		high = self.temp()
+		self.emit("  " + high + " = icmp sge i64 " + index + ", " + length)
+		oob = self.temp()
+		self.emit("  " + oob + " = or i1 " + low + ", " + high)
+		self.emit("  br i1 " + oob + ", label %" + trap + ", label %" + ok)
+		self.emitBlock(trap)
+		la = self.temp()
+		self.emit("  " + la + " = ptrtoint ptr " + list + " to i64")
+		self.emit("  call void @mehfn.listBounds(i64 " + la + ", i64 " + index + ")")
+		self.emit("  unreachable")
+		self.emitBlock(ok)
+	}
+
+	// ---- registration -------------------------------------------------------
+}
