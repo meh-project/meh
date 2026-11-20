@@ -1,0 +1,321 @@
+@mod jpeg
+@inc image
+
+class jpegWriter
+{
+	out:[]byte
+	current:int64
+	bits:int64
+
+	fn init()
+	{
+		self.out = new([]byte)
+	}
+}
+fn jpegWriteBit(w:jpegWriter, bit:int64)
+{
+	w.current = (w.current << 1) | (bit & 1)
+	w.bits = w.bits + 1
+	if w.bits == 8
+	{
+		append(w.out, uint8(w.current))
+		if w.current == 255
+		{
+			append(w.out, uint8(0))
+		}
+		w.bits = 0
+		w.current = 0
+	}
+}
+fn jpegWriteBits(w:jpegWriter, value:int64, count:int64)
+{
+	for i = count - 1; i >= 0; i -= 1
+	{
+		jpegWriteBit(w, (value >> i) & 1)
+	}
+}
+fn jpegFlushBits(w:jpegWriter)
+{
+	if w.bits == 0
+	{
+		ret
+	}
+	// Writing the last bit resets w.bits, so compute the padding count first.
+	padding = 8 - w.bits
+	jpegWriteBits(w, (1 << padding) - 1, padding)
+}
+fn jpegWriteMarker(out:[]byte, marker:int64)
+{
+	append(out, uint8(255))
+	append(out, uint8(marker))
+}
+fn jpegWriteWord(out:[]byte, value:int64)
+{
+	append(out, uint8(value >> 8))
+	append(out, uint8(value))
+}
+fn jpegWriteTable(out:[]byte, kind:int64, id:int64, counts:[]int64, values:[]int64)
+{
+	append(out, uint8(kind << 4 | id))
+	for n = counts
+	{
+		append(out, uint8(n))
+	}
+	for v = values
+	{
+		append(out, uint8(v))
+	}
+}
+fn jpegWriteQuant(out:[]byte, id:int64, values:[]int64)
+{
+	zig = jpegZigzagTable()
+	append(out, uint8(id))
+	for i = 0; i < 64; i += 1
+	{
+		append(out, uint8(values[zig[i]]))
+	}
+}
+fn jpegEmitHuffman(w:jpegWriter, table:jpegHuffman, symbol:int64) bool
+{
+	for i = 0; i < len(table.values); i += 1
+	{
+		if table.values[i] == symbol
+		{
+			jpegWriteBits(w, table.codes[i], table.codeLengths[i])
+			ret true
+		}
+	}
+	ret false
+}
+fn jpegMagnitude(value:int64) int64
+{
+	a = value
+	if a < 0
+	{
+		a = -a
+	}
+	n:int64 = 0
+	for a > 0
+	{
+		n += 1
+		a = a >> 1
+	}
+	ret n
+}
+fn jpegMagnitudeBits(value:int64, size:int64) int64
+{
+	if value >= 0
+	{
+		ret value
+	}
+	ret value + (1 << size) - 1
+}
+
+fn jpegScaleQuant(source:[]int64, quality:int64) []int64
+{
+	scale:int64 = 5000 / quality
+	if quality >= 50
+	{
+		scale = 200 - quality * 2
+	}
+	out = new([]int64)
+	for v = source
+	{
+		n = (v * scale + 50) / 100
+		if n < 1
+		{
+			n = 1
+		}
+		if n > 255
+		{
+			n = 255
+		}
+		append(out, n)
+	}
+	ret out
+}
+
+fn jpegEncodeSample(img:image.Image, x:int64, y:int64, component:int64) float64
+{
+	if x >= img.Width()
+	{
+		x = img.Width() - 1
+	}
+	if y >= img.Height()
+	{
+		y = img.Height() - 1
+	}
+	p = y * img.Stride() + x * 4
+	alpha = float(img.Pixels()[p + 3]) / 255.0
+	r = float(img.Pixels()[p]) * alpha + 255.0 * (1.0 - alpha)
+	g = float(img.Pixels()[p + 1]) * alpha + 255.0 * (1.0 - alpha)
+	b = float(img.Pixels()[p + 2]) * alpha + 255.0 * (1.0 - alpha)
+	if component == 0
+	{
+		ret 0.299 * r + 0.587 * g + 0.114 * b
+	}
+	if component == 1
+	{
+		ret -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
+	}
+	ret 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
+}
+
+fn jpegDCTBlock(img:image.Image, bx:int64, by:int64, component:int64, quant:[]int64) []int64
+{
+	cosines = jpegCosineTable()
+	out = new([]int64)
+	for v = 0; v < 8; v += 1
+	{
+		for u = 0; u < 8; u += 1
+		{
+			sum:float64 = 0.0
+			for yy = 0; yy < 8; yy += 1
+			{
+				for xx = 0; xx < 8; xx += 1
+				{
+					sample = jpegEncodeSample(img, bx * 8 + xx, by * 8 + yy, component) - 128.0
+					sum += sample * float(cosines[xx * 8 + u]) / 1000000.0 * float(cosines[yy * 8 + v]) / 1000000.0
+				}
+			}
+			cu:float64 = 1.0
+			cv:float64 = 1.0
+			if u == 0
+			{
+				cu = 0.7071067811865476
+			}
+			if v == 0
+			{
+				cv = 0.7071067811865476
+			}
+			append(out, jpegRound(sum * cu * cv / 4.0 / float(quant[v * 8 + u])))
+		}
+	}
+	ret out
+}
+
+fn JpegEncode(img:image.Image, quality:int64) []byte, error
+{
+	if img.Width() > 65535 or img.Height() > 65535
+	{
+		ret bytes(0), error("jpeg: dimensions exceed baseline limit")
+	}
+	qy = jpegScaleQuant(jpegLumaQuantTable(), quality)
+	qc = jpegScaleQuant(jpegChromaQuantTable(), quality)
+	dcY, _ = jpegBuildHuffman(jpegDcLumaCountsTable(), jpegDcLumaValuesTable())
+	acY, _ = jpegBuildHuffman(jpegAcLumaCountsTable(), jpegAcLumaValuesTable())
+	dcC, _ = jpegBuildHuffman(jpegDcChromaCountsTable(), jpegDcChromaValuesTable())
+	acC, _ = jpegBuildHuffman(jpegAcChromaCountsTable(), jpegAcChromaValuesTable())
+	out = new([]byte)
+	jpegWriteMarker(out, 216)
+	jpegWriteMarker(out, 219)
+	jpegWriteWord(out, 132)
+	jpegWriteQuant(out, 0, qy)
+	jpegWriteQuant(out, 1, qc)
+	jpegWriteMarker(out, 192)
+	jpegWriteWord(out, 17)
+	append(out, 8)
+	jpegWriteWord(out, img.Height())
+	jpegWriteWord(out, img.Width())
+	append(out, 3)
+	append(out, 1)
+	append(out, 17)
+	append(out, 0)
+	append(out, 2)
+	append(out, 17)
+	append(out, 1)
+	append(out, 3)
+	append(out, 17)
+	append(out, 1)
+	dhtLength:int64 = 2 + 1 + 16 + len(jpegDcLumaValuesTable()) + 1 + 16 + len(jpegAcLumaValuesTable()) + 1 + 16 + len(jpegDcChromaValuesTable()) + 1 + 16 + len(jpegAcChromaValuesTable())
+	jpegWriteMarker(out, 196)
+	jpegWriteWord(out, dhtLength)
+	jpegWriteTable(out, 0, 0, jpegDcLumaCountsTable(), jpegDcLumaValuesTable())
+	jpegWriteTable(out, 1, 0, jpegAcLumaCountsTable(), jpegAcLumaValuesTable())
+	jpegWriteTable(out, 0, 1, jpegDcChromaCountsTable(), jpegDcChromaValuesTable())
+	jpegWriteTable(out, 1, 1, jpegAcChromaCountsTable(), jpegAcChromaValuesTable())
+	jpegWriteMarker(out, 218)
+	jpegWriteWord(out, 12)
+	append(out, 3)
+	append(out, 1)
+	append(out, 0)
+	append(out, 2)
+	append(out, 17)
+	append(out, 3)
+	append(out, 17)
+	append(out, 0)
+	append(out, 63)
+	append(out, 0)
+	w = new jpegWriter
+	previous:[]int64 = [0, 0, 0]
+	blocksX = (img.Width() + 7) / 8
+	blocksY = (img.Height() + 7) / 8
+	for by = 0; by < blocksY; by += 1
+	{
+		for bx = 0; bx < blocksX; bx += 1
+		{
+			for component = 0; component < 3; component += 1
+			{
+				quant = qy
+				dc = dcY
+				ac = acY
+				if component > 0
+				{
+					quant = qc
+					dc = dcC
+					ac = acC
+				}
+				coefficients = jpegDCTBlock(img, bx, by, component, quant)
+				diff = coefficients[0] - previous[component]
+				previous[component] = coefficients[0]
+				size = jpegMagnitude(diff)
+				if !jpegEmitHuffman(w, dc, size)
+				{
+					ret bytes(0), error("jpeg: encoding failed")
+				}
+				if size > 0
+				{
+					jpegWriteBits(w, jpegMagnitudeBits(diff, size), size)
+				}
+				zeroes:int64 = 0
+				for k = 1; k < 64; k += 1
+				{
+					value = coefficients[jpegZigzagTable()[k]]
+					if value == 0
+					{
+						zeroes += 1
+						continue
+					}
+					for zeroes >= 16
+					{
+						if !jpegEmitHuffman(w, ac, 240)
+						{
+							ret bytes(0), error("jpeg: encoding failed")
+						}
+						zeroes -= 16
+					}
+					size = jpegMagnitude(value)
+					symbol = zeroes * 16 + size
+					if !jpegEmitHuffman(w, ac, symbol)
+					{
+						ret bytes(0), error("jpeg: encoding failed")
+					}
+					jpegWriteBits(w, jpegMagnitudeBits(value, size), size)
+					zeroes = 0
+				}
+				// A nonzero coefficient at position 63 already ends the block.
+				if zeroes > 0 and !jpegEmitHuffman(w, ac, 0)
+				{
+					ret bytes(0), error("jpeg: encoding failed")
+				}
+			}
+		}
+	}
+	jpegFlushBits(w)
+	for v = w.out
+	{
+		append(out, v)
+	}
+	jpegWriteMarker(out, 217)
+	ret out, nil
+}

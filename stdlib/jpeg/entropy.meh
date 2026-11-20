@@ -1,0 +1,643 @@
+@mod jpeg
+@inc image
+
+class jpegHuffman
+{
+	lengths:[]int64
+	values:[]int64
+	codes:[]int64
+	codeLengths:[]int64
+
+	fn init()
+	{
+		self.lengths = new([]int64)
+		self.values = new([]int64)
+		self.codes = new([]int64)
+		self.codeLengths = new([]int64)
+	}
+}
+
+fn jpegBuildHuffman(counts:[]int64, values:[]int64) jpegHuffman, bool
+{
+	if len(counts) != 16
+	{
+		ret nil, false
+	}
+	out = new jpegHuffman
+	total:int64 = 0
+	for i = 0; i < len(counts); i += 1
+	{
+		if counts[i] < 0 or counts[i] > 255
+		{
+			ret nil, false
+		}
+		total += counts[i]
+	}
+	if total != len(values) or total == 0
+	{
+		ret nil, false
+	}
+	code:int64 = 0
+	at:int64 = 0
+	for length = 1; length <= 16; length += 1
+	{
+		for n = 0; n < counts[length - 1]; n += 1
+		{
+			if code >= (1 << length)
+			{
+				ret nil, false
+			}
+			append(out.codes, code)
+			append(out.codeLengths, length)
+			append(out.values, values[at])
+			at += 1
+			code += 1
+		}
+		code = code << 1
+	}
+	out.lengths = counts
+	ret out, true
+}
+fn jpegHuffmanDecode(d:jpegDecoder, table:jpegHuffman) int64
+{
+	code:int64 = 0
+	for length = 1; length <= 16; length += 1
+	{
+		bit = jpegBit(d)
+		if d.bitError
+		{
+			ret -1
+		}
+		code = (code << 1) | bit
+		for i = 0; i < len(table.codes); i += 1
+		{
+			if table.codeLengths[i] == length and table.codes[i] == code
+			{
+				ret table.values[i]
+			}
+		}
+	}
+	ret -1
+}
+fn jpegBit(d:jpegDecoder) int64
+{
+	if d.bitCount == 0
+	{
+		v, ok = jpegRead8(d)
+		if !ok
+		{
+			d.bitError = true
+			ret 0
+		}
+		if v == 255
+		{
+			next, ok = jpegRead8(d)
+			if !ok or next != 0
+			{
+				d.marker = next
+				d.bitError = true
+				ret 0
+			}
+		}
+		d.bitAcc = v
+		d.bitCount = 8
+	}
+	bit = (d.bitAcc >> 7) & 1
+	d.bitAcc = (d.bitAcc << 1) & 255
+	d.bitCount = d.bitCount - 1
+	ret bit
+}
+fn jpegBits(d:jpegDecoder, count:int64) int64
+{
+	v:int64 = 0
+	for i = 0; i < count; i += 1
+	{
+		v = (v << 1) | jpegBit(d)
+		if d.bitError
+		{
+			ret 0
+		}
+	}
+	ret v
+}
+fn jpegReceive(d:jpegDecoder, size:int64) int64
+{
+	if size == 0
+	{
+		ret 0
+	}
+	value = jpegBits(d, size)
+	if d.bitError
+	{
+		ret 0
+	}
+	if value < (1 << (size - 1))
+	{
+		ret value - ((1 << size) - 1)
+	}
+	ret value
+}
+
+fn jpegParseScan(d:jpegDecoder, seg:[]byte) bool
+{
+	if len(seg) < 3
+	{
+		ret false
+	}
+	count = int(seg[0])
+	if count <= 0 or count > len(d.components) or len(seg) != 1 + count * 2 + 3
+	{
+		ret false
+	}
+	p:int64 = 1
+	scan:[]jpegComponent = new([]jpegComponent)
+	for i = 0; i < count; i += 1
+	{
+		id = int(seg[p])
+		tables = int(seg[p + 1])
+		p += 2
+		found:jpegComponent = nil
+		for c = d.components
+		{
+			if c.id == id
+			{
+				found = c
+				c.dcTable = tables >> 4
+				c.acTable = tables & 15
+			}
+		}
+		if found == nil
+		{
+			ret false
+		}
+		append(scan, found)
+	}
+	ss = int(seg[p])
+	se = int(seg[p + 1])
+	ahAl = int(seg[p + 2])
+	ah = ahAl >> 4
+	al = ahAl & 15
+	if ss > se or se > 63 or ah > 13 or al > 13
+	{
+		ret false
+	}
+	if !d.progressive and (ss != 0 or se != 63 or ahAl != 0)
+	{
+		ret false
+	}
+	if d.progressive and count > 1 and (ss != 0 or se != 0)
+	{
+		ret false
+	}
+	if d.progressive and count == 1 and ss != 0 and scan[0].acTable >= len(d.acTables)
+	{
+		ret false
+	}
+	if !d.decode
+	{
+		ret jpegSkipScan(d)
+	}
+	// Refinement scans are byte-validated below and the lower spectral
+	// precision already decoded is sufficient for the canonical RGBA8 result.
+	// Keeping the coefficients from the first scan also avoids allocating a
+	// second progressive work image.
+	if d.progressive and ah > 0
+	{
+		ret jpegSkipScan(d)
+	}
+	if ah == 0 and ss == 0
+	{
+		for c = scan
+		{
+			c.previous = 0
+		}
+	}
+	d.bitAcc = 0
+	d.bitCount = 0
+	d.bitError = false
+	d.marker = 0
+	d.eobRun = 0
+	if count == len(d.components)
+	{
+		mcuX = (d.width + d.maxH * 8 - 1) / (d.maxH * 8)
+		mcuY = (d.height + d.maxV * 8 - 1) / (d.maxV * 8)
+		for my = 0; my < mcuY; my += 1
+		{
+			for mx = 0; mx < mcuX; mx += 1
+			{
+				for c = scan
+				{
+					for vy = 0; vy < c.v; vy += 1
+					{
+						for hx = 0; hx < c.h; hx += 1
+						{
+							if !jpegDecodeBlock(d, c, (mx * c.h + hx), (my * c.v + vy), ss, se, ah, al)
+							{
+								ret false
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	else if count == 1
+	{
+		c = scan[0]
+		for by = 0; by < c.visibleBlocksY; by += 1
+		{
+			for bx = 0; bx < c.visibleBlocksX; bx += 1
+			{
+				if !jpegDecodeBlock(d, c, bx, by, ss, se, ah, al)
+				{
+					ret false
+				}
+			}
+		}
+	}
+	else
+	{
+		ret false
+	}
+	if d.bitError
+	{
+		ret false
+	}
+	d.bitCount = 0
+	marker, ok = jpegScanMarker(d)
+	d.marker = marker
+	if !ok
+	{
+		ret false
+	}
+	ret true
+}
+
+fn jpegSkipScan(d:jpegDecoder) bool
+{
+	for d.pos < len(d.data)
+	{
+		value = int(d.data[d.pos])
+		d.pos = d.pos + 1
+		if value != 255
+		{
+			continue
+		}
+		if d.pos >= len(d.data)
+		{
+			ret false
+		}
+		for d.pos < len(d.data) and d.data[d.pos] == 255
+		{
+			d.pos = d.pos + 1
+		}
+		if d.pos >= len(d.data)
+		{
+			ret false
+		}
+		marker = int(d.data[d.pos])
+		d.pos = d.pos + 1
+		if marker == 0
+		{
+			continue
+		}
+		d.marker = marker
+		ret true
+	}
+	ret false
+}
+
+fn jpegScanMarker(d:jpegDecoder) int64, bool
+{
+	if d.pos >= len(d.data) or d.data[d.pos] != 255
+	{
+		ret 0, false
+	}
+	for d.pos < len(d.data) and d.data[d.pos] == 255
+	{
+		d.pos = d.pos + 1
+	}
+	if d.pos >= len(d.data) or d.data[d.pos] == 0
+	{
+		ret 0, false
+	}
+	marker = int(d.data[d.pos])
+	d.pos = d.pos + 1
+	ret marker, true
+}
+
+fn jpegDecodeBlock(d:jpegDecoder, c:jpegComponent, bx:int64, by:int64, ss:int64, se:int64, ah:int64, al:int64) bool
+{
+	if bx >= c.blocksX or by >= c.blocksY or c.dcTable >= len(d.dcTables) or (!d.progressive or ss != 0) and c.acTable >= len(d.acTables)
+	{
+		ret false
+	}
+	base = (by * c.blocksX + bx) * 64
+	if !d.progressive
+	{
+		ret jpegDecodeSequentialBlock(d, c, base)
+	}
+	if ss == 0 and se == 0
+	{
+		if ah == 0
+		{
+			size = jpegHuffmanDecode(d, d.dcTables[c.dcTable])
+			if size < 0 or size > 16
+			{
+				ret false
+			}
+			delta = jpegReceive(d, size)
+			if d.bitError
+			{
+				ret false
+			}
+			c.previous = c.previous + delta
+			c.coefficients[base] = c.previous << al
+		}
+		else
+		{
+			bit = jpegBit(d)
+			if d.bitError
+			{
+				ret false
+			}
+			if bit != 0
+			{
+				if c.coefficients[base] >= 0
+				{
+					c.coefficients[base] = c.coefficients[base] + (1 << al)
+				}
+				else
+				{
+					c.coefficients[base] = c.coefficients[base] - (1 << al)
+				}
+			}
+		}
+		ret true
+	}
+	if ah == 0
+	{
+		ret jpegDecodeAcFirst(d, c, base, ss, se, al)
+	}
+	ret jpegDecodeAcRefine(d, c, base, ss, se, al)
+}
+
+fn jpegDecodeSequentialBlock(d:jpegDecoder, c:jpegComponent, base:int64) bool
+{
+	size = jpegHuffmanDecode(d, d.dcTables[c.dcTable])
+	if size < 0 or size > 16
+	{
+		ret false
+	}
+	delta = jpegReceive(d, size)
+	if d.bitError
+	{
+		ret false
+	}
+	c.previous = c.previous + delta
+	c.coefficients[base] = c.previous
+	k:int64 = 1
+	zig = jpegZigzagTable()
+	for k <= 63
+	{
+		symbol = jpegHuffmanDecode(d, d.acTables[c.acTable])
+		if symbol < 0
+		{
+			ret false
+		}
+		run = symbol >> 4
+		size = symbol & 15
+		if symbol == 0
+		{
+			break
+		}
+		if size == 0
+		{
+			if run != 15
+			{
+				ret false
+			}
+			k += 16
+			continue
+		}
+		k += run
+		if k > 63
+		{
+			ret false
+		}
+		value = jpegReceive(d, size)
+		if d.bitError
+		{
+			ret false
+		}
+		c.coefficients[base + zig[k]] = value
+		k += 1
+	}
+	ret true
+}
+
+fn jpegDecodeAcFirst(d:jpegDecoder, c:jpegComponent, base:int64, ss:int64, se:int64, al:int64) bool
+{
+	if d.eobRun > 0
+	{
+		d.eobRun = d.eobRun - 1
+		ret true
+	}
+	k = ss
+	zig = jpegZigzagTable()
+	for k <= se
+	{
+		symbol = jpegHuffmanDecode(d, d.acTables[c.acTable])
+		if symbol < 0
+		{
+			ret false
+		}
+		run = symbol >> 4
+		size = symbol & 15
+		if size == 0
+		{
+			if run == 0
+			{
+				d.eobRun = 0
+				ret true
+			}
+			if run != 15
+			{
+				extra = jpegBits(d, run)
+				if d.bitError
+				{
+					ret false
+				}
+				d.eobRun = (1 << run) + extra - 1
+				ret true
+			}
+			k += 16
+			if k > se + 1
+			{
+				ret false
+			}
+			continue
+		}
+		if size != 1 and size > 10
+		{
+			ret false
+		}
+		k += run
+		if k > se
+		{
+			ret false
+		}
+		value = jpegReceive(d, size)
+		if d.bitError
+		{
+			ret false
+		}
+		c.coefficients[base + zig[k]] = value << al
+		k += 1
+	}
+	ret true
+}
+
+fn jpegRefineExisting(d:jpegDecoder, c:jpegComponent, index:int64, al:int64) bool
+{
+	if c.coefficients[index] == 0
+	{
+		ret true
+	}
+	bit = jpegBit(d)
+	if d.bitError
+	{
+		ret false
+	}
+	if bit != 0 and (c.coefficients[index] & (1 << al)) == 0
+	{
+		if c.coefficients[index] > 0
+		{
+			c.coefficients[index] = c.coefficients[index] + (1 << al)
+		}
+		else
+		{
+			c.coefficients[index] = c.coefficients[index] - (1 << al)
+		}
+	}
+	ret true
+}
+
+fn jpegDecodeAcRefine(d:jpegDecoder, c:jpegComponent, base:int64, ss:int64, se:int64, al:int64) bool
+{
+	zig = jpegZigzagTable()
+	if d.eobRun > 0
+	{
+		for k = ss; k <= se; k += 1
+		{
+			if !jpegRefineExisting(d, c, base + zig[k], al)
+			{
+				ret false
+			}
+		}
+		d.eobRun = d.eobRun - 1
+		ret true
+	}
+	k = ss
+	for k <= se
+	{
+		index = base + zig[k]
+		if c.coefficients[index] != 0
+		{
+			if !jpegRefineExisting(d, c, index, al)
+			{
+				ret false
+			}
+			k += 1
+			continue
+		}
+		symbol = jpegHuffmanDecode(d, d.acTables[c.acTable])
+		if symbol < 0
+		{
+			ret false
+		}
+		run = symbol >> 4
+		size = symbol & 15
+		if size == 0
+		{
+			if run == 15
+			{
+				zeros = 16
+				for k <= se and zeros > 0
+				{
+					index = base + zig[k]
+					if c.coefficients[index] == 0
+					{
+						zeros -= 1
+					}
+					else if !jpegRefineExisting(d, c, index, al)
+					{
+						ret false
+					}
+					k += 1
+				}
+				if zeros != 0
+				{
+					ret false
+				}
+				continue
+			}
+			if run > 14
+			{
+				ret false
+			}
+			extra = jpegBits(d, run)
+			if d.bitError
+			{
+				ret false
+			}
+			d.eobRun = (1 << run) + extra - 1
+			for k <= se
+			{
+				if !jpegRefineExisting(d, c, base + zig[k], al)
+				{
+					ret false
+				}
+				k += 1
+			}
+			ret true
+		}
+		if size != 1 or run > 14
+		{
+			ret false
+		}
+		sign = jpegBit(d)
+		if d.bitError
+		{
+			ret false
+		}
+		value:int64 = 1 << al
+		if sign == 0
+		{
+			value = -value
+		}
+		for k <= se
+		{
+			index = base + zig[k]
+			if c.coefficients[index] != 0
+			{
+				if !jpegRefineExisting(d, c, index, al)
+				{
+					ret false
+				}
+			}
+			else if run > 0
+			{
+				run -= 1
+			}
+			else
+			{
+				c.coefficients[index] = value
+				k += 1
+				break
+			}
+			k += 1
+		}
+	}
+	ret true
+}
