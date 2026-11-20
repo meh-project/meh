@@ -260,6 +260,7 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 		}
 		if collectWeak { indexed.weakReferences = new([][][]int64) }
 	}
+	scratch = new macho.Relocation
 	relocations = new([]atomRelocations); for _ = partition.atoms { append(relocations, nil) }
 	for unitIndex, unit = units
 	{
@@ -292,22 +293,34 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 			weakIndices:[]int64 = nil
 			if linkDebugSection(section) { if indexed != nil { append(sectionIndices, indices) }; if collectWeak { append(weakSections, nil) }; continue }
 			runAtom = int64(-1); runStart = int64(0)
-			for relocationIndex, relocation = section.relocations
+			row = instructionRow(unit, sectionIndex); recordCount = linkRelocationCount(section, row)
+			for relocationIndex = 0; relocationIndex < recordCount; relocationIndex += 1
 			{
-				if relocation == nil or relocation.length < 2 or relocation.length > 3 or relocation.offset < 0 or relocation.offset > len(section.data) or (int64(1) << relocation.length) > len(section.data) - relocation.offset { ret nil, linkError("invalid atom relocation") }
+				offset = int64(0); width = int64(4); target = int64(0); hasTarget = false
+				if row != nil
+				{
+					word = row[relocationIndex]; offset = int64(word & 0xffffffff)
+					if (word >> 60) != uint64(macho.RelocAddend) { target = int64((word >> 32) & 0xffffff); hasTarget = true }
+				}
+				else
+				{
+					relocation = section.relocations[relocationIndex]
+					if relocation == nil or relocation.length < 2 or relocation.length > 3 or relocation.offset < 0 or relocation.offset > len(section.data) or (int64(1) << relocation.length) > len(section.data) - relocation.offset { ret nil, linkError("invalid atom relocation") }
+					offset = relocation.offset; width = int64(1) << relocation.length
+					if relocation.external and relocation.kind != macho.RelocAddend { target = relocation.target; hasTarget = true }
+				}
 				index = lastIndex
 				// Only the private, freshly partitioned link path has this cache.
 				// Half-open bounds send an adjacent atom boundary through atomAt.
-				if indexed == nil or index < 0 or relocation.offset < lastStart or relocation.offset - lastStart >= lastSize
+				if indexed == nil or index < 0 or offset < lastStart or offset - lastStart >= lastSize
 				{
-					index, e = atomAt(partition, unitIndex, sectionIndex, relocation.offset); if e != nil { ret nil, e }
+					index, e = atomAt(partition, unitIndex, sectionIndex, offset); if e != nil { ret nil, e }
 				}
 				atom = partition.atoms[index]
-				if relocation.offset - atom.start + (int64(1) << relocation.length) > atom.size { ret nil, linkError("relocation crosses an atom boundary") }
+				if offset - atom.start + width > atom.size { ret nil, linkError("relocation crosses an atom boundary") }
 				if indexed != nil { lastIndex = index; lastStart = atom.start; lastSize = atom.size; append(indices, index) }
-				if collectWeak and relocation.external and relocation.kind != macho.RelocAddend
+				if collectWeak and hasTarget
 				{
-					target = relocation.target
 					// Keep unknown targets for the original liveness/error path.
 					if target < 0 or target >= len(weakSymbols) or weakSymbols[target] != byte(0)
 					{
@@ -323,7 +336,7 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 					runAtom = index; runStart = relocationIndex
 				}
 			}
-			if runAtom >= 0 { relocations[runAtom].addRun(runStart, len(section.relocations) - runStart) }
+			if runAtom >= 0 { relocations[runAtom].addRun(runStart, recordCount - runStart) }
 			if indexed != nil { append(sectionIndices, indices) }
 			if collectWeak { append(weakSections, weakIndices) }
 		}
@@ -353,18 +366,24 @@ fn traceAtoms(units:[]Unit, partition:InputAtoms, resolution:Resolution, roots:[
 	{
 		atomIndex = trace.queue[index]; atom = partition.atoms[atomIndex]
 		bucket = relocations[atomIndex]; if bucket == nil { continue }
-		items = units[atom.unit].object.sections[atom.section].relocations; indices = bucket.indices
+		unit = units[atom.unit]; section = unit.object.sections[atom.section]; row = instructionRow(unit, atom.section); indices = bucket.indices
 		symbolAtoms:[]int64 = nil; if indexed != nil { symbolAtoms = partition.symbols[atom.unit] }
 		for i = 0; i < bucket.count; i += 1
 		{
 			position = bucket.start + i; if indices != nil { position = indices[i] }
-			relocation = items[position]; addended = false
+			if row != nil and symbolAtoms != nil
+			{
+				word = row[position]; target = int64((word >> 32) & 0xffffff)
+				if (word >> 60) != uint64(macho.RelocAddend) and symbolAtoms[target] < -1 { continue }
+			}
+			relocation = linkRelocationAt(section, row, position, scratch); addended = false
 			if relocation.kind == macho.RelocAddend
 			{
 				i += 1; if i >= bucket.count { ret nil, linkError("unpaired atom addend") }
 				position += 1; if indices != nil { position = indices[i] }
-				if items[position].offset != relocation.offset { ret nil, linkError("unpaired atom addend") }
-				addended = relocation.target != 0; relocation = items[position]
+				offset = relocation.offset; addended = relocation.target != 0
+				relocation = linkRelocationAt(section, row, position, scratch)
+				if relocation.offset != offset { ret nil, linkError("unpaired atom addend") }
 			}
 			// Ordinary bindings already handled in this private trace need no
 			// repeated symbol walk. UNSIGNED still inspects its in-place addend.
