@@ -48,10 +48,11 @@ fn arm64PrepareBuild(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]sy
 fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]syntax.Node, libraryMode:bool, libraryName:string, outPath:string, o:BuildOptions) Arm64ModulePlan, int64
 {
 	triple = selectedTarget(o)
-	elfOutput = isARM64ELFBackend(o) and arm64ELFProcessTarget(triple)
+	pookaObject = usesPookaWriter(o)
+	elfOutput = isARM64ELFBackend(o) and (arm64ELFProcessTarget(triple) or pookaObject)
 	elfLibrary = arm64ELFLibrary(o, libraryMode)
-	elfProcess = elfOutput and !libraryMode and (o.runtimeMode == "none" or arm64ELFMinimalProcess(o) or arm64ELFHosted(o))
-	if !isDarwinArm64Target(triple) and !elfProcess and !elfLibrary
+	elfProcess = elfOutput and !pookaObject and !libraryMode and (o.runtimeMode == "none" or arm64ELFMinimalProcess(o) or arm64ELFHosted(o))
+	if !isDarwinArm64Target(triple) and !elfProcess and !elfLibrary and !pookaObject
 	{
 		diagnosticMessage("error: direct code generation requires a Darwin/arm64 target")
 		ret nil, 1
@@ -64,13 +65,14 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 			ret nil, 1
 		}
 	}
-	if o.freestanding
+	if o.freestanding and !pookaObject
 	{
 		diagnosticMessage("error: Darwin/arm64 direct backend does not support freestanding options")
 		ret nil, 1
 	}
 	s = new Arm64State()
 	s.elfOutput = elfOutput
+	s.pookaObject = pookaObject
 	s.elfKernelEntry = elfProcess and !arm64ELFHosted(o)
 	s.minimalRuntime = elfProcess and arm64ELFMinimalProcess(o)
 	s.analysedScalarTypes = a.scalarExpressionTypes
@@ -81,7 +83,15 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 	s.typeIdentity.fallbackName = libraryName
 	s.importedTypeIds = a.dynlibTypeIds
 	s.conformanceIds = compiler.ConformanceTypeIds(a.structs, a.interfaces, a.dynlibTypeIds, s.typeIdentity)
-	embedded = arm64EmbeddedAssembly(a.embedNodes)
+	embedNodes = a.embedNodes
+	if pookaObject { embedNodes = nil }
+	embedded = arm64EmbeddedAssembly(embedNodes)
+	if pookaObject
+	{
+		assetSection, assetError = arm64FreestandingAssets(a, s)
+		if assetError != nil { diagnosticMessage("error: " + assetError.str()); ret nil, 1 }
+		if assetSection != nil { append(embedded.sections, assetSection) }
+	}
 	if len(embedded.error) > 0 { diagnosticMessage("error: " + embedded.error); ret nil, 1 }
 	s.ubsan = hasSanitizer(o, "undefined")
 	s.tsan = hasSanitizer(o, "thread")
@@ -151,7 +161,7 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 		}
 	}
 	primaryMain, mainSig = a.entryFunction()
-	if primaryMain == nil and !libraryMode
+	if primaryMain == nil and !libraryMode and !pookaObject
 	{
 		if len(a.topLevelNodes) == 0 { diagnosticMessage("error: Darwin/arm64 direct backend requires fn main() or top-level statements at " + a.primaryPath + ":1"); ret nil, 1 }
 		// The analyser checks scripts in a function scope. Lower that scope
@@ -167,9 +177,9 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 		mainSig.source = a.primaryPath
 		mainSig.ownership = a.moduleOwnership
 	}
-	if !libraryMode and mainSig == nil { diagnosticMessage("error: Darwin/arm64 direct backend cannot find the signature for 'main'"); ret nil, 1 }
+	if !libraryMode and !pookaObject and mainSig == nil { diagnosticMessage("error: Darwin/arm64 direct backend cannot find the signature for 'main'"); ret nil, 1 }
 	s.primaryModule = a.moduleName
-	if !libraryMode { s.primaryModule = mainSig.module }
+	if !libraryMode and !pookaObject { s.primaryModule = mainSig.module }
 	s.globalDeclarations = new([]syntax.Node)
 	for declaration = a.moduleGlobals
 	{
@@ -297,8 +307,14 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 			s.methodKeys[className + "." + method.text] = functionKey
 		}
 	}
-	if !libraryMode and s.functions["main"] == nil { s.functions["main"] = primaryMain; s.signatures["main"] = mainSig }
+	if !libraryMode and !pookaObject and s.functions["main"] == nil { s.functions["main"] = primaryMain; s.signatures["main"] = mainSig }
 	if libraryMode and !arm64RegisterLibraryExports(a, libraryItems, s, o) { ret nil, 1 }
+	entryKey = "main"
+	if pookaObject
+	{
+		entryKey = arm64PookaEntry(s, o.entry)
+		if entryKey == "" { diagnosticMessage("error: POOKA entry symbol '" + o.entry + "' was not found"); ret nil, 1 }
+	}
 	arm64BindRuntimeLibrarySymbols(s, o)
 	arm64BindSharedStdlibFunctions(s, o)
 	arm64RegisterStructGlobalInitialiser(s)
@@ -324,7 +340,17 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 		for name, _ = s.libraryExports { arm64MarkReachable(name, s.functions, reachable) }
 		arm64MarkWholeLibraryFunctions(s, o, reachable)
 	}
-	else { arm64MarkReachable("main", s.functions, reachable) }
+	else { arm64MarkReachable(entryKey, s.functions, reachable) }
+	if pookaObject
+	{
+		// Generated ownership and bounds calls also reference the imported runtime.
+		for name, function = s.functions
+		{
+			sig = s.signatures[name]
+			if function.kind == syntax.N.Function and sig.module == "runtime" and len(sig.typeParams) == 0
+			{ arm64MarkReachable(name, s.functions, reachable) }
+		}
+	}
 	if !arm64WholeLibraryDeallocs(a, s, o, reachable, classDeallocAliases) { ret nil, 1 }
 	for reachPass = 0; reachPass < len(s.functions); reachPass += 1
 	{
@@ -506,7 +532,7 @@ fn arm64PrepareModule(a:compiler.Analyzer, items:[]syntax.Node, libraryItems:[]s
 	}
 	main = s.functions["main"]
 	mainSig = s.signatures["main"]
-	if !libraryMode
+	if !libraryMode and !pookaObject
 	{
 		if main == nil or mainSig == nil { diagnosticMessage("error: Darwin/arm64 direct backend requires fn main()"); ret nil, 1 }
 		if len(mainSig.params) != 0 { diagnosticMessage("error: Darwin/arm64 direct backend requires parameterless main"); ret nil, 1 }

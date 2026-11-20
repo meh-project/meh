@@ -351,9 +351,58 @@ fn Entry() int64
 MEH
 run "$compiler" build "$work/svc/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 	--runtime none --format encl3 -o "$work/svc/encl3"
-ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" <<'RUBY_ENCL'
+fixture="$root/tests/toolchain/fixtures/ennui_native"
+mkdir "$work/multi" "$work/legacy" "$work/managed" "$work/veneer" "$work/converter"
+cp "$fixture/runtime.meh" "$fixture/managed.meh" "$work/managed/"
+build_ennui() {
+	run "$compiler" build "$@" --stdlib "$root/stdlib" --target ennui/arm64 --runtime none --opt=balanced
+}
+build_ennui "$fixture/results.meh" --format encl -o "$work/legacy/encl"
+build_ennui "$fixture/results.meh" --format encl3 -o "$work/multi/encl3"
+build_ennui "$work/managed/managed.meh" --entry mehfn.ManagedEntry --format encl3 -o "$work/managed/encl3"
+mkdir "$work/repeat/managed"
+cp "$fixture/runtime.meh" "$fixture/managed.meh" "$work/repeat/managed/"
+build_ennui "$work/repeat/managed/managed.meh" --entry mehfn.ManagedEntry --format encl3 -o "$work/repeat/managed/encl3"
+cmp "$work/managed/encl3.encl" "$work/repeat/managed/encl3.encl"
+build_ennui "$fixture/veneer.meh" --format pooka -o "$work/veneer/program"
+build_ennui "$fixture/veneer.meh" --format pooka -o "$work/repeat/veneer"
+cmp "$work/veneer/program.pook" "$work/repeat/veneer.pook"
+for format in encl encl3; do
+	if [ "$format" = encl ]; then saved="$work/legacy/encl.encl"; else saved="$work/multi/encl3.encl"; fi
+	cp "$saved" "$work/keep.encl"
+	if "$compiler" build "$fixture/veneer.meh" --stdlib "$root/stdlib" --runtime none --target ennui/arm64 \
+		--format "$format" -F -o "$work/keep" >"$work/reject.log" 2>&1; then
+		echo 'Unresolved veneer accepted' >&2; exit 1
+	fi
+	grep -F "unresolved symbol 'veneer'" "$work/reject.log"
+	cmp "$saved" "$work/keep.encl"
+	build_ennui "$fixture/results.meh" --format "$format" -o "$work/repeat/results-$format"
+	cmp "$saved" "$work/repeat/results-$format.encl"
+done
+cp "$root/mehc/pooka_elf.meh" "$work/converter/"
+cp "$fixture/convert.meh" "$work/converter/main.meh"
+run env -u MEH_BACKEND -u MEH_LLVM_PREFIX "$compiler" build "$work/converter" --stdlib "$root/stdlib" \
+	--static-runtime --static-stdlib -o "$work/elf-to-pooka"
+run env -u MEH_BACKEND -u MEH_LLVM_PREFIX "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" \
+	--static-runtime --static-stdlib -o "$work/mld"
+run "$clang" --target=aarch64-none-elf -c "$fixture/veneer.S" -o "$work/veneer/veneer.o"
+run "$work/elf-to-pooka" "$work/veneer/veneer.o" "$work/veneer/veneer.pook"
+run "$work/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id veneer -o "$work/veneer/encl3.encl" \
+	"$work/veneer/program.pook" "$work/veneer/veneer.pook"
+
+ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" \
+	"$work/multi" "$work/managed" "$work/veneer" "$work/legacy" <<'RUBY_ENCL'
 ARGV.each do |dir|
   kind = File.basename(dir)
+  if kind == 'legacy'
+    image = File.binread(File.join(dir, 'encl.encl'))
+    abort 'Invalid legacy ENCL' unless image.start_with?("ENCL\x01\x00\x20\x00")
+    entry, length = image[12, 8].unpack('V2')
+    abort 'Invalid legacy ENCL entry' unless length == image.bytesize - 32 && entry % 4 == 0 && entry < length
+    File.binwrite(File.join(dir, 'code.bin'), image[32, length])
+    File.write(File.join(dir, 'code.S'), ".text\n.globl mehfn.Entry\n.set mehfn.Entry, code + #{entry}\ncode:\n.incbin \"code.bin\"\n")
+    next
+  end
   data = File.binread(File.join(dir, 'encl3.encl'))
   abort 'Invalid ENCL image' unless data[0, 8] == 'ENCL' + [data.bytesize - 8].pack('V')
   parts = {}
@@ -368,6 +417,7 @@ ARGV.each do |dir|
   keys = %w[HEAD BUID CODE]
   keys += ['DATA', 'BSS '] if kind == 'globals'
   keys << 'BSS ' if kind == 'svc'
+  keys += ['DATA', 'BSS ', 'FIXU'] if kind == 'managed'
   abort 'Invalid ENCL chunks' unless parts.keys == keys
   version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
   code = parts.fetch('CODE')
@@ -393,6 +443,21 @@ ARGV.each do |dir|
   elsif kind == 'svc'
     abort 'Invalid supervisor test zero-fill storage' unless parts.fetch('BSS ') == [16].pack('V')
     assembly += ".balign 4096\n.zero 16\n"
+  elsif kind == 'managed'
+    data = parts.fetch('DATA')
+    File.binwrite(File.join(dir, 'data.bin'), data)
+    assembly += ".balign 4096\nwritable:\n"
+    start = 0
+    parts.fetch('FIXU').unpack('V*').each_slice(4).sort_by(&:first).each do |destination, segment, offset, reserved|
+      abort 'Invalid ENCL data fixup' unless destination >= start && destination + 8 <= data.bytesize &&
+        [0, 1].include?(segment) && reserved.zero?
+      assembly += ".incbin \"data.bin\", #{start}, #{destination - start}\n" if destination > start
+      base = segment.zero? ? 'code' : 'writable'
+      assembly += ".quad #{base} + #{offset}\n"
+      start = destination + 8
+    end
+    assembly += ".incbin \"data.bin\", #{start}, #{data.bytesize - start}\n" if start < data.bytesize
+    assembly += ".zero #{parts.fetch('BSS ').unpack1('V')}\n"
   end
   File.write(File.join(dir, 'code.S'), assembly)
 end
@@ -400,25 +465,15 @@ RUBY_ENCL
 
 cp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
 cat > "$work/ennui/main.meh" <<'MEH'
-fn Entry() []byte { ret bytes(1) }
+mut invalid:[]int64 = [1, 2]
+fn Entry() int64 { ret len(invalid) }
 MEH
 if "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 	--runtime none --format encl3 --force -o "$work/ennui/encl3" > "$work/reject.log" 2>&1; then
-	echo 'Unsupported native value signature compiled' >&2; exit 1
+	echo 'Constructor array accepted' >&2; exit 1
 fi
-grep -F 'unsupported freestanding scalar signature' "$work/reject.log"
+grep -F 'global initialisation requires a constructor array' "$work/reject.log"
 cmp "$work/ennui/encl3.encl" "$work/ennui/saved.encl"
-cat > "$work/globals/main.meh" <<'MEH'
-mut invalid:float64 = 1.0
-fn Entry() int64 { ret 42 }
-MEH
-cp "$work/globals/encl3.encl" "$work/globals/saved.encl"
-if "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
-	--runtime none --format encl3 --force -o "$work/globals/encl3" > "$work/reject.log" 2>&1; then
-	echo 'Unsupported native global compiled' >&2; exit 1
-fi
-grep -F "unsupported freestanding scalar global" "$work/reject.log"
-cmp "$work/globals/encl3.encl" "$work/globals/saved.encl"
 test ! -s "$MEH_DENIED_TOOL_LOG"
 
 case "$(uname -sm)" in
@@ -439,14 +494,15 @@ fi
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	for format in ennui globals assets svc; do
+	for format in ennui globals assets svc multi veneer managed legacy; do
 		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
 	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	for format in ennui globals assets svc; do
+	for format in ennui globals assets svc multi veneer managed legacy; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf"; do
+	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
+		"$work/multi/boot.elf" "$work/veneer/boot.elf" "$work/managed/boot.elf" "$work/legacy/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
