@@ -5,7 +5,7 @@ compiler=${1:?usage: http_request_format_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-http-request-format.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-http-request-format.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'HTTP request format artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -17,9 +17,9 @@ cp "$root/tests/toolchain/fixtures/http_request_format_probe.meh" "$tmp/stdlib/h
 # Substitute only the network dependency. Exercise the actual URL caller and
 # HTTP/2 protocol implementation against an in-memory settings/response stream.
 call='holder, ce = connectWithStore(scheme, host, port, store)'
-if [ "$(grep -Fc "$call" "$tmp/stdlib/http/http.meh")" -ne 1 ]; then echo 'HTTP request connection seam changed' >&2; exit 1; fi
-sed 's/holder, ce = connectWithStore(scheme, host, port, store)/holder, ce = RequestFormatHTTP2Connect(scheme, host, port, store)/' "$tmp/stdlib/http/http.meh" > "$tmp/http.meh"
-mv "$tmp/http.meh" "$tmp/stdlib/http/http.meh"
+if [ "$(grep -Fc "$call" "$tmp/stdlib/http/client.meh")" -ne 1 ]; then echo 'HTTP request connection seam changed' >&2; exit 1; fi
+sed 's/holder, ce = connectWithStore(scheme, host, port, store)/holder, ce = RequestFormatHTTP2Connect(scheme, host, port, store)/' "$tmp/stdlib/http/client.meh" > "$tmp/client.meh"
+mv "$tmp/client.meh" "$tmp/stdlib/http/client.meh"
 export MEH_CACHE_DIR="$tmp/cache"
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi

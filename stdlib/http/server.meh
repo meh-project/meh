@@ -1,0 +1,446 @@
+@mod http
+@inc tls
+@inc net
+
+// ServerWriter implements ResponseWriter over one HTTP connection.
+class ServerWriter
+{
+	conn:Connection
+	headers:map[string]string
+	headerList:[]HttpHeader
+	keepAlive:bool
+	head:bool
+	wroteHeader:bool
+	chunked:bool
+	closed:bool
+	status:int64
+
+	fn init(conn:Connection, keepAlive:bool, head:bool)
+	{
+		self.conn = conn
+		self.headers = new(map[string]string)
+		self.headerList = new([]HttpHeader)
+		self.keepAlive = keepAlive
+		self.head = head
+		self.wroteHeader = false
+		self.chunked = false
+		self.closed = false
+		self.status = 200
+	}
+
+	// Header sets a response header before the response is committed.
+	fn Header(name:string, value:string)
+	{
+		if self.wroteHeader
+		{
+			ret
+		}
+		self.setHeader(name, value)
+	}
+
+	fn setHeader(name:string, value:string)
+	{
+		if !httpValidHeader(name, value) { ret }
+		key = strings.ToLower(name)
+		self.headers[key] = value
+		for header = self.headerList
+		{
+			if header.name == key
+			{
+				header.value = value
+				ret
+			}
+		}
+		header = new HttpHeader
+		header.name = key
+		header.value = value
+		append(self.headerList, header)
+	}
+
+	// WriteHeader commits the response status and headers.
+	fn WriteHeader(status:int64) error
+	{
+		if self.closed
+		{
+			ret error("http: response is closed")
+		}
+		if self.wroteHeader
+		{
+			ret nil
+		}
+		if status < 100 or status > 599
+		{
+			ret error("http: invalid response status")
+		}
+		self.status = status
+		ret self.sendHeaders()
+	}
+
+	fn sendHeaders() error
+	{
+		if self.wroteHeader
+		{
+			ret nil
+		}
+		if self.headers["connection"] == ""
+		{
+			if self.keepAlive { self.setHeader("connection", "keep-alive") }
+			else { self.setHeader("connection", "close") }
+		}
+		if self.headers["content-length"] != "" and self.headers["transfer-encoding"] != ""
+		{
+			ret error("http: response has both content-length and transfer-encoding")
+		}
+		_, transferError = httpTransferEncoding(self.headers["transfer-encoding"])
+		if transferError != nil { ret transferError }
+		self.wroteHeader = true
+		bodyAllowed = self.status != 204 and self.status != 304 and !(self.status >= 100 and self.status < 200)
+		if bodyAllowed and !self.head and self.headers["content-length"] == "" and self.headers["transfer-encoding"] == ""
+		{
+			if self.keepAlive
+			{
+				self.chunked = true
+				self.setHeader("transfer-encoding", "chunked")
+			}
+			else
+			{
+				self.setHeader("connection", "close")
+			}
+		}
+		line = "HTTP/1.1 " + self.status.str() + " " + httpStatusReason(self.status) + "\r\n"
+		for header = self.headerList
+		{
+			if header.value != ""
+			{
+				line = line + httpHeaderName(header.name) + ": " + header.value + "\r\n"
+			}
+		}
+		line = line + "\r\n"
+		ret httpWriteString(self.conn, line)
+	}
+
+	// Write writes response bytes using the selected response framing.
+	fn Write(buf:[]byte) int64, error
+	{
+		if self.closed { ret 0, error("http: response is closed") }
+		if !self.wroteHeader
+		{
+			e = self.WriteHeader(200)
+			if e != nil { ret 0, e }
+		}
+		if self.head or len(buf) == 0 or self.status == 204 or self.status == 304
+		{
+			ret len(buf), nil
+		}
+		if self.chunked
+		{
+			e1 = httpWriteString(self.conn, httpHexString(len(buf)) + "\r\n")
+			if e1 != nil { ret 0, e1 }
+			n, e2 = httpWriteBytes(self.conn, buf)
+			if e2 != nil { ret n, e2 }
+			e3 = httpWriteString(self.conn, "\r\n")
+			ret n, e3
+		}
+		n, e = httpWriteBytes(self.conn, buf)
+		ret n, e
+	}
+
+	// WriteString writes a response string using the selected response framing.
+	fn WriteString(value:string) int64, error
+	{
+		match self.Write(strbytes(value))
+		{
+			Err(e): ret 0, e
+			OK(n): ret n, nil
+		}
+	}
+
+	fn finish() error
+	{
+		if self.closed { ret nil }
+		if !self.wroteHeader
+		{
+			e = self.WriteHeader(200)
+			if e != nil { self.closed = true; ret e }
+		}
+		if self.chunked
+		{
+			e = httpWriteString(self.conn, "0\r\n\r\n")
+			self.closed = true
+			ret e
+		}
+		self.closed = true
+		ret nil
+	}
+}
+
+fn httpWriteString(conn:Connection, value:string) error
+{
+	match conn.writeStr(value)
+	{
+		Err(e): ret e
+		OK(n): ret nil
+	}
+}
+
+fn httpWriteBytes(conn:Connection, value:[]byte) int64, error
+{
+	match conn.write(value)
+	{
+		Err(e): ret 0, e
+		OK(n): ret n, nil
+	}
+}
+
+fn httpHexString(value:int64) string
+{
+	if value == 0 { ret "0" }
+	digits = strbytes("0123456789abcdef")
+	out = new([]byte)
+	n = value
+	for n > 0
+	{
+		append(out, digits[n % 16])
+		n = n / 16
+	}
+	for i = 0; i < len(out) / 2; i += 1
+	{
+		j = len(out) - i - 1
+		t = out[i]
+		out[i] = out[j]
+		out[j] = t
+	}
+	ret str(out, 0, len(out))
+}
+
+// ServeConnection serves HTTP/1.1 requests on an accepted connection until it
+// closes or request framing requires closure. It runs synchronously and owns
+// the connection. Applications may obtain the direct peer address, configure
+// deadlines and enforce connection limits before handing the stream to HTTP.
+fn ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) error)
+{
+	serveConnection(conn, handler)
+}
+
+// Serve accepts HTTP/1.1 connections from listener and dispatches each
+// request to handler. Connections are processed concurrently with Meh
+// coroutines and remain alive when request/response framing permits it.
+fn Serve(listener:net.Listener, handler:fn (ResponseWriter, Request) error) error
+{
+	for
+	{
+		match listener.Accept()
+		{
+			Err(e):
+			{
+				if !listener.Open() { ret e }
+				continue
+			}
+			OK(c):
+			{
+				// Native socket reads may block an OS worker; keep the listener
+				// coroutine responsible for its accepted connection.
+				serveConnection(c, handler)
+			}
+		}
+	}
+	ret nil
+}
+
+// ListenAndServe is the plain-TCP server convenience wrapper. Use
+// tls.ListenTLS with ServeTLS to serve HTTPS.
+fn ListenAndServe(host:string, port:int64, handler:fn (ResponseWriter, Request) error) error
+{
+	listener, e = net.Listen(host, port, 128)
+	if e != nil
+	{
+		ret e
+	}
+	ret Serve(listener, handler)
+}
+
+// ServeTLS serves HTTP/1.1 or HTTP/2, selected by ALPN, over a TLS listener.
+// Plain HTTP serving remains available through Serve and ListenAndServe.
+fn ServeTLS(listener:tls.TlsListener, handler:fn (ResponseWriter, Request) error) error
+{
+	for
+	{
+		match listener.Accept()
+		{
+			Err(e):
+			{
+				if !listener.Open() { ret e }
+				println("http: TLS accept failed: " + e.str())
+				continue
+			}
+			OK(c):
+			{
+				// Native TLS reads may block an OS worker; keep the listener
+				// coroutine responsible for its accepted connection.
+				if c.SelectedProtocol() == "h2" { HTTP2ServeConnection(c, handler) }
+				else { serveConnection(c, handler) }
+			}
+		}
+	}
+	ret nil
+}
+
+fn httpWriteError(conn:Connection, status:int64, message:string)
+{
+	eprintln("http: request rejected: " + message)
+	body = "Bad Request\n"
+	if status == 413 { body = "Request Entity Too Large\n" }
+	if status >= 500 { body = "Internal Server Error\n" }
+	text = "HTTP/1.1 " + status.str() + " " + httpStatusReason(status) + "\r\n"
+	text = text + "Content-Length: " + len(body).str() + "\r\nConnection: close\r\n\r\n" + body
+	httpWriteString(conn, text)
+	conn.close()
+}
+
+fn serveConnection(conn:Connection, handler:fn (ResponseWriter, Request) error)
+{
+	reader = new HttpReader(conn)
+	for
+	{
+		req, e, present = readServerRequest(reader)
+		if !present
+		{
+			conn.close()
+			ret
+		}
+		if e != nil
+		{
+			status = 400
+			if strings.HasPrefix(e.str(), "http: request body too large") { status = 413 }
+			httpWriteError(conn, status, e.str())
+			ret
+		}
+		connectionHeader = strings.ToLower(req.headers["connection"])
+		keepAlive = !strings.Contains(connectionHeader, "close")
+		if req.version == "HTTP/1.0"
+		{
+			keepAlive = strings.Contains(connectionHeader, "keep-alive")
+		}
+		writer = new ServerWriter(conn, keepAlive, req.method == "HEAD")
+		he = handler(writer, req)
+		if he != nil and !writer.wroteHeader
+		{
+			writer.Header("content-type", "text/plain")
+			writer.WriteHeader(500)
+			match writer.WriteString(he.str())
+			{
+				Err(writeError):
+				{
+				}
+				OK(written):
+				{
+				}
+			}
+			keepAlive = false
+		}
+		finishError = writer.finish()
+		if !keepAlive or writer.headers["connection"] == "close"
+		{
+			conn.close()
+			ret
+		}
+	}
+}
+
+fn readServerRequest(reader:HttpReader) Request, error, bool
+{
+	line = ""
+	match reader.readLine()
+	{
+		Err(le): ret nil, le, true
+		OK(firstLine): line = firstLine
+	}
+	line = strings.TrimSuffix(line, "\r")
+	if line == ""
+	{
+		ret nil, nil, false
+	}
+	fields = strings.Fields(line)
+	if len(fields) != 3 or fields[0] == "" or fields[2] != "HTTP/1.1" and fields[2] != "HTTP/1.0"
+	{
+		ret nil, error("http: invalid request line"), true
+	}
+	req = new Request
+	req.method = fields[0]
+	req.url = fields[1]
+	req.version = fields[2]
+	u, ue = ParseURL(req.url)
+	if ue != nil
+	{
+		ret nil, ue, true
+	}
+	req.path = u.path
+	req.query = u.Query
+	headerCount = 0
+	headerBytes = 0
+	for
+	{
+		headerLine = ""
+		match reader.readLine()
+		{
+			Err(he): ret nil, he, true
+			OK(nextLine): headerLine = nextLine
+		}
+		headerLine = strings.TrimSuffix(headerLine, "\r")
+		if headerLine == ""
+		{
+			if reader.eof { ret nil, error("http: unexpected end of headers"), true }
+			break
+		}
+		headerCount += 1
+		headerBytes += len(headerLine)
+		if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes
+		{
+			ret nil, error("http: request headers too large"), true
+		}
+		name, value, ok = parseHeader(headerLine)
+		if !ok or name == ""
+		{
+			ret nil, error("http: invalid request header"), true
+		}
+		key = strings.ToLower(name)
+		if key == "content-length" and req.headers[key] != "" and req.headers[key] != value
+		{
+			ret nil, error("http: conflicting content-length"), true
+		}
+		if key == "transfer-encoding" and req.headers[key] != "" and req.headers[key] != value
+		{
+			ret nil, error("http: conflicting transfer-encoding"), true
+		}
+		req.SetHeader(name, strings.Trim(value))
+	}
+	if req.version == "HTTP/1.1" and req.headers["host"] == ""
+	{
+		ret nil, error("http: HTTP/1.1 request missing Host"), true
+	}
+	if req.headers["content-length"] != "" and req.headers["transfer-encoding"] != ""
+	{
+		ret nil, error("http: both content-length and transfer-encoding"), true
+	}
+	chunked, transferError = httpTransferEncoding(req.headers["transfer-encoding"])
+	if transferError != nil { ret nil, transferError, true }
+	if chunked
+	{
+		body, be = readChunkedLimit(reader, 16777216)
+		if be != nil { ret nil, be, true }
+		req.body = body
+	}
+	else if req.headers["content-length"] != ""
+	{
+		n, ok = parseInt(req.headers["content-length"])
+		if !ok or n < 0 { ret nil, error("http: invalid content-length"), true }
+		if n > 16777216 { ret nil, error("http: request body too large"), true }
+		match reader.readN(n)
+		{
+			Err(be): ret nil, be, true
+			OK(body): req.body = body
+		}
+	}
+	req.Body = new HttpMemoryBody(req.body)
+	ret req, nil, true
+}

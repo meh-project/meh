@@ -1,0 +1,297 @@
+@mod http
+@inc tls
+@inc net
+@inc os
+@inc crypto
+
+// HttpProxy is the resolved HTTP proxy for one request. It is intentionally
+// private: proxy selection comes from the conventional environment variables.
+class HttpProxy
+{
+	host:string
+	port:int64
+	authorization:string
+
+	fn init()
+	{
+		self.host = ""
+		self.port = 80
+		self.authorization = ""
+	}
+}
+
+fn connectWithStore(scheme:string, host:string, port:int64, store:crypto.TrustStore) ConnHolder, error
+{
+	h, e = connectWithProtocols(scheme, host, port, store, ["h2", "http/1.1"])
+	ret h, e
+}
+
+// Streaming requests are deliberately HTTP/1.1-only. The HTTP/2 response
+// reader is buffered today, so advertising h2 here would make a stream send
+// HTTP/1.1 bytes on an HTTP/2 connection.
+fn connectStreamWithStore(scheme:string, host:string, port:int64, store:crypto.TrustStore) ConnHolder, error
+{
+	h, e = connectWithProtocols(scheme, host, port, store, ["http/1.1"])
+	ret h, e
+}
+
+fn connectWithProtocols(scheme:string, host:string, port:int64, store:crypto.TrustStore, protocols:[]string) ConnHolder, error
+{
+	proxy, pe = httpProxyFor(scheme, host, port)
+	if pe != nil { ret nil, pe }
+	if proxy != nil
+	{
+		if scheme == "https"
+		{
+			raw, re = httpConnectProxy(proxy, host, port)
+			if re != nil { ret nil, re }
+			secure, se = tls.TlsClientWithALPN(raw, host, protocols, store)
+			if se != nil { ret nil, se }
+			holder = new ConnHolder(secure)
+			holder.protocol = secure.SelectedProtocol()
+			ret holder, nil
+		}
+		c, ce = net.DialTimeout(proxy.host, proxy.port, 30)
+		if ce != nil { ret nil, ce }
+		holder = new ConnHolder(c)
+		holder.absoluteForm = true
+		holder.proxyAuthorization = proxy.authorization
+		ret holder, nil
+	}
+	if scheme == "https"
+	{
+		secure, e = tls.TlsDialWithALPN(host, port, 30, protocols, store)
+		if e != nil { ret nil, e }
+		holder = new ConnHolder(secure)
+		holder.protocol = secure.SelectedProtocol()
+		ret holder, nil
+	}
+	c, e = net.DialTimeout(host, port, 30)
+	if e != nil { ret nil, e }
+	ret new ConnHolder(c), nil
+}
+
+fn httpProxyFor(scheme:string, host:string, port:int64) HttpProxy, error
+{
+	if httpNoProxy(host, port) { ret nil, nil }
+	value = httpProxyEnv(scheme)
+	if len(value) == 0 { ret nil, nil }
+	p, e = httpParseProxy(value)
+	ret p, e
+}
+
+fn httpProxyEnv(scheme:string) string
+{
+	name = scheme + "_proxy"
+	value = os.Envstr(name, "")
+	if len(value) > 0 { ret value }
+	value = os.Envstr(strings.ToUpper(name), "")
+	if len(value) > 0 { ret value }
+	value = os.Envstr("all_proxy", "")
+	if len(value) > 0 { ret value }
+	ret os.Envstr("ALL_PROXY", "")
+}
+
+fn httpNoProxy(host:string, port:int64) bool
+{
+	value = os.Envstr("no_proxy", "")
+	if len(value) == 0 { value = os.Envstr("NO_PROXY", "") }
+	if len(value) == 0 { ret false }
+	needle = strings.ToLower(host)
+	for raw = strings.Split(value, ",")
+	{
+		entry = strings.ToLower(strings.Trim(raw))
+		if entry == "" { continue }
+		if entry == "*" { ret true }
+		entryHost, entryPort, ok = httpProxyHostPort(entry, 0)
+		if !ok { continue }
+		if entryPort != 0 and entryPort != port { continue }
+		if strings.HasPrefix(entryHost, ".")
+		{
+			if needle == strings.DropPrefix(entryHost, ".") or strings.HasSuffix(needle, entryHost) { ret true }
+			continue
+		}
+		if needle == entryHost or strings.HasSuffix(needle, "." + entryHost) { ret true }
+	}
+	ret false
+}
+
+fn httpParseProxy(text:string) HttpProxy, error
+{
+	rest = strings.Trim(text)
+	if !httpSchemePrefix(rest, "http://") { ret nil, error("http: proxy must use http://") }
+	rest = rest[7:]
+	endPos = len(rest)
+	for i = 0; i < len(rest); i += 1
+	{
+		if rest[i] == 47 or rest[i] == 63 or rest[i] == 35
+		{
+			endPos = i
+			break
+		}
+	}
+	if endPos < len(rest) and str(strbytes(rest), endPos, len(rest) - endPos) != "/"
+	{
+		ret nil, error("http: proxy URL must not contain a path")
+	}
+	authority = str(strbytes(rest), 0, endPos)
+	if len(authority) == 0 { ret nil, error("http: proxy URL has no host") }
+	userInfo = ""
+	lastAt = -1
+	for i = 0; i < len(authority); i += 1
+	{
+		if authority[i] == 64 { lastAt = i }
+	}
+	if lastAt >= 0
+	{
+		userInfo = str(strbytes(authority), 0, lastAt)
+		authority = str(strbytes(authority), lastAt + 1, len(authority) - lastAt - 1)
+	}
+	host, port, ok = httpProxyHostPort(authority, 80)
+	if !ok { ret nil, error("http: invalid proxy URL") }
+	p = new HttpProxy
+	p.host = host
+	p.port = port
+	if len(userInfo) > 0
+	{
+		colon = -1
+		for i = 0; i < len(userInfo); i += 1
+		{
+			if userInfo[i] == 58 and colon < 0 { colon = i }
+		}
+		user = userInfo
+		password = ""
+		if colon >= 0
+		{
+			user = str(strbytes(userInfo), 0, colon)
+			password = str(strbytes(userInfo), colon + 1, len(userInfo) - colon - 1)
+		}
+		user, ue = httpDecode(user, false)
+		if ue != nil { ret nil, error("http: invalid proxy credentials") }
+		password, pe = httpDecode(password, false)
+		if pe != nil { ret nil, error("http: invalid proxy credentials") }
+		p.authorization = "Basic " + crypto.Base64Encode(strbytes(user + ":" + password))
+	}
+	ret p, nil
+}
+
+// httpProxyHostPort parses a proxy or NO_PROXY host, with an optional port.
+// IPv6 literals must be bracketed when a port is present.
+fn httpProxyHostPort(text:string, defaultPort:int64) string, int64, bool
+{
+	value = strings.Trim(text)
+	if len(value) == 0 { ret "", 0, false }
+	if value[0] == 91
+	{
+		endPos = strings.IndexOf(value, "]")
+		if endPos < 0 { ret "", 0, false }
+		host = str(strbytes(value), 1, endPos - 1)
+		if len(host) == 0 { ret "", 0, false }
+		if endPos + 1 == len(value) { ret host, defaultPort, true }
+		if value[endPos + 1] != 58 { ret "", 0, false }
+		port, ok = parseInt(str(strbytes(value), endPos + 2, len(value) - endPos - 2))
+		if !ok or port <= 0 or port > 65535 { ret "", 0, false }
+		ret host, port, true
+	}
+	colon = -1
+	for i = len(value) - 1; i >= 0; i -= 1
+	{
+		if value[i] == 58 { colon = i; break }
+	}
+	if colon < 0 { ret value, defaultPort, true }
+	host = str(strbytes(value), 0, colon)
+	port, ok = parseInt(str(strbytes(value), colon + 1, len(value) - colon - 1))
+	if len(host) == 0 or !ok or port <= 0 or port > 65535 { ret "", 0, false }
+	ret host, port, true
+}
+
+fn httpConnectProxy(proxy:HttpProxy, host:string, port:int64) net.Conn, error
+{
+	conn, e = net.DialTimeout(proxy.host, proxy.port, 30)
+	if e != nil { ret nil, e }
+	authority = httpAuthority(host, port)
+	request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\nProxy-Connection: keep-alive\r\n"
+	if len(proxy.authorization) > 0 { request = request + "Proxy-Authorization: " + proxy.authorization + "\r\n" }
+	request = request + "\r\n"
+	match conn.writeStr(request)
+	{
+		Err(we):
+		{
+			conn.close()
+			ret nil, we
+		}
+		OK(n):
+		{
+		}
+	}
+	br = new HttpReader(conn)
+	statusLine = ""
+	match br.readLine()
+	{
+		Err(re):
+		{
+			conn.close()
+			ret nil, re
+		}
+		OK(line): statusLine = line
+	}
+	status, reason, ok = parseStatus(statusLine)
+	if !ok or status < 200 or status >= 300
+	{
+		conn.close()
+		if !ok { ret nil, error("http: invalid proxy CONNECT response") }
+		ret nil, error("http: proxy CONNECT failed: " + status.str() + " " + reason)
+	}
+	headerCount = 0
+	headerBytes = 0
+	for
+	{
+		line = ""
+		match br.readLine()
+		{
+			Err(re):
+			{
+				conn.close()
+				ret nil, re
+			}
+			OK(l): line = l
+		}
+		if strings.Trim(line) == "" { break }
+		headerCount += 1
+		headerBytes += len(line)
+		if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes
+		{
+			conn.close()
+			ret nil, error("http: proxy CONNECT headers too large")
+		}
+		key, value, valid = parseHeader(line)
+		if !valid
+		{
+			conn.close()
+			ret nil, error("http: invalid proxy CONNECT header")
+		}
+		key = strings.ToLower(key)
+		if key == "transfer-encoding" and strings.Trim(value) != ""
+		{
+			conn.close()
+			ret nil, error("http: proxy CONNECT response has a body")
+		}
+		if key == "content-length"
+		{
+			length, valid = parseInt(strings.Trim(value))
+			if !valid or length != 0
+			{
+				conn.close()
+				ret nil, error("http: proxy CONNECT response has a body")
+			}
+		}
+	}
+	ret conn, nil
+}
+
+fn httpAuthority(host:string, port:int64) string
+{
+	text = host
+	if strings.Contains(host, ":") and !strings.HasPrefix(host, "[") { text = "[" + host + "]" }
+	ret text + ":" + port.str()
+}

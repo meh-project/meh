@@ -1,0 +1,356 @@
+@mod http
+
+fn httpHeaderName(name:string) string
+{
+	match name
+	{
+		case "content-length": ret "Content-Length"
+		case "content-type": ret "Content-Type"
+		case "transfer-encoding": ret "Transfer-Encoding"
+		case "connection": ret "Connection"
+		case "location": ret "Location"
+		default: ret name
+	}
+}
+
+fn httpStatusReason(status:int64) string
+{
+	match status
+	{
+		case 200: ret "OK"
+		case 201: ret "Created"
+		case 204: ret "No Content"
+		case 301: ret "Moved Permanently"
+		case 302: ret "Found"
+		case 303: ret "See Other"
+		case 304: ret "Not Modified"
+		case 400: ret "Bad Request"
+		case 401: ret "Unauthorized"
+		case 403: ret "Forbidden"
+		case 404: ret "Not Found"
+		case 405: ret "Method Not Allowed"
+		case 408: ret "Request Timeout"
+		case 413: ret "Payload Too Large"
+		case 500: ret "Internal Server Error"
+		case 501: ret "Not Implemented"
+		case 503: ret "Service Unavailable"
+		default: ret ""
+	}
+}
+
+// readResponseHead reads the final HTTP/1 response head. Informational
+// responses are consumed before the final response; upgrades are unsupported
+// because this client only implements HTTP/1 framing after the head.
+fn readResponseHead(br:HttpReader, url:string) Response, error
+{
+	for
+	{
+		statusLine = ""
+		match br.readLine()
+		{
+			Err(e): ret nil, e
+			OK(line): statusLine = line
+		}
+		if statusLine == "" and br.eof
+		{
+			ret nil, error("http: unexpected end of response")
+		}
+		code, reason, ok = parseStatus(statusLine)
+		if !ok { ret nil, error("http: invalid status line '" + statusLine + "'") }
+		if code == 101 { ret nil, error("http: protocol upgrades are unsupported") }
+		resp = new Response
+		resp.status = code
+		resp.reason = reason
+		resp.url = url
+		resp.headers = new(map[string]string)
+		resp.headerList = new([]HttpHeader)
+		headerCount = 0
+		headerBytes = 0
+		for
+		{
+			line = ""
+			match br.readLine()
+			{
+				Err(e): ret nil, e
+				OK(l): line = l
+			}
+			if strings.Trim(line) == ""
+			{
+				if br.eof { ret nil, error("http: unexpected end of headers") }
+				break
+			}
+			headerCount += 1
+			headerBytes += len(line)
+			if headerCount > httpMaxHeaders or headerBytes > httpMaxHeaderBytes { ret nil, error("http: response headers too large") }
+			k, v, good = parseHeader(line)
+			if !good { ret nil, error("http: invalid response header") }
+			key = strings.ToLower(k)
+			value = strings.Trim(v)
+			if (key == "content-length" or key == "transfer-encoding") and resp.headers[key] != "" and resp.headers[key] != value
+			{
+				ret nil, error("http: conflicting response framing")
+			}
+			resp.headers[key] = value
+			h = new HttpHeader
+			h.name = key
+			h.value = value
+			append(resp.headerList, h)
+		}
+		if resp.headers["content-length"] != "" and resp.headers["transfer-encoding"] != ""
+		{
+			ret nil, error("http: response has both content-length and transfer-encoding")
+		}
+		_, transferError = httpTransferEncoding(resp.headers["transfer-encoding"])
+		if transferError != nil { ret nil, transferError }
+		if code < 100 or code >= 200 { ret resp, nil }
+	}
+}
+
+// readStreamResponse parses a response without reading its body. The body is
+// retained on the live connection for HttpBody, so large downloads remain
+// bounded by the caller's read buffer rather than response size.
+fn readStreamResponse(conn:Connection, url:string, method:string) Response, error
+{
+	br = new HttpReader(conn)
+	resp, headError = readResponseHead(br, url)
+	if headError != nil
+	{
+		conn.close()
+		ret nil, headError
+	}
+	chunked, transferError = httpTransferEncoding(resp.headers["transfer-encoding"])
+	if transferError != nil
+	{
+		conn.close()
+		ret nil, transferError
+	}
+	remaining = -1
+	if resp.headers["content-length"] != ""
+	{
+		remaining, good = parseInt(resp.headers["content-length"])
+		if !good or remaining < 0
+		{
+			conn.close()
+			ret nil, error("http: invalid content-length")
+		}
+	}
+	if !httpResponseHasBody(method, resp.status)
+	{
+		remaining = 0
+		chunked = false
+	}
+	resp.Body = new HttpBody(conn, br, remaining, chunked)
+	ret resp, nil
+}
+
+fn buildRequest(req:Request, scheme:string, host:string, port:int64, path:string, absoluteForm:bool, proxyAuthorization:string) string
+{
+	target = path
+	if absoluteForm { target = formatURL(scheme, host, port) + path }
+	text = req.method + " " + target + " HTTP/1.1\r\n"
+	if req.headers["host"] == ""
+	{
+		text = text + "Host: " + httpURLAuthority(scheme, host, port) + "\r\n"
+	}
+	else
+	{
+		text = text + "Host: " + req.headers["host"] + "\r\n"
+	}
+	for header = req.headerList
+	{
+		if header.name != "host" and header.name != "connection" and header.name != "content-length" and header.name != "proxy-authorization"
+		{
+			text = text + httpHeaderName(header.name) + ": " + header.value + "\r\n"
+		}
+	}
+	if len(proxyAuthorization) > 0 { text = text + "Proxy-Authorization: " + proxyAuthorization + "\r\n" }
+	if req.body != "" and req.headers["content-length"] == ""
+	{
+		text = text + "Content-Length: " + len(req.body).str() + "\r\n"
+	}
+	if req.headers["content-length"] != ""
+	{
+		text = text + "Content-Length: " + req.headers["content-length"] + "\r\n"
+	}
+	if req.headers["connection"] != ""
+	{
+		text = text + "Connection: " + req.headers["connection"] + "\r\n"
+	}
+	else
+	{
+		text = text + "Connection: close\r\n"
+	}
+	text = text + "\r\n" + req.body
+	ret text
+}
+
+// parseStatus parses "HTTP/1.1 200 OK" into a code and reason.
+fn parseStatus(line:string) int64, string, bool
+{
+	line = strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(line, "HTTP/1.0 ") and !strings.HasPrefix(line, "HTTP/1.1 ")
+	{
+		ret 0, "", false
+	}
+	bs = strbytes(line)
+	sp1 = strings.IndexOf(line, " ")
+	if sp1 < 0
+	{
+		ret 0, "", false
+	}
+	tail = str(bs, sp1 + 1, len(bs) - sp1 - 1)
+	sp2 = strings.IndexOf(tail, " ")
+	codeStr = ""
+	if sp2 < 0
+	{
+		codeStr = tail
+	}
+	else
+	{
+		codeStr = str(strbytes(tail), 0, sp2)
+	}
+	if len(codeStr) != 3
+	{
+		ret 0, "", false
+	}
+	for i = 0; i < len(codeStr); i += 1
+	{
+		if codeStr[i] < 48 or codeStr[i] > 57 { ret 0, "", false }
+	}
+	code, ok = parseInt(codeStr)
+	if !ok or code < 100 or code > 599
+	{
+		ret 0, "", false
+	}
+	reason = ""
+	if sp2 >= 0
+	{
+		reason = strings.Trim(str(strbytes(tail), sp2 + 1, len(tail) - sp2 - 1))
+	}
+	ret code, reason, true
+}
+
+fn httpTransferEncoding(value:string) bool, error
+{
+	if value == "" { ret false, nil }
+	if strings.ToLower(strings.Trim(value)) != "chunked"
+	{
+		ret false, error("http: unsupported transfer encoding")
+	}
+	ret true, nil
+}
+
+fn httpResponseHasBody(method:string, status:int64) bool
+{
+	if strings.ToUpper(method) == "HEAD" { ret false }
+	if status >= 100 and status < 200 { ret false }
+	ret status != 204 and status != 304
+}
+
+// parseHeader splits a "Key: value" line into its trimmed parts.
+fn parseHeader(line:string) string, string, bool
+{
+	colon = strings.IndexOf(line, ":")
+	if colon < 0
+	{
+		ret "", "", false
+	}
+	bs = strbytes(line)
+	name = strings.Trim(str(bs, 0, colon))
+	value = strings.Trim(str(bs, colon + 1, len(bs) - colon - 1))
+	if !httpValidHeader(name, value)
+	{
+		ret "", "", false
+	}
+	ret name, value, true
+}
+
+fn httpValidHeader(name:string, value:string) bool
+{
+	if len(name) == 0 { ret false }
+	for i = 0; i < len(name); i += 1
+	{
+		c = int(name[i])
+		if c <= 32 or c >= 127 or c == 40 or c == 41 or c == 60 or c == 62 or c == 64 or c == 44 or c == 59 or c == 58 or c == 92 or c == 34 or c == 47 or c == 91 or c == 93 or c == 63 or c == 61 or c == 123 or c == 125
+		{
+			ret false
+		}
+	}
+	for i = 0; i < len(value); i += 1
+	{
+		c = int(value[i])
+		if c == 0 or c == 10 or c == 13 or c == 127 or (c < 32 and c != 9)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// readChunked decodes a Transfer-Encoding: chunked body from the reader.
+fn readChunked(r:HttpReader) string, error
+{
+	body, e = readChunkedLimit(r, 0)
+	ret body, e
+}
+
+fn readChunkedLimit(r:HttpReader, limit:int64) string, error
+{
+	out = ""
+	for
+	{
+		sizeLine = ""
+		match r.readLine()
+		{
+			Err(e): ret out, e
+			OK(l): sizeLine = l
+		}
+		sizeText = strings.Trim(sizeLine)
+		if len(sizeLine) > httpMaxLine { ret out, error("http: chunk line too long") }
+		semi = strings.IndexOf(sizeText, ";")
+		if semi >= 0 { sizeText = str(strbytes(sizeText), 0, semi) }
+		size, ok = strings.ParseHex(strings.Trim(sizeText))
+		if !ok
+		{
+			ret out, error("http: invalid chunk size '" + sizeLine + "'")
+		}
+		if size == 0
+		{
+			for
+			{
+				l = ""
+				match r.readLine()
+				{
+					Err(e): ret out, e
+					OK(x): l = x
+				}
+				if len(l) > httpMaxLine { ret out, error("http: trailer line too long") }
+				if strings.Trim(l) == ""
+				{
+					break
+				}
+			}
+			break
+		}
+		if limit > 0 and (size > limit or len(out) > limit - size)
+		{
+			ret out, error("http: request body too large")
+		}
+		chunk = ""
+		match r.readN(size)
+		{
+			Err(e): ret out, e
+			OK(c): chunk = c
+		}
+		match r.readN(2)
+		{
+			Err(e): ret out, e
+			OK(skip):
+			{
+				if skip != "\r\n" { ret out, error("http: invalid chunk terminator") }
+			}
+		}
+		out = out + chunk
+	}
+	ret out, nil
+}
