@@ -18,7 +18,18 @@ cp "$source_root/mehc/build_hash.meh" "$source_root/mehc/build_cache_record.meh"
 if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
 ruby - "$source_root" "$tmp/unit" <<'RUBY'
 source, unit = ARGV
+image = source + '/mehc/targetimage/image.meh'
+if File.file?(image)
+	Dir.mkdir(unit + '/targetimage')
+	File.write(unit + '/targetimage/image.meh', File.read(image))
+	Dir.glob(unit + '/*.meh').each do |fixture|
+		text = File.read(fixture)
+		next unless text.include?('artifactMatchesTarget(')
+		File.write(fixture, "@inc ./targetimage\n" + text.gsub('artifactMatchesTarget(', 'targetimage.ArtifactMatchesTarget('))
+	end
+end
 sets = {
+
  'build_library_publication' => %w[populateArchive],
  'build_target_image' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding artifactMatchesTarget linkedImageMatchesTarget relocatableObjectMatchesTarget elfLinkedImageMatchesKind],
  'build_cache' => %w[buildCacheRecordPath writeArtifactFile writeArtifactTemporary writeArtifactBytes cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache],
@@ -26,15 +37,17 @@ sets = {
  'build_output_paths' => %w[libraryHeaderPath libraryHeaderConflicts]
 }
 sets.each do |file, names|
+	next if file == 'build_target_image' && File.file?(image)
 	path = source+'/mehc/'+file+'.meh'
 	path = source+'/mehc/build_core.meh' if %w[build_library_publication build_target_image].include?(file) && !File.file?(path)
 	text = File.read(path)
 	functions = names.map do |name|
+		next if name == 'macosVersion' && File.file?(image)
 		body = text[/^fn #{name}\(.*?^\}/m]
 		abort "missing #{name}" unless body || %w[relocatableObjectMatchesTarget elfLinkedImageMatchesKind].include?(name)
 		body
 	end.compact
-	File.write(unit+'/'+file+'.meh', "@mod mehc\n@inc os\n@inc ar\n@inc object\n@inc io\n@inc binary\n"+functions.join("\n")+"\n")
+	File.write(unit+'/'+file+'.meh', "@mod mehc\n@inc os\n@inc ar\n@inc object\n@inc io\n@inc binary\n"+(File.file?(image) ? "@inc ./targetimage\n" : "")+functions.join("\n")+"\n")
 end
 RUBY
 llc=$(command -v llc); ld_lld=$(command -v ld.lld); lld_link=$(command -v lld-link); readobj=$(command -v llvm-readobj)

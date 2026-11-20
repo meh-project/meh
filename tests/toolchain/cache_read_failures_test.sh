@@ -23,7 +23,7 @@ sed 's/^fn readBuildCacheRecord(/fn actualReadBuildCacheRecord(/' "$root/mehc/bu
 {
 	printf '@mod mehc\n@inc os\n@inc strings\n@inc binary\n@inc crypto\n@inc io\n'
 	for name in buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache; do
-		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_cache.meh" | sed 's/= os.Readfile(/= proofReadfile(/'
+		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_cache.meh" | sed -e 's/= os.Readfile(/= proofReadfile(/' -e 's/targetimage.ArtifactMatchesTarget(/artifactMatchesTarget(/g' -e 's/targetimage.LinkedImageMatchesTarget(/linkedImageMatchesTarget(/g'
 	done
 	sed -n '/^fn libraryHeaderPath(/,/^}/p; /^fn libraryHeaderConflicts(/,/^}/p' "$root/mehc/build_output_paths.meh"
 	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh" | sed 's/= os.Open(/= proofOpen(/'

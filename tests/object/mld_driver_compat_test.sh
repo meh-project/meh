@@ -10,14 +10,15 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-mld-driver.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'MLD driver artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$tmp/unit"
+mkdir -p "$tmp/unit/targetimage"
+cp "$root/mehc/targetimage/image.meh" "$tmp/unit/targetimage/"
 cp "$root/tests/object/fixtures/mld_driver_compat/"*.meh "$tmp/unit/"
 extract() {
 	awk -v name="$2" '$0 ~ ("^fn " name "\\(") { copying = 1 } copying { print } copying && $0 == "}" { exit }' "$1"
 }
 # Preserve complete current production function bodies; replace dependencies only.
 {
-	printf '@mod driverproof\n@inc strings\n@inc os\n@inc darwinlink\n'
+	printf '@mod driverproof\n@inc strings\n@inc os\n@inc darwinlink\n@inc ./targetimage\n'
 	sed -n '/^class LinkDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	sed -n '/^class AssemblyDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	extract "$root/mehc/build_tools.meh" isAppleTarget
@@ -28,15 +29,12 @@ extract() {
 	extract "$root/mehc/build_tools.meh" canonicalPath
 	extract "$root/mehc/executable_library_paths.meh" executableLibraryPaths
 	extract "$root/mehc/build_tools.meh" defaultMacosVersion
-	extract "$root/mehc/build_tools.meh" macosVersion
 	extract "$root/mehc/native_tools.meh" markNativeCompilers
 	extract "$root/mehc/build_native_inputs.meh" hasObjectiveCSource
 	extract "$root/mehc/arm64_link_arguments.meh" arm64ExecutableLinkArguments
 	extract "$root/mehc/shared_link_arguments.meh" sharedLibraryLinkArguments
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkDependencies
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkArguments
-	extract "$root/mehc/build_target_image.meh" macosTargetVersion
-	extract "$root/mehc/build_target_image.meh" macosVersionEncoding
 	extract "$root/mehc/darwin_internal_link.meh" darwinDriverLinkFlags
 	extract "$root/mehc/build_tools.meh" commandResult
 	extract "$root/mehc/build_tools.meh" reportSuccessfulLinkWarnings

@@ -1,0 +1,209 @@
+@mod targetimage
+@inc strings
+@inc ar
+@inc object
+
+// ObjectMatchesTarget checks format, machine, width and deployment target.
+fn ObjectMatchesTarget(parsed:object.Object, triple:string) bool
+{
+	bits:int64 = 64
+	if strings.HasPrefix(triple, "arm-") { bits = 32 }
+	if parsed == nil or parsed.bits != bits { ret false }
+	if strings.Contains(triple, "apple")
+	{
+		if parsed.format != object.FormatMachO { ret false }
+		version = MacosTargetVersion(triple)
+		if parsed.platform != 1 or parsed.minOS != MacosVersionEncoding(version) { ret false }
+		if strings.HasPrefix(triple, "aarch64-") or strings.HasPrefix(triple, "arm64-") { ret parsed.machine == 16777228 }
+		if strings.HasPrefix(triple, "x86_64-") { ret parsed.machine == 16777223 }
+		ret false
+	}
+	if strings.Contains(triple, "-linux-")
+	{
+		if parsed.format != object.FormatELF { ret false }
+		if strings.HasPrefix(triple, "aarch64-") { ret parsed.machine == 183 }
+		if strings.HasPrefix(triple, "x86_64-") { ret parsed.machine == 62 }
+		if strings.HasPrefix(triple, "arm-") { ret parsed.machine == 40 }
+		if strings.HasPrefix(triple, "riscv64-") { ret parsed.machine == 243 }
+		if strings.HasPrefix(triple, "systemz-") { ret parsed.machine == 22 }
+		ret false
+	}
+	if strings.Contains(triple, "-freebsd") or strings.Contains(triple, "-netbsd") or strings.Contains(triple, "-openbsd")
+	{
+		if parsed.format != object.FormatELF { ret false }
+		if strings.HasPrefix(triple, "aarch64-") { ret parsed.machine == 183 }
+		if strings.HasPrefix(triple, "x86_64-") { ret parsed.machine == 62 }
+		ret false
+	}
+	if triple == "aarch64-none-elf"
+	{
+		ret parsed.format == object.FormatELF and parsed.machine == 183
+	}
+	if strings.Contains(triple, "windows")
+	{
+		if parsed.format != object.FormatCOFF and parsed.format != object.FormatPE { ret false }
+		if strings.HasPrefix(triple, "aarch64-") { ret parsed.machine == 43620 }
+		if strings.HasPrefix(triple, "x86_64-") { ret parsed.machine == 34404 }
+		ret false
+	}
+	ret false
+}
+
+// MacosTargetVersion extracts the normalised deployment target from a versioned LLVM triple.
+fn MacosTargetVersion(triple:string) string
+{
+	marker = "-apple-macos"
+	position = strings.IndexOf(triple, marker)
+	if position < 0 { ret "" }
+	ret strings.Substring(triple, position + len(marker), len(triple) - position - len(marker))
+}
+
+// MacosVersionEncoding returns the packed Mach-O minimum OS version.
+fn MacosVersionEncoding(version:string) int64
+{
+	normal, err = MacosVersion(version)
+	if len(err) > 0 { ret 0 }
+	parts = strings.Split(normal, ".")
+	major, majorOK = parseInt(parts[0])
+	minor, minorOK = parseInt(parts[1])
+	if !majorOK or !minorOK { ret 0 }
+	ret (major << 16) | (minor << 8)
+}
+
+// RelocatableObjectMatchesTarget checks a parsed object for archive admission.
+fn RelocatableObjectMatchesTarget(data:[]byte, parsed:object.Object, triple:string) bool
+{
+	if !ObjectMatchesTarget(parsed, triple) { ret false }
+	match parsed.format
+	{
+		case object.FormatCOFF: ret true
+		case object.FormatMachO:
+		{
+			ret len(data) >= 16 and data[12] == 1 and data[13] == 0 and data[14] == 0 and data[15] == 0
+		}
+		case object.FormatELF:
+		{
+			if len(data) < 18 { ret false }
+			if data[5] == 1 { ret data[16] == 1 and data[17] == 0 }
+			if data[5] == 2 { ret data[16] == 0 and data[17] == 1 }
+		}
+	}
+	ret false
+}
+
+// PIE executables use ET_DYN too; static PIE has no interpreter segment.
+fn elfLinkedImageMatchesKind(data:[]byte, shared:bool) bool
+{
+	match object.ParseELFImage(data)
+	{
+		OK(image):
+		{
+			if image.type == 2 { ret !shared }
+			if image.type != 3 { ret false }
+			executable = false
+			for program = image.programs { if program.type == 3 { executable = true } }
+			for table = image.dynamicTables
+			{
+				for entry = table.entries
+				{ if entry.tag == 0x6ffffffb and (entry.value & uint64(0x08000000)) != uint64(0) { executable = true } }
+			}
+			ret shared != executable
+		}
+		Err(_): ret false
+	}
+}
+
+// ArtifactMatchesTarget validates a linked image or every member of a static
+// archive. Linked Mach-O output must be thin, and Windows images must be PE
+// rather than relocatable COFF objects.
+fn ArtifactMatchesTarget(data:[]byte, triple:string) bool
+{
+	match ar.Parse(data)
+	{
+		OK(archive):
+		{
+			if len(archive.members) == 0 { ret false }
+			for member = archive.members
+			{
+				match object.Parse(member.data)
+				{
+					OK(parsed):
+						if !RelocatableObjectMatchesTarget(member.data, parsed, triple) { ret false }
+					Err(_): ret false
+				}
+			}
+			ret true
+		}
+		Err(_): {}
+	}
+	match object.Parse(data)
+	{
+		OK(parsed):
+		{
+			if len(parsed.slices) != 0 or !ObjectMatchesTarget(parsed, triple) { ret false }
+			if strings.Contains(triple, "windows") { ret parsed.format == object.FormatPE }
+			ret true
+		}
+		Err(_): ret false
+	}
+}
+
+// LinkedImageMatchesTarget checks the target and executable or shared-image markers.
+fn LinkedImageMatchesTarget(data:[]byte, triple:string, shared:bool) bool
+{
+	match object.Parse(data)
+	{
+		OK(parsed):
+		{
+			if len(parsed.slices) != 0 or !ObjectMatchesTarget(parsed, triple) { ret false }
+			match parsed.format
+			{
+				case object.FormatELF: ret elfLinkedImageMatchesKind(data, shared)
+				case object.FormatMachO:
+				{
+					if len(data) < 16 { ret false }
+					kind = int64(2) // MH_EXECUTE
+					if shared { kind = 6 } // MH_DYLIB
+					ret int64(data[12]) == kind and data[13] == 0 and data[14] == 0 and data[15] == 0
+				}
+				case object.FormatPE:
+				{
+					if len(data) < 64 { ret false }
+					pe = int64(data[60]) | (int64(data[61]) << 8) | (int64(data[62]) << 16) | (int64(data[63]) << 24)
+					if pe < 64 or pe > len(data) - 24 { ret false }
+					flags = int64(data[pe + 22]) | (int64(data[pe + 23]) << 8)
+					ret (flags & 2) != 0 and ((flags & 0x2000) != 0) == shared
+				}
+				default: ret false
+			}
+		}
+		Err(_): ret false
+	}
+}
+
+// MacosVersion normalises the public deployment-target syntax. LLVM's Apple
+// triple spelling carries this setting through IR emission, native compilation
+// and linking, so every produced Mach-O records the same minimum OS.
+fn MacosVersion(value:string) string, string
+{
+	parts = strings.Split(value, ".")
+	if len(parts) == 1 { append(parts, "0") }
+	if len(parts) != 2 or len(parts[0]) == 0 or len(parts[1]) == 0
+	{
+		ret "", "expected a major version or major.minor version"
+	}
+	for part = parts
+	{
+		for b = strbytes(part)
+		{
+			if !strings.IsDigit(b) { ret "", "expected decimal version components" }
+		}
+	}
+	major, majorOK = parseInt(parts[0])
+	minor, minorOK = parseInt(parts[1])
+	if !majorOK or !minorOK or major < 1 or minor < 0 or minor > 255
+	{
+		ret "", "version is out of range"
+	}
+	ret major.str() + "." + minor.str(), ""
+}

@@ -23,24 +23,37 @@ ruby - "$source_root" "$tmp/unit" <<'RUBY'
 root, unit = ARGV
 record = File.read(root + '/mehc/build_cache_record.meh').gsub(/\bos\.Rename\(/, 'auditRename(').gsub('nano()', 'auditNano()').gsub('os.Open(', 'auditRecordOpen(')
 File.write(unit + '/record.meh', record)
+image = root + '/mehc/targetimage/image.meh'
+if File.file?(image)
+	Dir.mkdir(unit + '/targetimage')
+	File.write(unit + '/targetimage/image.meh', File.read(image))
+	Dir.glob(unit + '/*.meh').each do |fixture|
+		text = File.read(fixture)
+		next unless text.include?('artifactMatchesTarget(')
+		File.write(fixture, "@inc ./targetimage\n" + text.gsub('artifactMatchesTarget(', 'targetimage.ArtifactMatchesTarget('))
+	end
+end
 sets = {
+
  'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
  'build_target_image.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
  'build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
  'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput]
 }
 sets.each do |file, names|
+ next if file == 'build_target_image.meh' && File.file?(image)
  path = root + '/mehc/' + file
  path = root + '/mehc/build_core.meh' if file == 'build_target_image.meh' && !File.file?(path)
  content = File.read(path)
  functions = names.map do |name|
+  next if name == 'macosVersion' && File.file?(image)
   fn = content[/^fn #{name}\(.*?^\}/m] or abort "missing #{name}"
   fn = fn.gsub('os.Create(', 'auditCreate(') if name == 'writeArtifactBytes'
   fn = fn.gsub('os.CreateTemp(', 'auditCreateTemp(') if name == 'writeArtifactTemporary'
   fn = fn.gsub('os.Rename(', 'auditOutputRename(').gsub('os.Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'restoreGuardedCachedOutput'
   fn
  end
- File.write(unit + '/' + file, "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + functions.join("\n") + "\n")
+ File.write(unit + '/' + file, "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + (File.file?(image) ? "@inc ./targetimage\n" : "") + functions.compact.join("\n") + "\n")
 end
 RUBY
 ruby - "$source_root" "$tmp/unit" <<'RUBY_SIDECARS'

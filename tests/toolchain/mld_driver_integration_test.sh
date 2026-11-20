@@ -10,7 +10,7 @@ receipts=${6:-}
 for path in "$compiler" "$stdlib" "$real_mld"; do case "$path" in /*) ;; *) echo 'absolute input paths required' >&2; exit 1 ;; esac; done
 [ -x "$compiler" ] && [ -x "$real_mld" ] || exit 1
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-mld-integration.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}"/meh-mld-integration.XXXXXX)
 cleanup()
 {
 	status=$?

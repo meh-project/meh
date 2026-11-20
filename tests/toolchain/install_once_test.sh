@@ -11,7 +11,7 @@ root, output = ARGV
 functions = [['build_report.meh', 'reportInstallItem'], ['build_commands.meh', 'removeTree'], ['build_commands.meh', 'removeTreeEntries'], ['build_install.meh', 'installDeclarativeProjects'], ['build_install.meh', 'installMehLibraryPaths'], ['build_install.meh', 'installBuilt'], ['build_install.meh', 'installBuiltOnce'], ['build_install.meh', 'installPath'], ['build_install_transaction.meh', 'stageInstallPaths'], ['build_install_transaction.meh', 'collectInstallFiles'], ['build_install_transaction.meh', 'installTransaction'], ['build_install_transaction.meh', 'validateStagedCompiler']].map do |file, name|
 	matches = File.read("#{root}/mehc/#{file}").scan(/^fn #{name}\([^\n]*\n\{\n.*?^\}/m)
 	abort "expected one #{name}" unless matches.length == 1
-	matches.first
+	matches.first.gsub("targetimage.ArtifactMatchesTarget(", "artifactMatchesTarget(")
 end
 File.write(output, "@inc strings\n@inc os\n@inc json\n" + functions.join("\n\n") + "\n")
 RUBY
