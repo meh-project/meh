@@ -38,7 +38,9 @@ darwin=false
 case "$target" in darwin/amd64|darwin/x86_64) darwin=true;; esac
 build() (
  source=$1; output=$2; shift 2
- set -- build "$source" --stdlib "$stdlib" --target "$target" --runtime "${runtime_mode:-full}" --static-runtime --static-stdlib --force -o "$output" "$@"
+ set -- build "$source" --stdlib "$stdlib" --target "$target" --runtime "${runtime_mode:-full}" --static-stdlib --force -o "$output" "$@"
+ if [ "${runtime_link:-embedded}" = embedded ]; then set -- "$@" --static-runtime
+ else set -- "$@" --shared-runtime external; fi
  if [ -n "${AMD64_HOSTED_CC:-}" ]; then set -- "$@" --cc "$AMD64_HOSTED_CC"; fi
  if [ -n "${AMD64_HOSTED_SYSROOT:-}" ]; then set -- "$@" --sysroot "$AMD64_HOSTED_SYSROOT"; fi
  if [ -n "$linker" ]; then set -- "$@" --linker "$linker"; fi
@@ -179,6 +181,33 @@ if strings "$work/release" | grep -Eq 'MEH_MEMORY_TRACE|MEH_CORO_TRACE|MEH_PROFI
 fi
 unset runtime_mode
 printf 'PASS native hosted release runtime policy and diagnostic exclusion\n'
+if $darwin && [ "$(uname -m)" = arm64 ]; then
+ mkdir "$work/shared"
+ runtime_link=external
+ runtime_mode=auto
+ run build "$fixture/main.meh" "$work/shared/release"
+ MEH_LEAK=1; export MEH_LEAK
+ execute "$work/shared/release" 37 "$work/expected" "$work/empty" 'two words' 'å'
+ unset runtime_mode
+ run build "$fixture/class_list_owners/main.meh" "$work/shared/full"
+ for workers in 2 4 10; do execute_workers "$work/shared/full" "$workers"; done
+ MEH_LEAK=0; export MEH_LEAK
+ unset runtime_link
+ for policy in release full; do
+  suffix=; if [ "$policy" = full ]; then suffix=_full; fi
+  name="libmeh_runtime$suffix.dylib"
+  provider=$(find "$work/shared" -name "$name" -type f)
+  test -f "$provider"
+  /usr/bin/otool -L "$work/shared/$policy" | grep -Fq "@rpath/$name ("
+  /usr/bin/otool -D "$provider" | grep -Fxq "@rpath/$name"
+  "$compiler" lib abi "$provider" > "$work/shared/$policy.json"
+  grep -q '"runtimeOwnership":"embedded"' "$work/shared/$policy.json"
+  if [ "$policy" = release ] && strings "$work/shared/$policy" "$provider" | grep -Eq 'MEH_MEMORY_TRACE|MEH_CORO_TRACE|MEH_PROFILE_OUTPUT|meh leak report:'; then
+   printf 'Release shared runtime retained optional diagnostics\n' >&2; exit 1
+  fi
+ done
+ printf 'PASS native hosted macOS release and diagnostic shared runtime providers\n'
+fi
 # Keep unsupported owner types and unnamed managed operands rejected until
 # their cancellation cleanup is implemented alongside named collection homes.
 while IFS='|' read -r body diagnostic; do
