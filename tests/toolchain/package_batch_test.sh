@@ -32,7 +32,7 @@ case "$(uname -s):$(uname -m)" in
 			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_execution_darwin_arm64.meh"
 		} > "$tmp/unit/tool_native.meh"
 		sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_history_darwin_arm64.meh" > "$tmp/unit/tool_history.meh"
-		for source in tool_image_dependencies tool_dependencies_darwin_arm64; do
+		for source in tool_image_dependencies tool_dependencies_darwin_arm64 tool_snapshot_darwin_arm64; do
 			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/$source.meh"
 		done ;;
 	*) sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_execution_linux.meh" > "$tmp/unit/tool_native.meh" ;;
@@ -57,7 +57,7 @@ sed -e 's/@mod mehc/@mod packageproof/' -e '/^@inc compiler$/d' \
 	done
 	sed -n '/^fn graphTargets(/,/^}/p; /^class TargetSpec$/,/^}/p' "$root/mehc/build_mehk.meh"
 	sed -n '/^fn trimTrailingSlash(/,/^}/p' "$root/mehc/build_spec.meh"
-	sed -n '/^fn cacheField(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
+	sed -n '/^fn cacheField(/,/^}/p; /^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
 	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
 	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d'
 	sed -n '/^fn stageInstallPaths(/,/^}/p' "$root/mehc/build_install_transaction.meh"
@@ -80,7 +80,7 @@ for backend in ${MEH_PACKAGE_BATCH_BACKENDS:-native llvm}; do
 		cat "$tmp/$backend.build.log" >&2; exit 1
 	fi
 	mkdir "$tmp/files-$backend"
-	if ! TMPDIR="$tmp/stages" MEH_LEAK=1 "$limit" -k 2 30 "$tmp/check" "$tmp/files-$backend" > "$tmp/$backend.run.log" 2>&1; then cat "$tmp/$backend.run.log" >&2; exit 1; fi
+	if ! TMPDIR="$tmp/stages" MEH_CACHE_DIR="$tmp/files-$backend/cache" MEH_LEAK=1 "$limit" -k 2 30 "$tmp/check" "$tmp/files-$backend" > "$tmp/$backend.run.log" 2>&1; then cat "$tmp/$backend.run.log" >&2; exit 1; fi
 	cat "$tmp/$backend.run.log"
 	checks=180
 	case "$(uname -s):$(uname -m)" in Darwin:arm64) checks=183 ;; esac

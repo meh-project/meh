@@ -22,14 +22,18 @@ cp "$root/tests/toolchain/fixtures/tool_delegation_inputs.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_loader_environment.meh" "$work/unit/"
 cp "$root/mehc/build_tool_inputs.meh" "$root/mehc/build_hash.meh" "$root/mehc/tool_execution.meh" "$root/mehc/tool_code_identity.meh" "$root/mehc/tool_history_darwin_arm64.meh" "$work/unit/"
 cp "$root/mehc/build_digest_linux.meh" "$work/unit/digest.meh"
-cp "$root/mehc/tool_image_dependencies.meh" "$root/mehc/tool_dependencies_darwin_arm64.meh" "$work/unit/"
+cp "$root/mehc/tool_image_dependencies.meh" "$root/mehc/tool_dependencies_darwin_arm64.meh" \
+	"$root/mehc/tool_snapshot_darwin_arm64.meh" "$root/mehc/build_cache_record.meh" "$work/unit/"
 # Inject replacement only at the launch boundary; the identity reader, mapped
 # vnode check, kernel query, cleanup and cache-context decisions are production.
 sed -e 's/^fn platformToolCapture(/fn actualPlatformToolCapture(/' \
 	-e 's/code = posix_spawn(/code = proofSpawn(/' \
 	"$root/mehc/tool_execution_darwin_arm64.meh" > "$work/unit/native.meh"
 { printf '@mod mehc\n@inc os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$work/unit/content.meh"
-{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn readExactBuildBytes(/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$work/unit/build_input_read.meh"
+{
+	printf '@mod mehc\n@inc os\n@inc io\nfn diagnosticMessage(message:string) { eprintln("{}", message) }\n'
+	sed -n '/^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh"
+} > "$work/unit/build_input_read.meh"
 native_linker=$(/usr/bin/xcrun --find ld)
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 mkdir "$work/reference"
@@ -94,11 +98,11 @@ limit=$(command -v gtimeout || command -v timeout)
 for backend in ${MEH_TOOL_EXECUTION_BACKENDS:-native llvm}; do
 	selection=; linker=--linker=mld; if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
 	MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$work/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --strip never --force -o "$work/check" > "$work/$backend.build.log" 2>&1 || { cat "$work/$backend.build.log" >&2; exit 1; }
-	MEH_TEST_NATIVE_LINKER="$native_linker" MEH_LEAK=1 "$limit" -k 2 30 "$work/check" "$work/$backend" > "$work/$backend.run.log" 2>&1 || { cat "$work/$backend.run.log" >&2; exit 1; }
+	MEH_CACHE_DIR="$work/$backend/tool-cache" MEH_TEST_NATIVE_LINKER="$native_linker" MEH_LEAK=1 "$limit" -k 2 30 "$work/check" "$work/$backend" > "$work/$backend.run.log" 2>&1 || { cat "$work/$backend.run.log" >&2; exit 1; }
 	grep -Eq '^ok attested tool generations \([0-9]+ checks\)$' "$work/$backend.run.log"
 	grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$work/$backend.run.log"
 	cat "$work/$backend.run.log"
-	"$limit" -k 2 15 "$work/check" "$work/$backend" closed > "$work/$backend-closed.log" 2>&1 || { cat "$work/$backend-closed.log" >&2; exit 1; }
+	MEH_CACHE_DIR="$work/$backend/tool-cache" "$limit" -k 2 15 "$work/check" "$work/$backend" closed > "$work/$backend-closed.log" 2>&1 || { cat "$work/$backend-closed.log" >&2; exit 1; }
 	[ "$(cat "$work/$backend/closed.result")" = passed ]
 	rm "$work/check"
 done
