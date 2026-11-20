@@ -7,6 +7,8 @@ cache=${3:-}
 case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
 temporary_root=${TMPDIR:-"$root/.bench-work"}; mkdir -p "$temporary_root"
 work=$(mktemp -d "$temporary_root/meh-tool-execution.XXXXXX")
+# The child prints its physical working directory, including /private/tmp.
+work=$(CDPATH= cd -- "$work" && pwd -P)
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Tool execution artefacts: %s\n' "$work" >&2; fi
@@ -27,6 +29,7 @@ sed -e 's/^fn platformToolCapture(/fn actualPlatformToolCapture(/' \
 	-e 's/code = posix_spawn(/code = proofSpawn(/' \
 	"$root/mehc/tool_execution_darwin_arm64.meh" > "$work/unit/native.meh"
 { printf '@mod mehc\n@inc os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$work/unit/content.meh"
+{ printf '@mod mehc\n@inc io\n'; sed -n '/^fn readExactBuildBytes(/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$work/unit/build_input_read.meh"
 native_linker=$(/usr/bin/xcrun --find ld)
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 mkdir "$work/reference"
