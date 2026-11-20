@@ -170,5 +170,27 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		fi
 	done
 done
+
+# Release clients use the ordinary shared runtime name and policy even when
+# the runtime is generated as part of the build.
+"$compiler" build "$root/tests/toolchain/fixtures/amd64_hosted/process_exit/main.meh" --stdlib "$root/stdlib" \
+	--target "$target" --runtime auto --static-stdlib --strip never --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
+	-o "$work/release"
+runtime=$(find "$work" -type f -name libmeh_runtime.so)
+test -f "$runtime"
+"$reader" -d "$work/release" "$runtime" > "$work/dependencies"
+grep -q 'NEEDED.*\[libmeh_runtime.so\]' "$work/dependencies"
+grep -q 'SONAME.*\[libmeh_runtime.so\]' "$work/dependencies"
+if strings "$work/release" "$runtime" | grep -Eq 'MEH_MEMORY_TRACE|MEH_CORO_TRACE|MEH_PROFILE_OUTPUT|meh leak report:'; then
+	printf 'Release shared runtime retained optional diagnostics\n' >&2
+	exit 1
+fi
+status=0
+"$runner" "$work/release" "$runtime" 4 > "$work/stdout" 2> "$work/stderr" || status=$?
+if [ "$status" != 37 ] || [ -s "$work/stdout" ] || [ -s "$work/stderr" ]; then
+	printf 'Native amd64 release shared runtime failed (exit %s)\n' "$status" >&2
+	cat "$work/stdout" "$work/stderr" >&2
+	exit 1
+fi
 test ! -s "$MEH_DENIED_TOOL_LOG"
 printf 'Native amd64 shared runtime passed on %s with 2, 4 and 10 workers\n' "$target"
