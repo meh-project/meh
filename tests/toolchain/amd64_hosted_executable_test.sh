@@ -154,7 +154,7 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_collections string_channels; do
+ for owners in owned_strings owned_collections string_channels class_list_owners; do
   run build "$fixture/$owners/main.meh" "$work/$owners"
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
@@ -189,15 +189,12 @@ while IFS='|' read -r body diagnostic; do
  grep -Fq "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 done <<'CASES'
 fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
-class Box { value:int64 }\nfn worker() { value=[new Box]; println(len(value)) }\nfn main() { co worker() }|coroutine owned frames and deferred cleanup require cancellation lowering
-class Box { value:int64 }\nfn worker(gate:chan[int64]) { box=new Box; values=[box]; item=values[<-gate]; free(item) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { values=[1,2]; value=values[<-channel]; println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { values=[1,2]; append(values,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[string]) { value=channel.recv()+channel.recv(); println(value) }\nfn main() { channel=new(chan[string],2); channel<-"a"; channel<-"b"; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
-class Box { value:int64 }\nfn park(channel:chan[int64]) int64 { ret <-channel }\nfn hold(box:Box, channel:chan[int64], depth:int64) int64 { if depth==0 { ret park(channel)+box.value }; ret hold(box,channel,depth-1)+1 }\nfn worker(channel:chan[int64]) { box=new Box; _=hold(box,channel,1) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 class Box { value:int64\nfn init(value:int64) { self.value=value } }\nfn worker(gate:chan[int64]) { box=new Box(<-gate); free(box) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn use(value:string, number:int64) { println(value); println(number) }\nfn worker(gate:chan[int64]) { value=17.str(); use(value,<-gate) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { defer println("cleanup"); _= <-channel }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering

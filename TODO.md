@@ -27,11 +27,16 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Complete managed/indirect coroutine spawning and remaining managed channel payloads,
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.
-- Build fresh runtime/stdlib providers natively; integrate foreign sources,
-  archives, metadata, provider discovery and required platform tools.
+- Complete native shared standard-library providers, including exported
+  contracts, provider-side destruction, foreign sources, archives, discovery
+  and matching runtime imports.
 - Repeat the Linux amd64 three-generation fixpoint with fresh native runtime
-  and shared stdlib providers and LLVM code-generation tools denied. Select the
-  native backend by default once it passes and retain explicit LLVM selection.
+  and shared stdlib providers and LLVM code-generation tools denied. Run the
+  resulting compiler and its output on the Linux amd64 remote.
+- Verify the amd64 defaults on macOS via Rosetta and on the Linux remote after
+  native acceptance. Retain the LLVM control through acceptance, then remove
+  LLVM paths for non-WebAssembly targets as their native coverage is proven.
+  Use the local host for macOS ARM64 and QEMU for Linux ARM64.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
 - Complete required amd64 instruction families, ELF relocations and producer
   integration, including Linux/BSD ABI coverage.
