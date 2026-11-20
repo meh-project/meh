@@ -1,0 +1,160 @@
+@mod runtime
+
+// The specialised two-case path keeps its address order in one scalar. The
+// original case indices remain stable when both cases share a channel.
+fn chanSelectPairOrder(cases:uint64) uint64
+{
+	first:int64 = 0
+	second:int64 = 1
+	left = rawLoadPtr(cases, 0)
+	right = rawLoadPtr(cases + 32, 0)
+	if right < left
+	{
+		first = 1
+		second = 0
+	}
+	ret uint(first) | (uint(second) << 32)
+}
+
+fn chanSelectPairIndex(order:uint64, position:int64) int64
+{
+	if position == 0 { ret int(order & 4294967295) }
+	ret int(order >> 32)
+}
+
+fn chanSelectLockPair(cases:uint64, order:uint64)
+{
+	if !coroCountsUseAtomic() { ret }
+	first = chanSelectPairIndex(order, 0)
+	second = chanSelectPairIndex(order, 1)
+	firstChannel = rawLoadPtr(cases + uint(first * 32), 0)
+	secondChannel = rawLoadPtr(cases + uint(second * 32), 0)
+	chanLock(firstChannel)
+	if secondChannel != firstChannel { chanLock(secondChannel) }
+}
+
+fn chanSelectUnlockPair(cases:uint64, order:uint64)
+{
+	if !coroCountsUseAtomic() { ret }
+	first = chanSelectPairIndex(order, 0)
+	second = chanSelectPairIndex(order, 1)
+	firstChannel = rawLoadPtr(cases + uint(first * 32), 0)
+	secondChannel = rawLoadPtr(cases + uint(second * 32), 0)
+	if secondChannel != firstChannel { chanUnlock(secondChannel) }
+	chanUnlock(firstChannel)
+}
+
+// The park bridge retains this ABI adapter. General-select park state already
+// carries the cached order header; the specialised path keeps its pair order
+// in the caller and can derive the same two-index scalar without allocation.
+fn chanSelectUnlockAll(cases:uint64, n:int64)
+{
+	if n == 2
+	{
+		order = chanSelectPairOrder(cases)
+		chanSelectUnlockPair(cases, order)
+		ret
+	}
+	coro = meh_tls_coro_get()
+	state = uint(rawLoad64(coro, CoroDescriptorParkWaiterOffset))
+	order = rawLoadPtr(state, 0)
+	chanSelectUnlockOrder(order)
+}
+
+fn chanSelectOrderSwap(order:uint64, a:int64, b:int64)
+{
+	left = rawLoad64(order, 16 + a * 8)
+	right = rawLoad64(order, 16 + b * 8)
+	rawStore64(order, 16 + a * 8, right)
+	rawStore64(order, 16 + b * 8, left)
+}
+
+fn chanSelectOrderGreater(order:uint64, a:int64, b:int64) bool
+{
+	cases = rawLoadPtr(order, 0)
+	leftIndex = rawLoad64(order, 16 + a * 8)
+	rightIndex = rawLoad64(order, 16 + b * 8)
+	left = rawLoadPtr(cases + uint(leftIndex * 32), 0)
+	right = rawLoadPtr(cases + uint(rightIndex * 32), 0)
+	if left != right { ret left > right }
+	ret leftIndex > rightIndex
+}
+
+fn chanSelectOrderSift(order:uint64, count:int64, root:int64)
+{
+	for
+	{
+		child = root * 2 + 1
+		if child >= count { ret }
+		if child + 1 < count and chanSelectOrderGreater(order, child + 1, child)
+		{
+			child += 1
+		}
+		if !chanSelectOrderGreater(order, child, root)
+		{
+			ret
+		}
+		chanSelectOrderSwap(order, root, child)
+		root = child
+	}
+}
+
+// General selects retain all original case indices in stable channel order
+// for their lifetime. A heapsort builds it in O(n log n) once; every poll,
+// park, registration and cleanup then reuses that order in linear time.
+fn chanSelectOrderBuild(cases:uint64, n:int64) uint64
+{
+	order = rawAlloc(uint((n + 2) * 8))
+	rawStorePtr(order, 0, cases)
+	rawStore64(order, 8, n)
+	for i = 0; i < n; i += 1
+	{
+		rawStore64(order, 16 + i * 8, i)
+	}
+	for start = n / 2 - 1; start >= 0; start -= 1
+	{
+		chanSelectOrderSift(order, n, start)
+	}
+	for lastIndex = n - 1; lastIndex > 0; lastIndex -= 1
+	{
+		chanSelectOrderSwap(order, 0, lastIndex)
+		chanSelectOrderSift(order, lastIndex, 0)
+	}
+	ret order
+}
+
+fn chanSelectLockOrder(order:uint64)
+{
+	if !coroCountsUseAtomic() { ret }
+	cases = rawLoadPtr(order, 0)
+	count = rawLoad64(order, 8)
+	previous:uint64 = 0
+	for i = 0; i < count; i += 1
+	{
+		index = rawLoad64(order, 16 + i * 8)
+		c = rawLoadPtr(cases + uint(index * 32), 0)
+		if i == 0 or c != previous
+		{
+			chanLock(c)
+			previous = c
+		}
+	}
+}
+
+fn chanSelectUnlockOrder(order:uint64)
+{
+	if !coroCountsUseAtomic() { ret }
+	cases = rawLoadPtr(order, 0)
+	count = rawLoad64(order, 8)
+	previous:uint64 = 0
+	for i = count - 1; i >= 0; i -= 1
+	{
+		index = rawLoad64(order, 16 + i * 8)
+		c = rawLoadPtr(cases + uint(index * 32), 0)
+		if i == count - 1 or c != previous
+		{
+			chanUnlock(c)
+			previous = c
+		}
+	}
+}

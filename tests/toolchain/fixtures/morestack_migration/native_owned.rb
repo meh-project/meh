@@ -57,7 +57,10 @@ if extra=='numeric'
  files+=File.read("#{stdlib}/runtime/syscall.meh")
  names+=%w[trapWrite trapWriteUint runtimeAbort syscall strBounds divZero nilDeref trapAt backtrace runtimeBacktraceBounds runtimeCurrentCoro runtimeCurrentFrame]
  files+=File.read("#{stdlib}/runtime/strftime.meh"); names << "appendStr"
- fmt=File.read("#{stdlib}/runtime/fmt.meh")
+ fmt=%w[fmt fmt_collections fmt_float fmt_time].map do |name|
+  path="#{stdlib}/runtime/#{name}.meh"
+  File.read(path) if File.file?(path)
+ end.compact.join("\n")
  available=fmt.scan(/^fn (\w+)\(/).flatten
  pending=%w[fmtIntString fmtUintString fmtFloatString]; selected=[]
  until pending.empty?

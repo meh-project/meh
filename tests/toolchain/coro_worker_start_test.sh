@@ -73,25 +73,40 @@ for backend in native llvm; do
 	echo "worker startup locks: $backend dynamic and fixed-one passed"
 done
 cp "$tmp/stdlib/runtime/coro.meh" "$tmp/positive-coro.meh"
-cp "$tmp/stdlib/runtime/chan.meh" "$tmp/positive-chan.meh"
+channel_sources=("$tmp/stdlib/runtime/chan.meh")
+if [[ -f $tmp/stdlib/runtime/chan_select_order.meh ]]; then
+	channel_sources+=("$tmp/stdlib/runtime/chan_select_order.meh")
+fi
+for source in "${channel_sources[@]}"; do
+	cp "$source" "$tmp/positive-${source##*/}"
+done
+scope_source="$tmp/stdlib/runtime/coro_scope.meh"
+if [[ ! -f $scope_source ]]; then scope_source="$tmp/stdlib/runtime/coro.meh"; fi
 # Restore the former guards only in the disposable library. The same probe
 # must now observe the startup bug, proving it distinguishes the old policy.
 perl -0777 -i -pe '
 	$n = s/if !coroCountsUseAtomic\(\)/if coroFixedWorkerTotal == 1 or coroWorkerThreadCount == 0/g;
 	$n == 8 or die "scalar guard anchors changed\n";
-	$n = s/(fn coroScopeGroupLock(?:Enter|Exit)\([^}]+)if coroCountsUseAtomic\(\)/${1}if coroFixedWorkerTotal != 1 and coroWorkerThreadCount != 0/g;
-	$n == 2 or die "scope guard anchors changed\n";
 ' "$tmp/stdlib/runtime/coro.meh"
 perl -0777 -i -pe '
-	$n = s/if !coroCountsUseAtomic\(\) \{ ret \}/if coroWorkerThreadCount == 0 { ret }/g;
-	$n == 6 or die "channel guard anchors changed\n";
-' "$tmp/stdlib/runtime/chan.meh"
+	$n = s/(fn coroScopeGroupLock(?:Enter|Exit)\([^}]+)if coroCountsUseAtomic\(\)/${1}if coroFixedWorkerTotal != 1 and coroWorkerThreadCount != 0/g;
+	$n == 2 or die "scope guard anchors changed\n";
+' "$scope_source"
+perl -0777 -i -pe '
+	$total += s/if !coroCountsUseAtomic\(\) \{ ret \}/if coroWorkerThreadCount == 0 { ret }/g;
+	END { $total == 6 or die "channel guard anchors changed\n"; }
+' "${channel_sources[@]}"
 build native negative-control
 run negative-control 2 0
 echo 'worker startup locks: former guards reproduce mask 0'
 # Creation failures use a separate private source without the creator barrier.
 cp "$stdlib/runtime/coro.meh" "$tmp/stdlib/runtime/coro.meh"
-cp "$tmp/positive-chan.meh" "$tmp/stdlib/runtime/chan.meh"
+if [[ ${scope_source##*/} == coro_scope.meh ]]; then
+	cp "$stdlib/runtime/coro_scope.meh" "$scope_source"
+fi
+for source in "${channel_sources[@]}"; do
+	cp "$tmp/positive-${source##*/}" "$source"
+done
 cp "$root/tests/toolchain/fixtures/coro_worker_start/failure-main.meh" "$tmp/input/main.meh"
 cp "$root/tests/toolchain/fixtures/coro_worker_start/failure-runtime.meh" "$tmp/stdlib/runtime/coro_startup_probe.meh"
 perl -0777 - "$tmp/stdlib/runtime/coro.meh" "$root/tests/toolchain/fixtures/coro_worker_start/failure-pool.meh" <<'PERL'
