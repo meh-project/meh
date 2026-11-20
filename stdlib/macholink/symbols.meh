@@ -75,100 +75,146 @@ fn definitionPriority(kind:int64, coalescible:bool) int64
 	ret 1
 }
 
+// Archive extraction only appends units. Keep their definitions and direct
+// references between rounds, and derive alias references from each selection.
+class symbolResolver
+{
+	result:Resolution
+	references:map[string]bool
+	weakReferences:map[string]bool
+	aliases:map[string]bool
+	nextUnit:int64
+
+	fn init()
+	{
+		self.result = new Resolution
+		self.references = new(map[string]bool); self.weakReferences = new(map[string]bool)
+		self.aliases = new(map[string]bool)
+	}
+
+	fn require(required:[]string) error
+	{
+		for name = required
+		{
+			if !validSymbolName(name) { ret linkError("invalid required symbol") }
+			self.references[name] = true
+		}
+		ret nil
+	}
+
+	fn resolve(units:[]Unit) error
+	{
+		definitions = self.result.definitions
+		references = self.references; weakReferences = self.weakReferences; aliases = self.aliases
+		for unitIndex = self.nextUnit; unitIndex < len(units); unitIndex += 1
+		{
+			unit = units[unitIndex]
+			if unit == nil or unit.object == nil or len(unit.name) == 0 { ret linkError("invalid input object") }
+			for symbolIndex, symbol = unit.object.symbols
+			{
+				if symbol == nil or !validSymbolName(symbol.name) { ret linkError("invalid symbol in '" + unit.name + "'") }
+				if !symbol.external { continue }
+				if symbol.kind == macho.SymbolUndefined and symbol.value == uint64(0)
+				{
+					if (symbol.descriptor & macho.SymbolWeakReference) == 0 { references[symbol.name] = true }
+					else { weakReferences[symbol.name] = true }
+					continue
+				}
+				if symbol.kind != macho.SymbolUndefined and symbol.kind != macho.SymbolSection and symbol.kind != macho.SymbolAbsolute and symbol.kind != macho.SymbolIndirect { ret linkError("unsupported symbol '" + symbol.name + "' in '" + unit.name + "'") }
+				if symbol.kind == macho.SymbolIndirect
+				{
+					if !validSymbolName(symbol.target) { ret linkError("invalid indirect target for '" + symbol.name + "'") }
+				}
+				kind = definitionKind(symbol)
+				coalescible = kind == DefinitionWeak and (unit.object.flags & macho.SubsectionsViaSymbols) != 0
+				previous, found = definitions[symbol.name]
+				if found
+				{
+					if definitionPriority(previous.kind, previous.coalescible) == 3 and definitionPriority(kind, coalescible) == 3
+					{
+						ret linkError("duplicate non-coalescible symbol '" + symbol.name + "' in '" + units[previous.unit].name + "' and '" + unit.name + "'")
+					}
+					if previous.kind == DefinitionCommon and kind == DefinitionCommon
+					{
+						if symbol.value > previous.commonSize { previous.commonSize = symbol.value }
+						alignment = (symbol.descriptor >> 8) & 15
+						if alignment > previous.commonAlignment { previous.commonAlignment = alignment }
+						continue
+					}
+					preferVisibleWeak = previous.kind == DefinitionWeak and kind == DefinitionWeak and previous.coalescible and coalescible
+					if preferVisibleWeak
+					{
+						prior = units[previous.unit].object.symbols[previous.symbol]
+						preferVisibleWeak = linkPreferWeakDefinition(symbol, prior)
+					}
+					if definitionPriority(previous.kind, previous.coalescible) >= definitionPriority(kind, coalescible) and !preferVisibleWeak { continue }
+				}
+				selected = new Definition; selected.unit = unitIndex; selected.symbol = symbolIndex; selected.kind = kind; selected.coalescible = coalescible
+				if kind == DefinitionCommon { selected.commonSize = symbol.value; selected.commonAlignment = (symbol.descriptor >> 8) & 15 }
+				definitions[symbol.name] = selected
+				if symbol.kind == macho.SymbolIndirect { aliases[symbol.name] = true }
+			}
+		}
+		self.nextUnit = len(units)
+		ret nil
+	}
+
+	fn finish(units:[]Unit) error
+	{
+		result = self.result; references = self.references
+		names = new([]string)
+		for name, _ = self.aliases { append(names, name) }
+		sort.Sort(names)
+		aliasState = new(map[string]int64)
+		aliasReferences = new(map[string]bool)
+		for name = names
+		{
+			definition = result.definitions[name]
+			symbol = units[definition.unit].object.symbols[definition.symbol]
+			if symbol.kind != macho.SymbolIndirect { continue }
+			aliasReferences[symbol.target] = true
+			trail = new([]string); current = name
+			for
+			{
+				if aliasState[current] == 2 { break }
+				if aliasState[current] == 1 { ret linkError("indirect symbol cycle involving '" + current + "'") }
+				aliasState[current] = 1; append(trail, current)
+				selected = result.definitions[current]
+				if selected == nil { break }
+				target = units[selected.unit].object.symbols[selected.symbol]
+				if target.kind != macho.SymbolIndirect { break }
+				current = target.target
+			}
+			for visited = trail { aliasState[visited] = 2 }
+		}
+		result.unresolved = new([]string); result.weakUnresolved = new([]string)
+		for name, _ = references
+		{
+			if result.definitions[name] == nil { append(result.unresolved, name) }
+		}
+		for name, _ = aliasReferences
+		{
+			if !references[name] and result.definitions[name] == nil { append(result.unresolved, name) }
+		}
+		for name, _ = self.weakReferences
+		{
+			if result.definitions[name] != nil or references[name] or aliasReferences[name] { continue }
+			append(result.unresolved, name); append(result.weakUnresolved, name)
+		}
+		sort.Sort(result.unresolved)
+		sort.Sort(result.weakUnresolved)
+		ret nil
+	}
+}
+
 // ResolveSymbols resolves external definitions in input order, reporting
 // duplicate non-coalescible definitions and retaining unresolved references.
 // It does not load archives, discard dead sections or assign image addresses.
 fn ResolveSymbols(units:[]Unit, required:[]string) Resolution, error
 {
-	result = new Resolution
-	references = new(map[string]bool)
-	weakReferences = new(map[string]bool)
-	for name = required
-	{
-		if !validSymbolName(name) { ret nil, linkError("invalid required symbol") }
-		references[name] = true
-	}
-	for unitIndex, unit = units
-	{
-		if unit == nil or unit.object == nil or len(unit.name) == 0 { ret nil, linkError("invalid input object") }
-		for symbolIndex, symbol = unit.object.symbols
-		{
-			if symbol == nil or !validSymbolName(symbol.name) { ret nil, linkError("invalid symbol in '" + unit.name + "'") }
-			if !symbol.external { continue }
-			if symbol.kind == macho.SymbolUndefined and symbol.value == uint64(0)
-			{
-				if (symbol.descriptor & macho.SymbolWeakReference) == 0 { references[symbol.name] = true }
-				else { weakReferences[symbol.name] = true }
-				continue
-			}
-			if symbol.kind != macho.SymbolUndefined and symbol.kind != macho.SymbolSection and symbol.kind != macho.SymbolAbsolute and symbol.kind != macho.SymbolIndirect { ret nil, linkError("unsupported symbol '" + symbol.name + "' in '" + unit.name + "'") }
-			if symbol.kind == macho.SymbolIndirect
-			{
-				if !validSymbolName(symbol.target) { ret nil, linkError("invalid indirect target for '" + symbol.name + "'") }
-			}
-			kind = definitionKind(symbol)
-			coalescible = kind == DefinitionWeak and (unit.object.flags & macho.SubsectionsViaSymbols) != 0
-			previous, found = result.definitions[symbol.name]
-			if found
-			{
-				if definitionPriority(previous.kind, previous.coalescible) == 3 and definitionPriority(kind, coalescible) == 3
-				{
-					ret nil, linkError("duplicate non-coalescible symbol '" + symbol.name + "' in '" + units[previous.unit].name + "' and '" + unit.name + "'")
-				}
-				if previous.kind == DefinitionCommon and kind == DefinitionCommon
-				{
-					if symbol.value > previous.commonSize { previous.commonSize = symbol.value }
-					alignment = (symbol.descriptor >> 8) & 15
-					if alignment > previous.commonAlignment { previous.commonAlignment = alignment }
-					continue
-				}
-				preferVisibleWeak = previous.kind == DefinitionWeak and kind == DefinitionWeak and previous.coalescible and coalescible
-				if preferVisibleWeak
-				{
-					prior = units[previous.unit].object.symbols[previous.symbol]
-					preferVisibleWeak = linkPreferWeakDefinition(symbol, prior)
-				}
-				if definitionPriority(previous.kind, previous.coalescible) >= definitionPriority(kind, coalescible) and !preferVisibleWeak { continue }
-			}
-			selected = new Definition; selected.unit = unitIndex; selected.symbol = symbolIndex; selected.kind = kind; selected.coalescible = coalescible
-			if kind == DefinitionCommon { selected.commonSize = symbol.value; selected.commonAlignment = (symbol.descriptor >> 8) & 15 }
-			result.definitions[symbol.name] = selected
-		}
-	}
-	names = new([]string)
-	for name, _ = result.definitions { append(names, name) }
-	sort.Sort(names)
-	aliasState = new(map[string]int64)
-	for name = names
-	{
-		definition = result.definitions[name]
-		symbol = units[definition.unit].object.symbols[definition.symbol]
-		if symbol.kind != macho.SymbolIndirect { continue }
-		references[symbol.target] = true
-		trail = new([]string); current = name
-		for
-		{
-			if aliasState[current] == 2 { break }
-			if aliasState[current] == 1 { ret nil, linkError("indirect symbol cycle involving '" + current + "'") }
-			aliasState[current] = 1; append(trail, current)
-			selected = result.definitions[current]
-			if selected == nil { break }
-			target = units[selected.unit].object.symbols[selected.symbol]
-			if target.kind != macho.SymbolIndirect { break }
-			current = target.target
-		}
-		for visited = trail { aliasState[visited] = 2 }
-	}
-	for name, _ = references
-	{
-		if result.definitions[name] == nil { append(result.unresolved, name) }
-	}
-	for name, _ = weakReferences
-	{
-		if result.definitions[name] != nil or references[name] { continue }
-		append(result.unresolved, name); append(result.weakUnresolved, name)
-	}
-	sort.Sort(result.unresolved)
-	sort.Sort(result.weakUnresolved)
-	ret result, nil
+	resolver = new symbolResolver
+	e = resolver.require(required); if e != nil { ret nil, e }
+	e = resolver.resolve(units); if e != nil { ret nil, e }
+	e = resolver.finish(units); if e != nil { ret nil, e }
+	ret resolver.result, nil
 }
