@@ -45,6 +45,11 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Correctness repairs
 
+- Resolve the unwanted `mehfn.anyBoxTeardownFinish` import in LLVM Darwin
+  `--runtime none --opt debug` shared libraries loaded by a C consumer.
+- Support late `dlopen` of LLVM x86-64 Linux shared libraries with embedded
+  runtime TLS on musl. Startup loading works, but initial-exec TLS prevents
+  late loading with both retained and stripped symbols.
 - Define simple, memorable rules for operator precedence, associativity and
   evaluation order, including calls and assignments; document them and enforce
   them consistently across native backends, LLVM and the interpreter.

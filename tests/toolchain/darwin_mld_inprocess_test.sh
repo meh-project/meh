@@ -170,6 +170,20 @@ run /usr/bin/clang "$tmp/dylib-probe.c" -o "$tmp/dylib-probe"
 run "$tmp/dylib-probe" "$dylib" local
 run "$tmp/dylib-probe" "$dylib" global
 
+for symbols in auto never; do
+	mkdir "$tmp/$symbols"
+	library="$tmp/$symbols/libprobe.dylib"
+	run "$compiler" build "$tmp/library" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib \
+		--linker mld --sysroot "$sdk" --strip "$symbols" -o "$library"
+	run /usr/bin/nm -ap "$library"
+	grep -Fq '_probe.Value' "$tmp/command.log" || fail 'missing public library symbol'
+	if [ "$symbols" = never ]; then
+		grep -q '_privateWeakValue$' "$tmp/command.log" || fail 'explicit retention lost a private symbol'
+	elif grep -q '_privateWeakValue$' "$tmp/command.log"; then fail 'default library retained a private symbol'; fi
+	run /usr/bin/codesign --verify --strict "$library"
+	run "$tmp/dylib-probe" "$library" global
+done
+
 # A strong alias into a coalesced weak body retains its original bytes through
 # the in-process linker, without invoking the fake external tool.
 mkdir -p "$tmp/weak-reference"
@@ -288,7 +302,7 @@ run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld
 	--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --profile signed-again --strip always -o "$signed_library"
 run /usr/bin/codesign --verify --strict "$signed_library"
 
-# Exercise the executable stripping path too; dylibs retain symbols by default.
+# Exercise the executable policy, which can omit the entire native table.
 mkdir "$tmp/signing-source"
 cat > "$tmp/signing-source/mehkfile" <<'MEH'
 @inc mehk
@@ -318,6 +332,13 @@ run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld
 	--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --profile signed-again --strip always -o "$signed_app"
 run /usr/bin/codesign --verify --strict "$signed_app"
 run "$signed_app"
+for generation in first second; do
+	run env MEH_CACHE_DIR="$tmp/cache-$generation" "$compiler" build "$tmp/source/main.meh" \
+		--stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker mld --sysroot "$sdk" -o "$tmp/$generation"
+	run /usr/bin/codesign --verify --strict "$tmp/$generation"
+	run "$tmp/$generation"
+done
+cmp "$tmp/first" "$tmp/second" || fail 'independent signed release builds differ'
 [ ! -e "$MEH_MLD_FORBIDDEN_LOG" ] || fail 'signing selection launched the fake PATH mld executable'
 
 # An explicit executable path, including spaces, remains an external linker.

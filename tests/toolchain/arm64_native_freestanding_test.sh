@@ -114,6 +114,14 @@ ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
 	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
+nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm "" aarch64-none-elf)
+"$nm" "$work/bare/kernel.elf" > "$work/bare/release.names"
+grep -Eq '[[:space:]]T _start$' "$work/bare/release.names"
+if grep -Eq '[[:space:]]supervisor_failure$' "$work/bare/release.names"; then exit 1; fi
+run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" --strip never -o "$work/bare/full"
+"$nm" "$work/bare/full.elf" > "$work/bare/full.names"
+grep -Eq '[[:space:]]supervisor_failure$' "$work/bare/full.names"
 
 # The runtime-free Linux and FreeBSD paths use the same scalar functions and
 # data, with a target-specific process entry and ELF OS ABI.
@@ -286,6 +294,14 @@ for format in pooka encl encl3; do
 done
 test "$(head -c4 "$work/ennui/pooka.pook")" = POOK
 test "$(head -c4 "$work/ennui/encl.encl")" = ENCL
+mkdir "$work/repeat"
+cp "$work/ennui/main.meh" "$work/repeat/"
+for format in pooka encl encl3; do
+	run env -u MEH_BACKEND MEH_CACHE_DIR="$work/repeat/cache" "$compiler" build "$work/repeat/main.meh" \
+		--stdlib "$root/stdlib" --target ennui/arm64 --runtime none --format "$format" -o "$work/repeat/$format"
+	suffix=encl; [ "$format" != pooka ] || suffix=pook
+	cmp "$work/ennui/$format.$suffix" "$work/repeat/$format.$suffix"
+done
 sed '1d' "$work/bare/main.meh" > "$work/globals/main.meh"
 cp -R "$work/bare/storage" "$work/globals/"
 run "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \

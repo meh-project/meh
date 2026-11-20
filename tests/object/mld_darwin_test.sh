@@ -211,8 +211,9 @@ if "$tmp/mld" -arch arm64 -platform_version macos 15 15 -dylib -o "$tmp/bad-unwi
 	echo 'accepted unsupported compact unwind version' >&2; exit 1
 fi
 grep -Fxq 'mld: object: unsupported compact unwind version' "$tmp/error"
-for policy in all external; do
-	set --; [ "$policy" != external ] || set -- -x
+for policy in default all external; do
+	set --
+	case $policy in all) set -- --keep-local-symbols ;; external) set -- -x ;; esac
 	link_macho -arch arm64 -platform_version macos 15 15 -dylib "$@" -o "$tmp/symbols-$policy.dylib" "$tmp/dylib.o"
 	/usr/bin/nm -ap "$tmp/symbols-$policy.dylib" > "$tmp/symbols"
 	grep -Eq '[[:space:]]_answer$' "$tmp/symbols"

@@ -23,6 +23,7 @@ extract() {
 	sed -n '/^class AssemblyDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	extract "$root/mehc/build_tools.meh" isAppleTarget
 	extract "$root/mehc/build_tools.meh" targetOsName
+	extract "$root/mehc/build_tools.meh" omitLocalSymbols
 	extract "$root/mehc/build_tools.meh" buildLinkFlags
 	extract "$root/mehc/build_tools.meh" listContains
 	extract "$root/mehc/build_tools.meh" dirOf
@@ -36,6 +37,7 @@ extract() {
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkDependencies
 	extract "$root/mehc/darwin_link_description.meh" darwinLinkArguments
 	extract "$root/mehc/darwin_internal_link.meh" darwinDriverLinkFlags
+	extract "$root/mehc/darwin_internal_link.meh" emitStrippedDarwinImage
 	extract "$root/mehc/build_tools.meh" commandResult
 	extract "$root/mehc/build_tools.meh" reportSuccessfulLinkWarnings
 	extract "$root/mehc/build_tools.meh" runLinkCmd | sed -e 's/os\.RunProgress(/proofRunProgress(/g' -e 's/os.Run(/proofRun(/g' -e 's/os.Isatty(/proofIsatty(/g'
@@ -59,7 +61,7 @@ for backend in ${MEH_MLD_DRIVER_BACKENDS:-native llvm}; do
 	mkdir "$files"
 	MEH_LEAK=1 "$limit" -k 2 30 "$tmp/check" "$files" > "$tmp/$backend.run.log" 2>&1 || { cat "$tmp/$backend.run.log" >&2; exit 1; }
 	cat "$tmp/$backend.run.log"
-	grep -q '^ok mld driver compatibility (176 checks)$' "$tmp/$backend.run.log"
+	grep -q '^ok mld driver compatibility (200 checks)$' "$tmp/$backend.run.log"
 	grep -q '^meh leak report: 0 object(s) never freed (0 bytes total)$' "$tmp/$backend.run.log"
 	rm "$tmp/check"
 done

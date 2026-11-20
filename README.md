@@ -66,6 +66,10 @@ remain future wishes. Practical WASM execution/embedding is a goal.
 
 `MEH_BACKEND=llvm` explicitly selects LLVM. Apple ld is the normal macOS linker;
 `--linker=mld` selects the experimental in-process Mach-O linker on macOS ARM64.
+Release builds omit local symbols from Darwin and ELF shared libraries. Use
+`--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin
+`mld`. POOKA objects retain relocation symbols through linking. Their final ENCL
+images contain no symbol table.
 See the [backend guide](../meh-docs/darwin-arm64-backend.md) for boundaries and
 [release checklist](../meh-docs/RELEASING.md) for required acceptance.
 
