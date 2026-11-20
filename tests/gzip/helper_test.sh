@@ -11,7 +11,7 @@ case $group in
 	quick_match|match_length|match_insert|inflate_copy|stream_short_copy) cases=("$group") ;;
 	*) echo "unknown gzip helper: $group" >&2; exit 2 ;;
 esac
-work=$(mktemp -d /tmp/meh-gzip-helper.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-gzip-helper.XXXXXX")
 cleanup() {
 	status=$?
 	if ((status == 0)); then rm -rf "$work"; else echo "gzip helper [$group] artefacts: $work" >&2; fi

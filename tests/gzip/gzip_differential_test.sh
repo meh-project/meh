@@ -11,7 +11,7 @@ case "$CORE_BACKENDS" in
 	selected|native|llvm|'native llvm'|'llvm native') ;;
 	*) echo 'error: MEH_GZIP_CORE_BACKENDS must select native, llvm, or both' >&2; exit 2 ;;
 esac
-BASE=$(mktemp -d /tmp/meh-gzip-differential.XXXXXX)
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/meh-gzip-differential.XXXXXX")
 trap 'rm -rf "$BASE"' EXIT
 
 run_core() {
