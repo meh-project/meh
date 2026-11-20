@@ -5,7 +5,7 @@ compiler=${1:?usage: net_conn_state_test.sh COMPILER [STDLIB]}
 stdlib=${2:-"$root/stdlib"}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-tmp=$(mktemp -d /tmp/meh-net-conn-state.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-net-conn-state.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Net connection state artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -13,12 +13,11 @@ timeout=$(command -v gtimeout || command -v timeout)
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/net_conn_state/main.meh" "$tmp/unit/main.meh"
 # Copy the real classes and dial wrappers, changing only dependency names.
-ruby - "$root/stdlib/net/net.meh" "$tmp/unit/production.meh" <<'RUBY'
-source = File.read(ARGV[0])
-start = source.index("class Conn\n")
-finish = source.index('fn netCandidates(')
-abort 'net connection classes were not found' unless start && finish && finish > start
-classes = source[start...finish]
+ruby - "$root/stdlib/net" "$tmp/unit/production.meh" <<'RUBY'
+source = %w[net conn listener unix].map { |name| File.read("#{ARGV[0]}/#{name}.meh") }.join("\n")
+classes = %w[Conn Listener].map do |name|
+	source[/^class #{name}\n\{.*?^\}/m] or abort "net #{name} was not found"
+end.join("\n\n")
 %w[DialTimeout DialUnix].each do |name|
 	function = source[/^fn #{name}\(.*?^\}/m]
 	abort "net #{name} was not found" unless function
