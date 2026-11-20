@@ -8,7 +8,7 @@ case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) echo 'Filesystem policy: requires Darwin/arm64 for actual long-name fixture'; exit 0 ;; esac
 timeout=$(command -v gtimeout || command -v timeout)
-tmp=$(mktemp -d /tmp/meh-filesystem-policy.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-filesystem-policy.XXXXXX")
 cache=${3:-"$tmp/cache"}
 cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$tmp"; else printf 'Filesystem policy artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT

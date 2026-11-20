@@ -17,7 +17,10 @@ end
 def lifted(body)
  body.gsub(/^fn /, "@unsafe\nfn ")
 end
-os = File.read("#{stdlib}/os/os.meh")
+os = %w[os file metadata].map do |name|
+  path = "#{stdlib}/os/#{name}.meh"
+  File.read(path) if File.file?(path)
+end.compact.join("\n")
 body = os[/^class File\n\{.*?^\}/m] or abort 'File'
 body += %w[Appendfile Writefile writefileMode ReadfileBytes].map { |name| "\n" + function(os, name) }.join
 names = {'File'=>'ProbeFile','Appendfile'=>'probeAppendfile','Writefile'=>'probeWritefile','writefileMode'=>'probeWritefileMode','ReadfileBytes'=>'probeReadfileBytes','Read'=>'fileRead','Write'=>'fileWrite','WriteStr'=>'fileWriteStr','Seek'=>'fileSeek','Flush'=>'fileFlush','Close'=>'fileClose','OpenFile'=>'fileOpen','SetLen'=>'fileSetLen'}

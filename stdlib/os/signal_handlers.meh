@@ -1,0 +1,238 @@
+@mod os
+@inc runtime
+
+// IgnoreSignal selects the process's ignore disposition without cancelling
+// Meh registrations. A later OnSignal resumes their queued delivery; the last
+// Cancel restores the disposition saved before the first registration.
+// Deliveries already queued before IgnoreSignal may still run.
+fn IgnoreSignal(sig:int64) error { ret signalSetDisposition(sig, true) }
+// DefaultSignal selects the process's default disposition without cancelling
+// Meh registrations. A later OnSignal resumes them, as with IgnoreSignal.
+fn DefaultSignal(sig:int64) error { ret signalSetDisposition(sig, false) }
+
+class SignalHandle
+{
+	signal:int64
+	id:int64
+	active:bool
+
+	fn init(signal:int64, id:int64)
+	{
+		self.signal = signal
+		self.id = id
+		self.active = true
+	}
+
+	// Cancel unregisters this callback. It is safe to call more than once.
+	fn Cancel() error { ret signalCancel(self) }
+}
+
+class signalRegistration
+{
+	handle:SignalHandle
+	handler:fn (int64) error
+
+	fn init(handle:SignalHandle, handler:fn (int64) error)
+	{
+		self.handle = handle
+		self.handler = handler
+	}
+}
+
+class signalState
+{
+	lock:mutex
+	registrations:[]signalRegistration
+	nextID:int64
+	pumpStarted:bool
+
+	fn init()
+	{
+		self.lock = new mutex
+		self.registrations = new([]signalRegistration)
+		self.nextID = 1
+		self.pumpStarted = false
+	}
+}
+
+mut signalCallbacks:signalState = nil
+
+fn signalStateGet() signalState
+{
+	// The runtime state lock exists before workers start. Initialisation only
+	// allocates ordinary objects; it does not park or invoke user callbacks.
+	coroStateLockEnter()
+	if signalCallbacks == nil { signalCallbacks = new signalState }
+	state = signalCallbacks
+	coroStateLockExit()
+	ret state
+}
+
+fn signalSetDisposition(sig:int64, ignore:bool) error
+{
+	if !signalNativeSupported() { ret error("os: signal dispositions are unsupported on this target") }
+	state = signalStateGet()
+	state.lock.lock()
+	e = signalNativeDisposition(sig, ignore)
+	state.lock.unlock()
+	ret e
+}
+
+fn signalHasOtherActive(state:signalState, sig:int64, handle:SignalHandle) bool
+{
+	for registration = state.registrations
+	{
+		if registration.handle != handle and registration.handle.active and registration.handle.signal == sig { ret true }
+	}
+	ret false
+}
+
+// Keep the old list alive until the caller unlocks: releasing a handler's
+// captures can invoke a destructor which registers or cancels other handlers.
+fn signalRemoveRegistrations(state:signalState, sig:int64, handle:SignalHandle) []signalRegistration
+{
+	retired = state.registrations
+	remaining = new([]signalRegistration)
+	for registration = retired
+	{
+		if registration.handle == handle or (handle == nil and registration.handle.signal == sig)
+		{
+			registration.handle.active = false
+		}
+		else { append(remaining, registration) }
+	}
+	state.registrations = remaining
+	ret retired
+}
+
+fn signalHasAnyActive(state:signalState) bool
+{
+	for registration = state.registrations
+	{
+		if registration.handle.active { ret true }
+	}
+	ret false
+}
+
+fn signalDispatch(sig:int64)
+{
+	state = signalStateGet()
+	state.lock.lock()
+	handlers = new([]fn (int64) error)
+	for registration = state.registrations
+	{
+		if registration.handle.active and registration.handle.signal == sig
+		{
+			append(handlers, registration.handler)
+		}
+	}
+	state.lock.unlock()
+	// Invoke outside the registration lock: handlers may safely cancel handles
+	// or install more callbacks. Registrations are copied in their insertion
+	// order, so a delivery preserves handler ordering.
+	for handler = handlers
+	{
+		e = handler(sig)
+		if e != nil { eprintln("os: signal handler failed: {}", e) }
+	}
+}
+
+fn signalPump()
+{
+	for
+	{
+		state = signalStateGet()
+		state.lock.lock()
+		if !signalHasAnyActive(state)
+		{
+			state.pumpStarted = false
+			state.lock.unlock()
+			ret
+		}
+		state.lock.unlock()
+		if coroProgramIsDone() { ret }
+		sig, e = signalNativeNext()
+		if e != nil
+		{
+			state.lock.lock()
+			state.pumpStarted = false
+			state.lock.unlock()
+			eprintln("os: signal delivery stopped: {}", e)
+			ret
+		}
+		if sig != 0 { signalDispatch(sig) }
+		// The native sleep limits polling frequency, but does not yield a
+		// coroutine. Hand the worker back so receivers awakened by callbacks
+		// and other runnable tasks can progress on a one-worker programme.
+		sleep(10)
+		_ = coroPollingYield()
+	}
+}
+
+// OnSignal registers handler for sig and starts queued delivery on the normal
+// Meh scheduler. Repeated signals are delivered in pipe order until the
+// bounded native queue fills; additional signals are coalesced and counted by
+// DroppedSignals. Registrations do not keep the programme alive. Delivery
+// restarts if a new handler is registered after every earlier handle was
+// cancelled. SIGKILL and SIGSTOP cannot be registered.
+// A registration also reinstalls queued delivery after IgnoreSignal or
+// DefaultSignal, preserving earlier registrations and their original saved
+// disposition for the final Cancel. ResetSignal cancels registrations instead.
+fn OnSignal(sig:int64, handler:fn (int64) error) SignalHandle, error
+{
+	if handler == nil { ret nil, error("os: signal handler must not be nil") }
+	if !signalNativeSupported() { ret nil, error("os: signal callbacks are unsupported on this target") }
+	state = signalStateGet()
+	state.lock.lock()
+	e = signalNativeWatch(sig)
+	if e != nil { state.lock.unlock(); ret nil, e }
+	handle = new SignalHandle(sig, state.nextID)
+	state.nextID = state.nextID + 1
+	append(state.registrations, new signalRegistration(handle, handler))
+	startPump = !state.pumpStarted
+	state.pumpStarted = true
+	state.lock.unlock()
+	if startPump
+	{
+		pump = co signalPump()
+		detach(pump)
+	}
+	ret handle, nil
+}
+
+fn signalCancel(handle:SignalHandle) error
+{
+	if handle == nil { ret nil }
+	state = signalStateGet()
+	state.lock.lock()
+	if !handle.active { state.lock.unlock(); ret nil }
+	if !signalHasOtherActive(state, handle.signal, handle)
+	{
+		e = signalNativeUnwatch(handle.signal)
+		if e != nil { state.lock.unlock(); ret e }
+	}
+	retired = signalRemoveRegistrations(state, handle.signal, handle)
+	state.lock.unlock()
+	free(retired)
+	ret nil
+}
+
+// ResetSignal cancels every Meh callback for sig and restores the process's
+// default disposition. A callback already copied for delivery may run once
+// concurrently with ResetSignal or Cancel.
+fn ResetSignal(sig:int64) error
+{
+	if !signalNativeSupported() { ret error("os: signal callbacks are unsupported on this target") }
+	state = signalStateGet()
+	state.lock.lock()
+	e = signalNativeReset(sig)
+	if e != nil { state.lock.unlock(); ret e }
+	retired = signalRemoveRegistrations(state, sig, nil)
+	state.lock.unlock()
+	free(retired)
+	ret nil
+}
+
+// DroppedSignals returns the count of deliveries coalesced after the bounded
+// native signal pipe became full. The native counter saturates instead of wrapping.
+fn DroppedSignals() int64 { ret signalNativeDropped() }

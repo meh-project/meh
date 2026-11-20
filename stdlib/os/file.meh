@@ -1,0 +1,352 @@
+@mod os
+@inc runtime
+@inc io
+
+// os: terminal input, file and directory access, stream helpers and path
+// helpers. A File is an ordinary class, so it conforms to io.Reader and
+// io.Writer and any class can build on them without compiler support.
+//
+// Reader/Writer buffering: a read fills and trims the buffer to the bytes
+// read, so len(buf) says how many bytes were read; a write emits the whole
+// buffer. The canonical interfaces are declared by io.
+//
+// File.seek() whence: 0 = start, 1 = current position, 2 = end.
+// Permissions are Unix mode bits, e.g. 0o644.
+
+// File wraps an open descriptor with reads, writes, seeks and resource
+// release, and satisfies the Reader and Writer interfaces. Reads fill up to
+// buffer capacity and trim its length to the bytes received.
+class File
+{
+	fd:int64
+	name:string
+	open:bool
+	embedded:bool
+	data:[]byte
+	pos:int64
+
+	fn init(fd:int64, name:string)
+	{
+		self.fd = fd
+		self.name = name
+		self.open = true
+		self.embedded = false
+		self.data = bytes(0)
+		self.pos = 0
+	}
+
+	fn initEmbedded(name:string, data:[]byte)
+	{
+		self.fd = -1
+		self.name = name
+		self.open = true
+		self.embedded = true
+		self.data = data
+		self.pos = 0
+	}
+
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("file '" + self.name + "' is closed")
+		}
+		if self.embedded
+		{
+			if self.pos >= len(self.data) { SetLen(buf, 0); ret 0, nil }
+			take = cap(buf)
+			SetLen(buf, take)
+			if take > len(self.data) - self.pos { take = len(self.data) - self.pos }
+			for i = 0; i < take; i += 1 { buf[i] = self.data[self.pos + i] }
+			self.pos = self.pos + take
+			SetLen(buf, take)
+			ret take, nil
+		}
+		cnt, e = Read(self.fd, buf)
+		ret cnt, e
+	}
+
+	fn write(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("file '" + self.name + "' is closed")
+		}
+		if self.embedded { ret 0, error("embedded file is read-only") }
+		cnt, e = Write(self.fd, buf)
+		ret cnt, e
+	}
+
+	fn writeStr(s:string) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("file '" + self.name + "' is closed")
+		}
+		if self.embedded { ret 0, error("embedded file is read-only") }
+		cnt, e = WriteStr(self.fd, s)
+		ret cnt, e
+	}
+
+	fn readStr(n:int64) string, error
+	{
+		buf = bytes(n)
+		cnt, e = self.read(buf)
+		ret str(buf, 0, cnt), e
+	}
+
+	fn seek(off:int64, whence:int64) int64, error
+	{
+		if !self.open { ret 0, error("file '" + self.name + "' is closed") }
+		if self.embedded
+		{
+			if whence < 0 or whence > 2 { ret 0, error("invalid embedded file seek") }
+			pos = self.pos
+			if whence == 0 { pos = off }
+			else if whence == 1 { pos += off }
+			else if whence == 2 { pos = len(self.data) + off }
+			if pos < 0 or pos > len(self.data) { ret 0, error("invalid embedded file seek") }
+			self.pos = pos
+			ret pos, nil
+		}
+		match Seek(self.fd, off, whence)
+		{
+			OK(pos): ret pos, nil
+			Err(e): ret 0, e
+		}
+	}
+
+	fn flush() error
+	{
+		if !self.open { ret error("file '" + self.name + "' is closed") }
+		if self.embedded { ret nil }
+		ret Flush(self.fd)
+	}
+
+	fn close() error
+	{
+		if !self.open
+		{
+			ret nil
+		}
+		self.open = false
+		if self.embedded { ret nil }
+		ret Close(self.fd)
+	}
+
+	// Name returns the path the file was opened from.
+	fn Name() string
+	{
+		ret self.name
+	}
+
+	// StatInfo reports metadata for this open descriptor, even after its path
+	// is renamed or removed. Embedded files have no host descriptor metadata.
+	fn StatInfo() FileInfo, error
+	{
+		if !self.open { ret nil, error("file '" + self.name + "' is closed") }
+		if self.embedded { ret nil, error("os: embedded file descriptor metadata is unavailable") }
+		ret osDescriptorInfo(self.fd, Base(self.name))
+	}
+
+	fn deinit()
+	{
+		if self.open
+		{
+			self.open = false
+			if !self.embedded { Close(self.fd) }
+		}
+	}
+}
+
+// Open opens path for reading and returns a File.
+fn Open(path:string, mode:string) File, error
+{
+	f, e = OpenFile(path, mode, 0o644)
+	ret f, e
+}
+
+// OpenFile opens path with the given mode and permission bits, returning a
+// File.
+fn OpenFile(path:string, mode:string, perm:int64) File, error
+{
+	fd, e = syscallOpenPrivateFd(path, mode, perm)
+	if e != nil
+	{
+		if mode == "r"
+		{
+			data, de = runtimeEmbedRead(path)
+			if de == nil
+			{
+				file = new File(-1, path)
+				file.initEmbedded(path, data)
+				ret file, nil
+			}
+		}
+		ret nil, e
+	}
+	ret new File(fd, path), nil
+}
+
+// OpenEmbedded opens only the immutable embedded view and never consults the
+// host filesystem. It is used by the embed package's explicit API.
+fn OpenEmbedded(path:string) File, error
+{
+	data, e = runtimeEmbedRead(path)
+	if e != nil { ret nil, e }
+	file = new File(-1, path)
+	file.initEmbedded(path, data)
+	ret file, nil
+}
+
+// Create truncates or creates path and returns a writable File.
+fn Create(path:string, perm:int64) File, error
+{
+	f, e = OpenFile(path, "w", perm)
+	ret f, e
+}
+
+fn tempPatternValid(pattern:string) bool
+{
+	data = strbytes(pattern)
+	for i = 0; i < len(data); i += 1
+	{
+		if int(data[i]) == 0 or int(data[i]) == 47 { ret false }
+	}
+	ret true
+}
+
+fn tempName(pattern:string, token:string) string
+{
+	data = strbytes(pattern)
+	star = -1
+	for i = 0; i < len(data); i += 1
+	{
+		if int(data[i]) == 42 { star = i }
+	}
+	if star < 0 { ret pattern + token }
+	ret str(data, 0, star) + token + str(data, star + 1, len(data) - star - 1)
+}
+
+fn tempToken() string, error
+{
+	random, e = syscallHostRandom(8)
+	if e != nil { ret "", e }
+	digits = strbytes("0123456789abcdef")
+	out = bytes(16)
+	for i = 0; i < 8; i += 1
+	{
+		value = int(random[i])
+		out[i * 2] = digits[value / 16]
+		out[i * 2 + 1] = digits[value % 16]
+	}
+	ret str(out), nil
+}
+
+// CreateTemp atomically creates a writable temporary file. The final '*'
+// in pattern is replaced by a random hexadecimal token; without one, the
+// token is appended. An empty dir uses Tempdir().
+fn CreateTemp(dir:string, pattern:string, perm:int64) File, string, error
+{
+	if SyscallGetrandom == 0 or OpenExclusive == 0
+	{
+		ret nil, "", error("os: temporary files unsupported on this target")
+	}
+	if !tempPatternValid(pattern)
+	{
+		ret nil, "", error("os: temporary file pattern contains a path separator or NUL")
+	}
+	if dir == "" { dir = Tempdir() }
+	for attempt = 0; attempt < 10000; attempt += 1
+	{
+		token, e = tempToken()
+		if e != nil { ret nil, "", e }
+		path = PathJoin(dir, tempName(pattern, token))
+		fd, errno = syscallCreateExclusive(path, perm)
+		if errno == 0 { ret new File(fd, path), path, nil }
+		if errno != ErrnoExist { ret nil, "", syscallError(-errno) }
+	}
+	ret nil, "", error("os: could not create a unique temporary file")
+}
+
+// Readfile reads the complete contents of path and closes the file on every
+// successful or failing path.
+fn Readfile(path:string) string, error
+{
+	f, e = OpenFile(path, "r", 0o644)
+	if e != nil
+	{
+		ret "", e
+	}
+	contents, re = io.ReadAll(f)
+	ce = f.close()
+	if re != nil
+	{
+		ret contents, re
+	}
+	if ce != nil
+	{
+		ret contents, ce
+	}
+	ret contents, nil
+}
+
+// ReadfileBytes reads the complete contents of path as bytes and closes the
+// file on every successful or failing path. It avoids the intermediate string
+// allocation made by Readfile for binary and codec-oriented callers.
+fn ReadfileBytes(path:string) []byte, error
+{
+	f, e = OpenFile(path, "r", 0o644)
+	if e != nil { ret bytes(0), e }
+	contents, re = io.ReadAllBytes(f)
+	ce = f.close()
+	if re != nil { ret contents, re }
+	if ce != nil { ret contents, ce }
+	ret contents, nil
+}
+
+// Writefile truncates path and writes all contents before closing it.
+fn Writefile(path:string, contents:string) error
+{
+	ret writefileMode(path, contents, "w")
+}
+
+// Appendfile opens path for appending and writes all contents to its end.
+fn Appendfile(path:string, contents:string) error
+{
+	ret writefileMode(path, contents, "a")
+}
+
+fn writefileMode(path:string, contents:string, mode:string) error
+{
+	f, e = OpenFile(path, mode, 0o644)
+	if e != nil { ret e }
+	data = strbytes(contents)
+	offset:int64 = 0
+	for offset < len(data)
+	{
+		remaining = len(data) - offset
+		written, we = f.writeStr(str(data, offset, remaining))
+		if written < 0 or written > remaining { f.close(); ret error("invalid file write count") }
+		if we != nil { f.close(); ret we }
+		if written == 0 { f.close(); ret error("write made no progress") }
+		offset += written
+	}
+	ret f.close()
+}
+
+// Stdin returns a File over standard input.
+fn Stdin() File
+{
+	ret new File(StdinFd(), "<stdin>")
+}
+// Stdout returns a File over standard output.
+fn Stdout() File
+{
+	ret new File(StdoutFd(), "<stdout>")
+}
+// Stderr returns a File over standard error.
+fn Stderr() File
+{
+	ret new File(StderrFd(), "<stderr>")
+}
