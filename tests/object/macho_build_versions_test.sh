@@ -58,10 +58,13 @@ mkdir "$tmp/unit"
 cp -RL "$stdlib" "$tmp/stdlib"
 for module in object macho macholink; do rm -rf "$tmp/stdlib/$module"; cp -RL "$root/stdlib/$module" "$tmp/stdlib/$module"; done
 cp "$root/tests/object/macho_build_versions.meh" "$tmp/unit/main.meh"
-sed 's/^@mod mld$/@mod main/' "$root/tools/mld/darwin.meh" > "$tmp/unit/darwin.meh"
+for file in darwin.meh darwin_output.meh; do
+	sed 's/^@mod mld$/@mod main/' "$root/tools/mld/$file" > "$tmp/unit/$file"
+done
 find "$tmp/unit" "$tmp/stdlib" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$tmp"/*.o "$tmp"/*.a "$tmp"/*.s >> "$tmp/frozen.sha256"
-shasum -a 256 "$compiler" "$0" "$root/tests/object/macho_build_versions.meh" "$root/tools/mld/darwin.meh" >> "$tmp/frozen.sha256"
+shasum -a 256 "$compiler" "$0" "$root/tests/object/macho_build_versions.meh" \
+	"$root/tools/mld/darwin.meh" "$root/tools/mld/darwin_output.meh" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)
 MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 120 "$compiler" build "$tmp/unit" --stdlib "$tmp/stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/mld" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
 MEH_BUILD_VERSION_DIR="$tmp" MEH_LEAK=1 "$limit" -k 2 30 "$tmp/mld" --unit > "$tmp/unit.log" 2>&1 || { cat "$tmp/unit.log" >&2; exit 1; }
