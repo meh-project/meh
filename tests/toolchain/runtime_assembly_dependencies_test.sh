@@ -11,6 +11,7 @@ sed '/^@inc compiler$/d' "$root/mehc/runtime_assembly_reachability.meh" > "$work
 printf '@mod mehc\n@inc strings\n' > "$work/unit/helpers.meh"
 sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build_native_inputs.meh" | sed 's/syntax.StrHasPrefix/strings.HasPrefix/g' >> "$work/unit/helpers.meh"
 sed -n '/^fn renamedRuntimeSymbol(/,/^}/p' "$root/mehc/build_native_inputs.meh" >> "$work/unit/helpers.meh"
+sed -n '/^fn nativeSourceKind(/,/^}/p' "$root/mehc/build_tools.meh" >> "$work/unit/helpers.meh"
 cp "$root/tests/toolchain/fixtures/runtime_assembly_dependencies.meh" "$work/unit/main.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
 if ! MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/check" > "$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi

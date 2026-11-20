@@ -83,6 +83,8 @@ run_case()
 native_output="$tmp/output/native child"
 build_case native native mld "$native_output" "$tmp/program source" static
 run_case native "$native_output"
+build_case warm native mld "$native_output" "$tmp/program source" static
+grep -Fq 'up to date (cached)' "$tmp/warm.build.log" || fail 'warm native mld build did not report cache reuse'
 rm "$native_output"
 
 builtin_output="$tmp/output/builtin app"
@@ -104,12 +106,12 @@ grep -Fxq 'arg=arm64' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed archit
 grep -Fxq 'arg=-demangle' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed driver demangling option'
 cp "$MEH_MLD_INTEGRATION_ARGV" "$tmp/wrapped.argv"
 calls=$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")
-build_case warm llvm "$wrapper" "$wrapped_output" "$tmp/program source" static
-[ "$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")" -eq "$calls" ] || fail 'unchanged warm build invoked linker'
-grep -Fq 'up to date (cached)' "$tmp/warm.build.log" || fail 'warm build did not report cache reuse'
+build_case wrapper_repeat llvm "$wrapper" "$wrapped_output" "$tmp/program source" static
+[ "$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")" -gt "$calls" ] || fail 'unattested shell wrapper reused cached output'
+calls=$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")
 
-# Equal-size, equal-mtime wrapper edits must invalidate selected-tool identity.
-# Its downstream real executable stays fixed: no transitive wrapper claim here.
+# A shell wrapper is executed on every build. It must still be invoked after
+# an equal-size, equal-mtime edit.
 cp -p "$wrapper" "$tmp/wrapper-before"
 sed -e "s/'A'/'B'/g" -e 's/invocation A/invocation B/g' "$tmp/wrapper-before" > "$wrapper"
 chmod +x "$wrapper"

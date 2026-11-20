@@ -2,7 +2,7 @@
 set -eu
 compiler=${1:?usage: match_subject_lifetime_test.sh COMPILER}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-match-lifetime.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}"/meh-match-lifetime.XXXXXX)
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"
