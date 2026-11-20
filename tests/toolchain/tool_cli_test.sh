@@ -29,7 +29,7 @@ build_source()
 
 build_tool()
 {
-	build_source "$root/tools/$1/$1.meh" "$1"
+	build_source "$root/tools/$1" "$1"
 }
 
 build_tool countmeh
@@ -48,6 +48,37 @@ test ! -s "$tmp/count-help.err" || fail "countmeh help wrote stderr"
 	|| fail "countmeh fixture failed"
 grep -q '^Language' "$tmp/count.out" || fail "countmeh summary missing"
 test ! -s "$tmp/count.err" || fail "countmeh summary wrote stderr"
+
+mkdir -p "$tmp/count-tree/sub" "$tmp/count-linked"
+printf '// comment\n\nx = 1\n' > "$tmp/count-tree/a.meh"
+printf '/* comment\n */\n' > "$tmp/count-tree/sub/two words.meh"
+printf 'x = 2\n' > "$tmp/count-linked/outside.meh"
+ln -s "$tmp/count-linked" "$tmp/count-tree/directory-link"
+ln -s "$tmp/count-tree" "$tmp/count-tree/sub/loop"
+ln -s a.meh "$tmp/count-tree/file-link.meh"
+mkfifo "$tmp/count-tree/special.meh"
+limit=$(command -v gtimeout || command -v timeout)
+(
+	cd "$tmp"
+	"$limit" 10 ./countmeh -f count-tree > count-files.out 2> count-files.err
+) || fail "countmeh per-file fixture failed"
+test ! -s "$tmp/count-files.err" || fail "countmeh per-file report wrote stderr"
+awk '/^count-tree\// || /^SUM:/ { sub(/ +[0-9]+ +[0-9]+ +[0-9]+$/, " " $(NF-2) " " $(NF-1) " " $NF); print }' \
+	"$tmp/count-files.out" > "$tmp/count-files.rows"
+cat > "$tmp/count-files.expected" <<'EOF'
+count-tree/a.meh 1 1 1
+count-tree/file-link.meh 1 1 1
+count-tree/sub/two words.meh 0 2 0
+SUM: 2 4 2
+EOF
+cmp "$tmp/count-files.expected" "$tmp/count-files.rows" || fail "countmeh per-file rows or totals changed"
+"$tmp/countmeh" "$tmp/count-tree/directory-link" > "$tmp/count-link.out" \
+	|| fail "countmeh rejected an explicitly requested directory link"
+grep -Eq '^Meh +1 +0 +0 +1$' "$tmp/count-link.out" || fail "countmeh explicit link totals changed"
+if "$tmp/countmeh" "$tmp/count-tree" "$tmp/missing.meh" > "$tmp/count-missing.out" 2> "$tmp/count-missing.err"; then
+	fail "countmeh accepted a missing path"
+fi
+grep -Fq 'missing.meh' "$tmp/count-missing.err" || fail "countmeh missing path diagnostic"
 
 if "$tmp/countmeh" --unknown >"$tmp/count-bad.out" 2>"$tmp/count-bad.err"; then
 	fail "countmeh accepted an unknown option"
