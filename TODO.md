@@ -6,6 +6,14 @@ amd64 output controls passing. Current findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
+## Immediate stdlib work
+
+- Investigate the rejected compressed-alpha WebP fixture.
+- Reorganise oversized stdlib sources, prioritising TLS, runtime and HTTP.
+  Review SVG, PNG, OS, net, Mach-O linking, JPEG, image, gzip, deflate, crypto,
+  completion, BMP, args and ANSI for focused splits, clearer dispatch and
+  readable lookup tables.
+
 ## Memory tracing
 
 - Validate tracing on Linux amd64. Resolve the LLVM full-runtime concurrent
