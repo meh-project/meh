@@ -172,10 +172,13 @@ extern fn nativeProbe() int64
 @impl c nativeProbe "native.c"
 fn main() int64 { ret fixtureValue() + nativeProbe() }
 MEH
-		for attempt in 1 2; do
-			build -L"$tmp/second" -lfixture || fail 'external native-source build failed'
-			if grep -Fq "BUILD $tmp/app-$mode: up to date (cached)" "$tmp/build.log"; then fail 'external native-source build reused an artifact'; fi
-		done
+		# The C producer recomputes its object to check actual headers and SDK
+		# inputs. An identical object can reuse the linked image.
+		warm -L"$tmp/second" -lfixture
+		grep -Fq -- ' -x c -c ' "$tmp/build.log" || fail 'warm native build skipped checking the C object'
+		printf 'long long nativeProbe(void) { return 4; }\n' > "$tmp/source/native.c"
+		build -L"$tmp/second" -lfixture || fail 'changed native-source build failed'
+		if grep -Fq "BUILD $tmp/app-$mode: up to date (cached)" "$tmp/build.log"; then fail 'changed C object reused an artifact'; fi
 	fi
 done
 shasum -a 256 -c "$tmp/frozen.sha256" > "$tmp/frozen.verify.log"
