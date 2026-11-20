@@ -200,6 +200,17 @@ printf '.text\n.globl _finish\n_finish: ret\n' > "$tmp/x86-helper.s"
 export MEH_CACHE_DIR="$tmp/cache"
 "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" --static-runtime --static-stdlib --linker mld --strip never --force -o "$tmp/mld"
 "$compiler" build "$root/tools/mob/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --linker mld --force -o "$tmp/mob"
+# Raw unwind sections must still be checked when finalising a newly written image.
+cat > "$tmp/bad-unwind.s" <<'EOF'
+.section __TEXT,__unwind_info
+.long 99
+.space 24
+EOF
+/usr/bin/clang -target arm64-apple-macos11 -c "$tmp/bad-unwind.s" -o "$tmp/bad-unwind.o"
+if "$tmp/mld" -arch arm64 -platform_version macos 15 15 -dylib -o "$tmp/bad-unwind.dylib" "$tmp/dylib.o" "$tmp/bad-unwind.o" > "$tmp/error" 2>&1; then
+	echo 'accepted unsupported compact unwind version' >&2; exit 1
+fi
+grep -Fxq 'mld: object: unsupported compact unwind version' "$tmp/error"
 for policy in all external; do
 	set --; [ "$policy" != external ] || set -- -x
 	link_macho -arch arm64 -platform_version macos 15 15 -dylib "$@" -o "$tmp/symbols-$policy.dylib" "$tmp/dylib.o"
