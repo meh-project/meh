@@ -104,6 +104,12 @@ fn linkApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resol
 	output, e = LiveAtomBytes(units, addresses.plan); if e != nil { ret nil, e }
 	// These parents remain owned and unchanged throughout this invocation.
 	plan = addresses.plan; partition = plan.partition
+	present = addresses.present; atomAddresses = addresses.addresses
+	atoms = partition.atoms; placements = plan.placements
+	// The buffers stay owned by their sections and by output. Word access
+	// is only used after the field bounds and natural alignment are checked.
+	byteOrder = [byte(1), byte(0), byte(0), byte(0)]
+	words = rawLoad32(rawLoadPtr(rawAddr(byteOrder), 24), 0) == 1
 	used = new([][]byte)
 	for content = output { append(used, bytes((len(content) + 7) / 8)) }
 	for unitIndex, unit = units
@@ -118,45 +124,58 @@ fn linkApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resol
 		{
 			if section == nil { ret nil, linkError("invalid live relocation section") }
 			indices:[]int64 = nil; if indexed != nil { indices = indexed.units[unitIndex][sectionIndex] }
-			inputBytes = section.data; outputSection = int64(-1)
+			indexCount = len(indices)
+			relocations = section.relocations; relocationCount = len(relocations)
+			inputBytes = section.data; inputLength = len(inputBytes); outputSection = int64(-1)
 			outputBytes:[]byte = nil; sectionUsed:[]byte = nil
+			inputData = uint(0); outputData = uint(0); outputLength = int64(0)
+			if words and inputLength > 0 { inputData = rawLoadPtr(rawAddr(inputBytes), 24) }
 			sourceIndex = int64(-1); atom:Atom = nil; placement:AtomPlacement = nil
-			for index = 0; index < len(section.relocations); index += 1
+			for index = 0; index < relocationCount; index += 1
 			{
-				first = section.relocations[index]
+				first = relocations[index]
 				if first == nil or first.length < 2 or first.length > 3 or first.offset < 0 { ret nil, linkError("invalid live relocation") }
-				width = int64(1) << first.length
-				if first.offset > len(inputBytes) or width > len(inputBytes) - first.offset { ret nil, linkError("live relocation outside input data") }
+				width = int64(1) << first.length; sourceOffset = first.offset
+				if sourceOffset > inputLength or width > inputLength - sourceOffset { ret nil, linkError("live relocation outside input data") }
+				kind = first.kind
 				second:macho.Relocation = nil
-				if first.kind == macho.RelocAddend or first.kind == macho.RelocSubtractor
+				if kind == macho.RelocAddend or kind == macho.RelocSubtractor
 				{
-					if index + 1 >= len(section.relocations) { ret nil, linkError("unpaired live relocation") }
-					second = section.relocations[index + 1]; index += 1
-					if second == nil or second.offset != first.offset or second.length != first.length { ret nil, linkError("invalid live relocation pair") }
+					if index + 1 >= relocationCount { ret nil, linkError("unpaired live relocation") }
+					second = relocations[index + 1]; index += 1
+					if second == nil or second.offset != sourceOffset or second.length != first.length { ret nil, linkError("invalid live relocation pair") }
 				}
-				atomIndex, ae = linkIndexedAtom(indices, index, partition, unitIndex, sectionIndex, first.offset); if ae != nil { ret nil, ae }
-				if atomIndex >= len(addresses.present) { ret nil, linkError("invalid live relocation mapping") }
-				if !addresses.present[atomIndex] { continue }
+				atomIndex = int64(0)
+				if index < indexCount { atomIndex = indices[index] }
+				else
+				{
+					atomIndex, ae = atomAt(partition, unitIndex, sectionIndex, sourceOffset); if ae != nil { ret nil, ae }
+				}
+				if atomIndex >= len(present) { ret nil, linkError("invalid live relocation mapping") }
+				if !present[atomIndex] { continue }
 				// Only the invocation-owned path reuses consecutive source records.
 				// Public callers may supply mutable plans and retain the full lookup.
 				if indexed == nil or atomIndex != sourceIndex
 				{
-					atom = partition.atoms[atomIndex]; placement = plan.placements[atomIndex]
+					atom = atoms[atomIndex]; placement = placements[atomIndex]
 					sourceIndex = atomIndex
 				}
-				if first.offset - atom.start > atom.size or width > atom.size - (first.offset - atom.start) { ret nil, linkError("live relocation crosses an atom boundary") }
+				atomOffset = sourceOffset - atom.start
+				if atomOffset > atom.size or width > atom.size - atomOffset { ret nil, linkError("live relocation crosses an atom boundary") }
 				if placement == nil or placement.section < 0 or placement.section >= len(output) { ret nil, linkError("invalid live relocation placement") }
-				if first.kind == macho.RelocAddend and first.target != 0 and second != nil and second.kind == macho.RelocBranch26 and second.external
+				if kind == macho.RelocAddend and first.target != 0 and second != nil and second.kind == macho.RelocBranch26 and second.external
 				{
 					_, stubbed = allocations.branches[RelocationSymbolKey(unitIndex, second.target)]
 					if stubbed { ret nil, linkError("dynamic branch addends are unsupported") }
 				}
-				at = placement.offset + first.offset - atom.start
+				at = placement.offset + atomOffset
 				if outputSection != placement.section
 				{
 					outputBytes = output[placement.section]; sectionUsed = used[placement.section]; outputSection = placement.section
+					outputLength = len(outputBytes)
+					if words and outputLength > 0 { outputData = rawLoadPtr(rawAddr(outputBytes), 24) }
 				}
-				if at < 0 or at > len(outputBytes) or width > len(outputBytes) - at { ret nil, linkError("live relocation outside output data") }
+				if at < 0 or at > outputLength or width > outputLength - at { ret nil, linkError("live relocation outside output data") }
 				// Four- and eight-byte fields occupy at most two bitmap bytes.
 				slot = at / 8; shift = at % 8; mask = ((int64(1) << width) - 1) << shift
 				low = byte(mask & 255)
@@ -166,14 +185,22 @@ fn linkApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resol
 					high = byte(mask >> 8)
 					if (sectionUsed[slot + 1] & high) != 0 { ret nil, linkError("overlapping live relocations") }; sectionUsed[slot + 1] |= high
 				}
-				inPlace = uint64(0); sourceOffset = first.offset
-				for i = 0; i < width; i += 1 { inPlace |= uint64(inputBytes[sourceOffset + i]) << (i * 8) }
+				inPlace = uint64(0)
+				if words and ((inputData + uint(sourceOffset)) & uint(width - 1)) == 0
+				{
+					if width == 4 { inPlace = uint64(uint32(rawLoad32(inputData, sourceOffset))) }
+					else { inPlace = rawLoadU64(inputData, sourceOffset) }
+				}
+				else
+				{
+					for i = 0; i < width; i += 1 { inPlace |= uint64(inputBytes[sourceOffset + i]) << (i * 8) }
+				}
 				// Presence and atom membership were checked above. Reuse that atom
 				// without walking the plan again; retain the original bounds and add.
-				if atomIndex >= len(addresses.addresses) { ret nil, linkError("invalid live atom address mapping") }
-				address, pe = layoutAdd(addresses.addresses[atomIndex], uint64(first.offset - atom.start))
+				if atomIndex >= len(atomAddresses) { ret nil, linkError("invalid live atom address mapping") }
+				address, pe = layoutAdd(atomAddresses[atomIndex], uint64(atomOffset))
 				if pe != nil { ret nil, pe }
-				firstTarget = uint64(0); target = first.target; kind = first.kind
+				firstTarget = uint64(0); target = first.target
 				// Successful ordinary bindings need no further symbol walk. Slot
 				// overrides and the first branch-slot probe still use the helper.
 				if indexed != nil and first.external and target >= 0 and target < len(states) and (states[target] & byte(1)) != 0 and kind != macho.RelocAddend and kind != macho.RelocGOTPage21 and kind != macho.RelocGOTPageOff12 and kind != macho.RelocPointerToGOT and kind != macho.RelocTLVPPage21 and kind != macho.RelocTLVPPageOff12 and (kind != macho.RelocBranch26 or (states[target] & byte(2)) != 0)
@@ -185,7 +212,15 @@ fn linkApplyLiveAtomRelocations(units:[]Unit, addresses:LiveAtomAddresses, resol
 				secondTarget = uint64(0)
 				if second != nil { secondTarget, te = liveRelocationTarget(units, addresses, resolution, unitIndex, second, inPlace, commons, allocations, values, states); if te != nil { ret nil, te } }
 				value, re = ResolveRelocation(first, second, inPlace, address, firstTarget, secondTarget); if re != nil { ret nil, re }
-				for i = 0; i < width; i += 1 { fragment = byte((value >> (i * 8)) & uint64(255)); outputBytes[at + i] = fragment }
+				if words and ((outputData + uint(at)) & uint(width - 1)) == 0
+				{
+					if width == 4 { rawStore32(outputData, at, value) }
+					else { rawStore64(outputData, at, value) }
+				}
+				else
+				{
+					for i = 0; i < width; i += 1 { fragment = byte((value >> (i * 8)) & uint64(255)); outputBytes[at + i] = fragment }
+				}
 			}
 		}
 	}
