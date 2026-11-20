@@ -1,0 +1,157 @@
+@mod tls
+@inc crypto
+@inc rand
+
+fn tls13ServerHandshake(state:Tls13LiveState, credentials:TlsCredentials, clientHello:[]byte, ticketStore:TlsSessionTicketBackend, replayPolicy:TlsReplayPolicy, clientAuth:int64, clientTrust:crypto.TrustStore, postHandshakeAuth:bool, supportedGroups:[]int64) SecureConn, error
+{
+	state.ticketStore = ticketStore
+	state.replayPolicy = replayPolicy
+	state.clientAuth = clientAuth
+	state.clientTrust = clientTrust
+	tlsDebugValue("TLS 1.3 ClientHello", clientHello)
+	tls13Append(state, handshakeClientHello, clientHello)
+	e = tls13ParseClientHello(clientHello, state, supportedGroups); if e != nil { ret nil, e }
+	if state.earlyDataOffered and state.replayPolicy != nil
+	{
+		peerHost, _, pe = state.conn.PeerAddr()
+		if pe != nil { peerHost = "" }
+		if state.replayPolicy.AllowEarlyData(state.resumption.Ticket(), peerHost, state.resumptionAge)
+		{
+			state.earlyDataAccepted = true
+		}
+	}
+	hash = tls13HashForCipher(state.cipher.tls13Cipher)
+	tlsDebugValue("TLS 1.3 peer key share", state.peerKey)
+	serverHello = tls13BuildServerHello(state, clientHello[2:34])
+	if len(serverHello) == 0 { ret nil, error("tls: could not create ServerHello") }
+	tlsDebug("TLS 1.3 server negotiated cipher=" + state.cipher.tls13Cipher.str() + " ALPN=" + state.selected)
+	tlsDebugValue("TLS 1.3 ServerHello", serverHello)
+	tls13Append(state, handshakeServerHello, serverHello)
+	e = writeRecord(state.conn, state.cipher, TLSRecordHandshake, handshakeFrame(handshakeServerHello, serverHello)); if e != nil { ret nil, e }
+	if state.earlyDataOffered
+	{
+		earlyHash = tls13HashData(handshakeFrame(handshakeClientHello, clientHello), tls13HashForCipher(state.cipher.tls13Cipher))
+		earlyCipher, ce = tls13EarlyCipher(state.psk, state.cipher.tls13Cipher, earlyHash, true)
+		if ce != nil { ret nil, ce }
+		earlyType:int64 = 0
+		earlyPayload:[]byte = bytes(0)
+		re:error = nil
+		for
+		{
+			earlyType, earlyPayload, re = readRecord(state.buffer, earlyCipher)
+			if re != nil { ret nil, error("tls: invalid TLS 1.3 early-data record: " + re.str()) }
+			if earlyType != TLSRecordChangeCipherSpec { break }
+		}
+		if earlyType != TLSRecordApplicationData { ret nil, error("tls: invalid TLS 1.3 early-data content type") }
+		if len(earlyPayload) > TLS13MaxEarlyData { ret nil, error("tls: TLS 1.3 early data is too large") }
+		if state.earlyDataAccepted { state.earlyData = earlyPayload }
+	}
+	shared = state.sharedSecret
+	if state.keyGroup == 29
+	{
+		shared, e = crypto.X25519Shared(state.serverShare.PrivateKey(), state.peerKey)
+		if e != nil { ret nil, e }
+	}
+	baseMessages = tlsJoin(handshakeFrame(handshakeClientHello, clientHello), handshakeFrame(handshakeServerHello, serverHello))
+	tlsDebugValue("TLS 1.3 expected base transcript", baseMessages)
+	tlsDebugValue("TLS 1.3 state transcript before keys", state.messages)
+	e = tls13InstallHandshakeKeys(state, shared, true); if e != nil { ret nil, e }
+	state.cipher.writeEncrypted = true
+	eeExtensions = bytes(0)
+	if state.selected != ""
+	{
+		alpn, ae = Tls13ALPNExtension([state.selected]); if ae != nil { ret nil, ae }
+		eeExtensions = tlsJoin(eeExtensions, alpn)
+	}
+	if state.earlyDataAccepted { eeExtensions = tlsJoin(eeExtensions, tls13Extension(42, bytes(0))) }
+	ee = tlsJoin(u16be(len(eeExtensions)), eeExtensions)
+	e = tls13Send(state, tls13EncryptedExtensions, ee); if e != nil { ret nil, e }
+	if state.clientAuth != TlsClientAuthNone
+	{
+		e = tls13Send(state, 13, tls13CertificateRequestBody()); if e != nil { ret nil, e }
+	}
+	if !state.resumed
+	{
+		e = tls13Send(state, handshakeCertificate, tls13CertificateBody(credentials)); if e != nil { ret nil, e }
+		transcript = tls13HashData(state.messages, hash)
+		signature, e = Tls13SignCertificateVerify(credentials, transcript); if e != nil { ret nil, e }
+		signatureAlgorithm = 0x0804
+		if credentials.UsesECDSA() { signatureAlgorithm = 0x0403 }
+		if credentials.UsesEd25519() { signatureAlgorithm = 0x0807 }
+		if credentials.UsesMLDSA65() { signatureAlgorithm = 0x0905 }
+		if credentials.UsesMLDSA44() { signatureAlgorithm = 0x0904 }
+		if credentials.UsesMLDSA87() { signatureAlgorithm = 0x0906 }
+		verifyBody = tlsJoin(u16be(signatureAlgorithm), tlsJoin(u16be(len(signature)), signature))
+		e = tls13Send(state, tls13CertificateVerify, verifyBody); if e != nil { ret nil, e }
+	}
+	transcript = tls13HashData(state.messages, hash)
+	earlyInput = state.psk; if len(earlyInput) == 0 { earlyInput = bytes(tls13HashLength(hash)) }
+	hsSecret, e = tls13HandshakeSecretHash(tls13EarlySecretHash(earlyInput, hash), shared, hash); if e != nil { ret nil, e }
+	baseTranscript = tls13HashData(tlsJoin(handshakeFrame(handshakeClientHello, clientHello), handshakeFrame(handshakeServerHello, serverHello)), hash)
+	hsTraffic, e = tls13DeriveSecretHash(hsSecret, "s hs traffic", baseTranscript, hash); if e != nil { ret nil, e }
+	finishedSecret, e = tls13DeriveSecretHash(hsTraffic, "finished", bytes(0), hash); if e != nil { ret nil, e }
+	verify = tls13HMAC(finishedSecret, transcript, hash)
+	e = tls13Send(state, handshakeFinished, verify); if e != nil { ret nil, e }
+	state.cipher.readEncrypted = true
+	if state.clientAuth != TlsClientAuthNone
+	{
+		typ, clientCertificate, e = tls13Read(state); if e != nil or typ != handshakeCertificate { ret nil, error("tls: expected client Certificate") }
+		if len(clientCertificate) < 4 or clientCertificate[0] != 0 { ret nil, error("tls: invalid client Certificate") }
+		certificateLength = be24(clientCertificate, 1)
+		if certificateLength + 4 != len(clientCertificate) { ret nil, error("tls: invalid client Certificate list") }
+		if certificateLength == 0
+		{
+			if state.clientAuth == TlsClientAuthRequire { ret nil, error("tls: client certificate is required") }
+		}
+		else
+		{
+			e = tls13ClientCertificate(state, clientCertificate); if e != nil { ret nil, e }
+			state.clientLeaf = state.leaf
+			state.clientIntermediates = state.intermediates
+			if state.clientTrust == nil or !state.clientLeaf.ValidAt(now()) or !state.clientLeaf.AllowsClientAuth() or !state.clientTrust.VerifyClient(state.clientLeaf, state.clientIntermediates, now()) { ret nil, error("tls: client certificate is not trusted") }
+			typ, verifyBody, e = tls13Read(state); if e != nil or typ != tls13CertificateVerify or len(verifyBody) < 4 { ret nil, error("tls: expected client CertificateVerify") }
+			algorithm = be16(verifyBody, 0); signatureLength = be16(verifyBody, 2)
+			if signatureLength + 4 != len(verifyBody) or !Tls13VerifyCertificateVerify(state.clientLeaf, tls13HashData(state.messages[0:len(state.messages) - len(handshakeFrame(tls13CertificateVerify, verifyBody))], hash), verifyBody[4:len(verifyBody)], false) { ret nil, error("tls: client CertificateVerify failed") }
+		}
+	}
+	if state.earlyDataAccepted
+	{
+		typ, endOfEarlyData, e = tls13Read(state)
+		if e != nil or typ != handshakeEndOfEarlyData or len(endOfEarlyData) != 0 { ret nil, error("tls: expected EndOfEarlyData") }
+	}
+	typ, clientFinished, e = tls13Read(state)
+	if e != nil { ret nil, e }
+	if typ != handshakeFinished or len(clientFinished) != tls13HashLength(hash) { ret nil, error("tls: expected client Finished, got " + typ.str() + " len " + len(clientFinished).str()) }
+	clientTraffic, e = tls13DeriveSecretHash(hsSecret, "c hs traffic", baseTranscript, hash); if e != nil { ret nil, e }
+	clientFinishedKey, e = tls13DeriveSecretHash(clientTraffic, "finished", bytes(0), hash); if e != nil { ret nil, e }
+	if !crypto.ConstantTimeEqual(clientFinished, tls13HMAC(clientFinishedKey, tls13HashData(state.messages[0:len(state.messages)-len(handshakeFrame(handshakeFinished, clientFinished))], hash), hash)) { ret nil, error("tls: client Finished verification failed") }
+	clientFinishedFrame = handshakeFrame(handshakeFinished, clientFinished)
+	applicationTranscript = tls13HashData(state.messages[0:len(state.messages) - len(clientFinishedFrame)], hash)
+	e = tls13InstallApplicationKeysAt(state, shared, true, applicationTranscript); if e != nil { ret nil, e }
+	if state.ticketStore != nil and state.ticketStore.Enabled()
+	{
+		masterForTicket, re = tls13MasterSecretHash(hsSecret, hash); if re != nil { ret nil, re }
+		resumptionMaster, re = tls13DeriveSecretHash(masterForTicket, "res master", tls13HashData(state.messages, hash), hash)
+		if re != nil { ret nil, re }
+		nonce, re = rand.Bytes(8); if re != nil { ret nil, re }
+		psk, re = tls13ExpandLabelHash(resumptionMaster, "resumption", nonce, tls13HashLength(hash), hash); if re != nil { ret nil, re }
+		ticket, re = state.ticketStore.Issue(psk, state.cipher.tls13Cipher, hash); if re != nil { ret nil, re }
+		ticketExtensions = bytes(0)
+		if state.replayPolicy != nil { ticketExtensions = tls13Extension(42, u32be(ticket.EarlyDataLimit())) }
+		ticketBytes = ticket.Ticket()
+		ticketBody = tlsJoin(u32be(state.ticketStore.Lifetime()), tlsJoin(u32be(0), tlsJoin([tlsByte(len(nonce))], tlsJoin(nonce, tlsJoin(u16be(len(ticketBytes)), tlsJoin(ticketBytes, tlsJoin(u16be(len(ticketExtensions)), ticketExtensions)))))))
+		e = tls13Send(state, 4, ticketBody); if e != nil { ret nil, e }
+	}
+	if postHandshakeAuth
+	{
+		e = tls13Send(state, 13, tls13CertificateRequestBody()); if e != nil { ret nil, e }
+		e = tls13ReadPostClientAuthentication(state, hash, clientTrust); if e != nil { ret nil, e }
+	}
+	secure = new SecureConn(state.conn, "", state.buffer, state.cipher)
+	secure.pending = state.earlyData
+	secure.earlyDataAccepted = state.earlyDataAccepted
+	secure.resumed = state.resumed
+	secure.postHash = hash
+	secure.postMessages = state.messages
+	ret secure, nil
+}
