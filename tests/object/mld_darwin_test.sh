@@ -244,6 +244,23 @@ int main(int argc, char **argv) {
 EOF
 /usr/bin/clang "$tmp/hints-probe.c" -o "$tmp/hints-probe"
 "$tmp/hints-probe" "$tmp/hints.dylib"
+# The same instruction can bind directly to another object or require a
+# dynamic slot check. Preserve the ADDEND's original position in that check.
+printf '.text\n.globl _late\n_late: nop\n ret\n' > "$tmp/late.s"
+/usr/bin/clang -target arm64-apple-macos11 -c "$tmp/late.s" -o "$tmp/late.o"
+for form in branch page; do
+	case "$form" in
+		branch) instruction='b _late+4'; diagnostic='dynamic branch addends are unsupported' ;;
+		page) instruction='adrp x0, _late@PAGE'; diagnostic='direct page relocation to a dynamic symbol is unsupported' ;;
+	esac
+	printf '.text\n.globl _entry\n_entry: %s\n ret\n.subsections_via_symbols\n' "$instruction" > "$tmp/direct.s"
+	/usr/bin/clang -target arm64-apple-macos11 -c "$tmp/direct.s" -o "$tmp/direct.o"
+	link_macho -arch arm64 -platform_version macos 15 15 -dylib -dead_strip -o "$tmp/direct.dylib" "$tmp/direct.o" "$tmp/late.o"
+	if link_macho -arch arm64 -platform_version macos 15 15 -dylib -dead_strip -undefined dynamic_lookup -o "$tmp/import.dylib" "$tmp/direct.o" > "$tmp/error" 2>&1; then
+		echo "accepted an unsupported dynamic $form relocation" >&2; exit 1
+	fi
+	grep -Fq "$diagnostic" "$tmp/error"
+done
 link_macho -dynamic -arch arm64 -platform_version macos 11.0 11.0 -e _start -rpath '@loader_path/lib space' -rpath @loader_path -rpath '@loader_path/lib space' -o "$tmp/output" "$tmp/main.o" "$tmp/helper.a"
 executable "$tmp/output"
 cp "$tmp/output" "$tmp/first-output"
