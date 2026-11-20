@@ -6,7 +6,7 @@ case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
 objdump=${MEH_LLVM_PREFIX:-/opt/homebrew/opt/llvm}/bin/llvm-objdump
 [ -x "$objdump" ] || objdump=$(command -v llvm-objdump)
-tmp=$(mktemp -d /tmp/meh-macho-weak-aliases.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-macho-weak-aliases.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Weak-alias artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM

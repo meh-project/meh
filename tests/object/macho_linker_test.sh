@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: macho_linker_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-macho-linker.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-macho-linker.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Mach-O linker artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
