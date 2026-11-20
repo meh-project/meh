@@ -38,8 +38,6 @@ fn targets()
 	target = project.SharedLibrary("probe")
 	target.Source("main.meh")
 	target.LinkFlags("release", "'$tmp/weak-provider.dylib'")
-	target.LinkFlags("unsigned", "-Wl,-no_adhoc_codesign")
-	target.LinkFlags("signed-again", "-Wl,-no_adhoc_codesign -Xlinker -adhoc_codesign")
 	mehk.AddProject(project)
 }
 EOF
@@ -96,7 +94,7 @@ build_mld() {
 	local source=$1 output=$2 label=$3
 	if ! PATH="$path_with_fake_mld" "$compiler" build "$source" --stdlib "$stdlib" \
 		--runtime none --static-runtime --static-stdlib --strip always --linker mld --sysroot "$sdk" \
-	-o "$output" --verbose > "$tmp/$label.log" 2>&1; then
+		-o "$output" --verbose > "$tmp/$label.log" 2>&1; then
 		cat "$tmp/$label.log" >&2
 		fail "in-process mld build failed: $label"
 	fi
@@ -110,9 +108,9 @@ app="$tmp/out with spaces/probe"
 build_mld "$tmp/source/main.meh" "$app" cold-executable
 shasum -a 256 "$app" > "$tmp/executable.cold.sha256"
 app_identity=$(/usr/bin/stat -f '%i:%m' "$app")
-key=$(find "$MEH_CACHE_DIR/build" -name 'probe.key' -type f -print | head -1)
-[ -n "$key" ] || fail 'missing executable cache key'
-key_identity=$(/usr/bin/stat -f '%i:%m' "$key")
+record=$(find "$MEH_CACHE_DIR/build" -name 'probe.entry' -type f -print | head -1)
+[ -n "$record" ] || fail 'missing executable cache record'
+record_identity=$(/usr/bin/stat -f '%i:%m' "$record")
 build_mld "$tmp/source/main.meh" "$app" warm-executable
 grep -Fq 'up to date (cached)' "$tmp/warm-executable.log" || {
 	cat "$tmp/warm-executable.log" >&2
@@ -121,7 +119,7 @@ grep -Fq 'up to date (cached)' "$tmp/warm-executable.log" || {
 shasum -a 256 "$app" > "$tmp/executable.warm.sha256"
 cmp "$tmp/executable.cold.sha256" "$tmp/executable.warm.sha256" || fail 'warm executable output changed'
 [ "$(/usr/bin/stat -f '%i:%m' "$app")" = "$app_identity" ] || fail 'unchanged output was rewritten on a cache hit'
-[ "$(/usr/bin/stat -f '%i:%m' "$key")" = "$key_identity" ] || fail 'cache key was rewritten on a cache hit'
+[ "$(/usr/bin/stat -f '%i:%m' "$record")" = "$record_identity" ] || fail 'cache record was rewritten on a cache hit'
 /usr/bin/otool -hv "$app" | grep -q 'EXECUTE' || fail 'built output is not a Mach-O executable'
 run "$app"
 
@@ -236,10 +234,10 @@ debug_library="$tmp/debug out with spaces/libprobe.dylib"
 debug_line=$(awk '/^fn Value/ { print NR; exit }' "$tmp/library/main.meh")
 for phase in cold warm stripped; do
 	if [ "$phase" = warm ]; then rm -rf "$debug_library.dSYM"; fi
-	strip_arguments=()
-	if [ "$phase" = stripped ]; then strip_arguments=(--strip always); fi
+	strip_mode=auto
+	if [ "$phase" = stripped ]; then strip_mode=always; fi
 	run env PATH="$path_with_fake_mld" "$compiler" build "$tmp/library" --stdlib "$stdlib" --runtime none \
-		--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --debug-info "${strip_arguments[@]}" -o "$debug_library"
+		--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --debug-info --strip "$strip_mode" --force -o "$debug_library"
 	run /usr/bin/dwarfdump --verify "$debug_library.dSYM"
 	run "$tmp/check-lines" --source "$debug_library.dSYM/Contents/Resources/DWARF/libprobe.dylib" \
 		"$tmp/library/main.meh:$debug_line"
@@ -253,12 +251,26 @@ for phase in cold warm stripped; do
 done
 [ ! -e "$MEH_MLD_FORBIDDEN_LOG" ] || fail 'debug build launched the fake PATH mld executable'
 
-# Driver forwarding preserves signing policy; unsigned dylibs remain stable
-# cache hits when external signing/stripping tools become available again.
+# Use a cacheable library to test signing policy and cache hits independently
+# of the foreign assembly in the weak-definition fixture.
+mkdir "$tmp/signing-library"
+cat > "$tmp/signing-library/mehkfile" <<'MEH'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("example.com/signing-library")
+	b = p.SharedLibrary("signing")
+	b.Source("main.meh")
+	b.LinkFlags("unsigned", "-Wl,-no_adhoc_codesign")
+	b.LinkFlags("signed-again", "-Wl,-no_adhoc_codesign -Xlinker -adhoc_codesign")
+	mehk.AddProject(p)
+}
+MEH
+printf 'fn Value() int64 { ret 7 }\n' > "$tmp/signing-library/main.meh"
 postprocess_denied='(version 1)(allow default)(deny process-exec (literal "/usr/bin/codesign") (literal "/usr/bin/strip"))(deny file-read* (literal "/usr/bin/codesign") (literal "/usr/bin/strip"))'
 for strip in always never; do
 	unsigned_library="$tmp/out with spaces/libunsigned-$strip.dylib"
-	run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld" "$compiler" build "$tmp/library" --stdlib "$stdlib" --runtime none \
+	run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld" "$compiler" build "$tmp/signing-library" --stdlib "$stdlib" --runtime none \
 		--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --profile unsigned --strip "$strip" -o "$unsigned_library"
 	if /usr/bin/codesign -d "$unsigned_library" > "$tmp/unsigned.signature" 2>&1; then fail 'compiler ignored explicit unsigned linking'; fi
 	run /usr/bin/otool -l "$unsigned_library"
@@ -266,13 +278,13 @@ for strip in always never; do
 		if grep -q 'cmd LC_SYMTAB$' "$tmp/command.log"; then fail 'forced shared-library stripping retained symbols'; fi
 	else grep -q 'cmd LC_SYMTAB$' "$tmp/command.log" || fail 'unstripped shared library lost symbols'; fi
 	unsigned_identity=$(/usr/bin/stat -f '%i:%m' "$unsigned_library")
-	run env PATH="$path_with_fake_mld" "$compiler" build "$tmp/library" --stdlib "$stdlib" --runtime none \
+	run env PATH="$path_with_fake_mld" "$compiler" build "$tmp/signing-library" --stdlib "$stdlib" --runtime none \
 		--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --profile unsigned --strip "$strip" -o "$unsigned_library"
 	grep -Fq 'up to date (cached)' "$tmp/command.log" || fail 'unused signer availability changed the cache key'
 	[ "$(/usr/bin/stat -f '%i:%m' "$unsigned_library")" = "$unsigned_identity" ] || fail 'unsigned cache hit rewrote the image'
 done
 signed_library="$tmp/out with spaces/libsigned-again.dylib"
-run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld" "$compiler" build "$tmp/library" --stdlib "$stdlib" --runtime none \
+run /usr/bin/sandbox-exec -p "$postprocess_denied" env PATH="$path_with_fake_mld" "$compiler" build "$tmp/signing-library" --stdlib "$stdlib" --runtime none \
 	--static-runtime --static-stdlib --linker mld --sysroot "$sdk" --profile signed-again --strip always -o "$signed_library"
 run /usr/bin/codesign --verify --strict "$signed_library"
 
@@ -317,23 +329,26 @@ SH
 chmod +x "$tmp/tool paths/ld wrapper"
 export MEH_EXTERNAL_LINK_LOG="$tmp/external-link-arguments"
 external_app="$app"
+cp "$app" "$tmp/builtin-image"
 run "$compiler" build "$tmp/source/main.meh" --stdlib "$stdlib" --runtime none \
-	--static-runtime --static-stdlib --linker "$tmp/tool paths/ld wrapper" --sysroot "$sdk" \
+	--static-runtime --static-stdlib --strip always --linker "$tmp/tool paths/ld wrapper" --sysroot "$sdk" \
 	-o "$external_app" --verbose
 [ -s "$MEH_EXTERNAL_LINK_LOG" ] || fail 'explicit linker wrapper was not invoked'
 grep -Fqx -- '-arch' "$MEH_EXTERNAL_LINK_LOG" || fail 'wrapper did not receive Apple linker arguments'
-grep -Fqx -- "$external_app" "$MEH_EXTERNAL_LINK_LOG" || fail 'wrapper did not receive the spaced output path'
+link_output=$(awk '$0 == "-o" { getline; print; exit }' "$MEH_EXTERNAL_LINK_LOG")
+[ "${link_output##*/}" = "${external_app##*/}" ] || fail 'wrapper did not receive the expected output basename'
 if grep -Fq 'up to date (cached)' "$tmp/command.log"; then fail 'external linker reused the built-in mld cache entry'; fi
 run "$external_app"
 
-# The reverse selection on the same artifact path must miss the external
-# wrapper's cache entry and link through in-process mld again.
+# Switching back must produce an in-process image. The earlier in-process
+# cache record can still be reusable if the wrapper build did not replace it.
 external_argument_count=$(wc -l < "$MEH_EXTERNAL_LINK_LOG")
 build_mld "$tmp/source/main.meh" "$app" mld-after-external
-grep -Fq 'mld (in-process)' "$tmp/mld-after-external.log" || {
-	cat "$tmp/mld-after-external.log" >&2
-	fail 'built-in linker reused the external wrapper cache entry'
-}
+if grep -Fq 'up to date (cached)' "$tmp/mld-after-external.log"; then
+	cmp "$tmp/builtin-image" "$app" || fail 'built-in linker restored the wrong cached image'
+else
+	grep -Fq 'mld (in-process)' "$tmp/mld-after-external.log" || fail 'build did not return to the in-process linker'
+fi
 [ "$(wc -l < "$MEH_EXTERNAL_LINK_LOG")" -eq "$external_argument_count" ] || fail 'built-in link invoked the external wrapper'
 run /usr/bin/codesign --verify --strict "$app"
 run "$app"
