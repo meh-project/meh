@@ -10,8 +10,11 @@ trap cleanup EXIT
 mkdir "$tmp/source"
 cp "$root/tests/toolchain/fixtures/content_sha256.meh" "$tmp/source/main.meh"
 cp "$root/mehc/build_digest_$platform.meh" "$tmp/source/digest.meh"
-sed -e 's/^@mod crypto$/@mod mehc/' -e '/^fn SHA224/,$d' \
-	-e 's/^\(.*rawStore8(.*\)$/unsafe { \1 }/' "$root/stdlib/crypto/sha2.meh" > "$tmp/source/portable.meh"
+{
+	printf '@mod mehc\n@inc runtime\n'
+	sed -e '/^@mod crypto$/d' -e 's/^\(.*rawStore8(.*\)$/unsafe { \1 }/' \
+		"$root/stdlib/crypto/sha2_blocks.meh" "$root/stdlib/crypto/sha2_digest.meh"
+} > "$tmp/source/portable.meh"
 MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$tmp/source" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
 "$tmp/check" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 cat "$tmp/run.log"
