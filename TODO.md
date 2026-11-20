@@ -89,11 +89,17 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Cache latency and 2 GB builds
 
-- Attribute cache-hit latency and cold-build memory by phase, including child
-  tools; remove unnecessary cache-hit work without weakening invalidation.
-- Reduce analysis time on warm builds. Use Butterd's 16.72 s cold and 13.47 s
-  cached builds as a reproducer. Measure source loading, name and type analysis,
-  and native input validation separately before changing the cache path.
+- Record selected sources, import lookups, tools, providers and object identities.
+  Validate unchanged builds before loading and semantic analysis.
+- Rebuild affected object units and their dependants. Relink when objects or
+  link inputs change. Restore missing outputs from matching cache records.
+  Evict superseded objects after publication when no build still uses them.
+- Keep cache records independent across target OS, architecture, ABI and
+  toolchain. Extend the four-target archive checks to executable builds.
+- Measure remaining warm-build time and cold-build memory by phase, including
+  child tools. Retain Butterd's 16.72 s cold and 13.47 s cached reproducer.
+- Define compatibility keys for reusing outputs across compiler rebuilds without
+  retaining outputs invalidated by compiler or runtime changes.
 - Bound concurrent compiler jobs using effective CPUs, host/container memory
   limits and measured headroom. Default to one job when capacity is unknown;
   explain capacity in verbose output. Preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and
