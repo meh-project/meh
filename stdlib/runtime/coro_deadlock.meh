@@ -1,0 +1,145 @@
+@mod runtime
+
+mut coroDeadlockScopedParked:bool = false
+
+fn coroDeadlockReady(coro:uint64) bool
+{
+	kind = int(rawLoad64(coro, CoroDescriptorParkKindOffset))
+	channel = uint(rawLoad64(coro, CoroDescriptorParkChannelOffset))
+	cases = uint(rawLoad64(coro, CoroDescriptorParkCasesOffset))
+	count = rawLoad64(coro, CoroDescriptorParkCountOffset)
+	object = rawLoad64(coro, CoroDescriptorParkObjectOffset)
+	if kind == 1 or kind == 2 or kind == 3
+	{
+		ret chanDeadlockReady(kind, channel, cases, count)
+	}
+	if kind == 6 and object != 0
+	{
+		ret rawAtomicAdd64(object, 0) == 0
+	}
+	ret false
+}
+
+fn coroDeadlockPrint(coro:uint64, label:string)
+{
+	kind = int(rawLoad64(coro, CoroDescriptorParkKindOffset))
+	if kind == 1
+	{
+		eprintln("  coroutine " + label + " sending to a channel")
+	}
+	else if kind == 2
+	{
+		eprintln("  coroutine " + label + " receiving from a channel")
+	}
+	else if kind == 3
+	{
+		eprintln("  coroutine " + label + " waiting on a select")
+	}
+	else if kind == 4
+	{
+		eprintln("  coroutine " + label + " waiting for another coroutine")
+	}
+	else if kind == 5
+	{
+		eprintln("  coroutine " + label + " waiting to lock a mutex")
+	}
+	else if kind == 6
+	{
+		eprintln("  coroutine " + label + " waiting on a waitgroup")
+	}
+}
+
+// Scope records form a tree through descriptor roots. Walk each record while
+// holding only its group lock; this keeps diagnostics independent of the
+// number of unrelated lexical scopes in the process.
+fn coroDeadlockScope(record:uint64, report:bool) bool
+{
+	if record == uint(0) { ret false }
+	coroScopeGroupLockEnter(record)
+	child = rawLoadPtr(record, CoroScopeParkedOffset)
+	for child != uint(0)
+	{
+		if coroStateGet(child) == CoroStateParked
+		{
+			coroDeadlockScopedParked = true
+			if !report and coroDeadlockReady(child)
+			{
+				coroScopeGroupLockExit(record)
+				ret true
+			}
+			if report { coroDeadlockPrint(child, int(child).str()) }
+		}
+		nested = rawLoadPtr(child, CoroDescriptorScopeRootOffset)
+		if nested != uint(0) and nested != record and coroDeadlockScope(nested, report)
+		{
+			coroScopeGroupLockExit(record)
+			ret true
+		}
+		child = rawLoadPtr(child, CoroDescriptorScheduleNextOffset)
+	}
+	coroScopeGroupLockExit(record)
+	ret false
+}
+
+// coroDeadlockCheck scans registered descriptors and recursively follows
+// their scope roots. Readiness, diagnostics, backtrace and abort policy remain
+// in Meh with the waiter structures; native code only receives the final bool.
+fn coroDeadlockCheck() bool
+{
+	if coroDetachedCount() != 0 { ret false }
+	parked = false
+	coroDeadlockScopedParked = false
+	for id = regActiveHead; id >= 0; id = rawLoad64(regActiveNext, id * 8)
+	{
+		coro = rawLoadPtr(regSlots, id * 8)
+		if coro == uint(0) { continue }
+		if coroStateGet(coro) == CoroStateParked
+		{
+			parked = true
+			if coroDeadlockReady(coro) { ret false }
+		}
+		root = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+		if root != uint(0) and coroDeadlockScope(root, false) { ret false }
+	}
+	if !parked and !coroDeadlockScopedParked { ret false }
+	eprintln("runtime: deadlock detected, " + coroBlockedCount().str() + " coroutine(s) blocked:")
+	for id = regActiveHead; id >= 0; id = rawLoad64(regActiveNext, id * 8)
+	{
+		coro = rawLoadPtr(regSlots, id * 8)
+		if coro != uint(0) and coroStateGet(coro) == CoroStateParked
+		{
+			coroDeadlockPrint(coro, id.str())
+		}
+		if coro != uint(0)
+		{
+			root = rawLoadPtr(coro, CoroDescriptorScopeRootOffset)
+			if root != uint(0) { _ = coroDeadlockScope(root, true) }
+		}
+	}
+	backtrace()
+	ret true
+}
+
+fn coroDeadlockAbort()
+{
+	if coroDeadlockCheck()
+	{
+		runtimeAbort()
+	}
+}
+
+fn coroDeadlockPotential() bool
+{
+	ret coroBlockedCount() == coroLiveCount() and !coroProgramIsDone()
+}
+
+// Counts are published atomically, but the diagnostic walk still needs the
+// registry lock. Recheck after taking it because a completing sibling may have
+// made progress between the cheap counter test and this slow path.
+fn coroDeadlockSlow()
+{
+	if !coroDeadlockPotential() { ret }
+	coroStateLockEnter()
+	if coroDeadlockPotential() { coroDeadlockAbort() }
+	coroStateLockExit()
+}

@@ -1,0 +1,273 @@
+@mod runtime
+
+mut coroSpawnStatsDirect:uint64 = 0
+mut coroSpawnStatsPacked:uint64 = 0
+
+fn coroAcquire(worker:uint64, fnAddr:uint64, arg:uint64, count:int64,
+	id:int64, metaID:int64, useArena:bool) uint64
+{
+	cacheHit:int64 = 0
+	coro:uint64 = 0
+	if worker != uint(0) and coroPoolWorkerCount(worker) != 0
+	{
+		coro = coroPoolWorkerPop(worker)
+		cacheHit = 1
+	}
+	if coro == uint(0)
+	{
+		if worker != uint(0) { coroPoolGlobalTake(worker, CoroPoolWorkerCacheMax) }
+		if worker != uint(0) and coroPoolWorkerCount(worker) != 0
+		{
+			coro = coroPoolWorkerPop(worker)
+			cacheHit = 1
+		}
+	}
+	if coro == uint(0)
+	{
+		if worker != uint(0)
+		{
+			coro = coroSlabWorkerPop(worker)
+			if coro == uint(0)
+			{
+				_ = coroSlabWorkerRefill(worker, coroSlabWorkerCacheMax)
+				coro = coroSlabWorkerPop(worker)
+			}
+		}
+		if coro == uint(0) { coro = coroSlabTake() }
+		if coro == uint(0) { meh_oom() }
+		rawStore32(coro, CoroDescriptorFromSlabOffset, 1)
+		rawStorePtr(coro, 0, 0)
+	}
+	if runtimeDiagnosticsEnabled and cacheHit != 0 and coroPoolStatsEnabled
+	{
+		coroPoolStatsAdjust(-1)
+	}
+	coroDescriptorPrepare(coro, fnAddr, arg, count, id, metaID, useArena)
+	ret coro
+}
+
+fn coroDiscard(coro:uint64, arenaWorker:uint64, execWorker:uint64,
+	slabWorker:uint64)
+{
+	raceFiberDestroy(coro)
+	exec = rawLoadPtr(coro, 0)
+	if exec != uint(0)
+	{
+		coroReleaseStack(exec, arenaWorker)
+		rawStorePtr(coro, 0, 0)
+		coroExecRelease(execWorker, exec)
+	}
+	coroSecrecyScrubDescriptor(coro)
+	if (rawLoad32(coro, CoroDescriptorFromSlabOffset) & 1) != 0
+	{
+		if slabWorker != uint(0) { coroSlabWorkerPush(slabWorker, coro) }
+		else { coroSlabPut(coro) }
+	}
+	else
+	{
+		rawFree(coro)
+	}
+}
+
+fn coroSpawnAcquire(fnAddr:uint64, argPtr:uint64, n:int64,
+	id:int64, metaID:int64) uint64
+{
+	// Decode only packed spawns. Raw spawns keep their common acquisition
+	// and descriptor preparation unchanged. The callback trails the words;
+	// it does not reduce the four-word inline argument capacity.
+	release:uint64 = 0
+	if n < -2
+	{
+		n = -n - 3
+		release = rawLoadPtr(argPtr, n * 8)
+	}
+	if runtimeDiagnosticsEnabled and coroSpawnStatsPacked != uint(0) { _ = rawAtomicAdd64(coroSpawnStatsPacked, 1) }
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	coro = coroAcquire(pool, fnAddr, argPtr, n, id,
+		metaID, coroUseArena)
+	if release != uint(0)
+	{
+		rawStorePtr(coro, CoroDescriptorCaptureReleaseOffset, release)
+		rawStore32(coro, CoroDescriptorFromSlabOffset,
+			rawLoad32(coro, CoroDescriptorFromSlabOffset) | CoroCapturePendingFlag)
+	}
+	ret coro
+}
+
+fn coroSpawnStatsInit(enabled:bool)
+{
+	if enabled and coroSpawnStatsDirect == uint(0)
+	{
+		coroSpawnStatsDirect = rawAlloc(8)
+		coroSpawnStatsPacked = rawAlloc(8)
+		rawStore64(coroSpawnStatsDirect, 0, 0)
+		rawStore64(coroSpawnStatsPacked, 0, 0)
+	}
+}
+
+fn coroSpawnStatsDirectValue() int64
+{
+	if coroSpawnStatsDirect == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSpawnStatsDirect, 0)
+}
+
+fn coroSpawnStatsPackedValue() int64
+{
+	if coroSpawnStatsPacked == uint(0) { ret 0 }
+	ret rawAtomicAdd64(coroSpawnStatsPacked, 0)
+}
+
+fn coroSpawnAcquireRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64,
+	w2:uint64, w3:uint64, id:int64, metaID:int64) uint64
+{
+	worker = meh_tls_worker_get()
+	pool:uint64 = 0
+	if worker != uint(0) { pool = rawLoadPtr(worker, 8) }
+	coro = coroAcquire(pool, fnAddr, 0, -2, id, metaID,
+		coroUseArena)
+	if n > 0 { rawStore64(coro, CoroDescriptorInlineArgsOffset, w0) }
+	if n > 1 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 8, w1) }
+	if n > 2 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 16, w2) }
+	if n > 3 { rawStore64(coro, CoroDescriptorInlineArgsOffset + 24, w3) }
+	if runtimeDiagnosticsEnabled and coroSpawnStatsDirect != uint(0) { _ = rawAtomicAdd64(coroSpawnStatsDirect, 1) }
+	ret coro
+}
+
+fn spawnRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64) int64
+{
+	// Descriptor/slab and arena work does not touch lifecycle state. Prepare
+	// it before taking the registry lock; the temporary ID keeps cancellation
+	// from observing a descriptor before its registry slot is published.
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+// Five cleanup-free argument words keep the descriptor ABI unchanged. Before
+// its first user instruction, the entry wrapper loads the fifth word from the
+// otherwise-unused embedded channel waiter and clears that borrowed word.
+fn spawnRaw5(fnAddr:uint64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64, w4:uint64) int64
+{
+	coro = coroSpawnAcquireRaw(fnAddr, 4, w0, w1, w2, w3, -1, -1)
+	rawStore64(coro, CoroDescriptorWaiterSlotOffset, w4)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+// Scoped direct spawns retain only descriptor-local lifecycle state. The
+// caller records the returned descriptor pointer in its lexical scope frame.
+fn spawnScopedRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64, w2:uint64,
+	w3:uint64) int64
+{
+	current = coroScopeCurrent()
+	group = coroScopeGroupCurrent(current)
+	if group == uint(0)
+	{
+		ret spawnRaw(fnAddr, n, w0, w1, w2, w3)
+	}
+	discover = coroScopeDiscoveryReserve(current, group)
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroScopeGroupAdd(coro, group)
+	coroCountsDelta(1, 0)
+	if discover
+	{
+		_ = coroScopeDiscoveryPublish(coro)
+	}
+	else
+	{
+		shared = coroEnqueueSpawn(coro)
+		if shared { coroSchedulerWake() }
+	}
+	ret int(coro)
+}
+
+fn spawnDetachedRaw(fnAddr:uint64, n:int64, w0:uint64, w1:uint64,
+	w2:uint64, w3:uint64)
+{
+	coro = coroSpawnAcquireRaw(fnAddr, n, w0, w1, w2, w3, -1, -1)
+	coroStateLockEnter()
+	coroCountsDelta(1, 1)
+	coroStateLockExit()
+	shared = coroEnqueueSpawn(coro)
+	if shared { coroSchedulerWake() }
+}
+
+fn spawn(fnAddr:uint64, argPtr:uint64, n:int64) int64
+{
+	// Keep the internal raw entry point in the runtime closure even when a
+	// programme's coroutine calls are all lowered directly by the compiler.
+	if false { _ = spawnRaw(0, 0, 0, 0, 0, 0); _ = spawnRaw5(0, 0, 0, 0, 0, 0) }
+	// Keep allocation and descriptor preparation outside the lifecycle lock.
+	// The temporary ID prevents cancellation from targeting this descriptor
+	// until its real registry ID has been assigned and registered below.
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroStateLockEnter()
+	id = coroNextID()
+	rawStore64(coro, CoroDescriptorIDOffset, uint(id))
+	coroCountsDelta(1, 0)
+	coroRegister(id, coro)
+	shared = coroEnqueueSpawn(coro)
+	coroStateLockExit()
+	if shared { coroSchedulerWake() }
+	ret id
+}
+
+fn spawnScoped(fnAddr:uint64, argPtr:uint64, n:int64) int64
+{
+	current = coroScopeCurrent()
+	group = coroScopeGroupCurrent(current)
+	if group == uint(0)
+	{
+		ret spawn(fnAddr, argPtr, n)
+	}
+	discover = coroScopeDiscoveryReserve(current, group)
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroScopeGroupAdd(coro, group)
+	coroCountsDelta(1, 0)
+	if discover
+	{
+		_ = coroScopeDiscoveryPublish(coro)
+	}
+	else
+	{
+		shared = coroEnqueueSpawn(coro)
+		if shared { coroSchedulerWake() }
+	}
+	ret int(coro)
+}
+
+// A discarded coroutine handle needs no registry entry or ID. Its owner-local
+// queue can be updated without the worker wait guard; the native helper only
+// takes that lock when it has work to publish or workers to wake.
+fn spawnDetached(fnAddr:uint64, argPtr:uint64, n:int64)
+{
+	// See spawn: this reference keeps the specialised entry point available to
+	// the linker, while the constant branch is removed from generated code.
+	if false { spawnDetachedRaw(0, 0, 0, 0, 0, 0) }
+	// Most detached coroutines never park, so let the native park boundary
+	// reserve wait metadata only when it is actually needed.
+	coro = coroSpawnAcquire(fnAddr, argPtr, n, -1, -1)
+	coroStateLockEnter()
+	coroCountsDelta(1, 1)
+	coroStateLockExit()
+	shared = coroEnqueueSpawn(coro)
+	if shared { coroSchedulerWake() }
+}

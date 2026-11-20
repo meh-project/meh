@@ -1,0 +1,222 @@
+@mod runtime
+
+fn coroWakeTake() uint64
+{
+	coro = pendingWakeHead
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	pendingWakeHead = coroWakeNextGet(coro)
+	coroWakeNextSet(coro, 0)
+	ret coro
+}
+
+fn coroFlushPendingWakes()
+{
+	for
+	{
+		coro = coroWakeTake()
+		if coro == uint(0)
+		{
+			ret
+		}
+		if coroStateGet(coro) == 0
+		{
+			coroEnqueue(coro, true)
+		}
+	}
+}
+
+fn coroWorkerFlushPending()
+{
+	if !coroCountsUseAtomic()
+	{
+		if pendingWakeHint == uint(0) or rawLoad32(pendingWakeHint, 0) == 0 { ret }
+		rawStore32(pendingWakeHint, 0, 0)
+		coroFlushPendingWakes()
+		ret
+	}
+	if !coroWakePendingTake() { ret }
+	coroWakeLockEnter()
+	coroFlushPendingWakes()
+	coroWakeLockExit()
+}
+
+// The native worker holds the lifecycle lock while calling this policy. Native
+// keeps cancellation unlinking and diagnostics; Meh owns the normal park
+// transition and blocked-count update.
+fn coroWorkerPark(coro:uint64) int64
+{
+	// Before concurrent mode is published, only this coroutine can change
+	// the descriptor. Avoid the atomic transition protocol used for a racing
+	// waker on the multi-worker path below.
+	if !coroCountsUseAtomic()
+	{
+		if coroStateGet(coro) != CoroStateParking { ret 0 }
+		if coroWakePendingGet(coro) != 0
+		{
+			coroStateSet(coro, CoroStateRunnable)
+			coroEnqueue(coro, true)
+			ret 0
+		}
+		coroStateSet(coro, CoroStateParked)
+		coroScopeParkLink(coro)
+		coroBlockedDelta(1)
+		ret 1
+	}
+	if rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset), 0, 0) != CoroStateParking
+	{
+		ret 0
+	}
+	// Serialise the Parking→Parked publication with wake.  The waker uses
+	// this lock before changing the state, so it cannot observe a parked
+	// descriptor before its scoped-list links are visible.
+	coroWakeLockEnter()
+	if coroWakePendingGet(coro) != 0
+	{
+		_ = rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset),
+			CoroStateParking, CoroStateRunnable)
+		coroWakeLockExit()
+		coroEnqueue(coro, true)
+		ret 0
+	}
+	if rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset),
+		CoroStateParking, CoroStateParked) != CoroStateParking
+	{
+		coroWakeLockExit()
+		ret 0
+	}
+	coroScopeParkLink(coro)
+	coroBlockedDelta(1)
+	coroWakeLockExit()
+	ret 1
+}
+
+// Native performs only the state transition; Meh owns the wake queue and
+// blocked-count policy while the lifecycle lock is held.
+// The caller holds the wake lock.  Keeping the state transition separate from
+// its bookkeeping lets close broadcast wake every waiter under one lock and
+// apply one pending-hint publication and blocked-count delta at the end.
+fn coroTryWakeLocked(coro:uint64) int64
+{
+	if coro == uint(0)
+	{
+		ret 0
+	}
+	// Before concurrent mode is published, transitions are cooperative on
+	// this thread. Preserve the scalar state protocol for fixed-one and the
+	// pre-pool path; the caller still supplies the deferred batch bookkeeping.
+	if !coroCountsUseAtomic()
+	{
+		if coroStateGet(coro) != CoroStateParked or coroWakePendingGet(coro) != 0
+		{
+			ret 0
+		}
+		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 1)
+		coroStateSet(coro, CoroStateRunnable)
+		if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+		{
+			coroScopeParkUnlink(coro)
+		}
+		coroWakePush(coro)
+		ret 2
+	}
+	result = coroTryWakeState(coro)
+	if result == 2
+	{
+		coroScopeParkUnlink(coro)
+		coroWakePush(coro)
+	}
+	ret result
+}
+
+fn coroTryWake(coro:uint64) int64
+{
+	coroWakeLockEnter()
+	result = coroTryWakeLocked(coro)
+	if result == 2
+	{
+		coroWakePendingSet()
+		coroBlockedDelta(-1)
+	}
+	coroWakeLockExit()
+	if runtimeDiagnosticsEnabled and result != 0 and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(3, coro, uint(result)) }
+	ret result
+}
+
+// The waiter list is already linked under the lifecycle lock by the calling
+// policy.
+// Keep metadata and state transitions in Meh, then hand only the final park
+// boundary to the native context-switch implementation.
+fn coroPark(coro:uint64, kind:int64, object:uint64, cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	coroStateLockExit()
+	meh_coro_park_context(coro)
+}
+
+// Channel and select parking release their object locks at the same point at
+// which ordinary parking releases the scheduler coordination lock. The
+// waiter is fully published before either lock is dropped, so a concurrent
+// sender, receiver or select can wake it without touching scheduler state.
+fn coroParkChannel(coro:uint64, kind:int64, channel:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, channel, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	chanUnlock(channel)
+	meh_coro_park_context(coro)
+}
+
+fn coroParkChannels(coro:uint64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	chanSelectUnlockAll(cases, count)
+	meh_coro_park_context(coro)
+}
+
+fn coroParkWaitObject(coro:uint64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64)
+{
+	metaID = rawLoad64(coro, CoroDescriptorMetaIDOffset)
+	coroPreparePark(coro, metaID, kind, object, cases, count, waiter)
+	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(2, coro, uint(kind)) }
+	waitObjectUnlock(object)
+	meh_coro_park_context(coro)
+}
+
+fn coroPreparePark(coro:uint64, metaID:int64, kind:int64, object:uint64,
+	cases:uint64, count:int64, waiter:uint64) int64
+{
+	channel = uint(0)
+	if kind >= 1 and kind <= 3 { channel = object }
+	rawStore64(coro, CoroDescriptorMetaIDOffset, uint(-1))
+	rawStore64(coro, CoroDescriptorParkKindOffset, kind)
+	rawStore64(coro, CoroDescriptorParkChannelOffset, channel)
+	rawStore64(coro, CoroDescriptorParkObjectOffset, object)
+	rawStore64(coro, CoroDescriptorParkCasesOffset, cases)
+	rawStore64(coro, CoroDescriptorParkCountOffset, count)
+	rawStore64(coro, CoroDescriptorParkWaiterOffset, waiter)
+	rawStore32(coro, CoroDescriptorStateOffset, CoroStateParking)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 0)
+	ret metaID
+}
+
+// Keep a polling coroutine runnable while handing its worker back to the
+// scheduler. The pending wake makes the ordinary park transition requeue it.
+fn coroPollingYield() bool
+{
+	coro = meh_tls_coro_get()
+	if coro == uint(0) { ret false }
+	_ = coroPreparePark(coro, rawLoad64(coro, CoroDescriptorMetaIDOffset), 0, 0, 0, 0, 0)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 1)
+	meh_coro_park_context(coro)
+	ret true
+}

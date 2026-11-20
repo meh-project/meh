@@ -13,15 +13,17 @@ fail()
 }
 
 [ -x "$compiler" ] || fail "stage2 compiler not found: $compiler"
+timeout=$(command -v gtimeout || command -v timeout)
 
 run_fixture()
 {
 	fixture=$1
 	pattern=$2
-	if env -u MEH_RUNTIME -u MEH_RUNTIME_LIB  \
-		MEH_CACHE_DIR="$tmp/cache-$fixture" \
-		perl -e 'alarm 20; exec @ARGV' "$compiler" run \
-			"$root/tests/concurrency/$fixture.meh" >"$tmp/$fixture.out" 2>&1
+	binary="$tmp/$fixture"
+	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB MEH_CACHE_DIR="$tmp/cache" \
+		"$compiler" build "$root/tests/concurrency/$fixture.meh" \
+		--stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$binary"
+	if MEHPROCS=2 "$timeout" 20 "$binary" >"$tmp/$fixture.out" 2>&1
 	then
 		cat "$tmp/$fixture.out" >&2
 		fail "$fixture unexpectedly completed"

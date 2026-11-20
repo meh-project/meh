@@ -6,7 +6,7 @@ stdlib=${2:?usage: timing_policy_test.sh COMPILER FROZEN_STDLIB [CACHE_DIR]}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 timeout=$(command -v gtimeout || command -v timeout)
-tmp=$(mktemp -d /tmp/meh-timing-policy.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-timing-policy.XXXXXX")
 cache=${3:-"$tmp/cache"}
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Timing policy artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
@@ -24,7 +24,10 @@ def extract(source, name, indent='')
  end
  result.join
 end
-source = File.read("#{stdlib}/runtime/coro.meh")
+source = %w[coro coro_registry coro_cancel coro_benchmark].map do |name|
+ path = "#{stdlib}/runtime/#{name}.meh"
+ File.read(path) if File.file?(path)
+end.compact.join("\n")
 names = %w[joinTimeout cancelTimeout RuntimeBenchmarkPoolStart RuntimeBenchmarkPoolWake runtimeMonotonic coroStateLockEnter coroStateLockExit rawLoad64 rawLoadPtr raceAcquire coroPollingYield sleep cancel coroBenchmarkInit coroConfiguredWorkerTotal meh_sched_ensure_workers rawAtomicAdd64 meh_sched_lock meh_sched_unlock rawStore64 meh_sched_broadcast eprintln regCap joinCompleted regSlots coroBenchmarkReady coroBenchmarkIdle coroBenchmarkWakeGeneration coroBenchmarkWakeAcknowledged coroWorkerThreadCount]
 renames = names.to_h { |name| [name,'timing' + name[0].upcase + name[1..]] }
 body = names.first(4).map { |name| extract(source,name) }.join("\n")

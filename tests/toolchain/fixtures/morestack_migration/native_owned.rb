@@ -15,7 +15,8 @@ names=%w[MehRuntimeAmd64CallbackFrames retain release classAlloc listNew listGro
 # copies in this allocating/callback module would register their own chain.
 names -= %w[coroRootsPush coroRootsPop]
 if %w[boxed collections].include?(extra)
- files += File.read("#{stdlib}/runtime/coro.meh")
+ path = "#{stdlib}/runtime/any_box.meh"
+ files += File.read(File.file?(path) ? path : "#{stdlib}/runtime/coro.meh")
  names += %w[anyBoxAlloc anyBoxPayload anyBoxRelease anyBoxTeardownFinish]
 end
 names << 'strConcat' unless extra.nil?

@@ -1,0 +1,226 @@
+@mod runtime
+
+mut regSlots:uint64 = 0
+mut regCap:int64 = 0
+mut joinHeads:uint64 = 0
+mut joinTargets:uint64 = 0
+mut joinCompleted:uint64 = 0
+mut cancelRequested:uint64 = 0
+mut regActivePrev:uint64 = 0
+mut regActiveNext:uint64 = 0
+mut regActiveHead:int64 = -1
+
+const coroJoinCycleMessage:string = "runtime: cyclic coroutine join rejected"
+
+// ID 1 belongs to the native startup coroutine.
+mut nextID:int64 = 2
+
+fn coroNextID() int64
+{
+	id = nextID
+	nextID = nextID + 1
+	ret id
+}
+
+fn regGrow(need:int64)
+{
+	cap = regCap
+	newCap = 256
+	if cap > 0
+	{
+		newCap = cap * 2
+	}
+	for newCap < need
+	{
+		newCap = newCap * 2
+	}
+	next = rawAlloc(newCap * 8)
+	nextJoins = rawAlloc(newCap * 8)
+	nextTargets = rawAlloc(newCap * 8)
+	nextDone = rawAlloc(newCap * 8)
+	nextCancel = rawAlloc(newCap * 8)
+	nextPrev = rawAlloc(newCap * 8)
+	nextActive = rawAlloc(newCap * 8)
+	for i = 0; i < newCap; i += 1
+	{
+		rawStorePtr(next, i * 8, uint(0))
+		rawStorePtr(nextJoins, i * 8, uint(0))
+		rawStore64(nextTargets, i * 8, -1)
+		rawStore64(nextDone, i * 8, 0)
+		rawStore64(nextCancel, i * 8, 0)
+		rawStore64(nextPrev, i * 8, -1)
+		rawStore64(nextActive, i * 8, -1)
+	}
+	for i = 0; i < cap; i += 1
+	{
+		v = rawLoadPtr(regSlots, i * 8)
+		rawStorePtr(next, i * 8, v)
+		rawStorePtr(nextJoins, i * 8, rawLoadPtr(joinHeads, i * 8))
+		rawStore64(nextTargets, i * 8, rawLoad64(joinTargets, i * 8))
+		rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8))
+		rawStore64(nextCancel, i * 8, rawLoad64(cancelRequested, i * 8))
+		rawStore64(nextPrev, i * 8, rawLoad64(regActivePrev, i * 8))
+		rawStore64(nextActive, i * 8, rawLoad64(regActiveNext, i * 8))
+	}
+	if regSlots != uint(0)
+	{
+		rawFree(regSlots)
+		rawFree(joinHeads)
+		rawFree(joinTargets)
+		rawFree(joinCompleted)
+		rawFree(cancelRequested)
+		rawFree(regActivePrev)
+		rawFree(regActiveNext)
+	}
+	regSlots = next
+	joinHeads = nextJoins
+	joinTargets = nextTargets
+	joinCompleted = nextDone
+	cancelRequested = nextCancel
+	regActivePrev = nextPrev
+	regActiveNext = nextActive
+	regCap = newCap
+}
+
+fn regSet(id:int64, coro:uint64)
+{
+	if id >= regCap
+	{
+		regGrow(id + 1)
+	}
+	rawStorePtr(regSlots, id * 8, coro)
+	previous = regActiveHead
+	rawStore64(regActivePrev, id * 8, -1)
+	rawStore64(regActiveNext, id * 8, previous)
+	if previous >= 0
+	{
+		rawStore64(regActivePrev, previous * 8, id)
+	}
+	regActiveHead = id
+}
+
+// Called by native startup and spawn paths while the lifecycle lock is held.
+fn coroRegister(id:int64, coro:uint64)
+{
+	if id < 0
+	{
+		ret
+	}
+	regSet(id, coro)
+	rawStorePtr(joinHeads, id * 8, uint(0))
+	rawStore64(joinTargets, id * 8, -1)
+	rawStore64(joinCompleted, id * 8, 0)
+	rawStore64(cancelRequested, id * 8, 0)
+}
+
+fn coroLookup(id:int64) uint64
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(regSlots, id * 8)
+}
+
+fn coroUnregister(id:int64)
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret
+	}
+	rawStorePtr(regSlots, id * 8, uint(0))
+	rawStore64(joinTargets, id * 8, -1)
+	previous = rawLoad64(regActivePrev, id * 8)
+	next = rawLoad64(regActiveNext, id * 8)
+	if previous < 0
+	{
+		regActiveHead = next
+	}
+	else
+	{
+		rawStore64(regActiveNext, previous * 8, next)
+	}
+	if next >= 0
+	{
+		rawStore64(regActivePrev, next * 8, previous)
+	}
+	rawStore64(regActivePrev, id * 8, -1)
+	rawStore64(regActiveNext, id * 8, -1)
+}
+
+fn coroRegistryCap() int64
+{
+	ret regCap
+}
+
+fn coroRegistrySlot(id:int64) uint64
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(regSlots, id * 8)
+}
+
+fn join(id:int64)
+{
+	coroStateLockEnter()
+	if id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0
+	{
+		if id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
+		coroStateLockExit()
+		ret
+	}
+	target = rawLoadPtr(regSlots, id * 8)
+	if target == uint(0)
+	{
+		coroStateLockExit()
+		ret
+	}
+	coro = meh_tls_coro_get()
+	currentID = rawLoad64(coro, CoroDescriptorIDOffset)
+	probe = id
+	steps = 0
+	for probe >= 0 and probe < regCap and steps < regCap
+	{
+		if probe == currentID
+		{
+			eprintln(coroJoinCycleMessage)
+			coroStateLockExit()
+			ret
+		}
+		probe = rawLoad64(joinTargets, probe * 8)
+		steps += 1
+	}
+	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, id) }
+	node = waitNodeNew(coro)
+	slot = joinHeads + uint(id * 8)
+	rawStorePtr(node, 8, rawLoadPtr(slot, 0))
+	rawStorePtr(slot, 0, node)
+	// Count 1 distinguishes a registered ID from a scoped record (count 0).
+	// Registry storage may move while this coroutine is suspended.
+	coroPark(coro, 4, uint(id), 0, 1, node)
+	coroStateLockEnter()
+	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, -1) }
+	waitNodeFinishSlot(joinHeads + uint(id * 8), node)
+	raceAcquire(joinCompleted + uint(id * 8))
+	coroStateLockExit()
+}
+
+// A bounded wait must let runnable children progress on the same worker.
+// Calls outside a coroutine retain the ordinary OS polling delay.
+fn joinTimeout(id:int64, timeout:int64) bool
+{
+	if timeout < 0 { ret false }
+	started = runtimeMonotonic()
+	for
+	{
+		coroStateLockEnter()
+		done = id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0 or rawLoadPtr(regSlots, id * 8) == uint(0)
+		if done and id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
+		coroStateLockExit()
+		if done { ret true }
+		if timeout == 0 or (runtimeMonotonic() - started) / uint(1000000) >= uint(timeout) { ret false }
+		if !coroPollingYield() { sleep(1) }
+	}
+}

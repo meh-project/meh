@@ -1,0 +1,192 @@
+@mod runtime
+
+fn coroCancelMark(coro:uint64)
+{
+	if coro == uint(0) { ret }
+	address = coro + uint(CoroDescriptorFromSlabOffset)
+	for
+	{
+		flags = rawAtomicLoad32(address)
+		if (flags & CoroCancelRequestedFlag) != 0 { ret }
+		if rawAtomicCAS32(address, flags, flags | CoroCancelRequestedFlag) == flags
+		{
+			ret
+		}
+	}
+}
+
+fn coroCancel(id:int64, target:uint64)
+{
+	if id >= 0 and id < regCap and cancelRequested != uint(0)
+	{
+		coroCancelMark(target)
+		rawStore64(cancelRequested, id * 8, 1)
+	}
+}
+
+fn coroCancelled(id:int64) bool
+{
+	if id >= 0 and id < regCap and cancelRequested != uint(0)
+	{
+		ret rawLoad64(cancelRequested, id * 8) != 0
+	}
+	ret false
+}
+
+fn coroCancelComplete(coro:uint64)
+{
+	// Completion joins the abandoned frame even when it has no destructors.
+	if coroRaceEnabled { raceAcquire(coro + uint(CoroDescriptorStateOffset)) }
+	if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+	{
+		coroScopeGroupFinish(coro, true)
+	}
+	else
+	{
+		coroFinish(rawLoad64(coro, CoroDescriptorIDOffset),
+			rawLoad64(coro, CoroDescriptorMetaIDOffset))
+	}
+	owned = rawLoadPtr(coro, CoroDescriptorOwnedArgumentOffset)
+	if owned != uint(0)
+	{
+		rawFree(owned)
+		rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
+	}
+}
+
+// Keep descriptors with user destruction callbacks pinned until cleanup has
+// returned. Done prevents wakes and repeated cancellation from scheduling the
+// abandoned frame; join completion is published only after the callbacks run.
+fn coroCancelPrepareComplete(coro:uint64) bool
+{
+	if coroCapturePending(coro) or coroChannelHasReleases(coro)
+	{
+		coroStateSet(coro, CoroStateDone)
+		ret true
+	}
+	coroChannelCancel(coro)
+	coroCancelComplete(coro)
+	ret false
+}
+
+fn coroCancelCleanup(coro:uint64)
+{
+	// The parked coroutine published the frame before it stopped executing.
+	// Scheduler fibre switches deliberately provide no implicit race ordering.
+	raceAcquire(coro + uint(CoroDescriptorStateOffset))
+	if coroCapturePending(coro)
+	{
+		// No entry ran to acquire the spawn edge. Claim ownership before a
+		// destructor can park or re-enter cancellation.
+		if coroRaceEnabled { raceCoroutineStart(coro) }
+		release = rawLoadPtr(coro, CoroDescriptorCaptureReleaseOffset)
+		argument = rawLoadPtr(coro, CoroDescriptorArgumentOffset)
+		address = coro + uint(CoroDescriptorFromSlabOffset)
+		for
+		{
+			flags = rawAtomicLoad32(address)
+			if rawAtomicCAS32(address, flags, flags & ~CoroCapturePendingFlag) == flags { break }
+		}
+		rawStorePtr(coro, CoroDescriptorCaptureReleaseOffset, 0)
+		rawCallFn(release, argument)
+	}
+	coroChannelCancel(coro)
+	coroStateLockEnter()
+	coroCancelComplete(coro)
+	coroWorkerRecycle(meh_tls_worker_get(), coro)
+	coroStateLockExit()
+}
+
+interface CoroCancellationCleanup { fn invoke() }
+
+class CoroCancellationCleanupJob
+{
+	target:uint64
+
+	fn init(target:uint64) { self.target = target }
+
+	fn invoke() { coroCancelCleanup(self.target) }
+}
+
+// Destructors may themselves park or re-enter cancellation. A private detached
+// task gives them an ordinary execution context without blocking cancel's
+// caller or running arbitrary defers from the abandoned coroutine frames.
+fn coroCancelScheduleCleanup(coro:uint64)
+{
+	callback:CoroCancellationCleanup = new CoroCancellationCleanupJob(coro)
+	// Interfaces are [object, method table]; entry 1 invokes the method and
+	// consumes one retained receiver reference. Transfer that reference to an
+	// ID-less task, so cancel cannot abandon cleanup.
+	value = rawAlloc(16)
+	rawStorePtr(value, 0, 0)
+	rawStorePtr(value, 8, 0)
+	rawStore(value, uint(0), callback)
+	argument = rawLoadPtr(value, 0)
+	entry = rawLoadPtr(rawLoadPtr(value, 8), 8)
+	rawFree(value)
+	spawnDetached(entry, argument, -1)
+}
+
+fn coroCancelUnregister(coro:uint64)
+{
+	kind = rawLoad64(coro, CoroDescriptorParkKindOffset)
+	channel = rawLoad64(coro, CoroDescriptorParkChannelOffset)
+	object = rawLoad64(coro, CoroDescriptorParkObjectOffset)
+	cases = rawLoad64(coro, CoroDescriptorParkCasesOffset)
+	count = rawLoad64(coro, CoroDescriptorParkCountOffset)
+	waiter = rawLoad64(coro, CoroDescriptorParkWaiterOffset)
+	if kind == 1 or kind == 2
+	{
+		chanCancelWait(coro, uint(waiter), kind, uint(channel), uint(object), count)
+	}
+	else if kind == 3
+	{
+		chanCancelWait(coro, uint(waiter), kind, 0, uint(cases), count)
+	}
+	else if kind == 4 and count == 1
+	{
+		// Registered joins retain an ID, never an address into the growable
+		// registry. The lifecycle lock protects resolution and unlinking.
+		waitCancel(kind, joinHeads + uint(object * 8), uint(waiter))
+	}
+	else if kind == 4 and rawLoadPtr(coro, CoroDescriptorScopeRootOffset) == uint(object)
+	{
+		coroScopeWaitCancel(coro, uint(object), uint(waiter))
+	}
+	else if kind >= 4 and kind <= 6
+	{
+		waitCancel(kind, uint(object), uint(waiter))
+	}
+	coroScopeOwnerCancel(coro)
+}
+
+fn cancel(id:int64)
+{
+	// Cancellation policy runs under the lifecycle lock. Parked coroutines are
+	// unlinked immediately; user destruction runs separately before recycling.
+	// Runnable and running coroutines observe requests at a scheduler boundary.
+	coroStateLockEnter()
+	target = coroLookup(id)
+	if target == uint(0)
+	{
+		coroStateLockExit()
+		ret
+	}
+	coroCancel(id, target)
+	cleanup = false
+	if coroStateGet(target) == CoroStateParked
+	{
+		coroBlockedDelta(-1)
+		coroStateSet(target, CoroStateRunnable)
+		worker = meh_tls_worker_get()
+		cleanup = coroWorkerCancelRecycle(worker, target)
+	}
+	coroStateLockExit()
+	if cleanup { coroCancelScheduleCleanup(target) }
+}
+
+fn cancelTimeout(id:int64, timeout:int64) bool
+{
+	cancel(id)
+	ret joinTimeout(id, timeout)
+}

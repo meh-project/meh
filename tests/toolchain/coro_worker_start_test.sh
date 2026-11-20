@@ -25,15 +25,20 @@ cp "$root/tests/toolchain/fixtures/coro_worker_start/main.meh" "$tmp/input/main.
 cp "$root/tests/toolchain/fixtures/coro_worker_start/native.c" "$tmp/input/coro_worker_start/native.c"
 # Replace only the unsupported benchmark identity hook in the private copy.
 # The production lock helpers and worker creation remain intact.
-perl -0777 - "$tmp/stdlib/runtime/coro.meh" "$root/tests/toolchain/fixtures/coro_worker_start/probe.meh" <<'PERL'
+runtime_source="$tmp/stdlib/runtime/coro.meh"
+benchmark_source="$tmp/stdlib/runtime/coro_benchmark.meh"
+if [[ ! -f $benchmark_source ]]; then benchmark_source="$runtime_source"; fi
+perl -0777 - "$benchmark_source" "$root/tests/toolchain/fixtures/coro_worker_start/probe.meh" <<'PERL'
 use strict; use warnings;
 my ($path, $probe_path) = @ARGV;
 open my $in, '<', $path or die $!; local $/; my $source = <$in>; close $in;
 open my $probe, '<', $probe_path or die $!; my $body = <$probe>; close $probe;
 $source =~ s/^fn RuntimeBenchmarkWorkerIdentity\(\) int64\n\{.*?^\}/$body/ms == 1 or die "identity hook changed\n";
-$source =~ s/^(\t\tcoroWorkerThreadCount = coroWorkerThreadCount \+ 1\n)/\t\tmeh_startup_probe_creator_wait(i)\n$1/m == 1 or die "worker count publication changed\n";
 open my $out, '>', $path or die $!; print {$out} $source; close $out or die $!;
 PERL
+perl -0777 -i -pe '
+	s/^(\t\tcoroWorkerThreadCount = coroWorkerThreadCount \+ 1\n)/\t\tmeh_startup_probe_creator_wait(i)\n$1/m == 1 or die "worker count publication changed\n";
+' "$runtime_source"
 cat > "$tmp/stdlib/runtime/coro_startup_probe.meh" <<'MEH'
 @mod runtime
 extern fn meh_startup_probe_creator_wait(index:int64)
@@ -72,7 +77,12 @@ for backend in native llvm; do
 	run "$backend-fixed-one" 1 0
 	echo "worker startup locks: $backend dynamic and fixed-one passed"
 done
-cp "$tmp/stdlib/runtime/coro.meh" "$tmp/positive-coro.meh"
+guard_sources=("$runtime_source")
+for name in coro_wait coro_discovery; do
+	if [[ -f $tmp/stdlib/runtime/$name.meh ]]; then
+		guard_sources+=("$tmp/stdlib/runtime/$name.meh")
+	fi
+done
 channel_sources=("$tmp/stdlib/runtime/chan.meh")
 if [[ -f $tmp/stdlib/runtime/chan_select_order.meh ]]; then
 	channel_sources+=("$tmp/stdlib/runtime/chan_select_order.meh")
@@ -85,9 +95,9 @@ if [[ ! -f $scope_source ]]; then scope_source="$tmp/stdlib/runtime/coro.meh"; f
 # Restore the former guards only in the disposable library. The same probe
 # must now observe the startup bug, proving it distinguishes the old policy.
 perl -0777 -i -pe '
-	$n = s/if !coroCountsUseAtomic\(\)/if coroFixedWorkerTotal == 1 or coroWorkerThreadCount == 0/g;
-	$n == 8 or die "scalar guard anchors changed\n";
-' "$tmp/stdlib/runtime/coro.meh"
+	$total += s/if !coroCountsUseAtomic\(\)/if coroFixedWorkerTotal == 1 or coroWorkerThreadCount == 0/g;
+	END { $total == 8 or die "scalar guard anchors changed\n"; }
+' "${guard_sources[@]}"
 perl -0777 -i -pe '
 	$n = s/(fn coroScopeGroupLock(?:Enter|Exit)\([^}]+)if coroCountsUseAtomic\(\)/${1}if coroFixedWorkerTotal != 1 and coroWorkerThreadCount != 0/g;
 	$n == 2 or die "scope guard anchors changed\n";
@@ -100,7 +110,9 @@ build native negative-control
 run negative-control 2 0
 echo 'worker startup locks: former guards reproduce mask 0'
 # Creation failures use a separate private source without the creator barrier.
-cp "$stdlib/runtime/coro.meh" "$tmp/stdlib/runtime/coro.meh"
+for source in "${guard_sources[@]}" "$benchmark_source"; do
+	cp "$stdlib/runtime/${source##*/}" "$source"
+done
 if [[ ${scope_source##*/} == coro_scope.meh ]]; then
 	cp "$stdlib/runtime/coro_scope.meh" "$scope_source"
 fi
@@ -109,15 +121,17 @@ for source in "${channel_sources[@]}"; do
 done
 cp "$root/tests/toolchain/fixtures/coro_worker_start/failure-main.meh" "$tmp/input/main.meh"
 cp "$root/tests/toolchain/fixtures/coro_worker_start/failure-runtime.meh" "$tmp/stdlib/runtime/coro_startup_probe.meh"
-perl -0777 - "$tmp/stdlib/runtime/coro.meh" "$root/tests/toolchain/fixtures/coro_worker_start/failure-pool.meh" <<'PERL'
+perl -0777 - "$benchmark_source" "$root/tests/toolchain/fixtures/coro_worker_start/failure-pool.meh" <<'PERL'
 use strict; use warnings;
 my ($path, $probe_path) = @ARGV;
 open my $in, '<', $path or die $!; local $/; my $source = <$in>; close $in;
 open my $probe, '<', $probe_path or die $!; my $body = <$probe>; close $probe;
 $source =~ s/^fn RuntimeBenchmarkPoolStart\(\) int64\n\{.*?^\}/$body/ms == 1 or die "pool hook changed\n";
-$source =~ s/if meh_native_thread_create\(thread, 0, entry, uint\(i \+ 1\)\)/if probeThreadCreate(thread, 0, entry, uint(i + 1))/ == 1 or die "creation call changed\n";
 open my $out, '>', $path or die $!; print {$out} $source; close $out or die $!;
 PERL
+perl -0777 -i -pe '
+	s/if meh_native_thread_create\(thread, 0, entry, uint\(i \+ 1\)\)/if probeThreadCreate(thread, 0, entry, uint(i + 1))/ == 1 or die "creation call changed\n";
+' "$runtime_source"
 for backend in native llvm; do
 	build "$backend" "$backend-failure"
 	for workers in 2 4 10; do
