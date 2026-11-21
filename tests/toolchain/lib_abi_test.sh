@@ -678,8 +678,10 @@ if [ "$field" = requiresRuntimeAbi ]; then old=$runtime_abi; fi
 }
 
 rewrite_contract sharedAbi 8 "$tmp/bad-shared-abi"
-rewrite_contract requiresRuntimeAbi 5 "$tmp/bad-runtime-abi"
-rewrite_contract requiresRuntimeAbi 3 "$tmp/old-runtime-abi"
+future_runtime_abi=$((runtime_abi + 1))
+old_runtime_abi=$((runtime_abi - 1))
+rewrite_contract requiresRuntimeAbi "$future_runtime_abi" "$tmp/bad-runtime-abi"
+rewrite_contract requiresRuntimeAbi "$old_runtime_abi" "$tmp/old-runtime-abi"
 sed 's/"target":"./"target":"z/' "$tmp/contract.json" >"$tmp/target.json"
 [ "$(wc -c <"$tmp/target.json")" = "$(wc -c <"$tmp/contract.json")" ] || fail "rewritten target contract changed size"
 "$llvm_objcopy" --update-section "$abi_section=$tmp/target.json" "$lib" "$tmp/bad-target" || fail "could not rewrite target contract"
@@ -688,8 +690,8 @@ for kind in shared runtime old-runtime target
 do
 	case "$kind" in
 	shared) library='../bad-shared-abi'; pattern='needs shared ABI 8' ;;
-	runtime) library='../bad-runtime-abi'; pattern='needs runtime ABI 5' ;;
-	old-runtime) library='../old-runtime-abi'; pattern='needs runtime ABI 3' ;;
+	runtime) library='../bad-runtime-abi'; pattern="needs runtime ABI $future_runtime_abi" ;;
+	old-runtime) library='../old-runtime-abi'; pattern="needs runtime ABI $old_runtime_abi" ;;
 	target) library='../bad-target'; pattern="targets 'z" ;;
 	esac
 	cat >"$invalid/$kind.meh" <<EOF

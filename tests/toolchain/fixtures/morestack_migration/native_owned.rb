@@ -34,7 +34,12 @@ if extra == 'buffers'
  files += File.read("#{stdlib}/runtime/buffer.meh")
  names += %w[bufferNew bufferFree bufferReset bufferLen bufferCap bufferReserve bufferAppend bufferAppendByte bufferFreeze]
 end
-collection_names=%w[hashBytes mapHash mapKeysEqual mapGrow mapNew mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapFree mapTeardownRun mapTeardownFinish mapTeardown setHash setKeysEqual setGrow setNew setAdd setHas setDelete setLen setIter setRetain setRelease setFree]
+collection_names=%w[
+ hashBytes mapHash mapKeysEqual mapGrow mapNew mapPrepareWrite mapWriteIndex mapWriteCell
+ mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapFree
+ mapTeardownRun mapTeardownFree mapTeardownFinish mapDetachCells mapCopyDetachedCell mapDropDetachedCells mapTeardown
+ setHash setKeysEqual setGrow setNew setAdd setHas setDelete setLen setIter setRetain setRelease setFree
+]
 collection_bridges=%w[mapNew mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapTeardownFinish setNew setAdd setHas setDelete setLen setIter setRetain setRelease]
 if extra == 'collections'
  files += File.read("#{stdlib}/runtime/maps.meh") + File.read("#{stdlib}/runtime/sets.meh")
