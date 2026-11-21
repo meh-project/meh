@@ -47,17 +47,18 @@ compact unwind and DWARF frames. On both architectures, pure Meh builds using
 SDK data.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
-external. Runtime and foreign assembly assets use the selected C driver
-in assembler-only mode. Native mixed builds can use Apple Clang or Homebrew
-Clang on macOS and GCC or Clang on Linux.
+external. On macOS ARM64, pure Meh builds using the bare selector assemble
+runtime and standalone assembly sources in process. Native mixed builds can
+use Apple Clang or Homebrew Clang on macOS and GCC or Clang on Linux.
 Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
 and on ARM64 FreeBSD and Ennui.
 Hosted Linux and FreeBSD builds use target C and linker tools to assemble
 runtime assets and link ELF images. The linker also handles default stripping.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and
-zero-fill storage. Full hosted ELF linking and runtime assembly still need
-platform tools.
+zero-fill storage. On Linux ARM64, `--runtime none --linker=mld` also supports
+standalone assembly inputs in stripped executables. Hosted ELF links still
+use platform tools.
 Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
 for code generation through LLVM, including when a requested option is
 unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
@@ -242,8 +243,9 @@ compiler and link driver.
 
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
-The exact bare `--linker=mld` selector enables in-process linking for native macOS builds;
-an explicit executable path, including a path to `mld`, remains an external
+The exact bare `--linker=mld` selector enables in-process linking for native
+macOS builds and stripped runtime-free Linux ARM64 executables.
+An explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External
 linker paths are passed explicitly to the link driver; a failed selection never
