@@ -105,8 +105,10 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = embed_assets ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for symbol in 'mehfn\.embedRegister' 'mehfn\.runtimeEmbedExists' 'mehfn\.runtimeEmbedIsdir' 'meh\.amd64\.embed\.read' 'meh\.amd64\.embed\.readdir'; do
-			grep -q "UND[[:space:]]*$symbol\$" "$work/symbols"
+		grep -q 'UND[[:space:]]*mehfn\.embedRegister$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.embed\.read$' "$work/symbols"
+		for operation in runtimeEmbedExists runtimeEmbedIsdir runtimeEmbedReaddir; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
 	if [ "$fixture" = synchronous_runtime ]; then
@@ -144,6 +146,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		grep -q 'UND[[:space:]]*mehfn\.syscallNetConnectUnix$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallNetAddress$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallRemovePath$' "$work/symbols"
 	fi
 	if [ "$fixture" = process_calls ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
