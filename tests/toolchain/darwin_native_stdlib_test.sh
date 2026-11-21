@@ -87,7 +87,7 @@ if ! MEH_NATIVE_STD_CHECK=present MEH_LEAK=1 "$timeout" -k 5 30 "$probe" > "$tmp
 fi
 cmp "$tmp/probe.expected" "$tmp/probe.stdout"
 cmp "$tmp/leak.expected" "$tmp/probe.stderr"
-for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes coroutine_identity_lifetimes coroutine_string_operand_lifetimes coroutine_any_map_read_lifetimes coroutine_map_read_lifetimes coroutine_nested_read_lifetimes coroutine_format_lifetimes coroutine_callable_list_lifetimes coroutine_global_lifetimes coroutine_byte_string_lifetimes coroutine_record_list_lifetimes coroutine_buffer_field_lifetimes coroutine_string_range_lifetimes coroutine_computed_mutation coroutine_literal_record_lifetimes coroutine_field_conversion_lifetimes; do
+for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes coroutine_identity_lifetimes coroutine_string_operand_lifetimes coroutine_any_map_read_lifetimes coroutine_map_read_lifetimes coroutine_nested_read_lifetimes coroutine_format_lifetimes coroutine_callable_list_lifetimes coroutine_global_lifetimes coroutine_byte_string_lifetimes coroutine_record_list_lifetimes coroutine_buffer_field_lifetimes coroutine_string_range_lifetimes coroutine_computed_mutation coroutine_literal_record_lifetimes coroutine_field_conversion_lifetimes coroutine_append_lifetimes; do
 	if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache" "$compiler" build \
 		"$root/tests/toolchain/fixtures/$lifetime/main.meh" --stdlib "$stdlib" \
 		--runtime full --static-stdlib --static-runtime --strip never -o "$tmp/$lifetime" > "$tmp/$lifetime.log" 2>&1; then
