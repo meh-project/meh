@@ -1,0 +1,151 @@
+@mod nativeasm
+@inc arm64
+@inc arm64obj
+@inc elfobj
+
+class armCFI
+{
+	line:int64
+	start:string
+	end:string
+	startPosition:int64
+	position:int64
+	offset:int64
+	instructions:[]byte
+
+	fn init() { self.instructions = new([]byte) }
+}
+
+fn dwarfUnsigned(data:[]byte, value:int64)
+{
+	for value >= 128
+	{
+		append(data, byte((value & 127) | 128))
+		value >>= 7
+	}
+	append(data, byte(value))
+}
+
+fn dwarfRegister(s:string) int64, error
+{
+	if s == "sp" { ret 31, nil }
+	if s == "lr" { ret 30, nil }
+	if s == "fp" { ret 29, nil }
+	if len(s) > 1 and (s[0] == 119 or s[0] == 120) { s = after(s, 1) }
+	ret directiveInteger(s, 0, 31)
+}
+
+extend class armSource
+{
+	fn cfi(name:string, parts:[]string) error
+	{
+		if name == ".cfi_startproc"
+		{
+			if len(parts) != 0 or self.frame != nil or !self.executable() { ret error("invalid .cfi_startproc") }
+			label = "Lmeh.asm.cfi.start." + len(self.frames).str()
+			e = self.define(label); if e != nil { ret e }
+			self.frame = new armCFI; self.frame.line = self.line; self.frame.start = label
+			self.frame.startPosition = self.section.position; self.frame.position = self.section.position
+			ret nil
+		}
+		frame = self.frame
+		if frame == nil { ret error("CFI directive outside a procedure") }
+		if name == ".cfi_endproc"
+		{
+			if len(parts) != 0 or self.section.position <= frame.startPosition { ret error("invalid .cfi_endproc") }
+			frame.end = "Lmeh.asm.cfi.end." + len(self.frames).str()
+			e = self.define(frame.end); if e != nil { ret e }
+			append(self.frames, frame); self.frame = nil
+			ret nil
+		}
+		data = frame.instructions
+		advance = self.section.position - frame.position
+		if advance > 0
+		{
+			if advance < 64 { append(data, byte(64 | advance)) }
+			else
+			{
+				append(data, byte(4))
+				for b = integerBytes(uint64(advance), 4) { append(data, b) }
+			}
+			frame.position = self.section.position
+		}
+		match name
+		{
+			case ".cfi_def_cfa_offset", ".cfi_adjust_cfa_offset": {
+				if len(parts) != 1 { ret error("invalid CFA offset operands") }
+				value, e = directiveInteger(parts[0], -2147483648, 2147483647); if e != nil { ret e }
+				if name == ".cfi_adjust_cfa_offset" { value += frame.offset }
+				if value < 0 { ret error("negative CFA offset") }
+				frame.offset = value
+				append(data, byte(14)); dwarfUnsigned(data, value)
+			}
+			case ".cfi_offset": {
+				if len(parts) != 2 { ret error("invalid CFI save operands") }
+				register, e = dwarfRegister(parts[0]); if e != nil { ret e }
+				value, e = directiveInteger(parts[1], -2147483648, 0); if e != nil { ret e }
+				if value % 8 != 0 { ret error("unaligned CFI save offset") }
+				append(data, byte(128 | register)); dwarfUnsigned(data, -value / 8)
+			}
+			case ".cfi_def_cfa": {
+				if len(parts) != 2 { ret error("invalid CFA definition operands") }
+				register, e = dwarfRegister(parts[0]); if e != nil { ret e }
+				value, e = directiveInteger(parts[1], 0, 2147483647); if e != nil { ret e }
+				frame.offset = value
+				append(data, byte(12)); dwarfUnsigned(data, register); dwarfUnsigned(data, value)
+			}
+			case ".cfi_def_cfa_register", ".cfi_restore": {
+				if len(parts) != 1 { ret error("invalid CFI register operands") }
+				register, e = dwarfRegister(parts[0]); if e != nil { ret e }
+				if name == ".cfi_restore" { append(data, byte(192 | register)) }
+				else { append(data, byte(13)); dwarfUnsigned(data, register) }
+			}
+			default: ret error("unsupported unwind directive '" + name + "'")
+		}
+		ret nil
+	}
+}
+
+fn armCFIDifference(items:[]arm64obj.Item, width:int64, end:string, start:string)
+{
+	ref = new arm64obj.Expression(end, 0); ref.subtract = start
+	append(items, arm64obj.Address(width, ref))
+}
+
+fn writeARMFrames(source:armSource) error
+{
+	anchor = "Lmeh.asm.cie"; width:int64 = 4; encoding:byte = 0x1b
+	e:error = nil
+	if source.apple
+	{
+		e = source.selectSection("__TEXT", "__eh_frame", 0x6800000b, elfobj.Progbits, 3)
+		width = 8; encoding = 0x10
+	}
+	else { e = source.selectSection("", ".eh_frame", elfobj.Alloc, elfobj.Progbits, 3) }
+	if e != nil { ret e }
+	section = source.section
+	if len(section.items) > 0 { ret error("CFI conflicts with explicit .eh_frame contents") }
+	e = source.define(anchor); if e != nil { ret e }
+	source.symbol(anchor).forceSymbol = source.apple
+	items = section.items
+	// DWARF32 CIE, zR, data alignment -8, return column LR, CFA SP+0.
+	append(items, arm64obj.Data([byte(20),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),
+		byte(1),byte(122),byte(82),byte(0),byte(1),byte(120),byte(30),byte(1),encoding,
+		byte(12),byte(31),byte(0),byte(0),byte(0),byte(0),byte(0)]))
+	for index, frame = source.frames
+	{
+		prefix = "Lmeh.asm.fde." + index.str()
+		body = prefix + ".body"; address = prefix + ".address"; end = prefix + ".end"
+		armCFIDifference(items, 4, end, body)
+		append(items, arm64obj.Label(body))
+		armCFIDifference(items, 4, body, anchor)
+		append(items, arm64obj.Label(address))
+		armCFIDifference(items, width, frame.start, address)
+		armCFIDifference(items, width, frame.end, frame.start)
+		append(items, arm64obj.Data([byte(0)]))
+		append(items, arm64obj.Data(frame.instructions))
+		append(items, arm64obj.Align(3))
+		append(items, arm64obj.Label(end))
+	}
+	ret nil
+}

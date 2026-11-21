@@ -1,0 +1,220 @@
+@mod nativeasm
+@inc arm64
+@inc arm64obj
+@inc elfobj
+@inc strings
+
+fn directiveInteger(s:string, low:int64, high:int64) int64, error
+{
+	value, ok = asmInteger(s)
+	if !ok or value < low or value > high { ret 0, error("invalid directive integer '" + s + "'") }
+	ret value, nil
+}
+
+extend class armSource
+{
+	fn directive(name:string, argument:string, parts:[]string) error
+	{
+		match name
+		{
+			case ".text", ".data", ".bss": {
+				if len(parts) != 0 { ret error("unexpected section operands") }
+				if name == ".text" { ret self.text() }
+				if self.apple
+				{
+					if name == ".bss" { ret self.selectSection("__DATA", "__bss", 1, elfobj.Nobits, 0) }
+					ret self.selectSection("__DATA", "__data", 0, elfobj.Progbits, 0)
+				}
+				kind = elfobj.Progbits; if name == ".bss" { kind = elfobj.Nobits }
+				ret self.selectSection("", name, elfobj.Alloc | elfobj.Write, kind, 0)
+			}
+			case ".section": {
+				ret self.sectionDirective(parts)
+			}
+			case ".tbss": {
+				if !self.apple or len(parts) != 3 or !asmSymbolName(parts[0]) { ret error("unsupported .tbss syntax") }
+				size, e = directiveInteger(parts[1], 0, arm64obj.MaxOutputBytes); if e != nil { ret e }
+				align, e = directiveInteger(parts[2], 0, 31); if e != nil { ret e }
+				previous = self.section
+				e = self.selectSection("__DATA", "__thread_bss", 18, elfobj.Nobits, 0); if e != nil { ret e }
+				e = self.align(align); if e != nil { ret e }
+				e = self.define(parts[0]); if e != nil { ret e }
+				e = self.add(arm64obj.Reserve(size), size); self.section = previous
+				ret e
+			}
+			case ".align", ".p2align": {
+				if len(parts) != 1 { ret error("alignment requires one exponent") }
+				align, e = directiveInteger(parts[0], 0, 31); if e != nil { ret e }
+				ret self.align(align)
+			}
+			case ".space", ".zero": {
+				if len(parts) != 1 { ret error("zero fill requires one byte count") }
+				size, e = directiveInteger(parts[0], 0, arm64obj.MaxOutputBytes); if e != nil { ret e }
+				ret self.add(arm64obj.Reserve(size), size)
+			}
+			case ".long", ".quad", ".xword", ".word": {
+				if len(parts) == 0 { ret error("data directive requires a value") }
+				width:int64 = 4; if name == ".quad" or name == ".xword" { width = 8 }
+				for value = parts
+				{
+					e = self.dataValue(value, width); if e != nil { ret e }
+				}
+				ret nil
+			}
+			case ".globl", ".global", ".weak", ".weak_definition", ".private_extern", ".hidden": {
+				ret self.visibility(name, parts)
+			}
+			case ".type", ".size": {
+				if self.apple { ret error("unsupported Mach-O directive '" + name + "'") }
+				ret self.elfSymbolDirective(name, parts)
+			}
+			case ".subsections_via_symbols": {
+				if !self.apple or len(parts) != 0 { ret error("unexpected .subsections_via_symbols") }
+				self.subsections = true; ret nil
+			}
+			case ".arch": {
+				if self.apple or len(parts) != 1 { ret error("unsupported .arch syntax") }
+				match argument
+				{
+					case "armv8-a": self.features = 0
+					case "armv8-a+crc": self.features = arm64.FeatureCRC
+					case "armv8-a+crypto": self.features = arm64.FeatureCrypto
+					default: ret error("unsupported ARM64 architecture '" + argument + "'")
+				}
+				ret nil
+			}
+		}
+		if strings.HasPrefix(name, ".cfi_") { ret self.cfi(name, parts) }
+		ret error("unsupported assembly directive '" + name + "'")
+	}
+
+	fn sectionDirective(parts:[]string) error
+	{
+		if self.apple
+		{
+			if len(parts) < 2 or len(parts) > 3 or !asmSymbolName(parts[0]) or !asmSymbolName(parts[1]) { ret error("invalid Mach-O section") }
+			flags = uint64(0); kind = elfobj.Progbits
+			if len(parts) == 3
+			{
+				match parts[2]
+				{
+					case "regular": flags = 0
+					case "thread_local_variables": flags = 19
+					case "thread_local_regular": flags = 17
+					case "zerofill": { flags = 1; kind = elfobj.Nobits }
+					default: ret error("unsupported Mach-O section type '" + parts[2] + "'")
+				}
+			}
+			else if parts[0] == "__DATA" and parts[1] == "__bss" { flags = 1; kind = elfobj.Nobits }
+			align:int64 = 0
+			if parts[0] == "__TEXT" and parts[1] == "__text" { flags = 0x80000400; align = 2 }
+			ret self.selectSection(parts[0], parts[1], flags, kind, align)
+		}
+		if len(parts) != 3 or !asmSymbolName(strings.Replace(parts[0], "-", "_")) or len(parts[1]) < 2 or parts[1][0] != 34 or parts[1][len(parts[1]) - 1] != 34
+		{ ret error("unsupported ELF section syntax") }
+		flags = uint64(0)
+		for c = strbytes(strings.Substring(parts[1], 1, len(parts[1]) - 2))
+		{
+			match c
+			{
+				case 97: flags |= elfobj.Alloc
+				case 119: flags |= elfobj.Write
+				case 120: flags |= elfobj.Exec
+				case 84: flags |= elfobj.TLS
+				default: ret error("unsupported ELF section flags " + parts[1])
+			}
+		}
+		kind = elfobj.Progbits
+		if parts[2] == "@nobits" or parts[2] == "%nobits" { kind = elfobj.Nobits }
+		else if parts[2] != "@progbits" and parts[2] != "%progbits" { ret error("unsupported ELF section type '" + parts[2] + "'") }
+		align:int64 = 0; if (flags & elfobj.Exec) != 0 { align = 2 }
+		ret self.selectSection("", parts[0], flags, kind, align)
+	}
+
+	fn align(exponent:int64) error
+	{
+		if self.section == nil { e = self.text(); if e != nil { ret e } }
+		mask = (int64(1) << exponent) - 1
+		padding = (-self.section.position) & mask
+		if padding > arm64obj.MaxOutputBytes - self.section.position { ret error("section alignment exceeds size limit") }
+		if !self.executable() or padding == 0 { ret self.add(arm64obj.Align(exponent), padding) }
+		if self.section.position % 4 != 0 { ret error("unaligned code padding") }
+		if exponent > self.section.alignment { self.section.alignment = exponent }
+		data = bytes(padding)
+		// AArch64 NOP is HINT #0, used as the default text-section fill.
+		for at = 0; at < padding; at += 4
+		{
+			data[at] = 0x1f; data[at + 1] = 0x20; data[at + 2] = 0x03; data[at + 3] = 0xd5
+		}
+		ret self.add(arm64obj.Data(data), padding)
+	}
+
+	fn dataValue(value:string, width:int64) error
+	{
+		n, numeric = asmInteger(value)
+		if numeric
+		{
+			if width == 4 and (n < -2147483648 or n > 0xffffffff) { ret error("data value is outside 32 bits") }
+			ret self.add(arm64obj.Data(integerBytes(uint64(n), width)), width)
+		}
+		p = new armOperands(new([]string), self.numbers, self.apple)
+		ref = p.reference(value, false); if p.err != nil { ret p.err }
+		if ref.flavour != arm64obj.Direct { ret error("unsupported data relocation") }
+		self.track(ref, false)
+		ret self.add(arm64obj.Address(width, ref), width)
+	}
+
+	fn visibility(name:string, parts:[]string) error
+	{
+		if len(parts) == 0 { ret error("visibility directive requires a symbol") }
+		for part = parts
+		{
+			if !asmSymbolName(part) { ret error("invalid visibility symbol '" + part + "'") }
+			symbol = self.symbol(part)
+			match name
+			{
+				case ".private_extern": {
+					if !self.apple { ret error(".private_extern requires Mach-O") }
+					symbol.hidden = true; symbol.global = true
+				}
+				case ".hidden": {
+					if self.apple { ret error(".hidden requires ELF") }
+					symbol.hidden = true
+				}
+				case ".weak_definition": {
+					if !self.apple { ret error(".weak_definition requires Mach-O") }
+					symbol.weakDefinition = true
+				}
+				case ".weak": symbol.weak = true
+				default: symbol.global = true
+			}
+		}
+		ret nil
+	}
+
+	fn elfSymbolDirective(name:string, parts:[]string) error
+	{
+		if len(parts) != 2 or !asmSymbolName(parts[0]) { ret error("invalid ELF symbol directive") }
+		symbol = self.symbol(parts[0])
+		if name == ".size"
+		{
+			size, numeric = asmInteger(parts[1])
+			if !numeric
+			{
+				if parts[1] != ".-" + parts[0] or symbol.section == nil or symbol.section != self.section
+				{ ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
+				size = self.section.position - symbol.position
+			}
+			if size < 0 { ret error("negative ELF symbol size") }
+			symbol.size = size; ret nil
+		}
+		match parts[1]
+		{
+			case "@function", "%function": symbol.kind = elfobj.Function
+			case "@object", "%object": symbol.kind = elfobj.ObjectType
+			case "@tls_object", "%tls_object": symbol.kind = elfobj.TLSType
+			default: ret error("unsupported ELF symbol type '" + parts[1] + "'")
+		}
+		ret nil
+	}
+}
