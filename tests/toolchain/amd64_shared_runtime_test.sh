@@ -131,12 +131,10 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = descriptors ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for name in syscallDescriptorPipe syscallPollMany syscallRead syscallWrite syscallSeek syscallReadlinkPath; do
-			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
-		done
 		for name in syscallClose syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec \
 			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd \
-			syscallSetProcessGroup syscallExecutableAccess syscallFlush; do
+			syscallSetProcessGroup syscallExecutableAccess syscallFlush syscallDescriptorPipe syscallPollMany syscallRead \
+			syscallWrite syscallWriteStr syscallSeek syscallReadlinkPath; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
@@ -153,7 +151,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = system_io ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for name in syscallHostUname syscallHostTerminalMode syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
+		for name in syscallHostUname syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
 		for name in syscallNetAddress syscallNetConnect syscallNetConnectType syscallNetConnectUnix syscallNetBindListen \
@@ -161,7 +159,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
-		for name in syscallHostStrerror syscallHostSetTerminalState syscallHostSetForegroundGroup; do
+		for name in syscallHostStrerror syscallHostSetTerminalState syscallHostSetForegroundGroup syscallHostTerminalMode \
+			syscallHostRawTerminalState syscallHostTerminalControl syscallHostSetTerminalControl; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallRemovePath$' "$work/symbols"
