@@ -97,7 +97,7 @@ for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes corou
 		cat "$tmp/$lifetime.stdout" "$tmp/$lifetime.stderr" >&2; fail "$lifetime failed"
 	fi
 	grep -Fxq 'workers 4' "$tmp/$lifetime.stdout"
-	if [ "$lifetime" = coroutine_format_lifetimes ]; then grep -Fxq '41 -> 7 #17' "$tmp/$lifetime.stdout"; fi
+	if [ "$lifetime" = coroutine_format_lifetimes coroutine_callable_list_lifetimes ]; then grep -Fxq '41 -> 7 #17' "$tmp/$lifetime.stdout"; fi
 	cmp "$tmp/leak.expected" "$tmp/$lifetime.stderr"
 done
 clang=$(xcrun --find clang)

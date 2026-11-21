@@ -60,7 +60,7 @@ case "$target" in
 				--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never \
 				--workers 4 -o "$work/$lifetime" "$@"
 			run_programme "$work/$lifetime" 'workers 4' 0
-			if [ "$lifetime" = coroutine_format_lifetimes ]; then grep -Fxq '41 -> 7 #17' "$work/stdout"; fi
+			if [ "$lifetime" = coroutine_format_lifetimes coroutine_callable_list_lifetimes ]; then grep -Fxq '41 -> 7 #17' "$work/stdout"; fi
 		done
 		printf 'Native Linux ARM64 hosted execution passed with four scheduler workers\n'
 		;;
