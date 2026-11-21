@@ -33,7 +33,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   heap-owned records from frame-backed storage during cancellation.
 - Repeat the Linux amd64 three-generation fixpoint with fresh native runtime
   and shared stdlib providers and LLVM code-generation tools denied. Run the
-  resulting compiler and its output on the Linux amd64 remote.
+  resulting compiler and its output on the Linux amd64 remote. A gate with
+  both GNU and LLVM tools denied also needs native platform assembly and
+  hosted linking.
 - Verify the amd64 defaults on macOS via Rosetta and on the Linux remote after
   native acceptance. Retain the LLVM control through acceptance, then remove
   LLVM paths for non-WebAssembly targets as their native coverage is proven.
