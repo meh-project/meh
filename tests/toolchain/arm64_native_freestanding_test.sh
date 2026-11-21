@@ -332,11 +332,32 @@ cat > "$work/assets/main.meh" <<'MEH'
 
 fn offset() int64 { ret 3 }
 
+mut cacheOrder:uint64
+
+fn cacheOperand(value:uint64, digit:uint64) uint64
+{
+	cacheOrder = cacheOrder * 10 + digit
+	ret value
+}
+
 @unsafe
 fn Entry() int64
 {
 	if rawEmbeddedSize("constant.bin") != 8 or rawEmbeddedSize("empty.bin") != 0 { ret -3 }
 	address = rawEmbeddedAddress("constant.bin")
+	// Cache maintenance must preserve operand evaluation and system-register
+	// reads and writes must use the correct register and direction.
+	flags = rawReadSysReg("nzcv")
+	rawWriteSysReg("nzcv", flags)
+	if rawReadSysReg("cntfrq_el0") == 0 { ret -6 }
+	rawCacheClean(cacheOperand(address, 1), cacheOperand(8, 2))
+	if cacheOrder != 12 { ret -7 }
+	rawCacheInvalidate(address, uint64(8))
+	rawCacheCleanInvalidate(address, uint64(8))
+	rawAsm("dsb ishst")
+	rawAsm("ic iallu")
+	rawAsm("dsb ish")
+	rawIsb()
 	if rawLoad8(address, 0) != 255 or rawLoadVolatile16(address, 0) != 0x80ff { ret -4 }
 	if rawLoadVolatile32(address, 0) != 0x2a0080ff or rawLoadU64(address, 0) != 0x992a0080ff { ret -5 }
 	ret int64(rawLoadVolatile8(address, offset()))
@@ -458,6 +479,67 @@ if "$compiler" build "$work/assembly/main.meh" --stdlib "$root/stdlib" --target 
 	echo 'Invalid POOKA assembly accepted' >&2; exit 1
 fi
 grep -F 'this_is_not_an_instruction' "$work/reject.log"
+
+mkdir -p "$work/qualified/provider"
+cat > "$work/qualified/main.meh" <<'MEH'
+@mod application
+@asm none/arm64 "start.S"
+@inc ./entry
+@inc ./provider/bindings
+fn Entry() int64 { ret provider.Add(provider.Value()) }
+MEH
+cat > "$work/qualified/entry.meh" <<'MEH'
+@mod main
+fn Entry() int64 { ret application.Entry() }
+MEH
+cat > "$work/qualified/provider/bindings.meh" <<'MEH'
+@mod provider
+@asm none/arm64 "value.S"
+@impl asm none/arm64 Add "add.S"
+extern fn Value() int64
+extern fn Add(n:int64) int64
+MEH
+cat > "$work/qualified/provider/value.S" <<'ASM'
+.text
+.globl Value
+.type Value,%function
+Value:
+	mov x0, #40
+	ret
+ASM
+cat > "$work/qualified/provider/add.S" <<'ASM'
+.text
+.globl Add
+.type Add,%function
+Add:
+	add x0, x0, #2
+	ret
+ASM
+cp "$work/bare/start.S" "$work/qualified/"
+for invocation in relative absolute; do
+	source=main.meh
+	if [ "$invocation" = absolute ]; then source="$work/qualified/main.meh"; fi
+	(cd "$work/qualified" && build_ennui "$source" --entry _start --format pooka -o "$work/qualified/$invocation")
+	(cd "$work/qualified" && run "$compiler" build "$source" --stdlib "$root/stdlib" --target none/arm64 \
+		--freestanding --runtime none --linker "$linker" --linker-script "$work/bare/kernel.ld" \
+		--format elf --opt=balanced -o "$work/qualified/$invocation")
+done
+cmp "$work/qualified/relative.pook" "$work/qualified/absolute.pook"
+cmp "$work/qualified/relative.elf" "$work/qualified/absolute.elf"
+build_ennui "$work/qualified/main.meh" --entry _start --format encl3 -o "$work/qualified/linked"
+
+cat > "$work/qualified/unsupported.meh" <<'MEH'
+@unsafe
+fn Entry()
+{
+	rawAsm("nop")
+}
+MEH
+if "$compiler" build "$work/qualified/unsupported.meh" --stdlib "$root/stdlib" --runtime none --target ennui/arm64 \
+	--format pooka -o "$work/qualified/unsupported" > "$work/reject.log" 2>&1; then
+	echo 'Unsupported inline instruction accepted' >&2; exit 1
+fi
+grep -F "unsupported.meh:4: unsupported native ARM64 rawAsm instruction 'nop'" "$work/reject.log"
 cmp "$work/assembly/saved.pook" "$work/assembly/pooka.pook"
 rm "$work/deny/bin/clang"
 ln -s blocked "$work/deny/bin/clang"
@@ -488,7 +570,7 @@ ARGV.each do |dir|
   end
   keys = %w[HEAD BUID CODE]
   keys += ['DATA', 'BSS '] if kind == 'globals'
-  keys << 'BSS ' if kind == 'svc'
+  keys << 'BSS ' if %w[assets svc].include?(kind)
   keys += ['DATA', 'BSS ', 'FIXU'] if kind == 'managed'
   abort 'Invalid ENCL chunks' unless parts.keys == keys
   version, abi, isa, flags, entry = parts.fetch('HEAD').unpack('V5')
@@ -512,9 +594,10 @@ ARGV.each do |dir|
     abort 'Invalid ENCL zero-fill storage' unless parts.fetch('BSS ') == [9].pack('V')
     File.binwrite(File.join(dir, 'data.bin'), parts.fetch('DATA'))
     assembly += ".balign 4096\n.incbin \"data.bin\"\n.zero 9\n"
-  elsif kind == 'svc'
-    abort 'Invalid supervisor test zero-fill storage' unless parts.fetch('BSS ') == [16].pack('V')
-    assembly += ".balign 4096\n.zero 16\n"
+  elsif %w[assets svc].include?(kind)
+    size = kind == 'assets' ? 8 : 16
+    abort 'Invalid test zero-fill storage' unless parts.fetch('BSS ') == [size].pack('V')
+    assembly += ".balign 4096\n.zero #{size}\n"
   elsif kind == 'managed'
     data = parts.fetch('DATA')
     File.binwrite(File.join(dir, 'data.bin'), data)
@@ -573,7 +656,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	for format in ennui globals assets svc multi veneer managed legacy assembly; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
+	for image in "$work/bare/kernel.elf" "$work/qualified/relative.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
 		"$work/multi/boot.elf" "$work/veneer/boot.elf" "$work/managed/boot.elf" "$work/legacy/boot.elf" "$work/assembly/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"

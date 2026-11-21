@@ -43,6 +43,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   integration, including Linux/BSD ABI coverage.
 - Complete remaining ARM64 ELF library configurations and verify tool
   discovery on target hosts. Cover debug and sanitiser builds separately.
+- Boot the native Ennui kernel and run the full memory and fetch matrices
+  once Ennui can link the kernel POOKA object at its final addresses.
 
 ## Source organisation
 

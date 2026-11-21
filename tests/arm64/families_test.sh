@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:-$root/mehc/mehc}
 families=${2:-'branches arithmetic integer_logic logical_immediate integer_bits integer_arithmetic memory_single memory_pair memory_literal scalar_float vector atomics system crc fixups'}
-tmp=$(mktemp -d /tmp/meh-arm64-families.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-arm64-families.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'architecture test artefacts: %s\n' "$tmp" >&2; fi
@@ -24,6 +24,7 @@ for backend in '' llvm; do
 		apple_arch=armv8-a
 		mc_features=-crc
 		if [ "$family" = crc ]; then apple_arch=armv8-a+crc; mc_features=+crc; fi
+		if [ "$family" = system ]; then mc_features=-crc,+el3; fi
 		/usr/bin/clang -target arm64-apple-macos11 -march="$apple_arch" -c "$tmp/instructions.s" -o "$tmp/apple.o"
 		MEH_ARM64_OBJECT="$tmp/apple.o" "$tmp/test"
 		"$mc" -triple=aarch64-apple-macos11 -mattr="$mc_features" -filetype=obj "$tmp/instructions.s" -o "$tmp/llvm.o"

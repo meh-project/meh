@@ -1,0 +1,142 @@
+@mod mehc
+@inc arm64
+@inc strings
+@inc syntax
+
+fn arm64PrivilegedError(n:syntax.Node, s:Arm64State, detail:string) Arm64Code
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	s.error = s.sourcePath + ":" + line.str() + ": unsupported native ARM64 " + n.text + " " + detail
+	ret new Arm64Code
+}
+
+fn arm64PrivilegedRegister(name:string, writing:bool) int64
+{
+	// The packed fields are those consumed by the MRS/MSR encoder.
+	match strings.ToLower(name)
+	{
+		case "mair_el1": ret 0xc510
+		case "mair_el2": ret 0xe510
+		case "sctlr_el1": ret 0xc080
+		case "sctlr_el2": ret 0xe080
+		case "tcr_el1": ret 0xc102
+		case "tcr_el2": ret 0xe102
+		case "ttbr0_el1": ret 0xc100
+		case "ttbr0_el2": ret 0xe100
+		case "esr_el1": ret 0xc290
+		case "elr_el1": ret 0xc201
+		case "far_el1": ret 0xc300
+		case "nzcv": ret arm64.NZCV
+		case "fpcr": ret arm64.FPCR
+		case "fpsr": ret arm64.FPSR
+		case "tpidr_el0": ret arm64.TPIDR_EL0
+	}
+	if writing { ret 0 }
+	match strings.ToLower(name)
+	{
+		case "currentel": ret 0xc212
+		case "cntpct_el0": ret 0xdf01
+		case "cntvct_el0": ret arm64.CNTVCT_EL0
+		case "cntfrq_el0": ret arm64.CNTFRQ_EL0
+		case "ctr_el0": ret arm64.CTR_EL0
+	}
+	ret 0
+}
+
+fn arm64SystemRegisterCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	writing = n.text == "rawWriteSysReg"
+	name = syntax.DecodeString(n.parts[0].text)
+	packed = arm64PrivilegedRegister(name, writing)
+	if packed == 0 { ret arm64PrivilegedError(n, s, "register '" + name + "'") }
+	i = new arm64.Instruction; i.systemRegister = packed
+	if !writing
+	{
+		i.opcode = arm64.MRS; i.rd = arm64.GPR(0, 64)
+		ret arm64CodeInstructions([i])
+	}
+	i.opcode = arm64.MSR; i.rn = arm64.GPR(0, 64)
+	ret arm64CodeJoin([arm64ExpressionCode(n.parts[1], s, depth + 1), arm64CodeInstructions([i])])
+}
+
+fn arm64SystemOperation(op1:int64, crn:int64, crm:int64, op2:int64, operand:arm64.Register) arm64.Instruction
+{
+	i = new arm64.Instruction; i.opcode = arm64.SYS
+	i.immediate = (op1 << 11) | (crn << 7) | (crm << 3) | op2
+	i.rn = operand
+	ret i
+}
+
+fn arm64InlinePrivilegedCode(n:syntax.Node, s:Arm64State) Arm64Code
+{
+	if n.text != "rawAsm" or len(n.parts) != 1 { ret arm64PrivilegedError(n, s, "operands") }
+	source = syntax.DecodeString(n.parts[0].text)
+	i = new arm64.Instruction
+	zero = arm64.ZR(64)
+	match strings.Join(strings.Fields(strings.ToLower(source)), " ")
+	{
+		case "dsb ishst": { i.opcode = arm64.DSB; i.immediate = arm64.BarrierISHST }
+		case "dsb ish": { i.opcode = arm64.DSB; i.immediate = arm64.BarrierISH }
+		case "tlbi vmalle1is": i = arm64SystemOperation(0, 8, 3, 0, zero)
+		case "tlbi vmalle1": i = arm64SystemOperation(0, 8, 7, 0, zero)
+		case "tlbi alle2": i = arm64SystemOperation(4, 8, 7, 0, zero)
+		case "ic iallu": i = arm64SystemOperation(0, 7, 5, 0, zero)
+		case "wfe": i.opcode = arm64.WFE
+		default: ret arm64PrivilegedError(n, s, "instruction '" + source + "'")
+	}
+	ret arm64CodeInstructions([i])
+}
+
+fn arm64SecureMonitorCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	code = new Arm64Code
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	for index, operand = n.parts
+	{
+		arm64CodeAppend(code, arm64ExpressionCode(operand, s, depth + 1))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + index * 8, s))
+	}
+	for index = 0; index < len(n.parts); index += 1
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(index, 64), arm64.SP(64), base + index * 8, s))
+	}
+	trap = new arm64.Instruction; trap.opcode = arm64.SMC
+	arm64CodeAppend(code, arm64CodeInstructions([trap]))
+	ret code
+}
+
+fn arm64CacheMaintenanceCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	// Evaluate the address and length in source order. Preserve the address
+	// across any calls in the length expression before reading CTR_EL0.
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	x0 = arm64.GPR(0, 64); x9 = arm64.GPR(9, 64)
+	x10 = arm64.GPR(10, 64); x11 = arm64.GPR(11, 64)
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	arm64CodeAppend(code, arm64RawValueCode(8, true, x0, arm64.SP(64), base, s))
+	arm64CodeAppend(code, arm64ExpressionCode(n.parts[1], s, depth + 1))
+	arm64CodeAppend(code, arm64RawValueCode(8, false, x9, arm64.SP(64), base, s))
+
+	// DminLine in CTR_EL0 encodes log2 of the line size in words.
+	ctr = new arm64.Instruction; ctr.opcode = arm64.MRS; ctr.rd = x10; ctr.systemRegister = arm64.CTR_EL0
+	dmin = new arm64.Instruction; dmin.opcode = arm64.UBFM
+	dmin.rd = x10; dmin.rn = x10; dmin.shift = 16; dmin.bit = 19
+	arm64CodeAppend(code, arm64CodeInstructions([ctr, dmin, arm64StackImmediate(arm64.ADDImm, x10, x10, 2, 0),
+		arm64WideConstant(arm64.MOVZ, x11, 1, 0), arm64ArithmeticRegister(arm64.LSLV, 10, 11, 10)]))
+
+	// x9 is the aligned start, x0 the aligned exclusive end, x10 the stride.
+	arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(arm64.SUBImm, x11, x10, 1, 0),
+		arm64ArithmeticRegister(arm64.ADDReg, 0, 9, 0), arm64ArithmeticRegister(arm64.ADDReg, 0, 0, 11),
+		arm64ArithmeticRegister(arm64.BICReg, 0, 0, 11), arm64ArithmeticRegister(arm64.BICReg, 9, 9, 11)]))
+	loop = arm64Label(s); done = arm64Label(s)
+	compare = arm64ArithmeticRegister(arm64.SUBSReg, 0, 9, 0); compare.rd = arm64.ZR(64)
+	operation = arm64SystemOperation(3, 7, 10, 1, x9) // DC CVAC
+	if n.text == "rawCacheInvalidate" { operation = arm64SystemOperation(0, 7, 6, 1, x9) } // DC IVAC
+	if n.text == "rawCacheCleanInvalidate" { operation = arm64SystemOperation(3, 7, 14, 1, x9) } // DC CIVAC
+	barrier = new arm64.Instruction; barrier.opcode = arm64.DSB
+	arm64CodeAppend(code, arm64CodeJoin([arm64LabelCode(loop), arm64CodeInstructions([compare]), arm64ConditionalTargetCode(2, done),
+		arm64CodeInstructions([operation, arm64ArithmeticRegister(arm64.ADDReg, 9, 9, 10)]), arm64JumpCode(loop),
+		arm64LabelCode(done), arm64CodeInstructions([barrier])]))
+	ret code
+}
