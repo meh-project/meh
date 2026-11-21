@@ -3,6 +3,53 @@
 @inc syntax
 @inc amd64
 
+fn amd64ParallelAssignmentValues(n:syntax.Node) []syntax.Node
+{
+	if n.kind!=syntax.N.MultiAssign { ret nil }
+	if len(n.parts)>1 { ret n.parts }
+	if len(n.parts)!=1 { ret nil }
+	value=amd64CoroutineUngroup(n.parts[0])
+	if value.kind==syntax.N.Tuple { ret value.parts }
+	ret nil
+}
+
+extend class AMD64ScalarModule
+{
+	fn parallelAssignmentType(value:syntax.Node,target:syntax.Node) compiler.SType
+	{
+		types=self.analyser.scalarExpressionTypes; t=types.Type(value)
+		if t==nil or t.kind!=compiler.TK.Nil { ret t }
+		binding=types.Binding(target)
+		if binding!=nil { ret binding.typ }
+		if target.boundGlobal!="" { ret self.globals[target.boundGlobal] }
+		ret t
+	}
+
+	fn coroutineParallelTypes(n:syntax.Node) []compiler.SType
+	{
+		if !self.usesSynchronousRuntimeEntries() { ret nil }
+		values=amd64ParallelAssignmentValues(n)
+		if len(values)<2 or len(values)!=len(n.extra) { ret nil }
+		lanes=new([]compiler.SType)
+		for index,value=values
+		{
+			target=n.extra[index]
+			if target.kind!=syntax.N.Name { ret nil }
+			t=self.parallelAssignmentType(value,target)
+			if t==nil { ret nil }
+			if amd64LeafType(t) or t.kind==compiler.TK.Nil
+			{ if !self.coroutineScalarNodes(value) { ret nil } }
+			else
+			{
+				if !self.coroutineLocalBindingType(t) or !self.coroutineBindingInitialiser(value,t) { ret nil }
+				if target.boundGlobal!="" and !amd64SameCoroutineOwner(self.coroutineGlobalOwner(target),t) { ret nil }
+			}
+			append(lanes,t)
+		}
+		ret lanes
+	}
+}
+
 extend class AMD64LeafCode
 {
 	fn multiStore(n:syntax.Node,target:syntax.Node,t:compiler.SType)
@@ -44,16 +91,10 @@ extend class AMD64LeafCode
 	fn multiValues(n:syntax.Node,values:[]syntax.Node) bool
 	{
 		if len(values)!=len(n.extra) { self.fail(n,"multiple assignment requires one destination per value"); ret true }
-		before=self.depth; slots=new([]int64); types=new([]compiler.SType)
+		before=self.depth; slots=new([]int64); types=new([]compiler.SType); owners=self.cancellationSlotsFor(n)
 		for index,value=values
 		{
-			t=self.types.Type(value)
-			if t!=nil and t.kind==compiler.TK.Nil
-			{
-				binding=self.types.Binding(n.extra[index])
-				if binding!=nil { t=binding.typ }
-				else if n.extra[index].boundGlobal!="" { t=self.module.globals[n.extra[index].boundGlobal] }
-			}
+			t=self.module.parallelAssignmentType(value,n.extra[index])
 			if t==nil or (t.kind!=compiler.TK.Nil and !amd64LeafType(t) and !self.heapValueType(t))
 			{ self.fail(value,"multiple-assignment values require scalar or supported managed lanes"); ret true }
 			if self.pairType(t) { self.functionValue(value) } else { self.expression(value) }
@@ -64,9 +105,14 @@ extend class AMD64LeafCode
 			if self.heapValueType(t) and !self.heapOwned(value) { self.heapAcquire(n,t) }
 			if self.pairType(t)
 			{
+				if index<len(owners) { self.stageCancellationPair(owners[index]) }
 				if !self.functionStage(n) { ret true }; append(slots,self.homeCount+self.depth-1)
 			}
-			else { if !self.pushRawExpressionTemporary(n,value,t) { ret true }; append(slots,self.homeCount+self.depth) }
+			else
+			{
+				self.stageCancellationResult(owners,index)
+				if !self.pushRawExpressionTemporary(n,value,t) { ret true }; append(slots,self.homeCount+self.depth)
+			}
 			append(types,t)
 		}
 		for index,target=n.extra
@@ -74,6 +120,7 @@ extend class AMD64LeafCode
 			if target.kind!=syntax.N.Name { self.fail(target,"multiple-result targets require names"); ret true }
 			self.heapTemporary(slots[index],0)
 			if self.pairType(types[index]) { self.heapTemporary(slots[index]+1,2) }
+			if index<len(owners) { self.clearCancellationTemporary(owners[index]) }
 			self.multiStore(n,target,types[index])
 			self.storeRawMultiTargetRole(target,types[index],self.rawTemporaryRole(slots[index]))
 		}
@@ -84,10 +131,10 @@ extend class AMD64LeafCode
 	{
 		if self.mapFoundAssignment(n) { ret true }
 		if !self.module.processFrames { ret false }
-		if len(n.parts)>1 { ret self.multiValues(n,n.parts) }
+		values=amd64ParallelAssignmentValues(n)
+		if values!=nil { ret self.multiValues(n,values) }
 		if len(n.parts)!=1 { ret false }
 		call=n.parts[0]; for call.kind==syntax.N.Group and len(call.parts)==1 { call=call.parts[0] }
-		if call.kind==syntax.N.Tuple { ret self.multiValues(n,call.parts) }
 		if call.kind==syntax.N.New { ret self.fallibleClassAssignment(n,call) }
 		before=self.depth; callee:AMD64ScalarFunction=nil; sig:compiler.FnSig=nil
 		if self.types.Callable(call)!=nil
