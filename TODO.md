@@ -8,8 +8,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Memory tracing
 
-- Validate tracing on Linux amd64. Resolve the LLVM full-runtime concurrent
-  `bytesZeroRaw` crash before accepting LLVM traces.
+- Resolve the LLVM full-runtime concurrent `bytesZeroRaw` crash before
+  accepting LLVM traces on Linux amd64.
 - Add source and ownership metadata and preserve partial captures on abnormal
   termination.
 
@@ -23,7 +23,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   Keep unsupported layouts explicitly rejected until lifetime controls pass.
 - Complete public/foreign call ABIs, aggregate and multiple results, callbacks,
   indirect recursion and precise frame roots.
-- Preserve provider-side destruction when consumers release opaque shared handles.
 - Complete managed/indirect coroutine spawning and remaining managed channel payloads,
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.

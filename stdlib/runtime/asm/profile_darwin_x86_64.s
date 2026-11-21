@@ -3,8 +3,9 @@
 Lmeh_profile_signal:
 	pushq %rbp
 	movq %rsp, %rbp
+	# ucontext_t.uc_mcontext and the saved x86 thread state's RIP.
 	movq 48(%rdx), %r10
-	movq 192(%r10), %r10
+	movq 144(%r10), %r10
 	movq _var.profileEnabled@GOTPCREL(%rip), %r11
 	cmpq $0, (%r11)
 	je 9f
