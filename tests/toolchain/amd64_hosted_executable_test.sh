@@ -197,6 +197,27 @@ else
  grep -Fq '.section ".eh_frame", "a", @progbits' "$work/debug.s"
 fi
 printf 'PASS native AMD64 source lines and unwind output\n'
+(
+ ulimit -c 0
+ export MEH_LEAK=0
+ arithmetic="$root/tests/toolchain/fixtures/darwin_arm64_ubsan"
+ run build "$arithmetic/safe_arithmetic/main.meh" "$work/checked-arithmetic" --sanitize=undefined
+ printf '42\n38\n80\n-21\n-9223372036854775808\n9223372036854775807\nminimum multiplication ok\n' > "$work/arithmetic-expected"
+ execute "$work/checked-arithmetic" 0 "$work/arithmetic-expected" "$work/empty"
+ for overflow in overflow_binary overflow_compound overflow_list_compound; do
+  source="$arithmetic/$overflow/main.meh"
+  run build "$source" "$work/checked-arithmetic" --sanitize=undefined
+  capture "$work/checked-arithmetic"
+  line=$(awk '/overflow under test/ { print NR; exit }' "$source")
+  if [ "$result" != 134 ] || [ -s "$work/stdout" ] ||
+     ! grep -Fxq "runtime: signed integer arithmetic overflow at $source:$line" "$work/stderr" ||
+     ! grep -Fq 'runtime: backtrace:' "$work/stderr"; then
+   printf 'Incorrect signed arithmetic diagnostic for %s (status %s)\n' "$overflow" "$result" >&2
+   cat "$work/stdout" "$work/stderr" >&2; exit 1
+  fi
+ done
+ printf 'PASS native hosted signed arithmetic diagnostics\n'
+)
 # A release provider must omit telemetry and ignore diagnostic environment
 # controls while preserving the same managed operations and hosted startup.
 runtime_mode=auto
