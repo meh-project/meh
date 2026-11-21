@@ -449,7 +449,7 @@ expect_rejection()
 {
 	source=$1
 	pattern=$2
-	if "$compiler" build "$source" --stdlib "$root/stdlib" -o "$tmp/rejected" --force >"$tmp/rejected.log" 2>&1; then
+	if "$compiler" build "$source" --stdlib "$root/stdlib" --runtime full -o "$tmp/rejected" --force >"$tmp/rejected.log" 2>&1; then
 		fail "invalid @dynlib consumer unexpectedly built: $source"
 	fi
 	grep -q "$pattern" "$tmp/rejected.log" || {
@@ -481,7 +481,7 @@ fn main()
 EOF
 sed "s/LIBRARY/$(library_name maths)/" "$scalar/consumer.meh" >"$scalar/consumer.tmp"
 mv "$scalar/consumer.tmp" "$scalar/consumer.meh"
-"$compiler" build "$scalar/consumer.meh" --stdlib "$root/stdlib" -o "$scalar/consumer" --force >"$tmp/scalar.log" 2>&1 || {
+"$compiler" build "$scalar/consumer.meh" --stdlib "$root/stdlib" --runtime full -o "$scalar/consumer" --force >"$tmp/scalar.log" 2>&1 || {
 	cat "$tmp/scalar.log" >&2
 	fail "scalar @dynlib consumer build failed"
 }
@@ -518,7 +518,7 @@ fn Twice(n:int64) int64
 EOF
 sed "s/LIBRARY/$(library_name maths)/" "$dependent/dependent.meh" >"$dependent/dependent.tmp"
 mv "$dependent/dependent.tmp" "$dependent/dependent.meh"
-"$compiler" build "$dependent" --stdlib "$root/stdlib" --force >"$tmp/dependent.log" 2>&1 || {
+"$compiler" build "$dependent" --stdlib "$root/stdlib" --runtime full --force >"$tmp/dependent.log" 2>&1 || {
 	cat "$tmp/dependent.log" >&2
 	fail "dependent @dynlib library build failed"
 }
@@ -537,7 +537,7 @@ fn main()
 EOF
 sed "s/LIBRARY/$(library_name dependent)/" "$scalar/transitive.meh" >"$scalar/transitive.tmp"
 mv "$scalar/transitive.tmp" "$scalar/transitive.meh"
-"$compiler" build "$scalar/transitive.meh" --stdlib "$root/stdlib" -o "$scalar/transitive" --force >"$tmp/transitive.log" 2>&1 || {
+"$compiler" build "$scalar/transitive.meh" --stdlib "$root/stdlib" --runtime full -o "$scalar/transitive" --force >"$tmp/transitive.log" 2>&1 || {
 	cat "$tmp/transitive.log" >&2
 	fail "transitive @dynlib consumer build failed"
 }
@@ -641,7 +641,7 @@ fn targets()
 	mehk.AddProject(p)
 }
 EOF
-"$compiler" build "$duplicate" --stdlib "$root/stdlib" --force >"$tmp/duplicate.log" 2>&1 || {
+"$compiler" build "$duplicate" --stdlib "$root/stdlib" --runtime full --force >"$tmp/duplicate.log" 2>&1 || {
 	cat "$tmp/duplicate.log" >&2
 	fail "duplicate shared library build failed"
 }
