@@ -50,6 +50,13 @@ run_programme() {
 }
 run_programme "$work/programme" '17-native'
 printf 'Native ARM64 hosted startup, owned strings, C stack arguments, coroutine completion and archive reuse passed\n'
+case "$target" in
+	*-linux-*)
+		build_programme --workers 4 --force "$@"
+		run_programme "$work/programme" '17-native'
+		printf 'Native Linux ARM64 hosted execution passed with four scheduler workers\n'
+		;;
+esac
 
 archive="$root/tests/toolchain/fixtures/arm64_elf_archive"
 mkdir "$work/archive-src"

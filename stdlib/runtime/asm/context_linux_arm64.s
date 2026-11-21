@@ -241,6 +241,8 @@ meh_native_mutex_lock:
 	ret
 4:
 	clrex
+	// futex returns in x0. Preserve the futex word for the acquire retry.
+	mov x9, x0
 	mov w1, #128
 	mov w2, #1
 	mov x3, #0
@@ -248,6 +250,7 @@ meh_native_mutex_lock:
 	mov x5, #0
 	mov x8, #98
 	svc #0
+	mov x0, x9
 	b 1b
 .globl meh_native_mutex_unlock
 meh_native_mutex_unlock:
