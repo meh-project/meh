@@ -226,7 +226,7 @@ fn worker(channel:chan[int64]) { values=[1,2]; append(values,<-channel) }\nfn ma
 fn worker(channel:chan[string]) { value=channel.recv()+channel.recv(); println(value) }\nfn main() { channel=new(chan[string],2); channel<-"a"; channel<-"b"; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 class Box { value:int64\nfn init(value:int64) { self.value=value } }\nfn worker(gate:chan[int64]) { box=new Box(<-gate); free(box) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn use(value:string, number:int64) { println(value); println(number) }\nfn worker(gate:chan[int64]) { value=17.str(); use(value,<-gate) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
-fn worker(channel:chan[int64]) { defer println("cleanup"); _= <-channel }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
+fn park(channel:chan[int64]) { _= <-channel }\nfn worker(channel:chan[int64]) { defer println("cleanup"); park(channel) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering (suspension path: main.worker -> main.park ->
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
 CASES
 printf 'PASS native coroutine unsupported results, ownership, deferred cleanup and consumed handle diagnostics\n'
