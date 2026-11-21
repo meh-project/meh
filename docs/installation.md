@@ -43,13 +43,16 @@ disable or re-enable signing. Unsigned links and static archives neither
 require `codesign` nor include its identity in their cache keys.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
-external. Runtime and foreign assembly assets invoke Apple Clang directly in
-assembler-only mode, independently of `CC`/`CXX`. This avoids the opaque `as`
-shell launcher and permits cache reuse when its native tool identity is complete.
-C/C++ compilers are selected for their corresponding foreign sources.
-ARM64 code generation defaults to native on Darwin, Linux, FreeBSD and Ennui.
+external. Runtime and foreign assembly assets use the selected C driver
+in assembler-only mode. Native mixed builds can use Apple Clang or Homebrew
+Clang on macOS and GCC or Clang on Linux.
+Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
+and on ARM64 FreeBSD and Ennui.
 Hosted Linux and FreeBSD builds use target C and linker tools to assemble
 runtime assets and link ELF images. The linker also handles default stripping.
+Linux scalar programmes built with `--runtime none` can emit a self-contained
+ELF executable directly when they need only resolved text. Full hosted native
+linking and runtime assembly still need platform tools on some targets.
 Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
 for code generation through LLVM, including when a requested option is
 unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
@@ -60,9 +63,11 @@ Bootstrap Apple debug bundles use LLVM `dsymutil`.
 
 Set `MEH_LLVM_PREFIX` to an LLVM installation when needed. `--cc` and `--cxx`
 select C/Objective-C and C++/Objective-C++ compilers, overriding `CC`/`CXX`.
-Foreign compilers must accept the target's existing Clang-style arguments;
-they are resolved only for the corresponding source languages. macOS defaults
-to `/usr/bin/clang` and `/usr/bin/clang++`. Explicit tool choices never fall back.
+Native builds use `cc` from PATH by default for local macOS and Linux targets.
+If you leave the C++ driver unset, native builds use the chosen C driver's
+C++ frontend and link the platform C++ standard library. Selected drivers
+must accept the required target, SDK or sysroot, and compile arguments.
+Explicit tool choices never fall back.
 Run `mehc doctor` after building to inspect resolved paths and versions.
 See [toolchain prerequisites](#toolchain-prerequisites) and [cross builds](#cross-builds).
 
@@ -103,6 +108,8 @@ runtime and standard library.
 The current shared-library metadata uses ABI 9. Rebuild the shared runtime,
 standard library and other Meh shared libraries with the current compiler;
 older ABI providers are rejected before their interface tables are read.
+For the native AMD64 default, rebuild and install the runtime and standard
+library together so both providers use the checked native calling convention.
 When starting from a compatible ABI 8 compiler, build a static driver first,
 then let that driver rebuild and install the complete distribution. From the
 checkout root:
@@ -204,27 +211,26 @@ build cache; `--force` forces compilation even when an output exists.
 
 ## Toolchain prerequisites
 
-- **Linux (Debian/Ubuntu)**: install the LLVM, Clang and LLD packages for a
-  supported LLVM release, plus the target development libraries.
-- **macOS**: install Apple's command-line tools for native ARM64 builds.
-  Install Homebrew `llvm` and optionally `lld` for LLVM backend, bootstrap,
-  Intel or explicit LLD builds. LLD may be packaged separately from LLVM.
+- **Linux**: install GCC or Clang with the target development libraries
+  and a compatible system linker. Install LLVM and LLD for the LLVM backend
+  or stage-1 bootstrap.
+- **macOS**: install Apple's command-line tools for native builds.
+  Install Homebrew `llvm` and optionally `lld` for the LLVM backend, bootstrap
+  or explicit LLD builds. LLD may be packaged separately from LLVM.
 - **BSD**: install LLVM and LLD from the ports/package collection, plus the
   target development libraries.
 
 `--cc NAME` and `--cxx NAME` select the C/Objective-C and C++/Objective-C++
 compilers and override `CC` and `CXX`. Names resolve through `PATH`; executable
-paths, including paths containing spaces, are accepted as one argument. Without
-an override, macOS uses Apple's `/usr/bin/clang` and `/usr/bin/clang++`; other
-hosts use LLVM discovery (`MEH_LLVM_PREFIX/bin`, known installations, then
-`PATH`). Foreign compilers must accept the existing Clang-style target and
-compile arguments. Only compilers needed by the source languages are resolved
-and included in build cache identities. These choices do not select the LLVM
-backend's IR compiler or its link driver.
+paths, including paths containing spaces, are accepted as one argument.
+On local native macOS and Linux targets the default driver is `cc`. You can
+use `CXX` to select a separate C++ driver. Cross-builds require a driver and
+sysroot compatible with the target. The LLVM backend selects its own IR
+compiler and link driver.
 
 | Target format | Required linker |
 |---|---|
-| ELF (Linux/BSD) | `ld.lld` |
+| ELF (Linux/BSD) | System driver's linker for supported native builds, otherwise `ld.lld` |
 | Mach-O (macOS) | Apple `/usr/bin/ld` on macOS; `ld64.lld` on other hosts |
 | COFF (Windows) | `lld-link` |
 | WebAssembly | `wasm-ld` |

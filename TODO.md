@@ -36,10 +36,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   resulting compiler and its output on the Linux amd64 remote. A gate with
   both GNU and LLVM tools denied also needs native platform assembly and
   hosted linking.
-- Verify the amd64 defaults on macOS via Rosetta and on the Linux remote after
-  native acceptance. Retain the LLVM control through acceptance, then remove
-  LLVM paths for non-WebAssembly targets as their native coverage is proven.
-  Use the local host for macOS ARM64 and QEMU for Linux ARM64.
+- Complete the in-tree assembler and hosted ELF and Mach-O linking needed
+  for pure Meh builds without platform compiler tools. Retain the explicit
+  LLVM control until native coverage is proven. Verify on Rosetta,
+  physical Linux AMD64, local macOS ARM64 and QEMU Linux ARM64.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
 - Complete required amd64 instruction families, ELF relocations and producer
   integration, including Linux/BSD ABI coverage.

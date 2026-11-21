@@ -17,7 +17,8 @@ if [ "$suffix" = dylib ]; then
 	mv "$work/app/darwin.meh" "$work/app/main.meh"
 fi
 
-export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_CACHE_DIR="$work/cache"
+unset MEH_BACKEND MEH_AMD64_CALLABLE_ABI
+export MEH_CACHE_DIR="$work/cache"
 build() (
 	source=$1; output=$2
 	set -- build "$source" --stdlib "$root/stdlib" --target "$target" \
