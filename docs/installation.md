@@ -53,12 +53,16 @@ use Apple Clang or Homebrew Clang on macOS and GCC or Clang on Linux.
 Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
 and on ARM64 FreeBSD and Ennui.
 Hosted Linux and FreeBSD builds use target C and linker tools by default.
-On Linux AMD64, the bare selector assembles pure native archive inputs in process. The linker also handles default stripping.
+On Linux ARM64 and AMD64, pure native builds using `--linker=mld` assemble
+hosted assets and link PIE executables and shared libraries in process.
+The linker reads the loader, startup objects and libraries from the native
+installation or `--sysroot`. For a cross build, pass a matching sysroot
+and an explicit `-linux-gnu` or `-linux-musl` triple. Implicit native targets
+use the compiler executable's ELF interpreter to select libc.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and
 zero-fill storage. On Linux ARM64, `--runtime none --linker=mld` also supports
-standalone assembly inputs in stripped executables. Hosted ELF links still
-use platform tools.
+standalone assembly inputs in stripped executables.
 Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
 for code generation through LLVM, including when a requested option is
 unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
@@ -244,7 +248,9 @@ compiler and link driver.
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
 The exact bare `--linker=mld` selector enables in-process linking for native
-macOS builds and stripped runtime-free Linux ARM64 executables.
+macOS and Linux ARM64 and AMD64 builds, including hosted Linux PIEs and
+shared libraries. Fully static system links and LLVM builds use the external
+route.
 An explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External

@@ -17,8 +17,13 @@ cleanup() {
 	if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'ARM64 shared runtime test artefacts: %s\n' "$work" >&2; fi
 }
 trap cleanup EXIT
-cc=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_HOSTED_CC:-}" "$target")
-linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_HOSTED_LD:-}" "$target")
+if [ "${ARM64_HOSTED_LD:-}" = mld ]; then
+	set -- --linker=mld "$@"
+else
+	cc=$(sh "$root/scripts/llvm-tool.sh" clang "${ARM64_HOSTED_CC:-}" "$target")
+	linker=$(sh "$root/scripts/llvm-tool.sh" ld.lld "${ARM64_HOSTED_LD:-}" "$target")
+	set -- --cc "$cc" --linker "$linker" "$@"
+fi
 reader=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf "${ARM64_HOSTED_READELF:-}" "$target")
 mkdir -p "$work/deny/bin"
 cat > "$work/deny/bin/blocked" <<'SH'
@@ -32,7 +37,7 @@ unset MEH_BACKEND
 export MEH_LLVM_PREFIX="$work/deny"
 export MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_CACHE_DIR="$work/cache"
 "$compiler" build "$root/tests/toolchain/fixtures/arm64_elf_hosted/main.meh" --stdlib "$root/stdlib" \
-	--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" \
+	--target "$target" --runtime full --sysroot "$sysroot" \
 	-o "$work/programme" "$@"
 runtime=$(find "$work" -type f -name libmeh_runtime_full.so)
 test -f "$runtime"

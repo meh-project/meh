@@ -1,0 +1,324 @@
+@mod elfobj
+@inc strings
+
+const hostedDirect:int64 = 0
+const hostedGOT:int64 = 1
+const hostedPLT:int64 = 2
+const hostedTLS:int64 = 3
+const hostedRelative:int64 = 4
+const hostedSymbol:int64 = 5
+const hostedTLSOffset:int64 = 6
+
+class linuxHostedPatch
+{
+	section:linuxHostedSection
+	relocation:Relocation
+	definition:linuxHostedDefinition
+	mode:int64
+	kind:int64
+}
+
+class linuxHostedRelocation
+{
+	section:linuxHostedSection
+	offset:int64
+	kind:int64
+	mode:int64
+	definition:linuxHostedDefinition
+	addend:int64
+}
+
+fn hostedSynthetic(name:string, flags:uint64, alignment:int64) linuxHostedSection
+{
+	item = new linuxHostedSection; item.source = new Section(name)
+	item.source.flags = flags; item.source.alignment = alignment
+	ret item
+}
+
+fn hostedSymbolAddress(d:linuxHostedDefinition) int64, error
+{
+	if d.unit == nil or d.symbol.section == Absolute { ret int64(d.symbol.value), nil }
+	index = d.symbol.section - 1
+	if index < 0 or index >= len(d.unit.sections) { ret 0, objectError("invalid section for symbol '" + d.name + "'") }
+	section = d.unit.sections[index]
+	if section.group == nil { ret 0, objectError("symbol '" + d.name + "' refers to a non-loadable section") }
+	ret section.address + int64(d.symbol.value), nil
+}
+
+fn hostedSymbolTLS(d:linuxHostedDefinition) bool
+{
+	ret d.symbol.type == TLSType
+}
+
+fn hostedRelocationMode(machine:int64, kind:int64) int64
+{
+	if machine == MachineAMD64
+	{
+		match kind
+		{
+			case AMD64GOTPCREL, AMD64GOTPCRELX, AMD64REXGOTPCRELX: ret hostedGOT
+			case AMD64PLT32: ret hostedPLT
+			case AMD64GOTTPOFF: ret hostedTLS
+			case AMD64DTPOFF32, AMD64DTPOFF64: ret hostedTLSOffset
+		}
+	}
+	else
+	{
+		match kind
+		{
+			case ARM64ADRGOTPage, ARM64LD64GOTLo12: ret hostedGOT
+			case ARM64Call26, ARM64Jump26: ret hostedPLT
+			case ARM64TLSIEADRGOTTPRELPage, ARM64TLSIELD64GOTTPRELLo12: ret hostedTLS
+			case ARM64TLSDESCADRPage, ARM64TLSDESCLD64Lo12, ARM64TLSDESCAddLo12, ARM64TLSDESCCall: ret hostedTLSOffset
+		}
+	}
+	ret hostedDirect
+}
+
+fn hostedDynType(machine:int64, amd:int64, arm:int64) int64
+{
+	if machine == MachineAMD64 { ret amd }
+	ret arm
+}
+
+extend class linuxHostedLink
+{
+	fn resolution(unit:linuxHostedObject, index:int64) linuxHostedDefinition, error
+	{
+		s = unit.object.symbols[index]
+		if s.binding == Local or (s.section != Undefined and (s.visibility & 3) != 0)
+		{
+			d = unit.locals[index]
+			if d == nil
+			{
+				d = new linuxHostedDefinition; d.unit = unit; d.symbol = s; d.name = s.name
+				unit.locals[index] = d
+			}
+			ret d, nil
+		}
+		d = self.definitions[s.name]
+		if d == nil { d = self.imports[s.name] }
+		if d != nil { ret d, nil }
+		if s.binding != Weak { ret nil, objectError(unit.path + ": undefined symbol '" + s.name + "'") }
+		d = self.weak[s.name]
+		if d == nil
+		{
+			d = new linuxHostedDefinition; d.symbol = s; d.name = s.name
+			self.weak[s.name] = d
+		}
+		ret d, nil
+	}
+
+	fn dynamicSymbol(d:linuxHostedDefinition)
+	{
+		if d.dynamicIndex != 0 { ret }
+		d.dynamicIndex = len(self.dynamicSymbols) + 1
+		append(self.dynamicSymbols, d)
+	}
+
+	fn dynamicReloc(section:linuxHostedSection, offset:int64, kind:int64, mode:int64, d:linuxHostedDefinition, addend:int64)
+	{
+		r = new linuxHostedRelocation; r.section = section; r.offset = offset; r.kind = kind; r.mode = mode
+		r.definition = d; r.addend = addend; append(self.fixups, r)
+	}
+
+	fn relativeSlot(section:linuxHostedSection, offset:int64, d:linuxHostedDefinition, addend:int64)
+	{
+		self.dynamicReloc(section, offset, hostedDynType(self.request.machine, 8, 1027), hostedRelative, d, addend)
+	}
+
+	fn preemptable(d:linuxHostedDefinition) bool
+	{
+		if d.unit == nil { ret d.symbol.section == Undefined }
+		ret self.request.interpreter == "" and !self.request.symbolic and d.symbol.binding != Local and d.symbol.visibility == 0
+	}
+
+	fn allocateGOT(d:linuxHostedDefinition)
+	{
+		if d.gotOffset > 0 { ret }
+		d.gotOffset = self.got.source.size + 1; self.got.source.size += 8
+		if self.preemptable(d)
+		{
+			self.dynamicSymbol(d)
+			self.dynamicReloc(self.got, d.gotOffset - 1, hostedDynType(self.request.machine, 6, 1025), hostedSymbol, d, 0)
+		}
+		else if d.symbol.section != Absolute { self.relativeSlot(self.got, d.gotOffset - 1, d, 0) }
+		else
+		{
+			r = new Relocation; r.offset = d.gotOffset - 1
+			p = new linuxHostedPatch; p.section = self.got; p.relocation = r; p.definition = d
+			p.kind = hostedDynType(self.request.machine, AMD64Abs64, ARM64Abs64); append(self.patches, p)
+		}
+	}
+
+	fn allocatePLT(d:linuxHostedDefinition)
+	{
+		if d.pltOffset > 0 { ret }
+		self.allocateGOT(d)
+		d.pltOffset = self.plt.source.size + 1
+		self.plt.source.size += 16
+	}
+
+	fn allocateTLS(d:linuxHostedDefinition) error
+	{
+		if !hostedSymbolTLS(d) { ret objectError("TLS relocation refers to non-TLS symbol '" + d.name + "'") }
+		if d.tlsOffset > 0 { ret nil }
+		d.tlsOffset = self.got.source.size + 1; self.got.source.size += 8
+		mode = hostedTLSOffset
+		if self.preemptable(d) { self.dynamicSymbol(d); mode = hostedSymbol }
+		self.dynamicReloc(self.got, d.tlsOffset - 1, hostedDynType(self.request.machine, 18, 1030), mode, d, 0)
+		ret nil
+	}
+
+	fn prepareRelocations() error
+	{
+		self.got = hostedSynthetic(".got", Alloc | Write, 3)
+		self.plt = hostedSynthetic(".plt", Alloc | Exec, 4)
+		// Keep the GOT base available for startup objects which name it.
+		append(self.sections, self.got); append(self.sections, self.plt)
+		self.defineLayoutSymbol("_GLOBAL_OFFSET_TABLE_", self.got)
+		self.defineLayoutSymbol("_DYNAMIC", self.dynamic)
+		self.defineLayoutSymbol("__ehdr_start", self.base)
+		if self.request.interpreter == ""
+		{
+			for d = self.order
+			{
+				if self.definitions[d.name] == d and (d.symbol.visibility & 3) != 1 and (d.symbol.visibility & 3) != 2
+				{ self.dynamicSymbol(d) }
+			}
+		}
+		for section = self.sections
+		{
+			if len(section.source.relocations) == 0 { continue }
+			occupied = bytes((len(section.source.data) + 7) / 8)
+			for r = section.source.relocations
+			{
+				width = relocationWidth(self.request.machine, r.type)
+				for at = r.offset; at < r.offset + width; at += 1
+				{
+					mask = byte(1 << (at & 7))
+					if (occupied[at >> 3] & mask) != 0
+					{ ret objectError(section.owner.path + ": overlapping ELF relocation fields in '" + section.source.name + "'") }
+					occupied[at >> 3] |= mask
+				}
+				d, e = self.resolution(section.owner, r.symbol)
+				if e != nil { ret e }
+				e = self.prepareRelocation(section, r, d)
+				if e != nil { ret error(section.owner.path + "(" + section.source.name + "+" + r.offset.str() + "): " + e.str()) }
+			}
+		}
+		self.got.source.data = bytes(self.got.source.size)
+		self.plt.source.data = bytes(self.plt.source.size)
+		ret nil
+	}
+
+	fn defineLayoutSymbol(name:string, section:linuxHostedSection)
+	{
+		if self.definitions[name] != nil { ret }
+		fake = new linuxHostedObject; fake.sections = [section]
+		d = new linuxHostedDefinition; d.name = name; d.unit = fake; d.symbol = new Symbol
+		d.symbol.name = name; d.symbol.section = 1; d.symbol.visibility = 2
+		self.definitions[name] = d
+	}
+
+	fn prepareRelocation(section:linuxHostedSection, r:Relocation, d:linuxHostedDefinition) error
+	{
+		machine = self.request.machine
+		mode = hostedRelocationMode(machine, r.type)
+		kind = r.type
+		if mode == hostedGOT
+		{
+			self.allocateGOT(d)
+			if machine == MachineAMD64 { kind = AMD64PC32 }
+			else if kind == ARM64ADRGOTPage { kind = ARM64ADRPrelPageHi21 }
+			else { kind = ARM64LDST64AbsLo12 }
+		}
+		else if mode == hostedPLT
+		{
+			if self.preemptable(d) { self.allocatePLT(d) }
+			else { mode = hostedDirect }
+		}
+		else if mode == hostedTLS
+		{
+			e = self.allocateTLS(d); if e != nil { ret e }
+			if machine == MachineAMD64 { kind = AMD64PC32 }
+			else if kind == ARM64TLSIEADRGOTTPRELPage { kind = ARM64ADRPrelPageHi21 }
+			else { kind = ARM64LDST64AbsLo12 }
+		}
+		else if mode == hostedTLSOffset
+		{
+			if machine != MachineAMD64 or self.preemptable(d) or !hostedSymbolTLS(d)
+			{ ret objectError("unsupported hosted TLS model for '" + d.name + "'") }
+			kind = AMD64Abs32S; if r.type == AMD64DTPOFF64 { kind = AMD64Abs64 }
+		}
+		else if kind == hostedDynType(machine, AMD64Abs64, ARM64Abs64) and d.symbol.section != Absolute
+		{
+			if (section.source.flags & Write) == 0 { ret objectError("absolute relocation would require a text relocation for '" + d.name + "'") }
+			if self.preemptable(d)
+			{
+				self.dynamicSymbol(d)
+				self.dynamicReloc(section, r.offset, kind, hostedSymbol, d, r.addend)
+			}
+			else { self.relativeSlot(section, r.offset, d, r.addend) }
+			ret nil
+		}
+		else
+		{
+			if d.unit == nil and d.symbol.section == Undefined
+			{ ret objectError("direct relocation against imported symbol '" + d.name + "' requires PIC") }
+			if kind == hostedDynType(machine, AMD64Abs32, ARM64Abs32) or (machine == MachineAMD64 and kind == AMD64Abs32S) or (machine == MachineARM64 and kind == ARM64Abs16)
+			{
+				if d.symbol.section != Absolute { ret objectError("narrow absolute relocation cannot encode a PIE address") }
+			}
+		}
+		p = new linuxHostedPatch; p.section = section; p.relocation = r
+		p.definition = d; p.mode = mode; p.kind = kind; append(self.patches, p)
+		ret nil
+	}
+
+	fn writePLT(output:[]byte, d:linuxHostedDefinition) error
+	{
+		if d.pltOffset == 0 { ret nil }
+		at = self.plt.address + d.pltOffset - 1
+		target = self.got.address + d.gotOffset - 1
+		if self.request.machine == MachineAMD64
+		{
+			output[at] = 0xff; output[at + 1] = 0x25
+			put(output, at + 2, 4, uint64(target - at - 6))
+			ret nil
+		}
+		put(output, at, 4, 0x90000010) // adrp x16, GOT
+		put(output, at + 4, 4, 0xf9400211) // ldr x17, [x16, #GOT lo12]
+		put(output, at + 8, 4, 0xd61f0220) // br x17
+		put(output, at + 12, 4, 0xd503201f)
+		e = patchLinuxARM64Instruction(output, at, uint64(at), ARM64ADRPrelPageHi21, uint64(target), 0)
+		if e != nil { ret e }
+		ret patchLinuxARM64Instruction(output, at + 4, uint64(at + 4), ARM64LDST64AbsLo12, uint64(target), 0)
+	}
+
+	fn writePatches(output:[]byte) error
+	{
+		for d = self.dynamicSymbols
+		{
+			e = self.writePLT(output, d); if e != nil { ret e }
+		}
+		for p = self.patches
+		{
+			at = p.section.address + p.relocation.offset; d = p.definition; value = int64(0)
+			match p.mode
+			{
+				case hostedGOT: value = self.got.address + d.gotOffset - 1
+				case hostedPLT: value = self.plt.address + d.pltOffset - 1
+				case hostedTLS: value = self.got.address + d.tlsOffset - 1
+				default: {
+					address, e = hostedSymbolAddress(d); if e != nil { ret e }
+					value = address
+					if p.mode == hostedTLSOffset { value -= self.tlsAddress }
+				}
+			}
+			e = patchLinuxImage(output, at, uint64(at), self.request.machine, p.kind, uint64(value), p.relocation.addend)
+			if e != nil { ret error(p.section.owner.path + ": " + d.name + ": " + e.str()) }
+		}
+		ret nil
+	}
+}

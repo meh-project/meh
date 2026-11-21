@@ -1,0 +1,260 @@
+@mod mehc
+@inc ./targetimage
+@inc compiler
+@inc crypto
+@inc elfobj
+@inc os
+@inc strings
+
+fn usesInternalLinuxHosted(o:BuildOptions) bool
+{
+	ret o.linker == "mld" and targetOsName(selectedTarget(o)) == "linux" and
+		(isARM64ELFBackend(o) or isAMD64NativeBackend(o)) and !o.freestanding and
+		!o.staticLink and !o.staticNative
+}
+
+class linuxHostedInputs
+{
+	system:LinuxSystemInputs
+	search:[]string
+	active:map[string]bool
+	snapshot:crypto.Sha256
+
+	fn init(system:LinuxSystemInputs)
+	{
+		self.system = system; self.search = new([]string)
+		self.active = new(map[string]bool); self.snapshot = new crypto.Sha256
+	}
+
+	fn library(name:string, needed:bool) elfobj.LinuxLinkInput, error
+	{
+		if name == "" or strings.Contains(name, "/") { ret nil, error("invalid Linux library name '" + name + "'") }
+		names = ["lib" + name + ".so", "lib" + name + ".a"]
+		if name[0] == 58 { names = [strings.Substring(name, 1, len(name) - 1)] }
+		for directory = self.search
+		{
+			for basename = names
+			{
+				path = os.PathJoin(directory, basename)
+				if os.Exists(path) { ret self.read(path, needed, 0) }
+			}
+		}
+		for basename = names
+		{
+			path, e = linuxUniqueFile(self.system.directories, basename)
+			if e != nil { ret nil, e }
+			if path != "" { ret self.read(path, needed, 0) }
+		}
+		ret nil, error("could not find Linux library '" + name + "'")
+	}
+
+	fn read(path:string, needed:bool, depth:int64) elfobj.LinuxLinkInput, error
+	{
+		if depth > 32 { ret nil, error(path + ": nested library script limit exceeded") }
+		canonical, e = os.Realpath(path); if e != nil { ret nil, error(path + ": " + e.str()) }
+		if self.active[canonical] { ret nil, error(path + ": recursive library script") }
+		info, statError = os.StatInfo(canonical)
+		if statError != nil { ret nil, statError }
+		if !info.IsRegular() { ret nil, error(path + ": expected a regular link input") }
+		data, e = readBuildCacheBytes(canonical, buildCacheRecordMaxLimit)
+		if e != nil { ret nil, error(path + ": " + e.str()) }
+		if self.snapshot != nil
+		{
+			cacheDigestField(self.snapshot, path); cacheDigestField(self.snapshot, canonical)
+			cacheDigestField(self.snapshot, len(data).str()); cacheDigestBytes(self.snapshot, data)
+		}
+		result = new elfobj.LinuxLinkInput; result.path = path; result.asNeeded = needed
+		if len(data) >= 4 and data[0] == 127 and str(data, 1, 3) == "ELF"
+		{
+			result.data = data; ret result, nil
+		}
+		if len(data) >= 8 and str(data, 0, 8) == "!<arch>\n" { result.data = data; ret result, nil }
+		if len(data) > 1048576 { ret nil, error(path + ": input is neither an ELF file nor a bounded library script") }
+		for b = data { if b == 0 { ret nil, error(path + ": unsupported binary link input") } }
+		operands, e = parseLinuxLibraryScript(path, str(data, 0, len(data)), self.system.format)
+		if e != nil { ret nil, e }
+		self.active[canonical] = true
+		group, e = self.scriptInputs(operands, dirOf(path), needed, depth + 1)
+		self.active[canonical] = false
+		if e != nil { ret nil, e }
+		result.group = group
+		ret result, nil
+	}
+
+	fn scriptInputs(operands:[]LinuxLibraryOperand, directory:string, needed:bool, depth:int64) []elfobj.LinuxLinkInput, error
+	{
+		result = new([]elfobj.LinuxLinkInput)
+		for operand = operands
+		{
+			item:elfobj.LinuxLinkInput = nil; e:error = nil
+			deferLibrary = needed or operand.asNeeded
+			if operand.group != nil
+			{
+				group, groupError = self.scriptInputs(operand.group, directory, deferLibrary, depth + 1)
+				if groupError != nil { ret nil, groupError }
+				item = new elfobj.LinuxLinkInput; item.group = group; item.rescan = operand.rescan
+			}
+			else
+			{
+				name = operand.name
+				path = os.PathJoin(directory, name)
+				if os.IsAbs(name) { path = os.PathJoin(self.system.root, strings.TrimPrefix(os.Clean(name), "/")) }
+				else if !os.Exists(path) and !strings.Contains(name, "/")
+				{
+					for dir = self.system.directories
+					{
+						candidate = os.PathJoin(dir, name)
+						if os.Exists(candidate) { path = candidate; break }
+					}
+				}
+				item, e = self.read(path, deferLibrary, depth)
+			}
+			if e != nil { ret nil, e }
+			append(result, item)
+		}
+		ret result, nil
+	}
+}
+
+fn appendLinuxHostedRunpaths(paths:[]string, o:BuildOptions, triple:string, dynlibs:[]string, shared:bool)
+{
+	for path = dynlibs { linuxAppendDirectory(paths, dirOf(path)) }
+	if !shared
+	{
+		for path = executableLibraryPaths(o, triple, o.externalRuntimePath != "") { linuxAppendDirectory(paths, path) }
+	}
+	else if o.externalRuntimePath != "" and !o.staticRuntime
+	{
+		linuxAppendDirectory(paths, "$ORIGIN")
+		linuxAppendDirectory(paths, dirOf(o.externalRuntimePath))
+	}
+}
+
+fn linuxHostedLinkFlags(flags:[]string, files:linuxHostedInputs, rpaths:[]string) []string, error
+{
+	libraries = new([]string)
+	for flag = flags
+	{
+		if strings.HasPrefix(flag, "-L") and len(flag) > 2
+		{ linuxAppendDirectory(files.search, strings.Substring(flag, 2, len(flag) - 2)); continue }
+		if strings.HasPrefix(flag, "-l") and len(flag) > 2
+		{ append(libraries, strings.Substring(flag, 2, len(flag) - 2)); continue }
+		if strings.HasPrefix(flag, "-Wl,-rpath,") and len(flag) > 11
+		{ linuxAppendDirectory(rpaths, strings.Substring(flag, 11, len(flag) - 11)); continue }
+		ret nil, error("in-process Linux linker does not support '" + flag + "'")
+	}
+	ret libraries, nil
+}
+
+class LinuxHostedRecipe
+{
+	files:linuxHostedInputs
+	request:elfobj.LinuxLinkRequest
+	objectIndex:int64
+}
+
+fn linuxHostedRecipeIdentity(recipe:LinuxHostedRecipe) string, error
+{
+	state = recipe.files.snapshot
+	r = recipe.request
+	cacheDigestField(state, "elf-hosted-mld-v1"); cacheDigestField(state, r.machine.str())
+	cacheDigestField(state, r.interpreter); cacheDigestField(state, r.soname)
+	cacheDigestField(state, r.runpath); cacheDigestField(state, r.symbolic.str())
+	loader = recipe.files.system.loader
+	identity, e = executableContentHash(loader)
+	if e != nil { ret "", e }
+	cacheDigestField(state, loader); cacheDigestField(state, identity)
+	recipe.files.snapshot = nil
+	ret cacheDigestFinish(state), nil
+}
+
+fn prepareLinuxHostedRecipe(o:BuildOptions, triple:string, links:[]compiler.LinkDirective, dynlibs:[]string, logicalOutput:string, shared:bool) LinuxHostedRecipe, error
+{
+	if len(o.sanitizers) > 0 or o.entryExplicit or o.linkerScriptExplicit or len(o.extraArgs) > 0
+	{ ret nil, error("in-process hosted Linux linking does not support sanitizers, alternate entry points, linker scripts or extra driver arguments") }
+	system, e = resolveLinuxSystemInputs(triple, o.sysroot, shared)
+	if e != nil { ret nil, e }
+	files = new linuxHostedInputs(system)
+	recipe = new LinuxHostedRecipe; recipe.files = files
+	rpaths = new([]string)
+	flags = new([]string)
+	for flag = o.linkArgs { append(flags, flag) }
+	for flag = buildLinkFlags(links, "linux", o.frameworks) { append(flags, flag) }
+	libraries, e = linuxHostedLinkFlags(flags, files, rpaths); if e != nil { ret nil, e }
+	appendLinuxHostedRunpaths(rpaths, o, triple, dynlibs, shared)
+	request = new elfobj.LinuxLinkRequest
+	request.machine = system.machine; request.inputs = new([]elfobj.LinuxLinkInput)
+	if shared { request.soname = os.Base(logicalOutput) }
+	else { request.interpreter = system.interpreter }
+	request.runpath = strings.Join(rpaths, ":"); request.symbolic = o.libraryWholeObject
+	request.retainSymbols = !shouldStrip(o) and !omitLocalSymbols(o)
+	for path = [system.startup, system.initHead]
+	{
+		if path == "" { continue }
+		input, e = files.read(path, false, 0); if e != nil { ret nil, e }; append(request.inputs, input)
+	}
+	recipe.objectIndex = len(request.inputs)
+	for library = libraries
+	{
+		input, e = files.library(library, false); if e != nil { ret nil, e }; append(request.inputs, input)
+	}
+	for path = dynlibs
+	{
+		input, e = files.read(path, false, 0); if e != nil { ret nil, e }; append(request.inputs, input)
+	}
+	for path = [o.externalStdlibPath, o.externalRuntimePath]
+	{
+		if path == "" { continue }
+		input, e = files.read(path, false, 0); if e != nil { ret nil, e }; append(request.inputs, input)
+	}
+	if !system.musl
+	{
+		for library = ["pthread", "m"]
+		{
+			if listContains(libraries, library) { continue }
+			input, e = files.library(library, true); if e != nil { ret nil, e }; append(request.inputs, input)
+		}
+	}
+	for path = [system.libc, system.initTail]
+	{
+		input, e = files.read(path, false, 0); if e != nil { ret nil, e }
+		if system.musl and path == system.libc { input.soname = "libc.so" }
+		append(request.inputs, input)
+	}
+	recipe.request = request
+	ret recipe, nil
+}
+
+fn inTreeLinuxLink(o:BuildOptions, triple:string, objects:[]string, links:[]compiler.LinkDirective, dynlibs:[]string, logicalOutput:string, image:string, shared:bool) []byte, error
+{
+	recipe = o.linuxHostedRecipe
+	if recipe == nil
+	{
+		prepared, e = prepareLinuxHostedRecipe(o, triple, links, dynlibs, logicalOutput, shared)
+		if e != nil { ret nil, e }
+		recipe = prepared
+	}
+	recipe.files.snapshot = nil
+	request = new elfobj.LinuxLinkRequest
+	request.machine = recipe.request.machine; request.interpreter = recipe.request.interpreter
+	request.soname = recipe.request.soname; request.runpath = recipe.request.runpath
+	request.symbolic = recipe.request.symbolic; request.retainSymbols = recipe.request.retainSymbols
+	request.inputs = new([]elfobj.LinuxLinkInput)
+	for index = 0; index < recipe.objectIndex; index += 1 { append(request.inputs, recipe.request.inputs[index]) }
+	for path = objects
+	{
+		input, e = recipe.files.read(path, false, 0); if e != nil { ret nil, e }
+		append(request.inputs, input)
+	}
+	for index = recipe.objectIndex; index < len(recipe.request.inputs); index += 1
+	{ append(request.inputs, recipe.request.inputs[index]) }
+	printVerbose(o, ["mld (in-process)", triple, logicalOutput])
+	result, linkError = elfobj.LinkLinuxHosted(request)
+	if linkError != nil { ret nil, linkError }
+	if !targetimage.LinkedImageMatchesTarget(result.image, triple, shared)
+	{ ret nil, error("in-process linker produced an incompatible ELF image") }
+	mode = int64(0o644); if !shared { mode = 0o755 }
+	e = writeArtifactBytes(image, result.image, mode)
+	if e != nil { ret nil, e }
+	ret result.image, nil
+}

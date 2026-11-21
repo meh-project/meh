@@ -45,6 +45,12 @@ runtime=$(find "$work/project" -path "*/full/libmeh_runtime_full.$suffix")
 stdlib=$(find "$work/project" -path "*/full/libmeh_std_full.$suffix")
 test -f "$runtime" && test -f "$stdlib"
 if [ "$platform" = darwin ]; then
+	if [ "${AMD64_HOSTED_LD:-}" = mld ]; then
+		for image in "$work/programme" "$runtime" "$stdlib"; do
+			/usr/bin/codesign --verify --strict "$image"
+			/usr/bin/dyld_info -validate_only "$image"
+		done
+	fi
 	/usr/bin/nm -u "$work/programme" > "$work/imports"
 else
 	reader=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf "${AMD64_HOSTED_READELF:-}" "$target")

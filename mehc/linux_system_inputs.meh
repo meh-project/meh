@@ -1,0 +1,182 @@
+@mod mehc
+@inc elfobj
+@inc object
+@inc os
+@inc strings
+
+class LinuxSystemInputs
+{
+	root:string
+	architecture:string
+	format:string
+	machine:int64
+	musl:bool
+	directories:[]string
+	interpreter:string
+	loader:string
+	startup:string
+	initHead:string
+	initTail:string
+	libc:string
+}
+
+fn linuxELFInput(path:string, machine:int64, kind:int64) object.ELFImage, error
+{
+	data, e = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+	if e != nil { ret nil, error(path + ": " + e.str()) }
+	image, parseError = object.ParseELFImage(data)
+	if parseError != nil { ret nil, error(path + ": " + parseError.str()) }
+	if image.bits != 64 or image.encoding != 1 or image.machine != machine or image.flags != 0 or
+		(image.osABI != 0 and image.osABI != 3) or image.type != kind
+	{ ret nil, error(path + ": ELF format or architecture does not match Linux target") }
+	ret image, nil
+}
+
+fn linuxAppendDirectory(directories:[]string, path:string)
+{
+	for previous = directories { if previous == path { ret } }
+	append(directories, path)
+}
+
+fn linuxUniqueFile(directories:[]string, name:string) string, error
+{
+	result = ""; binding = ""
+	for directory = directories
+	{
+		path = os.PathJoin(directory, name)
+		info, e = os.StatInfo(path)
+		if e != nil { continue }
+		if !info.IsRegular() { ret "", error(path + ": expected a regular file") }
+		actual, bindingError = os.Realpath(path); if bindingError != nil { ret "", bindingError }
+		if result != "" and actual != binding
+		{ ret "", error("ambiguous Linux system input '" + name + "': " + result + " and " + path) }
+		if result == "" { result = path; binding = actual }
+	}
+	ret result, nil
+}
+
+fn linuxSystemDirectories(inputs:LinuxSystemInputs, native:bool) []string
+{
+	directories = new([]string); arch = inputs.architecture
+	multiarch = arch + "-linux-gnu"
+	if inputs.musl { multiarch = arch + "-linux-musl" }
+	for directory = ["lib/" + multiarch, "usr/lib/" + multiarch, "usr/" + multiarch + "/lib"]
+	{
+		linuxAppendDirectory(directories, os.PathJoin(inputs.root, directory))
+	}
+	if inputs.musl
+	{
+		linuxAppendDirectory(directories, os.PathJoin(inputs.root, "lib/musl"))
+		if arch == "x86_64" { linuxAppendDirectory(directories, os.PathJoin(inputs.root, "usr/lib/x86_64-linux-musl")) }
+	}
+	if arch == "x86_64"
+	{
+		linuxAppendDirectory(directories, os.PathJoin(inputs.root, "lib64"))
+		linuxAppendDirectory(directories, os.PathJoin(inputs.root, "usr/lib64"))
+	}
+	if inputs.root != "/" { linuxAppendDirectory(directories, os.PathJoin(inputs.root, "lib64/" + multiarch)) }
+	for directory = ["lib", "usr/lib"] { linuxAppendDirectory(directories, os.PathJoin(inputs.root, directory)) }
+	if native { linuxAppendDirectory(directories, "/usr/local/lib") }
+	ret directories
+}
+
+fn linuxSystemLayout(target:string, root:string) LinuxSystemInputs, error
+{
+	if targetOsName(target) != "linux" { ret nil, error("hosted ELF linking requires a Linux target") }
+	inputs = new LinuxSystemInputs; inputs.architecture = muslArch(target)
+	match inputs.architecture
+	{
+		case "aarch64": { inputs.machine = elfobj.MachineARM64; inputs.format = "elf64-littleaarch64"; inputs.interpreter = "/lib/ld-linux-aarch64.so.1" }
+		case "x86_64": { inputs.machine = elfobj.MachineAMD64; inputs.format = "elf64-x86-64"; inputs.interpreter = "/lib64/ld-linux-x86-64.so.2" }
+		default: ret nil, error("unsupported Linux hosted architecture '" + target + "'")
+	}
+	inputs.musl = strings.HasSuffix(target, "-linux-musl")
+	if !inputs.musl and !strings.HasSuffix(target, "-linux-gnu") { ret nil, error("Linux hosted linking requires a glibc or musl target") }
+	if inputs.musl { inputs.interpreter = "/lib/ld-musl-" + inputs.architecture + ".so.1" }
+	native = root == ""
+	if native
+	{
+		if targetOsName(hostTriple()) != "linux" or inputs.architecture != muslArch(hostTriple())
+		{ ret nil, error("cross-architecture Linux linking requires --sysroot") }
+		file, e = os.Open("/proc/self/exe", "r")
+		if e != nil { ret nil, error("cannot inspect the compiler's Linux interpreter: " + e.str()) }
+		interpreter, interpreterError = object.ReadELFInterpreter(file)
+		file.close()
+		if interpreterError != nil { ret nil, interpreterError }
+		if interpreter != "" and os.Base(interpreter) == os.Base(inputs.interpreter) { inputs.interpreter = interpreter }
+		root = "/"
+	}
+	absolute, e = os.Realpath(root)
+	if e != nil { ret nil, error("could not resolve Linux sysroot: " + e.str()) }
+	if !os.Isdir(absolute) { ret nil, error("Linux sysroot is not a directory") }
+	inputs.root = absolute
+	inputs.directories = linuxSystemDirectories(inputs, native)
+	ret inputs, nil
+}
+
+fn linuxELFHasSoname(image:object.ELFImage, name:string) bool
+{
+	for table = image.dynamicTables
+	{
+		for item = table.entries { if item.tag == 14 and item.stringValue == name { ret true } }
+	}
+	ret false
+}
+
+fn linuxSystemLoader(inputs:LinuxSystemInputs) error
+{
+	name = os.Base(inputs.interpreter)
+	path, e = linuxUniqueFile(inputs.directories, name)
+	if e != nil { ret e }
+	if path == "" and inputs.musl { path, e = linuxUniqueFile(inputs.directories, "libc.so"); if e != nil { ret e } }
+	if path == "" { ret error("missing Linux loader '" + name + "' under " + inputs.root) }
+	image, imageError = linuxELFInput(path, inputs.machine, 3)
+	if imageError != nil { ret imageError }
+	if inputs.musl
+	{
+		if linuxELFHasSoname(image, "libc.so.6") { ret error(path + ": glibc cannot provide the musl loader") }
+	}
+	else if !linuxELFHasSoname(image, name) { ret error(path + ": glibc loader has an incompatible SONAME") }
+	inputs.loader = path
+	ret nil
+}
+
+fn linuxSystemCRT(inputs:LinuxSystemInputs, name:string) string, error
+{
+	path, e = linuxUniqueFile(inputs.directories, name)
+	if e != nil { ret "", e }
+	if path == "" { ret "", error("missing Linux PIE startup object '" + name + "' under " + inputs.root) }
+	_, e = linuxELFInput(path, inputs.machine, 1)
+	ret path, e
+}
+
+fn resolveLinuxSystemInputs(target:string, root:string, shared:bool) LinuxSystemInputs, error
+{
+	inputs, e = linuxSystemLayout(target, root)
+	if e != nil { ret nil, e }
+	e = linuxSystemLoader(inputs); if e != nil { ret nil, e }
+	if !shared
+	{
+		startup, startupError = linuxSystemCRT(inputs, "Scrt1.o"); if startupError != nil { ret nil, startupError }
+		inputs.startup = startup
+	}
+	head, e = linuxSystemCRT(inputs, "crti.o"); if e != nil { ret nil, e }
+	inputs.initHead = head
+	tail, e = linuxSystemCRT(inputs, "crtn.o"); if e != nil { ret nil, e }
+	inputs.initTail = tail
+	if inputs.musl { inputs.libc = inputs.loader }
+	else
+	{
+		path, lookupError = linuxUniqueFile(inputs.directories, "libc.so")
+		if lookupError != nil { ret nil, lookupError }
+		if path == "" { ret nil, error("missing glibc link input 'libc.so' under " + inputs.root) }
+		runtime, runtimeError = linuxUniqueFile(inputs.directories, "libc.so.6")
+		if runtimeError != nil { ret nil, runtimeError }
+		if runtime == "" { ret nil, error("missing glibc runtime 'libc.so.6' under " + inputs.root) }
+		image, imageError = linuxELFInput(runtime, inputs.machine, 3)
+		if imageError != nil { ret nil, imageError }
+		if !linuxELFHasSoname(image, "libc.so.6") { ret nil, error(runtime + ": glibc runtime has an incompatible SONAME") }
+		inputs.libc = path
+	}
+	ret inputs, nil
+}

@@ -1,0 +1,349 @@
+@mod elfobj
+@inc strings
+
+const hostedPage:int64 = 65536
+
+class linuxHostedSectionGroup
+{
+	name:string
+	flags:uint64
+	kind:int64
+	alignment:int64
+	entrySize:int64
+	offset:int64
+	size:int64
+	index:int64
+	nameOffset:int64
+	link:int64
+	info:int64
+	protection:int64
+	relro:bool
+	members:[]linuxHostedSection
+}
+
+class linuxHostedImage
+{
+	link:linuxHostedLink
+	groups:[]linuxHostedSectionGroup
+	byName:map[string]linuxHostedSectionGroup
+	segments:[]executableLoad
+	sectionNames:[]byte
+	sectionOffset:int64
+	fileEnd:int64
+	programCount:int64
+	rw:executableLoad
+	relroEnd:int64
+	tlsFileSize:int64
+	tlsPresent:bool
+	interpreter:linuxHostedSection
+	unwind:linuxHostedUnwind
+
+	fn init(link:linuxHostedLink)
+	{
+		self.link = link; self.groups = new([]linuxHostedSectionGroup); self.byName = new(map[string]linuxHostedSectionGroup)
+		self.segments = new([]executableLoad); self.sectionNames = [byte(0)]
+	}
+}
+
+fn hostedAppendString(table:[]byte, name:string) int64
+{
+	start = len(table)
+	for c = strbytes(name) { append(table, c) }
+	append(table, byte(0))
+	ret start
+}
+
+fn hostedSectionSize(s:Section) int64
+{
+	if s.type == Nobits { ret s.size }
+	ret len(s.data)
+}
+
+fn hostedName(s:Section) string
+{
+	if strings.HasPrefix(s.name, ".init_array.") { ret ".init_array" }
+	if strings.HasPrefix(s.name, ".fini_array.") { ret ".fini_array" }
+	ret s.name
+}
+
+fn orderHostedInitialisers(items:[]linuxHostedSection)
+{
+	for index = 1; index < len(items); index += 1
+	{
+		item = items[index]; at = index
+		for at > 0 and items[at - 1].priority > item.priority
+		{
+			items[at] = items[at - 1]; at -= 1
+		}
+		items[at] = item
+	}
+}
+
+fn hostedRelro(s:Section) bool
+{
+	ret s.name == ".dynamic" or s.name == ".got" or strings.HasPrefix(s.name, ".data.rel.ro") or
+		s.type == InitArray or s.type == 15 or s.type == 16 or ((s.flags & TLS) != 0 and s.type != Nobits)
+}
+
+extend class linuxHostedImage
+{
+	fn group(s:linuxHostedSection) error
+	{
+		source = s.source
+		if (source.flags & Write) != 0 and (source.flags & Exec) != 0
+		{ ret objectError("invalid or writable executable hosted section '" + source.name + "'") }
+		name = hostedName(source)
+		// Merge contributions without promising SHF_MERGE deduplication or
+		// preserving link-time-only flags from relocatable objects.
+		flags = source.flags & (Alloc | Write | Exec | TLS)
+		kind = source.type
+		if name == ".eh_frame" and kind == AMD64Unwind { kind = Progbits }
+		g = self.byName[name]
+		if g == nil
+		{
+			g = new linuxHostedSectionGroup; g.name = name; g.flags = flags; g.kind = kind
+			g.protection = executableLoadFlags(source); g.members = new([]linuxHostedSection)
+			g.relro = hostedRelro(source); g.index = len(self.groups) + 1
+			g.nameOffset = hostedAppendString(self.sectionNames, name)
+			self.byName[name] = g; append(self.groups, g)
+		}
+		if g.flags != flags or g.kind != kind { ret objectError("conflicting attributes for hosted section '" + name + "'") }
+		if source.alignment > g.alignment { g.alignment = source.alignment }
+		if source.entrySize > g.entrySize { g.entrySize = source.entrySize }
+		if name != source.name
+		{
+			priority = int64(0)
+			for i = len(name) + 1; i < len(source.name); i += 1
+			{
+				c = source.name[i]
+				if c < 48 or c > 57 or priority > 6553 { ret objectError("invalid ELF initialiser priority '" + source.name + "'") }
+				priority = priority * 10 + int64(c - 48)
+			}
+			if priority > 65535 { ret objectError("ELF initialiser priority exceeds limit") }
+			s.priority = priority
+		}
+		else { s.priority = 65535 }
+		s.group = g; s.index = g.index
+		append(g.members, s)
+		ret nil
+	}
+
+	fn placeGroup(g:linuxHostedSectionGroup, offset:int64) int64, error
+	{
+		start = executableAlign(offset, int64(1) << g.alignment)
+		g.offset = start; offset = start
+		for s = g.members
+		{
+			if g.name != ".eh_frame" { offset = executableAlign(offset, int64(1) << s.source.alignment) }
+			size = hostedSectionSize(s.source)
+			if size < 0 or offset > MaxObjectBytes or size > MaxObjectBytes - offset
+			{ ret 0, objectError("hosted ELF section extent exceeds limit") }
+			s.address = offset; offset += size
+		}
+		g.size = offset - start
+		ret offset, nil
+	}
+
+	fn placeSegment(protection:int64, start:int64) int64, error
+	{
+		segment = new executableLoad(protection); segment.flags = protection
+		if protection == 4 { segment.offset = 0 }
+		else { segment.offset = start }
+		at = start; fileEnd = start
+		if protection == 6
+		{
+			self.rw = segment
+			// File-backed TLS precedes TLS zero-fill. Put other read-only
+			// after-relocation data before it to keep the TLS extent contiguous.
+			for g = self.groups
+			{
+				if g.protection != protection or !g.relro or (g.flags & TLS) != 0 { continue }
+				next, e = self.placeGroup(g, at); if e != nil { ret 0, e }; at = next
+			}
+			tlsStart = at
+			at = executableAlign(at, self.link.tlsAlign); tlsStart = at
+			for g = self.groups
+			{
+				if (g.flags & TLS) == 0 or g.kind == Nobits { continue }
+				next, e = self.placeGroup(g, at); if e != nil { ret 0, e }; at = next
+			}
+			self.tlsFileSize = at - tlsStart
+			for g = self.groups
+			{
+				if (g.flags & TLS) == 0 or g.kind != Nobits { continue }
+				next, e = self.placeGroup(g, at); if e != nil { ret 0, e }; at = next
+			}
+			self.link.tlsAddress = tlsStart; self.link.tlsSize = at - tlsStart
+			at = executableAlign(at, hostedPage)
+			self.relroEnd = at
+		}
+		for g = self.groups
+		{
+			if g.protection != protection or g.kind == Nobits or g.relro or (g.flags & TLS) != 0 { continue }
+			next, e = self.placeGroup(g, at); if e != nil { ret 0, e }; at = next
+		}
+		fileEnd = at
+		for g = self.groups
+		{
+			if g.protection != protection or g.kind != Nobits or (g.flags & TLS) != 0 { continue }
+			next, e = self.placeGroup(g, at); if e != nil { ret 0, e }; at = next
+		}
+		segment.fileSize = fileEnd - segment.offset
+		segment.memorySize = at - segment.offset
+		append(self.segments, segment)
+		self.fileEnd = fileEnd
+		ret executableAlign(at, hostedPage), nil
+	}
+
+	fn layout() error
+	{
+		self.programCount = 7 // PHDR, three LOADs, DYNAMIC, RELRO and GNU_STACK.
+		if self.interpreter != nil { self.programCount += 1 }
+		if self.unwind.header != nil { self.programCount += 1 }
+		self.link.tlsAlign = 1
+		for section = self.link.sections
+		{
+			e = self.group(section); if e != nil { ret e }
+			if (section.source.flags & TLS) == 0 { continue }
+			if (section.source.flags & Write) == 0 or (section.source.flags & Exec) != 0 { ret objectError("invalid Linux TLS section flags") }
+			self.tlsPresent = true
+			alignment = int64(1) << section.source.alignment
+			if alignment > self.link.tlsAlign { self.link.tlsAlign = alignment }
+		}
+		if self.tlsPresent { self.programCount += 1 }
+		for group = self.groups
+		{
+			if group.kind == InitArray or group.kind == 15 { orderHostedInitialisers(group.members) }
+		}
+		at = 64 + self.programCount * 56
+		for protection = [int64(4), 5, 6]
+		{
+			next, e = self.placeSegment(protection, at); if e != nil { ret e }; at = next
+		}
+		for group = self.groups
+		{
+			if group.protection != 0 { continue }
+			next, e = self.placeGroup(group, self.fileEnd); if e != nil { ret e }
+			self.fileEnd = next
+		}
+		self.sectionOffset = executableAlign(self.fileEnd + len(self.sectionNames) + len(".shstrtab") + 1, 8)
+		if self.sectionOffset > MaxObjectBytes - (len(self.groups) + 2) * 64 { ret objectError("hosted ELF image exceeds output limit") }
+		ret nil
+	}
+}
+
+fn hostedProgramHeader(output:[]byte, at:int64, kind:int64, flags:int64, offset:uint64, fileSize:uint64, memorySize:uint64, alignment:uint64)
+{
+	put(output, at, 4, uint64(kind)); put(output, at + 4, 4, uint64(flags))
+	put(output, at + 8, 8, offset); put(output, at + 16, 8, offset); put(output, at + 24, 8, offset)
+	put(output, at + 32, 8, fileSize); put(output, at + 40, 8, memorySize); put(output, at + 48, 8, alignment)
+}
+
+extend class linuxHostedImage
+{
+	fn writeHeaders(output:[]byte, entry:int64) error
+	{
+		for index, value = [byte(127), byte(69), byte(76), byte(70), byte(2), byte(1), byte(1)] { output[index] = value }
+		put(output, 16, 2, 3); put(output, 18, 2, uint64(self.link.request.machine)); put(output, 20, 4, 1)
+		put(output, 24, 8, uint64(entry)); put(output, 32, 8, 64); put(output, 40, 8, uint64(self.sectionOffset))
+		put(output, 52, 2, 64); put(output, 54, 2, 56); put(output, 56, 2, uint64(self.programCount))
+		put(output, 58, 2, 64); put(output, 60, 2, uint64(len(self.groups) + 2)); put(output, 62, 2, uint64(len(self.groups) + 1))
+		phSize = uint64(self.programCount * 56); at = int64(64)
+		hostedProgramHeader(output, at, 6, 4, 64, phSize, phSize, 8); at += 56
+		if self.interpreter != nil
+		{
+			size = uint64(len(self.interpreter.source.data))
+			hostedProgramHeader(output, at, 3, 4, uint64(self.interpreter.address), size, size, 1); at += 56
+		}
+		for segment = self.segments
+		{
+			hostedProgramHeader(output, at, 1, segment.flags, uint64(segment.offset), uint64(segment.fileSize), uint64(segment.memorySize), uint64(hostedPage)); at += 56
+		}
+		dynamic = self.link.dynamic
+		dynamicSize = uint64(len(dynamic.source.data))
+		hostedProgramHeader(output, at, 2, 6, uint64(dynamic.address), dynamicSize, dynamicSize, 8); at += 56
+		if self.tlsPresent
+		{
+			hostedProgramHeader(output, at, 7, 4, uint64(self.link.tlsAddress), uint64(self.tlsFileSize), uint64(self.link.tlsSize), uint64(self.link.tlsAlign)); at += 56
+		}
+		if self.unwind.header != nil
+		{
+			section = self.unwind.header; size = uint64(len(section.source.data))
+			hostedProgramHeader(output, at, 0x6474e550, 4, uint64(section.address), size, size, 4); at += 56
+		}
+		size = uint64(self.relroEnd - self.rw.offset)
+		hostedProgramHeader(output, at, 0x6474e552, 4, uint64(self.rw.offset), size, size, 1); at += 56
+		hostedProgramHeader(output, at, 0x6474e551, 6, 0, 0, 0, 16)
+		ret nil
+	}
+
+	fn writeSectionTable(output:[]byte)
+	{
+		namesOffset = hostedAppendString(self.sectionNames, ".shstrtab")
+		for i, b = self.sectionNames { output[self.fileEnd + i] = b }
+		for g = self.groups
+		{
+			at = self.sectionOffset + g.index * 64
+			put(output, at, 4, uint64(g.nameOffset)); put(output, at + 4, 4, uint64(g.kind))
+			put(output, at + 8, 8, g.flags); put(output, at + 24, 8, uint64(g.offset))
+			if (g.flags & Alloc) != 0 { put(output, at + 16, 8, uint64(g.offset)) }
+			put(output, at + 32, 8, uint64(g.size)); put(output, at + 40, 4, uint64(g.link)); put(output, at + 44, 4, uint64(g.info))
+			put(output, at + 48, 8, uint64(1) << g.alignment); put(output, at + 56, 8, uint64(g.entrySize))
+		}
+		at = self.sectionOffset + (len(self.groups) + 1) * 64
+		put(output, at, 4, uint64(namesOffset)); put(output, at + 4, 4, 3)
+		put(output, at + 24, 8, uint64(self.fileEnd)); put(output, at + 32, 8, uint64(len(self.sectionNames)))
+		put(output, at + 48, 8, 1)
+	}
+}
+
+extend class linuxHostedLink
+{
+	fn emit() []byte, error
+	{
+		image = new linuxHostedImage(self)
+		self.base = hostedSynthetic("", Alloc, 0)
+		self.base.group = new linuxHostedSectionGroup
+		self.dynamic = hostedSynthetic(".dynamic", Alloc | Write, 3)
+		self.dynamic.source.type = 6; self.dynamic.source.entrySize = 16; append(self.sections, self.dynamic)
+		if self.request.interpreter != ""
+		{
+			image.interpreter = hostedSynthetic(".interp", Alloc, 0)
+			hostedAppendString(image.interpreter.source.data, self.request.interpreter)
+			append(self.sections, image.interpreter)
+		}
+		unwind, unwindError = prepareHostedUnwind(self); if unwindError != nil { ret nil, unwindError }
+		image.unwind = unwind
+		e = self.prepareRelocations(); if e != nil { ret nil, e }
+		tables = new linuxDynamicTables
+		e = tables.prepare(self); if e != nil { ret nil, e }
+		symbols, symbolError = prepareLinuxStaticSymbols(self); if symbolError != nil { ret nil, symbolError }
+		e = image.layout(); if e != nil { ret nil, e }
+		entry = int64(0)
+		if self.request.interpreter != ""
+		{
+			start = self.definitions["_start"]
+			if start == nil or start.unit == nil or start.symbol.section < 1 or start.symbol.section == Absolute
+			{ ret nil, objectError("hosted ELF PIE has no _start definition") }
+			s = start.unit.sections[start.symbol.section - 1]
+			if (s.source.flags & Exec) == 0 or start.symbol.value >= uint64(len(s.source.data))
+			{ ret nil, objectError("hosted ELF entry is outside executable code") }
+			entry, e = hostedSymbolAddress(start); if e != nil { ret nil, e }
+		}
+		output = bytes(image.sectionOffset + (len(image.groups) + 2) * 64)
+		e = image.writeHeaders(output, entry); if e != nil { ret nil, e }
+		for section = self.sections
+		{
+			if section.source.type != Nobits
+			{
+				for index, value = section.source.data { output[section.address + index] = value }
+			}
+		}
+		e = self.writePatches(output); if e != nil { ret nil, e }
+		e = writeHostedUnwind(unwind, output); if e != nil { ret nil, e }
+		e = tables.write(output, image); if e != nil { ret nil, e }
+		if symbols != nil { e = symbols.write(output, self); if e != nil { ret nil, e } }
+		image.writeSectionTable(output)
+		ret output, nil
+	}
+}

@@ -36,11 +36,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   resulting compiler and its output on the Linux amd64 remote. A gate with
   both GNU and LLVM tools denied also needs native platform assembly and
   hosted linking.
-- Add in-tree AMD64 assembly and hosted ELF linking for pure Meh builds.
-  Verify shared and embedded builds on Intel macOS and on both Linux
-  architectures with glibc and musl under process-execution restrictions.
-  Keep the default switch gated on the full matrix and the physical Linux
-  amd64 self-host.
+- Complete the platform acceptance matrix for explicit in-tree hosted linking.
+  Keep the default switch gated on the physical Linux amd64 self-host.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
 - Complete required amd64 instruction families, ELF relocations and producer
   integration, including Linux/BSD ABI coverage.
