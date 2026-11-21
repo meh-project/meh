@@ -35,18 +35,23 @@ fn Entry() int64
 MEH
 {
 	printf '%s\n' '@asm none/arm64 "start.S"'
+	printf '%s\n' '@asm none/arm64 "policy/lse.S"'
 	cat <<'GLOBALS'
 @inc ./storage
 mut saved:int64
 mut seen:bool
 
+@unsafe
 fn Entry() int64
 {
 	if saved != 0 or seen { ret -1 }
+	rawDmb()
 	Value:int64 = 1
 	storage.Value += Value
+	rawDsb()
 	saved = storage.Value
 	seen = true
+	rawIsb()
 	if !seen { ret -2 }
 	ret saved
 }
@@ -111,15 +116,27 @@ supervisor_failure:
 	mov x3, #0
 	eret
 ASM
+mkdir "$work/bare/policy"
+cat > "$work/bare/policy/lse.S" <<'ASM'
+# This section is never entered. Assembling it checks that the CPU policy
+# reaches auxiliary assembly without requiring LSE on the QEMU test CPU.
+.section .text.cpu_policy,"ax",%progbits
+	cas x0, x1, [x2]
+ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
-	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
+	--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
 nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm "" aarch64-none-elf)
 "$nm" "$work/bare/kernel.elf" > "$work/bare/release.names"
 grep -Eq '[[:space:]]T _start$' "$work/bare/release.names"
 if grep -Eq '[[:space:]]supervisor_failure$' "$work/bare/release.names"; then exit 1; fi
+objdump=$(sh "$root/scripts/llvm-tool.sh" llvm-objdump "" aarch64-none-elf)
+"$objdump" -d "$work/bare/kernel.elf" > "$work/bare/disassembly"
+grep -Eq '[[:space:]]dmb[[:space:]]+sy' "$work/bare/disassembly"
+grep -Eq '[[:space:]]dsb[[:space:]]+sy' "$work/bare/disassembly"
+grep -Eq '[[:space:]]isb([[:space:]]|$)' "$work/bare/disassembly"
 run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
-	--runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" --strip never -o "$work/bare/full"
+	--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" --strip never -o "$work/bare/full"
 "$nm" "$work/bare/full.elf" > "$work/bare/full.names"
 grep -Eq '[[:space:]]supervisor_failure$' "$work/bare/full.names"
 
@@ -302,7 +319,7 @@ for format in pooka encl encl3; do
 	suffix=encl; [ "$format" != pooka ] || suffix=pook
 	cmp "$work/ennui/$format.$suffix" "$work/repeat/$format.$suffix"
 done
-sed '1d' "$work/bare/main.meh" > "$work/globals/main.meh"
+sed '1,2d' "$work/bare/main.meh" > "$work/globals/main.meh"
 cp -R "$work/bare/storage" "$work/globals/"
 run "$compiler" build "$work/globals/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 	--runtime none --format encl3 -o "$work/globals/encl3"
@@ -390,8 +407,42 @@ run "$work/elf-to-pooka" "$work/veneer/veneer.o" "$work/veneer/veneer.pook"
 run "$work/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id veneer -o "$work/veneer/encl3.encl" \
 	"$work/veneer/program.pook" "$work/veneer/veneer.pook"
 
+# Link an assembly entry through Meh and back out to a second assembly object.
+# Enable the assembler for explicit assets while keeping LLVM codegen blocked.
+mkdir "$work/assembly"
+{
+	printf '%s\n' '@asm none/arm64 "entry.S"' '@asm none/arm64 "veneer.S"'
+	cat "$fixture/veneer.meh"
+} > "$work/assembly/main.meh"
+cp "$fixture/veneer.S" "$work/assembly/veneer.S"
+cat > "$work/assembly/entry.S" <<'ASM'
+.text
+.globl bootEntry
+.type bootEntry,%function
+bootEntry:
+	b mehfn.Entry
+ASM
+rm "$work/deny/bin/clang"
+ln -s "$clang" "$work/deny/bin/clang"
+for format in pooka encl encl3; do
+	build_ennui "$work/assembly/main.meh" --entry bootEntry --cpu cortex-a76 --format "$format" -o "$work/assembly/$format"
+done
+identity=$(shasum -a 256 "$work/assembly/pooka.pook" | awk '{print $1}')
+run "$work/mld" --format encl3 --entry bootEntry --abi 2 --build-id "$identity" -o "$work/assembly/linked.encl" "$work/assembly/pooka.pook"
+cmp "$work/assembly/linked.encl" "$work/assembly/encl3.encl"
+cp "$work/assembly/pooka.pook" "$work/assembly/saved.pook"
+printf '\tthis_is_not_an_instruction\n' >> "$work/assembly/entry.S"
+if "$compiler" build "$work/assembly/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 --runtime none \
+	--entry bootEntry --format pooka -F -o "$work/assembly/pooka" > "$work/reject.log" 2>&1; then
+	echo 'Invalid POOKA assembly accepted' >&2; exit 1
+fi
+grep -F 'this_is_not_an_instruction' "$work/reject.log"
+cmp "$work/assembly/saved.pook" "$work/assembly/pooka.pook"
+rm "$work/deny/bin/clang"
+ln -s blocked "$work/deny/bin/clang"
+
 ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" \
-	"$work/multi" "$work/managed" "$work/veneer" "$work/legacy" <<'RUBY_ENCL'
+	"$work/multi" "$work/managed" "$work/veneer" "$work/legacy" "$work/assembly" <<'RUBY_ENCL'
 ARGV.each do |dir|
   kind = File.basename(dir)
   if kind == 'legacy'
@@ -494,15 +545,15 @@ fi
 
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	timeout=$(command -v gtimeout || command -v timeout)
-	for format in ennui globals assets svc multi veneer managed legacy; do
+	for format in ennui globals assets svc multi veneer managed legacy assembly; do
 		(cd "$work/$format" && run "$clang" --target=aarch64-none-elf -c code.S -o code.o)
 	done
 	run "$clang" --target=aarch64-none-elf -c "$work/bare/start.S" -o "$work/bare/start.o"
-	for format in ennui globals assets svc multi veneer managed legacy; do
+	for format in ennui globals assets svc multi veneer managed legacy assembly; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
 	for image in "$work/bare/kernel.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
-		"$work/multi/boot.elf" "$work/veneer/boot.elf" "$work/managed/boot.elf" "$work/legacy/boot.elf"; do
+		"$work/multi/boot.elf" "$work/veneer/boot.elf" "$work/managed/boot.elf" "$work/legacy/boot.elf" "$work/assembly/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
 	done
