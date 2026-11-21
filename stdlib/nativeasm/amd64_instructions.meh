@@ -1,0 +1,379 @@
+@mod nativeasm
+@inc amd64
+@inc amd64obj
+@inc strings
+
+fn amdOpcode(value:int64) []byte
+{
+	if value > 65535 { ret [byte(value >> 16), byte(value >> 8), byte(value)] }
+	if value > 255 { ret [byte(value >> 8), byte(value)] }
+	ret [byte(value)]
+}
+
+fn amdTyped(i:amd64.Instruction, ref:amd64obj.Expression) amd64obj.Item, int64, error
+{
+	data, e = amd64.Encode(i); if e != nil { ret nil, 0, e }
+	item = amd64obj.Instruction(i, ref); item.fixedWidth = true
+	ret item, len(data), nil
+}
+
+fn amdRaw(value:int64) amd64obj.Item, int64, error
+{
+	data = amdOpcode(value)
+	ret amd64obj.Data(data), len(data), nil
+}
+
+fn amdModRM(prefix:[]byte, opcode:int64, width:int64, register:amd64.Register, group:int64, rm:amdOperand, immediate:int64, count:int64) amd64obj.Item, int64, error
+{
+	if rm.fs
+	{
+		withFS = [byte(0x64)]
+		for b = prefix { append(withFS, b) }
+		prefix = withFS
+	}
+	data, field, e = amd64.EncodeModRM(prefix, amdOpcode(opcode), width, register, group, rm.reg, rm.memory, immediate, count)
+	if e != nil { ret nil, 0, e }
+	if rm.reference != nil
+	{
+		if field < 0 or rm.reference.flavour != amd64obj.Direct or len(rm.reference.subtract) != 0 { ret nil, 0, error("invalid RIP-relative expression") }
+		ret amd64obj.EncodedPC(data, field, rm.reference), len(data), nil
+	}
+	ret amd64obj.Data(data), len(data), nil
+}
+
+fn amdCondition(name:string) int64
+{
+	match name
+	{
+		case "o": ret 0
+		case "no": ret 1
+		case "b", "c", "nae": ret 2
+		case "ae", "nb", "nc": ret 3
+		case "e", "z": ret 4
+		case "ne", "nz": ret 5
+		case "be", "na": ret 6
+		case "a", "nbe": ret 7
+		case "s": ret 8
+		case "ns": ret 9
+		case "p", "pe": ret 10
+		case "np", "po": ret 11
+		case "l", "nge": ret 12
+		case "ge", "nl": ret 13
+		case "le", "ng": ret 14
+		case "g", "nle": ret 15
+	}
+	ret -1
+}
+
+fn amdBranch(name:string, op:amdOperand) amd64obj.Item, int64, error
+{
+	i = new amd64.Instruction; i.displacementWidth = 32
+	if name == "call" or name == "callq" { i.opcode = amd64.CALL }
+	else if name == "jmp" or name == "jmpq" { i.opcode = amd64.JMP }
+	else { i.opcode = amd64.Jcc; i.condition = amdCondition(after(name, 1)) }
+	if !op.indirect and op.memory == nil and op.reference != nil { ret amdTyped(i, op.reference) }
+	if op.indirect and i.opcode != amd64.Jcc and (op.reg == nil or op.reg.width == 64)
+	{
+		group = int64(2); if i.opcode == amd64.JMP { group = 4 }
+		ret amdModRM(nil, 0xff, 0, nil, group, op, 0, 0)
+	}
+	ret nil, 0, error("invalid branch operands")
+}
+
+fn amdSigned(value:int64, width:int64) int64, bool
+{
+	if width == 64 { ret value, true }
+	limit = int64(1) << (width - 1)
+	if value >= limit and value < limit * 2 { value -= limit * 2 }
+	ret value, value >= -limit and value < limit
+}
+
+fn amdWidthRegister(op:amdOperand, width:int64) bool
+{
+	ret op.reg != nil and op.reg.kind != amd64.RegisterXMM and op.reg.width == width
+}
+
+fn amdRMWidth(op:amdOperand, width:int64) bool { ret op.memory != nil or amdWidthRegister(op, width) }
+
+fn amdMove(name:string, width:int64, src:amdOperand, dst:amdOperand) amd64obj.Item, int64, error
+{
+	i = new amd64.Instruction
+	if amdWidthRegister(dst, width)
+	{
+		i.destination = dst.reg
+		if name == "lea" and src.memory != nil and !src.fs
+		{ i.opcode = amd64.LEA; i.memory = src.memory; ret amdTyped(i, src.reference) }
+		if name == "mov" and amdWidthRegister(src, width)
+		{ i.opcode = amd64.MOVReg; i.source = src.reg; ret amdTyped(i, nil) }
+		if name == "mov" and src.memory != nil and !src.fs
+		{ i.opcode = amd64.MOVLoad; i.memory = src.memory; ret amdTyped(i, src.reference) }
+		if name == "mov" and src.constant
+		{
+			if width != 64 or src.immediate < -2147483648 or src.immediate > 2147483647
+			{
+				value, ok = amdSigned(src.immediate, width); if !ok { ret nil, 0, error("move immediate out of range") }
+				i.opcode = amd64.MOVImm; i.immediate = value; ret amdTyped(i, nil)
+			}
+		}
+	}
+	if name != "mov" { ret nil, 0, error("invalid LEA operands") }
+	opcode = int64(0x89); if width == 8 { opcode -= 1 }
+	if dst.memory != nil and amdWidthRegister(src, width) and !dst.fs
+	{
+		i.opcode = amd64.MOVStore; i.destination = src.reg; i.memory = dst.memory
+		ret amdTyped(i, dst.reference)
+	}
+	if dst.memory != nil and amdWidthRegister(src, width) { ret amdModRM(nil, opcode, width, src.reg, 0, dst, 0, 0) }
+	if src.memory != nil and amdWidthRegister(dst, width) { ret amdModRM(nil, opcode + 2, width, dst.reg, 0, src, 0, 0) }
+	if src.constant and amdRMWidth(dst, width)
+	{
+		bits = width; if width == 64 { bits = 32 }
+		value, ok = amdSigned(src.immediate, bits)
+		if !ok or (width == 64 and value != src.immediate) { ret nil, 0, error("move immediate out of range") }
+		opcode = 0xc7; if width == 8 { opcode -= 1 }
+		ret amdModRM(nil, opcode, width, nil, 0, dst, value, bits / 8)
+	}
+	ret nil, 0, error("invalid move operands")
+}
+
+fn amdArithmetic(group:int64, width:int64, src:amdOperand, dst:amdOperand) amd64obj.Item, int64, error
+{
+	if src.constant and amdRMWidth(dst, width)
+	{
+		bits = width; if width == 64 { bits = 32 }
+		value, ok = amdSigned(src.immediate, bits)
+		if !ok or (width == 64 and value != src.immediate) { ret nil, 0, error("arithmetic immediate out of range") }
+		if group < 8 and value >= -128 and value <= 127 { bits = 8 }
+		if dst.reg != nil
+		{
+			i = new amd64.Instruction; i.opcode = amd64.ADDImm + group; i.destination = dst.reg
+			i.immediate = value; i.immediateWidth = bits
+			ret amdTyped(i, nil)
+		}
+		opcode = int64(0x81)
+		if width == 8 { opcode = 0x80 }
+		else if bits == 8 { opcode = 0x83 }
+		if group == 8 { group = 0; opcode = 0xf7; if width == 8 { opcode -= 1 } }
+		ret amdModRM(nil, opcode, width, nil, group, dst, value, bits / 8)
+	}
+	if amdWidthRegister(src, width) and amdWidthRegister(dst, width)
+	{
+		i = new amd64.Instruction; i.opcode = amd64.ADDReg + group; i.source = src.reg; i.destination = dst.reg
+		ret amdTyped(i, nil)
+	}
+	opcode = 1 + group * 8
+	if group == 8 { opcode = 0x85 }
+	if width == 8 { opcode -= 1 }
+	if amdWidthRegister(src, width) and dst.memory != nil { ret amdModRM(nil, opcode, width, src.reg, 0, dst, 0, 0) }
+	if src.memory != nil and amdWidthRegister(dst, width)
+	{
+		if group != 8 { opcode += 2 }
+		ret amdModRM(nil, opcode, width, dst.reg, 0, src, 0, 0)
+	}
+	ret nil, 0, error("invalid arithmetic operands")
+}
+
+fn amdSpecial(name:string, ops:[]amdOperand) amd64obj.Item, int64, error
+{
+	n = len(ops); i = new amd64.Instruction
+	if n == 0
+	{
+		match name
+		{
+			case "ret", "retq": i.opcode = amd64.RET
+			case "syscall": i.opcode = amd64.SYSCALL
+			case "ud2": i.opcode = amd64.UD2
+			case "nop": i.opcode = amd64.NOP
+			case "pause": i.opcode = amd64.PAUSE
+			case "cpuid": ret amdRaw(0x0fa2)
+			case "rdtsc": ret amdRaw(0x0f31)
+			case "lfence": ret amdRaw(0x0faee8)
+			case "leave", "leaveq": ret amdRaw(0xc9)
+			case "rep stosq": ret amdRaw(0xf348ab)
+		}
+		if i.opcode != 0 { ret amdTyped(i, nil) }
+	}
+	if n == 1
+	{
+		if name == "jmp" or name == "jmpq" or name == "call" or name == "callq" or (strings.HasPrefix(name, "j") and amdCondition(after(name, 1)) >= 0)
+		{ ret amdBranch(name, ops[0]) }
+		if strings.HasPrefix(name, "set") and amdRMWidth(ops[0], 8)
+		{
+			condition = amdCondition(after(name, 3))
+			if condition >= 0 { ret amdModRM(nil, 0x0f90 + condition, 8, nil, 0, ops[0], 0, 0) }
+		}
+	}
+	if n == 2
+	{
+		src = ops[0]; dst = ops[1]
+		if (name == "movzbl" or name == "movslq") and dst.reg != nil
+		{
+			if name == "movzbl" and amdWidthRegister(dst, 32) and amdRMWidth(src, 8) { ret amdModRM(nil, 0x0fb6, 32, dst.reg, 0, src, 0, 0) }
+			if name == "movslq" and amdWidthRegister(dst, 64) and amdRMWidth(src, 32) { ret amdModRM(nil, 0x63, 64, dst.reg, 0, src, 0, 0) }
+		}
+		if name == "movq" and amdWidthRegister(src, 64) and amdXMM(dst)
+		{ ret amdModRM([byte(0x66)], 0x0f6e, 64, dst.reg, 0, src, 0, 0) }
+		if name == "movd"
+		{
+			if amdWidthRegister(src, 32) and amdXMM(dst) { ret amdModRM([byte(0x66)], 0x0f6e, 32, dst.reg, 0, src, 0, 0) }
+			if amdXMM(src) and amdWidthRegister(dst, 32) { ret amdModRM([byte(0x66)], 0x0f7e, 32, src.reg, 0, dst, 0, 0) }
+		}
+		if name == "movups" or name == "movdqu"
+		{
+			prefix:[]byte = nil; opcode = int64(0x0f10); store = int64(0x0f11)
+			if name == "movdqu" { prefix = [byte(0xf3)]; opcode = 0x0f6f; store = 0x0f7f }
+			if amdXMM(dst) and (amdXMM(src) or src.memory != nil) { ret amdModRM(prefix, opcode, 32, dst.reg, 0, src, 0, 0) }
+			if amdXMM(src) and dst.memory != nil { ret amdModRM(prefix, store, 32, src.reg, 0, dst, 0, 0) }
+		}
+		opcode = int64(0)
+		match name
+		{
+			case "pxor": opcode = 0x0fef
+			case "aesenc": opcode = 0x0f38dc
+			case "aesenclast": opcode = 0x0f38dd
+		}
+		if opcode != 0 and amdXMM(dst) and (amdXMM(src) or src.memory != nil)
+		{ ret amdModRM([byte(0x66)], opcode, 32, dst.reg, 0, src, 0, 0) }
+	}
+	if n == 3 and ops[0].constant and ops[0].immediate >= 0 and ops[0].immediate <= 255
+	{
+		src = ops[1]; dst = ops[2]; value = ops[0].immediate
+		if (name == "pshufd" or name == "pclmulqdq") and amdXMM(dst) and (amdXMM(src) or src.memory != nil)
+		{
+			opcode = int64(0x0f70); if name == "pclmulqdq" { opcode = 0x0f3a44 }
+			ret amdModRM([byte(0x66)], opcode, 32, dst.reg, 0, src, value, 1)
+		}
+		if name == "shrdq" and amdWidthRegister(src, 64) and amdRMWidth(dst, 64)
+		{ ret amdModRM(nil, 0x0fac, 64, src.reg, 0, dst, value, 1) }
+	}
+	ret nil, 0, nil
+}
+
+fn amdXMM(op:amdOperand) bool { ret op.reg != nil and op.reg.kind == amd64.RegisterXMM }
+
+fn amdInteger(name:string, width:int64, ops:[]amdOperand, locked:bool) amd64obj.Item, int64, error
+{
+	i = new amd64.Instruction
+	if len(ops) == 1
+	{
+		dst = ops[0]; group = int64(-1); opcode = int64(0xf7)
+		match name
+		{
+			case "push": i.opcode = amd64.PUSH
+			case "pop": i.opcode = amd64.POP
+			case "inc": { group = 0; opcode = 0xff }
+			case "dec": { group = 1; opcode = 0xff }
+			case "not": group = 2
+			case "neg": group = 3
+			case "mul": i.opcode = amd64.MULReg
+			case "div": i.opcode = amd64.DIVReg
+		}
+		if name == "push" and width == 64 and dst.constant and !locked
+		{
+			value, ok = amdSigned(dst.immediate, 32)
+			if !ok or value != dst.immediate { ret nil, 0, error("push immediate out of range") }
+			op = int64(0x68); count = int64(4)
+			if value >= -128 and value <= 127 { op = 0x6a; count = 1 }
+			data = amdOpcode(op)
+			for b = integerBytes(uint64(value), count) { append(data, b) }
+			ret amd64obj.Data(data), len(data), nil
+		}
+		if i.opcode != 0 and !locked and amdWidthRegister(dst, width)
+		{ i.destination = dst.reg; ret amdTyped(i, nil) }
+		if group >= 0 and amdRMWidth(dst, width) and (!locked or (dst.memory != nil and opcode == 0xff))
+		{
+			prefix:[]byte = nil; if locked { prefix = [byte(0xf0)] }
+			if width == 8 { opcode -= 1 }
+			ret amdModRM(prefix, opcode, width, nil, group, dst, 0, 0)
+		}
+	}
+	if len(ops) == 2
+	{
+		src = ops[0]; dst = ops[1]
+		if locked and amdWidthRegister(src, width) and dst.memory != nil
+		{
+			if name == "xadd" { i.opcode = amd64.LockXADD }
+			if name == "cmpxchg" { i.opcode = amd64.LockCMPXCHG }
+			if i.opcode != 0 { i.destination = src.reg; i.memory = dst.memory; ret amdTyped(i, dst.reference) }
+		}
+		if !locked
+		{
+			if name == "mov" or name == "lea" { ret amdMove(name, width, src, dst) }
+			for group, mnemonic = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "test"]
+			{
+				if name == mnemonic { ret amdArithmetic(group, width, src, dst) }
+			}
+			if name == "xchg" and amdWidthRegister(src, width) and amdRMWidth(dst, width)
+			{
+				opcode = int64(0x87); if width == 8 { opcode -= 1 }
+				ret amdModRM(nil, opcode, width, src.reg, 0, dst, 0, 0)
+			}
+			if (name == "shl" or name == "shr") and amdWidthRegister(dst, width)
+			{
+				i.opcode = amd64.SHLImm; if name == "shr" { i.opcode = amd64.SHRImm }
+				if src.constant
+				{
+					i.immediate = src.immediate; if src.immediate != 1 { i.immediateWidth = 8 }
+				}
+				else { i.opcode += amd64.SHLCL - amd64.SHLImm; i.source = src.reg }
+				i.destination = dst.reg; ret amdTyped(i, nil)
+			}
+			if strings.HasPrefix(name, "cmov") and amdWidthRegister(dst, width) and amdRMWidth(src, width)
+			{
+				condition = amdCondition(after(name, 4))
+				if condition >= 0 and width != 8 { ret amdModRM(nil, 0x0f40 + condition, width, dst.reg, 0, src, 0, 0) }
+			}
+		}
+	}
+	if !locked and name == "imul" and (len(ops) == 2 or len(ops) == 3) and ops[0].constant
+	{
+		dst = ops[len(ops) - 1]; src = ops[1]
+		if width != 8 and amdWidthRegister(dst, width) and amdRMWidth(src, width)
+		{
+			bits = width; if width == 64 { bits = 32 }
+			value, ok = amdSigned(ops[0].immediate, bits)
+			if !ok or (width == 64 and value != ops[0].immediate) { ret nil, 0, error("multiply immediate out of range") }
+			opcode = int64(0x69)
+			if value >= -128 and value <= 127 { opcode = 0x6b; bits = 8 }
+			ret amdModRM(nil, opcode, width, dst.reg, 0, src, value, bits / 8)
+		}
+	}
+	ret nil, 0, error("unsupported AMD64 instruction or operand combination")
+}
+
+fn amdInstruction(name:string, args:[]string) amd64obj.Item, int64, error
+{
+	locked = name == "lock"
+	if locked
+	{
+		if len(args) == 0 { ret nil, 0, error("missing locked instruction") }
+		mnemonic, first = sourceFields(args[0]); name = mnemonic; args[0] = first
+	}
+	ops = new([]amdOperand)
+	for arg = args
+	{
+		op, e = parseAMDOperand(arg); if e != nil { ret nil, 0, e }
+		append(ops, op)
+	}
+	if !locked
+	{
+		item, size, e = amdSpecial(name, ops)
+		if item != nil or e != nil { ret item, size, e }
+	}
+	for op = ops { if op.indirect { ret nil, 0, error("indirect operand requires a branch") } }
+	width = int64(0)
+	if name != "sub" and name != "call"
+	{
+		for index, suffix = ["b", "w", "l", "q"]
+		{
+			if strings.HasSuffix(name, suffix)
+			{ width = int64(8) << index; name = before(name, len(name) - 1); break }
+		}
+	}
+	if width == 0
+	{
+		for op = ops { if op.reg != nil { width = op.reg.width } }
+	}
+	if width != 8 and width != 16 and width != 32 and width != 64 { ret nil, 0, error("cannot determine AMD64 operand width") }
+	ret amdInteger(name, width, ops, locked)
+}

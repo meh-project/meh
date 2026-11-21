@@ -47,13 +47,13 @@ compact unwind and DWARF frames. On both architectures, pure Meh builds using
 SDK data.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
-external. On macOS ARM64, pure Meh builds using the bare selector assemble
+external. On macOS ARM64 and AMD64, pure Meh builds using the bare selector assemble
 runtime and standalone assembly sources in process. Native mixed builds can
 use Apple Clang or Homebrew Clang on macOS and GCC or Clang on Linux.
 Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
 and on ARM64 FreeBSD and Ennui.
-Hosted Linux and FreeBSD builds use target C and linker tools to assemble
-runtime assets and link ELF images. The linker also handles default stripping.
+Hosted Linux and FreeBSD builds use target C and linker tools by default.
+On Linux AMD64, the bare selector assembles pure native archive inputs in process. The linker also handles default stripping.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and
 zero-fill storage. On Linux ARM64, `--runtime none --linker=mld` also supports
