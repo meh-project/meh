@@ -156,13 +156,15 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes interface_constructor_cancellation iteration_cancellation map_read_cancellation list_append_cancellation nested_map_cancellation; do
+ for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes interface_constructor_cancellation iteration_cancellation map_read_cancellation list_append_cancellation nested_map_cancellation; do
   source="$fixture/$owners/main.meh"
   case "$owners" in coroutine_*_lifetimes) source="$root/tests/toolchain/fixtures/$owners/main.meh" ;; esac
   run build "$source" "$work/$owners"
+  worker_counts='2 4 10'
+  if [ "$owners" = coroutine_capture_lifetimes ]; then worker_counts="1 $worker_counts"; fi
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
-   for workers in 2 4 10; do
+   for workers in $worker_counts; do
     execute_workers "$work/$owners" "$workers"
     printf 'PASS native coroutine %s: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
    done

@@ -3,6 +3,34 @@
 @inc compiler
 @inc syntax
 
+extend class AMD64ScalarModule
+{
+	fn coroutineCaptureSignature(n:syntax.Node) compiler.FnSig
+	{
+		if !self.usesSynchronousRuntimeEntries() or n.kind!=syntax.N.Co or len(n.parts)!=1 { ret nil }
+		call=amd64CoroutineUngroup(n.parts[0])
+		if call.kind!=syntax.N.Call or self.analyser.scalarExpressionTypes.MethodCall(call) { ret nil }
+		sig=self.coroutineDeclaredSignature(call)
+		if sig==nil or sig.ownership=="manual" or sig.unsafe or sig.naked or sig.noreturn or len(sig.typeParams)!=0 or
+			len(sig.results)!=0 or len(call.parts)!=len(sig.params) { ret nil }
+		managed=false
+		for t=sig.params
+		{
+			if amd64LeafType(t) { continue }
+			if t.ownership!="" or !self.coroutineLocalOwnerType(t) { ret nil }
+			managed=true
+		}
+		if !managed { ret nil }
+		for index,value=call.parts
+		{
+			t=sig.params[index]
+			if amd64LeafType(t) { if !self.coroutineScalarNodes(value) { ret nil } }
+			else if !self.coroutineBindingInitialiser(value,t) { ret nil }
+		}
+		ret sig
+	}
+}
+
 extend class AMD64LeafCode
 {
 	fn coroutineSpawn(n:syntax.Node,discarded:bool)
@@ -17,43 +45,69 @@ extend class AMD64LeafCode
 		arguments=call.parts; if call.kind==syntax.N.MemberCall { arguments=call.extra }
 		if len(arguments)!=len(target.sig.params) { self.fail(n,"native coroutine argument count differs from its analysed signature"); ret }
 		stackWords=int64(0); for location=amd64ScalarLocations(target.sig.params) { if location<0 { stackWords+=1 } }
-		words=len(arguments)+1+stackWords; words+=(words&1)
-		if len(arguments)+1>=64 or 8+words*8>stackCheckMargin-48
+		frameWords=len(arguments)+1+stackWords; frameWords+=(frameWords&1)
+		if len(arguments)+1>=64 or 8+frameWords*8>stackCheckMargin-48
 		{ self.fail(n,"native coroutine scalar capture exceeds its bounded entry frame"); ret }
+		managed=self.module.coroutineCaptureSignature(n)==target.sig
 		for t=target.sig.params
 		{
 			// Synchronisation handles, like channels, are opaque pointer
 			// words with caller-managed lifetime.
-			if !amd64LeafType(t)
+			if !amd64LeafType(t) and !managed
 			{ self.fail(n,"native coroutine arguments require scalars or opaque runtime handles"); ret }
 		}
 		if self.module.rawRoleFunction(target)!=target or !self.checkCallableArguments(arguments)
 		{ self.fail(n,"native coroutine arguments cannot transport raw address roles"); ret }
 		self.module.coroutineCalls=true
 		wrapper=self.coroutineWrapper(n,target); if wrapper==nil { ret }
+		protected=self.cancellationSlotsFor(n)
 		before=self.depth; slots=new([]int64)
 		for index,value=arguments
 		{
-			self.expression(value); self.coerceDouble(self.types.Type(value),target.sig.params[index]); self.narrow(target.sig.params[index])
-			if target.sig.params[index].kind==compiler.TK.Bool { self.normaliseBoolean(0) }
+			t=target.sig.params[index]; self.expression(value)
+			if amd64LeafType(t)
+			{
+				self.coerceDouble(self.types.Type(value),t); self.narrow(t)
+				if t.kind==compiler.TK.Bool { self.normaliseBoolean(0) }
+			}
+			else
+			{
+				if !self.heapOwnedAs(value,t) { self.heapAcquire(n,t) }
+				self.stageCancellationResult(protected,index)
+			}
 			if self.error!="" or !self.rawStage(n) { ret }; append(slots,self.homeCount+self.depth)
 		}
 		self.stringAddress(self.module.symbol(wrapper),0); if !self.rawStage(n) { ret }; address=self.homeCount+self.depth
-		self.immediate(0,len(slots)); if !self.rawStage(n) { ret }; count=self.homeCount+self.depth
+		// A pack above the four-word inline limit is owned by its descriptor.
+		// The SDK decodes the negative count and reads the trailing callback.
+		words=len(slots); if managed and words<5 { words=5 }
+		encoded=words; if managed { encoded=-words-3 }
+		self.immediate(0,encoded); if !self.rawStage(n) { ret }; count=self.homeCount+self.depth
 		name="spawn"; tracked=self.heap!=nil and len(self.heap.coroutineScopes)>0
 		if discarded { if tracked { name="spawnScoped" } else { name="spawnDetached" } }
-		if len(slots)<=4
+		if words<=4
 		{
 			values=[address,count]; for slot=slots { append(values,slot) }; for len(values)<6 { append(values,0) }
 			self.coroutineRuntimeCall(n,name+"Raw",values)
 		}
 		else
 		{
-			start=len(self.operations); self.immediate(7,len(slots)*8)
+			packed=words; if managed { packed+=1 }
+			start=len(self.operations); self.immediate(7,packed*8)
 			self.heapCall(n,self.heapProvider(n,"rawAlloc"),uint64(1)<<7,start)
 			if !self.rawStage(n) { ret }; pack=self.homeCount+self.depth
 			for index,slot=slots
 			{ self.heapTemporary(slot,0); self.heapTemporary(pack,11); self.listMemory(amd64.MOVStore,11,index*8,0) }
+			if managed
+			{
+				release=self.coroutineCaptureWrapper(n,target); if release==nil { ret }
+				self.heapTemporary(pack,11); self.immediate(0,0)
+				for index=len(slots); index<words; index+=1 { self.listMemory(amd64.MOVStore,11,index*8,0) }
+				self.stringAddress(self.module.symbol(release),0); self.listMemory(amd64.MOVStore,11,words*8,0)
+				// The packed launch publishes the captures before its task
+				// can enter. Ownership moves with that publication.
+				for slot=protected { self.clearCancellationTemporary(slot) }
+			}
 			self.coroutineRuntimeCall(n,name,[address,pack,count])
 		}
 		if !discarded and tracked
@@ -69,6 +123,15 @@ extend class AMD64LeafCode
 		key="$coroutine.entry."+target.key; f=self.module.functions[key]; if f!=nil { ret f }
 		sig=new compiler.FnSig; sig.params=[new compiler.SType(compiler.TK.UInt,64,"")]
 		f=self.scalarProvider(n,key,"coroutineEntry","meh.co."+target.key,sig)
+		if f!=nil { f.wrappedKey=target.key; self.module.requireCallableEntry(f); append(self.module.functionRoots,f.key) }
+		ret f
+	}
+
+	fn coroutineCaptureWrapper(n:syntax.Node,target:AMD64ScalarFunction) AMD64ScalarFunction
+	{
+		key="$coroutine.capture."+target.key; f=self.module.functions[key]; if f!=nil { ret f }
+		sig=new compiler.FnSig; sig.params=[new compiler.SType(compiler.TK.UInt,64,"")]
+		f=self.scalarProvider(n,key,"coroutineCaptureRelease","meh.co.capture."+target.key,sig)
 		if f!=nil { f.wrappedKey=target.key; self.module.requireCallableEntry(f); append(self.module.functionRoots,f.key) }
 		ret f
 	}
