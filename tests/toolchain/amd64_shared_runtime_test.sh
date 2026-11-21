@@ -167,11 +167,14 @@ for fixture in string_channels crypto_coroutine synchronisation numeric_strings 
 	fi
 	if [ "$fixture" = process_calls ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for name in runtimeRunCapture runtimeRunCaptureProgress syscallProcessPipe syscallProcessSpawn syscallProcessSpawnConfigured; do
+		for name in runtimeRunCapture runtimeRunCaptureProgress syscallProcessSpawn syscallProcessSpawnConfigured; do
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
-		for name in processWait processWaitEvent processWaitTimeout; do
+		for name in processWait processWaitTimeout; do
 			grep -q "UND[[:space:]]*mehfn\.$name\$" "$work/symbols"
+		done
+		for name in processWaitEvent syscallProcessPipe; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 	fi
 	"$compiler" lib abi "$runtime" > "$work/abi.json"
