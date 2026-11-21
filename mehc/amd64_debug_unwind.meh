@@ -1,0 +1,117 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+@inc elfobj
+@inc macho
+
+class AMD64UnwindRow
+{
+	symbol:string
+	rule:[]byte
+}
+
+fn amd64UnwindRow(code:AMD64LeafCode,entry:AMD64DebugFunction,items:[]amd64obj.Item,rule:[]byte)
+{
+	row=new AMD64UnwindRow
+	row.symbol=code.label(); row.rule=rule
+	append(entry.unwind,row)
+	append(items,amd64obj.Label(row.symbol))
+}
+
+// In the legacy pipeline RBP anchors every ordinary frame. Follow the actual
+// prologues and epilogues, including the temporary frame for stack growth.
+fn amd64UnwindFunction(code:AMD64LeafCode,entry:AMD64DebugFunction,items:[]amd64obj.Item) []amd64obj.Item
+{
+	output=new([]amd64obj.Item)
+	framed=false
+	returned=false
+	for item=items
+	{
+		i=item.instruction
+		if i==nil { append(output,item); continue }
+		if len(entry.unwind)==0 { amd64UnwindRow(code,entry,output,nil) }
+		if returned
+		{
+			// Code laid out after a return is reached by a different path
+			// through the body and still owns its frame.
+			amd64UnwindRow(code,entry,output,[byte(12),byte(6),byte(16),byte(134),byte(2)])
+			framed=true; returned=false
+		}
+		append(output,item)
+		if i.opcode==amd64.PUSH and i.destination.number==5
+		{ amd64UnwindRow(code,entry,output,[byte(14),byte(16),byte(134),byte(2)]) }
+		else if i.opcode==amd64.MOVReg and i.destination.number==5 and i.source.number==4
+		{
+			amd64UnwindRow(code,entry,output,[byte(13),byte(6)])
+			framed=true
+		}
+		else if i.opcode==amd64.MOVReg and i.destination.number==4 and i.source.number==5
+		{
+			amd64UnwindRow(code,entry,output,[byte(13),byte(7)])
+			framed=false
+		}
+		else if i.opcode==amd64.POP and i.destination.number==5
+		{
+			amd64UnwindRow(code,entry,output,[byte(12),byte(7),byte(8),byte(198)])
+			framed=false
+		}
+		else if i.opcode==amd64.RET and !framed { returned=true }
+	}
+	ret output
+}
+
+fn amd64EmitUnwind(elf:amd64obj.ELFProgram,mach:amd64obj.Program,apple:bool,functions:[]AMD64DebugFunction)
+{
+	items=new([]amd64obj.Item)
+	anchor="meh.amd64.eh_frame"
+	append(items,amd64obj.Label(anchor))
+	addressWidth=4; encoding=byte(27)
+	if apple { addressWidth=8; encoding=byte(16) }
+	amd64DwarfDifference(items,4,"Lmeh.amd64.cie.end","Lmeh.amd64.cie.content")
+	append(items,amd64obj.Label("Lmeh.amd64.cie.content"))
+	// DWARF CIE v1, zR, code alignment 1, data alignment -8, return
+	// column 16. On entry the return PC is at CFA-8 and CFA is RSP+8.
+	append(items,amd64obj.Data([byte(0),byte(0),byte(0),byte(0),byte(1),byte(122),byte(82),byte(0),byte(1),byte(120),byte(16),byte(1),encoding,
+		byte(12),byte(7),byte(8),byte(144),byte(1)]))
+	append(items,amd64obj.Align(3))
+	append(items,amd64obj.Label("Lmeh.amd64.cie.end"))
+	for index,entry=functions
+	{
+		if len(entry.unwind)==0 { continue }
+		prefix="Lmeh.amd64.fde."+index.str()
+		content=prefix+".content"; address=prefix+".address"; end=prefix+".end"
+		amd64DwarfDifference(items,4,end,content)
+		append(items,amd64obj.Label(content))
+		amd64DwarfDifference(items,4,content,anchor)
+		append(items,amd64obj.Label(address))
+		start=entry.unwind[0].symbol
+		amd64DwarfDifference(items,addressWidth,start,address)
+		amd64DwarfDifference(items,addressWidth,entry.end,start)
+		append(items,amd64DwarfInteger(0,1))
+		last=start
+		for rowIndex,row=entry.unwind
+		{
+			if rowIndex==0 { continue }
+			append(items,amd64DwarfInteger(4,1)) // DW_CFA_advance_loc4
+			amd64DwarfDifference(items,4,row.symbol,last)
+			append(items,amd64obj.Data(row.rule))
+			last=row.symbol
+		}
+		append(items,amd64obj.Align(3))
+		append(items,amd64obj.Label(end))
+	}
+	if apple
+	{
+		section=new amd64obj.OutputSection("__TEXT","__eh_frame")
+		section.alignment=3; section.flags=0x6800000b; section.items=items
+		append(mach.sections,section)
+		declaration=new macho.Symbol; declaration.name=anchor; declaration.kind=macho.SymbolSection
+		append(mach.symbols,declaration)
+	}
+	else
+	{
+		elfSection=new amd64obj.ELFOutputSection(".eh_frame")
+		elfSection.alignment=3; elfSection.flags=elfobj.Alloc; elfSection.items=items
+		append(elf.sections,elfSection)
+	}
+}

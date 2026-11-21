@@ -184,6 +184,19 @@ run build "$fixture/main.meh" "$work/assembly" --emit-asm
 grep -Fxq '.intel_syntax noprefix' "$work/assembly.s"
 execute "$work/assembly" 37 "$work/expected" "$work/empty" 'two words' 'å'
 printf 'PASS native AMD64 assembly sidecar publication\n'
+debug_fixture="$root/tests/toolchain/fixtures/darwin_arm64_debug_info"
+run build "$debug_fixture/main.meh" "$work/debug" --debug-info --emit-asm --strip never
+printf '7\n' > "$work/debug-expected"
+execute "$work/debug" 0 "$work/debug-expected" "$work/empty"
+if $darwin; then
+ grep -Fq '.section __DWARF,__debug_line,regular,debug' "$work/debug.s"
+ grep -Fq '.section __TEXT,__eh_frame,coalesced' "$work/debug.s"
+ run xcrun dwarfdump --verify "$work/debug.dSYM"
+else
+ grep -Fq '.section ".debug_line", "", @progbits' "$work/debug.s"
+ grep -Fq '.section ".eh_frame", "a", @progbits' "$work/debug.s"
+fi
+printf 'PASS native AMD64 source lines and unwind output\n'
 # A release provider must omit telemetry and ignore diagnostic environment
 # controls while preserving the same managed operations and hosted startup.
 runtime_mode=auto
