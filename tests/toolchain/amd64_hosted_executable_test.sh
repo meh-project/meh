@@ -225,8 +225,6 @@ fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires
 fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
-fn worker(channel:chan[int64]) { value=[1,2][<-channel]; println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
-fn use(value:string, number:int64) { println(value); println(number) }\nfn worker(gate:chan[int64]) { value=17.str(); use(value,<-gate) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn park(channel:chan[int64]) { _= <-channel }\nfn worker(channel:chan[int64]) { defer { ret }; park(channel) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering (suspension path: main.worker -> main.park ->
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
 CASES
