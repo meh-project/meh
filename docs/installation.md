@@ -54,8 +54,9 @@ and on ARM64 FreeBSD and Ennui.
 Hosted Linux and FreeBSD builds use target C and linker tools to assemble
 runtime assets and link ELF images. The linker also handles default stripping.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
-ELF executable directly when they need only resolved text. Full hosted native
-linking and runtime assembly still need platform tools on some targets.
+ELF executable directly on ARM64 and AMD64, including initialised globals and
+zero-fill storage. Full hosted ELF linking and runtime assembly still need
+platform tools.
 Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
 for code generation through LLVM, including when a requested option is
 unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
