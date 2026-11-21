@@ -1,7 +1,6 @@
 @mod mehc
 @inc compiler
 @inc amd64
-@inc amd64obj
 @inc os
 @inc syntax
 
@@ -18,12 +17,51 @@ fn amd64SharedUserLibrary(o:BuildOptions) bool
 		((o.runtimeMode=="auto" or o.runtimeMode=="full") and amd64HostedSharedRuntime(o) and amd64EffectiveCallableABI(o)=="checked"))
 }
 
-fn amd64ManagedLibrarySignature(sig:compiler.FnSig) bool
+fn amd64ManagedLibrarySignature(a:compiler.Analyzer,sig:compiler.FnSig) bool
 {
 	if len(sig.results)>1 or sig.ownership=="manual" or compiler.IrBorrowResultSourceAt(sig,0)!="" { ret false }
-	for t=sig.params { if t.kind!=compiler.TK.Str and !amd64DarwinCScalar(t) { ret false } }
-	for t=sig.results { if (t.kind!=compiler.TK.Str and !amd64DarwinCScalar(t)) or t.ownership=="borrow:" { ret false } }
+	for t=sig.params { if !amd64ManagedLibraryLane(a,t) { ret false } }
+	for t=sig.results { if !amd64ManagedLibraryLane(a,t) or t.ownership=="borrow:" { ret false } }
 	ret true
+}
+
+fn amd64ManagedLibraryLane(a:compiler.Analyzer,t:compiler.SType) bool
+{
+	if amd64DarwinCScalar(t) or t.kind==compiler.TK.Str { ret true }
+	info=a.structs[t.name]
+	ret t.kind==compiler.TK.Struct and info!=nil and info.isClass and !info.isUnion and !info.isVariant
+}
+
+fn amd64SharedHandleDeallocator(library:string,name:string) string
+{
+	ret "meh.abi."+compiler.MehSharedABIVersion.str()+"."+library+".drop."+name
+}
+
+extend class AMD64ScalarModule
+{
+	fn loadSharedHandleDeallocators()
+	{
+		for library=self.analyser.dynlibs
+		{
+			if library.runtimeOwnership!="external" { continue }
+			for _,entry=library.functions
+			{
+				for lane=[entry.Get("params"),entry.Get("results")]
+				{
+					for index=0; index<lane.Len(); index+=1
+					{
+						value=lane.At(index)
+						if value.Get("kind").Str()!="handle" { continue }
+						name=value.Get("type").Str()
+						info=self.analyser.structs[name]
+						if info==nil or !info.isClass or len(info.fields)!=0 or len(info.methods)!=0 { continue }
+						symbol=value.Get("deallocator").Str()
+						if symbol==amd64SharedHandleDeallocator(library.library,name) { self.importedHandleDeallocators[name]=symbol }
+					}
+				}
+			}
+		}
+	}
 }
 
 fn amd64SharedLibraryOwnership(a:compiler.Analyzer,symbol:string) string
@@ -46,10 +84,18 @@ extend class AMD64LeafCode
 		if sig==nil or !sig.isExtern or sig.abiSymbol=="" { ret nil }
 		ownership=amd64SharedLibraryOwnership(self.module.analyser,sig.abiSymbol)
 		if ownership=="none" and amd64ScalarLibrarySignature(sig) { ret nil }
-		if ownership!="external" or !self.module.sharedRuntimeConsumer or !amd64ManagedLibrarySignature(sig)
+		if ownership!="external" or !self.module.sharedRuntimeConsumer or !amd64ManagedLibrarySignature(self.module.analyser,sig)
 		{
-			self.fail(n,"native managed shared-library calls require the shared runtime and scalar or string arguments")
+			self.fail(n,"native managed shared-library calls require a common runtime and scalar, string or opaque handle arguments")
 			ret nil
+		}
+		for lanes=[sig.params,sig.results]
+		{
+			for t=lanes
+			{
+				if t.kind==compiler.TK.Struct and self.module.importedHandleDeallocators[t.name]==""
+				{ self.fail(n,"native opaque handle '"+t.name+"' requires a provider deallocator and an empty class declaration"); ret nil }
+			}
 		}
 		f=self.externalRuntimeProvider(n,"$shared.library."+sig.abiSymbol,sig.abiSymbol,sig)
 		if f!=nil
@@ -60,15 +106,46 @@ extend class AMD64LeafCode
 		ret f
 	}
 
+	fn exportSharedHandleDeallocators(n:syntax.Node,sig:compiler.FnSig,g:compiler.IrGen) bool
+	{
+		for lanes=[sig.params,sig.results]
+		{
+			for t=lanes
+			{
+				if t.kind!=compiler.TK.Struct or g.libraryHandleDeallocators[t.name]!="" { continue }
+				if self.module.importedHandleDeallocators[t.name]!=""
+				{ self.fail(n,"native shared libraries cannot re-export an opaque handle from another provider"); ret false }
+				drop=self.heapDeallocator(n,t); if drop==nil { ret false }
+				symbol=amd64SharedHandleDeallocator(g.libraryName,t.name)
+				g.libraryHandleDeallocators[t.name]=symbol; append(drop.rawSymbols,symbol)
+			}
+		}
+		ret true
+	}
+
+	// Keep pointers stored in cancellation and collection tables local. The
+	// trampoline resolves and checks the provider's loaded stack entry.
+	fn heapSharedDeallocator(f:AMD64ScalarFunction)
+	{
+		n=f.node; symbol=self.module.importedHandleDeallocators[f.heapType.name]
+		provider=self.externalRuntimeProvider(n,"$shared.library."+symbol,symbol,f.sig)
+		if provider==nil { ret }
+		provider.provider="externalLibrary"
+		self.heapProviderFrame()
+		self.registers(amd64.MOVReg,0,7); if !self.rawStage(n) { ret }
+		self.runtimeCallbackAddress(provider); if !self.rawStage(n) { ret }
+		self.checkCallableEntry(n,self.homeCount+self.depth); self.rawPop(11)
+		arguments=len(self.operations); self.rawPop(7)
+		self.heapCall(n,provider,uint64(1)<<7,arguments)
+		f.stackBytes=8+8*self.maximumWords; self.finish()
+	}
+
 	// The contract selects the procedure and its ownership ABI. Before a
 	// movable-stack call, check the frame tag at the actual linked address.
 	fn checkSharedLibraryEntry(n:syntax.Node,f:AMD64ScalarFunction)
 	{
 		if !self.checkCallableArguments(n.parts) { ret }
-		load=new amd64.Instruction; load.opcode=amd64.MOVLoad; load.destination=amd64.GPR(0,64)
-		load.memory=new amd64.MemoryOperand; load.memory.mode=amd64.RIPRelative
-		reference=new amd64obj.Expression(self.module.symbol(f),0); reference.flavour=amd64obj.GOT
-		self.emitInstruction(load,reference)
+		self.runtimeCallbackAddress(f)
 		if !self.rawStage(n) { ret }
 		self.checkCallableEntry(n,self.homeCount+self.depth)
 		self.rawPop(11)
