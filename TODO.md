@@ -31,11 +31,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   Preserve provider-side destruction and cancellation across collection callbacks.
   Track mixed record and owned results across suspension, distinguishing
   heap-owned records from frame-backed storage during cancellation.
-- Repeat the Linux amd64 three-generation fixpoint with fresh native runtime
-  and shared stdlib providers and LLVM code-generation tools denied. Run the
-  resulting compiler and its output on the Linux amd64 remote. A gate with
-  both GNU and LLVM tools denied also needs native platform assembly and
-  hosted linking.
+- Run the Linux amd64 three-generation fixpoint with fresh native runtime
+  and shared stdlib providers and GNU and LLVM build tools denied. Exercise
+  the resulting compiler and a hosted smoke test on physical hardware.
 - Complete the platform acceptance matrix for explicit in-tree hosted linking.
   Keep the default switch gated on the physical Linux amd64 self-host.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
