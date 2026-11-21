@@ -39,10 +39,32 @@ extend class AMD64ScalarModule
 				}
 				if target!="" { chain+=" -> ..." }
 				self.error+=" (suspension path: "+chain+")"
+				if supported
+				{
+					rejected=self.firstRejectedCoroutineNode(f.node)
+					if rejected!=nil and rejected.line>0
+					{
+						self.error+=" (unhandled "+rejected.kind.str()+" at line "+rejected.line.str()+")"
+					}
+				}
 				ret false
 			}
 		}
 		ret true
+	}
+
+	fn firstRejectedCoroutineNode(n:syntax.Node) syntax.Node
+	{
+		if self.coroutineScalarNodes(n) { ret nil }
+		for children=[n.parts,n.extra,n.more,n.tail]
+		{
+			for child=children
+			{
+				rejected=self.firstRejectedCoroutineNode(child)
+				if rejected!=nil and rejected.line>0 { ret rejected }
+			}
+		}
+		ret n
 	}
 
 	fn coroutineResults(sig:compiler.FnSig) bool
@@ -151,7 +173,9 @@ extend class AMD64ScalarModule
 			if len(values)==1
 			{
 				value=amd64CoroutineUngroup(values[0])
-				if value.kind==syntax.N.Call and self.coroutineOwnerCall(value,true) { ret true }
+				if self.coroutineOwnerCall(value,true) { ret true }
+				callable=self.coroutineCallableSignature(value)
+				if callable!=nil and len(callable.results)>1 { ret true }
 				if value.kind==syntax.N.Tuple { values=value.parts }
 			}
 			if len(values)>1
@@ -187,29 +211,35 @@ extend class AMD64ScalarModule
 			t=self.coroutineGlobalOwner(n)
 			if t!=nil { ret len(n.parts)==0 or self.coroutineBindingInitialiser(n.parts[0],t) }
 		}
-		if n.kind==syntax.N.Assign and len(n.parts)==2
+		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2
 		{
 			t=self.coroutineGlobalOwner(n.parts[0])
-			if t!=nil { ret self.coroutineBindingInitialiser(n.parts[1],t) }
+			if t!=nil and (n.kind==syntax.N.Assign or (t.kind==compiler.TK.Str and n.text=="+"))
+			{ ret self.coroutineBindingInitialiser(n.parts[1],t) }
 		}
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Name and n.parts[0].boundGlobal==""
 		{
 			left=self.analyser.scalarExpressionTypes.Binding(n.parts[0])
 			if left!=nil and self.coroutineLocalBindingType(left.typ) and n.kind==syntax.N.Assign { ret self.coroutineBindingInitialiser(n.parts[1],left.typ) }
+			if left!=nil and left.typ.kind==compiler.TK.Str and n.kind==syntax.N.Compound and n.text=="+" and self.usesSynchronousRuntimeEntries()
+			{ ret self.coroutineBindingInitialiser(n.parts[1],left.typ) }
 			if left!=nil and self.coroutineOwnerType(left.typ) { ret self.coroutineOwnerExpression(n.parts[1]) }
 		}
+		if self.coroutineFieldReceiver(n)!=nil { ret true }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and self.coroutinePlainRecordField(n.parts[0])
 		{
 			if self.usesSynchronousRuntimeEntries() and self.coroutineNamedRecordProjection(n.parts[0])
 			{
 				t=self.analyser.scalarExpressionTypes.Type(n.parts[0])
 				if amd64LeafType(t) { ret self.coroutineScalarNodes(n.parts[1]) }
+				if t!=nil and t.kind==compiler.TK.Str and n.kind==syntax.N.Compound and n.text=="+"
+				{ ret self.coroutineBindingInitialiser(n.parts[1],t) }
 				if n.kind==syntax.N.Assign and self.coroutineLocalBindingType(t) { ret self.coroutineBindingInitialiser(n.parts[1],t) }
 			}
 			if n.kind==syntax.N.Assign { ret amd64CoroutineScalarOperand(n.parts[1]) }
 		}
-		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Member and self.coroutineOwnerName(n.parts[0])
-		{ ret self.coroutineFieldReceiver(n)!=nil }
+		if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Member
+		{ if self.coroutineOwnerName(n.parts[0]) { ret false } }
 		if self.cancellationFrames and (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and n.parts[0].kind==syntax.N.Index and self.coroutineOwnerName(n.parts[0])
 		{ ret self.coroutineOwnerExpression(n.parts[0]) and self.coroutineOwnerExpression(n.parts[1]) }
 		if binding!=nil and !amd64LeafType(binding.typ)
@@ -433,9 +463,6 @@ extend class AMD64ScalarModule
 			}
 			else if t.ownership!="" or (!self.coroutineLocalOwnerType(t) and !self.coroutinePairParameter(t)) or
 				!self.coroutineBindingInitialiser(arg,t) { ret nil }
-			// A borrowed argument's teardown must complete before the caller
-			// publishes the returned tuple in its cancellation homes.
-			else if len(results)>1 and amd64MethodBorrows(t) and !self.coroutineOwnerType(t) and t.kind!=compiler.TK.Err { ret nil }
 			append(sig.params,t)
 		}
 		for name=results { append(sig.results,self.analyser.storedTypeFromName(name)) }
@@ -514,16 +541,7 @@ extend class AMD64ScalarModule
 		if original==nil or index<=0 or index>len(original.params) or sig.ownership=="manual" { ret nil }
 		t=original.params[index-1]
 		if !amd64MethodBorrows(t) or !self.coroutineOrdinaryParameter(sig,t) { ret nil }
-		// Multi-result storage is published after borrowed arguments drop.
-		// Their release must be synchronous until every result lane is rooted.
-		if len(sig.results)>1 and !self.coroutineBorrowReleaseIsSynchronous(t) { ret nil }
 		ret t
-	}
-
-	fn coroutineBorrowReleaseIsSynchronous(t:compiler.SType) bool
-	{
-		ret t.kind==compiler.TK.Err or (t.kind==compiler.TK.List and self.coroutineRecordListType(t)) or
-			(self.coroutinePlainRecord(t) and !self.recordHasClassFields(self.analyser.structs[t.name]))
 	}
 
 	fn coroutineConstructorSignature(n:syntax.Node) compiler.FnSig
@@ -628,8 +646,21 @@ extend class AMD64ScalarModule
 		if (n.kind!=syntax.N.Assign and n.kind!=syntax.N.Compound) or len(n.parts)!=2 { ret nil }
 		left=n.parts[0]
 		if left.kind!=syntax.N.Member or len(left.parts)!=1 { ret nil }
-		receiver=amd64CoroutineUngroup(left.parts[0])
 		types=self.analyser.scalarExpressionTypes
+		receiver=amd64CoroutineUngroup(left.parts[0])
+		if (n.kind==syntax.N.Assign or n.text=="+") and self.usesSynchronousRuntimeEntries()
+		{
+			field=types.Type(left)
+			if field!=nil and field.kind==compiler.TK.Str
+			{
+				for receiver.kind==syntax.N.Member and len(receiver.parts)==1 and self.coroutinePlainRecord(types.Type(receiver))
+				{ receiver=amd64CoroutineUngroup(receiver.parts[0]) }
+				root=types.Type(receiver)
+				if self.coroutineConstructorClass(root) and self.coroutineLocalOwnerType(root) and
+					self.coroutineBindingInitialiser(receiver,root) and self.coroutineBindingInitialiser(n.parts[1],field) { ret root }
+				ret nil
+			}
+		}
 		owner=types.Type(receiver)
 		if !self.coroutineConstructorClass(owner) or !self.coroutineLocalOwnerType(owner) { ret nil }
 		if self.usesSynchronousRuntimeEntries()
@@ -681,19 +712,22 @@ extend class AMD64ScalarModule
 		if n.kind!=syntax.N.MultiAssign or len(n.parts)!=1 { ret nil }
 		call=amd64CoroutineUngroup(n.parts[0]); sig=self.coroutineAssignedCallSignature(call)
 		if sig==nil or len(sig.results)<2 or len(n.extra)!=len(sig.results) or !self.coroutineResults(sig) { ret nil }
-		managed=false
 		for index,t=sig.results
 		{
 			target=n.extra[index]
-			if target.kind!=syntax.N.Name or target.boundGlobal!="" { ret nil }
+			if target.kind!=syntax.N.Name { ret nil }
 			if amd64LeafType(t) { continue }
-			managed=true
 			if target.text=="_" { continue }
+			if target.boundGlobal!=""
+			{
+				if !amd64SameCoroutineOwner(self.coroutineGlobalOwner(target),t) { ret nil }
+				continue
+			}
 			binding=self.analyser.scalarExpressionTypes.Binding(target)
 			if binding==nil or (!self.coroutineLocalOwnerType(binding.typ) and !self.coroutinePlainRecord(binding.typ)) or
 				!amd64SameCoroutineOwner(binding.typ,t) { ret nil }
 		}
-		if managed { ret call }; ret nil
+		ret call
 	}
 
 	fn coroutineAssignedCallSignature(call:syntax.Node) compiler.FnSig
@@ -752,7 +786,7 @@ extend class AMD64ScalarModule
 			else if original!=nil
 			{ if !self.coroutineBindingInitialiser(arg,original) { ret false } }
 			else if self.coroutineConstructorClass(t)
-			{ if len(sig.results)>1 or !self.coroutineConstructorBorrowOperand(arg) { ret false } }
+			{ if !self.coroutineConstructorBorrowOperand(arg) { ret false } }
 			else if !self.coroutineBorrowedList(t) or !self.coroutineBindingInitialiser(arg,t) { ret false }
 		}
 		ret true
@@ -780,8 +814,7 @@ extend class AMD64ScalarModule
 					continue
 				}
 				if t.kind==compiler.TK.Struct and !self.coroutineConstructorClass(t) { ret false }
-				if !self.coroutineOrdinaryParameter(sig,t) or
-					(len(sig.results)>1 and amd64MethodBorrows(t) and !self.coroutineBorrowReleaseIsSynchronous(t)) { ret false }
+				if !self.coroutineOrdinaryParameter(sig,t) { ret false }
 				if !self.coroutineBindingInitialiser(arg,t) { ret false }
 			}
 			ret true
