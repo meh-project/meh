@@ -41,9 +41,10 @@ by default. Ordered
 `LinkFlags` such as `-Wl,-no_adhoc_codesign` and `-Xlinker -adhoc_codesign`
 disable or re-enable signing. Unsigned links and static archives neither
 require `codesign` nor include its identity in their cache keys.
-The bare selector also supports native AMD64 executables and dylibs. Runtime-free
-Meh builds on AMD64 can link and sign with just the Meh compiler and SDK data.
-AMD64 compact unwind and DWARF frame inputs still require an external linker.
+The bare selector also supports native AMD64 executables and dylibs. On both
+architectures, pure Meh builds using `--runtime none --linker=mld` can link and
+sign with just the Meh compiler and macOS SDK data. AMD64 compact unwind and
+DWARF frame inputs still require an external linker.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
 external. Runtime and foreign assembly assets use the selected C driver

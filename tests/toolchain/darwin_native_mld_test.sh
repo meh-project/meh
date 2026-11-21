@@ -1,18 +1,23 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler=${1:?usage: darwin_amd64_mld_test.sh COMPILER}
+compiler=${1:?usage: darwin_native_mld_test.sh COMPILER [TARGET]}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s)" = Darwin ] || exit 0
-/usr/bin/arch -x86_64 /usr/bin/true
+target=${2:-darwin/x86_64}
+case "$target" in
+	darwin/x86_64|darwin/amd64) /usr/bin/arch -x86_64 /usr/bin/true ;;
+	darwin/arm64) /usr/bin/arch -arm64 /usr/bin/true ;;
+	*) printf 'Expected a native macOS target\n' >&2; exit 2 ;;
+esac
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
-work=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-darwin-amd64-mld.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-darwin-native-mld.XXXXXX")
 cleanup() {
 	status=$?
-	if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'AMD64 mld test artefacts: %s\n' "$work" >&2; fi
+	if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'macOS mld test artefacts: %s\n' "$work" >&2; fi
 }
 trap cleanup EXIT
-mkdir -p "$work/provider" "$work/client" "$work/deny/bin"
+mkdir -p "$work/provider" "$work/client" "$work/deny/bin" "$work/developer"
 cat > "$work/deny/bin/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_DENIED_TOOL_LOG"
@@ -45,9 +50,9 @@ fn main() int64 { ret Answer() }
 MEH
 unset MEH_BACKEND
 build() {
-	PATH="$work/deny/bin" CC="$work/deny/bin/cc" CXX="$work/deny/bin/c++" \
+	DEVELOPER_DIR="$work/developer" PATH="$work/deny/bin" CC="$work/deny/bin/cc" CXX="$work/deny/bin/c++" \
 		MEH_LLVM_PREFIX="$work/deny" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_CACHE_DIR="$work/cache" \
-		"$compiler" build --stdlib "$root/stdlib" --target darwin/x86_64 --runtime none --linker mld \
+		"$compiler" build --stdlib "$root/stdlib" --target "$target" --runtime none --linker mld \
 		--sysroot "$sdk" "$@"
 }
 library="$work/provider/libanswer.dylib"
@@ -57,10 +62,13 @@ for strip in always never; do
 	output="$work/client/$strip"
 	build "$work/client/main.meh" --strip "$strip" -o "$output"
 	result=0
-	/usr/bin/arch -x86_64 "$output" || result=$?
+	case "$target" in
+		darwin/arm64) /usr/bin/arch -arm64 "$output" || result=$? ;;
+		*) /usr/bin/arch -x86_64 "$output" || result=$? ;;
+	esac
 	test "$result" -eq 42
 	/usr/bin/codesign --verify "$output"
 	/usr/bin/otool -L "$output" | grep -Fq '@rpath/libanswer.dylib'
 done
 test ! -s "$work/denied.log"
-printf 'Intel macOS in-process dylib and executable links passed under Rosetta\n'
+printf 'In-process dylib and executable links passed for %s\n' "$target"
