@@ -135,7 +135,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
 		for name in syscallClose syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec \
-			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd syscallSetProcessGroup; do
+			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd \
+			syscallSetProcessGroup syscallExecutableAccess syscallFlush; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
@@ -160,6 +161,9 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
+		for name in syscallHostStrerror syscallHostSetTerminalState syscallHostSetForegroundGroup; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
+		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallRemovePath$' "$work/symbols"
 	fi
 	if [ "$fixture" = process_calls ]; then
