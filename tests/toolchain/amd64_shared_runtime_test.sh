@@ -116,7 +116,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
 			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
 			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto DefaultFormatSpec RenderScalar coroStateLockEnter coroStateLockExit coroProgramIsDone \
-			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral; do
+			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral +			now nano clock; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
@@ -132,6 +132,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallClose$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallDescriptorSetCloseOnExec$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallOpenPrivateFd$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
 		if grep -q 'UND[[:space:]]*mehfn\.syscall$' "$work/symbols"; then
 			printf 'Raw syscall unexpectedly uses a movable runtime entry\n' >&2
