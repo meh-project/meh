@@ -25,7 +25,7 @@ for tool in opt llc llvm-as llvm-link llvm-extract llvm-ar llvm-strip; do ln -s 
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_AMD64_PIPELINE=registers
 export MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export PATH="$work/deny/bin:$PATH"
-for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views byte_resize crc_ranges libm synchronous_owners synchronous_construction class_teardown class_list_iteration class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes interface_constructor_cancellation owned_arguments owned_results class_construction borrowed_construction interface_field_replacement interface_reads owned_collections private_map_fields elf_layout_maps synchronous_runtime regex_runtime embed_assets descriptors system_io process_calls process_exit; do
+for fixture in string_channels synchronisation numeric_strings benchmark_workers byte_views byte_resize crc_ranges libm synchronous_owners synchronous_construction class_teardown class_list_iteration class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes interface_constructor_cancellation iteration_cancellation owned_arguments owned_results class_construction borrowed_construction interface_field_replacement interface_reads owned_collections private_map_fields elf_layout_maps synchronous_runtime regex_runtime embed_assets descriptors system_io process_calls process_exit; do
 	source="$root/tests/toolchain/fixtures/amd64_hosted/$fixture/main.meh"
 	case "$fixture" in coroutine_*_lifetimes) source="$root/tests/toolchain/fixtures/$fixture/main.meh" ;; esac
 	"$compiler" build "$source" --stdlib "$root/stdlib" \
@@ -118,7 +118,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
 			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
 			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto DefaultFormatSpec RenderScalar coroStateLockEnter coroStateLockExit coroProgramIsDone \
-			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral +			now nano clock; do
+			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral \
+			now nano clock; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
@@ -143,13 +144,20 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			exit 1
 		fi
 	fi
+	if [ "$fixture" = iteration_cancellation ]; then
+		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
+		for name in mapIter setIter; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
+		done
+	fi
 	if [ "$fixture" = system_io ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
 		for name in syscallHostUname syscallHostTerminalMode syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
-		grep -q 'UND[[:space:]]*mehfn\.syscallNetConnectUnix$' "$work/symbols"
-		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallNetAddress$' "$work/symbols"
+		for name in syscallNetAddress syscallNetConnect syscallNetConnectUnix syscallNetBindListen syscallNetBindUnix syscallNetBindDatagram; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
+		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallRemovePath$' "$work/symbols"
 	fi
