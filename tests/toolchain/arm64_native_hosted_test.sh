@@ -39,11 +39,12 @@ if ! build_programme --force "$@" > "$work/warm.log" 2>&1 ||
 fi
 run_programme() {
 	status=0
+	expected=${3:-42}
 	if [ -n "$runner" ]; then "$runner" "$1" > "$work/stdout" || status=$?
 	else "$1" > "$work/stdout" || status=$?
 	fi
-	if [ "$status" != 42 ] || ! grep -Fxq "$2" "$work/stdout"; then
-		printf 'ARM64 hosted programme %s returned %s (expected 42 and %s)\n' "$1" "$status" "$2" >&2
+	if [ "$status" != "$expected" ] || ! grep -Fxq "$2" "$work/stdout"; then
+		printf 'ARM64 hosted programme %s returned %s (expected %s and %s)\n' "$1" "$status" "$expected" "$2" >&2
 		cat "$work/stdout" >&2
 		exit 1
 	fi
@@ -54,6 +55,10 @@ case "$target" in
 	*-linux-*)
 		build_programme --workers 4 --force "$@"
 		run_programme "$work/programme" '17-native'
+		"$compiler" build "$root/tests/toolchain/fixtures/coroutine_defer_lifetimes/main.meh" --stdlib "$root/stdlib" \
+			--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never \
+			--workers 4 -o "$work/defer" "$@"
+		run_programme "$work/defer" 'workers 4' 0
 		printf 'Native Linux ARM64 hosted execution passed with four scheduler workers\n'
 		;;
 esac

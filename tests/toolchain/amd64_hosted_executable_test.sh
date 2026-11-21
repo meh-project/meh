@@ -156,8 +156,10 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation; do
-  run build "$fixture/$owners/main.meh" "$work/$owners"
+ for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation concat_cancellation closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation coroutine_defer_lifetimes; do
+  source="$fixture/$owners/main.meh"
+  if [ "$owners" = coroutine_defer_lifetimes ]; then source="$root/tests/toolchain/fixtures/$owners/main.meh"; fi
+  run build "$source" "$work/$owners"
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
    for workers in 2 4 10; do
@@ -225,7 +227,7 @@ fn worker(channel:chan[int64]) { value=[1,2][<-channel]; println(value) }\nfn ma
 fn worker(channel:chan[int64]) { values=[1,2]; append(values,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 class Box { value:int64\nfn init(value:int64) { self.value=value } }\nfn worker(gate:chan[int64]) { box=new Box(<-gate); free(box) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn use(value:string, number:int64) { println(value); println(number) }\nfn worker(gate:chan[int64]) { value=17.str(); use(value,<-gate) }\nfn main() { gate=new(chan[int64]); co worker(gate) }|coroutine owned frames and deferred cleanup require cancellation lowering
-fn park(channel:chan[int64]) { _= <-channel }\nfn worker(channel:chan[int64]) { defer println("cleanup"); park(channel) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering (suspension path: main.worker -> main.park ->
+fn park(channel:chan[int64]) { _= <-channel }\nfn worker(channel:chan[int64]) { defer { ret }; park(channel) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering (suspension path: main.worker -> main.park ->
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'
 CASES
 printf 'PASS native coroutine unsupported results, ownership, deferred cleanup and consumed handle diagnostics\n'

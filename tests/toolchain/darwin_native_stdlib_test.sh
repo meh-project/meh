@@ -87,6 +87,16 @@ if ! MEH_NATIVE_STD_CHECK=present MEH_LEAK=1 "$timeout" -k 5 30 "$probe" > "$tmp
 fi
 cmp "$tmp/probe.expected" "$tmp/probe.stdout"
 cmp "$tmp/leak.expected" "$tmp/probe.stderr"
+if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache" "$compiler" build \
+	"$root/tests/toolchain/fixtures/coroutine_defer_lifetimes/main.meh" --stdlib "$stdlib" \
+	--runtime full --static-stdlib --static-runtime --strip never -o "$tmp/defer" > "$tmp/defer.log" 2>&1; then
+	cat "$tmp/defer.log" >&2; fail 'native defer lifetime fixture did not compile'
+fi
+if ! MEH_LEAK=1 MEHPROCS=4 "$timeout" -k 5 30 "$tmp/defer" > "$tmp/defer.stdout" 2> "$tmp/defer.stderr"; then
+	cat "$tmp/defer.stdout" "$tmp/defer.stderr" >&2; fail 'native defer lifetime fixture failed'
+fi
+grep -Fxq 'workers 4' "$tmp/defer.stdout"
+cmp "$tmp/leak.expected" "$tmp/defer.stderr"
 clang=$(xcrun --find clang)
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 if ! "$clang" -isysroot "$sdk" "$root/tests/toolchain/fixtures/native_stdlib_abi/consumer.c" -o "$tmp/abi" > "$tmp/abi.link.log" 2>&1; then
