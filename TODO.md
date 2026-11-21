@@ -30,6 +30,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Complete native shared standard-library providers, including exported
   contracts, foreign sources, archives, discovery and matching runtime imports.
   Preserve provider-side destruction and cancellation across collection callbacks.
+  Track mixed record and owned results across suspension, distinguishing
+  heap-owned records from frame-backed storage during cancellation.
 - Repeat the Linux amd64 three-generation fixpoint with fresh native runtime
   and shared stdlib providers and LLVM code-generation tools denied. Run the
   resulting compiler and its output on the Linux amd64 remote.
