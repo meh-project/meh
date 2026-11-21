@@ -128,12 +128,13 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = descriptors ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for name in syscallDescriptorPipe syscallDescriptorCloseOnExec syscallPollMany syscallRead syscallWrite syscallCreateExclusive syscallOpenFd syscallSeek syscallReadlinkPath; do
+		for name in syscallDescriptorPipe syscallPollMany syscallRead syscallWrite syscallSeek syscallReadlinkPath; do
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
-		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallClose$' "$work/symbols"
-		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallDescriptorSetCloseOnExec$' "$work/symbols"
-		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallOpenPrivateFd$' "$work/symbols"
+		for name in syscallClose syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec \
+			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd; do
+			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
+		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
 		if grep -q 'UND[[:space:]]*mehfn\.syscall$' "$work/symbols"; then
 			printf 'Raw syscall unexpectedly uses a movable runtime entry\n' >&2
