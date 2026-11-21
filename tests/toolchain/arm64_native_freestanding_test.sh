@@ -421,6 +421,7 @@ cat > "$work/assembly/entry.S" <<'ASM'
 .type bootEntry,%function
 bootEntry:
 	b mehfn.Entry
+	cas x0, x1, [x2]
 ASM
 rm "$work/deny/bin/clang"
 ln -s "$clang" "$work/deny/bin/clang"
@@ -430,6 +431,26 @@ done
 identity=$(shasum -a 256 "$work/assembly/pooka.pook" | awk '{print $1}')
 run "$work/mld" --format encl3 --entry bootEntry --abi 2 --build-id "$identity" -o "$work/assembly/linked.encl" "$work/assembly/pooka.pook"
 cmp "$work/assembly/linked.encl" "$work/assembly/encl3.encl"
+cat > "$work/assembly/mehkfile" <<'MEH'
+@inc mehk
+
+fn targets()
+{
+	p = mehk.Project("test/ennui-pooka")
+	k = p.Binary("declared")
+	k.Source("main.meh")
+	k.CompileFlags("release", "-mcpu=cortex-a76")
+	k.Kernel("", "bootEntry", "pooka")
+	mehk.AddProject(p)
+}
+MEH
+run "$compiler" build "$work/assembly" --stdlib "$root/stdlib" --opt=balanced
+cmp "$work/assembly/declared.pook" "$work/assembly/pooka.pook"
+if "$compiler" build "$work/assembly" --stdlib "$root/stdlib" --cpu generic --override > "$work/reject.log" 2>&1; then
+	echo 'Generic CPU accepted a Cortex-A76 assembly asset' >&2; exit 1
+fi
+grep -F 'instruction requires: lse' "$work/reject.log"
+cmp "$work/assembly/declared.pook" "$work/assembly/pooka.pook"
 cp "$work/assembly/pooka.pook" "$work/assembly/saved.pook"
 printf '\tthis_is_not_an_instruction\n' >> "$work/assembly/entry.S"
 if "$compiler" build "$work/assembly/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 --runtime none \
