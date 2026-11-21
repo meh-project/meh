@@ -138,11 +138,12 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 	fi
 	if [ "$fixture" = system_io ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
-		for name in syscallHostUname syscallHostRandom syscallHostTerminalMode syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
+		for name in syscallHostUname syscallHostTerminalMode syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*mehfn\.syscallNetConnectUnix$' "$work/symbols"
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallNetAddress$' "$work/symbols"
+		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
 	fi
 	if [ "$fixture" = process_calls ]; then
 		"$reader" --dyn-syms --wide "$work/programme" > "$work/symbols"
