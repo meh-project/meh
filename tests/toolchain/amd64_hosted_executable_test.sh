@@ -69,7 +69,10 @@ execute() {
 }
 execute_workers() (
  export MEHPROCS="$2"
- printf 'workers %s\n' "$MEHPROCS" > "$work/workers-expected"
+ {
+  if [ "$#" -gt 2 ]; then printf '%s\n' "$3"; fi
+  printf 'workers %s\n' "$MEHPROCS"
+ } > "$work/workers-expected"
  execute "$1" 0 "$work/workers-expected" "$work/leak-expected"
 )
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$work/leak-expected"
@@ -156,7 +159,7 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_arguments owned_collections string_channels crypto_coroutine class_list_owners callable_field_cancellation local_pair_cancellation record_cancellation byte_view_cancellation coroutine_string_operand_lifetimes closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation managed_list_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes interface_constructor_cancellation iteration_cancellation coroutine_map_read_lifetimes coroutine_any_map_read_lifetimes list_append_cancellation indexed_list_append_cancellation nested_map_cancellation deep_collections_cancellation nested_list_cancellation coroutine_nested_read_lifetimes runtime_call_cancellation coroutine_identity_lifetimes process_calls embed_assets; do
+ for owners in owned_strings owned_arguments owned_collections string_channels crypto_coroutine class_list_owners callable_field_cancellation local_pair_cancellation record_cancellation byte_view_cancellation coroutine_string_operand_lifetimes closure_cancellation callable_results_cancellation map_replacement map_mutation_cancellation list_mutation_cancellation managed_list_cancellation coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes interface_constructor_cancellation iteration_cancellation coroutine_map_read_lifetimes coroutine_any_map_read_lifetimes list_append_cancellation indexed_list_append_cancellation nested_map_cancellation deep_collections_cancellation nested_list_cancellation coroutine_nested_read_lifetimes runtime_call_cancellation coroutine_identity_lifetimes coroutine_format_lifetimes process_calls embed_assets; do
   source="$fixture/$owners/main.meh"
   case "$owners" in coroutine_*_lifetimes) source="$root/tests/toolchain/fixtures/$owners/main.meh" ;; esac
   run build "$source" "$work/$owners"
@@ -165,7 +168,11 @@ CASES
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
    for workers in $worker_counts; do
-    execute_workers "$work/$owners" "$workers"
+    if [ "$owners" = coroutine_format_lifetimes ]; then
+     execute_workers "$work/$owners" "$workers" '41 -> 7 #17'
+    else
+     execute_workers "$work/$owners" "$workers"
+    fi
     printf 'PASS native coroutine %s: %s workers=%s arena=%s\n' "$owners" "$pipeline" "$workers" "$arena"
    done
   done
@@ -222,8 +229,6 @@ while IFS='|' read -r body diagnostic; do
  grep -Fq "$diagnostic" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 done <<'CASES'
 fn worker() int64 { ret 1 }\nfn main() { co worker() }|native coroutine requires a declared void scalar function
-fn worker(channel:chan[int64]) { println("{} {}",17.str(),<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
-fn worker(channel:chan[int64]) { value=17.str(); println("{} {}",value,<-channel) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn worker(channel:chan[int64]) { value=17.str()+(<-channel).str(); println(value) }\nfn main() { channel=new(chan[int64],1); channel<-1; co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering
 fn park(channel:chan[int64]) { _= <-channel }\nfn worker(channel:chan[int64]) { defer { ret }; park(channel) }\nfn main() { channel=new(chan[int64]); co worker(channel) }|coroutine owned frames and deferred cleanup require cancellation lowering (suspension path: main.worker -> main.park ->
 fn worker() {}\nfn main() { task=co worker(); detach(task); wait(task) }|use of moved value 'task'

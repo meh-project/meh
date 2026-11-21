@@ -49,10 +49,38 @@ fn arm64FormatCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
 		ret new Arm64Code
 	}
 	base = (s.scratchBase + depth * s.scratchStride) * 8
-	code = arm64CodeJoin([arm64ExpressionCode(n.parts[0], s, depth + 1), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s)])
-	// Borrowed format strings need a reference for the consuming renderer.
-	stringCleanup = arm64ReleaseStringTemporaryCode(n.parts[0], s)
-	if stringCleanup == nil or len(stringCleanup.parts) == 0 { arm64CodeAppend(code, arm64CallCode("_mehfn.strRetain")) }
+	code = new Arm64Code
+	table = int64(-1)
+	stringType = new compiler.SType(compiler.TK.Str, 0, "")
+	if s.cancellationTemporaryStride > 0
+	{
+		table = (s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride) * 8
+		slots = [base / 8, base / 8 + 6]
+		types = [stringType, stringType]
+		for i,kind = kinds
+		{
+			if kind != 5 and kind != 7 and kind != 100 { continue }
+			append(slots, base / 8 + 7 + i)
+			append(types, arm64ExprType(n.parts[i + 1], s))
+		}
+		for slot = slots { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), slot * 8, s)) }
+		arm64CodeAppend(code, arm64EntryCancellationTableCode(table, slots, types, s.frameSize, s))
+	}
+	// Secure each operand before evaluating the next. Allocate the packed
+	// renderer lists only once there is no remaining user evaluation.
+	arm64CodeAppend(code, arm64RootStringOperandCode(n.parts[0], s, depth + 1))
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	for i,kind = kinds
+	{
+		value = n.parts[i + 1]
+		t = arm64ExprType(value, s)
+		arm64CodeAppend(code, arm64CodeJoin([arm64ExpressionCode(value, s, depth + 1), arm64NormaliseCode(t)]))
+		if kind == 5 { arm64CodeAppend(code, arm64OwnStringCode(value, t, s, depth + 1)) }
+		else if kind == 7 or kind == 100 { arm64CodeAppend(code, arm64OwnCollectionCode(value, t, s, depth + 1)) }
+		register = arm64.GPR(0, 64)
+		if kind == 4 { register = arm64.SIMD(0, 64) }
+		arm64CodeAppend(code, arm64RawValueCode(8, true, register, arm64.SP(64), base + (7 + i) * 8, s))
+	}
 	for i = 0; i < len(counts); i += 1
 	{
 		slot = base + (i + 1) * 8
@@ -64,7 +92,10 @@ fn arm64FormatCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
 	{
 		kind = kinds[i]
 		t = arm64ExprType(n.parts[i + 1], s)
-		arm64CodeAppend(code, arm64CodeJoin([arm64ExpressionCode(n.parts[i + 1], s, depth + 1), arm64NormaliseCode(t)]))
+		offset = base + (7 + i) * 8
+		register = arm64.GPR(0, 64)
+		if kind == 4 { register = arm64.SIMD(0, 64) }
+		arm64CodeAppend(code, arm64RawValueCode(8, false, register, arm64.SP(64), offset, s))
 		if kind == 4
 		{
 			arm64CodeAppend(code, arm64CodeJoin([arm64FormatItemCode(base + 16, indices[1], arm64.SIMD(0, 64), s), arm64IntegerCode(indices[1], s)]))
@@ -73,9 +104,7 @@ fn arm64FormatCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
 		else if kind == 5
 		{
 			arm64CodeAppend(code, arm64FormatItemCode(base + 24, indices[2], arm64.GPR(0, 64), s))
-			// String-list elements transfer owned temporaries or retain borrows.
-			stringCleanup = arm64ReleaseStringTemporaryCode(n.parts[i + 1], s)
-			if stringCleanup == nil or len(stringCleanup.parts) == 0 { arm64CodeAppend(code, arm64CallCode("_mehfn.strRetain")) }
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), offset, s))
 			arm64CodeAppend(code, arm64IntegerCode(indices[2], s))
 			indices[2] += 1
 		}
@@ -102,16 +131,8 @@ fn arm64FormatCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
 		arm64CodeAppend(code, arm64CodeJoin([arm64IntegerCode(fd, s), arm64CallCode("_mehfn.fmtDestinationAnsi"), arm64CodeInstructions([flip])]))
 	}
 	for i = 0; i <= 5; i += 1 { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(i, 64), arm64.SP(64), base + i * 8, s)) }
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), base, s))
 	arm64CodeAppend(code, arm64CodeJoin([arm64CallCode("_mehfn.fmtRender"), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 48, s)]))
-	// The renderer borrows packed collections. Destroy owned argument temporaries
-	// after rendering, while their saved pointers remain in the packed list.
-	for i = 0; i < len(kinds); i += 1
-	{
-		if kinds[i] != 7 and kinds[i] != 100 { continue }
-		cleanup = arm64ReleaseCollectionTemporaryCode(n.parts[i + 1], s)
-		if cleanup == nil or len(cleanup.parts) == 0 { continue }
-		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base + 8, s), arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.GPR(9, 64), 24, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), (i * 2 + 1) * 8, s), cleanup]))
-	}
 	for i = 1; i <= 5; i += 1
 	{
 		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s))
@@ -119,5 +140,15 @@ fn arm64FormatCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
 		else { arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(arm64.MOVZ, arm64.GPR(1, 64), nil, 0, 0)])) }
 		arm64CodeAppend(code, arm64CallCode("_mehfn.listRelease"))
 	}
+	// Collection destruction may park. The result and unconsumed collection
+	// holds stay registered until the last release finishes.
+	for i,kind = kinds
+	{
+		if kind != 7 and kind != 100 { continue }
+		t = arm64ExprType(n.parts[i + 1], s)
+		arm64CodeAppend(code, arm64EntryTakeCleanupSlotCode(base + (7 + i) * 8, t, s))
+		arm64CodeAppend(code, arm64ReleaseCollectionCode(t, s))
+	}
+	if table >= 0 { arm64CodeAppend(code, arm64ForgetCancellationTableCode(table, s)) }
 	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 48, s)); ret code
 }

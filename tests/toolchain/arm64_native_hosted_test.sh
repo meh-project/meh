@@ -55,11 +55,12 @@ case "$target" in
 	*-linux-*)
 		build_programme --workers 4 --force "$@"
 		run_programme "$work/programme" '17-native'
-		for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes coroutine_identity_lifetimes coroutine_string_operand_lifetimes coroutine_any_map_read_lifetimes coroutine_map_read_lifetimes coroutine_nested_read_lifetimes; do
+		for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes coroutine_constructor_lifetimes coroutine_capture_lifetimes coroutine_identity_lifetimes coroutine_string_operand_lifetimes coroutine_any_map_read_lifetimes coroutine_map_read_lifetimes coroutine_nested_read_lifetimes coroutine_format_lifetimes; do
 			"$compiler" build "$root/tests/toolchain/fixtures/$lifetime/main.meh" --stdlib "$root/stdlib" \
 				--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never \
 				--workers 4 -o "$work/$lifetime" "$@"
 			run_programme "$work/$lifetime" 'workers 4' 0
+			if [ "$lifetime" = coroutine_format_lifetimes ]; then grep -Fxq '41 -> 7 #17' "$work/stdout"; fi
 		done
 		printf 'Native Linux ARM64 hosted execution passed with four scheduler workers\n'
 		;;
