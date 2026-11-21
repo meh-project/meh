@@ -118,8 +118,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for operation in envstr envbool envint envfloat componentsUTC utcDaysFromCivil BuilderReserve checkedLengthAdd checkedLengthMultiply \
 			parseUint skipLeadingSpace skipTrailingSpace isBaseDigit baseDigitVal syscallNativeInt bytesReserve bufferReserve \
 			envGetInto runtimeEnvSetInto runtimeEnvUnsetInto DefaultFormatSpec RenderScalar coroStateLockEnter coroStateLockExit coroProgramIsDone \
-			syscallStringData syscallListData CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose runtimeWriteLiteral \
-			now nano clock; do
+			syscallStringData syscallListData syscallListLength CopyBytes runtimeRawAlloc bytesView fmtDestinationAnsi syscallClose \
+			runtimeWriteLiteral now nano clock weakStore; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$operation\$" "$work/symbols"
 		done
 	fi
@@ -135,7 +135,7 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 			grep -q "UND[[:space:]]*meh\.amd64\.descriptor\.$name\$" "$work/symbols"
 		done
 		for name in syscallClose syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec \
-			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd; do
+			syscallDescriptorNonBlocking syscallDescriptorSetNonBlocking syscallCreateExclusive syscallOpenFd syscallOpenPrivateFd syscallSetProcessGroup; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.syscall6$' "$work/symbols"
@@ -155,7 +155,8 @@ for fixture in string_channels synchronisation numeric_strings benchmark_workers
 		for name in syscallHostUname syscallHostTerminalMode syscallReadline syscallNetLocalAddress syscallNetPeerAddress syscallNetRecvFrom; do
 			grep -q "UND[[:space:]]*meh\.amd64\.io\.$name\$" "$work/symbols"
 		done
-		for name in syscallNetAddress syscallNetConnect syscallNetConnectUnix syscallNetBindListen syscallNetBindUnix syscallNetBindDatagram; do
+		for name in syscallNetAddress syscallNetConnect syscallNetConnectType syscallNetConnectUnix syscallNetBindListen \
+			syscallNetBindUnix syscallNetBindDatagram syscallNetAccept syscallNetTimeout syscallNetTimeoutMillis; do
 			grep -q "UND[[:space:]]*meh\.amd64\.sync\.$name\$" "$work/symbols"
 		done
 		grep -q 'UND[[:space:]]*meh\.amd64\.sync\.syscallHostRandom$' "$work/symbols"
