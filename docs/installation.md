@@ -41,6 +41,9 @@ by default. Ordered
 `LinkFlags` such as `-Wl,-no_adhoc_codesign` and `-Xlinker -adhoc_codesign`
 disable or re-enable signing. Unsigned links and static archives neither
 require `codesign` nor include its identity in their cache keys.
+The bare selector also supports native AMD64 executables and dylibs. Runtime-free
+Meh builds on AMD64 can link and sign with just the Meh compiler and SDK data.
+AMD64 compact unwind and DWARF frame inputs still require an external linker.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
 external. Runtime and foreign assembly assets use the selected C driver
@@ -237,7 +240,7 @@ compiler and link driver.
 
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
-The exact bare `--linker=mld` selector is the macOS ARM64 in-process exception;
+The exact bare `--linker=mld` selector enables in-process linking for native macOS builds;
 an explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External
@@ -245,7 +248,7 @@ linker paths are passed explicitly to the link driver; a failed selection never
 falls back.
 Musl and toolchain plugins supply headers, CRT objects and libraries, while
 the selected tools perform compilation and linking. Use `--sysroot` to specify
-those target libraries explicitly. GCC and binutils executables are not used.
+those target libraries explicitly. Mixed Linux builds can use GCC or Clang and the linker selected by the driver.
 Missing tools are diagnosed before build-cache reuse, and selected tool paths
 and executable contents contribute to cache fingerprints. `mehc check` stays independent
 of native build tools. `mehc doctor` reports resolved tool paths and versions.

@@ -36,8 +36,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   resulting compiler and its output on the Linux amd64 remote. A gate with
   both GNU and LLVM tools denied also needs native platform assembly and
   hosted linking.
-- Complete the in-tree assembler and hosted ELF and Mach-O linking needed
-  for pure Meh builds without platform compiler tools. Retain the explicit
+- Add in-tree runtime assembly and hosted ELF linking for pure Meh builds
+  without platform compiler tools. Extend the Intel Mach-O linker to compact
+  unwind and DWARF frame inputs. Retain the explicit
   LLVM control until native coverage is proven. Verify on Rosetta,
   physical Linux AMD64, local macOS ARM64 and QEMU Linux ARM64.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.
