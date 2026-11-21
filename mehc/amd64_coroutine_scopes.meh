@@ -100,7 +100,7 @@ extend class AMD64ScalarModule
 	{
 		if n.kind==syntax.N.Param { ret true } // The function signature checked the incoming values.
 		if n.kind==syntax.N.Lambda or n.kind==syntax.N.Defer { ret false }
-		if self.coroutineFieldCall(n,false) { ret true }
+		if self.coroutineCallableCall(n,false) { ret true }
 		if self.coroutineSingleStringOutput(n) { ret true }
 		if self.cancellationFrames and n.kind==syntax.N.Return and len(n.parts)!=0
 		{
@@ -128,7 +128,7 @@ extend class AMD64ScalarModule
 		if self.cancellationFrames and n.kind==syntax.N.MultiAssign
 		{
 			call=self.coroutineMultiAssignmentCall(n)
-			if call!=nil { ret self.coroutineOwnerCall(call,true) }
+			if call!=nil { ret self.analyser.scalarExpressionTypes.Callable(call)!=nil or self.coroutineOwnerCall(call,true) }
 			if self.coroutineFallibleConstruction(n) { ret true }
 		}
 		if self.cancellationFrames and n.kind==syntax.N.Send and len(n.parts)==2 and self.channelHasStringPayload(n.parts[0])
@@ -232,7 +232,7 @@ extend class AMD64ScalarModule
 				ret true
 			}
 		}
-		if t.kind==compiler.TK.Err and self.coroutineFieldCall(value,true) { ret true }
+		if t.kind==compiler.TK.Err and self.coroutineCallableCall(value,true) { ret true }
 		if self.coroutineConstructorClass(t) and self.coroutineClassFieldAlias(value) { ret true }
 		if self.coroutineClassList(t) and self.coroutineClassListProducer(value) { ret true }
 		if self.coroutineConstructorClass(t) and (self.coroutineClassListIndex(value) or self.coroutineClassMapIndex(value)) { ret true }
@@ -250,32 +250,49 @@ extend class AMD64ScalarModule
 			self.coroutinePlainRecord(self.analyser.scalarExpressionTypes.Type(n.parts[0]))
 	}
 
-	// A checked callable field can be snapshotted from a stable class home.
-	// Its receiver hold transfers into invoke. Track the pair and managed
-	// arguments while checked argument producers run before that transfer.
-	fn coroutineFieldCall(n:syntax.Node,ownedResult:bool) bool
+	fn coroutineCallableCall(n:syntax.Node,ownedResult:bool) bool
 	{
-		if n.kind!=syntax.N.MemberCall or !self.usesSynchronousRuntimeEntries() { ret false }
+		sig=self.coroutineCallableSignature(n)
+		if sig==nil or len(sig.results)>1 { ret false }
+		if len(sig.results)==0 { ret !ownedResult }
+		t=sig.results[0]
+		if ownedResult { ret t.kind==compiler.TK.Err and t.ownership=="" }
+		ret amd64LeafType(t) and !amd64RuntimeHandleType(t)
+	}
+
+	// Invoke consumes the snapshotted receiver. Track that pair and any
+	// managed arguments while checked argument producers run before transfer.
+	fn coroutineCallableSignature(n:syntax.Node) compiler.FnSig
+	{
+		if !self.usesSynchronousRuntimeEntries() { ret nil }
 		selected=self.analyser.scalarExpressionTypes.Callable(n)
-		if selected==nil or !amd64FunctionValueType(selected.typ) or !self.coroutineNamedCallableField(selected.node) { ret false }
+		if selected==nil or !amd64FunctionValueType(selected.typ) or
+			(!self.coroutineNamedArgument(selected.node) and !self.coroutineNamedCallableField(selected.node)) { ret nil }
 		parameters=compiler.FunctionTypeNames(selected.typ.name,false)
 		results=compiler.FunctionTypeNames(selected.typ.name,true)
-		if parameters==nil or results==nil or len(parameters)!=len(n.extra) or len(results)>1 { ret false }
+		arguments=n.parts
+		if n.kind==syntax.N.CallIndirect or n.kind==syntax.N.MemberCall { arguments=n.extra }
+		if parameters==nil or results==nil or len(parameters)!=len(arguments) { ret nil }
+		sig=new compiler.FnSig
+		sig.params=new([]compiler.SType); sig.results=new([]compiler.SType)
 		for index,name=parameters
 		{
 			t=self.analyser.storedTypeFromName(name)
-			arg=n.extra[index]
+			arg=arguments[index]
 			if amd64LeafType(t)
 			{
-				if amd64RuntimeHandleType(t) or !amd64CoroutineScalarOperand(arg) { ret false }
+				if amd64RuntimeHandleType(t) or !amd64CoroutineScalarOperand(arg) { ret nil }
 			}
 			else if t.ownership!="" or !self.coroutineLocalOwnerType(t) or !self.coroutineBindingInitialiser(arg,t)
-			{ ret false }
+			{ ret nil }
+			// A borrowed argument's teardown must complete before the caller
+			// publishes the returned tuple in its cancellation homes.
+			else if len(results)>1 and amd64MethodBorrows(t) and !self.coroutineOwnerType(t) and t.kind!=compiler.TK.Err { ret nil }
+			append(sig.params,t)
 		}
-		if len(results)==0 { ret !ownedResult }
-		t=self.analyser.storedTypeFromName(results[0])
-		if ownedResult { ret t.kind==compiler.TK.Err and t.ownership=="" }
-		ret amd64LeafType(t) and !amd64RuntimeHandleType(t)
+		for name=results { append(sig.results,self.analyser.storedTypeFromName(name)) }
+		if !self.coroutineResults(sig) { ret nil }
+		ret sig
 	}
 
 	fn coroutineNamedCallableField(n:syntax.Node) bool
@@ -467,7 +484,7 @@ extend class AMD64ScalarModule
 	fn coroutineMultiAssignmentCall(n:syntax.Node) syntax.Node
 	{
 		if n.kind!=syntax.N.MultiAssign or len(n.parts)!=1 { ret nil }
-		call=amd64CoroutineUngroup(n.parts[0]); sig=self.coroutineDeclaredSignature(call)
+		call=amd64CoroutineUngroup(n.parts[0]); sig=self.coroutineAssignedCallSignature(call)
 		if sig==nil or len(sig.results)<2 or len(n.extra)!=len(sig.results) or !self.coroutineResults(sig) { ret nil }
 		managed=false
 		for index,t=sig.results
@@ -482,6 +499,12 @@ extend class AMD64ScalarModule
 				binding.typ.kind!=t.kind or binding.typ.name!=t.name { ret nil }
 		}
 		if managed { ret call }; ret nil
+	}
+
+	fn coroutineAssignedCallSignature(call:syntax.Node) compiler.FnSig
+	{
+		if self.analyser.scalarExpressionTypes.Callable(call)!=nil { ret self.coroutineCallableSignature(call) }
+		ret self.coroutineDeclaredSignature(call)
 	}
 
 	fn coroutineInterfaceSignature(n:syntax.Node) compiler.FnSig
