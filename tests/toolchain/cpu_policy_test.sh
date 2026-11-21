@@ -33,7 +33,9 @@ for backend in '' llvm; do
 		if rg -q "BUILD $tmp/program: up to date" "$tmp/build.log"; then
 			printf 'CPU/backend switch reused stale output\n' >&2; exit 1
 		fi
-		if [[ $cpu == cortex-a76 ]]; then rg -q -- '-mcpu=cortex-a76' "$tmp/build.log"; fi
+		# This hosted fixture has no assembly assets. The native producer emits
+		# its own instructions while the LLVM producer passes the CPU to llc.
+		if [[ $backend == llvm && $cpu == cortex-a76 ]]; then rg -q -- '-mcpu=cortex-a76' "$tmp/build.log"; fi
 		"$tmp/program" > "$tmp/output"
 		[[ $(cat "$tmp/output") == 42 ]]
 		# Rebuilding without force must reuse this CPU's artefact.
