@@ -55,10 +55,12 @@ case "$target" in
 	*-linux-*)
 		build_programme --workers 4 --force "$@"
 		run_programme "$work/programme" '17-native'
-		"$compiler" build "$root/tests/toolchain/fixtures/coroutine_defer_lifetimes/main.meh" --stdlib "$root/stdlib" \
-			--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never \
-			--workers 4 -o "$work/defer" "$@"
-		run_programme "$work/defer" 'workers 4' 0
+		for lifetime in coroutine_defer_lifetimes coroutine_multi_return_lifetimes; do
+			"$compiler" build "$root/tests/toolchain/fixtures/$lifetime/main.meh" --stdlib "$root/stdlib" \
+				--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --strip never \
+				--workers 4 -o "$work/$lifetime" "$@"
+			run_programme "$work/$lifetime" 'workers 4' 0
+		done
 		printf 'Native Linux ARM64 hosted execution passed with four scheduler workers\n'
 		;;
 esac
