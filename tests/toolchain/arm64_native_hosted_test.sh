@@ -52,10 +52,12 @@ run_programme() {
 run_programme "$work/programme" '17-native'
 printf 'Native ARM64 hosted startup, owned strings, C stack arguments, coroutine completion and archive reuse passed\n'
 "$compiler" build "$root/tests/toolchain/fixtures/darwin_arm64_debug_info/main.meh" --stdlib "$root/stdlib" \
-	--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --debug-info --strip never \
+	--target "$target" --runtime full --cc "$cc" --linker "$linker" --sysroot "$sysroot" --debug-info --emit-asm --strip never \
 	-o "$work/debug" "$@"
 run_programme "$work/debug" 7 0
-printf 'Native ARM64 ELF hosted debug image passed\n'
+grep -Fq '.section ".debug_line", "", %progbits' "$work/debug.s"
+grep -Fq '.section ".eh_frame", "a", %progbits' "$work/debug.s"
+printf 'Native ARM64 ELF hosted debug image and assembly sidecar passed\n'
 case "$target" in
 	*-linux-*)
 		build_programme --workers 4 --force "$@"
