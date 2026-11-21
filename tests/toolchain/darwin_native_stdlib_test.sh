@@ -6,7 +6,7 @@ case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d /tmp/meh-native-stdlib.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-native-stdlib.XXXXXX")
 cleanup() {
 	result=$?
 	if [ "$result" = 0 ]; then rm -rf "$tmp"; else printf 'Native standard-library artefacts: %s\n' "$tmp" >&2; fi
@@ -69,12 +69,13 @@ for phase in cold warm; do
 	fi
 	if grep -Eq '(^|/)(llvm-mc|opt|llc)( |$)' "$tmp/$phase.log"; then fail "$phase build invoked an LLVM code generator"; fi
 	if [ "$phase" = warm ]; then
-		grep -Fq 'libmeh_runtime.dylib: up to date (cached)' "$tmp/$phase.log" || fail 'runtime cache was not reused'
-		grep -Fq 'libmeh_std.dylib: up to date (cached)' "$tmp/$phase.log" || fail 'standard-library cache was not reused'
+		grep -Fq 'libmeh_runtime_full.dylib: up to date (cached)' "$tmp/$phase.log" || fail 'runtime cache was not reused'
+		grep -Fq 'libmeh_std_full.dylib: up to date (cached)' "$tmp/$phase.log" || fail 'standard-library cache was not reused'
 	fi
 done
-runtime="$tmp/mehc/libmeh_runtime.dylib"
-library="$tmp/mehc/libmeh_std.dylib"
+provider_dir="$tmp/mehc/darwin-arm64/full"
+runtime="$provider_dir/libmeh_runtime_full.dylib"
+library="$provider_dir/libmeh_std_full.dylib"
 probe="$tmp/mehc/probe"
 [ -f "$runtime" ] && [ -f "$library" ] || fail 'full shared library pair missing'
 /usr/bin/nm -u "$probe" > "$tmp/imports"
@@ -97,7 +98,7 @@ fi
 cmp "$tmp/abi.expected" "$tmp/abi.stdout"
 cmp "$tmp/leak.expected" "$tmp/abi.stderr"
 if ! "$clang" -isysroot "$sdk" -dynamiclib "$root/tests/toolchain/fixtures/native_stdlib_abi/environment.c" \
-	-L"$tmp/mehc" -lmeh_runtime -Wl,-rpath,"$tmp/mehc" -o "$tmp/environment.dylib" \
+	-L"$provider_dir" -lmeh_runtime_full -Wl,-rpath,"$provider_dir" -o "$tmp/environment.dylib" \
 	> "$tmp/environment.link.log" 2>&1; then
 	cat "$tmp/environment.link.log" >&2; fail 'runtime state constructor did not compile'
 fi
@@ -116,7 +117,7 @@ for backend in darwin-arm64 llvm; do
 			cp "$root/tests/toolchain/fixtures/native_stdlib_abi/$scenario.meh" "$consumer/main.meh"
 		fi
 		if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" \
-			DYLD_LIBRARY_PATH="$tmp/mehc" LIBRARY_PATH="$tmp/mehc" \
+			DYLD_LIBRARY_PATH="$provider_dir" LIBRARY_PATH="$provider_dir" \
 			"$timeout" -k 5 90 "$compiler" build "$consumer" --stdlib "$stdlib" --runtime full \
 			--strip never --verbose > "$consumer/build.log" 2>&1; then
 			cat "$consumer/build.log" >&2; fail "$backend $scenario build failed"
@@ -141,7 +142,7 @@ for backend in darwin-arm64 llvm; do
 		if [ "$scenario" = probe ]; then
 			grep -Fq '_mehfn.os.Getenv' "$consumer/imports" || fail "$backend executable embedded os.Getenv"
 		fi
-		if ! MEH_NATIVE_STD_CHECK=present MEH_LEAK="$leak" MEHPROCS=1 DYLD_LIBRARY_PATH="$tmp/mehc" \
+		if ! MEH_NATIVE_STD_CHECK=present MEH_LEAK="$leak" MEHPROCS=1 DYLD_LIBRARY_PATH="$provider_dir" \
 			DYLD_INSERT_LIBRARIES="$injected" \
 			"$timeout" -k 5 30 "$consumer/probe" > "$consumer/stdout" 2> "$consumer/stderr"; then
 			cat "$consumer/stdout" "$consumer/stderr" >&2; fail "$backend $scenario execution failed"
@@ -155,7 +156,7 @@ done
 while IFS='|' read -r symbol diagnostic; do
 	if ! "$clang" -isysroot "$sdk" -dynamiclib "-DABI_SYMBOL=\"_$symbol\"" \
 		"$root/tests/toolchain/fixtures/native_stdlib_abi/incompatible.c" \
-		-L"$tmp/mehc" -lmeh_runtime -lmeh_std -Wl,-rpath,"$tmp/mehc" \
+		-L"$provider_dir" -lmeh_runtime_full -lmeh_std_full -Wl,-rpath,"$provider_dir" \
 		-o "$tmp/incompatible.dylib" > "$tmp/incompatible.link.log" 2>&1; then
 		cat "$tmp/incompatible.link.log" >&2; fail "$symbol interposer did not compile"
 	fi

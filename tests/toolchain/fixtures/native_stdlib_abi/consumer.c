@@ -54,8 +54,8 @@ int main(int argc, char **argv)
 		drop_string(source); drop_string(result);
 	}
 	if (strcmp(argv[3], "methods") == 0) {
-		void (*init)(uintptr_t, int64_t, uintptr_t, int64_t, int64_t, int64_t) = symbol(library, "Token_init");
-		void *dealloc = symbol(library, "Token_dealloc");
+		void (*init)(uintptr_t, int64_t, uintptr_t, int64_t, int64_t, int64_t) = symbol(library, "text.Token_init");
+		void *dealloc = symbol(library, "text.Token_dealloc");
 		for (int iteration = 0; iteration < 100; ++iteration) {
 			struct token *token = (void *)allocate(sizeof(*token));
 			memset((char *)token + 4, 0, sizeof(*token) - 4);
