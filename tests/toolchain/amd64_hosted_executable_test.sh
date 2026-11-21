@@ -180,6 +180,10 @@ CASES
  MEH_ARENA=1; export MEH_ARENA
  MEH_LEAK=0; export MEH_LEAK
 done
+run build "$fixture/main.meh" "$work/assembly" --emit-asm
+grep -Fxq '.intel_syntax noprefix' "$work/assembly.s"
+execute "$work/assembly" 37 "$work/expected" "$work/empty" 'two words' 'å'
+printf 'PASS native AMD64 assembly sidecar publication\n'
 # A release provider must omit telemetry and ignore diagnostic environment
 # controls while preserving the same managed operations and hosted startup.
 runtime_mode=auto

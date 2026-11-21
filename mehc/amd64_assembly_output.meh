@@ -1,0 +1,170 @@
+@mod mehc
+@inc amd64
+@inc amd64obj
+@inc elfobj
+@inc macho
+@inc strings
+
+fn amd64AssemblyName(name:string) string
+{
+	ret "\"" + strings.Replace(strings.Replace(name, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+fn amd64AssemblyReference(reference:amd64obj.Expression) string
+{
+	name=amd64AssemblyName(reference.symbol)
+	match reference.flavour
+	{
+		case amd64obj.GOT, amd64obj.GOTRelaxed: name+="@GOTPCREL"
+		case amd64obj.TLVP: name+="@TLVP"
+		case amd64obj.PLT: name+="@PLT"
+		case amd64obj.GOTTPOFF: name+="@GOTTPOFF"
+		case amd64obj.TPOFF: name+="@TPOFF"
+		case amd64obj.DTPOFF: name+="@DTPOFF"
+	}
+	if reference.subtract!="" { name+=" - "+amd64AssemblyName(reference.subtract) }
+	if reference.addend>0 { name+=" + "+reference.addend.str() }
+	else if reference.addend<0 { name+=" "+reference.addend.str() }
+	ret name
+}
+
+fn amd64AssemblyBytes(parts:[]string,data:[]byte)
+{
+	for start=0; start<len(data); start+=16
+	{
+		values=new([]string)
+		for end=start; end<len(data) and end<start+16; end+=1 { append(values,data[end].str()) }
+		append(parts,"  .byte "+strings.Join(values,", ")+"\n")
+	}
+}
+
+fn amd64AssemblyInstruction(item:amd64obj.Item,features:int64) string,error
+{
+	i=item.instruction
+	if item.expression!=nil and (i.opcode==amd64.CALL or i.opcode==amd64.JMP or i.opcode==amd64.Jcc)
+	{
+		name="jmp"
+		if i.opcode==amd64.CALL { name="call" }
+		if i.opcode==amd64.Jcc { name="j"+["o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"][i.condition] }
+		ret name+" "+amd64AssemblyReference(item.expression),nil
+	}
+	line,err=amd64.FormatWithFeatures(i,features)
+	if err!=nil or item.expression==nil { ret line,err }
+	if i.memory==nil or i.memory.mode!=amd64.RIPRelative { ret "",error("native AMD64 assembly requires a PC-relative operand for a symbolic instruction") }
+	start=strings.IndexOf(line,"[rip")
+	end=strings.IndexOf(line,"]")
+	if start<0 or end<=start { ret "",error("native AMD64 assembly could not locate the symbolic operand") }
+	ret line[:start]+"[rip + "+amd64AssemblyReference(item.expression)+"]"+line[end+1:],nil
+}
+
+fn amd64AssemblyItems(parts:[]string,items:[]amd64obj.Item,features:int64) error
+{
+	for item=items
+	{
+		match item.kind
+		{
+			case amd64obj.ItemLabel: append(parts,amd64AssemblyName(item.name)+":\n")
+			case amd64obj.ItemAlign: append(parts,".p2align "+item.alignment.str()+", 0\n")
+			case amd64obj.ItemReserve: append(parts,".space "+item.size.str()+", 0\n")
+			case amd64obj.ItemData: amd64AssemblyBytes(parts,item.data)
+			case amd64obj.ItemAddress:
+			{
+				directive=".quad"
+				if item.width==4 { directive=".long" }
+				else if item.width!=8 { ret error("unsupported native AMD64 assembly address width") }
+				append(parts,"  "+directive+" "+amd64AssemblyReference(item.expression)+"\n")
+			}
+			case amd64obj.ItemInstruction:
+			{
+				line,err=amd64AssemblyInstruction(item,features)
+				if err!=nil { ret err }
+				append(parts,"  "+line+"\n")
+			}
+			default: ret error("unsupported native AMD64 assembly item")
+		}
+	}
+	ret nil
+}
+
+fn amd64AssemblyMachO(parts:[]string,program:amd64obj.Program) error
+{
+	append(parts,".subsections_via_symbols\n")
+	for symbol=program.symbols
+	{
+		if !symbol.external or symbol.kind!=macho.SymbolSection { continue }
+		name=amd64AssemblyName(symbol.name)
+		append(parts,".globl "+name+"\n")
+		if symbol.descriptor==macho.SymbolAlternateEntry { append(parts,".alt_entry "+name+"\n") }
+		if symbol.descriptor==macho.SymbolWeakDefinition { append(parts,".weak_definition "+name+"\n") }
+	}
+	for section=program.sections
+	{
+		name=section.segment+","+section.name
+		if section.flags==1
+		{
+			label=""; alignment=section.alignment
+			for item=section.items
+			{
+				if item.kind==amd64obj.ItemAlign { alignment=item.alignment }
+				if item.kind==amd64obj.ItemLabel { label=amd64AssemblyName(item.name) }
+				if item.kind==amd64obj.ItemReserve
+				{
+					if label=="" { ret error("native AMD64 assembly requires a named zero-fill reservation") }
+					append(parts,".zerofill "+name+","+label+","+item.size.str()+","+alignment.str()+"\n")
+					label=""; alignment=0
+				}
+			}
+			continue
+		}
+		attributes=""
+		match section.flags
+		{
+			case 0: {}
+			case 9: attributes=",mod_init_funcs"
+			case 0x80000400: attributes=",regular,pure_instructions"
+			case 0x10000000: attributes=",regular,no_dead_strip"
+			default: ret error("unsupported native AMD64 Mach-O assembly section attributes")
+		}
+		append(parts,".section "+name+attributes+"\n.p2align "+section.alignment.str()+", 0\n")
+		err=amd64AssemblyItems(parts,section.items,program.features)
+		if err!=nil { ret err }
+	}
+	ret nil
+}
+
+fn amd64AssemblyELF(parts:[]string,program:amd64obj.ELFProgram) error
+{
+	for entry=program.symbols
+	{
+		symbol=entry.symbol; name=amd64AssemblyName(symbol.name)
+		if symbol.binding==elfobj.Global { append(parts,".globl "+name+"\n") }
+		else if symbol.binding==elfobj.Weak { append(parts,".weak "+name+"\n") }
+		if symbol.type==elfobj.Function { append(parts,".type "+name+", @function\n") }
+		if symbol.type==elfobj.ObjectType { append(parts,".type "+name+", @object\n") }
+	}
+	for section=program.sections
+	{
+		flags=""
+		if (section.flags&elfobj.Alloc)!=0 { flags+="a" }
+		if (section.flags&elfobj.Write)!=0 { flags+="w" }
+		if (section.flags&elfobj.Exec)!=0 { flags+="x" }
+		if (section.flags&elfobj.TLS)!=0 { flags+="T" }
+		kind="@progbits"
+		if section.type==elfobj.Nobits { kind="@nobits" }
+		else if section.type==elfobj.InitArray { kind="@init_array" }
+		else if section.type!=elfobj.Progbits { ret error("unsupported native AMD64 ELF assembly section type") }
+		append(parts,".section "+amd64AssemblyName(section.name)+", \""+flags+"\", "+kind+"\n.p2align "+section.alignment.str()+", 0\n")
+		err=amd64AssemblyItems(parts,section.items,program.features)
+		if err!=nil { ret err }
+	}
+	ret nil
+}
+
+fn amd64AssemblyOutput(elf:amd64obj.ELFProgram,mach:amd64obj.Program,apple:bool) []byte,error
+{
+	parts=[".intel_syntax noprefix\n"]
+	err:error=nil
+	if apple { err=amd64AssemblyMachO(parts,mach) } else { err=amd64AssemblyELF(parts,elf) }
+	if err!=nil { ret nil,err }
+	ret strbytes(strings.Join(parts,"")),nil
+}
