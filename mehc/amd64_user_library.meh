@@ -1,5 +1,7 @@
 @mod mehc
 @inc compiler
+@inc amd64
+@inc amd64obj
 @inc os
 @inc syntax
 
@@ -12,7 +14,65 @@ fn amd64StaticUserLibrary(o:BuildOptions) bool
 fn amd64SharedUserLibrary(o:BuildOptions) bool
 {
 	ret !o.freestanding and !amd64ObjectOnly(o) and o.sharedLibrary and !o.libraryWholeObject and
-		o.runtimeMode=="none" and amd64SharedStdlibTarget(selectedTarget(o))
+		amd64SharedStdlibTarget(selectedTarget(o)) and (o.runtimeMode=="none" or
+		((o.runtimeMode=="auto" or o.runtimeMode=="full") and amd64HostedSharedRuntime(o) and amd64EffectiveCallableABI(o)=="checked"))
+}
+
+fn amd64ManagedLibrarySignature(sig:compiler.FnSig) bool
+{
+	if len(sig.results)>1 or sig.ownership=="manual" or compiler.IrBorrowResultSourceAt(sig,0)!="" { ret false }
+	for t=sig.params { if t.kind!=compiler.TK.Str and !amd64DarwinCScalar(t) { ret false } }
+	for t=sig.results { if (t.kind!=compiler.TK.Str and !amd64DarwinCScalar(t)) or t.ownership=="borrow:" { ret false } }
+	ret true
+}
+
+fn amd64SharedLibraryOwnership(a:compiler.Analyzer,symbol:string) string
+{
+	for library=a.dynlibs
+	{
+		for _,entry=library.functions
+		{
+			if entry.Get("abiSymbol").Str()==symbol { ret library.runtimeOwnership }
+		}
+	}
+	ret ""
+}
+
+extend class AMD64LeafCode
+{
+	fn sharedLibraryProvider(n:syntax.Node,name:string) AMD64ScalarFunction
+	{
+		sig=self.module.analyser.functions[name]
+		if sig==nil or !sig.isExtern or sig.abiSymbol=="" { ret nil }
+		ownership=amd64SharedLibraryOwnership(self.module.analyser,sig.abiSymbol)
+		if ownership=="none" and amd64ScalarLibrarySignature(sig) { ret nil }
+		if ownership!="external" or !self.module.sharedRuntimeConsumer or !amd64ManagedLibrarySignature(sig)
+		{
+			self.fail(n,"native managed shared-library calls require the shared runtime and scalar or string arguments")
+			ret nil
+		}
+		f=self.externalRuntimeProvider(n,"$shared.library."+sig.abiSymbol,sig.abiSymbol,sig)
+		if f!=nil
+		{
+			f.provider="externalLibrary"
+			self.module.coroutineCalls=true
+		}
+		ret f
+	}
+
+	// The contract selects the procedure and its ownership ABI. Before a
+	// movable-stack call, check the frame tag at the actual linked address.
+	fn checkSharedLibraryEntry(n:syntax.Node,f:AMD64ScalarFunction)
+	{
+		if !self.checkCallableArguments(n.parts) { ret }
+		load=new amd64.Instruction; load.opcode=amd64.MOVLoad; load.destination=amd64.GPR(0,64)
+		load.memory=new amd64.MemoryOperand; load.memory.mode=amd64.RIPRelative
+		reference=new amd64obj.Expression(self.module.symbol(f),0); reference.flavour=amd64obj.GOT
+		self.emitInstruction(load,reference)
+		if !self.rawStage(n) { ret }
+		self.checkCallableEntry(n,self.homeCount+self.depth)
+		self.rawPop(11)
+	}
 }
 
 fn amd64ScalarLibrarySignature(sig:compiler.FnSig) bool
@@ -41,10 +101,11 @@ fn buildAMD64UserLibrary(a:compiler.Analyzer,items:[]syntax.Node,primary:string,
 	allItems=a.emissionItems(items)
 	assets,assetError=collectAssembly(allItems,primary,selectedTarget(o),a.stdlibDir,o.declaredNativeSources)
 	if assetError!="" { diagnosticMessage("error: "+assetError); ret 1 }
+	if o.runtimeMode!="none" { assets=withoutRuntimeAssembly(assets) }
 	nativeObjects,ok=buildLibraryNativeObjects(o,selectedTarget(o),tmp,0,[object],assets,amd64NativeBridge(a,assets))
 	if !ok { ret 1 }
 	objects=[object]; for nativeObject=nativeObjects { append(objects,nativeObject) }
-	if staticLibraryNeedsRuntime(objects)
+	if o.runtimeMode=="none" and staticLibraryNeedsRuntime(objects)
 	{ diagnosticMessage("error: native AMD64 library requires the Meh runtime"); ret 1 }
 	if o.sharedLibrary
 	{
