@@ -156,7 +156,7 @@ CASES
   execute_workers "$work/coroutines" "$workers"
   printf 'PASS native hosted scalar coroutines, mixed ABI, scope exits, stack growth, cancellation and detachment: %s workers=%s\n' "$pipeline" "$workers"
  done
- for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation; do
+ for owners in owned_strings owned_collections string_channels class_list_owners callable_field_cancellation record_cancellation byte_view_cancellation; do
   run build "$fixture/$owners/main.meh" "$work/$owners"
   for arena in 1 0; do
    MEH_ARENA=$arena; export MEH_ARENA
