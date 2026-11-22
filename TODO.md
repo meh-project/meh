@@ -6,6 +6,42 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
+## Next release assembly acceptance
+
+- Accept likely hand-written and compiler-generated ARM64 and AMD64 sources
+  through the in-process assembler for Linux ELF and macOS Mach-O. Cover
+  common GNU and LLVM syntax, including AMD64 AT&T and Intel forms,
+  directives, expressions, assembler macros and preprocessing for `.S` files.
+  Preserve symbol binding, relocations, TLS, unwind and debug information.
+  Diagnose unsupported constructs at the source location.
+- Pin the [LLVM MC ARM64](https://github.com/llvm/llvm-project/tree/main/llvm/test/MC/AArch64)
+  and [LLVM MC X86](https://github.com/llvm/llvm-project/tree/main/llvm/test/MC/X86)
+  suites and the 64-bit cases from GNU GAS
+  [AArch64](https://gnu.googlesource.com/binutils-gdb/+/master/gas/testsuite/gas/aarch64/)
+  and [i386](https://gnu.googlesource.com/binutils-gdb/+/master/gas/testsuite/gas/i386/).
+  Publish the selected fixtures, target options and reasons for exclusions.
+  Include positive and negative cases, plus real sources from
+  [musl](https://git.musl-libc.org/cgit/musl/tree/src) and
+  [compiler-rt](https://github.com/llvm/llvm-project/tree/main/compiler-rt/lib/builtins)
+  and representative Clang and GCC assembly output.
+- Require all in-scope fixtures to pass with platform tool execution denied.
+  Compare against reference assemblers outside that restriction. Check
+  instruction encodings where the form is fixed, equivalent code where several
+  encodings are valid, and normalised object metadata. Link and run
+  representative real-source fixtures across the supported platform matrix.
+- Complete `--cpu=cortex-a76` as an explicit assembler and code-generation
+  profile for 64-bit Raspberry Pi 5, 500 and 500+. Keep CPU selection independent
+  of the OS and ABI. Verify the feature policy against reference tools and
+  the features exposed by Linux on BCM2712 hardware. Cover instructions
+  admitted by the profile, rejection of unavailable instructions, and native
+  build and run on a representative Pi. Include assembly directives in the
+  feature checks so they cannot enable instructions outside the selected profile.
+
+## Later assembly milestones
+
+- Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Validate its
+  feature boundaries independently and run representative programmes on the board.
+
 ## Memory tracing
 
 - Resolve the LLVM full-runtime concurrent `bytesZeroRaw` crash before
