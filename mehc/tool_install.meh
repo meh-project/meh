@@ -1,0 +1,162 @@
+@mod mehc
+@inc gzip
+@inc json
+@inc os
+@inc strings
+@inc tar
+
+fn chooseTool() string, error
+{
+	if !os.Isatty(0) { ret "", error("usage: mehc tool install <id> [--reinstall]") }
+	plugins = toolPlugins()
+	println("Choose a toolchain to install")
+	for index, plugin = plugins
+	{
+		state = "available"
+		if installedPluginVersion(plugin.id) != "" { state = "installed" }
+		println("  {}. {} v{} ({})", index + 1, plugin.id, plugin.version, state)
+	}
+	line, e = os.Input("Component number (Enter to cancel): ")
+	if e != nil { ret "", e }
+	line = strings.Trim(line)
+	if line == "" { ret "", nil }
+	choice, valid = parseInt(line)
+	if !valid or choice < 1 or choice > len(plugins) { ret "", error("invalid component number '" + line + "'") }
+	ret plugins[choice - 1].id, nil
+}
+
+fn toolInstallError(e:error) int64
+{
+	diagnosticMessage("error: " + e.str())
+	ret 1
+}
+
+fn installTool(id:string, url:string, sha:string, reinstall:bool) int64
+{
+	if id == ""
+	{
+		selected, e = chooseTool()
+		if e != nil { eprintln(e.str()); ret 2 }
+		if selected == "" { ret 0 }
+		id = selected
+	}
+	plugin, found = findPlugin(id)
+	if !found { eprintln("mehc: unknown component '{}'", id); ret 2 }
+	if url != ""
+	{
+		plugin.url = url
+		plugin.devURL = ""
+		plugin.devSHA256 = ""
+	}
+	if sha != "" { plugin.sha256 = sha }
+	root = pluginRoot()
+	e = os.Mkdirall(root, 0o755)
+	if e != nil { ret toolInstallError(e) }
+	dir = os.PathJoin(root, id + "@" + plugin.version)
+	if installedPluginVersion(id) != "" and !reinstall
+	{
+		println("plugin '{}' is already installed", id)
+		ret 0
+	}
+	token = os.Pid().str() + "-" + nano().str()
+	work = os.PathJoin(root, ".meh-plugin-" + token)
+	e = os.Mkdir(work, 0o755)
+	if e != nil { ret toolInstallError(e) }
+	defer removeTree(work)
+	payload = os.PathJoin(work, "payload")
+	e = downloadToolPayload(plugin, work, payload)
+	if e != nil { ret toolInstallError(e) }
+	manifest = json.NewObject()
+	manifest.Set("id", json.NewString(id))
+	manifest.Set("version", json.NewString(plugin.version))
+	manifest.Set("url", json.NewString(plugin.url))
+	manifest.Set("sha256", json.NewString(plugin.sha256))
+	if plugin.devURL != ""
+	{
+		manifest.Set("devURL", json.NewString(plugin.devURL))
+		manifest.Set("devSHA256", json.NewString(plugin.devSHA256))
+	}
+	e = os.Writefile(os.PathJoin(payload, "manifest.json"), json.Marshal(manifest) + "\n")
+	if e != nil { ret toolInstallError(e) }
+	e = publishToolPayload(payload, dir, token, reinstall)
+	if e != nil { ret toolInstallError(e) }
+	println("installed {} v{} at {}", id, plugin.version, dir)
+	ret 0
+}
+
+fn publishToolPayload(payload:string, dir:string, token:string, reinstall:bool) error
+{
+	if !os.Exists(dir) { ret os.Rename(payload, dir) }
+	if !reinstall { ret error("installation directory already exists at " + dir + "; use --reinstall to replace it") }
+	previous = dir + ".previous-" + token
+	e = os.Rename(dir, previous)
+	if e != nil { ret e }
+	e = os.Rename(payload, dir)
+	if e != nil
+	{
+		restoreError = os.Rename(previous, dir)
+		if restoreError != nil { ret error(e.str() + "; previous installation remains at " + previous + ": " + restoreError.str()) }
+		ret e
+	}
+	removeError = removeTree(previous)
+	if removeError != "" { eprintln("could not remove previous installation at {}: {}", previous, removeError) }
+	ret nil
+}
+
+fn downloadToolPayload(plugin:PluginSpec, work:string, payload:string) error
+{
+	archive = os.PathJoin(work, "component.archive")
+	if !fetchDownload(plugin.url, plugin.sha256, archive) { ret error("could not download '" + plugin.id + "'") }
+	if plugin.devURL != "" { ret extractAlpineMusl(plugin, archive, work, payload) }
+	if plugin.id == "toolchain.freebsd-arm64" or plugin.id == "toolchain.freebsd-amd64"
+	{
+		e = os.Mkdir(payload, 0o755)
+		if e != nil { ret e }
+		e = extractToolPaths(archive, payload, "-xJf", ["./lib", "./usr/include", "./usr/lib"])
+		if e != nil { ret e }
+		if !os.Exists(payload + "/usr/lib/crt1.o") or !os.Exists(payload + "/usr/include/stdio.h")
+		{ ret error("incomplete FreeBSD sysroot '" + plugin.id + "'") }
+		ret nil
+	}
+	compressed, e = os.Readfile(archive)
+	if e != nil { ret e }
+	raw, e = gzip.Gunzip(strbytes(compressed))
+	if e != nil { ret e }
+	ret tar.ExtractTar(raw, payload, 1)
+}
+
+fn extractToolPaths(archive:string, payload:string, flags:string, paths:[]string) error
+{
+	args = ["tar", flags, archive, "-C", payload]
+	for path = paths { append(args, path) }
+	_, stderr, code, message = runCmd(args)
+	if message != "" or code != "0" { ret error("could not extract sysroot: " + message + " " + stderr) }
+	ret nil
+}
+
+fn extractAlpineMusl(plugin:PluginSpec, runtime:string, work:string, payload:string) error
+{
+	development = os.PathJoin(work, "musl-dev.apk")
+	if !fetchDownload(plugin.devURL, plugin.devSHA256, development) { ret error("could not download musl development files for '" + plugin.id + "'") }
+	e = os.Mkdir(payload, 0o755)
+	if e != nil { ret e }
+	e = extractToolPaths(runtime, payload, "-xzf", ["lib/"])
+	if e != nil { ret e }
+	e = extractToolPaths(development, payload, "-xzf", ["usr/"])
+	if e != nil { ret e }
+	objcopy = llvmToolPath("llvm-objcopy")
+	if objcopy == "" { objcopy = findPathTool("llvm-objcopy") }
+	if objcopy == "" { ret error("llvm-objcopy is required to prepare Alpine startup objects; set MEH_LLVM_PREFIX or add llvm-objcopy to PATH") }
+	// mld needs the startup code and relocations but cannot read Alpine's
+	// compressed debug sections. Keep the runtime and all allocated sections.
+	for startup = ["Scrt1.o", "crti.o", "crtn.o"]
+	{
+		path = os.PathJoin(payload, "usr/lib/" + startup)
+		_, stderr, code, message = runCmd([objcopy, "--strip-debug", path])
+		if message != "" or code != "0" { ret error("could not strip debug sections from " + path + ": " + message + " " + stderr) }
+	}
+	target = strings.TrimPrefix(plugin.id, "toolchain.")
+	triple = strings.TrimSuffix(target, "-linux-musl") + "-unknown-linux-musl"
+	_, e = resolveLinuxSystemInputs(triple, payload, false)
+	ret e
+}

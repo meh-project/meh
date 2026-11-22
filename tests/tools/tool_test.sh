@@ -5,7 +5,7 @@
 set -eu
 
 MEH="$1"
-WORK="$(mktemp -d /tmp/meh-tool-test.XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/meh-tool-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 "$ROOT/tests/meh-test/build.sh" "$MEH" "$WORK/meh-test"
@@ -68,11 +68,22 @@ fail() {
 "$MEH" tool install toolchain.aarch64-linux-musl --url "$URL" --sha256 "$SHA" | grep -q "installed toolchain.aarch64-linux-musl" || fail "install did not report success"
 "$MEH" tool status toolchain.aarch64-linux-musl | grep -q ": ok" || fail "status not ok after install"
 "$MEH" tool list | grep "toolchain.aarch64-linux-musl" | grep -q "installed" || fail "list does not show installed"
-"$MEH" cache plugins | grep -q "toolchain.aarch64-linux-musl@2021.11" || fail "cache plugins does not list the install"
-[ -f "$PLUGIN_DIR/toolchain.aarch64-linux-musl@2021.11/manifest.json" ] || fail "manifest.json missing"
+"$MEH" cache plugins | grep -q "toolchain.aarch64-linux-musl@" || fail "cache plugins does not list the install"
+set -- "$PLUGIN_DIR"/toolchain.aarch64-linux-musl@*
+[ "$#" -eq 1 ] && [ -f "$1/manifest.json" ] || fail "manifest.json missing"
+installed=$1
 
 # A second install is a no-op, not an error.
 "$MEH" tool install toolchain.aarch64-linux-musl --url "$URL" --sha256 "$SHA" | grep -q "already installed" || fail "second install did not report already installed"
+
+# A failed reinstall preserves the old payload. A verified reinstall replaces it.
+touch "$installed/old-install"
+if "$MEH" tool install --reinstall toolchain.aarch64-linux-musl --url "$URL" --sha256 "0000000000000000000000000000000000000000000000000000000000000000" 2>/dev/null; then
+	fail "corrupt reinstall did not fail"
+fi
+[ -f "$installed/old-install" ] || fail "failed reinstall lost the old install"
+"$MEH" tool install --reinstall toolchain.aarch64-linux-musl --url "$URL" --sha256 "$SHA" >/dev/null || fail "verified reinstall failed"
+[ -f "$installed/manifest.json" ] && [ ! -e "$installed/old-install" ] || fail "verified reinstall did not replace the old install"
 
 # A corrupt checksum is rejected and leaves nothing installed.
 "$MEH" tool remove toolchain.aarch64-linux-musl >/dev/null || fail "remove failed"

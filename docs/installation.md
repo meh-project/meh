@@ -275,16 +275,19 @@ Install a sysroot explicitly or select a checksum-verified toolchain plugin:
 
 ```sh
 mehc tool list
-mehc tool install aarch64
-mehc doctor -T linux/arm64
-mehc build hello.meh -T linux/arm64 --static
+mehc tool install
+mehc tool install toolchain.aarch64-linux-musl
+mehc doctor -T aarch64-unknown-linux-musl
+mehc build hello.meh -T aarch64-unknown-linux-musl
 ```
 
-Plugins supply headers, CRT objects and libraries; builds do not download them
-on their own. An installed musl-cross sysroot can also be discovered. Its
-GCC/binutils executables are not used for compilation or linking. Use
-`--sysroot` for target libraries and `--linker` for a compatible linker.
-FreeBSD plugins are `toolchain.freebsd-arm64` and `toolchain.freebsd-amd64`.
+The interactive installer lists available and installed components. Pass an
+ID for scripting or `--reinstall` to fetch and verify a fresh copy before
+replacing an installation. The Linux musl plugins for AArch64 and x86-64 use
+Alpine's musl packages and use `llvm-objcopy` to prepare their CRT objects.
+An explicit musl triple discovers the installed sysroot. Use `--sysroot` to
+select a different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
+`toolchain.freebsd-amd64`.
 
 `mehc doctor -T os/arch` builds a target link probe; `--static` also verifies
 that the probe is statically linked. A non-host target without a sysroot is
