@@ -200,6 +200,26 @@ printf '.text\n.globl _finish\n_finish: ret\n' > "$tmp/x86-helper.s"
 export MEH_CACHE_DIR="$tmp/cache"
 "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" --static-runtime --static-stdlib --linker mld --strip never --force -o "$tmp/mld"
 "$compiler" build "$root/tools/mob/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --linker mld --force -o "$tmp/mob"
+# The linker accepts regular objects larger than the generic file-read limit.
+cat > "$tmp/large.s" <<'EOF'
+.section __DATA,__data
+.globl _large_unused
+_large_unused:
+.space 67108865
+.subsections_via_symbols
+EOF
+/usr/bin/clang -target arm64-apple-macos11 -c "$tmp/large.s" -o "$tmp/large.o"
+[ "$(stat -f %z "$tmp/large.o")" -gt 67108864 ]
+link_macho -arch arm64 -platform_version macos 11 11 -dead_strip -e _start -o "$tmp/large-output" "$tmp/main.o" "$tmp/helper.o" "$tmp/large.o"
+validate "$tmp/large-output"
+rm "$tmp/large.o"
+truncate -s 268435457 "$tmp/oversized.o"
+if "$tmp/mld" -arch arm64 -platform_version macos 11 11 -e _start -o "$tmp/too-large" "$tmp/main.o" "$tmp/oversized.o" > "$tmp/error" 2>&1; then
+	echo 'accepted object exceeding the Mach-O input limit' >&2; exit 1
+fi
+grep -Fq 'file snapshot exceeds 268435456 bytes' "$tmp/error"
+[ ! -e "$tmp/too-large" ]
+rm "$tmp/oversized.o"
 # Raw unwind sections must still be checked when finalising a newly written image.
 cat > "$tmp/bad-unwind.s" <<'EOF'
 .section __TEXT,__unwind_info
@@ -594,9 +614,9 @@ if link_macho -arch arm64 -platform_version macos 11 11 -dead_strip -e _start -o
 fi
 grep -q 'dead stripping runtime metadata sections is not yet supported' "$tmp/error"
 if link_macho -arch x86_64 -o "$tmp/unsupported" "$tmp/main.o" > "$tmp/error" 2>&1; then
-	echo 'unsupported architecture accepted' >&2; exit 1
+	echo 'object with the wrong architecture accepted' >&2; exit 1
 fi
-grep -q -- '-arch arm64 is required' "$tmp/error"
+grep -q 'expected an amd64 Mach-O relocatable object' "$tmp/error"
 if link_macho -arch arm64 -o "$tmp/unsupported" "$tmp/main.o" > "$tmp/error" 2>&1; then
 	echo 'undefined symbol accepted' >&2; exit 1
 fi
