@@ -12,14 +12,17 @@ fn fmtDescriptor(value:string, s:Arm64State) Arm64Code
 	requireCode(value == "Element" or value == "Map", "format descriptors retain list element/map type identity")
 	ret arm64CallCode("_fmt_descriptor")
 }
-fn fmtStringCleanup(n:syntax.Node, s:Arm64State) Arm64Code
+fn fmtOwnString(n:syntax.Node, t:compiler.SType, s:Arm64State, depth:int64) Arm64Code
 {
-	if s.currentSignature.ownership != "manual" and n.text == "owned" { ret arm64CallCode("_fmt_string_release") }; ret nil
+	if s.currentSignature.ownership != "manual" and n.text == "owned" { ret new Arm64Code }
+	ret arm64RetainAtCode("_fmt_string_retain", (s.scratchBase + depth * s.scratchStride) * 8, s)
 }
-fn fmtCollectionCleanup(n:syntax.Node, s:Arm64State) Arm64Code
+fn fmtOwnCollection(n:syntax.Node, t:compiler.SType, s:Arm64State, depth:int64) Arm64Code
 {
-	if s.currentSignature.ownership != "manual" and n.text == "owned" { ret arm64CallCode("_fmt_collection_release") }; ret new Arm64Code
+	if s.currentSignature.ownership != "manual" and n.text == "owned" { ret new Arm64Code }
+	ret arm64RetainAtCode("_fmt_collection_retain", (s.scratchBase + depth * s.scratchStride) * 8, s)
 }
+fn fmtReleaseCollection(t:compiler.SType, s:Arm64State) Arm64Code { ret arm64CallCode("_fmt_collection_release") }
 fn fmtNode(kind:int64, width:int64, value:int64, depth:int64, owned:bool) syntax.Node
 {
 	t = castType(kind, width); if kind == compiler.TK.Map { t.name = "Map" }
@@ -37,6 +40,11 @@ fn fmtReferenceList(count:int64, slot:int64) string
 	if count > 0 { text = "  mov x0, #" + (count * 8).str() + "\n  bl _fmt_alloc\n  mov x1, x0\n" }
 	ret text + "  mov x0, #" + count.str() + "\n  bl _fmt_list_new\n  str x0, [sp, #" + slot.str() + "]\n"
 }
+fn fmtReferenceRetain(symbol:string, slot:int64) string
+{
+	address = "[sp, #" + slot.str() + "]\n"
+	ret "  str x0, " + address + "  bl _fmt_" + symbol + "_retain\n  ldr x0, " + address
+}
 fn fmtReferenceCall(n:syntax.Node, tags:[]int64, depth:int64, transfers:bool) string
 {
 	base = (9 + depth * 8) * 8
@@ -45,8 +53,22 @@ fn fmtReferenceCall(n:syntax.Node, tags:[]int64, depth:int64, transfers:bool) st
 	{
 		if tag == 4 { counts[1] += 1 }; if tag == 5 { counts[2] += 1 }; if tag == 7 { counts[3] += 1 }; if tag == 100 { counts[4] += 1 }
 	}
-	text = "  mov x0, #70\n  str x0, [sp, #" + base.str() + "]\n"
-	if !transfers { text += "  bl _fmt_string_retain\n" }
+	text = "  mov x0, #70\n"
+	if !transfers { text += fmtReferenceRetain("string", base + 64) }
+	text += "  str x0, [sp, #" + base.str() + "]\n"
+	for index, tag = tags
+	{
+		value = n.parts[index + 1]
+		if tag == 4 { text += "  fmov d0, #1.0\n" }
+		else { text += "  mov x0, #" + value.value.str() + "\n" }
+		if tag == 1 { text += "  cmp x0, #0\n  cset x0, ne\n" }
+		if tag == 2 { text += "  sxtb x0, w0\n" }
+		if tag == 3 { text += "  mov w0, w0\n" }
+		if !transfers and tag == 5 { text += fmtReferenceRetain("string", base + 64) }
+		if !transfers and (tag == 7 or tag == 100) { text += fmtReferenceRetain("collection", base + 64) }
+		register = "x0"; if tag == 4 { register = "d0" }
+		text += "  str " + register + ", [sp, #" + (base + (7 + index) * 8).str() + "]\n"
+	}
 	for index, count = counts
 	{
 		slot = base + (index + 1) * 8
@@ -56,17 +78,14 @@ fn fmtReferenceCall(n:syntax.Node, tags:[]int64, depth:int64, transfers:bool) st
 	indices = [int64(0), int64(0), int64(0), int64(0), int64(0)]
 	for index, tag = tags
 	{
-		value = n.parts[index + 1]
-		if tag == 4 { text += "  fmov d0, #1.0\n" }
-		else { text += "  mov x0, #" + value.value.str() + "\n" }
-		if tag == 1 { text += "  cmp x0, #0\n  cset x0, ne\n" }
-		if tag == 2 { text += "  sxtb x0, w0\n" }
-		if tag == 3 { text += "  mov w0, w0\n" }
+		offset = base + (7 + index) * 8
+		register = "x0"; if tag == 4 { register = "d0" }
+		text += "  ldr " + register + ", [sp, #" + offset.str() + "]\n"
 		if tag == 4 { text += fmtReferenceItem(base + 16, indices[1], "d0") + "  mov x0, #" + indices[1].str() + "\n"; indices[1] += 1 }
 		if tag == 5
 		{
 			text += fmtReferenceItem(base + 24, indices[2], "x0")
-			if !transfers { text += "  bl _fmt_string_retain\n" }
+			text += "  str xzr, [sp, #" + offset.str() + "]\n"
 			text += "  mov x0, #" + indices[2].str() + "\n"; indices[2] += 1
 		}
 		text += fmtReferenceItem(base + 8, index * 2 + 1, "x0")
@@ -86,14 +105,7 @@ fn fmtReferenceCall(n:syntax.Node, tags:[]int64, depth:int64, transfers:bool) st
 		text += "  mov x0, #" + fd.str() + "\n  bl _fmt_destination\n  eor x6, x0, #1\n"
 	}
 	for index = 0; index <= 5; index += 1 { text += "  ldr x" + index.str() + ", [sp, #" + (base + index * 8).str() + "]\n" }
-	text += "  bl _fmt_render\n  str x0, [sp, #" + (base + 48).str() + "]\n"
-	if transfers
-	{
-		for index, tag = tags
-		{
-			if tag == 7 or tag == 100 { text += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x9, [x9, #24]\n  ldr x0, [x9, #" + ((index * 2 + 1) * 8).str() + "]\n  bl _fmt_collection_release\n" }
-		}
-	}
+	text += "  str xzr, [sp, #" + base.str() + "]\n  bl _fmt_render\n  str x0, [sp, #" + (base + 48).str() + "]\n"
 	for index = 1; index <= 5; index += 1
 	{
 		text += "  ldr x0, [sp, #" + (base + index * 8).str() + "]\n"
@@ -101,12 +113,18 @@ fn fmtReferenceCall(n:syntax.Node, tags:[]int64, depth:int64, transfers:bool) st
 		else { text += "  adrp x1, _fmt_string_release@GOTPAGE\n  ldr x1, [x1, _fmt_string_release@GOTPAGEOFF]\n" }
 		text += "  bl _fmt_list_release\n"
 	}
+	for index, tag = tags
+	{
+		if tag != 7 and tag != 100 { continue }
+		offset = base + (7 + index) * 8
+		text += "  add x9, sp, #0\n  add x9, x9, #" + offset.str() + "\n  ldr x0, [x9]\n  str xzr, [x9]\n  bl _fmt_collection_release\n"
+	}
 	ret text + "  ldr x0, [sp, #" + (base + 48).str() + "]\n"
 }
 fn formatFragments(program:arm64obj.Program, items:[]arm64obj.Item) string
 {
 	reference = ""
-	for symbol = ["alloc", "list_new", "list_retain", "list_release", "string_retain", "string_release", "collection_release", "descriptor", "destination", "render"] { reference += normaliseFunction(program, items, "_fmt_" + symbol, new Arm64Code, "") }
+	for symbol = ["alloc", "list_new", "list_retain", "list_release", "string_retain", "string_release", "collection_retain", "collection_release", "descriptor", "destination", "render"] { reference += normaliseFunction(program, items, "_fmt_" + symbol, new Arm64Code, "") }
 	for manual = [false, true]
 	{
 		for owned = [false, true]
