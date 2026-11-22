@@ -289,6 +289,10 @@ An explicit musl triple discovers the installed sysroot. Use `--sysroot` to
 select a different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
 `toolchain.freebsd-amd64`.
 
+`mehc tool install toolchain.wasm32-wasi` installs the WASI SDK for the physical
+host on ARM64 and x86-64 macOS and Linux. It uses the system `tar` to extract the
+verified archive. The installation manifest records the host and SHA-256.
+
 `mehc doctor -T os/arch` builds a target link probe; `--static` also verifies
 that the probe is statically linked. A non-host target without a sysroot is
 reported as unverifiable; an unusable supplied toolchain fails the check.
