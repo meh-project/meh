@@ -176,6 +176,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Avoid quadratic diagnostic ordering so large error sets report promptly.
 - Profile native compiler, linker, runtime and stdlib workloads before selecting
   optimisations; compare generated-programme runtime and binary size with LLVM.
+- Compare native AMD64 and ARM64 code size with matching build settings.
+  Profile AMD64 stack traffic and register promotion in large functions.
 - Use eleven paired timing/RSS trials, with twenty-one-pair follow-ups when
   ambiguous. Preserve normal-concurrency performance; the +10 MB trial allowance
   does not relax the 2 GB build requirement.
