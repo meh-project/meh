@@ -3,6 +3,61 @@
 @inc amd64
 @inc amd64obj
 
+// Entries are relative to their enclosing frame. Stack migration preserves
+// both their offsets and sizes. The active count still changes at each call.
+class AMD64TemporaryRoots
+{
+	slots:[]int64
+	dynamicSizes:[]bool
+
+	fn init(f:AMD64ScalarFunction,count:int64)
+	{
+		self.slots=new([]int64); self.dynamicSizes=new([]bool)
+		for index=0; index<count; index+=1 { append(self.slots,0); append(self.dynamicSizes,false) }
+		if count==0 { ret }
+		for site,temps=f.rootCallTemps
+		{
+			flags=f.rootCallTempFlags[site]
+			for entry,slot=temps
+			{
+				if self.slots[entry]==0 { self.slots[entry]=slot }
+				else if self.slots[entry]!=slot { self.slots[entry]=-1 }
+				if entry<len(flags) and flags[entry]!=0 { self.dynamicSizes[entry]=true }
+			}
+		}
+	}
+}
+
+extend class AMD64LeafCode
+{
+	fn initialiseTemporaryRoots(plan:AMD64TemporaryRoots,base:int64,homes:int64,bytes:int64)
+	{
+		for entry,slot=plan.slots
+		{
+			if slot>0 { self.immediate(10,-8*slot-bytes-base); self.frameMemory(amd64.MOVStore,base+16+16*(homes+entry),10) }
+		}
+		if len(plan.slots)>0 { self.immediate(10,8) }
+		for entry,dynamic=plan.dynamicSizes
+		{ if !dynamic { self.frameMemory(amd64.MOVStore,base+24+16*(homes+entry),10) } }
+	}
+
+	fn publishTemporaryRoots(plan:AMD64TemporaryRoots,base:int64,homes:int64,bytes:int64,temps:[]int64,previous:[]int64,flags:[]int64)
+	{
+		for entry,slot=temps
+		{
+			if plan.slots[entry]<0 and (entry>=len(previous) or previous[entry]!=slot)
+			{ self.immediate(10,-8*slot-bytes-base); self.frameMemory(amd64.MOVStore,base+16+16*(homes+entry),10) }
+			if plan.dynamicSizes[entry]
+			{
+				if entry<len(flags) and flags[entry]!=0 { self.frameMemory(amd64.MOVLoad,-8*flags[entry],10) }
+				else { self.immediate(10,8) }
+				self.frameMemory(amd64.MOVStore,base+24+16*(homes+entry),10)
+			}
+		}
+		self.frameRootCount(base,homes+len(temps))
+	}
+}
+
 extend class AMD64ScalarModule
 {
 	fn nonmovingRootMaintenance(f:AMD64ScalarFunction) bool
@@ -145,13 +200,16 @@ extend class AMD64ScalarModule
 			code.operations=new([]AMD64Operation); code.homeCount=homes+words; code.maximumWords=code.homeCount
 			code.source=f.node.source; code.line=f.node.line
 			for op=f.operations { if op.region>code.regions { code.regions=op.region } }
+			tempRoots=new AMD64TemporaryRoots(f,maximum); previousTemps:[]int64=nil
 			for index,op=f.operations
 			{
+				if op.isLabel() { previousTemps=nil }
 				if index==f.prologueEnd
 				{
 					code.minimalImmediate(amd64.SUBImm,4,bytes)
 					for entry,slot=slots { code.frameRootEntry(base,entry,-8*slot-base) }
 					code.rawPointerRootSizes(base,flags)
+					code.initialiseTemporaryRoots(tempRoots,base,len(slots),bytes)
 					code.frameRootCount(base,len(slots))
 					// Migration policy can call raw functions on the emergency
 					// stack with the old coroutine still installed. Such records
@@ -173,9 +231,8 @@ extend class AMD64ScalarModule
 				temps:[]int64=nil; if call and maximum>0 { temps=f.rootCallTemps[index] }
 				if len(temps)>0
 				{
-					for entry,slot=temps { code.frameRootEntry(base,len(slots)+entry,-8*slot-bytes-base) }
-					code.rawPointerRootSizesAt(base,len(slots),f.rootCallTempFlags[index])
-					code.frameRootCount(base,len(slots)+len(temps))
+					code.publishTemporaryRoots(tempRoots,base,len(slots),bytes,temps,previousTemps,f.rootCallTempFlags[index])
+					previousTemps=temps
 				}
 				if i!=nil and i.opcode==amd64.MOVReg and i.destination.number==4 and i.source.number==5
 				{
