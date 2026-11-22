@@ -1,6 +1,7 @@
 # TODO
 
-Prioritise native CPU functionality and correctness; optimise after LLVM independence.
+Prioritise native CPU functionality and correctness, with measured optimisation
+throughout the release milestones.
 Keep v3 able to build frozen v4. Use v4 for live compiler fixpoints and keep
 native-mld references and accepted amd64 output controls passing. Findings are in
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
@@ -157,8 +158,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   providers plus the three-generation compiler fixpoint on 2 GB without swap
   or OOM termination. A concurrency cap alone does not meet this gate.
 
-## After functional acceptance
+## Optimisation across release milestones
 
+- Use representative workloads to identify bottlenecks as each milestone
+  progresses. Measure improvements and rerun the affected acceptance checks.
 - Profile ARC traffic in real workloads, including redundant retains/releases,
   copies and refcount contention; reduce ownership overhead while preserving
   allocation and lifetime contracts.
