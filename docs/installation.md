@@ -215,6 +215,13 @@ of shared Meh library search paths. Save a copy of the working seed before
 replacing it. Set `MEH_CACHE_DIR` to a temporary directory for an isolated
 build cache; `--force` forces compilation even when an output exists.
 
+For compiler development, set `MEH_CACHE_COMPILER_EPOCH` to a stable value
+across builds you expect to produce compatible artefacts. Use a separate
+`MEH_CACHE_DIR` for that experiment and change the epoch when modifying
+compilation semantics or artefact formats. By default, the running compiler's
+identity is part of the compilation cache key. Source, target, tool and
+provider inputs are checked in either mode.
+
 ## Toolchain prerequisites
 
 - **Linux**: install the target development libraries. Install GCC or Clang
