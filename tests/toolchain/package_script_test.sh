@@ -42,6 +42,9 @@ do
 	if [ "$1" = -T ]; then target=$2; shift; fi
 	shift
 done
+if [ "$target" = freebsd/x86_64 ]; then
+	printf '%s %s\n' "${MEH_BACKEND:-}" "${MEH_AMD64_CALLABLE_ABI:-}" >>"$PACKAGE_TEST_LOG.backend"
+fi
 case ${target:-} in
 '') exit 0 ;;
 darwin/*) ext=dylib ;;
@@ -63,10 +66,11 @@ mkdir -p "$stale" "$stale/full"
 printf 'stale runtime\n' >"$stale/libmeh_runtime.dylib"
 printf 'diagnostic runtime\n' >"$stale/full/libmeh_runtime_full.dylib"
 
-PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none \
+MEH_BACKEND= MEH_AMD64_CALLABLE_ABI= PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none \
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
 
 [ "$(grep -c '^package ' "$log")" = 6 ] || fail "script did not invoke exactly six builds"
+[ "$(cat "$log.backend")" = "amd64-native checked" ] || fail "FreeBSD amd64 did not select the checked native backend"
 for name in arm64 amd64
 do
 	grep -Fx "tool install toolchain.freebsd-$name" "$log" >/dev/null || fail "missing FreeBSD $name tool install"
