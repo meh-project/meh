@@ -6,7 +6,7 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 [compiler status](../meh-docs/compiler-status.md); deferred ideas belong in the
 [wish list](docs/wishlist.md).
 
-## Next release assembly acceptance
+## v0.79.0 assembly acceptance
 
 - Accept likely hand-written and compiler-generated ARM64 and AMD64 sources
   through the in-process assembler for Linux ELF and macOS Mach-O. Cover
@@ -29,18 +29,23 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   instruction encodings where the form is fixed, equivalent code where several
   encodings are valid, and normalised object metadata. Link and run
   representative real-source fixtures across the supported platform matrix.
+
+## v0.80.0 Cortex-A76 acceptance
+
 - Complete `--cpu=cortex-a76` as an explicit assembler and code-generation
   profile for 64-bit Raspberry Pi 5, 500 and 500+. Keep CPU selection independent
-  of the OS and ABI. Verify the feature policy against reference tools and
-  the features exposed by Linux on BCM2712 hardware. Cover instructions
-  admitted by the profile, rejection of unavailable instructions, and native
-  build and run on a representative Pi. Include assembly directives in the
-  feature checks so they cannot enable instructions outside the selected profile.
+  of the OS and ABI. Apply the v0.79.0 acceptance criteria to the ARM64 corpus
+  with the A76 profile selected. Verify its feature policy against reference
+  tools and the features exposed by Linux on BCM2712 hardware. Cover admitted
+  instructions, rejection of unavailable instructions, and native build and
+  run on a representative Pi. Check that assembly directives respect the
+  selected profile's feature limits.
 
-## Later assembly milestones
+## v0.81.0 or later Cortex-A53 acceptance
 
 - Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Validate its
-  feature boundaries independently and run representative programmes on the board.
+  feature boundaries against the same ARM64 corpus and run representative
+  programmes on the board.
 
 ## Memory tracing
 
