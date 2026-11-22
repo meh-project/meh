@@ -9,6 +9,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## v0.79.0 assembly acceptance
 
+- Bring the stripped macOS compiler executables below 20,000,000 bytes on both
+  architectures, with shared linkage appreciably smaller than static. Revisit
+  the 15 MB AMD64 target after the assembly work.
 - Accept likely hand-written and compiler-generated ARM64 and AMD64 sources
   through the in-process assembler for Linux and FreeBSD ELF and macOS Mach-O. Cover
   common GNU and LLVM syntax, including AMD64 AT&T and Intel forms,
