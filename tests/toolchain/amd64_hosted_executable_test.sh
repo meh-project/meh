@@ -217,6 +217,22 @@ printf 'PASS native AMD64 source lines and unwind output\n'
   fi
  done
  printf 'PASS native hosted signed arithmetic diagnostics\n'
+ source="$work/control/main.meh"
+ cat > "$source" <<'MEH'
+fn divide(first:bool, divisor:int64) int64
+{
+	if first { ret 31/divisor }
+	ret 47/divisor
+}
+fn main() int64 { ret divide(len(argv)==0,0) }
+MEH
+ run build "$source" "$work/division-sites" --opt size
+ for line in 3 4; do
+  if [ "$line" = 3 ]; then capture "$work/division-sites"; else capture "$work/division-sites" second; fi
+  if [ "$result" != 134 ] || ! grep -Fxq "runtime: integer division by zero at $source:$line" "$work/stderr"; then
+   cat "$work/stderr" >&2; exit 1
+  fi
+ done
 )
 # A release provider must omit telemetry and ignore diagnostic environment
 # controls while preserving the same managed operations and hosted startup.
