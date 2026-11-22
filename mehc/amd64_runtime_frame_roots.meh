@@ -4,11 +4,13 @@
 @inc amd64obj
 
 // Entries are relative to their enclosing frame. Stack migration preserves
-// both their offsets and sizes. The active count still changes at each call.
+// both their offsets and sizes. Each migrating call observes its active count.
 class AMD64TemporaryRoots
 {
 	slots:[]int64
 	dynamicSizes:[]bool
+	keepCountAfter:map[int64]bool
+	reuseCountBefore:map[int64]bool
 
 	fn init(f:AMD64ScalarFunction,count:int64)
 	{
@@ -24,6 +26,33 @@ class AMD64TemporaryRoots
 				else if self.slots[entry]!=slot { self.slots[entry]=-1 }
 				if entry<len(flags) and flags[entry]!=0 { self.dynamicSizes[entry]=true }
 			}
+		}
+	}
+
+	fn coalesceCounts(f:AMD64ScalarFunction)
+	{
+		self.keepCountAfter=new(map[int64]bool); self.reuseCountBefore=new(map[int64]bool)
+		// Relocation observes this table at calls. Two successive calls on a
+		// straight-line path can change directly from one active count to the
+		// next. Branch targets and generated return cleanup are boundaries.
+		previous=int64(-1)
+		for site,op=f.operations
+		{
+			i=op.instruction
+			// A NOP can mark the entry to an optional cancellation region
+			// that the later suspension pass removes in its entirety.
+			if i==nil or i.opcode==amd64.NOP or i.opcode==amd64.Jcc or amd64Terminal(op) or i.opcode==amd64.SYSCALL or
+				(i.opcode==amd64.MOVReg and i.destination.number==4 and i.source.number==5)
+			{ previous=-1; continue }
+			if !amd64CallOpcode(i.opcode) { continue }
+			temps=f.rootCallTemps[site]
+			if site<f.prologueEnd or len(temps)==0 { previous=-1; continue }
+			if previous>=0
+			{
+				self.keepCountAfter[previous]=true
+				if len(f.rootCallTemps[previous])==len(temps) { self.reuseCountBefore[site]=true }
+			}
+			previous=site
 		}
 	}
 }
@@ -54,7 +83,6 @@ extend class AMD64LeafCode
 				self.frameMemory(amd64.MOVStore,base+24+16*(homes+entry),10)
 			}
 		}
-		self.frameRootCount(base,homes+len(temps))
 	}
 }
 
@@ -201,6 +229,7 @@ extend class AMD64ScalarModule
 			code.source=f.node.source; code.line=f.node.line
 			for op=f.operations { if op.region>code.regions { code.regions=op.region } }
 			tempRoots=new AMD64TemporaryRoots(f,maximum); previousTemps:[]int64=nil
+			if maximum>0 and lowering.pipeline!="legacy" { tempRoots.coalesceCounts(f) }
 			for index,op=f.operations
 			{
 				if op.isLabel() { previousTemps=nil }
@@ -232,6 +261,7 @@ extend class AMD64ScalarModule
 				if len(temps)>0
 				{
 					code.publishTemporaryRoots(tempRoots,base,len(slots),bytes,temps,previousTemps,f.rootCallTempFlags[index])
+					if !tempRoots.reuseCountBefore[index] { code.frameRootCount(base,len(slots)+len(temps)) }
 					previousTemps=temps
 				}
 				if i!=nil and i.opcode==amd64.MOVReg and i.destination.number==4 and i.source.number==5
@@ -258,7 +288,7 @@ extend class AMD64ScalarModule
 					if found { code.frameMemory(amd64.MOVStore,size,i.destination.number) }
 				}
 				if call { code.restoreSuspendedRoots(f,op,base,registered,index) }
-				if len(temps)>0
+				if len(temps)>0 and !tempRoots.keepCountAfter[index]
 				{
 					register=int64(10); if packet!=0 { register=11 }
 					code.frameRootCountRegister(base,len(slots),register)
