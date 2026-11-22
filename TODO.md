@@ -178,8 +178,12 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   optimisations; compare generated-programme runtime and binary size with LLVM.
 - Compare native AMD64 and ARM64 code size with matching build settings.
   Profile AMD64 stack traffic and register promotion in large functions.
-- Reduce the stripped native macOS AMD64 compiler below 15,000,000 bytes.
-  Measure the executable and its shared libraries as well as the package.
+  Measure cancellation-frame setup in shared builds, where common compiler
+  routines occupy more space than their statically linked equivalents.
+- Aim for 15,000,000 bytes for stripped macOS AMD64 `mehc` with shared runtime
+  and stdlib, using the 13,555,456-byte ARM64 shared build as a reference.
+  Track the shared executable, provider libraries, package and static executable
+  separately. Reassess when measured savings diminish.
 - Use eleven paired timing/RSS trials, with twenty-one-pair follow-ups when
   ambiguous. Preserve normal-concurrency performance; the +10 MB trial allowance
   does not relax the 2 GB build requirement.
