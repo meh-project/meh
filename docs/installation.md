@@ -222,6 +222,11 @@ compilation semantics or artefact formats. By default, the running compiler's
 identity is part of the compilation cache key. Source, target, tool and
 provider inputs are checked in either mode.
 
+Hosted native AMD64 builds with local standard-library code reuse the
+relocatable Meh object when switching system linkage or stripping. The
+linker still runs with the requested settings. Builds with different Meh
+runtime or standard-library bindings can require different generated code.
+
 ## Toolchain prerequisites
 
 - **Linux**: install the target development libraries. Install GCC or Clang
