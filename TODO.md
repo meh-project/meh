@@ -155,7 +155,7 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Measure remaining warm-build time and cold-build memory by phase, including
   child tools. Retain Butterd's 16.72 s cold and 13.47 s cached reproducer.
 - Derive compiler compatibility keys automatically. Development builds can
-  currently assert compatibility with `MEH_CACHE_COMPILER_EPOCH`.
+  currently assert compatibility with `--cache-compiler-epoch`.
 - Bound concurrent compiler jobs using effective CPUs, host/container memory
   limits and measured headroom. Default to one job when capacity is unknown;
   explain capacity in verbose output. Preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and

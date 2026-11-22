@@ -13,7 +13,7 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 export MEH_CACHE_DIR="$tmp/cache" MEH_AMD64_CALLABLE_ABI=checked MEH_BACKEND=amd64-native MEH_TRACE_PHASES=1
-unset MEH_CACHE_COMPILER_EPOCH MEH_BACKEND_OBJECT_ONLY
+unset MEH_BACKEND_OBJECT_ONLY
 printf 'fn main() int64 { ret 17 }\n' > "$tmp/main.meh"
 
 if [ -n "$sysroot" ]; then

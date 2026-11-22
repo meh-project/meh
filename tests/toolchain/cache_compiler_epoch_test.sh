@@ -13,7 +13,7 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 export MEH_CACHE_DIR="$tmp/cache"
-unset MEH_BACKEND MEH_CACHE_COMPILER_EPOCH
+unset MEH_BACKEND
 cp "$compiler" "$tmp/first"
 cp "$compiler" "$tmp/second"
 /usr/bin/codesign --force --sign - --identifier test.cache.first "$tmp/first" >/dev/null 2>&1
@@ -23,22 +23,23 @@ printf 'fn main() int64 { ret 17 }\n' > "$tmp/main.meh"
 
 build()
 {
-	"$tmp/$1" build "$tmp/main.meh" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker mld -o "$tmp/probe" > "$tmp/build.log" 2>&1 ||
+	producer=$1
+	shift
+	"$tmp/$producer" build "$tmp/main.meh" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker mld -v -o "$tmp/probe" "$@" > "$tmp/build.log" 2>&1 ||
 		{ cat "$tmp/build.log" >&2; exit 1; }
 }
 
 build first
 build second
 if grep -Fq "$tmp/probe: up to date (cached)" "$tmp/build.log"; then exit 1; fi
-export MEH_CACHE_COMPILER_EPOCH=compatible-generation
-build first
-build second
+build first --cache-compiler-epoch compatible-generation
+build second --cache-compiler-epoch compatible-generation
 grep -Fq "$tmp/probe: up to date (cached)" "$tmp/build.log"
-export MEH_CACHE_COMPILER_EPOCH=new-generation
-build second
+grep -Fq 'libmeh_runtime.a: up to date (cached)' "$tmp/build.log"
+build second --cache-compiler-epoch=new-generation
 if grep -Fq "$tmp/probe: up to date (cached)" "$tmp/build.log"; then exit 1; fi
 printf 'fn main() int64 { ret 19 }\n' > "$tmp/main.meh"
-build second
+build second --cache-compiler-epoch new-generation
 if grep -Fq "$tmp/probe: up to date (cached)" "$tmp/build.log"; then exit 1; fi
 result=0
 "$tmp/probe" || result=$?
