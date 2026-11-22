@@ -35,9 +35,8 @@ Deferred language, toolchain and compiler ideas.
   records with consumers. See the [assembler TODO](../tools/mas/TODO.md).
 - **Complete broader native acceptance:** after the user's audits, run the
   expanded object/ABI, ownership, debug/unwind, sanitiser and foreign-source
-  matrices. Preserve explicit
-  LLVM/alternative-linker choices and lazy foreign-compiler selection. Keep
-  Apple ld as the general default until `mld` parity is signed off.
+  matrices. Preserve explicit LLVM and alternative linker choices and lazy
+  foreign-compiler selection.
 - **Bring native object emission to amd64:** after the current ARM64 work,
   apply the same structured lowering and native-object process to amd64.
   Implement only instruction forms required by Meh lowering, calling

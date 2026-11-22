@@ -4,7 +4,9 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: darwin_native_discovery_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-native-discovery.XXXXXX)
+export TMPDIR=${TMPDIR:-/tmp/meh-build}
+mkdir -p "$TMPDIR"
+tmp=$(mktemp -d "$TMPDIR/meh-native-discovery.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Native discovery artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -58,8 +60,8 @@ build "$tmp/debug.log" --sysroot "$sdk" --debug-info --strip always -o "$tmp/deb
 /usr/bin/codesign --verify --strict "$tmp/debug app"
 env -u SDKROOT /usr/bin/dwarfdump --verify "$tmp/debug app.dSYM"
 "$tmp/debug app"
-# Keep Apple's default external linker covered independently of the internal
+# Keep Apple's explicit external linker covered independently of the internal
 # linker's discovery-tool sandbox.
-env -u SDKROOT "$compiler" build "$tmp/source/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --strip always -o "$tmp/apple" > "$tmp/apple.log" 2>&1 || { cat "$tmp/apple.log" >&2; exit 1; }
+env -u SDKROOT -u CC -u CXX "$compiler" build "$tmp/source/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --strip always --linker /usr/bin/ld -o "$tmp/apple" > "$tmp/apple.log" 2>&1 || { cat "$tmp/apple.log" >&2; exit 1; }
 "$tmp/apple"
 printf 'Native SDK/tool discovery: fresh and warm links, explicit failures, SDK precedence, debug and zero leaks passed with discovery executables denied\n'

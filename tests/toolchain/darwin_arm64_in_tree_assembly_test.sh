@@ -103,16 +103,20 @@ unset MEH_BACKEND
 build() {
 	/usr/bin/sandbox-exec -f "$tmp/deny.sb" "$tmp/mehc" build "$tmp/source/main.meh" \
 		--stdlib "$root/stdlib" --target "darwin/$architecture" --runtime full --static-runtime --static-stdlib \
-		--sysroot "$sdk" --linker=mld -o "$tmp/program" "$@"
+		--sysroot "$sdk" -o "$tmp/program" "$@"
 }
-build > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+build --linker=mld > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+"$tmp/program" alpha beta
+/usr/bin/codesign --verify "$tmp/program"
+/usr/bin/dyld_info -validate_only "$tmp/program"
+build --force > "$tmp/default.log" 2>&1 || { cat "$tmp/default.log" >&2; exit 1; }
 "$tmp/program" alpha beta
 /usr/bin/codesign --verify "$tmp/program"
 /usr/bin/dyld_info -validate_only "$tmp/program"
 cp "$tmp/program" "$tmp/saved"
 line=$(wc -l < "$tmp/source/answer.s")
 printf '\t.unsupported\n' >> "$tmp/source/answer.s"
-if build --force > "$tmp/error" 2>&1; then
+if build --force --linker=mld > "$tmp/error" 2>&1; then
 	printf 'Build accepted unsupported assembly\n' >&2
 	exit 1
 fi

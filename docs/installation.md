@@ -11,12 +11,11 @@ their matching standard library and shared Meh libraries.
 Bootstrapping stage 1 from C++ requires CMake 3.20 or newer, LLVM 23.1 or newer with Clang and LLD,
 OpenSSL and zlib development files. Clang must support C++26. macOS builds
 target macOS 15.0 or newer on ARM64 and Intel; `--macos-version` can select a
-newer deployment target. Darwin/ARM64 builds resolve the default Apple linker
-directly from the selected developer tools; Homebrew `lld`
-supplies an optional alternative.
+newer deployment target. External Darwin/ARM64 links resolve Apple ld directly from the selected
+developer tools. Homebrew `lld` supplies an optional alternative.
 `opt` and `llc` are used by the LLVM path, and `llvm-strip` by LLVM-backend
-stripping. Darwin/ARM64 primary objects are written directly; Apple tools
-assemble foreign and runtime assembly assets. Builds with an existing native
+stripping. On macOS ARM64 and AMD64, supported pure native builds assemble
+Meh and standalone assembly assets in process. Builds with an existing native
 Darwin/ARM64 compiler do not require an external LLVM installation. SDK and
 Apple-utility discovery uses native filesystem/metadata readers, honouring
 `DEVELOPER_DIR`, `TOOLCHAINS` and `SDKROOT` without running `xcrun`,
@@ -26,10 +25,9 @@ once per build to resolve its actual selection, then invokes and fingerprints
 that developer linker directly. Resolution failures are reported without fallback.
 External-linker builds use Apple's `strip`; debug bundles use `dsymutil`.
 Their executable identities enter the build cache only when needed.
-Native executable and dylib
-links use the selected Apple SDK and compiler-runtime files. Apple ld remains
-the default, including compiler checkout builds. On macOS ARM64, the exact bare `--linker=mld` selector enables
-experimental in-process Mach-O linking. It supports ordinary weak coalescing,
+Native executable and dylib links use the selected Apple SDK and
+compiler-runtime files. Supported pure native builds use the in-process Mach-O
+linker by default. It supports ordinary weak coalescing,
 strong TLS, compact/DWARF runtime unwind records, retained symbols and
 object-backed debug maps. `--strip=never`, `--debug-info` and `--profile-symbols`
 are supported; debug bundles use Apple's `dsymutil`. Full parity with Apple ld
@@ -41,20 +39,18 @@ by default. Ordered
 `LinkFlags` such as `-Wl,-no_adhoc_codesign` and `-Xlinker -adhoc_codesign`
 disable or re-enable signing. Unsigned links and static archives neither
 require `codesign` nor include its identity in their cache keys.
-The bare selector also supports native AMD64 executables and dylibs with
-compact unwind and DWARF frames. On both architectures, pure Meh builds using
-`--runtime none --linker=mld` can link and sign with the Meh compiler and macOS
-SDK data.
+Native AMD64 executables and dylibs also support compact unwind and DWARF
+frames. On both architectures, pure Meh builds using `--runtime none` can
+link and sign with the Meh compiler and macOS SDK data.
 Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
-external. On macOS ARM64 and AMD64, pure Meh builds using the bare selector assemble
-runtime and standalone assembly sources in process. Native mixed builds can
-use Apple Clang or Homebrew Clang on macOS and GCC or Clang on Linux.
+external. Native mixed builds can use Apple Clang or Homebrew Clang on macOS
+and GCC or Clang on Linux.
 Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
 and on ARM64 FreeBSD and Ennui.
-Hosted Linux and FreeBSD builds use target C and linker tools by default.
-On Linux ARM64 and AMD64, pure native builds using `--linker=mld` assemble
-hosted assets and link PIE executables and shared libraries in process.
+FreeBSD builds use target C and linker tools. Supported pure native builds on
+Linux ARM64 and AMD64 assemble hosted assets and link PIE executables and
+shared libraries in process by default.
 The linker reads the loader, startup objects and libraries from the native
 installation or `--sysroot`. For a cross build, pass a matching sysroot
 and an explicit `-linux-gnu` or `-linux-musl` triple. Implicit native targets
@@ -221,9 +217,9 @@ build cache; `--force` forces compilation even when an output exists.
 
 ## Toolchain prerequisites
 
-- **Linux**: install GCC or Clang with the target development libraries
-  and a compatible system linker. Install LLVM and LLD for the LLVM backend
-  or stage-1 bootstrap.
+- **Linux**: install the target development libraries. Install GCC or Clang
+  and a compatible linker for mixed and fully static system builds. Install
+  LLVM and LLD for the LLVM backend or stage-1 bootstrap.
 - **macOS**: install Apple's command-line tools for native builds.
   Install Homebrew `llvm` and optionally `lld` for the LLVM backend, bootstrap
   or explicit LLD builds. LLD may be packaged separately from LLVM.
@@ -238,19 +234,19 @@ use `CXX` to select a separate C++ driver. Cross-builds require a driver and
 sysroot compatible with the target. The LLVM backend selects its own IR
 compiler and link driver.
 
-| Target format | Required linker |
+| Target format | External linker |
 |---|---|
-| ELF (Linux/BSD) | System driver's linker for supported native builds, otherwise `ld.lld` |
+| ELF (Linux/BSD) | System driver's linker or `ld.lld` |
 | Mach-O (macOS) | Apple `/usr/bin/ld` on macOS; `ld64.lld` on other hosts |
 | COFF (Windows) | `lld-link` |
 | WebAssembly | `wasm-ld` |
 
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
-The exact bare `--linker=mld` selector enables in-process linking for native
-macOS and Linux ARM64 and AMD64 builds, including hosted Linux PIEs and
-shared libraries. Fully static system links and LLVM builds use the external
-route.
+The in-process linker is the default for supported pure native macOS and
+Linux ARM64 and AMD64 builds. The bare `--linker=mld` selector requests it
+explicitly. Mixed builds, fully static system links and LLVM builds use
+external tools by default.
 An explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External

@@ -31,10 +31,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   Preserve provider-side destruction and cancellation across collection callbacks.
   Track mixed record and owned results across suspension, distinguishing
   heap-owned records from frame-backed storage during cancellation.
-- Run the three-generation fixpoint on physical Linux amd64 with fresh native
-  runtime and shared stdlib providers and GNU and LLVM build tools denied.
-  Require byte-identical second and third generations and run a hosted smoke
-  test with generation three before switching the default linker.
 - Improve hosted Intel Mach-O dead stripping when relocations with addends
   force conservative retention.
 - Reconcile the frozen Linux seed's embedded/static callback-export limitation.

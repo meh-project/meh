@@ -51,10 +51,8 @@ See the retained [quickstart](docs/getting-started.md) and authoritative
 
 | Target | Current support |
 | --- | --- |
-| macOS ARM64 | Native object emission by default with Apple developer tools; explicit LLVM remains available. |
-| macOS x86_64 | LLVM backend and portable archives. |
-| Linux ARM64 | Native code generation by default. Cross-links require a matching target toolchain and sysroot. |
-| Linux x86_64 | LLVM by default. Native hosted builds are available separately. |
+| macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
+| Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
 | FreeBSD ARM64 | Native code generation by default. The release checks include the ARM64 QEMU light gate. |
 | FreeBSD x86_64 | LLVM by default. The release checks require execution on FreeBSD x86_64. |
 | WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
@@ -64,8 +62,9 @@ Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
 contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
 remain future wishes. Practical WASM execution/embedding is a goal.
 
-`MEH_BACKEND=llvm` explicitly selects LLVM. Apple ld is the normal macOS linker;
-`--linker=mld` selects the experimental in-process Mach-O linker on macOS ARM64.
+`MEH_BACKEND=llvm` explicitly selects LLVM. Supported pure native macOS and
+Linux builds use Meh's in-process assembler and linker by default. Use
+`--linker` to select a compatible external linker.
 Release builds omit local symbols from Darwin and ELF shared libraries. Use
 `--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin
 `mld`. POOKA objects retain relocation symbols through linking. Their final ENCL
