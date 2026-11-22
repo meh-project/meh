@@ -154,9 +154,11 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   limits and measured headroom. Default to one job when capacity is unknown;
   explain capacity in verbose output. Preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and
   generated-programme `--workers` semantics.
-- Reduce the serial/shared peak and prove a cold build of matching native
-  providers plus the three-generation compiler fixpoint on 2 GB without swap
-  or OOM termination. A concurrency cap alone does not meet this gate.
+- Verify the CI upgrade build on a typical Linux VPS or CI runner with 2 GB
+  of RAM and swap disabled. Download the latest Meh source package, install
+  the previous release's binary package, and use it to build a working compiler
+  from the downloaded sources without running out of memory. This gate covers
+  one build. The three-generation fixpoint is a separate release check.
 
 ## Optimisation across release milestones
 
