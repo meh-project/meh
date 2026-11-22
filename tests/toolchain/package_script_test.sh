@@ -155,4 +155,36 @@ fi
 [ "$(grep -c '^package ' "$log")" = 1 ] || fail "script built a target after tool install failure"
 [ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
 
+# An exact tagged release can resume even if its build tree was removed.
+git init -q --template= "$fixture"
+git -C "$fixture" add package
+git -C "$fixture" -c user.name=Fixture -c user.email=fixture@example.test \
+	-c commit.gpgsign=false commit -qm 'Prepare package fixture'
+git -C "$fixture" -c user.name=Fixture -c user.email=fixture@example.test \
+	-c tag.gpgSign=false tag -a v0.78.8 -m Fixture
+payload=$tmp/release/repository
+mkdir -p "$payload/bin" "$payload/lib"
+for binary in mehc mehshape meh-tools mld mob; do : >"$payload/bin/$binary"; done
+printf 'archived runtime\n' >"$payload/lib/libmeh_runtime.dylib"
+printf 'archived stdlib\n' >"$payload/lib/libmeh_std.dylib"
+tar -czf "$fixture/dist/repository-0.78.8-darwin-arm64.tgz" -C "$tmp/release" repository
+tar -czf "$fixture/dist/repository-0.78.8-freebsd-arm64.tgz" -C "$tmp/release" repository/bin
+printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-arm64.tgz"
+rm -rf "$fixture/build/darwin-arm64"
+export PACKAGE_TEST_LOG="$log" PACKAGE_TEST_ROOT="$fixture" PACKAGE_TEST_FAIL=none
+export MEH_PLUGIN_DIR="$sysroots" MEHC="$tmp/fake-mehc"
+: >"$log"
+"$fixture/package" >"$tmp/resume.log" 2>&1
+[ "$(grep -c '^package ' "$log")" = 4 ] || fail "resume did not build precisely the missing or damaged archives"
+! grep -q ' -T darwin/arm64 ' "$log" || fail "resume rebuilt the existing Darwin archive"
+! grep -q 'toolchain.freebsd-arm64' "$log" || fail "resume downloaded a sysroot for a completed FreeBSD package"
+grep -q ' -T linux/arm64 ' "$log" || fail "resume skipped a damaged archive"
+archive=$libraries/meh-runtime-darwin-arm64.tgz
+[ "$(tar -xOzf "$archive" 'lib/libmeh_runtime.dylib')" = 'archived runtime' ] || fail "resume did not use the archived runtime"
+"$fixture/package" >"$tmp/resume-warm.log" 2>&1
+grep -Fq 'matching release bundle already exists' "$tmp/resume-warm.log" || fail "resume regenerated a matching runtime bundle"
+: >"$log"
+"$fixture/package" --force >"$tmp/rebuild.log" 2>&1
+[ "$(grep -c '^package ' "$log")" = 6 ] || fail "--force did not rebuild every target"
+
 echo "package script: ok"

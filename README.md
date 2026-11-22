@@ -76,7 +76,10 @@ Portable tarballs and the macOS installer contain one Meh root with `bin/`,
 `lib/`, essential `docs/` and `stdlib/`. The compiler embeds matching library
 sources and target images; `--stdlib` selects an external tree. `./package`
 produces six native target archives and runtime bundles for dynamically linked
-targets; FreeBSD embeds the Meh libraries statically. Distribution scripts
+targets. On a clean release tag it reuses complete archives in `dist/` and
+restores any missing runtime bundles from those archives. Use
+`./package --force` to rebuild all targets. FreeBSD embeds the Meh libraries
+statically. Distribution scripts
 require a self-hosting fixpoint. Builds, installation and packaging do not need
 the docs checkout.
 

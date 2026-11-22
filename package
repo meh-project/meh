@@ -2,6 +2,24 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rebuild=no
+case $# in
+0) ;;
+1) if [ "$1" = --force ]; then rebuild=yes; else echo 'usage: package [--force]' >&2; exit 2; fi ;;
+*) echo 'usage: package [--force]' >&2; exit 2 ;;
+esac
+
+base=${root##*/}
+release=
+if [ "$rebuild" = no ]; then
+	tag=$(git -C "$root" describe --tags --exact-match HEAD 2>/dev/null) || tag=
+	latest=$(git -C "$root" tag --sort=v:refname 2>/dev/null | tail -n 1)
+	if [ "$tag" = "$latest" ] && printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+		if tracked=$(git -C "$root" status --porcelain --untracked-files=no 2>/dev/null) && [ -z "$tracked" ]; then
+			release=${tag#v}
+		fi
+	fi
+fi
 
 if [ -n "${MEHC:-}" ]; then
 	builder=$MEHC
@@ -89,6 +107,29 @@ chmod +x "$driver"
 # else. The compiler archives are written by mehc; the runtime bundles are
 # assembled here from the plan's per-target build directories.
 dist_dir=$root/dist/libraries
+
+# Resume only exact releases. A failed or incomplete archive must be rebuilt.
+existing_release()
+{
+	[ -n "$release" ] || return 1
+	target=$1
+	archive=$root/dist/$base-$release-${target%/*}-${target#*/}.tgz
+	[ -s "$archive" ] && tar -tzf "$archive" >"$tmp/archive-members" 2>/dev/null || return 1
+	for binary in mehc mehshape meh-tools mld mob
+	do
+		grep -Fqx "$base/bin/$binary" "$tmp/archive-members" || return 1
+	done
+	case $target in
+	darwin/*) suffix=dylib ;;
+	linux/*) suffix=so ;;
+	*) suffix= ;;
+	esac
+	if [ -n "$suffix" ]; then
+		grep -Fqx "$base/lib/libmeh_runtime.$suffix" "$tmp/archive-members" &&
+			grep -Fqx "$base/lib/libmeh_std.$suffix" "$tmp/archive-members" || return 1
+	fi
+	printf '%s\n' "$archive"
+}
 
 # library_build_dir finds the release provider directory within the target's
 # build outputs. Non-default triples may add a hash to the target directory.
@@ -207,12 +248,25 @@ INSTALLER
 	chmod +x "$script"
 }
 
-# bundle_libraries packages the shared Meh runtime and standard library for one
-# target. A missing image is an error: a silently empty bundle would ship a
-# runtime dependency that cannot load.
+# Runtime bundle names are unversioned. Compare their contents with the
+# versioned compiler archive before reusing them.
+runtime_bundle_matches()
+{
+	[ -s "$1" ] && [ -x "$2" ] || return 1
+	for library in libmeh_runtime libmeh_std
+	do
+		tar -xOzf "$1" "lib/$library.$ext" >"$tmp/current-library" 2>/dev/null &&
+			cmp -s "$tmp/current-library" "$stage/lib/$library.$ext" || return 1
+	done
+	sed '1,/^#--MEH-RUNTIME-ARCHIVE--$/d' "$2" >"$tmp/current-installer" || return 1
+	base64 <"$1" | cmp -s "$tmp/current-installer" -
+}
+
+# Publish the shared runtime and standard library from this release's images.
 bundle_libraries()
 {
 	name=$1
+	packaged=${2:-}
 	name_os=${name%%/*}
 	name_arch=${name#*/}
 	case $name_os in
@@ -223,35 +277,53 @@ bundle_libraries()
 		return 1
 		;;
 	esac
-	images=$(library_build_dir "$name_os" "$name_arch" "$ext") || return 1
 	stage=$tmp/runtime-$name_os-$name_arch
 	mkdir -p "$stage/lib" || return 1
+	if [ -z "$packaged" ]; then
+		images=$(library_build_dir "$name_os" "$name_arch" "$ext") || return 1
+	fi
 	for library in libmeh_runtime libmeh_std
 	do
-		# The generated images carry no target suffix, so that one bundle serves
-		# every program built for this platform.
-		found=
-		for image in "$images"/"$library"."$ext"
-		do
-			if [ -f "$image" ]; then
-				found=$image
-				break
+		if [ -n "$packaged" ]; then
+			# A resumed release may no longer have its original build outputs.
+			if ! tar -xOzf "$packaged" "$base/lib/$library.$ext" >"$stage/lib/$library.$ext"; then
+				echo "error: could not read $library.$ext from $packaged" >&2
+				return 1
 			fi
-		done
-		if [ -z "$found" ]; then
-			echo "error: $name did not build $library.$ext in $images" >&2
+		elif ! cp "$images/$library.$ext" "$stage/lib/"; then
+			echo "error: $name could not bundle $library.$ext from $images" >&2
 			return 1
 		fi
-		cp "$found" "$stage/lib/" || return 1
 	done
 	mkdir -p "$dist_dir" || return 1
 	archive=$dist_dir/meh-runtime-$name_os-$name_arch.tgz
+	installer=$dist_dir/install-meh-runtime-$name_os-$name_arch.sh
+	if [ -n "$packaged" ] && runtime_bundle_matches "$archive" "$installer"; then
+		echo "package: libraries $name: matching release bundle already exists" >&2
+		return 0
+	fi
 	tar -czf "$archive" -C "$stage" lib || {
 		echo "error: could not write the $name library archive: $archive" >&2
 		return 1
 	}
 	write_runtime_installer "$name_os" "$name_arch" "$ext" "$archive" || return 1
 	echo "package: libraries $name: $archive and $script_name" >&2
+}
+
+package_target()
+{
+	name=$1
+	previous=$2
+	shift 2
+	if [ -n "$previous" ]; then
+		echo "package: $name: skipping build, release archive exists at $previous" >&2
+	else
+		run_step "$name" "$driver" package "$root" -T "$name" --force --stdlib "$root/stdlib" "$@"
+	fi
+	case $name in
+	freebsd/*) echo "package: libraries $name: skipped, this target links both Meh libraries statically" >&2 ;;
+	*) run_step "libraries $name" bundle_libraries "$name" "$previous" ;;
+	esac
 }
 
 host=$(uname -s)/$(uname -m)
@@ -261,8 +333,8 @@ Darwin/arm64|Darwin/x86_64|Linux/aarch64|Linux/arm64|Linux/x86_64|Linux/amd64) ;
 esac
 
 # Publish the macOS ARM64 archive before cross-build setup or downloads.
-run_step "darwin/arm64" "$driver" package "$root" -T darwin/arm64 --force --stdlib "$root/stdlib"
-run_step "libraries darwin/arm64" bundle_libraries darwin/arm64
+previous_arm64=$(existing_release darwin/arm64) || previous_arm64=
+package_target darwin/arm64 "$previous_arm64"
 
 if [ -z "${MEH_PLUGIN_DIR:-}" ]; then
 	if [ -n "${MEH_CACHE_DIR:-}" ]; then
@@ -281,6 +353,14 @@ MEH_PLUGIN_DIR=$(CDPATH= cd -- "$MEH_PLUGIN_DIR" && pwd)
 export MEH_PLUGIN_DIR
 for name in arm64 amd64
 do
+	target=freebsd/$name
+	[ "$name" != amd64 ] || target=freebsd/x86_64
+	previous=$(existing_release "$target") || previous=
+	case $name in
+	arm64) previous_freebsd_arm64=$previous ;;
+	amd64) previous_freebsd_amd64=$previous ;;
+	esac
+	[ -z "$previous" ] || continue
 	run_step "FreeBSD $name sysroot" "$driver" tool install "toolchain.freebsd-$name"
 	sysroot=$MEH_PLUGIN_DIR/toolchain.freebsd-$name@15.1
 	[ -f "$sysroot/usr/lib/crt1.o" ] && [ -f "$sysroot/usr/include/stdio.h" ] || {
@@ -295,15 +375,10 @@ targets="darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64"
 for target in $targets
 do
 	set --
-	shared=yes
 	case $target in
-	freebsd/arm64) set -- --sysroot "$arm64_sysroot" --linker ld.lld --static-runtime --static-stdlib; shared=no ;;
-	freebsd/x86_64) set -- --sysroot "$x86_64_sysroot" --linker ld.lld --static-runtime --static-stdlib; shared=no ;;
+	freebsd/arm64) previous=$previous_freebsd_arm64; set -- --sysroot "$arm64_sysroot" --linker ld.lld --static-runtime --static-stdlib ;;
+	freebsd/x86_64) previous=$previous_freebsd_amd64; set -- --sysroot "$x86_64_sysroot" --linker ld.lld --static-runtime --static-stdlib ;;
+	*) previous=$(existing_release "$target") || previous= ;;
 	esac
-	run_step "$target" "$driver" package "$root" -T "$target" --force --stdlib "$root/stdlib" "$@"
-	if [ "$shared" = yes ]; then
-		run_step "libraries $target" bundle_libraries "$target"
-	else
-		echo "package: libraries $target: skipped, this target links both Meh libraries statically" >&2
-	fi
+	package_target "$target" "$previous" "$@"
 done
