@@ -26,7 +26,7 @@ if [ "${FAKE_PACKAGE_MODE:-}" = interrupt ] && [ "$4" = darwin/arm64 ]; then sle
 target=$4
 case $target in
 darwin/*) ext=dylib ;;
-linux/*) ext=so ;;
+linux/* | freebsd/*) ext=so ;;
 *) exit 0 ;;
 esac
 images=$2/build/${target%/*}-${target#*/}/auto
@@ -42,7 +42,7 @@ grep -q 'package: FreeBSD arm64 sysroot: starting' "$tmp/success"
 grep -q 'package: darwin/arm64: running for' "$tmp/success"
 grep -q 'package: darwin/arm64: done in' "$tmp/success"
 grep -q 'package: .*: done in' "$tmp/success"
-[ "$(grep -c ': starting$' "$tmp/success")" -eq 12 ]
+[ "$(grep -c ': starting$' "$tmp/success")" -eq 14 ]
 
 if MEHC="$tmp/compiler" MEH_PLUGIN_DIR="$tmp/plugins" FAKE_PACKAGE_MODE=fail \
 	"$package" 2> "$tmp/failure"; then

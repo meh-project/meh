@@ -46,9 +46,12 @@ Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
 external. Native mixed builds can use Apple Clang or Homebrew Clang on macOS
 and GCC or Clang on Linux.
-Code generation defaults to native on macOS and Linux for ARM64 and AMD64,
-and on ARM64 FreeBSD and Ennui.
-FreeBSD builds use target C and linker tools. Supported pure native builds on
+Code generation defaults to native on macOS, Linux and FreeBSD for ARM64 and
+AMD64, and on ARM64 Ennui.
+FreeBSD builds use target C and linker tools. FreeBSD release archives include
+both shared Meh libraries in `lib/`. The packaged tools resolve them relative
+to `bin/`. The matching runtime-only installer supports `MEH_PREFIX`.
+Supported pure native builds on
 Linux ARM64 and AMD64 assemble hosted assets and link PIE executables and
 shared libraries in process by default.
 The linker reads the loader, startup objects and libraries from the native

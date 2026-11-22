@@ -42,9 +42,6 @@ do
 	if [ "$1" = -T ]; then target=$2; shift; fi
 	shift
 done
-if [ "$target" = freebsd/x86_64 ]; then
-	printf '%s %s\n' "${MEH_BACKEND:-}" "${MEH_AMD64_CALLABLE_ABI:-}" >>"$PACKAGE_TEST_LOG.backend"
-fi
 case ${target:-} in
 '') exit 0 ;;
 darwin/*) ext=dylib ;;
@@ -70,7 +67,6 @@ MEH_BACKEND= MEH_AMD64_CALLABLE_ABI= PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fi
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
 
 [ "$(grep -c '^package ' "$log")" = 6 ] || fail "script did not invoke exactly six builds"
-[ "$(cat "$log.backend")" = "amd64-native checked" ] || fail "FreeBSD amd64 did not select the checked native backend"
 for name in arm64 amd64
 do
 	grep -Fx "tool install toolchain.freebsd-$name" "$log" >/dev/null || fail "missing FreeBSD $name tool install"
@@ -79,8 +75,8 @@ for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 
 do
 	invocation="package $fixture -T $target --force --stdlib $fixture/stdlib"
 	case $target in
-	freebsd/arm64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-arm64@15.1 --linker ld.lld --static-runtime --static-stdlib" ;;
-	freebsd/x86_64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-amd64@15.1 --linker ld.lld --static-runtime --static-stdlib" ;;
+	freebsd/arm64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-arm64@15.1 --linker ld.lld" ;;
+	freebsd/x86_64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-amd64@15.1 --linker ld.lld" ;;
 	esac
 	grep -Fx "$invocation" "$log" >/dev/null || fail "missing canonical $target invocation"
 done
@@ -90,11 +86,11 @@ done
 # Every platform that links the Meh libraries dynamically also publishes them
 # as a runtime distribution, in addition to the compiler archive.
 libraries=$fixture/dist/libraries
-for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64
+for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64
 do
 	leaf=${target%%/*}-${target#*/}
 	ext=dylib
-	case $target in linux/*) ext=so ;; esac
+	case $target in linux/* | freebsd/*) ext=so ;; esac
 	archive=$libraries/meh-runtime-$leaf.tgz
 	[ -f "$archive" ] || fail "missing $target library archive"
 	tar -tzf "$archive" >"$tmp/$leaf.list" || fail "could not list $archive"
@@ -106,12 +102,6 @@ do
 	[ -x "$installer" ] || fail "missing or unexecutable $target installer"
 	grep -Fq '#--MEH-RUNTIME-ARCHIVE--' "$installer" || fail "$target installer embedded no archive"
 done
-for target in freebsd/arm64 freebsd/x86_64
-do
-	leaf=${target%%/*}-${target#*/}
-	[ ! -e "$libraries/meh-runtime-$leaf.tgz" ] || fail "static $target target published a library archive"
-	[ ! -e "$libraries/install-meh-runtime-$leaf.sh" ] || fail "static $target target published an installer"
-done
 
 # The installers are self-contained, so run one and check it unpacks the
 # embedded archive on its own. Only the host platform can pass its own guard,
@@ -121,6 +111,7 @@ host_arch=
 case $(uname -s) in
 Darwin) host_os=darwin; host_ext=dylib ;;
 Linux) host_os=linux; host_ext=so ;;
+FreeBSD) host_os=freebsd; host_ext=so ;;
 esac
 case $(uname -m) in
 arm64 | aarch64) host_arch=arm64 ;;
@@ -173,18 +164,33 @@ printf 'archived runtime\n' >"$payload/lib/libmeh_runtime.dylib"
 printf 'archived stdlib\n' >"$payload/lib/libmeh_std.dylib"
 tar -czf "$fixture/dist/repository-0.78.8-darwin-arm64.tgz" -C "$tmp/release" repository
 tar -czf "$fixture/dist/repository-0.78.8-freebsd-arm64.tgz" -C "$tmp/release" repository/bin
+printf 'archived FreeBSD runtime\n' >"$payload/lib/libmeh_runtime.so"
+printf 'archived FreeBSD stdlib\n' >"$payload/lib/libmeh_std.so"
+tar -czf "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" -C "$tmp/release" \
+	repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
 printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-arm64.tgz"
-rm -rf "$fixture/build/darwin-arm64"
+rm -rf "$fixture/build/darwin-arm64" "$fixture/build/freebsd-x86_64"
+rm "$libraries/meh-runtime-freebsd-x86_64.tgz" "$libraries/install-meh-runtime-freebsd-x86_64.sh"
 export PACKAGE_TEST_LOG="$log" PACKAGE_TEST_ROOT="$fixture" PACKAGE_TEST_FAIL=none
 export MEH_PLUGIN_DIR="$sysroots" MEHC="$tmp/fake-mehc"
 : >"$log"
 "$fixture/package" >"$tmp/resume.log" 2>&1
 [ "$(grep -c '^package ' "$log")" = 4 ] || fail "resume did not build precisely the missing or damaged archives"
 ! grep -q ' -T darwin/arm64 ' "$log" || fail "resume rebuilt the existing Darwin archive"
-! grep -q 'toolchain.freebsd-arm64' "$log" || fail "resume downloaded a sysroot for a completed FreeBSD package"
+grep -q 'toolchain.freebsd-arm64' "$log" || fail "resume reused the old static FreeBSD archive"
+grep -q ' -T freebsd/arm64 ' "$log" || fail "resume did not rebuild the old static FreeBSD archive"
+! grep -q 'toolchain.freebsd-amd64' "$log" || fail "resume installed a sysroot for a completed FreeBSD package"
+! grep -q ' -T freebsd/x86_64 ' "$log" || fail "resume rebuilt the completed FreeBSD archive"
 grep -q ' -T linux/arm64 ' "$log" || fail "resume skipped a damaged archive"
 archive=$libraries/meh-runtime-darwin-arm64.tgz
 [ "$(tar -xOzf "$archive" 'lib/libmeh_runtime.dylib')" = 'archived runtime' ] || fail "resume did not use the archived runtime"
+archive=$libraries/meh-runtime-freebsd-x86_64.tgz
+for library in libmeh_runtime.so libmeh_std.so
+do
+	tar -xOzf "$archive" "lib/$library" >"$tmp/resumed-library"
+	cmp -s "$tmp/resumed-library" "$payload/lib/$library" || fail "resume did not restore the archived $library"
+done
+[ -x "$libraries/install-meh-runtime-freebsd-x86_64.sh" ] || fail "resume did not restore the FreeBSD installer"
 "$fixture/package" >"$tmp/resume-warm.log" 2>&1
 grep -Fq 'matching release bundle already exists' "$tmp/resume-warm.log" || fail "resume regenerated a matching runtime bundle"
 : >"$log"

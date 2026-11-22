@@ -17,6 +17,20 @@ Use `@inc module` and qualify imported names as `module.Name`. Legacy flat
 imports are deprecated and scheduled for removal.
 
 
+## Supported platforms
+
+| Target | Current support |
+| --- | --- |
+| macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
+| Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
+| FreeBSD ARM64 and x86_64 | Native code generation and shared Meh libraries by default. Hosted cross-builds use the matching FreeBSD 15.1 sysroot and `ld.lld`. |
+| WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
+| Ennui and freestanding ARM64 | Ennui uses native POOKA/ENCL output by default. Freestanding kernel output follows the documented constraints. |
+
+Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
+contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
+remain future wishes. Practical WASM execution/embedding is a goal.
+
 ## Build and install
 
 With a working compiler, run from this checkout:
@@ -47,20 +61,7 @@ See the retained [quickstart](docs/getting-started.md) and authoritative
 [installation guide](docs/installation.md) for prerequisites, prefixes,
 `PATH`, cross-compilation and package removal.
 
-## Targets and distribution
-
-| Target | Current support |
-| --- | --- |
-| macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
-| Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
-| FreeBSD ARM64 | Native code generation by default. The release checks include the ARM64 QEMU light gate. |
-| FreeBSD x86_64 | LLVM by default. The release checks require execution on FreeBSD x86_64. |
-| WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
-| Ennui and freestanding ARM64 | Ennui uses native POOKA/ENCL output by default. Freestanding kernel output follows the documented constraints. |
-
-Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
-contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
-remain future wishes. Practical WASM execution/embedding is a goal.
+## Distribution
 
 `MEH_BACKEND=llvm` explicitly selects LLVM. Supported pure native macOS and
 Linux builds use Meh's in-process assembler and linker by default. Use
@@ -75,11 +76,10 @@ See the [backend guide](../meh-docs/darwin-arm64-backend.md) for boundaries and
 Portable tarballs and the macOS installer contain one Meh root with `bin/`,
 `lib/`, essential `docs/` and `stdlib/`. The compiler embeds matching library
 sources and target images; `--stdlib` selects an external tree. `./package`
-produces six native target archives and runtime bundles for dynamically linked
-targets. On a clean release tag it reuses complete archives in `dist/` and
+produces six native target archives and matching runtime bundles.
+On a clean release tag it reuses complete archives in `dist/` and
 restores any missing runtime bundles from those archives. Use
-`./package --force` to rebuild all targets. FreeBSD embeds the Meh libraries
-statically. Distribution scripts
+`./package --force` to rebuild all targets. Distribution scripts
 require a self-hosting fixpoint. Builds, installation and packaging do not need
 the docs checkout.
 
@@ -94,7 +94,7 @@ See [memory tracing](docs/memory-tracing.md) for commands, controls and coverage
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
 - [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
-- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.76.0 development](../meh-docs/changelog/v0.76.0.md)
+- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.78 release notes](../meh-docs/changelog/v0.78.0.md)
 - [Repository generators and audits](../meh-docs/components/tools/meh-tools/README.md), [object inspector](../meh-docs/components/tools/mob/README.md) and [linker](../meh-docs/components/tools/mld/README.md)
 - [VS Code extension](../meh-docs/components/editors/vscode/README.md), built and packaged separately
 - [Test fixture dispatcher](../meh-docs/components/tests/meh-test/README.md), built temporarily by shell tests and never installed

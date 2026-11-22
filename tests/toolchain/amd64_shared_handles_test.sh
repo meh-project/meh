@@ -7,8 +7,8 @@ sysroot=${3:-}
 runner=${4:-}
 case "$target" in
 	darwin/amd64|x86_64-apple-*) suffix=dylib ;;
-	linux/amd64|x86_64-linux-*) suffix=so ;;
-	*) printf 'Expected macOS or Linux AMD64\n' >&2; exit 2 ;;
+	linux/amd64|x86_64-linux-*|freebsd/amd64|freebsd/x86_64|x86_64-unknown-freebsd*) suffix=so ;;
+	*) printf 'Expected macOS, Linux or FreeBSD AMD64\n' >&2; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-amd64-shared-handles.XXXXXX")
 trap 'rc=$?; if [ "$rc" = 0 ]; then rm -rf "$work"; else printf "AMD64 shared handle artefacts: %s\n" "$work" >&2; fi' EXIT
@@ -31,8 +31,9 @@ export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_LEAK=1
 export PATH="$work/deny:$PATH"
 build() (
 	source=$1; image=$2
+	shift 2
 	set -- build "$source" --stdlib "$root/stdlib" --target "$target" \
-		--runtime full --shared-runtime external --static-stdlib --strip never --force -o "$image"
+		--runtime full --static-stdlib --strip never --force -o "$image" "$@"
 	if [ -n "$sysroot" ]; then set -- "$@" --sysroot "$sysroot"; fi
 	if [ -n "${AMD64_HOSTED_CC:-}" ]; then set -- "$@" --cc "$AMD64_HOSTED_CC"; fi
 	if [ -n "${AMD64_HOSTED_LD:-}" ]; then set -- "$@" --linker "$AMD64_HOSTED_LD"; fi
@@ -66,6 +67,15 @@ if [ "$rc" != 42 ]; then
 fi
 grep -Fx 'native provider released all three tickets' "$work/stdout"
 grep -Fx 'meh leak report: 0 object(s) never freed (0 bytes total)' "$work/stderr"
+# Keep the dependency without calling it, so the runtime cohort check must
+# reject the link independently of the managed-call checks.
+head -n 1 "$work/app/main.meh" >"$work/app/duplicate-runtime.meh"
+printf 'fn main() int64 { ret 42 }\n' >>"$work/app/duplicate-runtime.meh"
+if build "$work/app/duplicate-runtime.meh" "$work/duplicate-runtime" --static-runtime > "$work/duplicate-runtime.log" 2>&1; then
+	printf 'AMD64 consumer accepted multiple runtime owners\n' >&2; exit 1
+fi
+grep -Fq 'cannot prove a single runtime owner' "$work/duplicate-runtime.log"
+test ! -e "$work/duplicate-runtime"
 sed '/^fn dropLocally()/,$d' "$work/app/main.meh" > "$work/app/invalid.meh"
 printf 'fn main() { value=new Ticket; _ = ConsumeTicket(value) }\n' >> "$work/app/invalid.meh"
 if build "$work/app/invalid.meh" "$work/rejected" > "$work/rejected.log" 2>&1; then

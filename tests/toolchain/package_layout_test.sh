@@ -89,7 +89,6 @@ HOME="$tmp/generic-home" run_mehc install --force "$generic" >"$tmp/generic-inst
 check_archive()
 {
 	archive=$1
-	mode=${2:-shared}
 	list="$tmp/$(basename "$archive").list"
 	tar -tzf "$archive" >"$list" || fail "could not list $archive"
 	grep -Fqx "$package_root/bin/mehc" "$list" || fail "$archive missed mehc"
@@ -101,13 +100,11 @@ check_archive()
 	[ "$(grep -Ec "/docs/[^/]+[.]md$" "$list")" = 3 ] || fail "$archive included extracted documents"
 	if grep -Eq '/docs/(reference|tutorial|releases|audits)(/|$)' "$list"; then fail "$archive included extracted directories"; fi
 	grep -Fqx "$package_root/stdlib/json/manifest.json" "$list" || fail "$archive missed stdlib manifests"
-	if [ "$mode" = shared ]; then
-		grep -Fqx "$package_root/lib/libmeh_runtime.$suffix" "$list" || fail "$archive missed shared runtime"
-		grep -Fqx "$package_root/lib/libmeh_std.$suffix" "$list" || fail "$archive missed shared standard library"
-	elif grep -Eq "^$package_root/lib/" "$list"; then fail "$archive unexpectedly contains shared libraries"; fi
+	grep -Fqx "$package_root/lib/libmeh_runtime.$suffix" "$list" || fail "$archive missed shared runtime"
+	grep -Fqx "$package_root/lib/libmeh_std.$suffix" "$list" || fail "$archive missed shared standard library"
 	if grep -Eq "^$package_root/(share|scripts)/" "$list"; then fail "$archive unexpectedly contains compiler-specific directories"; fi
 	if grep -Fqx "$package_root/README.md" "$list"; then fail "$archive retained a root README"; fi
-	if [ "$mode" = shared ]; then
+	if [ "${2:-native}" = native ]; then
 		extracted="$tmp/extracted-$(basename "$archive")"
 		mkdir -p "$extracted"
 		tar -xzf "$archive" -C "$extracted"
@@ -172,22 +169,37 @@ do
 	fi
 	[ -f "$sysroot/usr/lib/crt1.o" ] || fail "FreeBSD $arch sysroot lacks crt1.o: $sysroot"
 	archive="$tmp/freebsd-$arch.tar.gz"
-	run_mehc package --force -T "freebsd/$arch" --sysroot "$sysroot" --linker ld.lld --static-runtime --static-stdlib -o "$archive" "$root" >"$tmp/freebsd-$arch.log" 2>&1 || {
+	run_mehc package --force -T "freebsd/$arch" --sysroot "$sysroot" --linker ld.lld -o "$archive" "$root" >"$tmp/freebsd-$arch.log" 2>&1 || {
 		cat "$tmp/freebsd-$arch.log" >&2
 		fail "FreeBSD $arch package failed"
 	}
-	check_archive "$archive" static
-	for binary in mehc mehshape meh-tools mld mob
+	suffix=so check_archive "$archive" cross
+	reader=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf)
+	for image in bin/mehc bin/mehshape bin/meh-tools bin/mld bin/mob lib/libmeh_runtime.so lib/libmeh_std.so
 	do
-		member="$package_root/bin/$binary"
-		grep -Fqx "$member" "$tmp/$(basename "$archive").list" || fail "$archive missed $binary"
-		tar -xOzf "$archive" "$member" >"$tmp/freebsd-$arch-$binary" || fail "could not extract $member from $archive"
-		magic=$(dd if="$tmp/freebsd-$arch-$binary" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		member="$package_root/$image"
+		extracted="$tmp/freebsd-$arch-${image##*/}"
+		tar -xOzf "$archive" "$member" >"$extracted" || fail "could not extract $member from $archive"
+		magic=$(dd if="$extracted" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
 		[ "$magic" = 7f454c46 ] || fail "$member in $archive is not ELF"
-		osabi=$(dd if="$tmp/freebsd-$arch-$binary" bs=1 skip=7 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+		osabi=$(dd if="$extracted" bs=1 skip=7 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
 		[ "$osabi" = 9 ] || fail "$member in $archive has ELF OSABI $osabi, expected 9 (FreeBSD)"
-		actual_machine=$(dd if="$tmp/freebsd-$arch-$binary" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' \n')
+		actual_machine=$(dd if="$extracted" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' \n')
 		[ "$actual_machine" = "$machine" ] || fail "$member in $archive has ELF machine $actual_machine, expected $machine"
+		"$reader" -d "$extracted" >"$tmp/dynamic"
+		case $image in
+		lib/*)
+			grep -F '(SONAME)' "$tmp/dynamic" | grep -Fq "[${image##*/}]" || fail "$member has the wrong SONAME"
+			if grep -q 'TEXTREL' "$tmp/dynamic"; then fail "$member has text relocations"; fi
+			;;
+		bin/*)
+			grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '\[\$ORIGIN/\.\./lib(:|\])' || fail "$member does not prefer the packaged libraries"
+			grep -F '(NEEDED)' "$tmp/dynamic" | grep -Fq '[libmeh_std.so]' || fail "$member does not link the shared stdlib"
+			;;
+		esac
+		if [ "$image" != lib/libmeh_runtime.so ]; then
+			grep -F '(NEEDED)' "$tmp/dynamic" | grep -Fq '[libmeh_runtime.so]' || fail "$member does not link the shared runtime"
+		fi
 	done
 done
 
