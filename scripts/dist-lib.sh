@@ -96,6 +96,14 @@ dist_stage_verified() {
 	mehc="$dist_gate_dir/second"
 	dist_smoke_stage2 "$dist_gate_dir/first"
 	dist_smoke_stage2 "$mehc"
+	dist_version="$(compiler_version "$mehc")"
+	if [ "$dist_version" = v0.79.0 ]; then
+		echo "==> running assembly release gate"
+		"$dist_root/tests/toolchain/assembly_acceptance_test.sh" "$mehc" gate >"$dist_gate_dir/assembly.log" 2>&1 || {
+			cat "$dist_gate_dir/assembly.log" >&2
+			return 1
+		}
+	fi
 	cp "$mehc" "$dist_build_dir/mehc"
 	dist_memory_started=$(date +%s)
 	echo "==> running memory release gate"
@@ -130,7 +138,6 @@ dist_stage_verified() {
 	# mehc install provides no uninstaller.
 	cp "$dist_root/scripts/uninstall-meh.sh" "$dist_root_dir/bin/meh-uninstall"
 	chmod +x "$dist_root_dir/bin/meh-uninstall"
-	dist_version="$(compiler_version "$mehc")"
 	selfhost_compare "$mehc" "$dist_root_dir/bin/mehc" "$dist_gate_dir"
 	echo "verification logs: $dist_gate_dir"
 }

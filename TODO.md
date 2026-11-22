@@ -10,26 +10,25 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 ## v0.79.0 assembly acceptance
 
 - Accept likely hand-written and compiler-generated ARM64 and AMD64 sources
-  through the in-process assembler for Linux ELF and macOS Mach-O. Cover
+  through the in-process assembler for Linux and FreeBSD ELF and macOS Mach-O. Cover
   common GNU and LLVM syntax, including AMD64 AT&T and Intel forms,
   directives, expressions, assembler macros and preprocessing for `.S` files.
   Preserve symbol binding, relocations, TLS, unwind and debug information.
   Diagnose unsupported constructs at the source location.
-- Pin the [LLVM MC ARM64](https://github.com/llvm/llvm-project/tree/main/llvm/test/MC/AArch64)
-  and [LLVM MC X86](https://github.com/llvm/llvm-project/tree/main/llvm/test/MC/X86)
-  suites and the 64-bit cases from GNU GAS
-  [AArch64](https://gnu.googlesource.com/binutils-gdb/+/master/gas/testsuite/gas/aarch64/)
-  and [i386](https://gnu.googlesource.com/binutils-gdb/+/master/gas/testsuite/gas/i386/).
-  Publish the selected fixtures, target options and reasons for exclusions.
-  Include positive and negative cases, plus real sources from
-  [musl](https://git.musl-libc.org/cgit/musl/tree/src) and
-  [compiler-rt](https://github.com/llvm/llvm-project/tree/main/compiler-rt/lib/builtins)
-  and representative Clang and GCC assembly output.
-- Require all in-scope fixtures to pass with platform tool execution denied.
-  Compare against reference assemblers outside that restriction. Check
-  instruction encodings where the form is fixed, equivalent code where several
-  encodings are valid, and normalised object metadata. Link and run
-  representative real-source fixtures across the supported platform matrix.
+- Use `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` to
+  reproduce source, encoding, object and routing gaps across all six targets.
+  The fixture catalogue pins LLVM MC and compiler-rt to `llvmorg-23.1.6`,
+  GNU GAS to `binutils-2_45`, musl to `v1.2.5`, and FreeBSD to
+  `release/15.1.0` (15.1-RELEASE). Include the repository runtime and Clang
+  and GCC output. Scope the corpus to the shipped 64-bit backends and ABIs.
+  Exclude 32-bit x86 and arm64e for that reason. Instructions outside the
+  selected CPU profiles belong in their own profile checks.
+- Require the same script's `gate` mode to pass all six targets with external
+  assemblers and preprocessors denied. Allow `ld.lld` for FreeBSD linking.
+  Compare fixed bytes, equivalent instructions and normalised object
+  metadata against separate reference runs. Link and execute the runtime
+  control on each target. The v0.79.0 release scripts run this gate before
+  staging or publishing archives.
 
 ## v0.80.0 Cortex-A76 acceptance
 
@@ -47,6 +46,11 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Validate its
   feature boundaries against the same ARM64 corpus and run representative
   programmes on the board.
+
+## LLVM removal
+
+- Track remaining production dependencies on `ld.lld`, foreign-language
+  compilation and LLVM-backed targets separately from assembly acceptance.
 
 ## Memory tracing
 
