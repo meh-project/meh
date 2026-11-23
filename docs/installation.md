@@ -193,10 +193,15 @@ relocatable Meh object when switching system linkage or stripping. The
 linker still runs with the requested settings. Builds with different Meh
 runtime or standard-library bindings can require different generated code.
 
-Single-file builds protect an existing output unless Meh recognises its
-contents or you pass `--force`. The output ownership record is independent
-of cached artefact bytes, so this also applies to repeated debug builds.
-Builds publish an executable and its requested sidecars together.
+Single-file builds protect the primary output unless Meh recognises its
+contents or you pass `--force`. These builds use a writable artefact cache
+directory to store ownership records independently of cached artefact bytes.
+This allows repeated debug builds to recognise their outputs.
+
+Builds can replace existing assembly, header and dSYM companion files without
+`--force`. Use a dedicated output path for generated files. Normal and debug
+builds need separate output paths if they run concurrently. Recover any
+retained publication journal for an output before building to that path again.
 
 ## Toolchain prerequisites
 
