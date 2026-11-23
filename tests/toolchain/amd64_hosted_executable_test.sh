@@ -182,6 +182,11 @@ CASES
 done
 run build "$fixture/main.meh" "$work/assembly" --emit-asm
 grep -Fxq '.intel_syntax noprefix' "$work/assembly.s"
+if $darwin; then
+ [ "$(grep -Fxc '"_meh.stack.check":' "$work/assembly.s")" = 1 ]
+ grep -Fq 'call "_meh.stack.check"' "$work/assembly.s"
+ grep -Fq 'jmp "_meh_morestack"' "$work/assembly.s"
+fi
 execute "$work/assembly" 37 "$work/expected" "$work/empty" 'two words' 'å'
 printf 'PASS native AMD64 assembly sidecar publication\n'
 debug_fixture="$root/tests/toolchain/fixtures/darwin_arm64_debug_info"
