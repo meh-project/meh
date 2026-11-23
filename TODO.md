@@ -213,10 +213,12 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   optimisations; compare generated-programme runtime and binary size with LLVM.
 - Reduce AMD64 instruction count in shared compiler builds. Extend direct
   scalar operands to list and class-field compounds while preserving operand
-  evaluation order. Extend direct argument placement where the ABI and stack
-  roots permit it. Measure parameter homing and frame setup against matched
-  LLVM assembly, and track promotable scalar homes separately from addresses
-  observed by the runtime, including above the 512-byte frame promotion limit.
+  evaluation order. Plan outgoing call space with the frame to eliminate
+  repeated alignment pushes and pops. Extend direct argument placement and
+  avoid saving reference operands when the caller has no later use. Track
+  promotable scalar homes separately from addresses observed by the runtime,
+  including above the 512-byte frame promotion limit. Measure parameter
+  homing and frame setup against matched LLVM assembly.
 - Aim for 15,000,000 bytes for stripped macOS AMD64 `mehc` with shared runtime
   and stdlib. Matched balanced builds measured 22,400,864 bytes on AMD64 and
   12,944,320 bytes on ARM64. Track executables, shared providers and static
