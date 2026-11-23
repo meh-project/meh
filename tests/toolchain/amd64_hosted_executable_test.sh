@@ -186,6 +186,8 @@ if $darwin; then
  [ "$(grep -Fxc '"_meh.stack.check":' "$work/assembly.s")" = 1 ]
  grep -Fq 'call "_meh.stack.check"' "$work/assembly.s"
  grep -Fq 'jmp "_meh_morestack"' "$work/assembly.s"
+ [ "$(grep -Fxc '"_meh.callable.check":' "$work/assembly.s")" = 1 ]
+ grep -Fq 'call "_meh.callable.check"' "$work/assembly.s"
 fi
 execute "$work/assembly" 37 "$work/expected" "$work/empty" 'two words' 'å'
 printf 'PASS native AMD64 assembly sidecar publication\n'
