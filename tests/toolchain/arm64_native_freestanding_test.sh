@@ -124,7 +124,7 @@ cat > "$work/bare/policy/lse.S" <<'ASM'
 	cas x0, x1, [x2]
 ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
-run env -u MEH_BACKEND "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+run env "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
 	--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
 nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm "" aarch64-none-elf)
 "$nm" "$work/bare/kernel.elf" > "$work/bare/release.names"
@@ -306,7 +306,7 @@ for platform in linux freebsd; do
 		--target "$platform/arm64" --runtime none --linker "$linker" -o "$work/hosted/$platform-floats"
 done
 for format in pooka encl encl3; do
-	run env -u MEH_BACKEND "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
+	run env "$compiler" build "$work/ennui/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 \
 		--runtime none --format "$format" -o "$work/ennui/$format"
 done
 test "$(head -c4 "$work/ennui/pooka.pook")" = POOK
@@ -314,7 +314,7 @@ test "$(head -c4 "$work/ennui/encl.encl")" = ENCL
 mkdir "$work/repeat"
 cp "$work/ennui/main.meh" "$work/repeat/"
 for format in pooka encl encl3; do
-	run env -u MEH_BACKEND MEH_CACHE_DIR="$work/repeat/cache" "$compiler" build "$work/repeat/main.meh" \
+	run env MEH_CACHE_DIR="$work/repeat/cache" "$compiler" build "$work/repeat/main.meh" \
 		--stdlib "$root/stdlib" --target ennui/arm64 --runtime none --format "$format" -o "$work/repeat/$format"
 	suffix=encl; [ "$format" != pooka ] || suffix=pook
 	cmp "$work/ennui/$format.$suffix" "$work/repeat/$format.$suffix"
@@ -419,9 +419,9 @@ for format in encl encl3; do
 done
 cp "$root/mehc/pooka_elf.meh" "$work/converter/"
 cp "$fixture/convert.meh" "$work/converter/main.meh"
-run env -u MEH_BACKEND -u MEH_LLVM_PREFIX "$compiler" build "$work/converter" --stdlib "$root/stdlib" \
+run env -u MEH_LLVM_PREFIX "$compiler" build "$work/converter" --stdlib "$root/stdlib" \
 	--static-runtime --static-stdlib -o "$work/elf-to-pooka"
-run env -u MEH_BACKEND -u MEH_LLVM_PREFIX "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" \
+run env -u MEH_LLVM_PREFIX "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" \
 	--static-runtime --static-stdlib -o "$work/mld"
 run "$clang" --target=aarch64-none-elf -c "$fixture/veneer.S" -o "$work/veneer/veneer.o"
 run "$work/elf-to-pooka" "$work/veneer/veneer.o" "$work/veneer/veneer.pook"

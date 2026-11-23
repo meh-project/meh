@@ -67,8 +67,11 @@ if [ -n "${MEH_TEST_ELF_LINKER:-}" ]; then
 	[ -s "$tmp/kernel.elf" ] || fail 'external linker did not publish an ELF'
 fi
 
-if (MEH_BACKEND=llvm build); then fail 'obsolete LLVM backend unexpectedly succeeded'; fi
-grep -qi 'llvm' "$tmp/log" || fail 'missing LLVM backend diagnostic'
+cp "$tmp/original.ld" "$tmp/kernel.ld"
+for value in llvm arm64-elf amd64-native; do
+	(MEH_BACKEND="$value" build) || fail 'obsolete backend variable changed the build'
+done
+[ ! -e "$TOOL_LOG" ] || fail 'obsolete backend variable selected an external tool'
 if "$mehc" emit-ir "$tmp/wasi.meh" --stdlib "$root/stdlib" -o "$tmp/native.ll" >"$tmp/log" 2>&1; then
 	fail 'native IR unexpectedly emitted'
 fi

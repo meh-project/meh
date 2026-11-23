@@ -53,6 +53,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## LLVM removal
 
+- Add native WebAssembly code generation and WASI linking so those targets
+  can build without LLVM. Cover module validation and WASI execution before
+  retiring the experimental LLVM-backed path. No release milestone is set.
 - Track native builds that still require external linkers or foreign-language
   compilation. Migrate historical LLVM comparison tests to native assertions
   where they still cover supported behaviour.

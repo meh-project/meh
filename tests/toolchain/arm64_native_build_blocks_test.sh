@@ -25,7 +25,7 @@ exit 97
 SH
 chmod +x "$work/deny/bin/blocked"
 for name in opt llc llvm-as llvm-link llvm-extract llvm-ar; do ln -s blocked "$work/deny/bin/$name"; done
-export CC="$cc" MEH_BACKEND=arm64-elf MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache"
+export CC="$cc" MEH_LLVM_PREFIX="$work/deny" MEH_CACHE_DIR="$work/cache"
 export MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_EXPECTED_BLOCK_OS="$cross"
 export PATH="$work/deny/bin:$PATH"
 cat > "$work/local/main.meh" <<'MEH'
@@ -64,9 +64,4 @@ if build "$work/cross/main.meh" "$cross_target" "$work/missing-target-linker" > 
 	exit 1
 fi
 test ! -s "$MEH_DENIED_TOOL_LOG"
-if MEH_BACKEND=llvm build "$work/local/main.meh" "$target" "$linker" > "$work/llvm.log" 2>&1 ||
-	! grep -Eq '/(opt|llc)$' "$MEH_DENIED_TOOL_LOG"; then
-	cat "$work/llvm.log" >&2
-	exit 1
-fi
-printf 'Native ARM64 host blocks preserved cross-target metadata and explicit LLVM selection\n'
+printf 'Native ARM64 host blocks preserved cross-target metadata\n'

@@ -22,7 +22,7 @@ export AMD64_FREESTANDING_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
 if [ -z "$linker" ] || [ "$linker" = mld ]; then export MEH_EXTERNAL_TOOLS=deny; fi
 build() {
  if [ -n "$linker" ]; then set -- --linker "$linker" "$@"; fi
- env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$cc" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"
+ env PATH="$work/deny/bin:$PATH" CC="$cc" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"
 }
 execute() {
  result=0

@@ -44,7 +44,7 @@ for backend in darwin-arm64; do
 	executable="$tmp/$backend"
 	set --
 	if [ "$backend" = darwin-arm64 ] && [ -n "$linker" ]; then set -- --linker "$linker"; fi
-	if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-$backend" \
+	if ! MEH_CACHE_DIR="$tmp/cache-$backend" \
 		"$timeout" -k 5 90 "$compiler" build "$fixture/main.meh" --stdlib "$stdlib" \
 		--static-runtime --static-stdlib --runtime full --debug-info --emit-asm --force "$@" -o "$executable" \
 		> "$tmp/$backend.build.log" 2>&1; then
@@ -124,7 +124,7 @@ for backend in darwin-arm64; do
 	rm -rf "$dsym"
 	set --
 	if [ "$backend" = darwin-arm64 ] && [ -n "$linker" ]; then set -- --linker "$linker"; fi
-	if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-$backend" \
+	if ! MEH_CACHE_DIR="$tmp/cache-$backend" \
 		"$timeout" -k 5 90 "$compiler" build "$fixture/main.meh" --stdlib "$stdlib" \
 		--static-runtime --static-stdlib --runtime full --debug-info --emit-asm --force "$@" -o "$executable" \
 		> "$tmp/$backend.warm.build.log" 2>&1; then
@@ -171,7 +171,7 @@ cat > "$tmp/compiler tools/cc" <<'SH'
 exec "${CC:-cc}" -gdwarf-4 "$@"
 SH
 chmod +x "$tmp/compiler tools/cc"
-if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-darwin-arm64" \
+if ! MEH_CACHE_DIR="$tmp/cache-darwin-arm64" \
 	"$timeout" -k 5 90 "$compiler" build "$tmp/foreign/main.meh" --stdlib "$stdlib" \
 	--static-runtime --static-stdlib --runtime none --debug-info --strip always \
 	--cc "$tmp/compiler tools/cc" "$@" -o "$tmp/foreign-debug" > "$tmp/foreign.build.log" 2>&1; then
