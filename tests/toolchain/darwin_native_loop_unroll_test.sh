@@ -39,7 +39,7 @@ for cpu in arm64 amd64; do
 		small=1; extended=1; pressure=1
 		case "$mode" in
 			balanced) small=0; pressure=0 ;;
-			speed) small=0; if [ "$cpu" = arm64 ]; then extended=0; fi ;;
+			speed) small=0; extended=0 ;;
 		esac
 		expect_loop small "$small"
 		expect_loop descending "$small"
