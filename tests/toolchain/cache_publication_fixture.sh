@@ -1,0 +1,32 @@
+#!/bin/sh
+# Copy the real publisher into the cache unit with a minimal options type.
+set -eu
+root=$1
+unit=$2
+mode=$3
+{
+	printf '@mod mehc\n@inc os\n'
+	sed -n '/^fn addBuildPublication(/,/^}/p; /^fn publishBuildOutputGuarded(/,/^}/p' "$root/mehc/build_output_publication.meh"
+	sed -n '/^fn atomicModuleFile(/,/^}/p' "$root/mehc/module_resolver.meh" | sed 's/nano()/os.Pid()/'
+	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
+	cat <<'MEH'
+class BuildOptions
+{
+	buildOutputPath:string
+	freestanding:bool
+	trackOutputOwner:bool
+	outputOwnerExpected:string
+	force:bool
+	outputAssembly:[]byte
+}
+fn buildOutputOwnerPath(_:string) string { ret "" }
+fn collectDebugPublication(_:string, _:string, _:[]PublicationFile) string { ret "unexpected debug bundle in cache fixture" }
+MEH
+} >"$unit/output_publication.meh"
+if [ "$mode" = faults ]; then
+	sed -e 's/os.Chmod(staged, file.mode)/auditOutputChmod(staged, file.mode)/' \
+		-e 's/os.Rename(guard.staged\[i\], file.path)/auditOutputRename(guard.staged[i], file.path)/' \
+		"$root/mehc/module_publication.meh" >"$unit/module_publication.meh"
+else
+	cp "$root/mehc/module_publication.meh" "$unit/module_publication.meh"
+fi

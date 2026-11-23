@@ -1,0 +1,114 @@
+@mod mehc
+@inc os
+
+// Output ownership survives eviction of cached artefact bytes. Match content
+// so replacing a generated output with a different file restores protection.
+fn buildOutputOwnerPath(path:string) string
+{
+	absolute, e = os.AbsPath(path)
+	if e != nil { ret "" }
+	absolute = os.PathJoin(cacheSourceDirectory(os.Dir(absolute)), os.Base(absolute))
+	ret os.PathJoin(os.PathJoin(artifactCacheRoot(), "output-owners"), moduleDigest(strbytes(absolute)))
+}
+
+fn buildOutputMayBeReplaced(primary:string, path:string, o:BuildOptions) bool
+{
+	info, e = os.Lstat(path)
+	if e != nil { ret !os.Exists(path) }
+	if !info.IsRegular() { ret false }
+	data, e = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+	if e != nil { ret false }
+	digest = moduleDigest(data)
+	owner, e = os.Readfile(buildOutputOwnerPath(path))
+	if e == nil
+	{
+		if owner != digest { ret false }
+		o.outputOwnerExpected = digest
+		ret true
+	}
+	// Recognise outputs produced before ownership records were introduced.
+	base = artifactCacheDir(dirOf(primary))
+	leaves, e = os.Readdir(base)
+	if e != nil { ret false }
+	for leaf = leaves
+	{
+		recordPath = buildCacheRecordPath(os.PathJoin(base, leaf), stemName(path))
+		recordData, readError = readBuildCacheBytes(recordPath, o.cacheRecordLimit)
+		if readError != nil { continue }
+		record, decodeError = decodeBuildCacheRecord(recordData)
+		if decodeError == nil and moduleDigest(record.artifact) == digest
+		{
+			o.outputOwnerExpected = digest
+			ret true
+		}
+	}
+	ret false
+}
+
+fn addBuildPublication(files:[]PublicationFile, path:string, content:string, mode:int64) string
+{
+	file, e = publicationInput(path)
+	if e != "" { ret e }
+	file.content = content
+	file.mode = mode
+	append(files, file)
+	ret ""
+}
+
+// Stage all requested outputs before replacing any destination. The image
+// goes last and the existing publication journal rolls back failed renames.
+fn publishBuildOutput(path:string, data:[]byte, mode:int64, bundle:string, header:string, o:BuildOptions) bool
+{
+	ret publishBuildOutputGuarded(path, data, mode, bundle, header, o, nil)
+}
+
+fn publishBuildOutputGuarded(path:string, data:[]byte, mode:int64, bundle:string, header:string, o:BuildOptions, renameGuard:fn (string, string) error) bool
+{
+	if header != "" and libraryHeaderConflicts(path)
+	{
+		diagnosticMessage("error: library output conflicts with generated header '" + libraryHeaderPath(path) + "'")
+		ret false
+	}
+	final = path == o.buildOutputPath or (o.freestanding and (path == o.buildOutputPath + ".pook" or path == o.buildOutputPath + ".encl"))
+	track = final and o.trackOutputOwner
+	assembly = ""
+	if final and len(o.outputAssembly) > 0 { assembly = str(o.outputAssembly) }
+	if bundle == "" and header == "" and assembly == "" and !track
+	{ ret restoreGuardedCachedOutput(path, data, mode, renameGuard) }
+	files = new([]PublicationFile)
+	failure = ""
+	if assembly != "" { failure = addBuildPublication(files, path + ".s", assembly, 0o644) }
+	if failure == "" and header != "" { failure = addBuildPublication(files, libraryHeaderPath(path), header, 0o644) }
+	if failure == "" and bundle != "" { failure = collectDebugPublication(bundle, path + ".dSYM", files) }
+	image:PublicationFile
+	if failure == "" { image, failure = publicationInput(path) }
+	if failure == "" and track and !o.force
+	{
+		previous = ""
+		if image.present { previous = moduleDigest(strbytes(image.original)) }
+		if previous != o.outputOwnerExpected { failure = "output changed during compilation: '" + path + "'" }
+	}
+	if failure == "" and track
+	{
+		owner = buildOutputOwnerPath(path)
+		if owner == "" or os.Mkdirall(os.Dir(owner), 0o755) != nil { failure = "could not prepare build output ownership record" }
+		else { failure = addBuildPublication(files, owner, moduleDigest(data), 0o644) }
+	}
+	if failure == ""
+	{
+		image.content = str(data)
+		image.mode = mode
+		append(files, image)
+		unchanged = true
+		for file = files
+		{
+			if !file.present or file.original != file.content or file.originalMode != file.mode { unchanged = false; break }
+		}
+		if unchanged { ret renameGuard == nil or renameGuard("", "") == nil }
+		marker = path + ".build.pending"
+		if bundle != "" { marker = path + ".debug.pending" }
+		failure = publishFilesGuarded(marker, files, renameGuard)
+	}
+	if failure != "" { diagnosticMessage("error: publishing build outputs failed: " + failure); ret false }
+	ret true
+}

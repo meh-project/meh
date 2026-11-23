@@ -158,6 +158,10 @@ fn buildLoadedItems(items:[]syntax.Node, primary:string, specPath:string, o:Buil
 fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string, sourceInputs:compiler.SourceInputs) int64
 {
 	o.cacheOutput = nil
+	o.buildOutputPath = ""
+	o.trackOutputOwner = false
+	o.outputOwnerExpected = ""
+	o.outputAssembly = nil
 	o.cacheLogicalOutput = ""
 	o.linkInputs = nil
 	o.linuxHostedRecipe = nil
@@ -179,8 +183,6 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	// AST-only inputs cannot publish an entry. Validate tools normally, but
 	// avoid acquiring identities which this invocation can never reuse.
 	if !sourceInputs.captured() { o.toolInputs.complete = false }
-	o.llvmShardCountValue = 0
-	o.llvmShardQueryIdentity = ""
 	defer restoreBuildToolInputs(previousTools)
 	autoLink = nativeLinkDefaultCandidate(o)
 	if len(o.toolchainError) > 0
@@ -219,6 +221,20 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	}
 	o.darwinImageOutput = (isDarwinArm64Backend(o) or (usesInternalDarwinLink(o) and !amd64ObjectOnly(o))) and !o.freestanding and !isDarwinArm64ObjectOnly(o) and (!libraryMode or o.sharedLibrary)
 	outPath = capturedBuildOutput(primary, project, isProject, libraryMode, o)
+	o.buildOutputPath = outPath
+	generatedProvider = o.libraryWholeObject and (o.libraryNameOverride == "meh_runtime" or o.libraryNameOverride == "meh_std")
+	objectOnlyOutput = isDarwinArm64ObjectOnly(o) or (isAMD64NativeBackend(o) and amd64ObjectOnly(o))
+	o.trackOutputOwner = !o.freestanding and !objectOnlyOutput and !isProject and !o.sourceDirectory and !o.cacheOutputOwned and !generatedProvider
+	if o.freestanding and freestandingOutputExists(outPath, o) and !o.force
+	{
+		diagnosticMessage("freestanding output already exists (use --force to overwrite): '" + outPath + "'")
+		ret 1
+	}
+	if o.trackOutputOwner and !o.force and !buildOutputMayBeReplaced(primary, outPath, o)
+	{
+		diagnosticMessage("'" + outPath + "' already exists (use --force to overwrite)")
+		ret 1
+	}
 	amd64RuntimeArchive = isAMD64NativeBackend(o) and libraryMode and !o.sharedLibrary and amd64RuntimeLibrary(o)
 	if isAMD64NativeBackend(o) and !amd64RuntimeArchive
 	{
@@ -228,11 +244,6 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 			if status!=0 { ret status }
 		}
 		ret buildAMD64NativeLeaf(a, libraryItems, primary, outPath, libraryMode, o, nil)
-	}
-	if o.freestanding and freestandingOutputExists(outPath, o) and !o.force
-	{
-		diagnosticMessage("freestanding output already exists (use --force to overwrite): '" + outPath + "'")
-		ret 1
 	}
 	if o.emitAsm and !isDarwinArm64Target(triple) and !isARM64ELFBackend(o)
 	{
@@ -464,25 +475,12 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 		// Debug companions need linked objects which are removed after dsymutil.
 		// Keep the native bypass; LLVM Apple images also cannot restore a
 		// complete debug output from the image-only cache record.
-		if providerCacheable and !debugCompanion and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit, executingCompilerRename)
+		if providerCacheable and !debugCompanion and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit, executingCompilerRename, o)
 		{
 			reportBuildCached(outPath, o)
 			ret 0
 		}
-		// A stale artifact is rebuilt in place: the output exists but its
-		// cache record no longer matches the sources or flags, so the
-		// previous build is out of date. Only a foreign single-file output
-		// (no cache record at all) keeps the overwrite guard, mirroring the
-		// C++ driver: a file that this build system never produced must not
-		// be clobbered without --force.
-		// Generated providers belong to their requesting plan even when its
-		// foreign inputs prevent a reusable image-cache record.
-		generatedProvider = o.libraryWholeObject and (o.libraryNameOverride == "meh_runtime" or o.libraryNameOverride == "meh_std")
-		if os.Exists(outPath) and !isProject and !o.sourceDirectory and !o.cacheOutputOwned and !generatedProvider and !hasCacheKey(cacheDir, artifact) and !hasTargetCacheKey(primary, isProject, artifact)
-		{
-			diagnosticMessage("'" + outPath + "' already exists (use --force to overwrite)")
-			ret 1
-		}
+
 	}
 	reportBuildStart(primary, outPath, o)
 	o.toolInputs.executing = o.cacheOutput != nil and len(o.cacheOutput.identity) > 0
@@ -513,49 +511,8 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 		}
 		ret rc
 	}
-	if resolvedBackend(o) != "wasi" { diagnosticMessage(unavailableNativeBackend(o)); ret 1 }
-	nativeBridge = buildNeedsNativeBridge(assembly)
-	nativeRoots = runtimeAssemblyRoots(assembly)
-	reportBuildPhase(outPath, "generating LLVM IR", o)
-	progress:fn () bool = nil
-	if !o.quiet and !o.verbose and os.Isatty(2) { progress = reportBuildTick }
-	ir, bridge, libraryHeader, nativeNames, ierr = emitIr(items, libraryItems, primary, o, a.functions, a.dynlibAbiSymbols, a.dynlibTypeIds, a.intrinsicModules, a.dynlibs, a.runtimeSourcePath, buildValues, libraryMode, libraryName, a.moduleName, nativeBridge, nativeRoots, progress)
-	if len(ierr) > 0
-	{
-		reportBuildErrorLine(o)
-		diagnosticMessage("error: " + ierr)
-		ret 1
-	}
-	compiler.TraceMetric(primary, "ir-bytes", len(ir), "bytes")
-	compiler.TraceMetric(primary, "ir-lines", strings.Count(ir, "\n"), "lines")
-	compiler.TraceMetric(primary, "ir-functions", strings.Count(ir, "\ndefine "), "functions")
-	compiler.TraceMetric(primary, "generic-instances", len(a.instances), "instances")
-	if libraryMode
-	{
-		exportedFunctions = libraryExportedFunctionsFromItems(libraryItems, primary, libraryName, a.moduleName)
-		rc = buildLibrary(primary, o, triple, ir, outPath, assembly, links, a.dynlibPaths(), bridge, libraryHeader, exportedFunctions)
-		if rc == 0 and providerCacheable
-		{
-			if a.sourceInputs.valid and cacheLinkInputsComplete(o) and cacheBuildToolsComplete(o) { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) }
-		}
-		ret rc
-	}
-	hasSyscall = false
-	for i = 0; i < len(items); i += 1 { if items[i].kind == syntax.N.ExternFn and items[i].text == "meh_syscall6" { hasSyscall = true } }
-	if hasSyscall and len(assembly) == 0
-	{
-		diagnosticMessage("error: raw syscall primitive is unavailable for target '" + triple + "'")
-		ret 1
-	}
-	rc = buildCore(primary, o, triple, ir, outPath, links, a.dynlibPaths(), bridge, assembly, nativeNames)
-	if rc == 0 and !o.freestanding and providerCacheable
-	{
-		if !a.sourceInputs.valid { compiler.TraceMetric(outPath, "cache-source-publication-incomplete", 1, "modules") }
-		else if !cacheLinkInputsComplete(o) { compiler.TraceMetric(outPath, "cache-provider-publication-incomplete", 1, "modules") }
-		else if !cacheBuildToolsComplete(o) { compiler.TraceMetric(outPath, "cache-tool-publication-incomplete", 1, "modules") }
-		else { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, false, false, o.emitAsm, o.cacheRecordLimit) }
-	}
-	ret rc
+	diagnosticMessage(unavailableNativeBackend(o))
+	ret 1
 }
 
 // buildProjectDir builds a directory through its mehkfile when present. Plain

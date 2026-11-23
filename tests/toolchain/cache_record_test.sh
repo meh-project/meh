@@ -35,7 +35,7 @@ if File.file?(image)
 end
 sets = {
 
- 'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
+ 'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
  'build_target_image.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
  'build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
  'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput]
@@ -50,28 +50,17 @@ sets.each do |file, names|
   fn = content[/^fn #{name}\(.*?^\}/m] or abort "missing #{name}"
   fn = fn.gsub('os.Create(', 'auditCreate(') if name == 'writeArtifactBytes'
   fn = fn.gsub('os.CreateTemp(', 'auditCreateTemp(') if name == 'writeArtifactTemporary'
-  fn = fn.gsub('os.Rename(', 'auditOutputRename(').gsub('os.Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'restoreGuardedCachedOutput'
+  fn = fn.gsub('os.Rename(', 'auditOutputRename(').gsub('os.Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'publishCachedOutput'
   fn
  end
  File.write(unit + '/' + file, "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + (File.file?(image) ? "@inc ./targetimage\n" : "") + functions.compact.join("\n") + "\n")
 end
 RUBY
-ruby - "$source_root" "$tmp/unit" <<'RUBY_SIDECARS'
-root, unit = ARGV
-path = root + '/mehc/arm64_backend_object.meh'
-path = root + '/mehc/arm64_backend.meh' unless File.file?(path)
-source = File.read(path)
-body = source[/^\tif o\.emitAsm and o\.cacheOutput != nil \{ o\.cacheOutput\.assembly = strbytes\(source\) \}\n\tif o\.emitAsm and [^\n]+\n\t\{\n.*?^\t\}/m] or abort 'missing native assembly publication'
-text = "@mod mehc\nfn generalAssemblyPublication(source:string, outPath:string, o:BuildOptions) int64\n{\n#{body}\n\tret 0\n}\n"
-source = File.read(root + '/mehc/arm64_native_objects.meh')
-body = source[/^\t\tif o\.cacheOutput != nil \{ o\.cacheOutput\.assembly = strbytes\(assembly\) \}\n\t\tif [^\n]+could not retain assembly sidecar[^\n]+/] or abort 'missing scalar assembly publication'
-text += "fn scalarAssemblyPublication(assembly:string, outPath:string, o:BuildOptions) int64\n{\n\tif o.emitAsm\n\t{\n#{body}\n\t}\n\tret 0\n}\n"
-File.write(unit + '/native_publication.meh', text)
-RUBY_SIDECARS
+sh "$root/tests/toolchain/cache_publication_fixture.sh" "$source_root" "$tmp/unit" faults
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
-export MEH_CACHE_DIR="$tmp/cache" MEH_BACKEND=
+export MEH_CACHE_DIR="$tmp/cache"
 # Small real linked outputs exercise only the caller matrix, never the
 # exhaustive truncation/corruption loops over the small synthetic record.
 sdk=$(xcrun --sdk macosx --show-sdk-path)
@@ -90,12 +79,10 @@ printf '.text\n.globl _cacheValue\n_cacheValue:\n mov w0, #17\n ret\n' > "$tmp/f
 printf 'long long cacheValue(void);\n' > "$tmp/artifacts/cache_fixture.h"
 cp "$tmp/artifacts/cache_fixture.h" "$tmp/artifacts/cache_shared.h"
 cp "$tmp/fixture/value.s" "$tmp/artifacts/libcache_fixture.lib.s"
-for backend in ${MEH_CACHE_RECORD_BACKENDS:-native llvm}; do
- selection=; linker=--linker=mld
- if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
+for backend in ${MEH_CACHE_RECORD_BACKENDS:-native}; do
  mkdir -p "$tmp/data-$backend/key-stdlib/mehk"
  ruby -e 'File.open(ARGV.fetch(0), "wb") { |file| file.truncate(1_073_741_825) }' "$tmp/data-$backend/oversized-artifact"
- if ! MEH_BACKEND="$selection" "$timeout" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
+ if ! "$timeout" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
  if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
  if ! MEH_LEAK=1 "$timeout" -k 2 180 "$tmp/test" "$tmp/data-$backend" "$tmp/artifacts/17" "$tmp/artifacts/23" "$tmp/artifacts/libcache_fixture.lib" "$tmp/artifacts/cache_fixture.h" "$tmp/artifacts/libcache_fixture.lib.s" "$tmp/artifacts/libcache_shared.dylib" "$tmp/artifacts/cache_shared.h" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi
  summary=$(grep -E '^ok cache record \([0-9]+ checks\)$' "$tmp/run.log")

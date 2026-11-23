@@ -120,29 +120,6 @@ fn withoutRuntimeAssembly(assembly:[]compiler.AssemblyDirective) []compiler.Asse
 	ret out
 }
 
-// removeNativeArtifacts removes compiled native objects and the bridge
-// directory after linking (success or failure).
-fn removeNativeArtifacts(cObjects:[]string, cppObjects:[]string, assemblyObjects:[]string, bridgeDir:string)
-{
-	for i = 0; i < len(cObjects); i += 1
-	{
-		os.Remove(cObjects[i])
-	}
-	for i = 0; i < len(cppObjects); i += 1
-	{
-		os.Remove(cppObjects[i])
-	}
-	for i = 0; i < len(assemblyObjects); i += 1
-	{
-		os.Remove(assemblyObjects[i])
-	}
-	if len(bridgeDir) > 0
-	{
-		os.Remove(bridgeDir + "/meh_bridge.h")
-		os.Remove(bridgeDir)
-	}
-}
-
 // buildLibraryNativeObjects compiles the native objects needed by an archive.
 // Runtime assembly is selected from the generated object's undefined symbols;
 // command-owned C wrappers are explicit BuildOptions inputs.
@@ -207,49 +184,27 @@ fn buildSelectedNativeObjects(o:BuildOptions, triple:string, tmp:string, seed:in
 		job.kind = asset.kind
 		job.output = tmp + "/mehc-lib-native-" + intToStr(seed) + "-" + job.index.str() + ".o"
 		append(out, job.output)
-		if asset.kind == "asm" and assembler != ""
-		{
-			e = assembleNativeAsset(asset, triple, job.output, assembler, o.cpu)
-			if e == nil { continue }
-			if !tryExternalBuildTool(o, "built-in assembler", e)
-			{
-				diagnosticMessage("error: " + e.str())
-				for path = out { os.Remove(path) }
-				ret new([]string), false
-			}
-		}
 		if asset.kind == "asm"
 		{
-			job.args = nativeAssemblyArguments(o, triple)
+			e = prepareNativeAssemblyJob(job, asset, o, triple, assembler, tmp, seed)
+			if e != nil { diagnosticMessage("error: " + e.str()); ret new([]string), false }
+			if len(job.args) > 0 { append(jobs, job) }
+			continue
 		}
-		else
-		{
-			job.args = new([]string)
-			append(job.args, nativeCompiler(o, asset.kind == "cpp" or asset.kind == "objcpp"))
-			append(job.args, "-x")
-			if asset.kind == "cpp" { append(job.args, "c++") }
-			else if asset.kind == "objcpp" { append(job.args, "objective-c++") }
-			else if asset.kind == "objc" { append(job.args, "objective-c") }
-			else { append(job.args, "c") }
-			append(job.args, "-c"); append(job.args, "-O2"); append(job.args, "-fPIC")
-			if len(bridgeDir) > 0 { append(job.args, "-I" + bridgeDir) }
-		}
-		if asset.kind != "asm" or !usesDirectDarwinLink(o)
-		{
-			if len(triple)>0 and !nativeELFDriverProvidesTarget(o,triple,job.args[0])
-			{ append(job.args, "--target=" + triple) }
-			for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
-		}
-		if asset.kind != "asm" { append(job.args, "-I" + dirOf(asset.path)) }
-		argumentSource = job.source
-		if asset.kind == "asm" and asset.captured
-		{
-			owned, writeError = materializeAssemblyText(asset.capturedText, tmp, seed, job.index)
-			if writeError != nil { diagnosticMessage("error: materialising runtime assembly failed: " + writeError.str()); ret new([]string), false }
-			argumentSource = owned
-			append(job.args, "-I" + dirOf(job.source))
-		}
-		append(job.args, argumentSource)
+		job.args = new([]string)
+		append(job.args, nativeCompiler(o, asset.kind == "cpp" or asset.kind == "objcpp"))
+		append(job.args, "-x")
+		if asset.kind == "cpp" { append(job.args, "c++") }
+		else if asset.kind == "objcpp" { append(job.args, "objective-c++") }
+		else if asset.kind == "objc" { append(job.args, "objective-c") }
+		else { append(job.args, "c") }
+		append(job.args, "-c"); append(job.args, "-O2"); append(job.args, "-fPIC")
+		if len(bridgeDir) > 0 { append(job.args, "-I" + bridgeDir) }
+		if len(triple) > 0 and !nativeELFDriverProvidesTarget(o, triple, job.args[0])
+		{ append(job.args, "--target=" + triple) }
+		for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+		append(job.args, "-I" + dirOf(asset.path))
+		append(job.args, job.source)
 		append(job.args, "-o")
 		append(job.args, job.output)
 		printVerbose(o, job.args)
@@ -299,26 +254,6 @@ fn assembleNativeAsset(asset:compiler.AssemblyDirective, triple:string, output:s
 	ret nil
 }
 
-// objectsRequireThreadSanitizer ignores declarations eliminated by codegen.
-fn objectsRequireThreadSanitizer(paths:[]string) bool
-{
-	for path = paths
-	{
-		symbols, ok = objectUndefinedSymbols(path)
-		if !ok
-		{
-			diagnosticMessage("error: could not inspect sanitizer references in " + path)
-			diagnosticExit(1)
-		}
-		for symbol, present = symbols
-		{
-			// objectUndefinedSymbols removes only Darwin’s ABI prefix.
-			if present and syntax.StrHasPrefix(symbol, "__tsan_") { ret true }
-		}
-	}
-	ret false
-}
-
 // objectUndefinedSymbols returns normalised undefined names from a native
 // object. Darwin's leading underscore is removed to match @asm declarations.
 fn objectUndefinedSymbols(path:string) map[string]bool, bool
@@ -344,4 +279,45 @@ fn objectUndefinedSymbols(path:string) map[string]bool, bool
 		if len(symbol) > 0 { out[symbol] = true }
 	}
 	ret out, true
+}
+
+// A nil argument list means that the built-in assembler produced the object.
+fn prepareNativeAssemblyJob(job:NativeCompileJob, asset:compiler.AssemblyDirective, o:BuildOptions, triple:string, assembler:string, tmp:string, seed:int64) error
+{
+	if assembler != ""
+	{
+		e = assembleNativeAsset(asset, triple, job.output, assembler, o.cpu)
+		if e == nil { ret nil }
+		if !tryExternalBuildTool(o, "built-in assembler", e) { ret e }
+	}
+
+	driver = nativeCompiler(o, false)
+	job.args = [driver, "-c"]
+	if usesDirectDarwinLink(o)
+	{
+		version = o.macosVersion
+		if version == "" { version = defaultMacosVersion(triple) }
+		append(job.args, "-arch"); append(job.args, "arm64")
+		append(job.args, "-mmacosx-version-min=" + version)
+	}
+	else if len(triple) > 0 and !nativeELFDriverProvidesTarget(o, triple, driver)
+	{ append(job.args, "--target=" + triple) }
+	for flag = nativeSysrootArguments(o, triple) { append(job.args, flag) }
+	if targetOsName(triple) == "linux" { append(job.args, "-Wa,--noexecstack") }
+	if o.cpu != "generic" { append(job.args, "-mcpu=" + o.cpu) }
+	language = "assembler"
+	if strings.HasSuffix(asset.path, ".S") { language = "assembler-with-cpp" }
+	append(job.args, "-x"); append(job.args, language)
+
+	input = asset.path
+	if asset.captured
+	{
+		owned, e = materializeAssemblyText(asset.capturedText, tmp, seed, job.index)
+		if e != nil { ret error("materialising assembly failed: " + e.str()) }
+		input = owned
+		append(job.args, "-I" + dirOf(asset.path))
+	}
+	append(job.args, input); append(job.args, "-o"); append(job.args, job.output)
+	printVerbose(o, job.args)
+	ret nil
 }
