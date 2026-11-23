@@ -10,6 +10,7 @@ cp "$root/mehc/amd64_operations.meh" "$root/mehc/amd64_local.meh" "$root/mehc/am
 cp "$root/mehc/amd64_scalar_zeroes.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_scalar_frames.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_frame_operands.meh" "$tmp/unit/"
+cp "$root/mehc/amd64_size.meh" "$root/mehc/amd64_stack_traffic.meh" "$tmp/unit/"
 for file in amd64_preserved_homes amd64_promotion; do sed '/^@inc compiler$/d' "$root/mehc/$file.meh" > "$tmp/unit/$file.meh"; done
 cp "$root/tests/toolchain/fixtures/amd64_preserved_homes_unit.meh" "$tmp/unit/"
 {

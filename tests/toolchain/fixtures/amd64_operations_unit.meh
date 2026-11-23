@@ -41,6 +41,7 @@ fn main()
 	compactMoveChecks()
 	compactArithmeticChecks()
 	checkedRegisterChecks()
+	stackTrafficChecks()
 	setByte=operation(amd64.SETcc,amd64.GPR(0,8),nil)
 	requireAMD64(setByte.facts.uses==(1|amd64Flags) and setByte.facts.defines==0 and setByte.facts.clobbers==1,
 		"SETcc reads flags and preserves the upper bytes of the destination")
@@ -330,7 +331,7 @@ fn frameRemovalChecks()
 	f = frameFixture([int64(7)]); append(f.operations,operation(amd64.DIVReg,amd64.GPR(10,64),nil)); frameReturn(f)
 	amd64AnalyseOperations(f); requireAMD64(!amd64TrimFrame(f,new AMD64Promotion),"trapping operations retain their accepted frame layout")
 	f = frameFixture([int64(7)]); append(f.operations,parameterLoad(1,0)); frameReturn(f)
-	amd64AnalyseOperations(f); requireAMD64(amd64TrimFrame(f,new AMD64Promotion) and amd64VerifyStack(f),"unused parameter storage leaves a verified frame pointer")
+	amd64AnalyseOperations(f); requireAMD64(amd64TrimFrame(f,new AMD64Promotion) and amd64VerifyStack(f,false),"unused parameter storage leaves a verified frame pointer")
 	requireAMD64(len(f.operations) == 7 and f.prologueEnd == 3,"parameter home bypass removes its push without removing the frame pointer")
 	for call = [false,true]
 	{
@@ -343,7 +344,7 @@ fn frameRemovalChecks()
 	append(f.operations,operation(amd64.MOVReg,amd64.GPR(0,64),amd64.GPR(6,64)))
 	append(f.operations,operation(amd64.ADDReg,amd64.GPR(0,64),amd64.GPR(7,64))); frameReturn(f)
 	p = new AMD64Promotion; p.homes[1] = 6; p.homes[2] = 7; amd64AnalyseOperations(f)
-	requireAMD64(amd64TrimFrame(f,p) and amd64VerifyStack(f),"parameter copy cycles preserve a valid frame")
+	requireAMD64(amd64TrimFrame(f,p) and amd64VerifyStack(f,false),"parameter copy cycles preserve a valid frame")
 	values = new(map[int64]int64); values[7] = 11; values[6] = 19
 	for position = 3; position < f.prologueEnd; position += 1
 	{
@@ -510,9 +511,9 @@ fn stackProofChecks()
 	allocation = operation(amd64.SUBImm,amd64.GPR(4,64),nil); allocation.instruction.immediate = 16; allocation.instruction.immediateWidth = 8
 	f = new AMD64ScalarFunction; f.stackBytes = 24
 	f.operations = [operation(amd64.PUSH,amd64.GPR(5,64),nil),operation(amd64.MOVReg,amd64.GPR(5,64),amd64.GPR(4,64)),allocation,operation(amd64.CALL,nil,nil),operation(amd64.MOVReg,amd64.GPR(4,64),amd64.GPR(5,64)),operation(amd64.POP,amd64.GPR(5,64),nil),operation(amd64.RET,nil,nil)]
-	amd64AnalyseOperations(f); requireAMD64(amd64VerifyStack(f), "accepted transformed stack remains aligned and bounded")
-	allocation.instruction.immediate = 24; amd64AnalyseOperations(f); requireAMD64(!amd64VerifyStack(f), "transformed frames may not exceed their legacy bound")
-	allocation.instruction.immediate = 8; amd64AnalyseOperations(f); requireAMD64(!amd64VerifyStack(f), "transformed calls must retain ABI stack alignment")
+	amd64AnalyseOperations(f); requireAMD64(amd64VerifyStack(f,false), "accepted transformed stack remains aligned and bounded")
+	allocation.instruction.immediate = 24; amd64AnalyseOperations(f); requireAMD64(!amd64VerifyStack(f,false), "transformed frames may not exceed their legacy bound")
+	allocation.instruction.immediate = 8; amd64AnalyseOperations(f); requireAMD64(!amd64VerifyStack(f,false), "transformed calls must retain ABI stack alignment")
 }
 
 fn temporaryStackChecks()
@@ -756,6 +757,38 @@ fn checkedRegisterChecks()
 		f.operations=[test,zero,boundary]; amd64OptimiseCheckedRegisters(f)
 		requireAMD64(len(f.operations)==3 and amd64Opcode(zero)==amd64.MOVImm,
 			"checked frames preserve incoming flags and private ABI operands")
+	}
+}
+
+fn stackTrafficChecks()
+{
+	a=amd64.GPR(0,64); scratch=amd64.GPR(11,64)
+	entry=labelOperation("entry"); exit=operation(amd64.RET,nil,nil)
+	f=new AMD64ScalarFunction; f.sig=new compiler.FnSig; f.prologueEnd=1
+	for order = [[amd64.PUSH,amd64.POP],[amd64.POP,amd64.PUSH]]
+	{
+		clobber=operation(amd64.MOVImm,a,nil); clobber.instruction.immediate=13
+		f.operations=[entry,operation(order[0],a,nil),operation(order[1],a,nil),clobber,exit]
+		amd64OptimiseStackTraffic(f,false)
+		requireAMD64(len(f.operations)==3,"dead adjacent stack round trip removed")
+	}
+	f.operations=[entry,operation(amd64.POP,a,nil),operation(amd64.PUSH,a,nil),exit]
+	amd64OptimiseStackTraffic(f,true)
+	requireAMD64(len(f.operations)==3 and amd64Opcode(f.operations[1])==amd64.MOVLoad and
+		f.operations[1].instruction.memory.base.number==4,"a live stack reload still produces the value")
+	for needed = [false,true]
+	{
+		save=operation(amd64.PUSH,a,nil); save.referenceSave=true
+		padding=operation(amd64.PUSH,a,nil); padding.purpose=3; padding.region=1
+		pop=operation(amd64.POP,scratch,nil); pop.region=1
+		restore=operation(amd64.POP,a,nil); restore.referenceSave=true
+		call=operation(amd64.CALL,nil,nil); call.region=1; _=amd64SetKnownCall(call,uint64(1)<<7)
+		value=operation(amd64.MOVImm,a,nil); value.instruction.immediate=13
+		if needed { value=operation(amd64.ADDReg,a,scratch) }
+		forgetScratch=operation(amd64.MOVImm,scratch,nil); forgetScratch.instruction.immediate=17
+		f.operations=[entry,save,operation(amd64.MOVReg,amd64.GPR(7,64),a),padding,call,pop,restore,value,forgetScratch,exit]
+		amd64OptimiseStackTraffic(f,false)
+		requireAMD64((len(f.operations)==10)==needed,"a call save and its padding disappear only when dead")
 	}
 }
 
