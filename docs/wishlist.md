@@ -26,9 +26,11 @@ Deferred language, toolchain and compiler ideas.
   assertions; see [source-isolation evidence](../../meh-docs/compiler-status.md).
 - **Complete Ennui integration:** implement startup, ABI and memory handling
   using Ennui's canonical SDK definitions.
-- **Finish WASI support later:** reconcile platform module overrides, missing
-  OS declarations and runtime/frame-pointer capabilities. Keep this outside
-  current native compiler-build acceptance; supply `FileInfo`, `StatInfo`, `Cwd` and a valid frame-pointer capability before hosted WASI acceptance.
+- **Finish WASI support after v1.0.0.** Reconcile platform module overrides,
+  supply `FileInfo`, `StatInfo`, `Cwd` and a valid frame-pointer capability,
+  and validate WASI compiler-rt. Restore the standalone runner, whose
+  straight-line programme currently pulls in native coroutine and scheduler
+  symbols. Milestones through v1.0.0 have no WASI acceptance requirement.
 - **Complete shared ARM64 consumers:** integrate the shared module into `mas`
   and `mob`. Independently validate additional instruction forms; keep
   optimisation, layout and object-format
@@ -54,7 +56,7 @@ Deferred language, toolchain and compiler ideas.
   Clang-style arguments. Preserve independent `--cc`/`--cxx` and `CC`/`CXX`
   selection, compatible wrappers and lazy tool resolution.
 
-- **Extend hosted target acceptance:** rerun Linux runtime-symbol retention and application links with current code, and full Windows/BSD application links and execution with suitable sysroots. Validate WASI compiler-rt and module/runtime capabilities separately.
+- **Extend hosted target acceptance:** rerun Linux runtime-symbol retention and application links with current code, and full Windows/BSD application links and execution with suitable sysroots.
 - **Finish experimental Mach-O linker parity:** cover weak-symbol subtraction, weak TLS, TLS initialiser/pointer sections, personalities, LSDA and unwind ranges crossing atom boundaries against Apple controls.
 - **Extend native outputs beyond Darwin:** integrate ELF/POOKA writers and internal linking incrementally; prove cold/warm, shared/static, installed and self-host behaviour without implicit external build tools.
 

@@ -56,8 +56,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Track remaining production dependencies on `ld.lld`, foreign-language
   compilation and LLVM-backed targets separately from assembly acceptance.
 - Complete Darwin debug companions and in-process freestanding script linking.
-- Restore the standalone WASI executable control. Its straight-line programme
-  currently links against native coroutine and scheduler symbols.
 - Verify self-hosting on macOS and Linux and cross-build and relocate FreeBSD
   archives on ARM64 and AMD64 with external tools blocked. Check relocated
   macOS and Linux archives on both architectures. Cover glibc and musl before
@@ -150,7 +148,7 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Verify isolated installation with freshly matching providers and LLVM absent.
   Keep installed tools and frozen bootstrap artefacts unchanged.
 - Complete Darwin ARM64/Rosetta, Linux amd64, BSD and physical Intel acceptance;
-  keep unavailable hosts outstanding. Verify WASI, Ennui and freestanding
+  keep unavailable hosts outstanding. Verify Ennui and freestanding
   contracts separately, including sanitiser and foreign-library boundaries.
 - Resolve remaining image/profiler failures and INI/OS fixture assumptions.
 
