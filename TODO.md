@@ -58,8 +58,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Complete Darwin debug companions and in-process freestanding script linking.
 - Restore the standalone WASI executable control. Its straight-line programme
   currently links against native coroutine and scheduler symbols.
-- Verify self-hosting and relocated archives with external tools blocked for
-  macOS, Linux and FreeBSD on ARM64 and AMD64. Cover glibc and musl before
+- Verify self-hosting on macOS and Linux and cross-build and relocate FreeBSD
+  archives on ARM64 and AMD64 with external tools blocked. Check relocated
+  macOS and Linux archives on both architectures. Cover glibc and musl before
   publishing compiler sizes.
 - Continue NetBSD and OpenBSD work on a best-effort basis. Native OpenBSD
   linking must retain the platform's ELF and indirect-branch protections.
