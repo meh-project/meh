@@ -429,7 +429,7 @@ run "$work/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id veneer -o 
 	"$work/veneer/program.pook" "$work/veneer/veneer.pook"
 
 # Link an assembly entry through Meh and back out to a second assembly object.
-# Enable the assembler for explicit assets while keeping LLVM codegen blocked.
+# Keep external assembly and LLVM code generation blocked for these builds.
 mkdir "$work/assembly"
 {
 	printf '%s\n' '@asm none/arm64 "entry.S"' '@asm none/arm64 "veneer.S"'
@@ -444,8 +444,6 @@ bootEntry:
 	b mehfn.Entry
 	cas x0, x1, [x2]
 ASM
-rm "$work/deny/bin/clang"
-ln -s "$clang" "$work/deny/bin/clang"
 for format in pooka encl encl3; do
 	build_ennui "$work/assembly/main.meh" --entry bootEntry --cpu cortex-a76 --format "$format" -o "$work/assembly/$format"
 done
@@ -470,12 +468,12 @@ cmp "$work/assembly/declared.pook" "$work/assembly/pooka.pook"
 if "$compiler" build "$work/assembly" --stdlib "$root/stdlib" --cpu generic --override > "$work/reject.log" 2>&1; then
 	echo 'Generic CPU accepted a Cortex-A76 assembly asset' >&2; exit 1
 fi
-grep -F 'instruction requires: lse' "$work/reject.log"
+grep -F 'entry.S:6: arm64: CAS requires FeatureLSE' "$work/reject.log"
 cmp "$work/assembly/declared.pook" "$work/assembly/pooka.pook"
 cp "$work/assembly/pooka.pook" "$work/assembly/saved.pook"
 printf '\tthis_is_not_an_instruction\n' >> "$work/assembly/entry.S"
 if "$compiler" build "$work/assembly/main.meh" --stdlib "$root/stdlib" --target ennui/arm64 --runtime none \
-	--entry bootEntry --format pooka -F -o "$work/assembly/pooka" > "$work/reject.log" 2>&1; then
+	--entry bootEntry --cpu cortex-a76 --format pooka -F -o "$work/assembly/pooka" > "$work/reject.log" 2>&1; then
 	echo 'Invalid POOKA assembly accepted' >&2; exit 1
 fi
 grep -F 'this_is_not_an_instruction' "$work/reject.log"
@@ -541,8 +539,6 @@ if "$compiler" build "$work/qualified/unsupported.meh" --stdlib "$root/stdlib" -
 fi
 grep -F "unsupported.meh:4: unsupported native ARM64 rawAsm instruction 'nop'" "$work/reject.log"
 cmp "$work/assembly/saved.pook" "$work/assembly/pooka.pook"
-rm "$work/deny/bin/clang"
-ln -s blocked "$work/deny/bin/clang"
 
 ruby - "$work/ennui" "$work/globals" "$work/assets" "$work/svc" \
 	"$work/multi" "$work/managed" "$work/veneer" "$work/legacy" "$work/assembly" <<'RUBY_ENCL'
