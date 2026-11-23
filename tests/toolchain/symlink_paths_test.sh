@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: symlink_paths_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-symlink-paths.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-symlink-paths.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Symlink path artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -13,6 +13,8 @@ physical=$(CDPATH= cd -- "$fixture" && pwd -P)
 touch "$fixture/file" "$fixture/actual/up" "$fixture/actual/deep/item"
 ln -s actual/deep "$fixture/alias"
 ln -s "$fixture/alias" "$fixture/absolute"
+ln -s /actual/deep "$fixture/sysroot-absolute"
+ln -s ../../.. "$fixture/sysroot-parent"
 ln -s .. "$fixture/actual/deep/back"
 ln -s missing "$fixture/broken"
 ln -s cycle "$fixture/cycle"
