@@ -1,64 +1,79 @@
 #!/bin/sh
-# Run against a freshly built compiler; bootstrap seeds build stage 2 first.
 set -eu
-export MEH_BACKEND=llvm
+
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mehc=${1:?pass a freshly built compiler}
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-llvm-policy.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-tool-policy.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-export  MEH_CACHE_DIR="$tmp/cache"
-if ! "$mehc" script-lib --help >/dev/null 2>&1; then
-	if ! MEH_CACHE_DIR="$tmp/seed-cache" "$mehc" build "$root/mehc" -o "$tmp/stage2" --force >"$tmp/seed.log" 2>&1; then
-		cat "$tmp/seed.log" >&2
-		exit 1
-	fi
-	mehc="$tmp/stage2"
+export MEH_CACHE_DIR="$tmp/cache" TOOL_LOG="$tmp/tools"
+cp "$root/tests/toolchain/fixtures/amd64_freestanding/"* "$tmp/"
+cp "$tmp/start.S" "$tmp/original.S"
+cp "$tmp/kernel.ld" "$tmp/original.ld"
+printf 'println("tool policy")\n' > "$tmp/wasi.meh"
+
+fail() { echo "tool policy: $*" >&2; cat "$tmp/log" >&2; exit 1; }
+for tool in cc ld selected; do
+	cat > "$tmp/$tool" <<'TOOL'
+#!/bin/sh
+echo "${0##*/}" >> "$TOOL_LOG"
+exit 97
+TOOL
+	chmod +x "$tmp/$tool"
+done
+export CC="$tmp/cc" LD="$tmp/ld" MEH_EXTERNAL_TOOLS=allow
+
+build()
+{
+	"$mehc" build "$tmp/main.meh" --stdlib "$root/stdlib" --target none/amd64 \
+		--freestanding --linker-script "$tmp/kernel.ld" -o "$tmp/kernel" --force "$@" >"$tmp/log" 2>&1
+}
+
+build || fail 'native build failed'
+[ ! -e "$TOOL_LOG" ] || fail 'native build ran a fallback tool'
+if build --cc "$tmp/selected"; then fail 'explicit compiler unexpectedly succeeded'; fi
+[ "$(cat "$TOOL_LOG")" = selected ] || fail 'explicit compiler did not override CC'
+rm "$TOOL_LOG"
+printf '\n.incbin "payload"\n' >> "$tmp/start.S"
+if build; then fail 'assembler fallback unexpectedly succeeded'; fi
+grep -q 'built-in assembler failed' "$tmp/log" || fail 'assembler fallback was not diagnosed'
+[ "$(cat "$TOOL_LOG")" = cc ] || fail 'assembler did not use CC'
+rm "$TOOL_LOG"
+mkdir "$tmp/bin"
+ln -s ../cc "$tmp/bin/cc"
+if (unset CC; PATH="$tmp/bin:$PATH" build); then fail 'default compiler unexpectedly succeeded'; fi
+[ "$(cat "$TOOL_LOG")" = cc ] || fail 'assembler did not use cc when CC was unset'
+rm "$TOOL_LOG"
+if (MEH_EXTERNAL_TOOLS=deny build); then fail 'in-process assembler unexpectedly succeeded'; fi
+[ ! -e "$TOOL_LOG" ] || fail 'in-process assembler ran CC'
+cp "$tmp/original.S" "$tmp/start.S"
+
+{ printf 'MEMORY { ram (rwx) : ORIGIN = 0x200000, LENGTH = 0x100000 }\n'; cat "$tmp/original.ld"; } > "$tmp/kernel.ld"
+if build; then fail 'linker fallback unexpectedly succeeded'; fi
+grep -q 'built-in linker failed' "$tmp/log" || fail 'linker fallback was not diagnosed'
+[ "$(cat "$TOOL_LOG")" = ld ] || fail 'linker fallback did not use LD'
+rm "$TOOL_LOG"
+ln -s ../ld "$tmp/bin/ld"
+if (unset LD; PATH="$tmp/bin:$PATH" build); then fail 'default linker unexpectedly succeeded'; fi
+[ "$(cat "$TOOL_LOG")" = ld ] || fail 'linker fallback did not use ld when LD was unset'
+rm "$TOOL_LOG"
+if build --linker "$tmp/selected"; then fail 'explicit linker unexpectedly succeeded'; fi
+[ "$(cat "$TOOL_LOG")" = selected ] || fail 'explicit linker did not override LD'
+rm "$TOOL_LOG"
+if build --linker mld; then fail 'in-process linker unexpectedly succeeded'; fi
+if (MEH_EXTERNAL_TOOLS=deny build); then fail 'in-process linker unexpectedly succeeded'; fi
+[ ! -e "$TOOL_LOG" ] || fail 'in-process linker ran LD'
+if [ -n "${MEH_TEST_ELF_LINKER:-}" ]; then
+	(LD="$MEH_TEST_ELF_LINKER" build) || fail 'external linker failed to finish the ELF'
+	[ -s "$tmp/kernel.elf" ] || fail 'external linker did not publish an ELF'
 fi
-mkdir -p "$tmp/bin" "$tmp/prefix/bin" "$tmp/source"
-printf 'println("LLVM policy ok")\n' > "$tmp/source/main.meh"
-fail() { echo "llvm_policy_test: $*" >&2; cat "$tmp/log" >&2; exit 1; }
-clang=$(sh "$root/scripts/llvm-tool.sh" clang)
-cxx=$(sh "$root/scripts/llvm-tool.sh" clang++)
-# Forbidden fallback executables fail visibly if any build path executes them.
-for name in cc c++ gcc g++ ar nm llvm-nm strip ld lld; do
-	printf '#!/bin/sh\necho forbidden >> "%s"\nexit 99\n' "$tmp/forbidden" > "$tmp/bin/$name"
-	chmod 755 "$tmp/bin/$name"
-done
-export PATH="$tmp/bin:$PATH"
-# An executable wrapper is accepted regardless of its filename or spaces.
-printf 'clang version 23.1.0\n' > "$tmp/version"
-printf '#!/bin/sh\nif [ "$1" = --version ]; then echo probe >> "%s"; cat "%s"; exit 0; fi\nexec "%s" "$@"\n' "$tmp/probes" "$tmp/version" "$cxx" > "$tmp/bin/Clang wrapper"
-chmod 755 "$tmp/bin/Clang wrapper"
-export CC="$clang" CXX='Clang wrapper'
-"$mehc" build "$tmp/source/main.meh" -o "$tmp/app" --force >"$tmp/log" 2>&1 || fail 'initial build failed'
-[ "$("$tmp/app")" = 'LLVM policy ok' ] || fail 'program output differs'
-[ "$(wc -l < "$tmp/probes" | tr -d ' ')" = 1 ] || fail 'compiler version was probed repeatedly'
-"$mehc" build "$tmp/source/main.meh" -o "$tmp/app" >"$tmp/log" 2>&1 || fail 'cached build failed'
-grep -q 'up to date (cached)' "$tmp/log" || fail 'cache was not reused'
-# Version changes at an unchanged wrapper path also invalidate the cache.
-printf 'clang version 23.1.1\n' > "$tmp/version"
-"$mehc" build "$tmp/source/main.meh" -o "$tmp/app" >"$tmp/log" 2>&1 || fail 'changed version build failed'
-if grep -q 'up to date (cached)' "$tmp/log"; then fail 'changed version reused cache'; fi
-# A changed tool path invalidates the same source/output cache entry.
-CXX="$cxx" "$mehc" build "$tmp/source/main.meh" -o "$tmp/app" >"$tmp/log" 2>&1 || fail 'changed compiler build failed'
-if grep -q 'up to date (cached)' "$tmp/log"; then fail 'changed compiler reused cache'; fi
-printf '#!/bin/sh\necho "gcc version 15"\n' > "$tmp/bin/rejected"
-chmod 755 "$tmp/bin/rejected"
-for bad in "$tmp/bin/rejected" "$tmp/missing"; do
-	if CXX="$bad" "$mehc" build "$tmp/source/main.meh" -o "$tmp/app" >"$tmp/log" 2>&1; then fail 'invalid CXX accepted cached output'; fi
-	grep -q 'missing or rejected clang++' "$tmp/log" || fail 'missing compiler diagnostic'
-done
-if "$mehc" build "$tmp/source/main.meh" --linker="$tmp/bin/lld" -o "$tmp/app" >"$tmp/log" 2>&1; then fail 'generic lld accepted'; fi
-[ ! -e "$tmp/forbidden" ] || fail 'forbidden tool executed'
-# Source checking must remain independent of compiler overrides.
-CXX="$tmp/missing" CC="$tmp/missing" "$mehc" check "$tmp/source/main.meh" >"$tmp/log" 2>&1 || fail 'source check required native tools'
-CXX="$tmp/missing" CC="$tmp/missing" "$mehc" emit-ir "$tmp/source/main.meh" --target=wasm32-unknown-wasi -o "$tmp/source.wasm.ll" --force >"$tmp/log" 2>&1 || fail 'IR emission required native tools or a sysroot'
-# A broken required tool in the selected prefix must fail before reuse.
-printf '#!/bin/sh\necho LLVM\nexit 1\n' > "$tmp/prefix/bin/opt"
-chmod 755 "$tmp/prefix/bin/opt"
-if MEH_LLVM_PREFIX="$tmp/prefix" "$mehc" build "$tmp/source/main.meh" -o "$tmp/app" >"$tmp/log" 2>&1; then fail 'broken opt accepted'; fi
-grep -q 'missing or rejected opt' "$tmp/log" || fail 'missing opt diagnostic'
-"$mehc" doctor >"$tmp/log" 2>&1 || fail 'doctor failed'
-grep -q 'ok: linker ' "$tmp/log" || fail 'doctor output lost when redirected'
-[ ! -e "$tmp/forbidden" ] || fail 'forbidden tool executed'
-echo 'llvm_policy_test: ok'
+
+if (MEH_BACKEND=llvm build); then fail 'obsolete LLVM backend unexpectedly succeeded'; fi
+grep -qi 'llvm' "$tmp/log" || fail 'missing LLVM backend diagnostic'
+if "$mehc" emit-ir "$tmp/wasi.meh" --stdlib "$root/stdlib" -o "$tmp/native.ll" >"$tmp/log" 2>&1; then
+	fail 'native IR unexpectedly emitted'
+fi
+grep -q 'supports WASI targets only' "$tmp/log" || fail 'missing native IR diagnostic'
+"$mehc" emit-ir "$tmp/wasi.meh" --stdlib "$root/stdlib" --target=wasm32-unknown-wasi \
+	-o "$tmp/wasi.ll" >"$tmp/log" 2>&1 || fail 'WASI IR emission failed'
+[ -s "$tmp/wasi.ll" ] && [ ! -e "$TOOL_LOG" ] || fail 'WASI IR emission ran a native tool or produced empty output'
+echo 'native tool policy and WASI IR: ok'

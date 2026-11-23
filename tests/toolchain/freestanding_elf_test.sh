@@ -5,6 +5,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${MEH_COMPILER:-${1:-"$root/mehc/mehc"}}
 tmpd=$(mktemp -d)
 trap 'rm -rf "$tmpd"' EXIT HUP INT TERM
+export MEH_EXTERNAL_TOOLS=deny MEH_CACHE_DIR="$tmpd/cache"
 
 fail()
 {
@@ -33,6 +34,7 @@ find_tool()
 llvm_readelf=$(find_tool llvm-readelf)
 llvm_nm=$(find_tool llvm-nm)
 llvm_objcopy=$(find_tool llvm-objcopy)
+llvm_objdump=$(find_tool llvm-objdump)
 fixture="$root/tests/toolchain/fixtures/freestanding"
 stem="$tmpd/kernel"
 
@@ -82,13 +84,11 @@ minimal="$tmpd/minimal"
 }
 [ -s "$minimal.elf" ] || fail "minimal runtime ELF output missing"
 [ -z "$("$llvm_nm" --undefined-only "$minimal.elf")" ] || fail "minimal runtime ELF has undefined symbols"
-"$compiler" emit-ir "$fixture/kernel_facilities.meh" --stdlib "$root/stdlib" --freestanding \
-	-T none/arm64 --linker-script "$fixture/kernel_minimal.ld" --runtime minimal \
-	-o "$tmpd/facilities.ll" --force >/dev/null 2>&1 || fail "facility IR emission failed"
-grep -q 'dc cvac' "$tmpd/facilities.ll" || fail "cache clean lowering missing"
-grep -q 'mrs \$0, ctr_el0' "$tmpd/facilities.ll" || fail "cache-line discovery lowering missing"
-grep -q 'section ".text.kernel" align 16' "$tmpd/facilities.ll" || fail "function placement lowering missing"
-grep -q 'naked noreturn' "$tmpd/facilities.ll" || fail "naked noreturn lowering missing"
+"$llvm_objdump" -d "$minimal.elf" >"$tmpd/facilities.dis"
+grep -Eiq 'dc[[:space:]]+cvac' "$tmpd/facilities.dis" || fail "cache clean lowering missing"
+grep -Eiq 'mrs[[:space:]].*ctr_el0' "$tmpd/facilities.dis" || fail "cache-line discovery lowering missing"
+grep -Eiq 'msr[[:space:]]+tpidr_el1' "$tmpd/facilities.dis" || fail "system register write missing"
+"$llvm_nm" "$minimal.elf" | grep -Eq '^[[:xdigit:]]*0 [Tt] mehfn\.KernelMain$' || fail "function alignment missing"
 
 "$compiler" build "$fixture/kernel.meh" --stdlib "$root/stdlib" --freestanding \
 	-T none/arm64 --linker-script "$fixture/kernel.ld" --format raw \

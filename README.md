@@ -28,8 +28,8 @@ imports are deprecated and scheduled for removal.
 | WASI | Experimental IR emission. Hosted support is deferred until after v1.0.0. |
 | Ennui and freestanding ARM64 and AMD64 | Ennui uses native POOKA/ENCL output by default. Runtime-free ARM64 and AMD64 kernels use native code generation. |
 
-Linux and macOS are the primary native platforms. OpenBSD awaits usable
-contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
+Linux, macOS and FreeBSD are the primary native platforms. NetBSD and OpenBSD
+are best effort. Windows and embedded devices
 remain future wishes. Practical WASM execution/embedding is a goal.
 
 ## Build and install
@@ -57,16 +57,18 @@ runtime/standard-library caches, including their separate build records. It
 keeps existing programme outputs, installed providers, downloaded modules and
 tools, and unrelated project build entries.
 
-For a fresh bootstrap, follow [meh-bootstrap](../meh-bootstrap/README.md).
+If you have no working compiler, start with a compatible release binary.
 See the retained [quickstart](docs/getting-started.md) and authoritative
 [installation guide](docs/installation.md) for prerequisites, prefixes,
 `PATH`, cross-compilation and package removal.
 
 ## Distribution
 
-`MEH_BACKEND=llvm` explicitly selects LLVM. Supported native macOS, Linux
-and FreeBSD hosted builds use Meh's in-process assembler and linker by default. Use
-`--linker` to select a compatible external linker.
+LLVM code generation and `emit-ir` are reserved for experimental WASI builds.
+Supported native builds use Meh's in-process assembler and linker by default.
+External fallback uses `CC` or `cc` and `LD` or the platform's default linker.
+Use `--cc` or `--linker` to select tools explicitly, or set
+`MEH_EXTERNAL_TOOLS=deny` to require in-process build tools for native targets.
 Release builds omit local symbols from Darwin and ELF shared libraries. Use
 `--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin
 `mld`. POOKA objects retain relocation symbols through linking. Their final ENCL
@@ -104,7 +106,7 @@ See [memory tracing](docs/memory-tracing.md) for commands, controls and coverage
 
 Keep related repositories as siblings for the documentation links above:
 
-- [meh-bootstrap](../meh-bootstrap/README.md): previous compiler snapshots needed to build this project from scratch; `MEH_BOOTSTRAP_ROOT` selects another checkout.
+- [meh-bootstrap](../meh-bootstrap/README.md) archives earlier compiler snapshots.
 - [meh-docs](../meh-docs/README.md): language documentation, component guides, reference, current findings and changelogs. The wishlist and implementation TODOs stay here.
 - [meh-bench](../meh-bench/README.md): benchmark scripts, programs and retained measurements; set `MEH_BENCH_ROOT` elsewhere.
 - [meh-tests](../meh-tests/README.md): larger test suites, including crypto/security, fuzz, network and guest acceptance; set `MEH_TEST_ROOT` elsewhere and `MEH_COMPILER_ROOT` when needed.

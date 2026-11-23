@@ -10,12 +10,7 @@ mehc build
 mehc install
 ```
 
-For a fresh native bootstrap, run these from the compiler checkout:
-
-```sh
-../meh-bootstrap/start.sh
-../meh-bootstrap/mehc install
-```
+If you have no working compiler, start with a compatible release binary.
 
 Add the installed `bin` directory to `PATH` (normally `$HOME/.local/meh/bin`
 for a regular user). Create and run a programme:

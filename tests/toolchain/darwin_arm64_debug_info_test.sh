@@ -40,11 +40,11 @@ imported_line=$(awk '/ret value \+ 1/ { print NR; exit }' "$fixture/helpers.meh"
 	exit 1
 }
 
-for backend in darwin-arm64 llvm; do
+for backend in darwin-arm64; do
 	executable="$tmp/$backend"
 	set --
 	if [ "$backend" = darwin-arm64 ] && [ -n "$linker" ]; then set -- --linker "$linker"; fi
-	if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/cache-$backend" \
+	if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-$backend" \
 		"$timeout" -k 5 90 "$compiler" build "$fixture/main.meh" --stdlib "$stdlib" \
 		--static-runtime --static-stdlib --runtime full --debug-info --emit-asm --force "$@" -o "$executable" \
 		> "$tmp/$backend.build.log" 2>&1; then
@@ -63,12 +63,6 @@ for backend in darwin-arm64 llvm; do
 		exit 1
 	fi
 done
-cmp -s "$tmp/darwin-arm64.stdout" "$tmp/llvm.stdout" || {
-	echo 'darwin_arm64_debug_info_test: direct and LLVM stdout differs' >&2; exit 1;
-}
-cmp -s "$tmp/darwin-arm64.stderr" "$tmp/llvm.stderr" || {
-	echo 'darwin_arm64_debug_info_test: direct and LLVM stderr differs' >&2; exit 1;
-}
 
 check_native_debug()
 {
@@ -118,8 +112,8 @@ check_lldb()
 
 check_lldb "$tmp/lldb.log"
 
-# A warm-cache build must recreate debug companion artifacts if they were removed.
-for backend in darwin-arm64 llvm; do
+# Rebuilding with cached providers must recreate a removed debug companion.
+for backend in darwin-arm64; do
 	executable="$tmp/$backend"
 	dsym="$executable.dSYM"
 	if [ ! -d "$dsym" ]; then
@@ -130,9 +124,9 @@ for backend in darwin-arm64 llvm; do
 	rm -rf "$dsym"
 	set --
 	if [ "$backend" = darwin-arm64 ] && [ -n "$linker" ]; then set -- --linker "$linker"; fi
-	if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/cache-$backend" \
+	if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-$backend" \
 		"$timeout" -k 5 90 "$compiler" build "$fixture/main.meh" --stdlib "$stdlib" \
-		--static-runtime --static-stdlib --runtime full --debug-info --emit-asm "$@" -o "$executable" \
+		--static-runtime --static-stdlib --runtime full --debug-info --emit-asm --force "$@" -o "$executable" \
 		> "$tmp/$backend.warm.build.log" 2>&1; then
 		cat "$tmp/$backend.warm.build.log" >&2
 		echo "darwin_arm64_debug_info_test: warm $backend debug build failed or timed out" >&2
@@ -161,8 +155,7 @@ done
 check_native_debug
 check_lldb "$tmp/warm.lldb.log"
 
-# An explicitly selected C compiler may emit DWARF too. Its object must remain
-# accessible until dsymutil has copied its source rows into the final bundle.
+# Keep the foreign C object available until the debug bundle has its source rows.
 mkdir "$tmp/foreign" "$tmp/compiler tools"
 cat > "$tmp/foreign/main.meh" <<'MEH'
 extern fn foreignDebug(value:int64) int64
@@ -175,7 +168,7 @@ int64_t foreignDebug(int64_t value) { return value + 1; }
 C
 cat > "$tmp/compiler tools/cc" <<'SH'
 #!/bin/sh
-exec /usr/bin/clang -gdwarf-4 "$@"
+exec "${CC:-cc}" -gdwarf-4 "$@"
 SH
 chmod +x "$tmp/compiler tools/cc"
 if ! MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache-darwin-arm64" \
@@ -190,4 +183,4 @@ fi
 /usr/bin/codesign --verify --strict "$tmp/foreign-debug"
 "$timeout" -k 2 10 "$tmp/foreign-debug"
 
-echo 'darwin_arm64_debug_info_test: typed and verified line data, source breakpoints, imported-file backtraces, foreign C debug rows and warm-cache dSYM regeneration pass; LLVM output matches'
+echo 'darwin_arm64_debug_info_test: verified line data, source breakpoints, imported-file backtraces, foreign C debug rows and dSYM regeneration pass'

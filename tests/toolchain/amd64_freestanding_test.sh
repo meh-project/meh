@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
 linker=${AMD64_FREESTANDING_LD:-}
-clang=${AMD64_FREESTANDING_CC:-/usr/bin/clang}
+cc=${AMD64_FREESTANDING_CC:-${CC:-cc}}
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-freestanding.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Freestanding artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
@@ -19,9 +19,10 @@ DENY
 chmod +x "$work/deny/bin/blocked"
 for tool in opt llc llvm-as llvm-link llvm-readelf llvm-nm; do ln -s blocked "$work/deny/bin/$tool"; done
 export AMD64_FREESTANDING_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
+if [ -z "$linker" ] || [ "$linker" = mld ]; then export MEH_EXTERNAL_TOOLS=deny; fi
 build() {
  if [ -n "$linker" ]; then set -- --linker "$linker" "$@"; fi
- env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"
+ env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$cc" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"
 }
 execute() {
  result=0

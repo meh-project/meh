@@ -8,7 +8,7 @@
 #
 # Requirements:
 #   - a mehc binary (mehc/mehc) and an llc from the LLVM toolchain
-#   - Clang, wasm-ld and an explicit WASI_SYSROOT containing wasi-libc
+#   - a WASI-capable CC and LD and a WASI_SYSROOT containing wasi-libc
 #   - node >= 20 (node:wasi preview1)
 #
 # Usage:
@@ -22,10 +22,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 : "${WASI_SYSROOT:?set WASI_SYSROOT to a WASI SDK sysroot}"
 [ -d "$WASI_SYSROOT/lib" ] || { echo "error: WASI_SYSROOT lacks target libraries" >&2; exit 1; }
 LLC=$(sh "$ROOT/scripts/llvm-tool.sh" llc "" wasm32-wasi)
-CLANG=$(sh "$ROOT/scripts/llvm-tool.sh" clang "${CC:-}" wasm32-wasi)
-LLD=$(sh "$ROOT/scripts/llvm-tool.sh" wasm-ld "" wasm32-wasi)
-builtins=$("$CLANG" --target=wasm32-wasi --sysroot="$WASI_SYSROOT" -print-libgcc-file-name)
-[ -f "$builtins" ] || { echo "error: missing wasm32-wasi compiler-rt library '$builtins'; select LLVM with WASI compiler-rt using MEH_LLVM_PREFIX/CC and set WASI_SYSROOT" >&2; exit 1; }
+WASI_CC=${CC:-cc}
+WASI_LD=${LD:-}
+[ -n "$WASI_LD" ] || WASI_LD=$(sh "$ROOT/scripts/llvm-tool.sh" wasm-ld "" wasm32-wasi)
+builtins=$("$WASI_CC" --target=wasm32-wasi --sysroot="$WASI_SYSROOT" -print-libgcc-file-name)
+[ -f "$builtins" ] || { echo "error: missing wasm32-wasi compiler builtins '$builtins'; select a WASI-capable CC and set WASI_SYSROOT" >&2; exit 1; }
 
 [ $# -ge 1 ] || { echo "usage: $0 <prog.meh> [--run]" >&2; exit 1; }
 SRC="$1"
@@ -40,9 +41,9 @@ mkdir -p "$OUT_DIR"
 # allocator and direct WASI syscall bridges; the native C++ runtime owns
 # threads, signals, mmap and context switching and must not be linked into a
 # browser/WASI module.
-"$CLANG" --target=wasm32-wasi -c \
+"$WASI_CC" --target=wasm32-wasi -c \
 	"$ROOT/stdlib/runtime/asm/wasm_alloc_wasm32.s" -o "$OUT_DIR/wasm_alloc.o"
-"$CLANG" --target=wasm32-wasi -c \
+"$WASI_CC" --target=wasm32-wasi -c \
 	"$ROOT/stdlib/runtime/asm/wasm_wasi.s" -o "$OUT_DIR/wasm_wasi.o"
 
 # The program: mehc emits LLVM IR text, llc lowers it to a wasm object.
@@ -52,7 +53,7 @@ mkdir -p "$OUT_DIR"
 # Link against wasi-libc for the small stdio bridge; export main so crt1's _start can reach it.
 # (mehc emits main, but crt1 references it weakly, so without --export=main the
 # linker drops it.)
-"$CLANG" --target=wasm32-wasi --sysroot="$WASI_SYSROOT" -fuse-ld="$LLD" "$OUT_DIR/$STEM.o" "$OUT_DIR/wasm_alloc.o" "$OUT_DIR/wasm_wasi.o" \
+"$WASI_CC" --target=wasm32-wasi --sysroot="$WASI_SYSROOT" -fuse-ld="$WASI_LD" "$OUT_DIR/$STEM.o" "$OUT_DIR/wasm_alloc.o" "$OUT_DIR/wasm_wasi.o" \
 	-o "$OUT_DIR/$STEM.wasm" -O2 -Wl,--export=main
 
 echo "built $OUT_DIR/$STEM.wasm"

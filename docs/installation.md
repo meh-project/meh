@@ -8,15 +8,12 @@ their matching standard library and shared Meh libraries.
 
 ## Source checkout
 
-Bootstrapping stage 1 from C++ requires CMake 3.20 or newer, LLVM 23.1 or newer with Clang and LLD,
-OpenSSL and zlib development files. Clang must support C++26. macOS builds
+Building from source requires a compatible native `mehc`. macOS builds
 target macOS 15.0 or newer on ARM64 and Intel; `--macos-version` can select a
 newer deployment target. External Darwin/ARM64 links resolve Apple ld directly from the selected
 developer tools. Homebrew `lld` supplies an optional alternative.
-`opt` and `llc` are used by the LLVM path, and `llvm-strip` by LLVM-backend
-stripping. On macOS ARM64 and AMD64, supported pure native builds assemble
-Meh and standalone assembly assets in process. Builds with an existing native
-Darwin/ARM64 compiler do not require an external LLVM installation. SDK and
+On macOS ARM64 and AMD64, supported pure native builds assemble
+Meh and standalone assembly assets in process. SDK and
 Apple-utility discovery uses native filesystem/metadata readers, honouring
 `DEVELOPER_DIR`, `TOOLCHAINS` and `SDKROOT` without running `xcrun`,
 `xcode-select` or `plutil`. Explicit `--sysroot` takes precedence over `SDKROOT`.
@@ -43,10 +40,8 @@ require `codesign` nor include its identity in their cache keys.
 Native AMD64 executables and dylibs also support compact unwind and DWARF
 frames. On both architectures, pure Meh builds using `--runtime none` can
 link and sign with the Meh compiler and macOS SDK data.
-Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
-external selections; linker selection under `MEH_BACKEND=llvm` also remains
-external. Native mixed builds can use Apple Clang or Homebrew Clang on macOS
-and GCC or Clang on Linux.
+Other linker names and explicit paths, including `--linker=/path/to/mld`,
+select external tools.
 Code generation defaults to native on macOS, Linux, FreeBSD and NetBSD for
 ARM64 and AMD64, and on ARM64 Ennui.
 Hosted native builds on Linux, FreeBSD and NetBSD ARM64 and AMD64 assemble assets
@@ -61,51 +56,19 @@ use the compiler executable's ELF interpreter to select libc.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and
 zero-fill storage. On Linux ARM64, `--runtime none --linker=mld` also supports
-standalone assembly inputs in stripped executables.
-Cross-builds need matching target sysroots. Select `MEH_BACKEND=llvm` explicitly
-for code generation through LLVM, including when a requested option is
-unavailable on the native backend. The stage-1 bootstrap uses `llvm-mc`.
-Stage 2 uses its `object` and `ar` modules
-for symbol inspection and archives. The stage-1 bootstrap also needs
-`llvm-nm` and `llvm-ar`; the legacy runtime archive script needs `llvm-ar`.
-Bootstrap Apple debug bundles use LLVM `dsymutil`.
-
-Set `MEH_LLVM_PREFIX` to an LLVM installation when needed. `--cc` and `--cxx`
-select C/Objective-C and C++/Objective-C++ compilers, overriding `CC`/`CXX`.
-Native builds use `cc` from PATH by default for local macOS and Linux targets.
-If you leave the C++ driver unset, native builds use the chosen C driver's
-C++ frontend and link the platform C++ standard library. Selected drivers
-must accept the required target, SDK or sysroot, and compile arguments.
-Explicit tool choices never fall back.
+standalone assembly inputs in stripped executables by default.
+Cross-builds need matching target sysroots. LLVM code generation and
+`mehc emit-ir` are reserved for experimental WASI builds.
 Run `mehc doctor` after building to inspect resolved paths and versions.
 See [toolchain prerequisites](#toolchain-prerequisites) and [cross builds](#cross-builds).
 
-Frozen bootstrap generations and their required stdlibs live under
-[`../meh-bootstrap/`](../../meh-bootstrap/README.md). An existing working compiler can build
-and install the checkout directly:
+A compatible release binary or working compiler can build and install the
+checkout directly:
 
 ```sh
 mehc install
 ```
 
-For a fresh bootstrap without an installed compiler:
-
-```sh
-../meh-bootstrap/start.sh
-../meh-bootstrap/mehc install
-```
-
-On macOS, add `--macos-version 15.0` when building with a frozen or older
-compiler, including an older installed compiler. Their defaults predate the
-current minimum and must be selected explicitly.
-
-The no-argument script builds only frozen generations, leaves the latest at
-`../meh-bootstrap/mehc` and keeps intermediate products in `../meh-bootstrap/build/`. It never
-installs or builds live root sources. See [snapshot provenance](../../meh-bootstrap/SNAPSHOT.md)
-and the [backend guide](../../meh-docs/darwin-arm64-backend.md).
-
-Set `MEH_BOOTSTRAP_ROOT` for a non-sibling checkout. Set `MEH_PREFIX` to choose the installation prefix. LLVM's installation
-directory is used for build tools only; it is not an installation destination.
 For a regular user, an unset compiler prefix is `$HOME/.local/meh`; a root
 install defaults to `/usr/local/meh`. Set `MEH_PREFIX` to an exact alternative Meh
 root, such as `/opt/meh`.
@@ -232,29 +195,23 @@ runtime or standard-library bindings can require different generated code.
 
 ## Toolchain prerequisites
 
-- **Linux**: install the target development libraries. Install GCC or Clang
-  and a compatible linker for mixed and fully static system builds. Install
-  LLVM and LLD for the LLVM backend or stage-1 bootstrap.
-- **macOS**: install Apple's command-line tools for native builds.
-  Install Homebrew `llvm` and optionally `lld` for the LLVM backend, bootstrap
-  or explicit LLD builds. LLD may be packaged separately from LLVM.
+- **Linux** uses the target development libraries. Mixed builds and fully
+  static system links can also require a compatible C driver and linker.
+- **macOS** uses the SDK from Apple's command-line tools or Xcode.
 - **FreeBSD**: use the matching 15.1 system files and development libraries.
-  Install LLVM and LLD for explicit LLVM and external LLD builds.
 - **NetBSD**: use the matching 11.1 system files and development libraries.
-  Install LLVM and LLD for explicit LLVM and external LLD builds.
-- **OpenBSD**: use LLVM, LLD and the target development libraries.
 
 `--cc NAME` and `--cxx NAME` select the C/Objective-C and C++/Objective-C++
 compilers and override `CC` and `CXX`. Names resolve through `PATH`; executable
 paths, including paths containing spaces, are accepted as one argument.
-On local native macOS and Linux targets the default driver is `cc`. You can
-use `CXX` to select a separate C++ driver. Cross-builds require a driver and
-sysroot compatible with the target. The LLVM backend selects its own IR
-compiler and link driver.
+The C driver defaults to `cc`. When no C++ driver is selected, the compiler
+uses the chosen C driver's C++ frontend and links the platform C++ standard
+library. Cross-builds require a compatible driver and sysroot when using
+external tools.
 
 | Target format | External linker |
 |---|---|
-| ELF (Linux/BSD) | System driver's linker or `ld.lld` |
+| ELF (Linux/BSD) | `ld` or the system driver's linker |
 | Mach-O (macOS) | Apple `/usr/bin/ld` on macOS; `ld64.lld` on other hosts |
 | COFF (Windows) | `lld-link` |
 | WebAssembly | `wasm-ld` |
@@ -264,7 +221,11 @@ compatible executable wrappers without filename or version-brand requirements.
 The in-process linker is the default for supported hosted macOS, Linux,
 FreeBSD and NetBSD ARM64 and AMD64 builds. It accepts objects from the configured
 foreign compiler. The bare `--linker=mld` selector requests it explicitly.
-Fully static system links and LLVM builds use external tools by default.
+If the built-in linker or assembler cannot handle an input, the compiler
+tries the external linker selected by `LD` or the platform default, or an
+external assembler through `CC` or `cc`. Fully static system links can
+require external tools. Set `MEH_EXTERNAL_TOOLS=deny` to require in-process
+build tools for native targets.
 An explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External
@@ -272,13 +233,13 @@ linker paths are passed explicitly to the link driver; a failed selection never
 falls back.
 Musl and toolchain plugins supply headers, CRT objects and libraries, while
 the selected tools perform compilation and linking. Use `--sysroot` to specify
-those target libraries explicitly. Mixed Linux builds can use GCC or Clang
-with a matching target sysroot.
+those target libraries explicitly.
 Missing tools are diagnosed before build-cache reuse, and selected tool paths
 and executable contents contribute to cache fingerprints. `mehc check` stays independent
 of native build tools. `mehc doctor` reports resolved tool paths and versions.
 
-The standalone `scripts/wasm-build.sh` uses Clang and `wasm-ld` and requires
+The standalone `scripts/wasm-build.sh` uses a WASI-capable `CC` or `cc`,
+LLVM's `llc` and `LD` or `wasm-ld`. It requires
 `WASI_SYSROOT` to point to a WASI SDK sysroot containing wasi-libc. SDK discovery,
 general shell utilities and signing tools remain platform tools.
 

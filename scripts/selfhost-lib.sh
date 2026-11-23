@@ -50,7 +50,6 @@ selfhost_verify() (
 	work=$3
 	mkdir -p "$work" || exit 1
 	started=$(date +%s)
-	version=$("$builder" version 2>/dev/null || "$builder" --version 2>/dev/null || true)
 	for stage in first second third; do
 		stage_started=$(date +%s)
 		echo "==> self-host $stage build (log: $work/$stage.log)"
@@ -62,14 +61,8 @@ selfhost_verify() (
 			active_cache=$work/build-cache
 			mv "$work/$stage-cache" "$active_cache" || exit 1
 		fi
-		# Only the frozen C++ seed uses the source runtime.
-		case "$stage:$version" in
-		first:meh\ *) runtime=${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp ;;
-		*) runtime= ;;
-		esac
 		if ! (
 			unset MEH_RUNTIME MEH_RUNTIME_LIB
-			if [ -n "$runtime" ]; then export MEH_RUNTIME=$runtime; fi
 			set --
 			if [ "${MEH_SELFHOST_STATIC:-0}" = 1 ]; then set -- --static-runtime --static-stdlib; fi
 			if [ -n "${MEH_SELFHOST_CPU:-}" ]; then set -- "$@" "--cpu=$MEH_SELFHOST_CPU"; fi

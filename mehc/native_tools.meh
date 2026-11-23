@@ -4,6 +4,35 @@
 @inc appletools
 @inc compiler
 
+fn externalBuildToolsAllowed(target:string) bool
+{
+	value, _ = os.Getenv("MEH_EXTERNAL_TOOLS")
+	ret value != "deny" or targetOsName(target) == "wasi" or (currentBuildTools != nil and currentBuildTools.wasi)
+}
+
+fn requireExternalBuildTool(name:string, target:string)
+{
+	if externalBuildToolsAllowed(target) { ret }
+	diagnosticMessage("error: external build tool '" + name + "' is disabled for target '" + target + "' by MEH_EXTERNAL_TOOLS=deny")
+	diagnosticExit(1)
+}
+
+fn tryExternalBuildTool(o:BuildOptions, builtIn:string, reason:error) bool
+{
+	if !externalBuildToolsAllowed(selectedTarget(o)) { ret false }
+	if currentBuildTools != nil { currentBuildTools.complete = false }
+	diagnosticMessage("warning: " + builtIn + " failed, trying an external tool: " + reason.str())
+	ret true
+}
+
+fn tryExternalLinker(o:BuildOptions, reason:error) bool
+{
+	if o.linker != "" or !tryExternalBuildTool(o, "built-in linker", reason) { ret false }
+	o.nativeDefaultLink = false
+	o.linuxHostedRecipe = nil
+	ret true
+}
+
 // requiredExecutable resolves one argv element, preserving spaces and wrapper
 // names. Compatibility is checked by the actual compile or link operation;
 // version output is not a capability protocol.
@@ -11,6 +40,7 @@ fn requiredExecutable(name:string, override:string, target:string) string
 {
 	selected = override
 	if len(selected) == 0 { selected = name }
+	requireExternalBuildTool(selected, target)
 	path = selected
 	if !strings.Contains(selected, "/") { path = findPathTool(selected) }
 	if len(path) == 0 or !os.IsExecutable(path)
@@ -47,8 +77,7 @@ fn nativeHostedARM64Tools(o:BuildOptions,triple:string) bool
 	ret isARM64ELFBackend(o) and arm64ELFProcessTarget(triple) and targetOsName(triple)=="linux" and nativeMehTarget(triple)
 }
 
-// A platform driver or an explicitly selected GNU cross driver has a
-// target of its own. Clang cross drivers still receive the requested triple.
+// A platform driver or a target-prefixed cross driver already has a target.
 fn nativeELFDriverProvidesTarget(o:BuildOptions,triple:string,driver:string) bool
 {
 	if nativeHostedAMD64Tools(o,triple) or nativeHostedARM64Tools(o,triple) or nativeARM64HostBlock(o,triple) { ret true }
@@ -59,7 +88,6 @@ fn nativeELFDriverProvidesTarget(o:BuildOptions,triple:string,driver:string) boo
 	else { ret false }
 	name=os.Base(driver)
 	ret strings.HasPrefix(name,arch+"-") and strings.Contains(name,"-linux-") and
-		(strings.HasSuffix(name,"-gcc") or strings.HasSuffix(name,"-g++")) and
 		strings.Contains(name,"-musl")==strings.Contains(triple,"-musl")
 }
 
@@ -74,36 +102,26 @@ fn configuredCxx(o:BuildOptions) string
 // driver adds the target's C++ standard library explicitly.
 fn nativeCppThroughCC(o:BuildOptions) bool
 {
-	ret configuredCxx(o)=="" and (isAMD64NativeBackend(o) or isARM64ELFBackend(o) or isDarwinArm64Backend(o))
+	ret configuredCxx(o) == ""
 }
 
 fn nativeCompiler(o:BuildOptions, cpp:bool) string
 {
 	if cpp and nativeCppThroughCC(o) { cpp=false }
-	name = "clang"
+	name = "cc"
 	override = o.cc
-	if cpp { name = "clang++"; override = configuredCxx(o) }
+	if cpp { name = "c++"; override = configuredCxx(o) }
 	else if override=="" { override, _ = os.Getenv("CC") }
-	if len(override)==0 and (nativeHostedAMD64Tools(o,selectedTarget(o)) or nativeHostedARM64Tools(o,selectedTarget(o)) or
-		(isAppleHost() and isAppleTarget(selectedTarget(o))))
-	{
-		override="cc"
-		if cpp { override="c++" }
-	}
-	if len(override) == 0
-	{
-		if isAppleHost() { ret appleUtility(name, o) }
-		else { override = llvmToolPath(name) }
-	}
 	path = requiredExecutable(name, override, selectedTarget(o))
-	if isAppleHost() { path = resolveAppleCompilerLauncher(path, selectedTarget(o)) }
+	if isAppleHost() { path = resolveAppleToolLauncher(path, os.Base(path), "compiler", selectedTarget(o)) }
 	ret path
 }
 
 fn nativeCppDriverLibrary(o:BuildOptions, needsCpp:bool) string
 {
 	if !needsCpp or !nativeCppThroughCC(o) { ret "" }
-	if isAppleTarget(selectedTarget(o)) { ret "-lc++" }
+	platform = targetOsName(selectedTarget(o))
+	if platform == "darwin" or platform == "freebsd" or platform == "openbsd" { ret "-lc++" }
 	ret "-lstdc++"
 }
 
@@ -111,7 +129,7 @@ fn nativeCppDriverLibrary(o:BuildOptions, needsCpp:bool) string
 // selected tool's original argv[0], including paths containing shell quotes.
 fn hostedLinkerPrefix(o:BuildOptions,tmp:string,driverDefault:bool) string,error
 {
-	if driverDefault and o.linker=="" { ret "",nil }
+	if driverDefault and configuredLinker(o.linker) == "" { ret "",nil }
 	tool=requiredLinker(selectedTarget(o),o.linker)
 	directory=tmp+"/link-tools"
 	e=os.Mkdirall(directory,0o755); if e!=nil { ret "",e }
@@ -121,15 +139,6 @@ fn hostedLinkerPrefix(o:BuildOptions,tmp:string,driverDefault:bool) string,error
 	ret directory,nil
 }
 
-fn resolveAppleCompilerLauncher(path:string, triple:string) string
-{
-	name = os.Base(path)
-	for candidate = ["clang", "clang++", "cc", "c++", "gcc", "g++"]
-	{
-		if name == candidate { ret resolveAppleToolLauncher(path, name, "compiler", triple) }
-	}
-	ret path
-}
 
 // Native Clang uses -isysroot for Darwin SDK headers and frameworks. In
 // particular, it takes precedence over a compiler's built-in SDK setting.
@@ -230,6 +239,7 @@ fn executableContentHash(path:string) string, error
 
 fn internalHostedAssembler(o:BuildOptions) string
 {
+	if o.cc != "" { ret "" }
 	if isAMD64NativeBackend(o) { ret "amd64" }
 	if isDarwinArm64Backend(o) or isARM64ELFBackend(o) { ret "arm64" }
 	ret ""
@@ -239,9 +249,9 @@ fn nativeCompilerIdentity(o:BuildOptions) string
 {
 	if isDarwinArm64ObjectOnly(o) { ret "" }
 	identity = ""
-	if o.nativeC or len(o.libraryNativeSources) > 0 { identity += cacheField("c") + executableIdentity(nativeCompiler(o, false)) }
-	if o.nativeCpp { identity += cacheField("c++") + executableIdentity(nativeCompiler(o, true)) }
 	builtIn = internalHostedAssembler(o)
+	if o.nativeC or len(o.libraryNativeSources) > 0 or (o.nativeAsm and builtIn == "") { identity += cacheField("c") + executableIdentity(nativeCompiler(o, false)) }
+	if o.nativeCpp { identity += cacheField("c++") + executableIdentity(nativeCompiler(o, true)) }
 	if o.nativeAsm and builtIn != "" { identity += cacheField("builtin-assembler-v2") + cacheField(builtIn) }
 	ret identity
 }

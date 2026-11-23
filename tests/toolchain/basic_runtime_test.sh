@@ -25,13 +25,7 @@ llvm_nm=$(find_tool)
 fixture="$root/tests/toolchain/fixtures/freestanding/basic_aggregates.meh"
 linker_script="$root/tests/toolchain/fixtures/freestanding/kernel.ld"
 
-MEH_CACHE_DIR="$tmpd/cache" "$compiler" emit-ir "$fixture" --stdlib "$root/stdlib" \
-	--freestanding -T none/arm64 --runtime basic --linker-script "$linker_script" \
-	-o "$tmpd/basic.ll" --force >/dev/null || fail "could not emit basic runtime IR"
-if grep -q 'runtimeRawAlloc\|__meh_heap_' "$tmpd/basic.ll"; then
-	fail "basic aggregate IR depends on the heap"
-fi
-
+export MEH_EXTERNAL_TOOLS=deny
 MEH_CACHE_DIR="$tmpd/build-cache" "$compiler" build "$fixture" --stdlib "$root/stdlib" \
 	--freestanding -T none/arm64 --runtime basic --linker-script "$linker_script" \
 	-o "$tmpd/basic" --force >/dev/null || fail "could not link basic runtime fixture"
