@@ -28,6 +28,10 @@ cat >"$tmp/fake-mehc" <<'SH'
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >>"$PACKAGE_TEST_LOG"
+if [ "${PACKAGE_TEST_CHECK_DRIVER:-}" = 1 ]; then
+	[ "$(cat "$(dirname "$0")/../lib/libmeh_runtime.dylib")" = 'driver runtime' ]
+	[ "$(cat "$(dirname "$0")/../lib/libmeh_std.dylib")" = 'driver standard library' ]
+fi
 printf 'cross target output\n' >"$PACKAGE_TEST_ROOT/mehc/mehc"
 if [ "${PACKAGE_TEST_TOOL_FAIL:-}" = 1 ] && [ "$*" = 'tool install toolchain.freebsd-arm64' ]; then exit 23; fi
 case " $* " in
@@ -56,6 +60,8 @@ printf 'standard library image for %s\n' "$target" >"$images/libmeh_std.$ext"
 SH
 chmod +x "$tmp/fake-mehc" "$fixture/package"
 cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
+printf 'driver runtime\n' >"$fixture/mehc/libmeh_runtime.dylib"
+printf 'driver standard library\n' >"$fixture/mehc/libmeh_std.dylib"
 
 # Old flat outputs and diagnostic outputs may remain after earlier builds.
 stale=$fixture/build/darwin-arm64-old
@@ -63,7 +69,7 @@ mkdir -p "$stale" "$stale/full"
 printf 'stale runtime\n' >"$stale/libmeh_runtime.dylib"
 printf 'diagnostic runtime\n' >"$stale/full/libmeh_runtime_full.dylib"
 
-MEH_BACKEND= MEH_AMD64_CALLABLE_ABI= PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none \
+MEH_BACKEND= MEH_AMD64_CALLABLE_ABI= PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none PACKAGE_TEST_CHECK_DRIVER=1 \
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
 
 [ "$(grep -c '^package ' "$log")" = 6 ] || fail "script did not invoke exactly six builds"
@@ -75,8 +81,8 @@ for target in darwin/arm64 darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 
 do
 	invocation="package $fixture -T $target --force --stdlib $fixture/stdlib"
 	case $target in
-	freebsd/arm64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-arm64@15.1 --linker ld.lld" ;;
-	freebsd/x86_64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-amd64@15.1 --linker ld.lld" ;;
+	freebsd/arm64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-arm64@15.1" ;;
+	freebsd/x86_64) invocation="$invocation --sysroot $sysroots/toolchain.freebsd-amd64@15.1" ;;
 	esac
 	grep -Fx "$invocation" "$log" >/dev/null || fail "missing canonical $target invocation"
 done
