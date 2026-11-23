@@ -16,19 +16,23 @@ export MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_CALLABLE_ABI=closed MEH_EXTERNAL_TOOL
 		printf '\tvalue%s:int64 = %s\n' "$index" "$index"
 		index=$((index+1))
 	done
-	printf '\tvalue29 += value28\n\tret value29\n}\n'
-} > "$work/main.meh"
+} > "$work/prefix"
 
 build() {
 	MEH_AMD64_PIPELINE=$1 "$compiler" build "$work/main.meh" --stdlib "$stdlib" \
 		--target linux/amd64 --runtime none --force -o "$work/result.o" > "$work/build.log" 2>&1
 }
-if build legacy || ! grep -Fq 'expression exceeds the scalar frame bound' "$work/build.log"; then
-	cat "$work/build.log" >&2
-	exit 1
-fi
-for pipeline in local registers; do
-	build "$pipeline" || { cat "$work/build.log" >&2; exit 1; }
-	test -s "$work/result.o"
+for statement in 'value29 += value28' 'value29 *= (value28)' 'value29 <<= value28' \
+	'value29 >>= 65' 'if value29 <= (value28) { ret 0 }'; do
+	cat "$work/prefix" > "$work/main.meh"
+	printf '\t%s\n\tret value29\n}\n' "$statement" >> "$work/main.meh"
+	if build legacy || ! grep -Fq 'expression exceeds the scalar frame bound' "$work/build.log"; then
+		cat "$work/build.log" >&2
+		exit 1
+	fi
+	for pipeline in local registers; do
+		build "$pipeline" || { cat "$work/build.log" >&2; exit 1; }
+		test -s "$work/result.o"
+	done
 done
-printf '%s\n' 'AMD64 compound assignment fits a full scalar frame'
+printf '%s\n' 'AMD64 direct integer operands fit a full scalar frame'
