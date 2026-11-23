@@ -8,8 +8,9 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 export MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_CALLABLE_ABI=closed MEH_EXTERNAL_TOOLS=deny MEH_CACHE_DIR="$work/cache"
 
-# The frame is full. A fixed local RHS needs no additional expression slot.
+# The frame is full. Fixed local operands need no additional temporary slot.
 {
+	printf 'fn combine(a:int64,b:int64) int64 { if a == 0 { ret b }; ret a + b }\n'
 	printf 'fn Update() int64 {\n'
 	index=0
 	while [ "$index" -lt 30 ]; do
@@ -36,3 +37,16 @@ for statement in 'value29 += value28' 'value29 *= (value28)' 'value29 <<= value2
 	done
 done
 printf '%s\n' 'AMD64 direct integer operands fit a full scalar frame'
+
+# Direct placement leaves only the alignment word at a full call-chain bound.
+sed '/value2[5-9]:/d' "$work/prefix" > "$work/main.meh"
+printf '\tret combine(value24, value23)\n}\n' >> "$work/main.meh"
+if build legacy || ! grep -Fq 'generated call chain exceeds the scalar stack bound' "$work/build.log"; then
+	cat "$work/build.log" >&2
+	exit 1
+fi
+for pipeline in local registers; do
+	build "$pipeline" || { cat "$work/build.log" >&2; exit 1; }
+	test -s "$work/result.o"
+done
+printf '%s\n' 'AMD64 direct integer arguments fit a full scalar call chain'

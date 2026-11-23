@@ -128,6 +128,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Correctness repairs
 
+- Fix the nil map read in native AMD64 hosted frame-root preparation with
+  `--opt none` and undefined-behaviour sanitisation.
 - Resolve the unwanted `mehfn.anyBoxTeardownFinish` import in LLVM Darwin
   `--runtime none --opt debug` shared libraries loaded by a C consumer.
 - Support late `dlopen` of LLVM x86-64 Linux shared libraries with embedded
@@ -211,9 +213,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   optimisations; compare generated-programme runtime and binary size with LLVM.
 - Reduce AMD64 instruction count in shared compiler builds. Extend direct
   scalar operands to list and class-field compounds while preserving operand
-  evaluation order. Avoid staging eligible call arguments before ABI placement.
-  Measure stack traffic above the 512-byte frame promotion limit and track
-  promotable scalar homes separately from addresses observed by the runtime.
+  evaluation order. Extend direct argument placement where the ABI and stack
+  roots permit it. Measure parameter homing and frame setup against matched
+  LLVM assembly, and track promotable scalar homes separately from addresses
+  observed by the runtime, including above the 512-byte frame promotion limit.
 - Aim for 15,000,000 bytes for stripped macOS AMD64 `mehc` with shared runtime
   and stdlib. Matched balanced builds measured 22,400,864 bytes on AMD64 and
   12,944,320 bytes on ARM64. Track executables, shared providers and static
