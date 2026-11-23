@@ -90,11 +90,11 @@ cp "$fixture/main.meh" "$work/project/main.meh"
 cp "$work/kernel.elf" "$work/expected.elf"
 if build none > "$work/reject.log" 2>&1; then exit 1; fi
 grep -Fq 'checked integer division requires native runtime diagnostics' "$work/reject.log"; cmp "$work/expected.elf" "$work/kernel.elf"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  { printf '#define CHECK_RETURNING_PROVIDER 0\n#define MEH_PRIVATE_ABI 1\n'; cat "$work/driver.c"; } > "$work/reference-driver.c"
  mv "$work/driver.c" "$work/native-driver.c"; mv "$work/reference-driver.c" "$work/driver.c"
  for mode in basic minimal; do
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$mode" --target none/amd64 --force -o "$work/reference.ll"
+  run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$mode" --target none/amd64 --force -o "$work/reference.ll"
   for optimisation in O0 O2; do
    passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
    run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"

@@ -38,15 +38,11 @@ ruby - "$tmp/program/main.meh" <<'BINARY'
 path = ARGV[0]
 File.binwrite(path, File.binread(path).gsub('\\0', "\0"))
 BINARY
-for backend in direct llvm; do
-	if [ "$backend" = llvm ]; then export MEH_BACKEND=llvm; else unset MEH_BACKEND; fi
-	"$compiler" build --stdlib "$root/stdlib" "$tmp/program" -o "$tmp/$backend" --force >"$tmp/build.out" 2>"$tmp/build.err" || { cat "$tmp/build.err" >&2; exit 1; }
-	"$tmp/$backend" >"$tmp/$backend.out" 2>"$tmp/$backend.err"
-done
-unset MEH_BACKEND
+backend=direct
+"$compiler" build --stdlib "$root/stdlib" "$tmp/program" -o "$tmp/$backend" --force >"$tmp/build.out" 2>"$tmp/build.err" || { cat "$tmp/build.err" >&2; exit 1; }
+"$tmp/$backend" >"$tmp/$backend.out" 2>"$tmp/$backend.err"
 "$compiler" script --stdlib "$root/stdlib" "$tmp/program/main.meh" >"$tmp/script.out" 2>"$tmp/script.err"
 for stream in out err; do
-	cmp "$tmp/direct.$stream" "$tmp/llvm.$stream"
 	cmp "$tmp/direct.$stream" "$tmp/script.$stream"
 done
 # Test descriptors independently with one destination on a PTY and the other
@@ -60,7 +56,7 @@ expected_out = "\n42\n{} % {danger}%\n0007 1.25 true\n[\"a\", \"b\\t\"]\n{\"a\":
 expected_err = "\nfalse\n{} % {warning}%\n0007 1.25 true\n[[1, 2], [3]]\nA\0BC\0D\nerr\n".b
 raise 'stdout bytes differ' unless File.binread("#{dir}/direct.out") == expected_out
 raise 'stderr bytes differ' unless File.binread("#{dir}/direct.err") == expected_err
-commands = [["#{dir}/direct"], ["#{dir}/llvm"], [compiler, 'script', '--stdlib', "#{root}/stdlib", "#{dir}/program/main.meh"]]
+commands = [["#{dir}/direct"], [compiler, 'script', '--stdlib', "#{root}/stdlib", "#{dir}/program/main.meh"]]
 commands.each do |command|
   [1, 2].each do |terminal_fd|
     [false, true].each do |no_color|

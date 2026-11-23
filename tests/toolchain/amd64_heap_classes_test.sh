@@ -62,10 +62,10 @@ for pipeline in legacy local registers; do
  driver "$work/nil.o" "$work/nil-driver.c"
 done
 test ! -s "$work/tools.log"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  for fixture in main nil; do
   source_driver="$work/driver.c"; if [ "$fixture" = nil ]; then source_driver="$work/nil-driver.c"; fi
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/$fixture.meh" --stdlib "$stdlib" --freestanding --runtime minimal --target linux/amd64 --force -o "$work/reference.ll"
+  run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/$fixture.meh" --stdlib "$stdlib" --freestanding --runtime minimal --target linux/amd64 --force -o "$work/reference.ll"
   for optimisation in O0 O2; do
   passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
   run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"

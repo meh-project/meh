@@ -7,7 +7,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-gooey-regressions.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 timeout=${MEH_TIMEOUT:-gtimeout}
 for name in float_field_assignment deinit_method_call; do
-	MEH_BACKEND=llvm MEH_CACHE_DIR="$tmp/$name-cache" "$timeout" -k 5 60 \
+	MEH_CACHE_DIR="$tmp/$name-cache" "$timeout" -k 5 60 \
 		"$compiler" build "$root/tests/lang/$name.meh" --stdlib "$stdlib" \
 		-o "$tmp/$name" --force >"$tmp/build.log" 2>&1 || {
 		cat "$tmp/build.log" >&2
@@ -22,7 +22,7 @@ for name in float_field_assignment deinit_method_call; do
 	[ ! -s "$tmp/stderr" ]
 done
 # Receiver protection must still let teardown reclaim the object and its fields.
-MEH_BACKEND=llvm MEH_CACHE_DIR="$tmp/leak-cache" "$timeout" -k 5 60 \
+MEH_CACHE_DIR="$tmp/leak-cache" "$timeout" -k 5 60 \
 	"$compiler" run --stdlib "$stdlib" --leakcheck \
 	"$root/tests/lang/deinit_method_call.meh" -o "$tmp/deinit-leak" --force \
 	>"$tmp/leak.log" 2>&1 || {

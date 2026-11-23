@@ -37,18 +37,13 @@ cp "$root/mehc/pooka_elf.meh" "$tmp/unit/pooka_elf.meh"
 cp "$root/tests/toolchain/fixtures/ennui_pooka/elf_unit.meh" "$tmp/unit/main.meh"
 "$(find_tool llvm-mc)" --triple=aarch64-none-elf --mcpu=cortex-a76 --filetype=obj \
 	"$root/tests/toolchain/fixtures/ennui_pooka/relocations.s" -o "$tmp/reference.o"
-for backend in '' llvm; do
-	name=${backend:-native}
-	MEH_BACKEND=$backend run_build "$tmp/$name.log" "$tmp/unit" --runtime full --static-runtime --static-stdlib --opt=balanced -o "$tmp/$name"
-	MEH_LEAK=1 "$timeout_bin" -k 5 60 "$tmp/$name" "$tmp/reference.o" > "$tmp/$name.stdout" 2> "$tmp/$name.stderr"
-	grep -Fx 'POOKA ELF adapter checks passed' "$tmp/$name.stdout"
-	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected-leaks"
-	cmp "$tmp/expected-leaks" "$tmp/$name.stderr"
-done
+run_build "$tmp/adapter.log" "$tmp/unit" --runtime full --static-runtime --static-stdlib --opt=balanced -o "$tmp/adapter"
+MEH_LEAK=1 "$timeout_bin" -k 5 60 "$tmp/adapter" "$tmp/reference.o" > "$tmp/adapter.stdout" 2> "$tmp/adapter.stderr"
+grep -Fx 'POOKA ELF adapter checks passed' "$tmp/adapter.stdout"
+printf 'meh leak report: 0 object(s) never freed (0 bytes total)
+' > "$tmp/expected-leaks"
+cmp "$tmp/expected-leaks" "$tmp/adapter.stderr"
 run_build "$tmp/mld.log" "$root/tools/mld/main.meh" --static-runtime --static-stdlib --opt=balanced -o "$tmp/mld"
-# These instruction and intermediate-object checks exercise the LLVM producer.
-# arm64_native_freestanding_test.sh covers execution under native selection.
-export MEH_BACKEND=llvm
 for value in 42 1234605616436508552; do
 	printf 'fn Entry() int64 { ret %s }\n' "$value" > "$tmp/entry.meh"
 	options=("$tmp/entry.meh" --target ennui/arm64 --cpu cortex-a76 --runtime none --opt=balanced)
@@ -66,8 +61,7 @@ for value in 42 1234605616436508552; do
 	"$tmp/mld" --entry mehfn.Entry --abi 2 -o "$tmp/legacy-linked-$value.encl" "$tmp/object-$value.pook"
 	cmp "$tmp/legacy-$value.encl" "$tmp/legacy-linked-$value.encl"
 	ruby "$root/tests/toolchain/fixtures/ennui_pooka/verify_encl.rb" "$tmp/legacy-$value.encl" "$value" encl
-	grep -q -- '-filetype=obj' "$tmp/object-$value.log"
-	if grep -E '/(llvm-mc|clang|ld|ld.lld)( |$)' "$tmp/object-$value.log"; then
+	if grep -E '/(opt|llc|llvm-mc|cc|ld|ld.lld)( |$)' "$tmp/object-$value.log"; then
 		echo 'POOKA output invoked an assembler or system linker' >&2; exit 1
 	fi
 done

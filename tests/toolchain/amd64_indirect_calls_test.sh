@@ -123,9 +123,9 @@ for entry in \
  reject "$expected" basic
 done
 cp "$fixture/main.meh" "$work/project/main.meh"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  for mode in basic minimal; do
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$mode" --target linux/amd64 --force -o "$work/reference.ll"
+  run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$mode" --target linux/amd64 --force -o "$work/reference.ll"
   for optimisation in O0 O2; do
    passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
    run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"
@@ -134,7 +134,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   done
  done
 fi
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  # Independent C ownership providers validate the mixed callback/class source.
  sed '/^extern int64_t programme/,$d' "$root/tests/toolchain/fixtures/amd64_minimal_startup/driver.c" > "$work/owned-driver.c"
  cat >> "$work/owned-driver.c" <<'C'
@@ -143,7 +143,7 @@ int main(void) { return programme()!=0 || Frees()!=1; }
 C
  mkdir "$work/owned-reference"
  sed '/^@asm/d; s/^fn main()/fn RunOwned()/' "$work/process/main.meh" > "$work/owned-reference/main.meh"
- run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/owned-reference/main.meh" --stdlib "$stdlib" --freestanding --runtime minimal --target linux/amd64 --force -o "$work/owned.ll"
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/owned-reference/main.meh" --stdlib "$stdlib" --freestanding --runtime minimal --target linux/amd64 --force -o "$work/owned.ll"
  for optimisation in O0 O2; do
   passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
   run "$AMD64_RAW_OPT" "--passes=$passes" "$work/owned.ll" -o "$work/owned.bc"
@@ -195,7 +195,7 @@ mut callback:fn(int64) int64 @manual fn Unsupported() { callback=nil }|native ma
 TYPED_REJECTIONS
 [ ! -s "$work/tools.log" ] || { cat "$work/tools.log" >&2; exit 1; }
 controls='C only (LLVM tools not configured)'
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/typed-reference-project"
  cp "$root"/mehc/*.meh "$work/typed-reference-project/"
  cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/typed-reference-project/"

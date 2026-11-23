@@ -48,7 +48,7 @@ for mode in auto full; do
 	fi
 	for workers in 0 4; do
 		printf '#define EXPECTED_DIAGNOSTICS %s\n#define EXPECTED_WORKERS %s\n' "$diagnostics" "$workers" > "$work/caller.c"
-		margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
+		margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/native_stack_policy.meh")
 		[ -n "$margin" ] || { printf 'Missing native callback margin\n' >&2; exit 1; }
 		printf '#define EXPECTED_CALLBACK_MARGIN %s\n' "$margin" >> "$work/caller.c"
 		cat "$fixture/caller.c" >> "$work/caller.c"

@@ -53,6 +53,14 @@ if expected == 'mutable'
 				imm = ((word >> 29) & 3) | (((word >> 5) & 0x7ffff) << 2)
 				imm -= 1 << 21 if imm >= 1 << 20
 				pages[word & 31] = ((base + index * 4) & ~4095) + imm * 4096
+			elsif (word & 0xffc00000) == 0x91000000
+				source = pages[(word >> 5) & 31]
+				destination = word & 31
+				if source
+					pages[destination] = source + ((word >> 10) & 0xfff)
+				else
+					pages.delete(destination)
+				end
 			elsif [0xf9400000, 0xf9000000].include?(word & 0xffc00000)
 				page = pages[(word >> 5) & 31]
 				accesses << [(word >> 22) & 1, page + ((word >> 10) & 4095) * 8] if page
@@ -75,7 +83,21 @@ words = code_bytes.unpack('V*')
 # CPU schedulers can interleave constant moves with frame setup. Check the
 # balanced frame and evaluate until the entry's RET, ignoring trailing helpers.
 allocated = false; frame_pointer = false; restored = false; returned = false
+stack_bytes = 0
 words.each do |word|
+	if (word & 0xffc003ff) == 0xd10003ff
+		raise 'duplicate frame allocation' if allocated || restored
+		stack_bytes = (word >> 10) & 0xfff
+		raise 'invalid stack adjustment' if stack_bytes.zero? || stack_bytes % 16 != 0
+		allocated = true
+		next
+	elsif (word & 0xffc003ff) == 0x910003ff
+		unless allocated && !restored && stack_bytes > 0 && ((word >> 10) & 0xfff) == stack_bytes
+			raise 'unbalanced stack adjustment'
+		end
+		restored = true
+		next
+	end
 	case word
 	when 0xa9bf7bfd
 		raise 'duplicate frame allocation' if allocated || restored
@@ -87,7 +109,7 @@ words.each do |word|
 		raise 'frame restoration' unless allocated && frame_pointer && !restored
 		restored = true; next
 	when 0xd65f03c0
-		raise 'unbalanced frame' unless restored
+		raise 'unbalanced frame' if allocated && !restored
 		returned = true; break
 	end
 	raise 'unexpected destination/instruction' unless (word & 31) == 0 && (word & 0x1f800000) == 0x12800000

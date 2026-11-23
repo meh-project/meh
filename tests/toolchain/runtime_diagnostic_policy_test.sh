@@ -17,9 +17,13 @@ unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE
 fixture="$root/tests/toolchain/fixtures/runtime_diagnostic_policy.meh"
 fail() { cat "$tmp/build.log" "$tmp/stderr" 2>/dev/null >&2 || true; printf '%s\n' "$*" >&2; exit 1; }
 check_stdout() { [ "$(cat "$tmp/stdout")" = 'runtime diagnostic policy ok' ] || fail 'runtime control returned unexpected output'; }
-for backend in ${MEH_POLICY_BACKENDS:-native llvm}; do
-	MEH_BACKEND=; [ "$backend" != llvm ] || MEH_BACKEND=llvm
-	export MEH_BACKEND
+for backend in ${MEH_POLICY_BACKENDS:-native}; do
+	selected_compiler=$compiler
+	selection=
+	if [ "$backend" = llvm ]; then
+		selected_compiler=${MEH_TEST_LLVM_COMPILER:?set MEH_TEST_LLVM_COMPILER to the historical compiler}
+		selection=llvm
+	fi
 	for mode in auto symbols unoptimised full; do
 		set -- --runtime auto --strip never
 		case "$mode" in
@@ -29,7 +33,7 @@ for backend in ${MEH_POLICY_BACKENDS:-native llvm}; do
 		esac
 		if [ "$backend" = native ]; then set -- "$@" --linker mld
 		elif [ -n "${MEH_TEST_LLVM_LINKER:-}" ]; then set -- "$@" --linker "$MEH_TEST_LLVM_LINKER"; fi
-		if ! "$timeout" -k 5 90 "$compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib "$@" --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail "$backend/$mode build failed"; fi
+		if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$selected_compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib "$@" --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail "$backend/$mode build failed"; fi
 		if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then fail 'native policy check selected LLVM'; fi
 		if [ "$mode" = full ]; then
 			if ! MEHPROCS=1 MEH_LEAK=1 MEH_MEMORY_STATS=1 MEH_CORO_STATS=1 MEH_PROFILE_OUTPUT="$tmp/profile" MEH_PROFILE_MAX_SAMPLES=8 MEH_CORO_TRACE_OUTPUT="$tmp/trace" MEH_CORO_TRACE_MAX_EVENTS=64 "$timeout" -k 2 15 "$tmp/program" sample > "$tmp/stdout" 2> "$tmp/stderr"; then fail 'full diagnostics failed'; fi
@@ -77,7 +81,7 @@ for backend in ${MEH_POLICY_BACKENDS:-native llvm}; do
 	grep -Eq '^meh leak report: [1-9][0-9]* object\(s\) never freed' "$tmp/stderr" || fail 'combined full and leak tracking depended on MEH_LEAK'
 	check_stdout
 	rm "$tmp/program"
-	if ! "$timeout" -k 5 90 "$compiler" build "$root/tests/toolchain/fixtures/runtime_diagnostic_names.meh" --stdlib "$stdlib" --runtime auto --static-runtime --static-stdlib "$@" --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail 'user diagnostic-name control build failed'; fi
+	if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$selected_compiler" build "$root/tests/toolchain/fixtures/runtime_diagnostic_names.meh" --stdlib "$stdlib" --runtime auto --static-runtime --static-stdlib "$@" --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail 'user diagnostic-name control build failed'; fi
 	if ! "$timeout" -k 2 15 "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr"; then fail 'runtime policy changed user declarations'; fi
 	[ "$(cat "$tmp/stdout")" = 'runtime diagnostic names ok' ] && [ ! -s "$tmp/stderr" ] || fail 'user diagnostic-name control failed'
 	rm "$tmp/program"
@@ -89,7 +93,7 @@ done
 cp -R "$stdlib" "$tmp/legacy-stdlib"
 perl -pi -e 's/runtimeLeakTrackingEnabled/runtimeOldLeakTrackingEnabled/g' "$tmp/legacy-stdlib/runtime/"*.meh
 printf '@inc runtime\nfn main() int64 { ret 0 }\n' > "$tmp/legacy.meh"
-if MEH_BACKEND= "$timeout" -k 5 90 "$compiler" build "$tmp/legacy.meh" --stdlib "$tmp/legacy-stdlib" --runtime auto --static-runtime --static-stdlib --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail 'legacy runtime was accepted in auto mode'; fi
+if "$timeout" -k 5 90 "$compiler" build "$tmp/legacy.meh" --stdlib "$tmp/legacy-stdlib" --runtime auto --static-runtime --static-stdlib --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then fail 'legacy runtime was accepted in auto mode'; fi
 grep -q 'selected runtime source does not support diagnostic build policy' "$tmp/build.log" || fail 'legacy runtime preflight diagnostic missing'
 [ ! -e "$tmp/program" ] || fail 'legacy runtime rejection published an executable'
 printf 'Runtime diagnostic policy: legacy source controls passed\n'

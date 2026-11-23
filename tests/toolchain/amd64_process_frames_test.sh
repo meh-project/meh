@@ -40,8 +40,8 @@ for pipeline in legacy local registers; do
  cmp "$work/expected" "$work/image"
 done
 test ! -s "$work/tools.log"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
- run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/scalar/frames.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/reference.ll"
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/scalar/frames.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/reference.ll"
  printf '#define FRAME_PREFIX "mehfn.frames."\n' > "$work/reference.c"; cat "$work/driver.c" >> "$work/reference.c"
  for optimisation in O0 O2; do
   passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi

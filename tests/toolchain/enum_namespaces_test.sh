@@ -46,22 +46,20 @@ printf '22\n' > "$tmp/qualified.expected"
 cmp "$tmp/qualified.expected" "$tmp/qualified.out"
 printf 'enum namespaces ok\n' > "$tmp/expected"
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/leaks"
-for backend in native llvm; do
-	selection=; linker=--linker=mld
-	if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
-	for fixture in control qualified; do
-		source="$root/tests/toolchain/fixtures/enum_namespaces"
-		expected="$tmp/expected"
-		if [ "$fixture" = qualified ]; then source="$tmp/project"; expected="$tmp/qualified.expected"; fi
-		MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache-$backend" "$timeout" -k 5 90 "$compiler" build "$source" \
-			--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --force \
-			-o "$tmp/$backend-$fixture" > "$tmp/$backend-$fixture.build.log" 2>&1 || { cat "$tmp/$backend-$fixture.build.log" >&2; exit 1; }
-		MEH_LEAK=1 "$timeout" -k 2 20 "$tmp/$backend-$fixture" > "$tmp/$backend-$fixture.out" 2> "$tmp/$backend-$fixture.err" || {
-			cat "$tmp/$backend-$fixture.out" "$tmp/$backend-$fixture.err" >&2; exit 1
-		}
-		cmp "$expected" "$tmp/$backend-$fixture.out"
-		cmp "$tmp/leaks" "$tmp/$backend-$fixture.err"
-	done
+backend=native
+linker=--linker=mld
+for fixture in control qualified; do
+	source="$root/tests/toolchain/fixtures/enum_namespaces"
+	expected="$tmp/expected"
+	if [ "$fixture" = qualified ]; then source="$tmp/project"; expected="$tmp/qualified.expected"; fi
+	MEH_CACHE_DIR="$tmp/cache-$backend" "$timeout" -k 5 90 "$compiler" build "$source" \
+		--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --force \
+		-o "$tmp/$backend-$fixture" > "$tmp/$backend-$fixture.build.log" 2>&1 || { cat "$tmp/$backend-$fixture.build.log" >&2; exit 1; }
+	MEH_LEAK=1 "$timeout" -k 2 20 "$tmp/$backend-$fixture" > "$tmp/$backend-$fixture.out" 2> "$tmp/$backend-$fixture.err" || {
+		cat "$tmp/$backend-$fixture.out" "$tmp/$backend-$fixture.err" >&2; exit 1
+	}
+	cmp "$expected" "$tmp/$backend-$fixture.out"
+	cmp "$tmp/leaks" "$tmp/$backend-$fixture.err"
 done
 cat > "$tmp/project/main.meh" <<'SCRIPT'
 @inc ./left
@@ -81,4 +79,4 @@ fn main()
 SCRIPT
 "$timeout" -k 2 30 "$compiler" script --stdlib "$stdlib" "$tmp/project/main.meh" > "$tmp/script.out" 2> "$tmp/script.err" || { cat "$tmp/script.err" >&2; exit 1; }
 cmp "$tmp/expected" "$tmp/script.out"
-echo 'enum namespaces: visibility/member rejection and native/LLVM/interpreted scope controls pass with zero compiled leaks'
+echo 'enum namespaces: visibility/member rejection and native/interpreted scope controls pass with zero compiled leaks'

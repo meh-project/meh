@@ -86,16 +86,18 @@ cp "$fixture/thread.meh" "$work/source/main.meh"
 run ruby -e 'runtime=File.read(ARGV[0]).sub("@mod runtime\n",""); caller=File.read(ARGV[1]).sub("@mod threads\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[2],runtime+caller)' "$fixture/thread_runtime.meh" "$fixture/thread.meh" "$work/reference.meh"
 cp "$work/reference.meh" "$work/source/main.meh"
 reject
-run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Call,mehfn.Image,mehfn.Lock "$work/control.ll" -o "$work/control.bc"
-printf '#define THREAD_PREFIX "mehfn."\n#define LLVM_CONTROL 1\n' > "$work/reference.c"
-cat "$fixture/thread.c" >> "$work/reference.c"
-for level in 0 2; do
-	passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
-	run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
-	run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
-	run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference.o" "$work/support.o" -o "$work/combined.o"
-	run execute "$work/combined.o" "$work/reference.c"
-	printf 'PASS thread ABI and host-stack bridge: LLVM O%s at 2/4/10 threads\n' "$level"
-done
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ]; then
+	run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/reference.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
+	run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Call,mehfn.Image,mehfn.Lock "$work/control.ll" -o "$work/control.bc"
+	printf '#define THREAD_PREFIX "mehfn."\n#define LLVM_CONTROL 1\n' > "$work/reference.c"
+	cat "$fixture/thread.c" >> "$work/reference.c"
+	for level in 0 2; do
+		passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+		run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
+		run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
+		run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference.o" "$work/support.o" -o "$work/combined.o"
+		run execute "$work/combined.o" "$work/reference.c"
+		printf 'PASS thread ABI and host-stack bridge: LLVM O%s at 2/4/10 threads\n' "$level"
+	done
+fi
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }

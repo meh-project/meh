@@ -26,14 +26,18 @@ for function in arm64StatementKey arm64UseStatementScope; do
 	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_statement_bindings.meh" >> "$tmp/unit/actual.meh"
 done
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
-for backend in ${MEH_DEPTH_BACKENDS:-native llvm}; do
-	MEH_BACKEND=; [ "$backend" != llvm ] || MEH_BACKEND=llvm
-	export MEH_BACKEND
+for backend in ${MEH_DEPTH_BACKENDS:-native}; do
+	selected_compiler=$compiler
+	selection=
+	if [ "$backend" = llvm ]; then
+		selected_compiler=${MEH_TEST_LLVM_COMPILER:?set MEH_TEST_LLVM_COMPILER to the historical compiler}
+		selection=llvm
+	fi
 	set --
 	if [ "$backend" = native ]; then set -- --linker mld
 	elif [ -n "${MEH_TEST_LLVM_LINKER:-}" ]; then set -- --linker "$MEH_TEST_LLVM_LINKER"; fi
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
-	if ! MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 120 "$compiler" build "$tmp/unit/unit.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --strip never "$@" --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
+	if ! MEH_CACHE_DIR="$tmp/cache" MEH_BACKEND="$selection" "$timeout" -k 5 120 "$selected_compiler" build "$tmp/unit/unit.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --strip never "$@" --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	for mode in condition arm; do
 		if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" "$mode" > "$tmp/stdout" 2> "$tmp/stderr"; then cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; fi
 		grep -Fxq 'node depth policy ok' "$tmp/stdout"

@@ -43,10 +43,10 @@ for body in 'fn Bad(address:uint64) int64 { ret rawLoad64(address,0) }' '@unsafe
  cmp "$work/expected" "$work/rejected"
 done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
  cp "$fixture/main.meh" "$work/object/main.meh"
- run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/object/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/llvm/control.ll"
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/object/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/llvm/control.ll"
  run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/control.ll" -o "$work/llvm/control.bc"
  run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/control.bc" -o "$work/llvm/control.o"
  printf '#define RAW_PREFIX "mehfn.rawmem."\n' > "$work/llvm/driver.c"; cat "$fixture/driver.c" >> "$work/llvm/driver.c"

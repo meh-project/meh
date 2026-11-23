@@ -65,12 +65,6 @@ printf '\n# selected linker identity changed\n' >> "$tmp/linker"
 MEH_LLVM_PREFIX="$tmp/poison" build --debug-info || fail 'selected linker rebuild failed'
 if cmp -s "$key" "$tmp/original.key"; then fail 'selected linker content did not affect cache identity'; fi
 [ ! -s "$MEH_TOOL_LOG" ] || fail 'native rebuild invoked a poisoned tool'
-# Backend overrides still select LLVM before the native producer can run.
-if MEH_BACKEND=llvm MEH_LLVM_PREFIX="$tmp/poison" build --debug-info; then fail 'explicit LLVM backend bypassed its selected tools'; fi
-grep -q 'missing or rejected opt' "$tmp/build.log" || fail 'explicit LLVM backend did not validate opt'
-grep -q '/opt --version' "$MEH_TOOL_LOG" || fail 'explicit LLVM backend did not inspect selected opt'
-MEH_BACKEND=
-: > "$MEH_TOOL_LOG"
 # An object has no link, strip or debug-bundle phase, even when explicitly
 # selected downstream tools are unavailable.
 MEH_BACKEND_OBJECT_ONLY=1 MEH_LLVM_PREFIX="$tmp/poison" build --debug-info --strip always \

@@ -2,7 +2,7 @@
 set -eu
 mehc=${1:?compiler executable required}
 stdlib=${2:?standard library directory required}
-provider=${MEH_SHARED_BACKEND:-llvm}
+provider=${MEH_SHARED_BACKEND:-darwin-arm64}
 case "$provider" in llvm|darwin-arm64) ;; *) printf 'unsupported shared backend: %s\n' "$provider" >&2; exit 1 ;; esac
 case "$mehc" in /*) ;; *) mehc="$PWD/$mehc" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
@@ -32,7 +32,7 @@ fn targets()
 }
 MEH
 printf 'fn main() {}\n' > "$tmp/provider/mehc/main.meh"
-MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/provider-cache" gtimeout -k 5 150 "$mehc" build "$tmp/provider/mehc" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/provider.log" 2>&1 || { cat "$tmp/provider.log" >&2; fail 'could not build the shared runtime fixture'; }
+MEH_CACHE_DIR="$tmp/provider-cache" gtimeout -k 5 150 "$mehc" build "$tmp/provider/mehc" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/provider.log" 2>&1 || { cat "$tmp/provider.log" >&2; fail 'could not build the shared runtime fixture'; }
 export DYLD_LIBRARY_PATH="$tmp/provider/mehc/darwin-arm64/auto"
 [ -f "$DYLD_LIBRARY_PATH/libmeh_runtime.dylib" ] || fail 'shared runtime fixture missing'
 mkdir -p "$tmp/library" "$tmp/consumer"
@@ -90,9 +90,9 @@ int32_t signed32(void) { return INT32_MIN; }
 uint32_t unsigned32(void) { return UINT32_MAX; }
 bool cBool(void) { return true; }
 C
-MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/library/build.log" 2>&1 || { cat "$tmp/library/build.log" >&2; fail "$provider library build failed"; }
+MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/library/build.log" 2>&1 || { cat "$tmp/library/build.log" >&2; fail "$provider library build failed"; }
 if [ "$provider" = darwin-arm64 ]; then
-	MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force --verbose > "$tmp/library/warm.log" 2>&1 || { cat "$tmp/library/warm.log" >&2; fail 'direct shared warm build failed'; }
+	MEH_CACHE_DIR="$tmp/library-cache" gtimeout -k 5 150 "$mehc" build "$tmp/library" -o "$tmp/library/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force --verbose > "$tmp/library/warm.log" 2>&1 || { cat "$tmp/library/warm.log" >&2; fail 'direct shared warm build failed'; }
 	if grep -Eq '(^|/)(llvm-mc|opt|llc)( |$)' "$tmp/library/warm.log"; then fail 'warm direct shared build invoked an LLVM code generator'; fi
 	mkdir -p "$tmp/rejected"
 	cp "$tmp/library/mehkfile" "$tmp/rejected/mehkfile"
@@ -102,7 +102,7 @@ union UnsupportedBits { integer:int64; number:float64 }
 struct UnsupportedRecord { value:UnsupportedBits }
 fn Unsupported(value:UnsupportedRecord) int64 { ret 0 }
 MEH
-	if MEH_BACKEND="${provider#darwin-arm64}" MEH_CACHE_DIR="$tmp/rejected-cache" gtimeout -k 5 90 "$mehc" build "$tmp/rejected" -o "$tmp/rejected/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/rejected/build.log" 2>&1; then
+	if MEH_CACHE_DIR="$tmp/rejected-cache" gtimeout -k 5 90 "$mehc" build "$tmp/rejected" -o "$tmp/rejected/libshared.dylib" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/rejected/build.log" 2>&1; then
 		fail 'unsupported shared export succeeded'
 	else
 		rc=$?
@@ -178,7 +178,7 @@ fn main() int64
 	ret 0
 }
 MEH
-MEH_BACKEND=llvm MEH_CACHE_DIR="$tmp/consumer-cache" gtimeout -k 5 150 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/consumer-meh" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/consumer.log" 2>&1 || { cat "$tmp/consumer.log" >&2; fail 'Meh consumer build failed'; }
+MEH_CACHE_DIR="$tmp/consumer-cache" gtimeout -k 5 150 "$mehc" build "$tmp/consumer/main.meh" -o "$tmp/consumer-meh" --stdlib "$stdlib" --shared-runtime external --static-stdlib --force > "$tmp/consumer.log" 2>&1 || { cat "$tmp/consumer.log" >&2; fail 'Meh consumer build failed'; }
 if gtimeout -k 2 10 "$tmp/consumer-meh" > "$tmp/meh.stdout" 2> "$tmp/meh.stderr"; then :
 else rc=$?; cat "$tmp/meh.stdout" "$tmp/meh.stderr" >&2; fail "Meh consumer failed (exit $rc)"; fi
 cmp "$tmp/expected" "$tmp/meh.stdout" || fail 'Meh stdout differs'

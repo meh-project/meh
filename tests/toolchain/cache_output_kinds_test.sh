@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: cache_output_kinds_test.sh COMPILER FROZEN_STDLIB [native|llvm]}
 stdlib=${2:?frozen standard library required}
 backend=${3:-native}
-case "$backend" in native) export MEH_BACKEND=; linker=mld ;; llvm) export MEH_BACKEND=llvm; linker=/usr/bin/ld ;; *) printf 'unsupported backend: %s\n' "$backend" >&2; exit 2 ;; esac
+case "$backend" in native) linker=mld ;; external|llvm) linker=/usr/bin/ld ;; *) printf 'unsupported backend: %s\n' "$backend" >&2; exit 2 ;; esac
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
 temporary_root=${TMPDIR:-"$root/.bench-work"}
 mkdir -p "$temporary_root"

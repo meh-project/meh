@@ -138,14 +138,14 @@ fn Run() uint64 { p=new Outer; q=move(p.point); ret q.value }'; message='move() 
  done
 done
 test ! -s "$work/tools.log"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  # Both native modes use the same source/value ABI and C ownership providers.
  # Keep the existing freestanding LLVM semantic control; hosted LLVM builds
  # also embed runtime bodies and are a separate provider-integration gate.
  for corpus in values foreign nested classes owned imports multi; do
   project="$work/$corpus"; source="$fixture/$corpus.c"
   if [ "$corpus" = values ]; then project="$work/project"; source="$fixture/driver.c"; fi
-  run env MEH_BACKEND=llvm "$compiler" emit-ir "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/$corpus.ll"
+  run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$project/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/$corpus.ll"
 printf '#define VALUE_PREFIX "mehfn."\n' > "$work/$corpus-reference.c"
   if [ "$corpus" = classes ] || [ "$corpus" = owned ] || [ "$corpus" = imports ] || [ "$corpus" = multi ]; then
    printf '#define RECORD_CLASS_REFERENCE 1\n' >> "$work/$corpus-reference.c"

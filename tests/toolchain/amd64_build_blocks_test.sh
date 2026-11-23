@@ -68,11 +68,4 @@ MEH_BUILD_BLOCK_VALUE=beta MEH_AMD64_CALLABLE_ABI=closed MEH_BACKEND_OBJECT_ONLY
 export MEH_BUILD_BLOCK_VALUE MEH_AMD64_CALLABLE_ABI MEH_BACKEND_OBJECT_ONLY
 reject 'unknownBuildBoundaryProbe' --target x86_64-unknown-freebsd --linker /missing-target-linker
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log"; exit 1; }
-# An explicit LLVM request must retain its own tool requirements.
-status=0
-cp "$work/native-source" "$work/project/main.meh"
-MEH_BACKEND_OBJECT_ONLY=0; export MEH_BACKEND_OBJECT_ONLY
-MEH_BACKEND=llvm MEH_DENIED_TOOL_LOG="$work/llvm-denied.log" build > "$work/llvm.log" 2>&1 || status=$?
-if [ "$status" != 1 ] || ! grep -Fq 'opt' "$work/llvm.log" || [ ! -s "$work/llvm-denied.log" ]; then cat "$work/llvm.log" >&2; exit 1; fi
-cmp "$work/preserved" "$work/programme"
-printf 'Native Linux build blocks: environment, warm inputs, target metadata, parent ABI/object policy, output preservation and explicit LLVM selection passed\n'
+printf 'Native Linux build blocks: environment, warm inputs, target metadata, parent ABI/object policy and output preservation passed\n'

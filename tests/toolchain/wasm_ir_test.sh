@@ -64,7 +64,7 @@ if [ -n "$obj2yaml" ]; then
 	done
 fi
 
-MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm \
+MEH_CACHE_DIR="$tmpd/cache" \
 	"$mehc" emit-ir "$root/examples/basics/strings.meh" \
 		--stdlib "$root/stdlib" -T wasm32-wasi --profile-symbols -o "$tmpd/strings.ll" --force >/dev/null
 "$llvm_opt" --passes=verify -disable-output "$tmpd/strings.ll"
@@ -87,7 +87,7 @@ fn CoroProbe() uint64 { ret meh_tls_coro_get() }
 fn RuntimeFrameProbe() uint64 { ret runtimeCurrentFrame() }
 fn RuntimeCoroProbe() uint64 { ret runtimeCurrentCoro() }
 MEH
-MEH_CACHE_DIR="$tmpd/cache" MEH_BACKEND=llvm "$mehc" emit-ir "$tmpd/frame.meh" --stdlib "$root/stdlib" \
+MEH_CACHE_DIR="$tmpd/cache" "$mehc" emit-ir "$tmpd/frame.meh" --stdlib "$root/stdlib" \
 	--freestanding --runtime none -T wasm32-wasi -o "$tmpd/frame.ll" --force >/dev/null
 "$llvm_opt" --passes=verify "$tmpd/frame.ll" -o "$tmpd/frame.bc"
 "$llvm_llc" -filetype=obj "$tmpd/frame.bc" -o "$tmpd/frame.o"

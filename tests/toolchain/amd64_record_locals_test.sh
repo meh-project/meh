@@ -203,7 +203,7 @@ index=0; while [ "$index" -lt 16 ]; do printf ' field%s:int64\n' "$index" >> "$w
 printf '}\n@unsafe fn KernelMain() int64 { p = new Wide; ret int64(rawAddr(p)) }\n' >> "$work/project/main.meh"
 reject 'addressable record storage exceeds the scalar frame bound'
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir -p "$work/llvm/basic" "$work/llvm/minimal"
  for corpus in main plain temporary temporary-pure narrow narrow-pure equality equality-pure c-bool nested arguments arguments-basic nested-arguments results results-narrow basic-lifetimes basic-results foreign addresses addresses-narrow addresses-owned addresses-parameters addresses-temporaries owned-fields owned-lifetimes addresses-nested addresses-nested-owned addresses-nested-parameters addresses-nested-foreign; do
   cp "$fixture/$corpus.meh" "$work/project/main.meh"
@@ -211,7 +211,7 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
   case "$corpus" in nested|arguments|nested-arguments|foreign) modes='basic minimal';; esac
   for reference_runtime in $modes; do
    stem="$work/llvm/$reference_runtime/$corpus"
-   run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$stem.ll"
+   run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$stem.ll"
    if [ "$reference_runtime" = basic ] && grep -Eq 'runtimeRawAlloc|runtimeRawFree|__meh_heap_' "$stem.ll"; then
     printf 'Basic record IR depends on heap storage: %s\n' "$corpus" >&2; exit 1
    fi
@@ -232,12 +232,12 @@ if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  done
 fi
 # Optional hosted control uses the production provider/link pipeline.
-if [ -n "${AMD64_HOSTED_LLVM_RUNNER:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_HOSTED_LLVM_RUNNER:-}" ]; then
  mkdir -p "$work/hosted"
  sed '/^@asm none\/amd64 /d' "$fixture/foreign.meh" > "$work/hosted/main.meh"
  printf '\nextern fn exit(code:int64)\nfn main() { exit(KernelMain()) }\n' >> "$work/hosted/main.meh"
  cp "$fixture/foreign-provider.c" "$work/hosted/provider.c"
- run env MEH_BACKEND=llvm "$compiler" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --static-runtime --static-stdlib --runtime full --strip never --force -o "$work/hosted-control"
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" build "$work/hosted/main.meh" --stdlib "$stdlib" --target linux/amd64 --static-runtime --static-stdlib --runtime full --strip never --force -o "$work/hosted-control"
  run "$AMD64_HOSTED_LLVM_RUNNER" "$work/hosted-control"
  cp "$work/command.log" "$work/hosted-control-run.log"
 fi

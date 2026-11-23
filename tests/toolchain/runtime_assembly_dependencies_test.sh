@@ -22,7 +22,7 @@ targets="host ${MEH_TEST_CROSS_TARGETS:-}"
 for target in $targets; do
 	set --
 	[ "$target" = host ] || set -- --target "$target"
-	if ! env MEH_BACKEND=llvm MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/owned/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force "$@" -o "$work/owned/check" > "$work/owned/build.log" 2>&1; then cat "$work/owned/build.log" >&2; exit 1; fi
+	if ! env MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/owned/main.meh" --stdlib "$stdlib" --static-runtime --static-stdlib --force "$@" -o "$work/owned/check" > "$work/owned/build.log" 2>&1; then cat "$work/owned/build.log" >&2; exit 1; fi
 	[ "$target" != host ] || "$work/owned/check"
 	printf 'Known stdlib assembly keeps its runtime dependency and symbol binding: %s\n' "$target"
 done

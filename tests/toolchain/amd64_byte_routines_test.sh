@@ -88,10 +88,10 @@ reject 'basic freestanding runtime does not provide heap allocation' --runtime b
 printf '@asm none/amd64 "start.S"\nfn memcmp(a:uint64,b:uint64,n:uint64) int64 { ret int64(a+b+n)+73 }\nfn KernelMain() int64 { ret memcmp(1,2,3)-79 }\n' > "$work/project/main.meh"
 run build --runtime none; execute
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  mkdir "$work/llvm"
  cp "$fixture/main.meh" "$work/project/main.meh"
- run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/control.ll"
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/main.meh" --stdlib "$stdlib" --freestanding --runtime basic --target linux/amd64 --force -o "$work/llvm/control.ll"
  run "$AMD64_RAW_OPT" '--passes=default<O2>' "$work/llvm/control.ll" -o "$work/llvm/control.bc"
  run "$AMD64_RAW_LLC" -filetype=obj "$work/llvm/control.bc" -o "$work/llvm/control.o"
  driver "$work/llvm/control.o" "$fixture/driver.c"

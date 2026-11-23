@@ -17,8 +17,13 @@ unset MEH_MEMORY_TRACE_OUTPUT MEH_MEMORY_TRACE_MAX_EVENTS MEH_MEMORY_TRACE_MAX_O
 fixture="$root/tests/toolchain/fixtures/memory_trace/main.meh"
 fail() { cat "$work/build.log" "$work/stderr" 2>/dev/null >&2 || true; printf '%s\n' "$*" >&2; exit 1; }
 for backend in ${MEH_TRACE_BACKENDS:-native}; do
-	MEH_BACKEND=; [ "$backend" != llvm ] || MEH_BACKEND=llvm; export MEH_BACKEND
-	"$timeout" -k 5 180 "$compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib --runtime full --profile-symbols --strip never -F -o "$work/program" > "$work/build.log" 2>&1 || fail 'full trace build failed'
+	selected_compiler=$compiler
+	selection=
+	if [ "$backend" = llvm ]; then
+		selected_compiler=${MEH_TEST_LLVM_COMPILER:?set MEH_TEST_LLVM_COMPILER to the historical compiler}
+		selection=llvm
+	fi
+	MEH_BACKEND="$selection" "$timeout" -k 5 180 "$selected_compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib --runtime full --profile-symbols --strip never -F -o "$work/program" > "$work/build.log" 2>&1 || fail 'full trace build failed'
 	for scenario in normal truncated overflow; do
 		capacity=100000; objects=65536
 		[ "$scenario" != truncated ] || capacity=8
@@ -33,7 +38,7 @@ for backend in ${MEH_TRACE_BACKENDS:-native}; do
 	cp "$work/normal.trace" "$work/bad.trace"
 	printf x >> "$work/bad.trace"
 	if ruby "$root/scripts/memory-trace.rb" "$work/bad.trace" "$work/program" > "$work/stdout" 2> "$work/stderr"; then fail 'decoder accepted a malformed trace'; fi
-	"$timeout" -k 5 180 "$compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib --runtime auto --strip never -F -o "$work/ordinary" > "$work/build.log" 2>&1 || fail 'ordinary build failed'
+	MEH_BACKEND="$selection" "$timeout" -k 5 180 "$selected_compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib --runtime auto --strip never -F -o "$work/ordinary" > "$work/build.log" 2>&1 || fail 'ordinary build failed'
 	MEH_MEMORY_TRACE_OUTPUT="$work/unexpected.trace" "$timeout" -k 2 20 "$work/ordinary" > "$work/stdout" 2> "$work/stderr" || fail 'ordinary run failed'
 	[ "$(cat "$work/stdout")" = 104 ] && [ ! -e "$work/unexpected.trace" ] || fail 'ordinary build activated tracing'
 	nm "$work/ordinary" > "$work/symbols"

@@ -3,7 +3,7 @@ set -eu
 compiler=${1:?usage: cache_consumed_sources_test.sh COMPILER FROZEN_STDLIB [native|llvm]}
 stdlib=${2:?frozen standard library required}
 backend=${3:-native}
-case "$backend" in native) export MEH_BACKEND= ;; llvm) export MEH_BACKEND=llvm ;; *) printf 'unsupported backend: %s\n' "$backend" >&2; exit 2 ;; esac
+case "$backend" in native) export MEH_BACKEND= ;; llvm) compiler=${MEH_TEST_LLVM_COMPILER:?set MEH_TEST_LLVM_COMPILER to the historical compiler}; export MEH_BACKEND=llvm ;; *) printf 'unsupported backend: %s\n' "$backend" >&2; exit 2 ;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) ;; *) exit 0 ;; esac
 tmp=$(mktemp -d /tmp/meh-cache-consumed.XXXXXX)

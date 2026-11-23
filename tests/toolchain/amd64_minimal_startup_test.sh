@@ -80,9 +80,9 @@ run build; execute 132
 printf 'fn quotient(a:int64,b:int64) int64 { ret a / b }\nfn main() int64 { ret quotient(84,0) }\n' > "$work/project/main.meh"
 run build; execute 132
 test ! -s "$work/tools.log"
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
  sed 's/fn main()/fn KernelMain()/' "$fixture/main.meh" > "$work/project/reference.meh"
- run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/project/reference.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/reference.ll"
+ run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/project/reference.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/reference.ll"
  for optimisation in O0 O2; do
   passes=verify; if [ "$optimisation" = O2 ]; then passes='default<O2>'; fi
   run "$AMD64_RAW_OPT" "--passes=$passes" "$work/reference.ll" -o "$work/reference.bc"

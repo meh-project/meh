@@ -57,15 +57,14 @@ shasum -a 256 "$compiler" "$real_mld" > "$tmp/producers.sha256"
 
 build_case()
 {
-	label=$1; backend=$2; selected=$3; output=$4; source=$5; mode=$6
-	selection=; [ "$backend" = native ] || selection=llvm
+	label=$1; selected=$2; output=$3; source=$4; mode=$5
 	set -- "$compiler" build "$source" --stdlib "$stdlib" --runtime full --linker "$selected" --profile release --strip never --verbose -o "$output"
 	if [ "$mode" = static ]; then set -- "$@" --static-runtime --static-stdlib; fi
 	if [ "$mode" = dynamic ]; then set -- "$@" --static-stdlib; fi
 	if [ "$mode" = dynamic ] && [ -n "$providers" ]; then
-		if ! PATH="$tmp/bin:$PATH" LIBRARY_PATH="$providers" MEH_BACKEND="$selection" "$limit" -k 5 180 "$@" > "$tmp/$label.build.log" 2>&1; then cat "$tmp/$label.build.log" >&2; fail "$label build failed"; fi
+		if ! PATH="$tmp/bin:$PATH" LIBRARY_PATH="$providers" "$limit" -k 5 180 "$@" > "$tmp/$label.build.log" 2>&1; then cat "$tmp/$label.build.log" >&2; fail "$label build failed"; fi
 	else
-		if ! PATH="$tmp/bin:$PATH" MEH_BACKEND="$selection" "$limit" -k 5 180 "$@" > "$tmp/$label.build.log" 2>&1; then cat "$tmp/$label.build.log" >&2; fail "$label build failed"; fi
+		if ! PATH="$tmp/bin:$PATH" "$limit" -k 5 180 "$@" > "$tmp/$label.build.log" 2>&1; then cat "$tmp/$label.build.log" >&2; fail "$label build failed"; fi
 	fi
 }
 run_case()
@@ -81,32 +80,27 @@ run_case()
 # A native child proves the repaired producer policy, independent of how this
 # compiler executable was linked by its previous bootstrap generation.
 native_output="$tmp/output/native child"
-build_case native native mld "$native_output" "$tmp/program source" static
+build_case native mld "$native_output" "$tmp/program source" static
 run_case native "$native_output"
-build_case warm native mld "$native_output" "$tmp/program source" static
+build_case warm mld "$native_output" "$tmp/program source" static
 grep -Fq 'up to date (cached)' "$tmp/warm.build.log" || fail 'warm native mld build did not report cache reuse'
 rm "$native_output"
 
-builtin_output="$tmp/output/builtin app"
-build_case builtin llvm mld "$builtin_output" "$tmp/program source" static
-run_case builtin "$builtin_output"
-rm "$builtin_output"
-
 explicit_output="$tmp/output/explicit app"
-build_case explicit llvm "$real_mld" "$explicit_output" "$tmp/program source" static
+build_case explicit "$real_mld" "$explicit_output" "$tmp/program source" static
 run_case explicit "$explicit_output"
 rm "$explicit_output"
 
 wrapped_output="$tmp/output/wrapped app"
-build_case wrapped llvm "$wrapper" "$wrapped_output" "$tmp/program source" static
+build_case wrapped "$wrapper" "$wrapped_output" "$tmp/program source" static
 run_case wrapped "$wrapped_output"
 [ -s "$MEH_MLD_INTEGRATION_CALLS" ] || fail 'arbitrary-name wrapper was not selected'
 grep -Fxq 'arg=-arch' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed native architecture token'
 grep -Fxq 'arg=arm64' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed architecture operand'
-grep -Fxq 'arg=-demangle' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed driver demangling option'
+grep -Fxq 'arg=-platform_version' "$MEH_MLD_INTEGRATION_ARGV" || fail 'wrapper missed the deployment target'
 cp "$MEH_MLD_INTEGRATION_ARGV" "$tmp/wrapped.argv"
 calls=$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")
-build_case wrapper_repeat llvm "$wrapper" "$wrapped_output" "$tmp/program source" static
+build_case wrapper_repeat "$wrapper" "$wrapped_output" "$tmp/program source" static
 [ "$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")" -gt "$calls" ] || fail 'unattested shell wrapper reused cached output'
 calls=$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")
 
@@ -117,7 +111,7 @@ sed -e "s/'A'/'B'/g" -e 's/invocation A/invocation B/g' "$tmp/wrapper-before" > 
 chmod +x "$wrapper"
 touch -r "$tmp/wrapper-before" "$wrapper"
 [ "$(wc -c < "$wrapper")" -eq "$(wc -c < "$tmp/wrapper-before")" ] || fail 'wrapper size changed'
-build_case changed llvm "$wrapper" "$wrapped_output" "$tmp/program source" static
+build_case changed "$wrapper" "$wrapped_output" "$tmp/program source" static
 [ "$(wc -l < "$MEH_MLD_INTEGRATION_CALLS")" -gt "$calls" ] || fail 'changed wrapper reused stale artifact'
 grep -Fxq B "$MEH_MLD_INTEGRATION_CALLS" || fail 'new wrapper generation was not invoked'
 run_case changed "$wrapped_output"
@@ -127,7 +121,7 @@ rm "$wrapped_output"
 # arbitrary-path linker, without suppressing an explicit chained-output request.
 : > "$MEH_MLD_INTEGRATION_ARGV"
 dynamic_output="$tmp/output/dynamic app"
-build_case dynamic llvm "$wrapper" "$dynamic_output" "$tmp/program source" dynamic
+build_case dynamic "$wrapper" "$dynamic_output" "$tmp/program source" dynamic
 provider_root=$cache
 [ -z "$providers" ] || provider_root=$providers
 find "$provider_root" -type f -name libmeh_runtime_full.dylib > "$tmp/full-runtime.path"
@@ -139,8 +133,9 @@ grep -Fxq '_mehfn.MehRuntimeDiagnosticsFull' "$tmp/full-runtime.exports.log" || 
 grep -Fxq '@rpath/libmeh_runtime_full.dylib' "$tmp/full-runtime.install-id.log" || fail 'Full runtime install ID differs'
 shasum -a 256 "$full_runtime" > "$tmp/full-runtime.sha256"
 run_case dynamic "$dynamic_output"
-grep -Fxq 'arg=-no_fixup_chains' "$MEH_MLD_INTEGRATION_ARGV" || fail 'generic classic default missing'
-if grep -Fxq 'arg=-fixup_chains' "$MEH_MLD_INTEGRATION_ARGV"; then fail 'unexpected generated chained-output request'; fi
+/usr/bin/otool -l "$dynamic_output" > "$tmp/dynamic.commands"
+grep -Eq 'cmd LC_DYLD_INFO(_ONLY)?$' "$tmp/dynamic.commands" || fail 'classic dyld metadata missing'
+if grep -Eq 'cmd LC_DYLD_CHAINED_FIXUPS$' "$tmp/dynamic.commands"; then fail 'unexpected chained fixups'; fi
 rm "$dynamic_output"
 
 expect_failure()
@@ -149,7 +144,7 @@ expect_failure()
 	output="$tmp/output/$label preserved"
 	printf 'preserve existing output\n' > "$output"
 	status=0
-	PATH="$tmp/bin:$PATH" MEH_BACKEND=llvm "$limit" -k 5 180 "$compiler" build "$source" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker "$selected" --profile release --strip never --force -o "$output" > "$tmp/$label.build.log" 2>&1 || status=$?
+	PATH="$tmp/bin:$PATH" "$limit" -k 5 180 "$compiler" build "$source" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker "$selected" --profile release --strip never --force -o "$output" > "$tmp/$label.build.log" 2>&1 || status=$?
 	[ "$status" = 1 ] || { cat "$tmp/$label.build.log" >&2; fail "$label did not reject with status1"; }
 	grep -Fq -- "$needle" "$tmp/$label.build.log" || { cat "$tmp/$label.build.log" >&2; fail "$label lost selected-tool diagnostic"; }
 	printf 'preserve existing output\n' > "$tmp/expected-preserved"

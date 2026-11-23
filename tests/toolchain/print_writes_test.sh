@@ -46,10 +46,9 @@ ruby - "$tmp/program/main.meh" <<'BINARY'
 path = ARGV[0]
 File.binwrite(path, File.binread(path).gsub('\\0', "\0"))
 BINARY
-for backend in direct llvm; do
-	if [ "$backend" = llvm ]; then export MEH_BACKEND=llvm; else unset MEH_BACKEND; fi
-	"$compiler" build --stdlib "$root/stdlib" "$tmp/program" -o "$tmp/$backend" --force >"$tmp/build.out" 2>"$tmp/build.err" || { cat "$tmp/build.err" >&2; exit 1; }
-	ruby - "$tmp/$backend" <<'RUBY'
+backend=direct
+"$compiler" build --stdlib "$root/stdlib" "$tmp/program" -o "$tmp/$backend" --force >"$tmp/build.out" 2>"$tmp/build.err" || { cat "$tmp/build.err" >&2; exit 1; }
+ruby - "$tmp/$backend" <<'RUBY'
 require 'timeout'
 executable = ARGV[0]
 expected = "A\0B".b * 1048576
@@ -79,5 +78,4 @@ Timeout.timeout(60) do
 end
 raise 'write failed or timer never interrupted' unless $?.success?
 RUBY
-done
 printf 'print_writes_test: ok\n'

@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: bulk_bytes_test.sh COMPILER}
-work=$(mktemp -d /tmp/meh-bulk-bytes-test.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-bulk-bytes-test.XXXXXX")
 cleanup() {
 	status=$?
 	if [ "$status" = 0 ]; then rm -rf "$work"; else echo "bulk byte artefacts: $work" >&2; fi
@@ -20,22 +20,20 @@ puts File.read("#{root}/copy.meh").sub('fn main()', 'fn checkCopies()')
 puts 'fn main() { checkClones(); checkMemory(); checkCopies() }'
 RUBY
 unset MEH_RUNTIME MEH_RUNTIME_LIB MEH_BACKEND MEH_BACKEND_OBJECT_ONLY MEH_LEAK MEH_CORO_STATS
-for backend in native llvm; do
-	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
-	if ! MEH_BACKEND="$selection" MEH_CACHE_DIR="$work/cache" "$timeout" -k 5 240 \
-		"$compiler" build "$work/main.meh" --stdlib "$root/stdlib" --runtime full \
-		--static-runtime --static-stdlib --force -o "$work/$backend" > "$work/$backend.build.log" 2>&1; then
-		cat "$work/$backend.build.log" >&2; exit 1
-	fi
-	if ! MEH_LEAK=1 "$timeout" -k 5 60 "$work/$backend" > "$work/stdout" 2> "$work/stderr"; then
-		cat "$work/stdout" "$work/stderr" >&2; exit 1
-	fi
-	printf '%s\n' 'byte clones: independent values and empty allocations passed' \
-		'bulk bytes: guarded bounds, alignments, overlap and clearing passed' \
-		'checked byte copy: bounds, overlap and nil slices passed' | cmp - "$work/stdout"
-	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' | cmp - "$work/stderr"
-	printf 'bulk bytes: %s passed\n' "$backend"
-done
+backend=native
+if ! MEH_CACHE_DIR="$work/cache" "$timeout" -k 5 240 \
+	"$compiler" build "$work/main.meh" --stdlib "$root/stdlib" --runtime full \
+	--static-runtime --static-stdlib --force -o "$work/$backend" > "$work/$backend.build.log" 2>&1; then
+	cat "$work/$backend.build.log" >&2; exit 1
+fi
+if ! MEH_LEAK=1 "$timeout" -k 5 60 "$work/$backend" > "$work/stdout" 2> "$work/stderr"; then
+	cat "$work/stdout" "$work/stderr" >&2; exit 1
+fi
+printf '%s\n' 'byte clones: independent values and empty allocations passed' \
+	'bulk bytes: guarded bounds, alignments, overlap and clearing passed' \
+	'checked byte copy: bounds, overlap and nil slices passed' | cmp - "$work/stdout"
+printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' | cmp - "$work/stderr"
+printf 'bulk bytes: %s passed\n' "$backend"
 "$timeout" -k 5 60 "$compiler" script --stdlib "$root/stdlib" "$fixture/clone.meh" > "$work/script.stdout" 2> "$work/script.stderr"
 printf 'byte clones: independent values and empty allocations passed\n' | cmp - "$work/script.stdout"
 test ! -s "$work/script.stderr"

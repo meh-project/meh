@@ -122,9 +122,9 @@ for declaration in 'mut unused:int64 = 1 / 0' 'mut unused:bool = helper() == 2' 
 	cmp "$work/expected" "$work/rejected"
 done
 test ! -s "$work/tools.log" || { cat "$work/tools.log" >&2; exit 1; }
-if [ -n "${AMD64_GLOBALS_OPT:-}" ] && [ -n "${AMD64_GLOBALS_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_GLOBALS_OPT:-}" ] && [ -n "${AMD64_GLOBALS_LLC:-}" ]; then
 	mkdir "$work/llvm"
-	run env MEH_BACKEND=llvm MEH_CACHE_DIR="$work/cache" "$compiler" emit-ir "$work/object/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/llvm/control.ll"
+	run env MEH_BACKEND=llvm MEH_CACHE_DIR="$work/cache" "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/object/main.meh" --stdlib "$stdlib" --target linux/amd64 --freestanding --runtime minimal --force -o "$work/llvm/control.ll"
 	run "$AMD64_GLOBALS_OPT" '--passes=default<O2>' "$work/llvm/control.ll" -o "$work/llvm/control.bc"
 	run "$AMD64_GLOBALS_LLC" -filetype=obj "$work/llvm/control.bc" -o "$work/llvm/globals.o"
 	sed 's/"globals\./"mehfn.globals./g' "$work/driver.c" > "$work/llvm/driver.c"

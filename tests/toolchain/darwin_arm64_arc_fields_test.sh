@@ -45,8 +45,10 @@ end
 RUBY
  printf 'PASS native list-field borrowing, effectful fallback, bounds-preserving reads and stores: %s\n' "$mode"
 done
-run env MEH_BACKEND=llvm MEH_CACHE_DIR="$work/llvm-cache" "$timeout" -k 5 90 "$compiler" build "$source" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$work/programme"
-execute
-execute effects
-bounds
-printf 'PASS LLVM list-field reads, replacement and bounds semantic controls\n'
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ]; then
+	run env MEH_BACKEND=llvm MEH_CACHE_DIR="$work/llvm-cache" "$timeout" -k 5 90 "$MEH_TEST_LLVM_COMPILER" build "$source" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$work/programme"
+	execute
+	execute effects
+	bounds
+	printf 'PASS LLVM list-field reads, replacement and bounds semantic controls\n'
+fi

@@ -154,8 +154,8 @@ if [ "$rooted" != 1 ]; then
 		driver "$work/large/$pipeline/combined.o" "$work/large/driver.c"
 		printf 'PASS large recursive scalar frame: %s\n' "$pipeline"
 	done
-	if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
-		run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/large/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/large/reference.ll"
+	if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+		run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/large/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/large/reference.ll"
 		run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.LargeParams "$work/large/reference.ll" -o "$work/large/reference.bc"
 		printf '#define LLVM_CONTROL 1\n#define PREFIX "mehfn."\n' > "$work/large/reference.c"
 		cat "$work/large/driver.c" >> "$work/large/reference.c"
@@ -170,10 +170,10 @@ if [ "$rooted" != 1 ]; then
 fi
 [ ! -s "$work/blocked.log" ] || { cat "$work/blocked.log" >&2; exit 1; }
 # Keep the ordinary LLVM numeric/ABI oracle independent of native stack checks.
-if [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ] && [ -n "${AMD64_RAW_OPT:-}" ] && [ -n "${AMD64_RAW_LLC:-}" ]; then
 	reference_runtime=none
 	if [ "$rooted" = 1 ]; then reference_runtime=minimal; fi
-	run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/main.meh" --stdlib "$stdlib" \
+	run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/main.meh" --stdlib "$stdlib" \
 		--freestanding --runtime "$reference_runtime" --target linux/amd64 --force -o "$work/reference.ll"
 	run "$AMD64_RAW_OPT" --passes=internalize,globaldce,verify \
 		--internalize-public-api-list=mehfn.Recur,mehfn.BitRecur,mehfn.MutualA,mehfn.Borrowed,mehfn.BorrowedStack,mehfn.BorrowedFloat "$work/reference.ll" -o "$work/reference.bc"

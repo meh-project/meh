@@ -36,7 +36,7 @@ cat "$stdlib/runtime/asm/syscall_linux_x86_64.s" >> "$work/support.s"
 for kind in native update available; do cat "$stdlib/runtime/asm/crc32_${kind}_linux_x86_64.s" >> "$work/support.s"; done
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
-margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/build_stackfeedback.meh")
+margin=$(sed -n 's/^const stackCheckMargin:int64 = \([0-9][0-9]*\)$/\1/p' "$root/mehc/native_stack_policy.meh")
 [ -n "$margin" ] || { printf 'Missing native callback margin\n' >&2; exit 1; }
 printf '#define CALLBACK_MARGIN %s\n' "$margin" > "$work/caller.c"
 run ruby -e 'source=File.read(ARGV[0]); names={"EXEC_SIZE"=>"Size","STACK_OFFSET"=>"StackOffset","RESERVATION_OFFSET"=>"ReservationOffset","COMMITTED_OFFSET"=>"CommittedOffset","FLAG_OFFSET"=>"ArenaOffset","USABLE_OFFSET"=>"UsableOffset","GUARD_OFFSET"=>"GuardOffset","SCRUB_OFFSET"=>"ScrubOffset"}; File.open(ARGV[1],"a") {|f| names.each {|macro,name| value=source[/^const CoroExec#{name}:int64 = (\d+)$/,1] or abort "missing arena #{name}"; f.puts "#define ARENA_#{macro} #{value}"}}' "$stdlib/runtime/syscall_linux_x86_64.meh" "$work/caller.c"
@@ -236,16 +236,18 @@ mkdir "$work/reference"
 cat "$fixture/runtime.meh" "$frames/context_sp_abi.meh" "$frames/signal_context_abi.meh" "$frames/frame_address_runtime.meh" > "$work/reference/runtime.meh"
 cat "$fixture/raw.meh" "$frames/frame_address_calls.meh" > "$work/reference/raw.meh"
 run ruby -e 'runtime=File.read(ARGV[0]).gsub(/^@mod runtime\n/,""); caller=(File.read(ARGV[1])+File.read(ARGV[2])).sub("@mod tls\n","").sub("@inc runtime\n","").gsub("runtime.Read","Read"); File.write(ARGV[3],runtime+caller)' "$work/reference/runtime.meh" "$fixture/main.meh" "$work/reference/raw.meh" "$work/reference/main.meh"
-run env MEH_BACKEND=llvm "$compiler" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
-run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Length,mehfn.Profile,mehfn.Sync,mehfn.Worker,mehfn.Coroutine,mehfn.Entry,mehfn.Crc,mehfn.CrcAvailable,mehfn.Context,mehfn.Signal,mehfn.SignalWrite,mehfn.SignalLimit,mehfn.Prepare,mehfn.Frames,mehfn.ContextMove,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.PeakRSS,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
-printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
-cat "$work/caller.c" >> "$work/reference.c"
-for level in 0 2; do
- passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
- run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
- run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
- run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference.o" "$work/support.o" -o "$work/combined.o"
- execute "$work/combined.o" "$work/reference.c"
- printf 'PASS runtime leaf contracts: LLVM O%s at 2/4/10 threads\n' "$level"
-done
+if [ -n "${MEH_TEST_LLVM_COMPILER:-}" ]; then
+	run env MEH_BACKEND=llvm "$MEH_TEST_LLVM_COMPILER" emit-ir "$work/reference/main.meh" --stdlib "$stdlib" --freestanding --runtime none --target linux/amd64 --force -o "$work/control.ll"
+	run "${AMD64_RAW_OPT:-opt}" --passes=internalize,globaldce,verify --internalize-public-api-list=mehfn.Length,mehfn.Profile,mehfn.Sync,mehfn.Worker,mehfn.Coroutine,mehfn.Entry,mehfn.Crc,mehfn.CrcAvailable,mehfn.Context,mehfn.Signal,mehfn.SignalWrite,mehfn.SignalLimit,mehfn.Prepare,mehfn.Frames,mehfn.ContextMove,mehfn.StackLimit,mehfn.Kernel,mehfn.RawWorker,mehfn.Callback,mehfn.Query,mehfn.PeakRSS,mehfn.ArenaAssign,mehfn.ArenaClear,mehfn.Clock,mehfn.Memory,mehfn.RawFrame,mehfn.Relocate "$work/control.ll" -o "$work/control.bc"
+	printf '#define TLS_PREFIX "mehfn."\n#define RAW_TLS_CONTROL 1\n' > "$work/reference.c"
+	cat "$work/caller.c" >> "$work/reference.c"
+	for level in 0 2; do
+	 passes=verify; if [ "$level" = 2 ]; then passes='default<O2>,verify'; fi
+	 run "${AMD64_RAW_OPT:-opt}" "--passes=$passes" "$work/control.bc" -o "$work/optimised.bc"
+	 run "${AMD64_RAW_LLC:-llc}" -O"$level" -filetype=obj -relocation-model=pic "$work/optimised.bc" -o "$work/reference.o"
+	 run "${AMD64_FREESTANDING_LD:-ld.lld}" -r "$work/reference.o" "$work/support.o" -o "$work/combined.o"
+	 execute "$work/combined.o" "$work/reference.c"
+	 printf 'PASS runtime leaf contracts: LLVM O%s at 2/4/10 threads\n' "$level"
+	done
+fi
 [ ! -s "$work/denied.log" ] || { cat "$work/denied.log" >&2; exit 1; }

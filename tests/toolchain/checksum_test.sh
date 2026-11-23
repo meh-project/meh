@@ -27,25 +27,16 @@ emit_ir()
 {
 	target=$1
 	file="$tmp/$(printf '%s' "$target" | tr / -).ll"
-	MEH_CACHE_DIR="$tmp/cache-$target" MEH_BACKEND=llvm \
+	MEH_CACHE_DIR="$tmp/cache-$target" \
 		"$compiler" emit-ir "$root/tests/toolchain/checksum.meh" -T "$target" \
 			--stdlib "$root/stdlib" -o "$file" --force >/dev/null || fail "could not emit $target IR"
 	"$llvm_opt" -passes=verify -disable-output "$file" || fail "$target IR failed verification"
 	echo "$file"
 }
 
-portable=$(emit_ir linux/x86_64)
-grep -q 'lshr i64' "$portable" || fail "portable CRC lowering missing"
-if grep -q 'asm.*crc32[bxc]' "$portable"; then fail "portable target contains AArch64 CRC assembly"; fi
-
 wasi=$(emit_ir wasi/wasm32)
 grep -q 'lshr i64' "$wasi" || fail "WASI CRC lowering missing"
-
-arm=$(emit_ir macos/arm64)
-grep -q 'crc32b' "$arm" || fail "AArch64 CRC32 byte assembly missing"
-grep -q 'crc32cb' "$arm" || fail "AArch64 CRC32C byte assembly missing"
-grep -q 'crc32x' "$arm" || fail "AArch64 CRC32 word assembly missing"
-grep -q 'crc32cx' "$arm" || fail "AArch64 CRC32C word assembly missing"
+if grep -q 'asm.*crc32[bxc]' "$wasi"; then fail "WASI contains AArch64 CRC assembly"; fi
 
 if "$compiler" check --stdlib "$root/stdlib" "$root/tests/reject/raw_crc32_arity.meh" >"$tmp/arity.log" 2>&1; then
 	fail "accepted CRC primitive with invalid arity"
