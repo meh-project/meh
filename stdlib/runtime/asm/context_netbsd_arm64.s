@@ -151,15 +151,15 @@ meh_stack_prepare:
 	add x0, x0, :lo12:meh_stack_growth_handler
 	str x0, [x21]
 	mov w0, #0x41
-	str w0, [x21, #12]
+	str w0, [x21, #24]
 	mov w0, #11
 	mov x1, x21
 	mov x2, #0
-	bl sigaction
+	bl __sigaction_siginfo
 	mov w0, #10
 	mov x1, x21
 	mov x2, #0
-	bl sigaction
+	bl __sigaction_siginfo
 	b 9f
 8:
 	bl mehfn.meh_oom
@@ -192,10 +192,8 @@ meh_process_peak_rss:
 	stp x19, x30, [sp, #160]
 	mov w0, #0
 	add x1, sp, #16
-	// NetBSD getrusage is 445.
-	mov x8, #445
-	svc #0
-	b.cc 1f
+	svc #445	// getrusage
+	b.cs 1f
 	ldr x0, [sp, #48]
 	lsl x0, x0, #10
 	b 2f
@@ -276,9 +274,7 @@ meh_native_cond_wait:
 	ret
 .globl meh_native_thread_id
 meh_native_thread_id:
-	// NetBSD _lwp_self is 311, matching the x86_64 target.
-	mov x8, #311
-	svc #0
+	svc #311	// _lwp_self
 	ret
 .globl meh_native_page_size
 meh_native_page_size:
@@ -341,9 +337,8 @@ meh_monotonic_ns:
 	// NetBSD CLOCK_MONOTONIC is 3 and clock_gettime is 427.
 	mov w0, #3
 	add x1, sp, #16
-	mov x8, #427
-	svc #0
-	cbnz x0, 1f
+	svc #427
+	b.cs 1f
 	ldr x0, [sp, #16]
 	mov w2, #0xca00
 	movk w2, #0x3b9a, lsl #16
@@ -359,8 +354,7 @@ meh_monotonic_ns:
 .globl meh_stack_commit_growth
 meh_stack_commit_growth:
 	mov x2, #3
-	mov x8, #74
-	svc #0
+	svc #74	// mprotect
 	ret
 .globl meh_stack_grow_more
 meh_stack_grow_more:

@@ -55,6 +55,11 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 - Track remaining production dependencies on `ld.lld`, foreign-language
   compilation and LLVM-backed targets separately from assembly acceptance.
+- Complete native OpenBSD linking with its ELF and indirect-branch protections,
+  Darwin debug companions and in-process freestanding script linking.
+- Complete the hosted release matrix for both architectures, including glibc and
+  musl, and verify self-hosting and relocated archives with external tools
+  blocked before publishing compiler sizes.
 
 ## Memory tracing
 
