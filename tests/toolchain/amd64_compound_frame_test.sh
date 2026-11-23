@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=${1:?usage: amd64_compound_frame_test.sh COMPILER [STDLIB]}
+stdlib=${2:-$root/stdlib}
+work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-compound-frame.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+export MEH_BACKEND_OBJECT_ONLY=1 MEH_AMD64_CALLABLE_ABI=closed MEH_EXTERNAL_TOOLS=deny MEH_CACHE_DIR="$work/cache"
+
+# The frame is full. A fixed local RHS needs no additional expression slot.
+{
+	printf 'fn Update() int64 {\n'
+	index=0
+	while [ "$index" -lt 30 ]; do
+		printf '\tvalue%s:int64 = %s\n' "$index" "$index"
+		index=$((index+1))
+	done
+	printf '\tvalue29 += value28\n\tret value29\n}\n'
+} > "$work/main.meh"
+
+build() {
+	MEH_AMD64_PIPELINE=$1 "$compiler" build "$work/main.meh" --stdlib "$stdlib" \
+		--target linux/amd64 --runtime none --force -o "$work/result.o" > "$work/build.log" 2>&1
+}
+if build legacy || ! grep -Fq 'expression exceeds the scalar frame bound' "$work/build.log"; then
+	cat "$work/build.log" >&2
+	exit 1
+fi
+for pipeline in local registers; do
+	build "$pipeline" || { cat "$work/build.log" >&2; exit 1; }
+	test -s "$work/result.o"
+done
+printf '%s\n' 'AMD64 compound assignment fits a full scalar frame'
