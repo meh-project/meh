@@ -24,10 +24,12 @@ imports are deprecated and scheduled for removal.
 | macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
 | Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
 | FreeBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Cross-builds use the matching FreeBSD 15.1 sysroot. |
+| NetBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Hosted cross-builds use a NetBSD 11.1 sysroot. |
+
 | WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
 | Ennui and freestanding ARM64 | Ennui uses native POOKA/ENCL output by default. Freestanding kernel output follows the documented constraints. |
 
-Linux and macOS are the primary native platforms. NetBSD/OpenBSD await usable
+Linux and macOS are the primary native platforms. OpenBSD awaits usable
 contributed LLVM 23 toolchains and acceptance. Windows and embedded devices
 remain future wishes. Practical WASM execution/embedding is a goal.
 

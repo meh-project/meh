@@ -43,8 +43,9 @@ bzero:
 .globl meh_tls_worker_get
 meh_tls_worker_get:
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	ldr x0, [x0]
 	ret
 .globl meh_tls_worker_set
@@ -52,16 +53,18 @@ meh_tls_worker_set:
 	stp x19, x30, [sp, #-16]!
 	mov x19, x0
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	str x19, [x0]
 	ldp x19, x30, [sp], #16
 	ret
 .globl meh_tls_coro_get
 meh_tls_coro_get:
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	ldr x0, [x0, #8]
 	ret
 .globl meh_tls_coro_set
@@ -69,8 +72,9 @@ meh_tls_coro_set:
 	stp x19, x30, [sp, #-16]!
 	mov x19, x0
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	str x19, [x0, #8]
 	ldp x19, x30, [sp], #16
 	ret
@@ -88,8 +92,9 @@ meh_tls_stack_limit_set:
 .globl meh_tls_alt_stack_get
 meh_tls_alt_stack_get:
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	ldr x0, [x0, #24]
 	ret
 .globl meh_tls_alt_stack_set
@@ -97,8 +102,9 @@ meh_tls_alt_stack_set:
 	stp x19, x30, [sp, #-16]!
 	mov x19, x0
 	mrs x0, tpidr_el0
-	add x0, x0, :tprel_hi12:meh_tls_state
-	add x0, x0, :tprel_lo12_nc:meh_tls_state
+	adrp x1, :gottprel:meh_tls_state
+	ldr x1, [x1, #:gottprel_lo12:meh_tls_state]
+	add x0, x0, x1
 	str x19, [x0, #24]
 	ldp x19, x30, [sp], #16
 	ret

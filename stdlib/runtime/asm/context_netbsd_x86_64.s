@@ -40,25 +40,29 @@ bzero:
 .globl meh_tls_worker_get
 .type meh_tls_worker_get,@function
 meh_tls_worker_get:
-	movq %fs:meh_tls_state@TPOFF, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:(%r10), %rax
 	retq
 .size meh_tls_worker_get, .-meh_tls_worker_get
 .globl meh_tls_worker_set
 .type meh_tls_worker_set,@function
 meh_tls_worker_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:(%r10)
 	retq
 .size meh_tls_worker_set, .-meh_tls_worker_set
 .globl meh_tls_coro_get
 .type meh_tls_coro_get,@function
 meh_tls_coro_get:
-	movq %fs:meh_tls_state@TPOFF+8, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:8(%r10), %rax
 	retq
 .size meh_tls_coro_get, .-meh_tls_coro_get
 .globl meh_tls_coro_set
 .type meh_tls_coro_set,@function
 meh_tls_coro_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF+8
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:8(%r10)
 	retq
 .size meh_tls_coro_set, .-meh_tls_coro_set
 .globl meh_tls_stack_limit_get
@@ -81,13 +85,15 @@ meh_tls_stack_limit_set:
 .globl meh_tls_alt_stack_get
 .type meh_tls_alt_stack_get,@function
 meh_tls_alt_stack_get:
-	movq %fs:meh_tls_state@TPOFF+24, %rax
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:24(%r10), %rax
 	retq
 .size meh_tls_alt_stack_get, .-meh_tls_alt_stack_get
 .globl meh_tls_alt_stack_set
 .type meh_tls_alt_stack_set,@function
 meh_tls_alt_stack_set:
-	movq %rdi, %fs:meh_tls_state@TPOFF+24
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %rdi, %fs:24(%r10)
 	retq
 .size meh_tls_alt_stack_set, .-meh_tls_alt_stack_set
 
@@ -207,17 +213,64 @@ meh_native_mutex_unlock:
 	xchgl %eax, (%rdi)
 	retq
 .globl meh_native_thread_create
+.globl meh_native_thread_create_host
 meh_native_thread_create:
-	subq $8, %rsp
-	callq pthread_create
-	addq $8, %rsp
-	retq
+meh_native_thread_create_host:
+	movq pthread_create@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
+.globl meh_native_dladdr_host
+meh_native_dladdr_host:
+	movq dladdr@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
+.globl meh_native_flock_host
+meh_native_flock_host:
+	movq flock@GOTPCREL(%rip), %r11
+	jmp .Lmeh_native_host_call
+.globl meh_native_math_host
+meh_native_math_host:
+	movq %rdi, %r11
+	jmp .Lmeh_native_host_call
 .globl meh_native_thread_join
+.globl meh_native_thread_join_host
 meh_native_thread_join:
-	subq $8, %rsp
-	callq pthread_join
-	addq $8, %rsp
+meh_native_thread_join_host:
+	movq pthread_join@GOTPCREL(%rip), %r11
+.Lmeh_native_host_call:
+	// Keep foreign libc frames on the suspended host stack. These entries
+	// do not run Meh code on the calling thread or move its coroutine stack.
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	movq %rsp, %rbx
+	movq %r11, %r13
+	movq %r15, %r12
+	testq %r12, %r12
+	je 2f
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %fs:8(%r10), %rax
+	testq %rax, %rax
+	je 3f
+	movq 8(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	movq 48(%rax), %rax
+	testq %rax, %rax
+	je 3f
+	subq $128, %rax
+	andq $-16, %rax
+	movq %rax, %rsp
+	xorq %r15, %r15
+2:
+	callq *%r13
+	movslq %eax, %rax
+	movq %rbx, %rsp
+	movq %r12, %r15
+	popq %r13
+	popq %r12
+	popq %rbx
 	retq
+3:
+	ud2
 .globl meh_native_cond_signal
 meh_native_cond_signal:
 	lock incl (%rdi)
