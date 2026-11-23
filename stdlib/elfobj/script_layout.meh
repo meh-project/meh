@@ -1,0 +1,230 @@
+@mod elfobj
+@inc strings
+
+class scriptPlacement
+{
+	section:Section
+	group:scriptSection
+	selector:scriptStep
+	live:bool
+	discard:bool
+	output:int64
+	address:uint64
+}
+
+class scriptOutput
+{
+	name:string
+	segment:string
+	flags:uint64
+	address:uint64
+	size:uint64
+	fileSize:uint64
+	alignment:int64
+	offset:int64
+}
+
+class scriptImage
+{
+	input:Object
+	definitions:map[string]int64
+	placements:[]scriptPlacement
+	outputs:[]scriptOutput
+	entry:uint64
+	location:uint64
+
+	fn init(input:Object, definitions:map[string]int64)
+	{
+		self.input = input; self.definitions = definitions
+		self.placements = new([]scriptPlacement); self.outputs = new([]scriptOutput)
+	}
+}
+
+fn scriptMatches(name:string, pattern:string) bool
+{
+	if !strings.HasSuffix(pattern, "*") { ret name == pattern }
+	ret strings.HasPrefix(name, str(strbytes(pattern), 0, len(pattern) - 1))
+}
+
+extend class scriptImage
+{
+	fn define(script:elfScript) error
+	{
+		for group = script.sections
+		{
+			for step = group.steps
+			{
+				if step.kind == "match" or step.name == "." { continue }
+				_, exists = self.definitions[step.name]
+				if exists { ret objectError("duplicate linker script symbol '" + step.name + "'") }
+				symbol = new Symbol; symbol.name = step.name; symbol.binding = Global; symbol.section = Absolute
+				self.definitions[step.name] = len(self.input.symbols)
+				append(self.input.symbols, symbol)
+			}
+		}
+		for index, symbol = self.input.symbols
+		{
+			if symbol.section != Common { continue }
+			owner, found = self.definitions[symbol.name]
+			if found and owner != index { continue }
+			if symbol.value > uint64(MaxObjectBytes) or symbol.size > uint64(MaxObjectBytes) or
+				(symbol.value != 0 and (symbol.value & (symbol.value - 1)) != 0)
+			{ ret objectError("invalid ELF common symbol '" + symbol.name + "'") }
+			section = new Section("COMMON")
+			section.type = Nobits; section.size = int64(symbol.size); section.flags = Alloc | Write
+			for uint64(1) << section.alignment < symbol.value { section.alignment += 1 }
+			append(self.input.sections, section)
+			symbol.section = len(self.input.sections); symbol.value = 0
+		}
+		ret nil
+	}
+
+	fn assign(script:elfScript)
+	{
+		for section = self.input.sections
+		{
+			place = new scriptPlacement; place.section = section
+			append(self.placements, place)
+			if (section.flags & Alloc) == 0 { continue }
+			for group = script.sections
+			{
+				for step = group.steps
+				{
+					if step.kind != "match" or !scriptMatches(section.name, step.name) { continue }
+					place.group = group; place.selector = step; place.discard = group.name == "/DISCARD/"
+					break
+				}
+				if place.selector != nil { break }
+			}
+		}
+	}
+
+	fn retain(entry:string) Symbol, error
+	{
+		root:Symbol = nil; work = new([]int64)
+		selected, defined = self.definitions[entry]
+		for index, symbol = self.input.symbols
+		{
+			if symbol.name != entry or symbol.section <= 0 or symbol.section > len(self.placements) or (defined and index != selected) { continue }
+			if root != nil { ret nil, objectError("duplicate linker entry symbol '" + entry + "'") }
+			root = symbol
+		}
+		if root == nil { ret nil, objectError("missing linker entry symbol '" + entry + "'") }
+		append(work, root.section - 1)
+		for index, place = self.placements { if place.selector != nil and place.selector.keep and !place.discard { append(work, index) } }
+		for index = 0; index < len(work); index += 1
+		{
+			place = self.placements[work[index]]
+			if place.live { continue }
+			if place.discard or (place.section.flags & Alloc) == 0 { ret nil, objectError("live reference to discarded ELF section '" + place.section.name + "'") }
+			place.live = true
+			for relocation = place.section.relocations
+			{
+				symbol = self.input.symbols[relocation.symbol]
+				if symbol.binding != Local
+				{
+					target, found = self.definitions[symbol.name]
+					if found { relocation.symbol = target; symbol = self.input.symbols[target] }
+				}
+				if symbol.section == Absolute or (symbol.section == Undefined and symbol.binding == Weak) { continue }
+				if symbol.section <= 0 or symbol.section > len(self.placements) { ret nil, objectError("undefined symbol '" + symbol.name + "'") }
+				append(work, symbol.section - 1)
+			}
+		}
+		ret root, nil
+	}
+
+	fn setLocation(step:scriptStep, start:uint64) error
+	{
+		value = step.value
+		if step.kind == "here" { value = self.location }
+		else if step.kind == "advance" { value += self.location }
+		else if step.kind == "align" { value = (self.location + value - 1) & ~(value - 1) }
+		else if step.name == "." and start != 0 { value += start }
+		if (step.kind == "advance" or step.kind == "align" or (step.kind == "set" and step.name == "." and start != 0)) and value < self.location
+		{ ret objectError("invalid location change in linker script") }
+		if step.name == "."
+		{
+			if value < self.location { ret objectError("linker script moves the location counter backwards") }
+			self.location = value
+		}
+		else { self.input.symbols[self.definitions[step.name]].value = value }
+		ret nil
+	}
+
+	fn place(place:scriptPlacement, output:scriptOutput, noload:bool) error
+	{
+		s = place.section
+		if s.alignment < 0 or s.alignment > 28 or (s.flags & TLS) != 0 or
+			(s.type != Progbits and s.type != Nobits and s.type != InitArray)
+		{ ret objectError("unsupported freestanding ELF section '" + s.name + "'") }
+		if noload and s.type != Nobits and len(s.data) != 0 { ret objectError("NOLOAD section contains file-backed input '" + s.name + "'") }
+		mask = (uint64(1) << s.alignment) - 1
+		if self.location > ~uint64(0) - mask { ret objectError("ELF section address overflows") }
+		at = (self.location + mask) & ~mask; size = uint64(sectionSize(s))
+		if size > uint64(MaxObjectBytes) or at > ~uint64(0) - size { ret objectError("ELF section extent exceeds limit") }
+		place.address = at; place.output = len(self.outputs) + 1; self.location = at + size
+		output.flags |= s.flags & (Alloc | Write | Exec)
+		if s.type != Nobits and !noload { output.fileSize = self.location - output.address }
+		ret nil
+	}
+
+	fn layout(script:elfScript, root:Symbol) error
+	{
+		names = new(map[string]bool); inherited = ""
+		for group = script.sections
+		{
+			if group.name == ""
+			{
+				e = self.setLocation(group.steps[0], 0); if e != nil { ret e }
+				continue
+			}
+			if group.name == "/DISCARD/" { continue }
+			if names[group.name] { ret objectError("duplicate output section '" + group.name + "'") }
+			names[group.name] = true
+			if group.segment != "" { inherited = group.segment }
+			output = new scriptOutput; output.name = group.name; output.segment = inherited
+			for place = self.placements
+			{
+				if place.live and place.group == group and place.section.alignment > output.alignment { output.alignment = place.section.alignment }
+			}
+			if output.alignment > 28 { ret objectError("unsupported output section alignment") }
+			mask = (uint64(1) << output.alignment) - 1
+			if self.location > ~uint64(0) - mask { ret objectError("output section address overflows") }
+			self.location = (self.location + mask) & ~mask; output.address = self.location
+			for step = group.steps
+			{
+				if step.kind == "match"
+				{
+					for place = self.placements
+					{
+						if !place.live or place.selector != step { continue }
+						e = self.place(place, output, group.noload); if e != nil { ret e }
+					}
+				}
+				else
+				{
+					e = self.setLocation(step, output.address); if e != nil { ret e }
+				}
+			}
+			output.size = self.location - output.address
+			if output.size > uint64(MaxObjectBytes) { ret objectError("output section exceeds size limit") }
+			if output.fileSize != 0 { output.fileSize = output.size }
+			if output.size > 0
+			{
+				if output.flags == 0 { output.flags = Alloc | Write }
+				append(self.outputs, output)
+			}
+		}
+		for place = self.placements
+		{
+			if !place.live or place.group != nil { continue }
+			ret objectError("linker script has no output for live input section '" + place.section.name + "'")
+		}
+		place = self.placements[root.section - 1]
+		if (place.section.flags & Exec) == 0 or root.value >= uint64(len(place.section.data)) or place.output == 0
+		{ ret objectError("linker entry is outside executable data") }
+		self.entry = place.address + root.value
+		ret nil
+	}
+}

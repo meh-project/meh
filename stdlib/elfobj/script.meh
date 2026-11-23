@@ -1,0 +1,266 @@
+@mod elfobj
+
+class scriptToken
+{
+	text:string
+	line:int64
+
+	fn init(text:string, line:int64) { self.text = text; self.line = line }
+}
+
+class scriptStep
+{
+	kind:string
+	name:string
+	value:uint64
+	keep:bool
+}
+
+class scriptSection
+{
+	name:string
+	segment:string
+	noload:bool
+	steps:[]scriptStep
+
+	fn init() { self.steps = new([]scriptStep) }
+}
+
+class scriptSegment
+{
+	name:string
+	kind:int64
+	flags:int64
+}
+
+class elfScript
+{
+	entry:string
+	segments:[]scriptSegment
+	sections:[]scriptSection
+
+	fn init()
+	{
+		self.segments = new([]scriptSegment)
+		self.sections = new([]scriptSection)
+	}
+}
+
+fn scriptPunctuation(c:byte) bool
+{
+	ret c == 40 or c == 41 or c == 123 or c == 125 or c == 58 or c == 59 or c == 61 or c == 43 or c == 42
+}
+
+fn scriptSpace(c:byte) bool { ret c == 9 or c == 10 or c == 13 or c == 32 }
+
+fn scriptTokens(source:string) []scriptToken, error
+{
+	tokens = new([]scriptToken)
+	data = strbytes(source)
+	line:int64 = 1; i:int64 = 0
+	for i < len(source)
+	{
+		c = source[i]
+		if c == 10 { line += 1 }
+		if scriptSpace(c) { i += 1; continue }
+		if c == 47 and i + 1 < len(source) and source[i + 1] == 42
+		{
+			start = line; i += 2
+			for i + 1 < len(source) and !(source[i] == 42 and source[i + 1] == 47)
+			{
+				if source[i] == 10 { line += 1 }
+				i += 1
+			}
+			if i + 1 >= len(source) { ret nil, objectError("linker script line " + start.str() + ": unterminated comment") }
+			i += 2; continue
+		}
+		first = i; i += 1
+		if !scriptPunctuation(c)
+		{
+			for i < len(source) and !scriptSpace(source[i]) and !scriptPunctuation(source[i])
+			{
+				if source[i] == 47 and i + 1 < len(source) and source[i + 1] == 42 { break }
+				i += 1
+			}
+		}
+		append(tokens, new scriptToken(str(data, first, i - first), line))
+	}
+	append(tokens, new scriptToken("", line))
+	ret tokens, nil
+}
+
+class scriptParser
+{
+	tokens:[]scriptToken
+	index:int64
+	failure:error
+
+	fn word() string { ret self.tokens[self.index].text }
+
+	fn fail(message:string)
+	{
+		if self.failure == nil { self.failure = objectError("linker script line " + self.tokens[self.index].line.str() + ": " + message) }
+	}
+
+	fn next() string
+	{
+		word = self.word()
+		if word != "" { self.index += 1 }
+		ret word
+	}
+
+	fn take(word:string) bool
+	{
+		if self.word() != word { ret false }
+		self.next(); ret true
+	}
+
+	fn expect(word:string)
+	{
+		if !self.take(word) { self.fail("expected '" + word + "', found '" + self.word() + "'") }
+	}
+
+	fn name() string
+	{
+		word = self.word()
+		if word == "" or scriptPunctuation(word[0]) { self.fail("expected a name"); ret "" }
+		ret self.next()
+	}
+
+	fn integer() uint64
+	{
+		word = self.word()
+		radix = uint64(10); start:int64 = 0
+		if len(word) > 2 and word[0] == 48 and (word[1] == 120 or word[1] == 88) { radix = 16; start = 2 }
+		result = uint64(0)
+		if len(word) == 0 { self.fail("expected an integer"); ret 0 }
+		for i = start; i < len(word); i += 1
+		{
+			c = word[i]; digit = uint64(255)
+			if c >= 48 and c <= 57 { digit = uint64(c - 48) }
+			else if c >= 97 and c <= 102 { digit = uint64(c - 87) }
+			else if c >= 65 and c <= 70 { digit = uint64(c - 55) }
+			if digit >= radix or result > (uint64(0) - 1 - digit) / radix
+			{ self.fail("invalid integer '" + word + "'"); ret 0 }
+			result = result * radix + digit
+		}
+		self.next(); ret result
+	}
+}
+
+extend class scriptParser
+{
+	fn assignment(name:string) scriptStep
+	{
+		step = new scriptStep; step.name = name; step.kind = "set"
+		if self.take("+")
+		{
+			if name != "." { self.fail("only the location counter supports '+='") }
+			step.kind = "advance"
+		}
+		self.expect("=")
+		if self.take("ALIGN")
+		{
+			if step.kind != "set" { self.fail("invalid alignment assignment") }
+			step.kind = "align"; self.expect("("); step.value = self.integer(); self.expect(")")
+			if step.value == 0 or step.value > uint64(MaxObjectBytes) or (step.value & (step.value - 1)) != 0 { self.fail("alignment must be a supported power of two") }
+		}
+		else if self.take(".")
+		{
+			if step.kind != "set" { self.fail("invalid location assignment") }
+			step.kind = "here"
+		}
+		else { step.value = self.integer() }
+		self.expect(";")
+		ret step
+	}
+
+	fn patterns(section:scriptSection)
+	{
+		keep = self.take("KEEP")
+		if keep { self.expect("(") }
+		self.expect("*"); self.expect("(")
+		for self.word() != ")" and self.failure == nil
+		{
+			step = new scriptStep; step.kind = "match"; step.keep = keep
+			if self.take("*") { step.name = "*" }
+			else
+			{
+				step.name = self.name()
+				if self.take("*") { step.name += "*" }
+			}
+			append(section.steps, step)
+		}
+		self.expect(")")
+		if keep { self.expect(")") }
+		self.take(";")
+	}
+
+	fn output(name:string) scriptSection
+	{
+		section = new scriptSection; section.name = name
+		if self.take("(") { self.expect("NOLOAD"); self.expect(")"); section.noload = true }
+		self.expect(":"); self.expect("{")
+		for self.word() != "}" and self.failure == nil
+		{
+			if self.word() == "*" or self.word() == "KEEP" { self.patterns(section) }
+			else { name = self.name(); append(section.steps, self.assignment(name)) }
+		}
+		self.expect("}")
+		if self.take(":") { section.segment = self.name() }
+		self.take(";")
+		ret section
+	}
+
+	fn headers(result:elfScript)
+	{
+		self.expect("{")
+		for self.word() != "}" and self.failure == nil
+		{
+			header = new scriptSegment; header.name = self.name()
+			kind = self.next()
+			if kind == "PT_LOAD" { header.kind = 1 }
+			else if kind == "PT_GNU_STACK" { header.kind = 0x6474e551 }
+			else { self.fail("unsupported program header '" + kind + "'") }
+			self.expect("FLAGS"); self.expect("("); flags = self.integer(); self.expect(")"); self.expect(";")
+			if flags > 7 { self.fail("invalid program header flags") }
+			header.flags = int64(flags)
+			append(result.segments, header)
+		}
+		self.expect("}")
+	}
+}
+
+fn parseELFScript(source:string) elfScript, error
+{
+	tokens, e = scriptTokens(source)
+	if e != nil { ret nil, e }
+	p = new scriptParser; p.tokens = tokens; result = new elfScript
+	found = false
+	for p.word() != "" and p.failure == nil
+	{
+		switch = p.next()
+		if switch == "ENTRY" and result.entry == ""
+		{ p.expect("("); result.entry = p.name(); p.expect(")"); p.take(";") }
+		else if switch == "PHDRS" and len(result.segments) == 0 { p.headers(result) }
+		else if switch == "SECTIONS" and !found
+		{
+			found = true; p.expect("{")
+			for p.word() != "}" and p.failure == nil
+			{
+				name = p.name()
+				if p.word() == "=" or p.word() == "+"
+				{
+					section = new scriptSection
+					append(section.steps, p.assignment(name)); append(result.sections, section)
+				}
+				else { append(result.sections, p.output(name)) }
+			}
+			p.expect("}")
+		}
+		else { p.fail("unsupported or repeated directive '" + switch + "'") }
+	}
+	if p.failure != nil { ret nil, p.failure }
+	if !found { ret nil, objectError("linker script requires SECTIONS") }
+	ret result, nil
+}

@@ -1,0 +1,207 @@
+@mod elfobj
+@inc runtime
+
+class scriptLoad
+{
+	kind:int64
+	flags:int64
+	base:uint64
+	memoryEnd:uint64
+	fileEnd:uint64
+	offset:int64
+	found:bool
+
+	fn init(kind:int64, flags:int64) { self.kind = kind; self.flags = flags }
+}
+
+fn scriptHeaders(image:scriptImage, script:elfScript, page:uint64) []scriptLoad, int64, error
+{
+	loads = new([]scriptLoad); named = new(map[string]scriptLoad)
+	for header = script.segments
+	{
+		if named[header.name] != nil { ret nil, 0, objectError("duplicate program header '" + header.name + "'") }
+		load = new scriptLoad(header.kind, header.flags)
+		named[header.name] = load; append(loads, load)
+	}
+	previous:scriptLoad = nil
+	for output = image.outputs
+	{
+		flags = int64(4)
+		if (output.flags & Write) != 0 { flags |= 2 }
+		if (output.flags & Exec) != 0 { flags |= 1 }
+		load:scriptLoad = nil
+		if output.segment != "" or len(script.segments) != 0
+		{
+			load = named[output.segment]
+			if load == nil or load.kind != 1 { ret nil, 0, objectError("no PT_LOAD for output section '" + output.name + "'") }
+			if load.found and load != previous { ret nil, 0, objectError("noncontiguous program header '" + output.segment + "'") }
+			if (flags & load.flags) != flags { ret nil, 0, objectError("segment flags do not cover section '" + output.name + "'") }
+		}
+		else if previous != nil and (output.address & ~(page - 1)) == ((previous.memoryEnd - 1) & ~(page - 1))
+		{
+			load = previous; load.flags |= flags
+		}
+		else { load = new scriptLoad(1, flags); append(loads, load) }
+		if !load.found
+		{
+			if previous != nil and (output.address & ~(page - 1)) == ((previous.memoryEnd - 1) & ~(page - 1))
+			{ ret nil, 0, objectError("explicit PT_LOAD segments overlap a page; align their section addresses") }
+			load.base = output.address; load.fileEnd = output.address; load.found = true
+		}
+		load.memoryEnd = output.address + output.size
+		if output.fileSize != 0 { load.fileEnd = output.address + output.fileSize }
+		previous = load
+	}
+	if len(script.segments) == 0 { append(loads, new scriptLoad(0x6474e551, 6)) }
+	used = new([]scriptLoad)
+	for load = loads { if load.kind != 1 or load.found { append(used, load) } }
+	offset = 64 + 56 * len(used)
+	for load = used
+	{
+		if load.kind != 1 { continue }
+		span = load.fileEnd - load.base
+		if span > uint64(MaxObjectBytes) { ret nil, 0, objectError("ELF load span exceeds size limit") }
+		load.offset = executableAlign(offset, int64(page)) + int64(load.base & (page - 1))
+		offset = load.offset + int64(span)
+		if offset > MaxObjectBytes { ret nil, 0, objectError("ELF executable exceeds size limit") }
+	}
+	for output = image.outputs
+	{
+		for load = used
+		{
+			if load.kind != 1 or output.address < load.base or output.address >= load.memoryEnd { continue }
+			delta = output.address - load.base
+			if output.fileSize == 0 and output.address > load.fileEnd { delta = load.fileEnd - load.base }
+			output.offset = load.offset + int64(delta); break
+		}
+	}
+	ret used, offset, nil
+}
+
+fn scriptSymbolAddress(image:scriptImage, symbol:Symbol) uint64
+{
+	if symbol.section == Absolute { ret symbol.value }
+	if symbol.section == Undefined { ret 0 }
+	ret image.placements[symbol.section - 1].address + symbol.value
+}
+
+fn scriptCopySections(data:[]byte, image:scriptImage, machine:int64) error
+{
+	for place = image.placements
+	{
+		if !place.live or place.section.type == Nobits or len(place.section.data) == 0 { continue }
+		group = image.outputs[place.output - 1]
+		offset = group.offset + int64(place.address - group.address)
+		s = place.section
+		if !runtime.CopyBytes(data, offset, s.data, 0, len(s.data)) { ret objectError("invalid freestanding ELF copy extent") }
+		used = new(map[int64]bool)
+		for relocation = s.relocations
+		{
+			width = relocationWidth(machine, relocation.type)
+			if width < 1 or relocation.offset < 0 or relocation.offset > len(s.data) - width
+			{ ret objectError("invalid freestanding ELF relocation extent in '" + s.name + "'") }
+			for byteOffset = relocation.offset; byteOffset < relocation.offset + width; byteOffset += 1
+			{
+				if used[byteOffset] { ret objectError("overlapping freestanding ELF relocations in '" + s.name + "'") }
+				used[byteOffset] = true
+			}
+			target = scriptSymbolAddress(image, image.input.symbols[relocation.symbol])
+			e = patchLinuxImage(data, offset + relocation.offset, place.address + uint64(relocation.offset), machine, relocation.type, target, relocation.addend)
+			if e != nil { ret e }
+		}
+	}
+	ret nil
+}
+
+// Reuse the relocatable writer for names, symbol ordering and section table
+// metadata. Section contents and load addresses are supplied by the script.
+fn scriptMetadata(image:scriptImage, machine:int64, omitLocals:bool, base:int64) []byte, int64, int64, int64, error
+{
+	table = new Object
+	for output = image.outputs
+	{
+		s = new Section(output.name); s.type = Nobits; s.size = int64(output.size)
+		s.flags = output.flags; s.alignment = output.alignment
+		append(table.sections, s)
+	}
+	addresses = new([]uint64)
+	for index, symbol = image.input.symbols
+	{
+		if symbol.section == Undefined or symbol.section == Common or symbol.type == SectionType or symbol.name == "" or (omitLocals and symbol.binding == Local and scriptSymbolAddress(image, symbol) != image.entry) { continue }
+		if symbol.binding != Local and image.definitions[symbol.name] != index { continue }
+		entry = new Symbol; entry.name = symbol.name; entry.binding = symbol.binding
+		entry.type = symbol.type; entry.visibility = symbol.visibility
+		entry.section = symbol.section; entry.value = symbol.value; entry.size = symbol.size
+		if symbol.section != Absolute
+		{
+			place = image.placements[symbol.section - 1]
+			if !place.live or place.output == 0 { continue }
+			entry.section = place.output
+			entry.value += place.address - image.outputs[place.output - 1].address
+		}
+		append(table.symbols, entry); append(addresses, scriptSymbolAddress(image, symbol))
+	}
+	meta, e = layout(table, machine, MaxObjectBytes - base + 64)
+	if e != nil { ret nil, 0, 0, 0, e }
+	encoded, e = encode(table, machine, MaxObjectBytes - base + 64)
+	if e != nil { ret nil, 0, 0, 0, e }
+	for index, section = meta.sections
+	{
+		if index == 0 { continue }
+		at = meta.headerOffset + index * 64
+		if index <= len(image.outputs)
+		{
+			output = image.outputs[index - 1]
+			if output.fileSize > 0 { put(encoded, at + 4, 4, Progbits) }
+			put(encoded, at + 16, 8, output.address); put(encoded, at + 24, 8, uint64(output.offset))
+			continue
+		}
+		put(encoded, at + 24, 8, uint64(base + section.offset - 64))
+		if section.type == 2
+		{
+			for ordinal, original = meta.symbols { put(encoded, section.offset + (ordinal + 1) * 24 + 8, 8, addresses[original]) }
+		}
+	}
+	ret encoded[64:len(encoded)], base + meta.headerOffset - 64, len(meta.sections), meta.sectionNames, nil
+}
+
+// LinkScriptELF links closed ARM64 or AMD64 objects using the freestanding ELF
+// script subset. An explicit entry overrides ENTRY; absent both, use _start.
+fn LinkScriptELF(inputs:[]Object, machine:int64, source:string, entry:string, omitLocals:bool) []byte, string, error
+{
+	if machine != MachineARM64 and machine != MachineAMD64 { ret nil, "", objectError("unsupported freestanding ELF machine") }
+	script, e = parseELFScript(source); if e != nil { ret nil, "", e }
+	if entry == "" { entry = script.entry }
+	if entry == "" { entry = "_start" }
+	input, definitions, e = mergeClosedELFObjects(inputs, true); if e != nil { ret nil, "", e }
+	image = new scriptImage(input, definitions)
+	e = image.define(script); if e != nil { ret nil, "", e }
+	image.assign(script)
+	root, e = image.retain(entry); if e != nil { ret nil, "", e }
+	e = image.layout(script, root); if e != nil { ret nil, "", e }
+	page = uint64(4096); if machine == MachineARM64 { page = 65536 }
+	if machine == MachineARM64 and image.entry % 4 != 0 { ret nil, "", objectError("unaligned freestanding ARM64 ELF entry") }
+	loads, size, e = scriptHeaders(image, script, page); if e != nil { ret nil, "", e }
+	size = executableAlign(size, 8)
+	if size >= MaxObjectBytes { ret nil, "", objectError("freestanding ELF exceeds size limit") }
+	metadata, sections, count, names, e = scriptMetadata(image, machine, omitLocals, size); if e != nil { ret nil, "", e }
+	data = bytes(size + len(metadata))
+	if !runtime.CopyBytes(data, size, metadata, 0, len(metadata)) { ret nil, "", objectError("invalid ELF metadata extent") }
+	data[0] = 127; data[1] = 69; data[2] = 76; data[3] = 70; data[4] = 2; data[5] = 1; data[6] = 1
+	put(data, 16, 2, 2); put(data, 18, 2, uint64(machine)); put(data, 20, 4, 1)
+	put(data, 24, 8, image.entry); put(data, 32, 8, 64); put(data, 40, 8, uint64(sections))
+	put(data, 52, 2, 64); put(data, 54, 2, 56); put(data, 56, 2, uint64(len(loads)))
+	put(data, 58, 2, 64); put(data, 60, 2, uint64(count)); put(data, 62, 2, uint64(names))
+	for index, load = loads
+	{
+		at = 64 + index * 56
+		put(data, at, 4, uint64(load.kind)); put(data, at + 4, 4, uint64(load.flags))
+		if load.kind != 1 { put(data, at + 48, 8, 16); continue }
+		put(data, at + 8, 8, uint64(load.offset))
+		put(data, at + 16, 8, load.base); put(data, at + 24, 8, load.base)
+		put(data, at + 32, 8, load.fileEnd - load.base); put(data, at + 40, 8, load.memoryEnd - load.base)
+		put(data, at + 48, 8, page)
+	}
+	e = scriptCopySections(data, image, machine); if e != nil { ret nil, "", e }
+	ret data, entry, nil
+}
