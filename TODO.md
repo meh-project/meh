@@ -201,9 +201,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Optimisation across release milestones
 
-- Add bounded fixed-trip unrolling on both native backends. Give `speed`
-  distinct profitability analysis and compare final encoded alternatives,
-  including tables and padding, for `size`.
+- Extend unrolling beyond straight-line fixed-trip integer loops where it
+  improves measured run time. Reduce repeated register copies in expanded
+  AMD64 loops, extend `speed` profitability analysis, and compare final encoded
+  alternatives, including tables and padding, for `size`.
 
 - Use representative workloads to identify bottlenecks as each milestone
   progresses. Measure improvements and rerun the affected acceptance checks.

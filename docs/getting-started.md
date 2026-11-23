@@ -47,10 +47,12 @@ Use `--opt` to select a goal for native code generation:
 
 - `none` runs the lowering and verification required for correct code.
 - `balanced` applies inexpensive speed improvements with predictable compile
-  time and bounded code growth. Small fixed-trip loops are candidates for
-  unrolling under a simple growth limit.
+  time and bounded code growth. It unrolls small, straight-line integer loops
+  when the trip count is known and the body fits a fixed growth budget.
 - `speed` spends more analysis on likely run time. Consider trip count, code
   growth, calls and register pressure before expanding a loop or function.
+  For fixed-trip integer loops it keeps the loop when the body already puts
+  pressure on registers. ARM64 can expand longer loops with simple bodies.
 - `size` minimises the emitted bytes. Compare instructions, auxiliary tables
   and padding. Prefer compact loops and shared code when they cost fewer bytes.
 
