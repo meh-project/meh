@@ -55,7 +55,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 - Track remaining production dependencies on `ld.lld`, foreign-language
   compilation and LLVM-backed targets separately from assembly acceptance.
-- Lower ARM64 `--runtime basic` aggregates natively with heap-free storage.
 - Verify self-hosting on macOS and Linux and cross-build and relocate FreeBSD
   archives on ARM64 and AMD64 with external tools blocked. Check relocated
   macOS and Linux archives on both architectures. Cover glibc and musl before

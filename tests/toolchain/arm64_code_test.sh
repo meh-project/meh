@@ -18,6 +18,16 @@ run() {
 	fi
 }
 mkdir "$tmp/unit"
+cat > "$tmp/unit/basic_stubs.meh" <<'MEH'
+@mod mehc
+
+fn arm64BasicRecord(t:SType, s:Arm64State) bool { ret false }
+fn arm64BasicRecordFieldCode(t:SType, offset:int64, s:Arm64State) Arm64Code { ret new Arm64Code }
+fn arm64BasicRecordTemporary(t:SType, zero:bool, s:Arm64State) Arm64Code { ret new Arm64Code }
+fn arm64BasicOwnedResult(sig:TestSignature, s:Arm64State) bool { ret false }
+fn arm64BasicReturnCode(t:SType, index:int64, s:Arm64State) Arm64Code { ret new Arm64Code }
+fn arm64ReserveBasicFrame(size:int64, s:Arm64State) int64 { ret 0 }
+MEH
 printf '@mod mehc\n' > "$tmp/unit/local_node_type.meh"
 sed -n '/^fn arm64LocalNodeType(/,/^}/p' "$root/mehc/arm64_backend_locals.meh" >> "$tmp/unit/local_node_type.meh"
 printf '@mod mehc\n@inc strings\n' > "$tmp/unit/ownership_dependencies.meh"

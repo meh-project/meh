@@ -395,10 +395,10 @@ pages. An explicit `--entry` overrides `ENTRY`, and the default is `_start`.
 Every live input section must match an output section. Unsupported directives
 are diagnosed. An explicit external linker can handle scripts using a broader
 GNU dialect.
-`--runtime basic` links heap-free Arm64 byte-copy and local-fatal support. It
-currently uses LLVM for aggregate code generation and can use the in-process
-linker. It has no heap linker symbols and supports plain scalar and nested
-aggregate data. Classes and managed aggregate fields are rejected.
+`--runtime basic` builds and links natively with heap-free Arm64 byte-copy
+and local-fatal support. Plain scalar and nested record values use stack
+storage, including caller-owned storage for owned results. The script needs
+no heap linker symbols. Classes and managed aggregate fields are rejected.
 `--runtime minimal` links a small Arm64 allocator and byte-routine object; its
 linker script must provide `__meh_heap_start` and `__meh_heap_end`. They
 reject hosted modules, top-level executable statements, `@link`, native C/C++
