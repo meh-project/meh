@@ -128,8 +128,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Correctness repairs
 
-- Fix the nil map read in native AMD64 hosted frame-root preparation with
-  `--opt none` and undefined-behaviour sanitisation.
 - Resolve the unwanted `mehfn.anyBoxTeardownFinish` import in LLVM Darwin
   `--runtime none --opt debug` shared libraries loaded by a C consumer.
 - Support late `dlopen` of LLVM x86-64 Linux shared libraries with embedded
@@ -202,6 +200,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   one build. The three-generation fixpoint is a separate release check.
 
 ## Optimisation across release milestones
+
+- Add bounded fixed-trip unrolling on both native backends. Give `speed`
+  distinct profitability analysis and compare final encoded alternatives,
+  including tables and padding, for `size`.
 
 - Use representative workloads to identify bottlenecks as each milestone
   progresses. Measure improvements and rerun the affected acceptance checks.

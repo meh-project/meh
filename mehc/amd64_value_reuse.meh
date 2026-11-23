@@ -63,7 +63,7 @@ class AMD64ResidentValues
 	{
 		i = op.instruction; k = i.opcode; d = i.destination
 		if d == nil or d.kind != amd64.RegisterGPR or d.number == 4 or d.number == 5 or
-			d.width < 32 or op.expression != nil or op.memoryBarrier
+			d.width < 32 or op.expression != nil or (op.memoryBarrier and !op.wideScalarHome)
 		{ self.forget(facts); ret false }
 		register = d.number
 		if k == amd64.MOVImm
@@ -101,6 +101,9 @@ class AMD64ResidentValues
 			source = self.findRegister(self.knownFrames,self.frameOffsets,m.displacement,register)
 			if source == register { ret true }
 			if source >= 0 { op.instruction = amd64MoveInstruction(register,source) }
+			// The legacy home bitset cannot represent this slot. Its exact
+			// displacement still proves this instruction only reads memory.
+			if op.wideScalarHome { facts.defines &= ~amd64Memory; facts.clobbers &= ~amd64Memory }
 			self.forget(facts); self.rememberFrame(register,m.displacement)
 			if source >= 0 and (self.knownConstants & (uint64(1) << source)) != 0 { self.rememberConstant(register,self.constants[source]) }
 			ret false
@@ -115,19 +118,50 @@ fn amd64ReuseResidentValues(f:AMD64ScalarFunction)
 {
 	if f.sig.unsafe or f.sig.naked { ret }
 	values = new AMD64ResidentValues; facts = new AMD64OperationFacts
-	output = new([]AMD64Operation)
+	output = new([]AMD64Operation); stores = new(map[int64]int64)
+	removedStore = false
 	for index, op = f.operations
 	{
 		k = amd64Opcode(op)
 		if index < f.prologueEnd or op.instruction == nil or amd64CallOpcode(k) or k == amd64.Jcc or amd64Terminal(op)
-		{ values.clear(); append(output,op); continue }
+		{
+			values.clear()
+			if len(stores) != 0 { stores = new(map[int64]int64) }
+			append(output,op); continue
+		}
 		old = op.facts; op.facts = facts; amd64Effects(op); op.facts = old
 		// A variable shift may overwrite flags even though it cannot kill
 		// their liveness across a possible zero count.
 		if k >= amd64.ROLImm and k <= amd64.SARCL { values.zeroFlags = false }
 		if facts.unknown { values.clear() }
 		else if values.reuse(op,facts) { continue }
+		// Drop a scalar write overwritten before any observation. Reloads
+		// forwarded to a register above do not observe the frame slot.
+		i = op.instruction; m = i.memory
+		if op.expression == nil and m != nil and m.base != nil and m.base.number == 5 and m.index == nil and
+			m.displacement < 0 and (m.displacement & 7) == 0 and i.destination != nil and i.destination.width == 64 and
+			(i.opcode == amd64.MOVLoad or i.opcode == amd64.MOVStore) and (!op.memoryBarrier or op.wideScalarHome)
+		{
+			if i.opcode == amd64.MOVLoad { delete(stores,m.displacement) }
+			else if op.wideScalarHome or amd64NamedScalarHome(f,op.home)
+			{
+				prior, found = stores[m.displacement]
+				if found { output[prior] = nil; removedStore = true }
+				stores[m.displacement] = len(output)
+			}
+			else { delete(stores,m.displacement) }
+		}
+		else if len(stores) != 0 and (facts.unknown or (i.memory != nil) or
+			((facts.uses | facts.defines | facts.clobbers) & amd64Memory) != 0 or
+			((facts.defines | facts.clobbers) & 48) != 0) and !(k == amd64.MOVLoad and i.opcode == amd64.MOVReg)
+		{ stores = new(map[int64]int64) }
 		append(output,op)
+	}
+	if removedStore
+	{
+		ops = new([]AMD64Operation)
+		for op = output { if op != nil { append(ops,op) } }
+		output = ops
 	}
 	f.operations = output
 }

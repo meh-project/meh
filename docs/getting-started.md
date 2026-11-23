@@ -41,6 +41,22 @@ For independently buildable subprojects, see the runnable
 CLI flags supply settings to all selected plans; explicit mehkfile declarations
 override them locally. Add `--override` when explicit CLI flags should win.
 
+## Optimisation policy
+
+Use `--opt` to select a goal for native code generation:
+
+- `none` runs the lowering and verification required for correct code.
+- `balanced` applies inexpensive speed improvements with predictable compile
+  time and bounded code growth. Small fixed-trip loops are candidates for
+  unrolling under a simple growth limit.
+- `speed` spends more analysis on likely run time. Consider trip count, code
+  growth, calls and register pressure before expanding a loop or function.
+- `size` minimises the emitted bytes. Compare instructions, auxiliary tables
+  and padding. Prefer compact loops and shared code when they cost fewer bytes.
+
+These are the goals for both native backends. See the [roadmap](../TODO.md) for
+policy work still in progress.
+
 Inspect a source directory's required Meh modules with `mehc modules <dir>`;
 add `--json` for sorted namespaces and source paths as structured data. From
 this checkout, use `mehc modules mehc`. The command follows source imports
