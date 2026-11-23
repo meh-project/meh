@@ -56,6 +56,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Track remaining production dependencies on `ld.lld`, foreign-language
   compilation and LLVM-backed targets separately from assembly acceptance.
 - Complete Darwin debug companions and in-process freestanding script linking.
+- Restore the standalone WASI executable control. Its straight-line programme
+  currently links against native coroutine and scheduler symbols.
 - Verify self-hosting and relocated archives with external tools blocked for
   macOS, Linux and FreeBSD on ARM64 and AMD64. Cover glibc and musl before
   publishing compiler sizes.
