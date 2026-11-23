@@ -11,6 +11,10 @@ cp "$root/mehc/amd64_scalar_zeroes.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_scalar_frames.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_frame_operands.meh" "$tmp/unit/"
 cp "$root/mehc/amd64_size.meh" "$root/mehc/amd64_stack_traffic.meh" "$root/mehc/amd64_value_reuse.meh" "$root/mehc/amd64_process_frames.meh" "$tmp/unit/"
+{
+ printf '@mod mehc\n@inc amd64\n@inc amd64obj\n'
+ sed -n '/^fn amd64GuardConstantData(/,$p' "$root/mehc/amd64_loop_size.meh"
+} > "$tmp/unit/amd64_loop_cost.meh"
 for file in amd64_preserved_homes amd64_promotion; do sed '/^@inc compiler$/d' "$root/mehc/$file.meh" > "$tmp/unit/$file.meh"; done
 cp "$root/tests/toolchain/fixtures/amd64_preserved_homes_unit.meh" "$tmp/unit/"
 {

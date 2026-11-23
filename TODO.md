@@ -202,9 +202,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 ## Optimisation across release milestones
 
 - Extend unrolling beyond straight-line fixed-trip integer loops where it
-  improves measured run time. Reduce repeated register copies in expanded
-  AMD64 loops, extend `speed` profitability analysis, and compare final encoded
-  alternatives, including tables and padding, for `size`.
+  improves measured run time. Extend `speed` profitability analysis, and
+  extend encoded-size comparisons beyond small call-free functions, including
+  alternate frames and data layouts and typed ARM64 ELF lowering.
 
 - Use representative workloads to identify bottlenecks as each milestone
   progresses. Measure improvements and rerun the affected acceptance checks.

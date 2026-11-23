@@ -46,6 +46,8 @@ for cpu in arm64 amd64; do
 		expect_loop extended "$extended"
 		expect_loop unsigned "$extended"
 		expect_loop pressure "$pressure"
+		tiny=0; if [ "$mode" = none ]; then tiny=1; fi
+		expect_loop tiny "$tiny"
 		expect_loop dynamic 1
 		expect_loop changesIndex 1
 		expect_loop transfers 1

@@ -52,9 +52,11 @@ Use `--opt` to select a goal for native code generation:
 - `speed` spends more analysis on likely run time. Consider trip count, code
   growth, calls and register pressure before expanding a loop or function.
   For fixed-trip integer loops it keeps the loop when the body already puts
-  pressure on registers. ARM64 can expand longer loops with simple bodies.
+  pressure on registers. It can expand longer loops with simple bodies.
 - `size` minimises the emitted bytes. Compare instructions, auxiliary tables
   and padding. Prefer compact loops and shared code when they cost fewer bytes.
+  For small call-free functions, the native AMD64 and structured ARM64
+  producers can compare a rolled loop with its expanded encoding.
 
 These are the goals for both native backends. See the [roadmap](../TODO.md) for
 policy work still in progress.
