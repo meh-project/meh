@@ -124,7 +124,7 @@ cat > "$work/bare/policy/lse.S" <<'ASM'
 	cas x0, x1, [x2]
 ASM
 sed 's/0x200000/0x40080000/' "$root/tests/toolchain/fixtures/freestanding/kernel.ld" > "$work/bare/kernel.ld"
-run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+run env -u MEH_BACKEND "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
 	--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" -o "$work/bare/kernel"
 nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm "" aarch64-none-elf)
 "$nm" "$work/bare/kernel.elf" > "$work/bare/release.names"

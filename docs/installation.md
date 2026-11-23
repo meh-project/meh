@@ -46,9 +46,9 @@ Other linker names and explicit paths, including `--linker=/path/to/mld`, remain
 external selections; linker selection under `MEH_BACKEND=llvm` also remains
 external. Native mixed builds can use Apple Clang or Homebrew Clang on macOS
 and GCC or Clang on Linux.
-Code generation defaults to native on macOS, Linux and FreeBSD for ARM64 and
-AMD64, and on ARM64 Ennui.
-Hosted native builds on Linux and FreeBSD ARM64 and AMD64 assemble assets
+Code generation defaults to native on macOS, Linux, FreeBSD and NetBSD for
+ARM64 and AMD64, and on ARM64 Ennui.
+Hosted native builds on Linux, FreeBSD and NetBSD ARM64 and AMD64 assemble assets
 and link PIE executables and shared libraries in process by default.
 FreeBSD release archives include both shared Meh libraries in `lib/`.
 The packaged tools resolve them relative to `bin/`. The matching runtime-only
@@ -239,7 +239,9 @@ runtime or standard-library bindings can require different generated code.
   or explicit LLD builds. LLD may be packaged separately from LLVM.
 - **FreeBSD**: use the matching 15.1 system files and development libraries.
   Install LLVM and LLD for explicit LLVM and external LLD builds.
-- **NetBSD and OpenBSD**: use LLVM, LLD and the target development libraries.
+- **NetBSD**: use the matching 11.1 system files and development libraries.
+  Install LLVM and LLD for explicit LLVM and external LLD builds.
+- **OpenBSD**: use LLVM, LLD and the target development libraries.
 
 `--cc NAME` and `--cxx NAME` select the C/Objective-C and C++/Objective-C++
 compilers and override `CC` and `CXX`. Names resolve through `PATH`; executable
@@ -258,8 +260,8 @@ compiler and link driver.
 
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
-The in-process linker is the default for supported hosted macOS, Linux and
-FreeBSD ARM64 and AMD64 builds. It accepts objects from the configured
+The in-process linker is the default for supported hosted macOS, Linux,
+FreeBSD and NetBSD ARM64 and AMD64 builds. It accepts objects from the configured
 foreign compiler. The bare `--linker=mld` selector requests it explicitly.
 Fully static system links and LLVM builds use external tools by default.
 An explicit executable path, including a path to `mld`, remains an external

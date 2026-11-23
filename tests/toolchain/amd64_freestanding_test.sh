@@ -19,7 +19,7 @@ DENY
 chmod +x "$work/deny/bin/blocked"
 for tool in opt llc llvm-as llvm-link llvm-readelf llvm-nm; do ln -s blocked "$work/deny/bin/$tool"; done
 export AMD64_FREESTANDING_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
-build() { env PATH="$work/deny/bin:$PATH" MEH_BACKEND=amd64-native CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker "$linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
+build() { env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker "$linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
 execute() {
  result=0
  if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf" || result=$?; else "$work/kernel.elf" || result=$?; fi
@@ -48,7 +48,12 @@ reject() {
  grep -Fq "$expected" "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
  cmp "$work/expected" "$work/kernel.elf"
 }
-reject 'freestanding scalar output currently requires ELF' --format raw
+run build --format elf,raw
+test -s "$work/kernel.img"
+cp "$work/kernel.img" "$work/kernel.raw"
+run build --format gzip
+gzip -dc "$work/kernel.img" > "$work/kernel.unpacked"
+cmp "$work/kernel.raw" "$work/kernel.unpacked"
 reject 'runtime none, basic or minimal' --runtime full
 reject 'entry symbol' --entry missing_entry
 cp "$work/project/kernel.ld" "$work/script.expected"
