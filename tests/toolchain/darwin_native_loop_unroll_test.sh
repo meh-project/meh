@@ -48,6 +48,14 @@ for cpu in arm64 amd64; do
 		expect_loop pressure "$pressure"
 		tiny=0; if [ "$mode" = none ]; then tiny=1; fi
 		expect_loop tiny "$tiny"
+		expect_loop strideTiny "$tiny"
+		expect_loop strideWrap 1
+		expect_loop strideMiss 1
+		if [ "$mode" != size ]; then
+			expect_loop strideUp "$small"
+			expect_loop strideDown "$small"
+			expect_loop strideExact "$small"
+		fi
 		expect_loop dynamic 1
 		expect_loop changesIndex 1
 		expect_loop transfers 1

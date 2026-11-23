@@ -44,14 +44,14 @@ mut seen:bool
 fn Tiny(seed:int64) int64
 {
 	value=seed
-	for i:int64=0; i<1; i+=1 { value^=i }
+	for i:int64=0; i<2; i+=3 { value^=i }
 	ret value+i
 }
 
 fn Wide(seed:int64,a:int64,b:int64,c:int64,d:int64) int64
 {
 	value=seed
-	for i:int64=0; i<2; i+=1 { value+=(a+b)+(c+d) }
+	for i:int64=7; i>=3; i-=3 { value+=(a+b)+(c+d) }
 	ret value
 }
 
@@ -67,7 +67,7 @@ fn Entry() int64
 	seen = true
 	rawIsb()
 	if !seen { ret -2 }
-	if Tiny(saved)!=43 or Wide(1,2,3,4,5)!=29 { ret -3 }
+	if Tiny(saved)!=45 or Wide(1,2,3,4,5)!=29 { ret -3 }
 	ret saved
 }
 GLOBALS

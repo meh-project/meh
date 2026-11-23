@@ -48,7 +48,8 @@ Use `--opt` to select a goal for native code generation:
 - `none` runs the lowering and verification required for correct code.
 - `balanced` applies inexpensive speed improvements with predictable compile
   time and bounded code growth. It unrolls small, straight-line integer loops
-  when the trip count is known and the body fits a fixed growth budget.
+  when constant bounds and a constant stride give an exact trip count and the
+  body fits a fixed growth budget.
 - `speed` spends more analysis on likely run time. Consider trip count, code
   growth, calls and register pressure before expanding a loop or function.
   For fixed-trip integer loops it keeps the loop when the body already puts
