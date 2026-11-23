@@ -169,7 +169,7 @@ do
 	fi
 	[ -f "$sysroot/usr/lib/crt1.o" ] || fail "FreeBSD $arch sysroot lacks crt1.o: $sysroot"
 	archive="$tmp/freebsd-$arch.tar.gz"
-	run_mehc package --force -T "freebsd/$arch" --sysroot "$sysroot" --linker ld.lld -o "$archive" "$root" >"$tmp/freebsd-$arch.log" 2>&1 || {
+	run_mehc package --force -T "freebsd/$arch" --sysroot "$sysroot" -o "$archive" "$root" >"$tmp/freebsd-$arch.log" 2>&1 || {
 		cat "$tmp/freebsd-$arch.log" >&2
 		fail "FreeBSD $arch package failed"
 	}
@@ -194,6 +194,7 @@ do
 			;;
 		bin/*)
 			grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '\[\$ORIGIN/\.\./lib(:|\])' || fail "$member does not prefer the packaged libraries"
+			if grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '(\[|:)/'; then fail "$member has an absolute library search path"; fi
 			grep -F '(NEEDED)' "$tmp/dynamic" | grep -Fq '[libmeh_std.so]' || fail "$member does not link the shared stdlib"
 			;;
 		esac
