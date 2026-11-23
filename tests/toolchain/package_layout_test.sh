@@ -187,6 +187,7 @@ do
 		actual_machine=$(dd if="$extracted" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' \n')
 		[ "$actual_machine" = "$machine" ] || fail "$member in $archive has ELF machine $actual_machine, expected $machine"
 		"$reader" -d "$extracted" >"$tmp/dynamic"
+		if grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '(\[|:)/'; then fail "$member has an absolute library search path"; fi
 		case $image in
 		lib/*)
 			grep -F '(SONAME)' "$tmp/dynamic" | grep -Fq "[${image##*/}]" || fail "$member has the wrong SONAME"
@@ -194,7 +195,6 @@ do
 			;;
 		bin/*)
 			grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '\[\$ORIGIN/\.\./lib(:|\])' || fail "$member does not prefer the packaged libraries"
-			if grep -E '\((RUNPATH|RPATH)\)' "$tmp/dynamic" | grep -Eq '(\[|:)/'; then fail "$member has an absolute library search path"; fi
 			grep -F '(NEEDED)' "$tmp/dynamic" | grep -Fq '[libmeh_std.so]' || fail "$member does not link the shared stdlib"
 			;;
 		esac
