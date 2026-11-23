@@ -186,10 +186,8 @@ meh_process_peak_rss:
 	stp x19, x30, [sp, #160]
 	mov w0, #0
 	add x1, sp, #16
-	// OpenBSD getrusage is 19, not NetBSD's 445.
-	mov x8, #19
-	svc #0
-	b.cc 1f
+	bl getrusage
+	cbnz w0, 1f
 	ldr x0, [sp, #48]
 	lsl x0, x0, #10
 	b 2f
@@ -270,10 +268,7 @@ meh_native_cond_wait:
 	ret
 .globl meh_native_thread_id
 meh_native_thread_id:
-	// OpenBSD getthrid is 299.
-	mov x8, #299
-	svc #0
-	ret
+	b getthrid
 .globl meh_native_page_size
 meh_native_page_size:
 	mov x0, #4096
@@ -332,11 +327,9 @@ meh_arena_clear:
 .globl meh_monotonic_ns
 meh_monotonic_ns:
 	stp x29, x30, [sp, #-32]!
-	// OpenBSD CLOCK_MONOTONIC is 3 and clock_gettime is 87.
-	mov w0, #3
+	mov w0, #4
 	add x1, sp, #16
-	mov x8, #87
-	svc #0
+	bl clock_gettime
 	cbnz x0, 1f
 	ldr x0, [sp, #16]
 	mov w2, #0xca00
@@ -353,9 +346,7 @@ meh_monotonic_ns:
 .globl meh_stack_commit_growth
 meh_stack_commit_growth:
 	mov x2, #3
-	mov x8, #74
-	svc #0
-	ret
+	b mehfn.coroMemCommit
 .globl meh_stack_grow_more
 meh_stack_grow_more:
 	stp x29, x30, [sp, #-64]!

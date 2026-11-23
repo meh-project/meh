@@ -178,10 +178,9 @@ meh_process_peak_rss:
 	subq $168, %rsp
 	xorl %edi, %edi
 	leaq 16(%rsp), %rsi
-	// OpenBSD getrusage is 19, not NetBSD's 445.
-	movl $19, %eax
-	syscall
-	jc 1f
+	callq getrusage
+	testl %eax, %eax
+	jne 1f
 	movq 48(%rsp), %rax
 	shlq $10, %rax
 	jmp 2f
@@ -249,10 +248,7 @@ meh_native_cond_wait:
 	retq
 .globl meh_native_thread_id
 meh_native_thread_id:
-	// OpenBSD getthrid is 299, not NetBSD's _lwp_self 311.
-	movl $299, %eax
-	syscall
-	retq
+	jmp getthrid
 .globl meh_native_page_size
 meh_native_page_size:
 	movl $4096, %eax
@@ -320,12 +316,11 @@ meh_arena_clear:
 .globl meh_monotonic_ns
 meh_monotonic_ns:
 	subq $24, %rsp
-	// OpenBSD CLOCK_MONOTONIC is 3 and clock_gettime is 87.
-	movl $3, %edi
+	movl $4, %edi
 	movq %rsp, %rsi
-	movl $87, %eax
-	syscall
-	jc 1f
+	callq clock_gettime
+	testl %eax, %eax
+	jne 1f
 	movq 0(%rsp), %rax
 	imulq $1000000000, %rax
 	addq 8(%rsp), %rax
