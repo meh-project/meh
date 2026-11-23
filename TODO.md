@@ -59,6 +59,8 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Separate library ABI metadata and constant folding from the LLVM emitter
   so native builds can use them independently. Measure the compiler size
   with the LLVM emitter omitted when a native WebAssembly backend is ready.
+- Remove the unreachable hosted LLVM build and link driver. Preserve WASI
+  IR emission and verify the remaining WASI script and native build paths.
 - Track native builds that still require external linkers or foreign-language
   compilation. Migrate historical LLVM comparison tests to native assertions
   where they still cover supported behaviour.
@@ -125,9 +127,15 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 - Continue splitting oversized analyser, lowering and build-driver sources into
   focused files as those areas are changed. Preserve method spacing and comments.
+- Share built-in type spelling and width rules across analysis and emission.
+- Consolidate native asset assembly and external fallback argument policy.
 
 ## Correctness repairs
 
+- Apply one overwrite and output ownership policy to AMD64 and ARM64.
+  Record successful debug output ownership independently of cache reuse.
+- Publish the executable and its requested sidecars together or roll back
+  the whole output set on failure.
 - Resolve the unwanted `mehfn.anyBoxTeardownFinish` import in LLVM Darwin
   `--runtime none --opt debug` shared libraries loaded by a C consumer.
 - Support late `dlopen` of LLVM x86-64 Linux shared libraries with embedded

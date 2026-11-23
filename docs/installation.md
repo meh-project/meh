@@ -193,6 +193,13 @@ relocatable Meh object when switching system linkage or stripping. The
 linker still runs with the requested settings. Builds with different Meh
 runtime or standard-library bindings can require different generated code.
 
+For single-file builds, choose an output path reserved for generated files.
+AMD64 builds can replace an existing executable destination without
+`--force`. Repeating an ARM64 macOS build with `--debug-info` at the same
+path can require `--force`. If an AMD64 build cannot write the assembly
+sidecar requested by `--emit-asm`, the executable may already be published
+when the build reports failure.
+
 ## Toolchain prerequisites
 
 - **Linux** uses the target development libraries. Mixed builds and fully
