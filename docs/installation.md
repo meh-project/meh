@@ -302,7 +302,8 @@ mehc build hello.meh -T aarch64-unknown-linux-musl
 The interactive installer lists available and installed components. Pass an
 ID for scripting or `--reinstall` to fetch and verify a fresh copy before
 replacing an installation. The Linux musl plugins for AArch64 and x86-64 use
-Alpine's musl packages and use `llvm-objcopy` to prepare their CRT objects.
+Alpine's musl packages. Meh's ELF reader and writer prepare their CRT objects
+during installation.
 An explicit musl triple discovers the installed sysroot. Use `--sysroot` to
 select a different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
 `toolchain.freebsd-amd64`.
