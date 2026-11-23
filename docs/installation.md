@@ -23,15 +23,16 @@ Apple-utility discovery uses native filesystem/metadata readers, honouring
 Explicitly selecting the system `/usr/bin/ld` launcher uses `xcrun --find ld`
 once per build to resolve its actual selection, then invokes and fingerprints
 that developer linker directly. Resolution failures are reported without fallback.
-External-linker builds use Apple's `strip`; debug bundles use `dsymutil`.
+External-linker builds use Apple's `strip` and `dsymutil`.
 Their executable identities enter the build cache only when needed.
 Native executable and dylib links use the selected Apple SDK and
 compiler-runtime files. Supported pure native builds use the in-process Mach-O
 linker by default. It supports ordinary weak coalescing,
 strong TLS, compact/DWARF runtime unwind records, retained symbols and
 object-backed debug maps. `--strip=never`, `--debug-info` and `--profile-symbols`
-are supported; debug bundles use Apple's `dsymutil`. Full parity with Apple ld
-is not established; see the [current support and verification status](../../meh-docs/darwin-arm64-backend.md).
+are supported. With `--debug-info`, the in-process linker writes a dSYM
+bundle with relocated DWARF and the same UUID as the linked image on both
+architectures. See the [current support and verification status](../../meh-docs/darwin-arm64-backend.md).
 In-process stripping and ad-hoc signing are implemented in Meh; external
 `strip` and `codesign` are not required. Dylibs retain symbols by default and
 honour `--strip always`. Links are signed after debug generation and stripping
@@ -385,9 +386,20 @@ Meh functions using their `mehfn.<name>` symbols, for example
 `mehfn.KernelMain`.
 
 Freestanding builds require `--linker-script` and default to `--runtime none`.
+The in-process ELF linker reads a GNU-style subset. It supports `ENTRY`,
+`SECTIONS`, exact input names and trailing wildcards, `KEEP`, `/DISCARD/`,
+`NOLOAD`, location-counter assignments, `ALIGN`, and linker-defined symbols.
+`PHDRS` can assign output sections to explicitly flagged `PT_LOAD` and
+`PT_GNU_STACK` headers. Align sections in different load segments to separate
+pages. An explicit `--entry` overrides `ENTRY`, and the default is `_start`.
+Every live input section must match an output section. Unsupported directives
+are diagnosed. An explicit external linker can handle scripts using a broader
+GNU dialect.
 `--runtime basic` links heap-free Arm64 byte-copy and local-fatal support. It
-has no heap linker symbols and supports only plain scalar/nested aggregate
-data; classes and managed aggregate fields are rejected. `--runtime minimal` links a small Arm64 allocator and byte-routine object; its
+currently uses LLVM for aggregate code generation and can use the in-process
+linker. It has no heap linker symbols and supports plain scalar and nested
+aggregate data. Classes and managed aggregate fields are rejected.
+`--runtime minimal` links a small Arm64 allocator and byte-routine object; its
 linker script must provide `__meh_heap_start` and `__meh_heap_end`. They
 reject hosted modules, top-level executable statements, `@link`, native C/C++
 sources, sanitizers and shared or full runtime options. Unsafe Arm64 cache,

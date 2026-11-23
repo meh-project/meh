@@ -2,7 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler required}; stdlib=${2:-$root/stdlib}
-linker=${AMD64_FREESTANDING_LD:?explicit ELF linker required}
+linker=${AMD64_FREESTANDING_LD:-}
 clang=${AMD64_FREESTANDING_CC:-/usr/bin/clang}
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-amd64-freestanding.XXXXXX")
 cleanup() { result=$?; if [ "$result" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" != 1 ]; then rm -rf "$work"; else printf 'Freestanding artefacts: %s\n' "$work" >&2; fi; }
@@ -19,7 +19,10 @@ DENY
 chmod +x "$work/deny/bin/blocked"
 for tool in opt llc llvm-as llvm-link llvm-readelf llvm-nm; do ln -s blocked "$work/deny/bin/$tool"; done
 export AMD64_FREESTANDING_TOOL_LOG="$work/tools.log" MEH_CACHE_DIR="$work/cache"
-build() { env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker "$linker" --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"; }
+build() {
+ if [ -n "$linker" ]; then set -- --linker "$linker" "$@"; fi
+ env -u MEH_BACKEND PATH="$work/deny/bin:$PATH" CC="$clang" "$compiler" build "$work/project/main.meh" --stdlib "$stdlib" --target none/amd64 --freestanding --linker-script "$work/project/kernel.ld" --strip never --force -o "$work/kernel" "$@"
+}
 execute() {
  result=0
  if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then "$AMD64_EXECUTABLE_RUNNER" "$work/kernel.elf" || result=$?; else "$work/kernel.elf" || result=$?; fi
@@ -60,6 +63,11 @@ cp "$work/project/kernel.ld" "$work/script.expected"
 sed '/__meh_heap_start/s/__meh_heap_start/__missing_heap_start/' "$work/script.expected" > "$work/project/kernel.ld"
 reject 'undefined symbol' --runtime minimal
 cp "$work/script.expected" "$work/project/kernel.ld"
+if [ -z "$linker" ] || [ "$linker" = mld ]; then
+ printf '\nMEMORY { }\n' >> "$work/project/kernel.ld"
+ reject "unsupported or repeated directive 'MEMORY'" --runtime minimal
+ cp "$work/script.expected" "$work/project/kernel.ld"
+fi
 printf 'int unwanted_native;\n' > "$work/project/foreign.c"
 reject 'native C and C++ sources are not available' --runtime minimal
 rm "$work/project/foreign.c"

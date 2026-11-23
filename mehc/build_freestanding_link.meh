@@ -4,6 +4,41 @@
 @inc strings
 @inc gzip
 @inc object
+@inc elfobj
+
+fn usesNativeELFScript(o:BuildOptions) bool
+{
+	backend, _ = os.Getenv("MEH_BACKEND")
+	ret o.linker == "mld" or (o.linker == "" and backend != "llvm")
+}
+
+fn linkNativeELFScript(o:BuildOptions, triple:string, output:string, paths:[]string) bool
+{
+	script, e = readBuildCacheBytes(o.linkerScript, 1048576)
+	if e != nil { diagnosticMessage("error: " + o.linkerScript + ": " + e.str()); ret false }
+	machine = elfobj.MachineARM64
+	if strings.HasPrefix(triple, "x86_64-") { machine = elfobj.MachineAMD64 }
+	inputs = new([]elfobj.Object)
+	for path = paths
+	{
+		data, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+		if readError != nil { diagnosticMessage("error: " + path + ": " + readError.str()); ret false }
+		input, actual, decodeError = elfobj.DecodeRelocatable(data)
+		if decodeError != nil { diagnosticMessage("error: " + path + ": " + decodeError.str()); ret false }
+		if actual != machine { diagnosticMessage("error: " + path + ": incorrect ELF machine"); ret false }
+		append(inputs, input)
+	}
+	entry = ""
+	if o.entryExplicit { entry = o.entry }
+	image, resolvedEntry, linkError = elfobj.LinkScriptELF(inputs, machine, str(script), entry, omitLocalSymbols(o))
+	if linkError != nil { diagnosticMessage("error: linking freestanding ELF failed: " + o.linkerScript + ": " + linkError.str()); ret false }
+	if targetOsName(triple) == "freebsd" { image[7] = 9 }
+	else if targetOsName(triple) == "netbsd" { image[7] = 2 }
+	o.entry = resolvedEntry
+	e = writeArtifactBytes(output, image, 0o755)
+	if e != nil { diagnosticMessage("error: could not write linked ELF: " + e.str()); ret false }
+	ret true
+}
 
 fn validateFreestandingElf(path:string, triple:string, o:BuildOptions) bool
 {
@@ -81,6 +116,7 @@ fn compileStaticELFAssembly(o:BuildOptions, triple:string, assembly:[]compiler.A
 	}
 	if len(sources) == 0 { ret objects, true }
 	assembler = internalHostedAssembler(o)
+	if assembler == "" and usesLegacyARM64Basic(o) and usesNativeELFScript(o) { assembler = "arm64" }
 	for source = sources
 	{
 		job = new NativeCompileJob
@@ -110,6 +146,18 @@ fn linkFreestandingObject(o:BuildOptions,triple:string,outStem:string,assembly:[
 	objects, compiled = compileStaticELFAssembly(o, triple, assembly, tmp)
 	if !compiled { ret 1 }
 	elfTemp = tmp + "/kernel.elf"
+	if usesNativeELFScript(o)
+	{
+		paths = [objPath]; for input = objects { append(paths, input) }
+		if !linkNativeELFScript(o, triple, elfTemp, paths) { ret 1 }
+	}
+	else if !linkExternalFreestandingELF(o, triple, outStem, elfTemp, objPath, objects) { ret 1 }
+	if !validateFreestandingElf(elfTemp, triple, o) { ret 1 }
+	ret publishFreestandingELF(o, outStem, elfTemp, tmp)
+}
+
+fn linkExternalFreestandingELF(o:BuildOptions, triple:string, outStem:string, elfTemp:string, objPath:string, objects:[]string) bool
+{
 	linker = requiredLinker(triple, o.linker)
 	link = [linker, "-T", o.linkerScript, "-e", o.entry, "--no-undefined", "--gc-sections", "-o", elfTemp, objPath]
 	if omitLocalSymbols(o) { append(link, "--discard-all") }
@@ -124,15 +172,19 @@ fn linkFreestandingObject(o:BuildOptions,triple:string,outStem:string,assembly:[
 		}
 		diagnosticMessage("error: linking freestanding ELF failed")
 		showOut(so, se)
-		ret 1
+		ret false
 	}
 	if strings.Contains(se, "cannot find entry symbol")
 	{
 		diagnosticMessage("error: linker entry symbol '" + o.entry + "' was not found")
 		showOut(so, se)
-		ret 1
+		ret false
 	}
-	if !validateFreestandingElf(elfTemp, triple, o) { ret 1 }
+	ret true
+}
+
+fn publishFreestandingELF(o:BuildOptions, outStem:string, elfTemp:string, tmp:string) int64
+{
 	elfPath = outStem + ".elf"
 	rawPath = outStem + ".img"
 	if freestandingFormatHas(o, "elf")
