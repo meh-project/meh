@@ -23,7 +23,7 @@ imports are deprecated and scheduled for removal.
 | --- | --- |
 | macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
 | Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
-| FreeBSD ARM64 and x86_64 | Native code generation and shared Meh libraries by default. Hosted cross-builds use the matching FreeBSD 15.1 sysroot and `ld.lld`. |
+| FreeBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Cross-builds use the matching FreeBSD 15.1 sysroot. |
 | WASI | IR emission; hosted runtime/module support and application acceptance remain unfinished. |
 | Ennui and freestanding ARM64 | Ennui uses native POOKA/ENCL output by default. Freestanding kernel output follows the documented constraints. |
 
@@ -63,8 +63,8 @@ See the retained [quickstart](docs/getting-started.md) and authoritative
 
 ## Distribution
 
-`MEH_BACKEND=llvm` explicitly selects LLVM. Supported pure native macOS and
-Linux builds use Meh's in-process assembler and linker by default. Use
+`MEH_BACKEND=llvm` explicitly selects LLVM. Supported native macOS, Linux
+and FreeBSD hosted builds use Meh's in-process assembler and linker by default. Use
 `--linker` to select a compatible external linker.
 Release builds omit local symbols from Darwin and ELF shared libraries. Use
 `--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin

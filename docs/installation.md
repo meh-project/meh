@@ -48,12 +48,11 @@ external. Native mixed builds can use Apple Clang or Homebrew Clang on macOS
 and GCC or Clang on Linux.
 Code generation defaults to native on macOS, Linux and FreeBSD for ARM64 and
 AMD64, and on ARM64 Ennui.
-FreeBSD builds use target C and linker tools. FreeBSD release archives include
-both shared Meh libraries in `lib/`. The packaged tools resolve them relative
-to `bin/`. The matching runtime-only installer supports `MEH_PREFIX`.
-Supported pure native builds on
-Linux ARM64 and AMD64 assemble hosted assets and link PIE executables and
-shared libraries in process by default.
+Hosted native builds on Linux and FreeBSD ARM64 and AMD64 assemble assets
+and link PIE executables and shared libraries in process by default.
+FreeBSD release archives include both shared Meh libraries in `lib/`.
+The packaged tools resolve them relative to `bin/`. The matching runtime-only
+installer supports `MEH_PREFIX`.
 The linker reads the loader, startup objects and libraries from the native
 installation or `--sysroot`. For a cross build, pass a matching sysroot
 and an explicit `-linux-gnu` or `-linux-musl` triple. Implicit native targets
@@ -238,8 +237,9 @@ runtime or standard-library bindings can require different generated code.
 - **macOS**: install Apple's command-line tools for native builds.
   Install Homebrew `llvm` and optionally `lld` for the LLVM backend, bootstrap
   or explicit LLD builds. LLD may be packaged separately from LLVM.
-- **BSD**: install LLVM and LLD from the ports/package collection, plus the
-  target development libraries.
+- **FreeBSD**: use the matching 15.1 system files and development libraries.
+  Install LLVM and LLD for explicit LLVM and external LLD builds.
+- **NetBSD and OpenBSD**: use LLVM, LLD and the target development libraries.
 
 `--cc NAME` and `--cxx NAME` select the C/Objective-C and C++/Objective-C++
 compilers and override `CC` and `CXX`. Names resolve through `PATH`; executable
@@ -258,10 +258,10 @@ compiler and link driver.
 
 `--linker NAME` or `--linker /path/to/tool` overrides the default and accepts
 compatible executable wrappers without filename or version-brand requirements.
-The in-process linker is the default for supported pure native macOS and
-Linux ARM64 and AMD64 builds. The bare `--linker=mld` selector requests it
-explicitly. Mixed builds, fully static system links and LLVM builds use
-external tools by default.
+The in-process linker is the default for supported hosted macOS, Linux and
+FreeBSD ARM64 and AMD64 builds. It accepts objects from the configured
+foreign compiler. The bare `--linker=mld` selector requests it explicitly.
+Fully static system links and LLVM builds use external tools by default.
 An explicit executable path, including a path to `mld`, remains an external
 linker. Other selections must accept the target's command-line dialect and
 produce its output format (Apple arguments and Mach-O for Darwin). External
@@ -269,7 +269,8 @@ linker paths are passed explicitly to the link driver; a failed selection never
 falls back.
 Musl and toolchain plugins supply headers, CRT objects and libraries, while
 the selected tools perform compilation and linking. Use `--sysroot` to specify
-those target libraries explicitly. Mixed Linux builds can use GCC or Clang and the linker selected by the driver.
+those target libraries explicitly. Mixed Linux builds can use GCC or Clang
+with a matching target sysroot.
 Missing tools are diagnosed before build-cache reuse, and selected tool paths
 and executable contents contribute to cache fingerprints. `mehc check` stays independent
 of native build tools. `mehc doctor` reports resolved tool paths and versions.
