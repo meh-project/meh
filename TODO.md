@@ -53,14 +53,32 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## LLVM removal
 
-- Track remaining production dependencies on `ld.lld`, foreign-language
-  compilation and LLVM-backed targets separately from assembly acceptance.
+- Track native builds that still require external linkers or foreign-language
+  compilation. Migrate historical LLVM comparison tests to native assertions
+  where they still cover supported behaviour.
 - Verify self-hosting on macOS and Linux and cross-build and relocate FreeBSD
   archives on ARM64 and AMD64 with external tools blocked. Check relocated
   macOS and Linux archives on both architectures. Cover glibc and musl before
   publishing compiler sizes.
 - Continue NetBSD and OpenBSD work on a best-effort basis. Native OpenBSD
   linking must retain the platform's ELF and indirect-branch protections.
+
+## Native linker coverage
+
+- Extend freestanding ELF scripts with `MEMORY` regions, `INCLUDE`, and
+  separate load and execution addresses via `AT` and `AT>`. Extend
+  `PHDRS` beyond the current load and stack headers where kernel fixtures
+  require it. Verify the ELF layout and raw image against reference links.
+- Extend hosted ELF linking to fully static system links, supported custom
+  entry points, scripts and linker flags, and additional TLS relocations
+  from foreign objects. Verify Linux with glibc and musl and cross-build
+  FreeBSD for ARM64 and AMD64. Track sanitiser runtime linking separately
+  from compiler instrumentation.
+- Extend Mach-O linking for lazy libraries and frameworks, foreign TLS
+  relocations and unwind records with personality and LSDA data. Add
+  fixtures for each newly supported case on macOS ARM64 and AMD64. Keep
+  LLVM bitcode and LTO inputs on the explicitly supported external-tool path
+  and report them clearly when a build requires in-process tools.
 
 ## Memory tracing
 
@@ -135,7 +153,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Resolve unused profiling declarations that fail non-debug IR anonymisation.
 - Resolve native self-build sensitivity to source/import order and the auxiliary
   LLVM self-build's aggregate/pointer mismatch.
-- Declare managed runtime references emitted in freestanding LLVM IR.
 
 ## Acceptance and installation
 
