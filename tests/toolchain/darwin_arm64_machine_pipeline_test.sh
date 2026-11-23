@@ -19,7 +19,7 @@ printf 'machine pipeline ok\n' > "$tmp/expected"
 build() {
 	if ! MEH_BACKEND= MEH_ARM64_PIPELINE=$1 MEH_CACHE_DIR="$tmp/cache" \
 		"$timeout_bin" -k 5 180 "$compiler" build "$fixture" --stdlib "$stdlib" \
-		--runtime full --static-runtime --static-stdlib -O "$2" -o "$3" --force > "$4" 2>&1; then
+		--runtime full --static-runtime --static-stdlib --strip never -O "$2" -o "$3" --force > "$4" 2>&1; then
 		cat "$4" >&2
 		exit 1
 	fi
@@ -48,6 +48,13 @@ for policy in balanced none debug; do
 		cmp "$tmp/$policy-legacy.frame" "$tmp/$policy-stack.frame"
 	fi
 done
+build stack size "$tmp/size-stack" "$tmp/size-stack.log"
+"$timeout_bin" -k 5 10 "$tmp/size-stack" > "$tmp/stdout" 2> "$tmp/stderr"
+cmp "$tmp/expected" "$tmp/stdout"
+[[ ! -s $tmp/stderr ]]
+"$objdump" -d --disassemble-symbols=_machineSyncFrame "$tmp/size-stack" > "$tmp/disassembly"
+rg -q 'stp[[:space:]]+x29, x30, \[sp' "$tmp/disassembly"
+rg -q 'ldp[[:space:]]+x29, x30, \[sp' "$tmp/disassembly"
 # The registered spawn/detach path clears handle homes with XZR. Those stores
 # have a known footprint and must not prevent scratch-frame compaction.
 for mode in legacy stack; do
