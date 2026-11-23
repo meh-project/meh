@@ -36,7 +36,7 @@ for policy in none debug balanced speed size aggressive; do
 done
 printf 'AMD64 pipeline policy defaults and override controls passed\n'
 case "$target" in
-	darwin/amd64) run "" -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
+	darwin/amd64) run "${CC:-cc}" -arch x86_64 -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -o "$tmp/check" ;;
 	*) run "${CC:-cc}" -O2 -frounding-math "$root/tests/toolchain/fixtures/amd64_pipeline/driver.c" "$tmp/legacy.o" "$tmp/local.o" "$tmp/registers.o" -lm -o "$tmp/check" ;;
 esac
 run "$pipeline_timeout" -k 2 30 "$tmp/check"; cat "$tmp/command.log"

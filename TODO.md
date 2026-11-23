@@ -56,6 +56,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Add native WebAssembly code generation and WASI linking so those targets
   can build without LLVM. Cover module validation and WASI execution before
   retiring the experimental LLVM-backed path. No release milestone is set.
+- Separate library ABI metadata and constant folding from the LLVM emitter
+  so native builds can use them independently. Measure the compiler size
+  with the LLVM emitter omitted when a native WebAssembly backend is ready.
 - Track native builds that still require external linkers or foreign-language
   compilation. Migrate historical LLVM comparison tests to native assertions
   where they still cover supported behaviour.
