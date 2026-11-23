@@ -204,7 +204,7 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Extend unrolling beyond straight-line fixed-trip integer loops where it
   improves measured run time. Extend `speed` profitability analysis, and
   extend encoded-size comparisons beyond small call-free functions, including
-  alternate frames and data layouts and typed ARM64 ELF lowering.
+  alternate frames and data layouts.
 
 - Use representative workloads to identify bottlenecks as each milestone
   progresses. Measure improvements and rerun the affected acceptance checks.

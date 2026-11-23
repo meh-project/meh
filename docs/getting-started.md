@@ -55,7 +55,7 @@ Use `--opt` to select a goal for native code generation:
   pressure on registers. It can expand longer loops with simple bodies.
 - `size` minimises the emitted bytes. Compare instructions, auxiliary tables
   and padding. Prefer compact loops and shared code when they cost fewer bytes.
-  For small call-free functions, the native AMD64 and structured ARM64
+  For small call-free functions, the native AMD64 and ARM64
   producers can compare a rolled loop with its expanded encoding.
 
 These are the goals for both native backends. See the [roadmap](../TODO.md) for

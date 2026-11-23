@@ -41,6 +41,20 @@ MEH
 mut saved:int64
 mut seen:bool
 
+fn Tiny(seed:int64) int64
+{
+	value=seed
+	for i:int64=0; i<1; i+=1 { value^=i }
+	ret value+i
+}
+
+fn Wide(seed:int64,a:int64,b:int64,c:int64,d:int64) int64
+{
+	value=seed
+	for i:int64=0; i<2; i+=1 { value+=(a+b)+(c+d) }
+	ret value
+}
+
 @unsafe
 fn Entry() int64
 {
@@ -53,6 +67,7 @@ fn Entry() int64
 	seen = true
 	rawIsb()
 	if !seen { ret -2 }
+	if Tiny(saved)!=43 or Wide(1,2,3,4,5)!=29 { ret -3 }
 	ret saved
 }
 GLOBALS
@@ -139,6 +154,21 @@ run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target non
 	--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" --strip never -o "$work/bare/full"
 "$nm" "$work/bare/full.elf" > "$work/bare/full.names"
 grep -Eq '[[:space:]]supervisor_failure$' "$work/bare/full.names"
+for mode in none size; do
+	run "$compiler" build "$work/bare/main.meh" --stdlib "$root/stdlib" --target none/arm64 --freestanding \
+		--cpu cortex-a76 --runtime none --format elf --linker "$linker" --linker-script "$work/bare/kernel.ld" \
+		--opt "$mode" --strip never -o "$work/bare/$mode"
+	image="$work/bare/$mode.elf"
+	"$objdump" --disassemble-symbols=mehfn.Tiny "$image" > "$work/bare/tiny.disassembly"
+	grep -Fq '<mehfn.Tiny>:' "$work/bare/tiny.disassembly"
+	if [ "$mode" = size ]; then
+		if grep -Eq '[[:space:]]b[[:space:]]' "$work/bare/tiny.disassembly"; then exit 1; fi
+	else
+		grep -Eq '[[:space:]]b[[:space:]]' "$work/bare/tiny.disassembly"
+	fi
+	"$objdump" --disassemble-symbols=mehfn.Wide "$image" > "$work/bare/wide.disassembly"
+	grep -Eq '[[:space:]]b[[:space:]]' "$work/bare/wide.disassembly"
+done
 
 # The runtime-free Linux and FreeBSD paths use the same scalar functions and
 # data, with a target-specific process entry and ELF OS ABI.
@@ -652,7 +682,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
 	for format in ennui globals assets svc multi veneer managed legacy assembly; do
 		run "$linker" -T "$work/bare/kernel.ld" -o "$work/$format/boot.elf" "$work/bare/start.o" "$work/$format/code.o"
 	done
-	for image in "$work/bare/kernel.elf" "$work/qualified/relative.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
+	for image in "$work/bare/kernel.elf" "$work/bare/size.elf" "$work/qualified/relative.elf" "$work/hosted/bare.elf" "$work/ennui/boot.elf" "$work/globals/boot.elf" "$work/assets/boot.elf" "$work/svc/boot.elf" \
 		"$work/multi/boot.elf" "$work/veneer/boot.elf" "$work/managed/boot.elf" "$work/legacy/boot.elf" "$work/assembly/boot.elf"; do
 		run "$timeout" -k 5 20 qemu-system-aarch64 -machine virt -accel tcg -cpu cortex-a53 -m 128M \
 			-nographic -nodefaults -semihosting-config enable=on,target=native -kernel "$image"
