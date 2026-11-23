@@ -2,7 +2,7 @@
 set -eu
 case "$(uname -s):$(uname -m)" in Darwin:arm64) ;; *) exit 0 ;; esac
 compiler=${1:?compiler required}; stdlib=${2:?frozen standard library required}
-tmp=$(mktemp -d /tmp/meh-debug-library.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-debug-library.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Debug library artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -43,7 +43,7 @@ for backend in ${MEH_DEBUG_LIBRARY_BACKENDS:-external native}; do
   if MEH_CACHE_DIR="$tmp/cache-$backend" "$limit" -k 5 90 "$compiler" build "$tmp/source" --stdlib "$stdlib" --runtime none --static-runtime --static-stdlib --linker "$linker" --debug-info --opt debug --strip never --force -o "$output" > "$tmp/$backend-blocked.log" 2>&1; then
    printf 'debug publication accepted a non-directory companion\n' >&2; exit 1
   fi
-  grep -Fq 'debug bundle directory' "$tmp/$backend-blocked.log" || { cat "$tmp/$backend-blocked.log" >&2; exit 1; }
+  grep -Fq 'debug bundle destination is not a directory' "$tmp/$backend-blocked.log" || { cat "$tmp/$backend-blocked.log" >&2; exit 1; }
   [ "$(cat "$output")" = 'previous image' ]
   [ "$(cat "$tmp/sample-$backend.h")" = 'previous header' ]
   [ "$(cat "$bundle")" = 'blocked bundle' ]

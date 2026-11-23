@@ -128,14 +128,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 
 ## Correctness repairs
 
-- Protect existing assembly, header and dSYM outputs when checking whether a
-  build may replace its outputs.
-- Use one publication lock per output across normal and debug builds, honour
-  retained journals on retry, and roll back newly created dSYM directories.
-- Preserve single-file build availability when the configured artefact cache
-  is unavailable while retaining safe overwrite checks.
-- Remove duplicate native test runs selected only by the obsolete
-  `MEH_BACKEND` variable. Keep distinct Apple and LLVM assembler controls.
 - Resolve the unwanted `mehfn.anyBoxTeardownFinish` import in LLVM Darwin
   `--runtime none --opt debug` shared libraries loaded by a C consumer.
 - Support late `dlopen` of LLVM x86-64 Linux shared libraries with embedded

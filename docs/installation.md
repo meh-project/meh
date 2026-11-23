@@ -194,14 +194,14 @@ linker still runs with the requested settings. Builds with different Meh
 runtime or standard-library bindings can require different generated code.
 
 Single-file builds protect the primary output unless Meh recognises its
-contents or you pass `--force`. These builds use a writable artefact cache
-directory to store ownership records independently of cached artefact bytes.
-This allows repeated debug builds to recognise their outputs.
+contents or you pass `--force`. Builds apply the same protection to assembly,
+headers and dSYM files. Identical companion files can stay in place. Use
+`--force` once to adopt an older companion whose contents need to change.
 
-Builds can replace existing assembly, header and dSYM companion files without
-`--force`. Use a dedicated output path for generated files. Normal and debug
-builds need separate output paths if they run concurrently. Recover any
-retained publication journal for an output before building to that path again.
+Meh writes a hidden `.<output>.meh-owner` record alongside protected outputs,
+so it can recognise them on rebuild even when the artefact cache is unavailable.
+Normal and debug builds share the same publication lock. Recover any
+retained publication journal for an output before rebuilding to that path.
 
 ## Toolchain prerequisites
 

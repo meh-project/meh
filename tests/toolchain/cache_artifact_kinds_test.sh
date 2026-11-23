@@ -32,7 +32,7 @@ sets = {
 
  'build_library_publication' => %w[populateArchive],
  'build_target_image' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding artifactMatchesTarget linkedImageMatchesTarget relocatableObjectMatchesTarget elfLinkedImageMatchesKind],
- 'build_cache' => %w[buildCacheRecordPath writeArtifactFile writeArtifactTemporary writeArtifactBytes cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache],
+ 'build_cache' => %w[buildCacheRecordPath writeArtifactFile writeArtifactTemporary writeArtifactBytes cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache],
  'build_tools' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput],
  'build_output_paths' => %w[libraryHeaderPath libraryHeaderConflicts]
 }
@@ -50,6 +50,7 @@ sets.each do |file, names|
 	File.write(unit+'/'+file+'.meh', "@mod mehc\n@inc os\n@inc ar\n@inc object\n@inc io\n@inc binary\n"+(File.file?(image) ? "@inc ./targetimage\n" : "")+functions.join("\n")+"\n")
 end
 RUBY
+sh "$root/tests/toolchain/cache_publication_fixture.sh" "$source_root" "$tmp/unit" ordinary
 llc=$(command -v llc); ld_lld=$(command -v ld.lld); lld_link=$(command -v lld-link); readobj=$(command -v llvm-readobj)
 cat > "$tmp/value.ll" <<'IR'
 define i64 @Value() { ret i64 17 }
@@ -77,11 +78,8 @@ ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$tmp/data" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" "$0" "$tmp/value.ll" "$tmp/value.s" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)
-for backend in ${MEH_CACHE_KIND_BACKENDS:-native llvm}; do
-	selection=; linker=--linker=mld; if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
-	MEH_BACKEND="$selection" MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker -o "$tmp/test" > "$tmp/$backend.build.log" 2>&1 || { cat "$tmp/$backend.build.log" >&2; exit 1; }
-	MEH_LEAK=1 "$limit" -k 2 30 "$tmp/test" "$tmp/output" "$tmp/data" > "$tmp/$backend.run.log" 2>&1 || { cat "$tmp/$backend.run.log" >&2; exit 1; }
-	cat "$tmp/$backend.run.log"
-	grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/$backend.run.log"
-done
+MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/test" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+MEH_LEAK=1 "$limit" -k 2 30 "$tmp/test" "$tmp/output" "$tmp/data" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
+cat "$tmp/run.log"
+grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/run.log"
 shasum -a 256 -c "$tmp/frozen.sha256" > "$tmp/frozen.verify.log"

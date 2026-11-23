@@ -5,8 +5,7 @@ root=$1
 unit=$2
 mode=$3
 {
-	printf '@mod mehc\n@inc os\n'
-	sed -n '/^fn addBuildPublication(/,/^}/p; /^fn publishBuildOutputGuarded(/,/^}/p' "$root/mehc/build_output_publication.meh"
+	sed '/^fn legacyBuildOutputOwnerPath(/,/^}/d; /^fn buildOutputMayBeReplaced(/,/^}/d' "$root/mehc/build_output_publication.meh"
 	sed -n '/^fn atomicModuleFile(/,/^}/p' "$root/mehc/module_resolver.meh" | sed 's/nano()/os.Pid()/'
 	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
 	cat <<'MEH'
@@ -19,8 +18,14 @@ class BuildOptions
 	force:bool
 	outputAssembly:[]byte
 }
-fn buildOutputOwnerPath(_:string) string { ret "" }
-fn collectDebugPublication(_:string, _:string, _:[]PublicationFile) string { ret "unexpected debug bundle in cache fixture" }
+fn collectDebugPublication(_:string, _:string, _:[]PublicationFile, _:PublicationGuard) string { ret "unexpected debug bundle in cache fixture" }
+fn forcedCacheOutput(path:string) BuildOptions
+{
+	o = new BuildOptions
+	o.buildOutputPath = path
+	o.force = true
+	ret o
+}
 MEH
 } >"$unit/output_publication.meh"
 if [ "$mode" = faults ]; then
