@@ -73,6 +73,13 @@ Release builds omit local symbols from Darwin and ELF shared libraries. Use
 `--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin
 `mld`. POOKA objects retain relocation symbols through linking. Their final ENCL
 images contain no symbol table.
+
+An Ennui kernel build with `--format pooka --linker-script PATH` embeds the
+script and ELF section layout in the POOKA object. Link it with
+`mld --format elf -o PATH` or `mld --format elf,raw -o STEM` followed by the
+object path. The latter writes `STEM.elf` and `STEM.img`. The script supplies
+the entry point unless `mld --entry` overrides it.
+
 See the [backend guide](../meh-docs/darwin-arm64-backend.md) for boundaries and
 [release checklist](../meh-docs/RELEASING.md) for required acceptance.
 

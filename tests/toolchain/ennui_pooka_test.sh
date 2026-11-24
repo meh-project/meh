@@ -178,6 +178,67 @@ ASM
 native_options=("$tmp/native-assembly/programme.meh" --target ennui/arm64 --cpu cortex-a76 --runtime none --format pooka --opt=balanced)
 MEH_EXTERNAL_TOOLS=deny run_build "$tmp/native-assembly.log" "${native_options[@]}" -o "$tmp/native-boot"
 "$tmp/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id test-native-assembly -o "$tmp/native-boot.encl" "$tmp/native-boot.pook"
+cat > "$tmp/kernel.ld" <<'SCRIPT'
+ENTRY(Boot)
+PHDRS {
+ text PT_LOAD FLAGS(5);
+ rodata PT_LOAD FLAGS(4);
+ data PT_LOAD FLAGS(6);
+}
+SECTIONS {
+ . = 0x80000;
+ ASSERT(. == 0x80000, "initial location")
+ .text : { KEEP(*(.text.boot)) *(.text*) } :text
+ . = ALIGN(0x1000);
+ .rodata : { KEEP(*(.rodata*)) } :rodata
+ . = ALIGN(0x1000);
+ .bss (NOLOAD) : {
+  bss_start = .;
+  KEEP(*(.bss))
+  reserved = .;
+  . += 5 * 3 * 8;
+  bss_end = .;
+ } :data
+ ASSERT((bss_start & 0xfff) == 0 && (bss_end - reserved) == 120, "kernel extent")
+}
+SCRIPT
+kernel_options=("${native_options[@]}" --linker-script "$tmp/kernel.ld")
+MEH_EXTERNAL_TOOLS=deny run_build "$tmp/kernel.log" "${kernel_options[@]}" -o "$tmp/kernel"
+"$tmp/mld" --format elf,raw -o "$tmp/kernel" "$tmp/kernel.pook"
+"$(find_tool llvm-readelf)" -lW "$tmp/kernel.elf" > "$tmp/kernel.headers"
+grep -Fx 'Entry point 0x80000' "$tmp/kernel.headers"
+awk '/^  LOAD / { print $(NF-2) $(NF-1) }' "$tmp/kernel.headers" | grep -Fx RE
+grep -Eq '^  LOAD .* R +0x1000$' "$tmp/kernel.headers"
+grep -Eq '^  LOAD .* RW +0x1000$' "$tmp/kernel.headers"
+"$(find_tool llvm-objcopy)" -O binary "$tmp/kernel.elf" "$tmp/reference.img"
+cmp "$tmp/kernel.img" "$tmp/reference.img"
+"$tmp/mld" --format elf --entry Helper -o "$tmp/override.elf" "$tmp/kernel.pook"
+if cmp -s "$tmp/kernel.elf" "$tmp/override.elf"; then
+	echo 'Explicit entry did not change the kernel ELF' >&2; exit 1
+fi
+expect_link_failure() {
+	local message=$1; shift
+	if "$tmp/mld" "$@" > "$tmp/mld-rejected.log" 2>&1; then
+		echo 'Unexpected kernel link success' >&2; exit 1
+	fi
+	grep -F -- "$message" "$tmp/mld-rejected.log"
+}
+expect_link_failure 'requires an embedded SCRP linker script' --format elf -o "$tmp/rejected.elf" "$tmp/native-boot.pook"
+expect_link_failure 'multiple SCRP linker scripts' --format elf -o "$tmp/rejected.elf" "$tmp/kernel.pook" "$tmp/kernel.pook"
+expect_link_failure 'SCRP' --entry Boot -o "$tmp/rejected.encl" "$tmp/kernel.pook"
+printf 'preserve\n' > "$tmp/conflict.img"
+expect_link_failure 'output already exists' --format elf,raw -o "$tmp/conflict" "$tmp/kernel.pook"
+grep -Fx preserve "$tmp/conflict.img"
+[[ ! -e $tmp/conflict.elf ]]
+sed 's/== 120/== 121/' "$tmp/kernel.ld" > "$tmp/edited.ld"
+mv "$tmp/edited.ld" "$tmp/kernel.ld"
+MEH_EXTERNAL_TOOLS=deny run_build "$tmp/edited-script.log" "${kernel_options[@]}" -o "$tmp/rejected"
+if cmp -s "$tmp/kernel.pook" "$tmp/rejected.pook"; then
+	echo 'Script-only edit did not change the POOKA object' >&2; exit 1
+fi
+expect_link_failure 'ASSERT failed: kernel extent' --format elf,raw -o "$tmp/rejected" "$tmp/rejected.pook"
+[[ ! -e $tmp/rejected.elf && ! -e $tmp/rejected.img ]]
+rm "$tmp/rejected.pook"
 printf '\n.text\n\tmrs x0, not_a_system_register\n' >> "$tmp/native-assembly/boot.s"
 expect_failure unsupported-assembly "unsupported system register 'not_a_system_register'" "${native_options[@]}" -o "$tmp/native-rejected"
 grep -Eq "error: .*boot[.]s:[0-9]+: unsupported system register" "$tmp/unsupported-assembly.log"
