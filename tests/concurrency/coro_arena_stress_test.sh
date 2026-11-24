@@ -209,6 +209,7 @@ capture_build stress
 run_case single stress MEHPROCS=1
 run_case dual stress MEHPROCS=2
 run_case quad stress MEHPROCS=4
+run_case compact stress MEHPROCS=4 MEH_ARENA_SIZE=3584
 run_stats_case
 run_case private stress MEH_ARENA=0
 run_case undersized stress MEH_ARENA_SIZE=1280

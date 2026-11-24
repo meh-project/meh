@@ -108,6 +108,10 @@ This can reduce peak memory by letting completed tasks release their storage
 during submission. It also lets children run earlier. Pacing is disabled by
 default.
 
+`MEH_ARENA_SIZE=3584` selects a 3.5 KiB stack arena slot. This option can
+reduce peak memory when many short coroutine stacks coexist. Measure it with
+the application's own stack depth and worker policy.
+
 ## Documentation and tools
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
