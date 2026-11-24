@@ -558,24 +558,17 @@ meh_memmove_bytes:
 	decq %rdi
 	jmp 2b
 1:
-	movb (%rsi), %al
-	movb %al, (%rdi)
-	incq %rsi
-	incq %rdi
-	decq %rdx
-	jne 1b
+	// SysV requires DF clear. Keep the backward overlap path above so the
+	// forward string instruction never needs to change it.
+	movq %rdx, %rcx
+	rep movsb
 3:
 	retq
 .globl meh_memzero_bytes
 meh_memzero_bytes:
-	testq %rsi, %rsi
-	je 2f
-1:
-	movb $0, (%rdi)
-	incq %rdi
-	decq %rsi
-	jne 1b
-2:
+	movq %rsi, %rcx
+	xorl %eax, %eax
+	rep stosb
 	retq
 .globl meh_relocate_frame_chain
 meh_relocate_frame_chain:
