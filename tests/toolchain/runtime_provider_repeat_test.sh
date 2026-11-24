@@ -70,6 +70,15 @@ cmp "$tmp/forced-provider-stat" "$tmp/forced-provider-stat-after"
 "$limit" -k 2 10 "$tmp/project/demo" > "$tmp/stdout"
 cmp "$tmp/expected.stdout" "$tmp/stdout"
 printf 'Forced programme rebuild preserves warm dependency hits and metadata: passed\n'
+header="$tmp/project/mehc/darwin-arm64/auto/meh_std.h"
+cp "$header" "$tmp/expected-meh_std.h"
+printf 'stale generated header\n' > "$header"
+"$limit" -k 5 120 "$compiler" build "$tmp/project/mehc" --stdlib "$tmp/project/stdlib" \
+	--runtime auto --linker mld --strip never --force -o "$tmp/project/demo" > "$tmp/repair.log" 2>&1 || { cat "$tmp/repair.log" >&2; exit 1; }
+grep -Fq 'libmeh_runtime.dylib: up to date (cached)' "$tmp/repair.log"
+grep -Fq 'libmeh_std.dylib: up to date (cached)' "$tmp/repair.log"
+cmp "$tmp/expected-meh_std.h" "$header"
+printf 'Forced programme rebuild repairs stale generated provider headers from cache: passed\n'
 find "$tmp/project/mehc/darwin-arm64" -type f -exec shasum -a 256 {} + > "$tmp/providers.sha256"
 shasum -a 256 "$tmp/project/demo" "$tmp/project/libmeh_runtime.dylib" "$tmp/project/libmeh_std.dylib" >> "$tmp/providers.sha256"
 cat > "$tmp/failing-linker" <<'SH'
