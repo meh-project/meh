@@ -283,6 +283,11 @@ An explicit musl triple discovers the installed sysroot. Use `--sysroot` to
 select a different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
 `toolchain.freebsd-amd64`.
 
+For hosted Linux musl builds with the in-process linker, use
+`--pack-relative-relocs` to reduce the relocation tables in executables and
+newly built shared libraries. Run those images with musl 1.2.4 or later.
+Ordinary builds use RELA for compatibility with older loaders.
+
 `mehc tool install toolchain.wasm32-wasi` installs the WASI SDK for the physical
 host on ARM64 and x86-64 macOS and Linux. It uses the system `tar` to extract the
 verified archive. The installation manifest records the host and SHA-256.
