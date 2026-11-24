@@ -199,9 +199,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   the previous release's binary package, and use it to build a working compiler
   from the downloaded sources without running out of memory. This gate covers
   one build. The three-generation fixpoint is a separate release check.
-  A no-swap ARM64 musl guest with 1,907 MiB still exhausts memory with one
-  worker during the stdlib link. Reduce the peak across object encoding and
-  linking, including memory carried from provider builds into the compiler.
+  A no-swap ARM64 musl guest with 1,907 MiB now links the stdlib. It still
+  exhausts memory during compiler function emission with one worker, including
+  in a fresh process with prebuilt libraries. Reduce memory used by compiler
+  function emission and object encoding.
 
 ## Optimisation across release milestones
 
