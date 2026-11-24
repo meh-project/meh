@@ -6,32 +6,58 @@
 
 extend class AMD64LeafCode
 {
+	fn directArgumentPlacement(callee:AMD64ScalarFunction) bool
+	{
+		sig = callee.sig
+		ret callee.provider == "" and callee.rawRoles == nil and callee.indirectTargetSlot == 0 and
+			!sig.unsafe and !sig.naked and !sig.rawMehABI and !self.module.checkedRuntimeCallback(callee.symbol)
+	}
+
 	// These arguments need neither an evaluation temporary nor a relocation
 	// record. The ordinary call path still owns the call edge and alignment.
 	fn directIntegerArguments(n:syntax.Node, callee:AMD64ScalarFunction, records:bool) []AMD64Argument
 	{
-		sig = callee.sig
-		if self.pipeline == "legacy" or records or callee.provider != "" or callee.rawRoles != nil or
-			sig.unsafe or sig.rawMehABI or len(n.parts) == 0 or len(n.parts) > 6 or
-			self.module.checkedRuntimeCallback(callee.symbol) { ret nil }
-		ret self.simpleCallArguments(n, sig, true)
+		if records or len(n.parts) == 0 or len(n.parts) > 6 { ret nil }
+		ret self.simpleCallArguments(n, callee.sig, true)
 	}
 
-	// Trailing integer literals have no side effects or roots. Materialise
-	// them after the earlier arguments have been evaluated and staged.
-	fn firstDirectLiteral(n:syntax.Node, callee:AMD64ScalarFunction, locations:[]int64) int64
+	// Evaluate the effectful prefix before reading trailing integers. Only
+	// read homes here when register promotion cannot move them into overlapping
+	// argument registers. All-direct calls have their own parallel-copy plan.
+	fn firstDirectIntegerArgument(n:syntax.Node, sig:compiler.FnSig, locations:[]int64) int64
 	{
-		first=len(n.parts); sig=callee.sig
-		if self.pipeline=="legacy" or callee.provider!="" or callee.rawRoles!=nil or callee.indirectTargetSlot!=0 or
-			sig.unsafe or sig.rawMehABI or self.module.checkedRuntimeCallback(callee.symbol) { ret first }
+		first = len(n.parts)
+		frameHomes = self.pipeline != "registers" or self.homeCount >= 64
 		for first>0
 		{
-			index=first-1; t=sig.params[index]
-			if locations[index]<0 or locations[index]>=16 or n.parts[index].kind!=syntax.N.IntLit or
-				!amd64IntegerOperand(t) or t.width!=64 { break }
+			index=first-1; t=sig.params[index]; argument=n.parts[index]
+			if locations[index]<0 or locations[index]>=16 or !amd64IntegerOperand(t) or t.width!=64 { break }
+			if argument.kind != syntax.N.IntLit and (!frameHomes or self.directIntegerHome(argument,t)==0) { break }
 			first-=1
 		}
 		ret first
+	}
+
+	fn directIntegerHome(n:syntax.Node, t:compiler.SType) int64
+	{
+		if n.kind != syntax.N.Name or n.boundConstant != "" or n.boundGlobal != "" or n.boundEnum != "" { ret 0 }
+		source = self.types.Type(n); binding = self.types.Binding(n)
+		if source == nil or source.kind != t.kind or source.width != t.width or binding == nil or
+			self.types.capturedFields[binding.identity] != nil or self.rawPointerFlags[binding.identity] != 0 { ret 0 }
+		ret self.homes[binding.identity]
+	}
+
+	// The last evaluated integer can stay in RAX until argument placement.
+	// Outgoing stack arguments would reuse RAX, so keep staging those calls.
+	fn lastRegisterIntegerArgument(n:syntax.Node,sig:compiler.FnSig,locations:[]int64,firstDirect:int64) int64
+	{
+		index = firstDirect - 1
+		if index < 0 or locations[index] >= 16 { ret -1 }
+		t = sig.params[index]; value = n.parts[index]; source = self.types.Type(value)
+		if !amd64IntegerOperand(t) or t.width != 64 or source == nil or source.kind != t.kind or source.width != 64 or
+			self.rawExpressionFlags[amd64RecordAddressKey(value)] != 0 { ret -1 }
+		for location = locations { if location < 0 { ret -1 } }
+		ret index
 	}
 
 	fn simpleCallArguments(n:syntax.Node, sig:compiler.FnSig, integersOnly:bool) []AMD64Argument
@@ -46,7 +72,9 @@ extend class AMD64LeafCode
 				if t.kind != compiler.TK.Float and t.kind != compiler.TK.Bool and t.width != 64 { ret nil }
 				binding = self.types.Binding(n)
 				if binding == nil or (integersOnly and self.rawPointerFlags[binding.identity] != 0) { ret nil }
-				a.home = self.homes[binding.identity]; if a.home == 0 { ret nil }
+				if integersOnly { a.home = self.directIntegerHome(n,t) }
+				else { a.home = self.homes[binding.identity] }
+				if a.home == 0 { ret nil }
 			}
 			else if n.kind == syntax.N.IntLit and (t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt) and t.width == 64 { a.literal = true; a.value = n.value }
 			else if n.kind == syntax.N.BoolLit and t.kind == compiler.TK.Bool { a.literal = true; if n.value != 0 { a.value = 1 } }
