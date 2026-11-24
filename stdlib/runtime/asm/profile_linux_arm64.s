@@ -2,8 +2,8 @@
 
 .Lmeh_profile_signal:
 	stp x29, x30, [sp, #-16]!
-	ldr x10, [x2, #40]
-	ldr x9, [x10, #304]
+	// Linux embeds mcontext in ucontext. The interrupted PC is at byte 440.
+	ldr x9, [x2, #440]
 	adrp x10, :got:var.profileEnabled
 	ldr x10, [x10, :got_lo12:var.profileEnabled]
 	ldr x10, [x10]

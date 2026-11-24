@@ -26,9 +26,11 @@ __attribute__((noinline)) static void spin(void)
 
 int main(void)
 {
-	if(offsetof(ucontext_t,uc_mcontext.gregs[REG_RIP])!=168) {
-		fputs("Unexpected host Linux x86-64 signal context layout\n",stderr);return 1;
-	}
+#if defined(__aarch64__)
+	_Static_assert(offsetof(ucontext_t,uc_mcontext.pc)==440,"Linux ARM64 PC offset");
+#else
+	_Static_assert(offsetof(ucontext_t,uc_mcontext.gregs[REG_RIP])==168,"Linux AMD64 PC offset");
+#endif
 	uint64_t buffer[64];
 	const struct { const char *name; uint64_t enabled, capacity; int buffer; } cases[]={
 		{"sampling",1,64,1},{"capacity",1,1,1},{"disabled",0,64,1},{"nil buffer",1,64,0}
@@ -44,7 +46,7 @@ int main(void)
 			uint64_t retained=seen<capacity?seen:capacity;unsigned located=0;
 			for(uint64_t i=0;i<retained;i++)
 				if(buffer[i]>=(uintptr_t)profile_test_begin && buffer[i]<(uintptr_t)profile_test_end)located++;
-			if(!located) { fprintf(stderr,"No sampled RIP belongs to the CPU loop (%s)\n",cases[c].name);return 1; }
+			if(!located) { fprintf(stderr,"No sampled PC belongs to the CPU loop (%s)\n",cases[c].name);return 1; }
 			for(uint64_t i=capacity;i<64;i++)if(buffer[i]) { fputs("Sample buffer overrun\n",stderr);return 1; }
 		} else if(seen) { fprintf(stderr,"Unexpected %s samples\n",cases[c].name);return 1; }
 		struct itimerval timer;
@@ -53,6 +55,6 @@ int main(void)
 		}
 		spin();if(count!=seen) { fputs("Sampling continued after disable\n",stderr);return 1; }
 	}
-	puts("Linux amd64 profiler: sampled RIP, capacity, disabled/nil guards and timer shutdown passed");
+	puts("Linux profiler: sampled PC, capacity, disabled/nil guards and timer shutdown passed");
 	return 0;
 }
