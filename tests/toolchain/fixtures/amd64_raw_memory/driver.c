@@ -22,6 +22,7 @@ DECL(double,Float32,(uintptr_t,double)); DECL(double,Float64,(uintptr_t,double))
 DECL(int64_t,Add32,(uintptr_t,int64_t)); DECL(int64_t,Add64,(uintptr_t,int64_t));
 DECL(int64_t,CAS32,(uintptr_t,int64_t,int64_t)); DECL(int64_t,Atomic32,(uintptr_t)); DECL(int64_t,Atomic64,(uintptr_t));
 DECL(int64_t,Volatile,(uintptr_t,int64_t)); DECL(int64_t,Ordered,(uintptr_t));
+DECL(int64_t,OrderedFixed,(uintptr_t));
 DECL(int64_t,OrderedCAS,(uintptr_t)); DECL(int64_t,Alias,(uintptr_t));
 DECL(void,StoreTyped8,(uintptr_t,int64_t));
 DECL(int64_t,VRead8,(uintptr_t)); DECL(int64_t,VRead16,(uintptr_t)); DECL(int64_t,VRead32,(uintptr_t));
@@ -68,6 +69,7 @@ int main(void)
 	Write64(address,0,-1); CHECK(Add64(address,1)==0 && Atomic64(address)==0);
 	CHECK(Volatile(address,37)==37 && Alias(address)==1);
 	CHECK(Ordered(address)==123); memcpy(&value,(void *)address,8); CHECK(value==0x12345678);
+	CHECK(OrderedFixed(end-136)==13); memcpy(&value,(void *)(end-8),8); CHECK(value==0x12345678);
 	Write64(address,0,0); CHECK(OrderedCAS(address)==123); CHECK(Atomic32(address)==0x12345678);
 	pthread_t threads[4];
 	for (int n=0;n<4;n++) CHECK(pthread_create(&threads[n],NULL,worker,NULL)==0);
