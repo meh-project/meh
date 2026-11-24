@@ -11,7 +11,7 @@
 #define DECL(n) extern uint64_t n(uint64_t,uint64_t) __asm__(PREFIX "calls." #n)
 DECL(Boolean); DECL(Staging); DECL(Expression); DECL(Carrier); DECL(Once); DECL(Budget);
 DECL(Affine); DECL(Cancellation); DECL(SignedCancellation); DECL(Limit);
-DECL(Permute); DECL(NestedPermute);
+DECL(Permute); DECL(NestedPermute); DECL(TailExpression);
 extern double Float(double) __asm__(PREFIX "calls.Float");
 extern double Ordered(double,double) __asm__(PREFIX "calls.Ordered");
 extern double FPBoundary(double) __asm__(PREFIX "calls.FPBoundary");
@@ -41,7 +41,7 @@ static int floating_checks(void)
 	}
 	return fesetround(FE_TONEAREST);
 }
-enum kind { STAGING,EXPRESSION,PERMUTE,NESTED_PERMUTE,CARRIER,ONCE,BUDGET,AFFINE,CANCEL,LIMIT };
+enum kind { STAGING,EXPRESSION,PERMUTE,NESTED_PERMUTE,TAIL_EXPRESSION,CARRIER,ONCE,BUDGET,AFFINE,CANCEL,LIMIT };
 static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 {
 	switch(k) {
@@ -49,6 +49,7 @@ static uint64_t reference(enum kind k,uint64_t n,uint64_t seed)
 	case EXPRESSION:return (n+1)*3+seed*2+(n+3)*3+seed*4;
 	case PERMUTE:return seed ? 12*seed+8*n+106 : 0;
 	case NESTED_PERMUTE:return n+1+reference(PERMUTE,n,seed);
+	case TAIL_EXPRESSION:return seed ? 12*seed+8*n+28+39*(n+(seed^5)) : 0;
 	case CARRIER:return (uint64_t)((int64_t)(int8_t)n*2+(int64_t)(int8_t)seed*2);
 	case ONCE:return 2*(n*7+3);
 	case BUDGET:return 5*(n*3+1)+4*(seed*3+1);
@@ -63,6 +64,7 @@ int main(void)
 {
 	struct {const char *name;uint64_t (*fn)(uint64_t,uint64_t);enum kind kind;} cases[]={
 	{"Staging",Staging,STAGING},{"Expression",Expression,EXPRESSION},{"Permute",Permute,PERMUTE},{"NestedPermute",NestedPermute,NESTED_PERMUTE},
+	{"TailExpression",TailExpression,TAIL_EXPRESSION},
 	{"Carrier",Carrier,CARRIER},{"Once",Once,ONCE},{"Budget",Budget,BUDGET},{"Affine",Affine,AFFINE},{"Cancellation",Cancellation,CANCEL},{"SignedCancellation",SignedCancellation,CANCEL},{"Limit",Limit,LIMIT}};
 	const uint64_t bounds[]={0,1,127,128,255,256,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
 	for(unsigned c=0;c<sizeof cases/sizeof *cases;c++)for(unsigned n=0;n<sizeof bounds/sizeof *bounds;n++)for(unsigned s=0;s<sizeof bounds/sizeof *bounds;s++) {
