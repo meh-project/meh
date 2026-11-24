@@ -210,7 +210,8 @@ grep -Fx 'Entry point 0x80000' "$tmp/kernel.headers"
 awk '/^  LOAD / { print $(NF-2) $(NF-1) }' "$tmp/kernel.headers" | grep -Fx RE
 grep -Eq '^  LOAD .* R +0x1000$' "$tmp/kernel.headers"
 grep -Eq '^  LOAD .* RW +0x1000$' "$tmp/kernel.headers"
-"$(find_tool llvm-readelf)" --symbols "$tmp/kernel.elf" | grep -Eq ' FUNC +GLOBAL +DEFAULT +[0-9]+ Boot$'
+"$(find_tool llvm-readelf)" --symbols "$tmp/kernel.elf" > "$tmp/kernel.symbols"
+grep -Eq ' FUNC +GLOBAL +DEFAULT +[0-9]+ Boot$' "$tmp/kernel.symbols"
 "$(find_tool llvm-objcopy)" -O binary "$tmp/kernel.elf" "$tmp/reference.img"
 cmp "$tmp/kernel.img" "$tmp/reference.img"
 "$tmp/mld" --format elf --entry Helper -o "$tmp/override.elf" "$tmp/kernel.pook"
@@ -227,6 +228,26 @@ expect_link_failure() {
 expect_link_failure 'requires an embedded SCRP linker script' --format elf -o "$tmp/rejected.elf" "$tmp/native-boot.pook"
 expect_link_failure 'multiple SCRP linker scripts' --format elf -o "$tmp/rejected.elf" "$tmp/kernel.pook" "$tmp/kernel.pook"
 expect_link_failure 'SCRP' --entry Boot -o "$tmp/rejected.encl" "$tmp/kernel.pook"
+ruby - "$tmp/kernel.pook" "$tmp/kernel.ld" "$tmp/bad-symbol-layout.pook" <<'RUBY'
+data = File.binread(ARGV.fetch(0))
+def chunk(data, tag, offset, finish)
+	while offset + 8 <= finish
+		length = data.byteslice(offset + 4, 4).unpack1('V')
+		payload = offset + 8
+		raise 'invalid POOKA chunk extent' if payload + length > finish
+		return [payload, length] if data.byteslice(offset, 4) == tag
+		offset = payload + length + (length & 1)
+	end
+	raise "missing #{tag}"
+end
+meta, extent = chunk(data, 'META', 12, data.bytesize)
+script, length = chunk(data, 'SCRP', meta, meta + extent)
+raise 'SCRP changed the script bytes' unless data.byteslice(script, length) == File.binread(ARGV.fetch(1))
+symbols, = chunk(data, 'ELSY', meta, meta + extent)
+data.setbyte(symbols, 255)
+File.binwrite(ARGV.fetch(2), data)
+RUBY
+expect_link_failure 'invalid ELSY metadata' --format elf -o "$tmp/rejected.elf" "$tmp/bad-symbol-layout.pook"
 printf 'preserve\n' > "$tmp/conflict.img"
 expect_link_failure 'output already exists' --format elf,raw -o "$tmp/conflict" "$tmp/kernel.pook"
 grep -Fx preserve "$tmp/conflict.img"
