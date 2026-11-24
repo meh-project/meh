@@ -201,8 +201,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   one build. The three-generation fixpoint is a separate release check.
   A no-swap ARM64 musl guest with 1,907 MiB now links the stdlib. It still
   exhausts memory during compiler function emission with one worker, including
-  in a fresh process with prebuilt libraries. Reduce memory used by compiler
-  function emission and object encoding.
+  in a fresh process with prebuilt libraries. A 3,072 MiB guest completes at
+  a sampled peak of about 2,466 MiB during object encoding. Reduce memory used
+  by compiler function emission and object encoding.
 
 ## Optimisation across release milestones
 
