@@ -1,6 +1,7 @@
 @mod mehc
 @inc amd64
 @inc amd64obj
+@inc macho
 
 // The verifier supplies the depth at this operation on every incoming path.
 // Homes are relative to the saved frame pointer, one word below entry SP.
@@ -92,4 +93,71 @@ fn amd64PreferSmallItems(items:[]amd64obj.Item, alternative:[]amd64obj.Item) []a
 	size=amd64LocalTextSize(items); other=amd64LocalTextSize(alternative)
 	if other>=0 and (size<0 or other<size) { ret alternative }
 	ret items
+}
+
+fn amd64DirectSymbol(e:amd64obj.Expression) bool
+{ ret e != nil and e.flavour == amd64obj.Direct and e.addend == 0 and e.subtract == "" }
+
+fn amd64CallArgument(items:[]amd64obj.Item, callIndex:int64) int64
+{
+	index = callIndex - 1
+	if index < 0 { ret -1 }
+	prior = items[index]
+	i = prior.instruction
+	// An optional alignment push of RAX does not read the argument registers.
+	if i != nil and i.opcode == amd64.PUSH and prior.expression == nil and i.destination != nil and i.destination.number == 0
+	{ index -= 1; if index < 0 { ret -1 }; prior = items[index]; i = prior.instruction }
+	if i == nil or i.destination == nil or i.destination.kind != amd64.RegisterGPR { ret -1 }
+	register = i.destination.number
+	if register != 1 and register != 2 and (register < 6 or register > 9) { ret -1 }
+	if i.opcode == amd64.LEA and i.destination.width == 64 and i.memory != nil and i.memory.mode == amd64.RIPRelative and
+		i.memory.displacement == 0 and amd64DirectSymbol(prior.expression)
+	{ ret index }
+	if i.opcode == amd64.MOVImm and i.destination.width >= 32 and prior.expression == nil { ret index }
+	ret -1
+}
+
+// Share a fixed argument among calls to the same target. The local
+// entry tail-jumps, so the return address and stack roots stay with the caller.
+fn amd64OutlineDarwinCallArguments(mach:amd64obj.Program)
+{
+	items = mach.sections[0].items
+	groups = new(map[string][]int64); ordered = new([][]int64)
+	for index, item = items
+	{
+		i = item.instruction; e = item.expression
+		if i == nil or i.opcode != amd64.CALL or !amd64DirectSymbol(e) or len(e.symbol) == 0 or e.symbol[0] != 95 { continue }
+		load = amd64CallArgument(items, index)
+		if load < 0 { continue }
+		argument = items[load]; value = argument.instruction
+		key = len(e.symbol).str() + ":" + e.symbol + ":" + value.destination.number.str() + ":"
+		if value.opcode == amd64.LEA { key += "address:" + argument.expression.symbol }
+		else { key += value.destination.width.str() + ":" + value.immediateWidth.str() + ":" + value.immediate.str() }
+		sites = groups[key]
+		if sites == nil { sites = new([]int64); groups[key] = sites; append(ordered, sites) }
+		append(sites, index)
+	}
+	thunks = new([]amd64obj.Item)
+	for index, sites = ordered
+	{
+		if len(sites) < 2 { continue }
+		argument = items[amd64CallArgument(items, sites[0])]
+		encoded, err = amd64.Encode(argument.instruction)
+		// Only share when the eliminated copies pay for the tail jump.
+		if err != nil or (len(sites) - 1) * len(encoded) <= 5 { continue }
+		entry = "_meh.size.call.argument." + index.str()
+		symbol = new macho.Symbol; symbol.name = entry; symbol.kind = macho.SymbolSection
+		append(mach.symbols, symbol)
+		append(thunks, amd64obj.Label(entry)); append(thunks, argument)
+		jump = new amd64.Instruction; jump.opcode = amd64.JMP; jump.displacementWidth = 8
+		append(thunks, amd64obj.Instruction(jump, items[sites[0]].expression))
+		reference = new amd64obj.Expression(entry, 0)
+		for callIndex = sites
+		{ items[amd64CallArgument(items, callIndex)] = nil; items[callIndex].expression = reference }
+	}
+	if len(thunks) == 0 { ret }
+	output = new([]amd64obj.Item)
+	for item = items { if item != nil { append(output, item) } }
+	for item = thunks { append(output, item) }
+	mach.sections[0].items = output
 }
