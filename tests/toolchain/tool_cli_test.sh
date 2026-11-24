@@ -32,22 +32,22 @@ build_tool()
 	build_source "$root/tools/$1" "$1"
 }
 
-build_tool countmeh
+build_tool mehloc
 build_tool genindex
 build_tool genroots
 build_source "$root/tests/toolchain/syntaxqueries.meh" queries
 "$tmp/queries" || fail "syntax queries failed"
 
-"$tmp/countmeh" --help >"$tmp/count-help.out" 2>"$tmp/count-help.err" \
-	|| fail "countmeh help failed"
+"$tmp/mehloc" --help >"$tmp/count-help.out" 2>"$tmp/count-help.err" \
+	|| fail "mehloc help failed"
 grep -q 'count lines of Meh code' "$tmp/count-help.out" \
-	|| fail "countmeh help missing description"
-test ! -s "$tmp/count-help.err" || fail "countmeh help wrote stderr"
+	|| fail "mehloc help missing description"
+test ! -s "$tmp/count-help.err" || fail "mehloc help wrote stderr"
 
-"$tmp/countmeh" "$root/tests/toolchain/fixture.meh" >"$tmp/count.out" 2>"$tmp/count.err" \
-	|| fail "countmeh fixture failed"
-grep -q '^Language' "$tmp/count.out" || fail "countmeh summary missing"
-test ! -s "$tmp/count.err" || fail "countmeh summary wrote stderr"
+"$tmp/mehloc" "$root/tests/toolchain/fixture.meh" >"$tmp/count.out" 2>"$tmp/count.err" \
+	|| fail "mehloc fixture failed"
+grep -q '^Language' "$tmp/count.out" || fail "mehloc summary missing"
+test ! -s "$tmp/count.err" || fail "mehloc summary wrote stderr"
 
 mkdir -p "$tmp/count-tree/sub" "$tmp/count-linked"
 printf '// comment\n\nx = 1\n' > "$tmp/count-tree/a.meh"
@@ -60,9 +60,9 @@ mkfifo "$tmp/count-tree/special.meh"
 limit=$(command -v gtimeout || command -v timeout)
 (
 	cd "$tmp"
-	"$limit" 10 ./countmeh -f count-tree > count-files.out 2> count-files.err
-) || fail "countmeh per-file fixture failed"
-test ! -s "$tmp/count-files.err" || fail "countmeh per-file report wrote stderr"
+	"$limit" 10 ./mehloc -f count-tree > count-files.out 2> count-files.err
+) || fail "mehloc per-file fixture failed"
+test ! -s "$tmp/count-files.err" || fail "mehloc per-file report wrote stderr"
 awk '/^count-tree\// || /^SUM:/ { sub(/ +[0-9]+ +[0-9]+ +[0-9]+$/, " " $(NF-2) " " $(NF-1) " " $NF); print }' \
 	"$tmp/count-files.out" > "$tmp/count-files.rows"
 cat > "$tmp/count-files.expected" <<'EOF'
@@ -71,20 +71,20 @@ count-tree/file-link.meh 1 1 1
 count-tree/sub/two words.meh 0 2 0
 SUM: 2 4 2
 EOF
-cmp "$tmp/count-files.expected" "$tmp/count-files.rows" || fail "countmeh per-file rows or totals changed"
-"$tmp/countmeh" "$tmp/count-tree/directory-link" > "$tmp/count-link.out" \
-	|| fail "countmeh rejected an explicitly requested directory link"
-grep -Eq '^Meh +1 +0 +0 +1$' "$tmp/count-link.out" || fail "countmeh explicit link totals changed"
-if "$tmp/countmeh" "$tmp/count-tree" "$tmp/missing.meh" > "$tmp/count-missing.out" 2> "$tmp/count-missing.err"; then
-	fail "countmeh accepted a missing path"
+cmp "$tmp/count-files.expected" "$tmp/count-files.rows" || fail "mehloc per-file rows or totals changed"
+"$tmp/mehloc" "$tmp/count-tree/directory-link" > "$tmp/count-link.out" \
+	|| fail "mehloc rejected an explicitly requested directory link"
+grep -Eq '^Meh +1 +0 +0 +1$' "$tmp/count-link.out" || fail "mehloc explicit link totals changed"
+if "$tmp/mehloc" "$tmp/count-tree" "$tmp/missing.meh" > "$tmp/count-missing.out" 2> "$tmp/count-missing.err"; then
+	fail "mehloc accepted a missing path"
 fi
-grep -Fq 'missing.meh' "$tmp/count-missing.err" || fail "countmeh missing path diagnostic"
+grep -Fq 'missing.meh' "$tmp/count-missing.err" || fail "mehloc missing path diagnostic"
 
-if "$tmp/countmeh" --unknown >"$tmp/count-bad.out" 2>"$tmp/count-bad.err"; then
-	fail "countmeh accepted an unknown option"
+if "$tmp/mehloc" --unknown >"$tmp/count-bad.out" 2>"$tmp/count-bad.err"; then
+	fail "mehloc accepted an unknown option"
 fi
-test ! -s "$tmp/count-bad.out" || fail "countmeh option error wrote stdout"
-grep -q 'countmeh:' "$tmp/count-bad.err" || fail "countmeh option error missing"
+test ! -s "$tmp/count-bad.out" || fail "mehloc option error wrote stdout"
+grep -q 'mehloc:' "$tmp/count-bad.err" || fail "mehloc option error missing"
 
 MEH_STDLIB="$root/stdlib" MEH_INDEX_OUTPUT="$tmp/index.meh" \
 	"$tmp/genindex" >"$tmp/index.out" 2>"$tmp/index.err" \

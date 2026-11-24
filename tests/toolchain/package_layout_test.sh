@@ -44,8 +44,12 @@ installed="$tmp/home/.local/meh"
 [ -x "$installed/bin/mehc" ] || fail "default install missed mehc"
 [ -x "$installed/bin/mld" ] || fail "default install missed mld"
 [ -x "$installed/bin/mob" ] || fail "default install missed mob"
+[ -x "$installed/bin/mehloc" ] || fail "default install missed mehloc"
 "$installed/bin/mld" --help >"$tmp/installed-mld-help.log" 2>&1 || fail "installed mld does not execute"
 "$installed/bin/mob" --help >"$tmp/installed-mob-help.log" 2>&1 || fail "installed mob does not execute"
+"$installed/bin/mehloc" "$root/tests/toolchain/fixture.meh" >"$tmp/installed-mehloc.log" 2>&1 ||
+	fail "installed mehloc could not count the fixture"
+grep -q '^Meh ' "$tmp/installed-mehloc.log" || fail "installed mehloc missed the fixture totals"
 [ -f "$installed/docs/README.md" ] || fail "default install misplaced README"
 [ -f "$installed/docs/getting-started.md" ] || fail "default install misplaced documentation"
 [ -f "$installed/docs/installation.md" ] || fail "default install omitted installation guide"
@@ -94,6 +98,7 @@ check_archive()
 	grep -Fqx "$package_root/bin/mehc" "$list" || fail "$archive missed mehc"
 	grep -Fqx "$package_root/bin/mld" "$list" || fail "$archive missed mld"
 	grep -Fqx "$package_root/bin/mob" "$list" || fail "$archive missed mob"
+	grep -Fqx "$package_root/bin/mehloc" "$list" || fail "$archive missed mehloc"
 	grep -Fqx "$package_root/docs/getting-started.md" "$list" || fail "$archive misplaced documentation"
 	grep -Fqx "$package_root/docs/README.md" "$list" || fail "$archive misplaced README"
 	grep -Fqx "$package_root/docs/installation.md" "$list" || fail "$archive omitted installation guide"
@@ -113,6 +118,7 @@ check_archive()
 		"$extracted/$package_root/bin/mehc" version >"$tmp/extracted-version.log" 2>&1 || fail "extracted compiler does not execute"
 		"$extracted/$package_root/bin/mld" --help >"$tmp/extracted-mld-help.log" 2>&1 || fail "extracted mld does not execute"
 		"$extracted/$package_root/bin/mob" --help >"$tmp/extracted-mob-help.log" 2>&1 || fail "extracted mob does not execute"
+		"$extracted/$package_root/bin/mehloc" --help >"$tmp/extracted-mehloc-help.log" 2>&1 || fail "extracted mehloc does not execute"
 	fi
 }
 
@@ -148,8 +154,10 @@ run_mehc install --force --prefix "$compiler_prefix" "$root/mehc" >"$tmp/compile
 }
 [ -x "$compiler_prefix/bin/mld" ] || fail "compiler-directory install missed mld"
 [ -x "$compiler_prefix/bin/mob" ] || fail "compiler-directory install missed mob"
+[ -x "$compiler_prefix/bin/mehloc" ] || fail "compiler-directory install missed mehloc"
 "$compiler_prefix/bin/mld" --help >"$tmp/compiler-mld-help.log" 2>&1 || fail "compiler-directory mld does not execute"
 "$compiler_prefix/bin/mob" --help >"$tmp/compiler-mob-help.log" 2>&1 || fail "compiler-directory mob does not execute"
+"$compiler_prefix/bin/mehloc" --help >"$tmp/compiler-mehloc-help.log" 2>&1 || fail "compiler-directory mehloc does not execute"
 compiler_archive="$tmp/compiler-directory.tar.gz"
 run_mehc package --force -o "$compiler_archive" "$root/mehc" >"$tmp/compiler-package.log" 2>&1 || {
 	cat "$tmp/compiler-package.log" >&2
@@ -175,7 +183,7 @@ do
 	}
 	suffix=so check_archive "$archive" cross
 	reader=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf)
-	for image in bin/mehc bin/mehshape bin/meh-tools bin/mld bin/mob lib/libmeh_runtime.so lib/libmeh_std.so
+	for image in bin/mehc bin/mehshape bin/meh-tools bin/mld bin/mob bin/mehloc lib/libmeh_runtime.so lib/libmeh_std.so
 	do
 		member="$package_root/$image"
 		extracted="$tmp/freebsd-$arch-${image##*/}"
