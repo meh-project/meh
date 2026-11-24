@@ -6,8 +6,11 @@ mut joinHeads:uint64 = 0
 mut joinTargets:uint64 = 0
 // Race builds retain a completion word for the release/acquire handshake.
 mut joinCompleted:uint64 = 0
+mut regActiveBits:uint64 = 0
 mut regActivePrev:uint64 = 0
 mut regActiveNext:uint64 = 0
+// Only nonempty bitmap words are linked. Deadlock diagnostics can skip
+// finished IDs without keeping two links for every issued handle.
 mut regActiveHead:int64 = -1
 
 const coroJoinCycleMessage:string = "runtime: cyclic coroutine join rejected"
@@ -41,16 +44,20 @@ fn regGrow(need:int64)
 	nextTargets = rawAlloc(newCap * 8)
 	nextDone:uint64 = 0
 	if coroRaceEnabled { nextDone = rawAlloc(newCap * 8) }
-	nextPrev = rawAlloc(newCap * 8)
-	nextActive = rawAlloc(newCap * 8)
+	activeBytes = uint(newCap / 8)
+	nextBits = rawAlloc(activeBytes)
+	nextPrev = rawAlloc(activeBytes)
+	nextActive = rawAlloc(activeBytes)
+	usedBytes = uint(cap / 8)
+	meh_memzero_bytes(nextBits + usedBytes, activeBytes - usedBytes)
+	meh_memzero_bytes(nextPrev + usedBytes, activeBytes - usedBytes)
+	meh_memzero_bytes(nextActive + usedBytes, activeBytes - usedBytes)
 	for i = 0; i < newCap; i += 1
 	{
 		rawStorePtr(next, i * 8, uint(0))
 		rawStorePtr(nextJoins, i * 8, uint(0))
 		rawStore64(nextTargets, i * 8, -1)
 		if coroRaceEnabled { rawStore64(nextDone, i * 8, 0) }
-		rawStore64(nextPrev, i * 8, -1)
-		rawStore64(nextActive, i * 8, -1)
 	}
 	for i = 0; i < cap; i += 1
 	{
@@ -59,8 +66,6 @@ fn regGrow(need:int64)
 		rawStorePtr(nextJoins, i * 8, rawLoadPtr(joinHeads, i * 8))
 		rawStore64(nextTargets, i * 8, rawLoad64(joinTargets, i * 8))
 		if coroRaceEnabled { rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8)) }
-		rawStore64(nextPrev, i * 8, rawLoad64(regActivePrev, i * 8))
-		rawStore64(nextActive, i * 8, rawLoad64(regActiveNext, i * 8))
 	}
 	if regSlots != uint(0)
 	{
@@ -68,6 +73,10 @@ fn regGrow(need:int64)
 		rawFree(joinHeads)
 		rawFree(joinTargets)
 		if coroRaceEnabled { rawFree(joinCompleted) }
+		meh_memmove_bytes(nextBits, regActiveBits, usedBytes)
+		meh_memmove_bytes(nextPrev, regActivePrev, usedBytes)
+		meh_memmove_bytes(nextActive, regActiveNext, usedBytes)
+		rawFree(regActiveBits)
 		rawFree(regActivePrev)
 		rawFree(regActiveNext)
 	}
@@ -75,6 +84,7 @@ fn regGrow(need:int64)
 	joinHeads = nextJoins
 	joinTargets = nextTargets
 	joinCompleted = nextDone
+	regActiveBits = nextBits
 	regActivePrev = nextPrev
 	regActiveNext = nextActive
 	regCap = newCap
@@ -87,14 +97,17 @@ fn regSet(id:int64, coro:uint64)
 		regGrow(id + 1)
 	}
 	rawStorePtr(regSlots, id * 8, coro)
-	previous = regActiveHead
-	rawStore64(regActivePrev, id * 8, -1)
-	rawStore64(regActiveNext, id * 8, previous)
-	if previous >= 0
+	word = id >> 6
+	bits = rawLoadU64(regActiveBits, word * 8)
+	rawStore64(regActiveBits, word * 8, bits | (uint(1) << uint(id & 63)))
+	if bits == uint(0)
 	{
-		rawStore64(regActivePrev, previous * 8, id)
+		head = regActiveHead
+		rawStore64(regActivePrev, word * 8, -1)
+		rawStore64(regActiveNext, word * 8, head)
+		if head >= 0 { rawStore64(regActivePrev, head * 8, word) }
+		regActiveHead = word
 	}
-	regActiveHead = id
 }
 
 // Called by native startup and spawn paths while the lifecycle lock is held.
@@ -127,8 +140,15 @@ fn coroUnregister(id:int64)
 	}
 	rawStorePtr(regSlots, id * 8, uint(0))
 	rawStore64(joinTargets, id * 8, -1)
-	previous = rawLoad64(regActivePrev, id * 8)
-	next = rawLoad64(regActiveNext, id * 8)
+	word = id >> 6
+	bits = rawLoadU64(regActiveBits, word * 8)
+	mask = uint(1) << uint(id & 63)
+	if (bits & mask) == uint(0) { ret }
+	bits &= ~mask
+	rawStore64(regActiveBits, word * 8, bits)
+	if bits != uint(0) { ret }
+	previous = rawLoad64(regActivePrev, word * 8)
+	next = rawLoad64(regActiveNext, word * 8)
 	if previous < 0
 	{
 		regActiveHead = next
@@ -141,8 +161,21 @@ fn coroUnregister(id:int64)
 	{
 		rawStore64(regActivePrev, next * 8, previous)
 	}
-	rawStore64(regActivePrev, id * 8, -1)
-	rawStore64(regActiveNext, id * 8, -1)
+}
+
+// Pass -1 to start. The caller holds the lifecycle lock throughout the walk.
+fn coroRegistryNextActive(id:int64) int64
+{
+	word = regActiveHead
+	if id >= 0
+	{
+		word = id >> 6
+		bits = rawLoadU64(regActiveBits, word * 8) & (~uint(1) << uint(id & 63))
+		if bits != uint(0) { ret word * 64 + int(rawCtz64(bits)) }
+		word = rawLoad64(regActiveNext, word * 8)
+	}
+	if word < 0 { ret -1 }
+	ret word * 64 + int(rawCtz64(rawLoadU64(regActiveBits, word * 8)))
 }
 
 fn coroRegistryCap() int64

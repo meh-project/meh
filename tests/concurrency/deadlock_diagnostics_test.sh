@@ -43,5 +43,9 @@ run_fixture mutex_deadlock 'waiting to lock a mutex'
 run_fixture queue_deadlock 'sending to a channel'
 run_fixture waitgroup_deadlock 'waiting on a waitgroup'
 run_fixture scoped_deadlock 'receiving from a channel'
+run_fixture sparse_registry_deadlock '161 coroutine\(s\) blocked'
+awk '/^  coroutine [0-9]+ receiving from a channel$/ {print $2}' \
+	"$tmp/sparse_registry_deadlock.out" | sort -n >"$tmp/sparse-registry-ids"
+{ printf '1\n'; seq 162 321; } | diff - "$tmp/sparse-registry-ids"
 
 echo "deadlock diagnostics: ok"
