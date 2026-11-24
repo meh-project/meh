@@ -210,6 +210,7 @@ grep -Fx 'Entry point 0x80000' "$tmp/kernel.headers"
 awk '/^  LOAD / { print $(NF-2) $(NF-1) }' "$tmp/kernel.headers" | grep -Fx RE
 grep -Eq '^  LOAD .* R +0x1000$' "$tmp/kernel.headers"
 grep -Eq '^  LOAD .* RW +0x1000$' "$tmp/kernel.headers"
+"$(find_tool llvm-readelf)" --symbols "$tmp/kernel.elf" | grep -Eq ' FUNC +GLOBAL +DEFAULT +[0-9]+ Boot$'
 "$(find_tool llvm-objcopy)" -O binary "$tmp/kernel.elf" "$tmp/reference.img"
 cmp "$tmp/kernel.img" "$tmp/reference.img"
 "$tmp/mld" --format elf --entry Helper -o "$tmp/override.elf" "$tmp/kernel.pook"
