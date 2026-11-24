@@ -191,12 +191,12 @@ if $darwin; then
 fi
 execute "$work/assembly" 37 "$work/expected" "$work/empty" 'two words' 'å'
 printf 'PASS native AMD64 assembly sidecar publication\n'
-for policy in size speed; do
+for policy in balanced size speed; do
  run build "$fixture/main.meh" "$work/assembly-$policy" --emit-asm --opt "$policy"
  execute "$work/assembly-$policy" 37 "$work/expected" "$work/empty" 'two words' 'å'
 done
 grep -Fxq '  leave' "$work/assembly-size.s"
-printf 'PASS native AMD64 size and speed policies with short-circuit conditions\n'
+printf 'PASS native AMD64 balanced, size and speed policies with short-circuit conditions\n'
 debug_fixture="$root/tests/toolchain/fixtures/darwin_arm64_debug_info"
 run build "$debug_fixture/main.meh" "$work/debug" --debug-info --emit-asm --strip never
 printf '7\n' > "$work/debug-expected"
