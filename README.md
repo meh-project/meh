@@ -100,6 +100,14 @@ allocation, ARC, lifetime, copy and allocator-reuse records. The decoder reports
 operation counts and user call sites; ordinary builds omit the instrumentation.
 See [memory tracing](docs/memory-tracing.md) for commands, controls and coverage.
 
+## Coroutine runtime tuning
+
+`MEH_CORO_BURST_PACE=1024` lets the initial coroutine yield after detaching a
+child when a compiler-marked local burst has at least 1,024 runnable tasks.
+This can reduce peak memory by letting completed tasks release their storage
+during submission. It also lets children run earlier. Pacing is disabled by
+default.
+
 ## Documentation and tools
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
