@@ -25,6 +25,7 @@ class linuxHostedImage
 {
 	link:linuxHostedLink
 	groups:[]linuxHostedSectionGroup
+	headers:[]linuxHostedSectionGroup
 	byName:map[string]linuxHostedSectionGroup
 	segments:[]executableLoad
 	sectionNames:[]byte
@@ -107,7 +108,6 @@ extend class linuxHostedImage
 			g.protection = executableLoadFlags(source); g.members = new([]linuxHostedSection)
 			if (flags & Write) != 0 { g.protection = 6 }
 			g.relro = hostedRelro(source); g.index = len(self.groups) + 1
-			g.nameOffset = hostedAppendString(self.sectionNames, name)
 			self.byName[name] = g; append(self.groups, g)
 		}
 		if g.flags != flags or g.kind != kind { ret objectError("conflicting attributes for hosted section '" + name + "'") }
@@ -129,6 +129,57 @@ extend class linuxHostedImage
 		s.group = g; s.index = g.index
 		append(g.members, s)
 		ret nil
+	}
+
+	fn layoutSectionTable()
+	{
+		request = self.link.request
+		compact = request.machine == MachineAMD64 and (request.osABI == 0 or request.osABI == 3) and
+			request.interpreter != "" and request.interpreter != "/libexec/ld.elf_so" and !request.retainSymbols and
+			self.byName[".text.meh"] == nil
+		if !compact
+		{
+			self.headers = self.groups
+			for g = self.headers { g.nameOffset = hostedAppendString(self.sectionNames, g.name) }
+			ret
+		}
+		self.headers = new([]linuxHostedSectionGroup)
+		previous:linuxHostedSectionGroup = nil
+		for g = self.groups
+		{
+			header = g
+			if g.kind == Progbits and g.flags == (Alloc | Exec) and g.entrySize == 0 and
+				strings.HasPrefix(g.name, ".text.meh.")
+			{
+				alignment = int64(1) << g.alignment
+				if previous != nil and (previous.offset & (alignment - 1)) == 0 and
+					g.offset == executableAlign(previous.offset + previous.size, alignment)
+				{
+					// Keep the placement group and its bounds for symbol resolution.
+					// Only the section table sees a single range including padding.
+					if previous.name != ".text.meh"
+					{
+						header = new linuxHostedSectionGroup
+						header.name = ".text.meh"; header.kind = previous.kind; header.flags = previous.flags
+						header.offset = previous.offset; header.alignment = previous.alignment; header.index = previous.index
+						self.headers[len(self.headers) - 1] = header
+						previous = header
+					}
+					previous.size = g.offset + g.size - previous.offset
+					if g.alignment > previous.alignment { previous.alignment = g.alignment }
+					header = previous
+				}
+				else { previous = g }
+			}
+			else { previous = nil }
+			if header == g
+			{
+				g.index = len(self.headers) + 1
+				append(self.headers, g)
+			}
+			for s = g.members { s.index = header.index }
+		}
+		for g = self.headers { g.nameOffset = hostedAppendString(self.sectionNames, g.name) }
 	}
 
 	fn placeGroup(g:linuxHostedSectionGroup, offset:int64) int64, error
@@ -248,8 +299,9 @@ extend class linuxHostedImage
 			next, e = self.placeGroup(group, self.fileEnd); if e != nil { ret e }
 			self.fileEnd = next
 		}
+		self.layoutSectionTable()
 		self.sectionOffset = executableAlign(self.fileEnd + len(self.sectionNames) + len(".shstrtab") + 1, 8)
-		if self.sectionOffset > MaxObjectBytes - (len(self.groups) + 2) * 64 { ret objectError("hosted ELF image exceeds output limit") }
+		if self.sectionOffset > MaxObjectBytes - (len(self.headers) + 2) * 64 { ret objectError("hosted ELF image exceeds output limit") }
 		ret nil
 	}
 }
@@ -270,7 +322,7 @@ extend class linuxHostedImage
 		put(output, 16, 2, 3); put(output, 18, 2, uint64(self.link.request.machine)); put(output, 20, 4, 1)
 		put(output, 24, 8, uint64(entry)); put(output, 32, 8, 64); put(output, 40, 8, uint64(self.sectionOffset))
 		put(output, 52, 2, 64); put(output, 54, 2, 56); put(output, 56, 2, uint64(self.programCount))
-		put(output, 58, 2, 64); put(output, 60, 2, uint64(len(self.groups) + 2)); put(output, 62, 2, uint64(len(self.groups) + 1))
+		put(output, 58, 2, 64); put(output, 60, 2, uint64(len(self.headers) + 2)); put(output, 62, 2, uint64(len(self.headers) + 1))
 		phSize = uint64(self.programCount * 56); at = int64(64)
 		hostedProgramHeader(output, at, 6, 4, 64, phSize, phSize, 8); at += 56
 		if self.interpreter != nil
@@ -308,7 +360,7 @@ extend class linuxHostedImage
 	{
 		namesOffset = hostedAppendString(self.sectionNames, ".shstrtab")
 		for i, b = self.sectionNames { output[self.fileEnd + i] = b }
-		for g = self.groups
+		for g = self.headers
 		{
 			at = self.sectionOffset + g.index * 64
 			put(output, at, 4, uint64(g.nameOffset)); put(output, at + 4, 4, uint64(g.kind))
@@ -317,7 +369,7 @@ extend class linuxHostedImage
 			put(output, at + 32, 8, uint64(g.size)); put(output, at + 40, 4, uint64(g.link)); put(output, at + 44, 4, uint64(g.info))
 			put(output, at + 48, 8, uint64(1) << g.alignment); put(output, at + 56, 8, uint64(g.entrySize))
 		}
-		at = self.sectionOffset + (len(self.groups) + 1) * 64
+		at = self.sectionOffset + (len(self.headers) + 1) * 64
 		put(output, at, 4, uint64(namesOffset)); put(output, at + 4, 4, 3)
 		put(output, at + 24, 8, uint64(self.fileEnd)); put(output, at + 32, 8, uint64(len(self.sectionNames)))
 		put(output, at + 48, 8, 1)
@@ -359,7 +411,7 @@ extend class linuxHostedLink
 			{ ret nil, objectError("hosted ELF entry is outside executable code") }
 			entry, e = hostedSymbolAddress(start); if e != nil { ret nil, e }
 		}
-		output = bytes(image.sectionOffset + (len(image.groups) + 2) * 64)
+		output = bytes(image.sectionOffset + (len(image.headers) + 2) * 64)
 		e = image.writeHeaders(output, entry); if e != nil { ret nil, e }
 		for section = self.sections
 		{
