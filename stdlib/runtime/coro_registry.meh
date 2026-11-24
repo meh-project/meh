@@ -4,13 +4,15 @@ mut regSlots:uint64 = 0
 mut regCap:int64 = 0
 mut joinHeads:uint64 = 0
 mut joinTargets:uint64 = 0
+// Race builds retain a completion word for the release/acquire handshake.
 mut joinCompleted:uint64 = 0
-mut cancelRequested:uint64 = 0
 mut regActivePrev:uint64 = 0
 mut regActiveNext:uint64 = 0
 mut regActiveHead:int64 = -1
 
 const coroJoinCycleMessage:string = "runtime: cyclic coroutine join rejected"
+// Descriptor addresses are word-aligned. The lifecycle lock protects slot tags.
+const coroRegistryCancelTag:uint64 = 1
 
 // ID 1 belongs to the native startup coroutine.
 mut nextID:int64 = 2
@@ -37,8 +39,8 @@ fn regGrow(need:int64)
 	next = rawAlloc(newCap * 8)
 	nextJoins = rawAlloc(newCap * 8)
 	nextTargets = rawAlloc(newCap * 8)
-	nextDone = rawAlloc(newCap * 8)
-	nextCancel = rawAlloc(newCap * 8)
+	nextDone:uint64 = 0
+	if coroRaceEnabled { nextDone = rawAlloc(newCap * 8) }
 	nextPrev = rawAlloc(newCap * 8)
 	nextActive = rawAlloc(newCap * 8)
 	for i = 0; i < newCap; i += 1
@@ -46,8 +48,7 @@ fn regGrow(need:int64)
 		rawStorePtr(next, i * 8, uint(0))
 		rawStorePtr(nextJoins, i * 8, uint(0))
 		rawStore64(nextTargets, i * 8, -1)
-		rawStore64(nextDone, i * 8, 0)
-		rawStore64(nextCancel, i * 8, 0)
+		if coroRaceEnabled { rawStore64(nextDone, i * 8, 0) }
 		rawStore64(nextPrev, i * 8, -1)
 		rawStore64(nextActive, i * 8, -1)
 	}
@@ -57,8 +58,7 @@ fn regGrow(need:int64)
 		rawStorePtr(next, i * 8, v)
 		rawStorePtr(nextJoins, i * 8, rawLoadPtr(joinHeads, i * 8))
 		rawStore64(nextTargets, i * 8, rawLoad64(joinTargets, i * 8))
-		rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8))
-		rawStore64(nextCancel, i * 8, rawLoad64(cancelRequested, i * 8))
+		if coroRaceEnabled { rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8)) }
 		rawStore64(nextPrev, i * 8, rawLoad64(regActivePrev, i * 8))
 		rawStore64(nextActive, i * 8, rawLoad64(regActiveNext, i * 8))
 	}
@@ -67,8 +67,7 @@ fn regGrow(need:int64)
 		rawFree(regSlots)
 		rawFree(joinHeads)
 		rawFree(joinTargets)
-		rawFree(joinCompleted)
-		rawFree(cancelRequested)
+		if coroRaceEnabled { rawFree(joinCompleted) }
 		rawFree(regActivePrev)
 		rawFree(regActiveNext)
 	}
@@ -76,7 +75,6 @@ fn regGrow(need:int64)
 	joinHeads = nextJoins
 	joinTargets = nextTargets
 	joinCompleted = nextDone
-	cancelRequested = nextCancel
 	regActivePrev = nextPrev
 	regActiveNext = nextActive
 	regCap = newCap
@@ -109,8 +107,7 @@ fn coroRegister(id:int64, coro:uint64)
 	regSet(id, coro)
 	rawStorePtr(joinHeads, id * 8, uint(0))
 	rawStore64(joinTargets, id * 8, -1)
-	rawStore64(joinCompleted, id * 8, 0)
-	rawStore64(cancelRequested, id * 8, 0)
+	if coroRaceEnabled { rawStore64(joinCompleted, id * 8, 0) }
 }
 
 fn coroLookup(id:int64) uint64
@@ -119,7 +116,7 @@ fn coroLookup(id:int64) uint64
 	{
 		ret 0
 	}
-	ret rawLoadPtr(regSlots, id * 8)
+	ret rawLoadPtr(regSlots, id * 8) & ~coroRegistryCancelTag
 }
 
 fn coroUnregister(id:int64)
@@ -153,19 +150,14 @@ fn coroRegistryCap() int64
 	ret regCap
 }
 
-fn coroRegistrySlot(id:int64) uint64
-{
-	if id < 0 or id >= regCap or regSlots == uint(0)
-	{
-		ret 0
-	}
-	ret rawLoadPtr(regSlots, id * 8)
-}
+fn coroRegistrySlot(id:int64) uint64 { ret coroLookup(id) }
 
 fn join(id:int64)
 {
 	coroStateLockEnter()
-	if id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0
+	// Under the lifecycle lock, completion and clearing the slot are atomic
+	// to waiters. Only race builds need to read the completion word.
+	if id < 0 or id >= regCap or (coroRaceEnabled and rawLoad64(joinCompleted, id * 8) != 0)
 	{
 		if id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
 		coroStateLockExit()
@@ -216,7 +208,7 @@ fn joinTimeout(id:int64, timeout:int64) bool
 	for
 	{
 		coroStateLockEnter()
-		done = id < 0 or id >= regCap or rawLoad64(joinCompleted, id * 8) != 0 or rawLoadPtr(regSlots, id * 8) == uint(0)
+		done = id < 0 or id >= regCap or (coroRaceEnabled and rawLoad64(joinCompleted, id * 8) != 0) or rawLoadPtr(regSlots, id * 8) == uint(0)
 		if done and id >= 0 and id < regCap { raceAcquire(joinCompleted + uint(id * 8)) }
 		coroStateLockExit()
 		if done { ret true }

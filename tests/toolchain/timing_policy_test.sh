@@ -28,7 +28,7 @@ source = %w[coro coro_registry coro_cancel coro_benchmark].map do |name|
  path = "#{stdlib}/runtime/#{name}.meh"
  File.read(path) if File.file?(path)
 end.compact.join("\n")
-names = %w[joinTimeout cancelTimeout RuntimeBenchmarkPoolStart RuntimeBenchmarkPoolWake runtimeMonotonic coroStateLockEnter coroStateLockExit rawLoad64 rawLoadPtr raceAcquire coroPollingYield sleep cancel coroBenchmarkInit coroConfiguredWorkerTotal meh_sched_ensure_workers rawAtomicAdd64 meh_sched_lock meh_sched_unlock rawStore64 meh_sched_broadcast eprintln regCap joinCompleted regSlots coroBenchmarkReady coroBenchmarkIdle coroBenchmarkWakeGeneration coroBenchmarkWakeAcknowledged coroWorkerThreadCount]
+names = %w[joinTimeout cancelTimeout RuntimeBenchmarkPoolStart RuntimeBenchmarkPoolWake runtimeMonotonic coroStateLockEnter coroStateLockExit rawLoad64 rawLoadPtr raceAcquire coroPollingYield sleep cancel coroBenchmarkInit coroConfiguredWorkerTotal meh_sched_ensure_workers rawAtomicAdd64 meh_sched_lock meh_sched_unlock rawStore64 meh_sched_broadcast eprintln regCap joinCompleted regSlots coroRaceEnabled coroBenchmarkReady coroBenchmarkIdle coroBenchmarkWakeGeneration coroBenchmarkWakeAcknowledged coroWorkerThreadCount]
 renames = names.to_h { |name| [name,'timing' + name[0].upcase + name[1..]] }
 body = names.first(4).map { |name| extract(source,name) }.join("\n")
 body = body.gsub(/\b(?:#{renames.keys.join('|')})\b/) { |name| renames.fetch(name) }
