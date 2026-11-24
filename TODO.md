@@ -44,6 +44,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   instructions, rejection of unavailable instructions, and native build and
   run on a representative Pi. Check that assembly directives respect the
   selected profile's feature limits.
+- Extend `.prefalign` to functions sharing an ELF code section and cover the
+  remaining Advanced SIMD widening, permutation and interleaved load forms
+  emitted by the Ennui network test shim when auto-vectorised.
 
 ## v0.81.0 or later Cortex-A53 acceptance
 
@@ -118,9 +121,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   integration, including Linux/BSD ABI coverage.
 - Complete remaining ARM64 ELF library configurations and verify tool
   discovery on target hosts. Cover debug and sanitiser builds separately.
-- Link the native Ennui kernel POOKA object at its final addresses. Resolve
-  linker-script boundary symbols such as `_dtb_state`. Boot the kernel and run
-  the full memory and fetch matrices.
 
 ## Source organisation
 
