@@ -80,6 +80,55 @@ ruby "$root/tests/toolchain/fixtures/ennui_pooka/verify_encl.rb" "$tmp/mutable-e
 # The generic CPU default remains functional, independently of Cortex-A76.
 run_build "$tmp/generic.log" "$tmp/entry.meh" --target ennui/arm64 --opt=balanced -o "$tmp/generic"
 ruby "$root/tests/toolchain/fixtures/ennui_pooka/verify_encl.rb" "$tmp/generic.encl" "$value" encl3
+mkdir "$tmp/native-assembly"
+cat > "$tmp/native-assembly/programme.meh" <<'MEH'
+@asm none/arm64 "boot.s"
+fn Entry() int64 { ret 42 }
+MEH
+cat > "$tmp/native-assembly/boot.s" <<'ASM'
+.file "boot.s"
+.equ MODE, 1
+.if MODE == 1
+.equ SIZE, (1 << 4)
+.else
+.equ SIZE, 0
+.endif
+.section .text.boot,"ax"
+.p2align 2
+.prefalign 4, .Lend, nop
+.global Boot
+.type Boot,%function
+Boot:
+	mrs x9, CurrentEL
+	msr ttbr0_el1, x9
+	mrs x9, fpcr
+	madd x4, x1, x4, x0
+	b.ne Helper
+	ldr x0, =SIZE
+	ret
+.Lend:
+.size Boot, .Lend-Boot
+.ltorg
+.global Helper
+Helper:
+.rept 2
+	mov x10, x10
+.endr
+	ret
+.section .bss
+.balign 16
+state: .space 8 * SIZE
+.ident "assembly fixture"
+.section ".note.GNU-stack","",@progbits
+.addrsig
+ASM
+native_options=("$tmp/native-assembly/programme.meh" --target ennui/arm64 --runtime none --format pooka --opt=balanced)
+MEH_EXTERNAL_TOOLS=deny run_build "$tmp/native-assembly.log" "${native_options[@]}" -o "$tmp/native-boot"
+"$tmp/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id test-native-assembly -o "$tmp/native-boot.encl" "$tmp/native-boot.pook"
+printf '\n.text\n\tmrs x0, not_a_system_register\n' >> "$tmp/native-assembly/boot.s"
+expect_failure unsupported-assembly "unsupported system register 'not_a_system_register'" "${native_options[@]}" -o "$tmp/native-rejected"
+grep -Eq "error: .*boot[.]s:[0-9]+: unsupported system register" "$tmp/unsupported-assembly.log"
+[[ ! -e "$tmp/native-rejected.pook" ]]
 cp "$tmp/direct-42.encl" "$tmp/keep-encl.encl"
 expect_failure existing-encl 'exists' "${options[@]}" -o "$tmp/keep-encl"
 cmp "$tmp/direct-42.encl" "$tmp/keep-encl.encl"

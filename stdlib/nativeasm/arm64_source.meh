@@ -14,6 +14,10 @@ class armSourceSection
 	alignment:int64
 	position:int64
 	items:[]arm64obj.Item
+	literals:[]armLiteral
+	preferredEnd:string
+	preferredPower:int64
+	preferredLine:int64
 
 	fn init(segment:string, name:string, flags:uint64, kind:int64, alignment:int64)
 	{
@@ -43,8 +47,12 @@ class armSource
 	apple:bool
 	features:int64
 	line:int64
+	literalCount:int64
 	subsections:bool
 	numbers:map[string]int64
+	constants:map[string]int64
+	conditions:[]armConditional
+	repeat:armRepeat
 	symbols:map[string]armSourceSymbol
 	names:[]string
 	sections:[]armSourceSection
@@ -56,6 +64,7 @@ class armSource
 	{
 		self.path = path; self.apple = apple
 		self.numbers = new(map[string]int64); self.symbols = new(map[string]armSourceSymbol)
+		self.constants = new(map[string]int64)
 		self.names = new([]string); self.sections = new([]armSourceSection); self.frames = new([]asmCFI)
 		if apple { self.features = arm64.FeatureCRC | arm64.FeatureCrypto }
 	}
@@ -110,11 +119,23 @@ class armSource
 
 	fn define(name:string) error
 	{
+		if len(self.constants) != 0
+		{
+			_, used = self.constants[name]
+			if used { ret error("duplicate assembly name '" + name + "'") }
+		}
 		e = self.add(arm64obj.Label(name), 0)
 		if e != nil { ret e }
 		symbol = self.symbol(name)
 		if symbol.section != nil { ret error("duplicate label '" + name + "'") }
 		symbol.section = self.section; symbol.position = self.section.position
+		if name == self.section.preferredEnd
+		{
+			power = int64(0)
+			for power < self.section.preferredPower and (int64(1) << power) < symbol.position { power += 1 }
+			if power > self.section.alignment { self.section.alignment = power }
+			self.section.preferredEnd = ""
+		}
 		ret nil
 	}
 
@@ -141,6 +162,12 @@ class armSource
 		if comment >= 0 { line = before(line, comment) }
 		line = strings.Trim(line)
 		if len(line) == 0 { ret nil }
+		head, tail = sourceFields(line)
+		if self.repeat != nil { ret self.repeatLine(line, head, tail) }
+		if head == ".if" or head == ".else" or head == ".endif" { ret self.conditional(head, tail) }
+		if len(self.conditions) != 0 and !self.conditions[len(self.conditions) - 1].active { ret nil }
+		if head == ".rept" { ret self.beginRepeat(tail) }
+		if head == ".endr" { ret error("unexpected assembly .endr") }
 		if line[0] == 35
 		{
 			name, _ = sourceFields(strings.Trim(after(line, 1)))
@@ -174,6 +201,9 @@ class armSource
 		if !self.executable() { ret error("instruction outside a code section") }
 		if self.section != nil and self.section.position % 4 != 0 { ret error("unaligned ARM64 instruction") }
 		p = new armOperands(parts, self.numbers, self.apple)
+		p.constants = self.constants
+		if name == "ldr" and len(parts) == 2 and strings.HasPrefix(parts[1], "=")
+		{ ret self.literalLoad(p) }
 		item, e = armInstruction(name, p, self.features)
 		if e != nil { ret e }
 		anchor = item.instruction.opcode == arm64.ADRP or strings.Contains(argument, "@PAGEOFF") or
@@ -267,7 +297,16 @@ fn AssembleARM64ForCPU(path:string, text:string, apple:bool, minOS:int64, cpu:st
 		ret source.readLine(line)
 	})
 	if e != nil { ret nil, e }
+	if len(source.conditions) != 0 { ret nil, assemblyError(path, source.line, "unterminated assembly .if") }
+	if source.repeat != nil { ret nil, assemblyError(path, source.repeat.line, "unterminated assembly .rept") }
 	if source.frame != nil { ret nil, assemblyError(path, source.frame.line, "unterminated CFI procedure") }
+	for section = source.sections
+	{
+		if section.preferredEnd != "" { ret nil, assemblyError(path, section.preferredLine, "missing .prefalign end symbol '" + section.preferredEnd + "' in code section") }
+		source.section = section
+		e = source.flushLiterals()
+		if e != nil { ret nil, assemblyError(path, source.line, e.str()) }
+	}
 	if len(source.frames) > 0
 	{
 		e = writeARMFrames(source)

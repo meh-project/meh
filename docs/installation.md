@@ -13,7 +13,9 @@ target macOS 15.0 or newer on ARM64 and Intel; `--macos-version` can select a
 newer deployment target. External Darwin/ARM64 links resolve Apple ld directly from the selected
 developer tools. Homebrew `lld` supplies an optional alternative.
 On macOS ARM64 and AMD64, supported pure native builds assemble
-Meh and standalone assembly assets in process. SDK and
+Meh and standalone assembly assets in process. Unsupported assembly is an
+error. Pass `--cc` to assemble standalone assets with a specific external
+driver. SDK and
 Apple-utility discovery uses native filesystem/metadata readers, honouring
 `DEVELOPER_DIR`, `TOOLCHAINS` and `SDKROOT` without running `xcrun`,
 `xcode-select` or `plutil`. Explicit `--sysroot` takes precedence over `SDKROOT`.
@@ -93,8 +95,9 @@ mehc build mehc/ --static-runtime --static-stdlib -o "$bootstrap_dir/mehc"
 rm -rf "$bootstrap_dir"
 ```
 
-The repository distribution installs `mehc`, `mehshape`, `meh-tools`, `mld` and `mob`
-in `bin/`. Invoking install or package from the compiler's `mehc/` directory
+The repository distribution installs `mehc`, `mehshape`, `meh-tools`, `mld`, `mob`
+and `mehloc` in `bin/`. Use `mehloc` to count lines of Meh source.
+Invoking install or package from the compiler's `mehc/` directory
 uses this same distribution plan. Ordinary compiler self-builds retain their
 single-target plan, so an explicit `-o` still names the compiler. Plans with
 several targets reject a single `-o` override before compiling any target;

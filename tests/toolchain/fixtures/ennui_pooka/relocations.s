@@ -12,6 +12,9 @@ Entry:
 	ldr w2, [x1, :lo12:payload+4]
 	ldr x2, [x1, :lo12:payload+8]
 	ldr q0, [x1, :lo12:payload+16]
+	b.ne Helper+4
+	cbnz x9, Helper
+	adr x3, Helper-4
 	ret
 .size Entry, .-Entry
 .globl Helper

@@ -31,6 +31,25 @@ extend class armSource
 			case ".section": {
 				ret self.sectionDirective(parts)
 			}
+			case ".equ": {
+				ret self.absolute(name, parts)
+			}
+			case ".file", ".ident": {
+				if self.apple or len(parts) != 1 or armUnquote(parts[0]) == parts[0]
+				{ ret error("unsupported " + name + " syntax") }
+				ret nil
+			}
+			case ".addrsig": {
+				if self.apple or len(parts) != 0 { ret error("unsupported .addrsig syntax") }
+				ret nil
+			}
+			case ".prefalign": {
+				ret self.preferredAlignment(parts)
+			}
+			case ".ltorg", ".pool": {
+				if len(parts) != 0 { ret error("unexpected literal-pool operand") }
+				ret self.flushLiterals()
+			}
 			case ".tbss": {
 				if !self.apple or len(parts) != 3 or !asmSymbolName(parts[0]) { ret error("unsupported .tbss syntax") }
 				size, e = directiveInteger(parts[1], 0, arm64obj.MaxOutputBytes); if e != nil { ret e }
@@ -57,7 +76,8 @@ extend class armSource
 			}
 			case ".space", ".zero": {
 				if len(parts) != 1 { ret error("zero fill requires one byte count") }
-				size, e = directiveInteger(parts[0], 0, arm64obj.MaxOutputBytes); if e != nil { ret e }
+				size, ok = armConstant(parts[0], self.constants, 0)
+				if !ok or size < 0 or size > arm64obj.MaxOutputBytes { ret error("invalid zero-fill size '" + parts[0] + "'") }
 				ret self.add(arm64obj.Reserve(size), size)
 			}
 			case ".long", ".quad", ".xword", ".word": {
@@ -96,6 +116,19 @@ extend class armSource
 		ret error("unsupported assembly directive '" + name + "'")
 	}
 
+	fn preferredAlignment(parts:[]string) error
+	{
+		if self.apple or len(parts) != 3 or !asmSymbolName(parts[1]) or parts[2] != "nop"
+		{ ret error("unsupported .prefalign syntax") }
+		if self.section == nil { e = self.text(); if e != nil { ret e } }
+		if !self.executable() or self.section.position != 0 or self.section.preferredEnd != ""
+		{ ret error(".prefalign requires the start of an ELF code section") }
+		exponent, e = directiveInteger(parts[0], 0, 31); if e != nil { ret e }
+		self.section.preferredEnd = parts[1]; self.section.preferredPower = exponent
+		self.section.preferredLine = self.line
+		ret nil
+	}
+
 	fn sectionDirective(parts:[]string) error
 	{
 		if self.apple
@@ -118,7 +151,13 @@ extend class armSource
 			if parts[0] == "__TEXT" and parts[1] == "__text" { flags = 0x80000400; align = 2 }
 			ret self.selectSection(parts[0], parts[1], flags, kind, align)
 		}
-		if len(parts) != 3 or !asmSymbolName(strings.Replace(parts[0], "-", "_")) or len(parts[1]) < 2 or parts[1][0] != 34 or parts[1][len(parts[1]) - 1] != 34
+		if len(parts) == 1
+		{
+			name = armUnquote(parts[0])
+			if name == ".text" or name == ".data" or name == ".bss" { ret self.directive(name, "", new([]string)) }
+			if name == ".rodata" { ret self.selectSection("", name, elfobj.Alloc, elfobj.Progbits, 0) }
+		}
+		if len(parts) < 2 or len(parts) > 3 or !asmSymbolName(strings.Replace(armUnquote(parts[0]), "-", "_")) or armUnquote(parts[1]) == parts[1]
 		{ ret error("unsupported ELF section syntax") }
 		flags = uint64(0)
 		for c = strbytes(strings.Substring(parts[1], 1, len(parts[1]) - 2))
@@ -133,10 +172,13 @@ extend class armSource
 			}
 		}
 		kind = elfobj.Progbits
-		if parts[2] == "@nobits" or parts[2] == "%nobits" { kind = elfobj.Nobits }
-		else if parts[2] != "@progbits" and parts[2] != "%progbits" { ret error("unsupported ELF section type '" + parts[2] + "'") }
+		if len(parts) == 3
+		{
+			if parts[2] == "@nobits" or parts[2] == "%nobits" { kind = elfobj.Nobits }
+			else if parts[2] != "@progbits" and parts[2] != "%progbits" { ret error("unsupported ELF section type '" + parts[2] + "'") }
+		}
 		align:int64 = 0; if (flags & elfobj.Exec) != 0 { align = 2 }
-		ret self.selectSection("", parts[0], flags, kind, align)
+		ret self.selectSection("", armUnquote(parts[0]), flags, kind, align)
 	}
 
 	fn align(exponent:int64) error
@@ -159,7 +201,7 @@ extend class armSource
 
 	fn dataValue(value:string, width:int64) error
 	{
-		n, numeric = asmInteger(value)
+		n, numeric = armConstant(value, self.constants, 0)
 		if numeric
 		{
 			if width == 4 and (n < -2147483648 or n > 0xffffffff) { ret error("data value is outside 32 bits") }
@@ -211,9 +253,12 @@ extend class armSource
 			size, numeric = asmInteger(parts[1])
 			if !numeric
 			{
-				if parts[1] != ".-" + parts[0] or symbol.section == nil or symbol.section != self.section
+				sign = strings.IndexOf(parts[1], "-")
+				if sign < 1 or strings.Trim(after(parts[1], sign + 1)) != parts[0]
 				{ ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
-				size = self.section.position - symbol.position
+				position, ok = self.sizePosition(strings.Trim(before(parts[1], sign)), symbol.section)
+				if !ok { ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
+				size = position - symbol.position
 			}
 			if size < 0 { ret error("negative ELF symbol size") }
 			symbol.size = size; ret nil
@@ -227,4 +272,20 @@ extend class armSource
 		}
 		ret nil
 	}
+
+	fn sizePosition(name:string, section:armSourceSection) int64, bool
+	{
+		if section == nil { ret 0, false }
+		if name == "." and section == self.section { ret section.position, true }
+		symbol = self.symbols[name]
+		if symbol == nil or symbol.section != section { ret 0, false }
+		ret symbol.position, true
+	}
+}
+
+fn armUnquote(text:string) string
+{
+	if len(text) >= 2 and text[0] == 34 and text[len(text) - 1] == 34
+	{ ret strings.Substring(text, 1, len(text) - 2) }
+	ret text
 }
