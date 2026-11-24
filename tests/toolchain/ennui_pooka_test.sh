@@ -131,6 +131,19 @@ Boot:
 	ldrsb x3, [x4, #1]
 	ldursh w3, [x4, #-1]
 	movi v1.2d, #0x0000ff0000ff0000
+	movi v0.2s, #4, lsl #16
+	ld1 { v0.s }[2], [x12]
+	mov v0.s[1], v0.s[2]
+	mov v0.s[0], w8
+	mov s1, v0.s[1]
+	cmeq v0.4s, v1.4s, #0
+	cmtst v0.4s, v1.4s, v1.4s
+	xtn v0.4h, v0.4s
+	addv h1, v0.4h
+	addp d1, v1.2d
+	uaddw2 v1.4s, v1.4s, v0.8h
+	ext v0.16b, v0.16b, v1.16b, #8
+	tbl v2.16b, {v0.16b, v1.16b}, v2.16b
 	adrp x11, .Lmessage
 	add x11, x11, :lo12:.Lmessage
 	b.ne Helper

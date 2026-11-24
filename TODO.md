@@ -19,10 +19,6 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   directives, expressions, assembler macros and preprocessing for `.S` files.
   Preserve symbol binding, relocations, TLS, unwind and debug information.
   Diagnose unsupported constructs at the source location.
-- Complete the Cortex-A76 assembly accepted from Ennui's generated network
-  sources. Complete SIMD lane moves, shifted vector immediates and the
-  remaining vector compares, reductions, permutations and widening
-  operations. Exercise them through POOKA.
 - Use `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` to
   reproduce source, encoding, object and routing gaps across all six targets.
   The fixture catalogue pins LLVM MC and compiler-rt to `llvmorg-23.1.6`,
@@ -122,8 +118,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   integration, including Linux/BSD ABI coverage.
 - Complete remaining ARM64 ELF library configurations and verify tool
   discovery on target hosts. Cover debug and sanitiser builds separately.
-- Boot the native Ennui kernel and run the full memory and fetch matrices
-  once Ennui can link the kernel POOKA object at its final addresses.
+- Link the native Ennui kernel POOKA object at its final addresses. Resolve
+  linker-script boundary symbols such as `_dtb_state`. Boot the kernel and run
+  the full memory and fetch matrices.
 
 ## Source organisation
 
