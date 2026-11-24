@@ -20,9 +20,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   Preserve symbol binding, relocations, TLS, unwind and debug information.
   Diagnose unsupported constructs at the source location.
 - Complete the Cortex-A76 assembly accepted from Ennui's generated network
-  sources. Exercise mergeable ELF sections, `.addrsig_sym`, signed loads,
-  aliases such as `cneg`, the remaining SIMD arrangements and lane operands,
-  and storage directives with explicit fill operands through POOKA.
+  sources. Complete SIMD lane moves, shifted vector immediates and the
+  remaining vector compares, reductions, permutations and widening
+  operations. Exercise them through POOKA.
 - Use `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` to
   reproduce source, encoding, object and routing gaps across all six targets.
   The fixture catalogue pins LLVM MC and compiler-rt to `llvmorg-23.1.6`,

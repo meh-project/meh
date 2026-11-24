@@ -123,6 +123,16 @@ Boot:
 	umulh x1, x2, x3
 	ccmp x0, #31, #15, ne
 	ccmn x0, xzr, #0, hi
+	cneg w0, w8, hs
+	smaddl x4, w1, w2, x0
+	asr x2, x3, #8
+	sbfx x3, x4, #3, #5
+	cinv w8, w8, ne
+	ldrsb x3, [x4, #1]
+	ldursh w3, [x4, #-1]
+	movi v1.2d, #0x0000ff0000ff0000
+	adrp x11, .Lmessage
+	add x11, x11, :lo12:.Lmessage
 	b.ne Helper
 	ldr x0, =SIZE
 	ret
@@ -138,14 +148,21 @@ Helper:
 .section .rodata.boot,"a",@progbits
 .byte (.LtableTarget-.LtableBase)>>2
 .hword (.LtableTarget-.LtableBase)
+.space 2,0x5a
+.section .rodata.str1.1,"aMS",@progbits,1
+.Lmessage:
+.asciz "quoted \"//\", escaped\tcomma, and octal \101"
+.section .rodata.cst8,"aM",@progbits,8
+.quad 42
 .section .bss
 .balign 16
 state: .space 8 * SIZE
 .ident "assembly fixture"
 .section ".note.GNU-stack","",@progbits
 .addrsig
+.addrsig_sym Boot
 ASM
-native_options=("$tmp/native-assembly/programme.meh" --target ennui/arm64 --runtime none --format pooka --opt=balanced)
+native_options=("$tmp/native-assembly/programme.meh" --target ennui/arm64 --cpu cortex-a76 --runtime none --format pooka --opt=balanced)
 MEH_EXTERNAL_TOOLS=deny run_build "$tmp/native-assembly.log" "${native_options[@]}" -o "$tmp/native-boot"
 "$tmp/mld" --format encl3 --entry mehfn.Entry --abi 2 --build-id test-native-assembly -o "$tmp/native-boot.encl" "$tmp/native-boot.pook"
 printf '\n.text\n\tmrs x0, not_a_system_register\n' >> "$tmp/native-assembly/boot.s"
