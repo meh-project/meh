@@ -99,10 +99,30 @@ cat > "$tmp/native-assembly/boot.s" <<'ASM'
 .global Boot
 .type Boot,%function
 Boot:
+.LtableBase:
 	mrs x9, CurrentEL
+	.p2align 5,,16
+	.p2align 2,0x0
 	msr ttbr0_el1, x9
+.LtableTarget:
 	mrs x9, fpcr
 	madd x4, x1, x4, x0
+	tst x4, #4
+	umaddl x4, w1, w2, x0
+	lsr w8, w9, w8
+	ldur x2, [x0, #8]
+	dup v0.8b, w1
+	str d0, [x10], #8
+	add x3, x3, w2, uxtb
+	ubfx w2, w3, #8, #4
+	ubfiz w2, w3, #8, #4
+	bics w2, w2, w3, lsl #2
+	cinc w3, w2, eq
+	csetm x4, ne
+	rev w4, w2
+	umulh x1, x2, x3
+	ccmp x0, #31, #15, ne
+	ccmn x0, xzr, #0, hi
 	b.ne Helper
 	ldr x0, =SIZE
 	ret
@@ -115,6 +135,9 @@ Helper:
 	mov x10, x10
 .endr
 	ret
+.section .rodata.boot,"a",@progbits
+.byte (.LtableTarget-.LtableBase)>>2
+.hword (.LtableTarget-.LtableBase)
 .section .bss
 .balign 16
 state: .space 8 * SIZE

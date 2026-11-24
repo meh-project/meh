@@ -19,8 +19,10 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   directives, expressions, assembler macros and preprocessing for `.S` files.
   Preserve symbol binding, relocations, TLS, unwind and debug information.
   Diagnose unsupported constructs at the source location.
-- Assemble narrow jump-table data with same-section label differences and
-  shifts, as emitted in Ennui's generated ARM64 network sources.
+- Complete the Cortex-A76 assembly accepted from Ennui's generated network
+  sources. Exercise mergeable ELF sections, `.addrsig_sym`, signed loads,
+  aliases such as `cneg`, the remaining SIMD arrangements and lane operands,
+  and storage directives with explicit fill operands through POOKA.
 - Use `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` to
   reproduce source, encoding, object and routing gaps across all six targets.
   The fixture catalogue pins LLVM MC and compiler-rt to `llvmorg-23.1.6`,
@@ -193,14 +195,16 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   currently assert compatibility with `--cache-compiler-epoch`.
 - Bound concurrent compiler jobs using effective CPUs, host/container memory
   limits and measured headroom. Default to one job when capacity is unknown;
-  explain capacity in verbose output. Preserve `MEH_LLVM_SHARDS`, `MEHPROCS` and
-  generated-programme `--workers` semantics.
+  explain capacity in verbose output. Preserve `MEHPROCS` and generated
+  programme `--workers` semantics.
 - Verify the CI upgrade build on a typical Linux VPS or CI runner with 2 GB
   of RAM and swap disabled. Download the latest Meh source package, install
   the previous release's binary package, and use it to build a working compiler
   from the downloaded sources without running out of memory. This gate covers
   one build. The three-generation fixpoint is a separate release check.
-  A no-swap 2 GB ARM64 musl guest exhausts memory during stdlib generation.
+  A no-swap ARM64 musl guest with 1,907 MiB still exhausts memory with one
+  worker just after stdlib object encoding. Reduce the data retained across
+  object emission and linking before rechecking the memory gate.
 
 ## Optimisation across release milestones
 
@@ -226,10 +230,11 @@ native-mld references and accepted amd64 output controls passing. Findings are i
   including above the 512-byte frame promotion limit. Measure parameter
   homing and frame setup against matched LLVM assembly.
 - Aim for 15,000,000 bytes for stripped macOS AMD64 `mehc` with shared runtime
-  and stdlib. Matched balanced builds measured 20,243,040 bytes on AMD64 and
-  13,078,000 bytes on ARM64. Track executables, shared providers and static
-  builds separately. Prioritise large-frame parameter homes and spills, then
-  prove origins for maps whose generic cleanup still keeps whole call chains
+  and stdlib. Matched balanced builds measured 20,189,392 bytes on AMD64 and
+  13,078,032 bytes on ARM64, with 18,416,114 and 12,209,604 bytes of machine
+  code respectively. Track executables, shared providers and static builds
+  separately. Prioritise large-frame parameter homes and spills, then prove
+  origins for maps whose generic cleanup still keeps whole call chains
   cancellable. Export-rooted dead stripping produced no provider size gain.
 - Reduce ARM64 function-emission time while preserving generated code quality.
   Measure repeated frame and instruction analysis, stack forwarding and copies
