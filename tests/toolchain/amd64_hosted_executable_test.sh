@@ -112,6 +112,20 @@ done <<'CASES'
 --static-runtime|a shared standard library requires a shared Meh runtime
 CASES
 printf 'PASS native hosted plan provider selection and conflicting runtime policy\n'
+cat > "$work/control/main.meh" <<'MEH'
+@inc benchmark
+
+fn main() int
+{
+	if benchmark.CoroPoolStart() != 3 { ret 1 }
+	if benchmark.CoroPoolWake() != 3 { ret 2 }
+	ret 0
+}
+MEH
+pipeline=registers
+run build "$work/control/main.meh" "$work/pool"
+( export MEHPROCS=4; execute "$work/pool" 0 "$work/empty" "$work/empty" )
+printf 'PASS native hosted pool controls initialise the scheduler without a spawn\n'
 for pipeline in legacy local registers; do
  run build "$work/project" "$work/programme"
  execute "$work/programme" 37 "$work/expected" "$work/empty" 'two words' 'å'
