@@ -17,7 +17,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/project"
 : > "$tmp/mehkfile"
 cp "$root"/mehc/*.meh "$tmp/project/"
-cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$tmp/project/"
+cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$root/mehc/targetimage" "$tmp/project/"
 cp "$root/tests/toolchain/fixtures/scalar_expression_analysis_unit.meh" "$tmp/project/main.meh"
 if ! "$compiler" build "$tmp/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$tmp/probe" > "$tmp/build.log" 2>&1; then
 	cat "$tmp/build.log" >&2; exit 1
