@@ -4,6 +4,9 @@ Keep v3 able to build frozen v4 and use v4 for live compiler fixpoints. See
 [compiler status](../meh-docs/compiler-status.md) for findings and the
 [wish list](docs/wishlist.md) for longer-term ideas.
 
+The six release build targets are macOS, Linux and FreeBSD on AMD64 and
+ARM64.
+
 ## v0.80.0 assembly acceptance
 
 - Accept hand-written and compiler-generated ARM64 and AMD64 assembly for
@@ -51,11 +54,10 @@ Keep v3 able to build frozen v4 and use v4 for live compiler fixpoints. See
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
-- Verify native shared standard-library providers with foreign sources and
-  archives. Preserve provider-side destruction through collection callbacks and
+- Preserve provider-side destruction through collection callbacks and
   distinguish heap-owned and frame-backed results during cancellation.
 - Fix the frozen Linux seed's embedded callback exports. Test debug and
-  sanitised ARM64 ELF library builds and provider discovery on target hosts.
+  sanitised Linux ARM64 ELF library builds.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
@@ -67,11 +69,10 @@ Keep v3 able to build frozen v4 and use v4 for live compiler fixpoints. See
 
 - Implement freestanding ELF `MEMORY`, `INCLUDE` and separate load and run
   addresses with `AT` and `AT>`. Add program headers used by kernel fixtures.
-- Cover fully static hosted ELF linking, custom entry points and TLS
-  relocations from foreign objects. Validate glibc, musl and FreeBSD.
+- Cover fully static hosted Linux ELF linking, custom entry points and TLS
+  relocations from foreign objects. Validate glibc and musl.
 - Cover lazy Mach-O libraries and frameworks, foreign TLS relocations and
   unwind records. Improve Intel dead stripping for relocations with addends.
-- Preserve native OpenBSD ELF and indirect-branch protections.
 
 ## Correctness and diagnostics
 
@@ -86,9 +87,8 @@ Keep v3 able to build frozen v4 and use v4 for live compiler fixpoints. See
 
 ## Acceptance and builds
 
-- Complete native macOS and Linux ARM64 and AMD64 self-hosting and archive
-  relocation checks with external tools blocked. Cover glibc, musl and both
-  FreeBSD architectures. Verify Ennui, freestanding and foreign-library
+- Verify compiler builds and archive relocation across the six release targets.
+  Cover glibc and musl on Linux. Verify Ennui, freestanding and foreign-library
   contracts separately.
 - Verify isolated installation with matching providers.
   Reproduce native self-build sensitivity to source and import order.
