@@ -1,6 +1,7 @@
 # Wish list
 
-Deferred language, toolchain and compiler ideas.
+Deferred language, toolchain and compiler ideas. The [TODO](../TODO.md)
+tracks the committed release targets and outstanding work.
 
 ## Language design
 
@@ -24,41 +25,20 @@ Deferred language, toolchain and compiler ideas.
   weak-absolute `auto` override and weak-override masking/live assertions, which
   fail against Apple ld before comparing Meh output. Retain the independent
   assertions; see [source-isolation evidence](../../meh-docs/compiler-status.md).
-- **Complete Ennui integration:** implement startup, ABI and memory handling
-  using Ennui's canonical SDK definitions.
-- **Finish WASI support after v1.0.0.** Reconcile platform module overrides,
-  supply `FileInfo`, `StatInfo`, `Cwd` and a valid frame-pointer capability,
-  and validate WASI compiler-rt. Restore the standalone runner, whose
-  straight-line programme currently pulls in native coroutine and scheduler
-  symbols. Milestones through v1.0.0 have no WASI acceptance requirement.
+- **Extend ARM64 coroutine frame recovery:** investigate recovery for frames
+  whose layout or roots fall outside the current relocation proof.
 - **Complete shared ARM64 consumers:** integrate the shared module into `mas`
   and `mob`. Independently validate additional instruction forms; keep
   optimisation, layout and object-format
   records with consumers. See the [assembler TODO](../tools/mas/TODO.md).
-- **Complete broader native acceptance:** after the user's audits, run the
-  expanded object/ABI, ownership, debug/unwind, sanitiser and foreign-source
-  matrices. Preserve explicit LLVM and alternative linker choices and lazy
-  foreign-compiler selection.
-- **Bring native object emission to amd64:** after the current ARM64 work,
-  apply the same structured lowering and native-object process to amd64.
-  Implement only instruction forms required by Meh lowering, calling
-  conventions and runtime; choose efficient encodings and combinations for
-  those needs, and extend the subset when concrete requirements arise.
-  Independently validate encoding, decoding, operands, formatting and fixups
-  before integration. Eliminate mandatory `llvm-mc` and LLVM code-generation
-  preparation from normal amd64 builds, while retaining explicit LLVM and
-  compatible optional linkers using each target's established dialect.
-  Preserve ABI, ownership, optimisation, debug/unwind information and static/
-  dynamic policies; repeat object/reference, library, self-host and installed
-  acceptance checks.
 - **Validate additional foreign compiler dialects:** validate compile, link and
   cross-target behaviour before adding translations beyond the current
   Clang-style arguments. Preserve independent `--cc`/`--cxx` and `CC`/`CXX`
   selection, compatible wrappers and lazy tool resolution.
-
-- **Extend hosted target acceptance:** rerun Linux runtime-symbol retention and application links with current code, and full Windows/BSD application links and execution with suitable sysroots.
-- **Finish experimental Mach-O linker parity:** cover weak-symbol subtraction, weak TLS, TLS initialiser/pointer sections, personalities, LSDA and unwind ranges crossing atom boundaries against Apple controls.
-- **Extend native outputs beyond Darwin:** integrate ELF/POOKA writers and internal linking incrementally; prove cold/warm, shared/static, installed and self-host behaviour without implicit external build tools.
+- **Explore Windows hosted builds:** validate application linking and execution
+  with a matching SDK.
+- **Extend Mach-O weak-symbol parity:** cover weak-symbol subtraction and weak
+  TLS against Apple reference outputs.
 
 ## Compiler maintenance
 

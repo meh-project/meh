@@ -39,8 +39,11 @@ ARM64.
 
 - Remove the LLVM dependency by adding native WebAssembly code generation and
   WASI linking. Verify module validation and execution.
+- Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
+  and frame pointers. Exercise a standalone programme in the WASI runner.
 
 ## Native code generation and runtime
+
 - Cover AMD64 managed fields and collections, callable captures and interfaces,
   repeated ordinary defers, managed globals and imported-module initialisation.
 - Cover manual class initialisation and destruction, nullable and managed
@@ -48,8 +51,7 @@ ARM64.
 - Verify aggregate and multiple-result call ABIs, callbacks, indirect
   recursion and frame roots.
 - Cover managed and indirect coroutine spawning, managed channel payloads and
-  cleanup on cancellation. Keep broader ARM64 coroutine frame recovery
-  deferred.
+  cleanup on cancellation.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
