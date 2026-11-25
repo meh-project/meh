@@ -19,11 +19,13 @@ meh_bootstrap_archive() (
 )
 
 # Frozen C++ seeds embed libraries implicitly; self-hosted compilers need flags.
+# Frozen v4 on ARM64 can build the full runtime from the live checkout.
+# Using the automatic runtime for this first build can crash the seed.
 meh_compiler_build_args() (
 	set -eu
 	case $("$1" --version) in
 	meh\ *) ;;
-	*) printf '%s ' '--static-runtime --static-stdlib' ;;
+	*) printf '%s ' '--runtime full --static-runtime --static-stdlib' ;;
 	esac
 	if [ "$(uname -s)" = Darwin ]; then printf '%s ' '--macos-version 15.0'; fi
 )

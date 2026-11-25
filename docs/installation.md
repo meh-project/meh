@@ -84,18 +84,14 @@ standard library and other Meh shared libraries with the current compiler;
 older ABI providers are rejected before their interface tables are read.
 For the native AMD64 default, rebuild and install the runtime and standard
 library together so both providers use the checked native calling convention.
-When starting from a compatible ABI 8 compiler, embed the full runtime in a
-temporary compiler, then use it to install the distribution. Older ARM64
-compilers can crash while building the current automatic runtime. From the
-checkout root:
+With `meh-bootstrap` beside this checkout, run from the checkout root:
 
 ```sh
-bootstrap_dir=$(mktemp -d)
-mehc build mehc/ --stdlib "$PWD/stdlib" --runtime full --static-runtime --static-stdlib \
-  -o "$bootstrap_dir/mehc"
-"$bootstrap_dir/mehc" install .
-rm -rf "$bootstrap_dir"
+./scripts/bootstrap.sh
 ```
+
+The script builds a temporary compiler before installing. Use `--prefix PATH`
+to choose the install location or set `MEH_STAGE1` to use another seed compiler.
 
 The repository distribution installs `mehc`, `mehshape`, `meh-tools`, `mld`, `mob`
 and `mehloc` in `bin/`. Use `mehloc` to count lines of Meh source.

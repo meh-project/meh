@@ -26,16 +26,16 @@ meh_bootstrap_archive "$tmp/meh" > "$tmp/bootstrap.tar"
 MEH_BOOTSTRAP_ROOT="$tmp/missing"
 if meh_bootstrap_root "$tmp/meh" > "$tmp/output" 2>&1; then fail 'missing checkout accepted'; fi
 grep -q 'set MEH_BOOTSTRAP_ROOT' "$tmp/output" || fail 'missing recovery message'
-# Self-hosted bootstrap consumers must request embedded libraries explicitly.
+# Self-hosted bootstrap consumers must request the embedded full runtime.
 printf '#!/bin/sh\necho "mehc (dev-dirty)"\n' > "$tmp/selfhost"
 printf '#!/bin/sh\necho "meh dev-dirty"\n' > "$tmp/cpp"
 chmod +x "$tmp/selfhost" "$tmp/cpp"
 case $(meh_compiler_build_args "$tmp/selfhost") in
-*'--static-runtime --static-stdlib'*) ;;
-*) fail 'self-hosted compiler did not select embedded libraries' ;;
+*'--runtime full --static-runtime --static-stdlib'*) ;;
+*) fail 'self-hosted compiler did not select the embedded full runtime' ;;
 esac
 case $(meh_compiler_build_args "$tmp/cpp") in
-*--static-*) fail 'C++ seed received unsupported static flags' ;;
+*--static-*|*--runtime*) fail 'C++ seed received unsupported runtime flags' ;;
 esac
 # Compiler versioning must use its own repository, independently of bootstrap tags.
 cp "$root/scripts/version.cmake" "$tmp/meh/scripts/version.cmake"

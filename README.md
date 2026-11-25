@@ -45,11 +45,10 @@ The root `mehkfile` builds and installs `mehc`, `mehshape`, `meh-tools`, `mld`
 and `mob`. `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.
 
-When the installed compiler predates this checkout, bootstrap the compiler
-against the checkout’s sources without generating shared providers first:
+With `meh-bootstrap` beside this checkout, build and install from the frozen seed:
 
 ```sh
-mehc build mehc/ --stdlib "$PWD/stdlib" --runtime full --static-runtime --static-stdlib --workers=4
+./scripts/bootstrap.sh
 ```
 
 `mehc cache clear` removes the selected project’s build entries and generated
