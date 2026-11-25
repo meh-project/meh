@@ -111,6 +111,12 @@ default.
 reduce peak memory when many short coroutine stacks coexist. Measure it with
 the application's own stack depth and worker policy.
 
+On Linux AMD64, the runtime compacts eligible parked coroutine stacks in
+the arena and restores their running headroom before resuming them. This
+reduces memory use for large parked sets at the cost of copying on park and
+resume. Set `MEH_STACK_COMPACT=0` to disable it. Disabling the arena, enabling
+stack clearing, or building with ThreadSanitizer also disables compaction.
+
 ## Documentation and tools
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)

@@ -1,0 +1,109 @@
+@mod runtime
+
+// Configured before the scheduler starts. The saved-image pointer shares the
+// scrub word because stack clearing and compaction are mutually exclusive.
+mut coroCompactEnabled:bool = false
+const coroCompactImageOffset:int64 = CoroExecScrubOffset
+const coroCompactImageClass:int64 = 1
+const coroCompactResumeClass:int64 = 5
+
+// Saved RBP and the stack limit in context_linux_x86_64.s.
+const coroCompactFramePointerOffset:int64 = 8
+const coroCompactLimitOffset:int64 = 64
+
+// The park transition owns the context and holds the wake lock in concurrent
+// mode. Only ordinary receives with a descriptor-backed destination can be
+// packed here. Select, scoped waits and frame-owned cleanup can publish
+// addresses into the suspended stack.
+fn coroCompactParked(coro:uint64)
+{
+	if rawLoad32(coro, CoroDescriptorUseArenaOffset) == 0 or
+		rawLoad64(coro, CoroDescriptorParkKindOffset) != 2 or
+		rawLoadPtr(coro, CoroDescriptorScopeRootOffset) != uint(0) or
+		rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0) or
+		rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset) != uint(0) { ret }
+	node = rawLoadPtr(coro, CoroDescriptorParkWaiterOffset)
+	if node != coro + uint(CoroDescriptorWaiterSlotOffset) or
+		rawLoadPtr(node, 16) != coro + uint(CoroDescriptorChannelTransferOffset) { ret }
+	exec = rawLoadPtr(coro, 0)
+	if exec == uint(0) { ret }
+	arena = rawLoad32(exec, CoroExecArenaOffset) != 0
+	if arena and rawLoad64(exec, CoroExecUsableOffset) != coroArenaClass5 { ret }
+	base = rawLoadPtr(exec, CoroExecStackOffset)
+	if base == uint(0) { ret }
+	lower = base
+	if !arena { lower = rawLoadPtr(exec, CoroExecCommittedOffset) }
+	top = coroCompactTop(exec, base)
+	sp = meh_coro_context_sp(exec)
+	if sp < lower or sp >= top or top - sp > uint(coroArenaClass1) { ret }
+	saved = coroCompactTake(coroCompactImageClass)
+	if saved == uint(0) { ret }
+	bytes = top - sp
+	meh_memmove_bytes(saved + uint(coroArenaClass1) - bytes, sp, bytes)
+	if arena { coroArenaRawRelease(coroCompactResumeClass, base) }
+	else if coroMemRelease(base, uint(rawLoad64(exec, CoroExecReservationOffset))) != 0
+	{
+		coroArenaRawRelease(coroCompactImageClass, saved)
+		ret
+	}
+	// The original addresses remain in the image and context until resume.
+	rawStorePtr(exec, coroCompactImageOffset, saved)
+}
+
+fn coroCompactTake(index:int64) uint64
+{
+	out = rawAlloc(8)
+	slot:uint64 = 0
+	if coroArenaRawTake(index, out, 1) == 1 { slot = rawLoadPtr(out, 0) }
+	rawFree(out)
+	ret slot
+}
+
+fn coroCompactTop(exec:uint64, base:uint64) uint64
+{
+	if rawLoad32(exec, CoroExecArenaOffset) != 0 { ret base + uint(rawLoad64(exec, CoroExecUsableOffset)) }
+	ret base + uint(rawLoad64(exec, CoroExecReservationOffset))
+}
+
+fn coroCompactRestore(coro:uint64, exec:uint64)
+{
+	saved = rawLoadPtr(exec, coroCompactImageOffset)
+	if saved == uint(0) { ret }
+	oldTop = coroCompactTop(exec, rawLoadPtr(exec, CoroExecStackOffset))
+	sp = meh_coro_context_sp(exec)
+	bytes = oldTop - sp
+	fp = rawLoadPtr(exec, coroCompactFramePointerOffset)
+	slot = coroCompactTake(coroCompactResumeClass)
+	limit = slot
+	if slot != uint(0) { meh_arena_assign(exec, slot, uint(coroArenaClass5)) }
+	else
+	{
+		if !coroStackAllocFresh(exec, coroStackReservation, coroInitialStack) { meh_oom() }
+		limit = rawLoadPtr(exec, CoroExecCommittedOffset)
+	}
+	newTop = coroCompactTop(exec, rawLoadPtr(exec, CoroExecStackOffset))
+	meh_memmove_bytes(newTop - bytes, saved + uint(coroArenaClass1) - bytes, bytes)
+	delta = int(newTop) - int(oldTop)
+	if delta != 0
+	{
+		meh_relocate_frame_chain(sp, fp, oldTop, newTop, delta)
+		meh_relocate_context(exec, sp, oldTop, delta)
+		coroRootsRelocateFor(coro, sp, oldTop, delta)
+	}
+	rawStorePtr(exec, coroCompactLimitOffset, limit)
+	coroArenaRawRelease(coroCompactImageClass, saved)
+}
+
+// Cancellation has removed the waiter and the old mapping has been released.
+fn coroCompactRelease(exec:uint64) bool
+{
+	saved = rawLoadPtr(exec, coroCompactImageOffset)
+	if saved == uint(0) { ret false }
+	coroArenaRawRelease(coroCompactImageClass, saved)
+	meh_arena_clear(exec)
+	rawStore64(exec, CoroExecReservationOffset, 0)
+	rawStore64(exec, CoroExecCommittedOffset, 0)
+	rawStore32(exec, CoroExecStartedOffset, 0)
+	rawStorePtr(exec, CoroExecRootsOffset, 0)
+	ret true
+}

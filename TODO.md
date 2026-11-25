@@ -110,10 +110,9 @@ native-mld references and accepted amd64 output controls passing. Findings are i
 - Complete managed/indirect coroutine spawning and remaining managed channel payloads,
   diagnostics, TLS, stack growth and cancellation cleanup.
   Preserve runtime layouts and lifetimes.
-- Fit larger Linux AMD64 parked coroutine sets within a 256 MB cgroup limit.
-  Include page-table charge and gate stack promotion on the mixed spawn
-  workloads and small-server measurements. Parked-stack compaction needs an
-  ownership protocol for frame addresses published in channel and select queues.
+- Reduce Linux AMD64 stack setup and copying costs for mixed workloads and
+  small servers. Extend parked-stack compaction when channel and select
+  queues can hand off ownership of published frame addresses safely.
 - Complete native shared standard-library providers, including exported
   contracts, foreign sources, archives, discovery and matching runtime imports.
   Preserve provider-side destruction and cancellation across collection callbacks.
