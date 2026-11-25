@@ -42,8 +42,7 @@ tracks the committed release targets and outstanding work.
 
 ## Compiler maintenance
 
-- **Improve the remaining libmehscript C wrapper:** preserve its embedding ABI
-  while reducing the optional foreign-code dependency.
+- **Improve the whole libmehscript concept:** Scripting needs some rethinking.
 - **Review hardcoded compiler strings:** later, audit repeated strings and
   introduce named constants where shared meaning, reduced duplication and
   clearer names improve readability.
