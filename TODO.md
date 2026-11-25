@@ -83,8 +83,6 @@ ARM64.
   ThreadSanitizer CIE augmentation `zPLR`.
 - Diagnose out-of-range caller-created linker Unit targets and intermittent
   Apple weak-absolute binding differences. Avoid quadratic diagnostic sorting.
-- Release pending results and partially constructed classes on cancellation
-  in native ARM64. Reproduce with `owned_results` and `class_construction`.
 
 ## Acceptance and builds
 

@@ -13,6 +13,7 @@ set -eu
 #   tests/lang/run.sh unused
 #   tests/lang/run.sh fields     # field/argument evaluation and cancellation
 #   tests/lang/run.sh llvm-fields # explicit LLVM backend and tools
+#   tests/lang/run.sh ownership  # native ARM64 completion and cancellation
 #   tests/lang/run.sh all        # everything (the default)
 #
 # The self-hosted compiler is cached at build/mehc-lang and reused across
@@ -355,6 +356,7 @@ for chunk in "$@"; do
 	fields) ensure_self; chunk_fields ;;
 	llvm-fields) ensure_self; chunk_llvm_fields ;;
 	parallel) chunk_parallel ;;
+	ownership) ensure_self; sh "$root/tests/toolchain/arm64_native_ownership_test.sh" "$self" ;;
 	all) ensure_self; chunk_all ;;
 	*) fail "unknown chunk '$chunk'" ;;
 	esac
