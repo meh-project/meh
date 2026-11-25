@@ -65,7 +65,7 @@ fn main()
 	println("library struct globals ok")
 }
 EOF
-build "$tmp/consumer.meh" -o "$tmp/consumer"
+build "$tmp/consumer.meh" --runtime full -o "$tmp/consumer"
 "$bound" -k 2 10 "$tmp/consumer" >"$tmp/stdout" 2>"$tmp/stderr"
 printf 'library struct globals ok\n' >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/stdout"
