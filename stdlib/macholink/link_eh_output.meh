@@ -16,6 +16,36 @@ fn linkCopyEHRecord(output:[]byte, input:[]byte, record:EHFrameRecord) error
 	for i = 0; i < record.size; i += 1 { append(output, input[record.offset + i]) }; ret nil
 }
 
+fn linkGatherEHSlots(slots:linkSlots, units:[]Unit, resolution:Resolution, dynamic:DynamicResolution, partition:InputAtoms, entries:[]linkUnwindRange) error
+{
+	known = new(map[string]bool); ready = false
+	for entry = entries
+	{
+		frame = entry.frame; if frame == nil or frame.personality == nil { continue }
+		if !ready { for slot = slots.items { known[slot.key] = true }; ready = true }
+		target = frame.personality.target; key = RelocationSymbolKey(frame.unit, target)
+		if known[key] { continue }
+		unit = units[frame.unit]
+		name, e = linkUnresolvedName(unit, target, units, resolution); if e != nil { ret e }
+		binding:DynamicMatch = nil
+		if len(name) > 0
+		{
+			binding = dynamic.matches[name]
+			if binding == nil or binding.threadLocal { ret linkError("invalid dynamic personality symbol '" + name + "'") }
+		}
+		weak, e = linkWeakDefinitionName(unit, target, units, resolution); if e != nil { ret e }
+		if len(weak) != 0
+		{
+			local, e = linkWeakLocalBindings(units, resolution, partition); if e != nil { ret e }
+			if local[weak] { weak = "" }
+		}
+		weakImport = false; for candidate = resolution.weakUnresolved { if candidate == name { weakImport = true; break } }
+		_, e = slots.add(frame.unit, target, binding, weak, weakImport); if e != nil { ret e }
+		known[key] = true
+	}
+	ret nil
+}
+
 fn linkReserveEH(plan:SectionPlan, units:[]Unit, entries:[]linkUnwindRange) linkEHOutput, error
 {
 	result = new linkEHOutput; cies = new(map[string]int64); known = new(map[string]bool); alignment:int64 = 3
@@ -31,6 +61,7 @@ fn linkReserveEH(plan:SectionPlan, units:[]Unit, entries:[]linkUnwindRange) link
 			e = linkCopyEHRecord(result.data, input.data, frame.cie); if e != nil { ret nil, e }
 		}
 		frame.outputOffset = len(result.data)
+		frame.cieOutputOffset = cies[key]
 		if frame.outputOffset > 0xffffff { ret nil, linkError("FDE offset exceeds compact unwind limit") }
 		e = linkCopyEHRecord(result.data, input.data, frame.record); if e != nil { ret nil, e }
 		pointer = frame.outputOffset + frame.record.headerSize
@@ -42,7 +73,24 @@ fn linkReserveEH(plan:SectionPlan, units:[]Unit, entries:[]linkUnwindRange) link
 	result.section = section; ret result, nil
 }
 
-fn linkWriteEH(output:linkEHOutput, plan:SectionPlan, layout:SegmentPlan, addresses:LiveAtomAddresses, content:[][]byte) error
+fn linkWriteEHPointer(data:[]byte, base:uint64, field:int64, target:uint64, encoding:int64, width:int64) error
+{
+	address, e = layoutAdd(base, uint64(field)); if e != nil { ret e }
+	delta = target - address
+	if width < 8
+	{
+		if (encoding & 15) >= 8
+		{
+			limit = int64(1) << (width * 8 - 1)
+			if int64(delta) < -limit or int64(delta) >= limit { ret linkError("EH frame signed PC-relative offset exceeds encoding width") }
+		}
+		else if target < address or delta >= (uint64(1) << (width * 8)) { ret linkError("EH frame unsigned PC-relative offset exceeds encoding width") }
+	}
+	imagePut(data, field, width, delta)
+	ret nil
+}
+
+fn linkWriteEH(output:linkEHOutput, plan:SectionPlan, layout:SegmentPlan, addresses:LiveAtomAddresses, allocations:RelocationAllocations, content:[][]byte) error
 {
 	if output.section == nil { ret nil }
 	base, _, _, e = linkPlacedAddress(plan, layout, output.section); if e != nil { ret e }
@@ -51,18 +99,21 @@ fn linkWriteEH(output:linkEHOutput, plan:SectionPlan, layout:SegmentPlan, addres
 		target, found, e = LiveInputAddress(addresses, frame.codeUnit, frame.codeSection, frame.codeOffset); if e != nil { ret e }
 		if !found { ret linkError("missing retained FDE function address") }
 		field = frame.outputOffset + frame.record.addressOffset - frame.record.offset
-		address, e = layoutAdd(base, uint64(field)); if e != nil { ret e }
-		delta = target - address; width = frame.record.addressWidth
-		if width < 8
+		e = linkWriteEHPointer(output.data, base, field, target, frame.record.addressEncoding, frame.record.addressWidth); if e != nil { ret e }
+		if frame.personality != nil
 		{
-			if (frame.record.addressEncoding & 15) >= 8
-			{
-				limit = int64(1) << (width * 8 - 1)
-				if int64(delta) < -limit or int64(delta) >= limit { ret linkError("FDE signed PC-relative offset exceeds encoding width") }
-			}
-			else if target < address or delta >= (uint64(1) << (width * 8)) { ret linkError("FDE unsigned PC-relative offset exceeds encoding width") }
+			got = allocations.got[RelocationSymbolKey(frame.unit, frame.personality.target)]
+			if got == 0 { ret linkError("missing EH frame personality GOT slot") }
+			field = frame.cieOutputOffset + frame.cie.personalityOffset - frame.cie.offset
+			e = linkWriteEHPointer(output.data, base, field, got, frame.cie.personalityEncoding, 4); if e != nil { ret e }
 		}
-		imagePut(output.data, field, width, delta)
+		if frame.record.lsdaOffset >= 0
+		{
+			target, found, e = LiveInputAddress(addresses, frame.lsdaUnit, frame.lsdaSection, frame.lsdaOffset); if e != nil { ret e }
+			if !found { ret linkError("missing retained FDE LSDA address") }
+			field = frame.outputOffset + frame.record.lsdaOffset - frame.record.offset
+			e = linkWriteEHPointer(output.data, base, field, target, frame.record.lsdaEncoding, ehFrameAddressWidth(frame.record.lsdaEncoding)); if e != nil { ret e }
+		}
 	}
 	for index, section = plan.sections
 	{

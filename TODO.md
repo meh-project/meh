@@ -77,10 +77,8 @@ ARM64.
 
 ## Correctness and diagnostics
 
-- Instrument generated memory accesses for AddressSanitizer. Support
-  ThreadSanitizer CIE augmentation `zPLR`.
-- Diagnose out-of-range caller-created linker Unit targets and intermittent
-  Apple weak-absolute binding differences. Avoid quadratic diagnostic sorting.
+- Instrument generated memory accesses for AddressSanitizer.
+- Reconcile the Apple weak-absolute and weak-override binding controls.
 
 ## Acceptance and builds
 

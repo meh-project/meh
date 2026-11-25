@@ -12,6 +12,11 @@ class linkEHFrame
 	codeOffset:int64
 	length:int64
 	outputOffset:int64
+	cieOutputOffset:int64
+	personality:macho.Relocation
+	lsdaUnit:int64
+	lsdaSection:int64
+	lsdaOffset:int64
 }
 
 class linkEHRelocationPair
@@ -29,27 +34,31 @@ fn linkEHSignExtend(value:uint64, width:int64) uint64
 	ret value
 }
 
-fn linkEHLocation(units:[]Unit, resolution:Resolution, unitIndex:int64, sectionIndex:int64, record:EHFrameRecord, pair:linkEHRelocationPair) int64, int64, uint64, error
+fn linkEHLocation(units:[]Unit, resolution:Resolution, unitIndex:int64, sectionIndex:int64, field:int64, value:uint64, encoding:int64, pair:linkEHRelocationPair, code:bool) int64, int64, uint64, error
 {
 	unit = units[unitIndex]
+	width = ehFrameAddressWidth(encoding)
+	if (encoding & 15) >= 8 or pair != nil { value = linkEHSignExtend(value, width) }
 	if pair != nil
 	{
 		owner, section, offset, e = linkUnwindSymbol(units, resolution, unitIndex, pair.first.target); if e != nil { ret 0, 0, 0, e }
 		if owner != unitIndex or section != sectionIndex or offset > uint64(len(unit.object.sections[sectionIndex].data)) { ret 0, 0, 0, linkError("FDE subtractor must reference its input frame section") }
 		// The in-place addend can subtract a section anchor rather than the
 		// address field itself. Recover the code coordinate before repacking.
-		addend = linkEHSignExtend(record.functionAddress, record.addressWidth) + uint64(record.addressOffset) - offset
+		addend = value + uint64(field) - offset
 		ret linkUnwindPointer(units, resolution, unitIndex, pair.second, addend)
 	}
 	if len(unit.inputAddresses) != len(unit.object.sections) { ret 0, 0, 0, linkError("missing input addresses for FDE") }
-	address, e = EHFrameFunctionAddress(record, unit.inputAddresses[sectionIndex]); if e != nil { ret 0, 0, 0, e }
+	address = value + unit.inputAddresses[sectionIndex] + uint64(field)
 	for index, section = unit.object.sections
 	{
-		if section.segment != "__TEXT" or (section.flags & 0x80000000) == 0 { continue }
+		if section.segment != "__TEXT" { continue }
+		if code and (section.flags & 0x80000000) == 0 { continue }
+		if !code and (section.flags & 0x80000000) != 0 { continue }
 		base = unit.inputAddresses[index]
 		if address >= base and address - base < uint64(len(section.data)) { ret unitIndex, index, address - base, nil }
 	}
-	ret 0, 0, 0, linkError("unrelocated FDE address has no input code section")
+	ret 0, 0, 0, linkError("unrelocated FDE pointer has no input target section")
 }
 
 fn linkCollectEHFrames(units:[]Unit, resolution:Resolution) []linkEHFrame, error
@@ -63,35 +72,59 @@ fn linkCollectEHFrames(units:[]Unit, resolution:Resolution) []linkEHFrame, error
 			kind = section.flags & 255
 			if kind != 0 and kind != 11 { ret nil, linkError("invalid EH frame section type") }
 			records, e = DecodeEHFrame(section.data); if e != nil { ret nil, e }
-			cies = new(map[int64]EHFrameRecord); fields = new(map[int64]EHFrameRecord)
+			cies = new(map[int64]EHFrameRecord); widths = new(map[int64]int64); personalities = new(map[int64]macho.Relocation)
 			for record = records
 			{
-				if record.isCIE { cies[record.offset] = record }
+				if record.isCIE
+				{
+					cies[record.offset] = record
+					if record.personalityOffset >= 0 { personalities[record.personalityOffset] = nil; widths[record.personalityOffset] = -4 }
+				}
 				else
 				{
 					if (record.addressEncoding & 0xf0) != 0x10 { ret nil, linkError("FDE input requires PC-relative addresses") }
-					fields[record.addressOffset] = record
+					widths[record.addressOffset] = record.addressWidth
+					if record.lsdaOffset >= 0 { widths[record.lsdaOffset] = ehFrameAddressWidth(record.lsdaEncoding) }
 				}
 			}
 			pairs = new(map[int64]linkEHRelocationPair)
 			subtractor = macho.RelocSubtractor
-			if unit.amd64 { subtractor = macho.AMD64RelocSubtractor }
-			for index = 0; index < len(section.relocations); index += 2
+			personalityKind = macho.RelocPointerToGOT
+			if unit.amd64 { subtractor = macho.AMD64RelocSubtractor; personalityKind = macho.AMD64RelocGOT }
+			for index = 0; index < len(section.relocations); index += 1
 			{
 				first = section.relocations[index]
-				if first == nil or index + 1 >= len(section.relocations) { ret nil, linkError("unpaired FDE relocation") }
-				second = section.relocations[index + 1]; record = fields[first.offset]
-				if second == nil or record == nil or first.kind != subtractor or !first.external or first.pcRelative or first.length < 2 or first.length > 3 or (int64(1) << first.length) != record.addressWidth or second.kind != macho.RelocUnsigned or second.pcRelative or second.offset != first.offset or second.length != first.length or pairs[first.offset] != nil { ret nil, linkError("unsupported EH frame relocation") }
+				if first == nil { ret nil, linkError("nil EH frame relocation") }
+				width = widths[first.offset]
+				if width == -4 and first.kind == personalityKind and first.external and first.pcRelative and first.length == 2 and personalities[first.offset] == nil
+				{
+					personalities[first.offset] = first; continue
+				}
+				if width <= 0 or first.kind != subtractor or !first.external or first.pcRelative or first.length < 2 or first.length > 3 or (int64(1) << first.length) != width or index + 1 >= len(section.relocations) or pairs[first.offset] != nil { ret nil, linkError("unsupported EH frame relocation at offset " + first.offset.str()) }
+				index += 1; second = section.relocations[index]
+				if second == nil or second.kind != macho.RelocUnsigned or second.pcRelative or second.offset != first.offset or second.length != first.length { ret nil, linkError("unsupported EH frame relocation pair at offset " + first.offset.str()) }
 				pair = new linkEHRelocationPair; pair.first = first; pair.second = second; pairs[first.offset] = pair
 			}
 			for record = records
 			{
 				if record.isCIE { continue }
-				owner, targetSection, offset, e = linkEHLocation(units, resolution, unitIndex, sectionIndex, record, pairs[record.addressOffset]); if e != nil { ret nil, e }
+				owner, targetSection, offset, e = linkEHLocation(units, resolution, unitIndex, sectionIndex, record.addressOffset, record.functionAddress, record.addressEncoding, pairs[record.addressOffset], true); if e != nil { ret nil, e }
 				target = units[owner].object.sections[targetSection]
 				if !linkUnwindCodeRange(target, offset, record.functionLength, unit.amd64) { ret nil, linkError("invalid FDE instruction range") }
 				frame = new linkEHFrame; frame.unit = unitIndex; frame.section = sectionIndex; frame.record = record; frame.cie = cies[record.cieOffset]
 				frame.codeUnit = owner; frame.codeSection = targetSection; frame.codeOffset = int64(offset); frame.length = int64(record.functionLength)
+				if frame.cie.personalityOffset >= 0
+				{
+					frame.personality = personalities[frame.cie.personalityOffset]
+					if frame.personality == nil { ret nil, linkError("missing EH frame personality GOT relocation") }
+				}
+				if record.lsdaOffset >= 0
+				{
+					owner, targetSection, offset, e = linkEHLocation(units, resolution, unitIndex, sectionIndex, record.lsdaOffset, record.lsdaAddress, record.lsdaEncoding, pairs[record.lsdaOffset], false)
+					if e != nil { ret nil, e }
+					if offset >= uint64(len(units[owner].object.sections[targetSection].data)) { ret nil, linkError("LSDA points outside its input section") }
+					frame.lsdaUnit = owner; frame.lsdaSection = targetSection; frame.lsdaOffset = int64(offset)
+				}
 				append(frames, frame)
 			}
 		}
@@ -113,12 +146,14 @@ fn linkMatchEHFrames(entries:[]linkUnwindRange, frames:[]linkEHFrame, dwarfMode:
 	for entry = entries
 	{
 		key = linkUnwindCodeKey(entry.unit, entry.section, entry.offset); compact[key] = true
-		if (entry.encoding & uint64(0x0f000000)) != dwarfMode { continue }
-		if (entry.encoding & uint64(0x00ffffff)) != 0 { ret nil, linkError("unexpected FDE offset in compact unwind input") }
+		dwarf = (entry.encoding & uint64(0x0f000000)) == dwarfMode
+		if !dwarf and !entry.exceptionMetadata { continue }
+		if dwarf and (entry.encoding & uint64(0x00ffffff)) != 0 { ret nil, linkError("unexpected FDE offset in compact unwind input") }
 		frame = byCode[key]
 		if frame == nil { ret nil, linkError("missing DWARF frame for compact unwind range") }
 		if frame.length != entry.length { ret nil, linkError("compact and DWARF unwind ranges disagree") }
-		entry.frame = frame
+		if entry.exceptionMetadata and frame.personality == nil { ret nil, linkError("missing DWARF exception metadata for compact unwind range") }
+		entry.frame = frame; entry.encoding = dwarfMode
 	}
 	for frame = frames
 	{
