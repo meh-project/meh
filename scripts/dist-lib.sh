@@ -97,7 +97,7 @@ dist_stage_verified() {
 	dist_smoke_stage2 "$dist_gate_dir/first"
 	dist_smoke_stage2 "$mehc"
 	dist_version="$(compiler_version "$mehc")"
-	if [ "$dist_version" = v0.79.0 ]; then
+	if [ "$dist_version" = v0.80.0 ]; then
 		echo "==> running assembly release gate"
 		"$dist_root/tests/toolchain/assembly_acceptance_test.sh" "$mehc" gate >"$dist_gate_dir/assembly.log" 2>&1 || {
 			cat "$dist_gate_dir/assembly.log" >&2

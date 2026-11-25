@@ -121,7 +121,7 @@ and ThreadSanitizer.
 
 - [Specification](../meh-docs/spec.md), [ownership](../meh-docs/memory.md) and [module system](../meh-docs/module-system.md)
 - [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
-- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.78 release notes](../meh-docs/changelog/v0.78.0.md)
+- [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.79 release notes](../meh-docs/changelog/v0.79.0.md)
 - [Repository generators and audits](../meh-docs/components/tools/meh-tools/README.md), [object inspector](../meh-docs/components/tools/mob/README.md) and [linker](../meh-docs/components/tools/mld/README.md)
 - [VS Code extension](../meh-docs/components/editors/vscode/README.md), built and packaged separately
 - [Test fixture dispatcher](../meh-docs/components/tests/meh-test/README.md), built temporarily by shell tests and never installed
