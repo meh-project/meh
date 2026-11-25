@@ -152,9 +152,43 @@ int main(int argc, char **argv) {
 EOF
 /usr/bin/clang "$tmp/probe-missing.c" -o "$tmp/probe-missing"
 export MEH_CACHE_DIR="$tmp/cache" MEH_MACHO_LINKER_DIR="$tmp" MEH_MACHO_LINKER_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+	export MEH_MACHO_LINKER_INTEL=1
+	/usr/bin/clang -target x86_64-apple-macos15 -c "$root/tests/object/amd64/live_addends.s" -o "$tmp/live-addends.o"
+	mld=${MEH_TEST_MLD:-$tmp/mld}
+	if [ -z "${MEH_TEST_MLD:-}" ]; then
+		MEH_BACKEND= "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" --static-runtime --static-stdlib -o "$mld"
+	fi
+	for mode in full live; do
+		set --
+		if [ "$mode" = live ]; then set -- -dead_strip; fi
+		for linker in /usr/bin/ld "$mld"; do
+			"$linker" -arch x86_64 -platform_version macos 15.0 15.0 -syslibroot "$MEH_MACHO_LINKER_SDK" "$@" "$tmp/live-addends.o" -lSystem -o "$tmp/${linker##*/}-addends-$mode"
+		done
+	done
+fi
 for backend in '' llvm; do
 	MEH_BACKEND="$backend" "$compiler" build "$source_macho_linker" --stdlib "$root/stdlib" --static-runtime --static-stdlib --strip never --force -o "$tmp/linker-test"
 	"$tmp/linker-test"
+	if [ "${MEH_MACHO_LINKER_INTEL:-}" = 1 ]; then
+		for linker in ld "${mld##*/}" api; do
+			for mode in full live; do
+				programme="$tmp/$linker-addends-$mode"
+				/usr/bin/codesign -s - -f "$programme"
+				chmod +x "$programme"
+				/usr/bin/arch -x86_64 "$programme"
+				/usr/bin/nm "$programme" > "$tmp/addends.symbols"
+				for symbol in _dead_code _dead_data; do
+					if [ "$mode" = full ]; then
+						grep -q " $symbol\$" "$tmp/addends.symbols"
+					elif grep -q " $symbol\$" "$tmp/addends.symbols"; then
+						printf '%s retained %s\n' "$linker" "$symbol" >&2
+						exit 1
+					fi
+				done
+			done
+		done
+	fi
 	xcrun dyld_info -exports "$tmp/dylib-weak.linked" | grep '_weak_helper.*\[weak-def\]' > /dev/null
 	for name in dylib dylib-reversed dylib-weak; do
 		xcrun dyld_info -fixups "$tmp/$name.linked" > "$tmp/meh-dynamic-lookup.fixups"
