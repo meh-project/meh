@@ -1,54 +1,153 @@
-fn Route(path:string) string
+// Start the client in tests/concurrency/server_web after web_ready. Set
+// WEB_WORKERS to 5 or 10 and MEHPROCS to the scheduler worker count.
+@inc benchmark
+@inc os
+@inc runtime
+
+const webConnections:int64 = 4
+const webRequestsPerConnection:int64 = 250
+const webRequest:string = "GET /api/users HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+fn webFail(message:string)
 {
-	match path
+	eprintln("server_web: {}", message)
+	exit(1)
+}
+
+fn webReadRequest(fd:int64, expected:[]byte)
+{
+	read = 0
+	for read < len(expected)
 	{
-		case "/": ret "index"
-		case "/api/users": ret "json"
-		case "/api/login": ret "auth"
-		default: ret "404"
+		chunk = bytes(len(expected) - read)
+		n, readError = os.Read(fd, chunk)
+		if readError != nil or n <= 0 { webFail("read request") }
+		for i = 0; i < n; i += 1
+		{
+			if chunk[i] != expected[read + i] { webFail("unexpected HTTP request") }
+		}
+		read += n
 	}
 }
 
-fn Render(route:string, code:int64) string
+fn webServe(connections:chan[int64], jobs:chan[int64], ready:chan[int64], completed:chan[int64], shutdown:chan[int64])
 {
-	body = route + ":" + code.str()
-	ret "<html><body>" + body + "</body></html>"
-}
-
-fn HandleRequest(req:string, c:chan[string])
-{
-	r = Route(req)
-	resp = Render(r, 200)
-	c <- resp
-}
-
-fn Server(c:chan[string], done:chan[int64])
-{
-	for i = 0:99
+	ready <- 1
+	fd = <-connections
+	if syscallNetTimeout(fd, 10) < 0 { webFail("set connection timeout") }
+	expected = strbytes(webRequest)
+	body = "<html><body>json:200</body></html>"
+	response = "HTTP/1.1 200 OK\r\nContent-Length: " + len(body).str() + "\r\n\r\n" + body
+	for i = 1:webRequestsPerConnection
 	{
-		HandleRequest("/api/users", c)
-		HandleRequest("/api/login", c)
-		HandleRequest("/", c)
+		webReadRequest(fd, expected)
+		n, writeError = os.WriteStr(fd, response)
+		if writeError != nil or n != len(response) { webFail("write response") }
+		// Submit housekeeping work at a fixed request interval.
+		if i % 10 == 0
+		{
+			jobs <- 1
+			_ = coroPollingYield()
+		}
 	}
-	done <- 1
+	if os.Close(fd) != nil { webFail("close connection") }
+	completed <- webRequestsPerConnection
+	_ = <-shutdown
 }
 
-c = new(chan[string], 256)
-done = new(chan[int64], 64)
-for i = 0:49
+fn webHousekeep(jobs:chan[int64], ready:chan[int64], completed:chan[int64])
 {
-	co Server(c, done)
+	ready <- 1
+	total = 0
+	for
+	{
+		job = <-jobs
+		if job == 0 { break }
+		total += job
+	}
+	// Leave time for the coordinator to enter a blocking join.
+	sleep(25)
+	completed <- total
 }
-for i = 0:14999
+
+fn webExchange(listener:int64, workers:int64, port:int64, started:int64,
+	connections:chan[int64], jobs:chan[int64], ready:chan[int64], completed:chan[int64], shutdown:chan[int64]) int64
 {
-	x = <-c
+	for i = 1:workers { _ = <-ready }
+	_ = coroPollingYield()
+	println("web_ready workers={} procs={} port={} startup_ns={}", workers, WorkerCount(), port, nano() - started)
+
+	// The four clients connect before sending requests. Socket calls may
+	// block the scheduler worker, so accept before waiting for any handler.
+	for i = 1:webConnections
+	{
+		fd = syscallNetAccept(listener)
+		if fd < 0 { webFail("accept connection") }
+		connections <- fd
+	}
+	if os.Close(listener) != nil { webFail("close listener") }
+	total = 0
+	for i = 1:webConnections { total += <-completed }
+	if total != webConnections * webRequestsPerConnection { webFail("request count mismatch") }
+	stopping = nano()
+	close(jobs)
+	close(shutdown)
+	ret stopping
 }
-for i = 0:49
+
+fn main()
 {
-	<-done
+	started = nano()
+	workers = os.Envint("WEB_WORKERS", 5)
+	port = os.Envint("WEB_PORT", 18080)
+	if workers != 5 and workers != 10 { webFail("WEB_WORKERS must be 5 or 10") }
+	if port < 1 or port > 65535 { webFail("invalid WEB_PORT") }
+	if benchmark.CoroPoolStart() < 0 { webFail("start scheduler workers") }
+	listener = syscallNetBindListen("127.0.0.1", port, webConnections)
+	if listener < 0 { webFail("listen on loopback") }
+	if syscallNetTimeout(listener, 10) < 0 { webFail("set listener timeout") }
+
+	connections = new(chan[int64], webConnections)
+	jobs = new(chan[int64], webConnections * webRequestsPerConnection / 10)
+	ready = new(chan[int64])
+	completed = new(chan[int64], webConnections)
+	shutdown = new(chan[int64])
+	housekeeping = new(chan[int64], workers - webConnections)
+	a = co webServe(connections, jobs, ready, completed, shutdown)
+	b = co webServe(connections, jobs, ready, completed, shutdown)
+	c = co webServe(connections, jobs, ready, completed, shutdown)
+	d = co webServe(connections, jobs, ready, completed, shutdown)
+	first = co webHousekeep(jobs, ready, housekeeping)
+	stopping:int64 = 0
+	if workers == 10
+	{
+		second = co webHousekeep(jobs, ready, housekeeping)
+		third = co webHousekeep(jobs, ready, housekeeping)
+		fourth = co webHousekeep(jobs, ready, housekeeping)
+		fifth = co webHousekeep(jobs, ready, housekeeping)
+		sixth = co webHousekeep(jobs, ready, housekeeping)
+		stopping = webExchange(listener, workers, port, started, connections, jobs, ready, completed, shutdown)
+		wait(second)
+		wait(third)
+		wait(fourth)
+		wait(fifth)
+		wait(sixth)
+	}
+	else { stopping = webExchange(listener, workers, port, started, connections, jobs, ready, completed, shutdown) }
+	wait(first)
+	wait(a)
+	wait(b)
+	wait(c)
+	wait(d)
+	total = webConnections * webRequestsPerConnection
+	jobsDone = 0
+	for i = webConnections; i < workers; i += 1 { jobsDone += <-housekeeping }
+	if jobsDone != total / 10 { webFail("housekeeping count mismatch") }
+	free(connections)
+	free(jobs)
+	free(ready)
+	free(completed)
+	free(shutdown)
+	free(housekeeping)
+	println("web_done requests={} jobs={} shutdown_ns={} peak_rss_bytes={}", total, jobsDone, nano() - stopping, os.PeakRSS())
 }
-close(c)
-close(done)
-free(c)
-free(done)
-println("web server: 50 workers x 300 requests done")
