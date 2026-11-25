@@ -7,8 +7,8 @@ case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 timeout=$(command -v gtimeout || command -v timeout || true)
 perl=$(command -v perl || true)
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64) ;;
-	*) echo 'darwin_arm64_asan_test: omitted (requires Darwin/arm64)'; exit 0 ;;
+	Darwin:arm64|Darwin:x86_64) ;;
+	*) echo 'darwin_arm64_asan_test: omitted (requires Darwin)'; exit 0 ;;
 esac
 [ -x "$compiler" ] && [ -d "$stdlib" ] && [ -n "$timeout" ] && [ -n "$perl" ] || {
 	echo 'darwin_arm64_asan_test: compiler, stdlib, Perl and timeout are required' >&2
@@ -16,8 +16,6 @@ esac
 }
 build_timeout=${MEH_ASAN_TEST_BUILD_TIMEOUT:-90}
 case "$build_timeout" in ''|*[!0-9]*|0) echo 'MEH_ASAN_TEST_BUILD_TIMEOUT must be positive seconds' >&2; exit 2 ;; esac
-llvm_only=${MEH_ASAN_TEST_LLVM_ONLY:-0}
-case "$llvm_only" in 0) backends='darwin-arm64 llvm' ;; 1) backends=llvm ;; *) echo 'MEH_ASAN_TEST_LLVM_ONLY must be 0 or 1' >&2; exit 2 ;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 fixture="$root/tests/toolchain/fixtures/darwin_arm64_asan"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-darwin-arm64-asan.XXXXXX")
@@ -27,12 +25,23 @@ trap 'exit 1' HUP INT TERM
 printf 'ASan safe memcpy ok\n' > "$tmp/expected-safe.stdout"
 printf '==PID==ERROR: AddressSanitizer: heap-buffer-overflow\n' > "$tmp/expected-overflow.normalized"
 
-for backend in $backends; do
+run_probe() {
+	ASAN_OPTIONS=halt_on_error=1:abort_on_error=1 \
+		"$timeout" -k 2 10 "$perl" -e \
+		'my $program = shift @ARGV; system {$program} $program, @ARGV; my $status = $?; exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);' \
+		"$@"
+}
+
+for backend in arm64 x86_64; do
+	if ! /usr/bin/arch "-$backend" /usr/bin/true 2>/dev/null; then
+		printf 'ASan runtime execution unavailable for %s\n' "$backend"
+		continue
+	fi
 	for mode in safe overflow; do
 		binary="$tmp/$backend-$mode"
-		if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" \
+		if ! MEH_CACHE_DIR="$tmp/$backend-cache" \
 			"$timeout" -k 5 "$build_timeout" "$compiler" build "$fixture/$mode.meh" -o "$binary" \
-			--stdlib "$stdlib" --runtime full --sanitize=address --force \
+			--stdlib "$stdlib" --target "darwin/$backend" --runtime full --static-runtime --static-stdlib --sanitize=address --force \
 			> "$tmp/$backend-$mode.build.log" 2>&1; then
 			cat "$tmp/$backend-$mode.build.log" >&2
 			echo "darwin_arm64_asan_test: $backend $mode sanitizer build failed" >&2
@@ -45,10 +54,7 @@ for backend in $backends; do
 			exit 1
 		fi
 		set +e
-		ASAN_OPTIONS=halt_on_error=1:abort_on_error=1 \
-			"$timeout" -k 2 10 "$perl" -e \
-			'my $program = shift @ARGV; system {$program} $program, @ARGV; my $status = $?; exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);' \
-			"$binary" > "$tmp/$backend-$mode.stdout" 2> "$tmp/$backend-$mode.stderr"
+		run_probe "$binary" > "$tmp/$backend-$mode.stdout" 2> "$tmp/$backend-$mode.stderr"
 		rc=$?
 		set -e
 		if [ "$mode" = safe ]; then
@@ -77,6 +83,29 @@ for backend in $backends; do
 			fi
 		fi
 	done
+	binary="$tmp/$backend-direct"
+	MEH_CACHE_DIR="$tmp/$backend-cache" "$timeout" -k 5 "$build_timeout" "$compiler" build "$fixture/direct.meh" \
+		--stdlib "$stdlib" --target "darwin/$backend" --runtime full --static-runtime --static-stdlib --sanitize=address -o "$binary"
+	run_probe "$binary" safe > "$tmp/direct.out" 2> "$tmp/direct.err"
+	if [ -s "$tmp/direct.out" ] || [ -s "$tmp/direct.err" ]; then
+		cat "$tmp/direct.out" "$tmp/direct.err" >&2
+		printf '%s safe direct access produced unexpected output\n' "$backend" >&2
+		exit 1
+	fi
+	for mode in read-redzone write-redzone atomic-redzone read-freed write-freed; do
+		rc=0; run_probe "$binary" "$mode" > "$tmp/direct.out" 2> "$tmp/direct.err" || rc=$?
+		kind=heap-buffer-overflow; access=WRITE
+		case "$mode" in read-*) access=READ ;; esac
+		case "$mode" in *-freed) kind=heap-use-after-free ;; esac
+		if [ "$rc" -ne 134 ] || [ -s "$tmp/direct.out" ] || ! grep -Fq "AddressSanitizer: $kind" "$tmp/direct.err" ||
+			! grep -Fq "$access of size 8" "$tmp/direct.err"; then
+			cat "$tmp/direct.out" "$tmp/direct.err" >&2
+			printf '%s %s failed (status %s)\n' "$backend" "$mode" "$rc" >&2
+			exit 1
+		fi
+	done
+	# Intel shared user libraries require an external runtime provider.
+	[ "$backend" = arm64 ] || continue
 	mkdir -p "$tmp/$backend-shared"
 	cat > "$tmp/$backend-shared/mehkfile" <<'MEH'
 @inc mehk
@@ -93,9 +122,9 @@ MEH
 fn AsanSharedValue() int64 { ret 42 }
 MEH
 	shared="$tmp/$backend-shared/libasan-shared.dylib"
-	if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-shared-cache" \
+	if ! MEH_CACHE_DIR="$tmp/$backend-shared-cache" \
 		"$timeout" -k 5 "$build_timeout" "$compiler" build "$tmp/$backend-shared" -o "$shared" \
-		--stdlib "$stdlib" --static-runtime --static-stdlib --sanitize=address --force \
+		--stdlib "$stdlib" --target "darwin/$backend" --static-runtime --static-stdlib --sanitize=address --force \
 		> "$tmp/$backend-shared.build.log" 2>&1; then
 		cat "$tmp/$backend-shared.build.log" >&2
 		echo "darwin_arm64_asan_test: $backend shared-library sanitizer build failed" >&2
@@ -107,25 +136,18 @@ MEH
 		echo "darwin_arm64_asan_test: $backend shared library does not link the Darwin ASan runtime" >&2
 		exit 1
 	fi
-	if [ "$backend" = darwin-arm64 ]; then
-		if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-shared-cache" \
-			"$timeout" -k 5 "$build_timeout" "$compiler" build "$tmp/$backend-shared" -o "$shared" \
-			--stdlib "$stdlib" --static-runtime --static-stdlib --sanitize=address --force --verbose \
-			> "$tmp/$backend-shared.warm.log" 2>&1; then
-			cat "$tmp/$backend-shared.warm.log" >&2
-			echo 'darwin_arm64_asan_test: direct warm shared-library build failed' >&2
-			exit 1
-		fi
-		if grep -Eq '(^|[ /])(llvm-mc|opt|llc)([[:space:]]|$)' "$tmp/$backend-shared.warm.log"; then
-			cat "$tmp/$backend-shared.warm.log" >&2
-			echo 'darwin_arm64_asan_test: warm direct shared build invoked an LLVM code generator' >&2
-			exit 1
-		fi
+	if ! MEH_CACHE_DIR="$tmp/$backend-shared-cache" \
+		"$timeout" -k 5 "$build_timeout" "$compiler" build "$tmp/$backend-shared" -o "$shared" \
+		--stdlib "$stdlib" --target "darwin/$backend" --static-runtime --static-stdlib --sanitize=address --force --verbose \
+		> "$tmp/$backend-shared.warm.log" 2>&1; then
+		cat "$tmp/$backend-shared.warm.log" >&2
+		echo 'darwin_arm64_asan_test: direct warm shared-library build failed' >&2
+		exit 1
+	fi
+	if grep -Eq '(^|[ /])(llvm-mc|opt|llc)([[:space:]]|$)' "$tmp/$backend-shared.warm.log"; then
+		cat "$tmp/$backend-shared.warm.log" >&2
+		echo 'darwin_arm64_asan_test: warm direct shared build invoked an LLVM code generator' >&2
+		exit 1
 	fi
 done
-if [ "$llvm_only" = 0 ]; then
-	cmp "$tmp/darwin-arm64-safe.stdout" "$tmp/llvm-safe.stdout"
-	printf 'darwin_arm64_asan_test: safe native memcpy output matches; both backends detect intercepted heap overflow with ASan\n'
-else
-	printf 'darwin_arm64_asan_test: LLVM ASan interceptor checks pass\n'
-fi
+printf 'ASan native reads, writes, atomics and foreign-call controls passed\n'

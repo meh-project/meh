@@ -1,0 +1,98 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn arm64AsanAddress(memory:arm64.MemoryOperand, width:int64, reference:arm64obj.Expression) Arm64Code
+{
+	target = arm64.GPR(0, 64)
+	if reference != nil
+	{
+		address = arm64StackImmediate(arm64.ADDImm, target, memory.base, 0, 0)
+		ret arm64CodeItems([arm64obj.Instruction(address, reference)])
+	}
+	if memory.mode == arm64.RegisterOffset
+	{
+		i = new arm64.Instruction; i.opcode = arm64.ADDExt
+		i.rd = target; i.rn = memory.base; i.rm = memory.index; i.extension = memory.extension
+		if memory.scaled { for width > 1 { i.shift += 1; width /= 2 } }
+		ret arm64CodeInstructions([i])
+	}
+	offset = memory.offset
+	if memory.mode == arm64.PostIndex { offset = 0 }
+	op = arm64.ADDImm
+	if offset < 0 { op = arm64.SUBImm; offset = -offset }
+	code = new Arm64Code; base = memory.base
+	if offset >= 4096
+	{
+		arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(op, target, base, offset / 4096, 12)]))
+		base = target; offset %= 4096
+	}
+	arm64CodeAppend(code, arm64CodeInstructions([arm64StackImmediate(op, target, base, offset, 0)]))
+	ret code
+}
+
+fn arm64AsanAccess(item:arm64obj.Item) Arm64Code
+{
+	i = item.instruction
+	if i == nil or i.memory == nil or i.memory.base == nil or i.rd == nil { ret nil }
+	if item.expression != nil and item.expression.flavour != arm64obj.Direct { ret nil }
+	base = i.memory.base
+	if base.kind == arm64.RegisterSP or base.number == 29 or base.number == 28 { ret nil }
+	width = i.rd.width / 8; stride = width
+	op = i.opcode; write = false
+	if op >= arm64.LDR and op <= arm64.LDRSW
+	{
+		if op == arm64.LDRB or op == arm64.STRB or op == arm64.LDRSB { width = 1 }
+		else if op == arm64.LDRH or op == arm64.STRH or op == arm64.LDRSH { width = 2 }
+		else if op == arm64.LDRSW { width = 4 }
+		stride = width
+		write = op == arm64.STR or op == arm64.STRB or op == arm64.STRH
+	}
+	else if op == arm64.LDP or op == arm64.STP or op == arm64.LDPSW
+	{
+		width *= 2; if op == arm64.LDPSW { width = 8 }
+		write = op == arm64.STP
+	}
+	else if op == arm64.LDAXR or op == arm64.LDXR or op == arm64.STLR
+	{
+		// Check an exclusive read/modify/write before acquiring the monitor.
+		write = true
+	}
+	else if op != arm64.LDAR { ret nil }
+	name = "asan.load"; if write { name = "asan.store" }
+	size = new arm64.Instruction; size.opcode = arm64.MOVZ; size.rd = arm64.GPR(1, 64); size.immediate = width
+	sp = arm64.SP(64)
+	ret arm64CodeJoin([
+		arm64CodeInstructions([arm64StackImmediate(arm64.SUBImm, sp, sp, 32, 0)]),
+		arm64TsanBridgePair(arm64.STP, 0, false, 0),
+		arm64TsanBridgeWord(arm64.STR, 30, 16),
+		arm64AsanAddress(i.memory, stride, item.expression), arm64CodeInstructions([size]),
+		arm64CallCode("_meh." + name + ".bridge"),
+		arm64TsanBridgeWord(arm64.LDR, 30, 16),
+		arm64TsanBridgePair(arm64.LDP, 0, false, 0),
+		arm64CodeInstructions([arm64StackImmediate(arm64.ADDImm, sp, sp, 32, 0)])])
+}
+
+// Inject checks after lowering so they cover the actual byte widths and
+// addresses. Frame homes, prologues and bridge code stay outside the pass.
+fn arm64AsanCode(source:Arm64Code) Arm64Code
+{
+	code = new Arm64Code; code.complete = source.complete
+	for part = source.parts
+	{
+		if len(part.items) == 0 { append(code.parts, part); continue }
+		items = new([]arm64obj.Item)
+		for item = part.items
+		{
+			check = arm64AsanAccess(item)
+			if check != nil
+			{
+				arm64AppendOwnedCodeItems(code, items); items = new([]arm64obj.Item)
+				arm64CodeAppend(code, check)
+			}
+			append(items, item)
+		}
+		arm64AppendOwnedCodeItems(code, items)
+	}
+	ret code
+}

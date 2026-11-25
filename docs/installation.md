@@ -257,6 +257,10 @@ LLVM's `llc` and `LD` or `wasm-ld`. It requires
 `WASI_SYSROOT` to point to a WASI SDK sysroot containing wasi-libc. SDK discovery,
 general shell utilities and signing tools remain platform tools.
 
+`mehc emit-ir --sanitize=address` runs LLVM's AddressSanitizer pass with
+`opt`. Linking the resulting IR requires a compatible target ASan runtime.
+Native address checks cover memory regions poisoned by the ASan runtime.
+
 ## Cross builds
 
 Select a target with `-T os/arch` or a raw LLVM triple. Synonyms such as

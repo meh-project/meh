@@ -75,10 +75,6 @@ ARM64.
 - Cover lazy Mach-O libraries and frameworks, foreign TLS relocations and
   unwind records. Improve Intel dead stripping for relocations with addends.
 
-## Correctness and diagnostics
-
-- Instrument generated memory accesses for AddressSanitizer.
-
 ## Acceptance and builds
 
 - Verify compiler builds and archive relocation across the six release targets.
