@@ -2,6 +2,7 @@
 
 mut regSlots:uint64 = 0
 mut regCap:int64 = 0
+// Join chains are only needed when a coroutine actually waits on another ID.
 mut joinHeads:uint64 = 0
 mut joinTargets:uint64 = 0
 // Race builds retain a completion word for the release/acquire handshake.
@@ -40,8 +41,6 @@ fn regGrow(need:int64)
 		newCap = newCap * 2
 	}
 	next = rawAlloc(newCap * 8)
-	nextJoins = rawAlloc(newCap * 8)
-	nextTargets = rawAlloc(newCap * 8)
 	nextDone:uint64 = 0
 	if coroRaceEnabled { nextDone = rawAlloc(newCap * 8) }
 	activeBytes = uint(newCap / 8)
@@ -55,23 +54,17 @@ fn regGrow(need:int64)
 	for i = 0; i < newCap; i += 1
 	{
 		rawStorePtr(next, i * 8, uint(0))
-		rawStorePtr(nextJoins, i * 8, uint(0))
-		rawStore64(nextTargets, i * 8, -1)
 		if coroRaceEnabled { rawStore64(nextDone, i * 8, 0) }
 	}
 	for i = 0; i < cap; i += 1
 	{
 		v = rawLoadPtr(regSlots, i * 8)
 		rawStorePtr(next, i * 8, v)
-		rawStorePtr(nextJoins, i * 8, rawLoadPtr(joinHeads, i * 8))
-		rawStore64(nextTargets, i * 8, rawLoad64(joinTargets, i * 8))
 		if coroRaceEnabled { rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8)) }
 	}
 	if regSlots != uint(0)
 	{
 		rawFree(regSlots)
-		rawFree(joinHeads)
-		rawFree(joinTargets)
 		if coroRaceEnabled { rawFree(joinCompleted) }
 		meh_memmove_bytes(nextBits, regActiveBits, usedBytes)
 		meh_memmove_bytes(nextPrev, regActivePrev, usedBytes)
@@ -81,13 +74,33 @@ fn regGrow(need:int64)
 		rawFree(regActiveNext)
 	}
 	regSlots = next
-	joinHeads = nextJoins
-	joinTargets = nextTargets
+	if joinHeads != uint(0) { regGrowJoinStorage(newCap) }
 	joinCompleted = nextDone
 	regActiveBits = nextBits
 	regActivePrev = nextPrev
 	regActiveNext = nextActive
 	regCap = newCap
+}
+
+// The lifecycle lock protects both allocation and all readers. Suspended
+// joiners keep IDs, so growing these columns can move the old storage.
+fn regGrowJoinStorage(capacity:int64)
+{
+	used:int64 = 0
+	if joinHeads != uint(0) { used = regCap }
+	heads = rawAlloc(capacity * 8)
+	targets = rawAlloc(capacity * 8)
+	meh_memzero_bytes(heads + uint(used * 8), uint((capacity - used) * 8))
+	for i = used; i < capacity; i += 1 { rawStore64(targets, i * 8, -1) }
+	if used > 0
+	{
+		meh_memmove_bytes(heads, joinHeads, uint(used * 8))
+		meh_memmove_bytes(targets, joinTargets, uint(used * 8))
+		rawFree(joinHeads)
+		rawFree(joinTargets)
+	}
+	joinHeads = heads
+	joinTargets = targets
 }
 
 fn regSet(id:int64, coro:uint64)
@@ -118,8 +131,11 @@ fn coroRegister(id:int64, coro:uint64)
 		ret
 	}
 	regSet(id, coro)
-	rawStorePtr(joinHeads, id * 8, uint(0))
-	rawStore64(joinTargets, id * 8, -1)
+	if joinHeads != uint(0)
+	{
+		rawStorePtr(joinHeads, id * 8, uint(0))
+		rawStore64(joinTargets, id * 8, -1)
+	}
 	if coroRaceEnabled { rawStore64(joinCompleted, id * 8, 0) }
 }
 
@@ -139,7 +155,7 @@ fn coroUnregister(id:int64)
 		ret
 	}
 	rawStorePtr(regSlots, id * 8, uint(0))
-	rawStore64(joinTargets, id * 8, -1)
+	if joinTargets != uint(0) { rawStore64(joinTargets, id * 8, -1) }
 	word = id >> 6
 	bits = rawLoadU64(regActiveBits, word * 8)
 	mask = uint(1) << uint(id & 63)
@@ -204,6 +220,7 @@ fn join(id:int64)
 	}
 	coro = meh_tls_coro_get()
 	currentID = rawLoad64(coro, CoroDescriptorIDOffset)
+	if joinHeads == uint(0) { regGrowJoinStorage(regCap) }
 	probe = id
 	steps = 0
 	for probe >= 0 and probe < regCap and steps < regCap
