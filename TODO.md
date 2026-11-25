@@ -1,7 +1,6 @@
 # TODO
 
-Keep v3 able to build frozen v4 and use v4 for live compiler fixpoints. See
-[compiler status](../meh-docs/compiler-status.md) for findings and the
+See [compiler status](../meh-docs/compiler-status.md) for findings and the
 [wish list](docs/wishlist.md) for longer-term ideas.
 
 The six release build targets are macOS, Linux and FreeBSD on AMD64 and
@@ -19,7 +18,7 @@ ARM64.
   and compiler-generated inputs. Run `gate` across all six targets with
   external assemblers and preprocessors denied. Allow `ld.lld` for FreeBSD
   linking. Compare bytes and normalised object metadata, then run the runtime
-  control on each target. Both release scripts run this gate for v0.80.0.
+  control on each target.
 
 ## v0.81.0 Cortex-A76 acceptance
 
@@ -90,7 +89,7 @@ ARM64.
 - Verify compiler builds and archive relocation across the six release targets.
   Cover glibc and musl on Linux. Verify Ennui, freestanding and foreign-library
   contracts separately.
-- Verify isolated installation with matching providers.
+- Verify isolated installation with matching providers on the remaining hosts.
   Reproduce native self-build sensitivity to source and import order.
 - Resolve image and profiler failures and INI and OS fixture assumptions.
 - Extend Darwin pre-analysis reuse to other hosts. Test invalidation for
