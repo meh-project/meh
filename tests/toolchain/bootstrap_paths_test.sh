@@ -37,6 +37,27 @@ esac
 case $(meh_compiler_build_args "$tmp/cpp") in
 *--static-*|*--runtime*) fail 'C++ seed received unsupported runtime flags' ;;
 esac
+(
+	uname() { printf '%s\n' Linux; }
+	cat >"$tmp/clang" <<'EOF'
+#!/bin/sh
+[ "$1" = -dumpmachine ] || exit 1
+printf '%s\n' "$TEST_BOOTSTRAP_TRIPLE"
+EOF
+	chmod +x "$tmp/clang"
+	export CC="$tmp/clang" TEST_BOOTSTRAP_TRIPLE
+	for arch in aarch64 x86_64; do
+		TEST_BOOTSTRAP_TRIPLE="$arch-alpine-linux-musl"
+		case $(meh_compiler_build_args "$tmp/selfhost") in
+		*"--target $TEST_BOOTSTRAP_TRIPLE --sysroot /"*) ;;
+		*) fail 'musl seed did not receive the native target and sysroot' ;;
+		esac
+	done
+	TEST_BOOTSTRAP_TRIPLE=x86_64-unknown-linux-gnu
+	case $(meh_compiler_build_args "$tmp/selfhost") in
+	*--target*) fail 'GNU seed received a target override' ;;
+	esac
+)
 # Compiler versioning must use its own repository, independently of bootstrap tags.
 cp "$root/scripts/version.cmake" "$tmp/meh/scripts/version.cmake"
 git -C "$tmp/meh" init -q

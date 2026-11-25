@@ -27,5 +27,13 @@ meh_compiler_build_args() (
 	meh\ *) ;;
 	*) printf '%s ' '--runtime full --static-runtime --static-stdlib' ;;
 	esac
-	if [ "$(uname -s)" = Darwin ]; then printf '%s ' '--macos-version 15.0'; fi
+	case $(uname -s) in
+	Darwin) printf '%s ' '--macos-version 15.0' ;;
+	Linux)
+		cc=${CC:-${MEH_LLVM_PREFIX:+$MEH_LLVM_PREFIX/bin/clang}}
+		target=$("${cc:-clang}" -dumpmachine 2>/dev/null) || target=
+		# A frozen seed may default to the GNU interpreter on a musl host.
+		case "$target" in *-linux-musl*) printf '%s ' "--target $target --sysroot /" ;; esac
+		;;
+	esac
 )
