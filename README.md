@@ -86,8 +86,11 @@ Portable tarballs and the macOS installer contain one Meh root with `bin/`,
 `lib/`, essential `docs/` and `stdlib/`. The compiler embeds matching library
 sources and target images; `--stdlib` selects an external tree. `./package`
 produces six native target archives and matching runtime bundles.
+The Linux archives and runtime bundles use musl and require the matching
+musl loader at `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1`.
 On a clean release tag it reuses complete archives in `dist/` and
-restores any missing runtime bundles from those archives. Use
+restores any missing runtime bundles from those archives. Linux archives
+must contain a compiler with the matching musl interpreter to be reused. Use
 `./package --force` to rebuild all targets. Distribution scripts
 require a self-hosting fixpoint. Builds, installation and packaging do not need
 the docs checkout.

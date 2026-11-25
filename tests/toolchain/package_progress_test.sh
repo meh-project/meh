@@ -13,23 +13,37 @@ cat > "$tmp/compiler" <<'EOF'
 #!/bin/sh
 set -eu
 if [ "$1" = tool ]; then
-	name=${3#toolchain.freebsd-}
-	root="$MEH_PLUGIN_DIR/toolchain.freebsd-$name@15.1/usr"
-	mkdir -p "$root/lib" "$root/include"
-	: > "$root/lib/crt1.o"
-	: > "$root/include/stdio.h"
+	case $3 in
+	toolchain.freebsd-*)
+		root="$MEH_PLUGIN_DIR/$3@15.1/usr"
+		mkdir -p "$root/lib" "$root/include"
+		: > "$root/lib/crt1.o"
+		: > "$root/include/stdio.h"
+		;;
+	toolchain.*-linux-musl)
+		arch=${3#toolchain.}
+		arch=${arch%-linux-musl}
+		root="$MEH_PLUGIN_DIR/$3@1.2.5-r13"
+		mkdir -p "$root/lib" "$root/usr/lib"
+		: > "$root/lib/ld-musl-$arch.so.1"
+		: > "$root/usr/lib/Scrt1.o"
+		;;
+	esac
 	exit 0
 fi
-if [ "${FAKE_PACKAGE_MODE:-}" = fail ] && [ "$4" = linux/arm64 ]; then exit 7; fi
+if [ "${FAKE_PACKAGE_MODE:-}" = fail ] && [ "$4" = aarch64-unknown-linux-musl ]; then exit 7; fi
 if [ "${FAKE_PACKAGE_MODE:-}" = slow ] && [ "$4" = darwin/arm64 ]; then sleep 2; fi
 if [ "${FAKE_PACKAGE_MODE:-}" = interrupt ] && [ "$4" = darwin/arm64 ]; then sleep 30; fi
 target=$4
+leaf=${target%/*}-${target#*/}
 case $target in
 darwin/*) ext=dylib ;;
-linux/* | freebsd/*) ext=so ;;
+freebsd/*) ext=so ;;
+aarch64-unknown-linux-musl) ext=so; leaf=linux-arm64-12345678 ;;
+x86_64-unknown-linux-musl) ext=so; leaf=linux-x86_64-abcdef01 ;;
 *) exit 0 ;;
 esac
-images=$2/build/${target%/*}-${target#*/}/auto
+images=$2/build/$leaf/auto
 mkdir -p "$images"
 : >"$images/libmeh_runtime.$ext"
 : >"$images/libmeh_std.$ext"
@@ -39,10 +53,15 @@ chmod +x "$tmp/compiler"
 MEHC="$tmp/compiler" MEH_PLUGIN_DIR="$tmp/plugins" FAKE_PACKAGE_MODE=slow \
 	MEH_PACKAGE_HEARTBEAT_SECONDS=1 "$package" 2> "$tmp/success"
 grep -q 'package: FreeBSD arm64 sysroot: starting' "$tmp/success"
+for target in linux/arm64 linux/x86_64
+do
+	grep -Fq "package: $target musl sysroot: starting" "$tmp/success"
+	grep -Fq "package: $target: done in" "$tmp/success"
+done
 grep -q 'package: darwin/arm64: running for' "$tmp/success"
 grep -q 'package: darwin/arm64: done in' "$tmp/success"
 grep -q 'package: .*: done in' "$tmp/success"
-[ "$(grep -c ': starting$' "$tmp/success")" -eq 14 ]
+[ "$(grep -c ': starting$' "$tmp/success")" -eq 16 ]
 
 if MEHC="$tmp/compiler" MEH_PLUGIN_DIR="$tmp/plugins" FAKE_PACKAGE_MODE=fail \
 	"$package" 2> "$tmp/failure"; then

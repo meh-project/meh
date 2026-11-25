@@ -48,7 +48,10 @@ Code generation defaults to native on macOS, Linux, FreeBSD and NetBSD for
 ARM64 and AMD64, and on ARM64 Ennui.
 Hosted native builds on Linux, FreeBSD and NetBSD ARM64 and AMD64 assemble assets
 and link PIE executables and shared libraries in process by default.
-FreeBSD release archives include both shared Meh libraries in `lib/`.
+Linux release archives and runtime bundles use musl. Install the matching
+musl loader at `/lib/ld-musl-aarch64.so.1` for ARM64 or
+`/lib/ld-musl-x86_64.so.1` for AMD64.
+Linux and FreeBSD release archives include both shared Meh libraries in `lib/`.
 The packaged tools resolve them relative to `bin/`. The matching runtime-only
 installer supports `MEH_PREFIX`.
 The linker reads the loader, startup objects and libraries from the native
