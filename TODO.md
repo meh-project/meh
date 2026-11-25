@@ -52,9 +52,6 @@ ARM64.
   recursion and frame roots.
 - Cover managed and indirect coroutine spawning, managed channel payloads and
   cleanup on cancellation.
-- Initialise the coroutine scheduler when a macOS ARM64 programme calls
-  `os.OnSignal` through the shared standard library. Reproduce with
-  `tests/toolchain/signal_lifecycle_test.sh`.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
