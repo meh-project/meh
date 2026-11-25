@@ -114,8 +114,8 @@ the application's own stack depth and worker policy.
 On Linux AMD64, the runtime compacts eligible parked coroutine stacks in
 the arena and restores their running headroom before resuming them. This
 reduces memory use for large parked sets at the cost of copying on park and
-resume. Set `MEH_STACK_COMPACT=0` to disable it. Disabling the arena, enabling
-stack clearing, or building with ThreadSanitizer also disables compaction.
+resume. Compaction requires the arena and is incompatible with stack clearing
+and ThreadSanitizer.
 
 ## Documentation and tools
 
