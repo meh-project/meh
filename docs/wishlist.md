@@ -17,11 +17,6 @@ tracks the committed release targets and outstanding work.
 
 ## Toolchain compatibility
 
-- **Reconcile Apple weak-symbol reference controls:** investigate the unchanged
-  weak-absolute `auto` override and weak-override masking/live assertions, which
-  fail against Apple ld before comparing Meh output. Retain the independent
-  assertions in the [weak-absolute](../tests/object/macho_weak_absolute_test.sh)
-  and [weak-override](../tests/object/macho_weak_overrides_test.sh) tests.
 - **Extend ARM64 coroutine frame recovery:** investigate recovery for frames
   whose layout or roots fall outside the current relocation proof.
 - **Complete shared ARM64 consumers:** integrate the shared module into `mas`

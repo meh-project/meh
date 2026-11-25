@@ -78,7 +78,6 @@ ARM64.
 ## Correctness and diagnostics
 
 - Instrument generated memory accesses for AddressSanitizer.
-- Reconcile the Apple weak-absolute and weak-override binding controls.
 
 ## Acceptance and builds
 

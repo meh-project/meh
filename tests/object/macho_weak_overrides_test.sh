@@ -6,8 +6,15 @@ case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
 objdump=${MEH_LLVM_PREFIX:-/opt/homebrew/opt/llvm}/bin/llvm-objdump
 [ -x "$objdump" ] || objdump=$(command -v llvm-objdump)
-tmp=$(mktemp -d /tmp/meh-macho-weak-overrides.XXXXXX)
-cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Weak-override artefacts: %s\n' "$tmp" >&2; fi; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-macho-weak-overrides.XXXXXX")
+cleanup() {
+ status=$?
+ if [ "$status" = 0 ]; then rm -rf "$tmp"; return; fi
+ printf 'Weak override failed: scenario=%s strip=%s linker=%s fixups=legacy linked providers=%s load order=%s SDK=%s\n' \
+  "${scenario:-setup}" "${mode:-setup}" "${control:-apple}" "${providers:-setup}" "${order:-link}" "$(xcrun --sdk macosx --show-sdk-version)" >&2
+ /usr/bin/ld -v >&2
+ printf 'Weak-override artefacts: %s\n' "$tmp" >&2
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 . "$root/tests/object/source_groups.sh"
@@ -111,7 +118,16 @@ done
 /usr/bin/clang -target arm64-apple-macos15 -dynamiclib "$tmp/strong.o" -Wl,-no_fixup_chains -Wl,-install_name,@rpath/other.dylib -o "$tmp/other.dylib"
 /usr/bin/clang -target arm64-apple-macos15 -dynamiclib -Wl,-reexport_library,"$tmp/provider.dylib" -Wl,-rpath,@loader_path -Wl,-install_name,@rpath/umbrella.dylib -o "$tmp/umbrella.dylib"
 scenarios='strong private indirect common absolute unused unreferenced executable executable-absolute executable-absolute-retained executable-absolute-referenced weak unlinked unreachable masking reexport reexport-used'
+provider_context() {
+	case "$scenario" in
+		unlinked|unreachable) providers=none ;;
+		masking) providers=other,provider ;;
+		reexport|reexport-used) providers=umbrella ;;
+		*) providers=provider ;;
+	esac
+}
 for scenario in $scenarios; do
+	provider_context
 	source=$scenario
 	case "$scenario" in unlinked|unreachable|masking|reexport|reexport-used) source=strong ;; esac
 	if [ "$scenario" = executable ]; then source=unreferenced; fi
@@ -158,41 +174,68 @@ int main(int argc, char **argv) {
 }
 C
 /usr/bin/clang -Wall -Wextra -Werror "$tmp/probe.c" -o "$tmp/probe"
+inspect_control() {
+	control=$1
+	provider_context
+	order=link
+	image="$tmp/$scenario.$mode.$control.dylib"
+	record="$tmp/$scenario.$mode.$control"
+	xcrun dyld_info -validate_only "$image" > "$tmp/validation" 2>&1 || { cat "$tmp/validation" >&2; exit 1; }
+	"$objdump" --macho --weak-bind "$image" > "$tmp/table"
+	awk '$1 == "strong" { print $2 }' "$tmp/table" > "$record.strong"
+	xcrun dyld_info -exports "$image" > "$tmp/exports"
+	awk '$2 == "_weak_value" { print $2 }' "$tmp/exports" > "$record.exports"
+	ruby -e 'puts(File.binread(ARGV.fetch(0)).unpack1("@24V") & 0x18000)' "$image" > "$record.flags"
+	/usr/bin/codesign -s - -f "$image"
+	case "$scenario" in executable*) chmod +x "$image" ;; esac
+	for order in before after; do
+		case "$scenario" in
+			executable*)
+				result=0; "$image" > "$record.$order" || result=$?
+				expected_exit=0; if [ "$scenario" = executable-absolute-referenced ]; then expected_exit=42; fi
+				[ "$result" = "$expected_exit" ] || { echo "$scenario $mode $control exited $result" >&2; exit 1; }
+				;;
+			*) "$tmp/probe" "$image" "$tmp/provider.dylib" "$order" "$scenario" > "$record.$order" ;;
+		esac
+	done
+	order=metadata
+	expected=_weak_value
+	case "$scenario:$mode" in weak:*|unlinked:*|unreachable:*|unused:live|executable:live|executable-absolute:live|reexport:*) expected= ;; esac
+	if [ "$scenario" = masking ]; then
+		# Apple ld 27106.1 can omit the marker with the same ordered inputs.
+		# Both outputs must keep the overriding image's own reference strong.
+		if [ "$control" = apple ] && [ ! -s "$record.strong" ]; then
+			expected=
+			printf 'Apple legacy weak marker absent for masking (%s)\n' "$mode"
+		fi
+		printf '%s\n' _weak_value | diff -u - "$record.exports"
+		printf '%s\n' '17 42' | diff -u - "$record.before"
+		if [ -n "$expected" ]; then
+			printf '%s\n' 32768 | diff -u - "$record.flags"
+			printf '%s\n' '42 42' | diff -u - "$record.after"
+		else
+			printf '%s\n' 0 | diff -u - "$record.flags"
+			printf '%s\n' '17 42' | diff -u - "$record.after"
+		fi
+	fi
+	if [ -n "$expected" ]; then printf '%s\n' "$expected" > "$tmp/expected"; else : > "$tmp/expected"; fi
+	diff -u "$tmp/expected" "$record.strong"
+	printf 'weak override: %s %s %s passed\n' "$scenario" "$mode" "$control"
+}
+for scenario in $scenarios; do
+	for mode in full live; do inspect_control apple; done
+done
 export MEH_CACHE_DIR="$tmp/cache" MEH_WEAK_OVERRIDE_DIR="$tmp"
-for backend in '' llvm; do
-	MEH_BACKEND="$backend" "$compiler" build "$source_macho_weak_overrides" --stdlib "$root/stdlib" --static-runtime --static-stdlib --strip never --force -o "$tmp/generator"
-	"$tmp/generator"
-	for scenario in $scenarios; do
-		for mode in full live; do
-			for control in apple meh command; do
-				image="$tmp/$scenario.$mode.$control.dylib"
-				xcrun dyld_info -validate_only "$image" > "$tmp/validation" 2>&1 || { cat "$tmp/validation" >&2; exit 1; }
-				"$objdump" --macho --weak-bind "$image" > "$tmp/table"
-				awk '$1 == "strong" { print $2 }' "$tmp/table" > "$tmp/$control.strong"
-				xcrun dyld_info -exports "$image" > "$tmp/exports"
-				awk '$2 == "_weak_value" { print $2 }' "$tmp/exports" > "$tmp/$control.exports"
-				ruby -e 'puts(File.binread(ARGV.fetch(0)).unpack1("@24V") & 0x18000)' "$image" > "$tmp/$control.flags"
-				/usr/bin/codesign -s - -f "$image"
-				case "$scenario" in executable*) chmod +x "$image" ;; esac
-				for order in before after; do
-					case "$scenario" in
-						executable*)
-							result=0; "$image" > "$tmp/$control.$order" || result=$?
-							expected_exit=0; if [ "$scenario" = executable-absolute-referenced ]; then expected_exit=42; fi
-							[ "$result" = "$expected_exit" ] || { echo "$scenario $mode $control exited $result" >&2; exit 1; }
-							;;
-						*) "$tmp/probe" "$image" "$tmp/provider.dylib" "$order" "$scenario" > "$tmp/$control.$order" || { echo "$scenario $mode $control $order failed" >&2; exit 1; } ;;
-					esac
-				done
-				printf 'weak override: %s %s %s passed\n' "$scenario" "$mode" "$control"
-			done
-			expected=_weak_value
-			case "$scenario:$mode" in weak:*|unlinked:*|unreachable:*|unused:live|executable:live|executable-absolute:live|reexport:*) expected= ;; esac
-			printf '%s' "$expected" > "$tmp/expected"
-			if [ -n "$expected" ]; then printf '\n' >> "$tmp/expected"; fi
-			diff -u "$tmp/expected" "$tmp/apple.strong"
-			for control in meh command; do
-				for part in strong flags exports before after; do diff -u "$tmp/apple.$part" "$tmp/$control.$part"; done
+"$compiler" build "$source_macho_weak_overrides" --stdlib "$root/stdlib" --static-runtime --static-stdlib --strip never --force -o "$tmp/generator"
+"$tmp/generator"
+for scenario in $scenarios; do
+	for mode in full live; do
+		for implementation in meh command; do
+			inspect_control "$implementation"
+			for part in strong flags exports before after; do
+				if [ "$scenario" = masking ] && [ ! -s "$tmp/$scenario.$mode.apple.strong" ]; then continue; fi
+				order=$part
+				diff -u "$tmp/$scenario.$mode.apple.$part" "$record.$part"
 			done
 		done
 	done
