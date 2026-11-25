@@ -2,9 +2,6 @@
 
 mut regSlots:uint64 = 0
 mut regCap:int64 = 0
-// Join chains are only needed when a coroutine actually waits on another ID.
-mut joinHeads:uint64 = 0
-mut joinTargets:uint64 = 0
 // Race builds retain a completion word for the release/acquire handshake.
 mut joinCompleted:uint64 = 0
 mut regActiveBits:uint64 = 0
@@ -74,33 +71,11 @@ fn regGrow(need:int64)
 		rawFree(regActiveNext)
 	}
 	regSlots = next
-	if joinHeads != uint(0) { regGrowJoinStorage(newCap) }
 	joinCompleted = nextDone
 	regActiveBits = nextBits
 	regActivePrev = nextPrev
 	regActiveNext = nextActive
 	regCap = newCap
-}
-
-// The lifecycle lock protects both allocation and all readers. Suspended
-// joiners keep IDs, so growing these columns can move the old storage.
-fn regGrowJoinStorage(capacity:int64)
-{
-	used:int64 = 0
-	if joinHeads != uint(0) { used = regCap }
-	heads = rawAlloc(capacity * 8)
-	targets = rawAlloc(capacity * 8)
-	meh_memzero_bytes(heads + uint(used * 8), uint((capacity - used) * 8))
-	for i = used; i < capacity; i += 1 { rawStore64(targets, i * 8, -1) }
-	if used > 0
-	{
-		meh_memmove_bytes(heads, joinHeads, uint(used * 8))
-		meh_memmove_bytes(targets, joinTargets, uint(used * 8))
-		rawFree(joinHeads)
-		rawFree(joinTargets)
-	}
-	joinHeads = heads
-	joinTargets = targets
 }
 
 fn regSet(id:int64, coro:uint64)
@@ -131,11 +106,6 @@ fn coroRegister(id:int64, coro:uint64)
 		ret
 	}
 	regSet(id, coro)
-	if joinHeads != uint(0)
-	{
-		rawStorePtr(joinHeads, id * 8, uint(0))
-		rawStore64(joinTargets, id * 8, -1)
-	}
 	if coroRaceEnabled { rawStore64(joinCompleted, id * 8, 0) }
 }
 
@@ -155,7 +125,6 @@ fn coroUnregister(id:int64)
 		ret
 	}
 	rawStorePtr(regSlots, id * 8, uint(0))
-	if joinTargets != uint(0) { rawStore64(joinTargets, id * 8, -1) }
 	word = id >> 6
 	bits = rawLoadU64(regActiveBits, word * 8)
 	mask = uint(1) << uint(id & 63)
@@ -220,10 +189,9 @@ fn join(id:int64)
 	}
 	coro = meh_tls_coro_get()
 	currentID = rawLoad64(coro, CoroDescriptorIDOffset)
-	if joinHeads == uint(0) { regGrowJoinStorage(regCap) }
 	probe = id
 	steps = 0
-	for probe >= 0 and probe < regCap and steps < regCap
+	for probe >= 0 and steps <= joinEntryCount
 	{
 		if probe == currentID
 		{
@@ -231,20 +199,21 @@ fn join(id:int64)
 			coroStateLockExit()
 			ret
 		}
-		probe = rawLoad64(joinTargets, probe * 8)
+		entry = joinEntry(probe, false)
+		if entry == uint(0) { break }
+		probe = rawLoad64(entry, JoinTargetOffset)
 		steps += 1
 	}
-	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, id) }
+	if currentID >= 0 { rawStore64(joinEntry(currentID, true), JoinTargetOffset, id) }
 	node = waitNodeNew(coro)
-	slot = joinHeads + uint(id * 8)
+	slot = joinEntry(id, true)
 	rawStorePtr(node, 8, rawLoadPtr(slot, 0))
 	rawStorePtr(slot, 0, node)
 	// Count 1 distinguishes a registered ID from a scoped record (count 0).
-	// Registry storage may move while this coroutine is suspended.
+	// Completion may remove the entry while this coroutine is suspended.
 	coroPark(coro, 4, uint(id), 0, 1, node)
 	coroStateLockEnter()
-	if currentID >= 0 and currentID < regCap { rawStore64(joinTargets, currentID * 8, -1) }
-	waitNodeFinishSlot(joinHeads + uint(id * 8), node)
+	joinWaitFinish(currentID, id, node)
 	raceAcquire(joinCompleted + uint(id * 8))
 	coroStateLockExit()
 }

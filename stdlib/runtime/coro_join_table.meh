@@ -1,0 +1,113 @@
+@mod runtime
+
+// The lifecycle lock protects the table and waiter chains. The head lives at
+// offset zero so the shared waiter helper can unlink through the entry.
+const JoinTargetOffset:int64 = 8
+const JoinIDOffset:int64 = 16
+const JoinNextOffset:int64 = 24
+const joinBucketMinimum:int64 = 16
+
+mut joinBuckets:uint64 = 0
+mut joinBucketCount:int64 = 0
+mut joinEntryCount:int64 = 0
+
+fn joinBucket(table:uint64, capacity:int64, id:int64) uint64
+{
+	index = (id ^ (id >> 11) ^ (id >> 22)) & (capacity - 1)
+	ret table + uint(index * 8)
+}
+
+fn joinTableResize(capacity:int64)
+{
+	table = rawAlloc(capacity * 8)
+	meh_memzero_bytes(table, uint(capacity * 8))
+	for i = 0; i < joinBucketCount; i += 1
+	{
+		entry = rawLoadPtr(joinBuckets, i * 8)
+		for entry != uint(0)
+		{
+			next = rawLoadPtr(entry, JoinNextOffset)
+			bucket = joinBucket(table, capacity, rawLoad64(entry, JoinIDOffset))
+			rawStorePtr(entry, JoinNextOffset, rawLoadPtr(bucket, 0))
+			rawStorePtr(bucket, 0, entry)
+			entry = next
+		}
+	}
+	if joinBuckets != uint(0) { rawFree(joinBuckets) }
+	joinBuckets = table
+	joinBucketCount = capacity
+}
+
+// Return the link containing the entry, or the empty link at the chain end.
+fn joinEntryLink(id:int64) uint64
+{
+	link = joinBucket(joinBuckets, joinBucketCount, id)
+	entry = rawLoadPtr(link, 0)
+	for entry != uint(0) and rawLoad64(entry, JoinIDOffset) != id
+	{
+		link = entry + uint(JoinNextOffset)
+		entry = rawLoadPtr(link, 0)
+	}
+	ret link
+}
+
+fn joinEntry(id:int64, create:bool) uint64
+{
+	if joinBuckets != uint(0)
+	{
+		entry = rawLoadPtr(joinEntryLink(id), 0)
+		if entry != uint(0) { ret entry }
+	}
+	if !create { ret 0 }
+	if joinBucketCount == 0 { joinTableResize(joinBucketMinimum) }
+	else if joinEntryCount == joinBucketCount { joinTableResize(joinBucketCount * 2) }
+	bucket = joinBucket(joinBuckets, joinBucketCount, id)
+	entry = rawAlloc(32)
+	rawStorePtr(entry, 0, 0)
+	rawStore64(entry, JoinTargetOffset, -1)
+	rawStore64(entry, JoinIDOffset, id)
+	rawStorePtr(entry, JoinNextOffset, rawLoadPtr(bucket, 0))
+	rawStorePtr(bucket, 0, entry)
+	joinEntryCount += 1
+	ret entry
+}
+
+fn joinEntryPrune(id:int64)
+{
+	if joinBuckets == uint(0) { ret }
+	link = joinEntryLink(id)
+	entry = rawLoadPtr(link, 0)
+	if entry == uint(0) or rawLoadPtr(entry, 0) != uint(0) or rawLoad64(entry, JoinTargetOffset) >= 0 { ret }
+	rawStorePtr(link, 0, rawLoadPtr(entry, JoinNextOffset))
+	rawFree(entry)
+	joinEntryCount -= 1
+	if joinEntryCount == 0
+	{
+		rawFree(joinBuckets)
+		joinBuckets = 0
+		joinBucketCount = 0
+	}
+	else if joinBucketCount > joinBucketMinimum and joinEntryCount == joinBucketCount / 4
+	{
+		joinTableResize(joinBucketCount / 2)
+	}
+}
+
+fn joinWaitFinish(currentID:int64, targetID:int64, node:uint64)
+{
+	if node == uint(0) { ret }
+	target = joinEntry(targetID, false)
+	if target != uint(0)
+	{
+		waitNodeUnlinkSlot(target, node)
+		joinEntryPrune(targetID)
+	}
+	rawFree(node)
+	if currentID < 0 { ret }
+	current = joinEntry(currentID, false)
+	if current != uint(0)
+	{
+		rawStore64(current, JoinTargetOffset, -1)
+		joinEntryPrune(currentID)
+	}
+}
