@@ -151,4 +151,35 @@ if "$compiler" build --static-runtime --static-stdlib --stdlib "$root/stdlib" "$
 grep -Fq '{danger} %%' "$tmp/external.log"
 grep -Fq -- '----------------------------------------' "$tmp/external.log"
 grep -Fxq '1 errors, 0 warnings' "$tmp/external.log"
+mkdir "$tmp/batch"
+# The batch calls the renderer directly without the analyser adapter.
+sed -e '/^@inc compiler$/d' -e '/^fn diagnosticAnalysisFailure/,$d' "$root/mehc/diagnostics.meh" >"$tmp/batch/diagnostics.meh"
+cat >"$tmp/batch/main.meh" <<'MEH'
+@mod mehc
+@inc syntax
+fn endCompilerExecution() {}
+fn main()
+{
+	diagnosticFile("first")
+	queueDiagnostic(new syntax.Diagnostic("error", "unlocated first", "", 0, 0, false))
+	for line = 2048; line >= 1; line -= 1
+	{
+		queueDiagnostic(new syntax.Diagnostic("warning", "later column", "second", line, 2, false))
+		queueDiagnostic(new syntax.Diagnostic("error", "first arrival", "first", line, 1, false))
+		queueDiagnostic(new syntax.Diagnostic("error", "second arrival", "first", line, 1, false))
+		queueDiagnostic(new syntax.Diagnostic("warning", "earlier column", "second", line, 1, false))
+	}
+	queueDiagnostic(new syntax.Diagnostic("warning", "unlocated second", "first", 0, 0, false))
+	finishDiagnostics()
+}
+MEH
+"$compiler" build --stdlib "$root/stdlib" --static-runtime --static-stdlib "$tmp/batch" -o "$tmp/batch-test" >"$tmp/batch-build.log" 2>&1
+"$tmp/batch-test" 2>"$tmp/batch.log"
+ruby - "$tmp/batch.log" <<'CHECK'
+expected = (1..2048).flat_map { |line| ["first:#{line}:1: error: first arrival", "first:#{line}:1: error: second arrival"] }
+expected.concat((1..2048).flat_map { |line| ["second:#{line}:1: warning: earlier column", "second:#{line}:2: warning: later column"] })
+expected.concat(['error: unlocated first', 'first: warning: unlocated second', '4097 errors, 4097 warnings'])
+actual = File.readlines(ARGV[0], chomp: true).reject { |line| line.empty? || line == '----------------------------------------' }
+raise 'large diagnostic batch differs' unless actual == expected
+CHECK
 printf 'diagnostic_presentation_test: ok\n'
