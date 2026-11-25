@@ -19,7 +19,7 @@ cp "$root/mehc/darwin_provider_identity.meh" "$tmp/unit/identity.meh"
 cp "$root/mehc/build_link_inputs.meh" "$tmp/unit/link_inputs.meh"
 cp "$root/mehc/build_digest_darwin.meh" "$tmp/unit/digest.meh"
 metadata_source=${MEH_PROVIDER_METADATA_SOURCE:-"$root/mehc/runtime_provider_metadata.meh"}
-{ printf '@mod mehc\n@inc object\n'; sed -n '/^fn runtimeProviderMetadata(/,/^}/p' "$metadata_source"; } > "$tmp/unit/provider_metadata.meh"
+{ printf '@mod mehc\n@inc object\n'; sed -n '/^fn runtimeProviderMetadata(/,/^}/p; /^fn runtimeProviderImageMetadata(/,/^}/p' "$metadata_source"; } > "$tmp/unit/provider_metadata.meh"
 
 cp "$root/tests/toolchain/fixtures/darwin_provider_identity_unit.meh" "$tmp/unit/unit.meh"
 printf '@mod mehc\n@inc crypto\n@inc os\n@inc macholink\n@inc ar\n' > "$tmp/unit/helpers.meh"

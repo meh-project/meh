@@ -193,6 +193,16 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	}
 	if !autoLink { validateBuildTools(o) }
 	stdlib = stdlibOrDiePath(o.stdlib)
+	seedInstallProviderInputs(o)
+	replayContext = ""
+	if sourceInputs.captured() and buildReplayEligible(o, specPath)
+	{
+		outPath = capturedBuildOutput(primary, nil, false, false, o)
+		replayContext = buildReplayContext(primary, outPath, stdlib, o)
+		if restoreBuildReplay(primary, stdlib, sourceInputs, replayContext, o) { ret 0 }
+		sourceInputs.discovery = new(map[string]string)
+		sourceInputs.discoveryEnabled = true
+	}
 	a, project = analyseCapturedBuild(items, primary, specPath, o, loaded, sourceInputs, stdlib)
 	if a == nil { ret 1 }
 	buildValues = a.buildValues
@@ -213,7 +223,7 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	assembly:[]compiler.AssemblyDirective = nil
 	if autoLink
 	{
-		resolved, e = collectAssembly(items, primary, triple, stdlib, o.declaredNativeSources)
+		resolved, e = collectCapturedAssembly(items, primary, triple, stdlib, o.declaredNativeSources, sourceInputs)
 		if e != "" { diagnosticMessage("error: " + e); ret 1 }
 		assembly = resolved
 		o.nativeDefaultLink = true
@@ -230,9 +240,8 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	o.darwinImageOutput = (isDarwinArm64Backend(o) or (usesInternalDarwinLink(o) and !amd64ObjectOnly(o))) and !o.freestanding and !isDarwinArm64ObjectOnly(o) and (!libraryMode or o.sharedLibrary)
 	outPath = capturedBuildOutput(primary, project, isProject, libraryMode, o)
 	o.buildOutputPath = outPath
-	generatedProvider = o.libraryWholeObject and (o.libraryNameOverride == "meh_runtime" or o.libraryNameOverride == "meh_std")
 	objectOnlyOutput = isDarwinArm64ObjectOnly(o) or (isAMD64NativeBackend(o) and amd64ObjectOnly(o))
-	o.trackOutputOwner = !o.freestanding and !objectOnlyOutput and !isProject and !o.sourceDirectory and !o.cacheOutputOwned and !generatedProvider
+	o.trackOutputOwner = !o.freestanding and !objectOnlyOutput and !isProject and !o.sourceDirectory and !o.cacheOutputOwned and !generatedMehProvider(o)
 	if o.freestanding and freestandingOutputExists(outPath, o) and !o.force
 	{
 		diagnosticMessage("freestanding output already exists (use --force to overwrite): '" + outPath + "'")
@@ -260,7 +269,7 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	}
 	if !autoLink
 	{
-		resolved, aerr = collectAssembly(items, primary, triple, stdlib, o.declaredNativeSources)
+		resolved, aerr = collectCapturedAssembly(items, primary, triple, stdlib, o.declaredNativeSources, sourceInputs)
 		if aerr != "" { diagnosticMessage("error: " + aerr); ret 1 }
 		assembly = resolved
 	}
@@ -358,6 +367,7 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 		o.externalRuntimePath = runtime; o.externalStdlibPath = stdlibLibrary
 	}
 	if !installedProviderInputsValid(o) or !runtimeProviderPathsValid(o) { ret 1 }
+	replayProducer = false
 	darwinPlan:Arm64ModulePlan = nil
 	scalarModule:Arm64ScalarModule = nil
 	if isDarwinArm64Backend(o) or arm64Library
@@ -376,6 +386,7 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 			o.nativeObjectiveC = hasObjectiveCSource(assembly)
 			markNativeCompilers(o, assembly)
 			o.arm64Producer = arm64NativeProducer
+			replayProducer = !o.nativeC and !o.nativeCpp and !o.nativeObjectiveC
 			validateBuildTools(o)
 		}
 		else
@@ -405,11 +416,8 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 		foreignCacheable = len(identity) > 0
 		o.darwinPreparedC = foreignCacheable
 	}
-	if !o.freestanding { flags = buildFlags(o) + cacheField(libraryName) + cacheField(a.moduleName) + cacheField(libraryMode.str()) + cacheField(os.Base(outPath)) }
-	if len(nativeObjectIdentity) > 0 { flags += cacheField(nativeObjectIdentity) }
-	flags += cacheField(cacheEmbeddedLayout(a.embedNodes))
-	flags += cacheField(cacheResolvedBuildValues(buildValues))
-	flags += cacheField(o.planIdentity)
+	layout = cacheEmbeddedLayout(a.embedNodes)
+	if !o.freestanding { flags = capturedArtifactFlags(o, outPath, libraryMode, a.moduleName, nativeObjectIdentity, layout, cacheResolvedBuildValues(buildValues)) }
 	providerCacheable = foreignCacheable and !(isARM64ELFBackend(o) and o.sharedLibrary)
 	if usesInternalLinuxHosted(o) and !objectOnly and !staticLibrary and o.sharedLibrary
 	{
@@ -464,14 +472,7 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 	if !a.sourceInputs.captured() { compiler.TraceMetric(outPath, "cache-source-inputs-incomplete", 1, "modules") }
 	if !o.freestanding and !objectOnly and !debugCompanion and providerCacheable and a.sourceInputs.freeze()
 	{
-		compilerIdentity, identityError = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
-		if identityError == nil
-		{
-			version = o.sharedCompilerVersion
-			if len(version) == 0 { version = compiler.SourceVersion(os.Dir(primary)) }
-			identity = cacheCapturedKey(a.sourceInputs, flags, version, compilerIdentity)
-		}
-		else { diagnosticMessage("warning: could not identify active compiler for cache: " + identityError.str()) }
+		identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
 		if len(identity) > 0
 		{
 			o.cacheOutput = new BuildCacheRecord; o.cacheOutput.identity = identity
@@ -515,7 +516,11 @@ fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:Bu
 			if !a.sourceInputs.valid { compiler.TraceMetric(outPath, "cache-source-publication-incomplete", 1, "modules") }
 			else if !cacheLinkInputsComplete(o) { compiler.TraceMetric(outPath, "cache-provider-publication-incomplete", 1, "modules") }
 			else if !cacheBuildToolsComplete(o) { compiler.TraceMetric(outPath, "cache-tool-publication-incomplete", 1, "modules") }
-			else { _ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) }
+			else if publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) and
+				replayProducer and !staticLibrary
+			{
+				publishBuildReplay(cacheDir, artifact, replayContext, a, o, links, libraryMode, layout)
+			}
 		}
 		ret rc
 	}
