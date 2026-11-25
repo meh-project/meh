@@ -57,8 +57,8 @@ ARM64.
   published frame addresses.
 - Preserve provider-side destruction through collection callbacks and
   distinguish heap-owned and frame-backed results during cancellation.
-- Fix the frozen Linux seed's embedded callback exports. Test debug and
-  sanitised Linux ARM64 ELF library builds.
+- Fix the frozen Linux seed's embedded callback exports and verify promotion
+  to the live compiler on Linux ARM64 and AMD64.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
@@ -77,8 +77,6 @@ ARM64.
 
 ## Correctness and diagnostics
 
-- Define and test precedence, associativity and evaluation order across the
-  native backends and interpreter. Fix compound field evaluation.
 - Instrument generated memory accesses for AddressSanitizer. Support
   ThreadSanitizer CIE augmentation `zPLR`.
 - Diagnose out-of-range caller-created linker Unit targets and intermittent
@@ -90,7 +88,9 @@ ARM64.
   Cover glibc and musl on Linux. Verify Ennui, freestanding and foreign-library
   contracts separately.
 - Verify isolated installation with matching providers on the remaining hosts.
-  Reproduce native self-build sensitivity to source and import order.
+  Reproduce native self-build sensitivity to source and import order on Linux
+  AMD64. Darwin ARM64 passed reversed source discovery and reordered
+  independent imports.
 - Resolve image and profiler failures and INI and OS fixture assumptions.
 - Extend Darwin pre-analysis reuse to other hosts. Test invalidation for
   sources, imports, tools, providers, SDKs, link options and mapped images.
