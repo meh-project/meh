@@ -84,13 +84,15 @@ standard library and other Meh shared libraries with the current compiler;
 older ABI providers are rejected before their interface tables are read.
 For the native AMD64 default, rebuild and install the runtime and standard
 library together so both providers use the checked native calling convention.
-When starting from a compatible ABI 8 compiler, build a static driver first,
-then let that driver rebuild and install the complete distribution. From the
+When starting from a compatible ABI 8 compiler, embed the full runtime in a
+temporary compiler, then use it to install the distribution. Older ARM64
+compilers can crash while building the current automatic runtime. From the
 checkout root:
 
 ```sh
 bootstrap_dir=$(mktemp -d)
-mehc build mehc/ --static-runtime --static-stdlib -o "$bootstrap_dir/mehc"
+mehc build mehc/ --stdlib "$PWD/stdlib" --runtime full --static-runtime --static-stdlib \
+  -o "$bootstrap_dir/mehc"
 "$bootstrap_dir/mehc" install .
 rm -rf "$bootstrap_dir"
 ```

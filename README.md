@@ -49,7 +49,7 @@ When the installed compiler predates this checkout, bootstrap the compiler
 against the checkout’s sources without generating shared providers first:
 
 ```sh
-mehc build mehc/ --stdlib "$PWD/stdlib" --static-runtime --static-stdlib --workers=4
+mehc build mehc/ --stdlib "$PWD/stdlib" --runtime full --static-runtime --static-stdlib --workers=4
 ```
 
 `mehc cache clear` removes the selected project’s build entries and generated
