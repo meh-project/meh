@@ -311,6 +311,7 @@ chunk_all()
 # Keep explicit LLVM controls opt-in so the default suite can use native tools.
 chunk_fields()
 {
+	build_and_run "$self" evaluation-order "$root/tests/lang/evaluation_order.meh"
 	build_and_run "$self" compound-field-order "$root/tests/lang/compound_field_order.meh"
 	build_and_run "$self" compound-field-cancel "$root/tests/lang/compound_field_cancel.meh"
 	build_and_run "$self" argument-temporary-cancel "$root/tests/lang/argument_temporary_cancel.meh"
@@ -355,8 +356,8 @@ for chunk in "$@"; do
 	unused) ensure_self; chunk_unused ;;
 	fields) ensure_self; chunk_fields ;;
 	llvm-fields) ensure_self; chunk_llvm_fields ;;
-	parallel) chunk_parallel ;;
 	ownership) ensure_self; sh "$root/tests/toolchain/arm64_native_ownership_test.sh" "$self" ;;
+	parallel) chunk_parallel ;;
 	all) ensure_self; chunk_all ;;
 	*) fail "unknown chunk '$chunk'" ;;
 	esac

@@ -2,23 +2,43 @@
 @inc compiler
 @inc syntax
 
+fn amd64IndexedRecordRoot(left:syntax.Node, types:compiler.ScalarExpressionTypes, structs:map[string]compiler.StructInfo) syntax.Node
+{
+	if left.kind!=syntax.N.Member or left.boundGlobal!="" { ret nil }
+	root=left
+	for root.kind==syntax.N.Member or root.kind==syntax.N.Group
+	{
+		if len(root.parts)!=1 { ret nil }
+		root=root.parts[0]
+		t=types.Type(root)
+		if t==nil or t.kind!=compiler.TK.Struct { ret nil }
+		info=structs[t.name]
+		if info==nil or info.isClass { ret nil }
+	}
+	if root.kind!=syntax.N.Index or len(root.parts)!=2 { ret nil }
+	t=types.Type(root.parts[0])
+	if t==nil or t.kind!=compiler.TK.List { ret nil }
+	ret root
+}
+
 extend class AMD64LeafCode
 {
 	// Bind the receiver and key once, then reuse the ordinary lookup, binary
 	// operation and store paths. Their scoped owners survive RHS mutation.
-	fn lowerMapCompounds(nodes:[]syntax.Node)
+	fn lowerCapturedAssignments(nodes:[]syntax.Node)
 	{
 		for n=nodes
 		{
-			self.lowerMapCompounds(n.parts); self.lowerMapCompounds(n.extra)
-			self.lowerMapCompounds(n.more); self.lowerMapCompounds(n.tail)
+			self.lowerCapturedAssignments(n.parts); self.lowerCapturedAssignments(n.extra)
+			self.lowerCapturedAssignments(n.more); self.lowerCapturedAssignments(n.tail)
+			if (n.kind==syntax.N.Assign or n.kind==syntax.N.Compound) and len(n.parts)==2 and self.lowerIndexedRecordAssignment(n) { continue }
 			if n.kind!=syntax.N.Compound or len(n.parts)!=2 { continue }
 			left=n.parts[0]
 			if left.kind!=syntax.N.Index or len(left.parts)!=2 or !self.mapType(self.types.Type(left.parts[0])) { continue }
 			t=self.types.Type(left.parts[0]); shape=self.mapShape(n,t); if shape==nil { continue }
 			if !amd64LeafType(shape.value) and !self.stringType(shape.value)
 			{ self.fail(n,"native map compound stores require scalar arithmetic or string addition"); continue }
-			self.matchSequence+=1; identity=-5000000000-self.matchSequence*2; name="$map.compound."+self.matchSequence.str()
+			self.matchSequence+=1; identity=-5000000000-self.matchSequence*3; name="$map.compound."+self.matchSequence.str()
 			owner=self.listLoopLocal(syntax.N.VarDecl,n,name,t,identity); owner.parts=[left.parts[0]]
 			ownerRead=self.listLoopLocal(syntax.N.Name,n,name,t,identity)
 			// Map keys use widened scalar words. Do not truncate an intermediate
@@ -28,10 +48,44 @@ extend class AMD64LeafCode
 			{ keyType=new compiler.SType(keyType.kind,64,"") }
 			key=self.listLoopLocal(syntax.N.VarDecl,n,name+".key",keyType,identity-1); key.parts=[left.parts[1]]
 			keyRead=self.listLoopLocal(syntax.N.Name,n,name+".key",keyType,identity-1)
+			rightType=self.types.Type(n.parts[1])
+			right=self.listLoopLocal(syntax.N.VarDecl,n,name+".right",rightType,identity-2); right.parts=[n.parts[1]]
+			rightRead=self.listLoopLocal(syntax.N.Name,n,name+".right",rightType,identity-2)
 			index=self.listLoopNode(syntax.N.Index,left,shape.value); index.parts=[ownerRead,keyRead]
-			binary=self.listLoopNode(syntax.N.Binary,n,shape.value); binary.text=n.text; binary.parts=[index,n.parts[1]]
+			binary=self.listLoopNode(syntax.N.Binary,n,shape.value); binary.text=n.text; binary.parts=[index,rightRead]
 			write=self.listLoopNode(syntax.N.Assign,n,nil); write.parts=[index,binary]
-			n.kind=syntax.N.Block; n.flag=false; n.parts=[owner,key,write]; n.extra=nil; n.more=nil; n.tail=nil
+			n.kind=syntax.N.Block; n.flag=false; n.parts=[owner,key,right,write]; n.extra=nil; n.more=nil; n.tail=nil
 		}
+	}
+
+	// Keep the list and numeric index in scoped homes while the RHS runs.
+	// The selected record box may have been replaced when the store runs.
+	fn lowerIndexedRecordAssignment(n:syntax.Node) bool
+	{
+		left=n.parts[0]
+		root=amd64IndexedRecordRoot(left,self.types,self.module.analyser.structs)
+		if root==nil { ret false }
+		listType=self.types.Type(root.parts[0])
+		self.matchSequence+=1; identity=-5000000000-self.matchSequence*3; name="$record.assignment."+self.matchSequence.str()
+		owner=self.listLoopLocal(syntax.N.VarDecl,n,name,listType,identity); owner.parts=[root.parts[0]]
+		ownerRead=self.listLoopLocal(syntax.N.Name,n,name,listType,identity)
+		indexType=self.types.Type(root.parts[1])
+		index=self.listLoopLocal(syntax.N.VarDecl,n,name+".index",indexType,identity-1); index.parts=[root.parts[1]]
+		indexRead=self.listLoopLocal(syntax.N.Name,n,name+".index",indexType,identity-1)
+		rightType=self.types.Type(n.parts[1])
+		if rightType==nil or rightType.kind==compiler.TK.Nil { rightType=self.types.Type(left) }
+		right=self.listLoopLocal(syntax.N.VarDecl,n,name+".right",rightType,identity-2); right.parts=[n.parts[1]]
+		rightRead=self.listLoopLocal(syntax.N.Name,n,name+".right",rightType,identity-2)
+		target=self.listLoopNode(syntax.N.Index,root,self.types.Type(root)); target.parts=[ownerRead,indexRead]
+		path=new([]syntax.Node)
+		for member=left; member!=root; member=member.parts[0] { append(path,member) }
+		for i=len(path)-1; i>=0; i-=1
+		{
+			member=path[i]; replacement=self.listLoopNode(member.kind,member,self.types.Type(member))
+			replacement.text=member.text; replacement.parts=[target]; target=replacement
+		}
+		write=self.listLoopNode(n.kind,n,nil); write.text=n.text; write.parts=[target,rightRead]
+		n.kind=syntax.N.Block; n.flag=false; n.parts=[owner,index,right,write]; n.extra=nil; n.more=nil; n.tail=nil
+		ret true
 	}
 }

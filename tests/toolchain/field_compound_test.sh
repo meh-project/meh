@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-. "$root/scripts/bench-lib.sh"
-bench_require_root "$root"
 compiler=${1:?usage: field_compound_test.sh COMPILER [--runtime-only]}
 runtime_only=${2:-}
 case "$runtime_only" in ''|--runtime-only) ;; *) echo 'expected --runtime-only' >&2; exit 1 ;; esac
@@ -25,10 +23,10 @@ for backend in $backends; do
 for mode in normal address; do
 	set --
 	if [ "$mode" = address ]; then set -- --sanitize=address; fi
-	for fixture in field_compound map_compound_assignments indexed_string_compound; do
+	for fixture in field_compound evaluation_order indexed_string_compound; do
 	case "$fixture" in
 	field_compound) source="$root/tests/toolchain/field_compound.meh"; expected='field compounds ok' ;;
-	map_compound_assignments) source="$MEH_BENCH_ROOT/darwin-arm64/map_compound_assignments.meh"; expected='map compound assignments ok' ;;
+	evaluation_order) source="$root/tests/lang/evaluation_order.meh"; expected='evaluation order ok' ;;
 	indexed_string_compound) source="$root/tests/toolchain/indexed_string_compound.meh"; expected='indexed string compounds ok' ;;
 	esac
 	printf '%s\n' "$expected" > "$tmp/expected.stdout"

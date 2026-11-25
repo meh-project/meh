@@ -28,6 +28,13 @@ test ! -s "$tmp/defer.err" || fail "deferred bindings emitted a diagnostic"
 printf 'nil list defaults passed\n' | cmp - "$tmp/nil-lists.out" || fail "nil list defaults differ"
 test ! -s "$tmp/nil-lists.err" || fail "nil list defaults emitted a diagnostic"
 
+"$compiler" script --stdlib "$root/stdlib" "$root/tests/lang/evaluation_order.meh" > "$tmp/order.out" 2> "$tmp/order.err" || {
+	cat "$tmp/order.out" "$tmp/order.err" >&2
+	fail "evaluation order fixture failed"
+}
+printf 'evaluation order ok\n' | cmp - "$tmp/order.out" || fail "evaluation order output differs"
+test ! -s "$tmp/order.err" || fail "evaluation order emitted a diagnostic"
+
 "$compiler" script --stdlib "$root/stdlib" "$root/tests/toolchain/fixtures/map_defaults/main.meh" > "$tmp/map-defaults.out" 2> "$tmp/map-defaults.err" || {
 	cat "$tmp/map-defaults.err" >&2
 	fail "map defaults fixture failed"

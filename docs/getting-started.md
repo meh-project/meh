@@ -41,6 +41,36 @@ For independently buildable subprojects, see the runnable
 CLI flags supply settings to all selected plans; explicit mehkfile declarations
 override them locally. Add `--override` when explicit CLI flags should win.
 
+## Expression evaluation
+
+Operators bind in the following order, from tightest to loosest. Operators on
+the same row associate left to right, except prefix operators, which nest from
+right to left. Parentheses override precedence.
+
+| Level | Operators |
+| --- | --- |
+| Postfix | Calls, member selections, indexes and slices |
+| Prefix | `!`, `-`, `~`, `<-` |
+| Multiplicative | `*`, `/`, `%` |
+| Additive | `+`, `-` |
+| Shift | `<<`, `>>` |
+| Comparison | `<`, `<=`, `>`, `>=`, `has` |
+| Equality | `==`, `!=` |
+| Bitwise AND | `&` |
+| Bitwise XOR | `^` |
+| Bitwise OR | `\|` |
+| Logical AND | `and` |
+| Logical OR | `or` |
+
+Eager operands and call arguments evaluate left to right. A call evaluates its
+callee or method receiver before its arguments. `and` and `or` skip their right
+operand when the left operand determines the result.
+
+An assignment evaluates its field receiver or indexed container and index once,
+before the right-hand side. A compound assignment then reads the current value
+at that location and stores the result. If `rhs()` sets `box.n` to 99 and returns
+3, `box.n += rhs()` stores 102.
+
 ## Optimisation policy
 
 Use `--opt` to select a goal for native code generation:
