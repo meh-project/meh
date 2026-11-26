@@ -189,6 +189,9 @@ CASES
  run build "$fixture/tuple_lists/main.meh" "$work/tuple-lists"
  MEH_LEAK=1 execute "$work/tuple-lists" 0 "$work/empty" "$work/leak-expected"
  printf 'PASS native tuple list ownership, indexing, updates and slicing: %s\n' "$pipeline"
+ run build "$fixture/record_channels/main.meh" "$work/record-channels"
+ MEH_LEAK=1 execute "$work/record-channels" 0 "$work/empty" "$work/leak-expected"
+ printf 'PASS native record channel ownership and destruction without spawning: %s\n' "$pipeline"
  run build "$fixture/tuple_list_cancellation/main.meh" "$work/tuple-list-cancellation"
  for mode in resume cancel; do
   baseline=$(tuple_list_balance plain "$mode")
