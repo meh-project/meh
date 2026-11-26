@@ -25,7 +25,11 @@ part == "group" && /^}/ { part = ""; next }
 			sub(/ \{$/, "", line)
 			section = line
 		}
-		if (line ~ /^0x/) print "relocation", section, line
+		if (line ~ /^0x/) {
+			# LLVM marks eligible GOT loads for optional linker relaxation.
+			sub(/ R_X86_64_REX_GOTPCRELX /, " R_X86_64_GOTPCREL ", line)
+			print "relocation", section, line
+		}
 		next
 	}
 	if (part == "group") {

@@ -86,9 +86,11 @@ lsda:
 .byte 0'
 	if [ "$platform" = darwin ]; then
 		if [ "$architecture" = arm64 ]; then
-			add_case got-relocation object metadata 'adrp x0, _external@GOTPAGE
+			add_case got-relocation object metadata '.p2align 2
+adrp x0, _external@GOTPAGE
 ldr x0, [x0, _external@GOTPAGEOFF]'
-			add_case tls-relocation object metadata 'adrp x0, _external@TLVPPAGE
+			add_case tls-relocation object metadata '.p2align 2
+adrp x0, _external@TLVPPAGE
 ldr x0, [x0, _external@TLVPPAGEOFF]'
 		else
 			add_case got-relocation object metadata 'movq _external@GOTPCREL(%rip), %rax'
@@ -105,8 +107,10 @@ ldr x0, [x0, :got_lo12:external]'
 			add_case tls-relocation object metadata 'adrp x0, :gottprel:external
 ldr x0, [x0, :gottprel_lo12:external]'
 		else
-			add_case got-relocation object metadata 'movq external@GOTPCREL(%rip), %rax'
-			add_case tls-relocation object metadata 'movq external@GOTTPOFF(%rip), %rax'
+			add_case got-relocation object metadata '.p2align 2
+movq external@GOTPCREL(%rip), %rax'
+			add_case tls-relocation object metadata '.p2align 2
+movq external@GOTTPOFF(%rip), %rax'
 		fi
 	fi
 

@@ -1,4 +1,5 @@
 @mod nativeasm
+@inc os
 @inc strings
 
 class asmMacro
@@ -8,62 +9,94 @@ class asmMacro
 	line:int64
 }
 
-// Expand the positional macros used by the runtime. Preserve the source line
-// of an invocation for any diagnostics from the resulting instructions.
-fn asmMacroLines(path:string, text:string, amd64:bool, consume:fn (string, int64) error) error
+class asmMacroReader
 {
-	macros = new(map[string]asmMacro)
-	active:asmMacro = nil
-	for index, original = strings.SplitLines(text)
+	amd64:bool
+	consume:fn (string, string, int64) error
+	macros:map[string]asmMacro
+	depth:int64
+	bytesRead:int64
+
+	fn init(amd64:bool, consume:fn (string, string, int64) error)
 	{
-		line = index + 1
-		code = asmComment(original, amd64)
-		name, arguments = sourceFields(strings.Trim(code))
-		if name == ".macro"
-		{
-			key, parameters = sourceFields(arguments)
-			if active != nil or !asmSymbolName(key) or macros[key] != nil
-			{ ret assemblyError(path, line, "invalid, nested or duplicate assembly macro") }
-			active = new asmMacro; active.parameters = operands(parameters); active.body = new([]string); active.line = line
-			seen = new(map[string]bool)
-			for parameter = active.parameters
-			{
-				if !asmSymbolName(parameter) or seen[parameter] { ret assemblyError(path, line, "invalid assembly macro parameter") }
-				seen[parameter] = true
-			}
-			macros[key] = active
-			continue
-		}
-		if name == ".endm"
-		{
-			if active == nil or arguments != "" { ret assemblyError(path, line, "unexpected .endm") }
-			active = nil; continue
-		}
-		if active != nil { append(active.body, code); continue }
-		macro = macros[name]
-		if macro == nil
-		{
-			if amd64 { code = original }
-			e = consume(code, line); if e != nil { ret assemblyError(path, line, e.str()) }
-			continue
-		}
-		values = operands(arguments)
-		if len(values) != len(macro.parameters) { ret assemblyError(path, line, "wrong number of arguments for macro '" + name + "'") }
-		bindings = new(map[string]string)
-		for i, parameter = macro.parameters
-		{
-			if values[i] == "" { ret assemblyError(path, line, "missing macro argument '" + parameter + "'") }
-			bindings[parameter] = values[i]
-		}
-		for part = macro.body
-		{
-			expanded, e = substituteAsmMacro(part, bindings)
-			if e == nil { e = consume(expanded, line) }
-			if e != nil { ret assemblyError(path, line, "macro '" + name + "': " + e.str()) }
-		}
+		self.amd64 = amd64; self.consume = consume; self.macros = new(map[string]asmMacro)
 	}
-	if active != nil { ret assemblyError(path, active.line, "unterminated assembly macro") }
-	ret nil
+
+	fn include(path:string, argument:string) error
+	{
+		name, tail, e = asmQuotedPath(argument); if e != nil { ret e }
+		if tail != "" { ret error("unexpected .include operands") }
+		if self.depth >= 32 { ret error("too many nested assembly includes") }
+		if !strings.HasPrefix(name, "/") { name = os.PathJoin(os.Dir(path), name) }
+		name = os.Clean(name)
+		data, _, e = os.ReadfileBytesInfoWithLimit(name, 268435456 - self.bytesRead)
+		if e != nil { ret error("including '" + name + "': " + e.str()) }
+		self.depth += 1
+		e = self.read(name, str(data))
+		self.depth -= 1
+		ret e
+	}
+
+	// Expand positional macros and retain their invocation locations.
+	fn read(path:string, text:string) error
+	{
+		self.bytesRead += len(text)
+		if self.bytesRead > 268435456 { ret error("assembly source exceeds size limit") }
+		text, e = asmPreprocess(path, text, self.amd64)
+		if e != nil { ret e }
+		macros = self.macros
+		active:asmMacro = nil
+		for index, original = strings.SplitLines(text)
+		{
+			line = index + 1
+			code = asmComment(original, self.amd64)
+			name, arguments = sourceFields(strings.Trim(code))
+			if name == ".macro"
+			{
+				key, parameters = sourceFields(arguments)
+				if active != nil or !asmSymbolName(key) or macros[key] != nil
+				{ ret assemblyError(path, line, "invalid, nested or duplicate assembly macro") }
+				active = new asmMacro; active.parameters = operands(parameters); active.body = new([]string); active.line = line
+				seen = new(map[string]bool)
+				for parameter = active.parameters
+				{
+					if !asmSymbolName(parameter) or seen[parameter] { ret assemblyError(path, line, "invalid assembly macro parameter") }
+					seen[parameter] = true
+				}
+				macros[key] = active
+				continue
+			}
+			if name == ".endm"
+			{
+				if active == nil or arguments != "" { ret assemblyError(path, line, "unexpected .endm") }
+				active = nil; continue
+			}
+			if active != nil { append(active.body, code); continue }
+			macro = macros[name]
+			if macro == nil
+			{
+				if self.amd64 { code = original }
+				e = self.consume(path, code, line); if e != nil { ret assemblyError(path, line, e.str()) }
+				continue
+			}
+			values = operands(arguments)
+			if len(values) != len(macro.parameters) { ret assemblyError(path, line, "wrong number of arguments for macro '" + name + "'") }
+			bindings = new(map[string]string)
+			for i, parameter = macro.parameters
+			{
+				if values[i] == "" { ret assemblyError(path, line, "missing macro argument '" + parameter + "'") }
+				bindings[parameter] = values[i]
+			}
+			for part = macro.body
+			{
+				expanded, e = substituteAsmMacro(part, bindings)
+				if e == nil { e = self.consume(path, expanded, line) }
+				if e != nil { ret assemblyError(path, line, "macro '" + name + "': " + e.str()) }
+			}
+		}
+		if active != nil { ret assemblyError(path, active.line, "unterminated assembly macro") }
+		ret nil
+	}
 }
 
 fn substituteAsmMacro(line:string, bindings:map[string]string) string, error

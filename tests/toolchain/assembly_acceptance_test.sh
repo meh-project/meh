@@ -101,7 +101,11 @@ snapshot()
 			;;
 		debug)
 			"$dwarf" --debug-line --eh-frame "$1" > "$1.dump" || return
-			grep -E 'DW_CFA_|^[[:space:]]*name:|^0x[[:xdigit:]]+[[:space:]]+[[:digit:]]+[[:space:]]' "$1.dump"
+			# Drop record padding and the unrelocated display address after CFA
+			# advances. The advance delta and the CFA rules remain comparable.
+			awk '/DW_CFA_nop:/ {next}
+				/DW_CFA_advance_loc/ {sub(/ to 0x[[:xdigit:]]+$/, "")}
+				/DW_CFA_|^[[:space:]]*name:|^0x[[:xdigit:]]+[[:space:]]+[[:digit:]]+[[:space:]]/ {print}' "$1.dump"
 			;;
 	esac
 }
