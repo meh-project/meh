@@ -197,8 +197,7 @@ fn MatchInsert(items:uint64, pos:int64, blockEnd:int64, headItems:uint64, prevIt
 	rawStore32(prevItems, long * 8, pos)
 }
 
-// Insert an accepted match's interior without a call and two tail checks per
-// byte. Keep table updates in their original order, including hash collisions.
+// Insert every position in [start, end) into the short and long hash tables.
 fn MatchInsertRange(items:uint64, start:int64, end:int64, blockEnd:int64, headItems:uint64, prevItems:uint64)
 {
 	limit = blockEnd - 7
@@ -222,6 +221,25 @@ fn MatchInsertRange(items:uint64, start:int64, end:int64, blockEnd:int64, headIt
 	}
 }
 
+// Insert an accepted match's interior. For short matches every byte is hashed;
+// for long matches only boundary and midpoint positions are inserted to avoid
+// spending O(L) hash updates inside long repetitive runs.
+fn MatchInsertSpan(items:uint64, start:int64, end:int64, blockEnd:int64, headItems:uint64, prevItems:uint64)
+{
+	span = end - start
+	if span <= 0 { ret }
+	if span > 16
+	{
+		MatchInsert(items, start, blockEnd, headItems, prevItems)
+		MatchInsert(items, start + 1, blockEnd, headItems, prevItems)
+		MatchInsert(items, start + span / 2, blockEnd, headItems, prevItems)
+		if end - 2 > start + 1 { MatchInsert(items, end - 2, blockEnd, headItems, prevItems) }
+		if end - 1 > start + 1 { MatchInsert(items, end - 1, blockEnd, headItems, prevItems) }
+		ret
+	}
+	MatchInsertRange(items, start, end, blockEnd, headItems, prevItems)
+}
+
 fn MatchLength(items:uint64, pos:int64, candidate:int64, maxMatch:int64) int64
 {
 	if candidate < 0 or candidate >= pos or pos - candidate > 32768 { ret 0 }
@@ -236,11 +254,15 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 {
 	scratch.reset()
 	tokens = scratch.tokens
+	tokenAddr = rawAddr(tokens)
+	tokenItems = rawLoadPtr(tokenAddr, 24)
+	tokenCap = rawLoad64(tokenAddr, 16)
+	tokenLen:int64 = 0
 	items = rawLoadPtr(rawAddr(data), 24)
 	headItems = rawLoadPtr(rawAddr(head), 24)
 	prevItems = rawLoadPtr(rawAddr(prev), 24)
-	litFreq = scratch.litFreq
-	distFreq = scratch.distFreq
+	litFreqItems = rawLoadPtr(rawAddr(scratch.litFreq), 24)
+	distFreqItems = rawLoadPtr(rawAddr(scratch.distFreq), 24)
 	pos = start
 	pendingLen = 0
 	pendingDist = 0
@@ -324,8 +346,27 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 			if best > pendingLen
 			{
 				literal = rawLoad8(items, pendingPos)
-				append(tokens, literal)
-				litFreq[literal] = litFreq[literal] + 1
+				if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, literal); tokenLen += 1 }
+				else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, literal); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+				rawStore64(litFreqItems, literal * 8, rawLoad64(litFreqItems, literal * 8) + 1)
+				if best >= 32 or best == maxMatch
+				{
+					lc = LengthCodeIndex(best)
+					dc = DistCodeIndex(bestDist)
+					packed = (dc << 34) | (bestDist << 18) | ((best - 3) << 9) | (257 + lc)
+					if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, packed); tokenLen += 1 }
+					else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, packed); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+					rawStore64(litFreqItems, (257 + lc) * 8, rawLoad64(litFreqItems, (257 + lc) * 8) + 1)
+					rawStore64(distFreqItems, dc * 8, rawLoad64(distFreqItems, dc * 8) + 1)
+					MatchInsertSpan(items, pos + 1, pos + best, blockEnd, headItems, prevItems)
+					repeatDist = bestDist
+					pos = pos + best
+					pendingLen = 0
+					pendingDist = 0
+					pendingPos = -1
+					literalRun = 0
+					continue
+				}
 				pendingLen = best
 				pendingDist = bestDist
 				pendingPos = pos
@@ -336,10 +377,11 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 			lc = LengthCodeIndex(pendingLen)
 			dc = DistCodeIndex(pendingDist)
 			packed = (dc << 34) | (pendingDist << 18) | ((pendingLen - 3) << 9) | (257 + lc)
-			append(tokens, packed)
-			litFreq[257 + lc] = litFreq[257 + lc] + 1
-			distFreq[dc] = distFreq[dc] + 1
-			MatchInsertRange(items, pendingPos + 1, pendingPos + pendingLen, blockEnd, headItems, prevItems)
+			if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, packed); tokenLen += 1 }
+			else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, packed); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+			rawStore64(litFreqItems, (257 + lc) * 8, rawLoad64(litFreqItems, (257 + lc) * 8) + 1)
+			rawStore64(distFreqItems, dc * 8, rawLoad64(distFreqItems, dc * 8) + 1)
+			MatchInsertSpan(items, pendingPos + 1, pendingPos + pendingLen, blockEnd, headItems, prevItems)
 			repeatDist = pendingDist
 			pos = pendingPos + pendingLen
 			pendingLen = 0
@@ -350,6 +392,21 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 		}
 		if best >= 3
 		{
+			if best >= 32 or best == maxMatch
+			{
+				lc = LengthCodeIndex(best)
+				dc = DistCodeIndex(bestDist)
+				packed = (dc << 34) | (bestDist << 18) | ((best - 3) << 9) | (257 + lc)
+				if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, packed); tokenLen += 1 }
+				else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, packed); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+				rawStore64(litFreqItems, (257 + lc) * 8, rawLoad64(litFreqItems, (257 + lc) * 8) + 1)
+				rawStore64(distFreqItems, dc * 8, rawLoad64(distFreqItems, dc * 8) + 1)
+				MatchInsertSpan(items, pos + 1, pos + best, blockEnd, headItems, prevItems)
+				repeatDist = bestDist
+				pos = pos + best
+				literalRun = 0
+				continue
+			}
 			pendingLen = best
 			pendingDist = bestDist
 			pendingPos = pos
@@ -358,8 +415,9 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 			continue
 		}
 		literal = rawLoad8(items, pos)
-		append(tokens, literal)
-		litFreq[literal] = litFreq[literal] + 1
+		if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, literal); tokenLen += 1 }
+		else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, literal); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+		rawStore64(litFreqItems, literal * 8, rawLoad64(litFreqItems, literal * 8) + 1)
 		pos = pos + 1
 		literalRun = literalRun + 1
 		if literalRun >= 128
@@ -370,8 +428,9 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 			{
 				MatchInsert(items, pos, blockEnd, headItems, prevItems)
 				literal = rawLoad8(items, pos)
-				append(tokens, literal)
-				litFreq[literal] = litFreq[literal] + 1
+				if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, literal); tokenLen += 1 }
+				else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, literal); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+				rawStore64(litFreqItems, literal * 8, rawLoad64(litFreqItems, literal * 8) + 1)
 				pos = pos + 1
 				literalRun = literalRun + 1
 			}
@@ -382,10 +441,12 @@ fn MatchRange(data:[]byte, start:int64, blockEnd:int64, head:[]byte, prev:[]byte
 		lc = LengthCodeIndex(pendingLen)
 		dc = DistCodeIndex(pendingDist)
 		packed = (dc << 34) | (pendingDist << 18) | ((pendingLen - 3) << 9) | (257 + lc)
-		append(tokens, packed)
-		litFreq[257 + lc] = litFreq[257 + lc] + 1
-		distFreq[dc] = distFreq[dc] + 1
+		if tokenLen < tokenCap { rawStore64(tokenItems, tokenLen * 8, packed); tokenLen += 1 }
+		else { rawStore64(tokenAddr, 8, tokenLen); append(tokens, packed); tokenItems = rawLoadPtr(tokenAddr, 24); tokenCap = rawLoad64(tokenAddr, 16); tokenLen += 1 }
+		rawStore64(litFreqItems, (257 + lc) * 8, rawLoad64(litFreqItems, (257 + lc) * 8) + 1)
+		rawStore64(distFreqItems, dc * 8, rawLoad64(distFreqItems, dc * 8) + 1)
 	}
+	rawStore64(tokenAddr, 8, tokenLen)
 }
 
 // EmitFixedTokens writes the token stream with the fixed Huffman trees.
