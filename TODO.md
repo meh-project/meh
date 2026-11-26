@@ -57,18 +57,15 @@ ARM64.
   record fields, borrowed results and union or variant cleanup. The Linux AMD64
   teardown fixture also rejects `manualSlice` and a string slice whose bound
   suspends when unsupported cases are isolated.
-- Complete the Linux AMD64 hosted matrix. The bounded legacy run passed the
-  tuple-list cancellation and allocation checks before timing out during
-  `coroutine_string_operand_lifetimes`.
 - Cover indirect coroutine spawning with borrowed and pair arguments.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
 - Verify cleanup of heap-owned and frame-backed results during cancellation
   across AMD64 shared-provider boundaries.
-- Verify full frozen-seed promotion on Linux ARM64 and AMD64 musl after the seed
-  version checks. The ARM64 seed was killed during LLVM IR generation in the
-  4 GB guest. Reproduce any embedded callback export failure during promotion.
+- Complete frozen-seed promotion on Linux ARM64 and AMD64 musl. On ARM64 the
+  expanded guest reaches LLVM verification, where the frozen seed emits an
+  `i1` operand for a pointer comparison while building the live compiler.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
