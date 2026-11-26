@@ -50,18 +50,12 @@ ARM64.
 
 ## Native code generation and runtime
 
-- Cover manual class initialisation and destruction, nullable and managed
-  record fields, borrowed results and union or variant cleanup on AMD64. The
-  Linux teardown fixture still requires coverage for `manualSlice`.
+- Run the Linux AMD64 verification for manual class initialisation and
+  destruction, nullable and managed record fields, borrowed results, union or
+  variant cleanup and `manualSlice` in the Linux teardown fixture.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
-- Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
-  Avoid saving dead reference operands and prove map origins so generic
-  cleanup does not keep whole call chains cancellable.
-- Extend unrolling and `speed` profitability analysis beyond fixed-trip
-  integer loops. Evaluate frame layouts in encoded-size tests beyond small
-  call-free functions. Profile repeated ARM64 frame and instruction analysis.
 
 ## Acceptance and builds
 

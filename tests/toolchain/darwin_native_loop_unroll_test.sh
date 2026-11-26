@@ -59,6 +59,11 @@ for cpu in arm64 amd64; do
 		expect_loop dynamic 1
 		expect_loop changesIndex 1
 		expect_loop transfers 1
+		expect_loop floatLoop "$small"
+		expect_loop int32Loop "$small"
+		expect_loop branchLoop "$small"
+		expect_loop speedShort16 "$extended"
+		expect_loop floatPressure "$pressure"
 	done
 done
 printf 'Native loop trip counts, profitability and fallback passed on macOS ARM64 and AMD64\n'

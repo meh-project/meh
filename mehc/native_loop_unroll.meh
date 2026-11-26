@@ -20,6 +20,16 @@ fn nativeLoopLiteral(n:syntax.Node) int64, bool
 	ret n.value, true
 }
 
+fn nativeLoopUnwrapLiteral(n:syntax.Node, types:compiler.ScalarExpressionTypes) int64, bool
+{
+	if n.kind == syntax.N.Call and len(n.parts) == 1 and types.Conversion(n) and
+		(n.text == "int64" or n.text == "int32" or n.text == "uint64" or n.text == "uint32")
+	{
+		n = n.parts[0]
+	}
+	ret nativeLoopLiteral(n)
+}
+
 fn nativeLoopTrips(first:int64, bound:int64, step:int64, comparison:string, unsigned:bool) int64
 {
 	if step == 0 or (unsigned and (first < 0 or bound < 0)) { ret 0 }
@@ -51,13 +61,23 @@ fn nativeLoopInteger(t:compiler.SType) bool
 	ret t != nil and (t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt)
 }
 
+fn nativeLoopScalar(t:compiler.SType) bool
+{
+	ret t != nil and (t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt or t.kind == compiler.TK.Float or t.kind == compiler.TK.Bool)
+}
+
 fn nativeLoopArithmetic(op:string) bool
 {
 	ret op == "+" or op == "-" or op == "*" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>"
 }
 
-// Inspect only straight-line integer work. Calls, memory operands and control
-// transfers keep their existing loop and its iteration lifetime handling.
+fn nativeLoopComparison(op:string) bool
+{
+	ret op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+}
+
+// Inspect straight-line scalar work and simple non-exiting conditionals. Calls,
+// memory operands and loop-control transfers keep the existing loop.
 class NativeLoopCost
 {
 	types:compiler.ScalarExpressionTypes
@@ -66,14 +86,19 @@ class NativeLoopCost
 	depth:int64
 	speed:bool
 	locals:map[int64]bool
+	floatLocals:map[int64]bool
 
 	fn local(n:syntax.Node, writing:bool) bool
 	{
 		if n.boundGlobal != "" { ret false }
 		b = self.types.Binding(n)
-		if b == nil or !nativeLoopInteger(b.typ) or self.types.capturedFields[b.identity] != nil { ret false }
+		if b == nil or !nativeLoopScalar(b.typ) or self.types.capturedFields[b.identity] != nil { ret false }
 		if b.identity == self.index { ret !writing }
-		if self.speed { self.locals[b.identity] = true }
+		if self.speed
+		{
+			if b.typ.kind == compiler.TK.Float { self.floatLocals[b.identity] = true }
+			else { self.locals[b.identity] = true }
+		}
 		ret true
 	}
 
@@ -82,15 +107,52 @@ class NativeLoopCost
 		self.work += 1
 		if depth > self.depth { self.depth = depth }
 		if self.work > 32 or depth > 8 { ret false }
-		if n.kind == syntax.N.IntLit { ret true }
+		if n.kind == syntax.N.IntLit or n.kind == syntax.N.FloatLit or n.kind == syntax.N.BoolLit { ret true }
 		if n.kind == syntax.N.Name { ret self.local(n, false) }
-		if n.kind == syntax.N.Group or (n.kind == syntax.N.Unary and (n.text == "-" or n.text == "~"))
+		if n.kind == syntax.N.Group or (n.kind == syntax.N.Unary and (n.text == "-" or n.text == "~" or n.text == "!"))
 		{
 			ret len(n.parts) == 1 and self.expression(n.parts[0], depth + 1)
 		}
-		if n.kind != syntax.N.Binary or len(n.parts) != 2 or !nativeLoopArithmetic(n.text) { ret false }
+		if n.kind == syntax.N.Call and len(n.parts) == 1 and self.types.Conversion(n) and
+			(n.text == "int64" or n.text == "int32" or n.text == "uint64" or n.text == "uint32" or n.text == "float64" or n.text == "float32")
+		{
+			ret self.expression(n.parts[0], depth)
+		}
+		if n.kind != syntax.N.Binary or len(n.parts) != 2 { ret false }
+		if !nativeLoopArithmetic(n.text) and !nativeLoopComparison(n.text) { ret false }
 		if n.text == "*" or n.text == "<<" or n.text == ">>" { self.work += 1 }
 		ret self.expression(n.parts[0], depth + 1) and self.expression(n.parts[1], depth + 1)
+	}
+
+	fn statements(body:[]syntax.Node) bool
+	{
+		for statement = body
+		{
+			if statement.kind == syntax.N.CommentLine { continue }
+			self.work += 2
+			if self.work > 32 { ret false }
+			if statement.kind == syntax.N.If
+			{
+				if len(statement.parts) != 1 or !self.expression(statement.parts[0], 1) { ret false }
+				self.work += 2
+				if !self.statements(statement.tail) or !self.statements(statement.extra) { ret false }
+				continue
+			}
+			if statement.kind == syntax.N.VarDecl and !statement.flag and len(statement.extra) == 0 and len(statement.parts) == 1
+			{
+				// A bare name followed by '=' is represented as a declaration
+				// even when the analyser resolved it to an existing local.
+				if !self.local(statement, true) or !self.expression(statement.parts[0], 1) { ret false }
+			}
+			else
+			{
+				if (statement.kind != syntax.N.Assign and statement.kind != syntax.N.Compound) or len(statement.parts) != 2 or
+					statement.parts[0].kind != syntax.N.Name or !self.local(statement.parts[0], true) or
+					(statement.kind == syntax.N.Compound and !nativeLoopArithmetic(statement.text)) or
+					!self.expression(statement.parts[1], 1) { ret false }
+			}
+		}
+		ret true
 	}
 }
 
@@ -106,50 +168,34 @@ fn nativeLoopUnrollCount(n:syntax.Node, types:compiler.ScalarExpressionTypes, mo
 		test.parts[0].kind != syntax.N.Name or update.parts[0].kind != syntax.N.Name { ret 0 }
 	index = types.Binding(init); compared = types.Binding(test.parts[0]); advanced = types.Binding(update.parts[0])
 	if index == nil or compared == nil or advanced == nil or compared.identity != index.identity or
-		advanced.identity != index.identity or !nativeLoopInteger(index.typ) or index.typ.width != 64 or
+		advanced.identity != index.identity or !nativeLoopInteger(index.typ) or
+		(index.typ.width != 64 and index.typ.width != 32) or
 		types.capturedFields[index.identity] != nil { ret 0 }
-	start = init.parts[0]
-	if start.kind == syntax.N.Call and len(start.parts) == 1 and types.Conversion(start)
-	{
-		if (start.text == "int64" and index.typ.kind == compiler.TK.Int) or
-			(start.text == "uint64" and index.typ.kind == compiler.TK.UInt) { start = start.parts[0] }
-	}
-	first, firstOK = nativeLoopLiteral(start); bound, boundOK = nativeLoopLiteral(test.parts[1])
-	step, stepOK = nativeLoopLiteral(update.parts[1])
+	first, firstOK = nativeLoopUnwrapLiteral(init.parts[0], types)
+	bound, boundOK = nativeLoopUnwrapLiteral(test.parts[1], types)
+	step, stepOK = nativeLoopUnwrapLiteral(update.parts[1], types)
 	if !firstOK or !boundOK or !stepOK { ret 0 }
+	if index.typ.width == 32
+	{
+		if index.typ.kind == compiler.TK.UInt and (first < 0 or first > 65535 or bound < 0 or bound > 65535 or step < -65535 or step > 65535) { ret 0 }
+		if index.typ.kind == compiler.TK.Int and (first < -32768 or first > 32767 or bound < -32768 or bound > 32767 or step < -32768 or step > 32767) { ret 0 }
+	}
 	if update.text == "-" { step = -step }
 	trips = nativeLoopTrips(first, bound, step, test.text, index.typ.kind == compiler.TK.UInt)
-	limit = int64(8); if mode == "speed" and extendedTrips { limit = 12 }
+	limit = int64(8); if mode == "speed" and extendedTrips { limit = 16 }
 	if mode == "size" { limit = 4 }
 	if trips < 1 or trips > limit { ret 0 }
 	cost = new NativeLoopCost
 	cost.types = types; cost.index = index.identity
 	cost.speed = mode == "speed"
-	if cost.speed { cost.locals = new(map[int64]bool) }
-	for statement = n.tail
-	{
-		if statement.kind == syntax.N.CommentLine { continue }
-		cost.work += 2
-		if statement.kind == syntax.N.VarDecl and !statement.flag and len(statement.extra) == 0 and len(statement.parts) == 1
-		{
-			// A bare name followed by '=' is represented as a declaration
-			// even when the analyser resolved it to an existing local.
-			if !cost.local(statement, true) or !cost.expression(statement.parts[0], 1) { ret 0 }
-		}
-		else
-		{
-			if (statement.kind != syntax.N.Assign and statement.kind != syntax.N.Compound) or len(statement.parts) != 2 or
-				statement.parts[0].kind != syntax.N.Name or !cost.local(statement.parts[0], true) or
-				(statement.kind == syntax.N.Compound and !nativeLoopArithmetic(statement.text)) or
-				!cost.expression(statement.parts[1], 1) { ret 0 }
-		}
-	}
+	if cost.speed { cost.locals = new(map[int64]bool); cost.floatLocals = new(map[int64]bool) }
+	if !cost.statements(n.tail) { ret 0 }
 	// Balanced has a fixed growth budget. Speed also estimates the pressure
 	// from live homes and expression temporaries, and scales its budget with
 	// the loop-control work being removed.
 	growth = (trips - 1) * (cost.work + 2)
 	if mode == "size" and growth <= 32 { ret trips }
 	if mode == "balanced" and growth <= 96 { ret trips }
-	if mode == "speed" and len(cost.locals) + cost.depth <= 8 and growth <= 104 and growth <= 16 + trips * 10 { ret trips }
+	if mode == "speed" and len(cost.locals) + cost.depth <= 8 and len(cost.floatLocals) <= 8 and growth <= 104 and growth <= 16 + trips * 10 { ret trips }
 	ret 0
 }
