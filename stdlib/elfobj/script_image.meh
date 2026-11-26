@@ -5,7 +5,11 @@ class scriptLoad
 {
 	kind:int64
 	flags:int64
+	fixedFlags:bool
+	fileHeader:bool
+	programHeaders:bool
 	base:uint64
+	physical:uint64
 	memoryEnd:uint64
 	fileEnd:uint64
 	offset:int64
@@ -20,7 +24,12 @@ fn scriptHeaders(image:scriptImage, script:elfScript, page:uint64) []scriptLoad,
 	for header = script.segments
 	{
 		if named[header.name] != nil { ret nil, 0, objectError("duplicate program header '" + header.name + "'") }
-		load = new scriptLoad(header.kind, header.flags)
+		load = new scriptLoad(header.kind, 0)
+		load.fixedFlags = header.flags >= 0
+		if load.fixedFlags { load.flags = header.flags }
+		else if load.kind == 6 { load.flags = 4 }
+		else if load.kind == 0x6474e551 { load.flags = 6 }
+		load.fileHeader = header.fileHeader; load.programHeaders = header.programHeaders
 		named[header.name] = load; append(loads, load)
 	}
 	previous:scriptLoad = nil
@@ -35,9 +44,12 @@ fn scriptHeaders(image:scriptImage, script:elfScript, page:uint64) []scriptLoad,
 			load = named[output.segment]
 			if load == nil or load.kind != 1 { ret nil, 0, objectError("no PT_LOAD for output section '" + output.name + "'") }
 			if load.found and load != previous { ret nil, 0, objectError("noncontiguous program header '" + output.segment + "'") }
-			if (flags & load.flags) != flags { ret nil, 0, objectError("segment flags do not cover section '" + output.name + "'") }
+			if !load.fixedFlags { load.flags |= flags }
+			else if (flags & load.flags) != flags { ret nil, 0, objectError("segment flags do not cover section '" + output.name + "'") }
 		}
-		else if previous != nil and (output.address & ~(page - 1)) == ((previous.memoryEnd - 1) & ~(page - 1))
+		else if previous != nil and output.address >= previous.memoryEnd and
+			(output.address & ~(page - 1)) == ((previous.memoryEnd - 1) & ~(page - 1)) and
+			output.loadAddress - output.address == previous.physical - previous.base
 		{
 			load = previous; load.flags |= flags
 		}
@@ -46,8 +58,10 @@ fn scriptHeaders(image:scriptImage, script:elfScript, page:uint64) []scriptLoad,
 		{
 			if previous != nil and (output.address & ~(page - 1)) == ((previous.memoryEnd - 1) & ~(page - 1))
 			{ ret nil, 0, objectError("explicit PT_LOAD segments overlap a page; align their section addresses") }
-			load.base = output.address; load.fileEnd = output.address; load.found = true
+			load.base = output.address; load.physical = output.loadAddress; load.fileEnd = output.address; load.found = true
 		}
+		else if output.address < load.memoryEnd or output.loadAddress - output.address != load.physical - load.base
+		{ ret nil, 0, objectError("incompatible run or load addresses in program header for '" + output.name + "'") }
 		load.memoryEnd = output.address + output.size
 		if output.fileSize != 0 { load.fileEnd = output.address + output.fileSize }
 		previous = load
@@ -55,15 +69,37 @@ fn scriptHeaders(image:scriptImage, script:elfScript, page:uint64) []scriptLoad,
 	if len(script.segments) == 0 { append(loads, new scriptLoad(0x6474e551, 6)) }
 	used = new([]scriptLoad)
 	for load = loads { if load.kind != 1 or load.found { append(used, load) } }
-	offset = 64 + 56 * len(used)
+	headerBytes = 64 + 56 * len(used); offset = headerBytes
+	mappedHeaders:scriptLoad = nil
 	for load = used
 	{
 		if load.kind != 1 { continue }
+		if load.fileHeader or load.programHeaders
+		{
+			if mappedHeaders != nil { ret nil, 0, objectError("more than one PT_LOAD maps ELF headers") }
+			if offset != headerBytes { ret nil, 0, objectError("ELF headers must be mapped by the first PT_LOAD") }
+			if load.base < image.headerSize { ret nil, 0, objectError("insufficient address space before first section for ELF headers") }
+			base = (load.base - image.headerSize) & ~(page - 1); delta = load.base - base
+			if delta > load.physical { ret nil, 0, objectError("ELF header load address underflows") }
+			load.base = base; load.physical -= delta
+			load.offset = 0; if !load.fileHeader { load.offset = 64 }
+			load.base += uint64(load.offset); load.physical += uint64(load.offset)
+			mappedHeaders = load
+		}
+		else { load.offset = executableAlign(offset, int64(page)) + int64(load.base & (page - 1)) }
 		span = load.fileEnd - load.base
 		if span > uint64(MaxObjectBytes) { ret nil, 0, objectError("ELF load span exceeds size limit") }
-		load.offset = executableAlign(offset, int64(page)) + int64(load.base & (page - 1))
 		offset = load.offset + int64(span)
 		if offset > MaxObjectBytes { ret nil, 0, objectError("ELF executable exceeds size limit") }
+	}
+	for load = used
+	{
+		if load.kind != 6 { continue }
+		if mappedHeaders == nil or !mappedHeaders.programHeaders { ret nil, 0, objectError("PT_PHDR requires a PT_LOAD with PHDRS") }
+		load.offset = 64
+		delta = uint64(64 - mappedHeaders.offset)
+		load.base = mappedHeaders.base + delta; load.physical = mappedHeaders.physical + delta
+		load.fileEnd = load.base + image.headerSize - 64; load.memoryEnd = load.fileEnd
 	}
 	for output = image.outputs
 	{
@@ -169,20 +205,35 @@ fn scriptMetadata(image:scriptImage, machine:int64, omitLocals:bool, base:int64)
 // script subset. An explicit entry overrides ENTRY; absent both, use _start.
 fn LinkScriptELF(inputs:[]Object, machine:int64, source:string, entry:string, omitLocals:bool) []byte, string, error
 {
-	page = uint64(4096); if machine == MachineARM64 { page = 65536 }
-	ret linkScriptELF(inputs, machine, source, entry, omitLocals, page)
+	script, e = parseELFScript(source); if e != nil { ret nil, "", e }
+	ret linkScriptELF(inputs, machine, script, entry, omitLocals, scriptPageSize(machine))
+}
+
+// LinkScriptELFFile reads the script and its INCLUDE directives from disk.
+fn LinkScriptELFFile(inputs:[]Object, machine:int64, path:string, entry:string, omitLocals:bool) []byte, string, error
+{
+	files = new scriptFiles
+	e = files.read(path, 0); if e != nil { ret nil, "", e }
+	script, e = parseELFScriptTokens(files.tokens); if e != nil { ret nil, "", e }
+	ret linkScriptELF(inputs, machine, script, entry, omitLocals, scriptPageSize(machine))
+}
+
+fn scriptPageSize(machine:int64) uint64
+{
+	if machine == MachineARM64 { ret 65536 }
+	ret 4096
 }
 
 // LinkKernelARM64 links an ARM64 kernel using its four KiB mapping granule.
 fn LinkKernelARM64(inputs:[]Object, source:string, entry:string) []byte, string, error
 {
-	ret linkScriptELF(inputs, MachineARM64, source, entry, false, 4096)
+	script, e = parseELFScript(source); if e != nil { ret nil, "", e }
+	ret linkScriptELF(inputs, MachineARM64, script, entry, false, 4096)
 }
 
-fn linkScriptELF(inputs:[]Object, machine:int64, source:string, entry:string, omitLocals:bool, page:uint64) []byte, string, error
+fn linkScriptELF(inputs:[]Object, machine:int64, script:elfScript, entry:string, omitLocals:bool, page:uint64) []byte, string, error
 {
 	if machine != MachineARM64 and machine != MachineAMD64 { ret nil, "", objectError("unsupported freestanding ELF machine") }
-	script, e = parseELFScript(source); if e != nil { ret nil, "", e }
 	if entry == "" { entry = script.entry }
 	if entry == "" { entry = "_start" }
 	input, definitions, e = mergeClosedELFObjects(inputs, true); if e != nil { ret nil, "", e }
@@ -214,11 +265,17 @@ fn linkScriptELF(inputs:[]Object, machine:int64, source:string, entry:string, om
 	{
 		at = 64 + index * 56
 		put(data, at, 4, uint64(load.kind)); put(data, at + 4, 4, uint64(load.flags))
-		if load.kind != 1 { put(data, at + 48, 8, 16); continue }
+		if load.kind == 0 { continue }
+		if load.kind == 0x6474e551
+		{
+			if image.headerSize == 0 { put(data, at + 48, 8, 16) }
+			continue
+		}
 		put(data, at + 8, 8, uint64(load.offset))
-		put(data, at + 16, 8, load.base); put(data, at + 24, 8, load.base)
+		put(data, at + 16, 8, load.base); put(data, at + 24, 8, load.physical)
 		put(data, at + 32, 8, load.fileEnd - load.base); put(data, at + 40, 8, load.memoryEnd - load.base)
-		put(data, at + 48, 8, page)
+		alignment = page; if load.kind == 6 { alignment = 8 }
+		put(data, at + 48, 8, alignment)
 	}
 	e = scriptCopySections(data, image, machine); if e != nil { ret nil, "", e }
 	ret data, entry, nil

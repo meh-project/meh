@@ -68,8 +68,6 @@ ARM64.
 
 ## Linking
 
-- Implement freestanding ELF `MEMORY`, `INCLUDE` and separate load and run
-  addresses with `AT` and `AT>`. Add program headers used by kernel fixtures.
 - Cover fully static hosted Linux ELF linking, custom entry points and TLS
   relocations from foreign objects. Validate glibc and musl.
 - Support lazy Mach-O library and framework loading.

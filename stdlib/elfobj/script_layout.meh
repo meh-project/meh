@@ -19,6 +19,7 @@ class scriptOutput
 	flags:uint64
 	address:uint64
 	size:uint64
+	loadAddress:uint64
 	fileSize:uint64
 	alignment:int64
 	offset:int64
@@ -32,14 +33,18 @@ class scriptImage
 	scriptAssigned:map[string]bool
 	placements:[]scriptPlacement
 	outputs:[]scriptOutput
+	namedOutputs:map[string]scriptOutput
+	regions:map[string]scriptRegion
 	entry:uint64
 	location:uint64
+	headerSize:uint64
 
 	fn init(input:Object, definitions:map[string]int64)
 	{
 		self.input = input; self.definitions = definitions
 		self.scriptDefined = new(map[string]bool); self.scriptAssigned = new(map[string]bool)
 		self.placements = new([]scriptPlacement); self.outputs = new([]scriptOutput)
+		self.namedOutputs = new(map[string]scriptOutput); self.regions = new(map[string]scriptRegion)
 	}
 }
 
@@ -172,14 +177,17 @@ extend class scriptImage
 		at = (self.location + mask) & ~mask; size = uint64(sectionSize(s))
 		if size > uint64(MaxObjectBytes) or at > ~uint64(0) - size { ret objectError("ELF section extent exceeds limit") }
 		place.address = at; place.output = len(self.outputs) + 1; self.location = at + size
-		output.flags |= s.flags & (Alloc | Write | Exec)
 		if s.type != Nobits and !noload { output.fileSize = self.location - output.address }
 		ret nil
 	}
 
 	fn layout(script:elfScript, root:Symbol) error
 	{
-		names = new(map[string]bool); inherited = ""
+		if len(script.segments) > 0 { self.headerSize = uint64(64 + 56 * len(script.segments)) }
+		e = self.initialiseRegions(script); if e != nil { ret e }
+		inherited = ""; previousRegion:scriptRegion = nil
+		previousLoadRegion:scriptRegion = nil; loadDelta = uint64(0)
+		for header = script.segments { if header.kind == 1 { inherited = header.name; break } }
 		for group = script.sections
 		{
 			if group.name == ""
@@ -190,18 +198,55 @@ extend class scriptImage
 				continue
 			}
 			if group.name == "/DISCARD/" { continue }
-			if names[group.name] { ret objectError("duplicate output section '" + group.name + "'") }
-			names[group.name] = true
+			if self.namedOutputs[group.name] != nil { ret objectError("duplicate output section '" + group.name + "'") }
 			if group.segment != "" { inherited = group.segment }
 			output = new scriptOutput; output.name = group.name; output.segment = inherited
 			for place = self.placements
 			{
-				if place.live and place.group == group and place.section.alignment > output.alignment { output.alignment = place.section.alignment }
+				if !place.live or place.group != group { continue }
+				if place.section.alignment > output.alignment { output.alignment = place.section.alignment }
+				output.flags |= place.section.flags & (Alloc | Write | Exec)
 			}
 			if output.alignment > 28 { ret objectError("unsupported output section alignment") }
 			mask = (uint64(1) << output.alignment) - 1
-			if self.location > ~uint64(0) - mask { ret objectError("output section address overflows") }
-			self.location = (self.location + mask) & ~mask; output.address = self.location
+			region:scriptRegion = nil
+			if group.region != "" or output.flags != 0
+			{
+				region, e = self.outputRegion(script, group, output.flags); if e != nil { ret e }
+			}
+			if group.address != nil
+			{
+				address, e = self.evaluate(group.address, 0, false); if e != nil { ret e }
+				self.location = address
+			}
+			else
+			{
+				if region != nil { self.location = region.cursor }
+				if self.location > ~uint64(0) - mask { ret objectError("output section address overflows") }
+				self.location = (self.location + mask) & ~mask
+			}
+			output.address = self.location
+			loadRegion:scriptRegion = nil
+			if group.loadAddress != nil
+			{
+				address, e = self.evaluate(group.loadAddress, 0, false); if e != nil { ret e }
+				output.loadAddress = address
+			}
+			else if group.loadRegion != ""
+			{
+				loadRegion = self.regions[group.loadRegion]
+				if loadRegion == nil { ret objectError("unknown load memory region '" + group.loadRegion + "'") }
+				cursor = loadRegion.cursor
+				if loadRegion == region { cursor = output.address }
+				if cursor > ~uint64(0) - mask { ret objectError("output section load address overflows") }
+				output.loadAddress = (cursor + mask) & ~mask
+			}
+			else
+			{
+				output.loadAddress = output.address
+				if region == previousRegion and previousLoadRegion == nil { output.loadAddress += loadDelta }
+			}
+			self.namedOutputs[group.name] = output
 			for step = group.steps
 			{
 				if step.kind == "match"
@@ -220,10 +265,14 @@ extend class scriptImage
 			output.size = self.location - output.address
 			if output.size > uint64(MaxObjectBytes) { ret objectError("output section exceeds size limit") }
 			if output.fileSize != 0 { output.fileSize = output.size }
+			if output.loadAddress > ~uint64(0) - output.size { ret objectError("output section load extent overflows") }
+			if region != nil { e = region.reserve(output.address, output.size, output.name); if e != nil { ret e } }
+			if loadRegion != nil { e = loadRegion.reserve(output.loadAddress, output.fileSize, output.name); if e != nil { ret e } }
 			if output.size > 0
 			{
 				if output.flags == 0 { output.flags = Alloc | Write }
 				append(self.outputs, output)
+				previousRegion = region; previousLoadRegion = loadRegion; loadDelta = output.loadAddress - output.address
 			}
 		}
 		for place = self.placements
