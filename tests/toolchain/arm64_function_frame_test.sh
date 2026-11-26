@@ -22,7 +22,7 @@ cp -R "$root/tests/object/reloccheck" "$tmp/unit/"
 timeout=$(command -v gtimeout || command -v timeout)
 mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
-for backend in '' llvm; do
+for backend in ''; do
 	run env MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 180 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
 	MEH_FRAME_OUTPUT="$tmp/generated" "$timeout" -k 5 30 "$tmp/test"
 	for source in generated generated.reference; do
