@@ -6,140 +6,259 @@
 class AMD64ListTuple
 {
 	types:[]compiler.SType
-	offsets:[]int64
-	size:int64
+	children:[]AMD64ListTuple
+	layout:compiler.LibraryTupleLayout
+}
+
+extend class AMD64ScalarModule
+{
+	fn coroutineListTupleLanes(t:compiler.SType) []compiler.SType
+	{
+		if !self.usesSynchronousRuntimeEntries() or t==nil or t.kind!=compiler.TK.Tuple or t.ownership!="" { ret nil }
+		lanes=new([]compiler.SType)
+		for name=compiler.TupleTypeNames(t)
+		{
+			lane=self.analyser.storedTypeFromName(name)
+			if lane.ownership!="" or amd64RuntimeHandleType(lane) { ret nil }
+			if !amd64LeafType(lane) and !self.coroutineLocalBindingType(lane) { ret nil }
+			append(lanes,lane)
+		}
+		if len(lanes)<2 { ret nil }
+		ret lanes
+	}
+
+	fn coroutineListTupleValue(n:syntax.Node,t:compiler.SType) bool
+	{
+		lanes=self.coroutineListTupleLanes(t)
+		if lanes==nil { ret false }
+		if n.kind==syntax.N.Name { ret self.coroutineNamedArgument(n) and self.coroutineSameOwner(self.analyser.scalarExpressionTypes.Type(n),t) }
+		if n.kind==syntax.N.Index { ret self.coroutineSameOwner(self.coroutineListRead(n),t) }
+		if n.kind!=syntax.N.Tuple or len(n.parts)!=len(lanes) { ret false }
+		for index,lane=lanes
+		{
+			if amd64LeafType(lane) { if !self.coroutineScalarNodes(n.parts[index]) { ret false } }
+			else if !self.coroutineBindingInitialiser(n.parts[index],lane) { ret false }
+		}
+		ret true
+	}
+
+	fn coroutineTupleAssignmentLanes(n:syntax.Node) []compiler.SType
+	{
+		if len(n.parts)!=1 { ret nil }
+		value=amd64CoroutineUngroup(n.parts[0])
+		t=self.coroutineListRead(value)
+		if value.kind==syntax.N.Name and self.coroutineNamedArgument(value) { t=self.analyser.scalarExpressionTypes.Type(value) }
+		lanes=self.coroutineListTupleLanes(t)
+		if lanes==nil or len(lanes)!=len(n.extra) { ret nil }
+		for target=n.extra { if target.kind!=syntax.N.Name { ret nil } }
+		ret lanes
+	}
 }
 
 extend class AMD64LeafCode
 {
-	fn listTupleLayout(n:syntax.Node,t:compiler.SType) AMD64ListTuple
+	fn heapTupleType(t:compiler.SType) bool
+	{ ret self.module!=nil and self.module.hostedRuntime and t!=nil and t.kind==compiler.TK.Tuple }
+
+	fn listTupleLayout(n:syntax.Node,t:compiler.SType,active:map[string]bool) AMD64ListTuple
 	{
-		layout=new AMD64ListTuple
+		if t.ownership!="" { self.fail(n,"native tuple values require ordinary ownership"); ret nil }
+		tuple=new AMD64ListTuple
+		parts=new([]compiler.LibraryTupleLayout)
 		for name=compiler.TupleTypeNames(t)
 		{
 			lane=self.module.analyser.storedTypeFromName(name)
-			if lane.ownership!="" or amd64RuntimeHandleType(lane) or (!amd64LeafType(lane) and !self.referenceStringType(lane))
-			{ self.fail(n,"native tuple list elements require flat scalar or string lanes"); ret nil }
-			// Match the LLVM tuple layout: bools are packed bytes and
-			// other supported lanes are naturally aligned words.
-			width=int64(1)
-			if lane.kind!=compiler.TK.Bool { layout.size=(layout.size+7)/8*8; width=8 }
-			append(layout.types,lane); append(layout.offsets,layout.size)
-			layout.size+=width
+			child:AMD64ListTuple=nil; part:compiler.LibraryTupleLayout=nil
+			if lane.ownership!="" or amd64RuntimeHandleType(lane) or (!amd64LeafType(lane) and !self.heapValueType(lane))
+			{ self.fail(n,"native tuple has an unsupported lane type"); ret nil }
+			if self.heapTupleType(lane)
+			{
+				child=self.listTupleLayout(n,lane,active); if child==nil { ret nil }
+				part=child.layout
+			}
+			else if self.listType(lane) { if self.listElementInfo(n,lane,active)==nil { ret nil } }
+			else if self.mapType(lane) { if self.mapShapeInfo(n,lane,active)==nil { ret nil } }
+			else if self.heapClassType(lane) { if self.heapClassGraphInfo(n,lane,active)==nil { ret nil } }
+			else if self.heapRecordType(lane) { if self.valueInfo(n,lane,active)==nil { ret nil } }
+			else if self.pairType(lane) { if self.functionSignature(n,lane)==nil { ret nil } }
+			else if self.setType(lane) { if self.setElement(n,lane)==nil { ret nil } }
+			append(tuple.types,lane); append(tuple.children,child); append(parts,part)
 		}
-		if len(layout.types)<2 { self.fail(n,"native tuple list elements require at least two lanes"); ret nil }
-		layout.size=(layout.size+7)/8*8
-		ret layout
-	}
-
-	fn listTupleLane(op:int64,box:int64,layout:AMD64ListTuple,index:int64)
-	{
-		self.heapTemporary(box,11)
-		width=int64(64); if layout.types[index].kind==compiler.TK.Bool { width=8 }
-		self.rawAccessAt(op,width,true,11,layout.offsets[index])
+		if len(tuple.types)<2 { self.fail(n,"native tuple values require at least two lanes"); ret nil }
+		tuple.layout=new compiler.LibraryTupleLayout(tuple.types)
+		tuple.layout.configure(tuple.types,parts)
+		ret tuple
 	}
 
 	fn listTupleAlloc(n:syntax.Node,layout:AMD64ListTuple) int64
 	{
-		arguments=len(self.operations); self.immediate(7,layout.size)
+		arguments=len(self.operations); self.immediate(7,layout.layout.size)
 		self.heapCall(n,self.heapProvider(n,"rawAlloc"),uint64(1)<<7,arguments)
 		if !self.rawStage(n) { ret 0 }
 		ret self.homeCount+self.depth
 	}
 
+	fn tupleRawFree(n:syntax.Node,box:int64)
+	{
+		arguments=len(self.operations); self.heapTemporary(box,7)
+		self.heapCall(n,self.heapProvider(n,"rawFree"),uint64(1)<<7,arguments)
+	}
+
 	fn listTupleWord(n:syntax.Node,value:syntax.Node,t:compiler.SType)
 	{
-		layout=self.listTupleLayout(n,t); if layout==nil { ret }
 		value=amd64CoroutineUngroup(value)
-		before=self.depth
-		if value.kind==syntax.N.Index and len(value.parts)==2 and self.listType(self.types.Type(value.parts[0]))
+		if value.kind!=syntax.N.Tuple
 		{
-			owner,source=self.listTupleSource(value)
-			if source==0 { ret }
-			self.heapTemporary(source,0); self.copyListTuple(n,t)
-			if !self.rawStage(n) { ret }; copy=self.homeCount+self.depth
-			self.heapTemporary(owner,0); self.listReference(n,self.types.Type(value.parts[0]),true)
-			self.heapTemporary(copy,0)
-			for self.depth>before { self.rawPop(11) }
+			self.expression(value)
+			if !self.heapOwned(value) { self.copyListTuple(n,t) }
 			ret
 		}
-		if value.kind!=syntax.N.Tuple or len(value.parts)!=len(layout.types)
-		{ self.fail(value,"native tuple list element requires a tuple literal or list index"); ret }
-		first=self.homeCount+before+1
+		layout=self.listTupleLayout(n,t,new(map[string]bool)); if layout==nil { ret }
+		if len(value.parts)!=len(layout.types) { self.fail(value,"native tuple literal has the wrong number of lanes"); ret }
+		before=self.depth; slots=new([]int64); protected=self.cancellationSlotsFor(value)
 		for index,part=value.parts
 		{
 			lane=layout.types[index]
-			self.listElementWord(n,part,lane); if !self.rawStage(n) { ret }
+			if self.pairType(lane)
+			{
+				self.functionValueAs(part,lane)
+				if !self.heapOwnedAs(part,lane) { self.functionRetain(n) }
+				if index<len(protected) { self.stageCancellationPair(protected[index]) }
+				if !self.functionStage(n) { ret }; append(slots,self.homeCount+self.depth-1)
+			}
+			else
+			{
+				self.listElementWord(n,part,lane)
+				self.stageCancellationResult(protected,index)
+				if !self.rawStage(n) { ret }; append(slots,self.homeCount+self.depth)
+			}
 		}
 		box=self.listTupleAlloc(n,layout); if box==0 { ret }
-		for index,_=layout.types
+		for index,lane=layout.types
 		{
-			self.heapTemporary(first+index,0); self.listTupleLane(amd64.MOVStore,box,layout,index)
+			offset=layout.layout.offsets[index]; child=layout.children[index]
+			if child!=nil
+			{
+				// Transfer the inline bytes, keeping each managed lane owned
+				// by the outer box as the temporary child shell is freed.
+				cursor=int64(0)
+				for cursor<child.layout.size
+				{
+					width=int64(8); if child.layout.size-cursor>=8 { width=64 }
+					self.heapTemporary(slots[index],11); self.rawAccessAt(amd64.MOVLoad,width,true,11,cursor)
+					self.heapTemporary(box,11); self.rawAccessAt(amd64.MOVStore,width,true,11,offset+cursor)
+					cursor+=width/8
+				}
+				self.tupleRawFree(n,slots[index]); continue
+			}
+			self.heapTemporary(slots[index],0)
+			if self.pairType(lane) { self.heapTemporary(slots[index]+1,2) }
+			self.heapTemporary(box,11); self.recordArgumentMemory(amd64.MOVStore,11,offset,lane)
 		}
+		for slot=protected { self.clearCancellationTemporary(slot) }
 		self.heapTemporary(box,0); for self.depth>before { self.rawPop(11) }
 	}
 
 	fn copyListTuple(n:syntax.Node,t:compiler.SType)
 	{
-		layout=self.listTupleLayout(n,t); if layout==nil { ret }
+		layout=self.listTupleLayout(n,t,new(map[string]bool)); if layout==nil { ret }
+		done=self.label(); self.registers(amd64.TESTReg,0,0); self.branch(amd64.Jcc,4,done)
 		before=self.depth; if !self.rawStage(n) { ret }; source=self.homeCount+self.depth
+		self.copyTupleRegion(n,source,0,layout)
+		for self.depth>before { self.rawPop(11) }; self.mark(done)
+	}
+
+	fn copyTupleRegion(n:syntax.Node,source:int64,offset:int64,layout:AMD64ListTuple)
+	{
 		box=self.listTupleAlloc(n,layout); if box==0 { ret }
+		self.copyTupleFields(n,source,offset,box,0,layout)
+		self.rawPop(0)
+	}
+
+	fn copyTupleFields(n:syntax.Node,source:int64,origin:int64,box:int64,destination:int64,layout:AMD64ListTuple)
+	{
 		for index,lane=layout.types
 		{
-			self.listTupleLane(amd64.MOVLoad,source,layout,index)
-			if self.referenceStringType(lane) { self.heapAcquire(n,lane) }
-			self.listTupleLane(amd64.MOVStore,box,layout,index)
+			offset=layout.layout.offsets[index]; child=layout.children[index]
+			if child!=nil { self.copyTupleFields(n,source,origin+offset,box,destination+offset,child); continue }
+			self.heapTemporary(source,11); self.recordArgumentMemory(amd64.MOVLoad,11,origin+offset,lane)
+			if self.heapValueType(lane) { self.heapAcquire(n,lane) }
+			self.heapTemporary(box,11); self.recordArgumentMemory(amd64.MOVStore,11,destination+offset,lane)
 		}
-		self.heapTemporary(box,0); for self.depth>before { self.rawPop(11) }
 	}
 
 	fn dropListTuple(n:syntax.Node,t:compiler.SType)
 	{
-		layout=self.listTupleLayout(n,t); if layout==nil { ret }
-		if !self.rawStage(n) { ret }; box=self.homeCount+self.depth
-		for index,lane=layout.types
-		{
-			if !self.referenceStringType(lane) { continue }
-			self.listTupleLane(amd64.MOVLoad,box,layout,index); self.heapRelease(n,lane)
-		}
-		arguments=len(self.operations); self.heapTemporary(box,7)
-		self.heapCall(n,self.heapProvider(n,"rawFree"),uint64(1)<<7,arguments); self.rawPop(11)
+		callback=self.listElementRelease(n,t); if callback==nil { ret }
+		arguments=len(self.operations); self.registers(amd64.MOVReg,7,0)
+		self.heapCall(n,callback,uint64(1)<<7,arguments)
 	}
 
-	fn listTupleSource(n:syntax.Node) int64, int64
+	fn tupleTeardown(f:AMD64ScalarFunction,finish:AMD64ScalarFunction)
 	{
-		owner=self.listHold(n.parts[0]); if owner==0 { ret 0,0 }
-		self.expression(n.parts[1]); if !self.rawStage(n) { ret 0,0 }
-		self.listAddress(n,self.types.Type(n.parts[0]),owner,self.homeCount+self.depth)
-		self.listMemory(amd64.MOVLoad,11,0,0)
-		if !self.rawStage(n) { ret 0,0 }
-		ret owner,self.homeCount+self.depth
+		n=f.node; layout=self.listTupleLayout(n,f.heapType,new(map[string]bool)); if layout==nil { ret }
+		self.heapProviderFrame(); done=self.label()
+		self.registers(amd64.TESTReg,7,7); self.branch(amd64.Jcc,4,done)
+		self.registers(amd64.MOVReg,0,7); if !self.rawStage(n) { ret }; box=self.homeCount+self.depth
+		context=self.beginNativeTeardown(n,box,finish)
+		self.dropTupleFields(n,box,0,layout)
+		self.endNativeTeardown(n,context)
+		self.tupleRawFree(n,box); self.rawPop(11); self.mark(done)
+		f.stackBytes=8+8*self.maximumWords; self.finish()
+	}
+
+	fn dropTupleFields(n:syntax.Node,box:int64,base:int64,layout:AMD64ListTuple)
+	{
+		for index,lane=layout.types
+		{
+			offset=base+layout.layout.offsets[index]; child=layout.children[index]
+			if child!=nil { self.dropTupleFields(n,box,offset,child); continue }
+			if !self.heapValueType(lane) { continue }
+			self.heapDetachField(box,offset,lane)
+			self.heapRelease(n,lane)
+		}
 	}
 
 	fn listTupleAssignment(n:syntax.Node) bool
 	{
 		if len(n.parts)!=1 { ret false }
-		value=amd64CoroutineUngroup(n.parts[0])
-		if value.kind!=syntax.N.Index or len(value.parts)!=2 or !self.listType(self.types.Type(value.parts[0])) { ret false }
-		t=self.listElement(value,self.types.Type(value.parts[0])); if t==nil { ret true }
-		if t.kind!=compiler.TK.Tuple { ret false }
-		layout=self.listTupleLayout(value,t); if layout==nil { ret true }
-		if len(layout.types)!=len(n.extra) { self.fail(n,"tuple list assignment requires one destination per lane"); ret true }
+		value=amd64CoroutineUngroup(n.parts[0]); t=self.types.Type(value)
+		indexed=value.kind==syntax.N.Index and len(value.parts)==2 and self.listType(self.types.Type(value.parts[0]))
+		if indexed { t=self.listElement(value,self.types.Type(value.parts[0])); if t==nil { ret true } }
+		if t==nil or t.kind!=compiler.TK.Tuple or (!indexed and value.kind!=syntax.N.Name) { ret false }
+		layout=self.listTupleLayout(value,t,new(map[string]bool)); if layout==nil { ret true }
+		if len(layout.types)!=len(n.extra) { self.fail(n,"tuple assignment requires one destination per lane"); ret true }
 		for target=n.extra { if target.kind!=syntax.N.Name { self.fail(target,"multiple-result targets require names"); ret true } }
-		before=self.depth; owner,box=self.listTupleSource(value); if box==0 { ret true }
-		first=self.homeCount+self.depth+1
-		// Take every lane before publishing any target, since a target
-		// may alias the list or one of its string handles.
+		before=self.depth; self.expression(value); self.heapNilGuard(value)
+		if !self.rawStage(n) { ret true }; box=self.homeCount+self.depth
+		slots=new([]int64); protected=self.cancellationSlotsFor(n)
 		for index,lane=layout.types
 		{
-			self.listTupleLane(amd64.MOVLoad,box,layout,index)
-			if self.referenceStringType(lane) { self.heapAcquire(n,lane) }
-			if !self.rawStage(n) { ret true }
+			offset=layout.layout.offsets[index]; child=layout.children[index]
+			if child!=nil { self.copyTupleRegion(n,box,offset,child) }
+			else
+			{
+				self.heapTemporary(box,11); self.recordArgumentMemory(amd64.MOVLoad,11,offset,lane)
+				if self.heapValueType(lane) { self.heapAcquire(n,lane) }
+			}
+			if self.pairType(lane)
+			{
+				if index<len(protected) { self.stageCancellationPair(protected[index]) }
+				if !self.functionStage(n) { ret true }; append(slots,self.homeCount+self.depth-1)
+			}
+			else
+			{
+				self.stageCancellationResult(protected,index)
+				if !self.rawStage(n) { ret true }; append(slots,self.homeCount+self.depth)
+			}
 		}
-		self.heapTemporary(owner,0); self.listReference(n,self.types.Type(value.parts[0]),true)
+		if self.heapOwned(value) or indexed { self.heapTemporary(box,0); self.dropListTuple(n,t) }
 		for index,target=n.extra
 		{
-			self.heapTemporary(first+index,0); self.multiStore(n,target,layout.types[index])
+			lane=layout.types[index]; self.heapTemporary(slots[index],0)
+			if self.pairType(lane) { self.heapTemporary(slots[index]+1,2) }
+			if index<len(protected) { self.clearCancellationTemporary(protected[index]) }
+			self.multiStore(n,target,lane)
 		}
 		for self.depth>before { self.rawPop(11) }
 		ret true

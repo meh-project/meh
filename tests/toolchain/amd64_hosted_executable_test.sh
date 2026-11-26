@@ -29,7 +29,7 @@ chmod +x "$work/deny/blocked"
 for tool in opt llc llvm-as llvm-link llvm-extract; do ln -s blocked "$work/deny/$tool"; done
 # The selected C driver and target strip tool must also bypass LLVM discovery.
 for tool in clang clang++ llvm-strip llvm-ar opt llc llvm-as llvm-link llvm-extract; do ln -s "$work/deny/blocked" "$work/llvm/bin/$tool"; done
-# Custom runners must forward these values, MEHPROCS and signal exit statuses.
+# Custom runners must forward these values, MEHPROCS, MEH_MEMORY_STATS and signal exit statuses.
 export MEH_LEAK=0 MEH_STACK_SIZE=16384 MEH_ARENA=1
 export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log" MEH_HOSTED_VALUE='from environment'
 target=${AMD64_HOSTED_TARGET:-linux/amd64}
@@ -74,6 +74,26 @@ execute_workers() (
   printf 'workers %s\n' "$MEHPROCS"
  } > "$work/workers-expected"
  execute "$1" 0 "$work/workers-expected" "$work/leak-expected"
+)
+tuple_list_balance() (
+ export MEH_LEAK=1 MEH_MEMORY_STATS=1 MEHPROCS=1
+ capture "$work/tuple-list-cancellation" "$1" "$2"
+ if [ "$result" != 0 ] || [ -s "$work/stdout" ] || ! grep -Fxq -f "$work/leak-expected" "$work/stderr"; then
+  printf 'Tuple list %s/%s exited with status %s\n' "$1" "$2" "$result" >&2
+  cat "$work/stdout" "$work/stderr" >&2
+  exit 1
+ fi
+ awk '/^meh memory stats: / {
+  rows++
+  for (i = 1; i <= NF; i++) {
+   split($i, field, "=")
+   if (field[1] == "raw_allocs") allocations = field[2]
+   if (field[1] == "raw_frees") frees = field[2]
+  }
+ } END {
+  if (rows != 1 || allocations == "" || frees == "") exit 1
+  print allocations - frees
+ }' "$work/stderr"
 )
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$work/leak-expected"
 : > "$work/empty"; printf 'hosted two words å\n' > "$work/expected"
@@ -167,6 +187,18 @@ CASES
  run build "$fixture/tuple_lists/main.meh" "$work/tuple-lists"
  MEH_LEAK=1 execute "$work/tuple-lists" 0 "$work/empty" "$work/leak-expected"
  printf 'PASS native tuple list ownership, indexing, updates and slicing: %s\n' "$pipeline"
+ run build "$fixture/tuple_list_cancellation/main.meh" "$work/tuple-list-cancellation"
+ for mode in resume cancel; do
+  baseline=$(tuple_list_balance plain "$mode")
+  for shape in local literal index nested teardown; do
+   balance=$(tuple_list_balance "$shape" "$mode")
+   if [ "$balance" != "$baseline" ]; then
+    printf 'Tuple list %s/%s has raw allocation balance %s, expected %s\n' "$shape" "$mode" "$balance" "$baseline" >&2
+    exit 1
+   fi
+  done
+ done
+ printf 'PASS native tuple list cancellation and raw allocation balance: %s\n' "$pipeline"
  if ! $darwin; then
   run build "$fixture/interface_map_cancellation/main.meh" "$work/interface-map-cancellation"
   MEH_LEAK=1 execute "$work/interface-map-cancellation" 0 "$work/empty" "$work/leak-expected"
