@@ -21,6 +21,9 @@ class objectPlan
 	symbols:[]int64
 	indices:[]int64
 	symbolNames:[]int64
+	syntheticSymbols:[]Symbol
+	groupNames:[]string
+	sectionBias:int64
 	strings:[]byte
 	names:[]byte
 	firstGlobal:int64
@@ -35,6 +38,7 @@ class objectPlan
 	{
 		self.limit = limit; self.sections = new([]sectionPlan)
 		self.symbols = new([]int64); self.indices = new([]int64); self.symbolNames = new([]int64)
+		self.syntheticSymbols = new([]Symbol); self.groupNames = new([]string)
 		self.strings = new([]byte); self.names = new([]byte)
 		append(self.strings, byte(0)); append(self.names, byte(0))
 	}
@@ -66,6 +70,12 @@ class objectPlan
 		s = new sectionPlan; s.name = self.addString(self.names, name)
 		s.type = kind; s.alignment = alignment; s.size = size; s.source = -1
 		append(self.sections, s); ret s
+	}
+
+	fn addSymbol(symbolIndex:int64, name:string)
+	{
+		append(self.symbols, symbolIndex)
+		append(self.symbolNames, self.addString(self.strings, name))
 	}
 }
 
@@ -114,6 +124,9 @@ fn layout(o:Object, machine:int64, limit:int64) objectPlan, error
 	p = new objectPlan(limit)
 	// Section zero is entirely zero, including alignment and string offset.
 	append(p.sections, new sectionPlan)
+	groups, e = planCOMDAT(p, o); if e != nil { ret nil, e }
+	sectionBias = len(p.sections) - 1
+	p.sectionBias = sectionBias
 	seen = new(map[string]bool)
 	seen[".symtab"] = true; seen[".strtab"] = true; seen[".shstrtab"] = true
 	for index, s = o.sections
@@ -123,8 +136,8 @@ fn layout(o:Object, machine:int64, limit:int64) objectPlan, error
 		{ ret nil, objectError("duplicate/reserved section name") }
 		seen[s.name] = true
 		if s.type != Progbits and s.type != Nobits and s.type != 7 and s.type != InitArray and s.type != 15 and s.type != 16 and (s.type != AMD64Unwind or machine != MachineAMD64) { ret nil, objectError("unsupported section type") }
-		// Link-order/group/compressed sections require metadata absent from this
-		// model. Reject them instead of silently discarding their semantics.
+		// Group membership is supplied by comdat. Link-order and compressed
+		// sections require metadata absent from this model.
 		if (s.flags & uint64(0xac0)) != 0 or (s.flags & uint64(0xffffffff00000000)) != 0 { ret nil, objectError("unsupported section attributes") }
 		if s.type == Nobits and len(s.data) != 0 { ret nil, objectError("NOBITS section has file data") }
 		if s.type != Nobits and s.size != 0 and s.size != len(s.data) { ret nil, objectError("section size disagrees with data") }
@@ -133,21 +146,28 @@ fn layout(o:Object, machine:int64, limit:int64) objectPlan, error
 		err = validateRelocations(o, s, machine); if err != nil { ret nil, err }
 		entry = p.addSection(s.name, s.type, s.alignment, sectionSize(s))
 		entry.flags = s.flags; entry.entrySize = s.entrySize; entry.data = s.data; entry.source = index
+		if s.comdat != ""
+		{
+			group = groups[s.comdat]
+			append(group.members, sectionBias + index + 1)
+			entry.flags |= GroupMember
+		}
 	}
 	for s = o.symbols { err = validateSymbol(o, s); if err != nil { ret nil, err } }
-	for index = 0; index < len(o.symbols); index += 1 { append(p.indices, int64(0)); append(p.symbolNames, int64(0)) }
+	for index = 0; index < len(o.symbols); index += 1 { append(p.indices, int64(0)) }
+	planCOMDATSignatures(p, groups)
 	for local = [true, false]
 	{
 		if !local { p.firstGlobal = len(p.symbols) + 1 }
 		for index, s = o.symbols
 		{
 			if (s.binding == Local) != local { continue }
-			p.indices[index] = len(p.symbols) + 1; append(p.symbols, index)
-			p.symbolNames[index] = p.addString(p.strings, s.name)
+			p.indices[index] = len(p.symbols) + 1
+			p.addSymbol(index, s.name)
 		}
 	}
 	p.symbolTable = len(p.sections)
-	table = p.addSection(".symtab", 2, 3, (len(o.symbols) + 1) * 24)
+	table = p.addSection(".symtab", 2, 3, (len(p.symbols) + 1) * 24)
 	table.link = p.symbolTable + 1; table.info = p.firstGlobal; table.entrySize = 24
 	strings = p.addSection(".strtab", 3, 0, len(p.strings)); strings.data = p.strings
 	for index, s = o.sections
@@ -157,9 +177,17 @@ fn layout(o:Object, machine:int64, limit:int64) objectPlan, error
 		if seen[name] { ret nil, objectError("relocation section name conflicts with input") }; seen[name] = true
 		entry = p.addSection(name, 4, 3, len(s.relocations) * 24)
 		entry.flags = uint64(0x40)
-		entry.link = p.symbolTable; entry.info = index + 1; entry.entrySize = 24; entry.source = index
+		entry.link = p.symbolTable; entry.info = sectionBias + index + 1; entry.entrySize = 24; entry.source = index
+		if s.comdat != ""
+		{
+			group = groups[s.comdat]
+			append(group.members, len(p.sections) - 1)
+			entry.flags |= GroupMember
+		}
 	}
+	finishCOMDAT(p, groups)
 	p.sectionNames = len(p.sections)
+	if p.sectionNames >= 0xff00 { ret nil, objectError("too many ELF output sections") }
 	names = p.addSection(".shstrtab", 3, 0, 0); names.data = p.names; names.size = len(p.names)
 	at = int64(64)
 	for index, entry = p.sections

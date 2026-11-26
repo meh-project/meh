@@ -99,7 +99,9 @@ ldr x0, [x0, _external@TLVPPAGEOFF]'
 		add_case merge-section object metadata '.section .rodata.str1.1,"aMS",@progbits,1
 .asciz "text"'
 		add_case section-group object metadata '.section .text.probe,"axG",@progbits,group_symbol,comdat
-.byte 1'
+.byte 1
+.section .rodata.probe,"aG",@progbits,group_symbol,comdat
+.quad grouped_external'
 		if [ "$architecture" = arm64 ]; then
 			add_case got-relocation object metadata 'adrp x0, :got:external
 ldr x0, [x0, :got_lo12:external]'
