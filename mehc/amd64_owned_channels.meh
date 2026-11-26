@@ -1,5 +1,6 @@
 @mod mehc
 @inc compiler
+@inc strings
 @inc syntax
 
 fn amd64ChannelReceiver(n:syntax.Node,types:compiler.ScalarExpressionTypes) syntax.Node
@@ -13,10 +14,34 @@ fn amd64ChannelReceiver(n:syntax.Node,types:compiler.ScalarExpressionTypes) synt
 
 extend class AMD64ScalarModule
 {
-	fn channelHasStringPayload(n:syntax.Node) bool
+	fn channelManagedPayload(t:compiler.SType) bool
+	{
+		if !self.checkedCallableABI or t==nil or t.ownership!="" { ret false }
+		if t.kind==compiler.TK.Str { ret true }
+		// These lanes use the same single pointer word in channel storage
+		// and in the native frame. Pairs and tuples have an inline channel ABI.
+		ret self.usesSynchronousRuntimeEntries() and t.kind!=compiler.TK.Tuple and
+			(self.coroutineLocalOwnerType(t) or self.coroutinePlainRecord(t))
+	}
+
+	fn managedChannelElement(n:syntax.Node) compiler.SType
 	{
 		t=self.analyser.scalarExpressionTypes.Type(n)
-		ret t!=nil and t.kind==compiler.TK.Chan and t.name=="chan:string"
+		if t==nil or t.kind!=compiler.TK.Chan or !strings.HasPrefix(t.name,"chan:") { ret nil }
+		element=self.analyser.storedTypeFromName(t.name[5:])
+		if self.channelManagedPayload(element) { ret element }
+		ret nil
+	}
+
+	fn coroutineChannelSend(n:syntax.Node) compiler.SType
+	{
+		value:syntax.Node=nil
+		if n.kind==syntax.N.Send and len(n.parts)==2 { value=n.parts[1] }
+		else if n.kind==syntax.N.MemberCall and n.text=="send" and len(n.parts)==1 and len(n.extra)==1 { value=n.extra[0] }
+		if value==nil { ret nil }
+		payload=self.managedChannelElement(n.parts[0])
+		if payload!=nil and self.coroutineOwnerExpression(n.parts[0]) and self.coroutineBindingInitialiser(value,payload) { ret payload }
+		ret nil
 	}
 
 	fn coroutineOwnerInitialiser(n:syntax.Node) bool
@@ -24,7 +49,7 @@ extend class AMD64ScalarModule
 		// An owned receive can park before acquiring a value. After it returns,
 		// its result goes straight into a registered owner home.
 		channel=amd64ChannelReceiver(n,self.analyser.scalarExpressionTypes)
-		if channel!=nil and self.channelHasStringPayload(channel) { ret self.coroutineOwnerExpression(channel) }
+		if channel!=nil and self.managedChannelElement(channel)!=nil { ret self.coroutineOwnerExpression(channel) }
 		ret self.coroutineOwnerExpression(n)
 	}
 }
@@ -33,11 +58,18 @@ extend class AMD64LeafCode
 {
 	fn channelPayloadRelease(n:syntax.Node,t:compiler.SType) int64
 	{
-		if !self.stringType(t) { ret 0 }
-		// Channel callbacks receive the address of a payload word, like map
-		// cleanup and frame cleanup. Use the same checked slot callback.
-		callback=self.mapElementRelease(n,t); if callback==nil { ret 0 }
-		append(self.module.functionRoots,callback.key)
+		if !self.module.channelManagedPayload(t) { ret 0 }
+		key="$channel.element."+t.kind.str()+":"+t.name
+		callback=self.module.functions[key]
+		if callback==nil
+		{
+			sig=new compiler.FnSig; sig.params=[new compiler.SType(compiler.TK.UInt,64,"")]
+			callback=self.scalarProvider(n,key,"channelElementRelease","meh.channel.element."+len(self.module.order).str(),sig)
+			if callback==nil { ret 0 }
+			callback.heapType=t
+			self.module.requireCallableEntry(callback)
+			append(self.module.functionRoots,callback.key)
+		}
 		self.stringAddress(self.module.symbol(callback),0); if !self.rawStage(n) { ret 0 }
 		ret self.homeCount+self.depth
 	}
