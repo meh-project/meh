@@ -19,12 +19,11 @@ ARM64.
   external assemblers and preprocessors denied. Use the built-in `mld`
   linker. Compare bytes and normalised object metadata, then run the runtime
   control on each target.
-- Resolve the guarded corpus failures on all six targets. ARM64 still rejects
-  `division`, `float-arithmetic` and `float-conversion`. AMD64 still rejects
-  `intel-switch`, the AVX cases and `x87`. Follow up the `preprocessor`,
-  `debug-line`, unwind and relocation comparisons on both architectures.
-- Run the linked `runtime-execution` probe on FreeBSD AMD64.
-- Run the pinned GNU assembler 2.45 reference cases on Linux and FreeBSD.
+- Resolve the remaining guarded corpus failures. Preserve Mach-O personality
+  and LSDA unwind data, match Linux AMD64 runtime context encodings and cover
+  the remaining GNU 2.45 AVX and LSE instruction forms. Expand `.S`
+  preprocessing for compiler-rt and FreeBSD sources and support generated
+  Clang and GCC assembly, including its debug directives.
 
 ## v0.81.0 Cortex-A76 acceptance
 

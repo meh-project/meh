@@ -29,6 +29,7 @@ unset MEH_BACKEND
 . "$fixtures/cases.sh"
 . "$fixtures/reference.sh"
 llvm_ar=${ASSEMBLY_AR:-llvm-ar}
+nm=${ASSEMBLY_NM:-llvm-nm}
 objdump=${ASSEMBLY_OBJDUMP:-llvm-objdump}
 readobj=${ASSEMBLY_READOBJ:-llvm-readobj}
 dwarf=${ASSEMBLY_DWARFDUMP:-llvm-dwarfdump}
@@ -125,7 +126,16 @@ run_case()
 	fi
 
 	build_status=pass
-	build "$case_dir/main.meh" --runtime none -o "$case_dir/libprobe.a" > "$case_dir/build.log" 2>&1 || build_status=fail
+	archive="$case_dir/libprobe.a"
+	if [ "$id" = runtime-context ] && [ "$architecture" = amd64 ]; then
+		# The context object has runtime references by design. Compare the
+		# member emitted by the normal static runtime build.
+		printf 'fn main() int64 { ret 0 }\n' > "$case_dir/main.meh"
+		build "$case_dir/main.meh" --runtime full -o "$case_dir/runtime-probe" > "$case_dir/build.log" 2>&1 || build_status=fail
+		archive=$(sed -nE 's|^BUILD .* -> (.*[/]libmeh_runtime\.a): .*|\1|p' "$case_dir/build.log" | head -1)
+	else
+		build "$case_dir/main.meh" --runtime none -o "$archive" > "$case_dir/build.log" 2>&1 || build_status=fail
+	fi
 	if grep -Eq " -c .*$(basename "$source") | $(basename "$source") -o " "$case_dir/build.log"; then
 		report routing external-assembler
 	elif grep -Eq "missing or non-executable tool '[^']*(clang|gcc|cc|as|cpp)(-[0-9]+)?'" "$case_dir/build.log"; then
@@ -151,9 +161,13 @@ run_case()
 			report routing build-failed
 		fi
 	else
-		member=$("$llvm_ar" t "$case_dir/libprobe.a" | awk '/^mehc-lib-native-.*\.o$/ {print; exit}')
+		if [ "$id" = runtime-context ] && [ "$architecture" = amd64 ]; then
+			member=$(runtime_context_member "$archive")
+		else
+			member=$("$llvm_ar" t "$archive" | awk '/^mehc-lib-native-.*\.o$/ {print; exit}')
+		fi
 		if [ -z "$member" ]; then report routing assembly-object-missing; return; fi
-		"$llvm_ar" p "$case_dir/libprobe.a" "$member" > "$case_dir/mehc.o"
+		"$llvm_ar" p "$archive" "$member" > "$case_dir/mehc.o"
 		if snapshot "$case_dir/reference.o" > "$case_dir/reference.normal" &&
 			snapshot "$case_dir/mehc.o" > "$case_dir/mehc.normal" &&
 			test -s "$case_dir/reference.normal" && cmp -s "$case_dir/reference.normal" "$case_dir/mehc.normal"; then
@@ -162,6 +176,19 @@ run_case()
 			case "$comparison" in bytes|instructions) report encoding mismatch ;; *) report object mismatch ;; esac
 		fi
 	fi
+}
+
+runtime_context_member()
+{
+	[ -f "$1" ] || return 0
+	for candidate in $("$llvm_ar" t "$1"); do
+		case "$candidate" in mehc-lib-native-*.o) ;; *) continue ;; esac
+		"$llvm_ar" p "$1" "$candidate" > "$case_dir/context-candidate.o"
+		if "$nm" --defined-only "$case_dir/context-candidate.o" | grep -Eq ' [Tt] _?meh_frame_base$'; then
+			printf '%s\n' "$candidate"
+			return
+		fi
+	done
 }
 
 new_case()
