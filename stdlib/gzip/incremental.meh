@@ -184,6 +184,32 @@ extend class GzipInflateState
 		ret n, e
 	}
 
+	fn syncChunk(buf:[]byte, at:int64, produced:int64, windowItems:uint64, dstItems:uint64, windowPos:int64, windowCount:int64, size:int64)
+	{
+		if produced > 0
+		{
+			if self.finished == false
+			{
+				self.windowPos = gzipSyncWindow(windowItems, dstItems + uint(at), windowPos, produced)
+				if produced >= 32768 { self.windowCount = 32768 }
+				else
+				{
+					wc = windowCount + produced
+					if wc > 32768 { wc = 32768 }
+					self.windowCount = wc
+				}
+			}
+			self.size = size + produced
+			self.crc = gzipCrcUpdate(buf, at, produced, self.crc)
+		}
+		else
+		{
+			self.windowPos = windowPos
+			self.windowCount = windowCount
+			self.size = size
+		}
+	}
+
 	fn readIntoCore(buf:[]byte, at:int64, amount:int64) int64, error
 	{
 		if self.err != nil
@@ -202,10 +228,18 @@ extend class GzipInflateState
 		dbaseItems = rawLoadPtr(rawAddr(self.dbase), 24)
 		dextraItems = rawLoadPtr(rawAddr(self.dextra), 24)
 		braddr = rawAddr(self.br.core)
-		litaddr:uint64 = 0
-		distaddr:uint64 = 0
-		if self.lit != nil { litaddr = rawAddr(self.lit.core) }
-		if self.dist != nil { distaddr = rawAddr(self.dist.core) }
+		litItems:uint64 = 0
+		distItems:uint64 = 0
+		if self.lit != nil
+		{
+			t = rawLoadPtr(rawAddr(self.lit.core), 24)
+			if t != 0 { litItems = rawLoadPtr(t, 24) }
+		}
+		if self.dist != nil
+		{
+			t = rawLoadPtr(rawAddr(self.dist.core), 24)
+			if t != 0 { distItems = rawLoadPtr(t, 24) }
+		}
 		windowPos = self.windowPos
 		windowCount = self.windowCount
 		size = self.size
@@ -213,32 +247,33 @@ extend class GzipInflateState
 		{
 			if self.matchRemaining > 0
 			{
-				if self.matchDistance > windowCount
+				distance = self.matchDistance
+				if distance > windowCount + produced
 				{
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
 					self.err = error("gzip: distance exceeds output")
 					ret produced, self.err
 				}
 				take = self.matchRemaining
 				if take > amount - produced { take = amount - produced }
-				distance = self.matchDistance
-				copyDst = dstItems + uint(at + produced)
-				if distance < 8 and take >= 32
+				if distance <= produced
 				{
-					gzipInflateShortMatch(windowItems, copyDst, windowPos, take, distance)
-					windowPos = (windowPos + take) & 32767
+					deflate.InflateCopyMatch(dstItems, at + produced, take, distance)
 				}
-				else { windowPos = gzipInflateMatch(windowItems, copyDst, windowPos, take, distance) }
-				if windowCount < 32768
+				else
 				{
-					windowCount += take
-					if windowCount > 32768 { windowCount = 32768 }
+					missing = distance - produced
+					fromWindow = take
+					if fromWindow > missing { fromWindow = missing }
+					sourcePos = (windowPos - missing + 32768) & 32767
+					gzipCopyFromWindow(windowItems, dstItems + uint(at + produced), sourcePos, fromWindow)
+					if fromWindow < take
+					{
+						deflate.InflateCopyMatch(dstItems, at + produced + fromWindow, take - fromWindow, distance)
+					}
 				}
 				self.matchRemaining = self.matchRemaining - take
-				size += take
 				produced += take
-				self.windowPos = windowPos
-				self.windowCount = windowCount
-				self.size = size
 				continue
 			}
 			if self.blockActive == false
@@ -246,11 +281,22 @@ extend class GzipInflateState
 				e = self.beginBlock()
 				if e != nil
 				{
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
 					self.err = e
 					ret produced, e
 				}
-				if self.lit != nil { litaddr = rawAddr(self.lit.core) }
-				if self.dist != nil { distaddr = rawAddr(self.dist.core) }
+				litItems = 0
+				distItems = 0
+				if self.lit != nil
+				{
+					t = rawLoadPtr(rawAddr(self.lit.core), 24)
+					if t != 0 { litItems = rawLoadPtr(t, 24) }
+				}
+				if self.dist != nil
+				{
+					t = rawLoadPtr(rawAddr(self.dist.core), 24)
+					if t != 0 { distItems = rawLoadPtr(t, 24) }
+				}
 			}
 			if self.blockType == 0
 			{
@@ -266,16 +312,13 @@ extend class GzipInflateState
 				if self.br.core.nbits >= 8
 				{
 					b, e = self.br.core.byte()
-					if e != nil { self.err = e; ret produced, e }
+					if e != nil
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = e
+						ret produced, e
+					}
 					rawStore8(dstItems, at + produced, b)
-					rawStore8(windowItems, windowPos, b)
-					windowPos += 1
-					if windowPos == 32768 { windowPos = 0 }
-					if windowCount < 32768 { windowCount += 1 }
-					size += 1
-					self.windowPos = windowPos
-					self.windowCount = windowCount
-					self.size = size
 					self.storedRemaining -= 1
 					produced += 1
 					continue
@@ -283,6 +326,7 @@ extend class GzipInflateState
 				if self.br.core.hasByte() == false
 				{
 					if self.br.core.err == nil { self.br.core.err = error("gzip: unexpected blockEnd of input") }
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
 					self.err = self.br.core.err
 					ret produced, self.err
 				}
@@ -290,136 +334,252 @@ extend class GzipInflateState
 				take = self.storedRemaining
 				if take > amount - produced { take = amount - produced }
 				if take > available { take = available }
-				copySrc = rawLoadPtr(rawAddr(self.br.core.data), 24)
-				copySrc = copySrc + uint(self.br.core.pos)
-				copyDst = dstItems + uint(at + produced)
-				windowPos = gzipInflateStored(windowItems, copyDst, copySrc, windowPos, take)
-				if windowCount < 32768
-				{
-					windowCount += take
-					if windowCount > 32768 { windowCount = 32768 }
-				}
-				size += take
-				self.windowPos = windowPos
-				self.windowCount = windowCount
-				self.size = size
+				copySrc = rawLoadPtr(rawAddr(self.br.core.data), 24) + uint(self.br.core.pos)
+				gzipCopyLinear(dstItems + uint(at + produced), copySrc, take)
 				self.br.core.pos = self.br.core.pos + take
 				self.storedRemaining = self.storedRemaining - take
 				produced += take
 				continue
 			}
-			sym = deflate.HuffmanDecodeFast(litaddr, braddr)
-			if sym == -2 { sym = self.lit.core.decode(self.br.core) }
-			if self.br.core.err != nil
+			// Hot Huffman decode loop with register-cached bit buffer.
+			acc = uint(rawLoad64(braddr, 24))
+			nbits = rawLoad64(braddr, 32)
+			pos = rawLoad64(braddr, 16)
+			data = rawLoadPtr(braddr, 8)
+			dataItems = rawLoadPtr(data, 24)
+			dataLength = rawLoad64(data, 8)
+			for produced < amount
 			{
-				self.err = self.br.core.err
-				ret produced, self.err
-			}
-			if sym < 0
-			{
-				self.err = self.lit.core.err
-				ret produced, self.err
-			}
-			if sym < 256
-			{
-				rawStore8(dstItems, at + produced, sym)
-				rawStore8(windowItems, windowPos, sym)
-				windowPos = (windowPos + 1) & 32767
-				if windowCount < 32768 { windowCount = windowCount + 1 }
-				size = size + 1
-				produced += 1
-				continue
-			}
-			if sym == 256
-			{
-				self.blockActive = false
-				if self.blockFinal != 0
+				if nbits <= 24 and pos + 4 <= dataLength
 				{
-					self.finished = true
+					acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+					pos += 4
+					nbits += 32
 				}
-				continue
+				sym:int64 = -2
+				if litItems != 0
+				{
+					entry = rawLoad16(litItems, int(acc & uint(0x1FF)) * 2)
+					n = entry & 15
+					if n != 0 and n <= nbits
+					{
+						acc = acc >> uint(n)
+						nbits -= n
+						sym = (entry >> 4) - 1
+					}
+				}
+				if sym == -2
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					if litItems != 0 { sym = deflate.HuffmanDecodeLong(litItems, braddr) }
+					if sym == -2 { sym = self.lit.core.decode(self.br.core) }
+					if self.br.core.err != nil
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = self.br.core.err
+						ret produced, self.err
+					}
+					if sym < 0
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = self.lit.core.err
+						ret produced, self.err
+					}
+					acc = uint(rawLoad64(braddr, 24))
+					nbits = rawLoad64(braddr, 32)
+					pos = rawLoad64(braddr, 16)
+					data = rawLoadPtr(braddr, 8)
+					dataItems = rawLoadPtr(data, 24)
+					dataLength = rawLoad64(data, 8)
+				}
+				if sym < 256
+				{
+					rawStore8(dstItems, at + produced, sym)
+					produced += 1
+					continue
+				}
+				if sym == 256
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					self.blockActive = false
+					if self.blockFinal != 0
+					{
+						self.finished = true
+					}
+					break
+				}
+				if sym > 285
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+					self.err = error("gzip: invalid length code")
+					ret produced, self.err
+				}
+				lc = sym - 257
+				extraBits = rawLoad64(lextraItems, lc * 8)
+				extra:int64 = 0
+				if extraBits > 0
+				{
+					if nbits >= extraBits
+					{
+						extra = int(acc) & ((1 << extraBits) - 1)
+						acc = acc >> uint(extraBits)
+						nbits -= extraBits
+					}
+					else
+					{
+						rawStore64(braddr, 16, pos)
+						rawStore64(braddr, 24, int(acc))
+						rawStore64(braddr, 32, nbits)
+						extra = self.br.core.bits(extraBits)
+						if self.br.core.err != nil
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = self.br.core.err
+							ret produced, self.err
+						}
+						acc = uint(rawLoad64(braddr, 24))
+						nbits = rawLoad64(braddr, 32)
+						pos = rawLoad64(braddr, 16)
+						data = rawLoadPtr(braddr, 8)
+						dataItems = rawLoadPtr(data, 24)
+						dataLength = rawLoad64(data, 8)
+					}
+				}
+				length = rawLoad64(lbaseItems, lc * 8) + extra
+				if nbits <= 24 and pos + 4 <= dataLength
+				{
+					acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+					pos += 4
+					nbits += 32
+				}
+				d:int64 = -2
+				if distItems != 0
+				{
+					entry = rawLoad16(distItems, int(acc & uint(0x1FF)) * 2)
+					n = entry & 15
+					if n != 0 and n <= nbits
+					{
+						acc = acc >> uint(n)
+						nbits -= n
+						d = (entry >> 4) - 1
+					}
+				}
+				if d == -2
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					if distItems != 0 { d = deflate.HuffmanDecodeLong(distItems, braddr) }
+					if d == -2 { d = self.dist.core.decode(self.br.core) }
+					if self.br.core.err != nil
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = self.br.core.err
+						ret produced, self.err
+					}
+					if d < 0
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = self.dist.core.err
+						ret produced, self.err
+					}
+					acc = uint(rawLoad64(braddr, 24))
+					nbits = rawLoad64(braddr, 32)
+					pos = rawLoad64(braddr, 16)
+					data = rawLoadPtr(braddr, 8)
+					dataItems = rawLoadPtr(data, 24)
+					dataLength = rawLoad64(data, 8)
+				}
+				if d > 29
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+					self.err = error("gzip: invalid distance code")
+					ret produced, self.err
+				}
+				extraBits = rawLoad64(dextraItems, d * 8)
+				extra = 0
+				if extraBits > 0
+				{
+					if nbits >= extraBits
+					{
+						extra = int(acc) & ((1 << extraBits) - 1)
+						acc = acc >> uint(extraBits)
+						nbits -= extraBits
+					}
+					else
+					{
+						rawStore64(braddr, 16, pos)
+						rawStore64(braddr, 24, int(acc))
+						rawStore64(braddr, 32, nbits)
+						extra = self.br.core.bits(extraBits)
+						if self.br.core.err != nil
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = self.br.core.err
+							ret produced, self.err
+						}
+						acc = uint(rawLoad64(braddr, 24))
+						nbits = rawLoad64(braddr, 32)
+						pos = rawLoad64(braddr, 16)
+						data = rawLoadPtr(braddr, 8)
+						dataItems = rawLoadPtr(data, 24)
+						dataLength = rawLoad64(data, 8)
+					}
+				}
+				distance = rawLoad64(dbaseItems, d * 8) + extra
+				if distance > windowCount + produced
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+					self.err = error("gzip: distance exceeds output")
+					ret produced, self.err
+				}
+				take = length
+				if take > amount - produced { take = amount - produced }
+				if distance <= produced
+				{
+					deflate.InflateCopyMatch(dstItems, at + produced, take, distance)
+				}
+				else
+				{
+					missing = distance - produced
+					fromWindow = take
+					if fromWindow > missing { fromWindow = missing }
+					sourcePos = (windowPos - missing + 32768) & 32767
+					gzipCopyFromWindow(windowItems, dstItems + uint(at + produced), sourcePos, fromWindow)
+					if fromWindow < take
+					{
+						deflate.InflateCopyMatch(dstItems, at + produced + fromWindow, take - fromWindow, distance)
+					}
+				}
+				produced += take
+				if take < length
+				{
+					self.matchDistance = distance
+					self.matchRemaining = length - take
+					break
+				}
 			}
-			if sym > 285
+			if self.blockActive
 			{
-				self.err = error("gzip: invalid length code")
-				ret produced, self.err
-			}
-			lc = sym - 257
-			extraBits = rawLoad64(lextraItems, lc * 8)
-			extra = deflate.InflateBitsFast(braddr, extraBits)
-			if extra < 0 { extra = self.br.core.bits(extraBits) }
-			length = rawLoad64(lbaseItems, lc * 8) + extra
-			if self.br.core.err != nil
-			{
-				self.err = self.br.core.err
-				ret produced, self.err
-			}
-			d = deflate.HuffmanDecodeFast(distaddr, braddr)
-			if d == -2 { d = self.dist.core.decode(self.br.core) }
-			if self.br.core.err != nil
-			{
-				self.err = self.br.core.err
-				ret produced, self.err
-			}
-			if d < 0
-			{
-				self.err = self.dist.core.err
-				ret produced, self.err
-			}
-			if d > 29
-			{
-				self.err = error("gzip: invalid distance code")
-				ret produced, self.err
-			}
-			extraBits = rawLoad64(dextraItems, d * 8)
-			extra = deflate.InflateBitsFast(braddr, extraBits)
-			if extra < 0 { extra = self.br.core.bits(extraBits) }
-			distance = rawLoad64(dbaseItems, d * 8) + extra
-			if self.br.core.err != nil
-			{
-				self.err = self.br.core.err
-				ret produced, self.err
-			}
-			if distance > windowCount
-			{
-				self.err = error("gzip: distance exceeds output")
-				ret produced, self.err
-			}
-			take = length
-			if take > amount - produced { take = amount - produced }
-			copyDst = dstItems + uint(at + produced)
-			if distance < 8 and take >= 32
-			{
-				gzipInflateShortMatch(windowItems, copyDst, windowPos, take, distance)
-				windowPos = (windowPos + take) & 32767
-			}
-			else { windowPos = gzipInflateMatch(windowItems, copyDst, windowPos, take, distance) }
-			if windowCount < 32768
-			{
-				windowCount += take
-				if windowCount > 32768 { windowCount = 32768 }
-			}
-			size += take
-			produced += take
-			if take < length
-			{
-				self.matchDistance = distance
-				self.matchRemaining = length - take
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
 			}
 		}
-		if produced > 0
-		{
-			self.windowPos = windowPos
-			self.windowCount = windowCount
-			self.size = size
-			self.crc = gzipCrcUpdate(buf, at, produced, self.crc)
-		}
-		else
-		{
-			self.windowPos = windowPos
-			self.windowCount = windowCount
-			self.size = size
-		}
+		self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
 		ret produced, nil
 	}
 
