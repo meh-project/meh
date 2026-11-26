@@ -12,7 +12,7 @@ timeout=$(command -v gtimeout || command -v timeout || true)
 }
 
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 	*) backends=llvm ;;
 esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)

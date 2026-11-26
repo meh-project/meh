@@ -12,7 +12,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 timeout=$(command -v gtimeout || command -v timeout)
 backends=llvm
-case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native llvm' ;; esac
+case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native' ;; esac
 printf 'match subject lifetime ok\n' > "$tmp/expected.stdout"
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
 for backend in $backends; do

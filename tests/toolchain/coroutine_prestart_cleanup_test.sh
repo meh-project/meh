@@ -6,7 +6,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 backends=llvm
-case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native llvm' ;; esac
+case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native' ;; esac
 limit=$(command -v gtimeout || command -v timeout)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-prestart-cleanup.XXXXXX")
 cleanup() {

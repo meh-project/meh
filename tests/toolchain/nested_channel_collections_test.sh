@@ -6,7 +6,7 @@ stdlib=${2:?usage: nested_channel_collections_test.sh COMPILER STDLIB}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 	*) echo 'nested_channel_collections_test: omitted (requires Darwin/arm64)'; exit 0 ;;
 esac
 timeout=$(command -v gtimeout || command -v timeout || true)

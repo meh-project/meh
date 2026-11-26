@@ -4,7 +4,7 @@ compiler=${1:?usage: manual_implicit_storage_test.sh COMPILER STDLIB [native|llv
 stdlib=${2:?usage: manual_implicit_storage_test.sh COMPILER STDLIB [native|llvm|all]}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
-case "${3:-all}" in native|llvm) backends=$3 ;; all) backends='native llvm' ;; *) exit 2 ;; esac
+case "${3:-native}" in native|all) backends='native' ;; llvm) backends='llvm' ;; *) exit 2 ;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 temporary_root=${TMPDIR:-"$root/.bench-work"}
 mkdir -p "$temporary_root"

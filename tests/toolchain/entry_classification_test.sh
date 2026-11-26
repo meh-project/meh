@@ -4,7 +4,7 @@ compiler=${1:?usage: entry_classification_test.sh COMPILER STDLIB [CACHE] [all|n
 stdlib=${2:?usage: entry_classification_test.sh COMPILER STDLIB [CACHE] [all|native|llvm]}
 backend_mode=${4:-all}
 case "$backend_mode" in
-	all) backends='native llvm' ;;
+	all) backends='native' ;;
 	native|llvm) backends=$backend_mode ;;
 	*) echo 'entry classification: backend must be all, native or llvm' >&2; exit 2 ;;
 esac

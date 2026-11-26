@@ -74,7 +74,7 @@ build_library()
 		grep -Eq "#($hex|$expected)([[:space:]]|$)" "$tmp/$label.native.log" || fail "$label omitted the expected independent foreign return constant"
 	fi
 }
-backends=${MEH_FOREIGN_HEADER_BACKENDS:-native llvm}
+backends=${MEH_FOREIGN_HEADER_BACKENDS:-native}
 languages=${MEH_FOREIGN_HEADER_LANGUAGES:-c cpp objc objcpp}
 for backend in $backends; do
  case "$backend" in

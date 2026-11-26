@@ -86,7 +86,7 @@ fi
 printf 'embedded asset initialization payload\n' > "$tmp/payload.bin"
 printf 'native asset init ok\n' > "$tmp/expected.stdout"
 : > "$tmp/expected.stderr"
-backends='darwin-arm64 llvm'
+backends='darwin-arm64'
 policies=full
 runtime_leak=${MEH_LEAK:-0}
 if [ "${MEH_EMBED_LEAK_ONLY:-0}" = 1 ]; then

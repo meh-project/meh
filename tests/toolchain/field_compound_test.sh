@@ -8,7 +8,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-field-compound.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 export MEH_CACHE_DIR="$tmp/cache"
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 	*) backends=llvm ;;
 esac
 

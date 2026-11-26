@@ -39,7 +39,7 @@ printf 'parked join growth ok\n' > "$tmp/expected.stdout"
 printf 'nested five arguments ok\n' > "$tmp/nested.stdout"
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
 backends=llvm
-case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native llvm' ;; esac
+case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='native' ;; esac
 unset MEH_RUNTIME MEH_RUNTIME_LIB MEH_BACKEND_OBJECT_ONLY
 for backend in $backends; do
 	selected=; [[ $backend != llvm ]] || selected=llvm

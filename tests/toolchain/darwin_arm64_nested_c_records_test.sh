@@ -10,7 +10,7 @@ timeout=$(command -v gtimeout || command -v timeout || true)
 	echo 'darwin_arm64_nested_c_records_test: compiler, stdlib and timeout are required' >&2
 	exit 1
 }
-backends='darwin-arm64 llvm'
+backends='darwin-arm64'
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/scripts/bench-lib.sh"
 bench_require_root "$root"

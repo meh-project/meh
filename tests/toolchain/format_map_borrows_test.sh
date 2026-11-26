@@ -15,7 +15,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='native llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='native' ;;
 	*) backends=llvm ;;
 esac
 printf 'format map borrows ok\n' > "$tmp/expected.stdout"

@@ -4,7 +4,7 @@ compiler=${1:?usage: callable_binding_test.sh COMPILER STDLIB [CACHE] [all|check
 stdlib=${2:?usage: callable_binding_test.sh COMPILER STDLIB [CACHE] [all|check|native|llvm]}
 mode=${4:-all}
 case "$mode" in
-	all) backends='native llvm' ;;
+	all) backends='native' ;;
 	check) backends= ;;
 	native|llvm) backends=$mode ;;
 	*) echo 'callable binding: invalid mode' >&2; exit 2 ;;

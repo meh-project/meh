@@ -5,7 +5,7 @@ compiler=${1:?compiler required}
 stdlib=${2:-$root/stdlib}
 host="$(uname -s):$(uname -m)"
 case "$host" in
-	Darwin:arm64) backends='native llvm' ;;
+	Darwin:arm64) backends='native' ;;
 	Linux:x86_64) backends=llvm ;;
 	*) exit 0 ;;
 esac

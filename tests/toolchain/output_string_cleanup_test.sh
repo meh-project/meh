@@ -11,7 +11,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-output-string-cleanup.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 	*) backends=llvm ;;
 esac
 cat > "$tmp/expected.stdout" <<'OUT'

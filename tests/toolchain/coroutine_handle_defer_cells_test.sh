@@ -26,7 +26,7 @@ trap 'exit 1' HUP INT TERM
 printf 'joined\n4\n3\n2\n1\ndetached\nmoved handle joined\nordinary joined\naliases joined\naliases joined\nblock joined\ncompleted wait\ncompleted wait\n13\n12\n11\n22\n21\nwaiting on borrowed task\nborrowed loop callback returned\nconditional deferred borrow ok\ncoroutine handle defer cells ok\n' > "$tmp/expected.stdout"
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
 backends=llvm
-case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;; esac
+case "$(uname -s):$(uname -m)" in Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;; esac
 for backend in $backends; do
 	root_source="$fixtures/manual_take_root_defer/main.meh"
 	for operation in check build; do

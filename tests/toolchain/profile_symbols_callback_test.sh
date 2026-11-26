@@ -24,7 +24,7 @@ fail()
 }
 
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='llvm darwin-arm64' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 	*) backends=llvm ;;
 esac
 

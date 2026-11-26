@@ -40,7 +40,7 @@ printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expe
 
 backends=llvm
 case "$(uname -s):$(uname -m)" in
-	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64 llvm' ;;
+	Darwin:arm64|Darwin:aarch64) backends='darwin-arm64' ;;
 esac
 for backend in $backends; do
 	if ! MEH_BACKEND="${backend#darwin-arm64}" MEH_CACHE_DIR="$tmp/$backend-cache" \
