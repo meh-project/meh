@@ -67,7 +67,7 @@ if [ "$rc" != 42 ]; then
 	printf 'Shared ownership control exited %s, expected 42\n' "$rc" >&2
 	exit 1
 fi
-grep -Fx 'native provider released all three tickets' "$work/stdout"
+grep -Fx 'native provider released all five tickets' "$work/stdout"
 grep -Fx 'meh leak report: 0 object(s) never freed (0 bytes total)' "$work/stderr"
 # Keep the dependency without calling it, so the runtime cohort check must
 # reject the link independently of the managed-call checks.

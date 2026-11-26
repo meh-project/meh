@@ -59,8 +59,6 @@ ARM64.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
-- Verify cleanup of heap-owned and frame-backed results during cancellation
-  across AMD64 shared-provider boundaries.
 - Complete frozen-seed promotion on Linux AMD64 musl. The emulated seed reached
   LLVM IR generation for the live compiler before the one-hour timeout.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.

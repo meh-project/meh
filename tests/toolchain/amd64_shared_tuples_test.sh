@@ -31,8 +31,9 @@ library="$work/libresults.$suffix"
 build "$work/provider" "$library"
 "$compiler" lib abi "$library" | ruby -rjson -e '
 	abi = JSON.parse(STDIN.read)
-	abort "missing checked tuple entries" unless abi.fetch("functions").size == 3 &&
-		abi.fetch("functions").all? { |entry| entry.fetch("nativeSymbol") == entry.fetch("abiSymbol") + ".amd64" }
+	tuples = abi.fetch("functions").select { |entry| entry.fetch("results").size > 1 }
+	abort "missing checked tuple entries" unless tuples.size == 4 &&
+		tuples.all? { |entry| entry.fetch("nativeSymbol") == entry.fetch("abiSymbol") + ".amd64" }
 '
 build "$work/app/main.meh" "$work/consumer"
 test -f "$work/libmeh_runtime_full.$suffix"
