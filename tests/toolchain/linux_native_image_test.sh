@@ -45,3 +45,15 @@ else "$work/programme" || result=$?
 fi
 test "$result" -eq 42
 printf 'Linux %s executable with initialised data and zero-fill passed\n' "$target"
+
+if [ -n "${LINUX_HOSTED_TEST_SYSROOT:-}" ]; then
+	MEH_CACHE_DIR="$work/cache" \
+		"$compiler" build "$root/tests/toolchain/fixtures/linux_local_exec_tls/main.meh" \
+		--stdlib "$root/stdlib" --target "$target" --sysroot "$LINUX_HOSTED_TEST_SYSROOT" \
+		--cc "${LINUX_HOSTED_TEST_CC:-clang}" --runtime full --static-runtime --static-stdlib \
+		--linker mld -o "$work/tls-programme"
+	if [ -n "$runner" ]; then "$runner" "$work/tls-programme"
+	else "$work/tls-programme"
+	fi
+	printf 'Linux %s foreign local-exec TLS and thread isolation passed\n' "$target"
+fi

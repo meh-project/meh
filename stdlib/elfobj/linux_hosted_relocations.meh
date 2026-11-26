@@ -8,6 +8,7 @@ const hostedTLS:int64 = 3
 const hostedRelative:int64 = 4
 const hostedSymbol:int64 = 5
 const hostedTLSOffset:int64 = 6
+const hostedThreadOffset:int64 = 7
 
 class linuxHostedPatch
 {
@@ -63,6 +64,7 @@ fn hostedRelocationMode(machine:int64, kind:int64) int64
 			case AMD64PLT32: ret hostedPLT
 			case AMD64GOTTPOFF: ret hostedTLS
 			case AMD64DTPOFF32, AMD64DTPOFF64: ret hostedTLSOffset
+			case AMD64TPOFF32, AMD64TPOFF64: ret hostedThreadOffset
 		}
 	}
 	else
@@ -73,6 +75,7 @@ fn hostedRelocationMode(machine:int64, kind:int64) int64
 			case ARM64Call26, ARM64Jump26: ret hostedPLT
 			case ARM64TLSIEADRGOTTPRELPage, ARM64TLSIELD64GOTTPRELLo12: ret hostedTLS
 			case ARM64TLSDESCADRPage, ARM64TLSDESCLD64Lo12, ARM64TLSDESCAddLo12, ARM64TLSDESCCall: ret hostedTLSOffset
+			case ARM64TLSLEAddTPRELHi12, ARM64TLSLEAddTPRELLo12, ARM64TLSLEAddTPRELLo12Checked: ret hostedThreadOffset
 		}
 	}
 	ret hostedDirect
@@ -282,6 +285,17 @@ extend class linuxHostedLink
 			{ ret objectError("unsupported hosted TLS model for '" + d.name + "'") }
 			kind = AMD64Abs32S; if r.type == AMD64DTPOFF64 { kind = AMD64Abs64 }
 		}
+		else if mode == hostedThreadOffset
+		{
+			if !self.request.linux or self.request.interpreter == "" or d.unit == nil or !hostedSymbolTLS(d) or
+				d.symbol.section <= 0 or d.symbol.section > len(d.unit.sections) or
+				(d.unit.sections[d.symbol.section - 1].source.flags & TLS) == 0
+			{ ret objectError("local-exec TLS requires an executable TLS definition for '" + d.name + "'") }
+			if machine == MachineAMD64
+			{
+				kind = AMD64Abs32S; if r.type == AMD64TPOFF64 { kind = AMD64Abs64 }
+			}
+		}
 		else if kind == hostedDynType(machine, AMD64Abs64, ARM64Abs64) and d.symbol.section != Absolute
 		{
 			if (section.source.flags & Write) == 0 { ret objectError("absolute relocation would require a text relocation for '" + d.name + "'") }
@@ -345,11 +359,40 @@ extend class linuxHostedLink
 					address, e = hostedSymbolAddress(d); if e != nil { ret e }
 					value = address
 					if p.mode == hostedTLSOffset { value -= self.tlsAddress }
+					else if p.mode == hostedThreadOffset
+					{
+						value -= self.tlsAddress
+						// The aligned TLS image follows the two-word AArch64 TCB.
+						// On x86_64 the aligned TLS image precedes the thread pointer.
+						if self.request.machine == MachineAMD64 { value -= executableAlign(self.tlsSize, self.tlsAlign) }
+						else { value += executableAlign(16, self.tlsAlign) }
+					}
 				}
 			}
-			e = patchLinuxImage(output, at, uint64(at), self.request.machine, p.kind, uint64(value), p.relocation.addend)
+			e:error = nil
+			if p.mode == hostedThreadOffset and self.request.machine == MachineARM64
+			{ e = patchHostedARM64ThreadOffset(output, at, p.kind, uint64(value) + uint64(p.relocation.addend)) }
+			else { e = patchLinuxImage(output, at, uint64(at), self.request.machine, p.kind, uint64(value), p.relocation.addend) }
 			if e != nil { ret error(p.section.owner.path + ": " + d.name + ": " + e.str()) }
 		}
 		ret nil
 	}
+}
+
+fn patchHostedARM64ThreadOffset(output:[]byte, offset:int64, kind:int64, value:uint64) error
+{
+	expected = uint32(0x11000000)
+	if kind == ARM64TLSLEAddTPRELHi12
+	{
+		if value >= 1 << 24 { ret objectError("AArch64 local-exec TLS offset exceeds 24 bits") }
+		value >>= 12; expected |= uint32(1 << 22)
+	}
+	else if kind == ARM64TLSLEAddTPRELLo12Checked and value >= 1 << 12
+	{ ret objectError("AArch64 local-exec TLS offset exceeds 12 bits") }
+	word = uint32(0)
+	for i = 0; i < 4; i += 1 { word |= uint32(output[offset + i]) << uint32(8 * i) }
+	if (word & uint32(0x7fc00000)) != expected { ret objectError("AArch64 local-exec TLS relocation does not match ADD immediate") }
+	word = (word & ~uint32(0x003ffc00)) | (uint32(value & 4095) << 10)
+	put(output, offset, 4, uint64(word))
+	ret nil
 }

@@ -58,8 +58,8 @@ ARM64.
   published frame addresses.
 - Preserve provider-side destruction through collection callbacks and
   distinguish heap-owned and frame-backed results during cancellation.
-- Fix the frozen Linux seed's embedded callback exports and verify promotion
-  to the live compiler on Linux ARM64 and AMD64.
+- Verify full frozen-seed promotion on Linux ARM64 and AMD64. Reproduce any
+  embedded callback export failure during that promotion.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
@@ -69,8 +69,8 @@ ARM64.
 
 ## Linking
 
-- Cover fully static hosted Linux ELF linking and TLS relocations from foreign
-  objects. Validate glibc and musl. Verify hosted custom entry with glibc.
+- Add fully static hosted Linux ELF linking and cover the remaining foreign TLS
+  relocation models. Validate glibc and musl.
 - Emit macOS 27 lazy-load metadata for Mach-O libraries and frameworks and
   verify deferred loading with dyld.
 
