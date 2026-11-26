@@ -17,15 +17,16 @@ extern fn meh_native_thread_join(thread:uint64, result:uint64) int64
 extern fn meh_coro_worker_thread_address() uint64
 
 mut blockedCount:int64 = 0
-mut blockedCountWord:uint64 = 0
+mut detachedCount:int64 = 0
+mut liveCount:int64 = 0
+mut coroWorkerCounters:uint64 = 0
+mut coroWorkerCounterSlots:int64 = 1
+const CoroCounterSlotStride:int64 = 128
+const CoroCounterMaxSlots:int64 = 256
+mut coroCountsAtomic:bool = false
 
 mut idleWorkers:uint64 = 0
 mut programDone:uint64 = 0
-mut detachedCount:int64 = 0
-mut liveCount:int64 = 0
-mut detachedCountWord:uint64 = 0
-mut liveCountWord:uint64 = 0
-mut coroCountsAtomic:bool = false
 
 mut pendingWakeHead:uint64 = 0
 mut pendingWakeHint:uint64 = 0
@@ -112,18 +113,15 @@ fn coroWakePendingInit()
 	{
 		ret
 	}
-	pendingWakeHint = rawAlloc(4)
-	rawStore32(pendingWakeHint, 0, 0)
-	pendingWakeLock = rawAlloc(4)
-	rawStore32(pendingWakeLock, 0, 0)
-	coroStateLockWord = rawAlloc(4)
-	rawStore32(coroStateLockWord, 0, 0)
-	blockedCountWord = rawAlloc(8)
-	rawStore64(blockedCountWord, 0, 0)
-	detachedCountWord = rawAlloc(8)
-	rawStore64(detachedCountWord, 0, 0)
-	liveCountWord = rawAlloc(8)
-	rawStore64(liveCountWord, 0, 0)
+	// Separate hot coordination words onto distinct 128-byte cache lines to
+	// avoid false sharing across Apple Silicon / ARM64 cores.
+	syncBlock = rawAlloc(512)
+	meh_memzero_bytes(syncBlock, 512)
+	pendingWakeHint = syncBlock
+	pendingWakeLock = syncBlock + 128
+	coroStateLockWord = syncBlock + 256
+	coroWorkerCounters = rawAlloc(uint(CoroCounterMaxSlots * CoroCounterSlotStride))
+	meh_memzero_bytes(coroWorkerCounters, uint(CoroCounterMaxSlots * CoroCounterSlotStride))
 }
 
 fn coroIsScoped(coro:uint64) bool
@@ -141,10 +139,26 @@ fn coroIsFastScoped(coro:uint64) bool
 fn coroCountsEnableAtomic()
 {
 	if coroCountsAtomic { ret }
-	if detachedCountWord != uint(0) { rawStore64(detachedCountWord, 0, detachedCount) }
-	if liveCountWord != uint(0) { rawStore64(liveCountWord, 0, liveCount) }
-	if blockedCountWord != uint(0) { rawStore64(blockedCountWord, 0, blockedCount) }
+	slots = coroConfiguredWorkerTotal()
+	if slots < 1 { slots = 1 }
+	if slots > CoroCounterMaxSlots { slots = CoroCounterMaxSlots }
+	coroWorkerCounterSlots = slots
+	if coroWorkerCounters != uint(0)
+	{
+		rawStore64(coroWorkerCounters, 0, liveCount)
+		rawStore64(coroWorkerCounters, 8, detachedCount)
+		rawStore64(coroWorkerCounters, 16, blockedCount)
+	}
 	coroCountsAtomic = true
+}
+
+fn coroCounterSlot() uint64
+{
+	worker = meh_tls_worker_get()
+	index:int64 = 0
+	if worker != uint(0) { index = rawLoad64(worker, 32) }
+	if index < 0 or index >= coroWorkerCounterSlots { index = 0 }
+	ret coroWorkerCounters + uint(index * CoroCounterSlotStride)
 }
 
 // A compiler-known spawn loop keeps its descriptors on the creating worker
@@ -272,6 +286,10 @@ fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 	// waker may run the coroutine elsewhere and make this stack live again.
 	coroSecrecyScrubPark(coro)
 	parkResult = coroWorkerPark(coro)
+	if parkResult < 0
+	{
+		ret 5
+	}
 	if parkResult != 0
 	{
 		if parkResult == 1
@@ -468,9 +486,20 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 		{
 			action = coroWorkerResume(coro, false, state)
 		}
-		else if fastScoped
+		else if fastScoped or int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
 		{
 			action = coroWorkerResume(coro, false, state)
+		}
+		else if (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) &
+			CoroCancelRequestedFlag) == 0
+		{
+			action = coroWorkerResume(coro, false, state)
+			if action == 5
+			{
+				coroStateLockEnter()
+				stateLocked = true
+				action = coroWorkerResume(coro, true, state)
+			}
 		}
 		else
 		{
@@ -622,7 +651,7 @@ fn coroSchedulerConfig(out:uint64)
 	coroInitialStack = initial
 	coroStackReservation = reservation
 	coroArenaSize = coroArenaUsable()
-	coroBurstPaceLimit = envint("MEH_CORO_BURST_PACE", 0)
+	coroBurstPaceLimit = envint("MEH_CORO_BURST_PACE", 16384)
 	stats = false
 	if runtimeDiagnosticsEnabled { schedTimingRate = 0 }
 	if runtimeDiagnosticsEnabled
@@ -671,7 +700,7 @@ fn coroSchedulerWake()
 	// idle worker should be signalled.
 	if coroFixedWorkerTotal == 1 { ret }
 	if coroWorkerThreads != uint(0) and coroIdleCount() == 0 { ret }
-	if meh_sched_global_count() >= 1 and !coroProgramIsDone()
+	if schedGlobalHasWork() and !coroProgramIsDone()
 	{
 		meh_sched_ensure_workers()
 		// Use the same mutex as the wait predicate.  Signalling without it can
@@ -815,9 +844,9 @@ fn coroRuntimeMain(entry:uint64, wrapper:uint64)
 
 fn coroBlockedDelta(delta:int64)
 {
-	if coroCountsUseAtomic() and blockedCountWord != uint(0)
+	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
-		_ = rawAtomicAdd64(blockedCountWord, delta)
+		if delta != 0 { _ = rawAtomicAdd64(coroCounterSlot() + 16, delta) }
 		ret
 	}
 	blockedCount = blockedCount + delta
@@ -896,49 +925,52 @@ fn coroProgramIsDone() bool
 	ret rawAtomicAdd64(programDone, 0) != 0
 }
 
+fn coroCounterSum(offset:uint64) int64
+{
+	total:int64 = 0
+	for i = 0; i < coroWorkerCounterSlots; i += 1
+	{
+		total = total + rawAtomicAdd64(coroWorkerCounters + uint(i * CoroCounterSlotStride) + offset, 0)
+	}
+	ret total
+}
+
 fn coroBlockedCount() int64
 {
-	if coroCountsUseAtomic() and blockedCountWord != uint(0)
+	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
-		ret rawAtomicAdd64(blockedCountWord, 0)
+		ret coroCounterSum(16)
 	}
 	ret blockedCount
 }
 
 fn coroCountsDelta(liveDelta:int64, detachedDelta:int64)
 {
-	if coroCountsUseAtomic() and detachedCountWord != uint(0)
+	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
-		if detachedDelta != 0 { _ = rawAtomicAdd64(detachedCountWord, detachedDelta) }
+		slot = coroCounterSlot()
+		if liveDelta != 0 { _ = rawAtomicAdd64(slot, liveDelta) }
+		if detachedDelta != 0 { _ = rawAtomicAdd64(slot + 8, detachedDelta) }
+		ret
 	}
-	else
-	{
-		detachedCount = detachedCount + detachedDelta
-	}
-	if coroCountsUseAtomic() and liveCountWord != uint(0)
-	{
-		if liveDelta != 0 { _ = rawAtomicAdd64(liveCountWord, liveDelta) }
-	}
-	else
-	{
-		liveCount = liveCount + liveDelta
-	}
+	detachedCount = detachedCount + detachedDelta
+	liveCount = liveCount + liveDelta
 }
 
 fn coroDetachedCount() int64
 {
-	if coroCountsUseAtomic() and detachedCountWord != uint(0)
+	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
-		ret rawAtomicAdd64(detachedCountWord, 0)
+		ret coroCounterSum(8)
 	}
 	ret detachedCount
 }
 
 fn coroLiveCount() int64
 {
-	if coroCountsUseAtomic() and liveCountWord != uint(0)
+	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
-		ret rawAtomicAdd64(liveCountWord, 0)
+		ret coroCounterSum(0)
 	}
 	ret liveCount
 }
@@ -1033,9 +1065,9 @@ fn coroStart(coro:uint64)
 	rawCallFn(rawLoadPtr(coro, CoroDescriptorFunctionOffset),
 		rawLoadPtr(coro, CoroDescriptorArgumentOffset))
 	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro) { coroTraceEmit(4, coro, 0) }
-	fastScoped = coroIsFastScoped(coro)
-	if !fastScoped { coroStateLockEnter() }
+	lockless = int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
+	if !lockless { coroStateLockEnter() }
 	coroStartComplete(coro, rawLoad64(coro, CoroDescriptorIDOffset) == 1)
-	if !fastScoped { coroStateLockExit() }
+	if !lockless { coroStateLockExit() }
 	meh_coro_start_context(coro)
 }
