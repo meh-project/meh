@@ -5,6 +5,7 @@
 
 fn amdOpcode(value:int64) []byte
 {
+	if value > 0xffffff { ret [byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)] }
 	if value > 65535 { ret [byte(value >> 16), byte(value >> 8), byte(value)] }
 	if value > 255 { ret [byte(value >> 8), byte(value)] }
 	ret [byte(value)]
@@ -33,6 +34,11 @@ fn amdModRM(prefix:[]byte, opcode:int64, width:int64, register:amd64.Register, g
 	}
 	data, field, e = amd64.EncodeModRM(prefix, amdOpcode(opcode), width, register, group, rm.reg, rm.memory, immediate, count)
 	if e != nil { ret nil, 0, e }
+	ret amdEncodedMemory(data, field, rm)
+}
+
+fn amdEncodedMemory(data:[]byte, field:int64, rm:amdOperand) amd64obj.Item, int64, error
+{
 	if rm.reference != nil
 	{
 		if field < 0 or rm.reference.flavour != amd64obj.Direct or len(rm.reference.subtract) != 0 { ret nil, 0, error("invalid RIP-relative expression") }
@@ -191,6 +197,8 @@ fn amdSpecial(name:string, ops:[]amdOperand) amd64obj.Item, int64, error
 			case "stc": ret amdRaw(0xf9)
 			case "cltq", "cdqe": ret amdRaw(0x4898)
 			case "lfence": ret amdRaw(0x0faee8)
+			case "endbr64": ret amdRaw(0xf30f1efa)
+			case "vzeroupper": ret amdRaw(0xc5f877)
 			case "rep stosq": ret amdRaw(0xf348ab)
 			case "rep movsb": ret amdRaw(0xf3a4)
 			case "rep stosb": ret amdRaw(0xf3aa)
@@ -199,6 +207,11 @@ fn amdSpecial(name:string, ops:[]amdOperand) amd64obj.Item, int64, error
 	}
 	if n == 1
 	{
+		if (name == "fldt" or name == "fstpt") and ops[0].memory != nil and !ops[0].indirect
+		{
+			group = int64(5); if name == "fstpt" { group = 7 }
+			ret amdModRM(nil, 0xdb, 32, nil, group, ops[0], 0, 0)
+		}
 		if name == "jmp" or name == "jmpq" or name == "call" or name == "callq" or (strings.HasPrefix(name, "j") and amdCondition(after(name, 1)) >= 0)
 		{ ret amdBranch(name, ops[0]) }
 		if strings.HasPrefix(name, "set") and amdRMWidth(ops[0], 8)
@@ -262,6 +275,28 @@ fn amdSpecial(name:string, ops:[]amdOperand) amd64obj.Item, int64, error
 }
 
 fn amdXMM(op:amdOperand) bool { ret op.reg != nil and op.reg.kind == amd64.RegisterXMM }
+
+fn amdVEX(name:string, ops:[]amdOperand) amd64obj.Item, int64, error
+{
+	if len(ops) != 3 { ret nil, 0, error("expected three AVX operands") }
+	for op = ops { if op.indirect { ret nil, 0, error("indirect operand requires a branch") } }
+	rm = ops[0]; dst = ops[2].reg; source = ops[1].reg
+	opcode = int64(0x58); mapSelect = int64(1); mandatory = int64(0); wide = false
+	immediate = int64(0); count = int64(0)
+	if name == "vpermq"
+	{
+		if !ops[0].constant or ops[0].immediate < -128 or ops[0].immediate > 255 or dst == nil or dst.kind != amd64.RegisterYMM
+		{ ret nil, 0, error("vpermq requires an 8-bit immediate and a YMM destination") }
+		opcode = 0; mapSelect = 3; mandatory = 1; wide = true
+		immediate = ops[0].immediate; count = 1; rm = ops[1]; source = nil
+	}
+	else if source == nil { ret nil, 0, error("vaddps requires a vector register source") }
+	prefix:[]byte = nil
+	if rm.fs { prefix = [byte(0x64)] }
+	data, field, e = amd64.EncodeVEXModRM(prefix, opcode, mapSelect, mandatory, wide, dst, source, rm.reg, rm.memory, immediate, count)
+	if e != nil { ret nil, 0, e }
+	ret amdEncodedMemory(data, field, rm)
+}
 
 fn amdInteger(name:string, width:int64, ops:[]amdOperand, locked:bool) amd64obj.Item, int64, error
 {
@@ -353,7 +388,7 @@ fn amdInteger(name:string, width:int64, ops:[]amdOperand, locked:bool) amd64obj.
 	ret nil, 0, error("unsupported AMD64 instruction or operand combination")
 }
 
-fn amdInstruction(name:string, args:[]string) amd64obj.Item, int64, error
+fn amdInstruction(name:string, args:[]string, intel:bool) amd64obj.Item, int64, error
 {
 	locked = name == "lock"
 	if locked
@@ -362,13 +397,20 @@ fn amdInstruction(name:string, args:[]string) amd64obj.Item, int64, error
 		mnemonic, first = sourceFields(args[0]); name = mnemonic; args[0] = first
 	}
 	ops = new([]amdOperand)
-	for arg = args
+	for index = 0; index < len(args); index += 1
 	{
+		arg = args[index]
+		if intel
+		{
+			arg, e = amdIntelOperand(args[len(args) - 1 - index])
+			if e != nil { ret nil, 0, e }
+		}
 		op, e = parseAMDOperand(arg); if e != nil { ret nil, 0, e }
 		append(ops, op)
 	}
 	if !locked
 	{
+		if name == "vaddps" or name == "vpermq" { ret amdVEX(name, ops) }
 		item, size, e = amdSpecial(name, ops)
 		if item != nil or e != nil { ret item, size, e }
 	}
