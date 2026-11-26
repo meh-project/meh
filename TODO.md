@@ -50,12 +50,11 @@ ARM64.
 
 ## Native code generation and runtime
 
-- Run the Linux AMD64 verification for manual class initialisation and
-  destruction, nullable and managed record fields, borrowed results, union or
-  variant cleanup and `manualSlice` in the Linux teardown fixture.
-- Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
-  compaction when channel and select queues can hand off ownership of
-  published frame addresses.
+- Support `@manual` ownership (`manualSlice`, `manualSliceField`,
+  `manualTuple`, `manualInterface`) in `amd64-native` and run the Linux
+  teardown fixture (`teardown_cancellation_test.sh`) across all cases.
+- Extend Linux AMD64 parked-stack compaction when channel and select queues
+  can hand off ownership of published frame addresses.
 
 ## Acceptance and builds
 
