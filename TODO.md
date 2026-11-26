@@ -44,9 +44,10 @@ ARM64.
 
 ## Native code generation and runtime
 
-- Cover remaining AMD64 managed fields and collections, including tuple list
-  elements. Verify callable captures and interfaces, repeated ordinary defers,
-  managed globals and imported-module initialisation.
+- Cover remaining AMD64 managed fields and collections, including tuple lists
+  with nested or managed aggregate lanes, general tuple values and cancellation.
+  Verify callable captures and interfaces, repeated ordinary defers, managed
+  globals and imported-module initialisation.
 - Cover manual class initialisation and destruction, nullable and managed
   record fields, borrowed results and union or variant cleanup.
 - Verify aggregate and multiple-result call ABIs, callbacks and indirect recursion.

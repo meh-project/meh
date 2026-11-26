@@ -164,6 +164,9 @@ CASES
  run build "$fixture/interface_maps/main.meh" "$work/interface-maps"
  MEH_LEAK=1 execute "$work/interface-maps" 0 "$work/empty" "$work/leak-expected"
  printf 'PASS native interface map ownership, updates and iteration: %s\n' "$pipeline"
+ run build "$fixture/tuple_lists/main.meh" "$work/tuple-lists"
+ MEH_LEAK=1 execute "$work/tuple-lists" 0 "$work/empty" "$work/leak-expected"
+ printf 'PASS native tuple list ownership, indexing, updates and slicing: %s\n' "$pipeline"
  if ! $darwin; then
   run build "$fixture/interface_map_cancellation/main.meh" "$work/interface-map-cancellation"
   MEH_LEAK=1 execute "$work/interface-map-cancellation" 0 "$work/empty" "$work/leak-expected"
