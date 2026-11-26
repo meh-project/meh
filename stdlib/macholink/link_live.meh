@@ -80,6 +80,7 @@ fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions, finish:si
 	for name = resolution.unresolved
 	{
 		binding = dynamic.matches[name]; if binding == nil { ret nil, linkError("missing dynamic symbol '" + name + "'") }
+		if options.lazyLibraries[binding.installName] { continue }
 		if ordinals[binding.installName] == 0
 		{
 			dependency = new ImageDependency; dependency.name = binding.installName
@@ -92,6 +93,13 @@ fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions, finish:si
 	indexed.slotCandidates = nil
 	atomPlan, e = PlanLiveAtoms(units, partition, reach); if e != nil { ret nil, e }
 	plan = atomPlan.sections
+	lazy, e = reserveLazyLink(options, image, plan, slots, dynamicIndex); if e != nil { ret nil, e }
+	if lazy != nil and ordinals[lazy.resolver.installName] == 0
+	{
+		dependency = new ImageDependency; dependency.name = lazy.resolver.installName
+		dependency.currentVersion = lazy.resolver.currentVersion; dependency.compatibilityVersion = lazy.resolver.compatibilityVersion
+		append(image.dependencies, dependency); ordinals[dependency.name] = len(image.dependencies)
+	}
 	gotSection:MergedSection = nil; stubSection:MergedSection = nil
 	if slots.gotSize > 0 { gotSection, e = linkSyntheticSection(plan, "__DATA", "__meh_got", slots.gotSize, 3, 0); if e != nil { ret nil, e } }
 	if slots.stubSize > 0 { stubSection, e = linkSyntheticSection(plan, "__TEXT", "__meh_stubs", slots.stubSize, 2, 0x80000400); if e != nil { ret nil, e } }
@@ -149,8 +157,19 @@ fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions, finish:si
 	gotBase = uint64(0); gotSegment:int64 = -1; gotSegmentBase = uint64(0); stubBase = uint64(0)
 	if gotSection != nil { gotBase, gotSegment, gotSegmentBase, e = linkPlacedAddress(plan, layout, gotSection); if e != nil { ret nil, e } }
 	if stubSection != nil { stubBase, _, _, e = linkPlacedAddress(plan, layout, stubSection); if e != nil { ret nil, e } }
+	if lazy != nil
+	{
+		codeAddress, _, _, e = linkPlacedAddress(plan, layout, lazy.code); if e != nil { ret nil, e }
+		dataAddress, _, _, e = linkPlacedAddress(plan, layout, lazy.data); if e != nil { ret nil, e }
+		lazy.codeAddress = codeAddress; lazy.dataAddress = dataAddress
+	}
 	for slot = slots.items
 	{
+		if slot.lazy
+		{
+			allocations.branches[slot.key] = lazy.codeAddress + uint64(slot.stubOffset)
+			continue
+		}
 		value, ae = layoutAdd(gotBase, uint64(slot.gotOffset)); if ae != nil { ret nil, ae }; allocations.got[slot.key] = value
 		allocations.tlv[slot.key] = value
 		if slot.hasStub { value, ae = layoutAdd(stubBase, uint64(slot.stubOffset)); if ae != nil { ret nil, ae }; allocations.branches[slot.key] = value }
@@ -201,12 +220,20 @@ fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions, finish:si
 	e = linkWriteUnwind(unwind, unwindSection, plan, addresses, options.imageBase, content, image.amd64); if e != nil { ret nil, e }
 	e = linkPatchTLS(plan, layout, content); if e != nil { ret nil, e }
 	fixups, e = linkCollectPointerFixups(units, addresses, layout, resolution, dynamic, ordinals, image.kind, pointerSites); if e != nil { ret nil, e }
+	if lazy != nil
+	{
+		e = lazy.write(plan, content, image, options.imageBase, gotBase + uint64(lazy.resolverOffset)); if e != nil { ret nil, e }
+		bind = new DyldBind; bind.segment = gotSegment; if image.kind == ImageExecutable { bind.segment += 1 }
+		bind.offset = gotBase + uint64(lazy.resolverOffset) - gotSegmentBase
+		bind.ordinal = ordinals[lazy.resolver.installName]; bind.symbol = lazyResolverSymbol; append(fixups.binds, bind)
+	}
 	if gotSection != nil
 	{
 		gotIndex:int64 = -1; for index, section = plan.sections { if section == gotSection { gotIndex = index } }
 		if gotIndex < 0 { ret nil, linkError("missing generated GOT") }
 		for slot = slots.items
 		{
+			if slot.lazy { continue }
 			location, le = layoutAdd(gotBase, uint64(slot.gotOffset)); if le != nil { ret nil, le }
 			segment = gotSegment; if image.kind == ImageExecutable { segment += 1 }
 			if slot.binding != nil
@@ -233,7 +260,7 @@ fn linkAtomImage(selection:ArchiveSelection, options:LinkImageOptions, finish:si
 		if stubIndex < 0 { ret nil, linkError("missing generated stubs") }
 		for slot = slots.items
 		{
-			if !slot.hasStub { continue }
+			if !slot.hasStub or slot.lazy { continue }
 			stubAddress, se = layoutAdd(stubBase, uint64(slot.stubOffset)); if se != nil { ret nil, se }
 			gotAddress, ge = layoutAdd(gotBase, uint64(slot.gotOffset)); if ge != nil { ret nil, ge }
 			se = linkStub(content[stubIndex], slot.stubOffset, stubAddress, gotAddress, image.amd64); if se != nil { ret nil, se }

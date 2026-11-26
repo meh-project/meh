@@ -71,8 +71,6 @@ ARM64.
 
 - Add fully static hosted Linux ELF linking and cover the remaining foreign TLS
   relocation models. Validate glibc and musl.
-- Emit macOS 27 lazy-load metadata for Mach-O libraries and frameworks and
-  verify deferred loading with dyld.
 
 ## Acceptance and builds
 

@@ -32,6 +32,7 @@ class ImageOptions
 	rpaths:[]string
 	weakDefines:bool
 	symbolTable:ImageSymbolTable
+	lazyInfo:[][]byte
 
 	fn init()
 	{
@@ -64,6 +65,11 @@ fn ImageHeaderSize(plan:SectionPlan, segments:[]string, options:ImageOptions) in
 	if segmentCount > 16 { ret 0, linkError("too many image segments for dyld opcodes") }
 	names = new(map[string]bool)
 	size:int64 = 32 + 72 + 48 + 24 + 24 // header, __LINKEDIT, dyld info, build version, UUID
+	if len(options.lazyInfo) > 0
+	{
+		if options.minOS < (27 << 16) or len(options.lazyInfo) > (macho.MaxObjectBytes - size) / 16 { ret 0, linkError("invalid lazy Mach-O load commands") }
+		size += 16 * len(options.lazyInfo)
+	}
 	symbolCommands, e = imageSymbolCommandSize(options.symbolTable); if e != nil { ret 0, e }; size += symbolCommands
 	if options.kind == ImageExecutable { size += 72 + 32 + 24 } // __PAGEZERO, dyld path, LC_MAIN
 	else
@@ -225,12 +231,20 @@ fn encodeImage(plan:SectionPlan, layout:SegmentPlan, data:[][]byte, options:Imag
 		stringOffset, e = layoutAdd(symbolOffset, uint64(len(options.symbolTable.symbols))); if e != nil { ret nil, e }
 		end, e = layoutAdd(stringOffset, uint64(len(options.symbolTable.strings))); if e != nil { ret nil, e }
 	}
+	lazyOffsets = new([]uint64)
+	for info = options.lazyInfo
+	{
+		if len(info) < 24 or len(info) % 8 != 0 { ret nil, linkError("invalid lazy Mach-O dependency metadata") }
+		end, e = layoutAlign(end, 8); if e != nil { ret nil, e }
+		append(lazyOffsets, end)
+		end, e = layoutAdd(end, uint64(len(info))); if e != nil { ret nil, e }
+	}
 	if end > uint64(macho.MaxObjectBytes) { ret nil, linkError("image exceeds output limit") }
 	linkeditSize = end - layout.nextFileOffset
 	linkeditVirtualSize, e = layoutAlign(linkeditSize, pageSize); if e != nil { ret nil, e }
 	_, e = layoutAdd(layout.nextAddress, linkeditVirtualSize); if e != nil { ret nil, e }
 	output = bytes(int64(end))
-	commandCount = len(layout.segments) + 4 + len(options.dependencies) + len(options.rpaths)
+	commandCount = len(layout.segments) + 4 + len(options.dependencies) + len(options.rpaths) + len(options.lazyInfo)
 	if options.symbolTable != nil { commandCount += 2 }
 	if options.kind == ImageExecutable { commandCount += 3 } else { commandCount += 1 }
 	imagePut(output, 0, 4, 0xfeedfacf)
@@ -307,6 +321,12 @@ fn encodeImage(plan:SectionPlan, layout:SegmentPlan, data:[][]byte, options:Imag
 		command:int64 = 0xc
 		if dependency.weak { command = 0x80000018 } else if dependency.reexport { command = 0x8000001f }
 		at = imageDylibCommand(output, at, command, dependency.name, dependency.currentVersion, dependency.compatibilityVersion)
+	}
+	for index, info = options.lazyInfo
+	{
+		imagePut(output, at, 4, 0x3a); imagePut(output, at + 4, 4, 16) // LC_LAZY_LOAD_DYLIB_INFO
+		imagePut(output, at + 8, 4, lazyOffsets[index]); imagePut(output, at + 12, 4, uint64(len(info))); at += 16
+		if !imageCopy(output, int64(lazyOffsets[index]), info) { ret nil, linkError("image exceeds output limit") }
 	}
 	for path = options.rpaths
 	{
