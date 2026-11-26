@@ -13,6 +13,8 @@ class asmCFI
 	offset:int64
 	savedOffsets:[]int64
 	instructions:[]byte
+	personality:asmCFIPointer
+	lsda:asmCFIPointer
 
 	fn init() { self.instructions = new([]byte); self.savedOffsets = new([]int64) }
 
@@ -79,6 +81,15 @@ extend class armSource
 			append(self.frames, frame); self.frame = nil
 			ret nil
 		}
+		if name == ".cfi_personality" or name == ".cfi_lsda"
+		{
+			if self.apple { ret error("CFI personality and LSDA emission currently requires ELF") }
+			pointer, e = asmCFIPointerValue(parts); if e != nil { ret e }
+			if pointer != nil { self.symbol(pointer.symbol) }
+			if name == ".cfi_personality" { frame.personality = pointer }
+			else { frame.lsda = pointer }
+			ret nil
+		}
 		data = frame.instructions
 		advance = self.section.position - frame.position
 		if advance > 0
@@ -134,6 +145,30 @@ fn armCFIDifference(items:[]arm64obj.Item, width:int64, end:string, start:string
 	append(items, arm64obj.Address(width, ref))
 }
 
+fn armCFIPointer(items:[]arm64obj.Item, pointer:asmCFIPointer, field:string)
+{
+	ref = new arm64obj.Expression(pointer.symbol, 0)
+	if (pointer.encoding & 0x70) == 0x10
+	{
+		append(items, arm64obj.Label(field))
+		ref.subtract = field
+	}
+	append(items, arm64obj.Address(pointer.width, ref))
+}
+
+fn armAugmentedCIE(items:[]arm64obj.Item, frame:asmCFI, cie:string)
+{
+	body = cie + ".body"; end = cie + ".end"
+	append(items, arm64obj.Label(cie))
+	armCFIDifference(items, 4, end, body)
+	append(items, arm64obj.Label(body))
+	append(items, arm64obj.Data(cfiCIEHeader(frame, 30)))
+	if frame.personality != nil { armCFIPointer(items, frame.personality, cie + ".personality") }
+	append(items, arm64obj.Data(cfiCIERules(frame, [byte(12), byte(31), byte(0)])))
+	append(items, arm64obj.Align(2))
+	append(items, arm64obj.Label(end))
+}
+
 fn writeARMFrames(source:armSource) error
 {
 	anchor = "Lmeh.asm.cie"; width:int64 = 4; encoding:byte = 0x1b
@@ -147,24 +182,38 @@ fn writeARMFrames(source:armSource) error
 	if e != nil { ret e }
 	section = source.section
 	if len(section.items) > 0 { ret error("CFI conflicts with explicit .eh_frame contents") }
-	e = source.define(anchor); if e != nil { ret e }
-	source.symbol(anchor).forceSymbol = source.apple
 	items = section.items
-	// DWARF32 CIE, zR, data alignment -8, return column LR, CFA SP+0.
-	append(items, arm64obj.Data([byte(20),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),
-		byte(1),byte(122),byte(82),byte(0),byte(1),byte(120),byte(30),byte(1),encoding,
-		byte(12),byte(31),byte(0),byte(0),byte(0),byte(0),byte(0)]))
+	if cfiHasPlainFrame(source.frames)
+	{
+		e = source.define(anchor); if e != nil { ret e }
+		source.symbol(anchor).forceSymbol = source.apple
+		// DWARF32 CIE, zR, data alignment -8, return column LR, CFA SP+0.
+		append(items, arm64obj.Data([byte(20),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),byte(0),
+			byte(1),byte(122),byte(82),byte(0),byte(1),byte(120),byte(30),byte(1),encoding,
+			byte(12),byte(31),byte(0),byte(0),byte(0),byte(0),byte(0)]))
+	}
 	for index, frame = source.frames
 	{
 		prefix = "Lmeh.asm.fde." + index.str()
 		body = prefix + ".body"; address = prefix + ".address"; end = prefix + ".end"
+		cie = anchor
+		if frame.personality != nil or frame.lsda != nil
+		{
+			cie = prefix + ".cie"
+			armAugmentedCIE(items, frame, cie)
+		}
 		armCFIDifference(items, 4, end, body)
 		append(items, arm64obj.Label(body))
-		armCFIDifference(items, 4, body, anchor)
+		armCFIDifference(items, 4, body, cie)
 		append(items, arm64obj.Label(address))
 		armCFIDifference(items, width, frame.start, address)
 		armCFIDifference(items, width, frame.end, frame.start)
-		append(items, arm64obj.Data([byte(0)]))
+		if frame.lsda == nil { append(items, arm64obj.Data([byte(0)])) }
+		else
+		{
+			append(items, arm64obj.Data([byte(frame.lsda.width)]))
+			armCFIPointer(items, frame.lsda, prefix + ".lsda")
+		}
 		append(items, arm64obj.Data(frame.instructions))
 		append(items, arm64obj.Align(3))
 		append(items, arm64obj.Label(end))

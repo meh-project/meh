@@ -78,12 +78,12 @@ right:
 .cfi_restore_state
 .byte 0
 .cfi_endproc'
-	add_case unwind-personality object debug '.cfi_startproc
+	add_case unwind-personality object unwind '.cfi_startproc
 .cfi_personality 0x1b, personality
-.cfi_lsda 0x1b, lsda
+.cfi_lsda 0x1b, .Llsda
 .byte 0
 .cfi_endproc
-lsda:
+.Llsda:
 .byte 0'
 	if [ "$platform" = darwin ]; then
 		if [ "$architecture" = arm64 ]; then

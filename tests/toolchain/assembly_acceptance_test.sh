@@ -99,13 +99,18 @@ snapshot()
 			# Section ordering, file offsets and local assembler temporaries vary.
 			awk -f "$fixtures/metadata.awk" "$1.dump" | LC_ALL=C sort
 			;;
-		debug)
+		debug|unwind)
 			"$dwarf" --debug-line --eh-frame "$1" > "$1.dump" || return
 			# Drop record padding and the unrelocated display address after CFA
 			# advances. The advance delta and the CFA rules remain comparable.
 			awk '/DW_CFA_nop:/ {next}
 				/DW_CFA_advance_loc/ {sub(/ to 0x[[:xdigit:]]+$/, "")}
 				/DW_CFA_|^[[:space:]]*name:|^0x[[:xdigit:]]+[[:space:]]+[[:digit:]]+[[:space:]]/ {print}' "$1.dump"
+			if [ "$comparison" = unwind ]; then
+				sed -nE 's/^[[:space:]]*(Augmentation( data)?:|Personality Address:|LSDA Address:)/\1/p' "$1.dump"
+				"$readobj" --relocations "$1" > "$1.reloc" || return
+				awk -f "$fixtures/metadata.awk" "$1.reloc" | LC_ALL=C sort
+			fi
 			;;
 	esac
 }
