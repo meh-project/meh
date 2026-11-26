@@ -50,12 +50,9 @@ ARM64.
 
 ## Native code generation and runtime
 
-- Cover AMD64 tuple maps and tuple channel payloads. On Linux AMD64,
-  `teardown_cancellation` rejects the `tuple-map` value before execution.
 - Cover manual class initialisation and destruction, nullable and managed
-  record fields, borrowed results and union or variant cleanup. The Linux AMD64
-  teardown fixture also rejects `manualSlice` when unsupported cases are
-  isolated.
+  record fields, borrowed results and union or variant cleanup on AMD64. The
+  Linux teardown fixture still requires coverage for `manualSlice`.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.

@@ -3,7 +3,7 @@
 @inc syntax
 @inc amd64
 
-class AMD64MapShape { key:compiler.SType; value:compiler.SType }
+class AMD64MapShape { key:compiler.SType; value:compiler.SType; tuple:AMD64ListTuple }
 
 extend class AMD64LeafCode
 {
@@ -25,6 +25,12 @@ extend class AMD64LeafCode
 		if shape.key.ownership!="" or shape.value.ownership!="" { self.fail(n,"native map entries require ordinary ownership"); ret nil }
 		entry=shape.value
 		if amd64LeafType(entry) or self.referenceStringType(entry) { ret shape }
+		if self.heapTupleType(entry)
+		{
+			if !self.module.checkedCallableABI { self.fail(n,"native tuple maps require the checked runtime"); ret nil }
+			shape.tuple=self.listTupleLayout(n,entry,active); if shape.tuple==nil { ret nil }
+			ret shape
+		}
 		if self.pairType(entry) { if self.functionSignature(n,entry)==nil { ret nil }; ret shape }
 		if self.heapClassType(entry) { if self.heapClassGraphInfo(n,entry,active)==nil { ret nil }; ret shape }
 		if self.listType(entry) { if self.listElementInfo(n,entry,active)==nil { ret nil }; ret shape }
@@ -53,7 +59,7 @@ extend class AMD64LeafCode
 		shape=self.mapShape(n,t); if shape==nil or !self.saveReferenceValue(n) { ret }
 		arguments=len(self.operations); self.registers(amd64.MOVReg,7,0)
 		name="mapRetain"; if release { name="mapRelease" }
-		if release and (self.module.closedMapOrigins or proven) and self.module.usesSynchronousRuntimeEntries()
+		if release and shape.tuple==nil and (self.module.closedMapOrigins or proven) and self.module.usesSynchronousRuntimeEntries()
 		{
 			self.heapCall(n,self.typedMapRelease(n,t,proven),uint64(1)<<7,arguments)
 		}
@@ -70,7 +76,7 @@ extend class AMD64LeafCode
 	{
 		for entry=[shape.key,shape.value]
 		{
-			callback=self.mapElementRelease(n,entry); if callback==nil { continue }
+			callback=self.mapSlotRelease(n,entry); if callback==nil { continue }
 			edge=new AMD64ScalarCallEdge; edge.target=callback.key; edge.source=self.source; edge.line=n.line; edge.stackBytes=cost
 			append(self.currentFunction.calls,edge)
 		}
@@ -96,26 +102,28 @@ extend class AMD64LeafCode
 	{
 		shape=self.mapShape(n,t); if shape==nil { ret }
 		if n.text!="" and n.text!="heap" { self.fail(n,"native map constructors require ordinary heap storage"); ret }
-		keyDrop=self.mapElementRelease(n,shape.key); valueDrop=self.mapElementRelease(n,shape.value)
+		keyDrop=self.mapSlotRelease(n,shape.key); valueDrop=self.mapSlotRelease(n,shape.value)
 		for callback=[keyDrop,valueDrop] { if callback!=nil { append(self.module.functionRoots,callback.key) } }
 		arguments=len(self.operations); keySize=int64(8); valueSize=int64(8)
 		if shape.key.kind==compiler.TK.Bool { keySize=1 }; if shape.value.kind==compiler.TK.Bool { valueSize=1 }; if self.pairType(shape.value) { valueSize=16 }
+		if shape.tuple!=nil { valueSize=shape.tuple.layout.size }
 		self.immediate(7,keySize); self.immediate(6,valueSize); self.immediate(2,0)
 		if self.stringType(shape.key) { self.immediate(2,1) }
 		self.immediate(1,0); self.immediate(8,0)
 		if keyDrop!=nil { self.stringAddress(self.module.symbol(keyDrop),1) }; if valueDrop!=nil { self.stringAddress(self.module.symbol(valueDrop),8) }
 		self.heapCall(n,self.stringProvider(n,"mapNew",5,true),(uint64(1)<<7)|(uint64(1)<<6)|(uint64(1)<<2)|(uint64(1)<<1)|(uint64(1)<<8),arguments)
 		if self.error!="" or !self.rawStage(n) { ret }; owner=self.homeCount+self.depth
+		protected=self.cancellationSlotsFor(n); keyOwner=int64(0)
+		self.stageCancellationResult(protected,0)
+		if len(protected)>1 { keyOwner=protected[1] }
 		for entry=n.more
 		{
 			if len(entry.parts)!=2 { self.fail(entry,"native map literal requires analysed key/value entries"); ret }
-			self.mapStore(n,shape,owner,entry.parts[0],entry.parts[1])
+			self.mapStoreProven(n,shape,owner,entry.parts[0],entry.parts[1],false,keyOwner)
 		}
+		if len(protected)!=0 { self.clearCancellationTemporary(protected[0]) }
 		self.rawPop(0)
 	}
-
-	fn mapStore(n:syntax.Node,shape:AMD64MapShape,owner:int64,key:syntax.Node,value:syntax.Node)
-	{ self.mapStoreProven(n,shape,owner,key,value,false,0) }
 
 	fn mapStoreProven(n:syntax.Node,shape:AMD64MapShape,owner:int64,key:syntax.Node,value:syntax.Node,proven:bool,keyOwner:int64)
 	{
@@ -123,6 +131,12 @@ extend class AMD64LeafCode
 		if self.heapValueType(shape.key) and !self.heapOwned(key) { self.heapAcquire(n,shape.key) }
 		if keyOwner!=0 { self.frameMemory(amd64.MOVStore,-8*keyOwner,0) }
 		if !self.rawStage(n) { ret }; keySlot=self.homeCount+self.depth
+		if shape.tuple!=nil
+		{
+			self.mapTupleStore(n,shape,owner,keySlot,value,keyOwner)
+			for self.depth>before { self.rawPop(11) }
+			ret
+		}
 		if self.pairType(shape.value) { self.functionValueAs(value,shape.value) }
 		else { self.expression(value); self.coerceDouble(self.types.Type(value),shape.value); self.narrow(shape.value) }
 		if self.heapValueType(shape.value) and !self.heapOwnedAs(value,shape.value) { self.heapAcquire(n,shape.value) }
@@ -170,6 +184,7 @@ extend class AMD64LeafCode
 		t=self.types.Type(n.parts[0]); shape=self.mapShape(n,t); if shape==nil { ret }
 		if n.text2!="" { self.mapAnyAssert(n,shape); ret }
 		if self.pairType(shape.value) { self.mapPairIndex(n,shape); ret }
+		if shape.tuple!=nil { self.mapTupleIndex(n,shape); ret }
 		protected=self.cancellationSlotsFor(n)
 		key=n.parts[1]; borrowed=self.borrowedMapRead(n.parts[0],key)
 		before=self.depth; owner=self.mapHold(n.parts[0],!borrowed)
