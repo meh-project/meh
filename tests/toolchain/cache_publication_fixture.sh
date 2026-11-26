@@ -16,6 +16,7 @@ class BuildOptions
 	trackOutputOwner:bool
 	outputOwnerExpected:string
 	force:bool
+	replaceProviderCompanions:bool
 	outputAssembly:[]byte
 }
 fn collectDebugPublication(_:string, _:string, _:[]PublicationFile, _:PublicationGuard) string { ret "unexpected debug bundle in cache fixture" }
