@@ -68,8 +68,8 @@ ARM64.
 
 ## Linking
 
-- Cover fully static hosted Linux ELF linking, custom entry points and TLS
-  relocations from foreign objects. Validate glibc and musl.
+- Cover fully static hosted Linux ELF linking and TLS relocations from foreign
+  objects. Validate glibc and musl. Verify hosted custom entry with glibc.
 - Emit macOS 27 lazy-load metadata for Mach-O libraries and frameworks and
   verify deferred loading with dyld.
 
