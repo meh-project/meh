@@ -56,6 +56,14 @@ if [ "$rooted" = 1 ]; then
 		printf '\n.globl mehfn.coroRoots%s\nmehfn.coroRoots%s:\n jmp rootabi.Root%s\n' "$name" "$name" "$name" >> "$work/support.s"
 	done
 fi
+cat >> "$work/support.s" <<'ASM'
+# Match the frame contract exported by the full runtime.
+.text
+.globl mehfn.MehRuntimeAmd64CallbackFrames
+mehfn.MehRuntimeAmd64CallbackFrames:
+	mov $768, %eax
+	ret
+ASM
 printf '\n.section .note.GNU-stack,"",@progbits\n' >> "$work/support.s"
 run "${AMD64_RAW_CLANG:-clang}" --target=x86_64-unknown-linux-gnu -c "$work/support.s" -o "$work/support.o"
 driver() {
@@ -103,8 +111,6 @@ while IFS= read -r source; do
 		cat "$work/rejection.log" >&2; exit 1
 	fi
 done <<'MEH'
-class Box { value:int64 } @unsafe fn Recursive(n:int64) int64 { box=new Box; if n<=0 { ret box.value }; ret Recursive(n-1) }
-struct Record { value:int64 } fn Recursive(n:int64) int64 { value=new Record{value:n}; if n<=0 { ret value.value }; ret Recursive(n-1) }
 extern fn Foreign(n:int64) int64 fn Recursive(n:int64) int64 { if n<=0 { ret Foreign(n) }; ret Recursive(n-1) }
 extern fn Foreign(p:uint64) uint64 @unsafe fn Recursive(n:int64,address:uint64) uint64 { p=rawLoadPtr(address,0); if n<=0 { ret Foreign(p) }; ret Recursive(n-1,address) }
 MEH
@@ -120,16 +126,14 @@ if [ "$rooted" = 1 ]; then
 			cat "$work/rejection.log" >&2; exit 1
 		fi
 	done <<'MEH'
-struct Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) int64 { if n<=0 { ret node.value }; ret Recursive(n-1,node) }
 class Data { value:int64 } fn Recursive(n:int64,node:borrow[Data]) borrow(node) Data { if n<=0 { ret node }; ret Recursive(n-1,node) }
 MEH
-	# The original homes fit the entry margin, but their precise root table
-	# does not. Reject that enlarged frame before writing an object.
+	# These borrowed arguments exceed the bounded entry root area.
 	awk 'BEGIN {
 		printf "class Data { value:int64 } fn Recursive(n:int64";
-		for (i=0; i<24; i++) printf ",p%d:borrow[Data]",i;
+		for (i=0; i<32; i++) printf ",p%d:borrow[Data]",i;
 		printf ") int64 { if n<=0 { ret p0.value }; ret Recursive(n-1";
-		for (i=0; i<24; i++) printf ",p%d",i;
+		for (i=0; i<32; i++) printf ",p%d",i;
 		print ") }";
 	}' > "$work/reject/main.meh"
 	if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 \
@@ -137,7 +141,7 @@ MEH
 		-o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
 		printf 'Oversized root table was accepted\n' >&2; exit 1
 	fi
-	if ! grep -F 'recursive frame roots exceed the entry margin' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then
+	if ! grep -F 'entry roots exceed bounded entry margin' "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then
 		cat "$work/rejection.log" >&2; exit 1
 	fi
 fi

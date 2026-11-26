@@ -49,8 +49,7 @@ ARM64.
   managed globals and imported-module initialisation.
 - Cover manual class initialisation and destruction, nullable and managed
   record fields, borrowed results and union or variant cleanup.
-- Verify aggregate and multiple-result call ABIs, callbacks, indirect
-  recursion and frame roots.
+- Verify aggregate and multiple-result call ABIs, callbacks and indirect recursion.
 - Cover managed and indirect coroutine spawning, managed channel payloads and
   cleanup on cancellation.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
