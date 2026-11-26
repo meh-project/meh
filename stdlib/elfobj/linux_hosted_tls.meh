@@ -1,0 +1,121 @@
+@mod elfobj
+
+extend class linuxHostedLink
+{
+	fn validTLSDefinition(d:linuxHostedDefinition) bool
+	{
+		if !hostedSymbolTLS(d) { ret false }
+		if d == self.tlsModuleBase { ret true }
+		if d.unit == nil { ret !self.request.staticExecutable }
+		index = d.symbol.section - 1
+		ret index >= 0 and index < len(d.unit.sections) and (d.unit.sections[index].source.flags & TLS) != 0
+	}
+
+	fn patchTLSGOT(offset:int64, mode:int64, definition:linuxHostedDefinition)
+	{
+		r = new Relocation; r.offset = offset
+		p = new linuxHostedPatch; p.section = self.got; p.relocation = r; p.definition = definition
+		p.mode = mode; p.kind = hostedDynType(self.request.machine, AMD64Abs64, ARM64Abs64)
+		append(self.patches, p)
+	}
+
+	fn allocateDynamicTLS(d:linuxHostedDefinition, local:bool) error
+	{
+		if !self.validTLSDefinition(d) or (local and d.unit == nil)
+		{ ret objectError("dynamic TLS requires a matching TLS definition for '" + d.name + "'") }
+		if local and self.tlsModuleOffset != 0 or !local and d.tlsDynamicOffset != 0 { ret nil }
+		offset = self.got.source.size; self.got.source.size += 16
+		if local { self.tlsModuleOffset = offset + 1 }
+		else { d.tlsDynamicOffset = offset + 1 }
+		// A TLS index contains its module ID followed by a
+		// module-relative offset. A local-dynamic site asks for the base.
+		if !local and self.preemptable(d)
+		{
+			self.dynamicSymbol(d)
+			self.dynamicReloc(self.got, offset, hostedDynType(self.request.machine, 16, 1028), hostedSymbol, d, 0)
+			self.dynamicReloc(self.got, offset + 8, hostedDynType(self.request.machine, 17, 1029), hostedSymbol, d, 0)
+		}
+		else
+		{
+			if self.request.staticExecutable
+			{
+				if self.staticTLSModules == nil { self.staticTLSModules = new([]int64) }
+				append(self.staticTLSModules, offset)
+			}
+			else { self.dynamicReloc(self.got, offset, hostedDynType(self.request.machine, 16, 1028), hostedConstant, nil, 0) }
+			if !local { self.patchTLSGOT(offset + 8, hostedTLSOffset, d) }
+		}
+		ret nil
+	}
+
+	fn allocateTLSDescriptor(d:linuxHostedDefinition) error
+	{
+		if !self.validTLSDefinition(d) { ret objectError("TLS descriptor requires a TLS symbol '" + d.name + "'") }
+		if d.tlsDescOffset != 0 { ret nil }
+		offset = self.got.source.size; self.got.source.size += 16; d.tlsDescOffset = offset + 1
+		if !self.request.staticExecutable
+		{
+			mode = hostedTLSOffset
+			if d == self.tlsModuleBase { mode = hostedConstant }
+			else if self.preemptable(d) { self.dynamicSymbol(d); mode = hostedSymbol }
+			self.dynamicReloc(self.got, offset, hostedDynType(self.request.machine, 36, 1031), mode, d, 0)
+			ret nil
+		}
+		// Static descriptors return an already calculated thread offset.
+		if self.tlsDescResolver == nil
+		{
+			self.tlsDescResolver = hostedSynthetic(".text.tlsdesc", Alloc | Exec, 2)
+			if self.request.machine == MachineAMD64 { self.tlsDescResolver.source.data = [byte(0x48),0x8b,0x40,0x08,0xc3] }
+			else
+			{
+				self.tlsDescResolver.source.data = bytes(8)
+				put(self.tlsDescResolver.source.data, 0, 4, 0xf9400400) // ldr x0, [x0, #8]
+				put(self.tlsDescResolver.source.data, 4, 4, 0xd65f03c0) // ret
+			}
+			append(self.sections, self.tlsDescResolver)
+		}
+		unit = new linuxHostedObject; unit.sections = [self.tlsDescResolver]
+		resolver = new linuxHostedDefinition; resolver.unit = unit; resolver.name = "static TLS descriptor resolver"
+		resolver.symbol = new Symbol; resolver.symbol.section = 1
+		self.patchTLSGOT(offset, hostedDirect, resolver)
+		self.patchTLSGOT(offset + 8, hostedThreadOffset, d)
+		ret nil
+	}
+}
+
+fn verifyTLSDescriptorCall(data:[]byte, at:int64, machine:int64) error
+{
+	if machine == MachineAMD64
+	{
+		if at + 2 <= len(data) and data[at] == 0xff and data[at + 1] == 0x10 { ret nil }
+	}
+	else
+	{
+		word = uint32(0); for i = 0; i < 4; i += 1 { word |= uint32(data[at + i]) << uint32(8 * i) }
+		if (word & uint32(0xfffffc1f)) == uint32(0xd63f0000) { ret nil }
+	}
+	ret objectError("TLS descriptor call relocation does not match its instruction")
+}
+
+extend class linuxHostedLink
+{
+	fn reserveStaticTLSGetAddress()
+	{
+		name = "__tls_get_addr"
+		if self.request.machine != MachineAMD64 or !self.references[name] or self.definitions[name] != nil { ret }
+		// A static image has one TLS module. Resolve its module-relative offset
+		// from the thread pointer, using the final aligned TLS extent.
+		helper = hostedSynthetic(".text.tls_get_addr", Alloc | Exec, 2)
+		helper.source.data = [byte(0x64),0x48,0x8b,0x04,0x25,0,0,0,0,0x48,0x03,0x47,0x08,
+			0x48,0x2d,0,0,0,0,0xc3]
+		self.staticTLSGetAddress = helper; append(self.sections, helper)
+		self.defineLayoutSymbol(name, helper)
+	}
+
+	fn finishStaticTLSGetAddress()
+	{
+		if self.staticTLSGetAddress == nil { ret }
+		extent = executableAlign(self.tlsSize, self.tlsAlign)
+		put(self.staticTLSGetAddress.source.data, 15, 4, uint64(extent))
+	}
+}

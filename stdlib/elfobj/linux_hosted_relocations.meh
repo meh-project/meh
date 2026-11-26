@@ -9,6 +9,11 @@ const hostedRelative:int64 = 4
 const hostedSymbol:int64 = 5
 const hostedTLSOffset:int64 = 6
 const hostedThreadOffset:int64 = 7
+const hostedIFuncAddress:int64 = 8
+const hostedTLSGlobalDynamic:int64 = 9
+const hostedTLSLocalDynamic:int64 = 10
+const hostedTLSDescriptor:int64 = 11
+const hostedConstant:int64 = 12
 
 class linuxHostedPatch
 {
@@ -63,6 +68,9 @@ fn hostedRelocationMode(machine:int64, kind:int64) int64
 			case AMD64GOTPCREL, AMD64GOTPCRELX, AMD64REXGOTPCRELX: ret hostedGOT
 			case AMD64PLT32: ret hostedPLT
 			case AMD64GOTTPOFF: ret hostedTLS
+			case AMD64TLSGD: ret hostedTLSGlobalDynamic
+			case AMD64TLSLD: ret hostedTLSLocalDynamic
+			case AMD64GOTPC32TLSDesc, AMD64TLSDescCall: ret hostedTLSDescriptor
 			case AMD64DTPOFF32, AMD64DTPOFF64: ret hostedTLSOffset
 			case AMD64TPOFF32, AMD64TPOFF64: ret hostedThreadOffset
 		}
@@ -71,10 +79,13 @@ fn hostedRelocationMode(machine:int64, kind:int64) int64
 	{
 		match kind
 		{
-			case ARM64ADRGOTPage, ARM64LD64GOTLo12: ret hostedGOT
+			case ARM64ADRGOTPage, ARM64LD64GOTLo12, ARM64LD64GOTPageLo15: ret hostedGOT
 			case ARM64Call26, ARM64Jump26: ret hostedPLT
 			case ARM64TLSIEADRGOTTPRELPage, ARM64TLSIELD64GOTTPRELLo12: ret hostedTLS
-			case ARM64TLSDESCADRPage, ARM64TLSDESCLD64Lo12, ARM64TLSDESCAddLo12, ARM64TLSDESCCall: ret hostedTLSOffset
+			case ARM64TLSGDADRLo21, ARM64TLSGDADRPage, ARM64TLSGDAddLo12: ret hostedTLSGlobalDynamic
+			case ARM64TLSLDADRLo21, ARM64TLSLDADRPage, ARM64TLSLDAddLo12: ret hostedTLSLocalDynamic
+			case ARM64TLSLDAddDTPRELHi12, ARM64TLSLDAddDTPRELLo12, ARM64TLSLDAddDTPRELLo12NC: ret hostedTLSOffset
+			case ARM64TLSDESCADRPage, ARM64TLSDESCLD64Lo12, ARM64TLSDESCAddLo12, ARM64TLSDESCCall: ret hostedTLSDescriptor
 			case ARM64TLSLEAddTPRELHi12, ARM64TLSLEAddTPRELLo12, ARM64TLSLEAddTPRELLo12Checked: ret hostedThreadOffset
 		}
 	}
@@ -92,7 +103,9 @@ extend class linuxHostedLink
 	fn resolution(unit:linuxHostedObject, index:int64) linuxHostedDefinition, error
 	{
 		s = unit.object.symbols[index]
-		if s.binding == Local or (s.section != Undefined and s.section != Common and (s.visibility & 3) != 0)
+		discarded = s.section > 0 and s.section <= len(unit.sections) and unit.sections[s.section - 1].discarded
+		if s.binding == Local and discarded { ret nil, objectError("reference to a discarded local COMDAT symbol") }
+		if s.binding == Local or (!discarded and s.section != Undefined and s.section != Common and (s.visibility & 3) != 0)
 		{
 			d = unit.locals[index]
 			if d == nil
@@ -139,6 +152,7 @@ extend class linuxHostedLink
 
 	fn preemptable(d:linuxHostedDefinition) bool
 	{
+		if self.request.staticExecutable { ret false }
 		if d.unit == nil { ret d.symbol.section == Undefined }
 		ret self.request.interpreter == "" and !self.request.symbolic and d.symbol.binding != Local and d.symbol.visibility == 0
 	}
@@ -152,7 +166,7 @@ extend class linuxHostedLink
 			self.dynamicSymbol(d)
 			self.dynamicReloc(self.got, d.gotOffset - 1, hostedDynType(self.request.machine, 6, 1025), hostedSymbol, d, 0)
 		}
-		else if d.symbol.section != Absolute { self.relativeSlot(self.got, d.gotOffset - 1, d, 0) }
+		else if d.symbol.section != Absolute and !self.request.staticExecutable { self.relativeSlot(self.got, d.gotOffset - 1, d, 0) }
 		else
 		{
 			r = new Relocation; r.offset = d.gotOffset - 1
@@ -174,6 +188,16 @@ extend class linuxHostedLink
 		if !hostedSymbolTLS(d) { ret objectError("TLS relocation refers to non-TLS symbol '" + d.name + "'") }
 		if d.tlsOffset > 0 { ret nil }
 		d.tlsOffset = self.got.source.size + 1; self.got.source.size += 8
+		if self.request.staticExecutable
+		{
+			// An unresolved weak initial-exec reference has a zero GOT word.
+			if d.unit == nil and d.symbol.binding == Weak { ret nil }
+			if !self.validTLSDefinition(d) { ret objectError("static TLS requires a definition for '" + d.name + "'") }
+			r = new Relocation; r.offset = d.tlsOffset - 1
+			p = new linuxHostedPatch; p.section = self.got; p.relocation = r; p.definition = d
+			p.mode = hostedThreadOffset; p.kind = hostedDynType(self.request.machine, AMD64Abs64, ARM64Abs64); append(self.patches, p)
+			ret nil
+		}
 		mode = hostedTLSOffset
 		if self.preemptable(d) { self.dynamicSymbol(d); mode = hostedSymbol }
 		self.dynamicReloc(self.got, d.tlsOffset - 1, hostedDynType(self.request.machine, 18, 1030), mode, d, 0)
@@ -187,8 +211,20 @@ extend class linuxHostedLink
 		// Keep the GOT base available for startup objects which name it.
 		append(self.sections, self.got); append(self.sections, self.plt)
 		self.defineLayoutSymbol("_GLOBAL_OFFSET_TABLE_", self.got)
-		self.defineLayoutSymbol("_DYNAMIC", self.dynamic)
+		if self.dynamic != nil { self.defineLayoutSymbol("_DYNAMIC", self.dynamic) }
 		self.defineLayoutSymbol("__ehdr_start", self.base)
+		if self.references["_TLS_MODULE_BASE_"] and self.definitions["_TLS_MODULE_BASE_"] == nil
+		{
+			self.defineLayoutSymbol("_TLS_MODULE_BASE_", self.base)
+			self.tlsModuleBase = self.definitions["_TLS_MODULE_BASE_"]
+			self.tlsModuleBase.symbol.type = TLSType
+		}
+		if self.request.staticExecutable
+		{
+			self.reserveStaticIFuncs()
+			self.reserveStaticTLSGetAddress()
+			self.reserveStaticLayoutSymbols()
+		}
 		for index, name = [".preinit_array", ".init_array", ".fini_array"]
 		{
 			base = "_" + strings.Substring(name, 1, len(name) - 1)
@@ -204,7 +240,7 @@ extend class linuxHostedLink
 				self.definitions[symbol].sectionBoundary = boundary + 1
 			}
 		}
-		if self.request.interpreter == ""
+		if self.request.interpreter == "" and !self.request.staticExecutable
 		{
 			for d = self.order
 			{
@@ -242,7 +278,9 @@ extend class linuxHostedLink
 			}
 		}
 		self.got.source.data = bytes(self.got.source.size)
+		for offset = self.staticTLSModules { put(self.got.source.data, offset, 8, 1) }
 		self.plt.source.data = bytes(self.plt.source.size)
+		if self.iplt != nil { self.iplt.source.data = bytes(len(self.ifuncs) * 24) }
 		ret nil
 	}
 
@@ -260,16 +298,18 @@ extend class linuxHostedLink
 		machine = self.request.machine
 		mode = hostedRelocationMode(machine, r.type)
 		kind = r.type
+		staticIFunc = self.request.staticExecutable and d.symbol.type == GNUIndirectFunction and d.unit != nil
+		if staticIFunc { self.allocateStaticIFunc(d) }
 		if mode == hostedGOT
 		{
 			self.allocateGOT(d)
 			if machine == MachineAMD64 { kind = AMD64PC32 }
 			else if kind == ARM64ADRGOTPage { kind = ARM64ADRPrelPageHi21 }
-			else { kind = ARM64LDST64AbsLo12 }
+			else if kind != ARM64LD64GOTPageLo15 { kind = ARM64LDST64AbsLo12 }
 		}
 		else if mode == hostedPLT
 		{
-			if self.preemptable(d) { self.allocatePLT(d) }
+			if staticIFunc or self.preemptable(d) { self.allocatePLT(d) }
 			else { mode = hostedDirect }
 		}
 		else if mode == hostedTLS
@@ -279,15 +319,50 @@ extend class linuxHostedLink
 			else if kind == ARM64TLSIEADRGOTTPRELPage { kind = ARM64ADRPrelPageHi21 }
 			else { kind = ARM64LDST64AbsLo12 }
 		}
+		else if mode == hostedTLSGlobalDynamic or mode == hostedTLSLocalDynamic
+		{
+			e = self.allocateDynamicTLS(d, mode == hostedTLSLocalDynamic); if e != nil { ret e }
+			if machine == MachineAMD64 { kind = AMD64PC32 }
+			else
+			{
+				match kind
+				{
+					case ARM64TLSGDADRLo21, ARM64TLSLDADRLo21: kind = ARM64ADRPrelLo21
+					case ARM64TLSGDADRPage, ARM64TLSLDADRPage: kind = ARM64ADRPrelPageHi21
+					case ARM64TLSGDAddLo12, ARM64TLSLDAddLo12: kind = ARM64AddAbsLo12
+				}
+			}
+		}
+		else if mode == hostedTLSDescriptor
+		{
+			if kind == AMD64TLSDescCall or kind == ARM64TLSDESCCall { ret verifyTLSDescriptorCall(section.source.data, r.offset, machine) }
+			e = self.allocateTLSDescriptor(d); if e != nil { ret e }
+			match kind
+			{
+				case AMD64GOTPC32TLSDesc: kind = AMD64PC32
+				case ARM64TLSDESCADRPage: kind = ARM64ADRPrelPageHi21
+				case ARM64TLSDESCLD64Lo12: kind = ARM64LDST64AbsLo12
+				case ARM64TLSDESCAddLo12: kind = ARM64AddAbsLo12
+			}
+		}
 		else if mode == hostedTLSOffset
 		{
-			if machine != MachineAMD64 or self.preemptable(d) or !hostedSymbolTLS(d)
+			if self.preemptable(d) or !self.validTLSDefinition(d)
 			{ ret objectError("unsupported hosted TLS model for '" + d.name + "'") }
-			kind = AMD64Abs32S; if r.type == AMD64DTPOFF64 { kind = AMD64Abs64 }
+			if machine == MachineAMD64 { kind = AMD64Abs32S; if r.type == AMD64DTPOFF64 { kind = AMD64Abs64 } }
+			else
+			{
+				match kind
+				{
+					case ARM64TLSLDAddDTPRELHi12: kind = ARM64TLSLEAddTPRELHi12
+					case ARM64TLSLDAddDTPRELLo12: kind = ARM64TLSLEAddTPRELLo12Checked
+					case ARM64TLSLDAddDTPRELLo12NC: kind = ARM64TLSLEAddTPRELLo12
+				}
+			}
 		}
 		else if mode == hostedThreadOffset
 		{
-			if !self.request.linux or self.request.interpreter == "" or d.unit == nil or !hostedSymbolTLS(d) or
+			if !self.request.linux or (self.request.interpreter == "" and !self.request.staticExecutable) or d.unit == nil or !hostedSymbolTLS(d) or
 				d.symbol.section <= 0 or d.symbol.section > len(d.unit.sections) or
 				(d.unit.sections[d.symbol.section - 1].source.flags & TLS) == 0
 			{ ret objectError("local-exec TLS requires an executable TLS definition for '" + d.name + "'") }
@@ -296,7 +371,7 @@ extend class linuxHostedLink
 				kind = AMD64Abs32S; if r.type == AMD64TPOFF64 { kind = AMD64Abs64 }
 			}
 		}
-		else if kind == hostedDynType(machine, AMD64Abs64, ARM64Abs64) and d.symbol.section != Absolute
+		else if kind == hostedDynType(machine, AMD64Abs64, ARM64Abs64) and d.symbol.section != Absolute and !self.request.staticExecutable
 		{
 			if (section.source.flags & Write) == 0 { ret objectError("absolute relocation would require a text relocation for '" + d.name + "'") }
 			if self.preemptable(d)
@@ -309,13 +384,14 @@ extend class linuxHostedLink
 		}
 		else
 		{
-			if d.unit == nil and d.symbol.section == Undefined
+			if d.unit == nil and d.symbol.section == Undefined and !self.request.staticExecutable
 			{ ret objectError("direct relocation against imported symbol '" + d.name + "' requires PIC") }
 			if kind == hostedDynType(machine, AMD64Abs32, ARM64Abs32) or (machine == MachineAMD64 and kind == AMD64Abs32S) or (machine == MachineARM64 and kind == ARM64Abs16)
 			{
-				if d.symbol.section != Absolute { ret objectError("narrow absolute relocation cannot encode a PIE address") }
+				if d.symbol.section != Absolute and !self.request.staticExecutable { ret objectError("narrow absolute relocation cannot encode a PIE address") }
 			}
 		}
+		if staticIFunc and mode == hostedDirect { mode = hostedIFuncAddress }
 		p = new linuxHostedPatch; p.section = section; p.relocation = r
 		p.definition = d; p.mode = mode; p.kind = kind; append(self.patches, p)
 		ret nil
@@ -343,6 +419,7 @@ extend class linuxHostedLink
 
 	fn writePatches(output:[]byte) error
 	{
+		base = self.imageBase()
 		for d = self.dynamicSymbols
 		{
 			e = self.writePLT(output, d); if e != nil { ret e }
@@ -352,12 +429,17 @@ extend class linuxHostedLink
 			at = p.section.address + p.relocation.offset; d = p.definition; value = int64(0)
 			match p.mode
 			{
-				case hostedGOT: value = self.got.address + d.gotOffset - 1
-				case hostedPLT: value = self.plt.address + d.pltOffset - 1
-				case hostedTLS: value = self.got.address + d.tlsOffset - 1
+				case hostedGOT: value = base + self.got.address + d.gotOffset - 1
+				case hostedPLT: value = base + self.plt.address + d.pltOffset - 1
+				case hostedTLS: value = base + self.got.address + d.tlsOffset - 1
+				case hostedIFuncAddress: value = base + self.plt.address + d.pltOffset - 1
+				case hostedTLSGlobalDynamic: value = base + self.got.address + d.tlsDynamicOffset - 1
+				case hostedTLSLocalDynamic: value = base + self.got.address + self.tlsModuleOffset - 1
+				case hostedTLSDescriptor: value = base + self.got.address + d.tlsDescOffset - 1
 				default: {
 					address, e = hostedSymbolAddress(d); if e != nil { ret e }
 					value = address
+					if d == self.tlsModuleBase { value = self.tlsAddress }
 					if p.mode == hostedTLSOffset { value -= self.tlsAddress }
 					else if p.mode == hostedThreadOffset
 					{
@@ -367,13 +449,20 @@ extend class linuxHostedLink
 						if self.request.machine == MachineAMD64 { value -= executableAlign(self.tlsSize, self.tlsAlign) }
 						else { value += executableAlign(16, self.tlsAlign) }
 					}
+					else if d.unit != nil and d.symbol.section != Absolute { value += base }
 				}
 			}
 			e:error = nil
-			if p.mode == hostedThreadOffset and self.request.machine == MachineARM64
+			if (p.mode == hostedThreadOffset or p.mode == hostedTLSOffset) and self.request.machine == MachineARM64 and p.kind != ARM64Abs64
 			{ e = patchHostedARM64ThreadOffset(output, at, p.kind, uint64(value) + uint64(p.relocation.addend)) }
-			else { e = patchLinuxImage(output, at, uint64(at), self.request.machine, p.kind, uint64(value), p.relocation.addend) }
-			if e != nil { ret error(p.section.owner.path + ": " + d.name + ": " + e.str()) }
+			else if p.kind == ARM64LD64GOTPageLo15
+			{ e = patchHostedARM64GOTOffset(output, at, value + p.relocation.addend - ((self.got.address + base) & ~int64(4095))) }
+			else { e = patchLinuxImage(output, at, uint64(at + base), self.request.machine, p.kind, uint64(value), p.relocation.addend) }
+			if e != nil
+			{
+				path = p.section.source.name; if p.section.owner != nil { path = p.section.owner.path + "(" + path + ")" }
+				ret error(path + ": " + d.name + ": " + e.str())
+			}
 		}
 		ret nil
 	}
@@ -393,6 +482,17 @@ fn patchHostedARM64ThreadOffset(output:[]byte, offset:int64, kind:int64, value:u
 	for i = 0; i < 4; i += 1 { word |= uint32(output[offset + i]) << uint32(8 * i) }
 	if (word & uint32(0x7fc00000)) != expected { ret objectError("AArch64 local-exec TLS relocation does not match ADD immediate") }
 	word = (word & ~uint32(0x003ffc00)) | (uint32(value & 4095) << 10)
+	put(output, offset, 4, uint64(word))
+	ret nil
+}
+
+fn patchHostedARM64GOTOffset(output:[]byte, offset:int64, value:int64) error
+{
+	if value < 0 or value >= 32768 or value % 8 != 0 { ret objectError("AArch64 GOT-page offset is out of range") }
+	word = uint32(0)
+	for i = 0; i < 4; i += 1 { word |= uint32(output[offset + i]) << uint32(8 * i) }
+	if (word & uint32(0xffc00000)) != uint32(0xf9400000) { ret objectError("AArch64 GOT-page relocation does not match LDR") }
+	word = (word & ~uint32(0x003ffc00)) | (uint32(value / 8) << 10)
 	put(output, offset, 4, uint64(word))
 	ret nil
 }

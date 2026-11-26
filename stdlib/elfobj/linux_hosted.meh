@@ -16,7 +16,7 @@ class LinuxLinkInput
 	compilerText:bool
 }
 
-// LinuxLinkRequest describes a hosted ELF PIE or shared library. Interpreter
+// LinuxLinkRequest describes a hosted ELF executable or shared library. Interpreter
 // is the target's runtime path. Its presence selects a PIE with entry
 // at the named symbol, defaulting to _start.
 class LinuxLinkRequest
@@ -24,6 +24,7 @@ class LinuxLinkRequest
 	machine:int64
 	osABI:int64
 	linux:bool
+	staticExecutable:bool
 	packRelativeRelocs:bool
 	inputs:[]LinuxLinkInput
 	interpreter:string
@@ -52,6 +53,7 @@ class linuxHostedSection
 	priority:int64
 	relrOffsets:[]int64
 	relrWords:[]uint64
+	discarded:bool
 }
 
 class linuxHostedObject
@@ -75,6 +77,8 @@ class linuxHostedDefinition
 	gotOffset:int64
 	pltOffset:int64
 	tlsOffset:int64
+	tlsDynamicOffset:int64
+	tlsDescOffset:int64
 	sectionBoundary:int64
 }
 
@@ -114,12 +118,26 @@ class linuxHostedLink
 	consumed:[]string
 	got:linuxHostedSection
 	plt:linuxHostedSection
+	ifuncs:[]linuxHostedDefinition
+	iplt:linuxHostedSection
 	weak:map[string]linuxHostedDefinition
 	tlsAddress:int64
 	tlsSize:int64
 	tlsAlign:int64
+	tlsModuleOffset:int64
+	tlsModuleBase:linuxHostedDefinition
+	staticTLSModules:[]int64
+	tlsDescResolver:linuxHostedSection
+	staticTLSGetAddress:linuxHostedSection
 	dynamic:linuxHostedSection
 	base:linuxHostedSection
+	comdats:map[string]linuxHostedObject
+
+	fn imageBase() int64
+	{
+		if self.request.staticExecutable { ret int64(linuxImageBase) }
+		ret 0
+	}
 
 	fn init(request:LinuxLinkRequest)
 	{
@@ -130,6 +148,7 @@ class linuxHostedLink
 		self.dynamicSymbols = new([]linuxHostedDefinition); self.patches = new([]linuxHostedPatch)
 		self.fixups = new([]linuxHostedRelocation)
 		self.consumed = new([]string); self.weak = new(map[string]linuxHostedDefinition)
+		self.comdats = new(map[string]linuxHostedObject)
 	}
 }
 
@@ -141,7 +160,9 @@ fn hostedOSABI(abi:int64, target:int64) bool
 
 fn linuxUnit(path:string, data:[]byte, request:LinuxLinkRequest) linuxHostedObject, error
 {
-	parsed, actual, e = decodeRelocatable(data, request.osABI == 9, request.osABI)
+	// Hosted output discards non-allocated input sections. Static system
+	// archives also carry debug-only attributes such as SHF_COMPRESSED.
+	parsed, actual, e = decodeRelocatable(data, request.osABI == 9 or request.staticExecutable, request.osABI, request.staticExecutable)
 	if e != nil { ret nil, error(path + ": " + e.str()) }
 	if actual != request.machine or !hostedOSABI(parsed.osABI, request.osABI) { ret nil, objectError(path + ": incompatible hosted ELF object format") }
 	unit = new linuxHostedObject; unit.path = path; unit.object = parsed; unit.sections = new([]linuxHostedSection); unit.locals = new(map[int64]linuxHostedDefinition)
@@ -213,6 +234,7 @@ fn linuxPrepareInput(input:LinuxLinkInput, request:LinuxLinkRequest, depth:int64
 	}
 	if len(data) >= 18 and data[16] == 3 and data[17] == 0
 	{
+		if request.staticExecutable { ret nil, objectError(input.path + ": shared object in a static ELF link") }
 		e = linuxSharedInput(i, request); ret i, e
 	}
 	unit, e = linuxUnit(input.path, data, request)
@@ -228,6 +250,12 @@ extend class linuxHostedLink
 		append(self.objects, unit)
 		for section = unit.sections
 		{
+			if section.source.comdat != ""
+			{
+				previous = self.comdats[section.source.comdat]
+				if previous == nil { self.comdats[section.source.comdat] = unit }
+				else if previous != unit { section.discarded = true; continue }
+			}
 			if (section.source.flags & Alloc) == 0 { continue }
 			if len(self.sections) >= 32000 { ret objectError("hosted ELF section count exceeds limit") }
 			append(self.sections, section)
@@ -241,6 +269,7 @@ extend class linuxHostedLink
 		for s = unit.object.symbols
 		{
 			if s.binding == Local or s.section == Undefined { continue }
+			if s.section > 0 and s.section <= len(unit.sections) and unit.sections[s.section - 1].discarded { continue }
 			previous = self.definitions[s.name]
 			if previous != nil
 			{
@@ -367,12 +396,13 @@ extend class linuxHostedLink
 	}
 }
 
-// LinkLinuxHosted links ordered native inputs into an ELF64 PIE or shared image.
+// LinkLinuxHosted links ordered native inputs into an ELF64 executable or shared image.
 fn LinkLinuxHosted(request:LinuxLinkRequest) LinuxLinkResult, error
 {
 	if request == nil or (request.machine != MachineAMD64 and request.machine != MachineARM64) or
 		(request.osABI != 0 and request.osABI != 9) or (request.packRelativeRelocs and !request.linux) or
-		(request.entry != "" and request.interpreter == "") or
+		(request.entry != "" and request.interpreter == "" and !request.staticExecutable) or
+		(request.staticExecutable and (!request.linux or request.interpreter != "" or request.soname != "" or request.runpath != "" or request.packRelativeRelocs)) or
 		(request.interpreter != "" and (!strings.HasPrefix(request.interpreter, "/") or request.soname != ""))
 	{ ret nil, objectError("invalid hosted Linux link request") }
 	link = new linuxHostedLink(request)
