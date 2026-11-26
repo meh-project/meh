@@ -54,6 +54,10 @@ ARM64.
   teardown fixture (`teardown_cancellation_test.sh`) across all cases.
 - Extend Linux AMD64 parked-stack compaction when channel and select queues
   can hand off ownership of published frame addresses.
+- Unify ownership, `@manual` lifetimes, borrows and cancellation scopes in a
+  shared mid-level lowering layer above the native backends, replacing
+  per-backend `ScalarExpressionTypes` opt-in flags while staying within the
+  2 GB Linux build memory budget.
 
 ## Acceptance and builds
 
