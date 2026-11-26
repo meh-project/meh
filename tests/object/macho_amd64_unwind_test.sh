@@ -139,6 +139,6 @@ ASM
 		printf 'Accepted unsupported compact unwind %s\n' "$field" >&2
 		exit 1
 	fi
-	grep -q 'compact unwind personalities, LSDA' "$tmp/error"
+	grep -q 'missing DWARF exception metadata for compact unwind range' "$tmp/error"
 	cmp "$tmp/expected.dylib" "$tmp/frames.dylib"
 done

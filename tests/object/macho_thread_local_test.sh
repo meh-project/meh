@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: macho_thread_local_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-macho-thread-local.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-macho-thread-local.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Thread-local artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -116,12 +116,70 @@ int main(int argc, char **argv) {
 C
 /usr/bin/clang -Wall -Wextra -Werror "$tmp/probe.c" -o "$tmp/probe"
 export MEH_CACHE_DIR="$tmp/cache"
-for backend in '' llvm; do
-	MEH_BACKEND="$backend" "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --strip always --force -o "$tmp/mld" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+mld=${MEH_TEST_MLD:-$tmp/mld}
+
+check_tls_images()
+{
+	architecture=$1
+	dir=$2
+	shift 2
+	for linker in apple meh; do
+		tool=/usr/bin/ld; if [ "$linker" = meh ]; then tool="$mld"; fi
+		combined="$dir/combined.$linker.$mode.dylib"
+		zero="$dir/zero.$linker.$mode.dylib"
+		provider="$dir/provider.$linker.$mode.dylib"
+		client="$dir/client.$linker.$mode.dylib"
+		"$tool" -arch "$architecture" -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$combined" -install_name "$combined" "$dir/state.o" "$dir/client.o" "$dir/local.o" -lSystem
+		"$tool" -arch "$architecture" -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$zero" -install_name "$zero" "$dir/zero-state.o" "$dir/client.o" "$dir/local.o" -lSystem
+		"$tool" -arch "$architecture" -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$provider" -install_name "$provider" "$dir/state.o" -lSystem
+		"$tool" -arch "$architecture" -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$client" -install_name "$client" "$dir/client.o" "$provider" -lSystem
+		program="$dir/program.$linker.$mode"
+		"$tool" -arch "$architecture" -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$program" "$dir/main.o" "$dir/state.o" "$dir/client.o" -lSystem
+		for image in "$combined" "$zero" "$provider" "$client" "$program"; do
+			xcrun dyld_info -validate_only "$image" > "$tmp/validation" 2>&1 || { cat "$tmp/validation" >&2; exit 1; }
+			/usr/bin/codesign -s - -f "$image"
+			xcrun dyld_info -exports "$image" > "$tmp/exports"
+			case "$image" in *client.*|*program.*) ;; *) awk '$2 == "_initial" && /per-thread/ { found=1 } END { exit !found }' "$tmp/exports" ;; esac
+		done
+		/usr/bin/arch "-$architecture" "$program"
+		/usr/bin/arch "-$architecture" "$dir/probe" "$combined" "$combined"
+		/usr/bin/arch "-$architecture" "$dir/probe" "$zero" "$zero"
+		/usr/bin/arch "-$architecture" "$dir/probe" "$provider" "$client"
+		printf 'thread-local: %s %s %s %s passed\n' "$architecture" "${backend:-direct}" "$mode" "$linker"
+	done
+	for linker in apple meh; do
+		tool=/usr/bin/ld; other=meh
+		if [ "$linker" = meh ]; then tool="$mld"; other=apple; fi
+		provider="$dir/provider.$other.$mode.dylib"
+		client="$dir/cross.$linker.$mode.dylib"
+		"$tool" -arch "$architecture" -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$client" -install_name "$client" "$dir/client.o" "$provider" -lSystem
+		/usr/bin/codesign -s - -f "$client"
+		/usr/bin/arch "-$architecture" "$dir/probe" "$provider" "$client"
+	done
+}
+
+if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+	mkdir "$tmp/intel"
+	cat > "$tmp/local.c" <<'C'
+static __thread unsigned long local[4];
+unsigned long *asm_address(void) { return local; }
+C
+	for name in state zero-state client local main; do
+		/usr/bin/clang -target x86_64-apple-macos15 -O0 -fno-unwind-tables -fno-asynchronous-unwind-tables -c "$tmp/$name.c" -o "$tmp/intel/$name.o"
+	done
+	/usr/bin/clang -target x86_64-apple-macos15 -Wall -Wextra -Werror "$tmp/probe.c" -o "$tmp/intel/probe"
+fi
+backends="native llvm"
+if [ -n "${MEH_TEST_MLD:-}" ]; then backends=prebuilt; fi
+for backend in $backends; do
+	if [ -z "${MEH_TEST_MLD:-}" ]; then
+		selection=$backend; if [ "$selection" = native ]; then selection=; fi
+		MEH_BACKEND="$selection" "$compiler" build "$root/tools/mld/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib --strip always --force -o "$mld" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+	fi
 	for mode in full live; do
 		set --; if [ "$mode" = live ]; then set -- -dead_strip; fi
 		for name in bad-key bad-template bad-size bad-weak bad-target; do
-			if "$tmp/mld" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$tmp/rejected.dylib" "$tmp/$name.o" -lSystem > "$tmp/rejection" 2>&1; then
+			if "$mld" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$tmp/rejected.dylib" "$tmp/$name.o" -lSystem > "$tmp/rejection" 2>&1; then
 				printf 'Invalid TLS object accepted: %s\n' "$name" >&2; exit 1
 			fi
 			case "$name" in
@@ -133,40 +191,8 @@ for backend in '' llvm; do
 			esac
 			grep -F "$message" "$tmp/rejection" > /dev/null || { cat "$tmp/rejection" >&2; exit 1; }
 		done
-		for linker in apple meh; do
-			tool=/usr/bin/ld; if [ "$linker" = meh ]; then tool="$tmp/mld"; fi
-			combined="$tmp/combined.$linker.$mode.dylib"
-			zero="$tmp/zero.$linker.$mode.dylib"
-			provider="$tmp/provider.$linker.$mode.dylib"
-			client="$tmp/client.$linker.$mode.dylib"
-			"$tool" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$combined" -install_name "$combined" "$tmp/state.o" "$tmp/client.o" "$tmp/local.o" -lSystem
-			"$tool" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$zero" -install_name "$zero" "$tmp/zero-state.o" "$tmp/client.o" "$tmp/local.o" -lSystem
-			"$tool" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$provider" -install_name "$provider" "$tmp/state.o" -lSystem
-			"$tool" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$client" -install_name "$client" "$tmp/client.o" "$provider" -lSystem
-			program="$tmp/program.$linker.$mode"
-			"$tool" -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$program" "$tmp/main.o" "$tmp/state.o" "$tmp/client.o" -lSystem
-			for image in "$combined" "$zero" "$provider" "$client" "$program"; do
-				xcrun dyld_info -validate_only "$image" > "$tmp/validation" 2>&1 || { cat "$tmp/validation" >&2; exit 1; }
-				/usr/bin/codesign -s - -f "$image"
-				xcrun dyld_info -exports "$image" > "$tmp/exports"
-				case "$image" in *client.*|*program.*) ;; *) awk '$2 == "_initial" && /per-thread/ { found=1 } END { exit !found }' "$tmp/exports" ;; esac
-			done
-			"$program"
-			"$tmp/probe" "$combined" "$combined"
-			"$tmp/probe" "$zero" "$zero"
-			"$tmp/probe" "$provider" "$client"
-			printf 'thread-local: %s %s %s passed\n' "${backend:-direct}" "$mode" "$linker"
-		done
-		# Check the export kind and import bindings across linker boundaries.
-		for linker in apple meh; do
-			tool=/usr/bin/ld; other=meh
-			if [ "$linker" = meh ]; then tool="$tmp/mld"; other=apple; fi
-			provider="$tmp/provider.$other.$mode.dylib"
-			client="$tmp/cross.$linker.$mode.dylib"
-			"$tool" -arch arm64 -dylib -platform_version macos 15.0 15.0 -syslibroot "$sdk" "$@" -o "$client" -install_name "$client" "$tmp/client.o" "$provider" -lSystem
-			/usr/bin/codesign -s - -f "$client"
-			"$tmp/probe" "$provider" "$client"
-		done
+		check_tls_images arm64 "$tmp" "$@"
+		if [ -d "$tmp/intel" ]; then check_tls_images x86_64 "$tmp/intel" "$@"; fi
 	done
 done
 printf 'Mach-O thread-local controls passed\n'

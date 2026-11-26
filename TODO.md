@@ -72,8 +72,7 @@ ARM64.
   addresses with `AT` and `AT>`. Add program headers used by kernel fixtures.
 - Cover fully static hosted Linux ELF linking, custom entry points and TLS
   relocations from foreign objects. Validate glibc and musl.
-- Cover lazy Mach-O libraries and frameworks, foreign TLS relocations and
-  unwind records. Improve Intel dead stripping for relocations with addends.
+- Support lazy Mach-O library and framework loading.
 
 ## Acceptance and builds
 
