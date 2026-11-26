@@ -13,7 +13,8 @@ ret'
 		add_case simd encoding bytes 'add v0.4s, v1.4s, v2.4s'
 		add_case system encoding bytes 'mrs x0, cntvct_el0'
 		if [ "$platform" != darwin ]; then
-			add_case lse encoding bytes 'ldaddal x0, x1, [x2]' s -mattr=+lse
+			add_case lse encoding bytes '.arch armv8-a+lse
+ldaddal x0, x1, [x2]'
 			add_case literal-pool syntax bytes 'ldr x0, =external_symbol
 .ltorg'
 		fi
@@ -86,11 +87,9 @@ lsda:
 .byte 0'
 	if [ "$platform" = darwin ]; then
 		if [ "$architecture" = arm64 ]; then
-			add_case got-relocation object metadata '.p2align 2
-adrp x0, _external@GOTPAGE
+			add_case got-relocation object metadata 'adrp x0, _external@GOTPAGE
 ldr x0, [x0, _external@GOTPAGEOFF]'
-			add_case tls-relocation object metadata '.p2align 2
-adrp x0, _external@TLVPPAGE
+			add_case tls-relocation object metadata 'adrp x0, _external@TLVPPAGE
 ldr x0, [x0, _external@TLVPPAGEOFF]'
 		else
 			add_case got-relocation object metadata 'movq _external@GOTPCREL(%rip), %rax'
@@ -107,10 +106,8 @@ ldr x0, [x0, :got_lo12:external]'
 			add_case tls-relocation object metadata 'adrp x0, :gottprel:external
 ldr x0, [x0, :gottprel_lo12:external]'
 		else
-			add_case got-relocation object metadata '.p2align 2
-movq external@GOTPCREL(%rip), %rax'
-			add_case tls-relocation object metadata '.p2align 2
-movq external@GOTTPOFF(%rip), %rax'
+			add_case got-relocation object metadata 'movq external@GOTPCREL(%rip), %rax'
+			add_case tls-relocation object metadata 'movq external@GOTTPOFF(%rip), %rax'
 		fi
 	fi
 

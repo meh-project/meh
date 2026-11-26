@@ -11,7 +11,9 @@ class amdSourceSection
 	flags:uint64
 	kind:int64
 	alignment:int64
+	entrySize:int64
 	position:int64
+	hasInstructions:bool
 	items:[]amd64obj.Item
 	debugLines:asmLineSequence
 
@@ -33,6 +35,8 @@ class amdSourceSymbol
 	forceSymbol:bool
 	kind:int64
 	size:int64
+	common:bool
+	commonAlignment:int64
 	section:amdSourceSection
 	position:int64
 }
@@ -45,6 +49,9 @@ class amdSource
 	subsections:bool
 	intel:bool
 	numbers:map[string]int64
+	constants:map[string]int64
+	conditions:[]asmCondition
+	repeat:asmRepeat
 	symbols:map[string]amdSourceSymbol
 	names:[]string
 	sections:[]amdSourceSection
@@ -58,6 +65,7 @@ class amdSource
 	{
 		self.path = path; self.apple = apple
 		self.numbers = new(map[string]int64)
+		self.constants = new(map[string]int64)
 		self.symbols = new(map[string]amdSourceSymbol)
 		self.names = new([]string); self.sections = new([]amdSourceSection); self.frames = new([]asmCFI)
 	}
@@ -75,16 +83,20 @@ class amdSource
 	}
 
 	fn selectSection(segment:string, name:string, flags:uint64, kind:int64, alignment:int64) error
+	{ ret self.selectSectionWithEntry(segment, name, flags, kind, alignment, 0) }
+
+	fn selectSectionWithEntry(segment:string, name:string, flags:uint64, kind:int64, alignment:int64, entrySize:int64) error
 	{
 		for section = self.sections
 		{
 			if section.name != name or section.segment != segment { continue }
-			if section.flags != flags or section.kind != kind { ret error("conflicting attributes for section '" + name + "'") }
+			if section.flags != flags or section.kind != kind or section.entrySize != entrySize { ret error("conflicting attributes for section '" + name + "'") }
 			if self.frame != nil and self.section != section { ret error("section change inside CFI procedure") }
 			self.section = section; ret nil
 		}
 		if self.frame != nil { ret error("section change inside CFI procedure") }
 		self.section = new amdSourceSection(segment, name, flags, kind, alignment)
+		self.section.entrySize = entrySize
 		append(self.sections, self.section)
 		ret nil
 	}
@@ -112,10 +124,13 @@ class amdSource
 
 	fn define(name:string) error
 	{
+		_, used = self.constants[name]
+		if used { ret error("duplicate assembly name '" + name + "'") }
 		e = self.add(amd64obj.Label(name), 0)
 		if e != nil { ret e }
 		symbol = self.symbol(name)
 		if symbol.section != nil { ret error("duplicate label '" + name + "'") }
+		symbol.common = false
 		symbol.section = self.section; symbol.position = self.section.position
 		ret nil
 	}
@@ -156,23 +171,37 @@ class amdSource
 			}
 		}
 		line = strings.Trim(asmComment(line, true))
+		head, tail = sourceFields(line)
+		if self.repeat != nil { ret self.repeatLine(line, head, tail) }
+		if head == ".if" or head == ".else" or head == ".endif"
+		{
+			conditions, e = asmConditions(self.conditions, self.constants, head, tail)
+			self.conditions = conditions
+			ret e
+		}
+		if len(self.conditions) != 0 and !self.conditions[len(self.conditions) - 1].active { ret nil }
+		if head == ".rept"
+		{
+			repeat, e = makeAssemblyRepeat(tail, self.constants, self.line)
+			self.repeat = repeat; ret e
+		}
+		if head == ".endr" { ret error("unexpected assembly .endr") }
 		for len(line) > 0
 		{
-			word, _ = sourceFields(line)
-			if !strings.HasSuffix(word, ":") { break }
-			name = before(word, len(word) - 1)
-			if amdNumericName(name)
+			name, tail, quoted, e = asmLabel(line); if e != nil { ret e }
+			if tail == line { break }
+			if !quoted and amdNumericName(name)
 			{
 				self.numbers[name] += 1
 				name = numericLabel(name, self.numbers[name])
 			}
-			else if !asmSymbolName(name) { ret error("invalid label '" + name + "'") }
+			else if !quoted and !asmSymbolName(name) { ret error("invalid label '" + name + "'") }
 			e = self.define(name); if e != nil { ret e }
-			line = strings.Trim(after(line, len(word)))
+			line = tail
 		}
 		if len(line) == 0 { ret nil }
 		name, argument = sourceFields(line)
-		if name == ".file" or name == ".loc" { ret self.lineDirective(name, argument) }
+		if name == ".loc" or (name == ".file" and !strings.HasPrefix(argument, "\"")) { ret self.lineDirective(name, argument) }
 		if name == ".include" { ret self.reader.include(self.path, argument) }
 		if name == "rep"
 		{
@@ -182,10 +211,12 @@ class amdSource
 		parts = operands(argument)
 		if name[0] == 46 { ret self.directive(name, parts) }
 		if !self.executable() { ret error("instruction outside a code section") }
-	item, size, e = amdInstruction(name, parts, self.intel)
+		item, size, e = amdInstruction(name, parts, self.intel)
 		if e != nil { ret error(name + ": " + e.str()) }
 		self.track(item.expression)
-		ret self.add(item, size)
+		e = self.add(item, size)
+		if e == nil { self.section.hasInstructions = true }
+		ret e
 	}
 }
 
@@ -198,6 +229,7 @@ fn amdMachObject(source:amdSource, minOS:int64) []byte, error
 	{
 		output = new amd64obj.OutputSection(section.segment, section.name)
 		output.flags = int64(section.flags); output.alignment = section.alignment; output.items = section.items
+		if !section.hasInstructions { output.flags &= ~0x400 }
 		append(program.sections, output)
 	}
 	for name = source.names
@@ -217,6 +249,11 @@ fn amdMachObject(source:amdSource, minOS:int64) []byte, error
 			if s.weakDefinition or temporary { ret nil, assemblyError(source.path, s.line, "undefined local symbol '" + name + "'") }
 			symbol.external = true
 			if s.weak { symbol.descriptor |= macho.SymbolWeakReference }
+			if s.common
+			{
+				symbol.value = uint64(s.size)
+				symbol.descriptor |= s.commonAlignment << 8
+			}
 		}
 		append(program.symbols, symbol)
 	}
@@ -230,6 +267,7 @@ fn amdELFObject(source:amdSource) []byte, error
 	{
 		output = new amd64obj.ELFOutputSection(section.name)
 		output.flags = section.flags; output.type = section.kind; output.alignment = section.alignment; output.items = section.items
+		output.entrySize = section.entrySize
 		append(program.sections, output)
 	}
 	for name = source.names
@@ -243,6 +281,7 @@ fn amdELFObject(source:amdSource) []byte, error
 		if s.hidden { symbol.visibility = 2 }
 		if s.section != nil and (s.section.flags & elfobj.TLS) != 0 { symbol.type = elfobj.TLSType }
 		if s.section == nil and temporary { ret nil, assemblyError(source.path, s.line, "undefined local symbol '" + name + "'") }
+		if s.common { symbol.section = elfobj.Common; symbol.type = elfobj.ObjectType; symbol.value = uint64(s.commonAlignment) }
 		append(program.symbols, new amd64obj.ELFDeclaration(symbol, s.section != nil))
 	}
 	ret amd64obj.EncodeELF(program)
@@ -265,6 +304,8 @@ fn AssembleAMD64(path:string, text:string, apple:bool, minOS:int64) []byte, erro
 	e = source.reader.read(path, text)
 	source.reader = nil
 	if e != nil { ret nil, e }
+	if len(source.conditions) != 0 { ret nil, assemblyError(path, source.line, "unterminated assembly .if") }
+	if source.repeat != nil { ret nil, assemblyError(path, source.repeat.line, "unterminated assembly .rept") }
 	if source.frame != nil { ret nil, assemblyError(path, source.frame.line, "unterminated CFI procedure") }
 	if len(source.frames) > 0
 	{

@@ -174,7 +174,12 @@ add_case()
 	engine=llvm
 	new_case
 	source="$case_dir/probe.${5:-s}"
-	printf '.text\n%s\n' "$4" > "$source"
+	{
+		printf '.text\n'
+		# Metadata probes use the same explicit alignment across formats.
+		if [ "$comparison" = metadata ]; then printf '.p2align 2\n'; fi
+		printf '%s\n' "$4"
+	} > "$source"
 	printf '.byte 42\n' > "$case_dir/included.inc"
 	run_case
 }

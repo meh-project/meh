@@ -14,6 +14,7 @@ class armSourceSection
 	alignment:int64
 	entrySize:int64
 	position:int64
+	hasInstructions:bool
 	items:[]arm64obj.Item
 	debugLines:asmLineSequence
 	literals:[]armLiteral
@@ -40,6 +41,8 @@ class armSourceSymbol
 	tlsReference:bool
 	kind:int64
 	size:int64
+	common:bool
+	commonAlignment:int64
 	section:armSourceSection
 	position:int64
 }
@@ -54,8 +57,8 @@ class armSource
 	subsections:bool
 	numbers:map[string]int64
 	constants:map[string]int64
-	conditions:[]armConditional
-	repeat:armRepeat
+	conditions:[]asmCondition
+	repeat:asmRepeat
 	symbols:map[string]armSourceSymbol
 	names:[]string
 	sections:[]armSourceSection
@@ -138,6 +141,7 @@ class armSource
 		if e != nil { ret e }
 		symbol = self.symbol(name)
 		if symbol.section != nil { ret error("duplicate label '" + name + "'") }
+		symbol.common = false
 		symbol.section = self.section; symbol.position = self.section.position
 		if name == self.section.preferredEnd
 		{
@@ -173,9 +177,18 @@ class armSource
 		if len(line) == 0 { ret nil }
 		head, tail = sourceFields(line)
 		if self.repeat != nil { ret self.repeatLine(line, head, tail) }
-		if head == ".if" or head == ".else" or head == ".endif" { ret self.conditional(head, tail) }
+		if head == ".if" or head == ".else" or head == ".endif"
+		{
+			conditions, e = asmConditions(self.conditions, self.constants, head, tail)
+			self.conditions = conditions
+			ret e
+		}
 		if len(self.conditions) != 0 and !self.conditions[len(self.conditions) - 1].active { ret nil }
-		if head == ".rept" { ret self.beginRepeat(tail) }
+		if head == ".rept"
+		{
+			repeat, e = makeAssemblyRepeat(tail, self.constants, self.line)
+			self.repeat = repeat; ret e
+		}
 		if head == ".endr" { ret error("unexpected assembly .endr") }
 		if line[0] == 35
 		{
@@ -189,23 +202,21 @@ class armSource
 		}
 		for
 		{
-			word, _ = sourceFields(line)
-			colon = strings.IndexOf(word, ":")
-			if colon < 0 { break }
-			name = before(word, colon)
+			name, tail, quoted, e = asmLabel(line); if e != nil { ret e }
+			if tail == line { break }
 			_, numeric = asmInteger(name)
-			if numeric and len(name) > 0 and name[0] >= 48 and name[0] <= 57
+			if !quoted and numeric and len(name) > 0 and name[0] >= 48 and name[0] <= 57
 			{
 				self.numbers[name] += 1
 				name = numericLabel(name, self.numbers[name])
 			}
-			else if !asmSymbolName(name) { ret error("invalid label '" + name + "'") }
+			else if !quoted and !asmSymbolName(name) { ret error("invalid label '" + name + "'") }
 			e = self.define(name); if e != nil { ret e }
-			line = strings.Trim(after(line, colon + 1))
+			line = tail
 			if len(line) == 0 { ret nil }
 		}
 		name, argument = sourceFields(line)
-		if name == ".file" or name == ".loc" { ret self.lineDirective(name, argument) }
+		if name == ".loc" or (name == ".file" and !strings.HasPrefix(argument, "\"")) { ret self.lineDirective(name, argument) }
 		if name == ".include" { ret self.reader.include(self.path, argument) }
 		parts = operands(argument)
 		if name[0] == 46 { ret self.directive(name, argument, parts) }
@@ -220,7 +231,9 @@ class armSource
 		anchor = item.instruction.opcode == arm64.ADRP or strings.Contains(argument, "@PAGEOFF") or
 			strings.Contains(argument, "@GOTPAGEOFF") or strings.Contains(argument, "@TLVPPAGEOFF")
 		self.track(item.expression, anchor)
-		ret self.add(item, 4)
+		e = self.add(item, 4)
+		if e == nil { self.section.hasInstructions = true }
+		ret e
 	}
 }
 
@@ -238,6 +251,7 @@ fn armMachObject(source:armSource, minOS:int64) []byte, error
 	{
 		output = new arm64obj.OutputSection(section.segment, section.name)
 		output.flags = int64(section.flags); output.alignment = section.alignment; output.items = section.items
+		if !section.hasInstructions { output.flags &= ~0x400 }
 		append(program.sections, output)
 	}
 	for name = source.names
@@ -257,6 +271,11 @@ fn armMachObject(source:armSource, minOS:int64) []byte, error
 			if s.weakDefinition or temporary { ret nil, assemblyError(source.path, s.line, "undefined local symbol '" + name + "'") }
 			symbol.external = true
 			if s.weak { symbol.descriptor |= macho.SymbolWeakReference }
+			if s.common
+			{
+				symbol.value = uint64(s.size)
+				symbol.descriptor |= s.commonAlignment << 8
+			}
 		}
 		append(program.symbols, symbol)
 	}
@@ -285,6 +304,7 @@ fn armELFObject(source:armSource) []byte, error
 		if s.section != nil and (s.section.flags & elfobj.TLS) != 0 { symbol.type = elfobj.TLSType }
 		if s.section == nil and s.tlsReference and s.kind == elfobj.NoType { symbol.type = elfobj.TLSType }
 		if s.section == nil and temporary { ret nil, assemblyError(source.path, s.line, "undefined local symbol '" + name + "'") }
+		if s.common { symbol.section = elfobj.Common; symbol.type = elfobj.ObjectType; symbol.value = uint64(s.commonAlignment) }
 		append(program.symbols, new arm64obj.ELFDeclaration(symbol, s.section != nil))
 	}
 	ret arm64obj.EncodeELF(program)
