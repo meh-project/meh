@@ -161,6 +161,14 @@ CASES
  execute "$work/script" 0 "$work/script-expected" "$work/leak-expected"
  MEH_LEAK=0; export MEH_LEAK
  printf 'PASS native top-level script imports, locals, ownership and deferred cleanup: %s\n' "$pipeline"
+ run build "$fixture/interface_maps/main.meh" "$work/interface-maps"
+ MEH_LEAK=1 execute "$work/interface-maps" 0 "$work/empty" "$work/leak-expected"
+ printf 'PASS native interface map ownership, updates and iteration: %s\n' "$pipeline"
+ if ! $darwin; then
+  run build "$fixture/interface_map_cancellation/main.meh" "$work/interface-map-cancellation"
+  MEH_LEAK=1 execute "$work/interface-map-cancellation" 0 "$work/empty" "$work/leak-expected"
+  printf 'PASS native interface map cleanup on return and cancellation: %s\n' "$pipeline"
+ fi
  run build "$fixture/script_coroutines/main.meh" "$work/script-coroutines"
  run build "$fixture/coroutines/main.meh" "$work/coroutines"
  MEH_LEAK=1; export MEH_LEAK
