@@ -1,7 +1,8 @@
 #!/bin/sh
 # Inventory keeps going after failures. Gate requires an execution allowlist
 # and runtime execution for every requested OS/architecture.
-# ASSEMBLY_EXEC_GUARD receives OS, linker, compiler and its arguments.
+# ASSEMBLY_EXEC_GUARD receives OS, linker (mld), compiler and its arguments.
+# The guarded builds use the in-process linker on every target.
 # ASSEMBLY_RUNNER receives OS/ARCH and the linked executable.
 # Set ASSEMBLY_{DARWIN,LINUX_ARM64,LINUX_AMD64,FREEBSD_ARM64,FREEBSD_AMD64}_SYSROOT
 # for cross links. Set ASSEMBLY_LINUX_LIBC=musl for Alpine sysroots.
@@ -54,7 +55,6 @@ configure_guard()
 	{
 		echo '(version 1)(allow default)(deny process-exec)'
 		printf '(allow process-exec (literal "%s"))\n' "$compiler"
-		[ "$platform" != freebsd ] || printf '(allow process-exec (literal "%s"))\n' "$(realpath "$linker")"
 	} > "$work/exec.sb"
 	if /usr/bin/sandbox-exec -f "$work/exec.sb" /usr/bin/true > "$work/guard-denied.log" 2>&1; then
 		echo 'Execution allowlist permitted its negative control' >&2
@@ -275,7 +275,6 @@ for target do
 			;;
 		freebsd)
 			triple="$arch_elf-unknown-freebsd"
-			linker=$(command -v "${ASSEMBLY_LLD:-ld.lld}")
 			case "$architecture" in arm64) sysroot=${ASSEMBLY_FREEBSD_ARM64_SYSROOT:-} ;; amd64) sysroot=${ASSEMBLY_FREEBSD_AMD64_SYSROOT:-} ;; esac
 			;;
 		*) exit 2 ;;

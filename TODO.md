@@ -16,16 +16,15 @@ ARM64.
 - Run `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` against
   the [pinned corpus](tests/toolchain/fixtures/assembly_acceptance/upstream.tsv)
   and compiler-generated inputs. Run `gate` across all six targets with
-  external assemblers and preprocessors denied. Allow `ld.lld` for FreeBSD
-  linking. Compare bytes and normalised object metadata, then run the runtime
+  external assemblers and preprocessors denied. Use the built-in `mld`
+  linker. Compare bytes and normalised object metadata, then run the runtime
   control on each target.
 - Resolve the guarded corpus failures on all six targets. ARM64 still rejects
   `division`, `float-arithmetic` and `float-conversion`. AMD64 still rejects
   `intel-switch`, the AVX cases and `x87`. Follow up the `preprocessor`,
   `debug-line`, unwind and relocation comparisons on both architectures.
-- On FreeBSD ARM64 and AMD64, make `runtime-execution` link with the allowed
-  `ld.lld` entry. The hosted build currently requests Clang. Run the pinned
-  GNU assembler 2.45 reference cases on Linux and FreeBSD.
+- Run the linked `runtime-execution` probe on FreeBSD AMD64.
+- Run the pinned GNU assembler 2.45 reference cases on Linux and FreeBSD.
 
 ## v0.81.0 Cortex-A76 acceptance
 
