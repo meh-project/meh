@@ -30,6 +30,8 @@ export MEH_CACHE_DIR="$work/cache" MEH_DENIED_TOOL_LOG="$work/denied.log"
 export MEH_BACKEND=amd64-native MEH_AMD64_CALLABLE_ABI=checked MEH_LEAK=1
 export PATH="$work/deny:$PATH"
 build() (
+	# Report leaks from the consumer without instrumenting the compiler.
+	unset MEH_LEAK
 	source=$1; image=$2
 	shift 2
 	set -- build "$source" --stdlib "$root/stdlib" --target "$target" \

@@ -37,6 +37,8 @@ linker=${AMD64_HOSTED_LINKER:-}
 darwin=false
 case "$target" in darwin/amd64|darwin/x86_64) darwin=true;; esac
 build() (
+ # Keep the fixture's scheduler and diagnostic settings out of the compiler.
+ unset MEH_STACK_SIZE MEH_ARENA MEH_LEAK MEH_MEMORY_STATS MEHPROCS
  source=$1; output=$2; shift 2
  set -- build "$source" --stdlib "$stdlib" --target "$target" --runtime "${runtime_mode:-full}" --static-stdlib --force -o "$output" "$@"
  if [ "${runtime_link:-embedded}" = embedded ]; then set -- "$@" --static-runtime
