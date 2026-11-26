@@ -19,6 +19,13 @@ ARM64.
   external assemblers and preprocessors denied. Allow `ld.lld` for FreeBSD
   linking. Compare bytes and normalised object metadata, then run the runtime
   control on each target.
+- Resolve the guarded corpus failures on all six targets. ARM64 still rejects
+  `division`, `float-arithmetic` and `float-conversion`. AMD64 still rejects
+  `intel-switch`, the AVX cases and `x87`. Follow up the `preprocessor`,
+  `debug-line`, unwind and relocation comparisons on both architectures.
+- On FreeBSD ARM64 and AMD64, make `runtime-execution` link with the allowed
+  `ld.lld` entry. The hosted build currently requests Clang. Run the pinned
+  GNU assembler 2.45 reference cases on Linux and FreeBSD.
 
 ## v0.81.0 Cortex-A76 acceptance
 
@@ -44,22 +51,24 @@ ARM64.
 
 ## Native code generation and runtime
 
-- Cover remaining AMD64 managed fields and collections, including tuple lists
-  with nested or managed aggregate lanes, general tuple values and cancellation.
-  Verify callable captures and interfaces, repeated ordinary defers, managed
-  globals and imported-module initialisation.
+- Cover AMD64 tuple maps and inline aggregate channel payloads. On Linux AMD64,
+  `teardown_cancellation` rejects the `tuple-map` value before execution.
 - Cover manual class initialisation and destruction, nullable and managed
-  record fields, borrowed results and union or variant cleanup.
-- Verify aggregate and multiple-result call ABIs, callbacks and indirect recursion.
-- Cover managed and indirect coroutine spawning, managed channel payloads and
-  cleanup on cancellation.
+  record fields, borrowed results and union or variant cleanup. The Linux AMD64
+  teardown fixture also rejects `manualSlice` and a string slice whose bound
+  suspends when unsupported cases are isolated.
+- Complete the Linux AMD64 hosted matrix. The bounded legacy run passed the
+  tuple-list cancellation and allocation checks before timing out during
+  `coroutine_string_operand_lifetimes`.
+- Cover indirect coroutine spawning with borrowed and pair arguments.
 - Reduce Linux AMD64 stack setup and copying costs. Extend parked-stack
   compaction when channel and select queues can hand off ownership of
   published frame addresses.
-- Preserve provider-side destruction through collection callbacks and
-  distinguish heap-owned and frame-backed results during cancellation.
-- Verify full frozen-seed promotion on Linux ARM64 and AMD64. Reproduce any
-  embedded callback export failure during that promotion.
+- Verify cleanup of heap-owned and frame-backed results during cancellation
+  across AMD64 shared-provider boundaries.
+- Verify full frozen-seed promotion on Linux ARM64 and AMD64 musl after the seed
+  version checks. The ARM64 seed was killed during LLVM IR generation in the
+  4 GB guest. Reproduce any embedded callback export failure during promotion.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
