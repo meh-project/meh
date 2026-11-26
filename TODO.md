@@ -63,9 +63,8 @@ ARM64.
   published frame addresses.
 - Verify cleanup of heap-owned and frame-backed results during cancellation
   across AMD64 shared-provider boundaries.
-- Complete frozen-seed promotion on Linux ARM64 and AMD64 musl. On ARM64 the
-  expanded guest reaches LLVM verification, where the frozen seed emits an
-  `i1` operand for a pointer comparison while building the live compiler.
+- Complete frozen-seed promotion on Linux AMD64 musl. The emulated seed reached
+  LLVM IR generation for the live compiler before the one-hour timeout.
 - Reduce AMD64 large-frame parameter homes, spills and alignment stack traffic.
   Avoid saving dead reference operands and prove map origins so generic
   cleanup does not keep whole call chains cancellable.
