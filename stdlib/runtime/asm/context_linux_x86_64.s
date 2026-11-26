@@ -15,7 +15,8 @@ meh_frame_base:
 meh_tls_multiworker_transition:
 	retq
 .size meh_tls_multiworker_transition, .-meh_tls_multiworker_transition
-.globl strlen
+# Keep fallbacks for minimal links while allowing a static libc definition.
+.weak strlen
 strlen:
 	xorl %eax, %eax
 1:
@@ -25,7 +26,7 @@ strlen:
 	jmp 1b
 2:
 	retq
-.globl bzero
+.weak bzero
 bzero:
 	testq %rsi, %rsi
 	je 4f

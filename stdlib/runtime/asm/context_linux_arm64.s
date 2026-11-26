@@ -11,7 +11,8 @@ meh_frame_base:
 .globl meh_tls_multiworker_transition
 meh_tls_multiworker_transition:
 	ret
-.globl strlen
+// Keep fallbacks for minimal links while allowing a static libc definition.
+.weak strlen
 strlen:
 	mov x1, x0
 1:
@@ -20,7 +21,7 @@ strlen:
 	sub x0, x1, x0
 	sub x0, x0, #1
 	ret
-.globl bzero
+.weak bzero
 bzero:
 	mov x2, x0
 	mov x3, x1

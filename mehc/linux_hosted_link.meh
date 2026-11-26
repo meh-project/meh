@@ -11,12 +11,13 @@ fn usesInternalLinuxHosted(o:BuildOptions) bool
 	platform = targetOsName(selectedTarget(o))
 	ret (o.linker == "mld" or o.nativeDefaultLink) and (platform == "linux" or platform == "freebsd" or platform == "netbsd") and
 		(isARM64ELFBackend(o) or isAMD64NativeBackend(o)) and !o.freestanding and
-		!o.staticLink and !o.staticNative
+		(!(o.staticLink or o.staticNative) or (o.linker == "mld" and platform == "linux"))
 }
 
 class linuxHostedInputs
 {
 	system:LinuxSystemInputs
+	staticExecutable:bool
 	search:[]string
 	active:map[string]bool
 	snapshot:crypto.Sha256
@@ -31,6 +32,7 @@ class linuxHostedInputs
 	{
 		if name == "" or strings.Contains(name, "/") { ret nil, error("invalid Linux library name '" + name + "'") }
 		names = ["lib" + name + ".so", "lib" + name + ".a"]
+		if self.staticExecutable { names = ["lib" + name + ".a"] }
 		if name[0] == 58 { names = [strings.Substring(name, 1, len(name) - 1)] }
 		for directory = self.search
 		{
@@ -164,6 +166,7 @@ fn linuxHostedRecipeIdentity(recipe:LinuxHostedRecipe) string, error
 	cacheDigestField(state, "elf-hosted-mld-v3"); cacheDigestField(state, r.machine.str()); cacheDigestField(state, r.osABI.str())
 	cacheDigestField(state, r.interpreter); cacheDigestField(state, r.soname)
 	if r.entry != "" { cacheDigestField(state, "entry"); cacheDigestField(state, r.entry) }
+	if r.staticExecutable { cacheDigestField(state, "static-executable") }
 	cacheDigestField(state, r.runpath); cacheDigestField(state, r.symbolic.str())
 	if r.packRelativeRelocs { cacheDigestField(state, "packed-relative-relocations") }
 	loader = recipe.files.system.loader
@@ -181,9 +184,18 @@ fn prepareLinuxHostedRecipe(o:BuildOptions, triple:string, links:[]compiler.Link
 {
 	if len(o.sanitizers) > 0 or (shared and o.entryExplicit) or o.linkerScriptExplicit or len(o.extraArgs) > 0
 	{ ret nil, error("in-process hosted ELF linking does not support sanitizers, shared library entry points, linker scripts or extra driver arguments") }
-	system, e = resolveLinuxSystemInputs(triple, o.sysroot, shared)
+	staticExecutable = o.staticLink or o.staticNative
+	system:LinuxSystemInputs = nil; e:error = nil
+	if staticExecutable
+	{
+		if shared or len(dynlibs) > 0 or (!o.staticStdlib and o.externalStdlibPath != "") or
+			(!o.staticRuntime and o.externalRuntimePath != "")
+		{ ret nil, error("static hosted ELF links require an executable with static dependencies") }
+		system, e = resolveLinuxStaticInputs(triple, o.sysroot)
+	}
+	else { system, e = resolveLinuxSystemInputs(triple, o.sysroot, shared) }
 	if e != nil { ret nil, e }
-	files = new linuxHostedInputs(system)
+	files = new linuxHostedInputs(system); files.staticExecutable = staticExecutable
 	recipe = new LinuxHostedRecipe; recipe.files = files
 	rpaths = new([]string)
 	flags = new([]string)
@@ -195,10 +207,12 @@ fn prepareLinuxHostedRecipe(o:BuildOptions, triple:string, links:[]compiler.Link
 		name = "stdc++"; if system.osABI == 9 { name = "c++" }
 		if !listContains(libraries, name) { append(libraries, name) }
 	}
-	appendLinuxHostedRunpaths(rpaths, o, triple, dynlibs, shared)
+	if !staticExecutable { appendLinuxHostedRunpaths(rpaths, o, triple, dynlibs, shared) }
+	else if len(rpaths) > 0 { ret nil, error("a static ELF executable cannot use runpaths") }
 	request = new elfobj.LinuxLinkRequest
 	request.machine = system.machine; request.osABI = system.osABI; request.inputs = new([]elfobj.LinuxLinkInput)
 	request.linux = targetOsName(triple) == "linux"
+	request.staticExecutable = staticExecutable
 	request.packRelativeRelocs = o.packRelativeRelocs
 	if shared { request.soname = os.Base(logicalOutput) }
 	else { request.interpreter = system.interpreter; if o.entryExplicit { request.entry = o.entry } }
@@ -231,11 +245,23 @@ fn prepareLinuxHostedRecipe(o:BuildOptions, triple:string, links:[]compiler.Link
 			input, e = files.library(library, true); if e != nil { ret nil, e }; append(request.inputs, input)
 		}
 	}
-	for path = [system.libc, system.end, system.initTail]
+	libc, e = files.read(system.libc, false, 0); if e != nil { ret nil, e }
+	if staticExecutable and !system.musl
+	{
+		gcc, e = files.library("gcc", false); if e != nil { ret nil, e }
+		unwind, e = files.library("gcc_eh", false); if e != nil { ret nil, e }
+		group = new elfobj.LinuxLinkInput; group.group = [libc, gcc, unwind]; group.rescan = true
+		append(request.inputs, group)
+	}
+	else
+	{
+		if system.musl and !staticExecutable { libc.soname = "libc.so" }
+		append(request.inputs, libc)
+	}
+	for path = [system.end, system.initTail]
 	{
 		if path == "" { continue }
 		input, e = files.read(path, false, 0); if e != nil { ret nil, e }
-		if system.musl and path == system.libc { input.soname = "libc.so" }
 		append(request.inputs, input)
 	}
 	recipe.request = request
@@ -256,6 +282,7 @@ fn inTreeLinuxLink(o:BuildOptions, triple:string, objects:[]string, links:[]comp
 	request.machine = recipe.request.machine; request.osABI = recipe.request.osABI; request.interpreter = recipe.request.interpreter
 	request.entry = recipe.request.entry
 	request.linux = recipe.request.linux
+	request.staticExecutable = recipe.request.staticExecutable
 	request.packRelativeRelocs = recipe.request.packRelativeRelocs
 	request.soname = recipe.request.soname; request.runpath = recipe.request.runpath
 	request.symbolic = recipe.request.symbolic; request.retainSymbols = recipe.request.retainSymbols

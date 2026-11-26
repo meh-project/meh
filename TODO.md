@@ -67,11 +67,6 @@ ARM64.
   integer loops. Evaluate frame layouts in encoded-size tests beyond small
   call-free functions. Profile repeated ARM64 frame and instruction analysis.
 
-## Linking
-
-- Add fully static hosted Linux ELF linking and cover the remaining foreign TLS
-  relocation models. Validate glibc and musl.
-
 ## Acceptance and builds
 
 - Verify compiler builds and archive relocation across the six release targets.
