@@ -70,7 +70,8 @@ ARM64.
 
 - Cover fully static hosted Linux ELF linking, custom entry points and TLS
   relocations from foreign objects. Validate glibc and musl.
-- Support lazy Mach-O library and framework loading.
+- Emit macOS 27 lazy-load metadata for Mach-O libraries and frameworks and
+  verify deferred loading with dyld.
 
 ## Acceptance and builds
 
