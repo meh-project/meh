@@ -630,19 +630,28 @@ for name in First Second; do
 @end
 __attribute__((objc_root_class))
 @interface MehLink$name <MehLinkProtocol>
++ (int)checkValue:(int)value;
 @end
 @implementation MehLink$name
++ (int)checkValue:(int)value { return value + 70; }
 @end
+int invoke$name(void) { return [MehLink$name checkValue:3]; }
 EOF
-	/usr/bin/clang -target arm64-apple-macos15 -c "$tmp/objc-$name.m" -o "$tmp/objc-$name.o"
+	/usr/bin/clang -target arm64-apple-macos15 -fobjc-msgsend-selector-stubs -c "$tmp/objc-$name.m" -o "$tmp/objc-$name.o"
+	/usr/bin/nm -u "$tmp/objc-$name.o" | grep -Fq '_objc_msgSend$checkValue:'
 done
 cat > "$tmp/objc-probe.c" <<'EOF'
 extern void *objc_getClass(const char *);
 extern void *objc_getProtocol(const char *);
+extern int invokeFirst(void);
+extern int invokeSecond(void);
+extern int invokeClass(void *, void *, int)
+	__asm("_objc_msgSendClass$checkValue:$_OBJC_CLASS_$_MehLinkFirst");
 int main(void)
 {
 	return !(objc_getClass("MehLinkFirst") && objc_getClass("MehLinkSecond") &&
-		objc_getProtocol("MehLinkProtocol"));
+		objc_getProtocol("MehLinkProtocol") && invokeFirst() == 73 && invokeSecond() == 73 &&
+		invokeClass(0, 0, 3) == 73);
 }
 EOF
 /usr/bin/clang -target arm64-apple-macos15 -c "$tmp/objc-probe.c" -o "$tmp/objc-probe.o"

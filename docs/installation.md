@@ -224,6 +224,9 @@ uses the chosen C driver's C++ frontend and links the platform C++ standard
 library. Cross-builds require a compatible driver and sysroot when using
 external tools.
 
+The built-in Mach-O linker retains Objective-C registration metadata during
+dead stripping and generates the selector-specific message stubs used by Clang.
+
 | Target format | External linker |
 |---|---|
 | ELF (Linux/BSD) | `ld` or the system driver's linker |
