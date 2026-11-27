@@ -13,17 +13,15 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Emit native PE/COFF objects, executables and DLLs. Implement relocations,
-  imports and exports in Meh's own assembler and linker.
-- Implement the Microsoft x64 ABI, including argument and result passing,
-  register preservation, stack alignment, shadow space and structured
-  exception unwinding.
+- Extend Win64 ABI lowering to aggregate calls, aggregate results and callbacks.
+- Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
+  support for foreign inputs.
 - Port runtime threading, synchronisation and virtual memory to Windows.
   Integrate coroutine scheduling and stack management with those primitives.
 - Implement native Windows filesystem, networking and process APIs in the
   standard library. Support Unicode paths and Windows-specific behaviour.
-- Add Windows AMD64 cross-compilation from macOS and Linux, then bootstrap
-  and self-host the compiler on Windows.
+- Cross-build an embedded-runtime Windows compiler and add a PowerShell
+  bootstrap for rebuilding it under Windows.
 - Add release acceptance runners for native Windows and CrossOver. Exercise
   linked executables, DLL loading and calls, and runtime and standard-library
   fixtures in both environments.

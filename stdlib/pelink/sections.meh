@@ -1,0 +1,115 @@
+@mod pelink
+@inc object
+@inc strings
+
+class contribution
+{
+	input:linkObject
+	index:int64
+	source:object.COFFSection
+}
+
+// A stable merge sort preserves input order for matching COFF subsection names.
+fn sortContributions(items:[]contribution, temp:[]contribution, start:int64, end:int64)
+{
+	if end - start <= 1 { ret }
+	middle = start + (end - start) / 2
+	sortContributions(items, temp, start, middle)
+	sortContributions(items, temp, middle, end)
+	left = start; right = middle
+	for at = start; at < end; at += 1
+	{
+		if right >= end or (left < middle and items[left].source.name <= items[right].source.name)
+		{ temp[at] = items[left]; left += 1 }
+		else { temp[at] = items[right]; right += 1 }
+	}
+	for at = start; at < end; at += 1 { items[at] = temp[at] }
+}
+
+extend class linkState
+{
+	fn placeSections() error
+	{
+		contributions = new([]contribution)
+		for input = self.objects
+		{
+			for index, section = input.object.sections
+			{
+				if section.name == ".drectve" and strings.Trim(str(section.data)) != ""
+				{ ret linkError(input.name + ": unsupported linker directives") }
+				if input.discarded[index] or (section.flags & 0x800) != 0 { continue }
+				if section.size == 0 { continue }
+				item = new contribution
+				item.input = input; item.index = index; item.source = section
+				append(contributions, item)
+			}
+		}
+		temp = new([]contribution)
+		for _ = contributions { append(temp, nil) }
+		sortContributions(contributions, temp, 0, len(contributions))
+		total = int64(0)
+		for item = contributions
+		{
+			source = item.source
+			name = sectionName(source.name)
+			flags = source.flags & 0xe20000e0
+			if len(name) > 8 or name == "" or name == ".reloc" or name == ".idata" or name == ".edata" or name == ".imptxt"
+			{ ret linkError(item.input.name + ": unsupported image section name " + name) }
+			s = self.section(name, flags)
+			if s.flags != flags { ret linkError("conflicting section attributes: " + name) }
+			start = align(s.size, int64(1) << source.alignment)
+			total += start - s.size + source.size
+			if total > maxImage { ret linkError("image exceeds size limit") }
+			s.size = start + source.size
+			if source.alignment > s.alignment { s.alignment = source.alignment }
+			item.input.sections[item.index] = new location(s, start)
+		}
+		for name = self.requests
+		{
+			d = self.globals[name]
+			if d == nil or d.symbol.section != 0 { continue }
+			// COFF common records carry size only. Use its natural power of
+			// two divisor, capped at the 32-byte common alignment.
+			s = self.section(".bss", object.COFFRead | object.COFFWrite | object.COFFUninitialised)
+			boundary = d.symbol.value & -d.symbol.value
+			if boundary > 32 { boundary = 32 }
+			start = align(s.size, boundary)
+			total += start - s.size + d.symbol.value
+			if total > maxImage { ret linkError("common data exceeds image size limit") }
+			d.address = new location(s, start); s.size = start + d.symbol.value
+		}
+		for s = self.sections
+		{
+			if (s.flags & object.COFFUninitialised) == 0 { s.data = bytes(s.size) }
+		}
+		for item = contributions
+		{
+			place = item.input.sections[item.index]
+			copy(place.section.data, place.offset, item.source.data)
+		}
+		ret nil
+	}
+
+	fn symbolLocation(input:linkObject, symbol:object.COFFSymbol) location
+	{
+		if symbol.section == -1 { ret new location(nil, symbol.value) }
+		if symbol.section <= 0 { ret nil }
+		at = input.sections[symbol.section - 1]
+		if at == nil or symbol.value > input.object.sections[symbol.section - 1].size { ret nil }
+		ret new location(at.section, at.offset + symbol.value)
+	}
+
+	fn resolve(name:string) location
+	{
+		d = self.globals[name]
+		if d != nil
+		{
+			if d.address != nil { ret d.address }
+			ret self.symbolLocation(d.input, d.symbol)
+		}
+		s = self.imports[name]
+		if s == nil { ret nil }
+		if name == s.symbol { ret s.stub }
+		ret s.iat
+	}
+}

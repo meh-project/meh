@@ -1,0 +1,160 @@
+@mod mehc
+@inc amd64obj
+@inc compiler
+
+@inc nativeasm
+@inc os
+@inc pelink
+@inc strings
+@inc syntax
+
+fn amd64WindowsTarget(triple:string) bool
+{
+	ret strings.HasPrefix(triple, "x86_64-") and strings.HasSuffix(triple, "-windows-msvc")
+}
+
+fn amd64WindowsOptions(o:BuildOptions) bool
+{
+	message = ""
+	if o.runtimeMode != "none" { message = "Windows AMD64 requires --runtime none" }
+	else if o.freestanding or o.entryExplicit or o.linkerScriptExplicit or o.formatExplicit
+	{ message = "Windows AMD64 uses the PE console entry and image format" }
+	else if o.externalRuntimePath != "" or o.externalStdlibPath != "" or o.staticRuntime or o.staticStdlib or o.sharedRuntimeExplicit or o.staticNative
+	{ message = "Windows AMD64 runtime providers are unavailable" }
+	else if o.debugInfo or o.emitAsm or len(o.sanitizers) != 0 or o.leakcheck or o.libraryWholeObject
+	{ message = "Windows AMD64 does not support the requested backend options" }
+	else if (o.linker != "" and o.linker != "mld") or len(o.frameworks) != 0 or len(o.extraArgs) != 0
+	{ message = "Windows AMD64 requires the in-process PE linker" }
+	if message == "" { ret true }
+	diagnosticMessage("error: " + message)
+	ret false
+}
+
+fn windowsStartup(main:AMD64ScalarFunction) []byte, error
+{
+	// The loader enters with the Win64 stack contract. The internal main
+	// takes no parameters and the entry exits without returning to the loader.
+	source = ".text\n.globl meh_console_start\n.seh_proc meh_console_start\nmeh_console_start:\n"
+	source += "subq $40, %rsp\n.seh_stackalloc 40\n.seh_endprologue\n"
+	source += "call " + main.symbol + "\n"
+	if len(main.sig.results) != 0 { source += "movl %eax, %ecx\n" }
+	else { source += "xorl %ecx, %ecx\n" }
+	source += "call ExitProcess\nud2\n.seh_endproc\n"
+	ret nativeasm.AssembleAMD64COFF("<Windows startup>", source, new([]string))
+}
+
+fn windowsBuildInputs(a:compiler.Analyzer, items:[]syntax.Node, primary:string, o:BuildOptions, tmp:string) []pelink.Input, error
+{
+	triple = selectedTarget(o)
+	assets, failure = collectAssembly(a.emissionItems(items), primary, triple, a.stdlibDir, o.declaredNativeSources)
+	if failure != "" { ret nil, error(failure) }
+	inputs = new([]pelink.Input)
+	for index, asset = assets
+	{
+		if asset.kind == "asm"
+		{
+			source, e = assemblyAssetText(asset)
+			if e != nil { ret nil, e }
+			data, e = nativeasm.AssembleAMD64COFF(asset.path, source, o.asmDefines)
+			if e != nil { ret nil, e }
+			append(inputs, new pelink.Input(asset.path, data))
+			continue
+		}
+		if asset.kind != "c" and asset.kind != "cpp" { ret nil, error("Windows native inputs require C, C++ or assembly") }
+		if !o.sysrootExplicit or !os.Isdir(o.sysroot) { ret nil, error("Windows C and C++ inputs require an explicit SDK --sysroot") }
+		driver = nativeCompiler(o, asset.kind == "cpp")
+		out = os.PathJoin(tmp, "native-" + index.str() + ".obj")
+		command = [driver, "--target=" + triple, "--sysroot=" + o.sysroot, "-c", asset.path, "-o", out]
+		printVerbose(o, command)
+		so, se, code, runError = runCmd(command)
+		if runError != "" or code != "0" { showOut(so, se); ret nil, error("Windows native compilation failed for " + asset.path) }
+		data, e = readBuildCacheBytes(out, pelink.MaxInputBytes)
+		if e != nil { ret nil, e }
+		append(inputs, new pelink.Input(asset.path, data))
+	}
+	paths = new([]string)
+	for path = o.linkArgs { append(paths, path) }
+	for link = collectLinks(a.emissionItems(items))
+	{
+		if link.os != "" and link.os != "windows" { continue }
+		if len(link.frameworks) != 0 { ret nil, error("Windows link inputs cannot include frameworks") }
+		for library = link.libs
+		{
+			path = library
+			if !strings.HasSuffix(strings.ToLower(path), ".lib") { path += ".lib" }
+			if !os.Isreg(path) { path = os.PathJoin(dirOf(primary), path) }
+			if !os.Isreg(path) and o.sysroot != "" { path = os.PathJoin(os.PathJoin(o.sysroot, "lib"), os.Base(path)) }
+			append(paths, path)
+		}
+	}
+	for path = a.dynlibPaths()
+	{
+		append(paths, os.PathJoin(os.Dir(path), stemName(path) + ".lib"))
+	}
+	seen = new(map[string]bool)
+	for path = paths
+	{
+		path = canonicalPath(path)
+		if seen[path] { continue }
+		seen[path] = true
+		lower = strings.ToLower(path)
+		if !strings.HasSuffix(lower, ".lib") and !strings.HasSuffix(lower, ".obj") and !strings.HasSuffix(lower, ".o")
+		{ ret nil, error("Windows link inputs must be explicit .obj or .lib paths: " + path) }
+		data, e = readBuildCacheBytes(path, pelink.MaxInputBytes)
+		if e != nil { ret nil, error(path + ": " + e.str()) }
+		append(inputs, new pelink.Input(path, data))
+	}
+	ret inputs, nil
+}
+
+fn finishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge) int64
+{
+	e = publishWindowsBuild(a, items, primary, output, o, program, main, contract, bridges)
+	if e == nil { ret 0 }
+	diagnosticMessage("error: " + e.str())
+	ret 1
+}
+
+fn publishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge) error
+{
+	compiled, e = amd64obj.EncodeCOFF(program)
+	if e != nil { ret e }
+	if amd64ObjectOnly(o)
+	{
+		if !publishBuildOutput(output, compiled, 0o644, "", "", o) { ret error("could not publish Windows object") }
+		ret nil
+	}
+	tmp = buildWorkspace()
+	if os.Mkdirall(tmp, 0o755) != nil { ret error("could not create Windows build workspace") }
+	defer cleanupBuildWorkspace(tmp)
+	inputs, e = windowsBuildInputs(a, items, primary, o, tmp)
+	if e != nil { ret e }
+	append(inputs, new pelink.Input("Meh code", compiled))
+	exports = new([]string)
+	if len(bridges) != 0
+	{
+		assembly = [".text\n"]
+		for bridge = bridges
+		{
+			source, e = windowsBridgeAssembly(bridge)
+			if e != nil { ret e }
+			append(assembly, source)
+			if bridge.exported { append(exports, bridge.entry) }
+		}
+		data, e = nativeasm.AssembleAMD64COFF("<Win64 ABI bridges>", strings.Join(assembly, ""), new([]string))
+		if e != nil { ret e }
+		append(inputs, new pelink.Input("Meh Win64 bridges", data))
+	}
+	if main != nil
+	{
+		startup, e = windowsStartup(main)
+		if e != nil { ret e }
+		append(inputs, new pelink.Input("Meh startup", startup))
+		options = new pelink.Options; options.entry = "meh_console_start"; options.systemImports = true
+		data, e = pelink.Link(inputs, options)
+		if e != nil { ret e }
+		if !publishBuildOutput(output, data, 0o755, "", "", o) { ret error("could not publish Windows executable") }
+		ret nil
+	}
+	ret windowsLibrary(output, o, inputs, contract, items, exports)
+}

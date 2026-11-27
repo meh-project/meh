@@ -1,0 +1,198 @@
+@mod pelink
+@inc object
+@inc ar
+@inc strings
+
+class importSymbol
+{
+	dll:string
+	symbol:string
+	name:string
+	ordinal:int64
+	hint:int64
+	code:bool
+	iat:location
+	stub:location
+	lookup:int64
+	nameOffset:int64
+}
+
+class importDLL
+{
+	name:string
+	symbols:[]importSymbol
+	lookup:int64
+	iat:int64
+	nameOffset:int64
+
+	fn init(name:string) { self.name = name; self.symbols = new([]importSymbol) }
+}
+
+class importTable
+{
+	data:imageSection
+	stubs:imageSection
+	dlls:[]importDLL
+
+	fn init() { self.dlls = new([]importDLL) }
+}
+
+extend class linkState
+{
+	fn addSystemImports()
+	{
+		// Windows startup needs only this system import in runtime-none builds.
+		self.registerImport("KERNEL32.dll", "ExitProcess", "ExitProcess", 0, 0, true)
+	}
+
+	fn registerImport(dll:string, symbol:string, name:string, ordinal:int64, hint:int64, code:bool)
+	{
+		s = new importSymbol
+		s.dll = dll; s.symbol = symbol; s.name = name; s.ordinal = ordinal; s.hint = hint; s.code = code
+		if code { self.imports[symbol] = s }
+		self.imports["__imp_" + symbol] = s
+	}
+
+	fn addImportObject(data:[]byte) error
+	{
+		if len(data) < 20 or get(data, 4, 2) != 0 or get(data, 6, 2) != object.COFFAMD64 or get(data, 12, 4) != len(data) - 20
+		{ ret linkError("unsupported import object header") }
+		info = get(data, 18, 2); hint = get(data, 16, 2)
+		kind = info & 3; nameType = info >> 2
+		if kind > 2 or nameType > 4 { ret linkError("unsupported import object type") }
+		parts = new([]string); start = int64(20)
+		for at = 20; at < len(data); at += 1
+		{
+			if data[at] != 0 { continue }
+			if at == start { ret linkError("empty import object name") }
+			append(parts, str(data, start, at - start)); start = at + 1
+		}
+		count = 2
+		if nameType == 4 { count = 3 }
+		if start != len(data) or len(parts) != count { ret linkError("invalid import object names") }
+		symbol = parts[0]; dll = parts[1]; name = symbol; ordinal = int64(0)
+		if nameType == 0 { ordinal = hint; name = ""; if ordinal == 0 { ret linkError("invalid import ordinal") } }
+		if nameType == 2 or nameType == 3
+		{
+			if symbol[0] == 95 or symbol[0] == 64 or symbol[0] == 63 { name = symbol[1:] }
+			if nameType == 3
+			{
+				stop = strings.IndexOf(name, "@")
+				if stop >= 0 { name = name[:stop] }
+			}
+			if name == "" { ret linkError("invalid decorated import name") }
+		}
+		if nameType == 4 { name = parts[2] }
+		self.registerImport(dll, symbol, name, ordinal, hint, kind == 0)
+		ret nil
+	}
+
+	fn planImports() importTable, error
+	{
+		table = new importTable
+		byName = new(map[string]importDLL)
+		selected = new(map[string]bool)
+		stubBytes = int64(0)
+		for name = self.requests
+		{
+			if self.globals[name] != nil { continue }
+			s = self.imports[name]
+			if s == nil { continue }
+			if name == s.symbol
+			{
+				if table.stubs == nil { table.stubs = self.section(".imptxt", object.COFFCode | object.COFFRead | object.COFFExecute) }
+				s.stub = new location(table.stubs, stubBytes); stubBytes += 6
+			}
+			key = strings.ToLower(s.dll)
+			if selected[key + "\x00" + s.symbol] { continue }
+			selected[key + "\x00" + s.symbol] = true
+			dll = byName[key]
+			if dll == nil { dll = new importDLL(s.dll); byName[key] = dll; append(table.dlls, dll) }
+			append(dll.symbols, s)
+		}
+		if len(table.dlls) == 0 { ret table, nil }
+		if table.stubs != nil { table.stubs.size = stubBytes; table.stubs.data = bytes(stubBytes) }
+		s = self.section(".idata", object.COFFRead | object.COFFWrite | object.COFFInitialised)
+		table.data = s
+		descBytes = (len(table.dlls) + 1) * 20
+		at = align(descBytes, 8)
+		for dll = table.dlls { dll.lookup = at; at += (len(dll.symbols) + 1) * 8 }
+		iat = at
+		for dll = table.dlls
+		{
+			dll.iat = at
+			for index, symbol = dll.symbols
+			{
+				symbol.lookup = dll.lookup + index * 8
+				symbol.iat = new location(s, at); at += 8
+			}
+			at += 8
+		}
+		self.directory(12, s, iat, at - iat)
+		for dll = table.dlls
+		{
+			dll.nameOffset = at; at += len(dll.name) + 1
+			for symbol = dll.symbols
+			{
+				if symbol.ordinal != 0 { continue }
+				at = align(at, 2); symbol.nameOffset = at
+				at += len(symbol.name) + 3
+			}
+		}
+		if at > maxImage { ret nil, linkError("import table exceeds size limit") }
+		s.size = at; s.data = bytes(at)
+		self.directory(1, s, 0, descBytes)
+		ret table, nil
+	}
+
+	fn writeImports(table:importTable)
+	{
+		if table.data == nil { ret }
+		s = table.data
+		for index, dll = table.dlls
+		{
+			at = index * 20
+			put(s.data, at, 4, s.rva + dll.lookup)
+			put(s.data, at + 12, 4, s.rva + dll.nameOffset)
+			put(s.data, at + 16, 4, s.rva + dll.iat)
+			copy(s.data, dll.nameOffset, strbytes(dll.name))
+			for symbol = dll.symbols
+			{
+				value = s.rva + symbol.nameOffset
+				if symbol.ordinal != 0 { value = int64((uint64(1) << 63) | uint64(symbol.ordinal)) }
+				else
+				{
+					put(s.data, symbol.nameOffset, 2, symbol.hint)
+					copy(s.data, symbol.nameOffset + 2, strbytes(symbol.name))
+				}
+				put(s.data, symbol.lookup, 8, value)
+				put(s.data, symbol.iat.offset, 8, value)
+				if symbol.stub == nil { continue }
+				stub = symbol.stub; out = stub.section.data
+				out[stub.offset] = 0xff; out[stub.offset + 1] = 0x25
+				put(out, stub.offset + 2, 4, symbol.iat.rva() - stub.rva() - 6)
+			}
+		}
+	}
+}
+
+// ImportLibrary builds a COFF archive of short, named code import objects.
+fn ImportLibrary(dll:string, names:[]string) []byte, error
+{
+	if dll == "" or strings.IndexOf(dll, "\x00") >= 0 { ret nil, linkError("invalid import library DLL name") }
+	archive = new ar.Archive; archive.format = ar.FormatCOFF
+	for index, name = names
+	{
+		if name == "" or strings.IndexOf(name, "\x00") >= 0 { ret nil, linkError("invalid import library symbol") }
+		data = bytes(20 + len(name) + len(dll) + 2)
+		put(data, 2, 2, 65535); put(data, 6, 2, object.COFFAMD64)
+		put(data, 12, 4, len(data) - 20); put(data, 18, 2, 4)
+		copy(data, 20, strbytes(name)); copy(data, 21 + len(name), strbytes(dll))
+		append(archive.members, ar.NewMember(dll, data))
+		for alias = [name, "__imp_" + name]
+		{
+			s = new ar.Symbol; s.name = alias; s.member = index; append(archive.symbols, s)
+		}
+	}
+	ret ar.Encode(archive)
+}

@@ -264,6 +264,19 @@ Native address checks cover memory regions poisoned by the ASan runtime.
 
 ## Cross builds
 
+For a Windows AMD64 console executable, run
+
+```sh
+mehc build main.meh --target windows/amd64 --runtime none -o main.exe
+```
+
+Meh assembles and links pure Windows cross-builds in process. The same target
+supports declarative static `.lib` archives and `.dll` outputs with companion
+import libraries. Win64 scalar C calls and exports support mixed integer and
+floating-point arguments, including stack arguments. Mixed C/C++ inputs use
+`--cc` or `--cxx` and require an explicit Windows SDK `--sysroot`. Use
+`mld --pe --help` to link COFF objects and libraries directly.
+
 Select a target with `-T os/arch` or a raw LLVM triple. Synonyms such as
 `darwin/aarch64` and `macos/arm64` select the same target. Hosted cross builds
 keep shared Meh libraries by default; they do not implicitly choose a static

@@ -1,0 +1,128 @@
+@mod mehc
+@inc compiler
+@inc strings
+
+class WindowsAMD64Bridge
+{
+	entry:string
+	target:string
+	signature:compiler.FnSig
+	exported:bool
+
+	fn init(entry:string, target:string, signature:compiler.FnSig, exported:bool)
+	{
+		self.entry = entry; self.target = target; self.signature = signature; self.exported = exported
+	}
+}
+
+fn win64ScalarCall(parameters:[]compiler.SType) compiler.SysVCall
+{
+	// A position belongs to both register files. Stack arguments begin after
+	// the four positional home slots, regardless of how many registers are used.
+	out = new compiler.SysVCall
+	out.stackBytes = 32
+	registers = [int64(1), 2, 8, 9]
+	for index, t = parameters
+	{
+		slot = new compiler.SysVArgument
+		if index >= 4 { slot.stackOffset = out.stackBytes; out.stackBytes += 8 }
+		else if t.kind == compiler.TK.Float { append(slot.locations, 16 + index) }
+		else { append(slot.locations, registers[index]) }
+		append(out.arguments, slot)
+	}
+	ret out
+}
+
+fn windowsABIRegister(location:int64) string
+{
+	if location >= 16 { ret "%xmm" + (location - 16).str() }
+	ret ["%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"][location]
+}
+
+fn windowsABIStack(offset:int64) string { ret offset.str() + "(%rsp)" }
+
+fn windowsABICopy(parts:[]string, source:compiler.SysVCall, target:compiler.SysVCall, frame:int64, scratch:int64)
+{
+	// Stage registers before moving between the two register assignments.
+	// R11 is volatile in both conventions.
+	for i, slot = source.arguments
+	{
+		at = windowsABIStack(scratch + i * 8)
+		if slot.stackOffset >= 0
+		{
+			append(parts, "movq " + windowsABIStack(frame + 8 + slot.stackOffset) + ", %r11\n")
+			append(parts, "movq %r11, " + at + "\n")
+		}
+		else { append(parts, "movq " + windowsABIRegister(slot.locations[0]) + ", " + at + "\n") }
+	}
+	for i, slot = target.arguments
+	{
+		at = windowsABIStack(scratch + i * 8)
+		if slot.stackOffset >= 0
+		{
+			append(parts, "movq " + at + ", %r11\n")
+			append(parts, "movq %r11, " + windowsABIStack(slot.stackOffset) + "\n")
+		}
+		else { append(parts, "movq " + at + ", " + windowsABIRegister(slot.locations[0]) + "\n") }
+	}
+}
+
+fn windowsBridgeAssembly(bridge:WindowsAMD64Bridge) string, error
+{
+	sig = bridge.signature
+	if !amd64ScalarLibrarySignature(sig) { ret "", error("Win64 ABI supports scalar arguments and results: " + bridge.target) }
+	sysv = compiler.SysVClassifyCall(sig.params, nil, new(map[string]compiler.StructInfo))
+	win = win64ScalarCall(sig.params)
+	incoming = sysv; outgoing = win
+	if bridge.exported { incoming = win; outgoing = sysv }
+	scratch = outgoing.stackBytes
+	saves = (scratch + len(sig.params) * 8 + 15) & ~15
+	end = saves
+	if bridge.exported { end += 176 }
+	frame = ((end + 7) & ~15) + 8
+	if frame >= 4096 { ret "", error("Win64 ABI bridge frame requires stack probing: " + bridge.target) }
+	parts = [".globl " + bridge.entry + "\n.seh_proc " + bridge.entry + "\n" + bridge.entry + ":\n"]
+	append(parts, "subq $" + frame.str() + ", %rsp\n.seh_stackalloc " + frame.str() + "\n")
+	if bridge.exported
+	{
+		for index, reg = ["rdi", "rsi"]
+		{
+			at = saves + 160 + index * 8
+			append(parts, "movq %" + reg + ", " + windowsABIStack(at) + "\n.seh_savereg " + reg + ", " + at.str() + "\n")
+		}
+		for reg = 6; reg < 16; reg += 1
+		{
+			at = saves + (reg - 6) * 16
+			name = "xmm" + reg.str()
+			append(parts, "movdqu %" + name + ", " + windowsABIStack(at) + "\n.seh_savexmm " + name + ", " + at.str() + "\n")
+		}
+	}
+	append(parts, ".seh_endprologue\n")
+	windowsABICopy(parts, incoming, outgoing, frame, scratch)
+	append(parts, "call " + bridge.target + "\n")
+	if bridge.exported
+	{
+		for index, reg = ["rdi", "rsi"] { append(parts, "movq " + windowsABIStack(saves + 160 + index * 8) + ", %" + reg + "\n") }
+		for reg = 6; reg < 16; reg += 1 { append(parts, "movdqu " + windowsABIStack(saves + (reg - 6) * 16) + ", %xmm" + reg.str() + "\n") }
+	}
+	append(parts, "addq $" + frame.str() + ", %rsp\nretq\n.seh_endproc\n")
+	ret strings.Join(parts, ""), nil
+}
+
+extend class AMD64ScalarModule
+{
+	fn addWindowsBridge(entry:string, target:string, sig:compiler.FnSig, exported:bool) string
+	{
+		if self.windowsBridges == nil { self.windowsBridges = new([]WindowsAMD64Bridge) }
+		if entry == ""
+		{
+			for bridge = self.windowsBridges
+			{
+				if !bridge.exported and bridge.target == target and bridge.signature == sig { ret bridge.entry }
+			}
+			entry = "meh.win.import." + len(self.windowsBridges).str()
+		}
+		append(self.windowsBridges, new WindowsAMD64Bridge(entry, target, sig, exported))
+		ret entry
+	}
+}

@@ -1,0 +1,143 @@
+@mod object
+@inc strings
+
+fn coffPut(data:[]byte, at:int64, width:int64, value:int64)
+{
+	for i = 0; i < width; i += 1 { data[at + i] = byte(value >> (i * 8)) }
+}
+
+fn coffCopy(dst:[]byte, at:int64, src:[]byte)
+{
+	for i, b = src { dst[at + i] = b }
+}
+
+class coffNames
+{
+	data:[]byte
+	offsets:map[string]int64
+
+	fn init()
+	{
+		self.data = bytes(4)
+		self.offsets = new(map[string]int64)
+	}
+
+	fn add(name:string) int64
+	{
+		offset, found = self.offsets[name]
+		if found { ret offset }
+		offset = len(self.data)
+		self.offsets[name] = offset
+		for b = strbytes(name) { append(self.data, b) }
+		append(self.data, byte(0))
+		ret offset
+	}
+}
+
+fn coffValidName(name:string) bool
+{
+	ret name != "" and strings.IndexOf(name, "\x00") < 0
+}
+
+fn coffSymbolSection(index:int64, count:int64) bool
+{
+	ret index >= -2 and index <= count
+}
+
+// EncodeCOFF writes a deterministic AMD64 relocatable object.
+fn EncodeCOFF(input:COFFObject) []byte, error
+{
+	if input == nil or len(input.sections) > 32767 or len(input.symbols) > COFFMaxBytes / 18
+	{ ret nil, coffError("object exceeds section or symbol limit") }
+	names = new coffNames
+	sectionNames = new([]string)
+	size = 20 + len(input.sections) * 40 + len(input.symbols) * 18
+	for section = input.sections
+	{
+		if section == nil or !coffValidName(section.name) or section.alignment < 0 or section.alignment > 13 or section.flags < 0 or section.flags > 0xffffffff or (section.flags & 0x01f00000) != 0
+		{ ret nil, coffError("invalid section attributes") }
+		name = section.name
+		if len(name) > 8 or name[0] == 47
+		{
+			name = "/" + names.add(name).str()
+			if len(name) > 8 { ret nil, coffError("section name offset exceeds COFF limit") }
+		}
+		append(sectionNames, name)
+		if section.size < 0 or section.size > COFFMaxBytes or len(section.relocations) > 65535
+		{ ret nil, coffError("section or relocation count exceeds limit") }
+		if (section.flags & COFFUninitialised) != 0
+		{
+			if len(section.data) != 0 or len(section.relocations) != 0 { ret nil, coffError("zero-fill section contains data") }
+		}
+		else if section.size != len(section.data) { ret nil, coffError("inconsistent section extent") }
+		for reloc = section.relocations
+		{
+			if reloc == nil { ret nil, coffError("missing relocation") }
+			width = COFFRelocationWidth(reloc.kind)
+			if width == 0 or reloc.offset < 0 or reloc.offset > len(section.data) - width or reloc.symbol < 0 or reloc.symbol >= len(input.symbols) or input.symbols[reloc.symbol] == nil
+			{ ret nil, coffError("invalid relocation in " + section.name) }
+		}
+		size += len(section.data) + len(section.relocations) * 10
+		if size > COFFMaxBytes { ret nil, coffError("object exceeds size limit") }
+	}
+	for index = 0; index < len(input.symbols); index += 1
+	{
+		symbol = input.symbols[index]
+		if symbol == nil or !coffValidName(symbol.name) or !coffSymbolSection(symbol.section, len(input.sections)) or symbol.value < 0 or symbol.value > 0xffffffff or symbol.kind < 0 or symbol.kind > 65535 or symbol.storage < 0 or symbol.storage > 255
+		{ ret nil, coffError("invalid symbol") }
+		if len(symbol.name) > 8 { names.add(symbol.name) }
+		aux = len(symbol.auxiliary) / 18
+		if len(symbol.auxiliary) % 18 != 0 or aux > 255 or aux >= len(input.symbols) - index { ret nil, coffError("invalid auxiliary records") }
+		for slot = 1; slot <= aux; slot += 1
+		{
+			if input.symbols[index + slot] != nil { ret nil, coffError("auxiliary slot overlaps a symbol") }
+		}
+		index += aux
+	}
+	if len(names.data) > COFFMaxBytes - size { ret nil, coffError("object exceeds size limit") }
+	out = bytes(size + len(names.data))
+	coffPut(out, 0, 2, COFFAMD64)
+	coffPut(out, 2, 2, len(input.sections))
+	coffPut(out, 12, 4, len(input.symbols))
+	position = 20 + len(input.sections) * 40
+	for index, section = input.sections
+	{
+		at = 20 + index * 40
+		coffCopy(out, at, strbytes(sectionNames[index]))
+		coffPut(out, at + 16, 4, section.size)
+		coffPut(out, at + 36, 4, section.flags | ((section.alignment + 1) << 20))
+		if len(section.data) > 0
+		{
+			coffPut(out, at + 20, 4, position)
+			coffCopy(out, position, section.data)
+			position += len(section.data)
+		}
+		if len(section.relocations) == 0 { continue }
+		coffPut(out, at + 24, 4, position)
+		coffPut(out, at + 32, 2, len(section.relocations))
+		for reloc = section.relocations
+		{
+			coffPut(out, position, 4, reloc.offset)
+			coffPut(out, position + 4, 4, reloc.symbol)
+			coffPut(out, position + 8, 2, reloc.kind)
+			position += 10
+		}
+	}
+	coffPut(out, 8, 4, position)
+	for symbol = input.symbols
+	{
+		if symbol == nil { position += 18; continue }
+		if len(symbol.name) <= 8 { coffCopy(out, position, strbytes(symbol.name)) }
+		else { coffPut(out, position + 4, 4, names.offsets[symbol.name]) }
+		coffPut(out, position + 8, 4, symbol.value)
+		coffPut(out, position + 12, 2, symbol.section)
+		coffPut(out, position + 14, 2, symbol.kind)
+		coffPut(out, position + 16, 1, symbol.storage)
+		coffPut(out, position + 17, 1, len(symbol.auxiliary) / 18)
+		if len(symbol.auxiliary) > 0 { coffCopy(out, position + 18, symbol.auxiliary) }
+		position += 18
+	}
+	coffPut(names.data, 0, 4, len(names.data))
+	coffCopy(out, position, names.data)
+	ret out, nil
+}
