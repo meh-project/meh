@@ -1,6 +1,5 @@
 #!/bin/sh
 set -eu
-export MEH_BACKEND=llvm
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mehc=${MEHC:-$root/mehc/mehc}
@@ -27,35 +26,21 @@ fn main()
 }
 EOF
 
-MEH_CACHE_DIR="$tmp/ir-cache" MEHPROCS=1 "$mehc" emit-ir "$tmp/main.meh" \
-	--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
-	-o "$tmp/main.ll" --force >/dev/null || fail "could not emit ProfileStop IR"
-profile_symbol=$(awk '
-/^define internal void @mehfn.profileDisable\(\)/ { active=1; next }
-active && /call void @f[0-9]+\(\)/ {
-	symbol=$0
-	sub(/^.*call void @/, "", symbol)
-	sub(/\(\).*$/, "", symbol)
-}
-active && /^}/ { print symbol; exit }
-' "$tmp/main.ll")
-[ -n "$profile_symbol" ] || fail "ProfileStop did not call an anonymised native profiler symbol"
-
-for shards in 1 2
+for mode in default symbols
 do
-	output=$tmp/profile-stop-$shards
-	if [ "$shards" = 1 ]; then
-		MEH_CACHE_DIR="$tmp/cache-$shards" MEHPROCS=1 "$mehc" build "$tmp/main.meh" \
+	output=$tmp/profile-stop-$mode
+	if [ "$mode" = default ]; then
+		MEH_CACHE_DIR="$tmp/cache-$mode" MEHPROCS=1 "$mehc" build "$tmp/main.meh" \
 			--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
 			-o "$output" --force >/dev/null || fail "explicit ProfileStop did not link"
 	else
-		MEH_CACHE_DIR="$tmp/cache-$shards" MEHPROCS=1 MEH_LLVM_SHARDS=$shards "$mehc" build "$tmp/main.meh" \
+		MEH_CACHE_DIR="$tmp/cache-$mode" MEHPROCS=1 "$mehc" build "$tmp/main.meh" \
 			--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
-			-o "$output" --force >/dev/null || fail "explicit ProfileStop did not link with $shards LLVM shards"
+			--profile-symbols -o "$output" --force >/dev/null || fail "explicit ProfileStop did not link with --profile-symbols"
 	fi
 	object_symbols=$("$object_inspector" "$output") || exit 1
-	printf '%s\n' "$object_symbols" | grep -Eq "(^|[[:space:]])_?$profile_symbol$" ||
-		fail "explicit ProfileStop omitted native profiler symbol $profile_symbol with $shards LLVM shards"
+	printf '%s\n' "$object_symbols" | grep -Eq '(^|[[:space:]])_?meh_profile_disable$' ||
+		fail "explicit ProfileStop omitted meh_profile_disable in $mode mode"
 done
 
 echo "profile stop linking: ok"

@@ -4,7 +4,6 @@ export MEH_BACKEND=llvm
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/scripts/bench-lib.sh"
-bench_require_root "$root"
 seed="${1:-${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/build/standalone-v0/mehc}"
 mode=${2:-all}
 case "$mode" in
@@ -61,6 +60,7 @@ CASES
 echo 'profile report controls: ok'
 [ "$mode" != report ] || exit 0
 
+bench_require_root "$root"
 [ -x "$seed" ] || fail "stage1 compiler not found: $seed"
 
 MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \

@@ -17,12 +17,30 @@ fail()
 	exit 1
 }
 
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/cache" "$seed" build "$root/tests/image/bmp_emit.meh" \
-		-o "$tmp/bmp-emit" --force --opt=none >/dev/null || fail "could not build BMP emitter"
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/inspect-cache" "$seed" build "$root/tests/image/bmp_inspect.meh" \
-		-o "$tmp/bmp-inspect" --force --opt=none >/dev/null || fail "could not build BMP inspector"
+stage1=false
+case "$seed" in
+	*/standalone-v0/mehc) stage1=true ;;
+esac
+
+build_fixture()
+{
+	cache_name=$1
+	source=$2
+	output=$3
+	if $stage1; then
+		MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
+			MEH_CACHE_DIR="$tmp/$cache_name" "$seed" build \
+			"$source" -o "$output" --force --opt=none >/dev/null
+	else
+		env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
+			MEH_CACHE_DIR="$tmp/$cache_name" "$seed" build \
+			"$source" --stdlib "$root/stdlib" --static-runtime --static-stdlib \
+			-o "$output" --force --opt=none >/dev/null
+	fi
+}
+
+build_fixture cache "$root/tests/image/bmp_emit.meh" "$tmp/bmp-emit" || fail "could not build BMP emitter"
+build_fixture inspect-cache "$root/tests/image/bmp_inspect.meh" "$tmp/bmp-inspect" || fail "could not build BMP inspector"
 "$tmp/bmp-emit" "$tmp/opaque.bmp" || fail "could not emit opaque BMP"
 "$tmp/bmp-emit" "$tmp/alpha.bmp" alpha || fail "could not emit alpha BMP"
 

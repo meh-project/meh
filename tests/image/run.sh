@@ -12,30 +12,44 @@ fail()
 	exit 1
 }
 
-[ -x "$seed" ] || fail "stage1 compiler not found: $seed"
+[ -x "$seed" ] || fail "compiler not found: $seed"
 
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/test-cache" "$seed" build \
-		"$root/tests/toolchain/imagepkg.meh" -o "$tmp/image-test" --force --opt=none >/dev/null || fail "could not build image suite"
+stage1=false
+case "$seed" in
+	*/standalone-v0/mehc) stage1=true ;;
+esac
+
+build_fixture()
+{
+	cache_name=$1
+	source=$2
+	output=$3
+	if $stage1; then
+		MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
+			MEH_CACHE_DIR="$tmp/$cache_name" "$seed" build \
+			"$source" -o "$output" --force --opt=none >/dev/null
+	else
+		env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
+			MEH_CACHE_DIR="$tmp/$cache_name" "$seed" build \
+			"$source" --stdlib "$root/stdlib" --static-runtime --static-stdlib \
+			-o "$output" --force --opt=none >/dev/null
+	fi
+}
+
+build_fixture test-cache "$root/tests/toolchain/imagepkg.meh" "$tmp/image-test" || fail "could not build image suite"
 "$tmp/image-test" -q || fail "image suite failed"
 
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/bmp-cache" "$seed" build \
-		"$root/tests/image/bmppkg.meh" -o "$tmp/bmp-test" --force --opt=none >/dev/null || fail "could not build BMP suite"
+build_fixture bmp-cache "$root/tests/image/bmppkg.meh" "$tmp/bmp-test" || fail "could not build BMP suite"
 "$tmp/bmp-test" -q || fail "BMP suite failed"
 
 "$root/tests/image/bmp_interop.sh" "$seed"
 
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/png-cache" "$seed" build \
-		"$root/tests/image/pngpkg.meh" -o "$tmp/png-test" --force --opt=none >/dev/null || fail "could not build PNG suite"
+build_fixture png-cache "$root/tests/image/pngpkg.meh" "$tmp/png-test" || fail "could not build PNG suite"
 "$tmp/png-test" -q || fail "PNG suite failed"
 
 "$root/tests/image/png_interop.sh" "$seed"
 
-MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/nil-build-cache" "$seed" build \
-		"$root/tests/image/nil_image.meh" -o "$tmp/nil-image" --force --opt=none >/dev/null || fail "could not build nil image fixture"
+build_fixture nil-build-cache "$root/tests/image/nil_image.meh" "$tmp/nil-image" || fail "could not build nil image fixture"
 if "$tmp/nil-image" >"$tmp/nil-image.log" 2>&1; then
 	fail "nil image access unexpectedly succeeded"
 fi
