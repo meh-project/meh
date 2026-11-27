@@ -14,6 +14,8 @@ unset MEH_BACKEND
 mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc "${ASSEMBLY_MC:-}")
 ar=$(sh "$root/scripts/llvm-tool.sh" llvm-ar "${ASSEMBLY_AR:-}")
 objcopy=$(sh "$root/scripts/llvm-tool.sh" llvm-objcopy)
+readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
+dwarf=$(sh "$root/scripts/llvm-tool.sh" llvm-dwarfdump)
 "$mc" --version | grep -Eq '23\.1\.6([[:space:]]|$)'
 target=linux/arm64
 triple=aarch64-linux-musl
@@ -46,6 +48,23 @@ compare_text simd
 "$objcopy" --dump-section ".text=$work/roundtrip.bin" "$work/roundtrip.o"
 cmp "$work/simd-llvm.bin" "$work/roundtrip.bin"
 
+compare_text prefalign
+for producer in meh llvm; do
+	object="$work/prefalign-$producer.o"
+	"$readobj" --sections --symbols --relocations "$object" > "$work/metadata"
+	awk -f "$fixture/../assembly_acceptance/metadata.awk" "$work/metadata" |
+		grep -E '^(section \.text |symbol (short_body|capped_body|relaxing_body) |relocation \.rela\.text )' |
+		LC_ALL=C sort > "$work/$producer.metadata"
+	"$dwarf" --eh-frame --debug-line "$object" > "$work/dwarf"
+	# CIE ownership and encoding choices can differ. Compare the relocated
+	# FDE ranges, interpreted CFA rows and decoded line table rows.
+	awk '/ FDE / { sub(/^.* pc=/, "pc="); print }
+		/^  0x[0-9a-f]+: CFA=/ { print }
+		/^0x[0-9a-f]+[[:space:]]+[0-9]/ { print $1, $2, $3, $4, $5, $6, $NF }' "$work/dwarf" > "$work/$producer.dwarf"
+done
+diff -u "$work/llvm.metadata" "$work/meh.metadata"
+diff -u "$work/llvm.dwarf" "$work/meh.dwarf"
+
 reject() {
 	cpu=$1 line=$2 diagnostic=$3
 	rm -f "$work/probe.a"
@@ -71,7 +90,13 @@ for row in 'arrangement:sshll2 v0.8h, v1.8b, #0' 'second source:uzp1 v0.4h, v1.4
 	printf '.text\n%s\n' "${row#*:}" > "$work/probe.s"
 	reject cortex-a76 2 "${row%%:*}"
 done
+printf '.text\n.prefalign 4, .Lmissing, nop\nret\n' > "$work/probe.s"
+reject cortex-a76 2 'missing .prefalign end symbol'
+printf '.text\n.Lend:\n.prefalign 4, .Lend, nop\nret\n' > "$work/probe.s"
+reject cortex-a76 3 'is before the directive'
+printf '.text\n.prefalign 4, .Lend, nop\nret\n.data\n.Lend:\n' > "$work/probe.s"
+reject cortex-a76 2 'must be in the current section'
 target=linux/amd64
 if build; then printf 'Cortex-A76 accepted for AMD64\n' >&2; exit 1; fi
 grep -F "CPU 'cortex-a76' requires an ARM64 target" "$work/build.log"
-printf 'Cortex-A76 feature policy and SIMD reference comparisons pass\n'
+printf 'Cortex-A76 feature policy, SIMD and preferred alignment reference comparisons pass\n'

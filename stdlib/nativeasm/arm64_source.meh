@@ -19,9 +19,8 @@ class armSourceSection
 	items:[]arm64obj.Item
 	debugLines:asmLineSequence
 	literals:[]armLiteral
-	preferredEnd:string
-	preferredPower:int64
-	preferredLine:int64
+	alignments:[]armAlignment
+	alignmentPadding:int64
 
 	fn init(segment:string, name:string, flags:uint64, kind:int64, alignment:int64)
 	{
@@ -46,6 +45,8 @@ class armSourceSymbol
 	commonAlignment:int64
 	section:armSourceSection
 	position:int64
+	alignmentIndex:int64
+	fixedPosition:int64
 }
 
 class armSource
@@ -69,6 +70,9 @@ class armSource
 	frame:asmCFI
 	debugLine:asmDebugLine
 	reader:asmMacroReader
+	sizing:bool
+	preferred:[]armAlignment
+	preferredIndex:int64
 
 	fn init(path:string, apple:bool)
 	{
@@ -149,13 +153,8 @@ class armSource
 		if symbol.section != nil { ret error("duplicate label '" + name + "'") }
 		symbol.common = false
 		symbol.section = self.section; symbol.position = self.section.position
-		if name == self.section.preferredEnd
-		{
-			power = int64(0)
-			for power < self.section.preferredPower and (int64(1) << power) < symbol.position { power += 1 }
-			if power > self.section.alignment { self.section.alignment = power }
-			self.section.preferredEnd = ""
-		}
+		if self.section.alignments != nil { symbol.alignmentIndex = len(self.section.alignments) }
+		if self.sizing { symbol.fixedPosition = symbol.position - self.section.alignmentPadding }
 		ret nil
 	}
 
@@ -346,45 +345,75 @@ fn AssembleARM64ForCPU(path:string, text:string, apple:bool, minOS:int64, cpu:st
 // AssembleARM64ForCPUWithDefines applies the selected CPU profile and preprocessor defines.
 fn AssembleARM64ForCPUWithDefines(path:string, text:string, apple:bool, minOS:int64, cpu:string, defines:[]string) []byte, error
 {
-	source = new armSource(path, apple)
 	features, featureError = arm64.FeaturesForCPU(cpu)
 	if featureError != nil { ret nil, assemblyError(path, 0, featureError.str()) }
-	source.features |= features
-	source.reader = new asmMacroReader(false, apple, fn (filename:string, line:string, number:int64) error
-	{
-		previous = source.path
-		source.path = filename
-		source.line = number
-		e = source.readLine(line)
-		source.path = previous; source.line = number
-		ret e
-	})
-	source.reader.apple = apple
-	source.reader.defines = defines
-	e = source.reader.read(path, text)
-	source.reader = nil
+	source = new armSource(path, apple)
+	source.sizing = !apple
+	includes:asmIncludeSnapshot = nil
+	if source.sizing { includes = new asmIncludeSnapshot }
+	e = source.readSource(text, features, defines, includes)
 	if e != nil { ret nil, e }
-	if len(source.conditions) != 0 { ret nil, assemblyError(path, source.line, "unterminated assembly .if") }
-	if source.repeat != nil { ret nil, assemblyError(path, source.repeat.line, "unterminated assembly .rept") }
-	if source.frame != nil { ret nil, assemblyError(path, source.frame.line, "unterminated CFI procedure") }
-	for section = source.sections
+	if source.preferred != nil
 	{
-		if section.preferredEnd != "" { ret nil, assemblyError(path, section.preferredLine, "missing .prefalign end symbol '" + section.preferredEnd + "' in code section") }
-		source.section = section
-		e = source.flushLiterals()
-		if e != nil { ret nil, assemblyError(path, source.line, e.str()) }
-		if section.debugLines != nil { append(section.items, arm64obj.Label(section.debugLines.end)) }
+		e = source.settlePreferredAlignments()
+		if e != nil { ret nil, e }
+		final = new armSource(path, apple)
+		final.preferred = source.preferred
+		e = final.readSource(text, features, defines, includes)
+		if e != nil { ret nil, e }
+		source = final
 	}
-	if len(source.frames) > 0
+	ret source.object(minOS)
+}
+
+extend class armSource
+{
+	fn readSource(text:string, features:int64, defines:[]string, includes:asmIncludeSnapshot) error
 	{
-		e = writeARMFrames(source)
-		if e != nil { ret nil, assemblyError(path, 0, e.str()) }
+		source = self; path = self.path
+		source.features |= features
+		source.reader = new asmMacroReader(false, self.apple, fn (filename:string, line:string, number:int64) error
+		{
+			previous = source.path
+			source.path = filename
+			source.line = number
+			e = source.readLine(line)
+			source.path = previous; source.line = number
+			ret e
+		})
+		source.reader.apple = self.apple
+		source.reader.defines = defines
+		source.reader.includes = includes
+		e = source.reader.read(path, text)
+		source.reader = nil
+		if e != nil { ret e }
+		if len(source.conditions) != 0 { ret assemblyError(path, source.line, "unterminated assembly .if") }
+		if source.repeat != nil { ret assemblyError(path, source.repeat.line, "unterminated assembly .rept") }
+		if source.frame != nil { ret assemblyError(path, source.frame.line, "unterminated CFI procedure") }
+		ret nil
 	}
-	if source.debugLine != nil and source.debugLine.rows != 0
+
+	fn object(minOS:int64) []byte, error
 	{
-		e = source.writeLines()
-		if e != nil { ret nil, assemblyError(path, source.line, e.str()) }
+		source = self; path = self.path
+		for section = source.sections
+		{
+			source.section = section
+			e = source.flushLiterals()
+			if e != nil { ret nil, assemblyError(path, source.line, e.str()) }
+			if section.debugLines != nil { append(section.items, arm64obj.Label(section.debugLines.end)) }
+		}
+		if len(source.frames) > 0
+		{
+			e = writeARMFrames(source)
+			if e != nil { ret nil, assemblyError(path, 0, e.str()) }
+		}
+		if source.debugLine != nil and source.debugLine.rows != 0
+		{
+			e = source.writeLines()
+			if e != nil { ret nil, assemblyError(path, source.line, e.str()) }
+		}
+		if source.apple { ret armMachObject(source, minOS) }
+		ret armELFObject(source)
 	}
-	if apple { ret armMachObject(source, minOS) }
-	ret armELFObject(source)
 }
