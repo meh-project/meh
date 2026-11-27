@@ -14,8 +14,8 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Add Win32 console input.
-- Route Windows coroutine wakeups and cancellation cleanup to the fibre's
-  owning worker. Drain its fibres before the scheduler exits.
+- Route Windows coroutine cancellation cleanup to the owning worker and
+  drain its fibres before the scheduler exits.
 - Add Unicode filesystem metadata, file locking, atomic publication and
   descriptor operations. Add process creation with explicit handle
   inheritance and concurrent output capture.

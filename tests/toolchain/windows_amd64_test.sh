@@ -336,12 +336,60 @@ run_windows "$work/stack.exe"
 mkdir -p "$work/sync/asm"
 cp "$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/sync/"
 cp "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/sync/asm/"
+cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/sync/"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/coro_ready_windows_x86_64.meh" > "$work/sync/coro_ready_windows_x86_64.meh"
+printf '@mod runtime\n' > "$work/sync/layout.meh"
+sed -n '/^const WindowsFibreWorkerBytes:/p; /^const windowsFibreOwnerOffset:/p' \
+	"$stdlib/runtime/coro_fibre_windows_x86_64.meh" >> "$work/sync/layout.meh"
+sed -n '/^const CoroDescriptorScheduleNextOffset:/p' "$stdlib/runtime/coro_exec.meh" >> "$work/sync/layout.meh"
 cat > "$work/sync/main.meh" <<'MEH'
 @mod runtime
 extern fn ExitProcess(code:uint32)
 fn trapWrite(message:string) {}
 fn runtimeAbort() { ExitProcess(134) }
 mut marker:int64 = 70
+mut freshReady:uint64 = 0
+mut programDone:bool = false
+fn coroProgramIsDone() bool { ret programDone }
+fn schedWorkerDequeue(sched:uint64) uint64
+{
+	item = freshReady
+	freshReady = 0
+	ret item
+}
+
+@unsafe fn checkReady() int64
+{
+	owner = coroMemMap(4096, true)
+	if owner == uint(0) { ret 11 }
+	other = owner + 64
+	first = other + 64
+	second = first + 64
+	fresh = second + 64
+	exec = fresh + 64
+	rawStorePtr(first, 0, exec)
+	rawStorePtr(second, 0, exec)
+	rawStorePtr(exec, windowsFibreOwnerOffset, owner)
+	if coroRouteOwnedReady(fresh) { ret 12 }
+	if !coroRouteOwnedReady(first) or !coroRouteOwnedReady(second) { ret 13 }
+	if coroWorkerTakeReady(0, other, false) != uint(0) { ret 14 }
+	freshReady = fresh
+	if coroWorkerTakeReady(0, owner, false) != fresh { ret 15 }
+	freshReady = fresh
+	meh_sched_lock()
+	ready = coroWorkerTakeReady(0, owner, true)
+	meh_sched_unlock()
+	if ready != first or rawLoadPtr(first, CoroDescriptorScheduleNextOffset) != uint(0) { ret 16 }
+	if coroWorkerTakeReady(0, owner, false) != fresh { ret 17 }
+	if coroWorkerTakeReady(0, owner, false) != second { ret 18 }
+	if coroWorkerTakeReady(0, owner, false) != uint(0) { ret 19 }
+	if rawLoadPtr(owner, windowsReadyTailOffset) != uint(0) { ret 20 }
+	programDone = true
+	rawStorePtr(exec, windowsFibreOwnerOffset, 1)
+	if !coroRouteOwnedReady(first) { ret 21 }
+	if coroMemRelease(owner, 4096) != 0 { ret 22 }
+	ret 0
+}
 
 @unsafe fn main() int64
 {
@@ -355,6 +403,8 @@ mut marker:int64 = 70
 	meh_sched_queue_lock(lock)
 	marker += 3
 	meh_sched_queue_unlock(lock)
+	readyStatus = checkReady()
+	if readyStatus != 0 { ret readyStatus }
 	ret marker
 }
 MEH
