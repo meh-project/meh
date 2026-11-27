@@ -41,7 +41,10 @@ run_windows() {
 	if [ -z "${WINDOWS_AMD64_RUNNER:-}" ]; then return; fi
 	code=0
 	"$WINDOWS_AMD64_RUNNER" "$@" || code=$?
-	test "$code" -eq 73
+	if [ "$code" -ne 73 ]; then
+		printf 'Windows fixture %s returned %s (expected 73)\n' "$1" "$code" >&2
+		return 1
+	fi
 }
 
 cat > "$work/console/main.meh" <<'MEH'
@@ -251,6 +254,7 @@ printf '@mod os\n' > "$work/hosted/sdk/os/os.meh"
 cp "$stdlib/runtime/startup_windows_x86_64.meh" "$stdlib/runtime/coro_memory_windows_x86_64.meh" \
 	"$stdlib/runtime/windows_unicode_windows_x86_64.meh" \
 	"$stdlib/runtime/coro_memory_reserve.meh" \
+	"$stdlib/runtime/host_zone_windows_x86_64.meh" \
 	"$stdlib/runtime/syscall_time.meh" "$stdlib/runtime/syscall_time_windows_x86_64.meh" "$stdlib/runtime/trace_clock.meh" \
 	"$work/hosted/sdk/runtime/"
 cp "$stdlib/runtime/asm/time_windows_x86_64.s" "$work/hosted/sdk/runtime/asm/"
@@ -275,8 +279,22 @@ fn runtimeSetArgs(count:int64, vector:uint64)
 	argCount = count
 }
 fn runtimeSetEnvironment(vector:uint64) { envVector = vector }
+fn WindowsZoneTest() bool
+{
+	// Fixed 45-minute bias to exercise conversion without changing the
+	// host timezone. The transition fields are zero for a fixed offset.
+	zone = coroMemMap(172, true)
+	if zone == uint(0) { ret false }
+	rawStore32(zone, 0, 45)
+	offset = meh_windows_local_offset_ticks(116444736000000000, zone)
+	_ = coroMemRelease(zone, 172)
+	current = runtimeZoneOffset(1700000000)
+	ret offset == -27000000000 and runtimeZoneOffset(-11644473601) == 0 and
+		runtimeZoneOffset(922337203685) == 0 and current >= -86400 and current <= 86400
+}
 MEH
 cat > "$work/hosted/source/main.meh" <<'MEH'
+@inc runtime
 fn main() int64
 {
 	start = clock()
@@ -285,6 +303,7 @@ fn main() int64
 	if now() < wall / 1000000000 { ret 4 }
 	sleep(40)
 	if clock() - start < 10 { ret 5 }
+	if !runtime.WindowsZoneTest() { ret 7 }
 	ret 73
 }
 MEH
@@ -294,6 +313,8 @@ for mode in auto full; do
 	grep -Fq 'Symbol: CommandLineToArgvW' "$work/hosted-$mode.txt"
 	grep -Fq 'Symbol: QueryPerformanceCounter' "$work/hosted-$mode.txt"
 	grep -Fq 'Symbol: GetSystemTimePreciseAsFileTime' "$work/hosted-$mode.txt"
+	grep -Fq 'Symbol: GetTimeZoneInformationForYear' "$work/hosted-$mode.txt"
+	grep -Fq 'Symbol: SystemTimeToTzSpecificLocalTime' "$work/hosted-$mode.txt"
 	grep -Fq 'SET_FPREG' "$work/hosted-$mode.txt"
 	run_windows "$work/hosted-$mode.exe"
 done

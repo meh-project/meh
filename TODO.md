@@ -13,7 +13,7 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Add Win32 local time conversion and console input.
+- Add Win32 console input.
   Implement worker-owned fibres and preserve coroutine teardown.
 - Add Unicode filesystem metadata, file locking, atomic publication and
   descriptor operations. Add process creation with explicit handle
