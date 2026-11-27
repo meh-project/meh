@@ -3,6 +3,35 @@
 @inc elfobj
 @inc strings
 
+fn amdNopPad(data:[]byte)
+{
+	nops:[]byte = nil
+	at = 0; rem = len(data)
+	for rem > 0
+	{
+		chunk = rem; if chunk > 15 { chunk = 15 }
+		if chunk == 1 { nops = [byte(0x90)] }
+		else if chunk == 2 { nops = [byte(0x66), byte(0x90)] }
+		else if chunk == 3 { nops = [byte(0x0f), byte(0x1f), byte(0x00)] }
+		else if chunk == 4 { nops = [byte(0x0f), byte(0x1f), byte(0x40), byte(0x00)] }
+		else if chunk == 5 { nops = [byte(0x0f), byte(0x1f), byte(0x44), byte(0x00), byte(0x00)] }
+		else if chunk == 6 { nops = [byte(0x66), byte(0x0f), byte(0x1f), byte(0x44), byte(0x00), byte(0x00)] }
+		else if chunk == 7 { nops = [byte(0x0f), byte(0x1f), byte(0x80), byte(0x00), byte(0x00), byte(0x00), byte(0x00)] }
+		else if chunk == 8 { nops = [byte(0x0f), byte(0x1f), byte(0x84), byte(0x00), byte(0x00), byte(0x00), byte(0x00), byte(0x00)] }
+		else if chunk == 9 { nops = [byte(0x66), byte(0x0f), byte(0x1f), byte(0x84), byte(0x00), byte(0x00), byte(0x00), byte(0x00), byte(0x00)] }
+		else
+		{
+			prefixes = chunk - 9
+			for p = 0; p < prefixes; p += 1 { data[at + p] = 0x66 }
+			nops = [byte(0x2e), byte(0x0f), byte(0x1f), byte(0x84), byte(0x00), byte(0x00), byte(0x00), byte(0x00), byte(0x00)]
+			for i = 0; i < len(nops); i += 1 { data[at + prefixes + i] = nops[i] }
+			at += chunk; rem -= chunk; continue
+		}
+		for i = 0; i < len(nops); i += 1 { data[at + i] = nops[i] }
+		at += chunk; rem -= chunk
+	}
+}
+
 extend class amdSource
 {
 	fn directive(name:string, parts:[]string) error
@@ -128,8 +157,9 @@ extend class amdSource
 			case ".prefalign": {
 				if self.apple or len(parts) != 3 or !asmSymbolName(parts[1]) or parts[2] != "nop"
 				{ ret error("unsupported .prefalign syntax") }
-				_, e = directiveInteger(parts[0], 0, 31)
-				ret e
+				value, e = directiveInteger(parts[0], 0, 31)
+				if e != nil { ret e }
+				ret self.align(value)
 			}
 			case ".build_version": {
 				if !self.apple or len(parts) < 3 { ret error("unsupported .build_version syntax") }
@@ -182,7 +212,8 @@ extend class amdSource
 			if name == ".text" or name == ".data" or name == ".bss" { ret self.directive(name, new([]string)) }
 			if name == ".rodata" { ret self.selectSection("", name, elfobj.Alloc, elfobj.Progbits, 0) }
 		}
-		if len(parts) < 3 or len(parts) > 6 or !asmSymbolName(strings.Replace(parts[0], "-", "_")) or len(parts[1]) < 2 or parts[1][0] != 34 or parts[1][len(parts[1]) - 1] != 34
+		sectionName = armUnquote(parts[0])
+		if len(parts) < 3 or len(parts) > 6 or !asmSymbolName(strings.Replace(sectionName, "-", "_")) or len(parts[1]) < 2 or parts[1][0] != 34 or parts[1][len(parts[1]) - 1] != 34
 		{ ret error("unsupported ELF section syntax") }
 		flags = uint64(0)
 		for c = strbytes(strings.Substring(parts[1], 1, len(parts[1]) - 2))
@@ -204,7 +235,7 @@ extend class amdSource
 		else if parts[2] == "@note" or parts[2] == "%note" { kind = 7 }
 		else if parts[2] != "@progbits" and parts[2] != "%progbits" { ret error("unsupported ELF section type '" + parts[2] + "'") }
 		entrySize, group, e = asmELFSectionTail(parts, flags, kind); if e != nil { ret e }
-		ret self.selectSectionProperties("", parts[0], flags & ~elfobj.GroupMember, kind, 0, entrySize, group)
+		ret self.selectSectionProperties("", sectionName, flags & ~elfobj.GroupMember, kind, 0, entrySize, group)
 	}
 
 	fn align(exponent:int64) error
@@ -217,7 +248,7 @@ extend class amdSource
 		if !self.executable() or padding == 0 { ret self.add(amd64obj.Align(exponent), padding) }
 		if exponent > self.section.alignment { self.section.alignment = exponent }
 		data = bytes(padding)
-		for at = 0; at < padding; at += 1 { data[at] = 0x90 }
+		amdNopPad(data)
 		ret self.add(amd64obj.Data(data), padding)
 	}
 
@@ -228,8 +259,18 @@ extend class amdSource
 		ref:amd64obj.Expression = nil
 		if !numeric
 		{
-			parsed, e = amdReference(value); if e != nil { ret e }
-			ref = parsed
+			expr = self.expressions[strings.Trim(value)]
+			if expr != nil
+			{
+				parsed = new amd64obj.Expression(expr.symbol, expr.addend)
+				parsed.subtract = expr.subtract; parsed.flavour = expr.flavour
+				ref = parsed
+			}
+			else
+			{
+				parsed, e = amdReference(value); if e != nil { ret e }
+				ref = parsed
+			}
 			if width < 4 and ref.flavour == amd64obj.Direct and ref.subtract != ""
 			{
 				first = self.symbols[ref.symbol]; second = self.symbols[ref.subtract]
@@ -295,11 +336,22 @@ extend class amdSource
 			symbol.sizeEnd = ""
 			if !numeric
 			{
-				if parts[1] != ".-" + parts[0] or symbol.section == nil or symbol.section != self.section
-				{ ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
-				symbol.sizeEnd = "Lmeh.asm.size." + self.sizeLabels.str()
-				self.sizeLabels += 1
-				e = self.add(amd64obj.Label(symbol.sizeEnd), 0); if e != nil { ret e }
+				if parts[1] == ".-" + parts[0] and symbol.section != nil and symbol.section == self.section
+				{
+					symbol.sizeEnd = "Lmeh.asm.size." + self.sizeLabels.str()
+					self.sizeLabels += 1
+					e = self.add(amd64obj.Label(symbol.sizeEnd), 0); if e != nil { ret e }
+				}
+				else
+				{
+					minus = strings.IndexOf(parts[1], "-")
+					if minus <= 0 { ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
+					endLabel = strings.Trim(before(parts[1], minus))
+					startLabel = strings.Trim(after(parts[1], minus + 1))
+					if startLabel != parts[0] or !asmSymbolName(endLabel) or symbol.section == nil or symbol.section != self.section
+					{ ret error("unsupported ELF symbol size expression '" + parts[1] + "'") }
+					symbol.sizeEnd = endLabel
+				}
 			}
 			if size < 0 { ret error("negative ELF symbol size") }
 			symbol.size = size; ret nil
