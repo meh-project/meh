@@ -116,6 +116,41 @@ grep -Fq 'Symbol: VirtualAlloc' "$work/memory.txt"
 grep -Fq 'Symbol: VirtualFree' "$work/memory.txt"
 run_windows "$work/memory.exe"
 
+mkdir -p "$work/sync/asm"
+cp "$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/sync/"
+cp "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/sync/asm/"
+cat > "$work/sync/main.meh" <<'MEH'
+@mod runtime
+extern fn ExitProcess(code:uint32)
+fn trapWrite(message:string) {}
+fn runtimeAbort() { ExitProcess(134) }
+mut marker:int64 = 70
+
+@unsafe fn main() int64
+{
+	meh_sched_lock()
+	meh_sched_signal()
+	meh_sched_broadcast()
+	meh_sched_unlock()
+	lock = meh_windows_scheduler_sync_address()
+	if lock == uint(0) or (lock & 7) != uint(0) { ret 1 }
+	meh_sched_queue_init(lock)
+	meh_sched_queue_lock(lock)
+	marker += 3
+	meh_sched_queue_unlock(lock)
+	ret marker
+}
+MEH
+sync_exe="$work/sync mémoire.exe"
+pure_build "$work/sync" -o "$sync_exe"
+"$readobj" --coff-imports "$sync_exe" > "$work/sync.txt"
+grep -Fq 'Symbol: AcquireSRWLockExclusive' "$work/sync.txt"
+grep -Fq 'Symbol: InitializeSRWLock' "$work/sync.txt"
+grep -Fq 'Symbol: ReleaseSRWLockExclusive' "$work/sync.txt"
+grep -Fq 'Symbol: WakeConditionVariable' "$work/sync.txt"
+grep -Fq 'Symbol: WakeAllConditionVariable' "$work/sync.txt"
+run_windows "$sync_exe"
+
 cp "$work/console.exe" "$work/previous.exe"
 printf '\n.rva unresolved_symbol\n' >> "$work/console/data.s"
 if pure_build "$work/console/main.meh" -F -o "$work/console.exe" > "$work/failure.log" 2>&1; then
