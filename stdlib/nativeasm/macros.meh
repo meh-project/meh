@@ -5,15 +5,36 @@
 class asmMacro
 {
 	parameters:[]string
-	body:[]string
-	line:int64
+	body:[]asmMacroLine
+}
+
+class asmMacroLine
+{
+	code:string
+	original:string
+	number:int64
 }
 
 class asmIncludeSnapshot
 {
 	files:map[string]string
+	directories:[]string
 
 	fn init() { self.files = new(map[string]string) }
+}
+
+fn readAsmInclude(path:string, limit:int64, snapshot:asmIncludeSnapshot) string, error
+{
+	if snapshot != nil
+	{
+		text, found = snapshot.files[path]
+		if found { ret text, nil }
+	}
+	data, _, e = os.ReadfileBytesInfoWithLimit(path, limit)
+	if e != nil { ret "", e }
+	text = str(data)
+	if snapshot != nil { snapshot.files[path] = text }
+	ret text, nil
 }
 
 fn asmSplitStatements(code:string, semicolonComments:bool) []string
@@ -52,6 +73,7 @@ class asmMacroReader
 	macros:map[string]asmMacro
 	depth:int64
 	bytesRead:int64
+	expanded:int64
 
 	fn init(amd64:bool, semicolonComments:bool, consume:fn (string, string, int64) error)
 	{
@@ -66,84 +88,167 @@ class asmMacroReader
 		if self.depth >= 32 { ret error("too many nested assembly includes") }
 		if !strings.HasPrefix(name, "/") { name = os.PathJoin(os.Dir(path), name) }
 		name = os.Clean(name)
-		text = ""; cached = false
-		if self.includes != nil { text, cached = self.includes.files[name] }
-		if !cached
-		{
-			data, _, readError = os.ReadfileBytesInfoWithLimit(name, 268435456 - self.bytesRead)
-			if readError != nil { ret error("including '" + name + "': " + readError.str()) }
-			text = str(data)
-			if self.includes != nil { self.includes.files[name] = text }
-		}
+		text, readError = readAsmInclude(name, 268435456 - self.bytesRead, self.includes)
+		if readError != nil { ret error("including '" + name + "': " + readError.str()) }
 		self.depth += 1
 		e = self.read(name, text)
 		self.depth -= 1
 		ret e
 	}
 
-	// Expand positional macros and retain their invocation locations.
+	// Read assembly statements and retain their source lines through expansion.
 	fn read(path:string, text:string) error
 	{
 		self.bytesRead += len(text)
 		if self.bytesRead > 268435456 { ret error("assembly source exceeds size limit") }
-		text, e = asmPreprocessWithDefines(path, text, self.amd64, self.apple, self.defines)
+		text, e = asmPreprocessWithIncludes(path, text, self.amd64, self.apple, self.defines, self.includes)
 		if e != nil { ret e }
-		macros = self.macros
-		active:asmMacro = nil
+		lines = new([]asmMacroLine)
+		inComment = false; lastLine = int64(0)
 		for index, original = strings.SplitLines(text)
 		{
-			line = index + 1
+			lastLine = index + 1
+			original, inComment = cppStripBlockComment(original, inComment, self.amd64, self.semicolonComments)
 			rawCode = asmComment(original, self.amd64, self.semicolonComments)
 			for code = asmSplitStatements(rawCode, self.semicolonComments)
 			{
-				name, arguments = sourceFields(strings.Trim(code))
-			if name == ".macro"
-			{
-				key, parameters = sourceFields(arguments)
-				if active != nil or !asmSymbolName(key) or macros[key] != nil
-				{ ret assemblyError(path, line, "invalid, nested or duplicate assembly macro") }
-				active = new asmMacro; active.parameters = operands(parameters); active.body = new([]string); active.line = line
-				seen = new(map[string]bool)
-				for parameter = active.parameters
-				{
-					if !asmSymbolName(parameter) or seen[parameter] { ret assemblyError(path, line, "invalid assembly macro parameter") }
-					seen[parameter] = true
-				}
-				macros[key] = active
-				continue
-			}
-			if name == ".endm"
-			{
-				if active == nil or arguments != "" { ret assemblyError(path, line, "unexpected .endm") }
-				active = nil; continue
-			}
-			if active != nil { append(active.body, code); continue }
-			macro = macros[name]
-			if macro == nil
-			{
-				if self.amd64 and !strings.Contains(rawCode, ";") { code = original }
-				e = self.consume(path, code, line); if e != nil { ret assemblyError(path, line, e.str()) }
-				continue
-			}
-			values = operands(arguments)
-			if len(values) != len(macro.parameters) { ret assemblyError(path, line, "wrong number of arguments for macro '" + name + "'") }
-			bindings = new(map[string]string)
-			for i, parameter = macro.parameters
-			{
-				if values[i] == "" { ret assemblyError(path, line, "missing macro argument '" + parameter + "'") }
-				bindings[parameter] = values[i]
-			}
-			for part = macro.body
-			{
-				expanded, e = substituteAsmMacro(part, bindings)
-				if e == nil { e = self.consume(path, expanded, line) }
-				if e != nil { ret assemblyError(path, line, "macro '" + name + "': " + e.str()) }
-			}
+				if strings.Trim(code) == "" and (!self.amd64 or strings.Trim(original) == "") { continue }
+				line = new asmMacroLine
+				line.code = code; line.number = lastLine
+				if self.amd64 and !strings.Contains(rawCode, ";") { line.original = original }
+				append(lines, line)
 			}
 		}
-		if active != nil { ret assemblyError(path, active.line, "unterminated assembly macro") }
+		if inComment { ret assemblyError(path, lastLine, "unterminated assembly comment") }
+		ret self.expand(path, lines, new(map[string]string), 0, 0)
+	}
+
+	fn expand(path:string, lines:[]asmMacroLine, bindings:map[string]string, callLine:int64, depth:int64) error
+	{
+		if depth >= 32 { ret assemblyError(path, callLine, "too many nested assembly macro expansions") }
+		for index = 0; index < len(lines); index += 1
+		{
+			entry = lines[index]; line = entry.number
+			if callLine != 0 { line = callLine }
+			if depth > 0
+			{
+				self.expanded += 1
+				if self.expanded > 1048576 { ret assemblyError(path, line, "assembly macro expansion is too large") }
+			}
+			name, arguments = sourceFields(strings.Trim(entry.code))
+			if name == ".macro"
+			{
+				if depth != 0 { ret assemblyError(path, line, "nested assembly macro definition") }
+				end, e = asmMacroEnd(lines, index)
+				if e == nil { e = self.defineMacro(arguments, lines[index + 1:end]) }
+				if e != nil { ret assemblyError(path, line, e.str()) }
+				index = end; continue
+			}
+			if name == ".irp"
+			{
+				end, e = asmIterationEnd(lines, index)
+				if e != nil { ret assemblyError(path, line, e.str()) }
+				arguments, e = substituteAsmMacro(arguments, bindings)
+				if e != nil { ret assemblyError(path, line, e.str()) }
+				e = self.iterate(path, lines[index + 1:end], arguments, bindings, callLine, depth)
+				if e != nil { ret assemblyError(path, line, e.str()) }
+				index = end; continue
+			}
+			if name == ".endm" { ret assemblyError(path, line, "unexpected .endm") }
+			code = entry.code
+			if depth > 0
+			{
+				expanded, e = substituteAsmMacro(code, bindings)
+				if e != nil { ret assemblyError(path, line, e.str()) }
+				code = expanded
+				name, arguments = sourceFields(strings.Trim(code))
+			}
+			macro = self.macros[name]
+			if macro != nil
+			{
+				values = operands(arguments)
+				if len(values) != len(macro.parameters) { ret assemblyError(path, line, "wrong number of arguments for macro '" + name + "'") }
+				local = new(map[string]string)
+				for i, parameter = macro.parameters
+				{
+					if values[i] == "" { ret assemblyError(path, line, "missing macro argument '" + parameter + "'") }
+					local[parameter] = values[i]
+				}
+				e = self.expand(path, macro.body, local, line, depth + 1)
+				if e != nil { ret e }
+				continue
+			}
+			if depth == 0 and entry.original != "" { code = entry.original }
+			e = self.consume(path, code, line)
+			if e != nil { ret assemblyError(path, line, e.str()) }
+		}
 		ret nil
 	}
+
+	fn defineMacro(arguments:string, body:[]asmMacroLine) error
+	{
+		key, parameters = sourceFields(arguments)
+		if !asmSymbolName(key) or self.macros[key] != nil { ret error("invalid or duplicate assembly macro") }
+		macro = new asmMacro; macro.parameters = operands(parameters); macro.body = body
+		seen = new(map[string]bool)
+		for parameter = macro.parameters
+		{
+			if !asmSymbolName(parameter) or seen[parameter] { ret error("invalid assembly macro parameter") }
+			seen[parameter] = true
+		}
+		self.macros[key] = macro
+		ret nil
+	}
+
+	fn iterate(path:string, body:[]asmMacroLine, arguments:string, bindings:map[string]string, callLine:int64, depth:int64) error
+	{
+		parts = operands(arguments)
+		if len(parts) < 2 or !asmSymbolName(parts[0]) { ret error(".irp requires a parameter and comma-separated values") }
+		local = new(map[string]string)
+		for key, value = bindings { local[key] = value }
+		for value = parts[1:]
+		{
+			local[parts[0]] = value
+			e = self.expand(path, body, local, callLine, depth + 1)
+			if e != nil { ret e }
+		}
+		ret nil
+	}
+}
+
+fn asmMacroEnd(lines:[]asmMacroLine, start:int64) int64, error
+{
+	for at = start + 1; at < len(lines); at += 1
+	{
+		name, arguments = sourceFields(strings.Trim(lines[at].code))
+		if name == ".macro" { ret 0, error("nested assembly macro definition") }
+		if name == ".endm"
+		{
+			if arguments != "" { ret 0, error("unexpected .endm operands") }
+			ret at, nil
+		}
+	}
+	ret 0, error("unterminated assembly macro")
+}
+
+fn asmIterationEnd(lines:[]asmMacroLine, start:int64) int64, error
+{
+	level = int64(1)
+	for at = start + 1; at < len(lines); at += 1
+	{
+		name, arguments = sourceFields(strings.Trim(lines[at].code))
+		if name == ".irp" or name == ".rept" { level += 1 }
+		else if name == ".endr"
+		{
+			level -= 1
+			if level == 0
+			{
+				if arguments != "" { ret 0, error("unexpected .endr operands") }
+				ret at, nil
+			}
+		}
+	}
+	ret 0, error("unterminated assembly .irp")
 }
 
 fn substituteAsmMacro(line:string, bindings:map[string]string) string, error

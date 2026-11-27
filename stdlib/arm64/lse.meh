@@ -1,0 +1,167 @@
+@mod arm64
+@inc strings
+
+const CASL:int64 = 323
+const CASA:int64 = 324
+const CASAL:int64 = 325
+const CASP:int64 = 326
+const CASPL:int64 = 327
+const CASPA:int64 = 328
+const CASPAL:int64 = 329
+const lseRMWBase:int64 = 330
+const lseRMWLast:int64 = 361
+
+fn lsePair(op:int64) bool { ret op >= CASP and op <= CASPAL }
+fn lseCompare(op:int64) bool { ret op == CAS or (op >= CASL and op <= CASPAL) }
+fn lseRMW(op:int64) bool
+{ ret (op >= LDADD and op <= LDADDAL) or (op >= lseRMWBase and op <= lseRMWLast) }
+fn lseInstruction(i:Instruction) bool { ret lseCompare(i.opcode) or lseRMW(i.opcode) }
+
+fn lseFeatureError(op:int64) error
+{
+	if op == CAS { ret instructionError("CAS requires FeatureLSE") }
+	if op >= LDADD and op <= LDADDAL { ret instructionError("atomic add requires FeatureLSE") }
+	ret instructionError("atomic instruction requires FeatureLSE")
+}
+
+fn lseSuffixes() []string { ret ["", "l", "a", "al"] }
+fn lseRMWNames() []string { ret ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin", "swp"] }
+
+fn lseRMWOpcode(operation:int64, order:int64) int64
+{
+	if operation == 0 { ret LDADD + order }
+	ret lseRMWBase + (operation - 1) * 4 + order
+}
+
+fn lseCASOpcode(pair:bool, order:int64) int64
+{
+	if pair { ret CASP + order }
+	if order == 0 { ret CAS }
+	ret CASL + order - 1
+}
+
+// ParseLSE recognises LSE mnemonics and their explicit byte/halfword forms.
+// The flags identify register-pair comparisons and store aliases.
+fn ParseLSE(name:string) int64, int64, bool, bool
+{
+	element = int64(0)
+	if strings.HasSuffix(name, "b") { element = 8 }
+	else if strings.HasSuffix(name, "h") { element = 16 }
+	if element != 0 { name = strings.Substring(name, 0, len(name) - 1) }
+	for order, suffix = lseSuffixes()
+	{
+		if name == "cas" + suffix { ret lseCASOpcode(false, order), element, false, false }
+		if element == 0 and name == "casp" + suffix { ret CASP + order, 0, true, false }
+		for operation, mnemonic = lseRMWNames()
+		{
+			if operation == 8
+			{
+				if name == mnemonic + suffix { ret lseRMWOpcode(operation, order), element, false, false }
+				continue
+			}
+			if name == "ld" + mnemonic + suffix { ret lseRMWOpcode(operation, order), element, false, false }
+			if order < 2 and name == "st" + mnemonic + suffix { ret lseRMWOpcode(operation, order), element, false, true }
+		}
+	}
+	ret 0, 0, false, false
+}
+
+fn encodeLSE(i:Instruction) uint32, error
+{
+	size = int64(2); if i.rd.width == 64 { size = 3 }
+	element = i.elementWidth
+	pair = lsePair(i.opcode)
+	if element != 0
+	{
+		if pair or size != 2 or (element != 8 and element != 16)
+		{ ret 0, instructionError("invalid LSE transfer width") }
+		size = element / 8 - 1
+	}
+	base = int64(0)
+	if lseCompare(i.opcode)
+	{
+		base = 0x08a07c00; order = int64(0)
+		if pair
+		{
+			if i.rs.number % 2 != 0 or i.rd.number % 2 != 0
+			{ ret 0, instructionError("LSE comparison pairs must start with even registers") }
+			base = 0x08207c00; size -= 2; order = i.opcode - CASP
+		}
+		else if i.opcode != CAS { order = i.opcode - CASL + 1 }
+		base |= ((order & 2) << 21) | ((order & 1) << 15)
+	}
+	else
+	{
+		operation = int64(0); order = i.opcode - LDADD
+		if i.opcode >= lseRMWBase
+		{
+			operation = (i.opcode - lseRMWBase) / 4 + 1
+			order = (i.opcode - lseRMWBase) % 4
+		}
+		base = 0x38200000 | (order << 22) | (operation << 12)
+	}
+	ret uint32(base | (size << 30) | (i.rs.number << 16) | (i.memory.base.number << 5) | i.rd.number), nil
+}
+
+fn lseWord(word:int64) bool
+{
+	if (word & 0x3f200c00) == 0x38200000 and ((word >> 12) & 15) <= 8 { ret true }
+	if (word & 0x3fa07c00) == 0x08a07c00 { ret true }
+	ret (word & 0xbfa07c00) == 0x08207c00
+}
+
+fn decodeLSE(encoded:uint32, features:int64) Instruction, error
+{
+	word = int64(encoded)
+	i = new Instruction
+	size = (word >> 30) & 3
+	if (word & 0x3f000000) == 0x08000000
+	{
+		pair = (word & 0x00800000) == 0
+		order = ((word >> 21) & 2) | ((word >> 15) & 1)
+		i.opcode = lseCASOpcode(pair, order)
+		if pair { size += 2 }
+	}
+	else { i.opcode = lseRMWOpcode((word >> 12) & 15, (word >> 22) & 3) }
+	if (features & FeatureLSE) == 0 { ret nil, lseFeatureError(i.opcode) }
+	width = int64(32)
+	if size == 3 { width = 64 }
+	else if size < 2 { i.elementWidth = int64(8) << size }
+	i.rd = decodedGPR(word & 31, width, false)
+	i.rs = decodedGPR((word >> 16) & 31, width, false)
+	i.memory = new MemoryOperand(decodedGPR((word >> 5) & 31, 64, true), BaseOnly, 0)
+	check, e = encodeAtomic(i)
+	if e != nil or check != encoded { ret nil, instructionError("reserved or constrained LSE encoding") }
+	ret i, nil
+}
+
+fn formatLSE(i:Instruction) string
+{
+	name = "cas"; order = int64(0); pair = lsePair(i.opcode)
+	if pair { name = "casp"; order = i.opcode - CASP }
+	else if lseCompare(i.opcode)
+	{
+		if i.opcode != CAS { order = i.opcode - CASL + 1 }
+	}
+	else
+	{
+		name = "ldadd"; order = i.opcode - LDADD
+		if i.opcode >= lseRMWBase
+		{
+			operation = (i.opcode - lseRMWBase) / 4 + 1
+			name = lseRMWNames()[operation]
+			if operation != 8 { name = "ld" + name }
+			order = (i.opcode - lseRMWBase) % 4
+		}
+	}
+	name += lseSuffixes()[order]
+	if i.elementWidth == 8 { name += "b" }
+	else if i.elementWidth == 16 { name += "h" }
+	first = registerName(i.rs); second = registerName(i.rd)
+	if pair
+	{
+		first += ", " + registerName(decodedGPR(i.rs.number + 1, i.rs.width, false))
+		second += ", " + registerName(decodedGPR(i.rd.number + 1, i.rd.width, false))
+	}
+	ret name + " " + first + ", " + second + ", [" + registerName(i.memory.base) + "]"
+}

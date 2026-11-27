@@ -133,8 +133,8 @@ supervisor_failure:
 ASM
 mkdir "$work/bare/policy"
 cat > "$work/bare/policy/lse.S" <<'ASM'
-# This section is never entered. Assembling it checks that the CPU policy
-# reaches auxiliary assembly without requiring LSE on the QEMU test CPU.
+// This section is never entered. Assembling it checks that the CPU policy
+// reaches auxiliary assembly without requiring LSE on the QEMU test CPU.
 .section .text.cpu_policy,"ax",%progbits
 	cas x0, x1, [x2]
 ASM

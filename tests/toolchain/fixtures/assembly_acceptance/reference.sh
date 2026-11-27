@@ -78,6 +78,9 @@ upstream_cases()
 			# The upstream FileCheck annotations use Mach-O comment syntax.
 			sed '/^[[:space:]]*;/d' "$download" > "$source"
 			options="$options (Mach-O comment lines omitted)"
+		elif [ "$id" = gas-arm64-lse ]; then
+			# Apply the corpus's reference -march to both assemblers.
+			{ printf '.arch armv8.1-a\n'; cat "$download"; } > "$source"
 		else
 			cp "$download" "$source"
 		fi

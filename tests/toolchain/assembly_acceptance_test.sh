@@ -88,11 +88,17 @@ build()
 }
 
 snapshot()
-{
+(
 	case "$comparison" in
 		bytes)
-			"$objdump" -s -j "$text_section" "$1" > "$1.dump" || return
-			sed -nE 's/^ +[[:xdigit:]]+ ([[:xdigit:] ]+)  .*$/\1/p' "$1.dump" | tr -d ' \n'
+			sections=$text_section
+			if [ "$id" = freebsd-arm64-crti ]; then sections='.init .fini'; fi
+			for section in $sections; do
+				"$objdump" -s -j "$section" "$1" > "$1.dump" || return
+				bytes=$(sed -nE 's/^ +[[:xdigit:]]+ ([[:xdigit:] ]+)  .*$/\1/p' "$1.dump" | tr -d ' \n')
+				[ -n "$bytes" ] || return 1
+				printf '%s %s\n' "$section" "$bytes"
+			done
 			;;
 		instructions)
 			# Compare decoded operands where GAS and LLVM can choose different
@@ -119,7 +125,7 @@ snapshot()
 			fi
 			;;
 	esac
-}
+)
 
 run_case()
 {
