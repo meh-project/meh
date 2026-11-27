@@ -1,0 +1,168 @@
+@mod enbu
+@inc formats/iff
+@inc binary
+@inc utf8
+
+const MaxNameBytes:int64 = 4096
+const MaxControlBytes:int64 = 16777216
+
+// Entry describes an ordinary resource or an independently stored object.
+class Entry
+{
+	Name:string
+	Role:string
+	Offset:int64
+	Size:int64
+	Chunk:iff.Chunk
+	Nested:Bundle
+}
+
+// Bundle indexes immediate children. The shared IFF document retains their source.
+class Bundle
+{
+	Document:iff.Document
+	Root:iff.Chunk
+	Name:string
+	Entries:[]Entry
+	named:map[string]Entry
+	controls:map[string]iff.Chunk
+
+	// Find returns the entry named name in this bundle's immediate scope.
+	fn Find(name:string) Entry
+	{
+		if name == "" { ret nil }
+		ret self.named[name]
+	}
+
+	// Control returns the raw IFF chunk for an ENBU control record.
+	fn Control(role:string) iff.Chunk { ret self.controls[role] }
+
+	// Read returns bounded entry content. A nested entry's content is its IFF payload.
+	fn Read(entry:Entry, maxBytes:int64) []byte, error
+	{
+		if entry == nil or maxBytes < 0 or entry.Size > maxBytes
+		{ ret nil, bundleError("entry exceeds read limit") }
+		ret self.Document.ReadRange(entry.Offset, entry.Size)
+	}
+}
+
+fn bundleError(message:string) error { ret error("ENBU: " + message) }
+
+fn nameValid(name:string) bool
+{
+	data = strbytes(name)
+	if len(data) > MaxNameBytes or !utf8.Valid(data) { ret false }
+	for c = data { if c == 0 { ret false } }
+	ret true
+}
+
+fn tokenValid(value:string) bool
+{
+	data = strbytes(value)
+	if len(data) == 0 or len(data) > 255 { ret false }
+	for c = data { if (c < 65 or c > 90) and (c < 48 or c > 57) and c != 45 and c != 95 { ret false } }
+	ret true
+}
+
+fn roleID(format:iff.Format, role:string) []byte, error
+{
+	if !tokenValid(role) { ret nil, bundleError("invalid role") }
+	if format == iff.Format.Flex { ret strbytes(role), nil }
+	if format == iff.Format.IFF64 { ret iff.FixedID(role, 8) }
+	if len(role) > 4 { ret nil, bundleError("role exceeds classic identifier width") }
+	ret iff.FixedID(role, 4)
+}
+
+fn roleOf(format:iff.Format, id:[]byte) string
+{
+	size = len(id)
+	if format != iff.Format.Flex
+	{
+		for size > 0 and id[size - 1] == 32 { size -= 1 }
+	}
+	role = str(id, 0, size)
+	if !tokenValid(role) { ret "" }
+	ret role
+}
+
+fn bundleType(format:iff.Format) string
+{
+	if format == iff.Format.IFF64 { ret "ENBUNDLE" }
+	ret "ENBU"
+}
+
+fn nestedRole(format:iff.Format, id:[]byte) string
+{
+	role = roleOf(format, id)
+	if role == bundleType(format) { ret "ENBU" }
+	// An IFF64BIT executable object uses an eight-byte, space-padded ENCL.
+	if role == "ENCL" { ret role }
+	ret ""
+}
+
+fn controlRole(role:string) bool
+{
+	ret role == "NAME" or role == "REQS" or role == "MANF" or role == "HASH" or
+		role == "SIGN" or role == "SEAL" or role == "INDX"
+}
+
+fn entryRole(role:string) bool
+{
+	ret role == "ENCL" or role == "ICON" or role == "IMGE" or role == "DATA" or
+		role == "META" or role == "PNG" or role == "WEBP" or role == "JPEG" or role == "CMPR" or
+		(tokenValid(role) and len(role) >= 3 and role[0] == 88 and role[1] == 45)
+}
+
+fn putUnsigned(out:[]byte, value:uint64, size:int64)
+{
+	for i = 0; i < size; i += 1 { append(out, byte((value >> (i * 8)) & 255)) }
+}
+
+fn appendData(out:[]byte, data:[]byte)
+{
+	for c = data { append(out, c) }
+}
+
+fn putString(out:[]byte, value:string)
+{
+	raw = strbytes(value)
+	putUnsigned(out, uint64(len(raw)), 2)
+	appendData(out, raw)
+}
+
+class recordCursor
+{
+	data:[]byte
+	pos:int64
+	bad:bool
+
+	fn init(data:[]byte) { self.data = data }
+
+	fn field(count:int64) []byte
+	{
+		if self.bad or count < 0 or count > len(self.data) - self.pos
+		{ self.bad = true; ret nil }
+		at = self.pos; self.pos += count
+		ret self.data[at:self.pos]
+	}
+
+	fn number(size:int64) uint64
+	{
+		data = self.field(size)
+		out:uint64 = 0
+		for i = len(data) - 1; i >= 0; i -= 1 { out = (out << 8) | uint64(data[i]) }
+		ret out
+	}
+
+	fn text() string
+	{
+		length = int64(self.number(2))
+		if length > MaxNameBytes { self.bad = true; ret "" }
+		data = self.field(length)
+		out = binary.ToString(data)
+		if !nameValid(out) { self.bad = true }
+		ret out
+	}
+
+	fn done() bool { ret !self.bad and self.pos == len(self.data) }
+}

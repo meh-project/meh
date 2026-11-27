@@ -1,0 +1,225 @@
+@inc formats/enbu
+@inc formats/enbu/wire
+@inc formats/iff
+@inc binary
+@inc crypto
+@inc formats/iff/file
+@inc os
+
+fn check(ok:bool, message:string)
+{
+	if !ok { println("FAIL: " + message); exit(1) }
+}
+
+fn successful(e:error)
+{
+	if e != nil { println(e.str()); exit(1) }
+}
+
+fn roundTrip(format:iff.Format)
+{
+	w, e = enbu.NewBufferWriter(format, nil, "demo"); successful(e)
+	successful(w.Write("ENCL", "primary", [byte(1),2,3]))
+	successful(w.Write("ICON", "app/icon", [byte(4)]))
+	successful(w.Write("DATA", "user/prefs", nil))
+	successful(w.BeginObject("ENBU", "nested"))
+	successful(w.Write("IMGE", "toolbar/save", [byte(5)]))
+	successful(w.EndObject())
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	bundle, e = enbu.Parse(data, nil); successful(e)
+	check(bundle.Name == "demo" and len(bundle.Entries) == 4, "bundle root")
+	entry = bundle.Find("primary")
+	bytes, e = bundle.Read(entry, 3); successful(e)
+	check(binary.Equal(bytes, [byte(1),2,3]), "executable bytes")
+	role = strbytes("ENCL")
+	if format == iff.Format.IFF64 { role = strbytes("ENCL    ") }
+	checkWireLookup(data, role, strbytes("primary"), entry.Offset, entry.Size)
+	child = bundle.Find("nested"); check(child.Nested != nil and child.Nested.Find("toolbar/save") != nil, "nested archive")
+}
+
+fn main()
+{
+	roundTrip(iff.Format.IFF85)
+	roundTrip(iff.Format.IFF64)
+	roundTrip(iff.Format.Flex)
+	streamingDigest()
+	authentication()
+	boundsAndIndex()
+	compressionAndRewrite()
+	if len(argv) == 1
+	{
+		fixture = indexedBundle(nil)
+		successful(os.Writefile(argv[0], binary.ToString(fixture)))
+	}
+	println("ENBU bundle and resource round trips passed")
+}
+
+@unsafe fn checkWireLookup(data:[]byte, role:[]byte, name:[]byte, expected:int64, count:int64)
+{
+	found, size = enbuwire.Find(rawLoadPtr(rawAddr(data), 24), len(data),
+		rawLoadPtr(rawAddr(role), 24), len(role), rawLoadPtr(rawAddr(name), 24), len(name))
+	check(found == expected and size == count, "freestanding resource lookup matches indexed reader")
+}
+
+fn declaration(name:string, role:string, flags:int64, data:[]byte) enbu.Declaration
+{
+	out = new enbu.Declaration
+	out.Name = name; out.Role = role; out.Flags = flags
+	out.Mode = enbu.ExactSHA256; out.Digest = crypto.SHA256(data)
+	ret out
+}
+
+fn makeVariant(name:string, architecture:string, features:[]string, data:[]byte) enbu.Declaration
+{
+	out = declaration(name, "ENCL", enbu.Required | enbu.Filterable, data)
+	out.Group = "main"; out.Architecture = architecture; out.ABI = "demo-v1"; out.Features = features
+	ret out
+}
+
+fn signedBundle(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool, changeCode:bool, extra:bool) enbu.Bundle
+{
+	w, e = enbu.NewBufferWriter(iff.Format.Flex, nil, ""); successful(e)
+	if !removeOther { successful(w.Write("ENCL", "other", [byte(3)])) }
+	successful(w.Write("META", "policy", [byte(7),8,9]))
+	code:[]byte = [1,2]
+	if changeCode { code[0] = 5 }
+	successful(w.Write("ENCL", "platform", code))
+	if extra { successful(w.WriteOpaque(strbytes("future!"), [byte(99)])) }
+	successful(w.Control("HASH", manifest)); successful(w.Control("MANF", manifest))
+	successful(w.Control("SIGN", signed)); successful(w.Control("SEAL", sealed))
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	bundle, e = enbu.Parse(data, nil); successful(e)
+	ret bundle
+}
+
+fn authentication()
+{
+	platform = makeVariant("platform", "target", ["fast","base"], [byte(1),2])
+	other = makeVariant("other", "other", ["base"], [byte(3)])
+	policy = declaration("policy", "META", enbu.Required | enbu.MutableMetadata, nil)
+	policy.Mode = enbu.MutableDigest; policy.Digest = bytes(32)
+	records = [platform, other, policy]
+	manifest, e = enbu.EncodeManifest(records); successful(e)
+	reordered, e = enbu.EncodeManifest([policy, other, platform]); successful(e)
+	check(binary.Equal(manifest, reordered), "canonical entry ordering")
+	decoded, e = enbu.DecodeManifest(manifest); successful(e)
+	check(decoded[0].Name == "other" and decoded[1].Features[0] == "base", "canonical feature ordering")
+	identity, e = enbu.BundleIdentity(manifest); successful(e); check(len(identity) == 32, "bundle identity")
+
+	// RFC 8032 test vector 1 uses a public synthetic test key.
+	der:[]byte = [48,46,2,1,0,48,5,6,3,43,101,112,4,34,4,32]
+	seed:[]byte = [0x9d,0x61,0xb1,0x9d,0xef,0xfd,0x5a,0x60,0xba,0x84,0x4a,0xf4,0x92,0xec,0x2c,0xc4,0x44,0x49,0xc5,0x69,0x7b,0x32,0x69,0x19,0x70,0x3b,0xac,0x03,0x1c,0xae,0x7f,0x60]
+	for c = seed { append(der, c) }
+	private, e = crypto.NewEd25519PrivateKeyPKCS8DER(der); successful(e)
+	public:[]byte = [0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a]
+	signed, e = enbu.SignRecord(manifest, private, public, false); successful(e)
+	sealed, e = enbu.SignRecord(manifest, private, public, true); successful(e)
+	keys = [public]
+	bundle = signedBundle(manifest, signed, sealed, false, false, false)
+	matches, e = enbu.VerifyHashes(bundle, 1024, nil); successful(e)
+	check(len(matches) == 2, "unsigned hash coverage excludes mutable META")
+	result, e = enbu.VerifySeal(bundle, keys, 1024, nil); successful(e)
+	check(result.Sealed and !result.Projected and len(result.Authenticated) == 2, "intact package seal")
+	result, e = enbu.VerifySignature(bundle, keys, 1024, nil); successful(e)
+	check(!result.Sealed and len(result.Authenticated) == 2, "selective signature")
+	_, e = enbu.VerifySignature(bundle, [bytes(32)], 1024, nil); check(e != nil, "unaccepted key")
+	_, e = enbu.VerifySeal(signedBundle(manifest, signed, signed, false, false, false), keys, 1024, nil)
+	check(e != nil, "distinct signature and seal domains")
+	_, e = enbu.VerifySignature(signedBundle(manifest, signed, sealed, false, true, false), keys, 1024, nil)
+	check(e != nil, "changed signed content")
+	withExtra = signedBundle(manifest, signed, sealed, false, false, true)
+	_, e = enbu.VerifySignature(withExtra, keys, 1024, nil); successful(e)
+	_, e = enbu.VerifySeal(withExtra, keys, 1024, nil); check(e != nil, "undeclared content fails a seal")
+	target = new enbu.Target; target.Architecture = "target"; target.ABI = "demo-v1"
+	target.Features = ["fast"]
+	_, e = enbu.SelectVariant(bundle, decoded, "main", target); check(e != nil, "requires all CPU features")
+	append(target.Features, "base")
+	chosen, e = enbu.SelectVariant(bundle, decoded, "main", target); successful(e)
+	check(chosen.Name == "platform", "select compatible ABI and features")
+	filtered = signedBundle(manifest, signed, sealed, true, false, false)
+	_, e = enbu.VerifySeal(filtered, keys, 1024, nil); check(e != nil, "missing required complete-package entry")
+	result, e = enbu.VerifyProjection(filtered, keys, 1024, nil, target); successful(e)
+	check(result.Projected and !result.Sealed and len(result.Authenticated) == 1, "authentic filtered installation")
+}
+
+fn indexedBundle(index:[]byte) []byte
+{
+	w, e = enbu.NewBufferWriter(iff.Format.IFF64, nil, ""); successful(e)
+	successful(w.Write("DATA", "foo", [byte(2)]))
+	if len(index) != 0 { successful(w.Control("INDX", index)) }
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	ret data
+}
+
+fn boundsAndIndex()
+{
+	bundle, e = enbu.Parse(indexedBundle(nil), nil); successful(e)
+	index, e = enbu.EncodeIndex(bundle); successful(e)
+	bundle, e = enbu.Parse(indexedBundle(index), nil); successful(e)
+	check(bundle.Find("foo") != nil and bundle.Control("INDX") != nil, "validated physical lookup")
+	index[len(index)-1] = 1
+	_, e = enbu.Parse(indexedBundle(index), nil); check(e != nil, "forged index offset")
+	w, e = enbu.NewBufferWriter(iff.Format.Flex, nil, ""); successful(e)
+	successful(w.Write("DATA", "same", nil)); successful(w.Write("ICON", "same", nil))
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	_, e = enbu.Parse(data, nil); check(e != nil, "reject duplicate resource names across roles")
+	w, e = enbu.NewBufferWriter(iff.Format.Flex, nil, ""); successful(e)
+	successful(w.Control("REQS", [byte(1),1,0,88]))
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	_, e = enbu.Parse(data, nil); check(e != nil, "reject unknown mandatory controls")
+}
+
+fn streamingDigest()
+{
+	data = bytes(131137)
+	for i = 0; i < len(data); i += 1 { data[i] = byte(i & 255) }
+	hash = new crypto.Sha256
+	for at = 0; at < len(data); at += 579
+	{
+		end = at + 579; if end > len(data) { end = len(data) }
+		hash.write(data[at:end])
+	}
+	expected = crypto.SHA256(data)
+	check(binary.Equal(hash.sum(), expected) and binary.Equal(hash.sum(), expected), "incremental SHA-256 across block boundaries")
+	hash.reset()
+	check(binary.Equal(hash.sum(), crypto.SHA256(nil)), "incremental SHA-256 reset")
+}
+
+fn compressionAndRewrite()
+{
+	w, e = enbu.NewBufferWriter(iff.Format.IFF64, nil, ""); successful(e)
+	pixels:[]byte = [1,2,3,4,5,6,7]
+	compressed, e = enbu.CompressResource("PNG", pixels); successful(e)
+	successful(w.Write("CMPR", "encoded", compressed))
+	successful(w.Write("META", "policy", [byte(2)]))
+	successful(w.BeginObject("ENBU", "secondary"))
+	successful(w.Write("X-META", "extra", [byte(44)]))
+	successful(w.EndObject())
+	successful(w.WriteOpaque(strbytes("FUTURE!!"), [byte(11)]))
+	_, e = w.Finish(); successful(e)
+	data, e = w.Bytes(); successful(e)
+	bundle, e = enbu.Parse(data, nil); successful(e)
+	entry = bundle.Find("encoded")
+	role, decoded, e = enbu.ReadResource(bundle, entry, 1024, len(pixels)); successful(e)
+	check(role == "PNG" and binary.Equal(decoded, pixels), "compression preserves encoded resource")
+	_, _, e = enbu.ReadResource(bundle, entry, 1024, len(pixels) - 1)
+	check(e != nil, "decoded resource size limit")
+	path = os.PathJoin(os.Tempdir(), "meh-enbu-rewrite-" + os.Pid().str())
+	defer { _ = os.Remove(path) }
+	file, e = os.Open(path, "w"); successful(e)
+	_, e = enbu.RewriteMetadata(bundle, new ifffile.Seekable(file), "policy", [byte(1),6,4,3,2], nil)
+	successful(e); successful(file.close())
+	file, e = os.Open(path, "r"); successful(e)
+	doc, e = ifffile.Open(file, nil); successful(e)
+	copied, e = enbu.FromDocument(doc); successful(e)
+	chunk, e = copied.Read(copied.Find("policy"), 5); successful(e)
+	check(len(chunk) == 5 and copied.Find("secondary").Nested.Find("extra") != nil,
+		"metadata rewrite retains nested objects")
+	check(binary.Equal(copied.Root.Children[3].ID, strbytes("FUTURE!!")), "rewrite preserves opaque chunk ID")
+	successful(file.close())
+}

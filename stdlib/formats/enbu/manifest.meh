@@ -1,0 +1,155 @@
+@mod enbu
+@inc binary
+@inc sort
+
+const Required:int64 = 1
+const MutableMetadata:int64 = 2
+const Filterable:int64 = 4
+const NestedObject:int64 = 8
+
+const MutableDigest:int64 = 0
+const ExactSHA256:int64 = 1
+const ExecutableSHA256:int64 = 2
+
+const maximumManifestRecords:int64 = 65536
+const minimumRecordSize:int64 = 46
+
+// Declaration binds an entry name and role to a digest and optional executable variant.
+class Declaration
+{
+	Name:string
+	Role:string
+	Group:string
+	Architecture:string
+	ABI:string
+	Features:[]string
+	Flags:int64
+	Mode:int64
+	Digest:[]byte
+}
+
+fn hasFlag(record:Declaration, flag:int64) bool { ret (record.Flags & flag) != 0 }
+
+fn validateDeclaration(record:Declaration) error
+{
+	if record == nil or record.Name == "" or !nameValid(record.Name) or !tokenValid(record.Role) or
+		!nameValid(record.Group) or !nameValid(record.Architecture) or !nameValid(record.ABI) or
+		len(record.Features) > 65535 or len(record.Digest) != 32 or record.Flags < 0 or record.Flags > 15
+	{ ret bundleError("invalid manifest declaration") }
+	nested = hasFlag(record, NestedObject)
+	if (nested and record.Role != "ENBU" and record.Role != "ENCL") or (!nested and !entryRole(record.Role))
+	{ ret bundleError("invalid manifest role or storage kind") }
+	if record.Group != ""
+	{
+		if record.Role != "ENCL" or record.Architecture == "" or record.ABI == ""
+		{ ret bundleError("incomplete executable variant") }
+	}
+	else if record.Architecture != "" or record.ABI != "" or len(record.Features) != 0 or hasFlag(record, Filterable)
+	{ ret bundleError("unexpected variant attributes") }
+	if hasFlag(record, MutableMetadata)
+	{
+		if record.Role != "META" or record.Mode != MutableDigest
+		{ ret bundleError("only META may be declared mutable") }
+		for c = record.Digest { if c != 0 { ret bundleError("mutable META must have a zero digest") } }
+	}
+	else if record.Mode != ExactSHA256 and (record.Mode != ExecutableSHA256 or record.Role != "ENCL")
+	{ ret bundleError("unsupported digest mode") }
+	for feature = record.Features
+	{
+		if feature == "" or !nameValid(feature) { ret bundleError("invalid CPU feature token") }
+	}
+	ret nil
+}
+
+fn encodedRecordSize(record:Declaration) int64
+{
+	total = minimumRecordSize + len(record.Name) + len(record.Role) + len(record.Group) +
+		len(record.Architecture) + len(record.ABI)
+	for feature = record.Features { total += 2 + len(feature) }
+	ret total
+}
+
+// EncodeManifest emits declarations in canonical name and feature order.
+fn EncodeManifest(records:[]Declaration) []byte, error
+{
+	if len(records) > maximumManifestRecords { ret nil, bundleError("manifest has too many declarations") }
+	names = new([]string); byName = new(map[string]Declaration)
+	total:int64 = 5
+	for record = records
+	{
+		e = validateDeclaration(record); if e != nil { ret nil, e }
+		if byName[record.Name] != nil { ret nil, bundleError("duplicate manifest name " + record.Name) }
+		size = encodedRecordSize(record)
+		if size > MaxControlBytes - total { ret nil, bundleError("manifest size limit exceeded") }
+		total += size
+		byName[record.Name] = record; append(names, record.Name)
+	}
+	sort.Sort(names)
+	out:[]byte = [1]
+	putUnsigned(out, uint64(len(records)), 4)
+	for name = names
+	{
+		record = byName[name]
+		putString(out, name); putString(out, record.Role); putString(out, record.Group)
+		putString(out, record.Architecture); putString(out, record.ABI)
+		features = new([]string)
+		for feature = record.Features { append(features, feature) }
+		sort.Sort(features)
+		putUnsigned(out, uint64(len(features)), 2)
+		previous = ""
+		for feature = features
+		{
+			if feature == previous { ret nil, bundleError("duplicate CPU feature token") }
+			previous = feature; putString(out, feature)
+		}
+		putUnsigned(out, uint64(record.Flags), 1); putUnsigned(out, uint64(record.Mode), 1)
+		appendData(out, record.Digest)
+	}
+	ret out, nil
+}
+
+// DecodeManifest accepts only canonical manifest bytes.
+fn DecodeManifest(data:[]byte) []Declaration, error
+{
+	if len(data) < 5 or len(data) > MaxControlBytes { ret nil, bundleError("invalid manifest size") }
+	input = new recordCursor(data)
+	if input.number(1) != 1 { ret nil, bundleError("unsupported manifest version") }
+	count = int64(input.number(4))
+	if count > maximumManifestRecords or count > (len(data) - 5) / minimumRecordSize
+	{ ret nil, bundleError("invalid manifest declaration count") }
+	out = new([]Declaration)
+	previousName = ""
+	for i = 0; i < count; i += 1
+	{
+		record = new Declaration
+		record.Name = input.text(); record.Role = input.text(); record.Group = input.text()
+		record.Architecture = input.text(); record.ABI = input.text()
+		features = int64(input.number(2))
+		if input.bad or (i != 0 and record.Name <= previousName) or features > (len(data) - input.pos) / 3
+		{ ret nil, bundleError("malformed or unordered manifest declaration") }
+		record.Features = new([]string)
+		previousFeature = ""
+		for j = 0; j < features; j += 1
+		{
+			feature = input.text()
+			if input.bad or feature <= previousFeature { ret nil, bundleError("malformed or unordered CPU features") }
+			previousFeature = feature; append(record.Features, feature)
+		}
+		record.Flags = int64(input.number(1)); record.Mode = int64(input.number(1))
+		record.Digest = binary.Clone(input.field(32))
+		e = validateDeclaration(record); if input.bad or e != nil { ret nil, bundleError("malformed manifest declaration") }
+		previousName = record.Name; append(out, record)
+	}
+	if !input.done() { ret nil, bundleError("trailing or truncated manifest data") }
+	ret out, nil
+}
+
+fn manifestFor(bundle:Bundle, role:string) []byte, []Declaration, error
+{
+	if bundle == nil { ret nil, nil, bundleError("missing bundle") }
+	chunk = bundle.Control(role)
+	if chunk == nil { ret nil, nil, bundleError("missing " + role + " record") }
+	data, e = bundle.Document.Read(chunk, MaxControlBytes); if e != nil { ret nil, nil, e }
+	records, e = DecodeManifest(data)
+	ret data, records, e
+}

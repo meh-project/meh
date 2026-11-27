@@ -1,0 +1,126 @@
+@mod enbu
+@inc formats/iff
+@inc binary
+
+// Parse opens a memory-backed ENBU document.
+fn Parse(data:[]byte, limits:iff.Limits) Bundle, error
+{
+	doc, e = iff.Parse(data, limits); if e != nil { ret nil, e }
+	ret FromDocument(doc)
+}
+
+// Open opens a seekable ENBU document without loading its resource payloads.
+fn Open(source:iff.Source, size:int64, limits:iff.Limits) Bundle, error
+{
+	doc, e = iff.Open(source, size, limits); if e != nil { ret nil, e }
+	ret FromDocument(doc)
+}
+
+// FromDocument applies ENBU's schema to an already validated IFF document.
+fn FromDocument(doc:iff.Document) Bundle, error
+{
+	if doc == nil or doc.Root.Kind != iff.Kind.Form or nestedRole(doc.Format, doc.Root.Type) != "ENBU"
+	{ ret nil, bundleError("expected an ENBU root form") }
+	root, e = indexBundle(doc, doc.Root, "ENBU")
+	if e != nil { ret nil, e }
+	queue = [root]
+	for i = 0; i < len(queue); i += 1
+	{
+		bundle = queue[i]
+		for entry = bundle.Entries
+		{
+			if entry.Chunk.Kind != iff.Kind.Form or (entry.Role != "ENBU" and entry.Role != "ENCL") { continue }
+			child, e = indexBundle(doc, entry.Chunk, entry.Role)
+			if e != nil { ret nil, e }
+			entry.Nested = child; entry.Name = child.Name
+			e = addName(bundle, entry); if e != nil { ret nil, e }
+			append(queue, child)
+		}
+		e = validateIndex(bundle); if e != nil { ret nil, e }
+	}
+	ret root, nil
+}
+
+fn indexBundle(doc:iff.Document, root:iff.Chunk, objectRole:string) Bundle, error
+{
+	out = new Bundle
+	out.Document = doc; out.Root = root; out.Entries = new([]Entry)
+	out.named = new(map[string]Entry); out.controls = new(map[string]iff.Chunk)
+	executables:int64 = 0
+	for chunk = root.Children
+	{
+		role = roleOf(doc.Format, chunk.ID)
+		if chunk.Kind == iff.Kind.Data and controlRole(role)
+		{
+			if out.controls[role] != nil { ret nil, bundleError("duplicate " + role + " control") }
+			out.controls[role] = chunk
+			continue
+		}
+		entry = new Entry
+		entry.Chunk = chunk; entry.Offset = chunk.Payload; entry.Size = chunk.Size
+		if chunk.Kind == iff.Kind.Form { entry.Role = nestedRole(doc.Format, chunk.Type) }
+		else if chunk.Kind == iff.Kind.Data and entryRole(role)
+		{
+			entry.Role = role
+			e:error = readName(doc, entry); if e != nil { ret nil, e }
+			if role == "ENCL" { executables += 1 }
+		}
+		e:error = addName(out, entry); if e != nil { ret nil, e }
+		append(out.Entries, entry)
+	}
+	if objectRole == "ENCL" and executables != 1 { ret nil, bundleError("executable form requires exactly one ENCL payload") }
+	name = out.controls["NAME"]
+	if name != nil
+	{
+		data, e = doc.Read(name, MaxNameBytes)
+		if e != nil { ret nil, e }
+		out.Name = binary.ToString(data)
+		if !nameValid(out.Name) or out.Name == "" { ret nil, bundleError("invalid object name") }
+	}
+	e:error = validateRequirements(out)
+	if e != nil { ret nil, e }
+	ret out, nil
+}
+
+fn addName(bundle:Bundle, entry:Entry) error
+{
+	if entry.Name == "" { ret nil }
+	if bundle.named[entry.Name] != nil { ret bundleError("duplicate entry name " + entry.Name) }
+	bundle.named[entry.Name] = entry
+	ret nil
+}
+
+fn readName(doc:iff.Document, entry:Entry) error
+{
+	if entry.Size < 2 { ret bundleError("missing resource name length") }
+	data, e = doc.ReadRange(entry.Offset, 2); if e != nil { ret e }
+	length = int64(data[0]) | (int64(data[1]) << 8)
+	if length > MaxNameBytes or length > entry.Size - 2 { ret bundleError("invalid resource name length") }
+	if length != 0
+	{
+		raw, e = doc.ReadRange(entry.Offset + 2, length); if e != nil { ret e }
+		entry.Name = binary.ToString(raw)
+		if !nameValid(entry.Name) { ret bundleError("invalid resource name") }
+	}
+	entry.Offset += 2 + length; entry.Size -= 2 + length
+	ret nil
+}
+
+fn validateRequirements(bundle:Bundle) error
+{
+	chunk = bundle.Control("REQS")
+	if chunk == nil { ret nil }
+	data, e = bundle.Document.Read(chunk, MaxControlBytes); if e != nil { ret e }
+	input = new recordCursor(data)
+	if input.number(1) != 1 { ret bundleError("unsupported REQS version") }
+	for input.pos < len(data) and !input.bad
+	{
+		requirement = input.text()
+		if requirement != "MANF" and requirement != "SIGN" and requirement != "SEAL" and
+			requirement != "INDX" and requirement != "HASH"
+		{ ret bundleError("unsupported required feature " + requirement) }
+		if bundle.Control(requirement) == nil { ret bundleError("missing required control " + requirement) }
+	}
+	if !input.done() { ret bundleError("malformed REQS") }
+	ret nil
+}
