@@ -18,3 +18,9 @@
   Do not add reports for individual features or implementation milestones.
   Explain changes, reasoning and verification in Git commit messages; keep
   temporary test evidence in the build workspace, not `meh-docs`.
+- Use Go instead of Ruby for little utilities.
+- Keep `./package` focused strictly on building archives and library bundles;
+  keep release acceptance gates outside `./package`.
+- Resolve cross-target sysroots from installed `mehc` toolchain plugins
+  (`MEH_PLUGIN_DIR`, `XDG_CACHE_HOME/meh/plugins`, `$HOME/.cache/meh/plugins`)
+  when explicit sysroot overrides are unset.
