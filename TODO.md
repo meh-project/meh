@@ -59,27 +59,15 @@ ARM64.
   per-backend `ScalarExpressionTypes` opt-in flags while staying within the
   2 GB Linux build memory budget.
 
-## Acceptance and builds
+## Compiler builds and caching
 
-- Verify compiler builds and archive relocation across the six release targets.
-  Cover glibc and musl on Linux. Verify Ennui, freestanding and foreign-library
-  contracts separately.
-- Verify isolated installation with matching providers on the remaining hosts.
-  Reproduce native self-build sensitivity to source and import order on Linux
-  AMD64. Darwin ARM64 passed reversed source discovery and reordered
-  independent imports.
-- Resolve image and profiler failures and INI and OS fixture assumptions.
-- Extend Darwin pre-analysis reuse to other hosts. Test invalidation for
-  sources, imports, tools, providers, SDKs, link options and mapped images.
-- Verify selective rebuilding, relinking, output restoration and safe
-  eviction. Restore unchanged-build reuse for external archives and keep
-  cache records isolated across target OS, architecture, ABI and toolchain.
-- Separate runtime and standard-library binding from user object emission.
-  Derive compiler compatibility keys automatically alongside
+- Fix image, profiler, INI and OS fixture assumptions.
+- Extend Darwin pre-analysis reuse to Linux and FreeBSD hosts.
+- Restore unchanged-build cache reuse for external archives and isolate cache
+  records across target OS, architecture, ABI and toolchain.
+- Separate runtime and standard-library binding from user object emission, and
+  derive compiler compatibility keys automatically alongside
   `--cache-compiler-epoch`.
-- Measure warm-build time and cold-build memory by phase with the Butterd
-  reproducer. Budget concurrent compiler jobs from effective CPUs and memory
-  headroom. Preserve `MEHPROCS` and generated-programme `--workers` semantics.
-- Verify a one-build Linux upgrade from the previous binary release within
-  2 GB with swap disabled. Reduce compiler object encoding memory and repeat
-  the pinned ARM64 musl run in the 1,907 MiB guest.
+- Budget concurrent compiler jobs from effective CPUs and memory headroom while
+  preserving `MEHPROCS` and generated-programme `--workers` semantics.
+- Reduce compiler object encoding memory so Linux builds stay within 2 GB.
