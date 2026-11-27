@@ -1,0 +1,92 @@
+@mod runtime
+
+extern fn WSAPoll(pollfds:uint64, count:uint32, timeout:int32) int32
+extern fn NtQueryInformationFile(handle:uint64, status:uint64, data:uint64, size:uint32, informationClass:int32) int32
+
+const windowsPollOutput:int64 = 4
+const windowsPollReadNative:int64 = 0x0100
+const windowsPollWriteNative:int64 = 0x0010
+const windowsPollScratchBytes:uint64 = 56
+const windowsFilePipeLocalInformation:int32 = 24
+
+fn windowsPollSocket(handle:uint64, requested:int64, scratch:uint64) int64
+{
+	native:int64 = 0
+	if (requested & ProcessPollInput) != 0 { native |= windowsPollReadNative }
+	if (requested & windowsPollOutput) != 0 { native |= windowsPollWriteNative }
+	// An empty request still observes terminal conditions.
+	if native == 0 { native = windowsPollReadNative }
+	rawStorePtr(scratch, 0, handle)
+	rawStore32(scratch, 8, native)
+	result = WSAPoll(scratch, 1, 0)
+	if result < 0 { ret ProcessPollError }
+	flags = int64(rawLoad16(scratch, 10))
+	events:int64 = 0
+	if (flags & windowsPollReadNative) != 0 and (requested & ProcessPollInput) != 0 { events |= ProcessPollInput }
+	if (flags & windowsPollWriteNative) != 0 and (requested & windowsPollOutput) != 0 { events |= windowsPollOutput }
+	if (flags & 1) != 0 { events |= ProcessPollError }
+	if (flags & 2) != 0 { events |= ProcessPollHangup }
+	if (flags & 4) != 0 { events |= ProcessPollInvalid }
+	ret events
+}
+
+fn windowsPollPipe(handle:uint64, requested:int64, scratch:uint64) int64
+{
+	info = scratch + uint64(16)
+	status = NtQueryInformationFile(handle, scratch, info, 40, windowsFilePipeLocalInformation)
+	if status != 0
+	{
+		if uint32(status) == 0xc00000b0 or uint32(status) == 0xc00000b1 or uint32(status) == 0xc000014b
+		{
+			ret ProcessPollHangup
+		}
+		ret ProcessPollError
+	}
+	if rawLoad64(scratch, 8) < 40 { ret ProcessPollError }
+	configuration = rawLoad32(info, 4)
+	state = rawLoad32(info, 32)
+	server = rawLoad32(info, 36) == 1
+	readable = configuration == 2 or (server and configuration == 0) or (!server and configuration == 1)
+	writable = configuration == 2 or (server and configuration == 1) or (!server and configuration == 0)
+	events:int64 = 0
+	if (requested & ProcessPollInput) != 0 and readable and rawLoad32(info, 20) != 0 { events |= ProcessPollInput }
+	if (requested & windowsPollOutput) != 0 and writable and state == 3 and rawLoad32(info, 28) != 0
+	{
+		events |= windowsPollOutput
+	}
+	if state == 1 or state == 4 { events |= ProcessPollHangup }
+	ret events
+}
+
+fn windowsPollNonSocket(handle:uint64, requested:int64, scratch:uint64) int64
+{
+	access = requested & (ProcessPollInput | windowsPollOutput)
+	match GetFileType(handle)
+	{
+		case 1: ret access
+		case 3: ret windowsPollPipe(handle, access, scratch)
+		case 2:
+		{
+			if GetNumberOfConsoleInputEvents(handle, scratch) != 0
+			{
+				if rawLoad32(scratch, 0) != 0 { ret access & ProcessPollInput }
+				ret 0
+			}
+			if GetConsoleMode(handle, scratch) != 0 { ret access & windowsPollOutput }
+			ret access
+		}
+	}
+	ret ProcessPollError
+}
+
+fn windowsPollDescriptor(fd:int64, requested:int64, scratch:uint64) int64
+{
+	entry = windowsDescriptorAcquire(fd)
+	if entry == uint64(0) { ret ProcessPollInvalid }
+	handle = windowsDescriptorHandle(entry)
+	events:int64 = 0
+	if windowsDescriptorIsSocket(entry) { events = windowsPollSocket(handle, requested, scratch) }
+	else { events = windowsPollNonSocket(handle, requested, scratch) }
+	_ = windowsDescriptorRelease(entry)
+	ret events
+}

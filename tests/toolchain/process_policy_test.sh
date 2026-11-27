@@ -26,7 +26,8 @@ def extract(source, name)
  result.join
 end
 {
- 'syscall_os' => %w[syscallNativeInt syscallPollOnce syscallPoll],
+ 'syscall_os' => %w[syscallNativeInt],
+ 'syscall_poll' => %w[syscallPollOnce syscallPoll],
  'syscall_process_control' => %w[syscallSignalProcess syscallProcessGroup syscallSetProcessGroup syscallSession],
  'syscall_file_io' => %w[syscallClose],
  'syscall_descriptor_control' => %w[syscallDescriptorSupported syscallDescriptorDupAtLeast syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec],

@@ -266,7 +266,7 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 for provider in windows_process_spawn windows_process_pipes windows_process_environment; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
-for provider in windows_host_info windows_console_state windows_winsock windows_process_control; do
+for provider in windows_host_info windows_console_state windows_winsock windows_process_control windows_descriptor_poll; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
 sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
@@ -494,6 +494,8 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	if !checkWindowsLoopback(page, NetAfInet) { ret 102 }
 	if !checkWindowsLoopback(page, NetAfInet6) { ret 103 }
 	if !checkWindowsDatagram(page) { ret 104 }
+	pollStatus = checkWindowsPipePoll(page)
+	if pollStatus != 0 { ret pollStatus }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
@@ -532,6 +534,8 @@ grep -Fq 'Symbol: GetCurrentProcessId' "$work/file-metadata.txt"
 grep -Fq 'Symbol: Process32FirstW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: ProcessIdToSessionId' "$work/file-metadata.txt"
 grep -Fq 'Symbol: OpenProcess' "$work/file-metadata.txt"
+grep -Fq 'Symbol: WSAPoll' "$work/file-metadata.txt"
+grep -Fq 'Symbol: NtQueryInformationFile' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

@@ -14,8 +14,7 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Add Win32 console input.
-- Add Windows symlink operations, public descriptor polling and nonblocking
-  reads for anonymous pipes.
+- Add Windows symlink operations and nonblocking reads for anonymous pipes.
 - Extend Windows subprocess descriptor inheritance to nonstandard streams
   and implement the native process controls used by `os`.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
@@ -28,8 +27,8 @@ ARM64.
 - Extend Win64 ABI lowering to aggregate calls and results.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
-- Extend Windows socket support with polling, duplication and nonblocking
-  I/O. Verify Unix-domain sockets.
+- Extend Windows socket support with duplication and nonblocking I/O.
+  Verify Unix-domain sockets.
 - Add file watching, shared providers and release packaging.
 
 ## v0.82.0 or later Cortex-A53 acceptance
