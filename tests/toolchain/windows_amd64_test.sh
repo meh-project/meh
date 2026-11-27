@@ -255,6 +255,7 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 	"$stdlib/runtime/windows_descriptor_windows_x86_64.meh" > "$work/file-metadata/windows_descriptor_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_file_io_windows_x86_64.meh" "$stdlib/runtime/console_output_windows_x86_64.meh" \
 	"$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/file-metadata/"
+cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
 	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/file-metadata/asm/"
 cat > "$work/file-metadata/path.s" <<'ASM'
@@ -271,6 +272,7 @@ cat > "$work/file-metadata/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "path.s"
 extern fn path_bytes() uint64
+extern fn GetFullPathNameW(path:uint64, capacity:uint32, buffer:uint64, filePart:uint64) uint32
 fn trapWrite(message:string) {}
 fn runtimeAbort() { runtimePlatformExit(134) }
 fn fixtureDescriptorAlloc(size:uint64) uint64 { ret coroMemMap(size, true) }
@@ -279,15 +281,15 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 @unsafe fn checkDescriptor(path:uint64, bytesAddress:uint64) int64
 {
 	access = windowsGenericRead | windowsGenericWrite
-	fd = windowsDescriptorOpenWide(path, access, WindowsFileOpenExisting)
+	fd = windowsDescriptorOpenWide(path, access, WindowsFileOpenExisting, windowsNormalFile)
 	if fd < 3 { ret 41 }
-	if windowsDescriptorOpenWide(path, access, windowsCreateNew) != -17 { ret 42 }
+	if windowsDescriptorOpenWide(path, access, windowsCreateNew, windowsNormalFile) != -17 { ret 42 }
 	if windowsDescriptorRead(fd, bytesAddress, 12) != 12 or rawLoad8(bytesAddress, 0) != 115 { ret 43 }
 	if windowsDescriptorRead(fd, bytesAddress, 1) != 0 or windowsDescriptorSeek(fd, 0, 0) != 0 { ret 44 }
 	old = windowsDescriptorAcquire(fd)
 	if old == uint64(0) or windowsDescriptorClose(fd) != 0 { ret 45 }
 	if windowsDescriptorRead(fd, bytesAddress, 1) != -9 { ret 46 }
-	appendFd = windowsDescriptorOpenWide(path, windowsGenericRead | windowsAppendAccess, windowsOpenAlways)
+	appendFd = windowsDescriptorOpenWide(path, windowsGenericRead | windowsAppendAccess, windowsOpenAlways, windowsNormalFile)
 	if appendFd != fd { ret 47 }
 	if meh_windows_read_file(windowsDescriptorHandle(old), bytesAddress, 1) != 1 or
 		rawLoad8(bytesAddress, 0) != 115 { ret 48 }
@@ -296,10 +298,40 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	rawStore8(bytesAddress, 0, 33)
 	if windowsDescriptorWrite(appendFd, bytesAddress, 1) != 1 { ret 51 }
 	if windowsDescriptorFlush(appendFd) != 0 or windowsDescriptorClose(appendFd) != 0 { ret 52 }
-	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting)
+	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
 	if fd < 3 or windowsDescriptorSeek(fd, -1, 2) != 12 { ret 53 }
 	if windowsDescriptorRead(fd, bytesAddress, 1) != 1 or rawLoad8(bytesAddress, 0) != 33 { ret 54 }
 	if windowsDescriptorClose(fd) != 0 or windowsDescriptorClose(fd) != -9 { ret 55 }
+	ret 0
+}
+
+@unsafe fn checkMutation(path:uint64, scratch:uint64) int64
+{
+	source = scratch
+	data = scratch + 16
+	rawStore8(source, 0, 120) // x
+	if windowsPathRenameWide(source, path) == 0 { ret 61 }
+	before = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
+	if before < 3 or windowsDescriptorSeek(before, 0, 2) != 13 or windowsDescriptorClose(before) != 0 { ret 62 }
+	fd = windowsDescriptorOpenWide(source, windowsGenericWrite, windowsCreateNew, windowsNormalFile)
+	if fd < 3 { ret 63 }
+	rawStore8(data, 0, 42)
+	if windowsDescriptorWrite(fd, data, 1) != 1 or windowsDescriptorFlush(fd) != 0 or windowsDescriptorClose(fd) != 0 { ret 64 }
+	if windowsPathRenameWide(source, path) != 0 or GetFileAttributesW(source) != uint32(0xffffffff) { ret 65 }
+	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
+	if fd < 3 or windowsDescriptorRead(fd, data, 8) != 1 or rawLoad8(data, 0) != 42 or windowsDescriptorClose(fd) != 0 { ret 66 }
+	if windowsPathChmodWide(path, 0o444) != 0 or (GetFileAttributesW(path) & WindowsFileReadOnly) == 0 { ret 67 }
+	if windowsPathChmodWide(path, 0o644) != 0 or (GetFileAttributesW(path) & WindowsFileReadOnly) != 0 { ret 68 }
+	rawStore8(source, 0, 100) // d
+	if CreateDirectoryW(source, 0) == 0 or SetCurrentDirectoryW(source) == 0 { ret 69 }
+	rawStore8(source, 0, 46)
+	count = GetFullPathNameW(source, 512, data, 0)
+	if count < 3 or count >= 512 or rawLoad16(data, 2 * int64(count - 1)) != 100 { ret 70 }
+	rawStore8(source, 2, 46)
+	if SetCurrentDirectoryW(source) == 0 { ret 71 }
+	rawStore8(source, 0, 100)
+	rawStore8(source, 2, 0)
+	if RemoveDirectoryW(source) == 0 or windowsPathRemoveWide(path) != 0 { ret 72 }
 	ret 0
 }
 
@@ -342,7 +374,7 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	rawStore8(wide, 1, 0)
 	rawStore8(wide, 2, 0)
 	rawStore8(wide, 3, 0)
-	directoryFd = windowsDescriptorOpenWide(wide, windowsGenericRead, WindowsFileOpenExisting)
+	directoryFd = windowsDescriptorOpenWide(wide, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
 	if directoryFd < 3 { ret 56 }
 	directory = windowsDescriptorAcquire(directoryFd)
 	if directory == uint64(0) { ret 57 }
@@ -364,6 +396,9 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	}
 	code = GetLastError()
 	if FindClose(find) == 0 or !found or code != WindowsNoMoreFiles { ret 12 }
+	if windowsFileWidePath(source, 12, wide, count) != count { ret 19 }
+	mutationStatus = checkMutation(wide, page + 2304)
+	if mutationStatus != 0 { ret mutationStatus }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
@@ -374,6 +409,7 @@ grep -Fq 'Symbol: CreateFileW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: GetFileInformationByHandle' "$work/file-metadata.txt"
 grep -Fq 'Symbol: FindFirstFileW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetFilePointerEx' "$work/file-metadata.txt"
+grep -Fq 'Symbol: MoveFileExW' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

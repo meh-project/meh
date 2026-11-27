@@ -14,8 +14,8 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Add Win32 console input.
-- Add Windows path mutation, file locking, atomic publication, descriptor
-  duplication and pipes. Add process creation with explicit handle
+- Add Windows symlink operations, file locking, descriptor duplication and
+  pipes. Add process creation with explicit handle
   inheritance and concurrent output capture.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
