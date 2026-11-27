@@ -154,6 +154,40 @@ grep -Fq 'Symbol: CommandLineToArgvW' "$work/startup.txt"
 grep -Fq 'Symbol: WideCharToMultiByte' "$work/startup.txt"
 MEH_ARG='été' run_windows "$work/startup.exe" 'naïve 雪' ''
 
+# Exercise the hosted PE link and startup independently of the rest of the
+# platform providers. Both native process-vector sources are from the SDK.
+mkdir -p "$work/hosted/sdk/runtime" "$work/hosted/sdk/os" "$work/hosted/source"
+printf '@mod os\n' > "$work/hosted/sdk/os/os.meh"
+cp "$stdlib/runtime/startup_windows_x86_64.meh" "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/hosted/sdk/runtime/"
+cat > "$work/hosted/sdk/runtime/runtime.meh" <<'MEH'
+@mod runtime
+const runtimeLeakTrackingEnabled:bool = false
+mut argCount:int64 = 0
+mut envVector:uint64 = 0
+extern fn ExitProcess(code:uint32)
+fn MehRuntimeABI() int64 { ret 6 }
+fn runtimeStartup()
+{
+	if argCount <= 0 or envVector == uint(0) { ExitProcess(1) }
+}
+fn runtimeTelemetryStartup() {}
+fn runtimeTelemetryShutdown() {}
+fn runtimeSetArgs(count:int64, vector:uint64)
+{
+	if vector == uint(0) { ExitProcess(2) }
+	argCount = count
+}
+fn runtimeSetEnvironment(vector:uint64) { envVector = vector }
+MEH
+printf 'fn main() int64 { ret 73 }\n' > "$work/hosted/source/main.meh"
+for mode in auto full; do
+	"$compiler" build "$work/hosted/source/main.meh" --stdlib "$work/hosted/sdk" --target windows/amd64 --runtime "$mode" -o "$work/hosted-$mode.exe"
+	"$readobj" --coff-imports --unwind "$work/hosted-$mode.exe" > "$work/hosted-$mode.txt"
+	grep -Fq 'Symbol: CommandLineToArgvW' "$work/hosted-$mode.txt"
+	grep -Fq 'SET_FPREG' "$work/hosted-$mode.txt"
+	run_windows "$work/hosted-$mode.exe"
+done
+
 mkdir "$work/stack"
 awk 'BEGIN {
 	print "fn useFrame(seed:int64) int64 {"
