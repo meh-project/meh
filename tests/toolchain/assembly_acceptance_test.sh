@@ -288,6 +288,20 @@ mixed_case()
 	report routing "$status"
 }
 
+discover_plugin_sysroot()
+{
+	plugin_id=$1
+	for root_dir in "${MEH_PLUGIN_DIR:-}" "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/meh/plugins}" "$HOME/.cache/meh/plugins"; do
+		[ -n "$root_dir" ] || continue
+		for candidate in "$root_dir/$plugin_id"@*; do
+			if [ -d "$candidate" ]; then
+				printf '%s\n' "$candidate"
+				return 0
+			fi
+		done
+	done
+}
+
 case "$(uname -m)" in x86_64|amd64) host_arch=amd64 ;; aarch64|arm64) host_arch=arm64 ;; *) host_arch=unknown ;; esac
 for target do
 	platform=${target%/*}; architecture=${target#*/}
@@ -316,10 +330,16 @@ for target do
 		linux)
 			triple="$arch_elf-unknown-linux-${ASSEMBLY_LINUX_LIBC:-gnu}"
 			case "$architecture" in arm64) sysroot=${ASSEMBLY_LINUX_ARM64_SYSROOT:-} ;; amd64) sysroot=${ASSEMBLY_LINUX_AMD64_SYSROOT:-} ;; esac
+			if [ -z "$sysroot" ] && [ "${ASSEMBLY_LINUX_LIBC:-gnu}" = musl ]; then
+				sysroot=$(discover_plugin_sysroot "toolchain.$arch_elf-linux-musl" || true)
+			fi
 			;;
 		freebsd)
 			triple="$arch_elf-unknown-freebsd"
 			case "$architecture" in arm64) sysroot=${ASSEMBLY_FREEBSD_ARM64_SYSROOT:-} ;; amd64) sysroot=${ASSEMBLY_FREEBSD_AMD64_SYSROOT:-} ;; esac
+			if [ -z "$sysroot" ]; then
+				sysroot=$(discover_plugin_sysroot "toolchain.freebsd-$architecture" || true)
+			fi
 			;;
 		*) exit 2 ;;
 	esac
