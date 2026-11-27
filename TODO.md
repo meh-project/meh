@@ -6,25 +6,6 @@ See [compiler status](../meh-docs/compiler-status.md) for findings and the
 The six release build targets are macOS, Linux and FreeBSD on AMD64 and
 ARM64.
 
-## v0.80.0 assembly acceptance
-
-- Accept hand-written and compiler-generated ARM64 and AMD64 assembly for
-  Linux and FreeBSD ELF and macOS Mach-O. Cover common directives, AMD64 AT&T
-  and Intel forms, macros and `.S` preprocessing. Preserve symbol binding,
-  relocations, TLS, unwind and debug information. Diagnose unsupported
-  constructs at the source location.
-- Run `tests/toolchain/assembly_acceptance_test.sh COMPILER inventory` against
-  the [pinned corpus](tests/toolchain/fixtures/assembly_acceptance/upstream.tsv)
-  and compiler-generated inputs. Run `gate` across all six targets with
-  external assemblers and preprocessors denied. Use the built-in `mld`
-  linker. Compare bytes and normalised object metadata, then run the runtime
-  control on each target.
-- Resolve the remaining guarded corpus failures. Preserve Mach-O personality
-  and LSDA unwind data, match Linux AMD64 runtime context encodings and cover
-  the remaining GNU 2.45 AVX and LSE instruction forms. Expand `.S`
-  preprocessing for compiler-rt and FreeBSD sources and support generated
-  Clang and GCC assembly, including its debug directives.
-
 ## v0.81.0 Cortex-A76 acceptance
 
 - Apply the v0.80.0 ARM64 acceptance criteria with `--cpu=cortex-a76`. Verify
