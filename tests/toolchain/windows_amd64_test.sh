@@ -40,7 +40,7 @@ pure_build() {
 run_windows() {
 	if [ -z "${WINDOWS_AMD64_RUNNER:-}" ]; then return; fi
 	code=0
-	"$WINDOWS_AMD64_RUNNER" "$1" || code=$?
+	"$WINDOWS_AMD64_RUNNER" "$@" || code=$?
 	test "$code" -eq 73
 }
 
@@ -115,6 +115,58 @@ pure_build "$work/memory" -o "$work/memory.exe"
 grep -Fq 'Symbol: VirtualAlloc' "$work/memory.txt"
 grep -Fq 'Symbol: VirtualFree' "$work/memory.txt"
 run_windows "$work/memory.exe"
+
+mkdir "$work/startup"
+cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/startup/"
+# The fixture selects just the native providers, outside the full runtime's
+# trusted source directory. Mark the copied raw operations accordingly.
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/startup_windows_x86_64.meh" > "$work/startup/vectors_windows_x86_64.meh"
+cat > "$work/startup/main.meh" <<'MEH'
+@mod runtime
+mut argc:int64 = 0
+mut argv:uint64 = 0
+mut envp:uint64 = 0
+fn runtimeSetArgs(count:int64, values:uint64) { argc = count; argv = values }
+fn runtimeSetEnvironment(values:uint64) { envp = values }
+
+@unsafe fn main() int64
+{
+	if runtimeWindowsInit() != 0 { ret 1 }
+	if argc != 3 or rawLoadU64(argv, 24) != uint(0) { ret 2 }
+	word = rawLoadU64(argv, 8)
+	// UTF-8 bytes of “naïve 雪”, followed by a zero byte.
+	if rawLoadU64(word, 0) != uint(0xe9206576afc3616e) or rawLoad16(word, 8) != 0xaa9b { ret 3 }
+	if rawLoad8(word, 10) != 0 or rawLoad8(rawLoadU64(argv, 16), 0) != 0 { ret 4 }
+	for slot = envp; rawLoadU64(slot, 0) != uint(0); slot += 8
+	{
+		entry = rawLoadU64(slot, 0)
+		// Little-endian “MEH_ARG=”, then the UTF-8 bytes of “été”.
+		if rawLoadU64(entry, 0) != uint(0x3d4752415f48454d) { continue }
+		if rawLoad32(entry, 8) != 0xc374a9c3 or rawLoad16(entry, 12) != 0x00a9 { ret 5 }
+		ret 73
+	}
+	ret 6
+}
+MEH
+pure_build "$work/startup" -o "$work/startup.exe"
+"$readobj" --coff-imports "$work/startup.exe" > "$work/startup.txt"
+grep -Fq 'Symbol: CommandLineToArgvW' "$work/startup.txt"
+grep -Fq 'Symbol: WideCharToMultiByte' "$work/startup.txt"
+MEH_ARG='été' run_windows "$work/startup.exe" 'naïve 雪' ''
+
+mkdir "$work/stack"
+awk 'BEGIN {
+	print "fn useFrame(seed:int64) int64 {"
+	for (i = 1; i <= 700; i++) printf "home%d = seed + %d\n", i, i
+	print "sum = 0"
+	for (i = 1; i <= 700; i++) printf "sum += home%d\n", i
+	print "ret sum\n}"
+	print "fn main() int64 { if useFrame(0) != 245350 { ret 1 }; ret 73 }"
+}' > "$work/stack/main.meh"
+pure_build "$work/stack/main.meh" -o "$work/stack.exe"
+"$readobj" --unwind "$work/stack.exe" > "$work/stack.txt"
+grep -Fq 'SET_FPREG' "$work/stack.txt"
+run_windows "$work/stack.exe"
 
 mkdir -p "$work/sync/asm"
 cp "$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/sync/"
