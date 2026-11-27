@@ -1,0 +1,207 @@
+@mod iff
+@inc binary
+@inc iff/wire
+
+// Chunk records a payload range and its nested chunks, in wire order.
+class Chunk
+{
+	ID:[]byte
+	Type:[]byte
+	Kind:Kind
+	Offset:int64
+	Payload:int64
+	Size:int64
+	ValueOffset:int64
+	ValueSize:int64
+	Children:[]Chunk
+}
+
+class readFrame
+{
+	chunk:Chunk
+	grammar:grammar
+	next:int64
+}
+
+// Document indexes structure and leaves ordinary payloads in its source.
+class Document
+{
+	Format:Format
+	Root:Chunk
+	Size:int64
+	source:Source
+
+	// Read returns a copy of the chunk payload up to the caller's limit.
+	fn Read(chunk:Chunk, limit:int64) []byte, error
+	{
+		if chunk == nil or limit < 0 or chunk.Size > limit { ret nil, error("IFF: payload exceeds read limit") }
+		ret self.ReadRange(chunk.Payload, chunk.Size)
+	}
+
+	// ReadRange reads a bounded range from the original input.
+	fn ReadRange(offset:int64, count:int64) []byte, error
+	{
+		if offset < 0 or count < 0 or offset > self.Size or count > self.Size - offset
+		{ ret nil, atError(offset, "read outside document") }
+		data, e = readExact(self.source, offset, count)
+		if e != nil { ret nil, e }
+		ret binary.Clone(data), nil
+	}
+
+	// Cursor starts traversal at the root.
+	fn Cursor() Traversal { ret new Traversal(self.Root, self.Format) }
+}
+
+fn lengthWidth(format:Format) int64 { ret iffwire.LengthWidth(int64(format)) }
+
+@unsafe fn readLength(data:[]byte, format:Format) uint64
+{
+	ret iffwire.Length(int64(format), rawLoadPtr(rawAddr(data), 24))
+}
+
+fn group(format:Format, kind:Kind) bool
+{
+	ret kind == Kind.Form or (format == Format.IFF85 and kind != Kind.Data)
+}
+
+fn readChunk(source:Source, format:Format, at:int64, end:int64, maxChunk:int64) Chunk, int64, error
+{
+	id, lengthAt, e = readID(source, format, at, end)
+	if e != nil { ret nil, at, e }
+	width = lengthWidth(format)
+	if width > end - lengthAt { ret nil, at, atError(lengthAt, "truncated chunk length") }
+	data, e = readExact(source, lengthAt, width); if e != nil { ret nil, at, e }
+	length = readLength(data, format)
+	if format == Format.IFF85 and length > uint64(classicMaximum)
+	{ ret nil, at, atError(lengthAt, "negative classic chunk length") }
+	body = lengthAt + width
+	if length > uint64(maxChunk) { ret nil, at, atError(lengthAt, "chunk exceeds size limit") }
+	if length > uint64(end - body) { ret nil, at, atError(lengthAt, "chunk exceeds enclosing range") }
+	next = body + int64(length)
+	if format == Format.IFF85 and (length & 1) != 0
+	{
+		if next == end { ret nil, at, atError(next, "missing pad byte") }
+		pad, e = readExact(source, next, 1); if e != nil { ret nil, at, e }
+		if pad[0] != 0 { ret nil, at, atError(next, "nonzero pad byte") }
+		next += 1
+	}
+	out = new Chunk
+	out.ID = id; out.Offset = at; out.Payload = body; out.Size = int64(length)
+	out.ValueOffset = body; out.ValueSize = out.Size
+	if format == Format.IFF85 { out.Kind = classicKind(id) }
+	else { out.Kind = modernKind(format, id) }
+	if out.Kind != Kind.Data
+	{
+		typeID, valueAt, e = readID(source, format, body, body + out.Size)
+		if e != nil { ret nil, at, e }
+		if format == Format.IFF85 and (out.Kind == Kind.Form or out.Kind == Kind.Property) and !classicFormType(typeID)
+		{ ret nil, at, atError(body, "invalid classic FORM type") }
+		out.Type = typeID; out.ValueOffset = valueAt; out.ValueSize = body + out.Size - valueAt
+	}
+	ret out, next, nil
+}
+
+// Open validates and indexes exactly size bytes of a seekable input.
+fn Open(source:Source, size:int64, limits:Limits) Document, error
+{
+	bounds = limitsFor(limits)
+	if source == nil or !validLimits(bounds) or size < 4 or size > bounds.MaxInput
+	{ ret nil, atError(0, "invalid source size or limits") }
+	prefixSize = size
+	if prefixSize > 8 { prefixSize = 8 }
+	prefix, e = readExact(source, 0, prefixSize); if e != nil { ret nil, e }
+	format, e = Detect(prefix); if e != nil { ret nil, e }
+	start:int64 = 0
+	if format != Format.IFF85 { start = 8 }
+	root, next, e = readChunk(source, format, start, size, bounds.MaxChunk)
+	if e != nil { ret nil, e }
+	if next != size or (format == Format.IFF85 and !classicRoot(root.Kind)) or
+		(format != Format.IFF85 and root.Kind != Kind.Form)
+	{ ret nil, atError(start, "expected one complete root object") }
+	stack = [newReadFrame(root)]
+	depth:int64 = 0; count:int64 = 1
+	for depth >= 0
+	{
+		frame = stack[depth]
+		end = frame.chunk.Payload + frame.chunk.Size
+		if frame.next == end { depth -= 1; continue }
+		if depth >= bounds.MaxDepth or count >= bounds.MaxChunks
+		{ ret nil, atError(frame.next, "nesting depth or chunk count limit exceeded") }
+		child, after, e = readChunk(source, format, frame.next, end, bounds.MaxChunk)
+		if e != nil { ret nil, e }
+		e = frame.grammar.child(format, frame.chunk.Kind, child.Kind, child.Type, child.Offset)
+		if e != nil { ret nil, e }
+		count += 1; frame.next = after
+		append(frame.chunk.Children, child)
+		if group(format, child.Kind)
+		{
+			depth += 1
+			childFrame = newReadFrame(child)
+			if depth == len(stack) { append(stack, childFrame) } else { stack[depth] = childFrame }
+		}
+	}
+	doc = new Document
+	doc.Format = format; doc.Root = root; doc.Size = size; doc.source = source
+	ret doc, nil
+}
+
+fn newReadFrame(chunk:Chunk) readFrame
+{
+	chunk.Children = new([]Chunk)
+	frame = new readFrame; frame.chunk = chunk; frame.grammar = new grammar(chunk.Kind); frame.next = chunk.ValueOffset
+	ret frame
+}
+
+// Parse indexes a byte buffer. Keep the input unchanged while using the document.
+fn Parse(data:[]byte, limits:Limits) Document, error
+{
+	source = new memorySource; source.data = data
+	ret Open(source, len(data), limits)
+}
+
+class Traversal
+{
+	current:Chunk
+	format:Format
+	parents:[]Chunk
+	indices:[]int64
+	depth:int64
+
+	fn init(root:Chunk, format:Format)
+	{
+		self.current = root; self.format = format
+		self.parents = new([]Chunk); self.indices = new([]int64)
+	}
+
+	// Current returns the chunk at the cursor.
+	fn Current() Chunk { ret self.current }
+
+	// Enter moves to the first child when one exists.
+	fn Enter() bool
+	{
+		if self.current == nil or len(self.current.Children) == 0 { ret false }
+		if self.depth == len(self.parents) { append(self.parents, self.current); append(self.indices, 0) }
+		else { self.parents[self.depth] = self.current; self.indices[self.depth] = 0 }
+		self.current = self.current.Children[0]; self.depth += 1
+		ret true
+	}
+
+	// Next skips any children and moves to the next sibling when one exists.
+	fn Next() bool
+	{
+		if self.depth == 0 { ret false }
+		at = self.depth - 1
+		sibling = self.indices[at] + 1
+		if sibling >= len(self.parents[at].Children) { ret false }
+		self.indices[at] = sibling; self.current = self.parents[at].Children[sibling]
+		ret true
+	}
+
+	// Leave returns to the parent when one exists.
+	fn Leave() bool
+	{
+		if self.depth == 0 { ret false }
+		self.depth -= 1; self.current = self.parents[self.depth]
+		ret true
+	}
+}

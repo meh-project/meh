@@ -1,0 +1,190 @@
+@inc iff
+@inc binary
+@inc os
+@inc iff/file
+
+fn check(ok:bool, message:string)
+{
+	if !ok { println("FAIL: " + message); exit(1) }
+}
+
+fn successful(e:error)
+{
+	if e != nil { println(e.str()); exit(1) }
+}
+
+fn id(value:string) []byte { ret strbytes(value) }
+
+fn newWriter(format:iff.Format) iff.Encoder
+{
+	w, e = iff.NewBufferWriter(format, nil); successful(e); ret w
+}
+
+fn classic()
+{
+	known:[]byte = [70,79,82,77,0,0,0,16,84,69,83,84,74,85,78,75,0,0,0,3,1,2,3,0]
+	w = newWriter(iff.Format.IFF85)
+	successful(w.Begin(iff.Kind.Form, id("TEST")))
+	successful(w.Write(id("JUNK"), [byte(1),2,3]))
+	successful(w.End())
+	actual, e = w.Bytes(); successful(e)
+	check(binary.Equal(actual, known), "classic byte vector")
+	doc, e = iff.Parse(known, nil); successful(e)
+	check(doc.Root.Children[0].Size == 3 and doc.Root.Children[0].Payload == 20, "classic payload and pad")
+	for size = [int64(0),4,7,11,22,23]
+	{
+		_, e = iff.Parse(known[0:size], nil)
+		check(e != nil, "truncated classic")
+	}
+	known[23] = 7
+	_, e = iff.Parse(known, nil); check(e != nil, "classic padding must be zero")
+
+	w = newWriter(iff.Format.IFF85)
+	successful(w.Begin(iff.Kind.List, id("TEXT")))
+	successful(w.Begin(iff.Kind.Property, id("TEXT"))); successful(w.Write(id("FONT"), [byte(1)])); successful(w.End())
+	check(w.Begin(iff.Kind.Property, id("TEXT")) != nil, "duplicate classic property group")
+	check(w.Write(id("DATA"), nil) != nil, "LIST must contain objects")
+	successful(w.Begin(iff.Kind.Cat, id("    ")))
+	successful(w.Begin(iff.Kind.Form, id("TEXT")))
+	check(w.Begin(iff.Kind.Property, id("TEXT")) != nil, "PROP nested inside FORM")
+	successful(w.Write(id("FONT"), [byte(2)]))
+	successful(w.Write(id("CHRS"), [byte(3)]))
+	successful(w.End())
+	successful(w.Begin(iff.Kind.Form, id("TEXT"))); successful(w.End())
+	successful(w.End())
+	check(w.Begin(iff.Kind.Property, id("PICT")) != nil, "PROP after objects")
+	successful(w.End())
+	actual, e = w.Bytes(); successful(e)
+	doc, e = iff.Parse(actual, nil); successful(e)
+	c = doc.Cursor()
+	check(c.Enter() and c.Next() and c.Enter(), "enter LIST/CAT/FORM")
+	props = c.Properties([id("FONT")], c.Current().Children[0].Offset)
+	value, e = doc.ReadRange(props[0].Offset, props[0].Size); successful(e)
+	check(len(props) == 1 and value[0] == 1, "inherited property before local assignment")
+	props = c.Properties([id("FONT")], c.Current().Children[1].Offset)
+	value, e = doc.ReadRange(props[0].Offset, props[0].Size); successful(e)
+	check(len(props) == 1 and value[0] == 2, "local assignment takes precedence")
+	check(c.Next(), "second FORM")
+	props = c.Properties([id("FONT")], c.Current().Payload + c.Current().Size)
+	value, e = doc.ReadRange(props[0].Offset, props[0].Size); successful(e)
+	check(len(props) == 1 and value[0] == 1, "local assignment does not leak to sibling")
+}
+
+fn modernID(format:iff.Format, value:string) []byte
+{
+	if format == iff.Format.Flex { ret id(value) }
+	out, e = iff.FixedID(value, 8); successful(e); ret out
+}
+
+fn modern(format:iff.Format)
+{
+	w = newWriter(format)
+	rootType = modernID(format, "X")
+	prop = modernID(format, "K")
+	successful(w.Begin(iff.Kind.Form, rootType))
+	successful(w.Write(modernID(format, "LIST"), [byte(5)]))
+	successful(w.Begin(iff.Kind.Form, rootType))
+	successful(w.Write(modernID(format, "CAT"), nil))
+	successful(w.End())
+	successful(w.WriteProperty(prop, [byte(9)]))
+	successful(w.WriteProperty(prop, [byte(10)]))
+	longID = bytes(255); longID[0] = 255
+	if format == iff.Format.Flex { successful(w.Write(longID, nil)) }
+	successful(w.End())
+	data, e = w.Bytes(); successful(e)
+	rootLengthAt:int64 = 13
+	if format == iff.Format.IFF64 { rootLengthAt = 16 }
+	check(data[rootLengthAt] == byte(len(data) - rootLengthAt - 8) and data[rootLengthAt+1] == byte((len(data) - rootLengthAt - 8) >> 8), "little-endian modern lengths")
+	doc, e = iff.Parse(data, nil); successful(e)
+	check(doc.Format == format and binary.Equal(doc.Root.Type, rootType), "format and root identity")
+	check(doc.Root.Children[0].Kind == iff.Kind.Data and doc.Root.Children[0].Size == 1, "ordinary LIST")
+	check((doc.Root.Children[1].Offset & 1) == 1 or format == iff.Format.Flex, "fixed-width odd boundary")
+	c = doc.Cursor(); props = c.Properties(nil, 0)
+	check(len(props) == 2 and binary.Equal(props[0].ID, props[1].ID), "repeatable unordered properties")
+	check(c.Enter() and c.Next(), "nested modern form")
+	check(len(c.Properties(nil, 0)) == 0 and c.Leave(), "properties belong only to enclosing object")
+	if format == iff.Format.Flex
+	{
+		check(binary.Equal(doc.Root.Children[4].ID, longID), "maximum length and opaque identifier bytes")
+		_, e = iff.IdentifierUTF8(longID); check(e != nil, "invalid UTF-8 remains structural data")
+	}
+	limits = new iff.Limits; limits.MaxDepth = 0
+	_, e = iff.Parse(data, limits); check(e != nil, "depth bound")
+	limits.MaxDepth = 32; limits.MaxChunks = 1
+	_, e = iff.Parse(data, limits); check(e != nil, "chunk count bound")
+	limits.MaxChunks = 100; limits.MaxInput = len(data) - 1
+	_, e = iff.Parse(data, limits); check(e != nil, "total input bound")
+	_, e = iff.Parse(data[0:len(data)-1], nil); check(e != nil, "truncated modern chunk")
+	signedLength = binary.Clone(data); signedLength[rootLengthAt + 7] = 128
+	_, e = iff.Parse(signedLength, nil); check(e != nil, "modern length outside addressable range")
+	badChild = binary.Clone(data)
+	childLengthAt = doc.Root.Children[0].Payload - 8; badChild[childLengthAt] = 255
+	_, e = iff.Parse(badChild, nil); check(e != nil, "child length crossing enclosing range")
+}
+
+class slowSource
+{
+	data:[]byte
+	reads:int64
+	fn ReadAt(offset:int64, count:int64) []byte, error
+	{
+		self.reads += 1
+		if offset >= len(self.data) { ret nil, nil }
+		if count > 1 { count = 1 }
+		ret self.data[offset:offset+count], nil
+	}
+}
+
+fn fileRoundTrip()
+{
+	path = os.PathJoin(os.Tempdir(), "meh-iff-test-" + os.Pid().str())
+	defer { _ = os.Remove(path) }
+	file, e = os.Open(path, "w"); successful(e)
+	w, e = iff.NewWriter(iff.Format.Flex, new ifffile.Seekable(file), nil); successful(e)
+	successful(w.Begin(iff.Kind.Form, id("X"))); successful(w.Write(id("opaque"), bytes(131072)))
+	successful(w.End())
+	size, e = w.Finish(); successful(e); successful(file.close())
+	file, e = os.Open(path, "r"); successful(e)
+	doc, e = ifffile.Open(file, nil); successful(e)
+	check(doc.Size == size and doc.Root.Children[0].Size == 131072, "seekable output and lazy input")
+	_, e = doc.Read(doc.Root.Children[0], 100); check(e != nil, "read limit")
+	successful(file.close())
+}
+
+fn malformedSweep()
+{
+	w = newWriter(iff.Format.Flex)
+	successful(w.Begin(iff.Kind.Form, id("X"))); successful(w.Write(id("unknown"), [byte(0),1,2]))
+	successful(w.End())
+	seed, e = w.Bytes(); successful(e)
+	source = new slowSource; source.data = seed
+	doc, e = iff.Open(source, len(seed), nil); successful(e)
+	check(doc.Root.Children[0].Size == 3 and source.reads < len(seed) + 8, "short input reads without reading payload")
+	_, e = iff.Open(source, 0x7fffffffffffffff, nil); check(e != nil, "missing advertised bytes rejected")
+	w = newWriter(iff.Format.Flex)
+	successful(w.Begin(iff.Kind.Form, id("X")))
+	successful(w.WriteFrom(id("DATA"), [byte(99)], source, 0, 4))
+	successful(w.End())
+	out, e = w.Bytes(); successful(e)
+	copy, e = iff.Parse(out, nil); successful(e)
+	value, e = copy.Read(copy.Root.Children[0], 5); successful(e)
+	check(binary.Equal(value, [byte(99),70,76,69,88]), "write a payload prefix and short source reads")
+	for i = 0; i < len(seed); i += 1
+	{
+		for j = 0; j < 256; j += 17
+		{
+			data = binary.Clone(seed); data[i] = byte(j)
+			_, _ = iff.Parse(data, nil)
+		}
+	}
+}
+
+fn main()
+{
+	classic()
+	modern(iff.Format.IFF64)
+	modern(iff.Format.Flex)
+	fileRoundTrip()
+	malformedSweep()
+	println("IFF codec, scope, bounds and seekable I/O checks passed")
+}
