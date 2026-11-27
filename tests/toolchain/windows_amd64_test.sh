@@ -269,6 +269,8 @@ done
 for provider in windows_host_info windows_console_state windows_winsock; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
+sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
+	"$stdlib/runtime/net_platform_windows_x86_64.meh" > "$work/file-metadata/net_platform_windows_x86_64.meh"
 cp "$stdlib/runtime/host_path_queries_windows_x86_64.meh" "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$work/file-metadata/"
 cp "$root/tests/toolchain/fixtures/windows_host_info.meh" "$work/file-metadata/"
 cp "$root/tests/toolchain/fixtures/windows_socket.meh" "$stdlib/runtime/net_layout_windows_x86_64.meh" "$work/file-metadata/"
@@ -489,6 +491,7 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	if !checkWindowsHostInfo(page) { ret 101 }
 	if !checkWindowsLoopback(page, NetAfInet) { ret 102 }
 	if !checkWindowsLoopback(page, NetAfInet6) { ret 103 }
+	if !checkWindowsDatagram(page) { ret 104 }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
@@ -520,6 +523,9 @@ grep -Fq 'Symbol: SetConsoleMode' "$work/file-metadata.txt"
 grep -Fq 'Symbol: WSAStartup' "$work/file-metadata.txt"
 grep -Fq 'Symbol: WSASocketW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: closesocket' "$work/file-metadata.txt"
+grep -Fq 'Symbol: sendto' "$work/file-metadata.txt"
+grep -Fq 'Symbol: recvfrom' "$work/file-metadata.txt"
+grep -Fq 'Symbol: shutdown' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

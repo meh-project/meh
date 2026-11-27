@@ -13,9 +13,9 @@ timeout=$(command -v gtimeout || command -v timeout)
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/net_connect_policy.meh" "$tmp/unit/main.meh"
 # Keep production control flow and timeout arithmetic; replace only dependencies.
-ruby - "$root/stdlib/runtime/syscall_net.meh" "$tmp/unit/production.meh" <<'RUBY'
-source = File.read(ARGV[0])
-functions = %w[syscallNetTimeout syscallNetConnectType syscallNetConnect syscallNetConnectUnix].map do |name|
+ruby - "$root/stdlib/runtime/syscall_net.meh" "$root/stdlib/runtime/net_platform.meh" "$tmp/unit/production.meh" <<'RUBY'
+source = File.read(ARGV[0]) + "\n" + File.read(ARGV[1])
+functions = %w[syscallNetTimeout syscallNetConnectType syscallNetConnect syscallNetConnectUnix netPlatformConnect].map do |name|
 	pattern = /^fn #{name}\([^\n]*\n\{\n.*?^\}/m
 	matches = source.scan(pattern)
 	abort "expected one #{name}" unless matches.length == 1
@@ -29,7 +29,7 @@ end.join("\n\n")
 	'rawFree' => 'auditFree', 'syscallClose' => 'auditClose', 'syscall' => 'auditSyscall',
 	'NetSockStream' => 'AuditStream', 'NetAfUnix' => 'AuditUnix', 'SyscallConnect' => 'AuditConnectOperation'
 }.each { |dependency, spy| functions = functions.gsub(/\b#{dependency}\b/, spy) }
-File.write(ARGV[1], functions + "\n")
+File.write(ARGV[2], functions + "\n")
 RUBY
 export MEH_CACHE_DIR="$tmp/cache"
 for backend in native llvm; do

@@ -28,7 +28,9 @@ ARM64.
 - Extend Win64 ABI lowering to aggregate calls and results.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
-- Add networking, file watching, shared providers and release packaging.
+- Extend Windows socket support with polling, duplication and nonblocking
+  I/O. Verify Unix-domain sockets.
+- Add file watching, shared providers and release packaging.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 
