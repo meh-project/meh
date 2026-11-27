@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: encl_decode_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-encl-decode.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-encl-decode.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'ENCL decoder artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
