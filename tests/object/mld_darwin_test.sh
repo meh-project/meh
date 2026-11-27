@@ -143,7 +143,18 @@ _whole_data: .quad 73
 EOF
 cat > "$tmp/objc-metadata.s" <<'EOF'
 .section __DATA,__objc_classlist,regular
-.quad 0
+.quad _registered_class
+.section __DATA,__data
+.globl _registered_class
+_registered_class: .quad 73
+.section __DATA,__objc_imageinfo,regular,no_dead_strip
+.long 0, 64
+.subsections_via_symbols
+EOF
+cat > "$tmp/objc-imageinfo.s" <<'EOF'
+.section __DATA,__objc_imageinfo,regular,no_dead_strip
+.long 0, 64
+.subsections_via_symbols
 EOF
 cat > "$tmp/weak-live.s" <<'EOF'
 .section __DATA,__data
@@ -189,7 +200,7 @@ cat > "$tmp/reexport.s" <<'EOF'
 .globl _reexport_client
 _reexport_client: b _sdk_child
 EOF
-for name in main helper dylib client choice choice-client framework reexport dead dead-dylib initialisers archive-main archive-member weak-absolute debug whole-object objc-metadata weak-live strong-dead; do /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/$name.s" -o "$tmp/$name.o"; done
+for name in main helper dylib client choice choice-client framework reexport dead dead-dylib initialisers archive-main archive-member weak-absolute debug whole-object objc-metadata objc-imageinfo weak-live strong-dead; do /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/$name.s" -o "$tmp/$name.o"; done
 /usr/bin/ar rcs "$tmp/helper.a" "$tmp/helper.o"
 /usr/bin/ar rcs "$tmp/archive.a" "$tmp/archive-member.o"
 printf '.text\n.globl _finish\n_finish: ret\n' > "$tmp/x86-helper.s"
@@ -609,10 +620,37 @@ validate "$tmp/debug-only"
 if /usr/bin/otool -l "$tmp/debug-only" | grep -q '__DWARF'; then
 	echo 'debug-only input became runtime data' >&2; exit 1
 fi
-if link_macho -arch arm64 -platform_version macos 11 11 -dead_strip -e _start -o "$tmp/unsupported" "$tmp/dead.o" "$tmp/helper.o" "$tmp/objc-metadata.o" > "$tmp/error" 2>&1; then
-	echo 'unsupported Objective-C metadata was silently discarded' >&2; exit 1
-fi
-grep -q 'dead stripping runtime metadata sections is not yet supported' "$tmp/error"
+link_macho -arch arm64 -platform_version macos 11 11 -dead_strip -e _start -o "$tmp/objc-live" "$tmp/dead.o" "$tmp/helper.o" "$tmp/objc-metadata.o" "$tmp/objc-imageinfo.o"
+validate "$tmp/objc-live"
+/usr/bin/nm "$tmp/objc-live" | grep -q ' _registered_class$'
+/usr/bin/otool -l "$tmp/objc-live" | awk '/sectname __objc_imageinfo/ { image = 1; next } image && $1 == "size" { if ($2 != "0x0000000000000008") exit 1; seen++; image = 0 } END { if (seen != 1) exit 1 }'
+for name in First Second; do
+	cat > "$tmp/objc-$name.m" <<EOF
+@protocol MehLinkProtocol
+@end
+__attribute__((objc_root_class))
+@interface MehLink$name <MehLinkProtocol>
+@end
+@implementation MehLink$name
+@end
+EOF
+	/usr/bin/clang -target arm64-apple-macos15 -c "$tmp/objc-$name.m" -o "$tmp/objc-$name.o"
+done
+cat > "$tmp/objc-probe.c" <<'EOF'
+extern void *objc_getClass(const char *);
+extern void *objc_getProtocol(const char *);
+int main(void)
+{
+	return !(objc_getClass("MehLinkFirst") && objc_getClass("MehLinkSecond") &&
+		objc_getProtocol("MehLinkProtocol"));
+}
+EOF
+/usr/bin/clang -target arm64-apple-macos15 -c "$tmp/objc-probe.c" -o "$tmp/objc-probe.o"
+link_macho -arch arm64 -platform_version macos 15 15 -syslibroot "$sdk" -dead_strip -adhoc_codesign -e _main -o "$tmp/objc-probe" \
+	"$tmp/objc-probe.o" "$tmp/objc-First.o" "$tmp/objc-Second.o" -lobjc -lSystem
+validate "$tmp/objc-probe"
+/usr/bin/otool -l "$tmp/objc-probe" | awk '/sectname __objc_protolist/ { list = 1; next } list && $1 == "size" { if ($2 != "0x0000000000000008") exit 1; seen++; list = 0 } END { if (seen != 1) exit 1 }'
+"$tmp/objc-probe"
 if link_macho -arch x86_64 -o "$tmp/unsupported" "$tmp/main.o" > "$tmp/error" 2>&1; then
 	echo 'object with the wrong architecture accepted' >&2; exit 1
 fi
