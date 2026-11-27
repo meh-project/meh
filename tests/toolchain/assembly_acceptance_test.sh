@@ -78,6 +78,9 @@ build()
 	shift
 	if [ -n "$sysroot" ]; then set -- "$@" --sysroot "$sysroot"; fi
 	if [ -n "$cpu" ]; then set -- "$@" --cpu "$cpu"; fi
+	for token in $extra; do
+		case "$token" in -D*) set -- "$@" "$token" ;; esac
+	done
 	mehc build "$entry" -T "$triple" --stdlib "$root/stdlib" --linker "$linker" \
 		--static-runtime --static-stdlib --force -v "$@"
 }
