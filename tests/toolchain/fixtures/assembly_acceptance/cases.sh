@@ -12,6 +12,9 @@ ret'
 		add_case float-conversion encoding bytes 'fcvtzs x0, d1'
 		add_case simd encoding bytes 'add v0.4s, v1.4s, v2.4s'
 		add_case system encoding bytes 'mrs x0, cntvct_el0'
+		if [ "$cpu" = cortex-a76 ]; then
+			add_case cortex-a76-features encoding bytes "$(cat "$fixtures/../cortex_a76/features.s")"
+		fi
 		if [ "$platform" != darwin ]; then
 			add_case lse encoding bytes '.arch armv8-a+lse
 ldaddal x0, x1, [x2]'

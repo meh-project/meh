@@ -8,12 +8,8 @@ ARM64.
 
 ## v0.81.0 Cortex-A76 acceptance
 
-- Apply the v0.80.0 ARM64 acceptance criteria with `--cpu=cortex-a76`. Verify
-  instruction and directive feature limits against reference tools and build and
-  run on Raspberry Pi BCM2712 hardware.
-- Extend `.prefalign` to functions sharing an ELF code section. Cover the
-  Advanced SIMD widening, permutation and interleaved loads emitted by the
-  auto-vectorised Ennui network shim.
+- Build and run the Cortex-A76 acceptance controls on Raspberry Pi BCM2712
+  hardware.
 
 ## v0.81.0 Windows AMD64
 

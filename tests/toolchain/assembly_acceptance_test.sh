@@ -4,6 +4,8 @@
 # ASSEMBLY_EXEC_GUARD receives OS, linker (mld), compiler and its arguments.
 # The guarded builds use the in-process linker on every target.
 # ASSEMBLY_RUNNER receives OS/ARCH and the linked executable.
+# For the Linux CPU smoke test, it also receives ASSEMBLY_RUNNER_CPU=cortex-a76.
+# ASSEMBLY_QEMU_AARCH64 can select a QEMU user-mode binary for that test.
 # Set ASSEMBLY_{DARWIN,LINUX_ARM64,LINUX_AMD64,FREEBSD_ARM64,FREEBSD_AMD64}_SYSROOT
 # for cross links. Set ASSEMBLY_LINUX_LIBC=musl for Alpine sysroots.
 # Select reference cross tools with ASSEMBLY_GAS_ARM64, ASSEMBLY_GAS_AMD64,
@@ -222,13 +224,19 @@ add_case()
 runtime_case()
 {
 	id=runtime-execution revision=$repo_revision
+	runner_cpu=
+	if [ "${1:-}" = features ]; then id=cortex-a76-qemu; runner_cpu=cortex-a76; fi
 	options="$triple ${cpu:-generic} --runtime full"
 	comparison=exit-zero
 	new_case
 	symbol=assembly_answer
 	[ "$platform" != darwin ] || symbol=_$symbol
 	case "$architecture" in arm64) body='mov x0, #42';; amd64) body='movl $42, %eax';; esac
-	printf '.text\n.globl %s\n%s:\n%s\nret\n' "$symbol" "$symbol" "$body" > "$case_dir/probe.s"
+	if [ -n "$runner_cpu" ]; then
+		cp "$fixtures/../cortex_a76/features.s" "$case_dir/probe.s"
+	else
+		printf '.text\n.globl %s\n%s:\n%s\nret\n' "$symbol" "$symbol" "$body" > "$case_dir/probe.s"
+	fi
 	printf '@asm %s "probe.s"\n' "$target" > "$case_dir/main.meh"
 	if [ "$architecture" = amd64 ]; then
 		cat >> "$case_dir/main.meh" <<'MEH'
@@ -257,9 +265,16 @@ MEH
 	fi
 	if ! build "$case_dir/main.meh" --runtime full -o "$case_dir/probe" > "$case_dir/build.log" 2>&1; then
 		report routing runtime-build-failed
-	elif [ -n "${ASSEMBLY_RUNNER:-}" ]; then
-		if "$ASSEMBLY_RUNNER" "$target" "$case_dir/probe" > "$case_dir/run.log" 2>&1; then report runtime pass
+	elif [ -n "$runner_cpu" ] && [ -n "${ASSEMBLY_QEMU_AARCH64:-}" ]; then
+		set -- -cpu "$runner_cpu"
+		if [ -n "$sysroot" ]; then set -- "$@" -L "$sysroot"; fi
+		if "$ASSEMBLY_QEMU_AARCH64" "$@" "$case_dir/probe" > "$case_dir/run.log" 2>&1; then report runtime pass
 		else report runtime execution-failed; fi
+	elif [ -n "${ASSEMBLY_RUNNER:-}" ]; then
+		if ASSEMBLY_RUNNER_CPU="$runner_cpu" "$ASSEMBLY_RUNNER" "$target" "$case_dir/probe" > "$case_dir/run.log" 2>&1; then report runtime pass
+		else report runtime execution-failed; fi
+	elif [ -n "$runner_cpu" ]; then
+		report runtime runner-needed
 	elif [ "$platform" = "$(uname -s | tr '[:upper:]' '[:lower:]')" ] &&
 		{ [ "$platform" = darwin ] || [ "$architecture" = "$host_arch" ]; }; then
 		if "$case_dir/probe" > "$case_dir/run.log" 2>&1; then report runtime pass
@@ -350,6 +365,7 @@ for target do
 	compiler_cases
 	mixed_case
 	runtime_case
+	if [ "$target" = linux/arm64 ] && [ "$cpu" = cortex-a76 ]; then runtime_case features; fi
 done
 printf '%s cases need attention\n' "$failures"
 [ "$mode" = inventory ] || [ "$failures" -eq 0 ]
