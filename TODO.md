@@ -15,8 +15,9 @@ ARM64.
 
 - Add Win32 console input.
 - Add Windows symlink operations, pipe readiness and nonblocking reads for
-  anonymous pipes. Add process creation with explicit handle inheritance
-  and concurrent output capture.
+  anonymous pipes.
+- Wire Windows process creation into the runtime with argument quoting,
+  descriptor inheritance, waiting and concurrent output capture.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
 - Cross-build a hosted Windows AMD64 compiler with embedded runtime and

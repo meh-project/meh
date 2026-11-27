@@ -257,6 +257,8 @@ cp "$stdlib/runtime/windows_file_io_windows_x86_64.meh" "$stdlib/runtime/console
 	"$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/file-metadata/"
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_descriptor_control_windows_x86_64.meh" \
 	> "$work/file-metadata/windows_descriptor_control_windows_x86_64.meh"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_process_launch_windows_x86_64.meh" \
+	> "$work/file-metadata/windows_process_launch_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
 	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/file-metadata/asm/"
@@ -266,19 +268,79 @@ cat > "$work/file-metadata/path.s" <<'ASM'
 path_bytes:
 	leaq sample_path(%rip), %rax
 	retq
+.globl child_path
+child_path:
+	leaq sample_child(%rip), %rax
+	retq
 .section .rdata,"dr"
 sample_path:
 	.byte 109, 195, 168, 104, 32, 233, 155, 170, 46, 116, 120, 116, 0
+sample_child:
+	.asciz "child.exe"
 ASM
 cat > "$work/file-metadata/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "path.s"
 extern fn path_bytes() uint64
+extern fn child_path() uint64
 extern fn GetFullPathNameW(path:uint64, capacity:uint32, buffer:uint64, filePart:uint64) uint32
+extern fn WaitForSingleObject(handle:uint64, milliseconds:uint32) uint32
+extern fn GetExitCodeProcess(handle:uint64, code:uint64) int32
 fn trapWrite(message:string) {}
 fn runtimeAbort() { runtimePlatformExit(134) }
 fn fixtureDescriptorAlloc(size:uint64) uint64 { ret coroMemMap(size, true) }
 fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDescriptorBytes) }
+
+@unsafe fn checkLaunch(page:uint64) int64
+{
+	application = page
+	pipes = page + 64
+	stdHandles = page + 112
+	info = page + 136
+	bytes = page + 160
+	environment = page + 168 // Empty UTF-16 environment block.
+	directory = page + 176
+	if windowsFileWidePath(child_path(), 9, application, 16) != 10 { ret 86 }
+	rawStore8(directory, 0, 46)
+	if CreatePipe(pipes, pipes + 8, 0, 0) == 0 or CreatePipe(pipes + 16, pipes + 24, 0, 0) == 0 or
+		CreatePipe(pipes + 32, pipes + 40, 0, 0) == 0 { ret 87 }
+	input = meh_windows_duplicate_handle(rawLoadPtr(pipes, 0), 1)
+	output = meh_windows_duplicate_handle(rawLoadPtr(pipes, 24), 1)
+	unrelated = meh_windows_duplicate_handle(rawLoadPtr(pipes, 40), 1)
+	if input == uint64(0) or output == uint64(0) or unrelated == uint64(0) { ret 88 }
+	_ = CloseHandle(rawLoadPtr(pipes, 0))
+	_ = CloseHandle(rawLoadPtr(pipes, 24))
+	_ = CloseHandle(rawLoadPtr(pipes, 40))
+	rawStorePtr(stdHandles, 0, input)
+	rawStorePtr(stdHandles, 8, output)
+	rawStorePtr(stdHandles, 16, output)
+	rawStore8(application, 0, 120)
+	if windowsProcessLaunch(application, 0, 0, 0, stdHandles, info) != -2 or
+		rawLoadPtr(info, 0) != uint64(0) { ret 89 }
+	rawStore8(application, 0, 99)
+	if windowsProcessLaunch(application, 0, environment, directory, stdHandles, info) != 0 { ret 90 }
+	_ = CloseHandle(input)
+	_ = CloseHandle(output)
+	_ = CloseHandle(unrelated)
+	process = rawLoadPtr(info, 0)
+	if rawLoadPtr(info, 8) != uint64(0) or rawLoad32(info, 16) == 0 or
+		WaitForSingleObject(process, 0) != 258 { ret 91 }
+	// The child is waiting for stdin. An accidentally inherited writer
+	// would keep this unrelated pipe open and prevent EOF.
+	if windowsFileIOResult(meh_windows_read_file(rawLoadPtr(pipes, 32), bytes, 1)) != 0 { ret 92 }
+	_ = CloseHandle(rawLoadPtr(pipes, 32))
+	rawStore8(bytes, 0, 42)
+	if meh_windows_write_file(rawLoadPtr(pipes, 8), bytes, 1) != 1 { ret 93 }
+	_ = CloseHandle(rawLoadPtr(pipes, 8))
+	if WaitForSingleObject(process, 5000) != 0 or GetExitCodeProcess(process, bytes) == 0 or rawLoad32(bytes, 0) != 73
+	{ ret 94 }
+	_ = CloseHandle(process)
+	if meh_windows_read_file(rawLoadPtr(pipes, 16), bytes, 2) != 2 or
+		rawLoad8(bytes, 0) != 42 or rawLoad8(bytes, 1) != 42 { ret 95 }
+	if windowsFileIOResult(meh_windows_read_file(rawLoadPtr(pipes, 16), bytes, 1)) != 0 { ret 96 }
+	_ = CloseHandle(rawLoadPtr(pipes, 16))
+	ret 0
+}
 
 @unsafe fn checkDescriptor(path:uint64, bytesAddress:uint64) int64
 {
@@ -453,10 +515,29 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	if windowsFileWidePath(source, 12, wide, count) != count { ret 19 }
 	mutationStatus = checkMutation(wide, page + 2304)
 	if mutationStatus != 0 { ret mutationStatus }
+	launchStatus = checkLaunch(page + 3072)
+	if launchStatus != 0 { ret launchStatus }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
 MEH
+mkdir -p "$work/launch-child"
+cat > "$work/launch-child/main.meh" <<'MEH'
+extern fn GetStdHandle(kind:uint32) uint64
+extern fn VirtualAlloc(address:uint64, size:uint64, allocationType:uint32, protection:uint32) uint64
+extern fn ReadFile(handle:uint64, buffer:uint64, size:uint32, read:uint64, overlapped:uint64) int32
+extern fn WriteFile(handle:uint64, buffer:uint64, size:uint32, written:uint64, overlapped:uint64) int32
+@unsafe fn main() int64
+{
+	page = VirtualAlloc(0, 4096, 0x3000, 4)
+	if page == uint64(0) { ret 1 }
+	if ReadFile(GetStdHandle(0xfffffff6), page, 1, page + 8, 0) == 0 or rawLoad32(page, 8) != 1 { ret 2 }
+	if WriteFile(GetStdHandle(0xfffffff5), page, 1, page + 8, 0) == 0 or rawLoad32(page, 8) != 1 { ret 3 }
+	if WriteFile(GetStdHandle(0xfffffff4), page, 1, page + 8, 0) == 0 or rawLoad32(page, 8) != 1 { ret 4 }
+	ret 73
+}
+MEH
+pure_build "$work/launch-child" -o "$work/file-metadata/child.exe"
 pure_build "$work/file-metadata" -o "$work/file-metadata.exe"
 "$readobj" --coff-imports "$work/file-metadata.exe" > "$work/file-metadata.txt"
 grep -Fq 'Symbol: CreateFileW' "$work/file-metadata.txt"
@@ -467,6 +548,8 @@ grep -Fq 'Symbol: MoveFileExW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: LockFileEx' "$work/file-metadata.txt"
 grep -Fq 'Symbol: CreatePipe' "$work/file-metadata.txt"
 grep -Fq 'Symbol: DuplicateHandle' "$work/file-metadata.txt"
+grep -Fq 'Symbol: CreateProcessW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: UpdateProcThreadAttribute' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the
@@ -1078,3 +1161,8 @@ C
 	cmp "$work/previous.exe" "$work/linked.exe"
 fi
 printf 'ok Windows AMD64 COFF, PE, imports, unwind and scalar calls\n'
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	printf 'ok Windows AMD64 executable fixtures ran\n'
+else
+	printf 'skipped Windows AMD64 execution (set WINDOWS_AMD64_RUNNER to run fixtures)\n'
+fi
