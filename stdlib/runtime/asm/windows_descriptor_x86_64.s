@@ -79,4 +79,4 @@ meh_windows_pipe_mode:
 .data
 .p2align 3
 windows_descriptor_table:
-	.quad 0, 0, 0
+	.quad 0, 0, 0, 0

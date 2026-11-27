@@ -283,7 +283,7 @@ cp "$stdlib/runtime/process_memory_windows_x86_64.meh" "$work/file-metadata/"
 } > "$work/file-metadata/process_poll_constants.meh"
 sed '/^fn processCaptureAbort(/,$d' "$stdlib/runtime/process_windows_x86_64.meh" > "$work/file-metadata/process_wait.meh"
 cp "$stdlib/runtime/syscall_time_windows_x86_64.meh" "$stdlib/runtime/trace_clock.meh" "$work/file-metadata/"
-cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" > "$work/file-metadata/windows_path_mutation_windows_x86_64.meh"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
 	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" \
 	"$stdlib/runtime/asm/windows_child_x86_64.s" "$stdlib/runtime/asm/time_windows_x86_64.s" \
@@ -502,6 +502,9 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	pollStatus = checkWindowsPipePoll(page)
 	if pollStatus != 0 { ret pollStatus }
 	if !checkWindowsConsoleSignal() { ret 126 }
+	originalMask = windowsSwapFileMask(0o222)
+	if windowsCreateFileAttributes(0o666) != WindowsFileReadOnly or windowsSwapFileMask(originalMask) != 0o222 or
+		windowsCreateFileAttributes(0o666) != windowsNormalFile { ret 127 }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
