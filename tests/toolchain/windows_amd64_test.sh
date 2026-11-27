@@ -656,6 +656,22 @@ grep -Fq 'Symbol: GetCurrentThreadId' "$work/hosted-recursive.txt"
 grep -Fq 'SET_FPREG' "$work/hosted-recursive.txt"
 run_windows "$work/hosted-recursive.exe"
 
+mkdir "$work/assembler"
+cat > "$work/assembler/main.meh" <<'MEH'
+@inc nativeasm
+
+fn Assemble() int64
+{
+	data, failure = nativeasm.AssembleARM64("fixture.s", ".text\n.globl fixture\nfixture:\nret\n", false, 0)
+	if failure != nil { ret -1 }
+	ret len(data)
+}
+MEH
+MEH_BACKEND_OBJECT_ONLY=1 PATH="$work/deny:$PATH" "$compiler" build "$work/assembler/main.meh" \
+	--stdlib "$stdlib" --target windows/amd64 --runtime full -o "$work/assembler.obj"
+"$readobj" --file-headers "$work/assembler.obj" > "$work/assembler.txt"
+grep -Fq 'IMAGE_FILE_MACHINE_AMD64' "$work/assembler.txt"
+
 mkdir "$work/stack"
 awk 'BEGIN {
 	print "fn useFrame(seed:int64) int64 {"
