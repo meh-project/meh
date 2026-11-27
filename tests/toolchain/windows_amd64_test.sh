@@ -312,11 +312,20 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	rawStore8(source, 0, 120) // x
 	if windowsPathRenameWide(source, path) == 0 { ret 61 }
 	before = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
-	if before < 3 or windowsDescriptorSeek(before, 0, 2) != 13 or windowsDescriptorClose(before) != 0 { ret 62 }
+	if before < 3 or windowsDescriptorRead(before, data, 13) != 13 or windowsDescriptorClose(before) != 0 { ret 62 }
+	if rawLoadU64(data, 0) != uint64(0x6620656372756f73) or rawLoad32(data, 8) != 0x0a656c69 or
+		rawLoad8(data, 12) != 33 { ret 77 }
 	fd = windowsDescriptorOpenWide(source, windowsGenericWrite, windowsCreateNew, windowsNormalFile)
 	if fd < 3 { ret 63 }
 	rawStore8(data, 0, 42)
 	if windowsDescriptorWrite(fd, data, 1) != 1 or windowsDescriptorFlush(fd) != 0 or windowsDescriptorClose(fd) != 0 { ret 64 }
+	access = windowsGenericRead | windowsAppendAccess
+	firstLock = windowsDescriptorOpenWide(source, access, windowsOpenAlways, windowsNormalFile)
+	secondLock = windowsDescriptorOpenWide(source, access, windowsOpenAlways, windowsNormalFile)
+	if firstLock < 3 or secondLock < 3 { ret 74 }
+	if windowsDescriptorLockCacheFile(firstLock, true) != 0 or windowsDescriptorLockCacheFile(secondLock, false) >= 0 { ret 75 }
+	if windowsDescriptorClose(firstLock) != 0 or windowsDescriptorLockCacheFile(secondLock, false) != 0 or
+		windowsDescriptorClose(secondLock) != 0 { ret 76 }
 	if windowsPathRenameWide(source, path) != 0 or GetFileAttributesW(source) != uint32(0xffffffff) { ret 65 }
 	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
 	if fd < 3 or windowsDescriptorRead(fd, data, 8) != 1 or rawLoad8(data, 0) != 42 or windowsDescriptorClose(fd) != 0 { ret 66 }
@@ -410,6 +419,7 @@ grep -Fq 'Symbol: GetFileInformationByHandle' "$work/file-metadata.txt"
 grep -Fq 'Symbol: FindFirstFileW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetFilePointerEx' "$work/file-metadata.txt"
 grep -Fq 'Symbol: MoveFileExW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: LockFileEx' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

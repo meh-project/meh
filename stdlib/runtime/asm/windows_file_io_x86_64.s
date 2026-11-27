@@ -27,6 +27,36 @@ meh_windows_read_file:
 	retq
 .seh_endproc
 
+.globl meh_windows_lock_cache_file
+.seh_proc meh_windows_lock_cache_file
+meh_windows_lock_cache_file:
+	subq $88, %rsp
+	.seh_stackalloc 88
+	.seh_endprologue
+	# Lock a single byte of the dedicated cache lock file. OVERLAPPED
+	# starts at zero and the descriptor was opened for synchronous I/O.
+	movq $0, 48(%rsp)
+	movq $0, 56(%rsp)
+	movq $0, 64(%rsp)
+	movq $0, 72(%rsp)
+	leaq 48(%rsp), %rax
+	movq %rax, 40(%rsp)
+	movq $0, 32(%rsp)
+	xorl %r8d, %r8d
+	movl $1, %r9d
+	callq LockFileEx
+	testl %eax, %eax
+	jnz .Lcache_lock_done
+	callq GetLastError
+	negq %rax
+	addq $88, %rsp
+	retq
+.Lcache_lock_done:
+	xorl %eax, %eax
+	addq $88, %rsp
+	retq
+.seh_endproc
+
 .globl meh_windows_write_file
 .seh_proc meh_windows_write_file
 meh_windows_write_file:
