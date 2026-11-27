@@ -192,6 +192,25 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	cmp "$work/expected-output" "$work/stderr"
 fi
 
+mkdir -p "$work/budget/asm"
+cp "$root/mehc/build_headroom_windows_x86_64.meh" "$work/budget/"
+cp "$root/mehc/asm/host_capacity_windows_x86_64.s" "$work/budget/asm/"
+cat > "$work/budget/main.meh" <<'MEH'
+@mod mehc
+extern fn meh_native_processor_count() int64
+
+fn main() int64
+{
+	if hostMemoryHeadroomBytes() <= 0 or meh_native_processor_count() <= 0 { ret 1 }
+	ret 73
+}
+MEH
+pure_build "$work/budget" -o "$work/budget.exe"
+"$readobj" --coff-imports --unwind "$work/budget.exe" > "$work/budget.txt"
+grep -Fq 'Symbol: GlobalMemoryStatusEx' "$work/budget.txt"
+grep -Fq 'Symbol: GetActiveProcessorCount' "$work/budget.txt"
+run_windows "$work/budget.exe"
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"
