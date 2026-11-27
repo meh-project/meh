@@ -154,6 +154,44 @@ grep -Fq 'Symbol: CommandLineToArgvW' "$work/startup.txt"
 grep -Fq 'Symbol: WideCharToMultiByte' "$work/startup.txt"
 MEH_ARG='été' run_windows "$work/startup.exe" 'naïve 雪' ''
 
+mkdir -p "$work/output/asm"
+cp "$stdlib/runtime/console_output_windows_x86_64.meh" "$work/output/"
+cp "$stdlib/runtime/asm/console_output_windows_x86_64.s" "$work/output/asm/"
+cat > "$work/output/main.meh" <<'MEH'
+@mod runtime
+@asm windows/amd64 "text.s"
+extern fn sample() uint64
+
+fn main() int64
+{
+	if runtimeWriteRaw(3, sample(), 11) >= 0 or runtimeWriteRaw(1, 0, 1) >= 0 { ret 1 }
+	if runtimeWriteRaw(1, sample(), 11) != 11 or runtimeWriteRaw(2, sample(), 11) != 11 { ret 2 }
+	runtimePlatformExit(73)
+	ret 3
+}
+MEH
+cat > "$work/output/text.s" <<'ASM'
+.text
+.globl sample
+sample:
+	leaq output_text(%rip), %rax
+	retq
+.section .rdata,"dr"
+output_text:
+	.byte 110, 97, 195, 175, 118, 101, 32, 233, 155, 170, 10
+ASM
+pure_build "$work/output" -o "$work/output.exe"
+"$readobj" --coff-imports --unwind "$work/output.exe" > "$work/output.txt"
+grep -Fq 'Symbol: WriteConsoleW' "$work/output.txt"
+grep -Fq 'Symbol: WriteFile' "$work/output.txt"
+grep -Fq 'ALLOC_LARGE size=1128' "$work/output.txt"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	run_windows "$work/output.exe" > "$work/stdout" 2> "$work/stderr"
+	printf 'naïve 雪\n' > "$work/expected-output"
+	cmp "$work/expected-output" "$work/stdout"
+	cmp "$work/expected-output" "$work/stderr"
+fi
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"
