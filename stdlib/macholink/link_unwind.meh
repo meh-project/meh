@@ -10,6 +10,18 @@ class linkUnwindRange
 	encoding:uint64
 	exceptionMetadata:bool
 	frame:linkEHFrame
+	handler:linkUnwindHandler
+}
+
+class linkUnwindHandler
+{
+	unit:int64
+	symbol:int64
+	gotKey:string
+	hasLSDA:bool
+	lsdaUnit:int64
+	lsdaSection:int64
+	lsdaOffset:int64
 }
 
 fn linkCompactUnwind(section:macho.Section) bool
@@ -52,7 +64,8 @@ fn linkCollectUnwind(units:[]Unit, resolution:Resolution, amd64:bool) []linkUnwi
 				entry = new linkUnwindRange; entry.unit = unitIndex
 				entry.length = int64(linkUnwindWord(section.data, at + 8, 4)); entry.encoding = linkUnwindWord(section.data, at + 12, 4)
 				entry.exceptionMetadata = (entry.encoding & 0x70000000) != 0 or relocations[at + 16] != nil or relocations[at + 24] != nil or linkUnwindWord(section.data, at + 16, 8) != 0 or linkUnwindWord(section.data, at + 24, 8) != 0
-				if !entry.exceptionMetadata and !unwindEncodingValid(entry.encoding, amd64)
+				if (entry.encoding & 0x30000000) != 0 { ret nil, linkError("unexpected personality index in compact unwind input") }
+				if !unwindEncodingValid(entry.encoding & ~uint64(0x40000000), amd64)
 				{
 					if amd64 { ret nil, linkError("invalid x86_64 compact unwind encoding") }
 					ret nil, linkError("invalid ARM64 compact unwind encoding")
@@ -61,12 +74,42 @@ fn linkCollectUnwind(units:[]Unit, resolution:Resolution, amd64:bool) []linkUnwi
 				owner, targetSection, offset, e = linkUnwindPointer(units, resolution, unitIndex, relocation, linkUnwindWord(section.data, at, 8)); if e != nil { ret nil, e }
 				entry.unit = owner; entry.section = targetSection; target = units[owner].object.sections[targetSection]
 				if !linkUnwindCodeRange(target, offset, uint64(entry.length), amd64) { ret nil, linkError("invalid compact unwind function range") }
-				entry.offset = int64(offset); append(result, entry)
+				entry.offset = int64(offset)
+				if entry.exceptionMetadata and (entry.encoding & 0x0f000000) != unwindDWARFMode(amd64)
+				{
+					handler, e = linkReadCompactHandler(units, resolution, unitIndex, section.data, at, relocations)
+					if e != nil { ret nil, e }
+					entry.handler = handler; entry.encoding &= ~uint64(0x40000000)
+				}
+				append(result, entry)
 			}
 		}
 	}
 	frames, e = linkCollectEHFrames(units, resolution); if e != nil { ret nil, e }
 	ret linkMatchEHFrames(result, frames, unwindDWARFMode(amd64))
+}
+
+fn linkReadCompactHandler(units:[]Unit, resolution:Resolution, unit:int64, data:[]byte, at:int64,
+	relocations:map[int64]macho.Relocation) linkUnwindHandler, error
+{
+	personality = relocations[at + 16]
+	if personality == nil or !personality.external or linkUnwindWord(data, at + 16, 8) != 0 or
+		personality.target < 0 or personality.target >= len(units[unit].object.symbols)
+	{ ret nil, linkError("invalid compact unwind personality relocation") }
+	out = new linkUnwindHandler; out.unit = unit; out.symbol = personality.target
+	lsda = relocations[at + 24]; value = linkUnwindWord(data, at + 24, 8)
+	if lsda == nil
+	{
+		if value != 0 or (linkUnwindWord(data, at + 12, 4) & 0x40000000) != 0
+		{ ret nil, linkError("missing compact unwind LSDA relocation") }
+		ret out, nil
+	}
+	owner, section, offset, e = linkUnwindPointer(units, resolution, unit, lsda, value); if e != nil { ret nil, e }
+	target = units[owner].object.sections[section]
+	if sectionIsZeroFill(target.flags) or (target.flags & 0x80000000) != 0 or offset >= uint64(len(target.data))
+	{ ret nil, linkError("compact unwind LSDA points outside its data section") }
+	out.hasLSDA = true; out.lsdaUnit = owner; out.lsdaSection = section; out.lsdaOffset = int64(offset)
+	ret out, nil
 }
 
 fn linkUnwindCodeRange(section:macho.Section, offset:uint64, length:uint64, amd64:bool) bool
@@ -95,23 +138,47 @@ fn linkReserveUnwind(plan:SectionPlan, entries:[]linkUnwindRange) MergedSection,
 	if len(entries) > macho.MaxObjectBytes / 32 { ret nil, linkError("unwind metadata exceeds limit") }
 	rows = len(entries) * 2 - 1; pages = (rows + unwindPageEntries - 1) / unwindPageEntries
 	metadata = 28 + (pages + 1) * 12
+	personality = false
+	for entry = entries
+	{
+		if entry.frame != nil or entry.handler == nil { continue }
+		personality = true
+		if entry.handler.hasLSDA { metadata += 8 }
+	}
+	if personality { metadata += 12 }
 	if pages > (macho.MaxObjectBytes - metadata) / unwindPageBytes { ret nil, linkError("unwind metadata exceeds limit") }
 	ret linkSyntheticSection(plan, "__TEXT", "__unwind_info", metadata + pages * unwindPageBytes, 2, 0)
 }
 
-fn linkWriteUnwind(entries:[]linkUnwindRange, section:MergedSection, plan:SectionPlan, addresses:LiveAtomAddresses, imageBase:uint64, content:[][]byte, amd64:bool) error
+fn linkWriteUnwind(entries:[]linkUnwindRange, section:MergedSection, plan:SectionPlan, addresses:LiveAtomAddresses,
+	allocations:RelocationAllocations, imageBase:uint64, content:[][]byte, amd64:bool) error
 {
 	if section == nil { ret nil }
 	ranges = new([]UnwindRange)
+	personalities = new([]uint64); personalityIndices = new(map[uint64]int64)
 	for entry = entries
 	{
 		address, found, e = LiveInputAddress(addresses, entry.unit, entry.section, entry.offset); if e != nil { ret e }
 		if !found or address < imageBase { ret linkError("missing compact unwind function address") }
 		range = new UnwindRange; range.start = address - imageBase; range.length = uint64(entry.length); range.encoding = entry.encoding
 		if entry.frame != nil { range.encoding |= uint64(entry.frame.outputOffset) }
+		else if entry.handler != nil
+		{
+			handler = entry.handler; got = allocations.got[handler.gotKey]
+			if got <= imageBase { ret linkError("missing compact unwind personality GOT slot") }
+			index = personalityIndices[got]
+			if index == 0 { append(personalities, got - imageBase); index = len(personalities); personalityIndices[got] = index }
+			range.personality = index
+			if handler.hasLSDA
+			{
+				lsda, found, e = LiveInputAddress(addresses, handler.lsdaUnit, handler.lsdaSection, handler.lsdaOffset); if e != nil { ret e }
+				if !found or lsda <= imageBase { ret linkError("missing compact unwind LSDA address") }
+				range.lsda = lsda - imageBase
+			}
+		}
 		append(ranges, range)
 	}
-	data, e = encodeUnwindInfo(ranges, new([]uint64), amd64); if e != nil { ret e }
+	data, e = encodeUnwindInfo(ranges, personalities, amd64); if e != nil { ret e }
 	if len(data) > section.size { ret linkError("unwind metadata exceeds reserved section") }
 	for index, candidate = plan.sections
 	{

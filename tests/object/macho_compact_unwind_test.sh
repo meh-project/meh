@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: macho_compact_unwind_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-macho-compact-unwind.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-macho-compact-unwind.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Mach-O compact unwind artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -214,12 +214,37 @@ int main(int argc, char **argv) {
 }
 EOF
 /usr/bin/clang "$tmp/weak-probe.c" -o "$tmp/weak-probe"
+cat > "$tmp/exception.m" <<'EOF'
+#import <Foundation/Foundation.h>
+
+int catch_exception(int raise)
+{
+ @try {
+  if (raise) [NSException raise:@"UnwindFixture" format:@"fixture"];
+  return 37;
+ } @catch (NSException *exception) {
+  return [exception.name isEqualToString:@"UnwindFixture"] ? 73 : 1;
+ }
+}
+EOF
+cat > "$tmp/exception-probe.c" <<'EOF'
+extern int catch_exception(int);
+int main(void)
+{
+ return catch_exception(0) == 37 && catch_exception(1) == 73 ? 0 : 1;
+}
+EOF
+/usr/bin/clang --target=arm64-apple-macos15 -O2 -fobjc-exceptions -c "$tmp/exception.m" -o "$tmp/exception.o"
+/usr/bin/clang --target=arm64-apple-macos15 -c "$tmp/exception-probe.c" -o "$tmp/exception-probe.o"
+otool -l "$tmp/exception.o" > "$tmp/exception-sections"
+grep -q 'sectname __compact_unwind' "$tmp/exception-sections"
+! grep -q 'sectname __eh_frame' "$tmp/exception-sections"
 for invalid in size dwarf personality encoding missing range duplicate crossing; do
  printf '.section __LD,__compact_unwind,regular,debug\n.p2align 3\n' > "$tmp/$invalid.s"
  case "$invalid" in
   size) printf '.byte 0\n' >> "$tmp/$invalid.s" ;;
   dwarf) printf '.quad _outer\n.long 20,0x03000000\n.quad 0,0\n' >> "$tmp/$invalid.s" ;;
-  personality) printf '.quad _outer\n.long 20,0x04000000\n.quad _personality,0\n' >> "$tmp/$invalid.s" ;;
+  personality) printf '.quad _outer\n.long 20,0x44000000\n.quad 0,0\n' >> "$tmp/$invalid.s" ;;
   encoding) printf '.quad _outer\n.long 20,0x04000020\n.quad 0,0\n' >> "$tmp/$invalid.s" ;;
   missing) printf '.quad 0\n.long 20,0x04000000\n.quad 0,0\n' >> "$tmp/$invalid.s" ;;
   range) printf '.quad _outer\n.long 0,0x04000000\n.quad 0,0\n' >> "$tmp/$invalid.s" ;;
@@ -235,6 +260,11 @@ for backend in '' llvm; do
   [ "$mode" != live ] || live_arg=-dead_strip
   for linker in apple meh; do
    tool=/usr/bin/ld; [ "$linker" != meh ] || tool="$tmp/mld"
+   "$tool" -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -lSystem -lobjc \
+    -framework Foundation $live_arg "$tmp/exception.o" "$tmp/exception-probe.o" -o "$tmp/exception-probe"
+   /usr/bin/codesign -s - -f "$tmp/exception-probe"
+   /usr/bin/dyld_info -validate_only "$tmp/exception-probe"
+   "$tmp/exception-probe"
    for flavour in body dwarf-body unrelocated fde-only; do
    "$tool" -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -lSystem $live_arg -dylib "$tmp/$flavour.o" "$tmp/manual.o" "$tmp/manual-info.o" -o "$tmp/body.dylib"
    /usr/bin/codesign -s - -f "$tmp/body.dylib"
@@ -272,7 +302,7 @@ for backend in '' llvm; do
   case "$invalid" in
    size) expected='invalid compact unwind record array' ;;
    dwarf) expected='missing DWARF frame for compact unwind range' ;;
-   personality) expected='compact unwind personalities, LSDA and non-pointer relocations are not yet supported' ;;
+   personality) expected='invalid compact unwind personality relocation' ;;
    encoding) expected='invalid ARM64 compact unwind encoding' ;;
    missing) expected='missing compact unwind function relocation' ;;
    range) expected='invalid compact unwind function range' ;;
