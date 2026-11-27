@@ -349,6 +349,7 @@ run_windows "$sync_exe"
 
 mkdir -p "$work/thread"
 cp "$stdlib/runtime/asm/host_threads_windows_x86_64.s" "$work/thread/host.s"
+cp "$stdlib/runtime/asm/host_tls_windows_x86_64.s" "$work/thread/tls.s"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/thread/"
 cat > "$work/thread/worker.s" <<'ASM'
 .text
@@ -357,21 +358,42 @@ test_worker_address:
 	leaq test_worker(%rip), %rax
 	retq
 test_worker:
-	leaq 7(%rdi), %rax
+	subq $40, %rsp
+	movq %rdi, 32(%rsp)
+	callq meh_tls_worker_get
+	testq %rax, %rax
+	jnz worker_done
+	movq 32(%rsp), %rcx
+	callq meh_tls_worker_set
+	callq meh_tls_worker_get
+	addq $7, %rax
+worker_done:
+	addq $40, %rsp
 	retq
 ASM
 cat > "$work/thread/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "host.s"
+@asm windows/amd64 "tls.s"
 @asm windows/amd64 "worker.s"
 extern fn meh_native_thread_create(thread:uint64, attributes:uint64, entry:uint64, argument:uint64) int64
 extern fn meh_native_thread_join(thread:uint64, result:uint64) int64
+extern fn meh_tls_worker_get() uint64
+extern fn meh_tls_worker_set(value:uint64)
+extern fn meh_tls_coro_get() uint64
+extern fn meh_tls_coro_set(value:uint64)
+extern fn meh_tls_stack_limit_get() uint64
+extern fn meh_tls_stack_limit_set(value:uint64)
 extern fn test_worker_address() uint64
 
 @unsafe fn main() int64
 {
 	slots = coroMemMap(16, true)
 	if slots == uint(0) { ret 1 }
+	if meh_tls_worker_get() != uint(0) or meh_tls_coro_get() != uint(0) or meh_tls_stack_limit_get() != uint(0) { ret 10 }
+	meh_tls_worker_set(29)
+	meh_tls_coro_set(31)
+	meh_tls_stack_limit_set(37)
 	entry = test_worker_address()
 	if meh_native_thread_create(slots, 1, entry, 0) == 0 or rawLoad64(slots, 0) != 0 { ret 2 }
 	if meh_native_thread_join(0, 0) == 0 { ret 3 }
@@ -383,15 +405,17 @@ extern fn test_worker_address() uint64
 	if meh_native_thread_create(slots, 0, entry, 0) != 0 { ret 7 }
 	if meh_native_thread_join(uint(rawLoad64(slots, 0)), 0) != 0 { ret 8 }
 	if coroMemRelease(slots, 16) != 0 { ret 9 }
+	if meh_tls_worker_get() != uint(29) or meh_tls_coro_get() != uint(31) or meh_tls_stack_limit_get() != uint(37) { ret 11 }
 	ret 73
 }
 MEH
 pure_build "$work/thread" -o "$work/thread.exe"
-"$readobj" --coff-imports --unwind "$work/thread.exe" > "$work/thread.txt"
+"$readobj" --coff-imports --coff-tls-directory --unwind "$work/thread.exe" > "$work/thread.txt"
 grep -Fq 'Symbol: CreateThread' "$work/thread.txt"
 grep -Fq 'Symbol: WaitForSingleObject' "$work/thread.txt"
 grep -Fq 'Symbol: CloseHandle' "$work/thread.txt"
 grep -Fq 'SAVE_XMM128 reg=XMM15' "$work/thread.txt"
+grep -Fq 'TLSDirectory {' "$work/thread.txt"
 run_windows "$work/thread.exe"
 
 cp "$work/console.exe" "$work/previous.exe"
@@ -468,6 +492,36 @@ build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed
 run_windows "$work/mixed.exe"
 
 if [ -n "$mld" ]; then
+	cat > "$work/tls-fixture.c" <<'C'
+__declspec(thread) int count = 70;
+__declspec(dllexport) int increment_tls(void) { return ++count; }
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/tls-fixture.c" -o "$work/tls-fixture.obj"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/thread/tls.s" -o "$work/tls-directory.obj"
+	if "$mld" --pe --dll -o "$work/missing-tls.dll" "$work/tls-fixture.obj" > "$work/missing-tls.log" 2>&1; then
+		printf 'Link accepted TLS data without a directory\n' >&2
+		exit 1
+	fi
+	grep -Fq 'static TLS requires a _tls_used directory' "$work/missing-tls.log"
+	test ! -e "$work/missing-tls.dll"
+	"$mld" --pe --dll -o "$work/tlsfixture.dll" "$work/tls-fixture.obj" "$work/tls-directory.obj"
+	"$readobj" --coff-tls-directory --coff-exports "$work/tlsfixture.dll" > "$work/tls-fixture.txt"
+	grep -Fq 'TLSDirectory {' "$work/tls-fixture.txt"
+	grep -Fq 'Name: increment_tls' "$work/tls-fixture.txt"
+	mkdir "$work/tls-consumer"
+	cp "$work/tlsfixture.lib" "$work/tls-consumer/"
+	cat > "$work/tls-consumer/main.meh" <<'MEH'
+@link windows tlsfixture
+extern fn increment_tls() int32
+fn main() int64
+{
+	if increment_tls() != 71 or increment_tls() != 72 { ret 1 }
+	ret int64(increment_tls())
+}
+MEH
+	pure_build "$work/tls-consumer/main.meh" -o "$work/tls-consumer.exe"
+	run_windows "$work/tls-consumer.exe"
+
 	cat > "$work/entry.c" <<'C'
 int shared = 70;
 const int increment = 3;
