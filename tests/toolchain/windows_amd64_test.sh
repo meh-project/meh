@@ -88,6 +88,34 @@ grep -Fq 'DIR64' "$work/console.txt"
 grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
 
+mkdir "$work/memory"
+sed '1d' "$stdlib/runtime/coro_memory_windows_x86_64.meh" > "$work/memory/platform.meh"
+cat > "$work/memory/main.meh" <<'MEH'
+@unsafe fn checkMemory() int64
+{
+	page = uint(RuntimePageSize)
+	base = coroMemReserveArena(page * 2)
+	if base == uint(0) { ret 1 }
+	if coroMemCommit(base + page, page, 3) != 0 { ret 2 }
+	if rawLoad64(base + page, 0) != 0 { ret 3 }
+	rawStore64(base + page, int(page) - 8, 73)
+	if rawLoad64(base + page, int(page) - 8) != 73 { ret 4 }
+	if coroMemRelease(base, page * 2) != 0 { ret 5 }
+	if coroMemRelease(base, page * 2) == 0 { ret 6 }
+	heap = coroMemMap(page, true)
+	if heap == uint(0) { ret 7 }
+	rawStore64(heap, 0, 73)
+	if rawLoad64(heap, 0) != 73 or coroMemRelease(heap, page) != 0 { ret 8 }
+	ret 73
+}
+fn main() int64 { ret checkMemory() }
+MEH
+pure_build "$work/memory" -o "$work/memory.exe"
+"$readobj" --coff-imports "$work/memory.exe" > "$work/memory.txt"
+grep -Fq 'Symbol: VirtualAlloc' "$work/memory.txt"
+grep -Fq 'Symbol: VirtualFree' "$work/memory.txt"
+run_windows "$work/memory.exe"
+
 cp "$work/console.exe" "$work/previous.exe"
 printf '\n.rva unresolved_symbol\n' >> "$work/console/data.s"
 if pure_build "$work/console/main.meh" -F -o "$work/console.exe" > "$work/failure.log" 2>&1; then

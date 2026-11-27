@@ -13,8 +13,8 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Add Win32 virtual memory, time, console, threading and synchronisation
-  providers. Implement worker-owned fibres and preserve coroutine teardown.
+- Add Win32 time, console, threading and synchronisation providers.
+  Implement worker-owned fibres and preserve coroutine teardown.
 - Add Unicode filesystem metadata, file locking, atomic publication and
   descriptor operations. Add process creation with explicit handle
   inheritance and concurrent output capture.
@@ -22,9 +22,8 @@ ARM64.
   arguments and environment before entering the scheduler or application.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
-- Cross-build a Windows AMD64 compiler from an existing Meh compiler so
-  that Windows users can rebuild the current compiler with the PowerShell
-  bootstrap.
+- Cross-build a hosted Windows AMD64 compiler with embedded runtime and
+  standard library from an existing Meh compiler.
 
 ### Later Windows work
 
