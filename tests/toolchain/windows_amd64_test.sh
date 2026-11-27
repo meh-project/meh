@@ -347,6 +347,53 @@ grep -Fq 'Symbol: WakeConditionVariable' "$work/sync.txt"
 grep -Fq 'Symbol: WakeAllConditionVariable' "$work/sync.txt"
 run_windows "$sync_exe"
 
+mkdir -p "$work/thread"
+cp "$stdlib/runtime/asm/host_threads_windows_x86_64.s" "$work/thread/host.s"
+cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/thread/"
+cat > "$work/thread/worker.s" <<'ASM'
+.text
+.globl test_worker_address
+test_worker_address:
+	leaq test_worker(%rip), %rax
+	retq
+test_worker:
+	leaq 7(%rdi), %rax
+	retq
+ASM
+cat > "$work/thread/main.meh" <<'MEH'
+@mod runtime
+@asm windows/amd64 "host.s"
+@asm windows/amd64 "worker.s"
+extern fn meh_native_thread_create(thread:uint64, attributes:uint64, entry:uint64, argument:uint64) int64
+extern fn meh_native_thread_join(thread:uint64, result:uint64) int64
+extern fn test_worker_address() uint64
+
+@unsafe fn main() int64
+{
+	slots = coroMemMap(16, true)
+	if slots == uint(0) { ret 1 }
+	entry = test_worker_address()
+	if meh_native_thread_create(slots, 1, entry, 0) == 0 or rawLoad64(slots, 0) != 0 { ret 2 }
+	if meh_native_thread_join(0, 0) == 0 { ret 3 }
+	arg:uint64 = 0xfedcba9876543210
+	if meh_native_thread_create(slots, 0, entry, arg) != 0 { ret 4 }
+	handle = uint(rawLoad64(slots, 0))
+	if handle == uint(0) or meh_native_thread_join(handle, slots + 8) != 0 { ret 5 }
+	if uint(rawLoad64(slots, 8)) != arg + 7 { ret 6 }
+	if meh_native_thread_create(slots, 0, entry, 0) != 0 { ret 7 }
+	if meh_native_thread_join(uint(rawLoad64(slots, 0)), 0) != 0 { ret 8 }
+	if coroMemRelease(slots, 16) != 0 { ret 9 }
+	ret 73
+}
+MEH
+pure_build "$work/thread" -o "$work/thread.exe"
+"$readobj" --coff-imports --unwind "$work/thread.exe" > "$work/thread.txt"
+grep -Fq 'Symbol: CreateThread' "$work/thread.txt"
+grep -Fq 'Symbol: WaitForSingleObject' "$work/thread.txt"
+grep -Fq 'Symbol: CloseHandle' "$work/thread.txt"
+grep -Fq 'SAVE_XMM128 reg=XMM15' "$work/thread.txt"
+run_windows "$work/thread.exe"
+
 cp "$work/console.exe" "$work/previous.exe"
 printf '\n.rva unresolved_symbol\n' >> "$work/console/data.s"
 if pure_build "$work/console/main.meh" -F -o "$work/console.exe" > "$work/failure.log" 2>&1; then
