@@ -152,13 +152,13 @@ MEH
   expect_value 17
   find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec shasum -a 256 {} + > "$tmp/cache.sha256"
   test -s "$tmp/cache.sha256"
-  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.stat"
+  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec /usr/bin/stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.stat"
   build_pass > "$tmp/$backend-$form-warm.log" 2>&1 || { cat "$tmp/$backend-$form-warm.log" >&2; exit 1; }
   grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$form-warm.log" || { cat "$tmp/$backend-$form-warm.log" >&2; exit 1; }
   expect_value 17
   [ ! -e "$tmp/arguments" ]
   shasum -a 256 -c "$tmp/cache.sha256" > "$tmp/cache.verify.log"
-  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.after.stat"
+  find "$tmp/cache-$backend-$form" -name '*.entry' -type f -exec /usr/bin/stat -f '%N %i %m %c %z' {} + | sort > "$tmp/cache.after.stat"
   cmp "$tmp/cache.stat" "$tmp/cache.after.stat"
   if [ "$form" = sdkconfig ]; then
    /usr/libexec/PlistBuddy -c 'Add :MehArchiveFixture string changed' "$tmp/sdk/SDKSettings.plist"
