@@ -29,7 +29,7 @@ for backend in ${MEH_PROCESS_BACKENDS:-native llvm}; do
 	if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/main.meh" --stdlib "$tmp/stdlib" --runtime full --static-runtime --static-stdlib $linker --workers 2 --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
 	if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" "$tmp/lookup" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi
-	if ! grep -Fxq 'ok public process contracts (51 checks)' "$tmp/run.log" || ! grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/run.log"; then cat "$tmp/run.log" >&2; exit 1; fi
+	if ! grep -Fxq 'ok public process contracts (53 checks)' "$tmp/run.log" || ! grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/run.log"; then cat "$tmp/run.log" >&2; exit 1; fi
 	cat "$tmp/run.log"
 	rm "$tmp/test"
 	printf 'Public process contracts: %s passed\n' "$backend"
