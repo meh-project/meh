@@ -19,7 +19,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 export MEH_CACHE_DIR="$work/cache"
-mkdir -p "$work/console" "$work/mixed" "$work/sdk" "$work/provider" "$work/consumer" "$work/deny"
+mkdir -p "$work/console/offsets" "$work/mixed" "$work/sdk" "$work/provider" "$work/consumer" "$work/deny"
 cat > "$work/deny/blocked" <<'SH'
 #!/bin/sh
 printf '%s\n' "$0" >> "$MEH_WINDOWS_TOOL_LOG"
@@ -46,8 +46,25 @@ run_windows() {
 
 cat > "$work/console/main.meh" <<'MEH'
 @asm windows/amd64 "data.s"
+@inc ./offsets
 extern fn fixture() int64
-fn main() int64 { ret fixture() }
+fn main() int64 { ret fixture() + offsets.Offset() + offsets.Host() }
+MEH
+cat > "$work/console/offsets/offset_windows_x86_64.meh" <<'MEH'
+@mod offsets
+fn Offset() int64 { ret 0 }
+MEH
+cat > "$work/console/offsets/offset_windows.meh" <<'MEH'
+@mod offsets
+fn Offset() int64 { ret 1 }
+MEH
+cat > "$work/console/offsets/offset_linux_x86_64.meh" <<'MEH'
+@mod offsets
+fn Offset() int64 { ret 2 }
+MEH
+cat > "$work/console/offsets/host_windows.meh" <<'MEH'
+@mod offsets
+fn Host() int64 { ret 0 }
 MEH
 cat > "$work/console/data.s" <<'ASM'
 .text
