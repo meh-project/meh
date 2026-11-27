@@ -277,6 +277,19 @@ floating-point arguments, including stack arguments. Mixed C/C++ inputs use
 `--cc` or `--cxx` and require an explicit Windows SDK `--sysroot`. Use
 `mld --pe --help` to link COFF objects and libraries directly.
 
+The Windows compiler bootstrap requires a Windows AMD64 `mehc.exe` with
+embedded runtime and standard-library support. Given such a seed, run this
+from PowerShell:
+
+```powershell
+.\scripts\bootstrap.ps1 -Stage1 'C:\Tools\mehc.exe' -Output 'C:\Build output\mehc.exe'
+```
+
+The script builds the checkout's `mehc/mehkfile` against its own `stdlib` and
+uses the seed's host target. The runtime-free cross-build above produces
+standalone programmes. Building the Windows bootstrap seed requires the
+hosted Windows runtime port tracked in [TODO](../TODO.md).
+
 Select a target with `-T os/arch` or a raw LLVM triple. Synonyms such as
 `darwin/aarch64` and `macos/arm64` select the same target. Hosted cross builds
 keep shared Meh libraries by default; they do not implicitly choose a static

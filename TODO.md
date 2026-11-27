@@ -13,18 +13,25 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Extend Win64 ABI lowering to aggregate calls, aggregate results and callbacks.
+- Add Win32 virtual memory, time, console, threading and synchronisation
+  providers. Implement worker-owned fibres and preserve coroutine teardown.
+- Add Unicode filesystem metadata, file locking, atomic publication and
+  descriptor operations. Add process creation with explicit handle
+  inheritance and concurrent output capture.
+- Link hosted Windows executables with embedded providers. Initialise UTF-8
+  arguments and environment before entering the scheduler or application.
+- Resolve compiler directories, offline SDKs and sysroots from a Windows
+  host. Enable the built-in Mach-O linker with an explicit macOS SDK.
+- Cross-build a Windows AMD64 compiler from an existing Meh compiler so
+  that Windows users can rebuild the current compiler with the PowerShell
+  bootstrap.
+
+### Later Windows work
+
+- Extend Win64 ABI lowering to aggregate calls and results.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
-- Port runtime threading, synchronisation and virtual memory to Windows.
-  Integrate coroutine scheduling and stack management with those primitives.
-- Implement native Windows filesystem, networking and process APIs in the
-  standard library. Support Unicode paths and Windows-specific behaviour.
-- Cross-build an embedded-runtime Windows compiler and add a PowerShell
-  bootstrap for rebuilding it under Windows.
-- Add release acceptance runners for native Windows and CrossOver. Exercise
-  linked executables, DLL loading and calls, and runtime and standard-library
-  fixtures in both environments.
+- Add networking, file watching, shared providers and release packaging.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 
