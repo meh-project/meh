@@ -46,16 +46,3 @@ ARM64.
   WASI linking. Verify module validation and execution.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers. Exercise a standalone programme in the WASI runner.
-
-## Compiler builds and caching
-
-- Fix image, profiler, INI and OS fixture assumptions.
-- Extend Darwin pre-analysis reuse to Linux and FreeBSD hosts.
-- Restore unchanged-build cache reuse for external archives and isolate cache
-  records across target OS, architecture, ABI and toolchain.
-- Separate runtime and standard-library binding from user object emission, and
-  derive compiler compatibility keys automatically alongside
-  `--cache-compiler-epoch`.
-- Budget concurrent compiler jobs from effective CPUs and memory headroom while
-  preserving `MEHPROCS` and generated-programme `--workers` semantics.
-- Reduce compiler object encoding memory so Linux builds stay within 2 GB.
