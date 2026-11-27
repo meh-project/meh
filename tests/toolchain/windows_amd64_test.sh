@@ -116,6 +116,13 @@ pure_build "$work/consumer/main.meh" -o "$work/consumer.exe"
 "$readobj" --coff-imports "$work/consumer.exe" > "$work/consumer.txt"
 grep -Fq 'Name: weights.dll' "$work/consumer.txt"
 run_windows "$work/consumer.exe"
+
+mkdir "$work/static"
+cp "$work/provider/weights.meh" "$work/static/weights.meh"
+sed 's/SharedLibrary/StaticLibrary/' "$work/provider/mehkfile" > "$work/static/mehkfile"
+pure_build "$work/static" -o "$work/static/weights.lib"
+"$readobj" --symbols "$work/static/weights.lib" > "$work/static.txt"
+grep -Fq 'Name: weights.Mix' "$work/static.txt"
 test ! -s "$MEH_WINDOWS_TOOL_LOG"
 
 cat > "$work/mixed/fixture.c" <<'C'
@@ -143,6 +150,10 @@ if [ -n "$mld" ]; then
 	"$mld" --pe --entry entry -o "$work/linked.exe" "$work/entry.obj"
 	"$readobj" --file-headers "$work/linked.exe" > "$work/linked.txt"
 	grep -Fq 'IMAGE_FILE_MACHINE_AMD64' "$work/linked.txt"
+	"$mld" --pe --dll --export entry -o "$work/linked.dll" "$work/entry.obj"
+	test -s "$work/linked.lib"
+	"$readobj" --coff-exports "$work/linked.dll" > "$work/linked-dll.txt"
+	grep -Fq 'Name: entry' "$work/linked-dll.txt"
 	printf 'invalid object' > "$work/bad.obj"
 	cp "$work/linked.exe" "$work/previous.exe"
 	if "$mld" --pe --entry entry -o "$work/linked.exe" "$work/entry.obj" "$work/bad.obj"; then
