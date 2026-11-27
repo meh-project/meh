@@ -5,14 +5,22 @@
 
 const buildReplayLimit:int64 = 4194304
 
-// Replay uses the normal Darwin artifact key and publication path. It applies
-// to the general native producer with fixed external providers and owned
+// Replay uses the normal artifact key and publication path. It applies to
+// direct Darwin and internal hosted ELF builds with fixed providers and owned
 // sources. Builds requiring interpreter or backend discovery analyse normally.
 fn buildReplayEligible(o:BuildOptions, specPath:string) bool
 {
-	ret specPath == "" and isDarwinArm64Backend(o) and usesDirectDarwinLink(o) and
-		!o.freestanding and !o.debugInfo and !isDarwinArm64ObjectOnly(o) and
-		!o.staticRuntime and (generatedMehProvider(o) or (!o.libraryWholeObject and o.externalRuntimePath != ""))
+	if specPath != "" or o.freestanding or o.debugInfo or o.emitAsm or o.staticRuntime or o.libraryWholeObject
+	{ ret false }
+	if isDarwinArm64Backend(o) and usesDirectDarwinLink(o) and !isDarwinArm64ObjectOnly(o)
+	{
+		ret generatedMehProvider(o) or o.externalRuntimePath != ""
+	}
+	if usesInternalLinuxHosted(o)
+	{
+		ret isARM64ELFBackend(o) or (isAMD64NativeBackend(o) and !amd64ObjectOnly(o) and !o.sharedLibrary)
+	}
+	ret false
 }
 
 fn buildReplayContext(primary:string, outPath:string, stdlib:string, o:BuildOptions) string
@@ -208,19 +216,85 @@ fn restoreBuildReplay(primary:string, stdlib:string, roots:compiler.SourceInputs
 	if inputs == nil { ret false }
 	previousTools = beginBuildToolInputs(probe)
 	defer restoreBuildToolInputs(previousTools)
-	probe.darwinImageOutput = !libraryMode or probe.sharedLibrary
-	seedInstallProviderInputs(probe)
-	files = ensureDarwinInputFiles(probe)
 	triple = selectedTarget(probe)
-	flags = capturedArtifactFlags(probe, outPath, libraryMode, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
-	providers, reusable = darwinResolvedProviderIdentity(probe, triple, links, new([]string), files)
-	if !reusable or !probe.toolInputs.complete { ret false }
+	flags = ""
+	providers = ""
+	if isDarwinArm64Backend(probe)
+	{
+		probe.darwinImageOutput = !libraryMode or probe.sharedLibrary
+		seedInstallProviderInputs(probe)
+		files = ensureDarwinInputFiles(probe)
+		flags = capturedArtifactFlags(probe, outPath, libraryMode, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
+		resolved, reusable = darwinResolvedProviderIdentity(probe, triple, links, new([]string), files)
+		if !reusable or !probe.toolInputs.complete { ret false }
+		providers = resolved
+	}
+	else if usesInternalLinuxHosted(probe)
+	{
+		if libraryMode { ret false }
+		if probe.externalRuntimePath == ""
+		{
+			if !nativeMehTarget(triple) { ret false }
+			runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), probe, !probe.staticStdlib)
+			if len(runtime) == 0 { ret false }
+			probe.externalRuntimePath = runtime; probe.externalStdlibPath = stdlibLibrary
+		}
+		if !installedProviderInputsValid(probe) or !runtimeProviderPathsValid(probe) { ret false }
+		flags = capturedArtifactFlags(probe, outPath, false, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
+		recipe, recipeErr = prepareLinuxHostedRecipe(probe, triple, links, new([]string), outPath, false)
+		if recipeErr != nil { ret false }
+		resolved, providerErr = linuxHostedRecipeIdentity(recipe)
+		if providerErr != nil or !probe.toolInputs.complete { ret false }
+		providers = resolved
+	}
+	else { ret false }
 	identity = capturedArtifactIdentity(inputs, primary, flags + cacheField(providers), probe)
 	if identity != proof.Get("identity").Str() { ret false }
 	if !cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, false, probe.emitAsm, probe.cacheRecordLimit, executingCompilerRename, probe) { ret false }
 	compiler.TraceMetric(outPath, "cache-analysis-reused", 1, "modules")
 	reportBuildCached(outPath, o)
 	ret true
+}
+
+fn tryLinuxHostedExecutableCache(a:compiler.Analyzer, primary:string, outPath:string, triple:string, links:[]compiler.LinkDirective, assembly:[]compiler.AssemblyDirective, isProject:bool, o:BuildOptions) bool, int64, string, string, string
+{
+	if !usesInternalLinuxHosted(o) or o.freestanding or o.debugInfo or o.emitAsm or o.staticRuntime or o.libraryWholeObject or !a.sourceInputs.captured()
+	{ ret false, 0, "", "", "" }
+	sources = capturedBuildSourcePaths(a, assembly)
+	if cacheForeignInputs(assembly, o.libraryNativeSources, sources, a.runtimeSourcePath) { ret false, 0, "", "", "" }
+	logicalOutput = outPath
+	if o.cacheLogicalOutput != "" { logicalOutput = o.cacheLogicalOutput }
+	recipe, e = prepareLinuxHostedRecipe(o, triple, links, a.dynlibPaths(), logicalOutput, false)
+	if e != nil { ret false, 0, "", "", "" }
+	o.linuxHostedRecipe = recipe
+	providerIdentity, providerError = linuxHostedRecipeIdentity(recipe)
+	if providerError != nil { ret false, 0, "", "", "" }
+	layout = cacheEmbeddedLayout(a.embedNodes)
+	flags = capturedArtifactFlags(o, outPath, false, a.moduleName, "", layout, cacheResolvedBuildValues(a.buildValues)) + cacheField(providerIdentity)
+	if o.toolInputs != nil and !o.toolInputs.complete { ret false, 0, "", "", "" }
+	if !a.sourceInputs.freeze() { ret false, 0, "", "", "" }
+	identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
+	if len(identity) == 0 { ret false, 0, "", "", "" }
+	cacheDir = buildCacheDir(primary, isProject, o)
+	artifact = stemName(outPath)
+	o.cacheOutput = new BuildCacheRecord; o.cacheOutput.identity = identity
+	o.cacheOutput.publicationRename = executingCompilerRename
+	if !o.force and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, false, false, false, o.cacheRecordLimit, executingCompilerRename, o)
+	{
+		reportBuildCached(outPath, o)
+		ret true, 0, "", "", ""
+	}
+	o.toolInputs.executing = true
+	ret false, 0, cacheDir, artifact, layout
+}
+
+fn publishLinuxHostedExecutableCache(cacheDir:string, artifact:string, layout:string, a:compiler.Analyzer, o:BuildOptions, links:[]compiler.LinkDirective, triple:string, replayContext:string)
+{
+	if o.cacheOutput == nil or len(o.cacheOutput.artifact) == 0 or !a.sourceInputs.valid or !cacheBuildToolsComplete(o) { ret }
+	if publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, false, false, false, o.cacheRecordLimit)
+	{
+		publishBuildReplay(cacheDir, artifact, replayContext, a, o, links, false, layout)
+	}
 }
 
 fn capturedArtifactFlags(o:BuildOptions, outPath:string, libraryMode:bool, module:string, nativeObjectIdentity:string, layout:string, buildValues:string) string
