@@ -597,6 +597,10 @@ fn WindowsZoneTest() bool
 		runtimeZoneOffset(922337203685) == 0 and current >= -86400 and current <= 86400
 }
 MEH
+{
+	printf '@mod runtime\n'
+	sed -n '/^fn MehRuntimeAmd64CallbackFrames()/p' "$stdlib/runtime/rc.meh"
+} > "$work/hosted/sdk/runtime/stack_contract.meh"
 cat > "$work/hosted/source/main.meh" <<'MEH'
 @inc runtime
 fn main() int64
@@ -622,6 +626,35 @@ for mode in auto full; do
 	grep -Fq 'SET_FPREG' "$work/hosted-$mode.txt"
 	run_windows "$work/hosted-$mode.exe"
 done
+
+mkdir "$work/hosted-recursive"
+cat > "$work/hosted-recursive/main.meh" <<'MEH'
+extern fn GetCurrentThreadId() uint32
+
+fn recursiveClock(depth:int64) int64
+{
+	if depth == 0
+	{
+		sleep(1)
+		if GetCurrentThreadId() == 0 { ret -1 }
+		ret 0
+	}
+	ret recursiveClock(depth - 1) + 1
+}
+
+fn main() int64
+{
+	if recursiveClock(1300) != 1300 { ret 8 }
+	ret 73
+}
+MEH
+PATH="$work/deny:$PATH" "$compiler" build "$work/hosted-recursive/main.meh" --stdlib "$work/hosted/sdk" \
+	--target windows/amd64 --runtime full -o "$work/hosted-recursive.exe"
+"$readobj" --coff-imports --unwind "$work/hosted-recursive.exe" > "$work/hosted-recursive.txt"
+grep -Fq 'Symbol: Sleep' "$work/hosted-recursive.txt"
+grep -Fq 'Symbol: GetCurrentThreadId' "$work/hosted-recursive.txt"
+grep -Fq 'SET_FPREG' "$work/hosted-recursive.txt"
+run_windows "$work/hosted-recursive.exe"
 
 mkdir "$work/stack"
 awk 'BEGIN {
