@@ -26,6 +26,7 @@ s = File.read(ARGV[0])
 names = %w[syscallProcessSpawn syscallProcessSpawnConfigured syscallProcessAbort syscallProcessReadAck syscallProcessCapturePipe syscallProcessFdDestination syscallProcessStatusWriter syscallProcessDescriptorRangeError syscallProcessWriteAck]
 body = names.map { |name| extract(s, name) or abort name }.join("\n")
 descriptor = File.read(File.dirname(ARGV[0]) + '/syscall_os.meh')
+descriptor += "\n" + File.read(File.dirname(ARGV[0]) + '/syscall_descriptor_control.meh')
 %w[syscallNativeInt syscallDescriptorSupported syscallDescriptorDupAtLeast].each do |name|
  body += "\n" + (extract(descriptor, name) or abort name)
 end

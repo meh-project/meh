@@ -255,6 +255,8 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 	"$stdlib/runtime/windows_descriptor_windows_x86_64.meh" > "$work/file-metadata/windows_descriptor_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_file_io_windows_x86_64.meh" "$stdlib/runtime/console_output_windows_x86_64.meh" \
 	"$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/file-metadata/"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_descriptor_control_windows_x86_64.meh" \
+	> "$work/file-metadata/windows_descriptor_control_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
 	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/file-metadata/asm/"
@@ -344,6 +346,45 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	ret 0
 }
 
+@unsafe fn checkDuplication(path:uint64, data:uint64) int64
+{
+	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
+	if fd < 3 { ret 80 }
+	copyFd = windowsDescriptorDuplicate(fd, 40)
+	if copyFd < 40 or windowsDescriptorCloseExec(copyFd, false, false) != 1 { ret 81 }
+	if windowsDescriptorCloseExec(fd, true, false) < 0 or windowsDescriptorCloseExec(copyFd, false, false) != 1 { ret 82 }
+	if windowsDescriptorRead(fd, data, 1) != 1 or windowsDescriptorSeek(copyFd, 0, 1) != 1 { ret 83 }
+	displacedFd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting, windowsNormalFile)
+	displaced = windowsDescriptorAcquire(displacedFd)
+	if displaced == uint64(0) or windowsDescriptorDuplicateTo(fd, displacedFd) != 0 { ret 84 }
+	if windowsDescriptorCloseExec(displacedFd, false, false) != 0 or windowsDescriptorSeek(displacedFd, 0, 1) != 1 { ret 85 }
+	if meh_windows_read_file(windowsDescriptorHandle(displaced), data, 1) != 1 or rawLoad8(data, 0) != 115 { ret 86 }
+	if windowsDescriptorRelease(displaced) != 0 or windowsDescriptorDuplicateTo(-1, displacedFd) >= 0 { ret 87 }
+	if windowsDescriptorDuplicateTo(copyFd, copyFd) != 0 or windowsDescriptorCloseExec(copyFd, false, false) != 0 { ret 88 }
+	if windowsDescriptorClose(fd) != 0 or windowsDescriptorClose(copyFd) != 0 or windowsDescriptorClose(displacedFd) != 0 { ret 89 }
+	ret 0
+}
+
+@unsafe fn checkPipe(scratch:uint64) int64
+{
+	if windowsDescriptorCreatePipe(scratch) != 0 { ret 90 }
+	reader = rawLoad64(scratch, 0)
+	writer = rawLoad64(scratch, 8)
+	data = scratch + 32
+	if windowsDescriptorCloseExec(reader, false, false) != 1 or windowsDescriptorCloseExec(writer, false, false) != 1 { ret 91 }
+	if windowsDescriptorPipeMode(reader, false, false) != 0 { ret 92 }
+	saved = windowsDescriptorDuplicate(1, 80)
+	if saved < 80 or windowsDescriptorDuplicateTo(writer, 1) != 0 { ret 93 }
+	if windowsDescriptorClose(writer) != 0 { ret 94 }
+	rawStore8(data, 0, 93)
+	if runtimeWriteRaw(1, data, 1) != 1 { ret 95 }
+	if windowsDescriptorDuplicateTo(saved, 1) != 0 or windowsDescriptorClose(saved) != 0 { ret 96 }
+	rawStore8(data, 0, 0)
+	if windowsDescriptorRead(reader, data, 1) != 1 or rawLoad8(data, 0) != 93 { ret 97 }
+	if windowsDescriptorRead(reader, data, 1) != 0 or windowsDescriptorClose(reader) != 0 { ret 98 }
+	ret 0
+}
+
 @unsafe fn main() int64
 {
 	page = coroMemMap(4096, true)
@@ -379,6 +420,10 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	}
 	descriptorStatus = checkDescriptor(wide, page + 2048)
 	if descriptorStatus != 0 { ret descriptorStatus }
+	aliasStatus = checkDuplication(wide, page + 2048)
+	if aliasStatus != 0 { ret aliasStatus }
+	pipeStatus = checkPipe(page + 2112)
+	if pipeStatus != 0 { ret pipeStatus }
 	rawStore8(wide, 0, 46)
 	rawStore8(wide, 1, 0)
 	rawStore8(wide, 2, 0)
@@ -420,6 +465,8 @@ grep -Fq 'Symbol: FindFirstFileW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetFilePointerEx' "$work/file-metadata.txt"
 grep -Fq 'Symbol: MoveFileExW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: LockFileEx' "$work/file-metadata.txt"
+grep -Fq 'Symbol: CreatePipe' "$work/file-metadata.txt"
+grep -Fq 'Symbol: DuplicateHandle' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

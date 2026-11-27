@@ -33,6 +33,7 @@ def extract(source, name)
 end
 process = File.read(root + '/stdlib/runtime/syscall_process.meh')
 os = File.read(root + '/stdlib/runtime/syscall_os.meh')
+os += "\n" + File.read(root + '/stdlib/runtime/syscall_descriptor_control.meh')
 gate = File.read(root + '/stdlib/runtime/descriptor_gate.meh')
 omit = %w[syscallProcessVector syscallProcessExec syscallProcessExecPaths syscallProcessHasSlash]
 functions = process.scan(/^fn (syscallProcess\w+)\(/).flatten.reject { |name| omit.include?(name) }
