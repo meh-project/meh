@@ -277,15 +277,45 @@ build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed
 run_windows "$work/mixed.exe"
 
 if [ -n "$mld" ]; then
-	printf 'int entry(void) { return 73; }\n' > "$work/entry.c"
+	cat > "$work/entry.c" <<'C'
+int shared = 70;
+const int increment = 3;
+int entry(void) { return shared + increment; }
+C
 	"$clang" --target=x86_64-pc-windows-msvc -c "$work/entry.c" -o "$work/entry.obj"
 	"$mld" --pe --entry entry -o "$work/linked.exe" "$work/entry.obj"
 	"$readobj" --file-headers "$work/linked.exe" > "$work/linked.txt"
 	grep -Fq 'IMAGE_FILE_MACHINE_AMD64' "$work/linked.txt"
-	"$mld" --pe --dll --export entry -o "$work/linked.dll" "$work/entry.obj"
+	"$mld" --pe --dll --export shared --export entry --export increment -o "$work/linked.dll" "$work/entry.obj"
 	test -s "$work/linked.lib"
 	"$readobj" --coff-exports "$work/linked.dll" > "$work/linked-dll.txt"
 	grep -Fq 'Name: entry' "$work/linked-dll.txt"
+	grep -Fq 'Name: shared' "$work/linked-dll.txt"
+	grep -Fq 'Name: increment' "$work/linked-dll.txt"
+	"$readobj" --file-headers "$work/linked.lib" > "$work/linked-lib.txt"
+	test "$(grep -ic 'Type: data' "$work/linked-lib.txt")" -eq 2
+	mkdir "$work/data-consumer"
+	cp "$work/linked.lib" "$work/data-consumer/"
+	cat > "$work/data-consumer/main.meh" <<'MEH'
+@link windows linked
+@impl c consume "consume.c"
+extern fn consume() int64
+fn main() int64 { ret consume() }
+MEH
+	cat > "$work/data-consumer/consume.c" <<'C'
+__declspec(dllimport) extern int shared;
+__declspec(dllimport) extern const int increment;
+int entry(void);
+long long consume(void)
+{
+	if (entry() != 73 || shared != 70 || increment != 3)
+		return 1;
+	shared += increment;
+	return shared;
+}
+C
+	build "$work/data-consumer" --cc "$clang" --sysroot "$work/sdk" -o "$work/data-consumer.exe"
+	run_windows "$work/data-consumer.exe"
 	printf 'invalid object' > "$work/bad.obj"
 	cp "$work/linked.exe" "$work/previous.exe"
 	if "$mld" --pe --entry entry -o "$work/linked.exe" "$work/entry.obj" "$work/bad.obj"; then

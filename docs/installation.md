@@ -275,7 +275,8 @@ supports declarative static `.lib` archives and `.dll` outputs with companion
 import libraries. Win64 scalar C calls and exports support mixed integer and
 floating-point arguments, including stack arguments. Mixed C/C++ inputs use
 `--cc` or `--cxx` and require an explicit Windows SDK `--sysroot`. Use
-`mld --pe --help` to link COFF objects and libraries directly.
+`mld --pe --help` to link COFF objects and libraries directly. The import
+library produced by `mld --pe --dll` supports both function and data exports.
 
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
