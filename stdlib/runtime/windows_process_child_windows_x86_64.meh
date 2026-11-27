@@ -1,0 +1,103 @@
+@mod runtime
+@asm windows/amd64 "asm/windows_child_x86_64.s"
+
+extern fn meh_windows_child_table() uint64
+extern fn WaitForSingleObject(handle:uint64, milliseconds:uint32) uint32
+extern fn GetExitCodeProcess(handle:uint64, code:uint64) int32
+extern fn TerminateProcess(handle:uint64, code:uint32) int32
+
+const windowsChildEntrySize:uint64 = 24
+const windowsChildPidOffset:int64 = 8
+const windowsChildHandleOffset:int64 = 16
+const windowsChildWaitTimeout:uint32 = 258
+
+fn windowsChildLink(table:uint64, pid:int64) uint64
+{
+	link = table + uint64(8)
+	for
+	{
+		entry = rawLoadPtr(link, 0)
+		if entry == uint64(0) or rawLoad64(entry, windowsChildPidOffset) == pid { ret link }
+		link = entry
+	}
+}
+
+// Adopt the process handle obtained at creation. Keep it open across
+// polls so lookup and termination always address the original child.
+fn windowsChildTrack(pid:int64, handle:uint64) int64
+{
+	if pid <= 0 or pid > 0xffffffff or handle == uint64(0) or handle == WindowsInvalidFileHandle { ret -22 }
+	entry = rawAlloc(windowsChildEntrySize)
+	rawStore64(entry, windowsChildPidOffset, pid)
+	rawStorePtr(entry, windowsChildHandleOffset, handle)
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	link = windowsChildLink(table, pid)
+	if rawLoadPtr(link, 0) != uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		rawFree(entry)
+		ret -17
+	}
+	rawStorePtr(entry, 0, rawLoadPtr(table, 8))
+	rawStorePtr(table, 8, entry)
+	meh_sched_queue_unlock(table)
+	ret 0
+}
+
+// Poll and reap once. Report zero while running, the unsigned native
+// exit code plus one on success, or a negative errno on failure.
+fn windowsChildReap(pid:int64) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	link = windowsChildLink(table, pid)
+	entry = rawLoadPtr(link, 0)
+	if entry == uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		ret -10
+	}
+	handle = rawLoadPtr(entry, windowsChildHandleOffset)
+	waited = WaitForSingleObject(handle, 0)
+	if waited == windowsChildWaitTimeout
+	{
+		meh_sched_queue_unlock(table)
+		ret 0
+	}
+	codeAddress = table + uint64(16)
+	if waited != 0 or GetExitCodeProcess(handle, codeAddress) == 0
+	{
+		code = GetLastError()
+		meh_sched_queue_unlock(table)
+		ret -windowsFileErrno(code)
+	}
+	exitCode = int64(uint32(rawLoad32(codeAddress, 0)))
+	rawStorePtr(link, 0, rawLoadPtr(entry, 0))
+	meh_sched_queue_unlock(table)
+	_ = CloseHandle(handle)
+	rawFree(entry)
+	ret exitCode + 1
+}
+
+// Initiate termination without consuming the eventual wait result.
+fn windowsChildTerminate(pid:int64, exitCode:uint32) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	entry = rawLoadPtr(windowsChildLink(table, pid), 0)
+	if entry == uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		ret -10
+	}
+	handle = rawLoadPtr(entry, windowsChildHandleOffset)
+	result:int64 = 0
+	if TerminateProcess(handle, exitCode) == 0
+	{
+		code = GetLastError()
+		if WaitForSingleObject(handle, 0) != 0 { result = -windowsFileErrno(code) }
+	}
+	meh_sched_queue_unlock(table)
+	ret result
+}

@@ -261,9 +261,12 @@ sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_process_launch_windows_x86_64
 	> "$work/file-metadata/windows_process_launch_windows_x86_64.meh"
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_process_command_windows_x86_64.meh" \
 	> "$work/file-metadata/windows_process_command_windows_x86_64.meh"
+sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
+	"$stdlib/runtime/windows_process_child_windows_x86_64.meh" > "$work/file-metadata/windows_process_child_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
-	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/file-metadata/asm/"
+	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" \
+	"$stdlib/runtime/asm/windows_child_x86_64.s" "$work/file-metadata/asm/"
 cat > "$work/file-metadata/path.s" <<'ASM'
 .text
 .globl path_bytes
@@ -487,6 +490,7 @@ grep -Fq 'Symbol: CreatePipe' "$work/file-metadata.txt"
 grep -Fq 'Symbol: DuplicateHandle' "$work/file-metadata.txt"
 grep -Fq 'Symbol: CreateProcessW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: UpdateProcThreadAttribute' "$work/file-metadata.txt"
+grep -Fq 'Symbol: TerminateProcess' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the
