@@ -266,11 +266,12 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 for provider in windows_process_spawn windows_process_pipes windows_process_environment; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
-for provider in windows_host_info windows_console_state; do
+for provider in windows_host_info windows_console_state windows_winsock; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
 cp "$stdlib/runtime/host_path_queries_windows_x86_64.meh" "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$work/file-metadata/"
 cp "$root/tests/toolchain/fixtures/windows_host_info.meh" "$work/file-metadata/"
+cp "$root/tests/toolchain/fixtures/windows_socket.meh" "$stdlib/runtime/net_layout_windows_x86_64.meh" "$work/file-metadata/"
 {
 	printf '@mod runtime\n'
 	sed -n '/^const ProcessPoll/p' "$stdlib/runtime/process_run_capture.meh"
@@ -280,7 +281,8 @@ cp "$stdlib/runtime/syscall_time_windows_x86_64.meh" "$stdlib/runtime/trace_cloc
 cp "$stdlib/runtime/windows_path_mutation_windows_x86_64.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
 	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" \
-	"$stdlib/runtime/asm/windows_child_x86_64.s" "$stdlib/runtime/asm/time_windows_x86_64.s" "$work/file-metadata/asm/"
+	"$stdlib/runtime/asm/windows_child_x86_64.s" "$stdlib/runtime/asm/time_windows_x86_64.s" \
+	"$stdlib/runtime/asm/windows_winsock_x86_64.s" "$work/file-metadata/asm/"
 cat > "$work/file-metadata/path.s" <<'ASM'
 .text
 .globl path_bytes
@@ -485,6 +487,8 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	launchStatus = checkLaunch(page + 3072)
 	if launchStatus != 0 { ret launchStatus }
 	if !checkWindowsHostInfo(page) { ret 101 }
+	if !checkWindowsLoopback(page, NetAfInet) { ret 102 }
+	if !checkWindowsLoopback(page, NetAfInet6) { ret 103 }
 	if coroMemRelease(page, 4096) != 0 { ret 13 }
 	ret 73
 }
@@ -513,6 +517,9 @@ grep -Fq 'Symbol: GetComputerNameExW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: RtlGetVersion' "$work/file-metadata.txt"
 grep -Fq 'Symbol: BCryptGenRandom' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetConsoleMode' "$work/file-metadata.txt"
+grep -Fq 'Symbol: WSAStartup' "$work/file-metadata.txt"
+grep -Fq 'Symbol: WSASocketW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: closesocket' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the
