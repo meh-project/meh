@@ -14,7 +14,8 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Add Win32 console input.
-  Implement worker-owned fibres and preserve coroutine teardown.
+- Route Windows coroutine wakeups and cancellation cleanup to the fibre's
+  owning worker. Drain its fibres before the scheduler exits.
 - Add Unicode filesystem metadata, file locking, atomic publication and
   descriptor operations. Add process creation with explicit handle
   inheritance and concurrent output capture.

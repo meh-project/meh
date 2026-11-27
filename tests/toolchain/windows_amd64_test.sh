@@ -439,6 +439,80 @@ grep -Fq 'SAVE_XMM128 reg=XMM15' "$work/thread.txt"
 grep -Fq 'TLSDirectory {' "$work/thread.txt"
 run_windows "$work/thread.exe"
 
+mkdir -p "$work/fibre/asm"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/coro_fibre_windows_x86_64.meh" > "$work/fibre/coro_fibre_windows_x86_64.meh"
+cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/fibre/"
+cp "$stdlib/runtime/asm/coro_fibre_windows_x86_64.s" "$work/fibre/asm/"
+cat > "$work/fibre/entries.s" <<'ASM'
+.text
+.globl test_fibre_address
+test_fibre_address:
+	leaq run_fibre(%rip), %rax
+	retq
+.seh_proc run_fibre
+run_fibre:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	movq %rdi, 32(%rsp)
+	movq $19, 16(%rdi)
+	movq (%rdi), %rax
+	movq (%rax), %rcx
+	callq SwitchToFiber
+	movq 32(%rsp), %rax
+	cmpq $23, 16(%rax)
+	jne fibre_failed
+	movq $0xfedcba9876543210, %rax
+	addq $40, %rsp
+	retq
+fibre_failed:
+	xorl %eax, %eax
+	addq $40, %rsp
+	retq
+.seh_endproc
+ASM
+cat > "$work/fibre/main.meh" <<'MEH'
+@mod runtime
+@asm windows/amd64 "entries.s"
+extern fn test_fibre_address() uint64
+
+@unsafe fn main() int64
+{
+	worker = coroMemMap(256, true)
+	if worker == uint(0) { ret 1 }
+	other = worker + uint(WindowsFibreWorkerBytes)
+	fibre = other + uint(WindowsFibreWorkerBytes)
+	parameters = fibre + uint(WindowsFibreBytes)
+	rawStorePtr(parameters, 0, worker)
+	if !windowsFibreWorkerEnter(worker) or windowsFibreWorkerEnter(worker) { ret 2 }
+	if !windowsFibreWorkerEnter(other) { ret 3 }
+	if !windowsFibreCreate(worker, fibre, test_fibre_address(), parameters, 1048576, 65536) { ret 4 }
+	if windowsFibreResume(other, fibre) or windowsFibreWorkerLeave(worker) or windowsFibrePark(fibre) { ret 5 }
+	if !windowsFibreWorkerLeave(other) or IsThreadAFiber() == 0 { ret 6 }
+	if !windowsFibreResume(worker, fibre) or rawLoad64(parameters, 16) != 19 { ret 7 }
+	threadID = int(GetCurrentThreadId())
+	rawStore32(worker, windowsFibreThreadOffset, threadID + 1)
+	if windowsFibreResume(worker, fibre) or windowsFibreDelete(worker, fibre) { ret 8 }
+	rawStore32(worker, windowsFibreThreadOffset, threadID)
+	rawStore64(parameters, 16, 23)
+	if !windowsFibreResume(worker, fibre) or rawLoadPtr(fibre, WindowsFibreResultOffset) != uint(0xfedcba9876543210) { ret 10 }
+	if windowsFibreResume(worker, fibre) or !windowsFibreDelete(worker, fibre) { ret 11 }
+	if !windowsFibreCreate(worker, fibre, test_fibre_address(), parameters, 1048576, 65536) { ret 12 }
+	if !windowsFibreResume(worker, fibre) or !windowsFibreDelete(worker, fibre) { ret 13 }
+	if !windowsFibreWorkerLeave(worker) or IsThreadAFiber() != 0 { ret 14 }
+	if coroMemRelease(worker, 256) != 0 { ret 15 }
+	ret 73
+}
+MEH
+pure_build "$work/fibre" -o "$work/fibre.exe"
+"$readobj" --coff-imports --unwind "$work/fibre.exe" > "$work/fibre.txt"
+grep -Fq 'Symbol: ConvertThreadToFiberEx' "$work/fibre.txt"
+grep -Fq 'Symbol: CreateFiberEx' "$work/fibre.txt"
+grep -Fq 'Symbol: SwitchToFiber' "$work/fibre.txt"
+grep -Fq 'Symbol: DeleteFiber' "$work/fibre.txt"
+grep -Fq 'SAVE_XMM128 reg=XMM15' "$work/fibre.txt"
+run_windows "$work/fibre.exe"
+
 cp "$work/console.exe" "$work/previous.exe"
 printf '\n.rva unresolved_symbol\n' >> "$work/console/data.s"
 if pure_build "$work/console/main.meh" -F -o "$work/console.exe" > "$work/failure.log" 2>&1; then
