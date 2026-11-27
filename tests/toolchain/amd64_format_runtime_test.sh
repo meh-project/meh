@@ -264,10 +264,6 @@ fn Unsupported(value:chan[int64]) { value.send(1) }|expression requires a suppor
 fn Unsupported() { _=new(mutex) }|unsupported expression
 fn Unsupported() { _=new(waitgroup) }|unsupported expression
 fn Unsupported() { _=new(chan[int64],1) }|unsupported expression
-struct Payload { values:set[int64] } fn Unsupported(value:Payload) {}|native C set-record boundaries are not yet supported
-struct Payload { values:set[int64] } fn Unsupported() Payload { ret new Payload }|native C set-record boundaries are not yet supported
-struct Payload { values:set[int64] } extern fn Foreign(value:Payload); fn Unsupported() { Foreign(new Payload) }|native C set-record boundaries are not yet supported
-struct Payload { values:set[int64] } extern fn Foreign() Payload; fn Unsupported() { _=Foreign() }|native C set-record boundaries are not yet supported
 fn result() int64,error { ret 1,nil } fn Unsupported() { match result() { OK(first): _=first; OK(second): _=second; Err(_): {} } }|native result matches require distinct OK and Err arms
 struct Payload { value:int64 } fn result() Payload,error { ret new Payload,nil } fn Unsupported() { match result() { OK(value): _=value; Err(_): {} } }|native result match values require scalar or supported reference lanes
 class RecursiveMap { children:map[string]RecursiveMap } fn Unsupported() { _=new RecursiveMap }|recursive calls require runtime stack growth

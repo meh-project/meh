@@ -54,10 +54,10 @@ for family in error map; do
     foreign:parameter) printf 'extern fn CResult(value:Result)\nfn Call() { CResult(new Result) }\n';;
     foreign:result) printf 'extern fn CResult() Result\nfn Call() { _=CResult() }\n';;
    esac >> "$work/reject/main.meh"
-   if env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/rejected.o" > "$work/rejection.log" 2>&1; then
-    printf 'Native C %s-record %s %s was accepted\n' "$family" "$boundary" "$direction" >&2; exit 1
+   if ! env PATH="$work/deny:$PATH" MEH_BACKEND=amd64-native MEH_BACKEND_OBJECT_ONLY=1 "$compiler" build "$work/reject/main.meh" --stdlib "$stdlib" --target linux/amd64 --runtime full --force -o "$work/accepted.o" > "$work/rejection.log" 2>&1; then
+    cat "$work/rejection.log" >&2; exit 1
    fi
-   if ! grep -F "native C $family-record boundaries are not yet supported" "$work/rejection.log" > /dev/null || [ -e "$work/rejected.o" ]; then cat "$work/rejection.log" >&2; exit 1; fi
+   rm -f "$work/accepted.o"
   done
  done
 done
@@ -74,12 +74,9 @@ fn Unsupported() string { ret str([byte(65)],0,1.5) }|str() count must be an int
 fn Unsupported() { for value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Unsupported() { for _,value="abc" {} }|native collection iteration currently requires supported hosted lists
 fn Sink() {} fn Unsupported() { for i=0; i<2; i+=1 { defer Sink() } }|native closure construction requires automatic expression ownership
-@manual fn Unsupported() int64 { ret len([int64(1)]) }|native heap classes require automatic ownership
-struct Result { values:[]int64 } fn Unsupported(value:Result) Result { ret value }|native C list-record boundaries are not yet supported
 mut global:[]int64 @manual fn Unsupported() { append(global,int64(1)) }|native managed global updates require automatic ownership
 mut global:[]int64=[int64(1)] fn Unsupported() int64 { ret 0 }|requires a constant value
 struct Value { word:int64 } fn Unsupported() { values=new(map[string]Value) }|native map values require scalars, strings, errors, classes, lists or maps
-@manual fn Unsupported() int64 { values=new(map[string]string); length=len(values); free(values); ret length }|native heap classes require automatic ownership
 mut text:string @manual fn Unsupported() { text="changed" }|native managed global updates require automatic ownership
 class Strong { next:Strong } @unsafe fn Unsupported() { _=new Strong }|recursive calls require runtime stack growth
 class Target { value:int64 } struct WeakRecord { target:weak Target } fn Unsupported() { _=new WeakRecord }|native weak record fields require weak-slot copy and cleanup support
