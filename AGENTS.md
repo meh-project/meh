@@ -9,6 +9,11 @@
 - Run `sh scripts/check-build-size.sh` before and after large validation runs.
   At the limit, clear obsolete generated work before starting another build.
 - Preserve live jobs, required comparison inputs and the latest verified compiler.
+- Use `--cache-compiler-epoch <tag>` during iterative `./mehc` rebuilds when
+  compiler cache compatibility is unchanged; run a clean build without a shared
+  epoch for final verification.
+- Keep `TODO.md` limited to concrete implementation items; omit generic
+  verification, measurement, or QA checklist bullets.
 - Keep permanent documentation at the broad capability and public-contract level.
   Do not add reports for individual features or implementation milestones.
   Explain changes, reasoning and verification in Git commit messages; keep
