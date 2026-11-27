@@ -12,20 +12,64 @@ const coroCompactFramePointerOffset:int64 = 8
 const coroCompactLimitOffset:int64 = 64
 
 // The park transition owns the context and holds the wake lock in concurrent
-// mode. Ordinary sends and receives with a descriptor-backed payload buffer can
-// be packed here. Select, scoped waits and frame-owned cleanup can publish
-// addresses into the suspended stack.
+// mode. Ordinary sends, receives and selects can be packed here whenever their
+// cleanup records, waiter state, case array and published payload slots all
+// live outside the suspended stack [lower, top). Scoped waits remain excluded.
+fn coroCompactOnStack(address:uint64, lower:uint64, top:uint64) bool
+{
+	ret address != uint(0) and address >= lower and address < top
+}
+
+fn coroCompactRangeOnStack(address:uint64, bytes:uint64, lower:uint64, top:uint64) bool
+{
+	if address == uint(0) or bytes == uint(0) { ret false }
+	end = address + bytes
+	if end < address { ret true }
+	ret address < top and end > lower
+}
+
+fn coroCompactChannelSafe(coro:uint64, kind:int64, lower:uint64, top:uint64) bool
+{
+	cleanup = rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset)
+	for cleanup != uint(0)
+	{
+		if coroCompactOnStack(cleanup, lower, top) { ret false }
+		if coroCompactOnStack(rawLoadPtr(cleanup, 8), lower, top) { ret false }
+		cleanup = rawLoadPtr(cleanup, 0)
+	}
+	if kind == 1 or kind == 2
+	{
+		node = rawLoadPtr(coro, CoroDescriptorParkWaiterOffset)
+		if node == uint(0) or coroCompactOnStack(node, lower, top) { ret false }
+		if coroCompactOnStack(rawLoadPtr(node, 16), lower, top) { ret false }
+		ret true
+	}
+	if kind == 3
+	{
+		cases = uint(rawLoad64(coro, CoroDescriptorParkCasesOffset))
+		count = rawLoad64(coro, CoroDescriptorParkCountOffset)
+		state = uint(rawLoad64(coro, CoroDescriptorParkWaiterOffset))
+		if cases == uint(0) or count <= 0 { ret false }
+		if coroCompactRangeOnStack(cases, uint(count * 32), lower, top) { ret false }
+		if coroCompactOnStack(state, lower, top) { ret false }
+		for i = 0; i < count; i += 1
+		{
+			casePtr = cases + uint(i * 32)
+			if coroCompactOnStack(rawLoadPtr(casePtr, 16), lower, top) { ret false }
+			if coroCompactOnStack(rawLoadPtr(casePtr, 24), lower, top) { ret false }
+		}
+		ret true
+	}
+	ret false
+}
+
 fn coroCompactParked(coro:uint64)
 {
 	kind = rawLoad64(coro, CoroDescriptorParkKindOffset)
 	if rawLoad32(coro, CoroDescriptorUseArenaOffset) == 0 or
-		(kind != 1 and kind != 2) or
+		kind < 1 or kind > 3 or
 		rawLoadPtr(coro, CoroDescriptorScopeRootOffset) != uint(0) or
-		rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0) or
-		rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset) != uint(0) { ret }
-	node = rawLoadPtr(coro, CoroDescriptorParkWaiterOffset)
-	if node != coro + uint(CoroDescriptorWaiterSlotOffset) or
-		rawLoadPtr(node, 16) != coro + uint(CoroDescriptorChannelTransferOffset) { ret }
+		rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0) { ret }
 	exec = rawLoadPtr(coro, 0)
 	if exec == uint(0) { ret }
 	arena = rawLoad32(exec, CoroExecArenaOffset) != 0
@@ -37,6 +81,7 @@ fn coroCompactParked(coro:uint64)
 	top = coroCompactTop(exec, base)
 	sp = meh_coro_context_sp(exec)
 	if sp < lower or sp >= top or top - sp > uint(coroArenaClass1) { ret }
+	if !coroCompactChannelSafe(coro, kind, lower, top) { ret }
 	saved = coroCompactTake(coroCompactImageClass)
 	if saved == uint(0) { ret }
 	bytes = top - sp

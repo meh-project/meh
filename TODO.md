@@ -47,11 +47,6 @@ ARM64.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers. Exercise a standalone programme in the WASI runner.
 
-## Native code generation and runtime
-
-- Extend Linux AMD64 parked-stack compaction when channel and select queues
-  can hand off ownership of published frame addresses.
-
 ## Compiler builds and caching
 
 - Fix image, profiler, INI and OS fixture assumptions.
