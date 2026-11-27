@@ -247,6 +247,84 @@ grep -Fq 'Symbol: GetModuleFileNameW' "$work/host-path.txt"
 grep -Fq 'Symbol: GetCurrentDirectoryW' "$work/host-path.txt"
 run_windows "$work/mèh 雪.exe"
 
+mkdir "$work/file-metadata"
+printf 'source file\n' > "$work/file-metadata/mèh 雪.txt"
+sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_file_native_windows_x86_64.meh" > "$work/file-metadata/files.meh"
+cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/file-metadata/"
+cat > "$work/file-metadata/path.s" <<'ASM'
+.text
+.globl path_bytes
+path_bytes:
+	leaq sample_path(%rip), %rax
+	retq
+.section .rdata,"dr"
+sample_path:
+	.byte 109, 195, 168, 104, 32, 233, 155, 170, 46, 116, 120, 116, 0
+ASM
+cat > "$work/file-metadata/main.meh" <<'MEH'
+@mod runtime
+@asm windows/amd64 "path.s"
+extern fn path_bytes() uint64
+
+@unsafe fn main() int64
+{
+	page = coroMemMap(4096, true)
+	if page == uint64(0) { ret 1 }
+	wide = page + 32
+	info = page + 128
+	source = path_bytes()
+	if windowsFileWidePath(source, 13, 0, 0) != 0 { ret 2 }
+	rawStore8(page, 0, 255)
+	if windowsFileWidePath(page, 1, 0, 0) != 0 { ret 3 }
+	count = windowsFileWidePath(source, 12, 0, 0)
+	if count != 10 or windowsFileWidePath(source, 12, wide, int32(count - 1)) != 0 { ret 4 }
+	if windowsFileWidePath(source, 12, wide, count) != count or rawLoad16(wide, 18) != 0 { ret 5 }
+	handle = windowsFileOpenAttributes(wide, true)
+	if handle == WindowsInvalidFileHandle { ret 6 }
+	if windowsFileReadMetadata(handle, info, true) != 0 { ret 7 }
+	if rawLoad32(info, 32) != 0 or rawLoad32(info, 36) != 12 or rawLoad32(info, 40) < 1 { ret 8 }
+	if rawLoad64(info + WindowsFileBasicOffset, 16) <= 116444736000000000 { ret 9 }
+	if CloseHandle(handle) == 0 { ret 10 }
+	handle = windowsFileOpenAttributes(wide, false)
+	if handle == WindowsInvalidFileHandle { ret 14 }
+	identity = page + 1024
+	second = identity + 64
+	idError = windowsFileReadIdentity(handle, identity)
+	if CloseHandle(handle) == 0 or idError != 0 { ret 15 }
+	handle = windowsFileOpenAttributes(wide, true)
+	if handle == WindowsInvalidFileHandle { ret 16 }
+	otherError = windowsFileReadIdentity(handle, second)
+	if CloseHandle(handle) == 0 or otherError != 0 { ret 17 }
+	for offset = 0; offset < 32; offset += 8
+	{
+		if rawLoad64(identity, offset) != rawLoad64(second, offset) { ret 18 }
+	}
+	rawStore8(wide, 0, 42)
+	rawStore8(wide, 1, 0)
+	rawStore8(wide, 2, 0)
+	rawStore8(wide, 3, 0)
+	find = FindFirstFileW(wide, info)
+	if find == WindowsInvalidFileHandle { ret 11 }
+	found = false
+	for
+	{
+		if rawLoad16(info, 44) == 109 and rawLoad16(info, 46) == 232 and rawLoad16(info, 52) == 0x96ea
+		{ found = true }
+		if FindNextFileW(find, info) == 0 { break }
+	}
+	code = GetLastError()
+	if FindClose(find) == 0 or !found or code != WindowsNoMoreFiles { ret 12 }
+	if coroMemRelease(page, 4096) != 0 { ret 13 }
+	ret 73
+}
+MEH
+pure_build "$work/file-metadata" -o "$work/file-metadata.exe"
+"$readobj" --coff-imports "$work/file-metadata.exe" > "$work/file-metadata.txt"
+grep -Fq 'Symbol: CreateFileW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: GetFileInformationByHandle' "$work/file-metadata.txt"
+grep -Fq 'Symbol: FindFirstFileW' "$work/file-metadata.txt"
+(cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"

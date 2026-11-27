@@ -14,9 +14,9 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Add Win32 console input.
-- Add Unicode filesystem metadata, file locking, atomic publication and
-  descriptor operations. Add process creation with explicit handle
-  inheritance and concurrent output capture.
+- Add Windows Unicode file I/O, descriptor metadata, file locking and atomic
+  publication. Add process creation with explicit handle inheritance and
+  concurrent output capture.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
 - Cross-build a hosted Windows AMD64 compiler with embedded runtime and
