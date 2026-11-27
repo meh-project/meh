@@ -119,6 +119,41 @@ grep -Fq 'Symbol: VirtualAlloc' "$work/memory.txt"
 grep -Fq 'Symbol: VirtualFree' "$work/memory.txt"
 run_windows "$work/memory.exe"
 
+mkdir "$work/crc"
+cp "$stdlib/runtime/asm/crc32_windows_x86_64.s" "$work/crc/"
+cat > "$work/crc/main.meh" <<'MEH'
+@asm windows/amd64 "crc32_windows_x86_64.s"
+@asm windows/amd64 "sample.s"
+extern fn crcSample() uint64
+extern fn meh_crc32_ieee_available_native() int64
+extern fn meh_crc32_ieee_native(data:uint64, length:int64) int64
+extern fn meh_crc32_ieee_update_native(data:uint64, length:int64, crc:int64) int64
+
+fn main() int64
+{
+	data = crcSample()
+	if meh_crc32_ieee_available_native() != 1 { ret 1 }
+	if meh_crc32_ieee_native(data, 9) != 0xcbf43926 { ret 2 }
+	if meh_crc32_ieee_native(0, 9) != 0 or meh_crc32_ieee_native(data, -1) != 0 { ret 3 }
+	crc = meh_crc32_ieee_update_native(data, 4, 0xffffffff)
+	crc = meh_crc32_ieee_update_native(data + 4, 5, crc)
+	if crc != 0x340bc6d9 or meh_crc32_ieee_update_native(data, 0, crc) != crc { ret 4 }
+	ret 73
+}
+MEH
+cat > "$work/crc/sample.s" <<'ASM'
+.text
+.globl crcSample
+crcSample:
+	leaq crc_sample(%rip), %rax
+	retq
+.section .rdata,"dr"
+crc_sample:
+	.ascii "123456789"
+ASM
+pure_build "$work/crc" -o "$work/crc.exe"
+run_windows "$work/crc.exe"
+
 mkdir "$work/startup"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/startup/"
 cp "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$work/startup/"
