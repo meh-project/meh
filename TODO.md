@@ -13,13 +13,11 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Add Win32 time, console and threading providers.
+- Add Win32 local time conversion, console and threading providers.
   Implement worker-owned fibres and preserve coroutine teardown.
 - Add Unicode filesystem metadata, file locking, atomic publication and
   descriptor operations. Add process creation with explicit handle
   inheritance and concurrent output capture.
-- Link hosted Windows executables with embedded providers. Call the Win32
-  UTF-8 startup provider before entering the scheduler or application.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
 - Cross-build a hosted Windows AMD64 compiler with embedded runtime and

@@ -24,7 +24,7 @@ run env MEH_CACHE_DIR="$work/compiler-cache" "$compiler" build "$work/compiler/m
 cp -R "$stdlib" "$work/stdlib"
 rm -rf "$work/stdlib/runtime"; mkdir "$work/stdlib/runtime"
 cp "$fixture/runtime.meh" "$work/stdlib/runtime/runtime.meh"
-cp "$stdlib/runtime/coro_memory.meh" "$stdlib/runtime/coro_memory_linux_x86_64.meh" \
+cp "$stdlib/runtime/coro_memory_reserve.meh" "$stdlib/runtime/coro_memory_linux_x86_64.meh" \
 	"$stdlib/runtime/syscall.meh" "$stdlib/runtime/native_amd64_contracts.meh" "$work/stdlib/runtime/"
 run ruby -e 's=File.read(ARGV[0]); declaration=s[/^extern fn meh_current_fp\(\) uint64$/] or abort "missing current-frame ABI"; File.write(ARGV[1],"@mod runtime\n"+declaration+"\n")' "$stdlib/runtime/current_frame.meh" "$work/stdlib/runtime/frame_abi.meh"
 run ruby -e 's=File.read(ARGV[0]); query=s[/^fn MehRuntimeAmd64CallbackFrames\(\) uint64 \{[^\n]+\}$/] or abort "missing callback query"; File.write(ARGV[1],"@mod runtime\n"+query+"\n")' "$stdlib/runtime/rc.meh" "$work/stdlib/runtime/callback_contract.meh"

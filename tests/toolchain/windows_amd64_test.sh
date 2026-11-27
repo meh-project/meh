@@ -156,9 +156,13 @@ MEH_ARG='été' run_windows "$work/startup.exe" 'naïve 雪' ''
 
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
-mkdir -p "$work/hosted/sdk/runtime" "$work/hosted/sdk/os" "$work/hosted/source"
+mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"
 printf '@mod os\n' > "$work/hosted/sdk/os/os.meh"
-cp "$stdlib/runtime/startup_windows_x86_64.meh" "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/hosted/sdk/runtime/"
+cp "$stdlib/runtime/startup_windows_x86_64.meh" "$stdlib/runtime/coro_memory_windows_x86_64.meh" \
+	"$stdlib/runtime/coro_memory_reserve.meh" \
+	"$stdlib/runtime/syscall_time.meh" "$stdlib/runtime/syscall_time_windows_x86_64.meh" "$stdlib/runtime/trace_clock.meh" \
+	"$work/hosted/sdk/runtime/"
+cp "$stdlib/runtime/asm/time_windows_x86_64.s" "$work/hosted/sdk/runtime/asm/"
 cat > "$work/hosted/sdk/runtime/runtime.meh" <<'MEH'
 @mod runtime
 const runtimeLeakTrackingEnabled:bool = false
@@ -169,6 +173,8 @@ fn MehRuntimeABI() int64 { ret 6 }
 fn runtimeStartup()
 {
 	if argCount <= 0 or envVector == uint(0) { ExitProcess(1) }
+	reservation = coroMemReserve(4096)
+	if reservation == uint(0) or coroMemRelease(reservation, 4096) != 0 { ExitProcess(6) }
 }
 fn runtimeTelemetryStartup() {}
 fn runtimeTelemetryShutdown() {}
@@ -179,11 +185,24 @@ fn runtimeSetArgs(count:int64, vector:uint64)
 }
 fn runtimeSetEnvironment(vector:uint64) { envVector = vector }
 MEH
-printf 'fn main() int64 { ret 73 }\n' > "$work/hosted/source/main.meh"
+cat > "$work/hosted/source/main.meh" <<'MEH'
+fn main() int64
+{
+	start = clock()
+	wall = nano()
+	if start <= 0 or wall < 1577836800000000000 { ret 3 }
+	if now() < wall / 1000000000 { ret 4 }
+	sleep(40)
+	if clock() - start < 10 { ret 5 }
+	ret 73
+}
+MEH
 for mode in auto full; do
-	"$compiler" build "$work/hosted/source/main.meh" --stdlib "$work/hosted/sdk" --target windows/amd64 --runtime "$mode" -o "$work/hosted-$mode.exe"
+	PATH="$work/deny:$PATH" "$compiler" build "$work/hosted/source/main.meh" --stdlib "$work/hosted/sdk" --target windows/amd64 --runtime "$mode" -o "$work/hosted-$mode.exe"
 	"$readobj" --coff-imports --unwind "$work/hosted-$mode.exe" > "$work/hosted-$mode.txt"
 	grep -Fq 'Symbol: CommandLineToArgvW' "$work/hosted-$mode.txt"
+	grep -Fq 'Symbol: QueryPerformanceCounter' "$work/hosted-$mode.txt"
+	grep -Fq 'Symbol: GetSystemTimePreciseAsFileTime' "$work/hosted-$mode.txt"
 	grep -Fq 'SET_FPREG' "$work/hosted-$mode.txt"
 	run_windows "$work/hosted-$mode.exe"
 done
