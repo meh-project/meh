@@ -1,0 +1,116 @@
+@mod runtime
+
+fn syscallProcessPipe() int64, int64, error
+{
+	ret syscallDescriptorPipe()
+}
+
+fn syscallProcessSpawn(args:[]string, capture:bool) []int64, error
+{
+	environment = runtimeEnvironment()
+	if !capture
+	{
+		pid, spawnError = windowsProcessSpawnConfigured(args, environment, "", [-1, -1, -1], 0)
+		if spawnError != nil { ret new([]int64), spawnError }
+		ret [pid], nil
+	}
+	outRead, outWrite, pipeError = syscallProcessPipe()
+	if pipeError != nil { ret new([]int64), pipeError }
+	errRead, errWrite, errorPipeError = syscallProcessPipe()
+	if errorPipeError != nil
+	{
+		_ = windowsDescriptorClose(outRead)
+		_ = windowsDescriptorClose(outWrite)
+		ret new([]int64), errorPipeError
+	}
+	pid, spawnError = windowsProcessSpawnConfigured(args, environment, "", [-1, outWrite, errWrite], 0)
+	_ = windowsDescriptorClose(outWrite)
+	_ = windowsDescriptorClose(errWrite)
+	if spawnError != nil
+	{
+		_ = windowsDescriptorClose(outRead)
+		_ = windowsDescriptorClose(errRead)
+		ret new([]int64), spawnError
+	}
+	ret [pid, outRead, errRead], nil
+}
+
+fn syscallProcessSpawnConfigured(args:[]string, envValues:[]string, cwd:string,
+	stdin:int64, stdout:int64, stderr:int64, group:int64, newSession:bool,
+	sources:[]int64, targets:[]int64, closes:[]int64) int64, error
+{
+	if stdin < -1 or stdout < -1 or stderr < -1 { ret -1, error("process: descriptor must not be negative") }
+	if len(sources) != len(targets) { ret -1, error("process: descriptor map is malformed") }
+	if newSession or group > 0 { ret -1, error("process: Windows cannot join a process group or create a Unix session") }
+	streams = [stdin, stdout, stderr]
+	for i:int64 = 0; i < len(sources); i += 1
+	{
+		if sources[i] < 0 or targets[i] < 0 { ret -1, error("process: descriptor map must not be negative") }
+		if targets[i] >= 3 { ret -1, error("process: Windows descriptor targets must be standard streams") }
+		streams[targets[i]] = sources[i]
+	}
+	for target = closes
+	{
+		if target < 0 { ret -1, error("process: close descriptor must not be negative") }
+		for mapped = targets
+		{
+			if mapped == target { ret -1, error("process: descriptor cannot be both mapped and closed") }
+		}
+		if target < 3 { streams[target] = windowsChildClosedStream }
+	}
+	flags:uint32 = 0
+	if group == 0 { flags = windowsChildNewProcessGroup }
+	ret windowsProcessSpawnConfigured(args, envValues, cwd, streams, flags)
+}
+
+fn windowsProcessSpawnConfigured(args:[]string, envValues:[]string, cwd:string, streams:[]int64, flags:uint32) int64, error
+{
+	if len(args) == 0 or args[0] == "" { ret -1, error("process: command arguments are empty") }
+	if len(args) > (windowsProcessCommandLimit + 1) / 3 { ret -1, syscallError(-36) }
+	directory:uint64 = 0
+	workingDirectory = cwd
+	if cwd != ""
+	{
+		absolute, cwdError = windowsFullPath(cwd)
+		if cwdError != nil { ret -1, cwdError }
+		workingDirectory = absolute
+		directory = windowsFilePath(absolute)
+		if directory == uint64(0) { ret -1, error("process: invalid Windows working directory") }
+	}
+	vector = windowsProcessWideVector(args)
+	environment = windowsProcessEncodeEnvironment(envValues)
+	result:int64 = -22
+	if vector != uint64(0) and environment != uint64(0)
+	{
+		result = windowsProcessLaunchCandidates(windowsProcessCandidates(args[0], workingDirectory),
+			vector, len(args), environment, directory, streams, flags)
+	}
+	if vector != uint64(0) { windowsProcessFreeVector(vector, len(args)) }
+	if environment != uint64(0) { rawFree(environment) }
+	if directory != uint64(0) { rawFree(directory) }
+	if result < 0 { ret -1, syscallError(result) }
+	ret result, nil
+}
+
+fn windowsProcessLaunchCandidates(paths:[]string, vector:uint64, argc:int64, environment:uint64,
+	directory:uint64, streams:[]int64, flags:uint32) int64
+{
+	commandLine = rawAlloc(uint64(windowsProcessCommandLimit * 2))
+	state = rawAlloc(24 + 24 + windowsProcessInfoBytes)
+	for index:int64 = 0; index < 3; index += 1 { rawStore64(state, index * 8, streams[index]) }
+	result:int64 = -2
+	for candidate = paths
+	{
+		length = windowsProcessCommandLine(vector, argc, commandLine, windowsProcessCommandLimit)
+		if length < 0 { result = -windowsFileErrno(uint32(-length)); break }
+		application = windowsFilePath(candidate)
+		if application == uint64(0) { result = -22; break }
+		launched = windowsProcessStart(application, commandLine, environment, directory, state, flags, state + uint64(24))
+		rawFree(application)
+		if launched != -2 and launched != -13 { result = launched; break }
+		if launched == -13 { result = launched }
+	}
+	rawFree(state)
+	rawFree(commandLine)
+	ret result
+}
