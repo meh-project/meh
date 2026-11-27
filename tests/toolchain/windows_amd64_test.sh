@@ -118,6 +118,7 @@ run_windows "$work/memory.exe"
 
 mkdir "$work/startup"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/startup/"
+cp "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$work/startup/"
 # The fixture selects just the native providers, outside the full runtime's
 # trusted source directory. Mark the copied raw operations accordingly.
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/startup_windows_x86_64.meh" > "$work/startup/vectors_windows_x86_64.meh"
@@ -211,11 +212,44 @@ grep -Fq 'Symbol: GlobalMemoryStatusEx' "$work/budget.txt"
 grep -Fq 'Symbol: GetActiveProcessorCount' "$work/budget.txt"
 run_windows "$work/budget.exe"
 
+mkdir "$work/host-path"
+cp "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$stdlib/runtime/host_path_queries_windows_x86_64.meh" \
+	"$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/host-path/"
+cat > "$work/host-path/main.meh" <<'MEH'
+@mod runtime
+
+@unsafe fn main() int64
+{
+	wide = coroMemMap(2048, true)
+	encoded = coroMemMap(4096, true)
+	if wide == uint64(0) or encoded == uint64(0) { ret 1 }
+	if windowsQueryHostPath(true, wide, 2) != 2 { ret 2 }
+	count = windowsQueryHostPath(true, wide, 1024)
+	if count <= 12 or count >= 1024 { ret 3 }
+	written = windowsPathUTF8(wide, int32(count), encoded, 4096)
+	if written <= 12 { ret 4 }
+	end = int64(written)
+	if rawLoadU64(encoded, end - 12) != uint64(0xaa9be92068a8c36d) or rawLoad32(encoded, end - 4) != 0x6578652e
+	{ ret 5 }
+	count = windowsQueryHostPath(false, wide, 1024)
+	if count < 3 or count >= 1024 or windowsPathUTF8(wide, int32(count), encoded, 4096) <= 0 { ret 6 }
+	_ = coroMemRelease(wide, 2048)
+	_ = coroMemRelease(encoded, 4096)
+	ret 73
+}
+MEH
+pure_build "$work/host-path" -o "$work/mèh 雪.exe"
+"$readobj" --coff-imports "$work/mèh 雪.exe" > "$work/host-path.txt"
+grep -Fq 'Symbol: GetModuleFileNameW' "$work/host-path.txt"
+grep -Fq 'Symbol: GetCurrentDirectoryW' "$work/host-path.txt"
+run_windows "$work/mèh 雪.exe"
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"
 printf '@mod os\n' > "$work/hosted/sdk/os/os.meh"
 cp "$stdlib/runtime/startup_windows_x86_64.meh" "$stdlib/runtime/coro_memory_windows_x86_64.meh" \
+	"$stdlib/runtime/windows_unicode_windows_x86_64.meh" \
 	"$stdlib/runtime/coro_memory_reserve.meh" \
 	"$stdlib/runtime/syscall_time.meh" "$stdlib/runtime/syscall_time_windows_x86_64.meh" "$stdlib/runtime/trace_clock.meh" \
 	"$work/hosted/sdk/runtime/"
