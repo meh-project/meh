@@ -26,10 +26,12 @@ def extract(source, name)
  result.join
 end
 {
- 'syscall_os' => %w[syscallNativeInt syscallClose syscallSignalProcess syscallProcessGroup syscallSetProcessGroup syscallSession syscallDescriptorSupported syscallDescriptorDupAtLeast syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec syscallPollOnce syscallPoll],
+ 'syscall_os' => %w[syscallNativeInt syscallSignalProcess syscallProcessGroup syscallSetProcessGroup syscallSession syscallPollOnce syscallPoll],
+ 'syscall_file_io' => %w[syscallClose],
+ 'syscall_descriptor_control' => %w[syscallDescriptorSupported syscallDescriptorDupAtLeast syscallDescriptorDupTo syscallDescriptorCloseOnExec syscallDescriptorSetCloseOnExec],
  'syscall_time' => %w[syscallTimeNs nano clock],
  'syscall_host' => %w[syscallHostForegroundGroup syscallHostSetForegroundGroup],
- 'process' => %w[processWaitRaw processWaitEvent processStatusTerminal processWaitTerminal processWait processExitStatus processCaptureWait],
+ 'process' => %w[processWaitSyscall processWaitRaw processWaitEvent processStatusTerminal processWaitTerminal processWait processExitStatus processCaptureWait],
  'alloc' => %w[allocEnsureLock]
 }.each do |file,names|
  source = File.read("#{stdlib}/runtime/#{file}.meh")
@@ -44,7 +46,7 @@ renames = {
  'syscallDescriptorLock'=>'policyLock', 'syscallDescriptorUnlock'=>'policyUnlock',
  'syscallPollOnce'=>'proofPollOnce', 'syscallPoll'=>'proofPoll', 'syscallTimeNs'=>'proofTimeNs',
  'nano'=>'proofNano', 'clock'=>'proofClock', 'runtimeMonotonic'=>'policyMono', 'sleep'=>'policySleep',
- 'processWaitRaw'=>'proofWaitRaw', 'processWaitEvent'=>'proofWaitEvent', 'processStatusTerminal'=>'proofTerminal',
+ 'processWaitSyscall'=>'proofWaitSyscall', 'processWaitRaw'=>'proofWaitRaw', 'processWaitEvent'=>'proofWaitEvent', 'processStatusTerminal'=>'proofTerminal',
  'processCaptureWait'=>'proofCaptureWait', 'syscallProcessAbort'=>'policyAbort', 'processWaitTerminal'=>'proofWaitTerminal', 'processWait'=>'proofWait', 'processExitStatus'=>'proofExitStatus',
  'allocEnsureLock'=>'proofEnsureLock', 'allocMap'=>'policyMap', 'allocLock'=>'policyAllocLock',
  'rawAlloc'=>'policyAlloc', 'rawFree'=>'policyFree', 'rawLoad32'=>'policyLoad32', 'rawLoad64'=>'policyLoad64',
