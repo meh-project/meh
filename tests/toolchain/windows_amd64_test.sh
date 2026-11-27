@@ -247,10 +247,16 @@ grep -Fq 'Symbol: GetModuleFileNameW' "$work/host-path.txt"
 grep -Fq 'Symbol: GetCurrentDirectoryW' "$work/host-path.txt"
 run_windows "$work/mèh 雪.exe"
 
-mkdir "$work/file-metadata"
+mkdir -p "$work/file-metadata/asm"
 printf 'source file\n' > "$work/file-metadata/mèh 雪.txt"
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_file_native_windows_x86_64.meh" > "$work/file-metadata/files.meh"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/file-metadata/"
+sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
+	"$stdlib/runtime/windows_descriptor_windows_x86_64.meh" > "$work/file-metadata/windows_descriptor_windows_x86_64.meh"
+cp "$stdlib/runtime/windows_file_io_windows_x86_64.meh" "$stdlib/runtime/console_output_windows_x86_64.meh" \
+	"$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/file-metadata/"
+cp "$stdlib/runtime/asm/windows_descriptor_x86_64.s" "$stdlib/runtime/asm/windows_file_io_x86_64.s" \
+	"$stdlib/runtime/asm/console_output_windows_x86_64.s" "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/file-metadata/asm/"
 cat > "$work/file-metadata/path.s" <<'ASM'
 .text
 .globl path_bytes
@@ -265,6 +271,37 @@ cat > "$work/file-metadata/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "path.s"
 extern fn path_bytes() uint64
+fn trapWrite(message:string) {}
+fn runtimeAbort() { runtimePlatformExit(134) }
+fn fixtureDescriptorAlloc(size:uint64) uint64 { ret coroMemMap(size, true) }
+fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDescriptorBytes) }
+
+@unsafe fn checkDescriptor(path:uint64, bytesAddress:uint64) int64
+{
+	access = windowsGenericRead | windowsGenericWrite
+	fd = windowsDescriptorOpenWide(path, access, WindowsFileOpenExisting)
+	if fd < 3 { ret 41 }
+	if windowsDescriptorOpenWide(path, access, windowsCreateNew) != -17 { ret 42 }
+	if windowsDescriptorRead(fd, bytesAddress, 12) != 12 or rawLoad8(bytesAddress, 0) != 115 { ret 43 }
+	if windowsDescriptorRead(fd, bytesAddress, 1) != 0 or windowsDescriptorSeek(fd, 0, 0) != 0 { ret 44 }
+	old = windowsDescriptorAcquire(fd)
+	if old == uint64(0) or windowsDescriptorClose(fd) != 0 { ret 45 }
+	if windowsDescriptorRead(fd, bytesAddress, 1) != -9 { ret 46 }
+	appendFd = windowsDescriptorOpenWide(path, windowsGenericRead | windowsAppendAccess, windowsOpenAlways)
+	if appendFd != fd { ret 47 }
+	if meh_windows_read_file(windowsDescriptorHandle(old), bytesAddress, 1) != 1 or
+		rawLoad8(bytesAddress, 0) != 115 { ret 48 }
+	if windowsDescriptorRelease(old) != 0 { ret 49 }
+	if windowsDescriptorSeek(appendFd, 0, 0) != 0 { ret 50 }
+	rawStore8(bytesAddress, 0, 33)
+	if windowsDescriptorWrite(appendFd, bytesAddress, 1) != 1 { ret 51 }
+	if windowsDescriptorFlush(appendFd) != 0 or windowsDescriptorClose(appendFd) != 0 { ret 52 }
+	fd = windowsDescriptorOpenWide(path, windowsGenericRead, WindowsFileOpenExisting)
+	if fd < 3 or windowsDescriptorSeek(fd, -1, 2) != 12 { ret 53 }
+	if windowsDescriptorRead(fd, bytesAddress, 1) != 1 or rawLoad8(bytesAddress, 0) != 33 { ret 54 }
+	if windowsDescriptorClose(fd) != 0 or windowsDescriptorClose(fd) != -9 { ret 55 }
+	ret 0
+}
 
 @unsafe fn main() int64
 {
@@ -299,6 +336,19 @@ extern fn path_bytes() uint64
 	{
 		if rawLoad64(identity, offset) != rawLoad64(second, offset) { ret 18 }
 	}
+	descriptorStatus = checkDescriptor(wide, page + 2048)
+	if descriptorStatus != 0 { ret descriptorStatus }
+	rawStore8(wide, 0, 46)
+	rawStore8(wide, 1, 0)
+	rawStore8(wide, 2, 0)
+	rawStore8(wide, 3, 0)
+	directoryFd = windowsDescriptorOpenWide(wide, windowsGenericRead, WindowsFileOpenExisting)
+	if directoryFd < 3 { ret 56 }
+	directory = windowsDescriptorAcquire(directoryFd)
+	if directory == uint64(0) { ret 57 }
+	if windowsFileReadMetadata(windowsDescriptorHandle(directory), info, true) != 0 or
+		(uint32(rawLoad32(info, 0)) & WindowsFileDirectory) == 0 { ret 58 }
+	if windowsDescriptorRelease(directory) != 0 or windowsDescriptorClose(directoryFd) != 0 { ret 59 }
 	rawStore8(wide, 0, 42)
 	rawStore8(wide, 1, 0)
 	rawStore8(wide, 2, 0)
@@ -323,6 +373,7 @@ pure_build "$work/file-metadata" -o "$work/file-metadata.exe"
 grep -Fq 'Symbol: CreateFileW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: GetFileInformationByHandle' "$work/file-metadata.txt"
 grep -Fq 'Symbol: FindFirstFileW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: SetFilePointerEx' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the

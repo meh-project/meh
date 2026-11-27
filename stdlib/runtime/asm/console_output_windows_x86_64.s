@@ -2,11 +2,35 @@
 .globl meh_windows_write
 .seh_proc meh_windows_write
 meh_windows_write:
+	subq $56, %rsp
+	.seh_stackalloc 56
+	.seh_endprologue
+	cmpq $2, %rcx
+	ja .Lstandard_bad_descriptor
+	movq %rdx, 32(%rsp)
+	movq %r8, 40(%rsp)
+	movl $-10, %eax
+	subl %ecx, %eax
+	movl %eax, %ecx
+	call GetStdHandle
+	movq %rax, %rcx
+	movq 32(%rsp), %rdx
+	movq 40(%rsp), %r8
+	callq meh_windows_write_handle
+	jmp .Lstandard_write_done
+.Lstandard_bad_descriptor:
+	movq $-9, %rax
+.Lstandard_write_done:
+	addq $56, %rsp
+	retq
+.seh_endproc
+
+.globl meh_windows_write_handle
+.seh_proc meh_windows_write_handle
+meh_windows_write_handle:
 	subq $1128, %rsp
 	.seh_stackalloc 1128
 	.seh_endprologue
-	cmpq $2, %rcx
-	ja meh_win_write_bad_handle
 	testq %r8, %r8
 	js meh_win_write_invalid
 	jz meh_win_write_empty
@@ -14,16 +38,11 @@ meh_windows_write:
 	jz meh_win_write_invalid
 	movq %rdx, 48(%rsp)
 	movq %r8, 56(%rsp)
-	movl $-10, %eax
-	subl %ecx, %eax
-	movl %eax, %ecx
-	call GetStdHandle
-	testq %rax, %rax
+	testq %rcx, %rcx
 	jz meh_win_write_bad_handle
-	cmpq $-1, %rax
+	cmpq $-1, %rcx
 	je meh_win_write_bad_handle
-	movq %rax, 64(%rsp)
-	movq %rax, %rcx
+	movq %rcx, 64(%rsp)
 	leaq 76(%rsp), %rdx
 	call GetConsoleMode
 	testl %eax, %eax

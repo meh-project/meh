@@ -26,8 +26,8 @@ body += %w[Appendfile Writefile writefileMode ReadfileBytes].map { |name| "\n" +
 names = {'File'=>'ProbeFile','Appendfile'=>'probeAppendfile','Writefile'=>'probeWritefile','writefileMode'=>'probeWritefileMode','ReadfileBytes'=>'probeReadfileBytes','Read'=>'fileRead','Write'=>'fileWrite','WriteStr'=>'fileWriteStr','Seek'=>'fileSeek','Flush'=>'fileFlush','Close'=>'fileClose','OpenFile'=>'fileOpen','SetLen'=>'fileSetLen'}
 names.merge!('FileInfo'=>'ProbeInfo','osDescriptorInfo'=>'fileDescriptorInfo','Base'=>'os.Base')
 File.write("#{out}/file.meh", rename(body,names))
-source = File.read("#{stdlib}/runtime/syscall_os.meh")
-parts = %w[syscallStringData syscallPathValid syscallOpenPath syscallOpenPrivatePath syscallOpenFlags syscallOpenFd syscallOpenPrivateFd syscallCreateExclusive syscallChmodPath syscallDescriptorSupported syscallDescriptorChdir syscallRemovePath syscallRemoveDirectoryPath syscallRenamePath syscallMkdirPath syscallSymlinkPath syscallExecutableAccess syscallNativeInt syscallListData syscallListLength syscallRead syscallWrite syscallWriteStr]
+source = %w[syscall_os syscall_descriptor_open syscall_file_io].map { |file| File.read("#{stdlib}/runtime/#{file}.meh") }.join("\n")
+parts = %w[syscallStringData syscallPathValid syscallOpenPath syscallOpenPrivatePath syscallOpenFlags syscallOpenFd syscallOpenPrivateFd syscallCreateExclusive syscallChmodPath syscallDescriptorSupported syscallDescriptorChdir syscallRemovePath syscallRemoveDirectoryPath syscallRenamePath syscallMkdirPath syscallSymlinkPath syscallExecutableAccess syscallNativeInt syscallListData syscallListLength syscallRead syscallWrite syscallWriteStr syscallWriteFrom]
 names = parts.to_h { |name| [name, 'proof' + name[0].upcase + name[1..]] }
 names.merge!('syscall'=>'pathSyscall','syscallError'=>'pathError','rawLoadPtr'=>'pathLoadPtr','rawLoad64'=>'nilProofLoad','syscallDescriptorLock'=>'pathLock','syscallDescriptorUnlock'=>'pathUnlock','syscallClose'=>'pathClose')
 File.write("#{out}/paths.meh", lifted(rename(parts.map { |name| function(source,name) }.join("\n"),names)))

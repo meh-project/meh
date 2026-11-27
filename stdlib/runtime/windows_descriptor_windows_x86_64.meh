@@ -1,0 +1,130 @@
+@mod runtime
+@asm windows/amd64 "asm/windows_descriptor_x86_64.s"
+
+extern fn meh_windows_descriptor_table() uint64
+extern fn GetStdHandle(kind:uint32) uint64
+
+// The static table stores an SRW lock, the sorted entry chain and the
+// standard-descriptor close mask. Each installed entry owns a reference.
+const windowsDescriptorHeadOffset:int64 = 8
+const windowsDescriptorClosedOffset:int64 = 16
+const windowsDescriptorNumberOffset:int64 = 8
+const windowsDescriptorHandleOffset:int64 = 16
+const windowsDescriptorRefsOffset:int64 = 24
+const windowsDescriptorBytes:uint64 = 32
+
+fn windowsDescriptorLink(table:uint64, fd:int64) uint64
+{
+	link = table + uint64(windowsDescriptorHeadOffset)
+	for
+	{
+		entry = rawLoadPtr(link, 0)
+		if entry == uint64(0) or rawLoad64(entry, windowsDescriptorNumberOffset) >= fd { ret link }
+		link = entry
+	}
+}
+
+fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64) uint64
+{
+	entry = rawAlloc(windowsDescriptorBytes)
+	rawStorePtr(entry, 0, rawLoadPtr(link, 0))
+	rawStore64(entry, windowsDescriptorNumberOffset, fd)
+	rawStorePtr(entry, windowsDescriptorHandleOffset, handle)
+	rawStore64(entry, windowsDescriptorRefsOffset, 1)
+	rawStorePtr(link, 0, entry)
+	ret entry
+}
+
+fn windowsDescriptorAt(table:uint64, link:uint64, fd:int64) uint64
+{
+	entry = rawLoadPtr(link, 0)
+	if entry != uint64(0) and rawLoad64(entry, windowsDescriptorNumberOffset) == fd { ret entry }
+	if fd > 2 or (rawLoad64(table, windowsDescriptorClosedOffset) & (int64(1) << fd)) != 0 { ret 0 }
+	handle = GetStdHandle(uint32(0xfffffff6 - fd))
+	if handle == uint64(0) or handle == WindowsInvalidFileHandle { ret 0 }
+	ret windowsDescriptorInsert(link, fd, handle)
+}
+
+// Adopts a new noninheritable native handle when a descriptor is available.
+// On failure the caller still owns the handle.
+fn windowsDescriptorInstall(handle:uint64) int64
+{
+	if handle == uint64(0) or handle == WindowsInvalidFileHandle { ret -9 }
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	fd:int64 = 3
+	link = windowsDescriptorLink(table, fd)
+	for
+	{
+		entry = rawLoadPtr(link, 0)
+		if entry == uint64(0) or rawLoad64(entry, windowsDescriptorNumberOffset) != fd { break }
+		fd += 1
+		link = entry
+	}
+	if fd > 2147483647
+	{
+		meh_sched_queue_unlock(table)
+		ret -24
+	}
+	_ = windowsDescriptorInsert(link, fd, handle)
+	meh_sched_queue_unlock(table)
+	ret fd
+}
+
+// A borrow holds the exact file object across a concurrent close and reuse
+// of its descriptor number. Blocking Win32 I/O runs outside the table lock.
+fn windowsDescriptorAcquire(fd:int64) uint64
+{
+	if fd < 0 or fd > 2147483647 { ret 0 }
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	entry = windowsDescriptorAt(table, windowsDescriptorLink(table, fd), fd)
+	if entry != uint64(0)
+	{
+		rawStore64(entry, windowsDescriptorRefsOffset, rawLoad64(entry, windowsDescriptorRefsOffset) + 1)
+	}
+	meh_sched_queue_unlock(table)
+	ret entry
+}
+
+fn windowsDescriptorHandle(entry:uint64) uint64
+{
+	ret rawLoadPtr(entry, windowsDescriptorHandleOffset)
+}
+
+fn windowsDescriptorRelease(entry:uint64) int64
+{
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	left = rawLoad64(entry, windowsDescriptorRefsOffset) - 1
+	rawStore64(entry, windowsDescriptorRefsOffset, left)
+	meh_sched_queue_unlock(table)
+	if left != 0 { ret 0 }
+	closed = CloseHandle(windowsDescriptorHandle(entry))
+	result:int64 = 0
+	if closed == 0 { result = -windowsFileErrno(GetLastError()) }
+	rawFree(entry)
+	ret result
+}
+
+fn windowsDescriptorClose(fd:int64) int64
+{
+	if fd < 0 or fd > 2147483647 { ret -9 }
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	link = windowsDescriptorLink(table, fd)
+	entry = windowsDescriptorAt(table, link, fd)
+	if entry == uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		ret -9
+	}
+	rawStorePtr(link, 0, rawLoadPtr(entry, 0))
+	if fd <= 2
+	{
+		rawStore64(table, windowsDescriptorClosedOffset,
+			rawLoad64(table, windowsDescriptorClosedOffset) | (int64(1) << fd))
+	}
+	meh_sched_queue_unlock(table)
+	ret windowsDescriptorRelease(entry)
+}
