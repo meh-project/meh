@@ -29,8 +29,8 @@ imports are deprecated and scheduled for removal.
 | Ennui and freestanding ARM64 and AMD64 | Ennui uses native POOKA/ENCL output by default. Runtime-free ARM64 and AMD64 kernels use native code generation. |
 
 Linux, macOS and FreeBSD are the primary native platforms. NetBSD and OpenBSD
-are best effort. Windows and embedded devices
-remain future wishes. Practical WASM execution/embedding is a goal.
+are best effort. Windows AMD64 support is planned for v0.81.0. Embedded devices
+and practical WASM execution and embedding remain goals.
 
 ## Build and install
 

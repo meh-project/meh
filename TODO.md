@@ -15,6 +15,23 @@ ARM64.
   Advanced SIMD widening, permutation and interleaved loads emitted by the
   auto-vectorised Ennui network shim.
 
+## v0.81.0 Windows AMD64
+
+- Emit native PE/COFF objects, executables and DLLs. Implement relocations,
+  imports and exports in Meh's own assembler and linker.
+- Implement the Microsoft x64 ABI, including argument and result passing,
+  register preservation, stack alignment, shadow space and structured
+  exception unwinding.
+- Port runtime threading, synchronisation and virtual memory to Windows.
+  Integrate coroutine scheduling and stack management with those primitives.
+- Implement native Windows filesystem, networking and process APIs in the
+  standard library. Support Unicode paths and Windows-specific behaviour.
+- Add Windows AMD64 cross-compilation from macOS and Linux, then bootstrap
+  and self-host the compiler on Windows.
+- Add release acceptance runners for native Windows and CrossOver. Exercise
+  linked executables, DLL loading and calls, and runtime and standard-library
+  fixtures in both environments.
+
 ## v0.82.0 or later Cortex-A53 acceptance
 
 - Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Verify instruction

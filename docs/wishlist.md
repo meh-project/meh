@@ -27,8 +27,6 @@ tracks the committed release targets and outstanding work.
   cross-target behaviour before adding translations beyond the current
   Clang-style arguments. Preserve independent `--cc`/`--cxx` and `CC`/`CXX`
   selection, compatible wrappers and lazy tool resolution.
-- **Explore Windows hosted builds:** validate application linking and execution
-  with a matching SDK.
 - **Extend Mach-O weak-symbol parity:** cover weak-symbol subtraction and weak
   TLS against Apple reference outputs.
 
