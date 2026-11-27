@@ -266,7 +266,7 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 for provider in windows_process_spawn windows_process_pipes windows_process_environment; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
-for provider in windows_host_info windows_console_state windows_winsock windows_process_control windows_descriptor_poll; do
+for provider in windows_host_info windows_console_state windows_winsock windows_process_control windows_descriptor_poll windows_file_links; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
 sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
@@ -274,6 +274,7 @@ sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/ra
 cp "$stdlib/runtime/host_path_queries_windows_x86_64.meh" "$stdlib/runtime/windows_unicode_windows_x86_64.meh" "$work/file-metadata/"
 cp "$root/tests/toolchain/fixtures/windows_host_info.meh" "$work/file-metadata/"
 cp "$root/tests/toolchain/fixtures/windows_socket.meh" "$stdlib/runtime/net_layout_windows_x86_64.meh" "$work/file-metadata/"
+cp "$root/tests/toolchain/fixtures/windows_links.meh" "$work/file-metadata/"
 cp "$stdlib/runtime/process_memory_windows_x86_64.meh" "$work/file-metadata/"
 {
 	printf '@mod runtime\n'
@@ -486,6 +487,8 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	code = GetLastError()
 	if FindClose(find) == 0 or !found or code != WindowsNoMoreFiles { ret 12 }
 	if windowsFileWidePath(source, 12, wide, count) != count { ret 19 }
+	linkStatus = checkWindowsLinks(wide)
+	if linkStatus != 0 { ret linkStatus }
 	mutationStatus = checkMutation(wide, page + 2304)
 	if mutationStatus != 0 { ret mutationStatus }
 	launchStatus = checkLaunch(page + 3072)
@@ -536,6 +539,9 @@ grep -Fq 'Symbol: ProcessIdToSessionId' "$work/file-metadata.txt"
 grep -Fq 'Symbol: OpenProcess' "$work/file-metadata.txt"
 grep -Fq 'Symbol: WSAPoll' "$work/file-metadata.txt"
 grep -Fq 'Symbol: NtQueryInformationFile' "$work/file-metadata.txt"
+grep -Fq 'Symbol: CreateSymbolicLinkW' "$work/file-metadata.txt"
+grep -Fq 'Symbol: DeviceIoControl' "$work/file-metadata.txt"
+grep -Fq 'Symbol: GetTempPathW' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
 
 # Exercise the hosted PE link and startup independently of the rest of the
