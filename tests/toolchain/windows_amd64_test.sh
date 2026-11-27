@@ -426,6 +426,72 @@ long long consume(void)
 C
 	build "$work/data-consumer" --cc "$clang" --sysroot "$work/sdk" -o "$work/data-consumer.exe"
 	run_windows "$work/data-consumer.exe"
+
+	cat > "$work/base.c" <<'C'
+#pragma comment(linker, "/EXPORT:base_ordinal=base_value,@17,NONAME")
+__declspec(dllexport) int base_value(void) { return 30; }
+C
+	cat > "$work/directives.c" <<'C'
+#pragma comment(linker, "/EXPORT:renamed=local_value,@23,NONAME")
+#pragma comment(linker, "/EXPORT:hidden=local_value,PRIVATE")
+#pragma comment(linker, "/EXPORT:forwarded=base.base_value")
+#pragma comment(linker, "/EXPORT:ordinal_forward=base.#17")
+#pragma comment(linker, "/INCLUDE:archive_value")
+#pragma detect_mismatch("Mode", "Stable value")
+__declspec(dllexport) int shared_value = 3;
+int local_value(void) { return 10; }
+C
+	cat > "$work/extra.c" <<'C'
+#pragma detect_mismatch("Mode", "Stable value")
+__declspec(dllexport) int archive_value(void) { return 0; }
+C
+	for source in base directives extra; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$work/$source.c" -o "$work/$source.obj"
+	done
+	ar_tool=$(sh "$root/scripts/llvm-tool.sh" llvm-ar)
+	"$ar_tool" rcs "$work/extra.lib" "$work/extra.obj"
+	"$mld" --pe --dll -o "$work/base.dll" "$work/base.obj"
+	"$mld" --pe --dll --export 'explicit_alias=local_value,@31' -o "$work/directives.dll" "$work/directives.obj" "$work/extra.lib"
+	"$readobj" --coff-exports "$work/directives.dll" > "$work/directives.txt"
+	grep -Fq 'Ordinal: 23' "$work/directives.txt"
+	if grep -Fq 'Name: renamed' "$work/directives.txt"; then exit 1; fi
+	grep -Fq 'Name: hidden' "$work/directives.txt"
+	grep -Fq 'Name: archive_value' "$work/directives.txt"
+	grep -Fq 'Name: explicit_alias' "$work/directives.txt"
+	"$readobj" --file-headers "$work/directives.lib" > "$work/directives-lib.txt"
+	if grep -Fq '__imp_hidden' "$work/directives-lib.txt"; then exit 1; fi
+
+	mkdir "$work/directive-consumer"
+	cp "$work/directives.lib" "$work/directive-consumer/"
+	cat > "$work/directive-consumer/main.meh" <<'MEH'
+@link windows directives
+@impl c consume "consume.c"
+extern fn consume() int64
+fn main() int64 { ret consume() }
+MEH
+	cat > "$work/directive-consumer/consume.c" <<'C'
+int renamed(void), forwarded(void), ordinal_forward(void), archive_value(void);
+__declspec(dllimport) extern int shared_value;
+long long consume(void)
+{
+	return renamed() + forwarded() + ordinal_forward() + archive_value() + shared_value;
+}
+C
+	build "$work/directive-consumer" --cc "$clang" --sysroot "$work/sdk" -o "$work/directive-consumer.exe"
+	run_windows "$work/directive-consumer.exe"
+
+	printf '#pragma detect_mismatch("Mode", "Different value")\n' > "$work/mismatch.c"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/mismatch.c" -o "$work/mismatch.obj"
+	cp "$work/directives.dll" "$work/previous.dll"
+	cp "$work/directives.lib" "$work/previous.lib"
+	if "$mld" --pe --dll -o "$work/directives.dll" "$work/directives.obj" "$work/extra.lib" "$work/mismatch.obj" > "$work/mismatch.log" 2>&1; then
+		printf 'Conflicting object directives unexpectedly linked\n' >&2
+		exit 1
+	fi
+	grep -Fq 'conflicting linker directives for Mode' "$work/mismatch.log"
+	cmp "$work/previous.dll" "$work/directives.dll"
+	cmp "$work/previous.lib" "$work/directives.lib"
+
 	printf 'invalid object' > "$work/bad.obj"
 	cp "$work/linked.exe" "$work/previous.exe"
 	if "$mld" --pe --entry entry -o "$work/linked.exe" "$work/entry.obj" "$work/bad.obj"; then

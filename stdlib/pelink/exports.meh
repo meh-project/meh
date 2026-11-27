@@ -3,35 +3,131 @@
 @inc sort
 @inc strings
 
+class exportEntry
+{
+	name:string
+	target:string
+	ordinal:int64
+	byOrdinal:bool
+	data:bool
+	privateImport:bool
+	address:location
+	forward:string
+}
+
 class exportTable
 {
 	section:imageSection
-	names:[]string
-	addresses:[]location
+	entries:[]exportEntry
+	named:int64
+	lastOrdinal:int64
+}
+
+fn parseExport(specification:string) exportEntry, error
+{
+	parts = strings.Split(specification, ",")
+	out = new exportEntry
+	out.name = parts[0]; out.target = out.name
+	at = strings.IndexOf(out.name, "=")
+	if at >= 0 { out.target = out.name[at + 1:]; out.name = out.name[:at] }
+	if out.name == "" or out.target == "" or strings.IndexOf(specification, "\x00") >= 0
+	{ ret nil, linkError("invalid export: " + specification) }
+	for i = 1; i < len(parts); i += 1
+	{
+		flag = strings.ToUpper(parts[i])
+		if strings.HasPrefix(flag, "@") and out.ordinal == 0
+		{
+			if len(flag) < 2 or len(flag) > 6 { ret nil, linkError("invalid export ordinal: " + flag) }
+			for j = 1; j < len(flag); j += 1
+			{ if flag[j] < 48 or flag[j] > 57 { ret nil, linkError("invalid export ordinal: " + flag) } }
+			ordinal, ok = parseInt(flag[1:])
+			if !ok or ordinal <= 0 or ordinal > 65535 { ret nil, linkError("invalid export ordinal: " + flag) }
+			out.ordinal = ordinal
+		}
+		else if flag == "NONAME" and !out.byOrdinal { out.byOrdinal = true }
+		else if flag == "DATA" and !out.data { out.data = true }
+		else if flag == "PRIVATE" and !out.privateImport { out.privateImport = true }
+		else { ret nil, linkError("invalid or repeated export attribute: " + flag) }
+	}
+	if out.byOrdinal and out.ordinal == 0 { ret nil, linkError("NONAME requires an explicit export ordinal") }
+	ret out, nil
+}
+
+fn exportForward(entry:exportEntry) bool
+{
+	// An explicit alias without a native definition may reference a DLL export.
+	at = strings.IndexOf(entry.target, ".")
+	if entry.name == entry.target or at <= 0 or at == len(entry.target) - 1 { ret false }
+	for c = entry.target[:at]
+	{
+		if (c < 48 or c > 57) and (c < 65 or c > 90) and (c < 97 or c > 122) and c != 45 and c != 95 { ret false }
+	}
+	name = entry.target[at + 1:]
+	if name[0] != 35 { ret true }
+	if len(name) < 2 or len(name) > 6 { ret false }
+	for i = 1; i < len(name); i += 1 { if name[i] < 48 or name[i] > 57 { ret false } }
+	value, ok = parseInt(name[1:])
+	ret ok and value > 0 and value <= 65535
 }
 
 extend class linkState
 {
+	fn registerExport(specification:string, directive:bool) error
+	{
+		entry, e = parseExport(specification); if e != nil { ret e }
+		old = self.exports[entry.name]
+		if old != nil
+		{
+			if directive and old.target == entry.target and old.ordinal == entry.ordinal and old.byOrdinal == entry.byOrdinal and
+				old.data == entry.data and old.privateImport == entry.privateImport { ret nil }
+			ret linkError("conflicting or duplicate export: " + entry.name)
+		}
+		if len(self.exports) >= 65535 { ret linkError("too many exports") }
+		self.exports[entry.name] = entry
+		self.require(entry.target)
+		ret nil
+	}
+
 	fn planExports(options:Options) exportTable, error
 	{
-		if len(options.exports) == 0 { ret nil, nil }
-		if options.dll == "" or len(options.exports) > 65535 or strings.IndexOf(options.dll, "\x00") >= 0 { ret nil, linkError("invalid DLL export options") }
-		table = new exportTable
-		table.names = new([]string); table.addresses = new([]location)
-		for name = options.exports { append(table.names, name) }
-		sort.Sort(table.names)
-		size = 40 + len(table.names) * 10 + len(options.dll) + 1
-		previous = ""
-		for name = table.names
+		if len(self.exports) == 0 { ret nil, nil }
+		if options.dll == "" or strings.IndexOf(options.dll, "\x00") >= 0
+		{ ret nil, linkError("invalid DLL export options") }
+		table = new exportTable; table.entries = new([]exportEntry)
+		names = new([]string); used = new(map[int64]bool)
+		for name, entry = self.exports
 		{
-			if name == "" or name == previous or strings.IndexOf(name, "\x00") >= 0 { ret nil, linkError("invalid or duplicate export: " + name) }
-			d = self.globals[name]
-			if d == nil { ret nil, linkError("undefined export: " + name) }
-			at = self.resolve(name)
-			if at == nil or at.section == nil or at.offset >= at.section.size { ret nil, linkError("invalid export address: " + name) }
-			append(table.addresses, at)
-			size += len(name) + 1; previous = name
+			append(names, name)
+			if entry.ordinal == 0 { continue }
+			if used[entry.ordinal] { ret nil, linkError("duplicate export ordinal: " + entry.ordinal.str()) }
+			used[entry.ordinal] = true
 		}
+		sort.Sort(names)
+		size = 40 + len(options.dll) + 1
+		nextOrdinal:int64 = 1
+		for name = names
+		{
+			entry = self.exports[name]
+			if entry.ordinal == 0
+			{
+				for used[nextOrdinal] { nextOrdinal += 1 }
+				entry.ordinal = nextOrdinal; nextOrdinal += 1
+			}
+			if entry.ordinal > table.lastOrdinal { table.lastOrdinal = entry.ordinal }
+			if self.globals[entry.target] != nil
+			{
+				at = self.resolve(entry.target)
+				if at == nil or at.section == nil or at.offset >= at.section.size
+				{ ret nil, linkError("invalid export address: " + entry.target) }
+				entry.address = at
+				if (at.section.flags & object.COFFExecute) == 0 { entry.data = true }
+			}
+			else if exportForward(entry) { entry.forward = entry.target; size += len(entry.forward) + 1 }
+			else { ret nil, linkError("undefined export: " + entry.target) }
+			if !entry.byOrdinal { table.named += 1; size += len(name) + 7 }
+			append(table.entries, entry)
+		}
+		size += table.lastOrdinal * 4
 		if size > maxImage { ret nil, linkError("export table exceeds size limit") }
 		s = self.section(".edata", object.COFFRead | object.COFFInitialised)
 		s.size = size; s.data = bytes(size); table.section = s
@@ -42,19 +138,30 @@ extend class linkState
 	fn writeExports(table:exportTable, options:Options)
 	{
 		if table == nil { ret }
-		s = table.section; count = len(table.names)
-		functions = 40; names = functions + count * 4; ordinals = names + count * 4
-		at = ordinals + count * 2
+		s = table.section
+		functions = 40; names = functions + table.lastOrdinal * 4; ordinals = names + table.named * 4
+		at = ordinals + table.named * 2
 		put(s.data, 12, 4, s.rva + at)
-		put(s.data, 16, 4, 1); put(s.data, 20, 4, count); put(s.data, 24, 4, count)
-		put(s.data, 28, 4, s.rva + functions); put(s.data, 32, 4, s.rva + names); put(s.data, 36, 4, s.rva + ordinals)
+		put(s.data, 16, 4, 1); put(s.data, 20, 4, table.lastOrdinal); put(s.data, 24, 4, table.named)
+		put(s.data, 28, 4, s.rva + functions)
+		if table.named != 0
+		{ put(s.data, 32, 4, s.rva + names); put(s.data, 36, 4, s.rva + ordinals) }
 		copy(s.data, at, strbytes(options.dll)); at += len(options.dll) + 1
-		for index, name = table.names
+		i:int64 = 0
+		for entry = table.entries
 		{
-			put(s.data, functions + index * 4, 4, table.addresses[index].rva())
-			put(s.data, names + index * 4, 4, s.rva + at)
-			put(s.data, ordinals + index * 2, 2, index)
-			copy(s.data, at, strbytes(name)); at += len(name) + 1
+			index = entry.ordinal - 1
+			if entry.forward != ""
+			{
+				put(s.data, functions + index * 4, 4, s.rva + at)
+				copy(s.data, at, strbytes(entry.forward)); at += len(entry.forward) + 1
+			}
+			else { put(s.data, functions + index * 4, 4, entry.address.rva()) }
+			if entry.byOrdinal { continue }
+			put(s.data, names + i * 4, 4, s.rva + at)
+			put(s.data, ordinals + i * 2, 2, index)
+			copy(s.data, at, strbytes(entry.name)); at += len(entry.name) + 1
+			i += 1
 		}
 	}
 }

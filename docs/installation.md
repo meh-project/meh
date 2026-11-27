@@ -280,6 +280,9 @@ floating-point arguments, including stack arguments. Mixed C/C++ inputs use
 `--cc` or `--cxx` and require an explicit Windows SDK `--sysroot`. Use
 `mld --pe --help` to link COFF objects and libraries directly. The import
 library produced by `mld --pe --dll` supports both function and data exports.
+Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
+The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
+from COFF objects and supports forwarded exports.
 
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
