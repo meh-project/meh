@@ -341,7 +341,8 @@ sed 's/^fn /@unsafe fn /' "$stdlib/runtime/coro_ready_windows_x86_64.meh" > "$wo
 printf '@mod runtime\n' > "$work/sync/layout.meh"
 sed -n '/^const WindowsFibreWorkerBytes:/p; /^const windowsFibreOwnerOffset:/p' \
 	"$stdlib/runtime/coro_fibre_windows_x86_64.meh" >> "$work/sync/layout.meh"
-sed -n '/^const CoroDescriptorScheduleNextOffset:/p' "$stdlib/runtime/coro_exec.meh" >> "$work/sync/layout.meh"
+sed -n '/^const CoroDescriptorScheduleNextOffset:/p; /^const CoroDescriptorFromSlabOffset:/p; /^const CoroDescriptorStateOffset:/p; /^const CoroStateDone:/p' \
+	"$stdlib/runtime/coro_exec.meh" >> "$work/sync/layout.meh"
 cat > "$work/sync/main.meh" <<'MEH'
 @mod runtime
 extern fn ExitProcess(code:uint32)
@@ -350,7 +351,10 @@ fn runtimeAbort() { ExitProcess(134) }
 mut marker:int64 = 70
 mut freshReady:uint64 = 0
 mut programDone:bool = false
+mut activeOwner:uint64 = 0
 fn coroProgramIsDone() bool { ret programDone }
+fn windowsFibreOnRoot(owner:uint64) bool { ret owner == activeOwner }
+@unsafe fn coroStateSet(coro:uint64, state:int64) { rawStore32(coro, CoroDescriptorStateOffset, state) }
 fn schedWorkerDequeue(sched:uint64) uint64
 {
 	item = freshReady
@@ -362,11 +366,11 @@ fn schedWorkerDequeue(sched:uint64) uint64
 {
 	owner = coroMemMap(4096, true)
 	if owner == uint(0) { ret 11 }
-	other = owner + 64
-	first = other + 64
-	second = first + 64
-	fresh = second + 64
-	exec = fresh + 64
+	other = owner + 128
+	first = other + 128
+	second = first + 128
+	fresh = second + 128
+	exec = fresh + 128
 	rawStorePtr(first, 0, exec)
 	rawStorePtr(second, 0, exec)
 	rawStorePtr(exec, windowsFibreOwnerOffset, owner)
@@ -384,10 +388,17 @@ fn schedWorkerDequeue(sched:uint64) uint64
 	if coroWorkerTakeReady(0, owner, false) != second { ret 18 }
 	if coroWorkerTakeReady(0, owner, false) != uint(0) { ret 19 }
 	if rawLoadPtr(owner, windowsReadyTailOffset) != uint(0) { ret 20 }
+	activeOwner = owner
+	if coroDeferOwnedRecycle(first) { ret 21 }
+	activeOwner = other
+	if !coroDeferOwnedRecycle(first) { ret 22 }
+	if !coroIsOwnedRecycle(first) or rawLoad32(first, CoroDescriptorStateOffset) != CoroStateDone { ret 23 }
+	if coroWorkerTakeReady(0, other, false) != uint(0) { ret 24 }
+	if coroWorkerTakeReady(0, owner, false) != first { ret 25 }
 	programDone = true
 	rawStorePtr(exec, windowsFibreOwnerOffset, 1)
-	if !coroRouteOwnedReady(first) { ret 21 }
-	if coroMemRelease(owner, 4096) != 0 { ret 22 }
+	if !coroRouteOwnedReady(first) { ret 26 }
+	if coroMemRelease(owner, 4096) != 0 { ret 27 }
 	ret 0
 }
 
@@ -491,14 +502,34 @@ run_windows "$work/thread.exe"
 
 mkdir -p "$work/fibre/asm"
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/coro_fibre_windows_x86_64.meh" > "$work/fibre/coro_fibre_windows_x86_64.meh"
+sed -e 's/^fn /@unsafe fn /' -e '/^[[:space:]]*trapWrite(/d' \
+	"$stdlib/runtime/coro_stack_lifecycle_windows_x86_64.meh" > "$work/fibre/coro_stack_lifecycle_windows_x86_64.meh"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/fibre/"
+sed '/^[[:space:]]*trapWrite(/d' "$stdlib/runtime/scheduler_sync_windows_x86_64.meh" > "$work/fibre/scheduler_sync_windows_x86_64.meh"
 cp "$stdlib/runtime/asm/coro_fibre_windows_x86_64.s" "$work/fibre/asm/"
+cp "$stdlib/runtime/asm/scheduler_sync_windows_x86_64.s" "$work/fibre/asm/"
+printf '@mod runtime\n' > "$work/fibre/layout.meh"
+sed -n '/^const windowsReady.*Offset:/p' "$stdlib/runtime/coro_ready_windows_x86_64.meh" >> "$work/fibre/layout.meh"
 cat > "$work/fibre/entries.s" <<'ASM'
 .text
 .globl test_fibre_address
 test_fibre_address:
 	leaq run_fibre(%rip), %rax
 	retq
+.globl meh_windows_coro_start_address
+meh_windows_coro_start_address:
+	leaq run_coro_fibre(%rip), %rax
+	retq
+.seh_proc run_coro_fibre
+run_coro_fibre:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	movq 8(%rdi), %rax
+	movq (%rax), %rcx
+	callq SwitchToFiber
+	ud2
+.seh_endproc
 .seh_proc run_fibre
 run_fibre:
 	subq $40, %rsp
@@ -525,6 +556,48 @@ cat > "$work/fibre/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "entries.s"
 extern fn test_fibre_address() uint64
+extern fn ExitProcess(code:uint32)
+fn runtimeAbort() { ExitProcess(134) }
+const coroStackReservation:int64 = 1048576
+const coroInitialStack:int64 = 65536
+mut programDone:bool = false
+fn coroProgramIsDone() bool { ret programDone }
+fn coroExecAcquire(worker:uint64) uint64 { ret coroMemMap(uint(CoroExecSize), true) }
+@unsafe fn meh_memzero_bytes(address:uint64, count:uint64)
+{
+	for i = uint(0); i < count; i += 8 { rawStore64(address, int(i), 0) }
+}
+
+@unsafe fn checkShutdown() int64
+{
+	owner = coroMemMap(4096, true)
+	if owner == uint(0) { ret 31 }
+	first = owner + 128
+	second = first + 128
+	firstExec = second + 128
+	secondExec = firstExec + 256
+	rawStorePtr(first, 0, firstExec)
+	rawStorePtr(second, 0, secondExec)
+	rawStorePtr(first, 8, owner)
+	rawStorePtr(second, 8, owner)
+	coroWorkerStackEnter(owner)
+	if !coroWorkerSchedulerEnter() { ret 32 }
+	coroPrepareWorkerStack(0, first, owner)
+	coroPrepareWorkerStack(0, second, owner)
+	if rawLoad64(owner, windowsFibreChildrenOffset) != 2 { ret 33 }
+	if !windowsFibreResume(owner, firstExec) or !windowsFibreResume(owner, secondExec) { ret 39 }
+	coroReleaseStack(firstExec, 0)
+	if rawLoad64(owner, windowsFibreChildrenOffset) != 1 { ret 34 }
+	programDone = true
+	coroWorkerSchedulerLeave()
+	if coroWorkerSchedulerEnter() { ret 35 }
+	coroWorkerStackLeave(owner)
+	if IsThreadAFiber() != 0 or rawLoad64(owner, windowsFibreChildrenOffset) != 0 { ret 36 }
+	if rawLoadPtr(secondExec, windowsFibreHandleOffset) != uint(0) or
+		rawLoadPtr(owner, windowsWorkerFibreListOffset) != uint(0) { ret 37 }
+	if coroMemRelease(owner, 4096) != 0 { ret 38 }
+	ret 0
+}
 
 @unsafe fn main() int64
 {
@@ -551,6 +624,8 @@ extern fn test_fibre_address() uint64
 	if !windowsFibreResume(worker, fibre) or !windowsFibreDelete(worker, fibre) { ret 13 }
 	if !windowsFibreWorkerLeave(worker) or IsThreadAFiber() != 0 { ret 14 }
 	if coroMemRelease(worker, 256) != 0 { ret 15 }
+	shutdownStatus = checkShutdown()
+	if shutdownStatus != 0 { ret shutdownStatus }
 	ret 73
 }
 MEH

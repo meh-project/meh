@@ -11,8 +11,15 @@ const CoroExecUsableOffset:int64 = CoroContextSize + 32
 const CoroExecGuardOffset:int64 = CoroContextSize + 40
 const CoroExecScrubOffset:int64 = CoroContextSize + 48
 const CoroExecRootsOffset:int64 = CoroContextSize + 56
-const CoroExecSize:int64 = CoroContextSize + 64
+const windowsExecOwnerNextOffset:int64 = CoroExecRootsOffset + 8
+const windowsExecOwnerPreviousOffset:int64 = windowsExecOwnerNextOffset + 8
+const CoroExecSize:int64 = windowsExecOwnerPreviousOffset + 8
 const CoroSlabStride:int64 = 200
+const windowsWorkerFibreListOffset:int64 = windowsReadyPreferOwnedOffset + 8
+
+// Protected by the scheduler mutex. Once main has completed, late starters
+// attach and detach without running scheduler work.
+mut windowsRunningSchedulers:int64 = 0
 
 extern fn meh_windows_coro_start_address() uint64
 
@@ -22,7 +29,25 @@ fn windowsCoroContextFailure()
 	runtimeAbort()
 }
 
-fn coroWorkerContextBytes() uint64 { ret uint(windowsReadyPreferOwnedOffset + 8) }
+fn coroWorkerContextBytes() uint64 { ret uint(windowsWorkerFibreListOffset + 8) }
+
+fn coroWorkerSchedulerEnter() bool
+{
+	meh_sched_lock()
+	entered = !coroProgramIsDone()
+	if entered { windowsRunningSchedulers += 1 }
+	meh_sched_unlock()
+	ret entered
+}
+
+fn coroWorkerSchedulerLeave()
+{
+	meh_sched_lock()
+	windowsRunningSchedulers -= 1
+	if windowsRunningSchedulers == 0 { meh_sched_broadcast() }
+	for windowsRunningSchedulers != 0 { meh_sched_cond_wait() }
+	meh_sched_unlock()
+}
 
 fn coroWorkerStackEnter(context:uint64)
 {
@@ -32,6 +57,14 @@ fn coroWorkerStackEnter(context:uint64)
 
 fn coroWorkerStackLeave(context:uint64)
 {
+	// All scheduler loops have stopped. No other worker can still be using
+	// captures or transfer storage on one of these suspended fibre stacks.
+	for
+	{
+		exec = rawLoadPtr(context, windowsWorkerFibreListOffset)
+		if exec == uint(0) { break }
+		coroReleaseStack(exec, 0)
+	}
 	if !windowsFibreWorkerLeave(context) { windowsCoroContextFailure() }
 }
 
@@ -50,6 +83,11 @@ fn coroPrepareWorkerStack(worker:uint64, coro:uint64, context:uint64)
 	{
 		windowsCoroContextFailure()
 	}
+	next = rawLoadPtr(context, windowsWorkerFibreListOffset)
+	rawStorePtr(exec, windowsExecOwnerNextOffset, next)
+	rawStorePtr(exec, windowsExecOwnerPreviousOffset, 0)
+	if next != uint(0) { rawStorePtr(next, windowsExecOwnerPreviousOffset, exec) }
+	rawStorePtr(context, windowsWorkerFibreListOffset, exec)
 	rawStore32(exec, CoroExecStartedOffset, 1)
 }
 
@@ -57,7 +95,15 @@ fn coroReleaseStack(exec:uint64, arenaWorker:uint64)
 {
 	if exec == uint(0) or rawLoad32(exec, CoroExecStartedOffset) == 0 { ret }
 	owner = rawLoadPtr(exec, windowsFibreOwnerOffset)
-	if !windowsFibreDelete(owner, exec) { windowsCoroContextFailure() }
+	if !windowsFibreOnRoot(owner) { windowsCoroContextFailure(); ret }
+	next = rawLoadPtr(exec, windowsExecOwnerNextOffset)
+	previous = rawLoadPtr(exec, windowsExecOwnerPreviousOffset)
+	if previous == uint(0) { rawStorePtr(owner, windowsWorkerFibreListOffset, next) }
+	else { rawStorePtr(previous, windowsExecOwnerNextOffset, next) }
+	if next != uint(0) { rawStorePtr(next, windowsExecOwnerPreviousOffset, previous) }
+	rawStorePtr(exec, windowsExecOwnerNextOffset, 0)
+	rawStorePtr(exec, windowsExecOwnerPreviousOffset, 0)
 	rawStore32(exec, CoroExecStartedOffset, 0)
+	if !windowsFibreDelete(owner, exec) { windowsCoroContextFailure() }
 	rawStorePtr(exec, CoroExecRootsOffset, 0)
 }
