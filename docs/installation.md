@@ -56,7 +56,8 @@ The packaged tools resolve them relative to `bin/`. The matching runtime-only
 installer supports `MEH_PREFIX`.
 The linker reads the loader, startup objects and libraries from the native
 installation or `--sysroot`. For a cross build, pass a matching sysroot
-and an explicit `-linux-gnu` or `-linux-musl` triple. Implicit native targets
+and an explicit `-linux-gnu` or `-linux-musl` triple; dynamic ELF cross-builds
+without `--sysroot` use synthetic startup and shared-library stubs. Implicit native targets
 use the compiler executable's ELF interpreter to select libc.
 Linux scalar programmes built with `--runtime none` can emit a self-contained
 ELF executable directly on ARM64 and AMD64, including initialised globals and

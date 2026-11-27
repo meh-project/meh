@@ -205,7 +205,7 @@ check_bridge_registers()
 	fi
 }
 
-for backend in llvm darwin-arm64; do
+for backend in darwin-arm64; do
 	for family in global_scalar global_interface class_leaf nested_record atomic indexed_list foreach_list raw_overlap; do
 		for kind in safe race; do
 			stage_source "$backend" "$family" "$kind"

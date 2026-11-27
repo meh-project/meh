@@ -22,8 +22,8 @@ imports are deprecated and scheduled for removal.
 | Target | Current support |
 | --- | --- |
 | macOS ARM64 and x86_64 | Native code generation by default. Hosted builds use the macOS SDK. |
-| Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Hosted cross-builds require a matching sysroot. |
-| FreeBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Cross-builds use the matching FreeBSD 15.1 sysroot. |
+| Linux ARM64 and x86_64 | Native code generation by default with glibc and musl support. Dynamic ELF cross-builds support sysroot-free synthetic stubs; static or C cross-builds use a matching sysroot. |
+| FreeBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Dynamic ELF cross-builds support sysroot-free synthetic stubs; static or C cross-builds use a matching FreeBSD 15.1 sysroot. |
 | NetBSD ARM64 and x86_64 | Native code generation and hosted ELF linking with shared Meh libraries. Hosted cross-builds use a NetBSD 11.1 sysroot. |
 | WASI | Experimental IR emission. Hosted support is deferred until after v1.0.0. |
 | Ennui and freestanding ARM64 and AMD64 | Ennui uses native POOKA/ENCL output by default. Runtime-free ARM64 and AMD64 kernels use native code generation. |
