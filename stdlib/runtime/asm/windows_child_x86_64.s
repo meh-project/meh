@@ -6,6 +6,7 @@ meh_windows_child_table:
 
 .data
 .p2align 3
-# SRW lock, list head, and exit-code scratch protected by the lock.
+# SRW lock, list head, exit-code scratch, and job-accounting scratch.
 windows_child_table:
 	.quad 0, 0, 0
+	.zero 48

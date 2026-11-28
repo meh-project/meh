@@ -322,8 +322,11 @@ free to enforce a smaller descriptor table.
 On Windows, `SpawnConfiguredGroup` with group zero creates a console process
 group. `ProcessGroup` reports the group for leaders created by the runtime
 until they are reaped. `SignalGroup` delivers `SIGBREAK` to members sharing
-the caller's console. Windows assigns membership at creation. A child can
-start a group or inherit its parent's group.
+the caller's console. For groups it creates, Meh uses a Windows job object.
+`SignalGroup` with `SIGTERM` or `SIGKILL` terminates the job and its
+descendants, including after the leader is reaped. Signal zero probes
+whether the job still contains live processes. Windows assigns console
+group membership at creation.
 
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:

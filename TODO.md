@@ -13,8 +13,7 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Implement group-wide termination for Windows child groups and define
-  Windows session creation for `os`.
+- Define and implement Windows session creation for `os`.
 
 ### Later Windows work
 

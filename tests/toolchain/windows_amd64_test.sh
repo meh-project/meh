@@ -341,7 +341,7 @@ sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_process_command_windows_x86_6
 	> "$work/file-metadata/windows_process_command_windows_x86_64.meh"
 sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
 	"$stdlib/runtime/windows_process_child_windows_x86_64.meh" > "$work/file-metadata/windows_process_child_windows_x86_64.meh"
-for provider in windows_process_spawn windows_process_pipes windows_process_environment windows_inherited_descriptors; do
+for provider in windows_process_spawn windows_process_pipes windows_process_environment windows_inherited_descriptors windows_process_job; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
 for provider in windows_host_info windows_console_state windows_winsock windows_process_control windows_descriptor_poll windows_file_links windows_console_signal; do
@@ -651,8 +651,13 @@ cp "$root/tests/toolchain/fixtures/windows_process/group.meh" "$work/process-gro
 	--runtime full --static-runtime --static-stdlib -o "$work/process-group/group.exe"
 "$readobj" --coff-imports "$work/process-group/group.exe" > "$work/process-group/imports.txt"
 grep -Fq 'Symbol: GenerateConsoleCtrlEvent' "$work/process-group/imports.txt"
+grep -Fq 'Symbol: AssignProcessToJobObject' "$work/process-group/imports.txt"
+grep -Fq 'Symbol: TerminateJobObject' "$work/process-group/imports.txt"
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	(cd "$work/process-group" && run_windows "$work/process-group/group.exe" ./group.exe)
+	for scenario in tree orphan; do
+		(cd "$work/process-group" && run_windows "$work/process-group/group.exe" ./group.exe "$scenario")
+	done
 	if [ -t 0 ] && [ -t 1 ]; then
 		(cd "$work/process-group" && run_windows "$work/process-group/group.exe" ./group.exe signal)
 	fi
