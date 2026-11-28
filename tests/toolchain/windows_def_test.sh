@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=$1
+stdlib=$2
+mld=$3
+work=$4
+readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
+ar=$(sh "$root/scripts/llvm-tool.sh" llvm-ar)
+clang=${5:-$(command -v clang)}
+
+mkdir -p "$work/sdk" "$work/project"
+cd "$work"
+cat > definitions.c <<'C'
+int implementation(void) { return 73; }
+int shared_value = 17;
+C
+printf 'int cppImplementation() { return 73; }\n' > native.cpp
+"$clang" --target=x86_64-pc-windows-msvc -c definitions.c -o definitions.obj
+"$clang" --target=x86_64-pc-windows-msvc -c native.cpp -o native.obj
+"$ar" rcs definitions.lib definitions.obj native.obj
+cat > exports.def <<'DEF'
+; The import name is independent of the output filename.
+LIBRARY "api contract"
+EXPORTS DefOrdinal = ?cppImplementation@@YAHXZ @ 7 NONAME
+	Shared = shared_value DATA
+	Forward = KERNEL32.GetCurrentProcessId @9
+EXPORTS
+	Hidden = implementation @10 PRIVATE
+	"DATA" = implementation @11
+DEF
+{ printf '\357\273\277'; awk '{ printf "%s\r\n", $0 }' exports.def; } > exports.txt
+"$mld" --pe --dll --def exports.txt --implib api.lib -o standalone.dll definitions.lib
+"$readobj" --coff-exports standalone.dll > standalone.txt
+grep -Fq 'Ordinal: 7' standalone.txt
+grep -Fq 'Name: Hidden' standalone.txt
+grep -Fq 'Name: DATA' standalone.txt
+grep -Fq 'ForwardedTo: KERNEL32.GetCurrentProcessId' standalone.txt
+if grep -Fq 'Name: DefOrdinal' standalone.txt; then exit 1; fi
+"$readobj" --file-headers api.lib > imports.txt
+grep -Fq 'File: api contract.dll' imports.txt
+grep -Fq 'Name type: ordinal' imports.txt
+grep -Fq 'Symbol: __imp_Shared' imports.txt
+if grep -Eq 'Symbol: (__imp_)?Hidden$' imports.txt; then exit 1; fi
+
+cp exports.def definitions.obj native.obj project/
+cat > project/main.meh <<'MEH'
+fn Keep() int64 { ret 1 }
+MEH
+cat > project/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/definition")
+	dll = p.SharedLibrary("compiled")
+	dll.Source("main.meh")
+	dll.LinkFlags("release", "exports.def definitions.obj native.obj")
+	mehk.AddProject(p)
+}
+MEHK
+build_project() (
+	cd project
+	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o "$work/project/compiled.dll"
+)
+build_project
+"$readobj" --coff-exports project/compiled.dll > compiled.txt
+grep -Fq 'Name: Hidden' compiled.txt
+grep -Fq 'Name: compiled.Keep' compiled.txt
+for suffix in dll lib h; do mv "project/compiled.$suffix" "original.$suffix"; done
+build_project > warm.log 2>&1
+grep -Fq 'up to date (cached)' warm.log
+for suffix in dll lib h; do cmp "project/compiled.$suffix" "original.$suffix"; done
+
+cp "$root/tests/toolchain/fixtures/windows_definition/client.c" client.c
+cat > main.meh <<'MEH'
+@link windows api
+@impl c verify_definition "client.c"
+extern fn verify_definition() int32
+fn main() int64 { ret int64(verify_definition()) }
+MEH
+"$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none \
+	--cc "$clang" --sysroot "$work/sdk" -o probe.exe
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	for dll in standalone.dll project/compiled.dll; do
+		cp "$dll" "api contract.dll"
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$work/probe.exe" || result=$?
+		if [ "$result" -ne 73 ]; then
+			printf 'DLL definition fixture %s returned %s (expected 73)\n' "$dll" "$result" >&2
+			exit 1
+		fi
+	done
+fi
+
+sed 's/@9$/@14/' project/exports.def > project/revised.def
+mv project/revised.def project/exports.def
+build_project > changed.log 2>&1
+if grep -Fq 'up to date (cached)' changed.log; then exit 1; fi
+"$readobj" --coff-exports project/compiled.dll > changed.txt
+awk '/Ordinal: 14/{getline; if ($0 ~ /Name: Forward/) found=1} END{exit !found}' changed.txt
+
+printf 'EXPORTS\n  Broken=implementation NONAME\n' > malformed.def
+if "$mld" --pe --dll -o malformed.dll definitions.obj malformed.def > malformed.log 2>&1; then exit 1; fi
+grep -Fq 'malformed.def:2: NONAME requires an explicit export ordinal' malformed.log
+test ! -e malformed.dll

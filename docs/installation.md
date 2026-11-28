@@ -291,6 +291,12 @@ from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
 
+For a DLL with an export list in a module-definition file, use
+`mld --pe --dll --def exports.def` or include the `.def` path in the Meh
+shared library's `LinkFlags`. The file supports an optional `LIBRARY`
+name for the import library and `EXPORTS` entries with aliases, ordinals,
+forwarders, `NONAME`, `DATA` and `PRIVATE`.
+
 To embed Windows resources in an executable or DLL, pass one or more
 compiled `.res` files to `mld --pe` or list them in the Meh target's
 `LinkFlags`. Resources with distinct type, name and language combinations
