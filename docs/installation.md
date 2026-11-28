@@ -298,8 +298,10 @@ mehc build mehc --target windows/amd64 --runtime full --static-runtime --static-
 
 The compiler executable contains the runtime and library code it uses.
 Compiling other programmes also requires the standard-library source tree.
-Keep the matching installed `stdlib` directory beside the `bin` directory
-containing `mehc.exe`, or select a matching checkout explicitly.
+For automatic discovery, put `mehc.exe` in `bin` and keep the matching
+installed `stdlib` directory beside `bin`. The installed tree includes
+`manifest.json` in each module. When using the sources from a Git checkout,
+point `--stdlib` at that checkout's `stdlib` directory.
 
 ```powershell
 & 'C:\Tools\mehc.exe' build .\main.meh --stdlib 'C:\Source\meh\stdlib'
