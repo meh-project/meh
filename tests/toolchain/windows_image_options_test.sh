@@ -44,8 +44,13 @@ HEAPSIZE 0x300000,0x3000
 EXPORTS
 	${dll}_value = check_layout
 DEF
-	"$mld" --pe --dll --def "$dll.def" -o "$dll.dll" addresses.obj
+	if [ "$dll" = first ]; then set -- --profile-symbols; else set --; fi
+	"$mld" --pe --dll "$@" --def "$dll.def" -o "$dll.dll" addresses.obj
 done
+"$readobj" --symbols first.dll > first.symbols
+grep -Fxq '    Name: check_layout' first.symbols
+"$readobj" --file-headers second.dll > second.txt
+grep -Fxq '  SymbolCount: 0' second.txt
 "$readobj" --file-headers --coff-basereloc first.dll > dll.txt
 for field in 'ImageBase: 0x10000000' 'MajorImageVersion: 5' 'MinorImageVersion: 7' \
 	'SizeOfStackReserve: 2097152' 'SizeOfStackCommit: 8192' \
@@ -66,10 +71,11 @@ cat > probe/main.meh <<'MEH'
 @link windows first second
 extern fn first_value() int32
 extern fn second_value() int32
+fn profiledPrivateFunction() int64 { ret int64(second_value()) }
 fn main() int64
 {
 	if first_value() != 73 { ret 1 }
-	ret int64(second_value())
+	ret profiledPrivateFunction()
 }
 MEH
 cat > probe/mehkfile <<'MEHK'
@@ -85,7 +91,7 @@ fn targets()
 MEHK
 (
 	cd probe
-	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o "$work/probe.exe"
+	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none --profile-symbols -o "$work/probe.exe"
 )
 "$readobj" --file-headers probe.exe > exe.txt
 for field in 'ImageBase: 0x140050000' 'MajorImageVersion: 6' 'MinorImageVersion: 0' \
@@ -94,6 +100,15 @@ for field in 'ImageBase: 0x140050000' 'MajorImageVersion: 6' 'MinorImageVersion:
 do
 	grep -Fq "$field" exe.txt
 done
+nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm)
+address=$("$nm" --format=posix probe.exe | awk '$1 ~ /(^|\.)profiledPrivateFunction$/ { print $3; exit }')
+test -n "$address"
+relative=$(printf '%x' "$((0x$address - 0x140050000))")
+printf 'MEHPROFILE 3\nsamples 1\ndropped 0\nimage 0 0x140050000 %s\nsample 0:%s\n' \
+	'Z:\copied profile\Probe.exe' "$relative" > windows.profile
+bash "$root/scripts/profile-report.sh" windows.profile "$work/probe.exe" > profile.txt
+grep -Fq 'profiledPrivateFunction' profile.txt
+grep -Fxq 'unresolved addresses: 0' profile.txt
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	result=0
 	"$WINDOWS_AMD64_RUNNER" "$work/probe.exe" || result=$?
@@ -166,7 +181,7 @@ mkdir -p checksum/option checksum/directive
 cd checksum
 printf '#pragma comment(linker, "/release")\n' > directive.c
 "$clang" --target=x86_64-pc-windows-msvc -c directive.c -o directive.obj
-"$mld" --pe --dll --checksum --export check_layout -o option/check.dll ../addresses.obj --def ../first.def
+"$mld" --pe --dll --checksum --profile-symbols --export check_layout -o option/check.dll ../addresses.obj --def ../first.def
 "$mld" --pe --dll --export check_layout -o directive/check.dll ../addresses.obj directive.obj --def ../first.def
 checksummed() {
 	pe_offset=$(od -An -tu4 -j 60 -N 4 "$1")
