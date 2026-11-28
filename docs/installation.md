@@ -321,6 +321,8 @@ member if needed. The standalone linker takes `--include symbol`.
 Use `/ALTERNATENAME:name=fallback` to resolve a symbol through a fallback
 after searching for a definition of the original name. The standalone
 linker takes `--alternate-name name=fallback`.
+Use `/MERGE:from=to` to combine output sections. The standalone linker
+takes `--merge from=to`.
 Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
 to name a library searched before object-file defaults, and
 `/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit

@@ -323,16 +323,17 @@ zero_tail:
 	.zero 8192
 .section .drectve,"yn"
 .ascii " /merge:.CRT=.interim /merge:.interim=.rdata /merge:.pdata=.rdata"
-.ascii " /merge:.edata=.rdata /merge:.rename=.renamed /merge:.text=.code /merge:.idata=.imports "
+.ascii " /merge:.edata=.rdata /merge:.idata=.imports "
 .ascii " /merge:.bss=.data "
 ASM
 	"$clang" --target=x86_64-pc-windows-msvc -c merge.s -o merge.obj
 	printf 'LIBRARY ntdll.dll\nEXPORTS\n RtlLookupFunctionEntry\n' > unwind.def
 	"$(dirname "$readobj")/llvm-dlltool" -m i386:x86-64 -d unwind.def -l unwind.lib
-	"$mld" --pe --dll --export check_merge -o merge.dll merge.obj unwind.lib
+	"$mld" --pe --dll --export check_merge --merge .rename=.renamed --merge .text=.code -o merge.dll merge.obj unwind.lib
 	"$readobj" --sections --file-headers --unwind --coff-exports --coff-basereloc merge.dll > image.txt
 	grep -Fq 'Name: .renamed ' image.txt
 	grep -Fq 'Name: .code ' image.txt
+	awk '/Name: \.renamed / { section = 1 } section && /Characteristics/ { found = ($3 == "(0x40000040)"); section = 0 } END { exit !found }' image.txt
 	awk '/Name: \.data / { data = 1 } data && /VirtualSize:/ { virtual = $2 } data && /RawDataSize:/ { raw = $2; data = 0 } END { exit !(virtual == "0x3000" && raw == 512) }' image.txt
 	grep -Fq 'Name: check_merge' image.txt
 	grep -Fq 'Type: DIR64' image.txt
@@ -355,14 +356,16 @@ fn targets()
 	p = mehk.Project("win/merge")
 	b = p.Binary("direct")
 	b.Source("main.meh")
-	b.LinkFlags("release", "../merge.obj ../unwind.lib")
+	b.LinkFlags("release", "../merge.obj ../unwind.lib /MERGE:.rename=.renamed -merge:.text=.code")
 	mehk.AddProject(p)
 }
 MEHK
 	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none --profile-symbols -o direct.exe)
-	"$readobj" --file-headers --symbols direct/direct.exe > executable.txt
+	"$readobj" --file-headers --sections --symbols direct/direct.exe > executable.txt
 	grep -Fq 'Name: check_merge' executable.txt
 	grep -Fq 'Section: .code ' executable.txt
+	grep -Fq 'Name: .renamed ' executable.txt
+	if grep -Eq 'Name: \.(text|rename) ' executable.txt; then exit 1; fi
 	grep -Eq 'ExceptionTableSize: 0x[1-9A-Fa-f]' executable.txt
 	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 		for image in client.exe direct/direct.exe; do
@@ -371,11 +374,11 @@ MEHK
 			test "$result" -eq 73
 		done
 	fi
-	printf '.section .drectve,"yn"\n.ascii " /merge:.rdata=.interim "\n' > cycle.s
-	"$clang" --target=x86_64-pc-windows-msvc -c cycle.s -o cycle.obj
-	if "$mld" --pe --dll -o invalid.dll merge.obj cycle.obj unwind.lib > invalid.log 2>&1; then exit 1; fi
+	if "$mld" --pe --dll --merge .rdata=.interim -o invalid.dll merge.obj unwind.lib > invalid.log 2>&1; then exit 1; fi
 	grep -Fq 'cyclic MERGE directive' invalid.log
 	test ! -e invalid.dll
+	if "$mld" --pe --dll --merge .text= -o invalid.dll merge.obj unwind.lib > syntax.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid MERGE directive' syntax.log
 	"$mld" --pe --dll --section .data,RWS --export check_merge -o shared.dll merge.obj unwind.lib
 	"$readobj" --sections shared.dll > shared.txt
 	awk '/Name: \.bss / { bss = 1 } bss && /Characteristics/ { found = ($3 == "(0xC0000080)"); bss = 0 } END { exit !found }' shared.txt
