@@ -35,6 +35,16 @@ cmp "$work/input.enbu.signed" "$work/optimised.enbu"
 "$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" "$work/input.enbu.pub"
 "$work/check" check-compressed "$work/optimised.enbu"
 test "$(wc -c < "$work/optimised.enbu")" -lt "$(wc -c < "$work/input.enbu.signed")"
+cp "$work/optimised.enbu" "$work/resource.enbu"
+if "$work/enbu" compress-resource "$work/resource.enbu" icon "$work/resource.enbu" > "$work/resource-no-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/resource-no-key.log"
+cmp "$work/optimised.enbu" "$work/resource.enbu"
+if "$work/enbu" compress-resource "$work/input.enbu.exact" icon "$work/resource.enbu" > "$work/resource-exact.log" 2>&1; then exit 1; fi
+grep -Fq 'does not permit resource representation changes' "$work/resource-exact.log"
+cmp "$work/optimised.enbu" "$work/resource.enbu"
+"$work/enbu" compress-resource "$work/resource.enbu" icon "$work/resource.enbu" "$work/input.enbu.pub"
+"$work/check" check-compressed-resource "$work/resource.enbu"
+test "$(wc -c < "$work/resource.enbu")" -lt "$(wc -c < "$work/optimised.enbu")"
 cp "$work/input.enbu.projection" "$work/installed.enbu"
 if "$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target wrong-abi "$work/input.enbu.pub" \
 	> "$work/incompatible.log" 2>&1; then exit 1; fi
