@@ -46,22 +46,36 @@ second_long_value:
 ASM
 "$clang" --target=x86_64-pc-windows-msvc -c addresses.s -o addresses.obj
 for dll in first second; do
+	base="BASE = 0x10000000"
+	if [ "$dll" = second ]; then base=""; fi
 	cat > "$dll.def" <<DEF
-LIBRARY $dll BASE = 0x10000000
+LIBRARY $dll $base
 VERSION 5.7
 STACKSIZE 0x200000 , 0x2000
 HEAPSIZE 0x300000,0x3000
 EXPORTS
 	${dll}_value = check_layout
 DEF
-	if [ "$dll" = first ]; then set -- --profile-symbols; else set --; fi
-	"$mld" --pe --dll "$@" --def "$dll.def" -o "$dll.dll" addresses.obj
+	if [ "$dll" = first ]; then set -- --profile-symbols --base 0x20000000
+	else set -- --base 0x10000000,1; fi
+	"$mld" --pe --dll "$@" --def "$dll.def" -o "$dll.dll" addresses.obj > "$dll.log" 2>&1
 done
+grep -Fq 'exceeds the BASE size 1' second.log
+"$readobj" --file-headers second.dll | grep -Fq 'ImageBase: 0x10000000'
+if "$mld" --pe --dll --base 0x10000001 -o bad-base.dll addresses.obj > bad-base.log 2>&1; then exit 1; fi
+grep -Fq 'image base must be a non-negative multiple of 64 KiB' bad-base.log
+printf '.bss\n.zero 131072\n' > extent.s
+"$clang" --target=x86_64-pc-windows-msvc -c extent.s -o extent.obj
+"$mld" --pe --dll -o default-base.dll extent.obj
+"$readobj" --file-headers default-base.dll | grep -Fq 'ImageBase: 0x180000000'
+if "$mld" --pe --dll --base 0x7FFFFFFFFFFF0000 -o bad-base.dll extent.obj > bad-base.log 2>&1; then exit 1; fi
+grep -Fq 'PE virtual address range overflows' bad-base.log
 "$readobj" --symbols first.dll > first.symbols
 grep -Fxq '    Name: check_layout' first.symbols
 "$readobj" --file-headers second.dll > second.txt
 grep -Fxq '  SymbolCount: 0' second.txt
 "$readobj" --file-headers --coff-basereloc --sections first.dll > dll.txt
+grep -Fq 'IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE' dll.txt
 test "$(grep -c '^    Name: \.long_pa ' dll.txt)" -eq 2
 for field in 'ImageBase: 0x10000000' 'MajorImageVersion: 5' 'MinorImageVersion: 7' \
 	'SizeOfStackReserve: 2097152' 'SizeOfStackCommit: 8192' \
@@ -73,7 +87,7 @@ done
 mkdir probe
 cp first.lib second.lib probe/
 cat > probe/executable.def <<'DEF'
-NAME probe BASE=0x140050000
+NAME probe
 VERSION 6
 STACKSIZE 0x400000
 HEAPSIZE 0x500000
@@ -96,7 +110,7 @@ fn targets()
 	p = mehk.Project("win/image-options")
 	probe = p.Binary("probe")
 	probe.Source("main.meh")
-	probe.LinkFlags("release", "executable.def /ReLeAsE /StAcK:0x200000,0x6000 /HeAp:0x300000,0x5000")
+	probe.LinkFlags("release", "executable.def /ReLeAsE /BaSe:0x140050000 /StAcK:0x200000,0x6000 /HeAp:0x300000,0x5000")
 	mehk.AddProject(p)
 }
 MEHK
