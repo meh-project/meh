@@ -317,6 +317,74 @@ MEHK
 	if "$mld" --pe --dll -o invalid.dll merge.obj cycle.obj unwind.lib > invalid.log 2>&1; then exit 1; fi
 	grep -Fq 'cyclic MERGE directive' invalid.log
 	test ! -e invalid.dll
+	"$mld" --pe --dll --section .data,RWS --export check_merge -o shared.dll merge.obj unwind.lib
+	"$readobj" --sections shared.dll > shared.txt
+	awk '/Name: \.bss / { bss = 1 } bss && /Characteristics/ { found = ($3 == "(0xC0000080)"); bss = 0 } END { exit !found }' shared.txt
+)
+
+mkdir "$work/section-options"
+(
+	cd "$work/section-options"
+	cat > state.s <<'ASM'
+.text
+.globl write_state
+write_state:
+	movl $73, state_value(%rip)
+	movl state_value(%rip), %eax
+	retq
+.section .original,"dr"
+.p2align 2
+state_value:
+	.long 0
+.section .cache,"dr"
+	.long 17
+.section .drectve,"yn"
+.ascii " /merge:.original=.state /section:.state,rW,ALIGN=0x10000 /section:.cache,!k!p "
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c state.s -o state.obj
+	"$mld" --pe --dll --section .text,ER --export write_state -o state.dll state.obj
+	"$readobj" --sections state.dll > sections.txt
+	awk '/Name: \.state / { state = 1 } state && /Characteristics/ { found = ($3 == "(0xC0000040)"); state = 0 } END { exit !found }' sections.txt
+	awk '/Name: \.cache / { cache = 1 } cache && /Characteristics/ { found = ($3 == "(0x4C000040)"); cache = 0 } END { exit !found }' sections.txt
+	address=$(awk '/Name: \.state / { state = 1 } state && /VirtualAddress:/ { print $2; exit }' sections.txt)
+	test -n "$address"
+	test "$((address % 65536))" -eq 0
+	mkdir client direct
+	cp state.lib client/
+	cat > client/main.meh <<'MEH'
+@link windows state
+extern fn write_state() int32
+fn main() int64 { ret int64(write_state()) }
+MEH
+	(cd client && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../client.exe)
+	sed '/^@link /d' client/main.meh > direct/main.meh
+	cat > direct/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/section-options")
+	b = p.Binary("direct")
+	b.Source("main.meh")
+	b.LinkFlags("release", "../state.obj /SeCtIoN:.text,ER")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o direct.exe)
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for image in client.exe direct/direct.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+	for invalid in '.state,R,ALIGN=3' '.state,R!' '.state,UNKNOWN'; do
+		if "$mld" --pe --dll --section "$invalid" -o invalid.dll state.obj > invalid.log 2>&1; then exit 1; fi
+		grep -Fq 'invalid SECTION' invalid.log
+		test ! -e invalid.dll
+	done
+	if "$mld" --pe --entry write_state --section .text,R -o invalid.exe state.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'entry is not executable: write_state' invalid.log
+	test ! -e invalid.exe
 )
 
 mkdir stack
