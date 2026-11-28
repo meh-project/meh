@@ -48,6 +48,9 @@ Code generation defaults to native on macOS, Linux, FreeBSD and NetBSD for
 ARM64 and AMD64, and on ARM64 Ennui.
 Hosted native builds on Linux, FreeBSD and NetBSD ARM64 and AMD64 assemble assets
 and link PIE executables and shared libraries in process by default.
+With `--debug-info`, the hosted ELF linker keeps DWARF in file-only
+sections and resolves source locations from both Meh and linked native
+objects, including zlib-compressed debug sections in static archives.
 Linux release archives and runtime bundles use musl. Install the matching
 musl loader at `/lib/ld-musl-aarch64.so.1` for ARM64 or
 `/lib/ld-musl-x86_64.so.1` for AMD64.
