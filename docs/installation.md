@@ -275,6 +275,12 @@ For a Windows AMD64 console executable, run
 mehc build main.meh --target windows/amd64 --runtime none -o main.exe
 ```
 
+For a GUI executable, set `LinkFlags("release", "/SUBSYSTEM:WINDOWS")`
+on its project target. The Windows loader uses the GUI subsystem and
+Meh still starts at the programme's ordinary `main`. To set a subsystem
+version, use a value such as `/SUBSYSTEM:WINDOWS,6.2`. Standalone links
+can use `mld --pe --subsystem windows --entry entry`.
+
 Meh assembles and links pure Windows cross-builds in process. The same target
 supports declarative static `.lib` archives and `.dll` outputs with companion
 import libraries. Win64 scalar C calls and exports support mixed integer and
