@@ -642,6 +642,87 @@ C
 	fi
 )
 
+mkdir "$work/rebasing"
+(
+	cd "$work/rebasing"
+	cat > address.s <<'ASM'
+.text
+.globl read_pointer
+read_pointer:
+	movq pointer(%rip), %rax
+	movl (%rax), %eax
+	retq
+.data
+value:
+	.long 73
+.section .rdata,"dr"
+.p2align 3
+pointer:
+	.quad value
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c address.s -o address.obj
+	"$mld" --pe --dll --export read_pointer -o default.dll address.obj
+	"$mld" --pe --dll --export read_pointer --base 0x26000000 --fixed yes --manifest no \
+		--merge .rdata=.edata --merge .data=.edata -o fixed.dll address.obj
+	"$mld" --pe --dll --export read_pointer --dynamic-base no -o preferred.dll address.obj
+	"$mld" --pe --dll --export read_pointer --high-entropy-va no -o low-entropy.dll address.obj
+	for image in default fixed preferred low-entropy; do
+		"$readobj" --file-headers --sections --coff-basereloc "$image.dll" > "$image.txt"
+	done
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE' default.txt
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA' default.txt
+	grep -Fq 'Type: DIR64' default.txt
+	grep -Fq 'IMAGE_FILE_RELOCS_STRIPPED' fixed.txt
+	grep -Fq 'BaseRelocationTableSize: 0x0' fixed.txt
+	if grep -Eq 'DYNAMIC_BASE|Name: \.reloc |Type: DIR64' fixed.txt; then exit 1; fi
+	awk '/Name: \.[^ ]+ / { section = $2 } END { exit !(section == ".edata") }' fixed.txt
+	grep -Fq 'Type: DIR64' preferred.txt
+	if grep -Eq 'DYNAMIC_BASE|RELOCS_STRIPPED' preferred.txt; then exit 1; fi
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE' low-entropy.txt
+	if grep -Fq 'HIGH_ENTROPY_VA' low-entropy.txt; then exit 1; fi
+	if "$mld" --pe --dll --fixed yes --dynamic-base yes -o invalid.dll address.obj > conflict.log 2>&1; then exit 1; fi
+	grep -Fq 'FIXED cannot be used with DYNAMICBASE' conflict.log
+	if "$mld" --pe --dll --fixed maybe -o invalid.dll address.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid FIXED value' invalid.log
+	test ! -e invalid.dll
+
+	mkdir direct client
+	cat > direct/main.meh <<'MEH'
+extern fn read_pointer() int32
+fn main() int64 { ret int64(read_pointer()) }
+MEH
+	cat > direct/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/fixed-address")
+	b = p.Binary("direct")
+	b.Source("main.meh")
+	b.LinkFlags("release", "../address.obj /Merge:.rdata=.data /BASE:0x27000000 /FiXeD /HighEntropyVA:no")
+	b.LinkFlags("movable", "../address.obj /Merge:.rdata=.data /FIXED /FIXED:NO /DYNAMICBASE:NO")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o direct.exe)
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none --profile movable -o movable.exe)
+	"$readobj" --file-headers --coff-basereloc direct/direct.exe > direct.txt
+	"$readobj" --file-headers --coff-basereloc direct/movable.exe > movable.txt
+	grep -Fq 'IMAGE_FILE_RELOCS_STRIPPED' direct.txt
+	if grep -Eq 'DYNAMIC_BASE|HIGH_ENTROPY_VA' direct.txt; then exit 1; fi
+	grep -Fq 'Type: DIR64' movable.txt
+	if grep -Eq 'DYNAMIC_BASE|RELOCS_STRIPPED' movable.txt; then exit 1; fi
+	cp fixed.lib fixed.dll client/
+	{ printf '@link windows fixed\n'; cat direct/main.meh; } > client/main.meh
+	(cd client && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe)
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for image in direct/direct.exe direct/movable.exe client/client.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+)
+
 mkdir -p checksum/option checksum/directive
 cd checksum
 printf '#pragma comment(linker, "/release")\n' > directive.c
