@@ -27,6 +27,16 @@ make_library 'sdk path/chosen.lib' 73
 make_library 'sdk path/fallback.lib' 74
 make_library explicit.lib 75
 make_library env/chosen.lib 76
+cat > plugin.c <<'C'
+const char RegisterPlugin[] = "Meh Windows plugin registration";
+C
+cat > unused.c <<'C'
+int missing_dependency(void);
+int unrelated(void) { return missing_dependency(); }
+C
+"$clang" --target=x86_64-pc-windows-msvc -c plugin.c -o plugin.obj
+"$clang" --target=x86_64-pc-windows-msvc -c unused.c -o unused.obj
+"$llvm_bin/llvm-ar" rcs 'sdk path/plugin.lib' plugin.obj unused.obj
 printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
 "$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
 
@@ -39,6 +49,12 @@ link --default-library chosen explicit.lib -o precedence.exe
 link --no-default-libraries --default-library missing explicit.lib -o explicit.exe
 if link --no-default-libraries --default-library chosen -o unresolved.exe > unresolved.log 2>&1; then exit 1; fi
 grep -Fq 'undefined or discarded symbol value' unresolved.log
+link --default-library plugin -o no-registration.exe
+link --default-library plugin --include RegisterPlugin -o registered.exe
+if grep -aqF 'Meh Windows plugin registration' no-registration.exe; then exit 1; fi
+grep -aqF 'Meh Windows plugin registration' registered.exe
+if link --default-library plugin --include registerPlugin -o bad-symbol.exe > bad-symbol.log 2>&1; then exit 1; fi
+grep -Fq 'undefined included symbol: registerPlugin' bad-symbol.log
 
 printf 'fn main() int64 { ret 0 }\n' > project/main.meh
 project() {
@@ -71,9 +87,20 @@ project '/DEFAULTLIB:chosen /NODEFAULTLIB:Chosen.LIB'
 build_project project-excluded
 project '/NODEFAULTLIB /DEFAULTLIB:missing ../explicit.lib'
 build_project project-explicit
+project '/DEFAULTLIB:plugin -include:RegisterPlugin /INCLUDE:RegisterPlugin'
+build_project project-registered
+grep -aqF 'Meh Windows plugin registration' project-registered.exe
+build_project project-registered > registered-warm.log 2>&1
+grep -Fq 'up to date (cached)' registered-warm.log
+project '/DEFAULTLIB:plugin'
+build_project project-registered
+if grep -aqF 'Meh Windows plugin registration' project-registered.exe; then exit 1; fi
+project '/DEFAULTLIB:plugin /INCLUDE:'
+if build_project project-invalid > project-invalid.log 2>&1; then exit 1; fi
+grep -Fq 'missing Windows linker argument after /INCLUDE:' project-invalid.log
 
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75'; do
+	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75'; do
 		set -- $pair
 		rc=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
