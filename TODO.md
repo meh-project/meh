@@ -3,8 +3,8 @@
 See [compiler status](../meh-docs/compiler-status.md) for findings and the
 [wish list](docs/wishlist.md) for longer-term ideas.
 
-The six release build targets are macOS, Linux and FreeBSD on AMD64 and
-ARM64.
+The release build targets are macOS, Linux and FreeBSD on AMD64 and
+ARM64, and Windows on AMD64.
 
 ## v0.81.0 Cortex-A76 acceptance
 
@@ -16,7 +16,7 @@ ARM64.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
 - Verify Windows Unix-domain sockets.
-- Add Windows CPU sampling and release packaging.
+- Add Windows CPU sampling.
 - Capture C/C++ headers for Windows build-cache reuse.
 
 ## v0.82.0 or later Cortex-A53 acceptance

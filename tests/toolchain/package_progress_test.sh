@@ -41,6 +41,12 @@ darwin/*) ext=dylib ;;
 freebsd/*) ext=so ;;
 aarch64-unknown-linux-musl) ext=so; leaf=linux-arm64-12345678 ;;
 x86_64-unknown-linux-musl) ext=so; leaf=linux-x86_64-abcdef01 ;;
+windows/*)
+	images=$2/build/$leaf-12345678/auto
+	mkdir -p "$images"
+	for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib; do : >"$images/$member"; done
+	exit 0
+	;;
 *) exit 0 ;;
 esac
 images=$2/build/$leaf/auto
@@ -61,7 +67,7 @@ done
 grep -q 'package: darwin/arm64: running for' "$tmp/success"
 grep -q 'package: darwin/arm64: done in' "$tmp/success"
 grep -q 'package: .*: done in' "$tmp/success"
-[ "$(grep -c ': starting$' "$tmp/success")" -eq 16 ]
+[ "$(grep -c ': starting$' "$tmp/success")" -eq 18 ]
 
 if MEHC="$tmp/compiler" MEH_PLUGIN_DIR="$tmp/plugins" FAKE_PACKAGE_MODE=fail \
 	"$package" 2> "$tmp/failure"; then

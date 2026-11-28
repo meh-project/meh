@@ -59,6 +59,13 @@ case $target in
 darwin/*) ext=dylib ;;
 aarch64-unknown-linux-musl) ext=so; leaf=linux-arm64-12345678 ;;
 x86_64-unknown-linux-musl) ext=so; leaf=linux-x86_64-abcdef01 ;;
+windows/*)
+	images=$PACKAGE_TEST_ROOT/build/$leaf-12345678/auto
+	mkdir -p "$images"
+	for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
+	do printf '%s for %s\n' "$member" "$target" >"$images/$member"; done
+	exit 0
+	;;
 *) ext=so ;;
 esac
 images=$PACKAGE_TEST_ROOT/build/$leaf/auto
@@ -87,7 +94,7 @@ done
 MEH_BACKEND= MEH_AMD64_CALLABLE_ABI= PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none PACKAGE_TEST_CHECK_DRIVER=1 \
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc "$fixture/package"
 
-[ "$(grep -c '^package ' "$log")" = 6 ] || fail "script did not invoke exactly six builds"
+[ "$(grep -c '^package ' "$log")" = 7 ] || fail "script did not invoke exactly seven builds"
 for name in arm64 amd64
 do
 	grep -Fx "tool install toolchain.freebsd-$name" "$log" >/dev/null || fail "missing FreeBSD $name tool install"
@@ -115,6 +122,8 @@ do
 	invocation="package $fixture -T $triple --force --stdlib $fixture/stdlib${*:+ $*}"
 	grep -Fx "$invocation" "$log" >/dev/null || fail "missing canonical $target invocation"
 done
+grep -Fxq "package $fixture -T windows/x86_64 --force --stdlib $fixture/stdlib --shared-runtime external" "$log" ||
+	fail "missing Windows AMD64 shared compiler build"
 [ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
 [ "$(cat "$fixture/mehc/mehc")" = "cross target output" ] || fail "fixture did not simulate checkout compiler replacement"
 
@@ -141,6 +150,12 @@ do
 	installer=$libraries/install-meh-runtime-$leaf.sh
 	[ -x "$installer" ] || fail "missing or unexecutable $target installer"
 	grep -Fq '#--MEH-RUNTIME-ARCHIVE--' "$installer" || fail "$target installer embedded no archive"
+done
+windows_archive=$libraries/meh-runtime-windows-x86_64.tgz
+for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
+do
+	[ "$(tar -xOzf "$windows_archive" "bin/$member")" = "$member for windows/x86_64" ] ||
+		fail "Windows runtime bundle omitted $member"
 done
 
 # The installers are self-contained, so run one and check it unpacks the
@@ -264,6 +279,14 @@ printf 'archived FreeBSD runtime\n' >"$payload/lib/libmeh_runtime.so"
 printf 'archived FreeBSD stdlib\n' >"$payload/lib/libmeh_std.so"
 tar -czf "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" -C "$tmp/release" \
 	repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
+for binary in mehc mehshape meh-tools mld mob mehloc; do : >"$payload/bin/$binary.exe"; done
+for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
+do printf 'archived %s\n' "$member" >"$payload/bin/$member"; done
+mkdir -p "$payload/stdlib/runtime" "$payload/stdlib/os"
+for module in runtime os; do : >"$payload/stdlib/$module/manifest.json"; done
+tar -czf "$fixture/dist/repository-0.78.8-windows-x86_64.tgz" -C "$tmp/release" repository/bin repository/stdlib
+rm -rf "$fixture/build/windows-x86_64-12345678"
+rm "$windows_archive"
 elf_compiler arm64 /lib/ld-linux-aarch64.so.1
 linux_archive arm64
 printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-x86_64.tgz"
@@ -289,6 +312,12 @@ do
 	cmp -s "$tmp/resumed-library" "$tmp/archived-library" || fail "resume did not restore the archived $library"
 done
 [ -x "$libraries/install-meh-runtime-freebsd-x86_64.sh" ] || fail "resume did not restore the FreeBSD installer"
+! grep -q ' -T windows/x86_64 ' "$log" || fail "resume rebuilt the completed Windows archive"
+for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
+do
+	[ "$(tar -xOzf "$windows_archive" "bin/$member")" = "archived $member" ] ||
+		fail "resume did not restore the archived Windows $member"
+done
 
 elf_compiler x86_64 /lib/ld-musl-x86_64.so.1
 linux_archive arm64
@@ -317,6 +346,6 @@ done
 mv "$tmp/unused-sysroots/"* "$sysroots/"
 : >"$log"
 "$fixture/package" --force >"$tmp/rebuild.log" 2>&1
-[ "$(grep -c '^package ' "$log")" = 6 ] || fail "--force did not rebuild every target"
+[ "$(grep -c '^package ' "$log")" = 7 ] || fail "--force did not rebuild every target"
 
 echo "package script: ok"

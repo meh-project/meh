@@ -295,8 +295,21 @@ import library and generated header. Before restoring an entry, the compiler
 checks that implicit SDK libraries still resolve to the same paths and
 contents. Builds with C or C++ sources still compile and link each time.
 
-To build a Windows AMD64 compiler from a checkout with an existing `mehc`,
-run the following command from the repository root.
+From a checkout with an existing `mehc`, build the Windows AMD64
+distribution with the following command.
+
+```sh
+mehc package . --target windows/amd64 --shared-runtime external --stdlib ./stdlib
+```
+
+Extract the archive and keep its `bin` and `stdlib` directories together.
+The shared providers and their import libraries live beside `mehc.exe` in
+`bin`. The release script also writes `dist/libraries/meh-runtime-windows-x86_64.tgz`
+for applications that only need the shared providers. Put the DLLs next to
+the application executable or on `PATH`.
+
+To build a standalone Windows AMD64 compiler executable, run the following
+command from the repository root.
 
 ```sh
 mehc build mehc --target windows/amd64 --runtime full --static-runtime --static-stdlib --stdlib ./stdlib -o mehc.exe
