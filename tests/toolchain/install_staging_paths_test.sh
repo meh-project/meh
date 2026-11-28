@@ -14,7 +14,7 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/install_staging_paths.meh" "$tmp/unit/main.meh"
 ruby - "$root" "$tmp/unit/production.meh" <<'RUBY'
 root, output = ARGV
-functions = [['build_install_transaction.meh', 'stageInstallPaths'], ['build_install.meh', 'installPath'], ['build_install.meh', 'safeInstallDestination'], ['build_install.meh', 'copyDeclarativeScripts'], ['build_install.meh', 'copyDeclarativeCategory']].map do |file, name|
+functions = [['build_install_transaction.meh', 'stageInstallPaths'], ['build_install_transaction.meh', 'windowsInstallVolume'], ['build_install.meh', 'installPath'], ['build_install.meh', 'safeInstallDestination'], ['build_install.meh', 'copyDeclarativeScripts'], ['build_install.meh', 'copyDeclarativeCategory']].map do |file, name|
 	matches = File.read("#{root}/mehc/#{file}").scan(/^fn #{name}\([^\n]*\n\{\n.*?^\}/m)
 	abort "expected one #{name}" unless matches.length == 1
 	matches.first

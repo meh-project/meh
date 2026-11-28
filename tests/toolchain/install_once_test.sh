@@ -8,12 +8,14 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/install_once.meh" "$tmp/unit/main.meh"
 ruby - "$root" "$tmp/unit/production.meh" <<'RUBY'
 root, output = ARGV
-functions = [['build_report.meh', 'reportInstallItem'], ['build_commands.meh', 'removeTree'], ['build_commands.meh', 'removeTreeEntries'], ['build_install.meh', 'installDeclarativeProjects'], ['build_install.meh', 'installMehLibraryPaths'], ['build_install.meh', 'installBuilt'], ['build_install.meh', 'installBuiltOnce'], ['build_install.meh', 'installPath'], ['build_install_transaction.meh', 'stageInstallPaths'], ['build_install_transaction.meh', 'collectInstallFiles'], ['build_install_transaction.meh', 'installTransaction'], ['build_install_transaction.meh', 'validateStagedCompiler']].map do |file, name|
+functions = [['build_report.meh', 'reportInstallItem'], ['build_commands.meh', 'removeTree'], ['build_commands.meh', 'removeTreeEntries'], ['build_install.meh', 'installDeclarativeProjects'], ['build_install.meh', 'installMehLibraryPaths'], ['build_install.meh', 'installBuilt'], ['build_install.meh', 'installBuiltOnce'], ['build_install.meh', 'installPath'], ['build_install_transaction.meh', 'stageInstallPaths'], ['build_install_transaction.meh', 'windowsInstallVolume'], ['build_install_transaction.meh', 'collectInstallFiles'], ['build_install_transaction.meh', 'installTransaction'], ['build_install_transaction.meh', 'validateStagedCompiler']].map do |file, name|
 	matches = File.read("#{root}/mehc/#{file}").scan(/^fn #{name}\([^\n]*\n\{\n.*?^\}/m)
 	abort "expected one #{name}" unless matches.length == 1
 	matches.first.gsub("targetimage.ArtifactMatchesTarget(", "artifactMatchesTarget(")
 end
-File.write(output, "@inc strings\n@inc os\n@inc json\n" + functions.join("\n\n") + "\n")
+stage = File.read("#{root}/mehc/build_install_transaction.meh")[/^class WindowsInstallStage\n\{\n.*?^\}/m]
+abort "missing WindowsInstallStage" unless stage
+File.write(output, "@inc strings\n@inc os\n@inc json\n" + ([stage] + functions).join("\n\n") + "\n")
 RUBY
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 "$compiler" build "$tmp/unit" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/test" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
@@ -22,3 +24,8 @@ grep -Fxq 'INSTALL file: tool -> /opt/meh/bin/tool' "$tmp/run.log"
 [ "$(grep -c '^INSTALL ' "$tmp/run.log")" = 1 ]
 if grep -Eq 'synthetic-stage|quiet-tool' "$tmp/run.log"; then cat "$tmp/run.log"; exit 1; fi
 cat "$tmp/run.log"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	"$compiler" build "$tmp/unit" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib \
+		--target windows/amd64 -o "$tmp/test.exe" > "$tmp/windows.log" 2>&1 || { cat "$tmp/windows.log"; exit 1; }
+	"$WINDOWS_AMD64_RUNNER" "$tmp/test.exe"
+fi

@@ -5,39 +5,143 @@
 
 // stageInstallPaths resolves configured destinations before staging them, so
 // parent components cannot escape the staging tree during preparation.
-fn stageInstallPaths(install:json.JsonValue, staging:string, prefix:string)
+fn stageInstallPaths(install:json.JsonValue, staging:string, prefix:string) error
 {
-	if !install.IsObject() { ret }
+	if !install.IsObject() { ret nil }
 	for key = ["bin", "lib", "share"]
 	{
 		value = install.Get(key)
 		if !value.IsString() or value.Str() == "" { continue }
 		path = value.Str()
+		if os.Separator == "\\"
+		{
+			// An archive has one root. Retain the directory components of
+			// an absolute Windows destination inside that root.
+			if !os.IsAbs(path)
+			{
+				volume, _, e = windowsInstallVolume(staging)
+				if e != nil { ret e }
+				path = os.PathJoin(volume, path)
+			}
+			_, relative, e = windowsInstallVolume(path)
+			if e != nil { ret e }
+			staged = staging
+			if relative != "." { staged = os.PathJoin(staging, relative) }
+			install.Set(key, json.NewString(staged))
+			continue
+		}
 		if !os.IsAbs(path) { path = prefix + "/" + path }
 		install.Set(key, json.NewString(staging + os.Clean(path)))
 	}
+	ret nil
 }
 
-fn collectInstallFiles(staging:string, relative:string, outputs:[]PublicationFile) string
+fn windowsInstallVolume(path:string) string, string, error
 {
-	path = staging + relative
-	names, err = os.Readdir(path)
+	absolute, e = os.AbsPath(path)
+	if e != nil { ret "", "", e }
+	volume = os.Clean(absolute)
+	for
+	{
+		parent = os.Dir(volume)
+		if parent == volume { break }
+		volume = parent
+	}
+	if !os.IsAbs(volume) { ret "", "", error("installation destination has no absolute volume: " + path) }
+	relative, e = os.Rel(volume, absolute)
+	if e != nil { ret "", "", e }
+	for part = strings.Split(os.ToSlash(relative), "/")
+	{
+		if part == ".." or strings.Contains(part, ":")
+		{ ret "", "", error("invalid installation destination on its volume: " + path) }
+	}
+	ret volume, relative, nil
+}
+
+// Mirror each Windows volume below a plain stage directory. The inverse
+// walk uses the original volume, so configured destinations can be on
+// different drives while all bytes are prepared before publication.
+class WindowsInstallStage
+{
+	root:string
+	volumes:[]string
+
+	fn init(root:string)
+	{
+		self.root = root
+		self.volumes = new([]string)
+	}
+
+	fn volumeDirectory(index:int64) string { ret os.PathJoin(self.root, index.str()) }
+
+	fn mirror(path:string) string, error
+	{
+		volume, relative, e = windowsInstallVolume(path)
+		if e != nil { ret "", e }
+		index = len(self.volumes)
+		for i, known = self.volumes
+		{
+			if strings.ToLower(known) == strings.ToLower(volume) { index = i; break }
+		}
+		stage = self.volumeDirectory(index)
+		if index == len(self.volumes)
+		{
+			e = os.Mkdir(stage, 0o700)
+			if e != nil { ret "", e }
+			append(self.volumes, volume)
+		}
+		if relative != "." { stage = os.PathJoin(stage, relative) }
+		ret stage, nil
+	}
+
+	fn configure(install:json.JsonValue, prefix:string) error
+	{
+		if !install.IsObject() { ret nil }
+		for key = ["bin", "lib", "share"]
+		{
+			value = install.Get(key)
+			if !value.IsString() or value.Str() == "" { continue }
+			path = value.Str()
+			if !os.IsAbs(path) { path = os.PathJoin(prefix, path) }
+			staged, e = self.mirror(path)
+			if e != nil { ret e }
+			install.Set(key, json.NewString(staged))
+		}
+		ret nil
+	}
+
+	fn collect(outputs:[]PublicationFile) string
+	{
+		for index, volume = self.volumes
+		{
+			source = self.volumeDirectory(index)
+			err = collectInstallFiles(source, volume, outputs)
+			if err != "" { ret err }
+		}
+		ret ""
+	}
+}
+
+fn collectInstallFiles(source:string, destination:string, outputs:[]PublicationFile) string
+{
+	names, err = os.Readdir(source)
 	if err != nil { ret "could not read installation stage: " + err.str() }
 	for name = names
 	{
-		next = relative + "/" + name
-		info, statErr = os.Lstat(staging + next)
+		input = os.PathJoin(source, name)
+		next = os.PathJoin(destination, name)
+		info, statErr = os.Lstat(input)
 		if statErr != nil { ret "could not inspect installation stage: " + statErr.str() }
 		if info.IsDir()
 		{
-			childErr = collectInstallFiles(staging, next, outputs)
+			childErr = collectInstallFiles(input, next, outputs)
 			if len(childErr) > 0 { ret childErr }
 			continue
 		}
 		if !info.IsRegular() { ret "unsafe installation stage entry: " + next }
 		file, captureErr = publicationInput(next)
 		if len(captureErr) > 0 { ret captureErr }
-		content, readErr = os.Readfile(staging + next)
+		content, readErr = os.Readfile(input)
 		if readErr != nil { ret "could not read installation stage: " + readErr.str() }
 		file.content = content
 		file.mode = info.Permissions()
@@ -58,18 +162,38 @@ fn installTransaction(dir:string, graph:json.JsonValue, prefix:string, o:BuildOp
 	defer removeTree(staging)
 	stagedGraph, parseErr = json.Parse(json.Marshal(graph))
 	if parseErr != nil { diagnosticMessage("error: could not stage installation plan"); ret 1 }
-	stageInstallPaths(stagedGraph.Get("install"), staging, absolute)
 	projects = stagedGraph.Get("projects")
-	for i = 0; i < projects.Len(); i += 1 { stageInstallPaths(projects.At(i).Get("install"), staging, absolute) }
+	stagedPrefix = staging + absolute
+	windows:WindowsInstallStage = nil
+	if os.Separator == "\\"
+	{
+		windows = new WindowsInstallStage(staging)
+		stagedPrefix, pathErr = windows.mirror(absolute)
+		if pathErr == nil { pathErr = windows.configure(stagedGraph.Get("install"), absolute) }
+		for i = 0; i < projects.Len() and pathErr == nil; i += 1
+		{ pathErr = windows.configure(projects.At(i).Get("install"), absolute) }
+		if pathErr != nil { diagnosticMessage("error: could not stage installation path: " + pathErr.str()); ret 1 }
+	}
+	else
+	{
+		pathErr = stageInstallPaths(stagedGraph.Get("install"), staging, absolute)
+		for i = 0; i < projects.Len() and pathErr == nil; i += 1
+		{ pathErr = stageInstallPaths(projects.At(i).Get("install"), staging, absolute) }
+		if pathErr != nil { diagnosticMessage("error: could not stage installation path: " + pathErr.str()); ret 1 }
+	}
 	previousReportStage = installReportStage
+	previousReportVolumes = installReportVolumes
 	installReportStage = staging
-	defer { installReportStage = previousReportStage }
-	rc = installRepoFiles(dir, stagedGraph, staging + absolute, o)
+	if windows != nil { installReportVolumes = windows.volumes }
+	defer { installReportStage = previousReportStage; installReportVolumes = previousReportVolumes }
+	rc = installRepoFiles(dir, stagedGraph, stagedPrefix, o)
 	if rc != 0 { ret rc }
 	if isCompilerProject(dir) and nativeMehTarget(selectedTarget(o)) and projects.IsArray() and
-		!validateStagedCompiler(stagedGraph, staging + absolute, o) { ret 1 }
+		!validateStagedCompiler(stagedGraph, stagedPrefix, o) { ret 1 }
 	outputs = new([]PublicationFile)
-	collectErr = collectInstallFiles(staging, "", outputs)
+	collectErr = ""
+	if windows != nil { collectErr = windows.collect(outputs) }
+	else { collectErr = collectInstallFiles(staging, "/", outputs) }
 	if len(collectErr) > 0 { diagnosticMessage("error: " + collectErr); ret 1 }
 	// Directory creation can fail, but no earlier installed file has changed.
 	for file = outputs
@@ -98,7 +222,9 @@ fn validateStagedCompiler(graph:json.JsonValue, prefix:string, o:BuildOptions) b
 			libDir = installPath(prefix, "lib", prefix + "/lib", install.Get("lib"))
 			variable = "LD_LIBRARY_PATH"
 			if isAppleTarget(selectedTarget(o)) { variable = "DYLD_LIBRARY_PATH" }
-			_, stderr, code, err = runCmd(["env", variable + "=" + os.Clean(libDir), os.PathJoin(binDir, "mehc"), "--version"])
+			command = ["env", variable + "=" + os.Clean(libDir), os.PathJoin(binDir, "mehc"), "--version"]
+			if amd64WindowsTarget(selectedTarget(o)) { command = [os.PathJoin(binDir, "mehc.exe"), "--version"] }
+			_, stderr, code, err = runCmd(command)
 			if len(err) == 0 and code == "0" { ret true }
 			diagnosticMessage("error: staged compiler failed --version: " + err + stderr)
 			diagnosticMessage("error: rebuild the compiler with a working native mehc, then retry installation")
