@@ -1173,6 +1173,36 @@ if [ -n "$mld" ]; then
 	grep -Fq 'Name: windows_aggregate.dll' "$work/aggregate/imports.txt"
 	for name in real words odd mixed large; do grep -Fq "Symbol: record_$name" "$work/aggregate/imports.txt"; done
 	run_windows "$work/aggregate/consumer.exe"
+	pure_build "$work/aggregate/main.meh" -o "$work/aggregate/runtime-free.exe"
+	run_windows "$work/aggregate/runtime-free.exe"
+
+	mkdir "$work/record-exports" "$work/record-exports/provider" "$work/record-exports/caller"
+	cp "$root/tests/toolchain/fixtures/windows_record_export/provider.meh" "$work/record-exports/provider/main.meh"
+	sed -e 's/"weights"/"records"/g' -e 's/"weights.meh"/"main.meh"/g' \
+		"$work/provider/mehkfile" > "$work/record-exports/provider/mehkfile"
+	pure_build "$work/record-exports/provider" -o "$work/record-exports/records.dll"
+	"$compiler" lib abi "$work/record-exports/records.dll" > "$work/record-exports/abi.json"
+	grep -Fq '"representation":"c-value"' "$work/record-exports/abi.json"
+	grep -Fq '"kind":"struct-inline"' "$work/record-exports/abi.json"
+	cp "$root/tests/toolchain/fixtures/windows_record_export/consumer.meh" "$work/record-exports/main.meh"
+	pure_build "$work/record-exports/main.meh" -o "$work/record-exports/consumer.exe"
+	run_windows "$work/record-exports/consumer.exe"
+	sed 's/head:Mixed; tail:int64/tail:int64; head:Mixed/' "$work/record-exports/main.meh" > "$work/record-exports/wrong.meh"
+	if pure_build "$work/record-exports/wrong.meh" -o "$work/record-exports/wrong.exe" > "$work/record-exports/wrong.log" 2>&1; then
+		printf 'Windows DLL accepted an incompatible record layout\n' >&2
+		exit 1
+	fi
+	grep -Fq 'struct Large has layout hash' "$work/record-exports/wrong.log"
+	cp "$work/record-exports/records.h" "$work/record-exports/records.lib" "$work/record-exports/caller/"
+	cp "$root/tests/toolchain/fixtures/windows_record_export/caller.c" "$work/record-exports/caller/check.c"
+	cat > "$work/record-exports/caller/main.meh" <<'MEH'
+@link windows records
+@impl c check_exports "check.c"
+extern fn check_exports() int64
+fn main() int64 { ret check_exports() }
+MEH
+	build "$work/record-exports/caller/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/record-exports/c-caller.exe"
+	run_windows "$work/record-exports/c-caller.exe"
 
 	cat > "$work/tls-fixture.c" <<'C'
 __declspec(thread) int count = 70;
