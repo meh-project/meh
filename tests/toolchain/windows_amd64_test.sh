@@ -1641,6 +1641,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_exe_exports_test.sh" "$compiler" "$stdlib" "$mld" "$work/exe-exports" "$clang"
 	sh "$root/tests/toolchain/windows_image_options_test.sh" "$compiler" "$stdlib" "$mld" "$work/image-options" "$clang"
 	sh "$root/tests/toolchain/windows_delay_imports_test.sh" "$compiler" "$stdlib" "$mld" "$work/delay-imports" "$clang"
+	sh "$root/tests/toolchain/windows_load_config_test.sh" "$compiler" "$stdlib" "$mld" "$work/load-config" "$clang"
 	sh "$root/tests/toolchain/windows_long_import_test.sh" "$compiler" "$stdlib" "$mld" "$work/long-imports" "$clang"
 	sh "$root/tests/toolchain/windows_local_import_test.sh" "$compiler" "$stdlib" "$mld" "$work/local-imports" "$clang"
 	sh "$root/tests/toolchain/windows_direct_dll_test.sh" "$compiler" "$stdlib" "$mld" "$work/direct-dll" "$clang"
