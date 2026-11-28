@@ -1686,7 +1686,7 @@ int vendor_head(void), vendor_tail(void);
 long long use_defaultlibs(void) { return vendor_tail() + vendor_head(); }
 C
 	cat > "$work/defaultlib/core.c" <<'C'
-#pragma comment(linker, "/defaultlib:tail.lib")
+#pragma comment(linker, "/defaultlib:tail0.lib")
 int vendor_tail(void);
 int vendor_head(void) { return 71 + vendor_tail(); }
 C
@@ -1700,7 +1700,7 @@ C
 	done
 	default_ar=$(sh "$root/scripts/llvm-tool.sh" llvm-ar)
 	"$default_ar" rcs "$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/core.obj"
-	"$default_ar" rcs "$work/defaultlib/sdk/lib/tail.lib" "$work/defaultlib/tail.obj"
+	"$default_ar" rcs "$work/defaultlib/sdk/lib/tail0.lib" "$work/defaultlib/tail.obj"
 	"$mld" --pe --dll --export use_defaultlibs --library-path "$work/defaultlib/sdk/lib" \
 		-o "$work/defaultlib/standalone/vendor.dll" "$work/defaultlib/client/client.obj"
 	if "$mld" --pe --dll --export use_defaultlibs -o "$work/defaultlib/missing.dll" \
@@ -1718,7 +1718,7 @@ C
 	grep -Fq 'undefined or discarded symbol vendor_' "$work/defaultlib/excluded.log"
 	"$mld" --pe --dll --export use_defaultlibs -o "$work/defaultlib/explicit.dll" \
 		"$work/defaultlib/client/client.obj" "$work/defaultlib/reject.obj" \
-		"$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/sdk/lib/tail.lib"
+		"$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/sdk/lib/tail0.lib"
 	mkdir "$work/defaultlib/cached-client"
 	"$default_ar" rcs "$work/defaultlib/cached-client/entry.lib" "$work/defaultlib/client/client.obj"
 	cat > "$work/defaultlib/cached-client/main.meh" <<'MEH'
@@ -1733,17 +1733,17 @@ MEH
 	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-warm.log" 2>&1
 	grep -Fq 'cache-probe.exe: up to date (cached)' "$work/defaultlib/cache-warm.log"
 	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
-	mv "$work/defaultlib/sdk/lib/tail.lib" "$work/defaultlib/tail-saved.lib"
+	mv "$work/defaultlib/sdk/lib/tail0.lib" "$work/defaultlib/tail-saved.lib"
 	if build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-probe.log" 2>&1; then
 		printf 'Windows cache concealed a removed default library\n' >&2
 		exit 1
 	fi
-	grep -Fqi 'default library not found: tail.lib' "$work/defaultlib/cache-probe.log"
+	grep -Fqi 'default library not found: tail0.lib' "$work/defaultlib/cache-probe.log"
 	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
-	mv "$work/defaultlib/tail-saved.lib" "$work/defaultlib/sdk/lib/tail.lib"
+	mv "$work/defaultlib/tail-saved.lib" "$work/defaultlib/sdk/lib/tail0.lib"
 	printf 'int vendor_tail(void) { return 2; }\n' > "$work/defaultlib/tail-shadow.c"
 	"$clang" --target=x86_64-pc-windows-msvc -c "$work/defaultlib/tail-shadow.c" -o "$work/defaultlib/tail-shadow.obj"
-	"$default_ar" rcs "$work/defaultlib/cached-client/tail.lib" "$work/defaultlib/tail-shadow.obj"
+	"$default_ar" rcs "$work/defaultlib/cached-client/tail0.lib" "$work/defaultlib/tail-shadow.obj"
 	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-shadow.log" 2>&1
 	if grep -Fq 'up to date (cached)' "$work/defaultlib/cache-shadow.log" ||
 		cmp -s "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"; then
@@ -1755,7 +1755,7 @@ MEH
 		"$WINDOWS_AMD64_RUNNER" "$work/defaultlib/cache-probe.exe" || code=$?
 		test "$code" = 75
 	fi
-	rm "$work/defaultlib/cached-client/tail.lib"
+	rm "$work/defaultlib/cached-client/tail0.lib"
 	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe"
 	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
 	mkdir "$work/defaultlib/cached-dll"

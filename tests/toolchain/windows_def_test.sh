@@ -21,13 +21,14 @@ printf 'int cppImplementation() { return 73; }\n' > native.cpp
 "$ar" rcs definitions.lib definitions.obj native.obj
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
-LIBRARY "api contract"
+LIBRARY "api x00 contract"
 EXPORTS DefOrdinal = ?cppImplementation@@YAHXZ @ 7 NONAME
 	Shared = shared_value DATA
 	Forward = KERNEL32.GetCurrentProcessId @9
 EXPORTS
 	Hidden = implementation @10 PRIVATE
 	"DATA" = implementation @11
+	Name_x00 = implementation @12
 DEF
 { printf '\357\273\277'; awk '{ printf "%s\r\n", $0 }' exports.def; } > exports.txt
 "$mld" --pe --dll --def exports.txt --implib api.lib -o standalone.dll definitions.lib
@@ -35,17 +36,18 @@ DEF
 grep -Fq 'Ordinal: 7' standalone.txt
 grep -Fq 'Name: Hidden' standalone.txt
 grep -Fq 'Name: DATA' standalone.txt
+grep -Fq 'Name: Name_x00' standalone.txt
 grep -Fq 'ForwardedTo: KERNEL32.GetCurrentProcessId' standalone.txt
 if grep -Fq 'Name: DefOrdinal' standalone.txt; then exit 1; fi
 "$readobj" --file-headers api.lib > imports.txt
-grep -Fq 'File: api contract.dll' imports.txt
+grep -Fq 'File: api x00 contract.dll' imports.txt
 grep -Fq 'Name type: ordinal' imports.txt
 grep -Fq 'Symbol: __imp_Shared' imports.txt
 if grep -Eq 'Symbol: (__imp_)?Hidden$' imports.txt; then exit 1; fi
 
 cp exports.def definitions.obj native.obj project/
 cat > project/main.meh <<'MEH'
-fn Keep() int64 { ret 1 }
+fn Keep_x00() int64 { ret 1 }
 MEH
 cat > project/mehkfile <<'MEHK'
 @inc mehk
@@ -65,7 +67,7 @@ build_project() (
 build_project
 "$readobj" --coff-exports project/compiled.dll > compiled.txt
 grep -Fq 'Name: Hidden' compiled.txt
-grep -Fq 'Name: compiled.Keep' compiled.txt
+grep -Fq 'Name: compiled.Keep_x00' compiled.txt
 for suffix in dll lib h; do mv "project/compiled.$suffix" "original.$suffix"; done
 build_project > warm.log 2>&1
 grep -Fq 'up to date (cached)' warm.log
@@ -82,7 +84,7 @@ MEH
 	--cc "$clang" --sysroot "$work/sdk" -o probe.exe
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	for dll in standalone.dll project/compiled.dll; do
-		cp "$dll" "api contract.dll"
+		cp "$dll" "api x00 contract.dll"
 		result=0
 		"$WINDOWS_AMD64_RUNNER" "$work/probe.exe" || result=$?
 		if [ "$result" -ne 73 ]; then
