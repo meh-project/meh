@@ -25,7 +25,7 @@ for mode in bom editandcontinue unknown; do
 		printf '.section .drectve,"yn"\n'
 		if [ "$mode" = bom ]; then printf '.byte 0xef, 0xbb, 0xbf\n'; fi
 		if [ "$mode" != bom ]; then printf '.ascii " /EDITANDCONTINUE"\n'; fi
-		if [ "$mode" = unknown ]; then printf '.ascii " /UNKNOWN_DIRECTIVE:value"\n'; fi
+		if [ "$mode" = unknown ]; then printf '.ascii " /ThrowingNew /UNKNOWN_DIRECTIVE:value"\n'; fi
 		printf '.ascii " /EXPORT:Fixture=implementation"\n'
 	} > "$mode.s"
 	"$clang" --target=x86_64-pc-windows-msvc -c "$mode.s" -o "$mode.obj"
@@ -37,6 +37,19 @@ for mode in bom editandcontinue; do
 done
 if "$mld" --pe --dll -o unknown.dll definitions.obj unknown.obj > unknown.log 2>&1; then exit 1; fi
 grep -Fq 'unsupported linker directive: UNKNOWN_DIRECTIVE' unknown.log
+
+mkdir allocator-objects
+cat > allocator-objects/allocator.c <<'C'
+#pragma comment(linker, "/ThrowingNew")
+int vendor_allocate(void) { return 73; }
+C
+printf '.section .drectve,"yn"\n.ascii " /EXPORT:Allocation=vendor_allocate"\n' > allocator-objects/export.s
+"$clang" --target=x86_64-pc-windows-msvc -c allocator-objects/allocator.c -o allocator-objects/allocator.obj
+"$clang" --target=x86_64-pc-windows-msvc -c allocator-objects/export.s -o allocator-objects/export.obj
+"$ar" rcs allocator.lib allocator-objects/allocator.obj
+"$mld" --pe --dll -o allocation.dll allocator-objects/export.obj allocator.lib
+"$readobj" --coff-exports allocation.dll > allocation.txt
+grep -Fq 'Name: Allocation' allocation.txt
 
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
