@@ -318,6 +318,11 @@ from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
 
+Windows executables can export functions and data for DLL plugins. Declare
+them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or
+`/EXPORT:` in the project's link flags. Use `mld --pe --implib path.lib` to
+write an import library for an executable with exports.
+
 COFF `MANIFESTDEPENDENCY` directives embed side-by-side assembly dependencies
 in a manifest resource. Executables use resource ID 1 and DLLs use ID 2.
 Repeated identities are emitted once. A supplied manifest for the same
