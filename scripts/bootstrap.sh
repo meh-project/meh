@@ -5,12 +5,16 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/bootstrap-lib.sh"
 
 output=
+action=install
 if [ "${1:-}" = --build-only ]; then
 	if [ "$#" -ne 2 ] || [ -z "$2" ]; then
 		printf 'Usage: %s --build-only OUTPUT\n' "$0" >&2
 		exit 1
 	fi
 	case "$2" in /*) output=$2 ;; *) output="$PWD/$2" ;; esac
+elif [ "${1:-}" = --build ]; then
+	action=build
+	shift
 fi
 
 seed=${MEH_STAGE1:-}
@@ -34,4 +38,4 @@ if [ -n "$output" ]; then
 fi
 meh_build_seed_compiler "$seed" "$root" "$work" "$work/mehc"
 cd "$root"
-"$work/mehc" install . "$@"
+"$work/mehc" "$action" . "$@"

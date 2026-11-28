@@ -70,6 +70,27 @@ chmod +x "$tmp/current seed"
 MEH_STAGE1="$tmp/current seed" sh "$root/scripts/bootstrap.sh" --build-only "$tmp/build only"
 [ -f "$tmp/build only" ] || fail 'build-only did not publish the requested compiler'
 
+cat > "$tmp/handoff seed" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then printf '%s\n' 'mehc (v0.78.0)'; exit; fi
+[ "$1" = build ]
+[ ! -e mehc/build_digest_windows.meh ]
+while [ "$1" != -o ]; do shift; done
+cat > "$2" <<'CURRENT'
+#!/bin/sh
+set -eu
+[ "$PWD" = "$TEST_CHECKOUT" ]
+[ "$#" -eq 4 ] && [ "$1" = build ] && [ "$2" = . ]
+[ "$3" = --stdlib ] && [ "$4" = "$TEST_CHECKOUT/stdlib" ]
+CURRENT
+chmod +x "$2"
+EOF
+chmod +x "$tmp/handoff seed"
+MEH_STAGE1="$tmp/handoff seed" TEST_CHECKOUT="$root" \
+	sh "$root/scripts/bootstrap.sh" --build --stdlib "$root/stdlib" ||
+	fail 'repository build did not hand off to the current compiler'
+
 (
 	uname() { printf '%s\n' Linux; }
 	cat >"$tmp/clang" <<'EOF'
