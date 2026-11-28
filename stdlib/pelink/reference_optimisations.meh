@@ -1,0 +1,182 @@
+@mod pelink
+@inc object
+@inc strings
+
+class referenceMarker
+{
+	state:linkState
+	work:[]contribution
+	names:map[string]bool
+	pseudoImports:bool
+
+	fn init(state:linkState)
+	{
+		self.state = state
+		self.work = new([]contribution)
+		self.names = new(map[string]bool)
+		self.pseudoImports = state.wantsPseudoTable()
+	}
+
+	fn addSection(input:linkObject, index:int64)
+	{
+		if input.live[index] or input.discarded[index] { ret }
+		input.live[index] = true
+		source = input.object.sections[index]
+		if source.name == ".drectve" or (source.flags & 0x800) != 0 or guardMetadata(source.name) or
+			isImageDWARF(source.name, source.flags) { ret }
+		item = new contribution
+		item.input = input; item.index = index; item.source = source
+		append(self.work, item)
+	}
+
+	fn addGroup(input:linkObject, index:int64)
+	{
+		group = input.comdatRoots[index]
+		if group == nil { self.addSection(input, index); ret }
+		if input.live[group.index] or input.discarded[group.index] { ret }
+		self.addSection(input, group.index)
+		for child = group.associates { self.addSection(input, child) }
+	}
+
+	fn addName(name:string)
+	{
+		state = self.state
+		for name != "" and !self.names[name]
+		{
+			self.names[name] = true
+			alias = state.alternateName(name)
+			if alias != name { name = alias; continue }
+			d = state.globals[name]
+			if d != nil
+			{
+				if d.symbol != nil and d.symbol.section > 0 { self.addGroup(d.input, d.symbol.section - 1) }
+				ret
+			}
+			if defaultLoadConfigSymbol(name) { ret }
+			imported = state.imports[name]
+			if imported != nil
+			{
+				if !state.delayDLLs[strings.ToLower(imported.dll)] { ret }
+				name = delayHelper; continue
+			}
+			weak = state.weakExternals[name]
+			if weak != nil
+			{
+				if globalWeakTarget(weak.target) { name = weak.target.name; continue }
+				if weak.target.section > 0 { self.addGroup(weak.input, weak.target.section - 1) }
+				ret
+			}
+			if strings.HasPrefix(name, "__imp_")
+			{
+				target = name[6:]
+				if state.globals[target] != nil { name = target; continue }
+			}
+			else if self.pseudoImports
+			{
+				slot = "__imp_" + name
+				if state.imports[slot] != nil { name = slot; continue }
+			}
+			ret
+		}
+	}
+
+	fn walk()
+	{
+		for i = 0; i < len(self.work); i += 1
+		{
+			item = self.work[i]
+			input = item.input
+			if item.source.size != 0 and sectionName(item.source.name) == ".tls" { self.addName("_tls_used") }
+			for reloc = item.source.relocations
+			{
+				symbol = input.object.symbols[reloc.symbol]
+				if globalWeakTarget(symbol)
+				{
+					self.addName(symbol.name)
+					if self.state.hasDefinition(self.state.alternateName(symbol.name)) { continue }
+				}
+				if symbol.section > 0 { self.addGroup(input, symbol.section - 1) }
+			}
+			pointer = readImportPointer(input, item.index)
+			if pointer != nil and self.state.wantsImportPointer(pointer) { self.addName(pointer.slot) }
+		}
+	}
+}
+
+extend class linkState
+{
+	fn removeUnreferencedCOMDATs() error
+	{
+		// Bindings and directives have settled. Keep archive extraction order
+		// intact and remove contributions before assigning image addresses.
+		marker = new referenceMarker(self)
+		for input = self.objects
+		{
+			input.live = new([]bool)
+			for _ = input.object.sections { append(input.live, false) }
+			for index, _ = input.object.sections
+			{
+				if input.comdatRoots[index] == nil { marker.addSection(input, index) }
+			}
+		}
+		marker.addName(self.entry)
+		marker.addName(loadConfigSymbol)
+		marker.addName("_tls_used")
+		for name, _ = self.forced { marker.addName(name) }
+		for _, entry = self.exports { marker.addName(entry.target) }
+		marker.walk()
+		for input = self.objects
+		{
+			for index, _ = input.object.sections
+			{
+				if input.comdatRoots[index] == nil or input.live[index] or input.discarded[index] { continue }
+				e = self.checkUnreferencedCOMDAT(input, index, marker.pseudoImports)
+				if e != nil { ret e }
+				input.discarded[index] = true
+			}
+			input.live = nil
+		}
+		self.needed = marker.names
+		self.requests = retainLiveNames(self.requests, marker.names)
+		self.weakRequests = retainLiveNames(self.weakRequests, marker.names)
+		ret nil
+	}
+
+	fn checkUnreferencedCOMDAT(input:linkObject, index:int64, pseudoImports:bool) error
+	{
+		// Archive and symbol resolution precede garbage collection. Report
+		// unresolved externals even when the referencing group can be removed.
+		source = input.object.sections[index]
+		if source.name == ".drectve" or (source.flags & 0x800) != 0 or isImageDWARF(source.name, source.flags) { ret nil }
+		for reloc = source.relocations
+		{
+			symbol = input.object.symbols[reloc.symbol]
+			if symbol.section != 0 or symbol.storage != object.COFFExternal { continue }
+			name = self.alternateName(symbol.name)
+			if self.hasDefinition(name) or name == imageBaseSymbol or name == "__CTOR_LIST__" or name == "__DTOR_LIST__" { continue }
+			if (name == pseudoStart or name == pseudoEnd) and pseudoImports { continue }
+			if strings.HasPrefix(name, "__imp_") and self.globals[name[6:]] != nil { continue }
+			slot = "__imp_" + name
+			p = readImportPointer(input, index)
+			if p != nil and self.hasArchiveDefinition(slot) { continue }
+			if pseudoImports and pseudoBits(reloc.kind) != 0 and (source.flags & 0x02000000) == 0
+			{
+				imported = self.imports[slot]
+				if imported != nil and !imported.code and self.globals[slot] == nil { continue }
+			}
+			ret linkError(input.name + ": undefined symbol " + symbol.name)
+		}
+		ret nil
+	}
+}
+
+fn retainLiveNames(requests:[]string, names:map[string]bool) []string
+{
+	count = int64(0)
+	for name = requests
+	{
+		if !names[name] { continue }
+		requests[count] = name; count += 1
+	}
+	ret requests[:count]
+}
