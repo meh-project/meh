@@ -1598,25 +1598,56 @@ if [ -n "$mld" ]; then
 			"$llvm_bin/llvm-rc" /fo "$resource.res" "$resource.rc"
 			"$llvm_bin/llvm-cvtres" /machine:x64 "/out:$resource.obj" "$resource.res"
 		done
-		"$mld" --pe --dll -o resources.dll payload.obj
+		cp payload.obj converted.res
+		"$mld" --pe --dll -o converted.dll converted.res
 		"$mld" --pe --dll -o empty.dll empty.obj
-		"$readobj" --coff-resources resources.dll > resources.txt
+		"$readobj" --coff-resources converted.dll > resources.txt
 		grep -Fq 'Name: (ID 73)' resources.txt
 		grep -Fq 'resource bytes' resources.txt
 		"$readobj" --coff-resources empty.dll > empty.txt
 		grep -Fq 'Name: (ID 74)' empty.txt
 		grep -Fq 'DataSize: 0' empty.txt
-		if "$mld" --pe --dll -o ambiguous.dll payload.obj empty.obj > ambiguous.log 2>&1; then
-			printf 'PE link accepted separate preconverted resource trees\n' >&2
+		for second in empty.obj empty.res; do
+			if "$mld" --pe --dll -o ambiguous.dll payload.obj "$second" > ambiguous.log 2>&1; then
+				printf 'PE link accepted additional resources with a preconverted resource object\n' >&2
+				exit 1
+			fi
+			grep -Fq 'multiple resource objects' ambiguous.log
+		done
+		printf 'other language' > other.bin
+		cat > extra.rc <<'RC'
+LANGUAGE 7, 1
+73 RCDATA "other.bin"
+ZULU CUSTOM "payload.bin"
+ALPHA CUSTOM "other.bin"
+RC
+		"$llvm_bin/llvm-rc" /fo extra.res extra.rc
+		"$mld" --pe --dll -o resources.dll payload.res extra.res empty.res
+		"$mld" --pe --dll -o reverse.dll empty.res extra.res payload.res
+		cmp resources.dll reverse.dll
+		"$readobj" --coff-resources resources.dll > merged.txt
+		grep -Fq 'Name: (ID 74)' merged.txt
+		grep -Fq 'other language' merged.txt
+		if "$mld" --pe --dll -o duplicate.dll payload.res payload.res > duplicate.log 2>&1; then
+			printf 'PE link accepted duplicate resource identifiers\n' >&2
 			exit 1
 		fi
-		grep -Fq 'multiple resource objects' ambiguous.log
+		grep -Fq 'duplicate resource type, name and language' duplicate.log
+		test ! -e duplicate.dll
+		dd if=payload.res of=truncated.res bs=1 count=65 2>/dev/null
+		if "$mld" --pe --dll -o truncated.dll truncated.res > truncated.log 2>&1; then
+			printf 'PE link accepted truncated resource data\n' >&2
+			exit 1
+		fi
+		grep -Fq 'truncated resource data' truncated.log
+		test ! -e truncated.dll
 		cat > winapi.def <<'DEF'
 LIBRARY KERNEL32.dll
 EXPORTS
 	GetModuleHandleA
 	LoadLibraryExA
 	FindResourceA
+	FindResourceExA
 	SizeofResource
 	LoadResource
 	LockResource
@@ -1637,7 +1668,7 @@ fn targets()
 	p = mehk.Project("win/resources")
 	app = p.Binary("probe")
 	app.Source("main.meh")
-	app.LinkFlags("release", "payload.obj")
+	app.LinkFlags("release", "payload.res extra.res empty.res")
 	mehk.AddProject(p)
 }
 MEHK
