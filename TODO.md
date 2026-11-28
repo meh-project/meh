@@ -27,8 +27,8 @@ ARM64.
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.
   Verify Unix-domain sockets.
-- Add file watching, CPU sampling, hosted DLLs, shared providers and release
-  packaging.
+- Add file watching, CPU sampling, hosted user DLLs, a shared standard
+  library and release packaging.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

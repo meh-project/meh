@@ -718,6 +718,30 @@ grep -Fq 'Symbol: GetCurrentThreadId' "$work/hosted-recursive.txt"
 grep -Fq 'SET_FPREG' "$work/hosted-recursive.txt"
 run_windows "$work/hosted-recursive.exe"
 
+mkdir "$work/shared-runtime"
+cat > "$work/shared-runtime/main.meh" <<'MEH'
+@inc strings
+
+fn main() int64
+{
+	args = argv
+	if len(args) != 1 { ret 8 }
+	text = strings.Join([args[0], "library"], " ")
+	if text != "runtime library" { ret 9 }
+	if clock() <= 0 { ret 10 }
+	ret 73
+}
+MEH
+PATH="$work/deny:$PATH" "$compiler" build "$work/shared-runtime/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --shared-runtime external --static-stdlib -o "$work/shared-runtime/app.exe"
+"$readobj" --coff-imports "$work/shared-runtime/app.exe" > "$work/shared-runtime/imports.txt"
+grep -Fq 'Name: meh_runtime_full.dll' "$work/shared-runtime/imports.txt"
+grep -Fq 'Symbol: mehfn.runtimeStartupArgv' "$work/shared-runtime/imports.txt"
+"$readobj" --coff-exports --coff-imports "$work/shared-runtime/meh_runtime_full.dll" > "$work/shared-runtime/runtime.txt"
+grep -Fq 'Name: mehfn.MehRuntimeDiagnosticsFull' "$work/shared-runtime/runtime.txt"
+grep -Fq 'Symbol: CommandLineToArgvW' "$work/shared-runtime/runtime.txt"
+run_windows "$work/shared-runtime/app.exe" runtime
+
 mkdir "$work/assembler"
 cat > "$work/assembler/main.meh" <<'MEH'
 @inc nativeasm
