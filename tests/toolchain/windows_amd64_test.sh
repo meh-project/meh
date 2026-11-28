@@ -866,6 +866,11 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$work/hosted-dll/client.log"
 fi
 
+PATH="$work/deny:$PATH" hosted_dll_build "$work/hosted-dll/provider" -o "$work/hosted-dll/ticket-provider.dll"
+sed 's@../tickets.dll@../ticket-provider.dll@' "$work/hosted-dll/app/windows.meh" > "$work/hosted-dll/app/hyphenated.meh"
+PATH="$work/deny:$PATH" hosted_dll_build "$work/hosted-dll/app/hyphenated.meh" -o "$work/hosted-dll/hyphenated-client.exe"
+run_windows "$work/hosted-dll/hyphenated-client.exe"
+
 head -n 1 "$work/hosted-dll/app/windows.meh" > "$work/hosted-dll/app/duplicate-runtime.meh"
 printf 'fn main() int64 { ret 73 }\n' >> "$work/hosted-dll/app/duplicate-runtime.meh"
 if "$compiler" build "$work/hosted-dll/app/duplicate-runtime.meh" --stdlib "$stdlib" --target windows/amd64 --runtime full \
@@ -1363,6 +1368,15 @@ pure_build "$work/consumer/main.meh" -o "$work/consumer.exe"
 grep -Fq 'Name: weights.dll' "$work/consumer.txt"
 run_windows "$work/consumer.exe"
 
+pure_build "$work/provider" -o "$work/scale-weights.dll"
+test -s "$work/scale-weights.lib"
+"$readobj" --coff-exports --unwind "$work/scale-weights.dll" > "$work/hyphenated-dll.txt"
+grep -Fq 'Name: scale-weights.Mix' "$work/hyphenated-dll.txt"
+grep -Fq 'SAVE_XMM128' "$work/hyphenated-dll.txt"
+sed 's@../weights.dll@../scale-weights.dll@' "$work/consumer/main.meh" > "$work/consumer/hyphenated.meh"
+pure_build "$work/consumer/hyphenated.meh" -o "$work/hyphenated-consumer.exe"
+run_windows "$work/hyphenated-consumer.exe"
+
 mkdir "$work/static"
 cp "$work/provider/weights.meh" "$work/static/weights.meh"
 sed 's/SharedLibrary/StaticLibrary/' "$work/provider/mehkfile" > "$work/static/mehkfile"
@@ -1440,6 +1454,29 @@ fn main() int64 { ret use_defaultlibs() }
 MEH
 	build "$work/defaultlib/client/main.meh" --cc "$clang" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/consumer.exe"
 	run_windows "$work/defaultlib/consumer.exe"
+
+	mkdir -p "$work/versioned-sdk/client"
+	for version in 10.0.9999.0 10.0.10000.0; do
+		mkdir -p "$work/versioned-sdk/Include/$version/um" "$work/versioned-sdk/Lib/$version/um/x64"
+	done
+	printf '#define SDK_BIAS 17\n' > "$work/versioned-sdk/Include/10.0.9999.0/um/probe.h"
+	printf '#define SDK_BIAS 7\n' > "$work/versioned-sdk/Include/10.0.10000.0/um/probe.h"
+	printf 'int sdk_value(void) { return 66; }\n' > "$work/versioned-sdk/provider.c"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/versioned-sdk/provider.c" -o "$work/versioned-sdk/provider.obj"
+	"$default_ar" rcs "$work/versioned-sdk/Lib/10.0.10000.0/um/x64/sdkprobe.lib" "$work/versioned-sdk/provider.obj"
+	cat > "$work/versioned-sdk/client/main.meh" <<'MEH'
+@link windows sdkprobe
+@impl c sdk_client "client.c"
+extern fn sdk_client() int64
+fn main() int64 { ret sdk_client() }
+MEH
+	cat > "$work/versioned-sdk/client/client.c" <<'C'
+#include <probe.h>
+int sdk_value(void);
+long long sdk_client(void) { return sdk_value() + SDK_BIAS; }
+C
+	build "$work/versioned-sdk/client/main.meh" --cc "$clang" --sysroot "$work/versioned-sdk" -o "$work/versioned-sdk/consumer.exe"
+	run_windows "$work/versioned-sdk/consumer.exe"
 
 	mkdir -p "$work/alternate/client" "$work/alternate/strong"
 	cat > "$work/alternate/provider.c" <<'C'

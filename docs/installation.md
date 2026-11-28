@@ -277,7 +277,10 @@ Meh assembles and links pure Windows cross-builds in process. The same target
 supports declarative static `.lib` archives and `.dll` outputs with companion
 import libraries. Win64 scalar C calls and exports support mixed integer and
 floating-point arguments, including stack arguments. Mixed C/C++ inputs use
-`--cc` or `--cxx` and require an explicit Windows SDK `--sysroot`. Use
+Clang via `--cc` or `--cxx`. Select an SDK with `--sysroot`, or use
+`WindowsSdkDir` and `WindowsSDKVersion` in a Windows developer environment.
+The compiler looks for versioned SDK headers and AMD64 import libraries and
+accepts the developer environment's `INCLUDE` and `LIB` search paths. Use
 `mld --pe --help` to link COFF objects and libraries directly. The import
 library produced by `mld --pe --dll` supports both function and data exports.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
@@ -299,6 +302,13 @@ containing `mehc.exe`, or select a matching checkout explicitly.
 ```powershell
 & 'C:\Tools\mehc.exe' build .\main.meh --stdlib 'C:\Source\meh\stdlib'
 ```
+
+When building macOS output from Windows, give the built-in Mach-O linker a
+locally staged SDK via `--sysroot` or an absolute `SDKROOT` path. If the
+inputs need compiler-rt builtins, point `MEH_DARWIN_BUILTINS` to a matching
+`libclang_rt.osx.a`. The compiler can find installed Linux musl and FreeBSD
+sysroots in the standard toolchain plugin cache. An explicit `--sysroot`
+takes precedence.
 
 On Windows AMD64, `os.SpawnConfiguredGroup` can map files and pipes to
 child descriptor numbers beyond the three standard streams. Open descriptors

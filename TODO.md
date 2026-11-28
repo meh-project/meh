@@ -14,8 +14,6 @@ ARM64.
 ## v0.81.0 Windows AMD64
 
 - Complete the Windows native process controls used by `os`.
-- Resolve compiler directories, offline SDKs and sysroots from a Windows
-  host. Enable the built-in Mach-O linker with an explicit macOS SDK.
 
 ### Later Windows work
 
@@ -31,6 +29,12 @@ ARM64.
 - Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Verify instruction
   and directive limits with the ARM64 corpus and run representative programmes
   on the board.
+
+## Built-in Mach-O linker
+
+- Implement `-dead_strip_dylibs` with preservation of explicitly needed
+  libraries and correct dependency ordinals.
+- Accept the compact unwind records Apple Clang emits for the Pinball GUI.
 
 ## WASI
 
