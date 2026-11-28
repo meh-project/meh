@@ -73,6 +73,13 @@ cmp "$work/input.enbu.projection" "$work/installed.enbu"
 "$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target demo-v1 "$work/input.enbu.pub" \
 	--feature base --feature fast
 "$work/check" check-projection "$work/installed.enbu" "$work/input.enbu.projection"
+"$work/enbu" project "$work/input.enbu.tuning" "$work/tuned.enbu" target demo-v1 "$work/input.enbu.pub" \
+	--feature base --feature fast --tuning large
+cmp "$work/input.enbu.tuned-projection" "$work/tuned.enbu"
+if "$work/enbu" project "$work/input.enbu.tuning" "$work/tuned.enbu" target demo-v1 "$work/input.enbu.pub" \
+	--tuning large --tuning small > "$work/duplicate-tuning.log" 2>&1; then exit 1; fi
+grep -Fq 'projection tuning may only be specified once' "$work/duplicate-tuning.log"
+cmp "$work/input.enbu.tuned-projection" "$work/tuned.enbu"
 cp "$work/installed.enbu" "$work/installed-before.enbu"
 if "$work/enbu" set-meta "$work/installed.enbu" policy "$work/metadata" "$work/installed.enbu" \
 	--key "$work/input.enbu.pub" > "$work/meta-projection-required.log" 2>&1; then exit 1; fi
