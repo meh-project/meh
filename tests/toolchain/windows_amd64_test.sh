@@ -122,6 +122,25 @@ if grep -Fq 'up to date (cached)' "$work/console-changed.log" || cmp -s "$work/c
 fi
 
 mkdir "$work/weak"
+for target in target_a target_b; do
+	cat > "$work/weak/$target.s" <<ASM
+.text
+.globl $target
+$target:
+	movl \$73, %eax
+	retq
+.weak fixture_hook
+.set fixture_hook, $target
+ASM
+done
+cat > "$work/weak/same.s" <<'ASM'
+.globl target_a
+.weak fixture_hook
+.set fixture_hook, target_a
+ASM
+for target in target_a target_b same; do
+	"$clang" --target=x86_64-unknown-windows-msvc -c "$work/weak/$target.s" -o "$work/weak/$target.obj"
+done
 "$compiler" build "$root/tests/toolchain/fixtures/windows_coff_weak.meh" --stdlib "$stdlib" \
 	--runtime full --static-runtime --static-stdlib -o "$work/weak/make-images"
 "$work/weak/make-images" "$work/weak"
