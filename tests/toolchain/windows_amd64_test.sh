@@ -1818,6 +1818,56 @@ MEH
 		run_windows "$work/comdat/$variant/client.exe"
 	done
 
+	# A local leader and its associative data belong to their input object.
+	# Exact-match comparison uses bytes, even with different relocation targets.
+	mkdir "$work/comdat-compat"
+	for name in a b; do
+		value=30; [ "$name" = a ] || value=43
+		cat > "$work/comdat-compat/$name.s" <<ASM
+.section .text\$private,"xr",discard,private_probe
+private_probe:
+	movl private_data(%rip), %eax
+	retq
+.section .rdata\$private,"dr",associative,private_probe
+private_data:
+	.long $value
+.text
+.globl public_$name
+public_$name:
+	jmp private_probe
+ASM
+		cat > "$work/comdat-compat/exact-$name.s" <<ASM
+.section .text\$exact,"xr",same_contents,exact_probe
+.globl exact_probe
+exact_probe:
+	jmp exact_target_$name
+.text
+.globl exact_target_$name
+exact_target_$name:
+	movl \$$value, %eax
+	retq
+ASM
+		for stem in "$name" "exact-$name"; do
+			"$clang" --target=x86_64-pc-windows-msvc -c "$work/comdat-compat/$stem.s" -o "$work/comdat-compat/$stem.obj"
+		done
+	done
+	"$compiler" build "$root/tests/toolchain/fixtures/windows_coff_comdat.meh" --stdlib "$stdlib" \
+		--runtime full --static-runtime --static-stdlib -o "$work/comdat-compat/check"
+	"$work/comdat-compat/check" "$work/comdat-compat"
+	cat > "$work/comdat-compat/main.meh" <<'MEH'
+@link windows private exact
+extern fn public_a() int32
+extern fn public_b() int32
+extern fn exact_probe() int32
+fn main() int64
+{
+	if public_a() != 30 or public_b() != 43 or exact_probe() != 30 { ret 1 }
+	ret 73
+}
+MEH
+	pure_build "$work/comdat-compat/main.meh" -o "$work/comdat-compat/client.exe"
+	run_windows "$work/comdat-compat/client.exe"
+
 	mkdir "$work/bigobj"
 	awk 'BEGIN {
 		for (i = 0; i < 65536; ++i) printf ".section .data$%05x,\"dw\"\n", i

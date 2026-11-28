@@ -287,7 +287,9 @@ accepts the developer environment's `INCLUDE` and `LIB` search paths. Use
 library produced by `mld --pe --dll` supports both function and data exports.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
-from COFF objects and supports forwarded exports.
+from COFF objects and supports forwarded exports. It keeps private COMDAT
+groups local to their input object and compares raw section bytes for
+`EXACT_MATCH`.
 
 For declarative Windows DLL targets, `mehc package` and `mehc install`
 put the DLL and its import library together in `bin` and put the
