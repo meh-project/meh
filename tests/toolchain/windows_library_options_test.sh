@@ -74,7 +74,7 @@ fn targets()
 	p = mehk.Project("win/library-options")
 	app = p.Binary("app")
 	app.Source("main.meh")
-	app.LinkFlags("release", "/ENTRY:entry ../caller.obj \"/LIBPATH:../sdk path\" $1")
+	app.LinkFlags("release", "/ENTRY:entry ../${2:-caller}.obj \"/LIBPATH:../sdk path\" $1")
 	mehk.AddProject(p)
 }
 MEHK
@@ -117,7 +117,66 @@ if build_project project-alternate > removed-alternate.log 2>&1; then exit 1; fi
 grep -Fq 'undefined or discarded symbol value' removed-alternate.log
 cmp project-fallback.exe project-alternate.exe
 
+mkdir gnu-first gnu-second
+cat > gnu-caller.c <<'C'
+#pragma comment(lib, "gnu")
+void ExitProcess(unsigned);
+int gnu_value(void);
+void entry(void) { ExitProcess(gnu_value()); }
+C
+sed 's/"gnu"/"gnu-first\/gnu"/' gnu-caller.c > gnu-qualified.c
+for part in gnu-caller gnu-qualified; do
+	"$clang" --target=x86_64-pc-windows-msvc -c "$part.c" -o "$part.obj"
+done
+"$llvm_bin/llvm-readobj" --coff-directives gnu-caller.obj | grep -Fq '/DEFAULTLIB:gnu.lib'
+make_gnu_archive() {
+	printf 'int gnu_value(void) { return %s; }\n' "$1" > gnu-provider.c
+	"$clang" --target=x86_64-w64-windows-gnu -c gnu-provider.c -o gnu-provider.obj
+	"$llvm_bin/llvm-ar" rcs gnu-first/libgnu.a gnu-provider.obj
+}
+gnu_link() {
+	"$mld" --pe --entry entry -L gnu-first -L gnu-second gnu-caller.obj kernel.lib "$@"
+}
+make_gnu_archive 73
+gnu_link -o gnu-standalone.exe
+for excluded in gnu.lib LIBGNU.A; do
+	if gnu_link --exclude-default-library "$excluded" -o gnu-excluded.exe > gnu-excluded.log 2>&1; then exit 1; fi
+	grep -Fq 'undefined or discarded symbol gnu_value' gnu-excluded.log
+done
+if "$mld" --pe --entry entry gnu-qualified.obj kernel.lib -o gnu-qualified.exe > gnu-qualified.log 2>&1; then exit 1; fi
+grep -Fq 'default library not found: gnu-first/gnu.lib' gnu-qualified.log
+
+project '/LIBPATH:../gnu-first /LIBPATH:../gnu-second' gnu-caller
+build_project project-gnu
+build_project project-gnu > gnu-warm.log 2>&1
+grep -Fq 'up to date (cached)' gnu-warm.log
+cp project-gnu.exe project-gnu-initial.exe
+make_gnu_archive 74
+build_project project-gnu > gnu-replaced.log 2>&1
+if grep -Fq 'up to date (cached)' gnu-replaced.log || cmp -s project-gnu.exe project-gnu-initial.exe; then exit 1; fi
+cp project-gnu.exe project-gnu-fallback.exe
+make_library gnu-second/gnu.lib 75 gnu_value
+gnu_link -o gnu-exact.exe
+gnu_link --exclude-default-library libgnu.a -o gnu-exact-excluded.exe
+build_project project-gnu > gnu-exact.log 2>&1
+if grep -Fq 'up to date (cached)' gnu-exact.log || cmp -s project-gnu.exe project-gnu-fallback.exe; then exit 1; fi
+cp project-gnu.exe project-gnu-exact.exe
+rm gnu-second/gnu.lib
+build_project project-gnu > gnu-fallback.log 2>&1
+if grep -Fq 'up to date (cached)' gnu-fallback.log; then exit 1; fi
+cmp project-gnu.exe project-gnu-fallback.exe
+rm gnu-first/libgnu.a
+if build_project project-gnu > gnu-missing.log 2>&1; then exit 1; fi
+grep -Fq 'default library not found: gnu.lib' gnu-missing.log
+cmp project-gnu.exe project-gnu-fallback.exe
+
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	for pair in 'gnu-standalone 73' 'gnu-exact 75' 'gnu-exact-excluded 75' 'project-gnu-initial 73' 'project-gnu-fallback 74' 'project-gnu-exact 75'; do
+		set -- $pair
+		rc=0
+		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
+		test "$rc" -eq "$2"
+	done
 	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75' 'project-fallback 77'; do
 		set -- $pair
 		rc=0

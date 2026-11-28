@@ -345,6 +345,10 @@ separators. Relative references use the library search directories, and
 cache replay confines qualified lookups to those directories.
 A qualified `/NODEFAULTLIB` also excludes a bare-name default when both
 references resolve to the same archive.
+A bare `/DEFAULTLIB:vendor.lib` can resolve `libvendor.a` after the linker
+checks all search directories for `vendor.lib`. Qualified references use
+the requested name. `/NODEFAULTLIB` accepts either spelling for the GNU
+archive fallback.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
