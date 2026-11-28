@@ -22,7 +22,6 @@ ARM64.
 
 ### Later Windows work
 
-- Support Win64 aggregate callbacks.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.

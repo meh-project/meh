@@ -1,0 +1,142 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc strings
+
+fn windowsForeignCallback(t:compiler.SType) bool
+{
+	ret amd64FunctionValueType(t) and !t.nullable and (t.ownership=="" or t.ownership=="borrow:")
+}
+
+fn windowsCallbackNarrow(parts:[]string,t:compiler.SType,at:string)
+{
+	if (t.kind!=compiler.TK.Int and t.kind!=compiler.TK.UInt) or t.width<=0 or t.width>=64 { ret }
+	// Only the low part of a Win64 narrow argument is defined. A local
+	// Meh body may already have been lowered for callers with full words.
+	amount=(64-t.width).str()
+	right="shrq"
+	if t.kind==compiler.TK.Int { right="sarq" }
+	append(parts,"movq "+at+", %r11\nshlq $"+amount+", %r11\n"+right+" $"+amount+", %r11\nmovq %r11, "+at+"\n")
+}
+
+// At a C boundary a named callback has one address lane.
+fn windowsForeignSignature(sig:compiler.FnSig) compiler.FnSig
+{
+	if sig.abiSymbol!="" or sig.rawMehABI { ret sig }
+	found=false
+	for t=sig.params { if windowsForeignCallback(t) { found=true; break } }
+	if !found { ret sig }
+	native=new compiler.FnSig
+	native.results=sig.results; native.ownership=sig.ownership
+	native.borrowResultParameter=sig.borrowResultParameter; native.borrowResultParameters=sig.borrowResultParameters
+	for t=sig.params
+	{
+		if windowsForeignCallback(t) { append(native.params,new compiler.SType(compiler.TK.UInt,64,"")) }
+		else { append(native.params,t) }
+	}
+	ret native
+}
+
+extend class AMD64LeafCode
+{
+	fn windowsCallbackAddress(n:syntax.Node)
+	{
+		for n.kind==syntax.N.Group and len(n.parts)==1 { n=n.parts[0] }
+		if n.kind!=syntax.N.Name or self.types.Binding(n)!=nil or n.boundGlobal!="" or n.boundConstant!=""
+		{ self.fail(n,"Win64 C callback requires a named Meh function"); ret }
+		f=self.module.function(n.text)
+		if f==nil or f.provider!="" or f.sig.naked or f.sig.noreturn or f.sig.unsafe or f.sig.ownership=="manual" or
+			!windowsRecordSignature(f.sig,self.module.analyser.structs)
+		{ self.fail(n,"Win64 C callback requires an ordinary function with scalar or C record lanes"); ret }
+		entry="meh.win.callback."+f.key
+		for bridge=self.module.windowsBridges
+		{
+			if bridge.entry==entry { self.stringAddress(entry,0); ret }
+		}
+		target=f
+		cRecord=self.module.processFrames and !amd64ScalarLibrarySignature(f.sig)
+		if cRecord
+		{
+			target=new AMD64ScalarFunction
+			target.key="$callback."+f.key; target.symbol=entry+".sysv"
+			target.provider="recordExport"; target.wrappedKey=f.key
+			target.node=f.node; target.sig=f.sig
+			self.module.functions[target.key]=target
+			append(self.module.order,target)
+		}
+		target.exported=true
+		_ = self.module.addWindowsBridge(entry,target.symbol,f.sig,true)
+		bridge=self.module.windowsBridges[len(self.module.windowsBridges)-1]
+		bridge.callback=true
+		bridge.cRecord=cRecord
+		if self.module.foreignAddresses==nil { self.module.foreignAddresses=new([]string) }
+		append(self.module.foreignAddresses,entry)
+		self.stringAddress(entry,0)
+	}
+}
+
+// The hosted record wrapper consumes and produces the platform-independent
+// SysV C layout. Translate only the register and stack transport here.
+fn windowsRecordCallback(bridge:WindowsAMD64Bridge, structs:map[string]compiler.StructInfo) string,error
+{
+	sig=bridge.signature
+	result:compiler.SType=nil
+	if len(sig.results)!=0 { result=sig.results[0] }
+	sysv=compiler.SysVClassifyCall(sig.params,result,structs)
+	win=win64RecordCall(sig,sysv)
+	scratch=sysv.stackBytes
+	base=scratch+8*len(win.arguments)
+	saves=(base+16+15)&~15
+	frame=saves+184
+	if frame>=4096 { ret "",error("Win64 ABI bridge frame requires stack probing: "+bridge.target) }
+	parts=windowsBridgePrologue(bridge,frame,saves)
+	windowsABICapture(parts,win,frame,scratch)
+	indirect=windowsIndirectRecord(sysv.result)
+	shift:int64=0
+	if indirect { shift=1 }
+	if sysv.result!=nil and sysv.result.memory { append(parts,"movq "+windowsABIStack(scratch)+", %rdi\n") }
+	for index,slot=sysv.arguments
+	{
+		source=scratch+8*(index+shift)
+		if windowsIndirectRecord(slot.record) { append(parts,"movq "+windowsABIStack(source)+", %r10\n") }
+		else { append(parts,"leaq "+windowsABIStack(source)+", %r10\n") }
+		size:int64=8
+		if slot.record!=nil { size=slot.record.layout.size }
+		for offset:int64=0; offset<size; offset+=8
+		{
+			operand=offset.str()+"(%r10)"
+			if size-offset<8 and windowsIndirectRecord(slot.record)
+			{
+				append(parts,"movq $0, "+windowsABIStack(base)+"\n")
+				for tail:int64=0; tail<size-offset; tail+=1
+				{ append(parts,"movb "+(offset+tail).str()+"(%r10), %r11b\nmovb %r11b, "+windowsABIStack(base+tail)+"\n") }
+				operand=windowsABIStack(base)
+			}
+			if slot.stackOffset<0
+			{ append(parts,"movq "+operand+", "+windowsABIRegister(slot.locations[offset/8])+"\n") }
+			else
+			{ append(parts,"movq "+operand+", %r11\nmovq %r11, "+windowsABIStack(slot.stackOffset+offset)+"\n") }
+		}
+	}
+	append(parts,"call "+bridge.target+"\n")
+	if sysv.result!=nil and !sysv.result.memory
+	{
+		gp:int64=0; fp:int64=0
+		for index,kind=sysv.result.classes
+		{
+			reg:string
+			if kind==2 { reg="%xmm"+fp.str(); fp+=1 }
+			else { reg=["%rax","%rdx"][gp]; gp+=1 }
+			append(parts,"movq "+reg+", "+windowsABIStack(base+index*8)+"\n")
+		}
+		if indirect
+		{
+			append(parts,"movq "+windowsABIStack(scratch)+", %rax\n")
+			for offset:int64=0; offset<sysv.result.layout.size; offset+=1
+			{ append(parts,"movb "+windowsABIStack(base+offset)+", %r11b\nmovb %r11b, "+offset.str()+"(%rax)\n") }
+		}
+		else { append(parts,"movq "+windowsABIStack(base)+", %rax\n") }
+	}
+	windowsBridgeEpilogue(parts,bridge,frame,saves)
+	ret strings.Join(parts,""),nil
+}

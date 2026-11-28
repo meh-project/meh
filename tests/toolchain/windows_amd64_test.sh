@@ -830,6 +830,50 @@ if grep -Fq 'Name: meh_runtime' "$work/hosted-dll/c-caller.txt"; then
 fi
 run_windows "$work/hosted-dll/c-caller.exe"
 
+mkdir "$work/callbacks"
+cp "$root/tests/toolchain/fixtures/windows_callbacks/driver.c" "$work/callbacks/"
+cp "$root/tests/toolchain/fixtures/windows_record_export/provider.meh" "$work/callbacks/main.meh"
+cat >> "$work/callbacks/main.meh" <<'MEH'
+@impl c drive_callbacks "driver.c"
+extern fn drive_callbacks(seed:int64, gain:fn(Real) Real, rotate:fn(Odd) Odd,
+	rescale:fn(Mixed,float64,int32) Mixed, adjust:fn(int64,float64,int64,int64,int64,int64,Large,int64) Large) int64
+extern fn drive_record(value:Mixed, rescale:fn(Mixed,float64,int32) Mixed) Mixed
+fn Rescale(value:Mixed, delta:float64, adjustment:int32) Mixed
+{
+	ret new Mixed{count:value.count + int64(adjustment), scale:value.scale + delta}
+}
+fn invokeCallbacks(value:Mixed) int64
+{
+	mixed = drive_record(value, Rescale)
+	if mixed.count != 4 or mixed.scale != 3.75 { ret 6 }
+	ret drive_callbacks(5, Gain, Rotate, Rescale, Extend)
+}
+fn main() int64
+{
+	value = Rescale(new Mixed{count:5, scale:1.25}, 0.0, 0)
+	ret invokeCallbacks(value)
+}
+MEH
+for mode in none full; do
+	"$compiler" build "$work/callbacks/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+		--runtime "$mode" --cc "$clang" --sysroot "$work/sdk" -o "$work/callbacks-$mode.exe"
+	run_windows "$work/callbacks-$mode.exe"
+done
+cat > "$work/callbacks/closure.meh" <<'MEH'
+extern fn invoke(callback:fn(int64) int64) int64
+fn main() int64
+{
+	seed:int64 = 3
+	ret invoke(fn(value:int64) int64 { ret value + seed })
+}
+MEH
+if "$compiler" build "$work/callbacks/closure.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full -o "$work/callbacks-closure.exe" > "$work/callbacks/closure.log" 2>&1; then
+	printf 'Win64 foreign call accepted a capturing callback\n' >&2
+	exit 1
+fi
+grep -Fq 'Win64 C callback requires a named Meh function' "$work/callbacks/closure.log"
+
 mkdir "$work/assembler"
 cat > "$work/assembler/main.meh" <<'MEH'
 @inc nativeasm
