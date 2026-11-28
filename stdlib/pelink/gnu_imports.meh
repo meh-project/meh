@@ -1,0 +1,120 @@
+@mod pelink
+@inc object
+@inc strings
+
+fn coffSection(obj:object.COFFObject, name:string) int64
+{
+	for index, section = obj.sections { if section.name == name { ret index + 1 } }
+	ret 0
+}
+
+fn coffName(data:[]byte, offset:int64) string
+{
+	if offset < 0 or offset >= len(data) { ret "" }
+	for end = offset; end < len(data); end += 1
+	{ if data[end] == 0 { ret str(data, offset, end - offset) } }
+	ret ""
+}
+
+fn importRVATarget(obj:object.COFFObject, section:object.COFFSection, offset:int64) object.COFFSymbol
+{
+	for relocation = section.relocations
+	{
+		if relocation.offset == offset and relocation.kind == object.COFFAddr32NB
+		{ ret obj.symbols[relocation.symbol] }
+	}
+	ret nil
+}
+
+extend class archiveInput
+{
+	fn importMetadata(name:string) object.COFFObject, object.COFFSymbol, error
+	{
+		for member = self.index[name]
+		{
+			obj, e = object.DecodeCOFF(self.archive.members[member].data)
+			if e != nil { ret nil, nil, e }
+			for symbol = obj.symbols
+			{
+				if symbol != nil and symbol.storage == object.COFFExternal and symbol.section > 0 and symbol.name == name
+				{ ret obj, symbol, nil }
+			}
+		}
+		ret nil, nil, linkError("missing GNU import metadata symbol " + name)
+	}
+
+	fn gnuDLLName(head:string) string, error
+	{
+		if self.gnuDLLs[head] != "" { ret self.gnuDLLs[head], nil }
+		descriptor, leader, e = self.importMetadata(head)
+		if e != nil { ret "", e }
+		section = descriptor.sections[leader.section - 1]
+		if section.name != ".idata$2" or leader.value > len(section.data) - 20
+		{ ret "", linkError("invalid GNU import descriptor " + head) }
+		name = importRVATarget(descriptor, section, leader.value + 12)
+		if name == nil or name.section != 0 or get(section.data, leader.value + 12, 4) != 0
+		{ ret "", linkError("missing GNU import DLL name reference") }
+		tail, label, e = self.importMetadata(name.name)
+		if e != nil { ret "", e }
+		section = tail.sections[label.section - 1]
+		dll = coffName(section.data, label.value)
+		if section.name != ".idata$7" or dll == "" { ret "", linkError("invalid GNU import DLL name") }
+		self.gnuDLLs[head] = dll
+		ret dll, nil
+	}
+}
+
+extend class linkState
+{
+	fn addGNUImportMember(archive:archiveInput, obj:object.COFFObject) bool, error
+	{
+		slot = coffSection(obj, ".idata$5"); reference = coffSection(obj, ".idata$7")
+		if slot == 0 or reference == 0 { ret false, nil }
+		ref = obj.sections[reference - 1]
+		head = importRVATarget(obj, ref, 0)
+		if head == nil or head.section != 0 or !strings.HasPrefix(head.name, "_head_")
+		{ ret false, nil }
+		iat = obj.sections[slot - 1]
+		if len(iat.data) != 8 or len(ref.data) != 4 or get(ref.data, 0, 4) != 0
+		{ ret false, linkError("invalid GNU import member table size") }
+		symbol = ""
+		for entry = obj.symbols
+		{
+			if entry == nil or entry.section != slot or entry.storage != object.COFFExternal or entry.value != 0 { continue }
+			if !strings.HasPrefix(entry.name, "__imp_") or len(entry.name) == 6 { continue }
+			if symbol != "" { ret false, linkError("multiple GNU import address symbols") }
+			symbol = entry.name[6:]
+		}
+		if symbol == "" { ret false, linkError("missing GNU import address symbol") }
+		name = ""; hint:int64 = 0; ordinal:int64 = 0
+		if len(iat.relocations) == 0
+		{
+			raw = uint64(get(iat.data, 0, 8))
+			ordinal = int64(raw & 65535)
+			if ordinal == 0 or (raw >> 16) != (uint64(1) << 47) { ret false, linkError("invalid GNU import ordinal") }
+		}
+		else
+		{
+			label = importRVATarget(obj, iat, 0)
+			if len(iat.relocations) != 1 or label == nil or label.section <= 0 or get(iat.data, 0, 8) != 0
+			{ ret false, linkError("invalid GNU import name reference") }
+			names = obj.sections[label.section - 1]
+			if names.name != ".idata$6" or label.value > len(names.data) - 3
+			{ ret false, linkError("invalid GNU import name table") }
+			name = coffName(names.data, label.value + 2)
+			if name == "" { ret false, linkError("empty or unterminated GNU import name") }
+			hint = get(names.data, label.value, 2)
+		}
+		dll, e = archive.gnuDLLName(head.name)
+		if e != nil { ret false, e }
+		code = false
+		for entry = obj.symbols
+		{
+			if entry == nil or entry.section <= 0 or entry.storage != object.COFFExternal or entry.name != symbol { continue }
+			code = (obj.sections[entry.section - 1].flags & object.COFFExecute) != 0
+		}
+		self.registerImport(dll, symbol, name, ordinal, hint, code)
+		self.imports["__imp_" + symbol].fromArchive = true
+		ret true, nil
+	}
+}
