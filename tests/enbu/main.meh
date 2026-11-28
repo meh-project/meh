@@ -26,6 +26,9 @@ fn roundTrip(format:iff.Format)
 	successful(w.Write("DATA", "user/prefs", nil))
 	successful(w.BeginObject("ENBU", "nested"))
 	successful(w.Write("IMGE", "toolbar/save", [byte(5)]))
+	for depth = 0; depth < 7; depth += 1 { successful(w.BeginObject("ENBU", "layer")) }
+	successful(w.Write("DATA", "leaf", [byte(6)]))
+	for depth = 0; depth < 7; depth += 1 { successful(w.EndObject()) }
 	successful(w.EndObject())
 	_, e = w.Finish(); successful(e)
 	data, e = w.Bytes(); successful(e)
@@ -38,6 +41,9 @@ fn roundTrip(format:iff.Format)
 	if format == iff.Format.IFF64 { role = strbytes("ENCL    ") }
 	checkWireLookup(data, role, strbytes("primary"), entry.Offset, entry.Size)
 	child = bundle.Find("nested"); check(child.Nested != nil and child.Nested.Find("toolbar/save") != nil, "nested archive")
+	shallow = new iff.Limits; shallow.MaxDepth = 4
+	_, e = enbu.Parse(data, shallow); check(e != nil, "deep archive exceeds reader limit")
+	fuzzBundle(data, format)
 }
 
 fn main()
@@ -242,6 +248,7 @@ fn authentication()
 	sealed, e = enbu.SignRecord(manifest, private, public, true); successful(e)
 	keys = [public]
 	bundle = signedBundle(manifest, signed, sealed, false, false, false)
+	fuzzAuthentication(signedBundleBytes(manifest, signed, sealed, false, false, false, nil), bundle, keys)
 	if len(argv) == 1
 	{
 		index, e = enbu.EncodeIndex(bundle); successful(e)
@@ -353,6 +360,88 @@ fn mutateBundle(data:[]byte)
 		{
 			changed = binary.Clone(data); changed[at] = c
 			_, _ = enbu.Parse(changed, nil)
+		}
+	}
+}
+
+fn checkBundleRanges(bundle:enbu.Bundle, data:[]byte, limit:int64, label:string)
+{
+	start = bundle.Root.ValueOffset
+	end = bundle.Root.Payload + bundle.Root.Size
+	check(limit >= 0 and start >= 0 and start <= end and end <= len(data), label + " object bounds")
+	for entry = bundle.Entries
+	{
+		check(entry.Offset >= start and entry.Offset <= end and entry.Size >= 0 and entry.Size <= end - entry.Offset, label + " entry bounds")
+		if entry.Name != "" { check(bundle.Find(entry.Name) == entry, label + " name lookup") }
+		content, e = bundle.Read(entry, len(data))
+		check(e == nil and binary.Equal(content, data[entry.Offset:entry.Offset + entry.Size]), label + " bounded resource read")
+		if entry.Nested != nil { checkBundleRanges(entry.Nested, data, limit - 1, label) }
+	}
+}
+
+fn fuzzBundle(seed:[]byte, format:iff.Format)
+{
+	limits = new iff.Limits
+	limits.MaxInput = len(seed)
+	limits.MaxChunk = len(seed)
+	limits.MaxDepth = 12
+	limits.MaxChunks = 128
+	state:uint64 = 0x455842554e44
+	for trial = 0; trial < 384; trial += 1
+	{
+		state ^= state << 13; state ^= state >> 7; state ^= state << 17
+		size = len(seed)
+		if trial % 4 == 0 { size = int64(state % uint64(len(seed))) }
+		data = binary.Clone(seed[0:size])
+		for edit = 0; edit < 3 and size > 0; edit += 1
+		{
+			state ^= state << 13; state ^= state >> 7; state ^= state << 17
+			at = int64(state % uint64(size))
+			if trial % 4 == 1
+			{
+				for end = at; end < size and end < at + 8; end += 1 { data[end] = 255 }
+			}
+			else { data[at] ^= byte(1 << (state & 7)) }
+		}
+		bundle, e = enbu.Parse(data, limits)
+		if e == nil
+		{
+			label = "ENBU format " + int64(format).str() + " mutation " + trial.str()
+			checkBundleRanges(bundle, data, limits.MaxDepth, label)
+		}
+	}
+}
+
+fn fuzzAuthentication(seed:[]byte, original:enbu.Bundle, keys:[][]byte)
+{
+	// Keep the IFF framing valid so the verifier reaches each modified record.
+	for role = ["SIGN", "SEAL", "MANF", "platform"]
+	{
+		offset:int64; size:int64
+		if role == "platform"
+		{
+			entry = original.Find(role); offset = entry.Offset; size = entry.Size
+		}
+		else
+		{
+			chunk = original.Control(role); offset = chunk.Payload; size = chunk.Size
+			if role == "SIGN" or role == "SEAL" { offset += 34; size -= 34 }
+		}
+		for trial = 0; trial < 6; trial += 1
+		{
+			data = binary.Clone(seed)
+			data[offset + (trial * 11) % size] ^= byte(1 << trial)
+			bundle, e = enbu.Parse(data, nil); successful(e)
+			if role != "SEAL"
+			{
+				_, e = enbu.VerifySignature(bundle, keys, 1024, nil)
+				check(e != nil, "signature accepted mutation of " + role + " trial " + trial.str())
+			}
+			if role != "SIGN"
+			{
+				_, e = enbu.VerifySeal(bundle, keys, 1024, nil)
+				check(e != nil, "seal accepted mutation of " + role + " trial " + trial.str())
+			}
 		}
 	}
 }
