@@ -663,6 +663,17 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	fi
 fi
 
+mkdir "$work/process-session"
+cp "$root/tests/toolchain/fixtures/windows_process/session.meh" "$work/process-session/main.meh"
+"$compiler" build "$work/process-session/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/process-session/session.exe"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	(cd "$work/process-session" && run_windows "$work/process-session/session.exe" ./session.exe)
+	if [ -t 0 ] && [ -t 1 ]; then
+		(cd "$work/process-session" && run_windows "$work/process-session/session.exe" ./session.exe console)
+	fi
+fi
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"

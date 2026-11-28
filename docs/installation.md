@@ -328,6 +328,12 @@ descendants, including after the leader is reaped. Signal zero probes
 whether the job still contains live processes. Windows assigns console
 group membership at creation.
 
+On Windows, `process.Command.setSession()` starts a child detached from the
+parent's console in its own supervised job. Files and pipes can be inherited
+or mapped explicitly. Implicit console descriptors are omitted, and explicit
+console mappings return an error. `os.Session` reports the Windows Terminal
+Services session ID, which a detached launch shares with its parent.
+
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
 

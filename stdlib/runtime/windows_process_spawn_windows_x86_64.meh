@@ -1,7 +1,10 @@
 @mod runtime
 
+extern fn NtQueryVolumeInformationFile(handle:uint64, status:uint64, data:uint64, size:uint32, informationClass:int32) int32
+
 const windowsChildDefaultStream:int64 = -1
 const windowsChildClosedStream:int64 = -2
+const windowsChildDetachedProcess:uint32 = 8
 const windowsChildNewProcessGroup:uint32 = 0x200
 
 // stdio holds three signed descriptor numbers, default markers or closed
@@ -10,12 +13,13 @@ const windowsChildNewProcessGroup:uint32 = 0x200
 fn windowsProcessStart(application:uint64, commandLine:uint64, environment:uint64, directory:uint64,
 	stdio:uint64, redirects:uint64, flags:uint32, info:uint64) int64
 {
-	result = windowsSnapshotDescriptors(stdio, redirects, info)
+	detached = (flags & windowsChildDetachedProcess) != 0
+	result = windowsSnapshotDescriptors(stdio, redirects, info, detached)
 	if result < 0 { ret result }
 	handles = rawLoadPtr(info, 0)
 	count = rawLoad64(info, 8)
 	job:uint64 = 0
-	if (flags & windowsChildNewProcessGroup) != 0
+	if detached or (flags & windowsChildNewProcessGroup) != 0
 	{
 		job = CreateJobObjectW(0, 0)
 		if job == uint64(0)
@@ -47,19 +51,22 @@ fn windowsProcessStart(application:uint64, commandLine:uint64, environment:uint6
 
 // Take all duplicates under one lock so a close or remap in the parent
 // cannot change which native handles a child receives.
-fn windowsSnapshotDescriptors(stdio:uint64, redirects:uint64, output:uint64) int64
+fn windowsSnapshotDescriptors(stdio:uint64, redirects:uint64, output:uint64, detached:bool) int64
 {
 	table = meh_windows_descriptor_table()
 	meh_sched_queue_lock(table)
 	windowsDescriptorPrepare(table)
-	count = windowsChildDescriptorCount(table, redirects)
+	consoleScratch:uint64 = 0
+	if detached { consoleScratch = output }
+	count = windowsChildDescriptorCount(table, redirects, consoleScratch)
 	handles:uint64 = 0
 	result:int64 = -24
 	if count <= windowsInheritedDescriptorLimit
 	{
 		handles = coroMemMap(uint64(count * windowsDescriptorBlockSlot), true)
 		result = -12
-		if handles != uint64(0) { result = windowsCopyChildDescriptors(table, stdio, redirects, handles, handles + uint64(count * 8)) }
+		if handles != uint64(0)
+		{ result = windowsCopyChildDescriptors(table, stdio, redirects, handles, handles + uint64(count * 8), consoleScratch) }
 	}
 	meh_sched_queue_unlock(table)
 	if result < 0
@@ -72,7 +79,7 @@ fn windowsSnapshotDescriptors(stdio:uint64, redirects:uint64, output:uint64) int
 	ret 0
 }
 
-fn windowsChildDescriptorCount(table:uint64, redirects:uint64) int64
+fn windowsChildDescriptorCount(table:uint64, redirects:uint64, consoleScratch:uint64) int64
 {
 	count:int64 = 3
 	end = windowsChildRedirectEnd(redirects)
@@ -86,7 +93,7 @@ fn windowsChildDescriptorCount(table:uint64, redirects:uint64) int64
 	for entry != uint64(0)
 	{
 		fd = rawLoad64(entry, windowsDescriptorNumberOffset)
-		if fd >= count and windowsDefaultChildDescriptor(entry, redirects, fd) { count = fd + 1 }
+		if fd >= count and windowsDefaultChildDescriptor(entry, redirects, fd, consoleScratch) { count = fd + 1 }
 		entry = rawLoadPtr(entry, 0)
 	}
 	ret count
@@ -100,9 +107,10 @@ fn windowsChildRedirectEnd(redirects:uint64) int64
 	ret rawLoad64(redirects, 0)
 }
 
-fn windowsDefaultChildDescriptor(entry:uint64, redirects:uint64, fd:int64) bool
+fn windowsDefaultChildDescriptor(entry:uint64, redirects:uint64, fd:int64, consoleScratch:uint64) bool
 {
 	if rawLoad64(entry, windowsDescriptorCloseExecOffset) != 0 { ret false }
+	if windowsChildConsoleDescriptor(entry, consoleScratch) { ret false }
 	end = windowsChildRedirectEnd(redirects)
 	for offset:int64 = 8; offset < end; offset += 16
 	{
@@ -111,7 +119,20 @@ fn windowsDefaultChildDescriptor(entry:uint64, redirects:uint64, fd:int64) bool
 	ret true
 }
 
-fn windowsCopyChildDescriptors(table:uint64, stdio:uint64, redirects:uint64, handles:uint64, types:uint64) int64
+// A console handle belongs to the parent's console. Keep ordinary character
+// devices such as NUL and omit implicit console descriptors in detached children.
+fn windowsChildConsoleDescriptor(entry:uint64, scratch:uint64) bool
+{
+	if scratch == uint64(0) or windowsDescriptorFileType(entry) != windowsDescriptorDeviceType { ret false }
+	handle = windowsDescriptorHandle(entry)
+	if GetConsoleMode(handle, scratch) != 0 { ret true }
+	// FileFsDeviceInformation also recognises write-only console handles.
+	device = scratch + uint64(16) // Follow the 16-byte IO_STATUS_BLOCK.
+	result = NtQueryVolumeInformationFile(handle, scratch, device, 8, 4)
+	ret result == 0 and rawLoad32(device, 0) == 0x50 // FILE_DEVICE_CONSOLE
+}
+
+fn windowsCopyChildDescriptors(table:uint64, stdio:uint64, redirects:uint64, handles:uint64, types:uint64, consoleScratch:uint64) int64
 {
 	for fd = 0; fd < 3; fd += 1
 	{
@@ -121,6 +142,11 @@ fn windowsCopyChildDescriptors(table:uint64, stdio:uint64, redirects:uint64, han
 		if !explicit { source = fd }
 		entry = windowsDescriptorAt(windowsDescriptorLink(table, source), source)
 		if !explicit and (entry == uint64(0) or rawLoad64(entry, windowsDescriptorCloseExecOffset) != 0) { continue }
+		if entry != uint64(0) and windowsChildConsoleDescriptor(entry, consoleScratch)
+		{
+			if explicit { ret -95 }
+			continue
+		}
 		result = windowsDuplicateChildDescriptor(entry, handles, types, fd)
 		if result < 0 { ret result }
 	}
@@ -128,7 +154,7 @@ fn windowsCopyChildDescriptors(table:uint64, stdio:uint64, redirects:uint64, han
 	for entry != uint64(0)
 	{
 		fd = rawLoad64(entry, windowsDescriptorNumberOffset)
-		if windowsDefaultChildDescriptor(entry, redirects, fd)
+		if windowsDefaultChildDescriptor(entry, redirects, fd, consoleScratch)
 		{
 			result = windowsDuplicateChildDescriptor(entry, handles, types, fd)
 			if result < 0 { ret result }
@@ -142,6 +168,7 @@ fn windowsCopyChildDescriptors(table:uint64, stdio:uint64, redirects:uint64, han
 		source = rawLoad64(redirects, offset + 8)
 		if source < 0 { continue }
 		mapped = windowsDescriptorAt(windowsDescriptorLink(table, source), source)
+		if mapped != uint64(0) and windowsChildConsoleDescriptor(mapped, consoleScratch) { ret -95 }
 		result = windowsDuplicateChildDescriptor(mapped, handles, types, fd)
 		if result < 0 { ret result }
 	}

@@ -11,11 +11,7 @@ ARM64.
 - Build and run the Cortex-A76 acceptance controls on Raspberry Pi BCM2712
   hardware.
 
-## v0.81.0 Windows AMD64
-
-- Define and implement Windows session creation for `os`.
-
-### Later Windows work
+## Windows AMD64
 
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
