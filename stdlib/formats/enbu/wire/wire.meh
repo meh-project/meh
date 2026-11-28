@@ -13,15 +13,63 @@ const fixedBundleID:uint64 = 0x454c444e55424e45 // ENBUNDLE
 
 struct FixedIdentifier { word:uint64 }
 
-// FindRole accepts an unpadded ENBU role. It supplies the wire padding
-// selected by the bundle signature before delegating to Find.
+// A FLEXFORM header can contain 255 identifier bytes and an eight-byte length.
+const scratchBytes:int64 = 263
+struct Scratch
+{
+	word00:uint64
+	word01:uint64
+	word02:uint64
+	word03:uint64
+	word04:uint64
+	word05:uint64
+	word06:uint64
+	word07:uint64
+	word08:uint64
+	word09:uint64
+	word10:uint64
+	word11:uint64
+	word12:uint64
+	word13:uint64
+	word14:uint64
+	word15:uint64
+	word16:uint64
+	word17:uint64
+	word18:uint64
+	word19:uint64
+	word20:uint64
+	word21:uint64
+	word22:uint64
+	word23:uint64
+	word24:uint64
+	word25:uint64
+	word26:uint64
+	word27:uint64
+	word28:uint64
+	word29:uint64
+	word30:uint64
+	word31:uint64
+	word32:uint64
+}
+
+// FindRole accepts an unpadded ENBU role and borrows the mapped bytes.
 @unsafe fn FindRole(address:uint64, size:int64, role:uint64, roleSize:int64, name:uint64, nameSize:int64) int64, int64
 {
-	if role == uint64(0) or roleSize <= 0 or roleSize > 255 or role > 0xffffffffffffffff - uint64(roleSize)
-	{ ret Malformed, 0 }
-	format = iffwire.Detect(address, size)
+	if size < 0 or address > 0xffffffffffffffff - uint64(size) { ret Malformed, 0 }
+	ret FindRoleSource(address, size, 0, role, roleSize, name, nameSize)
+}
+
+// FindRoleSource searches via a synchronous exact read-at callback. The raw
+// function accepts one request address. Use iffwire.ReadArguments to obtain
+// the byte range and iffwire.CompleteRead after copying it. Keep the source
+// stable for lookup and any later use of the returned range.
+@unsafe fn FindRoleSource(source:uint64, size:int64, reader:uint64,
+	role:uint64, roleSize:int64, name:uint64, nameSize:int64) int64, int64
+{
+	if !validRange(role, roleSize, 255) { ret Malformed, 0 }
+	format = iffwire.DetectSource(source, size, reader)
 	if format == iffwire.Invalid { ret Malformed, 0 }
-	if format == iffwire.Flexible { ret Find(address, size, role, roleSize, name, nameSize) }
+	if format == iffwire.Flexible { ret find(format, source, size, reader, role, roleSize, name, nameSize) }
 	width:int64 = 4
 	if format == iffwire.Fixed { width = 8 }
 	if roleSize > width { ret Missing, 0 }
@@ -32,7 +80,12 @@ struct FixedIdentifier { word:uint64 }
 		if i < roleSize { c = uint64(rawLoad8(role, i)) }
 		rawStore8(rawAddr(padded), i, c)
 	}
-	ret Find(address, size, rawAddr(padded), width, name, nameSize)
+	ret find(format, source, size, reader, rawAddr(padded), width, name, nameSize)
+}
+
+fn validRange(address:uint64, count:int64, maximum:int64) bool
+{
+	ret address != 0 and count > 0 and count <= maximum and address <= 0xffffffffffffffff - uint64(count)
 }
 
 @unsafe fn equalBytes(a:uint64, b:uint64, count:int64) bool
@@ -83,27 +136,45 @@ struct FixedIdentifier { word:uint64 }
 	ret standardID(format, address, width, bundleID)
 }
 
-// Scan only the immediate headers in a nested object for its NAME control.
-@unsafe fn matchObjectName(format:int64, address:uint64, body:int64, end:int64, name:uint64, nameSize:int64) bool, bool
+// Read only the candidate name, in scratch-sized blocks on a seekable source.
+@unsafe fn matchName(source:uint64, reader:uint64,
+	at:int64, name:uint64, nameSize:int64, scratch:uint64) bool, bool
 {
-	typeAt, width = iffwire.Identifier(format, address, body, end)
+	compared = 0
+	for compared < nameSize
+	{
+		amount = nameSize - compared
+		if amount > scratchBytes { amount = scratchBytes }
+		data = iffwire.Range(source, reader, at + compared, amount, scratch)
+		if data == 0 { ret false, false }
+		if !equalBytes(name + uint64(compared), data, amount) { ret false, true }
+		compared += amount
+	}
+	ret true, true
+}
+
+// Scan only the immediate headers in a nested object for its NAME control.
+@unsafe fn matchObjectName(format:int64, source:uint64, reader:uint64,
+	body:int64, end:int64, name:uint64, nameSize:int64, scratch:uint64) bool, bool
+{
+	typeID, width, at = iffwire.IdentifierSource(format, source, reader, body, end, scratch)
 	if width == 0 { ret false, false }
-	typeID = address + uint64(typeAt)
 	if !bundleType(format, typeID, width) and !standardID(format, typeID, width, executableID)
 	{ ret false, true }
 	seen = false; matches = false
-	lengthWidth = iffwire.LengthWidth(format)
-	at = typeAt + width
 	for at < end
 	{
-		idAt, idSize, payload, after = iffwire.Header(format, address, at, end)
+		id, idSize, payload, length, after = iffwire.HeaderSource(format, source, reader, at, end, scratch)
 		if after < 0 { ret false, false }
-		if standardID(format, address + uint64(idAt), idSize, nameID)
+		if standardID(format, id, idSize, nameID)
 		{
-			length = int64(iffwire.Length(format, address + uint64(payload - lengthWidth)))
 			if seen or length == 0 or length > 4096 { ret false, false }
 			seen = true
-			matches = length == nameSize and equalBytes(name, address + uint64(payload), nameSize)
+			if length == nameSize
+			{
+				matches, valid = matchName(source, reader, payload, name, nameSize, scratch)
+				if !valid { ret false, false }
+			}
 		}
 		at = after
 	}
@@ -111,52 +182,54 @@ struct FixedIdentifier { word:uint64 }
 }
 
 // Find locates an immediate, name-enveloped entry of an exact raw identifier.
-// The requested name must be unique across immediate resources and objects.
 // The caller supplies readable byte ranges for the document, ID and name.
-// Use the managed schema reader and verifier before trusting executable content.
 @unsafe fn Find(address:uint64, size:int64, id:uint64, idSize:int64, name:uint64, nameSize:int64) int64, int64
 {
-	if id == uint64(0) or idSize <= 0 or idSize > 255 or id > 0xffffffffffffffff - uint64(idSize) or
-		name == uint64(0) or nameSize <= 0 or nameSize > 4096 or name > 0xffffffffffffffff - uint64(nameSize)
-	{ ret Malformed, 0 }
 	format = iffwire.Detect(address, size)
-	if format == iffwire.Invalid or !namedRole(format, id, idSize) { ret Malformed, 0 }
+	ret find(format, address, size, 0, id, idSize, name, nameSize)
+}
+
+@unsafe fn find(format:int64, source:uint64, size:int64, reader:uint64,
+	id:uint64, idSize:int64, name:uint64, nameSize:int64) int64, int64
+{
+	if format == iffwire.Invalid or !validRange(id, idSize, 255) or !validRange(name, nameSize, 4096) or
+		!namedRole(format, id, idSize) { ret Malformed, 0 }
+	scratch = new Scratch
+	buffer = rawAddr(scratch)
 	at:int64 = 8
 	if format == iffwire.Classic { at = 0 }
-	idAt, width, payload, next = iffwire.Header(format, address, at, size)
-	if next != size or !standardID(format, address + uint64(idAt), width, formID)
-	{ ret Malformed, 0 }
-	lengthWidth = iffwire.LengthWidth(format)
-	end = payload + int64(iffwire.Length(format, address + uint64(payload - lengthWidth)))
-	typeAt, typeSize = iffwire.Identifier(format, address, payload, end)
-	if !bundleType(format, address + uint64(typeAt), typeSize) { ret Malformed, 0 }
-	at = typeAt + typeSize
+	idAt, width, payload, length, next = iffwire.HeaderSource(format, source, reader, at, size, buffer)
+	if next != size or !standardID(format, idAt, width, formID) { ret Malformed, 0 }
+	end = payload + length
+	typeAt, typeSize, child = iffwire.IdentifierSource(format, source, reader, payload, end, buffer)
+	if !bundleType(format, typeAt, typeSize) { ret Malformed, 0 }
+	at = child
 	found = Missing; foundSize:int64 = 0
 	seenName = false
 	for at < end
 	{
-		rawID, rawSize, body, after = iffwire.Header(format, address, at, end)
+		chunkID, rawSize, body, payloadSize, after = iffwire.HeaderSource(format, source, reader, at, end, buffer)
 		if after < 0 { ret Malformed, 0 }
-		chunkID = address + uint64(rawID)
-		if standardID(format, chunkID, rawSize, requirementsID)
-		{ ret RequiresManagedReader, 0 }
+		if standardID(format, chunkID, rawSize, requirementsID) { ret RequiresManagedReader, 0 }
 		matches = false
 		if namedRole(format, chunkID, rawSize)
 		{
-			length = int64(iffwire.Length(format, address + uint64(body - lengthWidth)))
-			if length < 2 { ret Malformed, 0 }
-			count = int64(rawLoad8(address, body)) | (int64(rawLoad8(address, body + 1)) << 8)
-			if count > 4096 or count > length - 2 { ret Malformed, 0 }
-			matches = count == nameSize and equalBytes(name, address + uint64(body + 2), nameSize)
-			if matches and rawSize == idSize and equalBytes(id, chunkID, idSize)
+			wantedRole = rawSize == idSize and equalBytes(id, chunkID, idSize)
+			if payloadSize < 2 { ret Malformed, 0 }
+			envelope = iffwire.Range(source, reader, body, 2, buffer)
+			if envelope == 0 { ret Malformed, 0 }
+			count = int64(rawLoad8(envelope, 0)) | (int64(rawLoad8(envelope, 1)) << 8)
+			if count > 4096 or count > payloadSize - 2 { ret Malformed, 0 }
+			if count == nameSize
 			{
-				found = body + 2 + count; foundSize = length - 2 - count
+				matches, valid = matchName(source, reader, body + 2, name, nameSize, buffer)
+				if !valid { ret Malformed, 0 }
+				if matches and wantedRole { found = body + 2 + count; foundSize = payloadSize - 2 - count }
 			}
 		}
 		else if standardID(format, chunkID, rawSize, formID)
 		{
-			length = int64(iffwire.Length(format, address + uint64(body - lengthWidth)))
-			matchesObject, valid = matchObjectName(format, address, body, body + length, name, nameSize)
+			matchesObject, valid = matchObjectName(format, source, reader, body, body + payloadSize, name, nameSize, buffer)
 			if !valid { ret Malformed, 0 }
 			matches = matchesObject
 		}
