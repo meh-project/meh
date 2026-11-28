@@ -320,6 +320,9 @@ Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
 to name a library searched before object-file defaults, and
 `/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit
 libraries retain priority.
+Default-library directives support quoted paths and both Windows path
+separators. Relative references use the library search directories, and
+cache replay confines qualified lookups to those directories.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
