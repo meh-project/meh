@@ -1,0 +1,163 @@
+@mod runtime
+
+extern fn meh_windows_profile_worker_address() uint64
+extern fn meh_windows_profile_pc(thread:uint64) uint64
+extern fn meh_windows_profile_lock_address() uint64
+extern fn CreateEventW(attributes:uint64, manualReset:int32, initialState:int32, name:uint64) uint64
+extern fn SetEvent(event:uint64) int32
+extern fn Thread32First(snapshot:uint64, entry:uint64) int32
+extern fn Thread32Next(snapshot:uint64, entry:uint64) int32
+extern fn OpenThread(access:uint32, inheritable:int32, id:uint32) uint64
+extern fn GetProcessIdOfThread(thread:uint64) uint32
+extern fn GetThreadTimes(thread:uint64, creation:uint64, exit:uint64, kernel:uint64, user:uint64) int32
+extern fn GetModuleHandleExW(flags:uint32, address:uint64, module:uint64) int32
+extern fn FreeLibrary(module:uint64) int32
+
+const profileWindowsThreadLimit:int64 = 4096
+const profileWindowsThreadEntry:uint64 = 32
+const profileWindowsTimes:uint64 = 64
+const profileWindowsThreads:uint64 = 96
+const profileWindowsPollTimeout:uint32 = 258
+const profileWindowsSnapshotThreads:uint32 = 4
+// THREAD_QUERY_LIMITED_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME
+const profileWindowsThreadAccess:uint32 = 0x080a
+
+mut profileWindowsState:uint64 = 0
+
+fn profilePlatformStart(interval:int64) bool
+{
+	event = CreateEventW(0, 1, 0, 0)
+	if event == uint64(0) { ret false }
+	state = rawAlloc(profileWindowsThreads + uint64(profileWindowsThreadLimit * 16))
+	rawStorePtr(state, 0, event)
+	rawStore64(state, 8, (interval + 999) / 1000)
+	if meh_native_thread_create(state + 16, 0, meh_windows_profile_worker_address(), state) != 0
+	{
+		_ = CloseHandle(event)
+		rawFree(state)
+		ret false
+	}
+	profileWindowsState = state
+	ret true
+}
+
+fn profilePlatformStop() bool
+{
+	gate = meh_windows_profile_lock_address()
+	AcquireSRWLockExclusive(gate)
+	ok = profileWindowsJoin()
+	ReleaseSRWLockExclusive(gate)
+	ret ok
+}
+
+fn profileWindowsJoin() bool
+{
+	state = profileWindowsState
+	if state == uint64(0) { ret true }
+	event = rawLoadPtr(state, 0)
+	if SetEvent(event) == 0 or meh_native_thread_join(rawLoadPtr(state, 16), state + 24) != 0 { ret false }
+	profileCount = rawLoad64(state, 24)
+	_ = CloseHandle(event)
+	profileWindowsState = 0
+	rawFree(state)
+	ret true
+}
+
+fn profileWindowsTime(thread:uint64, times:uint64) uint64
+{
+	if GetThreadTimes(thread, times, times + 8, times + 16, times + 24) == 0 { ret WindowsInvalidFileHandle }
+	ret uint64(rawLoad64(times, 16)) + uint64(rawLoad64(times, 24))
+}
+
+fn profileWindowsOpenThreads(state:uint64, process:uint32, selfID:uint32) int64
+{
+	snapshot = CreateToolhelp32Snapshot(profileWindowsSnapshotThreads, 0)
+	if snapshot == WindowsInvalidFileHandle { ret 0 }
+	entry = state + profileWindowsThreadEntry
+	times = state + profileWindowsTimes
+	count:int64 = 0
+	rawStore32(entry, 0, 28)
+	hasEntry = Thread32First(snapshot, entry)
+	for hasEntry != 0 and count < profileWindowsThreadLimit
+	{
+		id = uint32(rawLoad32(entry, 8))
+		if rawLoad32(entry, 0) >= 16 and uint32(rawLoad32(entry, 12)) == process and id != selfID
+		{
+			thread = OpenThread(profileWindowsThreadAccess, 0, id)
+			if thread != uint64(0)
+			{
+				// Thread IDs can be reused between taking the snapshot and opening a handle.
+				cpu = WindowsInvalidFileHandle
+				if GetProcessIdOfThread(thread) == process { cpu = profileWindowsTime(thread, times) }
+				if cpu == WindowsInvalidFileHandle { _ = CloseHandle(thread) }
+				else
+				{
+					record = state + profileWindowsThreads + uint64(count * 16)
+					rawStorePtr(record, 0, thread)
+					rawStorePtr(record, 8, cpu)
+					count += 1
+				}
+			}
+		}
+		rawStore32(entry, 0, 28)
+		hasEntry = Thread32Next(snapshot, entry)
+	}
+	_ = CloseHandle(snapshot)
+	ret count
+}
+
+// Only scalar state and raw memory are touched on the sampling thread.
+fn profileWindowsWorker(state:uint64) uint64
+{
+	event = rawLoadPtr(state, 0)
+	interval = uint32(rawLoad64(state, 8))
+	samples = profileSamples
+	capacity = profileCapacity
+	process = GetCurrentProcessId()
+	selfID = GetCurrentThreadId()
+	count:int64 = 0
+	for WaitForSingleObject(event, 0) == profileWindowsPollTimeout
+	{
+		threads = profileWindowsOpenThreads(state, process, selfID)
+		timed = WaitForSingleObject(event, interval) == profileWindowsPollTimeout
+		for i = 0; i < threads; i += 1
+		{
+			record = state + profileWindowsThreads + uint64(i * 16)
+			thread = rawLoadPtr(record, 0)
+			if timed
+			{
+				cpu = profileWindowsTime(thread, state + profileWindowsTimes)
+				if cpu != WindowsInvalidFileHandle and cpu > rawLoadPtr(record, 8)
+				{
+					pc = meh_windows_profile_pc(thread)
+					if pc != uint64(0)
+					{
+						if count < capacity { rawStorePtr(samples, count * 8, pc) }
+						count += 1
+					}
+				}
+			}
+			_ = CloseHandle(thread)
+		}
+		if !timed { break }
+	}
+	ret uint64(count)
+}
+
+fn profilePlatformImage(address:uint64, information:uint64) uint64
+{
+	// FROM_ADDRESS | UNCHANGED_REFCOUNT. Only the numeric base is used.
+	if GetModuleHandleExW(6, address, information) == 0 { ret 0 }
+	ret rawLoadPtr(information, 0)
+}
+
+fn profilePlatformImagePath(address:uint64, base:uint64, information:uint64) string
+{
+	// Hold a loader reference while obtaining the path.
+	if GetModuleHandleExW(4, address, information) == 0 { ret "" }
+	module = rawLoadPtr(information, 0)
+	path = ""
+	if module == base { path, _ = windowsReadHostPath(true, module) }
+	_ = FreeLibrary(module)
+	ret path
+}

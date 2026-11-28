@@ -739,6 +739,7 @@ grep -Fq 'Symbol: GetQueuedCompletionStatus' "$work/filewatcher/imports.txt"
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	(cd "$work/filewatcher" && "$WINDOWS_AMD64_RUNNER" "$work/filewatcher/probe.exe")
 fi
+sh "$root/tests/toolchain/windows_profile_test.sh" "$compiler" "$stdlib" "$work/profiler"
 
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.

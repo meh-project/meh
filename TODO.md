@@ -16,7 +16,7 @@ ARM64, and Windows on AMD64.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
 - Verify Windows Unix-domain sockets.
-- Add Windows CPU sampling.
+- Verify CPU sampling against native Windows thread CPU counters.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 
