@@ -323,6 +323,8 @@ libraries retain priority.
 Default-library directives support quoted paths and both Windows path
 separators. Relative references use the library search directories, and
 cache replay confines qualified lookups to those directories.
+A qualified `/NODEFAULTLIB` also excludes a bare-name default when both
+references resolve to the same archive.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
