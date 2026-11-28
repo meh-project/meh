@@ -22,6 +22,22 @@ cmp "$work/metadata" "$work/read"
 cp "$work/output.enbu" "$work/before"
 if "$work/enbu" set-meta "$work/output.enbu" foo "$work/metadata" "$work/output.enbu"; then exit 1; fi
 cmp "$work/before" "$work/output.enbu"
+cp "$work/input.enbu.projection" "$work/mutable.enbu"
+if "$work/enbu" set-meta "$work/mutable.enbu" policy "$work/metadata" "$work/mutable.enbu" > "$work/meta-no-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/meta-no-key.log"
+cmp "$work/input.enbu.projection" "$work/mutable.enbu"
+dd if=/dev/zero of="$work/wrong.pub" bs=32 count=1 2>/dev/null
+if "$work/enbu" set-meta "$work/mutable.enbu" policy "$work/metadata" "$work/mutable.enbu" \
+	--key "$work/wrong.pub" > "$work/meta-wrong-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/meta-wrong-key.log"
+cmp "$work/input.enbu.projection" "$work/mutable.enbu"
+if "$work/enbu" set-meta "$work/input.enbu.metadata-tampered" policy "$work/metadata" "$work/mutable.enbu" \
+	--key "$work/input.enbu.pub" > "$work/meta-tampered.log" 2>&1; then exit 1; fi
+grep -Fq 'digest mismatch for platform' "$work/meta-tampered.log"
+cmp "$work/input.enbu.projection" "$work/mutable.enbu"
+"$work/enbu" set-meta "$work/mutable.enbu" policy "$work/metadata" "$work/mutable.enbu" --key "$work/input.enbu.pub"
+"$work/enbu" meta "$work/mutable.enbu" policy > "$work/read"
+cmp "$work/metadata" "$work/read"
 cp "$work/input.enbu.signed" "$work/optimised.enbu"
 if "$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" > "$work/no-key.log" 2>&1; then exit 1; fi
 grep -Fq 'no accepted signing key' "$work/no-key.log"
@@ -56,6 +72,20 @@ grep -Fq 'projection may not remove platform' "$work/protected.log"
 cmp "$work/input.enbu.projection" "$work/installed.enbu"
 "$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target demo-v1 "$work/input.enbu.pub" \
 	--feature base --feature fast
+"$work/check" check-projection "$work/installed.enbu" "$work/input.enbu.projection"
+cp "$work/installed.enbu" "$work/installed-before.enbu"
+if "$work/enbu" set-meta "$work/installed.enbu" policy "$work/metadata" "$work/installed.enbu" \
+	--key "$work/input.enbu.pub" > "$work/meta-projection-required.log" 2>&1; then exit 1; fi
+grep -Fq 'missing required entry' "$work/meta-projection-required.log"
+cmp "$work/installed-before.enbu" "$work/installed.enbu"
+if "$work/enbu" set-meta "$work/installed.enbu" policy "$work/metadata" "$work/installed.enbu" \
+	--key "$work/input.enbu.pub" --target target demo-v1 --feature base > "$work/meta-projection-incompatible.log" 2>&1; then exit 1; fi
+grep -Fq 'projection retains incompatible variant platform' "$work/meta-projection-incompatible.log"
+cmp "$work/installed-before.enbu" "$work/installed.enbu"
+"$work/enbu" set-meta "$work/installed.enbu" policy "$work/metadata" "$work/installed.enbu" \
+	--key "$work/input.enbu.pub" --target target demo-v1 --feature base --feature fast
+"$work/enbu" meta "$work/installed.enbu" policy > "$work/read"
+cmp "$work/metadata" "$work/read"
 "$work/check" check-projection "$work/installed.enbu" "$work/input.enbu.projection"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
