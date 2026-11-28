@@ -235,13 +235,77 @@ class slowSource
 {
 	data:[]byte
 	reads:int64
+	blockedStart:int64
+	blockedEnd:int64
 	fn ReadAt(offset:int64, count:int64) []byte, error
 	{
 		self.reads += 1
 		if offset >= len(self.data) { ret nil, nil }
 		if count > 1 { count = 1 }
+		if offset >= self.blockedStart and offset < self.blockedEnd { ret nil, error("unreadable fixture range") }
 		ret self.data[offset:offset+count], nil
 	}
+}
+
+fn streamID(format:iff.Format, name:string) []byte
+{
+	if format == iff.Format.IFF85 { ret id(name) }
+	ret modernID(format, name)
+}
+
+fn streamingCursor(format:iff.Format)
+{
+	w = newWriter(format)
+	successful(w.Begin(iff.Kind.Form, streamID(format, "ROOT")))
+	successful(w.Begin(iff.Kind.Form, streamID(format, "NEST")))
+	successful(w.Write(streamID(format, "SKIP"), [byte(42)])); successful(w.End())
+	successful(w.Write(streamID(format, "KEEP"), [byte(51), 52])); successful(w.End())
+	data, e = w.Bytes(); successful(e)
+	doc, e = iff.Parse(data, nil); successful(e)
+	nested = doc.Root.Children[0]
+	source = new slowSource; source.data = data
+	source.blockedStart = nested.ValueOffset; source.blockedEnd = nested.Payload + nested.Size
+	cursor, e = iff.OpenCursor(source, len(data), nil); successful(e)
+	check(cursor.Format() == format and cursor.Current().Offset == doc.Root.Offset and cursor.Size() == doc.Size, "stream detects root")
+	check(source.reads <= doc.Root.ValueOffset + 8 and len(cursor.Current().Children) == 0, "stream opens without indexing children")
+	_, e = cursor.ReadAt(cursor.Size(), 1); check(e != nil, "stream bounds absolute document reads")
+	ok, e = cursor.Enter(); successful(e)
+	check(ok and cursor.Current().Offset == nested.Offset, "stream enters root")
+	_, e = cursor.Enter(); check(e != nil and cursor.Current().Offset == nested.Offset, "failed enter leaves cursor in place")
+	ok, e = cursor.Next(); successful(e)
+	check(ok and binary.Equal(cursor.Current().ID, streamID(format, "KEEP")), "stream skips unreadable group body")
+	content, e = cursor.Read(2); successful(e)
+	check(binary.Equal(content, [byte(51), 52]), "stream reads selected payload")
+	content, e = cursor.ReadPayload(1, 1); successful(e)
+	check(binary.Equal(content, [byte(52)]), "stream reads a payload subrange")
+	_, e = cursor.ReadPayload(1, 2); check(e != nil, "stream rejects subrange crossing payload end")
+	_, e = cursor.Read(1); check(e != nil, "stream payload limit")
+	ok, e = cursor.Next(); successful(e)
+	check(!ok and cursor.Leave() and !cursor.Leave(), "stream leaves last sibling")
+	cursor, e = iff.BufferCursor(data, nil); successful(e)
+	ok, e = cursor.Enter(); successful(e)
+	ok, e = cursor.Enter(); successful(e)
+	check(ok and binary.Equal(cursor.Current().ID, streamID(format, "SKIP")), "stream enters nested group")
+	check(cursor.Leave(), "stream leaves child")
+	ok, e = cursor.Next(); successful(e)
+	check(ok and binary.Equal(cursor.Current().ID, streamID(format, "KEEP")), "stream resumes parent position")
+	limits = new iff.Limits; limits.MaxDepth = 1; limits.MaxChunks = 2
+	cursor, e = iff.BufferCursor(data, limits); successful(e)
+	ok, e = cursor.Enter(); successful(e)
+	_, e = cursor.Enter(); check(e != nil, "stream checks depth on enter")
+	_, e = cursor.Next(); check(e != nil, "stream checks cumulative chunk budget")
+}
+
+fn streamAll(cursor:iff.StreamCursor) error
+{
+	ok, e = cursor.Enter(); if e != nil or !ok { ret e }
+	for ok
+	{
+		e = streamAll(cursor); if e != nil { ret e }
+		ok, e = cursor.Next(); if e != nil { ret e }
+	}
+	_ = cursor.Leave()
+	ret nil
 }
 
 fn fuzzIFF(seed:[]byte, format:iff.Format)
@@ -272,6 +336,9 @@ fn fuzzIFF(seed:[]byte, format:iff.Format)
 		}
 		label = "IFF format " + int64(format).str() + " mutation " + trial.str()
 		doc, e = iff.Parse(data, limits)
+		stream, streamError = iff.BufferCursor(data, limits)
+		if streamError == nil { streamError = streamAll(stream) }
+		check((e == nil) == (streamError == nil), label + " eager and streaming full traversal agreement")
 		source = new slowSource; source.data = data
 		seek, seekError = iff.Open(source, size, limits)
 		check((e == nil) == (seekError == nil), label + " memory and seekable agreement")
@@ -299,6 +366,9 @@ fn fileRoundTrip()
 	doc, e = ifffile.Open(file, nil); successful(e)
 	check(doc.Size == size and doc.Root.Children[0].Size == 131072, "seekable output and lazy input")
 	_, e = doc.Read(doc.Root.Children[0], 100); check(e != nil, "read limit")
+	stream, e = ifffile.OpenCursor(file, nil); successful(e)
+	ok, e = stream.Enter(); successful(e)
+	check(ok and stream.Current().Size == 131072, "seekable file cursor")
 	successful(file.close())
 }
 
@@ -338,6 +408,7 @@ fn main()
 	nestedClassicProperties()
 	modern(iff.Format.IFF64)
 	modern(iff.Format.Flex)
+	for format = [iff.Format.IFF85, iff.Format.IFF64, iff.Format.Flex] { streamingCursor(format) }
 	fileRoundTrip()
 	malformedSweep()
 	for fixture = argv
