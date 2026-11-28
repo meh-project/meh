@@ -289,6 +289,13 @@ Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports.
 
+For declarative Windows DLL targets, `mehc package` and `mehc install`
+put the DLL and its import library together in `bin` and put the
+generated C header in `lib`. A Meh client can use `@dynlib` with the
+installed DLL path. A C client can use `lib` as an include directory
+and link against the import library in `bin`. Custom binary and library
+installation directories apply to these files.
+
 The build cache can restore Windows executables, static libraries and DLLs
 from their Meh sources and captured linker inputs. DLL entries include the
 import library and generated header. Before restoring an entry, the compiler

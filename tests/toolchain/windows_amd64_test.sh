@@ -1888,6 +1888,10 @@ MEH
 	mkdir "$work/record-exports" "$work/record-exports/provider" "$work/record-exports/caller"
 	cp "$root/tests/toolchain/fixtures/windows_record_export/provider.meh" "$work/record-exports/provider/main.meh"
 	sed -e 's/"weights"/"records"/g' -e 's/"weights.meh"/"main.meh"/g' \
+		-e '/mehk.AddProject/i\
+	p.InstallBin("runtime")\
+	p.InstallLib("development")
+' \
 		"$work/provider/mehkfile" > "$work/record-exports/provider/mehkfile"
 	pure_build "$work/record-exports/provider" -o "$work/record-exports/records.dll"
 	"$compiler" lib abi "$work/record-exports/records.dll" > "$work/record-exports/abi.json"
@@ -1902,7 +1906,24 @@ MEH
 		exit 1
 	fi
 	grep -Fq 'struct Large has layout hash' "$work/record-exports/wrong.log"
-	cp "$work/record-exports/records.h" "$work/record-exports/records.lib" "$work/record-exports/caller/"
+	# Consume only the distributed copies of the DLL, import library and header.
+	PATH="$work/deny:$PATH" "$compiler" package "$work/record-exports/provider" --stdlib "$stdlib" \
+		--target windows/amd64 --runtime none --format tgz -o "$work/record-exports/records.tgz"
+	mkdir "$work/record-exports/archive"
+	tar -xzf "$work/record-exports/records.tgz" -C "$work/record-exports/archive"
+	release=$work/record-exports/archive/provider
+	installed=$work/record-exports/installed
+	PATH="$work/deny:$PATH" "$compiler" install "$work/record-exports/provider" --stdlib "$stdlib" \
+		--target windows/amd64 --runtime none --prefix "$installed"
+	for member in runtime/records.dll runtime/records.lib development/records.h
+	do
+		cmp "$release/$member" "$installed/$member"
+	done
+	cp "$work/record-exports/main.meh" "$installed/runtime/probe.meh"
+	pure_build "$installed/runtime/probe.meh" -o "$installed/runtime/probe.exe"
+	run_windows "$installed/runtime/probe.exe"
+
+	cp "$release/development/records.h" "$release/runtime/records.lib" "$work/record-exports/caller/"
 	cp "$root/tests/toolchain/fixtures/windows_record_export/caller.c" "$work/record-exports/caller/check.c"
 	cat > "$work/record-exports/caller/main.meh" <<'MEH'
 @link windows records
@@ -1910,8 +1931,8 @@ MEH
 extern fn check_exports() int64
 fn main() int64 { ret check_exports() }
 MEH
-	build "$work/record-exports/caller/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/record-exports/c-caller.exe"
-	run_windows "$work/record-exports/c-caller.exe"
+	build "$work/record-exports/caller/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$release/runtime/c-caller.exe"
+	run_windows "$release/runtime/c-caller.exe"
 
 	cat > "$work/tls-fixture.c" <<'C'
 __declspec(thread) int count = 70;
