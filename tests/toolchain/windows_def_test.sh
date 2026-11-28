@@ -51,6 +51,21 @@ printf '.section .drectve,"yn"\n.ascii " /EXPORT:Allocation=vendor_allocate"\n' 
 "$readobj" --coff-exports allocation.dll > allocation.txt
 grep -Fq 'Name: Allocation' allocation.txt
 
+cat > visibility.c <<'C'
+__attribute__((visibility("hidden"))) int vendor_internal(void) { return 73; }
+__declspec(dllexport) int vendor_public(void) { return vendor_internal(); }
+C
+"$clang" --target=x86_64-w64-windows-gnu -O2 -c visibility.c -o visibility.obj
+"$readobj" --coff-directives visibility.obj | grep -Fq -- '-exclude-symbols:vendor_internal'
+"$mld" --pe --dll -o visibility.dll visibility.obj
+"$readobj" --coff-exports visibility.dll > visibility.txt
+grep -Fq 'Name: vendor_public' visibility.txt
+if grep -Fq 'Name: vendor_internal' visibility.txt; then exit 1; fi
+"$mld" --pe --dll --export vendor_internal -o visibility-explicit.dll visibility.obj
+"$readobj" --coff-exports visibility-explicit.dll > visibility-explicit.txt
+grep -Fq 'Name: vendor_public' visibility-explicit.txt
+grep -Fq 'Name: vendor_internal' visibility-explicit.txt
+
 mkdir ordinal-objects
 cat > ordinal-objects/exports.c <<'C'
 __declspec(dllexport) int named(void) { return 73; }
