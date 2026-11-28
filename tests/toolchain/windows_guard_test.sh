@@ -136,6 +136,66 @@ awk '/^GuardFidTable \[/ { table = 1; next } /^\]/ { table = 0 }
 	table { if (last && $1 <= last) exit 1; last = $1; ++count }
 	END { if (count != 4) exit 1 }' guarded.txt
 
+cat > suppression.c <<'C'
+#pragma comment(linker, "/guardsym:vendor_suppressed,S")
+__declspec(dllexport) int vendor_suppressed(void) { return 73; }
+__declspec(dllexport) int vendor_normal(void) { return 73; }
+C
+"$clang" --target="$target" -ffunction-sections -c suppression.c -o suppression.obj
+"$readobj" --coff-directives suppression.obj | grep -Fiq '/guardsym:vendor_suppressed,S'
+"$mld" --pe --dll --guard CF -o suppression.dll suppression.obj authored.obj targets.obj
+"$readobj" --file-headers --coff-load-config --coff-exports --sections suppression.dll > suppression.txt
+grep -Fq 'CF_FUNCTION_TABLE_SIZE_5BYTES' suppression.txt
+grep -Fq 'GuardCFFunctionCount: 2' suppression.txt
+test "$(config_u64 suppression.dll 184)" -eq 2
+normal=$(awk '/Name: vendor_normal$/ {getline; print $2}' suppression.txt)
+suppressed=$(awk '/Name: vendor_suppressed$/ {getline; print $2}' suppression.txt)
+test -n "$normal"
+test -n "$suppressed"
+test "$((normal))" -ne "$((suppressed))"
+guard_offset=$(awk '/Name: \.guard / {guard=1} guard && /PointerToRawData:/ {print $2; exit}' suppression.txt)
+test -n "$guard_offset"
+guard_rva=$(awk '/Name: \.guard / {guard=1} guard && /VirtualAddress:/ {print $2; exit}' suppression.txt)
+image_base=$(awk '/^  ImageBase:/ {print $2}' suppression.txt)
+jump_address=$(config_u64 suppression.dll 176)
+jump_offset=$((guard_offset + jump_address - image_base - guard_rva))
+first_jump=$(od -An -tu4 -j "$jump_offset" -N 4 suppression.dll)
+second_jump=$(od -An -tu4 -j "$((jump_offset + 5))" -N 4 suppression.dll)
+test "$((second_jump - first_jump))" -eq 16
+test "$(od -An -tu1 -j "$((jump_offset + 4))" -N 1 suppression.dll)" -eq 0
+test "$(od -An -tu1 -j "$((jump_offset + 9))" -N 1 suppression.dll)" -eq 0
+first_fid=$(od -An -tu4 -j "$((guard_offset))" -N 4 suppression.dll)
+second_fid=$(od -An -tu4 -j "$((guard_offset + 5))" -N 4 suppression.dll)
+test "$first_fid" -lt "$second_fid"
+for entry in 0 5; do
+	rva=$(od -An -tu4 -j "$((guard_offset + entry))" -N 4 suppression.dll)
+	flag=$(od -An -tu1 -j "$((guard_offset + entry + 4))" -N 1 suppression.dll)
+	if [ "$rva" -eq "$((suppressed))" ]; then
+		test "$flag" -eq 1
+	else
+		test "$rva" -eq "$((normal))"
+		test "$flag" -eq 0
+	fi
+done
+"$mld" --pe --dll --guard NO -o suppression-inactive.dll suppression.obj authored.obj
+"$readobj" --coff-load-config suppression-inactive.dll | grep -Fq 'GuardCFFunctionCount: 0'
+cat > suppression-assembly.s <<'ASM'
+.section .text$private_vendor,"xr",discard,private_vendor
+.def private_vendor
+.scl 3
+.type 32
+.endef
+private_vendor:
+	retq
+.section .drectve,"yn"
+.ascii " /GUARDSYM:private_vendor,S"
+ASM
+"$clang" --target="$target" -c suppression-assembly.s -o suppression-assembly.obj
+"$mld" --pe --dll --guard CF -o suppression-assembly.dll suppression-assembly.obj
+"$readobj" --coff-load-config suppression-assembly.dll > suppression-assembly.txt
+grep -Fq 'CF_FUNCTION_TABLE_SIZE_5BYTES' suppression-assembly.txt
+grep -Fq 'GuardCFFunctionCount: 1' suppression-assembly.txt
+
 cat > invalid.s <<'ASM'
 .section .gfids$y,"dr"
 	.long 0xffffffff

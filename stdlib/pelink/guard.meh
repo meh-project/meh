@@ -9,12 +9,21 @@ const guardInstrumented:int64 = 0x100
 const guardFunctionTablePresent:int64 = 0x400
 const guardLongJumpTablePresent:int64 = 0x10000
 const guardEHTargetTablePresent:int64 = 0x400000
+const guardFunctionTableFlagsByte:int64 = 0x10000000
+const guardFIDSuppressed:int64 = 1
+
+class guardSymbol
+{
+	input:linkObject
+	name:string
+	symbol:object.COFFSymbol
+}
 
 class guardOffsets
 {
-	values:map[int64]bool
+	values:map[int64]int64
 
-	fn init() { self.values = new(map[int64]bool) }
+	fn init() { self.values = new(map[int64]int64) }
 }
 
 class guardTable
@@ -33,12 +42,17 @@ class guardTable
 
 	fn add(address:location)
 	{
+		self.addWithFlags(address, 0)
+	}
+
+	fn addWithFlags(address:location, flags:int64)
+	{
 		if address == nil or address.section == nil or address.offset >= address.section.size { ret }
 		offsets = self.seen[address.section.name]
 		if offsets == nil { offsets = new guardOffsets; self.seen[address.section.name] = offsets }
-		if offsets.values[address.offset] { ret }
-		offsets.values[address.offset] = true
-		append(self.targets, address)
+		previous, present = offsets.values[address.offset]
+		offsets.values[address.offset] = previous | flags
+		if !present { append(self.targets, address) }
 	}
 }
 
@@ -47,6 +61,7 @@ class guardImage
 	section:imageSection
 	tables:[]guardTable
 	flags:int64
+	width:int64
 }
 
 fn guardMetadata(name:string) bool
@@ -65,6 +80,43 @@ fn guardObject(input:linkObject, feature:int64) bool
 
 extend class linkState
 {
+	fn registerGuardSymbol(input:linkObject, value:string) error
+	{
+		comma = strings.IndexOf(value, ",")
+		if comma <= 0 or strings.ToUpper(value[comma + 1:]) != "S" { ret linkError("invalid GUARDSYM directive") }
+		if !self.guardCF { ret nil }
+		entry = new guardSymbol
+		entry.name = value[:comma]; entry.input = input
+		for symbol = input.object.symbols
+		{
+			if symbol != nil and symbol.storage == object.COFFStatic and symbol.section > 0 and symbol.name == entry.name
+			{ entry.symbol = symbol; break }
+		}
+		if entry.symbol == nil { self.require(entry.name) }
+		append(self.guardSymbols, entry)
+		ret nil
+	}
+
+	fn resolveGuardSymbols() error
+	{
+		for entry = self.guardSymbols
+		{
+			if entry.symbol == nil
+			{
+				ref = new object.COFFSymbol
+				ref.name = entry.name; ref.storage = object.COFFExternal
+				owner, symbol, _ = self.foldSymbol(entry.input, ref)
+				if symbol != nil { entry.input = owner; entry.symbol = symbol }
+			}
+			symbol = entry.symbol
+			if symbol == nil or symbol.section <= 0 { ret linkError("GUARDSYM target is undefined: " + entry.name) }
+			section = entry.input.object.sections[symbol.section - 1]
+			if (section.flags & object.COFFExecute) == 0 or symbol.value >= section.size
+			{ ret linkError("GUARDSYM target is not executable: " + entry.name) }
+		}
+		ret nil
+	}
+
 	fn setGuardOption(option:string) error
 	{
 		if option == "" { ret nil }
@@ -177,8 +229,21 @@ extend class linkState
 				if !entry.data { self.addGuardCode(fids, entry.address) }
 			}
 		}
+		for entry = self.guardSymbols
+		{
+			address = self.symbolLocation(entry.input, entry.symbol)
+			if address == nil { ret nil, linkError("GUARDSYM target was discarded: " + entry.name) }
+			fids.addWithFlags(address, guardFIDSuppressed)
+		}
 		result = new guardImage
 		result.flags = guardInstrumented | guardFunctionTablePresent
+		result.width = 4
+		if len(self.guardSymbols) != 0
+		{
+			// GuardFlags defines one stride. Related tables carry zero flags.
+			result.width = 5
+			result.flags |= guardFunctionTableFlagsByte
+		}
 		if self.guardLongJump { result.flags |= guardLongJumpTablePresent }
 		result.tables = [fids, iat, jumps]
 		if self.guardEH
@@ -189,9 +254,10 @@ extend class linkState
 		size:int64 = 0
 		for table = result.tables
 		{
+			size = align(size, 4)
 			table.start = size
-			if len(table.targets) > (maxImage - size) / 4 { ret nil, linkError("guard metadata exceeds PE image limit") }
-			size += len(table.targets) * 4
+			if len(table.targets) > (maxImage - size) / result.width { ret nil, linkError("guard metadata exceeds PE image limit") }
+			size += len(table.targets) * result.width
 		}
 		if size != 0
 		{
@@ -283,10 +349,16 @@ extend class linkState
 			{
 				if table.name != "iat" and !self.executableSection(location.section)
 				{ ret linkError("CFG target is in a non-executable output section") }
-				append(entries, location.rva())
+				flags = table.seen[location.section.name].values[location.offset]
+				append(entries, (location.rva() << 8) | flags)
 			}
 			sort.Sort(entries)
-			for index, rva = entries { put(core.section.data, table.start + index * 4, 4, rva) }
+			for index, entry = entries
+			{
+				at = table.start + index * core.width
+				put(core.section.data, at, 4, entry >> 8)
+				if core.width == 5 { put(core.section.data, at + 4, 1, entry & 255) }
+			}
 		}
 		ret nil
 	}
