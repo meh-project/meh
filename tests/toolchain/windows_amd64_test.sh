@@ -1652,6 +1652,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_qualified_library_test.sh" "$compiler" "$stdlib" "$mld" "$work/qualified-library" "$clang"
 	sh "$root/tests/toolchain/windows_library_exclusion_test.sh" "$compiler" "$stdlib" "$mld" "$work/library-exclusion" "$clang"
 	sh "$root/tests/toolchain/windows_mingw_unwind_test.sh" "$mld" "$work/mingw-unwind" "$clang"
+	sh "$root/tests/toolchain/windows_mingw_weak_test.sh" "$compiler" "$stdlib" "$mld" "$work/mingw-weak" "$clang"
 	sh "$root/tests/toolchain/windows_subsystem_test.sh" "$compiler" "$stdlib" "$mld" "$work/subsystem" "$clang"
 	sh "$root/tests/toolchain/windows_entry_test.sh" "$compiler" "$stdlib" "$mld" "$work/entry" "$clang"
 	llvm_bin=$(dirname "$readobj")
@@ -2029,6 +2030,24 @@ ASM
 			"$clang" --target=x86_64-pc-windows-msvc -c "$work/comdat-compat/$stem.s" -o "$work/comdat-compat/$stem.obj"
 		done
 	done
+	mkdir "$work/comdat-compat/inputs"
+	cat > "$work/comdat-compat/inputs/size-clang.c" <<'C'
+__declspec(selectany) int mixed_data = 71;
+int same_size_probe(void) { return mixed_data; }
+C
+	cat > "$work/comdat-compat/inputs/size-gnu.s" <<'ASM'
+.section .data$mixed_data,"dw",same_size,mixed_data
+.p2align 4
+.globl mixed_data
+mixed_data:
+	.long 73
+	.zero 12
+ASM
+	sed -e 's/\.long 73/.quad 73/' -e 's/\.zero 12/.zero 8/' "$work/comdat-compat/inputs/size-gnu.s" > "$work/comdat-compat/inputs/size-gnu-large.s"
+	sed -e 's/same_size/discard/' -e '/\.p2align/d' -e '/\.zero/d' "$work/comdat-compat/inputs/size-gnu-large.s" > "$work/comdat-compat/inputs/size-any-large.s"
+	for part in size-clang.c size-gnu.s size-gnu-large.s size-any-large.s; do
+		"$clang" --target=x86_64-w64-windows-gnu -c "$work/comdat-compat/inputs/$part" -o "$work/comdat-compat/${part%.*}.obj"
+	done
 	"$compiler" build "$root/tests/toolchain/fixtures/windows_coff_comdat.meh" --stdlib "$stdlib" \
 		--runtime full --static-runtime --static-stdlib -o "$work/comdat-compat/check"
 	"$work/comdat-compat/check" "$work/comdat-compat"
@@ -2045,6 +2064,17 @@ fn main() int64
 MEH
 	pure_build "$work/comdat-compat/main.meh" -o "$work/comdat-compat/client.exe"
 	run_windows "$work/comdat-compat/client.exe"
+	for pair in paddingfirst:73 clangfirst:71; do
+		name=${pair%:*}
+		expect=${pair#*:}
+		cat > "$work/comdat-compat/$name.meh" <<MEH
+@link windows $name
+extern fn same_size_probe() int32
+fn main() int64 { if same_size_probe() == $expect { ret 73 }; ret 1 }
+MEH
+		pure_build "$work/comdat-compat/$name.meh" -o "$work/comdat-compat/$name.exe"
+		run_windows "$work/comdat-compat/$name.exe"
+	done
 
 	mkdir "$work/bigobj"
 	awk 'BEGIN {
