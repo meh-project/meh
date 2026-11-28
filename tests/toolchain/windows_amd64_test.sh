@@ -1634,6 +1634,8 @@ WINDOWS_TEST_CLANG="$clang" build "$work/mixed/main.meh" --cc "$work/mixed/clang
 grep -Fq ' -c ' "$work/mixed-wrapper.log"
 if grep -Fq ' -E ' "$work/mixed-wrapper.log"; then exit 1; fi
 
+sh "$root/tests/toolchain/windows_debug_info_test.sh" "$compiler" "$stdlib" "$work/debug-info" "$clang"
+
 if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_def_test.sh" "$compiler" "$stdlib" "$mld" "$work/definition" "$clang"
 	sh "$root/tests/toolchain/windows_exe_exports_test.sh" "$compiler" "$stdlib" "$mld" "$work/exe-exports" "$clang"

@@ -339,6 +339,9 @@ groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`. MinGW unwind sections with implicit COMDAT associations
 follow the selected function. Discardable DWARF sections keep their full
 names for debuggers, including when the executable also has profile symbols.
+Build Windows AMD64 targets with `--debug-info` to embed DWARF function names
+and source lines in PE executables and DLLs. The same option adds DWARF to
+COFF objects and static libraries.
 
 When a foreign object declares a function or data symbol as `dllimport`
 and its definition is already part of the same image, the linker resolves
