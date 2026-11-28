@@ -46,6 +46,18 @@ link() {
 }
 link --default-library chosen -o default.exe
 link --default-library chosen --exclude-default-library Chosen.LIB -o excluded.exe
+cat > disallow.c <<'C'
+#pragma comment(linker, "/DiSaLlOwLiB:chosen.lib")
+#pragma comment(lib, "chosen")
+#pragma comment(lib, "fallback")
+void ExitProcess(unsigned);
+int value(void);
+void entry(void) { ExitProcess(value()); }
+C
+"$clang" --target=x86_64-pc-windows-msvc -c disallow.c -o disallow.obj
+"$llvm_bin/llvm-readobj" --coff-directives disallow.obj | grep -Fiq '/disallowlib:chosen.lib'
+"$mld" --pe --entry entry -L 'sdk path' -o disallow.exe disallow.obj kernel.lib
+"$mld" --pe --entry entry -L 'sdk path' -o disallow-explicit.exe disallow.obj kernel.lib 'sdk path/chosen.lib'
 link --default-library chosen explicit.lib -o precedence.exe
 link --no-default-libraries --default-library missing explicit.lib -o explicit.exe
 if link --no-default-libraries --default-library chosen -o unresolved.exe > unresolved.log 2>&1; then exit 1; fi
@@ -177,7 +189,7 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
 		test "$rc" -eq "$2"
 	done
-	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75' 'project-fallback 77'; do
+	for pair in 'default 73' 'excluded 74' 'disallow 74' 'disallow-explicit 73' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75' 'project-fallback 77'; do
 		set -- $pair
 		rc=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
