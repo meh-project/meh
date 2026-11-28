@@ -218,6 +218,12 @@ CASES
  run build "$fixture/record_map_values/main.meh" "$work/record-map-values"
  execute_workers "$work/record-map-values" 1
  printf 'PASS native map record copies, defaults, iteration and cleanup: %s\n' "$pipeline"
+ run build "$root/tests/toolchain/fixtures/coroutine_rune_record_lifetimes/main.meh" "$work/rune-record-lifetimes"
+ execute_workers "$work/rune-record-lifetimes" 2
+ printf 'PASS native rune iteration and nested record stores in suspending code: %s\n' "$pipeline"
+ run build "$fixture/arm64_assembly/main.meh" "$work/arm64-assembly"
+ execute_workers "$work/arm64-assembly" 2
+ printf 'PASS native ARM64 assembly from a hosted AMD64 coroutine programme: %s\n' "$pipeline"
  run build "$fixture/record_callable/main.meh" "$work/record-callable"
  execute_workers "$work/record-callable" 1
  printf 'PASS native callable record arguments preserve value semantics: %s\n' "$pipeline"
