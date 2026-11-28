@@ -470,6 +470,19 @@ point `--stdlib` at that checkout's `stdlib` directory.
 & 'C:\Tools\mehc.exe' build .\main.meh --stdlib 'C:\Source\meh\stdlib'
 ```
 
+From the repository root, run the Windows-host smoke test with an existing
+compiler and a runner. Use `env` from a Windows POSIX shell, or pass a launcher
+that preserves the working directory, arguments, environment and exit status.
+The optional standard-library argument uses the path visible to Windows.
+
+```sh
+sh tests/toolchain/windows_host_smoke_test.sh env /c/Tools/mehc.exe 'C:/Source/meh/stdlib'
+```
+
+The test runs a project in a directory with spaces and non-ASCII characters,
+restores its executable from the build cache and checks that a failed link
+preserves the executable.
+
 When building macOS output from Windows, give the built-in Mach-O linker a
 locally staged SDK via `--sysroot` or an absolute `SDKROOT` path. If the
 inputs need compiler-rt builtins, point `MEH_DARWIN_BUILTINS` to a matching
