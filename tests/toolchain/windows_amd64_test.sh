@@ -91,6 +91,23 @@ grep -Fq 'DIR64' "$work/console.txt"
 grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
 
+mkdir "$work/weak"
+"$compiler" build "$root/tests/toolchain/fixtures/windows_coff_weak.meh" --stdlib "$stdlib" \
+	--runtime full --static-runtime --static-stdlib -o "$work/weak/make-images"
+"$work/weak/make-images" "$work/weak"
+"$readobj" --symbols --relocations "$work/weak/weak.obj" > "$work/weak/symbols.txt"
+grep -Fq 'StorageClass: WeakExternal' "$work/weak/symbols.txt"
+grep -Fq 'IMAGE_REL_AMD64_REL32 fixture_hook' "$work/weak/symbols.txt"
+run_windows "$work/weak/fallback.exe"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	code=0
+	"$WINDOWS_AMD64_RUNNER" "$work/weak/override.exe" || code=$?
+	if [ "$code" -ne 74 ]; then
+		printf 'Weak symbol override returned %s (expected 74)\n' "$code" >&2
+		exit 1
+	fi
+fi
+
 mkdir "$work/memory"
 cp "$stdlib/runtime/asm/memory_windows_x86_64.s" "$work/memory/"
 sed '1d' "$stdlib/runtime/coro_memory_windows_x86_64.meh" > "$work/memory/platform.meh"
