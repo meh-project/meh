@@ -292,10 +292,15 @@ accepts the developer environment's `INCLUDE` and `LIB` search paths. Use
 `mld --pe --help` to link COFF objects and libraries directly. The import
 library produced by `mld --pe --dll` supports both function and data exports.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
-The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
+The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
+
+To select a custom Win64 entry point in a Meh target, use
+`LinkFlags("release", "/ENTRY:entry_symbol")`. The selected entry point
+is responsible for any startup required by its code. A DLL entry point
+uses the Win32 `DllMain` signature.
 
 For a DLL with an export list in a module-definition file, use
 `mld --pe --dll --def exports.def` or include the `.def` path in the Meh

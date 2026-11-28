@@ -1588,6 +1588,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_def_test.sh" "$compiler" "$stdlib" "$mld" "$work/definition" "$clang"
 	sh "$root/tests/toolchain/windows_image_options_test.sh" "$compiler" "$stdlib" "$mld" "$work/image-options" "$clang"
 	sh "$root/tests/toolchain/windows_subsystem_test.sh" "$compiler" "$stdlib" "$mld" "$work/subsystem" "$clang"
+	sh "$root/tests/toolchain/windows_entry_test.sh" "$compiler" "$stdlib" "$mld" "$work/entry" "$clang"
 	llvm_bin=$(dirname "$readobj")
 	resource_dir="$work/resources"
 	mkdir "$resource_dir"
