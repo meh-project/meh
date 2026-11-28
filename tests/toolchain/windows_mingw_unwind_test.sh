@@ -9,27 +9,29 @@ llvm_bin=$(dirname "$readobj")
 
 mkdir -p "$work"
 cd "$work"
-printf 'inline int add(int n) { return n + 13; }\n' > shared.h
+printf 'inline int add_offset(int n) { return n + 13; }\n' > shared.h
 cat > provider.cc <<'CPP'
 #include "shared.h"
-extern "C" int left() { return add(22); }
+extern "C" int left() { return add_offset(22); }
 CPP
 cat > main.cc <<'CPP'
 #include "shared.h"
 extern "C" int left();
 extern "C" void ExitProcess(unsigned);
-extern "C" void entry() { ExitProcess(left() + add(25)); }
+extern "C" void entry() { ExitProcess(left() + add_offset(25)); }
 CPP
-for source in provider main; do
-	"$clang" --target=x86_64-w64-windows-gnu -O0 -g0 -ffunction-sections -c "$source.cc" -o "$source.obj"
-done
 printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
 "$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
-"$llvm_bin/llvm-ar" rcs provider.lib provider.obj
-"$mld" --pe --entry entry -o direct.exe provider.obj main.obj kernel.lib
-"$mld" --pe --entry entry -o archive.exe main.obj provider.lib kernel.lib
+for debug in g0 gdwarf; do
+	for source in provider main; do
+		"$clang" --target=x86_64-w64-windows-gnu -O0 "-$debug" -ffunction-sections -c "$source.cc" -o "$source-$debug.obj"
+	done
+	"$llvm_bin/llvm-ar" rcs "provider-$debug.lib" "provider-$debug.obj"
+	"$mld" --pe --entry entry -o "direct-$debug.exe" "provider-$debug.obj" "main-$debug.obj" kernel.lib
+	"$mld" --pe --entry entry --profile-symbols -o "archive-$debug.exe" "main-$debug.obj" "provider-$debug.lib" kernel.lib
+done
 
-for image in direct.exe archive.exe; do
+for image in direct-g0.exe archive-g0.exe direct-gdwarf.exe archive-gdwarf.exe; do
 	"$readobj" --unwind "$image" > unwind.txt
 	test "$(grep -c 'RuntimeFunction {' unwind.txt)" = 3
 	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
@@ -38,3 +40,10 @@ for image in direct.exe archive.exe; do
 		test "$status" -eq 73
 	fi
 done
+for image in direct-gdwarf.exe archive-gdwarf.exe; do
+	"$readobj" --sections "$image" > sections.txt
+	grep -Fq 'Name: .debug_info ' sections.txt
+	grep -Fq 'Name: .debug_line ' sections.txt
+	"$llvm_bin/llvm-dwarfdump" --verify "$image"
+done
+"$readobj" --symbols archive-gdwarf.exe | grep -Fq 'Name: _Z10add_offseti'
