@@ -18,12 +18,20 @@ class WindowsBuildCache
 	stackReserve:uint64
 	inputs:[]pelink.Input
 	runtime:pelink.Input
+	workspace:string
+	native:[]WindowsNativeSnapshot
+	nativeTools:map[string]BuildToolInput
+
+	fn close()
+	{
+		if self.workspace != "" { cleanupBuildWorkspace(self.workspace) }
+	}
 
 	fn restore(path:string, o:BuildOptions) bool
 	{
 		record = readBuildCacheRecord(buildCacheRecordPath(self.directory, self.artifact), self.identity, o.cacheRecordLimit)
 		if record == nil or !cachedArtifactMatchesTarget(record.artifact, self.triple, self.archive or self.dll, self.archive) { ret false }
-		if !self.libraries.matches(record.linkProof) { ret false }
+		if !self.libraries.matches(record.linkProof) or !self.nativeToolsUnchanged() { ret false }
 		if self.dll
 		{
 			if len(record.header) == 0 or len(record.importLibrary) == 0 or libraryHeaderConflicts(path) { ret false }
@@ -64,22 +72,34 @@ class WindowsBuildCache
 	}
 }
 
-// Capture the same inputs that the in-process linker consumes. C and C++
-// can read headers through a foreign driver. The analyser has already captured
-// user DLL contracts and buildFlags includes the acquired Meh provider images.
+// Capture the linker inputs and the exact preprocessed C and C++ sources.
+// The analyser has already captured user DLL contracts, and build flags
+// include the acquired Meh provider images.
 fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, libraryMode:bool, hosted:bool) WindowsBuildCache
 {
 	if !a.sourceInputs.captured() { ret nil }
 	assets, failure = windowsBuildAssets(a, items, primary, o)
 	if failure != "" { ret nil }
-	for asset = assets { if asset.kind != "asm" { ret nil } }
+	cache = new WindowsBuildCache
+	keep = false
+	defer { if !keep { cache.close() } }
+	for asset = assets
+	{
+		if asset.kind == "asm" { continue }
+		tmp = buildWorkspace()
+		if os.Mkdirall(tmp, 0o700) != nil { ret nil }
+		cache.workspace = tmp
+		cache.native = new([]WindowsNativeSnapshot)
+		cache.nativeTools = new(map[string]BuildToolInput)
+		break
+	}
 	for provider = [o.externalRuntimePath, o.externalStdlibPath]
 	{
 		if provider == "" { continue }
 		_, e = readProviderImage(o, provider)
 		if e != nil { ret nil }
 	}
-	inputs, e = windowsBuildInputs(a, items, primary, o, "", assets)
+	inputs, e = windowsBuildInputs(a, items, primary, o, cache.workspace, assets, cache)
 	if e != nil { ret nil }
 	runtime:pelink.Input = nil
 	if hosted and o.staticRuntime
@@ -93,7 +113,8 @@ fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:st
 		cacheDigestField(hash, input.name)
 		cacheDigestBytes(hash, input.data)
 	}
-	flags = cacheField("windows-coff-artifact-v2") + cacheField(primary) + cacheField(cacheDigestFinish(hash))
+	flags = cacheField("windows-coff-artifact-v3") + cacheField(primary) + cacheField(cacheDigestFinish(hash))
+	for unit = cache.native { flags += cacheField(unit.identity) }
 	if runtime != nil { flags += cacheField(runtime.name) + cacheField(moduleDigest(runtime.data)) }
 	stackReserve:uint64 = 0
 	if !libraryMode { stackReserve = windowsExecutableStackReserve(a, primary) }
@@ -103,7 +124,6 @@ fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:st
 	if !a.sourceInputs.freeze() { ret nil }
 	identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
 	if identity == "" { ret nil }
-	cache = new WindowsBuildCache
 	cache.directory = buildCacheDir(primary, os.Isdir(primary), o)
 	cache.artifact = stemName(output)
 	cache.identity = identity
@@ -114,5 +134,6 @@ fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:st
 	cache.stackReserve = stackReserve
 	cache.inputs = inputs
 	cache.runtime = runtime
+	keep = true
 	ret cache
 }

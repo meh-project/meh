@@ -300,7 +300,12 @@ The build cache can restore Windows executables, static libraries and DLLs
 from their Meh sources and captured linker inputs. DLL entries include the
 import library and generated header. Before restoring an entry, the compiler
 checks that implicit SDK libraries still resolve to the same paths and
-contents. Builds with C or C++ sources still compile and link each time.
+contents. With ordinary Clang C or C++ builds, the compiler preprocesses
+each source before checking the cache. This accounts for the current
+header search results, SDK headers and expanded macros. A cache hit
+skips native code generation and linking. Compiler wrappers and Clang
+configurations that change the driver recipe use the ordinary build path.
+The compiler also uses that path if Clang rejects its preprocessed input.
 
 From a checkout with an existing `mehc`, build the Windows AMD64
 distribution with the following command.

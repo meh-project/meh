@@ -17,7 +17,6 @@ ARM64, and Windows on AMD64.
   support for foreign inputs.
 - Verify Windows Unix-domain sockets.
 - Add Windows CPU sampling.
-- Capture C/C++ headers for Windows build-cache reuse.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

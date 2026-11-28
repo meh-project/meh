@@ -1,0 +1,120 @@
+@mod mehc
+@inc compiler
+@inc os
+@inc pelink
+@inc strings
+
+class WindowsNativeSnapshot
+{
+	index:int64
+	args:[]string
+	identity:string
+}
+
+fn windowsNativeArguments(driver:string, o:BuildOptions) []string
+{
+	args = [driver, "--target=" + selectedTarget(o), "--sysroot=" + o.sysroot]
+	for flag = windowsNativeIncludeArguments(o, windowsSDKVersion(o)) { append(args, flag) }
+	ret args
+}
+
+// Cache the ordinary Clang pipeline. Configured drivers with extra input
+// mechanisms and wrappers retain their original one-step invocation.
+fn windowsSnapshotTool(tool:string) BuildToolInput
+{
+	overrides, _ = os.Getenv("CCC_OVERRIDE_OPTIONS")
+	if overrides != "" { ret nil }
+	file, e = os.Open(tool, "r")
+	if e != nil { ret nil }
+	magic = bytes(4)
+	count, e = file.read(magic)
+	closeError = file.close()
+	if e != nil or closeError != nil or count != 4 or (magic[0] == 35 and magic[1] == 33) { ret nil }
+	input, e = ordinaryToolInput(tool)
+	if e != nil { ret nil }
+	ret input
+}
+
+fn windowsSnapshotClangPlan(tool:string, args:[]string, asset:compiler.AssemblyDirective) string
+{
+	for flag = ["-###", "-c", asset.path, "-o", "-"] { append(args, flag) }
+	_, plan, status, failure = runCmd(args)
+	if status != "0" or failure != "" or !strings.Contains(plan, "clang version ") or
+		strings.Contains(plan, "Configuration file:") { ret "" }
+	// The declared driver must own the single integrated frontend job.
+	binding, e = os.Realpath(tool)
+	if e != nil { ret "" }
+	found = false
+	for detail = strings.Split(plan, "\n")
+	{
+		line = strings.Trim(detail)
+		if !strings.HasPrefix(line, "\"") { continue }
+		end = strings.IndexOf(line, "\" \"-cc1\" ")
+		if found or end < 1 { ret "" }
+		frontend, e = os.Realpath(strings.Replace(line[1:end], "\\\\", "\\"))
+		if e != nil or frontend != binding { ret "" }
+		found = true
+	}
+	if !found { ret "" }
+	ret plan
+}
+
+fn captureWindowsNativeSnapshot(asset:compiler.AssemblyDirective, index:int64, cache:WindowsBuildCache, o:BuildOptions) WindowsNativeSnapshot, pelink.Input
+{
+	if o.sysroot == "" or !os.Isdir(o.sysroot) { ret nil, nil }
+	driver = nativeCompiler(o, asset.kind == "cpp")
+	args = windowsNativeArguments(driver, o)
+	tool = cache.nativeTools[driver]
+	if tool == nil
+	{
+		tool = windowsSnapshotTool(driver)
+		if tool == nil { ret nil, nil }
+		cache.nativeTools[driver] = tool
+	}
+	plan = windowsSnapshotClangPlan(driver, args, asset)
+	if plan == "" { ret nil, nil }
+	dir = os.PathJoin(cache.workspace, index.str())
+	if os.Mkdir(dir, 0o700) != nil { ret nil, nil }
+	// Keep the original base name for Clang's main file record.
+	source = os.PathJoin(dir, os.Base(asset.path))
+	command = windowsNativeArguments(driver, o)
+	for flag = ["--no-default-config", "-E", asset.path, "-o", source] { append(command, flag) }
+	printVerbose(o, command)
+	_, _, status, failure = runCmd(command)
+	if status != "0" or failure != "" { ret nil, nil }
+	data, e = readBuildCacheBytes(source, pelink.MaxInputBytes)
+	if e != nil { ret nil, nil }
+	snapshot = new WindowsNativeSnapshot
+	snapshot.index = index
+	snapshot.identity = cacheField(tool.identity) + cacheField(plan) + cacheField(moduleDigest(data))
+	language = "cpp-output"
+	if asset.kind == "cpp" { language = "c++-cpp-output" }
+	snapshot.args = [driver, "--no-default-config", "--target=" + selectedTarget(o), "--sysroot=" + o.sysroot, "-x", language]
+	for flag = ["-c", source, "-o", os.PathJoin(cache.workspace, index.str() + ".obj")] { append(snapshot.args, flag) }
+	ret snapshot, new pelink.Input(asset.path, nil)
+}
+
+extend class WindowsBuildCache
+{
+	fn nativeToolsUnchanged() bool
+	{
+		if len(self.native) == 0 { ret true }
+		for _, tool = self.nativeTools { if !tool.matches() { ret false } }
+		ret true
+	}
+
+	fn compileNative(o:BuildOptions) bool
+	{
+		if !self.nativeToolsUnchanged() { ret false }
+		for unit = self.native
+		{
+			printVerbose(o, unit.args)
+			_, _, status, failure = runCmd(unit.args)
+			if status != "0" or failure != "" { ret false }
+			data, e = readBuildCacheBytes(unit.args[len(unit.args) - 1], pelink.MaxInputBytes)
+			if e != nil { ret false }
+			self.inputs[unit.index].data = data
+		}
+		ret self.nativeToolsUnchanged()
+	}
+}

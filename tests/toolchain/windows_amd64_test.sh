@@ -1490,24 +1490,80 @@ cmp "$work/static-original.lib" "$work/static/weights.lib"
 grep -Fq 'Name: weights.Mix' "$work/static.txt"
 test ! -s "$MEH_WINDOWS_TOOL_LOG"
 
+mkdir "$work/mixed/include"
+printf '#define STEP 2\n' > "$work/mixed/include/step.h"
+printf '#include "step.h"\n' > "$work/mixed/include/config.h"
 cat > "$work/mixed/fixture.c" <<'C'
+#include "include/config.h"
 long long fixture(long long a, double b, long long c, double d, long long e, double f)
 {
-	return a + (long long)b*2 + c*3 + (long long)d*4 + e*5 + (long long)f*6;
+	return a + (long long)b*STEP + c*3 + (long long)d*4 + e*5 + (long long)f*6;
 }
 C
+cat > "$work/mixed/variant.cpp" <<'CPP'
+#if __has_include("override.h")
+#include "override.h"
+#else
+#define VALUE 73
+#endif
+template<int N> int value() { return N; }
+extern "C" int native_variant() { return value<VALUE>(); }
+CPP
 cat > "$work/mixed/main.meh" <<'MEH'
 @impl c fixture "fixture.c"
+@impl cpp native_variant "variant.cpp"
 extern fn fixture(a:int64,b:float64,c:int64,d:float64,e:int64,f:float64) int64
+extern fn native_variant() int32
 fn main() int64
 {
 	if fixture(1,2.0,3,4.0,5,6.0) != 91 { ret 1 }
-	ret 73
+	ret int64(native_variant())
 }
 MEH
-# A header-free C fixture only needs a directory for the explicit SDK path.
-build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed.exe"
+build_mixed() {
+	build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" --verbose -o "$work/mixed.exe"
+}
+build_mixed > "$work/mixed-cold.log" 2>&1 || { cat "$work/mixed-cold.log" >&2; exit 1; }
 run_windows "$work/mixed.exe"
+cp "$work/mixed.exe" "$work/mixed-original.exe"
+rm "$work/mixed.exe"
+build_mixed > "$work/mixed-warm.log" 2>&1
+grep -Fq 'up to date (cached)' "$work/mixed-warm.log"
+grep -Fq ' -E ' "$work/mixed-warm.log"
+if grep -Fq ' -c ' "$work/mixed-warm.log"; then exit 1; fi
+cmp "$work/mixed.exe" "$work/mixed-original.exe"
+mv "$work/mixed/include/config.h" "$work/mixed/config-saved.h"
+if build_mixed > "$work/mixed-missing-header.log" 2>&1; then exit 1; fi
+grep -Fq 'config.h' "$work/mixed-missing-header.log"
+cmp "$work/mixed.exe" "$work/mixed-original.exe"
+mv "$work/mixed/config-saved.h" "$work/mixed/include/config.h"
+printf '#define STEP 3\n' > "$work/mixed/include/step.h"
+build_mixed > "$work/mixed-recompile.log" 2>&1
+grep -Fq ' -x cpp-output -c ' "$work/mixed-recompile.log"
+if cmp -s "$work/mixed.exe" "$work/mixed-original.exe"; then exit 1; fi
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	code=0
+	"$WINDOWS_AMD64_RUNNER" "$work/mixed.exe" || code=$?
+	test "$code" = 1
+fi
+printf '#define STEP 2\n' > "$work/mixed/include/step.h"
+printf '#define VALUE 75\n' > "$work/mixed/override.h"
+build_mixed > "$work/mixed-new-header.log" 2>&1
+grep -Fq ' -x c++-cpp-output -c ' "$work/mixed-new-header.log"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	code=0
+	"$WINDOWS_AMD64_RUNNER" "$work/mixed.exe" || code=$?
+	test "$code" = 75
+fi
+cat > "$work/mixed/clang-wrapper" <<'SH'
+#!/bin/sh
+exec "$WINDOWS_TEST_CLANG" "$@"
+SH
+chmod +x "$work/mixed/clang-wrapper"
+WINDOWS_TEST_CLANG="$clang" build "$work/mixed/main.meh" --cc "$work/mixed/clang-wrapper" \
+	--cxx "$work/mixed/clang-wrapper" --sysroot "$work/sdk" --verbose -o "$work/wrapped.exe" > "$work/mixed-wrapper.log" 2>&1
+grep -Fq ' -c ' "$work/mixed-wrapper.log"
+if grep -Fq ' -E ' "$work/mixed-wrapper.log"; then exit 1; fi
 
 if [ -n "$mld" ]; then
 	mkdir -p "$work/defaultlib/sdk/lib" "$work/defaultlib/client" "$work/defaultlib/standalone"
@@ -1591,6 +1647,7 @@ MEH
 	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
 	mkdir "$work/defaultlib/cached-dll"
 	cp "$work/defaultlib/cached-client/entry.lib" "$work/defaultlib/cached-dll/"
+	printf 'int native_bias(void) { return 0; }\n' > "$work/defaultlib/cached-dll/native.c"
 	cat > "$work/defaultlib/cached-dll/mehkfile" <<'MEHK'
 @inc mehk
 fn targets()
@@ -1603,11 +1660,13 @@ fn targets()
 MEHK
 	cat > "$work/defaultlib/cached-dll/vendor.meh" <<'MEH'
 @link windows entry
+@impl c native_bias "native.c"
 extern fn use_defaultlibs() int64
-fn Probe() int64 { ret use_defaultlibs() }
+extern fn native_bias() int32
+fn Probe() int64 { ret use_defaultlibs() + int64(native_bias()) }
 MEH
-	build "$work/defaultlib/cached-dll" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cached-vendor.dll"
-	check_dll_cache "$work/defaultlib/cached-vendor" build "$work/defaultlib/cached-dll" --sysroot "$work/defaultlib/sdk"
+	build "$work/defaultlib/cached-dll" --cc "$clang" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cached-vendor.dll"
+	check_dll_cache "$work/defaultlib/cached-vendor" build "$work/defaultlib/cached-dll" --cc "$clang" --sysroot "$work/defaultlib/sdk"
 	# Keep the compiler's automatic C source selection away from the archive producers.
 	rm "$work/defaultlib/client/client.obj"
 	cat > "$work/defaultlib/client/main.meh" <<'MEH'
