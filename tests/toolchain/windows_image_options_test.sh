@@ -339,7 +339,8 @@ state_value:
 .section .cache,"dr"
 	.long 17
 .section .drectve,"yn"
-.ascii " /merge:.original=.state /section:.state,rW,ALIGN=0x10000 /section:.cache,!k!p "
+.ascii " /merge:.original=.state "
+.ascii " /section:.state,rW,ALIGN=0x10000 /section:.cache,!k!p "
 ASM
 	"$clang" --target=x86_64-pc-windows-msvc -c state.s -o state.obj
 	"$mld" --pe --dll --section .text,ER --export write_state -o state.dll state.obj
@@ -385,6 +386,48 @@ MEHK
 	if "$mld" --pe --entry write_state --section .text,R -o invalid.exe state.obj > invalid.log 2>&1; then exit 1; fi
 	grep -Fq 'entry is not executable: write_state' invalid.log
 	test ! -e invalid.exe
+)
+
+mkdir "$work/definition-sections"
+(
+	cd "$work/definition-sections"
+	sed '/^\.ascii .*\/section:/d' ../section-options/state.s > state.s
+	"$clang" --target=x86_64-pc-windows-msvc -c state.s -o state.obj
+	cat > state.def <<'DEF'
+LIBRARY state
+SECTIONS ".state" CLASS 'legacy class' READ WRITE
+SEGMENTS
+ .cache READ SHARED
+VERSION 1.2
+EXPORTS
+ write_state
+DEF
+	"$mld" --pe --dll --section .state,R,ALIGN=0x10000 --def state.def -o state.dll state.obj
+	"$readobj" --sections --coff-exports state.dll > sections.txt
+	awk '/Name: \.state / { state = 1 } state && /Characteristics/ { found = ($3 == "(0xC0000040)"); state = 0 } END { exit !found }' sections.txt
+	awk '/Name: \.cache / { cache = 1 } cache && /Characteristics/ { found = ($3 == "(0x50000040)"); cache = 0 } END { exit !found }' sections.txt
+	grep -Fq 'Name: write_state' sections.txt
+	address=$(awk '/Name: \.state / { state = 1 } state && /VirtualAddress:/ { print $2; exit }' sections.txt)
+	test -n "$address"
+	test "$((address % 65536))" -eq 0
+	mkdir client direct
+	cp state.lib ../section-options/client/main.meh client/
+	(cd client && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../client.exe)
+	sed '/^@link /d' client/main.meh > direct/main.meh
+	sed 's|../state.obj /SeCtIoN:.text,ER|../state.obj /DeF:../app.definition|' ../section-options/direct/mehkfile > direct/mehkfile
+	printf 'NAME direct\nSECTIONS\n .state READ WRITE\n' > app.definition
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o direct.exe)
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for image in client.exe direct/direct.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+	printf 'LIBRARY invalid\nEXPORTS\n write_state\nSECTIONS\n .state WRITABLE\n' > invalid.def
+	if "$mld" --pe --dll --def invalid.def -o invalid.dll state.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid.def:5: invalid section attribute WRITABLE' invalid.log
+	test ! -e invalid.dll
 )
 
 mkdir stack
