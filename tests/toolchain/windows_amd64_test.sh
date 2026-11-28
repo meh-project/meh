@@ -99,14 +99,28 @@ mkdir "$work/weak"
 grep -Fq 'StorageClass: WeakExternal' "$work/weak/symbols.txt"
 grep -Fq 'IMAGE_REL_AMD64_REL32 fixture_hook' "$work/weak/symbols.txt"
 run_windows "$work/weak/fallback.exe"
+run_windows "$work/weak/no-library.exe"
+run_windows "$work/weak/alias.exe"
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	code=0
-	"$WINDOWS_AMD64_RUNNER" "$work/weak/override.exe" || code=$?
-	if [ "$code" -ne 74 ]; then
-		printf 'Weak symbol override returned %s (expected 74)\n' "$code" >&2
-		exit 1
-	fi
+	for example in override search-library; do
+		code=0
+		"$WINDOWS_AMD64_RUNNER" "$work/weak/$example.exe" || code=$?
+		if [ "$code" -ne 74 ]; then
+			printf 'Weak symbol %s returned %s (expected 74)\n' "$example" "$code" >&2
+			exit 1
+		fi
+	done
 fi
+
+mkdir "$work/weak/dll-client"
+cp "$work/weak/weak_export.lib" "$work/weak/dll-client/"
+cat > "$work/weak/dll-client/main.meh" <<'MEH'
+@link windows weak_export
+extern fn fixture_hook() int32
+fn main() int64 { ret int64(fixture_hook()) }
+MEH
+pure_build "$work/weak/dll-client/main.meh" -o "$work/weak/dll-client.exe"
+run_windows "$work/weak/dll-client.exe"
 
 mkdir "$work/memory"
 cp "$stdlib/runtime/asm/memory_windows_x86_64.s" "$work/memory/"
