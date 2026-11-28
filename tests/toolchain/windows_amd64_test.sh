@@ -1643,6 +1643,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_direct_dll_test.sh" "$compiler" "$stdlib" "$mld" "$work/direct-dll" "$clang"
 	sh "$root/tests/toolchain/windows_pseudo_reloc_test.sh" "$mld" "$work/pseudo-reloc" "$clang"
 	sh "$root/tests/toolchain/windows_mingw_lists_test.sh" "$mld" "$work/mingw-lists" "$clang" "$compiler" "$stdlib"
+	sh "$root/tests/toolchain/windows_library_options_test.sh" "$compiler" "$stdlib" "$mld" "$work/library-options" "$clang"
 	sh "$root/tests/toolchain/windows_mingw_unwind_test.sh" "$mld" "$work/mingw-unwind" "$clang"
 	sh "$root/tests/toolchain/windows_subsystem_test.sh" "$compiler" "$stdlib" "$mld" "$work/subsystem" "$clang"
 	sh "$root/tests/toolchain/windows_entry_test.sh" "$compiler" "$stdlib" "$mld" "$work/entry" "$clang"

@@ -316,6 +316,10 @@ Windows `LinkFlags` accept explicit COFF archives with either a `.lib` or
 Use `/WHOLEARCHIVE:library` to include all object members of one archive,
 or `/WHOLEARCHIVE` for all explicitly supplied archives. The standalone
 linker takes `--whole-archive-library library` or `--whole-archive`.
+Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
+to name a library searched before object-file defaults, and
+`/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit
+libraries retain priority.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
