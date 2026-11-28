@@ -222,6 +222,79 @@ DEF
 	fi
 )
 
+mkdir export-as
+(
+	cd export-as
+	cat > provider.c <<'C'
+#ifdef DIRECTIVES
+#pragma comment(linker, "/EXPORT:local=implementation,ExPoRtAs,public_name")
+#pragma comment(linker, "/EXPORT:ordinal_local=implementation,@17,NONAME,EXPORTAS,ordinal_public")
+#endif
+int implementation(void) { return 73; }
+C
+	cat > consumer.c <<'C'
+__declspec(dllimport) int local(void);
+__declspec(dllimport) int ordinal_local(void);
+__declspec(dllimport) void ExitProcess(unsigned);
+void entry(void) { ExitProcess(local() == 73 && ordinal_local() == 73 ? 73 : 1); }
+C
+	cat > aliases.def <<'DEF'
+EXPORTS
+	local=implementation == ignored EXPORTAS public_name
+	ordinal_local=implementation @17 NONAME EXPORTAS ordinal_public
+DEF
+	for source in provider consumer; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$source.c" -o "$source.obj"
+	done
+	"$clang" --target=x86_64-pc-windows-msvc -DDIRECTIVES -c provider.c -o directives.obj
+	for mode in definition directive; do
+		mkdir "$mode"
+		(
+			cd "$mode"
+			if [ "$mode" = definition ]; then set -- --def ../aliases.def ../provider.obj; else set -- ../directives.obj; fi
+			"$mld" --pe --dll -o aliases.dll "$@"
+			"$readobj" --coff-exports aliases.dll > exports.txt
+			grep -Fxq '  Name: public_name' exports.txt
+			if grep -Eq 'Name: (local|implementation|ordinal_public|ordinal_local|ignored)$' exports.txt; then exit 1; fi
+			"$readobj" --file-headers aliases.lib > library.txt
+			grep -Fxq 'Name type: export as' library.txt
+			grep -Fxq 'Export name: public_name' library.txt
+			grep -Fxq 'Name type: ordinal' library.txt
+			for symbol in local __imp_local ordinal_local __imp_ordinal_local; do
+				grep -Fxq "Symbol: $symbol" library.txt
+			done
+			"$mld" --pe --entry entry -o client.exe ../consumer.obj aliases.lib ../../import-mapping/kernel.lib
+			"$readobj" --coff-imports client.exe > imports.txt
+			grep -Fq 'Symbol: public_name ' imports.txt
+			grep -Eq 'Symbol: +\(17\)' imports.txt
+			if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+				result=0
+				"$WINDOWS_AMD64_RUNNER" "$PWD/client.exe" || result=$?
+				test "$result" -eq 73
+			fi
+		)
+	done
+	for spec in 'local=implementation EXPORTAS' 'local=implementation EXPORTAS public_name @17'; do
+		printf 'EXPORTS\n %s\n' "$spec" > invalid.def
+		if "$mld" --pe --dll --def invalid.def -o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+		grep -Fq 'EXPORTAS requires a final export name' invalid.log
+	done
+	if "$mld" --pe --dll --export 'local=implementation,EXPORTAS,public_name,@17' \
+		-o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'EXPORTAS requires a final export name' invalid.log
+	if "$mld" --pe --dll --export 'duplicate=implementation,EXPORTAS,public_name' --def aliases.def \
+		-o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'conflicting or duplicate export: public_name' invalid.log
+	cat > invalid.def <<'DEF'
+EXPORTS
+	local=implementation EXPORTAS first_public
+	local=implementation EXPORTAS second_public
+DEF
+	if "$mld" --pe --dll --def invalid.def -o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'conflicting import library symbol: local' invalid.log
+	test ! -e invalid.dll
+)
+
 mkdir constant-import
 (
 	cd constant-import

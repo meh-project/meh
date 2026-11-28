@@ -430,6 +430,9 @@ A GNU-style entry `public[=symbol] == lookup` exports `public` from the DLL
 and records `lookup` as the import library's lookup name. `NONAME` entries
 are imported by ordinal.
 
+Use `local[=symbol] EXPORTAS public` to publish `public` in the DLL and keep
+`local` as the symbol used by clients of the import library.
+
 A `CONSTANT` export adds `symbol` and `__imp_symbol` to the import library
 as two names for the same import address table slot. `DATA` exposes only
 `__imp_symbol`.
