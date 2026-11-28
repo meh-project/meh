@@ -645,6 +645,19 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	(cd "$work/inherited-descriptors" && run_windows "$work/inherited-descriptors/parent.exe" ./parent.exe)
 fi
 
+mkdir "$work/process-group"
+cp "$root/tests/toolchain/fixtures/windows_process/group.meh" "$work/process-group/main.meh"
+"$compiler" build "$work/process-group/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/process-group/group.exe"
+"$readobj" --coff-imports "$work/process-group/group.exe" > "$work/process-group/imports.txt"
+grep -Fq 'Symbol: GenerateConsoleCtrlEvent' "$work/process-group/imports.txt"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	(cd "$work/process-group" && run_windows "$work/process-group/group.exe" ./group.exe)
+	if [ -t 0 ] && [ -t 1 ]; then
+		(cd "$work/process-group" && run_windows "$work/process-group/group.exe" ./group.exe signal)
+	fi
+fi
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"

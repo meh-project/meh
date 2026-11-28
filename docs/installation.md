@@ -319,6 +319,12 @@ closes them. An explicit mapping can use a close-on-exec source. The startup
 descriptor block supports slots 0 through 7280, with the receiving C runtime
 free to enforce a smaller descriptor table.
 
+On Windows, `SpawnConfiguredGroup` with group zero creates a console process
+group. `ProcessGroup` reports the group for leaders created by the runtime
+until they are reaped. `SignalGroup` delivers `SIGBREAK` to members sharing
+the caller's console. Windows assigns membership at creation. A child can
+start a group or inherit its parent's group.
+
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
 

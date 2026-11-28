@@ -13,7 +13,8 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Complete the Windows native process controls used by `os`.
+- Implement group-wide termination for Windows child groups and define
+  Windows session creation for `os`.
 
 ### Later Windows work
 
