@@ -742,6 +742,12 @@ cp "$root/tests/toolchain/fixtures/windows_socket_descriptors.meh" "$work/socket
 	--runtime full --static-runtime --static-stdlib -o "$work/socket-descriptors/probe.exe"
 run_windows "$work/socket-descriptors/probe.exe"
 
+mkdir "$work/environment"
+cp "$root/tests/toolchain/fixtures/windows_environment.meh" "$work/environment/main.meh"
+"$compiler" build "$work/environment/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/environment/environment.exe"
+(cd "$work/environment" && MEH_PARITY_MIXED=initial run_windows "$work/environment/environment.exe")
+
 mkdir "$work/inherited-descriptors"
 cp "$root/tests/toolchain/fixtures/windows_process/inherited.meh" "$work/inherited-descriptors/main.meh"
 "$compiler" build "$work/inherited-descriptors/main.meh" --stdlib "$stdlib" --target windows/amd64 \
