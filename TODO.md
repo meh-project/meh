@@ -22,8 +22,6 @@ ARM64, and Windows on AMD64.
 
 - Lower cancellation-safe foreign calls with managed arguments and multiple
   results, as used by MehDOOM's `windowOpen`.
-- Support interface-valued lanes in AMD64 multiple-result calls, as used by
-  the MehDOOM viewer's GUI interfaces.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

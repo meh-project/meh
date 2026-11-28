@@ -7,14 +7,56 @@ extend class AMD64LeafCode
 {
 	fn hasMultiResult(sig:compiler.FnSig) bool { ret self.module!=nil and self.module.processFrames and sig!=nil and len(sig.results)>1 }
 
-	// Each private lane is a word containing a scalar or an owned pointer.
-	// Public C tuples have a separate layout and are not admitted here.
+	fn multiResultWords(sig:compiler.FnSig) int64
+	{
+		words=len(sig.results)
+		for t=sig.results { if self.pairType(t) { words+=1 } }
+		ret words
+	}
+
+	fn multiResultTable(sig:compiler.FnSig,index:int64) int64
+	{
+		word=len(sig.results)
+		for lane=0; lane<index; lane+=1 { if self.pairType(sig.results[lane]) { word+=1 } }
+		ret word
+	}
+
+	fn loadMultiResult(base:int64,offset:int64,sig:compiler.FnSig,index:int64)
+	{
+		self.recordArgumentMemory(amd64.MOVLoad,base,offset+8*index,new compiler.SType(compiler.TK.UInt,64,""))
+		if self.pairType(sig.results[index])
+		{ self.rawRoleMemory(amd64.MOVLoad,base,offset+8*self.multiResultTable(sig,index),2) }
+	}
+
+	fn stageMultiResult(slots:[]int64,sig:compiler.FnSig,index:int64)
+	{
+		if index>=len(slots) or slots[index]==0 { ret }
+		if self.pairType(sig.results[index]) { self.stageCancellationPair(slots[index]) }
+		else { self.stageCancellationResult(slots,index) }
+	}
+
+	fn takeMultiResult(slot:int64,t:compiler.SType)
+	{
+		if self.pairType(t) { self.frameMemory(amd64.MOVLoad,-8*(slot-1),2) }
+		self.takeCancellationResult(slot)
+	}
+
+	// Keep the value words first, then append the interface tables and any
+	// raw-role cells. Existing scalar tuples retain their layout.
 	fn multiCall(n:syntax.Node,callee:AMD64ScalarFunction,forward:compiler.FnSig,resultOwners:[]int64) int64
 	{
 		callee=self.module.rawRoleFunction(callee)
+		if forward!=nil
+		{
+			for index,t=callee.sig.results
+			{
+				if self.pairType(t)!=self.pairType(forward.results[index])
+				{ self.fail(n,"interface tuple forwarding requires matching result layouts"); ret 0 }
+			}
+		}
 		roles=amd64RawMultipleResults(callee.rawRoles)
 		if roles { for t=callee.sig.results { self.immediate(0,0); if !self.rawStage(n) { ret 0 } } }
-		for t=callee.sig.results { self.immediate(0,0); if !self.rawStage(n) { ret 0 } }
+		for word=0; word<self.multiResultWords(callee.sig); word+=1 { self.immediate(0,0); if !self.rawStage(n) { ret 0 } }
 		base=-8*(self.homeCount+self.depth)
 		// Record lanes are private addresses, including borrowed frame values.
 		// Root those addresses only; scalar words inside records stay untouched.
@@ -116,14 +158,18 @@ extend class AMD64LeafCode
 			if len(values)!=len(sig.results) { self.fail(n,"multiple return requires one value per result lane"); ret }
 			for index,value=values
 			{
-				t=sig.results[index]; self.expression(value); self.coerceDouble(self.types.Type(value),t); self.narrow(t)
+				t=sig.results[index]
+				if self.pairType(t) { self.functionValueAs(value,t) }
+				else { self.expression(value); self.coerceDouble(self.types.Type(value),t); self.narrow(t) }
 				if t.kind==compiler.TK.Bool { self.normaliseBoolean(0) }
 				if self.heapValueType(t)
 				{
-					if self.heapBorrowResultAt(sig,index)<0 { if !self.heapOwned(value) { self.heapAcquire(n,t) } }
+					if self.heapBorrowResultAt(sig,index)<0 { if !self.heapOwnedAs(value,t) { self.heapAcquire(n,t) } }
 					else if self.heapOwned(value) { self.fail(value,"borrowed result lanes require stable source aliases"); ret }
 				}
-				self.stageCancellationResult(self.cancellationResults,index)
+				self.stageMultiResult(self.cancellationResults,sig,index)
+				if self.pairType(t)
+				{ if !self.functionStage(n) { ret }; append(slots,self.homeCount+self.depth-1); continue }
 				if !self.pushRawExpressionTemporary(n,value,t) { ret }; append(slots,self.homeCount+self.depth)
 			}
 		}
@@ -131,7 +177,12 @@ extend class AMD64LeafCode
 		{
 			for index,t=sig.results
 			{
-				self.frameMemory(amd64.MOVLoad,base+8*index,0)
+				self.loadMultiResult(5,base,forwarded,index)
+				if self.pairType(t)
+				{
+					self.stageMultiResult(self.cancellationResults,sig,index)
+					if !self.functionStage(n) { ret }; append(slots,self.homeCount+self.depth-1); continue
+				}
 				self.coerceDouble(forwarded.results[index],t); self.narrow(t)
 				if t.kind==compiler.TK.Bool { self.normaliseBoolean(0) }
 				flags=self.rawMultiCallResults[amd64RecordAddressKey(forwardedCall)]; flag=int64(0)
@@ -145,15 +196,21 @@ extend class AMD64LeafCode
 		// dynamic roles have independent, rooted staging until this point.
 		for index,slot=slots
 		{
-			if index<len(self.cancellationResults) and self.cancellationResults[index]!=0 { self.takeCancellationResult(self.cancellationResults[index]) }
-			else { self.heapTemporary(slot,0) }
+			t=sig.results[index]
+			if index<len(self.cancellationResults) and self.cancellationResults[index]!=0 { self.takeMultiResult(self.cancellationResults[index],t) }
+			else
+			{
+				self.heapTemporary(slot,0)
+				if self.pairType(t) { self.heapTemporary(slot+1,2) }
+			}
 			self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),11); self.frameResultStore(11,index)
+			if self.pairType(t) { self.rawRoleMemory(amd64.MOVStore,11,8*self.multiResultTable(sig,index),2) }
 			if amd64RawMultipleResults(self.currentFunction.rawRoles)
 			{
 				flag=self.rawTemporaryRole(slot)
 				if flag!=0 and amd64RawWordType(sig.results[index]) { self.frameMemory(amd64.MOVLoad,-8*flag,10) }
 				else { self.immediate(10,0) }
-				self.rawRoleMemory(amd64.MOVStore,11,8*(len(sig.results)+index),10)
+				self.rawRoleMemory(amd64.MOVStore,11,8*(self.multiResultWords(sig)+index),10)
 			}
 		}
 		self.frameMemory(amd64.MOVLoad,-8*(len(sig.params)+1),0); self.finish()
