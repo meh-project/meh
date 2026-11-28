@@ -20,8 +20,9 @@ ARM64, and Windows on AMD64.
 
 ## Hosted AMD64 applications
 
-- Lower cancellation-safe foreign calls with managed arguments and multiple
-  results, as used by MehDOOM's `windowOpen`.
+- Lower cancellation through map teardown from MehDOOM's hosted AMD64
+  renderer.
+- Support the collection iteration rejected in MehDOOM's hosted AMD64 viewer.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

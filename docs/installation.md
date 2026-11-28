@@ -267,6 +267,13 @@ general shell utilities and signing tools remain platform tools.
 `opt`. Linking the resulting IR requires a compatible target ASan runtime.
 Native address checks cover memory regions poisoned by the ASan runtime.
 
+On Linux AMD64 with the checked hosted runtime, coroutines can call ordinary
+C functions with scalar, string, error and scalar-list arguments. C calls
+execute synchronously on the host thread stack. Managed arguments stay live
+while subsequent arguments are evaluated and until the call returns.
+Results may include several scalars, strings or errors. Cancellation is
+observed at Meh scheduling boundaries, including during argument evaluation.
+
 ## Cross builds
 
 For a Windows AMD64 console executable, run

@@ -317,6 +317,62 @@ meh_native_thread_join_host:
 	retq
 3:
 	ud2
+.globl meh_native_foreign_host
+.type meh_native_foreign_host,@function
+meh_native_foreign_host:
+	// r11 is the C target and r10 is the size of its stack arguments.
+	// The call is synchronous and borrows the suspended scheduler stack.
+	movq meh_tls_state@GOTTPOFF(%rip), %rax
+	cmpq $0, %fs:16(%rax)
+	je .Lforeign_direct
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	movq %rsp, %rbx
+	movq %fs:16(%rax), %r12
+	movq %r11, %r13
+	movq %fs:8(%rax), %r14
+	testq %r14, %r14
+	je .Lforeign_invalid
+	movq 8(%r14), %r15
+	testq %r15, %r15
+	je .Lforeign_invalid
+	movq 48(%r15), %r15
+	testq %r15, %r15
+	je .Lforeign_invalid
+	movq $0, %fs:8(%rax)
+	movq $0, %fs:16(%rax)
+	leaq -128(%r15), %rsp
+	subq %r10, %rsp
+	andq $-16, %rsp
+	// Keep the SysV register arguments intact while copying stack words.
+	xorl %eax, %eax
+.Lforeign_copy:
+	cmpq %r10, %rax
+	jae .Lforeign_call
+	movq 48(%rbx,%rax), %r11
+	movq %r11, (%rsp,%rax)
+	addq $8, %rax
+	jmp .Lforeign_copy
+.Lforeign_call:
+	callq *%r13
+	movq %rbx, %rsp
+	movq meh_tls_state@GOTTPOFF(%rip), %r10
+	movq %r14, %fs:8(%r10)
+	movq %r12, %fs:16(%r10)
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
+	retq
+.Lforeign_direct:
+	jmp *%r11
+.Lforeign_invalid:
+	ud2
+.size meh_native_foreign_host, .-meh_native_foreign_host
 .globl meh_native_cond_signal
 meh_native_cond_signal:
 	lock incl (%rdi)
