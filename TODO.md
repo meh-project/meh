@@ -20,10 +20,8 @@ ARM64, and Windows on AMD64.
 
 ## Hosted AMD64 applications
 
-- Lower indirect comparison calls with record-list elements in MehDOOM's
-  hosted AMD64 renderer.
-- Support foreign calls with interface-list arguments in MehDOOM's hosted
-  AMD64 viewer.
+- Lower cancellation through interface dispatch with record arguments in
+  MehDOOM's hosted AMD64 `GUI.handleEvent`.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

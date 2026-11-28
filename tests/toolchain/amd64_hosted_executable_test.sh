@@ -457,6 +457,9 @@ C
   MEH_LEAK=1 execute_workers "$work/foreign-tuple" 1
   MEH_LEAK=1 execute_workers "$work/foreign-tuple" 2
   printf 'PASS native C tuple calls retain managed arguments across operand suspension\n'
+  run build "$fixture/foreign_interface_list/main.meh" "$work/foreign-interface-list"
+  MEH_LEAK=1 execute_workers "$work/foreign-interface-list" 2
+  printf 'PASS native C calls retain interface lists across operand suspension\n'
  esac
 )
 # Keep the malformed SDK analysable, then exercise startup's exact ABI check.
