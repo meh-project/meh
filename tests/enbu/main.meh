@@ -43,6 +43,7 @@ fn roundTrip(format:iff.Format)
 fn main()
 {
 	if len(argv) == 2 and argv[0] == "check-compressed" { checkCompressedBundle(argv[1]); ret }
+	if len(argv) == 3 and argv[0] == "check-projection" { checkProjectedBundle(argv[1], argv[2]); ret }
 	roundTrip(iff.Format.IFF85)
 	roundTrip(iff.Format.IFF64)
 	roundTrip(iff.Format.Flex)
@@ -188,10 +189,16 @@ fn makeVariant(name:string, architecture:string, features:[]string, data:[]byte)
 	ret out
 }
 
-fn signedBundle(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool, changeCode:bool, extra:bool) enbu.Bundle
+fn signedBundleBytes(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool, changeCode:bool,
+	extra:bool, index:[]byte) []byte
 {
 	w, e = enbu.NewBufferWriter(iff.Format.Flex, nil, ""); successful(e)
-	if !removeOther { successful(w.Write("ENCL", "other", [byte(3)])) }
+	if !removeOther
+	{
+		successful(w.Write("ENCL", "other", [byte(3)]))
+		successful(w.Write("ENCL", "base", [byte(4)]))
+		successful(w.Write("ENCL", "z-tied", [byte(5)]))
+	}
 	successful(w.Write("META", "policy", [byte(7),8,9]))
 	code:[]byte = [1,2]
 	if changeCode { code[0] = 5 }
@@ -199,8 +206,15 @@ fn signedBundle(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool,
 	if extra { successful(w.WriteOpaque(strbytes("future!"), [byte(99)])) }
 	successful(w.Control("HASH", manifest)); successful(w.Control("MANF", manifest))
 	successful(w.Control("SIGN", signed)); successful(w.Control("SEAL", sealed))
+	if index != nil { successful(w.Control("INDX", index)) }
 	_, e = w.Finish(); successful(e)
 	data, e = w.Bytes(); successful(e)
+	ret data
+}
+
+fn signedBundle(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool, changeCode:bool, extra:bool) enbu.Bundle
+{
+	data = signedBundleBytes(manifest, signed, sealed, removeOther, changeCode, extra, nil)
 	bundle, e = enbu.Parse(data, nil); successful(e)
 	ret bundle
 }
@@ -208,16 +222,19 @@ fn signedBundle(manifest:[]byte, signed:[]byte, sealed:[]byte, removeOther:bool,
 fn authentication()
 {
 	platform = makeVariant("platform", "target", ["fast","base"], [byte(1),2])
+	platform.Flags = enbu.Required
 	other = makeVariant("other", "other", ["base"], [byte(3)])
+	baseline = makeVariant("base", "target", ["base"], [byte(4)])
+	tied = makeVariant("z-tied", "target", ["fast","base"], [byte(5)])
 	policy = declaration("policy", "META", enbu.Required | enbu.MutableMetadata, nil)
 	policy.Mode = enbu.MutableDigest; policy.Digest = bytes(32)
-	records = [platform, other, policy]
+	records = [platform, other, policy, baseline, tied]
 	manifest, e = enbu.EncodeManifest(records); successful(e)
 	mutateManifest(manifest)
-	reordered, e = enbu.EncodeManifest([policy, other, platform]); successful(e)
+	reordered, e = enbu.EncodeManifest([tied, baseline, policy, other, platform]); successful(e)
 	check(binary.Equal(manifest, reordered), "canonical entry ordering")
 	decoded, e = enbu.DecodeManifest(manifest); successful(e)
-	check(decoded[0].Name == "other" and decoded[1].Features[0] == "base", "canonical feature ordering")
+	check(decoded[0].Name == "base" and decoded[2].Features[0] == "base", "canonical feature ordering")
 	identity, e = enbu.BundleIdentity(manifest); successful(e); check(len(identity) == 32, "bundle identity")
 
 	private, public = testSigningKey()
@@ -225,12 +242,18 @@ fn authentication()
 	sealed, e = enbu.SignRecord(manifest, private, public, true); successful(e)
 	keys = [public]
 	bundle = signedBundle(manifest, signed, sealed, false, false, false)
+	if len(argv) == 1
+	{
+		index, e = enbu.EncodeIndex(bundle); successful(e)
+		fixture = signedBundleBytes(manifest, signed, sealed, false, false, false, index)
+		successful(os.Writefile(argv[0] + ".projection", binary.ToString(fixture)))
+	}
 	matches, e = enbu.VerifyHashes(bundle, 1024, nil); successful(e)
-	check(len(matches) == 2, "unsigned hash coverage excludes mutable META")
+	check(len(matches) == 4, "unsigned hash coverage excludes mutable META")
 	result, e = enbu.VerifySeal(bundle, keys, 1024, nil); successful(e)
-	check(result.Sealed and !result.Projected and len(result.Authenticated) == 2, "intact package seal")
+	check(result.Sealed and !result.Projected and len(result.Authenticated) == 4, "intact package seal")
 	result, e = enbu.VerifySignature(bundle, keys, 1024, nil); successful(e)
-	check(!result.Sealed and len(result.Authenticated) == 2, "selective signature")
+	check(!result.Sealed and len(result.Authenticated) == 4, "selective signature")
 	_, e = enbu.VerifySignature(bundle, [bytes(32)], 1024, nil); check(e != nil, "unaccepted key")
 	_, e = enbu.VerifySeal(signedBundle(manifest, signed, signed, false, false, false), keys, 1024, nil)
 	check(e != nil, "distinct signature and seal domains")
@@ -263,6 +286,37 @@ fn authentication()
 	result, e = enbu.VerifySeal(revised, keys, 1024, nil); successful(e)
 	check(result.Sealed, "editing declared mutable META retains the seal")
 	successful(file.close())
+}
+
+fn checkProjectedBundle(path:string, originalPath:string)
+{
+	file, e = os.Open(path, "r"); successful(e)
+	defer { _ = file.close() }
+	originalFile, e = os.Open(originalPath, "r"); successful(e)
+	defer { _ = originalFile.close() }
+	doc, e = ifffile.Open(file, nil); successful(e)
+	original, e = ifffile.Open(originalFile, nil); successful(e)
+	bundle, e = enbu.FromDocument(doc); successful(e)
+	source, e = enbu.FromDocument(original); successful(e)
+	check(bundle.Control("INDX") != nil and len(bundle.Entries) == 2, "projection regenerates the index")
+	check(bundle.Find("platform") != nil and bundle.Find("policy") != nil and bundle.Find("base") == nil,
+		"projection retains the preferred compatible variant and shared policy")
+	for role = ["MANF", "SIGN", "SEAL"]
+	{
+		before, e = original.Read(source.Control(role), enbu.MaxControlBytes); successful(e)
+		after, e = doc.Read(bundle.Control(role), enbu.MaxControlBytes); successful(e)
+		check(binary.Equal(before, after), "projection preserves " + role)
+	}
+	target = new enbu.Target; target.Architecture = "target"; target.ABI = "demo-v1"
+	target.Features = ["base","fast"]
+	_, public = testSigningKey()
+	matches, e = enbu.VerifyHashes(bundle, 1024, nil); successful(e)
+	check(len(matches) == 1 and matches[0] == "platform", "projected unsigned hashes cover the retained bytes")
+	verified, e = enbu.VerifyProjection(bundle, [public], 1024, nil, target); successful(e)
+	check(verified.Projected and !verified.Sealed and len(verified.Authenticated) == 1,
+		"projected authentication keeps its own status")
+	_, e = enbu.VerifySeal(bundle, [public], 1024, nil)
+	check(e != nil, "projection cannot pass as the intact distribution")
 }
 
 fn testSigningKey() crypto.Ed25519PrivateKey, []byte

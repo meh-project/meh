@@ -35,6 +35,18 @@ cmp "$work/input.enbu.signed" "$work/optimised.enbu"
 "$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" "$work/input.enbu.pub"
 "$work/check" check-compressed "$work/optimised.enbu"
 test "$(wc -c < "$work/optimised.enbu")" -lt "$(wc -c < "$work/input.enbu.signed")"
+cp "$work/input.enbu.projection" "$work/installed.enbu"
+if "$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target wrong-abi "$work/input.enbu.pub" \
+	> "$work/incompatible.log" 2>&1; then exit 1; fi
+grep -Fq 'no compatible variant for main' "$work/incompatible.log"
+cmp "$work/input.enbu.projection" "$work/installed.enbu"
+if "$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target demo-v1 "$work/input.enbu.pub" \
+	--feature base > "$work/protected.log" 2>&1; then exit 1; fi
+grep -Fq 'projection may not remove platform' "$work/protected.log"
+cmp "$work/input.enbu.projection" "$work/installed.enbu"
+"$work/enbu" project "$work/installed.enbu" "$work/installed.enbu" target demo-v1 "$work/input.enbu.pub" \
+	--feature base --feature fast
+"$work/check" check-projection "$work/installed.enbu" "$work/input.enbu.projection"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
 test -s "$work/freestanding.pook"
