@@ -1369,6 +1369,61 @@ build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed
 run_windows "$work/mixed.exe"
 
 if [ -n "$mld" ]; then
+	mkdir -p "$work/alternate/client" "$work/alternate/strong"
+	cat > "$work/alternate/provider.c" <<'C'
+#pragma comment(linker, "/alternatename:fixture_hook=fixture_default")
+#pragma comment(linker, "/alternatename:fixture_default=fixture_fallback")
+#pragma comment(linker, "/alternatename:unused_hook=unused_target")
+#pragma comment(linker, "/export:aliased_hook=fixture_hook")
+long long fixture_hook(void), fixture_late(void);
+__declspec(dllexport) long long call_hook(void)
+{
+	return fixture_hook() + fixture_late();
+}
+C
+	cat > "$work/alternate/fallback.c" <<'C'
+#pragma comment(linker, "/alternatename:fixture_late=fixture_extra")
+long long fixture_fallback(void) { return 36; }
+C
+	printf 'long long fixture_extra(void) { return 1; }\n' > "$work/alternate/extra.c"
+	cat > "$work/alternate/override.c" <<'C'
+#pragma comment(linker, "/alternatename:fixture_late=fixture_extra")
+long long fixture_hook(void) { return 36; }
+C
+	for part in provider fallback extra override; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$work/alternate/$part.c" -o "$work/alternate/$part.obj"
+	done
+	alternate_ar=$(sh "$root/scripts/llvm-tool.sh" llvm-ar)
+	"$alternate_ar" rcs "$work/alternate/defaults.lib" "$work/alternate/fallback.obj" "$work/alternate/extra.obj"
+	"$mld" --pe --dll -o "$work/alternate/hooks.dll" "$work/alternate/provider.obj" "$work/alternate/defaults.lib"
+	cp "$work/alternate/hooks.lib" "$work/alternate/client/"
+	cat > "$work/alternate/client/client.c" <<'C'
+#pragma comment(linker, "/alternatename:client_hook=aliased_hook")
+long long client_hook(void), call_hook(void);
+long long use_hooks(void) { return call_hook() + client_hook(); }
+C
+	cat > "$work/alternate/client/main.meh" <<'MEH'
+@link windows hooks
+@impl c use_hooks "client.c"
+extern fn use_hooks() int64
+fn main() int64 { ret use_hooks() }
+MEH
+	build "$work/alternate/client/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/alternate/fallback.exe"
+	run_windows "$work/alternate/fallback.exe"
+	# Supply the original symbol through an archive and omit the fallback.
+	"$alternate_ar" rcs "$work/alternate/strong.lib" "$work/alternate/override.obj" "$work/alternate/extra.obj"
+	"$mld" --pe --dll -o "$work/alternate/strong/hooks.dll" "$work/alternate/provider.obj" "$work/alternate/strong.lib"
+	cp "$work/alternate/fallback.exe" "$work/alternate/strong/consumer.exe"
+	run_windows "$work/alternate/strong/consumer.exe"
+	printf '#pragma comment(linker, "/alternatename:fixture_fallback=fixture_hook")\n' > "$work/alternate/cycle.c"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/alternate/cycle.c" -o "$work/alternate/cycle.obj"
+	if "$mld" --pe --dll -o "$work/alternate/cycle.dll" "$work/alternate/provider.obj" "$work/alternate/cycle.obj" \
+		> "$work/alternate/cycle.log" 2>&1; then
+		printf 'PE link accepted a cyclic alternate name\n' >&2
+		exit 1
+	fi
+	grep -Fq 'cyclic alternate name:' "$work/alternate/cycle.log"
+
 	mkdir "$work/aggregate"
 	cp "$root/tests/toolchain/fixtures/windows_aggregate.meh" "$work/aggregate/main.meh"
 	"$clang" --target=x86_64-pc-windows-msvc -O1 -c "$root/tests/toolchain/fixtures/windows_aggregate.c" -o "$work/aggregate/provider.obj"
