@@ -87,6 +87,23 @@ cmp "$work/installed-before.enbu" "$work/installed.enbu"
 "$work/enbu" meta "$work/installed.enbu" policy > "$work/read"
 cmp "$work/metadata" "$work/read"
 "$work/check" check-projection "$work/installed.enbu" "$work/input.enbu.projection"
+"$work/enbu" project "$work/input.enbu.compress-projection" "$work/projected-compression.enbu" \
+	target demo-v1 "$work/input.enbu.pub" --feature fast
+cp "$work/projected-compression.enbu" "$work/projected-before.enbu"
+if "$work/enbu" compress-code "$work/projected-compression.enbu" main "$work/projected-compression.enbu" \
+	"$work/input.enbu.pub" > "$work/compress-needs-target.log" 2>&1; then exit 1; fi
+grep -Fq 'missing required entry alternate' "$work/compress-needs-target.log"
+cmp "$work/projected-before.enbu" "$work/projected-compression.enbu"
+if "$work/enbu" compress-resource "$work/projected-compression.enbu" icon "$work/projected-compression.enbu" \
+	--key "$work/input.enbu.pub" --target target demo-v1 > "$work/compress-needs-feature.log" 2>&1; then exit 1; fi
+grep -Fq 'projection retains incompatible variant main' "$work/compress-needs-feature.log"
+cmp "$work/projected-before.enbu" "$work/projected-compression.enbu"
+"$work/enbu" compress-code "$work/projected-compression.enbu" main "$work/projected-compression.enbu" \
+	"$work/input.enbu.pub" --target target demo-v1 --feature fast
+"$work/enbu" compress-resource "$work/projected-compression.enbu" icon "$work/projected-compression.enbu" \
+	--target target demo-v1 --feature fast --key "$work/input.enbu.pub"
+"$work/check" check-projected-compression "$work/projected-compression.enbu" "$work/input.enbu.compress-projection"
+test "$(wc -c < "$work/projected-compression.enbu")" -lt "$(wc -c < "$work/projected-before.enbu")"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
 test -s "$work/freestanding.pook"

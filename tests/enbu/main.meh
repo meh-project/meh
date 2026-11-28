@@ -59,6 +59,7 @@ fn main()
 	if len(argv) == 2 and argv[0] == "check-compressed" { checkCompressedBundle(argv[1]); ret }
 	if len(argv) == 2 and argv[0] == "check-compressed-resource" { checkCompressedResource(argv[1]); ret }
 	if len(argv) == 3 and argv[0] == "check-projection" { checkProjectedBundle(argv[1], argv[2]); ret }
+	if len(argv) == 3 and argv[0] == "check-projected-compression" { checkProjectedCompression(argv[1], argv[2]); ret }
 	roundTrip(iff.Format.IFF85)
 	roundTrip(iff.Format.IFF64)
 	roundTrip(iff.Format.Flex)
@@ -79,10 +80,11 @@ fn main()
 	println("ENBU bundle and resource round trips passed")
 }
 
-fn executableBundle(raw:[]byte, manifest:[]byte, sign:[]byte, seal:[]byte, index:[]byte) []byte
+fn executableBundle(raw:[]byte, manifest:[]byte, sign:[]byte, seal:[]byte, index:[]byte, alternate:bool) []byte
 {
 	w, e = enbu.NewBufferWriter(iff.Format.IFF64, nil, ""); successful(e)
 	successful(w.Write("ENCL", "main", raw))
+	if alternate { successful(w.Write("ENCL", "alternate", raw)) }
 	successful(w.Write("ICON", "icon", resourceFixture()))
 	successful(w.Control("HASH", manifest)); successful(w.Control("MANF", manifest))
 	if sign != nil { successful(w.Control("SIGN", sign)); successful(w.Control("SEAL", seal)) }
@@ -105,16 +107,16 @@ fn writeCompressionFixtures(path:string)
 	record = declaration("main", "ENCL", enbu.Required, raw)
 	icon = declaration("icon", "ICON", enbu.Required, resourceFixture())
 	exact, e = enbu.EncodeManifest([record, icon]); successful(e)
-	successful(os.Writefile(path + ".exact", binary.ToString(executableBundle(raw, exact, nil, nil, nil))))
+	successful(os.Writefile(path + ".exact", binary.ToString(executableBundle(raw, exact, nil, nil, nil, false))))
 	record.Mode = enbu.ExecutableSHA256
 	icon.Mode = enbu.ResourceSHA256
 	manifest, e = enbu.EncodeManifest([record, icon]); successful(e)
 	private, public = testSigningKey()
 	sign, e = enbu.SignRecord(manifest, private, public, false); successful(e)
 	seal, e = enbu.SignRecord(manifest, private, public, true); successful(e)
-	bundle, e = enbu.Parse(executableBundle(raw, manifest, sign, seal, nil), nil); successful(e)
+	bundle, e = enbu.Parse(executableBundle(raw, manifest, sign, seal, nil, false), nil); successful(e)
 	idx, e = enbu.EncodeIndex(bundle); successful(e)
-	data = executableBundle(raw, manifest, sign, seal, idx)
+	data = executableBundle(raw, manifest, sign, seal, idx, false)
 	successful(os.Writefile(path + ".signed", binary.ToString(data)))
 	data[bundle.Find("icon").Offset] = 99
 	successful(os.Writefile(path + ".tampered", binary.ToString(data)))
@@ -129,6 +131,51 @@ fn writeCompressionFixtures(path:string)
 	check(e != nil, "reject executable exceeding the rewrite limit")
 	info, e = file.StatInfo(); successful(e); check(info.Size == 0, "reject invalid replacements before writing")
 	successful(file.close())
+
+	record.Group = "tool"; record.Architecture = "target"; record.ABI = "demo-v1"
+	record.Features = ["fast"]
+	alternate = declaration("alternate", "ENCL", enbu.Required | enbu.Filterable, raw)
+	alternate.Group = "tool"; alternate.Architecture = "other"; alternate.ABI = record.ABI
+	alternate.Mode = enbu.ExecutableSHA256
+	manifest, e = enbu.EncodeManifest([record, alternate, icon]); successful(e)
+	sign, e = enbu.SignRecord(manifest, private, public, false); successful(e)
+	seal, e = enbu.SignRecord(manifest, private, public, true); successful(e)
+	bundle, e = enbu.Parse(executableBundle(raw, manifest, sign, seal, nil, true), nil); successful(e)
+	idx, e = enbu.EncodeIndex(bundle); successful(e)
+	data = executableBundle(raw, manifest, sign, seal, idx, true)
+	successful(os.Writefile(path + ".compress-projection", binary.ToString(data)))
+}
+
+fn checkProjectedCompression(path:string, sourcePath:string)
+{
+	data, e = os.ReadfileBytes(path); successful(e)
+	bundle, e = enbu.Parse(data, nil); successful(e)
+	data, e = os.ReadfileBytes(sourcePath); successful(e)
+	source, e = enbu.Parse(data, nil); successful(e)
+	for role = ["MANF", "SIGN", "SEAL"]
+	{
+		before, e = source.Document.Read(source.Control(role), enbu.MaxControlBytes); successful(e)
+		after, e = bundle.Document.Read(bundle.Control(role), enbu.MaxControlBytes); successful(e)
+		check(binary.Equal(before, after), "projected compression preserves " + role)
+	}
+	check(bundle.Control("INDX") != nil and bundle.Find("alternate") == nil, "filtered variant stays omitted and index stays usable")
+	stored, e = bundle.Read(bundle.Find("main"), 4096); successful(e)
+	check(str(stored, 48, 4) == "COCO", "projected executable stores COCO")
+	decoded, e = enbuencl.Executable(bundle, bundle.Find("main"), 4096); successful(e)
+	check(binary.Equal(decoded, rawExecutable()), "projected executable reconstructs exactly")
+	icon = bundle.Find("icon")
+	check(icon.Role == "CMPR", "projected resource stores CMPR")
+	role, decoded, e = enbu.ReadResource(bundle, icon, 4096, 1024); successful(e)
+	check(role == "ICON" and binary.Equal(decoded, resourceFixture()), "projected resource reconstructs exactly")
+	_, public = testSigningKey()
+	target = new enbu.Target; target.Architecture = "target"; target.ABI = "demo-v1"; target.Features = ["fast"]
+	codec = new enbuencl.Codec
+	matches, e = enbu.VerifyHashes(bundle, 4096, codec); successful(e)
+	check(len(matches) == 2, "projected compression retains both hashes")
+	result, e = enbu.VerifyProjection(bundle, [public], 4096, codec, target); successful(e)
+	check(result.Projected and !result.Sealed and len(result.Authenticated) == 2, "projected compression retains projected authenticity")
+	_, e = enbu.VerifySeal(bundle, [public], 4096, codec)
+	check(e != nil, "projected compression cannot claim distribution completeness")
 }
 
 fn checkCompressedResource(path:string)
