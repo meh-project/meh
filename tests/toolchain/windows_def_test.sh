@@ -19,6 +19,25 @@ printf 'int cppImplementation() { return 73; }\n' > native.cpp
 "$clang" --target=x86_64-pc-windows-msvc -c definitions.c -o definitions.obj
 "$clang" --target=x86_64-pc-windows-msvc -c native.cpp -o native.obj
 "$ar" rcs definitions.lib definitions.obj native.obj
+
+for mode in bom editandcontinue unknown; do
+	{
+		printf '.section .drectve,"yn"\n'
+		if [ "$mode" = bom ]; then printf '.byte 0xef, 0xbb, 0xbf\n'; fi
+		if [ "$mode" != bom ]; then printf '.ascii " /EDITANDCONTINUE"\n'; fi
+		if [ "$mode" = unknown ]; then printf '.ascii " /UNKNOWN_DIRECTIVE:value"\n'; fi
+		printf '.ascii " /EXPORT:Fixture=implementation"\n'
+	} > "$mode.s"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$mode.s" -o "$mode.obj"
+done
+for mode in bom editandcontinue; do
+	"$mld" --pe --dll -o "$mode.dll" definitions.obj "$mode.obj"
+	"$readobj" --coff-exports "$mode.dll" > "$mode.txt"
+	grep -Fq 'Name: Fixture' "$mode.txt"
+done
+if "$mld" --pe --dll -o unknown.dll definitions.obj unknown.obj > unknown.log 2>&1; then exit 1; fi
+grep -Fq 'unsupported linker directive: UNKNOWN_DIRECTIVE' unknown.log
+
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
 LIBRARY "api x00 contract"
