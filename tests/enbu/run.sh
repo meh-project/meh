@@ -134,6 +134,17 @@ test "$(wc -c < "$work/projected-compression.enbu")" -lt "$(wc -c < "$work/proje
 cmp "$work/input.enbu.application" "$work/extracted.enbu"
 "$work/enbu" extract "$work/input.enbu.extract" wrapped "$work/extracted.encl" --key "$work/input.enbu.pub"
 cmp "$work/input.enbu.executable" "$work/extracted.encl"
+"$work/enbu" extract-form "$work/input.enbu.extract" wrapped "$work/extracted.form" --key "$work/input.enbu.pub"
+cmp "$work/input.enbu.wrapped" "$work/extracted.form"
+"$work/enbu" extract-form "$work/input.enbu.extract" application "$work/extracted-app.form" --key "$work/input.enbu.pub"
+cmp "$work/input.enbu.application" "$work/extracted-app.form"
+if "$work/enbu" extract-form "$work/input.enbu.extract" unlisted "$work/extracted.form" --key "$work/input.enbu.pub" > "$work/extract-no-form.log" 2>&1; then exit 1; fi
+grep -Fq 'named object is not a nested form' "$work/extract-no-form.log"
+if "$work/enbu" extract-form "$work/input.enbu.extract" wrapped "$work/extracted.form" > "$work/extract-form-needs-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/extract-form-needs-key.log"
+if "$work/enbu" extract-form "$work/input.enbu.extract-tampered" wrapped "$work/extracted.form" --key "$work/input.enbu.pub" > "$work/extract-form-tampered.log" 2>&1; then exit 1; fi
+grep -Fq 'digest mismatch for wrapped' "$work/extract-form-tampered.log"
+cmp "$work/input.enbu.wrapped" "$work/extracted.form"
 cp "$work/input.enbu.extract" "$work/extract-source.enbu"
 if "$work/enbu" extract "$work/input.enbu.extract" wrapped "$work/input.enbu.extract" --key "$work/input.enbu.pub" > "$work/extract-same-file.log" 2>&1; then exit 1; fi
 grep -Fq 'extraction output is the source archive' "$work/extract-same-file.log"
@@ -152,6 +163,16 @@ grep -Fq 'missing required entry alternate' "$work/extract-needs-target.log"
 "$work/enbu" extract "$work/projected-compression.enbu" main "$work/extracted.encl" \
 	--target target demo-v1 --feature fast --key "$work/input.enbu.pub"
 cmp "$work/input.enbu.executable" "$work/extracted.encl"
+"$work/enbu" extract-variant "$work/input.enbu.compress-projection" tool "$work/selected.encl" \
+	--key "$work/input.enbu.pub" --target target demo-v1 --feature fast
+cmp "$work/input.enbu.executable" "$work/selected.encl"
+if "$work/enbu" extract-variant "$work/input.enbu.compress-projection" tool "$work/selected.encl" \
+	--key "$work/input.enbu.pub" --target target demo-v1 > "$work/extract-incompatible.log" 2>&1; then exit 1; fi
+grep -Fq 'no authenticated compatible variant for tool' "$work/extract-incompatible.log"
+if "$work/enbu" extract-variant "$work/input.enbu.exact" tool "$work/selected.encl" \
+	--target target demo-v1 --feature fast > "$work/extract-unsigned.log" 2>&1; then exit 1; fi
+grep -Fq 'variant extraction requires a verified SIGN or SEAL' "$work/extract-unsigned.log"
+cmp "$work/input.enbu.executable" "$work/selected.encl"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
 test -s "$work/freestanding.pook"
