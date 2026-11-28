@@ -32,6 +32,22 @@ if "$work/enbu" verify "$work/input.enbu.tampered" --key "$work/input.enbu.pub" 
 test ! -s "$work/verified"
 grep -Fq 'digest mismatch for icon' "$work/verify-error"
 printf 'permission prefs\n' > "$work/metadata"
+cp "$work/input.enbu" "$work/keyed-edit.enbu"
+if "$work/enbu" set-meta "$work/keyed-edit.enbu" policy "$work/metadata" "$work/keyed-edit.enbu" \
+	--key "$work/input.enbu.pub" > "$work/meta-unsigned.log" 2>&1; then
+	printf '%s\n' 'Keyed metadata edit accepted an unsigned bundle' >&2
+	exit 1
+fi
+grep -Fq 'bundle has no signature or seal' "$work/meta-unsigned.log"
+cmp "$work/input.enbu" "$work/keyed-edit.enbu"
+if "$work/enbu" compress-resource "$work/keyed-edit.enbu" foo "$work/keyed-edit.enbu" \
+	"$work/input.enbu.pub" > "$work/compress-unsigned.log" 2>&1; then
+	printf '%s\n' 'Keyed compression accepted an unsigned bundle' >&2
+	exit 1
+fi
+grep -Fq 'bundle has no signature or seal' "$work/compress-unsigned.log"
+cmp "$work/input.enbu" "$work/keyed-edit.enbu"
+"$work/enbu" compress-resource "$work/input.enbu" foo "$work/unsigned-resource.enbu"
 "$work/enbu" set-meta "$work/input.enbu" policy "$work/metadata" "$work/output.enbu"
 "$work/enbu" meta "$work/output.enbu" policy > "$work/read"
 cmp "$work/metadata" "$work/read"
