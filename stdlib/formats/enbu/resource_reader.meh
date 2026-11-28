@@ -5,7 +5,7 @@
 // Open the full Bundle and verify authentication before executing content.
 class ResourceReader
 {
-	directory:iff.Directory
+	source:iff.Source
 	named:map[string]Entry
 
 	fn Read(name:string, maxStored:int64, maxDecoded:int64) string, []byte, error
@@ -16,62 +16,91 @@ class ResourceReader
 		if maxStored < 0 or maxDecoded < 0 or entry.Size > maxStored or
 			(entry.Role != "CMPR" and entry.Size > maxDecoded)
 		{ ret "", nil, bundleError("resource exceeds read limit") }
-		data, e = self.directory.ReadAt(entry.Offset, entry.Size)
+		data, e = self.source.ReadAt(entry.Offset, entry.Size)
 		if e != nil { ret "", nil, e }
 		ret decodeResource(entry.Role, data, maxDecoded)
 	}
-}
 
-fn readResourceDirectoryChildren(format:iff.Format, chunk:iff.Chunk) bool
-{
-	ret chunk.Kind == iff.Kind.Form and nestedRole(format, chunk.Type) != ""
+	// ReadRange reads part of an uncompressed resource without loading its other bytes.
+	fn ReadRange(name:string, offset:int64, count:int64) string, []byte, error
+	{
+		entry = self.named[name]
+		if entry == nil or entry.Chunk.Kind != iff.Kind.Data
+		{ ret "", nil, bundleError("named resource not found: " + name) }
+		if entry.Role == "CMPR" { ret "", nil, bundleError("range read requires an uncompressed resource") }
+		if offset < 0 or count < 0 or offset > entry.Size or count > entry.Size - offset
+		{ ret "", nil, bundleError("read outside resource payload") }
+		data, e = self.source.ReadAt(entry.Offset + offset, count)
+		if e != nil { ret "", nil, e }
+		ret entry.Role, data, nil
+	}
 }
 
 // OpenResources reads root headers, immediate resource names and names of
 // known nested objects. It skips opaque containers and unrelated payloads.
 fn OpenResources(source:iff.Source, size:int64, limits:iff.Limits) ResourceReader, error
 {
-	doc, e = iff.OpenFilteredDirectory(source, size, limits, 2, readResourceDirectoryChildren)
+	cursor, e = iff.OpenCursor(source, size, limits)
 	if e != nil { ret nil, e }
-	if doc.Root.Kind != iff.Kind.Form or nestedRole(doc.Format, doc.Root.Type) != "ENBU"
+	root = cursor.Current()
+	format = cursor.Format()
+	if root.Kind != iff.Kind.Form or nestedRole(format, root.Type) != "ENBU"
 	{ ret nil, bundleError("expected an ENBU root form") }
-	if doc.Size != size { ret nil, bundleError("trailing bytes after the ENBU root") }
+	if cursor.Size() != size { ret nil, bundleError("trailing bytes after the ENBU root") }
 	result = new ResourceReader
-	result.directory = doc; result.named = new(map[string]Entry)
+	result.source = cursor; result.named = new(map[string]Entry)
 	controls = new(map[string]iff.Chunk)
-	for chunk = doc.Root.Children
+	ok, e = cursor.Enter(); if e != nil { ret nil, e }
+	for ok
 	{
-		role = roleOf(doc.Format, chunk.ID)
+		chunk = cursor.Current()
+		role = roleOf(format, chunk.ID)
 		if chunk.Kind == iff.Kind.Data and controlRole(role)
 		{
 			if controls[role] != nil { ret nil, bundleError("duplicate " + role + " control") }
 			controls[role] = chunk
-			continue
 		}
-		entry = new Entry
-		entry.Role = role; entry.Chunk = chunk; entry.Offset = chunk.Payload; entry.Size = chunk.Size
-		if chunk.Kind == iff.Kind.Data and entryRole(role)
+		else if (chunk.Kind == iff.Kind.Data and entryRole(role)) or
+			(chunk.Kind == iff.Kind.Form and nestedRole(format, chunk.Type) != "")
 		{
-			e = readName(doc, entry); if e != nil { ret nil, e }
-		}
-		else if chunk.Kind == iff.Kind.Form and nestedRole(doc.Format, chunk.Type) != ""
-		{
-			nameChunk:iff.Chunk = nil
-			for child = chunk.Children
+			entry = new Entry
+			entry.Role = role; entry.Chunk = chunk; entry.Offset = chunk.Payload; entry.Size = chunk.Size
+			if chunk.Kind == iff.Kind.Data { e = readName(cursor, entry) }
+			else
 			{
-				if child.Kind != iff.Kind.Data or roleOf(doc.Format, child.ID) != "NAME" { continue }
-				if nameChunk != nil { ret nil, bundleError("duplicate NAME control") }
-				nameChunk = child
+				name, nameError = readResourceObjectName(cursor, format)
+				entry.Name = name; e = nameError
 			}
-			objectName, e = readObjectName(doc, nameChunk); if e != nil { ret nil, e }
-			entry.Name = objectName
+			if e != nil { ret nil, e }
+			if entry.Name != ""
+			{
+				if result.named[entry.Name] != nil { ret nil, bundleError("duplicate entry name " + entry.Name) }
+				result.named[entry.Name] = entry
+			}
 		}
-		if entry.Name == "" { continue }
-		if result.named[entry.Name] != nil { ret nil, bundleError("duplicate entry name " + entry.Name) }
-		result.named[entry.Name] = entry
+		ok, e = cursor.Next(); if e != nil { ret nil, e }
 	}
-	_, e = readObjectName(doc, controls["NAME"]); if e != nil { ret nil, e }
-	e = validateRequirements(doc, controls); if e != nil { ret nil, e }
-	e = validateIndexRange(doc, controls["INDX"], doc.Root.Offset, result.named); if e != nil { ret nil, e }
+	_ = cursor.Leave()
+	_, e = readObjectName(cursor, controls["NAME"]); if e != nil { ret nil, e }
+	e = validateRequirements(cursor, controls); if e != nil { ret nil, e }
+	e = validateIndexRange(cursor, controls["INDX"], root.Offset, result.named); if e != nil { ret nil, e }
 	ret result, nil
+}
+
+fn readResourceObjectName(cursor:iff.StreamCursor, format:iff.Format) string, error
+{
+	ok, e = cursor.Enter(); if e != nil or !ok { ret "", e }
+	nameChunk:iff.Chunk = nil
+	for ok
+	{
+		child = cursor.Current()
+		if child.Kind == iff.Kind.Data and roleOf(format, child.ID) == "NAME"
+		{
+			if nameChunk != nil { ret "", bundleError("duplicate NAME control") }
+			nameChunk = child
+		}
+		ok, e = cursor.Next(); if e != nil { ret "", e }
+	}
+	_ = cursor.Leave()
+	ret readObjectName(cursor, nameChunk)
 }
