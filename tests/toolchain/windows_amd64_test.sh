@@ -141,6 +141,53 @@ ASM
 for target in target_a target_b same; do
 	"$clang" --target=x86_64-unknown-windows-msvc -c "$work/weak/$target.s" -o "$work/weak/$target.obj"
 done
+for selection in discard largest; do
+	padding=
+	if [ "$selection" = largest ]; then padding='.space 32, 0x90'; fi
+	cat > "$work/weak/$selection-winner.s" <<ASM
+.section .text\$group,"xr",$selection,group_leader
+.globl group_leader
+group_leader:
+	retq
+	$padding
+.text
+.globl force_large
+force_large:
+	retq
+ASM
+	cat > "$work/weak/$selection-loser.s" <<ASM
+.section .text\$group,"xr",$selection,group_leader
+.globl group_leader
+group_leader:
+	retq
+.globl group_fallback
+group_fallback:
+	movl \$1, %eax
+	retq
+.weak group_hook
+.set group_hook, group_fallback
+.text
+.globl start
+start:
+	subq \$40, %rsp
+	callq group_hook
+	movl %eax, %ecx
+	callq ExitProcess
+.section .drectve,"yn"
+.ascii " /include:force_large "
+ASM
+	for part in winner loser; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$work/weak/$selection-$part.s" -o "$work/weak/$selection-$part.obj"
+	done
+done
+cat > "$work/weak/replacement.s" <<'ASM'
+.text
+.globl group_fallback
+group_fallback:
+	movl $73, %eax
+	retq
+ASM
+"$clang" --target=x86_64-pc-windows-msvc -c "$work/weak/replacement.s" -o "$work/weak/replacement.obj"
 "$compiler" build "$root/tests/toolchain/fixtures/windows_coff_weak.meh" --stdlib "$stdlib" \
 	--runtime full --static-runtime --static-stdlib -o "$work/weak/make-images"
 "$work/weak/make-images" "$work/weak"
@@ -150,6 +197,8 @@ grep -Fq 'IMAGE_REL_AMD64_REL32 fixture_hook' "$work/weak/symbols.txt"
 run_windows "$work/weak/fallback.exe"
 run_windows "$work/weak/no-library.exe"
 run_windows "$work/weak/alias.exe"
+run_windows "$work/weak/discarded-fallback.exe"
+run_windows "$work/weak/displaced-fallback.exe"
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	for example in override search-library; do
 		code=0
