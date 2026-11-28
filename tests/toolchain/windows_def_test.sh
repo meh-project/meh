@@ -66,6 +66,73 @@ if grep -Fq 'Name: vendor_internal' visibility.txt; then exit 1; fi
 grep -Fq 'Name: vendor_public' visibility-explicit.txt
 grep -Fq 'Name: vendor_internal' visibility-explicit.txt
 
+mkdir auto-exports
+cat > auto-exports/vendor.c <<'C'
+int library_shared = 73;
+int library_zero;
+int archive_used(void);
+int runtime_helper(void);
+__attribute__((visibility("hidden"))) int library_private(void) { return 2; }
+int library_value(void) { return library_shared + library_zero + archive_used() + runtime_helper(); }
+int DllMain(void *module, unsigned reason, void *reserved) { return 1; }
+C
+cat > auto-exports/folds.c <<'C'
+int library_fold_a(void) { return 2; }
+int library_fold_b(void) { return 2; }
+C
+cat > auto-exports/consumer.c <<'C'
+__declspec(dllimport) extern int library_shared;
+__declspec(dllimport) extern int library_zero;
+__declspec(dllimport) int library_value(void);
+__declspec(dllexport) int use_library(void) { return library_shared + library_zero + library_value(); }
+C
+printf 'int archive_used(void) { return 1; }\n' > auto-exports/used.c
+printf 'int archive_unused(void) { return 1; }\n' > auto-exports/unused.c
+printf 'int runtime_helper(void) { return 1; }\n' > auto-exports/runtime.c
+"$clang" --target=x86_64-w64-windows-gnu -O2 -ffunction-sections -fcommon -c auto-exports/vendor.c -o auto-exports/vendor.obj
+"$clang" --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -c auto-exports/folds.c -o auto-exports/folds.obj
+for part in used unused runtime consumer; do
+	"$clang" --target=x86_64-w64-windows-gnu -c "auto-exports/$part.c" -o "auto-exports/$part.obj"
+done
+"$ar" rcs auto-exports/libvendor.a auto-exports/used.obj auto-exports/unused.obj
+"$ar" rcs auto-exports/libmingwex.a auto-exports/runtime.obj
+"$readobj" --coff-directives auto-exports/vendor.obj | grep -Fq -- '-exclude-symbols:library_private'
+(
+	cd auto-exports
+	"$mld" --pe --dll --export-all-symbols -o auto.dll vendor.obj folds.obj libvendor.a libmingwex.a
+	"$mld" --pe --dll --export library_private -o explicit.dll vendor.obj folds.obj libvendor.a libmingwex.a
+	"$mld" --pe --dll --export-all-symbols --export library_private --opt NOICF -o combined.dll vendor.obj folds.obj libvendor.a libmingwex.a
+	"$mld" --pe --dll --export-all-symbols --whole-archive-library libmingwex.a -o whole.dll vendor.obj folds.obj libvendor.a
+	for variant in auto explicit combined whole; do
+		"$readobj" --coff-exports "$variant.dll" > "$variant.txt"
+	done
+	awk '/Name:/ {print $2}' auto.txt > names.txt
+	printf '%s\n' archive_used library_fold_a library_fold_b library_shared library_value library_zero > expected.txt
+	cmp names.txt expected.txt
+	awk '/Name:/ {print $2}' explicit.txt | grep -Fxq library_private
+	test "$(grep -c 'Name:' explicit.txt)" -eq 1
+	grep -Fq 'Name: library_private' combined.txt
+	test "$(grep -c 'Name:' combined.txt)" -eq 7
+	grep -Fq 'Name: runtime_helper' whole.txt
+	for variant in auto combined; do
+		first=$(awk '/Name: library_fold_a$/ {getline; print $2}' "$variant.txt")
+		second=$(awk '/Name: library_fold_b$/ {getline; print $2}' "$variant.txt")
+		if [ "$variant" = auto ]; then test "$first" = "$second"; else test "$first" != "$second"; fi
+	done
+	"$readobj" --file-headers auto.lib > imports.txt
+	"$mld" --pe --dll -o consumer.dll consumer.obj auto.lib
+	"$readobj" --coff-imports consumer.dll > consumer.txt
+	grep -Fq 'Name: auto.dll' consumer.txt
+	for entry in library_shared library_zero library_value; do
+		kind=data
+		if [ "$entry" = library_value ]; then kind=code; fi
+		awk -v entry="$entry" -v kind="$kind" '/^Type:/ {type=$2}
+			/^Export name:/ && $3 == entry && type == kind {found=1}
+			END {exit !found}' imports.txt
+		grep -Fq "Symbol: $entry " consumer.txt
+	done
+)
+
 mkdir ordinal-objects
 cat > ordinal-objects/exports.c <<'C'
 __declspec(dllexport) int named(void) { return 73; }
