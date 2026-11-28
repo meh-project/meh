@@ -18,11 +18,6 @@ ARM64, and Windows on AMD64.
 - Verify Windows Unix-domain sockets.
 - Verify CPU sampling against native Windows thread CPU counters.
 
-## Hosted AMD64 applications
-
-- Support explicit sharing of interface-list elements in MehDOOM's hosted
-  AMD64 `GUI.hit`.
-
 ## v0.82.0 or later Cortex-A53 acceptance
 
 - Add a Cortex-A53 profile for 64-bit Raspberry Pi Zero 2 W. Verify instruction
