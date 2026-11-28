@@ -60,7 +60,7 @@ cat > probe/executable.def <<'DEF'
 NAME probe BASE=0x140050000
 VERSION 6
 STACKSIZE 0x400000
-HEAPSIZE 0x500000,0x5000
+HEAPSIZE 0x500000
 DEF
 cat > probe/main.meh <<'MEH'
 @link windows first second
@@ -79,7 +79,7 @@ fn targets()
 	p = mehk.Project("win/image-options")
 	probe = p.Binary("probe")
 	probe.Source("main.meh")
-	probe.LinkFlags("release", "executable.def /ReLeAsE /StAcK:0x200000,0x6000")
+	probe.LinkFlags("release", "executable.def /ReLeAsE /StAcK:0x200000,0x6000 /HeAp:0x300000,0x5000")
 	mehk.AddProject(p)
 }
 MEHK
@@ -127,21 +127,30 @@ void entry(void)
 	ExitProcess(high > low && high - low >= 0x500000 ? 73 : 1);
 }
 C
-	printf '#pragma comment(linker, "/stack:0x300000")\n' > reserve.c
-	printf '#pragma comment(linker, "/stack:0x500000,0x7000")\n' > both.c
+	printf '#pragma comment(linker, "/stack:0x300000")\n#pragma comment(linker, "/heap:0x400000")\n' > reserve.c
+	printf '#pragma comment(linker, "/stack:0x500000,0x7000")\n#pragma comment(linker, "/heap:0x600000,0x8000")\n' > both.c
 	for source in entry reserve both; do
 		"$clang" --target=x86_64-pc-windows-msvc -c "$source.c" -o "$source.obj"
 	done
-	"$mld" --pe --entry entry --stack 0x200000,0x6000 -o reserve.exe entry.obj kernel.lib reserve.obj
-	"$mld" --pe --entry entry --stack 2097152,24576 -o both.exe entry.obj kernel.lib both.obj
+	"$mld" --pe --entry entry --stack 0x200000,0x6000 --heap 0x300000,0x7000 -o reserve.exe entry.obj kernel.lib reserve.obj
+	"$mld" --pe --entry entry --stack 2097152,24576 --heap 3145728,28672 -o both.exe entry.obj kernel.lib both.obj
 	"$readobj" --file-headers reserve.exe > reserve.txt
 	"$readobj" --file-headers both.exe > both.txt
 	grep -Fxq '  SizeOfStackReserve: 3145728' reserve.txt
 	grep -Fxq '  SizeOfStackCommit: 24576' reserve.txt
 	grep -Fxq '  SizeOfStackReserve: 5242880' both.txt
 	grep -Fxq '  SizeOfStackCommit: 28672' both.txt
+	grep -Fxq '  SizeOfHeapReserve: 4194304' reserve.txt
+	grep -Fxq '  SizeOfHeapCommit: 28672' reserve.txt
+	grep -Fxq '  SizeOfHeapReserve: 6291456' both.txt
+	grep -Fxq '  SizeOfHeapCommit: 32768' both.txt
 	if "$mld" --pe --entry entry --stack '0x200000,' -o invalid.exe entry.obj kernel.lib > invalid.log 2>&1; then exit 1; fi
 	grep -Fq 'invalid STACK commit size' invalid.log
+	test ! -e invalid.exe
+	if "$mld" --pe --entry entry --heap '0x200000,' -o invalid.exe entry.obj kernel.lib > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid HEAP commit size' invalid.log
+	if "$mld" --pe --entry entry --heap '0x2000,0x3000' -o invalid.exe entry.obj kernel.lib > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'HEAP commit size exceeds reserve size' invalid.log
 	test ! -e invalid.exe
 	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 		result=0
