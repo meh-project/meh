@@ -4,6 +4,12 @@
 const Missing:int64 = -1
 const Malformed:int64 = -2
 const RequiresManagedReader:int64 = -3
+const formID:uint64 = 0x4d524f46 // FORM
+const nameID:uint64 = 0x454d414e // NAME
+const requirementsID:uint64 = 0x53514552 // REQS
+const executableID:uint64 = 0x4c434e45 // ENCL
+const bundleID:uint64 = 0x55424e45 // ENBU
+const fixedBundleID:uint64 = 0x454c444e55424e45 // ENBUNDLE
 
 struct FixedIdentifier { word:uint64 }
 
@@ -61,11 +67,51 @@ struct FixedIdentifier { word:uint64 }
 	if count == 3 { ret packedID(address, 3) == uint64(0x474e50) }
 	if count != 4 { ret false }
 	kind = packedID(address, 4)
-	ret kind == uint64(0x4c434e45) or kind == uint64(0x4e4f4349) or kind == uint64(0x45474d49) or kind == uint64(0x41544144) or
+	ret kind == executableID or kind == uint64(0x4e4f4349) or kind == uint64(0x45474d49) or kind == uint64(0x41544144) or
 		kind == uint64(0x4154454d) or kind == uint64(0x50424557) or kind == uint64(0x4745504a) or kind == uint64(0x52504d43)
 }
 
+@unsafe fn standardID(format:int64, address:uint64, width:int64, id:uint64) bool
+{
+	if format == iffwire.Fixed { ret width == 8 and packedID(address, 8) == (id | uint64(0x2020202000000000)) }
+	ret width == 4 and packedID(address, 4) == id
+}
+
+@unsafe fn bundleType(format:int64, address:uint64, width:int64) bool
+{
+	if format == iffwire.Fixed { ret width == 8 and packedID(address, 8) == fixedBundleID }
+	ret standardID(format, address, width, bundleID)
+}
+
+// Scan only the immediate headers in a nested object for its NAME control.
+@unsafe fn matchObjectName(format:int64, address:uint64, body:int64, end:int64, name:uint64, nameSize:int64) bool, bool
+{
+	typeAt, width = iffwire.Identifier(format, address, body, end)
+	if width == 0 { ret false, false }
+	typeID = address + uint64(typeAt)
+	if !bundleType(format, typeID, width) and !standardID(format, typeID, width, executableID)
+	{ ret false, true }
+	seen = false; matches = false
+	lengthWidth = iffwire.LengthWidth(format)
+	at = typeAt + width
+	for at < end
+	{
+		idAt, idSize, payload, after = iffwire.Header(format, address, at, end)
+		if after < 0 { ret false, false }
+		if standardID(format, address + uint64(idAt), idSize, nameID)
+		{
+			length = int64(iffwire.Length(format, address + uint64(payload - lengthWidth)))
+			if seen or length == 0 or length > 4096 { ret false, false }
+			seen = true
+			matches = length == nameSize and equalBytes(name, address + uint64(payload), nameSize)
+		}
+		at = after
+	}
+	ret matches, true
+}
+
 // Find locates an immediate, name-enveloped entry of an exact raw identifier.
+// The requested name must be unique across immediate resources and objects.
 // The caller supplies readable byte ranges for the document, ID and name.
 // Use the managed schema reader and verifier before trusting executable content.
 @unsafe fn Find(address:uint64, size:int64, id:uint64, idSize:int64, name:uint64, nameSize:int64) int64, int64
@@ -78,42 +124,46 @@ struct FixedIdentifier { word:uint64 }
 	at:int64 = 8
 	if format == iffwire.Classic { at = 0 }
 	idAt, width, payload, next = iffwire.Header(format, address, at, size)
-	if next != size or (format == iffwire.Fixed and width != 8) or
-		(format != iffwire.Fixed and width != 4) { ret Malformed, 0 }
-	kind = packedID(address + uint64(idAt), width)
-	if format == iffwire.Fixed
-	{
-		if kind != uint64(0x202020204d524f46) { ret Malformed, 0 }
-	}
-	else if kind != uint64(0x4d524f46) { ret Malformed, 0 }
+	if next != size or !standardID(format, address + uint64(idAt), width, formID)
+	{ ret Malformed, 0 }
 	lengthWidth = iffwire.LengthWidth(format)
 	end = payload + int64(iffwire.Length(format, address + uint64(payload - lengthWidth)))
 	typeAt, typeSize = iffwire.Identifier(format, address, payload, end)
-	if (format == iffwire.Fixed and typeSize != 8) or (format != iffwire.Fixed and typeSize != 4) { ret Malformed, 0 }
-	typeID = packedID(address + uint64(typeAt), typeSize)
-	if (format == iffwire.Fixed and typeID != uint64(0x454c444e55424e45)) or
-		(format != iffwire.Fixed and typeID != uint64(0x55424e45)) { ret Malformed, 0 }
+	if !bundleType(format, address + uint64(typeAt), typeSize) { ret Malformed, 0 }
 	at = typeAt + typeSize
 	found = Missing; foundSize:int64 = 0
+	seenName = false
 	for at < end
 	{
 		rawID, rawSize, body, after = iffwire.Header(format, address, at, end)
 		if after < 0 { ret Malformed, 0 }
 		chunkID = address + uint64(rawID)
-		if (rawSize == 4 and packedID(chunkID, 4) == uint64(0x53514552)) or
-			(format == iffwire.Fixed and packedID(chunkID, 8) == uint64(0x2020202053514552))
+		if standardID(format, chunkID, rawSize, requirementsID)
 		{ ret RequiresManagedReader, 0 }
-		if rawSize == idSize and equalBytes(id, chunkID, idSize)
+		matches = false
+		if namedRole(format, chunkID, rawSize)
 		{
 			length = int64(iffwire.Length(format, address + uint64(body - lengthWidth)))
 			if length < 2 { ret Malformed, 0 }
 			count = int64(rawLoad8(address, body)) | (int64(rawLoad8(address, body + 1)) << 8)
 			if count > 4096 or count > length - 2 { ret Malformed, 0 }
-			if count == nameSize and equalBytes(name, address + uint64(body + 2), nameSize)
+			matches = count == nameSize and equalBytes(name, address + uint64(body + 2), nameSize)
+			if matches and rawSize == idSize and equalBytes(id, chunkID, idSize)
 			{
-				if found >= 0 { ret Malformed, 0 }
 				found = body + 2 + count; foundSize = length - 2 - count
 			}
+		}
+		else if standardID(format, chunkID, rawSize, formID)
+		{
+			length = int64(iffwire.Length(format, address + uint64(body - lengthWidth)))
+			matchesObject, valid = matchObjectName(format, address, body, body + length, name, nameSize)
+			if !valid { ret Malformed, 0 }
+			matches = matchesObject
+		}
+		if matches
+		{
+			if seenName { ret Malformed, 0 }
+			seenName = true
 		}
 		at = after
 	}
