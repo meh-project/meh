@@ -435,6 +435,69 @@ MEHK
 	awk '/Name: \.bss / { bss = 1 } bss && /Characteristics/ { found = ($3 == "(0xC0000080)"); bss = 0 } END { exit !found }' shared.txt
 )
 
+mkdir -p "$work/section-policy/direct" "$work/section-policy/merged" "$work/section-policy/defined"
+(
+	cd "$work/section-policy"
+	cat > vendor.c <<'C'
+#pragma section(".vendor$a", read)
+#pragma section(".vendor$z", read, write)
+#if defined(OVERRIDE)
+#pragma comment(linker, "/SECTION:.vendor,RW")
+#elif defined(MERGED)
+#pragma comment(linker, "/MERGE:.vendor=.stage")
+#pragma comment(linker, "/MERGE:.stage=.joined")
+#pragma comment(linker, "/SECTION:.joined,RW")
+#endif
+__declspec(allocate(".vendor$a")) const volatile int lower = 30;
+__declspec(allocate(".vendor$z")) volatile int higher = 43;
+__declspec(dllexport) int check_sections(void) { return lower + higher; }
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c vendor.c -o plain.obj
+	"$clang" --target=x86_64-pc-windows-msvc -DOVERRIDE -c vendor.c -o direct.obj
+	"$clang" --target=x86_64-pc-windows-msvc -DMERGED -c vendor.c -o merged.obj
+	"$readobj" --coff-directives direct.obj | grep -Fq '/SECTION:.vendor,RW'
+	printf 'SECTIONS\n .vendor READ WRITE\n' > permissions.def
+	"$mld" --pe --dll -o direct/vendor.dll direct.obj
+	"$mld" --pe --dll -o merged/vendor.dll merged.obj
+	"$mld" --pe --dll --def permissions.def -o defined/vendor.dll plain.obj
+	for mode in direct merged defined; do
+		section=.vendor
+		if [ "$mode" = merged ]; then section=.joined; fi
+		"$readobj" --sections "$mode/vendor.dll" | awk -v name="$section" '
+			/Name:/ { section = ($2 == name) }
+			section && /Characteristics/ { found = ($3 == "(0xC0000040)") }
+			END { exit !found }'
+	done
+	if "$mld" --pe --dll -o invalid.dll plain.obj > plain.log 2>&1; then exit 1; fi
+	if "$mld" --pe --dll --section .vendor,ALIGN=8192 -o invalid.dll plain.obj > align.log 2>&1; then exit 1; fi
+	for mode in plain align; do grep -Fq 'conflicting section attributes: .vendor' "$mode.log"; done
+	cat > kind.c <<'C'
+#pragma section(".mixed$a", read, write)
+#pragma comment(linker, "/SECTION:.mixed,ERW")
+__declspec(allocate(".mixed$a")) volatile int data = 73;
+#pragma code_seg(".mixed$z")
+__declspec(dllexport) int check(void) { return data; }
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c kind.c -o kind.obj
+	if "$mld" --pe --dll -o invalid.dll kind.obj > kind.log 2>&1; then exit 1; fi
+	grep -Fq 'conflicting section attributes: .mixed' kind.log
+	test ! -e invalid.dll
+	cat > direct/main.meh <<'MEH'
+@link windows vendor
+extern fn check_sections() int32
+fn main() int64 { ret int64(check_sections()) }
+MEH
+	(cd direct && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe)
+	for mode in merged defined; do cp direct/client.exe "$mode/"; done
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for mode in direct merged defined; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$mode/client.exe" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+)
+
 mkdir -p "$work/object-memory/native" "$work/object-memory/override"
 (
 	cd "$work/object-memory"
