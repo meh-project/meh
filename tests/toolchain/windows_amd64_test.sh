@@ -92,8 +92,13 @@ grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
 
 mkdir "$work/memory"
+cp "$stdlib/runtime/asm/memory_windows_x86_64.s" "$work/memory/"
 sed '1d' "$stdlib/runtime/coro_memory_windows_x86_64.meh" > "$work/memory/platform.meh"
 cat > "$work/memory/main.meh" <<'MEH'
+@asm windows/amd64 "memory_windows_x86_64.s"
+extern fn meh_memmove_bytes(destination:uint64, source:uint64, count:uint64)
+extern fn meh_memzero_bytes(destination:uint64, count:uint64)
+
 @unsafe fn checkMemory() int64
 {
 	page = uint(RuntimePageSize)
@@ -107,8 +112,15 @@ cat > "$work/memory/main.meh" <<'MEH'
 	if coroMemRelease(base, page * 2) == 0 { ret 6 }
 	heap = coroMemMap(page, true)
 	if heap == uint(0) { ret 7 }
-	rawStore64(heap, 0, 73)
-	if rawLoad64(heap, 0) != 73 or coroMemRelease(heap, page) != 0 { ret 8 }
+	for i = 0; i < 20; i += 1 { rawStore8(heap, i, i + 1) }
+	meh_memmove_bytes(heap + 3, heap, 13)
+	for i = 0; i < 13; i += 1 { if rawLoad8(heap, i + 3) != i + 1 { ret 8 } }
+	meh_memmove_bytes(heap, heap + 3, 13)
+	for i = 0; i < 13; i += 1 { if rawLoad8(heap, i) != i + 1 { ret 9 } }
+	meh_memzero_bytes(heap + 1, 11)
+	for i = 1; i < 12; i += 1 { if rawLoad8(heap, i) != 0 { ret 10 } }
+	if rawLoad8(heap, 0) != 1 or rawLoad8(heap, 12) != 13 { ret 11 }
+	if coroMemRelease(heap, page) != 0 { ret 12 }
 	ret 73
 }
 fn main() int64 { ret checkMemory() }
