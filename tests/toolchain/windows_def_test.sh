@@ -51,6 +51,37 @@ printf '.section .drectve,"yn"\n.ascii " /EXPORT:Allocation=vendor_allocate"\n' 
 "$readobj" --coff-exports allocation.dll > allocation.txt
 grep -Fq 'Name: Allocation' allocation.txt
 
+mkdir ordinal-objects
+cat > ordinal-objects/exports.c <<'C'
+__declspec(dllexport) int named(void) { return 73; }
+__declspec(dllexport) int ordinal_only(void) { return 74; }
+__declspec(dllexport) int shared_ordinal = 75;
+C
+cat > ordinal-objects/exports.def <<'DEF'
+LIBRARY ordinals
+EXPORTS
+	named @17
+	ordinal_only @18 NONAME
+	shared_ordinal @19
+DEF
+"$clang" --target=x86_64-pc-windows-msvc -c ordinal-objects/exports.c -o ordinal-objects/exports.obj
+"$mld" --pe --dll --def ordinal-objects/exports.def -o ordinals.dll ordinal-objects/exports.obj
+"$readobj" --coff-exports ordinals.dll > ordinals.txt
+awk '/Ordinal: 17$/{getline; if ($0 ~ /Name: named$/) found=1} END{exit !found}' ordinals.txt
+awk '/Ordinal: 18$/{getline; if ($0 ~ /Name: *$/) found=1} END{exit !found}' ordinals.txt
+awk '/Ordinal: 19$/{getline; if ($0 ~ /Name: shared_ordinal$/) found=1} END{exit !found}' ordinals.txt
+"$readobj" --file-headers ordinals.lib > ordinal-imports.txt
+grep -Fq 'Type: data' ordinal-imports.txt
+grep -Fq 'Symbol: __imp_shared_ordinal' ordinal-imports.txt
+if "$mld" --pe --dll --export named,@20 --def ordinal-objects/exports.def -o conflict.dll \
+	ordinal-objects/exports.obj > conflict.log 2>&1; then exit 1; fi
+grep -Fq 'conflicting or duplicate export: named' conflict.log
+printf '.section .drectve,"yn"\n.ascii " /EXPORT:named,@17"\n' > ordinal-objects/conflict.s
+"$clang" --target=x86_64-pc-windows-msvc -c ordinal-objects/conflict.s -o ordinal-objects/conflict.obj
+if "$mld" --pe --dll --def ordinal-objects/exports.def -o conflict.dll ordinal-objects/exports.obj \
+	ordinal-objects/conflict.obj > conflict.log 2>&1; then exit 1; fi
+grep -Fq 'conflicting or duplicate export: named' conflict.log
+
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
 LIBRARY "api x00 contract"
