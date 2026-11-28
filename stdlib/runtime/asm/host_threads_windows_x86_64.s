@@ -1,4 +1,49 @@
 .text
+.globl meh_native_page_size
+meh_native_page_size:
+	# Windows AMD64 uses 4 KiB hardware pages. Its allocation granularity
+	# is separate and applies to reservation addresses.
+	movl $4096, %eax
+	retq
+
+.globl meh_native_processor_count
+.seh_proc meh_native_processor_count
+meh_native_processor_count:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	movl $65535, %ecx
+	callq GetActiveProcessorCount
+	movl %eax, %eax
+	addq $40, %rsp
+	retq
+.seh_endproc
+
+.globl meh_native_thread_id
+.seh_proc meh_native_thread_id
+meh_native_thread_id:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	callq GetCurrentThreadId
+	movl %eax, %eax
+	addq $40, %rsp
+	retq
+.seh_endproc
+
+.globl sched_yield
+.seh_proc sched_yield
+sched_yield:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	xorl %ecx, %ecx
+	callq Sleep
+	xorl %eax, %eax
+	addq $40, %rsp
+	retq
+.seh_endproc
+
 .globl meh_native_thread_create
 .seh_proc meh_native_thread_create
 meh_native_thread_create:

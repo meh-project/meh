@@ -50,6 +50,11 @@ meh_tls_stack_limit_set:
 meh_tls_multiworker_transition:
 	retq
 
+.globl meh_current_fp
+meh_current_fp:
+	movq %rbp, %rax
+	retq
+
 .data
 .p2align 2
 .globl _tls_index

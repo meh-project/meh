@@ -849,6 +849,7 @@ run_windows "$sync_exe"
 mkdir -p "$work/thread"
 cp "$stdlib/runtime/asm/host_threads_windows_x86_64.s" "$work/thread/host.s"
 cp "$stdlib/runtime/asm/host_tls_windows_x86_64.s" "$work/thread/tls.s"
+cp "$stdlib/runtime/asm/callback_address_windows_x86_64.s" "$work/thread/callbacks.s"
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/thread/"
 cat > "$work/thread/worker.s" <<'ASM'
 .text
@@ -869,12 +870,31 @@ test_worker:
 worker_done:
 	addq $40, %rsp
 	retq
+.globl mehfn.resumeOwnedTeardown
+.globl mehfn.chanTeardownFinish
+.globl mehfn.listTeardownFinish
+.globl mehfn.mapTeardownFinish
+.globl mehfn.anyBoxTeardownFinish
+.globl mehfn.strRelease
+mehfn.resumeOwnedTeardown:
+mehfn.chanTeardownFinish:
+mehfn.listTeardownFinish:
+mehfn.mapTeardownFinish:
+mehfn.anyBoxTeardownFinish:
+	retq
+mehfn.strRelease:
+	retq
 ASM
 cat > "$work/thread/main.meh" <<'MEH'
 @mod runtime
 @asm windows/amd64 "host.s"
 @asm windows/amd64 "tls.s"
+@asm windows/amd64 "callbacks.s"
 @asm windows/amd64 "worker.s"
+extern fn meh_native_page_size() int64
+extern fn meh_native_processor_count() int64
+extern fn meh_native_thread_id() uint64
+extern fn sched_yield() int32
 extern fn meh_native_thread_create(thread:uint64, attributes:uint64, entry:uint64, argument:uint64) int64
 extern fn meh_native_thread_join(thread:uint64, result:uint64) int64
 extern fn meh_tls_worker_get() uint64
@@ -883,10 +903,18 @@ extern fn meh_tls_coro_get() uint64
 extern fn meh_tls_coro_set(value:uint64)
 extern fn meh_tls_stack_limit_get() uint64
 extern fn meh_tls_stack_limit_set(value:uint64)
+extern fn meh_current_fp() uint64
+extern fn meh_runtime_callback_address(index:int64) uint64
+extern fn GetCurrentThreadId() uint32
 extern fn test_worker_address() uint64
 
 @unsafe fn main() int64
 {
+	if meh_native_page_size() != RuntimePageSize or meh_native_processor_count() < 1 or sched_yield() != 0 { ret 12 }
+	if meh_native_thread_id() != uint64(GetCurrentThreadId()) or meh_current_fp() == 0 { ret 13 }
+	first = meh_runtime_callback_address(0)
+	if first == 0 or meh_runtime_callback_address(5) == first or meh_runtime_callback_address(5) == 0 { ret 14 }
+	if meh_runtime_callback_address(-1) != 0 or meh_runtime_callback_address(6) != 0 { ret 15 }
 	slots = coroMemMap(16, true)
 	if slots == uint(0) { ret 1 }
 	if meh_tls_worker_get() != uint(0) or meh_tls_coro_get() != uint(0) or meh_tls_stack_limit_get() != uint(0) { ret 10 }
