@@ -8,6 +8,7 @@ const guardDispatch:string = "__guard_dispatch_icall_fptr"
 const guardInstrumented:int64 = 0x100
 const guardFunctionTablePresent:int64 = 0x400
 const guardLongJumpTablePresent:int64 = 0x10000
+const guardEHTargetTablePresent:int64 = 0x400000
 
 class guardOffsets
 {
@@ -53,11 +54,11 @@ fn guardMetadata(name:string) bool
 	ret name == ".gfids$y" or name == ".giats$y" or name == ".gljmp$y" or name == ".gehcont$y"
 }
 
-fn guardObject(input:linkObject) bool
+fn guardObject(input:linkObject, feature:int64) bool
 {
 	for symbol = input.object.symbols
 	{
-		if symbol != nil and symbol.section == -1 and symbol.name == "@feat.00" and (symbol.value & 0x800) != 0 { ret true }
+		if symbol != nil and symbol.section == -1 and symbol.name == "@feat.00" and (symbol.value & feature) != 0 { ret true }
 	}
 	ret false
 }
@@ -66,14 +67,21 @@ extend class linkState
 {
 	fn setGuardOption(option:string) error
 	{
-		match strings.ToUpper(option)
+		if option == "" { ret nil }
+		for flag = strings.Split(strings.ToUpper(option), ",")
 		{
-			case "", "NO": ret nil
-			case "CF": { self.guardCF = true; self.guardLongJump = true }
-			case "CF,NOLONGJMP": self.guardCF = true
-			default: ret linkError("unsupported GUARD option " + option)
+			match flag
+			{
+				case "NO": { self.guardCF = false; self.guardLongJump = false; self.guardEH = false }
+				case "CF": { self.guardCF = true; self.guardLongJump = true }
+				case "NOLONGJMP": self.guardLongJump = false
+				case "EHCONT": self.guardEH = true
+				case "EHCONT-": self.guardEH = false
+				default: ret linkError("unsupported GUARD option " + flag)
+			}
 		}
-		if !self.dynamicBase { ret linkError("GUARD:CF requires DYNAMICBASE") }
+		if self.guardEH { self.guardCF = true }
+		if self.guardCF and !self.dynamicBase { ret linkError("GUARD:CF requires DYNAMICBASE") }
 		ret nil
 	}
 
@@ -109,7 +117,7 @@ extend class linkState
 		ret self.indexObject(input)
 	}
 
-	fn planGuards(exports:exportTable) guardImage, error
+	fn planGuards(exports:exportTable, warn:fn(string) error) guardImage, error
 	{
 		if !self.guardCF
 		{
@@ -117,7 +125,7 @@ extend class linkState
 			{
 				for input = self.objects
 				{
-					if !guardObject(input) { continue }
+					if !guardObject(input, 0x800) { continue }
 					self.defineSynthetic("__guard_flags", nil, guardInstrumented)
 					break
 				}
@@ -127,9 +135,15 @@ extend class linkState
 		fids = new guardTable("fids", 128)
 		iat = new guardTable("iat", 160)
 		jumps = new guardTable("longjmp", 176)
+		continuations = new guardTable("eh_cont", 264)
 		for input = self.objects
 		{
-			instrumented = guardObject(input)
+			instrumented = guardObject(input, 0x800)
+			if self.guardEH and !guardObject(input, 0x4000)
+			{
+				e = self.legacyGuardContinuations(input, continuations, warn)
+				if e != nil { ret nil, e }
+			}
 			for index, source = input.object.sections
 			{
 				if input.discarded[index] { continue }
@@ -144,6 +158,10 @@ extend class linkState
 					case ".gljmp$y": {
 						if self.guardLongJump
 						{ e = self.readGuardTargets(input, source, jumps, nil); if e != nil { ret nil, e } }
+					}
+					case ".gehcont$y": {
+						if self.guardEH
+						{ e = self.readGuardTargets(input, source, continuations, nil); if e != nil { ret nil, e } }
 					}
 					default: {
 						if !instrumented and input.sections[index] != nil { self.markGuardRelocations(input, source, fids) }
@@ -163,6 +181,11 @@ extend class linkState
 		result.flags = guardInstrumented | guardFunctionTablePresent
 		if self.guardLongJump { result.flags |= guardLongJumpTablePresent }
 		result.tables = [fids, iat, jumps]
+		if self.guardEH
+		{
+			result.flags |= guardEHTargetTablePresent
+			append(result.tables, continuations)
+		}
 		size:int64 = 0
 		for table = result.tables
 		{
@@ -199,7 +222,20 @@ extend class linkState
 			index = get(source.data, at, 4)
 			if index >= len(input.object.symbols) or input.object.symbols[index] == nil
 			{ ret linkError(input.name + ": invalid symbol index in " + source.name) }
-			if fids == nil { self.addGuardCode(targets, self.relocationTarget(input, index)); continue }
+			if fids == nil
+			{
+				address = self.relocationTarget(input, index)
+				if targets.name == "eh_cont"
+				{
+					symbol = input.object.symbols[index]
+					if address == nil and symbol.section > 0 and input.discarded[symbol.section - 1] { continue }
+					if address == nil or address.section == nil or address.offset >= address.section.size or
+						(address.section.flags & object.COFFExecute) == 0
+					{ ret linkError(input.name + ": invalid executable target in " + source.name) }
+				}
+				self.addGuardCode(targets, address)
+				continue
+			}
 			symbol = self.imports[self.alternateName(input.object.symbols[index].name)]
 			if symbol == nil { continue }
 			address = self.relocationTarget(input, index)
@@ -264,7 +300,7 @@ extend class linkState
 	fn writeGuardConfig(core:guardImage, source:object.COFFSection, start:int64, record:location, size:int64) error
 	{
 		if !self.readOnlyGuardSection(record.section) { ret linkError("CFG requires a read-only load configuration") }
-		if size < 148 or (self.guardLongJump and size < 192)
+		if size < 148 or (self.guardLongJump and size < 192) or (self.guardEH and size < 280)
 		{ ret linkError("_load_config_used is too small for the selected CFG tables") }
 		for i, name = [guardCheck, guardDispatch]
 		{

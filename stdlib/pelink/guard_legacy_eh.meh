@@ -1,0 +1,122 @@
+@mod pelink
+@inc object
+
+extend class linkState
+{
+	fn legacyGuardContinuations(input:linkObject, table:guardTable, warn:fn(string) error) error
+	{
+		recovered = false
+		for index, source = input.object.sections
+		{
+			if input.sections[index] == nil { continue }
+			for reloc = source.relocations
+			{
+				symbol = input.object.symbols[reloc.symbol]
+				name = self.alternateName(symbol.name)
+				if name == "_local_unwind" or name == "__imp__local_unwind"
+				{ ret linkError(input.name + ": local unwind requires EHCONT-instrumented COFF") }
+			}
+			if sectionName(source.name) != ".pdata" { continue }
+			found, e = self.legacyGuardRows(input, source, table)
+			if e != nil { ret e }
+			recovered = recovered or found
+		}
+		if recovered and warn != nil { ret warn(input.name + ": inferred EH continuations from legacy COMDAT scopes") }
+		ret nil
+	}
+
+	fn legacyGuardRows(input:linkObject, source:object.COFFSection, table:guardTable) bool, error
+	{
+		if len(source.data) % 12 != 0 { ret false, linkError(input.name + ": malformed legacy EH function table") }
+		rows = new(map[int64]bool)
+		recovered = false
+		for reloc = source.relocations
+		{
+			start = reloc.offset - reloc.offset % 12
+			_, present = rows[start]
+			if !present { rows[start] = false }
+			if reloc.offset != start + 8 { continue }
+			if rows[start] { ret false, linkError(input.name + ": duplicate EH unwind RVA relocation") }
+			rows[start] = true
+			found, e = self.legacyGuardRecord(input, source, reloc, table)
+			if e != nil { ret false, e }
+			recovered = recovered or found
+		}
+		for start = 0; start < len(source.data); start += 12
+		{
+			hasUnwind, hasRelocations = rows[start]
+			if !hasUnwind and (hasRelocations or get(source.data, start, 8) != 0 or get(source.data, start + 8, 4) != 0)
+			{ ret false, linkError(input.name + ": missing legacy EH unwind RVA relocation") }
+		}
+		ret recovered, nil
+	}
+
+	fn legacyGuardRecord(input:linkObject, pdata:object.COFFSection, reloc:object.COFFRelocation,
+		table:guardTable) bool, error
+	{
+		if reloc.kind != object.COFFAddr32NB { ret false, linkError(input.name + ": invalid EH unwind RVA relocation") }
+		symbol = input.object.symbols[reloc.symbol]
+		owner = input
+		if symbol.storage == object.COFFExternal or symbol.storage == object.COFFWeakExternal
+		{
+			definition = self.globals[self.alternateName(symbol.name)]
+			if definition != nil and definition.symbol != nil { owner = definition.input; symbol = definition.symbol }
+		}
+		if symbol.section <= 0 or owner.sections[symbol.section - 1] == nil
+		{ ret false, linkError(input.name + ": missing legacy EH unwind contribution") }
+		source = owner.object.sections[symbol.section - 1]
+		at = symbol.value + int64(int32(get(pdata.data, reloc.offset, 4)))
+		if at < 0 or at > len(source.data) - 4
+		{ ret false, linkError(owner.name + ": truncated legacy EH unwind record") }
+		flags = int64(source.data[at]) >> 3
+		if (flags & 3) == 0 { ret false, nil }
+		// Locate the handler RVA after the padded two-byte unwind slots.
+		handler = at + 4 + align(int64(source.data[at + 2]), 2) * 2
+		e = self.readLegacyGuardScopes(owner, source, handler, table)
+		ret true, e
+	}
+
+	fn readLegacyGuardScopes(input:linkObject, source:object.COFFSection, at:int64, table:guardTable) error
+	{
+		handler = legacyScopeRelocation(source, at)
+		if handler == nil or handler.kind != object.COFFAddr32NB
+		{ ret linkError(input.name + ": invalid legacy EH exception handler RVA") }
+		name = self.alternateName(input.object.symbols[handler.symbol].name)
+		if name != "__C_specific_handler"
+		{ ret linkError(input.name + ": " + name + " requires EHCONT-instrumented COFF") }
+		if (source.flags & 0x1000) == 0
+		{ ret linkError(input.name + ": legacy SEH requires COMDAT unwind sections for EHCONT") }
+		if at > len(source.data) - 8
+		{ ret linkError(input.name + ": truncated legacy SEH scope count") }
+		count = get(source.data, at + 4, 4)
+		if count > (len(source.data) - at - 8) / 16
+		{ ret linkError(input.name + ": truncated legacy SEH scope table") }
+		for i = 0; i < count; i += 1
+		{
+			// JumpTarget is zero in a termination (finally) scope.
+			field = at + 8 + i * 16 + 12
+			reloc = legacyScopeRelocation(source, field)
+			value = get(source.data, field, 4)
+			if reloc == nil and value == 0 { continue }
+			if reloc == nil or reloc.kind != object.COFFAddr32NB
+			{ ret linkError(input.name + ": invalid legacy SEH continuation RVA") }
+			target = self.relocationTarget(input, reloc.symbol)
+			if target == nil or target.section == nil or (target.section.flags & object.COFFExecute) == 0
+			{ ret linkError(input.name + ": missing legacy SEH continuation") }
+			offset = target.offset + int64(int32(value))
+			if offset < 0 or offset >= target.section.size
+			{ ret linkError(input.name + ": legacy SEH continuation is outside its section") }
+			table.add(new location(target.section, offset))
+		}
+		ret nil
+	}
+}
+
+fn legacyScopeRelocation(source:object.COFFSection, offset:int64) object.COFFRelocation
+{
+	for reloc = source.relocations
+	{
+		if reloc.offset == offset { ret reloc }
+	}
+	ret nil
+}

@@ -180,3 +180,138 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 		fi
 	done
 fi
+
+mkdir -p ehcont/project
+(
+	cd ehcont
+	cat > handler.c <<'C'
+__declspec(dllimport) void RaiseException(unsigned, unsigned, unsigned, const void *);
+__declspec(dllexport) int recover_eh(int trigger)
+{
+	__try { if (trigger) RaiseException(0xe0420014, 0, 0, 0); }
+	__except (1) { return 73; }
+	return 42;
+}
+C
+	cat > ehconfig.s <<'ASM'
+.section .rdata,"dr"
+.p2align 3
+.globl _load_config_used
+_load_config_used:
+	.long 280
+	.zero 140
+	.long __guard_flags
+	.zero 116
+	.quad __guard_eh_cont_table
+	.quad __guard_eh_cont_count
+ASM
+	cat > client.c <<'C'
+__declspec(dllimport) int recover_eh(int);
+__declspec(dllimport) void ExitProcess(unsigned);
+void entry(void) { ExitProcess(recover_eh(0) == 42 ? recover_eh(1) : 1); }
+C
+	printf 'int leaf(void) { return 73; }\n' > leaf.c
+	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n RaiseException\n' > kernel.def
+	printf 'LIBRARY NTDLL.dll\nEXPORTS\n __C_specific_handler\n' > ntdll.def
+	for lib in kernel ntdll; do "$llvm_bin/llvm-dlltool" -m i386:x86-64 -d "$lib.def" -l "$lib.lib"; done
+	"$clang" --target="$target" -Xclang -ehcontguard -c handler.c -o handler.obj
+	"$clang" --target="$target" -ffunction-sections -c handler.c -o legacy-comdat.obj
+	"$clang" --target="$target" -c handler.c -o legacy.obj
+	"$clang" --target="$target" -c ehconfig.s -o ehconfig.obj
+	"$clang" --target="$target" -c client.c -o client.obj
+	"$clang" --target="$target" -c leaf.c -o leaf.obj
+	"$readobj" --sections handler.obj | grep -Fq 'Name: .gehcont$y'
+	"$mld" --pe --dll --guard EHCONT --cet-compat yes --merge .dbgext=.rdata \
+		-o annotated.dll handler.obj ehconfig.obj kernel.lib ntdll.lib
+	"$mld" --pe --dll --guard CF,EHCONT --cet-compat no -o inferred.dll legacy-comdat.obj kernel.lib ntdll.lib > inferred.log 2>&1
+	grep -Fq 'inferred EH continuations from legacy COMDAT scopes' inferred.log
+	"$mld" --pe --dll --guard EHCONT --export leaf -o empty.dll leaf.obj
+	"$mld" --pe --dll --guard EHCONT,EHCONT- --cet-compat yes --export leaf -o cet-only.dll leaf.obj
+	for image in annotated inferred empty cet-only; do
+		"$readobj" --file-headers --sections --coff-load-config --coff-debug-directory "$image.dll" > "$image.txt"
+		if grep -Fq 'Name: .gehcont ' "$image.txt"; then exit 1; fi
+	done
+	grep -Fq 'ExtendedDLLCharacteristics (0x14)' annotated.txt
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT' annotated.txt
+	grep -Fq 'EH_CONTINUATION_TABLE_PRESENT' annotated.txt
+	grep -Fq 'CF_LONGJUMP_TABLE_PRESENT' inferred.txt
+	grep -Fq 'EH_CONTINUATION_TABLE_PRESENT' inferred.txt
+	if grep -Fq 'ExtendedDLLCharacteristics' inferred.txt; then exit 1; fi
+	test "$(config_u64 annotated.dll 272)" -eq 1
+	test "$(config_u64 inferred.dll 272)" -eq 1
+	test "$(config_u64 annotated.dll 264)" -gt 0
+	grep -Fq 'EH_CONTINUATION_TABLE_PRESENT' empty.txt
+	test "$(config_u64 empty.dll 264)" -eq 0
+	test "$(config_u64 empty.dll 272)" -eq 0
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT' cet-only.txt
+	if grep -Fq 'EH_CONTINUATION_TABLE_PRESENT' cet-only.txt; then exit 1; fi
+	if "$mld" --pe --dll --guard EHCONT -o invalid.dll legacy.obj kernel.lib ntdll.lib > legacy.log 2>&1; then exit 1; fi
+	grep -Fq 'legacy SEH requires COMDAT unwind sections for EHCONT' legacy.log
+	"$llvm_bin/llvm-objcopy" --redefine-sym __C_specific_handler=legacy_complex_handler legacy-comdat.obj complex.obj
+	if "$mld" --pe --dll --guard EHCONT -o invalid.dll complex.obj kernel.lib > complex.log 2>&1; then exit 1; fi
+	grep -Fq 'legacy_complex_handler requires EHCONT-instrumented COFF' complex.log
+	cat > unresolved-unwind.s <<'ASM'
+.text
+start:
+	retq
+end:
+.section .pdata,"dr"
+	.rva start, end
+	.long 32
+ASM
+	"$clang" --target="$target" -c unresolved-unwind.s -o unresolved-unwind.obj
+	if "$mld" --pe --dll --guard EHCONT -o invalid.dll leaf.obj unresolved-unwind.obj > unwind.log 2>&1; then exit 1; fi
+	grep -Fq 'missing legacy EH unwind RVA relocation' unwind.log
+	cat > malformed.s <<'ASM'
+.section .gehcont$y,"dr"
+	.long 0xffffffff
+ASM
+	"$clang" --target="$target" -c malformed.s -o malformed.obj
+	if "$mld" --pe --dll --guard EHCONT -o invalid.dll leaf.obj malformed.obj > malformed.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid symbol index in .gehcont$y' malformed.log
+	cat > noncode.s <<'ASM'
+.data
+not_a_continuation:
+	.long 1
+.section .gehcont$y,"dr"
+.symidx not_a_continuation
+ASM
+	"$clang" --target="$target" -c noncode.s -o noncode.obj
+	if "$mld" --pe --dll --guard EHCONT -o invalid.dll leaf.obj noncode.obj > noncode.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid executable target in .gehcont$y' noncode.log
+	test ! -e invalid.dll
+
+	cat > project/main.meh <<'MEH'
+extern fn recover_eh(trigger:int32) int32
+fn main() int64 { ret int64(recover_eh(1)) }
+MEH
+	cat > project/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/eh-continuations")
+	b = p.Binary("probe")
+	b.Source("main.meh")
+	b.LinkFlags("release", "../handler.obj ../kernel.lib ../ntdll.lib /GUARD:CF /GUARD:EHCONT /CETCOMPAT")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd project && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o probe.exe)
+	"$readobj" --file-headers --coff-load-config --coff-debug-directory project/probe.exe > project.txt
+	grep -Fq 'EH_CONTINUATION_TABLE_PRESENT' project.txt
+	grep -Fq 'CF_LONGJUMP_TABLE_PRESENT' project.txt
+	grep -Fq 'IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT' project.txt
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for name in annotated inferred; do
+			"$mld" --pe --entry entry -o "call-$name.exe" client.obj "$name.lib" kernel.lib
+		done
+		for image in call-annotated.exe call-inferred.exe project/probe.exe; do
+			result=0
+			(cd "$(dirname "$image")" && "$WINDOWS_AMD64_RUNNER" "$PWD/$(basename "$image")") || result=$?
+			if [ "$result" -ne 73 ]; then
+				printf 'Windows EHCONT fixture %s returned %s (expected 73)\n' "$image" "$result" >&2
+				exit 1
+			fi
+		done
+	fi
+)
