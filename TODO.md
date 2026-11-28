@@ -18,8 +18,7 @@ ARM64.
 - Extend Windows socket support with duplication and nonblocking I/O.
   Verify Unix-domain sockets.
 - Add file watching, CPU sampling and release packaging.
-- Capture implicit SDK libraries and C/C++ headers for Windows build-cache
-  reuse.
+- Capture C/C++ headers for Windows build-cache reuse.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

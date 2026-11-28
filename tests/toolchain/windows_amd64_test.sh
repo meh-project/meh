@@ -1532,13 +1532,55 @@ fn main() int64 { ret use_defaultlibs() }
 MEH
 	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe"
 	run_windows "$work/defaultlib/cache-probe.exe"
+	cp "$work/defaultlib/cache-probe.exe" "$work/defaultlib/cache-probe.saved.exe"
+	rm "$work/defaultlib/cache-probe.exe"
+	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-warm.log" 2>&1
+	grep -Fq 'cache-probe.exe: up to date (cached)' "$work/defaultlib/cache-warm.log"
+	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
 	mv "$work/defaultlib/sdk/lib/tail.lib" "$work/defaultlib/tail-saved.lib"
 	if build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-probe.log" 2>&1; then
 		printf 'Windows cache concealed a removed default library\n' >&2
 		exit 1
 	fi
 	grep -Fqi 'default library not found: tail.lib' "$work/defaultlib/cache-probe.log"
+	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
 	mv "$work/defaultlib/tail-saved.lib" "$work/defaultlib/sdk/lib/tail.lib"
+	printf 'int vendor_tail(void) { return 2; }\n' > "$work/defaultlib/tail-shadow.c"
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/defaultlib/tail-shadow.c" -o "$work/defaultlib/tail-shadow.obj"
+	"$default_ar" rcs "$work/defaultlib/cached-client/tail.lib" "$work/defaultlib/tail-shadow.obj"
+	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-shadow.log" 2>&1
+	if grep -Fq 'up to date (cached)' "$work/defaultlib/cache-shadow.log" ||
+		cmp -s "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"; then
+		printf 'Windows cache concealed a higher-priority default library\n' >&2
+		exit 1
+	fi
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		code=0
+		"$WINDOWS_AMD64_RUNNER" "$work/defaultlib/cache-probe.exe" || code=$?
+		test "$code" = 75
+	fi
+	rm "$work/defaultlib/cached-client/tail.lib"
+	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe"
+	cmp "$work/defaultlib/cache-probe.saved.exe" "$work/defaultlib/cache-probe.exe"
+	mkdir "$work/defaultlib/cached-dll"
+	cp "$work/defaultlib/cached-client/entry.lib" "$work/defaultlib/cached-dll/"
+	cat > "$work/defaultlib/cached-dll/mehkfile" <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("example.test/windows-default-libraries")
+	dll = p.SharedLibrary("vendor")
+	dll.Source("vendor.meh")
+	mehk.AddProject(p)
+}
+MEHK
+	cat > "$work/defaultlib/cached-dll/vendor.meh" <<'MEH'
+@link windows entry
+extern fn use_defaultlibs() int64
+fn Probe() int64 { ret use_defaultlibs() }
+MEH
+	build "$work/defaultlib/cached-dll" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cached-vendor.dll"
+	check_dll_cache "$work/defaultlib/cached-vendor" build "$work/defaultlib/cached-dll" --sysroot "$work/defaultlib/sdk"
 	# Keep the compiler's automatic C source selection away from the archive producers.
 	rm "$work/defaultlib/client/client.obj"
 	cat > "$work/defaultlib/client/main.meh" <<'MEH'

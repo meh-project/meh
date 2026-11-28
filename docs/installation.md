@@ -291,8 +291,9 @@ from COFF objects and supports forwarded exports.
 
 The build cache can restore Windows executables, static libraries and DLLs
 from their Meh sources and captured linker inputs. DLL entries include the
-import library and generated header. Builds with C or C++ sources or implicit
-SDK libraries still resolve those dependencies on each invocation.
+import library and generated header. Before restoring an entry, the compiler
+checks that implicit SDK libraries still resolve to the same paths and
+contents. Builds with C or C++ sources still compile and link each time.
 
 To build a Windows AMD64 compiler from a checkout with an existing `mehc`,
 run the following command from the repository root.
