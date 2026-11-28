@@ -284,6 +284,22 @@ Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports.
 
+To build a Windows AMD64 compiler from a checkout with an existing `mehc`,
+run the following command from the repository root.
+
+```sh
+mehc build mehc --target windows/amd64 --runtime full --static-runtime --static-stdlib --stdlib ./stdlib -o mehc.exe
+```
+
+The compiler executable contains the runtime and library code it uses.
+Compiling other programmes also requires the standard-library source tree.
+Keep the matching installed `stdlib` directory beside the `bin` directory
+containing `mehc.exe`, or select a matching checkout explicitly.
+
+```powershell
+& 'C:\Tools\mehc.exe' build .\main.meh --stdlib 'C:\Source\meh\stdlib'
+```
+
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
 
@@ -292,8 +308,7 @@ with embedded runtime and standard-library support:
 ```
 
 The script builds the checkout's `mehc/mehkfile` against its own `stdlib` and
-uses the seed's host target. Cross-building a Windows `mehc.exe` requires
-the hosted Windows runtime port tracked in [TODO](../TODO.md).
+uses the seed's host target.
 
 Select a target with `-T os/arch` or a raw LLVM triple. Synonyms such as
 `darwin/aarch64` and `macos/arm64` select the same target. Hosted cross builds
