@@ -321,6 +321,12 @@ When a foreign object declares a function or data symbol as `dllimport`
 and its definition is already part of the same image, the linker resolves
 the import through a relocatable local pointer.
 
+To link against a foreign AMD64 DLL directly, pass its path to `mld --pe`
+or put it in the Windows target's `LinkFlags`. The linker imports referenced named
+exports using the module name from the DLL's export directory. Use
+`dllimport` for data and an import library when a public symbol needs to
+map to an ordinal-only export.
+
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or
 `/EXPORT:` in the project's link flags. Add `/IMPLIB:path.lib` to an

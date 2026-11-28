@@ -19,6 +19,7 @@ mkdir "$tmp/unit" "$tmp/data"
 cp "$root/tests/object/coff_sections.meh" "$tmp/unit/main.meh"
 cp -R "$stdlib" "$tmp/stdlib"
 cp "$root/stdlib/object/coff.meh" "$tmp/stdlib/object/coff.meh"
+cp "$root/stdlib/object/object.meh" "$tmp/stdlib/object/object.meh"
 cc=$(command -v clang)
 lld_link=$(sh "$root/scripts/llvm-tool.sh" lld-link)
 for target in x86_64 aarch64 i686; do
@@ -26,7 +27,7 @@ for target in x86_64 aarch64 i686; do
 done
 "$lld_link" /dll /noentry "/out:$tmp/data/reference.dll" "$tmp/data/x86_64.obj" > "$tmp/pe.reference.log" 2>&1 || { cat "$tmp/pe.reference.log" >&2; exit 1; }
 find "$tmp/unit" "$tmp/stdlib" "$tmp/data" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
-shasum -a 256 "$compiler" "$0" "$root/stdlib/object/coff.meh" "$root/tests/object/coff_sections.meh" "$root/tests/object/coff_sections_reference.c" "$root/scripts/llvm-tool.sh" >> "$tmp/frozen.sha256"
+shasum -a 256 "$compiler" "$0" "$root/stdlib/object/coff.meh" "$root/stdlib/object/object.meh" "$root/tests/object/coff_sections.meh" "$root/tests/object/coff_sections_reference.c" "$root/scripts/llvm-tool.sh" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
 MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$tmp/stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }

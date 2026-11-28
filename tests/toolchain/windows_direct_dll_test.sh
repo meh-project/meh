@@ -1,0 +1,103 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+compiler=$1
+stdlib=$2
+mld=$3
+work=$4
+clang=$5
+readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
+dlltool="$(dirname "$readobj")/llvm-dlltool"
+
+mkdir -p "$work/project"
+cd "$work"
+cat > backing.c <<'C'
+__declspec(dllexport) int step(void) { return 2; }
+__declspec(dllexport) int value = 1;
+C
+cat > vendor.c <<'C'
+__declspec(dllexport) int direct(void) { return 31; }
+__declspec(dllexport) int counter = 38;
+__declspec(dllexport) int unused(void) { return 0; }
+C
+cat > vendor.def <<'DEF'
+LIBRARY vendor.dll
+EXPORTS
+	forwarded = backing.step
+	forwarded_data = backing.value
+DEF
+cat > client.c <<'C'
+void ExitProcess(unsigned);
+int direct(void);
+int forwarded(void);
+__declspec(dllimport) extern int counter;
+__declspec(dllimport) extern int forwarded_data;
+void entry(void) { ExitProcess(direct() + ++counter + forwarded() + forwarded_data); }
+C
+for source in backing vendor client; do
+	"$clang" --target=x86_64-pc-windows-msvc -O2 -c "$source.c" -o "$source.obj"
+done
+"$mld" --pe --dll -o backing.dll backing.obj
+"$mld" --pe --dll --def vendor.def -o vendor.dll vendor.obj
+rm vendor.lib backing.lib
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
+"$dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
+
+check_imports() {
+	"$readobj" --coff-imports "$1" > imports.txt
+	grep -Fq 'Name: vendor.dll' imports.txt
+	for symbol in direct forwarded counter forwarded_data; do
+		grep -Fq "Symbol: $symbol " imports.txt
+	done
+	if grep -Eq 'Symbol: unused |Name: backing.dll' imports.txt; then exit 1; fi
+}
+"$mld" --pe --entry entry -o standalone.exe client.obj vendor.dll backing.dll kernel.lib
+check_imports standalone.exe
+if "$mld" --pe --entry entry -o invalid.exe client.obj standalone.exe kernel.lib > invalid.log 2>&1; then exit 1; fi
+grep -Fq 'expected an AMD64 DLL' invalid.log
+test ! -e invalid.exe
+
+cp vendor.dll project/vendor.dll
+cat > project/main.meh <<'MEH'
+fn main() int64 { ret 0 }
+MEH
+cat > project/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/direct-dll")
+	app = p.Binary("compiled")
+	app.Source("main.meh")
+	app.LinkFlags("release", "/ENTRY:entry ../client.obj vendor.dll ../kernel.lib")
+	mehk.AddProject(p)
+}
+MEHK
+build_project() (
+	cd project
+	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o compiled.exe
+)
+build_project
+check_imports project/compiled.exe
+mkdir revised
+sed 's/return 31/return 32/' vendor.c > revised/vendor.c
+"$clang" --target=x86_64-pc-windows-msvc -O2 -c revised/vendor.c -o revised/vendor.obj
+"$mld" --pe --dll --def vendor.def -o revised/vendor.dll revised/vendor.obj
+build_project > warm.log 2>&1
+grep -Fq 'up to date (cached)' warm.log
+cp revised/vendor.dll project/vendor.dll
+build_project > changed.log 2>&1
+if grep -Fq 'up to date (cached)' changed.log; then exit 1; fi
+check_imports project/compiled.exe
+
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	cp backing.dll project/backing.dll
+	for fixture in 'standalone.exe 73' 'project/compiled.exe 74'; do
+		set -- $fixture
+		status=0
+		"$WINDOWS_AMD64_RUNNER" "$work/$1" || status=$?
+		if [ "$status" -ne "$2" ]; then
+			printf 'Direct DLL fixture %s returned %s (expected %s)\n' "$1" "$status" "$2" >&2
+			exit 1
+		fi
+	done
+fi
