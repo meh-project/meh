@@ -722,17 +722,18 @@ mkdir "$work/assembler"
 cat > "$work/assembler/main.meh" <<'MEH'
 @inc nativeasm
 
-fn Assemble() int64
+fn main() int64
 {
 	data, failure = nativeasm.AssembleARM64("fixture.s", ".text\n.globl fixture\nfixture:\nret\n", false, 0)
-	if failure != nil { ret -1 }
-	ret len(data)
+	if failure != nil or len(data) == 0 { ret 1 }
+	ret 73
 }
 MEH
-MEH_BACKEND_OBJECT_ONLY=1 PATH="$work/deny:$PATH" "$compiler" build "$work/assembler/main.meh" \
-	--stdlib "$stdlib" --target windows/amd64 --runtime full -o "$work/assembler.obj"
-"$readobj" --file-headers "$work/assembler.obj" > "$work/assembler.txt"
+PATH="$work/deny:$PATH" "$compiler" build "$work/assembler/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --static-runtime --static-stdlib -o "$work/assembler.exe"
+"$readobj" --file-headers "$work/assembler.exe" > "$work/assembler.txt"
 grep -Fq 'IMAGE_FILE_MACHINE_AMD64' "$work/assembler.txt"
+run_windows "$work/assembler.exe"
 
 mkdir "$work/stack"
 awk 'BEGIN {

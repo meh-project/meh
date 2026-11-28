@@ -55,6 +55,12 @@ meh_current_fp:
 	movq %rbp, %rax
 	retq
 
+.globl meh_relocate_address
+meh_relocate_address:
+	# Cancellation tables use signed offsets from the frame or table base.
+	leaq (%rcx,%rdx), %rax
+	retq
+
 .data
 .p2align 2
 .globl _tls_index

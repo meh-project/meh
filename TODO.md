@@ -19,8 +19,6 @@ ARM64.
   and implement the native process controls used by `os`.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
-- Cross-build a hosted Windows AMD64 compiler with embedded runtime and
-  standard library from an existing Meh compiler.
 
 ### Later Windows work
 
@@ -29,7 +27,8 @@ ARM64.
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.
   Verify Unix-domain sockets.
-- Add file watching, shared providers and release packaging.
+- Add file watching, CPU sampling, hosted DLLs, shared providers and release
+  packaging.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 
