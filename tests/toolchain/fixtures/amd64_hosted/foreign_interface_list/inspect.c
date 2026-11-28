@@ -12,3 +12,11 @@ int64_t inspectRouters(meh_list *routers, int64_t index)
 		return -1;
 	return index;
 }
+
+char *inspectStrings(char *label, meh_list *values, int64_t index)
+{
+	if (!label || label[0] != 'c' || !values || values->length != 2 ||
+	    !values->items || !values->items[0] || !values->items[1] || index != 73)
+		return "incorrect arguments";
+	return "checked strings";
+}
