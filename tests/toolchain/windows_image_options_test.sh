@@ -435,7 +435,7 @@ MEHK
 	awk '/Name: \.bss / { bss = 1 } bss && /Characteristics/ { found = ($3 == "(0xC0000080)"); bss = 0 } END { exit !found }' shared.txt
 )
 
-mkdir -p "$work/section-policy/direct" "$work/section-policy/merged" "$work/section-policy/defined"
+mkdir -p "$work/section-policy/direct" "$work/section-policy/merged" "$work/section-policy/defined" "$work/section-policy/plain"
 (
 	cd "$work/section-policy"
 	cat > vendor.c <<'C'
@@ -446,31 +446,95 @@ mkdir -p "$work/section-policy/direct" "$work/section-policy/merged" "$work/sect
 #elif defined(MERGED)
 #pragma comment(linker, "/MERGE:.vendor=.stage")
 #pragma comment(linker, "/MERGE:.stage=.joined")
-#pragma comment(linker, "/SECTION:.joined,RW")
+#pragma comment(linker, "/SECTION:.joined,R")
 #endif
-__declspec(allocate(".vendor$a")) const volatile int lower = 30;
-__declspec(allocate(".vendor$z")) volatile int higher = 43;
+__declspec(dllexport) __declspec(allocate(".vendor$a")) const volatile int lower = 30;
+__declspec(dllexport) __declspec(allocate(".vendor$z")) volatile int higher = 43;
 __declspec(dllexport) int check_sections(void) { return lower + higher; }
 C
+	cat > references.s <<'ASM'
+.section .rdata,"dr"
+.globl section_refs
+section_refs:
+	.secidx lower
+	.secrel32 lower
+	.secidx higher
+	.secrel32 higher
+ASM
 	"$clang" --target=x86_64-pc-windows-msvc -c vendor.c -o plain.obj
 	"$clang" --target=x86_64-pc-windows-msvc -DOVERRIDE -c vendor.c -o direct.obj
 	"$clang" --target=x86_64-pc-windows-msvc -DMERGED -c vendor.c -o merged.obj
+	"$clang" --target=x86_64-pc-windows-msvc -c references.s -o references.obj
 	"$readobj" --coff-directives direct.obj | grep -Fq '/SECTION:.vendor,RW'
 	printf 'SECTIONS\n .vendor READ WRITE\n' > permissions.def
 	"$mld" --pe --dll -o direct/vendor.dll direct.obj
-	"$mld" --pe --dll -o merged/vendor.dll merged.obj
+	"$mld" --pe --dll --export section_refs,DATA -o merged/vendor.dll merged.obj references.obj
 	"$mld" --pe --dll --def permissions.def -o defined/vendor.dll plain.obj
-	for mode in direct merged defined; do
-		section=.vendor
-		if [ "$mode" = merged ]; then section=.joined; fi
-		"$readobj" --sections "$mode/vendor.dll" | awk -v name="$section" '
+	"$mld" --pe --dll --merge .text=.code --export section_refs,DATA -o plain/vendor.dll plain.obj references.obj
+	"$mld" --pe --dll --section .vendor,ALIGN=8192 -o aligned.dll plain.obj
+	section_flags() {
+		"$readobj" --sections "$1" | awk -v name="$2" '
 			/Name:/ { section = ($2 == name) }
-			section && /Characteristics/ { found = ($3 == "(0xC0000040)") }
-			END { exit !found }'
+			section && /Characteristics/ { print $3 }'
+	}
+	for mode in direct defined; do
+		test "$(section_flags "$mode/vendor.dll" .vendor)" = "$(printf '(0xC0000040)\n(0xC0000040)\n')"
 	done
-	if "$mld" --pe --dll -o invalid.dll plain.obj > plain.log 2>&1; then exit 1; fi
-	if "$mld" --pe --dll --section .vendor,ALIGN=8192 -o invalid.dll plain.obj > align.log 2>&1; then exit 1; fi
-	for mode in plain align; do grep -Fq 'conflicting section attributes: .vendor' "$mode.log"; done
+	for image in plain/vendor.dll aligned.dll; do
+		test "$(section_flags "$image" .vendor)" = "$(printf '(0x40000040)\n(0xC0000040)\n')"
+	done
+	test "$(section_flags merged/vendor.dll .joined)" = '(0x40000040)'
+	test "$(section_flags merged/vendor.dll .vendor)" = '(0xC0000040)'
+	test "$(section_flags plain/vendor.dll .code)" = '(0x60000020)'
+
+	image_location() (
+		address=$("$readobj" --coff-exports "$1" | awk -v symbol="$2" '
+			$1 == "Name:" && $2 == symbol { getline; print $2; exit }')
+		test -n "$address"
+		"$readobj" --sections "$1" | awk '
+			/Number:/ { number=$2 }
+			/VirtualSize:/ { size=$2 }
+			/VirtualAddress:/ { rva=$2 }
+			/PointerToRawData:/ { print number, size, rva, $2 }' |
+		while read -r number size rva raw; do
+			offset=$((address - rva))
+			if [ "$offset" -ge 0 ] && [ "$offset" -lt "$((size))" ]; then
+				printf '%s %s %s\n' "$number" "$offset" "$((raw + offset))"
+				break
+			fi
+		done
+	)
+	for mode in plain merged; do
+		image="$mode/vendor.dll"
+		set -- $(image_location "$image" lower)
+		lower_section=$1; lower_offset=$2
+		set -- $(image_location "$image" higher)
+		higher_section=$1; higher_offset=$2
+		set -- $(image_location "$image" section_refs)
+		refs=$3
+		test "$lower_section" -ne "$higher_section"
+		test "$(od -An -tu2 -j "$refs" -N 2 "$image")" -eq "$lower_section"
+		test "$(od -An -tu4 -j "$((refs + 2))" -N 4 "$image")" -eq "$lower_offset"
+		test "$(od -An -tu2 -j "$((refs + 6))" -N 2 "$image")" -eq "$higher_section"
+		test "$(od -An -tu4 -j "$((refs + 8))" -N 4 "$image")" -eq "$higher_offset"
+	done
+	cat > destination.c <<'C'
+#pragma section(".dest$a", read, write)
+#pragma section(".dest$z", read)
+__declspec(dllexport) __declspec(allocate(".dest$a")) volatile int destination_state = 11;
+__declspec(dllexport) __declspec(allocate(".dest$z")) const volatile int destination_limit = 12;
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c destination.c -o destination.obj
+	"$mld" --pe --dll --merge .vendor=.dest -o destination.dll plain.obj destination.obj
+	test "$(section_flags destination.dll .dest)" = "$(printf '(0xC0000040)\n(0x40000040)\n')"
+	test "$(section_flags destination.dll .vendor)" = '(0xC0000040)'
+	set -- $(image_location destination.dll destination_state)
+	destination_section=$1
+	set -- $(image_location destination.dll lower)
+	test "$1" -eq "$destination_section"
+	test "$2" -eq 4
+	set -- $(image_location destination.dll destination_limit)
+	test "$1" -ne "$destination_section"
 	cat > kind.c <<'C'
 #pragma section(".mixed$a", read, write)
 #pragma comment(linker, "/SECTION:.mixed,ERW")
@@ -479,18 +543,51 @@ __declspec(allocate(".mixed$a")) volatile int data = 73;
 __declspec(dllexport) int check(void) { return data; }
 C
 	"$clang" --target=x86_64-pc-windows-msvc -c kind.c -o kind.obj
-	if "$mld" --pe --dll -o invalid.dll kind.obj > kind.log 2>&1; then exit 1; fi
-	grep -Fq 'conflicting section attributes: .mixed' kind.log
+	"$mld" --pe --dll -o kind.dll kind.obj
+	test "$(section_flags kind.dll .mixed)" = "$(printf '(0xE0000040)\n(0xE0000020)\n')"
+	for reserved in .bss .pdata .rsrc .tls .xdata; do
+		printf '.section %s$a,"dr"\n .long 1\n.section %s$z,"dw"\n .long 2\n' "$reserved" "$reserved" > reserved.s
+		"$clang" --target=x86_64-pc-windows-msvc -c reserved.s -o reserved.obj
+		if "$mld" --pe --dll -o invalid.dll reserved.obj > reserved.log 2>&1; then exit 1; fi
+		grep -Fq "conflicting section attributes: $reserved" reserved.log
+	done
 	test ! -e invalid.dll
+	cat > cfg.s <<'ASM'
+.section .cfg$a,"xr"
+.globl first_target
+first_target:
+	retq
+.section .cfg$z,"xrw"
+.globl second_target
+second_target:
+	retq
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c cfg.s -o cfg.obj
+	for mode in cfg cfg-merged; do
+		set --
+		if [ "$mode" = cfg-merged ]; then set -- --merge .cfg=.code; fi
+		"$mld" --pe --dll --guard CF --profile-symbols --export first_target --export second_target -o "$mode.dll" cfg.obj "$@"
+		"$readobj" --coff-load-config --symbols "$mode.dll" > cfg.txt
+		grep -Fq 'GuardCFFunctionCount: 2' cfg.txt
+		for symbol in first_target second_target; do
+			set -- $(image_location "$mode.dll" "$symbol")
+			section=.cfg
+			if [ "$mode" = cfg-merged ] && [ "$symbol" = first_target ]; then section=.code; fi
+			awk -v symbol="$symbol" -v number="$1" -v section="$section" '
+				/Name:/ { matching = ($2 == symbol) }
+				matching && /Section:/ && $2 == section && $3 == "(" number ")" { found = 1 }
+				END { exit !found }' cfg.txt
+		done
+	done
 	cat > direct/main.meh <<'MEH'
 @link windows vendor
 extern fn check_sections() int32
 fn main() int64 { ret int64(check_sections()) }
 MEH
 	(cd direct && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe)
-	for mode in merged defined; do cp direct/client.exe "$mode/"; done
+	for mode in merged defined plain; do cp direct/client.exe "$mode/"; done
 	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-		for mode in direct merged defined; do
+		for mode in direct merged defined plain; do
 			result=0
 			"$WINDOWS_AMD64_RUNNER" "$PWD/$mode/client.exe" || result=$?
 			test "$result" -eq 73

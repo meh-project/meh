@@ -325,7 +325,10 @@ Use `/ALTERNATENAME:name=fallback` to resolve a symbol through a fallback
 after searching for a definition of the original name. The standalone
 linker takes `--alternate-name name=fallback`.
 Use `/MERGE:from=to` to combine output sections. The standalone linker
-takes `--merge from=to`.
+takes `--merge from=to`. Groups with different COFF characteristics can
+retain the same PE section name. An unqualified merge name selects the
+first matching group in COFF subsection order. Sections used by PE
+directories, such as `.pdata`, `.rsrc` and `.tls`, retain a single group.
 Use `/BASE:address[,size]` or `mld --pe --base address[,size]` to set the
 preferred image address. Use a multiple of 64 KiB. A module definition's
 `BASE` takes precedence. A size smaller than the linked image triggers a
