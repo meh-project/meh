@@ -64,6 +64,12 @@ compile client.c -DWITH_RELOCATOR -o client.obj
 compile client.c -DAS_DLL -o dll-client.obj
 compile startup.c -o startup.obj
 compile startup.c -DWITHOUT_IMPORTS -o startup-local.obj
+cat > fallback.c <<'C'
+/* MinGW archives supply these defaults for linkers without a pseudo table. */
+char __RUNTIME_PSEUDO_RELOC_LIST__, __RUNTIME_PSEUDO_RELOC_LIST_END__;
+C
+compile fallback.c -o fallback.obj
+"$(dirname "$readobj")/llvm-ar" rcs startup.lib startup.obj fallback.obj
 printf 'int counter[3] = { 1, 72, 2 };\n' > local.c
 compile local.c -o local.obj
 "$mld" --pe --dll -o vendor.dll vendor.obj
@@ -75,7 +81,7 @@ grep -Fq 'undefined or discarded symbol counter' no-startup.log
 test ! -e no-startup.exe
 
 for input in vendor.dll vendor.lib; do
-	"$mld" --pe --entry entry -o "from-$input.exe" client.obj startup.obj "$input" kernel.lib
+	"$mld" --pe --entry entry -o "from-$input.exe" client.obj startup.lib "$input" kernel.lib
 done
 "$mld" --pe --entry entry -o local.exe client.obj startup-local.obj local.obj vendor.dll kernel.lib
 "$mld" --pe --dll --entry dll_entry -o client.dll dll-client.obj startup.obj vendor.dll kernel.lib
