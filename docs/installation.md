@@ -337,6 +337,11 @@ supplies and calls `_pei386_runtime_relocator`. The runtime must apply the
 table before accessing the pointers. A 32-bit relocation remains subject
 to the address range of that operand after the DLL is loaded.
 
+For MinGW startup code, the linker provides `__CTOR_LIST__` and
+`__DTOR_LIST__` when requested, including the sentinels and ordered
+contributions from the corresponding sections. Definitions supplied by
+the link inputs take precedence.
+
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or
 `/EXPORT:` in the project's link flags. Add `/IMPLIB:path.lib` to an
