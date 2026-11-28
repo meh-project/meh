@@ -330,6 +330,12 @@ Use `/BASE:address[,size]` or `mld --pe --base address[,size]` to set the
 preferred image address. Use a multiple of 64 KiB. A module definition's
 `BASE` takes precedence. A size smaller than the linked image triggers a
 warning. Windows can still relocate the image at load time.
+Use `/MANIFEST:EMBED[,ID=number]` to generate an embedded manifest for a
+Windows executable or DLL. The default resource IDs are 1 and 2,
+respectively. Repeat `/MANIFESTDEPENDENCY:` with a quoted assembly identity
+to add dependencies. Use `/MANIFEST:NO` to suppress generation.
+The standalone equivalents are `--manifest` and `--manifest-dependency`.
+Link a `.res` file directly to supply an authored manifest and its XML.
 Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
 to name a library searched before object-file defaults, and
 `/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit

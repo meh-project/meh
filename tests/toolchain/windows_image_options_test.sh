@@ -163,6 +163,38 @@ C
 	grep -Fq 'Name: (ID 2)' dll.txt
 	grep -Fq 'Name: (ID 9)' dll.txt
 	test "$(grep -acF 'Microsoft.Windows.Common-Controls' manifest.dll)" -eq 1
+	identity="type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+	"$mld" --pe --dll --manifest EMBED,ID=7 --manifest-dependency "$identity" -o custom.dll dependency.obj payload.res
+	"$readobj" --coff-resources custom.dll > custom.txt
+	grep -Fq 'Type: MANIFEST (ID 24)' custom.txt
+	grep -Fq 'Name: (ID 7)' custom.txt
+	grep -Fq 'Name: (ID 9)' custom.txt
+	test "$(grep -acF 'Microsoft.Windows.Common-Controls' custom.dll)" -eq 1
+	"$mld" --pe --dll --manifest NO -o no-manifest.dll dependency.obj payload.res
+	"$readobj" --coff-resources no-manifest.dll > no-manifest.txt
+	grep -Fq 'Name: (ID 9)' no-manifest.txt
+	if grep -Fq 'Type: MANIFEST (ID 24)' no-manifest.txt; then exit 1; fi
+	if "$mld" --pe --dll --manifest EMBED,ID=65536 -o rejected.dll dependency.obj > invalid-id.log 2>&1; then exit 1; fi
+	grep -Fq 'MANIFEST resource ID must be between 1 and 65535' invalid-id.log
+
+	mkdir project
+	printf 'fn main() int64 { ret 73 }\n' > project/main.meh
+	cat > project/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/generated-manifest")
+	app = p.Binary("probe")
+	app.Source("main.meh")
+	app.LinkFlags("release", "/MANIFEST:EMBED ../payload.res")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd project && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../project.exe)
+	"$readobj" --coff-resources project.exe > project.txt
+	grep -Fq 'Type: MANIFEST (ID 24)' project.txt
+	grep -Fq 'Name: (ID 1)' project.txt
+	grep -aqF 'level="asInvoker" uiAccess="false"' project.exe
 
 	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n FindResourceA\n GetModuleHandleA\n' > kernel.def
 	"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
@@ -184,13 +216,18 @@ C
 	grep -Fq 'Type: MANIFEST (ID 24)' exe.txt
 	grep -Fq 'Name: (ID 1)' exe.txt
 	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-		result=0
-		"$WINDOWS_AMD64_RUNNER" "$PWD/manifest.exe" || result=$?
-		test "$result" -eq 73
+		for image in manifest.exe project.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
 	fi
 
 	printf '2 24 { 42 }\n' > conflict.rc
 	"$llvm_bin/llvm-rc" /fo conflict.res conflict.rc
+	"$mld" --pe --dll --manifest EMBED -o existing.dll conflict.res
+	"$readobj" --coff-resources existing.dll > existing.txt
+	grep -Fq 'DataSize: 2' existing.txt
 	if "$mld" --pe --dll -o rejected.dll dependency.obj conflict.res > conflict.log 2>&1; then exit 1; fi
 	grep -Fq 'MANIFESTDEPENDENCY conflicts with an explicit application manifest' conflict.log
 	cat > invalid.c <<'C'
