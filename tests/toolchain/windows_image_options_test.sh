@@ -21,18 +21,28 @@ check_layout:
 	cmpl narrow_address(%rip), %ecx
 	jne failed
 	movl (%rdx), %eax
+	addl first_long_value(%rip), %eax
+	addl second_long_value(%rip), %eax
 	retq
 failed:
 	xorl %eax, %eax
 	retq
 .data
 target:
-	.long 73
+	.long 1
 .p2align 3
 wide_address:
 	.quad target
 narrow_address:
 	.long target
+.section .long_payload_a,"dr"
+.p2align 2
+first_long_value:
+	.long 35
+.section .long_payload_b,"dr"
+.p2align 2
+second_long_value:
+	.long 37
 ASM
 "$clang" --target=x86_64-pc-windows-msvc -c addresses.s -o addresses.obj
 for dll in first second; do
@@ -51,7 +61,8 @@ done
 grep -Fxq '    Name: check_layout' first.symbols
 "$readobj" --file-headers second.dll > second.txt
 grep -Fxq '  SymbolCount: 0' second.txt
-"$readobj" --file-headers --coff-basereloc first.dll > dll.txt
+"$readobj" --file-headers --coff-basereloc --sections first.dll > dll.txt
+test "$(grep -c '^    Name: \.long_pa ' dll.txt)" -eq 2
 for field in 'ImageBase: 0x10000000' 'MajorImageVersion: 5' 'MinorImageVersion: 7' \
 	'SizeOfStackReserve: 2097152' 'SizeOfStackCommit: 8192' \
 	'SizeOfHeapReserve: 3145728' 'SizeOfHeapCommit: 12288' 'Type: HIGHLOW' 'Type: DIR64'
