@@ -1586,6 +1586,7 @@ if grep -Fq ' -E ' "$work/mixed-wrapper.log"; then exit 1; fi
 
 if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_def_test.sh" "$compiler" "$stdlib" "$mld" "$work/definition" "$clang"
+	sh "$root/tests/toolchain/windows_image_options_test.sh" "$compiler" "$stdlib" "$mld" "$work/image-options" "$clang"
 	llvm_bin=$(dirname "$readobj")
 	resource_dir="$work/resources"
 	mkdir "$resource_dir"

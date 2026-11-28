@@ -295,7 +295,10 @@ For a DLL with an export list in a module-definition file, use
 `mld --pe --dll --def exports.def` or include the `.def` path in the Meh
 shared library's `LinkFlags`. The file supports an optional `LIBRARY`
 name for the import library and `EXPORTS` entries with aliases, ordinals,
-forwarders, `NONAME`, `DATA` and `PRIVATE`.
+forwarders, `NONAME`, `DATA` and `PRIVATE`. Use `BASE=address` on
+`LIBRARY` for a DLL or `NAME` for an executable to set the preferred load
+address. Both kinds of image can declare `VERSION`, `STACKSIZE` and
+`HEAPSIZE` in the definition file.
 
 To embed Windows resources in an executable or DLL, pass one or more
 compiled `.res` files to `mld --pe` or list them in the Meh target's
