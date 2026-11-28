@@ -311,6 +311,8 @@ The compiler looks for versioned SDK headers and AMD64 import libraries and
 accepts the developer environment's `INCLUDE` and `LIB` search paths. Use
 `mld --pe --help` to link COFF objects and libraries directly. The import
 library produced by `mld --pe --dll` supports both function and data exports.
+Windows `LinkFlags` accept explicit COFF archives with either a `.lib` or
+`.a` extension.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT

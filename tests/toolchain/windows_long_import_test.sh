@@ -101,6 +101,7 @@ grep -Fq 'Name: vendor.dll' imports.txt
 grep -Fq 'Symbol: named_export' imports.txt
 grep -Fq 'Symbol: counter' imports.txt
 grep -Eq 'Symbol: +\(17\)' imports.txt
+cp long.lib long.a
 
 cat > direct/main.meh <<'MEH'
 fn main() int64 { ret 0 }
@@ -112,11 +113,13 @@ fn targets()
 	p = mehk.Project("win/gnu-long-imports")
 	b = p.Binary("direct")
 	b.Source("main.meh")
-	b.LinkFlags("release", "/ENTRY:legacy_entry ../caller.obj ../long.lib")
+	b.LinkFlags("release", "/ENTRY:legacy_entry ../caller.obj ../long.a")
 	mehk.AddProject(p)
 }
 MEHK
 (cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../direct.exe)
+(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../direct.exe) > warm.log 2>&1
+grep -Fq 'up to date (cached)' warm.log
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	for image in client.exe direct.exe; do
 		result=0
