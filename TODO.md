@@ -26,8 +26,8 @@ ARM64.
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.
   Verify Unix-domain sockets.
-- Add file watching, CPU sampling, a shared standard library and release
-  packaging.
+- Add file watching, CPU sampling and release packaging.
+- Cache Windows PE builds using valid cache paths for drive and UNC sources.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 

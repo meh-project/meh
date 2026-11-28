@@ -742,6 +742,37 @@ grep -Fq 'Name: mehfn.MehRuntimeDiagnosticsFull' "$work/shared-runtime/runtime.t
 grep -Fq 'Symbol: CommandLineToArgvW' "$work/shared-runtime/runtime.txt"
 run_windows "$work/shared-runtime/app.exe" runtime
 
+mkdir "$work/shared-stdlib"
+cat > "$work/shared-stdlib/main.meh" <<'MEH'
+@inc binary
+@inc math
+@inc os
+@inc strings
+
+fn main() int64
+{
+	value, found = os.Getenv("MEH_HOSTED_VALUE")
+	if !found { ret 1 }
+	text = strings.Join([value, "runtime"], " ")
+	if text != "shared runtime" { ret 2 }
+	if !binary.Equal(strbytes(text), strbytes("shared runtime")) { ret 3 }
+	if math.Sqrt(81.0) != 9.0 { ret 4 }
+	ret 73
+}
+MEH
+PATH="$work/deny:$PATH" "$compiler" build "$work/shared-stdlib/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --shared-runtime external -o "$work/shared-stdlib/app.exe"
+"$readobj" --coff-imports "$work/shared-stdlib/app.exe" > "$work/shared-stdlib/imports.txt"
+grep -Fq 'Name: meh_runtime_full.dll' "$work/shared-stdlib/imports.txt"
+grep -Fq 'Name: meh_std_full.dll' "$work/shared-stdlib/imports.txt"
+grep -Fq 'Symbol: mehfn.math.Sqrt' "$work/shared-stdlib/imports.txt"
+grep -Fq 'Symbol: mehfn.os.Getenv' "$work/shared-stdlib/imports.txt"
+"$readobj" --coff-imports --coff-exports "$work/shared-stdlib/meh_std_full.dll" > "$work/shared-stdlib/provider.txt"
+grep -Fq 'Name: meh_runtime_full.dll' "$work/shared-stdlib/provider.txt"
+grep -Fq 'Name: ucrtbase.dll' "$work/shared-stdlib/provider.txt"
+grep -Fq 'Name: meh_std.MehStdCheckedAMD64ABI' "$work/shared-stdlib/provider.txt"
+MEH_HOSTED_VALUE=shared run_windows "$work/shared-stdlib/app.exe"
+
 mkdir "$work/hosted-dll"
 cp -R "$root/tests/toolchain/fixtures/amd64_shared_handles/." "$work/hosted-dll/"
 sed -e 's@../libtickets\.so@../tickets.dll@' -e 's/ret 42$/ClearBoot(); ret 73/' -e 's/if !dropLocally()/if !checkTuples() or !dropLocally()/' \
