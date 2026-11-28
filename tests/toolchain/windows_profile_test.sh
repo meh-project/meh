@@ -4,6 +4,11 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=$1
 stdlib=$2
 work=$3
+minimum_samples=0
+if [ "${4:-}" = --require-thread-cpu ]; then
+	: "${WINDOWS_AMD64_RUNNER:?--require-thread-cpu requires WINDOWS_AMD64_RUNNER}"
+	minimum_samples=1
+fi
 readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
 mkdir -p "$work"
 cd "$work"
@@ -73,7 +78,14 @@ run_profile() {
 	grep -Fxq 'MEHPROFILE 3' "$2"
 }
 run_profile native.exe native.profile
-awk '$1 == "samples" { ok = ($2 >= 0 && $2 <= 2) } END { exit !ok }' native.profile
+if ! awk -v minimum="$minimum_samples" '$1 == "samples" { ok = ($2 >= minimum && $2 <= 2) } END { exit !ok }' native.profile; then
+	printf 'Expected %s to 2 samples from GetThreadTimes\n' "$minimum_samples" >&2
+	exit 1
+fi
+if [ "$minimum_samples" = 1 ]; then
+	bash "$root/scripts/profile-report.sh" native.profile "$work/native.exe" > native-report.txt
+	grep -Fq 'busyWork' native-report.txt
+fi
 run_profile controlled.exe controlled.profile
 grep -Fxq 'samples 2' controlled.profile
 awk '$1 == "dropped" { ok = ($2 >= 1) } END { exit !ok }' controlled.profile
