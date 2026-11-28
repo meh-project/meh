@@ -79,7 +79,7 @@ fn targets()
 	p = mehk.Project("win/image-options")
 	probe = p.Binary("probe")
 	probe.Source("main.meh")
-	probe.LinkFlags("release", "executable.def")
+	probe.LinkFlags("release", "executable.def /ReLeAsE")
 	mehk.AddProject(p)
 }
 MEHK
@@ -110,3 +110,52 @@ test ! -e invalid.dll
 if "$mld" --pe --dll -o overflow.dll addresses.obj > overflow.log 2>&1; then exit 1; fi
 grep -Fq '32-bit VA relocation cannot represent the image address' overflow.log
 test ! -e overflow.dll
+
+mkdir -p checksum/option checksum/directive
+cd checksum
+printf '#pragma comment(linker, "/release")\n' > directive.c
+"$clang" --target=x86_64-pc-windows-msvc -c directive.c -o directive.obj
+"$mld" --pe --dll --checksum --export check_layout -o option/check.dll ../addresses.obj --def ../first.def
+"$mld" --pe --dll --export check_layout -o directive/check.dll ../addresses.obj directive.obj --def ../first.def
+checksummed() {
+	pe_offset=$(od -An -tu4 -j 60 -N 4 "$1")
+	test "$(od -An -tu4 -j "$((pe_offset + 88))" -N 4 "$1")" -gt 0
+}
+checksummed option/check.dll
+checksummed directive/check.dll
+checksummed ../probe.exe
+
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	llvm_bin=$(dirname "$readobj")
+	printf 'LIBRARY IMAGEHLP.dll\nEXPORTS\n MapFileAndCheckSumA\n' > imagehlp.def
+	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
+	for library in imagehlp kernel; do
+		"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d "$library.def" -l "$library.lib"
+	done
+	cat > verify.c <<'C'
+unsigned MapFileAndCheckSumA(const char *, unsigned *, unsigned *);
+void ExitProcess(unsigned);
+static int matches(const char *path, int expected)
+{
+	unsigned stored, actual;
+	return MapFileAndCheckSumA(path, &stored, &actual) == 0 &&
+		actual != 0 && (expected ? actual == stored : stored == 0);
+}
+void entry(void)
+{
+	if (!matches(".\\option\\check.dll", 1)) ExitProcess(1);
+	if (!matches(".\\directive\\check.dll", 1)) ExitProcess(2);
+	if (!matches("..\\probe.exe", 1)) ExitProcess(3);
+	if (!matches("..\\first.dll", 0)) ExitProcess(4);
+	ExitProcess(73);
+}
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c verify.c -o verify.obj
+	"$mld" --pe --entry entry -o verify.exe verify.obj imagehlp.lib kernel.lib
+	result=0
+	"$WINDOWS_AMD64_RUNNER" "$PWD/verify.exe" || result=$?
+	if [ "$result" -ne 73 ]; then
+		printf 'Windows checksum fixture returned %s (expected 73)\n' "$result" >&2
+		exit 1
+	fi
+fi

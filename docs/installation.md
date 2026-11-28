@@ -302,6 +302,9 @@ To select a custom Win64 entry point in a Meh target, use
 is responsible for any startup required by its code. A DLL entry point
 uses the Win32 `DllMain` signature.
 
+Use `/RELEASE` in the Windows target's `LinkFlags` or a COFF directive
+to write a PE image checksum. Standalone links can use `mld --pe --checksum`.
+
 For a DLL with an export list in a module-definition file, use
 `mld --pe --dll --def exports.def` or include the `.def` path in the Meh
 shared library's `LinkFlags`. The file supports an optional `LIBRARY`
