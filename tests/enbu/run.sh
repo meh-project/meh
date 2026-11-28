@@ -29,6 +29,9 @@ cmp "$work/input.enbu.signed" "$work/optimised.enbu"
 if "$work/enbu" compress-code "$work/input.enbu.exact" main "$work/optimised.enbu" > "$work/exact.log" 2>&1; then exit 1; fi
 grep -Fq 'does not permit executable representation changes' "$work/exact.log"
 cmp "$work/input.enbu.signed" "$work/optimised.enbu"
+if "$work/enbu" compress-code "$work/input.enbu.tampered" main "$work/optimised.enbu" "$work/input.enbu.pub" > "$work/tampered.log" 2>&1; then exit 1; fi
+grep -Fq 'digest mismatch for icon' "$work/tampered.log"
+cmp "$work/input.enbu.signed" "$work/optimised.enbu"
 "$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" "$work/input.enbu.pub"
 "$work/check" check-compressed "$work/optimised.enbu"
 test "$(wc -c < "$work/optimised.enbu")" -lt "$(wc -c < "$work/input.enbu.signed")"
