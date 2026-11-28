@@ -83,13 +83,28 @@ target:
 proc:
 	.quad target
 ASM
-pure_build "$work/console/main.meh" -o "$work/console.exe"
+MEHK_CACHE_REPORT="$work/console-built.status" pure_build "$work/console/main.meh" -o "$work/console.exe"
+test "$(cat "$work/console-built.status")" = built
 "$readobj" --file-headers --coff-imports --coff-basereloc --unwind "$work/console.exe" > "$work/console.txt"
 grep -Fq 'IMAGE_FILE_MACHINE_AMD64' "$work/console.txt"
 grep -Fq 'Symbol: ExitProcess' "$work/console.txt"
 grep -Fq 'DIR64' "$work/console.txt"
 grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
+
+cp "$work/console.exe" "$work/console-first.exe"
+rm "$work/console.exe"
+MEHK_CACHE_REPORT="$work/console-warm.status" pure_build "$work/console/main.meh" -o "$work/console.exe" > "$work/console-warm.log" 2>&1
+test "$(cat "$work/console-warm.status")" = cached
+grep -Fq 'up to date (cached)' "$work/console-warm.log"
+cmp "$work/console-first.exe" "$work/console.exe"
+sed 's/\$73/\$74/' "$work/console/data.s" > "$work/console/changed.s"
+mv "$work/console/changed.s" "$work/console/data.s"
+pure_build "$work/console/main.meh" -o "$work/console.exe" > "$work/console-changed.log" 2>&1
+if grep -Fq 'up to date (cached)' "$work/console-changed.log" || cmp -s "$work/console-first.exe" "$work/console.exe"; then
+	printf 'Windows executable cache did not invalidate changed assembly\n' >&2
+	exit 1
+fi
 
 mkdir "$work/weak"
 "$compiler" build "$root/tests/toolchain/fixtures/windows_coff_weak.meh" --stdlib "$stdlib" \
@@ -1410,6 +1425,11 @@ mkdir "$work/static"
 cp "$work/provider/weights.meh" "$work/static/weights.meh"
 sed 's/SharedLibrary/StaticLibrary/' "$work/provider/mehkfile" > "$work/static/mehkfile"
 pure_build "$work/static" -o "$work/static/weights.lib"
+cp "$work/static/weights.lib" "$work/static-original.lib"
+rm "$work/static/weights.lib"
+pure_build "$work/static" -o "$work/static/weights.lib" > "$work/static-warm.log" 2>&1
+grep -Fq 'up to date (cached)' "$work/static-warm.log"
+cmp "$work/static-original.lib" "$work/static/weights.lib"
 "$readobj" --symbols "$work/static/weights.lib" > "$work/static.txt"
 grep -Fq 'Name: weights.Mix' "$work/static.txt"
 test ! -s "$MEH_WINDOWS_TOOL_LOG"
@@ -1474,6 +1494,22 @@ C
 	"$mld" --pe --dll --export use_defaultlibs -o "$work/defaultlib/explicit.dll" \
 		"$work/defaultlib/client/client.obj" "$work/defaultlib/reject.obj" \
 		"$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/sdk/lib/tail.lib"
+	mkdir "$work/defaultlib/cached-client"
+	"$default_ar" rcs "$work/defaultlib/cached-client/entry.lib" "$work/defaultlib/client/client.obj"
+	cat > "$work/defaultlib/cached-client/main.meh" <<'MEH'
+@link windows entry
+extern fn use_defaultlibs() int64
+fn main() int64 { ret use_defaultlibs() }
+MEH
+	build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe"
+	run_windows "$work/defaultlib/cache-probe.exe"
+	mv "$work/defaultlib/sdk/lib/tail.lib" "$work/defaultlib/tail-saved.lib"
+	if build "$work/defaultlib/cached-client/main.meh" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/cache-probe.exe" > "$work/defaultlib/cache-probe.log" 2>&1; then
+		printf 'Windows cache concealed a removed default library\n' >&2
+		exit 1
+	fi
+	grep -Fqi 'default library not found: tail.lib' "$work/defaultlib/cache-probe.log"
+	mv "$work/defaultlib/tail-saved.lib" "$work/defaultlib/sdk/lib/tail.lib"
 	# Keep the compiler's automatic C source selection away from the archive producers.
 	rm "$work/defaultlib/client/client.obj"
 	cat > "$work/defaultlib/client/main.meh" <<'MEH'

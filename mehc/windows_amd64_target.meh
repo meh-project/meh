@@ -79,13 +79,17 @@ fn windowsStartup(main:AMD64ScalarFunction, hosted:bool) []byte, error
 	ret nativeasm.AssembleAMD64COFF("<Windows startup>", source, new([]string))
 }
 
-fn windowsBuildInputs(a:compiler.Analyzer, items:[]syntax.Node, primary:string, o:BuildOptions, tmp:string) []pelink.Input, error
+fn windowsBuildAssets(a:compiler.Analyzer, items:[]syntax.Node, primary:string, o:BuildOptions) []compiler.AssemblyDirective, string
 {
-	triple = selectedTarget(o)
-	assets, failure = collectAssembly(a.emissionItems(items), primary, triple, a.stdlibDir, o.declaredNativeSources)
-	if failure != "" { ret nil, error(failure) }
+	assets, failure = collectAssembly(a.emissionItems(items), primary, selectedTarget(o), a.stdlibDir, o.declaredNativeSources)
 	if amd64HostedExecutable(o) or amd64StdlibLibrary(o) or (amd64SharedUserLibrary(o) and o.runtimeMode != "none")
 	{ assets = withoutRuntimeAssembly(assets) }
+	ret assets, failure
+}
+
+fn windowsBuildInputs(a:compiler.Analyzer, items:[]syntax.Node, primary:string, o:BuildOptions, tmp:string, assets:[]compiler.AssemblyDirective) []pelink.Input, error
+{
+	triple = selectedTarget(o)
 	inputs = new([]pelink.Input)
 	includeArgs = windowsNativeIncludeArguments(o, windowsSDKVersion(o))
 	for index, asset = assets
@@ -157,15 +161,31 @@ fn windowsBuildInputs(a:compiler.Analyzer, items:[]syntax.Node, primary:string, 
 	ret inputs, nil
 }
 
-fn finishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge, exports:[]string, initialiser:WindowsDLLInitialiser) int64
+fn windowsStaticRuntimeInput(o:BuildOptions) pelink.Input, error
 {
-	e = publishWindowsBuild(a, items, primary, output, o, program, main, contract, bridges, exports, initialiser)
+	runtime, status = buildNativeStaticRuntime(o)
+	if status != 0 { ret nil, error("could not build the Windows AMD64 runtime archive") }
+	archive, e = readBuildCacheBytes(runtime, pelink.MaxInputBytes)
+	if e != nil { ret nil, e }
+	ret new pelink.Input(runtime, archive), nil
+}
+
+fn windowsExecutableStackReserve(a:compiler.Analyzer, primary:string) uint64
+{
+	// Deep compiler passes run on the Windows process stack.
+	if a.moduleName == "mehc" and isCompilerProject(os.Dir(primary)) { ret 8 * 1024 * 1024 }
+	ret 0
+}
+
+fn finishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge, exports:[]string, initialiser:WindowsDLLInitialiser, cache:WindowsBuildCache) int64
+{
+	e = publishWindowsBuild(a, items, primary, output, o, program, main, contract, bridges, exports, initialiser, cache)
 	if e == nil { ret 0 }
 	diagnosticMessage("error: " + e.str())
 	ret 1
 }
 
-fn publishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge, exports:[]string, initialiser:WindowsDLLInitialiser) error
+fn publishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, program:amd64obj.ELFProgram, main:AMD64ScalarFunction, contract:compiler.IrGen, bridges:[]WindowsAMD64Bridge, exports:[]string, initialiser:WindowsDLLInitialiser, cache:WindowsBuildCache) error
 {
 	compiled, e = amd64obj.EncodeCOFF(program)
 	if e != nil { ret e }
@@ -174,11 +194,18 @@ fn publishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string,
 		if !publishBuildOutput(output, compiled, 0o644, "", "", o) { ret error("could not publish Windows object") }
 		ret nil
 	}
-	tmp = buildWorkspace()
-	if os.Mkdirall(tmp, 0o755) != nil { ret error("could not create Windows build workspace") }
-	defer cleanupBuildWorkspace(tmp)
-	inputs, e = windowsBuildInputs(a, items, primary, o, tmp)
-	if e != nil { ret e }
+	inputs:[]pelink.Input
+	if cache != nil { inputs = cache.inputs }
+	else
+	{
+		assets, failure = windowsBuildAssets(a, items, primary, o)
+		if failure != "" { ret error(failure) }
+		tmp = buildWorkspace()
+		if os.Mkdirall(tmp, 0o755) != nil { ret error("could not create Windows build workspace") }
+		defer cleanupBuildWorkspace(tmp)
+		inputs, e = windowsBuildInputs(a, items, primary, o, tmp, assets)
+		if e != nil { ret e }
+	}
 	append(inputs, new pelink.Input("Meh code", compiled))
 	hostedDLL = amd64SharedUserLibrary(o) and o.runtimeMode != "none"
 	if len(bridges) != 0 or initialiser!=nil
@@ -213,23 +240,34 @@ fn publishWindowsBuild(a:compiler.Analyzer, items:[]syntax.Node, primary:string,
 		hosted = amd64HostedExecutable(o)
 		if hosted and o.staticRuntime
 		{
-			runtime, status = buildNativeStaticRuntime(o)
-			if status != 0 { ret error("could not build the Windows AMD64 runtime archive") }
-			archive, e = readBuildCacheBytes(runtime, pelink.MaxInputBytes)
-			if e != nil { ret e }
-			append(inputs, new pelink.Input(runtime, archive))
+			if cache != nil { append(inputs, cache.runtime) }
+			else
+			{
+				runtime, e = windowsStaticRuntimeInput(o)
+				if e != nil { ret e }
+				append(inputs, runtime)
+			}
 		}
 		startup, e = windowsStartup(main, hosted)
 		if e != nil { ret e }
 		append(inputs, new pelink.Input("Meh startup", startup))
 		options = windowsPEOptions(primary, o); options.entry = "meh_console_start"
-		// Deep compiler passes run on the Windows process stack.
-		if a.moduleName == "mehc" and isCompilerProject(os.Dir(primary)) { options.stackReserve = 8 * 1024 * 1024 }
+		if cache != nil
+		{
+			options.stackReserve = cache.stackReserve
+			options.findDefaultLibrary = fn (name:string, paths:[]string) pelink.Input, error
+			{
+				cache.reusable = false
+				ret files.FindDefaultLibrary(name, paths)
+			}
+		}
+		else { options.stackReserve = windowsExecutableStackReserve(a, primary) }
 		data, e = pelink.Link(inputs, options)
 		if e != nil { ret e }
 		if !stageWindowsProviders(o,output) { ret error("could not stage Windows provider DLLs") }
 		if !publishBuildOutput(output, data, 0o755, "", "", o) { ret error("could not publish Windows executable") }
+		if cache != nil { cache.publish(data, o.cacheRecordLimit) }
 		ret nil
 	}
-	ret windowsLibrary(primary, output, o, inputs, contract, items, exports)
+	ret windowsLibrary(primary, output, o, inputs, contract, items, exports, cache)
 }

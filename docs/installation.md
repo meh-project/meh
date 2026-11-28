@@ -289,6 +289,11 @@ Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports.
 
+The build cache can restore Windows executables and static libraries from
+their Meh sources and captured linker inputs. Builds using C or C++, DLL
+contracts, shared Meh providers or implicit SDK libraries resolve those
+dependencies on each invocation.
+
 To build a Windows AMD64 compiler from a checkout with an existing `mehc`,
 run the following command from the repository root.
 
