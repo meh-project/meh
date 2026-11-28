@@ -222,6 +222,79 @@ DEF
 	fi
 )
 
+mkdir constant-import
+(
+	cd constant-import
+	cat > provider.c <<'C'
+#ifdef DIRECTIVES
+#pragma comment(linker, "/EXPORT:stable,constant")
+#pragma comment(linker, "/EXPORT:regular,DATA")
+#endif
+const int stable = 73;
+const int regular = 4;
+C
+	cat > bare.c <<'C'
+#ifndef NAME
+#define NAME stable
+#endif
+extern const int *NAME;
+int bare_value(void) { return *NAME; }
+C
+	cat > consumer.c <<'C'
+__declspec(dllimport) extern const int stable;
+__declspec(dllimport) extern const int regular;
+__declspec(dllimport) void ExitProcess(unsigned);
+int bare_value(void);
+void entry(void) { ExitProcess(stable == 73 && bare_value() == 73 && regular == 4 ? 73 : 1); }
+C
+	printf 'LIBRARY vendor.dll\nEXPORTS\n stable CONSTANT\n regular DATA\n' > vendor.def
+	for source in provider bare consumer; do
+		"$clang" --target=x86_64-pc-windows-msvc -O2 -c "$source.c" -o "$source.obj"
+	done
+	"$clang" --target=x86_64-pc-windows-msvc -O2 -DDIRECTIVES -c provider.c -o directives.obj
+	"$clang" --target=x86_64-pc-windows-msvc -O2 -DNAME=regular -c bare.c -o bare-data.obj
+	"$mld" --pe --dll --def vendor.def -o vendor.dll provider.obj
+	"$mld" --pe --dll --implib directives.lib -o directives.dll directives.obj
+	sed 's/stable CONSTANT/stable DATA CONSTANT/' vendor.def > data-first.def
+	sed 's/stable CONSTANT/stable CONSTANT DATA/' vendor.def > const-first.def
+	for order in data-first const-first; do
+		"$mld" --pe --dll --def "$order.def" -o "$order.dll" provider.obj
+	done
+	for library in vendor.lib directives.lib data-first.lib const-first.lib; do
+		"$readobj" --file-headers "$library" > library.txt
+		grep -Fxq 'Type: const' library.txt
+		grep -Fxq 'Type: data' library.txt
+		grep -Fxq 'Symbol: stable' library.txt
+		grep -Fxq 'Symbol: __imp_stable' library.txt
+		grep -Fxq 'Symbol: __imp_regular' library.txt
+		if grep -Fxq 'Symbol: regular' library.txt; then exit 1; fi
+	done
+	"$(dirname "$readobj")/llvm-nm" --print-armap vendor.lib > archive.txt
+	for symbol in stable __imp_stable __imp_regular; do
+		grep -Fxq "$symbol in vendor.dll" archive.txt
+	done
+	if grep -Fxq 'regular in vendor.dll' archive.txt; then exit 1; fi
+	"$mld" --pe --dll --export bare_value -o bare-only.dll bare.obj vendor.lib
+	"$readobj" --coff-imports bare-only.dll > bare-only.txt
+	test "$(grep -Fc 'Symbol: stable ' bare-only.txt)" -eq 1
+	"$mld" --pe --entry entry -o client.exe bare.obj consumer.obj vendor.lib ../import-mapping/kernel.lib
+	"$readobj" --coff-imports client.exe > imports.txt
+	test "$(grep -Fc 'Symbol: stable ' imports.txt)" -eq 1
+	test "$(grep -Fc 'Symbol: regular ' imports.txt)" -eq 1
+	if "$mld" --pe --entry entry -o invalid.exe bare-data.obj consumer.obj vendor.lib ../import-mapping/kernel.lib > data.log 2>&1; then exit 1; fi
+	grep -Fq 'undefined or discarded symbol regular' data.log
+	if "$mld" --pe --entry entry --delay-load vendor.dll -o invalid.exe bare.obj consumer.obj vendor.lib ../import-mapping/kernel.lib > delay.log 2>&1; then exit 1; fi
+	grep -Fq 'cannot delay-load data import' delay.log
+	sed 's/CONSTANT/constant/' vendor.def > wrong-case.def
+	if "$mld" --pe --dll --def wrong-case.def -o invalid.dll provider.obj > case.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid or repeated export attribute: constant' case.log
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/client.exe" || result=$?
+		test "$result" -eq 73
+	fi
+)
+
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
 LIBRARY "api x00 contract"

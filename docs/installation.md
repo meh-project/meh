@@ -430,6 +430,10 @@ A GNU-style entry `public[=symbol] == lookup` exports `public` from the DLL
 and records `lookup` as the import library's lookup name. `NONAME` entries
 are imported by ordinal.
 
+A `CONSTANT` export adds `symbol` and `__imp_symbol` to the import library
+as two names for the same import address table slot. `DATA` exposes only
+`__imp_symbol`.
+
 An export alias can name an imported function, including a delay-loaded
 function. The exported address points to the local import thunk. A DATA
 alias can explicitly name an `__imp_` symbol to export its local import
