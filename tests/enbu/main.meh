@@ -65,6 +65,7 @@ fn main()
 	roundTrip(iff.Format.Flex)
 	streamingDigest()
 	authentication()
+	variantTuning()
 	namedObjectLimits()
 	boundsAndIndex()
 	streamingIndex()
@@ -544,6 +545,8 @@ fn authentication()
 	policy.Mode = enbu.MutableDigest; policy.Digest = bytes(32)
 	records = [platform, other, policy, baseline, tied, optional]
 	legacy, e = enbu.EncodeManifest(records); successful(e)
+	check(binary.Hex(crypto.SHA256(legacy)) == "64e93340e98d9b2541b1784b086d198054094fe8efe233296468e2787a3021ef",
+		"manifest version 1 retains its canonical bytes")
 	legacyRecords, e = enbu.DecodeManifest(legacy); successful(e)
 	check(legacy[0] == 1 and len(legacyRecords[2].Relationships) == 0, "relationship-free manifests retain version 1")
 	shared = new enbu.Relationship("POLICY", "policy")
@@ -553,6 +556,8 @@ fn authentication()
 	baseline.Relationships = [shared]
 	manifest, e = enbu.EncodeManifest(records); successful(e)
 	check(manifest[0] == 2, "manifest relationship encoding version")
+	check(binary.Hex(crypto.SHA256(manifest)) == "520cc356a9f5850d7a04ee860ba9f2abfd082256ee4b558be9a58f47661c42c7",
+		"manifest version 2 retains its canonical bytes")
 	mutateManifest(manifest)
 	platform.Relationships = [shared, alternate, optionalLink]
 	reordered, e = enbu.EncodeManifest([optional, tied, baseline, policy, other, platform]); successful(e)
@@ -634,6 +639,80 @@ fn authentication()
 	result, e = enbu.VerifySeal(revised, keys, 1024, nil); successful(e)
 	check(result.Sealed, "editing declared mutable META retains the seal")
 	successful(file.close())
+}
+
+fn variantTuning()
+{
+	platform = makeVariant("platform", "target", ["fast","base"], [byte(1),2])
+	other = makeVariant("other", "other", ["base"], [byte(3)])
+	baseline = makeVariant("base", "target", ["base"], [byte(4)])
+	tied = makeVariant("z-tied", "target", ["base","fast"], [byte(5)])
+	policy = declaration("policy", "META", enbu.Required | enbu.MutableMetadata, nil)
+	policy.Mode = enbu.MutableDigest; policy.Digest = bytes(32)
+	other.Tuning = "small"; baseline.Tuning = "small"; tied.Tuning = "large"
+	tied.Relationships = [new enbu.Relationship("POLICY", "policy")]
+	records = [platform, other, baseline, tied, policy]
+	manifest, e = enbu.EncodeManifest(records); successful(e)
+	decoded, e = enbu.DecodeManifest(manifest); successful(e)
+	check(manifest[0] == 3 and decoded[0].Tuning == "small" and decoded[2].Tuning == "" and
+		decoded[4].Tuning == "large" and decoded[4].Relationships[0].Target == "policy",
+		"canonical version 3 preserves tuning and relationships")
+	reencoded, e = enbu.EncodeManifest(decoded); successful(e)
+	check(binary.Equal(manifest, reencoded), "version 3 canonical round trip")
+	mutateManifest(manifest)
+	noLinks, e = enbu.EncodeManifest([baseline]); successful(e)
+	decodedNoLinks, e = enbu.DecodeManifest(noLinks); successful(e)
+	check(noLinks[0] == 3 and decodedNoLinks[0].Tuning == "small", "tuning encodes without relationships")
+	_, e = enbu.DecodeManifest([byte(3),0,0,0,0])
+	check(e != nil, "manifest version 3 requires a tuning declaration")
+	policy.Tuning = "large"
+	_, e = enbu.EncodeManifest(records); check(e != nil, "non-variants cannot declare tuning")
+	policy.Tuning = ""
+
+	private, public = testSigningKey()
+	signed, e = enbu.SignRecord(manifest, private, public, false); successful(e)
+	sealed, e = enbu.SignRecord(manifest, private, public, true); successful(e)
+	bundle = signedBundle(manifest, signed, sealed, false, false, false)
+	keys = [public]
+	_, e = enbu.VerifySignature(bundle, keys, 1024, nil); successful(e)
+	_, e = enbu.VerifySeal(bundle, keys, 1024, nil); successful(e)
+	tied.Tuning = "other-tuning"
+	changed, e = enbu.EncodeManifest(records); successful(e)
+	before, e = enbu.BundleIdentity(manifest); successful(e)
+	after, e = enbu.BundleIdentity(changed); successful(e)
+	check(!binary.Equal(before, after), "bundle identity binds tuning")
+	tampered = signedBundle(changed, signed, sealed, false, false, false)
+	_, e = enbu.VerifySignature(tampered, keys, 1024, nil); check(e != nil, "signature binds tuning")
+	_, e = enbu.VerifySeal(tampered, keys, 1024, nil); check(e != nil, "seal binds tuning")
+
+	target = new enbu.Target
+	target.Architecture = "target"; target.ABI = "demo-v1"; target.Features = ["base","fast"]
+	chosen, e = enbu.SelectVariant(bundle, decoded, "main", target); successful(e)
+	check(chosen.Name == "platform", "absent tuning preference keeps legacy order")
+	target.Tuning = "small"
+	chosen, e = enbu.SelectVariant(bundle, decoded, "main", target); successful(e)
+	check(chosen.Name == "platform", "tuning does not overrule CPU feature precedence")
+	target.Tuning = "large"; target.Features = ["base"]
+	chosen, e = enbu.SelectVariant(bundle, decoded, "main", target); successful(e)
+	check(chosen.Name == "base", "matching tuning cannot bypass required CPU features")
+	target.Features = ["base","fast"]
+	chosen, e = enbu.SelectVariant(bundle, decoded, "main", target); successful(e)
+	check(chosen.Name == "z-tied", "matching tuning breaks a compatible feature tie")
+
+	path = os.PathJoin(os.Tempdir(), "meh-enbu-tuned-projection-" + os.Pid().str())
+	defer { _ = os.Remove(path) }
+	file, e = os.Open(path, "w"); successful(e)
+	_, e = enbu.RewriteProjection(bundle, new ifffile.Seekable(file), keys, 1024, nil, target, nil)
+	successful(e); successful(file.close())
+	file, e = os.Open(path, "r"); successful(e)
+	defer { _ = file.close() }
+	doc, e = ifffile.Open(file, nil); successful(e)
+	projected, e = enbu.FromDocument(doc); successful(e)
+	check(projected.Find("z-tied") != nil and projected.Find("platform") == nil, "projection uses the same tuning preference")
+	_, e = enbu.VerifyProjection(projected, keys, 1024, nil, target); successful(e)
+	hash, e = doc.Read(projected.Control("HASH"), enbu.MaxControlBytes); successful(e)
+	retained, e = enbu.DecodeManifest(hash); successful(e)
+	check(retained[1].Name == "z-tied" and retained[1].Tuning == "large", "projected HASH preserves tuning")
 }
 
 fn projectionConstraints(bundle:enbu.Bundle, keys:[][]byte)
