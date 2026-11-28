@@ -711,6 +711,16 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	fi
 fi
 
+mkdir "$work/filewatcher"
+"$compiler" build "$root/tests/toolchain/filewatcher_integration.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/filewatcher/probe.exe"
+"$readobj" --coff-imports "$work/filewatcher/probe.exe" > "$work/filewatcher/imports.txt"
+grep -Fq 'Symbol: ReadDirectoryChangesW' "$work/filewatcher/imports.txt"
+grep -Fq 'Symbol: GetQueuedCompletionStatus' "$work/filewatcher/imports.txt"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	(cd "$work/filewatcher" && "$WINDOWS_AMD64_RUNNER" "$work/filewatcher/probe.exe")
+fi
+
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.
 mkdir -p "$work/hosted/sdk/runtime/asm" "$work/hosted/sdk/os" "$work/hosted/source"
@@ -850,6 +860,7 @@ run_windows "$work/windows_console_input/console-input.exe"
 mkdir "$work/shared-stdlib"
 cat > "$work/shared-stdlib/main.meh" <<'MEH'
 @inc binary
+@inc filewatcher
 @inc math
 @inc os
 @inc strings
@@ -865,6 +876,8 @@ fn main() int64
 	result, e = os.Run(["cmd.exe", "/d", "/c", "echo", "shared"])
 	if e != nil or len(result) != 3 { ret 5 }
 	if strings.Trim(result[0]) != "shared" or result[1] != "" or result[2] != "0" { ret 6 }
+	watcher, e = filewatcher.New()
+	if e != nil or watcher.Close() != nil { ret 7 }
 	ret 73
 }
 MEH
@@ -880,6 +893,13 @@ grep -Fq 'Name: meh_runtime_full.dll' "$work/shared-stdlib/provider.txt"
 grep -Fq 'Name: ucrtbase.dll' "$work/shared-stdlib/provider.txt"
 grep -Fq 'Name: meh_std.MehStdCheckedAMD64ABI' "$work/shared-stdlib/provider.txt"
 MEH_HOSTED_VALUE=shared run_windows "$work/shared-stdlib/app.exe"
+
+PATH="$work/deny:$PATH" "$compiler" build "$root/tests/toolchain/filewatcher_integration.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --shared-runtime external -o "$work/shared-stdlib/filewatcher.exe"
+"$readobj" --coff-imports "$work/shared-stdlib/filewatcher.exe" | grep -Fq 'Symbol: mehfn.filewatcher.New'
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	(cd "$work/shared-stdlib" && "$WINDOWS_AMD64_RUNNER" "$work/shared-stdlib/filewatcher.exe")
+fi
 
 mkdir "$work/hosted-dll"
 cp -R "$root/tests/toolchain/fixtures/amd64_shared_handles/." "$work/hosted-dll/"

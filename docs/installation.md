@@ -333,6 +333,11 @@ closed independently. Newly accepted connections start in blocking mode.
 Socket aliases stay in the parent process. Explicit child mappings of
 socket descriptors return an error.
 
+The Windows `filewatcher` backend watches files and immediate directory
+children. `Watcher.Next` supports nonblocking polls and millisecond timeouts.
+An `Overflow` event requests a rescan when the notification stream loses
+changes.
+
 On Windows, `SpawnConfiguredGroup` with group zero creates a console process
 group. `ProcessGroup` reports the group for leaders created by the runtime
 until they are reaped. `SignalGroup` delivers `SIGBREAK` to members sharing

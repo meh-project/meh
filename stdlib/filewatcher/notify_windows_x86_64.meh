@@ -1,0 +1,106 @@
+@mod filewatcher
+@inc os
+@inc runtime
+@inc strings
+
+const fwWindowsAdded:int64 = 1
+const fwWindowsRemoved:int64 = 2
+const fwWindowsModified:int64 = 3
+const fwWindowsRenamedFrom:int64 = 4
+const fwWindowsRenamedTo:int64 = 5
+
+fn fwWindowsName(wide:uint64, units:int32) string
+{
+	needed = windowsPathUTF8(wide, units, 0, 0)
+	if needed <= 0 { ret "" }
+	data = bytes(int64(needed))
+	if windowsPathUTF8(wide, units, syscallListData(data), needed) != needed { ret "" }
+	ret str(data)
+}
+
+fn fwWindowsDirectoryIndex(read:watchRead, name:string) int64
+{
+	for index, directory = read.directories { if directory == name { ret index } }
+	ret -1
+}
+
+fn fwWindowsDecode(state:watcherState, watch:watchEntry, read:watchRead, size:int64) bool
+{
+	if size < 12 or size > len(read.buffer) { ret false }
+	data = syscallListData(read.buffer)
+	oldPath = ""; oldDir = false
+	offset:int64 = 0
+	for offset < size
+	{
+		remaining = size - offset
+		if remaining < 12 { ret false }
+		next = int64(uint32(rawLoad32(data, offset)))
+		action = int64(uint32(rawLoad32(data, offset + 4)))
+		length = int64(uint32(rawLoad32(data, offset + 8)))
+		if length == 0 or (length & 1) != 0 or length > remaining - 12 or
+			action < fwWindowsAdded or action > fwWindowsRenamedTo { ret false }
+		// Providers may pack consecutive UTF-16 names without DWORD padding.
+		if next != 0 and ((next & 1) != 0 or next < 12 + length or next > remaining - 12) { ret false }
+		name = fwWindowsName(data + uint64(offset + 12), int32(length / 2))
+		if name == "" or name == "." or name == ".." or strings.ContainsAny(name, "/\\\x00") { ret false }
+		if read.name != ""
+		{
+			if name == read.name
+			{
+				if action == fwWindowsRemoved or action == fwWindowsRenamedFrom
+				{
+					watch.active = false
+					fwEnqueue(state, Removed, watch.path, "", watch.isDir, false)
+					ret true
+				}
+				if action == fwWindowsModified and !watch.isDir { fwEnqueue(state, Modified, watch.path, "", false, false) }
+			}
+		}
+		else
+		{
+			path = os.PathJoin(watch.path, name)
+			index = fwWindowsDirectoryIndex(read, name)
+			isDir = index >= 0
+			if action == fwWindowsRemoved or action == fwWindowsRenamedFrom
+			{
+				if isDir
+				{
+					last = len(read.directories) - 1
+					read.directories[index] = read.directories[last]
+					read.directories = read.directories[0:last]
+				}
+			}
+			else if !isDir and os.Isdir(path) { isDir = true; append(read.directories, name) }
+			if oldPath != "" and action != fwWindowsRenamedTo
+			{
+				fwEnqueue(state, Removed, oldPath, "", oldDir, false)
+				oldPath = ""
+			}
+			match action
+			{
+				case fwWindowsAdded: fwEnqueue(state, Created, path, "", isDir, false)
+				case fwWindowsRemoved: fwEnqueue(state, Removed, path, "", isDir, false)
+				case fwWindowsModified: if !isDir { fwEnqueue(state, Modified, path, "", false, false) }
+				case fwWindowsRenamedFrom:
+				{
+					oldPath = path
+					oldDir = isDir
+				}
+				case fwWindowsRenamedTo:
+				{
+					if oldPath == "" { fwEnqueue(state, Created, path, "", isDir, false) }
+					else
+					{
+						if oldDir and !isDir { isDir = true; append(read.directories, name) }
+						fwEnqueue(state, Renamed, path, oldPath, isDir, false)
+						oldPath = ""
+					}
+				}
+			}
+		}
+		if next == 0 { break }
+		offset += next
+	}
+	if oldPath != "" { fwEnqueue(state, Removed, oldPath, "", oldDir, false) }
+	ret true
+}

@@ -22,6 +22,8 @@ class watchEntry
 	active:bool
 	children:[]watchChild
 	snapshotPending:bool
+	contentRead:watchRead
+	parentRead:watchRead
 
 	fn init(path:string, isDir:bool, token:int64)
 	{
@@ -32,6 +34,17 @@ class watchEntry
 		self.active = true
 		self.children = new([]watchChild)
 	}
+}
+
+// Native asynchronous reads keep their buffers alive until completion.
+class watchRead
+{
+	handle:uint64
+	name:string
+	overlapped:[]byte
+	buffer:[]byte
+	pending:bool
+	directories:[]string
 }
 
 class pendingRename
@@ -71,92 +84,23 @@ class watcherState
 		self.timeout = bytes(16)
 		self.change = bytes(fwKeventSize)
 		if fwKqueueNumber != 0 { self.buffer = bytes(16 * fwKeventSize) }
-		else { self.buffer = bytes(65536) }
+		else if fwInotifyNewNumber != 0 { self.buffer = bytes(65536) }
 	}
 
 	fn deinit() { fwDispose(self) }
-}
-
-// Keep the public Watcher's uint64 handle layout while owning backend state
-// with ordinary Meh references. Registry operations hold the runtime state
-// lock only for map access. Callers serialise operations on each Watcher.
-class watcherRegistry
-{
-	states:map[int64]watcherState
-
-	fn init() { self.states = new(map[int64]watcherState) }
-}
-mut watchers:watcherRegistry = nil
-mut watcherNextID:int64 = 1
-
-fn fwLookup(handle:uint64) watcherState
-{
-	coroStateLockEnter()
-	state:watcherState = nil
-	if watchers != nil { state = watchers.states[int(handle)] }
-	coroStateLockExit()
-	ret state
-}
-
-fn fwRegister(state:watcherState) uint64, error
-{
-	coroStateLockEnter()
-	if watcherNextID == 9223372036854775807
-	{
-		coroStateLockExit()
-		ret 0, error("filewatcher: handle limit reached")
-	}
-	if watchers == nil { watchers = new watcherRegistry }
-	id = watcherNextID
-	watcherNextID += 1
-	watchers.states[id] = state
-	coroStateLockExit()
-	ret uint(id), nil
-}
-
-fn fwClose(handle:uint64) error
-{
-	coroStateLockEnter()
-	registry = watchers
-	state:watcherState = nil
-	if registry != nil
-	{
-		state = registry.states[int(handle)]
-		delete(registry.states, int(handle))
-		// No registry references escape this lock. Release the empty registry,
-		// but never reuse an ID: other watchers may be constructed concurrently.
-		if len(registry.states) == 0 { watchers = nil }
-	}
-	coroStateLockExit()
-	if state == nil or state.closed { ret error("filewatcher: watcher is closed") }
-	fwDispose(state)
-	ret nil
 }
 
 fn fwDispose(state:watcherState)
 {
 	if state.closed { ret }
 	state.closed = true
-	for watch = state.watches { fwReleaseWatch(watch) }
+	fwBackendClose(state)
 	state.watches = new([]watchEntry)
 	state.events = new([]Event)
 	state.pending = new([]pendingRename)
 	state.buffer = bytes(0)
 	state.change = bytes(0)
 	state.timeout = bytes(0)
-	if state.fd >= 0 { syscallClose(state.fd); state.fd = -1 }
-}
-
-fn fwReleaseWatch(watch:watchEntry)
-{
-	if fwKqueueNumber != 0
-	{
-		fwReleaseChildren(watch.children)
-		if watch.fd >= 0 { syscallClose(watch.fd) }
-	}
-	watch.fd = -1
-	watch.children = new([]watchChild)
-	watch.active = false
 }
 
 fn fwEnqueue(state:watcherState, kind:int64, path:string, oldPath:string, isDir:bool, rescan:bool)
@@ -180,23 +124,8 @@ fn fwFindPath(state:watcherState, path:string) watchEntry
 	ret nil
 }
 
-fn fwNew() uint64, error
+fn fwAdd(state:watcherState, path:string) error
 {
-	if fwKqueueNumber == 0 and fwInotifyNewNumber == 0 { ret 0, error("filewatcher: unsupported on this platform") }
-	state = new watcherState
-	fd:int64 = -1
-	if fwKqueueNumber != 0 { fd = syscall(fwKqueueNumber, 0, 0, 0, 0, 0, 0) }
-	else { fd = syscall(fwInotifyNewNumber, OpenNonBlocking | OpenCloseOnExec, 0, 0, 0, 0, 0) }
-	if fd < 0 { ret 0, syscallError(fd) }
-	state.fd = fd
-	e = syscallDescriptorSetCloseOnExec(fd, true)
-	if e != nil { ret 0, e }
-	ret fwRegister(state)
-}
-
-fn fwAdd(handle:uint64, path:string) error
-{
-	state = fwLookup(handle)
 	if state == nil or state.closed { ret error("filewatcher: watcher is closed") }
 	if fwFindPath(state, path) != nil { ret error("filewatcher: path is already registered") }
 	info, e = os.StatInfo(path)
@@ -204,38 +133,31 @@ fn fwAdd(handle:uint64, path:string) error
 	if state.nextToken == 9223372036854775807 { ret error("filewatcher: watch limit reached") }
 	watch = new watchEntry(path, info.IsDir(), state.nextToken)
 	state.nextToken += 1
-	if fwKqueueNumber != 0 { e = fwKqueueAdd(state, watch) }
-	else { e = fwInotifyAdd(state, watch) }
-	if e != nil { fwReleaseWatch(watch); ret e }
 	append(state.watches, watch)
+	e = fwBackendAdd(state, watch)
+	if e != nil
+	{
+		fwBackendRemove(state, watch)
+		state.watches = state.watches[0:len(state.watches) - 1]
+		ret e
+	}
 	ret nil
 }
 
-fn fwRemove(handle:uint64, path:string) error
+fn fwRemove(state:watcherState, path:string) error
 {
-	state = fwLookup(handle)
 	if state == nil or state.closed { ret error("filewatcher: watcher is closed") }
 	watch = fwFindPath(state, path)
 	if watch == nil { ret error("filewatcher: path is not registered") }
-	if fwKqueueNumber == 0 and watch.fd >= 0
-	{
-		// inotify shares a descriptor between aliases of the same inode.
-		shared = false
-		for candidate = state.watches { if candidate != watch and candidate.fd == watch.fd { shared = true } }
-		if !shared { _ = syscall(fwInotifyRemoveNumber, uint(state.fd), uint(watch.fd), 0, 0, 0, 0) }
-	}
-	// Closing vnode descriptors also removes their kevents. Stable integer
-	// tokens distinguish any already-returned records from subsequent watches.
-	fwReleaseWatch(watch)
+	fwBackendRemove(state, watch)
 	kept = new([]watchEntry)
 	for candidate = state.watches { if candidate != watch { append(kept, candidate) } }
 	state.watches = kept
 	ret nil
 }
 
-fn fwNext(handle:uint64, timeoutMs:int64) Event, error
+fn fwNext(state:watcherState, timeoutMs:int64) Event, error
 {
-	state = fwLookup(handle)
 	if state == nil or state.closed { ret nil, error("filewatcher: watcher is closed") }
 	if timeoutMs < -1 { ret nil, error("filewatcher: timeout must be -1 or non-negative") }
 	event = fwDequeue(state)
@@ -253,13 +175,8 @@ fn fwNext(handle:uint64, timeoutMs:int64) Event, error
 			if elapsed >= uint(timeoutMs) { ret nil, nil }
 			remaining = timeoutMs - int(elapsed)
 		}
-		result:int64 = 0
-		if fwKqueueNumber != 0 { result = fwKqueuePoll(state, remaining) }
-		else
-		{
-			result, e = fwInotifyPoll(state, remaining)
-			if e != nil { ret nil, e }
-		}
+		result, e = fwBackendPoll(state, remaining)
+		if e != nil { ret nil, e }
 		if result == -4
 		{
 			if timeoutMs == 0 { ret nil, nil }
