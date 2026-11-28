@@ -448,6 +448,85 @@ fn streamAll(cursor:iff.StreamCursor) error
 	ret nil
 }
 
+class shortIFFSink
+{
+	data:[]byte
+	writes:int64
+	rejectPatch:bool
+	patchBytes:int64
+
+	fn WriteAt(offset:int64, data:[]byte) int64, error
+	{
+		self.writes += 1
+		if offset < 0 or offset > len(self.data) or len(data) == 0 { ret 0, error("invalid test write") }
+		if offset < len(self.data)
+		{
+			if self.rejectPatch and self.patchBytes != 0 { ret 0, error("fixture patch interrupted") }
+			self.patchBytes += 1
+			self.data[offset] = data[0]
+		}
+		else { append(self.data, data[0]) }
+		ret 1, nil
+	}
+}
+
+fn checkWriterRecovery(format:iff.Format)
+{
+	root = streamID(format, "ROOT")
+	leaf = streamID(format, "DATA")
+	input = newWriter(format)
+	successful(input.Begin(iff.Kind.Form, root))
+	successful(input.Begin(iff.Kind.Form, streamID(format, "NEST")))
+	successful(input.Write(leaf, [byte(17)]))
+	successful(input.End()); successful(input.End())
+	data, e = input.Bytes(); successful(e)
+	source = new slowSource; source.data = data
+	doc, e = iff.Open(source, len(data), nil); successful(e)
+
+	depth = new iff.Limits; depth.MaxDepth = 2
+	count = new iff.Limits; count.MaxChunks = 3
+	total = new iff.Limits; total.MaxInput = doc.Size
+	payload = new iff.Limits; payload.MaxChunk = doc.Root.Size
+	for limits = [depth, count, total, payload]
+	{
+		sink = new shortIFFSink; sink.data = new([]byte)
+		writer, e = iff.NewWriter(format, sink, limits); successful(e)
+		successful(writer.Begin(iff.Kind.Form, root))
+		at = writer.Position()
+		writes = sink.writes
+		reads = source.reads
+		e = writer.CopyChunk(doc, doc.Root)
+		check(e != nil and writer.Position() == at and sink.writes == writes and source.reads == reads,
+			"group copy checks destination limits before I/O")
+		successful(writer.Write(leaf, [byte(42)]))
+		successful(writer.End())
+		size, e = writer.Finish(); successful(e)
+		copied, e = iff.Parse(sink.data, limits); successful(e)
+		check(size == len(sink.data) and sink.patchBytes > 1 and len(copied.Root.Children) == 1,
+			"writer retry completes through successful short writes")
+		value, e = copied.Read(copied.Root.Children[0], 1); successful(e)
+		check(value[0] == 42, "writer retry preserves the valid payload")
+	}
+
+	exact = new iff.Limits; exact.MaxInput = doc.Size; exact.MaxChunk = doc.Root.Size
+	exact.MaxChunks = 3; exact.MaxDepth = 2
+	writer, e = iff.NewBufferWriter(format, exact); successful(e)
+	successful(writer.CopyChunk(doc, doc.Root))
+	copy, e = writer.Bytes(); successful(e)
+	check(binary.Equal(copy, data), "group copy succeeds at exact destination limits")
+
+	sink = new shortIFFSink; sink.data = new([]byte); sink.rejectPatch = true
+	writer, e = iff.NewWriter(format, sink, nil); successful(e)
+	successful(writer.Begin(iff.Kind.Form, root))
+	e = writer.End()
+	check(e != nil and sink.patchBytes == 1, "partial length patch reports the sink error")
+	writes = sink.writes
+	_, late = writer.Finish()
+	check(late != nil and late.str() == e.str(), "writer holds a partial length-patch error")
+	late = writer.End()
+	check(late != nil and late.str() == e.str() and sink.writes == writes, "a failed patch is never retried implicitly")
+}
+
 fn clearClassicPads(data:[]byte, chunk:iff.Chunk)
 {
 	if (chunk.Size & 1) != 0 { data[chunk.Payload + chunk.Size] = 0 }
@@ -557,7 +636,11 @@ fn main()
 	nestedClassicProperties()
 	modern(iff.Format.IFF64)
 	modern(iff.Format.Flex)
-	for format = [iff.Format.IFF85, iff.Format.IFF64, iff.Format.Flex] { streamingCursor(format) }
+	for format = [iff.Format.IFF85, iff.Format.IFF64, iff.Format.Flex]
+	{
+		streamingCursor(format)
+		checkWriterRecovery(format)
+	}
 	fileRoundTrip()
 	malformedSweep()
 	for fixture = argv
