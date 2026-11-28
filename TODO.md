@@ -27,7 +27,6 @@ ARM64.
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.
   Verify Unix-domain sockets.
-- Initialise nonconstant globals in hosted DLLs outside the Windows loader lock.
 - Add file watching, CPU sampling, a shared standard library and release
   packaging.
 

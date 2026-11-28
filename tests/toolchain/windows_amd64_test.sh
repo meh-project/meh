@@ -744,23 +744,34 @@ run_windows "$work/shared-runtime/app.exe" runtime
 
 mkdir "$work/hosted-dll"
 cp -R "$root/tests/toolchain/fixtures/amd64_shared_handles/." "$work/hosted-dll/"
-sed -e 's@../libtickets\.so@../tickets.dll@' -e 's/ret 42$/ret 73/' -e 's/if !dropLocally()/if !checkTuples() or !dropLocally()/' \
+sed -e 's@../libtickets\.so@../tickets.dll@' -e 's/ret 42$/ClearBoot(); ret 73/' -e 's/if !dropLocally()/if !checkTuples() or !dropLocally()/' \
 	"$work/hosted-dll/app/main.meh" > "$work/hosted-dll/app/windows.meh"
 rm "$work/hosted-dll/app/main.meh"
 cat >> "$work/hosted-dll/app/windows.meh" <<'MEH'
 extern fn Small(value:int64) uint8,bool,int16
 extern fn Large(scale:float64, count:int64, extra:float32, last:int64) int64,float64,float32
+extern fn BootValue(last:int64) int64
+extern fn ClearBoot()
 fn checkTuples() bool
 {
 	small, ok, signed = Small(42)
 	count, scale, extra = Large(1.25, 25, 3.5, 17)
-	ret small == 43 and ok and signed == -42 and count == 42 and scale == 2.25 and extra == 3.5
+	ret small == 43 and ok and signed == -42 and count == 42 and scale == 2.25 and extra == 3.5 and BootValue(1) == 73
 }
 MEH
 cat >> "$work/hosted-dll/provider/tickets.meh" <<'MEH'
 fn Flags(value:int64) bool,bool { ret value == 42, value < 0 }
 fn Small(value:int64) uint8,bool,int16 { ret uint8(value + 1), value == 42, int16(-value) }
 fn Large(scale:float64, count:int64, extra:float32, last:int64) int64,float64,float32 { ret count + last, scale + 1.0, extra }
+mut boots:int64
+class Boot
+{
+	seed:int64
+	fn init(value:int64) { self.seed=value; boots+=1 }
+}
+mut boot:Boot = new Boot(71)
+fn BootValue(last:int64) int64 { ret boot.seed + boots + last }
+fn ClearBoot() { boot=nil }
 MEH
 hosted_dll_build() {
 	"$compiler" build "$@" --stdlib "$stdlib" --target windows/amd64 \
@@ -769,8 +780,10 @@ hosted_dll_build() {
 PATH="$work/deny:$PATH" hosted_dll_build "$work/hosted-dll/provider" -o "$work/hosted-dll/tickets.dll"
 "$readobj" --coff-imports --coff-exports "$work/hosted-dll/tickets.dll" > "$work/hosted-dll/tickets.txt"
 grep -Fq 'Name: meh_runtime_full.dll' "$work/hosted-dll/tickets.txt"
+grep -Fq 'Symbol: InitOnceExecuteOnce' "$work/hosted-dll/tickets.txt"
 grep -Fq 'Name: tickets.Small' "$work/hosted-dll/tickets.txt"
 grep -Fq '.tickets.drop.Ticket' "$work/hosted-dll/tickets.txt"
+"$readobj" --file-headers "$work/hosted-dll/tickets.dll" | grep -Fq 'AddressOfEntryPoint: 0x0'
 PATH="$work/deny:$PATH" hosted_dll_build "$work/hosted-dll/app/windows.meh" -o "$work/hosted-dll/client.exe"
 if ! (export MEH_LEAK=1; run_windows "$work/hosted-dll/client.exe") > "$work/hosted-dll/client.log" 2>&1; then
 	cat "$work/hosted-dll/client.log" >&2
@@ -789,6 +802,16 @@ if "$compiler" build "$work/hosted-dll/app/duplicate-runtime.meh" --stdlib "$std
 fi
 grep -Fq 'cannot prove a single runtime owner' "$work/hosted-dll/duplicate-runtime.log"
 
+mkdir "$work/hosted-dll/suspending"
+cp "$work/hosted-dll/provider/mehkfile" "$work/hosted-dll/suspending/"
+sed 's/fn init(value:int64) { self.seed=value; boots+=1 }/fn init(value:int64) { sleep(1); self.seed=value; boots+=1 }/' \
+	"$work/hosted-dll/provider/tickets.meh" > "$work/hosted-dll/suspending/tickets.meh"
+if hosted_dll_build "$work/hosted-dll/suspending" -o "$work/hosted-dll/suspending.dll" > "$work/hosted-dll/suspending.log" 2>&1; then
+	printf 'Hosted Windows DLL accepted a suspending global initialiser\n' >&2
+	exit 1
+fi
+grep -Fq 'global initialisers must complete synchronously' "$work/hosted-dll/suspending.log"
+
 mkdir "$work/hosted-dll/caller"
 cp "$work/hosted-dll/tickets.h" "$work/hosted-dll/tickets.lib" "$work/hosted-dll/caller/"
 cp "$root/tests/toolchain/fixtures/windows_hosted_dll/caller.c" "$work/hosted-dll/caller/check.c"
@@ -798,7 +821,13 @@ cat > "$work/hosted-dll/caller/main.meh" <<'MEH'
 extern fn check_dll() int64
 fn main() int64 { ret check_dll() }
 MEH
-hosted_dll_build "$work/hosted-dll/caller/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/hosted-dll/c-caller.exe"
+build "$work/hosted-dll/caller/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/hosted-dll/c-caller.exe"
+"$readobj" --coff-imports "$work/hosted-dll/c-caller.exe" > "$work/hosted-dll/c-caller.txt"
+grep -Fq 'Name: tickets.dll' "$work/hosted-dll/c-caller.txt"
+if grep -Fq 'Name: meh_runtime' "$work/hosted-dll/c-caller.txt"; then
+	printf 'C host should load the Meh runtime through the DLL\n' >&2
+	exit 1
+fi
 run_windows "$work/hosted-dll/c-caller.exe"
 
 mkdir "$work/assembler"
