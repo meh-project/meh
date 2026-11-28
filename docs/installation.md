@@ -186,6 +186,20 @@ of shared Meh library search paths. Save a copy of the working seed before
 replacing it. Set `MEH_CACHE_DIR` to a temporary directory for an isolated
 build cache; `--force` forces compilation even when an output exists.
 
+To build from the frozen v0.78.0 compiler without installing, run from the
+checkout root.
+
+```sh
+mkdir -p build
+./scripts/bootstrap.sh --build-only ./build/bootstrap-mehc
+./build/bootstrap-mehc build
+```
+
+On macOS ARM64 the frozen compiler can crash while compiling the automatic
+shared runtime. The bootstrap script builds the first compiler with the full
+embedded runtime and selects the host sources before handing off to the
+current compiler.
+
 For compiler development, pass `--cache-compiler-epoch VALUE` with the same value
 across builds you expect to produce compatible artefacts. Use a separate
 `MEH_CACHE_DIR` for that experiment and change the epoch when modifying

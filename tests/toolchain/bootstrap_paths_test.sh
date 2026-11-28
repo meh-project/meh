@@ -37,6 +37,39 @@ esac
 case $(meh_compiler_build_args "$tmp/cpp") in
 *--static-*|*--runtime*) fail 'C++ seed received unsupported runtime flags' ;;
 esac
+
+mkdir -p "$tmp/live source/mehc" "$tmp/live source/stdlib" "$tmp/frozen work"
+touch "$tmp/live source/mehc/main.meh" "$tmp/live source/mehc/tool_darwin.meh" \
+	"$tmp/live source/mehc/tool_windows.meh" "$tmp/live source/mehc/cache_windows_x86_64.meh"
+cat > "$tmp/frozen seed" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then printf '%s\n' 'mehc (v0.78.0)'; exit; fi
+[ "$1" = build ]
+[ -f mehc/main.meh ] && [ -f mehc/tool_darwin.meh ]
+[ ! -e mehc/tool_windows.meh ] && [ ! -e mehc/cache_windows_x86_64.meh ]
+case " $* " in *' --runtime full --static-runtime --static-stdlib '*) ;; *) exit 1;; esac
+while [ "$1" != -o ]; do shift; done
+printf 'temporary compiler\n' > "$2"
+EOF
+chmod +x "$tmp/frozen seed"
+meh_build_seed_compiler "$tmp/frozen seed" "$tmp/live source" "$tmp/frozen work" \
+	"$tmp/new compiler" || fail 'frozen seed source selection failed'
+[ -f "$tmp/new compiler" ] || fail 'frozen seed did not receive the output path'
+[ -f "$tmp/live source/mehc/tool_windows.meh" ] || fail 'frozen staging modified the checkout'
+
+cat > "$tmp/current seed" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then printf '%s\n' 'mehc (dev-dirty)'; exit; fi
+[ "$1" = build ]
+while [ "$1" != -o ]; do shift; done
+printf 'temporary compiler\n' > "$2"
+EOF
+chmod +x "$tmp/current seed"
+MEH_STAGE1="$tmp/current seed" sh "$root/scripts/bootstrap.sh" --build-only "$tmp/build only"
+[ -f "$tmp/build only" ] || fail 'build-only did not publish the requested compiler'
+
 (
 	uname() { printf '%s\n' Linux; }
 	cat >"$tmp/clang" <<'EOF'

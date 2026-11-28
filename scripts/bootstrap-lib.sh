@@ -37,3 +37,31 @@ meh_compiler_build_args() (
 		;;
 	esac
 )
+
+# Build the live compiler with a frozen seed, keeping compatibility inputs
+# in the caller's temporary workspace.
+meh_build_seed_compiler() (
+	set -eu
+	seed=$1
+	checkout=$2
+	work=$3
+	output=$4
+	shift 4
+	source_root=$checkout
+	case $("$seed" --version) in
+	'mehc (v0.78.0)')
+		# This generation does not recognise Windows source suffixes.
+		# Stage the sources applicable to its Unix host.
+		source_root="$work/source"
+		mkdir -p "$source_root/mehc"
+		ln -s "$checkout/stdlib" "$source_root/stdlib"
+		for source in "$checkout"/mehc/*; do
+			case "$source" in *_windows.meh|*_windows_x86_64.meh) continue ;; esac
+			ln -s "$source" "$source_root/mehc/${source##*/}"
+		done
+		;;
+	esac
+	seed_args=$(meh_compiler_build_args "$seed")
+	cd "$source_root"
+	"$seed" build $seed_args mehc/ --stdlib "$checkout/stdlib" -o "$output" "$@"
+)

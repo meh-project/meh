@@ -15,7 +15,7 @@ fail()
 
 [ -x "$SEED" ] || fail "stage1 compiler not found: $SEED"
 . "$ROOT/scripts/bootstrap-lib.sh"
-seed_args=$(meh_compiler_build_args "$SEED")
+case "$SEED" in /*) ;; *) SEED="$PWD/$SEED" ;; esac
 
 mkdir -p "$TMP/repo"
 cp -R "$ROOT/mehc" "$TMP/repo/mehc"
@@ -39,7 +39,7 @@ rm -f "$TMP/repo/mehc/mehc" "$TMP/repo/tools/mehshape/mehshape" \
 # while it starts building the self-hosted compiler.
 MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$ROOT/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
 MEH_CACHE_DIR="$TMP/cache" \
-	"$SEED" build $seed_args "$TMP/repo" --stdlib "$TMP/repo/stdlib" --force >"$TMP/output" 2>&1 || {
+	meh_build_seed_compiler "$SEED" "$TMP/repo" "$TMP" "$TMP/repo/mehc/mehc" --force >"$TMP/output" 2>&1 || {
 	cat "$TMP/output" >&2
 	fail "stage1 build failed with a stale stdlib"
 }

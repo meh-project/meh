@@ -14,7 +14,7 @@ fail()
 
 [ -x "$bootstrap" ] || fail "bootstrap compiler not found: $bootstrap"
 . "$root/scripts/bootstrap-lib.sh"
-seed_args=$(meh_compiler_build_args "$bootstrap")
+case "$bootstrap" in /*) ;; *) bootstrap="$PWD/$bootstrap" ;; esac
 [ ! -e "$root/mehc/mehscript.c" ] || fail "private mehscript wrapper is in the compiler source directory"
 
 llvm=$(sh "$root/scripts/llvm-tool.sh" opt)
@@ -25,8 +25,8 @@ printf 'source revision: %s\nbootstrap: %s\nbootstrap version: %s\nllvm: %s\n' \
 	"$revision" "$bootstrap" "$bootstrap_version" "$llvm_version"
 
 MEH_RUNTIME="${MEH_BOOTSTRAP_ROOT:-$root/../meh-bootstrap}/v0/runtime/meh_runtime.cpp" \
-	MEH_CACHE_DIR="$tmp/cache" "$bootstrap" build $seed_args "$root/mehc" \
-		--stdlib "$root/stdlib" -o "$tmp/mehc" --force >"$tmp/build.log" 2>&1 || {
+	MEH_CACHE_DIR="$tmp/cache" meh_build_seed_compiler "$bootstrap" "$root" "$tmp" \
+		"$tmp/mehc" --force >"$tmp/build.log" 2>&1 || {
 	cat "$tmp/build.log" >&2
 	fail "bootstrap compiler could not build mehc"
 }
