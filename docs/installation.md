@@ -226,6 +226,8 @@ external tools.
 
 The built-in Mach-O linker retains Objective-C registration metadata during
 dead stripping and generates the selector-specific message stubs used by Clang.
+With `-dead_strip_dylibs` it removes unused dynamic dependencies and retains
+libSystem, re-exports and libraries marked with `-needed_library`.
 
 | Target format | External linker |
 |---|---|

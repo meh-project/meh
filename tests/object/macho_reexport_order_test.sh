@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: macho_reexport_order_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-reexport-order.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-reexport-order.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Re-export order artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM

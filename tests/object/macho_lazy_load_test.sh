@@ -73,10 +73,12 @@ for cpu in arm64 x86_64; do
 		cat "$dir/runtime.log" >&2
 		exit 1
 	fi
-	for mode in full stripped; do
-		extra=
-		if [ "$mode" = stripped ]; then extra=-dead_strip; fi
-		"$linker" "$@" ${extra:+$extra} -adhoc_codesign -o "$dir/$mode"
+	for mode in full stripped stripped-deps; do
+		(
+			if [ "$mode" != full ]; then set -- "$@" -dead_strip; fi
+			if [ "$mode" = stripped-deps ]; then set -- "$@" -dead_strip_dylibs; fi
+			"$linker" "$@" -adhoc_codesign -o "$dir/$mode"
+		)
 		xcrun dyld_info -dependents -lazy_load -validate_only "$dir/$mode"
 		xcrun dyld_info -dependents -lazy_load "$dir/$mode" > "$dir/$mode.info"
 		for name in first second third; do grep -Eq "0x[0-9A-Fa-f]+ _${name}$" "$dir/$mode.info"; done

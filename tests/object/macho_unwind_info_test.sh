@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: macho_unwind_info_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
-tmp=$(mktemp -d /tmp/meh-macho-unwind-info.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-macho-unwind-info.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Mach-O unwind info artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
  assert(ix[h->indexCount-1].secondLevelPagesSectionOffset==0);
  if(!strcmp(mode,"gaps")) {
   assert(lookup(4095)==0 && lookup(4096)==0x04000000 && lookup(4111)==0x04000000);
-  assert(lookup(4112)==0 && lookup(4127)==0 && lookup(4128)==0x02000000);
+  assert(lookup(4112)==0 && lookup(4127)==0 && lookup(4128)==0x02001001);
   assert(lookup(4136)==0 && lookup(8191)==0 && lookup(8192)==0x030000ff && lookup(8196)==0);
  } else if(!strcmp(mode,"limit")) {
   assert(lookup(0xfffffff8)==0x03000000 && lookup(0xfffffffb)==0x03000000 && lookup(0xfffffffc)==0);

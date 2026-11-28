@@ -30,12 +30,6 @@ ARM64.
   and directive limits with the ARM64 corpus and run representative programmes
   on the board.
 
-## Built-in Mach-O linker
-
-- Implement `-dead_strip_dylibs` with preservation of explicitly needed
-  libraries and correct dependency ordinals.
-- Accept the compact unwind records Apple Clang emits for the Pinball GUI.
-
 ## WASI
 
 - Remove the LLVM dependency by adding native WebAssembly code generation and
