@@ -414,6 +414,14 @@ forwarders, `NONAME`, `DATA` and `PRIVATE`. Use `BASE=address` on
 address. Both kinds of image can declare `VERSION`, `STACKSIZE` and
 `HEAPSIZE` in the definition file.
 
+To opt a Windows AMD64 DLL into MinGW automatic exports, use
+`mld --pe --dll --export-all-symbols` or set
+`dll.LinkFlags("release", "vendor.obj --export-all-symbols")` in the project.
+The linker adds eligible public native symbols from loaded objects and
+archives, honours visibility directives, and preserves explicit exports.
+Compiler-generated Meh code and Win64 bridges publish their explicit
+contract exports.
+
 To embed Windows resources in an executable or DLL, pass one or more
 compiled `.res` files to `mld --pe` or list them in the Meh target's
 `LinkFlags`. Resources with distinct type, name and language combinations

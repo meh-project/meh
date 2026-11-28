@@ -1641,6 +1641,7 @@ grep -Fq ' -c ' "$work/mixed-wrapper.log"
 if grep -Fq ' -E ' "$work/mixed-wrapper.log"; then exit 1; fi
 
 sh "$root/tests/toolchain/windows_debug_info_test.sh" "$compiler" "$stdlib" "$work/debug-info" "$clang"
+sh "$root/tests/toolchain/windows_mehk_auto_exports_test.sh" "$compiler" "$stdlib" "$work/mehk-auto-exports" "$clang"
 
 if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_def_test.sh" "$compiler" "$stdlib" "$mld" "$work/definition" "$clang"
