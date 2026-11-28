@@ -47,6 +47,21 @@ run_windows() {
 	fi
 }
 
+check_dll_cache() (
+	stem=$1
+	shift
+	for suffix in dll lib h; do
+		cp "$stem.$suffix" "$stem.saved.$suffix"
+		rm "$stem.$suffix"
+	done
+	"$@" -o "$stem.dll" > "$stem-warm.log" 2>&1
+	grep -Fq "$stem.dll: up to date (cached)" "$stem-warm.log" || { cat "$stem-warm.log" >&2; exit 1; }
+	for suffix in dll lib h; do
+		cmp "$stem.saved.$suffix" "$stem.$suffix"
+		rm "$stem.saved.$suffix"
+	done
+)
+
 cat > "$work/console/main.meh" <<'MEH'
 @asm windows/amd64 "data.s"
 @inc ./offsets
@@ -895,6 +910,7 @@ hosted_dll_build() {
 		--runtime full --shared-runtime external --static-stdlib
 }
 PATH="$work/deny:$PATH" hosted_dll_build "$work/hosted-dll/provider" -o "$work/hosted-dll/tickets.dll"
+PATH="$work/deny:$PATH" check_dll_cache "$work/hosted-dll/tickets" hosted_dll_build "$work/hosted-dll/provider"
 "$readobj" --coff-imports --coff-exports "$work/hosted-dll/tickets.dll" > "$work/hosted-dll/tickets.txt"
 grep -Fq 'Name: meh_runtime_full.dll' "$work/hosted-dll/tickets.txt"
 grep -Fq 'Symbol: InitOnceExecuteOnce' "$work/hosted-dll/tickets.txt"
@@ -1393,6 +1409,7 @@ fn Mix(a:int64,b:float64,c:int64,d:float64,e:int64,f:float64) int64
 MEH
 pure_build "$work/provider" -o "$work/weights.dll"
 test -s "$work/weights.lib"
+check_dll_cache "$work/weights" pure_build "$work/provider"
 "$readobj" --coff-exports --unwind "$work/weights.dll" > "$work/dll.txt"
 grep -Fq 'Name: weights.Mix' "$work/dll.txt"
 grep -Fq 'SAVE_XMM128' "$work/dll.txt"
@@ -1411,9 +1428,21 @@ pure_build "$work/consumer/main.meh" -o "$work/consumer.exe"
 "$readobj" --coff-imports "$work/consumer.exe" > "$work/consumer.txt"
 grep -Fq 'Name: weights.dll' "$work/consumer.txt"
 run_windows "$work/consumer.exe"
+rm "$work/consumer.exe"
+pure_build "$work/consumer/main.meh" -o "$work/consumer.exe" > "$work/consumer-warm.log" 2>&1
+grep -Fq 'consumer.exe: up to date (cached)' "$work/consumer-warm.log"
+run_windows "$work/consumer.exe"
+mv "$work/weights.lib" "$work/weights.saved.lib"
+if pure_build "$work/consumer/main.meh" -o "$work/consumer.exe" > "$work/consumer-missing.log" 2>&1; then
+	printf 'Windows cache concealed a removed import library\n' >&2
+	exit 1
+fi
+grep -Fq 'weights.lib:' "$work/consumer-missing.log"
+mv "$work/weights.saved.lib" "$work/weights.lib"
 
 pure_build "$work/provider" -o "$work/scale-weights.dll"
 test -s "$work/scale-weights.lib"
+check_dll_cache "$work/scale-weights" pure_build "$work/provider"
 "$readobj" --coff-exports --unwind "$work/scale-weights.dll" > "$work/hyphenated-dll.txt"
 grep -Fq 'Name: scale-weights.Mix' "$work/hyphenated-dll.txt"
 grep -Fq 'SAVE_XMM128' "$work/hyphenated-dll.txt"

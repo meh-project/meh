@@ -1,8 +1,10 @@
 @mod mehc
+@inc ar
 @inc compiler
 @inc crypto
 @inc os
 @inc pelink
+@inc pelink/files
 @inc syntax
 
 class WindowsBuildCache
@@ -12,6 +14,7 @@ class WindowsBuildCache
 	identity:string
 	triple:string
 	archive:bool
+	dll:bool
 	reusable:bool
 	stackReserve:uint64
 	inputs:[]pelink.Input
@@ -20,33 +23,61 @@ class WindowsBuildCache
 	fn restore(path:string, o:BuildOptions) bool
 	{
 		record = readBuildCacheRecord(buildCacheRecordPath(self.directory, self.artifact), self.identity, o.cacheRecordLimit)
-		if record == nil or !cachedArtifactMatchesTarget(record.artifact, self.triple, self.archive, self.archive) { ret false }
+		if record == nil or !cachedArtifactMatchesTarget(record.artifact, self.triple, self.archive or self.dll, self.archive) { ret false }
+		if self.dll
+		{
+			if len(record.header) == 0 or len(record.importLibrary) == 0 or libraryHeaderConflicts(path) { ret false }
+			imports, e = ar.Parse(record.importLibrary)
+			if e != nil or imports.format != ar.FormatCOFF { ret false }
+			for member = imports.members { if member.name != os.Base(path) { ret false } }
+			if !stageWindowsProviders(o, path) { ret false }
+			ret publishBuildOutputCompanions(path, record.artifact, 0o644, "", str(record.header), record.importLibrary, o, executingCompilerRename)
+		}
+		if len(record.importLibrary) != 0 { ret false }
+		if !stageWindowsProviders(o, path) { ret false }
 		mode:int64 = 0o755
 		if self.archive { mode = 0o644 }
 		ret publishBuildOutputGuarded(path, record.artifact, mode, "", "", o, executingCompilerRename)
 	}
 
-	fn publish(data:[]byte, limit:int64)
+	fn publish(data:[]byte, header:string, imports:[]byte, limit:int64)
 	{
 		if !self.reusable or os.Mkdirall(self.directory, 0o755) != nil { ret }
 		record = new BuildCacheRecord
 		record.identity = self.identity
 		record.artifact = data
+		record.header = strbytes(header)
+		record.importLibrary = imports
 		record.publicationRename = executingCompilerRename
 		_ = writeBuildCacheRecord(buildCacheRecordPath(self.directory, self.artifact), record, limit)
+	}
+
+	fn trackDefaultLibraries(options:pelink.Options)
+	{
+		cache = self
+		options.findDefaultLibrary = fn (name:string, paths:[]string) pelink.Input, error
+		{
+			cache.reusable = false
+			ret files.FindDefaultLibrary(name, paths)
+		}
 	}
 }
 
 // Capture the same inputs that the in-process linker consumes. C and C++
-// can read headers through a foreign driver. DLL contracts and providers also
-// need their own capture before they can participate in this cache.
-fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, archive:bool, hosted:bool) WindowsBuildCache
+// can read headers through a foreign driver. The analyser has already captured
+// user DLL contracts and buildFlags includes the acquired Meh provider images.
+fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:string, output:string, o:BuildOptions, libraryMode:bool, hosted:bool) WindowsBuildCache
 {
-	if !a.sourceInputs.captured() or len(a.dynlibs) != 0 or o.externalRuntimePath != "" or o.externalStdlibPath != ""
-	{ ret nil }
+	if !a.sourceInputs.captured() { ret nil }
 	assets, failure = windowsBuildAssets(a, items, primary, o)
 	if failure != "" { ret nil }
 	for asset = assets { if asset.kind != "asm" { ret nil } }
+	for provider = [o.externalRuntimePath, o.externalStdlibPath]
+	{
+		if provider == "" { continue }
+		_, e = readProviderImage(o, provider)
+		if e != nil { ret nil }
+	}
 	inputs, e = windowsBuildInputs(a, items, primary, o, "", assets)
 	if e != nil { ret nil }
 	runtime:pelink.Input = nil
@@ -61,13 +92,13 @@ fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:st
 		cacheDigestField(hash, input.name)
 		cacheDigestBytes(hash, input.data)
 	}
-	flags = cacheField("windows-coff-artifact-v1") + cacheField(primary) + cacheField(cacheDigestFinish(hash))
+	flags = cacheField("windows-coff-artifact-v2") + cacheField(primary) + cacheField(cacheDigestFinish(hash))
 	if runtime != nil { flags += cacheField(runtime.name) + cacheField(moduleDigest(runtime.data)) }
 	stackReserve:uint64 = 0
-	if !archive { stackReserve = windowsExecutableStackReserve(a, primary) }
+	if !libraryMode { stackReserve = windowsExecutableStackReserve(a, primary) }
 	flags += cacheField(stackReserve.str())
 	layout = cacheEmbeddedLayout(a.embedNodes)
-	flags += capturedArtifactFlags(o, output, archive, a.moduleName, "", layout, cacheResolvedBuildValues(a.buildValues))
+	flags += capturedArtifactFlags(o, output, libraryMode, a.moduleName, "", layout, cacheResolvedBuildValues(a.buildValues))
 	if !a.sourceInputs.freeze() { ret nil }
 	identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
 	if identity == "" { ret nil }
@@ -76,7 +107,8 @@ fn prepareWindowsBuildCache(a:compiler.Analyzer, items:[]syntax.Node, primary:st
 	cache.artifact = stemName(output)
 	cache.identity = identity
 	cache.triple = selectedTarget(o)
-	cache.archive = archive
+	cache.archive = libraryMode and !o.sharedLibrary
+	cache.dll = libraryMode and o.sharedLibrary
 	cache.reusable = true
 	cache.stackReserve = stackReserve
 	cache.inputs = inputs
