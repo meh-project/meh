@@ -78,6 +78,8 @@ fn classic()
 	props = c.Properties([id("FONT")], c.Current().Payload + c.Current().Size)
 	value, e = doc.ReadRange(props[0].Offset, props[0].Size); successful(e)
 	check(len(props) == 1 and value[0] == 1, "local assignment does not leak to sibling")
+	stream, e = iff.BufferCursor(actual, nil); successful(e)
+	checkPropertyTraversal(doc.Cursor(), stream, [id("FONT")])
 	fuzzIFF(actual, iff.Format.IFF85)
 }
 
@@ -113,6 +115,8 @@ fn classicCompatibility()
 	props = cursor.Properties(nil, 0)
 	check(len(props) == 1 and binary.Equal(props[0].ID, id("OPGM")), "PROP LIST belongs to its LIST")
 	check(cursor.Enter() and cursor.Next() and len(cursor.Properties(nil, 0)) == 0, "PROP LIST does not apply to child forms")
+	stream, e = iff.BufferCursor(data, nil); successful(e)
+	checkPropertyTraversal(doc.Cursor(), stream, nil)
 }
 
 @unsafe fn wireIdentifiers()
@@ -154,6 +158,38 @@ fn checkClassicFont(doc:iff.Document, cursor:iff.Traversal, before:int64, value:
 	check(data[0] == value, message)
 }
 
+fn checkPropertyParity(cursor:iff.Traversal, stream:iff.StreamCursor, localIDs:[][]byte, before:int64)
+{
+	current = stream.Current()
+	expected = cursor.Properties(localIDs, before)
+	actual, e = stream.Properties(localIDs, before); successful(e)
+	check(current == stream.Current() and current.Offset == cursor.Current().Offset, "stream property queries retain position")
+	check(len(actual) == len(expected), "stream and indexed property counts agree")
+	for i, prop = actual
+	{
+		other = expected[i]
+		check(binary.Equal(prop.ID, other.ID) and prop.Offset == other.Offset and prop.Size == other.Size,
+			"stream and indexed property keys, ranges and order agree")
+	}
+}
+
+fn checkPropertyTraversal(cursor:iff.Traversal, stream:iff.StreamCursor, localIDs:[][]byte)
+{
+	chunk = cursor.Current()
+	for child = chunk.Children { checkPropertyParity(cursor, stream, localIDs, child.Offset) }
+	checkPropertyParity(cursor, stream, localIDs, chunk.Payload + chunk.Size)
+	ok, e = stream.Enter(); successful(e)
+	check(ok == cursor.Enter(), "property scans do not change cursor enter")
+	if !ok { ret }
+	for ok
+	{
+		checkPropertyTraversal(cursor, stream, localIDs)
+		ok, e = stream.Next(); successful(e)
+		check(ok == cursor.Next(), "property scans do not change cursor next")
+	}
+	check(stream.Leave() and cursor.Leave(), "property scans do not change cursor leave")
+}
+
 fn nestedClassicProperties()
 {
 	w = newWriter(iff.Format.IFF85)
@@ -190,6 +226,21 @@ fn nestedClassicProperties()
 	checkClassicFont(doc, c, c.Current().ValueOffset, 6, "inner LIST overrides enclosing FORM property")
 	check(c.Leave() and c.Leave() and c.Next(), "leave composite FORM for sibling")
 	checkClassicFont(doc, c, c.Current().ValueOffset, 1, "child assignments do not leave enclosing FORM")
+	stream, e = iff.BufferCursor(data, nil); successful(e)
+	checkPropertyTraversal(doc.Cursor(), stream, [id("FONT")])
+
+	form = doc.Root.Children[1]
+	later = form.Children[1]
+	source = new slowSource; source.data = data
+	source.blockedStart = later.Offset; source.blockedEnd = later.Payload + later.Size
+	stream, e = iff.OpenCursor(source, len(data), nil); successful(e)
+	ok, e = stream.Enter(); successful(e); check(ok, "open classic LIST scope")
+	ok, e = stream.Next(); successful(e); check(ok, "select classic FORM")
+	ok, e = stream.Enter(); successful(e); check(ok, "select first nested FORM")
+	inherited, e = stream.Properties([id("FONT")], stream.Current().ValueOffset); successful(e)
+	check(len(inherited) == 1 and inherited[0].Size == 1, "stream property scope has one inherited FONT")
+	data, e = stream.ReadAt(inherited[0].Offset, inherited[0].Size); successful(e)
+	check(data[0] == 1, "stream property scan stops at the classic descendant boundary")
 }
 
 fn modernID(format:iff.Format, value:string) []byte
@@ -225,6 +276,9 @@ fn modern(format:iff.Format)
 	check(len(props) == 2 and binary.Equal(props[0].ID, props[1].ID), "repeatable unordered properties")
 	check(c.Enter() and c.Next(), "nested modern form")
 	check(len(c.Properties(nil, 0)) == 0 and c.Leave(), "properties belong only to enclosing object")
+	stream, e = iff.BufferCursor(data, nil); successful(e)
+	checkPropertyTraversal(doc.Cursor(), stream, nil)
+	checkModernStreamProperties(doc, data, props)
 	if format == iff.Format.Flex
 	{
 		check(binary.Equal(doc.Root.Children[4].ID, longID), "maximum length and opaque identifier bytes")
@@ -245,6 +299,30 @@ fn modern(format:iff.Format)
 	childLengthAt = doc.Root.Children[0].Payload - 8; badChild[childLengthAt] = 255
 	_, e = iff.Parse(badChild, nil); check(e != nil, "child length crossing enclosing range")
 	fuzzIFF(data, format)
+}
+
+fn checkModernStreamProperties(doc:iff.Document, data:[]byte, props:[]iff.Assignment)
+{
+	source = new slowSource; source.data = data
+	nested = doc.Root.Children[1]
+	source.blockedStart = nested.ValueOffset; source.blockedEnd = nested.Payload + nested.Size
+	stream, e = iff.OpenCursor(source, len(data), nil); successful(e)
+	checkPropertyParity(doc.Cursor(), stream, nil, doc.Root.ValueOffset)
+	source.blockedStart = props[0].Offset; source.blockedEnd = props[0].Offset + props[0].Size
+	checkPropertyParity(doc.Cursor(), stream, nil, doc.Root.ValueOffset)
+	_, e = stream.ReadAt(props[0].Offset, props[0].Size)
+	check(e != nil, "stream property query leaves unreadable property values in the source")
+
+	limits = new iff.Limits; limits.MaxChunks = 2
+	stream, e = iff.BufferCursor(data, limits); successful(e)
+	_, e = stream.Properties(nil, 0)
+	check(e != nil and stream.Current().Offset == doc.Root.Offset, "property replay is limited and leaves the cursor in place")
+	_, e = stream.Enter()
+	check(e != nil, "property replay counts against the cumulative chunk budget")
+	limits.MaxDepth = 0
+	stream, e = iff.BufferCursor(data, limits); successful(e)
+	_, e = stream.Properties(nil, 0)
+	check(e != nil, "property replay respects the nesting limit")
 }
 
 class slowSource

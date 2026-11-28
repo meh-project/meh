@@ -23,17 +23,119 @@ fn assign(out:[]Assignment, id:[]byte, offset:int64, size:int64, replace:bool)
 	append(out, value)
 }
 
-fn assignLocalProperties(out:[]Assignment, owner:Chunk, localIDs:[][]byte, before:int64)
+// A scope scan reads only immediate children and keeps each replay frame
+// separate from the cursor's navigation frames.
+class scopeScan
 {
-	for entry = owner.Children
+	owner:Chunk
+	stream:StreamCursor
+	frame:readFrame
+	depth:int64
+	index:int64
+
+	fn init(owner:Chunk, stream:StreamCursor, depth:int64)
 	{
-		if entry.Offset >= before { break }
+		self.owner = owner; self.stream = stream; self.depth = depth
+		if stream != nil { self.frame = newReadFrame(owner) }
+	}
+
+	fn next(before:int64) Chunk, error
+	{
+		if self.stream != nil
+		{
+			if self.frame.next >= before { ret nil, nil }
+			ret self.stream.advance(self.frame, self.depth)
+		}
+		if self.index >= len(self.owner.Children) { ret nil, nil }
+		child = self.owner.Children[self.index]
+		if child.Offset >= before { ret nil, nil }
+		self.index += 1
+		ret child, nil
+	}
+}
+
+fn assignLocalProperties(out:[]Assignment, scan:scopeScan, localIDs:[][]byte, before:int64) error
+{
+	for
+	{
+		entry, e = scan.next(before)
+		if e != nil or entry == nil { ret e }
 		if entry.Kind != Kind.Data { continue }
 		for id = localIDs
 		{
 			if binary.Equal(id, entry.ID) { assign(out, entry.ID, entry.Payload, entry.Size, true); break }
 		}
 	}
+}
+
+fn assignListProperties(out:[]Assignment, scan:scopeScan, typeID:[]byte, before:int64) error
+{
+	for
+	{
+		entry, e = scan.next(before)
+		if e != nil or entry == nil or entry.Kind != Kind.Property { ret e }
+		if !binary.Equal(entry.Type, typeID) { continue }
+		property = new scopeScan(entry, scan.stream, scan.depth + 1)
+		for
+		{
+			value, e = property.next(maximumOffset)
+			if e != nil { ret e }
+			if value == nil { break }
+			assign(out, value.ID, value.Payload, value.Size, true)
+		}
+	}
+}
+
+fn scopedProperties(format:Format, chunk:Chunk, parents:[]Chunk, stream:StreamCursor,
+	localIDs:[][]byte, before:int64) []Assignment, error
+{
+	out = new([]Assignment)
+	if chunk == nil { ret out, nil }
+	depth = len(parents)
+	if stream != nil { depth = len(stream.frames) }
+	if format != Format.IFF85
+	{
+		if chunk.Kind != Kind.Form { ret out, nil }
+		scan = new scopeScan(chunk, stream, depth)
+		for
+		{
+			entry, e = scan.next(maximumOffset)
+			if e != nil { ret nil, e }
+			if entry == nil { ret out, nil }
+			if entry.Kind == Kind.Property { assign(out, entry.Type, entry.ValueOffset, entry.ValueSize, false) }
+		}
+	}
+	if chunk.Kind != Kind.Form and chunk.Kind != Kind.List { ret out, nil }
+	for i = 0; i <= depth; i += 1
+	{
+		owner = chunk
+		cutoff = before
+		if i != depth
+		{
+			if stream == nil { owner = parents[i] }
+			else { owner = stream.frames[i].chunk }
+			// Later siblings of every enclosing group follow this object.
+			cutoff = chunk.Offset
+		}
+		if len(localIDs) != 0 and owner.Kind == Kind.Form and chunk.Kind == Kind.Form and binary.Equal(owner.Type, chunk.Type)
+		{
+			e = assignLocalProperties(out, new scopeScan(owner, stream, i), localIDs, cutoff)
+			if e != nil { ret nil, e }
+		}
+		else if owner.Kind == Kind.List
+		{
+			typeID = chunk.Type
+			if chunk.Kind == Kind.List
+			{
+				if i != depth { continue }
+				typeID = strbytes("LIST")
+				cutoff = maximumOffset
+			}
+			e = assignListProperties(out, new scopeScan(owner, stream, i), typeID, cutoff)
+			if e != nil { ret nil, e }
+		}
+	}
+	ret out, nil
 }
 
 extend class Traversal
@@ -45,47 +147,18 @@ extend class Traversal
 	// Modern properties apply throughout their immediate enclosing form.
 	fn Properties(localIDs:[][]byte, before:int64) []Assignment
 	{
-		out = new([]Assignment)
-		chunk = self.current
-		if chunk == nil { ret out }
-		if self.format != Format.IFF85
-		{
-			if chunk.Kind == Kind.Form
-			{
-				for entry = chunk.Children
-				{
-					if entry.Kind == Kind.Property { assign(out, entry.Type, entry.ValueOffset, entry.ValueSize, false) }
-				}
-			}
-			ret out
-		}
-		if chunk.Kind != Kind.Form and chunk.Kind != Kind.List { ret out }
-		for i = 0; i <= self.depth; i += 1
-		{
-			owner = chunk
-			if i != self.depth { owner = self.parents[i] }
-			if owner.Kind == Kind.Form and chunk.Kind == Kind.Form and binary.Equal(owner.Type, chunk.Type)
-			{
-				cutoff = before
-				// Later siblings of every enclosing group follow this FORM.
-				if i != self.depth { cutoff = chunk.Offset }
-				assignLocalProperties(out, owner, localIDs, cutoff)
-				continue
-			}
-			if owner.Kind != Kind.List { continue }
-			typeID = chunk.Type
-			if chunk.Kind == Kind.List
-			{
-				if i != self.depth { continue }
-				typeID = strbytes("LIST")
-			}
-			for entry = owner.Children
-			{
-				if entry.Kind != Kind.Property { break }
-				if !binary.Equal(entry.Type, typeID) { continue }
-				for value = entry.Children { assign(out, value.ID, value.Payload, value.Size, true) }
-			}
-		}
+		out, _ = scopedProperties(self.format, self.current, self.parents[:self.depth], nil, localIDs, before)
 		ret out
+	}
+}
+
+extend class StreamCursor
+{
+	// Properties uses the same scope rules as Traversal.Properties and leaves
+	// the cursor position intact. Replayed headers count towards MaxChunks.
+	// Property values remain in the source and can be read via ReadAt.
+	fn Properties(localIDs:[][]byte, before:int64) []Assignment, error
+	{
+		ret scopedProperties(self.document.Format, self.current, nil, self, localIDs, before)
 	}
 }
