@@ -15,6 +15,22 @@ build() {
 build "$root/tests/enbu/main.meh" -o "$work/check"
 "$work/check" "$work/input.enbu"
 build "$root/tools/enbu/main.meh" -o "$work/enbu"
+"$work/enbu" verify "$work/input.enbu.exact" > "$work/verified-hash"
+grep -Fxq 'HASH verified' "$work/verified-hash"
+grep -Fxq 'hashed "main"' "$work/verified-hash"
+if "$work/enbu" verify "$work/input.enbu.exact" --key "$work/input.enbu.pub" > "$work/verified" 2> "$work/verify-error"; then exit 1; fi
+test ! -s "$work/verified"
+grep -Fq 'bundle has no signature or seal' "$work/verify-error"
+"$work/enbu" verify "$work/input.enbu.selective" --key "$work/input.enbu.pub" > "$work/verified-sign"
+"$work/enbu" verify "$work/input.enbu.signed" --key "$work/input.enbu.pub" > "$work/verified-seal"
+grep -Fxq 'SIGN verified' "$work/verified-sign"
+grep -Fxq 'SEAL verified' "$work/verified-seal"
+grep -Fxq 'authenticated "main"' "$work/verified-seal"
+grep -E '^manifest [0-9a-f]{64}$' "$work/verified-sign" > "$work/expected-identity"
+grep -Fxf "$work/expected-identity" "$work/verified-seal" >/dev/null
+if "$work/enbu" verify "$work/input.enbu.tampered" --key "$work/input.enbu.pub" > "$work/verified" 2> "$work/verify-error"; then exit 1; fi
+test ! -s "$work/verified"
+grep -Fq 'digest mismatch for icon' "$work/verify-error"
 printf 'permission prefs\n' > "$work/metadata"
 "$work/enbu" set-meta "$work/input.enbu" policy "$work/metadata" "$work/output.enbu"
 "$work/enbu" meta "$work/output.enbu" policy > "$work/read"
@@ -76,6 +92,9 @@ cmp "$work/input.enbu.projection" "$work/installed.enbu"
 "$work/enbu" project "$work/input.enbu.tuning" "$work/tuned.enbu" target demo-v1 "$work/input.enbu.pub" \
 	--feature base --feature fast --tuning large
 cmp "$work/input.enbu.tuned-projection" "$work/tuned.enbu"
+"$work/enbu" verify "$work/tuned.enbu" --key "$work/input.enbu.pub" --target target demo-v1 --feature base --feature fast > "$work/verified-projection"
+grep -Fxq 'PROJECTION verified' "$work/verified-projection"
+grep -Fxq 'authenticated "z-tied"' "$work/verified-projection"
 if "$work/enbu" project "$work/input.enbu.tuning" "$work/tuned.enbu" target demo-v1 "$work/input.enbu.pub" \
 	--tuning large --tuning small > "$work/duplicate-tuning.log" 2>&1; then exit 1; fi
 grep -Fq 'projection tuning may only be specified once' "$work/duplicate-tuning.log"
