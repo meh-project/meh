@@ -20,8 +20,8 @@ ARM64, and Windows on AMD64.
 
 ## Hosted AMD64 applications
 
-- Lower cancellation through interface dispatch with record arguments in
-  MehDOOM's hosted AMD64 `GUI.handleEvent`.
+- Lower C calls with string-list arguments in MehDOOM's hosted AMD64
+  `GUI.handleEvent`.
 
 ## v0.82.0 or later Cortex-A53 acceptance
 
