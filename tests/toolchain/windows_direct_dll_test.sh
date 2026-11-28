@@ -59,6 +59,30 @@ if "$mld" --pe --entry entry -o invalid.exe client.obj standalone.exe kernel.lib
 grep -Fq 'expected an AMD64 DLL' invalid.log
 test ! -e invalid.exe
 
+cat > reexport.c <<'C'
+#pragma comment(linker, "/export:proxy_call=direct")
+#pragma comment(linker, "/export:proxy_counter_slot=__imp_counter,DATA")
+C
+cat > reexport-client.c <<'C'
+void ExitProcess(unsigned);
+__declspec(dllimport) int proxy_call(void);
+__declspec(dllimport) extern int *proxy_counter_slot;
+void entry(void) { ExitProcess(proxy_call() + (*proxy_counter_slot += 4)); }
+C
+for source in reexport reexport-client; do
+	"$clang" --target=x86_64-pc-windows-msvc -O2 -c "$source.c" -o "$source.obj"
+done
+for mode in archive direct; do
+	input=vendor-imports.lib
+	if [ "$mode" = direct ]; then input=vendor.dll; fi
+	"$mld" --pe --dll -o "reexport-$mode.dll" reexport.obj "$input"
+	"$readobj" --coff-exports --coff-imports "reexport-$mode.dll" > "reexport-$mode.txt"
+	for name in proxy_call proxy_counter_slot; do grep -Fq "Name: $name" "reexport-$mode.txt"; done
+	grep -Fq 'Name: vendor.dll' "reexport-$mode.txt"
+	for name in direct counter; do grep -Fq "Symbol: $name " "reexport-$mode.txt"; done
+	"$mld" --pe --entry entry -o "reexport-$mode.exe" reexport-client.obj "reexport-$mode.lib" kernel.lib
+done
+
 cat > mingw.c <<'C'
 void ExitProcess(unsigned);
 extern int counter;
@@ -120,7 +144,7 @@ build_project compiled-mingw.exe
 
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	cp backing.dll project/backing.dll
-	for fixture in 'standalone.exe 73' 'project/compiled.exe 74' 'project/compiled-mingw.exe 73' 'mingw-vendor.dll.exe 73' 'mingw-vendor-imports.lib.exe 73' 'mingw-local.exe 93'; do
+	for fixture in 'standalone.exe 73' 'project/compiled.exe 74' 'project/compiled-mingw.exe 73' 'mingw-vendor.dll.exe 73' 'mingw-vendor-imports.lib.exe 73' 'mingw-local.exe 93' 'reexport-archive.exe 73' 'reexport-direct.exe 73'; do
 		set -- $fixture
 		status=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1" || status=$?

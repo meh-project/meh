@@ -138,6 +138,28 @@ grep -Fq 'UnloadDelayImportTable: 0x0' no-bind.txt
 	client.obj optional.lib helper.lib kernel.lib ntdll.lib
 "$mld" --pe --entry entry -o call-dll.exe library_client.obj delayed.lib kernel.lib
 "$readobj" --coff-imports delayed.dll | grep -Fq 'DelayImport {'
+printf '#pragma comment(linker, "/export:delayed_alias=ordinal_only")\n' > reexport.c
+cat > reexport-client.c <<'C'
+__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void *GetModuleHandleA(const char *);
+__declspec(dllimport) int delayed_alias(void);
+void entry(void)
+{
+	if (GetModuleHandleA("optional.dll")) ExitProcess(21);
+	if (delayed_alias() != 73 || !GetModuleHandleA("optional.dll")) ExitProcess(22);
+	ExitProcess(73);
+}
+C
+for name in reexport reexport-client; do
+	"$clang" --target=x86_64-pc-windows-msvc -c "$name.c" -o "$name.obj"
+done
+"$mld" --pe --dll --delay-load optional.dll --delay UNLOAD -o reexport.dll \
+	reexport.obj optional.lib helper.lib kernel.lib ntdll.lib
+"$readobj" --coff-exports --coff-imports reexport.dll > reexport.txt
+grep -Fq 'DelayImport {' reexport.txt
+grep -Fq 'Name: delayed_alias' reexport.txt
+grep -Eq 'Symbol: +\(31\)' reexport.txt
+"$mld" --pe --entry entry -o reexport.exe reexport-client.obj reexport.lib kernel.lib
 "$mld" --pe --entry entry --delay-load optional.dll -o absent/no-references.exe without_imports.obj kernel.lib
 if "$readobj" --coff-imports absent/no-references.exe | grep -Fq 'DelayImport {'; then exit 1; fi
 "$mld" --pe --entry entry --delay-load optional.dll --delay UNLOAD -o archive-helper.exe \
@@ -170,7 +192,7 @@ cp optional.dll project/
 (cd project && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe)
 "$readobj" --coff-imports project/client.exe | grep -Fq 'DelayImport {'
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	for image in run.exe call-dll.exe archive-helper.exe absent/skip.exe absent/no-bind.exe absent/no-references.exe project/client.exe; do
+	for image in run.exe call-dll.exe reexport.exe archive-helper.exe absent/skip.exe absent/no-bind.exe absent/no-references.exe project/client.exe; do
 		result=0
 		(cd "$(dirname "$image")" && "$WINDOWS_AMD64_RUNNER" "$PWD/$(basename "$image")") || result=$?
 		if [ "$result" -ne 73 ]; then

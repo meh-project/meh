@@ -414,6 +414,11 @@ forwarders, `NONAME`, `DATA` and `PRIVATE`. Use `BASE=address` on
 address. Both kinds of image can declare `VERSION`, `STACKSIZE` and
 `HEAPSIZE` in the definition file.
 
+An export alias can name an imported function, including a delay-loaded
+function. The exported address points to the local import thunk. A DATA
+alias can explicitly name an `__imp_` symbol to export its local import
+address-table slot.
+
 To opt a Windows AMD64 DLL into MinGW automatic exports, use
 `mld --pe --dll --export-all-symbols` or set
 `dll.LinkFlags("release", "vendor.obj --export-all-symbols")` in the project.
