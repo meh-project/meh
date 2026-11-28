@@ -1369,6 +1369,56 @@ build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed
 run_windows "$work/mixed.exe"
 
 if [ -n "$mld" ]; then
+	mkdir -p "$work/defaultlib/sdk/lib" "$work/defaultlib/client" "$work/defaultlib/standalone"
+	cat > "$work/defaultlib/client/client.c" <<'C'
+#pragma comment(linker, "/defaultlib:\"VENDOR CORE\"")
+int vendor_head(void), vendor_tail(void);
+long long use_defaultlibs(void) { return vendor_tail() + vendor_head(); }
+C
+	cat > "$work/defaultlib/core.c" <<'C'
+#pragma comment(linker, "/defaultlib:tail.lib")
+int vendor_tail(void);
+int vendor_head(void) { return 71 + vendor_tail(); }
+C
+	printf 'int vendor_tail(void) { return 1; }\n' > "$work/defaultlib/tail.c"
+	cat > "$work/defaultlib/reject-name.c" <<'C'
+#pragma comment(linker, "/nodefaultlib:\"Vendor Core.lib\"")
+C
+	printf '#pragma comment(linker, "/nodefaultlib")\n' > "$work/defaultlib/reject.c"
+	for part in client/client core tail reject reject-name; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$work/defaultlib/$part.c" -o "$work/defaultlib/$part.obj"
+	done
+	default_ar=$(sh "$root/scripts/llvm-tool.sh" llvm-ar)
+	"$default_ar" rcs "$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/core.obj"
+	"$default_ar" rcs "$work/defaultlib/sdk/lib/tail.lib" "$work/defaultlib/tail.obj"
+	"$mld" --pe --dll --export use_defaultlibs --library-path "$work/defaultlib/sdk/lib" \
+		-o "$work/defaultlib/standalone/vendor.dll" "$work/defaultlib/client/client.obj"
+	if "$mld" --pe --dll --export use_defaultlibs -o "$work/defaultlib/missing.dll" \
+		"$work/defaultlib/client/client.obj" > "$work/defaultlib/missing.log" 2>&1; then
+		printf 'PE link accepted a missing default library\n' >&2
+		exit 1
+	fi
+	grep -Fqi 'default library not found: VENDOR CORE.lib' "$work/defaultlib/missing.log"
+	if "$mld" --pe --dll --export use_defaultlibs --library-path "$work/defaultlib/sdk/lib" \
+		-o "$work/defaultlib/excluded.dll" "$work/defaultlib/client/client.obj" \
+		"$work/defaultlib/reject-name.obj" > "$work/defaultlib/excluded.log" 2>&1; then
+		printf 'PE link loaded a library excluded by name\n' >&2
+		exit 1
+	fi
+	grep -Fq 'undefined or discarded symbol vendor_' "$work/defaultlib/excluded.log"
+	"$mld" --pe --dll --export use_defaultlibs -o "$work/defaultlib/explicit.dll" \
+		"$work/defaultlib/client/client.obj" "$work/defaultlib/reject.obj" \
+		"$work/defaultlib/sdk/lib/vendor core.lib" "$work/defaultlib/sdk/lib/tail.lib"
+	# Keep the compiler's automatic C source selection away from the archive producers.
+	rm "$work/defaultlib/client/client.obj"
+	cat > "$work/defaultlib/client/main.meh" <<'MEH'
+@impl c use_defaultlibs "client.c"
+extern fn use_defaultlibs() int64
+fn main() int64 { ret use_defaultlibs() }
+MEH
+	build "$work/defaultlib/client/main.meh" --cc "$clang" --sysroot "$work/defaultlib/sdk" -o "$work/defaultlib/consumer.exe"
+	run_windows "$work/defaultlib/consumer.exe"
+
 	mkdir -p "$work/alternate/client" "$work/alternate/strong"
 	cat > "$work/alternate/provider.c" <<'C'
 #pragma comment(linker, "/alternatename:fixture_hook=fixture_default")

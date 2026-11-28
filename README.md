@@ -69,6 +69,9 @@ Supported native builds use Meh's in-process assembler and linker by default.
 External fallback uses `CC` or `cc` and `LD` or the platform's default linker.
 Use `--cc` or `--linker` to select tools explicitly, or set
 `MEH_EXTERNAL_TOOLS=deny` to require in-process build tools for native targets.
+Windows builds resolve COFF default-library names through the source directory,
+the selected SDK library directories and `LIB`. With standalone `mld --pe`,
+use `-L DIR` to add a library directory.
 Release builds omit local symbols from Darwin and ELF shared libraries. Use
 `--strip never` to retain them, or `--keep-local-symbols` with standalone Darwin
 `mld`. POOKA objects retain relocation symbols through linking. Their final ENCL
