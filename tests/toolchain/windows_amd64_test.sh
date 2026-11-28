@@ -265,18 +265,16 @@ cp "$root/mehc/build_headroom_windows_x86_64.meh" "$work/budget/"
 cp "$root/mehc/asm/host_capacity_windows_x86_64.s" "$work/budget/asm/"
 cat > "$work/budget/main.meh" <<'MEH'
 @mod mehc
-extern fn meh_native_processor_count() int64
 
 fn main() int64
 {
-	if hostMemoryHeadroomBytes() <= 0 or meh_native_processor_count() <= 0 { ret 1 }
+	if hostMemoryHeadroomBytes() <= 0 { ret 1 }
 	ret 73
 }
 MEH
 pure_build "$work/budget" -o "$work/budget.exe"
 "$readobj" --coff-imports --unwind "$work/budget.exe" > "$work/budget.txt"
 grep -Fq 'Symbol: GlobalMemoryStatusEx' "$work/budget.txt"
-grep -Fq 'Symbol: GetActiveProcessorCount' "$work/budget.txt"
 run_windows "$work/budget.exe"
 
 mkdir "$work/host-path"
@@ -939,6 +937,7 @@ MEH
 pure_build "$work/thread" -o "$work/thread.exe"
 "$readobj" --coff-imports --coff-tls-directory --unwind "$work/thread.exe" > "$work/thread.txt"
 grep -Fq 'Symbol: CreateThread' "$work/thread.txt"
+grep -Fq 'Symbol: GetActiveProcessorCount' "$work/thread.txt"
 grep -Fq 'Symbol: WaitForSingleObject' "$work/thread.txt"
 grep -Fq 'Symbol: CloseHandle' "$work/thread.txt"
 grep -Fq 'SAVE_XMM128 reg=XMM15' "$work/thread.txt"

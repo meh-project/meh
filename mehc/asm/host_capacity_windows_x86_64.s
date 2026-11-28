@@ -28,16 +28,3 @@ meh_win_memory_done:
 	addq $104, %rsp
 	retq
 .seh_endproc
-
-.globl meh_native_processor_count
-.seh_proc meh_native_processor_count
-meh_native_processor_count:
-	subq $40, %rsp
-	.seh_stackalloc 40
-	.seh_endprologue
-	movl $65535, %ecx
-	call GetActiveProcessorCount
-	movl %eax, %eax
-	addq $40, %rsp
-	retq
-.seh_endproc
