@@ -26,6 +26,7 @@ class Declaration
 	Flags:int64
 	Mode:int64
 	Digest:[]byte
+	Relationships:[]Relationship
 }
 
 fn hasFlag(record:Declaration, flag:int64) bool { ret (record.Flags & flag) != 0 }
@@ -34,7 +35,8 @@ fn validateDeclaration(record:Declaration) error
 {
 	if record == nil or record.Name == "" or !nameValid(record.Name) or !tokenValid(record.Role) or
 		!nameValid(record.Group) or !nameValid(record.Architecture) or !nameValid(record.ABI) or
-		len(record.Features) > 65535 or len(record.Digest) != 32 or record.Flags < 0 or record.Flags > 15
+		len(record.Features) > 65535 or len(record.Relationships) > 65535 or
+		len(record.Digest) != 32 or record.Flags < 0 or record.Flags > 15
 	{ ret bundleError("invalid manifest declaration") }
 	nested = hasFlag(record, NestedObject)
 	if (nested and record.Role != "ENBU" and record.Role != "ENCL") or (!nested and !entryRole(record.Role))
@@ -61,31 +63,42 @@ fn validateDeclaration(record:Declaration) error
 	ret nil
 }
 
-fn encodedRecordSize(record:Declaration) int64
+fn encodedRecordSize(record:Declaration, version:uint64) int64
 {
 	total = minimumRecordSize + len(record.Name) + len(record.Role) + len(record.Group) +
 		len(record.Architecture) + len(record.ABI)
 	for feature = record.Features { total += 2 + len(feature) }
+	if version == 2
+	{
+		total += 2
+		for link = record.Relationships { total += 4 + len(link.Kind) + len(link.Target) }
+	}
 	ret total
 }
 
-// EncodeManifest emits declarations in canonical name and feature order.
+// EncodeManifest emits declarations, features and relationships in canonical order.
 fn EncodeManifest(records:[]Declaration) []byte, error
 {
 	if len(records) > maximumManifestRecords { ret nil, bundleError("manifest has too many declarations") }
 	names = new([]string); byName = new(map[string]Declaration)
-	total:int64 = 5
+	version:uint64 = 1
 	for record = records
 	{
 		e = validateDeclaration(record); if e != nil { ret nil, e }
 		if byName[record.Name] != nil { ret nil, bundleError("duplicate manifest name " + record.Name) }
-		size = encodedRecordSize(record)
-		if size > MaxControlBytes - total { ret nil, bundleError("manifest size limit exceeded") }
-		total += size
+		if len(record.Relationships) != 0 { version = 2 }
 		byName[record.Name] = record; append(names, record.Name)
 	}
+	total:int64 = 5
+	for record = records
+	{
+		e = validateRelationships(record, byName); if e != nil { ret nil, e }
+		size = encodedRecordSize(record, version)
+		if size > MaxControlBytes - total { ret nil, bundleError("manifest size limit exceeded") }
+		total += size
+	}
 	sort.Sort(names)
-	out:[]byte = [1]
+	out:[]byte = [byte(version)]
 	putUnsigned(out, uint64(len(records)), 4)
 	for name = names
 	{
@@ -104,6 +117,11 @@ fn EncodeManifest(records:[]Declaration) []byte, error
 		}
 		putUnsigned(out, uint64(record.Flags), 1); putUnsigned(out, uint64(record.Mode), 1)
 		appendData(out, record.Digest)
+		if version == 2
+		{
+			e = encodeRelationships(out, record.Relationships)
+			if e != nil { ret nil, e }
+		}
 	}
 	ret out, nil
 }
@@ -113,11 +131,16 @@ fn DecodeManifest(data:[]byte) []Declaration, error
 {
 	if len(data) < 5 or len(data) > MaxControlBytes { ret nil, bundleError("invalid manifest size") }
 	input = new recordCursor(data)
-	if input.number(1) != 1 { ret nil, bundleError("unsupported manifest version") }
+	version = input.number(1)
+	if version != 1 and version != 2 { ret nil, bundleError("unsupported manifest version") }
 	count = int64(input.number(4))
-	if count > maximumManifestRecords or count > (len(data) - 5) / minimumRecordSize
+	minSize = minimumRecordSize
+	if version == 2 { minSize += 2 }
+	if count > maximumManifestRecords or count > (len(data) - 5) / minSize
 	{ ret nil, bundleError("invalid manifest declaration count") }
 	out = new([]Declaration)
+	byName = new(map[string]Declaration)
+	hasRelationships = false
 	previousName = ""
 	for i = 0; i < count; i += 1
 	{
@@ -137,10 +160,23 @@ fn DecodeManifest(data:[]byte) []Declaration, error
 		}
 		record.Flags = int64(input.number(1)); record.Mode = int64(input.number(1))
 		record.Digest = binary.Clone(input.field(32))
+		if version == 2
+		{
+			links, e = decodeRelationships(input)
+			if e != nil { ret nil, e }
+			record.Relationships = links
+			if len(links) != 0 { hasRelationships = true }
+		}
 		e = validateDeclaration(record); if input.bad or e != nil { ret nil, bundleError("malformed manifest declaration") }
+		byName[record.Name] = record
 		previousName = record.Name; append(out, record)
 	}
 	if !input.done() { ret nil, bundleError("trailing or truncated manifest data") }
+	if version == 2 and !hasRelationships { ret nil, bundleError("relationship-free manifests must use version 1") }
+	for record = out
+	{
+		e = validateRelationships(record, byName); if e != nil { ret nil, e }
+	}
 	ret out, nil
 }
 
