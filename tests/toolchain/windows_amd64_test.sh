@@ -1655,6 +1655,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_mingw_weak_test.sh" "$compiler" "$stdlib" "$mld" "$work/mingw-weak" "$clang"
 	sh "$root/tests/toolchain/windows_reference_optimisations_test.sh" "$compiler" "$stdlib" "$mld" "$work/reference-optimisations" "$clang"
 	sh "$root/tests/toolchain/windows_icf_test.sh" "$compiler" "$stdlib" "$mld" "$work/icf" "$clang"
+	sh "$root/tests/toolchain/windows_coff_padding_test.sh" "$compiler" "$stdlib" "$mld" "$work/coff-padding" "$clang"
 	sh "$root/tests/toolchain/windows_subsystem_test.sh" "$compiler" "$stdlib" "$mld" "$work/subsystem" "$clang"
 	sh "$root/tests/toolchain/windows_entry_test.sh" "$compiler" "$stdlib" "$mld" "$work/entry" "$clang"
 	llvm_bin=$(dirname "$readobj")
