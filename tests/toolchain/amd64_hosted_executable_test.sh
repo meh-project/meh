@@ -218,6 +218,9 @@ CASES
  run build "$fixture/record_map_values/main.meh" "$work/record-map-values"
  execute_workers "$work/record-map-values" 1
  printf 'PASS native map record copies, defaults, iteration and cleanup: %s\n' "$pipeline"
+ run build "$fixture/record_callable/main.meh" "$work/record-callable"
+ execute_workers "$work/record-callable" 1
+ printf 'PASS native callable record arguments preserve value semantics: %s\n' "$pipeline"
  for workers in 2 4 10; do
   execute_workers "$work/script-coroutines" "$workers"
   printf 'PASS native top-level coroutine ownership and cancellation: %s workers=%s\n' "$pipeline" "$workers"
