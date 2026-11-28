@@ -320,8 +320,10 @@ groups local to their input object and compares raw section bytes for
 
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or
-`/EXPORT:` in the project's link flags. Use `mld --pe --implib path.lib` to
-write an import library for an executable with exports.
+`/EXPORT:` in the project's link flags. Add `/IMPLIB:path.lib` to an
+executable target's link flags to publish its import library alongside the
+image. Quote the complete flag when the path contains spaces. Standalone
+links use `mld --pe --implib path.lib`.
 
 COFF `MANIFESTDEPENDENCY` directives embed side-by-side assembly dependencies
 in a manifest resource. Executables use resource ID 1 and DLLs use ID 2.

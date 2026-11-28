@@ -75,13 +75,15 @@ test ! -e plain.exe && test ! -e plain.lib
 
 (
 	cd project
+	mkdir -p api
+	cp ../host.c ../kernel.lib .
 	cat > main.meh <<'MEH'
-@impl c probe "probe.c"
-extern fn probe() int32
-fn main() int64 { ret int64(probe()) }
+@link windows kernel
+@impl c entry "host.c"
+extern fn entry()
+fn main() { entry() }
 MEH
-	printf '__declspec(dllexport) int probe(void) { return 73; }\n' > probe.c
-	printf 'NAME compiled\nEXPORTS\n def_alias = probe @9\n' > compiled.def
+	sed 's/^NAME host$/NAME compiled/' ../host.def > compiled.def
 	cat > mehkfile <<'MEHK'
 @inc mehk
 fn targets()
@@ -89,18 +91,53 @@ fn targets()
 	p = mehk.Project("win/exe-exports")
 	binary = p.Binary("compiled")
 	binary.Source("main.meh")
-	binary.LinkFlags("release", "compiled.def /EXPORT:flag_alias=probe")
+	binary.LinkFlags("release", "compiled.def /EXPORT:flag_alias=host_value \"/IMPLIB:api/host plugin.lib\"")
 	mehk.AddProject(p)
 }
 MEHK
-	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none \
-		--cc "$clang" --sysroot "$work/sdk" -o "$work/compiled.exe"
+	build_host() {
+		"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none \
+			--cc "$clang" --sysroot "$work/sdk" -o compiled.exe
+	}
+	library="api/host plugin.lib"
+	build_host > cold.log 2>&1 || { cat cold.log; exit 1; }
+	if grep -Fq 'error:' cold.log; then cat cold.log; exit 1; fi
+	"$readobj" --file-headers --coff-exports compiled.exe > compiled.txt
+	for symbol in host_value host_data flag_alias; do grep -Fq "Name: $symbol" compiled.txt; done
+	if grep -Fq 'IMAGE_FILE_DLL' compiled.txt; then exit 1; fi
+	mv compiled.exe saved.exe
+	mv "$library" saved.lib
+	build_host > warm.log 2>&1
+	grep -Fq 'up to date (cached)' warm.log
+	if grep -Fq 'error:' warm.log; then cat warm.log; exit 1; fi
+	cmp saved.exe compiled.exe
+	cmp saved.lib "$library"
+
+	"$mld" --pe --dll -o plugin.dll ../plugin.obj "$library"
+	"$readobj" --coff-imports plugin.dll | grep -Fq 'Name: compiled.exe'
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/compiled.exe" || result=$?
+		test "$result" -eq 73
+	fi
+
+	printf 'unrelated output\n' > unrelated
+	cp unrelated "$library"
+	if build_host > occupied.log 2>&1; then exit 1; fi
+	grep -Fq "host plugin.lib' already exists" occupied.log
+	cmp unrelated "$library"
+	cmp saved.exe compiled.exe
+
+	mkdir "$library.build.pending"
+	if build_host > locked.log 2>&1; then exit 1; fi
+	grep -Fq 'host plugin.lib.build.pending' locked.log
+	rmdir "$library.build.pending"
+	cmp unrelated "$library"
+	cmp saved.exe compiled.exe
+
+	sed 's@api/host plugin.lib@compiled.exe@' mehkfile > collision
+	mv collision mehkfile
+	if build_host > collision.log 2>&1; then exit 1; fi
+	grep -Fq '/IMPLIB conflicts with another build output' collision.log
+	cmp saved.exe compiled.exe
 )
-"$readobj" --file-headers --coff-exports compiled.exe > compiled.txt
-for symbol in probe def_alias flag_alias; do grep -Fq "Name: $symbol" compiled.txt; done
-if grep -Fq 'IMAGE_FILE_DLL' compiled.txt; then exit 1; fi
-if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	result=0
-	"$WINDOWS_AMD64_RUNNER" "$work/compiled.exe" || result=$?
-	test "$result" -eq 73
-fi
