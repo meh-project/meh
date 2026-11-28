@@ -13,7 +13,6 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Add Windows nonblocking reads for anonymous pipes.
 - Extend Windows subprocess descriptor inheritance to nonstandard streams
   and implement the native process controls used by `os`.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
