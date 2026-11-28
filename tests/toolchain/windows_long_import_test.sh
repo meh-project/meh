@@ -96,6 +96,7 @@ printf '\005\000' | dd of=tail.obj bs=1 seek=18 conv=notrunc 2>/dev/null
 printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
 "$(dirname "$readobj")/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
 "$mld" --pe --entry legacy_entry -o client.exe caller.obj long.lib kernel.lib
+"$mld" --pe --entry legacy_entry --whole-archive -o whole.exe caller.obj long.lib kernel.lib
 "$readobj" --coff-imports client.exe > imports.txt
 grep -Fq 'Name: vendor.dll' imports.txt
 grep -Fq 'Symbol: named_export' imports.txt
@@ -121,7 +122,7 @@ MEHK
 (cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../direct.exe) > warm.log 2>&1
 grep -Fq 'up to date (cached)' warm.log
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	for image in client.exe direct.exe; do
+	for image in client.exe whole.exe direct.exe; do
 		result=0
 		"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
 		test "$result" -eq 73

@@ -73,12 +73,16 @@ compile -O2 startup.c -o startup.obj
 compile -O2 startup.c -DEMPTY -o empty.obj
 for part in numbered plain provided; do compile "$part.s" -o "$part.obj"; done
 "$llvm_bin/llvm-ar" rcs bounds.lib provided.obj
-printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n UnusedWholeArchiveTestExport\n' > kernel.def
 "$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
 
 "$mld" --pe --entry entry -o ordered.exe startup.obj numbered.obj plain.obj kernel.lib
 "$mld" --pe --entry entry -o empty.exe empty.obj kernel.lib
 "$mld" --pe --entry entry -o provided.exe empty.obj bounds.lib kernel.lib
+"$llvm_bin/llvm-ar" rcs callbacks.a numbered.obj plain.obj
+"$mld" --pe --entry entry --whole-archive-library ./callbacks.a -o named.exe startup.obj callbacks.a kernel.lib
+"$mld" --pe --entry entry --whole-archive -o all.exe startup.obj callbacks.a kernel.lib
+if "$readobj" --coff-imports all.exe | grep -Fq 'UnusedWholeArchiveTestExport'; then exit 1; fi
 "$readobj" --sections ordered.exe > sections.txt
 grep -Fq 'Name: .ctors ' sections.txt
 grep -Fq 'Name: .dtors ' sections.txt
@@ -89,9 +93,40 @@ compile malformed.s -o malformed.obj
 if "$mld" --pe --entry entry -o malformed.exe empty.obj malformed.obj kernel.lib > malformed.log 2>&1; then exit 1; fi
 grep -Fq 'invalid MinGW lifecycle contribution .ctors.00001' malformed.log
 test ! -e malformed.exe
+if "$mld" --pe --entry entry --whole-archive-library plain.obj -o not-archive.exe startup.obj kernel.lib > not-archive.log 2>&1; then exit 1; fi
+grep -Fq 'whole-archive requires a COFF archive' not-archive.log
+
+images='ordered.exe empty.exe provided.exe named.exe all.exe'
+if [ "${4:-}" ]; then
+	compiler=$4
+	stdlib=$5
+	mkdir project
+	printf 'fn main() int64 { ret 0 }\n' > project/main.meh
+	for mode in named all; do
+		case "$mode" in
+			named) archive='/WHOLEARCHIVE:../callbacks.a' ;;
+			all) archive='/WHOLEARCHIVE ../callbacks.a ../kernel.lib' ;;
+		esac
+		cat > project/mehkfile <<MEHK
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/whole-archive")
+	app = p.Binary("app")
+	app.Source("main.meh")
+	app.LinkFlags("release", "/ENTRY:entry ../startup.obj $archive")
+	mehk.AddProject(p)
+}
+MEHK
+		(cd project && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o "../project-$mode.exe")
+		(cd project && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o "../project-$mode.exe") > warm.log 2>&1
+		grep -Fq 'up to date (cached)' warm.log
+	done
+	images="$images project-named.exe project-all.exe"
+fi
 
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	for image in ordered.exe empty.exe provided.exe; do
+	for image in $images; do
 		rc=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$image" || rc=$?
 		test "$rc" -eq 73
