@@ -322,6 +322,54 @@ MEHK
 	awk '/Name: \.bss / { bss = 1 } bss && /Characteristics/ { found = ($3 == "(0xC0000080)"); bss = 0 } END { exit !found }' shared.txt
 )
 
+mkdir -p "$work/object-memory/native" "$work/object-memory/override"
+(
+	cd "$work/object-memory"
+	cat > mailbox.s <<'ASM'
+.section .mailbox,"dws"
+	.p2align 2
+mailbox:
+	.long 23
+.bss
+	.p2align 2
+private_word:
+	.zero 4
+.text
+.globl check_mailbox
+check_mailbox:
+	movl $50, private_word(%rip)
+	movl mailbox(%rip), %eax
+	addl private_word(%rip), %eax
+	retq
+.section .drectve,"yn"
+	.ascii " /merge:.mailbox=.ipc /merge:.bss=.ipc "
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c mailbox.s -o mailbox.obj
+	"$mld" --pe --dll --export check_mailbox -o native/mailbox.dll mailbox.obj
+	"$mld" --pe --dll --section .ipc,RW --export check_mailbox -o override/mailbox.dll mailbox.obj
+	"$readobj" --sections native/mailbox.dll > native/sections.txt
+	"$readobj" --sections override/mailbox.dll > override/sections.txt
+	awk '/Name: \.ipc / { ipc = 1 } ipc && /Characteristics/ { shared = ($3 == "(0xD0000040)"); ipc = 0 }
+		/Name: \.bss / { bss = 1 } bss && /Characteristics/ { private = ($3 == "(0xC0000080)"); bss = 0 }
+		END { exit !(shared && private) }' native/sections.txt
+	awk '/Name: \.ipc / { ipc = 1 } ipc && /Characteristics/ { writable = ($3 == "(0xC0000040)"); ipc = 0 }
+		/Name: \.bss / { bss = 1 } END { exit !(writable && !bss) }' override/sections.txt
+	cat > native/main.meh <<'MEH'
+@link windows mailbox
+extern fn check_mailbox() int32
+fn main() int64 { ret int64(check_mailbox()) }
+MEH
+	(cd native && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe)
+	cp native/client.exe override/
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for variant in native override; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$variant/client.exe" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+)
+
 mkdir "$work/section-options"
 (
 	cd "$work/section-options"
