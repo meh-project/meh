@@ -164,6 +164,64 @@ if "$mld" --pe --dll --def ordinal-objects/exports.def -o conflict.dll ordinal-o
 	ordinal-objects/conflict.obj > conflict.log 2>&1; then exit 1; fi
 grep -Fq 'conflicting or duplicate export: named' conflict.log
 
+mkdir import-mapping
+(
+	cd import-mapping
+	cat > provider.c <<'C'
+int implementation(void) { return 4; }
+int native_entry(void) { return 7; }
+int preferred(void) { return 73; }
+C
+	cat > consumer.c <<'C'
+__declspec(dllimport) int compatibility(void);
+__declspec(dllimport) int native_entry(void);
+__declspec(dllimport) int ordinal_alias(void);
+__declspec(dllimport) void ExitProcess(unsigned);
+void entry(void)
+{
+	ExitProcess(compatibility() == 73 && native_entry() == 73 && ordinal_alias() == 4 ? 73 : 1);
+}
+C
+	cat > mapped.def <<'DEF'
+LIBRARY mapped.dll
+EXPORTS
+	compatibility=implementation == preferred
+	native_entry==preferred
+	ordinal_alias=implementation @17 NONAME == preferred
+	preferred
+DEF
+	for source in provider consumer; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$source.c" -o "$source.obj"
+	done
+	"$mld" --pe --dll --def mapped.def -o mapped.dll provider.obj
+	"$readobj" --coff-exports mapped.dll > exports.txt
+	for name in compatibility native_entry preferred; do grep -Fq "Name: $name" exports.txt; done
+	if grep -Fq 'Name: ordinal_alias' exports.txt; then exit 1; fi
+	"$readobj" --file-headers mapped.lib > library.txt
+	test "$(grep -Fc 'Name type: export as' library.txt)" -eq 2
+	for name in compatibility native_entry; do
+		grep -Fxq "Symbol: __imp_$name" library.txt
+	done
+	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
+	"$(dirname "$readobj")/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
+	"$mld" --pe --entry entry -o client.exe consumer.obj mapped.lib kernel.lib
+	"$readobj" --coff-imports client.exe > imports.txt
+	grep -Fq 'Symbol: preferred ' imports.txt
+	grep -Eq 'Symbol: +\(17\)' imports.txt
+	if grep -Eq 'Symbol: (compatibility|native_entry) ' imports.txt; then exit 1; fi
+	for spec in 'native_entry ==' 'native_entry == = preferred' 'native_entry == preferred == second' 'native_entry = == preferred'; do
+		printf 'EXPORTS\n %s\n' "$spec" > invalid.def
+		if "$mld" --pe --dll --def invalid.def -o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+		grep -Eq 'missing export import name|duplicate export import name|missing export target' invalid.log
+		test ! -e invalid.dll
+	done
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/client.exe" || result=$?
+		test "$result" -eq 73
+	fi
+)
+
 cat > exports.def <<'DEF'
 ; The import name is independent of the output filename.
 LIBRARY "api x00 contract"

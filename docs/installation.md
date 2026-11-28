@@ -426,6 +426,10 @@ forwarders, `NONAME`, `DATA` and `PRIVATE`. Use `BASE=address` on
 address. Both kinds of image can declare `VERSION`, `STACKSIZE` and
 `HEAPSIZE` in the definition file.
 
+A GNU-style entry `public[=symbol] == lookup` exports `public` from the DLL
+and records `lookup` as the import library's lookup name. `NONAME` entries
+are imported by ordinal.
+
 An export alias can name an imported function, including a delay-loaded
 function. The exported address points to the local import thunk. A DATA
 alias can explicitly name an `__imp_` symbol to export its local import
