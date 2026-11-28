@@ -1424,6 +1424,59 @@ MEH
 	fi
 	grep -Fq 'cyclic alternate name:' "$work/alternate/cycle.log"
 
+	mkdir "$work/bigobj"
+	awk 'BEGIN {
+		for (i = 0; i < 65536; ++i) printf ".section .data$%05x,\"dw\"\n", i
+	}' > "$work/bigobj/provider.s"
+	cat >> "$work/bigobj/provider.s" <<'ASM'
+.section .text$large,"xr",discard,large_value
+.globl large_value
+large_value:
+	movl value_record(%rip), %eax
+	retq
+.section .rdata$large,"dr",associative,large_value
+value_record:
+	.long 73
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/bigobj/provider.s" -o "$work/bigobj/provider.obj"
+	"$readobj" --file-headers "$work/bigobj/provider.obj" > "$work/bigobj/headers.txt"
+	awk '/SectionCount:/ && $2 > 65535 { found=1 } END { exit !found }' "$work/bigobj/headers.txt"
+	mkdir "$work/bigobj/inspect"
+	cat > "$work/bigobj/inspect/main.meh" <<'MEH'
+@inc object
+@inc os
+fn main() int64
+{
+	data, e = os.ReadfileBytes(argv[0])
+	if e != nil { ret 1 }
+	info, parseError = object.Parse(data)
+	if parseError != nil or info.format != object.FormatCOFF or len(info.sections) <= 65535 { ret 2 }
+	found = false
+	for symbol = info.symbols { if symbol.name == "large_value" and symbol.defined { found = true } }
+	if !found { ret 3 }
+	data[12] = 0
+	_, parseError = object.Parse(data)
+	_, decodeError = object.DecodeCOFF(data)
+	if parseError == nil or decodeError == nil { ret 4 }
+	ret 0
+}
+MEH
+	"$compiler" build "$work/bigobj/inspect/main.meh" --stdlib "$stdlib" \
+		--runtime full --static-runtime --static-stdlib -o "$work/bigobj/inspect-object"
+	"$work/bigobj/inspect-object" "$work/bigobj/provider.obj"
+	"$alternate_ar" rcs "$work/bigobj/things.lib" "$work/bigobj/provider.obj"
+	"$mld" --pe --dll --export large_value -o "$work/bigobj/large.dll" "$work/bigobj/things.lib"
+	cat > "$work/bigobj/main.meh" <<'MEH'
+@link windows large
+extern fn large_value() int32
+fn main() int64 { ret int64(large_value()) }
+MEH
+	# The assembly is the archive producer, outside the consumer project.
+	mkdir "$work/bigobj/client"
+	mv "$work/bigobj/main.meh" "$work/bigobj/large.lib" "$work/bigobj/client/"
+	pure_build "$work/bigobj/client/main.meh" -o "$work/bigobj/consumer.exe"
+	run_windows "$work/bigobj/consumer.exe"
+
 	mkdir "$work/aggregate"
 	cp "$root/tests/toolchain/fixtures/windows_aggregate.meh" "$work/aggregate/main.meh"
 	"$clang" --target=x86_64-pc-windows-msvc -O1 -c "$root/tests/toolchain/fixtures/windows_aggregate.c" -o "$work/aggregate/provider.obj"
