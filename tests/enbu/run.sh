@@ -104,6 +104,28 @@ cmp "$work/projected-before.enbu" "$work/projected-compression.enbu"
 	--target target demo-v1 --feature fast --key "$work/input.enbu.pub"
 "$work/check" check-projected-compression "$work/projected-compression.enbu" "$work/input.enbu.compress-projection"
 test "$(wc -c < "$work/projected-compression.enbu")" -lt "$(wc -c < "$work/projected-before.enbu")"
+"$work/enbu" extract "$work/input.enbu.extract" application "$work/extracted.enbu" --key "$work/input.enbu.pub"
+cmp "$work/input.enbu.application" "$work/extracted.enbu"
+"$work/enbu" extract "$work/input.enbu.extract" wrapped "$work/extracted.encl" --key "$work/input.enbu.pub"
+cmp "$work/input.enbu.executable" "$work/extracted.encl"
+cp "$work/input.enbu.extract" "$work/extract-source.enbu"
+if "$work/enbu" extract "$work/input.enbu.extract" wrapped "$work/input.enbu.extract" --key "$work/input.enbu.pub" > "$work/extract-same-file.log" 2>&1; then exit 1; fi
+grep -Fq 'extraction output is the source archive' "$work/extract-same-file.log"
+cmp "$work/extract-source.enbu" "$work/input.enbu.extract"
+if "$work/enbu" extract "$work/input.enbu.extract" unlisted "$work/extracted.encl" --key "$work/input.enbu.pub" > "$work/extract-unlisted.log" 2>&1; then exit 1; fi
+grep -Fq 'requested object is not authenticated' "$work/extract-unlisted.log"
+cmp "$work/input.enbu.executable" "$work/extracted.encl"
+if "$work/enbu" extract "$work/input.enbu.extract" wrapped "$work/extracted.encl" > "$work/extract-needs-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/extract-needs-key.log"
+cmp "$work/input.enbu.executable" "$work/extracted.encl"
+if "$work/enbu" extract "$work/input.enbu.tampered" main "$work/extracted.encl" --key "$work/input.enbu.pub" > "$work/extract-tampered.log" 2>&1; then exit 1; fi
+grep -Fq 'digest mismatch for icon' "$work/extract-tampered.log"
+cmp "$work/input.enbu.executable" "$work/extracted.encl"
+if "$work/enbu" extract "$work/projected-compression.enbu" main "$work/extracted.encl" --key "$work/input.enbu.pub" > "$work/extract-needs-target.log" 2>&1; then exit 1; fi
+grep -Fq 'missing required entry alternate' "$work/extract-needs-target.log"
+"$work/enbu" extract "$work/projected-compression.enbu" main "$work/extracted.encl" \
+	--target target demo-v1 --feature fast --key "$work/input.enbu.pub"
+cmp "$work/input.enbu.executable" "$work/extracted.encl"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
 test -s "$work/freestanding.pook"

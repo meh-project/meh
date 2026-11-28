@@ -1,0 +1,120 @@
+@mod enbutool
+@inc binary
+@inc crypto
+@inc formats/enbu
+@inc formats/enbu/encl
+@inc formats/iff
+@inc os
+
+// Capture only the selected form, so verification and extraction can use
+// the same bytes even if the path backing the archive changes.
+class formSnapshot
+{
+	data:[]byte
+
+	fn init() { self.data = new([]byte) }
+
+	fn WriteAt(offset:int64, data:[]byte) int64, error
+	{
+		if offset != len(self.data) { ret 0, error("invalid object snapshot offset") }
+		for value = data { append(self.data, value) }
+		ret len(data), nil
+	}
+}
+
+fn extractDeclaration(bundle:enbu.Bundle, name:string, keys:[][]byte, target:enbu.Target,
+	codec:enbu.ExecutableIdentity) enbu.Declaration, error
+{
+	verified, e = verifyBundleControls(bundle, keys, codec, target)
+	if e != nil { ret nil, e }
+	if verified != nil
+	{
+		record = verified.VerifiedDeclaration(name)
+		if record == nil { ret nil, error("ENBU: requested object is not authenticated: " + name) }
+		ret record, nil
+	}
+	if len(keys) != 0 { ret nil, error("ENBU: archive has no SIGN or SEAL to verify") }
+	hash = bundle.Control("HASH")
+	if hash != nil
+	{
+		data, e = bundle.Document.Read(hash, enbu.MaxControlBytes); if e != nil { ret nil, e }
+		records, e = enbu.DecodeManifest(data); if e != nil { ret nil, e }
+		for record = records { if record.Name == name { ret record, nil } }
+	}
+	ret nil, nil
+}
+
+fn checkSnapshot(record:enbu.Declaration, mode:int64, data:[]byte) error
+{
+	if record == nil or record.Mode != mode { ret nil }
+	if !binary.Equal(record.Digest, crypto.SHA256(data)) { ret error("ENBU: extracted bytes differ for " + record.Name) }
+	ret nil
+}
+
+fn extractBytes(bundle:enbu.Bundle, entry:enbu.Entry, record:enbu.Declaration,
+	codec:enbuencl.Codec) []byte, error
+{
+	if entry.Nested == nil
+	{
+		stored, e = bundle.Read(entry, rewriteLimit); if e != nil { ret nil, e }
+		e = checkSnapshot(record, enbu.ExactSHA256, stored); if e != nil { ret nil, e }
+		raw, e = codec.Reconstruct(stored, rewriteLimit); if e != nil { ret nil, e }
+		e = checkSnapshot(record, enbu.ExecutableSHA256, raw); if e != nil { ret nil, e }
+		ret raw, nil
+	}
+	snapshot = new formSnapshot
+	_, e = bundle.Document.CopyForm(entry.Chunk, snapshot, rewriteLimit); if e != nil { ret nil, e }
+	doc, e = iff.Parse(snapshot.data, nil); if e != nil { ret nil, e }
+	if doc.Size != len(snapshot.data) { ret nil, error("ENBU: standalone form extent differs") }
+	e = checkSnapshot(record, enbu.ExactSHA256, snapshot.data[doc.Root.Payload:doc.Root.Payload + doc.Root.Size])
+	if e != nil { ret nil, e }
+	if entry.Role == "ENBU"
+	{
+		_, e = enbu.FromDocument(doc); if e != nil { ret nil, e }
+		ret snapshot.data, nil
+	}
+	payload, e = enbu.ExecutableFormPayload(doc); if e != nil { ret nil, e }
+	ret codec.Reconstruct(snapshot.data[payload.Offset:payload.Offset + payload.Size], rewriteLimit)
+}
+
+fn publishExtracted(output:string, data:[]byte) error
+{
+	file, temp, e = os.CreateTemp(os.Dir(output), ".enbu-extract-*.tmp", 0o600)
+	if e != nil { ret e }
+	defer { _ = file.close(); _ = os.Remove(temp) }
+	at:int64 = 0
+	for at < len(data)
+	{
+		written, e = file.write(data[at:])
+		if e != nil { ret e }
+		if written <= 0 or written > len(data) - at { ret error("short extracted object write") }
+		at += written
+	}
+	e = file.flush(); if e != nil { ret e }
+	e = file.close(); if e != nil { ret e }
+	staged, e = readBoundedFile(temp, rewriteLimit); if e != nil { ret e }
+	if !binary.Equal(data, staged) { ret error("extracted object differs after writing") }
+	ret os.Rename(temp, output)
+}
+
+fn extractEntry(path:string, name:string, output:string, options:[]string) error
+{
+	keys, target, e = editVerificationOptions(options, false); if e != nil { ret e }
+	if os.Isreg(output)
+	{
+		same, e = os.SameFile(path, output); if e != nil { ret e }
+		if same { ret error("extraction output is the source archive") }
+	}
+	bundle, file, e = readBundle(path); if e != nil { ret e }
+	defer { _ = file.close() }
+	info, e = file.StatInfo(); if e != nil { ret e }
+	if !info.IsRegular() { ret error("bundle source must be a regular file") }
+	entry = bundle.Find(name)
+	if entry == nil or (entry.Role != "ENCL" and (entry.Role != "ENBU" or entry.Nested == nil))
+	{ ret error("ENBU: named executable or bundle not found: " + name) }
+	codec = new enbuencl.Codec
+	record, e = extractDeclaration(bundle, name, keys, target, codec); if e != nil { ret e }
+	data, e = extractBytes(bundle, entry, record, codec); if e != nil { ret e }
+	e = file.close(); if e != nil { ret e }
+	ret publishExtracted(output, data)
+}
