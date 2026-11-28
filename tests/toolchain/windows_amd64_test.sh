@@ -1162,6 +1162,18 @@ build "$work/mixed/main.meh" --cc "$clang" --sysroot "$work/sdk" -o "$work/mixed
 run_windows "$work/mixed.exe"
 
 if [ -n "$mld" ]; then
+	mkdir "$work/aggregate"
+	cp "$root/tests/toolchain/fixtures/windows_aggregate.meh" "$work/aggregate/main.meh"
+	"$clang" --target=x86_64-pc-windows-msvc -O1 -c "$root/tests/toolchain/fixtures/windows_aggregate.c" -o "$work/aggregate/provider.obj"
+	"$mld" --pe --dll --export record_real --export record_words --export record_odd --export record_mixed --export record_large \
+		-o "$work/aggregate/windows_aggregate.dll" "$work/aggregate/provider.obj"
+	PATH="$work/deny:$PATH" "$compiler" build "$work/aggregate/main.meh" --stdlib "$stdlib" \
+		--target windows/amd64 --runtime full --static-runtime --static-stdlib -o "$work/aggregate/consumer.exe"
+	"$readobj" --coff-imports "$work/aggregate/consumer.exe" > "$work/aggregate/imports.txt"
+	grep -Fq 'Name: windows_aggregate.dll' "$work/aggregate/imports.txt"
+	for name in real words odd mixed large; do grep -Fq "Symbol: record_$name" "$work/aggregate/imports.txt"; done
+	run_windows "$work/aggregate/consumer.exe"
+
 	cat > "$work/tls-fixture.c" <<'C'
 __declspec(thread) int count = 70;
 __declspec(dllexport) int increment_tls(void) { return ++count; }

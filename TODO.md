@@ -22,7 +22,7 @@ ARM64.
 
 ### Later Windows work
 
-- Extend Win64 ABI lowering to aggregate calls and results.
+- Support Win64 aggregate exports, callbacks and runtime-free record calls.
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
 - Extend Windows socket support with duplication and nonblocking I/O.

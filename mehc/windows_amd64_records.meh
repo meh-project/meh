@@ -1,0 +1,131 @@
+@mod mehc
+@inc compiler
+@inc strings
+
+fn windowsRecordSignature(sig:compiler.FnSig, structs:map[string]compiler.StructInfo) bool
+{
+	if len(sig.results) > 1 { ret false }
+	for lanes = [sig.params, sig.results]
+	{
+		for t = lanes
+		{
+			if amd64DarwinCScalar(t) { continue }
+			if t.nullable or t.ownership != "" or !compiler.SysVDataRecord(t, structs) { ret false }
+		}
+	}
+	ret true
+}
+
+fn windowsIndirectRecord(record:compiler.SysVRecord) bool
+{
+	if record == nil { ret false }
+	size = record.layout.size
+	ret size != 1 and size != 2 and size != 4 and size != 8
+}
+
+// The incoming layout matches the existing C-record lowering. An indirect
+// Win64 argument points to a private, 16-byte aligned copy in this frame.
+fn windowsRecordImport(bridge:WindowsAMD64Bridge, structs:map[string]compiler.StructInfo) string, error
+{
+	sig = bridge.signature
+	result:compiler.SType = nil
+	if len(sig.results) != 0 { result = sig.results[0] }
+	sysv = compiler.SysVClassifyCall(sig.params, result, structs)
+	word = new compiler.SType(compiler.TK.UInt, 64, "")
+	winParams = new([]compiler.SType)
+	indirectResult = windowsIndirectRecord(sysv.result)
+	if indirectResult { append(winParams, word) }
+	for i, t = sig.params
+	{
+		if sysv.arguments[i].record != nil { append(winParams, word) }
+		else { append(winParams, t) }
+	}
+	win = win64ScalarCall(winParams)
+	offsets = new([]int64)
+	end = win.stackBytes
+	for slot = sysv.arguments
+	{
+		if windowsIndirectRecord(slot.record) { end = (end + 15) & ~15 }
+		append(offsets, end)
+		size:int64 = 8
+		if slot.record != nil { size = (slot.record.layout.size + 7) & ~7 }
+		end += size
+	}
+	resultBase = (end + 15) & ~15
+	end = resultBase
+	if sysv.result != nil { end += (sysv.result.layout.size + 7) & ~7 }
+	returnPointer = end
+	if sysv.result != nil and sysv.result.memory { end += 8 }
+	frame = ((end + 7) & ~15) + 8
+	if frame >= 4096 { ret "", error("Win64 ABI bridge frame requires stack probing: " + bridge.target) }
+
+	parts = [".globl " + bridge.entry + "\n.seh_proc " + bridge.entry + "\n" + bridge.entry + ":\n"]
+	append(parts, "subq $" + frame.str() + ", %rsp\n.seh_stackalloc " + frame.str() + "\n.seh_endprologue\n")
+	if sysv.result != nil and sysv.result.memory
+	{ append(parts, "movq %rdi, " + windowsABIStack(returnPointer) + "\n") }
+	for i, slot = sysv.arguments
+	{
+		size:int64 = 8
+		if slot.record != nil { size = slot.record.layout.size }
+		for offset:int64 = 0; offset < size; offset += 8
+		{
+			at = windowsABIStack(offsets[i] + offset)
+			if slot.stackOffset >= 0
+			{
+				append(parts, "movq " + windowsABIStack(frame + 8 + slot.stackOffset + offset) + ", %r11\n")
+				append(parts, "movq %r11, " + at + "\n")
+			}
+			else { append(parts, "movq " + windowsABIRegister(slot.locations[offset / 8]) + ", " + at + "\n") }
+		}
+	}
+	shift:int64 = 0
+	if indirectResult
+	{
+		append(parts, "leaq " + windowsABIStack(resultBase) + ", %rcx\n")
+		shift = 1
+	}
+	for i, slot = sysv.arguments
+	{
+		target = win.arguments[i + shift]
+		reg = "%r11"
+		if target.stackOffset < 0 { reg = windowsABIRegister(target.locations[0]) }
+		op = "movq"
+		if windowsIndirectRecord(slot.record) { op = "leaq" }
+		append(parts, op + " " + windowsABIStack(offsets[i]) + ", " + reg + "\n")
+		if target.stackOffset >= 0 { append(parts, "movq %r11, " + windowsABIStack(target.stackOffset) + "\n") }
+	}
+	append(parts, "call " + bridge.target + "\n")
+	if sysv.result != nil { windowsRecordImportResult(parts, sysv.result, indirectResult, resultBase, returnPointer) }
+	append(parts, "addq $" + frame.str() + ", %rsp\nretq\n.seh_endproc\n")
+	ret strings.Join(parts, ""), nil
+}
+
+fn windowsRecordImportResult(parts:[]string, result:compiler.SysVRecord, indirect:bool, base:int64, returnPointer:int64)
+{
+	if !indirect { append(parts, "movq %rax, " + windowsABIStack(base) + "\n") }
+	if result.memory
+	{
+		append(parts, "movq " + windowsABIStack(returnPointer) + ", %rax\n")
+		offset:int64 = 0
+		for offset + 8 <= result.layout.size
+		{
+			append(parts, "movq " + windowsABIStack(base + offset) + ", %r11\nmovq %r11, " + offset.str() + "(%rax)\n")
+			offset += 8
+		}
+		for offset < result.layout.size
+		{
+			append(parts, "movb " + windowsABIStack(base + offset) + ", %r11b\nmovb %r11b, " + offset.str() + "(%rax)\n")
+			offset += 1
+		}
+		ret
+	}
+	gp:int64 = 0
+	fp:int64 = 0
+	for i, kind = result.classes
+	{
+		reg:string
+		if kind == 2 { reg = "%xmm" + fp.str(); fp += 1 }
+		else { reg = ["%rax", "%rdx"][gp]; gp += 1 }
+		append(parts, "movq " + windowsABIStack(base + i * 8) + ", " + reg + "\n")
+	}
+}
