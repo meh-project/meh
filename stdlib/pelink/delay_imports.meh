@@ -1,0 +1,204 @@
+@mod pelink
+@inc object
+@inc strings
+
+const delayHelper:string = "__delayLoadHelper2"
+const delayDescriptorBytes:int64 = 32
+const delayThunkBytes:int64 = 12
+const delayResolverBytes:int64 = 128
+
+class delayDLL
+{
+	imports:importDLL
+	handle:int64
+	bound:int64
+	unload:int64
+	resolver:int64
+	thunks:int64
+}
+
+class delayImportTable
+{
+	imports:importTable
+	dlls:[]delayDLL
+	unwind:location
+	exceptions:location
+}
+
+extend class linkState
+{
+	fn setDelayOptions(options:Options) error
+	{
+		self.delayDLLs = new(map[string]bool)
+		for name = options.delayLoad
+		{
+			if name == "" or name == "." or name == ".." or strings.ContainsAny(name, "/\\:\r\n") or strings.ContainsByte(name, byte(0))
+			{ ret linkError("invalid DELAYLOAD DLL name") }
+			key = strings.ToLower(name)
+			if key == "kernel32.dll" { ret linkError("KERNEL32.dll cannot be delay-loaded") }
+			self.delayDLLs[key] = true
+		}
+		for option = options.delayOptions
+		{
+			match strings.ToUpper(option)
+			{
+				case "UNLOAD": self.delayUnload = true
+				case "NOBIND": self.delayNoBind = true
+				default: ret linkError("invalid DELAY option " + option)
+			}
+		}
+		ret nil
+	}
+
+	fn requestDelayHelper() bool
+	{
+		if len(self.delayDLLs) == 0 or self.needed[delayHelper] { ret false }
+		for name = self.requests
+		{
+			symbol = self.imports[name]
+			if symbol == nil or self.globals[name] != nil or !self.delayDLLs[strings.ToLower(symbol.dll)] { continue }
+			self.require(delayHelper)
+			ret true
+		}
+		ret false
+	}
+
+	fn planDelayImports() delayImportTable, error
+	{
+		if len(self.delayDLLs) == 0 { ret nil, nil }
+		table = self.selectImports(true)
+		if len(table.dlls) == 0 { ret nil, nil }
+		result = new delayImportTable
+		result.imports = table
+		result.dlls = new([]delayDLL)
+		if table.stubs == nil { table.stubs = self.section(".dltxt", object.COFFCode | object.COFFRead | object.COFFExecute) }
+		section = self.section(".didat", object.COFFRead | object.COFFWrite | object.COFFInitialised)
+		table.data = section; section.alignment = 8
+		descriptors = (len(table.dlls) + 1) * delayDescriptorBytes
+		at = descriptors
+		text = table.stubBytes
+		for group = table.dlls
+		{
+			dll = new delayDLL; dll.imports = group
+			dll.handle = at; at += 8
+			entries = (len(group.symbols) + 1) * 8
+			group.lookup = at; at += entries
+			group.iat = at; at += entries
+			if !self.delayNoBind { dll.bound = at; at += entries }
+			if self.delayUnload { dll.unload = at; at += entries }
+			dll.thunks = text; text += len(group.symbols) * delayThunkBytes
+			dll.resolver = text; text += delayResolverBytes
+			for index, symbol = group.symbols
+			{
+				if !symbol.code { ret nil, linkError("cannot delay-load data import " + symbol.symbol + " from " + group.name) }
+				if symbol.symbol == delayHelper { ret nil, linkError("the delay-load helper cannot itself be delay-loaded") }
+				symbol.lookup = group.lookup + index * 8
+				symbol.iat = new location(section, group.iat + index * 8)
+			}
+			append(result.dlls, dll)
+		}
+		at = planImportNames(table, at)
+		if at > maxImage or text > maxImage { ret nil, linkError("delay imports exceed image size limit") }
+		section.size = at; section.data = bytes(at)
+		table.stubs.size = text; table.stubs.data = bytes(text)
+		self.directory(13, section, 0, descriptors)
+		unwind, e = self.reserveDelayUnwind(".xdata", 8); if e != nil { ret nil, e }
+		exceptions, e = self.reserveDelayUnwind(".pdata", len(result.dlls) * 12); if e != nil { ret nil, e }
+		result.unwind = unwind; result.exceptions = exceptions
+		// UNWIND_INFO version 1 with one UWOP_ALLOC_LARGE of 17 * 8 bytes.
+		copy(unwind.section.data, unwind.offset, [byte(1),7,2,0,7,1,17,0])
+		ret result, nil
+	}
+
+	fn reserveDelayUnwind(name:string, count:int64) location, error
+	{
+		section = self.section(name, object.COFFRead | object.COFFInitialised)
+		start = align(section.size, 4)
+		if len(section.data) != section.size or start > maxImage - count
+		{ ret nil, linkError("cannot extend " + name + " for delay-load thunks") }
+		section.size = start + count
+		if section.alignment < 4 { section.alignment = 4 }
+		data = bytes(section.size)
+		copy(data, 0, section.data)
+		section.data = data
+		ret new location(section, start), nil
+	}
+
+	fn writeDelayImports(delay:delayImportTable) error
+	{
+		if delay == nil { ret nil }
+		helper = self.resolve(delayHelper)
+		if helper == nil or helper.section == nil or helper.offset >= helper.section.size or !self.executableSection(helper.section)
+		{ ret linkError("delay-loaded imports require " + delayHelper + " from delayimp.lib or a compatible helper") }
+		if helper.section == delay.imports.stubs { ret linkError("the delay-load helper cannot itself be delay-loaded") }
+		table = delay.imports
+		data = table.data
+		code = table.stubs
+		for index, dll = delay.dlls
+		{
+			group = dll.imports
+			desc = index * delayDescriptorBytes
+			put(data.data, desc, 4, 1) // Descriptor fields contain RVAs.
+			put(data.data, desc + 4, 4, data.rva + group.nameOffset)
+			put(data.data, desc + 8, 4, data.rva + dll.handle)
+			put(data.data, desc + 12, 4, data.rva + group.iat)
+			put(data.data, desc + 16, 4, data.rva + group.lookup)
+			if dll.bound != 0 { put(data.data, desc + 20, 4, data.rva + dll.bound) }
+			if dll.unload != 0 { put(data.data, desc + 24, 4, data.rva + dll.unload) }
+			copy(data.data, group.nameOffset, strbytes(group.name))
+			resolver = code.rva + dll.resolver
+			writeDelayResolver(code.data, dll.resolver, data.rva + desc - resolver, helper.rva() - resolver)
+			row = delay.exceptions.offset + index * 12
+			pdata = delay.exceptions.section.data
+			put(pdata, row, 4, resolver)
+			put(pdata, row + 4, 4, resolver + delayResolverBytes)
+			put(pdata, row + 8, 4, delay.unwind.rva())
+			for i, symbol = group.symbols
+			{
+				thunk = dll.thunks + i * delayThunkBytes
+				thunkRVA = code.rva + thunk
+				copy(code.data, thunk, [byte(0x4c),0x8d,0x1d,0,0,0,0,0xe9,0,0,0,0])
+				put(code.data, thunk + 3, 4, symbol.iat.rva() - thunkRVA - 7)
+				put(code.data, thunk + 8, 4, resolver - thunkRVA - delayThunkBytes)
+				writeImportLookup(data, symbol)
+				va = self.imageBase + thunkRVA
+				put(data.data, symbol.iat.offset, 8, va)
+				self.addBaseRelocation(symbol.iat.rva(), peRelocationDir64)
+				if dll.unload != 0
+				{
+					slot = dll.unload + i * 8
+					put(data.data, slot, 8, va)
+					self.addBaseRelocation(data.rva + slot, peRelocationDir64)
+				}
+				writeImportJump(symbol)
+			}
+		}
+		ret nil
+	}
+}
+
+// The per-import stub passes the address of its IAT slot in R11.
+// Preserve the four register arguments of both classes across the helper
+// call. Stack arguments stay in place and the tail jump uses the home area.
+fn writeDelayResolver(out:[]byte, at:int64, descriptor:int64, helper:int64)
+{
+	code:[]byte = [
+		byte(0x48),0x81,0xec,0x88,0,0,0,                    // sub rsp, 136
+		0x48,0x89,0x4c,0x24,0x20, 0x48,0x89,0x54,0x24,0x28, // spill rcx, rdx
+		0x4c,0x89,0x44,0x24,0x30, 0x4c,0x89,0x4c,0x24,0x38, // spill r8, r9
+		0x0f,0x11,0x44,0x24,0x40, 0x0f,0x11,0x4c,0x24,0x50, // spill xmm0, xmm1
+		0x0f,0x11,0x54,0x24,0x60, 0x0f,0x11,0x5c,0x24,0x70, // spill xmm2, xmm3
+		0x48,0x8d,0x0d,0,0,0,0, 0x4c,0x89,0xda,             // lea rcx, descriptor; mov rdx, r11
+		0xe8,0,0,0,0,                                       // call helper
+		0x48,0x8b,0x4c,0x24,0x20, 0x48,0x8b,0x54,0x24,0x28,
+		0x4c,0x8b,0x44,0x24,0x30, 0x4c,0x8b,0x4c,0x24,0x38,
+		0x0f,0x10,0x44,0x24,0x40, 0x0f,0x10,0x4c,0x24,0x50,
+		0x0f,0x10,0x54,0x24,0x60, 0x0f,0x10,0x5c,0x24,0x70,
+		0x48,0x89,0x84,0x24,0xa8,0,0,0,                     // store returned pointer in caller home area
+		0x4c,0x8d,0x9c,0x24,0xa8,0,0,0,                     // lea r11, home slot
+		0x48,0x81,0xc4,0x88,0,0,0, 0x41,0xff,0x23,          // add rsp, 136; jmp [r11]
+	]
+	copy(out, at, code)
+	put(out, at + 0x32, 4, descriptor - 0x36)
+	put(out, at + 0x3a, 4, helper - 0x3e)
+}
