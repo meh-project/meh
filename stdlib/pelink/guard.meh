@@ -1,0 +1,319 @@
+@mod pelink
+@inc object
+@inc sort
+@inc strings
+
+const guardCheck:string = "__guard_check_icall_fptr"
+const guardDispatch:string = "__guard_dispatch_icall_fptr"
+const guardInstrumented:int64 = 0x100
+const guardFunctionTablePresent:int64 = 0x400
+const guardLongJumpTablePresent:int64 = 0x10000
+
+class guardOffsets
+{
+	values:map[int64]bool
+
+	fn init() { self.values = new(map[int64]bool) }
+}
+
+class guardTable
+{
+	name:string
+	field:int64
+	start:int64
+	targets:[]location
+	seen:map[string]guardOffsets
+
+	fn init(name:string, field:int64)
+	{
+		self.name = name; self.field = field
+		self.targets = new([]location); self.seen = new(map[string]guardOffsets)
+	}
+
+	fn add(address:location)
+	{
+		if address == nil or address.section == nil or address.offset >= address.section.size { ret }
+		offsets = self.seen[address.section.name]
+		if offsets == nil { offsets = new guardOffsets; self.seen[address.section.name] = offsets }
+		if offsets.values[address.offset] { ret }
+		offsets.values[address.offset] = true
+		append(self.targets, address)
+	}
+}
+
+class guardImage
+{
+	section:imageSection
+	tables:[]guardTable
+	flags:int64
+}
+
+fn guardMetadata(name:string) bool
+{
+	ret name == ".gfids$y" or name == ".giats$y" or name == ".gljmp$y" or name == ".gehcont$y"
+}
+
+fn guardObject(input:linkObject) bool
+{
+	for symbol = input.object.symbols
+	{
+		if symbol != nil and symbol.section == -1 and symbol.name == "@feat.00" and (symbol.value & 0x800) != 0 { ret true }
+	}
+	ret false
+}
+
+extend class linkState
+{
+	fn setGuardOption(option:string) error
+	{
+		match strings.ToUpper(option)
+		{
+			case "", "NO": ret nil
+			case "CF": { self.guardCF = true; self.guardLongJump = true }
+			case "CF,NOLONGJMP": self.guardCF = true
+			default: ret linkError("unsupported GUARD option " + option)
+		}
+		if !self.dynamicBase { ret linkError("GUARD:CF requires DYNAMICBASE") }
+		ret nil
+	}
+
+	fn addGuardPointers() error
+	{
+		if !self.guardCF or (self.globals[guardCheck] != nil and self.globals[guardDispatch] != nil) { ret nil }
+		obj = new object.COFFObject
+		code = new object.COFFSection(".text$cfg")
+		code.flags = object.COFFCode | object.COFFRead | object.COFFExecute
+		// A CFG-aware loader replaces the slots. Other loaders use these
+		// ABI-compatible defaults, with the dispatch target in RAX.
+		code.data = [byte(0xc3), 0xff, 0xe0]
+		code.size = len(code.data)
+		slots = new object.COFFSection(".rdata$cfg")
+		slots.flags = object.COFFRead | object.COFFInitialised; slots.alignment = 3
+		for index, name = [guardCheck, guardDispatch]
+		{
+			if self.globals[name] != nil { continue }
+			body = new object.COFFSymbol
+			body.storage = object.COFFStatic; body.section = 1; body.value = index
+			append(slots.relocations, new object.COFFRelocation(slots.size, len(obj.symbols), object.COFFAddr64))
+			append(obj.symbols, body)
+			symbol = new object.COFFSymbol
+			symbol.name = name; symbol.storage = object.COFFExternal
+			symbol.section = 2; symbol.value = slots.size
+			append(obj.symbols, symbol)
+			slots.size += 8
+		}
+		slots.data = bytes(slots.size)
+		obj.sections = [code, slots]
+		input = new linkObject("<CFG compatibility pointers>", obj)
+		append(self.objects, input)
+		ret self.indexObject(input)
+	}
+
+	fn planGuards(exports:exportTable) guardImage, error
+	{
+		if !self.guardCF
+		{
+			if self.globals["__guard_flags"] == nil
+			{
+				for input = self.objects
+				{
+					if !guardObject(input) { continue }
+					self.defineSynthetic("__guard_flags", nil, guardInstrumented)
+					break
+				}
+			}
+			ret nil, nil
+		}
+		fids = new guardTable("fids", 128)
+		iat = new guardTable("iat", 160)
+		jumps = new guardTable("longjmp", 176)
+		for input = self.objects
+		{
+			instrumented = guardObject(input)
+			for index, source = input.object.sections
+			{
+				if input.discarded[index] { continue }
+				match source.name
+				{
+					case ".gfids$y": {
+						e = self.readGuardTargets(input, source, fids, nil); if e != nil { ret nil, e }
+					}
+					case ".giats$y": {
+						e = self.readGuardTargets(input, source, iat, fids); if e != nil { ret nil, e }
+					}
+					case ".gljmp$y": {
+						if self.guardLongJump
+						{ e = self.readGuardTargets(input, source, jumps, nil); if e != nil { ret nil, e } }
+					}
+					default: {
+						if !instrumented and input.sections[index] != nil { self.markGuardRelocations(input, source, fids) }
+					}
+				}
+			}
+		}
+		self.addGuardCode(fids, self.resolve(self.entry))
+		if exports != nil
+		{
+			for entry = exports.entries
+			{
+				if !entry.data { self.addGuardCode(fids, entry.address) }
+			}
+		}
+		result = new guardImage
+		result.flags = guardInstrumented | guardFunctionTablePresent
+		if self.guardLongJump { result.flags |= guardLongJumpTablePresent }
+		result.tables = [fids, iat, jumps]
+		size:int64 = 0
+		for table = result.tables
+		{
+			table.start = size
+			if len(table.targets) > (maxImage - size) / 4 { ret nil, linkError("guard metadata exceeds PE image limit") }
+			size += len(table.targets) * 4
+		}
+		if size != 0
+		{
+			if self.byName[".guard"] != nil { ret nil, linkError(".guard is reserved for linker CFG tables") }
+			result.section = self.section(".guard", object.COFFRead | object.COFFInitialised)
+			result.section.alignment = 4; result.section.size = size; result.section.data = bytes(size)
+		}
+		for table = result.tables
+		{
+			tableName = "__guard_" + table.name + "_table"
+			countName = "__guard_" + table.name + "_count"
+			if self.globals[tableName] != nil or self.globals[countName] != nil
+			{ ret nil, linkError("CFG tables and counts are defined by the linker") }
+			if len(table.targets) != 0 { self.defineSynthetic(tableName, result.section, table.start) }
+			self.defineSynthetic(countName, nil, len(table.targets))
+		}
+		if self.globals["__guard_flags"] != nil { ret nil, linkError("__guard_flags is defined by the linker") }
+		self.defineSynthetic("__guard_flags", nil, result.flags)
+		ret result, nil
+	}
+
+	fn readGuardTargets(input:linkObject, source:object.COFFSection, targets:guardTable, fids:guardTable) error
+	{
+		if len(source.data) % 4 != 0 or len(source.relocations) != 0
+		{ ret linkError(input.name + ": invalid " + source.name + " symbol index table") }
+		for at = 0; at < len(source.data); at += 4
+		{
+			index = get(source.data, at, 4)
+			if index >= len(input.object.symbols) or input.object.symbols[index] == nil
+			{ ret linkError(input.name + ": invalid symbol index in " + source.name) }
+			if fids == nil { self.addGuardCode(targets, self.relocationTarget(input, index)); continue }
+			symbol = self.imports[self.alternateName(input.object.symbols[index].name)]
+			if symbol == nil { continue }
+			address = self.relocationTarget(input, index)
+			if symbol.iat != nil and address != nil and address.section == symbol.iat.section and address.offset == symbol.iat.offset
+			{
+				targets.add(symbol.iat)
+				self.addGuardCode(fids, symbol.lazy)
+			}
+		}
+		ret nil
+	}
+
+	fn addGuardCode(table:guardTable, address:location)
+	{
+		if address != nil and address.section != nil and (address.section.flags & object.COFFExecute) != 0
+		{ table.add(address) }
+	}
+
+	fn markGuardRelocations(input:linkObject, source:object.COFFSection, table:guardTable)
+	{
+		for relocation = source.relocations
+		{
+			symbol = input.object.symbols[relocation.symbol]
+			kind = symbol.kind
+			if symbol.storage == object.COFFExternal or symbol.storage == object.COFFWeakExternal
+			{
+				name = self.alternateName(symbol.name)
+				definition = self.globals[name]
+				if definition != nil and definition.symbol != nil { kind = definition.symbol.kind }
+				imported = self.imports[name]
+				if imported != nil and name == imported.symbol { kind = 0x20 }
+			}
+			if (kind & 0x30) == 0x20 { self.addGuardCode(table, self.relocationTarget(input, relocation.symbol)) }
+		}
+	}
+
+	fn writeGuardTables(core:guardImage) error
+	{
+		if core == nil or core.section == nil { ret nil }
+		if !self.readOnlyGuardSection(core.section) { ret linkError("CFG tables require a read-only section") }
+		for table = core.tables
+		{
+			entries = new([]int64)
+			for location = table.targets
+			{
+				if table.name != "iat" and !self.executableSection(location.section)
+				{ ret linkError("CFG target is in a non-executable output section") }
+				append(entries, location.rva())
+			}
+			sort.Sort(entries)
+			for index, rva = entries { put(core.section.data, table.start + index * 4, 4, rva) }
+		}
+		ret nil
+	}
+
+	fn readOnlyGuardSection(section:imageSection) bool
+	{
+		out = self.outputSection(section)
+		ret out != nil and (out.flags & (object.COFFRead | object.COFFWrite)) == object.COFFRead
+	}
+
+	fn writeGuardConfig(core:guardImage, source:object.COFFSection, start:int64, record:location, size:int64) error
+	{
+		if !self.readOnlyGuardSection(record.section) { ret linkError("CFG requires a read-only load configuration") }
+		if size < 148 or (self.guardLongJump and size < 192)
+		{ ret linkError("_load_config_used is too small for the selected CFG tables") }
+		for i, name = [guardCheck, guardDispatch]
+		{
+			address = self.resolve(name)
+			if address == nil or address.section == nil or address.offset % 8 != 0 or
+				address.offset > len(address.section.data) - 8 or !self.readOnlyGuardSection(address.section)
+			{ ret linkError("CFG pointer slot requires aligned read-only data: " + name) }
+			e = self.writeGuardField(source, start, record, size, 112 + i * 8, 8, self.imageBase + address.rva(), true)
+			if e != nil { ret e }
+		}
+		for table = core.tables
+		{
+			count = len(table.targets)
+			va:int64 = 0
+			if count > 0 { va = self.imageBase + core.section.rva + table.start }
+			e = self.writeGuardField(source, start, record, size, table.field, 8, va, va != 0)
+			if e != nil { ret e }
+			e = self.writeGuardField(source, start, record, size, table.field + 8, 8, count, false)
+			if e != nil { ret e }
+		}
+		ret self.writeGuardField(source, start, record, size, 144, 4, core.flags, false)
+	}
+
+	fn writeGuardField(source:object.COFFSection, start:int64, record:location, size:int64,
+		field:int64, width:int64, value:int64, va:bool) error
+	{
+		if field + width > size
+		{
+			if value == 0 { ret nil }
+			ret linkError("_load_config_used is too small for CFG field at " + field.str())
+		}
+		at = record.offset + field
+		previous = get(record.section.data, at, width)
+		relocated = false
+		for relocation = source.relocations
+		{
+			offset = relocation.offset - start
+			if offset >= field + width or offset + object.COFFRelocationWidth(relocation.kind) <= field { continue }
+			// The COFF relocation already wrote this field. For VAs it
+			// must have generated precisely one DIR64 fixup.
+			if relocated or offset != field or object.COFFRelocationWidth(relocation.kind) != width or previous != value or
+				(va and relocation.kind != object.COFFAddr64)
+			{ ret linkError("invalid relocation in CFG load configuration at " + field.str()) }
+			relocated = true
+		}
+		if relocated { ret nil }
+		if previous != 0 and previous != value { ret linkError("conflicting CFG load configuration at " + field.str()) }
+		put(record.section.data, at, width, value)
+		if va { self.addBaseRelocation(record.rva() + field, peRelocationDir64) }
+		ret nil
+	}
+}
