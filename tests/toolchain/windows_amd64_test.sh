@@ -1527,6 +1527,65 @@ MEH
 	pure_build "$work/bigobj/client/main.meh" -o "$work/bigobj/consumer.exe"
 	run_windows "$work/bigobj/consumer.exe"
 
+	mkdir -p "$work/many-relocs/check" "$work/many-relocs/client" "$work/many-relocs/encoded"
+	cat > "$work/many-relocs/provider.s" <<'ASM'
+.text
+.globl relocate_count
+relocate_count:
+	movq pointers+524280(%rip), %rax
+	movl (%rax), %eax
+	retq
+.data
+.p2align 3
+pointers:
+.rept 65536
+	.quad target_value
+.endr
+target_value:
+	.long 73
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c "$work/many-relocs/provider.s" -o "$work/many-relocs/provider.obj"
+	cat > "$work/many-relocs/check/main.meh" <<'MEH'
+@inc binary
+@inc object
+@inc os
+fn main() int64
+{
+	data, readError = os.ReadfileBytes(argv[0])
+	if readError != nil { ret 1 }
+	input, decodeError = object.DecodeCOFF(data)
+	if decodeError != nil or len(input.sections[1].relocations) != 65536 { ret 2 }
+	encoded, encodeError = object.EncodeCOFF(input)
+	if encodeError != nil or os.Writefile(argv[1], binary.ToString(encoded)) != nil { ret 3 }
+	// The fixture is classic COFF with the .data header at offset 60.
+	table, offsetError = binary.U32LE(data, 84)
+	if offsetError != nil or binary.PutU32LE(data, table, 65535) != nil { ret 4 }
+	_, decodeError = object.DecodeCOFF(data)
+	if decodeError == nil { ret 5 }
+	if binary.PutU32LE(data, table, 0xffffffff) != nil { ret 6 }
+	_, decodeError = object.DecodeCOFF(data)
+	if decodeError == nil { ret 7 }
+	ret 0
+}
+MEH
+	"$compiler" build "$work/many-relocs/check/main.meh" --stdlib "$stdlib" \
+		--runtime full --static-runtime --static-stdlib -o "$work/many-relocs/check-object"
+	"$work/many-relocs/check-object" "$work/many-relocs/provider.obj" "$work/many-relocs/encoded.obj"
+	"$readobj" --sections "$work/many-relocs/encoded.obj" > "$work/many-relocs/sections.txt"
+	grep -Fq 'IMAGE_SCN_LNK_NRELOC_OVFL' "$work/many-relocs/sections.txt"
+	"$mld" --pe --dll --export relocate_count -o "$work/many-relocs/pointers.dll" "$work/many-relocs/provider.obj"
+	"$mld" --pe --dll --export relocate_count -o "$work/many-relocs/encoded/pointers.dll" "$work/many-relocs/encoded.obj"
+	cp "$work/many-relocs/pointers.lib" "$work/many-relocs/client/"
+	cat > "$work/many-relocs/client/main.meh" <<'MEH'
+@link windows pointers
+extern fn relocate_count() int32
+fn main() int64 { ret int64(relocate_count()) }
+MEH
+	pure_build "$work/many-relocs/client/main.meh" -o "$work/many-relocs/consumer.exe"
+	run_windows "$work/many-relocs/consumer.exe"
+	cp "$work/many-relocs/consumer.exe" "$work/many-relocs/encoded/"
+	run_windows "$work/many-relocs/encoded/consumer.exe"
+
 	mkdir "$work/aggregate"
 	cp "$root/tests/toolchain/fixtures/windows_aggregate.meh" "$work/aggregate/main.meh"
 	"$clang" --target=x86_64-pc-windows-msvc -O1 -c "$root/tests/toolchain/fixtures/windows_aggregate.c" -o "$work/aggregate/provider.obj"
