@@ -13,8 +13,7 @@ ARM64.
 
 ## v0.81.0 Windows AMD64
 
-- Extend Windows subprocess descriptor inheritance to nonstandard streams
-  and implement the native process controls used by `os`.
+- Complete the Windows native process controls used by `os`.
 - Resolve compiler directories, offline SDKs and sysroots from a Windows
   host. Enable the built-in Mach-O linker with an explicit macOS SDK.
 

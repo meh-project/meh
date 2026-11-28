@@ -300,6 +300,13 @@ containing `mehc.exe`, or select a matching checkout explicitly.
 & 'C:\Tools\mehc.exe' build .\main.meh --stdlib 'C:\Source\meh\stdlib'
 ```
 
+On Windows AMD64, `os.SpawnConfiguredGroup` can map files and pipes to
+child descriptor numbers beyond the three standard streams. Open descriptors
+marked inheritable keep their numbers unless the spawn configuration maps or
+closes them. An explicit mapping can use a close-on-exec source. The startup
+descriptor block supports slots 0 through 7280, with the receiving C runtime
+free to enforce a smaller descriptor table.
+
 An optional PowerShell bootstrap script takes a Windows AMD64 `mehc.exe`
 with embedded runtime and standard-library support:
 

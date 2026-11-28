@@ -341,7 +341,7 @@ sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_process_command_windows_x86_6
 	> "$work/file-metadata/windows_process_command_windows_x86_64.meh"
 sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
 	"$stdlib/runtime/windows_process_child_windows_x86_64.meh" > "$work/file-metadata/windows_process_child_windows_x86_64.meh"
-for provider in windows_process_spawn windows_process_pipes windows_process_environment; do
+for provider in windows_process_spawn windows_process_pipes windows_process_environment windows_inherited_descriptors; do
 	sed 's/^fn /@unsafe fn /' "$stdlib/runtime/${provider}_windows_x86_64.meh" > "$work/file-metadata/${provider}_windows_x86_64.meh"
 done
 for provider in windows_host_info windows_console_state windows_winsock windows_process_control windows_descriptor_poll windows_file_links windows_console_signal; do
@@ -636,6 +636,14 @@ grep -Fq 'Symbol: DeviceIoControl' "$work/file-metadata.txt"
 grep -Fq 'Symbol: GetTempPathW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetConsoleCtrlHandler' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
+
+mkdir "$work/inherited-descriptors"
+cp "$root/tests/toolchain/fixtures/windows_process/inherited.meh" "$work/inherited-descriptors/main.meh"
+"$compiler" build "$work/inherited-descriptors/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/inherited-descriptors/parent.exe"
+if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+	(cd "$work/inherited-descriptors" && run_windows "$work/inherited-descriptors/parent.exe" ./parent.exe)
+fi
 
 # Exercise the hosted PE link and startup independently of the rest of the
 # platform providers. Both native process-vector sources are from the SDK.

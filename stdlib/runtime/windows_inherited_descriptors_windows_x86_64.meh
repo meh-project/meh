@@ -1,0 +1,99 @@
+@mod runtime
+
+extern fn GetStartupInfoW(info:uint64)
+
+// The Windows CRT descriptor block consists of a 32-bit slot count, one
+// flag byte per slot and one native handle per slot. cbReserved2 is a WORD.
+const windowsDescriptorBlockHeader:int64 = 4
+const windowsDescriptorBlockSlot:int64 = 9
+const windowsInheritedDescriptorLimit:int64 = (65535 - 4) / 9
+const windowsCRTDescriptorOpen:int64 = 1
+const windowsCRTDescriptorPipe:int64 = 8
+const windowsCRTDescriptorNoInherit:int64 = 16
+const windowsCRTDescriptorDevice:int64 = 64
+const windowsCRTDescriptorText:int64 = 128
+
+fn windowsDescriptorBlockSize(count:int64) int64
+{
+	ret windowsDescriptorBlockHeader + windowsDescriptorBlockSlot * count
+}
+
+fn windowsDescriptorBlockHandle(count:int64, fd:int64) int64
+{
+	ret windowsDescriptorBlockHeader + count + fd * 8
+}
+
+fn windowsWriteDescriptorBlock(block:uint64, handles:uint64, types:uint64, count:int64)
+{
+	rawStore32(block, 0, int32(count))
+	for fd = 0; fd < count; fd += 1
+	{
+		handle = rawLoadPtr(handles, fd * 8)
+		if handle == uint64(0)
+		{
+			rawStorePtr(block, windowsDescriptorBlockHandle(count, fd), WindowsInvalidFileHandle)
+			continue
+		}
+		flag = windowsCRTDescriptorOpen
+		kind = uint32(rawLoad8(types, fd))
+		if kind == windowsDescriptorDeviceType { flag |= windowsCRTDescriptorDevice }
+		if kind == windowsDescriptorPipeType { flag |= windowsCRTDescriptorPipe }
+		if fd < 3 { flag |= windowsCRTDescriptorText }
+		rawStore8(block, windowsDescriptorBlockHeader + fd, flag)
+		rawStorePtr(block, windowsDescriptorBlockHandle(count, fd), handle)
+	}
+}
+
+fn windowsStartupDescriptorBlock() uint64
+{
+	startup = coroMemMap(uint64(windowsProcessPlainStartupBytes), true)
+	if startup == uint64(0) { ret 0 }
+	GetStartupInfoW(startup)
+	size = int64(rawLoad16(startup, 66))
+	block = rawLoadPtr(startup, 72)
+	_ = coroMemRelease(startup, uint64(windowsProcessPlainStartupBytes))
+	if block == uint64(0) or size < windowsDescriptorBlockHeader { ret 0 }
+	count = int64(uint32(rawLoad32(block, 0)))
+	if windowsDescriptorBlockSize(count) > size { ret 0 }
+	ret block
+}
+
+fn windowsStartupFileType(block:uint64, count:int64, fd:int64, handle:uint64) uint32
+{
+	// A pipe can already have a blocking read in the parent. Its CRT
+	// flag supplies the type without querying that busy handle.
+	if fd < count and rawLoadPtr(block, windowsDescriptorBlockHandle(count, fd)) == handle and
+		(rawLoad8(block, windowsDescriptorBlockHeader + fd) & windowsCRTDescriptorPipe) != 0
+	{ ret windowsDescriptorPipeType }
+	ret GetFileType(handle) & 0xff
+}
+
+// Called under the descriptor lock after installing the three Win32 streams.
+fn windowsImportDescriptors(table:uint64, block:uint64, count:int64)
+{
+	link = windowsDescriptorLink(table, 3)
+	for fd = 3; fd < count; fd += 1
+	{
+		flag = rawLoad8(block, windowsDescriptorBlockHeader + fd)
+		if (flag & windowsCRTDescriptorOpen) == 0 { continue }
+		handle = rawLoadPtr(block, windowsDescriptorBlockHandle(count, fd))
+		if handle == uint64(0) or handle == WindowsInvalidFileHandle { continue }
+		fileType = windowsStartupFileType(block, count, fd, handle)
+		if fileType == 0 { continue }
+		handle = windowsOwnInheritedHandle(table, handle)
+		if handle == uint64(0) { continue }
+		windowsDescriptorInsert(link, fd, handle, (flag & windowsCRTDescriptorNoInherit) != 0, windowsDescriptorFileKind, 0, fileType)
+		link = rawLoadPtr(link, 0)
+	}
+}
+
+fn windowsOwnInheritedHandle(table:uint64, handle:uint64) uint64
+{
+	entry = rawLoadPtr(table, windowsDescriptorHeadOffset)
+	for entry != uint64(0)
+	{
+		if windowsDescriptorHandle(entry) == handle { ret meh_windows_duplicate_handle(handle, 0) }
+		entry = rawLoadPtr(entry, 0)
+	}
+	ret handle
+}
