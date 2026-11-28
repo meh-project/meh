@@ -43,11 +43,24 @@ printf 'LIBRARY KERNEL32.dll\nEXPORTS\n GetModuleHandleA\n GetProcAddress\n GetC
 "$llvm_bin/llvm-dlltool" -m i386:x86-64 -d "$work/runner/kernel.def" -l "$work/runner/kernel.lib"
 clang --target=x86_64-pc-windows-msvc -c "$work/check.c" -o "$work/check.obj"
 "$llvm_bin/llvm-ar" rcs "$work/runner/check.lib" "$work/check.obj"
+cat > "$work/runner/marker.s" <<'ASM'
+.text
+.globl windows_path_marker
+windows_path_marker:
+	movl $17, %eax
+	retq
+ASM
 cat > "$work/runner/main.meh" <<'MEH'
 @link windows check
 @link windows kernel
+@asm windows/amd64 "marker.s"
 extern fn runner_status() int32
-fn main() int64 { ret int64(runner_status()) }
+extern fn windows_path_marker() int64
+fn main() int64
+{
+	if windows_path_marker() != 17 { ret 4 }
+	ret int64(runner_status())
+}
 MEH
 "$compiler" build "$work/runner/main.meh" --stdlib "$stdlib" --target windows/amd64 \
 	--runtime none -o "$work/runner/check.exe"

@@ -30,6 +30,10 @@ fn testWindowsPathPolicy(t:test.Tester)
 	t.equalStr(winpath.Ext("C:\\dotted.dir\\.profile"), "", "dotfile extension")
 	t.equalStr(winpath.PathJoin("C:", "file"), "C:file", "drive-relative join")
 	t.equalStr(winpath.PathJoin("C:\\src\\", "file"), "C:\\src\\file", "windows separator join")
+	t.equalStr(winpath.FromSlash(winpath.PathJoin(winpath.Dir("//?/Z:/src/os/signal.meh"), "asm/signal.s")),
+		"\\\\?\\Z:\\src\\os\\asm\\signal.s", "verbatim drive asset path")
+	t.equalStr(winpath.FromSlash(winpath.PathJoin(winpath.Dir("//?/UNC/server/share/os/signal.meh"), "asm/signal.s")),
+		"\\\\?\\UNC\\server\\share\\os\\asm\\signal.s", "verbatim UNC asset path")
 	t.equalStr(winpath.Clean("C:/dir/../build"), "C:\\build", "clean drive path")
 	t.equalStr(winpath.Clean("C:\\..\\.."), "C:\\", "clean stays within drive")
 	t.equalStr(winpath.Clean("\\\\server\\share\\..\\file"), "\\\\server\\share\\file", "clean stays within UNC share")
