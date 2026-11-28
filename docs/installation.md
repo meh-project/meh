@@ -360,6 +360,10 @@ When a foreign object declares a function or data symbol as `dllimport`
 and its definition is already part of the same image, the linker resolves
 the import through a relocatable local pointer.
 
+A COFF weak alias can satisfy a reference ahead of an implicit system import.
+A selected import library member or an explicit COFF library-search request
+can supply the import instead.
+
 To link against a foreign AMD64 DLL directly, pass its path to `mld --pe`
 or put it in the Windows target's `LinkFlags`. The linker imports referenced named
 exports using the module name from the DLL's export directory. Use

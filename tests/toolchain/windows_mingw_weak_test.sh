@@ -84,3 +84,82 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	"$WINDOWS_AMD64_RUNNER" "$PWD/direct/probe.exe" || result=$?
 	test "$result" -eq 73
 fi
+
+cat > system-fallback.c <<'C'
+__attribute__((weak)) unsigned long GetCurrentProcessId(void) { return 73; }
+__declspec(dllexport) unsigned long weak_value(void) { return GetCurrentProcessId(); }
+C
+cat > system-null.c <<'C'
+extern unsigned long GetCurrentProcessId(void) __attribute__((weak));
+__declspec(dllexport) unsigned long weak_value(void)
+{ return GetCurrentProcessId ? GetCurrentProcessId() : 73; }
+C
+cat > system-regular.c <<'C'
+extern unsigned long GetCurrentProcessId(void);
+__declspec(dllexport) unsigned long regular_value(void) { return GetCurrentProcessId(); }
+C
+cat > system-import.c <<'C'
+__declspec(dllimport) unsigned long GetCurrentProcessId(void);
+__declspec(dllexport) unsigned long imported_value(void) { return GetCurrentProcessId(); }
+C
+for part in fallback null regular import; do
+	"$clang" --target="$target" -O2 -c "system-$part.c" -o "system-$part.obj"
+done
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\n GetCurrentProcessId\n' > kernel.def
+"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
+for mode in fallback null regular paired import; do
+	mkdir "system-$mode"
+	declarations='extern fn weak_value() uint32'
+	check='weak_value() == 73'
+	case "$mode" in
+		fallback|null) flags="../system-$mode.obj" ;;
+		regular)
+			flags='../system-regular.obj'
+			declarations='extern fn regular_value() uint32'
+			check='regular_value() != 0' ;;
+		paired)
+			flags='../system-fallback.obj ../system-regular.obj'
+			declarations=$(printf '%s\n' "$declarations" 'extern fn regular_value() uint32')
+			check='weak_value() == 73 and regular_value() == 73' ;;
+		import)
+			flags='../system-fallback.obj ../system-import.obj ../kernel.lib'
+			declarations=$(printf '%s\n' "$declarations" 'extern fn imported_value() uint32')
+			check='imported_value() != 0 and weak_value() == imported_value()' ;;
+	esac
+	(
+		cd "system-$mode"
+		printf 'fn Keep() int64 { ret 1 }\n' > provider.meh
+		cat > mehkfile <<MEHK
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/weak-system")
+	dll = p.SharedLibrary("provider")
+	dll.Source("provider.meh")
+	dll.LinkFlags("release", "$flags")
+	mehk.AddProject(p)
+}
+MEHK
+		"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o provider.dll
+		"$readobj" --coff-imports provider.dll > imports.txt
+		case "$mode" in
+			regular|import) grep -Fq 'Symbol: GetCurrentProcessId ' imports.txt ;;
+			*) if grep -Fq 'Symbol: GetCurrentProcessId ' imports.txt; then exit 1; fi ;;
+		esac
+		cat > client.meh <<MEH
+@link windows provider
+$declarations
+fn main() int64
+{
+	if $check { ret 73 }
+	ret 1
+}
+MEH
+		"$compiler" build client.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o client.exe
+		if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/client.exe" || result=$?
+			test "$result" -eq 73
+		fi
+	)
+done
