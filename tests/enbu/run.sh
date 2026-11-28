@@ -22,6 +22,16 @@ cmp "$work/metadata" "$work/read"
 cp "$work/output.enbu" "$work/before"
 if "$work/enbu" set-meta "$work/output.enbu" foo "$work/metadata" "$work/output.enbu"; then exit 1; fi
 cmp "$work/before" "$work/output.enbu"
+cp "$work/input.enbu.signed" "$work/optimised.enbu"
+if "$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" > "$work/no-key.log" 2>&1; then exit 1; fi
+grep -Fq 'no accepted signing key' "$work/no-key.log"
+cmp "$work/input.enbu.signed" "$work/optimised.enbu"
+if "$work/enbu" compress-code "$work/input.enbu.exact" main "$work/optimised.enbu" > "$work/exact.log" 2>&1; then exit 1; fi
+grep -Fq 'does not permit executable representation changes' "$work/exact.log"
+cmp "$work/input.enbu.signed" "$work/optimised.enbu"
+"$work/enbu" compress-code "$work/optimised.enbu" main "$work/optimised.enbu" "$work/input.enbu.pub"
+"$work/check" check-compressed "$work/optimised.enbu"
+test "$(wc -c < "$work/optimised.enbu")" -lt "$(wc -c < "$work/input.enbu.signed")"
 "$compiler" build "$root/tests/enbu/freestanding/main.meh" --stdlib "$root/stdlib" \
 	--target ennui/arm64 --runtime none --format pooka --entry mehfn.FindInBundle -o "$work/freestanding"
 test -s "$work/freestanding.pook"
