@@ -215,6 +215,9 @@ CASES
  run build "$fixture/bmp_config/main.meh" "$work/bmp-config"
  execute "$work/bmp-config" 0 "$work/empty" "$work/leak-expected"
  printf 'PASS native BMP header reads through an interface with a record result: %s\n' "$pipeline"
+ run build "$fixture/record_map_values/main.meh" "$work/record-map-values"
+ execute_workers "$work/record-map-values" 1
+ printf 'PASS native map record copies, defaults, iteration and cleanup: %s\n' "$pipeline"
  for workers in 2 4 10; do
   execute_workers "$work/script-coroutines" "$workers"
   printf 'PASS native top-level coroutine ownership and cancellation: %s workers=%s\n' "$pipeline" "$workers"
