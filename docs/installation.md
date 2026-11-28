@@ -324,8 +324,12 @@ the import through a relocatable local pointer.
 To link against a foreign AMD64 DLL directly, pass its path to `mld --pe`
 or put it in the Windows target's `LinkFlags`. The linker imports referenced named
 exports using the module name from the DLL's export directory. Use
-`dllimport` for data and an import library when a public symbol needs to
-map to an ordinal-only export.
+`dllimport` for data in MSVC-style objects. An import library can map a
+public symbol to an ordinal-only export.
+
+MinGW AMD64 objects can also use their standard `.refptr` cells to
+access imported data. The linker can bind a zero-addend pointer cell
+from either an import library or a DLL.
 
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or

@@ -8,6 +8,7 @@ work=$4
 clang=$5
 readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
 dlltool="$(dirname "$readobj")/llvm-dlltool"
+ar="$(dirname "$readobj")/llvm-ar"
 
 mkdir -p "$work/project"
 cd "$work"
@@ -39,7 +40,8 @@ for source in backing vendor client; do
 done
 "$mld" --pe --dll -o backing.dll backing.obj
 "$mld" --pe --dll --def vendor.def -o vendor.dll vendor.obj
-rm vendor.lib backing.lib
+mv vendor.lib vendor-imports.lib
+rm backing.lib
 printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
 "$dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
 
@@ -56,6 +58,28 @@ check_imports standalone.exe
 if "$mld" --pe --entry entry -o invalid.exe client.obj standalone.exe kernel.lib > invalid.log 2>&1; then exit 1; fi
 grep -Fq 'expected an AMD64 DLL' invalid.log
 test ! -e invalid.exe
+
+cat > mingw.c <<'C'
+void ExitProcess(unsigned);
+extern int counter;
+void entry(void) { ExitProcess(34 + ++counter); }
+C
+"$clang" --target=x86_64-w64-windows-gnu -O2 -c mingw.c -o mingw.obj
+"$readobj" --relocations mingw.obj | grep -Fq 'IMAGE_REL_AMD64_ADDR64 counter'
+for input in vendor.dll vendor-imports.lib; do
+	"$mld" --pe --entry entry -o "mingw-$input.exe" mingw.obj "$input" kernel.lib
+	"$readobj" --coff-imports "mingw-$input.exe" | grep -Fq 'Symbol: counter '
+done
+printf 'int counter = 58;\n' > local.c
+"$clang" --target=x86_64-pc-windows-msvc -c local.c -o local.obj
+"$ar" rcs local.lib local.obj
+"$mld" --pe --entry entry -o mingw-local.exe mingw.obj vendor.dll local.lib kernel.lib
+if "$readobj" --coff-imports mingw-local.exe | grep -Fq 'Name: vendor.dll'; then exit 1; fi
+
+"$clang" --target=x86_64-pc-windows-msvc -O2 -c mingw.c -o direct-data.obj
+if "$mld" --pe --entry entry -o direct-data.exe direct-data.obj vendor.dll kernel.lib > direct-data.log 2>&1; then exit 1; fi
+grep -Fq 'undefined or discarded symbol counter' direct-data.log
+test ! -e direct-data.exe
 
 cp vendor.dll project/vendor.dll
 cat > project/main.meh <<'MEH'
@@ -74,7 +98,7 @@ fn targets()
 MEHK
 build_project() (
 	cd project
-	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o compiled.exe
+	"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o "${1:-compiled.exe}"
 )
 build_project
 check_imports project/compiled.exe
@@ -89,9 +113,14 @@ build_project > changed.log 2>&1
 if grep -Fq 'up to date (cached)' changed.log; then exit 1; fi
 check_imports project/compiled.exe
 
+sed 's/client\.obj/mingw.obj/' project/mehkfile > project/updated
+mv project/updated project/mehkfile
+build_project compiled-mingw.exe
+"$readobj" --coff-imports project/compiled-mingw.exe | grep -Fq 'Symbol: counter '
+
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	cp backing.dll project/backing.dll
-	for fixture in 'standalone.exe 73' 'project/compiled.exe 74'; do
+	for fixture in 'standalone.exe 73' 'project/compiled.exe 74' 'project/compiled-mingw.exe 73' 'mingw-vendor.dll.exe 73' 'mingw-vendor-imports.lib.exe 73' 'mingw-local.exe 93'; do
 		set -- $fixture
 		status=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1" || status=$?
