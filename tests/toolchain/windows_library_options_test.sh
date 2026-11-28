@@ -19,7 +19,7 @@ void entry(void) { ExitProcess(value()); }
 C
 "$clang" --target=x86_64-pc-windows-msvc -c caller.c -o caller.obj
 make_library() {
-	printf 'int value(void) { return %s; }\n' "$2" > provider.c
+	printf 'int %s(void) { return %s; }\n' "${3:-value}" "$2" > provider.c
 	"$clang" --target=x86_64-pc-windows-msvc -c provider.c -o provider.obj
 	"$llvm_bin/llvm-ar" rcs "$1" provider.obj
 }
@@ -27,6 +27,7 @@ make_library 'sdk path/chosen.lib' 73
 make_library 'sdk path/fallback.lib' 74
 make_library explicit.lib 75
 make_library env/chosen.lib 76
+make_library alternate.lib 77 backup_value
 cat > plugin.c <<'C'
 const char RegisterPlugin[] = "Meh Windows plugin registration";
 C
@@ -55,6 +56,14 @@ if grep -aqF 'Meh Windows plugin registration' no-registration.exe; then exit 1;
 grep -aqF 'Meh Windows plugin registration' registered.exe
 if link --default-library plugin --include registerPlugin -o bad-symbol.exe > bad-symbol.log 2>&1; then exit 1; fi
 grep -Fq 'undefined included symbol: registerPlugin' bad-symbol.log
+link --no-default-libraries --alternate-name value=redirect --alternate-name redirect=backup_value alternate.lib -o alternate.exe
+link --no-default-libraries --alternate-name value=backup_value explicit.lib alternate.lib -o strong.exe
+if link --alternate-name value= -o malformed-alternate.exe > malformed-alternate.log 2>&1; then exit 1; fi
+grep -Fq 'invalid ALTERNATENAME directive' malformed-alternate.log
+printf '#pragma comment(linker, "/alternatename:value=other")\n' > conflict.c
+"$clang" --target=x86_64-pc-windows-msvc -c conflict.c -o conflict.obj
+if link --alternate-name value=backup_value conflict.obj -o conflict.exe > conflict.log 2>&1; then exit 1; fi
+grep -Fq 'conflicting alternates for value' conflict.log
 
 printf 'fn main() int64 { ret 0 }\n' > project/main.meh
 project() {
@@ -98,9 +107,18 @@ if grep -aqF 'Meh Windows plugin registration' project-registered.exe; then exit
 project '/DEFAULTLIB:plugin /INCLUDE:'
 if build_project project-invalid > project-invalid.log 2>&1; then exit 1; fi
 grep -Fq 'missing Windows linker argument after /INCLUDE:' project-invalid.log
+project '/NODEFAULTLIB -alternatename:value=redirect /ALTERNATENAME:redirect=backup_value ../alternate.lib'
+build_project project-alternate
+build_project project-alternate > alternate-warm.log 2>&1
+grep -Fq 'up to date (cached)' alternate-warm.log
+cp project-alternate.exe project-fallback.exe
+project '/NODEFAULTLIB ../alternate.lib'
+if build_project project-alternate > removed-alternate.log 2>&1; then exit 1; fi
+grep -Fq 'undefined or discarded symbol value' removed-alternate.log
+cmp project-fallback.exe project-alternate.exe
 
 if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
-	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75'; do
+	for pair in 'default 73' 'excluded 74' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75' 'project-fallback 77'; do
 		set -- $pair
 		rc=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?

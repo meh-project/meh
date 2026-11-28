@@ -318,6 +318,9 @@ or `/WHOLEARCHIVE` for all explicitly supplied archives. The standalone
 linker takes `--whole-archive-library library` or `--whole-archive`.
 Use `/INCLUDE:symbol` to require an exact COFF symbol and load its archive
 member if needed. The standalone linker takes `--include symbol`.
+Use `/ALTERNATENAME:name=fallback` to resolve a symbol through a fallback
+after searching for a definition of the original name. The standalone
+linker takes `--alternate-name name=fallback`.
 Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
 to name a library searched before object-file defaults, and
 `/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit
