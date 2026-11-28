@@ -327,6 +327,12 @@ closes them. An explicit mapping can use a close-on-exec source. The startup
 descriptor block supports slots 0 through 7280, with the receiving C runtime
 free to enforce a smaller descriptor table.
 
+On Windows, socket descriptors support `os.Dup`, `os.DupTo` and
+`os.SetNonBlocking`. Aliases share the socket's blocking mode and can be
+closed independently. Newly accepted connections start in blocking mode.
+Socket aliases stay in the parent process. Explicit child mappings of
+socket descriptors return an error.
+
 On Windows, `SpawnConfiguredGroup` with group zero creates a console process
 group. `ProcessGroup` reports the group for leaders created by the runtime
 until they are reaped. `SignalGroup` delivers `SIGBREAK` to members sharing

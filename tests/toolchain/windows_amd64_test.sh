@@ -518,13 +518,13 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	writer = rawLoad64(scratch, 8)
 	data = scratch + 32
 	if windowsDescriptorCloseExec(reader, false, false) != 1 or windowsDescriptorCloseExec(writer, false, false) != 1 { ret 91 }
-	if windowsDescriptorPipeMode(reader, false, false) != 0 { ret 92 }
+	if windowsDescriptorNonBlockingMode(reader, false, false) != 0 { ret 92 }
 	copyReader = windowsDescriptorDuplicate(reader, 81)
 	if copyReader < 81 { ret 130 }
-	if windowsDescriptorPipeMode(reader, true, true) < 0 { ret 131 }
-	if (windowsDescriptorPipeMode(copyReader, false, false) & 1) != 1 { ret 132 }
+	if windowsDescriptorNonBlockingMode(reader, true, true) < 0 { ret 131 }
+	if (windowsDescriptorNonBlockingMode(copyReader, false, false) & 1) != 1 { ret 132 }
 	if windowsDescriptorRead(copyReader, data, 1) != -11 { ret 133 }
-	if windowsDescriptorPipeMode(copyReader, true, false) < 0 or windowsDescriptorPipeMode(reader, false, false) != 0 { ret 134 }
+	if windowsDescriptorNonBlockingMode(copyReader, true, false) < 0 or windowsDescriptorNonBlockingMode(reader, false, false) != 0 { ret 134 }
 	if windowsDescriptorClose(copyReader) != 0 { ret 135 }
 	saved = windowsDescriptorDuplicate(1, 80)
 	if saved < 80 or windowsDescriptorDuplicateTo(writer, 1) != 0 { ret 93 }
@@ -532,7 +532,7 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	rawStore8(data, 0, 93)
 	if runtimeWriteRaw(1, data, 1) != 1 { ret 95 }
 	if windowsDescriptorDuplicateTo(saved, 1) != 0 or windowsDescriptorClose(saved) != 0 { ret 96 }
-	if windowsDescriptorPipeMode(reader, true, true) < 0 { ret 136 }
+	if windowsDescriptorNonBlockingMode(reader, true, true) < 0 { ret 136 }
 	rawStore8(data, 0, 0)
 	if windowsDescriptorRead(reader, data, 1) != 1 or rawLoad8(data, 0) != 93 { ret 97 }
 	if windowsDescriptorRead(reader, data, 1) != 0 or windowsDescriptorClose(reader) != 0 { ret 98 }
@@ -660,12 +660,19 @@ grep -Fq 'Symbol: Process32FirstW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: ProcessIdToSessionId' "$work/file-metadata.txt"
 grep -Fq 'Symbol: OpenProcess' "$work/file-metadata.txt"
 grep -Fq 'Symbol: WSAPoll' "$work/file-metadata.txt"
+grep -Fq 'Symbol: ioctlsocket' "$work/file-metadata.txt"
 grep -Fq 'Symbol: NtQueryInformationFile' "$work/file-metadata.txt"
 grep -Fq 'Symbol: CreateSymbolicLinkW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: DeviceIoControl' "$work/file-metadata.txt"
 grep -Fq 'Symbol: GetTempPathW' "$work/file-metadata.txt"
 grep -Fq 'Symbol: SetConsoleCtrlHandler' "$work/file-metadata.txt"
 (cd "$work/file-metadata" && run_windows "$work/file-metadata.exe")
+
+mkdir "$work/socket-descriptors"
+cp "$root/tests/toolchain/fixtures/windows_socket_descriptors.meh" "$work/socket-descriptors/main.meh"
+"$compiler" build "$work/socket-descriptors/main.meh" --stdlib "$stdlib" --target windows/amd64 \
+	--runtime full --static-runtime --static-stdlib -o "$work/socket-descriptors/probe.exe"
+run_windows "$work/socket-descriptors/probe.exe"
 
 mkdir "$work/inherited-descriptors"
 cp "$root/tests/toolchain/fixtures/windows_process/inherited.meh" "$work/inherited-descriptors/main.meh"

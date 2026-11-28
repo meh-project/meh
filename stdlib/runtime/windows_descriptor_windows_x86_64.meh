@@ -15,13 +15,16 @@ const windowsDescriptorHandleOffset:int64 = 16
 const windowsDescriptorRefsOffset:int64 = 24
 const windowsDescriptorCloseExecOffset:int64 = 32
 const windowsDescriptorKindOffset:int64 = 40
-const windowsDescriptorConsoleOffset:int64 = 48
+const windowsDescriptorContextOffset:int64 = 48
 const windowsDescriptorFileTypeOffset:int64 = 56
 const windowsDescriptorFileKind:int64 = 0
 const windowsDescriptorSocketKind:int64 = 1
 const windowsDescriptorDeviceType:uint32 = 2
 const windowsDescriptorPipeType:uint32 = 3
 const windowsDescriptorBytes:uint64 = 64
+const windowsSocketStateRefs:int64 = 0
+const windowsSocketStateMode:int64 = 8
+const windowsSocketStateScratch:uint64 = 12
 
 fn windowsDescriptorLink(table:uint64, fd:int64) uint64
 {
@@ -34,7 +37,7 @@ fn windowsDescriptorLink(table:uint64, fd:int64) uint64
 	}
 }
 
-fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:bool, kind:int64, console:uint64, fileType:uint32)
+fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:bool, kind:int64, context:uint64, fileType:uint32)
 {
 	entry = rawAlloc(windowsDescriptorBytes)
 	rawStorePtr(entry, 0, rawLoadPtr(link, 0))
@@ -46,10 +49,24 @@ fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:boo
 	rawStore64(entry, windowsDescriptorCloseExecOffset, flag)
 	rawStore64(entry, windowsDescriptorKindOffset, kind)
 	rawStore32(entry, windowsDescriptorFileTypeOffset, int32(fileType))
-	if fileType == windowsDescriptorDeviceType and console == uint64(0) { console = windowsConsoleInputOpen(handle) }
-	if console != uint64(0)
-	{ rawStore64(console, windowsConsoleInputRefs, rawLoad64(console, windowsConsoleInputRefs) + 1) }
-	rawStorePtr(entry, windowsDescriptorConsoleOffset, console)
+	if kind == windowsDescriptorSocketKind
+	{
+		// Entries share ownership and blocking mode of one native SOCKET.
+		if context == uint64(0)
+		{
+			context = rawAlloc(16)
+			rawStore64(context, windowsSocketStateRefs, 0)
+			rawStore32(context, windowsSocketStateMode, 0)
+		}
+		rawStore64(context, windowsSocketStateRefs, rawLoad64(context, windowsSocketStateRefs) + 1)
+	}
+	else
+	{
+		if fileType == windowsDescriptorDeviceType and context == uint64(0) { context = windowsConsoleInputOpen(handle) }
+		if context != uint64(0)
+		{ rawStore64(context, windowsConsoleInputRefs, rawLoad64(context, windowsConsoleInputRefs) + 1) }
+	}
+	rawStorePtr(entry, windowsDescriptorContextOffset, context)
 	rawStorePtr(link, 0, entry)
 }
 
@@ -111,7 +128,7 @@ fn windowsDescriptorInstall(handle:uint64) int64
 	ret windowsDescriptorInstallKind(handle, 3, true, windowsDescriptorFileKind, 0, GetFileType(handle) & 0xff)
 }
 
-fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, kind:int64, console:uint64, fileType:uint32) int64
+fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, kind:int64, context:uint64, fileType:uint32) int64
 {
 	if handle == uint64(0) or handle == WindowsInvalidFileHandle { ret -9 }
 	if minFd < 0 or minFd > 2147483647 { ret -22 }
@@ -132,13 +149,13 @@ fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, ki
 		meh_sched_queue_unlock(table)
 		ret -24
 	}
-	if fd <= 2 and SetStdHandle(windowsStandardKind(fd), handle) == 0
+	if fd <= 2 and !windowsDescriptorSetStandard(fd, handle, kind)
 	{
 		code = GetLastError()
 		meh_sched_queue_unlock(table)
 		ret -windowsFileErrno(code)
 	}
-	windowsDescriptorInsert(link, fd, handle, closeOnExec, kind, console, fileType)
+	windowsDescriptorInsert(link, fd, handle, closeOnExec, kind, context, fileType)
 	meh_sched_queue_unlock(table)
 	ret fd
 }
@@ -170,9 +187,22 @@ fn windowsDescriptorIsSocket(entry:uint64) bool
 	ret rawLoad64(entry, windowsDescriptorKindOffset) == windowsDescriptorSocketKind
 }
 
+fn windowsDescriptorContext(entry:uint64) uint64
+{
+	ret rawLoadPtr(entry, windowsDescriptorContextOffset)
+}
+
 fn windowsDescriptorConsole(entry:uint64) uint64
 {
-	ret rawLoadPtr(entry, windowsDescriptorConsoleOffset)
+	if windowsDescriptorIsSocket(entry) { ret 0 }
+	ret windowsDescriptorContext(entry)
+}
+
+fn windowsDescriptorSetStandard(fd:int64, handle:uint64, kind:int64) bool
+{
+	// A local socket descriptor cannot be used as a Win32 standard handle.
+	if kind == windowsDescriptorSocketKind { handle = 0 }
+	ret SetStdHandle(windowsStandardKind(fd), handle) != 0
 }
 
 fn windowsDescriptorFileType(entry:uint64) uint32
@@ -186,20 +216,26 @@ fn windowsDescriptorRelease(entry:uint64) int64
 	meh_sched_queue_lock(table)
 	left = rawLoad64(entry, windowsDescriptorRefsOffset) - 1
 	rawStore64(entry, windowsDescriptorRefsOffset, left)
-	console = windowsDescriptorConsole(entry)
-	consoleLeft:int64 = -1
-	if left == 0 and console != uint64(0)
+	socket = windowsDescriptorIsSocket(entry)
+	context = windowsDescriptorContext(entry)
+	contextLeft:int64 = -1
+	if left == 0 and context != uint64(0)
 	{
-		consoleLeft = rawLoad64(console, windowsConsoleInputRefs) - 1
-		rawStore64(console, windowsConsoleInputRefs, consoleLeft)
+		offset = windowsConsoleInputRefs
+		if socket { offset = windowsSocketStateRefs }
+		contextLeft = rawLoad64(context, offset) - 1
+		rawStore64(context, offset, contextLeft)
 	}
 	meh_sched_queue_unlock(table)
 	if left != 0 { ret 0 }
 	handle = windowsDescriptorHandle(entry)
 	result:int64 = 0
-	if windowsDescriptorIsSocket(entry) { result = windowsSocketResult(closesocket(handle)) }
+	if socket
+	{
+		if contextLeft == 0 { result = windowsSocketResult(closesocket(handle)) }
+	}
 	else if CloseHandle(handle) == 0 { result = -windowsFileErrno(GetLastError()) }
-	if consoleLeft == 0 { rawFree(console) }
+	if contextLeft == 0 { rawFree(context) }
 	rawFree(entry)
 	ret result
 }

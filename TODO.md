@@ -15,8 +15,7 @@ ARM64.
 
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
-- Extend Windows socket support with duplication and nonblocking I/O.
-  Verify Unix-domain sockets.
+- Verify Windows Unix-domain sockets.
 - Add file watching, CPU sampling and release packaging.
 - Capture C/C++ headers for Windows build-cache reuse.
 
