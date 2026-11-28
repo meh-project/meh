@@ -97,7 +97,7 @@ fn targets()
 MEHK
 	build_host() {
 		"$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none \
-			--cc "$clang" --sysroot "$work/sdk" -o compiled.exe
+			--cc "$clang" --sysroot "$work/sdk" -o "${1:-compiled.exe}"
 	}
 	library="api/host plugin.lib"
 	build_host > cold.log 2>&1 || { cat cold.log; exit 1; }
@@ -140,4 +140,12 @@ MEHK
 	if build_host > collision.log 2>&1; then exit 1; fi
 	grep -Fq '/IMPLIB conflicts with another build output' collision.log
 	cmp saved.exe compiled.exe
+
+	sed 's@/IMPLIB:compiled.exe@/IMPLIB:api/host plugin.lib@' mehkfile > plan
+	mv plan mehkfile
+	cp saved.lib "$library"
+	ln -s "$PWD" "$work/project-alias"
+	printf '\n__declspec(dllexport) int extra_hook(void) { return 1; }\n' >> host.c
+	build_host "$work/project-alias/compiled.exe" > alias.log 2>&1 || { cat alias.log; exit 1; }
+	"$readobj" --file-headers "$library" | grep -Fq 'Symbol: extra_hook'
 )
