@@ -315,7 +315,8 @@ Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
 from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
-`EXACT_MATCH`.
+`EXACT_MATCH`. MinGW unwind sections with implicit COMDAT associations
+follow the selected function.
 
 When a foreign object declares a function or data symbol as `dllimport`
 and its definition is already part of the same image, the linker resolves
