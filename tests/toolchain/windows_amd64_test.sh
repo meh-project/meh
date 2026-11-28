@@ -473,12 +473,20 @@ fn fixtureDescriptorFree(address:uint64) { _ = coroMemRelease(address, windowsDe
 	data = scratch + 32
 	if windowsDescriptorCloseExec(reader, false, false) != 1 or windowsDescriptorCloseExec(writer, false, false) != 1 { ret 91 }
 	if windowsDescriptorPipeMode(reader, false, false) != 0 { ret 92 }
+	copyReader = windowsDescriptorDuplicate(reader, 81)
+	if copyReader < 81 { ret 130 }
+	if windowsDescriptorPipeMode(reader, true, true) < 0 { ret 131 }
+	if (windowsDescriptorPipeMode(copyReader, false, false) & 1) != 1 { ret 132 }
+	if windowsDescriptorRead(copyReader, data, 1) != -11 { ret 133 }
+	if windowsDescriptorPipeMode(copyReader, true, false) < 0 or windowsDescriptorPipeMode(reader, false, false) != 0 { ret 134 }
+	if windowsDescriptorClose(copyReader) != 0 { ret 135 }
 	saved = windowsDescriptorDuplicate(1, 80)
 	if saved < 80 or windowsDescriptorDuplicateTo(writer, 1) != 0 { ret 93 }
 	if windowsDescriptorClose(writer) != 0 { ret 94 }
 	rawStore8(data, 0, 93)
 	if runtimeWriteRaw(1, data, 1) != 1 { ret 95 }
 	if windowsDescriptorDuplicateTo(saved, 1) != 0 or windowsDescriptorClose(saved) != 0 { ret 96 }
+	if windowsDescriptorPipeMode(reader, true, true) < 0 { ret 136 }
 	rawStore8(data, 0, 0)
 	if windowsDescriptorRead(reader, data, 1) != 1 or rawLoad8(data, 0) != 93 { ret 97 }
 	if windowsDescriptorRead(reader, data, 1) != 0 or windowsDescriptorClose(reader) != 0 { ret 98 }
@@ -757,6 +765,9 @@ fn main() int64
 	if text != "shared runtime" { ret 2 }
 	if !binary.Equal(strbytes(text), strbytes("shared runtime")) { ret 3 }
 	if math.Sqrt(81.0) != 9.0 { ret 4 }
+	result, e = os.Run(["cmd.exe", "/d", "/c", "echo", "shared"])
+	if e != nil or len(result) != 3 { ret 5 }
+	if strings.Trim(result[0]) != "shared" or result[1] != "" or result[2] != "0" { ret 6 }
 	ret 73
 }
 MEH
