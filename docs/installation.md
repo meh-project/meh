@@ -305,6 +305,12 @@ uses the Win32 `DllMain` signature.
 Use `/RELEASE` in the Windows target's `LinkFlags` or a COFF directive
 to write a PE image checksum. Standalone links can use `mld --pe --checksum`.
 
+Set the executable's default stack reservation and optional commit size with
+`/STACK:reserve[,commit]` in project `LinkFlags` or a COFF directive.
+Standalone links can use `mld --pe --stack reserve[,commit]`. COFF settings
+override the requested values and `STACKSIZE` in a module-definition file
+takes precedence for each value it supplies.
+
 For a DLL with an export list in a module-definition file, use
 `mld --pe --dll --def exports.def` or include the `.def` path in the Meh
 shared library's `LinkFlags`. The file supports an optional `LIBRARY`

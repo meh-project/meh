@@ -79,7 +79,7 @@ fn targets()
 	p = mehk.Project("win/image-options")
 	probe = p.Binary("probe")
 	probe.Source("main.meh")
-	probe.LinkFlags("release", "executable.def /ReLeAsE")
+	probe.LinkFlags("release", "executable.def /ReLeAsE /StAcK:0x200000,0x6000")
 	mehk.AddProject(p)
 }
 MEHK
@@ -89,7 +89,7 @@ MEHK
 )
 "$readobj" --file-headers probe.exe > exe.txt
 for field in 'ImageBase: 0x140050000' 'MajorImageVersion: 6' 'MinorImageVersion: 0' \
-	'SizeOfStackReserve: 4194304' 'SizeOfStackCommit: 4096' \
+	'SizeOfStackReserve: 4194304' 'SizeOfStackCommit: 24576' \
 	'SizeOfHeapReserve: 5242880' 'SizeOfHeapCommit: 20480'
 do
 	grep -Fq "$field" exe.txt
@@ -110,6 +110,48 @@ test ! -e invalid.dll
 if "$mld" --pe --dll -o overflow.dll addresses.obj > overflow.log 2>&1; then exit 1; fi
 grep -Fq '32-bit VA relocation cannot represent the image address' overflow.log
 test ! -e overflow.dll
+
+mkdir stack
+(
+	cd stack
+	llvm_bin=$(dirname "$readobj")
+	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n GetCurrentThreadStackLimits\n' > kernel.def
+	"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
+	cat > entry.c <<'C'
+void ExitProcess(unsigned);
+void GetCurrentThreadStackLimits(unsigned long long *, unsigned long long *);
+void entry(void)
+{
+	unsigned long long low, high;
+	GetCurrentThreadStackLimits(&low, &high);
+	ExitProcess(high > low && high - low >= 0x500000 ? 73 : 1);
+}
+C
+	printf '#pragma comment(linker, "/stack:0x300000")\n' > reserve.c
+	printf '#pragma comment(linker, "/stack:0x500000,0x7000")\n' > both.c
+	for source in entry reserve both; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$source.c" -o "$source.obj"
+	done
+	"$mld" --pe --entry entry --stack 0x200000,0x6000 -o reserve.exe entry.obj kernel.lib reserve.obj
+	"$mld" --pe --entry entry --stack 2097152,24576 -o both.exe entry.obj kernel.lib both.obj
+	"$readobj" --file-headers reserve.exe > reserve.txt
+	"$readobj" --file-headers both.exe > both.txt
+	grep -Fxq '  SizeOfStackReserve: 3145728' reserve.txt
+	grep -Fxq '  SizeOfStackCommit: 24576' reserve.txt
+	grep -Fxq '  SizeOfStackReserve: 5242880' both.txt
+	grep -Fxq '  SizeOfStackCommit: 28672' both.txt
+	if "$mld" --pe --entry entry --stack '0x200000,' -o invalid.exe entry.obj kernel.lib > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid STACK commit size' invalid.log
+	test ! -e invalid.exe
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/both.exe" || result=$?
+		test "$result" -eq 73
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/reserve.exe" || result=$?
+		test "$result" -eq 1
+	fi
+)
 
 mkdir -p checksum/option checksum/directive
 cd checksum
