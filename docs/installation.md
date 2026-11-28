@@ -317,6 +317,10 @@ from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
 
+When a foreign object declares a function or data symbol as `dllimport`
+and its definition is already part of the same image, the linker resolves
+the import through a relocatable local pointer.
+
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or
 `/EXPORT:` in the project's link flags. Add `/IMPLIB:path.lib` to an

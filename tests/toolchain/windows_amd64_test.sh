@@ -1639,6 +1639,7 @@ if [ -n "$mld" ]; then
 	sh "$root/tests/toolchain/windows_exe_exports_test.sh" "$compiler" "$stdlib" "$mld" "$work/exe-exports" "$clang"
 	sh "$root/tests/toolchain/windows_image_options_test.sh" "$compiler" "$stdlib" "$mld" "$work/image-options" "$clang"
 	sh "$root/tests/toolchain/windows_long_import_test.sh" "$compiler" "$stdlib" "$mld" "$work/long-imports" "$clang"
+	sh "$root/tests/toolchain/windows_local_import_test.sh" "$compiler" "$stdlib" "$mld" "$work/local-imports" "$clang"
 	sh "$root/tests/toolchain/windows_subsystem_test.sh" "$compiler" "$stdlib" "$mld" "$work/subsystem" "$clang"
 	sh "$root/tests/toolchain/windows_entry_test.sh" "$compiler" "$stdlib" "$mld" "$work/entry" "$clang"
 	llvm_bin=$(dirname "$readobj")
