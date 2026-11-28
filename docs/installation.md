@@ -331,7 +331,11 @@ public symbol to an ordinal-only export.
 
 MinGW AMD64 objects can also use their standard `.refptr` cells to
 access imported data. The linker can bind a zero-addend pointer cell
-from either an import library or a DLL.
+from either an import library or a DLL. Other direct references to imported
+data can use a MinGW v2 pseudo relocation table when linked startup code
+supplies and calls `_pei386_runtime_relocator`. The runtime must apply the
+table before accessing the pointers. A 32-bit relocation remains subject
+to the address range of that operand after the DLL is loaded.
 
 Windows executables can export functions and data for DLL plugins. Declare
 them with `EXPORT` directives, a `NAME` module definition with `EXPORTS`, or

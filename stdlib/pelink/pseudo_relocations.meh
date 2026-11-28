@@ -1,0 +1,127 @@
+@mod pelink
+@inc object
+@inc strings
+
+const pseudoStart:string = "__RUNTIME_PSEUDO_RELOC_LIST__"
+const pseudoEnd:string = "__RUNTIME_PSEUDO_RELOC_LIST_END__"
+const pseudoRelocator:string = "_pei386_runtime_relocator"
+const imageBaseSymbol:string = "__ImageBase"
+
+class pseudoRelocation
+{
+	slot:location
+	place:location
+	offset:int64
+	bits:int64
+}
+
+class pseudoRelocationTable
+{
+	at:location
+	rows:[]pseudoRelocation
+
+	fn write()
+	{
+		data = self.at.section.data
+		offset = self.at.offset
+		put(data, offset + 8, 4, 1)
+		for index, row = self.rows
+		{
+			record = offset + (index + 1) * 12
+			put(data, record, 4, row.slot.rva())
+			put(data, record + 4, 4, row.place.rva() + row.offset)
+			put(data, record + 8, 4, row.bits)
+		}
+	}
+}
+
+fn pseudoBits(kind:int64) int64
+{
+	if kind == object.COFFAddr64 { ret 64 }
+	if kind == object.COFFAddr32 or (kind >= object.COFFRel32 and kind <= object.COFFRel32 + 5) { ret 32 }
+	ret 0
+}
+
+extend class linkState
+{
+	fn wantsPseudoTable() bool
+	{
+		ret self.needed[pseudoStart] and self.needed[pseudoEnd] and self.globals[pseudoRelocator] != nil and
+			self.globals[pseudoStart] == nil and self.globals[pseudoEnd] == nil
+	}
+
+	fn requestPseudoImports() bool
+	{
+		if !self.wantsPseudoTable() { ret false }
+		added = false
+		for name = self.requests
+		{
+			if name == pseudoStart or name == pseudoEnd or name == imageBaseSymbol or self.hasDefinition(name) or
+				self.alternates[name] != "" or strings.HasPrefix(name, "__imp_") { continue }
+			slot = "__imp_" + name
+			if self.needed[slot] { continue }
+			self.require(slot); added = true
+		}
+		ret added
+	}
+
+	fn pseudoImport(input:linkObject, section:object.COFFSection, reloc:object.COFFRelocation) location
+	{
+		if (section.flags & 0x02000000) != 0 or pseudoBits(reloc.kind) == 0 { ret nil }
+		symbol = input.object.symbols[reloc.symbol]
+		if symbol.storage != object.COFFExternal or symbol.section != 0 or symbol.value != 0 { ret nil }
+		name = "__imp_" + symbol.name
+		imported = self.imports[name]
+		if imported == nil or imported.code or self.globals[name] != nil { ret nil }
+		ret imported.iat
+	}
+
+	fn defineSynthetic(name:string, section:imageSection, offset:int64)
+	{
+		d = new definition
+		d.address = new location(section, offset)
+		self.globals[name] = d
+	}
+
+	fn planPseudoRelocations() pseudoRelocationTable, error
+	{
+		// The mapped PE headers have RVA zero. Treat this as an image
+		// address so absolute references to it receive a base relocation.
+		if self.needed[imageBaseSymbol] and self.globals[imageBaseSymbol] == nil
+		{ self.defineSynthetic(imageBaseSymbol, new imageSection("", object.COFFRead), 0) }
+		if !self.wantsPseudoTable() { ret nil, nil }
+		relocator = self.resolve(pseudoRelocator)
+		if relocator == nil or relocator.section == nil or (relocator.section.flags & object.COFFExecute) == 0
+		{ ret nil, linkError("MinGW pseudo relocator is not executable") }
+		table = new pseudoRelocationTable
+		table.rows = new([]pseudoRelocation)
+		for input = self.objects
+		{
+			for index, source = input.object.sections
+			{
+				place = input.sections[index]
+				if input.discarded[index] or place == nil { continue }
+				for reloc = source.relocations
+				{
+					slot = self.pseudoImport(input, source, reloc)
+					if slot == nil or self.relocationTarget(input, reloc.symbol) != nil { continue }
+					if len(table.rows) >= maxImage / 12 - 1 { ret nil, linkError("MinGW pseudo relocation table exceeds image limit") }
+					row = new pseudoRelocation
+					row.place = place; row.offset = reloc.offset; row.slot = slot; row.bits = pseudoBits(reloc.kind)
+					append(table.rows, row)
+				}
+			}
+		}
+		section = self.section(".rdata", object.COFFRead | object.COFFInitialised)
+		start = align(section.size, 4)
+		size = start + (len(table.rows) + 1) * 12
+		if size > maxImage { ret nil, linkError("MinGW pseudo relocation table exceeds image limit") }
+		for len(section.data) < size { append(section.data, byte(0)) }
+		section.size = size
+		if section.alignment < 4 { section.alignment = 4 }
+		table.at = new location(section, start)
+		self.defineSynthetic(pseudoStart, section, start)
+		self.defineSynthetic(pseudoEnd, section, size)
+		ret table, nil
+	}
+}
