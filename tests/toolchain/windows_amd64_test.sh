@@ -721,11 +721,16 @@ run_windows "$work/hosted-recursive.exe"
 mkdir "$work/assembler"
 cat > "$work/assembler/main.meh" <<'MEH'
 @inc nativeasm
+@inc os
 
 fn main() int64
 {
 	data, failure = nativeasm.AssembleARM64("fixture.s", ".text\n.globl fixture\nfixture:\nret\n", false, 0)
 	if failure != nil or len(data) == 0 { ret 1 }
+	directory, failure = os.Realpath(".")
+	if failure != nil or !os.IsAbs(directory) or !os.Isdir(directory) { ret 2 }
+	same, failure = os.Realpath(os.ToSlash(directory))
+	if failure != nil or same != directory { ret 3 }
 	ret 73
 }
 MEH
