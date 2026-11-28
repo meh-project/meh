@@ -15,6 +15,7 @@ ARM64, and Windows on AMD64.
 
 - Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
   support for foreign inputs.
+- Read raw Windows `.res` files and merge independent resource trees at link time.
 - Verify Windows Unix-domain sockets.
 - Add Windows CPU sampling.
 

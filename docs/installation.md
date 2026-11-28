@@ -291,6 +291,12 @@ from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
 
+To embed Windows resources in an executable or DLL, link a COFF resource
+object produced by `cvtres` or `llvm-cvtres`. Combine the resource files in
+one converter invocation and pass the resulting object to `mld --pe` or
+include its path in the Meh target's `LinkFlags`. A separate resource-only
+DLL can be linked with `mld --pe --dll` using just the resource object.
+
 For declarative Windows DLL targets, `mehc package` and `mehc install`
 put the DLL and its import library together in `bin` and put the
 generated C header in `lib`. A Meh client can use `@dynlib` with the

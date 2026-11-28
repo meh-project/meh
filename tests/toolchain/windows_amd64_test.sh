@@ -1585,6 +1585,65 @@ grep -Fq ' -c ' "$work/mixed-wrapper.log"
 if grep -Fq ' -E ' "$work/mixed-wrapper.log"; then exit 1; fi
 
 if [ -n "$mld" ]; then
+	llvm_bin=$(dirname "$readobj")
+	resource_dir="$work/resources"
+	mkdir "$resource_dir"
+	(
+		cd "$resource_dir"
+		printf 'resource bytes' > payload.bin
+		: > empty.bin
+		printf 'LANGUAGE 9, 1\n73 RCDATA "payload.bin"\n' > payload.rc
+		printf 'LANGUAGE 9, 1\n74 RCDATA "empty.bin"\n' > empty.rc
+		for resource in payload empty; do
+			"$llvm_bin/llvm-rc" /fo "$resource.res" "$resource.rc"
+			"$llvm_bin/llvm-cvtres" /machine:x64 "/out:$resource.obj" "$resource.res"
+		done
+		"$mld" --pe --dll -o resources.dll payload.obj
+		"$mld" --pe --dll -o empty.dll empty.obj
+		"$readobj" --coff-resources resources.dll > resources.txt
+		grep -Fq 'Name: (ID 73)' resources.txt
+		grep -Fq 'resource bytes' resources.txt
+		"$readobj" --coff-resources empty.dll > empty.txt
+		grep -Fq 'Name: (ID 74)' empty.txt
+		grep -Fq 'DataSize: 0' empty.txt
+		if "$mld" --pe --dll -o ambiguous.dll payload.obj empty.obj > ambiguous.log 2>&1; then
+			printf 'PE link accepted separate preconverted resource trees\n' >&2
+			exit 1
+		fi
+		grep -Fq 'multiple resource objects' ambiguous.log
+		cat > winapi.def <<'DEF'
+LIBRARY KERNEL32.dll
+EXPORTS
+	GetModuleHandleA
+	LoadLibraryExA
+	FindResourceA
+	SizeofResource
+	LoadResource
+	LockResource
+	FreeLibrary
+DEF
+		"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d winapi.def -l resource_winapi.lib
+		cp "$root/tests/toolchain/fixtures/windows_resources.c" probe.c
+		cat > main.meh <<'MEH'
+@link windows resource_winapi
+@impl c read_resources "probe.c"
+extern fn read_resources() int32
+fn main() int64 { ret int64(read_resources()) }
+MEH
+		cat > mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/resources")
+	app = p.Binary("probe")
+	app.Source("main.meh")
+	app.LinkFlags("release", "payload.obj")
+	mehk.AddProject(p)
+}
+MEHK
+		build . --cc "$clang" --sysroot "$work/sdk" -o "$resource_dir/probe.exe"
+		run_windows "$resource_dir/probe.exe"
+	)
 	mkdir -p "$work/defaultlib/sdk/lib" "$work/defaultlib/client" "$work/defaultlib/standalone"
 	cat > "$work/defaultlib/client/client.c" <<'C'
 #pragma comment(linker, "/defaultlib:\"VENDOR CORE\"")
