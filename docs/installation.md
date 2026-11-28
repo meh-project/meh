@@ -304,6 +304,11 @@ from COFF objects and supports forwarded exports. It keeps private COMDAT
 groups local to their input object and compares raw section bytes for
 `EXACT_MATCH`.
 
+COFF `MANIFESTDEPENDENCY` directives embed side-by-side assembly dependencies
+in a manifest resource. Executables use resource ID 1 and DLLs use ID 2.
+Repeated identities are emitted once. A supplied manifest for the same
+resource ID conflicts with generation.
+
 To select a custom Win64 entry point in a Meh target, use
 `LinkFlags("release", "/ENTRY:entry_symbol")`. The selected entry point
 is responsible for any startup required by its code. A DLL entry point

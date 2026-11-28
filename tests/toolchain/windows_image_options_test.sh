@@ -129,6 +129,65 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	fi
 fi
 
+(
+	cd "$work"
+	mkdir -p manifest
+	cd manifest
+	llvm_bin=$(dirname "$readobj")
+	cat > dependency.c <<'C'
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(linker, "\"/manifestdependency:name='Microsoft.Windows.Common-Controls' type='win32' version='6.0.0.0' language='*' processorArchitecture='*' publicKeyToken='6595b64144ccf1df'\"")
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c dependency.c -o dependency.obj
+	printf '9 RCDATA { 42 }\n' > payload.rc
+	"$llvm_bin/llvm-rc" /fo payload.res payload.rc
+	printf 'LIBRARY manifest BASE=0x10000000\n' > manifest.def
+	"$mld" --pe --dll --export check_layout --def manifest.def -o manifest.dll ../addresses.obj dependency.obj payload.res
+	"$readobj" --coff-resources manifest.dll > dll.txt
+	grep -Fq 'Total Number of Resources: 2' dll.txt
+	grep -Fq 'Type: MANIFEST (ID 24)' dll.txt
+	grep -Fq 'Name: (ID 2)' dll.txt
+	grep -Fq 'Name: (ID 9)' dll.txt
+	test "$(grep -acF 'Microsoft.Windows.Common-Controls' manifest.dll)" -eq 1
+
+	printf 'LIBRARY KERNEL32.dll\nEXPORTS\n ExitProcess\n FindResourceA\n GetModuleHandleA\n' > kernel.def
+	"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d kernel.def -l kernel.lib
+	cat > entry.c <<'C'
+__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void *FindResourceA(void *, const char *, const char *);
+__declspec(dllimport) void *GetModuleHandleA(const char *);
+__declspec(dllimport) int check_layout(void);
+void entry(void)
+{
+	void *dll = GetModuleHandleA("manifest.dll");
+	ExitProcess(dll && FindResourceA(dll, (const char *)2, (const char *)24) &&
+		FindResourceA(0, (const char *)1, (const char *)24) ? check_layout() : 1);
+}
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c entry.c -o entry.obj
+	"$mld" --pe --entry entry -o manifest.exe entry.obj dependency.obj kernel.lib manifest.lib
+	"$readobj" --coff-resources manifest.exe > exe.txt
+	grep -Fq 'Type: MANIFEST (ID 24)' exe.txt
+	grep -Fq 'Name: (ID 1)' exe.txt
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		result=0
+		"$WINDOWS_AMD64_RUNNER" "$PWD/manifest.exe" || result=$?
+		test "$result" -eq 73
+	fi
+
+	printf '2 24 { 42 }\n' > conflict.rc
+	"$llvm_bin/llvm-rc" /fo conflict.res conflict.rc
+	if "$mld" --pe --dll -o rejected.dll dependency.obj conflict.res > conflict.log 2>&1; then exit 1; fi
+	grep -Fq 'MANIFESTDEPENDENCY conflicts with an explicit application manifest' conflict.log
+	cat > invalid.c <<'C'
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='<invalid>' version='6.0.0.0'\"")
+C
+	"$clang" --target=x86_64-pc-windows-msvc -c invalid.c -o invalid.obj
+	if "$mld" --pe --dll -o rejected.dll invalid.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'invalid MANIFESTDEPENDENCY assembly identity' invalid.log
+	test ! -e rejected.dll
+)
+
 mkdir "$work/aligncomm"
 (
 	cd "$work/aligncomm"
