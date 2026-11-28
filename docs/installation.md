@@ -342,7 +342,8 @@ Link a `.res` file directly to supply an authored manifest and its XML.
 Use `/LIBPATH:directory` to add a search directory, `/DEFAULTLIB:name`
 to name a library searched before object-file defaults, and
 `/NODEFAULTLIB[:name]` to suppress all or selected defaults. Explicit
-libraries retain priority.
+libraries retain priority. `/DISALLOWLIB:name` acts as a named
+`/NODEFAULTLIB` in project linker flags and COFF object directives.
 Default-library directives support quoted paths and both Windows path
 separators. Relative references use the library search directories, and
 cache replay confines qualified lookups to those directories.

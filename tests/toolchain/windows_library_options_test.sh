@@ -106,6 +106,10 @@ if grep -Fq 'up to date (cached)' replaced.log; then exit 1; fi
 if cmp -s project-default.exe project-saved.exe; then exit 1; fi
 project '/DEFAULTLIB:chosen /NODEFAULTLIB:Chosen.LIB'
 build_project project-excluded
+project '/DEFAULTLIB:chosen /DEFAULTLIB:fallback /DiSaLlOwLiB:Chosen.LIB'
+build_project project-disallow-option
+project '' disallow
+build_project project-disallow-object
 project '/NODEFAULTLIB /DEFAULTLIB:missing ../explicit.lib'
 build_project project-explicit
 project '/DEFAULTLIB:plugin -include:RegisterPlugin /INCLUDE:RegisterPlugin'
@@ -189,7 +193,7 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
 		test "$rc" -eq "$2"
 	done
-	for pair in 'default 73' 'excluded 74' 'disallow 74' 'disallow-explicit 73' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-explicit 75' 'project-fallback 77'; do
+	for pair in 'default 73' 'excluded 74' 'disallow 74' 'disallow-explicit 73' 'precedence 75' 'explicit 75' 'no-registration 74' 'registered 74' 'alternate 77' 'strong 75' 'project-saved 73' 'project-default 76' 'project-excluded 74' 'project-disallow-option 74' 'project-disallow-object 74' 'project-explicit 75' 'project-fallback 77'; do
 		set -- $pair
 		rc=0
 		"$WINDOWS_AMD64_RUNNER" "$work/$1.exe" || rc=$?
