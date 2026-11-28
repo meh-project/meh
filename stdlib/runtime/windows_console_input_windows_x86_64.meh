@@ -1,0 +1,90 @@
+@mod runtime
+
+extern fn ReadConsoleW(handle:uint64, data:uint64, count:uint32, read:uint64, control:uint64) int32
+
+// The descriptor table protects references. The first word locks the input
+// buffer, and Poll reads the pending byte count without taking that lock.
+const windowsConsoleInputRefs:int64 = 8
+const windowsConsoleInputAt:int64 = 16
+const windowsConsoleInputPending:uint64 = 20
+const windowsConsoleInputSurrogate:int64 = 24
+const windowsConsoleInputReadCount:uint64 = 28
+const windowsConsoleInputWide:uint64 = 32
+const windowsConsoleInputBatch:int64 = 64
+const windowsConsoleInputUTF8:int64 = 168
+const windowsConsoleInputUTF8Bytes:int32 = 195 // Three bytes per UTF-16 unit.
+const windowsConsoleInputBytes:uint64 = 368
+
+fn windowsConsoleInputOpen(handle:uint64) uint64
+{
+	if GetFileType(handle) != 2 { ret 0 }
+	state = rawAlloc(windowsConsoleInputBytes)
+	if GetNumberOfConsoleInputEvents(handle, state + windowsConsoleInputReadCount) == 0
+	{
+		rawFree(state)
+		ret 0
+	}
+	rawStore64(state, 0, 0) // Unlocked SRW lock.
+	rawStore64(state, windowsConsoleInputRefs, 0)
+	rawStore32(state, int64(windowsConsoleInputPending), 0)
+	rawStore32(state, windowsConsoleInputSurrogate, 0)
+	ret state
+}
+
+// Keep a high surrogate when it lands at the end of a native read.
+fn windowsConsoleInputFill(handle:uint64, state:uint64, requested:int64) int64
+{
+	if requested > windowsConsoleInputBatch { requested = windowsConsoleInputBatch }
+	wide = state + windowsConsoleInputWide
+	for
+	{
+		prefix:int64 = 0
+		saved = rawLoad32(state, windowsConsoleInputSurrogate)
+		if saved != 0
+		{
+			rawStore32(wide, 0, saved)
+			prefix = 1
+		}
+		if ReadConsoleW(handle, wide + uint64(prefix * 2), uint32(requested),
+			state + windowsConsoleInputReadCount, 0) == 0 { ret -windowsFileErrno(GetLastError()) }
+		read = rawLoad32(state, int64(windowsConsoleInputReadCount))
+		units = prefix + read
+		if units == 0 { ret 0 }
+		tail = rawLoad16(wide, (units - 1) * 2)
+		rawStore32(state, windowsConsoleInputSurrogate, 0)
+		if read != 0 and tail >= 0xd800 and tail <= 0xdbff
+		{
+			rawStore32(state, windowsConsoleInputSurrogate, int64(tail))
+			units -= 1
+		}
+		if units == 0 { continue }
+		bytes = WideCharToMultiByte(65001, 0, wide, int32(units),
+			state + uint64(windowsConsoleInputUTF8), windowsConsoleInputUTF8Bytes, 0, 0)
+		if bytes == 0 { ret -windowsFileErrno(GetLastError()) }
+		ret int64(bytes)
+	}
+	ret 0
+}
+
+// Aliases share the buffer so a short read can be continued on another fd.
+fn windowsConsoleInputRead(handle:uint64, state:uint64, destination:uint64, count:int64) int64
+{
+	meh_sched_queue_lock(state)
+	pending = int64(rawAtomicLoad32(state + windowsConsoleInputPending))
+	if pending == 0
+	{
+		pending = windowsConsoleInputFill(handle, state, count)
+		if pending <= 0 { meh_sched_queue_unlock(state); ret pending }
+		rawStore32(state, windowsConsoleInputAt, 0)
+		_ = rawAtomicAdd32(state + windowsConsoleInputPending, pending)
+	}
+	n = count
+	if n > pending { n = pending }
+	at = rawLoad32(state, windowsConsoleInputAt)
+	for i:int64 = 0; i < n; i += 1
+	{ rawStore8(destination, i, rawLoad8(state, windowsConsoleInputUTF8 + at + i)) }
+	rawStore32(state, windowsConsoleInputAt, at + n)
+	_ = rawAtomicAdd32(state + windowsConsoleInputPending, -n)
+	meh_sched_queue_unlock(state)
+	ret n
+}

@@ -15,9 +15,10 @@ const windowsDescriptorHandleOffset:int64 = 16
 const windowsDescriptorRefsOffset:int64 = 24
 const windowsDescriptorCloseExecOffset:int64 = 32
 const windowsDescriptorKindOffset:int64 = 40
+const windowsDescriptorConsoleOffset:int64 = 48
 const windowsDescriptorFileKind:int64 = 0
 const windowsDescriptorSocketKind:int64 = 1
-const windowsDescriptorBytes:uint64 = 48
+const windowsDescriptorBytes:uint64 = 56
 
 fn windowsDescriptorLink(table:uint64, fd:int64) uint64
 {
@@ -30,7 +31,7 @@ fn windowsDescriptorLink(table:uint64, fd:int64) uint64
 	}
 }
 
-fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:bool, kind:int64)
+fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:bool, kind:int64, console:uint64)
 {
 	entry = rawAlloc(windowsDescriptorBytes)
 	rawStorePtr(entry, 0, rawLoadPtr(link, 0))
@@ -41,6 +42,10 @@ fn windowsDescriptorInsert(link:uint64, fd:int64, handle:uint64, closeOnExec:boo
 	if closeOnExec { flag = 1 }
 	rawStore64(entry, windowsDescriptorCloseExecOffset, flag)
 	rawStore64(entry, windowsDescriptorKindOffset, kind)
+	if kind == windowsDescriptorFileKind and console == uint64(0) { console = windowsConsoleInputOpen(handle) }
+	if console != uint64(0)
+	{ rawStore64(console, windowsConsoleInputRefs, rawLoad64(console, windowsConsoleInputRefs) + 1) }
+	rawStorePtr(entry, windowsDescriptorConsoleOffset, console)
 	rawStorePtr(link, 0, entry)
 }
 
@@ -63,11 +68,17 @@ fn windowsDescriptorPrepareStd(table:uint64)
 		kind = windowsStandardKind(fd)
 		handle = GetStdHandle(kind)
 		if handle == uint64(0) or handle == WindowsInvalidFileHandle { continue }
+		console:uint64 = 0
 		for previous = 0; previous < fd; previous += 1
 		{
 			if GetStdHandle(windowsStandardKind(previous)) != handle { continue }
 			clone = meh_windows_duplicate_handle(handle, 0)
-			if clone != uint64(0) and SetStdHandle(kind, clone) != 0 { handle = clone }
+			if clone != uint64(0) and SetStdHandle(kind, clone) != 0
+			{
+				handle = clone
+				entry = windowsDescriptorAt(windowsDescriptorLink(table, previous), previous)
+				if entry != uint64(0) { console = windowsDescriptorConsole(entry) }
+			}
 			else
 			{
 				if clone != uint64(0) { _ = CloseHandle(clone) }
@@ -78,7 +89,7 @@ fn windowsDescriptorPrepareStd(table:uint64)
 		}
 		if handle != uint64(0)
 		{
-			windowsDescriptorInsert(windowsDescriptorLink(table, fd), fd, handle, false, windowsDescriptorFileKind)
+			windowsDescriptorInsert(windowsDescriptorLink(table, fd), fd, handle, false, windowsDescriptorFileKind, console)
 		}
 	}
 	rawStore64(table, windowsDescriptorStdReadyOffset, 1)
@@ -88,15 +99,10 @@ fn windowsDescriptorPrepareStd(table:uint64)
 // On failure the caller still owns the handle.
 fn windowsDescriptorInstall(handle:uint64) int64
 {
-	ret windowsDescriptorInstallAtLeast(handle, 3, true)
+	ret windowsDescriptorInstallKind(handle, 3, true, windowsDescriptorFileKind, 0)
 }
 
-fn windowsDescriptorInstallAtLeast(handle:uint64, minFd:int64, closeOnExec:bool) int64
-{
-	ret windowsDescriptorInstallKind(handle, minFd, closeOnExec, windowsDescriptorFileKind)
-}
-
-fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, kind:int64) int64
+fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, kind:int64, console:uint64) int64
 {
 	if handle == uint64(0) or handle == WindowsInvalidFileHandle { ret -9 }
 	if minFd < 0 or minFd > 2147483647 { ret -22 }
@@ -123,7 +129,7 @@ fn windowsDescriptorInstallKind(handle:uint64, minFd:int64, closeOnExec:bool, ki
 		meh_sched_queue_unlock(table)
 		ret -windowsFileErrno(code)
 	}
-	windowsDescriptorInsert(link, fd, handle, closeOnExec, kind)
+	windowsDescriptorInsert(link, fd, handle, closeOnExec, kind, console)
 	meh_sched_queue_unlock(table)
 	ret fd
 }
@@ -155,18 +161,31 @@ fn windowsDescriptorIsSocket(entry:uint64) bool
 	ret rawLoad64(entry, windowsDescriptorKindOffset) == windowsDescriptorSocketKind
 }
 
+fn windowsDescriptorConsole(entry:uint64) uint64
+{
+	ret rawLoadPtr(entry, windowsDescriptorConsoleOffset)
+}
+
 fn windowsDescriptorRelease(entry:uint64) int64
 {
 	table = meh_windows_descriptor_table()
 	meh_sched_queue_lock(table)
 	left = rawLoad64(entry, windowsDescriptorRefsOffset) - 1
 	rawStore64(entry, windowsDescriptorRefsOffset, left)
+	console = windowsDescriptorConsole(entry)
+	consoleLeft:int64 = -1
+	if left == 0 and console != uint64(0)
+	{
+		consoleLeft = rawLoad64(console, windowsConsoleInputRefs) - 1
+		rawStore64(console, windowsConsoleInputRefs, consoleLeft)
+	}
 	meh_sched_queue_unlock(table)
 	if left != 0 { ret 0 }
 	handle = windowsDescriptorHandle(entry)
 	result:int64 = 0
 	if windowsDescriptorIsSocket(entry) { result = windowsSocketResult(closesocket(handle)) }
 	else if CloseHandle(handle) == 0 { result = -windowsFileErrno(GetLastError()) }
+	if consoleLeft == 0 { rawFree(console) }
 	rawFree(entry)
 	ret result
 }

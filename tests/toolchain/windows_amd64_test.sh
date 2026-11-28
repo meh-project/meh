@@ -315,6 +315,8 @@ sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_file_native_windows_x86_64.me
 cp "$stdlib/runtime/coro_memory_windows_x86_64.meh" "$work/file-metadata/"
 sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
 	"$stdlib/runtime/windows_descriptor_windows_x86_64.meh" > "$work/file-metadata/windows_descriptor_windows_x86_64.meh"
+sed -e 's/^fn /@unsafe fn /' -e 's/rawAlloc(/fixtureDescriptorAlloc(/g' -e 's/rawFree(/fixtureDescriptorFree(/g' \
+	"$stdlib/runtime/windows_console_input_windows_x86_64.meh" > "$work/file-metadata/windows_console_input_windows_x86_64.meh"
 cp "$stdlib/runtime/windows_file_io_windows_x86_64.meh" "$stdlib/runtime/console_output_windows_x86_64.meh" \
 	"$stdlib/runtime/scheduler_sync_windows_x86_64.meh" "$work/file-metadata/"
 sed 's/^fn /@unsafe fn /' "$stdlib/runtime/windows_descriptor_control_windows_x86_64.meh" \
@@ -749,6 +751,13 @@ grep -Fq 'Symbol: mehfn.runtimeStartupArgv' "$work/shared-runtime/imports.txt"
 grep -Fq 'Name: mehfn.MehRuntimeDiagnosticsFull' "$work/shared-runtime/runtime.txt"
 grep -Fq 'Symbol: CommandLineToArgvW' "$work/shared-runtime/runtime.txt"
 run_windows "$work/shared-runtime/app.exe" runtime
+
+cp -R "$root/tests/toolchain/fixtures/windows_console_input" "$work/"
+"$compiler" build "$work/windows_console_input/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --static-runtime --static-stdlib --cc "$clang" --sysroot "$work/sdk" \
+	-o "$work/windows_console_input/console-input.exe"
+"$readobj" --coff-imports "$work/windows_console_input/console-input.exe" | grep -Fq 'Symbol: ReadConsoleW'
+run_windows "$work/windows_console_input/console-input.exe"
 
 mkdir "$work/shared-stdlib"
 cat > "$work/shared-stdlib/main.meh" <<'MEH'
