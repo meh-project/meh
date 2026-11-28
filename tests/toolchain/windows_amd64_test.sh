@@ -1488,6 +1488,69 @@ MEH
 	fi
 	grep -Fq 'cyclic alternate name:' "$work/alternate/cycle.log"
 
+	mkdir -p "$work/comdat/direct" "$work/comdat/reversed" "$work/comdat/archive"
+	cat > "$work/comdat/small.s" <<'ASM'
+.section .text$select,"xr",largest,choose_largest
+.globl choose_largest
+choose_largest:
+	movl payload(%rip), %eax
+	retq
+.section .text$aux,"xr",associative,choose_largest
+.globl displaced
+displaced:
+	movl $74, %eax
+	retq
+.section .rdata$assoc,"dr",associative,displaced
+payload:
+	.long 74
+	.quad discarded_dependency
+.text
+.globl use_displaced
+use_displaced:
+	jmp displaced
+ASM
+	cat > "$work/comdat/large.s" <<'ASM'
+.section .text$select,"xr",largest,choose_largest
+.globl choose_largest
+choose_largest:
+	movl payload(%rip), %eax
+	retq
+	.zero 16
+.section .rdata$assoc,"dr",associative,choose_largest
+payload:
+	.long 70
+.text
+.globl force_member
+force_member:
+	retq
+ASM
+	sed 's/,largest,/,discard,/' "$work/comdat/small.s" > "$work/comdat/any.s"
+	printf 'long long displaced(void) { return 3; }\n' > "$work/comdat/fallback.c"
+	for part in small.s large.s any.s fallback.c; do
+		"$clang" --target=x86_64-pc-windows-msvc -c "$work/comdat/$part" -o "$work/comdat/${part%.*}.obj"
+	done
+	"$default_ar" rcs "$work/comdat/large.lib" "$work/comdat/large.obj"
+	"$default_ar" rcs "$work/comdat/fallback.lib" "$work/comdat/fallback.obj"
+	"$mld" --pe --dll --export choose_largest --export use_displaced -o "$work/comdat/direct/choice.dll" \
+		"$work/comdat/small.obj" "$work/comdat/large.obj" "$work/comdat/fallback.lib"
+	"$mld" --pe --dll --export choose_largest --export use_displaced -o "$work/comdat/reversed/choice.dll" \
+		"$work/comdat/large.obj" "$work/comdat/any.obj" "$work/comdat/fallback.lib"
+	# The archive is needed for another export after 'displaced' initially binds
+	# to the smaller group. Removing it must cause a new search for 'displaced'.
+	"$mld" --pe --dll --export choose_largest --export use_displaced --export displaced --export force_member \
+		-o "$work/comdat/archive/choice.dll" "$work/comdat/any.obj" "$work/comdat/large.lib" "$work/comdat/fallback.lib"
+	cat > "$work/comdat/direct/main.meh" <<'MEH'
+@link windows choice
+extern fn choose_largest() int64
+extern fn use_displaced() int64
+fn main() int64 { ret choose_largest() + use_displaced() }
+MEH
+	pure_build "$work/comdat/direct/main.meh" -o "$work/comdat/direct/client.exe"
+	for variant in direct reversed archive; do
+		if [ "$variant" != direct ]; then cp "$work/comdat/direct/client.exe" "$work/comdat/$variant/client.exe"; fi
+		run_windows "$work/comdat/$variant/client.exe"
+	done
+
 	mkdir "$work/bigobj"
 	awk 'BEGIN {
 		for (i = 0; i < 65536; ++i) printf ".section .data$%05x,\"dw\"\n", i

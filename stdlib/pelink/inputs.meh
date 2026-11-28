@@ -31,7 +31,7 @@ extend class linkState
 	{
 		archives = new([]archiveInput)
 		libraryNames = new(map[string]bool)
-		missing = new([]string)
+		missing = new(map[string]bool)
 		for input = inputs
 		{
 			if input == nil { ret linkError("missing input") }
@@ -43,9 +43,11 @@ extend class linkState
 				libraryNames[defaultLibraryKey(input.name)] = true
 				continue
 			}
-			e = self.addInput(input.name, input.data)
+			e = self.decodeInput(input.name, input.data)
 			if e != nil { ret e }
 		}
+		e = self.indexInputs(options)
+		if e != nil { ret e }
 		index:int64 = 0
 		alternate:int64 = 0
 		weak:int64 = 0
@@ -54,11 +56,22 @@ extend class linkState
 		{
 			// Search all ordinary requests before asking an archive for a
 			// fallback. A definition of the original symbol takes priority.
+			revision = self.selectionRevision
 			for index < len(self.requests)
 			{
 				e = self.extractSymbol(archives, self.requests[index])
 				if e != nil { ret e }
+				if revision != self.selectionRevision { break }
 				index += 1
+			}
+			if revision != self.selectionRevision
+			{
+				// A late archive member replaced a group. Start from live
+				// sections so their bindings, directives and requests agree.
+				e = self.indexInputs(options)
+				if e != nil { ret e }
+				index = 0; alternate = 0; weak = 0; library = 0
+				continue
 			}
 			// New default libraries can satisfy previously unresolved names.
 			// Explicit archives keep their original positions in the search.
@@ -67,18 +80,19 @@ extend class linkState
 			{
 				name = self.defaultLibraries[library]; library += 1
 				key = defaultLibraryKey(name)
-				if libraryNames[key] or self.defaultLibraryExcluded(key) { continue }
+				if libraryNames[key] or missing[key] or self.defaultLibraryExcluded(key) { continue }
 				input:Input = nil
 				if options.findDefaultLibrary != nil
 				{
 					input, e = options.findDefaultLibrary(name, options.libraryPaths)
 					if e != nil { ret e }
 				}
-				if input == nil { append(missing, name); continue }
+				if input == nil { missing[key] = true; continue }
 				parsed, e = ar.Parse(input.data)
 				if e != nil { ret linkError(input.name + ": " + e.str()) }
 				entry = new archiveInput(input.name, parsed); entry.defaultName = key
 				append(archives, entry)
+				libraryNames[key] = true
 			}
 			if len(archives) != first { index = 0; continue }
 			if weak < len(self.weakRequests)
@@ -91,9 +105,11 @@ extend class linkState
 			name = self.alternateRequests[alternate]; alternate += 1
 			if !self.hasDefinition(name) { self.require(self.alternates[name]) }
 		}
-		for name = missing
+		if self.duplicateDefinition != "" { ret linkError(self.duplicateDefinition) }
+		for name = self.defaultLibraries
 		{
-			if !self.defaultLibraryExcluded(defaultLibraryKey(name)) { ret linkError("default library not found: " + name) }
+			key = defaultLibraryKey(name)
+			if missing[key] and !self.defaultLibraryExcluded(key) { ret linkError("default library not found: " + name) }
 		}
 		e = self.finishAlternates()
 		if e != nil { ret e }
@@ -105,14 +121,23 @@ extend class linkState
 		if self.hasArchiveDefinition(name) { ret nil }
 		for input = archives
 		{
-			if input.defaultName != "" and self.defaultLibraryExcluded(input.defaultName) { continue }
+			if input.defaultName != "" and
+				(!self.defaultLibraryNames[input.defaultName] or self.defaultLibraryExcluded(input.defaultName)) { continue }
 			for member = input.index[name]
 			{
 				if input.used[member] { continue }
 				input.used[member] = true
 				part = input.archive.members[member]
-				e = self.addInput(input.name + "(" + part.name + ")", part.data)
+				count = len(self.objects)
+				revision = self.selectionRevision
+				e = self.decodeInput(input.name + "(" + part.name + ")", part.data)
 				if e != nil { ret e }
+				if revision != self.selectionRevision { ret nil }
+				if len(self.objects) != count
+				{
+					e = self.indexObject(self.objects[count])
+					if e != nil { ret e }
+				}
 				if self.hasArchiveDefinition(name) { break }
 			}
 			if self.hasArchiveDefinition(name) { break }
@@ -126,7 +151,7 @@ extend class linkState
 		ret self.globals[name] != nil or (imported != nil and imported.fromArchive)
 	}
 
-	fn addInput(name:string, data:[]byte) error
+	fn decodeInput(name:string, data:[]byte) error
 	{
 		if len(data) >= 6 and get(data, 0, 4) == 0xffff0000 and get(data, 4, 2) == 0
 		{
@@ -140,6 +165,30 @@ extend class linkState
 		e = self.selectCOMDATs(input)
 		if e != nil { ret e }
 		append(self.objects, input)
+		ret nil
+	}
+
+	fn indexInputs(options:Options) error
+	{
+		self.resetSymbolIndex()
+		self.require(options.entry)
+		for specification = options.exports
+		{
+			e = self.registerExport(specification, false)
+			if e != nil { ret e }
+		}
+		for input = self.objects
+		{
+			e = self.indexObject(input)
+			if e != nil { ret e }
+		}
+		ret nil
+	}
+
+	fn indexObject(input:linkObject) error
+	{
+		obj = input.object
+		name = input.name
 		for symbol = obj.symbols
 		{
 			if symbol == nil { continue }
@@ -156,7 +205,12 @@ extend class linkState
 			previous = self.globals[symbol.name]
 			if previous != nil
 			{
-				if previous.symbol.section != 0 and symbol.section != 0 { ret linkError("duplicate definition of " + symbol.name + " in " + previous.input.name + " and " + name) }
+				if previous.symbol.section != 0 and symbol.section != 0
+				{
+					if self.duplicateDefinition == ""
+					{ self.duplicateDefinition = "duplicate definition of " + symbol.name + " in " + previous.input.name + " and " + name }
+					continue
+				}
 				if symbol.section == 0 and (previous.symbol.section != 0 or previous.symbol.value >= symbol.value) { continue }
 			}
 			self.globals[symbol.name] = entry
@@ -175,9 +229,13 @@ extend class linkState
 			for reloc = section.relocations
 			{
 				symbol = obj.symbols[reloc.symbol]
-				if symbol.section != 0 { continue }
-				if symbol.storage == object.COFFWeakExternal { self.requireWeak(symbol) }
-				else { self.require(symbol.name) }
+				if symbol.section == 0
+				{
+					if symbol.storage == object.COFFWeakExternal { self.requireWeak(symbol) }
+					else { self.require(symbol.name) }
+				}
+				else if symbol.section > 0 and symbol.storage == object.COFFExternal and input.discarded[symbol.section - 1]
+				{ self.require(symbol.name) }
 			}
 		}
 		ret nil
