@@ -197,6 +197,128 @@ if "$mld" --pe --dll -o overflow.dll addresses.obj > overflow.log 2>&1; then exi
 grep -Fq '32-bit VA relocation cannot represent the image address' overflow.log
 test ! -e overflow.dll
 
+mkdir "$work/merge"
+(
+	cd "$work/merge"
+	cat > merge.s <<'ASM'
+.text
+.globl check_merge
+.seh_proc check_merge
+check_merge:
+	subq $40, %rsp
+	.seh_stackalloc 40
+	.seh_endprologue
+	cmpl $0, zero_tail(%rip)
+	jne failed
+	movzwl first_index(%rip), %eax
+	cmpw second_index(%rip), %ax
+	jne failed
+	leaq startup_ptr(%rip), %rcx
+	leaq image_data(%rip), %rdx
+	subq %rdx, %rcx
+	cmpl startup_offset(%rip), %ecx
+	jne failed
+	movq startup_ptr(%rip), %rcx
+	movl (%rcx), %eax
+	addl image_data(%rip), %eax
+	cmpl $73, %eax
+	jne failed
+	leaq check_merge(%rip), %rcx
+	leaq 32(%rsp), %rdx
+	xorl %r8d, %r8d
+	callq RtlLookupFunctionEntry
+	testq %rax, %rax
+	jz failed
+	movl $73, %eax
+	addq $40, %rsp
+	retq
+failed:
+	xorl %eax, %eax
+	addq $40, %rsp
+	retq
+.seh_endproc
+.section .code,"xr"
+	.byte 0x90
+.section .rdata,"dr"
+.p2align 3
+image_data:
+	.quad 27
+first_index:
+	.secidx image_data
+second_index:
+	.secidx startup_ptr
+startup_offset:
+	.secrel32 startup_ptr
+.section .CRT$XCU,"dr"
+.p2align 3
+startup_ptr:
+	.quad startup_value
+.section .rename,"dr"
+startup_value:
+	.long 46
+.data
+	.long 1
+.bss
+.p2align 12
+zero_tail:
+	.zero 8192
+.section .drectve,"yn"
+.ascii " /merge:.CRT=.interim /merge:.interim=.rdata /merge:.pdata=.rdata"
+.ascii " /merge:.edata=.rdata /merge:.rename=.renamed /merge:.text=.code /merge:.idata=.imports "
+.ascii " /merge:.bss=.data "
+ASM
+	"$clang" --target=x86_64-pc-windows-msvc -c merge.s -o merge.obj
+	printf 'LIBRARY ntdll.dll\nEXPORTS\n RtlLookupFunctionEntry\n' > unwind.def
+	"$(dirname "$readobj")/llvm-dlltool" -m i386:x86-64 -d unwind.def -l unwind.lib
+	"$mld" --pe --dll --export check_merge -o merge.dll merge.obj unwind.lib
+	"$readobj" --sections --file-headers --unwind --coff-exports --coff-basereloc merge.dll > image.txt
+	grep -Fq 'Name: .renamed ' image.txt
+	grep -Fq 'Name: .code ' image.txt
+	awk '/Name: \.data / { data = 1 } data && /VirtualSize:/ { virtual = $2 } data && /RawDataSize:/ { raw = $2; data = 0 } END { exit !(virtual == "0x3000" && raw == 512) }' image.txt
+	grep -Fq 'Name: check_merge' image.txt
+	grep -Fq 'Type: DIR64' image.txt
+	grep -Fq 'ExceptionTableSize: 0xC' image.txt
+	if grep -Eq 'Name: \.(CRT|pdata|edata|rename|interim|bss|text) ' image.txt; then exit 1; fi
+	mkdir client
+	cp merge.lib client/
+	cat > client/main.meh <<'MEH'
+@link windows merge
+extern fn check_merge() int32
+fn main() int64 { ret int64(check_merge()) }
+MEH
+	(cd client && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../client.exe)
+	mkdir direct
+	sed '/^@link /d' client/main.meh > direct/main.meh
+	cat > direct/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/merge")
+	b = p.Binary("direct")
+	b.Source("main.meh")
+	b.LinkFlags("release", "../merge.obj ../unwind.lib")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none --profile-symbols -o direct.exe)
+	"$readobj" --file-headers --symbols direct/direct.exe > executable.txt
+	grep -Fq 'Name: check_merge' executable.txt
+	grep -Fq 'Section: .code ' executable.txt
+	grep -Eq 'ExceptionTableSize: 0x[1-9A-Fa-f]' executable.txt
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for image in client.exe direct/direct.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+	printf '.section .drectve,"yn"\n.ascii " /merge:.rdata=.interim "\n' > cycle.s
+	"$clang" --target=x86_64-pc-windows-msvc -c cycle.s -o cycle.obj
+	if "$mld" --pe --dll -o invalid.dll merge.obj cycle.obj unwind.lib > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'cyclic MERGE directive' invalid.log
+	test ! -e invalid.dll
+)
+
 mkdir stack
 (
 	cd stack
