@@ -1,0 +1,314 @@
+@mod pelink
+@inc object
+@inc strings
+
+class foldAlias
+{
+	from:contribution
+	to:contribution
+}
+
+class foldSlot
+{
+	id:int64
+	group:int64
+	member:int64
+}
+
+class foldEdge
+{
+	slot:foldSlot
+	value:int64
+	name:string
+}
+
+class foldGroup
+{
+	id:int64
+	members:[]contribution
+	edges:[]foldEdge
+	excluded:bool
+	shape:int64
+	current:int64
+	next:int64
+}
+
+class comdatFolder
+{
+	state:linkState
+	slots:[][]foldSlot
+	groups:[]foldGroup
+
+	fn init(state:linkState)
+	{
+		self.state = state
+		self.slots = new([][]foldSlot)
+		self.groups = new([]foldGroup)
+		append(self.groups, nil)
+	}
+
+	fn collect()
+	{
+		id:int64 = 0
+		for input = self.state.objects
+		{
+			input.foldFile = len(self.slots)
+			slots = new([]foldSlot)
+			for _ = input.object.sections
+			{
+				id += 1
+				slot = new foldSlot; slot.id = id
+				append(slots, slot)
+			}
+			append(self.slots, slots)
+			for index, source = input.object.sections
+			{
+				root = input.comdatRoots[index]
+				if input.discarded[index] or root == nil or root.index != index or !self.eligible(source) { continue }
+				group = new foldGroup
+				group.id = len(self.groups)
+				group.members = new([]contribution)
+				self.addMember(group, input, index)
+				for child = root.associates
+				{
+					part = input.object.sections[child]
+					if input.discarded[child] or guardMetadata(part.name) or isImageDWARF(part.name, part.flags) or
+						strings.HasPrefix(part.name, ".debug$")
+					{ continue }
+					base = sectionName(part.name)
+					if (base != ".pdata" and base != ".xdata") or !self.readOnly(part)
+					{ group.excluded = true; break }
+					self.addMember(group, input, child)
+				}
+				for member, item = group.members
+				{
+					slots[item.index].group = group.id; slots[item.index].member = member
+				}
+				append(self.groups, group)
+			}
+		}
+	}
+
+	fn readOnly(source:object.COFFSection) bool
+	{
+		if source.size == 0 or len(source.data) != source.size or (source.flags & (object.COFFWrite | 0x800)) != 0 { ret false }
+		base = sectionName(source.name)
+		if self.state.sectionMerges[base] != "" { ret false }
+		flags = self.state.sectionFlags(base, source.flags)
+		if self.state.moduleDefinition != nil
+		{
+			option = self.state.moduleDefinition.sectionOptions[base]
+			if option != nil { flags = option.apply(source.flags) }
+		}
+		ret (flags & object.COFFWrite) == 0
+	}
+
+	fn eligible(source:object.COFFSection) bool
+	{
+		if !self.readOnly(source) { ret false }
+		if (source.flags & object.COFFExecute) != 0 { ret true }
+		ret sectionName(source.name) == ".rdata" and !strings.HasPrefix(source.name, ".rdata$.refptr.")
+	}
+
+	fn addMember(group:foldGroup, input:linkObject, index:int64)
+	{
+		item = new contribution
+		item.input = input; item.index = index; item.source = input.object.sections[index]
+		append(group.members, item)
+	}
+
+	fn protectUnwind()
+	{
+		// A separate exception table can give otherwise identical functions
+		// different unwind contracts. Only fold ranges whose rows move with them.
+		for input = self.state.objects
+		{
+			slots = self.slots[input.foldFile]
+			for index, section = input.object.sections
+			{
+				if input.discarded[index] or sectionName(section.name) != ".pdata" { continue }
+				for reloc = section.relocations
+				{
+					if reloc.offset % 12 >= 8 { continue }
+					owner, symbol, _ = self.state.foldSymbol(input, input.object.symbols[reloc.symbol])
+					if symbol == nil or symbol.section <= 0 { continue }
+					target = self.slots[owner.foldFile][symbol.section - 1]
+					if target.group != 0 and target.group != slots[index].group { self.groups[target.group].excluded = true }
+				}
+			}
+		}
+		for name = [loadConfigSymbol, "_tls_used"]
+		{
+			d = self.state.globals[name]
+			if d == nil or d.symbol.section <= 0 { continue }
+			slot = self.slots[d.input.foldFile][d.symbol.section - 1]
+			if slot.group != 0 { self.groups[slot.group].excluded = true }
+		}
+	}
+
+	fn shapes(iterations:int64)
+	{
+		shapes = new(map[string]int64)
+		for group = self.groups[1:]
+		{
+			if group.excluded { continue }
+			key = new([]byte)
+			group.edges = new([]foldEdge)
+			foldKeyInt(key, len(group.members))
+			for item = group.members
+			{
+				source = item.source
+				foldKeyString(key, source.name)
+				foldKeyInt(key, source.flags)
+				foldKeyInt(key, source.alignment)
+				foldKeyInt(key, source.size)
+				for b = source.data { append(key, b) }
+				foldKeyInt(key, len(source.relocations))
+				for reloc = source.relocations
+				{
+					foldKeyInt(key, reloc.offset)
+					foldKeyInt(key, reloc.kind)
+					owner, symbol, name = self.state.foldSymbol(item.input, item.input.object.symbols[reloc.symbol])
+					edge = new foldEdge
+					edge.name = name
+					if symbol != nil
+					{
+						if symbol.section < -1 or symbol.section == 0 { group.excluded = true }
+						edge.value = symbol.value
+						if symbol.section > 0
+						{
+							index = symbol.section - 1
+							target = owner.object.sections[index]
+							if owner.discarded[index] or symbol.value > target.size or
+								(target.size == 0 and target.name != ".rsrc$02") or
+								target.name == ".drectve" or (target.flags & 0x800) != 0 or guardMetadata(target.name)
+							{ group.excluded = true }
+							edge.slot = self.slots[owner.foldFile][index]
+						}
+					}
+					append(group.edges, edge)
+				}
+			}
+			if group.excluded { continue }
+			shape = str(key)
+			group.shape = shapes[shape]
+			if group.shape == 0 { group.shape = group.id; shapes[shape] = group.id }
+			group.current = group.id
+			if iterations < 0 { group.current = group.shape }
+		}
+	}
+
+	fn refine() bool
+	{
+		classes = new(map[string]int64)
+		changed = false
+		for group = self.groups[1:]
+		{
+			if group.excluded { continue }
+			key = new([]byte)
+			foldKeyInt(key, group.shape)
+			for edge = group.edges
+			{
+				foldKeyInt(key, edge.value)
+				slot = edge.slot
+				if slot == nil { append(key, byte(0)); foldKeyString(key, edge.name) }
+				else if slot.group == group.id
+				{ append(key, byte(1)); foldKeyInt(key, slot.member) }
+				else if slot.group != 0 and !self.groups[slot.group].excluded
+				{
+					append(key, byte(2))
+					foldKeyInt(key, self.groups[slot.group].current); foldKeyInt(key, slot.member)
+				}
+				else { append(key, byte(3)); foldKeyInt(key, slot.id) }
+			}
+			signature = str(key)
+			group.next = classes[signature]
+			if group.next == 0 { group.next = group.id; classes[signature] = group.id }
+			changed = changed or group.next != group.current
+		}
+		for group = self.groups[1:] { group.current = group.next }
+		ret changed
+	}
+
+	fn aliases()
+	{
+		for group = self.groups[1:]
+		{
+			if group.excluded or group.current == group.id { continue }
+			winner = self.groups[group.current]
+			for index, item = group.members
+			{
+				input = item.input
+				if len(input.folded) == 0
+				{
+					input.folded = new([]bool)
+					for _ = input.object.sections { append(input.folded, false) }
+				}
+				input.folded[item.index] = true
+				input.discarded[item.index] = true
+				alias = new foldAlias
+				alias.from = item; alias.to = winner.members[index]
+				append(self.state.folds, alias)
+			}
+		}
+	}
+}
+
+fn foldKeyInt(key:[]byte, number:int64)
+{
+	value = uint64(number)
+	for i = 0; i < 8; i += 1 { append(key, byte(value)); value >>= 8 }
+}
+
+fn foldKeyString(key:[]byte, value:string)
+{
+	foldKeyInt(key, len(value))
+	for b = strbytes(value) { append(key, b) }
+}
+
+extend class linkState
+{
+	// Return the relocation's definition before layout. Late-resolved
+	// targets such as imports keep their symbol identity in the comparison.
+	fn foldSymbol(input:linkObject, symbol:object.COFFSymbol) linkObject, object.COFFSymbol, string
+	{
+		if globalWeakTarget(symbol)
+		{
+			name = symbol.name
+			for steps = 0; steps <= len(self.weakExternals); steps += 1
+			{
+				name = self.alternateName(name)
+				d = self.globals[name]
+				if d != nil
+				{
+					if d.symbol != nil and d.symbol.section != 0 { ret d.input, d.symbol, "" }
+					ret nil, nil, name
+				}
+				if defaultLoadConfigSymbol(name) or self.imports[name] != nil { ret nil, nil, name }
+				weak = self.weakExternals[name]
+				if weak == nil { break }
+				if !globalWeakTarget(weak.target) { ret weak.input, weak.target, "" }
+				name = weak.target.name
+			}
+			if symbol.section == 0 { ret nil, nil, symbol.name }
+		}
+		ret input, symbol, ""
+	}
+
+	fn foldCOMDATs()
+	{
+		folder = new comdatFolder(self)
+		folder.collect()
+		if len(folder.groups) <= 2 { ret }
+		folder.protectUnwind()
+		folder.shapes(self.foldIterations)
+		// Refinement with a coarse initial partition finds recursive
+		// equivalence. An explicit pass count starts with unique groups,
+		// so every merge is sound even when the budget is exhausted.
+		for pass = 0; self.foldIterations < 0 or pass < self.foldIterations; pass += 1
+		{
+			if !folder.refine() { break }
+		}
+		folder.aliases()
+	}
+}
