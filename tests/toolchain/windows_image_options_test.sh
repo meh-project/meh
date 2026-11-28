@@ -129,6 +129,66 @@ if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
 	fi
 fi
 
+mkdir "$work/aligncomm"
+(
+	cd "$work/aligncomm"
+	cat > common.c <<'C'
+_Alignas(8192) long long aligned_common;
+long long leading_common[8];
+int check_alignment(void)
+{
+	leading_common[0] = 73;
+	if (((unsigned long long)&aligned_common & 8191) != 0 || aligned_common != 0)
+		return 1;
+	aligned_common = 19;
+	return leading_common[0];
+}
+C
+	"$clang" --target=x86_64-w64-windows-gnu -fcommon -c common.c -o common.obj
+	"$readobj" --coff-directives common.obj | grep -Fq 'aligncomm:"aligned_common",13'
+	printf '#pragma comment(linker, "/aligncomm:aligned_common,0x3")\n' > weaker.c
+	"$clang" --target=x86_64-pc-windows-msvc -c weaker.c -o weaker.obj
+	"$mld" --pe --dll --export check_alignment -o alignment.dll common.obj weaker.obj
+	"$readobj" --sections alignment.dll > sections.txt
+	awk '/Name: \.bss / { bss = 1; next } bss { correct = ($2 == "0x2008"); bss = 0 } END { exit !correct }' sections.txt
+	mkdir client
+	cp alignment.lib client/
+	cat > client/main.meh <<'MEH'
+@link windows alignment
+extern fn check_alignment() int32
+fn main() int64 { ret int64(check_alignment()) }
+MEH
+	(cd client && "$compiler" build main.meh --stdlib "$stdlib" --target windows/amd64 --runtime none -o ../client.exe)
+	mkdir direct
+	sed '/^@link /d' client/main.meh > direct/main.meh
+	cat > direct/mehkfile <<'MEHK'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("win/aligncomm")
+	b = p.Binary("direct")
+	b.Source("main.meh")
+	b.LinkFlags("release", "../common.obj ../weaker.obj")
+	mehk.AddProject(p)
+}
+MEHK
+	(cd direct && "$compiler" build . --stdlib "$stdlib" --target windows/amd64 --runtime none -o direct.exe)
+	if [ -n "${WINDOWS_AMD64_RUNNER:-}" ]; then
+		for image in client.exe direct/direct.exe; do
+			result=0
+			"$WINDOWS_AMD64_RUNNER" "$PWD/$image" || result=$?
+			test "$result" -eq 73
+		done
+	fi
+	for exponent in 14 2x; do
+		printf '#pragma comment(linker, "/aligncomm:aligned_common,%s")\n' "$exponent" > invalid.c
+		"$clang" --target=x86_64-pc-windows-msvc -c invalid.c -o invalid.obj
+		if "$mld" --pe --dll -o invalid.dll common.obj invalid.obj > invalid.log 2>&1; then exit 1; fi
+		grep -Fq 'invalid ALIGNCOMM exponent' invalid.log
+		test ! -e invalid.dll
+	done
+)
+
 printf 'LIBRARY invalid BASE=0x10000001\n' > invalid.def
 if "$mld" --pe --dll --def invalid.def -o invalid.dll addresses.obj > invalid.log 2>&1; then exit 1; fi
 grep -Fq 'invalid.def:1: image base must be a non-negative multiple of 64 KiB' invalid.log
