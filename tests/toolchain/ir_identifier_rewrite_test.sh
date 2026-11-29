@@ -17,7 +17,7 @@ awk '
 	/^fn llvmIdentifierAt\(/ { copying=1; found++ }
 	/^fn llvmDefinitionName\(/ { copying=0 }
 	/^fn rewriteLlvmIdentifiers\(/ { copying=1; found++ }
-	/^\/\/ rewriteAssemblyIdentifiers/ { copying=0 }
+	/^fn internaliseLlvmDefinitions\(/ { copying=0 }
 	copying { print }
 	END { if (found != 2) exit 1 }
 ' "$root/mehc/ir_anonymise.meh" >> "$tmp/unit/rewrite.meh"
