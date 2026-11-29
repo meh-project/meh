@@ -116,6 +116,19 @@ run_windows "$work/scalar-globals.exe"
 
 pure_build "$root/tests/toolchain/fixtures/windows_scalar_tuples/main.meh" -o "$work/scalar-tuples.exe"
 run_windows "$work/scalar-tuples.exe"
+
+build_c_bridge() {
+	"$compiler" build "$root/tests/toolchain/fixtures/windows_c_bridge/main.meh" \
+		--stdlib "$stdlib" --target windows/amd64 --runtime full --static-runtime --static-stdlib \
+		--cc "$clang" --sysroot "$work/sdk" -o "$work/c-bridge.exe"
+}
+build_c_bridge
+run_windows "$work/c-bridge.exe"
+mv "$work/c-bridge.exe" "$work/c-bridge.saved.exe"
+build_c_bridge > "$work/c-bridge-warm.log" 2>&1
+grep -Fq 'c-bridge.exe: up to date (cached)' "$work/c-bridge-warm.log" || { cat "$work/c-bridge-warm.log" >&2; exit 1; }
+cmp "$work/c-bridge.saved.exe" "$work/c-bridge.exe"
+
 mkdir -p "$work/scalar-tuple-rejections/public"
 cat > "$work/scalar-tuple-rejections/forward.meh" <<'MEH'
 extern fn Foreign() int64, int64
