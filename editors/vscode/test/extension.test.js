@@ -65,6 +65,31 @@ assert.strictEqual(symbols[3].children[0].kind, KIND.VARIANT_CASE);
 assert.strictEqual(symbols[4].kind, KIND.CAPABILITY);
 assert.deepStrictEqual(symbols[5].children.map((symbol) => symbol.name), ["Method"]);
 
+const typeSource = [
+	"struct Point { x:int64 }",
+	"union Value { number:int64 }",
+	"interface Reader {",
+	"\tfn Read(size:int64) []byte",
+	"\tfn Close() error",
+	"}",
+	"extend class File { fn Read(size:int64) []byte {} }",
+	"extern fn NativeRead(size:int64) int64",
+	"fn After() {}"
+].join("\n");
+const types = parse(typeSource);
+assert.deepStrictEqual(types.map(({ name, kind }) => [name, kind]), [
+	["Point", KIND.STRUCT], ["Value", KIND.UNION], ["Reader", KIND.INTERFACE],
+	["File", KIND.EXTEND], ["NativeRead", KIND.FUNCTION], ["After", KIND.FUNCTION]
+]);
+assert.deepStrictEqual(types.slice(0, 4).map(({ children }) => children.map(({ name, kind, detail }) => [name, kind, detail])), [
+	[["x", KIND.FIELD, "int64"]],
+	[["number", KIND.FIELD, "int64"]],
+	[["Read", KIND.METHOD, "(size:int64) []byte"], ["Close", KIND.METHOD, "() error"]],
+	[["Read", KIND.METHOD, "(size:int64) []byte"]]
+]);
+assert.strictEqual(typeSource.slice(types[3].start, types[3].end), "extend class File { fn Read(size:int64) []byte {} }");
+assert.strictEqual(typeSource.slice(types[4].start, types[4].end).trimEnd(), "extern fn NativeRead(size:int64) int64");
+
 const grammar = JSON.parse(fs.readFileSync(path.join(__dirname, "../syntaxes/meh.tmLanguage.json"), "utf8"));
 assert.ok(grammar.repository.directives.match.includes("inc|use|link|asm|embed|manual|auto|unsafe|build"));
 const directivePattern = new RegExp(grammar.repository.directives.match);

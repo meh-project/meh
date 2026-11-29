@@ -157,14 +157,13 @@ function parseFunction(tokens, i, opts, text) {
 	return { symbol, next };
 }
 
-// Parses class/struct/union bodies: fields and methods.
-function parseTypeBody(tokens, bodyOpen, closeIdx, text) {
+function parseTypeBody(tokens, bodyOpen, closeIdx, interfaceBody, text) {
 	const children = [];
 	let k = bodyOpen + 1;
 	while (k < closeIdx) {
 		const t = tokens[k];
 		if (t.text === "fn") {
-			const r = parseFunction(tokens, k, { method: true }, text);
+			const r = parseFunction(tokens, k, { method: true, noBody: interfaceBody }, text);
 			if (r) {
 				children.push(r.symbol);
 				k = r.next;
@@ -173,7 +172,7 @@ function parseTypeBody(tokens, bodyOpen, closeIdx, text) {
 			k += 1;
 			continue;
 		}
-		if (isIdent(t) && k + 1 < closeIdx && tokens[k + 1].text === ":") {
+		if (!interfaceBody && isIdent(t) && k + 1 < closeIdx && tokens[k + 1].text === ":") {
 			let j = k + 1;
 			while (j < closeIdx && tokens[j].line === t.line && tokens[j].text !== "{" && tokens[j].text !== "}") j += 1;
 			const field = span(t, tokens[j - 1]);
@@ -189,18 +188,20 @@ function parseTypeBody(tokens, bodyOpen, closeIdx, text) {
 	return children;
 }
 
-function parseType(tokens, i, text) {
+function parseType(tokens, i, kind, text) {
 	const kwTok = tokens[i];
-	const nameTok = tokens[i + 1];
-	let j = i + 2;
-	while (j < tokens.length && tokens[j].text !== "{") j += 1;
-	const bodyOpen = j;
+	const extension = kind === KIND.EXTEND;
+	const nameIndex = i + (extension ? 2 : 1);
+	const nameTok = tokens[nameIndex];
+	if (extension && (tokens[i + 1]?.text !== "class" || !isIdent(nameTok))) return null;
+	let bodyOpen = nameIndex + 1;
+	while (bodyOpen < tokens.length && tokens[bodyOpen].text !== "{") bodyOpen += 1;
 	const closeIdx = matchBrace(tokens, bodyOpen);
 	const symbol = span(kwTok, tokens[closeIdx]);
 	symbol.name = nameTok ? nameTok.text : "";
-	symbol.kind = kwTok.text === "class" ? KIND.CLASS : kwTok.text === "union" ? KIND.UNION : KIND.STRUCT;
-	symbol.detail = kwTok.text;
-	symbol.children = parseTypeBody(tokens, bodyOpen, closeIdx, text);
+	symbol.kind = kind;
+	symbol.detail = extension ? "extend class" : kwTok.text;
+	symbol.children = parseTypeBody(tokens, bodyOpen, closeIdx, kind === KIND.INTERFACE, text);
 	return { symbol, next: closeIdx + 1 };
 }
 
@@ -308,51 +309,6 @@ function parseDeclaration(tokens, i, kind) {
 	return { symbol, next: j };
 }
 
-function parseInterface(tokens, i, text) {
-	const kwTok = tokens[i];
-	const nameTok = tokens[i + 1];
-	let j = i + 2;
-	while (j < tokens.length && tokens[j].text !== "{") j += 1;
-	const bodyOpen = j;
-	const closeIdx = matchBrace(tokens, bodyOpen);
-	const children = [];
-	let k = bodyOpen + 1;
-	while (k < closeIdx) {
-		if (tokens[k].text === "fn") {
-			const r = parseFunction(tokens, k, { method: true, noBody: true }, text);
-			if (r) {
-				children.push(r.symbol);
-				k = r.next;
-				continue;
-			}
-		}
-		k += 1;
-	}
-	const symbol = span(kwTok, tokens[closeIdx]);
-	symbol.name = nameTok ? nameTok.text : "";
-	symbol.kind = KIND.INTERFACE;
-	symbol.detail = "interface";
-	symbol.children = children;
-	return { symbol, next: closeIdx + 1 };
-}
-
-function parseExtend(tokens, i, text) {
-	const kwTok = tokens[i];
-	const classTok = tokens[i + 1];
-	const nameTok = tokens[i + 2];
-	if (!classTok || classTok.text !== "class" || !nameTok || !isIdent(nameTok)) return null;
-	let j = i + 3;
-	while (j < tokens.length && tokens[j].text !== "{") j += 1;
-	const bodyOpen = j;
-	const closeIdx = matchBrace(tokens, bodyOpen);
-	const symbol = span(kwTok, tokens[closeIdx]);
-	symbol.name = nameTok.text;
-	symbol.kind = KIND.EXTEND;
-	symbol.detail = "extend class";
-	symbol.children = parseTypeBody(tokens, bodyOpen, closeIdx, text);
-	return { symbol, next: closeIdx + 1 };
-}
-
 // Skips a top-level @directive (and anything else on its line).
 function skipDirective(tokens, i) {
 	const line = tokens[i].line;
@@ -367,86 +323,45 @@ function parse(text) {
 	let i = 0;
 	while (i < tokens.length) {
 		const t = tokens[i];
-		if (t.text === "@") {
-			i = skipDirective(tokens, i);
-			continue;
-		}
-		if (t.text === "extern") {
-			// extern fn name(...): no body; treat as a function.
-			const r = parseFunction(tokens, i + 1, { noBody: true }, text);
-			if (r && r.next > i + 1) {
-				const s = r.symbol;
-				s.start = t.start;
-				symbols.push(s);
-				i = r.next;
+		let result;
+		switch (t.text) {
+			case "@":
+				i = skipDirective(tokens, i);
 				continue;
-			}
+			case "extern":
+				result = parseFunction(tokens, i + 1, { noBody: true }, text);
+				if (result) result.symbol.start = t.start;
+				break;
+			case "fn":
+				result = parseFunction(tokens, i, {}, text);
+				break;
+			case "class":
+			case "struct":
+			case "union":
+			case "interface":
+			case "extend":
+				result = parseType(tokens, i, t.text, text);
+				break;
+			case "enum":
+				result = parseEnum(tokens, i);
+				break;
+			case "variant":
+				result = parseVariant(tokens, i);
+				break;
+			case "capability":
+				result = parseCapability(tokens, i);
+				break;
+			case "const":
+			case "mut":
+				result = parseDeclaration(tokens, i, t.text === "const" ? KIND.CONSTANT : KIND.VARIABLE);
+				break;
+		}
+		if (!result) {
 			i += 1;
 			continue;
 		}
-		if (t.text === "fn") {
-			const r = parseFunction(tokens, i, {}, text);
-			if (r) {
-				symbols.push(r.symbol);
-				i = r.next;
-				continue;
-			}
-			i += 1;
-			continue;
-		}
-		if (t.text === "class" || t.text === "struct" || t.text === "union") {
-			const r = parseType(tokens, i, text);
-			symbols.push(r.symbol);
-			i = r.next;
-			continue;
-		}
-		if (t.text === "enum") {
-			const r = parseEnum(tokens, i);
-			symbols.push(r.symbol);
-			i = r.next;
-			continue;
-		}
-		if (t.text === "variant") {
-			const r = parseVariant(tokens, i);
-			if (r) {
-				symbols.push(r.symbol);
-				i = r.next;
-				continue;
-			}
-		}
-		if (t.text === "capability") {
-			const r = parseCapability(tokens, i);
-			if (r) {
-				symbols.push(r.symbol);
-				i = r.next;
-				continue;
-			}
-		}
-		if (t.text === "const" || t.text === "mut") {
-			const r = parseDeclaration(tokens, i, t.text === "const" ? KIND.CONSTANT : KIND.VARIABLE);
-			if (r) {
-				symbols.push(r.symbol);
-				i = r.next;
-				continue;
-			}
-		}
-		if (t.text === "interface") {
-			const r = parseInterface(tokens, i, text);
-			symbols.push(r.symbol);
-			i = r.next;
-			continue;
-		}
-		if (t.text === "extend") {
-			const r = parseExtend(tokens, i, text);
-			if (r) {
-				symbols.push(r.symbol);
-				i = r.next;
-				continue;
-			}
-			i += 1;
-			continue;
-		}
-		i += 1;
+		symbols.push(result.symbol);
+		i = result.next;
 	}
 	return symbols;
 }
