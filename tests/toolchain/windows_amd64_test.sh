@@ -107,7 +107,7 @@ grep -Fq 'DIR64' "$work/console.txt"
 grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
 
-pure_build "$root/tests/toolchain/fixtures/windows_scalar_globals.meh" -o "$work/scalar-globals.exe"
+pure_build "$root/tests/toolchain/fixtures/windows_scalar_globals/main.meh" -o "$work/scalar-globals.exe"
 "$readobj" --sections "$work/scalar-globals.exe" > "$work/scalar-globals.txt"
 awk '/Name: [.]data / { getline; data = $2 }
      /Name: [.]bss / { getline; bss = $2 }
