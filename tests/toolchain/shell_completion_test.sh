@@ -5,15 +5,17 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${MEH_COMPILER:-$root/mehc/mehc}
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-completion.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
+export TERM=dumb HISTFILE=/dev/null INPUTRC=/dev/null ZDOTDIR="$work"
 
 "$compiler" completion bash > "$work/bash"
 "$compiler" completion zsh > "$work/zsh"
+"${BASH_FOR_TEST:-bash}" --noprofile --norc -c 'eval "$("$1" completion bash)" && complete -p mehc' bash "$compiler" >/dev/null
+zsh -fc 'autoload -Uz compinit; compinit -D; source <("$1" completion zsh); (( $+functions[_mehc] ))' zsh "$compiler"
 if "$compiler" completion fish > "$work/out" 2> "$work/err"; then exit 1; fi
 grep -q "unknown shell 'fish' (use bash or zsh)" "$work/err"
 cd "$work"
 mkdir build 'source files'
 touch 'two words.txt' 'source files/main.meh'
-export TERM=dumb HISTFILE=/dev/null INPUTRC=/dev/null ZDOTDIR="$work"
 for shell in "${BASH_FOR_TEST:-bash}" zsh; do
 	"$shell" -n "./${shell##*/}"
 	expect -f - "$shell" <<'EXPECT'
@@ -70,6 +72,7 @@ check {build --output two} {<build><--output><two words.txt>}
 check {build --output=two} {<build><--output=two words.txt>}
 check {build "two w} {<build><two words.txt>}
 check {build -osource\ files/ma} {<build><-osource files/main.meh>}
+check "build -osour\tma" {<build><-osource files/main.meh>}
 check {build -- two} {<build><--><two words.txt>}
 check {build -- --static-std} {<build><--><--static-std>}
 send "exit\r"

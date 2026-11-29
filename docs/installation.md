@@ -184,7 +184,7 @@ Use [Getting started](getting-started.md) after installation.
 In Bash, enable completion for the current session with:
 
 ```bash
-source <(mehc completion bash)
+eval "$(mehc completion bash)"
 ```
 
 In Zsh, initialise the completion system before sourcing the script. If your
