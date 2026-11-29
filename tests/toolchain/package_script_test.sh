@@ -28,17 +28,17 @@ run_package()
 
 archive_members()
 {
-	case $format in
-	zip) unzip -Z1 "$1" ;;
-	tgz) tar -tzf "$1" ;;
+	case $1 in
+	*.zip) unzip -Z1 "$1" ;;
+	*.tgz) tar -tzf "$1" ;;
 	esac
 }
 
 archive_read()
 {
-	case $format in
-	zip) unzip -p "$1" "$2" ;;
-	tgz) tar -xOzf "$1" "$2" ;;
+	case $1 in
+	*.zip) unzip -p "$1" "$2" ;;
+	*.tgz) tar -xOzf "$1" "$2" ;;
 	esac
 }
 
@@ -46,9 +46,9 @@ release_archive()
 (
 	output=$1
 	shift
-	case $format in
-	zip) rm -f "$output"; cd "$tmp/release"; zip -qr "$output" "$@" ;;
-	tgz) tar -czf "$output" -C "$tmp/release" "$@" ;;
+	case $output in
+	*.zip) rm -f "$output"; cd "$tmp/release"; zip -qr "$output" "$@" ;;
+	*.tgz) tar -czf "$output" -C "$tmp/release" "$@" ;;
 	esac
 )
 sysroots=$tmp/plugins
@@ -155,12 +155,12 @@ do
 	freebsd/arm64) set -- --sysroot "$sysroots/toolchain.freebsd-arm64@15.1" ;;
 	freebsd/x86_64) set -- --sysroot "$sysroots/toolchain.freebsd-amd64@15.1" ;;
 	esac
-	invocation="package $fixture -T $triple --format $format --force --stdlib $fixture/stdlib${*:+ $*}"
+	invocation="package $fixture -T $triple --format tgz --force --stdlib $fixture/stdlib${*:+ $*}"
 	grep -Fx "$invocation" "$log" >/dev/null || fail "missing canonical $target invocation"
 done
 grep -Fxq "package $fixture -T windows/x86_64 --format $format --force --stdlib $fixture/stdlib --shared-runtime external" "$log" ||
 	fail "missing Windows AMD64 shared compiler build"
-[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format $format --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
+[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
 [ "$(cat "$fixture/mehc/mehc")" = "cross target output" ] || fail "fixture did not simulate checkout compiler replacement"
 
 # Every platform that links the Meh libraries dynamically also publishes them
@@ -176,7 +176,7 @@ do
 	linux/x86_64) ext=so; image_target=x86_64-unknown-linux-musl ;;
 	freebsd/*) ext=so ;;
 	esac
-	archive=$libraries/meh-runtime-$leaf.$format
+	archive=$libraries/meh-runtime-$leaf.tgz
 	[ -f "$archive" ] || fail "missing $target library archive"
 	archive_members "$archive" >"$tmp/$leaf.list" || fail "could not list $archive"
 	grep -Fqx "lib/libmeh_runtime.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the runtime"
@@ -239,7 +239,7 @@ then
 	fail "tool install failure was ignored"
 fi
 [ "$(grep -c '^package ' "$log")" = 1 ] || fail "script built a target after tool install failure"
-[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format $format --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
+[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
 
 export PACKAGE_TEST_LOG="$log" PACKAGE_TEST_ROOT="$fixture" PACKAGE_TEST_FAIL=none
 export MEH_PLUGIN_DIR="$sysroots" MEHC="$tmp/fake-mehc"
@@ -303,17 +303,17 @@ linux_archive()
 {
 	printf 'archived Linux %s runtime\n' "$1" >"$payload/lib/libmeh_runtime.so"
 	printf 'archived Linux %s stdlib\n' "$1" >"$payload/lib/libmeh_std.so"
-	release_archive "$fixture/dist/repository-0.78.8-linux-$1.$format" \
+	release_archive "$fixture/dist/repository-0.78.8-linux-$1.tgz" \
 		repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
 }
 
 printf 'archived runtime\n' >"$payload/lib/libmeh_runtime.dylib"
 printf 'archived stdlib\n' >"$payload/lib/libmeh_std.dylib"
-release_archive "$fixture/dist/repository-0.78.8-darwin-arm64.$format" repository
-release_archive "$fixture/dist/repository-0.78.8-freebsd-arm64.$format" repository/bin
+release_archive "$fixture/dist/repository-0.78.8-darwin-arm64.tgz" repository
+release_archive "$fixture/dist/repository-0.78.8-freebsd-arm64.tgz" repository/bin
 printf 'archived FreeBSD runtime\n' >"$payload/lib/libmeh_runtime.so"
 printf 'archived FreeBSD stdlib\n' >"$payload/lib/libmeh_std.so"
-release_archive "$fixture/dist/repository-0.78.8-freebsd-x86_64.$format" \
+release_archive "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" \
 	repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
 for binary in mehc mehshape meh-tools mld mob mehloc; do : >"$payload/bin/$binary.exe"; done
 for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
@@ -325,9 +325,9 @@ rm -rf "$fixture/build/windows-x86_64-12345678"
 rm "$windows_archive"
 elf_compiler arm64 /lib/ld-linux-aarch64.so.1
 linux_archive arm64
-printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-x86_64.$format"
+printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-x86_64.tgz"
 rm -rf "$fixture/build/darwin-arm64" "$fixture/build/freebsd-x86_64"
-rm "$libraries/meh-runtime-freebsd-x86_64.$format" "$libraries/install-meh-runtime-freebsd-x86_64.sh"
+rm "$libraries/meh-runtime-freebsd-x86_64.tgz" "$libraries/install-meh-runtime-freebsd-x86_64.sh"
 : >"$log"
 run_package >"$tmp/resume.log" 2>&1
 [ "$(grep -c '^package ' "$log")" = 4 ] || fail "resume did not build precisely the missing or damaged archives"
@@ -338,13 +338,13 @@ grep -q ' -T freebsd/arm64 ' "$log" || fail "resume did not rebuild the old stat
 ! grep -q ' -T freebsd/x86_64 ' "$log" || fail "resume rebuilt the completed FreeBSD archive"
 grep -q ' -T aarch64-unknown-linux-musl ' "$log" || fail "resume reused a glibc archive"
 grep -q ' -T x86_64-unknown-linux-musl ' "$log" || fail "resume skipped a damaged Linux archive"
-archive=$libraries/meh-runtime-darwin-arm64.$format
+archive=$libraries/meh-runtime-darwin-arm64.tgz
 [ "$(archive_read "$archive" 'lib/libmeh_runtime.dylib')" = 'archived runtime' ] || fail "resume did not use the archived runtime"
-archive=$libraries/meh-runtime-freebsd-x86_64.$format
+archive=$libraries/meh-runtime-freebsd-x86_64.tgz
 for library in libmeh_runtime.so libmeh_std.so
 do
 	archive_read "$archive" "lib/$library" >"$tmp/resumed-library"
-	archive_read "$fixture/dist/repository-0.78.8-freebsd-x86_64.$format" "repository/lib/$library" >"$tmp/archived-library"
+	archive_read "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" "repository/lib/$library" >"$tmp/archived-library"
 	cmp -s "$tmp/resumed-library" "$tmp/archived-library" || fail "resume did not restore the archived $library"
 done
 [ -x "$libraries/install-meh-runtime-freebsd-x86_64.sh" ] || fail "resume did not restore the FreeBSD installer"
@@ -375,7 +375,7 @@ grep -Fq 'matching release bundle already exists' "$tmp/resume-warm.log" || fail
 ! grep -q 'linux-musl' "$log" || fail "resume installed a sysroot or rebuilt a valid musl archive"
 for arch in arm64 x86_64
 do
-	archive=$libraries/meh-runtime-linux-$arch.$format
+	archive=$libraries/meh-runtime-linux-$arch.tgz
 	[ "$(archive_read "$archive" lib/libmeh_runtime.so)" = "archived Linux $arch runtime" ] || fail "resume used the wrong Linux $arch runtime"
 	[ "$(archive_read "$archive" lib/libmeh_std.so)" = "archived Linux $arch stdlib" ] || fail "resume used the wrong Linux $arch stdlib"
 done
@@ -384,4 +384,4 @@ mv "$tmp/unused-sysroots/"* "$sysroots/"
 run_package --force >"$tmp/rebuild.log" 2>&1
 [ "$(grep -c '^package ' "$log")" = 7 ] || fail "--force did not rebuild every target"
 
-echo "package script ($format): ok"
+echo "package script (Windows $format): ok"

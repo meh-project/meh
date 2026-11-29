@@ -89,10 +89,10 @@ See the [backend guide](../meh-docs/darwin-arm64-backend.md) for boundaries and
 Portable archives and the macOS installer contain one Meh root with `bin/`,
 `lib/`, essential `docs/` and `stdlib/`. The compiler embeds matching library
 sources and target images; `--stdlib` selects an external tree. `./package`
-produces seven target ZIP archives and matching runtime bundles. ZIP packaging
-uses `zip` and `unzip`, and the corresponding runtime installers use `unzip`.
-Use `./package --format tgz` for gzip-compressed tar archives. For a single
-project, select ZIP with `mehc package --format zip`.
+produces gzip-compressed tar archives for macOS, Linux and FreeBSD, and ZIP
+archives for Windows amd64. The runtime bundles follow the same format.
+Use `./package --format tgz` to produce a Windows tarball as well. For a single
+project, select the archive format with `mehc package --format`.
 The Linux archives and runtime bundles use musl and require the matching
 musl loader at `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1`.
 On a clean release tag it reuses complete archives in `dist/` and
