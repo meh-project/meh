@@ -287,7 +287,7 @@ sed -n '/^fn arm64CoroutinePairCode(/,/^}/p' "$root/mehc/arm64_coroutine_wrapper
 sed -n '/^fn arm64CoroutineWrapperFrameCode(/,/^}/p' "$root/mehc/arm64_coroutine_wrapper_code.meh" >> "$tmp/unit/coroutine_tail.meh"
 sed '/^@inc compiler$/d' "$root/mehc/arm64_entry_adapter_code.meh" > "$tmp/unit/entry_adapter.meh"
 cp "$root/tests/toolchain/fixtures/arm64_coroutine_tail_unit.meh" "$tmp/unit/"
-sed -e '/^@inc compiler$/d' -e 's/compiler.FnSig/TestSignature/g' -e 's/arm64BorrowedArgumentOwners/argCancelOwners/g' -e 's/arm64CancellationTableCode/argCancelTable/g' -e 's/new compiler.SType(compiler.TK.Interface, 0, "any")/lifetimeType(TK.Interface, "any")/g' "$root/mehc/arm64_argument_cancellation_code.meh" > "$tmp/unit/argument_cancellation.meh"
+sed -e '/^@inc compiler$/d' -e '/^fn arm64InterfaceArgumentOwners(/,/^}/d' -e 's/compiler.FnSig/TestSignature/g' -e 's/arm64CancellationTableCode/argCancelTable/g' -e 's/new compiler.SType(compiler.TK.Interface, 0, "any")/lifetimeType(TK.Interface, "any")/g' "$root/mehc/arm64_argument_cancellation_code.meh" > "$tmp/unit/argument_cancellation.meh"
 printf '@mod mehc\n@inc arm64\n@inc arm64obj\n' > "$tmp/unit/argument_cancellation_table.meh"
 {
 	sed -n '/^fn arm64CExtern(/,/^}/p' "$root/mehc/arm64_c_extern.meh"
