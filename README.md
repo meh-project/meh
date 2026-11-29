@@ -42,7 +42,10 @@ mehc build
 mehc install
 ```
 
-The root `mehkfile` builds and installs `mehc`, `mehshape`, `meh-tools`, `mld`
+Use `mehc shape` wherever you previously invoked `mehshape`. It rewrites files
+in place by default. Use `mehc shape -p -` to format standard input to standard output.
+
+The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`
 and `mob`. `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.
 

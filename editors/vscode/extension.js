@@ -1,5 +1,5 @@
 // Meh language support: check/build/run commands that surface compiler
-// diagnostics, a document formatter backed by mehshape, and an outline via a
+// diagnostics, a document formatter backed by mehc shape, and an outline via a
 // DocumentSymbolProvider. Plain Node.js, no dependencies.
 "use strict";
 
@@ -90,11 +90,7 @@ function compilerBinary() {
 	return vscode.workspace.getConfiguration("meh").get("compiler", "mehc");
 }
 
-function shapeBinary() {
-	return vscode.workspace.getConfiguration("meh").get("shapeBinary", "mehshape");
-}
-
-// shapeToggleArgs returns the mehshape flags enabled by the meh.shape.*
+// shapeToggleArgs returns the mehc shape flags enabled by the meh.shape.*
 // settings, mirroring the CLI options the GUI toggles.
 function shapeToggleArgs() {
 	const cfg = vscode.workspace.getConfiguration("meh");
@@ -175,15 +171,15 @@ function parseSummary(output) {
 }
 
 function formatDocument(document) {
-	const bin = shapeBinary();
+	const bin = compilerBinary();
 	return new Promise((resolve) => {
 		// Format the editor's live text (not the on-disk file, which may lag
-		// unsaved edits) by piping it to mehshape over stdin.
-		const args = ["-p", ...shapeToggleArgs(), "-"];
+		// unsaved edits) by piping it to mehc shape over stdin.
+		const args = ["shape", "-p", ...shapeToggleArgs(), "-"];
 		runWithInput(bin, args, document.getText()).then((result) => {
 			if (result.error || result.code !== 0) {
 				const detail = result.stderr.trim() || (result.error && result.error.message) || "unknown error";
-				vscode.window.showErrorMessage("mehshape failed: " + detail);
+				vscode.window.showErrorMessage("mehc shape failed: " + detail);
 				resolve([]);
 				return;
 			}
@@ -204,7 +200,7 @@ function shapeActive() {
 	});
 }
 
-// shapeWorkspace runs mehshape over the first workspace folder, applying the
+// shapeWorkspace runs mehc shape over the first workspace folder, applying the
 // same toggle settings. The recursive option (-r) is what makes a directory
 // run useful, so it is forced on regardless of the setting.
 function shapeWorkspace() {
@@ -213,17 +209,17 @@ function shapeWorkspace() {
 		vscode.window.showWarningMessage("No workspace is open.");
 		return;
 	}
-	const bin = shapeBinary();
-	const args = ["-r", ...shapeToggleArgs(), folders[0].uri.fsPath];
+	const bin = compilerBinary();
+	const args = ["shape", "-r", ...shapeToggleArgs(), folders[0].uri.fsPath];
 	execFile(bin, args, (error, stdout, stderr) => {
 		if (error) {
-			vscode.window.showErrorMessage("mehshape failed: " + (error.message || ""));
+			vscode.window.showErrorMessage("mehc shape failed: " + (error.message || ""));
 			return;
 		}
 		if (stdout) {
-			vscode.window.showInformationMessage("mehshape: " + stdout.trim());
+			vscode.window.showInformationMessage("mehc shape: " + stdout.trim());
 		} else {
-			vscode.window.showInformationMessage("mehshape: no changes needed");
+			vscode.window.showInformationMessage("mehc shape: no changes needed");
 		}
 	});
 }

@@ -66,7 +66,6 @@ dist_package_pkg
 
 echo "==> verifying the tarball binary"
 codesign --verify --strict "$dist_root_dir/bin/mehc"
-codesign --verify --strict "$dist_root_dir/bin/mehshape"
 codesign --verify --strict "$dist_root_dir/bin/mob"
 codesign --verify --strict "$dist_root_dir/bin/mehloc"
 

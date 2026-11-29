@@ -116,7 +116,6 @@ do
 	done <"$list"
 	[ "$member_count" -eq 1 ] || fail "$name must contain exactly one meh/$compiler"
 
-	has_mehshape=0
 	has_meh_tools=0
 	has_mehloc=0
 	has_readme=0
@@ -153,7 +152,7 @@ do
 			*) fail "$name contains an unexpected install path: $rel" ;;
 		esac
 		case "$rel" in
-			bin/mehshape"$exe") has_mehshape=1 ;;
+			bin/mehshape"$exe") fail "$name contains obsolete $rel" ;;
 			bin/meh-tools"$exe") has_meh_tools=1 ;;
 			bin/mehloc"$exe") has_mehloc=1 ;;
 			docs/README.md) has_readme=1 ;;
@@ -162,7 +161,6 @@ do
 			stdlib/json/manifest.json) has_manifest=1 ;;
 		esac
 	done <"$list"
-	[ "$has_mehshape" -eq 1 ] || fail "$name is missing bin/mehshape$exe"
 	[ "$has_meh_tools" -eq 1 ] || fail "$name is missing bin/meh-tools$exe"
 	[ "$has_mehloc" -eq 1 ] || fail "$name is missing bin/mehloc$exe"
 	[ "$has_readme" -eq 1 ] || fail "$name is missing docs/README.md"
@@ -189,7 +187,7 @@ do
 	strings "$binary" | grep -Fqx "$embedded_version" || fail "$name contains a mehc binary without version $embedded_version"
 	if [ "$target_os" = freebsd ]; then
 		case "$target_arch" in arm64) machine=183 ;; x86_64) machine=62 ;; esac
-		for tool in mehc mehshape meh-tools mehloc
+		for tool in mehc meh-tools mehloc
 		do
 			tool_binary="$tmp/tool"
 			extract_member "$archive" "$payload_root/bin/$tool" >"$tool_binary" || fail "cannot extract $tool from $name"

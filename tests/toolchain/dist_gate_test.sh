@@ -49,9 +49,6 @@ install)
 		cp "$output" "$prefix/bin/mehc"
 		mkdir -p "$prefix/stdlib"
 		if [ "${TEST_CORRUPT:-}" = stage ]; then echo '# corrupted stage' >>"$prefix/bin/mehc"; fi
-	elif [ "$source" = "$TEST_FIXTURE/tools/mehshape" ]; then
-		echo "error: no mehkfile found" >&2
-		exit 1
 	else
 		cp "$TEST_COMPILER" "$prefix/bin/smoke"
 	fi
@@ -130,7 +127,7 @@ export BUILD_DIR=$tmp/build STAGE_DIR=$tmp/stage TARBALL_OUTPUT=$tmp/compiler.tg
 "$fixture/scripts/dist-signed-darwin.sh" >"$tmp/result" 2>&1 || { cat "$tmp/result"; exit 1; }
 [ "$(grep -c "^build $fixture/mehc/ " "$TEST_LOG")" = 3 ]
 [ "$(grep -c '^memory$' "$TEST_LOG")" = 1 ]
-[ -x "$STAGE_DIR/usr/local/meh/bin/mehshape" ]
+[ ! -e "$STAGE_DIR/usr/local/meh/bin/mehshape" ]
 [ -x "$STAGE_DIR/usr/local/meh/bin/mob" ]
 for document in README.md getting-started.md installation.md; do
 	cmp "$root/docs/$document" "$STAGE_DIR/usr/local/meh/docs/$document"

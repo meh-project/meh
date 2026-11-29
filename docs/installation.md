@@ -102,7 +102,7 @@ With `meh-bootstrap` beside this checkout, run from the checkout root:
 The script builds a temporary compiler before installing. Use `--prefix PATH`
 to choose the install location or set `MEH_STAGE1` to use another seed compiler.
 
-The repository distribution installs `mehc`, `mehshape`, `meh-tools`, `mld`, `mob`
+The repository distribution installs `mehc`, `meh-tools`, `mld`, `mob`
 and `mehloc` in `bin/`. Use `mehloc` to count lines of Meh source.
 Invoking install or package from the compiler's `mehc/` directory
 uses this same distribution plan. Ordinary compiler self-builds retain their

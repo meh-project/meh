@@ -109,9 +109,6 @@ dist_stage_verified() {
 	}
 	echo "timing: memory gate $(( $(date +%s) - dist_memory_started ))s" | tee "$dist_gate_dir/memory-timing.log"
 
-	echo "==> building mehshape with the final mehc"
-	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
-		"$mehc" build "$dist_root/tools/mehshape" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehshape" --force
 	echo "==> building mob with the final mehc"
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" build "$dist_root/tools/mob/main.meh" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mob" --force
@@ -125,8 +122,6 @@ dist_stage_verified() {
 	dist_root_dir="$dist_stage_dir$dist_prefix"
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" install "$dist_root/mehc" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehc" --prefix="$dist_root_dir" --force
-	# mehshape is a source directory, not an installable mehk project.
-	cp "$dist_build_dir/mehshape" "$dist_root_dir/bin/mehshape"
 	cp "$dist_build_dir/mob" "$dist_root_dir/bin/mob"
 	cp "$dist_build_dir/mehloc" "$dist_root_dir/bin/mehloc"
 	mkdir -p "$dist_root_dir/docs"
@@ -251,7 +246,6 @@ dist_package_tarball() {
 	# when extracted. Leaving it unsigned just prints a notice.
 	if [ "$dist_os" = "darwin" ]; then
 		dist_codesign_binary "$dist_root_dir/bin/mehc"
-		dist_codesign_binary "$dist_root_dir/bin/mehshape"
 		dist_codesign_binary "$dist_root_dir/bin/mob"
 		dist_codesign_binary "$dist_root_dir/bin/mehloc"
 	fi

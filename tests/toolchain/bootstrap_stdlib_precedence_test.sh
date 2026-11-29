@@ -30,7 +30,7 @@ ln -s "$ROOT/scripts" "$TMP/repo/scripts"
 # The source tree may contain an ignored compiler from an earlier checkout
 # build. Do not let that artefact satisfy this test before stage 1 has built
 # the fixture's compiler.
-rm -f "$TMP/repo/mehc/mehc" "$TMP/repo/tools/mehshape/mehshape" \
+rm -f "$TMP/repo/mehc/mehc" \
 	"$TMP/repo/tools/meh-tools/meh-tools" \
 	"$TMP/repo/mehc/libmeh_runtime.dylib" "$TMP/repo/mehc/libmeh_std.dylib" \
 	"$TMP/repo/mehc/libmeh_runtime.so" "$TMP/repo/mehc/libmeh_std.so"
