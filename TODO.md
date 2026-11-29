@@ -6,11 +6,6 @@ See [compiler status](../meh-docs/compiler-status.md) for findings and the
 The release build targets are macOS, Linux and FreeBSD on AMD64 and
 ARM64, and Windows on AMD64.
 
-## v0.82.0 Cortex-A76 acceptance
-
-- Build and run the Cortex-A76 acceptance controls on Raspberry Pi BCM2712
-  hardware.
-
 ## Windows AMD64
 
 - Verify Windows Unix-domain sockets.
