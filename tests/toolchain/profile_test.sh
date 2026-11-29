@@ -57,6 +57,25 @@ empty-symbol 0:50 1 <unresolved:0:50>
 failed-symboliser 0:60 1 <unresolved:0:60>
 unknown-image 9:10 1 <unresolved:9:10>
 CASES
+mkdir -p "$tmp/report-llvm/bin"
+cat > "$tmp/report-tools/uname" <<'SH'
+#!/bin/sh
+if [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi
+SH
+cat > "$tmp/report-llvm/bin/llvm-symbolizer-23" <<'SH'
+#!/bin/sh
+if [ "$1" = --version ]; then echo 'LLVM version 23.1.0'; exit 0; fi
+[ "$#" = 4 ] && [ "$1" = --demangle ] && [ "$2" = --inlining ] &&
+	[ "$3" = "--obj=$REPORT_IMAGE" ] && [ "$4" = 0x10 ] || exit 2
+echo elfFunction
+SH
+chmod +x "$tmp/report-llvm/bin/llvm-symbolizer-23"
+printf '\177ELF' > "$tmp/probe with spaces"
+printf 'MEHPROFILE 3\nsamples 1\ndropped 0\nimage 0 0x1000 %s\nsample 0:10\n' "$tmp/probe with spaces" > "$tmp/report.profile"
+REPORT_IMAGE="$tmp/probe with spaces" MEH_LLVM_PREFIX="$tmp/report-llvm" PATH="$tmp/report-tools:$PATH" \
+	TMPDIR="$tmp/report-temporary" bash "$root/scripts/profile-report.sh" "$tmp/report.profile" > "$tmp/report.out"
+grep -Fq elfFunction "$tmp/report.out" || fail 'ELF report did not use the resolved LLVM symboliser'
+grep -Fxq 'unresolved addresses: 0' "$tmp/report.out" || fail 'wrong ELF unresolved count'
 echo 'profile report controls: ok'
 [ "$mode" != report ] || exit 0
 

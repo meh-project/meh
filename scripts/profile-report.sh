@@ -9,7 +9,7 @@ profile=$1
 binary=${2:-}
 [[ -r $profile ]] || { echo "profile not readable: $profile" >&2; exit 1; }
 scripts=$(cd -- "$(dirname -- "$0")" && pwd)
-symbolizer=$(command -v llvm-symbolizer || sh "$scripts/llvm-tool.sh" llvm-symbolizer 2>/dev/null || true)
+symbolizer=$(sh "$scripts/llvm-tool.sh" llvm-symbolizer 2>/dev/null || true)
 tmp=$(mktemp "${TMPDIR:-/tmp}/meh-profile.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.images" "$tmp.stacks"' EXIT HUP INT TERM
 
@@ -50,8 +50,8 @@ resolve() {
 	elif [[ $(uname -s) == Darwin ]] && command -v atos >/dev/null 2>&1; then
 		address=$(printf '0x%x' "$((base + 0x$offset))")
 		name=$(atos -o "$path" -l "$base" "$address" 2>/dev/null | sed -n '1p' || true)
-	elif command -v llvm-symbolizer >/dev/null 2>&1; then
-		name=$(llvm-symbolizer --demangle --inlining --obj="$path" "0x$offset" 2>/dev/null | sed -n '1p' || true)
+	elif [[ -n $symbolizer ]]; then
+		name=$("$symbolizer" --demangle --inlining --obj="$path" "0x$offset" 2>/dev/null | sed -n '1p' || true)
 	elif command -v addr2line >/dev/null 2>&1; then
 		name=$(addr2line -f -C -e "$path" "0x$offset" 2>/dev/null | sed -n '1p' || true)
 	fi
