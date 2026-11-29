@@ -18,3 +18,9 @@ void windowSigned(int64_t value, meh_ret_windowSigned *out)
 {
 	*out = (meh_ret_windowSigned){.f0 = value * 2};
 }
+
+int64_t windowRouterCount(uint64_t handle, meh_list *routers)
+{
+	if ((handle != 42 && handle != 0) || routers == NULL) { return -1; }
+	return routers->length;
+}
