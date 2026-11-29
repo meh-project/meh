@@ -4,7 +4,6 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [[ $(uname -s) == Darwin ]] || { echo 'fixture requires macOS' >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-clang=$(sh "$root/scripts/llvm-tool.sh" clang)
 bound=$(command -v gtimeout || command -v timeout)
 for cpu in arm64 x86_64; do
 	for platform in darwin linux; do
@@ -22,7 +21,7 @@ for cpu in arm64 x86_64; do
 			}' "$tmp/helper.s" || { echo "scalar-dependent relocation branch: $platform/$cpu" >&2; exit 1; }
 		defines=(-DTEST_LINUX_CONTEXT=0)
 		[[ $platform != linux ]] || defines=(-DTEST_LINUX_CONTEXT=1)
-		"$bound" -k 2 60 "$clang" -arch "$cpu" -O2 "${defines[@]}" \
+		"$bound" -k 2 60 /usr/bin/cc -arch "$cpu" -O2 "${defines[@]}" \
 			"$root/tests/security/native_relocation/main.c" "$tmp/helper.s" -o "$tmp/test"
 		echo "$platform/$cpu instruction sequence:"
 		"$bound" -k 2 10 arch "-$cpu" "$tmp/test"

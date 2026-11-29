@@ -33,8 +33,7 @@ int main(void)
 	return lanes[0] != UINT64_MAX || lanes[1] != 0;
 }
 EOF
-		clang=$(sh "$root/scripts/llvm-tool.sh" clang)
-		"$clang" "$tmp/simd.c" -o "$tmp/simd"
+		xcrun cc "$tmp/simd.c" -o "$tmp/simd"
 		"$tmp/simd"
 		;;
 esac

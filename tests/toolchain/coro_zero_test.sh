@@ -50,5 +50,5 @@ int main(void) {
 	return 0;
 }
 C
-"${CC:-clang}" -O2 -Wall -Wextra -Werror "$tmp/zero.c" "$tmp/zero.s" -o "$tmp/zero"
+"${CC:-cc}" -O2 -Wall -Wextra -Werror "$tmp/zero.c" "$tmp/zero.s" -o "$tmp/zero"
 "$tmp/zero"

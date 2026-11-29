@@ -17,7 +17,7 @@ unset MEH_BACKEND_OBJECT_ONLY
 printf 'fn main() int64 { ret 17 }\n' > "$tmp/main.meh"
 
 if [ -n "$sysroot" ]; then
-	set -- -T freebsd/amd64 --sysroot "$sysroot" --linker ld.lld
+	set -- -T freebsd/amd64 --sysroot "$sysroot" --linker mld
 	switch=--static
 elif [ "$(uname -s)" = Darwin ]; then
 	set -- -T darwin/amd64 --linker mld
