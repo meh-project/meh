@@ -11,12 +11,17 @@ resolve_directory()
 		printf '%s\n' "$1/$name"
 		return
 	fi
+	if [ -x "$1/$name.exe" ] && [ -f "$1/$name.exe" ]; then
+		printf '%s\n' "$1/$name.exe"
+		return
+	fi
 	best=""
 	best_version=-1
 	for candidate in "$1/$name"-[0-9]*; do
 		[ -x "$candidate" ] && [ -f "$candidate" ] || continue
 		version=${candidate##*/}
 		version=${version#"$name"-}
+		version=${version%.exe}
 		case "$version" in ''|*[!0-9]*) continue ;; esac
 		if [ "$version" -gt "$best_version" ]; then best=$candidate; best_version=$version; fi
 	done
@@ -59,13 +64,15 @@ reject()
 }
 tool=$(resolve) || reject
 [ -x "$tool" ] && [ -f "$tool" ] || reject
-case $(basename "$tool") in lld|lld-[0-9]*) reject ;; esac
+driver=${tool##*/}
+driver=${driver%.exe}
+case "$driver" in lld|lld-[0-9]*) reject ;; esac
 version=$("$tool" --version 2>&1) || reject
 case "$name:$version" in
 	clang*:*[Cc]lang*) ;;
 	ld.lld:*LLD*GNU\ linkers*) ;;
 	ld64.lld:*LLD*|lld-link:*LLD*|wasm-ld:*LLD*)
-		case $(basename "$tool") in "$name"|"$name"-[0-9]*) ;; *) reject ;; esac ;;
+		case "$driver" in "$name"|"$name"-[0-9]*) ;; *) reject ;; esac ;;
 	llvm-*:*LLVM*|opt:*LLVM*|llc:*LLVM*|dsymutil:*LLVM*) ;;
 	*) reject ;;
 esac

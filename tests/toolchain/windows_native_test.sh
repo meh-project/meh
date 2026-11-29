@@ -14,6 +14,8 @@ case "$stdlib" in /*|[A-Za-z]:*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 export WINDOWS_AMD64_RUNNER="${WINDOWS_AMD64_RUNNER:-env}"
 readobj=$(sh "$root/scripts/llvm-tool.sh" llvm-readobj)
 llvm_bin=$(dirname "$readobj")
+llvm_suffix=
+case "$readobj" in *.exe) llvm_suffix=.exe ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-windows-native.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -40,9 +42,9 @@ int runner_status(void)
 }
 C
 printf 'LIBRARY KERNEL32.dll\nEXPORTS\n GetModuleHandleA\n GetProcAddress\n GetCurrentProcess\n' > "$work/runner/kernel.def"
-"$llvm_bin/llvm-dlltool" -m i386:x86-64 -d "$work/runner/kernel.def" -l "$work/runner/kernel.lib"
+"$llvm_bin/llvm-dlltool$llvm_suffix" -m i386:x86-64 -d "$work/runner/kernel.def" -l "$work/runner/kernel.lib"
 clang --target=x86_64-pc-windows-msvc -c "$work/check.c" -o "$work/check.obj"
-"$llvm_bin/llvm-ar" rcs "$work/runner/check.lib" "$work/check.obj"
+"$llvm_bin/llvm-ar$llvm_suffix" rcs "$work/runner/check.lib" "$work/check.obj"
 cat > "$work/runner/marker.s" <<'ASM'
 .text
 .globl windows_path_marker

@@ -527,6 +527,14 @@ The test runs a project in a directory with spaces and non-ASCII characters,
 restores its executable from the build cache and checks that a failed link
 preserves the executable.
 
+To verify Unix-domain sockets and CPU sampling against Windows thread counters,
+run the native acceptance test in an AMD64 Windows POSIX shell with Clang and
+LLVM tools on `PATH`.
+
+```sh
+sh tests/toolchain/windows_native_test.sh 'C:/Tools/mehc.exe' 'C:/Source/meh/stdlib'
+```
+
 When building macOS output from Windows, give the built-in Mach-O linker a
 locally staged SDK via `--sysroot` or an absolute `SDKROOT` path. If the
 inputs need compiler-rt builtins, point `MEH_DARWIN_BUILTINS` to a matching
