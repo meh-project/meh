@@ -490,12 +490,12 @@ From a checkout with an existing `mehc`, build the Windows AMD64
 distribution with the following command.
 
 ```sh
-mehc package . --target windows/amd64 --shared-runtime external --stdlib ./stdlib
+mehc package . --target windows/amd64 --format zip --shared-runtime external --stdlib ./stdlib
 ```
 
 Extract the archive and keep its `bin` and `stdlib` directories together.
 The shared providers and their import libraries live beside `mehc.exe` in
-`bin`. The release script also writes `dist/libraries/meh-runtime-windows-x86_64.tgz`
+`bin`. The release script also writes `dist/libraries/meh-runtime-windows-x86_64.zip`
 for applications that only need the shared providers. Put the DLLs next to
 the application executable or on `PATH`.
 

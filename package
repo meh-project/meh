@@ -3,11 +3,31 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 rebuild=no
-case $# in
-0) ;;
-1) if [ "$1" = --force ]; then rebuild=yes; else echo 'usage: package [--force]' >&2; exit 2; fi ;;
-*) echo 'usage: package [--force]' >&2; exit 2 ;;
-esac
+archive_format=zip
+usage() { echo 'usage: package [--force] [--format zip|tgz]'; }
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	--force) rebuild=yes ;;
+	--format)
+		[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+		shift
+		case $1 in zip|tgz) archive_format=$1 ;; *) usage >&2; exit 2 ;; esac
+		;;
+	-h|--help) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+	shift
+done
+
+if [ "$archive_format" = zip ]; then
+	for tool in zip unzip
+	do
+		command -v "$tool" >/dev/null 2>&1 || {
+			echo "error: ZIP packaging requires $tool" >&2
+			exit 1
+		}
+	done
+fi
 
 base=${root##*/}
 release=
@@ -118,6 +138,35 @@ done
 # assembled here from the plan's per-target build directories.
 dist_dir=$root/dist/libraries
 
+archive_members()
+{
+	case $archive_format in
+	zip) unzip -tq "$1" >/dev/null && unzip -Z1 "$1" ;;
+	tgz) tar -tzf "$1" ;;
+	esac
+}
+
+archive_read()
+{
+	case $archive_format in
+	zip) unzip -p "$1" "$2" ;;
+	tgz) tar -xOzf "$1" "$2" ;;
+	esac
+}
+
+write_runtime_archive()
+(
+	archive_stage=$(mktemp -d "${1%/*}/.bundle.XXXXXX") || exit 1
+	trap 'rm -rf "$archive_stage"' EXIT
+	trap 'exit 1' HUP INT TERM
+	output=$archive_stage/bundle.$archive_format
+	case $archive_format in
+	zip) ( cd "$2" && zip -qr "$output" "$3" ) || exit 1 ;;
+	tgz) tar -czf "$output" -C "$2" "$3" || exit 1 ;;
+	esac
+	mv -f "$output" "$1"
+)
+
 linux_musl_arch()
 {
 	case $1 in
@@ -131,8 +180,8 @@ existing_release()
 {
 	[ -n "$release" ] || return 1
 	target=$1
-	archive=$root/dist/$base-$release-${target%/*}-${target#*/}.tgz
-	[ -s "$archive" ] && tar -tzf "$archive" >"$tmp/archive-members" 2>/dev/null || return 1
+	archive=$root/dist/$base-$release-${target%/*}-${target#*/}.$archive_format
+	[ -s "$archive" ] && archive_members "$archive" >"$tmp/archive-members" 2>/dev/null || return 1
 	exe=
 	[ "${target%/*}" != windows ] || exe=.exe
 	for binary in mehc mehshape meh-tools mld mob
@@ -163,7 +212,7 @@ existing_release()
 		aarch64) machine='ARM aarch64' ;;
 		x86_64) machine=x86-64 ;;
 		esac
-		tar -xOzf "$archive" "$base/bin/mehc" >"$tmp/archive-mehc" 2>/dev/null || return 1
+		archive_read "$archive" "$base/bin/mehc" >"$tmp/archive-mehc" 2>/dev/null || return 1
 		description=$(LC_ALL=C file -b "$tmp/archive-mehc" 2>/dev/null) || return 1
 		case "$description," in
 		"ELF 64-bit LSB "*"executable, $machine, "*"interpreter /lib/ld-musl-$musl_arch.so.1,"*) ;;
@@ -221,6 +270,7 @@ write_runtime_installer()
 set -eu
 platform='$1/$2'
 library_extension='$ext'
+archive_format='$archive_format'
 HEADER
 	cat >>"$script" <<'INSTALLER'
 host_os=
@@ -250,11 +300,12 @@ if [ ! -s "$payload/archive.b64" ]; then
 	echo "error: the embedded archive is missing from this script" >&2
 	exit 1
 fi
-if base64 -d <"$payload/archive.b64" >"$payload/archive.tgz" 2>/dev/null; then
+archive=$payload/archive.$archive_format
+if base64 -d <"$payload/archive.b64" >"$archive" 2>/dev/null; then
 	:
-elif base64 -D <"$payload/archive.b64" >"$payload/archive.tgz" 2>/dev/null; then
+elif base64 -D <"$payload/archive.b64" >"$archive" 2>/dev/null; then
 	:
-elif tr -d '\n' <"$payload/archive.b64" | openssl base64 -d >"$payload/archive.tgz" 2>/dev/null; then
+elif tr -d '\n' <"$payload/archive.b64" | openssl base64 -d >"$archive" 2>/dev/null; then
 	:
 else
 	echo "error: no base64 decoder found; this script needs base64 or openssl" >&2
@@ -266,7 +317,14 @@ if ! mkdir -p "$prefix"; then
 	echo "error: could not create $prefix; run this script with sudo, or set MEH_PREFIX" >&2
 	exit 1
 fi
-if ! tar -xzf "$payload/archive.tgz" -C "$prefix"; then
+unpack()
+{
+	case $archive_format in
+	zip) unzip -oq "$archive" -d "$prefix" ;;
+	tgz) tar -xzf "$archive" -C "$prefix" ;;
+	esac
+}
+if ! unpack; then
 	echo "error: could not unpack the shared Meh libraries into $prefix" >&2
 	exit 1
 fi
@@ -301,7 +359,7 @@ runtime_bundle_matches()
 	[ -s "$1" ] && [ -x "$2" ] || return 1
 	for library in libmeh_runtime libmeh_std
 	do
-		tar -xOzf "$1" "lib/$library.$ext" >"$tmp/current-library" 2>/dev/null &&
+		archive_read "$1" "lib/$library.$ext" >"$tmp/current-library" 2>/dev/null &&
 			cmp -s "$tmp/current-library" "$stage/lib/$library.$ext" || return 1
 	done
 	sed '1,/^#--MEH-RUNTIME-ARCHIVE--$/d' "$2" >"$tmp/current-installer" || return 1
@@ -316,20 +374,20 @@ bundle_windows_libraries()
 	if [ -z "$packaged" ]; then
 		images=$(library_build_dir windows x86_64 meh_runtime.dll) || return 1
 	fi
-	archive=$dist_dir/meh-runtime-windows-x86_64.tgz
+	archive=$dist_dir/meh-runtime-windows-x86_64.$archive_format
 	same=yes
 	for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
 	do
 		if [ -n "$packaged" ]; then
-			tar -xOzf "$packaged" "$base/bin/$member" >"$stage/bin/$member" || return 1
+			archive_read "$packaged" "$base/bin/$member" >"$stage/bin/$member" || return 1
 		else
 			cp "$images/$member" "$stage/bin/" || return 1
 		fi
-		if ! tar -xOzf "$archive" "bin/$member" >"$tmp/current-library" 2>/dev/null ||
+		if ! archive_read "$archive" "bin/$member" >"$tmp/current-library" 2>/dev/null ||
 			! cmp -s "$tmp/current-library" "$stage/bin/$member"; then same=no; fi
 	done
 	if [ "$same" = no ]; then
-		tar -czf "$stage/bundle.tgz" -C "$stage" bin && mv "$stage/bundle.tgz" "$archive" || return 1
+		write_runtime_archive "$archive" "$stage" bin || return 1
 	fi
 	echo "package: libraries windows/x86_64: $archive" >&2
 }
@@ -358,7 +416,7 @@ bundle_libraries()
 	do
 		if [ -n "$packaged" ]; then
 			# A resumed release may no longer have its original build outputs.
-			if ! tar -xOzf "$packaged" "$base/lib/$library.$ext" >"$stage/lib/$library.$ext"; then
+			if ! archive_read "$packaged" "$base/lib/$library.$ext" >"$stage/lib/$library.$ext"; then
 				echo "error: could not read $library.$ext from $packaged" >&2
 				return 1
 			fi
@@ -368,13 +426,13 @@ bundle_libraries()
 		fi
 	done
 	mkdir -p "$dist_dir" || return 1
-	archive=$dist_dir/meh-runtime-$name_os-$name_arch.tgz
+	archive=$dist_dir/meh-runtime-$name_os-$name_arch.$archive_format
 	installer=$dist_dir/install-meh-runtime-$name_os-$name_arch.sh
 	if [ -n "$packaged" ] && runtime_bundle_matches "$archive" "$installer"; then
 		echo "package: libraries $name: matching release bundle already exists" >&2
 		return 0
 	fi
-	tar -czf "$archive" -C "$stage" lib || {
+	write_runtime_archive "$archive" "$stage" lib || {
 		echo "error: could not write the $name library archive: $archive" >&2
 		return 1
 	}
@@ -406,7 +464,7 @@ package_target()
 			set -- --sysroot "$sysroot"
 			;;
 		esac
-		set -- "$driver" package "$root" -T "$triple" --force --stdlib "$root/stdlib" "$@"
+		set -- "$driver" package "$root" -T "$triple" --format "$archive_format" --force --stdlib "$root/stdlib" "$@"
 		run_step "$name" "$@"
 	fi
 	case $name in
