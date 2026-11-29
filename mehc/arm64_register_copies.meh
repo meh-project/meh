@@ -10,6 +10,9 @@ class Arm64RegisterCopies
 	epochs:[]int64
 	epoch:int64
 	next:int64
+	// Only registers which participated in a copy or received a known zero
+	// can have a second carrier. A later write starts a unique value.
+	shared:uint64
 
 	fn init()
 	{
@@ -28,11 +31,12 @@ class Arm64RegisterCopies
 	{
 		self.values[number] = self.next; self.next += 1
 		self.epochs[number] = self.epoch
+		self.shared &= ~(uint64(1) << number)
 	}
 
 	fn preferred(number:int64) int64
 	{
-		if number == 18 or number >= 28 { ret number }
+		if number == 18 or number >= 28 or (self.shared & (uint64(1) << number)) == 0 { ret number }
 		value = self.value(number)
 		// Prefer allocated homes and incoming arguments over expression
 		// temporaries. A fixed order keeps equivalent choices deterministic.
@@ -52,13 +56,15 @@ class Arm64RegisterCopies
 
 	fn step(effect:Arm64MachineInstruction) bool
 	{
-		if effect.kind == Arm64MachineKind.Boundary { self.epoch += 1; ret false }
+		if effect.kind == Arm64MachineKind.Boundary { self.epoch += 1; self.shared = 0; ret false }
 		i = effect.item.instruction
-		if effect.item.expression != nil { self.epoch += 1; ret false }
+		if effect.item.expression != nil { self.epoch += 1; self.shared = 0; ret false }
 		if i.opcode == arm64.MOVZ and i.immediate == 0 and effect.destination != nil and
 			effect.destination.kind == arm64.RegisterGPR and effect.destination.width == 64
 		{
-			self.values[effect.destination.number] = 0; self.epochs[effect.destination.number] = self.epoch; ret false
+			self.values[effect.destination.number] = 0; self.epochs[effect.destination.number] = self.epoch
+			self.shared |= uint64(1) << effect.destination.number
+			ret false
 		}
 		if effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg and i.rn.width == 64 and
 			effect.destination.kind == arm64.RegisterGPR and effect.destination.width == 64 and
@@ -68,6 +74,7 @@ class Arm64RegisterCopies
 			if destination == source { ret true }
 			value = self.value(source); redundant = self.value(destination) == value
 			self.values[destination] = value; self.epochs[destination] = self.epoch
+			self.shared |= (uint64(1) << source) | (uint64(1) << destination)
 			ret redundant
 		}
 		if effect.destination != nil and effect.destination.kind == arm64.RegisterGPR { self.write(effect.destination.number) }
@@ -80,7 +87,7 @@ class Arm64RegisterCopies
 // Register identities never describe cached memory contents.
 fn arm64FillRegisterCopyEffect(item:arm64obj.Item, frameSize:int64, effect:Arm64MachineInstruction)
 {
-	arm64FillMachineItemEffect(item, frameSize, effect); effect.item = item
+	arm64ClassifyMachineItem(item, frameSize, effect); effect.item = item
 	if item == nil or item.kind != arm64obj.ItemInstruction or item.expression != nil or item.instruction == nil { ret }
 	i = item.instruction
 	if i.opcode < arm64.LDR or i.opcode > arm64.STRH or i.rd == nil or i.memory == nil or
@@ -108,11 +115,11 @@ fn arm64ForwardMemoryRegisters(effect:Arm64MachineInstruction, state:Arm64Regist
 {
 	item = effect.item; i = item.instruction
 	base = i.memory.base; value = i.rd
-	if base.kind == arm64.RegisterGPR { base = arm64.GPR(state.preferred(base.number), 64) }
+	base = arm64ForwardScalarRegister(base, state)
 	if effect.kind == Arm64MachineKind.Store and value.kind == arm64.RegisterGPR
 	{
 		if state.value(value.number) == 0 { value = arm64.ZR(value.width) }
-		else { value = arm64.GPR(state.preferred(value.number), value.width) }
+		else { value = arm64ForwardScalarRegister(value, state) }
 	}
 	if base.number == i.memory.base.number and base.kind == i.memory.base.kind and value.number == i.rd.number and value.kind == i.rd.kind { ret item, nil }
 	result, err = arm64CopyRegisterInstruction(item); if err != nil { ret nil, err }
@@ -168,7 +175,7 @@ fn arm64ForwardRegisterCopyItems(items:[]arm64obj.Item, frameSize:int64) []arm64
 		if effect.kind == Arm64MachineKind.Load or effect.kind == Arm64MachineKind.Store
 		{
 			forwarded, forwardError = arm64ForwardMemoryRegisters(effect, state); if forwardError != nil { ret nil, forwardError }
-			arm64FillRegisterCopyEffect(forwarded, frameSize, effect); item = forwarded
+			if forwarded != item { arm64FillRegisterCopyEffect(forwarded, frameSize, effect); item = forwarded }
 		}
 		else
 		{
