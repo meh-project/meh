@@ -102,6 +102,17 @@ must contain a compiler with the matching musl interpreter to be reused. Use
 require a self-hosting fixpoint. Builds, installation and packaging do not need
 the docs checkout.
 
+To check cold compiler build time, run
+`scripts/check-static-build-time.sh pinned BASELINE_BUILDER CANDIDATE_BUILDER [CANDIDATE_REV]`.
+Supply a baseline compiler built from the pinned revision (`bebab921`). For a
+historical comparison, pass its matching source revision in place of `pinned`.
+The candidate revision defaults to HEAD. The check runs three alternating pairs
+of `mehc build mehc --static` on the same machine with fresh caches and absent
+outputs. It fails when at least two pairs exceed the wall-time budget of 5% or an
+ARM64 reachability or function-generation budget of 10%. Each failing pair
+must also exceed one second for that metric. The check records per-build traces
+and timings under `/tmp/meh-build`.
+
 ## Memory operation tracing
 
 On native Darwin ARM64, use `--runtime full` with `MEH_MEMORY_TRACE_OUTPUT` to capture bounded

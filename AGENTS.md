@@ -21,6 +21,9 @@
 - Use Go instead of Ruby for little utilities.
 - Keep `./package` focused strictly on building archives and library bundles;
   keep release acceptance gates outside `./package`.
+- Check compiler build-performance changes and release candidates with
+  `scripts/check-static-build-time.sh` against a pinned known-good revision
+  and matching builder. Review regressions before advancing that baseline.
 - Resolve cross-target sysroots from installed `mehc` toolchain plugins
   (`MEH_PLUGIN_DIR`, `XDG_CACHE_HOME/meh/plugins`, `$HOME/.cache/meh/plugins`)
   when explicit sysroot overrides are unset.
