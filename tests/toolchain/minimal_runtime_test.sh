@@ -12,28 +12,11 @@ fail()
 	exit 1
 }
 
-find_tool()
-{
-	name=$1
-	for candidate in "$(command -v "$name" 2>/dev/null || true)" \
-		"/opt/homebrew/opt/llvm/bin/$name" \
-		"/opt/homebrew/opt/llvm@23/bin/$name" \
-		"/usr/local/opt/llvm/bin/$name" \
-		"/usr/lib/llvm-23/bin/$name"
-	do
-		if [ -x "$candidate" ]; then
-			echo "$candidate"
-			return 0
-		fi
-	done
-	fail "LLVM $name not found"
-}
-
 scope=${1:-all}
 case "$scope" in all|arithmetic|symbols) ;; *) fail 'usage: minimal_runtime_test.sh [all|arithmetic|symbols]';; esac
 
 [ -x "$compiler" ] || fail "compiler not found: $compiler"
-llvm_opt=$(find_tool opt)
+llvm_opt=$(sh "$root/scripts/llvm-tool.sh" opt)
 check_arithmetic_ir()
 {
 	# Both freestanding providers must resolve checked arithmetic diagnostics.
@@ -82,11 +65,11 @@ check_runtime_symbols()
 }
 check_runtime_symbols
 if [ "$scope" = symbols ]; then exit 0; fi
-llvm_nm=$(find_tool llvm-nm)
-llvm_llc=$(find_tool llc)
+llvm_nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm)
+llvm_llc=$(sh "$root/scripts/llvm-tool.sh" llc)
 check_arithmetic_ir
 if [ "$scope" = arithmetic ]; then exit 0; fi
-llvm_objdump=$(find_tool llvm-objdump)
+llvm_objdump=$(sh "$root/scripts/llvm-tool.sh" llvm-objdump)
 fixture="$root/tests/toolchain/fixtures/freestanding/minimal_objects.meh"
 linker_script="$root/tests/toolchain/fixtures/freestanding/kernel_minimal.ld"
 

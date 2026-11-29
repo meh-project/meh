@@ -9,14 +9,6 @@ cleanup() {
 }
 trap cleanup EXIT
 timeout_bin=$(command -v gtimeout || command -v timeout)
-find_tool() {
-	command -v "$1" || {
-		for prefix in /opt/homebrew/opt/llvm /usr/local/opt/llvm /usr/lib/llvm-23; do
-			if [[ -x $prefix/bin/$1 ]]; then printf '%s\n' "$prefix/bin/$1"; return; fi
-		done
-		return 1
-	}
-}
 run_build() {
 	local log=$1; shift
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
@@ -35,7 +27,8 @@ export MEH_CACHE_DIR=$tmp/cache
 mkdir "$tmp/unit"
 cp "$root/mehc/pooka_elf.meh" "$tmp/unit/pooka_elf.meh"
 cp "$root/tests/toolchain/fixtures/ennui_pooka/elf_unit.meh" "$tmp/unit/main.meh"
-"$(find_tool llvm-mc)" --triple=aarch64-none-elf --mcpu=cortex-a76 --filetype=obj \
+llvm_mc=$(sh "$root/scripts/llvm-tool.sh" llvm-mc)
+"$llvm_mc" --triple=aarch64-none-elf --mcpu=cortex-a76 --filetype=obj \
 	"$root/tests/toolchain/fixtures/ennui_pooka/relocations.s" -o "$tmp/reference.o"
 run_build "$tmp/adapter.log" "$tmp/unit" --runtime full --static-runtime --static-stdlib --opt=balanced -o "$tmp/adapter"
 MEH_LEAK=1 "$timeout_bin" -k 5 60 "$tmp/adapter" "$tmp/reference.o" > "$tmp/adapter.stdout" 2> "$tmp/adapter.stderr"
@@ -205,14 +198,16 @@ SCRIPT
 kernel_options=("${native_options[@]}" --linker-script "$tmp/kernel.ld")
 MEH_EXTERNAL_TOOLS=deny run_build "$tmp/kernel.log" "${kernel_options[@]}" -o "$tmp/kernel"
 "$tmp/mld" --format elf,raw -o "$tmp/kernel" "$tmp/kernel.pook"
-"$(find_tool llvm-readelf)" -lW "$tmp/kernel.elf" > "$tmp/kernel.headers"
+llvm_readelf=$(sh "$root/scripts/llvm-tool.sh" llvm-readelf)
+llvm_objcopy=$(sh "$root/scripts/llvm-tool.sh" llvm-objcopy)
+"$llvm_readelf" -lW "$tmp/kernel.elf" > "$tmp/kernel.headers"
 grep -Fx 'Entry point 0x80000' "$tmp/kernel.headers"
 awk '/^  LOAD / { print $(NF-2) $(NF-1) }' "$tmp/kernel.headers" | grep -Fx RE
 grep -Eq '^  LOAD .* R +0x1000$' "$tmp/kernel.headers"
 grep -Eq '^  LOAD .* RW +0x1000$' "$tmp/kernel.headers"
-"$(find_tool llvm-readelf)" --symbols "$tmp/kernel.elf" > "$tmp/kernel.symbols"
+"$llvm_readelf" --symbols "$tmp/kernel.elf" > "$tmp/kernel.symbols"
 grep -Eq ' FUNC +GLOBAL +DEFAULT +[0-9]+ Boot$' "$tmp/kernel.symbols"
-"$(find_tool llvm-objcopy)" -O binary "$tmp/kernel.elf" "$tmp/reference.img"
+"$llvm_objcopy" -O binary "$tmp/kernel.elf" "$tmp/reference.img"
 cmp "$tmp/kernel.img" "$tmp/reference.img"
 "$tmp/mld" --format elf --entry Helper -o "$tmp/override.elf" "$tmp/kernel.pook"
 if cmp -s "$tmp/kernel.elf" "$tmp/override.elf"; then

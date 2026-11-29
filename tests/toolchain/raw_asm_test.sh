@@ -12,26 +12,9 @@ fail()
 	exit 1
 }
 
-find_tool()
-{
-	name=$1
-	for candidate in "$(command -v "$name" 2>/dev/null || true)" \
-		"/opt/homebrew/opt/llvm/bin/$name" \
-		"/opt/homebrew/opt/llvm@23/bin/$name" \
-		"/usr/local/opt/llvm/bin/$name" \
-		"/usr/lib/llvm-23/bin/$name"
-	do
-		if [ -x "$candidate" ]; then
-			echo "$candidate"
-			return 0
-		fi
-	done
-	fail "LLVM $name not found"
-}
-
 [ -x "$compiler" ] || fail "compiler not found: $compiler"
-llvm_nm=$(find_tool llvm-nm)
-llvm_objdump=$(find_tool llvm-objdump)
+llvm_nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm)
+llvm_objdump=$(sh "$root/scripts/llvm-tool.sh" llvm-objdump)
 fixture="$root/tests/toolchain/fixtures/freestanding/raw_asm.meh"
 linker_script="$root/tests/toolchain/fixtures/freestanding/kernel.ld"
 

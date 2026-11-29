@@ -428,23 +428,6 @@ if "$compiler" lib abi "$clib" >"$tmp/cabi.json" 2>"$tmp/cabi.err"; then
 fi
 grep -q 'no embedded Meh ABI contract' "$tmp/cabi.err" || fail "missing no-contract diagnostic"
 
-find_tool()
-{
-	name=$1
-	for candidate in "$(command -v "$name" 2>/dev/null || true)" \
-		"/opt/homebrew/opt/llvm/bin/$name" \
-		"/opt/homebrew/opt/llvm@23/bin/$name" \
-		"/usr/local/opt/llvm/bin/$name" \
-		"/usr/lib/llvm-23/bin/$name"
-	do
-		if [ -x "$candidate" ]; then
-			echo "$candidate"
-			return 0
-		fi
-	done
-	fail "LLVM $name not found"
-}
-
 expect_rejection()
 {
 	source=$1
@@ -657,7 +640,7 @@ expect_rejection "$invalid/duplicate.meh" 'exported by more than one @dynlib lib
 
 # Rewrite the contract in a copy of an actual linked library. This keeps
 # version and target validation independent of compiler test-only switches.
-llvm_objcopy=$(find_tool llvm-objcopy)
+llvm_objcopy=$(sh "$root/scripts/llvm-tool.sh" llvm-objcopy)
 case "$(uname -s)" in
 Darwin) abi_section='__DATA,__meh_abi' ;;
 *) abi_section='.mehabi' ;;

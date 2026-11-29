@@ -12,16 +12,7 @@ fail()
 	exit 1
 }
 
-find_tool()
-{
-	for candidate in "$(command -v llvm-nm 2>/dev/null || true)" /opt/homebrew/opt/llvm/bin/llvm-nm /opt/homebrew/opt/llvm@23/bin/llvm-nm
-	do
-		if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
-	done
-	fail "llvm-nm not found"
-}
-
-llvm_nm=$(find_tool)
+llvm_nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm)
 fixture="$root/tests/toolchain/fixtures/freestanding/basic_aggregates.meh"
 linker_script="$root/tests/toolchain/fixtures/freestanding/kernel.ld"
 

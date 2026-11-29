@@ -12,28 +12,11 @@ fail()
 	exit 1
 }
 
-find_tool()
-{
-	name=$1
-	for candidate in "$(command -v "$name" 2>/dev/null || true)" \
-		"/opt/homebrew/opt/llvm/bin/$name" \
-		"/opt/homebrew/opt/llvm@23/bin/$name" \
-		"/usr/local/opt/llvm/bin/$name" \
-		"/usr/lib/llvm-23/bin/$name"
-	do
-		if [ -x "$candidate" ]; then
-			echo "$candidate"
-			return 0
-		fi
-	done
-	fail "LLVM $name not found"
-}
-
 [ -x "$seed" ] || fail "stage1 compiler not found: $seed"
 fixture="$root/tests/toolchain/fixtures/freestanding/kernel_lifecycle.meh"
 none_ld="$root/tests/toolchain/fixtures/freestanding/kernel.ld"
 minimal_ld="$root/tests/toolchain/fixtures/freestanding/kernel_minimal.ld"
-llvm_nm=$(find_tool llvm-nm)
+llvm_nm=$(sh "$root/scripts/llvm-tool.sh" llvm-nm)
 
 # The bootstrap only needs to understand this ordinary standard-library module;
 # freestanding code generation is owned by the self-hosted compiler.
@@ -148,7 +131,7 @@ grep -q -- '-mcpu=cortex-a76' "$tmpd/cpu.log" \
 gzip -t "$cpu_project/kernel-gzip.img" \
 	|| fail "freestanding gzip image is invalid"
 gzip -dc "$cpu_project/kernel-gzip.img" >"$tmpd/kernel-gzip.raw"
-llvm_objcopy=$(find_tool llvm-objcopy)
+llvm_objcopy=$(sh "$root/scripts/llvm-tool.sh" llvm-objcopy)
 "$llvm_objcopy" -O binary "$cpu_project/kernel.elf" "$tmpd/kernel.raw"
 case $(od -An -tx1 -N2 "$tmpd/kernel.raw" | tr -d ' ') in
 1f8b) fail "elf,raw target was replaced with gzip output" ;;
