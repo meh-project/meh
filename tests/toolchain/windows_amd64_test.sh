@@ -1035,6 +1035,14 @@ grep -Fq 'Name: mehfn.MehRuntimeDiagnosticsFull' "$work/shared-runtime/runtime.t
 grep -Fq 'Symbol: CommandLineToArgvW' "$work/shared-runtime/runtime.txt"
 run_windows "$work/shared-runtime/app.exe" runtime
 
+PATH="$work/deny:$PATH" "$compiler" build "$work/shared-runtime/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime auto --shared-runtime external --static-stdlib -o "$work/shared-runtime/auto.exe"
+"$readobj" --coff-imports "$work/shared-runtime/auto.exe" > "$work/shared-runtime/auto-imports.txt"
+grep -Fq 'Name: meh_runtime.dll' "$work/shared-runtime/auto-imports.txt"
+"$readobj" --coff-imports "$work/shared-runtime/meh_runtime.dll" > "$work/shared-runtime/auto-runtime.txt"
+if grep -Eq 'Symbol: (GetThreadContext|GetThreadTimes|Thread32First)' "$work/shared-runtime/auto-runtime.txt"; then exit 1; fi
+run_windows "$work/shared-runtime/auto.exe" runtime
+
 cp -R "$root/tests/toolchain/fixtures/windows_console_input" "$work/"
 "$compiler" build "$work/windows_console_input/main.meh" --stdlib "$stdlib" \
 	--target windows/amd64 --runtime full --static-runtime --static-stdlib --cc "$clang" --sysroot "$work/sdk" \
