@@ -1011,6 +1011,27 @@ grep -Fq 'Symbol: GetCurrentThreadId' "$work/hosted-recursive.txt"
 grep -Fq 'SET_FPREG' "$work/hosted-recursive.txt"
 run_windows "$work/hosted-recursive.exe"
 
+mkdir "$work/hosted-string-constant"
+cat > "$work/hosted-string-constant/main.meh" <<'MEH'
+@inc os
+fn background() { sleep(5) }
+fn check() int64
+{
+	sleep(1)
+	if os.Separator == "\\" { ret 73 }
+	ret 1
+}
+fn main() int64
+{
+	task = co background()
+	detach(task)
+	ret check()
+}
+MEH
+PATH="$work/deny:$PATH" "$compiler" build "$work/hosted-string-constant/main.meh" --stdlib "$stdlib" \
+	--target windows/amd64 --runtime full --static-runtime --static-stdlib -o "$work/hosted-string-constant/app.exe"
+run_windows "$work/hosted-string-constant/app.exe"
+
 mkdir "$work/shared-runtime"
 cat > "$work/shared-runtime/main.meh" <<'MEH'
 @inc strings
