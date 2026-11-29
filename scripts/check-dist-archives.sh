@@ -41,6 +41,7 @@ do
 		meh-*-linux-x86_64.tgz) suffix=-linux-x86_64.tgz; target_os=linux; target_arch=x86_64 ;;
 		meh-*-freebsd-arm64.tgz) suffix=-freebsd-arm64.tgz; target_os=freebsd; target_arch=arm64 ;;
 		meh-*-freebsd-x86_64.tgz) suffix=-freebsd-x86_64.tgz; target_os=freebsd; target_arch=x86_64 ;;
+		meh-*-windows-x86_64.tgz) suffix=-windows-x86_64.tgz; target_os=windows; target_arch=x86_64 ;;
 		meh-*-darwin-arm64.tar.gz) suffix=-darwin-arm64.tar.gz; target_os=darwin; target_arch=arm64 ;;
 		meh-*-darwin-x86_64.tar.gz) suffix=-darwin-x86_64.tar.gz; target_os=darwin; target_arch=x86_64 ;;
 		meh-*-darwin-aarch64.tar.gz) suffix=-darwin-aarch64.tar.gz; target_os=darwin; target_arch=arm64 ;;
@@ -49,8 +50,12 @@ do
 		meh-*-linux-aarch64.tar.gz) suffix=-linux-aarch64.tar.gz; target_os=linux; target_arch=arm64 ;;
 		meh-*-freebsd-arm64.tar.gz) suffix=-freebsd-arm64.tar.gz; target_os=freebsd; target_arch=arm64 ;;
 		meh-*-freebsd-x86_64.tar.gz) suffix=-freebsd-x86_64.tar.gz; target_os=freebsd; target_arch=x86_64 ;;
+		meh-*-windows-x86_64.tar.gz) suffix=-windows-x86_64.tar.gz; target_os=windows; target_arch=x86_64 ;;
 		*) fail "unrecognised compiler archive name: $name" ;;
 	esac
+	exe=
+	[ "$target_os" != windows ] || exe=.exe
+	compiler=bin/mehc$exe
 	version=${name#meh-}
 	version=${version%"$suffix"}
 	[ -n "$version" ] || fail "archive name has no version: $name"
@@ -73,11 +78,14 @@ do
 			case "$clean" in */) clean=${clean%/} ;; *) break ;; esac
 		done
 		case "$clean" in
-			meh/bin/mehc) compiler_member=$member; payload_root=meh; member_count=$((member_count + 1)) ;;
-			*/meh/bin/mehc) compiler_member=$member; payload_root=${clean%/bin/mehc}; member_count=$((member_count + 1)) ;;
+			meh/"$compiler"|*/meh/"$compiler")
+				compiler_member=$member
+				payload_root=${clean%/"$compiler"}
+				member_count=$((member_count + 1))
+				;;
 		esac
 	done <"$list"
-	[ "$member_count" -eq 1 ] || fail "$name must contain exactly one meh/bin/mehc"
+	[ "$member_count" -eq 1 ] || fail "$name must contain exactly one meh/$compiler"
 
 	has_mehshape=0
 	has_meh_tools=0
@@ -113,18 +121,18 @@ do
 			*) fail "$name contains an unexpected install path: $rel" ;;
 		esac
 		case "$rel" in
-			bin/mehshape) has_mehshape=1 ;;
-			bin/meh-tools) has_meh_tools=1 ;;
-			bin/mehloc) has_mehloc=1 ;;
+			bin/mehshape"$exe") has_mehshape=1 ;;
+			bin/meh-tools"$exe") has_meh_tools=1 ;;
+			bin/mehloc"$exe") has_mehloc=1 ;;
 			docs/README.md) has_readme=1 ;;
 			docs/getting-started.md) has_guide=1 ;;
 			docs/installation.md) has_installation=1 ;;
 			stdlib/json/manifest.json) has_manifest=1 ;;
 		esac
 	done <"$list"
-	[ "$has_mehshape" -eq 1 ] || fail "$name is missing bin/mehshape"
-	[ "$has_meh_tools" -eq 1 ] || fail "$name is missing bin/meh-tools"
-	[ "$has_mehloc" -eq 1 ] || fail "$name is missing bin/mehloc"
+	[ "$has_mehshape" -eq 1 ] || fail "$name is missing bin/mehshape$exe"
+	[ "$has_meh_tools" -eq 1 ] || fail "$name is missing bin/meh-tools$exe"
+	[ "$has_mehloc" -eq 1 ] || fail "$name is missing bin/mehloc$exe"
 	[ "$has_readme" -eq 1 ] || fail "$name is missing docs/README.md"
 	[ "$has_guide" -eq 1 ] || fail "$name is missing docs/getting-started.md"
 	[ "$has_installation" -eq 1 ] || fail "$name is missing docs/installation.md"
@@ -132,11 +140,12 @@ do
 
 	binary="$tmp/mehc-$archive_count"
 	tar -xOzf "$archive" "$compiler_member" >"$binary" || fail "cannot extract mehc from $name"
-	description=$(file "$binary")
+	description=$(file -b "$binary")
 	case "$target_os" in
 		darwin) case "$description" in *Mach-O*) ;; *) fail "$name claims darwin but contains: $description" ;; esac ;;
 		linux) case "$description" in *ELF*) ;; *) fail "$name claims linux but contains: $description" ;; esac ;;
 		freebsd) case "$description" in *ELF*) ;; *) fail "$name claims freebsd but contains: $description" ;; esac ;;
+		windows) case "$description" in *'PE32+ executable'*' x86-64'*) ;; *) fail "$name claims windows amd64 but contains: $description" ;; esac ;;
 	esac
 	case "$target_arch" in
 		arm64) case "$description" in *arm64*|*aarch64*) ;; *) fail "$name claims arm64 but contains: $description" ;; esac ;;
