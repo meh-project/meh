@@ -271,7 +271,7 @@ RUBY
 	cmp "$work/expected" "$work/rejected"
 	printf '\nmut Text:string = "owned module state"\n' >> "$work/modules/left/left.meh"
 	if "$compiler" build "$work/modules/main.meh" --stdlib "$stdlib" --target darwin/amd64 -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
-	grep -Fq 'module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
+	grep -Fq 'module global requires an integer, bool, float32, float64 or a supported hosted managed handle' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
 	cmp "$work/expected" "$work/rejected"
 	if "$compiler" build "$work/providers/main.meh" --stdlib "$stdlib" --target darwin/amd64 --cc /usr/bin/false -o "$work/rejected" > "$work/reject.log" 2>&1; then exit 1; fi
 	grep -Fq 'provider.s' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }

@@ -23,7 +23,7 @@ cp "$fixture/imports-main.meh" "$work/imports-programme/main.meh"
 cp -R "$fixture/imports/." "$work/imports/"
 cp -R "$fixture/imports/." "$work/imports-programme/"
 mkdir "$work/reject/bad"
-printf '@mod bad\nmut value:int32=1\n' > "$work/reject/bad/bad.meh"
+printf '@mod bad\nmut value:string="owned module state"\n' > "$work/reject/bad/bad.meh"
 cp "$fixture/owned-main.meh" "$work/owned-programme/main.meh"
 cp "$fixture/classes-main.meh" "$work/class-programme/main.meh"
 cp "$fixture/nested-main.meh" "$work/nested-programme/main.meh"
@@ -94,7 +94,7 @@ if [ -n "${AMD64_EXECUTABLE_RUNNER:-}" ]; then run "$AMD64_EXECUTABLE_RUNNER" "$
  for rejection in imported-global managed borrowed-class class-destructors class-cycle owned-borrow recursive nullable union-managed union-record-arm union-c-record union-foreign field-move free; do
   case "$rejection" in
    imported-global) body='@inc ./bad
-fn Run() uint64 { ret 0 }'; message='module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle without storage attributes';;
+fn Run() uint64 { ret 0 }'; message='module global requires an integer, bool, float32, float64 or a supported hosted managed handle without storage attributes';;
    managed) body='struct Outer { points:[]Point }
 fn Run() uint64 { p=new Outer; ret 0 }'; message='minimal freestanding runtime supports only data-only class and struct fields';;
    borrowed-class) body='class Box { value:uint64 }

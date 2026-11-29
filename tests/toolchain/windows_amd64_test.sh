@@ -107,6 +107,13 @@ grep -Fq 'DIR64' "$work/console.txt"
 grep -Fq 'ALLOC_SMALL size=40' "$work/console.txt"
 run_windows "$work/console.exe"
 
+pure_build "$root/tests/toolchain/fixtures/windows_scalar_globals.meh" -o "$work/scalar-globals.exe"
+"$readobj" --sections "$work/scalar-globals.exe" > "$work/scalar-globals.txt"
+awk '/Name: [.]data / { getline; data = $2 }
+     /Name: [.]bss / { getline; bss = $2 }
+     END { exit !(data == "0x14" && bss == "0x8") }' "$work/scalar-globals.txt"
+run_windows "$work/scalar-globals.exe"
+
 cp "$work/console.exe" "$work/console-first.exe"
 rm "$work/console.exe"
 MEHK_CACHE_REPORT="$work/console-warm.status" pure_build "$work/console/main.meh" -o "$work/console.exe" > "$work/console-warm.log" 2>&1

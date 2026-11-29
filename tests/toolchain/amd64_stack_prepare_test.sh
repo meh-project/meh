@@ -194,7 +194,7 @@ if [ "$mode" = globals ]; then
 	printf '\nstruct UnsupportedGlobalRecord { value:int64 }\nmut unsupportedOwnedGlobal:UnsupportedGlobalRecord\n' >> "$work/stdlib/runtime/runtime.meh"
 	printf 'preserve output\n' > "$work/runtime.o"; cp "$work/runtime.o" "$work/expected"
 	if native > "$work/rejected.log" 2>&1; then printf 'Unverified global representation accepted\n' >&2; exit 1; fi
-	grep -F 'module global requires int64, uint64, bool, float32, float64 or a supported hosted managed handle' "$work/rejected.log" >/dev/null || { cat "$work/rejected.log"; exit 1; }
+	grep -F 'module global requires an integer, bool, float32, float64 or a supported hosted managed handle' "$work/rejected.log" >/dev/null || { cat "$work/rejected.log"; exit 1; }
 	cmp "$work/expected" "$work/runtime.o"
 	cp "$work/saved-runtime.meh" "$work/stdlib/runtime/runtime.meh"
 fi
