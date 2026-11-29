@@ -53,6 +53,9 @@ to fail on warnings. Advisories pass this gate. Invalid input fails either way.
 Use `mehdoc --format html .` to render the public API of a checked project.
 Markdown and versioned JSON are also available. [Semantic documentation](docs/semantic-documentation.md)
 
+Use `mehc test` for named cases, allocation budgets, seeded properties and function coverage.
+Compare repeated timings with `mehc bench compare`. [Application testing](docs/application-testing.md)
+
 The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`,
 `mob`, `mehdoc`, `mehdep`, `mehprof` and `mehloc`. Use `mehc build --record FILE` with
 `mehdep` to explore [build decisions](docs/build-records.md).

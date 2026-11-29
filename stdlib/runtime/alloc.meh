@@ -107,7 +107,9 @@ fn allocInit()
 	allocEnsureLock()
 }
 
-fn runtimeRawAlloc(size:uint64) uint64
+fn runtimeRawAlloc(size:uint64) uint64 { ret allocMeasuredRequest(size, true) }
+
+fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 {
 	if runtimeDiagnosticsEnabled { memoryStatsAdd(MemoryStatRawAllocs, 1) }
 	if size == 0 { size = 1 }
@@ -124,12 +126,17 @@ fn runtimeRawAlloc(size:uint64) uint64
 		if runtimeDiagnosticsEnabled { memoryStatsAdd(MemoryStatDirectMaps, 1) }
 		rawStore64(base, 0, DirectFlag)
 		rawStore64(base, 8, pages)
+		if runtimeDiagnosticsEnabled and countScope
+		{
+			allocEnsureLock(); allocLockEnter(); countScopedAllocation(size); allocLockExit()
+		}
 		if runtimeDiagnosticsEnabled { memoryTraceAllocate(base + AllocHeaderSize, size, pages - AllocHeaderSize, false) }
 		ret base + AllocHeaderSize
 	}
 	sizeClass = allocClass(total)
 	allocEnsureLock()
 	allocLockEnter()
+	if runtimeDiagnosticsEnabled and countScope { countScopedAllocation(size) }
 	block = allocPop(sizeClass); reused = block != uint(0)
 	if block == uint(0)
 	{
@@ -183,4 +190,55 @@ fn classAlloc(size:int64) uint64
 	rawStore32(ptr, 0, 1)
 	if runtimeLeakTrackingEnabled { leakRegister(ptr, 4, size) }
 	ret ptr
+}
+
+// Allocation scopes are owned by a logical coroutine, or by its native thread
+// when outside the scheduler. The allocator lock protects the list and its
+// counters. Scope bookkeeping bypasses the counted allocator.
+mut allocationScopeHead:uint64 = 0
+
+fn countScopedAllocation(size:uint64)
+{
+	if allocationScopeHead == 0 { ret }
+	task = runtimeCurrentCoro(); thread:uint64
+	if task == 0 { thread = runtimeThreadID() }
+	for record = allocationScopeHead; record != 0; record = rawLoadPtr(record, 0)
+	{
+		if rawLoadPtr(record, 8) == task and rawLoadPtr(record, 16) == thread
+		{
+			rawStore64(record, 24, rawLoad64(record, 24) + 1)
+			rawStore64(record, 32, rawLoad64(record, 32) + int64(size))
+		}
+	}
+}
+
+// RuntimeMeasureAllocations measures raw allocation requests made by body.
+fn RuntimeMeasureAllocations(body:fn ()) int64, int64
+{
+	if !runtimeDiagnosticsEnabled { ret -1, -1 }
+	allocEnsureLock()
+	record = allocMap(uint(RuntimePageSize))
+	task = runtimeCurrentCoro()
+	rawStorePtr(record, 8, task)
+	if task == 0 { rawStorePtr(record, 16, runtimeThreadID()) }
+	allocLockEnter()
+	rawStorePtr(record, 0, allocationScopeHead); allocationScopeHead = record
+	allocLockExit()
+	body()
+	allocLockEnter()
+	count = rawLoad64(record, 24); amount = rawLoad64(record, 32)
+	prior:uint64 = 0
+	for current = allocationScopeHead; current != 0; current = rawLoadPtr(current, 0)
+	{
+		if current == record
+		{
+			if prior == 0 { allocationScopeHead = rawLoadPtr(record, 0) }
+			else { rawStorePtr(prior, 0, rawLoadPtr(record, 0)) }
+			break
+		}
+		prior = current
+	}
+	allocLockExit()
+	_ = coroMemRelease(record, uint(RuntimePageSize))
+	ret count, amount
 }
