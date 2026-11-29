@@ -51,6 +51,31 @@ printf '.section .drectve,"yn"\n.ascii " /EXPORT:Allocation=vendor_allocate"\n' 
 "$readobj" --coff-exports allocation.dll > allocation.txt
 grep -Fq 'Name: Allocation' allocation.txt
 
+mkdir sanitizer-hint
+(
+	cd sanitizer-hint
+	cat > provider.c <<'C'
+#pragma comment(linker, SANITIZER_HINT)
+__declspec(dllexport) int provider(void) { return 73; }
+C
+	for hint in INFERASANLIBS INFERASANLIBS:nO INFERASANLIBS:YES; do
+		"$clang" --target=x86_64-pc-windows-msvc "-DSANITIZER_HINT=\"/$hint\"" -c provider.c -o provider.obj
+		if [ "$hint" = INFERASANLIBS:YES ]; then
+			if "$mld" --pe --dll -o invalid.dll provider.obj > invalid.log 2>&1; then exit 1; fi
+			grep -Fq 'unsupported linker directive: INFERASANLIBS' invalid.log
+			continue
+		fi
+		output=enabled.dll
+		if [ "$hint" = INFERASANLIBS:nO ]; then output=disabled.dll; fi
+		"$mld" --pe --dll -o "$output" provider.obj
+		"$readobj" --coff-exports "$output" | grep -Fxq '  Name: provider'
+	done
+	"$clang" --target=x86_64-pc-windows-msvc -fsanitize=address '-DSANITIZER_HINT="/INFERASANLIBS"' \
+		-c provider.c -o instrumented.obj
+	if "$mld" --pe --dll -o invalid.dll instrumented.obj > invalid.log 2>&1; then exit 1; fi
+	grep -Fq 'undefined or discarded symbol __asan_init' invalid.log
+)
+
 cat > visibility.c <<'C'
 __attribute__((visibility("hidden"))) int vendor_internal(void) { return 73; }
 __declspec(dllexport) int vendor_public(void) { return vendor_internal(); }
