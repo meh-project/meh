@@ -59,6 +59,71 @@ extend class IrGen
 		ret result
 	}
 
+	fn prepareMethodArguments(arguments:[]syntax.Node, sig:FnSig) string, []ExprValue, ExprValue, bool
+	{
+		variadic = sig != nil and sigVariadic(sig)
+		fix = 0
+		if sig != nil
+		{
+			fix = sigFixedParamCount(sig)
+		}
+		packed = new ExprValue("", makeType(TK.Invalid))
+		spreadIdx = -1
+		if variadic and len(arguments) > 0 and arguments[len(arguments) - 1].flag
+		{
+			spreadIdx = len(arguments) - 1
+		}
+		args = ""
+		ownedBorrowedArgs = new([]ExprValue)
+		borrowedSourceTemporary = false
+		for i = 0; i < len(arguments); i += 1
+		{
+			// A spread passes the list through as the last
+			// argument; the variadic tail is packed.
+			if variadic and i >= fix and i != spreadIdx
+			{
+				packed = self.packVariadic(arguments, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+				args = args + self.argSep(args) + "ptr " + packed.value
+				break
+			}
+			arg = self.genExpr(arguments[i])
+			arg = self.ownMethodRecordArgument(arg, sig, i)
+			parameterName = ""
+			if sig != nil and i < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[i]) }
+			consumed = self.methodParamConsumesFor(sig, arg.typ, parameterName)
+			if sig != nil and i < len(sig.paramNames)
+			{
+				parameterName, pty = splitNameType(sig.paramNames[i])
+				pt = self.typeFromTypeName(pty)
+				consumed = self.methodParamConsumesFor(sig, pt, parameterName)
+				if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
+				else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
+			}
+			if irBorrowsParameter(sig, parameterName) and arg.owned
+			{
+				borrowedSourceTemporary = true
+			}
+			if consumed and self.needsArgRetainValue(arg)
+			{
+				self.emitManagedRetain(arg.value, arg.typ)
+			}
+			else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
+			{
+				self.rootCancellationTemporary(arg)
+				append(ownedBorrowedArgs, arg)
+			}
+			args = args + self.argSep(args) + self.llvmType(arg.typ) + " " + arg.value
+		}
+		// A variadic call with no tail arguments still passes an
+		// empty list.
+		if variadic and spreadIdx < 0 and len(packed.value) == 0
+		{
+			packed = self.packVariadic(arguments, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
+			args = args + self.argSep(args) + "ptr " + packed.value
+		}
+		ret args, ownedBorrowedArgs, packed, borrowedSourceTemporary
+	}
+
 	fn genMemberCall(n:syntax.Node) ExprValue
 	{
 		// A module-qualified call pkg.Name(...): the object is an imported
@@ -415,63 +480,7 @@ if n.text == "close"
 							self.emitInterfaceRetain(obj.value)
 							manualReceiverRetained = sig != nil and sig.ownership == "manual"
 						}
-						args = ""
-						ownedBorrowedArgs = new([]ExprValue)
-						borrowedSourceTemporary = false
-						variadic = sig != nil and sigVariadic(sig)
-						fix = 0
-						if sig != nil
-						{
-							fix = sigFixedParamCount(sig)
-						}
-						packed = new ExprValue("", makeType(TK.Invalid))
-						spreadIdx = -1
-						if variadic and len(n.extra) > 0 and n.extra[len(n.extra) - 1].flag
-						{
-							spreadIdx = len(n.extra) - 1
-						}
-						for i = 0; i < len(n.extra); i += 1
-						{
-							if variadic and i >= fix and i != spreadIdx
-							{
-								packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
-								args = args + self.argSep(args) + "ptr " + packed.value
-								break
-							}
-							arg = self.genExpr(n.extra[i])
-							arg = self.ownMethodRecordArgument(arg, sig, i)
-							parameterName = ""
-							if sig != nil and i < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[i]) }
-							consumed = self.methodParamConsumesFor(sig, arg.typ, parameterName)
-							if sig != nil and i < len(sig.paramNames)
-							{
-								parameterName, pty = splitNameType(sig.paramNames[i])
-								pt = self.typeFromTypeName(pty)
-								consumed = self.methodParamConsumesFor(sig, pt, parameterName)
-								if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
-								else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
-							}
-							if irBorrowsParameter(sig, parameterName) and arg.owned
-							{
-								borrowedSourceTemporary = true
-							}
-							if consumed and self.needsArgRetainValue(arg)
-							{
-								self.emitManagedRetain(arg.value, arg.typ)
-							}
-							else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
-							{
-								self.rootCancellationTemporary(arg)
-								append(ownedBorrowedArgs, arg)
-							}
-							args = args + self.argSep(args) + self.llvmType(arg.typ) + " " + arg.value
-						}
-						if variadic and spreadIdx < 0 and len(packed.value) == 0
-						{
-							packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
-							args = args + self.argSep(args) + "ptr " + packed.value
-						}
-						sig = iface.methods[n.text]
+						args, ownedBorrowedArgs, packed, borrowedSourceTemporary = self.prepareMethodArguments(n.extra, sig)
 						retTy = "void"
 						if sig != nil
 						{
@@ -550,66 +559,7 @@ if n.text == "close"
 						// A later argument can park before the receiver reaches the
 						// callee. Track that owned reference until its transfer.
 						self.rootCancellationTemporary(receiverOwner)
-						variadic = sig != nil and sigVariadic(sig)
-						fix = 0
-						if sig != nil
-						{
-							fix = sigFixedParamCount(sig)
-						}
-						packed = new ExprValue("", makeType(TK.Invalid))
-						spreadIdx = -1
-						if variadic and len(n.extra) > 0 and n.extra[len(n.extra) - 1].flag
-						{
-							spreadIdx = len(n.extra) - 1
-						}
-						args = ""
-						ownedBorrowedArgs = new([]ExprValue)
-						borrowedSourceTemporary = false
-						for i = 0; i < len(n.extra); i += 1
-						{
-							// A spread passes the list through as the last
-							// argument; the variadic tail is packed.
-							if variadic and i >= fix and i != spreadIdx
-							{
-								packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
-								args = args + self.argSep(args) + "ptr " + packed.value
-								break
-							}
-							arg = self.genExpr(n.extra[i])
-							arg = self.ownMethodRecordArgument(arg, sig, i)
-							parameterName = ""
-							if sig != nil and i < len(sig.paramNames) { parameterName, _ = splitNameType(sig.paramNames[i]) }
-							consumed = self.methodParamConsumesFor(sig, arg.typ, parameterName)
-							if sig != nil and i < len(sig.paramNames)
-							{
-								parameterName, pty = splitNameType(sig.paramNames[i])
-								pt = self.typeFromTypeName(pty)
-								consumed = self.methodParamConsumesFor(sig, pt, parameterName)
-								if pt.kind == TK.Interface or pt.kind == TK.Float { arg = self.coerceTo(arg, pt) }
-								else if arg.typ.kind == TK.Nil { arg = new ExprValue("null", pt) }
-							}
-							if irBorrowsParameter(sig, parameterName) and arg.owned
-							{
-								borrowedSourceTemporary = true
-							}
-							if consumed and self.needsArgRetainValue(arg)
-							{
-								self.emitManagedRetain(arg.value, arg.typ)
-							}
-							else if !consumed and arg.owned and (self.isManaged(arg.typ) or arg.typ.kind == TK.Err)
-							{
-								self.rootCancellationTemporary(arg)
-								append(ownedBorrowedArgs, arg)
-							}
-							args = args + self.argSep(args) + self.llvmType(arg.typ) + " " + arg.value
-						}
-						// A variadic call with no tail arguments still passes an
-						// empty list.
-						if variadic and spreadIdx < 0 and len(packed.value) == 0
-						{
-							packed = self.packVariadic(n.extra, fix, variadicListType(sig.paramNames[len(sig.paramNames) - 1]))
-							args = args + self.argSep(args) + "ptr " + packed.value
-						}
+						args, ownedBorrowedArgs, packed, borrowedSourceTemporary = self.prepareMethodArguments(n.extra, sig)
 						retTy = self.fnResultType(sig)
 						if borrowedSelf and receiverOwner.owned and !manualReceiverRetained
 						{
