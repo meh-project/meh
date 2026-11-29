@@ -78,6 +78,9 @@ runtime="$provider_dir/libmeh_runtime_full.dylib"
 library="$provider_dir/libmeh_std_full.dylib"
 probe="$tmp/mehc/probe"
 [ -f "$runtime" ] && [ -f "$library" ] || fail 'full shared library pair missing'
+# Precompiled clients can import this helper from the ordered TimSort path.
+/usr/bin/nm -gjU "$library" > "$tmp/exports"
+grep -Fxq '_mehfn.sort.orderedMinRun' "$tmp/exports" || fail 'standard-library provider is missing the ordered TimSort helper'
 /usr/bin/nm -u "$probe" > "$tmp/imports"
 for symbol in mehfn.io.ReadAll mehfn.os.Getenv; do
 	grep -Fq "_$symbol" "$tmp/imports" || fail "executable embedded $symbol instead of importing it"
