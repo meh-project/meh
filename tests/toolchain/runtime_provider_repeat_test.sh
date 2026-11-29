@@ -49,6 +49,12 @@ for step in first repeat; do
 		grep -Fq "BUILD $tmp/project/demo: up to date (cached)" "$tmp/$step.log"
 		grep -Fq 'libmeh_runtime.dylib: up to date (cached)' "$tmp/$step.log"
 		grep -Fq 'libmeh_std.dylib: up to date (cached)' "$tmp/$step.log"
+		for output in "$tmp/project/demo" libmeh_runtime.dylib libmeh_std.dylib; do
+			grep -Fq "$output cache-analysis-reused" "$tmp/$step.log" || {
+				echo "Warm build repeated analysis for $output" >&2
+				exit 1
+			}
+		done
 		if grep -Eq ' arm64-(reachability|validation|functions|object|link)$' "$tmp/$step.log"; then cat "$tmp/$step.log" >&2; exit 1; fi
 		find "$tmp/project" -name '*.dylib' -type f -exec stat -f '%N:%i:%m:%c:%z' {} + | sort > "$tmp/provider-stat-after"
 		stat -f '%N:%i:%m:%c:%z' "$tmp/project/demo" >> "$tmp/provider-stat-after"
