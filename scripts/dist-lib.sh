@@ -112,6 +112,9 @@ dist_stage_verified() {
 	echo "==> building mob with the final mehc"
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" build "$dist_root/tools/mob/main.meh" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mob" --force
+	echo "==> building mehdoc with the final mehc"
+	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
+		"$mehc" build "$dist_root/tools/mehdoc" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehdoc" --force
 	echo "==> building mehloc with the final mehc"
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" build "$dist_root/tools/mehloc" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehloc" --force
@@ -123,6 +126,7 @@ dist_stage_verified() {
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" install "$dist_root/mehc" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehc" --prefix="$dist_root_dir" --force
 	cp "$dist_build_dir/mob" "$dist_root_dir/bin/mob"
+	cp "$dist_build_dir/mehdoc" "$dist_root_dir/bin/mehdoc"
 	cp "$dist_build_dir/mehloc" "$dist_root_dir/bin/mehloc"
 	mkdir -p "$dist_root_dir/docs"
 	cp "$dist_root/docs/README.md" "$dist_root/docs/getting-started.md" \
@@ -257,6 +261,7 @@ dist_package_tarball() {
 	if [ "$dist_os" = "darwin" ]; then
 		dist_codesign_binary "$dist_root_dir/bin/mehc"
 		dist_codesign_binary "$dist_root_dir/bin/mob"
+		dist_codesign_binary "$dist_root_dir/bin/mehdoc"
 		dist_codesign_binary "$dist_root_dir/bin/mehloc"
 	fi
 	output="${TARBALL_OUTPUT:-${OUTPUT:-$dist_root/meh-$dist_version-$dist_os-$dist_arch.tar.gz}}"

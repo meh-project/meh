@@ -50,8 +50,11 @@ accepts a source directory or a group of files and defaults to the current
 directory. Use `--target OS/ARCH` to select platform sources and `--check`
 to fail on warnings. Advisories pass this gate. Invalid input fails either way.
 
-The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`
-and `mob`. `mehc/mehkfile` builds only the compiler for self-hosting; install
+Use `mehdoc --format html .` to render the public API of a checked project.
+Markdown and versioned JSON are also available. [Semantic documentation](docs/semantic-documentation.md)
+
+The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`,
+`mob`, `mehdoc` and `mehloc`. `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.
 
 With `meh-bootstrap` beside this checkout, build and install from the frozen seed:
