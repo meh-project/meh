@@ -75,6 +75,10 @@ fn coffPublishSections(r:objectReader, o:Object, sections:[]coffSection, table:i
 		if r.err != nil { ret }
 		section.segment = ""; section.kind = input.kind
 		section.offset = input.offset; section.size = input.size
+		section.coffAddress = input.address
+		if input.offset != 0 { section.coffFileSize = input.size }
+		section.coffMemorySize = input.size
+		if image { section.coffMemorySize = input.virtualSize }
 		// PE stored extents exclude alignment padding and zero-filled tails.
 		if image and input.virtualSize < section.size { section.size = input.virtualSize }
 		if input.kind == KindBSS
@@ -132,6 +136,7 @@ fn parseCOFF(r:objectReader, o:Object, header:int64, image:bool)
 		else { s.name = r.name(at, 8, false) }
 		s.value = r.u(at + 8, 4)
 		section = h.sectionNumber(r, at + 12)
+		s.coffSlot = i; s.coffSection = section
 		typ = r.n(at + recordSize - 4, 2)
 		storage = r.n(at + recordSize - 2, 1)
 		aux = r.n(at + recordSize - 1, 1)
@@ -147,7 +152,7 @@ fn parseCOFF(r:objectReader, o:Object, header:int64, image:bool)
 		if section == 0
 		{
 			s.kind = KindUndefined
-			if s.value != uint(0) and storage == 2 { s.kind = KindCommon; s.defined = true; s.size = s.value }
+			if s.value != uint(0) and storage == 2 { s.kind = KindCommon; s.defined = true; s.size = s.value; s.hasRecordedSize = true }
 		}
 		else if section == -1 { s.kind = KindAbsolute }
 		else if section == -2 { s.kind = KindFile }
@@ -157,7 +162,7 @@ fn parseCOFF(r:objectReader, o:Object, header:int64, image:bool)
 			s.kind = sections[section - 1].kind
 			if (typ & 0x30) == 0x20 { s.kind = KindText }
 			if storage == 3 and aux > 0 and typ == 0 { s.kind = KindSection }
-			if storage == 2 and (typ & 0x30) == 0x20 and aux > 0 { s.size = r.u(at + recordSize + 4, 4) }
+			if storage == 2 and (typ & 0x30) == 0x20 and aux > 0 { s.size = r.u(at + recordSize + 4, 4); s.hasRecordedSize = true }
 		}
 		if r.err != nil { ret }
 		objectAppend(r, o, s)
@@ -239,6 +244,12 @@ fn parsePE(r:objectReader, o:Object)
 		if rva != 0 { peImports(r, o, sections, headers, rva, size) }
 		else if size != 0 { r.fail("missing PE import directory") }
 	}
+	if o.peDetails != nil and r.err == nil
+	{
+		o.peDetails.headerBytes = headers
+		o.peDetails.fileAlignment = r.n(header + 36, 4)
+		peInspectionTables(r, o, sections, headers, header + directories, count)
+	}
 }
 
 fn peExports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rva:int64, size:int64)
@@ -262,12 +273,16 @@ fn peExports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rv
 		named[ordinal] = true
 		name = peName(r, sections, headers, r.n(strings + i * 4, 4))
 		symbol = peExport(r, o, sections, rva, size, at, name, r.n(values + ordinal * 4, 4))
-		if symbol != nil { append(o.peNamedExports, symbol) }
+		if symbol != nil { symbol.peOrdinal = r.n(at + 16, 4) + ordinal; append(o.peNamedExports, symbol) }
 	}
 	base = r.n(at + 16, 4)
 	for i = 0; i < functions and r.err == nil; i += 1
 	{
-		if !named[i] { peExport(r, o, sections, rva, size, at, "#" + (base + i).str(), r.n(values + i * 4, 4)) }
+		if !named[i]
+		{
+			symbol = peExport(r, o, sections, rva, size, at, "#" + (base + i).str(), r.n(values + i * 4, 4))
+			if symbol != nil { symbol.peOrdinal = base + i }
+		}
 	}
 }
 
@@ -276,13 +291,14 @@ fn peExport(r:objectReader, o:Object, sections:[]coffSection, rva:int64, size:in
 	if value == 0 { ret nil }
 	s = new Symbol
 	s.name = name
+	s.coffSlot = -1; s.peExport = true
 	s.value = uint(value)
 	s.defined = true
 	s.external = true
 	if value >= rva and value - rva < size
 	{
 		s.peForwarded = true
-		r.name(at + value - rva, size - (value - rva), true)
+		s.peForwardName = r.name(at + value - rva, size - (value - rva), true)
 	}
 	else
 	{
@@ -312,7 +328,8 @@ fn peImports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rv
 		iat = r.n(p + 16, 4)
 		if lookup == 0 and dll == 0 and iat == 0 and r.n(p + 4, 4) == 0 and r.n(p + 8, 4) == 0 { ret }
 		if dll == 0 or iat == 0 { r.fail("invalid PE import descriptor"); ret }
-		append(o.peImports, peName(r, sections, headers, dll))
+		library = peName(r, sections, headers, dll)
+		append(o.peImports, library)
 		if lookup == 0 { lookup = iat }
 		width = o.bits / 8
 		for j = 0; j <= len(r.data) / width and r.err == nil; j += 1
@@ -322,6 +339,7 @@ fn peImports(r:objectReader, o:Object, sections:[]coffSection, headers:int64, rv
 			if value == uint(0) { break }
 			s = new Symbol
 			s.external = true
+			s.coffSlot = -1; s.peLibrary = library; s.peIAT = iat + j * width
 			s.kind = KindUndefined
 			if (value >> uint(o.bits - 1)) != uint(0) { s.name = "#" + int(value & uint(65535)).str() }
 			else

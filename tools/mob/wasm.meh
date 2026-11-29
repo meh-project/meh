@@ -1,0 +1,164 @@
+@mod mob
+@inc binary
+@inc json
+@inc utf8
+
+// A WASI module has the standard WebAssembly core module container. Skip
+// instruction bodies by their encoded extents while retaining function indices.
+fn wasmU32(c:binary.Cursor) int64, error
+{
+	value:int64 = 0
+	for shift = 0; shift < 35; shift += 7
+	{
+		b, e = c.ReadByte()
+		if e != nil { ret 0, e }
+		if shift == 28 and b > 15 { ret 0, error("invalid WebAssembly u32") }
+		value |= (b & 127) << shift
+		if b < 128 { ret value, nil }
+	}
+	ret 0, error("unterminated WebAssembly u32")
+}
+
+fn wasmName(c:binary.Cursor) string, error
+{
+	size, e = wasmU32(c)
+	if e != nil { ret "", e }
+	start = c.Position()
+	e = c.Skip(size)
+	if e != nil { ret "", e }
+	value = str(c.data, start, size)
+	if !utf8.Valid(strbytes(value)) { ret "", error("invalid WebAssembly name") }
+	ret value, nil
+}
+
+fn wasmLimits(c:binary.Cursor) error
+{
+	flags, e = wasmU32(c)
+	if e != nil { ret e }
+	if flags > 3 or flags == 2 { ret error("unsupported WebAssembly limits") }
+	minimum, e = wasmU32(c)
+	if e != nil { ret e }
+	if (flags & 1) != 0
+	{
+		maximum, e = wasmU32(c)
+		if e != nil { ret e }
+		if maximum < minimum { ret error("invalid WebAssembly limits") }
+	}
+	ret nil
+}
+
+fn wasmImport(c:binary.Cursor, row:json.JsonValue, kind:int64) error
+{
+	if kind == 0
+	{
+		index, e = wasmU32(c)
+		if e == nil { field(row, "typeIndex", index) }
+		ret e
+	}
+	if kind == 1 { _, e = c.ReadByte(); if e != nil { ret e }; ret wasmLimits(c) }
+	if kind == 2 { ret wasmLimits(c) }
+	if kind == 3 { ret c.Skip(2) }
+	ret error("unsupported WebAssembly import kind")
+}
+
+fn wasmInspection(data:[]byte) json.JsonValue, error
+{
+	if len(data) < 8 or data[4] != 1 or data[5] != 0 or data[6] != 0 or data[7] != 0 { ret nil, error("unsupported WebAssembly version") }
+	root = inspection("WebAssembly", len(data))
+	sections = records(root, "sections")
+	imports = records(root, "imports")
+	exports = records(root, "exports")
+	functions = records(root, "functions")
+	c = new binary.Cursor(data)
+	_ = c.Seek(8)
+	importCounts = [0, 0, 0, 0]
+	seen = new(map[int64]bool)
+	declared = 0
+	bodies = 0
+	last = 0
+	for c.Remaining() > 0
+	{
+		kind, e = c.ReadByte()
+		if e != nil { ret nil, e }
+		if kind > 12 { ret nil, error("unsupported WebAssembly section") }
+		if kind != 0
+		{
+			order = kind
+			if kind == 12 { order = 10 }
+			if kind == 10 or kind == 11 { order += 1 }
+			if seen[kind] or order < last { ret nil, error("invalid WebAssembly section order") }
+			last = order; seen[kind] = true
+		}
+		size, e = wasmU32(c)
+		if e != nil { ret nil, e }
+		start = c.Position()
+		if c.Skip(size) != nil { ret nil, c.Error() }
+		row = record(sections)
+		field(row, "id", kind); field(row, "fileOffset", start); field(row, "fileBytes", size)
+		if kind != 0 and kind != 2 and kind != 3 and kind != 7 and kind != 10 { continue }
+		part = new binary.Cursor(data[start:start + size])
+		if kind == 0
+		{
+			name, nameError = wasmName(part)
+			if nameError != nil { ret nil, nameError }
+			row.Set("name", json.NewString(name))
+			continue
+		}
+		count, e = wasmU32(part)
+		if e != nil { ret nil, e }
+		if count > part.Remaining() or count > 1000000 { ret nil, error("invalid WebAssembly record count") }
+		if kind == 3 { declared = count }
+		if kind == 10 and count != declared { ret nil, error("WebAssembly code count differs from function count") }
+		for i = 0; i < count; i += 1
+		{
+			if kind == 2 or kind == 7
+			{
+				name, e = wasmName(part)
+				if e != nil { ret nil, e }
+				module = ""
+				if kind == 2
+				{
+					module = name
+					name, e = wasmName(part)
+					if e != nil { ret nil, e }
+				}
+				tag, e = part.ReadByte()
+				if e != nil or tag > 3 { ret nil, error("invalid WebAssembly external kind") }
+				if kind == 2
+				{
+					entry = record(imports)
+					entry.Set("name", json.NewString(name)); entry.Set("module", json.NewString(module))
+					field(entry, "kind", tag); field(entry, "index", importCounts[tag]); importCounts[tag] += 1
+					e = wasmImport(part, entry, tag)
+					if e != nil { ret nil, e }
+				}
+				else
+				{
+					index, e = wasmU32(part)
+					if e != nil { ret nil, e }
+					if tag == 0 and index >= importCounts[0] + declared { ret nil, error("invalid exported WebAssembly function index") }
+					entry = record(exports); entry.Set("name", json.NewString(name)); field(entry, "kind", tag); field(entry, "index", index)
+				}
+			}
+			else if kind == 3
+			{
+				index, e = wasmU32(part)
+				if e != nil { ret nil, e }
+				entry = record(functions); field(entry, "index", importCounts[0] + i); field(entry, "typeIndex", index)
+			}
+			else
+			{
+				bodyBytes, e = wasmU32(part)
+				if e != nil { ret nil, e }
+				body = part.Position()
+				if bodyBytes == 0 or part.Skip(bodyBytes) != nil { ret nil, error("truncated WebAssembly function body") }
+				field(functions.At(i), "fileOffset", start + body)
+				field(functions.At(i), "fileBytes", bodyBytes)
+				bodies += 1
+			}
+		}
+		if part.Remaining() != 0 { ret nil, error("unexpected bytes after WebAssembly section records") }
+	}
+	if bodies != declared { ret nil, error("missing WebAssembly function bodies") }
+	ret root, nil
+}

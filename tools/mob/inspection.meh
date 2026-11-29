@@ -1,0 +1,151 @@
+@mod mob
+@inc json
+@inc object
+@inc os
+
+fn inspection(format:string, size:int64) json.JsonValue
+{
+	root = json.NewObject()
+	root.Set("schema", json.NewString("mob/v1"))
+	root.Set("format", json.NewString(format))
+	root.Set("fileBytes", json.NewNumber(float64(size)))
+	ret root
+}
+
+fn records(parent:json.JsonValue, key:string) json.JsonValue
+{
+	entries = json.NewArray()
+	parent.Set(key, entries)
+	ret entries
+}
+
+fn record(entries:json.JsonValue) json.JsonValue
+{
+	row = json.NewObject()
+	entries.Append(row)
+	ret row
+}
+
+fn field(row:json.JsonValue, key:string, value:int64)
+{
+	row.Set(key, json.NewNumber(float64(value)))
+}
+
+// Addresses and sizes may span all 64 bits. Decimal strings retain those bits
+// when consumed by JSON clients with binary64 numeric values.
+fn wideField(row:json.JsonValue, key:string, value:uint64)
+{
+	row.Set(key, json.NewString(value.str()))
+}
+
+fn inspectLines(node:json.JsonValue, prefix:string)
+{
+	for pair = node.obj
+	{
+		if pair.val.IsArray()
+		{
+			for i, value = pair.val.arr
+			{
+				key = prefix + pair.key + "[" + i.str() + "]"
+				if value.IsObject() { inspectLines(value, key + ".") }
+				else { println("{} = {}", key, json.Marshal(value)) }
+			}
+		}
+		else if pair.val.IsObject() { inspectLines(pair.val, prefix + pair.key + ".") }
+		else { println("{}{} = {}", prefix, pair.key, json.Marshal(pair.val)) }
+	}
+}
+
+fn writeInspection(root:json.JsonValue, asJSON:bool) error
+{
+	if asJSON
+	{
+		_, e = os.WriteStr(os.StdoutFd(), json.Marshal(root) + "\n")
+		ret e
+	}
+	inspectLines(root, "")
+	ret nil
+}
+
+fn windowsInspection(data:[]byte) json.JsonValue, error
+{
+	o:object.Object = nil
+	err:error = nil
+	if len(data) >= 2 and data[0] == 77 and data[1] == 90 { o, err = object.InspectPE(data) }
+	else { o, err = object.Parse(data) }
+	if err != nil { ret nil, err }
+	if o.format != object.FormatPE and o.format != object.FormatCOFF { ret nil, error("unsupported container") }
+	format = "COFF"
+	if o.format == object.FormatPE { format = "PE" }
+	root = inspection(format, len(data))
+	field(root, "bits", o.bits)
+	field(root, "machine", o.machine)
+	sections = records(root, "sections")
+	for i, sec = o.sections
+	{
+		row = record(sections)
+		field(row, "index", i + 1)
+		row.Set("name", json.NewString(sec.name))
+		field(row, "fileOffset", sec.offset)
+		field(row, "fileBytes", sec.coffFileSize)
+		field(row, "memoryBytes", sec.coffMemorySize)
+		if o.format == object.FormatPE { field(row, "rva", sec.coffAddress) }
+	}
+	if o.format == object.FormatPE
+	{
+		peFileLayout(root, o, len(data))
+		root.Set("dll", json.NewBool(o.peDLL))
+		root.Set("identity", json.NewString(o.peDLLName))
+		dependencies = records(root, "dependencies")
+		for name = o.peImports { dependencies.Append(json.NewString(name)) }
+		ranges = records(root, "unwindRanges")
+		for range = o.peDetails.unwind
+		{
+			row = record(ranges)
+			field(row, "beginRva", range.beginRva); field(row, "endRva", range.endRva); field(row, "unwindRva", range.unwindRva)
+		}
+		debug = records(root, "debug")
+		for entry = o.peDetails.debug
+		{
+			row = record(debug)
+			field(row, "kind", entry.kind); field(row, "rva", entry.rva)
+			field(row, "fileOffset", entry.fileOffset); field(row, "fileBytes", entry.size)
+		}
+		fixups = records(root, "baseRelocations")
+		for fixup = o.peDetails.relocations
+		{
+			row = record(fixups); field(row, "rva", fixup.rva); field(row, "type", fixup.kind)
+		}
+	}
+	symbols = records(root, "symbols")
+	for s = o.symbols
+	{
+		row = record(symbols)
+		row.Set("name", json.NewString(s.name))
+		wideField(row, "value", s.value)
+		row.Set("defined", json.NewBool(s.defined))
+		if s.coffSlot >= 0 { field(row, "slot", s.coffSlot); field(row, "section", s.coffSection) }
+		if s.hasRecordedSize { wideField(row, "recordedSize", s.size) }
+		if s.peExport { field(row, "exportOrdinal", s.peOrdinal) }
+		if s.peForwarded { row.Set("forwardTo", json.NewString(s.peForwardName)) }
+		if s.peLibrary != "" { row.Set("importFrom", json.NewString(s.peLibrary)); field(row, "iatRva", s.peIAT) }
+	}
+	coffExtents(o, symbols)
+	if o.format == object.FormatCOFF and o.machine == object.COFFAMD64
+	{
+		relocatable, decodeError = object.DecodeCOFF(data)
+		if decodeError != nil { ret nil, decodeError }
+		for i, section = relocatable.sections
+		{
+			relocations = records(sections.At(i), "relocations")
+			for reloc = section.relocations
+			{
+				row = record(relocations)
+				field(row, "offset", reloc.offset)
+				field(row, "type", reloc.kind)
+				field(row, "symbolSlot", reloc.symbol)
+			}
+		}
+	}
+	ret root, nil
+}
