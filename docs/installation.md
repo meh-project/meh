@@ -355,10 +355,13 @@ the requested name. `/NODEFAULTLIB` accepts either spelling for the GNU
 archive fallback.
 Use `--export 'name=target,@ordinal,NONAME'` for an ordinal-only alias.
 The linker also reads `ENTRY`, `EXPORT`, `INCLUDE` and `FAILIFMISMATCH` directives
-from COFF objects and supports forwarded exports. It keeps private COMDAT
-groups local to their input object and compares raw section bytes for
-`EXACT_MATCH`. MinGW unwind sections with implicit COMDAT associations
-follow the selected function. Discardable DWARF sections keep their full
+from COFF objects and supports forwarded exports. It accepts
+`INFERASANLIBS` and `INFERASANLIBS:NO` as compatibility hints.
+Supply sanitizer runtime libraries explicitly when linking instrumented
+objects. The linker keeps private COMDAT groups local to their input
+object and compares raw section bytes for `EXACT_MATCH`. MinGW unwind
+sections with implicit COMDAT associations follow the selected function.
+Discardable DWARF sections keep their full
 names for debuggers, including when the executable also has profile symbols.
 Build Windows AMD64 targets with `--debug-info` to embed DWARF function names
 and source lines in PE executables and DLLs. The same option adds DWARF to
