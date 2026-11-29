@@ -386,6 +386,9 @@ exports using the module name from the DLL's export directory. Use
 `dllimport` for data in MSVC-style objects. An import library can map a
 public symbol to an ordinal-only export.
 
+Long-format GNU import libraries can expose the legacy `___imp` spelling
+alongside `__imp_`. Both names refer to the same import address table slot.
+
 MinGW AMD64 objects can also use their standard `.refptr` cells to
 access imported data. The linker can bind a zero-addend pointer cell
 from either an import library or a DLL. Other direct references to imported
