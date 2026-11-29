@@ -101,7 +101,7 @@ constants={}
 end
 constants.each { |name,value| text+="const #{name}:int64=#{value}\n" }
 if extra=='collections'
- %w[hashTableInitialCapacity hashTableTombstone].each do |name|
+ %w[hashTableInitialCapacity hashTableTombstone mapCapacityOffset setCapacityOffset].each do |name|
   declaration=files[/^const #{name}:[^\n]+$/] or abort "missing production #{name}"
   text+=declaration+"\n"
  end

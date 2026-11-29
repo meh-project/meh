@@ -14,7 +14,9 @@ names=set ? %w[hashBytes setHash setKeysEqual setAdd] : %w[hashBytes mapHash map
 names=%w[hashBytes mapHash mapKeysEqual mapSet mapGet mapDelete mapIter setHash setKeysEqual setAdd setHas setDelete setIter] if collections
 helpers=%w[hashTableKeyHash hashTableKeysEqual hashTableProbe mapWriteCell]
 helpers+=%w[mapPrepareWrite mapWriteIndex] unless set
-text+=(source[/^const hashTableTombstone:[^\n]+$/] or abort 'missing production tombstone')+"\n"
+%w[hashTableTombstone mapCapacityOffset setCapacityOffset].each do |name|
+ text+=(source[/^const #{name}:[^\n]+$/] or abort "missing production #{name}")+"\n"
+end
 (names+helpers).each do |name|
  body=source[/^fn #{name}\(.*?^}/m] or abort "missing production #{name}"
  text+='@unsafe '+body+"\n"
