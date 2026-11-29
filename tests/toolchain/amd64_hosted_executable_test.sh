@@ -233,6 +233,9 @@ CASES
  run build "$fixture/tuple_interface/main.meh" "$work/tuple-interface"
  MEH_LEAK=1 execute_workers "$work/tuple-interface" 1
  printf 'PASS native interface tuples preserve both words of each interface result: %s\n' "$pipeline"
+ run build "$fixture/target_guard_cancellation/main.meh" "$work/target-guard-cancellation"
+ execute_workers "$work/target-guard-cancellation" 2
+ printf 'PASS AMD64 target guards in suspending code: %s\n' "$pipeline"
  for workers in 2 4 10; do
   execute_workers "$work/script-coroutines" "$workers"
   printf 'PASS native top-level coroutine ownership and cancellation: %s workers=%s\n' "$pipeline" "$workers"
