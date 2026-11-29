@@ -338,7 +338,7 @@ printf 'archived FreeBSD runtime\n' >"$payload/lib/libmeh_runtime.so"
 printf 'archived FreeBSD stdlib\n' >"$payload/lib/libmeh_std.so"
 release_archive "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" \
 	repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
-for binary in mehc meh-tools mld mob mehdoc mehdep mehloc; do : >"$payload/bin/$binary.exe"; done
+for binary in mehc meh-tools mld mob mehdoc mehdep mehprof mehloc; do : >"$payload/bin/$binary.exe"; done
 for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
 do printf 'archived %s\n' "$member" >"$payload/bin/$member"; done
 mkdir -p "$payload/stdlib/runtime" "$payload/stdlib/os"

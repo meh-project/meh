@@ -1,0 +1,86 @@
+@mod mehprof
+@inc strings
+@inc json
+@inc sort
+
+class TaskEvent { time:int64; kind:string; task:string; payload:string }
+class TimedCall { site:string; running:int64; waiting:int64; child:int64 }
+class TaskTimes
+{
+	last:int64; running:int64; parked:int64; ready:int64; state:string
+	stack:[]TimedCall
+	fn init() { self.stack = new([]TimedCall) }
+}
+class FunctionTimes { calls:int64; completed:int64; inclusive:int64; exclusive:int64; waiting:int64 }
+
+fn schedulerReport(lines:[]string, root:json.JsonValue) json.JsonValue, error
+{
+	root.Set("capture", json.NewString("coroutine"))
+	events = new([]TaskEvent)
+	for line = lines
+	{
+		parts = strings.Split(line, " ")
+		if len(parts) == 2 and (parts[0] == "dropped" or parts[0] == "retained" or parts[0] == "sample_rate") { root.Set(parts[0], json.NewString(parts[1])) }
+		if parts[0] != "event" { continue }
+		if len(parts) != 6 { ret nil, error("malformed coroutine event") }
+		event = new TaskEvent
+		time, ok = parseInt(parts[1])
+		if !ok or time < 0 { ret nil, error("invalid event timestamp") }
+		event.time = time; event.kind = parts[2]; event.task = parts[3]; event.payload = parts[5]
+		append(events, event)
+	}
+	if root.Get("retained").s != len(events).str() { ret nil, error("inconsistent coroutine event count") }
+	sort.MergeSort[TaskEvent](events, fn (a:TaskEvent, b:TaskEvent) bool { ret a.time < b.time })
+	tasks = new(map[string]TaskTimes)
+	functions = new(map[string]FunctionTimes)
+	running:int64; parked:int64; ready:int64
+	counts = new(map[string]int64)
+	queuePeak:int64; dispatched:int64
+	for event = events
+	{
+		t = tasks[event.task]
+		if t == nil { t = new TaskTimes; t.last = event.time; tasks[event.task] = t }
+		delta = event.time - t.last; t.last = event.time
+		if t.state == "run" { t.running += delta; running += delta }
+		if t.state == "park" { t.parked += delta; parked += delta }
+		if t.state == "ready" { t.ready += delta; ready += delta }
+		k = event.kind
+		counts[k] += 1
+		if k == "queue_depth" { value = atoi(event.payload); if value > queuePeak { queuePeak = value } }
+		if k == "dispatch_batch" { dispatched += atoi(event.payload) }
+		if k == "run" or k == "park" { t.state = k }
+		else if k == "wake" or k == "enqueue" { t.state = "ready" }
+		else if k == "done" { delete(tasks, event.task) }
+		else if k == "enter"
+		{
+			if t.state == "" { t.state = "run" }
+			frame = new TimedCall; frame.site = event.payload; frame.running = t.running; frame.waiting = t.parked + t.ready
+			append(t.stack, frame)
+			f = functions[frame.site]
+			if f == nil { f = new FunctionTimes; functions[frame.site] = f }
+			f.calls += 1
+		}
+		else if k == "leave" and len(t.stack) > 0
+		{
+			i = len(t.stack) - 1; frame = t.stack[i]
+			work = t.running - frame.running
+			f = functions[frame.site]; f.completed += 1; f.inclusive += work
+			f.exclusive += work - frame.child; f.waiting += t.parked + t.ready - frame.waiting
+			if i > 0 { t.stack[i - 1].child += work }
+			t.stack = t.stack[:i]
+		}
+	}
+	profileValue(root, "runningNs", running); profileValue(root, "parkedNs", parked); profileValue(root, "readyNs", ready)
+	profileValue(root, "maxObservedShardDepth", queuePeak); profileValue(root, "dispatchedItems", dispatched)
+	kinds = json.NewObject(); root.Set("eventCounts", kinds)
+	for kind, count = counts { profileValue(kinds, kind, count) }
+	rows = profileRows(root, "functions")
+	for name, f = functions
+	{
+		row = json.NewObject(); row.Set("name", json.NewString(name))
+		profileValue(row, "calls", f.calls); profileValue(row, "completed", f.completed)
+		profileValue(row, "inclusiveNs", f.inclusive); profileValue(row, "exclusiveNs", f.exclusive); profileValue(row, "waitingNs", f.waiting)
+		rows.Append(row)
+	}
+	ret root, nil
+}

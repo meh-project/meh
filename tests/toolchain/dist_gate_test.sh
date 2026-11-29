@@ -144,7 +144,7 @@ tar -xzf "$PKG_OUTPUT" -C "$tmp/pkg-content"
 for operation in productsign spctl 'pkgutil --check-signature' 'xcrun notarytool submit' 'xcrun stapler staple' 'xcrun stapler validate'; do
 	grep -qx "$operation" "$TEST_LOG"
 done
-[ "$(grep -c '^codesign --verify --strict ' "$TEST_LOG")" = 5 ]
+[ "$(grep -c '^codesign --verify --strict ' "$TEST_LOG")" = 6 ]
 grep -Fqx "codesign --verify --strict $STAGE_DIR/usr/local/meh/bin/mehdoc" "$TEST_LOG"
 for corruption in stage tar pkg; do
 	if TEST_CORRUPT=$corruption "$fixture/scripts/dist-signed-darwin.sh" >"$tmp/$corruption.log" 2>&1; then

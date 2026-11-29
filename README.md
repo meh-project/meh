@@ -54,7 +54,7 @@ Use `mehdoc --format html .` to render the public API of a checked project.
 Markdown and versioned JSON are also available. [Semantic documentation](docs/semantic-documentation.md)
 
 The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`,
-`mob`, `mehdoc`, `mehdep` and `mehloc`. Use `mehc build --record FILE` with
+`mob`, `mehdoc`, `mehdep`, `mehprof` and `mehloc`. Use `mehc build --record FILE` with
 `mehdep` to explore [build decisions](docs/build-records.md).
 `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.
