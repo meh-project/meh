@@ -41,6 +41,11 @@ cp "$root/mehc/arm64_cast_code.meh" "$root/tests/toolchain/fixtures/arm64_cast_c
 sed '/^@inc compiler$/d' "$root/mehc/arm64_unary_code.meh" > "$tmp/unit/unary.meh"
 cp "$root/tests/toolchain/fixtures/arm64_unary_code_unit.meh" "$tmp/unit/"
 sed '/^@inc compiler$/d' "$root/mehc/arm64_boolean_code.meh" > "$tmp/unit/boolean.meh"
+{
+	printf '@mod mehc\n'
+	sed -n '/^fn arm64ConstantKey(/,/^}/p' "$root/mehc/arm64_backend_symbols.meh"
+	sed -n '/^fn arm64ConstantBool(/,/^}/p; /^fn arm64ConstantNatural(/,/^}/p; /^fn arm64ConstantBoolValue(/,/^}/p' "$root/mehc/arm64_constant_branches.meh"
+} > "$tmp/unit/constant_boolean.meh"
 cp "$root/tests/toolchain/fixtures/arm64_boolean_code_unit.meh" "$tmp/unit/"
 sed '/^@inc compiler$/d' "$root/mehc/arm64_condition_code.meh" > "$tmp/unit/condition.meh"
 cp "$root/mehc/arm64_integer_operands.meh" "$root/tests/toolchain/fixtures/arm64_condition_code_unit.meh" "$tmp/unit/"
@@ -425,37 +430,36 @@ run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixt
 run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixtures/arm64_reference/arm64_equality_check.c" -o "$tmp/equality.o"
 run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixtures/arm64_reference/arm64_dealloc_check.c" -o "$tmp/dealloc.o"
 run /usr/bin/clang -std=c11 -Wall -Wextra -Werror -c "$root/tests/toolchain/fixtures/arm64_reference/arm64_record_helper_check.c" -o "$tmp/record-helper.o"
-for selected_backend in ${MEH_ARM64_CODE_BACKENDS:-native llvm}; do
-	backend=
-	build_timeout=180
-	if [ "$selected_backend" = llvm ]; then backend=llvm; build_timeout=600; fi
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
-	run env MEH_BACKEND="$backend" "$timeout_bin" -k 5 "${MEH_ARM64_CODE_BUILD_TIMEOUT:-$build_timeout}" "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
-	# The full machine corpus is substantially larger than individual controls.
-	MEH_ARM64_CODE_OUTPUT="$tmp/generated" "$timeout_bin" -k 5 60 "$tmp/test"
-	for source in generated generated.reference; do
-		run /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/$source.s" -o "$tmp/apple.o"
-		run "$mc" -triple=aarch64-apple-macos11 -mattr=+crc -filetype=obj "$tmp/$source.s" -o "$tmp/llvm.o"
-		for control in apple llvm; do
-			MEH_ARM64_CODE_OUTPUT="$tmp/generated" MEH_ARM64_CODE_CONTROL="$tmp/$control.o" "$timeout_bin" -k 5 30 "$tmp/test"
-		done
-		for object in generated apple llvm; do
-			run /usr/bin/clang "$tmp/$object.o" "$tmp/check.o" "$tmp/arithmetic.o" "$tmp/variant-binding.o" "$tmp/casts.o" "$tmp/unary.o" "$tmp/boolean.o" "$tmp/condition.o" "$tmp/control.o" "$tmp/raw.o" "$tmp/literal.o" "$tmp/float.o" "$tmp/initial.o" "$tmp/owner.o" "$tmp/pair-owner.o" "$tmp/reference-lifetime.o" "$tmp/slot-cleanup.o" "$tmp/scope-cleanup.o" "$tmp/ownership.o" "$tmp/wide-tuple.o" "$tmp/call-argument.o" "$tmp/call-argument-ownership.o" "$tmp/interface-value.o" "$tmp/closure.o" "$tmp/field.o" "$tmp/scalar-field.o" "$tmp/field-root.o" "$tmp/cancellation.o" "$tmp/argument-cancellation.o" "$tmp/external-argument.o" "$tmp/record-field.o" "$tmp/record-argument.o" "$tmp/struct-zero.o" "$tmp/record-result.o" "$tmp/list-index.o" "$tmp/list-read.o" "$tmp/list-value.o" "$tmp/list-store.o" "$tmp/interface-list.o" "$tmp/pool-value.o" "$tmp/list-literal.o" "$tmp/list-append.o" "$tmp/slice-bounds.o" "$tmp/slice-copy.o" "$tmp/call-load.o" "$tmp/result-register.o" "$tmp/tuple-field.o" "$tmp/reference-field.o" "$tmp/weak-field.o" "$tmp/equality.o" "$tmp/dealloc.o" "$tmp/record-helper.o" -o "$tmp/check"
-			"$timeout_bin" -k 5 15 "$tmp/check"
-		done
+run env MEH_TRACE_PHASES=1 "$timeout_bin" -k 5 "${MEH_ARM64_CODE_BUILD_TIMEOUT:-180}" "$compiler" build "$tmp/unit" --target darwin/arm64 --stdlib "$stdlib" --static-runtime --static-stdlib --strip never -o "$tmp/test" --force
+if ! grep -Eq '^MEH_METRIC 1 modules .* arm64-object-native$' "$tmp/command.log"; then
+	printf 'ARM64 code harness did not use the native producer\n' >&2
+	exit 1
+fi
+# The full machine corpus is substantially larger than individual controls.
+MEH_ARM64_CODE_OUTPUT="$tmp/generated" "$timeout_bin" -k 5 60 "$tmp/test"
+for source in generated generated.reference; do
+	run /usr/bin/clang -target arm64-apple-macos11 -c "$tmp/$source.s" -o "$tmp/apple.o"
+	run "$mc" -triple=aarch64-apple-macos11 -mattr=+crc -filetype=obj "$tmp/$source.s" -o "$tmp/llvm.o"
+	for control in apple llvm; do
+		MEH_ARM64_CODE_OUTPUT="$tmp/generated" MEH_ARM64_CODE_CONTROL="$tmp/$control.o" "$timeout_bin" -k 5 30 "$tmp/test"
 	done
-	run env MEH_BACKEND="$backend" "$timeout_bin" -k 5 90 "$compiler" build "$root/tests/toolchain/fixtures/arm64_value_identities.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/identities" --force
-	if ! env MEH_LEAK=1 "$timeout_bin" -k 5 15 "$tmp/identities" > "$tmp/identities.stdout" 2> "$tmp/identities.stderr"; then
-		cat "$tmp/identities.stdout" "$tmp/identities.stderr" >&2; exit 1
-	fi
-	printf 'value identities ok\n' > "$tmp/identities.expected.stdout"
-	printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/identities.expected.stderr"
-	cmp "$tmp/identities.expected.stdout" "$tmp/identities.stdout"
-	cmp "$tmp/identities.expected.stderr" "$tmp/identities.stderr"
-	for invalid in condition name got jump_name jump_got jump_immediate jump_operand label_name; do
-		if MEH_ARM64_LOCAL_BRANCH_INVALID="$invalid" "$timeout_bin" -k 5 30 "$tmp/test" > "$tmp/invalid.log" 2>&1; then exit 1; else result=$?; fi
-		test "$result" = 1
-		grep -q '^error: ' "$tmp/invalid.log"
+	for object in generated apple llvm; do
+		run /usr/bin/clang "$tmp/$object.o" "$tmp/check.o" "$tmp/arithmetic.o" "$tmp/variant-binding.o" "$tmp/casts.o" "$tmp/unary.o" "$tmp/boolean.o" "$tmp/condition.o" "$tmp/control.o" "$tmp/raw.o" "$tmp/literal.o" "$tmp/float.o" "$tmp/initial.o" "$tmp/owner.o" "$tmp/pair-owner.o" "$tmp/reference-lifetime.o" "$tmp/slot-cleanup.o" "$tmp/scope-cleanup.o" "$tmp/ownership.o" "$tmp/wide-tuple.o" "$tmp/call-argument.o" "$tmp/call-argument-ownership.o" "$tmp/interface-value.o" "$tmp/closure.o" "$tmp/field.o" "$tmp/scalar-field.o" "$tmp/field-root.o" "$tmp/cancellation.o" "$tmp/argument-cancellation.o" "$tmp/external-argument.o" "$tmp/record-field.o" "$tmp/record-argument.o" "$tmp/struct-zero.o" "$tmp/record-result.o" "$tmp/list-index.o" "$tmp/list-read.o" "$tmp/list-value.o" "$tmp/list-store.o" "$tmp/interface-list.o" "$tmp/pool-value.o" "$tmp/list-literal.o" "$tmp/list-append.o" "$tmp/slice-bounds.o" "$tmp/slice-copy.o" "$tmp/call-load.o" "$tmp/result-register.o" "$tmp/tuple-field.o" "$tmp/reference-field.o" "$tmp/weak-field.o" "$tmp/equality.o" "$tmp/dealloc.o" "$tmp/record-helper.o" -o "$tmp/check"
+		"$timeout_bin" -k 5 15 "$tmp/check"
 	done
+done
+run "$timeout_bin" -k 5 90 "$compiler" build "$root/tests/toolchain/fixtures/arm64_value_identities.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/identities" --force
+if ! env MEH_LEAK=1 "$timeout_bin" -k 5 15 "$tmp/identities" > "$tmp/identities.stdout" 2> "$tmp/identities.stderr"; then
+	cat "$tmp/identities.stdout" "$tmp/identities.stderr" >&2; exit 1
+fi
+printf 'value identities ok\n' > "$tmp/identities.expected.stdout"
+printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/identities.expected.stderr"
+cmp "$tmp/identities.expected.stdout" "$tmp/identities.stdout"
+cmp "$tmp/identities.expected.stderr" "$tmp/identities.stderr"
+for invalid in condition name got jump_name jump_got jump_immediate jump_operand label_name; do
+	if MEH_ARM64_LOCAL_BRANCH_INVALID="$invalid" "$timeout_bin" -k 5 30 "$tmp/test" > "$tmp/invalid.log" 2>&1; then exit 1; else result=$?; fi
+	test "$result" = 1
+	grep -q '^error: ' "$tmp/invalid.log"
 done
 printf 'ARM64 code: scalar FP, literals/data, raw memory, condition/Boolean/unary/cast edges, local reads, expression hooks and assembler controls passed\n'

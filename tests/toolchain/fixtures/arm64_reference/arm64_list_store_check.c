@@ -59,16 +59,25 @@ static int execute(void (*probe)(uint64_t *,uint64_t,uint64_t),unsigned input,un
 {
 	const uint64_t values[]={0,1,UINT64_MAX,UINT64_C(0x8000000000000080)};
 	uint64_t owner[4]={0,3,3,0};descriptor=owner;
-	uint64_t initial=values[(input+1)%4];rhs_value=values[input];expected=normalise(mode,rhs_value);
+	uint64_t initial=values[(input+1)%4],replacement=30;rhs_value=values[input];expected=normalise(mode,rhs_value);
+	// The RHS changes the descriptor's items before compound assignment
+	// reads the captured index. Keep the two slots distinct to verify that order.
 	if(operation) {
 		if(mode==9 || mode==10) {
-			const double left[]={-3.5,2.25,16,-0.0},right[]={2.25,4,-0.5,8};double a=left[input],b=right[input],result=0;
-			initial=bits(a);rhs_value=bits(b);
+			const double left[]={-3.5,2.25,16,-0.0},right[]={2.25,4,-0.5,8};double a=left[(input+2)%4],b=right[input],result=0;
+			initial=bits(left[input]);replacement=bits(a);rhs_value=bits(b);
 			if(operation==1)result=a+b;else if(operation==2)result=a-b;else if(operation==3)result=a*b;else result=a/b;
 			expected=bits(result);
-		} else expected=normalise(mode,normalise(mode,initial)+normalise(mode,rhs_value));
+		} else {
+			replacement=values[(input+2)%4];
+			expected=normalise(mode,normalise(mode,replacement)+normalise(mode,rhs_value));
+		}
 	}
-	for(unsigned row=0;row<3;row++) { arrays[row][0]=17;arrays[row][1]=row?29+row:initial;arrays[row][2]=43;byte_arrays[row][0]=17;byte_arrays[row][1]=row?29+row:(unsigned char)initial;byte_arrays[row][2]=43; }
+	for(unsigned row=0;row<3;row++) {
+		uint64_t value=row==0?initial:row==1?replacement:31;
+		arrays[row][0]=17;arrays[row][1]=value;arrays[row][2]=43;
+		byte_arrays[row][0]=17;byte_arrays[row][1]=(unsigned char)value;byte_arrays[row][2]=43;
+	}
 	unsigned own=own_kind(),release=drop_kind();old_value=arrays[own?2:1][1];if(mode==14)expected+=256;
 	replace_items(0);bad=event_count=0;probe(owner,1,rhs_value);
 	unsigned wanted[6]={1,2},count=2;if(own)wanted[count++]=10+own;if(release&&(policy!=1||mode>=15))wanted[count++]=20+release;if(policy!=2)wanted[count++]=30;
