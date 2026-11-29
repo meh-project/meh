@@ -1,6 +1,6 @@
 #!/bin/sh
 # Validate compiler distribution archives in dist/ without running their
-# cross-target binaries. Supports the .tgz package output and .tar.gz bundles.
+# cross-target binaries. Supports .tgz, .tar.gz and .zip bundles.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -11,13 +11,6 @@ if [ ! -d "$dist_dir" ]; then
 fi
 dist_dir=$(CDPATH= cd -- "$dist_dir" && pwd)
 
-for tool in tar file strings grep dd od; do
-	command -v "$tool" >/dev/null 2>&1 || {
-		echo "check-dist-archives: required tool not found: $tool" >&2
-		exit 1
-	}
-done
-
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-dist-check.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -27,42 +20,73 @@ fail()
 	exit 1
 }
 
+require_tool()
+{
+	command -v "$1" >/dev/null 2>&1 || fail "required tool not found: $1"
+}
+
+list_archive()
+{
+	case "$1" in
+		*.zip) unzip -Z -1 "$1" ;;
+		*) tar -tzf "$1" ;;
+	esac
+}
+
+extract_member()
+{
+	case "$1" in
+		*.zip)
+			# unzip treats member names as patterns, even when shell-quoted.
+			pattern=$(printf '%s\n' "$2" | sed 's/[][?*]/\\&/g')
+			unzip -p "$1" "$pattern"
+			;;
+		*) tar -xOzf "$1" "$2" ;;
+	esac
+}
+
+for tool in file strings grep dd od; do
+	require_tool "$tool"
+done
+
 archive_count=0
-for archive in "$dist_dir"/*.tgz "$dist_dir"/*.tar.gz
+for archive in "$dist_dir"/*.tgz "$dist_dir"/*.tar.gz "$dist_dir"/*.zip
 do
 	[ -f "$archive" ] || continue
 	archive_count=$((archive_count + 1))
 	name=${archive##*/}
 
 	case "$name" in
-		meh-*-darwin-arm64.tgz) suffix=-darwin-arm64.tgz; target_os=darwin; target_arch=arm64 ;;
-		meh-*-darwin-x86_64.tgz) suffix=-darwin-x86_64.tgz; target_os=darwin; target_arch=x86_64 ;;
-		meh-*-linux-arm64.tgz) suffix=-linux-arm64.tgz; target_os=linux; target_arch=arm64 ;;
-		meh-*-linux-x86_64.tgz) suffix=-linux-x86_64.tgz; target_os=linux; target_arch=x86_64 ;;
-		meh-*-freebsd-arm64.tgz) suffix=-freebsd-arm64.tgz; target_os=freebsd; target_arch=arm64 ;;
-		meh-*-freebsd-x86_64.tgz) suffix=-freebsd-x86_64.tgz; target_os=freebsd; target_arch=x86_64 ;;
-		meh-*-windows-x86_64.tgz) suffix=-windows-x86_64.tgz; target_os=windows; target_arch=x86_64 ;;
-		meh-*-darwin-arm64.tar.gz) suffix=-darwin-arm64.tar.gz; target_os=darwin; target_arch=arm64 ;;
-		meh-*-darwin-x86_64.tar.gz) suffix=-darwin-x86_64.tar.gz; target_os=darwin; target_arch=x86_64 ;;
-		meh-*-darwin-aarch64.tar.gz) suffix=-darwin-aarch64.tar.gz; target_os=darwin; target_arch=arm64 ;;
-		meh-*-linux-arm64.tar.gz) suffix=-linux-arm64.tar.gz; target_os=linux; target_arch=arm64 ;;
-		meh-*-linux-x86_64.tar.gz) suffix=-linux-x86_64.tar.gz; target_os=linux; target_arch=x86_64 ;;
-		meh-*-linux-aarch64.tar.gz) suffix=-linux-aarch64.tar.gz; target_os=linux; target_arch=arm64 ;;
-		meh-*-freebsd-arm64.tar.gz) suffix=-freebsd-arm64.tar.gz; target_os=freebsd; target_arch=arm64 ;;
-		meh-*-freebsd-x86_64.tar.gz) suffix=-freebsd-x86_64.tar.gz; target_os=freebsd; target_arch=x86_64 ;;
-		meh-*-windows-x86_64.tar.gz) suffix=-windows-x86_64.tar.gz; target_os=windows; target_arch=x86_64 ;;
+		*.tgz) extension=.tgz; require_tool tar ;;
+		*.tar.gz) extension=.tar.gz; require_tool tar ;;
+		*.zip) extension=.zip; require_tool unzip; require_tool sed ;;
+	esac
+	stem=${name%"$extension"}
+	case "$stem" in
+		meh-*-darwin-arm64) suffix=-darwin-arm64; target_os=darwin; target_arch=arm64 ;;
+		meh-*-darwin-x86_64) suffix=-darwin-x86_64; target_os=darwin; target_arch=x86_64 ;;
+		meh-*-linux-arm64) suffix=-linux-arm64; target_os=linux; target_arch=arm64 ;;
+		meh-*-linux-x86_64) suffix=-linux-x86_64; target_os=linux; target_arch=x86_64 ;;
+		meh-*-freebsd-arm64) suffix=-freebsd-arm64; target_os=freebsd; target_arch=arm64 ;;
+		meh-*-freebsd-x86_64) suffix=-freebsd-x86_64; target_os=freebsd; target_arch=x86_64 ;;
+		meh-*-windows-x86_64) suffix=-windows-x86_64; target_os=windows; target_arch=x86_64 ;;
+		meh-*-darwin-aarch64|meh-*-linux-aarch64)
+			[ "$extension" = .tar.gz ] || fail "unrecognised compiler archive name: $name"
+			without_arch=${stem%-aarch64}
+			target_os=${without_arch##*-}; target_arch=arm64; suffix=-$target_os-aarch64
+			;;
 		*) fail "unrecognised compiler archive name: $name" ;;
 	esac
 	exe=
 	[ "$target_os" != windows ] || exe=.exe
 	compiler=bin/mehc$exe
-	version=${name#meh-}
+	version=${stem#meh-}
 	version=${version%"$suffix"}
 	[ -n "$version" ] || fail "archive name has no version: $name"
 	case "$version" in v*|dev*) embedded_version=$version ;; *) embedded_version=v$version ;; esac
 
-	list="$tmp/archive-$archive_count.list"
-	tar -tzf "$archive" >"$list" || fail "cannot read archive: $name"
+	list="$tmp/members"
+	list_archive "$archive" >"$list" || fail "cannot read archive: $name"
 	member_count=0
 	compiler_member=
 	payload_root=
@@ -72,6 +96,11 @@ do
 		case "$path" in
 			/*|..|../*|*/../*|*/..) fail "unsafe archive path in $name: $member" ;;
 		esac
+		if [ "$extension" = .zip ] && [ "$target_os" = windows ]; then
+			case "$path" in
+				*\\*|*:*) fail "unsafe archive path in $name: $member" ;;
+			esac
+		fi
 		clean=$path
 		while :
 		do
@@ -137,9 +166,12 @@ do
 	[ "$has_guide" -eq 1 ] || fail "$name is missing docs/getting-started.md"
 	[ "$has_installation" -eq 1 ] || fail "$name is missing docs/installation.md"
 	[ "$has_manifest" -eq 1 ] || fail "$name is missing stdlib/json/manifest.json"
+	if [ "$extension" = .zip ]; then
+		unzip -tqq "$archive" || fail "cannot verify archive: $name"
+	fi
 
-	binary="$tmp/mehc-$archive_count"
-	tar -xOzf "$archive" "$compiler_member" >"$binary" || fail "cannot extract mehc from $name"
+	binary="$tmp/mehc"
+	extract_member "$archive" "$compiler_member" >"$binary" || fail "cannot extract mehc from $name"
 	description=$(file -b "$binary")
 	case "$target_os" in
 		darwin) case "$description" in *Mach-O*) ;; *) fail "$name claims darwin but contains: $description" ;; esac ;;
@@ -156,8 +188,8 @@ do
 		case "$target_arch" in arm64) machine=183 ;; x86_64) machine=62 ;; esac
 		for tool in mehc mehshape meh-tools mehloc
 		do
-			tool_binary="$tmp/$tool-$archive_count"
-			tar -xOzf "$archive" "$payload_root/bin/$tool" >"$tool_binary" || fail "cannot extract $tool from $name"
+			tool_binary="$tmp/tool"
+			extract_member "$archive" "$payload_root/bin/$tool" >"$tool_binary" || fail "cannot extract $tool from $name"
 			magic=$(dd if="$tool_binary" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
 			[ "$magic" = 7f454c46 ] || fail "$name contains a non-ELF $tool"
 			osabi=$(dd if="$tool_binary" bs=1 skip=7 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
@@ -169,5 +201,5 @@ do
 	echo "ok: $name ($embedded_version, $target_os/$target_arch)"
 done
 
-[ "$archive_count" -gt 0 ] || fail "no .tgz or .tar.gz compiler archives found in $dist_dir"
+[ "$archive_count" -gt 0 ] || fail "no .tgz, .tar.gz or .zip compiler archives found in $dist_dir"
 echo "checked $archive_count compiler archive(s)"
