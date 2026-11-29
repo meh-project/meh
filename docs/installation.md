@@ -146,7 +146,8 @@ define the fixpoint and must be byte-identical.
 
 ## Release packages
 
-Release archives contain one `meh/` tree:
+`./package` produces ZIP release archives by default. Its `--format tgz`
+option produces gzip-compressed tar archives. Both contain one `meh/` tree:
 
 ```text
 meh/
@@ -163,10 +164,13 @@ Extract the archive into the chosen parent directory and add `meh/bin` to
 `PATH`. For example, for a release extracted below `$HOME/.local`:
 
 ```sh
-tar -xzf meh-v<version>-<os>-<arch>.tar.gz -C "$HOME/.local"
+mkdir -p "$HOME/.local"
+unzip "meh-<version>-<os>-<arch>.zip" -d "$HOME/.local"
 export PATH="$HOME/.local/meh/bin:$PATH"
 mehc --version
 ```
+
+For a `.tgz` or `.tar.gz` release, use `tar -xzf ARCHIVE -C "$HOME/.local"`.
 
 The macOS installer offers replacement of an existing installation. Removal
 uses `meh-uninstall`: without arguments it previews removal; `--force`
