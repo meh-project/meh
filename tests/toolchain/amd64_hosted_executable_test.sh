@@ -455,11 +455,13 @@ C
  grep -Fq 'broken selected C source' "$work/reject.log" || { cat "$work/reject.log" >&2; exit 1; }
  cmp "$work/foreign-image" "$work/expected-foreign"
  printf 'PASS native hosted C sources, narrow C results and boolean boundary\n'
- case "$target" in linux/*|*-linux-*)
+ case "$target" in linux/*|*-linux-*|freebsd/*|*-freebsd*)
   run build "$fixture/foreign_tuple_cancellation/main.meh" "$work/foreign-tuple"
   MEH_LEAK=1 execute_workers "$work/foreign-tuple" 1
   MEH_LEAK=1 execute_workers "$work/foreign-tuple" 2
   printf 'PASS native C tuple calls retain managed arguments across operand suspension\n'
+ esac
+ case "$target" in linux/*|*-linux-*)
   run build "$fixture/foreign_interface_list/main.meh" "$work/foreign-interface-list"
   MEH_LEAK=1 execute_workers "$work/foreign-interface-list" 2
   printf 'PASS native C calls retain interface lists across operand suspension\n'
