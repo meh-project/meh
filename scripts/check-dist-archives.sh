@@ -141,6 +141,9 @@ do
 				;;
 		esac
 		[ -n "$rel" ] || continue
+		if [ "$target_os" != windows ]; then
+			case "$rel" in *.[eE][xX][eE]) fail "$name contains a Windows executable: $rel" ;; esac
+		fi
 		case "$rel" in
 			docs|docs/README.md|docs/getting-started.md|docs/installation.md) ;;
 			docs/*) fail "$name contains extracted documentation: $rel" ;;

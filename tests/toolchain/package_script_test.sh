@@ -75,7 +75,18 @@ if [ "${PACKAGE_TEST_CHECK_DRIVER:-}" = 1 ]; then
 	[ "$(cat "$(dirname "$0")/../lib/libmeh_runtime.dylib")" = 'driver runtime' ]
 	[ "$(cat "$(dirname "$0")/../lib/libmeh_std.dylib")" = 'driver standard library' ]
 fi
+if [ "$1" = clean ]; then
+	if [ "${PACKAGE_TEST_CLEAN_FAIL:-}" = 1 ]; then exit 23; fi
+	rm -f "$PACKAGE_TEST_ROOT/mehc/mehc"
+	exit 0
+fi
+if [ "$1" = package ] && [ "${PACKAGE_TEST_CHECK_DRIVER:-}" = 1 ]; then
+	[ ! -e "$PACKAGE_TEST_ROOT/mehc/mehc.exe" ]
+	[ ! -e "$PACKAGE_TEST_ROOT/mehc/meh_runtime.dll" ]
+	[ ! -e "$PACKAGE_TEST_ROOT/tools/mob/meh_std.lib" ]
+fi
 printf 'cross target output\n' >"$PACKAGE_TEST_ROOT/mehc/mehc"
+chmod +x "$PACKAGE_TEST_ROOT/mehc/mehc"
 if [ "$*" = "tool install ${PACKAGE_TEST_TOOL_FAIL:-}" ]; then exit 23; fi
 case " $* " in
 *" -T $PACKAGE_TEST_FAIL "*) exit 23 ;;
@@ -113,6 +124,8 @@ chmod +x "$tmp/fake-mehc" "$fixture/package"
 cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
 printf 'driver runtime\n' >"$fixture/mehc/libmeh_runtime.dylib"
 printf 'driver standard library\n' >"$fixture/mehc/libmeh_std.dylib"
+mkdir -p "$fixture/tools/mob"
+touch "$fixture/mehc/mehc.exe" "$fixture/mehc/meh_runtime.dll" "$fixture/tools/mob/meh_std.lib"
 
 # Old flat outputs and diagnostic outputs may remain after earlier builds.
 stale=$fixture/build/darwin-arm64-old
@@ -160,7 +173,8 @@ do
 done
 grep -Fxq "package $fixture -T windows/x86_64 --format $format --force --stdlib $fixture/stdlib --shared-runtime external" "$log" ||
 	fail "missing Windows AMD64 shared compiler build"
-[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
+[ "$(head -n 1 "$log")" = "clean $fixture" ] || fail "package did not clean before the first build"
+[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
 [ "$(cat "$fixture/mehc/mehc")" = "cross target output" ] || fail "fixture did not simulate checkout compiler replacement"
 
 # Every platform that links the Meh libraries dynamically also publishes them
@@ -223,6 +237,14 @@ fi
 
 failure_target=$(sed -n '/^package /{s/.* -T \([^ ]*\) --format .*/\1/p;q;}' "$log")
 : >"$log"
+if ( PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=none PACKAGE_TEST_CLEAN_FAIL=1 \
+	MEH_PLUGIN_DIR=$sysroots MEHC="$tmp/fake-mehc" run_package ) >"$tmp/clean-failure.log" 2>&1
+then
+	fail "clean failure was ignored"
+fi
+[ "$(cat "$log")" = "clean $fixture" ] || fail "script packaged after a clean failure"
+
+: >"$log"
 cp "$tmp/fake-mehc" "$fixture/mehc/mehc"
 if (cd / && PACKAGE_TEST_LOG=$log PACKAGE_TEST_ROOT=$fixture PACKAGE_TEST_FAIL=$failure_target \
 	MEH_PLUGIN_DIR=$sysroots MEHC=$fixture/mehc/mehc run_package)
@@ -239,7 +261,7 @@ then
 	fail "tool install failure was ignored"
 fi
 [ "$(grep -c '^package ' "$log")" = 1 ] || fail "script built a target after tool install failure"
-[ "$(head -n 1 "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
+[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
 
 export PACKAGE_TEST_LOG="$log" PACKAGE_TEST_ROOT="$fixture" PACKAGE_TEST_FAIL=none
 export MEH_PLUGIN_DIR="$sysroots" MEHC="$tmp/fake-mehc"
@@ -303,8 +325,9 @@ linux_archive()
 {
 	printf 'archived Linux %s runtime\n' "$1" >"$payload/lib/libmeh_runtime.so"
 	printf 'archived Linux %s stdlib\n' "$1" >"$payload/lib/libmeh_std.so"
-	release_archive "$fixture/dist/repository-0.78.8-linux-$1.tgz" \
-		repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
+	output=$fixture/dist/repository-0.78.8-linux-$1.tgz
+	shift
+	release_archive "$output" repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so "$@"
 }
 
 printf 'archived runtime\n' >"$payload/lib/libmeh_runtime.dylib"
@@ -321,6 +344,7 @@ do printf 'archived %s\n' "$member" >"$payload/bin/$member"; done
 mkdir -p "$payload/stdlib/runtime" "$payload/stdlib/os"
 for module in runtime os; do : >"$payload/stdlib/$module/manifest.json"; done
 release_archive "$fixture/dist/repository-0.78.8-windows-x86_64.$format" repository/bin repository/stdlib
+rm "$payload"/bin/*.exe "$payload"/bin/*.dll "$payload"/bin/*.lib
 rm -rf "$fixture/build/windows-x86_64-12345678"
 rm "$windows_archive"
 elf_compiler arm64 /lib/ld-linux-aarch64.so.1
@@ -365,6 +389,15 @@ grep -q ' -T aarch64-unknown-linux-musl ' "$log" || fail "resume reused a Linux 
 ! grep -Fq 'x86_64-unknown-linux-musl' "$log" || fail "resume rebuilt the valid AMD64 archive"
 
 elf_compiler arm64 /lib/ld-musl-aarch64.so.1
+mkdir "$payload/mehc"
+printf 'MZ Windows compiler\n' >"$payload/mehc/mehc.exe"
+linux_archive arm64 repository/mehc/mehc.exe
+rm -r "$payload/mehc"
+: >"$log"
+run_package >"$tmp/resume-windows-member.log" 2>&1
+grep -q ' -T aarch64-unknown-linux-musl ' "$log" || fail "resume reused a Linux archive containing mehc.exe"
+! grep -q ' -T x86_64-unknown-linux-musl ' "$log" || fail "resume rebuilt the unaffected Linux AMD64 archive"
+
 linux_archive arm64
 rm -rf "$fixture/build/linux-arm64-12345678" "$fixture/build/linux-x86_64-abcdef01"
 mkdir "$tmp/unused-sysroots"
