@@ -61,6 +61,8 @@ If you have no working compiler, start with a compatible release binary.
 See the retained [quickstart](docs/getting-started.md) and authoritative
 [installation guide](docs/installation.md) for prerequisites, prefixes,
 `PATH`, cross-compilation and package removal.
+Enable [Bash or Zsh completion](docs/installation.md#shell-completion) for
+command names, flags, option values and paths.
 
 ## Distribution
 

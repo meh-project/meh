@@ -179,6 +179,40 @@ uses `meh-uninstall`: without arguments it previews removal; `--force`
 confirms it. Release construction is covered by [RELEASING.md](../../meh-docs/RELEASING.md).
 Use [Getting started](getting-started.md) after installation.
 
+## Shell completion
+
+In Bash, enable completion for the current session with:
+
+```bash
+source <(mehc completion bash)
+```
+
+In Zsh, initialise the completion system before sourcing the script. If your
+shell configuration already runs `compinit`, only the last line is needed.
+
+```zsh
+autoload -Uz compinit
+compinit
+source <(mehc completion zsh)
+```
+
+Press Tab after `mehc build src/ --st` to see flags such as `--static`.
+After `mehc package --format `, Tab offers package formats such as `zip`.
+The shell gets these suggestions from the loaded script without starting `mehc`.
+
+To keep completion across sessions, generate the file for your shell once:
+
+```sh
+mkdir -p ~/.config/mehc
+mehc completion bash > ~/.config/mehc/completion.bash  # Bash
+mehc completion zsh > ~/.config/mehc/completion.zsh    # Zsh
+```
+
+Add `source ~/.config/mehc/completion.bash` to `~/.bashrc`, or add
+`source ~/.config/mehc/completion.zsh` to `~/.zshrc` after `compinit`.
+After upgrading `mehc`, rerun the generation command for your shell and
+source the refreshed file or open a new shell.
+
 ## Rebuilding the compiler
 
 With a working self-hosted `mehc` on `PATH`, run from the repository root:

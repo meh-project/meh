@@ -76,7 +76,7 @@ assert_command_order \
 	install package dist \
 	clean cache doctor tool \
 	script script-lib \
-	help version
+	help version completion
 
 cache_help=$("$compiler" cache --help) || fail "cache help failed"
 tool_help=$("$compiler" tool --help) || fail "tool help failed"
