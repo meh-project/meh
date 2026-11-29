@@ -170,6 +170,56 @@ fi
 
 pure_build "$root/tests/toolchain/fixtures/windows_iff_wire/main.meh" -o "$work/iff-wire.exe"
 run_windows "$work/iff-wire.exe"
+pure_build "$root/tests/toolchain/fixtures/windows_enbu_wire/main.meh" -o "$work/enbu-wire.exe"
+run_windows "$work/enbu-wire.exe"
+
+for shape in addressed oversized nested unaddressed; do
+	source="$work/record-$shape.meh"
+	count=33
+	case "$shape" in
+		addressed) count=64 ;;
+		oversized) count=65 ;;
+		nested) count=32 ;;
+	esac
+	{
+		if [ "$shape" = nested ]; then printf 'struct Child { value:uint64 }\n'; fi
+		printf 'struct Wide {\n'
+		if [ "$shape" = nested ]; then printf '\tchild:Child\n'; fi
+		index=0
+		while [ "$index" -lt "$count" ]; do
+			printf '\tword%s:uint64\n' "$index"
+			index=$((index+1))
+		done
+		printf '}\n'
+		if [ "$shape" = unaddressed ]; then
+			printf 'fn main() int64 { buffer = new Wide; ret int64(buffer.word0) }\n'
+		elif [ "$shape" = addressed ]; then
+			cat <<'MEH'
+@unsafe fn main() int64
+{
+	buffer = new Wide
+	address = rawAddr(buffer)
+	if rawLoadU64(address, 504) != 0 { ret 1 }
+	buffer.word63 = 73
+	if rawLoadU64(address, 504) != 73 or rawLoadU64(address, 0) != 0 { ret 2 }
+	rawStore64(address, 504, 41)
+	if buffer.word63 != 41 { ret 3 }
+	ret 73
+}
+MEH
+		else
+			printf '@unsafe fn main() int64 { buffer = new Wide; ret int64(rawLoadU64(rawAddr(buffer), 0)) }\n'
+		fi
+	} > "$source"
+	if [ "$shape" = addressed ]; then
+		pure_build "$source" -o "$work/record-$shape.exe"
+		run_windows "$work/record-$shape.exe"
+	else
+		if pure_build "$source" -o "$work/record-$shape.exe" > "$work/record-$shape.log" 2>&1; then exit 1; fi
+		grep -Fq 'record fields exceed the scalar frame bound' "$work/record-$shape.log"
+	fi
+done
+
 cat > "$work/bad-raw-callback.meh" <<'MEH'
 fn Receiver(first:uint64, second:uint64) {}
 @unsafe fn main() int64
