@@ -5,14 +5,17 @@ abort 'usage: map_runtime_source.rb STDLIB OUTPUT COMPILER_VERSION' unless versi
 version=version_text[/\(([^()]+)\)/,1] or abort 'missing compiler version'
 set=ARGV[3]=='set'
 collections=ARGV[3]=='collections'
-source=File.read("#{stdlib}/runtime/maps.meh")
+source=%w[maps hash_table].map { |name| File.read("#{stdlib}/runtime/#{name}.meh") }.join("\n")
 source+=File.read("#{stdlib}/runtime/sets.meh") if set || collections
 text="@mod runtime\nextern fn mapGrow(mp:uint64)\nextern fn mapNilDeref(value:string)\n"
 text="@mod runtime\nextern fn setGrow(sp:uint64)\nextern fn trapWrite(value:string)\nextern fn runtimeAbort()\n" if set
 text+="extern fn setGrow(sp:uint64)\nextern fn trapWrite(value:string)\nextern fn runtimeAbort()\n" if collections
 names=set ? %w[hashBytes setHash setKeysEqual setAdd] : %w[hashBytes mapHash mapKeysEqual mapSet]
 names=%w[hashBytes mapHash mapKeysEqual mapSet mapGet mapDelete mapIter setHash setKeysEqual setAdd setHas setDelete setIter] if collections
-names.each do |name|
+helpers=%w[hashTableKeyHash hashTableKeysEqual hashTableProbe mapWriteCell]
+helpers+=%w[mapPrepareWrite mapWriteIndex] unless set
+text+=(source[/^const hashTableTombstone:[^\n]+$/] or abort 'missing production tombstone')+"\n"
+(names+helpers).each do |name|
  body=source[/^fn #{name}\(.*?^}/m] or abort "missing production #{name}"
  text+='@unsafe '+body+"\n"
 end

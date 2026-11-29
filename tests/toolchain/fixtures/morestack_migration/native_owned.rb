@@ -35,6 +35,7 @@ if extra == 'buffers'
  names += %w[bufferNew bufferFree bufferReset bufferLen bufferCap bufferReserve bufferAppend bufferAppendByte bufferFreeze]
 end
 collection_names=%w[
+ hashTableKeyHash hashTableKeysEqual hashTableProbe hashTableAllocateSlots hashTableRehashKey
  hashBytes mapHash mapKeysEqual mapGrow mapNew mapPrepareWrite mapWriteIndex mapWriteCell
  mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapFree
  mapTeardownRun mapTeardownFree mapTeardownFinish mapDetachCells mapCopyDetachedCell mapDropDetachedCells mapTeardown
@@ -42,7 +43,7 @@ collection_names=%w[
 ]
 collection_bridges=%w[mapNew mapSet mapGet mapDelete mapLen mapIter mapRetain mapRelease mapTeardownFinish setNew setAdd setHas setDelete setLen setIter setRetain setRelease]
 if extra == 'collections'
- files += File.read("#{stdlib}/runtime/maps.meh") + File.read("#{stdlib}/runtime/sets.meh")
+ files += %w[hash_table maps sets].map { |name| File.read("#{stdlib}/runtime/#{name}.meh") }.join("\n")
  names += collection_names
  # The isolated provider uses a failure-only nil diagnostic, with production
  # stderr/abort paths. Full backtrace/formatter acceptance belongs to the
@@ -99,6 +100,12 @@ constants={}
  end
 end
 constants.each { |name,value| text+="const #{name}:int64=#{value}\n" }
+if extra=='collections'
+ %w[hashTableInitialCapacity hashTableTombstone].each do |name|
+  declaration=files[/^const #{name}:[^\n]+$/] or abort "missing production #{name}"
+  text+=declaration+"\n"
+ end
+end
 if %w[collections numeric].include?(extra)
  source=File.read("#{stdlib}/runtime/syscall_linux_x86_64.meh")
  %w[Write Getpid Kill Exit].each do |name|

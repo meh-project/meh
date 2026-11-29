@@ -5,6 +5,11 @@ environment_body=%w[envGetInto runtimeEnvSetInto runtimeEnvUnsetInto envPairInto
 keep=%w[mehfn.mapSet mehfn.mapHash mehfn.mapKeysEqual mehfn.hashBytes]
 keep=%w[mehfn.setAdd mehfn.setHash mehfn.setKeysEqual mehfn.hashBytes] if ARGV[3]=='set'
 keep=%w[hashBytes mapHash mapKeysEqual mapSet mapGet mapDelete mapIter setHash setKeysEqual setAdd setHas setDelete setIter].map { |name| 'mehfn.'+name } if ARGV[3]=='collections'
+if [nil,'set','collections'].include?(ARGV[3])
+ helpers=%w[hashTableKeyHash hashTableKeysEqual hashTableProbe mapWriteCell]
+ helpers+=%w[mapPrepareWrite mapWriteIndex] unless ARGV[3]=='set'
+ keep+=helpers.map { |name| 'mehfn.'+name }
+end
 keep=%w[mehfn.Load mehfn.Store mehfn.TypedLoad mehfn.TypedStore mehfn.AtomicAdd mehfn.ReferenceLoad mehfn.ReferenceStore mehfn.MovedString mehfn.coroFrameRegister mehfn.coroFrameForget mehfn.coroFrameRelease frame_release_frame_string] if ARGV[3]=='raw-operands'
 buffer_entries=%w[bytesMoveRaw bytesMovePortableRaw bytesCopyUnalignedRaw bytesZeroRaw strNew strFromCstring].map { |name| 'mehfn.'+name }
 keep=buffer_entries+%w[strAlloc strLeakRegister leakRegister leakIsEnabled leakLockEnter leakLockExit].map { |name| 'mehfn.'+name } if ARGV[3]=='buffers'
