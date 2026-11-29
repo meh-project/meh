@@ -10,15 +10,16 @@ const buildReplayLimit:int64 = 4194304
 // sources. Builds requiring interpreter or backend discovery analyse normally.
 fn buildReplayEligible(o:BuildOptions, specPath:string) bool
 {
-	if specPath != "" or o.freestanding or o.debugInfo or o.emitAsm or o.staticRuntime or o.libraryWholeObject
+	if specPath != "" or o.freestanding or o.debugInfo or o.emitAsm
 	{ ret false }
 	if isDarwinArm64Backend(o) and usesDirectDarwinLink(o) and !isDarwinArm64ObjectOnly(o)
 	{
-		ret generatedMehProvider(o) or o.externalRuntimePath != ""
+		ret generatedMehProvider(o) or (!o.libraryWholeObject and (o.staticRuntime or o.externalRuntimePath != ""))
 	}
 	if usesInternalLinuxHosted(o)
 	{
-		ret !o.sharedLibrary and (isARM64ELFBackend(o) or (isAMD64NativeBackend(o) and !amd64ObjectOnly(o)))
+		ret !o.staticRuntime and !o.libraryWholeObject and !o.sharedLibrary and
+			(isARM64ELFBackend(o) or (isAMD64NativeBackend(o) and !amd64ObjectOnly(o)))
 	}
 	ret false
 }
@@ -197,13 +198,27 @@ fn restoreBuildReplay(primary:string, stdlib:string, roots:compiler.SourceInputs
 	outPath = capturedBuildOutput(primary, nil, false, false, o)
 	cacheDir = buildCacheDir(primary, false, o)
 	artifact = stemName(outPath)
+	if restoreBuildReplayFrom(cacheDir, artifact, outPath, primary, stdlib, roots, context, o) { ret true }
+	// The ordinary producer chooses its directory before pruning assembly
+	// supplied by an external runtime. Its final flags are in the proof.
+	if internalHostedAssembler(o) == "" { ret false }
+	alternate = cloneBuildOptions(o)
+	alternate.nativeAsm = !o.nativeAsm
+	alternateDir = buildCacheDir(primary, false, alternate)
+	ret restoreBuildReplayFrom(alternateDir, artifact, outPath, primary, stdlib, roots, context, o)
+}
+
+fn restoreBuildReplayFrom(cacheDir:string, artifact:string, outPath:string, primary:string, stdlib:string, roots:compiler.SourceInputs, context:string, o:BuildOptions) bool
+{
 	record = readBuildCacheRecord(buildReplayPath(cacheDir, artifact), context, buildReplayLimit)
 	if record == nil { ret false }
 	proof, e = json.Parse(str(record.artifact))
 	if e != nil or !proof.IsObject() or !proof.Get("library").IsBool() or !proof.Get("nativeAsm").IsBool() { ret false }
 	libraryMode = proof.Get("library").Bool()
-	if libraryMode and !o.sharedLibrary { ret false }
+	staticLibrary = libraryMode and !o.sharedLibrary
+	if staticLibrary and !generatedMehProvider(o) { ret false }
 	probe = cloneBuildOptions(o)
+	defer cleanupTemporaryLibraries(probe)
 	probe.nativeDefaultLink = nativeLinkDefaultCandidate(o)
 	probe.nativeAsm = proof.Get("nativeAsm").Bool()
 	probe.arm64Producer = arm64NativeProducer
@@ -222,10 +237,24 @@ fn restoreBuildReplay(primary:string, stdlib:string, roots:compiler.SourceInputs
 	if isDarwinArm64Backend(probe)
 	{
 		probe.darwinImageOutput = !libraryMode or probe.sharedLibrary
+		if probe.staticRuntime and probe.externalRuntimePath == "" and !probe.libraryWholeObject
+		{
+			// The archive is a nested build. Verify or restore it before hashing
+			// the provider bytes that belong to this executable.
+			runtime, code = buildNativeStaticRuntime(probe)
+			if code != 0 { ret false }
+			probe.externalRuntimePath = runtime
+		}
 		seedInstallProviderInputs(probe)
 		files = ensureDarwinInputFiles(probe)
 		flags = capturedArtifactFlags(probe, outPath, libraryMode, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
-		resolved, reusable = darwinResolvedProviderIdentity(probe, triple, links, new([]string), files)
+		resolved = ""; reusable = false
+		if staticLibrary
+		{
+			if files == nil { ret false }
+			resolved, reusable = darwinStaticDependencyIdentity(probe, files)
+		}
+		else { resolved, reusable = darwinResolvedProviderIdentity(probe, triple, links, new([]string), files) }
 		if !reusable or !probe.toolInputs.complete { ret false }
 		providers = resolved
 	}
@@ -250,7 +279,7 @@ fn restoreBuildReplay(primary:string, stdlib:string, roots:compiler.SourceInputs
 	else { ret false }
 	identity = capturedArtifactIdentity(inputs, primary, flags + cacheField(providers), probe)
 	if identity != proof.Get("identity").Str() { ret false }
-	if !cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, false, probe.emitAsm, probe.cacheRecordLimit, executingCompilerRename, probe) { ret false }
+	if !cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, probe.emitAsm, probe.cacheRecordLimit, executingCompilerRename, probe) { ret false }
 	compiler.TraceMetric(outPath, "cache-analysis-reused", 1, "modules")
 	reportBuildCached(outPath, o)
 	ret true
