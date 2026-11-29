@@ -464,7 +464,7 @@ fn main()
 EOF
 sed "s/LIBRARY/$(library_name maths)/" "$scalar/consumer.meh" >"$scalar/consumer.tmp"
 mv "$scalar/consumer.tmp" "$scalar/consumer.meh"
-"$compiler" build "$scalar/consumer.meh" --stdlib "$root/stdlib" --runtime full -o "$scalar/consumer" --force >"$tmp/scalar.log" 2>&1 || {
+"$compiler" build "$scalar/consumer.meh" --stdlib "$root/stdlib" --runtime full --strip never -o "$scalar/consumer" --force >"$tmp/scalar.log" 2>&1 || {
 	cat "$tmp/scalar.log" >&2
 	fail "scalar @dynlib consumer build failed"
 }
