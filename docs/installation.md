@@ -298,6 +298,10 @@ For a Windows AMD64 console executable, run
 mehc build main.meh --target windows/amd64 --runtime none -o main.exe
 ```
 
+Direct private Meh calls in these builds can return multiple scalar results.
+Runtime-free code can also use the private Meh one-word callback convention
+for raw address-based I/O, as used by the IFF wire reader.
+
 For a GUI executable, set `LinkFlags("release", "/SUBSYSTEM:WINDOWS")`
 on its project target. The Windows loader uses the GUI subsystem and
 Meh still starts at the programme's ordinary `main`. To set a subsystem

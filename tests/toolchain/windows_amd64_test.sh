@@ -114,6 +114,46 @@ awk '/Name: [.]data / { getline; data = $2 }
      END { exit !(data == "0x14" && bss == "0x8") }' "$work/scalar-globals.txt"
 run_windows "$work/scalar-globals.exe"
 
+pure_build "$root/tests/toolchain/fixtures/windows_scalar_tuples/main.meh" -o "$work/scalar-tuples.exe"
+run_windows "$work/scalar-tuples.exe"
+mkdir -p "$work/scalar-tuple-rejections/public"
+cat > "$work/scalar-tuple-rejections/forward.meh" <<'MEH'
+extern fn Foreign() int64, int64
+fn forward() int64, int64 { ret Foreign() }
+fn main() int64 { a, b = forward(); ret a + b }
+MEH
+cat > "$work/scalar-tuple-rejections/managed.meh" <<'MEH'
+fn managed() string, int64 { ret "value", 73 }
+fn main() int64 { _, n = managed(); ret n }
+MEH
+cat > "$work/scalar-tuple-rejections/public/mehkfile" <<'MEH'
+@inc mehk
+fn targets()
+{
+	p = mehk.Project("windows/scalar-tuple-export")
+	dll = p.SharedLibrary("probe")
+	dll.Source("main.meh")
+	mehk.AddProject(p)
+}
+MEH
+printf 'fn Export() int64, int64 { ret 7, 3 }\n' > "$work/scalar-tuple-rejections/public/main.meh"
+(
+	cd "$work/scalar-tuple-rejections"
+	for case_name in forward managed public; do
+		source="$case_name.meh"; output=probe.exe
+		case "$case_name" in
+			forward) diagnostic='multiple-result forwarding requires a direct private scalar call' ;;
+			managed) diagnostic='native multiple assignment requires a checked raw lane' ;;
+			public)
+				source=public; output=probe.dll
+				diagnostic="library export 'Export' requires a scalar C signature" ;;
+		esac
+		if pure_build "$source" -o "$output" > "$case_name.log" 2>&1; then exit 1; fi
+		grep -Fq "$diagnostic" "$case_name.log" || { cat "$case_name.log" >&2; exit 1; }
+		test ! -e "$output"
+	done
+)
+
 cp "$work/console.exe" "$work/console-first.exe"
 rm "$work/console.exe"
 MEHK_CACHE_REPORT="$work/console-warm.status" pure_build "$work/console/main.meh" -o "$work/console.exe" > "$work/console-warm.log" 2>&1
@@ -127,6 +167,19 @@ if grep -Fq 'up to date (cached)' "$work/console-changed.log" || cmp -s "$work/c
 	printf 'Windows executable cache did not invalidate changed assembly\n' >&2
 	exit 1
 fi
+
+pure_build "$root/tests/toolchain/fixtures/windows_iff_wire/main.meh" -o "$work/iff-wire.exe"
+run_windows "$work/iff-wire.exe"
+cat > "$work/bad-raw-callback.meh" <<'MEH'
+fn Receiver(first:uint64, second:uint64) {}
+@unsafe fn main() int64
+{
+	rawCallFn(rawSymbolAddress("mehfn.Receiver"), uint64(0))
+	ret 73
+}
+MEH
+if pure_build "$work/bad-raw-callback.meh" -o "$work/bad-raw-callback.exe" > "$work/bad-raw-callback.log" 2>&1; then exit 1; fi
+grep -Fq 'rawSymbolAddress requires a defined primary-global symbol or private raw callback' "$work/bad-raw-callback.log"
 
 mkdir "$work/weak"
 for target in target_a target_b; do
