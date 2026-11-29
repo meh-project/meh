@@ -1,0 +1,188 @@
+@mod mehc
+@inc args
+@inc utf8
+@inc compiler
+@inc syntax
+@inc strings
+
+fn cmdShapeLint(opt:args.ArgParser) int64
+{
+	for flag = ["F", "d", "l", "p", "c", "P", "r", "V"]
+	{
+		if opt.wasSet(flag) { diagnosticMessage("--lint cannot be combined with -" + flag); ret 1 }
+	}
+	options = new CheckOptions
+	options.lint = true
+	options.warningsFail = opt.getBool("check")
+	options.stdlib = opt.getStr("stdlib")
+	target = opt.getStr("T")
+	if target == "" { target = hostTriple() }
+	canonical, err = canonicalTriple(target)
+	if err != "" { diagnosticMessage(err); ret 1 }
+	options.target = canonical
+	ret cmdCheckFiles(opt.getPosStrList("files"), options)
+}
+
+class ShapeLint
+{
+	a:compiler.Analyzer
+	facts:compiler.ScalarExpressionTypes
+	warnings:int64
+	duplicates:map[string]syntax.Node
+}
+
+extend class ShapeLint
+{
+	fn finding(rule:string, severity:string, path:string, line:int64, message:string)
+	{
+		if severity == "warning" { self.warnings += 1 }
+		queueDiagnostic(new syntax.Diagnostic(severity, "[" + rule + "] " + message, path, line, 1, false))
+	}
+
+	fn literal(n:syntax.Node) string
+	{
+		if n.kind == syntax.N.IntLit { ret "i" + n.value.str() }
+		if n.kind == syntax.N.RuneLit
+		{
+			code, _, err = utf8.DecodeRune(strbytes(syntax.DecodeString(n.text)), 0)
+			if err == nil { ret "i" + code.str() }
+		}
+		if n.boundEnum != "" { ret "i" + self.a.enums[n.boundEnum].entries[n.text].str() }
+		if n.kind == syntax.N.StringLit { ret "s" + syntax.DecodeString(n.text) }
+		ret ""
+	}
+
+	fn matchSubject(branch:syntax.Node) string
+	{
+		identity = 0
+		subject = ""
+		seen = new(map[string]bool)
+		for branch.kind == syntax.N.If and len(branch.parts) == 1
+		{
+			test = branch.parts[0]
+			if test.kind != syntax.N.Binary or test.text != "==" { ret "" }
+			value = self.literal(test.parts[1])
+			local = self.facts.Binding(test.parts[0])
+			if value == "" or seen[value] or local == nil or test.parts[0].kind != syntax.N.Name { ret "" }
+			if identity != 0 and local.identity != identity { ret "" }
+			seen[value] = true
+			subject = test.parts[0].text
+			identity = local.identity
+			if len(branch.more) != 1 { break }
+			branch = branch.more[0]
+		}
+		if len(seen) >= 3 { ret subject }
+		ret ""
+	}
+
+	fn capability(n:syntax.Node) bool
+	{
+		ret n.kind == syntax.N.Binary and n.text == "has" and len(n.parts) == 2 and len(n.more) > 0
+	}
+
+	fn redundantHas(test:syntax.Node, guard:syntax.Node) bool
+	{
+		operand = test.parts[0]
+		if operand.kind == syntax.N.NilLit { ret true }
+		if operand.kind == syntax.N.Name
+		{
+			binding = self.facts.Binding(operand)
+			if binding != nil and binding.typ.kind == compiler.TK.Struct
+			{
+				info = self.a.structs[binding.typ.name]
+				if info != nil and info.isClass
+				{
+					for required = test.more
+					{
+						spec = self.a.interfaces[required.text]
+						if spec != nil and !compiler.InterfaceMethodsConform(info.methods, spec.methods) { ret true }
+					}
+				}
+			}
+		}
+		if guard == nil or !self.capability(guard) or operand.kind != syntax.N.Name { ret false }
+		current = self.facts.Binding(operand)
+		proven = self.facts.Binding(guard.parts[0])
+		if current == nil or proven == nil or proven.identity != current.identity { ret false }
+		for required = test.more
+		{
+			found = false
+			for known = guard.more { if known.text == required.text { found = true; break } }
+			if !found { ret false }
+		}
+		ret true
+	}
+
+	fn visit(n:syntax.Node, path:string, line:int64, guard:syntax.Node, chain:bool)
+	{
+		if n.line > 0 { line = n.line }
+		if n.kind == syntax.N.If and !chain
+		{
+			name = self.matchSubject(n)
+			if name != "" { self.finding("match-chain", "advisory", path, line, "Consider matching " + name + " against these cases") }
+		}
+		if self.capability(n) and self.redundantHas(n, guard)
+		{
+			self.finding("redundant-has", "warning", path, line, "The result of this capability check is already known")
+		}
+		if self.facts.CallTarget(n) == "binary.Clone" and len(n.extra) == 1
+		{
+			clone = self.a.functions["binary.Clone"]
+			inner = n.extra[0]
+			if clone != nil and clone.source == self.a.stdlibDir + "/binary/binary.meh" and (self.facts.CallTarget(inner) == "binary.Clone" or (inner.text == "strbytes" and self.facts.CollectionBuiltin(inner)))
+			{
+				self.finding("redundant-copy", "warning", path, line, "binary.Clone copies an immediately created independent byte list")
+			}
+		}
+		if n.kind == syntax.N.Call and n.text == "str" and len(n.parts) == 1 and self.facts.CollectionBuiltin(n)
+		{
+			inner = n.parts[0]
+			if inner.kind == syntax.N.Call and inner.text == "strbytes" and self.facts.CollectionBuiltin(inner)
+			{
+				self.finding("redundant-copy", "warning", path, line, "str(strbytes(...)) copies the whole string to bytes and back")
+			}
+		}
+		// Only a direct right operand or the first condition of the guarded
+		// block inherits a proof. Calls and intervening statements may rebind.
+		for i = 0; i < len(n.parts); i += 1
+		{
+			proof:syntax.Node = nil
+			if n.kind == syntax.N.Binary and n.text == "and" and i == 1 { proof = n.parts[0] }
+			if n.kind == syntax.N.If and i == 0 { proof = guard }
+			self.visit(n.parts[i], path, line, proof, false)
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			proof:syntax.Node = nil
+			if n.kind == syntax.N.If and i == 0 { proof = n.parts[0] }
+			self.visit(n.extra[i], path, line, proof, false)
+		}
+		for child = n.more { self.visit(child, path, line, nil, n.kind == syntax.N.If and child.line == 0) }
+		for child = n.tail { self.visit(child, path, line, nil, false) }
+	}
+}
+
+fn reportShapeLint(a:compiler.Analyzer, items:[]syntax.Node, paths:[]string, warningsFail:bool) int64
+{
+	lint = new ShapeLint
+	lint.a = a
+	lint.facts = a.scalarExpressionTypes
+	lint.duplicates = new(map[string]syntax.Node)
+	selected = new(map[string]bool)
+	for path = paths { selected[path] = true; diagnosticFile(path) }
+	for n = items
+	{
+		if !selected[n.source] { continue }
+		lint.visit(n, n.source, n.line, nil, false)
+		lint.genericDuplicate(n)
+	}
+	for d = a.diagnostics
+	{
+		if d.severity != "warning" or !selected[d.file] { continue }
+		if strings.HasPrefix(d.message, "unused variable '") { lint.finding("unused-declaration", "warning", d.file, d.line, d.message) }
+	}
+	lint.unusedFunctions(items)
+	lint.unusedImports(items)
+	if warningsFail and lint.warnings > 0 { ret 1 }
+	ret 0
+}

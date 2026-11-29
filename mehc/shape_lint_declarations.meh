@@ -1,0 +1,174 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc strings
+
+extend class ShapeLint
+{
+	// Match straight-line numeric functions. Accept only operations valid
+	// for every T:numeric. Name uses must resolve to a parameter or a local
+	// introduced earlier in this function.
+	fn numericExpression(n:syntax.Node, names:map[int64]string) string
+	{
+		if n.kind == syntax.N.Name
+		{
+			binding = self.facts.Binding(n)
+			if binding == nil { ret "" }
+			ret names[binding.identity]
+		}
+		if n.kind == syntax.N.Group and len(n.parts) == 1 { ret self.numericExpression(n.parts[0], names) }
+		if n.kind != syntax.N.Binary or len(n.parts) != 2 { ret "" }
+		if n.text != "+" and n.text != "-" and n.text != "*" and n.text != "/" { ret "" }
+		left = self.numericExpression(n.parts[0], names)
+		right = self.numericExpression(n.parts[1], names)
+		if left == "" or right == "" { ret "" }
+		ret "(" + left + n.text + right + ")"
+	}
+
+	fn genericDuplicate(n:syntax.Node)
+	{
+		if n.kind != syntax.N.Function or len(n.tparams) != 0 or len(n.more) != 1 or len(n.extra) == 0 { ret }
+		if n.value != 0 or n.flag or n.naked or n.unchecked or n.section != "" or n.noreturn { ret }
+		typ = compiler.NumericConversionType(n.more[0].text)
+		if typ.kind != compiler.TK.Int and typ.kind != compiler.TK.UInt and typ.kind != compiler.TK.Float { ret }
+		names = new(map[int64]string)
+		key = n.text2 + "/" + len(n.extra).str()
+		for param = n.extra
+		{
+			if len(param.parts) != 1 or param.parts[0].text != n.more[0].text { ret }
+			binding = self.facts.Binding(param)
+			if binding == nil { ret }
+			names[binding.identity] = "v" + len(names).str()
+		}
+		returned = false
+		for stmt = n.tail
+		{
+			if stmt.kind == syntax.N.CommentLine { continue }
+			if returned or len(stmt.parts) != 1 { ret }
+			expression = self.numericExpression(stmt.parts[0], names)
+			if expression == "" { ret }
+			if stmt.kind == syntax.N.Return { returned = true; key += "/return" + expression }
+			else if stmt.kind == syntax.N.VarDecl
+			{
+				binding = self.facts.Binding(stmt)
+				if binding == nil or binding.typ.kind != typ.kind or binding.typ.width != typ.width { ret }
+				names[binding.identity] = "v" + len(names).str()
+				key += "/local" + expression
+			}
+			else { ret }
+		}
+		if !returned { ret }
+		other = self.duplicates[key]
+		if other == nil { self.duplicates[key] = n; ret }
+		previous = compiler.NumericConversionType(other.more[0].text)
+		if previous.kind == typ.kind and previous.width == typ.width { ret }
+		self.finding("generic-duplicate", "advisory", n.source, n.line, n.text + " and " + other.text + " (" + other.source + ":" + other.line.str() + ") share a body expressible with T:numeric")
+	}
+
+	fn unusedFunctions(items:[]syntax.Node)
+	{
+		for n = items
+		{
+			if n.kind != syntax.N.Function or len(n.text) == 0 or n.text == "main" { continue }
+			if n.text[0] < 97 or n.text[0] > 122 or strings.HasPrefix(n.text, "test") or strings.HasPrefix(n.text, "bench") { continue }
+			if n.section != "" or n.naked or len(n.tparams) > 0 { continue }
+			for d = self.a.diagnostics
+			{
+				if d.file != n.source or d.line != n.line { continue }
+				if d.message == "unused function '" + n.text + "'" or d.message == "unused function '" + self.a.primaryModule() + "." + n.text + "'"
+				{
+					self.finding("unused-declaration", "warning", n.source, n.line, d.message)
+					break
+				}
+			}
+		}
+	}
+
+	fn referencesModule(n:syntax.Node, owner:string) bool
+	{
+		if n.kind == syntax.N.Directive { ret false }
+		if n.boundEnum != "" and self.a.enumModules[n.boundEnum] == owner { ret true }
+		if n.boundGlobal != "" and self.a.globalModules[n.boundGlobal] == owner { ret true }
+		if n.boundConstant != "" and self.a.constModules[n.boundConstant] == owner { ret true }
+		if n.kind == syntax.N.Type or n.kind == syntax.N.New or n.kind == syntax.N.Call or n.kind == syntax.N.Name
+		{
+			if strings.Contains(n.text, owner + ".") or strings.Contains(n.text2, owner + ".") { ret true }
+			if n.kind == syntax.N.Name and n.text == owner { ret true }
+		}
+		target = self.facts.CallTarget(n)
+		if target != "" and strings.HasPrefix(target, owner + ".") { ret true }
+		for group = [n.parts, n.extra, n.more, n.tail, n.tparams]
+		{
+			for child = group { if self.referencesModule(child, owner) { ret true } }
+		}
+		ret false
+	}
+
+	// Follow the loader's actual import namespaces. Only a declaration-free
+	// facade forwarding one standard module has a proven narrower spelling.
+	fn importUses(owner:string, roots:[]syntax.Node, declarations:map[string][]syntax.Node, visiting:map[string]bool) bool
+	{
+		if visiting[owner] { ret false }
+		visiting[owner] = true
+		for root = roots { if self.referencesModule(root, owner) { ret true } }
+		for n = declarations[owner]
+		{
+			if n.kind == syntax.N.Extension and self.a.structModules[n.text] != owner { ret true }
+			if n.kind != syntax.N.Directive or n.text != "inc" { continue }
+			for dependency = self.a.importNamespaces[n.text2]
+			{
+				if dependency != "runtime" and self.importUses(dependency, roots, declarations, visiting) { ret true }
+			}
+		}
+		ret false
+	}
+
+	fn forwardedStandardModule(nodes:[]syntax.Node) string
+	{
+		name = ""
+		for n = nodes
+		{
+			if n.kind == syntax.N.CommentLine { continue }
+			if n.kind != syntax.N.Directive { ret "" }
+			if n.text == "mod" { continue }
+			if n.text != "inc" or name != "" or strings.Contains(n.text2, "/") { ret "" }
+			name = n.text2
+		}
+		if name == "" or self.a.sourceInputs.stdlibModule(name, self.a.stdlibDir) == "" { ret "" }
+		ret name
+	}
+
+	fn unusedImports(items:[]syntax.Node)
+	{
+		roots = new([]syntax.Node)
+		for root = items { append(roots, root) }
+		declarations = new(map[string][]syntax.Node)
+		for root = self.a.moduleItems
+		{
+			if !self.a.loadedPaths[root.source] { append(roots, root); continue }
+			module = self.a.loadedPathModules[root.source]
+			nodes = declarations[module]
+			if nodes == nil { nodes = new([]syntax.Node); declarations[module] = nodes }
+			append(nodes, root)
+		}
+		for directive = items
+		{
+			if directive.kind != syntax.N.Directive or directive.text != "inc" { continue }
+			name = directive.text2
+			owners = self.a.importNamespaces[name]
+			if owners == nil or len(owners) != 1 { continue }
+			owner = owners[0]
+			if owner == "runtime" or owner == self.a.primaryModule() { continue }
+			if !self.importUses(owner, roots, declarations, new(map[string]bool))
+			{
+				self.finding("unused-import", "warning", directive.source, directive.line, "No references to imported module '" + name + "'")
+				continue
+			}
+			forwarded = self.forwardedStandardModule(declarations[owner])
+			if forwarded != "" and forwarded != name
+			{
+				self.finding("narrow-import", "advisory", directive.source, directive.line, "Import " + forwarded + " directly; " + name + " only imports that module")
+			}
+		}
+	}
+}

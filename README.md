@@ -45,6 +45,11 @@ mehc install
 Use `mehc shape` wherever you previously invoked `mehshape`. It rewrites files
 in place by default. Use `mehc shape -p -` to format standard input to standard output.
 
+Run `mehc shape --lint [PATH…]` for read-only semantic diagnostics. Lint
+accepts a source directory or a group of files and defaults to the current
+directory. Use `--target OS/ARCH` to select platform sources and `--check`
+to fail on warnings. Advisories pass this gate. Invalid input fails either way.
+
 The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`
 and `mob`. `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.

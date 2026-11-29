@@ -54,6 +54,7 @@ install)
 	fi
 	;;
 package) echo 'smoke archive' >"$output" ;;
+shape) if [ "$source" = -p ]; then cat; fi ;;
 check) ;;
 *) exit 1 ;;
 esac

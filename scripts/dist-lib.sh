@@ -239,6 +239,16 @@ dist_verify_pkg() {
 	fi
 }
 
+# Check the extracted compiler and its sibling stdlib from outside the checkout.
+dist_smoke_shape() (
+	meh_payload=$1
+	cd "$2"
+	unset MEH_STDLIB MEH_PATH MEH_RUNTIME MEH_RUNTIME_LIB
+	printf 'fn main() { println("format smoke") }\n' | "$meh_payload/bin/mehc" shape -p - >formatted.meh || exit 1
+	grep -Fq 'println("format smoke")' formatted.meh || return 1
+	"$meh_payload/bin/mehc" shape --lint --check --stdlib "$meh_payload/stdlib" formatted.meh
+)
+
 # Package the stage built and validated in this process.
 dist_package_tarball() {
 	# A tarball has no package-level signature, so on macOS the compiler binary is
@@ -255,6 +265,7 @@ dist_package_tarball() {
 	archive_check=$(mktemp -d "$dist_build_dir/tar-check.XXXXXX")
 	"$dist_tar" -xzf "$output" -C "$archive_check"
 	selfhost_compare "$dist_gate_dir/second" "$archive_check$dist_prefix/bin/mehc" "$dist_gate_dir"
+	dist_smoke_shape "$archive_check$dist_prefix" "$archive_check"
 	rm -rf "$archive_check"
 	echo "done: $output"
 }
@@ -283,6 +294,7 @@ dist_package_pkg() {
 	pkg_check=$(mktemp -d "$dist_build_dir/pkg-check.XXXXXX")
 	pkgutil --expand-full "$output" "$pkg_check/expanded"
 	selfhost_compare "$dist_gate_dir/second" "$pkg_check/expanded/meh-payload.pkg/Payload/bin/mehc" "$dist_gate_dir"
+	dist_smoke_shape "$pkg_check/expanded/meh-payload.pkg/Payload" "$pkg_check"
 	rm -rf "$pkg_check"
 	echo "done: $output"
 }
