@@ -114,6 +114,12 @@ omit the override to build their complete output set.
 export PATH="$HOME/.local/meh/bin:$PATH"
 ```
 
+Use `mehc shape -p -` to format stdin and `mehc shape --lint --check PATH` to check for semantic warnings. Inspect executable metadata with `mob --json FILE`, render checked API documentation with `mehdoc --format html PATH`, and explore a `mehc build --record FILE` capture with `mehdep --why FUNCTION FILE`. Use `mehprof CAPTURE` to read CPU, memory and coroutine captures.
+
+Use `mehc test --allocations PATH` for allocation budgets, `--replay SEED` for a failing property or fuzz case, and `--coverage FILE` for Darwin ARM64 function coverage. Save repeated benchmark samples with `mehc bench --observations FILE PATH` and compare two files with `mehc bench compare BEFORE AFTER`.
+
+Use `mehc build --locked` to preserve dependency versions and `--offline` to build from verified cached releases and local aliases. Inspect the dependency graph and its documentation with `mehc modules --packages --json`.
+
 For ordinary projects, one root `mehkfile` declares all local outputs. Its
 project policy covers version, package content, package formats and independent
 `bin/`, `lib/` and share-category installation roots; target handles own

@@ -56,6 +56,9 @@ Markdown and versioned JSON are also available. [Semantic documentation](docs/se
 Use `mehc test` for named cases, allocation budgets, seeded properties and function coverage.
 Compare repeated timings with `mehc bench compare`. [Application testing](docs/application-testing.md)
 
+Inspect verified releases and their documentation with `mehc modules --packages`.
+Use `mehc build --offline` for cached builds. [Module releases](docs/module-packages.md)
+
 The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`,
 `mob`, `mehdoc`, `mehdep`, `mehprof` and `mehloc`. Use `mehc build --record FILE` with
 `mehdep` to explore [build decisions](docs/build-records.md).
