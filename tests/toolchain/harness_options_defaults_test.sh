@@ -18,14 +18,19 @@ cp "$root/mehc/testcmd_process.meh" "$tmp/unit/process.meh"
 # Preserve the real defaults and clone. Opaque plan and linker acquisitions
 # use SourceInputs as their unit-only class type; CLI tests exercise the real
 # types without importing the complete compiler and linker into this unit.
-ruby - "$root/mehc/build_spec.meh" "$root/mehc/build_mehk.meh" "$tmp/unit/options.meh" <<'RUBY'
+ruby - "$root/mehc/build_spec.meh" "$root/mehc/build_mehk_options.meh" "$tmp/unit/options.meh" <<'RUBY'
 options = File.read(ARGV[0])[/^class BuildOptions\n\{.*?^\}/m] or abort 'missing BuildOptions'
 clone = File.read(ARGV[1])[/^fn cloneBuildOptions\(.*?^\}/m] or abort 'missing cloneBuildOptions'
-File.write(ARGV[2], "@mod mehc\n" + options.gsub("BuildToolInputs", "SourceInputs").gsub("[]DarwinObjectInput", "[]SourceInputs").gsub("DarwinSearchInputs", "SourceInputs").gsub("script.MehkPlan", "SourceInputs").gsub("macholink.DarwinInputFiles", "SourceInputs").gsub("DarwinLinkConfig", "SourceInputs").gsub("DarwinDriverPlan", "SourceInputs").gsub("[]compiler.DynLib", "[]SourceInputs") + "\n" + clone + "\n")
+opaque = %w[
+  BuildToolInputs WindowsProviderInputs LinuxHostedRecipe InstallProviderPairs
+  DarwinObjectInput DarwinSearchInputs DarwinLinkConfig DarwinDriverPlan
+  script.MehkPlan macholink.DarwinInputFiles compiler.DynLib
+]
+File.write(ARGV[2], "@mod mehc\n" + options.gsub(Regexp.union(opaque), "SourceInputs") + "\n" + clone + "\n")
 RUBY
 sed 's/^@mod compiler$/@mod mehc/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
 sed -n '/^fn checkoutBuildOptions(/,/^}/p' "$root/mehc/build_mehk.meh" | sed -e 's/isCompilerProject/checkoutProject/g' -e 's/usesDirectDarwinLink/checkoutDirect/g' -e 's/os.Isdir/checkoutIsdir/g' -e 's/canonicalPath/checkoutCanonical/g' >> "$tmp/unit/options.meh"
-{ printf '@mod mehc\n'; sed -n '/^const buildCacheRecordDefaultLimit:/p; /^class BuildCacheRecord$/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$tmp/unit/cache_record.meh"
+{ printf '@mod mehc\n'; sed -n '/^const buildCache/p; /^class BuildCacheRecord$/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$tmp/unit/cache_record.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
