@@ -10,20 +10,20 @@ root = Path(__file__).resolve().parents[2]
 compiler = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix="meh-publication-") as temporary:
     work = Path(temporary)
-    source = (root / "mehc/module_publication.meh").read_text().replace("@mod mehc", "@inc strings")
+    source = (root / "mehc/module_publication.meh").read_text().replace("@mod mehc", "@inc strings\n@inc io")
     resolver = (root / "mehc/module_resolver.meh").read_text()
     atomic = resolver[resolver.index("fn atomicModuleFile"):resolver.index("fn moduleLockText")]
-    commands = (root / "mehc/build_commands.meh").read_text()
-    cleanup = commands[commands.index("fn removeTree("):commands.index("fn cmdTool(")]
-    source = (source + atomic + cleanup).replace("os.Rename(", "testRename(")
+    cache = (root / "mehc/build_cache.meh").read_text()
+    staging = cache[cache.index("fn writeArtifactFile("):cache.index("fn cachedOutputMatches(")]
+    source = (source + atomic + staging).replace("os.Rename(", "testRename(")
     source += '''
 fn diagnosticMessage(message:string) { eprintln(message) }
 fn testRename(source:string, destination:string) error
 {
  mode, _ = os.Getenv("PUBLICATION_MODE")
  if strings.HasSuffix(destination, "/DONE") and mode == "done-fails" { ret error("injected completion marker failure") }
- if strings.HasSuffix(source, "1.new") and mode != "success" and mode != "done-fails" { ret error("injected publication failure") }
- if strings.HasSuffix(source, "0.new") and mode == "interrupt"
+ if strings.Contains(source, "second.cache-tmp-") and mode != "success" and mode != "done-fails" { ret error("injected publication failure") }
+ if strings.Contains(source, "first.cache-tmp-") and mode == "interrupt"
  {
   result = os.Rename(source, destination)
   if result != nil { ret result }
