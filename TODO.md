@@ -13,8 +13,6 @@ ARM64, and Windows on AMD64.
 
 ## Windows AMD64
 
-- Complete COFF COMDAT selection, weak-alias handling and SDK linker-directive
-  support for foreign inputs.
 - Verify Windows Unix-domain sockets.
 - Verify CPU sampling against native Windows thread CPU counters.
 
