@@ -32,11 +32,19 @@ fn main() int64
 MEH
 MEH_BACKEND= MEH_CACHE_DIR="${MEH_CACHE_DIR:-$tmp/cache}" "$compiler" build "$tmp/source/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/assemble"
 
+cat > "$tmp/fused.s" <<'ASM'
+.text
+fmadd s0, s1, s2, s3
+fmsub d4, d5, d6, d7
+fnmadd s8, s9, s10, s11
+fnmsub d12, d13, d14, d15
+ASM
+
 for platform in darwin linux; do
 	triple=aarch64-linux-gnu
 	text=.text
 	case "$platform" in darwin) triple=arm64-apple-macos15; text=__text ;; esac
-	set -- "$root"/stdlib/runtime/asm/*"$platform"*arm64.s "$root"/stdlib/os/asm/*"$platform"*arm64.s "$root"/stdlib/crypto/asm/*"$platform"*arm64.s
+	set -- "$tmp/fused.s" "$root"/stdlib/runtime/asm/*"$platform"*arm64.s "$root"/stdlib/os/asm/*"$platform"*arm64.s "$root"/stdlib/crypto/asm/*"$platform"*arm64.s
 	if [ "$platform" = darwin ]; then
 		set -- "$@" "$root/mehc/asm/execution_darwin_arm64.s"
 	else
