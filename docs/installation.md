@@ -54,6 +54,8 @@ objects, including zlib-compressed debug sections in static archives.
 Linux release archives and runtime bundles use musl. Install the matching
 musl loader at `/lib/ld-musl-aarch64.so.1` for ARM64 or
 `/lib/ld-musl-x86_64.so.1` for AMD64.
+Hosted builds also need musl startup objects. On Debian, the `musl-dev`
+package supplies these objects. An installed Meh musl sysroot also supplies them.
 Linux and FreeBSD release archives include both shared Meh libraries in `lib/`.
 The packaged tools resolve them relative to `bin/`. The matching runtime-only
 installer supports `MEH_PREFIX`.
@@ -605,8 +607,9 @@ ID for scripting or `--reinstall` to fetch and verify a fresh copy before
 replacing an installation. The Linux musl plugins for AArch64 and x86-64 use
 Alpine's musl packages. Meh's ELF reader and writer prepare their CRT objects
 during installation.
-An explicit musl triple discovers the installed sysroot. Use `--sysroot` to
-select a different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
+Musl cross-builds discover the installed sysroot. Native musl builds use it
+when the system is missing startup objects. Use `--sysroot` to select a
+different one. FreeBSD plugins are `toolchain.freebsd-arm64` and
 `toolchain.freebsd-amd64`.
 
 For hosted Linux musl builds with the in-process linker, use
