@@ -254,10 +254,14 @@ fn coroStateLockExit()
 	if coroStateLockWord != uint(0) { coroLockRelease(coroStateLockWord) }
 }
 
-// Returns 0 when the coroutine needs no worker action, 1 when it completed,
-// 2 when it became parked, 3 when cancellation completed it while it was
-// transitioning into the parked state, and 4 when its payload cleanup needs
-// a separate coroutine after the lifecycle lock has been released.
+const coroResumeNoAction:int64 = 0
+const coroResumeCompleted:int64 = 1
+const coroResumeParked:int64 = 2
+const coroResumeCancelled:int64 = 3
+const coroResumeCleanupPending:int64 = 4
+const coroResumeNeedsLock:int64 = 5
+
+// The worker retries under the lifecycle lock if cancellation races parking.
 fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 {
 	state = knownState
@@ -269,17 +273,17 @@ fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 			rawFree(owned)
 			rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
 		}
-		ret 1
+		ret coroResumeCompleted
 	}
 	if state != CoroStateParking
 	{
-		ret 0
+		ret coroResumeNoAction
 	}
 	if checkCancellation and coroCancelled(rawLoad64(coro, CoroDescriptorIDOffset))
 	{
 		coroCancelUnregister(coro)
-		if coroCancelPrepareComplete(coro) { ret 4 }
-		ret 3
+		if coroCancelPrepareComplete(coro) { ret coroResumeCleanupPending }
+		ret coroResumeCancelled
 	}
 	// Parking still belongs to this worker. Once Parked is published, a
 	// waker may run the coroutine elsewhere and make this stack live again.
@@ -287,7 +291,7 @@ fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 	parkResult = coroWorkerPark(coro)
 	if parkResult < 0
 	{
-		ret 5
+		ret coroResumeNeedsLock
 	}
 	if parkResult != 0
 	{
@@ -295,9 +299,9 @@ fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 		{
 			if runtimeDiagnosticsEnabled { coroParkStatsRecord(rawLoadPtr(coro, 0)) }
 		}
-		ret 2
+		ret coroResumeParked
 	}
-	ret 0
+	ret coroResumeNoAction
 }
 
 fn coroWorkerPrepare(worker:uint64, arenaSize:int64)
@@ -469,7 +473,7 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 		}
 		coroWorkerRun(worker, coro, schedulerContext)
 		coroWorkerFlushPending()
-		action:int64 = 0
+		action = coroResumeNoAction
 		stateLocked = false
 		state = coroStateGet(coro)
 		// A Done descriptor has already removed its registry and join state in
@@ -488,7 +492,7 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 			CoroCancelRequestedFlag) == 0
 		{
 			action = coroWorkerResume(coro, false, state)
-			if action == 5
+			if action == coroResumeNeedsLock
 			{
 				coroStateLockEnter()
 				stateLocked = true
@@ -501,29 +505,27 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 			stateLocked = true
 			action = coroWorkerResume(coro, true, state)
 		}
-		if action == 1
+		match action
 		{
-			if stateLocked { coroStateLockExit() }
-			coroWorkerRecycle(worker, coro)
-			continue
-		}
-		flushAfterCancel = false
-		if action == 3
-		{
-			coroWorkerRecycle(worker, coro)
-			flushAfterCancel = true
-		}
-		else if action == 2 and fastScoped and schedWorkerCount(rawLoadPtr(worker, 0)) == 0
-		{
-			coroDeadlockSlow()
+			case coroResumeCompleted: {
+				if stateLocked { coroStateLockExit() }
+				coroWorkerRecycle(worker, coro)
+				continue
+			}
+			case coroResumeCancelled: coroWorkerRecycle(worker, coro)
+			case coroResumeParked: {
+				if fastScoped and schedWorkerCount(rawLoadPtr(worker, 0)) == 0
+				{
+					coroDeadlockSlow()
+				}
+			}
 		}
 		if stateLocked { coroStateLockExit() }
-		if action == 4
+		if action == coroResumeCleanupPending
 		{
 			coroCancelScheduleCleanup(coro)
-			flushAfterCancel = true
 		}
-		if flushAfterCancel
+		if action == coroResumeCancelled or action == coroResumeCleanupPending
 		{
 			coroWorkerFlushPending()
 		}
