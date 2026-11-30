@@ -64,13 +64,31 @@ async function main() {
 	assert.equal(edits.length, 2);
 	assert.deepEqual(edits.map(e => e.textDocument.version), [1, null]);
 	assert.deepEqual(edits.map(e => e.edits.map(edit => [edit.range.start.character, edit.newText])), [[[3, "Read"]], [[caller.split("\n")[1].indexOf("Get"), "Read"]]]);
+	const [definitionEdit, useEdit] = edits.map(group => group.edits[0]);
+	const applyUse = caller.split("\n");
+	const {start, end} = useEdit.range;
+	assert.equal(start.line, end.line);
+	applyUse[start.line] = applyUse[start.line].slice(0, start.character) + useEdit.newText + applyUse[start.line].slice(end.character);
+	const newCaller = applyUse.join("\n");
+	assert.ok(newCaller.includes("fn shadow(Get:int64) int64 { ret Get }"));
+	fs.writeFileSync(path.join(folder, "main.meh"), newCaller);
+	send("workspace/didChangeWatchedFiles", {changes:[{uri:uri("main.meh"),type:2}]});
+	send("textDocument/didChange", {textDocument:{uri:uri("lib/api.meh"),version:2},contentChanges:[{range:definitionEdit.range,text:definitionEdit.newText}]});
+	const renamedUse = at("main.meh", start.line, start.character + 1);
+	assert.match((await result("textDocument/hover", renamedUse)).contents.value, /Read\(x:int64\)/);
+	assert.equal((await result("textDocument/definition", renamedUse)).uri, uri("lib/api.meh"));
+	const occurrences = await result("textDocument/references", {...renamedUse,context:{includeDeclaration:true}});
+	assert.deepEqual(occurrences.map(item => item.uri).sort(), [uri("lib/api.meh"),uri("main.meh")]);
+	fs.writeFileSync(path.join(folder, "main.meh"), caller);
+	send("workspace/didChangeWatchedFiles", {changes:[{uri:uri("main.meh"),type:2}]});
+	send("textDocument/didChange", {textDocument:{uri:uri("lib/api.meh"),version:3},contentChanges:[{text:lib}]});
 	open("main.meh", caller);
 	const call = at("main.meh", 1, caller.split("\n")[1].indexOf("Get") + 1);
 	assert.equal((await result("textDocument/definition", call)).uri, uri("lib/api.meh"));
 	const stats = await result("meh/indexStats", {});
 	await result("textDocument/hover", call);
 	assert.deepEqual(await result("meh/indexStats", {}), stats);
-	send("textDocument/didChange", { textDocument: {uri: uri("lib/api.meh"), version: 2}, contentChanges: [{text: lib.replaceAll("int64", "string")}] });
+	send("textDocument/didChange", { textDocument: {uri: uri("lib/api.meh"), version: 4}, contentChanges: [{text: lib.replaceAll("int64", "string")}] });
 	assert.match((await result("textDocument/hover", call)).contents.value, /x:string/);
 	assert.ok(diagnostics.get(uri("main.meh")).diagnostics.some(d => d.severity === 1));
 	send("textDocument/didClose", { textDocument: { uri: uri("lib/api.meh") } });
@@ -128,8 +146,10 @@ async function main() {
 	}
 	send("workspace/didChangeConfiguration", {settings:{meh:{stdlib:path.resolve("stdlib")}}});
 	change("main.meh", 8, caller);
-	const methods = "@mod types\ninterface Reader { fn Read() int64 }\nclass Box { fn Read() int64 { ret 1 } }\n";
+	const methods = "@mod types\ninterface Reader { fn Read() int64 }\nclass Box { fn Read() int64 { ret 1 } }\nfn value(box:Box) int64 { ret box.Read() }\n";
 	open("methods/types.meh", methods);
+	const receiver = await result("textDocument/completion", at("methods/types.meh",3,methods.split("\n")[3].indexOf("box.Read")+4));
+	assert.ok(receiver.some(item => item.label === "Read"));
 	const ambiguous = await request("textDocument/rename", {...at("methods/types.meh",2,16),newName:"Next"});
 	assert.match(ambiguous.error.message, /interface/); assert.equal(ambiguous.result, undefined);
 	const before = await result("meh/indexStats", {});
@@ -139,6 +159,17 @@ async function main() {
 	await result("textDocument/hover", at("methods/types.meh", 2, 16));
 	assert.deepEqual(await result("meh/indexStats", {}), after);
 	assert.equal(after.checks, before.checks + 1, "unrelated checks must survive an edit");
+	const use = 'fn uses() bool { ret strings.HasPrefix("abc", "a") }';
+	open("external/uses.meh", "@inc strings\n"+use+"\n");
+	const standardCall = at("external/uses.meh",1,use.indexOf("HasPrefix")+1);
+	const standardDefinition = await result("textDocument/definition", standardCall);
+	assert.ok(standardDefinition.uri.startsWith(pathToFileURL(path.resolve("stdlib/strings")).href+"/"));
+	const readOnly = await request("textDocument/prepareRename", standardCall);
+	assert.match(readOnly.error.message, /read-only|outside the workspace/);
+	assert.equal(readOnly.result, undefined);
+	const secondArgument = await result("textDocument/signatureHelp", at("external/uses.meh",1,use.indexOf('", ')+3));
+	assert.equal(secondArgument.activeParameter, 1);
+	send("textDocument/didClose", {textDocument:{uri:uri("external/uses.meh")}});
 	const compiler = process.env.MEH_TEST_COMPILER;
 	if (compiler) {
 		for (const name of ["warnings","advisory","clean"]) {
