@@ -15,6 +15,10 @@ fixture=$tmp/repository
 mkdir -p "$fixture/mehc"
 fixture=$(CDPATH= cd -- "$fixture" && pwd)
 cp "$root/package" "$fixture/package"
+mkdir -p "$fixture/scripts" "$tmp/meh-docs"
+cp "$root/scripts/source-version.sh" "$root/scripts/runtime-installer.sh" "$fixture/scripts/"
+printf '#!/bin/sh\ntest -n "$MEH_BUILD_DATE"\n' > "$tmp/meh-docs/package"
+chmod +x "$tmp/meh-docs/package"
 format=${1:-zip}
 case $format in zip|tgz) ;; *) fail "unknown test format $format" ;; esac
 
@@ -70,6 +74,7 @@ log=$tmp/invocations
 cat >"$tmp/fake-mehc" <<'SH'
 #!/bin/sh
 set -eu
+if [ "$1" = --version ]; then echo 'mehc dev'; exit; fi
 printf '%s\n' "$*" >>"$PACKAGE_TEST_LOG"
 if [ "${PACKAGE_TEST_CHECK_DRIVER:-}" = 1 ]; then
 	[ "$(cat "$(dirname "$0")/../lib/libmeh_runtime.dylib")" = 'driver runtime' ]
@@ -157,6 +162,7 @@ do
 	triple=$target
 	set --
 	case $target in
+	darwin/*) set -- --macos-version 15.0 ;;
 	linux/arm64)
 		triple=aarch64-unknown-linux-musl
 		set -- --sysroot "$sysroots/toolchain.aarch64-linux-musl@1.2.5-r13"
@@ -174,7 +180,7 @@ done
 grep -Fxq "package $fixture -T windows/x86_64 --format $format --force --stdlib $fixture/stdlib --shared-runtime external" "$log" ||
 	fail "missing Windows AMD64 shared compiler build"
 [ "$(head -n 1 "$log")" = "clean $fixture" ] || fail "package did not clean before the first build"
-[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "macOS arm64 package was not built before sysroot downloads"
+[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib --macos-version 15.0" ] || fail "macOS arm64 package was not built before sysroot downloads"
 [ "$(cat "$fixture/mehc/mehc")" = "cross target output" ] || fail "fixture did not simulate checkout compiler replacement"
 
 # Every platform that links the Meh libraries dynamically also publishes them
@@ -190,18 +196,18 @@ do
 	linux/x86_64) ext=so; image_target=x86_64-unknown-linux-musl ;;
 	freebsd/*) ext=so ;;
 	esac
-	archive=$libraries/meh-runtime-$leaf.tgz
+	archive=$libraries/meh-runtime-dev-$leaf.tgz
 	[ -f "$archive" ] || fail "missing $target library archive"
 	archive_members "$archive" >"$tmp/$leaf.list" || fail "could not list $archive"
 	grep -Fqx "lib/libmeh_runtime.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the runtime"
 	grep -Fqx "lib/libmeh_std.$ext" "$tmp/$leaf.list" || fail "$target archive omitted the standard library"
 	[ "$(archive_read "$archive" "lib/libmeh_runtime.$ext")" = "runtime image for $image_target" ] || fail "$target bundled the wrong runtime"
 	[ "$(archive_read "$archive" "lib/libmeh_std.$ext")" = "standard library image for $image_target" ] || fail "$target bundled the wrong standard library"
-	installer=$libraries/install-meh-runtime-$leaf.sh
+	installer=$libraries/install-meh-runtime-dev-$leaf.sh
 	[ -x "$installer" ] || fail "missing or unexecutable $target installer"
 	grep -Fq '#--MEH-RUNTIME-ARCHIVE--' "$installer" || fail "$target installer embedded no archive"
 done
-windows_archive=$libraries/meh-runtime-windows-x86_64.$format
+windows_archive=$libraries/meh-runtime-dev-windows-x86_64.$format
 for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
 do
 	[ "$(archive_read "$windows_archive" "bin/$member")" = "$member for windows/x86_64" ] ||
@@ -225,7 +231,7 @@ esac
 if [ -n "$host_os" ] && [ -n "$host_arch" ]; then
 	host_leaf=$host_os-$host_arch
 	prefix=$tmp/runtime-prefix
-	MEH_PREFIX=$prefix sh "$libraries/install-meh-runtime-$host_leaf.sh" >"$tmp/install.log" 2>&1 || {
+	MEH_PREFIX=$prefix sh "$libraries/install-meh-runtime-dev-$host_leaf.sh" >"$tmp/install.log" 2>&1 || {
 		cat "$tmp/install.log" >&2
 		fail "$host_leaf installer could not install"
 	}
@@ -261,7 +267,7 @@ then
 	fail "tool install failure was ignored"
 fi
 [ "$(grep -c '^package ' "$log")" = 1 ] || fail "script built a target after tool install failure"
-[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib" ] || fail "sysroot failure prevented the first macOS arm64 package"
+[ "$(sed -n '2p' "$log")" = "package $fixture -T darwin/arm64 --format tgz --force --stdlib $fixture/stdlib --macos-version 15.0" ] || fail "sysroot failure prevented the first macOS arm64 package"
 
 export PACKAGE_TEST_LOG="$log" PACKAGE_TEST_ROOT="$fixture" PACKAGE_TEST_FAIL=none
 export MEH_PLUGIN_DIR="$sysroots" MEHC="$tmp/fake-mehc"
@@ -351,7 +357,7 @@ elf_compiler arm64 /lib/ld-linux-aarch64.so.1
 linux_archive arm64
 printf 'interrupted archive\n' >"$fixture/dist/repository-0.78.8-linux-x86_64.tgz"
 rm -rf "$fixture/build/darwin-arm64" "$fixture/build/freebsd-x86_64"
-rm "$libraries/meh-runtime-freebsd-x86_64.tgz" "$libraries/install-meh-runtime-freebsd-x86_64.sh"
+windows_archive=$libraries/meh-runtime-0.78.8-windows-x86_64.$format
 : >"$log"
 run_package >"$tmp/resume.log" 2>&1
 [ "$(grep -c '^package ' "$log")" = 4 ] || fail "resume did not build precisely the missing or damaged archives"
@@ -362,16 +368,16 @@ grep -q ' -T freebsd/arm64 ' "$log" || fail "resume did not rebuild the old stat
 ! grep -q ' -T freebsd/x86_64 ' "$log" || fail "resume rebuilt the completed FreeBSD archive"
 grep -q ' -T aarch64-unknown-linux-musl ' "$log" || fail "resume reused a glibc archive"
 grep -q ' -T x86_64-unknown-linux-musl ' "$log" || fail "resume skipped a damaged Linux archive"
-archive=$libraries/meh-runtime-darwin-arm64.tgz
+archive=$libraries/meh-runtime-0.78.8-darwin-arm64.tgz
 [ "$(archive_read "$archive" 'lib/libmeh_runtime.dylib')" = 'archived runtime' ] || fail "resume did not use the archived runtime"
-archive=$libraries/meh-runtime-freebsd-x86_64.tgz
+archive=$libraries/meh-runtime-0.78.8-freebsd-x86_64.tgz
 for library in libmeh_runtime.so libmeh_std.so
 do
 	archive_read "$archive" "lib/$library" >"$tmp/resumed-library"
 	archive_read "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" "repository/lib/$library" >"$tmp/archived-library"
 	cmp -s "$tmp/resumed-library" "$tmp/archived-library" || fail "resume did not restore the archived $library"
 done
-[ -x "$libraries/install-meh-runtime-freebsd-x86_64.sh" ] || fail "resume did not restore the FreeBSD installer"
+[ -x "$libraries/install-meh-runtime-0.78.8-freebsd-x86_64.sh" ] || fail "resume did not restore the FreeBSD installer"
 ! grep -q ' -T windows/x86_64 ' "$log" || fail "resume rebuilt the completed Windows archive"
 for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
 do
@@ -408,7 +414,7 @@ grep -Fq 'matching release bundle already exists' "$tmp/resume-warm.log" || fail
 ! grep -q 'linux-musl' "$log" || fail "resume installed a sysroot or rebuilt a valid musl archive"
 for arch in arm64 x86_64
 do
-	archive=$libraries/meh-runtime-linux-$arch.tgz
+	archive=$libraries/meh-runtime-0.78.8-linux-$arch.tgz
 	[ "$(archive_read "$archive" lib/libmeh_runtime.so)" = "archived Linux $arch runtime" ] || fail "resume used the wrong Linux $arch runtime"
 	[ "$(archive_read "$archive" lib/libmeh_std.so)" = "archived Linux $arch stdlib" ] || fail "resume used the wrong Linux $arch stdlib"
 done
