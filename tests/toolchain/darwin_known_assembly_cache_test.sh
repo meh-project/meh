@@ -65,4 +65,15 @@ mv "$tmp/changed.s" "$tmp/mehc/asm/body.inc"
 step=include-edited; build --record "$tmp/edited.json"
 jq -e '[.events[] | select(.kind == "reuse-object" and (.from | endswith("asm/execution_darwin_arm64.s")))] | length == 0' "$tmp/edited.json" >/dev/null
 test "$("$tmp/program")" = 29
+cat > "$tmp/mehc/asm/execution_darwin_arm64.s" <<'ASM'
+.macro read_header directive
+.\directive "body.inc"
+.endm
+read_header include
+ASM
+step=macro-include; build
+sed 's/#29/#31/' "$tmp/mehc/asm/body.inc" > "$tmp/changed.s"
+mv "$tmp/changed.s" "$tmp/mehc/asm/body.inc"
+step=macro-include-edited; build
+test "$("$tmp/program")" = 31
 printf 'Known assembly/source/option invalidation, real hits and unchanged timestamps passed\n'
