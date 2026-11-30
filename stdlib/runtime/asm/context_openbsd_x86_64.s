@@ -272,27 +272,27 @@ meh_relocate_address:
 
 .globl meh_uc_pc
 meh_uc_pc:
-	movq 224(%rdi), %rax
+	movq 168(%rdi), %rax
 	retq
 .globl meh_uc_sp
 meh_uc_sp:
-	movq 248(%rdi), %rax
+	movq 192(%rdi), %rax
 	retq
 .globl meh_uc_fp
 meh_uc_fp:
-	movq 152(%rdi), %rax
+	movq 96(%rdi), %rax
 	retq
 .globl meh_uc_set_sp
 meh_uc_set_sp:
-	movq %rsi, 248(%rdi)
+	movq %rsi, 192(%rdi)
 	retq
 .globl meh_uc_set_fp
 meh_uc_set_fp:
-	movq %rsi, 152(%rdi)
+	movq %rsi, 96(%rdi)
 	retq
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
-	movq %rsi, 120(%rdi)
+	movq %rsi, 64(%rdi)
 	retq
 .globl meh_arena_assign
 meh_arena_assign:

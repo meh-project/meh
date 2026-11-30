@@ -290,27 +290,27 @@ meh_relocate_address:
 	ret
 .globl meh_uc_pc
 meh_uc_pc:
-	ldr x0, [x0, #24]
+	ldr x0, [x0, #320]
 	ret
 .globl meh_uc_sp
 meh_uc_sp:
-	ldr x0, [x0, #8]
+	ldr x0, [x0, #312]
 	ret
 .globl meh_uc_fp
 meh_uc_fp:
-	ldr x0, [x0, #272]
+	ldr x0, [x0, #296]
 	ret
 .globl meh_uc_set_sp
 meh_uc_set_sp:
-	str x1, [x0, #8]
+	str x1, [x0, #312]
 	ret
 .globl meh_uc_set_fp
 meh_uc_set_fp:
-	str x1, [x0, #272]
+	str x1, [x0, #296]
 	ret
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
-	str x1, [x0, #264]
+	str x1, [x0, #288]
 	ret
 .globl meh_arena_assign
 meh_arena_assign:

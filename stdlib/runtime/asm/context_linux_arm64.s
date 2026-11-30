@@ -181,15 +181,16 @@ meh_stack_prepare:
 
 .globl meh_stack_growth_handler
 meh_stack_growth_handler:
-	stp x29, x30, [sp, #-32]!
+	stp x29, x30, [sp, #-64]!
 	str w0, [sp, #16]
 	ldr x0, [x1, #16]
 	mov x1, x2
 	bl mehfn.coroStackGrowthSignal
 	cbnz w0, 1f
 	// Restore the default action and re-deliver the signal without libc.
-	add x1, sp, #0
+	add x1, sp, #32
 	stp xzr, xzr, [x1]
+	stp xzr, xzr, [x1, #16]
 	ldr w0, [sp, #16]
 	mov x2, #0
 	mov x3, #8
@@ -205,7 +206,7 @@ meh_stack_growth_handler:
 	mov x8, #129
 	svc #0
 1:
-	ldp x29, x30, [sp], #32
+	ldp x29, x30, [sp], #64
 	ret
 
 .p2align 2
@@ -395,33 +396,27 @@ meh_relocate_address:
 	ret
 .globl meh_uc_pc
 meh_uc_pc:
-	ldr x1, [x0, #40]
-	ldr x0, [x1, #304]
+	ldr x0, [x0, #440]
 	ret
 .globl meh_uc_sp
 meh_uc_sp:
-	ldr x1, [x0, #40]
-	ldr x0, [x1, #296]
+	ldr x0, [x0, #432]
 	ret
 .globl meh_uc_fp
 meh_uc_fp:
-	ldr x1, [x0, #40]
-	ldr x0, [x1, #280]
+	ldr x0, [x0, #416]
 	ret
 .globl meh_uc_set_sp
 meh_uc_set_sp:
-	ldr x2, [x0, #40]
-	str x1, [x2, #296]
+	str x1, [x0, #432]
 	ret
 .globl meh_uc_set_fp
 meh_uc_set_fp:
-	ldr x2, [x0, #40]
-	str x1, [x2, #280]
+	str x1, [x0, #416]
 	ret
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
-	ldr x2, [x0, #40]
-	str x1, [x2, #272]
+	str x1, [x0, #408]
 	ret
 .globl meh_arena_assign
 meh_arena_assign:
