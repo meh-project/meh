@@ -1,0 +1,137 @@
+@mod mehc
+@inc compiler
+@inc syntax
+
+// Each source owns an archive of its native contributions. Backends supply
+// the resolved dependencies of a contribution, including ABI and inlining
+// decisions, since a file's bytes alone cannot identify its machine code.
+class NativeSourceObjects
+{
+	inputs:compiler.SourceInputs
+	options:BuildOptions
+	scope:string
+	configuration:string
+	target:string
+	files:map[string]NativeSourceObject
+
+	fn init(a:compiler.Analyzer, o:BuildOptions, output:string)
+	{
+		self.inputs = a.sourceInputs; self.options = o
+		self.target = selectedTarget(o)
+		self.scope = "meh-object/" + output
+		self.files = new(map[string]NativeSourceObject)
+		self.configuration = moduleDigest(strbytes(buildFlags(o) + cacheField(o.planIdentity) +
+			cacheField(cacheResolvedBuildValues(a.buildValues))))
+	}
+
+	fn file(path:string) NativeSourceObject
+	{
+		if path == "" or self.inputs == nil or !self.inputs.captured() { ret nil }
+		file, found = self.files[path]; if found { ret file }
+		key, e = self.inputs.key(path)
+		content, captured = self.inputs.contents[key]
+		if e != nil or !captured { ret nil }
+		entry = nativeFileCache(path, self.scope, self.target, self.configuration, content, self.options)
+		if entry == nil { ret nil }
+		file = new NativeSourceObject; file.entry = entry; file.source = path
+		file.pieces = new(map[string][]byte)
+		file.used = new(map[string]bool)
+		self.files[path] = file
+		if !self.options.force
+		{
+			data = entry.read()
+			if data != nil
+			{
+				file.restore(data)
+			}
+		}
+		ret file
+	}
+
+	fn publish()
+	{
+		for _, file = self.files
+		{
+			if !file.dirty { continue }
+			names = new([]string)
+			for key, _ = file.used { append(names, key) }
+			w = new NativeFragmentWriter
+			w.number(len(names))
+			for key = compiler.SortStrings(names) { w.text(key); w.blob(file.pieces[key]) }
+			file.entry.write(w.data)
+		}
+	}
+}
+
+// These expressions depend only on their scalar arguments. Their backend
+// keys need no global, class layout or callee-body dependencies.
+fn nativeIndependentExpression(n:syntax.Node, parameters:map[string]bool, proof:NativeFragmentWriter) bool
+{
+	if n == nil { ret false }
+	proof.number(n.kind); proof.text(n.text); proof.number(n.value); proof.number(len(n.parts))
+	if n.kind == syntax.N.IntLit or n.kind == syntax.N.RuneLit or n.kind == syntax.N.BoolLit { ret true }
+	if n.kind == syntax.N.Name { ret parameters[n.text] and n.boundGlobal == "" and n.boundConstant == "" and n.boundEnum == "" }
+	if n.kind != syntax.N.Group and n.kind != syntax.N.Binary and n.kind != syntax.N.Unary { ret false }
+	if n.text == "/" or n.text == "%" { ret false }
+	for part = n.parts { if !nativeIndependentExpression(part, parameters, proof) { ret false } }
+	ret len(n.parts) > 0
+}
+
+fn nativeIndependentSignature(n:syntax.Node, sig:compiler.FnSig) string
+{
+	if n == nil or sig == nil or n.kind != syntax.N.Function or sig.compilerPrivate or sig.naked or sig.unsafe or
+		len(sig.typeParams) != 0 or len(n.tail) != 1 or n.tail[0].kind != syntax.N.Return or len(n.tail[0].parts) != 1 or
+		len(sig.results) != 1 or len(n.extra) != len(sig.params) { ret "" }
+	parameters = new(map[string]bool)
+	proof = new NativeFragmentWriter
+	for parameter = n.extra { parameters[parameter.text] = true; proof.text(parameter.text) }
+	if !nativeIndependentExpression(n.tail[0].parts[0], parameters, proof) { ret "" }
+	key = cacheField(sig.module) + cacheField(sig.ownership) + cacheField(moduleDigest(proof.data))
+	for group = [sig.params, sig.results]
+	{
+		key += cacheField(len(group).str())
+		for t = group
+		{
+			if t == nil or (t.kind != compiler.TK.Int and t.kind != compiler.TK.UInt and t.kind != compiler.TK.Bool) { ret "" }
+			key += cacheField(t.kind.str()) + cacheField(t.width.str())
+		}
+	}
+	ret key
+}
+
+class NativeSourceObject
+{
+	entry:NativeFileCache
+	source:string
+	pieces:map[string][]byte
+	used:map[string]bool
+	dirty:bool
+
+	fn restore(data:[]byte)
+	{
+		r = new NativeFragmentReader(data)
+		pieces = new(map[string][]byte)
+		n = r.count()
+		for i = 0; i < n and !r.failed; i += 1
+		{
+			key = r.text(); part = r.blob()
+			if len(key) == 0 or len(part) == 0 or pieces[key] != nil { ret }
+			pieces[key] = part
+		}
+		if r.complete() { self.pieces = pieces }
+	}
+
+	fn read(key:string) []byte
+	{
+		data, present = self.pieces[key]
+		if present { self.used[key] = true }
+		ret data
+	}
+	fn store(key:string, data:[]byte)
+	{
+		if len(data) == 0 { ret }
+		self.pieces[key] = data
+		self.used[key] = true
+		self.dirty = true
+	}
+}
