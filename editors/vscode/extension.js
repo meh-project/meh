@@ -1,6 +1,3 @@
-// Meh language support: check/build/run commands that surface compiler
-// diagnostics, a document formatter backed by mehc shape, and an outline via a
-// DocumentSymbolProvider. Plain Node.js, no dependencies.
 "use strict";
 
 const vscode = require("vscode");
@@ -8,13 +5,21 @@ const { execFile } = require("child_process");
 const { parse, KIND } = require("./symbols.js");
 const { terminalOptions, parseDiagnostics, runWithInput } = require("./command.js");
 
+const { ServerConnection, currentVersions } = require("./server.js");
+
 let diagnostics;
+let connection;
 
 function activate(context) {
 	diagnostics = vscode.languages.createDiagnosticCollection("meh");
 	context.subscriptions.push(diagnostics);
 
 	context.subscriptions.push(
+		vscode.commands.registerCommand("meh.restartLanguageServer", async () => {
+			await connection.stop();
+			connection = new ServerConnection(setConnected);
+			await connection.start();
+		}),
 		vscode.commands.registerCommand("meh.check", () => runCompiler("check")),
 		vscode.commands.registerCommand("meh.build", () => runCompiler("build")),
 		vscode.commands.registerCommand("meh.run", () => runCompiler("run")),
@@ -24,21 +29,23 @@ function activate(context) {
 		vscode.commands.registerCommand("meh.shapeWorkspace", () => shapeWorkspace())
 	);
 
-	context.subscriptions.push(
-		vscode.languages.registerDocumentFormattingEditProvider("meh", {
-			provideDocumentFormattingEdits(document) {
-				return formatDocument(document);
-			}
-		}),
-		vscode.languages.registerDocumentSymbolProvider("meh", {
-			provideDocumentSymbols(document) {
-				return documentSymbols(document);
-			}
-		})
-	);
+	let fallback;
+	function setConnected(active) {
+		if (fallback) fallback.dispose();
+		fallback = undefined;
+		if (active) { diagnostics.clear(); return; }
+		fallback = vscode.Disposable.from(
+			vscode.languages.registerDocumentFormattingEditProvider("meh", { provideDocumentFormattingEdits: formatDocument }),
+			vscode.languages.registerDocumentSymbolProvider("meh", { provideDocumentSymbols: documentSymbols })
+		);
+	}
+	setConnected(false);
+	context.subscriptions.push({ dispose() { if (fallback) fallback.dispose(); } });
+	connection = new ServerConnection(setConnected);
+	return connection.start();
 }
 
-function deactivate() {}
+function deactivate() { return connection && connection.stop(); }
 
 // Maps the scanner's symbol tree onto vscode.DocumentSymbol.
 function symbolKind(kind) {
@@ -132,7 +139,7 @@ function runCompiler(command) {
 	vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: "mehc check" }, () => {
 		return new Promise((resolve) => {
 			execFile(bin, args, opts, (error, stdout, stderr) => {
-				updateDiagnostics(path, (stderr || "") + (stdout || ""));
+				if (!connection.connected) updateDiagnostics(path, (stderr || "") + (stdout || ""));
 				const message = parseSummary(stdout);
 				if (error) {
 					vscode.window.showErrorMessage(message || "meh check failed");
@@ -189,39 +196,60 @@ function formatDocument(document) {
 	});
 }
 
-function shapeActive() {
+async function shapeActive() {
 	const editor = vscode.window.activeTextEditor;
 	if (!editor || editor.document.languageId !== "meh") {
 		vscode.window.showWarningMessage("No Meh file is open.");
 		return;
 	}
-	formatDocument(editor.document).then((edits) => {
-		if (edits.length) editor.edit((edit) => edit.replace(edits[0].range, edits[0].newText));
-	});
+	if (connection.connected) return vscode.commands.executeCommand("editor.action.formatDocument");
+	const version = editor.document.version;
+	const edits = await formatDocument(editor.document);
+	if (edits.length && editor.document.version === version) await editor.edit(edit => edit.replace(edits[0].range, edits[0].newText));
 }
 
-// shapeWorkspace runs mehc shape over the first workspace folder, applying the
-// same toggle settings. The recursive option (-r) is what makes a directory
-// run useful, so it is forced on regardless of the setting.
-function shapeWorkspace() {
+async function shapeWorkspace() {
 	const folders = vscode.workspace.workspaceFolders;
 	if (!folders || !folders.length) {
 		vscode.window.showWarningMessage("No workspace is open.");
 		return;
 	}
-	const bin = compilerBinary();
-	const args = ["shape", "-r", ...shapeToggleArgs(), folders[0].uri.fsPath];
-	execFile(bin, args, (error, stdout, stderr) => {
-		if (error) {
-			vscode.window.showErrorMessage("mehc shape failed: " + (error.message || ""));
-			return;
+	if (connection.connected) {
+		const client = connection.client;
+		const change = await client.sendRequest("meh/formatWorkspace", {});
+		if (!change.documentChanges.length) return vscode.window.showInformationMessage("Meh sources are already formatted.");
+		const edit = new vscode.WorkspaceEdit();
+		for (const group of change.documentChanges) {
+			const uri = vscode.Uri.parse(group.textDocument.uri);
+			const doc = await vscode.workspace.openTextDocument(uri);
+			if (group.textDocument.version !== null && doc.version !== group.textDocument.version ||
+				group.textDocument.version === null && doc.isDirty) {
+				return vscode.window.showWarningMessage("Sources changed during formatting. Run Format Workspace again.");
+			}
+			for (const item of group.edits) {
+				edit.replace(uri, client.protocol2CodeConverter.asRange(item.range), item.newText,
+					{ label: "Format " + vscode.workspace.asRelativePath(uri), needsConfirmation: true });
+			}
 		}
-		if (stdout) {
-			vscode.window.showInformationMessage("mehc shape: " + stdout.trim());
-		} else {
-			vscode.window.showInformationMessage("mehc shape: no changes needed");
+		if (!currentVersions(change.documentChanges)) return vscode.window.showWarningMessage("Sources changed during formatting. Run Format Workspace again.");
+		return vscode.workspace.applyEdit(edit);
+	}
+	const edit = new vscode.WorkspaceEdit();
+	const versions = new Map();
+	for (const uri of await vscode.workspace.findFiles("**/*.meh")) {
+		const document = await vscode.workspace.openTextDocument(uri);
+		versions.set(document, document.version);
+		const edits = await formatDocument(document);
+		for (const item of edits) {
+			if (document.getText(item.range) !== item.newText) edit.replace(uri, item.range, item.newText,
+				{ label: "Format " + vscode.workspace.asRelativePath(uri), needsConfirmation: true });
 		}
-	});
+	}
+	if ([...versions].some(([doc, version]) => doc.version !== version)) {
+		return vscode.window.showWarningMessage("Sources changed during formatting. Run Format Workspace again.");
+	}
+	if (edit.size) return vscode.workspace.applyEdit(edit);
+	return vscode.window.showInformationMessage("Meh sources are already formatted.");
 }
 
 module.exports = { activate, deactivate };

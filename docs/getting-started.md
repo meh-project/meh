@@ -96,3 +96,34 @@ Inspect a source directory's required Meh modules with `mehc modules <dir>`;
 add `--json` for sorted namespaces and source paths as structured data. From
 this checkout, use `mehc modules mehc`. The command follows source imports
 without building targets or running hooks.
+
+## Editor support
+
+Install the Meh VS Code extension and a matching toolchain. The extension looks
+for `mehlange` beside the executable selected by `meh.compiler`, then on
+`PATH`. Set `meh.languageServer.path` to select a different binary. Open a
+folder to include unopened sources in workspace symbols, references and rename.
+Select **Meh: Restart Language Server** after changing the executable.
+For an `if` chain that compares one variable with distinct literals, open the
+`match-chain` advisory and choose **Replace if chain with match**.
+
+Other LSP clients can launch the same server over stdio. For example, an editor
+with a JSON language-server configuration can use these settings:
+
+```json
+{
+  "command": "mehlange",
+  "args": [],
+  "transport": "stdio",
+  "filetypes": ["meh"],
+  "initializationOptions": {
+    "target": "darwin/arm64",
+    "shape": { "formatOnly": false, "fixCaseTypos": false, "paranoid": false }
+  }
+}
+```
+
+Omit `target` to use the host target. Clients should send incremental document
+changes with UTF-16 positions, workspace folder changes, and watched-file
+notifications for Meh sources, `meh.mod` and `meh.lock`. The server returns versioned edits. Clients
+should check the document version before applying them.

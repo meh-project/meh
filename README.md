@@ -165,7 +165,7 @@ and ThreadSanitizer.
 - [Tutorial](../meh-docs/tutorial/index.md) and [standard-library reference](../meh-docs/reference/index.md)
 - [Project principles](../meh-docs/goals.md), [historical features](../meh-docs/changelog/historical.md) and [v0.79 release notes](../meh-docs/changelog/v0.79.0.md)
 - [Repository generators and audits](../meh-docs/components/tools/meh-tools/README.md), [binary inspection](docs/binary-inspection.md) and [linker](../meh-docs/components/tools/mld/README.md)
-- [VS Code extension](../meh-docs/components/editors/vscode/README.md), built and packaged separately
+- [VS Code extension](editors/vscode/README.md), built and packaged separately
 - [Test fixture dispatcher](../meh-docs/components/tests/meh-test/README.md), built temporarily by shell tests and never installed
 
 ## Related checkouts and validation

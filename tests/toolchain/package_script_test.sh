@@ -299,7 +299,7 @@ git -C "$fixture" -c user.name=Fixture -c user.email=fixture@example.test \
 	-c tag.gpgSign=false tag -a v0.78.8 -m Fixture
 payload=$tmp/release/repository
 mkdir -p "$payload/bin" "$payload/lib"
-for binary in mehc meh-tools mld mob; do : >"$payload/bin/$binary"; done
+for binary in mehc meh-tools mld mob mehdoc mehdep mehprof mehloc mehlange; do : >"$payload/bin/$binary"; done
 
 # Write an ELF64 executable header and a PT_INTERP entry for file(1).
 elf_compiler()
@@ -338,7 +338,7 @@ printf 'archived FreeBSD runtime\n' >"$payload/lib/libmeh_runtime.so"
 printf 'archived FreeBSD stdlib\n' >"$payload/lib/libmeh_std.so"
 release_archive "$fixture/dist/repository-0.78.8-freebsd-x86_64.tgz" \
 	repository/bin repository/lib/libmeh_runtime.so repository/lib/libmeh_std.so
-for binary in mehc meh-tools mld mob mehdoc mehdep mehprof mehloc; do : >"$payload/bin/$binary.exe"; done
+for binary in mehc meh-tools mld mob mehdoc mehdep mehprof mehloc mehlange; do : >"$payload/bin/$binary.exe"; done
 for member in meh_runtime.dll meh_runtime.lib meh_std.dll meh_std.lib
 do printf 'archived %s\n' "$member" >"$payload/bin/$member"; done
 mkdir -p "$payload/stdlib/runtime" "$payload/stdlib/os"
