@@ -1,151 +1,120 @@
 @mod tar
 @inc sort
 
-// tar: extraction. Lives in extract.meh, a sibling of tar.meh.
-
-// safeLink checks a symlink target for anything that would escape the
-// destination: an absolute target, or one whose resolution climbs out with
-// '..'. Combined with safeName (which rejects the same in member names), no
-// entry path can be written outside dest, and since every link target is
-// constrained to stay inside dest, writes through a symlink remain inside
-// too. (The module does not follow links when checking, so a chain of
-// otherwise-relative links cannot escape either.)
-fn safeLink(linkname:string) bool
+fn safeComponent(part:string) bool
 {
-	if len(linkname) == 0 or len(linkname) > tarMaxPathBytes
+	if part == ".." { ret false }
+	for b = strbytes(part) { if b == 0 { ret false } }
+	if os.Separator != "\\" or part == "" or part == "." { ret true }
+	if strings.HasSuffix(part, ".") or strings.HasSuffix(part, " ") { ret false }
+	for b = strbytes(part)
 	{
-		ret false
+		if b < 32 or b == 34 or b == 42 or b == 58 or b == 60 or b == 62 or b == 63 or b == 92 or b == 124 { ret false }
 	}
-	parts = strings.Split(linkname, "/")
-	if parts[0] == ""
+	device = strings.ToUpper(strings.Trim(strings.SplitN(part, ".", 2)[0]))
+	if device == "CON" or device == "PRN" or device == "AUX" or device == "NUL" or device == "CONIN$" or device == "CONOUT$" { ret false }
+	if strings.HasPrefix(device, "COM") or strings.HasPrefix(device, "LPT")
 	{
-		ret false
-	}
-	for i = 0; i < len(parts); i += 1
-	{
-		if parts[i] == ".."
+		for digit = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
 		{
-			ret false
+			if device[3:] == digit { ret false }
 		}
 	}
 	ret true
 }
 
-// safeName checks a member path for anything that would escape the
-// destination: absolute paths and '..' components are rejected. With strip
-// components removed, "" means the entry is skipped entirely.
+fn safeLink(linkname:string) bool
+{
+	if len(linkname) == 0 or len(linkname) > tarMaxPathBytes or linkname[0] == 47 { ret false }
+	for part = strings.Split(linkname, "/") { if !safeComponent(part) { ret false } }
+	ret true
+}
 
-// safeName checks a member path for anything that would escape the
-// destination: absolute paths and '..' components are rejected. With strip
-// components removed, "" means the entry is skipped entirely.
+// Archive names use forward slashes. Strip components before resolving a
+// retained member, and omit empty or current-directory components.
 fn safeName(name:string, strip:int64) string, bool
 {
-	if len(name) > tarMaxPathBytes { ret "", false }
-	if len(name) > 0 and name[0] == 47 { ret "", false }
+	if len(name) > tarMaxPathBytes or (len(name) > 0 and name[0] == 47) { ret "", false }
 	parts = strings.Split(name, "/")
-	start = strip
-	if start < 0
-	{
-		start = 0
-	}
-	if start >= len(parts)
-	{
-		ret "", true
-	}
 	out = ""
-	for i = start; i < len(parts); i += 1
+	if strip < 0 { strip = 0 }
+	for i = strip; i < len(parts); i += 1
 	{
 		part = parts[i]
-		if part == ".."
-		{
-			ret "", false
-		}
-		if part == "" or part == "."
-		{
-			continue
-		}
-		if len(out) > 0
-		{
-			out = out + "/"
-		}
-		out = out + part
+		if !safeComponent(part) { ret "", false }
+		if part == "" or part == "." { continue }
+		if out != "" { out += "/" }
+		out += part
 	}
 	ret out, true
 }
 
-fn deeperDirectory(a:string, b:string) bool
+fn archivePathKey(path:string) string
 {
-	ret strings.Count(a, "/") > strings.Count(b, "/")
+	if os.Separator == "\\" { ret strings.ToUpper(path) }
+	ret path
 }
 
-// extractTar writes entries under dest with their original modes, creating
-// symlinks, and strips the given number of leading path components.
+fn deeperDirectory(a:string, b:string) bool
+{
+	ret strings.Count(os.ToSlash(a), "/") > strings.Count(os.ToSlash(b), "/")
+}
 
-// extractTar writes entries under dest with their original modes, creating
-// symlinks, and strips the given number of leading path components.
+// ExtractTar writes an archive into a new directory under a caller-controlled
+// parent. Links are created after the directory and regular-file writes.
 fn ExtractTar(data:[]byte, dest:string, strip:int64) error
 {
-	// Extraction is only safe into a private, newly-created destination. The
-	// caller can then publish it with Rename, avoiding writes through a
-	// pre-existing symlink or a partially populated final directory.
-	if os.Exists(dest)
-	{
-		ret error("tar: destination entry already exists: " + dest)
-	}
+	_, existing = os.Lstat(dest)
+	if existing == nil { ret error("tar: destination entry already exists: " + dest) }
 	entries, e = ParseTar(data)
-	if e != nil
+	if e != nil { ret e }
+	seen = new(map[string]int64)
+	paths = new([]string)
+	for entry = entries
 	{
-		ret e
-	}
-	seen = new(map[string]bool)
-	// Validate the complete destination shape before making any filesystem
-	// changes. Existing ancestors may be symlinks, so treating any existing
-	// path below dest as a conflict avoids following them during extraction.
-	directoryModes = new(map[string]int64)
-	directories = new([]string)
-	for i = 0; i < len(entries); i += 1
-	{
-		entry = entries[i]
 		rel, ok = safeName(entry.name, strip)
 		if !ok { ret error("tar: entry path escapes the destination: " + entry.name) }
-		if len(rel) == 0 { continue }
-		_, already = seen[rel]
+		append(paths, rel)
+		if rel == "" { continue }
+		key = archivePathKey(rel)
+		_, already = seen[key]
 		if already { ret error("tar: duplicate entry: " + rel) }
-		seen[rel] = true
-		full = os.PathJoin(dest, rel)
-		if os.Exists(full) { ret error("tar: destination entry already exists: " + rel) }
-		parent = os.Dir(full)
-		for parent != dest and parent != "." and parent != ""
-		{
-			if os.Exists(parent) { ret error("tar: destination ancestor already exists: " + parent) }
-			parent = os.Dir(parent)
-		}
+		seen[key] = entry.kind
 		if entry.kind == 2 and !safeLink(entry.linkname)
+		{ ret error("tar: symlink target escapes the destination: " + entry.linkname) }
+	}
+	if len(seen) == 0 { ret nil }
+	for rel = paths
+	{
+		parent = os.ToSlash(os.Dir(rel))
+		for parent != "." and parent != ""
 		{
-			ret error("tar: symlink target escapes the destination: " + entry.linkname)
+			kind, present = seen[archivePathKey(parent)]
+			if present and kind != 1 { ret error("tar: entry ancestor is not a directory: " + parent) }
+			parent = os.ToSlash(os.Dir(parent))
 		}
 	}
-	for i = 0; i < len(entries); i += 1
+	// Use the same spelling for creation and ancestry, including when the
+	// caller supplies a trailing separator or mixed Windows separators.
+	dest = os.PathJoin(os.Dir(dest), os.Base(dest))
+	e = os.Mkdirall(os.Dir(dest), 0o755)
+	if e != nil { ret e }
+	e = os.Mkdir(dest, 0o700)
+	if e != nil { ret e }
+	dest, e = os.Realpath(dest)
+	if e != nil { ret e }
+
+	directories = new([]string)
+	directoryModes = new(map[string]int64)
+	for i, entry = entries
 	{
-		entry = entries[i]
-		rel, ok = safeName(entry.name, strip)
-		if !ok
-		{
-			ret error("tar: entry path escapes the destination: " + entry.name)
-		}
-		if len(rel) == 0
-		{
-			continue
-		}
+		rel = paths[i]
+		if rel == "" { continue }
 		full = os.PathJoin(dest, rel)
 		if entry.kind == 1
 		{
-			// Keep directories writable until every child has been populated.
 			e = os.Mkdirall(full, 0o700)
-			if e != nil
-			{
-				ret e
-			}
+			if e != nil { ret e }
 			path, e = os.Realpath(full)
 			if e != nil { ret e }
 			_, recorded = directoryModes[path]
@@ -155,44 +124,29 @@ fn ExtractTar(data:[]byte, dest:string, strip:int64) error
 		else if entry.kind == 0
 		{
 			e = os.Mkdirall(os.Dir(full), 0o755)
-			if e != nil
-			{
-				ret e
-			}
+			if e != nil { ret e }
+			_, existing = os.Lstat(full)
+			if existing == nil { ret error("tar: destination entry already exists: " + rel) }
 			f, fe = os.Create(full, entry.mode & 0o777)
-			if fe != nil
-			{
-				ret fe
-			}
+			if fe != nil { ret fe }
 			fe = tarWriteAll(f, entry.data)
 			closeError = f.close()
-			if fe != nil
-			{
-				ret fe
-			}
+			if fe != nil { ret fe }
 			if closeError != nil { ret closeError }
 		}
+		// Make link parents real directories before creating any links.
 		else if entry.kind == 2
 		{
-			if !safeLink(entry.linkname)
-			{
-				ret error("tar: symlink target escapes the destination: " + entry.linkname)
-			}
 			e = os.Mkdirall(os.Dir(full), 0o755)
-			if e != nil
-			{
-				ret e
-			}
-			e = os.Symlink(entry.linkname, full)
-			if e != nil
-			{
-				ret e
-			}
+			if e != nil { ret e }
 		}
-		// Hard links and device entries are recorded by parseTar but not
-		// recreated; skipping keeps extraction safe and simple.
 	}
-	// Canonical paths keep symlink aliases from hiding a parent dependency.
+	for i, entry = entries
+	{
+		if paths[i] == "" or entry.kind != 2 { continue }
+		e = os.Symlink(entry.linkname, os.PathJoin(dest, paths[i]))
+		if e != nil { ret e }
+	}
 	sort.TimSort(directories, deeperDirectory)
 	for path = directories
 	{
@@ -202,15 +156,10 @@ fn ExtractTar(data:[]byte, dest:string, strip:int64) error
 	ret nil
 }
 
-// extractTgz gunzips a gzip-compressed tar archive and extracts it.
-
-// extractTgz gunzips a gzip-compressed tar archive and extracts it.
+// ExtractTgz gunzips a TAR archive and extracts it.
 fn ExtractTgz(data:[]byte, dest:string, strip:int64) error
 {
-	tar, e = gzip.Gunzip(data)
-	if e != nil
-	{
-		ret e
-	}
-	ret ExtractTar(tar, dest, strip)
+	archive, e = gzip.Gunzip(data)
+	if e != nil { ret e }
+	ret ExtractTar(archive, dest, strip)
 }
