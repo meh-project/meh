@@ -7,7 +7,7 @@ if (( $# < 3 || $# > 4 )); then
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 baseline_ref=$1
-if [[ $baseline_ref == pinned ]]; then baseline_ref=bebab921351fcc0d6f41881444f3eab6ac2485dc; fi
+if [[ $baseline_ref == pinned ]]; then baseline_ref=$(cat "$root/scripts/static-build-baseline"); fi
 baseline=$(git -C "$root" rev-parse --verify --end-of-options "$baseline_ref^{commit}")
 candidate=$(git -C "$root" rev-parse --verify --end-of-options "${4:-HEAD}^{commit}")
 builders=()

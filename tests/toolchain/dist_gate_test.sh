@@ -123,7 +123,7 @@ chmod +x "$tmp/compiler" "$tmp/bin/"*
 export TEST_COMPILER=$tmp/compiler TEST_FIXTURE=$fixture TEST_LOG=$tmp/invocations
 export PATH="$tmp/bin:$PATH" MEHC=$tmp/compiler
 export MEH_SIGNING_IDENTITY='Test Application' MEH_INSTALLER_IDENTITY='Test Installer'
-export MEH_APPLE_ID=test MEH_TEAM_ID=test MEH_APP_PASSWORD=test
+export MEH_TEAM_ID=test MEH_NOTARY_PROFILE=test
 export BUILD_DIR=$tmp/build STAGE_DIR=$tmp/stage TARBALL_OUTPUT=$tmp/compiler.tgz PKG_OUTPUT=$tmp/compiler.pkg
 "$fixture/scripts/dist-signed-darwin.sh" >"$tmp/result" 2>&1 || { cat "$tmp/result"; exit 1; }
 [ "$(grep -c "^build $fixture/mehc/ " "$TEST_LOG")" = 3 ]
@@ -144,7 +144,7 @@ tar -xzf "$PKG_OUTPUT" -C "$tmp/pkg-content"
 for operation in productsign spctl 'pkgutil --check-signature' 'xcrun notarytool submit' 'xcrun stapler staple' 'xcrun stapler validate'; do
 	grep -qx "$operation" "$TEST_LOG"
 done
-[ "$(grep -c '^codesign --verify --strict ' "$TEST_LOG")" = 6 ]
+[ "$(grep -c '^codesign --verify --strict ' "$TEST_LOG")" = 7 ]
 grep -Fqx "codesign --verify --strict $STAGE_DIR/usr/local/meh/bin/mehdoc" "$TEST_LOG"
 for corruption in stage tar pkg; do
 	if TEST_CORRUPT=$corruption "$fixture/scripts/dist-signed-darwin.sh" >"$tmp/$corruption.log" 2>&1; then

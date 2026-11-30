@@ -180,9 +180,12 @@ export PATH="$HOME/.local/meh/bin:$PATH"
 mehc --version
 ```
 
-The macOS installer offers replacement of an existing installation. Removal
-uses `meh-uninstall`: without arguments it previews removal; `--force`
-confirms it. Release construction is covered by [RELEASING.md](../../meh-docs/RELEASING.md).
+Use the signed installer for your Mac's native architecture on macOS 15 or
+later. It shows the incoming and installed versions before replacing
+`/usr/local/meh` and adds its `bin` directory through `/etc/paths.d/meh`.
+Open a new login shell to pick up the PATH change. Run
+`sudo /usr/local/meh/bin/meh-uninstall --force` to remove the installation,
+its PATH entry and its receipt. Release construction is covered by [RELEASING.md](../../meh-docs/RELEASING.md).
 Use [Getting started](getting-started.md) after installation.
 
 ## Shell completion
@@ -545,7 +548,7 @@ mehc package . --target windows/amd64 --format zip --shared-runtime external --s
 
 Extract the archive and keep its `bin` and `stdlib` directories together.
 The shared providers and their import libraries live beside `mehc.exe` in
-`bin`. The release script also writes `dist/libraries/meh-runtime-windows-x86_64.zip`
+`bin`. The release script also writes `dist/libraries/meh-runtime-<version>-windows-x86_64.zip`
 for applications that only need the shared providers. Put the DLLs next to
 the application executable or on `PATH`.
 

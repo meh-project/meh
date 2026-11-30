@@ -1,0 +1,141 @@
+@inc os
+@inc strings
+@inc object
+@inc ar
+@inc binary
+@inc utf8
+
+// Check the same private archive snapshot that the extractor will consume.
+// libarchive handles ZIP on Mac. GNU tar also supports the docs-only tgz path.
+fn unpack(archive:string,dest:string)
+{
+	check(os.Mkdir(dest,0o700),dest)
+	private = os.Envstr("MEH_RELEASE_WORK","")+"/input"
+	_ = run(["cp",archive,private])
+	tool = "tar"; if strings.HasSuffix(archive,".zip") { tool = "bsdtar" }
+	names = outputLines(run([tool,"-tf",private]))
+	details = outputLines(run([tool,"-tvf",private]))
+	seen = new(map[string]bool)
+	require(len(names) == len(details) and len(names) > 0,archive+": invalid member list")
+	for i = 0; i < len(names); i += 1
+	{
+		name = strings.TrimSuffix(names[i],"/")
+		require(len(name) > 0 and !os.IsAbs(name) and os.Clean(name) == name and name != "." and name != ".." and !strings.HasPrefix(name,"../"),archive+": unsafe member "+name)
+		for c = strbytes(name) { require(c >= 32 and c != 127 and c != 92 and c != 58,archive+": invalid member name") }
+		key = strings.ToLower(name); _,exists = seen[key]; require(!exists,archive+": repeated member "+name); seen[key] = true
+		row = details[i]
+		require(len(row) >= 10 and (row[0] == 45 or row[0] == 100),archive+": expected regular file or directory "+name)
+		require(strings.IndexAny(strings.Substring(row,0,10),"stST") < 0,archive+": special permissions on "+name)
+	}
+	_ = run([tool,"--no-same-owner","-xf",private,"-C",dest])
+	check(os.Remove(private),private)
+}
+
+fn u16(data:[]byte,at:int64) int64 { n,e = binary.U16LE(data,at); check(e,"binary header"); ret n }
+fn u32(data:[]byte,at:int64) int64 { n,e = binary.U32LE(data,at); check(e,"binary header"); ret n }
+
+fn checkBinary(path:string,system:string,arch:string,data:[]byte)
+{
+	expected = path+": expected "+system+"/"+arch+" binary"
+	if strings.HasSuffix(path,".lib")
+	{
+		lib,e = ar.Parse(data); check(e,expected)
+		require(len(lib.members) > 0,expected)
+		for member = lib.members
+		{
+			offset = 0; if u32(member.data,0) == 0xffff0000 { offset = 6 }
+			require(u16(member.data,offset) == 0x8664,expected+" in "+member.name)
+		}
+		ret
+	}
+	if system == "darwin" or system == "windows"
+	{
+		image,e = object.Parse(data); check(e,expected)
+		if system == "windows"
+		{
+			require(image.format == object.FormatPE and image.bits == 64 and image.machine == 0x8664 and image.peDLL == strings.HasSuffix(path,".dll"),expected)
+			ret
+		}
+		cpu = 0x1000007; if arch == "arm64" { cpu = 0x100000c }
+		kind = 2; if strings.HasSuffix(path,".dylib") { kind = 6 }
+		require(image.format == object.FormatMachO and image.machine == cpu and u32(data,12) == kind and image.platform == 1 and image.minOS == 0x0f0000,expected+" with macOS 15.0 minimum")
+		ret
+	}
+	machine = 62; if arch == "arm64" { machine = 183 }
+	require(len(data) >= 64 and u32(data,0) == 0x464c457f and data[4] == 2 and data[5] == 1 and u16(data,18) == machine,expected)
+	require((data[7] == 9) == (system == "freebsd"),expected+" OSABI")
+	kind = u16(data,16)
+	if strings.HasSuffix(path,".so") { require(kind == 3,expected+" shared library"); ret }
+	require(kind == 2 or kind == 3,expected+" executable")
+	if system == "linux"
+	{
+		f,e = os.Open(path,"r"); check(e,path)
+		interp,ie = object.ReadELFInterpreter(f); _ = f.close(); check(ie,path)
+		cpu = arch; if arch == "arm64" { cpu = "aarch64" }
+		require(interp == "/lib/ld-musl-"+cpu+".so.1" or (os.Base(path) == "mehlange" and interp == ""),expected+" musl interpreter")
+	}
+}
+
+fn targets() []string { ret ["darwin-arm64","darwin-x86_64","linux-arm64","linux-x86_64","freebsd-arm64","freebsd-x86_64","windows-x86_64"] }
+fn extension(system:string) string { if system == "windows" { ret ".zip" }; ret ".tgz" }
+fn libraryFiles(system:string) []string
+{
+	if system == "windows" { ret ["bin/meh_std.dll","bin/meh_runtime.dll","bin/meh_std.lib","bin/meh_runtime.lib"] }
+	ext = ".so"; if system == "darwin" { ext = ".dylib" }
+	ret ["lib/libmeh_runtime"+ext,"lib/libmeh_std"+ext]
+}
+fn addMember(files:map[string]string,path:string,kind:string)
+{
+	files[path] = kind
+	dir = os.Dir(path)
+	for dir != "." and dir != "" { files[dir] = "dir"; dir = os.Dir(dir) }
+}
+fn checkCompiler(root:string,tag:string,system:string,arch:string,archive:string,dest:string)
+{
+	unpack(archive,dest)
+	files = new(map[string]string)
+	files["meh/lib"] = "dir"
+	for tool = ["mehc","meh-tools","mob","mld","mehdoc","mehdep","mehloc","mehlange","mehprof"]
+	{
+		path = "meh/bin/"+tool; if system == "windows" { path += ".exe" }
+		addMember(files,path,"binary")
+	}
+	for lib = libraryFiles(system) { addMember(files,"meh/"+lib,"binary") }
+	for name = ["README.md","getting-started.md","installation.md"] { addMember(files,"meh/docs/"+name,"source") }
+	for path = outputLines(run(["git","-C",root,"ls-files","--","stdlib"]))
+	{
+		parts = strings.Split(path,"/"); require(len(parts) >= 3,"unexpected tracked stdlib path "+path)
+		addMember(files,"meh/"+path,"source")
+		addMember(files,"meh/stdlib/"+parts[1]+"/manifest.json","manifest")
+	}
+	actual = tree(dest)
+	for path,mode = actual
+	{
+		kind,ok = files[path]; require(ok,archive+": unexpected file "+path)
+		full = dest+"/"+path
+		if kind == "dir" { require((mode & 0o170000) == 0o040000,full+": expected directory"); continue }
+		require((mode & 0o170000) == 0o100000,full+": expected regular file")
+		data = contents(full)
+		if kind == "binary"
+		{
+			if system != "windows" and strings.HasPrefix(path,"meh/bin/") { require((mode & 0o111) != 0,full+": expected executable") }
+			checkBinary(full,system,arch,data)
+			if path == "meh/bin/mehc" or path == "meh/bin/mehc.exe"
+			{
+				identity = bytes(8+len(tag)+1); identity[0] = byte(len(tag)); for i,c = strbytes(tag) { identity[8+i] = c }
+				require(binary.Contains(data,identity),full+": expected embedded compiler version "+tag)
+			}
+		}
+		else
+		{
+			require((mode & 0o111) == 0 and utf8.Valid(data) and !binary.Contains(data,[byte(0)]),full+": expected non-executable text")
+			if kind == "manifest"
+			{
+				m = readJson(full); name = "grimdork.net/"+strings.TrimPrefix(os.Dir(path),"meh/")
+				require(m.Get("name").Str() == name and m.Get("latest").Str() == tag,full+": expected module "+name+" at "+tag)
+			}
+			else { require(binary.Equal(data,contents(root+"/"+strings.TrimPrefix(path,"meh/"))),full+": expected tracked sources") }
+		}
+	}
+	for path,_ = files { _,ok = actual[path]; if path != "meh/lib" { require(ok,archive+": expected "+path) } }
+}

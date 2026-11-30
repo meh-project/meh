@@ -28,7 +28,7 @@ fi
 
 compiler_version() {
 	compiler="$1"
-	version="$("$compiler" version 2>/dev/null | sed -n '1s/^mehc (//; 1s/)$//p')"
+	version="$("$compiler" version 2>/dev/null | sed -n '1s/^mehc (//; 1s/)$//p; 1s/^mehc //p')"
 	if [ -z "$version" ]; then
 		echo "error: final compiler did not report an embedded source version" >&2
 		return 1
@@ -226,18 +226,11 @@ dist_sign_pkg() {
 # no-op so packaging still works before the credentials are configured.
 dist_notarize_staple() {
 	pkg="$1"
-	if [ -z "${MEH_APPLE_ID:-}" ] || [ -z "${MEH_TEAM_ID:-}" ] || [ -z "${MEH_APP_PASSWORD:-}" ]; then
-		if [ "${MEH_REQUIRE_NOTARIZATION:-0}" = "1" ]; then
-			echo "error: notarization requires MEH_APPLE_ID, MEH_TEAM_ID and MEH_APP_PASSWORD" >&2
-			return 1
-		fi
-		echo "  -> MEH_APPLE_ID/MEH_TEAM_ID/MEH_APP_PASSWORD not all set; skipping notarization" >&2
+	if [ -z "${MEH_NOTARY_PROFILE:-}" ]; then
+		[ "${MEH_REQUIRE_NOTARIZATION:-0}" != 1 ] || return 1
 		return 0
 	fi
-	echo "  -> submitting $pkg for notarization"
-	xcrun notarytool submit "$pkg" \
-		--apple-id "$MEH_APPLE_ID" --team-id "$MEH_TEAM_ID" --password "$MEH_APP_PASSWORD" \
-		--wait --timeout 20m
+	xcrun notarytool submit "$pkg" --keychain-profile "$MEH_NOTARY_PROFILE" --wait --timeout 20m
 	echo "  -> stapling the notarization ticket"
 	xcrun stapler staple "$pkg"
 }
@@ -250,7 +243,7 @@ dist_verify_pkg() {
 	echo "==> verifying $pkg"
 	spctl -a -v --type install "$pkg"
 	pkgutil --check-signature "$pkg"
-	if [ -n "${MEH_APPLE_ID:-}" ] && [ -n "${MEH_TEAM_ID:-}" ] && [ -n "${MEH_APP_PASSWORD:-}" ]; then
+	if [ -n "${MEH_NOTARY_PROFILE:-}" ]; then
 		xcrun stapler validate "$pkg"
 	fi
 }

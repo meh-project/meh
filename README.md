@@ -119,9 +119,8 @@ musl loader at `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1`.
 On a clean release tag it reuses complete archives in `dist/` and
 restores any missing runtime bundles from those archives. Linux archives
 must contain a compiler with the matching musl interpreter to be reused. Use
-`./package --force` to rebuild all targets. Distribution scripts
-require a self-hosting fixpoint. Builds, installation and packaging do not need
-the docs checkout.
+`./package --force` to rebuild all targets. The root packager also builds the
+matching documentation archive in the sibling `meh-docs/dist/` directory.
 
 To check cold compiler build time, run
 `scripts/check-static-build-time.sh pinned BASELINE_BUILDER CANDIDATE_BUILDER [CANDIDATE_REV]`.
@@ -186,6 +185,7 @@ Licensed under the [MIT licence](LICENSE).
 
 ## Release documentation
 
-When tagging a Meh release, always tag the `meh-docs` repository with the same
-version, even if its contents have not changed. Matching tags identify the
-documentation that belongs to each release.
+Run `./release vX.Y.Z` to tag both checkouts, build and verify all packages,
+and publish one GitHub release. Run `./publish --check vX.Y.Z` for local
+acceptance. The [release guide](../meh-docs/runbooks/distribution.md) covers
+signing identities, notarisation and resuming an interrupted release.

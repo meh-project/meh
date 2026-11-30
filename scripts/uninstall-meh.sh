@@ -1,32 +1,31 @@
 #!/bin/sh
-# Removes a Meh installation. Refuses to delete anything that is not a meh
-# root, and requires confirmation unless --force is given.
-# Usage: meh-uninstall [--force] [prefix]
-# The default prefix is /usr/local/meh.
+# Installed with the compiler. Only remove Meh's own tree, PATH entry and receipt.
 set -eu
-
-force=0
+force=no
 prefix=/usr/local/meh
-for arg in "$@"; do
-	case "$arg" in
-		--force) force=1 ;;
-		*) prefix="$arg" ;;
-	esac
+for arg do
+	case $arg in --force) force=yes ;; /*/meh) prefix=$arg ;; *) echo 'usage: meh-uninstall [--force] [/absolute/prefix/meh]' >&2; exit 2 ;; esac
 done
-case "$prefix" in
-	*/) prefix="${prefix%/}" ;;
+case $prefix/ in *//*|*/../*|*/./*) echo "$prefix: expected a canonical absolute path" >&2; exit 2 ;; esac
+# Follow no prefix components. A symlink inside the tree is removed as a link.
+parent=$prefix
+while [ "$parent" != / ]; do
+	[ ! -L "$parent" ] || { echo "$parent: expected a real Meh installation directory" >&2; exit 1; }
+	parent=$(dirname "$parent")
+done
+[ -e "$prefix" ] || exit 0
+[ ! -L "$prefix/bin" ] && [ -f "$prefix/bin/mehc" ] && [ ! -L "$prefix/bin/mehc" ] &&
+	{ [ -f "$prefix/bin/mob" ] || [ -d "$prefix/stdlib/runtime" ]; } ||
+	{ echo "$prefix: expected a recognisable Meh installation" >&2; exit 1; }
+[ "$force" = yes ] || { echo "Run meh-uninstall --force to remove $prefix." >&2; exit 1; }
+rm -rf -- "$prefix"
+case $prefix in
+*/usr/local/meh)
+	volume=${prefix%/usr/local/meh}
+	entry=$volume/private/etc/paths.d/meh
+	if [ ! -L "$volume/private" ] && [ ! -L "$volume/private/etc" ] && [ ! -L "$volume/private/etc/paths.d" ] &&
+		[ ! -L "$entry" ] && [ -f "$entry" ] && printf '/usr/local/meh/bin\n' | cmp -s - "$entry"; then rm -f "$entry"; fi
+	if pkgutil --volume "${volume:-/}" --pkg-info se.meh.compiler >/dev/null 2>&1; then
+		pkgutil --volume "${volume:-/}" --forget se.meh.compiler >/dev/null
+	fi ;;
 esac
-if [ "$(basename "$prefix")" != "meh" ]; then
-	echo "error: refusing to remove '$prefix': expected a meh root (ends in /meh)" >&2
-	exit 1
-fi
-if [ ! -d "$prefix" ]; then
-	echo "no meh installation at $prefix"
-	exit 0
-fi
-if [ "$force" != 1 ]; then
-	echo "this removes $prefix and everything in it; rerun with --force to confirm" >&2
-	exit 1
-fi
-rm -rf "$prefix"
-echo "removed $prefix"
