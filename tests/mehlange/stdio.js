@@ -128,6 +128,10 @@ async function main() {
 	const tupleLine = tuple.split("\n")[1], rightUse = at("locals/tuple.meh", 1, tupleLine.lastIndexOf("right") + 1);
 	const localDef = await result("textDocument/definition", rightUse);
 	assert.deepEqual(localDef.range.start, {line:1, character:tupleLine.indexOf("right")});
+	const highlights = await result("textDocument/documentHighlight", rightUse);
+	assert.deepEqual(highlights.map(item => item.range.start), [
+		{line:1,character:tupleLine.indexOf("right")}, {line:1,character:tupleLine.lastIndexOf("right")}
+	]);
 	const localRename = await result("textDocument/rename", {...rightUse,newName:"second"});
 	assert.deepEqual(localRename.documentChanges[0].edits.map(e => e.range.start.character), [tupleLine.indexOf("right"), tupleLine.lastIndexOf("right")]);
 	send("textDocument/didClose", {textDocument:{uri:uri("locals/tuple.meh")}});
@@ -224,9 +228,11 @@ async function main() {
 	send("workspace/didChangeWorkspaceFolders",{event:{added:[{uri:secondUri,name:"second"}],removed:[]}});
 	assert.ok((await result("workspace/symbol",{query:"AddedFolder"})).some(item => item.name === "AddedFolder"));
 	const dirtyUri = "untitled:" + path.join(secondRoot, "New.meh").replaceAll(" ","%20");
-	send("textDocument/didOpen",{textDocument:{uri:dirtyUri,languageId:"meh",version:1,text:"fn NewFile() {}\n"}});
+	send("textDocument/didOpen",{textDocument:{uri:dirtyUri,languageId:"meh",version:1,text:"fn NewFile()\n{\n\tx = 2\n}\n"}});
 	const outline = await result("textDocument/documentSymbol",{textDocument:{uri:dirtyUri}});
 	assert.equal(outline[0].name, "NewFile");
+	const folds = await result("textDocument/foldingRange",{textDocument:{uri:dirtyUri}});
+	assert.ok(folds.some(fold => fold.startLine === 0 && fold.endLine === 3), JSON.stringify(folds));
 	send("textDocument/didClose",{textDocument:{uri:dirtyUri}});
 	send("workspace/didChangeWorkspaceFolders",{event:{added:[],removed:[{uri:secondUri,name:"second"}]}});
 	assert.deepEqual(await result("workspace/symbol",{query:"AddedFolder"}),[]);
