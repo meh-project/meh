@@ -76,4 +76,16 @@ sed 's/#29/#31/' "$tmp/mehc/asm/body.inc" > "$tmp/changed.s"
 mv "$tmp/changed.s" "$tmp/mehc/asm/body.inc"
 step=macro-include-edited; build
 test "$("$tmp/program")" = 31
+printf '@mod main\n@asm darwin/arm64 "value.s"\nextern fn ProjectValue() int64\nfn main() { println(ProjectValue()) }\n' > "$tmp/source/main.meh"
+printf '.text\n.globl _ProjectValue\n_ProjectValue: mov x0, #37\n ret\n' > "$tmp/source/value.s"
+step=project-asm; build
+test "$("$tmp/program")" = 37
+stat -f '%i:%m:%c' "$tmp/program" > "$tmp/project-before"
+step=project-asm-warm; build
+rg -Fq "BUILD $tmp/program: up to date (cached)" "$tmp/$step.log"
+stat -f '%i:%m:%c' "$tmp/program" | cmp "$tmp/project-before" -
+sed 's/#37/#41/' "$tmp/source/value.s" > "$tmp/changed.s"
+mv "$tmp/changed.s" "$tmp/source/value.s"
+step=project-asm-edited; build
+test "$("$tmp/program")" = 41
 printf 'Known assembly/source/option invalidation, real hits and unchanged timestamps passed\n'

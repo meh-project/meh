@@ -60,7 +60,8 @@ if cmp -s "$tmp/changed/probe.s" "$tmp/relink/probe.s"; then exit 1; fi
 
 record=$(find "$MEH_CACHE_DIR" -path '*/objects/*.entry' -type f)
 printf 'truncated\n' > "$record"
-build damaged "$@" "$switch"
+if [ "$switch" = --static ]; then build damaged "$@" "$switch"
+else build damaged "$@" --strip=never; fi
 if grep -Fq 'amd64-object-cache-hit' "$tmp/damaged.log"; then exit 1; fi
 cmp "$tmp/changed/probe.s" "$tmp/damaged/probe.s"
 build restored "$@" "$switch"
@@ -69,5 +70,31 @@ if [ "$switch" != --static ]; then
 	result=0
 	"$tmp/restored/probe" || result=$?
 	test "$result" -eq 19
+
+	mkdir "$tmp/hosted"
+	cp "$tmp/main.meh" "$tmp/hosted/main.meh"
+	hosted_build()
+	{
+		"$compiler" build "$tmp/hosted" --stdlib "$stdlib" --static-stdlib -T darwin/amd64 \
+			-v -o "$tmp/hosted-exe" > "$tmp/hosted-$1.log" 2>&1 ||
+			{ tail -20 "$tmp/hosted-$1.log" >&2; exit 1; }
+	}
+	hosted_build cold
+	cp "$tmp/hosted-exe" "$tmp/hosted-original"
+	hosted_build warm
+	grep -Fq 'libmeh_runtime.dylib: up to date (cached)' "$tmp/hosted-warm.log"
+	grep -Fq "$tmp/hosted-exe: up to date (cached)" "$tmp/hosted-warm.log"
+	if grep -Fq 'mld (in-process) -' "$tmp/hosted-warm.log"; then exit 1; fi
+	printf 'damaged\n' > "$tmp/hosted-exe"
+	hosted_build repaired
+	cmp "$tmp/hosted-original" "$tmp/hosted-exe"
+	if grep -Fq 'mld (in-process) -' "$tmp/hosted-repaired.log"; then exit 1; fi
+	printf 'fn main() int64 { ret 23 }\n' > "$tmp/hosted/main.meh"
+	hosted_build changed
+	grep -Fq 'libmeh_runtime.dylib: up to date (cached)' "$tmp/hosted-changed.log"
+	test "$(grep -Fc 'mld (in-process) -' "$tmp/hosted-changed.log")" -eq 1
+	result=0
+	"$tmp/hosted-exe" || result=$?
+	test "$result" -eq 23
 fi
 printf 'AMD64 relinks cached objects and rebuilds invalid or changed inputs\n'

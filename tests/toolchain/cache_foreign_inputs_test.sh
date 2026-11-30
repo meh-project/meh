@@ -19,7 +19,7 @@ sed -e 's/@mod mehc/@mod main/' -e '/^@inc compiler$/d' "$root/mehc/build_cache_
 { printf '@mod main\n'; sed -n '/^class AssemblyDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"; } > "$tmp/unit/asset.meh"
 sed 's/^@mod compiler$/@mod main/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
 { printf '@mod main\n@inc os\nextend class SourceInputs\n{\n'; sed -n '/^	fn observeDiscovery(/,/^	}/p; /^	fn recordDiscovery(/,/^	}/p; /^	fn sourceBinding(/,/^	}/p' "$root/mehc/compiler/source_discovery.meh"; printf '}\n'; } > "$tmp/unit/bindings.meh"
-{ printf '@mod main\n@inc os\n@inc nativeasm\n'; sed -n '/^fn captureOwnedAssembly(/,/^}/p' "$root/mehc/build_source_assets.meh"; } > "$tmp/unit/capture.meh"
+{ printf '@mod main\n@inc os\n@inc nativeasm\n@inc strings\n'; sed -n '/^fn captureOwnedAssembly(/,/^}/p' "$root/mehc/build_source_assets.meh"; } > "$tmp/unit/capture.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 shasum -a 256 "$tmp/unit/"*.meh > "$tmp/source.sha256"
 [ -n "$cache" ] || cache="$tmp/cache"
