@@ -26,6 +26,9 @@ sed 's/^fn readBuildCacheRecord(/fn actualReadBuildCacheRecord(/' "$root/mehc/bu
 		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_cache.meh" | sed -e 's/= os.Readfile(/= proofReadfile(/' -e 's/targetimage.ArtifactMatchesTarget(/artifactMatchesTarget(/g' -e 's/targetimage.LinkedImageMatchesTarget(/linkedImageMatchesTarget(/g'
 	done
 	sed -n '/^fn libraryHeaderPath(/,/^}/p; /^fn libraryHeaderConflicts(/,/^}/p' "$root/mehc/build_output_paths.meh"
+	sed -n '/^fn stemName(/,/^}/p; /^fn canonicalPath(/,/^}/p' "$root/mehc/build_tools.meh"
+	sed -n '/^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/windows_amd64_target.meh"
+	printf 'fn RecordingBuild() bool { ret false }\nfn RecordDecision(_:string, _:string, _:string, _:string) {}\n'
 	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh" | sed 's/= os.Open(/= proofOpen(/'
 } > "$tmp/unit/actual.meh"
 sed -e 's/^@mod compiler$/@mod mehc/' -e 's/os.Readfile(/proofReadfile(/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/inputs.meh"

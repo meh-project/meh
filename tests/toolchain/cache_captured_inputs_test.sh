@@ -10,7 +10,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data"
 cp "$root/tests/toolchain/fixtures/cache_captured_inputs.meh" "$tmp/unit/main.meh"
 sed -e 's/^@mod compiler$/@mod mehc/' -e 's/os.ReadfileBytes(/capturedReadfileBytes(/g' -e 's/os.ReadfileBytesInfo(/capturedReadfileBytesInfo(/g' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
-sed '/^@inc compiler$/d' "$root/mehc/build_cache_inputs.meh" > "$tmp/unit/identity.meh"
+sed '/^@inc compiler$/d; /^fn capturedBuildSourcePaths(/,$d' "$root/mehc/build_cache_inputs.meh" > "$tmp/unit/identity.meh"
 cp "$root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
 cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
 { printf '@mod mehc\n'; sed -n '/^fn cacheRecordHex(/,/^}/p' "$root/mehc/build_cache_record.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"; } > "$tmp/unit/validation.meh"
