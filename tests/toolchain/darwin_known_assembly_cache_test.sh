@@ -36,4 +36,18 @@ step=assembly; build
 rg -Fq -- "-> $tmp/program: compiling" "$tmp/assembly.log"
 step=option; build -O speed
 rg -Fq -- "-> $tmp/program: compiling" "$tmp/option.log"
+mkdir -p "$tmp/mehc/asm"
+touch "$tmp/mehkfile" "$tmp/mehc/mehkfile"
+printf '@mod mehc\n@asm darwin/arm64 "asm/execution_darwin_arm64.s"\nextern fn ImportedValue() int64\n' > "$tmp/mehc/build_execution_darwin_arm64.meh"
+printf '.text\n.globl _ImportedValue\n_ImportedValue: mov x0, #17\n ret\n' > "$tmp/mehc/asm/execution_darwin_arm64.s"
+printf '@inc mehc\nfn main() { println("{}", mehc.ImportedValue()) }\n' > "$tmp/source/main.meh"
+step=import; build
+test "$("$tmp/program")" = 17
+step=import-warm; build
+rg -Fq "BUILD $tmp/program: up to date (cached)" "$tmp/import-warm.log"
+sed 's/#17/#19/' "$tmp/mehc/asm/execution_darwin_arm64.s" > "$tmp/changed.s"
+mv "$tmp/changed.s" "$tmp/mehc/asm/execution_darwin_arm64.s"
+step=import-edited; build
+rg -Fq -- "-> $tmp/program: compiling" "$tmp/import-edited.log"
+test "$("$tmp/program")" = 19
 printf 'Known assembly/source/option invalidation, real hits and unchanged timestamps passed\n'
