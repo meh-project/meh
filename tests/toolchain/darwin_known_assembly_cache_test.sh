@@ -45,6 +45,9 @@ step=import; build
 test "$("$tmp/program")" = 17
 step=import-warm; build
 rg -Fq "BUILD $tmp/program: up to date (cached)" "$tmp/import-warm.log"
+printf '\n// Rebuild the importer.\n' >> "$tmp/source/main.meh"
+step=import-source; build --record "$tmp/relink.json"
+jq -e '.. | objects | select(.kind == "reuse-object" and (.from | endswith("asm/execution_darwin_arm64.s")))' "$tmp/relink.json" >/dev/null
 sed 's/#17/#19/' "$tmp/mehc/asm/execution_darwin_arm64.s" > "$tmp/changed.s"
 mv "$tmp/changed.s" "$tmp/mehc/asm/execution_darwin_arm64.s"
 step=import-edited; build
