@@ -1,0 +1,340 @@
+@mod mehlange
+@inc mehc
+@inc mehc/compiler
+@inc json
+@inc os
+@inc strings
+@inc syntax
+
+class Server
+{
+	inbox:Inbox
+	dirty:bool
+	requestID:json.JsonValue
+	aliases:map[string]string
+	scanError:string
+	indexDirs:[]string
+	indexPaths:[]string
+	ready:bool
+	shutdown:bool
+	target:string
+	stdlib:string
+	settings:json.JsonValue
+	folders:map[string]bool
+	docs:map[string]Document
+	open:map[string]string
+	checks:map[string]Checked
+	publishedURI:map[string]string
+	published:map[string]string
+	files:map[string]syntax.EditorSource
+	parseCount:int64
+	checkCount:int64
+	analysisTime:int64
+	lintTime:int64
+	indexTime:int64
+
+	fn init()
+	{
+		self.aliases = new(map[string]string)
+		self.indexDirs = new([]string); self.indexPaths = new([]string)
+		self.files = new(map[string]syntax.EditorSource)
+		self.docs = new(map[string]Document); self.open = new(map[string]string)
+		self.checks = new(map[string]Checked); self.folders = new(map[string]bool)
+		self.publishedURI = new(map[string]string); self.published = new(map[string]string); self.settings = json.NewObject()
+	}
+	fn documentPath(uri:string, opening:bool) string
+	{
+		if !strings.HasPrefix(uri, "untitled:") { ret filePath(uri) }
+		path, known = self.aliases[uri]
+		if known { ret path }
+		if !opening { ret "" }
+		name = strings.TrimPrefix(uri, "untitled:")
+		if strings.HasPrefix(name, "/") { path = filePath("file://" + name) }
+		else
+		{
+			base, e = os.Cwd()
+			if e != nil { ret "" }
+			if len(self.folders) == 1 { for root, _ = self.folders { base = root } }
+			path = os.PathJoin(base, "." + os.Base(name) + ".meh")
+		}
+		if path == "" { ret "" }
+		_, alreadyOpen = self.open[path]
+		if alreadyOpen or os.Exists(path) { ret "" }
+		self.aliases[uri] = path
+		ret path
+	}
+	fn interrupted() bool
+	{
+		if self.inbox == nil { ret false }
+		if !self.inbox.takeAvailable() { exit(1) }
+		if self.inbox.changed() { ret true }
+		if self.requestID != nil { ret self.inbox.cancelled(self.requestID) }
+		ret false
+	}
+	fn document(path:string) Document
+	{
+		d = self.docs[path]
+		if d == nil
+		{
+			source, open = self.open[path]
+			if !open
+			{
+				contents, e = os.Readfile(path)
+				if e != nil { ret nil }
+				source = contents
+			}
+			d = new Document(path, fileURI(path), source, json.NewNull())
+			self.docs[path] = d
+		}
+		ret d
+	}
+	fn parsed(d:Document)
+	{
+		if d.tokens != nil { ret }
+		file = self.files[d.path]
+		if file == nil or file.source != d.source
+		{
+			file = new syntax.EditorSource(d.path, d.source)
+			self.files[d.path] = file; self.parseCount += 1
+		}
+		d.tokens = file.tokens; d.items = file.items; d.diagnostics = file.diagnostics
+	}
+	fn directorySources(base:string) []string
+	{
+		all = new(map[string]bool)
+		entries, e = os.Readdir(base)
+		if e == nil
+		{
+			for name = entries
+			{
+				path = os.ToSlash(os.PathJoin(base, name))
+				if strings.HasSuffix(name, ".meh") and !os.Isdir(path) { all[path] = true }
+			}
+		}
+		for path, _ = self.open { if os.Dir(path) == base { all[path] = true } }
+		files = new([]string)
+		for path, _ = all { append(files, path) }
+		ret compiler.SortStrings(files)
+	}
+
+	fn invalidate(path:string)
+	{
+		remove = new([]string)
+		for root, checked = self.checks
+		{
+			if !checked.valid or checked.dependencies[path] or checked.directories[os.Dir(path)] { append(remove, root) }
+		}
+		for root = remove { delete(self.checks, root) }
+	}
+	fn check(d:Document) Checked
+	{
+		result = self.checks[d.path]
+		if result != nil { ret result }
+		self.parsed(d)
+		result = new Checked; self.checks[d.path] = result
+		result.dependencies[d.path] = true; result.directories[os.Dir(d.path)] = true
+		sources = mehc.EditorFiles(self.directorySources(os.Dir(d.path)), self.target)
+		selected = false
+		for path = sources { if path == d.path { selected = true; break } }
+		if !selected { result.directories[os.Dir(d.path)] = true; ret result }
+		if len(d.diagnostics) > 0
+		{
+			for diag = d.diagnostics { diag.file = d.path; append(result.diagnostics, diag) }
+			ret result
+		}
+		a, message = mehc.EditorAnalyzer(d.path, self.target, self.stdlib, self.open)
+		if message != "" { append(result.diagnostics, new syntax.Diagnostic("error", message, d.path, 1, 1, false)); ret result }
+		// Analysis annotates syntax in place. Keep the document's syntax tree
+		// available for formatting, completion and subsequent checks.
+		a.sourceInputs.editorFiles = self.files
+		items = syntax.CopyEditorNodes(d.items)
+		paths = [d.path]
+		module = moduleOf(d)
+		if module != "main"
+		{
+			a.skipSiblings = true
+			result.directories[os.Dir(d.path)] = true
+			for file = sources
+			{
+				if file == d.path { continue }
+				other = self.document(file)
+				if other == nil { continue }
+				self.parsed(other)
+				if moduleOf(other) != module { continue }
+				append(paths, file)
+				for diag = other.diagnostics { append(result.diagnostics, diag) }
+				for item = syntax.CopyEditorNodes(other.items) { append(items, item) }
+				self.checks[file] = result
+				result.dependencies[file] = true
+			}
+			a.markProjectLoaded(paths)
+		}
+		if len(result.diagnostics) > 0 { ret result }
+		self.checkCount += 1
+		started = nano()
+		result.valid = a.run(items)
+		self.analysisTime += nano() - started
+		self.parseCount += a.sourceInputs.editorParses
+		if result.valid { a.reportUnused() }
+		for diag = a.diagnostics
+		{
+			if diag.file == "" { diag.file = d.path }
+			append(result.diagnostics, diag)
+		}
+		if result.valid
+		{
+			started = nano()
+			for diag = mehc.EditorLint(a, items, paths) { append(result.diagnostics, diag) }
+			self.lintTime += nano() - started
+		}
+		for path = a.sourceOrder
+		{
+			result.dependencies[path] = true
+			if path != d.path { result.directories[os.Dir(path)] = true }
+		}
+		started = nano()
+		for phase = 0; phase < 2; phase += 1
+		{
+			for group = [items, a.moduleItems]
+			{
+				for node = group
+				{
+					owner = a.loadedPathModules[node.source]
+					if owner == "" { owner = a.primaryModule() }
+					result.visit(a, node, node.source, owner, "", 0, 0, phase == 0)
+				}
+			}
+		}
+		for path, _ = result.dependencies
+		{
+			file = self.files[path]
+			if file == nil { continue }
+			owner = a.loadedPathModules[path]
+			if owner == "" { owner = a.primaryModule() }
+			for token = file.types
+			{
+				index = tokenAt(file.tokens, token.offset)
+				typeOwner = owner
+				if index >= 2 and file.tokens[index - 1].text == "." { typeOwner = file.tokens[index - 2].text }
+				s = result.names[typeOwner + "." + token.text]
+				if s != nil and (s.kind == 5 or s.kind == 10 or s.kind == 11 or s.kind == 23)
+				{ result.uses[path + "#" + token.offset.str()] = s }
+			}
+		}
+		self.indexTime += nano() - started
+		ret result
+	}
+
+	fn indexNext() bool
+	{
+		if len(self.indexPaths) > 0
+		{
+			last = len(self.indexPaths) - 1; path = self.indexPaths[last]
+			self.indexPaths = self.indexPaths[0:last]
+			d = self.document(path)
+			if d != nil { self.parsed(d) }
+			ret true
+		}
+		if len(self.indexDirs) == 0 { ret false }
+		last = len(self.indexDirs) - 1; dir = self.indexDirs[last]
+		self.indexDirs = self.indexDirs[0:last]
+		_ = listSources(dir, self.indexDirs, self.indexPaths)
+		ret true
+	}
+	fn paths() []string
+	{
+		self.scanError = ""
+		dirs = new([]string); disk = new([]string); all = new(map[string]bool)
+		for dir, _ = self.folders { append(dirs, dir) }
+		for len(dirs) > 0
+		{
+			last = len(dirs) - 1; dir = dirs[last]; dirs = dirs[0:last]
+			message = listSources(dir, dirs, disk)
+			if message != "" { self.scanError = message }
+		}
+		for path = disk { all[path] = true }
+		for path, _ = self.open { all[path] = true }
+		paths = new([]string)
+		for path, _ = all { append(paths, path) }
+		ret compiler.SortStrings(paths)
+	}
+
+	fn publish()
+	{
+		grouped = new(map[string]json.JsonValue)
+		seen = new(map[string]bool)
+		for path, _ = self.open
+		{
+			if grouped[path] == nil { grouped[path] = json.NewArray() }
+			for diag = self.check(self.docs[path]).diagnostics
+			{
+				file = diag.file
+				doc = self.document(file)
+				if doc == nil { continue }
+				item = diagnosticItem(doc, diag)
+				key = file + "#" + json.Marshal(item)
+				if seen[key] { continue }
+				seen[key] = true
+				if grouped[file] == nil { grouped[file] = json.NewArray() }
+				grouped[file].Append(item)
+			}
+		}
+		if self.inbox != nil
+		{
+			if !self.inbox.takeAvailable() { exit(1) }
+			if self.inbox.changed() { self.dirty = true; ret }
+		}
+		for path, _ = self.published { if grouped[path] == nil { grouped[path] = json.NewArray() } }
+		next = new(map[string]string)
+		uris = new(map[string]string)
+		for path, list = grouped
+		{
+			doc = self.docs[path]; uri = self.publishedURI[path]
+			if uri == "" { uri = fileURI(path) }
+			if doc != nil { uri = doc.uri }
+			params = entry("uri", json.NewString(uri)); params.Set("diagnostics", list)
+			if doc != nil and !doc.version.IsNull() { params.Set("version", doc.version) }
+			key = json.Marshal(params)
+			if self.published[path] != key { notifyClient("textDocument/publishDiagnostics", params) }
+			_, open = self.open[path]
+			if open or list.Len() > 0 { next[path] = key; uris[path] = uri }
+		}
+		self.published = next; self.publishedURI = uris
+	}
+}
+
+fn diagnosticItem(doc:Document, d:syntax.Diagnostic) json.JsonValue
+{
+	line = d.line - 1
+	if line < 0 or line >= len(doc.lines) { line = 0 }
+	offset = doc.lines[line]
+	if d.precise and d.column > 0 { offset = min(len(doc.data), offset + d.column - 1) }
+	pos = doc.at(offset)
+	out = entry("range", span(pos, pos))
+	severity = 1
+	if d.severity == "warning" { severity = 2 }
+	if d.severity == "advisory" { severity = 3 }
+	out.Set("severity", number(severity)); out.Set("source", json.NewString("mehc"))
+	message = d.message
+	if strings.HasPrefix(message, "[")
+	{
+		end = strings.IndexOf(message, "] ")
+		if end > 0 { out.Set("code", json.NewString(strings.Substring(message, 1, end - 1))); message = strings.Substring(message, end + 2, len(message) - end - 2) }
+	}
+	out.Set("message", json.NewString(message)); ret out
+}
+
+fn listSources(dir:string, directories:[]string, files:[]string) string
+{
+	entries, e = os.Readdir(dir)
+	if e != nil { ret "Cannot enumerate " + dir }
+	for name = entries
+	{
+		if strings.HasPrefix(name, ".") or name == "node_modules" { continue }
+		path = os.ToSlash(os.PathJoin(dir, name)); info, statError = os.Lstat(path)
+		if statError != nil { ret "Cannot inspect " + path }
+		if info.IsDir() { append(directories, path) }
+		else if strings.HasSuffix(name, ".meh") and (info.IsRegular() or info.IsSymlink()) { append(files, path) }
+	}
+	ret ""
+}

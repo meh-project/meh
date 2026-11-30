@@ -1,0 +1,109 @@
+@mod mehlange
+@inc mehc
+@inc json
+@inc os
+@inc strings
+
+fn capabilities() json.JsonValue
+{
+	value, _ = json.Parse("{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeActionProvider\":true,\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}}}")
+	ret value
+}
+
+extend class Server
+{
+	fn foldersChanged(event:json.JsonValue)
+	{
+		for folder = event.Get("removed").arr { delete(self.folders, filePath(folder.Get("uri").Str())) }
+		self.addFolders(event.Get("added"))
+		self.indexDirs = new([]string); self.indexPaths = new([]string)
+		for dir, _ = self.folders { append(self.indexDirs, dir) }
+	}
+	fn addFolders(folders:json.JsonValue)
+	{
+		for folder = folders.arr
+		{
+			path = filePath(folder.Get("uri").Str())
+			if path != "" { self.folders[path] = true }
+		}
+	}
+	fn configure(config:json.JsonValue)
+	{
+		target, message = mehc.EditorTarget(config.Get("target").Str())
+		if message != ""
+		{
+			p = entry("type", number(1)); p.Set("message", json.NewString(message)); notifyClient("window/showMessage", p); ret
+		}
+		stdlib = config.Get("stdlib").Str()
+		if target != self.target or stdlib != self.stdlib { self.checks = new(map[string]Checked) }
+		self.target = target; self.stdlib = stdlib; self.settings = config.Get("shape")
+	}
+	fn dispatch(request:json.JsonValue) bool
+	{
+		id = request.Get("id"); method = request.Get("method").Str(); p = request.Get("params")
+		if request.Get("jsonrpc").Str() != "2.0" or method == "" { fail(id, -32600, "Invalid request"); ret true }
+		if method == "exit" { ret false }
+		if method == "initialize" and !self.ready
+		{
+			self.addFolders(p.Get("workspaceFolders"))
+			root = filePath(p.Get("rootUri").Str())
+			if len(self.folders) == 0 and root != "" { self.folders[root] = true }
+			self.configure(p.Get("initializationOptions"))
+			self.ready = true
+			reply(id, entry("capabilities", capabilities())); ret true
+		}
+		if !self.ready or self.shutdown
+		{
+			if !id.IsNull() { fail(id, -32002, "Server is not running") }
+			ret true
+		}
+		if method == "shutdown" { self.shutdown = true; reply(id, json.NewNull()); ret true }
+		td = p.Get("textDocument"); uri = td.Get("uri").Str(); path = self.documentPath(uri, method == "textDocument/didOpen")
+		if id.IsNull()
+		{
+			match method
+			{
+				case "initialized": { for dir, _ = self.folders { append(self.indexDirs, dir) }; ret true }
+				case "workspace/didChangeWorkspaceFolders": { self.foldersChanged(p.Get("event")); self.checks = new(map[string]Checked) }
+				case "workspace/didChangeConfiguration": self.configure(p.Get("settings").Get("meh"))
+				case "workspace/didChangeWatchedFiles":
+				{
+					for change = p.Get("changes").arr
+					{
+						file = filePath(change.Get("uri").Str()); _, open = self.open[file]
+						if os.Base(file) == "meh.mod" or os.Base(file) == "meh.lock" { self.checks = new(map[string]Checked) }
+						if !open { delete(self.docs, file); self.invalidate(file) }
+					}
+				}
+				case "textDocument/didOpen":
+				{
+					if path == "" { ret true }
+					d = new Document(path, uri, td.Get("text").Str(), td.Get("version"))
+					self.docs[path] = d; self.open[path] = d.source; self.invalidate(path)
+				}
+				case "textDocument/didChange":
+				{
+					d = self.docs[path]; version = td.Get("version")
+					if d == nil or d.version.IsNull() or version.Num() <= d.version.Num() { ret true }
+					updated = d.change(p.Get("contentChanges"), version)
+					if updated == nil { ret true }
+					self.docs[path] = updated; self.open[path] = updated.source; self.invalidate(path)
+				}
+				case "textDocument/didClose": { delete(self.docs, path); delete(self.open, path); delete(self.aliases, uri); self.invalidate(path) }
+				default: ret true
+			}
+			self.dirty = true; ret true
+		}
+		if self.inbox.cancelled(id) { fail(id, -32800, "Request cancelled"); ret true }
+		self.requestID = id
+		value, message = self.query(method, path, p)
+		self.requestID = nil
+		if !self.inbox.takeAvailable() { exit(1) }
+		if self.inbox.cancelled(id) { fail(id, -32800, "Request cancelled"); ret true }
+		if self.inbox.changed() { fail(id, -32801, "Document changed during request"); ret true }
+		if message == "Unknown method" { fail(id, -32601, message) }
+		else if message != "" { fail(id, -32803, message) }
+		else { reply(id, value) }
+		ret true
+	}
+}

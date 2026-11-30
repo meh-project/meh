@@ -1,0 +1,149 @@
+@mod mehlange
+@inc mehc
+@inc json
+@inc os
+@inc strings
+@inc syntax
+@inc text
+
+class RenameFile
+{
+	doc:Document
+	checked:Checked
+	tokens:[]text.Token
+
+	fn shifted(offset:int64, delta:int64) int64
+	{
+		result = offset
+		for t = self.tokens { if t.offset >= offset { break }; result += delta }
+		ret result
+	}
+}
+
+extend class Server
+{
+	fn writable(path:string) bool
+	{
+		inFolder = false
+		for dir, _ = self.folders { if strings.HasPrefix(path, strings.TrimSuffix(dir, "/") + "/") { inFolder = true; break } }
+		_, opened = self.open[path]
+		if !inFolder and !(len(self.folders) == 0 and opened) { ret false }
+		info, e = os.Lstat(path)
+		if e != nil { ret opened }
+		ret info.IsRegular() and (info.Mode & 0o222) != 0
+	}
+
+	fn references(method:string, source:Document, idx:int64, symbol:Symbol, params:json.JsonValue) json.JsonValue, string
+	{
+		renaming = method == "textDocument/rename" or method == "textDocument/prepareRename"
+		replacement = params.Get("newName").Str()
+		if renaming and !self.writable(symbol.path) { ret json.NewNull(), "The declaration is read-only or outside the workspace" }
+		if renaming and symbol.kind == 2 { ret json.NewNull(), "Renaming a module also requires changes to import paths" }
+		if method == "textDocument/rename"
+		{
+			lexed = syntax.Lex(replacement)
+			if len(lexed) != 2 or lexed[0].kind != syntax.Tok.Identifier or lexed[0].text != replacement or replacement == "_" { ret json.NewNull(), "The new name must be one Meh identifier" }
+		}
+		out = json.NewArray()
+		files = [source.path]
+		if method != "textDocument/documentHighlight" and symbol.scopeStart == 0
+		{
+			files = self.paths()
+			if renaming and self.scanError != "" { ret json.NewNull(), self.scanError }
+		}
+		active = new(map[string]bool)
+		for path = mehc.EditorFiles(files, self.target) { active[path] = true }
+		affected = new(map[string]RenameFile)
+		for path = files
+		{
+			if self.interrupted() { ret json.NewNull(), "Request superseded" }
+			doc = self.document(path)
+			if doc == nil { if renaming { ret json.NewNull(), "Cannot read " + path }; continue }
+			self.parsed(doc)
+			candidate = false
+			for t = doc.tokens { if t.kind == syntax.Tok.Identifier and (t.text == symbol.token.text or t.text == replacement) { candidate = true; break } }
+			if !candidate { continue }
+			if !active[path]
+			{
+				if renaming { ret json.NewNull(), "Cannot check target variant " + path }
+				continue
+			}
+			checked = self.check(doc)
+			if renaming and symbol.kind == 6 and checked.interfaces[symbol.token.text] { ret json.NewNull(), "Ambiguous relationship between an interface method and its implementations" }
+			if renaming and !checked.valid { ret json.NewNull(), "Cannot verify bindings in " + path }
+			file = new RenameFile; file.doc = doc; file.checked = checked; file.tokens = new([]text.Token)
+			for t = doc.tokens
+			{
+				if t.kind != syntax.Tok.Identifier or t.text != symbol.token.text { continue }
+				decl = checked.uses[path + "#" + t.offset.str()]
+				if decl == nil
+				{
+					if renaming { ret json.NewNull(), "Unresolved use of " + t.text + " in " + path }
+					continue
+				}
+				if decl.identity() != symbol.identity() { continue }
+				if renaming and !self.writable(path) { ret json.NewNull(), "A reference is read-only in " + path }
+				append(file.tokens, t)
+				if method == "textDocument/documentHighlight" { out.Append(entry("range", doc.tokenRange(t))) }
+				if method == "textDocument/references"
+				{
+					if !params.Get("context").Get("includeDeclaration").Bool() and path == symbol.path and t.offset == symbol.token.offset { continue }
+					loc = entry("uri", json.NewString(doc.uri)); loc.Set("range", doc.tokenRange(t)); out.Append(loc)
+				}
+			}
+			affected[path] = file
+		}
+		if !renaming { ret out, "" }
+		if method == "textDocument/prepareRename" { ret source.tokenRange(source.tokens[idx]), "" }
+		trial = new Server
+		trial.target = self.target; trial.stdlib = self.stdlib
+		for path, buffer = self.open { trial.open[path] = buffer }
+		for path, file = affected
+		{
+			if len(file.tokens) == 0 { continue }
+			pieces = new([]string); pos = 0; edits = json.NewArray()
+			for t = file.tokens
+			{
+				append(pieces, str(file.doc.data, pos, t.offset - pos)); append(pieces, replacement)
+				pos = t.offset + len(t.text)
+				edit = entry("range", file.doc.tokenRange(t)); edit.Set("newText", json.NewString(replacement)); edits.Append(edit)
+			}
+			append(pieces, str(file.doc.data, pos, len(file.doc.data) - pos))
+			value = strings.Join(pieces, "")
+			trial.open[path] = value
+			trial.docs[path] = new Document(path, file.doc.uri, value, file.doc.version)
+			out.Append(documentEdits(file.doc, edits))
+		}
+		delta = len(replacement) - len(symbol.token.text)
+		for path, file = affected
+		{
+			if self.interrupted() { ret json.NewNull(), "Request superseded" }
+			if trial.docs[path] == nil { trial.docs[path] = file.doc }
+			checked = trial.check(trial.docs[path])
+			if !checked.valid { ret json.NewNull(), "Rename would introduce a collision or a compiler error in " + path }
+			for t = file.doc.tokens
+			{
+				if t.kind != syntax.Tok.Identifier { continue }
+				before = file.checked.uses[path + "#" + t.offset.str()]
+				after = checked.uses[path + "#" + file.shifted(t.offset, delta).str()]
+				if before == nil and after == nil { continue }
+				if before == nil or after == nil or before.path != after.path { ret json.NewNull(), "Rename changes binding in " + path }
+				expected = before.token.offset
+				declFile = affected[before.path]
+				if declFile != nil { expected = declFile.shifted(expected, delta) }
+				if after.token.offset != expected { ret json.NewNull(), "Rename shadows another binding in " + path }
+			}
+		}
+		for path, file = affected
+		{
+			if !file.doc.version.IsNull() { continue }
+			current, e = os.Readfile(path)
+			if e != nil or current != file.doc.source
+			{
+				delete(self.docs, path); self.invalidate(path)
+				ret json.NewNull(), "Source changed on disk during rename: " + path
+			}
+		}
+		ret entry("documentChanges", out), ""
+	}
+}

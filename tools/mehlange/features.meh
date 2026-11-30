@@ -1,0 +1,313 @@
+@mod mehlange
+@inc mehc
+@inc mehc/shape
+@inc json
+@inc os
+@inc strings
+@inc syntax
+@inc text
+
+fn tokenAt(tokens:[]text.Token, offset:int64) int64
+{
+	lo = 0; hi = len(tokens)
+	for lo < hi
+	{
+		mid = (lo + hi) / 2
+		if tokens[mid].offset <= offset { lo = mid + 1 } else { hi = mid }
+	}
+	ret lo - 1
+}
+
+fn symbolAt(c:Checked, d:Document, idx:int64) Symbol
+{
+	if idx < 0 or idx >= len(d.tokens) { ret nil }
+	ret c.uses[d.path + "#" + d.tokens[idx].offset.str()]
+}
+
+fn listOf(item:json.JsonValue) json.JsonValue
+{
+	list = json.NewArray(); list.Append(item); ret list
+}
+
+fn moduleOf(d:Document) string
+{
+	for item = d.items { if item.kind == syntax.N.Directive and item.text == "mod" { ret item.text2 } }
+	ret "main"
+}
+
+fn outline(d:Document, nodes:[]syntax.Node, method:string, filter:string, out:json.JsonValue)
+{
+	for n = nodes
+	{
+		first = n.line - 1; last = n.endLine - 1
+		if n.identifier != nil and first < 0 { first = n.identifier.line - 1 }
+		if last < first { last = first }
+		if last >= len(d.lines) { last = len(d.lines) - 1 }
+		if first >= 0 and method == "textDocument/foldingRange" and last > first
+		{
+			item = entry("startLine", number(first)); item.Set("endLine", number(last)); out.Append(item)
+		}
+		kind = symbolKind(n); children = out
+		if kind > 0 and n.identifier != nil and method != "textDocument/foldingRange"
+		{
+			name = n.identifier.text; token = d.tokenRange(n.identifier)
+			item = entry("name", json.NewString(name)); item.Set("kind", number(kind))
+			if method == "workspace/symbol"
+			{
+				loc = entry("uri", json.NewString(d.uri)); loc.Set("range", token); item.Set("location", loc)
+				if strings.Contains(strings.ToLower(name), filter) { out.Append(item) }
+			}
+			else
+			{
+				end = token.Get("end")
+				if last + 1 < len(d.lines) { end = position(last + 1, 0) } else { end = d.at(len(d.data)) }
+				item.Set("range", span(position(first, 0), end)); item.Set("selectionRange", token)
+				children = json.NewArray(); item.Set("children", children); out.Append(item)
+			}
+		}
+		for group = [n.parts, n.extra, n.more, n.tail] { outline(d, group, method, filter, children) }
+	}
+}
+
+extend class Server
+{
+	fn format(d:Document) json.JsonValue, string
+	{
+		self.parsed(d)
+		siblings = new([]syntax.Node); owner = moduleOf(d)
+		if owner != "main"
+		{
+			for file = self.directorySources(os.Dir(d.path))
+			{
+				if file == d.path { continue }
+				doc = self.document(file)
+				if doc == nil { continue }
+				self.parsed(doc); mod = moduleOf(doc)
+				if mod == owner or mod == "main" { for n = doc.items { append(siblings, n) } }
+			}
+		}
+		value, err = shape.FormatBuffer(d.source, siblings, !self.settings.Get("formatOnly").Bool(), self.settings.Get("fixCaseTypos").Bool(), self.settings.Get("paranoid").Bool())
+		if err != nil { ret json.NewNull(), err.str() }
+		edits = json.NewArray()
+		if value != d.source
+		{
+			edit = entry("range", span(position(0, 0), d.at(len(d.data))))
+			edit.Set("newText", json.NewString(value)); edits.Append(edit)
+		}
+		ret edits, ""
+	}
+
+	fn query(method:string, path:string, p:json.JsonValue) json.JsonValue, string
+	{
+		out = json.NewArray()
+		if method == "meh/indexStats"
+		{
+			stats = entry("parses", number(self.parseCount)); stats.Set("checks", number(self.checkCount))
+			stats.Set("analysisMs", number(self.analysisTime / 1000000)); stats.Set("lintMs", number(self.lintTime / 1000000))
+			stats.Set("indexMs", number(self.indexTime / 1000000)); ret stats, ""
+		}
+		if method == "workspace/symbol" or method == "meh/formatWorkspace"
+		{
+			for file = self.paths()
+			{
+				if self.interrupted() { ret json.NewNull(), "Request superseded" }
+				d = self.document(file)
+				if d == nil { continue }
+				self.parsed(d)
+				if method == "workspace/symbol" { outline(d, d.items, method, strings.ToLower(p.Get("query").Str()), out); continue }
+				edits, message = self.format(d)
+				if message != "" { ret json.NewNull(), file + ": " + message }
+				if edits.Len() > 0 { out.Append(documentEdits(d, edits)) }
+			}
+			if method == "meh/formatWorkspace" { ret entry("documentChanges", out), "" }
+			ret out, ""
+		}
+		if !strings.HasPrefix(method, "textDocument/") { ret json.NewNull(), "Unknown method" }
+		d = self.document(path)
+		if d == nil { ret json.NewNull(), "Document is unavailable" }
+		self.parsed(d)
+		if method == "textDocument/formatting" { ret self.format(d) }
+		if method == "textDocument/documentSymbol" or method == "textDocument/foldingRange"
+		{
+			outline(d, d.items, method, "", out); ret out, ""
+		}
+		if method == "textDocument/codeAction" { ret self.quickFixes(d, p), "" }
+		offset = d.offset(p.Get("position")); idx = tokenAt(d.tokens, offset)
+		c = self.check(d)
+		if method == "textDocument/completion" or method == "textDocument/signatureHelp" { ret self.assist(method, d, self.assistCheck(d, c, idx, offset), idx, offset), "" }
+		s = symbolAt(c, d, idx)
+		if s == nil and idx >= 0 and offset == d.tokens[idx].offset { s = symbolAt(c, d, idx - 1); idx -= 1 }
+		if idx >= 0 and offset > d.tokens[idx].offset + len(d.tokens[idx].text) { s = nil }
+		if s == nil
+		{
+			if method == "textDocument/rename" or method == "textDocument/prepareRename" { ret json.NewNull(), "No resolved declaration at this position" }
+			ret json.NewNull(), ""
+		}
+		if method == "textDocument/hover"
+		{
+			value = entry("kind", json.NewString("plaintext"))
+			label = s.label
+			if s.doc != "" { label += "\n\n" + s.doc }
+			value.Set("value", json.NewString(label))
+			ret entry("contents", value), ""
+		}
+		if method == "textDocument/definition"
+		{
+			decl = self.document(s.path)
+			if decl == nil { ret json.NewNull(), "Declaration source is unavailable" }
+			loc = entry("uri", json.NewString(decl.uri)); loc.Set("range", decl.tokenRange(s.token)); ret loc, ""
+		}
+		if method == "textDocument/documentHighlight" or method == "textDocument/references" or method == "textDocument/rename" or method == "textDocument/prepareRename"
+		{ ret self.references(method, d, idx, s, p) }
+		ret json.NewNull(), "Unknown method"
+	}
+
+	// Repair just the unfinished expression for interactive queries. The
+	// cursor prefix retains its original byte offsets. Diagnostics and edits
+	// always use the unmodified document.
+	fn assistCheck(d:Document, c:Checked, idx:int64, offset:int64) Checked
+	{
+		if len(d.diagnostics) == 0 or offset < 0 { ret c }
+		found = c.assistance[offset]
+		if found != nil { ret found }
+		previous = idx
+		for previous >= 0 and d.tokens[previous].offset >= offset { previous -= 1 }
+		insert = ""
+		if previous >= 0 and d.tokens[previous].text == "." { insert = "EditorMember()" }
+		else { insert = "0" }
+		prefix = str(d.data, 0, offset)
+		suffix = str(d.data, offset, len(d.data) - offset)
+		parens = 0; braces = 0
+		for token = d.tokens
+		{
+			if token.text == "(" { parens += 1 }; if token.text == ")" { parens -= 1 }
+			if token.text == "{" { braces += 1 }; if token.text == "}" { braces -= 1 }
+		}
+		for parens > 0 { insert += ")"; parens -= 1 }
+		for braces > 0 { suffix += "}"; braces -= 1 }
+		view = new Server
+		view.target = self.target; view.stdlib = self.stdlib
+		for file, text = self.open { view.open[file] = text }
+		repaired = new Document(d.path, d.uri, prefix + insert + suffix, d.version)
+		view.docs[d.path] = repaired; view.open[d.path] = repaired.source
+		fresh = view.check(repaired)
+		self.parseCount += view.parseCount; self.checkCount += view.checkCount
+		c.assistance[offset] = fresh
+		ret fresh
+	}
+
+	fn assist(method:string, d:Document, c:Checked, idx:int64, offset:int64) json.JsonValue
+	{
+		out = json.NewArray(); seen = new(map[string]bool)
+		for idx >= 0 and d.tokens[idx].offset >= offset { idx -= 1 }
+		if method == "textDocument/signatureHelp"
+		{
+			depth = 0; active = 0
+			for idx >= 0
+			{
+				t = d.tokens[idx].text
+				if t == ")" { depth += 1 }
+				if t == "(" { if depth == 0 { break }; depth -= 1 }
+				if t == "," and depth == 0 { active += 1 }
+				idx -= 1
+			}
+			if idx <= 0 { ret json.NewNull() }
+			s = symbolAt(c, d, idx - 1)
+			if s == nil
+			{
+				owner = moduleOf(d)
+				if idx >= 3 and d.tokens[idx - 2].text == "." { owner = d.tokens[idx - 3].text }
+				for candidate = c.decls
+				{
+					if candidate.owner == owner and candidate.kind == 12 and candidate.token.text == d.tokens[idx - 1].text { s = candidate; break }
+				}
+			}
+			if s == nil { ret json.NewNull() }
+			sig = entry("label", json.NewString(s.label)); params = json.NewArray()
+			for name = s.parameters { params.Append(entry("label", json.NewString(name))) }
+			sig.Set("parameters", params); result = entry("signatures", listOf(sig))
+			result.Set("activeSignature", number(0)); result.Set("activeParameter", number(active)); ret result
+		}
+		if idx >= 0 and d.tokens[idx].kind == syntax.Tok.Identifier and offset <= d.tokens[idx].offset + len(d.tokens[idx].text) { idx -= 1 }
+		qualified = idx > 0 and d.tokens[idx].text == "."
+		qualifier = ""; receiver = ""
+		if qualified
+		{
+			qualifier = d.tokens[idx - 1].text
+			local = symbolAt(c, d, idx - 1)
+			if local != nil { receiver = strings.TrimPrefix(local.typ, "struct ") }
+		}
+		line = int(d.at(offset).Get("line").Num()) + 1
+		owner = moduleOf(d)
+		for s = c.decls
+		{
+			name = s.token.text
+			if seen[name] { continue }
+			if qualified
+			{
+				if receiver != "" { if s.receiver != receiver or s.scopeStart != 0 { continue } }
+				else if s.owner != qualifier or s.scopeStart != 0 or s.receiver != "" or (name[0] >= 97 and name[0] <= 122) { continue }
+			}
+			else
+			{
+				if s.kind != 2 and s.owner != owner and s.owner != "runtime" { continue }
+				if s.receiver != "" and s.scopeStart == 0 { continue }
+				if s.scopeStart != 0 and (s.path != d.path or s.scopeStart > line or s.scopeEnd < line or s.token.offset > offset) { continue }
+			}
+			seen[name] = true
+			item = entry("label", json.NewString(name)); item.Set("detail", json.NewString(s.label))
+			out.Append(item)
+		}
+		ret out
+	}
+
+	fn quickFixes(d:Document, params:json.JsonValue) json.JsonValue
+	{
+		out = json.NewArray()
+		for diag = params.Get("context").Get("diagnostics").arr
+		{
+			rule = diag.Get("code").Str()
+			if rule != "unused-import" and rule != "match-chain" { continue }
+			line = int(diag.Get("range").Get("start").Get("line").Num())
+			if line < 0 or line >= len(d.lines) { continue }
+			current = false
+			for finding = self.check(d).diagnostics
+			{
+				if finding.file == d.path and finding.line == line + 1 and finding.message == "[" + rule + "] " + diag.Get("message").Str() { current = true; break }
+			}
+			if !current { continue }
+			if rule == "match-chain"
+			{
+				start, end, replacement = shape.MatchChainEdit(d.source, d.tokens, line + 1)
+				if start < 0 { continue }
+				trial = new Server
+				trial.target = self.target; trial.stdlib = self.stdlib
+				for path, source = self.open { trial.open[path] = source }
+				src = str(d.data, 0, start) + replacement + str(d.data, end, len(d.data) - end)
+				updated = new Document(d.path, d.uri, src, d.version)
+				trial.docs[d.path] = updated; trial.open[d.path] = src
+				if !trial.check(updated).valid { continue }
+				edit = entry("range", span(d.at(start), d.at(end))); edit.Set("newText", json.NewString(replacement))
+				action = entry("title", json.NewString("Replace if chain with match"))
+				action.Set("kind", json.NewString("quickfix")); action.Set("isPreferred", json.NewBool(true))
+				action.Set("diagnostics", listOf(diag))
+				action.Set("edit", entry("documentChanges", listOf(documentEdits(d, listOf(edit)))))
+				out.Append(action); continue
+			}
+			start = d.lines[line]; end = len(d.data)
+			if line + 1 < len(d.lines) { end = d.lines[line + 1] }
+			directive = strings.Trim(str(d.data, start, end - start))
+			if !strings.HasPrefix(directive, "@inc ") or diag.Get("message").Str() != "No references to imported module '" + strings.TrimPrefix(directive, "@inc ") + "'" { continue }
+			edit = entry("range", span(d.at(start), d.at(end))); edit.Set("newText", json.NewString(""))
+			action = entry("title", json.NewString("Remove " + directive)); action.Set("kind", json.NewString("quickfix"))
+			action.Set("edit", entry("documentChanges", listOf(documentEdits(d, listOf(edit))))); out.Append(action)
+		}
+		ret out
+	}
+}
+
+fn documentEdits(d:Document, edits:json.JsonValue) json.JsonValue
+{
+	td = entry("uri", json.NewString(d.uri)); td.Set("version", d.version)
+	result = entry("textDocument", td); result.Set("edits", edits); ret result
+}
