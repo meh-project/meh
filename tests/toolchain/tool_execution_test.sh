@@ -20,7 +20,7 @@ cp "$root/tests/toolchain/fixtures/tool_execution.meh" "$work/unit/main.meh"
 cp "$root/tests/toolchain/fixtures/tool_dependency_inputs.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_delegation_inputs.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_loader_environment.meh" "$work/unit/"
-cp "$root/mehc/build_tool_inputs.meh" "$root/mehc/build_hash.meh" "$root/mehc/tool_execution.meh" "$root/mehc/tool_code_identity.meh" "$root/mehc/tool_history_darwin_arm64.meh" "$work/unit/"
+cp "$root/mehc/build_tool_inputs.meh" "$root/mehc/build_hash.meh" "$root/mehc/tool_execution_common.meh" "$root/mehc/tool_code_identity.meh" "$root/mehc/tool_history_darwin_arm64.meh" "$work/unit/"
 cp "$root/mehc/build_digest_linux.meh" "$work/unit/digest.meh"
 cp "$root/mehc/tool_image_dependencies.meh" "$root/mehc/tool_dependencies_darwin_arm64.meh" \
 	"$root/mehc/tool_snapshot_darwin_arm64.meh" "$root/mehc/build_cache_record.meh" "$work/unit/"
