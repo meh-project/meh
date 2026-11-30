@@ -72,6 +72,18 @@ printf '@mod mehc\nfn GroupValue() int64 { ret RootValue() }\n' >"$tmp/grouped/m
 	exit 1
 }
 
+mkdir "$tmp/siblings"
+printf '@mod first\nfn Value() int64 { ret 1 }\n' >"$tmp/siblings/main.meh"
+for module in second first; do
+	printf '@mod %s\nfn Broken(\n' "$module" >"$tmp/siblings/broken.meh"
+	if "$compiler" check --stdlib "$stdlib" "$tmp/siblings/main.meh" >"$tmp/siblings.log" 2>&1; then
+		test "$module" = second
+	else
+		test "$module" = first
+		grep -Fq 'broken.meh:' "$tmp/siblings.log"
+	fi
+done
+
 if lint --target invalid "$tmp/clean" 2>/dev/null; then exit 1; fi
 if lint "$tmp/missing.meh" 2>/dev/null; then exit 1; fi
 printf 'fn Broken() int64 { ret false }\n' >"$tmp/broken.meh"
