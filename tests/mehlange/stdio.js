@@ -105,6 +105,14 @@ async function main() {
 	await result("meh/indexStats", {});
 	assert.ok(protocolErrors.includes(-32700));
 	open("lib/other.meh", "@mod lib\nfn Taken(x:int64) int64 { ret x }\n");
+	const tuple = "fn pair() int64, int64 { ret 1, 2 }\nfn sum() int64 { left, right = pair(); ret left + right }\n";
+	open("locals/tuple.meh", tuple);
+	const tupleLine = tuple.split("\n")[1], rightUse = at("locals/tuple.meh", 1, tupleLine.lastIndexOf("right") + 1);
+	const localDef = await result("textDocument/definition", rightUse);
+	assert.deepEqual(localDef.range.start, {line:1, character:tupleLine.indexOf("right")});
+	const localRename = await result("textDocument/rename", {...rightUse,newName:"second"});
+	assert.deepEqual(localRename.documentChanges[0].edits.map(e => e.range.start.character), [tupleLine.indexOf("right"), tupleLine.lastIndexOf("right")]);
+	send("textDocument/didClose", {textDocument:{uri:uri("locals/tuple.meh")}});
 	const collision = await request("textDocument/rename", {...call, newName:"Taken"});
 	assert.match(collision.error.message, /collision|binding/); assert.equal(collision.result, undefined);
 	fs.writeFileSync(path.join(folder, "lib/arch_windows_x86_64.meh"), "@mod lib\nfn Alias() int64 { ret Get(1) }\n");
