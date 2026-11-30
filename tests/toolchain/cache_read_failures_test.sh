@@ -17,22 +17,22 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/cache_read_failures/main.meh" "$tmp/unit/main.meh"
-cp "$root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
-cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
-sed 's/^fn readBuildCacheRecord(/fn actualReadBuildCacheRecord(/' "$root/mehc/build_cache_record.meh" > "$tmp/unit/record.meh"
+cp "$root/mehc/build/cache/build_hash.meh" "$tmp/unit/hash.meh"
+cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
+sed 's/^fn readBuildCacheRecord(/fn actualReadBuildCacheRecord(/' "$root/mehc/build/cache/build_cache_record.meh" > "$tmp/unit/record.meh"
 {
 	printf '@mod mehc\n@inc os\n@inc strings\n@inc binary\n@inc crypto\n@inc io\n'
 	for name in buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity publishOwnedBuildCache; do
-		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_cache.meh" | sed -e 's/= os.Readfile(/= proofReadfile(/' -e 's/targetimage.ArtifactMatchesTarget(/artifactMatchesTarget(/g' -e 's/targetimage.LinkedImageMatchesTarget(/linkedImageMatchesTarget(/g'
+		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build/cache/build_cache.meh" | sed -e 's/= os.Readfile(/= proofReadfile(/' -e 's/targetimage.ArtifactMatchesTarget(/artifactMatchesTarget(/g' -e 's/targetimage.LinkedImageMatchesTarget(/linkedImageMatchesTarget(/g'
 	done
-	sed -n '/^fn libraryHeaderPath(/,/^}/p; /^fn libraryHeaderConflicts(/,/^}/p' "$root/mehc/build_output_paths.meh"
-	sed -n '/^fn stemName(/,/^}/p; /^fn canonicalPath(/,/^}/p; /^fn isAppleHost(/,/^}/p; /^fn isAppleTarget(/,/^}/p' "$root/mehc/build_tools.meh"
-	sed -n '/^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/windows_amd64_target.meh"
+	sed -n '/^fn libraryHeaderPath(/,/^}/p; /^fn libraryHeaderConflicts(/,/^}/p' "$root/mehc/build/publication/build_output_paths.meh"
+	sed -n '/^fn stemName(/,/^}/p; /^fn canonicalPath(/,/^}/p; /^fn isAppleHost(/,/^}/p; /^fn isAppleTarget(/,/^}/p' "$root/mehc/build/driver/build_tools.meh"
+	sed -n '/^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/platform/link/windows_amd64_target.meh"
 	printf 'fn RecordingBuild() bool { ret false }\nfn RecordDecision(_:string, _:string, _:string, _:string) {}\n'
-	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh" | sed 's/= os.Open(/= proofOpen(/'
+	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh" | sed 's/= os.Open(/= proofOpen(/'
 } > "$tmp/unit/actual.meh"
 sed -e 's/^@mod compiler$/@mod mehc/' -e 's/os.Readfile(/proofReadfile(/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/inputs.meh"
-{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$root/mehc/build_cache_inputs.meh"; } > "$tmp/unit/key.meh"
+{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$root/mehc/build/cache/build_cache_inputs.meh"; } > "$tmp/unit/key.meh"
 sh "$root/tests/toolchain/cache_publication_fixture.sh" "$root" "$tmp/unit" ordinary
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/source.sha256"

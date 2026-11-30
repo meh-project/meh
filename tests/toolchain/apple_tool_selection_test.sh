@@ -14,13 +14,13 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$tmp/unit/main.meh"
-{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeHostedAMD64Tools(/,/^}/p; /^fn nativeHostedARM64Tools(/,/^}/p; /^fn nativeELFDriverProvidesTarget(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn amd64HostedTarget(/,/^}/p' "$root/mehc/amd64_hosted_executable.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; sed -n '/^fn stripTool(/,/^}/p; /^fn nativeAssemblyArguments(/,/^}/p' "$root/mehc/darwin_utilities.meh"; } > "$tmp/unit/selection.meh"
+{ printf '@mod mehc\n@inc strings\n'; sed -n '/^fn requiredExecutable(/,/^}/p; /^fn nativeHostedAMD64Tools(/,/^}/p; /^fn nativeHostedARM64Tools(/,/^}/p; /^fn nativeELFDriverProvidesTarget(/,/^}/p; /^fn nativeCompiler(/,/^}/p; /^fn resolveAppleCompilerLauncher(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; sed -n '/^fn amd64HostedTarget(/,/^}/p' "$root/mehc/amd64/object/amd64_hosted_executable.meh"; sed -n '/^fn requiredLlvmTool(/,/^}/p; /^fn targetLinkerName(/,/^}/p; /^fn requiredLinker(/,/^}/p; /^fn knownDarwinLinker(/,/^}/p; /^fn resolveAppleLinkerLauncher(/,/^}/p; /^fn resolveAppleToolLauncher(/,/^}/p' "$root/mehc/tooling/toolchain/llvm_tools.meh" | sed 's/appletools.Tool(/fixtureAppleTool(/'; sed -n '/^fn stripTool(/,/^}/p; /^fn nativeAssemblyArguments(/,/^}/p' "$root/mehc/platform/link/darwin_utilities.meh"; } > "$tmp/unit/selection.meh"
 # Rebase production OS dependencies onto the controlled launcher stubs.
 sed -i '' 's/os\.//g' "$tmp/unit/selection.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
-shasum -a 256 "$0" "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$root/mehc/build_tool_inputs.meh" "$root/mehc/native_tools.meh" "$root/mehc/llvm_tools.meh" "$root/mehc/darwin_utilities.meh" > "$tmp/repository.sha256"
+shasum -a 256 "$0" "$root/tests/toolchain/fixtures/apple_tool_selection_unit.meh" "$root/mehc/build/driver/build_tool_inputs.meh" "$root/mehc/tooling/toolchain/native_tools.meh" "$root/mehc/tooling/toolchain/llvm_tools.meh" "$root/mehc/platform/link/darwin_utilities.meh" > "$tmp/repository.sha256"
 limit=$(command -v gtimeout || command -v timeout)
 unset MEH_LEAK
 MEH_BACKEND= MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/test" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }

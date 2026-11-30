@@ -135,9 +135,9 @@ fn targets() { p = mehk.Project("local/library")
         assert "runtime operations" in output and "IR-only" in output, output
 
     # Compile the actual comparison helpers, with a development compiler identity.
-    manifest = (root / "mehc/module_manifest.meh").read_text()
+    manifest = (root / "mehc/build/modules/module_manifest.meh").read_text()
     manifest = manifest[manifest.index("fn moduleVersionNumber"):manifest.index("fn parseModuleManifest")]
-    resolver = (root / "mehc/module_resolver.meh").read_text()
+    resolver = (root / "mehc/build/modules/module_resolver.meh").read_text()
     resolver = resolver[resolver.index("fn moduleConstraintMatches"):resolver.index("fn moduleSatisfies")]
     types = (root / "mehc/compiler/a_types.meh").read_text()
     sort = types[types.index("fn SortStrings"):types.index("// validUtf8")]

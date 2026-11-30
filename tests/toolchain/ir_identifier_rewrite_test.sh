@@ -20,7 +20,7 @@ awk '
 	/^fn internaliseLlvmDefinitions\(/ { copying=0 }
 	copying { print }
 	END { if (found != 2) exit 1 }
-' "$root/mehc/ir_anonymise.meh" >> "$tmp/unit/rewrite.meh"
+' "$root/mehc/build/driver/ir_anonymise.meh" >> "$tmp/unit/rewrite.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
 for backend in '' llvm; do
 	name=${backend:-direct}

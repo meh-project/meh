@@ -4,6 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?fresh compiler path required}
 stdlib=${2:-"$root/stdlib"}
 source_root=${3:-"$root"}
+. "$root/tests/toolchain/compiler_fixture_source.sh"
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 test_tmp=${TMPDIR:-"$root/.bench-work"}
 mkdir -p "$test_tmp"
@@ -12,9 +13,9 @@ cleanup() { status=$?; if [ "$status" = 0 ] && [ "${MEH_KEEP_TEST_ARTIFACTS:-}" 
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 printf '@inc os\n' > "$tmp/main.meh"
-sed '/^@mod /d' "$source_root/mehc/build_hash.meh" >> "$tmp/main.meh"
-if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then sed '/^@mod /d; /^@inc crypto$/d' "$source_root/mehc/build_digest_linux.meh" >> "$tmp/main.meh"; fi
-awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh" >> "$tmp/main.meh"
+sed '/^@mod /d' "$(compiler_fixture_source "$source_root" build/cache/build_hash.meh)" >> "$tmp/main.meh"
+if [ -f "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" ]; then sed '/^@mod /d; /^@inc crypto$/d' "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" >> "$tmp/main.meh"; fi
+awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$(compiler_fixture_source "$source_root" tooling/toolchain/native_tools.meh)" >> "$tmp/main.meh"
 cat >> "$tmp/main.meh" <<'MEH'
 fn referenceHash(seed:int64, data:[]byte) int64
 {
@@ -80,9 +81,9 @@ end
 RUBY_REF
 mkdir "$tmp/io" "$tmp/io-data"
 cp "$root/tests/toolchain/fixtures/executable_identity_io/main.meh" "$tmp/io/main.meh"
-cp "$source_root/mehc/build_hash.meh" "$tmp/io/build_hash.meh"
-if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/io/digest.meh"; fi
-{ printf '@mod mehc\n'; awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$source_root/mehc/native_tools.meh"; } | sed 's/os.Open(/Open(/' > "$tmp/io/hash.meh"
+cp "$(compiler_fixture_source "$source_root" build/cache/build_hash.meh)" "$tmp/io/build_hash.meh"
+if [ -f "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" ]; then cp "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" "$tmp/io/digest.meh"; fi
+{ printf '@mod mehc\n'; awk '/^fn executableContentHash\(/{copy=1} copy{print} copy && /^}$/{exit}' "$(compiler_fixture_source "$source_root" tooling/toolchain/native_tools.meh)"; } | sed 's/os.Open(/Open(/' > "$tmp/io/hash.meh"
 find "$tmp/io" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$tmp/main.meh" "$compiler" >> "$tmp/frozen.sha256"
 shasum -a 256 "$tmp"/binary-* >> "$tmp/frozen.sha256"

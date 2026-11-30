@@ -16,14 +16,14 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/arm64_runtime_policy_depth.meh" "$tmp/unit/unit.meh"
 printf '@mod mehc\n' > "$tmp/unit/actual.meh"
 for function in arm64NodeDepth arm64NodeDepthValue; do
-	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_backend_locals.meh" >> "$tmp/unit/actual.meh"
+	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64/lowering/statements/arm64_backend_locals.meh" >> "$tmp/unit/actual.meh"
 done
-sed -n '/^fn arm64ConstantKey(/,/^}/p' "$root/mehc/arm64_backend_symbols.meh" >> "$tmp/unit/actual.meh"
+sed -n '/^fn arm64ConstantKey(/,/^}/p' "$root/mehc/arm64/lowering/statements/arm64_backend_symbols.meh" >> "$tmp/unit/actual.meh"
 for function in arm64ConstantBool arm64ConstantFalseLoop arm64ConstantNatural arm64ConstantBoolValue; do
-	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_constant_branches.meh" >> "$tmp/unit/actual.meh"
+	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64/lowering/expressions/arm64_constant_branches.meh" >> "$tmp/unit/actual.meh"
 done
 for function in arm64StatementKey arm64UseStatementScope; do
-	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64_statement_bindings.meh" >> "$tmp/unit/actual.meh"
+	sed -n "/^fn $function(/,/^}/p" "$root/mehc/arm64/lowering/statements/arm64_statement_bindings.meh" >> "$tmp/unit/actual.meh"
 done
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
 for backend in ${MEH_DEPTH_BACKENDS:-native}; do

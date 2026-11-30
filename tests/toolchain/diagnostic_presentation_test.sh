@@ -6,6 +6,19 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-diagnostics.XXXXXX")
 trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$tmp"; else printf "Test artefacts: %s\n" "$tmp" >&2; fi' EXIT HUP INT TERM
 export MEH_CACHE_DIR="$tmp/cache" NO_COLOR=1
 mkdir "$tmp/errors" "$tmp/warnings" "$tmp/syntax" "$tmp/imported"
+mkdir -p "$tmp/grouped/arm64/object"
+printf '@mod mehc\n@inc ./arm64/object\n' > "$tmp/grouped/sources.meh"
+printf '@mod mehc\nfn code() int64 { ret 1 }\n' > "$tmp/grouped/private.meh"
+printf '@mod mehc\nfn Output() int64 { ret code() }\n' > "$tmp/grouped/arm64/object/output.meh"
+printf '@mod mehc\nfn InvalidTarget() int64 { ret false }\n' > "$tmp/grouped/arm64/object/target_wasm32.meh"
+(
+	cd "$tmp/grouped"
+	"$compiler" check --stdlib "$root/stdlib" ./arm64/object/output.meh > "$tmp/grouped.log"
+)
+grep -Fq 'arm64/object/output.meh ok' "$tmp/grouped.log"
+printf '@mod mehc\nfn Output() int64 { ret false }\n' > "$tmp/grouped/arm64/object/output.meh"
+if "$compiler" check --stdlib "$root/stdlib" "$tmp/grouped/arm64/object/output.meh" > "$tmp/out" 2> "$tmp/grouped.log"; then exit 1; fi
+grep -Fq 'arm64/object/output.meh:2:1: error:' "$tmp/grouped.log"
 cat >"$tmp/errors/first.meh" <<'MEH'
 fn main()
 {
@@ -153,7 +166,7 @@ grep -Fq -- '----------------------------------------' "$tmp/external.log"
 grep -Fxq '1 errors, 0 warnings' "$tmp/external.log"
 mkdir "$tmp/batch"
 # The batch calls the renderer directly without the analyser adapter.
-sed -e '/^@inc compiler$/d' -e '/^fn diagnosticAnalysisFailure/,$d' "$root/mehc/diagnostics.meh" >"$tmp/batch/diagnostics.meh"
+sed -e '/^@inc compiler$/d' -e '/^fn diagnosticAnalysisFailure/,$d' "$root/mehc/tooling/commands/diagnostics.meh" >"$tmp/batch/diagnostics.meh"
 cat >"$tmp/batch/main.meh" <<'MEH'
 @mod mehc
 @inc syntax

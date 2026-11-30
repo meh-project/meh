@@ -12,11 +12,11 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/arm64_teardown_field_unit.meh" "$tmp/unit/main.meh"
 {
 	printf '@mod mehc\n@inc arm64\n'
-	sed -n '/^fn arm64LogicalImmediate(/,/^}/p; /^fn arm64WideConstant(/,/^}/p; /^fn arm64ConstantInstructions(/,/^}/p' "$root/mehc/arm64_constants.meh"
-	sed '/^@/d' "$root/mehc/arm64_raw_access_code.meh"
-	sed -n '/^fn arm64RawValueCode(/,/^}/p' "$root/mehc/arm64_raw_scalar_code.meh"
-	sed -n '/^fn arm64VariantPayloadAddressCode(/,/^}/p' "$root/mehc/arm64_variant_match_code.meh"
-	sed '/^@/d' "$root/mehc/arm64_teardown_field_code.meh"
+	sed -n '/^fn arm64LogicalImmediate(/,/^}/p; /^fn arm64WideConstant(/,/^}/p; /^fn arm64ConstantInstructions(/,/^}/p' "$root/mehc/arm64/lowering/expressions/arm64_constants.meh"
+	sed '/^@/d' "$root/mehc/arm64/lowering/statements/arm64_raw_access_code.meh"
+	sed -n '/^fn arm64RawValueCode(/,/^}/p' "$root/mehc/arm64/lowering/statements/arm64_raw_scalar_code.meh"
+	sed -n '/^fn arm64VariantPayloadAddressCode(/,/^}/p' "$root/mehc/arm64/lowering/aggregates/arm64_variant_match_code.meh"
+	sed '/^@/d' "$root/mehc/arm64/lowering/aggregates/arm64_teardown_field_code.meh"
 } > "$tmp/unit/actual.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout)

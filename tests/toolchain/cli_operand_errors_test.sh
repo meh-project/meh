@@ -18,7 +18,7 @@ printf 'fn broken(\n' > "$tmp/mixed/ignored/nested.meh"
 printf 'fn broken(\n' > "$tmp/mixed/notes.txt"
 cp "$root/tests/toolchain/fixtures/cli_operand_errors/main.meh" "$tmp/unit/main.meh"
 # Keep real command/parser/classification code; replace only effect boundaries.
-ruby - "$root/mehc/cli.meh" "$root/mehc/testify.meh" "$root/mehc/check.meh" "$tmp/unit" <<'RUBY'
+ruby - "$root/mehc/cli.meh" "$root/mehc/tooling/commands/testify.meh" "$root/mehc/check.meh" "$tmp/unit" <<'RUBY'
 cli = File.read(ARGV[0])
 start = cli.index("\tdist = new args.Command(\"dist\"")
 abort 'dist command registration was not found' unless start

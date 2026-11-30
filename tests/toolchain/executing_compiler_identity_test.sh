@@ -13,10 +13,10 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$tmp/unit/asm"
 cp "$root/tests/toolchain/fixtures/executing_compiler_identity/main.meh" "$tmp/unit/"
-cp "$root/mehc/build_execution_common.meh" "$tmp/unit/"
-cp "$root/mehc/build_execution_darwin_arm64.meh" "$root/mehc/build_hash.meh" "$root/mehc/compiler_cache_lock.meh" "$tmp/unit/"
-sed -n '/^extern fn flock(/p' "$root/mehc/arm64_runtime_library.meh" >> "$tmp/unit/compiler_cache_lock.meh"
-cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
+cp "$root/mehc/platform/host/build_execution_common.meh" "$tmp/unit/"
+cp "$root/mehc/build_execution_darwin_arm64.meh" "$root/mehc/build/cache/build_hash.meh" "$root/mehc/platform/host/compiler_cache_lock.meh" "$tmp/unit/"
+sed -n '/^extern fn flock(/p' "$root/mehc/arm64/runtime/support/arm64_runtime_library.meh" >> "$tmp/unit/compiler_cache_lock.meh"
+cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
 cp "$root/mehc/asm/execution_darwin_arm64.s" "$tmp/unit/asm/"
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 for value in 11 22; do

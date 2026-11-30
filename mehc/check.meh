@@ -25,6 +25,36 @@ fn workspaceRoot(base:string) string
 	ret root
 }
 
+// The compiler's source groups share one namespace and load from sources.meh.
+// Only nested directories named by that manifest use the enclosing source unit.
+fn groupedSourceRoot(path:string) string
+{
+	leaf = os.ToSlash(os.Dir(path))
+	dir = os.ToSlash(os.Dir(leaf))
+	group = os.Base(dir) + "/" + os.Base(leaf)
+	for
+	{
+		parent = os.ToSlash(os.Dir(dir))
+		if parent == dir { ret "" }
+		source, e = os.Readfile(os.PathJoin(parent, "sources.meh"))
+		if e == nil
+		{
+			parser = new syntax.SyntaxParser(syntax.Lex(source))
+			compilerModule = false
+			included = false
+			for n = parser.parseFile()
+			{
+				if n.kind != syntax.N.Directive { continue }
+				if n.text == "mod" and n.text2 == "mehc" { compilerModule = true }
+				if n.text == "inc" and n.text2 == "./" + group { included = true }
+			}
+			if compilerModule and included { ret parent }
+		}
+		dir = parent
+		group = os.Base(dir) + "/" + group
+	}
+}
+
 // Lexes, validates and parses a source string, printing any errors. Returns
 // the item list and whether parsing succeeded.
 fn parseSource(content:string) []syntax.Node, bool { ret parseSourceFor(content, "") }
@@ -62,13 +92,22 @@ fn cmdCheck(file:string, options:CheckOptions) int64
 {
 	if os.Isdir(file)
 	{
-		ret checkProjectDir(file, options)
+		ret checkProjectDir(file, "", options)
 	}
 	content, rerr = os.Readfile(file)
 	if rerr != nil
 	{
 		diagnosticMessage("error: " + rerr.str())
 		ret 1
+	}
+	// Drop leading ./ so direct checks and the loader use one path spelling.
+	path = os.ToSlash(file)
+	for syntax.StrHasPrefix(path, "./") { path = path[2:] }
+	root = groupedSourceRoot(path)
+	if root != ""
+	{
+		if root == "." { path = "./" + path }
+		ret checkProjectDir(root, path, options)
 	}
 	items, ok = parseSourceFor(content, file)
 	if !ok
@@ -78,7 +117,7 @@ fn cmdCheck(file:string, options:CheckOptions) int64
 	for i = 0; i < len(items); i += 1 { items[i].source = file }
 	paths = new([]string)
 	append(paths, file)
-	ret checkItems(items, dirOf(file), file, options, paths, false)
+	ret checkItems(items, dirOf(file), file, options, paths, false, false)
 }
 
 // cmdCheckFiles checks a supplied group of source files as one program. A
@@ -110,12 +149,12 @@ fn cmdCheckFiles(files:[]string, options:CheckOptions) int64
 		for message = errors { diagnosticMessage(message) }
 		ret 1
 	}
-	ret checkItems(items, dirOf(files[0]), files[0], options, files, true)
+	ret checkItems(items, dirOf(files[0]), files[0], options, files, true, false)
 }
 
 // checkItems performs the shared analysis for single-file, explicit
 // multi-file and directory checks.
-fn checkItems(items:[]syntax.Node, baseDir:string, path:string, options:CheckOptions, loaded:[]string, skipSiblings:bool) int64
+fn checkItems(items:[]syntax.Node, baseDir:string, path:string, options:CheckOptions, loaded:[]string, skipSiblings:bool, focused:bool) int64
 {
 	// Validate explicit roots as well as auto-discovered ones. Build and
 	// script commands already pass through stdlibOrDiePath; checks must apply
@@ -140,20 +179,33 @@ fn checkItems(items:[]syntax.Node, baseDir:string, path:string, options:CheckOpt
 		diagnosticAnalysisFailure(a)
 		ret 1
 	}
-	if options.docFormat != "" { ret semanticDocumentation(a, items, options.docFormat) }
+	if options.docFormat != ""
+	{
+		if focused
+		{
+			items = new([]syntax.Node)
+			for n = a.moduleItems { if n.source == path { append(items, n) } }
+		}
+		ret semanticDocumentation(a, items, options.docFormat)
+	}
 	a.reportUnused()
+	if focused { loaded = [path] }
 	if options.lint { ret reportShapeLint(a, items, loaded, options.warningsFail) }
-	checkSummary(a, path)
+	checkSummary(a, path, focused)
 	ret 0
 }
 
 // checkSummary reports the unused-declaration warnings to stderr and prints
 // the same "ok (N types, N functions, N modules)" summary as the C++ driver
 // to stdout, appending the warning count when there are warnings.
-fn checkSummary(a:compiler.Analyzer, path:string)
+fn checkSummary(a:compiler.Analyzer, path:string, focused:bool)
 {
 	for source = a.sourceOrder { diagnosticFile(source) }
-	for d = a.diagnostics { if d.severity == "warning" { queueDiagnostic(d) } }
+	warnings = 0
+	for d = a.diagnostics
+	{
+		if d.severity == "warning" and (!focused or d.file == path) { queueDiagnostic(d); warnings += 1 }
+	}
 	types = len(a.structs) + len(a.interfaces) + len(a.enums)
 	modules = len(a.loadedFiles)
 	// The runtime prelude is its own module; a file that also imports it
@@ -182,10 +234,10 @@ fn checkSummary(a:compiler.Analyzer, path:string)
 		moduleWord = "modules"
 	}
 	suffix = ""
-	if len(a.warnings) > 0
+	if warnings > 0
 	{
-		suffix = " with " + a.warnings.len().str() + " warning"
-		if len(a.warnings) != 1
+		suffix = " with " + warnings.str() + " warning"
+		if warnings != 1
 		{
 			suffix = suffix + "s"
 		}
@@ -202,7 +254,7 @@ fn checkSummary(a:compiler.Analyzer, path:string)
 
 // checkProjectDir analyses every .meh file in a project or plain source
 // directory as one program.
-fn checkProjectDir(dir:string, options:CheckOptions) int64
+fn checkProjectDir(dir:string, focus:string, options:CheckOptions) int64
 {
 	dir = trimTrailingSlash(dir)
 	project = new Project
@@ -222,7 +274,9 @@ fn checkProjectDir(dir:string, options:CheckOptions) int64
 		diagnosticMessage("error: " + ferr)
 		ret 1
 	}
-	ret checkItems(items, dir, dir, options, files, true)
+	path = dir
+	if focus != "" { path = focus }
+	ret checkItems(items, dir, path, options, files, true, focus != "")
 }
 
 fn cmdDump(file:string) int64

@@ -7,11 +7,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/meh-assembly-dependencies.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'Assembly dependency artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 mkdir "$work/unit"
-sed '/^@inc compiler$/d' "$root/mehc/runtime_assembly_reachability.meh" > "$work/unit/reachability.meh"
+sed '/^@inc compiler$/d' "$root/mehc/build/driver/runtime_assembly_reachability.meh" > "$work/unit/reachability.meh"
 printf '@mod mehc\n@inc strings\n' > "$work/unit/helpers.meh"
-sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build_native_inputs.meh" | sed 's/syntax.StrHasPrefix/strings.HasPrefix/g' >> "$work/unit/helpers.meh"
-sed -n '/^fn renamedRuntimeSymbol(/,/^}/p' "$root/mehc/build_native_inputs.meh" >> "$work/unit/helpers.meh"
-sed -n '/^fn nativeSourceKind(/,/^}/p' "$root/mehc/build_tools.meh" >> "$work/unit/helpers.meh"
+sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build/driver/build_native_inputs.meh" | sed 's/syntax.StrHasPrefix/strings.HasPrefix/g' >> "$work/unit/helpers.meh"
+sed -n '/^fn renamedRuntimeSymbol(/,/^}/p' "$root/mehc/build/driver/build_native_inputs.meh" >> "$work/unit/helpers.meh"
+sed -n '/^fn nativeSourceKind(/,/^}/p' "$root/mehc/build/driver/build_tools.meh" >> "$work/unit/helpers.meh"
 cp "$root/tests/toolchain/fixtures/runtime_assembly_dependencies.meh" "$work/unit/main.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
 if ! MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/check" > "$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi

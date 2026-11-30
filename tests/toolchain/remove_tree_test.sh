@@ -21,7 +21,7 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/remove_tree/main.meh" "$tmp/unit/main.meh"
 {
 	printf '@mod cleanupcheck\n@inc os\n@inc strings\n'
-	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d' |
+	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build/driver/build_commands.meh" | sed '$d' |
 		sed -e 's/os.Lstat(/cleanupLstat(/g' -e 's/os.Readdir(/cleanupReaddir(/g' -e 's/os.Remove(/cleanupRemove(/g' -e 's/os.RemoveDir(/cleanupRemoveDir(/g'
 } > "$tmp/unit/actual.meh"
 [ -n "$cache" ] || cache="$tmp/cache"

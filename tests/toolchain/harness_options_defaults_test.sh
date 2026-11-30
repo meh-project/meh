@@ -14,11 +14,11 @@ trap 'exit 1' HUP INT TERM
 timeout=$(command -v gtimeout || command -v timeout)
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/harness_options/defaults.meh" "$tmp/unit/main.meh"
-cp "$root/mehc/testcmd_process.meh" "$tmp/unit/process.meh"
+cp "$root/mehc/tooling/commands/testcmd_process.meh" "$tmp/unit/process.meh"
 # Preserve the real defaults and clone. Opaque plan and linker acquisitions
 # use SourceInputs as their unit-only class type; CLI tests exercise the real
 # types without importing the complete compiler and linker into this unit.
-ruby - "$root/mehc/build_spec.meh" "$root/mehc/build_mehk_options.meh" "$tmp/unit/options.meh" <<'RUBY'
+ruby - "$root/mehc/build/driver/build_spec.meh" "$root/mehc/build/driver/build_mehk_options.meh" "$tmp/unit/options.meh" <<'RUBY'
 options = File.read(ARGV[0])[/^class BuildOptions\n\{.*?^\}/m] or abort 'missing BuildOptions'
 clone = File.read(ARGV[1])[/^fn cloneBuildOptions\(.*?^\}/m] or abort 'missing cloneBuildOptions'
 opaque = %w[
@@ -29,8 +29,8 @@ opaque = %w[
 File.write(ARGV[2], "@mod mehc\n" + options.gsub(Regexp.union(opaque), "SourceInputs") + "\n" + clone + "\n")
 RUBY
 sed 's/^@mod compiler$/@mod mehc/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
-sed -n '/^fn checkoutBuildOptions(/,/^}/p' "$root/mehc/build_mehk.meh" | sed -e 's/isCompilerProject/checkoutProject/g' -e 's/usesDirectDarwinLink/checkoutDirect/g' -e 's/os.Isdir/checkoutIsdir/g' -e 's/canonicalPath/checkoutCanonical/g' >> "$tmp/unit/options.meh"
-{ printf '@mod mehc\n'; sed -n '/^const buildCache/p; /^class BuildCacheRecord$/,/^}/p' "$root/mehc/build_cache_record.meh"; } > "$tmp/unit/cache_record.meh"
+sed -n '/^fn checkoutBuildOptions(/,/^}/p' "$root/mehc/build/driver/build_mehk.meh" | sed -e 's/isCompilerProject/checkoutProject/g' -e 's/usesDirectDarwinLink/checkoutDirect/g' -e 's/os.Isdir/checkoutIsdir/g' -e 's/canonicalPath/checkoutCanonical/g' >> "$tmp/unit/options.meh"
+{ printf '@mod mehc\n'; sed -n '/^const buildCache/p; /^class BuildCacheRecord$/,/^}/p' "$root/mehc/build/cache/build_cache_record.meh"; } > "$tmp/unit/cache_record.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

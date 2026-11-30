@@ -8,12 +8,12 @@ cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'To
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
-cp "$root/mehc/build_tool_inputs.meh" "$tmp/unit/inputs.meh"
-cp "$root/mehc/build_hash.meh" "$tmp/unit/hash.meh"
-cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
+cp "$root/mehc/build/driver/build_tool_inputs.meh" "$tmp/unit/inputs.meh"
+cp "$root/mehc/build/cache/build_hash.meh" "$tmp/unit/hash.meh"
+cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
 cp "$root/tests/toolchain/fixtures/build_tool_inputs_unit.meh" "$tmp/unit/main.meh"
-{ printf '@mod mehc\n@inc os\n@inc crypto\n@inc binary\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"; } > "$tmp/unit/content.meh"
-{ printf '@mod mehc\n@inc os\n'; sed -n '/^fn executableIdentity(/,/^}/p' "$root/mehc/native_tools.meh"; } > "$tmp/unit/identity.meh"
+{ printf '@mod mehc\n@inc os\n@inc crypto\n@inc binary\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/build/modules/module_dist.meh"; } > "$tmp/unit/content.meh"
+{ printf '@mod mehc\n@inc os\n'; sed -n '/^fn executableIdentity(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; } > "$tmp/unit/identity.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

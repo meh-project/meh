@@ -14,14 +14,14 @@ mkdir "$tmp/lookup"
 cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/main.meh"
 {
 	printf '@mod mehc\n@inc strings\n'
-	awk '/^fn arm64ClassInfo\(/ { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64_backend_layout.meh"
+	awk '/^fn arm64ClassInfo\(/ { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64/lowering/aggregates/arm64_backend_layout.meh"
 	for declaration in 'enum TK' 'class SType'; do
 		awk -v start="$declaration" '$0==start { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/compiler/a_types.meh"
 	done
 	for name in arm64TypeName arm64TypeKey arm64QualifiedNameSuffix arm64DeclaredType; do
-		awk -v start="fn $name(" 'index($0,start)==1 { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64_backend_types.meh"
+		awk -v start="fn $name(" 'index($0,start)==1 { copying=1 } copying { print } copying && /^}/ { exit }' "$root/mehc/arm64/lowering/aggregates/arm64_backend_types.meh"
 	done
-	sed '/^@mod /d; /^@inc /d' "$root/mehc/arm64_declared_names.meh"
+	sed '/^@mod /d; /^@inc /d' "$root/mehc/arm64/lowering/statements/arm64_declared_names.meh"
 } > "$tmp/lookup/helper.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/lookup"
 for backend in '' llvm; do

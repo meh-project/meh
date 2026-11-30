@@ -8,6 +8,7 @@ trap 'status=$?; if ((status == 0)) && [[ ${MEH_KEEP_TEST_ARTIFACTS:-} != 1 ]]; 
 mkdir "$tmp/unit"
 cp "$root"/mehc/*.meh "$tmp/unit/"
 cp -R "$root/mehc/asm" "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/script-lib" "$root/mehc/mehkfile" "$tmp/unit/"
+for dir in amd64 arm64 build platform targetimage tooling; do cp -R "$root/mehc/$dir" "$tmp/unit/"; done
 cp "$root/tests/toolchain/fixtures/arm64_call_contract_unit.meh" "$tmp/unit/main.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
 case "$(uname -s)" in Darwin) resource_flag=-l ;; *) resource_flag=-v ;; esac

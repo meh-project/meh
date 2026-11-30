@@ -21,27 +21,27 @@ extract() {
 	printf '@mod driverproof\n@inc strings\n@inc os\n@inc darwinlink\n@inc ./targetimage\n'
 	sed -n '/^class LinkDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	sed -n '/^class AssemblyDirective$/,/^}/p' "$root/mehc/compiler/a_types.meh"
-	extract "$root/mehc/build_tools.meh" isAppleTarget
-	extract "$root/mehc/build_tools.meh" targetOsName
-	extract "$root/mehc/build_tools.meh" omitLocalSymbols
-	extract "$root/mehc/build_tools.meh" buildLinkFlags
-	extract "$root/mehc/build_tools.meh" listContains
-	extract "$root/mehc/build_tools.meh" dirOf
-	extract "$root/mehc/build_tools.meh" canonicalPath
-	extract "$root/mehc/executable_library_paths.meh" executableLibraryPaths
-	extract "$root/mehc/build_tools.meh" defaultMacosVersion
-	extract "$root/mehc/native_tools.meh" markNativeCompilers
-	extract "$root/mehc/build_native_inputs.meh" hasObjectiveCSource
-	extract "$root/mehc/arm64_link_arguments.meh" arm64ExecutableLinkArguments
-	extract "$root/mehc/shared_link_arguments.meh" sharedLibraryLinkArguments
-	extract "$root/mehc/darwin_link_description.meh" darwinLinkDependencies
-	extract "$root/mehc/darwin_link_description.meh" darwinLinkArguments
-	extract "$root/mehc/darwin_internal_link.meh" darwinDriverLinkFlags
-	extract "$root/mehc/darwin_internal_link.meh" emitStrippedDarwinImage
-	extract "$root/mehc/build_tools.meh" commandResult
-	extract "$root/mehc/build_tools.meh" reportSuccessfulLinkWarnings
-	extract "$root/mehc/build_tools.meh" runLinkCmd | sed -e 's/os\.RunProgress(/proofRunProgress(/g' -e 's/os.Run(/proofRun(/g' -e 's/os.Isatty(/proofIsatty(/g'
-	extract "$root/mehc/darwin_internal_link.meh" runSelectedDarwinLink | sed -e 's/runCmd(/proofRunCmd(/g' -e 's/macholink\.DarwinCommandWithInputs(/proofDarwinCommandWithInputs(/g' -e 's/os.Writefile(/proofWritefile(/g' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Remove(/proofRemove(/g'
+	extract "$root/mehc/build/driver/build_tools.meh" isAppleTarget
+	extract "$root/mehc/build/driver/build_tools.meh" targetOsName
+	extract "$root/mehc/build/driver/build_tools.meh" omitLocalSymbols
+	extract "$root/mehc/build/driver/build_tools.meh" buildLinkFlags
+	extract "$root/mehc/build/driver/build_tools.meh" listContains
+	extract "$root/mehc/build/driver/build_tools.meh" dirOf
+	extract "$root/mehc/build/driver/build_tools.meh" canonicalPath
+	extract "$root/mehc/platform/link/executable_library_paths.meh" executableLibraryPaths
+	extract "$root/mehc/build/driver/build_tools.meh" defaultMacosVersion
+	extract "$root/mehc/tooling/toolchain/native_tools.meh" markNativeCompilers
+	extract "$root/mehc/build/driver/build_native_inputs.meh" hasObjectiveCSource
+	extract "$root/mehc/arm64/object/arm64_link_arguments.meh" arm64ExecutableLinkArguments
+	extract "$root/mehc/platform/link/shared_link_arguments.meh" sharedLibraryLinkArguments
+	extract "$root/mehc/platform/link/darwin_link_description.meh" darwinLinkDependencies
+	extract "$root/mehc/platform/link/darwin_link_description.meh" darwinLinkArguments
+	extract "$root/mehc/platform/link/darwin_internal_link.meh" darwinDriverLinkFlags
+	extract "$root/mehc/platform/link/darwin_internal_link.meh" emitStrippedDarwinImage
+	extract "$root/mehc/build/driver/build_tools.meh" commandResult
+	extract "$root/mehc/build/driver/build_tools.meh" reportSuccessfulLinkWarnings
+	extract "$root/mehc/build/driver/build_tools.meh" runLinkCmd | sed -e 's/os\.RunProgress(/proofRunProgress(/g' -e 's/os.Run(/proofRun(/g' -e 's/os.Isatty(/proofIsatty(/g'
+	extract "$root/mehc/platform/link/darwin_internal_link.meh" runSelectedDarwinLink | sed -e 's/runCmd(/proofRunCmd(/g' -e 's/macholink\.DarwinCommandWithInputs(/proofDarwinCommandWithInputs(/g' -e 's/os.Writefile(/proofWritefile(/g' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Remove(/proofRemove(/g'
 } > "$tmp/unit/production.meh"
 grep -q '^fn runLinkCmd(' "$tmp/unit/production.meh"
 grep -q '^fn runSelectedDarwinLink(' "$tmp/unit/production.meh"

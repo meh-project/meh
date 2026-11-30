@@ -4,6 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: cache_identity_test.sh COMPILER [STDLIB] [SOURCE_ROOT]}
 stdlib=${2:-"$root/stdlib"}
 source_root=${3:-"$root"}
+. "$root/tests/toolchain/compiler_fixture_source.sh"
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$source_root" in /*) ;; *) source_root="$PWD/$source_root" ;; esac
@@ -14,14 +15,14 @@ trap 'exit 1' HUP INT TERM
 timeout=$(command -v gtimeout || command -v timeout)
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/cache_identity/main.meh" "$tmp/unit/main.meh"
-cp "$source_root/mehc/build_hash.meh" "$tmp/unit/build_hash.meh"
-if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
-sed 's/@inc compiler/@inc syntax/' "$source_root/mehc/build_cache_embeds.meh" > "$tmp/unit/build_cache_embeds.meh"
+cp "$(compiler_fixture_source "$source_root" build/cache/build_hash.meh)" "$tmp/unit/build_hash.meh"
+if [ -f "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" ]; then cp "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" "$tmp/unit/digest.meh"; fi
+sed 's/@inc compiler/@inc syntax/' "$(compiler_fixture_source "$source_root" build/cache/build_cache_embeds.meh)" > "$tmp/unit/build_cache_embeds.meh"
 # Exercise actual snapshot ownership and key construction; only fixture input
 # acquisition and compiler location are controlled by the test.
 sed 's/^@mod compiler$/@mod mehc/' "$source_root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
-{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$source_root/mehc/build_cache_inputs.meh"; sed -n '/^fn cacheRecordHex(/,/^}/p' "$source_root/mehc/build_cache_record.meh"; } > "$tmp/unit/cache_key.meh"
-{ printf '@mod mehc\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$source_root/mehc/native_tools.meh"; } > "$tmp/unit/executable.meh"
+{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$(compiler_fixture_source "$source_root" build/cache/build_cache_inputs.meh)"; sed -n '/^fn cacheRecordHex(/,/^}/p' "$(compiler_fixture_source "$source_root" build/cache/build_cache_record.meh)"; } > "$tmp/unit/cache_key.meh"
+{ printf '@mod mehc\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$(compiler_fixture_source "$source_root" tooling/toolchain/native_tools.meh)"; } > "$tmp/unit/executable.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

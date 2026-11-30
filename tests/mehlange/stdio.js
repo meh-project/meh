@@ -238,6 +238,23 @@ async function main() {
 	assert.deepEqual(await result("workspace/symbol",{query:"AddedFolder"}),[]);
 	fs.rmSync(secondRoot,{recursive:true,force:true});
 	await require("./match-chain")({ folder, uri, open, send, result, diagnostics, compiler });
+	const grouped = "grouped/arm64/object/output.meh";
+	const output = "@mod mehc\nfn Output() int64 { ret code() }\n";
+	fs.mkdirSync(path.dirname(path.join(folder, grouped)), {recursive:true});
+	fs.writeFileSync(path.join(folder, "grouped/sources.meh"), "@mod mehc\n@inc ./arm64/object\n");
+	fs.writeFileSync(path.join(folder, "grouped/private.meh"), "@mod mehc\nfn code() int64 { ret 7 }\n");
+	fs.writeFileSync(path.join(folder, grouped), output);
+	open(grouped, output);
+	const groupedCall = at(grouped, 1, output.split("\n")[1].indexOf("code"));
+	assert.equal((await result("textDocument/definition", groupedCall)).uri, uri("grouped/private.meh"));
+	assert.ok(!diagnostics.get(uri(grouped)).diagnostics.some(d => d.severity === 1));
+	change(grouped, 2, output.replace("code()", "false"));
+	await result("meh/indexStats", {});
+	assert.ok(diagnostics.get(uri(grouped)).diagnostics.some(d => d.severity === 1 && d.range.start.line === 1));
+	change(grouped, 3, output);
+	assert.equal((await result("textDocument/definition", groupedCall)).uri, uri("grouped/private.meh"));
+	assert.ok(!diagnostics.get(uri(grouped)).diagnostics.some(d => d.severity === 1));
+	assert.equal(fs.readFileSync(path.join(folder, grouped), "utf8"), output);
 	await result("shutdown", {}); finished = true; send("exit", {}); child.stdin.end();
 	console.log("mehlange framed stdio: ok");
 }

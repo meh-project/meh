@@ -55,9 +55,22 @@ meh_build_seed_compiler() (
 		source_root="$work/source"
 		mkdir -p "$source_root/mehc"
 		ln -s "$checkout/stdlib" "$source_root/stdlib"
+		groups=
+		if [ -f "$checkout/mehc/sources.meh" ]; then
+			groups=$(sed -n 's|^@inc \./\(.*\)/\([^/]*\)$|\1/\2|p' "$checkout/mehc/sources.meh")
+		fi
+		parents=$(printf '%s\n' "$groups" | cut -d/ -f1 | sort -u)
 		for source in "$checkout"/mehc/*; do
 			case "$source" in *_windows.meh|*_windows_x86_64.meh) continue ;; esac
+			if printf '%s\n' "$parents" | grep -Fxq "${source##*/}"; then continue; fi
 			ln -s "$source" "$source_root/mehc/${source##*/}"
+		done
+		for group in $groups; do
+			mkdir -p "$source_root/mehc/$group"
+			for source in "$checkout/mehc/$group/"*.meh; do
+				case "$source" in *_windows.meh|*_windows_x86_64.meh) continue ;; esac
+				ln -s "$source" "$source_root/mehc/$group/${source##*/}"
+			done
 		done
 		;;
 	esac

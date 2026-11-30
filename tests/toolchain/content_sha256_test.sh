@@ -9,7 +9,7 @@ cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Di
 trap cleanup EXIT
 mkdir "$tmp/source"
 cp "$root/tests/toolchain/fixtures/content_sha256.meh" "$tmp/source/main.meh"
-cp "$root/mehc/build_digest_$platform.meh" "$tmp/source/digest.meh"
+cp "$root/mehc/platform/host/build_digest_$platform.meh" "$tmp/source/digest.meh"
 {
 	printf '@mod mehc\n@inc runtime\n'
 	sed -e '/^@mod crypto$/d' -e 's/^\(.*rawStore8(.*\)$/unsafe { \1 }/' \

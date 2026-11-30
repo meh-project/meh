@@ -18,6 +18,7 @@ mkdir "$tmp/project"
 : > "$tmp/mehkfile"
 cp "$root"/mehc/*.meh "$tmp/project/"
 cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$root/mehc/targetimage" "$tmp/project/"
+for dir in amd64 arm64 build platform tooling; do cp -R "$root/mehc/$dir" "$tmp/project/"; done
 cp "$root/tests/toolchain/fixtures/scalar_expression_analysis_unit.meh" "$tmp/project/main.meh"
 if ! "$compiler" build "$tmp/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$tmp/probe" > "$tmp/build.log" 2>&1; then
 	cat "$tmp/build.log" >&2; exit 1

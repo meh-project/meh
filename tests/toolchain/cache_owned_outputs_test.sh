@@ -9,7 +9,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/data"
 cp "$root/tests/toolchain/fixtures/cache_owned_outputs.meh" "$tmp/unit/main.meh"
-sed -e '/^@inc os$/d' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Rename(/proofRename(/g' -e 's/readBuildCacheBytes(source, buildCacheRecordMaxLimit)/proofRead(source)/g' -e 's/restoreCachedOutput(/proofRestore(/g' "$root/mehc/build_cache_outputs.meh" > "$tmp/unit/outputs.meh"
+sed -e '/^@inc os$/d' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Rename(/proofRename(/g' -e 's/readBuildCacheBytes(source, buildCacheRecordMaxLimit)/proofRead(source)/g' -e 's/restoreCachedOutput(/proofRestore(/g' "$root/mehc/build/cache/build_cache_outputs.meh" > "$tmp/unit/outputs.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

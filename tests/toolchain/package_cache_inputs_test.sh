@@ -26,13 +26,13 @@ if [ -z "$libraries" ]; then
 	mkdir "$tmp/unit"
 	cp "$root/tests/toolchain/fixtures/package_cache_records.meh" "$tmp/unit/main.meh"
 	# Substitute only the final filesystem rename to model publication failure.
-	sed 's/renameError = os.Rename(/renameError = proofRename(/' "$root/mehc/build_cache_record.meh" > "$tmp/unit/record.meh"
-	{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheDigestField(/,/^}/p; /^fn cacheDigestBytes(/,/^}/p; /^fn cacheDigestFinish(/,/^}/p' "$root/mehc/build_hash.meh"; } > "$tmp/unit/hash.meh"
-	cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
-	{ printf '@mod mehc\n@inc os\n@inc binary\n@inc io\n'; sed -n '/^fn packageCachePath(/,/^}/p; /^fn packageCacheHit(/,/^}/p; /^fn writePackageCache(/,/^}/p' "$root/mehc/build_install.meh"; sed -n '/^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$tmp/unit/package.meh"
+	sed 's/renameError = os.Rename(/renameError = proofRename(/' "$root/mehc/build/cache/build_cache_record.meh" > "$tmp/unit/record.meh"
+	{ printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheDigestField(/,/^}/p; /^fn cacheDigestBytes(/,/^}/p; /^fn cacheDigestFinish(/,/^}/p' "$root/mehc/build/cache/build_hash.meh"; } > "$tmp/unit/hash.meh"
+	cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
+	{ printf '@mod mehc\n@inc os\n@inc binary\n@inc io\n'; sed -n '/^fn packageCachePath(/,/^}/p; /^fn packageCacheHit(/,/^}/p; /^fn writePackageCache(/,/^}/p' "$root/mehc/build/publication/build_install.meh"; sed -n '/^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build/cache/build_cache.meh"; } > "$tmp/unit/package.meh"
 	# These record-only controls never acquire or launch a producer. Retain its
 	# unused handle type; package_batch_test exercises the actual tool protocol.
-	{ printf '@mod mehc\n@inc json\nclass BuildToolInput {}\n'; sed -n '/^class PackageStage$/,/^}/p; /^class PreparedPackage$/,/^}/p' "$root/mehc/build_package.meh"; } > "$tmp/unit/prepared.meh"
+	{ printf '@mod mehc\n@inc json\nclass BuildToolInput {}\n'; sed -n '/^class PackageStage$/,/^}/p; /^class PreparedPackage$/,/^}/p' "$root/mehc/build/publication/build_package.meh"; } > "$tmp/unit/prepared.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 	find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 	shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

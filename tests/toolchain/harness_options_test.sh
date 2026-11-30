@@ -15,8 +15,8 @@ cp -R "$stdlib" "$tmp/stdlib"
 stdlib="$tmp/stdlib"
 cp "$root/tests/toolchain/fixtures/harness_options/main.meh" "$tmp/unit/main.meh"
 cp "$root/tests/toolchain/fixtures/harness_options/spies.meh" "$tmp/unit/spies.meh"
-cp "$root/mehc/testcmd_process.meh" "$tmp/unit/process.meh"
-ruby - "$root/mehc/cli.meh" "$root/mehc/testcmd.meh" "$tmp/unit" "$root/mehc/testcmd_process.meh" <<'RUBY'
+cp "$root/mehc/tooling/commands/testcmd_process.meh" "$tmp/unit/process.meh"
+ruby - "$root/mehc/cli.meh" "$root/mehc/tooling/commands/testcmd.meh" "$tmp/unit" "$root/mehc/tooling/commands/testcmd_process.meh" <<'RUBY'
 spies = File.read(ARGV[3])
 {
  'executeHarness(' => 'executeHarnessSpied(', 'stopHarnessChild(' => 'stopHarnessChildSpied(',

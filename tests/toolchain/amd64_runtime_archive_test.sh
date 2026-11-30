@@ -22,6 +22,7 @@ if [ -n "${AMD64_REFERENCE_COMPILER:-}" ]; then cp "$AMD64_REFERENCE_COMPILER" "
 else
 cp "$root"/mehc/*.meh "$work/project/"
 cp -R "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/asm" "$work/project/"
+for dir in amd64 arm64 build platform targetimage tooling; do cp -R "$root/mehc/$dir" "$work/project/"; done
 cp "$root/tests/toolchain/fixtures/amd64_strings/reference.meh" "$work/project/main.meh"
 run env -u MEH_BACKEND "$compiler" build "$work/project" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/reference"
 fi

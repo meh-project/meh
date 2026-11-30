@@ -12,11 +12,11 @@ trap cleanup EXIT
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/arm64_loop_cache_reference.meh" \
 	"$root/tests/toolchain/fixtures/arm64_float_loop_safety_unit.meh" "$tmp/unit/"
-cp "$root/mehc/arm64_code.meh" "$root/mehc/arm64_instruction_output.meh" \
-	"$root/mehc/arm64_loop_cache_queries.meh" \
+cp "$root/mehc/arm64/lowering/statements/arm64_code.meh" "$root/mehc/arm64/object/arm64_instruction_output.meh" \
+	"$root/mehc/arm64/machine/arm64_loop_cache_queries.meh" \
 	"$root/tests/toolchain/fixtures/arm64_loop_cache_code_unit.meh" "$tmp/unit/"
 printf '@mod mehc\n@inc arm64\n@inc arm64obj\n@inc strings\n' > "$tmp/unit/output.meh"
-sed -n '/^fn arm64PlainCodeLabel/,$p' "$root/mehc/arm64_output_code.meh" >> "$tmp/unit/output.meh"
+sed -n '/^fn arm64PlainCodeLabel/,$p' "$root/mehc/arm64/object/arm64_output_code.meh" >> "$tmp/unit/output.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
 for backend in '' llvm; do
 	name=${backend:-direct}

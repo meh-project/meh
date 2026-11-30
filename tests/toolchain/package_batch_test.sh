@@ -20,22 +20,22 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/stages"
 cp "$root/tests/toolchain/fixtures/package_batch/"*.meh "$tmp/unit/"
-for source in build_tool_inputs build_hash tool_execution_common tool_code_identity; do
-	sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/$source.meh"
+for source in build/driver/build_tool_inputs build/cache/build_hash platform/host/tool_execution_common tooling/toolchain/tool_code_identity; do
+	sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/${source##*/}.meh"
 done
 platform=$(uname -s | tr '[:upper:]' '[:lower:]')
-sed 's/@mod mehc/@mod packageproof/' "$root/mehc/build_digest_$platform.meh" > "$tmp/unit/digest.meh"
+sed 's/@mod mehc/@mod packageproof/' "$root/mehc/platform/host/build_digest_$platform.meh" > "$tmp/unit/digest.meh"
 case "$(uname -s):$(uname -m)" in
 	Darwin:arm64)
 		{
 			printf '@mod packageproof\nextern fn csops(pid:int32, operation:uint32, output:uint64, size:uint64) int32\nextern fn proc_pidinfo(pid:int32, flavor:int32, address:uint64, output:uint64, size:int32) int32\nextern fn open(path:uint64, flags:int32) int32\n'
-			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_execution_darwin_arm64.meh"
+			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/platform/host/tool_execution_darwin_arm64.meh"
 		} > "$tmp/unit/tool_native.meh"
-		sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_history_darwin_arm64.meh" > "$tmp/unit/tool_history.meh"
+		sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tooling/toolchain/tool_history_darwin_arm64.meh" > "$tmp/unit/tool_history.meh"
 		for source in tool_image_dependencies tool_dependencies_darwin_arm64 tool_snapshot_darwin_arm64; do
-			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/$source.meh"
+			sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tooling/toolchain/$source.meh" > "$tmp/unit/$source.meh"
 		done ;;
-	*) sed 's/@mod mehc/@mod packageproof/' "$root/mehc/tool_execution_linux.meh" > "$tmp/unit/tool_native.meh" ;;
+	*) sed 's/@mod mehc/@mod packageproof/' "$root/mehc/platform/host/tool_execution_linux.meh" > "$tmp/unit/tool_native.meh" ;;
 esac
 # All archive/staging/identity bodies are production code. Configuration seams
 # describe a content-only declarative project; injected failures affect only
@@ -44,33 +44,33 @@ sed -e 's/@mod mehc/@mod packageproof/' -e '/^@inc compiler$/d' \
 	-e 's/^fn runPackageArchive(/fn actualRunPackageArchive(/' \
 	-e 's/err = runPackageArchive(/err = proofArchive(/' \
 	-e 's/publicationError = os.Rename(/publicationError = proofPublishRename(/' \
-	"$root/mehc/build_package.meh" > "$tmp/unit/prepared.meh"
+	"$root/mehc/build/publication/build_package.meh" > "$tmp/unit/prepared.meh"
 {
 	printf '@mod packageproof\n@inc os\n@inc strings\n@inc json\n@inc binary\n@inc io\n@inc crypto\n'
-	sed -n '/^fn buildCacheCompilerIdentity(/,/^}/p' "$root/mehc/build_execution_common.meh"
-	sed -n '/^const mehPathSlash:/p; /^const mehPathColon:/p' "$root/mehc/build_spec.meh"
+	sed -n '/^fn buildCacheCompilerIdentity(/,/^}/p' "$root/mehc/platform/host/build_execution_common.meh"
+	sed -n '/^const mehPathSlash:/p; /^const mehPathColon:/p' "$root/mehc/build/driver/build_spec.meh"
 	for name in installPkg stageDeclarativeProjects copyDir copyFile projectBase baseName isLibArtifact installPath moduleBase safeInstallDestination packageTar canonicalPackageFormat isCompilerProject packageCachePath packageCacheHit writePackageCache copyCompilerStdlib; do
 		if [ "$name" = copyFile ]; then
-			sed -n '/^fn copyFile(/,/^}/p' "$root/mehc/build_install.meh" | sed -e 's/os.Readfile(/proofCopyReadfile(/g' -e 's/os.Mkdirall(/proofCopyMkdirall(/g' -e 's/os.StatInfo(/proofCopyStatInfo(/g' -e 's/os.Chmod(/proofCopyChmod(/g' -e 's/os.Rename(/proofCopyRename(/g' -e 's/nano()/int64(1)/g'
+			sed -n '/^fn copyFile(/,/^}/p' "$root/mehc/build/publication/build_install.meh" | sed -e 's/os.Readfile(/proofCopyReadfile(/g' -e 's/os.Mkdirall(/proofCopyMkdirall(/g' -e 's/os.StatInfo(/proofCopyStatInfo(/g' -e 's/os.Chmod(/proofCopyChmod(/g' -e 's/os.Rename(/proofCopyRename(/g' -e 's/nano()/int64(1)/g'
 		else
-			sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_install.meh"
+			sed -n "/^fn $name(/,/^}/p" "$root/mehc/build/publication/build_install.meh"
 		fi
 	done
-	sed -n '/^fn graphTargets(/,/^}/p; /^class TargetSpec$/,/^}/p' "$root/mehc/build_mehk.meh"
-	sed -n '/^fn trimTrailingSlash(/,/^}/p' "$root/mehc/build_spec.meh"
-	sed -n '/^fn cacheField(/,/^}/p; /^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
-	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
-	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d'
-	sed -n '/^fn stageInstallPaths(/,/^}/p; /^fn windowsInstallVolume(/,/^}/p' "$root/mehc/build_install_transaction.meh"
-	sed -n '/^fn amd64WindowsTarget(/,/^}/p; /^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/windows_amd64_target.meh"
-	sed -n '/^fn libraryHeaderPath(/,/^}/p' "$root/mehc/build_output_paths.meh"
+	sed -n '/^fn graphTargets(/,/^}/p; /^class TargetSpec$/,/^}/p' "$root/mehc/build/driver/build_mehk.meh"
+	sed -n '/^fn trimTrailingSlash(/,/^}/p' "$root/mehc/build/driver/build_spec.meh"
+	sed -n '/^fn cacheField(/,/^}/p; /^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build/cache/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
+	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/build/modules/module_dist.meh"
+	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build/driver/build_commands.meh" | sed '$d'
+	sed -n '/^fn stageInstallPaths(/,/^}/p; /^fn windowsInstallVolume(/,/^}/p' "$root/mehc/build/publication/build_install_transaction.meh"
+	sed -n '/^fn amd64WindowsTarget(/,/^}/p; /^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/platform/link/windows_amd64_target.meh"
+	sed -n '/^fn libraryHeaderPath(/,/^}/p' "$root/mehc/build/publication/build_output_paths.meh"
 	for name in findPathTool dirOf isAppleHost isAppleTarget targetOsName stemName libraryNameFromOutput compilerHostPathList compilerToolSearchPath; do
-		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_tools.meh"
+		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build/driver/build_tools.meh"
 	done
 	sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"
-	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"
+	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"
 } > "$tmp/unit/actual.meh"
-sed -e 's/@mod mehc/@mod packageproof/' -e 's/renameError = os.Rename(/renameError = proofRecordRename(/' "$root/mehc/build_cache_record.meh" > "$tmp/unit/record.meh"
+sed -e 's/@mod mehc/@mod packageproof/' -e 's/renameError = os.Rename(/renameError = proofRecordRename(/' "$root/mehc/build/cache/build_cache_record.meh" > "$tmp/unit/record.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout || true)
 [ -n "$limit" ] || { echo 'timeout command required' >&2; exit 1; }

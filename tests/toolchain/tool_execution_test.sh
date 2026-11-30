@@ -20,19 +20,19 @@ cp "$root/tests/toolchain/fixtures/tool_execution.meh" "$work/unit/main.meh"
 cp "$root/tests/toolchain/fixtures/tool_dependency_inputs.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_delegation_inputs.meh" "$work/unit/"
 cp "$root/tests/toolchain/fixtures/tool_loader_environment.meh" "$work/unit/"
-cp "$root/mehc/build_tool_inputs.meh" "$root/mehc/build_hash.meh" "$root/mehc/tool_execution_common.meh" "$root/mehc/tool_code_identity.meh" "$root/mehc/tool_history_darwin_arm64.meh" "$work/unit/"
-cp "$root/mehc/build_digest_linux.meh" "$work/unit/digest.meh"
-cp "$root/mehc/tool_image_dependencies.meh" "$root/mehc/tool_dependencies_darwin_arm64.meh" \
-	"$root/mehc/tool_snapshot_darwin_arm64.meh" "$root/mehc/build_cache_record.meh" "$work/unit/"
+cp "$root/mehc/build/driver/build_tool_inputs.meh" "$root/mehc/build/cache/build_hash.meh" "$root/mehc/platform/host/tool_execution_common.meh" "$root/mehc/tooling/toolchain/tool_code_identity.meh" "$root/mehc/tooling/toolchain/tool_history_darwin_arm64.meh" "$work/unit/"
+cp "$root/mehc/platform/host/build_digest_linux.meh" "$work/unit/digest.meh"
+cp "$root/mehc/tooling/toolchain/tool_image_dependencies.meh" "$root/mehc/tooling/toolchain/tool_dependencies_darwin_arm64.meh" \
+	"$root/mehc/tooling/toolchain/tool_snapshot_darwin_arm64.meh" "$root/mehc/build/cache/build_cache_record.meh" "$work/unit/"
 # Inject replacement only at the launch boundary; the identity reader, mapped
 # vnode check, kernel query, cleanup and cache-context decisions are production.
 sed -e 's/^fn platformToolCapture(/fn actualPlatformToolCapture(/' \
 	-e 's/code = posix_spawn(/code = proofSpawn(/' \
-	"$root/mehc/tool_execution_darwin_arm64.meh" > "$work/unit/native.meh"
-{ printf '@mod mehc\n@inc os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build_cache.meh"; } > "$work/unit/content.meh"
+	"$root/mehc/platform/host/tool_execution_darwin_arm64.meh" > "$work/unit/native.meh"
+{ printf '@mod mehc\n@inc os\n@inc crypto\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build/cache/build_cache.meh"; } > "$work/unit/content.meh"
 {
 	printf '@mod mehc\n@inc os\n@inc io\nfn diagnosticMessage(message:string) { eprintln("{}", message) }\n'
-	sed -n '/^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build_cache.meh"
+	sed -n '/^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p' "$root/mehc/build/cache/build_cache.meh"
 } > "$work/unit/build_input_read.meh"
 native_linker=$(/usr/bin/xcrun --find ld)
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)

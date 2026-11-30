@@ -4,6 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: cache_record_test.sh COMPILER [STDLIB] [SOURCE_ROOT]}
 stdlib=${2:-"$root/stdlib"}
 source_root=${3:-"$root"}
+. "$root/tests/toolchain/compiler_fixture_source.sh"
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
 case "$stdlib" in /*) ;; *) stdlib="$PWD/$stdlib" ;; esac
 case "$source_root" in /*) ;; *) source_root="$PWD/$source_root" ;; esac
@@ -17,11 +18,13 @@ trap 'exit 1' HUP INT TERM
 timeout=$(command -v gtimeout || command -v timeout)
 mkdir -p "$tmp/unit" "$tmp/fixture" "$tmp/library" "$tmp/shared" "$tmp/artifacts"
 cp "$root/tests/toolchain/fixtures/cache_record/"*.meh "$tmp/unit/"
-cp "$source_root/mehc/build_hash.meh" "$tmp/unit/build_hash.meh"
-if [ -f "$source_root/mehc/build_digest_linux.meh" ]; then cp "$source_root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"; fi
+cp "$(compiler_fixture_source "$source_root" build/cache/build_hash.meh)" "$tmp/unit/build_hash.meh"
+if [ -f "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" ]; then cp "$(compiler_fixture_source "$source_root" platform/host/build_digest_linux.meh)" "$tmp/unit/digest.meh"; fi
 ruby - "$source_root" "$tmp/unit" <<'RUBY'
 root, unit = ARGV
-record = File.read(root + '/mehc/build_cache_record.meh').gsub(/\bos\.Rename\(/, 'auditRename(').gsub('nano()', 'auditNano()').gsub('os.Open(', 'auditRecordOpen(')
+grouped = File.file?(root + '/mehc/sources.meh')
+source = ->(file) { File.join(root, 'mehc', grouped ? file : File.basename(file)) }
+record = File.read(source.call('build/cache/build_cache_record.meh')).gsub(/\bos\.Rename\(/, 'auditRename(').gsub('nano()', 'auditNano()').gsub('os.Open(', 'auditRecordOpen(')
 File.write(unit + '/record.meh', record)
 image = root + '/mehc/targetimage/image.meh'
 if File.file?(image)
@@ -35,16 +38,16 @@ if File.file?(image)
 end
 sets = {
 
- 'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
+ 'build/cache/build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
  'build_target_image.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
- 'build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
- 'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput canonicalPath],
- 'windows_amd64_target.meh' => %w[windowsImportLibraryPath]
+ 'build/publication/build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
+ 'build/driver/build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput canonicalPath],
+ 'platform/link/windows_amd64_target.meh' => %w[windowsImportLibraryPath]
 }
 sets.each do |file, names|
  next if file == 'build_target_image.meh' && File.file?(image)
- path = root + '/mehc/' + file
- path = root + '/mehc/build_core.meh' if file == 'build_target_image.meh' && !File.file?(path)
+ path = source.call(file)
+ path = source.call('build/driver/build_core.meh') if file == 'build_target_image.meh' && !File.file?(path)
  content = File.read(path)
  functions = names.map do |name|
   next if name == 'macosVersion' && File.file?(image)
@@ -54,7 +57,7 @@ sets.each do |file, names|
   fn = fn.gsub('os.Rename(', 'auditOutputRename(').gsub('os.Chmod(', 'auditOutputChmod(').gsub('nano()', 'auditNano()') if name == 'publishCachedOutput'
   fn
  end
- File.write(unit + '/' + file, "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + (File.file?(image) ? "@inc ./targetimage\n" : "") + functions.compact.join("\n") + "\n")
+ File.write(unit + '/' + File.basename(file), "@mod mehc\n@inc ar\n@inc object\n@inc io\n" + (File.file?(image) ? "@inc ./targetimage\n" : "") + functions.compact.join("\n") + "\n")
 end
 RUBY
 sh "$root/tests/toolchain/cache_publication_fixture.sh" "$source_root" "$tmp/unit" faults

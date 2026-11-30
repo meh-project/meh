@@ -11,8 +11,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/runtime_cache_directory/"*.meh "$tmp/unit/"
-sed -e 's/os.Mkdirall(/auditMkdirall(/g' -e 's/os.OpenFd(/auditOpenFd(/g' -e 's/os.SetCloseOnExec(/auditSetCloseOnExec(/g' -e 's/flock(/auditFlock(/g' -e 's/os.Close(/auditClose(/g' -e 's/buildWorkspace(/auditBuildWorkspace(/g' "$root/mehc/build_runtime_cache.meh" > "$tmp/unit/directory.meh"
-{ printf '@mod mehc\n@inc os\n'; sed -n '/^fn buildCachedDiagnosticProviders(/,/^}/p' "$root/mehc/runtime_providers.meh" | sed -e 's/os.Mkdirall(/auditMkdirall(/g' -e 's/os.OpenFd(/auditOpenFd(/g' -e 's/os.SetCloseOnExec(/auditSetCloseOnExec(/g' -e 's/flock(/auditFlock(/g' -e 's/os.Close(/auditClose(/g'; } > "$tmp/unit/providers.meh"
+sed -e 's/os.Mkdirall(/auditMkdirall(/g' -e 's/os.OpenFd(/auditOpenFd(/g' -e 's/os.SetCloseOnExec(/auditSetCloseOnExec(/g' -e 's/flock(/auditFlock(/g' -e 's/os.Close(/auditClose(/g' -e 's/buildWorkspace(/auditBuildWorkspace(/g' "$root/mehc/build/cache/build_runtime_cache.meh" > "$tmp/unit/directory.meh"
+{ printf '@mod mehc\n@inc os\n'; sed -n '/^fn buildCachedDiagnosticProviders(/,/^}/p' "$root/mehc/build/driver/runtime_providers.meh" | sed -e 's/os.Mkdirall(/auditMkdirall(/g' -e 's/os.OpenFd(/auditOpenFd(/g' -e 's/os.SetCloseOnExec(/auditSetCloseOnExec(/g' -e 's/flock(/auditFlock(/g' -e 's/os.Close(/auditClose(/g'; } > "$tmp/unit/providers.meh"
 ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"

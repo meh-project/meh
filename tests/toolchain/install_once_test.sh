@@ -8,12 +8,12 @@ mkdir "$tmp/unit"
 cp "$root/tests/toolchain/fixtures/install_once.meh" "$tmp/unit/main.meh"
 ruby - "$root" "$tmp/unit/production.meh" <<'RUBY'
 root, output = ARGV
-functions = [['build_report.meh', 'reportInstallItem'], ['build_commands.meh', 'removeTree'], ['build_commands.meh', 'removeTreeEntries'], ['build_install.meh', 'installDeclarativeProjects'], ['build_install.meh', 'installMehLibraryPaths'], ['build_install.meh', 'installBuilt'], ['build_install.meh', 'installBuiltOnce'], ['build_install.meh', 'installPath'], ['build_install_transaction.meh', 'stageInstallPaths'], ['build_install_transaction.meh', 'windowsInstallVolume'], ['build_install_transaction.meh', 'collectInstallFiles'], ['build_install_transaction.meh', 'installTransaction'], ['build_install_transaction.meh', 'validateStagedCompiler']].map do |file, name|
+functions = [['build/driver/build_report.meh', 'reportInstallItem'], ['build/driver/build_commands.meh', 'removeTree'], ['build/driver/build_commands.meh', 'removeTreeEntries'], ['build/publication/build_install.meh', 'installDeclarativeProjects'], ['build/publication/build_install.meh', 'installMehLibraryPaths'], ['build/publication/build_install.meh', 'installBuilt'], ['build/publication/build_install.meh', 'installBuiltOnce'], ['build/publication/build_install.meh', 'installPath'], ['build/publication/build_install_transaction.meh', 'stageInstallPaths'], ['build/publication/build_install_transaction.meh', 'windowsInstallVolume'], ['build/publication/build_install_transaction.meh', 'collectInstallFiles'], ['build/publication/build_install_transaction.meh', 'installTransaction'], ['build/publication/build_install_transaction.meh', 'validateStagedCompiler']].map do |file, name|
 	matches = File.read("#{root}/mehc/#{file}").scan(/^fn #{name}\([^\n]*\n\{\n.*?^\}/m)
 	abort "expected one #{name}" unless matches.length == 1
 	matches.first.gsub("targetimage.ArtifactMatchesTarget(", "artifactMatchesTarget(")
 end
-stage = File.read("#{root}/mehc/build_install_transaction.meh")[/^class WindowsInstallStage\n\{\n.*?^\}/m]
+stage = File.read("#{root}/mehc/build/publication/build_install_transaction.meh")[/^class WindowsInstallStage\n\{\n.*?^\}/m]
 abort "missing WindowsInstallStage" unless stage
 File.write(output, "@inc strings\n@inc os\n@inc json\n" + ([stage] + functions).join("\n\n") + "\n")
 RUBY
