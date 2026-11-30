@@ -5,6 +5,7 @@ root=$1
 unit=$2
 mode=$3
 {
+	printf '@inc binary\n'
 	sed '/^fn legacyBuildOutputOwnerPath(/,/^}/d; /^fn buildOutputMayBeReplaced(/,/^}/d' "$root/mehc/build_output_publication.meh"
 	sed -n '/^fn atomicModuleFile(/,/^}/p' "$root/mehc/module_resolver.meh" | sed 's/nano()/os.Pid()/'
 	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
