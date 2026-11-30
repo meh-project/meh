@@ -25,21 +25,28 @@ fn isNativeRuntime(item:json.JsonValue) bool
 	ret boolValue(item, "native") and strings.HasPrefix(item.Get("runtime").Str(), "meh_")
 }
 
+fn isIdentByte(b:byte) bool
+{
+	ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
 fn collectAuditFiles(path:string, out:[]string)
 {
-	if os.Isdir(path)
+	info, le = os.Lstat(path)
+	if le != nil { ret }
+	if info.IsDir()
 	{
 		entries, e = os.Readdir(path)
 		if e != nil { ret }
 		for entry = entries { collectAuditFiles(os.PathJoin(path, entry), out) }
 		ret
 	}
-	if !os.Isreg(path) { ret }
+	if !info.IsRegular() { ret }
 	for suffix = [".o", ".a", ".so", ".dylib"] { if strings.HasSuffix(path, suffix) { ret } }
 	append(out, path)
 }
 
-fn countAuditConsumers(root:string, symbol:string) int64, string
+fn loadAuditCorpus(root:string) []string, []string
 {
 	files = new([]string)
 	for directory = ["mehc", "stdlib", "tests", "scripts"]
@@ -47,17 +54,29 @@ fn countAuditConsumers(root:string, symbol:string) int64, string
 		collectAuditFiles(os.PathJoin(root, directory), files)
 	}
 	collectAuditFiles(os.PathJoin(bootstrapRoot(root), "v0"), files)
-	count:int64 = 0
-	names = new([]string)
+	paths = new([]string)
+	contents = new([]string)
 	for path = files
 	{
 		text, e = os.Readfile(path)
 		if e != nil { continue }
-		hits = strings.Count(text, symbol)
+		append(paths, path)
+		append(contents, text)
+	}
+	ret paths, contents
+}
+
+fn countAuditConsumers(paths:[]string, contents:[]string, symbol:string) int64, string
+{
+	count:int64 = 0
+	names = new([]string)
+	for i = 0; i < len(paths); i += 1
+	{
+		hits = strings.Count(contents[i], symbol)
 		if hits > 0
 		{
 			count += hits
-			append(names, path)
+			append(names, paths[i])
 		}
 	}
 	ret count, strings.Join(names, ",")
@@ -67,18 +86,29 @@ fn runtimeDefinitions(source:string, symbol:string) int64
 {
 	count:int64 = 0
 	pos:int64 = 0
+	raw = strbytes(source)
 	for
 	{
-		at = strings.IndexOf(str(strbytes(source), pos, len(source) - pos), symbol)
+		at = strings.IndexOf(str(raw, pos, len(raw) - pos), symbol)
 		if at < 0 { break }
 		at += pos
 		after = at + len(symbol)
-		rest = str(strbytes(source), after, len(source) - after)
-		open = strings.IndexOf(rest, "(")
-		semi = strings.IndexOf(rest, ";")
-		brace = strings.IndexOf(rest, "{")
-		if open >= 0 and brace >= 0 and (semi < 0 or brace < semi) { count += 1 }
 		pos = after
+		if at > 0 and isIdentByte(raw[at - 1]) { continue }
+		if after < len(raw) and isIdentByte(raw[after]) { continue }
+		cur = after
+		for cur < len(raw) and (raw[cur] == 32 or raw[cur] == 9 or raw[cur] == 10 or raw[cur] == 13) { cur += 1 }
+		if cur >= len(raw) or raw[cur] != 40 { continue }
+		depth:int64 = 0
+		for cur < len(raw)
+		{
+			if raw[cur] == 40 { depth += 1 }
+			else if raw[cur] == 41 { depth -= 1; if depth == 0 { cur += 1; break } }
+			cur += 1
+		}
+		if depth != 0 { continue }
+		for cur < len(raw) and (raw[cur] == 32 or raw[cur] == 9 or raw[cur] == 10 or raw[cur] == 13) { cur += 1 }
+		if cur < len(raw) and raw[cur] == 123 { count += 1 }
 	}
 	ret count
 }
@@ -134,33 +164,36 @@ fn auditRuntime(args:[]string) int64
 		item = first.At(j)
 		if !isNativeRuntime(item) { continue }
 		symbol = item.Get("runtime").Str()
+		name = item.Get("name").Str()
 		append(entries, item)
 		found = false
-		for old = seenSymbols
+		for i = 0; i < len(seenSymbols); i += 1
 		{
-			if old == symbol
+			if seenSymbols[i] == symbol
 			{
-				name = item.Get("name").Str()
-				append(issues, "runtime symbol " + symbol + " is registered by " + strings.Join(seenNames, ", ") + ", " + name)
+				append(issues, "runtime symbol " + symbol + " is registered by " + seenNames[i] + ", " + name)
+				seenNames[i] = seenNames[i] + ", " + name
 				found = true
+				break
 			}
 		}
-		if !found { append(seenSymbols, symbol); append(seenNames, item.Get("name").Str()) }
+		if !found { append(seenSymbols, symbol); append(seenNames, name) }
 	}
 	preprocessed = new([]string)
 	for target = options.targets
 	{
 		text, e = preprocessRuntime(options.compiler, os.PathJoin(bootstrapRoot(root), "v0/runtime/meh_runtime.cpp"), root, target, options.defines)
-		if e != nil { eprintln("error: " + e.str()); ret 1 }
+		if e != nil { eprintln("error: {}", e.str()); ret 1 }
 		label = target
 		if len(label) == 0 { label = "host" }
 		append(preprocessed, label + "|||MEH-SOURCE|||" + text)
 	}
+	corpusPaths, corpusContents = loadAuditCorpus(root)
 	println("runtime-symbol\tdefinition-count\treference-count\tconsumers")
 	for item = entries
 	{
 		symbol = item.Get("runtime").Str()
-		references, files = countAuditConsumers(root, symbol)
+		references, files = countAuditConsumers(corpusPaths, corpusContents, symbol)
 		for row = preprocessed
 		{
 			parts = strings.SplitN(row, "|||MEH-SOURCE|||", 2)
