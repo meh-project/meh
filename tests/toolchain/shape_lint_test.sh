@@ -14,6 +14,8 @@ for rule in redundant-copy redundant-has unused-import unused-declaration; do
 	grep -Fq "warning: [$rule]" "$tmp/findings"
 done
 test "$(grep -cF 'warning: [redundant-copy]' "$tmp/findings")" = 2
+grep -Fq "No references to imported module 'strings'" "$tmp/findings"
+grep -Fq "unused variable 'unusedLocal'" "$tmp/findings"
 if lint --check "$tmp/warnings/main.meh" 2>/dev/null; then exit 1; fi
 lint --check "$tmp/advisory" 2>"$tmp/findings"
 for rule in generic-duplicate match-chain narrow-import; do
