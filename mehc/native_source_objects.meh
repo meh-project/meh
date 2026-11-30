@@ -68,29 +68,106 @@ class NativeSourceObjects
 	}
 }
 
-// These expressions depend only on their scalar arguments. Their backend
-// keys need no global, class layout or callee-body dependencies.
-fn nativeIndependentExpression(n:syntax.Node, parameters:map[string]bool, proof:NativeFragmentWriter) bool
+// A backend may admit a resolved scalar call by supplying its ABI and the
+// body dependencies that could change inlining. Other calls use lowering.
+fn nativeIndependentExpression(n:syntax.Node, parameters:map[string]bool, proof:NativeFragmentWriter, callKey:fn (syntax.Node) string) bool
 {
 	if n == nil { ret false }
 	proof.number(n.kind); proof.text(n.text); proof.number(n.value); proof.number(len(n.parts))
 	if n.kind == syntax.N.IntLit or n.kind == syntax.N.RuneLit or n.kind == syntax.N.BoolLit { ret true }
-	if n.kind == syntax.N.Name { ret parameters[n.text] and n.boundGlobal == "" and n.boundConstant == "" and n.boundEnum == "" }
+	if n.kind == syntax.N.Name or n.kind == syntax.N.Member
+	{
+		if n.kind == syntax.N.Name and parameters[n.text] and n.boundGlobal == "" and n.boundConstant == "" and n.boundEnum == "" { ret true }
+		if callKey == nil { ret false }
+		dependency = callKey(n)
+		proof.text(dependency)
+		ret dependency != ""
+	}
+	if n.kind == syntax.N.Call
+	{
+		if callKey == nil or len(n.extra) + len(n.more) + len(n.tail) != 0 { ret false }
+		dependency = callKey(n)
+		if dependency == "" { ret false }
+		proof.text(dependency)
+		for arg = n.parts { if !nativeIndependentExpression(arg, parameters, proof, callKey) { ret false } }
+		ret true
+	}
 	if n.kind != syntax.N.Group and n.kind != syntax.N.Binary and n.kind != syntax.N.Unary { ret false }
 	if n.text == "/" or n.text == "%" { ret false }
-	for part = n.parts { if !nativeIndependentExpression(part, parameters, proof) { ret false } }
+	for part = n.parts { if !nativeIndependentExpression(part, parameters, proof, callKey) { ret false } }
 	ret len(n.parts) > 0
 }
 
-fn nativeIndependentSignature(n:syntax.Node, sig:compiler.FnSig) string
+fn nativeScalarScope(locals:map[string]bool) map[string]bool
+{
+	scope = new(map[string]bool)
+	for name, _ = locals { scope[name] = true }
+	ret scope
+}
+
+fn nativeIndependentStatements(nodes:[]syntax.Node, parameters:map[string]bool, proof:NativeFragmentWriter, callKey:fn (syntax.Node) string) bool
+{
+	proof.number(len(nodes))
+	for n = nodes
+	{
+		proof.number(n.kind); proof.text(n.text); proof.flag(n.flag)
+		if n.kind == syntax.N.CommentLine or n.kind == syntax.N.Break or n.kind == syntax.N.Continue { continue }
+		if n.kind == syntax.N.VarDecl
+		{
+			if n.boundGlobal != "" or n.boundConstant != "" or n.boundEnum != "" or len(n.extra) > 1 or len(n.parts) > 1 { ret false }
+			if len(n.extra) == 1
+			{
+				spelling = n.extra[0].text
+				if spelling != "bool"
+				{
+					typ = compiler.NumericConversionType(spelling)
+					if typ.kind != compiler.TK.Int and typ.kind != compiler.TK.UInt { ret false }
+				}
+				proof.text(spelling)
+			}
+			if len(n.parts) == 1 and !nativeIndependentExpression(n.parts[0], parameters, proof, callKey) { ret false }
+			parameters[n.text] = true
+			continue
+		}
+		if n.kind == syntax.N.Compound or n.kind == syntax.N.Assign
+		{
+			if len(n.parts) != 2 or n.parts[0].kind != syntax.N.Name or !parameters[n.parts[0].text] or
+				n.text == "/=" or n.text == "%=" or n.text == "/" or n.text == "%" { ret false }
+			for operand = n.parts { if !nativeIndependentExpression(operand, parameters, proof, callKey) { ret false } }
+			continue
+		}
+		if n.kind == syntax.N.For
+		{
+			if n.flag or len(n.extra) != 1 { ret false }
+			scope = nativeScalarScope(parameters)
+			if !nativeIndependentStatements(n.parts, scope, proof, callKey) or
+				!nativeIndependentExpression(n.extra[0], scope, proof, callKey) or
+				!nativeIndependentStatements(n.more, scope, proof, callKey) or
+				!nativeIndependentStatements(n.tail, scope, proof, callKey) { ret false }
+			continue
+		}
+		if n.kind == syntax.N.Block and !n.flag
+		{
+			if !nativeIndependentStatements(n.parts, nativeScalarScope(parameters), proof, callKey) { ret false }
+			continue
+		}
+		if n.kind != syntax.N.If and n.kind != syntax.N.Return { ret false }
+		if len(n.parts) != 1 or !nativeIndependentExpression(n.parts[0], parameters, proof, callKey) { ret false }
+		if n.kind == syntax.N.If and (!nativeIndependentStatements(n.extra, nativeScalarScope(parameters), proof, callKey) or
+			!nativeIndependentStatements(n.more, nativeScalarScope(parameters), proof, callKey)) { ret false }
+	}
+	ret true
+}
+
+fn nativeScalarSignature(n:syntax.Node, sig:compiler.FnSig, callKey:fn (syntax.Node) string) string
 {
 	if n == nil or sig == nil or n.kind != syntax.N.Function or sig.compilerPrivate or sig.naked or sig.unsafe or
-		len(sig.typeParams) != 0 or len(n.tail) != 1 or n.tail[0].kind != syntax.N.Return or len(n.tail[0].parts) != 1 or
+		sig.isExtern or sig.noreturn or sig.rawMehABI or sig.abiSymbol != "" or len(sig.typeParams) != 0 or len(n.tail) == 0 or
 		len(sig.results) != 1 or len(n.extra) != len(sig.params) { ret "" }
 	parameters = new(map[string]bool)
 	proof = new NativeFragmentWriter
 	for parameter = n.extra { parameters[parameter.text] = true; proof.text(parameter.text) }
-	if !nativeIndependentExpression(n.tail[0].parts[0], parameters, proof) { ret "" }
+	if !nativeIndependentStatements(n.tail, parameters, proof, callKey) { ret "" }
 	key = cacheField(sig.module) + cacheField(sig.ownership) + cacheField(moduleDigest(proof.finish()))
 	for group = [sig.params, sig.results]
 	{

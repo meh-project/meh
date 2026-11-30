@@ -1,6 +1,7 @@
 @mod mehc
 @inc os
 @inc compiler
+@inc crypto
 
 fn generateDarwinDebugBundle(image:string, bundle:string, o:BuildOptions) bool
 {
@@ -62,14 +63,74 @@ fn collectDebugPublication(source:string, destination:string, outputs:[]Publicat
 	ret ""
 }
 
-// A debug image cannot be restored from the image-only cache record. Publish
-// the complete prepared companion/header before the image, with rollback on
-// failure, using the existing journalled file-publication protocol.
+// Hash every file in the produced dSYM, including optional dsymutil members.
+// Paths are relative to the bundle so its private and published trees agree.
+fn hashDarwinDebugTree(directory:string, relative:string, state:crypto.Sha256) bool
+{
+	info, e = os.Lstat(directory)
+	if e != nil or !info.IsDir() { ret false }
+	names, e = os.Readdir(directory)
+	if e != nil { ret false }
+	for name = compiler.SortStrings(names)
+	{
+		path = os.PathJoin(directory, name)
+		entry, statError = os.Lstat(path)
+		if statError != nil { ret false }
+		child = relative + "/" + name
+		if entry.IsDir()
+		{
+			cacheDigestField(state, "directory" + child)
+			if !hashDarwinDebugTree(path, child, state) { ret false }
+			continue
+		}
+		if !entry.IsRegular() { ret false }
+		data, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+		if readError != nil { ret false }
+		cacheDigestField(state, "file" + child)
+		cacheDigestField(state, entry.Permissions().str())
+		cacheDigestBytes(state, data)
+	}
+	ret true
+}
+
+fn darwinDebugProof(bundle:string, basename:string) string
+{
+	state = new crypto.Sha256
+	if !hashDarwinDebugTree(bundle, "", state) { ret "" }
+	for member = ["/Contents/Info.plist", "/Contents/Resources/DWARF/" + basename]
+	{
+		info, e = os.Lstat(bundle + member)
+		if e != nil or !info.IsRegular() or info.Size <= 0 { ret "" }
+	}
+	ret "darwin-dsym-v1:" + cacheDigestFinish(state)
+}
+
+// Validate the complete published generation while holding its normal output
+// lock. A miss goes through the linker and journalled bundle publication.
+fn cachedDarwinDebugImage(path:string, record:BuildCacheRecord, library:bool, assembly:bool, renameGuard:fn (string, string) error) bool
+{
+	if len(record.linkProof) == 0 { ret false }
+	guard, failure = beginBuildPublication(path)
+	if failure != "" { ret false }
+	defer guard.cleanup()
+	if !cachedOutputMatches(path, record.artifact, 0o755) or
+		(library and !cachedOutputMatches(libraryHeaderPath(path), record.header, 0o644)) or
+		(assembly and !cachedOutputMatches(path + ".s", record.assembly, 0o644)) { ret false }
+	proof = darwinDebugProof(path + ".dSYM", os.Base(path))
+	if proof == "" or proof != str(record.linkProof) { ret false }
+	ret renameGuard == nil or renameGuard("", "") == nil
+}
+
 fn publishDarwinDebugImage(source:string, destination:string, data:[]byte, bundle:string, header:string, o:BuildOptions) bool
 {
-	if bundle != "" { o.cacheOutput = nil }
 	if o.cacheOutput != nil
 	{
+		if bundle != "" and len(o.cacheOutput.identity) > 0
+		{
+			proof = darwinDebugProof(bundle, os.Base(destination))
+			if proof == "" { o.cacheOutput.identity = "" }
+			else { o.cacheOutput.linkProof = strbytes(proof) }
+		}
 		o.cacheOutput.artifact = data
 		if header != "" { o.cacheOutput.header = strbytes(header) }
 	}

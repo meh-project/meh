@@ -76,73 +76,237 @@ fn amd64ReadFragmentItem(r:NativeFragmentReader) amd64obj.Item
 	ret i
 }
 
-fn amd64StoreScalarBody(code:AMD64LeafCode, first:int64) []byte
+
+fn amd64ReadMachineOperation(r:NativeFragmentReader) AMD64Operation
 {
-	w = new NativeFragmentWriter
-	w.number(code.maximumWords); w.number(code.depth); w.number(code.labels); w.number(code.regions)
-	w.number(len(code.operations) - first)
-	f = code.currentFunction
-	for index = first; index < len(code.operations); index += 1
+	op = new AMD64Operation
+	op.instruction = amd64ReadFragmentInstruction(r); op.expression = amd64ReadFragmentExpression(r)
+	op.directive = amd64ReadFragmentItem(r)
+	op.memoryBarrier = r.number() != 0; op.wideScalarHome = r.number() != 0
+	op.shiftKnown = r.number() != 0; op.literal = r.number() != 0
+	op.omittedCancellationPadding = r.number() != 0; op.referenceSave = r.number() != 0
+	op.resultUses = uint64(r.number()); op.frameWords = r.number(); op.shiftCount = r.number(); op.home = r.number()
+	op.purpose = r.number(); op.region = r.number(); op.weight = r.number()
+	if r.number() != 0
 	{
-		op = code.operations[index]
-		if op.callInfo != nil or op.facts != nil or op.omittedCancellationPadding or op.referenceSave { ret nil }
-		flags = 0
-		if op.memoryBarrier { flags |= 1 }; if op.wideScalarHome { flags |= 2 }
-		if op.shiftKnown { flags |= 4 }; if op.literal { flags |= 8 }
-		w.number(flags); w.number(int64(op.resultUses)); w.number(op.frameWords); w.number(op.shiftCount)
-		w.number(op.home); w.number(op.purpose); w.number(op.region); w.number(op.weight)
-		amd64WriteFragmentInstruction(w, op.instruction); amd64WriteFragmentExpression(w, op.expression)
-		amd64WriteFragmentItem(w, op.directive)
-		depth, recorded = f.returnDepths[index]
-		if recorded { w.number(1); w.number(depth) } else { w.number(0) }
+		info = new AMD64CallInfo; op.callInfo = info
+		info.checkedIndirect = r.number() != 0; info.cancellationLeaf = r.number() != 0; info.releaseCallback = r.number() != 0
+		info.argumentUses = uint64(r.number()); info.indirectCallKey = r.text(); info.rawRolePacket = r.number()
+		if r.number() != 0 { info.arguments = new([]AMD64Argument) }
+		count = r.count()
+		for i = 0; i < count and !r.failed; i += 1
+		{
+			arg = new AMD64Argument; arg.destination = r.number(); arg.home = r.number()
+			arg.literal = r.number() != 0; arg.value = r.number(); append(info.arguments, arg)
+		}
 	}
-	ret w.finish()
+	// Lowered statements have no liveness data yet. The register allocation
+	// and CFG passes run after all functions and their call edges are known.
+	if r.number() != 0 { r.failed = true }
+	ret op
 }
 
-fn amd64RestoreScalarBody(code:AMD64LeafCode, data:[]byte) bool
+class AMD64SourceBody
 {
-	if data == nil { ret false }
-	r = new NativeFragmentReader(data)
-	maximum = r.number(); depth = r.number(); labels = r.number(); regions = r.number()
-	count = r.count()
-	ops = new([]AMD64Operation); returns = new(map[int64]int64)
-	for i = 0; i < count and !r.failed; i += 1
+	ended:bool
+	first:int64
+	labels:int64
+	regions:int64
+	callStart:int64
+	dataStart:int64
+	debugStart:int64
+	code:AMD64LeafCode
+	dependencies:AMD64SourceDependencies
+
+	fn init(c:AMD64LeafCode, d:AMD64SourceDependencies)
 	{
-		op = new AMD64Operation; flags = r.number()
-		op.memoryBarrier = (flags & 1) != 0; op.wideScalarHome = (flags & 2) != 0
-		op.shiftKnown = (flags & 4) != 0; op.literal = (flags & 8) != 0
-		op.resultUses = uint64(r.number()); op.frameWords = r.number(); op.shiftCount = r.number()
-		op.home = r.number(); op.purpose = r.number(); op.region = r.number(); op.weight = r.number()
-		op.instruction = amd64ReadFragmentInstruction(r); op.expression = amd64ReadFragmentExpression(r)
-		op.directive = amd64ReadFragmentItem(r); append(ops, op)
-		if r.number() != 0 { returns[i] = r.number() }
+		self.code = c; self.dependencies = d; self.first = len(c.operations)
+		self.labels = c.labels; self.regions = c.regions
+		self.callStart = len(c.currentFunction.calls); self.dataStart = len(c.constantData)
+		if c.debugInfo != nil { self.debugStart = len(c.debugInfo.current.rows) }
 	}
-	if !r.complete() { ret false }
-	first = len(code.operations)
-	for index, words = returns { code.currentFunction.returnDepths[first + index] = words }
-	for op = ops { append(code.operations, op) }
-	code.maximumWords = maximum; code.depth = depth; code.labels = labels; code.regions = regions
-	ret true
+
+	fn store() []byte
+	{
+		c = self.code; f = c.currentFunction; w = new NativeFragmentWriter
+		if len(f.diagnosticHandlers) != 0 and !self.ended { ret nil }
+		w.flag(self.ended); w.flag(c.sourceCallableFrames); w.number(c.maximumWords); w.number(c.depth); w.number(c.line)
+		w.number(self.labels); w.number(c.labels - self.labels)
+		w.number(self.regions); w.number(c.regions - self.regions)
+		w.number(len(c.sourceCallLookups))
+		targets = new(map[string]bool)
+		for lookup = c.sourceCallLookups { if !lookup.write(w, self.dependencies, targets) { ret nil } }
+		w.number(len(f.calls) - self.callStart)
+		for i = self.callStart; i < len(f.calls); i += 1
+		{
+			edge = f.calls[i]; if !targets[edge.target] or edge.targets != nil or edge.typedRelease { ret nil }
+			w.text(edge.target); w.flag(edge.inlined); w.number(edge.stackBytes); w.text(edge.source); w.number(edge.line)
+		}
+		w.number(len(c.operations) - self.first)
+		for i = self.first; i < len(c.operations); i += 1
+		{
+			op = c.operations[i]
+			if op.facts != nil { ret nil }
+			amd64WriteMachineOperation(w, op)
+			depth, known = f.returnDepths[i]; w.flag(known); if known { w.number(depth) }
+			w.numbers(f.rootCallTemps[i]); w.numbers(f.rootCallTempFlags[i])
+		}
+		w.number(c.constantBytes); w.number(len(c.constantData) - self.dataStart)
+		for i = self.dataStart; i < len(c.constantData); i += 1 { amd64WriteFragmentItem(w, c.constantData[i]) }
+		trial = f.sizeLoop; w.flag(trial != nil)
+		if trial != nil
+		{
+			w.text(trial.begin); w.text(trial.end); w.number(len(trial.operations))
+			for op = trial.operations
+			{
+				if op.facts != nil { ret nil }
+				amd64WriteMachineOperation(w, op)
+			}
+		}
+		if c.debugInfo != nil
+		{
+			rows = c.debugInfo.current.rows
+			w.number(len(rows) - self.debugStart)
+			for index = self.debugStart; index < len(rows); index += 1
+			{
+				row = rows[index]
+				w.text(row.symbol); w.number(row.line); w.text(c.debugInfo.files[row.file - 1])
+			}
+		}
+		ret w.finish()
+	}
+}
+
+class AMD64FragmentLabels
+{
+	names:map[string]string
+	regionDelta:int64
+	regionBase:int64
+
+	fn label(name:string) string
+	{
+		next = self.names[name]
+		if next == "" { ret name }; ret next
+	}
+	fn expression(e:amd64obj.Expression)
+	{
+		if e == nil { ret }
+		e.symbol = self.label(e.symbol); e.subtract = self.label(e.subtract)
+	}
+	fn item(i:amd64obj.Item)
+	{
+		if i == nil { ret }
+		i.name = self.label(i.name); self.expression(i.expression)
+	}
+	fn operation(op:AMD64Operation)
+	{
+		self.expression(op.expression); self.item(op.directive)
+		if op.region > self.regionBase { op.region += self.regionDelta }
+	}
+}
+
+extend class AMD64SourceBody
+{
+	fn restore(data:[]byte) bool
+	{
+		if data == nil { ret false }
+		r = new NativeFragmentReader(data); c = self.code
+		ended = r.number() != 0; callableFrames = r.number() != 0
+		maximum = r.number(); depth = r.number(); line = r.number()
+		oldLabels = r.number(); count = r.count()
+		labels = new AMD64FragmentLabels; labels.names = new(map[string]string)
+		if oldLabels != self.labels
+		{
+			for i = 1; i <= count; i += 1
+			{ labels.names["Lamd64leaf" + (oldLabels + i).str()] = "Lamd64leaf" + (self.labels + i).str() }
+		}
+		nextLabel = self.labels + count
+		labels.regionBase = r.number(); labels.regionDelta = self.regions - labels.regionBase
+		nextRegion = self.regions + r.count()
+		lookups = new([]AMD64SourceLookup); count = r.count()
+		for i = 0; i < count and !r.failed; i += 1
+		{
+			append(lookups, amd64ReadSourceLookup(r, self.dependencies))
+		}
+		calls = new([]AMD64ScalarCallEdge); count = r.count()
+		for i = 0; i < count and !r.failed; i += 1
+		{
+			edge = new AMD64ScalarCallEdge; edge.target = r.text(); edge.inlined = r.number() != 0
+			edge.stackBytes = r.number(); edge.source = r.text(); edge.line = r.number(); append(calls, edge)
+		}
+		ops = new([]AMD64Operation); returns = new(map[int64]int64); count = r.count()
+		roots = new(map[int64][]int64); flags = new(map[int64][]int64)
+		for i = 0; i < count and !r.failed; i += 1
+		{
+			op = amd64ReadMachineOperation(r); append(ops, op)
+			if r.number() != 0 { returns[self.first + i] = r.number() }
+			homes = amd64ReadSourceHomes(r); if homes != nil { roots[self.first + i] = homes }
+			homes = amd64ReadSourceHomes(r); if homes != nil { flags[self.first + i] = homes }
+		}
+		constantBytes = r.number(); count = r.count(); constants = new([]amd64obj.Item)
+		for i = 0; i < count and !r.failed; i += 1
+		{
+			item = amd64ReadFragmentItem(r); if item == nil { ret false }; append(constants, item)
+		}
+		trial:AMD64SizeLoop = nil
+		if r.number() != 0
+		{
+			trial = new AMD64SizeLoop; trial.begin = labels.label(r.text()); trial.end = labels.label(r.text())
+			trial.operations = new([]AMD64Operation); count = r.count()
+			for i = 0; i < count and !r.failed; i += 1
+			{
+				op = amd64ReadMachineOperation(r); append(trial.operations, op)
+			}
+		}
+		rows = new([]AMD64DebugLine); files = new([]string)
+		if c.debugInfo != nil
+		{
+			count = r.count()
+			for i = 0; i < count and !r.failed; i += 1
+			{
+				row = new AMD64DebugLine; row.symbol = labels.label(r.text()); row.line = r.number()
+				append(rows, row); append(files, r.text())
+			}
+		}
+		if !r.complete() { ret false }
+		// Register callees in the original lookup order, including calls
+		// that were inlined. Module order determines object symbol order.
+		for lookup = lookups { lookup.replay(c, labels) }
+		if callableFrames { c.module.callableFrames = true }
+		f = c.currentFunction
+		for edge = calls { append(f.calls, edge) }
+		for index, words = returns { f.returnDepths[index] = words }
+		for index, slots = roots { f.rootCallTemps[index] = slots }
+		for index, slots = flags { f.rootCallTempFlags[index] = slots }
+		for op = ops { labels.operation(op); append(c.operations, op) }
+		for item = constants { labels.item(item); append(c.constantData, item) }
+		if trial != nil { for op = trial.operations { labels.operation(op) } }
+		for i, row = rows
+		{
+			row.file = c.debugInfo.file(files[i]); append(c.debugInfo.current.rows, row)
+		}
+		f.sizeLoop = trial; c.constantBytes = constantBytes; c.maximumWords = maximum; c.depth = depth
+		c.labels = nextLabel; c.regions = nextRegion; c.line = line; self.ended = ended
+		ret true
+	}
 }
 
 fn amd64SourceStatements(n:syntax.Node, sig:compiler.FnSig, code:AMD64LeafCode) bool
 {
-	if code.sourceObjects == nil or code.debugInfo != nil or code.module.addressSanitizer { ret code.statements(n.tail) }
-	signature = nativeIndependentSignature(n, sig)
-	if signature == "" { ret code.statements(n.tail) }
+	if code.sourceObjects == nil or code.module.addressSanitizer { ret code.statements(n.tail) }
+	dependencies = new AMD64SourceDependencies(code); key = dependencies.key(n, sig)
+	if key == "" { ret code.statements(n.tail) }
 	file = code.sourceObjects.file(n.source)
 	if file == nil { ret code.statements(n.tail) }
-	f = code.currentFunction
-	key = cacheField(code.module.symbol(f)) + signature + cacheField(f.exported.str()) + cacheField(code.trackRootCalls.str()) +
-		cacheField(code.labels.str()) + cacheField(code.regions.str()) + cacheField(code.maximumWords.str()) +
-		cacheField(code.depth.str()) + cacheField(code.homeCount.str()) + cacheField(f.rawReturnRole.str())
-	if amd64RestoreScalarBody(code, file.read(key))
+	body = new AMD64SourceBody(code, dependencies)
+	if body.restore(file.read(key))
 	{
-		compiler.RecordDecision("reuse-native-function", n.source, f.symbol, "amd64")
-		ret true
+		compiler.RecordDecision("reuse-native-function", n.source, code.currentFunction.symbol, "amd64"); ret body.ended
 	}
-	first = len(code.operations)
-	ended = code.statements(n.tail)
-	if ended and code.error == "" and len(f.calls) == 0 { file.store(key, amd64StoreScalarBody(code, first)) }
+	code.sourceCallLookups = new([]AMD64SourceLookup)
+	code.sourceCallableFrames = false
+	ended = code.statements(n.tail); body.ended = ended
+	if code.error == "" { file.store(key, body.store()) }
+	code.sourceCallLookups = nil
 	ret ended
 }

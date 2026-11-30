@@ -1,12 +1,118 @@
 @mod mehc
 @inc arm64
 @inc arm64obj
+@inc strings
+@inc compiler
+@inc syntax
+
+fn arm64ScalarNameDependency(n:syntax.Node, s:Arm64State) string
+{
+	key = arm64GlobalKey(n, s)
+	if key != ""
+	{
+		t = s.globalTypes[key]
+		if t == nil or (!arm64IntegerType(t) and t.kind != compiler.TK.Bool) { ret "" }
+		ret "global" + cacheField(key) + cacheField(arm64TypeKey(t)) + cacheField(s.importedGlobals[key].str())
+	}
+	key = arm64EnumKey(n, s)
+	if key != "" { ret "enum" + cacheField(key) + cacheField(s.enumValues[key].str()) }
+	key = arm64ConstantKey(n, s); decl = s.constantNodes[key]
+	if key == "" or decl == nil or len(decl.parts) != 1 { ret "" }
+	value = decl.parts[0]
+	if value.kind != syntax.N.IntLit and value.kind != syntax.N.RuneLit and value.kind != syntax.N.BoolLit { ret "" }
+	ret "constant" + cacheField(key) + cacheField(arm64TypeKey(arm64DeclaredType(decl.text2, s))) +
+		cacheField(value.kind.str()) + cacheField(value.text) + cacheField(value.value.str())
+}
+
+fn arm64ScalarFrameKey(s:Arm64State) string
+{
+	w = new NativeFragmentWriter
+	w.text(s.primaryModule); w.flag(s.usesCoroutines); w.flag(s.allocateLocals)
+	w.flag(s.optimiseMachine); w.flag(s.vectorLoops); w.flag(s.checkedDivision); w.flag(s.burstFunction)
+	w.numbers([s.frameSize, s.localCount, s.outgoingSlots, s.scratchBase, s.scratchStride,
+		s.cancellationFrameSlot, s.cancellationTemporaryBase, s.cancellationTemporaryStride, s.coroutineScopeSlot])
+	names = new([]string); for name, _ = s.locals { append(names, name) }
+	for name = compiler.SortStrings(names)
+	{
+		w.text(name); w.number(s.locals[name]); w.text(arm64TypeKey(s.localTypes[name])); w.text(s.scalarRegisters[name])
+	}
+	arm64ScalarLoopFacts(w, s.currentFunction.tail, s)
+	ret moduleDigest(w.finish())
+}
+
+fn arm64ScalarLoopFacts(w:NativeFragmentWriter, nodes:[]syntax.Node, s:Arm64State)
+{
+	for n = nodes
+	{
+		if n.kind == syntax.N.For
+		{
+			w.number(nativeLoopUnrollCount(n, s.analysedScalarTypes, s.unrollMode, true))
+			if s.compareLoopSize { w.number(nativeLoopUnrollCount(n, s.analysedScalarTypes, "size", false)) }
+			arm64ScalarLoopFacts(w, n.tail, s)
+		}
+		if n.kind == syntax.N.If { arm64ScalarLoopFacts(w, n.extra, s); arm64ScalarLoopFacts(w, n.more, s) }
+		if n.kind == syntax.N.Block { arm64ScalarLoopFacts(w, n.parts, s) }
+	}
+}
+
+// Function-local labels are assigned from the module sequence. Restore only
+// definitions owned by this fragment and their users; an external relocation
+// can have any spelling and must retain its linker identity.
+class Arm64FragmentLabels
+{
+	first:int64
+	end:int64
+	delta:int64
+	names:map[string]string
+
+	fn init(first:int64, end:int64, base:int64)
+	{
+		self.first = first; self.end = end; self.delta = base - first
+		self.names = new(map[string]string)
+	}
+
+	fn collect(items:[]arm64obj.Item)
+	{
+		for item = items
+		{
+			if item.kind != arm64obj.ItemLabel { continue }
+			label = item.name
+			if !strings.HasPrefix(label, "Lmeh") and !strings.HasPrefix(label, ".Lmeh") and !strings.HasPrefix(label, "Ltyped_scalar.") { continue }
+			i = 4
+			for i < len(label) and (label[i] < 48 or label[i] > 57) { i += 1 }
+			j = i; for j < len(label) and label[j] >= 48 and label[j] <= 57 { j += 1 }
+			if i == j { continue }
+			n, valid = parseInt(label[i:j])
+			if valid and n >= self.first and n < self.end
+			{ self.names[label] = label[:i] + (n + self.delta).str() + label[j:] }
+		}
+	}
+
+	fn name(original:string) string
+	{
+		value, found = self.names[original]; if found { ret value }; ret original
+	}
+
+	fn apply(items:[]arm64obj.Item)
+	{
+		for item = items
+		{
+			if item.kind == arm64obj.ItemLabel { item.name = self.name(item.name) }
+			if item.expression != nil
+			{
+				item.expression.symbol = self.name(item.expression.symbol)
+				item.expression.subtract = self.name(item.expression.subtract)
+			}
+		}
+	}
+}
 
 fn arm64WriteFragmentItems(w:NativeFragmentWriter, items:[]arm64obj.Item) bool
 {
 	w.number(len(items))
 	for item = items
 	{
+		if item == nil { ret false }
 		w.number(item.kind)
 		if item.kind == arm64obj.ItemInstruction
 		{
@@ -63,13 +169,19 @@ fn arm64ReadFragmentItems(r:NativeFragmentReader) []arm64obj.Item
 class Arm64NativeFragment
 {
 	items:[]arm64obj.Item
+	firstLabel:int64
 	nextLabel:int64
 	inlinePlan:Arm64InlineLeafPlan
+	globals:[]string
+	effects:Arm64FragmentEffects
 
 	fn encode() []byte
 	{
 		w = new NativeFragmentWriter
-		w.number(self.nextLabel)
+		w.number(self.firstLabel); w.number(self.nextLabel)
+		w.number(len(self.globals)); for key = self.globals { w.text(key) }
+		w.flag(self.effects != nil)
+		if self.effects != nil and !self.effects.encode(w) { ret nil }
 		if !arm64WriteFragmentItems(w, self.items) { ret nil }
 		p = self.inlinePlan
 		if p == nil { w.number(0); ret w.finish() }
@@ -89,11 +201,13 @@ class Arm64NativeFragment
 	}
 }
 
-fn arm64ReadNativeFragment(data:[]byte) Arm64NativeFragment
+fn arm64ReadNativeFragment(data:[]byte, base:int64, s:Arm64State) Arm64NativeFragment
 {
 	if data == nil { ret nil }
 	r = new NativeFragmentReader(data)
-	f = new Arm64NativeFragment; f.nextLabel = r.number()
+	f = new Arm64NativeFragment; f.firstLabel = r.number(); f.nextLabel = r.number()
+	globals = r.count(); for i = 0; i < globals and !r.failed; i += 1 { append(f.globals, r.text()) }
+	if r.number() != 0 { f.effects = new Arm64FragmentEffects; f.effects.decode(r) }
 	f.items = arm64ReadFragmentItems(r)
 	if r.number() == 1
 	{
@@ -111,6 +225,17 @@ fn arm64ReadNativeFragment(data:[]byte) Arm64NativeFragment
 		}
 		f.inlinePlan = p
 	}
-	if !r.complete() or f.nextLabel < 0 { ret nil }
+	if !r.complete() or f.firstLabel < 0 or f.nextLabel < f.firstLabel { ret nil }
+	if base != f.firstLabel or f.effects != nil
+	{
+		labels = new Arm64FragmentLabels(f.firstLabel, f.nextLabel, base)
+		labels.collect(f.items)
+		if f.inlinePlan != nil { for part = f.inlinePlan.code.parts { labels.collect(part.items) } }
+		if f.effects != nil and !f.effects.bind(s, labels) { ret nil }
+		labels.apply(f.items)
+		if f.inlinePlan != nil { for part = f.inlinePlan.code.parts { labels.apply(part.items) } }
+		if f.effects != nil { f.effects.replay(s, labels) }
+		f.nextLabel += labels.delta
+	}
 	ret f
 }

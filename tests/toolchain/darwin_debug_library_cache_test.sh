@@ -62,7 +62,12 @@ for backend in ${MEH_DEBUG_LIBRARY_BACKENDS:-external native}; do
   [ -n "$image_uuid" ] && [ "$image_uuid" = "$debug_uuid" ] || { printf 'image/debug UUID mismatch\n' >&2; exit 1; }
   "$dwarfdump" --debug-line "$bundle" > "$tmp/$backend-$pass.lines"
   grep -Fq 'sample.meh' "$tmp/$backend-$pass.lines"
-  if grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$pass.log"; then printf 'image-only cache reused a debug library\n' >&2; exit 1; fi
+  if [ "$pass" != warm ] && grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$pass.log"; then
+   printf 'build reused a debug image with a missing companion\n' >&2; exit 1
+  fi
+  if [ "$pass" = warm ] && [ "$backend" = native ]; then
+   grep -Fq "BUILD $output: up to date (cached)" "$tmp/$backend-$pass.log" || { cat "$tmp/$backend-$pass.log" >&2; exit 1; }
+  fi
  done
  printf 'Debug library cache policy: %s dSYM generation/recreation/UUID controls passed\n' "$backend"
 done

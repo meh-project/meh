@@ -13,6 +13,7 @@ mode=$3
 class BuildOptions
 {
 	buildOutputPath:string
+	debugInfo:bool
 	freestanding:bool
 	trackOutputOwner:bool
 	outputOwnerExpected:string
@@ -21,6 +22,7 @@ class BuildOptions
 	outputAssembly:[]byte
 }
 fn collectDebugPublication(_:string, _:string, _:[]PublicationFile, _:PublicationGuard) string { ret "unexpected debug bundle in cache fixture" }
+fn cachedDarwinDebugImage(_:string, _:BuildCacheRecord, _:bool, _:bool, _:fn (string, string) error) bool { ret false }
 fn forcedCacheOutput(path:string) BuildOptions
 {
 	o = new BuildOptions

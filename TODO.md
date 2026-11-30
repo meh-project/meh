@@ -6,6 +6,13 @@ See [compiler status](../meh-docs/compiler-status.md) for findings and the
 The release build targets are macOS, Linux and FreeBSD on AMD64 and
 ARM64, and Windows on AMD64.
 
+## Incremental native builds
+
+- Persist capture layouts, indirect-call targets, interface tables and coroutine
+  cleanup registrations so their unchanged function bodies can skip lowering.
+- Persist semantic dependencies for generics and managed bodies so unrelated
+  file edits can skip their body checks.
+
 ## Windows AMD64
 
 - Verify Windows Unix-domain sockets.

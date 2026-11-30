@@ -25,3 +25,10 @@ events identify restored artefacts and the selected compiler cache epoch.
 An AMD64 hosted object-cache hit identifies its object record and identity.
 A warm replay can restore a complete executable before function reachability
 runs. Its record describes the replay and the restored executable.
+
+After a source edit, `reuse-parse` identifies files read from the syntax
+cache. `reuse-checked-body` and `reuse-native-function` identify functions
+that skipped body checking and native code generation respectively.
+`reuse-machine-code` identifies a later hit after lowering, and `reuse-object`
+identifies a cached assembly object. A callee, type layout or assembly include
+change can invalidate a contribution in another file.

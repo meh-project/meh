@@ -253,6 +253,12 @@ Pass `--cache-compiler-epoch VALUE` to replace that identity with an explicit
 epoch across compiler rebuilds. Change the epoch when the new compiler should
 regenerate code. Source, target, tool and provider inputs are checked in either mode.
 
+An up-to-date target reports `up to date (cached)` and keeps its output in
+place. After an edit, native builds can reuse parsed files, checked function
+bodies, generated code and assembly objects. Changes to inlined callees,
+record layouts or included assembly can also require rebuilding their callers
+or consumers. Use `--record FILE` to see which stages ran.
+
 Hosted native AMD64 builds with local standard-library code reuse the
 relocatable Meh object when switching system linkage or stripping. The
 linker still runs with the requested settings. Builds with different Meh

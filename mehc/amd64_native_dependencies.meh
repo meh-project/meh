@@ -1,0 +1,234 @@
+@mod mehc
+@inc compiler
+@inc strings
+@inc syntax
+
+// Resolve the facts the scalar lowerer may read outside the current source.
+// Home slots are local to a function, while analyser binding IDs can be
+// renumbered by unrelated files.
+class AMD64SourceDependencies
+{
+	code:AMD64LeafCode
+	proof:NativeFragmentWriter
+	targets:map[string]string
+	nodeIds:map[uint64]int64
+	nodes:[]syntax.Node
+
+	fn init(code:AMD64LeafCode)
+	{
+		self.code = code
+		self.proof = new NativeFragmentWriter
+		self.targets = new(map[string]string)
+		self.nodeIds = new(map[uint64]int64)
+		self.nodes = new([]syntax.Node)
+	}
+
+	fn addNode(n:syntax.Node)
+	{
+		id = amd64RecordAddressKey(n)
+		if self.nodeIds[id] != 0 { ret }
+		append(self.nodes, n); self.nodeIds[id] = len(self.nodes)
+	}
+
+	fn typ(t:compiler.SType) bool
+	{
+		if t == nil { ret false }
+		w = self.proof
+		w.number(t.kind); w.number(t.width); w.text(t.name); w.text(t.ownership); w.flag(t.nullable)
+		if amd64LeafType(t) { ret !amd64RuntimeHandleType(t) }
+		if self.code.stringType(t) { ret true }
+		if self.code.listType(t)
+		{
+			if !strings.HasPrefix(t.name, "list:") { ret false }
+			element = self.code.module.analyser.storedTypeFromName(t.name[5:])
+			ret amd64LeafType(element) and !amd64RuntimeHandleType(element)
+		}
+		if t.kind != compiler.TK.Struct { ret false }
+		info = self.code.module.analyser.structs[t.name]
+		if info == nil or info.isUnion or info.isVariant or len(info.methods) != 0 { ret false }
+		w.flag(info.isClass)
+		w.number(len(info.fields))
+		for field = info.fields
+		{
+			if !amd64LeafType(field.typ) or amd64RuntimeHandleType(field.typ) { ret false }
+			w.text(field.name); w.number(field.typ.kind); w.number(field.typ.width)
+		}
+		ret true
+	}
+
+	fn signature(sig:compiler.FnSig) bool
+	{
+		if sig == nil or sig.unsafe or sig.naked or sig.isExtern or sig.noreturn or sig.compilerPrivate or
+			sig.rawMehABI or sig.abiSymbol != "" or len(sig.typeParams) != 0 or len(sig.results) > 1 { ret false }
+		self.proof.text(sig.ownership); self.proof.flag(sig.unchecked)
+		self.proof.number(sig.borrowResultParameter); self.proof.numbers(sig.borrowResultParameters)
+		for group = [sig.params, sig.results]
+		{
+			self.proof.number(len(group))
+			for typ = group { if !self.typ(typ) { ret false } }
+		}
+		ret true
+	}
+
+	fn call(n:syntax.Node) bool
+	{
+		code = self.code
+		if code.types.Conversion(n) { self.proof.text("conversion"); ret true }
+		if (n.text == "len" or n.text == "cap") and len(n.parts) == 1 and code.types.CallTarget(n) == ""
+		{
+			t = code.types.Type(n.parts[0])
+			if (code.stringType(t) and n.text == "len") or (code.listType(t) and code.types.CollectionBuiltin(n))
+			{ self.proof.text(n.text); ret true }
+		}
+		module = code.module
+		name = code.types.CallTarget(n); if name == "" { ret false }
+		sig = module.analyser.functions[name]; node = module.analyser.functionNodes[name]
+		if node == nil or node.kind != syntax.N.Function or !self.signature(sig) or
+			sig.module != code.currentFunction.sig.module or sig.module == "runtime" or
+			module.rawCallRoles[amd64RecordAddressKey(node)] != nil { ret false }
+		for group = [sig.params, sig.results] { for t = group { if !amd64LeafType(t) { ret false } } }
+		owner = sig.module; if owner == "" { owner = "main" }
+		key = name; if !strings.HasPrefix(key, owner + ".") { key = owner + "." + name }
+		callee = module.functions[key]
+		symbol = "meh.private." + key; exported = false; leaf = false
+		if callee != nil
+		{
+			if callee.node != node or callee.provider != "" or callee.rawRoles != nil or callee.rawCallbackTarget != "" or callee.indirectTargetSlot != 0 { ret false }
+			symbol = callee.symbol; exported = callee.exported; leaf = callee.cancellationLeaf
+		}
+		if module.sharedStdlibConsumer and module.stdlibFunctionSymbol(key, node, sig) != "" { ret false }
+		if module.checkedRuntimeCallback(symbol) { ret false }
+		self.proof.text(name); self.proof.text(key); self.proof.text(symbol)
+		self.proof.flag(exported); self.proof.flag(leaf)
+		self.targets[name] = key
+		// Only a single-return body may be substituted at this call site.
+		if !exported and node != code.currentFunction.node and code.pipeline == "registers" and len(module.globals) == 0 and
+			len(node.tail) == 1 and node.tail[0].kind == syntax.N.Return and len(node.tail[0].parts) == 1
+		{
+			inlineKey = nativeScalarSignature(node, sig, nil)
+			if inlineKey == "" { ret false }
+			self.proof.text(inlineKey); self.proof.text(node.section); self.proof.number(node.align)
+		}
+		else { self.proof.text("") }
+		ret true
+	}
+
+	fn tree(n:syntax.Node, depth:int64) bool
+	{
+		if n == nil or depth > 192 or n.coFlag != 0 or n.coLoopFlag != 0 { ret false }
+		self.addNode(n)
+		w = self.proof; w.number(n.kind); w.text(n.text); w.number(n.value); w.flag(n.flag)
+		if n.boundEnum != ""
+		{
+			info = self.code.module.analyser.enums[n.boundEnum]
+			if info == nil { ret false }
+			value, found = info.entries[n.text]
+			if !found { ret false }
+			w.text(n.boundEnum); w.number(value)
+			ret self.typ(self.code.types.Type(n))
+		}
+		if n.boundConstant != ""
+		{
+			declaration = self.code.module.analyser.constNodes[n.boundConstant]
+			if declaration == nil or len(declaration.parts) != 1 or !self.typ(self.code.types.Type(n)) { ret false }
+			w.text(n.boundConstant)
+			ret self.tree(declaration.parts[0], depth + 1)
+		}
+		if n.boundGlobal != ""
+		{
+			if !self.typ(self.code.module.globals[n.boundGlobal]) { ret false }
+			w.text(self.code.module.globalSymbol(n.boundGlobal))
+		}
+		match (n.kind)
+		{
+			case syntax.N.Call:
+				if !self.call(n) { ret false }
+			case syntax.N.VarDecl, syntax.N.Name:
+				if n.boundGlobal == "" and n.text != "_"
+				{
+					b = self.code.types.Binding(n)
+					if b == nil or !self.typ(b.typ) { ret false }
+					home = self.code.homes[b.identity]
+					if self.code.recordHomes != nil
+					{
+						record = self.code.recordHomes.bindings[b.identity]
+						if record != nil
+						{
+							home = record.first; w.number(record.pointer); w.number(record.parameterSlot)
+							w.flag(record.conditional); w.flag(record.initialised); w.flag(record.tree)
+						}
+					}
+					if home == 0 { ret false }; w.number(home)
+				}
+			case syntax.N.Member:
+			{
+				if n.boundGlobal != "" { ret true }
+				if len(n.parts) != 1 { ret false }
+				receiver = self.code.types.Type(n.parts[0])
+				if receiver == nil or receiver.kind != compiler.TK.Struct { ret false }
+				if self.code.module.managedRuntime()
+				{
+					info = self.code.module.analyser.structs[receiver.name]
+					if info == nil { ret false }; index = amd64RecordFieldIndex(info, n.text)
+					if index < 0 or !self.typ(info.fields[index].typ) { ret false }
+					w.number(self.code.heapFieldOffset(info, index))
+				}
+				else
+				{
+					if self.code.recordHomes == nil { ret false }
+					slot, typ = self.code.recordField(n)
+					if slot == 0 or !self.typ(typ) { ret false }; w.number(slot)
+				}
+			}
+			case syntax.N.Binary, syntax.N.Compound:
+				if (n.text == "/" or n.text == "%") and !self.code.module.hostedRuntime { ret false }
+			case syntax.N.Block:
+				if n.flag { ret false }
+			case syntax.N.IntLit, syntax.N.RuneLit, syntax.N.BoolLit, syntax.N.FloatLit, syntax.N.StringLit, syntax.N.Unary, syntax.N.Group, syntax.N.If, syntax.N.For, syntax.N.Return, syntax.N.Break, syntax.N.Continue, syntax.N.ExprStmt, syntax.N.Assign, syntax.N.Type, syntax.N.CommentLine:
+				w.number(0)
+			default: ret false
+		}
+		t = self.code.types.Type(n); w.flag(t != nil)
+		if t != nil and t.kind != compiler.TK.Void and !self.typ(t) { ret false }
+		h = self.code.heap
+		if h != nil
+		{
+			id = amd64RecordAddressKey(n); w.number(h.entries[id]); w.number(h.loops[id])
+			d = h.firstDeclarations[id]
+			w.number(self.code.homes[d]); w.flag(self.code.provenMapBindings[d])
+		}
+		for group = [n.parts, n.extra, n.more, n.tail]
+		{
+			w.number(len(group))
+			for part = group { if !self.tree(part, depth + 1) { ret false } }
+		}
+		ret true
+	}
+
+	fn key(n:syntax.Node, sig:compiler.FnSig) string
+	{
+		c = self.code; f = c.currentFunction
+		if n.kind != syntax.N.Function or !self.signature(sig) or (c.valueRecords != nil and len(c.valueRecords.flags) != 0) or
+			len(c.defers) != 0 or c.cancellationBase != 0 or f.rawRoles != nil or f.rawReturnRole != 0 or
+			len(c.rawPointerFlags) != 0 or c.module.threadSanitizer or c.module.checkedArithmetic or len(f.diagnosticHandlers) != 0 { ret "" }
+		w = self.proof
+		w.text(c.module.symbol(f)); w.flag(f.exported); w.flag(c.trackRootCalls)
+		w.flag(len(c.module.globals) > 0); w.flag(c.module.hostedRuntime); w.flag(c.module.checkedCallableABI)
+		w.flag(c.module.usesSynchronousRuntimeEntries()); w.flag(c.module.cancellationFrames)
+		w.flag(c.heap != nil)
+		if c.heap != nil
+		{
+			h = c.heap; w.numbers(h.parents); w.number(h.current); w.flag(h.automaticValues)
+			w.number(len(h.order))
+			for binding = h.order
+			{
+				if !self.typ(h.types[binding]) { ret "" }
+				w.number(c.homes[binding]); w.number(h.owners[binding]); w.flag(h.borrowedParameters[binding])
+			}
+		}
+		w.number(c.maximumWords); w.number(c.depth); w.number(c.homeCount)
+		self.addNode(n); for p = n.extra { self.addNode(p) }
+		for statement = n.tail { if !self.tree(statement, 0) { ret "" } }
+		ret "body-v6/" + moduleDigest(w.finish())
+	}
+}
