@@ -56,6 +56,20 @@ class ServerConnection {
 			documentSelector: [{ language: "meh", scheme: "file" }, { language: "meh", scheme: "untitled" }],
 			initializationOptions: { shape: config.get("shape"), target: config.get("target") },
 			middleware: {
+				async provideCodeActions(document, range, context, token, next) {
+					const version = document.version;
+					const actions = await next(document, range, context, token);
+					if (document.version !== version || token.isCancellationRequested) return [];
+					// The 8.x client drops TextDocumentEdit versions when converting
+					// code actions. Keep the source version until the user applies it.
+					for (const action of actions || []) {
+						if (!action.edit || action.command) continue;
+						action.command = {title: action.title, command: "meh.applyShapeQuickFix",
+							arguments: [document.uri.toString(), version, action.edit]};
+						action.edit = undefined;
+					}
+					return actions;
+				},
 				async provideRenameEdits(document, position, newName, token) {
 					const params = { textDocument: { uri: document.uri.toString() }, position, newName };
 					const change = await client.sendRequest("textDocument/rename", params, token);

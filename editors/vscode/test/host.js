@@ -32,9 +32,20 @@ exports.run = async function () {
 		if (!finding) await new Promise(resolve => setTimeout(resolve, 100));
 	}
 	assert.ok(finding, "expected match-chain advisory");
-	const actions = await vscode.commands.executeCommand("vscode.executeCodeActionProvider", chain.uri, finding.range, "quickfix");
-	const fix = actions.find(a => a.title === "Replace if chain with match");
-	assert.ok(fix?.edit && await vscode.workspace.applyEdit(fix.edit));
+	async function quickFix() {
+		const actions = await vscode.commands.executeCommand("vscode.executeCodeActionProvider", chain.uri, finding.range, "quickfix");
+		const action = actions.find(a => a.title === "Replace if chain with match");
+		assert.ok(action?.command);
+		return () => vscode.commands.executeCommand(action.command.command, ...action.command.arguments);
+	}
+	const stale = await quickFix();
+	const furtherEdit = new vscode.WorkspaceEdit();
+	furtherEdit.insert(chain.uri, chain.lineAt(chain.lineCount - 1).range.end, "\n// Another edit.\n");
+	assert.ok(await vscode.workspace.applyEdit(furtherEdit));
+	assert.equal(await stale(), false);
+	assert.match(chain.getText(), /if   code==17/);
+	const apply = await quickFix();
+	assert.equal(await apply(), true);
 	assert.match(chain.getText(), /match code/);
 	const config = vscode.workspace.getConfiguration("meh");
 	await config.update("languageServer.path", path.join(root, "absent-mehlange"), vscode.ConfigurationTarget.Workspace);

@@ -20,6 +20,14 @@ function activate(context) {
 			connection = new ServerConnection(setConnected);
 			await connection.start();
 		}),
+		vscode.commands.registerCommand("meh.applyShapeQuickFix", (uri, version, edit) => {
+			const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri);
+			if (!doc || doc.version !== version) {
+				void vscode.window.showInformationMessage("The Meh source changed. Request the quick fix again.");
+				return false;
+			}
+			return vscode.workspace.applyEdit(edit);
+		}),
 		vscode.commands.registerCommand("meh.check", () => runCompiler("check")),
 		vscode.commands.registerCommand("meh.build", () => runCompiler("build")),
 		vscode.commands.registerCommand("meh.run", () => runCompiler("run")),
