@@ -27,3 +27,5 @@
 - Resolve cross-target sysroots from installed `mehc` toolchain plugins
   (`MEH_PLUGIN_DIR`, `XDG_CACHE_HOME/meh/plugins`, `$HOME/.cache/meh/plugins`)
   when explicit sysroot overrides are unset.
+- Work in a single thread without spawning subagents unless explicitly
+  requested, to keep token and quota usage low.
