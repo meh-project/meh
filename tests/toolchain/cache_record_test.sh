@@ -38,7 +38,8 @@ sets = {
  'build_cache.meh' => %w[buildCacheRecordPath writeArtifactBytes writeArtifactFile writeArtifactTemporary cachedOutputMatches restoreCachedOutput restoreGuardedCachedOutput publishCachedOutput cachedArtifactMatchesTarget cacheArtifactByIdentity hasCacheKey publishOwnedBuildCache],
  'build_target_image.meh' => %w[objectMatchesTarget macosTargetVersion macosVersionEncoding relocatableObjectMatchesTarget elfLinkedImageMatchesKind artifactMatchesTarget linkedImageMatchesTarget],
  'build_output_paths.meh' => %w[libraryHeaderPath libraryHeaderConflicts],
- 'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput]
+ 'build_tools.meh' => %w[isAppleHost isAppleTarget macosVersion dirOf stemName libraryNameFromOutput canonicalPath],
+ 'windows_amd64_target.meh' => %w[windowsImportLibraryPath]
 }
 sets.each do |file, names|
  next if file == 'build_target_image.meh' && File.file?(image)
