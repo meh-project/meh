@@ -304,7 +304,7 @@ case "$(uname -m)" in
 arm64|aarch64) native_arch=arm64 ;;
 *) native_arch=x86_64 ;;
 esac
-archive_base="$tmp/project/dist/project-dev-dirty-$native_os-$native_arch"
+archive_base="$tmp/project/dist/project-dev-$native_os-$native_arch"
 [ -f "$archive_base.tgz" ] || {
 	find "$tmp/project/dist" -maxdepth 1 -type f -print >&2
 	fail "default tgz package missing"
@@ -341,9 +341,11 @@ MEH_CACHE_DIR="$tmp/cache" "$mehc" package "$version_project" >"$tmp/version-pac
 }
 version_archive="$version_project/dist/version-project-9.8.7-$native_os-$native_arch.tgz"
 [ -f "$version_archive" ] || fail "clean-tag package name missing"
+export MEH_BUILD_DATE=20261212
+identity=9.8.7-$(git -C "$version_project" rev-parse HEAD | cut -c1-8)-$MEH_BUILD_DATE
 printf '# changed version fixture\n' >"$version_project/README.md"
 MEH_CACHE_DIR="$tmp/cache" "$mehc" package "$version_project" >"$tmp/version-dirty-package.log" 2>&1 || fail "dirty-source package failed"
-[ -f "$version_project/dist/version-project-9.8.7-dirty-$native_os-$native_arch.tgz" ] || fail "dirty-source package name missing"
+[ -f "$version_project/dist/version-project-$identity-$native_os-$native_arch.tgz" ] || fail "dirty-source package name missing"
 
 # Apple Silicon can select the supported x86_64 macOS target without an
 # external sysroot. This verifies that the package name follows the selected
@@ -353,7 +355,7 @@ if [ "$native_os" = darwin ] && [ "$native_arch" = arm64 ]; then
 		cat "$tmp/cross-package.log" >&2
 		fail "cross-target package failed"
 	}
-	[ -f "$version_project/dist/version-project-9.8.7-dirty-darwin-x86_64.tgz" ] || fail "cross-target package name missing"
+	[ -f "$version_project/dist/version-project-$identity-darwin-x86_64.tgz" ] || fail "cross-target package name missing"
 fi
 
 MEH_CACHE_DIR="$tmp/cache" "$mehc" clean "$tmp/project" >/dev/null || fail "declarative clean failed"

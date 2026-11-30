@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: source_version_startup_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-version-startup.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}"/meh-version-startup.XXXXXX)
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Version startup artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -52,7 +52,7 @@ for pass in cold warm; do
 rows = File.readlines(ARGV.fetch(0)).map { |line| line.chomp.split("\t") }
 [File.realpath(ARGV.fetch(1)), File.realpath(ARGV.fetch(1) + '/nested')].each do |repo|
  relevant = rows.select { |row| row[1] == repo }
- abort "expected one metadata snapshot for #{repo}, got #{relevant.length} Git queries" unless relevant.length == 3 && relevant.map { |r| r[2] }.sort == %w[describe status tag]
+ abort "expected one metadata snapshot for #{repo}, got #{relevant.length} Git queries" unless relevant.length == 3 && relevant.map { |r| r[2] }.sort == %w[rev-parse status tag]
 end
 RUBY
 done

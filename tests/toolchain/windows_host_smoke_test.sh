@@ -89,7 +89,7 @@ run_fixture()
 }
 
 run_compiler version > "$work/version.log" 2>&1 || fail 'compiler did not start'
-grep -Fq 'mehc (' "$work/version.log" || fail 'compiler version output was unexpected'
+grep -Fq 'mehc v' "$work/version.log" || fail 'compiler version output was unexpected'
 if [ "$#" -eq 3 ]; then set -- --stdlib "$3"; else set --; fi
 
 build cold "$@" || fail 'cold build failed'

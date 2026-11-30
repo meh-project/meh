@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: source_version_snapshot_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-source-version.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}"/meh-source-version.XXXXXX)
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Source-version artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -46,6 +46,8 @@ for backend in '' llvm; do
 	git_ref -C "$fixture/a/nested" tag v9.1.0
 	ln -s "$fixture/a" "$fixture/alias"
 	MEH_BACKEND="$backend" "$compiler" build "$tmp/main.meh" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/probe" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
+	export MEH_BUILD_DATE=20261212
+	export MEH_TEST_VERSION="v1.2.3-$(git -C "$fixture/a" rev-parse HEAD | cut -c1-8)-$MEH_BUILD_DATE"
 	PATH="$tmp/bin:$PATH" MEH_REAL_GIT="$real_git" MEH_VERSION_ROOT="$fixture" MEH_LEAK=1 "$tmp/probe" "$fixture" normal > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 	PATH="$tmp/bin:$PATH" MEH_REAL_GIT="$real_git" MEH_VERSION_ROOT="$fixture" MEH_LEAK=1 GIT_DIR=.git "$tmp/probe" "$fixture" env >> "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 	ruby - "$fixture/calls" <<'RUBY'

@@ -116,6 +116,7 @@ EOF
 	esac
 )
 # Compiler versioning must use its own repository, independently of bootstrap tags.
+cp "$root/scripts/source-version.sh" "$tmp/meh/scripts/"
 cp "$root/scripts/version.cmake" "$tmp/meh/scripts/version.cmake"
 git -C "$tmp/meh" init -q
 git -C "$tmp/meh" add scripts/version.cmake
