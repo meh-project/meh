@@ -13,10 +13,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$tmp/unit/asm"
 cp "$root/tests/toolchain/fixtures/executing_compiler_identity/main.meh" "$tmp/unit/"
-# This fixture exercises mapped-image identity and publication. The development
-# epoch key separately depends on the compiler backend and ABI configuration.
-sed '/^fn compilerCompatibilityKey()/,/^fn executingCompilerRename(/{ /^fn executingCompilerRename(/!d; }' \
-	"$root/mehc/build_execution_common.meh" > "$tmp/unit/build_execution_common.meh"
+cp "$root/mehc/build_execution_common.meh" "$tmp/unit/"
 cp "$root/mehc/build_execution_darwin_arm64.meh" "$root/mehc/build_hash.meh" "$root/mehc/compiler_cache_lock.meh" "$tmp/unit/"
 sed -n '/^extern fn flock(/p' "$root/mehc/arm64_runtime_library.meh" >> "$tmp/unit/compiler_cache_lock.meh"
 cp "$root/mehc/build_digest_linux.meh" "$tmp/unit/digest.meh"
@@ -52,6 +49,9 @@ for backend in ${MEH_EXECUTION_BACKENDS:-native llvm}; do
 		grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/$backend-$mode.log"
 	done
 	identity() { sed -n 's/^identity=//p' "$tmp/$backend-$1.log"; }
+	loader() { sed -n 's/^loader=//p' "$tmp/$backend-$1.log"; }
+	test "$(loader stable)" = "$(loader provider-a)"
+	test "$(loader provider-a)" = "$(loader provider-b)"
 	test "$(identity stable)" = "$(identity repeat)"
 	test "$(identity stable)" = "$(identity replace-main)"
 	test "$(identity stable)" != "$(identity provider-a)"

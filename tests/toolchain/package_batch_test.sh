@@ -20,7 +20,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/unit" "$tmp/stages"
 cp "$root/tests/toolchain/fixtures/package_batch/"*.meh "$tmp/unit/"
-for source in build_tool_inputs build_hash tool_execution tool_code_identity; do
+for source in build_tool_inputs build_hash tool_execution_common tool_code_identity; do
 	sed 's/@mod mehc/@mod packageproof/' "$root/mehc/$source.meh" > "$tmp/unit/$source.meh"
 done
 platform=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -47,6 +47,7 @@ sed -e 's/@mod mehc/@mod packageproof/' -e '/^@inc compiler$/d' \
 	"$root/mehc/build_package.meh" > "$tmp/unit/prepared.meh"
 {
 	printf '@mod packageproof\n@inc os\n@inc strings\n@inc json\n@inc binary\n@inc io\n@inc crypto\n'
+	sed -n '/^fn buildCacheCompilerIdentity(/,/^}/p' "$root/mehc/build_execution_common.meh"
 	sed -n '/^const mehPathSlash:/p; /^const mehPathColon:/p' "$root/mehc/build_spec.meh"
 	for name in installPkg stageDeclarativeProjects copyDir copyFile projectBase baseName isLibArtifact installPath moduleBase safeInstallDestination packageTar canonicalPackageFormat isCompilerProject packageCachePath packageCacheHit writePackageCache copyCompilerStdlib; do
 		if [ "$name" = copyFile ]; then
@@ -60,8 +61,12 @@ sed -e 's/@mod mehc/@mod packageproof/' -e '/^@inc compiler$/d' \
 	sed -n '/^fn cacheField(/,/^}/p; /^fn artifactCacheRoot(/,/^}/p; /^fn writeArtifactBytes(/,/^}/p; /^fn writeArtifactFile(/,/^}/p; /^fn writeArtifactTemporary(/,/^}/p; /^fn splitColon(/,/^}/p' "$root/mehc/build_cache.meh" | sed 's/os.CreateTemp(/proofCopyCreateTemp(/g'
 	sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/module_dist.meh"
 	sed -n '/^fn removeTree(/,/^fn cmdTool(/p' "$root/mehc/build_commands.meh" | sed '$d'
-	sed -n '/^fn stageInstallPaths(/,/^}/p' "$root/mehc/build_install_transaction.meh"
-	sed -n '/^fn findPathTool(/,/^}/p; /^fn dirOf(/,/^}/p' "$root/mehc/build_tools.meh"
+	sed -n '/^fn stageInstallPaths(/,/^}/p; /^fn windowsInstallVolume(/,/^}/p' "$root/mehc/build_install_transaction.meh"
+	sed -n '/^fn amd64WindowsTarget(/,/^}/p; /^fn windowsImportLibraryPath(/,/^}/p' "$root/mehc/windows_amd64_target.meh"
+	sed -n '/^fn libraryHeaderPath(/,/^}/p' "$root/mehc/build_output_paths.meh"
+	for name in findPathTool dirOf isAppleHost isAppleTarget targetOsName stemName libraryNameFromOutput compilerHostPathList compilerToolSearchPath; do
+		sed -n "/^fn $name(/,/^}/p" "$root/mehc/build_tools.meh"
+	done
 	sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"
 	sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/native_tools.meh"
 } > "$tmp/unit/actual.meh"
@@ -82,8 +87,8 @@ for backend in ${MEH_PACKAGE_BATCH_BACKENDS:-native llvm}; do
 	mkdir "$tmp/files-$backend"
 	if ! TMPDIR="$tmp/stages" MEH_CACHE_DIR="$tmp/files-$backend/cache" MEH_LEAK=1 "$limit" -k 2 30 "$tmp/check" "$tmp/files-$backend" > "$tmp/$backend.run.log" 2>&1; then cat "$tmp/$backend.run.log" >&2; exit 1; fi
 	cat "$tmp/$backend.run.log"
-	checks=180
-	case "$(uname -s):$(uname -m)" in Darwin:arm64) checks=183 ;; esac
+	checks=182
+	case "$(uname -s):$(uname -m)" in Darwin:arm64) checks=185 ;; esac
 	grep -Fxq "ok package batch ($checks checks)" "$tmp/$backend.run.log"
 	grep -Fxq 'meh leak report: 0 object(s) never freed (0 bytes total)' "$tmp/$backend.run.log"
 	[ -z "$(ls -A "$tmp/stages")" ] || { echo 'private package stage leaked' >&2; exit 1; }

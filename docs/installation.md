@@ -248,12 +248,10 @@ embedded runtime and selects the host sources before handing off to the
 current compiler. Use `./scripts/bootstrap.sh --build-only PATH` to keep
 only the first compiler at a path of your choice.
 
-For compiler development, pass `--cache-compiler-epoch VALUE` with the same value
-across builds you expect to produce compatible artefacts. Use a separate
-`MEH_CACHE_DIR` for that experiment and change the epoch when modifying
-compilation semantics or artefact formats. By default, the running compiler's
-identity is part of the compilation cache key. Source, target, tool and
-provider inputs are checked in either mode.
+By default, compilation cache entries are keyed to the running compiler.
+Pass `--cache-compiler-epoch VALUE` to replace that identity with an explicit
+epoch across compiler rebuilds. Change the epoch when the new compiler should
+regenerate code. Source, target, tool and provider inputs are checked in either mode.
 
 Hosted native AMD64 builds with local standard-library code reuse the
 relocatable Meh object when switching system linkage or stripping. The
