@@ -14,6 +14,16 @@ for target in darwin/arm64 linux/arm64 darwin/amd64 linux/amd64 windows/amd64; d
 	dir="$work/${target%/*}-${target#*/}"
 	mkdir -p "$dir/src"
 	printf '@mod sample\nfn Preserved(n:int64) int64 { ret n * 3 + 2 }\n' > "$dir/src/keep.meh"
+	cat > "$dir/src/branch.meh" <<'MEH'
+@mod sample
+fn Branch(n:int64) int64
+{
+	if n < 0 { ret Preserved(n) }
+	if n == 7 { ret 41 }
+	ret n - 5
+}
+fn Caller() int64 { ret Changed() }
+MEH
 	set -- --static
 	out="$dir/libsample.a"
 	if [ "$target" = windows/amd64 ]; then set --; out="$dir/sample.lib"; fi
@@ -26,6 +36,7 @@ for target in darwin/arm64 linux/arm64 darwin/amd64 linux/amd64 windows/amd64; d
 	jq -e '[.events[] | select(.kind=="reuse-native-function" and (.from|endswith("/keep.meh")))] | length > 0' "$dir/2.json" >/dev/null
 	jq -e '[.events[] | select(.kind=="reuse-native-function" and (.from|endswith("/change.meh")))] | length == 0' "$dir/2.json" >/dev/null
 	jq -e '[.events[] | select(.kind=="reuse-parse" and (.from|endswith("/keep.meh")))] | length > 0' "$dir/2.json" >/dev/null
+	jq -e '[.events[] | select(.kind=="reuse-machine-code" and (.from|endswith("/branch.meh")) and (.to|endswith("Branch")))] | length > 0' "$dir/2.json" >/dev/null
 	if cmp -s "$out" "$dir/original"; then exit 1; fi
 	cp "$out" "$dir/incremental"
 	build "$@" --force

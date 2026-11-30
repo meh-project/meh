@@ -1,0 +1,96 @@
+@mod mehc
+@inc compiler
+@inc arm64obj
+@inc syntax
+
+fn arm64FinishNativeItems(functionCode:Arm64Code, expanded:[]arm64obj.Item, function:syntax.Node, sig:compiler.FnSig, s:Arm64State, o:BuildOptions, ordinaryCalls:map[string]bool) []arm64obj.Item, error
+{
+	items:[]arm64obj.Item = nil
+	itemError:error = nil
+	if s.optimiseMachine
+	{
+		if (sig.module == "runtime" and !sig.unsafe and !sig.naked and s.usesCoroutines and
+			!s.debugInfo and !s.profileSymbols and !s.tsan and !s.ubsan)
+		{
+			copies, copyError = arm64OptimiseRegisterCopies(functionCode, s.frameSize)
+			if copyError != nil { ret nil, copyError }
+			functionCode = copies
+			dead, deadError = arm64DeadRegisterCopiesCFGCalls(functionCode, s.frameSize, ordinaryCalls)
+			if deadError != nil { ret nil, deadError }
+			functionCode = dead
+			// Copy forwarding exposes stores from the incoming argument bank.
+			// The body can then use those carriers until an actual clobber.
+			forwarded, forwardError = arm64ForwardStackCode(functionCode, s.frameSize)
+			if forwardError != nil { ret nil, forwardError }
+			functionCode = forwarded
+			if function.text == "coroWorkerLoop"
+			{
+				booleans, booleanError = arm64RemoveBooleanMaterialisations(functionCode, s.frameSize)
+				if booleanError != nil { ret nil, booleanError }
+				functionCode = booleans
+			}
+			items, itemError = arm64CodeItemsResult(functionCode)
+		}
+		else
+		{
+			items, itemError = arm64CodeItemsResult(functionCode)
+			if itemError == nil { items, itemError = arm64OptimiseRegisterCopyItems(items, s.frameSize) }
+			if itemError == nil { items, itemError = arm64ForwardStackItems(items, s.frameSize) }
+		}
+	}
+	else { items, itemError = arm64CodeItemsResult(functionCode) }
+	if itemError != nil { ret nil, itemError }
+	if o.optimisation == "size" and s.optimiseMachine and !s.profileSymbols { items = arm64PairStackTransfers(items) }
+	items = arm64PreferSmallLoop(items,expanded)
+	if !o.emitAsm and (s.elfOutput or (!s.debugInfo and !s.profileSymbols))
+	{
+		items, itemError = arm64obj.PackInstructions(items, Arm64CodeFeatures)
+		if itemError != nil { ret nil, itemError }
+	}
+	ret items, nil
+}
+
+// Key the machine pass by the actual lowered program. This captures resolved
+// globals, ABI layouts, inlined callees and relocations after semantic lowering.
+fn arm64CachedMachineItems(functionCode:Arm64Code, expanded:[]arm64obj.Item, function:syntax.Node, sig:compiler.FnSig, s:Arm64State, o:BuildOptions, ordinaryCalls:map[string]bool, file:NativeSourceObject) []arm64obj.Item, error
+{
+	key = ""
+	for part = functionCode.parts
+	{
+		if part.frameExit or part.deferredFrame or part.raw != "" { file = nil; break }
+	}
+	if file != nil
+	{
+		initial, e = arm64CodeItemsResult(functionCode)
+		w = new NativeFragmentWriter
+		if e == nil and arm64WriteFragmentItems(w, initial) and arm64WriteFragmentItems(w, expanded)
+		{
+			w.number(s.frameSize); w.text(sig.module); w.text(function.text)
+			w.text(sig.unsafe.str()); w.text(sig.naked.str()); w.text(s.usesCoroutines.str())
+			w.text(s.optimiseMachine.str()); w.text(s.tsan.str()); w.text(s.ubsan.str())
+			for item = initial
+			{
+				if item.expression != nil { w.text(ordinaryCalls[item.expression.symbol].str()) }
+			}
+			key = "machine/" + moduleDigest(w.data)
+			data = file.read(key)
+			if data != nil
+			{
+				r = new NativeFragmentReader(data)
+				items = arm64ReadFragmentItems(r)
+				if r.complete()
+				{
+					compiler.RecordDecision("reuse-machine-code", function.source, function.text, "arm64")
+					ret items, nil
+				}
+			}
+		}
+	}
+	items, e = arm64FinishNativeItems(functionCode, expanded, function, sig, s, o, ordinaryCalls)
+	if e == nil and key != ""
+	{
+		w = new NativeFragmentWriter
+		if arm64WriteFragmentItems(w, items) { file.store(key, w.data) }
+	}
+	ret items, e
+}
