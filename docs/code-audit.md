@@ -120,15 +120,15 @@ ABI changed to 7 to carry the float key comparison kind.
 
 Records and tuples are currently unsupported as map keys. Ordinary record
 equality compared floating-point fields according to IEEE equality in the
-ARM64 probe. Whole-map comparison remains backend-dependent. Darwin AMD64
-compares map identity, so aliases compare equal and separately allocated maps
-with identical entries compare unequal. The Darwin ARM64 analyser accepts
-the same expression and its backend rejects it.
+ARM64 probe. Both Darwin native backends compare whole maps by identity.
+Aliases compare equal and separately allocated maps with identical entries
+compare unequal.
 
 ## Review of the four audit fixes at `fdae512b`
 
-The four fix commits span `2f2437d0` through `a105348d`. The following
-findings cover the changed paths and the callers that depend on them.
+The findings below describe revisions `2f2437d0` through `a105348d` and
+their callers at the time of review. All ten findings have since been fixed.
+The source links point to the repaired implementations.
 
 ### High priority
 
@@ -164,7 +164,7 @@ findings cover the changed paths and the callers that depend on them.
   disagrees with the signature or its CertificateRequest. Check both the
   requested schemes and the declared scheme at each verification site.
   [Handshake](../stdlib/tls/live13_server.meh#L113) ·
-  [Post-handshake authentication](../stdlib/tls/live13_auth.meh#L55) ·
+  [Post-handshake authentication](../stdlib/tls/live13_auth.meh#L70) ·
   [RFC 8446 §4.4.3](https://datatracker.ietf.org/doc/html/rfc8446#section-4.4.3)
 - **HTTP/2 DATA can exceed the peer's flow-control window.** The new writer
   splits bodies into frames, then sends every frame without tracking stream
@@ -173,9 +173,9 @@ findings cover the changed paths and the callers that depend on them.
   replenish only the connection.
   A compliant peer can reject an oversized transfer or wait indefinitely for
   stream credit. Track the two windows independently in each direction.
-  [Writer](../stdlib/http/http2.meh#L288) ·
-  [Client receive](../stdlib/http/http2.meh#L402) ·
-  [Server receive](../stdlib/http/http2.meh#L471) ·
+  [Writer](../stdlib/http/http2_flow.meh#L55) ·
+  [Client receive](../stdlib/http/http2.meh#L351) ·
+  [Server receive](../stdlib/http/http2.meh#L428) ·
   [RFC 9113 §6.9](https://httpwg.org/specs/rfc9113.html#WINDOW_UPDATE)
 
 ### Compiler and tool correctness
@@ -192,15 +192,14 @@ findings cover the changed paths and the callers that depend on them.
   round-trip command also ignores a successful short write. Use a
   no-replace operation to publish and check every byte before publication.
   [Round trip](../tools/mob/pooka.meh#L41) ·
-  [Linker publication](../tools/mld/pooka.meh#L92)
+  [Linker publication](../tools/mld/pooka.meh#L88)
 - **The Darwin linker publishes an executable before setting its mode.**
   It renames the staged 0644 image over the destination, then calls
   `Chmod` by destination name. A concurrent launch can fail during that
   interval. A permission-setting error leaves the old executable replaced
   by an unusable image. Set the executable mode on the staged file before
   the rename.
-  [Staging](../tools/mld/darwin_output.meh#L22) ·
-  [Mode change](../tools/mld/darwin.meh#L11)
+  [Mode change and publication](../tools/mld/darwin_output.meh#L15)
 - **The language server changes a Windows drive root into a relative path.**
   The URI decoder removes the leading slash, then normalises away the drive's
   trailing slash. Both `file:///C:/` and `file:///C:/a/..` decode to `C:`.
@@ -213,7 +212,7 @@ findings cover the changed paths and the callers that depend on them.
   literals. The release check can consequently report a missing symbol or
   pass one that is absent. Count definitions using compiler output or a
   scanner that understands both constructs.
-  [Definition scan](../tools/meh-tools/audit_runtime.meh#L86)
+  [Object symbol scan](../tools/meh-tools/audit_runtime.meh#L91)
 
 ### Verification
 
@@ -224,9 +223,9 @@ stdio, HTTP/2 and JSON regressions passed. Concatenated gzip members, TAR
 extraction with either destination spelling, and the scoped-coroutine and
 deinitialiser leak checks also passed.
 
-The float-key suite passed all 44 checks on each of Darwin ARM64 and AMD64.
-Both widths retained signed-zero and NaN behaviour. The compiler still
-rejects record and tuple keys. Whole-map equality still fails to compile on
-Darwin ARM64 and compares identity on Darwin AMD64. The lifetime,
+At the audited revision the float-key suite passed all 44 checks on each of
+Darwin ARM64 and AMD64. Both widths retained signed-zero and NaN behaviour.
+The compiler rejected record and tuple keys. Whole-map equality failed to
+compile on Darwin ARM64 and compared identity on Darwin AMD64. The lifetime,
 BSD assembly, TLS and file-publication findings come from source inspection.
 WASI was outside this acceptance run.
