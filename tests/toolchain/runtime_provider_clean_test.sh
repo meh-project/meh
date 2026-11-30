@@ -51,7 +51,7 @@ EOF
 	"$@"
 done
 shasum -a 256 "$tmp/installed/"*.dylib > "$tmp/providers.sha256"
-printf 'generated executable\n' > "$tmp/project/demo"
+MEH_CACHE_DIR="$tmp/cache" "$compiler" build --stdlib "$root/stdlib" --static "$tmp/project"
 mkdir -p "$tmp/project/staged/nested"
 printf 'staged output\n' > "$tmp/project/staged/nested/data"
 ln -s "$tmp/installed" "$tmp/project/staged/external"
@@ -68,28 +68,29 @@ done
 printf 'user data\n' > "$tmp/project/build/darwin-arm64/user.txt"
 find "$tmp/project" -name user.txt -exec shasum -a 256 {} + > "$tmp/users.sha256"
 limit=$(command -v gtimeout || command -v timeout)
-LIBRARY_PATH="$tmp/installed" MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean "$tmp/project" > "$tmp/clean.log" 2>&1 || { cat "$tmp/clean.log" >&2; exit 1; }
+LIBRARY_PATH="$tmp/installed" MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean --stdlib "$root/stdlib" "$tmp/project" > "$tmp/clean.log" 2>&1 || { cat "$tmp/clean.log" >&2; exit 1; }
 shasum -a 256 -c "$tmp/providers.sha256"
 [ ! -e "$tmp/project/demo" ] || { printf 'clean left declared executable\n' >&2; exit 1; }
-[ ! -e "$tmp/project/staged" ] || { printf 'clean left declared directory\n' >&2; exit 1; }
+[ -f "$tmp/project/staged/nested/data" ] && [ -L "$tmp/project/staged/external" ] || { printf 'clean removed user data in a declared directory\n' >&2; exit 1; }
 shasum -a 256 -c "$tmp/users.sha256" > "$tmp/users.verify.log" 2>&1 || { cat "$tmp/users.verify.log" >&2; exit 1; }
-if [ -n "$(find "$tmp/project/build" -type f ! -name user.txt -print)" ]; then
-	printf 'clean left generated provider files\n' >&2; exit 1
-fi
+test -f "$tmp/project/build/darwin-arm64/auto/libmeh_runtime.dylib"
+MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean --stdlib "$root/stdlib" --force "$tmp/project" > "$tmp/force.log" 2>&1 || { cat "$tmp/force.log" >&2; exit 1; }
+test ! -e "$tmp/project/build/darwin-arm64/auto/libmeh_runtime.dylib"
+shasum -a 256 -c "$tmp/users.sha256" >/dev/null
 # A generated-looking filename behind a build-directory symlink is external.
 rm -rf "$tmp/project/build"
 ln -s "$tmp/installed" "$tmp/project/build"
 mkdir -p "$tmp/installed/darwin-arm64/auto"
 printf 'external data\n' > "$tmp/installed/darwin-arm64/auto/libmeh_runtime.dylib"
 shasum -a 256 "$tmp/installed/darwin-arm64/auto/libmeh_runtime.dylib" > "$tmp/symlink.sha256"
-MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean "$tmp/project" > "$tmp/symlink.log" 2>&1 || { cat "$tmp/symlink.log" >&2; exit 1; }
+MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean --stdlib "$root/stdlib" --force "$tmp/project" > "$tmp/symlink.log" 2>&1 || { cat "$tmp/symlink.log" >&2; exit 1; }
 shasum -a 256 -c "$tmp/symlink.sha256"
 [ -L "$tmp/project/build" ] || { printf 'clean removed undeclared directory symlink\n' >&2; exit 1; }
 # Single-file run outputs use the invocation name, including a source symlink.
 mkdir -p "$tmp/file-project/build/run"
 printf 'fn main() {}\n' > "$tmp/file-project/actual.meh"
 ln -s actual.meh "$tmp/file-project/alias.meh"
-printf 'generated alias output\n' > "$tmp/file-project/build/run/alias"
+(cd "$tmp/file-project"; MEH_CACHE_DIR="$tmp/cache" "$compiler" run --stdlib "$root/stdlib" --static alias.meh)
 printf 'unrelated output\n' > "$tmp/file-project/build/run/actual"
 shasum -a 256 "$tmp/file-project/build/run/actual" > "$tmp/file-output.sha256"
 (cd "$tmp/file-project"; MEH_CACHE_DIR="$tmp/cache" "$limit" -k 2 30 "$compiler" clean alias.meh) > "$tmp/file-clean.log" 2>&1 || { cat "$tmp/file-clean.log" >&2; exit 1; }

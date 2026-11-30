@@ -64,6 +64,7 @@ assert_heading_order \
 	"Project setup" \
 	"Inspect and validate" \
 	"Build and exercise" \
+	"Module management" \
 	"Publish" \
 	"Maintain environment" \
 	"Advanced scripting" \
@@ -71,12 +72,14 @@ assert_heading_order \
 
 assert_command_order \
 	new init \
-	check modules plan dump-ast emit-ir docs \
+	check shape modules plan dump-ast emit-ir docs \
 	build run testify test bench \
+	module update tidy \
 	install package dist \
 	clean cache doctor tool \
 	script script-lib \
 	help version completion
+if printf '%s\n' "$help" | grep -q '^Other commands:$'; then fail "command is missing a help group"; fi
 
 cache_help=$("$compiler" cache --help) || fail "cache help failed"
 tool_help=$("$compiler" tool --help) || fail "tool help failed"

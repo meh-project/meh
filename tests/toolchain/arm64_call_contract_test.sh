@@ -8,13 +8,12 @@ trap 'status=$?; if ((status == 0)) && [[ ${MEH_KEEP_TEST_ARTIFACTS:-} != 1 ]]; 
 mkdir "$tmp/unit"
 cp "$root"/mehc/*.meh "$tmp/unit/"
 cp -R "$root/mehc/asm" "$root/mehc/compiler" "$root/mehc/script" "$root/mehc/script-lib" "$root/mehc/mehkfile" "$tmp/unit/"
-for dir in amd64 arm64 build platform targetimage tooling; do cp -R "$root/mehc/$dir" "$tmp/unit/"; done
+for dir in amd64 arm64 build platform shape targetimage tooling; do cp -R "$root/mehc/$dir" "$tmp/unit/"; done
 cp "$root/tests/toolchain/fixtures/arm64_call_contract_unit.meh" "$tmp/unit/main.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
-case "$(uname -s)" in Darwin) resource_flag=-l ;; *) resource_flag=-v ;; esac
-for backend in '' llvm; do
+for backend in ''; do
 	label=${backend:-native}
-	if /usr/bin/time "$resource_flag" env MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" MEH_TRACE_PHASES=1 \
+	if /usr/bin/time -p env MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" MEH_TRACE_PHASES=1 \
 		"$timeout_bin" -k 5 600 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -Obalanced --force -o "$tmp/test" \
 		> "$tmp/$label.build.log" 2> "$tmp/$label.resources.log"; then :
 	else

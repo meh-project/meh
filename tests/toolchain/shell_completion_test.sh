@@ -54,6 +54,10 @@ check {completion b} {<completion><bash>}
 check {completion z} {<completion><zsh>}
 check {help cache modules cl} {<help><cache><modules><clear>}
 check {tool install --reins} {<tool><install><--reinstall>}
+check {module d} {<module><dist>}
+check {run src/ --bina} {<run><src/><--binary>}
+check {package --archive-format z} {<package><--archive-format><zip>}
+check {build --image-format g} {<build><--image-format><gzip>}
 check {--vers} {<--version>}
 check {ir src/ --static-std} {<ir><src/><--static-stdlib>}
 check {build src/ --static-std} {<build><src/><--static-stdlib>}

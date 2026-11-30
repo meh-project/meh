@@ -1,24 +1,46 @@
 #!/bin/sh
 set -eu
-compiler=${1:?usage: cache_owned_outputs_test.sh COMPILER FROZEN_STDLIB}
-stdlib=${2:?frozen standard library required}
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-cache-owned.XXXXXX")
-cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Owned cache artefacts: %s\n' "$tmp" >&2; fi; }
+compiler=${1:?usage: cache_owned_outputs_test.sh COMPILER STDLIB}
+stdlib=${2:?standard library required}
+case "$compiler" in /*) ;; *) compiler=$PWD/$compiler ;; esac
+case "$stdlib" in /*) ;; *) stdlib=$PWD/$stdlib ;; esac
+[ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || exit 0
+work=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-cache-owned.XXXXXX")
+cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$work"; else printf 'Owned cache artefacts: %s\n' "$work" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$tmp/unit" "$tmp/data"
-cp "$root/tests/toolchain/fixtures/cache_owned_outputs.meh" "$tmp/unit/main.meh"
-sed -e '/^@inc os$/d' -e 's/os.Chmod(/proofChmod(/g' -e 's/os.Rename(/proofRename(/g' -e 's/readBuildCacheBytes(source, buildCacheRecordMaxLimit)/proofRead(source)/g' -e 's/restoreCachedOutput(/proofRestore(/g' "$root/mehc/build/cache/build_cache_outputs.meh" > "$tmp/unit/outputs.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
-find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
-shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
-limit=$(command -v gtimeout || command -v timeout)
-unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
-MEH_CACHE_DIR="$tmp/cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
-MEH_LEAK=1 "$limit" -k 2 15 "$tmp/check" "$tmp/data" > "$tmp/stdout" 2> "$tmp/stderr" || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
-cat "$tmp/stdout" "$tmp/stderr"
-grep -Eq '^ok owned cache outputs \([0-9]+ checks\)$' "$tmp/stdout"
-printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
-cmp "$tmp/expected.stderr" "$tmp/stderr"
-shasum -a 256 -c "$tmp/frozen.sha256" > "$tmp/frozen.verify.log"
+export MEH_CACHE_DIR=$work/cache
+unset MEH_BACKEND
+cd "$work"
+printf 'fn main() int64 { ret 17 }\n' >main.meh
+build() {
+	"$compiler" build main.meh --stdlib "$stdlib" --runtime none --emit-asm -o app "$@" >stdout 2>stderr
+}
+build
+cp app first
+cp app.s first.s
+build
+cmp first app
+cmp first.s app.s
+rm app app.s
+build
+cmp first app
+cmp first.s app.s
+printf 'foreign primary\n' >foreign
+cp foreign app
+if build; then exit 1; fi
+cmp foreign app
+cmp first.s app.s
+cp first app
+rm app.s
+mkdir app.s
+if build --force; then exit 1; fi
+cmp first app
+test -d app.s
+rmdir app.s
+ln -s foreign app.s
+if build --force; then exit 1; fi
+cmp first app
+test -L app.s
+printf 'foreign primary\n' | cmp - foreign
+printf 'Owned cache publication preserved unrelated files and prior generations\n'

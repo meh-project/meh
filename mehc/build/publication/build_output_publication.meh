@@ -77,7 +77,11 @@ fn legacyBuildOutputOwnerPath(path:string) string
 fn buildOutputMayBeReplaced(primary:string, path:string, o:BuildOptions) bool
 {
 	info, e = os.Lstat(path)
-	if e != nil { ret !os.Exists(path) }
+	if e != nil
+	{
+		_, accessError = os.SameFile(".", path)
+		ret accessError == nil and !os.Exists(path)
+	}
 	if !info.IsRegular() { ret false }
 	data, e = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
 	if e != nil { ret false }
@@ -109,6 +113,24 @@ fn buildOutputMayBeReplaced(primary:string, path:string, o:BuildOptions) bool
 		}
 	}
 	ret false
+}
+
+// Prepare a destination produced outside the native build pipeline.
+fn prepareAuxiliaryOutput(path:string, o:BuildOptions) string
+{
+	file, failure = publicationInput(path)
+	if failure != "" { ret failure }
+	o.buildOutputPath = path
+	o.trackOutputOwner = true
+	o.outputOwnerExpected = ""
+	if !file.present or o.force { ret "" }
+	owner, failure = readBuildOutputOwnership(path)
+	if failure != "" { ret failure }
+	digest = moduleDigest(strbytes(file.original))
+	if owner.digests[buildOutputOwnershipKey(path, path)] != digest
+	{ ret "'" + path + "' already exists (use --force to overwrite)" }
+	o.outputOwnerExpected = digest
+	ret ""
 }
 
 // Stage all requested outputs before replacing any destination. The image
@@ -148,7 +170,7 @@ fn publishBuildOutputCompanions(path:string, data:[]byte, mode:int64, bundle:str
 	track = final and o.trackOutputOwner
 	assembly = ""
 	if final and len(o.outputAssembly) > 0 { assembly = str(o.outputAssembly) }
-	companions = bundle != "" or header != "" or assembly != "" or imports != nil
+	companions = bundle != "" or header != "" or assembly != "" or imports != nil or (final and (o.extraOutputPath != "" or o.providerCompanions))
 	if !final and !companions { ret restoreGuardedCachedOutput(path, data, mode, renameGuard) }
 	guard, failure = beginBuildPublication(path)
 	if failure == ""
@@ -185,7 +207,9 @@ fn beginBuildPublication(path:string) PublicationGuard, string
 
 fn prepareBuildPublication(guard:PublicationGuard, path:string, data:[]byte, mode:int64, bundle:string, header:string, assembly:string, imports:[]byte, importPath:string, track:bool, o:BuildOptions, renameGuard:fn (string, string) error) string
 {
-	if !track and bundle == "" and header == "" and assembly == "" and imports == nil
+	extraOutput = path == o.buildOutputPath and o.extraOutputPath != ""
+	providers = path == o.buildOutputPath and o.providerCompanions
+	if !track and !extraOutput and !providers and bundle == "" and header == "" and assembly == "" and imports == nil
 	{
 		e = publishCachedOutput(path, data, mode, renameGuard)
 		if e != nil { ret e.str() }
@@ -203,14 +227,20 @@ fn prepareBuildPublication(guard:PublicationGuard, path:string, data:[]byte, mod
 	if failure != "" { ret failure }
 	files = new([]PublicationFile)
 	if assembly != "" { failure = addBuildPublication(files, path + ".s", assembly, 0o644) }
-	if failure == "" and header != "" { failure = addBuildPublication(files, libraryHeaderPath(path), header, 0o644) }
+	if failure == "" and header != "" and !(extraOutput and sameBuildOutputPath(o.extraOutputPath, libraryHeaderPath(path)))
+	{ failure = addBuildPublication(files, libraryHeaderPath(path), header, 0o644) }
 	if failure == "" and imports != nil { failure = addBuildPublication(files, importPath, str(imports), 0o644) }
 	if failure == "" and bundle != "" { failure = collectDebugPublication(bundle, path + ".dSYM", files, guard) }
+	if failure == "" and extraOutput
+	{ failure = addBuildPublication(files, o.extraOutputPath, o.extraOutputContent, 0o644) }
+	if failure == "" and providers { failure = addProviderCompanions(files, path, o) }
 	if failure != "" { ret failure }
 	outputs = new([]PublicationFile)
 	for file = files
 	{
 		key = buildOutputOwnershipKey(path, file.path)
+		if key == buildOutputOwnershipKey(path, path) or key == buildOutputOwnershipKey(path, ownership.file.path)
+		{ ret "companion conflicts with output publication: '" + file.path + "'" }
 		if file.present and !o.force and !o.replaceProviderCompanions and ownership.digests[key] != moduleDigest(strbytes(file.original))
 		{
 			// A shared or legacy companion can stay in place if it already agrees.
@@ -218,6 +248,7 @@ fn prepareBuildPublication(guard:PublicationGuard, path:string, data:[]byte, mod
 			ret "'" + file.path + "' already exists (use --force to overwrite)"
 		}
 		ownership.record(key, moduleDigest(strbytes(file.content)))
+		file.noReplace = true
 		append(outputs, file)
 	}
 	if track { ownership.record(buildOutputOwnershipKey(path, path), moduleDigest(data)) }
@@ -225,11 +256,18 @@ fn prepareBuildPublication(guard:PublicationGuard, path:string, data:[]byte, mod
 	{
 		owner = ownership.file
 		owner.content = ownership.encode()
+		owner.noReplace = true
 		append(outputs, owner)
 	}
 	image.content = str(data)
 	image.mode = mode
+	image.noReplace = true
 	append(outputs, image)
+	for file = outputs
+	{
+		if sameBuildOutputPath(o.recordPath, file.path)
+		{ ret "--record conflicts with build output '" + file.path + "'" }
+	}
 	for file = outputs
 	{
 		if !file.present or file.original != file.content or file.originalMode != file.mode
@@ -249,5 +287,22 @@ fn addBuildPublication(files:[]PublicationFile, path:string, content:string, mod
 	file.content = content
 	file.mode = mode
 	append(files, file)
+	ret ""
+}
+
+// Publish copied libraries with the image that refers to them. Capture the
+// same provider generation used for linking when the backend retains it.
+fn addProviderCompanions(files:[]PublicationFile, output:string, o:BuildOptions) string
+{
+	for library = [o.externalRuntimePath, o.externalStdlibPath]
+	{
+		if library == "" { continue }
+		destination = os.PathJoin(os.Dir(output), os.Base(library))
+		if canonicalPath(os.Dir(library)) == canonicalPath(os.Dir(output)) { continue }
+		data, e = readProviderImage(o, library)
+		if e != nil { ret "could not read shared Meh library '" + library + "': " + e.str() }
+		failure = addBuildPublication(files, destination, str(data), 0o755)
+		if failure != "" { ret failure }
+	}
 	ret ""
 }

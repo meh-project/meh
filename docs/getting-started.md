@@ -18,8 +18,7 @@ for a regular user). Create and run a programme:
 ```sh
 mehc new hello
 cd hello
-mehc build
-./hello
+mehc run .
 ```
 
 Or build a single source file:
@@ -40,6 +39,13 @@ For independently buildable subprojects, see the runnable
 
 CLI flags supply settings to all selected plans; explicit mehkfile declarations
 override them locally. Add `--override` when explicit CLI flags should win.
+Use `mehc plan --json .` to inspect the effective target and policy before
+building. Run a named project binary with `mehc run . --binary hello -- arg`.
+The `--` separates application arguments from compiler options.
+
+Build and run refresh outputs they own. Use `--force` to replace an unrelated
+regular file at the chosen destination. Use `mehc clean --dry-run .` to preview
+removal of owned outputs. Clean preserves user files in build directories.
 
 ## Expression evaluation
 

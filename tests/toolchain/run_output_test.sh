@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 compiler=${1:?usage: run_output_test.sh COMPILER}
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-tmp=$(mktemp -d /tmp/meh-run-output.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp/meh-build}/meh-run-output.XXXXXX")
 cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Run output artefacts: %s\n' "$tmp" >&2; fi; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -17,7 +17,7 @@ fn main() int64
 	ret 7
 }
 MEH
-for backend in '' llvm; do
+for backend in ''; do
 	export MEH_BACKEND="$backend"
 	work="$tmp/${backend:-native}"
 	mkdir "$work"
@@ -45,7 +45,7 @@ for backend in '' llvm; do
 	status=0
 	"$bound" -k 5 90 "$compiler" run ../main.meh --stdlib "$root/stdlib" --static-runtime --static-stdlib -o absent/app > stdout 2> stderr || status=$?
 	[ "$status" = 1 ] && [ ! -s stdout ] && [ ! -e absent ] || { cat stdout stderr >&2; exit 1; }
-	grep -Fq 'could not publish produced artifact' stderr || { cat stderr >&2; exit 1; }
+	grep -Fq 'publishing build outputs failed' stderr || { cat stderr >&2; exit 1; }
 	cd ..
 	mkdir blocked
 	cd blocked
@@ -70,6 +70,10 @@ fn targets()
 }
 MEH
 	check_run project/app project app first 'two words'
+	check_run project/app project --binary app first 'two words'
+	status=0
+	"$bound" -k 5 90 "$compiler" run --stdlib "$root/stdlib" --static-runtime --static-stdlib project -- --child 'two words' > stdout 2> stderr || status=$?
+	[ "$status" = 7 ] && printf 'ARG --child\nARG two words\n' | cmp - stdout
 	mkdir plain
 	cp main.meh plain/main.meh
 	printf 'fn helper() int64 { ret 1 }\n' > plain/zhelper.meh

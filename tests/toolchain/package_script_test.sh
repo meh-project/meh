@@ -75,6 +75,7 @@ cat >"$tmp/fake-mehc" <<'SH'
 #!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo 'mehc dev'; exit; fi
+if [ "$1 ${2:-}" = 'tool status' ]; then exit 2; fi
 printf '%s\n' "$*" >>"$PACKAGE_TEST_LOG"
 if [ "${PACKAGE_TEST_CHECK_DRIVER:-}" = 1 ]; then
 	[ "$(cat "$(dirname "$0")/../lib/libmeh_runtime.dylib")" = 'driver runtime' ]

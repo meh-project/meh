@@ -8,7 +8,6 @@ fn cmdRun(file:string, o:BuildOptions) int64
 {
 	file = trimTrailingSlash(file)
 	o.command = "run"
-	o.force = true
 	if !os.Isdir(file) and len(o.output) == 0
 	{
 		o.output = runOutputPath(file)
@@ -20,26 +19,38 @@ fn cmdRun(file:string, o:BuildOptions) int64
 			ret 1
 		}
 	}
-	rc = cmdBuild(file, o)
-	if rc != 0
-	{
-		ret rc
-	}
 	// A mehkfile project may name a specific target: `mehc run . greet` runs
 	// the greet binary, while `mehc run .` runs the first binary. The target
 	// name is o.positional[1] (the run command's args list). For a plain file
 	// every positional after the source is a program argument, so only a
 	// mehkfile project directory consumes a target name.
-	targetName = ""
-	if os.Isdir(file) and os.Exists(file + "/mehkfile") and len(o.positional) > 1
+	targetName = o.runBinary
+	argStart = 1
+	project = os.Isdir(file) and os.Exists(file + "/mehkfile")
+	if o.runLegacyTarget and project and len(o.positional) > 1
 	{
 		targetName = o.positional[1]
+		argStart = 2
 	}
-	outPath = runTargetFor(file, targetName, o)
+	if !project and targetName != "" { diagnosticMessage("error: --binary requires a mehkfile project"); ret 1 }
+	graph = json.NewNull()
+	if project
+	{
+		prepareSourceVersions(file, o)
+		o = checkoutBuildOptions(file, o)
+		ok:bool
+		graph, ok = mehkGraph(file + "/mehkfile", o)
+		if !ok { ret 1 }
+	}
+	outPath = runTargetFor(file, targetName, graph, o)
 	if len(outPath) == 0
 	{
 		ret 1
 	}
+	rc:int64
+	if project { rc = buildLoadedMehkGraph(file, graph, o) }
+	else { rc = cmdBuild(file, o) }
+	if rc != 0 { ret rc }
 	if o.leakcheck
 	{
 		os.Setenv("MEH_LEAK", "1")
@@ -60,11 +71,6 @@ fn cmdRun(file:string, o:BuildOptions) int64
 		runPath = "./" + runPath
 	}
 	append(argv, runPath)
-	argStart = 1
-	if len(targetName) > 0
-	{
-		argStart = 2
-	}
 	for i = argStart; i < len(o.positional); i += 1
 	{
 		append(argv, o.positional[i])
@@ -128,11 +134,11 @@ fn cmdDist(format:string, output:string, prefix:string, tag:string) int64
 // target from a mehkfile graph (exact name match, or the first binary when the
 // name is empty), or the default build output. Returns "" when the target
 // cannot be resolved.
-fn runTargetFor(dir:string, targetName:string, o:BuildOptions) string
+fn runTargetFor(dir:string, targetName:string, graph:json.JsonValue, o:BuildOptions) string
 {
-	if !os.Exists(dir + "/mehkfile")
+	if graph.IsNull()
 	{
-		if len(o.output) > 0 and os.Exists(o.output)
+		if len(o.output) > 0
 		{
 			ret o.output
 		}
@@ -144,11 +150,7 @@ fn runTargetFor(dir:string, targetName:string, o:BuildOptions) string
 		}
 		ret runOutputPath(dir)
 	}
-	graph, ok = mehkGraph(dir + "/mehkfile", o)
-	if !ok
-	{
-		ret ""
-	}
+	o.outputDir = planBuildDir(graph)
 	if graph.Get("projects").IsArray()
 	{
 		for i = 0; i < graph.Get("projects").Len(); i += 1
@@ -157,10 +159,11 @@ fn runTargetFor(dir:string, targetName:string, o:BuildOptions) string
 			for target = targets
 			{
 				if target.kind != "binary" or (len(targetName) > 0 and target.name != targetName) { continue }
-				p = declarativeTargetOutput(dir, target, o)
-				if os.Exists(p) { ret p }
-				diagnosticMessage("error: target '" + target.name + "' has not been built")
-				ret ""
+				no = applyDeclarativeTargetPolicy(dir, target, o)
+				if !hostCanRunMehTarget(selectedTarget(no))
+				{ diagnosticMessage("error: cannot execute target '" + target.name + "' on this host"); ret "" }
+				if len(o.output) > 0 { ret o.output }
+				ret declarativeTargetOutput(dir, target, no)
 			}
 		}
 		if len(targetName) > 0 { diagnosticMessage("error: no binary named '" + targetName + "' in " + dir); ret "" }
@@ -172,13 +175,8 @@ fn runTargetFor(dir:string, targetName:string, o:BuildOptions) string
 	{
 		if len(targetName) == 0 or bins[i].name == targetName
 		{
-			p = targetOutputPath(dir, bins[i], false)
-			if os.Exists(p)
-			{
-				ret p
-			}
-			diagnosticMessage("error: target '" + bins[i].name + "' has not been built")
-			ret ""
+			if len(o.output) > 0 { ret o.output }
+			ret targetOutputPath(dir, bins[i], false)
 		}
 	}
 	if len(targetName) > 0
@@ -190,109 +188,16 @@ fn runTargetFor(dir:string, targetName:string, o:BuildOptions) string
 	ret ""
 }
 
-fn cmdClean(file:string) int64
-{
-	if os.Isdir(file) and os.Exists(file + "/mehkfile")
-	{
-		node, ok = loadMehkHierarchy(file, new BuildOptions)
-		if !ok { ret 1 }
-		ret cleanMehkHierarchy(node)
-	}
-	outPath = runOutputPath(file)
-	if os.Exists(outPath)
-	{
-		e = os.Remove(outPath)
-		if e != nil
-		{
-			diagnosticMessage("error: could not remove '" + outPath + "': " + e.str())
-			ret 1
-		}
-		eprintln("removed " + outPath)
-	}
-	ret 0
-}
-
-// cleanLoadedMehkGraph removes only outputs owned by this retained plan.
-fn cleanLoadedMehkGraph(dir:string, graph:json.JsonValue, options:BuildOptions) int64
-{
-	o = cloneBuildOptions(options)
-	o.outputDir = planBuildDir(graph)
-	built = findTargetArtifacts(dir, graph, o, false)
-	for artifact = built
-	{
-		if !cleanOutputParentsSafe(artifact, dir) { continue }
-		e = os.Remove(artifact)
-		if e != nil { diagnosticMessage("error: could not remove '" + artifact + "': " + e.str()); ret 1 }
-		eprintln("removed " + artifact)
-	}
-	if !cleanDeclarativeRecords(dir, o) { ret 1 }
-	if !cleanDeclarativeDirectories(dir, graph) { ret 1 }
-	ret 0
-}
-
-// cleanDeclarativeDirectories removes every directory the plan declared
-// through mehk.Directory, so a clean build also clears staged deploy trees.
-fn cleanDeclarativeDirectories(dir:string, graph:json.JsonValue) bool
-{
-	projects = graph.Get("projects")
-	if !projects.IsArray() { ret true }
-	for i = 0; i < projects.Len(); i += 1
-	{
-		directories = projects.At(i).Get("directories")
-		if !directories.IsArray() { continue }
-		for j = 0; j < directories.Len(); j += 1
-		{
-			path = os.PathJoin(dir, directories.At(j).Str())
-			if !cleanOutputParentsSafe(path, dir) { continue }
-			if !os.Exists(path) { continue }
-			err = removeTree(path)
-			if len(err) > 0 { diagnosticMessage("error: could not remove '" + path + "': " + err); ret false }
-			else { eprintln("removed " + path) }
-		}
-	}
-	ret true
-}
-
-fn cleanDeclarativeRecords(dir:string, o:BuildOptions) bool
-{
-	for format = ["tgz", "tar.gz", "zip", "pkg", "pkg-signed"] { os.Remove(packageCachePath(dir, format)) }
-	// Remove recognised provider outputs only. A default build directory may
-	// also contain user files; empty-directory removal preserves those files.
-	for flavour = ["auto", "leak", "full"]
-	{
-		no = cloneBuildOptions(o); no.runtimeMode = "auto"; no.leakcheck = false
-		if flavour == "full" { no.runtimeMode = "full" }
-		if flavour == "leak" { no.leakcheck = true }
-		libraryDir = declarativeMehLibraryDir(dir, no)
-		if !cleanOutputParentsSafe(os.PathJoin(libraryDir, "provider"), dir) { continue }
-		for library = ["runtime", "std"]
-		{
-			for name = [runtimeProviderFilename(library, no), runtimeProviderStem(library, no) + ".h"]
-			{
-				path = os.PathJoin(libraryDir, name)
-				if !os.Exists(path) { continue }
-				err = os.Remove(path)
-				if err != nil { diagnosticMessage("error: could not remove '" + path + "': " + err.str()); ret false }
-				else { eprintln("removed " + path) }
-			}
-		}
-		_ = os.RemoveDir(libraryDir)
-		_ = os.RemoveDir(os.Dir(libraryDir))
-	}
-	// The external runtime is a generated plan-owned artefact even when clean
-	// was invoked without repeating --shared-runtime external.
-	for name = ["libmeh_runtime.dylib", "libmeh_runtime.so", "meh_runtime.dll", "libmeh_std.dylib", "libmeh_std.so", "meh_std.dll"]
-	{
-		path = os.PathJoin(dir, name)
-		if os.Exists(path) { err = os.Remove(path); if err != nil { diagnosticMessage("error: " + err.str()); ret false }; eprintln("removed " + path) }
-	}
-	ret true
-}
-
 // A declared leaf symlink may be unlinked, but a directory symlink must not
 // turn generated filenames into permission to delete another tree's files.
 fn cleanOutputParentsSafe(path:string, root:string) bool
 {
+	relative, e = os.Rel(root, path)
+	if e != nil or !safeInstallDestination(relative)
+	{
+		diagnosticMessage("warning: clean skipped output outside the project '" + path + "'")
+		ret false
+	}
 	directory = os.Dir(path)
 	for directory != root
 	{
@@ -457,63 +362,6 @@ fn findPlugin(id:string) PluginSpec, bool
 	ret new PluginSpec, false
 }
 
-// installedPluginVersion returns the version of an installed plugin, or ""
-// when it is not installed.
-fn installedPluginVersion(id:string) string
-{
-	plugin, found = findPlugin(id)
-	if !found
-	{
-		ret ""
-	}
-	dir = pluginRoot() + "/" + id + "@" + plugin.version
-	manifest = dir + "/manifest.json"
-	if !os.Exists(manifest)
-	{
-		ret ""
-	}
-	v, e = os.Readfile(manifest)
-	if e != nil
-	{
-		ret ""
-	}
-	// The manifest is a small JSON object; scan for "version": "...".
-	bs = strbytes(v)
-	key = strbytes("\"version\":")
-	for i = 0; i + len(key) <= len(bs); i += 1
-	{
-		matches = true
-		for j = 0; j < len(key); j += 1
-		{
-			if bs[i + j] != key[j]
-			{
-				matches = false
-				break
-			}
-		}
-		if matches
-		{
-			// Skip whitespace and the opening quote.
-			k = i + len(key)
-			for k < len(bs) and (bs[k] == 32 or bs[k] == 9)
-			{
-				k += 1
-			}
-			if k < len(bs) and bs[k] == 34
-			{
-				k += 1
-				start = k
-				for k < len(bs) and bs[k] != 34
-				{
-					k += 1
-				}
-				ret str(bs, start, k - start)
-			}
-		}
-	}
-	ret ""
-}
-
 // removeTree removes symlinks themselves and recursively removes real directories.
 fn removeTree(dir:string) string
 {
@@ -590,51 +438,31 @@ fn cmdTool(pos:[]string) int64
 			eprintln("usage: mehc tool remove <id>")
 			ret 2
 		}
-		id = pos[1]
-		version = installedPluginVersion(id)
-		if len(version) == 0
-		{
-			println("plugin '{}' is not installed", id)
-			ret 0
-		}
-		dir = pluginRoot() + "/" + id + "@" + version
-		if !os.Exists(dir)
-		{
-			println("plugin '{}' is not installed", id)
-			ret 0
-		}
-		err = removeTree(dir)
-		if len(err) > 0
-		{
-			diagnosticMessage(format("error: could not remove '{}': {}", id, err))
-			ret 1
-		}
-		println("removed {}", id)
-		ret 0
+		ret removeInstalledPlugin(pos[1])
 	}
 	if sub == "status"
 	{
 		if len(pos) > 1
 		{
 			id = pos[1]
-			version = installedPluginVersion(id)
+			dir, version = installedPlugin(id)
 			if len(version) == 0
 			{
 				println("{}: not installed", id)
 			}
 			else
 			{
-				println("{}@{}: ok at {}", id, version, pluginRoot() + "/" + id + "@" + version)
+				println("{}@{}: ok at {}", id, version, dir)
 			}
 			ret 0
 		}
 		plugins = toolPlugins()
 		for i = 0; i < len(plugins); i += 1
 		{
-			version = installedPluginVersion(plugins[i].id)
+			dir, version = installedPlugin(plugins[i].id)
 			if len(version) > 0
 			{
-				println("{}@{}: ok at {}", plugins[i].id, version, pluginRoot() + "/" + plugins[i].id + "@" + version)
+				println("{}@{}: ok at {}", plugins[i].id, version, dir)
 			}
 		}
 		ret 0
@@ -645,7 +473,8 @@ fn cmdTool(pos:[]string) int64
 
 fn cmdDoctor(o:BuildOptions) int64
 {
-	o = prepareStaticTarget(o)
+	if amd64WindowsTarget(selectedTarget(o)) { o = prepareBuildTarget(o) }
+	else { o = prepareStaticTarget(o) }
 	if build.OS() == "windows" and isAppleTarget(selectedTarget(o)) { o = prepareMacosTarget(o) }
 	prepareWindowsSDK(o)
 	o.nativeDefaultLink = nativeLinkDefaultCandidate(o)
@@ -772,24 +601,25 @@ fn cmdDoctor(o:BuildOptions) int64
 		doctorPrint("fail: target '" + o.target + "' sysroot (no such directory '" + o.sysroot + "')")
 		ret 1
 	}
-	if triple != hostTriple() and len(o.sysroot) == 0 and !o.staticLink
+	runnable = hostCanRunMehTarget(triple)
+	if !runnable and len(o.sysroot) == 0 and !o.staticLink and !amd64WindowsTarget(triple)
 	{
-		doctorPrint("note: target '" + o.target + "' is not runnable on this host; pass --sysroot and --linker to verify its link path")
+		doctorPrint("note: target '" + o.target + "' link and execution were not probed; pass --sysroot to verify the link path")
 		ret rc
 	}
 	probeDir = os.Tempdir() + "/meh-doctor-" + os.Pid().str() + "-" + nano().str()
-	if os.Mkdirall(probeDir, 0o755) != nil
+	if os.Mkdir(probeDir, 0o700) != nil
 	{
 		doctorPrint("fail: target '" + o.target + "' link (could not create a probe directory)")
 		ret 1
 	}
+	defer removeTree(probeDir)
 	probeSource = probeDir + "/doctor.meh"
 	probeOutput = probeDir + "/doctor"
 	writeErr = os.Writefile(probeSource, "println(\"meh doctor ok\")\n")
 	if writeErr != nil
 	{
 		doctorPrint("fail: target '" + o.target + "' link (could not write probe: " + writeErr.str() + ")")
-		os.Remove(probeDir)
 		ret 1
 	}
 	probe = new(BuildOptions)
@@ -799,6 +629,10 @@ fn cmdDoctor(o:BuildOptions) int64
 	probe.cc = o.cc
 	probe.cxx = o.cxx
 	probe.staticLink = o.staticLink
+	// Check the target's compiler and system linker with matching providers.
+	// The bundled probe should not need an installed provider for another arch.
+	probe.staticRuntime = true
+	probe.staticStdlib = true
 	probe.autoStatic = o.autoStatic
 	probe.stdlib = o.stdlib
 	probe.output = probeOutput
@@ -807,10 +641,9 @@ fn cmdDoctor(o:BuildOptions) int64
 	if buildRc != 0
 	{
 		doctorPrint("fail: target '" + o.target + "' link (the probe program did not link)")
-		os.Remove(probeDir)
 		ret 1
 	}
-	if triple == hostTriple()
+	if runnable
 	{
 		runOut, runErr = os.Run([probeOutput])
 		if runErr == nil and runOut[2] == "0"
@@ -838,10 +671,17 @@ fn cmdDoctor(o:BuildOptions) int64
 	}
 	else
 	{
-		doctorPrint("ok: target '" + o.target + "' link (linked)")
+		doctorPrint("ok: target '" + o.target + "' link (linked, execution not attempted)")
 	}
-	os.Remove(probeDir)
 	ret rc
+}
+
+fn hostCanRunMehTarget(triple:string) bool
+{
+	if nativeMehTarget(triple) { ret true }
+	host = hostTriple()
+	ret isAppleTarget(host) and isAppleTarget(triple) and
+		muslArch(host) == "aarch64" and muslArch(triple) == "x86_64"
 }
 
 // Write diagnostics directly so a bootstrap-built compiler also reports them

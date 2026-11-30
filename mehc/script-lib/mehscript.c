@@ -5,16 +5,16 @@
 #include <pthread.h>
 
 #if defined(__APPLE__)
-#define MEH_RUN_SYMBOL "_mehscript.MehscriptRunRaw"
-#define MEH_RUN_EX_SYMBOL "_mehscript.MehscriptRunExRaw"
-#define MEH_FREE_SYMBOL "_mehscript.MehscriptFreeRaw"
-#define MEH_ENV_SYMBOL "_mehscript.MehscriptSetEnvironment"
+#define MEH_RUN_SYMBOL "_MehscriptRunRaw"
+#define MEH_RUN_EX_SYMBOL "_MehscriptRunExRaw"
+#define MEH_FREE_SYMBOL "_MehscriptFreeRaw"
+#define MEH_ENV_SYMBOL "_MehscriptSetEnvironment"
 #define MEH_INIT_SYMBOL "_meh.library.init"
 #else
-#define MEH_RUN_SYMBOL "mehscript.MehscriptRunRaw"
-#define MEH_RUN_EX_SYMBOL "mehscript.MehscriptRunExRaw"
-#define MEH_FREE_SYMBOL "mehscript.MehscriptFreeRaw"
-#define MEH_ENV_SYMBOL "mehscript.MehscriptSetEnvironment"
+#define MEH_RUN_SYMBOL "MehscriptRunRaw"
+#define MEH_RUN_EX_SYMBOL "MehscriptRunExRaw"
+#define MEH_FREE_SYMBOL "MehscriptFreeRaw"
+#define MEH_ENV_SYMBOL "MehscriptSetEnvironment"
 #define MEH_INIT_SYMBOL "meh.library.init"
 #endif
 

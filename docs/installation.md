@@ -118,7 +118,17 @@ Use `mehc shape -p -` to format stdin and `mehc shape --lint --check PATH` to ch
 
 Use `mehc test --allocations PATH` for allocation budgets, `--replay SEED` for a failing property or fuzz case, and `--coverage FILE` for Darwin ARM64 function coverage. Save repeated benchmark samples with `mehc bench --observations FILE PATH` and compare two files with `mehc bench compare BEFORE AFTER`.
 
-Use `mehc build --locked` to preserve dependency versions and `--offline` to build from verified cached releases and local aliases. Inspect the dependency graph and its documentation with `mehc modules --packages --json`.
+Use `mehc build --locked` to preserve dependency versions and `--offline` to
+build from verified cached releases and local aliases. Inspect the dependency
+graph and its documentation with `mehc module list --json`. Use
+`mehc module init example.com/group/name` to create a manifest and
+`mehc module dist --list` to list releasable tags.
+
+`mehc docs --format json PATH` renders checked API documentation.
+`mehc docs exports FILE` prints the legacy export inventory.
+`mld --help` lists the `macho`, `pe` and `pooka` linker modes and
+each has its own help. The legacy Apple linker argument form remains
+available for external drivers.
 
 For ordinary projects, one root `mehkfile` declares all local outputs. Its
 project policy covers version, package content, package formats and independent
@@ -130,7 +140,19 @@ inferred binary, but cannot be installed or packaged declaratively.
 Implicit declarative archives are written to
 `dist/<project>-<source-version>-<os>-<arch>.<format>`, using the Git-derived
 source version without its leading `v`; `mehc package --output path` writes to
-that exact caller-selected path instead.
+that exact caller-selected path instead. Select the archive with
+`--archive-format`. Use `--image-format` for freestanding build images.
+An existing unrelated archive requires `--force`.
+
+Install a prebuilt target with `mehc install --from-artifact FILE --prefix PATH .`.
+Use `mehc tool status --path ID` to resolve an installed component's current
+directory. Reinstallation leaves the previous toolchain generation available
+to builds that already selected it.
+
+`--runtime` selects runtime capabilities. `--runtime-link` and
+`--stdlib-link` select embedded or external providers, and `--system-link`
+selects static or dynamic system linking where the target supports it.
+`mehc plan --json` displays resolved policy and the build cache root.
 
 `mehc ver` reports the compiler version. Use `--stdlib <path>` when selecting a
 source tree or external standard library. A Git worktree derives its version
