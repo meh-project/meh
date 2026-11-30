@@ -99,3 +99,28 @@ count. Reuse write loops that handle partial progress and fail on zero progress.
   trailing slash, the ancestor loop passed the intended boundary and rejected
   an existing parent. Compare the destination and its ancestors using the same
   path representation. [Ancestor check](../stdlib/tar/extract.meh#L118)
+
+## Fixes and collection equality
+
+Relative imports use an importer-relative identity. Project builds, module
+imports and the editor share target variant selection. Grouped checks resolve
+equivalent path spellings. TAR extraction reserves a fresh directory and
+populates directories and files before creating links. The JSON parser accepts
+up to 256 nested containers and preserves member order when replacing a
+duplicate key. The language server retains incomplete stdio frames between
+reads. HTTP requests and tool output retry partial writes.
+
+Map keys and set elements of type `float32` or `float64` use IEEE equality.
+Either signed zero finds, replaces or removes an entry inserted with the
+other sign. Each NaN insertion creates a distinct iterable entry. Lookup
+and deletion by NaN miss, including when passed a key taken from iteration.
+Dropping the collection releases these entries. Repeated insertions of the
+same NaN bit pattern also share a hash, increasing probe lengths. The runtime
+ABI changed to 7 to carry the float key comparison kind.
+
+Records and tuples are currently unsupported as map keys. Ordinary record
+equality compared floating-point fields according to IEEE equality in the
+ARM64 probe. Whole-map comparison remains backend-dependent. Darwin AMD64
+compares map identity, so aliases compare equal and separately allocated maps
+with identical entries compare unequal. The Darwin ARM64 analyser accepts
+the same expression and its backend rejects it.
