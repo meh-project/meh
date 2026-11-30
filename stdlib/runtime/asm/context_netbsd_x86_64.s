@@ -286,6 +286,7 @@ meh_native_cond_wait:
 	movq %rsi, 8(%rsp)
 	movl (%rdi), %eax
 	movl %eax, 16(%rsp)
+	movq %rsi, %rdi
 	callq meh_native_mutex_unlock
 1:
 	movq 0(%rsp), %rdi

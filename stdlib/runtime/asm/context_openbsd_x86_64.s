@@ -126,9 +126,8 @@ meh_stack_prepare:
 	rep stosq
 	leaq meh_stack_growth_handler(%rip), %rax
 	movq %rax, -240(%rbp)
-	// OpenBSD's sigaction is {handler, sigset_t mask, int flags}; flags are
-	// 24 bytes into the structure rather than FreeBSD's offset 8.
-	movl $0x41, -216(%rbp)
+	// sa_flags follows the handler pointer and the four-byte signal mask.
+	movl $0x41, -228(%rbp)
 	movl $11, %edi
 	leaq -240(%rbp), %rsi
 	xorl %edx, %edx
@@ -233,6 +232,7 @@ meh_native_cond_wait:
 	movq %rsi, 8(%rsp)
 	movl (%rdi), %eax
 	movl %eax, 16(%rsp)
+	movq %rsi, %rdi
 	callq meh_native_mutex_unlock
 1:
 	movq 0(%rsp), %rdi
@@ -292,7 +292,7 @@ meh_uc_set_fp:
 	retq
 .globl meh_uc_set_stack_limit
 meh_uc_set_stack_limit:
-	movq %rsi, 64(%rdi)
+	movq %rsi, 88(%rdi)
 	retq
 .globl meh_arena_assign
 meh_arena_assign:
