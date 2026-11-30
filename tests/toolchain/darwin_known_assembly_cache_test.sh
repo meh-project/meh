@@ -53,4 +53,16 @@ mv "$tmp/changed.s" "$tmp/mehc/asm/execution_darwin_arm64.s"
 step=import-edited; build
 rg -Fq -- "-> $tmp/program: compiling" "$tmp/import-edited.log"
 test "$("$tmp/program")" = 19
+printf '.include "body.inc"\n' > "$tmp/mehc/asm/execution_darwin_arm64.s"
+printf '.text\n.globl _ImportedValue\n_ImportedValue: mov x0, #23\n ret\n' > "$tmp/mehc/asm/body.inc"
+step=include; build
+test "$("$tmp/program")" = 23
+printf '\n// Relink with the same included assembly.\n' >> "$tmp/source/main.meh"
+step=include-warm; build --record "$tmp/include.json"
+jq -e '.events[] | select(.kind == "reuse-object" and (.from | endswith("asm/execution_darwin_arm64.s")))' "$tmp/include.json" >/dev/null
+sed 's/#23/#29/' "$tmp/mehc/asm/body.inc" > "$tmp/changed.s"
+mv "$tmp/changed.s" "$tmp/mehc/asm/body.inc"
+step=include-edited; build --record "$tmp/edited.json"
+jq -e '[.events[] | select(.kind == "reuse-object" and (.from | endswith("asm/execution_darwin_arm64.s")))] | length == 0' "$tmp/edited.json" >/dev/null
+test "$("$tmp/program")" = 29
 printf 'Known assembly/source/option invalidation, real hits and unchanged timestamps passed\n'
