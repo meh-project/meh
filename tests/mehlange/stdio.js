@@ -31,9 +31,12 @@ child.stdout.on("data", data => {
 		else if (requests.has(msg.id)) { requests.get(msg.id)(msg); requests.delete(msg.id); }
 	}
 });
-function send(method, params, id) {
+function frame(method, params, id) {
 	const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-	child.stdin.write("Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
+	return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+}
+function send(method, params, id) {
+	child.stdin.write(frame(method, params, id));
 }
 function request(method, params) {
 	const id = ++next;
@@ -53,9 +56,14 @@ async function main() {
 	fs.mkdirSync(path.join(folder, "lib"));
 	fs.writeFileSync(path.join(folder, "lib/api.meh"), lib);
 	fs.writeFileSync(path.join(folder, "main.meh"), caller);
-	const response = await result("initialize", { rootUri: uri(""), initializationOptions: { stdlib: path.resolve("stdlib") } });
-	assert.equal(response.capabilities.positionEncoding, "utf-16");
-	send("initialized", {});
+	const initialize = ++next;
+	const initialized = frame("initialized", {});
+	const response = await new Promise(resolve => {
+		requests.set(initialize, resolve);
+		child.stdin.write(frame("initialize", { rootUri: uri(""), initializationOptions: { stdlib: path.resolve("stdlib") } }, initialize) + initialized.slice(0, 9));
+	});
+	assert.equal(response.result.capabilities.positionEncoding, "utf-16");
+	child.stdin.write(initialized.slice(9));
 	open("lib/api.meh", lib);
 	const sym = at("lib/api.meh", 2, 4);
 	assert.match((await result("textDocument/hover", sym)).contents.value, /Get\(x:int64\) int64/);

@@ -3,61 +3,89 @@
 @inc os
 @inc strings
 
-// Read only the bytes belonging to this frame. A pipe read may contain a
-// partial header, part of the body, or several consecutive messages.
+// Parse complete frames from buffered bytes. Poll before every read when
+// draining so a partial frame cannot block dispatch of a queued request.
 class MessageReader
 {
 	pending:string
+	pieces:[]string
+	remaining:int64
 
-	fn next() string, bool, error
+	fn init() { self.remaining = -1 }
+
+	fn fill(limit:int64, wait:bool) bool, bool, error
 	{
-		end = strings.IndexOf(self.pending, "\r\n\r\n")
-		for end < 0
-		{
-			if len(self.pending) > 8192 { ret "", false, error("header too large") }
-			chunk = bytes(8192)
-			n, e = os.Read(os.StdinFd(), chunk)
-			if e != nil { ret "", false, e }
-			if n == 0
-			{
-				if self.pending != "" { ret "", false, error("incomplete header") }
-				ret "", true, nil
-			}
-			self.pending += str(chunk, 0, n)
-			end = strings.IndexOf(self.pending, "\r\n\r\n")
-		}
-		if end > 8192 { ret "", false, error("header too large") }
-		size = -1
-		for line = strings.Split(strings.Substring(self.pending, 0, end), "\r\n")
-		{
-			parts = strings.Split(line, ":")
-			if len(parts) != 2 or strings.ToLower(parts[0]) != "content-length" { continue }
-			value = strings.Trim(parts[1])
-			if size >= 0 or len(value) == 0 or len(value) > 8 { ret "", false, error("invalid Content-Length") }
-			size = 0
-			for b = strbytes(value)
-			{
-				if b < 48 or b > 57 { ret "", false, error("invalid Content-Length") }
-				size = size * 10 + int(b) - 48
-			}
-		}
-		if size < 0 or size > 67108864 { ret "", false, error("invalid message size") }
-		start = end + 4
-		have = len(self.pending) - start
-		body = strings.Substring(self.pending, start, min(have, size))
-		self.pending = strings.Substring(self.pending, start + len(body), have - len(body))
-		pieces = [body]
-		for have < size
-		{
-			chunk = bytes(min(size - have, 65536))
-			n, e = os.Read(os.StdinFd(), chunk)
-			if e != nil { ret "", false, e }
-			if n == 0 { ret "", false, error("incomplete message") }
-			append(pieces, str(chunk, 0, n))
-			have += n
-		}
-		ret strings.Join(pieces, ""), false, nil
+		if !wait and !self.readable(0) { ret false, false, nil }
+		chunk = bytes(limit)
+		n, e = os.Read(os.StdinFd(), chunk)
+		if e != nil { ret false, false, e }
+		if n == 0 { ret false, true, nil }
+		self.pending += str(chunk, 0, n)
+		ret true, false, nil
 	}
+
+	fn next(wait:bool) string, bool, bool, error
+	{
+		if self.remaining < 0
+		{
+			end = strings.IndexOf(self.pending, "\r\n\r\n")
+			for end < 0
+			{
+				// Allow a delimiter split across reads at the exact size limit.
+				if len(self.pending) > 8195 { ret "", false, false, error("header too large") }
+				read, eof, e = self.fill(8192, wait)
+				if e != nil { ret "", false, false, e }
+				if eof and self.pending != "" { ret "", false, false, error("incomplete header") }
+				if !read { ret "", false, eof, nil }
+				end = strings.IndexOf(self.pending, "\r\n\r\n")
+			}
+			if end > 8192 { ret "", false, false, error("header too large") }
+			size, e = frameLength(self.pending[:end])
+			if e != nil { ret "", false, false, e }
+			self.pending = self.pending[end + 4:]
+			self.remaining = size
+			self.pieces = new([]string)
+		}
+		for self.remaining > 0
+		{
+			take = min(len(self.pending), self.remaining)
+			if take > 0
+			{
+				append(self.pieces, self.pending[:take])
+				self.pending = self.pending[take:]
+				self.remaining -= take
+				continue
+			}
+			read, eof, e = self.fill(min(self.remaining, 65536), wait)
+			if e != nil { ret "", false, false, e }
+			if eof { ret "", false, false, error("incomplete message") }
+			if !read { ret "", false, false, nil }
+		}
+		body = strings.Join(self.pieces, "")
+		self.remaining = -1
+		self.pieces = nil
+		ret body, true, false, nil
+	}
+}
+
+fn frameLength(header:string) int64, error
+{
+	size = -1
+	for line = strings.Split(header, "\r\n")
+	{
+		parts = strings.Split(line, ":")
+		if len(parts) != 2 or strings.ToLower(parts[0]) != "content-length" { continue }
+		value = strings.Trim(parts[1])
+		if size >= 0 or len(value) == 0 or len(value) > 8 { ret 0, error("invalid Content-Length") }
+		size = 0
+		for b = strbytes(value)
+		{
+			if b < 48 or b > 57 { ret 0, error("invalid Content-Length") }
+			size = size * 10 + int(b) - 48
+		}
+	}
+	if size < 0 or size > 67108864 { ret 0, error("invalid message size") }
+	ret size, nil
 }
 
 fn min(a:int64, b:int64) int64 { if a < b { ret a }; ret b }
@@ -72,13 +100,7 @@ fn send(message:json.JsonValue)
 	message.Set("jsonrpc", json.NewString("2.0"))
 	body = json.Marshal(message)
 	frame = "Content-Length: " + len(body).str() + "\r\n\r\n" + body
-	offset = 0
-	for offset < len(frame)
-	{
-		n, e = os.WriteStr(os.StdoutFd(), strings.Substring(frame, offset, len(frame) - offset))
-		if e != nil or n <= 0 { exit(1) }
-		offset += n
-	}
+	if os.WriteAllStr(os.StdoutFd(), frame) != nil { exit(1) }
 }
 
 fn reply(id:json.JsonValue, value:json.JsonValue)
