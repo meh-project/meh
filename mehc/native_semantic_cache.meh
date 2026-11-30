@@ -8,13 +8,25 @@ fn semanticScalar(t:compiler.SType) bool
 		(t.kind == compiler.TK.Bool or t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt or t.kind == compiler.TK.Float)
 }
 
-// Only admit lexical scalar operations. A name appearing in the module
-// namespace can change a local declaration into an assignment to a global.
+fn semanticManagedType(t:compiler.SType) bool
+{
+	if t == nil or t.nullable or (t.ownership != "" and t.ownership != "borrow:") { ret false }
+	if t.kind == compiler.TK.Str { ret t.name == "" }
+	if t.kind == compiler.TK.List { ret syntax.StrHasPrefix(t.name, "list:") }
+	ret t.kind == compiler.TK.Struct and t.ownership == "borrow:" and t.name != ""
+}
+
+fn semanticCollectionCall(name:string) bool { ret name == "len" or name == "cap" }
+
+// A name appearing in the module namespace can change a local declaration
+// into an assignment to a global. Managed reads also depend on element types
+// and the layouts of class parameters.
 class NativeSemanticBody
 {
 	nodes:[]syntax.Node
 	locals:map[string]bool
 	callNames:[]string
+	managed:bool
 
 	fn init()
 	{
@@ -31,14 +43,32 @@ class NativeSemanticBody
 			if n.boundGlobal != "" or n.boundEnum != "" or n.boundConstant != "" or n.embeddedCaptured { ret false }
 			if k == syntax.N.VarDecl
 			{
+				parameter = a.findVariable(n.text)
+				if parameter != nil and parameter.typ.kind == compiler.TK.Struct { ret false }
 				if a.globals[a.globalKey(n.text, a.curModule)] != nil or a.consts[a.constantKey(n.text, a.curModule)] != nil { ret false }
 				self.locals[n.text] = true
 			}
-			else if k == syntax.N.Type { if !a.semanticScalarTypeName(n.text) { ret false } }
+			else if k == syntax.N.Type
+			{
+				if n.text == "string" { self.managed = true }
+				if !a.semanticCacheTypeName(n.text) { ret false }
+			}
+			else if k == syntax.N.StringLit or k == syntax.N.Index { self.managed = true }
+			else if k == syntax.N.Member
+			{
+				if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Name { ret false }
+				receiver = a.findVariable(n.parts[0].text)
+				if receiver == nil or receiver.typ.kind != compiler.TK.Struct or receiver.typ.ownership != "borrow:" { ret false }
+				self.managed = true
+			}
+			else if k == syntax.N.Compound
+			{
+				if len(n.parts) != 2 or n.parts[0].kind != syntax.N.Name { ret false }
+			}
 			else if k == syntax.N.Call { if len(n.extra) + len(n.more) + len(n.tail) > 0 { ret false } }
 			else if k == syntax.N.Binary { if n.text == "has" { ret false } }
 			else if k == syntax.N.Block { if n.flag or n.value != 0 { ret false } }
-			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and k != syntax.N.Compound and
+			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and
 				k != syntax.N.Break and k != syntax.N.Continue and k != syntax.N.Group and k != syntax.N.Unary and
 				k != syntax.N.IntLit and k != syntax.N.FloatLit and k != syntax.N.BoolLit and k != syntax.N.RuneLit and
 				k != syntax.N.Name and k != syntax.N.CommentLine { ret false }
@@ -56,18 +86,24 @@ class NativeSemanticBody
 	{
 		w = new NativeFragmentWriter
 		w.text(a.primaryModule()); w.text(sig.module); w.text(n.text); w.number(n.line)
-		if !writeSemanticSignature(w, sig) { ret "" }
+		if !writeSemanticSignature(w, sig, a, sig.ownership == "manual") { ret "" }
 		for p = n.extra { self.locals[p.text] = true; w.text(p.text) }
-		if !self.collect(n.tail, a) { ret "" }
+		if !self.collect(n.tail, a) or (self.managed and sig.ownership == "manual") { ret "" }
 		for node = self.nodes
 		{
 			if node.kind == syntax.N.Call
 			{
 				if self.locals[node.text] { ret "" }
+				if semanticCollectionCall(node.text)
+				{
+					if a.visibleGlobalCallback(node.text) != nil or len(node.parts) != 1 { ret "" }
+					w.text(node.text); append(self.callNames, node.text)
+					continue
+				}
 				target = a.semanticCallName(node.text)
 				if target == "" { ret "" }
 				w.text(target)
-				if !writeSemanticSignature(w, a.functions[target]) { ret "" }
+				if !writeSemanticSignature(w, a.functions[target], a, sig.ownership == "manual") { ret "" }
 				append(self.callNames, target)
 			}
 			if node.kind == syntax.N.Name
@@ -87,13 +123,30 @@ class NativeSemanticBody
 	}
 }
 
-fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig) bool
+fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig, a:compiler.Analyzer, manual:bool) bool
 {
 	w.text(sig.ownership); w.flag(sig.noreturn); w.flag(sig.unsafe)
-	for group = [sig.params, sig.results]
+	for index, group = [sig.params, sig.results]
 	{
 		w.number(len(group))
-		for t = group { if !semanticScalar(t) { ret false }; w.number(t.kind); w.number(t.width) }
+		for t = group
+		{
+			if !writeSemanticType(w, t) or t == nil { ret false }
+			if semanticScalar(t) { continue }
+			if manual or sig.ownership == "manual" { ret false }
+			if t.kind == compiler.TK.List and !a.semanticCacheTypeName(t.name[5:]) { ret false }
+			if t.kind != compiler.TK.Struct { continue }
+			info = a.structs[t.name]
+			if index != 0 or info == nil or !info.isClass or info.isUnion or info.isVariant or
+				a.enums[t.name] != nil or a.deferCellTypes[t.name] != nil { ret false }
+			w.text(info.source); w.number(len(info.fields))
+			for field = info.fields
+			{
+				w.text(field.name)
+				if field.typ.kind == compiler.TK.Struct or !writeSemanticType(w, field.typ) { ret false }
+				if field.typ.kind == compiler.TK.List and !a.semanticCacheTypeName(field.typ.name[5:]) { ret false }
+			}
+		}
 	}
 	for group = [sig.paramNames, sig.resultNames]
 	{
@@ -105,15 +158,20 @@ fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig) bool
 fn writeSemanticType(w:NativeFragmentWriter, t:compiler.SType) bool
 {
 	if t == nil { w.number(0); ret true }
-	if !semanticScalar(t) { ret false }
-	w.number(t.kind); w.number(t.width)
+	if semanticScalar(t) { w.number(t.kind); w.number(t.width); ret true }
+	if !semanticManagedType(t) { ret false }
+	w.number(t.kind); w.number(t.width); w.text(t.name); w.text(t.ownership)
 	ret true
 }
 fn readSemanticType(r:NativeFragmentReader) compiler.SType
 {
 	kind = r.number(); if kind == 0 { ret nil }
 	t = new compiler.SType(kind, r.number(), "")
-	if !semanticScalar(t) { r.failed = true }
+	if !semanticScalar(t)
+	{
+		t.name = r.text(); t.ownership = r.text()
+		if !semanticManagedType(t) { r.failed = true }
+	}
 	ret t
 }
 
@@ -137,6 +195,7 @@ fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]sy
 		if n.kind == syntax.N.Call
 		{
 			target = a.scalarExpressionTypes.CallTarget(n)
+			if semanticCollectionCall(n.text) and a.scalarExpressionTypes.CollectionBuiltin(n) { target = n.text }
 			if target != body.callNames[call] { ret nil }
 			call += 1
 		}
@@ -200,7 +259,8 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 		if n.kind == syntax.N.Call
 		{
 			n.text = body.callNames[call]; call += 1
-			a.usedFunctions[n.text] = true; a.scalarExpressionTypes.recordCall(n)
+			if semanticCollectionCall(n.text) { a.scalarExpressionTypes.recordCollectionBuiltin(n) }
+			else { a.usedFunctions[n.text] = true; a.scalarExpressionTypes.recordCall(n) }
 		}
 		t = readSemanticType(r); if t != nil { a.scalarExpressionTypes.record(n, t) }
 		b = readSemanticType(r)

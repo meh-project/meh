@@ -10,8 +10,9 @@ ARM64, and Windows on AMD64.
 
 - Persist capture layouts, indirect-call targets, interface tables and coroutine
   cleanup registrations so their unchanged function bodies can skip lowering.
-- Persist semantic dependencies for generics and managed bodies so unrelated
-  file edits can skip their body checks.
+- Persist method receiver bindings, generic instantiations, inferred borrows
+  and ownership transfers so bodies that depend on them can skip type checking
+  after an unrelated file edit.
 
 ## Windows AMD64
 

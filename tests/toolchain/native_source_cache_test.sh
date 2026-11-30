@@ -210,17 +210,23 @@ build managed
 printf '@mod sample\nfn Changed(n:int64, count:int64) int64 { ret n + count }\n' > "$dir/src/a-change.meh"
 build managed-edit
 for symbol in Width OwnedWidth Word Bound Read Divide Paired; do check_reuse "$symbol" managed.meh managed-edit; done
+jq -e '[.events[] | select(.kind == "reuse-checked-body" and (.from | endswith("/managed.meh"))) | .to] |
+	contains(["Width", "OwnedWidth", "Word", "Bound", "Read", "Paired"])' "$dir/managed-edit.json" >/dev/null ||
+	fail 'unchanged managed bodies were checked again'
 cp "$out" "$dir/incremental"
 build managed-clean --force
 cmp "$out" "$dir/incremental" || fail 'managed object differs from a clean build'
 printf '@mod sample\nclass Box { prefix:int64; value:int64 }\n' > "$dir/src/layout.meh"
 build managed-layout
 check_reuse Divide managed.meh managed-layout
-jq -e 'all(.events[]; .kind != "reuse-native-function" or (.to | test("(^|[._])(Read|Paired)$") | not))' \
+jq -e 'all(.events[]; (.kind != "reuse-native-function" and .kind != "reuse-checked-body") or (.to | test("(^|[._])(Read|Paired)$") | not))' \
 	"$dir/managed-layout.json" >/dev/null || fail 'class field readers reused an obsolete layout'
 cp "$out" "$dir/layout-incremental"
 build managed-layout-clean --force
 cmp "$out" "$dir/layout-incremental" || fail 'class field layout differs from a clean build'
+printf '@mod sample\nclass Box { prefix:int64; renamed:int64 }\n' > "$dir/src/layout.meh"
+if build managed-missing-field > "$dir/expected-diagnostic" 2>&1; then fail 'field removal reused a stale checked body'; fi
+grep -Fq "has no member 'value'" "$dir/managed-missing-field.log" || fail 'missing class field diagnostic'
 printf 'Passed managed object reuse for %s\n' "$target"
 )
 
