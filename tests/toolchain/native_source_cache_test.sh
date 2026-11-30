@@ -25,6 +25,7 @@ for target in darwin/arm64 linux/arm64 darwin/amd64 linux/amd64 windows/amd64; d
 	done
 	jq -e '[.events[] | select(.kind=="reuse-native-function" and (.from|endswith("/keep.meh")))] | length > 0' "$dir/2.json" >/dev/null
 	jq -e '[.events[] | select(.kind=="reuse-native-function" and (.from|endswith("/change.meh")))] | length == 0' "$dir/2.json" >/dev/null
+	jq -e '[.events[] | select(.kind=="reuse-parse" and (.from|endswith("/keep.meh")))] | length > 0' "$dir/2.json" >/dev/null
 	if cmp -s "$out" "$dir/original"; then exit 1; fi
 	cp "$out" "$dir/incremental"
 	build "$@" --force
