@@ -106,9 +106,7 @@ fn http2Preface() []byte { ret strbytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") }
 fn http2WriteSettings(conn:Connection, ack:bool) error
 {
 	flags:int64 = 0
-	// Advertise a large stream receive window so the peer is bounded only by
-	// the connection window, which WINDOW_UPDATE replenishes as data arrives.
-	payload:[]byte = [0, 1, 0, 0, 0, 0, 0, 4, 0, 255, 255, 255]
+	payload:[]byte = [0, 1, 0, 0, 0, 0]
 	if ack { flags = HTTP2FlagAck; payload = bytes(0) }
 	ret HTTP2WriteFrame(conn, new Http2Frame(HTTP2FrameSettings, flags, 0, payload))
 }
@@ -134,13 +132,6 @@ fn http2ValidateSettings(frame:Http2Frame) error
 	if (len(frame.payload) % 6) != 0 { ret error("http2: invalid SETTINGS payload") }
 	ret nil
 }
-fn http2ValidateWindowUpdate(frame:Http2Frame) error
-{
-	if frame.streamID != 0 or frame.flags != 0 or len(frame.payload) != 4 { ret error("http2: invalid WINDOW_UPDATE frame") }
-	increment = (int(frame.payload[0] & 127) << 24) | (int(frame.payload[1]) << 16) | (int(frame.payload[2]) << 8) | int(frame.payload[3])
-	if increment == 0 { ret error("http2: invalid WINDOW_UPDATE increment") }
-	ret nil
-}
 fn http2ValidatePing(frame:Http2Frame) error
 {
 	if frame.streamID != 0 or (frame.flags != 0 and frame.flags != HTTP2FlagAck) or len(frame.payload) != 8 { ret error("http2: invalid PING frame") }
@@ -152,24 +143,6 @@ fn http2ValidatePriority(frame:Http2Frame) error
 	dependency = (int(frame.payload[0] & 127) << 24) | (int(frame.payload[1]) << 16) | (int(frame.payload[2]) << 8) | int(frame.payload[3])
 	if dependency == frame.streamID { ret error("http2: PRIORITY depends on itself") }
 	ret nil
-}
-fn http2ValidateConnectionFrame(frame:Http2Frame) error
-{
-	if frame.typ == HTTP2FrameSettings
-	{
-		e = http2ValidateSettings(frame)
-		if e != nil { ret e }
-		ret nil
-	}
-	if frame.typ == http2FrameWindowUpdate { ret http2ValidateWindowUpdate(frame) }
-	if frame.typ == http2FramePing
-	{
-		e = http2ValidatePing(frame)
-		if e != nil { ret e }
-		ret nil
-	}
-	if frame.typ == http2FrameGoAway { ret error("http2: server sent GOAWAY") }
-	ret error("http2: unexpected connection frame")
 }
 
 // Http2ResponseWriter describes a standard-library data type.
@@ -235,7 +208,7 @@ class Http2ResponseWriter
 	}
 }
 
-fn http2ClientHandshake(conn:Connection) error
+fn http2ClientHandshake(conn:Connection, window:Http2SendWindow) error
 {
 	e = httpWriteAll(conn, http2Preface())
 	if e != nil { ret e }
@@ -247,7 +220,7 @@ fn http2ClientHandshake(conn:Connection) error
 		if re != nil { ret re }
 		if frame.typ == HTTP2FrameSettings
 		{
-			e = http2ValidateSettings(frame)
+			e = window.settings(frame)
 			if e != nil { ret e }
 			if (frame.flags & HTTP2FlagAck) != 0 { continue }
 			ret http2WriteSettings(conn, true)
@@ -256,7 +229,7 @@ fn http2ClientHandshake(conn:Connection) error
 	}
 }
 
-fn http2ServerHandshake(conn:Connection) error
+fn http2ServerHandshake(conn:Connection, window:Http2SendWindow) error
 {
 	preface, e = http2ReadExact(conn, 24)
 	if e != nil { ret e }
@@ -264,6 +237,8 @@ fn http2ServerHandshake(conn:Connection) error
 	frame, e = HTTP2ReadFrame(conn)
 	if e != nil { ret e }
 	if frame.typ != HTTP2FrameSettings or frame.streamID != 0 or (frame.flags & HTTP2FlagAck) != 0 { ret error("http2: expected settings") }
+	e = window.settings(frame)
+	if e != nil { ret e }
 	e = http2WriteSettings(conn, false)
 	if e != nil { ret e }
 	ret http2WriteSettings(conn, true)
@@ -285,27 +260,13 @@ fn http2RequestHeaders(req:Request, host:string, path:string, secure:bool) []Htt
 	ret headers
 }
 
-fn http2WriteDataFrames(conn:Connection, streamID:int64, payload:[]byte) error
-{
-	offset = int64(0)
-	for offset < len(payload)
-	{
-		end = offset + HTTP2MaxFrameSize
-		if end > len(payload) { end = len(payload) }
-		flags:int64 = 0
-		if end == len(payload) { flags = HTTP2FlagEndStream }
-		e = HTTP2WriteFrame(conn, new Http2Frame(HTTP2FrameData, flags, streamID, payload[offset:end]))
-		if e != nil { ret e }
-		offset = end
-	}
-	ret nil
-}
-
 // HTTP2DoRequest provides a standard-library operation.
 fn HTTP2DoRequest(conn:Connection, req:Request, host:string, path:string, secure:bool) Response, error
 {
-	e = http2ClientHandshake(conn)
+	window = new Http2SendWindow
+	e = http2ClientHandshake(conn, window)
 	if e != nil { ret nil, e }
+	window.begin(1)
 	headers = http2RequestHeaders(req, host, path, secure)
 	e = http2ValidateHeaders(headers, 1)
 	if e != nil { ret nil, e }
@@ -317,11 +278,8 @@ fn HTTP2DoRequest(conn:Connection, req:Request, host:string, path:string, secure
 	if req.body == "" { flags = flags | HTTP2FlagEndStream }
 	e = HTTP2WriteFrame(conn, new Http2Frame(HTTP2FrameHeaders, flags, 1, encoded))
 	if e != nil { ret nil, e }
-	if req.body != ""
-	{
-		e = http2WriteDataFrames(conn, 1, strbytes(req.body))
-		if e != nil { ret nil, e }
-	}
+	payload = strbytes(req.body)
+	offset = int64(0)
 	resp = new Response
 	resp.headers = new(map[string]string)
 	resp.headerList = new([]HttpHeader)
@@ -331,26 +289,15 @@ fn HTTP2DoRequest(conn:Connection, req:Request, host:string, path:string, secure
 	ended:bool = false
 	for !ended
 	{
+		offset, e = window.writeAvailable(conn, payload, offset)
+		if e != nil { ret nil, e }
 		frame, re = HTTP2ReadFrame(conn)
 		if re != nil { ret nil, re }
 		if frame.typ == http2FrameGoAway { ret nil, error("http2: server sent GOAWAY") }
 		if frame.typ == http2FrameRSTStream { ret nil, error("http2: server reset response stream") }
-		if frame.streamID == 0
-		{
-			ce = http2ValidateConnectionFrame(frame)
-			if ce != nil { ret nil, ce }
-			if frame.typ == HTTP2FrameSettings and (frame.flags & HTTP2FlagAck) == 0
-			{
-				ce = http2WriteSettings(conn, true)
-				if ce != nil { ret nil, ce }
-			}
-			else if frame.typ == http2FramePing and (frame.flags & HTTP2FlagAck) == 0
-			{
-				ce = HTTP2WriteFrame(conn, new Http2Frame(http2FramePing, HTTP2FlagAck, 0, frame.payload))
-				if ce != nil { ret nil, ce }
-			}
-			continue
-		}
+		handled, ce = window.control(conn, frame)
+		if ce != nil { ret nil, ce }
+		if handled { continue }
 		if frame.streamID != 1 { ret nil, error("http2: unexpected response stream") }
 		if frame.typ == http2FramePriority
 		{
@@ -399,11 +346,17 @@ fn HTTP2DoRequest(conn:Connection, req:Request, host:string, path:string, secure
 			if len(content) > httpMaxResponseBody - len(resp.body) { ret nil, error("http2: response body too large") }
 			resp.body = resp.body + str(content, 0, len(content))
 			if (frame.flags & HTTP2FlagEndStream) != 0 { ended = true }
-			ce = http2WriteWindowUpdate(conn, 0, len(frame.payload))
+			ce = http2CreditReceived(conn, frame)
 			if ce != nil { ret nil, ce }
 			continue
 		}
 		ret nil, error("http2: unexpected response frame")
+	}
+	if offset < len(payload)
+	{
+		// The peer completed its response before accepting the full request.
+		e = HTTP2WriteFrame(conn, new Http2Frame(http2FrameRSTStream, 0, 1, bytes(4)))
+		if e != nil { ret nil, e }
 	}
 	if !headersDone { ret nil, error("http2: missing response headers") }
 	e = http2CheckBody(resp.headerList, len(resp.body), req.method == "HEAD" or resp.status == 204 or resp.status == 304)
@@ -414,19 +367,18 @@ fn HTTP2DoRequest(conn:Connection, req:Request, host:string, path:string, secure
 // HTTP2ServeConnection provides a standard-library operation.
 fn HTTP2ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) error)
 {
-	e = http2ServerHandshake(conn)
+	window = new Http2SendWindow
+	e = http2ServerHandshake(conn, window)
 	if e != nil { conn.close(); ret }
 	for
 	{
 		frame, re = HTTP2ReadFrame(conn)
 		if re != nil { conn.close(); ret }
-		if frame.typ == HTTP2FrameSettings
-		{
-			if (frame.flags & HTTP2FlagAck) == 0 { http2WriteSettings(conn, true) }
-			continue
-		}
-		if frame.typ == 2 or frame.typ == 6 or frame.typ == 8 { continue }
-		if frame.typ != HTTP2FrameHeaders or frame.streamID == 0 { conn.close(); ret }
+		handled, ce = window.control(conn, frame)
+		if ce != nil { http2Reject(conn, ce); ret }
+		if handled or frame.typ == http2FramePriority { continue }
+		if frame.typ != HTTP2FrameHeaders or frame.streamID <= window.lastStream or (frame.streamID & 1) == 0 { conn.close(); ret }
+		window.begin(frame.streamID)
 		headers, he = http2ReadHeaders(conn, frame)
 		if he != nil { http2Reject(conn, he); ret }
 		he = http2ValidateHeaders(headers, 1)
@@ -452,6 +404,9 @@ fn HTTP2ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) er
 		{
 			dataFrame, de = HTTP2ReadFrame(conn)
 			if de != nil { conn.close(); ret }
+			handled, ce = window.control(conn, dataFrame)
+			if ce != nil { http2Reject(conn, ce); ret }
+			if handled { continue }
 			if dataFrame.streamID != frame.streamID { conn.close(); ret }
 			ended = (dataFrame.flags & HTTP2FlagEndStream) != 0
 			if dataFrame.typ == HTTP2FrameHeaders
@@ -468,7 +423,7 @@ fn HTTP2ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) er
 				if ce != nil { http2Reject(conn, ce); ret }
 				if len(body) + len(content) > 16777216 { http2Reject(conn, error("http2: request body too large")); ret }
 				body = body + str(content, 0, len(content))
-				ce = http2WriteWindowUpdate(conn, 0, len(dataFrame.payload))
+				ce = http2CreditReceived(conn, dataFrame)
 				if ce != nil { conn.close(); ret }
 			}
 			else { conn.close(); ret }
@@ -494,10 +449,18 @@ fn HTTP2ServeConnection(conn:Connection, handler:fn (ResponseWriter, Request) er
 		endFlags:int64 = HTTP2FlagEndHeaders
 		if writer.body == "" { endFlags = endFlags | HTTP2FlagEndStream }
 		if HTTP2WriteFrame(conn, new Http2Frame(HTTP2FrameHeaders, endFlags, frame.streamID, encoded)) != nil { conn.close(); ret }
-		if writer.body != ""
+		payload = strbytes(writer.body)
+		offset = int64(0)
+		for offset < len(payload)
 		{
-			writeError = http2WriteDataFrames(conn, frame.streamID, strbytes(writer.body))
-			if writeError != nil { conn.close(); ret }
+			offset, he = window.writeAvailable(conn, payload, offset)
+			if he != nil { conn.close(); ret }
+			if offset == len(payload) { break }
+			controlFrame, re = HTTP2ReadFrame(conn)
+			if re != nil { conn.close(); ret }
+			handled, he = window.control(conn, controlFrame)
+			if he != nil or (!handled and controlFrame.typ != http2FramePriority) { conn.close(); ret }
 		}
+		window.streamID = 0
 	}
 }

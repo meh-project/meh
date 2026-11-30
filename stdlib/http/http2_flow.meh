@@ -1,0 +1,107 @@
+@mod http
+
+// The synchronous client and server each process one stream at a time.
+// Connection credit persists across streams. A new stream inherits the
+// most recent SETTINGS_INITIAL_WINDOW_SIZE from its peer.
+class Http2SendWindow
+{
+	connection:int64
+	initial:int64
+	stream:int64
+	streamID:int64
+	lastStream:int64
+
+	fn init() { self.connection = 65535; self.initial = 65535 }
+	fn begin(id:int64) { self.streamID = id; self.lastStream = id; self.stream = self.initial }
+
+	fn settings(frame:Http2Frame) error
+	{
+		e = http2ValidateSettings(frame)
+		if e != nil { ret e }
+		for i = 0; i < len(frame.payload); i += 6
+		{
+			if frame.payload[i] != 0 or frame.payload[i + 1] != 4 { continue }
+			size = http2WindowWord(frame.payload, i + 2)
+			if size > 2147483647 { ret error("http2: initial window too large") }
+			if self.streamID != 0
+			{
+				self.stream += size - self.initial
+				if self.stream > 2147483647 { ret error("http2: stream window overflow") }
+			}
+			self.initial = size
+		}
+		ret nil
+	}
+
+	fn update(frame:Http2Frame) error
+	{
+		if len(frame.payload) != 4 { ret error("http2: invalid WINDOW_UPDATE length") }
+		increment = http2WindowWord(frame.payload, 0) & 2147483647
+		if increment == 0 { ret error("http2: invalid WINDOW_UPDATE increment") }
+		if frame.streamID == 0
+		{
+			self.connection += increment
+			if self.connection > 2147483647 { ret error("http2: connection window overflow") }
+		}
+		else if frame.streamID == self.streamID
+		{
+			self.stream += increment
+			if self.stream > 2147483647 { ret error("http2: stream window overflow") }
+		}
+		else if frame.streamID > self.lastStream { ret error("http2: WINDOW_UPDATE on idle stream") }
+		ret nil
+	}
+
+	fn writeAvailable(conn:Connection, body:[]byte, offset:int64) int64, error
+	{
+		for offset < len(body) and self.connection > 0 and self.stream > 0
+		{
+			count = len(body) - offset
+			if count > HTTP2MaxFrameSize { count = HTTP2MaxFrameSize }
+			if count > self.connection { count = self.connection }
+			if count > self.stream { count = self.stream }
+			flags = int64(0)
+			if offset + count == len(body) { flags = HTTP2FlagEndStream }
+			e = HTTP2WriteFrame(conn, new Http2Frame(HTTP2FrameData, flags, self.streamID, body[offset:offset + count]))
+			if e != nil { ret offset, e }
+			self.connection -= count
+			self.stream -= count
+			offset += count
+		}
+		ret offset, nil
+	}
+
+	fn control(conn:Connection, frame:Http2Frame) bool, error
+	{
+		if frame.typ == http2FrameWindowUpdate { ret true, self.update(frame) }
+		if frame.typ == HTTP2FrameSettings
+		{
+			e = self.settings(frame)
+			if e == nil and (frame.flags & HTTP2FlagAck) == 0 { e = http2WriteSettings(conn, true) }
+			ret true, e
+		}
+		if frame.typ == http2FramePing
+		{
+			e = http2ValidatePing(frame)
+			if e == nil and (frame.flags & HTTP2FlagAck) == 0
+			{
+				e = HTTP2WriteFrame(conn, new Http2Frame(http2FramePing, HTTP2FlagAck, 0, frame.payload))
+			}
+			ret true, e
+		}
+		ret false, nil
+	}
+}
+
+fn http2WindowWord(data:[]byte, i:int64) int64
+{
+	ret (int64(data[i]) << 24) | (int64(data[i + 1]) << 16) |
+		(int64(data[i + 2]) << 8) | int64(data[i + 3])
+}
+
+fn http2CreditReceived(conn:Connection, frame:Http2Frame) error
+{
+	e = http2WriteWindowUpdate(conn, 0, len(frame.payload))
+	if e != nil or (frame.flags & HTTP2FlagEndStream) != 0 { ret e }
+	ret http2WriteWindowUpdate(conn, frame.streamID, len(frame.payload))
+}

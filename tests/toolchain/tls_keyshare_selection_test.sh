@@ -22,6 +22,7 @@ cat > "$tmp/source/main.meh" <<'MEH'
 @inc tls
 fn main()
 {
+	if !tls.ClientSignatureSchemeRegression() { eprintln("client signature scheme check failed"); exit(1) }
 	e = tls.KeyShareSelectionRegressions()
 	if e != nil { eprintln(e.str()); exit(1) }
 	_, e = tls.TlsServer(nil, nil)
