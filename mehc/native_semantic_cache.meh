@@ -1,0 +1,249 @@
+@mod mehc
+@inc compiler
+@inc syntax
+
+fn semanticScalar(t:compiler.SType) bool
+{
+	ret t != nil and t.name == "" and t.ownership == "" and !t.nullable and
+		(t.kind == compiler.TK.Bool or t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt or t.kind == compiler.TK.Float)
+}
+
+// Only admit lexical scalar operations. A name appearing in the module
+// namespace can change a local declaration into an assignment to a global.
+class NativeSemanticBody
+{
+	nodes:[]syntax.Node
+	locals:map[string]bool
+	callNames:[]string
+
+	fn init()
+	{
+		self.nodes = new([]syntax.Node)
+		self.locals = new(map[string]bool)
+		self.callNames = new([]string)
+	}
+
+	fn collect(nodes:[]syntax.Node, a:compiler.Analyzer) bool
+	{
+		for n = nodes
+		{
+			k = n.kind
+			if n.boundGlobal != "" or n.boundEnum != "" or n.boundConstant != "" or n.embeddedCaptured { ret false }
+			if k == syntax.N.VarDecl
+			{
+				if a.globals[a.globalKey(n.text, a.curModule)] != nil or a.consts[a.constantKey(n.text, a.curModule)] != nil { ret false }
+				self.locals[n.text] = true
+			}
+			else if k == syntax.N.Type { if !a.semanticScalarTypeName(n.text) { ret false } }
+			else if k == syntax.N.Call { if len(n.extra) + len(n.more) + len(n.tail) > 0 { ret false } }
+			else if k == syntax.N.Binary { if n.text == "has" { ret false } }
+			else if k == syntax.N.Block { if n.flag or n.value != 0 { ret false } }
+			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and k != syntax.N.Compound and
+				k != syntax.N.Break and k != syntax.N.Continue and k != syntax.N.Group and k != syntax.N.Unary and
+				k != syntax.N.IntLit and k != syntax.N.FloatLit and k != syntax.N.BoolLit and k != syntax.N.RuneLit and
+				k != syntax.N.Name and k != syntax.N.CommentLine { ret false }
+			if len(n.tparams) != 0 { ret false }
+			append(self.nodes, n)
+			for group = [n.parts, n.extra, n.more, n.tail]
+			{
+				if len(group) > 0 and !self.collect(group, a) { ret false }
+			}
+		}
+		ret true
+	}
+
+	fn key(n:syntax.Node, sig:compiler.FnSig, a:compiler.Analyzer) string
+	{
+		w = new NativeFragmentWriter
+		w.text(a.primaryModule()); w.text(sig.module); w.text(n.text); w.number(n.line)
+		if !writeSemanticSignature(w, sig) { ret "" }
+		for p = n.extra { self.locals[p.text] = true; w.text(p.text) }
+		if !self.collect(n.tail, a) { ret "" }
+		for node = self.nodes
+		{
+			if node.kind == syntax.N.Call
+			{
+				if self.locals[node.text] { ret "" }
+				target = a.semanticCallName(node.text)
+				if target == "" { ret "" }
+				w.text(target)
+				if !writeSemanticSignature(w, a.functions[target]) { ret "" }
+				append(self.callNames, target)
+			}
+			if node.kind == syntax.N.Name
+			{
+				if !self.locals[node.text] { ret "" }
+				// An out-of-scope local spelling must not resolve as a
+				// constant, function value, enum or special built-in.
+				if a.findVariable(node.text) == nil and (a.globals[a.globalKey(node.text, a.curModule)] != nil or
+					a.consts[a.constantKey(node.text, a.curModule)] != nil or a.functions[a.directCallName(node.text)] != nil or
+					a.enums[a.localEnumKey(node.text, a.curModule)] != nil or node.text == "argv") { ret "" }
+			}
+		}
+		// Include the input shape after preparation. Generic instances and
+		// compiler rewrites may share the original declaration's source line.
+		if !writeParseNodes(w, n.tail, 0) { ret "" }
+		ret moduleDigest(w.finish())
+	}
+}
+
+fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig) bool
+{
+	w.text(sig.ownership); w.flag(sig.noreturn); w.flag(sig.unsafe)
+	for group = [sig.params, sig.results]
+	{
+		w.number(len(group))
+		for t = group { if !semanticScalar(t) { ret false }; w.number(t.kind); w.number(t.width) }
+	}
+	for group = [sig.paramNames, sig.resultNames]
+	{
+		w.number(len(group)); for name = group { w.text(name) }
+	}
+	ret true
+}
+
+fn writeSemanticType(w:NativeFragmentWriter, t:compiler.SType) bool
+{
+	if t == nil { w.number(0); ret true }
+	if !semanticScalar(t) { ret false }
+	w.number(t.kind); w.number(t.width)
+	ret true
+}
+fn readSemanticType(r:NativeFragmentReader) compiler.SType
+{
+	kind = r.number(); if kind == 0 { ret nil }
+	t = new compiler.SType(kind, r.number(), "")
+	if !semanticScalar(t) { r.failed = true }
+	ret t
+}
+
+fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]syntax.Diagnostic, base:int64) []byte
+{
+	w = new NativeFragmentWriter
+	w.flag(a.currentReturns); w.flag(a.flowContinues); w.number(a.curLine); w.number(a.nextManualBindingIdentity - base)
+	w.number(len(warnings))
+	for d = warnings { w.text(d.message); w.text(d.file); w.number(d.line); w.number(d.column); w.flag(d.precise) }
+	scope = a.scopes[0]
+	w.number(len(scope))
+	for name, v = scope
+	{
+		w.text(name); w.flag(v.used); w.flag(v.constant); w.number(v.bindingIdentity - base); w.number(v.declarationLine)
+		if !writeSemanticType(w, v.typ) { ret nil }
+	}
+	call = 0
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl { w.text(n.text2) }
+		if n.kind == syntax.N.Call
+		{
+			target = a.scalarExpressionTypes.CallTarget(n)
+			if target != body.callNames[call] { ret nil }
+			call += 1
+		}
+		t = a.scalarExpressionTypes.Type(n)
+		if !writeSemanticType(w, t) { ret nil }
+		b = a.scalarExpressionTypes.Binding(n)
+		if b == nil { w.number(0) }
+		else
+		{
+			if !writeSemanticType(w, b.typ) { ret nil }
+			w.number(b.identity - base)
+		}
+	}
+	ret w.finish()
+}
+
+fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte) bool
+{
+	if data == nil { ret false }
+	r = new NativeFragmentReader(data)
+	returns = r.number() != 0; flows = r.number() != 0; line = r.number()
+	base = a.nextManualBindingIdentity; delta = r.number()
+	warnings = new([]syntax.Diagnostic)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		message = r.text(); path = r.text(); dl = r.number(); column = r.number()
+		append(warnings, new syntax.Diagnostic("warning", message, path, dl, column, r.number() != 0))
+	}
+	scope = new(map[string]compiler.VarInfo)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		name = r.text(); used = r.number() != 0; constant = r.number() != 0
+		id = r.number(); decl = r.number(); t = readSemanticType(r)
+		if t == nil or !body.locals[name] { ret false }
+		v = new compiler.VarInfo(t, constant); v.used = used; v.bindingIdentity = base + id
+		v.declarationSource = a.currentSource; v.declarationLine = decl
+		scope[name] = v
+	}
+	// Validate the complete record before attaching anything to the live analyser.
+	facts = r.at
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl { _ = r.text() }
+		_ = readSemanticType(r); b = readSemanticType(r)
+		if b != nil { _ = r.number() }
+	}
+	if !r.complete() or delta < 0 { ret false }
+	for d = warnings { a.recordDiagnostic(d) }
+	for name, v = scope
+	{
+		original = a.scopes[0][name]
+		if original != nil { original.used = v.used } else { a.scopes[0][name] = v }
+	}
+	r.at = facts
+	call = 0
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl { n.text2 = r.text() }
+		if n.kind == syntax.N.Call
+		{
+			n.text = body.callNames[call]; call += 1
+			a.usedFunctions[n.text] = true; a.scalarExpressionTypes.recordCall(n)
+		}
+		t = readSemanticType(r); if t != nil { a.scalarExpressionTypes.record(n, t) }
+		b = readSemanticType(r)
+		if b != nil
+		{
+			a.scalarExpressionTypes.restoreLocalBinding(n, b, base + r.number())
+		}
+	}
+	a.currentReturns = returns; a.flowContinues = flows; a.curLine = line; a.nextManualBindingIdentity = base + delta
+	ret true
+}
+
+fn runNativeSemanticAnalysis(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOptions) bool
+{
+	table = a.scalarExpressionTypes
+	if table == nil or a.profileFunctions or a.collectCoverage or a.assignmentTypes != nil or a.nilCheck or !a.sourceInputs.captured()
+	{ ret a.run(items) }
+	config = cacheField(table.compact.str()) + cacheField(table.unrollBindings.str()) + cacheField(a.runtimeBasic.str()) +
+		cacheField(a.freestanding.str()) + cacheField(a.testMode.str())
+	files = new NativeSourceObjects(a.sourceInputs, o, "checked-body-v2/" + a.primaryPath, config)
+	a.checkedBody = fn (analyser:compiler.Analyzer, n:syntax.Node, sig:compiler.FnSig) bool
+	{
+		if n.kind != syntax.N.Function or sig.compilerPrivate or sig.naked or sig.unsafe or len(sig.typeParams) > 0 or
+			len(analyser.errors) > 0 or len(n.tail) == 0 or len(analyser.scopes) != 1 or
+			analyser.expectedType == nil or analyser.expectedType.kind != compiler.TK.Invalid { ret false }
+		body = new NativeSemanticBody
+		key = body.key(n, sig, analyser)
+		if key == "" { ret false }
+		file = files.file(n.source); if file == nil { ret false }
+		if restoreSemanticBody(body, analyser, file.read(key))
+		{
+			compiler.RecordDecision("reuse-checked-body", n.source, n.text, "")
+			ret true
+		}
+		base = analyser.nextManualBindingIdentity
+		analyser.checkedWarnings = new([]syntax.Diagnostic)
+		analyser.analyseStatements(n.tail)
+		warnings = analyser.checkedWarnings; analyser.checkedWarnings = nil
+		if len(analyser.errors) == 0 { file.store(key, storeSemanticBody(body, analyser, warnings, base)) }
+		ret true
+	}
+	ok = a.run(items)
+	a.checkedBody = nil
+	if ok { files.publish() }
+	ret ok
+}
