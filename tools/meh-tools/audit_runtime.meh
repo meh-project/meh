@@ -25,11 +25,6 @@ fn isNativeRuntime(item:json.JsonValue) bool
 	ret boolValue(item, "native") and strings.HasPrefix(item.Get("runtime").Str(), "meh_")
 }
 
-fn isIdentByte(b:byte) bool
-{
-	ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
-}
-
 fn collectAuditFiles(path:string, out:[]string)
 {
 	info, le = os.Lstat(path)
@@ -82,52 +77,51 @@ fn countAuditConsumers(paths:[]string, contents:[]string, symbol:string) int64, 
 	ret count, strings.Join(names, ",")
 }
 
-fn runtimeDefinitions(source:string, symbol:string) int64
+fn auditCommand(args:[]string) string, error
 {
-	count:int64 = 0
-	pos:int64 = 0
-	raw = strbytes(source)
-	for
-	{
-		at = strings.IndexOf(str(raw, pos, len(raw) - pos), symbol)
-		if at < 0 { break }
-		at += pos
-		after = at + len(symbol)
-		pos = after
-		if at > 0 and isIdentByte(raw[at - 1]) { continue }
-		if after < len(raw) and isIdentByte(raw[after]) { continue }
-		cur = after
-		for cur < len(raw) and (raw[cur] == 32 or raw[cur] == 9 or raw[cur] == 10 or raw[cur] == 13) { cur += 1 }
-		if cur >= len(raw) or raw[cur] != 40 { continue }
-		depth:int64 = 0
-		for cur < len(raw)
-		{
-			if raw[cur] == 40 { depth += 1 }
-			else if raw[cur] == 41 { depth -= 1; if depth == 0 { cur += 1; break } }
-			cur += 1
-		}
-		if depth != 0 { continue }
-		for cur < len(raw) and (raw[cur] == 32 or raw[cur] == 9 or raw[cur] == 10 or raw[cur] == 13) { cur += 1 }
-		if cur < len(raw) and raw[cur] == 123 { count += 1 }
-	}
-	ret count
+	out, e = os.Run(args)
+	if e != nil { ret "", e }
+	if len(out) < 3 { ret "", error(args[0] + ": incomplete command result") }
+	if commandStatus(out) != 0 { ret "", error(args[0] + ": " + strings.Trim(out[1])) }
+	ret out[0], nil
 }
 
-fn preprocessRuntime(compiler:string, source:string, root:string, target:string, defines:[]string) string, error
+// Read the external text symbols emitted for this target. The C++ compiler
+// resolves declarations, attributes, literals and conditional definitions.
+fn runtimeSymbols(compiler:string, source:string, root:string, target:string, defines:[]string) map[string]int64, error
 {
-	args = [compiler, "-E", "-P", "-x", "c++", source, "-I", os.PathJoin(bootstrapRoot(root), "v0/runtime")]
+	counts = new(map[string]int64)
+	file, objectPath, e = os.CreateTemp("", "meh-runtime-symbols-*.o", 0o600)
+	if e != nil { ret counts, e }
+	defer { _ = os.Remove(objectPath) }
+	e = file.close()
+	if e != nil { ret counts, e }
+	args = [compiler, "-c", "-x", "c++", source, "-o", objectPath, "-I", os.PathJoin(bootstrapRoot(root), "v0/runtime")]
 	if len(target) > 0 { append(args, "-target"); append(args, target) }
 	for define = defines { append(args, "-D" + define) }
-	out, e = os.Run(args)
-	if e != nil { ret "", error("cannot run runtime preprocessor " + compiler + ": " + e.str()) }
-	if commandStatus(out) != 0
+	_, e = auditCommand(args)
+	if e != nil { ret counts, e }
+	symbols, e = auditCommand([os.Envstr("NM", "nm"), "-P", "-g", objectPath])
+	if e != nil { ret counts, e }
+	object, openError = os.Open(objectPath, "r")
+	if openError != nil { ret counts, openError }
+	header = bytes(4)
+	n, readError = object.read(header)
+	_ = object.close()
+	if readError != nil { ret counts, readError }
+	if n != 4 { ret counts, error("truncated runtime object header") }
+	// Mach-O and i386 COFF decorate C symbols with a leading underscore.
+	decorated = ((header[0] == 207 or header[0] == 206) and header[1] == 250 and header[2] == 237 and header[3] == 254) or
+		(header[0] == 76 and header[1] == 1)
+	for line = strings.Split(symbols, "\n")
 	{
-		diagnostic = "exit status " + commandStatus(out).str()
-		if len(out) > 1 and len(strings.Trim(out[1])) > 0 { diagnostic = strings.Trim(out[1]) }
-		ret "", error("runtime preprocessing failed: " + diagnostic)
+		fields = strings.Fields(line)
+		if len(fields) < 2 or (fields[1] != "T" and fields[1] != "W") { continue }
+		name = fields[0]
+		if decorated and strings.HasPrefix(name, "_") { name = name[1:] }
+		if strings.HasPrefix(name, "meh_") { counts[name] = counts[name] + 1 }
 	}
-	if len(out) == 0 { ret "", error("runtime preprocessor returned no output") }
-	ret out[0], nil
+	ret counts, nil
 }
 
 fn auditRuntime(args:[]string) int64
@@ -179,14 +173,12 @@ fn auditRuntime(args:[]string) int64
 		}
 		if !found { append(seenSymbols, symbol); append(seenNames, name) }
 	}
-	preprocessed = new([]string)
+	definitionsByTarget = new([]map[string]int64)
 	for target = options.targets
 	{
-		text, e = preprocessRuntime(options.compiler, os.PathJoin(bootstrapRoot(root), "v0/runtime/meh_runtime.cpp"), root, target, options.defines)
+		counts, e = runtimeSymbols(options.compiler, os.PathJoin(bootstrapRoot(root), "v0/runtime/meh_runtime.cpp"), root, target, options.defines)
 		if e != nil { eprintln("error: {}", e.str()); ret 1 }
-		label = target
-		if len(label) == 0 { label = "host" }
-		append(preprocessed, label + "|||MEH-SOURCE|||" + text)
+		append(definitionsByTarget, counts)
 	}
 	corpusPaths, corpusContents = loadAuditCorpus(root)
 	println("runtime-symbol\tdefinition-count\treference-count\tconsumers")
@@ -194,13 +186,14 @@ fn auditRuntime(args:[]string) int64
 	{
 		symbol = item.Get("runtime").Str()
 		references, files = countAuditConsumers(corpusPaths, corpusContents, symbol)
-		for row = preprocessed
+		for index, counts = definitionsByTarget
 		{
-			parts = strings.SplitN(row, "|||MEH-SOURCE|||", 2)
-			definitions = runtimeDefinitions(parts[1], symbol)
-			println(parts[0] + ":" + symbol + "\t" + definitions.str() + "\t" + references.str() + "\t" + files)
-			if definitions == 0 { append(issues, "native intrinsic " + item.Get("name").Str() + " references undefined runtime symbol " + symbol + " for " + parts[0]) }
-			else if definitions > 1 { append(issues, "runtime symbol " + symbol + " has " + definitions.str() + " definitions after preprocessing for " + parts[0]) }
+			label = options.targets[index]
+			if len(label) == 0 { label = "host" }
+			definitions = counts[symbol]
+			println(label + ":" + symbol + "\t" + definitions.str() + "\t" + references.str() + "\t" + files)
+			if definitions == 0 { append(issues, "native intrinsic " + item.Get("name").Str() + " references undefined runtime symbol " + symbol + " for " + label) }
+			else if definitions > 1 { append(issues, "runtime symbol " + symbol + " has " + definitions.str() + " external definitions for " + label) }
 		}
 	}
 	if len(issues) > 0
