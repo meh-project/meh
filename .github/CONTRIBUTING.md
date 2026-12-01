@@ -25,3 +25,12 @@ Contributions, bug reports, and documentation fixes are welcome.
 
 * Open a pull request against `main` with a clear summary of what changed and why.
 * Mention which platforms/targets and tests you ran.
+
+## Related Repositories
+
+The `meh-project` organisation also includes:
+
+* [`meh-docs`](https://github.com/meh-project/meh-docs) — language specification, guides, and standard library reference (contributions welcome)
+* [`meh-tests`](https://github.com/meh-project/meh-tests) — extended test suite (contributions welcome)
+* [`meh-bench`](https://github.com/meh-project/meh-bench) — benchmarks (contributions welcome)
+* [`meh-bootstrap`](https://github.com/meh-project/meh-bootstrap) — frozen bootstrap compiler (issues welcome; pull requests are not accepted)
