@@ -1,6 +1,7 @@
 @mod mehlange
 @inc mehc
 @inc mehc/compiler
+@inc gzip
 @inc json
 @inc os
 @inc strings
@@ -27,6 +28,9 @@ class Server
 	publishedURI:map[string]string
 	published:map[string]string
 	files:map[string]syntax.EditorSource
+	compressed:map[string][]byte
+	checkOrder:[]string
+	parsedOrder:[]string
 	parseCount:int64
 	checkCount:int64
 	analysisTime:int64
@@ -38,6 +42,8 @@ class Server
 		self.aliases = new(map[string]string)
 		self.indexDirs = new([]string); self.indexPaths = new([]string)
 		self.files = new(map[string]syntax.EditorSource)
+		self.compressed = new(map[string][]byte)
+		self.checkOrder = new([]string); self.parsedOrder = new([]string)
 		self.docs = new(map[string]Document); self.open = new(map[string]string)
 		self.checks = new(map[string]Checked); self.folders = new(map[string]bool)
 		self.publishedURI = new(map[string]string); self.published = new(map[string]string); self.settings = json.NewObject()
@@ -71,6 +77,45 @@ class Server
 		if self.requestID != nil { ret self.inbox.cancelled(self.requestID) }
 		ret false
 	}
+	fn compressClosed(path:string, source:string)
+	{
+		if source != "" and self.compressed[path] == nil
+		{ self.compressed[path] = gzip.Gzip(strbytes(source)) }
+	}
+	fn evictParsed(path:string)
+	{
+		_, isOpen = self.open[path]
+		if isOpen { ret }
+		d = self.docs[path]
+		if d != nil { self.compressClosed(path, d.source); delete(self.docs, path) }
+		file = self.files[path]
+		if file != nil { self.compressClosed(path, file.source); delete(self.files, path) }
+	}
+	fn trimParsed()
+	{
+		if len(self.parsedOrder) <= 48 { ret }
+		keep = new([]string)
+		drop = len(self.parsedOrder) - 48
+		for i, path = self.parsedOrder
+		{
+			if i < drop { self.evictParsed(path) }
+			else { append(keep, path) }
+		}
+		self.parsedOrder = keep
+	}
+	fn trimChecks()
+	{
+		if len(self.checkOrder) <= 8 { ret }
+		keep = new([]string)
+		drop = len(self.checkOrder) - 8
+		for i, path = self.checkOrder
+		{
+			_, isOpen = self.open[path]
+			if i < drop and !isOpen { delete(self.checks, path) }
+			else { append(keep, path) }
+		}
+		self.checkOrder = keep
+	}
 	fn document(path:string) Document
 	{
 		d = self.docs[path]
@@ -79,9 +124,18 @@ class Server
 			source, open = self.open[path]
 			if !open
 			{
-				contents, e = os.Readfile(path)
-				if e != nil { ret nil }
-				source = contents
+				packed = self.compressed[path]
+				if packed != nil
+				{
+					raw, ge = gzip.Gunzip(packed)
+					if ge == nil { source = str(raw, 0, len(raw)) }
+				}
+				if source == ""
+				{
+					contents, e = os.Readfile(path)
+					if e != nil { ret nil }
+					source = contents
+				}
 			}
 			d = new Document(path, fileURI(path), source, json.NewNull())
 			self.docs[path] = d
@@ -96,6 +150,8 @@ class Server
 		{
 			file = new syntax.EditorSource(d.path, d.source)
 			self.files[d.path] = file; self.parseCount += 1
+			append(self.parsedOrder, d.path)
+			self.trimParsed()
 		}
 		d.tokens = file.tokens; d.items = file.items; d.diagnostics = file.diagnostics
 	}
@@ -132,6 +188,7 @@ class Server
 		if result != nil { ret result }
 		self.parsed(d)
 		result = new Checked; self.checks[d.path] = result
+		append(self.checkOrder, d.path); self.trimChecks()
 		directory = os.Dir(d.path)
 		base = mehc.EditorSourceRoot(d.path)
 		grouped = base != directory
@@ -209,17 +266,21 @@ class Server
 		started = nano()
 		for phase = 0; phase < 2; phase += 1
 		{
-			for group = [items, a.moduleItems]
+			for node = items
 			{
-				for node = group
-				{
-					owner = a.loadedPathModules[node.source]
-					if owner == "" { owner = a.primaryModule() }
-					result.visit(a, node, node.source, owner, "", 0, 0, phase == 0, false)
-				}
+				owner = a.loadedPathModules[node.source]
+				if owner == "" { owner = a.primaryModule() }
+				result.visit(a, node, node.source, owner, "", 0, 0, phase == 0, false, false)
+			}
+			for node = a.moduleItems
+			{
+				if phase == 1 and node.source != d.path { continue }
+				owner = a.loadedPathModules[node.source]
+				if owner == "" { owner = a.primaryModule() }
+				result.visit(a, node, node.source, owner, "", 0, 0, phase == 0, false, node.source != d.path)
 			}
 		}
-		for path, _ = result.dependencies
+		for path = paths
 		{
 			file = self.files[path]
 			if file == nil { continue }
@@ -245,8 +306,12 @@ class Server
 		{
 			last = len(self.indexPaths) - 1; path = self.indexPaths[last]
 			self.indexPaths = self.indexPaths[0:last]
-			d = self.document(path)
-			if d != nil { self.parsed(d) }
+			_, isOpen = self.open[path]
+			if !isOpen and self.compressed[path] == nil
+			{
+				contents, e = os.Readfile(path)
+				if e == nil { self.compressClosed(path, contents) }
+			}
 			ret true
 		}
 		if len(self.indexDirs) == 0 { ret false }
