@@ -31,9 +31,10 @@ legacy_path=$(cd "$work" && pwd -P)/legacy
 legacy_key=$(printf '%s' "$legacy_path" | shasum -a 256 | awk '{ print $1 }')
 mkdir -p "$MEH_CACHE_DIR/output-owners"
 printf '%s' "$(shasum -a 256 "$work/legacy" | awk '{ print $1 }')" > "$MEH_CACHE_DIR/output-owners/$legacy_key"
-rm "$work/.legacy.meh-owner"
+test ! -e "$work/.legacy.meh-owner" || fail 'unexpected sidecar ownership file next to output'
 build --runtime none -o "$work/legacy" || fail 'legacy cache ownership was not recognised'
-test -s "$work/.legacy.meh-owner" || fail 'legacy ownership was not migrated'
+grep -q '^MEHOWNER1$' "$MEH_CACHE_DIR/output-owners/$legacy_key" || fail 'legacy ownership was not upgraded'
+test ! -e "$work/.legacy.meh-owner" || fail 'unexpected sidecar ownership file after rebuild'
 
 for target in darwin/arm64 darwin/amd64; do
 	output="$work/assembly-${target##*/}"

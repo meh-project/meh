@@ -294,8 +294,8 @@ contents or you pass `--force`. Builds apply the same protection to assembly,
 headers and dSYM files. Identical companion files can stay in place. Use
 `--force` once to adopt an older companion whose contents need to change.
 
-Meh writes a hidden `.<output>.meh-owner` record alongside protected outputs,
-so it can recognise them on rebuild even when the artefact cache is unavailable.
+Meh stores output ownership records in the artefact cache (`output-owners/`),
+so it can recognise protected outputs and their companions on rebuild and clean.
 Normal and debug builds share the same publication lock. Recover any
 retained publication journal for an output before rebuilding to that path.
 
