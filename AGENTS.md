@@ -19,8 +19,14 @@
   Explain changes, reasoning and verification in Git commit messages; keep
   temporary test evidence in the build workspace, not `meh-docs`.
 - Use Go instead of Ruby for little utilities.
-- Keep `./package` focused strictly on building archives and library bundles;
-  keep release acceptance gates outside `./package`.
+- Keep `./package` focused on two-stage compiler bootstrapping and packaging
+  the 4 supported platforms, runtime bundles, VSCode `.vsix`, and `meh-docs`
+  (skipping existing archives). Keep `./release` focused on calling `./package`,
+  building missing `darwin` `.pkg` installers, and publishing to GitHub.
+- Keep release acceptance and stress-test gates in `scripts/release-gate.sh`,
+  never called by `./package` or `./release`.
+- When moving a release tag or updating `stdlib` APIs, regenerate and commit
+  `meh-docs/reference/` and move the matching tag in `meh-docs` as well.
 - Check compiler build-performance changes and release candidates with
   `scripts/check-static-build-time.sh` against a pinned known-good revision
   and matching builder. Review regressions before advancing that baseline.
