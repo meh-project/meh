@@ -2,9 +2,9 @@
 
 ## Summary
 
-Build `mas` in Meh as a standalone general-purpose assembler supporting AArch64 (`arm64`) and x86-64 (`amd64`), initially hosted on macOS Apple Silicon. Produce relocatable Mach-O, ELF, COFF and POOKA objects as selected by the target.
+Build `mas` in Meh as a standalone, uncomplicated, drop-in multi-architecture assembler for AArch64 (`arm64`) and x86-64 (`amd64`), initially hosted on macOS Apple Silicon. Produce relocatable Mach-O, ELF, COFF and POOKA objects as selected by the target.
 
-Support LLVM/Apple-style assembly (and AT&T/Intel x86-64 syntax as needed), including macros, privileged architectural instructions, debug information and unwind directives. Extend the existing shared [`arm64` architecture module](../../../meh-docs/components/stdlib/arm64/README.md) and `amd64` architecture module for the remaining assembler instruction forms and integrate them with `mas` and `mob`. Native Ennui hosting remains a later stage.
+Support standard LLVM/GNU/Apple-style assembly (and Intel/AT&T x86-64 syntax as needed), including macros, privileged architectural instructions, debug information and unwind directives, so `mas` can stand in cleanly for a host toolchain's assembler without unnecessary complexity. Extend the existing shared [`arm64` architecture module](../../../meh-docs/components/stdlib/arm64/README.md) and `amd64` architecture module for the remaining assembler instruction forms and integrate them with `mas` and `mob`. Native Ennui hosting remains a later stage.
 
 ## Shared architecture modules
 
@@ -23,15 +23,16 @@ Support LLVM/Apple-style assembly (and AT&T/Intel x86-64 syntax as needed), incl
 ## Command and library interfaces
 
 ```sh
+mas -o example.o example.s
 mas -T darwin/arm64 --cpu apple-m1 -o example.o example.s
 mas -T ennui/arm64 --cpu cortex-a76 -o example.o example.s
 mas -T linux/amd64 --cpu x86-64-v2 -o example.o example.s
 mas -T windows/amd64 -o example.o example.s
 ```
 
-- Require `-T/--target`; accept `darwin/arm64`, `darwin/amd64`, `linux/arm64`, `linux/amd64`, `windows/amd64`, `ennui/arm64` and `ennui/amd64`. The platform selects the object format and platform directive semantics.
-- Select the CPU independently through `--cpu`: `apple-m1` or `cortex-a76` on `arm64`, and `x86-64` / `x86-64-v2` / `x86-64-v3` on `amd64`. Default to `apple-m1` for Darwin ARM64, `cortex-a76` for Ennui/Linux ARM64, and `x86-64` for AMD64; permit any matching-architecture CPU with any platform.
-- Accept one source per invocation, with `-` for stdin, `-o/--out` for output and repeatable `-I` include directories. Default output to the source basename plus `.o`, or `a.o` for stdin.
+- Default `-T/--target` to the host platform and architecture so `mas -o example.o example.s` works as a drop-in replacement for `as`; accept `darwin/arm64`, `darwin/amd64`, `linux/arm64`, `linux/amd64`, `windows/amd64`, `ennui/arm64` and `ennui/amd64` (as well as common `-arch` / `-target` / `-mcpu=` / `-march=` spellings). The platform selects the object format and platform directive semantics.
+- Select the CPU independently through `--cpu` (or `-mcpu=`): `apple-m1` or `cortex-a76` on `arm64`, and `x86-64` / `x86-64-v2` / `x86-64-v3` on `amd64`. Default to `apple-m1` for Darwin ARM64, `cortex-a76` for Ennui/Linux ARM64, and `x86-64` for AMD64; permit any matching-architecture CPU with any platform.
+- Accept one source per invocation, with `-` for stdin, `-o/--out` for output, `-g` for debug info, and repeatable `-I` include directories and `-D` symbol definitions. Default output to the source basename plus `.o`, or `a.o` for stdin.
 - Provide help and version output. Report errors to stderr with filename, line, column and include/macro expansion context; return non-zero on failure.
 - Expose a reusable Meh assembly API taking source text and options and returning object bytes or an error. Keep command-line parsing and output-file handling outside the assembly engine.
 - Assemble completely before publishing output. Use a temporary sibling file and rename on success, preserving existing output on failure.
