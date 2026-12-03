@@ -1,11 +1,186 @@
 @mod gzip
+@inc io
 @inc deflate
 
-// gunzipLimit preserves the boundary-test seam without a second engine.
+const gunzipErrorShortInput:string = "gzip: input too short"
+const gunzipErrorNegativeLimit:string = "gzip: negative decompressed size limit"
+const gunzipErrorTruncatedHeader:string = "gzip: truncated header"
+const gunzipErrorInvalidMagic:string = "gzip: invalid magic bytes"
+const gunzipErrorUnsupportedMethod:string = "gzip: unsupported compression method"
+const gunzipErrorReservedFlags:string = "gzip: reserved flags set"
+const gunzipErrorTruncatedExtra:string = "gzip: truncated extra field"
+const gunzipErrorTruncatedFilename:string = "gzip: truncated filename"
+const gunzipErrorTruncatedComment:string = "gzip: truncated comment"
+const gunzipErrorTruncatedHeaderChecksum:string = "gzip: truncated header checksum"
+const gunzipErrorHeaderChecksum:string = "gzip: header checksum mismatch"
+const gunzipErrorTruncatedBody:string = "gzip: truncated body"
+const gunzipErrorTruncatedTrailer:string = "gzip: truncated trailer"
+const gunzipErrorChecksum:string = "gzip: CRC-32 mismatch"
+const gunzipErrorSize:string = "gzip: size mismatch"
+const gunzipErrorOutputLimit:string = "gzip: decompressed size exceeds the limit"
+
+// gunzipLimit preserves the boundary-test seam.
 fn gunzipLimit(data:[]byte, limit:int64) []byte, error
 {
-	ret deflate.GunzipLimit(data, limit)
+	ret GunzipLimit(data, limit)
 }
 
-// Gunzip decompresses gzip members and checks their headers and trailers.
-fn Gunzip(data:[]byte) []byte, error { ret deflate.Gunzip(data) }
+// Gunzip decompresses a concatenated gzip stream (RFC 1952), verifying each
+// member's header, CRC-32, and ISIZE trailer.
+fn Gunzip(data:[]byte) []byte, error
+{
+	ret GunzipLimit(data, io.DefaultReadAllLimit)
+}
+
+// GunzipLimit decompresses a concatenated gzip stream (RFC 1952), enforcing
+// limit on the complete uncompressed result.
+fn GunzipLimit(data:[]byte, limit:int64) []byte, error
+{
+	if len(data) == 0
+	{
+		ret bytes(0), error(gunzipErrorShortInput)
+	}
+	if limit < 0
+	{
+		ret bytes(0), error(gunzipErrorNegativeLimit)
+	}
+	out:[]byte
+	hint:int64 = 0
+	if len(data) >= 8
+	{
+		tail = len(data) - 4
+		hint = int(data[tail]) | (int(data[tail + 1]) << 8) | (int(data[tail + 2]) << 16) | (int(data[tail + 3]) << 24)
+		if hint > limit or hint > 16777216
+		{
+			hint = 0
+		}
+	}
+	if hint == 0
+	{
+		if len(data) > 4194304 { hint = 8388608 }
+		else { hint = len(data) * 2 }
+	}
+	if hint > limit { hint = limit }
+	if hint > 0 { out = bytesReserve(hint) }
+	else { out = new([]byte) }
+	fixedLit:deflate.Huffman = nil
+	fixedDist:deflate.Huffman = nil
+	pos:int64 = 0
+	for pos < len(data)
+	{
+		memberStart = pos
+		if len(data) - pos < 10
+		{
+			ret bytes(0), error(gunzipErrorTruncatedHeader)
+		}
+		if int(data[pos]) != 0x1F or int(data[pos + 1]) != 0x8B
+		{
+			ret bytes(0), error(gunzipErrorInvalidMagic)
+		}
+		if int(data[pos + 2]) != 8
+		{
+			ret bytes(0), error(gunzipErrorUnsupportedMethod)
+		}
+		flags = int(data[pos + 3])
+		if (flags & 0xE0) != 0
+		{
+			ret bytes(0), error(gunzipErrorReservedFlags)
+		}
+		pos = pos + 10
+		if (flags & 0x04) != 0
+		{
+			if pos + 2 > len(data)
+			{
+				ret bytes(0), error(gunzipErrorTruncatedExtra)
+			}
+			xlen = int(data[pos]) | (int(data[pos + 1]) << 8)
+			pos = pos + 2
+			if pos + xlen > len(data)
+			{
+				ret bytes(0), error(gunzipErrorTruncatedExtra)
+			}
+			pos = pos + xlen
+		}
+		if (flags & 0x08) != 0
+		{
+			found = false
+			for pos < len(data)
+			{
+				if int(data[pos]) == 0
+				{
+					found = true
+					pos = pos + 1
+					break
+				}
+				pos = pos + 1
+			}
+			if !found
+			{
+				ret bytes(0), error(gunzipErrorTruncatedFilename)
+			}
+		}
+		if (flags & 0x10) != 0
+		{
+			found = false
+			for pos < len(data)
+			{
+				if int(data[pos]) == 0
+				{
+					found = true
+					pos = pos + 1
+					break
+				}
+				pos = pos + 1
+			}
+			if !found
+			{
+				ret bytes(0), error(gunzipErrorTruncatedComment)
+			}
+		}
+		if (flags & 0x02) != 0
+		{
+			if pos + 2 > len(data)
+			{
+				ret bytes(0), error(gunzipErrorTruncatedHeaderChecksum)
+			}
+			headerCRC = int(data[pos]) | (int(data[pos + 1]) << 8)
+			if headerCRC != (int(gzipCRC32Range(data, memberStart, pos - memberStart)) & 0xFFFF)
+			{
+				ret bytes(0), error(gunzipErrorHeaderChecksum)
+			}
+			pos = pos + 2
+		}
+		if pos + 8 > len(data)
+		{
+			ret bytes(0), error(gunzipErrorTruncatedBody)
+		}
+		if len(out) > limit
+		{
+			ret bytes(0), error(gunzipErrorOutputLimit)
+		}
+		memberOut = bytes(0)
+		endPos, e = deflate.InflateAt(data, pos, memberOut, limit - len(out), fixedLit, fixedDist)
+		if e != nil
+		{
+			ret bytes(0), e
+		}
+		memberLength = len(memberOut)
+		if endPos + 8 > len(data)
+		{
+			ret bytes(0), error(gunzipErrorTruncatedTrailer)
+		}
+		crc = int(data[endPos]) | (int(data[endPos + 1]) << 8) | (int(data[endPos + 2]) << 16) | (int(data[endPos + 3]) << 24)
+		isize = int(data[endPos + 4]) | (int(data[endPos + 5]) << 8) | (int(data[endPos + 6]) << 16) | (int(data[endPos + 7]) << 24)
+		if crc != int(gzipCRC32Range(memberOut, 0, memberLength))
+		{
+			ret bytes(0), error(gunzipErrorChecksum)
+		}
+		if isize != (memberLength & 0xFFFFFFFF)
+		{
+			ret bytes(0), error(gunzipErrorSize)
+		}
+		for i = 0; i < memberLength; i += 1 { append(out, memberOut[i]) }
+		pos = endPos + 8
+	}
+	ret out, nil
+}

@@ -36,12 +36,12 @@ fn InflateCopyProbe(items:uint64, start:int64, length:int64, distance:int64)
 MEH
 					;;
 				stream_short_copy)
-					cat > "$stdlib/gzip/short_copy_probe.meh" <<'MEH'
-@mod gzip
+					cat > "$stdlib/deflate/short_copy_probe.meh" <<'MEH'
+@mod deflate
 
 fn StreamShortCopyProbe(window:uint64, dst:uint64, start:int64, amount:int64, distance:int64)
 {
-	gzipInflateShortMatch(window, dst, start, amount, distance)
+	deflateInflateShortMatch(window, dst, start, amount, distance)
 }
 MEH
 					;;
