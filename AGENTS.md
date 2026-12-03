@@ -35,3 +35,8 @@
   when explicit sysroot overrides are unset.
 - Work in a single thread without spawning subagents unless explicitly
   requested, to keep token and quota usage low.
+- Run Meh test packages with `export TMPDIR=/tmp/meh-build && mehc test <file> --stdlib ./stdlib`
+  (not `mehc run`, which produces a library for test packages).
+- In `stdlib/runtime/`, guard `int64`/`uint64` overflow before allocation or
+  capacity-doubling arithmetic (using `runtimeMaxInt64`) and guard nil pointers
+  (`addr == 0`) at runtime entry points.
