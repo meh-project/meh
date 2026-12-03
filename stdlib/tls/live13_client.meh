@@ -4,43 +4,51 @@
 
 fn tls13CacheNewSessionTicket(cache:TlsClientSessionBackend, host:string, resumptionSecret:[]byte, hash:int64, cipher:int64, payload:[]byte) error
 {
-	if len(payload) < 4 or payload[0] != 4 { ret error("tls: unexpected TLS 1.3 post-handshake message") }
-	length = be24(payload, 1)
-	if length + 4 != len(payload) { ret error("tls: invalid NewSessionTicket length") }
-	body = payload[4:len(payload)]
-	if len(body) < 13 { ret error("tls: truncated NewSessionTicket") }
-	lifetime = be32(body, 0)
-	nonceLength = int(body[8])
-	if nonceLength == 0 or 9 + nonceLength + 2 > len(body) { ret error("tls: invalid NewSessionTicket nonce") }
-	offset = 9 + nonceLength
-	ticketLength = be16(body, offset); offset += 2
-	if ticketLength == 0 or offset + ticketLength + 2 > len(body) { ret error("tls: invalid NewSessionTicket ticket") }
-	ticketBytes = body[offset:offset + ticketLength]; offset += ticketLength
-	extensionsLength = be16(body, offset)
-	if offset + 2 + extensionsLength != len(body) { ret error("tls: invalid NewSessionTicket extensions") }
-	extensionOffset = offset + 2
-	extensionEnd = extensionOffset + extensionsLength
-	earlyDataLimit = 0
-	for extensionOffset < extensionEnd
+	if len(payload) < 4 { ret error("tls: unexpected TLS 1.3 post-handshake message") }
+	pos:int64 = 0
+	for pos < len(payload)
 	{
-		if extensionOffset + 4 > extensionEnd { ret error("tls: invalid NewSessionTicket extension") }
-		extensionType = be16(body, extensionOffset)
-		extensionLength = be16(body, extensionOffset + 2)
-		extensionOffset += 4
-		if extensionOffset + extensionLength > extensionEnd { ret error("tls: invalid NewSessionTicket extension length") }
-		if extensionType == 42
+		if pos + 4 > len(payload) or payload[pos] != 4 { ret error("tls: unexpected TLS 1.3 post-handshake message") }
+		length = be24(payload, pos + 1)
+		if pos + 4 + length > len(payload) { ret error("tls: invalid NewSessionTicket length") }
+		body = payload[pos + 4:pos + 4 + length]
+		pos += 4 + length
+		if len(body) < 13 { ret error("tls: truncated NewSessionTicket") }
+		lifetime = be32(body, 0)
+		nonceLength = int(body[8])
+		if nonceLength == 0 or 9 + nonceLength + 2 > len(body) { ret error("tls: invalid NewSessionTicket nonce") }
+		offset = 9 + nonceLength
+		ticketLength = be16(body, offset); offset += 2
+		if ticketLength == 0 or offset + ticketLength + 2 > len(body) { ret error("tls: invalid NewSessionTicket ticket") }
+		ticketBytes = body[offset:offset + ticketLength]; offset += ticketLength
+		extensionsLength = be16(body, offset)
+		if offset + 2 + extensionsLength != len(body) { ret error("tls: invalid NewSessionTicket extensions") }
+		extensionOffset = offset + 2
+		extensionEnd = extensionOffset + extensionsLength
+		earlyDataLimit = 0
+		for extensionOffset < extensionEnd
 		{
-			if extensionLength != 4 { ret error("tls: invalid TLS 1.3 early-data limit") }
-			earlyDataLimit = be32(body, extensionOffset)
-			if earlyDataLimit <= 0 or earlyDataLimit > TLS13MaxEarlyData { ret error("tls: invalid TLS 1.3 early-data limit") }
+			if extensionOffset + 4 > extensionEnd { ret error("tls: invalid NewSessionTicket extension") }
+			extensionType = be16(body, extensionOffset)
+			extensionLength = be16(body, extensionOffset + 2)
+			extensionOffset += 4
+			if extensionOffset + extensionLength > extensionEnd { ret error("tls: invalid NewSessionTicket extension length") }
+			if extensionType == 42
+			{
+				if extensionLength != 4 { ret error("tls: invalid TLS 1.3 early-data limit") }
+				earlyDataLimit = be32(body, extensionOffset)
+				if earlyDataLimit <= 0 or earlyDataLimit > TLS13MaxEarlyData { ret error("tls: invalid TLS 1.3 early-data limit") }
+			}
+			extensionOffset += extensionLength
 		}
-		extensionOffset += extensionLength
+		psk, e = tls13ExpandLabelHash(resumptionSecret, "resumption", body[9:9 + nonceLength], tls13HashLength(hash), hash)
+		if e != nil { ret e }
+		session = new TlsSessionTicket(ticketBytes, psk, cipher, hash, now() + int(lifetime))
+		session.SetEarlyDataLimit(earlyDataLimit)
+		e = cache.Put(host, session)
+		if e != nil { ret e }
 	}
-	psk, e = tls13ExpandLabelHash(resumptionSecret, "resumption", body[9:9 + nonceLength], tls13HashLength(hash), hash)
-	if e != nil { ret e }
-	session = new TlsSessionTicket(ticketBytes, psk, cipher, hash, now() + int(lifetime))
-	session.SetEarlyDataLimit(earlyDataLimit)
-	ret cache.Put(host, session)
+	ret nil
 }
 
 fn tls13ClientHandshake(conn:net.Conn, host:string, store:crypto.TrustStore, protocols:[]string, cache:TlsClientSessionBackend, credentials:TlsCredentials, earlyDataSource:fn () []byte, error, keyExchangeGroups:[]int64) SecureConn, error
@@ -122,8 +130,8 @@ fn tls13ClientHandshake(conn:net.Conn, host:string, store:crypto.TrustStore, pro
 	tlsDebugValue("TLS 1.3 state transcript before keys", state.messages)
 	if parsed.SelectedPSK() >= 0
 	{
-		if resumption == nil { ret nil, error("tls: server selected an unknown PSK") }
-	state.resumed = true; state.psk = resumption.PSK()
+		if resumption == nil or parsed.SelectedPSK() != 0 or resumption.Hash() != hash { ret nil, error("tls: server selected an invalid PSK") }
+		state.resumed = true; state.psk = resumption.PSK()
 	}
 	e = tls13InstallHandshakeKeys(state, shared, false); if e != nil { ret nil, e }
 	state.cipher.readEncrypted = true
@@ -176,6 +184,7 @@ fn tls13ClientHandshake(conn:net.Conn, host:string, store:crypto.TrustStore, pro
 	hsSecret, e = tls13HandshakeSecretHash(tls13EarlySecretHash(earlyInput, hash), shared, hash); if e != nil { ret nil, e }
 	hsTraffic, e = tls13DeriveSecretHash(hsSecret, "s hs traffic", baseTranscript, hash); if e != nil { ret nil, e }
 	finishedKey, e = tls13DeriveSecretHash(hsTraffic, "finished", bytes(0), hash); if e != nil or !crypto.ConstantTimeEqual(finished, tls13HMAC(finishedKey, tls13HashData(state.messages[0:len(state.messages)-len(handshakeFrame(handshakeFinished, finished))], hash), hash)) { ret nil, error("tls: TLS 1.3 Finished verification failed") }
+	serverFinishedTranscript = tls13HashData(state.messages, hash)
 	state.cipher.writeEncrypted = true
 	if state.earlyDataAccepted
 	{
@@ -204,7 +213,7 @@ fn tls13ClientHandshake(conn:net.Conn, host:string, store:crypto.TrustStore, pro
 	clientFinishedKey, e = tls13DeriveSecretHash(clientTraffic, "finished", bytes(0), hash); if e != nil { ret nil, e }
 	clientFinished = tls13HMAC(clientFinishedKey, tls13HashData(state.messages, hash), hash)
 	e = tls13Send(state, handshakeFinished, clientFinished); if e != nil { ret nil, e }
-	e = tls13InstallApplicationKeysAt(state, shared, false, tls13HashData(state.messages[0:len(state.messages) - len(handshakeFrame(handshakeFinished, clientFinished))], hash)); if e != nil { ret nil, e }
+	e = tls13InstallApplicationKeysAt(state, shared, false, serverFinishedTranscript); if e != nil { ret nil, e }
 	secure = new SecureConn(conn, host, state.buffer, state.cipher)
 	secure.sessionCache = cache
 	masterForCache, e = tls13MasterSecretHash(hsSecret, hash); if e != nil { ret nil, e }
