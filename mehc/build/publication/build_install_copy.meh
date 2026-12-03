@@ -1,0 +1,254 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc json
+@inc binary
+
+fn installDeclarativeContent(graph:json.JsonValue, baseDir:string, share:string, o:BuildOptions) int64
+{
+	projects = graph.Get("projects")
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		name = moduleBase(project.Get("module").Str())
+		if !copyDeclarativeCategory(project.Get("documents"), baseDir, share + "/" + name + "/docs", o) { ret 1 }
+		if !copyDeclarativeCategory(project.Get("assets"), baseDir, share + "/" + name, o) { ret 1 }
+		if !copyDeclarativeScripts(project.Get("scripts"), baseDir, share + "/" + name, o) { ret 1 }
+	}
+	ret 0
+}
+
+fn moduleBase(module:string) string
+{
+	parts = strings.Split(module, "/")
+	if len(parts) == 0 { ret "project" }
+	ret parts[len(parts) - 1]
+}
+
+fn copyDeclarativeCategory(paths:json.JsonValue, baseDir:string, destination:string, o:BuildOptions) bool
+{
+	if !paths.IsArray() { ret true }
+	for i = 0; i < paths.Len(); i += 1
+	{
+		path = paths.At(i).Str()
+		installed = os.Base(os.Clean(path))
+		if !safeInstallDestination(installed)
+		{
+			diagnosticMessage("error: invalid content destination: " + path)
+			ret false
+		}
+		source = path; if !strings.HasPrefix(source, "/") { source = os.PathJoin(baseDir, source) }
+		if !copyPath(source, os.PathJoin(destination, installed)) { diagnosticMessage("error: could not copy " + path); ret false }
+		reportInstallItem("file", source, destination, o)
+	}
+	ret true
+}
+
+// copyDeclarativeScripts preserves each declared relative path below the
+// project's share root. A Script("scripts") declaration therefore installs
+// scripts/ once, while Script("scripts/tool.meh") retains its scripts/ path.
+fn copyDeclarativeScripts(paths:json.JsonValue, baseDir:string, destination:string, o:BuildOptions) bool
+{
+	if !paths.IsArray() { ret true }
+	for i = 0; i < paths.Len(); i += 1
+	{
+		path = paths.At(i).Str()
+		installed = os.Clean(path)
+		if os.IsAbs(path) { installed = os.Base(installed) }
+		if !safeInstallDestination(installed)
+		{
+			diagnosticMessage("error: invalid script destination: " + path)
+			ret false
+		}
+		source = path; if !strings.HasPrefix(source, "/") { source = os.PathJoin(baseDir, source) }
+		dest = os.PathJoin(destination, installed)
+		if !copyPath(source, dest) { diagnosticMessage("error: could not copy " + path); ret false }
+		reportInstallItem("file", source, dest, o)
+	}
+	ret true
+}
+
+// shareOf walks up from a bin/lib target directory to the prefix root.
+// projectBase returns the last path component of dir.
+fn projectBase(dir:string) string
+{
+	ret os.Base(trimTrailingSlash(dir))
+}
+
+// baseName returns the last path component of path (a file or directory).
+fn baseName(path:string) string
+{
+	ret os.Base(trimTrailingSlash(path))
+}
+
+// copyPath copies a file or directory (recursively) from src to dest.
+fn copyPath(src:string, dest:string) bool
+{
+	if os.Isdir(src)
+	{
+		ret copyDir(src, dest)
+	}
+	ret copyFile(src, dest)
+}
+
+// copyDir recursively copies a directory tree.
+fn copyDir(src:string, dest:string) bool
+{
+	me = os.Mkdirall(dest, 0o755)
+	if me != nil
+	{
+		ret false
+	}
+	entries, derr = os.Readdir(src)
+	if derr != nil
+	{
+		ret false
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		entry = entries[i]
+		match entry
+		{
+			case ".", "..", ".DS_Store": continue
+			default: {}
+		}
+		srcPath = src + "/" + entry
+		destPath = dest + "/" + entry
+		if os.Isdir(srcPath)
+		{
+			if !copyDir(srcPath, destPath)
+			{
+				ret false
+			}
+		}
+		else if !copyFile(srcPath, destPath)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// copyFile copies a single file.
+fn copyFile(src:string, dest:string) bool
+{
+	content, rerr = os.Readfile(src)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + "could not read " + src + " for installation to " + dest + ": " + rerr.str())
+		ret false
+	}
+	me = os.Mkdirall(dirOf(dest), 0o755)
+	if me != nil
+	{
+		diagnosticMessage("error: " + "could not create destination directory for " + dest + ": " + me.str())
+		ret false
+	}
+	// Never truncate an installed executable in place. On Linux the kernel
+	// rejects that with ETXTBSY when this compiler is replacing the binary it
+	// is currently running from. A same-directory temporary keeps the rename
+	// on one filesystem and publishes the complete file atomically.
+	tmp, werr = writeArtifactTemporary(dest, strbytes(content), 0o644)
+	if werr != nil
+	{
+		diagnosticMessage("error: " + "could not write " + dest + " from " + src + ": " + werr.str())
+		ret false
+	}
+	info, statErr = os.StatInfo(src)
+	if statErr != nil
+	{
+		_ = os.Remove(tmp)
+		diagnosticMessage("error: could not inspect " + src + ": " + statErr.str())
+		ret false
+	}
+	if os.Chmod(tmp, info.Permissions()) != nil
+	{
+		_ = os.Remove(tmp)
+		diagnosticMessage("error: could not preserve permissions from " + src)
+		ret false
+	}
+	rerr = os.Rename(tmp, dest)
+	if rerr != nil
+	{
+		_ = os.Remove(tmp)
+		diagnosticMessage("error: " + "could not publish " + dest + " from " + src + ": " + rerr.str())
+		ret false
+	}
+	ret true
+}
+
+fn packageTar() string
+{
+	preferred = findPathTool("gtar")
+	if len(preferred) > 0 { ret preferred }
+	ret findPathTool("tar")
+}
+
+// installPkg assembles a staging tree of the built targets, assets and
+// downloads and publishes a tar or ZIP archive in the project directory, for
+// maintainer distribution.
+fn installPkg(dir:string, graph:json.JsonValue, o:BuildOptions) int64
+{
+	stage, stageError = preparePackageStage(dir, graph, o)
+	if len(stageError) > 0 { diagnosticMessage("error: " + stageError); ret 1 }
+	defer cleanupPackageStage(stage)
+	prepared, preparationError = preparePackage(stage, o.packageFormat)
+	if len(preparationError) > 0 { diagnosticMessage("error: " + preparationError); ret 1 }
+	ret publishPreparedPackage(dir, prepared, o, false)
+}
+
+fn stageDeclarativeProjects(dir:string, graph:json.JsonValue, root:string, o:BuildOptions) bool
+{
+	projects = graph.Get("projects")
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		name = moduleBase(project.Get("module").Str())
+		install = project.Get("install")
+		binDir = installPath(root, "bin", root + "/bin", install.Get("bin"))
+		libDir = installPath(root, "lib", root + "/lib", install.Get("lib"))
+		shareDir = installPath(root, "share", root + "/share/" + name, install.Get("share"))
+		if isCompilerProject(dir) { shareDir = root }
+		targets = graphTargets(project.Get("targets"))
+		for target = targets
+		{
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			path = declarativeTargetOutput(dir, target, no)
+			if !os.Exists(path) { ret false }
+			destination = binDir
+			windowsDLL = target.kind == "shared" and amd64WindowsTarget(selectedTarget(no))
+			if target.kind != "binary" and !windowsDLL { destination = libDir }
+			if !packageCopyTree(path, destination + "/" + baseName(path)) { ret false }
+			if windowsDLL
+			{
+				importLibrary = windowsImportLibraryPath(path)
+				header = libraryHeaderPath(path)
+				if !packageCopyTree(importLibrary, os.PathJoin(binDir, os.Base(importLibrary))) or
+					!packageCopyTree(header, os.PathJoin(libDir, os.Base(header))) { ret false }
+			}
+			if target.kind != "static" and planRequestsExternalRuntime(no)
+			{
+				runtime, stdlibLibrary = declarativeMehLibraryPaths(dir, no)
+				if len(runtime) == 0 { ret false }
+				if amd64WindowsTarget(selectedTarget(no))
+				{
+					for provider = [runtime, stdlibLibrary]
+					{
+						if provider == "" { continue }
+						importLibrary = windowsImportLibraryPath(provider)
+						if !packageCopyTree(provider, binDir + "/" + baseName(provider)) or
+							!packageCopyTree(importLibrary, binDir + "/" + baseName(importLibrary)) { ret false }
+					}
+					continue
+				}
+				if os.Exists(runtime) and !packageCopyTree(runtime, libDir + "/" + baseName(runtime)) { ret false }
+				if len(stdlibLibrary) > 0 and os.Exists(stdlibLibrary) and !packageCopyTree(stdlibLibrary, libDir + "/" + baseName(stdlibLibrary)) { ret false }
+			}
+		}
+		if !packageCopyContent(project.Get("documents"), dir, shareDir + "/docs", false, o) { ret false }
+		if !packageCopyContent(project.Get("assets"), dir, shareDir, false, o) { ret false }
+		if !packageCopyContent(project.Get("scripts"), dir, shareDir, true, o) { ret false }
+	}
+	ret true
+}
