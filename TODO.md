@@ -35,3 +35,10 @@ ARM64, and Windows on AMD64.
 ## Future toolchain extensions
 
 - Add a machine-code disassembler to the toolchain.
+
+## Composite type (`TK.Tuple`) cross-pass completeness
+
+- Complete `TK.Tuple` and nested composite type (`tuple:[...]`, `fn:...`)
+  handling across semantic analysis, generic instantiation, ownership/borrowing,
+  LLVM IR generation, and native machine backends (including layout/alignment,
+  copy/retain/release, ABI/C-interop boundaries, and container element storage).
