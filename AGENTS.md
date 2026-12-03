@@ -40,3 +40,6 @@
 - In `stdlib/runtime/`, guard `int64`/`uint64` overflow before allocation or
   capacity-doubling arithmetic (using `runtimeMaxInt64`) and guard nil pointers
   (`addr == 0`) at runtime entry points.
+- Parenthesise non-trivial calculations, bitwise/shift operations, and compound
+  comparisons explicitly rather than relying on operator precedence; prefer
+  extra parentheses over too few.
