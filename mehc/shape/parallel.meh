@@ -1,0 +1,191 @@
+@mod shape
+@inc os
+@inc process
+@inc runtime
+@inc strings
+
+extern fn meh_native_processor_count() int64
+
+fn shapeWorkerCount(fileCount:int64) int64
+{
+	if fileCount < 8 { ret 1 }
+	workers = int64(0)
+	value, present = os.Getenv("MEHPROCS")
+	if present
+	{
+		parsed, ok = parseInt(value)
+		if ok and parsed >= 1
+		{
+			workers = parsed
+		}
+	}
+	if workers < 1
+	{
+		workers = meh_native_processor_count()
+	}
+	if workers < 1 { workers = 1 }
+	if workers > 256 { workers = 256 }
+	maxUseful = fileCount / 4
+	if maxUseful < 1 { maxUseful = 1 }
+	if workers > maxUseful { workers = maxUseful }
+	ret workers
+}
+
+fn shapeSelfExecutable() string
+{
+	prog = runtime.Progname()
+	if len(prog) == 0 { ret "" }
+	if strings.Contains(prog, "/")
+	{
+		if os.IsExecutable(prog) { ret prog }
+		ret ""
+	}
+	found, e = process.LookPath(prog)
+	if e == nil and len(found) > 0 and os.IsExecutable(found)
+	{
+		ret found
+	}
+	ret ""
+}
+
+fn shapeWorkerEnv(listPath:string) []string
+{
+	env = new([]string)
+	for entry = os.Environ()
+	{
+		if !strings.HasPrefix(entry, "MEH_SHAPE_WORKER=")
+		{
+			append(env, entry)
+		}
+	}
+	append(env, "MEH_SHAPE_WORKER=" + listPath)
+	ret env
+}
+
+fn writeErrOut(text:string)
+{
+	if len(text) == 0 { ret }
+	f = os.Stderr()
+	_, _ = f.writeStr(text)
+}
+
+extend class ShapeRun
+{
+	fn workerArgs(exe:string) []string
+	{
+		argv = [exe, "shape"]
+		match self.mode
+		{
+			case ShapeMode.List: append(argv, "-l")
+			case ShapeMode.Diff: append(argv, "-d")
+			case ShapeMode.Print: append(argv, "-p")
+			case ShapeMode.Write: nil
+		}
+		if !self.fixImports { append(argv, "-F") }
+		if self.fixCase { append(argv, "-c") }
+		if self.paranoid { append(argv, "-P") }
+		append(argv, "-")
+		ret argv
+	}
+
+	fn formatFilesParallel(files:[]string) int64, bool
+	{
+		_, isWorker = os.Getenv("MEH_SHAPE_WORKER")
+		if isWorker { ret 0, false }
+		for path = files
+		{
+			if path == "-" { ret 0, false }
+		}
+		workers = shapeWorkerCount(len(files))
+		if workers <= 1 { ret 0, false }
+		exe = shapeSelfExecutable()
+		if len(exe) == 0 { ret 0, false }
+
+		workDir = os.PathJoin(os.Tempdir(), "meh-shape-" + os.Pid().str())
+		if os.Mkdirall(workDir, 0700) != nil { ret 0, false }
+
+		argv = self.workerArgs(exe)
+		n = len(files)
+		baseChunk = n / workers
+		extra = n % workers
+		offset = int64(0)
+
+		pids = new([]int64)
+		listPaths = new([]string)
+		outPaths = new([]string)
+		errPaths = new([]string)
+		fallback = new([]string)
+
+		for w = 0; w < workers; w += 1
+		{
+			count = baseChunk
+			if w < extra { count += 1 }
+			if count <= 0 { continue }
+
+			shard = new([]string)
+			for i = 0; i < count; i += 1
+			{
+				append(shard, files[offset + i])
+			}
+			offset += count
+
+			listPath = os.PathJoin(workDir, "list_" + w.str())
+			outPath = os.PathJoin(workDir, "out_" + w.str())
+			errPath = os.PathJoin(workDir, "err_" + w.str())
+
+			if os.Writefile(listPath, strings.Join(shard, "\n") + "\n") != nil
+			{
+				for p = shard { append(fallback, p) }
+				continue
+			}
+			outFile, oe = os.Create(outPath, 0600)
+			if oe != nil
+			{
+				for p = shard { append(fallback, p) }
+				continue
+			}
+			errFile, ee = os.Create(errPath, 0600)
+			if ee != nil
+			{
+				_ = outFile.close()
+				for p = shard { append(fallback, p) }
+				continue
+			}
+			pid, se = os.SpawnConfigured(argv, shapeWorkerEnv(listPath), "", -1, outFile.fd, errFile.fd)
+			_ = outFile.close()
+			_ = errFile.close()
+			if se != nil
+			{
+				for p = shard { append(fallback, p) }
+				continue
+			}
+			append(pids, pid)
+			append(listPaths, listPath)
+			append(outPaths, outPath)
+			append(errPaths, errPath)
+		}
+
+		problems = int64(0)
+		for i = 0; i < len(pids); i += 1
+		{
+			rc = os.Waitpid(pids[i])
+			if rc != 0 { problems += 1 }
+		}
+		for i = 0; i < len(outPaths); i += 1
+		{
+			errText, ee = os.Readfile(errPaths[i])
+			if ee == nil and len(errText) > 0 { writeErrOut(errText) }
+			outText, oe = os.Readfile(outPaths[i])
+			if oe == nil and len(outText) > 0 { problems += writeOut("stdout", outText) }
+			_ = os.Remove(listPaths[i])
+			_ = os.Remove(outPaths[i])
+			_ = os.Remove(errPaths[i])
+		}
+		if len(fallback) > 0
+		{
+			problems += self.formatFilesSequential(fallback)
+		}
+		_ = os.RemoveDir(workDir)
+		ret problems, true
+	}
+}
