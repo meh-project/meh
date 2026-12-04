@@ -9,9 +9,9 @@ ARM64, and Windows on AMD64.
 ## Standard library
 
 - Split URL/URI parsing (`URL`, `QueryValues`, `QueryPair`, `Parse`, `ParseQuery`,
-  relative resolution, formatting) into a standalone `stdlib/url` module depending
-  only on `strings` and `net`, and delegate `stdlib/http/url.meh` to it while
-  preserving HTTP-specific validation and compatibility.
+  relative resolution, formatting) into `stdlib/net/url` depending only on
+  `strings` and `net`, and delegate `stdlib/http/url.meh` to it while preserving
+  HTTP-specific validation and compatibility.
 - Add a dedicated `stdlib/filepath` module building on the path primitives in
   `stdlib/os` (`Clean`, `Join`, `Split`, `Dir`, `Base`, `Ext`, `IsAbs`, `Abs`,
   `Rel`, `ToSlash`, `FromSlash`, `SplitList`, `VolumeName`, `Match`, `Glob`,
@@ -22,9 +22,17 @@ ARM64, and Windows on AMD64.
   `XDG_RUNTIME_DIR`) on Unix-likes, native macOS `Library/` locations, and
   Windows `%APPDATA%`/`%LOCALAPPDATA%`/`%USERPROFILE%`/`%TEMP%` (unifying with
   `stdlib/platform`).
-- Re-home leaf stdlib packages into sub-packages (`deflate/huffman`,
-  `math/floatbits`, `text/tab`), update in-tree imports (`stdlib/`, `mehc/`,
-  `tests/`) and regenerate `meh-docs/reference/`.
+- Re-home stdlib sub-packages under existing parents (`image/{bmp,jpeg,png,svg,webp}`,
+  `math/{floatbits,big,rand}`, `term/{ansi,linedit}`, `text/tab`,
+  `test/benchmark`, `args/completion`, `net/resolver`, `fs/watcher`).
+- Group compression, archive and document-format packages under
+  `compress/{deflate,gzip,zlib,huffman}`, `archive/{ar,tar}` and
+  `formats/{ini,markdown}`, updating imports in `stdlib/`, `mehc/`, `tests/`,
+  `../meh-tests` and `../meh-bench`.
+- Group toolchain/linker internals under `object/{elfobj,macho,tapi}`,
+  `asm/{amd64,amd64obj,arm64,arm64obj,nativeasm}` and
+  `link/{macholink,darwinlink,pelink,appletools}`, and regenerate
+  `meh-docs/reference/`.
 
 ## Incremental native builds
 
