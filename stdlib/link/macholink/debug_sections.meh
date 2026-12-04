@@ -1,0 +1,286 @@
+@mod macholink
+@inc object/macho
+@inc object/dwarf
+
+class linkedDarwinDebug
+{
+	sections:[]macho.Section
+	byName:map[string]macho.Section
+
+	fn init()
+	{
+		self.sections = new([]macho.Section)
+		self.byName = new(map[string]macho.Section)
+	}
+}
+
+fn debugRelocationTarget(units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, commons:map[string]uint64, index:int64, relocation:macho.Relocation, inPlace:uint64) uint64, error
+{
+	unit = units[index]
+	if relocation.external
+	{
+		symbol = unit.object.symbols[relocation.target]
+		if symbol.kind == macho.SymbolSection and linkDebugSection(unit.object.sections[symbol.section - 1])
+		{
+			ret symbol.value, nil
+		}
+		value, found, e = LiveObjectSymbolAddress(units, addresses, resolution, index, relocation.target, commons)
+		if e != nil
+		{
+			ret 0, e
+		}
+		if !found
+		{
+			ret 0, linkError("unresolved debug relocation to '" + symbol.name + "'")
+		}
+		ret value, nil
+	}
+	if relocation.target == 0
+	{
+		ret 0, nil
+	}
+	ordinal = relocation.target - 1
+	base = unit.inputAddresses[ordinal]
+	if linkDebugSection(unit.object.sections[ordinal])
+	{
+		ret uint64(0) - base, nil
+	}
+	if inPlace < base or inPlace - base > uint64(9223372036854775807)
+	{
+		ret 0, linkError("invalid debug section relocation addend")
+	}
+	value, found, e = LiveInputAddress(addresses, index, ordinal, int64(inPlace - base))
+	if e != nil
+	{
+		ret 0, e
+	}
+	if !found
+	{
+		ret 0, linkError("debug relocation targets discarded code or data")
+	}
+	ret value - inPlace, nil
+}
+
+fn relocateDebugSection(units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, commons:map[string]uint64, index:int64, section:macho.Section) []byte, error
+{
+	content = bytes(len(section.data))
+	for i, b = section.data
+	{
+		content[i] = b
+	}
+	unit = units[index]
+	for i = 0; i < len(section.relocations); i += 1
+	{
+		relocation = section.relocations[i]
+		if relocation == nil or relocation.pcRelative or relocation.length < 2 or relocation.length > 3
+		{
+			ret nil, linkError("unsupported DWARF relocation")
+		}
+		width = int64(1) << relocation.length
+		offset = relocation.offset
+		if offset < 0 or offset > len(content) - width
+		{
+			ret nil, linkError("DWARF relocation outside its section")
+		}
+		original = uint64(0)
+		for lane = 0; lane < width; lane += 1
+		{
+			original |= uint64(section.data[offset + lane]) << (lane * 8)
+		}
+		first, e = debugRelocationTarget(units, addresses, resolution, commons, index, relocation, original)
+		if e != nil
+		{
+			ret nil, e
+		}
+		value = original + first
+		kind = linkRelocationKind(unit, relocation)
+		if kind == macho.RelocSubtractor
+		{
+			i += 1
+			if i == len(section.relocations)
+			{
+				ret nil, linkError("unpaired DWARF subtractor relocation")
+			}
+			pair = section.relocations[i]
+			if pair == nil or pair.offset != offset or pair.length != relocation.length or pair.pcRelative or pair.kind != macho.RelocUnsigned
+			{
+				ret nil, linkError("invalid DWARF subtractor pair")
+			}
+			second, e = debugRelocationTarget(units, addresses, resolution, commons, index, pair, original)
+			if e != nil
+			{
+				ret nil, e
+			}
+			value = original + second - first
+		}
+		else if kind != macho.RelocUnsigned
+		{
+			ret nil, linkError("unsupported DWARF relocation type " + kind.str())
+		}
+		else if width == 4 and value > uint64(0xffffffff)
+		{
+			ret nil, linkError("32-bit DWARF relocation overflows")
+		}
+		imagePut(content, offset, width, value)
+	}
+	ret content, nil
+}
+
+fn collectLinkedDebug(result:linkedDarwinDebug, units:[]Unit, addresses:LiveAtomAddresses, resolution:Resolution, commons:map[string]uint64) error
+{
+	for index, unit = units
+	{
+		contributions = new([]macho.Section)
+		bases = new(map[string]uint64)
+		info = new dwarf.Sections
+		info.addressSize = 8
+		found = new(map[string]bool)
+		for section = unit.object.sections
+		{
+			if section.segment != "__DWARF" or len(section.data) == 0
+			{
+				continue
+			}
+			// The debugger can rebuild accelerators. Runtime unwind records
+			// stay in the executable and carry their own relocation policy.
+			if section.name == "__debug_aranges" or section.name == "__debug_names" or section.name == "__debug_frame" or section.name == "__apple_names" or section.name == "__apple_types" or section.name == "__apple_namespac" or section.name == "__apple_objc"
+			{
+				continue
+			}
+			if found[section.name]
+			{
+				ret linkError("duplicate debug contribution '" + section.name + "'")
+			}
+			found[section.name] = true
+			data, e = relocateDebugSection(units, addresses, resolution, commons, index, section)
+			if e != nil
+			{
+				ret linkError(unit.name + ": " + section.name + ": " + e.str())
+			}
+			part = new macho.Section("__DWARF", section.name)
+			part.data = data
+			append(contributions, part)
+			existing = result.byName[section.name]
+			if existing != nil
+			{
+				bases[section.name] = uint64(len(existing.data))
+			}
+			match section.name
+			{
+				case "__debug_info": info.info = data
+				case "__debug_abbrev": info.abbrev = data
+				case "__debug_str": info.strings = data
+				case "__debug_line": info.lines = data
+				case "__debug_line_str": info.lineStrings = data
+				case "__debug_str_offs": info.stringOffsets = data
+				case "__debug_addr": info.addresses = data
+			}
+		}
+		e = dwarf.RebaseInfoOffsets(info, bases)
+		if e != nil
+		{
+			ret linkError(unit.name + ": " + e.str())
+		}
+		for part = contributions
+		{
+			existing = result.byName[part.name]
+			if existing == nil
+			{
+				result.byName[part.name] = part
+				append(result.sections, part)
+				continue
+			}
+			if len(part.data) > macho.MaxObjectBytes - len(existing.data)
+			{
+				ret linkError("DWARF output exceeds size limit")
+			}
+			for b = part.data
+			{
+				append(existing.data, b)
+			}
+		}
+	}
+	ret addLinkedDebugRanges(result)
+}
+
+// LLDB uses the address ranges to associate relocated line rows with a unit.
+fn addLinkedDebugRanges(debug:linkedDarwinDebug) error
+{
+	info = new dwarf.Sections
+	info.addressSize = 8
+	for section = debug.sections
+	{
+		match section.name
+		{
+			case "__debug_info": info.info = section.data
+			case "__debug_abbrev": info.abbrev = section.data
+			case "__debug_str": info.strings = section.data
+			case "__debug_line_str": info.lineStrings = section.data
+			case "__debug_str_offs": info.stringOffsets = section.data
+			case "__debug_addr": info.addresses = section.data
+		}
+	}
+	if len(info.info) == 0
+	{
+		ret nil
+	}
+	decoded, e = dwarf.DecodeInfo(info)
+	if e != nil
+	{
+		ret e
+	}
+	ranges = new macho.Section("__DWARF", "__debug_aranges")
+	for unit = decoded.units
+	{
+		if len(unit.entries) == 0 or unit.entries[0].tag != 0x11 or unit.addressSize != 8
+		{
+			continue
+		}
+		low:dwarf.Attribute = nil
+		high:dwarf.Attribute = nil
+		for attribute = unit.entries[0].attributes
+		{
+			if attribute.name == 0x11
+			{
+				low = attribute
+			}
+			if attribute.name == 0x12
+			{
+				high = attribute
+			}
+		}
+		if low == nil or high == nil or low.kind != "address"
+		{
+			continue
+		}
+		length = high.value
+		if high.kind == "address"
+		{
+			if high.value < low.value
+			{
+				continue
+			}
+			length -= low.value
+		}
+		if length == 0 or length > ~uint64(0) - low.value
+		{
+			continue
+		}
+		entry = bytes(48)
+		imagePut(entry, 0, 4, 44)
+		imagePut(entry, 4, 2, 2)
+		imagePut(entry, 6, 4, uint64(unit.offset))
+		entry[10] = 8
+		imagePut(entry, 16, 8, low.value)
+		imagePut(entry, 24, 8, length)
+		for b = entry
+		{
+			append(ranges.data, b)
+		}
+	}
+	if len(ranges.data) > 0
+	{
+		append(debug.sections, ranges)
+	}
+	ret nil
+}

@@ -1,0 +1,487 @@
+@mod macholink
+@inc archive/ar
+@inc object
+@inc os
+@inc sort
+@inc strings
+@inc object/tapi
+
+class darwinOperand
+{
+	value:string
+	kind:string
+
+	fn init(value:string, kind:string)
+	{
+		self.value = value
+		self.kind = kind
+	}
+}
+
+class darwinCommandState
+{
+	options:LinkImageOptions
+	files:DarwinInputFiles
+	inputs:[]Input
+	providers:map[string]string
+	libraries:map[string]DynamicLibrary
+	loaded:map[string]string
+	roots:map[string]bool
+
+	fn init(options:LinkImageOptions, files:DarwinInputFiles)
+	{
+		self.options = options
+		self.files = files
+		self.inputs = new([]Input)
+		self.providers = new(map[string]string)
+		self.libraries = new(map[string]DynamicLibrary)
+		self.loaded = new(map[string]string)
+		self.roots = new(map[string]bool)
+	}
+}
+
+fn darwinSearchDirectories(search:[]string, sysroot:string, files:DarwinInputFiles) []string
+{
+	directories = new([]string)
+	for path = search
+	{
+		if len(sysroot) > 0 and strings.HasPrefix(path, "/") and files.isDirectory(sysroot + path)
+		{
+			append(directories, sysroot + path)
+		}
+		else
+		{
+			append(directories, path)
+		}
+	}
+	ret directories
+}
+
+fn darwinFindLibrary(name:string, search:[]string, sysroot:string, files:DarwinInputFiles, standard:bool) string, error
+{
+	if len(name) == 0 or strings.Contains(name, "/")
+	{
+		ret "", linkError("invalid library name '" + name + "'")
+	}
+	directories = darwinSearchDirectories(search, sysroot, files)
+	if standard
+	{
+		if len(sysroot) > 0
+		{
+			append(directories, sysroot + "/usr/lib")
+		}
+		else
+		{
+			append(directories, "/usr/lib")
+		}
+	}
+	for directory = directories
+	{
+		for suffix = [".tbd", ".dylib", ".a"]
+		{
+			path = directory + "/lib" + name + suffix
+			if files.exists(path)
+			{
+				ret path, nil
+			}
+		}
+	}
+	ret "", linkError("library not found for -l" + name)
+}
+
+fn darwinFindFramework(name:string, search:[]string, sysroot:string, files:DarwinInputFiles, standard:bool) string, error
+{
+	if len(name) == 0 or strings.Contains(name, "/")
+	{
+		ret "", linkError("invalid framework name '" + name + "'")
+	}
+	directories = darwinSearchDirectories(search, sysroot, files)
+	if standard
+	{
+		if len(sysroot) > 0
+		{
+			append(directories, sysroot + "/System/Library/Frameworks")
+		}
+		else
+		{
+			append(directories, "/System/Library/Frameworks")
+		}
+	}
+	for directory = directories
+	{
+		base = directory + "/" + name + ".framework/" + name
+		for suffix = [".tbd", ""]
+		{
+			if files.exists(base + suffix)
+			{
+				ret base + suffix, nil
+			}
+		}
+	}
+	ret "", linkError("framework not found for -framework " + name)
+}
+
+fn darwinReexportPath(name:string, sysroot:string, files:DarwinInputFiles) string
+{
+	path = sysroot + name
+	candidates = new([]string)
+	if strings.HasSuffix(path, ".dylib")
+	{
+		append(candidates, strings.Substring(path, 0, len(path) - 6) + ".tbd")
+	}
+	else
+	{
+		append(candidates, path + ".tbd")
+	}
+	append(candidates, path)
+	version = strings.IndexOf(path, ".framework/Versions/")
+	last = strings.LastIndexByte(path, byte(47))
+	if version >= 0 and last > version
+	{
+		base = strings.Substring(path, 0, version + len(".framework")) + strings.Substring(path, last, len(path) - last)
+		append(candidates, base + ".tbd")
+		append(candidates, base)
+	}
+	for candidate = candidates
+	{
+		if files.exists(candidate)
+		{
+			ret candidate
+		}
+	}
+	ret ""
+}
+
+extend class darwinCommandState
+{
+	fn addProvider(path:string, library:DynamicLibrary) error
+	{
+		previous = self.providers[library.installName]
+		if len(previous) > 0
+		{
+			if previous != path
+			{
+				previousPath, e = self.files.realpath(previous)
+				if e != nil
+				{
+					ret linkError(previous + ": " + e.str())
+				}
+				selectedPath, e = self.files.realpath(path)
+				if e != nil
+				{
+					ret linkError(path + ": " + e.str())
+				}
+				if previousPath != selectedPath
+				{
+					ret linkError("duplicate dynamic library identity '" + library.installName + "'")
+				}
+			}
+			ret nil
+		}
+		self.providers[library.installName] = path
+		self.libraries[library.installName] = library
+		append(self.options.libraries, library)
+		ret nil
+	}
+
+	fn addRoot(name:string, kind:string) error
+	{
+		lazy = kind == "lazy"
+		if kind == "needed"
+		{
+			self.options.neededLibraries[name] = true
+		}
+		if self.roots[name]
+		{
+			if lazy or !self.options.lazyLibraries[name]
+			{
+				ret nil
+			}
+			delete(self.options.lazyLibraries, name)
+		}
+		else
+		{
+			self.roots[name] = true
+			append(self.options.roots, name)
+			if lazy
+			{
+				self.options.lazyLibraries[name] = true
+				ret nil
+			}
+		}
+		for library = self.options.libraries
+		{
+			if library.installName != name
+			{
+				continue
+			}
+			dependency = new ImageDependency
+			dependency.name = name
+			dependency.currentVersion = library.currentVersion
+			dependency.compatibilityVersion = library.compatibilityVersion
+			append(self.options.image.dependencies, dependency)
+			ret nil
+		}
+		ret linkError("missing library provider '" + name + "'")
+	}
+
+	fn load(path:string, kind:string) error
+	{
+		data, e = self.files.read(path)
+		if e != nil
+		{
+			ret linkError(path + ": " + e.str())
+		}
+		amd64 = self.options.image.amd64
+		data, e = selectDarwinSlice(data, amd64)
+		if e != nil
+		{
+			ret linkError(path + ": " + e.str())
+		}
+		if len(self.loaded[path]) > 0
+		{
+			if kind == "force"
+			{
+				ret linkError("-force_load requires an archive: '" + path + "'")
+			}
+			if kind == "transitive"
+			{
+				ret nil
+			}
+			ret self.addRoot(self.loaded[path], kind)
+		}
+		if len(data) >= 8 and str(data, 0, 8) == "!<arch>\n"
+		{
+			if kind == "transitive"
+			{
+				ret linkError("re-export requires a dynamic library: '" + path + "'")
+			}
+			if kind == "needed" or kind == "lazy"
+			{
+				ret linkError("dynamic library required: '" + path + "'")
+			}
+			archive, ae = ar.Parse(data)
+			if ae != nil
+			{
+				ret linkError(path + ": " + ae.str())
+			}
+			absolute, pe = os.AbsPath(path)
+			if pe != nil
+			{
+				ret pe
+			}
+			input = new ArchiveInput(absolute, archive)
+			input.forceLoad = kind == "force"
+			input.amd64 = amd64
+			append(self.inputs, LibraryInput(input))
+			ret nil
+		}
+		if kind == "force"
+		{
+			ret linkError("-force_load requires an archive: '" + path + "'")
+		}
+		root = ""
+		if strings.HasSuffix(path, ".tbd")
+		{
+			documents, pe = tapi.Parse(str(data, 0, len(data)))
+			if pe != nil
+			{
+				ret linkError(path + ": " + pe.str())
+			}
+			for index, document = documents
+			{
+				selected:tapi.TargetDocument = nil
+				compatible = false
+				se:error = nil
+				if amd64
+				{
+					selected, compatible, se = tapi.SelectMacOSAMD64(document)
+				}
+				else
+				{
+					selected, compatible, se = tapi.SelectMacOSARM64(document)
+				}
+				if se != nil
+				{
+					ret linkError(path + ": " + se.str())
+				}
+				if index == 0 and !compatible
+				{
+					ret linkError(path + ": no compatible macOS target")
+				}
+				if !compatible
+				{
+					continue
+				}
+				provider, be = tapi.BuildProvider(selected, self.options.image.minOS)
+				if be != nil
+				{
+					ret linkError(path + ": " + be.str())
+				}
+				library, le = StubLibrary(provider)
+				if le != nil
+				{
+					ret le
+				}
+				le = self.addProvider(path, library)
+				if le != nil
+				{
+					ret le
+				}
+				if index == 0
+				{
+					root = library.installName
+				}
+			}
+			if len(root) == 0
+			{
+				ret linkError(path + ": no text-stub provider")
+			}
+		}
+		else if len(data) >= 16 and data[0] == byte(0xcf) and data[1] == byte(0xfa) and data[2] == byte(0xed) and data[3] == byte(0xfe) and data[12] == byte(6) and data[13] == 0 and data[14] == 0 and data[15] == 0
+		{
+			machine = darwinARM64
+			if amd64
+			{
+				machine = darwinAMD64
+			}
+			if thinMachONumber(data, 4) != uint64(machine)
+			{
+				ret linkError(path + ": dynamic library has the wrong architecture")
+			}
+			dylib, de = object.ParseMachODylib(data)
+			if de != nil
+			{
+				ret linkError(path + ": " + de.str())
+			}
+			library, le = BinaryLibrary(dylib)
+			if le != nil
+			{
+				ret le
+			}
+			le = self.addProvider(path, library)
+			if le != nil
+			{
+				ret le
+			}
+			root = library.installName
+		}
+		else
+		{
+			if kind == "needed" or kind == "lazy"
+			{
+				ret linkError("dynamic library required: '" + path + "'")
+			}
+			unit, ue = decodeUnit(path, data, self.options.deadStrip or self.options.symbolPolicy != SymbolsNone, amd64)
+			if ue != nil
+			{
+				ret ue
+			}
+			if linkDebugUnit(unit)
+			{
+				absolute, ae = os.AbsPath(path)
+				if ae != nil
+				{
+					ret ae
+				}
+				unit.name = absolute
+				modified, me = self.files.modifiedSeconds(path)
+				if me != nil
+				{
+					ret me
+				}
+				if modified > 0
+				{
+					unit.debugTimestamp = uint64(modified)
+				}
+			}
+			append(self.inputs, ObjectInput(unit))
+			ret nil
+		}
+		self.loaded[path] = root
+		if kind == "transitive"
+		{
+			ret nil
+		}
+		ret self.addRoot(root, kind)
+	}
+
+	// Load SDK re-export providers without adding new direct load commands. The
+	// original root retains its ordinal; missing providers remain diagnosable by
+	// symbol resolution if they are needed.
+	fn loadReexports(sysroot:string) error
+	{
+		queue = new([]string)
+		for name = self.options.roots
+		{
+			append(queue, name)
+		}
+		seen = new(map[string]bool)
+		pending = new([]string)
+		pendingSet = new(map[string]bool)
+		for index = 0; index < len(queue); index += 1
+		{
+			name = queue[index]
+			if seen[name]
+			{
+				continue
+			}
+			library = self.libraries[name]
+			if library == nil and strings.HasPrefix(name, "/")
+			{
+				path = darwinReexportPath(name, sysroot, self.files)
+				if len(path) > 0
+				{
+					e = self.load(path, "transitive")
+					if e != nil
+					{
+						ret e
+					}
+					library = self.libraries[name]
+					if library == nil
+					{
+						ret linkError("re-export '" + name + "' not supplied by '" + path + "'")
+					}
+					// A newly read stub may supply previously missing providers as
+					// inline documents. Revisit those names before closing traversal.
+					for missing = pending
+					{
+						append(queue, missing)
+					}
+					pending = new([]string)
+					pendingSet = new(map[string]bool)
+				}
+			}
+			if library == nil
+			{
+				if !pendingSet[name]
+				{
+					pendingSet[name] = true
+					append(pending, name)
+				}
+				continue
+			}
+			seen[name] = true
+			for child = library.reexports
+			{
+				append(queue, child)
+			}
+			children = new([]string)
+			childSet = new(map[string]bool)
+			for _, symbol = library.symbols
+			{
+				if len(symbol.reexportLibrary) > 0 and !childSet[symbol.reexportLibrary]
+				{
+					childSet[symbol.reexportLibrary] = true
+					append(children, symbol.reexportLibrary)
+				}
+			}
+			sort.Sort(children)
+			for child = children
+			{
+				append(queue, child)
+			}
+		}
+		ret nil
+	}
+}

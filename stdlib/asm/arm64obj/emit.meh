@@ -1,0 +1,176 @@
+@mod arm64obj
+@inc asm/arm64
+@inc object/macho
+@inc object/emit
+
+fn emitInstruction(section:macho.Section, plan:outputPlan, sectionIndex:int64, item:Item, at:itemLocation) error
+{
+	word = at.word
+	e = item.expression
+	if e == nil
+	{
+		emit.PutLE(section.data, at.offset, 4, uint64(word))
+		ret nil
+	}
+	f = at.fixup
+	if f == nil
+	{
+		ret outputError("missing validated instruction fixup")
+	}
+	label, local = plan.labels[e.symbol]
+	pcRelative = f.pcBasis == arm64.PCInstruction
+	if e.flavour == Direct and pcRelative and local and label.section == sectionIndex + 1 and label.atom == at.atom
+	{
+		displacement, displacementErr = emit.CheckedAdd(outputModule, label.offset - at.offset, e.addend)
+		if displacementErr != nil
+		{
+			ret displacementErr
+		}
+		patched, patchErr = arm64.PatchEncodedDisplacement(word, f, displacement)
+		if patchErr != nil
+		{
+			ret patchErr
+		}
+		emit.PutLE(section.data, at.offset, 4, uint64(patched))
+		ret nil
+	}
+	kind = int64(-1)
+	if f.kind == arm64.FixupBranch26 and e.flavour == Direct
+	{
+		kind = macho.RelocBranch26
+	}
+	if f.kind == arm64.FixupADRP21
+	{
+		kind = macho.RelocPage21
+		if e.flavour == GOT
+		{
+			kind = macho.RelocGOTPage21
+		}
+		if e.flavour == TLVP
+		{
+			kind = macho.RelocTLVPPage21
+		}
+	}
+	if f.kind == arm64.FixupPageAdd12 or f.kind == arm64.FixupPageMemory12
+	{
+		kind = macho.RelocPageOff12
+		if e.flavour == GOT
+		{
+			kind = macho.RelocGOTPageOff12
+		}
+		if e.flavour == TLVP
+		{
+			kind = macho.RelocTLVPPageOff12
+		}
+	}
+	if kind < 0
+	{
+		ret outputError("PC-relative reference crosses an atom/section or needs consumer relaxation")
+	}
+	index, addend, targetErr = emit.MachOReference(outputModule, plan.labels, plan.symbols, e.symbol, e.addend)
+	if targetErr != nil
+	{
+		ret targetErr
+	}
+	if addend != 0
+	{
+		if e.flavour != Direct
+		{
+			ret outputError("GOT/TLVP instruction addends are unsupported")
+		}
+		append(section.relocations, emit.MachORelocation(at.offset, macho.RelocAddend, 4, false, false, addend))
+	}
+	pc = kind == macho.RelocBranch26 or kind == macho.RelocPage21 or kind == macho.RelocGOTPage21 or kind == macho.RelocTLVPPage21
+	append(section.relocations, emit.MachORelocation(at.offset, kind, 4, pc, true, index))
+	emit.PutLE(section.data, at.offset, 4, uint64(word))
+	ret nil
+}
+
+// BuildObject resolves local references and constructs native relocations. It
+// never reparses assembly, expands instructions or chooses scratch registers.
+// Out-of-range branches are reported for the producer's relaxation policy.
+fn BuildObject(p:Program) macho.Object, error
+{
+	ret buildObject(p, true)
+}
+
+fn buildObject(p:Program, validateFinal:bool) macho.Object, error
+{
+	plan, err = layout(p)
+	if err != nil
+	{
+		ret nil, err
+	}
+	o = new macho.Object
+	o.minOS = p.minOS
+	o.sdk = p.sdk
+	o.flags = p.flags
+	symbols, symbolErr = emit.MachOSymbols(p.symbols, plan.labels, outputModule)
+	if symbolErr != nil
+	{
+		ret nil, symbolErr
+	}
+	o.symbols = symbols
+	for index, source = p.sections
+	{
+		section = new macho.Section(source.segment, source.name)
+		section.flags = source.flags
+		section.alignment = plan.sections[index].alignment
+		if isZeroFill(source.flags)
+		{
+			section.size = plan.sections[index].size
+		}
+		else
+		{
+			section.data = bytes(plan.sections[index].size)
+		}
+		append(o.sections, section)
+	}
+	// The section bases are independent of relocation/string-table file offsets.
+	// Compute them before adding local data references, using the writer's layout.
+	addresses, addressErr = macho.SectionAddresses(o)
+	if addressErr != nil
+	{
+		ret nil, addressErr
+	}
+	at = new itemLocation
+	for sectionIndex, source = p.sections
+	{
+		section = o.sections[sectionIndex]
+		for index, item = source.items
+		{
+			plan.sections[sectionIndex].locate(index, at)
+			if item.kind == ItemInstruction
+			{
+				instructionErr = emitInstruction(section, plan, sectionIndex, item, at)
+				if instructionErr != nil
+				{
+					ret nil, instructionErr
+				}
+			}
+			if item.kind == ItemData or item.kind == itemEncodedInstructions
+			{
+				copyBytes(section.data, at.offset, item.data)
+			}
+			if item.kind == ItemAddress
+			{
+				dataErr = emitAddress(section, plan, addresses, item, at)
+				if dataErr != nil
+				{
+					ret nil, dataErr
+				}
+			}
+		}
+	}
+	// Encode's writer validates the completed object. Standalone BuildObject
+	// calls still validate relocation shapes without allocating file bytes.
+	if validateFinal
+	{
+		_, finalErr = macho.SectionAddresses(o)
+		if finalErr != nil
+		{
+			ret nil, finalErr
+		}
+	}
+	ret o, nil
+}

@@ -1,0 +1,337 @@
+@mod macholink
+@inc object/macho
+
+class linkUnwindRange
+{
+	unit:int64
+	section:int64
+	offset:int64
+	length:int64
+	encoding:uint64
+	exceptionMetadata:bool
+	frame:linkEHFrame
+	handler:linkUnwindHandler
+}
+
+class linkUnwindHandler
+{
+	unit:int64
+	symbol:int64
+	gotKey:string
+	hasLSDA:bool
+	lsdaUnit:int64
+	lsdaSection:int64
+	lsdaOffset:int64
+}
+
+fn linkCompactUnwind(section:macho.Section) bool
+{
+	ret section.segment == "__LD" and section.name == "__compact_unwind"
+}
+
+fn linkHasUnwindInputs(units:[]Unit) bool
+{
+	for unit = units
+	{
+		for section = unit.object.sections
+		{
+			if linkUnwindMetadata(section)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn linkUnwindWord(data:[]byte, offset:int64, width:int64) uint64
+{
+	value = uint64(0)
+	for i = 0; i < width; i += 1
+	{
+		value |= uint64(data[offset + i]) << (i * 8)
+	}
+	ret value
+}
+
+// Input records describe code rather than rooting it. Keep their input
+// coordinates until reachability and final placement are known.
+fn linkCollectUnwind(units:[]Unit, resolution:Resolution, amd64:bool) []linkUnwindRange, error
+{
+	result = new([]linkUnwindRange)
+	for unitIndex, unit = units
+	{
+		for section = unit.object.sections
+		{
+			if !linkCompactUnwind(section)
+			{
+				continue
+			}
+			if (section.flags & 255) != 0 or len(section.data) % 32 != 0
+			{
+				ret nil, linkError("invalid compact unwind record array")
+			}
+			relocations = new(map[int64]macho.Relocation)
+			for relocation = section.relocations
+			{
+				if relocation == nil or relocation.offset < 0 or relocation.offset >= len(section.data) or relocation.kind != macho.RelocUnsigned or relocation.length != 3 or relocation.pcRelative or relocations[relocation.offset] != nil
+				{
+					ret nil, linkError("unsupported compact unwind relocation")
+				}
+				field = relocation.offset % 32
+				if field != 0 and field != 16 and field != 24
+				{
+					ret nil, linkError("unsupported compact unwind relocation field")
+				}
+				relocations[relocation.offset] = relocation
+			}
+			for at = 0; at < len(section.data); at += 32
+			{
+				entry = new linkUnwindRange
+				entry.unit = unitIndex
+				entry.length = int64(linkUnwindWord(section.data, at + 8, 4))
+				entry.encoding = linkUnwindWord(section.data, at + 12, 4)
+				entry.exceptionMetadata = (entry.encoding & 0x70000000) != 0 or relocations[at + 16] != nil or relocations[at + 24] != nil or linkUnwindWord(section.data, at + 16, 8) != 0 or linkUnwindWord(section.data, at + 24, 8) != 0
+				if (entry.encoding & 0x30000000) != 0
+				{
+					ret nil, linkError("unexpected personality index in compact unwind input")
+				}
+				if !unwindEncodingValid(entry.encoding & ~uint64(0x40000000), amd64)
+				{
+					if amd64
+					{
+						ret nil, linkError("invalid x86_64 compact unwind encoding")
+					}
+					ret nil, linkError("invalid ARM64 compact unwind encoding")
+				}
+				relocation = relocations[at]
+				if relocation == nil
+				{
+					ret nil, linkError("missing compact unwind function relocation")
+				}
+				owner, targetSection, offset, e = linkUnwindPointer(units, resolution, unitIndex, relocation, linkUnwindWord(section.data, at, 8))
+				if e != nil
+				{
+					ret nil, e
+				}
+				entry.unit = owner
+				entry.section = targetSection
+				target = units[owner].object.sections[targetSection]
+				if !linkUnwindCodeRange(target, offset, uint64(entry.length), amd64)
+				{
+					ret nil, linkError("invalid compact unwind function range")
+				}
+				entry.offset = int64(offset)
+				if entry.exceptionMetadata and (entry.encoding & 0x0f000000) != unwindDWARFMode(amd64)
+				{
+					handler, e = linkReadCompactHandler(units, resolution, unitIndex, section.data, at, relocations)
+					if e != nil
+					{
+						ret nil, e
+					}
+					entry.handler = handler
+					entry.encoding &= ~uint64(0x40000000)
+				}
+				append(result, entry)
+			}
+		}
+	}
+	frames, e = linkCollectEHFrames(units, resolution)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret linkMatchEHFrames(result, frames, unwindDWARFMode(amd64))
+}
+
+fn linkReadCompactHandler(units:[]Unit, resolution:Resolution, unit:int64, data:[]byte, at:int64, relocations:map[int64]macho.Relocation) linkUnwindHandler, error
+{
+	personality = relocations[at + 16]
+	if personality == nil or !personality.external or linkUnwindWord(data, at + 16, 8) != 0 or personality.target < 0 or personality.target >= len(units[unit].object.symbols)
+	{
+		ret nil, linkError("invalid compact unwind personality relocation")
+	}
+	out = new linkUnwindHandler
+	out.unit = unit
+	out.symbol = personality.target
+	lsda = relocations[at + 24]
+	value = linkUnwindWord(data, at + 24, 8)
+	if lsda == nil
+	{
+		if value != 0 or (linkUnwindWord(data, at + 12, 4) & 0x40000000) != 0
+		{
+			ret nil, linkError("missing compact unwind LSDA relocation")
+		}
+		ret out, nil
+	}
+	owner, section, offset, e = linkUnwindPointer(units, resolution, unit, lsda, value)
+	if e != nil
+	{
+		ret nil, e
+	}
+	target = units[owner].object.sections[section]
+	if sectionIsZeroFill(target.flags) or (target.flags & 0x80000000) != 0 or offset >= uint64(len(target.data))
+	{
+		ret nil, linkError("compact unwind LSDA points outside its data section")
+	}
+	out.hasLSDA = true
+	out.lsdaUnit = owner
+	out.lsdaSection = section
+	out.lsdaOffset = int64(offset)
+	ret out, nil
+}
+
+fn linkUnwindCodeRange(section:macho.Section, offset:uint64, length:uint64, amd64:bool) bool
+{
+	ret section.segment == "__TEXT" and (section.flags & 0x80000000) != 0 and offset <= uint64(len(section.data)) and length <= uint64(len(section.data)) - offset and unwindRangeAligned(offset, length, amd64)
+}
+
+fn linkLiveUnwind(entries:[]linkUnwindRange, partition:InputAtoms, reach:AtomReachability) []linkUnwindRange, error
+{
+	result = new([]linkUnwindRange)
+	for entry = entries
+	{
+		index, e = atomAt(partition, entry.unit, entry.section, entry.offset)
+		if e != nil
+		{
+			ret nil, e
+		}
+		if !reach.live[index]
+		{
+			continue
+		}
+		atom = partition.atoms[index]
+		if entry.length > atom.size - (entry.offset - atom.start)
+		{
+			ret nil, linkError("compact unwind range crosses an atom boundary")
+		}
+		append(result, entry)
+	}
+	ret result, nil
+}
+
+fn linkReserveUnwind(plan:SectionPlan, entries:[]linkUnwindRange) MergedSection, error
+{
+	if len(entries) == 0
+	{
+		ret nil, nil
+	}
+	// Reserve enough regular pages even if every instruction range has a gap.
+	if len(entries) > macho.MaxObjectBytes / 32
+	{
+		ret nil, linkError("unwind metadata exceeds limit")
+	}
+	rows = len(entries) * 2 - 1
+	pages = (rows + unwindPageEntries - 1) / unwindPageEntries
+	metadata = 28 + (pages + 1) * 12
+	personality = false
+	for entry = entries
+	{
+		if entry.frame != nil or entry.handler == nil
+		{
+			continue
+		}
+		personality = true
+		if entry.handler.hasLSDA
+		{
+			metadata += 8
+		}
+	}
+	if personality
+	{
+		metadata += 12
+	}
+	if pages > (macho.MaxObjectBytes - metadata) / unwindPageBytes
+	{
+		ret nil, linkError("unwind metadata exceeds limit")
+	}
+	ret linkSyntheticSection(plan, "__TEXT", "__unwind_info", metadata + pages * unwindPageBytes, 2, 0)
+}
+
+fn linkWriteUnwind(entries:[]linkUnwindRange, section:MergedSection, plan:SectionPlan, addresses:LiveAtomAddresses, allocations:RelocationAllocations, imageBase:uint64, content:[][]byte, amd64:bool) error
+{
+	if section == nil
+	{
+		ret nil
+	}
+	ranges = new([]UnwindRange)
+	personalities = new([]uint64)
+	personalityIndices = new(map[uint64]int64)
+	for entry = entries
+	{
+		address, found, e = LiveInputAddress(addresses, entry.unit, entry.section, entry.offset)
+		if e != nil
+		{
+			ret e
+		}
+		if !found or address < imageBase
+		{
+			ret linkError("missing compact unwind function address")
+		}
+		range = new UnwindRange
+		range.start = address - imageBase
+		range.length = uint64(entry.length)
+		range.encoding = entry.encoding
+		if entry.frame != nil
+		{
+			range.encoding |= uint64(entry.frame.outputOffset)
+		}
+		else if entry.handler != nil
+		{
+			handler = entry.handler
+			got = allocations.got[handler.gotKey]
+			if got <= imageBase
+			{
+				ret linkError("missing compact unwind personality GOT slot")
+			}
+			index = personalityIndices[got]
+			if index == 0
+			{
+				append(personalities, got - imageBase)
+				index = len(personalities)
+				personalityIndices[got] = index
+			}
+			range.personality = index
+			if handler.hasLSDA
+			{
+				lsda, found, e = LiveInputAddress(addresses, handler.lsdaUnit, handler.lsdaSection, handler.lsdaOffset)
+				if e != nil
+				{
+					ret e
+				}
+				if !found or lsda <= imageBase
+				{
+					ret linkError("missing compact unwind LSDA address")
+				}
+				range.lsda = lsda - imageBase
+			}
+		}
+		append(ranges, range)
+	}
+	data, e = encodeUnwindInfo(ranges, personalities, amd64)
+	if e != nil
+	{
+		ret e
+	}
+	if len(data) > section.size
+	{
+		ret linkError("unwind metadata exceeds reserved section")
+	}
+	for index, candidate = plan.sections
+	{
+		if candidate != section
+		{
+			continue
+		}
+		if len(content[index]) != section.size
+		{
+			ret linkError("invalid reserved unwind section")
+		}
+		for at, value = data
+		{
+			content[index][at] = value
+		}
+		ret nil
+	}
+	ret linkError("missing reserved unwind section")
+}

@@ -1,0 +1,441 @@
+@mod macholink
+@inc object/macho
+
+// EHFrameRecord indexes one CIE or FDE in an encoded __eh_frame section.
+// Offsets and sizes refer to the unchanged input bytes. Function addresses
+// retain their encoded bits: resolving relocations and PC-relative values is
+// the consumer's job. Instructions locate the uninterpreted CFI bytecode.
+class EHFrameRecord
+{
+	offset:int64
+	size:int64
+	headerSize:int64
+	isCIE:bool
+	cieOffset:int64
+	version:int64
+	addressEncoding:int64
+	addressWidth:int64
+	codeAlignment:uint64
+	dataAlignment:int64
+	returnRegister:uint64
+	augmented:bool
+	personalityEncoding:int64
+	personalityOffset:int64
+	lsdaEncoding:int64
+	lsdaOffset:int64
+	lsdaAddress:uint64
+	addressOffset:int64
+	rangeOffset:int64
+	functionAddress:uint64
+	functionLength:uint64
+	instructions:int64
+
+	fn init()
+	{
+		self.cieOffset = -1
+		self.personalityOffset = -1
+		self.lsdaOffset = -1
+		self.personalityEncoding = 0xff
+		self.lsdaEncoding = 0xff
+	}
+}
+
+class ehFrameReader
+{
+	data:[]byte
+	at:int64
+	end:int64
+	err:error
+
+	fn init(data:[]byte, at:int64, end:int64)
+	{
+		self.data = data
+		self.at = at
+		self.end = end
+	}
+
+	fn fail(message:string)
+	{
+		if self.err == nil
+		{
+			self.err = linkError("eh_frame: " + message)
+		}
+	}
+
+	fn boundAugmentation(kind:string) int64
+	{
+		end = self.end
+		length = self.uleb()
+		if self.err != nil
+		{
+			ret end
+		}
+		if length > uint64(end - self.at)
+		{
+			self.fail("invalid " + kind + " augmentation length")
+			ret end
+		}
+		self.end = self.at + int64(length)
+		ret end
+	}
+
+	fn finishAugmentation(end:int64, kind:string)
+	{
+		if self.at != self.end
+		{
+			self.fail("invalid " + kind + " augmentation length")
+		}
+		self.end = end
+	}
+
+	fn word(width:int64) uint64
+	{
+		if self.err != nil
+		{
+			ret 0
+		}
+		if width < 1 or self.at > self.end or width > self.end - self.at
+		{
+			self.fail("truncated field")
+			ret 0
+		}
+		value = linkUnwindWord(self.data, self.at, width)
+		self.at += width
+		ret value
+	}
+
+	fn uleb() uint64
+	{
+		value = uint64(0)
+		for i = 0; i < 10; i += 1
+		{
+			part = self.word(1)
+			if self.err != nil
+			{
+				ret 0
+			}
+			if i == 9 and part > 1
+			{
+				self.fail("ULEB128 exceeds 64 bits")
+				ret 0
+			}
+			value |= (part & uint64(127)) << (i * 7)
+			if (part & uint64(128)) == 0
+			{
+				ret value
+			}
+		}
+		self.fail("unterminated ULEB128")
+		ret 0
+	}
+
+	fn sleb() int64
+	{
+		value = uint64(0)
+		for i = 0; i < 10; i += 1
+		{
+			part = self.word(1)
+			if self.err != nil
+			{
+				ret 0
+			}
+			if i == 9 and part != 0 and part != 127
+			{
+				self.fail("SLEB128 exceeds 64 bits")
+				ret 0
+			}
+			value |= (part & uint64(127)) << (i * 7)
+			if (part & uint64(128)) == 0
+			{
+				bits = (i + 1) * 7
+				if bits < 64 and (part & uint64(64)) != 0
+				{
+					value |= ~uint64(0) << bits
+				}
+				ret int64(value)
+			}
+		}
+		self.fail("unterminated SLEB128")
+		ret 0
+	}
+}
+
+fn ehFrameAddressWidth(encoding:int64) int64
+{
+	// Darwin uses fixed-width absolute or PC-relative addresses.
+	// Indirection and data/text/function-relative bases need other fixups.
+	if (encoding & 0xf0) != 0 and (encoding & 0xf0) != 0x10
+	{
+		ret 0
+	}
+	format = encoding & 15
+	if format == 0 or format == 4 or format == 12
+	{
+		ret 8
+	}
+	if format == 3 or format == 11
+	{
+		ret 4
+	}
+	if format == 2 or format == 10
+	{
+		ret 2
+	}
+	ret 0
+}
+
+fn ehFrameCIE(reader:ehFrameReader, record:EHFrameRecord)
+{
+	record.version = int64(reader.word(1))
+	if reader.err != nil
+	{
+		ret
+	}
+	if record.version != 1 and record.version != 3
+	{
+		reader.fail("unsupported CIE version")
+		ret
+	}
+	start = reader.at
+	for reader.at < reader.end and reader.data[reader.at] != 0
+	{
+		reader.at += 1
+	}
+	if reader.at == reader.end
+	{
+		reader.fail("unterminated CIE augmentation")
+		ret
+	}
+	augmentation = str(reader.data, start, reader.at - start)
+	reader.at += 1
+	// S marks a signal frame and contributes no augmentation bytes.
+	if augmentation != "" and augmentation != "z" and augmentation != "zR" and augmentation != "zRS" and augmentation != "zPLR"
+	{
+		reader.fail("unsupported CIE augmentation '" + augmentation + "'")
+		ret
+	}
+	record.codeAlignment = reader.uleb()
+	record.dataAlignment = reader.sleb()
+	if record.version == 1
+	{
+		record.returnRegister = reader.word(1)
+	}
+	else
+	{
+		record.returnRegister = reader.uleb()
+	}
+	if reader.err != nil
+	{
+		ret
+	}
+	if record.codeAlignment == 0 or record.returnRegister >= 255
+	{
+		reader.fail("invalid CIE alignment or return register")
+		ret
+	}
+	record.augmented = augmentation != ""
+	if record.augmented
+	{
+		end = reader.boundAugmentation("CIE")
+		if reader.err != nil
+		{
+			ret
+		}
+		if augmentation == "zPLR"
+		{
+			record.personalityEncoding = int64(reader.word(1))
+			if reader.err != nil
+			{
+				ret
+			}
+			if record.personalityEncoding != 0x9b and record.personalityEncoding != 0x1b
+			{
+				reader.fail("unsupported CIE personality encoding")
+				ret
+			}
+			record.personalityOffset = reader.at
+			_ = reader.word(4)
+			record.lsdaEncoding = int64(reader.word(1))
+			if reader.err != nil
+			{
+				ret
+			}
+			if ehFrameAddressWidth(record.lsdaEncoding) == 0 or (record.lsdaEncoding & 0xf0) != 0x10
+			{
+				reader.fail("unsupported LSDA encoding")
+				ret
+			}
+		}
+		if augmentation != "z"
+		{
+			record.addressEncoding = int64(reader.word(1))
+		}
+		reader.finishAugmentation(end, "CIE")
+	}
+	record.addressWidth = ehFrameAddressWidth(record.addressEncoding)
+	if record.addressWidth == 0
+	{
+		reader.fail("unsupported FDE address encoding")
+		ret
+	}
+	record.instructions = reader.at
+}
+
+fn ehFrameFDE(reader:ehFrameReader, record:EHFrameRecord, cie:EHFrameRecord)
+{
+	record.cieOffset = cie.offset
+	record.version = cie.version
+	record.addressEncoding = cie.addressEncoding
+	record.addressWidth = cie.addressWidth
+	record.codeAlignment = cie.codeAlignment
+	record.dataAlignment = cie.dataAlignment
+	record.returnRegister = cie.returnRegister
+	record.augmented = cie.augmented
+	record.lsdaEncoding = cie.lsdaEncoding
+	record.addressOffset = reader.at
+	record.functionAddress = reader.word(record.addressWidth)
+	record.rangeOffset = reader.at
+	record.functionLength = reader.word(record.addressWidth)
+	if reader.err != nil
+	{
+		ret
+	}
+	format = record.addressEncoding & 15
+	if format >= 8 and (record.functionLength & (uint64(1) << (record.addressWidth * 8 - 1))) != 0
+	{
+		reader.fail("negative FDE instruction range")
+		ret
+	}
+	if record.augmented
+	{
+		end = reader.boundAugmentation("FDE")
+		if reader.err != nil
+		{
+			ret
+		}
+		if record.lsdaEncoding != 0xff
+		{
+			record.lsdaOffset = reader.at
+			record.lsdaAddress = reader.word(ehFrameAddressWidth(record.lsdaEncoding))
+		}
+		reader.finishAugmentation(end, "FDE")
+	}
+	record.instructions = reader.at
+}
+
+// EHFrameFunctionAddress resolves an FDE's encoded function pointer using the
+// virtual address of its __eh_frame section. Signed fixed-width fields are
+// extended before PC-relative addition; the resulting address retains 64 bits.
+// Relocations must already have been applied. CIEs have no function pointer.
+fn EHFrameFunctionAddress(record:EHFrameRecord, sectionAddress:uint64) uint64, error
+{
+	if record == nil or record.isCIE or record.addressOffset < 0
+	{
+		ret 0, linkError("invalid FDE function address record")
+	}
+	width = ehFrameAddressWidth(record.addressEncoding)
+	if width == 0 or record.addressWidth != width
+	{
+		ret 0, linkError("unsupported FDE function address encoding")
+	}
+	value = record.functionAddress
+	if width < 8 and value >= (uint64(1) << (width * 8))
+	{
+		ret 0, linkError("FDE value exceeds encoded width")
+	}
+	if (record.addressEncoding & 15) >= 8
+	{
+		value = linkEHSignExtend(value, width)
+	}
+	if (record.addressEncoding & 0xf0) == 0x10
+	{
+		field, e = layoutAdd(sectionAddress, uint64(record.addressOffset))
+		if e != nil
+		{
+			ret 0, e
+		}
+		value += field
+	}
+	ret value, nil
+}
+
+// DecodeEHFrame indexes Darwin CIE/FDE records without interpreting CFI or
+// changing input bytes. It accepts version-one/three CIEs with empty, z, zR or zPLR
+// augmentation and fixed-width absolute/PC-relative addresses. Extended record
+// lengths retain the Darwin four-byte CIE identifier. Unsupported augmentation
+// and address forms fail explicitly. A zero terminator permits only zero padding.
+fn DecodeEHFrame(data:[]byte) []EHFrameRecord, error
+{
+	if len(data) > macho.MaxObjectBytes
+	{
+		ret nil, linkError("eh_frame exceeds input limit")
+	}
+	result = new([]EHFrameRecord)
+	cies = new(map[int64]EHFrameRecord)
+	at:int64 = 0
+	for at < len(data)
+	{
+		reader = new ehFrameReader(data, at, len(data))
+		length = reader.word(4)
+		if reader.err != nil
+		{
+			ret nil, reader.err
+		}
+		if length == 0
+		{
+			for i = reader.at; i < len(data); i += 1
+			{
+				if data[i] != 0
+				{
+					ret nil, linkError("eh_frame: nonzero data after terminator")
+				}
+			}
+			break
+		}
+		if length == 0xffffffff
+		{
+			length = reader.word(8)
+		}
+		if reader.err != nil
+		{
+			ret nil, reader.err
+		}
+		if length < 4 or length > uint64(len(data) - reader.at)
+		{
+			ret nil, linkError("eh_frame: invalid record length")
+		}
+		record = new EHFrameRecord
+		record.offset = at
+		record.headerSize = reader.at - at
+		record.size = record.headerSize + int64(length)
+		reader.end = at + record.size
+		identifierAt = reader.at
+		identifier = reader.word(4)
+		if identifier == 0
+		{
+			record.isCIE = true
+			ehFrameCIE(reader, record)
+			cies[at] = record
+		}
+		else
+		{
+			if identifier > uint64(identifierAt)
+			{
+				ret nil, linkError("eh_frame: CIE reference precedes section")
+			}
+			cie = cies[identifierAt - int64(identifier)]
+			if cie == nil
+			{
+				ret nil, linkError("eh_frame: FDE does not reference a CIE boundary")
+			}
+			ehFrameFDE(reader, record, cie)
+		}
+		if reader.err != nil
+		{
+			ret nil, reader.err
+		}
+		append(result, record)
+		at = reader.end
+	}
+	ret result, nil
+}

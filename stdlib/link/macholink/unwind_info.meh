@@ -1,0 +1,238 @@
+@mod macholink
+@inc object/macho
+@inc sort
+
+// UnwindRange describes an instruction range after final layout. All
+// offsets are relative to the image header. Encoding excludes personality and
+// LSDA flags; personality is a one-based index into the caller's GOT offsets,
+// or zero. DWARF encodings already contain the section-relative FDE offset.
+class UnwindRange
+{
+	start:uint64
+	length:uint64
+	encoding:uint64
+	personality:int64
+	lsda:uint64
+}
+
+class unwindRow
+{
+	start:uint64
+	encoding:uint64
+	lsda:uint64
+}
+
+const unwindPageBytes:int64 = 4096
+const unwindPageEntries:int64 = 511
+
+fn unwindDWARFMode(amd64:bool) uint64
+{
+	if amd64
+	{
+		ret 0x04000000
+	}
+	ret 0x03000000
+}
+
+fn unwindEncodingValid(encoding:uint64, amd64:bool) bool
+{
+	mode = encoding & uint64(0x0f000000)
+	if mode == 0
+	{
+		ret encoding == 0
+	}
+	allowed = uint64(0x80000000) | mode
+	if mode == unwindDWARFMode(amd64)
+	{
+		allowed |= uint64(0x00ffffff)
+	}
+	else if amd64
+	{
+		if mode == 0x01000000
+		{
+			allowed |= uint64(0x00ff7fff)
+		}
+		else if mode == 0x02000000
+		{
+			allowed |= uint64(0x00ff1fff)
+		}
+		else if mode == 0x03000000
+		{
+			allowed |= uint64(0x00ffffff)
+		}
+		else
+		{
+			ret false
+		}
+	}
+	else if mode == 0x02000000
+	{
+		// Frameless records can use the same saved register pairs as framed
+		// records. Stack size counts 16-byte slots, including those pairs.
+		allowed |= uint64(0x00ffff1f)
+		slots = (encoding >> 12) & 0xfff
+		pairs = encoding & 0xf1f
+		for pairs != 0
+		{
+			if slots == 0
+			{
+				ret false
+			}
+			slots -= 1
+			pairs &= pairs - 1
+		}
+	}
+	else if mode == 0x04000000
+	{
+		allowed |= uint64(0x00000f1f)
+	}
+	else
+	{
+		ret false
+	}
+	ret (encoding & ~allowed) == 0
+}
+
+fn unwindRangeAligned(start:uint64, length:uint64, amd64:bool) bool
+{
+	ret length != 0 and (amd64 or (start % 4 == 0 and length % 4 == 0))
+}
+
+// EncodeUnwindInfo writes ARM64 Darwin version-one __TEXT,__unwind_info
+// using regular second-level pages. It preserves each range and explicitly
+// terminates coverage over gaps. Inputs are not changed. Personality offsets
+// identify GOT pointer slots, not personality function bodies. Empty input
+// produces no section. Object/FDE decoding and layout remain with the caller.
+fn EncodeUnwindInfo(ranges:[]UnwindRange, personalities:[]uint64) []byte, error
+{
+	ret encodeUnwindInfo(ranges, personalities, false)
+}
+
+fn encodeUnwindInfo(ranges:[]UnwindRange, personalities:[]uint64, amd64:bool) []byte, error
+{
+	if len(personalities) > 3
+	{
+		ret nil, linkError("too many unwind personalities")
+	}
+	for offset = personalities
+	{
+		if offset == 0 or offset > 0xffffffff
+		{
+			ret nil, linkError("unwind personality offset exceeds image limits")
+		}
+	}
+	if len(ranges) == 0
+	{
+		ret new([]byte), nil
+	}
+	if len(ranges) > macho.MaxObjectBytes / 32
+	{
+		ret nil, linkError("unwind metadata exceeds limit")
+	}
+	starts = new([]uint64)
+	entries = new(map[uint64]UnwindRange)
+	for entry = ranges
+	{
+		if entry == nil or entry.start > 0xffffffff or entry.length > uint64(0xffffffff) - entry.start or !unwindRangeAligned(entry.start, entry.length, amd64)
+		{
+			ret nil, linkError("invalid unwind instruction range")
+		}
+		if !unwindEncodingValid(entry.encoding, amd64)
+		{
+			ret nil, linkError("invalid unwind encoding")
+		}
+		if entry.personality < 0 or entry.personality > len(personalities) or entry.lsda > 0xffffffff
+		{
+			ret nil, linkError("invalid unwind personality or LSDA")
+		}
+		if entries[entry.start] != nil
+		{
+			ret nil, linkError("duplicate unwind instruction range")
+		}
+		entries[entry.start] = entry
+		append(starts, entry.start)
+	}
+	sort.Sort(starts)
+	rows = new([]unwindRow)
+	end = uint64(0)
+	lsdaCount:int64 = 0
+	for index, start = starts
+	{
+		if index > 0 and start < end
+		{
+			ret nil, linkError("overlapping unwind instruction ranges")
+		}
+		if index > 0 and start > end
+		{
+			gap = new unwindRow
+			gap.start = end
+			append(rows, gap)
+		}
+		entry = entries[start]
+		row = new unwindRow
+		row.start = start
+		row.encoding = entry.encoding | (uint64(entry.personality) << 28)
+		row.lsda = entry.lsda
+		if row.lsda != 0
+		{
+			row.encoding |= uint64(0x40000000)
+			lsdaCount += 1
+		}
+		append(rows, row)
+		end = start + entry.length
+	}
+	pages = (len(rows) + unwindPageEntries - 1) / unwindPageEntries
+	indexOffset = 28 + len(personalities) * 4
+	lsdaOffset = indexOffset + (pages + 1) * 12
+	pageOffset = lsdaOffset + lsdaCount * 8
+	if pageOffset > macho.MaxObjectBytes or pages > (macho.MaxObjectBytes - pageOffset) / unwindPageBytes
+	{
+		ret nil, linkError("unwind metadata exceeds limit")
+	}
+	data = bytes(pageOffset + pages * unwindPageBytes)
+	imagePut(data, 0, 4, 1)
+	imagePut(data, 4, 4, 28) // No common encodings in regular pages.
+	imagePut(data, 12, 4, 28)
+	imagePut(data, 16, 4, uint64(len(personalities)))
+	imagePut(data, 20, 4, uint64(indexOffset))
+	imagePut(data, 24, 4, uint64(pages + 1))
+	for index, offset = personalities
+	{
+		imagePut(data, 28 + index * 4, 4, offset)
+	}
+	lsdaAt = lsdaOffset
+	for page = 0; page < pages; page += 1
+	{
+		first = page * unwindPageEntries
+		count = len(rows) - first
+		if count > unwindPageEntries
+		{
+			count = unwindPageEntries
+		}
+		at = indexOffset + page * 12
+		target = pageOffset + page * unwindPageBytes
+		imagePut(data, at, 4, rows[first].start)
+		imagePut(data, at + 4, 4, uint64(target))
+		imagePut(data, at + 8, 4, uint64(lsdaAt))
+		imagePut(data, target, 4, 2)
+		imagePut(data, target + 4, 2, 8)
+		imagePut(data, target + 6, 2, uint64(count))
+		for index = 0; index < count; index += 1
+		{
+			row = rows[first + index]
+			field = target + 8 + index * 8
+			imagePut(data, field, 4, row.start)
+			imagePut(data, field + 4, 4, row.encoding)
+			if row.lsda != 0
+			{
+				imagePut(data, lsdaAt, 4, row.start)
+				imagePut(data, lsdaAt + 4, 4, row.lsda)
+				lsdaAt += 8
+			}
+		}
+	}
+	sentinel = indexOffset + pages * 12
+	imagePut(data, sentinel, 4, end)
+	imagePut(data, sentinel + 8, 4, uint64(lsdaAt))
+	ret data, nil
+}

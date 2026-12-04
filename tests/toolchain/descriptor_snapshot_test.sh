@@ -16,7 +16,7 @@ body = body.gsub(/\bFileInfo\b/, 'os.FileInfo').gsub('os.ReadfileBytesInfo(', 'p
 body = body.gsub(/\bFile\b/, 'SnapshotFile').gsub('io.DefaultReadAllLimit', 'snapshotReadLimit()')
 body = body.gsub('os.OpenFile(', 'snapshotOpen(').gsub('io.ReadAllBytes(', 'snapshotReadAll(')
 File.write(unit + '/snapshot.meh', body)
-[['mehc/compiler/source_inputs.meh', 'compiler'], ['stdlib/macholink/darwin_input_files.meh', 'macholink']].each do |file, mod|
+[['mehc/compiler/source_inputs.meh', 'compiler'], ['stdlib/link/macholink/darwin_input_files.meh', 'macholink']].each do |file, mod|
  body = File.read(root + '/' + file).sub('@mod ' + mod, '@mod descriptorproof').gsub('os.ReadfileBytesInfo(', 'boundReadfileBytesInfo(')
  File.write(unit + '/' + File.basename(file), body)
 end

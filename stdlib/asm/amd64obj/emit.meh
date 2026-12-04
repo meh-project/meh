@@ -1,0 +1,262 @@
+@mod amd64obj
+@inc asm/amd64
+@inc object/macho
+@inc object/emit
+
+fn instructionFlavour(item:Item) error
+{
+	e = item.expression
+	i = item.instruction
+	if e.flavour == Direct
+	{
+		ret nil
+	}
+	if i.memory == nil or i.memory.mode != amd64.RIPRelative or i.destination == nil or i.destination.width != 64
+	{
+		ret outputError("GOT/TLVP requires a 64-bit RIP-relative instruction")
+	}
+	if i.opcode != amd64.MOVLoad and (i.opcode != amd64.LEA or e.flavour != GOT)
+	{
+		ret outputError("unsupported GOT/TLVP instruction")
+	}
+	if e.addend != 0
+	{
+		ret outputError("GOT/TLVP instruction addends are unsupported")
+	}
+	ret nil
+}
+
+fn signedRelocation(addend:int64) int64
+{
+	// Darwin selects these variants for source constants -1/-2/-4, including
+	// RIP references without trailing instruction bytes. Keep the in-place
+	// addend unchanged; the variants also guide the linker's atom lookup.
+	if addend == -1
+	{
+		ret macho.AMD64RelocSigned1
+	}
+	if addend == -2
+	{
+		ret macho.AMD64RelocSigned2
+	}
+	if addend == -4
+	{
+		ret macho.AMD64RelocSigned4
+	}
+	ret macho.AMD64RelocSigned
+}
+
+fn instructionFixup(item:Item, data:[]byte) amd64.Fixup, error
+{
+	if item.fixup != nil
+	{
+		ret item.fixup, nil
+	}
+	ret amd64.DescribeFixup(data)
+}
+
+fn patchInstruction(target:[]byte, offset:int64, data:[]byte, field:amd64.Fixup, displacement:int64) error
+{
+	limit = int64(1) << (field.width - 1)
+	if displacement < -limit or displacement >= limit
+	{
+		ret outputError("instruction displacement out of range")
+	}
+	copyBytes(target, offset, data)
+	emit.PutLE(target, offset + field.offset, field.width / 8, uint64(displacement))
+	ret nil
+}
+
+fn emitInstruction(section:macho.Section, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, item:Item, data:[]byte, offset:int64, atom:int64) error
+{
+	e = item.expression
+	f, fieldErr = instructionFixup(item, data)
+	if fieldErr != nil
+	{
+		ret fieldErr
+	}
+	label, local = plan.labels[e.symbol]
+	if e.flavour == Direct and local and label.section == sectionIndex + 1 and label.atom == atom
+	{
+		displacement, diffErr = emit.CheckedAdd(outputModule, label.offset - offset - len(data), e.addend)
+		if diffErr != nil
+		{
+			ret diffErr
+		}
+		ret patchInstruction(section.data, offset, data, f, displacement)
+	}
+	if f.width != 32
+	{
+		ret outputError("relocated instruction requires disp32")
+	}
+	kind = signedRelocation(e.addend)
+	if item.instruction != nil and (item.instruction.opcode == amd64.JMP or item.instruction.opcode == amd64.Jcc or item.instruction.opcode == amd64.CALL)
+	{
+		kind = macho.AMD64RelocBranch
+	}
+	if e.flavour == GOT
+	{
+		kind = macho.AMD64RelocGOT
+		if item.instruction.opcode == amd64.MOVLoad
+		{
+			kind = macho.AMD64RelocGOTLoad
+		}
+	}
+	if e.flavour == TLVP
+	{
+		kind = macho.AMD64RelocTLV
+	}
+	trailing = len(data) - f.offset - 4
+	if trailing != 0
+	{
+		kind = signedRelocation(-trailing)
+	}
+	_, declared = plan.symbols[e.symbol]
+	if local and !declared and len(label.anchor) == 0 and e.flavour == Direct
+	{
+		// Local section relocations contain the original object-relative delta.
+		// The container's bases include alignment and virtual zero-fill layout.
+		origin, originErr = emit.CheckedAdd(outputModule, int64(addresses[sectionIndex]), offset)
+		if originErr != nil
+		{
+			ret originErr
+		}
+		target, targetErr = emit.CheckedAdd(outputModule, int64(addresses[label.section - 1]), label.offset)
+		if targetErr != nil
+		{
+			ret targetErr
+		}
+		end, endErr = emit.CheckedAdd(outputModule, origin, len(data))
+		if endErr != nil
+		{
+			ret endErr
+		}
+		displacement, diffErr = emit.CheckedAdd(outputModule, target - end, e.addend)
+		if diffErr != nil
+		{
+			ret diffErr
+		}
+		append(section.relocations, emit.MachORelocation(offset + f.offset, kind, 4, true, false, label.section))
+		ret patchInstruction(section.data, offset, data, f, displacement)
+	}
+	index, addend, targetErr = emit.MachOReference(outputModule, plan.labels, plan.symbols, e.symbol, e.addend)
+	if targetErr != nil
+	{
+		ret targetErr
+	}
+	if e.flavour != Direct and addend != 0
+	{
+		ret outputError("GOT/TLVP cannot reference an offset from its atom anchor")
+	}
+	append(section.relocations, emit.MachORelocation(offset + f.offset, kind, 4, true, true, index))
+	ret patchInstruction(section.data, offset, data, f, addend - trailing)
+}
+
+fn copyBytes(target:[]byte, at:int64, source:[]byte)
+{
+	for n, value = source
+	{
+		target[at + n] = value
+	}
+}
+
+// BuildObject relaxes branches, resolves references inside one atom and retains
+// relocations between independently movable atoms. Inputs remain unchanged.
+fn BuildObject(p:Program) macho.Object, error
+{
+	ret buildObject(p, true)
+}
+
+fn buildObject(p:Program, validateFinal:bool) macho.Object, error
+{
+	plan, err = layout(p)
+	if err != nil
+	{
+		ret nil, err
+	}
+	o = new macho.Object
+	o.minOS = p.minOS
+	o.sdk = p.sdk
+	o.flags = p.flags
+	symbols, symbolErr = emit.MachOSymbols(p.symbols, plan.labels, outputModule)
+	if symbolErr != nil
+	{
+		ret nil, symbolErr
+	}
+	o.symbols = symbols
+	for index, source = p.sections
+	{
+		section = new macho.Section(source.segment, source.name)
+		section.flags = source.flags
+		section.alignment = plan.sections[index].alignment
+		if isZeroFill(source.flags)
+		{
+			section.size = plan.sections[index].size
+		}
+		else
+		{
+			section.data = bytes(plan.sections[index].size)
+		}
+		append(o.sections, section)
+	}
+	addresses, addressErr = macho.SectionAddressesAMD64(o)
+	if addressErr != nil
+	{
+		ret nil, addressErr
+	}
+	for sectionIndex, source = p.sections
+	{
+		section = o.sections[sectionIndex]
+		layout = plan.sections[sectionIndex]
+		for index, item = source.items
+		{
+			offset = layout.offsets[index]
+			if item.kind == ItemInstruction
+			{
+				if item.expression == nil
+				{
+					layout.copyInstruction(section.data, offset, index)
+					continue
+				}
+				instructionErr = emitInstruction(section, plan, addresses, sectionIndex, item, layout.instruction(index), offset, layout.itemAtom(index))
+				if instructionErr != nil
+				{
+					ret nil, instructionErr
+				}
+			}
+			if item.kind == ItemData
+			{
+				copyBytes(section.data, offset, item.data)
+			}
+			if item.kind == ItemAlign and (source.flags & 0x80000400) != 0
+			{
+				endOffset = layout.size
+				if index + 1 < len(source.items)
+				{
+					endOffset = layout.offsets[index + 1]
+				}
+				if endOffset > offset
+				{
+					NopPadRange(section.data, offset, endOffset - offset)
+				}
+			}
+			if item.kind == ItemAddress
+			{
+				dataErr = emitAddress(section, plan, addresses, item, offset)
+				if dataErr != nil
+				{
+					ret nil, dataErr
+				}
+			}
+		}
+	}
+	if validateFinal
+	{
+		_, finalErr = macho.SectionAddressesAMD64(o)
+		if finalErr != nil
+		{
+			ret nil, finalErr
+		}
+	}
+	ret o, nil
+}

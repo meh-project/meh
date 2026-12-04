@@ -1,0 +1,259 @@
+@mod macholink
+@inc object
+@inc crypto
+@inc object/macho
+@inc runtime
+
+fn signingWord(data:[]byte, at:int64, width:int64) uint64
+{
+	value:uint64 = 0
+	for i = 0; i < width; i += 1
+	{
+		value |= uint64(data[at + i]) << uint64(i * 8)
+	}
+	ret value
+}
+
+fn signingBig(data:[]byte, at:int64, width:int64, value:uint64)
+{
+	for i = 0; i < width; i += 1
+	{
+		data[at + width - 1 - i] = byte(value >> uint64(i * 8))
+	}
+}
+
+fn signingIdentifierValid(identifier:string) bool
+{
+	ret len(identifier) <= macho.MaxObjectBytes - 128 and validSymbolName(identifier)
+}
+
+// SignAdHocImage adds or replaces a terminal signature on a Mach-O linker
+// image. It emits a bare SHA-256 linker CodeDirectory without entitlements,
+// requirements or a signing identity. Input bytes are never modified.
+fn SignAdHocImage(data:[]byte, identifier:string) []byte, error
+{
+	if !signingIdentifierValid(identifier)
+	{
+		ret nil, linkError("invalid ad-hoc signing identifier")
+	}
+	image, e = object.ParseMachOImageLimit(data, len(data))
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret signValidatedImage(data, identifier, image)
+}
+
+class signingLayout
+{
+	omitSymbols:bool
+	fileType:int64
+	pageSize:uint64
+	header:int64
+	firstData:int64
+	linkeditCommand:int64
+	linkeditOffset:int64
+	linkeditAddress:uint64
+	textSize:int64
+	uuidOffset:int64
+}
+
+fn signValidatedImage(data:[]byte, identifier:string, image:object.MachOImage) []byte, error
+{
+	fileType = image.fileType
+	if fileType != ImageExecutable and fileType != ImageDylib
+	{
+		ret nil, linkError("ad-hoc signing requires an executable or dylib")
+	}
+	header:int64 = 32
+	command:int64 = -1
+	linkeditCommand:int64 = -1
+	text:object.MachOImageSegment = nil
+	linkedit:object.MachOImageSegment = nil
+	codeLimit = len(data)
+	firstData = len(data)
+	for segment = image.segments
+	{
+		if segment.name == "__TEXT"
+		{
+			text = segment
+		}
+		if segment.name == "__LINKEDIT"
+		{
+			linkedit = segment
+		}
+		if segment.fileOffset > 0 and segment.fileSize > 0 and segment.fileOffset < firstData
+		{
+			firstData = segment.fileOffset
+		}
+	}
+	for section = image.sections
+	{
+		if section.fileBacked and section.size > 0 and section.fileOffset < firstData
+		{
+			firstData = section.fileOffset
+		}
+	}
+	for item = image.commands
+	{
+		header = item.offset + item.size
+		if item.kind == 0x19 and item.name == "__LINKEDIT"
+		{
+			linkeditCommand = item.offset
+		}
+		if item.kind == 0x1d
+		{
+			if command >= 0
+			{
+				ret nil, linkError("duplicate code-signature command")
+			}
+			command = item.offset
+			start = signingWord(data, command + 8, 4)
+			size = signingWord(data, command + 12, 4)
+			if start > uint64(len(data)) or size != uint64(len(data)) - start
+			{
+				ret nil, linkError("existing code signature is not terminal")
+			}
+			codeLimit = int64(start)
+		}
+	}
+	if text == nil or text.fileOffset != 0 or linkedit == nil or linkeditCommand < 0 or linkedit.fileOffset + linkedit.fileSize != len(data) or codeLimit < linkedit.fileOffset
+	{
+		ret nil, linkError("ad-hoc signing requires a final __LINKEDIT segment")
+	}
+	for segment = image.segments
+	{
+		if segment != linkedit and segment.memorySize > 0 and segment.address + segment.memorySize > linkedit.address
+		{
+			ret nil, linkError("__LINKEDIT is not the final virtual segment")
+		}
+	}
+	layout = new signingLayout
+	layout.pageSize = 16384
+	if image.machine == darwinAMD64
+	{
+		layout.pageSize = 4096
+	}
+	layout.fileType = fileType
+	layout.header = header
+	layout.firstData = firstData
+	layout.linkeditCommand = linkeditCommand
+	layout.linkeditOffset = linkedit.fileOffset
+	layout.linkeditAddress = linkedit.address
+	layout.textSize = text.fileSize
+	image = nil
+	ret signImageLayout(data, identifier, layout, command, codeLimit)
+}
+
+fn signImageLayout(data:[]byte, identifier:string, layout:signingLayout, command:int64, codeLimit:int64) []byte, error
+{
+	header = layout.header
+	if command < 0
+	{
+		if header > layout.firstData or layout.firstData - header < 16
+		{
+			ret nil, linkError("no header padding for code-signature command")
+		}
+		for i = 0; i < 16; i += 1
+		{
+			if data[header + i] != 0
+			{
+				ret nil, linkError("nonzero code-signature header padding")
+			}
+		}
+		command = header
+	}
+	codeLimit = (codeLimit + 15) & ~int64(15)
+	pages = (codeLimit + 4095) / 4096
+	hashOffset = (88 + len(identifier) + 1 + 7) & ~int64(7)
+	if pages > (macho.MaxObjectBytes - hashOffset - 20) / 32
+	{
+		ret nil, linkError("ad-hoc signature exceeds output limit")
+	}
+	directorySize = hashOffset + pages * 32
+	used = 20 + directorySize
+	storage = (used + 15) & ~int64(15)
+	if codeLimit > macho.MaxObjectBytes - storage
+	{
+		ret nil, linkError("signed image exceeds output limit")
+	}
+	output = bytes(codeLimit + storage)
+	copySize = len(data)
+	if copySize > codeLimit
+	{
+		copySize = codeLimit
+	}
+	if !runtime.CopyBytes(output, 0, data, 0, copySize)
+	{
+		ret nil, linkError("invalid signing image extent")
+	}
+	// A replacement's alignment padding must not retain old signature bytes.
+	if codeLimit < len(data)
+	{
+		for i = int64(signingWord(data, command + 8, 4)); i < codeLimit; i += 1
+		{
+			output[i] = 0
+		}
+	}
+	if command == header
+	{
+		imagePut(output, 16, 4, signingWord(data, 16, 4) + 1)
+		imagePut(output, 20, 4, signingWord(data, 20, 4) + 16)
+	}
+	imagePut(output, command, 4, 0x1d)
+	imagePut(output, command + 4, 4, 16)
+	imagePut(output, command + 8, 4, uint64(codeLimit))
+	imagePut(output, command + 12, 4, uint64(storage))
+	linkeditSize = uint64(len(output) - layout.linkeditOffset)
+	virtualSize, e = layoutAlign(linkeditSize, layout.pageSize)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if virtualSize > ~uint64(0) - layout.linkeditAddress
+	{
+		ret nil, linkError("signed __LINKEDIT virtual extent overflows")
+	}
+	imagePut(output, layout.linkeditCommand + 32, 8, virtualSize)
+	imagePut(output, layout.linkeditCommand + 48, 8, linkeditSize)
+	signingBig(output, codeLimit, 4, 0xfade0cc0)
+	signingBig(output, codeLimit + 4, 4, uint64(used))
+	signingBig(output, codeLimit + 8, 4, 1)
+	signingBig(output, codeLimit + 16, 4, 20)
+	directory = codeLimit + 20
+	signingBig(output, directory, 4, 0xfade0c02)
+	signingBig(output, directory + 4, 4, uint64(directorySize))
+	signingBig(output, directory + 8, 4, 0x20400)
+	signingBig(output, directory + 12, 4, 0x20002)
+	signingBig(output, directory + 16, 4, uint64(hashOffset))
+	signingBig(output, directory + 20, 4, 88)
+	signingBig(output, directory + 28, 4, uint64(pages))
+	signingBig(output, directory + 32, 4, uint64(codeLimit))
+	output[directory + 36] = 32
+	output[directory + 37] = 2
+	output[directory + 39] = 12
+	signingBig(output, directory + 72, 8, uint64(layout.textSize))
+	if layout.fileType == ImageExecutable
+	{
+		signingBig(output, directory + 80, 8, 1)
+	}
+	name = strbytes(identifier)
+	for i = 0; i < len(name); i += 1
+	{
+		output[directory + 88 + i] = name[i]
+	}
+	for page = 0; page < pages; page += 1
+	{
+		start = page * 4096
+		end = start + 4096
+		if end > codeLimit
+		{
+			end = codeLimit
+		}
+		if !crypto.SHA256RangeInto(output, start, end - start, output, directory + hashOffset + page * 32)
+		{
+			ret nil, linkError("invalid code-signature page extent")
+		}
+	}
+	ret output, nil
+}
