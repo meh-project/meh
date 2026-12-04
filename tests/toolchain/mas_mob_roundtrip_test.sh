@@ -321,4 +321,46 @@ if "$mas" -T linux/amd64 --cpu x86-64 -o "$dir/neg_crc32.o" "$dir/neg_crc32.s" 2
 fi
 echo "PASS: negative amd64 --cpu x86-64 rejects crc32q"
 
+# 12. Regression coverage: AMD64 memory-source scalar SSE2, ARM64 relocated
+# conditional branch, weak symbol preservation, and multi-symbol .bss.
+cat > "$dir/amd64_sse_mem.s" <<'EOF'
+.text
+.globl sse_mem
+sse_mem:
+	addsd (%rdi), %xmm0
+	subsd (%rsi), %xmm0
+	mulsd 8(%rdi), %xmm0
+	divsd 16(%rsi), %xmm0
+	retq
+EOF
+roundtrip_case "amd64_sse_mem" "linux/amd64" "x86-64" "$dir/amd64_sse_mem.s" ".text"
+
+cat > "$dir/arm64_audit_reg.s" <<'EOF'
+.text
+.weak weak_entry
+weak_entry:
+	cbz x0, ext_zero
+	b.eq ext_eq
+	ret
+.bss
+.p2align 3
+.globl bss_first
+bss_first:
+	.zero 16
+.globl bss_second
+bss_second:
+	.zero 24
+EOF
+roundtrip_case "arm64_audit_reg" "linux/arm64" "generic" "$dir/arm64_audit_reg.s" ".text"
+grep -q "^\.weak weak_entry$" "$dir/arm64_audit_reg.rt.s"
+grep -q "^bss_first:$" "$dir/arm64_audit_reg.rt.s"
+grep -q "^bss_second:$" "$dir/arm64_audit_reg.rt.s"
+echo "PASS: weak symbol and multi-symbol .bss preservation"
+
+if "$mas" -g -T linux/arm64 -o "$dir/neg_dbg.o" "$dir/arm64_audit_reg.s" 2>/dev/null; then
+	echo "FAIL: mas -g silently succeeded instead of reporting unsupported" >&2
+	exit 1
+fi
+echo "PASS: negative mas -g rejects unsupported debug flag"
+
 echo "ALL ROUND-TRIP AND PROFILE GUARDRAIL TESTS PASSED"
