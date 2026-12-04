@@ -22,6 +22,9 @@ ARM64, and Windows on AMD64.
   `XDG_RUNTIME_DIR`) on Unix-likes, native macOS `Library/` locations, and
   Windows `%APPDATA%`/`%LOCALAPPDATA%`/`%USERPROFILE%`/`%TEMP%` (unifying with
   `stdlib/platform`).
+- Re-home leaf stdlib packages into sub-packages (`deflate/huffman`,
+  `math/floatbits`, `text/tab`), update in-tree imports (`stdlib/`, `mehc/`,
+  `tests/`) and regenerate `meh-docs/reference/`.
 
 ## Incremental native builds
 
