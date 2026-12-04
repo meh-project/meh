@@ -31,7 +31,3 @@ ARM64, and Windows on AMD64.
   WASI linking. Verify module validation and execution.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers. Exercise a standalone programme in the WASI runner.
-
-## Future toolchain extensions
-
-- Add a machine-code disassembler to the toolchain.
