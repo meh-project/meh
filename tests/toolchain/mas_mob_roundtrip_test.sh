@@ -134,34 +134,91 @@ _starter_arm64:
 EOF
 roundtrip_case "arm64_apple_macho" "darwin/arm64" "apple-m1" "$dir/arm64_macho.s" "__TEXT,__text"
 
-# 6. Cortex-A76 ELF (linux/arm64 --cpu cortex-a76)
+# 6. Cortex-A76 ELF (linux/arm64 --cpu cortex-a76: DotProd, RCPC, FP16, LSE, CRC, OS/kernel sysops)
 cat > "$dir/arm64_a76.s" <<'EOF'
 .text
 .globl a76_kernel_slice
 a76_kernel_slice:
 	mrs x1, sctlr_el1
+	mrs x2, ttbr1_el1
+	mrs x3, icc_iar1_el1
 	msr tpidr_el1, x0
-	dsb ish
+	msr icc_eoir1_el1, x3
+	dc civac, x0
+	dc zva, x0
+	ic iallu
+	tlbi vmalle1is
+	tlbi vae1is, x0
+	dmb ish
+	dmb ishld
+	dsb ishst
+	dsb nsh
 	isb
 	ldaddal x1, x2, [x0]
 	crc32x w0, w0, x2
+	sdot v0.2s, v1.8b, v2.8b
+	sdot v3.4s, v4.16b, v5.16b
+	udot v6.2s, v7.8b, v8.8b
+	udot v9.4s, v10.16b, v11.16b
+	ldapr w1, [x0]
+	ldapr x2, [x0]
+	ldaprb w3, [x0]
+	ldaprh w4, [x0]
+	fadd h0, h1, h2
+	fsub h3, h4, h5
+	fmul h6, h7, h8
+	fdiv h9, h10, h11
 	bl ext_a76_helper
 	ret
 EOF
 roundtrip_case "arm64_cortex_a76_elf" "linux/arm64" "cortex-a76" "$dir/arm64_a76.s" ".text"
 
-# 7. Negative CPU profile guardrail tests
-cat > "$dir/neg_lse.s" <<'EOF'
+# 7. AMD64 x86-64-v2 ELF (POPCNT + atomics + scalar FP)
+cat > "$dir/amd64_v2.s" <<'EOF'
 .text
-neg_lse:
-	ldaddal x1, x2, [x0]
-	ret
+.globl amd64_v2_slice
+amd64_v2_slice:
+	popcntl %esi, %eax
+	popcntq %rdi, %rax
+	addsd %xmm1, %xmm0
+	lock xaddq %rax, (%rdi)
+	retq
 EOF
-if "$mas" -T linux/arm64 --cpu generic -o "$dir/neg_lse.o" "$dir/neg_lse.s" 2>/dev/null; then
-	echo "FAIL: generic arm64 accepted LSE instruction" >&2
+roundtrip_case "amd64_v2_elf" "linux/amd64" "x86-64-v2" "$dir/amd64_v2.s" ".text"
+
+# 8. Negative CPU profile guardrail tests
+for pair in \
+	"generic:ldaddal x1, x2, [x0]" \
+	"generic:sdot v0.4s, v1.16b, v2.16b" \
+	"generic:udot v0.2s, v1.8b, v2.8b" \
+	"generic:ldapr x0, [x1]" \
+	"generic:fadd h0, h1, h2" \
+	"apple-m1:sdot v0.4s, v1.16b, v2.16b" \
+	"apple-m1:ldapr x0, [x1]" \
+	"cortex-a76:bti c" \
+	"cortex-a76:paciasp"
+do
+	cpu=${pair%%:*}
+	insn=${pair#*:}
+	printf '.text\nneg_fn:\n\t%s\n\tret\n' "$insn" > "$dir/neg_insn.s"
+	if "$mas" -T linux/arm64 --cpu "$cpu" -o "$dir/neg_insn.o" "$dir/neg_insn.s" 2>/dev/null; then
+		echo "FAIL: arm64 --cpu $cpu accepted '$insn'" >&2
+		exit 1
+	fi
+	echo "PASS: negative arm64 --cpu $cpu rejects '$insn'"
+done
+
+cat > "$dir/neg_popcnt.s" <<'EOF'
+.text
+neg_popcnt:
+	popcntq %rdi, %rax
+	retq
+EOF
+if "$mas" -T linux/amd64 --cpu x86-64 -o "$dir/neg_popcnt.o" "$dir/neg_popcnt.s" 2>/dev/null; then
+	echo "FAIL: amd64 --cpu x86-64 accepted popcntq" >&2
 	exit 1
 fi
-echo "PASS: negative generic arm64 rejects LSE"
+echo "PASS: negative amd64 --cpu x86-64 rejects popcntq"
 
 cat > "$dir/neg_arch_escalate.s" <<'EOF'
 .arch armv8-a+lse

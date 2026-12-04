@@ -1,0 +1,286 @@
+@mod arm64
+
+const SDOT:int64 = 370
+const UDOT:int64 = 371
+const LDAPR:int64 = 372
+const LDAPRB:int64 = 373
+const LDAPRH:int64 = 374
+const FADDH:int64 = 375
+const FSUBH:int64 = 376
+const FMULH:int64 = 377
+const FDIVH:int64 = 378
+
+fn dotProdInstruction(i:Instruction) bool
+{
+	ret i.opcode == SDOT or i.opcode == UDOT
+}
+
+fn rcpcInstruction(i:Instruction) bool
+{
+	ret i.opcode >= LDAPR and i.opcode <= LDAPRH
+}
+
+fn fp16Instruction(i:Instruction) bool
+{
+	ret i.opcode >= FADDH and i.opcode <= FDIVH
+}
+
+fn cortexA76Instruction(i:Instruction) bool
+{
+	ret dotProdInstruction(i) or rcpcInstruction(i) or fp16Instruction(i)
+}
+
+fn encodeDotProd(i:Instruction, features:int64) uint32, error
+{
+	if (features & FeatureDotProd) == 0
+	{
+		ret 0, instructionError("DotProd instruction requires FeatureDotProd")
+	}
+	if i.memory != nil or i.immediate != 0 or i.condition != 0 or i.bit != 0 or i.shift != 0 or i.shiftKind != 0 or i.extension != 0
+	{
+		ret 0, instructionError("unexpected DotProd operand")
+	}
+	if !validSIMD(i.rd) or (i.rd.width != 64 and i.rd.width != 128)
+	{
+		ret 0, instructionError("DotProd requires 64-bit or 128-bit SIMD destination")
+	}
+	width = i.rd.width
+	if !validSIMD(i.rn) or i.rn.width != width or !validSIMD(i.rm) or i.rm.width != width
+	{
+		ret 0, instructionError("DotProd sources must match destination vector width")
+	}
+	q = int64(0)
+	if width == 128
+	{
+		q = 1
+	}
+	u = int64(0)
+	if i.opcode == UDOT
+	{
+		u = 1
+	}
+	word = 0x0e809400 | (q << 30) | (u << 29) | (i.rm.number << 16) | (i.rn.number << 5) | i.rd.number
+	ret uint32(word), nil
+}
+
+fn encodeRCPC(i:Instruction, features:int64) uint32, error
+{
+	if (features & FeatureRCPC) == 0
+	{
+		ret 0, instructionError("LDAPR instruction requires FeatureRCPC")
+	}
+	if i.rn != nil or i.rm != nil or i.immediate != 0 or i.condition != 0 or i.bit != 0 or i.shift != 0 or i.shiftKind != 0 or i.extension != 0
+	{
+		ret 0, instructionError("unexpected LDAPR operand")
+	}
+	if i.memory == nil or i.memory.mode != BaseOnly or i.memory.offset != 0 or !validGPR(i.memory.base, 64, true, false)
+	{
+		ret 0, instructionError("LDAPR requires a base-only [Xn|SP] address")
+	}
+	size = int64(0)
+	if i.opcode == LDAPRB
+	{
+		if !validGPR(i.rd, 32, false, true)
+		{
+			ret 0, instructionError("LDAPRB requires a 32-bit destination register")
+		}
+		size = 0
+	}
+	else if i.opcode == LDAPRH
+	{
+		if !validGPR(i.rd, 32, false, true)
+		{
+			ret 0, instructionError("LDAPRH requires a 32-bit destination register")
+		}
+		size = 1
+	}
+	else
+	{
+		if validGPR(i.rd, 32, false, true)
+		{
+			size = 2
+		}
+		else if validGPR(i.rd, 64, false, true)
+		{
+			size = 3
+		}
+		else
+		{
+			ret 0, instructionError("LDAPR requires a 32-bit or 64-bit destination register")
+		}
+	}
+	word = 0x38bfc000 | (size << 30) | (i.memory.base.number << 5) | i.rd.number
+	ret uint32(word), nil
+}
+
+fn encodeFP16(i:Instruction, features:int64) uint32, error
+{
+	if (features & FeatureFP16) == 0
+	{
+		ret 0, instructionError("FP16 instruction requires FeatureFP16")
+	}
+	if i.memory != nil or i.immediate != 0 or i.condition != 0 or i.bit != 0 or i.shift != 0 or i.shiftKind != 0 or i.extension != 0
+	{
+		ret 0, instructionError("unexpected FP16 operand")
+	}
+	if !validSIMD(i.rd) or i.rd.width != 16 or !validSIMD(i.rn) or i.rn.width != 16 or !validSIMD(i.rm) or i.rm.width != 16
+	{
+		ret 0, instructionError("FP16 arithmetic requires 16-bit H registers")
+	}
+	base = int64(0x1ee02800)
+	if i.opcode == FSUBH
+	{
+		base = 0x1ee03800
+	}
+	else if i.opcode == FMULH
+	{
+		base = 0x1ee00800
+	}
+	else if i.opcode == FDIVH
+	{
+		base = 0x1ee01800
+	}
+	word = base | (i.rm.number << 16) | (i.rn.number << 5) | i.rd.number
+	ret uint32(word), nil
+}
+
+fn encodeCortexA76(i:Instruction, features:int64) uint32, error
+{
+	if dotProdInstruction(i)
+	{
+		ret encodeDotProd(i, features)
+	}
+	if rcpcInstruction(i)
+	{
+		ret encodeRCPC(i, features)
+	}
+	ret encodeFP16(i, features)
+}
+
+fn decodeCortexA76(encoded:uint32, features:int64) Instruction, bool, error
+{
+	word = int64(encoded)
+	// SDOT / UDOT vector forms: 0 Q U 01110 10 0 Rm 100101 Rn Rd
+	if (word & 0x9fe0fc00) == 0x0e809400
+	{
+		if (features & FeatureDotProd) == 0
+		{
+			ret nil, true, instructionError("DotProd instruction requires FeatureDotProd")
+		}
+		i = new Instruction
+		i.opcode = SDOT
+		if ((word >> 29) & 1) != 0
+		{
+			i.opcode = UDOT
+		}
+		width = int64(64)
+		if ((word >> 30) & 1) != 0
+		{
+			width = 128
+		}
+		i.rd = SIMD(word & 31, width)
+		i.rn = SIMD((word >> 5) & 31, width)
+		i.rm = SIMD((word >> 16) & 31, width)
+		ret i, true, nil
+	}
+	// LDAPR / LDAPRB / LDAPRH: size 111000 10 1 11111 1100 00 Rn Rt
+	if (word & 0x3ffffc00) == 0x38bfc000
+	{
+		if (features & FeatureRCPC) == 0
+		{
+			ret nil, true, instructionError("LDAPR instruction requires FeatureRCPC")
+		}
+		size = (word >> 30) & 3
+		i = new Instruction
+		width = int64(32)
+		if size == 0
+		{
+			i.opcode = LDAPRB
+		}
+		else if size == 1
+		{
+			i.opcode = LDAPRH
+		}
+		else if size == 2
+		{
+			i.opcode = LDAPR
+		}
+		else
+		{
+			i.opcode = LDAPR
+			width = 64
+		}
+		i.rd = decodedGPR(word & 31, width, false)
+		i.memory = new MemoryOperand(decodedGPR((word >> 5) & 31, 64, true), BaseOnly, 0)
+		ret i, true, nil
+	}
+	// Scalar FP16 FADD / FSUB / FMUL / FDIV: 000 11110 11 1 Rm 00 op 10 Rn Rd
+	if (word & 0xffe0cc00) == 0x1ee00800
+	{
+		op = (word >> 12) & 3
+		if (features & FeatureFP16) == 0
+		{
+			ret nil, true, instructionError("FP16 instruction requires FeatureFP16")
+		}
+		i = new Instruction
+		match op
+		{
+			case 0: i.opcode = FMULH
+			case 1: i.opcode = FDIVH
+			case 2: i.opcode = FADDH
+			case 3: i.opcode = FSUBH
+		}
+		i.rd = SIMD(word & 31, 16)
+		i.rn = SIMD((word >> 5) & 31, 16)
+		i.rm = SIMD((word >> 16) & 31, 16)
+		ret i, true, nil
+	}
+	ret nil, false, nil
+}
+
+fn formatCortexA76(i:Instruction) string
+{
+	if dotProdInstruction(i)
+	{
+		name = "sdot"
+		if i.opcode == UDOT
+		{
+			name = "udot"
+		}
+		dstArr = ".2s"
+		srcArr = ".8b"
+		if i.rd.width == 128
+		{
+			dstArr = ".4s"
+			srcArr = ".16b"
+		}
+		ret name + " v" + i.rd.number.str() + dstArr + ", v" + i.rn.number.str() + srcArr + ", v" + i.rm.number.str() + srcArr
+	}
+	if rcpcInstruction(i)
+	{
+		name = "ldapr"
+		if i.opcode == LDAPRB
+		{
+			name = "ldaprb"
+		}
+		else if i.opcode == LDAPRH
+		{
+			name = "ldaprh"
+		}
+		ret name + " " + registerName(i.rd) + ", [" + registerName(i.memory.base) + "]"
+	}
+	name = "fadd"
+	if i.opcode == FSUBH
+	{
+		name = "fsub"
+	}
+	else if i.opcode == FMULH
+	{
+		name = "fmul"
+	}
+	else if i.opcode == FDIVH
+	{
+		name = "fdiv"
+	}
+	ret name + " h" + i.rd.number.str() + ", h" + i.rn.number.str() + ", h" + i.rm.number.str()
+}
