@@ -392,4 +392,8 @@ if "$mob" --emit-asm --syntax intel "$dir/macho_amd64_addends.1.o" >/dev/null 2>
 fi
 echo "PASS: negative mob --emit-asm --syntax intel rejected"
 
+"$mob" -E "$dir/macho_amd64_addends.1.o" >"$dir/macho_amd64_addends.short.s"
+cmp "$dir/macho_amd64_addends.rt.s" "$dir/macho_amd64_addends.short.s"
+echo "PASS: mob -E short flag matches --emit-asm"
+
 echo "ALL ROUND-TRIP AND PROFILE GUARDRAIL TESTS PASSED"
