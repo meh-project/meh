@@ -135,7 +135,7 @@ done <<'CASES'
 CASES
 printf 'PASS native hosted plan provider selection and conflicting runtime policy\n'
 cat > "$work/control/main.meh" <<'MEH'
-@inc benchmark
+@inc test/benchmark
 
 fn main() int
 {

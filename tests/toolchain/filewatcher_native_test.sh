@@ -6,15 +6,18 @@ compiler=${1:-${MEH:-$root/mehc/mehc}}
 case $(uname -s) in Darwin|FreeBSD|NetBSD|OpenBSD) ;; *) echo 'filewatcher vnode fixture requires a kqueue host'; exit 0 ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/meh-filewatcher-native.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-mkdir "$work/stdlib" "$work/stdlib/filewatcher"
+mkdir -p "$work/stdlib/fs/watcher"
 for entry in "$root"/stdlib/*; do
-	[ "$(basename "$entry")" = filewatcher ] || ln -s "$entry" "$work/stdlib/"
+	[ "$(basename "$entry")" = fs ] || ln -s "$entry" "$work/stdlib/"
 done
-cp "$root"/stdlib/filewatcher/*.meh "$work/stdlib/filewatcher/"
-cp "$root/tests/toolchain/fixtures/filewatcher/native.meh" "$work/stdlib/filewatcher/native_fixture.meh"
-cp "$root/tests/toolchain/fixtures/filewatcher/inotify.meh" "$work/stdlib/filewatcher/inotify_fixture.meh"
+for entry in "$root"/stdlib/fs/*; do
+	[ "$(basename "$entry")" = watcher ] || ln -s "$entry" "$work/stdlib/fs/"
+done
+cp "$root"/stdlib/fs/watcher/*.meh "$work/stdlib/fs/watcher/"
+cp "$root/tests/toolchain/fixtures/filewatcher/native.meh" "$work/stdlib/fs/watcher/native_fixture.meh"
+cp "$root/tests/toolchain/fixtures/filewatcher/inotify.meh" "$work/stdlib/fs/watcher/inotify_fixture.meh"
 cp "$root/tests/toolchain/fixtures/filewatcher/main.meh" "$work/main.meh"
-ruby - "$work/stdlib/filewatcher" <<'RUBY'
+ruby - "$work/stdlib/fs/watcher" <<'RUBY'
 base = ARGV.fetch(0)
 p = base + '/kqueue.meh'
 s = File.read(p).sub('fn fwOpenVnode(', 'fn fwFixtureRealOpen(')

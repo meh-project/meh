@@ -11,7 +11,7 @@ cleanup() { status=$?; if [ "$status" = 0 ]; then rm -rf "$tmp"; else printf 'Re
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 cp -R "$stdlib" "$tmp/stdlib"
-cp "$root/stdlib/resolver/resolver.meh" "$tmp/stdlib/resolver/resolver.meh"
+cp "$root/stdlib/net/resolver/resolver.meh" "$tmp/stdlib/net/resolver/resolver.meh"
 cp "$root/tests/toolchain/resolver_wire.meh" "$tmp/wire.meh"
 cp "$root/tests/toolchain/fixtures/resolver_callers.meh" "$tmp/main.meh"
 export MEH_CACHE_DIR="$tmp/cache"
@@ -31,9 +31,9 @@ sed -e '/^fn /!s/resolverNumeric(/resolverCallerNumeric(/g' \
 	-e 's/socket.OpenDatagram(/resolverCallerOpenDatagram(/g' \
 	-e '/^fn /!s/dnsQueryTCP(/resolverCallerTCP(/g' \
 	-e '/^fn /!s/dnsQuery(/resolverCallerDNSQuery(/g' \
-	"$tmp/stdlib/resolver/resolver.meh" > "$tmp/resolver.meh"
-mv "$tmp/resolver.meh" "$tmp/stdlib/resolver/resolver.meh"
-cp "$root/tests/toolchain/fixtures/resolver_callers_probe.meh" "$tmp/stdlib/resolver/"
+	"$tmp/stdlib/net/resolver/resolver.meh" > "$tmp/resolver.meh"
+mv "$tmp/resolver.meh" "$tmp/stdlib/net/resolver/resolver.meh"
+cp "$root/tests/toolchain/fixtures/resolver_callers_probe.meh" "$tmp/stdlib/net/resolver/"
 for backend in native llvm; do
 	selection=; if [ "$backend" = llvm ]; then selection=llvm; fi
 	if ! MEH_BACKEND="$selection" "$timeout" -k 5 90 "$compiler" build "$tmp/main.meh" --stdlib "$tmp/stdlib" --runtime full --static-runtime --static-stdlib --workers 2 --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi

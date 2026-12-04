@@ -21,7 +21,7 @@ for args in '--seed 1' '--replay 48271'; do
 done
 mkdir "$work/bench"
 cat > "$work/bench/bench.meh" <<'MEH'
-@inc benchmark
+@inc test/benchmark
 fn benchCalls(b:benchmark.Bench) { println("sample") }
 MEH
 "$compiler" bench --static --stdlib "$root/stdlib" --count 8 --observations "$work/samples" "$work/bench"

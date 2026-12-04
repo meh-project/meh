@@ -25,7 +25,7 @@ fn testFresh(t:test.Tester) { t.expect(t.checks == 0, "fresh"); Calls += 1; prin
 fn testFailure(t:test.Tester) { t.expect(false, "one"); t.expect(false, "two") }
 MEH
 cat > "$tmp/bench.meh" <<'MEH'
-@inc benchmark
+@inc test/benchmark
 fn benchCount(b:benchmark.Bench) { println("BENCH_RUN") }
 MEH
 cat > "$tmp/direct.meh" <<'MEH'

@@ -14,7 +14,7 @@ cp "$root/tests/toolchain/randpkg.meh" "$tmp/unit/"
 cp "$root/tests/toolchain/fixtures/rand_boundaries_unit.meh" "$tmp/unit/main.meh"
 # Exercise the production rejection loop with a finite deterministic entropy
 # sequence; exhaustion fails immediately instead of treating a timeout as success.
-sed -n '/^fn Intn(/,/^}/p' "$stdlib/rand/rand.meh" | \
+sed -n '/^fn Intn(/,/^}/p' "$stdlib/math/rand/rand.meh" | \
 	sed 's/fn Intn(n:int64)/fn sampledIntn(n:int64, source:Entropy)/; s/Uint64()/source.Next()/' > "$tmp/unit/sampled.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
