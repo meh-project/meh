@@ -4,11 +4,11 @@ seen = {}
 cases.each do |name|
 	functions = case name
 	when 'quick_match'
-		[['deflate/deflate.meh', 'QuickMatch', 'sampler0']]
+		[['compress/deflate/deflate.meh', 'QuickMatch', 'sampler0']]
 	when 'match_length'
-		[['deflate/match.meh', 'MatchLenRaw', 'matchLength0']]
+		[['compress/deflate/match.meh', 'MatchLenRaw', 'matchLength0']]
 	when 'match_insert'
-		%w[MatchHashShort MatchHashLong MatchInsert MatchInsertRange].map { |fn| ['deflate/tokens.meh', fn, fn] }
+		%w[MatchHashShort MatchHashLong MatchInsert MatchInsertRange].map { |fn| ['compress/deflate/tokens.meh', fn, fn] }
 	else
 		[]
 	end

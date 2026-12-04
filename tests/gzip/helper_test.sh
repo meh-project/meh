@@ -26,7 +26,7 @@ case $group in
 		for name in "${cases[@]}"; do
 			case $name in
 				inflate_copy)
-					cat > "$stdlib/deflate/copy_probe.meh" <<'MEH'
+					cat > "$stdlib/compress/deflate/copy_probe.meh" <<'MEH'
 @mod deflate
 
 fn InflateCopyProbe(items:uint64, start:int64, length:int64, distance:int64)
@@ -36,7 +36,7 @@ fn InflateCopyProbe(items:uint64, start:int64, length:int64, distance:int64)
 MEH
 					;;
 				stream_short_copy)
-					cat > "$stdlib/deflate/short_copy_probe.meh" <<'MEH'
+					cat > "$stdlib/compress/deflate/short_copy_probe.meh" <<'MEH'
 @mod deflate
 
 fn StreamShortCopyProbe(window:uint64, dst:uint64, start:int64, amount:int64, distance:int64)

@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # Instrument only explicit raw-buffer ownership in copies of the real helpers.
-ruby - "$root/stdlib/deflate/match.meh" "$root/stdlib/deflate/match.meh" > "$tmp/main.meh" <<'RUBY'
+ruby - "$root/stdlib/compress/deflate/match.meh" "$root/stdlib/compress/deflate/match.meh" > "$tmp/main.meh" <<'RUBY'
 ARGV.each_with_index do |path, index|
   name = 'BitWriter'
   source = File.read(path)[/^class #{name}\n\{.*?^\}/m] or abort "missing #{name}"

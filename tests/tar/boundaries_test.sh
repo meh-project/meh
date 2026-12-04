@@ -14,9 +14,9 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/stdlib"
 for module in "$root/stdlib"/*; do
 	name=${module##*/}
-	case "$name" in tar) cp -R "$module" "$tmp/stdlib/tar" ;; *) ln -s "$module" "$tmp/stdlib/$name" ;; esac
+	case "$name" in archive) cp -R "$module" "$tmp/stdlib/archive" ;; *) ln -s "$module" "$tmp/stdlib/$name" ;; esac
 done
-sed 's/tarMaxEntries:int64 = 100000/tarMaxEntries:int64 = 3/' "$root/stdlib/tar/tar.meh" > "$tmp/stdlib/tar/tar.meh"
+sed 's/tarMaxEntries:int64 = 100000/tarMaxEntries:int64 = 3/' "$root/stdlib/archive/tar/tar.meh" > "$tmp/stdlib/archive/tar/tar.meh"
 for backend in native llvm; do
 	mkdir "$tmp/$backend"
 	go run "$root/tests/tar/boundaries_reference.go" generate "$tmp/$backend"

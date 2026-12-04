@@ -14,10 +14,10 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/stdlib"
 for module in "$root/stdlib"/*; do
 	name=${module##*/}
-	case "$name" in gzip|deflate) cp -R "$module" "$tmp/stdlib/$name" ;; *) ln -s "$module" "$tmp/stdlib/$name" ;; esac
+	case "$name" in compress) cp -R "$module" "$tmp/stdlib/$name" ;; *) ln -s "$module" "$tmp/stdlib/$name" ;; esac
 done
 # Expose existing private limit helpers only in this isolated test overlay.
-cat > "$tmp/stdlib/deflate/boundary_probe.meh" <<'MEH'
+cat > "$tmp/stdlib/compress/deflate/boundary_probe.meh" <<'MEH'
 @mod deflate
 fn AuditGunzipLimit(data:[]byte, limit:int64) []byte, error
 {
@@ -42,7 +42,7 @@ fn AuditReaderReset(failed:io.Reader, source:io.Reader) bool
 	ret reader.Bits(8) == 97 and reader.Error() == nil
 }
 MEH
-cat > "$tmp/stdlib/gzip/boundary_probe.meh" <<'MEH'
+cat > "$tmp/stdlib/compress/gzip/boundary_probe.meh" <<'MEH'
 @mod gzip
 fn AuditGunzipLimit(data:[]byte, limit:int64) []byte, error
 {
