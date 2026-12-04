@@ -279,4 +279,46 @@ diff -u "$dir/ennui_pooka.data1.hex" "$dir/ennui_pooka.data2.hex"
 diff -u "$dir/ennui_pooka.data1.rel" "$dir/ennui_pooka.data2.rel"
 echo "PASS: ennui/arm64 POOKA container and data relocation parity"
 
+# 11. AMD64 x86-64-v2 (CRC32 + POPCNT) and x86-64-v3 (TZCNT + LZCNT + CRC32)
+cat > "$dir/amd64_v3_elf.s" <<'EOF'
+.text
+.globl v3_bits
+v3_bits:
+	popcntq %rdi, %rax
+	crc32l %esi, %eax
+	crc32q %rdi, %r8
+	tzcntl %esi, %eax
+	tzcntq %rdi, %r8
+	lzcntl %esi, %eax
+	lzcntq %r9, %rax
+	retq
+EOF
+roundtrip_case "amd64_v3_elf" "linux/amd64" "x86-64-v3" "$dir/amd64_v3_elf.s" ".text"
+
+for bad_v2 in "tzcntq %rdi, %rax" "lzcntq %rdi, %rax"; do
+	cat > "$dir/neg_v2.s" <<EOF
+.text
+neg_v2:
+	$bad_v2
+	retq
+EOF
+	if "$mas" -T linux/amd64 --cpu x86-64-v2 -o "$dir/neg_v2.o" "$dir/neg_v2.s" 2>/dev/null; then
+		echo "FAIL: amd64 --cpu x86-64-v2 accepted '$bad_v2'" >&2
+		exit 1
+	fi
+	echo "PASS: negative amd64 --cpu x86-64-v2 rejects '$bad_v2'"
+done
+
+cat > "$dir/neg_crc32.s" <<'EOF'
+.text
+neg_crc32:
+	crc32q %rdi, %rax
+	retq
+EOF
+if "$mas" -T linux/amd64 --cpu x86-64 -o "$dir/neg_crc32.o" "$dir/neg_crc32.s" 2>/dev/null; then
+	echo "FAIL: amd64 --cpu x86-64 accepted crc32q" >&2
+	exit 1
+fi
+echo "PASS: negative amd64 --cpu x86-64 rejects crc32q"
+
 echo "ALL ROUND-TRIP AND PROFILE GUARDRAIL TESTS PASSED"
