@@ -15,5 +15,6 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/meh-release-gate.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 "${MEHC:-mehc}" build "$root/mehc" --static-runtime --static-stdlib --stdlib "$root/stdlib" --force -o "$work/builder"
+"$root/scripts/check-cross-targets.sh" --check-docs "$work/builder"
 "$root/scripts/release-acceptance.sh" "$work/builder"
 "$root/publish" --check "$tag"
