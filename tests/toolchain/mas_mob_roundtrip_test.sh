@@ -245,4 +245,38 @@ if "$mas" -T linux/arm64 --cpu cortex-a76 -o "$dir/neg_sve.o" "$dir/neg_post_v82
 fi
 echo "PASS: negative cortex-a76 rejects +sve"
 
+# 10. Ennui ARM64 POOKA direct emission + round-trip
+cat > "$dir/ennui_pooka.s" <<'EOF'
+.text
+.globl ennui_entry
+ennui_entry:
+	adrp x0, ennui_table
+	add x0, x0, :lo12:ennui_table
+	sdot v0.4s, v1.16b, v2.16b
+	ldapr x1, [x0]
+	bl ennui_helper
+	ret
+.data
+.p2align 3
+.globl ennui_table
+ennui_table:
+	.quad ennui_entry
+	.byte 0xde, 0xad, 0xbe, 0xef
+.bss
+.p2align 3
+.globl ennui_scratch
+ennui_scratch:
+	.zero 32
+EOF
+roundtrip_case "ennui_pooka" "ennui/arm64" "cortex-a76" "$dir/ennui_pooka.s" ".text"
+# Verify direct POOKA container format (no ELF wrapper) and data relocation parity.
+"$mob" "$dir/ennui_pooka.1.o" | grep -q "^POOK version "
+"$mob" --hex --section .data "$dir/ennui_pooka.1.o" > "$dir/ennui_pooka.data1.hex"
+"$mob" --hex --section .data "$dir/ennui_pooka.2.o" > "$dir/ennui_pooka.data2.hex"
+diff -u "$dir/ennui_pooka.data1.hex" "$dir/ennui_pooka.data2.hex"
+"$mob" --relocs --section .data "$dir/ennui_pooka.1.o" > "$dir/ennui_pooka.data1.rel"
+"$mob" --relocs --section .data "$dir/ennui_pooka.2.o" > "$dir/ennui_pooka.data2.rel"
+diff -u "$dir/ennui_pooka.data1.rel" "$dir/ennui_pooka.data2.rel"
+echo "PASS: ennui/arm64 POOKA container and data relocation parity"
+
 echo "ALL ROUND-TRIP AND PROFILE GUARDRAIL TESTS PASSED"
