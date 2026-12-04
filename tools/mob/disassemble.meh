@@ -1,0 +1,749 @@
+@mod mob
+@inc amd64
+@inc arm64
+@inc os
+@inc strings
+
+fn isMetadataSection(view:ObjectView, sec:ViewSection) bool
+{
+	if len(sec.name) == 0
+	{
+		ret true
+	}
+	if strings.HasPrefix(sec.name, ".rela.") or strings.HasPrefix(sec.name, ".rel.")
+	{
+		ret true
+	}
+	match sec.name
+	{
+		case ".symtab", ".strtab", ".shstrtab", ".eh_frame", ".note.GNU-stack", ".comment", "__compact_unwind", "__eh_frame": ret true
+		default: ret false
+	}
+}
+
+fn log2Align(alignment:int64) int64
+{
+	if alignment <= 1
+	{
+		ret 0
+	}
+	exp = int64(0)
+	v = int64(1)
+	for v < alignment and exp < 16
+	{
+		v = v << 1
+		exp += 1
+	}
+	ret exp
+}
+
+fn relocAt(relocs:[]ViewRelocation, secIndex:int64, start:int64, end:int64) ViewRelocation
+{
+	for r = relocs
+	{
+		if r.section == secIndex and int64(r.offset) >= start and int64(r.offset) < end
+		{
+			ret r
+		}
+	}
+	ret nil
+}
+
+fn labelPrefix(view:ObjectView) string
+{
+	if view.format == "Mach-O"
+	{
+		ret "Lmob_"
+	}
+	ret ".Lmob_"
+}
+
+fn syntheticLabel(view:ObjectView, secIndex:int64, offset:int64) string
+{
+	ret labelPrefix(view) + secIndex.str() + "_" + formatHexU64(uint64(offset), 4)
+}
+
+fn isMappingSymbol(name:string) bool
+{
+	if name == "$x" or name == "$d" or name == "$a" or name == "$t"
+	{
+		ret true
+	}
+	ret strings.HasPrefix(name, "$x.") or strings.HasPrefix(name, "$d.")
+}
+
+fn symbolAtOffset(view:ObjectView, secIndex:int64, offset:int64) string
+{
+	for sym = view.symbols
+	{
+		if sym.defined and sym.section == secIndex and int64(sym.value) == offset and len(sym.name) > 0 and !isMappingSymbol(sym.name)
+		{
+			ret sym.name
+		}
+	}
+	ret ""
+}
+
+fn relocExpr(sym:string, addend:int64, includeAddend:bool) string
+{
+	if !includeAddend or addend == 0
+	{
+		ret sym
+	}
+	if addend > 0
+	{
+		ret sym + "+" + addend.str()
+	}
+	ret sym + addend.str()
+}
+
+fn resolveArm64Format(view:ObjectView, sec:ViewSection, offset:int64, inst:arm64.Instruction, formatted:string, targets:map[int64]string, rel:ViewRelocation) string
+{
+	apple = view.format == "Mach-O"
+	if rel != nil and len(rel.symbol) > 0
+	{
+		expr = relocExpr(rel.symbol, rel.addend, rel.hasAddend)
+		if inst.opcode == arm64.B or inst.opcode == arm64.BL
+		{
+			op = "b"
+			if inst.opcode == arm64.BL
+			{
+				op = "bl"
+			}
+			ret op + " " + expr
+		}
+		if inst.opcode == arm64.ADRP
+		{
+			comma = strings.IndexOf(formatted, ", ")
+			if comma > 0
+			{
+				head = strings.Substring(formatted, 0, comma + 2)
+				if apple
+				{
+					if rel.typeName == "ARM64_RELOC_GOT_LOAD_PAGE21"
+					{
+						ret head + expr + "@GOTPAGE"
+					}
+					ret head + expr + "@PAGE"
+				}
+				if rel.typeName == "R_AARCH64_ADR_GOT_PAGE"
+				{
+					ret head + ":got:" + expr
+				}
+				ret head + expr
+			}
+		}
+		if inst.opcode == arm64.ADDImm
+		{
+			hash = strings.IndexOf(formatted, "#")
+			if hash > 0
+			{
+				head = strings.Substring(formatted, 0, hash)
+				if apple
+				{
+					if rel.typeName == "ARM64_RELOC_GOT_LOAD_PAGEOFF12"
+					{
+						ret head + expr + "@GOTPAGEOFF"
+					}
+					ret head + expr + "@PAGEOFF"
+				}
+				if rel.typeName == "R_AARCH64_LD64_GOT_LO12_NC"
+				{
+					ret head + ":got_lo12:" + expr
+				}
+				ret head + ":lo12:" + expr
+			}
+		}
+		if strings.Contains(formatted, "]")
+		{
+			bracket = strings.IndexOf(formatted, "[")
+			if bracket > 0
+			{
+				comma = strings.IndexOf(strings.Substring(formatted, bracket, len(formatted) - bracket), ",")
+				if comma > 0
+				{
+					basePart = strings.Substring(formatted, 0, bracket + comma + 1)
+					if apple
+					{
+						if rel.typeName == "ARM64_RELOC_GOT_LOAD_PAGEOFF12"
+						{
+							ret basePart + " " + expr + "@GOTPAGEOFF]"
+						}
+						ret basePart + " " + expr + "@PAGEOFF]"
+					}
+					if rel.typeName == "R_AARCH64_LD64_GOT_LO12_NC"
+					{
+						ret basePart + " :got_lo12:" + expr + "]"
+					}
+					ret basePart + " :lo12:" + expr + "]"
+				}
+				closeBracket = strings.IndexOf(formatted, "]")
+				if closeBracket > bracket
+				{
+					basePart = strings.Substring(formatted, 0, closeBracket)
+					if apple
+					{
+						if rel.typeName == "ARM64_RELOC_GOT_LOAD_PAGEOFF12"
+						{
+							ret basePart + ", " + expr + "@GOTPAGEOFF]"
+						}
+						ret basePart + ", " + expr + "@PAGEOFF]"
+					}
+					if rel.typeName == "R_AARCH64_LD64_GOT_LO12_NC"
+					{
+						ret basePart + ", :got_lo12:" + expr + "]"
+					}
+					ret basePart + ", :lo12:" + expr + "]"
+				}
+			}
+		}
+		if inst.opcode == arm64.ADR
+		{
+			comma = strings.IndexOf(formatted, ", ")
+			if comma > 0
+			{
+				ret strings.Substring(formatted, 0, comma + 2) + expr
+			}
+		}
+	}
+	if inst.opcode == arm64.B or inst.opcode == arm64.BL or inst.opcode == arm64.BCond or inst.opcode == arm64.CBZ or inst.opcode == arm64.CBNZ or inst.opcode == arm64.TBZ or inst.opcode == arm64.TBNZ or inst.opcode == arm64.ADR
+	{
+		target = offset + inst.immediate
+		lbl = targets[target]
+		if len(lbl) > 0
+		{
+			hash = strings.IndexOf(formatted, "#")
+			// For TBZ/TBNZ there are two '#' characters (#bit, #imm); replace the last one.
+			if inst.opcode == arm64.TBZ or inst.opcode == arm64.TBNZ
+			{
+				for idx = len(formatted) - 1; idx >= 0; idx -= 1
+				{
+					if formatted[idx] == 35
+					{
+						hash = idx
+						break
+					}
+				}
+			}
+			if hash > 0
+			{
+				ret strings.Substring(formatted, 0, hash) + lbl
+			}
+		}
+	}
+	ret formatted
+}
+
+fn resolveAmd64Format(view:ObjectView, sec:ViewSection, offset:int64, size:int64, inst:amd64.Instruction, formatted:string, targets:map[int64]string, rel:ViewRelocation, att:bool) string
+{
+	if rel != nil and len(rel.symbol) > 0
+	{
+		// ELF PC32/PLT32 relocations carry addend -4 for the 4-byte displacement field.
+		effectiveAddend = rel.addend
+		if view.format == "ELF" and rel.pcRelative and rel.hasAddend
+		{
+			effectiveAddend = rel.addend + ((offset + size) - int64(rel.offset))
+		}
+		expr = relocExpr(rel.symbol, effectiveAddend, effectiveAddend != 0)
+		if inst.opcode == amd64.CALL or inst.opcode == amd64.JMP or inst.opcode == amd64.Jcc
+		{
+			space = strings.IndexOf(formatted, " ")
+			if space > 0
+			{
+				ret strings.Substring(formatted, 0, space + 1) + expr
+			}
+		}
+		if inst.memory != nil and inst.memory.mode == amd64.RIPRelative and att
+		{
+			ripIdx = strings.IndexOf(formatted, "(%rip)")
+			if ripIdx >= 0
+			{
+				// Find start of displacement token before "(%rip)".
+				tokenStart = ripIdx
+				for tokenStart > 0 and formatted[tokenStart - 1] != 32 and formatted[tokenStart - 1] != 44
+				{
+					tokenStart -= 1
+				}
+				ret strings.Substring(formatted, 0, tokenStart) + expr + "(%rip)" + strings.Substring(formatted, ripIdx + 6, len(formatted) - (ripIdx + 6))
+			}
+		}
+	}
+	if inst.opcode == amd64.CALL or inst.opcode == amd64.JMP or inst.opcode == amd64.Jcc
+	{
+		target = offset + size + inst.immediate
+		lbl = targets[target]
+		if len(lbl) > 0 and att
+		{
+			space = strings.IndexOf(formatted, " ")
+			if space > 0
+			{
+				ret strings.Substring(formatted, 0, space + 1) + lbl
+			}
+		}
+	}
+	ret formatted
+}
+
+fn collectSectionTargets(view:ObjectView, sec:ViewSection, features:int64) map[int64]string
+{
+	targets = new(map[int64]string)
+	for sym = view.symbols
+	{
+		if sym.defined and sym.section == sec.index and len(sym.name) > 0 and !isMappingSymbol(sym.name)
+		{
+			off = int64(sym.value)
+			if len(targets[off]) == 0
+			{
+				targets[off] = sym.name
+			}
+		}
+	}
+	data = sec.data
+	if view.arch == "arm64"
+	{
+		for off = int64(0); (off + 4) <= len(data); off += 4
+		{
+			if relocAt(view.relocations, sec.index, off, off + 4) != nil
+			{
+				continue
+			}
+			word = uint32(data[off]) | (uint32(data[off + 1]) << 8) | (uint32(data[off + 2]) << 16) | (uint32(data[off + 3]) << 24)
+			inst, err = arm64.DecodeWithFeatures(word, features)
+			if err != nil
+			{
+				continue
+			}
+			if inst.opcode == arm64.B or inst.opcode == arm64.BL or inst.opcode == arm64.BCond or inst.opcode == arm64.CBZ or inst.opcode == arm64.CBNZ or inst.opcode == arm64.TBZ or inst.opcode == arm64.TBNZ or inst.opcode == arm64.ADR
+			{
+				target = off + inst.immediate
+				if target >= 0 and target <= len(data) and len(targets[target]) == 0
+				{
+					targets[target] = syntheticLabel(view, sec.index, target)
+				}
+			}
+		}
+	}
+	else if view.arch == "amd64"
+	{
+		off = int64(0)
+		for off < len(data)
+		{
+			inst, consumed, err = amd64.DecodeWithFeatures(data[off:len(data)], features)
+			if err != nil or consumed <= 0
+			{
+				off += 1
+				continue
+			}
+			if relocAt(view.relocations, sec.index, off, off + consumed) == nil
+			{
+				if inst.opcode == amd64.CALL or inst.opcode == amd64.JMP or inst.opcode == amd64.Jcc
+				{
+					target = off + consumed + inst.immediate
+					if target >= 0 and target <= len(data) and len(targets[target]) == 0
+					{
+						targets[target] = syntheticLabel(view, sec.index, target)
+					}
+				}
+			}
+			off += consumed
+		}
+	}
+	ret targets
+}
+
+fn emitSectionDirective(view:ObjectView, sec:ViewSection) string
+{
+	if view.format == "Mach-O"
+	{
+		if sec.segment == "__TEXT" and sec.name == "__text"
+		{
+			ret ".section __TEXT,__text,regular,pure_instructions"
+		}
+		if sec.zeroFill
+		{
+			ret ".section " + sec.segment + "," + sec.name + ",zerofill"
+		}
+		ret ".section " + sec.segment + "," + sec.name + ",regular"
+	}
+	if sec.name == ".text"
+	{
+		ret ".text"
+	}
+	if sec.name == ".data"
+	{
+		ret ".data"
+	}
+	if sec.name == ".bss"
+	{
+		ret ".bss"
+	}
+	if sec.name == ".rodata"
+	{
+		ret ".section .rodata"
+	}
+	flags = "a"
+	if sec.writable
+	{
+		flags += "w"
+	}
+	if sec.executable
+	{
+		flags += "x"
+	}
+	kind = "@progbits"
+	if sec.zeroFill
+	{
+		kind = "@nobits"
+	}
+	ret ".section " + sec.name + ",\"" + flags + "\"," + kind
+}
+
+fn emitLabelsAt(view:ObjectView, secIndex:int64, offset:int64, targets:map[int64]string, emitAsm:bool) error
+{
+	emitted = false
+	for sym = view.symbols
+	{
+		if sym.defined and sym.section == secIndex and int64(sym.value) == offset and len(sym.name) > 0 and !isMappingSymbol(sym.name)
+		{
+			if emitAsm and sym.external
+			{
+				e = os.WriteAllStr(os.StdoutFd(), ".globl " + sym.name + "\n")
+				if e != nil
+				{
+					ret e
+				}
+			}
+			e = os.WriteAllStr(os.StdoutFd(), sym.name + ":\n")
+			if e != nil
+			{
+				ret e
+			}
+			emitted = true
+		}
+	}
+	if !emitted
+	{
+		lbl = targets[offset]
+		if len(lbl) > 0
+		{
+			ret os.WriteAllStr(os.StdoutFd(), lbl + ":\n")
+		}
+	}
+	ret nil
+}
+
+fn emitDataSectionAsm(view:ObjectView, sec:ViewSection) error
+{
+	e = os.WriteAllStr(os.StdoutFd(), emitSectionDirective(view, sec) + "\n")
+	if e != nil
+	{
+		ret e
+	}
+	alignExp = log2Align(sec.alignment)
+	if alignExp > 0
+	{
+		e = os.WriteAllStr(os.StdoutFd(), ".p2align " + alignExp.str() + "\n")
+		if e != nil
+		{
+			ret e
+		}
+	}
+	emptyTargets = new(map[int64]string)
+	if sec.zeroFill
+	{
+		e = emitLabelsAt(view, sec.index, 0, emptyTargets, true)
+		if e != nil
+		{
+			ret e
+		}
+		if sec.size > 0
+		{
+			ret os.WriteAllStr(os.StdoutFd(), "\t.zero " + sec.size.str() + "\n")
+		}
+		ret nil
+	}
+	data = sec.data
+	off = int64(0)
+	for off < len(data)
+	{
+		e = emitLabelsAt(view, sec.index, off, emptyTargets, true)
+		if e != nil
+		{
+			ret e
+		}
+		rel = relocAt(view.relocations, sec.index, off, off + 1)
+		if rel != nil and (off + 8) <= len(data) and (rel.typeName == "R_AARCH64_ABS64" or rel.typeName == "R_X86_64_64" or rel.typeName == "ARM64_RELOC_UNSIGNED" or rel.typeName == "X86_64_RELOC_UNSIGNED" or rel.typeName == "IMAGE_REL_AMD64_ADDR64" or rel.typeName == "POOKA_ABS64")
+		{
+			expr = relocExpr(rel.symbol, rel.addend, rel.hasAddend)
+			e = os.WriteAllStr(os.StdoutFd(), "\t.quad " + expr + "\n")
+			if e != nil
+			{
+				ret e
+			}
+			off += 8
+			continue
+		}
+		// Emit raw bytes up to the next label or relocation boundary.
+		line = "\t.byte "
+		count = int64(0)
+		for off < len(data) and count < 16
+		{
+			if count > 0
+			{
+				if len(symbolAtOffset(view, sec.index, off)) > 0 or relocAt(view.relocations, sec.index, off, off + 1) != nil
+				{
+					break
+				}
+				line += ", "
+			}
+			line += "0x" + formatHexU64(uint64(data[off]), 2)
+			off += 1
+			count += 1
+		}
+		e = os.WriteAllStr(os.StdoutFd(), line + "\n")
+		if e != nil
+		{
+			ret e
+		}
+	}
+	ret nil
+}
+
+fn disassembleSection(view:ObjectView, sec:ViewSection, features:int64, att:bool, emitAsm:bool) error
+{
+	targets = collectSectionTargets(view, sec, features)
+	if emitAsm
+	{
+		e = os.WriteAllStr(os.StdoutFd(), emitSectionDirective(view, sec) + "\n")
+		if e != nil
+		{
+			ret e
+		}
+		alignExp = log2Align(sec.alignment)
+		if alignExp > 0
+		{
+			e = os.WriteAllStr(os.StdoutFd(), ".p2align " + alignExp.str() + "\n")
+			if e != nil
+			{
+				ret e
+			}
+		}
+	}
+	else
+	{
+		e = os.WriteAllStr(os.StdoutFd(), "Disassembly of section " + sectionLabel(sec) + " (" + view.arch + "):\n")
+		if e != nil
+		{
+			ret e
+		}
+	}
+	data = sec.data
+	if view.arch == "arm64"
+	{
+		for off = int64(0); (off + 4) <= len(data); off += 4
+		{
+			e = emitLabelsAt(view, sec.index, off, targets, emitAsm)
+			if e != nil
+			{
+				ret e
+			}
+			word = uint32(data[off]) | (uint32(data[off + 1]) << 8) | (uint32(data[off + 2]) << 16) | (uint32(data[off + 3]) << 24)
+			rel = relocAt(view.relocations, sec.index, off, off + 4)
+			inst, err = arm64.DecodeWithFeatures(word, features)
+			text = ""
+			if err == nil
+			{
+				fmtText, fmtErr = arm64.FormatWithFeatures(inst, features)
+				if fmtErr == nil
+				{
+					text = resolveArm64Format(view, sec, off, inst, fmtText, targets, rel)
+				}
+			}
+			if len(text) == 0
+			{
+				text = ".inst 0x" + formatHexU64(uint64(word), 8)
+			}
+			if emitAsm
+			{
+				e = os.WriteAllStr(os.StdoutFd(), "\t" + text + "\n")
+			}
+			else
+			{
+				row = "  " + formatHexU64(uint64(off), 8) + ":  " + formatHexU64(uint64(word), 8) + "  " + text
+				if rel != nil
+				{
+					row += "  ; " + rel.typeName + " " + rel.symbol
+				}
+				e = os.WriteAllStr(os.StdoutFd(), row + "\n")
+			}
+			if e != nil
+			{
+				ret e
+			}
+		}
+		if len(targets[len(data)]) > 0
+		{
+			ret emitLabelsAt(view, sec.index, len(data), targets, emitAsm)
+		}
+		ret nil
+	}
+	if view.arch == "amd64"
+	{
+		off = int64(0)
+		for off < len(data)
+		{
+			e = emitLabelsAt(view, sec.index, off, targets, emitAsm)
+			if e != nil
+			{
+				ret e
+			}
+			inst, consumed, err = amd64.DecodeWithFeatures(data[off:len(data)], features)
+			text = ""
+			if err == nil and consumed > 0
+			{
+				rel = relocAt(view.relocations, sec.index, off, off + consumed)
+				fmtText = ""
+				fmtErr:error = nil
+				if att
+				{
+					fmtText, fmtErr = amd64.FormatATTWithFeatures(inst, features)
+				}
+				else
+				{
+					fmtText, fmtErr = amd64.FormatWithFeatures(inst, features)
+				}
+				if fmtErr == nil
+				{
+					text = resolveAmd64Format(view, sec, off, consumed, inst, fmtText, targets, rel, att)
+				}
+				if len(text) == 0
+				{
+					consumed = 1
+					text = ".byte 0x" + formatHexU64(uint64(data[off]), 2)
+				}
+				if emitAsm
+				{
+					e = os.WriteAllStr(os.StdoutFd(), "\t" + text + "\n")
+				}
+				else
+				{
+					rawHex = hexBytes(data, off, consumed)
+					row = "  " + formatHexU64(uint64(off), 8) + ":  " + rawHex + "  " + text
+					if rel != nil
+					{
+						row += "  ; " + rel.typeName + " " + rel.symbol
+					}
+					e = os.WriteAllStr(os.StdoutFd(), row + "\n")
+				}
+				if e != nil
+				{
+					ret e
+				}
+				off += consumed
+				continue
+			}
+			text = ".byte 0x" + formatHexU64(uint64(data[off]), 2)
+			if emitAsm
+			{
+				e = os.WriteAllStr(os.StdoutFd(), "\t" + text + "\n")
+			}
+			else
+			{
+				e = os.WriteAllStr(os.StdoutFd(), "  " + formatHexU64(uint64(off), 8) + ":  " + formatHexU64(uint64(data[off]), 2) + "  " + text + "\n")
+			}
+			if e != nil
+			{
+				ret e
+			}
+			off += 1
+		}
+		if len(targets[len(data)]) > 0
+		{
+			ret emitLabelsAt(view, sec.index, len(data), targets, emitAsm)
+		}
+		ret nil
+	}
+	ret error("disassembly unsupported for architecture '" + view.arch + "'")
+}
+
+fn disassembleObject(view:ObjectView, cpu:string, syntax:string, sectionFilter:string, emitAsm:bool) error
+{
+	features = int64(0)
+	if view.arch == "arm64"
+	{
+		if len(cpu) == 0
+		{
+			features = arm64.AllFeatures
+		}
+		else
+		{
+			f, fe = arm64.FeaturesForCPU(cpu)
+			if fe != nil
+			{
+				ret fe
+			}
+			features = f
+		}
+	}
+	else if view.arch == "amd64"
+	{
+		if len(cpu) == 0
+		{
+			features = amd64.AllFeatures
+		}
+		else
+		{
+			f, fe = amd64.FeaturesForCPU(cpu)
+			if fe != nil
+			{
+				ret fe
+			}
+			features = f
+		}
+	}
+	else
+	{
+		ret error("disassembly unsupported for architecture '" + view.arch + "'")
+	}
+	att = true
+	if len(syntax) > 0
+	{
+		s = strings.ToLower(strings.Trim(syntax))
+		if s == "intel"
+		{
+			att = false
+		}
+		else if s != "att"
+		{
+			ret error("unsupported syntax '" + syntax + "': expected att or intel")
+		}
+	}
+	for sec = view.sections
+	{
+		if !sectionMatches(sec, sectionFilter)
+		{
+			continue
+		}
+		if len(sectionFilter) == 0 and isMetadataSection(view, sec)
+		{
+			continue
+		}
+		if sec.executable
+		{
+			e = disassembleSection(view, sec, features, att, emitAsm)
+			if e != nil
+			{
+				ret e
+			}
+		}
+		else if emitAsm and (sec.size > 0 or len(sec.data) > 0)
+		{
+			e = emitDataSectionAsm(view, sec)
+			if e != nil
+			{
+				ret e
+			}
+		}
+	}
+	ret nil
+}
