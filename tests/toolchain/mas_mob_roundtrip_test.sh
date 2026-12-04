@@ -363,4 +363,33 @@ if "$mas" -g -T linux/arm64 -o "$dir/neg_dbg.o" "$dir/arm64_audit_reg.s" 2>/dev/
 fi
 echo "PASS: negative mas -g rejects unsupported debug flag"
 
+cat >"$dir/macho_amd64_addends.s" <<'EOF'
+.section __TEXT,__text,regular,pure_instructions
+.globl _load_addend
+_load_addend:
+	movq _buf+8(%rip), %rax
+	movq _ext@GOTPCREL(%rip), %rcx
+	addq %rcx, %rax
+	retq
+.section __DATA,__data,regular
+.globl _buf
+_buf:
+	.quad _ext+16
+	.quad 0x1122334455667788
+.globl _data_end
+_data_end:
+EOF
+roundtrip_case "macho_amd64_addends" "darwin/amd64" "x86-64" "$dir/macho_amd64_addends.s" "__TEXT,__text"
+grep -q "_buf+8(%rip)" "$dir/macho_amd64_addends.rt.s"
+grep -q "_ext@GOTPCREL(%rip)" "$dir/macho_amd64_addends.rt.s"
+grep -q "\.quad _ext+16" "$dir/macho_amd64_addends.rt.s"
+grep -q "^_data_end:$" "$dir/macho_amd64_addends.rt.s"
+echo "PASS: Mach-O AMD64 in-place addends, @GOTPCREL, and end-of-data labels"
+
+if "$mob" --emit-asm --syntax intel "$dir/macho_amd64_addends.1.o" >/dev/null 2>&1; then
+	echo "FAIL: mob --emit-asm --syntax intel should have been rejected" >&2
+	exit 1
+fi
+echo "PASS: negative mob --emit-asm --syntax intel rejected"
+
 echo "ALL ROUND-TRIP AND PROFILE GUARDRAIL TESTS PASSED"

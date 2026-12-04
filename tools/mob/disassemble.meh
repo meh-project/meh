@@ -253,15 +253,57 @@ fn resolveArm64Format(view:ObjectView, sec:ViewSection, offset:int64, inst:arm64
 	ret formatted
 }
 
+fn readLEInt64(data:[]byte, off:int64) int64
+{
+	v = uint64(0)
+	for i = int64(0); i < 8; i += 1
+	{
+		v |= uint64(data[off + i]) << uint64(i * 8)
+	}
+	ret int64(v)
+}
+
+fn isAMD64GOTReloc(typeName:string) bool
+{
+	match typeName
+	{
+		case "R_X86_64_GOTPCREL", "R_X86_64_GOTPCRELX", "R_X86_64_REX_GOTPCRELX", "X86_64_RELOC_GOT_LOAD", "X86_64_RELOC_GOT": ret true
+		default: ret false
+	}
+}
+
+fn machoAMD64TrailingBytes(typeName:string) int64
+{
+	match typeName
+	{
+		case "X86_64_RELOC_SIGNED_1": ret 1
+		case "X86_64_RELOC_SIGNED_2": ret 2
+		case "X86_64_RELOC_SIGNED_4": ret 4
+		default: ret 0
+	}
+}
+
 fn resolveAmd64Format(view:ObjectView, sec:ViewSection, offset:int64, size:int64, inst:amd64.Instruction, formatted:string, targets:map[int64]string, rel:ViewRelocation, att:bool) string
 {
 	if rel != nil and len(rel.symbol) > 0
 	{
 		// ELF PC32/PLT32 relocations carry addend -4 for the 4-byte displacement field.
+		// Mach-O and COFF store addends in-place in the instruction displacement/immediate.
 		effectiveAddend = rel.addend
 		if view.format == "ELF" and rel.pcRelative and rel.hasAddend
 		{
 			effectiveAddend = rel.addend + ((offset + size) - int64(rel.offset))
+		}
+		else if !rel.hasAddend and (view.format == "Mach-O" or view.format == "COFF")
+		{
+			if inst.memory != nil and inst.memory.mode == amd64.RIPRelative
+			{
+				effectiveAddend = inst.memory.displacement + machoAMD64TrailingBytes(rel.typeName)
+			}
+			else if inst.opcode == amd64.CALL or inst.opcode == amd64.JMP or inst.opcode == amd64.Jcc
+			{
+				effectiveAddend = inst.immediate
+			}
 		}
 		expr = relocExpr(rel.symbol, effectiveAddend, effectiveAddend != 0)
 		if inst.opcode == amd64.CALL or inst.opcode == amd64.JMP or inst.opcode == amd64.Jcc
@@ -283,7 +325,12 @@ fn resolveAmd64Format(view:ObjectView, sec:ViewSection, offset:int64, size:int64
 				{
 					tokenStart -= 1
 				}
-				ret strings.Substring(formatted, 0, tokenStart) + expr + "(%rip)" + strings.Substring(formatted, ripIdx + 6, len(formatted) - (ripIdx + 6))
+				suffix = "(%rip)"
+				if isAMD64GOTReloc(rel.typeName)
+				{
+					suffix = "@GOTPCREL(%rip)"
+				}
+				ret strings.Substring(formatted, 0, tokenStart) + expr + suffix + strings.Substring(formatted, ripIdx + 6, len(formatted) - (ripIdx + 6))
 			}
 		}
 	}
@@ -537,9 +584,16 @@ fn emitDataSectionAsm(view:ObjectView, sec:ViewSection) error
 			ret e
 		}
 		rel = relocAt(view.relocations, sec.index, off, off + 1)
-		if rel != nil and (off + 8) <= len(data) and (rel.typeName == "R_AARCH64_ABS64" or rel.typeName == "R_X86_64_64" or rel.typeName == "ARM64_RELOC_UNSIGNED" or rel.typeName == "X86_64_RELOC_UNSIGNED" or rel.typeName == "IMAGE_REL_AMD64_ADDR64" or rel.typeName == "POOKA_ABS64")
+		if rel != nil and rel.width == 8 and (off + 8) <= len(data) and (rel.typeName == "R_AARCH64_ABS64" or rel.typeName == "R_X86_64_64" or rel.typeName == "ARM64_RELOC_UNSIGNED" or rel.typeName == "X86_64_RELOC_UNSIGNED" or rel.typeName == "IMAGE_REL_AMD64_ADDR64" or rel.typeName == "POOKA_ABS64")
 		{
-			expr = relocExpr(rel.symbol, rel.addend, rel.hasAddend)
+			addend = rel.addend
+			includeAddend = rel.hasAddend
+			if !includeAddend and (view.format == "Mach-O" or view.format == "COFF")
+			{
+				addend = readLEInt64(data, off)
+				includeAddend = addend != 0
+			}
+			expr = relocExpr(rel.symbol, addend, includeAddend)
 			e = os.WriteAllStr(os.StdoutFd(), "\t.quad " + expr + "\n")
 			if e != nil
 			{
@@ -571,7 +625,7 @@ fn emitDataSectionAsm(view:ObjectView, sec:ViewSection) error
 			ret e
 		}
 	}
-	ret nil
+	ret emitLabelsAt(view, sec.index, len(data), emptyTargets, true)
 }
 
 fn disassembleSection(view:ObjectView, sec:ViewSection, features:int64, att:bool, emitAsm:bool) error
@@ -708,6 +762,10 @@ fn disassembleSection(view:ObjectView, sec:ViewSection, features:int64, att:bool
 				if len(text) == 0
 				{
 					consumed = 1
+					if rel != nil and int64(rel.offset) != off
+					{
+						rel = nil
+					}
 					text = ".byte 0x" + formatHexU64(uint64(data[off]), 2)
 				}
 				if emitAsm
@@ -800,6 +858,10 @@ fn disassembleObject(view:ObjectView, cpu:string, syntax:string, sectionFilter:s
 		s = strings.ToLower(strings.Trim(syntax))
 		if s == "intel"
 		{
+			if emitAsm
+			{
+				ret error("--emit-asm requires AT&T syntax (--syntax att)")
+			}
 			att = false
 		}
 		else if s != "att"
