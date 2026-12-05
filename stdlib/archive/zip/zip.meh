@@ -1,0 +1,388 @@
+@mod zip
+@inc checksum
+@inc compress/deflate
+@inc os
+@inc strings
+@inc time
+
+// zip reads, writes and safely extracts plain ZIP archives (Store and Deflate).
+// Readers parse from the Central Directory so archives with data descriptors
+// (flag bit 3) and differing local/central extra fields are handled accurately.
+
+const MethodStore:int64 = 0
+const MethodDeflate:int64 = 8
+
+const zipLocalFileHeaderSig:int64 = 0x04034B50
+const zipCentralDirHeaderSig:int64 = 0x02014B50
+const zipEndOfCentralDirSig:int64 = 0x06054B50
+
+const zipFlagEncrypted:int64 = 0x0001
+const zipFlagDataDescriptor:int64 = 0x0008
+const zipFlagUTF8:int64 = 0x0800
+
+const zipMaxArchiveBytes:int64 = 268435456
+const zipMaxUncompressedBytes:int64 = 268435456
+const zipMaxEntries:int64 = 100000
+const zipMaxPathBytes:int64 = 4096
+const zipMaxCommentBytes:int64 = 65535
+const zipMaxUInt32:int64 = 4294967295
+
+// Entry is one member of a ZIP archive.
+class Entry
+{
+	Name:string
+	Comment:string
+	Method:int64
+	CRC32:uint32
+	CompressedSize:int64
+	UncompressedSize:int64
+	Mode:int64
+	ModTime:int64
+	Data:[]byte
+	dir:bool
+
+	fn init()
+	{
+		self.Method = MethodDeflate
+		self.Mode = 0o644
+		self.Data = bytes(0)
+		self.dir = false
+	}
+
+	// IsDir reports whether this entry represents a directory.
+	fn IsDir() bool
+	{
+		ret self.dir or strings.HasSuffix(self.Name, "/")
+	}
+
+	// IsFile reports whether this entry represents a regular file.
+	fn IsFile() bool
+	{
+		ret !self.IsDir()
+	}
+}
+
+fn zipReadU16(data:[]byte, off:int64) int64
+{
+	ret int64(data[off]) | (int64(data[off + 1]) << 8)
+}
+
+fn zipReadU32(data:[]byte, off:int64) int64
+{
+	ret int64(data[off]) | (int64(data[off + 1]) << 8) | (int64(data[off + 2]) << 16) | (int64(data[off + 3]) << 24)
+}
+
+fn zipAppendU16(buf:[]byte, v:int64)
+{
+	append(buf, byte(v & 0xFF))
+	append(buf, byte((v >> 8) & 0xFF))
+}
+
+fn zipAppendU32(buf:[]byte, v:int64)
+{
+	append(buf, byte(v & 0xFF))
+	append(buf, byte((v >> 8) & 0xFF))
+	append(buf, byte((v >> 16) & 0xFF))
+	append(buf, byte((v >> 24) & 0xFF))
+}
+
+fn zipAppendBytes(buf:[]byte, src:[]byte)
+{
+	for b = src
+	{
+		append(buf, b)
+	}
+}
+
+// zipDOSToUnix converts MS-DOS date and time fields to UTC Unix seconds.
+fn zipDOSToUnix(dosDate:int64, dosTime:int64) int64
+{
+	if dosDate == 0 and dosTime == 0
+	{
+		ret 0
+	}
+	year = ((dosDate >> 9) & 0x7F) + 1980
+	month = (dosDate >> 5) & 0x0F
+	day = dosDate & 0x1F
+	hour = (dosTime >> 11) & 0x1F
+	minute = (dosTime >> 5) & 0x3F
+	second = (dosTime & 0x1F) * 2
+	epoch, e = time.UnixUTC(year, month, day, hour, minute, second)
+	if e != nil
+	{
+		ret 0
+	}
+	ret epoch
+}
+
+// zipUnixToDOS converts UTC Unix seconds to MS-DOS (date, time) fields.
+// Timestamps before 1980-01-01 are clamped to 1980-01-01 00:00:00.
+fn zipUnixToDOS(epoch:int64) int64, int64
+{
+	if epoch <= 315532800
+	{
+		ret (1 << 5) | 1, 0
+	}
+	parts = time.ComponentsUTC(epoch)
+	year = parts[0]
+	month = parts[1]
+	day = parts[2]
+	hour = parts[3]
+	minute = parts[4]
+	second = parts[5]
+	if year < 1980
+	{
+		ret (1 << 5) | 1, 0
+	}
+	if year > 2107
+	{
+		year = 2107
+		month = 12
+		day = 31
+		hour = 23
+		minute = 59
+		second = 58
+	}
+	dosDate = ((year - 1980) << 9) | (month << 5) | day
+	dosTime = (hour << 11) | (minute << 5) | (second / 2)
+	ret dosDate, dosTime
+}
+
+// zipFindEOCD locates the End of Central Directory record by scanning
+// backwards from the end of data, allowing for an archive comment up to
+// 65535 bytes.
+fn zipFindEOCD(data:[]byte) int64, error
+{
+	n = len(data)
+	if n < 22
+	{
+		ret -1, error("zip: archive is too short")
+	}
+	minPos = n - 22 - zipMaxCommentBytes
+	if minPos < 0
+	{
+		minPos = 0
+	}
+	pos = n - 22
+	for pos >= minPos
+	{
+		if zipReadU32(data, pos) == zipEndOfCentralDirSig
+		{
+			commentLen = zipReadU16(data, pos + 20)
+			if pos + 22 + commentLen == n
+			{
+				ret pos, nil
+			}
+		}
+		pos -= 1
+	}
+	ret -1, error("zip: end of central directory not found")
+}
+
+// Parse reads every entry in a plain ZIP archive using the default
+// uncompressed output limit (256 MiB).
+fn Parse(data:[]byte) []Entry, error
+{
+	ret ParseLimit(data, zipMaxUncompressedBytes)
+}
+
+// ParseLimit reads every entry in a plain ZIP archive while bounding total
+// uncompressed bytes to maxUncompressed.
+fn ParseLimit(data:[]byte, maxUncompressed:int64) []Entry, error
+{
+	entries = new([]Entry)
+	if maxUncompressed < 0
+	{
+		ret entries, error("zip: negative uncompressed limit")
+	}
+	if len(data) > zipMaxArchiveBytes
+	{
+		ret entries, error("zip: archive exceeds maximum size")
+	}
+	eocdPos, e = zipFindEOCD(data)
+	if e != nil
+	{
+		ret entries, e
+	}
+	diskNum = zipReadU16(data, eocdPos + 4)
+	cdDisk = zipReadU16(data, eocdPos + 6)
+	diskEntries = zipReadU16(data, eocdPos + 8)
+	totalEntries = zipReadU16(data, eocdPos + 10)
+	cdSize = zipReadU32(data, eocdPos + 12)
+	cdOffset = zipReadU32(data, eocdPos + 16)
+	if diskEntries == 0xFFFF or totalEntries == 0xFFFF or cdSize == 0xFFFFFFFF or cdOffset == 0xFFFFFFFF
+	{
+		ret entries, error("zip: ZIP64 archives are not supported")
+	}
+	if diskNum != 0 or cdDisk != 0 or diskEntries != totalEntries
+	{
+		ret entries, error("zip: multi-disk archives are not supported")
+	}
+	if totalEntries > zipMaxEntries
+	{
+		ret entries, error("zip: too many entries")
+	}
+	if cdOffset < 0 or cdSize < 0 or cdOffset > eocdPos or cdSize > eocdPos - cdOffset
+	{
+		ret entries, error("zip: central directory extends beyond archive")
+	}
+	cdEnd = cdOffset + cdSize
+	pos = cdOffset
+	totalUncompressed:int64 = 0
+	for idx = 0; idx < totalEntries; idx += 1
+	{
+		if pos + 46 > cdEnd
+		{
+			ret entries, error("zip: truncated central directory entry")
+		}
+		if zipReadU32(data, pos) != zipCentralDirHeaderSig
+		{
+			ret entries, error("zip: invalid central directory signature")
+		}
+		versionMadeBy = zipReadU16(data, pos + 4)
+		flags = zipReadU16(data, pos + 8)
+		method = zipReadU16(data, pos + 10)
+		dosTime = zipReadU16(data, pos + 12)
+		dosDate = zipReadU16(data, pos + 14)
+		expectedCRC = uint32(zipReadU32(data, pos + 16))
+		compSize = zipReadU32(data, pos + 20)
+		uncompSize = zipReadU32(data, pos + 24)
+		nameLen = zipReadU16(data, pos + 28)
+		extraLen = zipReadU16(data, pos + 30)
+		commentLen = zipReadU16(data, pos + 32)
+		externalAttr = zipReadU32(data, pos + 38)
+		localOffset = zipReadU32(data, pos + 42)
+		if (flags & zipFlagEncrypted) != 0
+		{
+			ret entries, error("zip: encrypted entries are not supported")
+		}
+		if compSize == 0xFFFFFFFF or uncompSize == 0xFFFFFFFF or localOffset == 0xFFFFFFFF
+		{
+			ret entries, error("zip: ZIP64 entries are not supported")
+		}
+		if nameLen > zipMaxPathBytes
+		{
+			ret entries, error("zip: entry name is too long")
+		}
+		metaLen = nameLen + extraLen + commentLen
+		if metaLen > cdEnd - (pos + 46)
+		{
+			ret entries, error("zip: truncated central directory metadata")
+		}
+		name = str(data, pos + 46, nameLen)
+		comment = str(data, pos + 46 + nameLen + extraLen, commentLen)
+		pos = pos + 46 + metaLen
+
+		if localOffset < 0 or localOffset > cdOffset - 30
+		{
+			ret entries, error("zip: invalid local header offset")
+		}
+		if zipReadU32(data, localOffset) != zipLocalFileHeaderSig
+		{
+			ret entries, error("zip: invalid local file header signature")
+		}
+		localNameLen = zipReadU16(data, localOffset + 26)
+		localExtraLen = zipReadU16(data, localOffset + 28)
+		dataStart = localOffset + 30 + localNameLen + localExtraLen
+		if dataStart < localOffset or dataStart > cdOffset or compSize > cdOffset - dataStart
+		{
+			ret entries, error("zip: entry payload extends beyond archive")
+		}
+		if uncompSize > maxUncompressed - totalUncompressed
+		{
+			ret entries, error("zip: uncompressed size exceeds limit")
+		}
+		totalUncompressed = totalUncompressed + uncompSize
+
+		isDir = strings.HasSuffix(name, "/")
+		mode:int64 = 0o644
+		if isDir
+		{
+			mode = 0o755
+		}
+		if ((versionMadeBy >> 8) & 0xFF) == 3
+		{
+			unixMode = (externalAttr >> 16) & 0xFFFF
+			if (unixMode & 0o170000) == 0o040000
+			{
+				isDir = true
+			}
+			perm = unixMode & 0o777
+			if perm != 0
+			{
+				mode = perm
+			}
+		}
+
+		payload = bytes(0)
+		if !isDir or compSize > 0
+		{
+			if method == MethodStore
+			{
+				if compSize != uncompSize
+				{
+					ret entries, error("zip: stored entry size mismatch: " + name)
+				}
+				if compSize > 0
+				{
+					payload = data[dataStart:dataStart + compSize]
+				}
+			}
+			else if method == MethodDeflate
+			{
+				if compSize == 0 and uncompSize == 0
+				{
+					payload = bytes(0)
+				}
+				else
+				{
+					inflated, ie = deflate.InflateLimit(data[dataStart:dataStart + compSize], uncompSize)
+					if ie != nil
+					{
+						ret entries, error("zip: deflate error in " + name + ": " + ie.str())
+					}
+					if len(inflated) != uncompSize
+					{
+						ret entries, error("zip: uncompressed size mismatch: " + name)
+					}
+					payload = inflated
+				}
+			}
+			else
+			{
+				ret entries, error("zip: unsupported compression method in " + name)
+			}
+		}
+
+		actualCRC = checksum.CalcCRC32(payload)
+		if actualCRC != expectedCRC
+		{
+			ret entries, error("zip: CRC-32 mismatch: " + name)
+		}
+
+		entry = new Entry
+		entry.Name = name
+		entry.Comment = comment
+		entry.Method = method
+		entry.CRC32 = expectedCRC
+		entry.CompressedSize = compSize
+		entry.UncompressedSize = uncompSize
+		entry.Mode = mode
+		entry.ModTime = zipDOSToUnix(dosDate, dosTime)
+		entry.Data = payload
+		entry.dir = isDir
+		append(entries, entry)
+	}
+	ret entries, nil
+}
+
+// ReadFile reads a plain ZIP archive from path and parses its entries.
+fn ReadFile(path:string) []Entry, error
+{
+	data, e = os.ReadfileBytes(path)
+	if e != nil
+	{
+		ret new([]Entry), e
+	}
+	ret Parse(data)
+}

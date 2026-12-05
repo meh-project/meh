@@ -1,0 +1,423 @@
+@mod zip
+@inc checksum
+@inc compress/deflate
+@inc filepath
+@inc os
+@inc sort
+@inc strings
+
+class zipCentralRecord
+{
+	name:[]byte
+	comment:[]byte
+	method:int64
+	dosTime:int64
+	dosDate:int64
+	crc32:int64
+	compSize:int64
+	uncompSize:int64
+	externalAttr:int64
+	localOffset:int64
+
+	fn init()
+	{
+		self.name = bytes(0)
+		self.comment = bytes(0)
+	}
+}
+
+// ZipWriter builds a plain ZIP archive in memory.
+class ZipWriter
+{
+	buf:[]byte
+	records:[]zipCentralRecord
+	comment:string
+	closed:bool
+
+	fn init()
+	{
+		self.buf = new([]byte)
+		self.records = new([]zipCentralRecord)
+		self.comment = ""
+		self.closed = false
+	}
+
+	// SetComment sets the archive-level ZIP comment (at most 65535 bytes).
+	fn SetComment(comment:string) error
+	{
+		if len(strbytes(comment)) > zipMaxCommentBytes
+		{
+			ret error("zip: archive comment is too long")
+		}
+		self.comment = comment
+		ret nil
+	}
+
+	// AddFile adds a regular file using Deflate (falling back to Store when
+	// Deflate does not reduce size).
+	fn AddFile(name:string, data:[]byte) error
+	{
+		entry = new Entry
+		entry.Name = name
+		entry.Data = data
+		entry.Method = MethodDeflate
+		entry.Mode = 0o644
+		ret self.AddEntry(entry)
+	}
+
+	// AddStored adds a regular file without compression (MethodStore).
+	fn AddStored(name:string, data:[]byte) error
+	{
+		entry = new Entry
+		entry.Name = name
+		entry.Data = data
+		entry.Method = MethodStore
+		entry.Mode = 0o644
+		ret self.AddEntry(entry)
+	}
+
+	// AddDir adds a directory entry, appending a trailing '/' if absent.
+	fn AddDir(name:string) error
+	{
+		clean = os.ToSlash(name)
+		if !strings.HasSuffix(clean, "/")
+		{
+			clean = clean + "/"
+		}
+		entry = new Entry
+		entry.Name = clean
+		entry.Method = MethodStore
+		entry.Mode = 0o755
+		entry.dir = true
+		ret self.AddEntry(entry)
+	}
+
+	// AddEntry adds a configured Entry to the archive.
+	fn AddEntry(entry:Entry) error
+	{
+		if self.closed
+		{
+			ret error("zip: writer is already finalised")
+		}
+		if len(self.records) >= 65534
+		{
+			ret error("zip: too many entries for plain ZIP archive")
+		}
+		name = os.ToSlash(entry.Name)
+		if entry.IsDir() and !strings.HasSuffix(name, "/")
+		{
+			name = name + "/"
+		}
+		if name == ""
+		{
+			ret error("zip: empty entry name")
+		}
+		nameBytes = strbytes(name)
+		if len(nameBytes) > zipMaxPathBytes or len(nameBytes) > 65535
+		{
+			ret error("zip: entry name is too long")
+		}
+		commentBytes = strbytes(entry.Comment)
+		if len(commentBytes) > zipMaxCommentBytes
+		{
+			ret error("zip: entry comment is too long")
+		}
+		data = entry.Data
+		if entry.IsDir()
+		{
+			data = bytes(0)
+		}
+		uncompSize = len(data)
+		if uncompSize > zipMaxUInt32
+		{
+			ret error("zip: entry exceeds 4 GiB plain ZIP limit")
+		}
+		method = entry.Method
+		if method != MethodStore and method != MethodDeflate
+		{
+			ret error("zip: unsupported compression method")
+		}
+		payload = data
+		if entry.IsDir() or uncompSize == 0
+		{
+			method = MethodStore
+			payload = bytes(0)
+		}
+		else if method == MethodDeflate
+		{
+			compressed = deflate.Deflate(data)
+			if len(compressed) < uncompSize
+			{
+				payload = compressed
+			}
+			else
+			{
+				method = MethodStore
+				payload = data
+			}
+		}
+		compSize = len(payload)
+		if compSize > zipMaxUInt32
+		{
+			ret error("zip: compressed entry exceeds 4 GiB plain ZIP limit")
+		}
+		localOffset = len(self.buf)
+		if localOffset > zipMaxUInt32
+		{
+			ret error("zip: archive exceeds 4 GiB plain ZIP limit")
+		}
+
+		crc = int64(checksum.CalcCRC32(data))
+		dosDate, dosTime = zipUnixToDOS(entry.ModTime)
+		mode = entry.Mode & 0o777
+		externalAttr:int64 = 0
+		if entry.IsDir()
+		{
+			if mode == 0
+			{
+				mode = 0o755
+			}
+			externalAttr = ((0o040000 | mode) << 16) | 0x10
+		}
+		else
+		{
+			if mode == 0
+			{
+				mode = 0o644
+			}
+			externalAttr = (0o100000 | mode) << 16
+		}
+
+		// Local File Header (30 bytes + name)
+		zipAppendU32(self.buf, zipLocalFileHeaderSig)
+		zipAppendU16(self.buf, 20)
+		zipAppendU16(self.buf, zipFlagUTF8)
+		zipAppendU16(self.buf, method)
+		zipAppendU16(self.buf, dosTime)
+		zipAppendU16(self.buf, dosDate)
+		zipAppendU32(self.buf, crc)
+		zipAppendU32(self.buf, compSize)
+		zipAppendU32(self.buf, uncompSize)
+		zipAppendU16(self.buf, len(nameBytes))
+		zipAppendU16(self.buf, 0)
+		zipAppendBytes(self.buf, nameBytes)
+		zipAppendBytes(self.buf, payload)
+
+		rec = new zipCentralRecord
+		rec.name = nameBytes
+		rec.comment = commentBytes
+		rec.method = method
+		rec.dosTime = dosTime
+		rec.dosDate = dosDate
+		rec.crc32 = crc
+		rec.compSize = compSize
+		rec.uncompSize = uncompSize
+		rec.externalAttr = externalAttr
+		rec.localOffset = localOffset
+		append(self.records, rec)
+		ret nil
+	}
+
+	// Bytes finalises the Central Directory and End of Central Directory record
+	// and returns the complete ZIP archive bytes.
+	fn Bytes() []byte, error
+	{
+		if !self.closed
+		{
+			cdOffset = len(self.buf)
+			if cdOffset > zipMaxUInt32
+			{
+				ret bytes(0), error("zip: archive exceeds 4 GiB plain ZIP limit")
+			}
+			for rec = self.records
+			{
+				zipAppendU32(self.buf, zipCentralDirHeaderSig)
+				zipAppendU16(self.buf, (3 << 8) | 20)
+				zipAppendU16(self.buf, 20)
+				zipAppendU16(self.buf, zipFlagUTF8)
+				zipAppendU16(self.buf, rec.method)
+				zipAppendU16(self.buf, rec.dosTime)
+				zipAppendU16(self.buf, rec.dosDate)
+				zipAppendU32(self.buf, rec.crc32)
+				zipAppendU32(self.buf, rec.compSize)
+				zipAppendU32(self.buf, rec.uncompSize)
+				zipAppendU16(self.buf, len(rec.name))
+				zipAppendU16(self.buf, 0)
+				zipAppendU16(self.buf, len(rec.comment))
+				zipAppendU16(self.buf, 0)
+				zipAppendU16(self.buf, 0)
+				zipAppendU32(self.buf, rec.externalAttr)
+				zipAppendU32(self.buf, rec.localOffset)
+				zipAppendBytes(self.buf, rec.name)
+				zipAppendBytes(self.buf, rec.comment)
+			}
+			cdSize = len(self.buf) - cdOffset
+			if cdSize > zipMaxUInt32
+			{
+				ret bytes(0), error("zip: central directory exceeds 4 GiB plain ZIP limit")
+			}
+			commentBytes = strbytes(self.comment)
+			zipAppendU32(self.buf, zipEndOfCentralDirSig)
+			zipAppendU16(self.buf, 0)
+			zipAppendU16(self.buf, 0)
+			zipAppendU16(self.buf, len(self.records))
+			zipAppendU16(self.buf, len(self.records))
+			zipAppendU32(self.buf, cdSize)
+			zipAppendU32(self.buf, cdOffset)
+			zipAppendU16(self.buf, len(commentBytes))
+			zipAppendBytes(self.buf, commentBytes)
+			self.closed = true
+		}
+		ret self.buf, nil
+	}
+
+	// WriteFile finalises the archive and writes it to path.
+	fn WriteFile(path:string) error
+	{
+		data, e = self.Bytes()
+		if e != nil
+		{
+			ret e
+		}
+		ret zipWriteBytesFile(path, data, 0o644)
+	}
+}
+
+fn zipWriteAll(f:os.File, data:[]byte) error
+{
+	written:int64 = 0
+	for written < len(data)
+	{
+		n, e = f.write(data[written:len(data)])
+		if e != nil
+		{
+			ret e
+		}
+		if n <= 0
+		{
+			ret error("zip: short write")
+		}
+		written = written + n
+	}
+	ret nil
+}
+
+fn zipWriteBytesFile(path:string, data:[]byte, perm:int64) error
+{
+	f, e = os.Create(path, perm)
+	if e != nil
+	{
+		ret e
+	}
+	we = zipWriteAll(f, data)
+	ce = f.close()
+	if we != nil
+	{
+		ret we
+	}
+	ret ce
+}
+
+// Pack builds a plain ZIP archive in memory from a slice of entries.
+fn Pack(entries:[]Entry) []byte, error
+{
+	w = new ZipWriter
+	for entry = entries
+	{
+		e = w.AddEntry(entry)
+		if e != nil
+		{
+			ret bytes(0), e
+		}
+	}
+	ret w.Bytes()
+}
+
+fn zipLessString(a:string, b:string) bool
+{
+	ret a < b
+}
+
+fn zipArchiveWalk(root:string, current:string, w:ZipWriter) error
+{
+	info, se = os.Lstat(current)
+	if se != nil
+	{
+		ret se
+	}
+	rel, re = filepath.Rel(root, current)
+	if re != nil
+	{
+		ret re
+	}
+	if rel != "."
+	{
+		entry = new Entry
+		entry.Name = os.ToSlash(rel)
+		entry.ModTime = info.Modified / 1000000000
+		if info.IsDir()
+		{
+			entry.dir = true
+			entry.Method = MethodStore
+			entry.Mode = info.Mode & 0o777
+			ae = w.AddEntry(entry)
+			if ae != nil
+			{
+				ret ae
+			}
+		}
+		else if info.IsRegular()
+		{
+			data, rfe = os.ReadfileBytes(current)
+			if rfe != nil
+			{
+				ret rfe
+			}
+			entry.Data = data
+			entry.Method = MethodDeflate
+			entry.Mode = info.Mode & 0o777
+			ae = w.AddEntry(entry)
+			if ae != nil
+			{
+				ret ae
+			}
+		}
+		else
+		{
+			ret nil
+		}
+	}
+	if !info.IsDir()
+	{
+		ret nil
+	}
+	names, de = os.Readdir(current)
+	if de != nil
+	{
+		ret de
+	}
+	sort.TimSort(names, zipLessString)
+	for name = names
+	{
+		we = zipArchiveWalk(root, os.PathJoin(current, name), w)
+		if we != nil
+		{
+			ret we
+		}
+	}
+	ret nil
+}
+
+// ArchiveDir walks sourceDir and writes all regular files and directories into
+// a plain ZIP archive at destZip using relative forward-slash paths.
+fn ArchiveDir(sourceDir:string, destZip:string) error
+{
+	root = filepath.Clean(sourceDir)
+	w = new ZipWriter
+	walkErr = zipArchiveWalk(root, root, w)
+	if walkErr != nil
+	{
+		ret walkErr
+	}
+	ret w.WriteFile(destZip)
+}

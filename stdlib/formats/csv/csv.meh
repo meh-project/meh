@@ -1,0 +1,488 @@
+@mod csv
+@inc os
+@inc strings
+
+// csv parses and writes RFC 4180 separated-value documents with a
+// configurable delimiter (comma, tab, semicolon or any non-empty UTF-8 string
+// that does not contain quotes or line breaks), with or without a header row.
+
+// Options configures CSV parsing and formatting.
+class Options
+{
+	Delimiter:string
+	HasHeaders:bool
+	StrictColumns:bool
+	TrimSpace:bool
+	Comment:string
+	UseCRLF:bool
+
+	fn init()
+	{
+		self.Delimiter = ","
+		self.HasHeaders = false
+		self.StrictColumns = false
+		self.TrimSpace = false
+		self.Comment = ""
+		self.UseCRLF = false
+	}
+}
+
+// DefaultOptions returns standard RFC 4180 comma-separated options without
+// headers.
+fn DefaultOptions() Options
+{
+	ret new Options
+}
+
+// Table holds a parsed or constructed CSV document, with optional headers.
+class Table
+{
+	Headers:[]string
+	Rows:[][]string
+	Delimiter:string
+	HasHeaders:bool
+	UseCRLF:bool
+
+	fn init()
+	{
+		self.Headers = new([]string)
+		self.Rows = new([][]string)
+		self.Delimiter = ","
+		self.HasHeaders = false
+		self.UseCRLF = false
+	}
+
+	// RowCount returns the number of data rows (excluding the header row).
+	fn RowCount() int64
+	{
+		ret len(self.Rows)
+	}
+
+	// ColCount returns the column count of the header row when present, or the
+	// first data row otherwise.
+	fn ColCount() int64
+	{
+		if len(self.Headers) > 0
+		{
+			ret len(self.Headers)
+		}
+		if len(self.Rows) > 0
+		{
+			ret len(self.Rows[0])
+		}
+		ret 0
+	}
+
+	// ColumnIndex returns the zero-based index of header name, or -1 if absent.
+	fn ColumnIndex(name:string) int64
+	{
+		for i = 0; i < len(self.Headers); i += 1
+		{
+			if self.Headers[i] == name
+			{
+				ret i
+			}
+		}
+		ret -1
+	}
+
+	// Get returns the field at (row, col), or ("", false) when out of bounds.
+	fn Get(row:int64, col:int64) string, bool
+	{
+		if row < 0 or row >= len(self.Rows)
+		{
+			ret "", false
+		}
+		r = self.Rows[row]
+		if col < 0 or col >= len(r)
+		{
+			ret "", false
+		}
+		ret r[col], true
+	}
+
+	// GetByHeader returns the field in data row matching header name, or
+	// ("", false) when the header or row is absent.
+	fn GetByHeader(row:int64, header:string) string, bool
+	{
+		col = self.ColumnIndex(header)
+		if col < 0
+		{
+			ret "", false
+		}
+		ret self.Get(row, col)
+	}
+
+	// RowMap returns a single data row keyed by header name.
+	fn RowMap(row:int64) map[string]string, error
+	{
+		out = new(map[string]string)
+		if !self.HasHeaders and len(self.Headers) == 0
+		{
+			ret out, error("csv: table has no headers")
+		}
+		if row < 0 or row >= len(self.Rows)
+		{
+			ret out, error("csv: row index out of range")
+		}
+		r = self.Rows[row]
+		for i = 0; i < len(self.Headers); i += 1
+		{
+			val = ""
+			if i < len(r)
+			{
+				val = r[i]
+			}
+			out[self.Headers[i]] = val
+		}
+		ret out, nil
+	}
+
+	// Records returns all data rows as maps keyed by header name.
+	fn Records() []map[string]string, error
+	{
+		out = new([]map[string]string)
+		if !self.HasHeaders and len(self.Headers) == 0
+		{
+			ret out, error("csv: table has no headers")
+		}
+		for i = 0; i < len(self.Rows); i += 1
+		{
+			m, e = self.RowMap(i)
+			if e != nil
+			{
+				ret out, e
+			}
+			append(out, m)
+		}
+		ret out, nil
+	}
+
+	// AddRow appends a data row to the table.
+	fn AddRow(fields:[]string)
+	{
+		append(self.Rows, fields)
+	}
+
+	// Marshal serialises the table using its configured Delimiter, Headers and
+	// UseCRLF settings.
+	fn Marshal() string, error
+	{
+		ret MarshalTable(self)
+	}
+
+	// Save writes the marshalled table to path.
+	fn Save(path:string) error
+	{
+		ret Save(path, self)
+	}
+}
+
+fn csvValidateDelimiter(delimiter:string) error
+{
+	if len(delimiter) == 0
+	{
+		ret error("csv: delimiter must not be empty")
+	}
+	for b = strbytes(delimiter)
+	{
+		if b == 10 or b == 13 or b == 34
+		{
+			ret error("csv: delimiter must not contain quote or newline characters")
+		}
+	}
+	ret nil
+}
+
+fn csvMatchesAt(data:[]byte, pos:int64, needle:[]byte) bool
+{
+	n = len(needle)
+	if n == 0 or pos < 0 or pos > len(data) - n
+	{
+		ret false
+	}
+	for i = 0; i < n; i += 1
+	{
+		if data[pos + i] != needle[i]
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn csvTrimUnquoted(field:string, delimiter:string) string
+{
+	raw = strbytes(field)
+	start:int64 = 0
+	end = len(raw)
+	trimTab = !strings.Contains(delimiter, "\t")
+	for start < end and (raw[start] == 32 or (trimTab and raw[start] == 9))
+	{
+		start += 1
+	}
+	for end > start and (raw[end - 1] == 32 or (trimTab and raw[end - 1] == 9))
+	{
+		end -= 1
+	}
+	ret str(raw, start, end - start)
+}
+
+// ParseWith parses text according to opts and returns a Table.
+fn ParseWith(text:string, opts:Options) Table, error
+{
+	table = new Table
+	if opts == nil
+	{
+		opts = DefaultOptions()
+	}
+	delim = opts.Delimiter
+	e = csvValidateDelimiter(delim)
+	if e != nil
+	{
+		ret table, e
+	}
+	table.Delimiter = delim
+	table.HasHeaders = opts.HasHeaders
+	table.UseCRLF = opts.UseCRLF
+
+	raw = strbytes(text)
+	pos:int64 = 0
+	n = len(raw)
+	// Strip optional UTF-8 BOM.
+	if n >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF
+	{
+		pos = 3
+	}
+
+	delimBytes = strbytes(delim)
+	delimLen = len(delimBytes)
+	commentBytes = strbytes(opts.Comment)
+	hasComment = len(commentBytes) > 0
+	line:int64 = 1
+	expectedCols:int64 = -1
+	gotHeaders = false
+
+	for pos < n
+	{
+		// Skip comment lines when configured.
+		if hasComment and csvMatchesAt(raw, pos, commentBytes)
+		{
+			for pos < n and raw[pos] != 10 and raw[pos] != 13
+			{
+				pos += 1
+			}
+			if pos < n
+			{
+				if raw[pos] == 13 and pos + 1 < n and raw[pos + 1] == 10
+				{
+					pos += 2
+				}
+				else
+				{
+					pos += 1
+				}
+				line += 1
+			}
+			continue
+		}
+
+		recordLine = line
+		row = new([]string)
+		for
+		{
+			if pos < n and raw[pos] == 34
+			{
+				// Quoted field.
+				pos += 1
+				fieldBuf = new([]byte)
+				closed = false
+				for pos < n
+				{
+					b = raw[pos]
+					if b == 34
+					{
+						if pos + 1 < n and raw[pos + 1] == 34
+						{
+							append(fieldBuf, byte(34))
+							pos += 2
+							continue
+						}
+						pos += 1
+						closed = true
+						break
+					}
+					if b == 13
+					{
+						if pos + 1 < n and raw[pos + 1] == 10
+						{
+							append(fieldBuf, byte(13))
+							append(fieldBuf, byte(10))
+							pos += 2
+						}
+						else
+						{
+							append(fieldBuf, byte(13))
+							pos += 1
+						}
+						line += 1
+						continue
+					}
+					if b == 10
+					{
+						line += 1
+					}
+					append(fieldBuf, b)
+					pos += 1
+				}
+				if !closed
+				{
+					ret table, error("csv: line " + recordLine.str() + ": unterminated quoted field")
+				}
+				append(row, str(fieldBuf, 0, len(fieldBuf)))
+				if pos >= n
+				{
+					break
+				}
+				if csvMatchesAt(raw, pos, delimBytes)
+				{
+					pos += delimLen
+					continue
+				}
+				if raw[pos] == 13
+				{
+					if pos + 1 < n and raw[pos + 1] == 10
+					{
+						pos += 2
+					}
+					else
+					{
+						pos += 1
+					}
+					line += 1
+					break
+				}
+				if raw[pos] == 10
+				{
+					pos += 1
+					line += 1
+					break
+				}
+				ret table, error("csv: line " + line.str() + ": unexpected character after closing quote")
+			}
+			else
+			{
+				// Unquoted field.
+				start = pos
+				for pos < n and raw[pos] != 10 and raw[pos] != 13 and !csvMatchesAt(raw, pos, delimBytes)
+				{
+					if raw[pos] == 34
+					{
+						ret table, error("csv: line " + line.str() + ": bare quote in unquoted field")
+					}
+					pos += 1
+				}
+				field = str(raw, start, pos - start)
+				if opts.TrimSpace
+				{
+					field = csvTrimUnquoted(field, delim)
+				}
+				append(row, field)
+				if pos >= n
+				{
+					break
+				}
+				if csvMatchesAt(raw, pos, delimBytes)
+				{
+					pos += delimLen
+					continue
+				}
+				if raw[pos] == 13
+				{
+					if pos + 1 < n and raw[pos + 1] == 10
+					{
+						pos += 2
+					}
+					else
+					{
+						pos += 1
+					}
+					line += 1
+					break
+				}
+				if raw[pos] == 10
+				{
+					pos += 1
+					line += 1
+					break
+				}
+			}
+		}
+
+		if expectedCols < 0
+		{
+			expectedCols = len(row)
+		}
+		else if opts.StrictColumns and len(row) != expectedCols
+		{
+			ret table, error("csv: line " + recordLine.str() + ": expected " + expectedCols.str() + " fields, got " + len(row).str())
+		}
+
+		if opts.HasHeaders and !gotHeaders
+		{
+			table.Headers = row
+			gotHeaders = true
+		}
+		else
+		{
+			append(table.Rows, row)
+		}
+	}
+
+	ret table, nil
+}
+
+// Parse parses a comma-separated document without headers.
+fn Parse(text:string) [][]string, error
+{
+	table, e = ParseWith(text, DefaultOptions())
+	ret table.Rows, e
+}
+
+// ParseDelimited parses a document without headers using a custom delimiter.
+fn ParseDelimited(text:string, delimiter:string) [][]string, error
+{
+	opts = DefaultOptions()
+	opts.Delimiter = delimiter
+	table, e = ParseWith(text, opts)
+	ret table.Rows, e
+}
+
+// ParseHeaders parses a comma-separated document whose first row contains
+// column headers.
+fn ParseHeaders(text:string) Table, error
+{
+	opts = DefaultOptions()
+	opts.HasHeaders = true
+	ret ParseWith(text, opts)
+}
+
+// ParseHeadersWith parses a document with headers using a custom delimiter.
+fn ParseHeadersWith(text:string, delimiter:string) Table, error
+{
+	opts = DefaultOptions()
+	opts.Delimiter = delimiter
+	opts.HasHeaders = true
+	ret ParseWith(text, opts)
+}
+
+// Load reads and parses a CSV file from path using opts.
+fn Load(path:string, opts:Options) Table, error
+{
+	text, e = os.Readfile(path)
+	if e != nil
+	{
+		ret new Table, e
+	}
+	ret ParseWith(text, opts)
+}
