@@ -106,9 +106,60 @@ fn arm64PeepholeTryPair(first:arm64obj.Item, second:arm64obj.Item, opcode:int64)
 	ret arm64obj.Instruction(pair, nil), true
 }
 
+fn arm64PeepholeMakeCopy(dst:arm64.Register, src:arm64.Register) arm64obj.Item
+{
+	move = new arm64.Instruction
+	move.rd = dst
+	if dst.kind == arm64.RegisterSIMD
+	{
+		move.opcode = arm64.FMOVReg
+		move.rn = src
+	}
+	else if src.kind == arm64.RegisterZero
+	{
+		move.opcode = arm64.MOVZ
+		move.immediate = 0
+		move.shift = 0
+	}
+	else
+	{
+		move.opcode = arm64.ORRReg
+		move.rn = arm64.ZR(64)
+		move.rm = src
+	}
+	ret arm64obj.Instruction(move, nil)
+}
+
+fn arm64PeepholeCopySource64(item:arm64obj.Item) arm64.Register, arm64.Register, bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret nil, nil, false
+	}
+	i = item.instruction
+	if i.opcode != arm64.ORRReg or i.shift != 0 or i.shiftKind != arm64.LSL
+	{
+		ret nil, nil, false
+	}
+	if i.rd == nil or i.rd.kind != arm64.RegisterGPR or i.rd.width != 64
+	{
+		ret nil, nil, false
+	}
+	if i.rn == nil or i.rn.kind != arm64.RegisterZero or i.rn.width != 64
+	{
+		ret nil, nil, false
+	}
+	if i.rm == nil or i.rm.kind != arm64.RegisterGPR or i.rm.width != 64
+	{
+		ret nil, nil, false
+	}
+	ret i.rd, i.rm, true
+}
+
 // arm64PeepholeItems applies Bitwuzla-verified local instruction peepholes:
-// dead consecutive stack-load elimination and adjacent 64-bit STR/LDR pairing
-// into STP/LDP.
+// dead consecutive stack-load elimination, store-to-load forwarding across
+// clobbering stack loads, copy-to-CBZ/CBNZ dependency breaking, and adjacent
+// 64-bit STR/LDR pairing into STP/LDP.
 fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
 {
 	// Pass 1: eliminate dead consecutive stack loads to the same register.
@@ -129,22 +180,85 @@ fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
 		}
 		append(cleaned, item)
 	}
-	// Pass 2: pair adjacent 64-bit STR+STR -> STP and LDR+LDR -> LDP.
-	output = new([]arm64obj.Item)
+	// Pass 2: store-to-load forwarding (direct and across one clobbering stack load)
+	// and copy-to-CBZ/CBNZ dependency breaking.
+	forwarded = new([]arm64obj.Item)
 	i = int64(0)
 	n = len(cleaned)
 	for i < n
 	{
+		// Rule A: str xA,[sp,#o1]; ldr xA,[sp,#o2]; ldr xB,[sp,#o1]
+		//      -> str xA,[sp,#o1]; mov xB,xA; ldr xA,[sp,#o2]
+		if (i + 2) < n and arm64PeepholeIsPlainMem64(cleaned[i], arm64.STR) and arm64PeepholeIsPlainMem64(cleaned[i + 1], arm64.LDR) and arm64PeepholeIsPlainMem64(cleaned[i + 2], arm64.LDR)
+		{
+			s1 = cleaned[i].instruction
+			l1 = cleaned[i + 1].instruction
+			l2 = cleaned[i + 2].instruction
+			if s1.memory.base.kind == arm64.RegisterSP and l1.memory.base.kind == arm64.RegisterSP and l2.memory.base.kind == arm64.RegisterSP and s1.memory.offset == l2.memory.offset and s1.rd.kind != arm64.RegisterZero and s1.rd.kind == l1.rd.kind and s1.rd.number == l1.rd.number and s1.rd.kind == l2.rd.kind and s1.rd.number != l2.rd.number
+			{
+				_, canPair = arm64PeepholeTryPair(cleaned[i + 1], cleaned[i + 2], arm64.LDR)
+				if !canPair
+				{
+					append(forwarded, cleaned[i])
+					append(forwarded, arm64PeepholeMakeCopy(l2.rd, s1.rd))
+					append(forwarded, cleaned[i + 1])
+					i += 3
+					continue
+				}
+			}
+		}
+		// Rule C: str xA,[sp,#o1]; ldr xB,[sp,#o1] -> str xA,[sp,#o1] (+ mov xB,xA if xB != xA)
+		if (i + 1) < n and arm64PeepholeIsPlainMem64(cleaned[i], arm64.STR) and arm64PeepholeIsPlainMem64(cleaned[i + 1], arm64.LDR)
+		{
+			s1 = cleaned[i].instruction
+			l1 = cleaned[i + 1].instruction
+			if s1.memory.base.kind == arm64.RegisterSP and l1.memory.base.kind == arm64.RegisterSP and s1.memory.offset == l1.memory.offset and (s1.rd.kind == arm64.RegisterSIMD) == (l1.rd.kind == arm64.RegisterSIMD)
+			{
+				append(forwarded, cleaned[i])
+				if s1.rd.kind != l1.rd.kind or s1.rd.number != l1.rd.number
+				{
+					append(forwarded, arm64PeepholeMakeCopy(l1.rd, s1.rd))
+				}
+				i += 2
+				continue
+			}
+		}
+		// Rule B: mov xR, xS ; cbz/cbnz xR, L -> mov xR, xS ; cbz/cbnz xS, L
 		if (i + 1) < n
 		{
-			paired, ok = arm64PeepholeTryPair(cleaned[i], cleaned[i + 1], arm64.STR)
+			dst, src, isCopy = arm64PeepholeCopySource64(cleaned[i])
+			next = cleaned[i + 1]
+			if isCopy and next != nil and next.kind == arm64obj.ItemInstruction and next.instruction != nil and (next.instruction.opcode == arm64.CBZ or next.instruction.opcode == arm64.CBNZ) and next.instruction.rd != nil and next.instruction.rd.kind == arm64.RegisterGPR and next.instruction.rd.width == 64 and next.instruction.rd.number == dst.number
+			{
+				branch = new arm64.Instruction
+				branch.opcode = next.instruction.opcode
+				branch.rd = src
+				branch.immediate = next.instruction.immediate
+				append(forwarded, cleaned[i])
+				append(forwarded, arm64obj.Instruction(branch, next.expression))
+				i += 2
+				continue
+			}
+		}
+		append(forwarded, cleaned[i])
+		i += 1
+	}
+	// Pass 3: pair adjacent 64-bit STR+STR -> STP and LDR+LDR -> LDP.
+	output = new([]arm64obj.Item)
+	i = int64(0)
+	n = len(forwarded)
+	for i < n
+	{
+		if (i + 1) < n
+		{
+			paired, ok = arm64PeepholeTryPair(forwarded[i], forwarded[i + 1], arm64.STR)
 			if ok
 			{
 				append(output, paired)
 				i += 2
 				continue
 			}
-			paired, ok = arm64PeepholeTryPair(cleaned[i], cleaned[i + 1], arm64.LDR)
+			paired, ok = arm64PeepholeTryPair(forwarded[i], forwarded[i + 1], arm64.LDR)
 			if ok
 			{
 				append(output, paired)
@@ -152,7 +266,7 @@ fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
 				continue
 			}
 		}
-		append(output, cleaned[i])
+		append(output, forwarded[i])
 		i += 1
 	}
 	ret output
