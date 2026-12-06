@@ -1,0 +1,159 @@
+@mod mehc
+@inc asm/arm64
+@inc asm/arm64obj
+
+// arm64PeepholeIsPlainMem64 reports whether item is a plain 64-bit unsigned-offset
+// LDR or STR with no relocation expression and a valid 64-bit base register.
+fn arm64PeepholeIsPlainMem64(item:arm64obj.Item, opcode:int64) bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	if i.opcode != opcode or i.rd == nil or i.memory == nil
+	{
+		ret false
+	}
+	if i.memory.mode != arm64.UnsignedOffset or i.memory.index != nil or i.memory.extension != 0 or i.memory.scaled
+	{
+		ret false
+	}
+	base = i.memory.base
+	if base == nil or base.width != 64 or (base.kind != arm64.RegisterSP and base.kind != arm64.RegisterGPR)
+	{
+		ret false
+	}
+	if i.rd.width != 64
+	{
+		ret false
+	}
+	if opcode == arm64.LDR
+	{
+		ret i.rd.kind == arm64.RegisterGPR or i.rd.kind == arm64.RegisterSIMD
+	}
+	ret i.rd.kind == arm64.RegisterGPR or i.rd.kind == arm64.RegisterZero or i.rd.kind == arm64.RegisterSIMD
+}
+
+fn arm64PeepholeTryPair(first:arm64obj.Item, second:arm64obj.Item, opcode:int64) arm64obj.Item, bool
+{
+	if !arm64PeepholeIsPlainMem64(first, opcode) or !arm64PeepholeIsPlainMem64(second, opcode)
+	{
+		ret nil, false
+	}
+	i1 = first.instruction
+	i2 = second.instruction
+	if (i1.rd.kind == arm64.RegisterSIMD) != (i2.rd.kind == arm64.RegisterSIMD)
+	{
+		ret nil, false
+	}
+	b1 = i1.memory.base
+	b2 = i2.memory.base
+	if b1.kind != b2.kind or b1.number != b2.number
+	{
+		ret nil, false
+	}
+	o1 = i1.memory.offset
+	o2 = i2.memory.offset
+	r1:arm64.Register = nil
+	r2:arm64.Register = nil
+	baseOff = int64(0)
+	if o2 == (o1 + 8)
+	{
+		r1 = i1.rd
+		r2 = i2.rd
+		baseOff = o1
+	}
+	else if o1 == (o2 + 8)
+	{
+		r1 = i2.rd
+		r2 = i1.rd
+		baseOff = o2
+	}
+	else
+	{
+		ret nil, false
+	}
+	if baseOff < -512 or baseOff > 504 or ((baseOff % 8) != 0)
+	{
+		ret nil, false
+	}
+	if opcode == arm64.LDR
+	{
+		// Pair loads forbid overlapping destination registers, and the first
+		// load must not have overwritten the base register read by the second.
+		if i1.rd.number == i2.rd.number
+		{
+			ret nil, false
+		}
+		if b1.kind == arm64.RegisterGPR and i1.rd.kind == arm64.RegisterGPR and i1.rd.number == b1.number
+		{
+			ret nil, false
+		}
+	}
+	pair = new arm64.Instruction
+	if opcode == arm64.STR
+	{
+		pair.opcode = arm64.STP
+	}
+	else
+	{
+		pair.opcode = arm64.LDP
+	}
+	pair.rd = r1
+	pair.rt2 = r2
+	pair.memory = new arm64.MemoryOperand(b1, arm64.SignedOffset, baseOff)
+	ret arm64obj.Instruction(pair, nil), true
+}
+
+// arm64PeepholeItems applies Bitwuzla-verified local instruction peepholes:
+// dead consecutive stack-load elimination and adjacent 64-bit STR/LDR pairing
+// into STP/LDP.
+fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
+{
+	// Pass 1: eliminate dead consecutive stack loads to the same register.
+	cleaned = new([]arm64obj.Item)
+	for item = items
+	{
+		if len(cleaned) > 0 and arm64PeepholeIsPlainMem64(item, arm64.LDR) and item.instruction.memory.base.kind == arm64.RegisterSP
+		{
+			prev = cleaned[len(cleaned) - 1]
+			if arm64PeepholeIsPlainMem64(prev, arm64.LDR) and prev.instruction.memory.base.kind == arm64.RegisterSP
+			{
+				if prev.instruction.rd.kind == item.instruction.rd.kind and prev.instruction.rd.number == item.instruction.rd.number
+				{
+					cleaned[len(cleaned) - 1] = item
+					continue
+				}
+			}
+		}
+		append(cleaned, item)
+	}
+	// Pass 2: pair adjacent 64-bit STR+STR -> STP and LDR+LDR -> LDP.
+	output = new([]arm64obj.Item)
+	i = int64(0)
+	n = len(cleaned)
+	for i < n
+	{
+		if (i + 1) < n
+		{
+			paired, ok = arm64PeepholeTryPair(cleaned[i], cleaned[i + 1], arm64.STR)
+			if ok
+			{
+				append(output, paired)
+				i += 2
+				continue
+			}
+			paired, ok = arm64PeepholeTryPair(cleaned[i], cleaned[i + 1], arm64.LDR)
+			if ok
+			{
+				append(output, paired)
+				i += 2
+				continue
+			}
+		}
+		append(output, cleaned[i])
+		i += 1
+	}
+	ret output
+}
