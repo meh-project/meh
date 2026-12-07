@@ -230,6 +230,54 @@ grep -Fq "has no member 'value'" "$dir/managed-missing-field.log" || fail 'missi
 printf 'Passed managed object reuse for %s\n' "$target"
 )
 
+(
+target=linux/amd64
+dir="$work/semantic"
+out="$dir/semantic.o"
+producer=$compiler
+runtime=full
+mkdir -p "$dir/src"
+cat > "$dir/src/types.meh" <<'MEH'
+@mod sample
+class Box
+{
+	value:int64
+	fn Get() int64 { ret self.value }
+	fn BorrowSelf() borrow(self) Box { ret self }
+	fn Combined(extra:int64) int64 { ret self.Get() + extra }
+}
+fn identity[T](v:T) T { ret v }
+fn consumeText(s:take[string]) int64 { ret len(s) }
+MEH
+cat > "$dir/src/keep.meh" <<'MEH'
+@mod sample
+fn UseMethod(b:borrow[Box]) int64 { ret b.Combined(5) }
+fn UseGenericExplicit(x:int64) int64 { ret identity[int64](x) }
+fn UseGenericInferred(x:int64) int64 { ret identity(x) }
+fn UseBorrow(b:borrow[Box]) int64
+{
+	same = b.BorrowSelf()
+	ret same.value
+}
+fn UseTransfer(s:string) int64 { ret consumeText(s) }
+MEH
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 1 }\n' > "$dir/src/a-change.meh"
+export MEH_BACKEND_OBJECT_ONLY=1
+build semantic
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 2 }\n' > "$dir/src/a-change.meh"
+build semantic-edit
+jq -e '[.events[] | select(.kind == "reuse-checked-body" and (.from | endswith("/keep.meh"))) | .to] |
+	contains(["UseMethod", "UseGenericExplicit", "UseGenericInferred", "UseBorrow", "UseTransfer"])' "$dir/semantic-edit.json" >/dev/null ||
+	fail 'method, generic, borrow or transfer bodies were checked again'
+jq -e '[.events[] | select(.kind == "reuse-checked-body" and (.from | endswith("/types.meh"))) | .to] |
+	contains(["Get", "BorrowSelf", "Combined", "consumeText", "identity$int64"])' "$dir/semantic-edit.json" >/dev/null ||
+	fail 'method receiver or generic instance bodies were checked again'
+cp "$out" "$dir/incremental"
+build semantic-clean --force
+cmp "$out" "$dir/incremental" || fail 'semantic object differs from a clean build'
+printf 'Passed semantic cache reuse for methods, generics, borrows and transfers on %s\n' "$target"
+)
+
 # Debug executables contain an N_OSO entry naming the temporary object.
 # Compare each section and verify the dSYM belongs to the linked executable.
 debug_sections() {

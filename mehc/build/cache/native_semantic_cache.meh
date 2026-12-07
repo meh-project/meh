@@ -7,9 +7,14 @@ fn semanticScalar(t:compiler.SType) bool
 	ret t != nil and t.name == "" and t.ownership == "" and !t.nullable and (t.kind == compiler.TK.Bool or t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt or t.kind == compiler.TK.Float)
 }
 
+fn semanticOwnershipAllowed(ownership:string) bool
+{
+	ret ownership == "" or ownership == "borrow:" or ownership == "take:" or syntax.StrHasPrefix(ownership, "borrow(")
+}
+
 fn semanticManagedType(t:compiler.SType) bool
 {
-	if t == nil or t.nullable or (t.ownership != "" and t.ownership != "borrow:")
+	if t == nil or t.nullable or !semanticOwnershipAllowed(t.ownership)
 	{
 		ret false
 	}
@@ -21,7 +26,7 @@ fn semanticManagedType(t:compiler.SType) bool
 	{
 		ret syntax.StrHasPrefix(t.name, "list:")
 	}
-	ret t.kind == compiler.TK.Struct and t.ownership == "borrow:" and t.name != ""
+	ret t.kind == compiler.TK.Struct and t.name != ""
 }
 
 fn semanticCollectionCall(name:string) bool
@@ -29,14 +34,45 @@ fn semanticCollectionCall(name:string) bool
 	ret name == "len" or name == "cap"
 }
 
+fn semanticOwnershipBuiltin(name:string) bool
+{
+	ret name == "take" or name == "destroy"
+}
+
+fn semanticTakenMask(current:[]syntax.Node, original:[]syntax.Node) []bool, bool
+{
+	if len(current) != len(original)
+	{
+		ret nil, false
+	}
+	taken = new([]bool)
+	for i = 0; i < len(current); i += 1
+	{
+		if current[i] == original[i]
+		{
+			append(taken, false)
+			continue
+		}
+		wrapped = current[i]
+		if wrapped == nil or wrapped.kind != syntax.N.Call or wrapped.text != "take" or len(wrapped.parts) != 1 or wrapped.parts[0] != original[i]
+		{
+			ret nil, false
+		}
+		append(taken, true)
+	}
+	ret taken, true
+}
+
 // A name appearing in the module namespace can change a local declaration
-// into an assignment to a global. Managed reads also depend on element types
-// and the layouts of class parameters.
+// into an assignment to a global. Managed reads also depend on element types,
+// class/struct layouts, method tables, generic templates and ownership state.
 class NativeSemanticBody
 {
 	nodes:[]syntax.Node
 	locals:map[string]bool
 	callNames:[]string
+	callGeneric:[]bool
+	callOriginalArgs:[][]syntax.Node
 	managed:bool
 
 	fn init()
@@ -44,6 +80,8 @@ class NativeSemanticBody
 		self.nodes = new([]syntax.Node)
 		self.locals = new(map[string]bool)
 		self.callNames = new([]string)
+		self.callGeneric = new([]bool)
+		self.callOriginalArgs = new([][]syntax.Node)
 	}
 
 	fn collect(nodes:[]syntax.Node) bool
@@ -70,9 +108,25 @@ class NativeSemanticBody
 			{
 				self.managed = true
 			}
+			else if k == syntax.N.New
+			{
+				if len(n.more) + len(n.tail) > 0
+				{
+					ret false
+				}
+				self.managed = true
+			}
 			else if k == syntax.N.Member
 			{
 				if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Name
+				{
+					ret false
+				}
+				self.managed = true
+			}
+			else if k == syntax.N.MemberCall
+			{
+				if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Name or len(n.more) + len(n.tail) > 0
 				{
 					ret false
 				}
@@ -85,9 +139,16 @@ class NativeSemanticBody
 					ret false
 				}
 			}
+			else if k == syntax.N.Assign
+			{
+				if len(n.parts) != 2
+				{
+					ret false
+				}
+			}
 			else if k == syntax.N.Call
 			{
-				if len(n.extra) + len(n.more) + len(n.tail) > 0
+				if len(n.more) + len(n.tail) > 0
 				{
 					ret false
 				}
@@ -106,7 +167,7 @@ class NativeSemanticBody
 					ret false
 				}
 			}
-			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and k != syntax.N.Break and k != syntax.N.Continue and k != syntax.N.Group and k != syntax.N.Unary and k != syntax.N.IntLit and k != syntax.N.FloatLit and k != syntax.N.BoolLit and k != syntax.N.RuneLit and k != syntax.N.Name and k != syntax.N.CommentLine
+			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and k != syntax.N.Break and k != syntax.N.Continue and k != syntax.N.Group and k != syntax.N.Unary and k != syntax.N.IntLit and k != syntax.N.FloatLit and k != syntax.N.BoolLit and k != syntax.N.RuneLit and k != syntax.N.Name and k != syntax.N.ExprStmt and k != syntax.N.CommentLine
 			{
 				ret false
 			}
@@ -115,11 +176,29 @@ class NativeSemanticBody
 				ret false
 			}
 			append(self.nodes, n)
+			if k == syntax.N.Call
+			{
+				orig = new([]syntax.Node)
+				for arg = n.parts
+				{
+					append(orig, arg)
+				}
+				append(self.callOriginalArgs, orig)
+			}
+			else if k == syntax.N.MemberCall
+			{
+				orig = new([]syntax.Node)
+				for arg = n.extra
+				{
+					append(orig, arg)
+				}
+				append(self.callOriginalArgs, orig)
+			}
 			if len(n.parts) > 0 and !self.collect(n.parts)
 			{
 				ret false
 			}
-			if len(n.extra) > 0 and !self.collect(n.extra)
+			if k != syntax.N.Call and len(n.extra) > 0 and !self.collect(n.extra)
 			{
 				ret false
 			}
@@ -137,16 +216,36 @@ class NativeSemanticBody
 
 	fn key(n:syntax.Node, sig:compiler.FnSig, a:compiler.Analyzer) string
 	{
-		if !self.collect(n.tail) or (self.managed and sig.ownership == "manual")
+		if !self.collect(n.tail)
 		{
 			ret ""
 		}
 		w = new NativeFragmentWriter
+		seen = new(map[string]bool)
 		w.text(a.primaryModule())
 		w.text(sig.module)
+		if n.kind == syntax.N.Method
+		{
+			selfVar = a.scopes[0]["self"]
+			if selfVar == nil or selfVar.typ == nil or selfVar.typ.kind != compiler.TK.Struct or syntax.StrHasPrefix(selfVar.typ.name, "__") or len(a.scopes[0]) != 1 + len(n.extra)
+			{
+				ret ""
+			}
+			self.locals["self"] = true
+			w.text("method")
+			w.text(selfVar.typ.name)
+			if !writeSemanticStructInfo(w, selfVar.typ.name, a, seen)
+			{
+				ret ""
+			}
+		}
+		else
+		{
+			w.text("function")
+		}
 		w.text(n.text)
 		w.number(n.line)
-		if !writeSemanticSignature(w, sig, a, sig.ownership == "manual")
+		if !writeSemanticSignature(w, sig, a, seen)
 		{
 			ret ""
 		}
@@ -159,27 +258,63 @@ class NativeSemanticBody
 		{
 			if node.kind == syntax.N.VarDecl
 			{
-				parameter = a.findVariable(node.text)
-				if parameter != nil and parameter.typ.kind == compiler.TK.Struct
-				{
-					ret ""
-				}
 				if a.globals[a.globalKey(node.text, a.curModule)] != nil or a.consts[a.constantKey(node.text, a.curModule)] != nil
 				{
 					ret ""
 				}
 			}
-			if node.kind == syntax.N.Type and !a.semanticCacheTypeName(node.text)
+			if node.kind == syntax.N.Type
 			{
-				ret ""
+				if !writeSemanticNamedType(w, node.text, a, seen)
+				{
+					ret ""
+				}
+			}
+			if node.kind == syntax.N.New
+			{
+				if !writeSemanticNamedType(w, node.text, a, seen)
+				{
+					ret ""
+				}
 			}
 			if node.kind == syntax.N.Member
 			{
 				receiver = a.findVariable(node.parts[0].text)
-				if receiver == nil or receiver.typ.kind != compiler.TK.Struct or receiver.typ.ownership != "borrow:"
+				if receiver != nil
+				{
+					if receiver.typ == nil or receiver.typ.kind != compiler.TK.Struct or !semanticOwnershipAllowed(receiver.typ.ownership)
+					{
+						ret ""
+					}
+					if !writeSemanticStructInfo(w, receiver.typ.name, a, seen)
+					{
+						ret ""
+					}
+				}
+				else if !self.locals[node.parts[0].text]
 				{
 					ret ""
 				}
+			}
+			if node.kind == syntax.N.MemberCall
+			{
+				receiver = a.findVariable(node.parts[0].text)
+				if receiver != nil
+				{
+					if receiver.typ == nil or receiver.typ.kind != compiler.TK.Struct or !semanticOwnershipAllowed(receiver.typ.ownership)
+					{
+						ret ""
+					}
+					if !writeSemanticStructInfo(w, receiver.typ.name, a, seen)
+					{
+						ret ""
+					}
+				}
+				else if !self.locals[node.parts[0].text]
+				{
+					ret ""
+				}
+				w.text(node.text)
 			}
 			if node.kind == syntax.N.Call
 			{
@@ -187,14 +322,15 @@ class NativeSemanticBody
 				{
 					ret ""
 				}
-				if semanticCollectionCall(node.text)
+				if semanticCollectionCall(node.text) or semanticOwnershipBuiltin(node.text)
 				{
-					if a.visibleGlobalCallback(node.text) != nil or len(node.parts) != 1
+					if a.visibleGlobalCallback(node.text) != nil or len(node.parts) != 1 or len(node.extra) != 0
 					{
 						ret ""
 					}
-					w.text(node.text)
+					w.text("builtin:" + node.text)
 					append(self.callNames, node.text)
+					append(self.callGeneric, false)
 					continue
 				}
 				target = a.semanticCallName(node.text)
@@ -202,12 +338,35 @@ class NativeSemanticBody
 				{
 					ret ""
 				}
+				calleeSig = a.functions[target]
 				w.text(target)
-				if !writeSemanticSignature(w, a.functions[target], a, sig.ownership == "manual")
+				if len(calleeSig.typeParams) > 0
+				{
+					for tp = node.extra
+					{
+						if !writeSemanticNamedType(w, tp.text, a, seen)
+						{
+							ret ""
+						}
+					}
+					if !writeSemanticGenericTemplate(w, target, calleeSig, a)
+					{
+						ret ""
+					}
+					append(self.callNames, target)
+					append(self.callGeneric, true)
+					continue
+				}
+				if len(node.extra) != 0
+				{
+					ret ""
+				}
+				if !writeSemanticSignature(w, calleeSig, a, seen)
 				{
 					ret ""
 				}
 				append(self.callNames, target)
+				append(self.callGeneric, false)
 			}
 			if node.kind == syntax.N.Name
 			{
@@ -233,12 +392,119 @@ class NativeSemanticBody
 	}
 }
 
-fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig, a:compiler.Analyzer, manual:bool) bool
+fn writeSemanticNamedType(w:NativeFragmentWriter, name:string, a:compiler.Analyzer, seen:map[string]bool) bool
 {
+	if a.semanticCacheTypeName(name)
+	{
+		w.text("prim:" + name)
+		ret true
+	}
+	if syntax.StrHasPrefix(name, "list:")
+	{
+		w.text("list:")
+		ret writeSemanticNamedType(w, name[5:nil], a, seen)
+	}
+	if a.structs[name] != nil
+	{
+		w.text("struct:" + name)
+		ret writeSemanticStructInfo(w, name, a, seen)
+	}
+	if a.curModule != "" and a.structs[a.curModule + "." + name] != nil
+	{
+		full = a.curModule + "." + name
+		w.text("struct:" + full)
+		ret writeSemanticStructInfo(w, full, a, seen)
+	}
+	ret false
+}
+
+fn writeSemanticStructInfo(w:NativeFragmentWriter, name:string, a:compiler.Analyzer, seen:map[string]bool) bool
+{
+	if seen[name]
+	{
+		w.text("seen:" + name)
+		ret true
+	}
+	info = a.structs[name]
+	if info == nil or info.isUnion or info.isVariant or a.enums[name] != nil or a.deferCellTypes[name] != nil
+	{
+		ret false
+	}
+	seen[name] = true
+	w.text("struct-def:" + name)
+	w.text(info.source)
+	w.flag(info.isClass)
+	w.number(len(info.fields))
+	for field = info.fields
+	{
+		w.text(field.name)
+		if !writeSemanticType(w, field.typ)
+		{
+			ret false
+		}
+		if field.typ.kind == compiler.TK.List and !writeSemanticNamedType(w, field.typ.name[5:nil], a, seen)
+		{
+			ret false
+		}
+		if field.typ.kind == compiler.TK.Struct and !writeSemanticStructInfo(w, field.typ.name, a, seen)
+		{
+			ret false
+		}
+	}
+	methodNames = new([]string)
+	for mname, _ = info.methods
+	{
+		append(methodNames, mname)
+	}
+	methodNames = compiler.SortStrings(methodNames)
+	w.number(len(methodNames))
+	for mname = methodNames
+	{
+		w.text(mname)
+		if !writeSemanticSignature(w, info.methods[mname], a, seen)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn writeSemanticGenericTemplate(w:NativeFragmentWriter, target:string, sig:compiler.FnSig, a:compiler.Analyzer) bool
+{
+	node = a.functionNodes[target]
+	if node == nil
+	{
+		ret false
+	}
+	w.text("generic")
 	w.text(sig.ownership)
 	w.flag(sig.noreturn)
 	w.flag(sig.unsafe)
-	for index, group = [sig.params, sig.results]
+	w.number(sig.borrowResultParameter)
+	w.numbers(sig.borrowResultParameters)
+	for group = [sig.typeParams, sig.typeConstraints, sig.paramNames, sig.resultNames]
+	{
+		w.number(len(group))
+		for entry = group
+		{
+			w.text(entry)
+		}
+	}
+	ret writeParseNodes(w, node.tail, 0)
+}
+
+fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig, a:compiler.Analyzer, seen:map[string]bool) bool
+{
+	if sig == nil or len(sig.typeParams) > 0
+	{
+		ret false
+	}
+	w.text(sig.ownership)
+	w.flag(sig.noreturn)
+	w.flag(sig.unsafe)
+	w.number(sig.borrowResultParameter)
+	w.numbers(sig.borrowResultParameters)
+	for group = [sig.params, sig.results]
 	{
 		w.number(len(group))
 		for t = group
@@ -251,36 +517,13 @@ fn writeSemanticSignature(w:NativeFragmentWriter, sig:compiler.FnSig, a:compiler
 			{
 				continue
 			}
-			if manual or sig.ownership == "manual"
+			if t.kind == compiler.TK.List and !writeSemanticNamedType(w, t.name[5:nil], a, seen)
 			{
 				ret false
 			}
-			if t.kind == compiler.TK.List and !a.semanticCacheTypeName(t.name[5:nil])
+			if t.kind == compiler.TK.Struct and !writeSemanticStructInfo(w, t.name, a, seen)
 			{
 				ret false
-			}
-			if t.kind != compiler.TK.Struct
-			{
-				continue
-			}
-			info = a.structs[t.name]
-			if index != 0 or info == nil or !info.isClass or info.isUnion or info.isVariant or a.enums[t.name] != nil or a.deferCellTypes[t.name] != nil
-			{
-				ret false
-			}
-			w.text(info.source)
-			w.number(len(info.fields))
-			for field = info.fields
-			{
-				w.text(field.name)
-				if field.typ.kind == compiler.TK.Struct or !writeSemanticType(w, field.typ)
-				{
-					ret false
-				}
-				if field.typ.kind == compiler.TK.List and !a.semanticCacheTypeName(field.typ.name[5:nil])
-				{
-					ret false
-				}
 			}
 		}
 	}
@@ -318,6 +561,7 @@ fn writeSemanticType(w:NativeFragmentWriter, t:compiler.SType) bool
 	w.text(t.ownership)
 	ret true
 }
+
 fn readSemanticType(r:NativeFragmentReader) compiler.SType
 {
 	kind = r.number()
@@ -338,7 +582,7 @@ fn readSemanticType(r:NativeFragmentReader) compiler.SType
 	ret t
 }
 
-fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]syntax.Diagnostic, base:int64) []byte
+fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]syntax.Diagnostic, instantiations:[]compiler.CheckedInstantiation, base:int64) []byte
 {
 	w = new NativeFragmentWriter
 	w.flag(a.currentReturns)
@@ -354,6 +598,16 @@ fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]sy
 		w.number(d.column)
 		w.flag(d.precise)
 	}
+	w.number(len(instantiations))
+	for inst = instantiations
+	{
+		w.text(inst.name)
+		w.number(len(inst.typeArgs))
+		for arg = inst.typeArgs
+		{
+			w.text(arg)
+		}
+	}
 	scope = a.scopes[0]
 	w.number(len(scope))
 	for name, v = scope
@@ -361,6 +615,18 @@ fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]sy
 		w.text(name)
 		w.flag(a.readBindings[v.bindingIdentity])
 		w.flag(v.constant)
+		w.flag(v.owned)
+		w.flag(v.moved)
+		w.flag(v.maybeMoved)
+		w.flag(v.unique)
+		w.text(v.ownership)
+		w.text(v.borrowSource)
+		w.text(v.borrowReturnSource)
+		w.number(len(v.borrowSources))
+		for bs = v.borrowSources
+		{
+			w.text(bs)
+		}
 		w.number(v.bindingIdentity - base)
 		w.number(v.declarationLine)
 		if !writeSemanticType(w, v.typ)
@@ -369,6 +635,7 @@ fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]sy
 		}
 	}
 	call = 0
+	argIdx = 0
 	for n = body.nodes
 	{
 		if n.kind == syntax.N.VarDecl
@@ -378,15 +645,47 @@ fn storeSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, warnings:[]sy
 		if n.kind == syntax.N.Call
 		{
 			target = a.scalarExpressionTypes.CallTarget(n)
-			if semanticCollectionCall(n.text) and a.scalarExpressionTypes.CollectionBuiltin(n)
+			isBuiltin = semanticOwnershipBuiltin(body.callNames[call])
+			if semanticCollectionCall(body.callNames[call]) and a.scalarExpressionTypes.CollectionBuiltin(n)
 			{
-				target = n.text
+				target = body.callNames[call]
 			}
-			if target != body.callNames[call]
+			if !body.callGeneric[call] and !isBuiltin and target != body.callNames[call]
 			{
 				ret nil
 			}
+			w.text(n.text)
+			w.text(n.text2)
+			w.text(target)
+			w.flag(len(n.extra) == 0)
+			taken, ok = semanticTakenMask(n.parts, body.callOriginalArgs[argIdx])
+			if !ok
+			{
+				ret nil
+			}
+			w.number(len(taken))
+			for flag = taken
+			{
+				w.flag(flag)
+			}
 			call += 1
+			argIdx += 1
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			w.text(a.scalarExpressionTypes.CallTarget(n))
+			w.flag(a.scalarExpressionTypes.MethodCall(n))
+			taken, ok = semanticTakenMask(n.extra, body.callOriginalArgs[argIdx])
+			if !ok
+			{
+				ret nil
+			}
+			w.number(len(taken))
+			for flag = taken
+			{
+				w.flag(flag)
+			}
+			argIdx += 1
 		}
 		t = a.scalarExpressionTypes.Type(n)
 		if !writeSemanticType(w, t)
@@ -432,6 +731,20 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 		column = r.number()
 		append(warnings, new syntax.Diagnostic("warning", message, path, dl, column, r.number() != 0))
 	}
+	instantiations = new([]compiler.CheckedInstantiation)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		inst = new compiler.CheckedInstantiation
+		inst.name = r.text()
+		inst.typeArgs = new([]string)
+		argCount = r.count()
+		for j = 0; j < argCount and !r.failed; j += 1
+		{
+			append(inst.typeArgs, r.text())
+		}
+		append(instantiations, inst)
+	}
 	scope = new(map[string]compiler.VarInfo)
 	readNames = new([]string)
 	count = r.count()
@@ -440,6 +753,23 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 		name = r.text()
 		used = r.number() != 0
 		constant = r.number() != 0
+		owned = r.number() != 0
+		moved = r.number() != 0
+		maybeMoved = r.number() != 0
+		unique = r.number() != 0
+		ownership = r.text()
+		borrowSource = r.text()
+		borrowReturnSource = r.text()
+		bsCount = r.count()
+		borrowSources:[]string = nil
+		if bsCount > 0
+		{
+			borrowSources = new([]string)
+			for j = 0; j < bsCount and !r.failed; j += 1
+			{
+				append(borrowSources, r.text())
+			}
+		}
 		id = r.number()
 		decl = r.number()
 		t = readSemanticType(r)
@@ -448,6 +778,14 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 			ret false
 		}
 		v = new compiler.VarInfo(t, constant)
+		v.owned = owned
+		v.moved = moved
+		v.maybeMoved = maybeMoved
+		v.unique = unique
+		v.ownership = ownership
+		v.borrowSource = borrowSource
+		v.borrowReturnSource = borrowReturnSource
+		v.borrowSources = borrowSources
 		v.bindingIdentity = base + id
 		v.declarationSource = a.currentSource
 		v.declarationLine = decl
@@ -464,6 +802,36 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 		if n.kind == syntax.N.VarDecl
 		{
 			_ = r.text()
+		}
+		if n.kind == syntax.N.Call
+		{
+			_ = r.text()
+			_ = r.text()
+			_ = r.text()
+			_ = r.number()
+			takenCount = r.count()
+			if takenCount != len(n.parts)
+			{
+				ret false
+			}
+			for j = 0; j < takenCount and !r.failed; j += 1
+			{
+				_ = r.number()
+			}
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			_ = r.text()
+			_ = r.number()
+			takenCount = r.count()
+			if takenCount != len(n.extra)
+			{
+				ret false
+			}
+			for j = 0; j < takenCount and !r.failed; j += 1
+			{
+				_ = r.number()
+			}
 		}
 		_ = readSemanticType(r)
 		b = readSemanticType(r)
@@ -482,9 +850,21 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 	}
 	for name, v = scope
 	{
-		if a.scopes[0][name] == nil
+		existing = a.scopes[0][name]
+		if existing == nil
 		{
 			a.scopes[0][name] = v
+		}
+		else
+		{
+			existing.owned = v.owned
+			existing.moved = v.moved
+			existing.maybeMoved = v.maybeMoved
+			existing.unique = v.unique
+			existing.ownership = v.ownership
+			existing.borrowSource = v.borrowSource
+			existing.borrowReturnSource = v.borrowReturnSource
+			existing.borrowSources = v.borrowSources
 		}
 	}
 	for name = readNames
@@ -493,6 +873,9 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 	}
 	r.at = facts
 	call = 0
+	takenNodes = new([]syntax.Node)
+	takenSlots = new([]int64)
+	takenIsMember = new([]bool)
 	for n = body.nodes
 	{
 		if n.kind == syntax.N.VarDecl
@@ -501,16 +884,62 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 		}
 		if n.kind == syntax.N.Call
 		{
-			n.text = body.callNames[call]
-			call += 1
-			if semanticCollectionCall(n.text)
+			finalText = r.text()
+			finalText2 = r.text()
+			finalTarget = r.text()
+			clearExtra = r.number() != 0
+			takenCount = r.count()
+			for j = 0; j < takenCount; j += 1
+			{
+				if r.number() != 0
+				{
+					append(takenNodes, n)
+					append(takenSlots, j)
+					append(takenIsMember, false)
+				}
+			}
+			isBuiltin = semanticOwnershipBuiltin(body.callNames[call])
+			n.text = finalText
+			n.text2 = finalText2
+			if clearExtra and len(n.extra) > 0
+			{
+				n.extra = new([]syntax.Node)
+			}
+			if semanticCollectionCall(body.callNames[call]) and finalTarget == body.callNames[call]
 			{
 				a.scalarExpressionTypes.recordCollectionBuiltin(n)
 			}
-			else
+			else if !isBuiltin and finalTarget != ""
 			{
-				a.usedFunctions[n.text] = true
+				a.usedFunctions[finalTarget] = true
 				a.scalarExpressionTypes.recordCall(n)
+			}
+			call += 1
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			target = r.text()
+			isMethod = r.number() != 0
+			takenCount = r.count()
+			for j = 0; j < takenCount; j += 1
+			{
+				if r.number() != 0
+				{
+					append(takenNodes, n)
+					append(takenSlots, j)
+					append(takenIsMember, true)
+				}
+			}
+			if target != ""
+			{
+				if isMethod
+				{
+					a.scalarExpressionTypes.recordMethodCall(n, target)
+				}
+				else
+				{
+					a.scalarExpressionTypes.recordModuleCall(n, target)
+				}
 			}
 		}
 		t = readSemanticType(r)
@@ -524,10 +953,29 @@ fn restoreSemanticBody(body:NativeSemanticBody, a:compiler.Analyzer, data:[]byte
 			a.scalarExpressionTypes.restoreLocalBinding(n, b, base + r.number())
 		}
 	}
+	// Apply taken-argument AST wrappers after all child expression types are restored
+	// so takenBindingExpression copies the restored argument type onto the wrapper.
+	for i = 0; i < len(takenNodes); i += 1
+	{
+		callNode = takenNodes[i]
+		slot = takenSlots[i]
+		if takenIsMember[i]
+		{
+			callNode.extra[slot] = a.takenBindingExpression(callNode.extra[slot])
+		}
+		else
+		{
+			callNode.parts[slot] = a.takenBindingExpression(callNode.parts[slot])
+		}
+	}
 	a.currentReturns = returns
 	a.flowContinues = flows
 	a.curLine = line
 	a.nextManualBindingIdentity = base + delta
+	for inst = instantiations
+	{
+		a.instantiate(inst.name, inst.typeArgs)
+	}
 	ret true
 }
 
@@ -539,10 +987,10 @@ fn runNativeSemanticAnalysis(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOp
 		ret a.run(items)
 	}
 	config = cacheField(table.compact.str()) + cacheField(table.unrollBindings.str()) + cacheField(a.runtimeBasic.str()) + cacheField(a.freestanding.str()) + cacheField(a.testMode.str())
-	files = new NativeSourceObjects(a.sourceInputs, o, "checked-body-v3/" + a.primaryPath, config)
+	files = new NativeSourceObjects(a.sourceInputs, o, "checked-body-v4/" + a.primaryPath, config)
 	a.checkedBody = fn (analyser:compiler.Analyzer, n:syntax.Node, sig:compiler.FnSig) bool
 	{
-		if n.kind != syntax.N.Function or sig.compilerPrivate or sig.naked or sig.unsafe or len(sig.typeParams) > 0 or len(analyser.errors) > 0 or len(n.tail) == 0 or len(analyser.scopes) != 1 or analyser.expectedType == nil or analyser.expectedType.kind != compiler.TK.Invalid
+		if (n.kind != syntax.N.Function and n.kind != syntax.N.Method) or sig.compilerPrivate or sig.naked or sig.unsafe or len(sig.typeParams) > 0 or len(analyser.errors) > 0 or len(n.tail) == 0 or len(analyser.scopes) != 1 or analyser.expectedType == nil or analyser.expectedType.kind != compiler.TK.Invalid
 		{
 			ret false
 		}
@@ -552,24 +1000,34 @@ fn runNativeSemanticAnalysis(a:compiler.Analyzer, items:[]syntax.Node, o:BuildOp
 		{
 			ret false
 		}
-		file = files.file(n.source)
+		source = analyser.currentSource
+		if source == ""
+		{
+			source = n.source
+		}
+		file = files.file(source)
 		if file == nil
 		{
 			ret false
 		}
 		if restoreSemanticBody(body, analyser, file.read(key))
 		{
-			compiler.RecordDecision("reuse-checked-body", n.source, n.text, "")
+			compiler.RecordDecision("reuse-checked-body", source, n.text, "")
 			ret true
 		}
 		base = analyser.nextManualBindingIdentity
+		prevWarnings = analyser.checkedWarnings
+		prevInstantiations = analyser.checkedInstantiations
 		analyser.checkedWarnings = new([]syntax.Diagnostic)
+		analyser.checkedInstantiations = new([]compiler.CheckedInstantiation)
 		analyser.analyseStatements(n.tail)
 		warnings = analyser.checkedWarnings
-		analyser.checkedWarnings = nil
+		instantiations = analyser.checkedInstantiations
+		analyser.checkedWarnings = prevWarnings
+		analyser.checkedInstantiations = prevInstantiations
 		if len(analyser.errors) == 0
 		{
-			file.store(key, storeSemanticBody(body, analyser, warnings, base))
+			file.store(key, storeSemanticBody(body, analyser, warnings, instantiations, base))
 		}
 		ret true
 	}
