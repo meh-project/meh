@@ -13,6 +13,8 @@ class AMD64SourceDependencies
 	targets:map[string]string
 	nodeIds:map[uint64]int64
 	nodes:[]syntax.Node
+	seenStructs:map[string]bool
+	seenInterfaces:map[string]bool
 
 	fn init(code:AMD64LeafCode)
 	{
@@ -21,6 +23,8 @@ class AMD64SourceDependencies
 		self.targets = new(map[string]string)
 		self.nodeIds = new(map[uint64]int64)
 		self.nodes = new([]syntax.Node)
+		self.seenStructs = new(map[string]bool)
+		self.seenInterfaces = new(map[string]bool)
 	}
 
 	fn addNode(n:syntax.Node)
@@ -61,28 +65,79 @@ class AMD64SourceDependencies
 				ret false
 			}
 			element = self.code.module.analyser.storedTypeFromName(t.name[5:nil])
-			ret amd64LeafType(element) and !amd64RuntimeHandleType(element)
+			ret self.typ(element)
+		}
+		if t.kind == compiler.TK.Interface
+		{
+			if t.name == "any" or strings.HasPrefix(t.name, "fn:")
+			{
+				ret true
+			}
+			iface = self.code.module.analyser.interfaces[t.name]
+			if iface == nil
+			{
+				ret false
+			}
+			if self.seenInterfaces[t.name]
+			{
+				ret true
+			}
+			self.seenInterfaces[t.name] = true
+			names = new([]string)
+			for name, _ = iface.methods
+			{
+				append(names, name)
+			}
+			names = compiler.SortStrings(names)
+			w.number(len(names))
+			for name = names
+			{
+				w.text(name)
+				if !self.signature(iface.methods[name])
+				{
+					ret false
+				}
+			}
+			ret true
 		}
 		if t.kind != compiler.TK.Struct
 		{
 			ret false
 		}
 		info = self.code.module.analyser.structs[t.name]
-		if info == nil or info.isUnion or info.isVariant or len(info.methods) != 0
+		if info == nil or info.isUnion or info.isVariant
 		{
 			ret false
 		}
+		if self.seenStructs[t.name]
+		{
+			ret true
+		}
+		self.seenStructs[t.name] = true
 		w.flag(info.isClass)
 		w.number(len(info.fields))
 		for field = info.fields
 		{
-			if !amd64LeafType(field.typ) or amd64RuntimeHandleType(field.typ)
+			w.text(field.name)
+			if !self.typ(field.typ)
 			{
 				ret false
 			}
-			w.text(field.name)
-			w.number(field.typ.kind)
-			w.number(field.typ.width)
+		}
+		methods = new([]string)
+		for name, _ = info.methods
+		{
+			append(methods, name)
+		}
+		methods = compiler.SortStrings(methods)
+		w.number(len(methods))
+		for name = methods
+		{
+			w.text(name)
+			if !self.signature(info.methods[name])
+			{
+				ret false
+			}
 		}
 		ret true
 	}
@@ -111,40 +166,32 @@ class AMD64SourceDependencies
 		ret true
 	}
 
-	fn call(n:syntax.Node) bool
+	fn directTarget(name:string) bool
 	{
 		code = self.code
-		if code.types.Conversion(n)
-		{
-			self.proof.text("conversion")
-			ret true
-		}
-		if (n.text == "len" or n.text == "cap") and len(n.parts) == 1 and code.types.CallTarget(n) == ""
-		{
-			t = code.types.Type(n.parts[0])
-			if (code.stringType(t) and n.text == "len") or (code.listType(t) and code.types.CollectionBuiltin(n))
-			{
-				self.proof.text(n.text)
-				ret true
-			}
-		}
 		module = code.module
-		name = code.types.CallTarget(n)
-		if name == ""
-		{
-			ret false
-		}
 		sig = module.analyser.functions[name]
 		node = module.analyser.functionNodes[name]
-		if node == nil or node.kind != syntax.N.Function or !self.signature(sig) or sig.module != code.currentFunction.sig.module or sig.module == "runtime" or module.rawCallRoles[amd64RecordAddressKey(node)] != nil
+		if sig == nil and code.currentFunction.sig.module != "" and !strings.HasPrefix(name, code.currentFunction.sig.module + ".")
+		{
+			qualified = code.currentFunction.sig.module + "." + name
+			sig = module.analyser.functions[qualified]
+			node = module.analyser.functionNodes[qualified]
+		}
+		if node == nil or (node.kind != syntax.N.Function and node.kind != syntax.N.Method) or !self.signature(sig) or sig.module != code.currentFunction.sig.module or sig.module == "runtime"
 		{
 			ret false
 		}
-		for group = [sig.params, sig.results]
+		rawRoles = module.rawCallRoles[amd64RecordAddressKey(node)]
+		if rawRoles != nil
 		{
-			for t = group
+			if rawRoles.result or amd64RawMultipleResults(rawRoles)
 			{
-				if !amd64LeafType(t)
+				ret false
+			}
+			for flag = rawRoles.parameters
+			{
+				if flag
 				{
 					ret false
 				}
@@ -192,10 +239,6 @@ class AMD64SourceDependencies
 		if !exported and node != code.currentFunction.node and code.pipeline == "registers" and len(module.globals) == 0 and len(node.tail) == 1 and node.tail[0].kind == syntax.N.Return and len(node.tail[0].parts) == 1
 		{
 			inlineKey = nativeScalarSignature(node, sig, nil)
-			if inlineKey == ""
-			{
-				ret false
-			}
 			self.proof.text(inlineKey)
 			self.proof.text(node.section)
 			self.proof.number(node.align)
@@ -207,9 +250,48 @@ class AMD64SourceDependencies
 		ret true
 	}
 
+	fn call(n:syntax.Node) bool
+	{
+		code = self.code
+		if code.types.Conversion(n)
+		{
+			self.proof.text("conversion")
+			ret true
+		}
+		if (n.text == "len" or n.text == "cap") and len(n.parts) == 1 and code.types.CallTarget(n) == ""
+		{
+			t = code.types.Type(n.parts[0])
+			if (code.stringType(t) and n.text == "len") or (code.listType(t) and code.types.CollectionBuiltin(n))
+			{
+				self.proof.text(n.text)
+				ret true
+			}
+		}
+		callable = code.types.Callable(n)
+		if callable != nil
+		{
+			self.proof.text("callable")
+			if !self.typ(callable.typ)
+			{
+				ret false
+			}
+			if callable.node != nil and !self.tree(callable.node, 0)
+			{
+				ret false
+			}
+			ret true
+		}
+		name = code.types.CallTarget(n)
+		if name == ""
+		{
+			ret false
+		}
+		ret self.directTarget(name)
+	}
+
 	fn tree(n:syntax.Node, depth:int64) bool
 	{
-		if n == nil or depth > 192 or n.coFlag != 0 or n.coLoopFlag != 0
+		if n == nil or depth > 192 or n.coLoopFlag != 0
 		{
 			ret false
 		}
@@ -219,6 +301,7 @@ class AMD64SourceDependencies
 		w.text(n.text)
 		w.number(n.value)
 		w.flag(n.flag)
+		w.number(n.coFlag)
 		if n.boundEnum != ""
 		{
 			info = self.code.module.analyser.enums[n.boundEnum]
@@ -267,31 +350,104 @@ class AMD64SourceDependencies
 				if n.boundGlobal == "" and n.text != "_"
 				{
 					b = self.code.types.Binding(n)
-					if b == nil or !self.typ(b.typ)
+					if b == nil
 					{
-						ret false
-					}
-					home = self.code.homes[b.identity]
-					if self.code.recordHomes != nil
-					{
-						record = self.code.recordHomes.bindings[b.identity]
-						if record != nil
+						if n.kind == syntax.N.Name
 						{
-							home = record.first
-							w.number(record.pointer)
-							w.number(record.parameterSlot)
-							w.flag(record.conditional)
-							w.flag(record.initialised)
-							w.flag(record.tree)
+							refType = self.code.types.Type(n)
+							if refType != nil and refType.kind == compiler.TK.Interface and strings.HasPrefix(refType.name, "fn:") and self.code.module.analyser.structs["__fnref_" + n.text] != nil
+							{
+								w.text("__fnref_" + n.text)
+								if !self.typ(new compiler.SType(compiler.TK.Struct, 0, "__fnref_" + n.text))
+								{
+									ret false
+								}
+							}
+							else
+							{
+								ret false
+							}
+						}
+						else
+						{
+							ret false
 						}
 					}
-					if home == 0
+					else
+					{
+						if !self.typ(b.typ)
+						{
+							ret false
+						}
+						home = self.code.homes[b.identity]
+						if self.code.recordHomes != nil
+						{
+							record = self.code.recordHomes.bindings[b.identity]
+							if record != nil
+							{
+								home = record.first
+								w.number(record.pointer)
+								w.number(record.parameterSlot)
+								w.flag(record.conditional)
+								w.flag(record.initialised)
+								w.flag(record.tree)
+							}
+						}
+						if home == 0
+						{
+							ret false
+						}
+						w.number(home)
+						if len(self.code.functionTables) != 0
+						{
+							w.number(self.code.functionTables[b.identity])
+						}
+						else
+						{
+							w.number(0)
+						}
+					}
+				}
+			}
+			case syntax.N.Lambda:
+			{
+				w.text(n.text2)
+				if n.text2 != "" and !self.typ(new compiler.SType(compiler.TK.Struct, 0, n.text2))
+				{
+					ret false
+				}
+			}
+			case syntax.N.MemberCall:
+			{
+				target = self.code.types.CallTarget(n)
+				if target != ""
+				{
+					if !self.directTarget(target)
 					{
 						ret false
 					}
-					w.number(home)
+				}
+				else if len(n.parts) != 1 or !self.typ(self.code.types.Type(n.parts[0]))
+				{
+					ret false
 				}
 			}
+			case syntax.N.New:
+			{
+				created = self.code.types.Type(n)
+				if created != nil and created.kind == compiler.TK.Struct
+				{
+					info = self.code.module.analyser.structs[created.name]
+					if info != nil and compiler.ClassConstructionCallsInit(n, info)
+					{
+						if !self.directTarget("$method." + created.name + ".init")
+						{
+							ret false
+						}
+					}
+				}
+			}
+			case syntax.N.CallIndirect, syntax.N.Co: w.number(0)
 			case syntax.N.Member:
 			{
 				if n.boundGlobal != ""
@@ -349,7 +505,7 @@ class AMD64SourceDependencies
 					ret false
 				}
 			}
-			case syntax.N.IntLit, syntax.N.RuneLit, syntax.N.BoolLit, syntax.N.FloatLit, syntax.N.StringLit, syntax.N.Unary, syntax.N.Group, syntax.N.If, syntax.N.For, syntax.N.Return, syntax.N.Break, syntax.N.Continue, syntax.N.ExprStmt, syntax.N.Assign, syntax.N.Type, syntax.N.CommentLine: w.number(0)
+			case syntax.N.IntLit, syntax.N.RuneLit, syntax.N.BoolLit, syntax.N.FloatLit, syntax.N.StringLit, syntax.N.NilLit, syntax.N.Unary, syntax.N.Group, syntax.N.If, syntax.N.For, syntax.N.Return, syntax.N.Break, syntax.N.Continue, syntax.N.ExprStmt, syntax.N.Assign, syntax.N.Type, syntax.N.CommentLine: w.number(0)
 			default: ret false
 		}
 		t = self.code.types.Type(n)
@@ -358,17 +514,26 @@ class AMD64SourceDependencies
 		{
 			ret false
 		}
+		id = amd64RecordAddressKey(n)
 		h = self.code.heap
 		if h != nil
 		{
-			id = amd64RecordAddressKey(n)
 			w.number(h.entries[id])
 			w.number(h.loops[id])
 			d = h.firstDeclarations[id]
 			w.number(self.code.homes[d])
 			w.flag(self.code.provenMapBindings[d])
 		}
-		for group = [n.parts, n.extra, n.more, n.tail]
+		if self.code.cancellationBase != 0 and len(self.code.cancellationTemporaries) != 0
+		{
+			w.numbers(self.code.cancellationTemporaries[id])
+		}
+		groups = [n.parts, n.extra, n.more, n.tail]
+		if n.kind == syntax.N.Lambda
+		{
+			groups = [n.parts]
+		}
+		for group = groups
 		{
 			w.number(len(group))
 			for part = group
@@ -386,7 +551,7 @@ class AMD64SourceDependencies
 	{
 		c = self.code
 		f = c.currentFunction
-		if n.kind != syntax.N.Function or !self.signature(sig) or (c.valueRecords != nil and len(c.valueRecords.flags) != 0) or len(c.defers) != 0 or c.cancellationBase != 0 or f.rawRoles != nil or f.rawReturnRole != 0 or len(c.rawPointerFlags) != 0 or c.module.threadSanitizer or c.module.checkedArithmetic or len(f.diagnosticHandlers) != 0
+		if (n.kind != syntax.N.Function and n.kind != syntax.N.Method) or !self.signature(sig) or (c.valueRecords != nil and len(c.valueRecords.flags) != 0) or len(c.defers) != 0 or f.rawRoles != nil or f.rawReturnRole != 0 or len(c.rawPointerFlags) != 0 or c.module.threadSanitizer or c.module.checkedArithmetic or len(f.diagnosticHandlers) != 0
 		{
 			ret ""
 		}
@@ -399,6 +564,25 @@ class AMD64SourceDependencies
 		w.flag(c.module.checkedCallableABI)
 		w.flag(c.module.usesSynchronousRuntimeEntries())
 		w.flag(c.module.cancellationFrames)
+		w.number(c.cancellationBase)
+		w.numbers(c.cancellationSlots)
+		w.number(len(c.cancellationTypes))
+		for index, slot = c.cancellationSlots
+		{
+			if index < len(c.cancellationTypes) and !self.typ(c.cancellationTypes[index])
+			{
+				ret ""
+			}
+			if c.cancellationBase != 0 and len(c.cancellationFlags) != 0
+			{
+				w.number(c.cancellationFlags[slot])
+			}
+			else
+			{
+				w.number(0)
+			}
+		}
+		w.numbers(c.cancellationResults)
 		w.flag(c.heap != nil)
 		if c.heap != nil
 		{
@@ -414,6 +598,14 @@ class AMD64SourceDependencies
 					ret ""
 				}
 				w.number(c.homes[binding])
+				if len(c.functionTables) != 0
+				{
+					w.number(c.functionTables[binding])
+				}
+				else
+				{
+					w.number(0)
+				}
 				w.number(h.owners[binding])
 				w.flag(h.borrowedParameters[binding])
 			}
@@ -433,6 +625,6 @@ class AMD64SourceDependencies
 				ret ""
 			}
 		}
-		ret "body-v6/" + moduleDigest(w.finish())
+		ret "body-v7/" + moduleDigest(w.finish())
 	}
 }

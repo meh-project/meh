@@ -142,6 +142,9 @@ MEH
 
 	if [ "$host" = darwin/arm64 ] && [ "$target" = "$host" ]; then
 		cp "$compiler" "$work/compatible"
+		for lib in "$(dirname -- "$compiler")"/libmeh_*.dylib; do
+			if [ -f "$lib" ]; then cp "$lib" "$work/"; fi
+		done
 		/usr/bin/codesign --force --sign - --identifier test.cache.source.compatible "$work/compatible" >/dev/null 2>&1
 		if cmp -s "$compiler" "$work/compatible"; then fail "test compiler identities match"; fi
 		set -- "$@" --cache-compiler-epoch test-native-source
@@ -276,6 +279,90 @@ cp "$out" "$dir/incremental"
 build semantic-clean --force
 cmp "$out" "$dir/incremental" || fail 'semantic object differs from a clean build'
 printf 'Passed semantic cache reuse for methods, generics, borrows and transfers on %s\n' "$target"
+)
+
+(
+target=linux/amd64
+dir="$work/amd64-effects"
+out="$dir/effects.o"
+producer=$compiler
+runtime=full
+mkdir -p "$dir/src"
+cat > "$dir/src/effects.meh" <<'MEH'
+@mod sample
+interface Adder
+{
+	fn Add(n:int64) int64
+}
+class Counter
+{
+	base:int64
+	fn init(base:int64) { self.base = base }
+	fn Add(n:int64) int64 { ret self.base + n }
+}
+fn doubleIt(v:int64) int64 { ret v * 2 }
+fn applyFn(f:fn(int64) int64, x:int64) int64 { ret f(x) }
+fn UseCapture(bias:int64, x:int64) int64
+{
+	add = fn(v:int64) int64 { ret v + bias }
+	ret applyFn(add, x)
+}
+fn CallIndirect(x:int64) int64 { ret applyFn(doubleIt, x) }
+fn UseInterface(n:int64) int64
+{
+	item:Adder = new Counter(10)
+	ret item.Add(n)
+}
+MEH
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 1 }\n' > "$dir/src/a-change.meh"
+export MEH_BACKEND_OBJECT_ONLY=1
+build effects
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 2 }\n' > "$dir/src/a-change.meh"
+build effects-edit
+for symbol in UseCapture CallIndirect UseInterface applyFn doubleIt; do
+	check_reuse "$symbol" effects.meh effects-edit
+done
+cp "$out" "$dir/incremental"
+build effects-clean --force
+cmp "$out" "$dir/incremental" || fail 'amd64 effects object differs from a clean build'
+printf 'Passed AMD64 capture, indirect-call and interface reuse for %s\n' "$target"
+)
+
+(
+target=linux/amd64
+dir="$work/amd64-coro"
+out="$dir/coro.o"
+producer=$compiler
+runtime=full
+mkdir -p "$dir/src"
+cat > "$dir/src/coro.meh" <<'MEH'
+@mod sample
+class Box { value:int64 }
+fn taskWorker(n:int64)
+{
+	s = "work"
+	_ = len(s) + n
+}
+fn SpawnTask(n:int64) int64
+{
+	b = new Box
+	b.value = n
+	co taskWorker(n)
+	ret b.value
+}
+MEH
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 1 }\n' > "$dir/src/a-change.meh"
+export MEH_BACKEND_OBJECT_ONLY=1
+build coro
+printf '@mod sample\nfn Changed(n:int64) int64 { ret n + 2 }\n' > "$dir/src/a-change.meh"
+build coro-edit
+for symbol in SpawnTask taskWorker; do
+	check_reuse "$symbol" coro.meh coro-edit
+done
+cp "$out" "$dir/incremental"
+build coro-clean --force
+cmp "$out" "$dir/incremental" || fail 'amd64 coroutine object differs from a clean build'
+printf 'Passed AMD64 coroutine and cancellation cleanup reuse for %s\n' "$target"
 )
 
 # Debug executables contain an N_OSO entry naming the temporary object.

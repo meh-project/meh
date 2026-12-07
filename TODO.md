@@ -6,14 +6,6 @@ See [compiler status](../meh-docs/compiler-status.md) for findings and the
 The release build targets are macOS, Linux and FreeBSD on AMD64 and
 ARM64, and Windows on AMD64.
 
-## Incremental native builds
-
-- Persist capture layouts, indirect-call targets, interface tables and coroutine
-  cleanup registrations so their unchanged function bodies can skip lowering.
-- Persist method receiver bindings, generic instantiations, inferred borrows
-  and ownership transfers so bodies that depend on them can skip type checking
-  after an unrelated file edit.
-
 ## Windows AMD64
 
 - Verify Windows Unix-domain sockets.
