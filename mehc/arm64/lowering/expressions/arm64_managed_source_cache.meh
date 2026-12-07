@@ -2,13 +2,15 @@
 @inc compiler
 @inc syntax
 
-// Record the inputs used by structured lowering of strings and plain records.
+// Record the inputs used by structured lowering of strings, records, classes,
+// capture layouts, indirect calls, interfaces and coroutine cleanups.
 // Layout is a dependency even when the declaration lives outside the source.
 class Arm64ManagedSourceProof
 {
 	state:Arm64State
 	out:NativeFragmentWriter
 	layouts:map[string]bool
+	interfaces:map[string]bool
 	ordinary:map[string]bool
 	managed:bool
 
@@ -18,6 +20,7 @@ class Arm64ManagedSourceProof
 		self.ordinary = ordinary
 		self.out = new NativeFragmentWriter
 		self.layouts = new(map[string]bool)
+		self.interfaces = new(map[string]bool)
 	}
 
 	fn valueType(t:compiler.SType) bool
@@ -42,28 +45,81 @@ class Arm64ManagedSourceProof
 			self.managed = true
 			ret true
 		}
+		if t.kind == compiler.TK.Interface
+		{
+			self.managed = true
+			if t.name == "any"
+			{
+				w.text("any")
+				w.flag(s.anyRuntime)
+				ret true
+			}
+			if syntax.StrHasPrefix(t.name, "fn:")
+			{
+				w.text("fn")
+				ret true
+			}
+			ifaceName = arm64InterfaceName(t, s)
+			iface = s.interfaces[ifaceName]
+			if iface == nil
+			{
+				ret false
+			}
+			w.text("iface")
+			w.text(ifaceName)
+			if self.interfaces[ifaceName]
+			{
+				ret true
+			}
+			self.interfaces[ifaceName] = true
+			methodNames = new([]string)
+			for mname, _ = iface.methods
+			{
+				append(methodNames, mname)
+			}
+			methodNames = compiler.SortStrings(methodNames)
+			w.number(len(methodNames))
+			for mname = methodNames
+			{
+				w.text(mname)
+				if !self.signature(iface.methods[mname])
+				{
+					ret false
+				}
+			}
+			ret true
+		}
 		if t.kind != compiler.TK.Struct
 		{
 			ret false
 		}
 		info = arm64ClassInfo(t, s)
-		if info == nil or info.isClass or info.isVariant or info.isUnion or len(info.methods) != 0
+		if info == nil or info.isVariant or info.isUnion
 		{
 			ret false
 		}
 		name = arm64StructName(t, s)
+		if info.isClass
+		{
+			name = arm64ClassName(t, s)
+		}
 		w.text(name)
 		if self.layouts[name]
 		{
 			ret true
 		}
-		if !arm64PlainStructType(t, s)
+		if !info.isClass and !arm64PlainStructType(t, s)
 		{
 			ret false
 		}
 		self.layouts[name] = true
 		self.managed = true
+		w.flag(info.isClass)
 		w.number(arm64ClassSize(info, s))
+		w.flag(s.classReleasable[name])
+		w.flag(s.structReleasable[name])
+		w.flag(s.reachableDeinitTypes[name])
+		w.text(s.conformanceIds[name])
 		w.text(s.importedHandleDeallocators[name])
 		w.text(s.exportedHandleDeallocators[name])
 		w.number(len(info.fields))
@@ -73,6 +129,29 @@ class Arm64ManagedSourceProof
 			w.flag(arm64WeakField(info, index))
 			w.number(arm64ClassFieldOffset(info, index, s))
 			if !self.valueType(field.typ)
+			{
+				ret false
+			}
+		}
+		methodNames = new([]string)
+		for mname, _ = info.methods
+		{
+			append(methodNames, mname)
+		}
+		methodNames = compiler.SortStrings(methodNames)
+		w.number(len(methodNames))
+		for mname = methodNames
+		{
+			w.text(mname)
+			mkey = s.methodKeys[name + "." + mname]
+			w.text(mkey)
+			if mkey != "" and s.signatures[mkey] != nil
+			{
+				sym = arm64Symbol(mkey, s.signatures[mkey], s.primaryModule)
+				w.text(sym)
+				w.flag(self.ordinary[sym])
+			}
+			if !self.signature(info.methods[mname])
 			{
 				ret false
 			}
@@ -136,9 +215,26 @@ class Arm64ManagedSourceProof
 			if n.kind == syntax.N.Name
 			{
 				slot, known = s.locals[n.text]
-				w.text("local")
-				w.number(slot)
-				ret known and self.valueType(s.localTypes[n.text])
+				if known
+				{
+					w.text("local")
+					w.number(slot)
+					ret self.valueType(s.localTypes[n.text])
+				}
+				fnType = arm64ExprType(n, s)
+				if fnType != nil and fnType.kind == compiler.TK.Interface and syntax.StrHasPrefix(fnType.name, "fn:")
+				{
+					adapterName = "__fnref_" + n.text
+					adapterType = new compiler.SType(compiler.TK.Struct, 0, adapterName)
+					if arm64ClassInfo(adapterType, s) == nil
+					{
+						ret false
+					}
+					w.text("fnref")
+					w.text(adapterName)
+					ret self.valueType(adapterType) and self.valueType(fnType)
+				}
+				ret false
 			}
 			if len(n.parts) != 1 or !self.expression(n.parts[0])
 			{
@@ -151,6 +247,104 @@ class Arm64ManagedSourceProof
 			}
 			ret self.valueType(arm64ExprType(n, s))
 		}
+		if n.kind == syntax.N.Lambda
+		{
+			self.managed = true
+			fnType = arm64ExprType(n, s)
+			if fnType == nil or fnType.kind != compiler.TK.Interface or !syntax.StrHasPrefix(fnType.name, "fn:")
+			{
+				ret false
+			}
+			captureType = new compiler.SType(compiler.TK.Struct, 0, n.text2)
+			info = arm64ClassInfo(captureType, s)
+			if info == nil
+			{
+				ret false
+			}
+			w.text(n.text2)
+			if !self.valueType(captureType) or !self.valueType(fnType)
+			{
+				ret false
+			}
+			w.number(len(info.fields))
+			for field = info.fields
+			{
+				slot, known = s.locals[field.name]
+				if !known
+				{
+					ret false
+				}
+				w.text(field.name)
+				w.number(slot)
+				if !self.valueType(s.localTypes[field.name])
+				{
+					ret false
+				}
+			}
+			ret true
+		}
+		if n.kind == syntax.N.CallIndirect
+		{
+			self.managed = true
+			if len(n.parts) != 1 or len(n.more) + len(n.tail) > 0 or !self.expression(n.parts[0])
+			{
+				ret false
+			}
+			calleeType = arm64ExprType(n.parts[0], s)
+			if calleeType == nil or calleeType.kind != compiler.TK.Interface or !syntax.StrHasPrefix(calleeType.name, "fn:")
+			{
+				ret false
+			}
+			w.number(len(n.extra))
+			for arg = n.extra
+			{
+				if !self.expression(arg)
+				{
+					ret false
+				}
+			}
+			rt = arm64ExprType(n, s)
+			if rt == nil or rt.kind == compiler.TK.Void or rt.kind == compiler.TK.Invalid
+			{
+				w.flag(false)
+				ret true
+			}
+			w.flag(true)
+			ret self.valueType(rt)
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			self.managed = true
+			if len(n.parts) != 1 or len(n.more) + len(n.tail) > 0 or !self.expression(n.parts[0])
+			{
+				ret false
+			}
+			receiver = arm64ExprType(n.parts[0], s)
+			if receiver == nil or (receiver.kind != compiler.TK.Struct and receiver.kind != compiler.TK.Interface)
+			{
+				ret false
+			}
+			if !self.valueType(receiver)
+			{
+				ret false
+			}
+			w.number(len(n.extra))
+			for arg = n.extra
+			{
+				if !self.expression(arg)
+				{
+					ret false
+				}
+			}
+			rt = arm64ExprType(n, s)
+			if rt == nil or rt.kind == compiler.TK.Void or rt.kind == compiler.TK.Invalid
+			{
+				w.flag(false)
+				ret true
+			}
+			w.flag(true)
+			ret self.valueType(rt)
+		}
 		if n.kind == syntax.N.StringLit
 		{
 			self.managed = true
@@ -159,6 +353,15 @@ class Arm64ManagedSourceProof
 		if n.kind == syntax.N.IntLit or n.kind == syntax.N.BoolLit or n.kind == syntax.N.FloatLit or n.kind == syntax.N.RuneLit
 		{
 			ret true
+		}
+		if n.kind == syntax.N.Co
+		{
+			self.managed = true
+			if len(n.parts) != 1 or len(n.extra) + len(n.more) + len(n.tail) > 0
+			{
+				ret false
+			}
+			ret self.expression(n.parts[0])
 		}
 		if n.kind == syntax.N.Call
 		{
@@ -175,6 +378,38 @@ class Arm64ManagedSourceProof
 				}
 				t = arm64ExprType(n.parts[0], s)
 				ret t != nil and t.kind == compiler.TK.Str
+			}
+			if target == nil
+			{
+				slot, known = s.locals[n.text]
+				localType = s.localTypes[n.text]
+				if !known or localType == nil or localType.kind != compiler.TK.Interface or !syntax.StrHasPrefix(localType.name, "fn:")
+				{
+					ret false
+				}
+				self.managed = true
+				w.text("indirect-local")
+				w.number(slot)
+				if !self.valueType(localType)
+				{
+					ret false
+				}
+				w.number(len(n.parts))
+				for part = n.parts
+				{
+					if !self.expression(part)
+					{
+						ret false
+					}
+				}
+				rt = arm64ExprType(n, s)
+				if rt == nil or rt.kind == compiler.TK.Void or rt.kind == compiler.TK.Invalid
+				{
+					w.flag(false)
+					ret true
+				}
+				w.flag(true)
+				ret self.valueType(rt)
 			}
 			if target == nil or target.module != s.primaryModule or target.module == "runtime" or s.functions[n.text] == nil or !self.signature(target)
 			{
@@ -195,12 +430,7 @@ class Arm64ManagedSourceProof
 			}
 			if scalar
 			{
-				body = nativeScalarSignature(s.functions[n.text], target, nil)
-				if body == ""
-				{
-					ret false
-				}
-				w.text(body)
+				w.text(nativeScalarSignature(s.functions[n.text], target, nil))
 			}
 			symbol = arm64Symbol(n.text, target, s.primaryModule)
 			w.text(symbol)
@@ -208,16 +438,24 @@ class Arm64ManagedSourceProof
 		}
 		else if n.kind == syntax.N.New
 		{
-			if len(n.parts) + len(n.tail) + len(n.more) + len(n.extra) != 0
+			if len(n.tail) + len(n.more) + len(n.extra) != 0
 			{
 				ret false
 			}
 			t = arm64ExprType(n, s)
-			if t == nil or t.kind != compiler.TK.Struct
+			if t == nil or t.kind != compiler.TK.Struct or !self.valueType(t)
 			{
 				ret false
 			}
-			ret self.valueType(t)
+			w.number(len(n.parts))
+			for arg = n.parts
+			{
+				if !self.expression(arg)
+				{
+					ret false
+				}
+			}
+			ret true
 		}
 		else if n.kind != syntax.N.Group and n.kind != syntax.N.Binary and n.kind != syntax.N.Unary
 		{
@@ -258,15 +496,33 @@ class Arm64ManagedSourceProof
 			{
 				continue
 			}
-			if n.kind == syntax.N.VarDecl
+			if n.kind == syntax.N.Co
 			{
-				if n.boundGlobal != "" or n.text == "_" or len(n.parts) > 1 or !self.valueType(s.localTypes[n.text])
+				self.managed = true
+				if len(n.parts) != 1 or len(n.extra) + len(n.more) + len(n.tail) > 0 or !self.expression(n.parts[0])
 				{
 					ok = false
 					break
 				}
-				w.number(s.locals[n.text])
-				arm64UseStatementScope(n, s, true)
+				continue
+			}
+			if n.kind == syntax.N.VarDecl
+			{
+				if n.boundGlobal != "" or len(n.parts) > 1
+				{
+					ok = false
+					break
+				}
+				if n.text != "_"
+				{
+					if !self.valueType(s.localTypes[n.text])
+					{
+						ok = false
+						break
+					}
+					w.number(s.locals[n.text])
+					arm64UseStatementScope(n, s, true)
+				}
 			}
 			else if n.kind == syntax.N.If
 			{
@@ -313,6 +569,12 @@ fn arm64ManagedFragmentKey(function:syntax.Node, sig:compiler.FnSig, s:Arm64Stat
 	{
 		ret ""
 	}
+	proof.out.flag(s.usesCoroutines)
+	proof.out.number(s.coroutineScopeSlot)
+	proof.out.number(s.cancellationFrameSlot)
+	proof.out.number(s.cancellationTemporaryBase)
+	proof.out.number(s.cancellationTemporaryStride)
+	proof.out.flag(s.reachabilityUsesTables)
 	originalError = s.error
 	accepted = proof.statements(function.tail) and s.error == originalError
 	s.error = originalError
@@ -320,5 +582,5 @@ fn arm64ManagedFragmentKey(function:syntax.Node, sig:compiler.FnSig, s:Arm64Stat
 	{
 		ret ""
 	}
-	ret "managed-v2/" + moduleDigest(proof.out.finish())
+	ret "managed-v3/" + moduleDigest(proof.out.finish())
 }

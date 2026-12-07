@@ -15,6 +15,15 @@ mkdir "$work/src"
 
 cat > "$work/src/keep.meh" <<'MEH'
 @mod main
+interface Adder
+{
+	fn Add(n:int64) int64
+}
+class Offset
+{
+	bias:int64
+	fn Add(n:int64) int64 { ret self.bias + n }
+}
 fn measure(n:int64) int64
 {
 	label = "hi"
@@ -22,6 +31,30 @@ fn measure(n:int64) int64
 	ret len(label)
 }
 fn weight(p:Pair) int64 { ret p.weight }
+fn useCapture(base:int64, delta:int64) int64
+{
+	f = fn (x:int64) int64 { ret base + x }
+	ret f(delta)
+}
+fn callIndirect(f:fn (int64) int64, x:int64) int64
+{
+	ret f(x)
+}
+fn useInterface(a:Adder, n:int64) int64
+{
+	ret a.Add(n)
+}
+fn taskWorker(n:int64)
+{
+	s = "ok"
+	if n > 0 { s = s + "!" }
+	_ = len(s)
+}
+fn spawnTask(n:int64) int64
+{
+	co taskWorker(n)
+	ret n + 1
+}
 MEH
 cat > "$work/src/main.meh" <<'MEH'
 @mod main
@@ -31,7 +64,9 @@ fn main() int64
 	co worker()
 	p = new Pair
 	p.first = 5; p.weight = 7
-	ret measure(2) + weight(p) + changed()
+	o = new Offset
+	o.bias = 4
+	ret measure(2) + weight(p) + useCapture(2, 3) + callIndirect(fn (x:int64) int64 { ret x + 1 }, 2) + useInterface(o, 1) + spawnTask(1) + changed()
 }
 MEH
 layout() {
@@ -60,20 +95,29 @@ reuse() {
 layout ''
 printf '@mod main\nfn changed() int64 { ret 1 }\n' > "$work/src/change.meh"
 build
-run 11
+run 26
 printf '@mod main\nfn changed() int64 { ret 2 }\n' > "$work/src/change.meh"
 record="$work/edit.json"
 build --record "$record"
-run 12
+run 27
 # measure needs the string-slot cancellation callback even when its body is cached.
 reuse measure 1
 reuse weight 1
+reuse useCapture 1
+reuse callIndirect 1
+reuse useInterface 1
+reuse spawnTask 1
+reuse taskWorker 1
 compare_clean
 layout '	middle:int64'
 record="$work/layout.json"
 build --record "$record"
-run 12
+run 27
 reuse measure 1
 reuse weight 0
+reuse useCapture 1
+reuse callIndirect 1
+reuse useInterface 1
+reuse spawnTask 1
 compare_clean
 echo 'Passed ARM64 managed source reuse, cleanup callback replay and record layout invalidation'
