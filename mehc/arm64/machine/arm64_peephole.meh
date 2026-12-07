@@ -352,5 +352,184 @@ fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
 		append(output, forwarded[i])
 		i += 1
 	}
+	ret arm64PeepholePairHighPrologueZeroes(output)
+}
+
+fn arm64PeepholeIsHighSpZeroStore(item:arm64obj.Item) int64, bool
+{
+	if !arm64PeepholeIsPlainMem64(item, arm64.STR)
+	{
+		ret 0, false
+	}
+	i = item.instruction
+	if i.rd.kind != arm64.RegisterZero or i.memory.base.kind != arm64.RegisterSP
+	{
+		ret 0, false
+	}
+	off = i.memory.offset
+	if off <= 504 or off > 4095 or ((off % 8) != 0)
+	{
+		ret 0, false
+	}
+	ret off, true
+}
+
+fn arm64PeepholeIsPrologueSafeItem(item:arm64obj.Item, seenInstruction:bool) bool
+{
+	if item == nil
+	{
+		ret false
+	}
+	if item.kind == arm64obj.ItemLabel
+	{
+		ret !seenInstruction
+	}
+	if item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	op = i.opcode
+	if (op == arm64.SUBImm or op == arm64.ADDImm) and i.rd != nil and i.rn != nil
+	{
+		if i.rn.kind == arm64.RegisterSP
+		{
+			ret i.rd.kind == arm64.RegisterSP or (i.rd.kind == arm64.RegisterGPR and i.rd.number == 29)
+		}
+		if i.rn.kind == arm64.RegisterGPR and i.rn.number == 29 and i.rd.kind == arm64.RegisterGPR and i.rd.number == 29
+		{
+			ret true
+		}
+	}
+	if op == arm64.STP and i.memory != nil and i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP and i.rd != nil and i.rt2 != nil
+	{
+		r1Ok = i.rd.kind == arm64.RegisterZero or (i.rd.kind == arm64.RegisterGPR and (i.rd.number >= 19))
+		r2Ok = i.rt2.kind == arm64.RegisterZero or (i.rt2.kind == arm64.RegisterGPR and (i.rt2.number >= 19))
+		ret r1Ok and r2Ok
+	}
+	if op == arm64.STR and i.memory != nil and i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP and i.rd != nil
+	{
+		ret i.rd.kind == arm64.RegisterZero or (i.rd.kind == arm64.RegisterGPR and (i.rd.number == 8 or i.rd.number == 15 or i.rd.number >= 19))
+	}
+	ret false
+}
+
+// arm64PeepholePairHighPrologueZeroes rewrites runs of prologue
+// STR xzr, [sp, #off] (off > 504) using ADD x9, sp, #base + STP xzr, xzr, [x9, #rel].
+fn arm64PeepholePairHighPrologueZeroes(items:[]arm64obj.Item) []arm64obj.Item
+{
+	n = len(items)
+	seenInstruction = false
+	hasCandidate = false
+	scan = int64(0)
+	for scan < n
+	{
+		item = items[scan]
+		if !arm64PeepholeIsPrologueSafeItem(item, seenInstruction)
+		{
+			break
+		}
+		if item.kind == arm64obj.ItemInstruction
+		{
+			seenInstruction = true
+		}
+		off1, ok1 = arm64PeepholeIsHighSpZeroStore(item)
+		if ok1 and (scan + 1) < n
+		{
+			off2, ok2 = arm64PeepholeIsHighSpZeroStore(items[scan + 1])
+			if ok2 and off2 == (off1 + 8)
+			{
+				hasCandidate = true
+				break
+			}
+		}
+		scan += 1
+	}
+	if !hasCandidate
+	{
+		ret items
+	}
+	output = new([]arm64obj.Item)
+	seenInstruction = false
+	i = int64(0)
+	for i < n
+	{
+		item = items[i]
+		if !arm64PeepholeIsPrologueSafeItem(item, seenInstruction)
+		{
+			for i < n
+			{
+				append(output, items[i])
+				i += 1
+			}
+			break
+		}
+		if item.kind == arm64obj.ItemInstruction
+		{
+			seenInstruction = true
+		}
+		baseOff, ok = arm64PeepholeIsHighSpZeroStore(item)
+		if !ok
+		{
+			append(output, item)
+			i += 1
+			continue
+		}
+		chunkEnd = i
+		pairs = int64(0)
+		j = i
+		for j < n
+		{
+			o1, ok1 = arm64PeepholeIsHighSpZeroStore(items[j])
+			if !ok1 or o1 < baseOff or (o1 - baseOff) > 504
+			{
+				break
+			}
+			if (j + 1) < n
+			{
+				o2, ok2 = arm64PeepholeIsHighSpZeroStore(items[j + 1])
+				if ok2 and o2 == (o1 + 8) and (o1 - baseOff) <= 504
+				{
+					pairs += 1
+					j += 2
+					chunkEnd = j
+					continue
+				}
+			}
+			j += 1
+			chunkEnd = j
+		}
+		if pairs < 2
+		{
+			append(output, item)
+			i += 1
+			continue
+		}
+		baseReg = arm64.GPR(9, 64)
+		append(output, arm64obj.Instruction(arm64StackImmediate(arm64.ADDImm, baseReg, arm64.SP(64), baseOff, 0), nil))
+		k = i
+		for k < chunkEnd
+		{
+			o1, _ = arm64PeepholeIsHighSpZeroStore(items[k])
+			if (k + 1) < chunkEnd
+			{
+				o2, ok2 = arm64PeepholeIsHighSpZeroStore(items[k + 1])
+				if ok2 and o2 == (o1 + 8)
+				{
+					pair = new arm64.Instruction
+					pair.opcode = arm64.STP
+					pair.rd = arm64.ZR(64)
+					pair.rt2 = arm64.ZR(64)
+					pair.memory = new arm64.MemoryOperand(baseReg, arm64.SignedOffset, o1 - baseOff)
+					append(output, arm64obj.Instruction(pair, nil))
+					k += 2
+					continue
+				}
+			}
+			append(output, items[k])
+			k += 1
+		}
+		i = chunkEnd
+	}
 	ret output
 }
