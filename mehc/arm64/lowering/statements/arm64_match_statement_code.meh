@@ -1,7 +1,245 @@
 @mod mehc
 @inc compiler
 @inc asm/arm64
+@inc asm/arm64obj
 @inc syntax
+
+fn arm64MatchConstantInt(n:syntax.Node, s:Arm64State, active:map[string]bool) int64, bool
+{
+	if n == nil or n.boundGlobal != ""
+	{
+		ret 0, false
+	}
+	if n.kind == syntax.N.Group and len(n.parts) == 1
+	{
+		ret arm64MatchConstantInt(n.parts[0], s, active)
+	}
+	if n.kind == syntax.N.IntLit and len(n.parts) == 0
+	{
+		ret n.value, true
+	}
+	if n.kind == syntax.N.Unary and len(n.parts) == 1 and (n.text == "-" or n.text == "+")
+	{
+		inner, ok = arm64MatchConstantInt(n.parts[0], s, active)
+		if !ok
+		{
+			ret 0, false
+		}
+		if n.text == "-"
+		{
+			if inner == -9223372036854775807 - 1
+			{
+				ret 0, false
+			}
+			ret -inner, true
+		}
+		ret inner, true
+	}
+	if n.boundEnum != ""
+	{
+		key = arm64EnumKey(n, s)
+		if len(key) > 0
+		{
+			val, hasVal = s.enumValues[key]
+			if hasVal
+			{
+				ret val, true
+			}
+		}
+		ret 0, false
+	}
+	if (n.kind == syntax.N.Name or n.kind == syntax.N.Member) and len(n.boundConstant) > 0 and !active[n.boundConstant]
+	{
+		declaration = s.constantNodes[n.boundConstant]
+		if declaration == nil or len(declaration.parts) != 1
+		{
+			ret 0, false
+		}
+		declType = arm64DeclaredType(declaration.text2, s)
+		if !arm64IntegerType(declType)
+		{
+			ret 0, false
+		}
+		active[n.boundConstant] = true
+		val, ok = arm64MatchConstantInt(declaration.parts[0], s, active)
+		delete(active, n.boundConstant)
+		ret val, ok
+	}
+	ret 0, false
+}
+
+fn arm64TryEmitDenseMatchDispatch(n:syntax.Node, typ:compiler.SType, labels:[]string, defaultLabel:string, s:Arm64State) bool
+{
+	if !arm64IntegerType(typ)
+	{
+		ret false
+	}
+	valueToLabel = new(map[int64]string)
+	hasAny = false
+	minVal = int64(0)
+	maxVal = int64(0)
+	active = new(map[string]bool)
+	for i = 0; i < len(n.extra); i += 1
+	{
+		c = n.extra[i]
+		if c.text == "default"
+		{
+			continue
+		}
+		for value = c.parts
+		{
+			v, ok = arm64MatchConstantInt(value, s, active)
+			if !ok
+			{
+				ret false
+			}
+			if typ.kind == compiler.TK.UInt and v < 0
+			{
+				ret false
+			}
+			_, exists = valueToLabel[v]
+			if !exists
+			{
+				valueToLabel[v] = labels[i]
+			}
+			if !hasAny
+			{
+				minVal = v
+				maxVal = v
+				hasAny = true
+			}
+			else
+			{
+				if v < minVal
+				{
+					minVal = v
+				}
+				if v > maxVal
+				{
+					maxVal = v
+				}
+			}
+		}
+	}
+	distinctCount = len(valueToLabel)
+	if !hasAny or distinctCount < 5 or minVal < -1000000000000 or maxVal > 1000000000000
+	{
+		ret false
+	}
+	span = maxVal - minVal
+	if span < 0 or span > 1024 or (distinctCount * 2) < (span + 1)
+	{
+		ret false
+	}
+	items = new([]arm64obj.Item)
+	x0 = arm64.GPR(0, 64)
+	x9 = arm64.GPR(9, 64)
+	x10 = arm64.GPR(10, 64)
+	x11 = arm64.GPR(11, 64)
+	if minVal == 0
+	{
+		mov = new arm64.Instruction
+		mov.opcode = arm64.ORRReg
+		mov.rd = x9
+		mov.rn = arm64.ZR(64)
+		mov.rm = x0
+		mov.shiftKind = arm64.LSL
+		append(items, arm64obj.Instruction(mov, nil))
+	}
+	else if minVal > 0 and minVal <= 4095
+	{
+		sub = new arm64.Instruction
+		sub.opcode = arm64.SUBImm
+		sub.rd = x9
+		sub.rn = x0
+		sub.immediate = minVal
+		append(items, arm64obj.Instruction(sub, nil))
+	}
+	else if minVal < 0 and (-minVal) <= 4095
+	{
+		add = new arm64.Instruction
+		add.opcode = arm64.ADDImm
+		add.rd = x9
+		add.rn = x0
+		add.immediate = -minVal
+		append(items, arm64obj.Instruction(add, nil))
+	}
+	else
+	{
+		constInsts, constErr = arm64ConstantInstructions(minVal, 9)
+		if constErr != nil
+		{
+			ret false
+		}
+		for ci = constInsts
+		{
+			append(items, arm64obj.Instruction(ci, nil))
+		}
+		sub = new arm64.Instruction
+		sub.opcode = arm64.SUBReg
+		sub.rd = x9
+		sub.rn = x0
+		sub.rm = x9
+		sub.shiftKind = arm64.LSL
+		append(items, arm64obj.Instruction(sub, nil))
+	}
+	cmp = new arm64.Instruction
+	cmp.opcode = arm64.SUBSImm
+	cmp.rd = arm64.ZR(64)
+	cmp.rn = x9
+	cmp.immediate = span
+	append(items, arm64obj.Instruction(cmp, nil))
+
+	bhi = new arm64.Instruction
+	bhi.opcode = arm64.BCond
+	bhi.condition = 8
+	append(items, arm64obj.Instruction(bhi, new arm64obj.Expression(defaultLabel, 0)))
+
+	tableLabel = arm64Label(s)
+	adr = new arm64.Instruction
+	adr.opcode = arm64.ADR
+	adr.rd = x10
+	append(items, arm64obj.Instruction(adr, new arm64obj.Expression(tableLabel, 0)))
+
+	ldrsw = new arm64.Instruction
+	ldrsw.opcode = arm64.LDRSW
+	ldrsw.rd = x11
+	mem = new arm64.MemoryOperand(x10, arm64.RegisterOffset, 0)
+	mem.index = x9
+	mem.extension = arm64.UXTX
+	mem.scaled = true
+	ldrsw.memory = mem
+	append(items, arm64obj.Instruction(ldrsw, nil))
+
+	addTarget = new arm64.Instruction
+	addTarget.opcode = arm64.ADDReg
+	addTarget.rd = x10
+	addTarget.rn = x10
+	addTarget.rm = x11
+	addTarget.shiftKind = arm64.LSL
+	append(items, arm64obj.Instruction(addTarget, nil))
+
+	br = new arm64.Instruction
+	br.opcode = arm64.BR
+	br.rn = x10
+	append(items, arm64obj.Instruction(br, nil))
+
+	append(items, arm64obj.Align(2))
+	append(items, arm64obj.Label(tableLabel))
+	for offset = int64(0); offset <= span; offset += 1
+	{
+		target, ok = valueToLabel[minVal + offset]
+		if !ok
+		{
+			target = defaultLabel
+		}
+		expr = new arm64obj.Expression(target, 0)
+		expr.subtract = tableLabel
+		append(items, arm64obj.Address(4, expr))
+	}
+	arm64AppendCode(s, arm64CodeItems(items))
+	ret true
+}
 
 fn arm64EmitValueMatch(n:syntax.Node, s:Arm64State, epilogue:string, breakLabel:string, continueLabel:string)
 {
@@ -40,8 +278,6 @@ fn arm64EmitValueMatch(n:syntax.Node, s:Arm64State, epilogue:string, breakLabel:
 	endLabel = arm64Label(s)
 	defaultLabel = endLabel
 	labels = new([]string)
-	subject = new syntax.Node(syntax.N.Name)
-	subject.text = n.text2
 	for c = n.extra
 	{
 		label = arm64Label(s)
@@ -49,19 +285,32 @@ fn arm64EmitValueMatch(n:syntax.Node, s:Arm64State, epilogue:string, breakLabel:
 		if c.text == "default"
 		{
 			defaultLabel = label
-			continue
-		}
-		for value = c.parts
-		{
-			comparison = new syntax.Node(syntax.N.Binary)
-			comparison.text = "=="
-			comparison.line = n.line
-			append(comparison.parts, subject)
-			append(comparison.parts, value)
-			arm64AppendCode(s, arm64CodeJoin([arm64MatchComparisonCode(comparison, s, 1), arm64NonzeroBranchCode(arm64.GPR(0, 64), label)]))
 		}
 	}
-	arm64AppendCode(s, arm64JumpCode(defaultLabel))
+	if !arm64TryEmitDenseMatchDispatch(n, typ, labels, defaultLabel, s)
+	{
+		subject = new syntax.Node(syntax.N.Name)
+		subject.text = n.text2
+		for i = 0; i < len(n.extra); i += 1
+		{
+			c = n.extra[i]
+			if c.text == "default"
+			{
+				continue
+			}
+			label = labels[i]
+			for value = c.parts
+			{
+				comparison = new syntax.Node(syntax.N.Binary)
+				comparison.text = "=="
+				comparison.line = n.line
+				append(comparison.parts, subject)
+				append(comparison.parts, value)
+				arm64AppendCode(s, arm64CodeJoin([arm64MatchComparisonCode(comparison, s, 1), arm64NonzeroBranchCode(arm64.GPR(0, 64), label)]))
+			}
+		}
+		arm64AppendCode(s, arm64JumpCode(defaultLabel))
+	}
 	for i = 0; i < len(n.extra); i += 1
 	{
 		c = n.extra[i]

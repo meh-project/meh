@@ -130,6 +130,112 @@ fn arm64EvenModuloBranchCode(n:syntax.Node, label:string, s:Arm64State, whenTrue
 	ret arm64CodeJoin([value, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])]), true
 }
 
+fn arm64UnwrapGroup(n:syntax.Node) syntax.Node
+{
+	cur = n
+	for cur != nil and cur.kind == syntax.N.Group and len(cur.parts) == 1
+	{
+		cur = cur.parts[0]
+	}
+	ret cur
+}
+
+fn arm64SingleBitMask(n:syntax.Node, s:Arm64State) int64, bool
+{
+	cur = arm64UnwrapGroup(n)
+	if cur == nil
+	{
+		ret 0, false
+	}
+	// Support literal power-of-two constants (or named integer constants).
+	if cur.kind == syntax.N.IntLit and len(cur.parts) == 0 and len(cur.extra) == 0 and len(cur.more) == 0 and len(cur.tail) == 0
+	{
+		mask = uint64(cur.value)
+		if mask == uint64(0) or (mask & (mask - uint64(1))) != uint64(0)
+		{
+			ret 0, false
+		}
+		bit:int64 = 0
+		for (mask & uint64(1)) == uint64(0)
+		{
+			mask = mask >> 1
+			bit += 1
+		}
+		ret bit, true
+	}
+	// Support (1 << b) where b is a literal integer in [0, 63].
+	if cur.kind == syntax.N.Binary and cur.text == "<<" and len(cur.parts) == 2
+	{
+		lhs = arm64UnwrapGroup(cur.parts[0])
+		rhs = arm64UnwrapGroup(cur.parts[1])
+		if lhs != nil and rhs != nil and lhs.kind == syntax.N.IntLit and lhs.value == 1 and rhs.kind == syntax.N.IntLit and rhs.value >= 0 and rhs.value <= 63
+		{
+			ret rhs.value, true
+		}
+	}
+	// Support simple integer conversion wrapping a single-bit literal, e.g. uint64(1).
+	if cur.kind == syntax.N.Call and len(cur.parts) == 1 and (cur.text == "int" or cur.text == "int64" or cur.text == "uint" or cur.text == "uint64" or cur.text == "uintptr") and s.signatures[cur.text] == nil and s.localTypes[cur.text] == nil and s.globalTypes[cur.text] == nil
+	{
+		ret arm64SingleBitMask(cur.parts[0], s)
+	}
+	ret 0, false
+}
+
+// arm64SingleBitBranchCode folds (x & (1 << b)) == 0 / != 0 into TBZ/TBNZ.
+fn arm64SingleBitBranchCode(n:syntax.Node, label:string, s:Arm64State, whenTrue:bool) Arm64Code, bool
+{
+	if !s.optimiseMachine or n.kind != syntax.N.Binary or (n.text != "==" and n.text != "!=") or len(n.parts) != 2
+	{
+		ret nil, false
+	}
+	andNode:syntax.Node = nil
+	if arm64ConditionZero(n.parts[1], s)
+	{
+		andNode = arm64UnwrapGroup(n.parts[0])
+	}
+	else if arm64ConditionZero(n.parts[0], s)
+	{
+		andNode = arm64UnwrapGroup(n.parts[1])
+	}
+	if andNode == nil or andNode.kind != syntax.N.Binary or andNode.text != "&" or len(andNode.parts) != 2
+	{
+		ret nil, false
+	}
+	subject:syntax.Node = nil
+	bitIdx:int64 = 0
+	bit, ok = arm64SingleBitMask(andNode.parts[1], s)
+	if ok
+	{
+		subject = andNode.parts[0]
+		bitIdx = bit
+	}
+	else
+	{
+		bit, ok = arm64SingleBitMask(andNode.parts[0], s)
+		if !ok
+		{
+			ret nil, false
+		}
+		subject = andNode.parts[1]
+		bitIdx = bit
+	}
+	subjectType = arm64ExprType(subject, s)
+	if !arm64IntegerType(subjectType) or (subjectType.width > 0 and bitIdx >= subjectType.width)
+	{
+		ret nil, false
+	}
+	value = arm64ExpressionCode(subject, s, 1)
+	branch = new arm64.Instruction
+	branch.opcode = arm64.TBZ
+	branch.rd = arm64.GPR(0, 64)
+	branch.bit = bitIdx
+	if (n.text == "==") != whenTrue
+	{
+		branch.opcode = arm64.TBNZ
+	}
+	ret arm64CodeJoin([value, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])]), true
+}
+
 // A built-in full-word conversion of literal zero has no observable effects.
 // Calls through a same-named binding retain their normal evaluation.
 fn arm64ConditionZero(n:syntax.Node, s:Arm64State) bool
@@ -257,6 +363,11 @@ fn arm64ConditionBranchCode(n:syntax.Node, label:string, s:Arm64State, whenTrue:
 	if optimised
 	{
 		ret modulo
+	}
+	bitBranch, bitOptimised = arm64SingleBitBranchCode(n, label, s, whenTrue)
+	if bitOptimised
+	{
+		ret bitBranch
 	}
 	left = n.parts[0]
 	right = n.parts[1]
