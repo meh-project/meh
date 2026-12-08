@@ -7,6 +7,60 @@
 @inc asm/arm64
 @inc syntax
 
+fn arm64CodeUsesSP(code:Arm64Code) bool
+{
+	if code == nil
+	{
+		ret false
+	}
+	for part = code.parts
+	{
+		if len(part.raw) > 0
+		{
+			ret true
+		}
+		if part.deferredFrame
+		{
+			continue
+		}
+		for item = part.items
+		{
+			if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil
+			{
+				continue
+			}
+			i = item.instruction
+			for r = [i.rd, i.rn, i.rm, i.ra, i.rt2, i.rs]
+			{
+				if r != nil and r.kind == arm64.RegisterSP
+				{
+					ret true
+				}
+			}
+			if i.memory != nil
+			{
+				if (i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP) or (i.memory.index != nil and i.memory.index.kind == arm64.RegisterSP)
+				{
+					ret true
+				}
+			}
+		}
+	}
+	ret false
+}
+
+fn arm64PiecesUseSP(pieces:[]Arm64Code, start:int64, body:Arm64Code) bool
+{
+	for idx = start; idx < len(pieces); idx += 1
+	{
+		if arm64CodeUsesSP(pieces[idx])
+		{
+			ret true
+		}
+	}
+	ret arm64CodeUsesSP(body)
+}
+
 fn arm64Label(s:Arm64State) string
 {
 	// Mach-O assembler-local labels stay inside their enclosing function atom.
@@ -495,8 +549,9 @@ fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 			{
 				allocatedLocals = true
 				s.frameSize = allocation.frameSize
-				saves, saveError = arm64PreservedFrameCode(allocation.saved, allocation.saveOffset, true)
-				restores, restoreError = arm64PreservedFrameCode(allocation.saved, allocation.saveOffset, false)
+				leafAllocated = !s.debugInfo and !prefixCalls and !arm64CodeHasCall(allocation.code)
+				saves, saveError = arm64PreservedFrameCodePaired(allocation.saved, allocation.saveOffset, s.frameSize, !leafAllocated, true)
+				restores, restoreError = arm64PreservedFrameCodePaired(allocation.saved, allocation.saveOffset, s.frameSize, !leafAllocated, false)
 				if saveError != nil or restoreError != nil
 				{
 					err = saveError
@@ -507,7 +562,36 @@ fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 					diagnosticMessage("error: " + err.str())
 					ret 1
 				}
-				functionPieces[prologuePiece] = arm64CodeJoin([arm64FrameEntryCode(arm64MachineFrame(s.frameSize), false), saves])
+				if leafAllocated
+				{
+					if s.frameSize == 16 and len(allocation.saved) == 0 and !arm64CodeUsesSP(allocation.code)
+					{
+						functionPieces[prologuePiece] = new Arm64Code
+						exitCode = new Arm64Code
+					}
+					else
+					{
+						allocate, allocateError = arm64StackAdjustInstructions(s.frameSize, true)
+						if allocateError != nil
+						{
+							diagnosticMessage("error: " + allocateError.str())
+							ret 1
+						}
+						deallocate, deallocateError = arm64StackAdjustInstructions(s.frameSize, false)
+						if deallocateError != nil
+						{
+							diagnosticMessage("error: " + deallocateError.str())
+							ret 1
+						}
+						functionPieces[prologuePiece] = arm64CodeJoin([arm64CodeInstructions(allocate), saves])
+						exitCode = arm64CodeJoin([restores, arm64CodeInstructions(deallocate)])
+					}
+				}
+				else
+				{
+					functionPieces[prologuePiece] = arm64CodeJoin([arm64FrameEntryCode(arm64MachineFrame(s.frameSize), false), saves])
+					exitCode = arm64CodeJoin([restores, arm64FunctionEpilogueCode(arm64MachineFrame(s.frameSize))])
+				}
 				if stackCheckPiece >= 0
 				{
 					functionPieces[stackCheckPiece] = arm64CoroutineStackCheckCode(s.frameSize, s)
@@ -516,7 +600,6 @@ fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 				{
 					functionPieces[piece] = new Arm64Code
 				}
-				exitCode = arm64CodeJoin([restores, arm64FunctionEpilogueCode(arm64MachineFrame(s.frameSize))])
 				s.out = allocation.code
 			}
 		}
@@ -546,20 +629,28 @@ fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:stri
 		// Keep the caller's frame/link registers untouched when no call can overwrite them.
 		if !allocatedLocals and !s.debugInfo and !prefixCalls and !arm64CodeHasCall(s.out)
 		{
-			allocate, allocateError = arm64StackAdjustInstructions(s.frameSize, true)
-			if allocateError != nil
+			if s.frameSize == 16 and stackWord == 0 and s.cancellationFrameSlot < 0 and !arm64PiecesUseSP(functionPieces, prologuePiece + 1, s.out)
 			{
-				diagnosticMessage("error: " + allocateError.str())
-				ret 1
+				functionPieces[prologuePiece] = new Arm64Code
+				exitCode = new Arm64Code
 			}
-			functionPieces[prologuePiece] = arm64CodeInstructions(allocate)
-			deallocate, deallocateError = arm64StackAdjustInstructions(s.frameSize, false)
-			if deallocateError != nil
+			else
 			{
-				diagnosticMessage("error: " + deallocateError.str())
-				ret 1
+				allocate, allocateError = arm64StackAdjustInstructions(s.frameSize, true)
+				if allocateError != nil
+				{
+					diagnosticMessage("error: " + allocateError.str())
+					ret 1
+				}
+				functionPieces[prologuePiece] = arm64CodeInstructions(allocate)
+				deallocate, deallocateError = arm64StackAdjustInstructions(s.frameSize, false)
+				if deallocateError != nil
+				{
+					diagnosticMessage("error: " + deallocateError.str())
+					ret 1
+				}
+				exitCode = arm64CodeInstructions(deallocate)
 			}
-			exitCode = arm64CodeInstructions(deallocate)
 		}
 		resolved, resolveError = arm64ResolveFunctionExitParts(s.out, exitCode, false)
 		if resolveError != nil
