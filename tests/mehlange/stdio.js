@@ -226,6 +226,19 @@ async function main() {
 			assert.equal(edits.length ? edits[0].newText : src, fs.readFileSync(path.join(folder,file),"utf8"));
 		}
 		send("textDocument/didClose",{textDocument:{uri:uri(file)}});
+		const regressFile = "format/regress.meh";
+		const regressSrc = "@inc runtime\n\nfn tickLoop(stop:chan[bool], ticker:chan[int64])\n{\n\tbuf = bytesReserve(4096)\n\tprintln(len(buf))\n\tstopSignal = false\n\ttickValue = int64(0)\n\tselect\n\t{\n\t\tcase stopSignal = <-stop: { ret }\n\t\tcase tickValue = <-ticker: { println(tickValue) }\n\t}\n}\n";
+		fs.writeFileSync(path.join(folder, regressFile), regressSrc);
+		open(regressFile, regressSrc);
+		send("workspace/didChangeConfiguration",{settings:{meh:{shape:{},stdlib:path.resolve("stdlib")}}});
+		const regressEdits = await result("textDocument/formatting", {textDocument:{uri:uri(regressFile)}});
+		const regressOut = regressEdits.length ? regressEdits[0].newText : regressSrc;
+		assert.ok(regressOut.includes("bytesReserve(4096)") && !regressOut.includes("runtime.bytesReserve"), regressOut);
+		assert.ok(regressOut.includes("case stopSignal = <- stop:\n\t\t{\n\t\t\tret\n\t\t}"), regressOut);
+		change(regressFile, 2, regressOut);
+		await result("meh/indexStats", {});
+		assert.ok(!diagnostics.get(uri(regressFile)).diagnostics.some(d => d.severity === 1), JSON.stringify(diagnostics.get(uri(regressFile))));
+		send("textDocument/didClose",{textDocument:{uri:uri(regressFile)}});
 	}
 	fs.unlinkSync(path.join(folder, "lib/api.meh"));
 	send("workspace/didChangeWatchedFiles", {changes:[{uri:uri("lib/api.meh"),type:3}]});
