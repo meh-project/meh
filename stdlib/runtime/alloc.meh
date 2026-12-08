@@ -1,29 +1,39 @@
 @mod runtime
 
 // Raw allocation is backed by anonymous virtual memory without depending on
-// libc. Small objects are carved from reusable size-class chunks; large
-// objects retain their own mapping. Every block has a sixteen-byte header:
+// libc. Small objects are carved from reusable 64 KiB size-class slabs that
+// are returned to the OS when empty; large objects retain their own mapping.
+// Every block has a sixteen-byte header:
 // the first word is its class size (or DirectFlag), and the second word is
-// the free-list link or the mapping size for a direct allocation.
+// its owning slab pointer (for small objects) or mapping size (for DirectFlag).
+// When free, the first payload word (offset 16) holds the free-list link.
 // Race builds use intercepted mappings per allocation so reused storage gets
 // a new shadow-memory lifetime without ordering unrelated user accesses.
 
 const AllocHeaderSize:uint64 = 16
-const AllocChunkSize:uint64 = 1048576
+const AllocSlabSize:uint64 = 65536
+const AllocSlabHeaderSize:uint64 = 64
 const AllocLargeLimit:uint64 = 16384
 const DirectFlag:uint64 = 0x8000000000000000
 const AllocWorkerCacheClasses:int64 = 22
 const AllocWorkerCacheMax:int64 = 64
 const AllocWorkerCacheFlush:int64 = 32
 const AllocWorkerCacheRefill:int64 = 16
-const AllocWorkerSlabSize:uint64 = 32768
 const AllocWorkerPoolCacheOffset:int64 = 96
 
-// The lock mapping also holds the zero-initialised free-list heads. Each
+const SlabOffSizeClass:int64 = 0
+const SlabOffLiveCount:int64 = 8
+const SlabOffCapacity:int64 = 16
+const SlabOffCursor:int64 = 24
+const SlabOffFreeHead:int64 = 32
+const SlabOffPrev:int64 = 40
+const SlabOffNext:int64 = 48
+const SlabOffState:int64 = 56
+
+// The lock mapping also holds the zero-initialised partial-slab heads. Each
 // 16-byte class step corresponds to one eight-byte slot after the lock.
 mut allocLock:uint64 = 0
-mut allocCursor:uint64 = 0
-mut allocChunkEnd:uint64 = 0
+mut allocSpareSlab:uint64 = 0
 mut allocWorkerCacheEnabled:bool = false
 
 fn allocLockEnter()
@@ -110,31 +120,150 @@ fn allocClass(size:uint64) uint64
 	ret 65536
 }
 
-fn allocPop(sizeClass:uint64) uint64
+fn allocSlabLink(sizeClass:uint64, slab:uint64)
 {
-	head = allocLock + sizeClass / 2
-	// These words hold addresses in allocator mappings, which cannot move
-	// with a coroutine stack.
-	block = rawLoadU64(head, 0)
-	if block != 0
+	headSlot = allocLock + (sizeClass / 2)
+	head = rawLoadU64(headSlot, 0)
+	rawStore64(slab, SlabOffPrev, 0)
+	rawStore64(slab, SlabOffNext, head)
+	rawStore64(slab, SlabOffState, 1)
+	if head != uint(0)
 	{
-		rawStore64(head, 0, rawLoadU64(block, 8))
+		rawStore64(head, SlabOffPrev, slab)
 	}
-	ret block
+	rawStore64(headSlot, 0, slab)
 }
 
-fn allocPush(sizeClass:uint64, block:uint64)
+fn allocSlabUnlink(sizeClass:uint64, slab:uint64)
 {
-	head = allocLock + sizeClass / 2
-	rawStore64(block, 8, rawLoadU64(head, 0))
-	rawStore64(head, 0, block)
+	headSlot = allocLock + (sizeClass / 2)
+	prev = rawLoadU64(slab, SlabOffPrev)
+	next = rawLoadU64(slab, SlabOffNext)
+	if prev != uint(0)
+	{
+		rawStore64(prev, SlabOffNext, next)
+	}
+	else
+	{
+		rawStore64(headSlot, 0, next)
+	}
+	if next != uint(0)
+	{
+		rawStore64(next, SlabOffPrev, prev)
+	}
+	rawStore64(slab, SlabOffPrev, 0)
+	rawStore64(slab, SlabOffNext, 0)
+	rawStore64(slab, SlabOffState, 0)
 }
 
-fn allocPushList(sizeClass:uint64, first:uint64, last:uint64)
+fn allocSlabAcquire(sizeClass:uint64) uint64, bool
 {
-	head = allocLock + (sizeClass / 2)
-	rawStore64(last, 8, rawLoadU64(head, 0))
-	rawStore64(head, 0, first)
+	slab = allocSpareSlab
+	mapped = false
+	if slab != uint(0)
+	{
+		allocSpareSlab = 0
+	}
+	else
+	{
+		slab = allocMap(AllocSlabSize)
+		mapped = true
+	}
+	capacity = (AllocSlabSize - AllocSlabHeaderSize) / sizeClass
+	rawStore64(slab, SlabOffSizeClass, sizeClass)
+	rawStore64(slab, SlabOffLiveCount, 0)
+	rawStore64(slab, SlabOffCapacity, capacity)
+	rawStore64(slab, SlabOffCursor, slab + AllocSlabHeaderSize)
+	rawStore64(slab, SlabOffFreeHead, 0)
+	rawStore64(slab, SlabOffPrev, 0)
+	rawStore64(slab, SlabOffNext, 0)
+	rawStore64(slab, SlabOffState, 0)
+	allocSlabLink(sizeClass, slab)
+	ret slab, mapped
+}
+
+fn allocSlabTake(sizeClass:uint64) uint64, bool, bool
+{
+	headSlot = allocLock + (sizeClass / 2)
+	slab = rawLoadU64(headSlot, 0)
+	mapped = false
+	if slab == uint(0)
+	{
+		slab, mapped = allocSlabAcquire(sizeClass)
+	}
+	block = rawLoadU64(slab, SlabOffFreeHead)
+	reused = false
+	if block != uint(0)
+	{
+		rawStore64(slab, SlabOffFreeHead, rawLoadU64(block, 16))
+		rawStore64(block, 16, 0)
+		reused = true
+	}
+	else
+	{
+		block = rawLoadU64(slab, SlabOffCursor)
+		rawStore64(slab, SlabOffCursor, block + sizeClass)
+		rawStore64(block, 0, sizeClass)
+		rawStore64(block, 8, slab)
+	}
+	live = rawLoadU64(slab, SlabOffLiveCount) + 1
+	rawStore64(slab, SlabOffLiveCount, live)
+	if live >= rawLoadU64(slab, SlabOffCapacity)
+	{
+		allocSlabUnlink(sizeClass, slab)
+	}
+	ret block, reused, mapped
+}
+
+// allocSlabFreeBlock returns block to its owning slab under allocLock.
+// If the slab becomes empty and is not retained as the spare slab, it returns
+// the slab address so the caller can release it after dropping allocLock.
+fn allocSlabFreeBlock(block:uint64) uint64
+{
+	slab = rawLoadU64(block, 8)
+	if slab == uint(0)
+	{
+		ret 0
+	}
+	live = rawLoadU64(slab, SlabOffLiveCount)
+	if live == uint(0)
+	{
+		ret 0
+	}
+	sizeClass = rawLoadU64(slab, SlabOffSizeClass)
+	rawStore64(block, 16, rawLoadU64(slab, SlabOffFreeHead))
+	rawStore64(slab, SlabOffFreeHead, block)
+	live = live - 1
+	rawStore64(slab, SlabOffLiveCount, live)
+	if live == uint(0)
+	{
+		if rawLoadU64(slab, SlabOffState) != uint(0)
+		{
+			allocSlabUnlink(sizeClass, slab)
+		}
+		if allocSpareSlab == uint(0)
+		{
+			allocSpareSlab = slab
+			ret 0
+		}
+		ret slab
+	}
+	if rawLoadU64(slab, SlabOffState) == uint(0)
+	{
+		allocSlabLink(sizeClass, slab)
+	}
+	ret 0
+}
+
+fn allocReleaseSlabs(unmapHead:uint64)
+{
+	cur = unmapHead
+	for cur != uint(0)
+	{
+		next = rawLoadU64(cur, SlabOffNext)
+		_ = coroMemRelease(cur, AllocSlabSize)
+		cur = next
+	}
 }
 
 fn allocClassIndex(sizeClass:uint64) int64
@@ -233,31 +362,29 @@ fn allocWorkerCacheRelease(worker:uint64)
 		ret
 	}
 	rawStorePtr(pool, AllocWorkerPoolCacheOffset, 0)
+	unmapHead:uint64 = 0
 	allocEnsureLock()
 	allocLockEnter()
 	for idx = 0; idx < AllocWorkerCacheClasses; idx += 1
 	{
 		headOffset = 16 + (idx * 16)
-		head = rawLoadU64(cache, headOffset)
-		if head != uint(0)
+		cur = rawLoadU64(cache, headOffset)
+		rawStore64(cache, headOffset, 0)
+		rawStore64(cache, headOffset + 8, 0)
+		for cur != uint(0)
 		{
-			sizeClass = allocClassForIndex(idx)
-			tail = head
-			for
+			next = rawLoadU64(cur, 16)
+			emptySlab = allocSlabFreeBlock(cur)
+			if emptySlab != uint(0)
 			{
-				next = rawLoadU64(tail, 8)
-				if next == uint(0)
-				{
-					break
-				}
-				tail = next
+				rawStore64(emptySlab, SlabOffNext, unmapHead)
+				unmapHead = emptySlab
 			}
-			allocPushList(sizeClass, head, tail)
-			rawStore64(cache, headOffset, 0)
-			rawStore64(cache, headOffset + 8, 0)
+			cur = next
 		}
 	}
 	allocLockExit()
+	allocReleaseSlabs(unmapHead)
 	_ = coroMemRelease(cache, uint(RuntimePageSize))
 }
 
@@ -268,76 +395,38 @@ fn allocWorkerTake(cache:uint64, sizeClass:uint64, idx:int64) uint64
 	block = rawLoadU64(cache, headOffset)
 	if block != uint(0)
 	{
-		rawStore64(cache, headOffset, rawLoadU64(block, 8))
+		rawStore64(cache, headOffset, rawLoadU64(block, 16))
 		rawStore64(cache, countOffset, rawLoad64(cache, countOffset) - 1)
-		rawStore64(block, 0, sizeClass)
-		rawStore64(block, 8, 0)
+		rawStore64(block, 16, 0)
 		ret block
-	}
-	slabCursor = rawLoadU64(cache, 0)
-	slabEnd = rawLoadU64(cache, 8)
-	if slabCursor != uint(0) and (slabCursor + sizeClass) <= slabEnd
-	{
-		rawStore64(cache, 0, slabCursor + sizeClass)
-		rawStore64(slabCursor, 0, sizeClass)
-		rawStore64(slabCursor, 8, 0)
-		ret slabCursor
 	}
 	allocEnsureLock()
 	allocLockEnter()
-	block = allocPop(sizeClass)
-	if block != uint(0)
+	block, _, _ = allocSlabTake(sizeClass)
+	localHead:uint64 = 0
+	localCount:int64 = 0
+	for i = 1; i < AllocWorkerCacheRefill; i += 1
 	{
-		localHead:uint64 = 0
-		localCount:int64 = 0
-		for i = 1; i < AllocWorkerCacheRefill; i += 1
-		{
-			extra = allocPop(sizeClass)
-			if extra == uint(0)
-			{
-				break
-			}
-			rawStore64(extra, 8, localHead)
-			localHead = extra
-			localCount = localCount + 1
-		}
-		allocLockExit()
-		if localHead != uint(0)
-		{
-			rawStore64(cache, headOffset, localHead)
-			rawStore64(cache, countOffset, localCount)
-		}
-		rawStore64(block, 0, sizeClass)
-		rawStore64(block, 8, 0)
-		ret block
+		extra, _, _ = allocSlabTake(sizeClass)
+		rawStore64(extra, 16, localHead)
+		localHead = extra
+		localCount = localCount + 1
 	}
-	slabSize = AllocWorkerSlabSize
-	if sizeClass > slabSize
-	{
-		slabSize = sizeClass
-	}
-	if allocCursor == uint(0) or (allocCursor + slabSize) > allocChunkEnd
-	{
-		chunk = allocMap(AllocChunkSize)
-		allocCursor = chunk
-		allocChunkEnd = chunk + AllocChunkSize
-	}
-	block = allocCursor
-	allocCursor = allocCursor + slabSize
 	allocLockExit()
-	rawStore64(cache, 0, block + sizeClass)
-	rawStore64(cache, 8, block + slabSize)
-	rawStore64(block, 0, sizeClass)
-	rawStore64(block, 8, 0)
+	if localHead != uint(0)
+	{
+		rawStore64(cache, headOffset, localHead)
+		rawStore64(cache, countOffset, localCount)
+	}
 	ret block
 }
 
-fn allocWorkerPut(cache:uint64, sizeClass:uint64, idx:int64, block:uint64)
+fn allocWorkerPut(cache:uint64, idx:int64, block:uint64)
 {
 	headOffset = 16 + (idx * 16)
 	countOffset = headOffset + 8
 	head = rawLoadU64(cache, headOffset)
-	rawStore64(block, 8, head)
+	rawStore64(block, 16, head)
 	head = block
 	count = rawLoad64(cache, countOffset) + 1
 	if count >= AllocWorkerCacheMax
@@ -346,16 +435,29 @@ fn allocWorkerPut(cache:uint64, sizeClass:uint64, idx:int64, block:uint64)
 		flushLast = head
 		for i = 1; i < AllocWorkerCacheFlush; i += 1
 		{
-			flushLast = rawLoadU64(flushLast, 8)
+			flushLast = rawLoadU64(flushLast, 16)
 		}
-		remain = rawLoadU64(flushLast, 8)
-		rawStore64(flushLast, 8, 0)
+		remain = rawLoadU64(flushLast, 16)
+		rawStore64(flushLast, 16, 0)
 		rawStore64(cache, headOffset, remain)
 		rawStore64(cache, countOffset, count - AllocWorkerCacheFlush)
+		unmapHead:uint64 = 0
 		allocEnsureLock()
 		allocLockEnter()
-		allocPushList(sizeClass, flushFirst, flushLast)
+		cur = flushFirst
+		for cur != uint(0)
+		{
+			next = rawLoadU64(cur, 16)
+			emptySlab = allocSlabFreeBlock(cur)
+			if emptySlab != uint(0)
+			{
+				rawStore64(emptySlab, SlabOffNext, unmapHead)
+				unmapHead = emptySlab
+			}
+			cur = next
+		}
 		allocLockExit()
+		allocReleaseSlabs(unmapHead)
 		ret
 	}
 	rawStore64(cache, headOffset, head)
@@ -469,29 +571,18 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 	{
 		countScopedAllocation(size)
 	}
-	block = allocPop(sizeClass)
-	reused = block != uint(0)
-	if block == uint(0)
+	block, reused, mapped = allocSlabTake(sizeClass)
+	if runtimeDiagnosticsEnabled
 	{
-		if allocCursor == uint(0) or allocCursor + sizeClass > allocChunkEnd
+		if mapped
 		{
-			chunk = allocMap(AllocChunkSize)
-			if runtimeDiagnosticsEnabled
-			{
-				memoryStatsAdd(MemoryStatChunkMaps, 1)
-			}
-			allocCursor = chunk
-			allocChunkEnd = chunk + AllocChunkSize
+			memoryStatsAdd(MemoryStatChunkMaps, 1)
 		}
-		block = allocCursor
-		allocCursor = allocCursor + sizeClass
+		if reused
+		{
+			memoryStatsAdd(MemoryStatReuseHits, 1)
+		}
 	}
-	else if runtimeDiagnosticsEnabled
-	{
-		memoryStatsAdd(MemoryStatReuseHits, 1)
-	}
-	rawStore64(block, 0, sizeClass)
-	rawStore64(block, 8, 0)
 	allocLockExit()
 	if runtimeDiagnosticsEnabled
 	{
@@ -538,14 +629,18 @@ fn runtimeRawFree(address:uint64)
 			idx = allocClassIndex(sizeClass)
 			if idx >= 0
 			{
-				allocWorkerPut(cache, sizeClass, idx, block)
+				allocWorkerPut(cache, idx, block)
 				ret
 			}
 		}
 	}
 	allocLockEnter()
-	allocPush(sizeClass, block)
+	emptySlab = allocSlabFreeBlock(block)
 	allocLockExit()
+	if emptySlab != uint(0)
+	{
+		_ = coroMemRelease(emptySlab, AllocSlabSize)
+	}
 }
 
 fn classAlloc(size:int64) uint64
