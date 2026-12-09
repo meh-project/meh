@@ -114,6 +114,19 @@ _meh_inflate_codes_fast:
 	lsr x10, x10, x13
 	sub x11, x11, x13
 	strb w14, [x6], #1
+
+	// Literal 4 (nbits >= 23; consuming <= 11 leaves nbits >= 12 >= 11 for .Lloop).
+	and x12, x10, #0x7ff
+	ldr w12, [x2, x12, lsl #2]
+	and x13, x12, #0xf             // n4
+	cbz x13, .Lloop
+	lsr x14, x12, #9               // val4
+	cmp x14, #256
+	b.hs .Lloop
+
+	lsr x10, x10, x13
+	sub x11, x11, x13
+	strb w14, [x6], #1
 	b .Lloop
 
 .Llit2_not_lit:
@@ -162,9 +175,11 @@ _meh_inflate_codes_fast:
 	cmp x14, x5
 	b.hi .Lret_beyond_win
 
-	// Overlap next 64-bit input refill with the match copy!
-	// x8 <= inEnd + 6 = dataLen - 10, so [x8] is strictly in-bounds.
+	// Pipeline next litFast lookup (nbits >= 11 already) AND next 64-bit input
+	// refill in parallel with the match copy! w0 holds the preloaded litFast entry.
+	and x0, x10, #0x7ff
 	ldr x17, [x8]
+	ldr w0, [x2, x0, lsl #2]
 	sub x16, x6, x14               // src = outCur - distance
 	lsl x17, x17, x11
 	orr x10, x10, x17
@@ -194,8 +209,7 @@ _meh_inflate_codes_fast:
 	b.hi .Lret_fallback
 	cmp x6, x7
 	b.hi .Lret_fallback
-	and x14, x10, #0x7ff
-	ldr w12, [x2, x14, lsl #2]
+	mov w12, w0
 	b .Ldecode1
 
 .Lcopy_short_dist:
