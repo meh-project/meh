@@ -31,6 +31,17 @@ class Expression
 	}
 }
 
+// EncodedReloc records one symbolic instruction fixup inside a packed
+// itemEncodedInstructions byte block.
+class EncodedReloc
+{
+	offset:int64
+	word:uint32
+	isCall:bool
+	fixup:arm64.FixupDescriptor
+	expression:Expression
+}
+
 // Item is one structured output operation. Instructions carry validated ARM64
 // operands; address data carries a symbolic expression. Labels/alignment/reserve
 // are layout operations. No assembly text is parsed or retained.
@@ -40,6 +51,7 @@ class Item
 	instruction:arm64.Instruction
 	expression:Expression
 	data:[]byte
+	relocs:[]EncodedReloc
 	name:string
 	alignment:int64
 	size:int64
@@ -172,8 +184,10 @@ fn isPackableLocalBranch(op:int64) bool
 // targets are defined in the same function without any intervening expandable
 // direct BL (named in expandableCalls), drops unreferenced private
 // Lmeh<digits> labels, and packs consecutive resolved/non-symbolic
-// instructions into contiguous encoded runs.
-fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[string]bool) []Item, error
+// instructions into contiguous encoded runs. When packSymbolic is true,
+// non-expandable symbolic instructions are also encoded inline with compact
+// EncodedReloc entries so the 160-byte arm64.Instruction objects are freed.
+fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[string]bool, packSymbolic:bool) []Item, error
 {
 	n = len(items)
 	if n == 0
@@ -229,7 +243,7 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 			ret PackInstructions(items, features)
 		}
 	}
-	if !hasLocalLabel
+	if !hasLocalLabel and !packSymbolic
 	{
 		ret PackInstructions(items, features)
 	}
@@ -241,41 +255,44 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 		append(resolvedWords, uint32(0))
 	}
 	keepLabel = new(map[string]bool)
-	for i = 0; i < n; i += 1
+	if hasLocalLabel
 	{
-		item = items[i]
-		if item.kind != ItemInstruction or item.expression == nil
+		for i = 0; i < n; i += 1
 		{
-			continue
-		}
-		e = item.expression
-		targetOffset, found = labelOffset[e.symbol]
-		if !found
-		{
-			continue
-		}
-		resolved = false
-		if item.instruction != nil and e.flavour == Direct and e.subtract == "" and isPackableLocalBranch(item.instruction.opcode) and blCounts[i] == labelBlCount[e.symbol]
-		{
-			displacement, addErr = emit.CheckedAdd(outputModule, targetOffset - offsets[i], e.addend)
-			if addErr == nil and validateOutputItem(item, false, true) == nil
+			item = items[i]
+			if item.kind != ItemInstruction or item.expression == nil
 			{
-				word, fixup, encErr = arm64.EncodeWithFixup(item.instruction, features)
-				if encErr == nil and fixup != nil and fixup.pcBasis == arm64.PCInstruction
+				continue
+			}
+			e = item.expression
+			targetOffset, found = labelOffset[e.symbol]
+			if !found
+			{
+				continue
+			}
+			resolved = false
+			if item.instruction != nil and e.flavour == Direct and e.subtract == "" and isPackableLocalBranch(item.instruction.opcode) and blCounts[i] == labelBlCount[e.symbol]
+			{
+				displacement, addErr = emit.CheckedAdd(outputModule, targetOffset - offsets[i], e.addend)
+				if addErr == nil and validateOutputItem(item, false, true) == nil
 				{
-					patched, patchErr = arm64.PatchEncodedDisplacement(word, fixup, displacement)
-					if patchErr == nil
+					word, fixup, encErr = arm64.EncodeWithFixup(item.instruction, features)
+					if encErr == nil and fixup != nil and fixup.pcBasis == arm64.PCInstruction
 					{
-						isResolved[i] = true
-						resolvedWords[i] = patched
-						resolved = true
+						patched, patchErr = arm64.PatchEncodedDisplacement(word, fixup, displacement)
+						if patchErr == nil
+						{
+							isResolved[i] = true
+							resolvedWords[i] = patched
+							resolved = true
+						}
 					}
 				}
 			}
-		}
-		if !resolved
-		{
-			keepLabel[e.symbol] = true
+			if !resolved
+			{
+				keepLabel[e.symbol] = true
+			}
 		}
 	}
 	out = new([]Item)
@@ -296,9 +313,13 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 		}
 		if item.kind == ItemInstruction and item.expression != nil and !isResolved[start]
 		{
-			append(out, item)
-			start += 1
-			continue
+			canPack = packSymbolic and item.instruction != nil and !(checkExpandable and item.instruction.opcode == arm64.BL and item.expression.flavour == Direct and item.expression.addend == 0 and item.expression.subtract == "" and expandableCalls[item.expression.symbol])
+			if !canPack
+			{
+				append(out, item)
+				start += 1
+				continue
+			}
 		}
 		end = start
 		runBytes:int64 = 0
@@ -318,7 +339,11 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 			{
 				if cur.expression != nil and !isResolved[end]
 				{
-					break
+					canPack = packSymbolic and cur.instruction != nil and !(checkExpandable and cur.instruction.opcode == arm64.BL and cur.expression.flavour == Direct and cur.expression.addend == 0 and cur.expression.subtract == "" and expandableCalls[cur.expression.symbol])
+					if !canPack
+					{
+						break
+					}
 				}
 				runBytes += 4
 				end += 1
@@ -348,6 +373,7 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 			continue
 		}
 		data = bytes(runBytes)
+		relocs:[]EncodedReloc = nil
 		cursor:int64 = 0
 		for index = start; index < end; index += 1
 		{
@@ -359,6 +385,23 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 			if cur.kind == itemEncodedInstructions
 			{
 				copyBytes(data, cursor, cur.data)
+				if len(cur.relocs) > 0
+				{
+					if relocs == nil
+					{
+						relocs = new([]EncodedReloc)
+					}
+					for rel = cur.relocs
+					{
+						shifted = new EncodedReloc
+						shifted.offset = rel.offset + cursor
+						shifted.word = rel.word
+						shifted.isCall = rel.isCall
+						shifted.fixup = rel.fixup
+						shifted.expression = rel.expression
+						append(relocs, shifted)
+					}
+				}
 				cursor += len(cur.data)
 				continue
 			}
@@ -373,6 +416,36 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 			{
 				ret nil, e
 			}
+			if cur.expression != nil
+			{
+				word, fixup, encodeError = arm64.EncodeWithFixup(cur.instruction, features)
+				if encodeError != nil
+				{
+					ret nil, encodeError
+				}
+				if fixup == nil
+				{
+					ret nil, outputError("missing validated instruction fixup")
+				}
+				if (word & fixup.mask) != uint32(0)
+				{
+					ret nil, outputError("symbolic instruction requires a zero immediate")
+				}
+				emit.PutLE(data, cursor, 4, uint64(word))
+				if relocs == nil
+				{
+					relocs = new([]EncodedReloc)
+				}
+				rel = new EncodedReloc
+				rel.offset = cursor
+				rel.word = word
+				rel.isCall = cur.instruction.opcode == arm64.BL
+				rel.fixup = fixup
+				rel.expression = cur.expression
+				append(relocs, rel)
+				cursor += 4
+				continue
+			}
 			word, encodeError = arm64.EncodeWithFeatures(cur.instruction, features)
 			if encodeError != nil
 			{
@@ -384,6 +457,7 @@ fn PackFunctionInstructions(items:[]Item, features:int64, expandableCalls:map[st
 		packed = new Item
 		packed.kind = itemEncodedInstructions
 		packed.data = data
+		packed.relocs = relocs
 		append(out, packed)
 		start = end
 	}
