@@ -25,6 +25,9 @@
   building missing `darwin` `.pkg` installers, and publishing to GitHub.
 - Keep release acceptance and stress-test gates in `scripts/release-gate.sh`,
   never called by `./package` or `./release`.
+- Run `sh scripts/check-cross-targets.sh` before tagging a release or after
+  changing platform-specific files or native backends, and verify at least one
+  `amd64` and `windows/x86_64` cross-build before tagging.
 - When moving a release tag or updating `stdlib` APIs, regenerate and commit
   `meh-docs/reference/` and move the matching tag in `meh-docs` as well.
 - Check compiler build-performance changes and release candidates with
