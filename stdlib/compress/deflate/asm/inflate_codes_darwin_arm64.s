@@ -117,7 +117,7 @@ _meh_inflate_codes_fast:
 	b .Lloop
 
 .Llit2_not_lit:
-	cmp x11, #49
+	cmp x11, #50
 	b.lo .Lloop
 
 .Lnot_lit:
@@ -125,14 +125,14 @@ _meh_inflate_codes_fast:
 	b.eq .Lret_eob_consume
 
 	// Single-shift length + extraBits: advance x10 by total = n + extraBits
-	// immediately so distFast lookup runs in parallel with extra/length math!
+	// immediately so 10-bit distFast lookup runs in parallel with extra/length math!
 	ubfx x15, x12, #4, #5          // total = n + extraBits
 	lsr x17, x10, x13              // acc >> n
 	lsr x10, x10, x15              // acc >>= total
 	sub x11, x11, x15              // nbits -= total
 
-	// Start distFast lookup immediately in parallel!
-	and x12, x10, #0x1ff
+	// Start 10-bit distFast lookup immediately in parallel!
+	and x12, x10, #0x3ff
 	ldr w12, [x3, x12, lsl #2]
 
 	sub x16, x15, x13              // extraBits = total - n
@@ -162,7 +162,16 @@ _meh_inflate_codes_fast:
 	cmp x14, x5
 	b.hi .Lret_beyond_win
 
+	// Overlap next 64-bit input refill with the match copy!
+	// x8 <= inEnd + 6 = dataLen - 10, so [x8] is strictly in-bounds.
+	ldr x17, [x8]
 	sub x16, x6, x14               // src = outCur - distance
+	lsl x17, x17, x11
+	orr x10, x10, x17
+	eor x13, x11, #63
+	add x8, x8, x13, lsr #3
+	orr x11, x11, #56
+
 	cmp x14, #16
 	b.lo .Lcopy_short_dist
 
@@ -181,7 +190,13 @@ _meh_inflate_codes_fast:
 
 .Lmatch_done:
 	add x6, x6, x15
-	b .Lloop
+	cmp x8, x9
+	b.hi .Lret_fallback
+	cmp x6, x7
+	b.hi .Lret_fallback
+	and x14, x10, #0x7ff
+	ldr w12, [x2, x14, lsl #2]
+	b .Ldecode1
 
 .Lcopy_short_dist:
 	cmp x14, #8
@@ -200,55 +215,31 @@ _meh_inflate_codes_fast:
 	add x12, x12, #8
 	cmp x12, x15
 	b.lo .Lcopy8_loop
-	add x6, x6, x15
-	b .Lloop
+	b .Lmatch_done
 
 .Lcopy_tiny_dist:
-	cmp x14, #1
-	b.eq .Lcopy_dist1
-	cmp x14, #4
-	b.eq .Lcopy_dist4
-	cmp x14, #2
-	b.ne .Lcopy_byte_init
-	// distance == 2: 16-byte NEON broadcast fill.
-	ldrh w12, [x16]
-	orr w12, w12, w12, lsl #16
-	dup v0.4s, w12
-	b .Lcopy_vec_fill
-.Lcopy_dist4:
-	// distance == 4: 16-byte NEON broadcast fill.
-	ldr w12, [x16]
-	dup v0.4s, w12
-	b .Lcopy_vec_fill
-.Lcopy_dist1:
-	// distance == 1: 16-byte NEON broadcast fill.
-	ldrb w12, [x16]
-	dup v0.16b, w12
-.Lcopy_vec_fill:
+	// 1 <= distance <= 7: branchless NEON tbl broadcast + 16-byte store loop.
+	sub x13, x14, #1
+	adr x12, .Ltbl_masks
+	ldr d0, [x16]
+	add x12, x12, x13, lsl #4
+	ldr q1, [x12]
+	tbl v0.16b, {v0.16b}, v1.16b
 	str q0, [x6]
 	cmp x15, #16
 	b.ls .Lmatch_done
-	mov x12, #16
-.Lcopy1_loop:
+	adr x12, .Ltbl_steps
+	ldrb w13, [x12, x13]
+	mov x12, x13
+.Lcopy_tbl_loop:
 	str q0, [x6, x12]
-	add x12, x12, #16
+	add x12, x12, x13
 	cmp x12, x15
-	b.lo .Lcopy1_loop
-	add x6, x6, x15
-	b .Lloop
-
-.Lcopy_byte_init:
-	mov x12, #0
-.Lcopy_byte_loop:
-	ldrb w13, [x16, x12]
-	strb w13, [x6, x12]
-	add x12, x12, #1
-	cmp x12, x15
-	b.lo .Lcopy_byte_loop
-	add x6, x6, x15
-	b .Lloop
+	b.lo .Lcopy_tbl_loop
+	b .Lmatch_done
 
 .Lslow_lit:
+	cbz x4, .Lret_fallback
 	and x12, x10, #0x1ff
 	ldrh w13, [x4, x12, lsl #1]    // root
 	cbz w13, .Lret_fallback
@@ -309,3 +300,15 @@ _meh_inflate_codes_fast:
 	ldp x21, x22, [sp, #16]
 	ldp x19, x20, [sp], #32
 	ret
+
+.p2align 4
+.Ltbl_masks:
+	.byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+	.byte 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1
+	.byte 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0
+	.byte 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3
+	.byte 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0
+	.byte 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3
+	.byte 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1
+.Ltbl_steps:
+	.byte 16, 16, 15, 16, 15, 12, 14, 0

@@ -11,7 +11,9 @@ class InflateWorkspace
 	litFastBuf:[]byte
 	distFastBuf:[]byte
 	clBuf:[]byte
+	clFastBuf:[]byte
 	lenBuf:[]byte
+	treeScratch:[]byte
 	order:[]int64
 	cltree:Huffman
 	lit:Huffman
@@ -22,9 +24,11 @@ fn newInflateWorkspace() InflateWorkspace
 {
 	ws = new InflateWorkspace
 	ws.litFastBuf = bytes(2048 * 4)
-	ws.distFastBuf = bytes(512 * 4)
+	ws.distFastBuf = bytes(1024 * 4)
 	ws.clBuf = bytes(19 * 8)
+	ws.clFastBuf = bytes(128 * 2)
 	ws.lenBuf = bytes(320 * 8)
+	ws.treeScratch = bytes(48 * 8)
 	ws.order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 	ws.cltree = new Huffman
 	ws.lit = new Huffman
@@ -44,28 +48,95 @@ fn ReadDynamicTrees(br:BitReader) Huffman, Huffman, error
 	ret ws.lit, ws.dist, nil
 }
 
-fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
+fn buildCLFastTable(clItems:uint64, clFast:uint64, scratch:uint64) error
+{
+	countItems = scratch
+	codesItems = scratch + uint(16 * 8)
+	for z = 0; z < 8; z += 1
+	{
+		rawStore64(countItems, z << 3, 0)
+	}
+	used:int64 = 0
+	for i = 0; i < 19; i += 1
+	{
+		l = rawLoad64(clItems, i << 3)
+		if (l < 0) or (l > 7)
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh004)
+		}
+		if l > 0
+		{
+			rawStore64(countItems, l << 3, rawLoad64(countItems, l << 3) + 1)
+			used += 1
+		}
+	}
+	if used == 0
+	{
+		ret error(dfdeflateMehLiteralStdlibGzipGzipMeh005)
+	}
+	left:int64 = 1
+	code:int64 = 0
+	for l = 1; l <= 7; l += 1
+	{
+		c = rawLoad64(countItems, l << 3)
+		left = (left << 1) - c
+		if left < 0
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh006)
+		}
+		rawStore64(codesItems, l << 3, code)
+		code = (code + c) << 1
+	}
+	if !((used == 1) and (rawLoad64(countItems, 8) == 1)) and (left != 0)
+	{
+		ret error(dfdeflateMehLiteralStdlibGzipGzipMeh007)
+	}
+	for z = 0; z < 256; z += 8
+	{
+		rawStore64(clFast, z, 0)
+	}
+	for i = 0; i < 19; i += 1
+	{
+		l = rawLoad64(clItems, i << 3)
+		if l > 0
+		{
+			c = rawLoad64(codesItems, l << 3)
+			rawStore64(codesItems, l << 3, c + 1)
+			prefix = ReverseN(c, l)
+			entry = ((i + 1) << 4) | l
+			step = 1 << l
+			for prefix < 128
+			{
+				rawStore16(clFast, prefix << 1, entry)
+				prefix += step
+			}
+		}
+	}
+	ret nil
+}
+
+fn readDynamicLengthsInto(br:BitReader, ws:InflateWorkspace) int64, int64, error
 {
 	hlit = br.bits(5)
 	if br.err != nil
 	{
-		ret br.err
+		ret 0, 0, br.err
 	}
 	if hlit > 29
 	{
-		ret error(inflateErrorLiteralTreeSize)
+		ret 0, 0, error(inflateErrorLiteralTreeSize)
 	}
 	hlit = hlit + 257
 	hd = br.bits(5)
 	if br.err != nil
 	{
-		ret br.err
+		ret 0, 0, br.err
 	}
 	hdist = hd + 1
 	hcl = br.bits(4)
 	if br.err != nil
 	{
-		ret br.err
+		ret 0, 0, br.err
 	}
 	hclen = hcl + 4
 	clItems = rawLoadPtr(rawAddr(ws.clBuf), 24)
@@ -79,14 +150,16 @@ fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
 		v = br.bits(3)
 		if br.err != nil
 		{
-			ret br.err
+			ret 0, 0, br.err
 		}
 		rawStore64(clItems, rawLoad64(orderItems, i << 3) << 3, v)
 	}
-	e = ws.cltree.buildRaw(clItems, 19, false)
+	clFast = rawLoadPtr(rawAddr(ws.clFastBuf), 24)
+	scratch = rawLoadPtr(rawAddr(ws.treeScratch), 24)
+	e = buildCLFastTable(clItems, clFast, scratch)
 	if e != nil
 	{
-		ret e
+		ret 0, 0, e
 	}
 	total = hlit + hdist
 	lenItems = rawLoadPtr(rawAddr(ws.lenBuf), 24)
@@ -94,18 +167,77 @@ fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
 	{
 		rawStore64(lenItems, z << 3, 0)
 	}
+	braddr = rawAddr(br)
+	acc = uint(rawLoad64(braddr, 24))
+	nbits = rawLoad64(braddr, 32)
+	pos = rawLoad64(braddr, 16)
+	data = rawLoadPtr(braddr, 8)
+	dataItems = rawLoadPtr(data, 24)
+	dataLength = rawLoad64(data, 8)
 	nlen:int64 = 0
 	for nlen < total
 	{
-		sym = ws.cltree.decode(br)
-		if br.err != nil
+		if (nbits < 14) and ((pos + 4) <= dataLength)
 		{
-			ret br.err
+			acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+			pos += 4
+			nbits += 32
 		}
-		if sym < 0
+		else if nbits < 7
 		{
-			ret ws.cltree.err
+			for (nbits < 7) and (pos < dataLength)
+			{
+				acc = acc | (uint(rawLoad8(dataItems, pos)) << uint(nbits))
+				pos += 1
+				nbits += 8
+			}
+			if nbits < 7
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				for nbits < 7
+				{
+					entry = rawLoad16(clFast, (int(acc) & 0x7F) << 1)
+					n = entry & 15
+					if (n != 0) and (n <= nbits)
+					{
+						break
+					}
+					v, re = br.rawByte()
+					if re != nil
+					{
+						if br.err == nil
+						{
+							br.err = re
+						}
+						ret 0, 0, br.err
+					}
+					acc = acc | (uint(v) << uint(nbits))
+					nbits += 8
+				}
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
+			}
 		}
+		entry = rawLoad16(clFast, (int(acc) & 0x7F) << 1)
+		n = entry & 15
+		if (n == 0) or (n > nbits)
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			if n == 0
+			{
+				ret 0, 0, error(dfdeflateMehLiteralStdlibGzipGzipMeh009)
+			}
+			ret 0, 0, error(dfdeflateMehLiteralStdlibGzipGzipMeh001)
+		}
+		acc = acc >> uint(n)
+		nbits -= n
+		sym = (entry >> 4) - 1
 		if sym <= 15
 		{
 			rawStore64(lenItems, nlen << 3, sym)
@@ -115,18 +247,43 @@ fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
 		{
 			if nlen == 0
 			{
-				ret error(inflateErrorRepeatWithoutLength)
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				ret 0, 0, error(inflateErrorRepeatWithoutLength)
 			}
-			rep = br.bits(2)
-			if br.err != nil
+			rep:int64 = 0
+			if nbits >= 2
 			{
-				ret br.err
+				rep = int(acc) & 3
+				acc = acc >> uint(2)
+				nbits -= 2
+			}
+			else
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				rep = br.bits(2)
+				if br.err != nil
+				{
+					ret 0, 0, br.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
 			}
 			prev = rawLoad64(lenItems, (nlen - 1) << 3)
 			count = rep + 3
 			if (nlen + count) > total
 			{
-				ret error(inflateErrorRepeatedLengthsOverrun)
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				ret 0, 0, error(inflateErrorRepeatedLengthsOverrun)
 			}
 			for i = 0; i < count; i += 1
 			{
@@ -136,37 +293,98 @@ fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
 		}
 		else if sym == 17
 		{
-			z = br.bits(3)
-			if br.err != nil
+			z:int64 = 0
+			if nbits >= 3
 			{
-				ret br.err
+				z = int(acc) & 7
+				acc = acc >> uint(3)
+				nbits -= 3
+			}
+			else
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				z = br.bits(3)
+				if br.err != nil
+				{
+					ret 0, 0, br.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
 			}
 			count = z + 3
 			if (nlen + count) > total
 			{
-				ret error(inflateErrorZeroLengthsOverrun)
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				ret 0, 0, error(inflateErrorZeroLengthsOverrun)
 			}
 			nlen += count
 		}
 		else if sym == 18
 		{
-			z = br.bits(7)
-			if br.err != nil
+			z:int64 = 0
+			if nbits >= 7
 			{
-				ret br.err
+				z = int(acc) & 127
+				acc = acc >> uint(7)
+				nbits -= 7
+			}
+			else
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				z = br.bits(7)
+				if br.err != nil
+				{
+					ret 0, 0, br.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
 			}
 			count = z + 11
 			if (nlen + count) > total
 			{
-				ret error(inflateErrorZeroLengthsOverrun)
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				ret 0, 0, error(inflateErrorZeroLengthsOverrun)
 			}
 			nlen += count
 		}
 		else
 		{
-			ret error(inflateErrorCodeLengthSymbol)
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			ret 0, 0, error(inflateErrorCodeLengthSymbol)
 		}
 	}
+	rawStore64(braddr, 16, pos)
+	rawStore64(braddr, 24, int(acc))
+	rawStore64(braddr, 32, nbits)
+	ret hlit, hdist, nil
+}
+
+fn ReadDynamicTreesInto(br:BitReader, ws:InflateWorkspace) error
+{
+	hlit, hdist, e = readDynamicLengthsInto(br, ws)
+	if e != nil
+	{
+		ret e
+	}
+	lenItems = rawLoadPtr(rawAddr(ws.lenBuf), 24)
 	e = ws.lit.buildRaw(lenItems, hlit, false)
 	if e != nil
 	{
