@@ -38,8 +38,5 @@ ARM64, and Windows on AMD64.
 
 ## Standard library additions
 
-- Add structured `LDUR`, `LDURB`, `LDURSB`, `LDURH`, `LDURSH`, `LDURSW`,
-  `STUR`, `STURB`, and `STURH` opcodes to `stdlib/asm/arm64` so callers can
-  emit and inspect unscaled load/store instructions without raw words.
 - Add a DWARF v4/v5 section emitter to `stdlib/object/dwarf` alongside the
   existing decoder.
