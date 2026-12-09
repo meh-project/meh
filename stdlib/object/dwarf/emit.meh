@@ -1,0 +1,858 @@
+@mod dwarf
+
+// Emitter builds uncompressed DWARF v4 or v5 sections (.debug_info,
+// .debug_abbrev, .debug_str, .debug_line_str, .debug_line, .debug_aranges)
+// in target byte order.
+class Emitter
+{
+	version:int64
+	addressSize:int64
+	offsetSize:int64
+	bigEndian:bool
+	info:dwarfWriter
+	abbrev:dwarfWriter
+	lines:dwarfWriter
+	aranges:dwarfWriter
+	strings:StringTable
+	lineStrings:StringTable
+
+	fn init(version:int64, addressSize:int64, bigEndian:bool)
+	{
+		self.version = version
+		self.addressSize = addressSize
+		self.offsetSize = 4
+		self.bigEndian = bigEndian
+		self.info = new dwarfWriter(bigEndian)
+		self.abbrev = new dwarfWriter(bigEndian)
+		self.lines = new dwarfWriter(bigEndian)
+		self.aranges = new dwarfWriter(bigEndian)
+		self.strings = new StringTable
+		self.lineStrings = new StringTable
+	}
+
+	// SetWide selects 64-bit DWARF (offsetSize = 8) when true, or 32-bit DWARF
+	// (offsetSize = 4) when false.
+	fn SetWide(wide:bool)
+	{
+		if wide
+		{
+			self.offsetSize = 8
+		}
+		else
+		{
+			self.offsetSize = 4
+		}
+	}
+
+	fn AddString(text:string) uint64
+	{
+		ret self.strings.add(text)
+	}
+
+	fn AddLineString(text:string) uint64
+	{
+		ret self.lineStrings.add(text)
+	}
+
+	// BeginUnit starts a new compilation (or other) unit in .debug_info and
+	// returns a UnitBuilder for emitting its DIE tree.
+	fn BeginUnit(unitType:int64) UnitBuilder, error
+	{
+		if self.version != 4 and self.version != 5
+		{
+			ret nil, error("dwarf: emitter supports DWARF version 4 or 5")
+		}
+		if self.addressSize != 4 and self.addressSize != 8
+		{
+			ret nil, error("dwarf: unsupported address size")
+		}
+		if self.version == 4 and unitType != UnitCompile
+		{
+			ret nil, error("dwarf: DWARF v4 .debug_info only supports UnitCompile")
+		}
+		if self.version == 5 and unitType != UnitCompile and unitType != UnitPartial
+		{
+			ret nil, error("dwarf: unsupported unit type for emitter")
+		}
+		ret new UnitBuilder(self, unitType), nil
+	}
+
+	// AddLineTable encodes a DWARF v4 or v5 line-number program into
+	// .debug_line and returns its section-relative offset for DW_AT_stmt_list.
+	fn AddLineTable(lt:LineTableBuilder) uint64, error
+	{
+		if lt == nil
+		{
+			ret 0, error("dwarf: nil line table builder")
+		}
+		offset = uint64(self.lines.size())
+		err = lt.emitInto(self)
+		if err != nil
+		{
+			ret 0, err
+		}
+		ret offset, nil
+	}
+
+	// AddAddressRangeSet encodes one .debug_aranges contribution for unitOffset.
+	fn AddAddressRangeSet(unitOffset:uint64, ranges:[]AddressRange) error
+	{
+		w = self.aranges
+		start = w.size()
+		lenField = w.reserveLength(self.offsetSize)
+		w.writeUint(2, 2)
+		w.writeUint(unitOffset, self.offsetSize)
+		w.writeU8(uint64(self.addressSize))
+		w.writeU8(0)
+		tupleSize = self.addressSize * 2
+		headerLen = w.size() - start
+		rem = headerLen % tupleSize
+		if rem != 0
+		{
+			pad = tupleSize - rem
+			for i = 0; i < pad; i += 1
+			{
+				w.writeU8(0)
+			}
+		}
+		for r = ranges
+		{
+			if r == nil
+			{
+				continue
+			}
+			w.writeUint(r.address, self.addressSize)
+			w.writeUint(r.length, self.addressSize)
+		}
+		w.writeUint(0, self.addressSize)
+		w.writeUint(0, self.addressSize)
+		ret w.finishLength(lenField, self.offsetSize)
+	}
+
+	// Build returns the assembled Sections payload ready for object emission
+	// or round-trip decoding via DecodeInfo.
+	fn Build() Sections, error
+	{
+		if self.version != 4 and self.version != 5
+		{
+			ret nil, error("dwarf: emitter supports DWARF version 4 or 5")
+		}
+		if self.addressSize != 4 and self.addressSize != 8
+		{
+			ret nil, error("dwarf: unsupported address size")
+		}
+		s = new Sections
+		s.info = self.info.data
+		s.abbrev = self.abbrev.data
+		s.strings = self.strings.data
+		s.lineStrings = self.lineStrings.data
+		s.lines = self.lines.data
+		s.addressRanges = self.aranges.data
+		s.addressSize = self.addressSize
+		s.bigEndian = self.bigEndian
+		ret s, nil
+	}
+}
+
+// NewEmitter creates a DWARF v4 or v5 section emitter with the given target
+// address size (4 or 8) and byte order.
+fn NewEmitter(version:int64, addressSize:int64, bigEndian:bool) Emitter, error
+{
+	if version != 4 and version != 5
+	{
+		ret nil, error("dwarf: emitter supports DWARF version 4 or 5")
+	}
+	if addressSize != 4 and addressSize != 8
+	{
+		ret nil, error("dwarf: unsupported address size")
+	}
+	ret new Emitter(version, addressSize, bigEndian), nil
+}
+
+class pendingAttr
+{
+	name:uint64
+	form:uint64
+	uval:uint64
+	sval:int64
+	text:string
+	raw:[]byte
+}
+
+class abbrevEntry
+{
+	code:uint64
+	tag:uint64
+	hasChildren:bool
+	specs:[]attributeSpec
+}
+
+// UnitBuilder builds one DWARF v4 or v5 compilation unit, automatically
+// deduplicating its abbreviation table entries.
+class UnitBuilder
+{
+	emitter:Emitter
+	unitType:int64
+	unitOffset:uint64
+	abbrevOffset:uint64
+	body:dwarfWriter
+	abbrevs:[]abbrevEntry
+	abbrevIndex:map[string]uint64
+	openTag:uint64
+	openChildren:bool
+	inDIE:bool
+	attrs:[]pendingAttr
+	depth:int64
+	finished:bool
+	err:error
+
+	fn init(emitter:Emitter, unitType:int64)
+	{
+		self.emitter = emitter
+		self.unitType = unitType
+		self.unitOffset = uint64(emitter.info.size())
+		self.abbrevOffset = uint64(emitter.abbrev.size())
+		self.body = new dwarfWriter(emitter.bigEndian)
+		self.abbrevs = new([]abbrevEntry)
+		self.abbrevIndex = new(map[string]uint64)
+		self.attrs = new([]pendingAttr)
+	}
+
+	fn Offset() uint64
+	{
+		ret self.unitOffset
+	}
+
+	fn BeginDIE(tag:uint64, hasChildren:bool)
+	{
+		if self.err != nil or self.finished
+		{
+			ret
+		}
+		if self.inDIE
+		{
+			self.err = error("dwarf: nested BeginDIE without EndDIE")
+			ret
+		}
+		self.inDIE = true
+		self.openTag = tag
+		self.openChildren = hasChildren
+		self.attrs = new([]pendingAttr)
+	}
+
+	fn addAttr(name:uint64, form:uint64, uval:uint64, sval:int64, text:string, raw:[]byte)
+	{
+		if self.err != nil or !self.inDIE
+		{
+			ret
+		}
+		a = new pendingAttr
+		a.name = name
+		a.form = form
+		a.uval = uval
+		a.sval = sval
+		a.text = text
+		a.raw = raw
+		append(self.attrs, a)
+	}
+
+	fn AttrAddr(name:uint64, addr:uint64)
+	{
+		self.addAttr(name, FormAddr, addr, 0, "", nil)
+	}
+
+	fn AttrData1(name:uint64, value:uint64)
+	{
+		self.addAttr(name, FormData1, value, 0, "", nil)
+	}
+
+	fn AttrData2(name:uint64, value:uint64)
+	{
+		self.addAttr(name, FormData2, value, 0, "", nil)
+	}
+
+	fn AttrData4(name:uint64, value:uint64)
+	{
+		self.addAttr(name, FormData4, value, 0, "", nil)
+	}
+
+	fn AttrData8(name:uint64, value:uint64)
+	{
+		self.addAttr(name, FormData8, value, 0, "", nil)
+	}
+
+	fn AttrUData(name:uint64, value:uint64)
+	{
+		self.addAttr(name, FormUData, value, 0, "", nil)
+	}
+
+	fn AttrSData(name:uint64, value:int64)
+	{
+		self.addAttr(name, FormSData, 0, value, "", nil)
+	}
+
+	fn AttrString(name:uint64, text:string)
+	{
+		self.addAttr(name, FormString, 0, 0, text, nil)
+	}
+
+	fn AttrStrp(name:uint64, text:string)
+	{
+		offset = self.emitter.AddString(text)
+		self.addAttr(name, FormStrp, offset, 0, "", nil)
+	}
+
+	fn AttrLineStrp(name:uint64, text:string)
+	{
+		offset = self.emitter.AddLineString(text)
+		self.addAttr(name, FormLineStrp, offset, 0, "", nil)
+	}
+
+	fn AttrSecOffset(name:uint64, offset:uint64)
+	{
+		self.addAttr(name, FormSecOffset, offset, 0, "", nil)
+	}
+
+	fn AttrFlag(name:uint64, value:bool)
+	{
+		flag = uint64(0)
+		if value
+		{
+			flag = 1
+		}
+		self.addAttr(name, FormFlag, flag, 0, "", nil)
+	}
+
+	fn AttrFlagPresent(name:uint64)
+	{
+		self.addAttr(name, FormFlagPresent, 1, 0, "", nil)
+	}
+
+	fn AttrRef4(name:uint64, unitRelativeOffset:uint64)
+	{
+		self.addAttr(name, FormRef4, unitRelativeOffset, 0, "", nil)
+	}
+
+	fn AttrRefUData(name:uint64, unitRelativeOffset:uint64)
+	{
+		self.addAttr(name, FormRefUData, unitRelativeOffset, 0, "", nil)
+	}
+
+	fn AttrExprloc(name:uint64, expr:[]byte)
+	{
+		self.addAttr(name, FormExprloc, 0, 0, "", expr)
+	}
+
+	fn AttrBlock(name:uint64, data:[]byte)
+	{
+		self.addAttr(name, FormBlock, 0, 0, "", data)
+	}
+
+	fn AttrImplicitConst(name:uint64, value:int64)
+	{
+		if self.emitter.version < 5
+		{
+			self.addAttr(name, FormSData, 0, value, "", nil)
+			ret
+		}
+		self.addAttr(name, FormImplicitConst, 0, value, "", nil)
+	}
+
+	fn internAbbrev() uint64
+	{
+		key = self.openTag.str() + ":" + self.openChildren.str()
+		for a = self.attrs
+		{
+			key += ";" + a.name.str() + "=" + a.form.str()
+			if a.form == FormImplicitConst
+			{
+				key += "(" + a.sval.str() + ")"
+			}
+		}
+		existing, found = self.abbrevIndex[key]
+		if found
+		{
+			ret existing
+		}
+		code = uint64(len(self.abbrevs) + 1)
+		entry = new abbrevEntry
+		entry.code = code
+		entry.tag = self.openTag
+		entry.hasChildren = self.openChildren
+		entry.specs = new([]attributeSpec)
+		for a = self.attrs
+		{
+			spec = new attributeSpec
+			spec.name = a.name
+			spec.form = a.form
+			spec.constant = a.sval
+			append(entry.specs, spec)
+		}
+		append(self.abbrevs, entry)
+		self.abbrevIndex[key] = code
+		ret code
+	}
+
+	// EndDIE flushes the open DIE into the unit body and returns its
+	// unit-relative byte offset (suitable for DW_FORM_ref4 / DW_FORM_ref_udata).
+	fn EndDIE() uint64
+	{
+		if self.err != nil or !self.inDIE
+		{
+			ret 0
+		}
+		headerSize = self.unitHeaderSize()
+		dieOffset = uint64(headerSize + self.body.size())
+		code = self.internAbbrev()
+		self.body.writeULEB128(code)
+		for a = self.attrs
+		{
+			match (a.form)
+			{
+				case FormAddr: self.body.writeUint(a.uval, self.emitter.addressSize)
+				case FormData1, FormFlag: self.body.writeU8(a.uval)
+				case FormData2: self.body.writeUint(a.uval, 2)
+				case FormData4, FormRef4: self.body.writeUint(a.uval, 4)
+				case FormData8, FormRef8, FormRefSig8: self.body.writeUint(a.uval, 8)
+				case FormUData, FormRefUData: self.body.writeULEB128(a.uval)
+				case FormSData: self.body.writeSLEB128(a.sval)
+				case FormString: self.body.writeCString(a.text)
+				case FormStrp, FormLineStrp, FormSecOffset, FormRefAddr: self.body.writeUint(a.uval, self.emitter.offsetSize)
+				case FormBlock, FormExprloc:
+				{
+					self.body.writeULEB128(uint64(len(a.raw)))
+					self.body.writeBytes(a.raw)
+				}
+				case FormBlock1:
+				{
+					self.body.writeU8(uint64(len(a.raw)))
+					self.body.writeBytes(a.raw)
+				}
+				case FormFlagPresent, FormImplicitConst:
+				{
+				}
+			}
+		}
+		if self.openChildren
+		{
+			self.depth += 1
+		}
+		self.inDIE = false
+		self.attrs = new([]pendingAttr)
+		ret dieOffset
+	}
+
+	fn EndChildren()
+	{
+		if self.err != nil or self.finished
+		{
+			ret
+		}
+		if self.inDIE
+		{
+			self.err = error("dwarf: EndChildren called before EndDIE")
+			ret
+		}
+		if self.depth <= 0
+		{
+			self.err = error("dwarf: unmatched EndChildren")
+			ret
+		}
+		self.body.writeU8(0)
+		self.depth -= 1
+	}
+
+	fn unitHeaderSize() int64
+	{
+		// initial_length (4 or 12) + version (2) + abbrev_offset (offsetSize)
+		// + address_size (1) + v5 unit_type (1)
+		lenSize = int64(4)
+		if self.emitter.offsetSize == 8
+		{
+			lenSize = 12
+		}
+		size = lenSize + 2 + self.emitter.offsetSize + 1
+		if self.emitter.version == 5
+		{
+			size += 1
+		}
+		ret size
+	}
+
+	// Finish writes the unit's abbreviation table to .debug_abbrev and the
+	// complete unit header + DIE tree to .debug_info.
+	fn Finish() error
+	{
+		if self.err != nil
+		{
+			ret self.err
+		}
+		if self.finished
+		{
+			ret error("dwarf: unit already finished")
+		}
+		if self.inDIE
+		{
+			ret error("dwarf: unclosed DIE at unit Finish")
+		}
+		if self.depth != 0
+		{
+			ret error("dwarf: unclosed child DIE list at unit Finish")
+		}
+		self.finished = true
+		// Emit .debug_abbrev contribution.
+		aw = self.emitter.abbrev
+		for entry = self.abbrevs
+		{
+			aw.writeULEB128(entry.code)
+			aw.writeULEB128(entry.tag)
+			if entry.hasChildren
+			{
+				aw.writeU8(1)
+			}
+			else
+			{
+				aw.writeU8(0)
+			}
+			for spec = entry.specs
+			{
+				aw.writeULEB128(spec.name)
+				aw.writeULEB128(spec.form)
+				if spec.form == FormImplicitConst
+				{
+					aw.writeSLEB128(spec.constant)
+				}
+			}
+			aw.writeU8(0)
+			aw.writeU8(0)
+		}
+		aw.writeU8(0)
+		// Emit .debug_info contribution.
+		iw = self.emitter.info
+		lenField = iw.reserveLength(self.emitter.offsetSize)
+		iw.writeUint(uint64(self.emitter.version), 2)
+		if self.emitter.version == 5
+		{
+			iw.writeU8(uint64(self.unitType))
+			iw.writeU8(uint64(self.emitter.addressSize))
+			iw.writeUint(self.abbrevOffset, self.emitter.offsetSize)
+		}
+		else
+		{
+			iw.writeUint(self.abbrevOffset, self.emitter.offsetSize)
+			iw.writeU8(uint64(self.emitter.addressSize))
+		}
+		iw.writeBytes(self.body.data)
+		ret iw.finishLength(lenField, self.emitter.offsetSize)
+	}
+}
+
+class lineFileEntry
+{
+	path:string
+	directory:uint64
+	timestamp:uint64
+	size:uint64
+	md5:[]byte
+}
+
+// LineTableBuilder constructs one DWARF v4 or v5 .debug_line program.
+class LineTableBuilder
+{
+	minimumInstruction:int64
+	maximumOperations:int64
+	defaultStatement:bool
+	lineBase:int64
+	lineRange:int64
+	opcodeBase:int64
+	directories:[]string
+	files:[]lineFileEntry
+	rows:[]LineRow
+
+	fn init()
+	{
+		self.minimumInstruction = 1
+		self.maximumOperations = 1
+		self.defaultStatement = true
+		self.lineBase = -5
+		self.lineRange = 14
+		self.opcodeBase = 13
+		self.directories = new([]string)
+		self.files = new([]lineFileEntry)
+		self.rows = new([]LineRow)
+	}
+
+	// AddDirectory appends a directory path and returns its 0-based index
+	// (v5) or 1-based index (v4 callers should use the returned index with
+	// AddFile; v4 emitter maps 0-based index i to DWARF v4 directory i+1
+	// when a compilation directory is not omitted).
+	fn AddDirectory(path:string) uint64
+	{
+		idx = uint64(len(self.directories))
+		append(self.directories, path)
+		ret idx
+	}
+
+	// AddFile appends a source file entry and returns its 0-based index.
+	fn AddFile(path:string, directoryIndex:uint64, timestamp:uint64, size:uint64) uint64
+	{
+		idx = uint64(len(self.files))
+		f = new lineFileEntry
+		f.path = path
+		f.directory = directoryIndex
+		f.timestamp = timestamp
+		f.size = size
+		append(self.files, f)
+		ret idx
+	}
+
+	// AddFileMD5 appends a source file entry with a 16-byte MD5 digest (v5).
+	fn AddFileMD5(path:string, directoryIndex:uint64, md5:[]byte) uint64
+	{
+		idx = uint64(len(self.files))
+		f = new lineFileEntry
+		f.path = path
+		f.directory = directoryIndex
+		f.md5 = md5
+		append(self.files, f)
+		ret idx
+	}
+
+	fn AddRow(row:LineRow)
+	{
+		if row != nil
+		{
+			append(self.rows, row)
+		}
+	}
+
+	fn emitInto(emitter:Emitter) error
+	{
+		w = emitter.lines
+		lenField = w.reserveLength(emitter.offsetSize)
+		w.writeUint(uint64(emitter.version), 2)
+		if emitter.version == 5
+		{
+			w.writeU8(uint64(emitter.addressSize))
+			w.writeU8(0)
+		}
+		headerLenField = w.size()
+		w.writeUint(0, emitter.offsetSize)
+		headerBodyStart = w.size()
+		w.writeU8(uint64(self.minimumInstruction))
+		w.writeU8(uint64(self.maximumOperations))
+		if self.defaultStatement
+		{
+			w.writeU8(1)
+		}
+		else
+		{
+			w.writeU8(0)
+		}
+		w.writeU8(uint64(self.lineBase & 0xff))
+		w.writeU8(uint64(self.lineRange))
+		w.writeU8(uint64(self.opcodeBase))
+		stdLengths = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+		for arity = stdLengths
+		{
+			w.writeU8(uint64(arity))
+		}
+		if emitter.version == 5
+		{
+			// Directory table: (DW_LNCT_path, DW_FORM_line_strp).
+			w.writeU8(1)
+			w.writeULEB128(LNCTPath)
+			w.writeULEB128(FormLineStrp)
+			w.writeULEB128(uint64(len(self.directories)))
+			for dir = self.directories
+			{
+				w.writeUint(emitter.AddLineString(dir), emitter.offsetSize)
+			}
+			// File table: path + directory index (+ optional MD5 if any file has one).
+			hasMD5 = false
+			for f = self.files
+			{
+				if len(f.md5) == 16
+				{
+					hasMD5 = true
+					break
+				}
+			}
+			if hasMD5
+			{
+				w.writeU8(3)
+				w.writeULEB128(LNCTPath)
+				w.writeULEB128(FormLineStrp)
+				w.writeULEB128(LNCTDirectoryIndex)
+				w.writeULEB128(FormUData)
+				w.writeULEB128(LNCTMD5)
+				w.writeULEB128(FormData16)
+			}
+			else
+			{
+				w.writeU8(2)
+				w.writeULEB128(LNCTPath)
+				w.writeULEB128(FormLineStrp)
+				w.writeULEB128(LNCTDirectoryIndex)
+				w.writeULEB128(FormUData)
+			}
+			w.writeULEB128(uint64(len(self.files)))
+			for f = self.files
+			{
+				w.writeUint(emitter.AddLineString(f.path), emitter.offsetSize)
+				w.writeULEB128(f.directory)
+				if hasMD5
+				{
+					if len(f.md5) == 16
+					{
+						w.writeBytes(f.md5)
+					}
+					else
+					{
+						for z = 0; z < 16; z += 1
+						{
+							w.writeU8(0)
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			for dir = self.directories
+			{
+				w.writeCString(dir)
+			}
+			w.writeU8(0)
+			for f = self.files
+			{
+				w.writeCString(f.path)
+				w.writeULEB128(f.directory)
+				w.writeULEB128(f.timestamp)
+				w.writeULEB128(f.size)
+			}
+			w.writeU8(0)
+		}
+		headerLen = w.size() - headerBodyStart
+		w.patchUint(headerLenField, uint64(headerLen), emitter.offsetSize)
+		// Emit line-number program state machine instructions.
+		inSequence = false
+		curAddr = uint64(0)
+		curFile = uint64(1)
+		curLine = int64(1)
+		curCol = uint64(0)
+		curStmt = self.defaultStatement
+		curISA = uint64(0)
+		for row = self.rows
+		{
+			if !inSequence or row.address < curAddr
+			{
+				// DW_LNE_set_address
+				w.writeU8(0)
+				w.writeULEB128(uint64(1 + emitter.addressSize))
+				w.writeU8(uint64(LNESetAddress))
+				w.writeUint(row.address, emitter.addressSize)
+				curAddr = row.address
+				inSequence = true
+			}
+			if row.file != curFile
+			{
+				w.writeU8(uint64(LNSSetFile))
+				w.writeULEB128(row.file)
+				curFile = row.file
+			}
+			if row.column != curCol
+			{
+				w.writeU8(uint64(LNSSetColumn))
+				w.writeULEB128(row.column)
+				curCol = row.column
+			}
+			if row.statement != curStmt
+			{
+				w.writeU8(uint64(LNSNegateStmt))
+				curStmt = row.statement
+			}
+			if row.basicBlock
+			{
+				w.writeU8(uint64(LNSSetBasicBlock))
+			}
+			if row.prologueEnd
+			{
+				w.writeU8(uint64(LNSSetPrologueEnd))
+			}
+			if row.epilogueBegin
+			{
+				w.writeU8(uint64(LNSSetEpilogueBegin))
+			}
+			if row.isa != curISA
+			{
+				w.writeU8(uint64(LNSSetISA))
+				w.writeULEB128(row.isa)
+				curISA = row.isa
+			}
+			if row.discriminator != 0
+			{
+				tmp = new dwarfWriter(emitter.bigEndian)
+				tmp.writeU8(uint64(LNESetDiscriminator))
+				tmp.writeULEB128(row.discriminator)
+				w.writeU8(0)
+				w.writeULEB128(uint64(tmp.size()))
+				w.writeBytes(tmp.data)
+			}
+			addrDelta = (row.address - curAddr) / uint64(self.minimumInstruction)
+			lineDelta = row.line - curLine
+			if row.endSequence
+			{
+				if addrDelta != 0
+				{
+					w.writeU8(uint64(LNSAdvancePC))
+					w.writeULEB128(addrDelta)
+				}
+				if lineDelta != 0
+				{
+					w.writeU8(uint64(LNSAdvanceLine))
+					w.writeSLEB128(lineDelta)
+				}
+				w.writeU8(0)
+				w.writeULEB128(1)
+				w.writeU8(uint64(LNEEndSequence))
+				// Reset state machine after DW_LNE_end_sequence.
+				inSequence = false
+				curAddr = 0
+				curFile = 1
+				curLine = 1
+				curCol = 0
+				curStmt = self.defaultStatement
+				curISA = 0
+				continue
+			}
+			// Use a compact special opcode when lineDelta and addrDelta fit.
+			adjLine = lineDelta - self.lineBase
+			if adjLine >= 0 and adjLine < self.lineRange and addrDelta <= 255
+			{
+				op = self.opcodeBase + adjLine + (int64(addrDelta) * self.lineRange)
+				if op >= self.opcodeBase and op <= 255
+				{
+					w.writeU8(uint64(op))
+					curAddr = row.address
+					curLine = row.line
+					continue
+				}
+			}
+			if addrDelta != 0
+			{
+				w.writeU8(uint64(LNSAdvancePC))
+				w.writeULEB128(addrDelta)
+				curAddr = row.address
+			}
+			if lineDelta != 0
+			{
+				w.writeU8(uint64(LNSAdvanceLine))
+				w.writeSLEB128(lineDelta)
+				curLine = row.line
+			}
+			w.writeU8(uint64(LNSCopy))
+		}
+		ret w.finishLength(lenField, emitter.offsetSize)
+	}
+}

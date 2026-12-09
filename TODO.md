@@ -35,8 +35,3 @@ ARM64, and Windows on AMD64.
   `runtime/` source, while `stdlib/` ships source and `libmeh_std`.
 - Update `./package`, installers, `scripts/uninstall-meh.sh`, and `genindex`
   for the separated paths and `libmeh_runtime` archive checks.
-
-## Standard library additions
-
-- Add a DWARF v4/v5 section emitter to `stdlib/object/dwarf` alongside the
-  existing decoder.
