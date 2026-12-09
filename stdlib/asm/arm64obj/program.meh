@@ -149,6 +149,245 @@ fn PackInstructions(items:[]Item, features:int64) []Item, error
 	ret out, nil
 }
 
+fn isPrivateLocalLabel(name:string) bool
+{
+	if len(name) <= 4
+	{
+		ret false
+	}
+	if name[0] != byte('L') or name[1] != byte('m') or name[2] != byte('e') or name[3] != byte('h')
+	{
+		ret false
+	}
+	c = name[4]
+	ret c >= byte('0') and c <= byte('9')
+}
+
+fn isPackableLocalBranch(op:int64) bool
+{
+	ret op == arm64.B or op == arm64.BCond or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ
+}
+
+// PackFunctionInstructions resolves intra-function PC-relative branches whose
+// targets are defined in the same function without any intervening direct BL,
+// drops unreferenced private Lmeh<digits> labels, and packs consecutive
+// resolved/non-symbolic instructions into contiguous encoded runs.
+fn PackFunctionInstructions(items:[]Item, features:int64) []Item, error
+{
+	n = len(items)
+	if n == 0
+	{
+		ret new([]Item), nil
+	}
+	offsets = new([]int64)
+	blCounts = new([]int64)
+	labelOffset = new(map[string]int64)
+	labelBlCount = new(map[string]int64)
+	offset:int64 = 0
+	blCount:int64 = 0
+	hasLocalLabel = false
+	for i = 0; i < n; i += 1
+	{
+		item = items[i]
+		if item == nil
+		{
+			ret nil, outputError("missing instruction list item")
+		}
+		append(offsets, offset)
+		append(blCounts, blCount)
+		if item.kind == ItemLabel
+		{
+			_, dup = labelOffset[item.name]
+			if dup
+			{
+				ret PackInstructions(items, features)
+			}
+			labelOffset[item.name] = offset
+			labelBlCount[item.name] = blCount
+			hasLocalLabel = true
+		}
+		else if item.kind == ItemInstruction
+		{
+			if item.instruction != nil and item.instruction.opcode == arm64.BL and item.expression != nil and item.expression.flavour == Direct and item.expression.addend == 0 and item.expression.subtract == ""
+			{
+				blCount += 1
+			}
+			offset += 4
+		}
+		else if item.kind == itemEncodedInstructions
+		{
+			if len(item.data) == 0 or (len(item.data) % 4) != 0
+			{
+				ret PackInstructions(items, features)
+			}
+			offset += len(item.data)
+		}
+		else
+		{
+			ret PackInstructions(items, features)
+		}
+	}
+	if !hasLocalLabel
+	{
+		ret PackInstructions(items, features)
+	}
+	isResolved = new([]bool)
+	resolvedWords = new([]uint32)
+	for i = 0; i < n; i += 1
+	{
+		append(isResolved, false)
+		append(resolvedWords, uint32(0))
+	}
+	keepLabel = new(map[string]bool)
+	for i = 0; i < n; i += 1
+	{
+		item = items[i]
+		if item.kind != ItemInstruction or item.expression == nil
+		{
+			continue
+		}
+		e = item.expression
+		targetOffset, found = labelOffset[e.symbol]
+		if !found
+		{
+			continue
+		}
+		resolved = false
+		if item.instruction != nil and e.flavour == Direct and e.subtract == "" and isPackableLocalBranch(item.instruction.opcode) and blCounts[i] == labelBlCount[e.symbol]
+		{
+			displacement, addErr = emit.CheckedAdd(outputModule, targetOffset - offsets[i], e.addend)
+			if addErr == nil and validateOutputItem(item, false, true) == nil
+			{
+				word, fixup, encErr = arm64.EncodeWithFixup(item.instruction, features)
+				if encErr == nil and fixup != nil and fixup.pcBasis == arm64.PCInstruction
+				{
+					patched, patchErr = arm64.PatchEncodedDisplacement(word, fixup, displacement)
+					if patchErr == nil
+					{
+						isResolved[i] = true
+						resolvedWords[i] = patched
+						resolved = true
+					}
+				}
+			}
+		}
+		if !resolved
+		{
+			keepLabel[e.symbol] = true
+		}
+	}
+	out = new([]Item)
+	start:int64 = 0
+	for start < n
+	{
+		item = items[start]
+		if item.kind == ItemLabel
+		{
+			if !keepLabel[item.name] and isPrivateLocalLabel(item.name)
+			{
+				start += 1
+				continue
+			}
+			append(out, item)
+			start += 1
+			continue
+		}
+		if item.kind == ItemInstruction and item.expression != nil and !isResolved[start]
+		{
+			append(out, item)
+			start += 1
+			continue
+		}
+		end = start
+		runBytes:int64 = 0
+		for end < n
+		{
+			cur = items[end]
+			if cur.kind == ItemLabel
+			{
+				if !keepLabel[cur.name] and isPrivateLocalLabel(cur.name)
+				{
+					end += 1
+					continue
+				}
+				break
+			}
+			if cur.kind == ItemInstruction
+			{
+				if cur.expression != nil and !isResolved[end]
+				{
+					break
+				}
+				runBytes += 4
+				end += 1
+				continue
+			}
+			if cur.kind == itemEncodedInstructions
+			{
+				runBytes += len(cur.data)
+				end += 1
+				continue
+			}
+			break
+		}
+		if runBytes == 0
+		{
+			start = end
+			continue
+		}
+		if runBytes > MaxOutputBytes
+		{
+			ret nil, outputError("instruction run exceeds object limit")
+		}
+		if end == start + 1 and items[start].kind == itemEncodedInstructions
+		{
+			append(out, items[start])
+			start = end
+			continue
+		}
+		data = bytes(runBytes)
+		cursor:int64 = 0
+		for index = start; index < end; index += 1
+		{
+			cur = items[index]
+			if cur.kind == ItemLabel
+			{
+				continue
+			}
+			if cur.kind == itemEncodedInstructions
+			{
+				copyBytes(data, cursor, cur.data)
+				cursor += len(cur.data)
+				continue
+			}
+			if isResolved[index]
+			{
+				emit.PutLE(data, cursor, 4, uint64(resolvedWords[index]))
+				cursor += 4
+				continue
+			}
+			e = validateOutputItem(cur, false, true)
+			if e != nil
+			{
+				ret nil, e
+			}
+			word, encodeError = arm64.EncodeWithFeatures(cur.instruction, features)
+			if encodeError != nil
+			{
+				ret nil, encodeError
+			}
+			emit.PutLE(data, cursor, 4, uint64(word))
+			cursor += 4
+		}
+		packed = new Item
+		packed.kind = itemEncodedInstructions
+		packed.data = data
+		append(out, packed)
+		start = end
+	}
+	ret out, nil
+}
+
 // OutputSection retains native attributes and an ordered list of operations.
 // Alignment pads with zero bytes; code producers choose explicit instructions
 // when another padding policy is required. Zero-fill sections contain only
