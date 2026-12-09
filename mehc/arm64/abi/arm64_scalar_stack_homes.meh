@@ -14,12 +14,12 @@ fn arm64CollectAllocationScope(scope:Arm64LocalScope, offsets:[]int64, banks:[]i
 	for name, slot = scope.locals
 	{
 		t = scope.types[name]
-		if t == nil or t.width != 64 or (t.kind != compiler.TK.Int and t.kind != compiler.TK.UInt and t.kind != compiler.TK.Float)
+		bank = int64(-1)
+		if t != nil and t.width == 64 and (t.kind == compiler.TK.Int or t.kind == compiler.TK.UInt)
 		{
-			continue
+			bank = 0
 		}
-		bank = int64(0)
-		if t.kind == compiler.TK.Float
+		else if t != nil and t.width == 64 and t.kind == compiler.TK.Float
 		{
 			bank = 1
 		}
@@ -31,19 +31,111 @@ fn arm64CollectAllocationScope(scope:Arm64LocalScope, offsets:[]int64, banks:[]i
 				continue
 			}
 			found = true
-			// Conflicting scope views force the existing allocation fallback.
+			// Conflicting or non-scalar scope views force exclusion.
 			if banks[index] != bank
 			{
 				banks[index] = -1
 			}
 			break
 		}
-		if !found
+		if !found and bank >= 0
 		{
 			append(offsets, slot * 8)
 			append(banks, bank)
 		}
 	}
+}
+
+fn arm64CollectStatementScopes(s:Arm64State, offsets:[]int64, banks:[]int64)
+{
+	for _, scope = s.statementScopes
+	{
+		if scope != nil
+		{
+			arm64CollectAllocationScope(scope, offsets, banks)
+		}
+	}
+	for _, decl = s.localDeclarations
+	{
+		if decl != nil and decl.before != nil
+		{
+			arm64CollectAllocationScope(decl.before, offsets, banks)
+		}
+	}
+}
+
+fn arm64TrimAllocationOffsets(code:Arm64Code, frameSize:int64, offsets:[]int64, banks:[]int64, trimBudget:bool) []int64, []int64
+{
+	validOffsets = new([]int64)
+	validBanks = new([]int64)
+	for index, offset = offsets
+	{
+		if banks[index] >= 0
+		{
+			append(validOffsets, offset)
+			append(validBanks, banks[index])
+		}
+	}
+	if !trimBudget or len(validOffsets) <= 64
+	{
+		ret validOffsets, validBanks
+	}
+	counts = new(map[int64]int64)
+	for offset = validOffsets
+	{
+		counts[offset] = 0
+	}
+	for part = code.parts
+	{
+		for item = part.items
+		{
+			effect = arm64MachineItemEffect(item, frameSize)
+			if effect.kind != Arm64MachineKind.Load and effect.kind != Arm64MachineKind.Store
+			{
+				continue
+			}
+			c, tracked = counts[effect.stackOffset]
+			if tracked
+			{
+				counts[effect.stackOffset] = c + 1
+			}
+		}
+	}
+	// Keep the 64 most-accessed candidate slots so large functions do not lose
+	// all local register allocation to the 64-bit liveness mask.
+	order = new([]int64)
+	for i = 0; i < len(validOffsets); i += 1
+	{
+		append(order, i)
+	}
+	for i = 1; i < len(order); i += 1
+	{
+		idx = order[i]
+		c = counts[validOffsets[idx]]
+		off = validOffsets[idx]
+		j = i - 1
+		for j >= 0
+		{
+			prevIdx = order[j]
+			prevCount = counts[validOffsets[prevIdx]]
+			if (prevCount > c) or ((prevCount == c) and (validOffsets[prevIdx] < off))
+			{
+				break
+			}
+			order[j + 1] = order[j]
+			j -= 1
+		}
+		order[j + 1] = idx
+	}
+	keptOffsets = new([]int64)
+	keptBanks = new([]int64)
+	for i = 0; i < 64; i += 1
+	{
+		idx = order[i]
+		append(keptOffsets, validOffsets[idx])
+		append(keptBanks, validBanks[idx])
+	}
+	ret keptOffsets, keptBanks
 }
 
 fn arm64CollectAllocationScopes(nodes:[]syntax.Node, s:Arm64State, offsets:[]int64, banks:[]int64)
@@ -209,6 +301,11 @@ fn arm64CollectScalarScratch(code:Arm64Code, s:Arm64State, offsets:[]int64, bank
 			// Integer zero stores are also valid initialisation for floating homes.
 			if view.kind == arm64.RegisterZero
 			{
+				continue
+			}
+			if view.width != 64
+			{
+				slots[effect.stackOffset] = -1
 				continue
 			}
 			prior, found = slots[effect.stackOffset]
