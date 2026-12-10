@@ -21,6 +21,8 @@ mv "$work/archive/meh" "$prefix"
 install -m 755 "$root/scripts/uninstall-meh.sh" "$prefix/bin/meh-uninstall"
 sed "s/@TAG@/$tag/g" "$root/scripts/installer/preinstall" > "$work/scripts/preinstall"
 chmod 755 "$work/scripts/preinstall"
+cp "$root/scripts/installer/postinstall" "$work/scripts/postinstall"
+chmod 755 "$work/scripts/postinstall"
 cp "$root/scripts/installer/meh.png" "$work/resources/"
 printf '/usr/local/meh/bin\n' > "$work/root/private/etc/paths.d/meh"
 plutil -create xml1 "$prefix/InstallInfo.plist"
@@ -59,6 +61,7 @@ expanded=$work/expanded/compiler.pkg
 # comparing the signed payload with the exact archive used for this target.
 "$root/scripts/release-tool" product "$work/expanded" "$work/Distribution" "$tag"
 cmp "$expanded/Scripts/preinstall" "$work/scripts/preinstall" || fail 'matching preinstall script'
+cmp "$expanded/Scripts/postinstall" "$work/scripts/postinstall" || fail 'matching postinstall script'
 actual=$expanded/Payload/usr/local/meh
 "$root/scripts/release-tool" layout "$work/root" "$expanded/Payload"
 if [ "$signed" = yes ]; then
