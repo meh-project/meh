@@ -4,10 +4,15 @@
 class InflateState
 {
 	br:BitReader
+	ws:InflateWorkspace
+	fastOut:[]byte
 	fixedLit:Huffman
 	fixedDist:Huffman
 	lit:Huffman
 	dist:Huffman
+	lazyHlit:int64
+	lazyHdist:int64
+	fastReady:bool
 	lbase:[]int64
 	lextra:[]int64
 	dbase:[]int64
@@ -34,15 +39,20 @@ class InflateState
 	fn initReader(reader:BitReader)
 	{
 		self.br = reader
+		self.ws = newInflateWorkspace()
+		self.fastOut = bytesReserve(98304)
 		self.fixedLit = nil
 		self.fixedDist = nil
 		self.lit = nil
 		self.dist = nil
+		self.lazyHlit = 0
+		self.lazyHdist = 0
+		self.fastReady = false
 		self.err = nil
-		self.lbase = LengthBase()
-		self.lextra = LengthExtra()
-		self.dbase = DistBase()
-		self.dextra = DistExtra()
+		self.lbase = self.ws.lbase
+		self.lextra = self.ws.lextra
+		self.dbase = self.ws.dbase
+		self.dextra = self.ws.dextra
 		self.window = bytes(32768)
 		self.windowPos = 0
 		self.windowCount = 0
@@ -54,6 +64,28 @@ class InflateState
 		self.matchRemaining = 0
 		self.finished = false
 		self.size = 0
+	}
+
+	fn ensureSlowTrees() error
+	{
+		if self.lit != nil
+		{
+			ret nil
+		}
+		lenItems = rawLoadPtr(rawAddr(self.ws.lenBuf), 24)
+		e = self.ws.lit.buildRaw(lenItems, self.lazyHlit, false)
+		if e != nil
+		{
+			ret e
+		}
+		e = self.ws.dist.buildRaw(lenItems + uint(self.lazyHlit << 3), self.lazyHdist, true)
+		if e != nil
+		{
+			ret e
+		}
+		self.lit = self.ws.lit
+		self.dist = self.ws.dist
+		ret nil
 	}
 
 	fn emitMatch(buf:[]byte, at:int64, amount:int64) int64
@@ -148,6 +180,7 @@ class InflateState
 					ret error("gzip: invalid stored block length")
 				}
 				self.storedRemaining = length
+				self.fastReady = false
 			}
 			case 1:
 			{
@@ -170,16 +203,45 @@ class InflateState
 				}
 				self.lit = self.fixedLit
 				self.dist = self.fixedDist
+				litTable = rawLoadPtr(rawAddr(self.lit), 24)
+				distTable = rawLoadPtr(rawAddr(self.dist), 24)
+				if (litTable != 0) and (distTable != 0)
+				{
+					buildFastLitTable(rawLoadPtr(litTable, 24), rawLoadPtr(rawAddr(self.ws.litFastBuf), 24), rawLoadPtr(rawAddr(self.lbase), 24), rawLoadPtr(rawAddr(self.lextra), 24))
+					buildFastDistTable(rawLoadPtr(distTable, 24), rawLoadPtr(rawAddr(self.ws.distFastBuf), 24), rawLoadPtr(rawAddr(self.dbase), 24), rawLoadPtr(rawAddr(self.dextra), 24))
+					self.fastReady = true
+				}
+				else
+				{
+					self.fastReady = false
+				}
 			}
 			case 2:
 			{
-				lit, dist, e = ReadDynamicTrees(self.br)
+				hlit, hdist, e = readDynamicLengthsInto(self.br, self.ws)
 				if e != nil
 				{
 					ret e
 				}
-				self.lit = lit
-				self.dist = dist
+				lenItems = rawLoadPtr(rawAddr(self.ws.lenBuf), 24)
+				litFast = rawLoadPtr(rawAddr(self.ws.litFastBuf), 24)
+				distFast = rawLoadPtr(rawAddr(self.ws.distFastBuf), 24)
+				scratch = rawLoadPtr(rawAddr(self.ws.treeScratch), 24)
+				e = buildFastLitFromLengths(lenItems, hlit, litFast, scratch, rawLoadPtr(rawAddr(self.lbase), 24), rawLoadPtr(rawAddr(self.lextra), 24))
+				if e != nil
+				{
+					ret e
+				}
+				e = buildFastDistFromLengths(lenItems + uint(hlit << 3), hdist, distFast, scratch, rawLoadPtr(rawAddr(self.dbase), 24), rawLoadPtr(rawAddr(self.dextra), 24))
+				if e != nil
+				{
+					ret e
+				}
+				self.lit = nil
+				self.dist = nil
+				self.lazyHlit = hlit
+				self.lazyHdist = hdist
+				self.fastReady = true
 			}
 			default: ret error("gzip: reserved block type")
 		}
@@ -382,15 +444,205 @@ class InflateState
 				produced += take
 				continue
 			}
-			// Hot Huffman decode loop with register-cached bit buffer.
+			// Fast linear-buffer Huffman decode using inflateCodesFast when
+			// sufficient input and output headroom are available.
+			if self.fastReady and ((amount - produced) >= 512)
+			{
+				data = rawLoadPtr(braddr, 8)
+				dataLength = rawLoad64(data, 8)
+				pos = rawLoad64(braddr, 16)
+				if (dataLength - pos) >= 32
+				{
+					fastOutAddr = rawAddr(self.fastOut)
+					fastOutItems = rawLoadPtr(fastOutAddr, 24)
+					hist:int64 = 0
+					if produced >= 32768
+					{
+						deflateCopyLinear(fastOutItems, dstItems + uint(at + produced - 32768), 32768)
+						hist = 32768
+					}
+					else
+					{
+						needWin = 32768 - produced
+						if needWin > windowCount
+						{
+							needWin = windowCount
+						}
+						if needWin > 0
+						{
+							srcPos = (windowPos - needWin + 32768) & 32767
+							deflateCopyFromWindow(windowItems, fastOutItems, srcPos, needWin)
+							hist = needWin
+						}
+						if produced > 0
+						{
+							deflateCopyLinear(fastOutItems + uint(hist), dstItems + uint(at), produced)
+							hist += produced
+						}
+					}
+					rawStore64(fastOutAddr, 8, hist)
+					decodeLimit = hist + (amount - produced)
+					if decodeLimit > 98304
+					{
+						decodeLimit = 98304
+					}
+					litFast = rawLoadPtr(rawAddr(self.ws.litFastBuf), 24)
+					distFast = rawLoadPtr(rawAddr(self.ws.distFastBuf), 24)
+					status = inflateCodesFast(braddr, fastOutAddr, litFast, distFast, litItems, maximumDeflateWindow, decodeLimit)
+					decoded = rawLoad64(fastOutAddr, 8) - hist
+					if decoded > 0
+					{
+						deflateCopyLinear(dstItems + uint(at + produced), fastOutItems + uint(hist), decoded)
+						produced += decoded
+					}
+					if status == 0
+					{
+						self.blockActive = false
+						if self.blockFinal != 0
+						{
+							self.finished = true
+						}
+						continue
+					}
+					if status == -3
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = error(inflateErrorDistanceBeyondOutput)
+						ret produced, self.err
+					}
+					if status == -4
+					{
+						self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+						self.err = error(inflateErrorDistanceBeyondWindow)
+						ret produced, self.err
+					}
+					if status >= 3
+					{
+						se = self.ensureSlowTrees()
+						if se != nil
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = se
+							ret produced, se
+						}
+						t = rawLoadPtr(rawAddr(self.lit), 24)
+						if t != 0 { litItems = rawLoadPtr(t, 24) }
+						t = rawLoadPtr(rawAddr(self.dist), 24)
+						if t != 0 { distItems = rawLoadPtr(t, 24) }
+						length = status
+						d:int64 = -2
+						if distItems != 0
+						{
+							d = HuffmanDecodeLong(distItems, braddr)
+						}
+						if d == -2
+						{
+							d = self.dist.decode(self.br)
+						}
+						if self.br.err != nil
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = self.br.err
+							ret produced, self.err
+						}
+						if d < 0
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = self.dist.err
+							ret produced, self.err
+						}
+						if d > 29
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = error("gzip: invalid distance code")
+							ret produced, self.err
+						}
+						extraBits = rawLoad64(dextraItems, d << 3)
+						extra:int64 = 0
+						if extraBits > 0
+						{
+							extra = self.br.bits(extraBits)
+							if self.br.err != nil
+							{
+								self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+								self.err = self.br.err
+								ret produced, self.err
+							}
+						}
+						distance = rawLoad64(dbaseItems, d << 3) + extra
+						if distance > (windowCount + produced)
+						{
+							self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+							self.err = error("gzip: distance exceeds output")
+							ret produced, self.err
+						}
+						take = length
+						if take > (amount - produced)
+						{
+							take = amount - produced
+						}
+						if distance <= produced
+						{
+							InflateCopyMatch(dstItems, at + produced, take, distance)
+						}
+						else
+						{
+							missing = distance - produced
+							fromWindow = take
+							if fromWindow > missing
+							{
+								fromWindow = missing
+							}
+							sourcePos = (windowPos - missing + 32768) & 32767
+							deflateCopyFromWindow(windowItems, dstItems + uint(at + produced), sourcePos, fromWindow)
+							if fromWindow < take
+							{
+								InflateCopyMatch(dstItems, at + produced + fromWindow, take - fromWindow, distance)
+							}
+						}
+						produced += take
+						if take < length
+						{
+							self.matchDistance = distance
+							self.matchRemaining = length - take
+						}
+						continue
+					}
+					if produced >= amount
+					{
+						continue
+					}
+				}
+			}
+			if self.lit == nil
+			{
+				se = self.ensureSlowTrees()
+				if se != nil
+				{
+					self.syncChunk(buf, at, produced, windowItems, dstItems, windowPos, windowCount, size)
+					self.err = se
+					ret produced, se
+				}
+				t = rawLoadPtr(rawAddr(self.lit), 24)
+				if t != 0 { litItems = rawLoadPtr(t, 24) }
+				t = rawLoadPtr(rawAddr(self.dist), 24)
+				if t != 0 { distItems = rawLoadPtr(t, 24) }
+			}
+			// Hot Huffman decode loop with register-cached bit buffer (fallback/tail).
 			acc = uint(rawLoad64(braddr, 24))
 			nbits = rawLoad64(braddr, 32)
 			pos = rawLoad64(braddr, 16)
 			data = rawLoadPtr(braddr, 8)
 			dataItems = rawLoadPtr(data, 24)
 			dataLength = rawLoad64(data, 8)
+			slowStep:int64 = 0
 			for produced < amount
 			{
+				if self.fastReady and (slowStep > 0) and ((amount - produced) >= 512) and ((dataLength - pos) >= 32)
+				{
+					break
+				}
+				slowStep += 1
 				if nbits <= 24 and pos + 4 <= dataLength
 				{
 					acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
