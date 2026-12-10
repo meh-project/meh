@@ -12,10 +12,10 @@ ARM64, and Windows on AMD64.
   `~/.cache/meh/plugins/` manifest/cache layout from `mehc/tooling/toolchain/`
   into a shared `stdlib` package so standalone binaries (`mehc`, `ec`, and
   other tools) share one implementation without shelling out to `mehc`.
-- Support an optional `-H`/`--headers` mode when installing or updating
-  sysroots so tools that need full C/OS headers (`usr/include`, `bits/`,
-  `sys/`, `machine/`, plus Linux kernel headers beyond `musl-dev` where
-  needed) can pull them alongside the CRT/libc layer.
+- Include all required target C/OS headers (`usr/include`, `bits/`, `sys/`,
+  `machine/`, plus Linux kernel headers beyond `musl-dev` where needed)
+  whenever a platform sysroot package is installed, so no separate headers
+  flag or layer is needed.
 - Auto-discover already-installed sysroots from the shared cache when
   `--sysroot` is omitted for a cross target, while keeping network downloads
   explicit (e.g. via a dedicated fetch subcommand/flag or diagnostic hint) so
