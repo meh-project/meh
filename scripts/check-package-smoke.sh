@@ -72,8 +72,12 @@ MEHC=$builder "$root/scripts/release-tool" compiler "$root" "$version" "$host_os
 
 staged_mehc=$work/staged/meh/bin/mehc
 [ -x "$staged_mehc" ] || { echo "error: missing staged compiler: $staged_mehc" >&2; exit 1; }
-if [ -d "$work/staged/meh/runtime" ] || [ -d "$work/staged/meh/stdlib/runtime" ]; then
-	echo "error: staged archive must not contain runtime source tree" >&2
+if [ ! -f "$work/staged/meh/runtime/runtime.meh" ]; then
+	echo "error: staged archive is missing runtime/runtime.meh" >&2
+	exit 1
+fi
+if [ -d "$work/staged/meh/stdlib/runtime" ]; then
+	echo "error: staged archive must keep runtime separate from stdlib/" >&2
 	exit 1
 fi
 
@@ -101,7 +105,7 @@ echo "package-smoke: compiling and running static hello-world from relocated ins
 	esac
 )
 
-echo "package-smoke: cross-compiling hello-world from relocated install (no runtime source tree)" >&2
+echo "package-smoke: cross-compiling static hello-world from relocated install" >&2
 (
 	cd "$work"
 	for cross_target in darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64 windows/x86_64
@@ -112,7 +116,7 @@ echo "package-smoke: cross-compiling hello-world from relocated install (no runt
 		darwin/*) extra="--macos-version 15.0" ;;
 		esac
 		# shellcheck disable=SC2086
-		"$staged_mehc" build "$work/hello.meh" -T "$cross_target" $extra -o "$work/hello-$slug"
+		"$staged_mehc" build "$work/hello.meh" -T "$cross_target" --static-runtime --static-stdlib $extra -o "$work/hello-$slug"
 		[ -s "$work/hello-$slug" ] || { echo "error: missing cross-compiled binary for $cross_target" >&2; exit 1; }
 	done
 )
