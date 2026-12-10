@@ -19,9 +19,9 @@ tracks the committed release targets and outstanding work.
 
 - **Extend ARM64 coroutine frame recovery:** investigate recovery for frames
   whose layout or roots fall outside the current relocation proof.
-- **Complete shared ARM64 consumers:** integrate the shared module into `mas`
-  and `mob`. Independently validate additional instruction forms; keep
-  optimisation, layout and object-format
+- **Expand shared ARM64 instruction validation:** independently validate
+  additional instruction forms in `stdlib/asm/arm64` beyond those already
+  integrated into `mas` and `mob`; keep optimisation, layout and object-format
   records with consumers. See the [assembler TODO](../tools/mas/TODO.md).
 - **Validate additional foreign compiler dialects:** validate compile, link and
   cross-target behaviour before adding translations beyond the current
