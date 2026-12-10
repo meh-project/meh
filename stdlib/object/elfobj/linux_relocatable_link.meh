@@ -1,0 +1,277 @@
+@mod elfobj
+@inc strings
+
+class relocatableSectionMap
+{
+	outIndex:int64
+	outOffset:int64
+	discarded:bool
+}
+
+// LinkRelocatable performs a partial link (-r), combining relocatable ELF64
+// objects and archives into a single relocatable (ET_REL) object.
+fn LinkRelocatable(machine:int64, inputs:[]LinuxLinkInput) []byte, error
+{
+	if machine != MachineAMD64 and machine != MachineARM64
+	{
+		ret nil, objectError("unsupported machine for relocatable ELF link")
+	}
+	req = new LinuxLinkRequest
+	req.machine = machine
+	req.osABI = 0
+	req.linux = true
+	req.staticExecutable = true
+	req.retainDebug = true
+	req.inputs = inputs
+
+	link = new linuxHostedLink(req)
+	for input = inputs
+	{
+		parsed, e = linuxPrepareInput(input, req, 0)
+		if e != nil
+		{
+			ret nil, e
+		}
+		_, e = link.load(parsed)
+		if e != nil
+		{
+			ret nil, e
+		}
+	}
+	if len(link.objects) == 0
+	{
+		ret nil, objectError("relocatable ELF link has no input objects")
+	}
+
+	out = new Object
+	sectionByKey = new(map[string]int64)
+	sectionMaps = new([][]relocatableSectionMap)
+
+	for unit = link.objects
+	{
+		unitMap = new([]relocatableSectionMap)
+		for s = unit.sections
+		{
+			m = new relocatableSectionMap
+			if s.discarded
+			{
+				m.discarded = true
+				append(unitMap, m)
+				continue
+			}
+			src = s.source
+			key = src.name + "\x00" + src.type.str() + "\x00" + int64(src.flags).str() + "\x00" + src.entrySize.str()
+			outIdx, exists = sectionByKey[key]
+			if !exists
+			{
+				dst = new Section(src.name)
+				dst.type = src.type
+				dst.flags = src.flags
+				dst.alignment = src.alignment
+				dst.entrySize = src.entrySize
+				outIdx = len(out.sections)
+				append(out.sections, dst)
+				sectionByKey[key] = outIdx
+			}
+			dst = out.sections[outIdx]
+			if src.alignment > dst.alignment
+			{
+				dst.alignment = src.alignment
+			}
+			alignBytes = int64(1) << src.alignment
+			curSize = int64(len(dst.data))
+			if dst.type == Nobits
+			{
+				curSize = dst.size
+			}
+			aligned = executableAlign(curSize, alignBytes)
+			if aligned > MaxObjectBytes
+			{
+				ret nil, objectError("relocatable ELF section exceeds output limit")
+			}
+			m.outIndex = outIdx + 1
+			m.outOffset = aligned
+			if dst.type == Nobits
+			{
+				if aligned > MaxObjectBytes - src.size
+				{
+					ret nil, objectError("relocatable ELF nobits section exceeds output limit")
+				}
+				dst.size = aligned + src.size
+			}
+			else
+			{
+				pad = aligned - curSize
+				for p = 0; p < pad; p += 1
+				{
+					append(dst.data, byte(0))
+				}
+				if aligned > MaxObjectBytes - int64(len(src.data))
+				{
+					ret nil, objectError("relocatable ELF section data exceeds output limit")
+				}
+				for b = src.data
+				{
+					append(dst.data, b)
+				}
+			}
+			append(unitMap, m)
+		}
+		append(sectionMaps, unitMap)
+	}
+
+	// Emit one section symbol per merged output section for local section-relative relocations.
+	outSectionSymIdx = new([]int64)
+	for idx = 0; idx < len(out.sections); idx += 1
+	{
+		secSym = new Symbol
+		secSym.section = idx + 1
+		secSym.type = SectionType
+		secSym.binding = Local
+		append(outSectionSymIdx, len(out.symbols))
+		append(out.symbols, secSym)
+	}
+
+	// Map global/weak/common defined symbols once.
+	globalOutIdx = new(map[string]int64)
+
+	for d = link.order
+	{
+		if link.definitions[d.name] != d
+		{
+			continue
+		}
+		sym = new Symbol
+		sym.name = d.name
+		sym.type = d.symbol.type
+		sym.binding = d.symbol.binding
+		sym.visibility = d.symbol.visibility
+		sym.size = d.symbol.size
+		if d.symbol.section == Absolute or d.symbol.section == Common
+		{
+			sym.section = d.symbol.section
+			sym.value = d.symbol.value
+		}
+		else
+		{
+			uIdx = int64(-1)
+			for idx, unit = link.objects
+			{
+				if unit == d.unit
+				{
+					uIdx = idx
+					break
+				}
+			}
+			if uIdx < 0
+			{
+				continue
+			}
+			m = sectionMaps[uIdx][d.symbol.section - 1]
+			if m.discarded
+			{
+				continue
+			}
+			sym.section = m.outIndex
+			sym.value = d.symbol.value + uint64(m.outOffset)
+		}
+		globalOutIdx[d.name] = len(out.symbols)
+		append(out.symbols, sym)
+	}
+
+	// Emit local symbols and remap relocations for each unit.
+	for uIdx, unit = link.objects
+	{
+		uMap = sectionMaps[uIdx]
+		symMap = new([]int64)
+		symDelta = new([]int64)
+		for s = unit.object.symbols
+		{
+			if s.binding == Local
+			{
+				if s.type == SectionType and s.section > 0 and s.section <= len(uMap) and !uMap[s.section - 1].discarded
+				{
+					m = uMap[s.section - 1]
+					append(symMap, outSectionSymIdx[m.outIndex - 1])
+					append(symDelta, m.outOffset)
+					continue
+				}
+				if s.section == Undefined or s.section == Absolute or s.section == Common
+				{
+					localSym = new Symbol
+					localSym.name = s.name
+					localSym.section = s.section
+					localSym.type = s.type
+					localSym.binding = Local
+					localSym.visibility = s.visibility
+					localSym.value = s.value
+					localSym.size = s.size
+					append(symMap, len(out.symbols))
+					append(symDelta, 0)
+					append(out.symbols, localSym)
+					continue
+				}
+				if s.section > 0 and s.section <= len(uMap) and !uMap[s.section - 1].discarded
+				{
+					m = uMap[s.section - 1]
+					localSym = new Symbol
+					localSym.name = s.name
+					localSym.section = m.outIndex
+					localSym.type = s.type
+					localSym.binding = Local
+					localSym.visibility = s.visibility
+					localSym.value = s.value + uint64(m.outOffset)
+					localSym.size = s.size
+					append(symMap, len(out.symbols))
+					append(symDelta, 0)
+					append(out.symbols, localSym)
+					continue
+				}
+				append(symMap, -1)
+				append(symDelta, 0)
+				continue
+			}
+
+			gIdx, hasGlobal = globalOutIdx[s.name]
+			if !hasGlobal
+			{
+				undef = new Symbol
+				undef.name = s.name
+				undef.section = Undefined
+				undef.type = s.type
+				undef.binding = s.binding
+				undef.visibility = s.visibility
+				gIdx = len(out.symbols)
+				append(out.symbols, undef)
+				globalOutIdx[s.name] = gIdx
+			}
+			append(symMap, gIdx)
+			append(symDelta, 0)
+		}
+
+		for sIdx, s = unit.sections
+		{
+			m = uMap[sIdx]
+			if m.discarded or len(s.source.relocations) == 0
+			{
+				continue
+			}
+			dst = out.sections[m.outIndex - 1]
+			for r = s.source.relocations
+			{
+				if r.symbol < 0 or r.symbol >= len(symMap) or symMap[r.symbol] < 0
+				{
+					ret nil, objectError(unit.path + ": relocation references discarded or invalid symbol")
+				}
+				nr = new Relocation
+				nr.offset = r.offset + m.outOffset
+				nr.symbol = symMap[r.symbol]
+				nr.type = r.type
+				nr.addend = r.addend + symDelta[r.symbol]
+				append(dst.relocations, nr)
+			}
+		}
+	}
+
+	ret encode(out, machine, MaxObjectBytes)
+}

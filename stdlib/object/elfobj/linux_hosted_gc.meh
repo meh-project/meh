@@ -1,0 +1,185 @@
+@mod elfobj
+@inc strings
+
+fn isHostedGCKeepSection(s:linuxHostedSection, references:map[string]bool) bool
+{
+	name = s.source.name
+	kind = s.source.type
+	if kind == 7 or kind == InitArray or kind == FiniArray or kind == PreinitArray
+	{
+		ret true
+	}
+	if name == ".init" or name == ".fini" or name == ".interp" or name == ".eh_frame" or name == ".ctors" or name == ".dtors"
+	{
+		ret true
+	}
+	if strings.HasPrefix(name, ".init_array.") or strings.HasPrefix(name, ".fini_array.") or strings.HasPrefix(name, ".preinit_array.") or strings.HasPrefix(name, ".ctors.") or strings.HasPrefix(name, ".dtors.") or strings.HasPrefix(name, ".note")
+	{
+		ret true
+	}
+	if isCIdentifierSection(name) and (references["__start_" + name] or references["__stop_" + name])
+	{
+		ret true
+	}
+	ret false
+}
+
+extend class linuxHostedLink
+{
+	fn gcSections()
+	{
+		total = len(self.sections)
+		if total == 0
+		{
+			ret
+		}
+		live = new([]bool)
+		byCustomName = new(map[string][]int64)
+		for idx, s = self.sections
+		{
+			s.index = idx + 1
+			append(live, false)
+			if (s.source.flags & Alloc) != 0 and isCIdentifierSection(s.source.name)
+			{
+				list = byCustomName[s.source.name]
+				if list == nil
+				{
+					list = new([]int64)
+				}
+				append(list, idx)
+				byCustomName[s.source.name] = list
+			}
+		}
+
+		queue = new([]int64)
+		markSection = fn (s:linuxHostedSection)
+		{
+			if s == nil or s.discarded or s.index <= 0
+			{
+				ret
+			}
+			idx = s.index - 1
+			if !live[idx]
+			{
+				live[idx] = true
+				append(queue, idx)
+			}
+		}
+
+		// Entry point root.
+		if self.request.interpreter != "" or self.request.staticExecutable
+		{
+			entryName = self.request.entry
+			if entryName == ""
+			{
+				entryName = "_start"
+			}
+			entryDef = self.definitions[entryName]
+			if entryDef != nil and entryDef.unit != nil and entryDef.symbol.section > 0 and entryDef.symbol.section <= len(entryDef.unit.sections)
+			{
+				markSection(entryDef.unit.sections[entryDef.symbol.section - 1])
+			}
+		}
+		else
+		{
+			// Shared library: every non-hidden exported definition is a root.
+			for d = self.order
+			{
+				if self.definitions[d.name] == d and (d.symbol.visibility & 3) != 1 and (d.symbol.visibility & 3) != 2 and d.unit != nil and d.symbol.section > 0 and d.symbol.section <= len(d.unit.sections)
+				{
+					markSection(d.unit.sections[d.symbol.section - 1])
+				}
+			}
+		}
+
+		// Keep-root sections (.init_array, .note.*, .eh_frame, etc.).
+		for s = self.sections
+		{
+			if (s.source.flags & Alloc) != 0 and isHostedGCKeepSection(s, self.references)
+			{
+				markSection(s)
+			}
+		}
+
+		// BFS reachability through relocations.
+		head = int64(0)
+		for head < len(queue)
+		{
+			s = self.sections[queue[head]]
+			head += 1
+			for r = s.source.relocations
+			{
+				if r.symbol < 0 or r.symbol >= len(s.owner.object.symbols)
+				{
+					continue
+				}
+				sym = s.owner.object.symbols[r.symbol]
+				if sym.binding == Local
+				{
+					if sym.section > 0 and sym.section <= len(s.owner.sections)
+					{
+						markSection(s.owner.sections[sym.section - 1])
+					}
+					continue
+				}
+				if strings.HasPrefix(sym.name, "__start_") or strings.HasPrefix(sym.name, "__stop_")
+				{
+					secName = ""
+					if strings.HasPrefix(sym.name, "__start_")
+					{
+						secName = strings.Substring(sym.name, 8, len(sym.name) - 8)
+					}
+					else
+					{
+						secName = strings.Substring(sym.name, 7, len(sym.name) - 7)
+					}
+					targets = byCustomName[secName]
+					if targets != nil
+					{
+						for tidx = targets
+						{
+							markSection(self.sections[tidx])
+						}
+					}
+				}
+				d = self.definitions[sym.name]
+				if d != nil and d.unit != nil and d.symbol.section > 0 and d.symbol.section <= len(d.unit.sections)
+				{
+					markSection(d.unit.sections[d.symbol.section - 1])
+				}
+				else if sym.section > 0 and sym.section <= len(s.owner.sections)
+				{
+					markSection(s.owner.sections[sym.section - 1])
+				}
+			}
+		}
+
+		kept = new([]linuxHostedSection)
+		for idx, s = self.sections
+		{
+			s.index = 0
+			if (s.source.flags & Alloc) != 0 and !live[idx]
+			{
+				s.discarded = true
+				continue
+			}
+			append(kept, s)
+		}
+		self.sections = kept
+
+		keptOrder = new([]linuxHostedDefinition)
+		for d = self.order
+		{
+			if d.unit != nil and d.symbol.section > 0 and d.symbol.section <= len(d.unit.sections) and d.unit.sections[d.symbol.section - 1].discarded
+			{
+				if self.definitions[d.name] == d
+				{
+					delete(self.definitions, d.name)
+				}
+				continue
+			}
+			append(keptOrder, d)
+		}
+		self.order = keptOrder
+	}
+}

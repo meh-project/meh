@@ -1,0 +1,634 @@
+@mod mld
+@inc object/elfobj
+@inc os
+@inc strings
+
+class elfCliItem
+{
+	isLib:bool
+	value:string
+	asNeeded:bool
+	wholeArchive:bool
+	group:[]elfCliItem
+}
+
+fn printELFLinkerHelp()
+{
+	println("Usage: mld elf [options] inputs...")
+	println("  -o, --output PATH         Output ELF file path (default: a.out)")
+	println("  -m, --machine ARCH        Target machine (amd64|x86_64|arm64|aarch64)")
+	println("  --os OS                   Target OS ABI (linux|freebsd, default: linux)")
+	println("  -e, --entry SYMBOL        Entry point symbol (default: _start)")
+	println("  -I, --dynamic-linker P    PT_INTERP dynamic linker path")
+	println("  -soname, --soname NAME    Shared object DT_SONAME")
+	println("  -rpath, --rpath PATH      DT_RUNPATH search path")
+	println("  --sysroot DIR             Target sysroot for CRT and library discovery")
+	println("  -L DIR                    Add library search directory")
+	println("  -l NAME                   Link library libNAME.so / libNAME.a (or -l:FILE)")
+	println("  -static, --static         Link a static executable")
+	println("  -shared, --shared         Link a shared library (ET_DYN)")
+	println("  -pie, --pie               Link a position-independent executable (default)")
+	println("  -r, --relocatable         Produce a relocatable partial-link object (ET_REL)")
+	println("  --gc-sections             Garbage-collect unreachable sections")
+	println("  --whole-archive           Include all members of following archives")
+	println("  --no-whole-archive        Restore lazy archive member resolution")
+	println("  --as-needed               Only record DT_NEEDED for referenced shared libs")
+	println("  --no-as-needed            Record DT_NEEDED unconditionally")
+	println("  --start-group / -(        Begin archive rescan group")
+	println("  --end-group / -)          End archive rescan group")
+	println("  -nostdlib                 Omit CRT startup files and default libraries")
+	println("  -nostartfiles             Omit CRT startup files")
+	println("  -nodefaultlibs            Omit default libraries")
+	println("  -S, --strip-debug         Omit DWARF debug sections")
+	println("  -s, --strip-all           Omit static symbol table")
+	println("  --pack-dyn-relocs=relr    Pack relative relocations into .relr.dyn")
+}
+
+fn parseELFMachine(name:string) int64, bool
+{
+	match strings.ToLower(name)
+	{
+		case "amd64", "x86_64", "x86-64", "elf_x86_64": ret elfobj.MachineAMD64, true
+		case "arm64", "aarch64", "aarch64linux", "aarch64elf": ret elfobj.MachineARM64, true
+	}
+	ret 0, false
+}
+
+fn detectELFMachine(items:[]elfCliItem, searchDirs:[]string, env:elfobj.LinuxEnv, isStatic:bool) int64
+{
+	for item = items
+	{
+		if item.group != nil
+		{
+			m = detectELFMachine(item.group, searchDirs, env, isStatic)
+			if m != 0
+			{
+				ret m
+			}
+			continue
+		}
+		path = item.value
+		if item.isLib
+		{
+			resolved, err = elfobj.ResolveLinuxLibrary(item.value, searchDirs, env, isStatic)
+			if err != nil
+			{
+				continue
+			}
+			path = resolved
+		}
+		data, err = os.ReadfileBytes(path)
+		if err != nil or len(data) < 20
+		{
+			continue
+		}
+		if data[0] == 127 and str(data, 1, 3) == "ELF"
+		{
+			machine = int64(data[18]) | (int64(data[19]) << 8)
+			if machine == elfobj.MachineAMD64 or machine == elfobj.MachineARM64
+			{
+				ret machine
+			}
+		}
+	}
+	ret 0
+}
+
+fn materializeELFItems(items:[]elfCliItem, searchDirs:[]string, env:elfobj.LinuxEnv, isStatic:bool) []elfobj.LinuxLinkInput, error
+{
+	out = new([]elfobj.LinuxLinkInput)
+	for item = items
+	{
+		if item.group != nil
+		{
+			children, err = materializeELFItems(item.group, searchDirs, env, isStatic)
+			if err != nil
+			{
+				ret nil, err
+			}
+			g = new elfobj.LinuxLinkInput
+			g.path = "<group>"
+			g.rescan = true
+			g.asNeeded = item.asNeeded
+			g.wholeArchive = item.wholeArchive
+			g.group = children
+			append(out, g)
+			continue
+		}
+		path = item.value
+		if item.isLib
+		{
+			resolved, rerr = elfobj.ResolveLinuxLibrary(item.value, searchDirs, env, isStatic)
+			if rerr != nil
+			{
+				ret nil, rerr
+			}
+			path = resolved
+		}
+		loaded, lerr = elfobj.LoadLinuxInput(path, searchDirs, env, isStatic, item.asNeeded, item.wholeArchive)
+		if lerr != nil
+		{
+			ret nil, lerr
+		}
+		append(out, loaded)
+	}
+	ret out, nil
+}
+
+fn runELFCommand(args:[]string) int64
+{
+	if len(args) == 0 or (len(args) == 1 and (args[0] == "-h" or args[0] == "--help"))
+	{
+		printELFLinkerHelp()
+		ret 0
+	}
+
+	outputPath = "a.out"
+	machine = int64(0)
+	osABI = int64(0)
+	entry = ""
+	interpreter = ""
+	soname = ""
+	runpath = ""
+	sysroot = ""
+	isStatic = false
+	isShared = false
+	isPIE = true
+	isRelocatable = false
+	gcSections = false
+	retainSymbols = true
+	retainDebug = true
+	packRelr = false
+	nostdlib = false
+	nostartfiles = false
+	nodefaultlibs = false
+
+	searchDirs = new([]string)
+	rootItems = new([]elfCliItem)
+	groupStack = new([][]elfCliItem)
+	append(groupStack, rootItems)
+
+	asNeeded = false
+	wholeArchive = false
+
+	i = int64(0)
+	for i < len(args)
+	{
+		arg = args[i]
+		if arg == "-h" or arg == "--help"
+		{
+			printELFLinkerHelp()
+			ret 0
+		}
+		else if arg == "-o" or arg == "--output"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			outputPath = args[i]
+		}
+		else if strings.HasPrefix(arg, "-o=") or strings.HasPrefix(arg, "--output=")
+		{
+			eq = strings.IndexOf(arg, "=")
+			outputPath = strings.Substring(arg, eq + 1, (len(arg) - eq) - 1)
+		}
+		else if arg == "-m" or arg == "--machine"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			parsed, ok = parseELFMachine(args[i])
+			if !ok
+			{
+				eprintln("mld elf: unsupported machine '{}'", args[i])
+				ret 1
+			}
+			machine = parsed
+		}
+		else if arg == "--os"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for --os")
+				ret 1
+			}
+			match strings.ToLower(args[i])
+			{
+				case "linux": osABI = 0
+				case "freebsd": osABI = 9
+				default:
+				{
+					eprintln("mld elf: unsupported OS '{}'", args[i])
+					ret 1
+				}
+			}
+		}
+		else if arg == "-e" or arg == "--entry"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			entry = args[i]
+		}
+		else if arg == "-I" or arg == "--dynamic-linker" or arg == "--interpreter"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			interpreter = args[i]
+		}
+		else if strings.HasPrefix(arg, "--dynamic-linker=") or strings.HasPrefix(arg, "--interpreter=")
+		{
+			eq = strings.IndexOf(arg, "=")
+			interpreter = strings.Substring(arg, eq + 1, (len(arg) - eq) - 1)
+		}
+		else if arg == "-soname" or arg == "--soname"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			soname = args[i]
+		}
+		else if strings.HasPrefix(arg, "-soname=") or strings.HasPrefix(arg, "--soname=")
+		{
+			eq = strings.IndexOf(arg, "=")
+			soname = strings.Substring(arg, eq + 1, (len(arg) - eq) - 1)
+		}
+		else if arg == "-rpath" or arg == "--rpath"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for {}", arg)
+				ret 1
+			}
+			if runpath != ""
+			{
+				runpath = runpath + ":" + args[i]
+			}
+			else
+			{
+				runpath = args[i]
+			}
+		}
+		else if strings.HasPrefix(arg, "-rpath=") or strings.HasPrefix(arg, "--rpath=")
+		{
+			eq = strings.IndexOf(arg, "=")
+			val = strings.Substring(arg, eq + 1, (len(arg) - eq) - 1)
+			if runpath != ""
+			{
+				runpath = runpath + ":" + val
+			}
+			else
+			{
+				runpath = val
+			}
+		}
+		else if arg == "--sysroot"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for --sysroot")
+				ret 1
+			}
+			sysroot = args[i]
+		}
+		else if strings.HasPrefix(arg, "--sysroot=")
+		{
+			sysroot = strings.Substring(arg, 10, len(arg) - 10)
+		}
+		else if arg == "-L"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for -L")
+				ret 1
+			}
+			append(searchDirs, args[i])
+		}
+		else if strings.HasPrefix(arg, "-L") and len(arg) > 2
+		{
+			append(searchDirs, strings.Substring(arg, 2, len(arg) - 2))
+		}
+		else if arg == "-l"
+		{
+			i += 1
+			if i >= len(args)
+			{
+				eprintln("mld elf: missing argument for -l")
+				ret 1
+			}
+			item = new elfCliItem
+			item.isLib = true
+			item.value = args[i]
+			item.asNeeded = asNeeded
+			item.wholeArchive = wholeArchive
+			append(groupStack[len(groupStack) - 1], item)
+		}
+		else if strings.HasPrefix(arg, "-l") and len(arg) > 2
+		{
+			item = new elfCliItem
+			item.isLib = true
+			item.value = strings.Substring(arg, 2, len(arg) - 2)
+			item.asNeeded = asNeeded
+			item.wholeArchive = wholeArchive
+			append(groupStack[len(groupStack) - 1], item)
+		}
+		else if arg == "-static" or arg == "--static"
+		{
+			isStatic = true
+			isPIE = false
+		}
+		else if arg == "-shared" or arg == "--shared"
+		{
+			isShared = true
+			isPIE = false
+		}
+		else if arg == "-pie" or arg == "--pie"
+		{
+			isPIE = true
+			isShared = false
+		}
+		else if arg == "-no-pie" or arg == "--no-pie"
+		{
+			isPIE = false
+		}
+		else if arg == "-r" or arg == "--relocatable"
+		{
+			isRelocatable = true
+		}
+		else if arg == "--gc-sections"
+		{
+			gcSections = true
+		}
+		else if arg == "--no-gc-sections"
+		{
+			gcSections = false
+		}
+		else if arg == "--whole-archive"
+		{
+			wholeArchive = true
+		}
+		else if arg == "--no-whole-archive"
+		{
+			wholeArchive = false
+		}
+		else if arg == "--as-needed"
+		{
+			asNeeded = true
+		}
+		else if arg == "--no-as-needed"
+		{
+			asNeeded = false
+		}
+		else if arg == "--start-group" or arg == "-("
+		{
+			g = new elfCliItem
+			g.group = new([]elfCliItem)
+			g.asNeeded = asNeeded
+			g.wholeArchive = wholeArchive
+			append(groupStack[len(groupStack) - 1], g)
+			append(groupStack, g.group)
+		}
+		else if arg == "--end-group" or arg == "-)"
+		{
+			if len(groupStack) <= 1
+			{
+				eprintln("mld elf: unmatched {}", arg)
+				ret 1
+			}
+			groupStack = groupStack[0:len(groupStack) - 1]
+		}
+		else if arg == "-nostdlib" or arg == "--nostdlib"
+		{
+			nostdlib = true
+		}
+		else if arg == "-nostartfiles" or arg == "--nostartfiles"
+		{
+			nostartfiles = true
+		}
+		else if arg == "-nodefaultlibs" or arg == "--nodefaultlibs"
+		{
+			nodefaultlibs = true
+		}
+		else if arg == "-S" or arg == "--strip-debug"
+		{
+			retainDebug = false
+		}
+		else if arg == "-s" or arg == "--strip-all"
+		{
+			retainSymbols = false
+			retainDebug = false
+		}
+		else if arg == "--pack-dyn-relocs=relr"
+		{
+			packRelr = true
+		}
+		else if strings.HasPrefix(arg, "-")
+		{
+			eprintln("mld elf: unknown option '{}'", arg)
+			ret 1
+		}
+		else
+		{
+			item = new elfCliItem
+			item.value = arg
+			item.asNeeded = asNeeded
+			item.wholeArchive = wholeArchive
+			append(groupStack[len(groupStack) - 1], item)
+		}
+		i += 1
+	}
+
+	if len(groupStack) != 1
+	{
+		eprintln("mld elf: unclosed --start-group")
+		ret 1
+	}
+	if isStatic and isShared
+	{
+		eprintln("mld elf: --static and --shared cannot be combined")
+		ret 1
+	}
+	if len(rootItems) == 0
+	{
+		eprintln("mld elf: no input files")
+		ret 1
+	}
+
+	if machine == 0
+	{
+		machine = detectELFMachine(rootItems, searchDirs, nil, isStatic)
+		if machine == 0
+		{
+			machine = elfobj.MachineAMD64
+		}
+	}
+
+	env = elfobj.DiscoverHostedELFEnv(machine, osABI, sysroot, isStatic, isPIE)
+	inputs, matErr = materializeELFItems(rootItems, searchDirs, env, isStatic)
+	if matErr != nil
+	{
+		eprintln("mld elf: {}", matErr.str())
+		ret 1
+	}
+
+	if isRelocatable
+	{
+		data, rerr = elfobj.LinkRelocatable(machine, inputs)
+		if rerr != nil
+		{
+			eprintln("mld elf: {}", rerr.str())
+			ret 1
+		}
+		werr = writeELFOutput(outputPath, data, false)
+		if werr != nil
+		{
+			eprintln("mld elf: {}", werr.str())
+			ret 1
+		}
+		ret 0
+	}
+
+	// Prepend/append CRT objects if sysroot was provided and -nostdlib/-nostartfiles were not set.
+	allInputs = new([]elfobj.LinuxLinkInput)
+	if !nostdlib and !nostartfiles and sysroot != "" and !isShared
+	{
+		for crt = env.crtBefore
+		{
+			loaded, lerr = elfobj.LoadLinuxInput(crt, searchDirs, env, isStatic, false, false)
+			if lerr != nil
+			{
+				eprintln("mld elf: {}", lerr.str())
+				ret 1
+			}
+			append(allInputs, loaded)
+		}
+	}
+	for inp = inputs
+	{
+		append(allInputs, inp)
+	}
+	if !nostdlib and !nodefaultlibs and sysroot != "" and !isShared
+	{
+		libcPath, lerr = elfobj.ResolveLinuxLibrary("c", searchDirs, env, isStatic)
+		if lerr == nil
+		{
+			loaded, loadErr = elfobj.LoadLinuxInput(libcPath, searchDirs, env, isStatic, true, false)
+			if loadErr != nil
+			{
+				eprintln("mld elf: {}", loadErr.str())
+				ret 1
+			}
+			append(allInputs, loaded)
+		}
+	}
+	if !nostdlib and !nostartfiles and sysroot != "" and !isShared
+	{
+		for crt = env.crtAfter
+		{
+			loaded, lerr = elfobj.LoadLinuxInput(crt, searchDirs, env, isStatic, false, false)
+			if lerr != nil
+			{
+				eprintln("mld elf: {}", lerr.str())
+				ret 1
+			}
+			append(allInputs, loaded)
+		}
+	}
+
+	req = new elfobj.LinuxLinkRequest
+	req.machine = machine
+	req.osABI = osABI
+	req.linux = osABI == 0
+	req.staticExecutable = isStatic
+	req.packRelativeRelocs = packRelr
+	req.inputs = allInputs
+	req.entry = entry
+	req.soname = soname
+	req.runpath = runpath
+	req.retainSymbols = retainSymbols
+	req.retainDebug = retainDebug
+	req.gcSections = gcSections
+	if !isShared and !isStatic
+	{
+		if interpreter != ""
+		{
+			req.interpreter = interpreter
+		}
+		else
+		{
+			req.interpreter = env.interpreter
+		}
+	}
+
+	result, linkErr = elfobj.LinkLinuxHosted(req)
+	if linkErr != nil
+	{
+		eprintln("mld elf: {}", linkErr.str())
+		ret 1
+	}
+	werr = writeELFOutput(outputPath, result.image, !isShared)
+	if werr != nil
+	{
+		eprintln("mld elf: {}", werr.str())
+		ret 1
+	}
+	ret 0
+}
+
+fn writeELFOutput(path:string, data:[]byte, executable:bool) error
+{
+	mode = int64(0o644)
+	if executable
+	{
+		mode = 0o755
+	}
+	dir = os.Dir(path)
+	if dir == ""
+	{
+		dir = "."
+	}
+	file, tmp, createError = os.CreateTemp(dir, ".mld-elf-*", mode)
+	if createError != nil
+	{
+		ret createError
+	}
+	writeError = file.WriteAll(data)
+	closeError = file.close()
+	if writeError != nil
+	{
+		_ = os.Remove(tmp)
+		ret writeError
+	}
+	if closeError != nil
+	{
+		_ = os.Remove(tmp)
+		ret closeError
+	}
+	renameError = os.Rename(tmp, path)
+	if renameError != nil
+	{
+		_ = os.Remove(tmp)
+		ret renameError
+	}
+	ret nil
+}
