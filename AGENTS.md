@@ -20,9 +20,10 @@
   temporary test evidence in the build workspace, not `meh-docs`.
 - Use Go instead of Ruby for little utilities.
 - Keep `./package` focused on two-stage compiler bootstrapping and packaging
-  the 4 supported platforms, runtime bundles, VSCode `.vsix`, and `meh-docs`
-  (skipping existing archives). Keep `./release` focused on calling `./package`,
-  building missing `darwin` `.pkg` installers, and publishing to GitHub.
+  the supported platforms, runtime bundles, VSCode `.vsix`, and `meh-docs`
+  (skipping existing archives). Keep `./release` focused purely on releasing:
+  building missing `darwin` `.pkg` installers from existing `dist/` archives
+  and calling `mehlease` on both `meh-docs` and `meh` (never calling `./package`).
 - Keep release acceptance and stress-test gates in `scripts/release-gate.sh`,
   never called by `./package` or `./release`.
 - Run `sh scripts/check-cross-targets.sh` before tagging a release or after
