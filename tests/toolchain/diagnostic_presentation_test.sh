@@ -78,8 +78,10 @@ MEH
 "$compiler" check --stdlib "$root/stdlib" "$tmp/warnings/main.meh" >"$tmp/out" 2>"$tmp/warnings.log"
 grep -Fq 'main.meh:1:1: warning: unused function' "$tmp/warnings.log"
 grep -Fq 'main.meh:4:1: warning: unused variable' "$tmp/warnings.log"
-grep -Fq "main.meh:1:1: warning: unused variable 'arg'" "$tmp/warnings.log"
-grep -Fxq '0 errors, 3 warnings' "$tmp/warnings.log"
+if grep -Fq "unused variable 'arg'" "$tmp/warnings.log"; then
+	echo 'unused function parameter should not warn' >&2; exit 1
+fi
+grep -Fxq '0 errors, 2 warnings' "$tmp/warnings.log"
 # Callbacks are analysed repeatedly for inference, but each source warning is
 # reported once. Different bindings and locations must remain visible.
 cat >"$tmp/warnings/repeated.meh" <<'MEH'
@@ -87,8 +89,8 @@ cat >"$tmp/warnings/repeated.meh" <<'MEH'
 fn invoke(callback:fn(int64, int64) int64) int64 { ret callback(1, 2) }
 fn main()
 {
-	first = invoke(fn(left:int64, right:int64) int64 { ret 3 })
-	second = invoke(fn(left:int64, right:int64) int64 { ret 4 })
+	first = invoke(fn(left:int64, right:int64) int64 { a = 1; b = 2; ret 3 })
+	second = invoke(fn(left:int64, right:int64) int64 { a = 1; b = 2; ret 4 })
 	println("{} {}", first, second)
 }
 MEH
