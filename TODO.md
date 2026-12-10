@@ -17,9 +17,11 @@ ARM64, and Windows on AMD64.
   whenever a platform sysroot package is installed, so no separate headers
   flag or layer is needed.
 - Auto-discover already-installed sysroots from the shared cache when
-  `--sysroot` is omitted for a cross target, while keeping network downloads
-  explicit (e.g. via a dedicated fetch subcommand/flag or diagnostic hint) so
-  offline and CI builds never trigger surprise downloads.
+  `--sysroot` is omitted for a cross target, without silent background
+  downloads. In interactive `mehc` builds, prompt the user to install a
+  missing sysroot on demand; in non-interactive or offline builds (and in
+  tools like `ec`), require an explicit fetch flag/subcommand and print a
+  diagnostic hint.
 - Keep `gnu` and `musl` targets distinct: auto-map `*-linux-musl` and
   `freebsd/*` to their matching cached toolchains, always let explicit
   `--sysroot` win, and never silently substitute a musl sysroot for
