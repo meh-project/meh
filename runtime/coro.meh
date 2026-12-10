@@ -585,7 +585,7 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 		}
 		fastScoped = coroIsFastScoped(coro)
 		cancelled = false
-		if !fastScoped and (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) != 0
+		if !fastScoped and (int(rawLoad64(coro, CoroDescriptorIDOffset)) >= 0) and ((rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) != 0)
 		{
 			coroStateLockEnter()
 			cancelled = coroCancelled(rawLoad64(coro, CoroDescriptorIDOffset))
@@ -610,18 +610,25 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 		{
 			coroWorkerFlushPending()
 		}
-		action = coroResumeNoAction
-		stateLocked = false
 		state = coroStateGet(coro)
 		// A Done descriptor has already removed its registry and join state in
 		// coroStartComplete while holding the lifecycle lock. Reclaiming its
 		// argument and returning it to the worker pool is descriptor-local, so
-		// avoid entering that lock a second time on the hot completion path.
-		if !fastScoped and state == CoroStateDone
+		// handle it inline on the hot completion path.
+		if !fastScoped and (state == CoroStateDone)
 		{
-			action = coroWorkerResume(worker, coro, false, state)
+			owned = rawLoadPtr(coro, CoroDescriptorOwnedArgumentOffset)
+			if owned != uint(0)
+			{
+				rawFree(owned)
+				rawStorePtr(coro, CoroDescriptorOwnedArgumentOffset, 0)
+			}
+			coroWorkerRecycle(worker, coro)
+			continue
 		}
-		else if fastScoped or int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
+		action = coroResumeNoAction
+		stateLocked = false
+		if fastScoped or int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
 		{
 			action = coroWorkerResume(worker, coro, false, state)
 		}
@@ -678,6 +685,7 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 	{
 		schedStatsWorkerActiveLeave(worker)
 	}
+	coroPoolWorkerReleaseStacks(rawLoadPtr(worker, 8), uint(rawLoad64(worker, 16)))
 	coroArenaWorkerFlush(uint(rawLoad64(worker, 16)))
 	coroSlabWorkerFlush(rawLoadPtr(worker, 8))
 	coroPoolScopeRecordRelease(rawLoadPtr(worker, 8))
@@ -1019,12 +1027,30 @@ fn coroEnqueueModeWorker(worker:uint64, coro:uint64, wake:bool, seed:bool) bool
 		}
 		ret true
 	}
+	ownerLocal = coroIsFastScoped(coro) or (!wake and (int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0))
+	// A polling yield joins the tail so scoped children can run first.
+	if wake and rawLoad64(coro, CoroDescriptorParkKindOffset) == 0
+	{
+		ownerLocal = false
+	}
 	// The first spawned coroutine must be visible to a background worker. If
 	// it stayed on this worker's local queue, an immediate blocking syscall by
-	// its parent could prevent the worker pool from ever starting.
+	// its parent could prevent the worker pool from ever starting. When
+	// seeding from an owner-local LIFO stack, export the oldest queued subtree
+	// rather than the newly spawned leaf so idle workers receive coarse work.
 	if seed
 	{
-		meh_sched_publish_global(sched, coro, coro, 1, 0)
+		published = coro
+		if ownerLocal and (schedWorkerCount(sched) > 0)
+		{
+			oldest = schedWorkerPopTail(sched)
+			if oldest != uint(0)
+			{
+				_ = schedWorkerEnqueue(sched, coro, runtimeMaxInt64, true, sched + 16)
+				published = oldest
+			}
+		}
+		meh_sched_publish_global(sched, published, published, 1, 0)
 		if runtimeDiagnosticsEnabled
 		{
 			schedStatsAdd(SchedStatsSeedPublication, 1)
@@ -1033,12 +1059,6 @@ fn coroEnqueueModeWorker(worker:uint64, coro:uint64, wake:bool, seed:bool) bool
 	}
 	out = sched + 16
 	threshold = coroShareThreshold
-	ownerLocal = coroIsFastScoped(coro)
-	// A polling yield joins the tail so scoped children can run first.
-	if wake and rawLoad64(coro, CoroDescriptorParkKindOffset) == 0
-	{
-		ownerLocal = false
-	}
 	shared = schedWorkerEnqueue(sched, coro, threshold, ownerLocal, out)
 	if shared
 	{
@@ -1067,7 +1087,22 @@ fn coroEnqueue(coro:uint64, wake:bool) bool
 
 fn coroEnqueueSpawn(coro:uint64) bool
 {
-	seed = !coroBenchmarkWorkersDisabled and coroConfiguredWorkerTotal() > 1 and (coroWorkerThreads == uint(0) or (coroShareThreshold < runtimeMaxInt64 and coroIdleCount() > coroIdleReservationCount()))
+	seed = false
+	if !coroBenchmarkWorkersDisabled and (coroConfiguredWorkerTotal() > 1)
+	{
+		if coroWorkerThreads == uint(0)
+		{
+			seed = true
+		}
+		else if coroShareThreshold < runtimeMaxInt64
+		{
+			idle = coroIdleCount() - coroIdleReservationCount()
+			if (idle > 0) and (schedGlobalCountFast() < idle)
+			{
+				seed = true
+			}
+		}
+	}
 	ret coroEnqueueMode(coro, false, seed)
 }
 

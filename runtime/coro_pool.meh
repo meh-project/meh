@@ -342,10 +342,28 @@ fn coroPoolGlobalTake(state:uint64, maximum:int64) int64
 	ret count
 }
 
+fn coroPoolWorkerReleaseStacks(state:uint64, arenaWorker:uint64)
+{
+	if state == uint(0)
+	{
+		ret
+	}
+	coro = rawLoadPtr(state, 0)
+	for coro != uint(0)
+	{
+		exec = rawLoadPtr(coro, 0)
+		if exec != uint(0) and rawLoadPtr(exec, CoroExecStackOffset) != uint(0)
+		{
+			coroReleaseStack(exec, arenaWorker)
+		}
+		coro = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
+	}
+}
+
 // Flushes a full local cache down to half its capacity. Records that do not
 // fit in the bounded global pool are returned through out for native cleanup.
 // out is a two-word native buffer: discarded head and discarded count.
-fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:uint64) int64
+fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:uint64, arenaWorker:uint64) int64
 {
 	discard:uint64 = 0
 	discardCount = 0
@@ -354,6 +372,7 @@ fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:u
 		for rawLoad64(state, 8) > localHalf
 		{
 			coro = coroPoolWorkerPop(state)
+			coroReleaseStack(rawLoadPtr(coro, 0), arenaWorker)
 			rawStorePtr(coro, CoroDescriptorScheduleNextOffset, discard)
 			discard = coro
 			discardCount += 1
@@ -362,11 +381,22 @@ fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:u
 		rawStore64(out, 8, discardCount)
 		ret 0
 	}
-	coroLockAcquire(coroPoolGlobalLock)
-	moved = 0
+	// Release stacks before taking the global pool lock so arena traffic stays
+	// outside the critical section.
+	batchHead:uint64 = 0
 	for rawLoad64(state, 8) > localHalf
 	{
 		coro = coroPoolWorkerPop(state)
+		coroReleaseStack(rawLoadPtr(coro, 0), arenaWorker)
+		rawStorePtr(coro, CoroDescriptorScheduleNextOffset, batchHead)
+		batchHead = coro
+	}
+	coroLockAcquire(coroPoolGlobalLock)
+	moved = 0
+	for batchHead != uint(0)
+	{
+		coro = batchHead
+		batchHead = rawLoadPtr(coro, CoroDescriptorScheduleNextOffset)
 		if coroPoolGlobalPushUnlocked(coro, globalMaximum)
 		{
 			moved += 1
@@ -384,7 +414,7 @@ fn coroPoolWorkerFlush(state:uint64, localHalf:int64, globalMaximum:int64, out:u
 	ret moved
 }
 
-fn coroPoolRecycle(coro:uint64, worker:uint64, globalMaximum:int64, out:uint64) bool
+fn coroPoolRecycle(coro:uint64, worker:uint64, arenaWorker:uint64, globalMaximum:int64, out:uint64) bool
 {
 	if out != uint(0)
 	{
@@ -399,16 +429,17 @@ fn coroPoolRecycle(coro:uint64, worker:uint64, globalMaximum:int64, out:uint64) 
 	if worker != uint(0) and workerCount < CoroPoolWorkerCacheMax
 	{
 		coroPoolWorkerPush(worker, coro)
-		if workerCount + 1 == CoroPoolWorkerCacheMax
+		if (workerCount + 1) == CoroPoolWorkerCacheMax
 		{
-			coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2, globalMaximum, out)
+			coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2, globalMaximum, out, arenaWorker)
 		}
 		ret true
 	}
 	if worker != uint(0)
 	{
-		coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2, globalMaximum, out)
+		coroPoolWorkerFlush(worker, CoroPoolWorkerCacheMax / 2, globalMaximum, out, arenaWorker)
 	}
+	coroReleaseStack(rawLoadPtr(coro, 0), arenaWorker)
 	ret coroPoolGlobalPush(coro, globalMaximum)
 }
 
@@ -418,11 +449,36 @@ fn coroPoolRecycleAll(coro:uint64, worker:uint64, arenaWorker:uint64, execWorker
 	{
 		raceFiberDestroy(coro)
 	}
-	coroReleaseStack(rawLoadPtr(coro, 0), arenaWorker)
-	// Recycling may publish the descriptor to another worker. Scrub while
-	// we still own it, before that worker can initialise its next task.
-	coroSecrecyScrubDescriptor(coro)
-	pooled = coroPoolRecycle(coro, worker, globalMaximum, scratch)
+	exec = rawLoadPtr(coro, 0)
+	keepStack = false
+	if (build.OS() != "windows") and (worker != uint(0)) and (coroSecrecyMode == 0) and !runtimeDiagnosticsEnabled and (exec != uint(0)) and (rawLoadPtr(exec, CoroExecStackOffset) != uint(0)) and (rawLoad32(exec, CoroExecArenaOffset) != 0) and (rawLoad64(exec, CoroExecUsableOffset) == coroArenaSize)
+	{
+		keepStack = true
+		if coroRaceEnabled
+		{
+			keepStack = false
+		}
+		if (build.OS() == "linux") and (build.Arch() == "x86_64") and coroCompactEnabled
+		{
+			keepStack = false
+		}
+	}
+	if keepStack
+	{
+		rawStore32(exec, CoroExecStartedOffset, 0)
+		rawStorePtr(exec, CoroExecRootsOffset, 0)
+	}
+	else
+	{
+		coroReleaseStack(exec, arenaWorker)
+	}
+	if coroSecrecyMode != 0
+	{
+		// Recycling may publish the descriptor to another worker. Scrub while
+		// we still own it, before that worker can initialise its next task.
+		coroSecrecyScrubDescriptor(coro)
+	}
+	pooled = coroPoolRecycle(coro, worker, arenaWorker, globalMaximum, scratch)
 	if runtimeDiagnosticsEnabled and coroPoolStatsEnabled
 	{
 		discardCount:int64 = 0

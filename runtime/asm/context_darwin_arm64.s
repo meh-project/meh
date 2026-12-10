@@ -419,15 +419,17 @@ _meh_stage2_cond_wait:
 	ret
 .globl _meh_stage2_mutex_lock
 _meh_stage2_mutex_lock:
+	mov w10, #1
 1:
 	ldaxr w9, [x0]
 	cbnz w9, 2f
-	mov w10, #1
 	stxr w9, w10, [x0]
 	cbnz w9, 1b
 	ret
 2:
 	yield
+	ldr w9, [x0]
+	cbnz w9, 2b
 	b 1b
 .globl _meh_stage2_mutex_unlock
 _meh_stage2_mutex_unlock:
