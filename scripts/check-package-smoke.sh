@@ -1,0 +1,104 @@
+#!/bin/sh
+# Fast host-only staged-package smoke test.
+# Stages a host release archive into a temporary directory outside the checkout,
+# verifies its contents against tools/release_manifest.json and mehkfile, and
+# compiles + runs both dynamic and static hello-world programs with the
+# relocated mehc (no runtime/ source tree present).
+set -eu
+export COPYFILE_DISABLE=1
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+export TMPDIR=${TMPDIR:-/tmp/meh-build}
+mkdir -p "$TMPDIR"
+
+builder=
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	-h|--help)
+		echo 'usage: check-package-smoke.sh [builder]'
+		exit 0
+		;;
+	*)
+		[ -z "$builder" ] || { echo 'usage: check-package-smoke.sh [builder]' >&2; exit 2; }
+		builder=$1
+		;;
+	esac
+	shift
+done
+
+if [ -z "$builder" ]; then
+	if [ -n "${MEHC:-}" ]; then
+		builder=$MEHC
+	elif [ -x "$root/mehc/mehc" ]; then
+		builder=$root/mehc/mehc
+	else
+		builder=$(command -v mehc 2>/dev/null) || {
+			echo 'error: no mehc compiler found; pass builder, set MEHC, or build ./mehc/mehc' >&2
+			exit 1
+		}
+	fi
+fi
+case $builder in
+/*) ;;
+*) builder=$(CDPATH= cd -- "$(dirname -- "$builder")" && pwd -P)/$(basename -- "$builder") ;;
+esac
+[ -x "$builder" ] || { echo "error: compiler is not executable: $builder" >&2; exit 1; }
+
+case $(uname -s) in
+Darwin) host_os=darwin; target_flags="--macos-version 15.0" ;;
+Linux) host_os=linux; target_flags="" ;;
+FreeBSD) host_os=freebsd; target_flags="" ;;
+*) echo "error: unsupported host OS: $(uname -s)" >&2; exit 1 ;;
+esac
+case $(uname -m) in
+arm64|aarch64) host_arch=arm64 ;;
+x86_64|amd64) host_arch=x86_64 ;;
+*) echo "error: unsupported host arch: $(uname -m)" >&2; exit 1 ;;
+esac
+
+work=$(mktemp -d "$TMPDIR/meh-pkg-smoke.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+version=$("$root/scripts/source-version.sh" "$root")
+archive=$work/meh-host.tgz
+
+echo "package-smoke: packaging host archive ($host_os/$host_arch, $version)" >&2
+# shellcheck disable=SC2086
+"$builder" package "$root" --stdlib "$root/stdlib" --format tgz $target_flags -o "$archive"
+
+echo "package-smoke: verifying archive against tools/release_manifest.json and mehkfile" >&2
+MEHC=$builder "$root/scripts/release-tool" compiler "$root" "$version" "$host_os" "$host_arch" "$archive" "$work/staged"
+
+staged_mehc=$work/staged/meh/bin/mehc
+[ -x "$staged_mehc" ] || { echo "error: missing staged compiler: $staged_mehc" >&2; exit 1; }
+if [ -d "$work/staged/meh/runtime" ] || [ -d "$work/staged/meh/stdlib/runtime" ]; then
+	echo "error: staged archive must not contain runtime source tree" >&2
+	exit 1
+fi
+
+printf '@mod main\n@inc os\nfn main() { println("staged-ok:" + os.Pid().str()) }\n' > "$work/hello.meh"
+
+echo "package-smoke: compiling and running dynamic hello-world from relocated install" >&2
+(
+	cd "$work"
+	"$staged_mehc" build "$work/hello.meh" -o "$work/hello-dyn"
+	out=$("$work/hello-dyn")
+	case $out in
+	staged-ok:*) ;;
+	*) echo "error: unexpected dynamic output: $out" >&2; exit 1 ;;
+	esac
+)
+
+echo "package-smoke: compiling and running static hello-world from relocated install" >&2
+(
+	cd "$work"
+	"$staged_mehc" build "$work/hello.meh" --static -o "$work/hello-static"
+	out=$("$work/hello-static")
+	case $out in
+	staged-ok:*) ;;
+	*) echo "error: unexpected static output: $out" >&2; exit 1 ;;
+	esac
+)
+
+echo "package-smoke: all host staged-package checks passed" >&2
