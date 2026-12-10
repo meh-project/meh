@@ -101,4 +101,20 @@ echo "package-smoke: compiling and running static hello-world from relocated ins
 	esac
 )
 
-echo "package-smoke: all host staged-package checks passed" >&2
+echo "package-smoke: cross-compiling hello-world from relocated install (no runtime source tree)" >&2
+(
+	cd "$work"
+	for cross_target in darwin/x86_64 linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64 windows/x86_64
+	do
+		slug=$(printf '%s' "$cross_target" | tr '/' '-')
+		extra=
+		case $cross_target in
+		darwin/*) extra="--macos-version 15.0" ;;
+		esac
+		# shellcheck disable=SC2086
+		"$staged_mehc" build "$work/hello.meh" -T "$cross_target" $extra -o "$work/hello-$slug"
+		[ -s "$work/hello-$slug" ] || { echo "error: missing cross-compiled binary for $cross_target" >&2; exit 1; }
+	done
+)
+
+echo "package-smoke: all host and cross staged-package checks passed" >&2
