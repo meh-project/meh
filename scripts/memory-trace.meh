@@ -1,0 +1,922 @@
+// Decode bounded full-runtime captures without running the profiled programme.
+@inc os
+@inc strings
+@inc json
+
+class Symbol
+{
+	addr:int64
+	name:string
+}
+
+class SiteRow
+{
+	event:string
+	site:string
+	count:int64
+	bytes:int64
+}
+
+class TrackedObject
+{
+	id:int64
+	address:int64
+	bytes:int64
+	capacity:int64
+	allocatedNs:int64
+	lifetimeNs:int64
+	site:string
+	kind:string
+	destructor:string
+}
+
+class Violation
+{
+	sequence:int64
+	id:int64
+	before:int64
+	after:int64
+}
+
+class EventRecord
+{
+	sequence:int64
+	timeNs:int64
+	event:string
+	kind:int64
+	objectId:int64
+	address:int64
+	detail:int64
+	value:int64
+	coroutine:int64
+	worker:int64
+	frames:[]string
+	runtimeKind:string
+	callback:string
+}
+
+fn readLE64(data:[]byte, offset:int64) int64
+{
+	b0 = int64(data[offset])
+	b1 = int64(data[offset + 1])
+	b2 = int64(data[offset + 2])
+	b3 = int64(data[offset + 3])
+	b4 = int64(data[offset + 4])
+	b5 = int64(data[offset + 5])
+	b6 = int64(data[offset + 6])
+	b7 = int64(data[offset + 7])
+	ret b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+}
+
+fn parseHex(text:string) int64, bool
+{
+	n = len(text)
+	if n == 0
+	{
+		ret 0, false
+	}
+	v = int64(0)
+	for i = 0; i < n; i += 1
+	{
+		b = strings.ByteAt(text, i)
+		d = int64(-1)
+		if b >= 48 and b <= 57
+		{
+			d = b - 48
+		}
+		else if b >= 97 and b <= 102
+		{
+			d = (b - 97) + 10
+		}
+		else if b >= 65 and b <= 70
+		{
+			d = (b - 65) + 10
+		}
+		else
+		{
+			ret 0, false
+		}
+		v = (v << 4) | d
+	}
+	ret v, true
+}
+
+fn toHex(value:int64) string
+{
+	if value == 0
+	{
+		ret "0"
+	}
+	digits = "0123456789abcdef"
+	chars = new([]string)
+	v = value
+	for v != 0
+	{
+		nib = v & 15
+		append(chars, strings.Substring(digits, nib, 1))
+		v = (v >> 4) & 1152921504606846975
+	}
+	out = new([]string)
+	for i = len(chars) - 1; i >= 0; i -= 1
+	{
+		append(out, chars[i])
+	}
+	ret strings.Join(out, "")
+}
+
+fn eventKindName(kind:int64) string
+{
+	match kind
+	{
+		case 1: ret "allocation"
+		case 2: ret "free"
+		case 3: ret "retain"
+		case 4: ret "release"
+		case 5: ret "destructor_begin"
+		case 6: ret "destructor_end"
+		case 7: ret "copy"
+		case 8: ret "object_kind"
+		case 9: ret "allocator_reuse"
+	}
+	ret ""
+}
+
+fn objectKindName(code:int64) string
+{
+	match code
+	{
+		case 0: ret "string"
+		case 1: ret "list_or_byte_storage"
+		case 2: ret "map"
+		case 3: ret "set"
+		case 4: ret "class"
+	}
+	ret "unknown"
+}
+
+fn isWordByte(b:int64) bool
+{
+	ret (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+}
+
+fn loadRuntimeNames() map[string]bool
+{
+	names = new(map[string]bool)
+	prog = os.Progname()
+	candidates = new([]string)
+	if len(prog) > 0
+	{
+		base = os.Dir(os.Dir(prog))
+		append(candidates, os.PathJoin(base, "runtime"))
+		append(candidates, os.PathJoin(os.PathJoin(base, "stdlib"), "runtime"))
+	}
+	append(candidates, "runtime")
+	append(candidates, "stdlib/runtime")
+	for dir = candidates
+	{
+		entries, err = os.Readdir(dir)
+		if err != nil
+		{
+			continue
+		}
+		found = false
+		for entry = entries
+		{
+			if !strings.HasSuffix(entry, ".meh")
+			{
+				continue
+			}
+			found = true
+			text, rerr = os.Readfile(os.PathJoin(dir, entry))
+			if rerr != nil
+			{
+				continue
+			}
+			for line = strings.SplitLines(text)
+			{
+				rest = line
+				if strings.HasPrefix(rest, "extern fn ")
+				{
+					rest = strings.Substring(rest, 10, len(rest) - 10)
+				}
+				else if strings.HasPrefix(rest, "fn ")
+				{
+					rest = strings.Substring(rest, 3, len(rest) - 3)
+				}
+				else
+				{
+					continue
+				}
+				end = int64(0)
+				for end < len(rest) and isWordByte(strings.ByteAt(rest, end))
+				{
+					end += 1
+				}
+				if end > 0 and end < len(rest) and strings.ByteAt(rest, end) == 40
+				{
+					names[strings.Substring(rest, 0, end)] = true
+				}
+			}
+		}
+		if found
+		{
+			break
+		}
+	}
+	ret names
+}
+
+fn parseSymbols(executable:string) []Symbol, string
+{
+	out, err = os.Run(["nm", "-n", executable])
+	if err != nil
+	{
+		ret new([]Symbol), "nm failed: " + err.str()
+	}
+	text = ""
+	if len(out) > 0
+	{
+		text = out[0]
+	}
+	syms = new([]Symbol)
+	for line = strings.SplitLines(text)
+	{
+		parts = strings.Fields(line)
+		if len(parts) < 3
+		{
+			continue
+		}
+		if parts[1] != "t" and parts[1] != "T"
+		{
+			continue
+		}
+		addr, ok = parseHex(parts[0])
+		if !ok
+		{
+			continue
+		}
+		name = parts[2]
+		if strings.HasPrefix(name, "_")
+		{
+			name = strings.Substring(name, 1, len(name) - 1)
+		}
+		sym = new Symbol
+		sym.addr = addr
+		sym.name = name
+		append(syms, sym)
+	}
+	// Ensure sorted by addr (nm -n is already sorted, insertion sort handles any ties/outliers).
+	for i = 1; i < len(syms); i += 1
+	{
+		cur = syms[i]
+		j = i - 1
+		for j >= 0 and syms[j].addr > cur.addr
+		{
+			syms[j + 1] = syms[j]
+			j -= 1
+		}
+		syms[j + 1] = cur
+	}
+	ret syms, ""
+}
+
+fn symbolise(pc:int64, slide:int64, syms:[]Symbol) string
+{
+	if pc == 0
+	{
+		ret ""
+	}
+	address = (pc - slide) - 1
+	lo = int64(0)
+	hi = len(syms)
+	for lo < hi
+	{
+		mid = (lo + hi) / 2
+		if syms[mid].addr > address
+		{
+			hi = mid
+		}
+		else
+		{
+			lo = mid + 1
+		}
+	}
+	index = lo - 1
+	if index < 0 or len(syms) == 0 or address > (syms[len(syms) - 1].addr + 4096)
+	{
+		ret "unknown@0x" + toHex(pc)
+	}
+	sym = syms[index]
+	ret sym.name + "+0x" + toHex(address - sym.addr)
+}
+
+fn jsonStr(text:string) string
+{
+	ret json.Marshal(json.NewString(text))
+}
+
+fn jsonBool(v:bool) string
+{
+	if v
+	{
+		ret "true"
+	}
+	ret "false"
+}
+
+fn marshalObject(obj:TrackedObject, includeLifetime:bool) string
+{
+	parts = new([]string)
+	append(parts, "\"id\":" + obj.id.str())
+	append(parts, "\"address\":" + obj.address.str())
+	append(parts, "\"bytes\":" + obj.bytes.str())
+	append(parts, "\"capacity\":" + obj.capacity.str())
+	append(parts, "\"allocated_ns\":" + obj.allocatedNs.str())
+	append(parts, "\"site\":" + jsonStr(obj.site))
+	append(parts, "\"kind\":" + jsonStr(obj.kind))
+	if len(obj.destructor) > 0
+	{
+		append(parts, "\"destructor\":" + jsonStr(obj.destructor))
+	}
+	if includeLifetime
+	{
+		append(parts, "\"lifetime_ns\":" + obj.lifetimeNs.str())
+	}
+	ret "{" + strings.Join(parts, ",") + "}"
+}
+
+fn marshalEvent(rec:EventRecord) string
+{
+	parts = new([]string)
+	append(parts, "\"sequence\":" + rec.sequence.str())
+	append(parts, "\"time_ns\":" + rec.timeNs.str())
+	append(parts, "\"event\":" + jsonStr(rec.event))
+	append(parts, "\"object_id\":" + rec.objectId.str())
+	append(parts, "\"address\":" + rec.address.str())
+	append(parts, "\"detail\":" + rec.detail.str())
+	append(parts, "\"value\":" + rec.value.str())
+	if rec.coroutine == 0
+	{
+		append(parts, "\"coroutine_address\":null")
+	}
+	else
+	{
+		append(parts, "\"coroutine_address\":" + rec.coroutine.str())
+	}
+	append(parts, "\"worker_thread\":" + rec.worker.str())
+	frameParts = new([]string)
+	for f = rec.frames
+	{
+		append(frameParts, jsonStr(f))
+	}
+	append(parts, "\"frames\":[" + strings.Join(frameParts, ",") + "]")
+	if len(rec.runtimeKind) > 0
+	{
+		append(parts, "\"runtime_kind\":" + jsonStr(rec.runtimeKind))
+	}
+	if rec.kind == 1
+	{
+		append(parts, "\"requested_bytes\":" + rec.detail.str())
+		append(parts, "\"capacity_bytes\":" + rec.value.str())
+	}
+	else if rec.kind == 3 or rec.kind == 4
+	{
+		append(parts, "\"refcount_before\":" + rec.detail.str())
+		append(parts, "\"refcount_after\":" + rec.value.str())
+	}
+	else if rec.kind == 5 or rec.kind == 6
+	{
+		append(parts, "\"callback_address\":" + rec.detail.str())
+		if len(rec.callback) > 0
+		{
+			append(parts, "\"callback\":" + jsonStr(rec.callback))
+		}
+		else
+		{
+			append(parts, "\"callback\":null")
+		}
+	}
+	else if rec.kind == 7
+	{
+		append(parts, "\"source_address\":" + rec.address.str())
+		append(parts, "\"destination_address\":" + rec.detail.str())
+		append(parts, "\"copied_bytes\":" + rec.value.str())
+	}
+	else if rec.kind == 8
+	{
+		append(parts, "\"category_code\":" + rec.detail.str())
+		append(parts, "\"logical_size_bytes\":" + rec.value.str())
+	}
+	else if rec.kind == 9
+	{
+		append(parts, "\"block_capacity_bytes\":" + rec.detail.str())
+	}
+	ret "{" + strings.Join(parts, ",") + "}"
+}
+
+fn insertTopLifetime(longest:[]TrackedObject, obj:TrackedObject, limit:int64) []TrackedObject
+{
+	append(longest, obj)
+	i = len(longest) - 1
+	for i > 0 and longest[i - 1].lifetimeNs < longest[i].lifetimeNs
+	{
+		tmp = longest[i - 1]
+		longest[i - 1] = longest[i]
+		longest[i] = tmp
+		i -= 1
+	}
+	if len(longest) > limit
+	{
+		trimmed = new([]TrackedObject)
+		for k = 0; k < limit; k += 1
+		{
+			append(trimmed, longest[k])
+		}
+		ret trimmed
+	}
+	ret longest
+}
+
+fn failMsg(msg:string) int
+{
+	os.WriteStr(os.StderrFd(), "memory-trace: " + msg + "\n")
+	ret 1
+}
+
+fn main() int
+{
+	limit = int64(20)
+	wantEvents = false
+	wantJson = false
+	hasSiteFilter = false
+	siteFilter = ""
+	positionals = new([]string)
+
+	i = int64(0)
+	for i < len(argv)
+	{
+		arg = argv[i]
+		if arg == "--json"
+		{
+			wantJson = true
+		}
+		else if arg == "--events"
+		{
+			wantEvents = true
+			wantJson = true
+		}
+		else if arg == "--site"
+		{
+			i += 1
+			if i >= len(argv)
+			{
+				ret failMsg("missing value for --site")
+			}
+			hasSiteFilter = true
+			siteFilter = argv[i]
+		}
+		else if arg == "--limit"
+		{
+			i += 1
+			if i >= len(argv)
+			{
+				ret failMsg("missing value for --limit")
+			}
+			parsed, ok = parseInt(argv[i])
+			if !ok
+			{
+				ret failMsg("invalid --limit value: " + argv[i])
+			}
+			limit = parsed
+		}
+		else if strings.HasPrefix(arg, "--")
+		{
+			ret failMsg("unknown option: " + arg)
+		}
+		else
+		{
+			append(positionals, arg)
+		}
+		i += 1
+	}
+
+	if len(positionals) != 2 or limit < 1 or limit > 1000
+	{
+		ret failMsg("Usage: memory-trace.meh [--json] [--events] [--site TEXT] [--limit N] TRACE EXECUTABLE")
+	}
+
+	tracePath = positionals[0]
+	executable = positionals[1]
+
+	syms, symErr = parseSymbols(executable)
+	if len(symErr) > 0
+	{
+		ret failMsg(symErr)
+	}
+	foundAnchor = false
+	anchorAddr = int64(0)
+	for sym = syms
+	{
+		if sym.name == "mehfn.strRelease"
+		{
+			foundAnchor = true
+			anchorAddr = sym.addr
+			break
+		}
+	}
+	if !foundAnchor
+	{
+		ret failMsg("Executable needs symbols and a static runtime (--static-runtime --static-stdlib --profile-symbols --strip never)")
+	}
+
+	runtimeNames = loadRuntimeNames()
+
+	data, readErr = os.ReadfileBytes(tracePath)
+	if readErr != nil
+	{
+		ret failMsg(readErr.str())
+	}
+	if len(data) < 128
+	{
+		ret failMsg("Truncated trace header")
+	}
+	magic = str(data, 0, 8)
+	if magic != "MEHMEM01"
+	{
+		ret failMsg("Unsupported memory trace format")
+	}
+
+	h1 = readLE64(data, 8)
+	retained = readLE64(data, 16)
+	total = readLE64(data, 24)
+	dropped = readLE64(data, 32)
+	overflow = readLE64(data, 40)
+	liveRaw = readLE64(data, 48)
+	liveReq = readLE64(data, 56)
+	peakReq = readLE64(data, 64)
+	allocReq = readLE64(data, 72)
+	anchorRuntime = readLE64(data, 80)
+	h11 = readLE64(data, 88)
+	h12 = readLE64(data, 96)
+
+	expectedLen = 128 + (retained * 128)
+	if h1 != 128 or retained < 0 or retained > 1000000 or total < retained or dropped != (total - retained) or len(data) != expectedLen
+	{
+		ret failMsg("Invalid trace lengths/counts")
+	}
+
+	slide = anchorRuntime - anchorAddr
+	counts = new(map[string]int64)
+	countOrder = new([]string)
+	sites = new(map[string]SiteRow)
+	siteList = new([]SiteRow)
+	objects = new(map[int64]TrackedObject)
+	objectIds = new([]int64)
+	longest = new([]TrackedObject)
+	records = new([]EventRecord)
+	violations = new([]Violation)
+	copiedBytes = int64(0)
+	unknownRefs = int64(0)
+
+	for sequence = 0; sequence < retained; sequence += 1
+	{
+		base = 128 + (sequence * 128)
+		time = readLE64(data, base)
+		id = readLE64(data, base + 8)
+		address = readLE64(data, base + 16)
+		detail = readLE64(data, base + 24)
+		value = readLE64(data, base + 32)
+		coroutine = readLE64(data, base + 40)
+		worker = readLE64(data, base + 48)
+		kind = readLE64(data, base + 56)
+
+		name = eventKindName(kind)
+		if len(name) == 0
+		{
+			ret failMsg("Unknown event kind " + kind.str())
+		}
+
+		frames = new([]string)
+		site = "runtime/unattributed"
+		foundSite = false
+		for f = 0; f < 8; f += 1
+		{
+			pc = readLE64(data, base + 64 + (f * 8))
+			symName = symbolise(pc, slide, syms)
+			if len(symName) == 0
+			{
+				continue
+			}
+			append(frames, symName)
+			if !foundSite
+			{
+				fnName = symName
+				plus = strings.IndexOf(fnName, "+")
+				if plus >= 0
+				{
+					fnName = strings.Substring(fnName, 0, plus)
+				}
+				if strings.HasPrefix(fnName, "mehfn.")
+				{
+					fnName = strings.Substring(fnName, 6, len(fnName) - 6)
+				}
+				_, isRt = runtimeNames[fnName]
+				if !isRt and !strings.HasPrefix(fnName, "meh_") and !strings.HasPrefix(fnName, "unknown@")
+				{
+					site = symName
+					foundSite = true
+				}
+			}
+		}
+
+		prevCount, hasCount = counts[name]
+		if !hasCount
+		{
+			append(countOrder, name)
+		}
+		counts[name] = prevCount + 1
+
+		siteKey = name + "\n" + site
+		row, hasRow = sites[siteKey]
+		if !hasRow
+		{
+			row = new SiteRow
+			row.event = name
+			row.site = site
+			sites[siteKey] = row
+			append(siteList, row)
+		}
+		row.count += 1
+		if kind == 1
+		{
+			row.bytes += detail
+		}
+		if kind == 7
+		{
+			copiedBytes += value
+			row.bytes += value
+		}
+
+		objInfo, hasObjInfo = objects[id]
+		if kind == 1
+		{
+			if id != 0
+			{
+				obj = new TrackedObject
+				obj.id = id
+				obj.address = address
+				obj.bytes = detail
+				obj.capacity = value
+				obj.allocatedNs = time
+				obj.site = site
+				obj.kind = "raw"
+				_, existed = objects[id]
+				objects[id] = obj
+				if !existed
+				{
+					append(objectIds, id)
+				}
+			}
+		}
+		else if kind == 2
+		{
+			if hasObjInfo
+			{
+				delete(objects, id)
+				objInfo.lifetimeNs = time - objInfo.allocatedNs
+				longest = insertTopLifetime(longest, objInfo, limit)
+			}
+		}
+		else if kind == 5
+		{
+			if hasObjInfo and detail != 0
+			{
+				objInfo.destructor = symbolise(detail + 1, slide, syms)
+			}
+		}
+		else if kind == 3 or kind == 4
+		{
+			if id == 0
+			{
+				unknownRefs += 1
+			}
+			expected = detail - 1
+			if kind == 3
+			{
+				expected = detail + 1
+			}
+			if detail == 0 or value != expected
+			{
+				v = new Violation
+				v.sequence = sequence
+				v.id = id
+				v.before = detail
+				v.after = value
+				append(violations, v)
+			}
+		}
+		else if kind == 8
+		{
+			if hasObjInfo
+			{
+				objInfo.kind = objectKindName(detail)
+			}
+		}
+
+		if wantEvents and (!hasSiteFilter or strings.Contains(site, siteFilter))
+		{
+			if !hasObjInfo
+			{
+				objInfo, hasObjInfo = objects[id]
+			}
+			rec = new EventRecord
+			rec.sequence = sequence
+			rec.timeNs = time
+			rec.event = name
+			rec.kind = kind
+			rec.objectId = id
+			rec.address = address
+			rec.detail = detail
+			rec.value = value
+			rec.coroutine = coroutine
+			rec.worker = worker
+			rec.frames = frames
+			if hasObjInfo
+			{
+				rec.runtimeKind = objInfo.kind
+			}
+			if kind == 5 or kind == 6
+			{
+				rec.callback = symbolise(detail + 1, slide, syms)
+			}
+			append(records, rec)
+		}
+	}
+
+	// Filter and sort top sites by count descending.
+	topSites = new([]SiteRow)
+	for row = siteList
+	{
+		if row.site == "runtime/unattributed"
+		{
+			continue
+		}
+		if hasSiteFilter and !strings.Contains(row.site, siteFilter)
+		{
+			continue
+		}
+		append(topSites, row)
+	}
+	for s = 1; s < len(topSites); s += 1
+	{
+		cur = topSites[s]
+		j = s - 1
+		for j >= 0 and topSites[j].count < cur.count
+		{
+			topSites[j + 1] = topSites[j]
+			j -= 1
+		}
+		topSites[j + 1] = cur
+	}
+	if len(topSites) > limit
+	{
+		trimmedSites = new([]SiteRow)
+		for k = 0; k < limit; k += 1
+		{
+			append(trimmedSites, topSites[k])
+		}
+		topSites = trimmedSites
+	}
+
+	// Largest live allocations in capture.
+	largestLive = new([]TrackedObject)
+	for oid = objectIds
+	{
+		obj, alive = objects[oid]
+		if !alive
+		{
+			continue
+		}
+		append(largestLive, obj)
+		j = len(largestLive) - 1
+		for j > 0 and largestLive[j - 1].bytes < largestLive[j].bytes
+		{
+			tmp = largestLive[j - 1]
+			largestLive[j - 1] = largestLive[j]
+			largestLive[j] = tmp
+			j -= 1
+		}
+		if len(largestLive) > limit
+		{
+			trimmedLive = new([]TrackedObject)
+			for k = 0; k < limit; k += 1
+			{
+				append(trimmedLive, largestLive[k])
+			}
+			largestLive = trimmedLive
+		}
+	}
+
+	complete = dropped == 0 and overflow == 0
+	traceStorage = (h11 * 32) + (h12 * 128) + 4
+
+	if wantJson
+	{
+		out = new([]string)
+		append(out, "\"schema\":1")
+		append(out, "\"complete\":" + jsonBool(complete))
+		append(out, "\"retained_events\":" + retained.str())
+		append(out, "\"total_events\":" + total.str())
+		append(out, "\"dropped_events\":" + dropped.str())
+		append(out, "\"registry_overflows\":" + overflow.str())
+		append(out, "\"live_raw_allocations_at_stop\":" + liveRaw.str())
+		append(out, "\"live_requested_bytes_at_stop\":" + liveReq.str())
+		append(out, "\"peak_live_requested_bytes\":" + peakReq.str())
+		append(out, "\"allocated_requested_bytes\":" + allocReq.str())
+
+		countParts = new([]string)
+		for cname = countOrder
+		{
+			append(countParts, jsonStr(cname) + ":" + counts[cname].str())
+		}
+		append(out, "\"counts\":{" + strings.Join(countParts, ",") + "}")
+		append(out, "\"trace_storage_bytes\":" + traceStorage.str())
+		append(out, "\"copied_bytes\":" + copiedBytes.str())
+		append(out, "\"untracked_reference_events\":" + unknownRefs.str())
+
+		violParts = new([]string)
+		for v = violations
+		{
+			append(violParts, "{\"sequence\":" + v.sequence.str() + ",\"id\":" + v.id.str() + ",\"before\":" + v.before.str() + ",\"after\":" + v.after.str() + "}")
+		}
+		append(out, "\"invalid_reference_transitions\":[" + strings.Join(violParts, ",") + "]")
+
+		if hasSiteFilter
+		{
+			append(out, "\"site_filter\":" + jsonStr(siteFilter))
+		}
+		else
+		{
+			append(out, "\"site_filter\":null")
+		}
+
+		siteParts = new([]string)
+		for row = topSites
+		{
+			append(siteParts, "{\"event\":" + jsonStr(row.event) + ",\"site\":" + jsonStr(row.site) + ",\"count\":" + row.count.str() + ",\"bytes\":" + row.bytes.str() + "}")
+		}
+		append(out, "\"top_sites\":[" + strings.Join(siteParts, ",") + "]")
+
+		longParts = new([]string)
+		for obj = longest
+		{
+			append(longParts, marshalObject(obj, true))
+		}
+		append(out, "\"longest_completed_lifetimes\":[" + strings.Join(longParts, ",") + "]")
+
+		liveParts = new([]string)
+		for obj = largestLive
+		{
+			append(liveParts, marshalObject(obj, false))
+		}
+		append(out, "\"largest_live_allocations_in_capture\":[" + strings.Join(liveParts, ",") + "]")
+
+		if wantEvents
+		{
+			evParts = new([]string)
+			for rec = records
+			{
+				append(evParts, marshalEvent(rec))
+			}
+			append(out, "\"events\":[" + strings.Join(evParts, ",") + "]")
+		}
+
+		println("{" + strings.Join(out, ",") + "}")
+		ret 0
+	}
+
+	statusLabel = "INCOMPLETE"
+	if complete
+	{
+		statusLabel = "complete"
+	}
+	println("Memory trace: " + retained.str() + "/" + total.str() + " events; " + statusLabel)
+	println("Dropped: " + dropped.str() + "; registry overflows: " + overflow.str())
+	println("Requested bytes: allocated " + allocReq.str() + ", live " + liveReq.str() + ", peak " + peakReq.str())
+	println("Copied bytes: " + copiedBytes.str() + "; untracked reference events: " + unknownRefs.str())
+	println("Live-at-stop allocations include runtime state; this is not a leak verdict.")
+	for cname = countOrder
+	{
+		println(cname + ": " + counts[cname].str())
+	}
+	println("Operation count / requested or copied bytes / site:")
+	for row = topSites
+	{
+		println(row.event + " " + row.count.str() + " / " + row.bytes.str() + " / " + row.site)
+	}
+	if len(violations) > 0
+	{
+		os.WriteStr(os.StderrFd(), "Invalid reference transitions: " + len(violations).str() + "\n")
+	}
+	ret 0
+}

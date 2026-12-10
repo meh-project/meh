@@ -43,7 +43,7 @@ for generation in before after; do
  /usr/bin/as -arch arm64 -mmacosx-version-min=15.0 "$tmp/metadata/provider.s" -o "$tmp/metadata/provider.o"
  /usr/bin/ld -dylib -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -lSystem -install_name @rpath/libmeh_runtime.dylib "$tmp/metadata/provider.o" -o "$tmp/metadata/$generation.dylib"
 done
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 [ -n "$cache" ] || cache="$tmp/cache"

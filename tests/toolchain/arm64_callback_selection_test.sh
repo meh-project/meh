@@ -27,7 +27,7 @@ sed -n '/^fn arm64CRawCallOwner(/,/^}/p' "$producer/arm64_c_call_owners.meh" >> 
 sed -n '/^fn arm64RawValueCode(/,/^}/p; /^fn arm64RawMoveCode(/,/^}/p' "$root/mehc/arm64/lowering/statements/arm64_raw_scalar_code.meh" >> "$tmp/unit/selected.meh"
 sed -n '/^fn arm64PlainCodeLabel/,$p' "$root/mehc/arm64/object/arm64_output_code.meh" >> "$tmp/unit/selected.meh"
 timeout_bin=$(command -v gtimeout || command -v timeout)
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 for backend in '' llvm; do

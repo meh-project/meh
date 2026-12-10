@@ -18,7 +18,7 @@ for name in registerConst registerGlobal isDotModule; do
 	sed -n "/^[[:space:]]fn $name(/,/^[[:space:]]}/p" "$root/mehc/compiler/b_analyzer_loader.meh" >> "$tmp/unit/producer.meh"
 done
 printf '}\n' >> "$tmp/unit/producer.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 if ! MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$tmp/unit" --stdlib "$stdlib" \
 	--static-runtime --static-stdlib -o "$tmp/test" > "$tmp/build.log" 2>&1; then
 	cat "$tmp/build.log" >&2; exit 1

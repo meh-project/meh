@@ -102,7 +102,7 @@ if [ "$check_docs" = yes ] && [ -d "$root/../meh-docs" ]; then
 	"$builder" build "$docs/scripts/generate-reference.meh" --static-runtime --static-stdlib --stdlib "$root/stdlib" -o "$work/generate-reference" >/dev/null
 	"$work/generate-reference" "$root/stdlib" "$work/reference"
 	diff -qr "$work/reference" "$docs/reference" || { echo 'error: meh-docs/reference is out of date' >&2; exit 1; }
-	(cd "$docs" && ruby "$docs/scripts/check-links.rb" >/dev/null)
+	(cd "$docs" && "$builder" script --stdlib "$root/stdlib" "$docs/scripts/check-links.meh" >/dev/null)
 fi
 
 echo 'cross-smoke: all checks passed' >&2

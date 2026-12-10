@@ -19,7 +19,7 @@ printf '@mod mehc\n' > "$tmp/unit/extern.meh"
 sed -n '/^fn arm64CExtern(/,/^}/p' "$root/mehc/arm64/abi/arm64_c_extern.meh" >> "$tmp/unit/extern.meh"
 cp "$root/tests/toolchain/fixtures/arm64_cancellation_arity_unit.meh" "$tmp/unit/main.meh"
 printf 'cancellation arity bounds ok\n' > "$tmp/expected"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 for backend in '' llvm; do
 	if ! MEH_BACKEND="$backend" MEH_CACHE_DIR="$tmp/cache" "$timeout_bin" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$tmp/probe" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log"; exit 1; fi
 	"$timeout_bin" -k 5 15 "$tmp/probe" > "$tmp/actual"

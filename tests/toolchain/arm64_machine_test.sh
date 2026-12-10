@@ -12,7 +12,7 @@ trap cleanup EXIT
 mkdir "$tmp/unit"
 cp "$root/mehc/arm64/machine/arm64_machine.meh" "$root/mehc/arm64/lowering/statements/arm64_code.meh" "$root/tests/toolchain/fixtures/arm64_machine_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_cfg_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_colour_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_rewrite_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_frames_reference.meh" "$root/tests/toolchain/fixtures/arm64_machine_unit.meh" "$tmp/unit/"
 timeout_bin=$(command -v gtimeout || command -v timeout)
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 if ! MEH_CACHE_DIR="$tmp/cache" "$timeout_bin" -k 5 180 "$compiler" build "$tmp/unit" \
 	--stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \
 	-o "$tmp/machine" --force > "$tmp/machine.build.log" 2>&1; then

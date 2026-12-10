@@ -23,7 +23,7 @@ cp "$root/tests/toolchain/fixtures/type_visibility_unit.meh" "$tmp/unit/main.meh
 sed 's/@mod compiler/@mod main/' "$root/mehc/compiler/function_type_parts.meh" > "$tmp/unit/functions.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout)
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --linker=mld -o "$tmp/check" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log" >&2; exit 1; }
 MEH_LEAK=1 "$limit" -k 2 15 "$tmp/check" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; exit 1; }
 cat "$tmp/run.log"

@@ -14,7 +14,7 @@ sed '/^@inc compiler$/d; /^fn capturedBuildSourcePaths(/,$d' "$root/mehc/build/c
 cp "$root/mehc/build/cache/build_hash.meh" "$tmp/unit/hash.meh"
 cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
 { printf '@mod mehc\n'; sed -n '/^fn cacheRecordHex(/,/^}/p' "$root/mehc/build/cache/build_cache_record.meh"; sed -n '/^fn cacheField(/,/^}/p' "$root/mehc/build/cache/build_cache.meh"; sed -n '/^fn SortStrings(/,/^}/p' "$root/mehc/compiler/a_types.meh"; } > "$tmp/unit/validation.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

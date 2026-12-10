@@ -23,7 +23,7 @@ sed 's/@inc compiler/@inc syntax/' "$(compiler_fixture_source "$source_root" bui
 sed 's/^@mod compiler$/@mod mehc/' "$source_root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
 { printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$(compiler_fixture_source "$source_root" build/cache/build_cache_inputs.meh)"; sed -n '/^fn cacheRecordHex(/,/^}/p' "$(compiler_fixture_source "$source_root" build/cache/build_cache_record.meh)"; } > "$tmp/unit/cache_key.meh"
 { printf '@mod mehc\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$(compiler_fixture_source "$source_root" tooling/toolchain/native_tools.meh)"; } > "$tmp/unit/executable.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="${MEH_CACHE_IDENTITY_CACHE:-$tmp/cache}"

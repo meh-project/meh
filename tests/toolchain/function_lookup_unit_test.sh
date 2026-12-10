@@ -22,6 +22,6 @@ sed -n '/^[[:space:]]fn emissionItems(/,/^[[:space:]]}/p' "$root/mehc/compiler/b
 printf '}\n' >> "$tmp/unit/producer.meh"
 sed -n '/^fn strIndexOf(/,/^}/p' "$root/mehc/compiler/a_types.meh" >> "$tmp/unit/producer.meh"
 sed -n '/^fn IntrinsicCallName(/,/^}/p' "$root/mehc/compiler/intrinsics_lookup.meh" >> "$tmp/unit/producer.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 if ! MEH_CACHE_DIR="$tmp/cache" "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 "$tmp/test"

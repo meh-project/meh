@@ -24,7 +24,7 @@ for value in 11 22; do
 	/usr/bin/as -arch arm64 -mmacosx-version-min=15.0 "$tmp/provider-$value.s" -o "$tmp/provider-$value.o"
 	/usr/bin/ld -dylib -arch arm64 -platform_version macos 15.0 15.0 -syslibroot "$sdk" -lSystem "$tmp/provider-$value.o" -o "$tmp/provider-$value.dylib"
 done
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" "$0" "$tmp/provider-11.dylib" "$tmp/provider-22.dylib" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

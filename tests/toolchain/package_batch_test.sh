@@ -74,7 +74,7 @@ sed -e 's/@mod mehc/@mod packageproof/' -e 's/renameError = os.Rename(/renameErr
 [ -n "$cache" ] || cache="$tmp/cache"
 limit=$(command -v gtimeout || command -v timeout || true)
 [ -n "$limit" ] || { echo 'timeout command required' >&2; exit 1; }
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/source.sha256"
 shasum -a 256 "$compiler" >> "$tmp/source.sha256"
 unset MEH_LEAK

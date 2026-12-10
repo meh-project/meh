@@ -84,7 +84,7 @@ for backend in ${MEH_TOOL_EXECUTION_BACKENDS:-native llvm}; do
 	mkfifo "$work/$backend/fifo"
 	ruby -e 'File.open(ARGV[0], "wb") { |f| f.truncate(1073741825) }' "$work/$backend/oversized"
 done
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$work/unit"
 find "$work/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$work/frozen.sha256"
 find "$work/reference" -type f -exec shasum -a 256 {} + >> "$work/frozen.sha256"
 for backend in ${MEH_TOOL_EXECUTION_BACKENDS:-native llvm}; do

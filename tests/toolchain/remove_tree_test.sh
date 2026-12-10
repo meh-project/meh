@@ -31,7 +31,7 @@ unset MEH_LEAK
 for backend in ${MEH_REMOVE_TREE_BACKENDS:-native llvm}; do
 	selection=; linker=--linker=mld
 	if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 	if ! MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" "$limit" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --strip never $linker -o "$tmp/check" > "$tmp/$backend.build.log" 2>&1; then
 		cat "$tmp/$backend.build.log" >&2; exit 1
 	fi

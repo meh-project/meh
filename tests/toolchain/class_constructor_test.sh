@@ -23,7 +23,7 @@ cp "$root/tests/toolchain/fixtures/arm64_class_lookup_unit.meh" "$tmp/lookup/mai
 	done
 	sed '/^@mod /d; /^@inc /d' "$root/mehc/arm64/lowering/statements/arm64_declared_names.meh"
 } > "$tmp/lookup/helper.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/lookup"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/lookup"
 for backend in '' llvm; do
 	MEH_BACKEND=$backend MEH_CACHE_DIR="$tmp/lookup-cache" "$timeout" -k 5 180 "$compiler" build \
 		"$tmp/lookup" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib \

@@ -16,7 +16,7 @@ for method in bridgeScalarC bridgeFieldType bridgeStorageType bridgePlainStructU
 	sed -n "/^\tfn $method(/,/^\t}/p" "$tmp/bridge-source.meh" >> "$tmp/unit/actual.meh"
 done
 printf '}\n' >> "$tmp/unit/actual.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" "$tmp/bridge-source.meh" >> "$tmp/frozen.sha256"
 if ! MEH_CACHE_DIR="$tmp/cache" "$timeout" -k 5 120 "$compiler" build "$tmp/unit/main.meh" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi

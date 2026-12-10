@@ -34,7 +34,7 @@ sed 's/^fn readBuildCacheRecord(/fn actualReadBuildCacheRecord(/' "$root/mehc/bu
 sed -e 's/^@mod compiler$/@mod mehc/' -e 's/os.Readfile(/proofReadfile(/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/inputs.meh"
 { printf '@mod mehc\n@inc crypto\n'; sed -n '/^fn cacheCapturedKey(/,/^}/p; /^fn cacheCapturedInputFields(/,/^}/p' "$root/mehc/build/cache/build_cache_inputs.meh"; } > "$tmp/unit/key.meh"
 sh "$root/tests/toolchain/cache_publication_fixture.sh" "$root" "$tmp/unit" ordinary
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/source.sha256"
 shasum -a 256 "$compiler" >> "$tmp/source.sha256"
 [ -n "$cache" ] || cache="$tmp/cache"

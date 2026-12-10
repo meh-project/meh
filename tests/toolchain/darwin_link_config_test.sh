@@ -20,7 +20,7 @@ if [ -f "$(compiler_fixture_source "$source_root" platform/host/build_digest_lin
 sed -n '/^fn isAppleTarget(/,/^}/p; /^fn listContains(/,/^}/p; /^fn canonicalPath(/,/^}/p' "$(compiler_fixture_source "$source_root" build/driver/build_tools.meh)" >> "$tmp/unit/helpers.meh"
 # splitColon uses the compiler's existing path separator constant.
 printf '@mod mehc\nconst mehPathColon:uint64 = 58\n' > "$tmp/unit/constants.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

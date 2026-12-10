@@ -5,6 +5,7 @@ set -eu
 case $1 in
 --version) echo 'mehc dev'; exit ;;
 clean) exit ;;
+script) printf '{"files":0,"issues":[]}\n'; exit ;;
 tool)
 	case $3 in
 	toolchain.freebsd-*) base=$MEH_PLUGIN_DIR/$3@15.1/usr; mkdir -p "$base/lib" "$base/include"; touch "$base/lib/crt1.o" "$base/include/stdio.h" ;;

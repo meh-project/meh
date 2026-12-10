@@ -1,0 +1,268 @@
+@inc os
+@inc strings
+@inc json
+
+fn failAssert(msg:string) int
+{
+	os.WriteStr(os.StderrFd(), "memory_trace_assert: " + msg + "\n")
+	ret 1
+}
+
+fn loadJson(path:string) json.JsonValue, string
+{
+	text, err = os.Readfile(path)
+	if err != nil
+	{
+		ret json.NewNull(), "failed to read " + path + ": " + err.str()
+	}
+	val, perr = json.Parse(text)
+	if perr != nil
+	{
+		ret json.NewNull(), "failed to parse " + path + ": " + perr.str()
+	}
+	ret val, ""
+}
+
+fn framesContain(frames:json.JsonValue, needle:string) bool
+{
+	n = frames.Len()
+	for i = 0; i < n; i += 1
+	{
+		if strings.Contains(frames.At(i).Str(), needle)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn main() int
+{
+	if len(argv) < 1
+	{
+		ret failAssert("work directory argument required")
+	}
+	work = argv[0]
+
+	normal, err1 = loadJson(os.PathJoin(work, "normal.json"))
+	if len(err1) > 0
+	{
+		ret failAssert(err1)
+	}
+	truncated, err2 = loadJson(os.PathJoin(work, "truncated.json"))
+	if len(err2) > 0
+	{
+		ret failAssert(err2)
+	}
+	overflow, err3 = loadJson(os.PathJoin(work, "overflow.json"))
+	if len(err3) > 0
+	{
+		ret failAssert(err3)
+	}
+
+	if !normal.Get("complete").Bool()
+	{
+		ret failAssert("Complete trace marked incomplete")
+	}
+	if normal.Get("invalid_reference_transitions").Len() != 0
+	{
+		ret failAssert("Bad ARC transition")
+	}
+
+	counts = normal.Get("counts")
+	required = ["allocation", "free", "retain", "release", "copy", "allocator_reuse", "object_kind", "destructor_begin", "destructor_end"]
+	for name = required
+	{
+		v = counts.Get(name)
+		if !v.IsNumber() or v.Num() <= 0
+		{
+			ret failAssert("Missing " + name)
+		}
+	}
+	if counts.Get("destructor_begin").Num() != counts.Get("destructor_end").Num()
+	{
+		ret failAssert("Destructor pair mismatch")
+	}
+
+	events = normal.Get("events")
+	eventCount = events.Len()
+
+	seenObjectIds = new(map[int64]bool)
+	addressCounts = new(map[int64]int64)
+	hasAddressReuse = false
+	coroutines = new(map[int64]bool)
+	prevTime = int64(-1)
+	hasTraceWorker = false
+	scalarStoreCount = int64(0)
+	scalarStoreRetained = false
+	foundRetain = false
+	retainFieldsOk = false
+	foundCopy = false
+	copyFieldsOk = false
+
+	backend, _ = os.Getenv("MEH_BACKEND")
+	checkScalarStore = backend != "llvm"
+
+	for i = 0; i < eventCount; i += 1
+	{
+		ev = events.At(i)
+		evName = ev.Get("event").Str()
+		worker = int64(ev.Get("worker_thread").Num())
+		if worker <= 0
+		{
+			ret failAssert("Missing thread context")
+		}
+		t = int64(ev.Get("time_ns").Num())
+		if prevTime >= 0 and t < prevTime
+		{
+			ret failAssert("Non-monotonic records")
+		}
+		prevTime = t
+
+		coroVal = ev.Get("coroutine_address")
+		if !coroVal.IsNull()
+		{
+			coroutines[int64(coroVal.Num())] = true
+		}
+
+		frames = ev.Get("frames")
+		if !hasTraceWorker and framesContain(frames, "traceWorker+")
+		{
+			hasTraceWorker = true
+		}
+		if checkScalarStore and framesContain(frames, "traceScalarStore+")
+		{
+			scalarStoreCount += 1
+			if evName == "retain"
+			{
+				scalarStoreRetained = true
+			}
+		}
+
+		if evName == "allocation"
+		{
+			oid = int64(ev.Get("object_id").Num())
+			_, dup = seenObjectIds[oid]
+			if dup
+			{
+				ret failAssert("Reused object identity")
+			}
+			seenObjectIds[oid] = true
+			addr = int64(ev.Get("address").Num())
+			prevAddrCount, _ = addressCounts[addr]
+			addressCounts[addr] = prevAddrCount + 1
+			if (prevAddrCount + 1) > 1
+			{
+				hasAddressReuse = true
+			}
+		}
+		else if evName == "retain" and !foundRetain
+		{
+			foundRetain = true
+			if ev.Get("refcount_before").Num() == ev.Get("detail").Num() and ev.Get("refcount_after").Num() == ev.Get("value").Num()
+			{
+				retainFieldsOk = true
+			}
+		}
+		else if evName == "copy" and !foundCopy
+		{
+			foundCopy = true
+			if ev.Get("source_address").Num() == ev.Get("address").Num() and ev.Get("destination_address").Num() == ev.Get("detail").Num() and ev.Get("copied_bytes").Num() == ev.Get("value").Num()
+			{
+				copyFieldsOk = true
+			}
+		}
+	}
+
+	if !hasAddressReuse
+	{
+		ret failAssert("Address reuse not exercised")
+	}
+	if len(coroutines) < 5
+	{
+		ret failAssert("Missing coroutine context")
+	}
+	if !hasTraceWorker
+	{
+		ret failAssert("Missing user call-site attribution")
+	}
+	if checkScalarStore
+	{
+		if scalarStoreCount == 0
+		{
+			ret failAssert("Scalar store was not traced")
+		}
+		if scalarStoreRetained
+		{
+			ret failAssert("Scalar store retained its list during pure conversion")
+		}
+	}
+	if normal.Get("copied_bytes").Num() < 12
+	{
+		ret failAssert("Missing copy accounting")
+	}
+	if !foundRetain or !retainFieldsOk
+	{
+		ret failAssert("Missing named reference fields")
+	}
+	if !foundCopy or !copyFieldsOk
+	{
+		ret failAssert("Missing named copy fields")
+	}
+	if normal.Get("peak_live_requested_bytes").Num() < normal.Get("live_requested_bytes_at_stop").Num()
+	{
+		ret failAssert("Invalid live/peak accounting")
+	}
+
+	lifetimes = normal.Get("longest_completed_lifetimes")
+	hasLifetime = false
+	for i = 0; i < lifetimes.Len(); i += 1
+	{
+		if lifetimes.At(i).Get("lifetime_ns").Num() > 0
+		{
+			hasLifetime = true
+			break
+		}
+	}
+	if !hasLifetime
+	{
+		ret failAssert("Missing lifetime tracking")
+	}
+
+	if truncated.Get("complete").Bool() or int64(truncated.Get("retained_events").Num()) != 8 or int64(truncated.Get("dropped_events").Num()) <= 0
+	{
+		ret failAssert("Truncation not reported")
+	}
+
+	if overflow.Get("complete").Bool() or int64(overflow.Get("registry_overflows").Num()) <= 0
+	{
+		ret failAssert("Registry overflow not reported")
+	}
+
+	overflowEvents = overflow.Get("events")
+	hasUntrackedAlloc = false
+	for i = 0; i < overflowEvents.Len(); i += 1
+	{
+		ev = overflowEvents.At(i)
+		if ev.Get("event").Str() == "allocation" and int64(ev.Get("object_id").Num()) == 0
+		{
+			hasUntrackedAlloc = true
+			break
+		}
+	}
+	if !hasUntrackedAlloc
+	{
+		ret failAssert("Untracked allocations need ID zero")
+	}
+
+	overflowLive = overflow.Get("largest_live_allocations_in_capture")
+	for i = 0; i < overflowLive.Len(); i += 1
+	{
+		if int64(overflowLive.At(i).Get("id").Num()) == 0
+		{
+			ret failAssert("Untracked allocation claimed as live")
+		}
+	}
+
+	ret 0
+}

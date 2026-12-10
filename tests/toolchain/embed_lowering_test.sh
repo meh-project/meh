@@ -19,7 +19,7 @@ cp "$source_root/mehc/compiler/irgen_embed.meh" "$tmp/unit/irgen_embed.meh"
 for backend in native llvm; do
 	selection=; linker=--linker=mld
 	if [ "$backend" = llvm ]; then selection=llvm; linker=; fi
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 	if ! MEH_LEAK=0 MEH_BACKEND="$selection" MEH_CACHE_DIR="$cache" "$timeout" -k 5 90 "$compiler" build "$tmp/unit" --stdlib "$stdlib" --runtime full --static-runtime --static-stdlib $linker --force -o "$tmp/test" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 	if [ "$backend" = native ] && grep -Fq 'generating LLVM IR' "$tmp/build.log"; then cat "$tmp/build.log" >&2; exit 1; fi
 	if ! MEH_LEAK=1 "$timeout" -k 2 15 "$tmp/test" "$tmp/data" > "$tmp/run.log" 2>&1; then cat "$tmp/run.log" >&2; exit 1; fi

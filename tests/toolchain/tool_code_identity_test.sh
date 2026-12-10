@@ -31,7 +31,7 @@ for file in /usr/bin/touch "$linker" "$compiler"; do
 	[ -n "$hash" ]
 	printf '%s\tcontains\t%s\n' "$name" "$hash" >> "$work/data/cases.tsv"
 done
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$work/unit"
 find "$work/unit" "$work/data" "$stdlib" -type f -exec shasum -a 256 {} + > "$work/frozen.sha256"
 shasum -a 256 "$compiler" >> "$work/frozen.sha256"
 [ -n "$cache" ] || cache="$work/cache"

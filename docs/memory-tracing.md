@@ -10,9 +10,9 @@ Build an instrumented programme and keep its exact unstripped executable:
 mehc build program.meh --runtime full --static-runtime --static-stdlib \
   --profile-symbols --strip never -o program
 MEH_MEMORY_TRACE_OUTPUT=program.memtrace ./program
-ruby scripts/memory-trace.rb program.memtrace ./program
-ruby scripts/memory-trace.rb --json --site MyFunction program.memtrace ./program
-ruby scripts/memory-trace.rb --events program.memtrace ./program > events.json
+mehc script scripts/memory-trace.meh program.memtrace ./program
+mehc script scripts/memory-trace.meh --json --site MyFunction program.memtrace ./program
+mehc script scripts/memory-trace.meh --events program.memtrace ./program > events.json
 ```
 
 When testing a checkout, pass `--stdlib /path/to/checkout/stdlib`. Recording
@@ -20,7 +20,7 @@ needs an explicitly full runtime. Ordinary automatic-runtime and focused leak
 builds cannot activate tracing through environment variables; their binaries
 omit trace helpers, state and environment controls.
 
-The decoder needs Ruby and `nm`. Static runtime/stdlib linkage puts return PCs
+The decoder runs under `mehc script` and needs `nm`. Static runtime/stdlib linkage puts return PCs
 in one image; the decoder uses a known runtime callback address to remove ASLR.
 Use the exact executable from the capture. The trace does not authenticate its
 binary. Attribution is function plus instruction offset, with up to eight

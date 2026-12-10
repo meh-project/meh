@@ -31,7 +31,7 @@ RUBY
 sed 's/^@mod compiler$/@mod mehc/' "$root/mehc/compiler/source_inputs.meh" > "$tmp/unit/source_inputs.meh"
 sed -n '/^fn checkoutBuildOptions(/,/^}/p' "$root/mehc/build/driver/build_mehk.meh" | sed -e 's/isCompilerProject/checkoutProject/g' -e 's/usesDirectDarwinLink/checkoutDirect/g' -e 's/os.Isdir/checkoutIsdir/g' -e 's/canonicalPath/checkoutCanonical/g' >> "$tmp/unit/options.meh"
 { printf '@mod mehc\n'; sed -n '/^const buildCache/p; /^class BuildCacheRecord$/,/^}/p' "$root/mehc/build/cache/build_cache_record.meh"; } > "$tmp/unit/cache_record.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="$tmp/cache"

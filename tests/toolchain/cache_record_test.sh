@@ -61,7 +61,7 @@ sets.each do |file, names|
 end
 RUBY
 sh "$root/tests/toolchain/cache_publication_fixture.sh" "$source_root" "$tmp/unit" faults
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 export MEH_CACHE_DIR="$tmp/cache"

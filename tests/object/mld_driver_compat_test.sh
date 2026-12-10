@@ -46,7 +46,7 @@ extract() {
 grep -q '^fn runLinkCmd(' "$tmp/unit/production.meh"
 grep -q '^fn runSelectedDarwinLink(' "$tmp/unit/production.meh"
 [ -n "$cache" ] || cache="$tmp/cache"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 export MEH_CACHE_DIR="$cache"
 unset MEH_LEAK
 limit=$(command -v gtimeout || command -v timeout || true)

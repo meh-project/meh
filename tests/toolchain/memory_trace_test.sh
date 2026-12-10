@@ -30,14 +30,14 @@ for backend in ${MEH_TRACE_BACKENDS:-native}; do
 		[ "$scenario" != overflow ] || objects=16
 		MEHPROCS=2 MEH_MEMORY_TRACE_OUTPUT="$work/$scenario.trace" MEH_MEMORY_TRACE_MAX_EVENTS="$capacity" MEH_MEMORY_TRACE_MAX_OBJECTS="$objects" "$timeout" -k 2 20 "$work/program" > "$work/stdout" 2> "$work/stderr" || fail 'trace run failed'
 		[ "$(cat "$work/stdout")" = 104 ] || fail 'tracing changed output'
-		ruby "$root/scripts/memory-trace.rb" --events "$work/$scenario.trace" "$work/program" > "$work/$scenario.json" || fail 'trace decoding failed'
+		"$compiler" script --stdlib "$stdlib" "$root/scripts/memory-trace.meh" --events "$work/$scenario.trace" "$work/program" > "$work/$scenario.json" || fail 'trace decoding failed'
 	done
-	ruby "$root/tests/toolchain/memory_trace_assert.rb" "$work" || fail 'trace assertions failed'
+	"$compiler" script --stdlib "$stdlib" "$root/tests/toolchain/memory_trace_assert.meh" "$work" || fail 'trace assertions failed'
 	"$timeout" -k 2 20 "$work/program" > "$work/stdout" 2> "$work/stderr" || fail 'full runtime without tracing failed'
 	[ "$(cat "$work/stdout")" = 104 ] && [ ! -s "$work/stderr" ] || fail 'disabled tracing changed output'
 	cp "$work/normal.trace" "$work/bad.trace"
 	printf x >> "$work/bad.trace"
-	if ruby "$root/scripts/memory-trace.rb" "$work/bad.trace" "$work/program" > "$work/stdout" 2> "$work/stderr"; then fail 'decoder accepted a malformed trace'; fi
+	if "$compiler" script --stdlib "$stdlib" "$root/scripts/memory-trace.meh" "$work/bad.trace" "$work/program" > "$work/stdout" 2> "$work/stderr"; then fail 'decoder accepted a malformed trace'; fi
 	MEH_BACKEND="$selection" "$timeout" -k 5 180 "$selected_compiler" build "$fixture" --stdlib "$stdlib" --static-runtime --static-stdlib --runtime auto --strip never -F -o "$work/ordinary" > "$work/build.log" 2>&1 || fail 'ordinary build failed'
 	MEH_MEMORY_TRACE_OUTPUT="$work/unexpected.trace" "$timeout" -k 2 20 "$work/ordinary" > "$work/stdout" 2> "$work/stderr" || fail 'ordinary run failed'
 	[ "$(cat "$work/stdout")" = 104 ] && [ ! -e "$work/unexpected.trace" ] || fail 'ordinary build activated tracing'

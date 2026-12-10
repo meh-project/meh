@@ -14,7 +14,7 @@ cp "$root/mehc/platform/host/build_digest_linux.meh" "$tmp/unit/digest.meh"
 cp "$root/tests/toolchain/fixtures/build_tool_inputs_unit.meh" "$tmp/unit/main.meh"
 { printf '@mod mehc\n@inc os\n@inc crypto\n@inc binary\n'; sed -n '/^fn executableContentHash(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; sed -n '/^fn moduleDigest(/,/^}/p' "$root/mehc/build/modules/module_dist.meh"; } > "$tmp/unit/content.meh"
 { printf '@mod mehc\n@inc os\n'; sed -n '/^fn executableIdentity(/,/^}/p' "$root/mehc/tooling/toolchain/native_tools.meh"; } > "$tmp/unit/identity.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 find "$tmp/unit" "$stdlib" -type f -exec shasum -a 256 {} + > "$tmp/frozen.sha256"
 shasum -a 256 "$compiler" >> "$tmp/frozen.sha256"
 limit=$(command -v gtimeout || command -v timeout)

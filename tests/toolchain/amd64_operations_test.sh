@@ -24,6 +24,6 @@ cp "$root/tests/toolchain/fixtures/amd64_preserved_homes_unit.meh" "$tmp/unit/"
  sed -n '/^[[:blank:]]fn abiSymbol(/,/^[[:blank:]]}/p' "$root/mehc/amd64/abi/amd64_scalar_module.meh"
  printf '}\n'
 } > "$tmp/unit/amd64_module_methods.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 if ! "$compiler" build "$tmp/unit" --stdlib "$stdlib" --static-runtime --static-stdlib -o "$tmp/check" > "$tmp/build.log" 2>&1; then cat "$tmp/build.log" >&2; exit 1; fi
 "$tmp/check"

@@ -13,7 +13,7 @@ sed -n '/^fn assemblyTextExportedSymbols(/,/^}/p' "$root/mehc/build/driver/build
 sed -n '/^fn renamedRuntimeSymbol(/,/^}/p' "$root/mehc/build/driver/build_native_inputs.meh" >> "$work/unit/helpers.meh"
 sed -n '/^fn nativeSourceKind(/,/^}/p' "$root/mehc/build/driver/build_tools.meh" >> "$work/unit/helpers.meh"
 cp "$root/tests/toolchain/fixtures/runtime_assembly_dependencies.meh" "$work/unit/main.meh"
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$work/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$work/unit"
 if ! MEH_CACHE_DIR="$work/cache" "$compiler" build "$work/unit" --stdlib "$stdlib" --static-runtime --static-stdlib --force -o "$work/check" > "$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi
 "$work/check"
 mkdir "$work/owned"

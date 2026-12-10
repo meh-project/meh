@@ -14,7 +14,7 @@ mkdir -p "$tmp/bin" "$tmp/meh/docs" "$tmp/meh/stdlib/runtime" "$tmp/meh/mehc" "$
 cp "$root/release" "$root/package" "$root/publish" "$tmp/meh/"
 cp -R "$root/scripts" "$tmp/meh/"
 cp "$root/../meh-docs/"{package,publish} "$tmp/meh-docs/"
-cp "$root/../meh-docs/scripts/check-links.rb" "$tmp/meh-docs/scripts/"
+cp "$root/../meh-docs/scripts/check-links.meh" "$tmp/meh-docs/scripts/"
 touch "$tmp/meh-docs/scripts/generate-reference.meh"
 for p in LICENSE README.md spec.md; do echo "fixture $p" > "$tmp/meh-docs/$p"; done
 for p in README.md getting-started.md installation.md; do echo "fixture $p" >"$tmp/meh/docs/$p"; done

@@ -17,7 +17,7 @@ stage = File.read("#{root}/mehc/build/publication/build_install_transaction.meh"
 abort "missing WindowsInstallStage" unless stage
 File.write(output, "@inc strings\n@inc os\n@inc json\n" + ([stage] + functions).join("\n\n") + "\n")
 RUBY
-ruby "$root/tests/toolchain/localise_compiler_fixture.rb" "$tmp/unit"
+"$compiler" script --stdlib "${stdlib:-$root/stdlib}" "$root/tests/toolchain/localise_compiler_fixture.meh" "$tmp/unit"
 "$compiler" build "$tmp/unit" --stdlib "$root/stdlib" --runtime full --static-runtime --static-stdlib -o "$tmp/test" > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 "$tmp/test" > "$tmp/run.log" 2>&1 || { cat "$tmp/run.log"; exit 1; }
 grep -Fxq 'INSTALL file: tool -> /opt/meh/bin/tool' "$tmp/run.log"
