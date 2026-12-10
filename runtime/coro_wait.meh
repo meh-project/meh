@@ -49,10 +49,37 @@ fn coroWorkerFlushPending()
 	coroWakeLockExit()
 }
 
+fn coroUsesWakeLock(coro:uint64) bool
+{
+	if coro == uint(0)
+	{
+		ret false
+	}
+	if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+	{
+		ret true
+	}
+	ret build.OS() == "linux" and build.Arch() == "x86_64" and coroCompactEnabled
+}
+
+fn coroWaitWakeCommit(coro:uint64)
+{
+	pendingAddress = coro + uint(CoroDescriptorWakePendingOffset)
+	for rawAtomicLoad32(pendingAddress) == 1
+	{
+		rawCpuRelax()
+	}
+}
+
 // The native worker holds the lifecycle lock while calling this policy. Native
 // keeps cancellation unlinking and diagnostics; Meh owns the normal park
 // transition and blocked-count update.
 fn coroWorkerPark(coro:uint64) int64
+{
+	ret coroWorkerParkWorker(meh_tls_worker_get(), coro)
+}
+
+fn coroWorkerParkWorker(worker:uint64, coro:uint64) int64
 {
 	// Before concurrent mode is published, only this coroutine can change
 	// the descriptor. Avoid the atomic transition protocol used for a racing
@@ -66,7 +93,7 @@ fn coroWorkerPark(coro:uint64) int64
 		if coroWakePendingGet(coro) != 0
 		{
 			coroStateSet(coro, CoroStateRunnable)
-			coroEnqueue(coro, true)
+			_ = coroEnqueueModeWorker(worker, coro, true, false)
 			ret 0
 		}
 		if build.OS() == "linux" and build.Arch() == "x86_64" and coroCompactEnabled
@@ -75,16 +102,57 @@ fn coroWorkerPark(coro:uint64) int64
 		}
 		coroStateSet(coro, CoroStateParked)
 		coroScopeParkLink(coro)
-		coroBlockedDelta(1)
+		coroBlockedDeltaWorker(worker, 1)
 		ret 1
 	}
-	if rawAtomicLoad32(coro + uint(CoroDescriptorStateOffset)) != CoroStateParking
+	stateAddress = coro + uint(CoroDescriptorStateOffset)
+	if rawAtomicLoad32(stateAddress) != CoroStateParking
 	{
 		ret 0
 	}
-	// Serialise the Parking→Parked publication with wake.  The waker uses
-	// this lock before changing the state, so it cannot observe a parked
-	// descriptor before its scoped-list links are visible.
+	if !coroUsesWakeLock(coro)
+	{
+		if (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) != 0
+		{
+			ret -1
+		}
+		if coroWakePendingGet(coro) != 0
+		{
+			coroWaitWakeCommit(coro)
+			_ = rawAtomicCAS32(stateAddress, CoroStateParking, CoroStateRunnable)
+			_ = coroEnqueueModeWorker(worker, coro, true, false)
+			ret 0
+		}
+		if rawAtomicCAS32(stateAddress, CoroStateParking, CoroStateParked) != CoroStateParking
+		{
+			ret 0
+		}
+		if coroWakePendingGet(coro) != 0
+		{
+			coroWaitWakeCommit(coro)
+			if rawAtomicCAS32(stateAddress, CoroStateParked, CoroStateRunnable) == CoroStateParked
+			{
+				_ = coroEnqueueModeWorker(worker, coro, true, false)
+				ret 0
+			}
+			// A racing waker won Parked -> Runnable and decremented blockedCount.
+			coroBlockedDeltaWorker(worker, 1)
+			ret 1
+		}
+		if (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) != 0
+		{
+			if rawAtomicCAS32(stateAddress, CoroStateParked, CoroStateRunnable) == CoroStateParked
+			{
+				ret -1
+			}
+			coroBlockedDeltaWorker(worker, 1)
+			ret 1
+		}
+		coroBlockedDeltaWorker(worker, 1)
+		ret 1
+	}
+	// Serialise the Parking→Parked publication with wake for scoped coroutines
+	// and Linux stack compaction.
 	coroWakeLockEnter()
 	if (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) != 0
 	{
@@ -93,12 +161,13 @@ fn coroWorkerPark(coro:uint64) int64
 	}
 	if coroWakePendingGet(coro) != 0
 	{
-		_ = rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset), CoroStateParking, CoroStateRunnable)
+		coroWaitWakeCommit(coro)
+		_ = rawAtomicCAS32(stateAddress, CoroStateParking, CoroStateRunnable)
 		coroWakeLockExit()
-		coroEnqueue(coro, true)
+		_ = coroEnqueueModeWorker(worker, coro, true, false)
 		ret 0
 	}
-	if rawAtomicCAS32(coro + uint(CoroDescriptorStateOffset), CoroStateParking, CoroStateParked) != CoroStateParking
+	if rawAtomicCAS32(stateAddress, CoroStateParking, CoroStateParked) != CoroStateParking
 	{
 		coroWakeLockExit()
 		ret 0
@@ -108,16 +177,14 @@ fn coroWorkerPark(coro:uint64) int64
 		coroCompactParked(coro)
 	}
 	coroScopeParkLink(coro)
-	coroBlockedDelta(1)
+	coroBlockedDeltaWorker(worker, 1)
 	coroWakeLockExit()
 	ret 1
 }
 
 // Native performs only the state transition; Meh owns the wake queue and
 // blocked-count policy while the lifecycle lock is held.
-// The caller holds the wake lock.  Keeping the state transition separate from
-// its bookkeeping lets close broadcast wake every waiter under one lock and
-// apply one pending-hint publication and blocked-count delta at the end.
+// The caller holds the wake lock when coroUsesWakeLock(coro) is true.
 fn coroTryWakeClaimLocked(coro:uint64) int64
 {
 	if coro == uint(0)
@@ -130,7 +197,7 @@ fn coroTryWakeClaimLocked(coro:uint64) int64
 		{
 			ret 0
 		}
-		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 1)
+		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 2)
 		coroStateSet(coro, CoroStateRunnable)
 		if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
 		{
@@ -139,7 +206,45 @@ fn coroTryWakeClaimLocked(coro:uint64) int64
 		ret 2
 	}
 	result = coroTryWakeState(coro)
-	if result == 2
+	if result == 2 and rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+	{
+		coroScopeParkUnlink(coro)
+	}
+	ret result
+}
+
+fn coroTryWakeBeginClaim(coro:uint64) bool
+{
+	if coro == uint(0)
+	{
+		ret false
+	}
+	if !coroCountsUseAtomic()
+	{
+		if coroStateGet(coro) != CoroStateParked or coroWakePendingGet(coro) != 0
+		{
+			ret false
+		}
+		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 1)
+		ret true
+	}
+	ret coroTryWakeBegin(coro)
+}
+
+fn coroTryWakeFinishClaim(coro:uint64) int64
+{
+	if !coroCountsUseAtomic()
+	{
+		rawStore32(coro + uint(CoroDescriptorWakePendingOffset), 0, 2)
+		coroStateSet(coro, CoroStateRunnable)
+		if rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
+		{
+			coroScopeParkUnlink(coro)
+		}
+		ret 2
+	}
+	result = coroTryWakeCommit(coro)
+	if result == 2 and rawLoadPtr(coro, CoroDescriptorScopeGroupOffset) != uint(0)
 	{
 		coroScopeParkUnlink(coro)
 	}
@@ -158,13 +263,20 @@ fn coroTryWakeLocked(coro:uint64) int64
 
 fn coroTryWake(coro:uint64) int64
 {
-	coroWakeLockEnter()
+	locked = coroUsesWakeLock(coro)
+	if locked
+	{
+		coroWakeLockEnter()
+	}
 	result = coroTryWakeClaimLocked(coro)
 	if result == 2
 	{
 		coroBlockedDelta(-1)
 	}
-	coroWakeLockExit()
+	if locked
+	{
+		coroWakeLockExit()
+	}
 	if result == 2
 	{
 		_ = coroEnqueue(coro, true)
@@ -261,7 +373,7 @@ fn coroPollingYield() bool
 		ret false
 	}
 	_ = coroPreparePark(coro, rawLoad64(coro, CoroDescriptorMetaIDOffset), 0, 0, 0, 0, 0)
-	rawStore32(coro, CoroDescriptorWakePendingOffset, 1)
+	rawStore32(coro, CoroDescriptorWakePendingOffset, 2)
 	meh_coro_park_context(coro)
 	ret true
 }

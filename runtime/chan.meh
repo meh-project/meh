@@ -105,7 +105,7 @@ fn chanUnlock(c:uint64)
 	{
 		ret
 	}
-	_ = rawAtomicCAS32(c + uint(ChanLockOffset), 1, 0)
+	rawAtomicStore32(c + uint(ChanLockOffset), 0)
 }
 
 fn chanNew(elementSize:int64, capacity:int64) chan
@@ -144,7 +144,172 @@ fn chanNew(elementSize:int64, capacity:int64) chan
 // the coroutine parks on the senders list and re-checks when woken.
 fn chanSend(c:uint64, value:uint64)
 {
+	if false
+	{
+		chanSend64(0, 0)
+		_ = chanRecv64(0)
+	}
 	chanSendOwned(c, value, 0)
+}
+
+// chanSend64 sends an 8-byte scalar directly by value, avoiding per-operation
+// transfer-slot acquisition/release and TLS lookups on the non-blocking path.
+fn chanSend64(c:uint64, val:uint64)
+{
+	if c == uint(0)
+	{
+		ret
+	}
+	for
+	{
+		chanLock(c)
+		if rawLoad32(c, 40) != 0
+		{
+			chanUnlock(c)
+			ret
+		}
+		if rawLoadPtr(c, ChanRecvHeadOffset) != uint(0) and chanDirectReceive64(c, val)
+		{
+			chanUnlock(c)
+			ret
+		}
+		cap = rawLoad64(c, 8)
+		count = rawLoad64(c, 16)
+		if cap > 0 and count < cap
+		{
+			tail = rawLoad64(c, 32)
+			dest = rawLoadPtr(c, 56) + uint(tail * 8)
+			tail += 1
+			if tail == cap
+			{
+				tail = 0
+			}
+			rawStore64(c, 32, tail)
+			rawStore64(c, 16, count + 1)
+			rawStore64(dest, 0, val)
+			if runtimeDiagnosticsEnabled and chanStatsEnabled
+			{
+				chanStatsAdd(0)
+			}
+			chanUnlock(c)
+			ret
+		}
+		if runtimeDiagnosticsEnabled and chanStatsEnabled
+		{
+			chanStatsAdd(2)
+		}
+		coro = meh_tls_coro_get()
+		slot = coro + uint(CoroDescriptorChannelTransferOffset)
+		rawStore64(slot, 0, val)
+		node = chanWaitPush(c, true, slot, coro)
+		coroParkChannel(coro, 1, c, 0, 0, node)
+		if (chanNodeFlags(node) & ChanNodeDirectFlag) != 0
+		{
+			ret
+		}
+		chanLock(c)
+		chanRemoveNode(c, ChanSendHeadOffset, node)
+		chanUnlock(c)
+	}
+}
+
+// chanRecv64 receives an 8-byte scalar directly by value, avoiding transfer
+// slot acquisition/release on every operation.
+fn chanRecv64(c:uint64) int64
+{
+	if c == uint(0)
+	{
+		ret 0
+	}
+	for
+	{
+		chanLock(c)
+		count = rawLoad64(c, 16)
+		cap = rawLoad64(c, 8)
+		if count > 0
+		{
+			src = uint(0)
+			if cap > 0
+			{
+				head = rawLoad64(c, 24)
+				src = rawLoadPtr(c, 56) + uint(head * 8)
+				head += 1
+				if head == cap
+				{
+					head = 0
+				}
+				rawStore64(c, 24, head)
+				rawStore64(c, 16, count - 1)
+			}
+			else
+			{
+				src = rawLoadPtr(c, 48)
+				rawStore64(c, 16, 0)
+			}
+			val = rawLoad64(src, 0)
+			if rawLoadPtr(c, ChanSendHeadOffset) != uint(0) or (runtimeDiagnosticsEnabled and chanStatsEnabled)
+			{
+				if !chanDirectSend(c, 0, true)
+				{
+					chanWake(c, 0)
+				}
+			}
+			if runtimeDiagnosticsEnabled and chanStatsEnabled
+			{
+				if cap > 0
+				{
+					chanStatsAdd(3)
+				}
+				else
+				{
+					chanStatsAdd(4)
+				}
+			}
+			chanUnlock(c)
+			ret val
+		}
+		if rawLoad32(c, 40) != 0
+		{
+			chanUnlock(c)
+			ret 0
+		}
+		hasSenders = rawLoadPtr(c, ChanSendHeadOffset) != uint(0)
+		if hasSenders or (runtimeDiagnosticsEnabled and chanStatsEnabled)
+		{
+			coro = meh_tls_coro_get()
+			slot = coro + uint(CoroDescriptorChannelTransferOffset)
+			if chanDirectSend(c, slot, false)
+			{
+				val = rawLoad64(slot, 0)
+				chanUnlock(c)
+				ret val
+			}
+		}
+		if runtimeDiagnosticsEnabled and chanStatsEnabled
+		{
+			chanStatsAdd(5)
+		}
+		coro = meh_tls_coro_get()
+		slot = coro + uint(CoroDescriptorChannelTransferOffset)
+		node = chanWaitPush(c, false, slot, coro)
+		if hasSenders
+		{
+			chanWake(c, 0)
+		}
+		coroParkChannel(coro, 2, c, 0, 0, node)
+		flags = chanNodeFlags(node)
+		if (flags & ChanNodeDirectFlag) != 0
+		{
+			ret rawLoad64(slot, 0)
+		}
+		if (flags & ChanNodeRemovedFlag) != 0
+		{
+			continue
+		}
+		chanLock(c)
+		chanRemoveNode(c, ChanRecvHeadOffset, node)
+		chanUnlock(c)
+	}
 }
 
 // chanSendOwned releases a moved payload if close wins before the send is
@@ -173,14 +338,17 @@ fn chanSendOwned(c:uint64, value:uint64, release:uint64)
 			if release != uint(0)
 			{
 				rawCallFn(release, value)
+				coroChannelPayloadDone(value)
 			}
-			coroChannelPayloadDone(value)
 			ret
 		}
 		if rawLoadPtr(c, ChanRecvHeadOffset) != uint(0) and chanDirectReceive(c, value)
 		{
 			chanUnlock(c)
-			coroChannelPayloadDone(value)
+			if release != uint(0)
+			{
+				coroChannelPayloadDone(value)
+			}
 			ret
 		}
 		cap = rawLoad64(c, 8)
@@ -210,13 +378,19 @@ fn chanSendOwned(c:uint64, value:uint64, release:uint64)
 			{
 				chanBytes(dest, value, es)
 			}
-			raceRelease(dest)
+			if coroRaceEnabled
+			{
+				raceRelease(dest)
+			}
 			if runtimeDiagnosticsEnabled and chanStatsEnabled
 			{
 				chanStatsAdd(0)
 			}
 			chanUnlock(c)
-			coroChannelPayloadDone(value)
+			if release != uint(0)
+			{
+				coroChannelPayloadDone(value)
+			}
 			ret
 		}
 		if runtimeDiagnosticsEnabled and chanStatsEnabled
@@ -224,12 +398,18 @@ fn chanSendOwned(c:uint64, value:uint64, release:uint64)
 			chanStatsAdd(2)
 		}
 		coro = meh_tls_coro_get()
-		raceRelease(coro + uint(CoroDescriptorRaceFiberOffset))
+		if coroRaceEnabled
+		{
+			raceRelease(coro + uint(CoroDescriptorRaceFiberOffset))
+		}
 		node = chanWaitPush(c, true, value, coro)
 		coroParkChannel(coro, 1, c, 0, 0, node)
 		if (chanNodeFlags(node) & ChanNodeDirectFlag) != 0
 		{
-			coroChannelPayloadDone(value)
+			if release != uint(0)
+			{
+				coroChannelPayloadDone(value)
+			}
 			ret
 		}
 		chanLock(c)
@@ -284,7 +464,10 @@ fn chanRecv(c:uint64, dest:uint64) bool
 				src = rawLoadPtr(c, 48)
 				rawStore64(c, 16, 0)
 			}
-			raceAcquire(src)
+			if coroRaceEnabled
+			{
+				raceAcquire(src)
+			}
 			if es == 8
 			{
 				rawStore64(dest, 0, rawLoad64(src, 0))
@@ -345,7 +528,10 @@ fn chanRecv(c:uint64, dest:uint64) bool
 		flags = chanNodeFlags(node)
 		if (flags & ChanNodeDirectFlag) != 0
 		{
-			raceAcquire(coro + uint(CoroDescriptorRaceFiberOffset))
+			if coroRaceEnabled
+			{
+				raceAcquire(coro + uint(CoroDescriptorRaceFiberOffset))
+			}
 			ret true
 		}
 		if (flags & ChanNodeRemovedFlag) != 0

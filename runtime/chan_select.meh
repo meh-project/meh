@@ -87,9 +87,12 @@ fn chanSelectCommitNode(c:uint64, node:uint64, src:uint64, dest:uint64, bufferTa
 	{
 		ret false
 	}
-	coroWakeLockEnter()
-	result = coroTryWakeClaimLocked(coro)
-	if result == 0
+	locked = coroUsesWakeLock(coro)
+	if locked
+	{
+		coroWakeLockEnter()
+	}
+	if !coroTryWakeBeginClaim(coro)
 	{
 		offset = ChanRecvHeadOffset
 		if rawLoad64(casePtr, 8) != 0
@@ -97,12 +100,15 @@ fn chanSelectCommitNode(c:uint64, node:uint64, src:uint64, dest:uint64, bufferTa
 			offset = ChanSendHeadOffset
 		}
 		chanRemoveNode(c, offset, node)
-		coroWakeLockExit()
+		if locked
+		{
+			coroWakeLockExit()
+		}
 		ret false
 	}
 	es = rawLoad64(c, 0)
 	isSend = rawLoad64(casePtr, 8) != 0
-	if isSend
+	if coroRaceEnabled and isSend
 	{
 		raceAcquire(coro + uint(CoroDescriptorRaceFiberOffset))
 	}
@@ -114,7 +120,7 @@ fn chanSelectCommitNode(c:uint64, node:uint64, src:uint64, dest:uint64, bufferTa
 	{
 		chanBytes(dest, src, es)
 	}
-	if !isSend
+	if coroRaceEnabled and !isSend
 	{
 		raceRelease(coro + uint(CoroDescriptorRaceFiberOffset))
 	}
@@ -136,20 +142,26 @@ fn chanSelectCommitNode(c:uint64, node:uint64, src:uint64, dest:uint64, bufferTa
 		offset = ChanSendHeadOffset
 	}
 	chanRemoveNode(c, offset, node)
+	result = coroTryWakeFinishClaim(coro)
 	if runtimeDiagnosticsEnabled and chanStatsEnabled
 	{
 		chanStatsAdd(8)
 		chanStatsAdd(19)
 		chanStatsAdd(ChanStatsSelectDirectCommits)
 	}
+	wakeWorker:uint64 = 0
 	if result == 2
 	{
-		coroBlockedDelta(-1)
+		wakeWorker = meh_tls_worker_get()
+		coroBlockedDeltaWorker(wakeWorker, -1)
 	}
-	coroWakeLockExit()
+	if locked
+	{
+		coroWakeLockExit()
+	}
 	if result == 2
 	{
-		_ = coroEnqueue(coro, true)
+		_ = coroEnqueueModeWorker(wakeWorker, coro, true, false)
 	}
 	if runtimeDiagnosticsEnabled and coroTraceEnabled != 0 and coroTraceSelected(coro)
 	{
@@ -550,6 +562,52 @@ fn chanDeadlockReady(kind:int64, c:uint64, cases:uint64, n:int64) bool
 	ret ready
 }
 
+fn chanSelectFastReadyHint(casePtr:uint64) bool
+{
+	c = rawLoadPtr(casePtr, 0)
+	if c == uint(0)
+	{
+		ret false
+	}
+	cap = rawLoad64(c, 8)
+	if cap <= 0
+	{
+		ret false
+	}
+	isSend = rawLoad64(casePtr, 8) != 0
+	if isSend
+	{
+		ret rawAtomicLoad32(c + 40) == 0 and rawAtomicLoad64(c + 16) < cap
+	}
+	ret rawAtomicLoad64(c + 16) > 0
+}
+
+fn chanSelectCleanupTwoWinner(cases:uint64, second:uint64, winner:int64)
+{
+	coro = rawLoadPtr(second, 0)
+	first = coro + uint(CoroDescriptorWaiterSlotOffset)
+	otherIndex = 1 - (winner - 1)
+	otherCase = cases + uint(otherIndex * 32)
+	otherChannel = rawLoadPtr(otherCase, 0)
+	otherNode = second
+	if otherIndex == 0
+	{
+		otherNode = first
+	}
+	if otherChannel != uint(0) and (chanNodeFlags(otherNode) & ChanNodeRemovedFlag) == 0
+	{
+		otherOffset = ChanRecvHeadOffset
+		if rawLoad64(otherCase, 8) != 0
+		{
+			otherOffset = ChanSendHeadOffset
+		}
+		chanLock(otherChannel)
+		chanRemoveNode(otherChannel, otherOffset, otherNode)
+		chanUnlock(otherChannel)
+	}
+	chanSelectNodeRelease(second)
+}
+
 // chanSelect owns readiness, fairness, buffer transfer and waiter
 // registration in Meh. The native helper only parks and wakes opaque
 // coroutine state.
@@ -564,6 +622,37 @@ fn chanSelectTwo(cases:uint64, hasDefault:bool) int64
 	{
 		chanStatsAdd(9)
 		chanStatsAdd(20)
+	}
+	if !coroRaceEnabled and !(runtimeDiagnosticsEnabled and chanStatsEnabled)
+	{
+		hint0 = chanSelectFastReadyHint(cases)
+		hint1 = chanSelectFastReadyHint(cases + 32)
+		if hint0 or hint1
+		{
+			pick:int64 = 0
+			if hint0 and hint1
+			{
+				pick = int(selectCounter & 1)
+			}
+			else if hint1
+			{
+				pick = 1
+			}
+			casePtr = cases + uint(pick * 32)
+			c = rawLoadPtr(casePtr, 0)
+			chanLock(c)
+			if selectCaseReady(casePtr) and chanSelectTryPerform(casePtr)
+			{
+				selectCounter = selectCounter + 1
+				chanUnlock(c)
+				if runtimeDiagnosticsEnabled
+				{
+					chanStatsTiming(started)
+				}
+				ret pick
+			}
+			chanUnlock(c)
+		}
 	}
 	coro = meh_tls_coro_get()
 	order = chanSelectPairOrder(cases)
@@ -636,11 +725,9 @@ fn chanSelectTwo(cases:uint64, hasDefault:bool) int64
 			coroParkChannels(coro, 3, 0, cases, 2, state)
 			winner = int(rawLoad64(coro, CoroDescriptorParkObjectOffset))
 			chanSelectRaceAcquire(cases, winner, coro)
-			chanSelectLockPair(cases, order)
-			chanSelectCleanupTwo(cases, state, order)
-			chanSelectUnlockPair(cases, order)
 			if winner > 0
 			{
+				chanSelectCleanupTwoWinner(cases, state, winner)
 				selectCounter = selectCounter + 1
 				if runtimeDiagnosticsEnabled
 				{
@@ -648,6 +735,9 @@ fn chanSelectTwo(cases:uint64, hasDefault:bool) int64
 				}
 				ret winner - 1
 			}
+			chanSelectLockPair(cases, order)
+			chanSelectCleanupTwo(cases, state, order)
+			chanSelectUnlockPair(cases, order)
 			break
 		}
 	}

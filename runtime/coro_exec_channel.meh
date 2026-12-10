@@ -1,7 +1,35 @@
 @mod runtime
 
+const CoroChannelPoolBufSize:uint64 = 256
+const CoroChannelPoolFlag:int64 = 2
+
 fn coroChannelAlloc(size:uint64) uint64
 {
+	if !coroRaceEnabled and size <= CoroChannelPoolBufSize
+	{
+		coro = meh_tls_coro_get()
+		if coro != uint(0)
+		{
+			worker = meh_tls_worker_get()
+			pool:uint64 = 0
+			if worker != uint(0)
+			{
+				pool = rawLoadPtr(worker, 8)
+			}
+			node = coroPoolChannelBufTake(pool)
+			if node == uint(0)
+			{
+				node = rawAlloc(32 + CoroChannelPoolBufSize)
+			}
+			address = node + 32
+			rawStorePtr(node, 0, rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset))
+			rawStore64(node, 8, address)
+			rawStorePtr(node, 16, 0)
+			rawStore64(node, 24, CoroChannelPoolFlag)
+			rawStorePtr(coro, CoroDescriptorChannelCleanupOffset, node)
+			ret address
+		}
+	}
 	address = rawAlloc(size)
 	coroChannelRegister(address, 0, true)
 	ret address
@@ -9,7 +37,41 @@ fn coroChannelAlloc(size:uint64) uint64
 
 fn coroChannelFree(address:uint64)
 {
-	coroChannelForget(address)
+	coro = meh_tls_coro_get()
+	if coro != uint(0)
+	{
+		link = coro + uint(CoroDescriptorChannelCleanupOffset)
+		for rawLoadPtr(link, 0) != uint(0)
+		{
+			node = rawLoadPtr(link, 0)
+			if rawLoadPtr(node, 8) == address
+			{
+				rawStorePtr(link, 0, rawLoadPtr(node, 0))
+				if rawLoad64(node, 24) == CoroChannelPoolFlag
+				{
+					if coroSecrecyMode != 0
+					{
+						coroSecrecyScrub(address, CoroChannelPoolBufSize)
+					}
+					worker = meh_tls_worker_get()
+					pool:uint64 = 0
+					if worker != uint(0)
+					{
+						pool = rawLoadPtr(worker, 8)
+					}
+					if !coroPoolChannelBufPut(pool, node)
+					{
+						rawFree(node)
+					}
+					ret
+				}
+				rawFree(node)
+				rawFree(address)
+				ret
+			}
+			link = node
+		}
+	}
 	rawFree(address)
 }
 
@@ -42,11 +104,19 @@ fn coroChannelCancel(coro:uint64)
 		{
 			rawCallFn(release, address)
 		}
-		if rawLoad64(node, 24) != 0
+		flags = rawLoad64(node, 24)
+		if flags == CoroChannelPoolFlag
 		{
-			rawFree(address)
+			rawFree(node)
 		}
-		rawFree(node)
+		else
+		{
+			if flags != 0
+			{
+				rawFree(address)
+			}
+			rawFree(node)
+		}
 		node = next
 	}
 }
@@ -149,15 +219,21 @@ fn coroChannelTransferAcquire() uint64
 // inline storage remains descriptor-owned until all waiters are removed.
 fn coroChannelTransferRelease(address:uint64)
 {
-	coroChannelForget(address)
 	coro = meh_tls_coro_get()
-	if coro != uint(0) and address == coro + uint(CoroDescriptorChannelTransferOffset)
+	if coro != uint(0)
 	{
-		if coroSecrecyMode != 0
+		if rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset) != uint(0)
 		{
-			coroSecrecyScrub(address, 16)
+			coroChannelForget(address)
 		}
-		ret
+		if address == coro + uint(CoroDescriptorChannelTransferOffset)
+		{
+			if coroSecrecyMode != 0
+			{
+				coroSecrecyScrub(address, 16)
+			}
+			ret
+		}
 	}
 	rawFree(address)
 }
@@ -245,38 +321,44 @@ fn coroDescriptorPrepare(coro:uint64, function:uint64, argument:uint64, count:in
 	}
 }
 
-fn coroTryWakeState(coro:uint64) int64
+fn coroTryWakeBegin(coro:uint64) bool
 {
 	if coro == uint(0)
 	{
-		ret 0
+		ret false
 	}
 	stateAddress = coro + uint(CoroDescriptorStateOffset)
 	pendingAddress = coro + uint(CoroDescriptorWakePendingOffset)
 	state = rawAtomicLoad32(stateAddress)
-	if state == CoroStateRunnable or state == CoroStateDone
-	{
-		ret 0
-	}
 	if state != CoroStateParking and state != CoroStateParked
 	{
-		ret 0
+		ret false
 	}
-	if rawAtomicCAS32(pendingAddress, 0, 1) != 0
+	ret rawAtomicCAS32(pendingAddress, 0, 1) == 0
+}
+
+fn coroTryWakeCommit(coro:uint64) int64
+{
+	stateAddress = coro + uint(CoroDescriptorStateOffset)
+	pendingAddress = coro + uint(CoroDescriptorWakePendingOffset)
+	rawAtomicStore32(pendingAddress, 2)
+	if rawAtomicCAS32(stateAddress, CoroStateParked, CoroStateRunnable) == CoroStateParked
 	{
-		ret 0
-	}
-	if state == CoroStateParked
-	{
-		if rawAtomicCAS32(stateAddress, CoroStateParked, CoroStateRunnable) != CoroStateParked
-		{
-			// The worker is completing the parking transition. Its pending-bit
-			// check will enqueue the coroutine after it observes this wake.
-			ret 1
-		}
 		ret 2
 	}
+	// Either the worker is still completing the Parking -> Parked transition
+	// (and will observe wakePending == 2) or another transition already moved
+	// the coroutine out of CoroStateParked.
 	ret 1
+}
+
+fn coroTryWakeState(coro:uint64) int64
+{
+	if !coroTryWakeBegin(coro)
+	{
+		ret 0
+	}
+	ret coroTryWakeCommit(coro)
 }
 
 fn coroExecWorkerNew() uint64

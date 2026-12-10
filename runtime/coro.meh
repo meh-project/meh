@@ -109,7 +109,7 @@ fn coroStateSet(coro:uint64, state:int64)
 
 fn coroWakePendingGet(coro:uint64) int64
 {
-	ret rawLoad32(coro, CoroDescriptorWakePendingOffset)
+	ret rawAtomicLoad32(coro + uint(CoroDescriptorWakePendingOffset))
 }
 
 fn coroWakePendingInit()
@@ -153,10 +153,10 @@ fn coroCountsEnableAtomic()
 	{
 		ret
 	}
-	slots = coroConfiguredWorkerTotal()
-	if slots < 1
+	slots = coroConfiguredWorkerTotal() + 1
+	if slots < 2
 	{
-		slots = 1
+		slots = 2
 	}
 	if slots > CoroCounterMaxSlots
 	{
@@ -174,19 +174,22 @@ fn coroCountsEnableAtomic()
 	coroContextActive = true
 }
 
-fn coroCounterSlot() uint64
+fn coroCounterSlotWorker(worker:uint64) uint64
 {
-	worker = meh_tls_worker_get()
-	index:int64 = 0
 	if worker != uint(0)
 	{
-		index = rawLoad64(worker, 32)
+		index = rawLoad64(worker, 32) + 1
+		if index > 0 and index < coroWorkerCounterSlots
+		{
+			ret coroWorkerCounters + uint(index * CoroCounterSlotStride)
+		}
 	}
-	if index < 0 or index >= coroWorkerCounterSlots
-	{
-		index = 0
-	}
-	ret coroWorkerCounters + uint(index * CoroCounterSlotStride)
+	ret coroWorkerCounters
+}
+
+fn coroCounterSlot() uint64
+{
+	ret coroCounterSlotWorker(meh_tls_worker_get())
 }
 
 // A compiler-known spawn loop keeps its descriptors on the creating worker
@@ -331,7 +334,7 @@ const coroResumeCleanupPending:int64 = 4
 const coroResumeNeedsLock:int64 = 5
 
 // The worker retries under the lifecycle lock if cancellation races parking.
-fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
+fn coroWorkerResume(worker:uint64, coro:uint64, checkCancellation:bool, knownState:int64) int64
 {
 	state = knownState
 	if state == CoroStateDone
@@ -360,7 +363,7 @@ fn coroWorkerResume(coro:uint64, checkCancellation:bool, knownState:int64) int64
 	// Parking still belongs to this worker. Once Parked is published, a
 	// waker may run the coroutine elsewhere and make this stack live again.
 	coroSecrecyScrubPark(coro)
-	parkResult = coroWorkerPark(coro)
+	parkResult = coroWorkerParkWorker(worker, coro)
 	if parkResult < 0
 	{
 		ret coroResumeNeedsLock
@@ -603,7 +606,10 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 			continue
 		}
 		coroWorkerRun(worker, coro, schedulerContext)
-		coroWorkerFlushPending()
+		if pendingWakeHint != uint(0) and rawAtomicLoad32(pendingWakeHint) != 0
+		{
+			coroWorkerFlushPending()
+		}
 		action = coroResumeNoAction
 		stateLocked = false
 		state = coroStateGet(coro)
@@ -613,27 +619,27 @@ fn coroWorkerLoop(schedulerContext:uint64, worker:uint64)
 		// avoid entering that lock a second time on the hot completion path.
 		if !fastScoped and state == CoroStateDone
 		{
-			action = coroWorkerResume(coro, false, state)
+			action = coroWorkerResume(worker, coro, false, state)
 		}
 		else if fastScoped or int(rawLoad64(coro, CoroDescriptorIDOffset)) < 0
 		{
-			action = coroWorkerResume(coro, false, state)
+			action = coroWorkerResume(worker, coro, false, state)
 		}
 		else if (rawAtomicLoad32(coro + uint(CoroDescriptorFromSlabOffset)) & CoroCancelRequestedFlag) == 0
 		{
-			action = coroWorkerResume(coro, false, state)
+			action = coroWorkerResume(worker, coro, false, state)
 			if action == coroResumeNeedsLock
 			{
 				coroStateLockEnter()
 				stateLocked = true
-				action = coroWorkerResume(coro, true, state)
+				action = coroWorkerResume(worker, coro, true, state)
 			}
 		}
 		else
 		{
 			coroStateLockEnter()
 			stateLocked = true
-			action = coroWorkerResume(coro, true, state)
+			action = coroWorkerResume(worker, coro, true, state)
 		}
 		match action
 		{
@@ -985,7 +991,7 @@ fn coroSchedulerWakeMany(want:int64)
 	}
 }
 
-fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
+fn coroEnqueueModeWorker(worker:uint64, coro:uint64, wake:bool, seed:bool) bool
 {
 	if runtimeDiagnosticsEnabled
 	{
@@ -995,14 +1001,14 @@ fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
 	{
 		ret false
 	}
-	worker = meh_tls_worker_get()
+	sched:uint64 = 0
 	if worker != uint(0)
 	{
-		worker = rawLoadPtr(worker, 0)
+		sched = rawLoadPtr(worker, 0)
 	}
-	if worker == uint(0)
+	if sched == uint(0)
 	{
-		meh_sched_publish_global(worker, coro, coro, 1, 0)
+		meh_sched_publish_global(sched, coro, coro, 1, 0)
 		if runtimeDiagnosticsEnabled
 		{
 			schedStatsAdd(SchedStatsOrdinaryPublication, 1)
@@ -1018,14 +1024,14 @@ fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
 	// its parent could prevent the worker pool from ever starting.
 	if seed
 	{
-		meh_sched_publish_global(worker, coro, coro, 1, 0)
+		meh_sched_publish_global(sched, coro, coro, 1, 0)
 		if runtimeDiagnosticsEnabled
 		{
 			schedStatsAdd(SchedStatsSeedPublication, 1)
 		}
 		ret true
 	}
-	out = worker + 16
+	out = sched + 16
 	threshold = coroShareThreshold
 	ownerLocal = coroIsFastScoped(coro)
 	// A polling yield joins the tail so scoped children can run first.
@@ -1033,10 +1039,10 @@ fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
 	{
 		ownerLocal = false
 	}
-	shared = schedWorkerEnqueue(worker, coro, threshold, ownerLocal, out)
+	shared = schedWorkerEnqueue(sched, coro, threshold, ownerLocal, out)
 	if shared
 	{
-		meh_sched_publish_global(worker, rawLoadPtr(out, 0), rawLoadPtr(out, 8), rawLoad64(out, 16), rawLoad64(out, 24))
+		meh_sched_publish_global(sched, rawLoadPtr(out, 0), rawLoadPtr(out, 8), rawLoad64(out, 16), rawLoad64(out, 24))
 		if runtimeDiagnosticsEnabled
 		{
 			schedStatsAdd(SchedStatsOrdinaryPublication, 1)
@@ -1047,6 +1053,11 @@ fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
 		}
 	}
 	ret shared
+}
+
+fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
+{
+	ret coroEnqueueModeWorker(meh_tls_worker_get(), coro, wake, seed)
 }
 
 fn coroEnqueue(coro:uint64, wake:bool) bool
@@ -1138,17 +1149,30 @@ fn coroRuntimeMain(entry:uint64, wrapper:uint64)
 	}
 }
 
-fn coroBlockedDelta(delta:int64)
+fn coroBlockedDeltaWorker(worker:uint64, delta:int64)
 {
 	if coroCountsUseAtomic() and coroWorkerCounters != uint(0)
 	{
 		if delta != 0
 		{
-			_ = rawAtomicAdd64(coroCounterSlot() + 16, delta)
+			slot = coroCounterSlotWorker(worker)
+			if !coroRaceEnabled and slot != coroWorkerCounters
+			{
+				rawStore64(slot, 16, rawLoad64(slot, 16) + delta)
+			}
+			else
+			{
+				_ = rawAtomicAdd64(slot + 16, delta)
+			}
 		}
 		ret
 	}
 	blockedCount = blockedCount + delta
+}
+
+fn coroBlockedDelta(delta:int64)
+{
+	coroBlockedDeltaWorker(meh_tls_worker_get(), delta)
 }
 
 fn coroIdleInit()
