@@ -23,15 +23,3 @@ ARM64, and Windows on AMD64.
   WASI linking. Verify module validation and execution.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers. Exercise a standalone programme in the WASI runner.
-
-## Runtime and stdlib split
-
-- Move `stdlib/runtime/` to a top-level `runtime/` directory and remove any
-  `runtime -> stdlib` import cycle (e.g. `io`) so dependencies are one-way.
-- Add `--runtime` / `MEH_RUNTIME` discovery in `mehc` for prelude loading and
-  runtime library builds, separate from `--stdlib`.
-- Generate a signature-only runtime interface file so installed distributions
-  can ship compiled static and dynamic `libmeh_runtime` libraries without
-  `runtime/` source, while `stdlib/` ships source and `libmeh_std`.
-- Update `./package`, installers, `scripts/uninstall-meh.sh`, and `genindex`
-  for the separated paths and `libmeh_runtime` archive checks.

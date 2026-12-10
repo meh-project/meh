@@ -42,9 +42,9 @@ mkdir -p "$OUT_DIR"
 # threads, signals, mmap and context switching and must not be linked into a
 # browser/WASI module.
 "$WASI_CC" --target=wasm32-wasi -c \
-	"$ROOT/stdlib/runtime/asm/wasm_alloc_wasm32.s" -o "$OUT_DIR/wasm_alloc.o"
+	"$ROOT/runtime/asm/wasm_alloc_wasm32.s" -o "$OUT_DIR/wasm_alloc.o"
 "$WASI_CC" --target=wasm32-wasi -c \
-	"$ROOT/stdlib/runtime/asm/wasm_wasi.s" -o "$OUT_DIR/wasm_wasi.o"
+	"$ROOT/runtime/asm/wasm_wasi.s" -o "$OUT_DIR/wasm_wasi.o"
 
 # The program: mehc emits LLVM IR text, llc lowers it to a wasm object.
 "$MEHC" emit-ir "$SRC" --stdlib "$ROOT/stdlib" --target=wasm32-unknown-wasi --sysroot="$WASI_SYSROOT" -o "$OUT_DIR/$STEM.ll" --force >/dev/null

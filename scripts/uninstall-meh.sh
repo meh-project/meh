@@ -15,7 +15,7 @@ while [ "$parent" != / ]; do
 done
 [ -e "$prefix" ] || exit 0
 [ ! -L "$prefix/bin" ] && [ -f "$prefix/bin/mehc" ] && [ ! -L "$prefix/bin/mehc" ] &&
-	{ [ -f "$prefix/bin/mob" ] || [ -d "$prefix/stdlib/runtime" ]; } ||
+	{ [ -f "$prefix/bin/mob" ] || [ -f "$prefix/lib/meh_runtime.meh" ] || [ -d "$prefix/stdlib/os" ] || [ -d "$prefix/stdlib/runtime" ]; } ||
 	{ echo "$prefix: expected a recognisable Meh installation" >&2; exit 1; }
 [ "$force" = yes ] || { echo "Run meh-uninstall --force to remove $prefix." >&2; exit 1; }
 rm -rf -- "$prefix"
