@@ -122,6 +122,7 @@ do
 	has_mehprof=0
 	has_mehloc=0
 	has_mehlange=0
+	has_ms=0
 	has_readme=0
 	has_guide=0
 	has_installation=0
@@ -163,6 +164,7 @@ do
 			bin/mehprof"$exe") has_mehprof=1 ;;
 			bin/mehloc"$exe") has_mehloc=1 ;;
 			bin/mehlange"$exe") has_mehlange=1 ;;
+			bin/ms"$exe") has_ms=1 ;;
 			docs/README.md) has_readme=1 ;;
 			docs/getting-started.md) has_guide=1 ;;
 			docs/installation.md) has_installation=1 ;;
@@ -175,6 +177,7 @@ do
 	[ "$has_mehprof" -eq 1 ] || fail "$name is missing bin/mehprof$exe"
 	[ "$has_mehloc" -eq 1 ] || fail "$name is missing bin/mehloc$exe"
 	[ "$has_mehlange" -eq 1 ] || fail "$name is missing bin/mehlange$exe"
+	[ "$has_ms" -eq 1 ] || fail "$name is missing bin/ms$exe"
 	[ "$has_readme" -eq 1 ] || fail "$name is missing docs/README.md"
 	[ "$has_guide" -eq 1 ] || fail "$name is missing docs/getting-started.md"
 	[ "$has_installation" -eq 1 ] || fail "$name is missing docs/installation.md"
@@ -199,7 +202,7 @@ do
 	strings "$binary" | grep -Fqx "$embedded_version" || fail "$name contains a mehc binary without version $embedded_version"
 	if [ "$target_os" = freebsd ]; then
 		case "$target_arch" in arm64) machine=183 ;; x86_64) machine=62 ;; esac
-		for tool in mehc meh-tools mehdoc mehdep mehprof mehloc mehlange
+		for tool in mehc meh-tools mehdoc mehdep mehprof mehloc mehlange ms
 		do
 			tool_binary="$tmp/tool"
 			extract_member "$archive" "$payload_root/bin/$tool" >"$tool_binary" || fail "cannot extract $tool from $name"

@@ -46,6 +46,7 @@ codesign --verify --strict "$dist_root_dir/bin/mehdep"
 codesign --verify --strict "$dist_root_dir/bin/mehprof"
 codesign --verify --strict "$dist_root_dir/bin/mehloc"
 codesign --verify --strict "$dist_root_dir/bin/mehlange"
+codesign --verify --strict "$dist_root_dir/bin/ms"
 
 dist_verify_pkg "$pkg"
 

@@ -127,6 +127,9 @@ dist_stage_verified() {
 	echo "==> building mehlange with the final mehc"
 	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
 		"$mehc" build "$dist_root/tools/mehlange" --static --stdlib "$dist_root/stdlib" -o "$dist_build_dir/mehlange" --force
+	echo "==> building ms with the final mehc"
+	env -u MEH_RUNTIME -u MEH_RUNTIME_LIB \
+		"$mehc" build "$dist_root/tools/ms" --stdlib "$dist_root/stdlib" -o "$dist_build_dir/ms" --force
 
 	echo "==> staging the install"
 	rm -rf "$dist_stage_dir"
@@ -140,6 +143,7 @@ dist_stage_verified() {
 	cp "$dist_build_dir/mehprof" "$dist_root_dir/bin/mehprof"
 	cp "$dist_build_dir/mehloc" "$dist_root_dir/bin/mehloc"
 	cp "$dist_build_dir/mehlange" "$dist_root_dir/bin/mehlange"
+	cp "$dist_build_dir/ms" "$dist_root_dir/bin/ms"
 	mkdir -p "$dist_root_dir/docs"
 	cp "$dist_root/docs/README.md" "$dist_root/docs/getting-started.md" \
 		"$dist_root/docs/installation.md" "$dist_root_dir/docs/"
@@ -271,6 +275,7 @@ dist_package_tarball() {
 		dist_codesign_binary "$dist_root_dir/bin/mehprof"
 		dist_codesign_binary "$dist_root_dir/bin/mehloc"
 		dist_codesign_binary "$dist_root_dir/bin/mehlange"
+		dist_codesign_binary "$dist_root_dir/bin/ms"
 	fi
 	output="${TARBALL_OUTPUT:-${OUTPUT:-$dist_root/meh-$dist_version-$dist_os-$dist_arch.tar.gz}}"
 	echo "==> packaging $output"
