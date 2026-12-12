@@ -23,3 +23,9 @@ ARM64, and Windows on AMD64.
   WASI linking. Verify module validation and execution.
 - Define WASI platform module overrides for `FileInfo`, `StatInfo`, `Cwd`
   and frame pointers. Exercise a standalone programme in the WASI runner.
+
+## Script embedding C API
+
+- Add a session-based C embedding API in `mehscript.h` / `mehscript.c`
+  (`meh_script_new` / `eval` / `free`) with selectable host capability modules
+  (`core`, `sys`, `net`, `data`).

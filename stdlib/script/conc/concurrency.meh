@@ -1,0 +1,1024 @@
+@mod scriptconc
+@inc check
+@inc script/core
+@inc strings
+@inc syntax
+
+@init
+fn initScriptConc()
+{
+	scriptcore.RegisterConcurrencyBackend(new NativeConcurrencyBackend)
+}
+
+class ScriptChannel
+{
+	ch:chan[int64]
+	elemType:string
+	closed:bool
+	mu:mutex
+	nextSlot:int64
+	slots:map[int64]scriptcore.Value
+
+	fn init(capacity:int64, elemType:string)
+	{
+		if capacity > 0
+		{
+			self.ch = new(chan[int64], capacity)
+		}
+		else
+		{
+			self.ch = new(chan[int64])
+		}
+		self.elemType = elemType
+		self.mu = new(mutex)
+		self.nextSlot = 1
+		self.slots = new(map[int64]scriptcore.Value)
+	}
+
+	fn stageValue(val:scriptcore.Value) int64
+	{
+		self.mu.lock()
+		id = self.nextSlot
+		self.nextSlot += 1
+		self.slots[id] = val
+		self.mu.unlock()
+		ret id
+	}
+
+	fn takeValue(id:int64) scriptcore.Value, bool
+	{
+		if id <= 0
+		{
+			ret nil, false
+		}
+		self.mu.lock()
+		val, ok = self.slots[id]
+		if ok
+		{
+			self.slots.delete(id)
+		}
+		self.mu.unlock()
+		ret val, ok
+	}
+
+	fn discardValue(id:int64)
+	{
+		if id <= 0
+		{
+			ret
+		}
+		self.mu.lock()
+		self.slots.delete(id)
+		self.mu.unlock()
+	}
+}
+
+class ScriptMutex
+{
+	m:mutex
+
+	fn init()
+	{
+		self.m = new(mutex)
+	}
+}
+
+class ScriptWaitGroup
+{
+	wg:waitgroup
+
+	fn init()
+	{
+		self.wg = new(waitgroup)
+	}
+}
+
+class ScriptTask
+{
+	id:int64
+	done:chan[bool]
+	mu:mutex
+	finished:bool
+	cancelled:bool
+	detached:bool
+	result:scriptcore.Value
+	err:string
+
+	fn init(id:int64)
+	{
+		self.id = id
+		self.done = new(chan[bool], 1)
+		self.mu = new(mutex)
+		self.result = new scriptcore.Value
+	}
+
+	fn complete(res:scriptcore.Value, err:string)
+	{
+		self.mu.lock()
+		if !self.finished
+		{
+			self.finished = true
+			self.result = res
+			self.err = err
+			close(self.done)
+		}
+		self.mu.unlock()
+	}
+
+	fn isCancelled() bool
+	{
+		self.mu.lock()
+		c = self.cancelled
+		self.mu.unlock()
+		ret c
+	}
+
+	fn markCancelled()
+	{
+		self.mu.lock()
+		self.cancelled = true
+		self.mu.unlock()
+	}
+
+	fn markDetached()
+	{
+		self.mu.lock()
+		self.detached = true
+		self.mu.unlock()
+	}
+
+	fn isDetached() bool
+	{
+		self.mu.lock()
+		d = self.detached
+		self.mu.unlock()
+		ret d
+	}
+}
+
+class ConcurrencyState
+{
+	mu:mutex
+	outputMu:mutex
+	channels:[]ScriptChannel
+	mutexes:[]ScriptMutex
+	waitgroups:[]ScriptWaitGroup
+	tasks:[]ScriptTask
+	selectSeed:int64
+
+	fn init()
+	{
+		self.mu = new(mutex)
+		self.outputMu = new(mutex)
+		self.channels = new([]ScriptChannel)
+		self.mutexes = new([]ScriptMutex)
+		self.waitgroups = new([]ScriptWaitGroup)
+		self.tasks = new([]ScriptTask)
+		self.selectSeed = 1
+	}
+
+	fn newChannel(capacity:int64, elemType:string) int64
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		sc = new ScriptChannel(capacity, elemType)
+		append(self.channels, sc)
+		ret len(self.channels)
+	}
+
+	fn getChannel(id:int64) ScriptChannel
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		if id < 1 or id > len(self.channels)
+		{
+			ret nil
+		}
+		ret self.channels[id - 1]
+	}
+
+	fn newMutex() int64
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		m = new ScriptMutex
+		append(self.mutexes, m)
+		ret len(self.mutexes)
+	}
+
+	fn getMutex(id:int64) ScriptMutex
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		if id < 1 or id > len(self.mutexes)
+		{
+			ret nil
+		}
+		ret self.mutexes[id - 1]
+	}
+
+	fn newWaitGroup() int64
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		wg = new ScriptWaitGroup
+		append(self.waitgroups, wg)
+		ret len(self.waitgroups)
+	}
+
+	fn getWaitGroup(id:int64) ScriptWaitGroup
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		if id < 1 or id > len(self.waitgroups)
+		{
+			ret nil
+		}
+		ret self.waitgroups[id - 1]
+	}
+
+	fn newTask() ScriptTask
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		id = len(self.tasks) + 1
+		task = new ScriptTask(id)
+		append(self.tasks, task)
+		ret task
+	}
+
+	fn getTask(id:int64) ScriptTask
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		if id < 1 or id > len(self.tasks)
+		{
+			ret nil
+		}
+		ret self.tasks[id - 1]
+	}
+
+	fn nextSelectOffset(count:int64) int64
+	{
+		if count <= 1
+		{
+			ret 0
+		}
+		self.mu.lock()
+		self.selectSeed = (self.selectSeed * 1103515245) + 12345
+		off = self.selectSeed % count
+		if off < 0
+		{
+			off = -off
+		}
+		self.mu.unlock()
+		ret off
+	}
+}
+
+class SpawnedCall
+{
+	kind:string
+	fnKey:string
+	callee:scriptcore.Value
+	receiver:scriptcore.Value
+	member:string
+	args:[]scriptcore.Value
+	argNodes:[]syntax.Node
+	site:syntax.Node
+
+	fn init()
+	{
+		self.args = new([]scriptcore.Value)
+		self.argNodes = new([]syntax.Node)
+	}
+}
+
+class PendingSpawn
+{
+	child:scriptcore.Engine
+	task:ScriptTask
+	call:SpawnedCall
+
+	fn init(child:scriptcore.Engine, task:ScriptTask, call:SpawnedCall)
+	{
+		self.child = child
+		self.task = task
+		self.call = call
+	}
+}
+
+class SpawnRegistry
+{
+	mu:mutex
+	nextId:int64
+	entries:map[int64]PendingSpawn
+
+	fn init()
+	{
+		self.mu = new(mutex)
+		self.nextId = 1
+		self.entries = new(map[int64]PendingSpawn)
+	}
+}
+
+mut spawnRegistry:SpawnRegistry = new SpawnRegistry
+
+fn enqueuePendingSpawn(child:scriptcore.Engine, task:ScriptTask, call:SpawnedCall) int64
+{
+	spawnRegistry.mu.lock()
+	id = spawnRegistry.nextId
+	spawnRegistry.nextId += 1
+	spawnRegistry.entries[id] = new PendingSpawn(child, task, call)
+	spawnRegistry.mu.unlock()
+	ret id
+}
+
+fn runSpawnedScriptTaskById(spawnId:int64)
+{
+	spawnRegistry.mu.lock()
+	entry, ok = spawnRegistry.entries[spawnId]
+	if ok
+	{
+		spawnRegistry.entries.delete(spawnId)
+	}
+	spawnRegistry.mu.unlock()
+	if !ok or entry == nil
+	{
+		ret
+	}
+	child = entry.child
+	task = entry.task
+	call = entry.call
+	res = new scriptcore.Value
+	if call.kind == "fn"
+	{
+		res = child.invokeFunction(call.fnKey, call.args, call.argNodes, call.site)
+	}
+	else if call.kind == "value"
+	{
+		res = child.invokeValue(call.callee, call.args, call.argNodes, call.site)
+	}
+	else if call.kind == "method"
+	{
+		res = child.callMethod(call.receiver, call.member, call.args, call.site)
+	}
+	else if call.kind == "host"
+	{
+		host = child.hostCall(call.fnKey, call.member, call.args, call.site)
+		if host.handled
+		{
+			res = host.value
+		}
+	}
+	else if call.kind == "kindmethod"
+	{
+		kindEntry, hasKind = child.hostKindMethods[call.receiver.kind]
+		if hasKind and kindEntry != nil
+		{
+			res = kindEntry.handler(child, call.site, call.receiver, call.args)
+		}
+	}
+	task.complete(res, child.error)
+}
+
+fn stateFor(e:scriptcore.Engine) ConcurrencyState
+{
+	s, ok = e.extensions["co":ConcurrencyState]
+	if ok and s != nil
+	{
+		ret s
+	}
+	s = new ConcurrencyState
+	e.extensions["co"] = s
+	ret s
+}
+
+fn forkTask(e:scriptcore.Engine, task:ScriptTask) scriptcore.Engine
+{
+	child = new scriptcore.Engine(e.analyser, e.projectRunner, e.arguments, e.progname)
+	if len(e.frames) > 0
+	{
+		append(child.frames, e.frames[0])
+	}
+	child.modules = new([]string)
+	append(child.modules, e.currentModule())
+	child.constants = e.constants
+	child.resolvingConstants = e.resolvingConstants
+	child.resolvingGlobals = e.resolvingGlobals
+	child.stdoutAnsi = e.stdoutAnsi
+	child.streamOutput = e.streamOutput
+	child.hostModules = e.hostModules
+	child.hostKindMethods = e.hostKindMethods
+	child.hostClosers = e.hostClosers
+	child.facadeModules = e.facadeModules
+	child.extensions = e.extensions
+	child.rootEngine = e.root()
+	child.currentTaskId = task.id
+	ret child
+}
+
+fn runSelectCaseBody(e:scriptcore.Engine, c:syntax.Node, recvVal:scriptcore.Value) scriptcore.Flow
+{
+	e.push()
+	if c.text == "recv" and len(c.extra) > 0 and c.extra[0].text != "_"
+	{
+		e.put(c.extra[0].text, recvVal)
+	}
+	flow = e.statements(c.tail)
+	e.pop()
+	ret flow
+}
+
+class NativeConcurrencyBackend
+{
+	fn lockOutput(e:scriptcore.Engine)
+	{
+		stateFor(e.root()).outputMu.lock()
+	}
+
+	fn unlockOutput(e:scriptcore.Engine)
+	{
+		stateFor(e.root()).outputMu.unlock()
+	}
+
+	fn sleepMs(e:scriptcore.Engine, ms:int64)
+	{
+		_ = e
+		sleep(ms)
+	}
+
+	fn makeChannel(e:scriptcore.Engine, capacity:int64, elemType:string) scriptcore.Value
+	{
+		v = new scriptcore.Value
+		v.kind = "chan"
+		v.text = elemType
+		v.integer = stateFor(e).newChannel(capacity, elemType)
+		ret v
+	}
+
+	fn makeMutex(e:scriptcore.Engine) scriptcore.Value
+	{
+		v = new scriptcore.Value
+		v.kind = "mutex"
+		v.integer = stateFor(e).newMutex()
+		ret v
+	}
+
+	fn makeWaitGroup(e:scriptcore.Engine) scriptcore.Value
+	{
+		v = new scriptcore.Value
+		v.kind = "waitgroup"
+		v.integer = stateFor(e).newWaitGroup()
+		ret v
+	}
+
+	fn chanSend(e:scriptcore.Engine, chVal:scriptcore.Value, val:scriptcore.Value, site:syntax.Node)
+	{
+		if chVal == nil or chVal.kind != "chan"
+		{
+			e.fail(site, "send requires a channel")
+			ret
+		}
+		sc = stateFor(e).getChannel(chVal.integer)
+		if sc == nil
+		{
+			e.fail(site, "invalid channel handle")
+			ret
+		}
+		if val == nil
+		{
+			val = new scriptcore.Value
+		}
+		slot = sc.stageValue(val)
+		sc.ch <- slot
+	}
+
+	fn chanRecv(e:scriptcore.Engine, chVal:scriptcore.Value, site:syntax.Node) scriptcore.Value, bool
+	{
+		if chVal == nil or chVal.kind != "chan"
+		{
+			e.fail(site, "receive requires a channel")
+			ret new scriptcore.Value, false
+		}
+		sc = stateFor(e).getChannel(chVal.integer)
+		if sc == nil
+		{
+			e.fail(site, "invalid channel handle")
+			ret new scriptcore.Value, false
+		}
+		slot = <-sc.ch
+		val, ok = sc.takeValue(slot)
+		if !ok or val == nil
+		{
+			ret e.zeroValue(sc.elemType), false
+		}
+		ret val, true
+	}
+
+	fn chanClose(e:scriptcore.Engine, chVal:scriptcore.Value, site:syntax.Node)
+	{
+		if chVal == nil or chVal.kind != "chan"
+		{
+			e.fail(site, "close requires a channel")
+			ret
+		}
+		sc = stateFor(e).getChannel(chVal.integer)
+		if sc == nil
+		{
+			e.fail(site, "invalid channel handle")
+			ret
+		}
+		sc.mu.lock()
+		if !sc.closed
+		{
+			sc.closed = true
+			close(sc.ch)
+		}
+		sc.mu.unlock()
+	}
+
+	fn chanMethod(e:scriptcore.Engine, n:syntax.Node, chVal:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+	{
+		if n.text == "send" and len(args) == 1
+		{
+			self.chanSend(e, chVal, args[0], n)
+			ret new scriptcore.Value
+		}
+		if n.text == "recv" and len(args) == 0
+		{
+			val, _ = self.chanRecv(e, chVal, n)
+			ret val
+		}
+		if n.text == "close" and len(args) == 0
+		{
+			self.chanClose(e, chVal, n)
+			ret new scriptcore.Value
+		}
+		e.fail(n, "unregistered channel method '" + n.text + "'")
+		ret new scriptcore.Value
+	}
+
+	fn mutexMethod(e:scriptcore.Engine, n:syntax.Node, mVal:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+	{
+		sm = stateFor(e).getMutex(mVal.integer)
+		if sm == nil
+		{
+			e.fail(n, "invalid mutex handle")
+			ret new scriptcore.Value
+		}
+		if n.text == "lock" and len(args) == 0
+		{
+			sm.m.lock()
+			ret new scriptcore.Value
+		}
+		if n.text == "unlock" and len(args) == 0
+		{
+			sm.m.unlock()
+			ret new scriptcore.Value
+		}
+		if n.text == "trylock" and len(args) == 0
+		{
+			ret e.boolValue(sm.m.trylock())
+		}
+		e.fail(n, "unregistered mutex method '" + n.text + "'")
+		ret new scriptcore.Value
+	}
+
+	fn waitGroupMethod(e:scriptcore.Engine, n:syntax.Node, wgVal:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+	{
+		swg = stateFor(e).getWaitGroup(wgVal.integer)
+		if swg == nil
+		{
+			e.fail(n, "invalid waitgroup handle")
+			ret new scriptcore.Value
+		}
+		if n.text == "add" and len(args) == 1
+		{
+			swg.wg.add(args[0].integer)
+			ret new scriptcore.Value
+		}
+		if n.text == "done" and len(args) == 0
+		{
+			swg.wg.done()
+			ret new scriptcore.Value
+		}
+		if n.text == "join" and len(args) == 0
+		{
+			swg.wg.join()
+			ret new scriptcore.Value
+		}
+		if n.text == "count" and len(args) == 0
+		{
+			ret e.intValue(swg.wg.count())
+		}
+		e.fail(n, "unregistered waitgroup method '" + n.text + "'")
+		ret new scriptcore.Value
+	}
+
+	fn taskCancelled(e:scriptcore.Engine) bool
+	{
+		if e.currentTaskId <= 0
+		{
+			ret false
+		}
+		task = stateFor(e).getTask(e.currentTaskId)
+		if task != nil
+		{
+			ret task.isCancelled()
+		}
+		ret false
+	}
+
+	fn awaitFrameChildren(e:scriptcore.Engine, children:[]int64)
+	{
+		st = stateFor(e)
+		for i = len(children) - 1; i >= 0; i -= 1
+		{
+			task = st.getTask(children[i])
+			if task == nil or task.isDetached()
+			{
+				continue
+			}
+			_ = <-task.done
+			if len(task.err) > 0 and len(e.error) == 0
+			{
+				e.error = task.err
+			}
+		}
+	}
+
+	fn waitHandle(e:scriptcore.Engine, handle:scriptcore.Value, site:syntax.Node) scriptcore.Value
+	{
+		if handle == nil or handle.kind != "coro"
+		{
+			e.fail(site, "wait requires a coroutine handle")
+			ret new scriptcore.Value
+		}
+		task = stateFor(e).getTask(handle.integer)
+		if task == nil
+		{
+			e.fail(site, "invalid coroutine handle")
+			ret new scriptcore.Value
+		}
+		_ = <-task.done
+		if len(task.err) > 0 and len(e.error) == 0
+		{
+			e.error = task.err
+		}
+		ret task.result
+	}
+
+	fn cancelHandle(e:scriptcore.Engine, handle:scriptcore.Value, site:syntax.Node)
+	{
+		if handle == nil or handle.kind != "coro"
+		{
+			e.fail(site, "cancel requires a coroutine handle")
+			ret
+		}
+		task = stateFor(e).getTask(handle.integer)
+		if task != nil
+		{
+			task.markCancelled()
+		}
+	}
+
+	fn detachHandle(e:scriptcore.Engine, handle:scriptcore.Value, site:syntax.Node)
+	{
+		if handle == nil or handle.kind != "coro"
+		{
+			e.fail(site, "detach requires a coroutine handle")
+			ret
+		}
+		task = stateFor(e).getTask(handle.integer)
+		if task != nil
+		{
+			task.markDetached()
+		}
+	}
+
+	fn spawnCo(e:scriptcore.Engine, n:syntax.Node) scriptcore.Value
+	{
+		if len(n.parts) == 0
+		{
+			e.fail(n, "co requires a call expression")
+			ret new scriptcore.Value
+		}
+		target = n.parts[0]
+		call = new SpawnedCall
+		call.site = target
+		if target.kind == syntax.N.Call
+		{
+			call.args = e.exprs(target.parts)
+			call.argNodes = target.parts
+			if len(e.error) > 0
+			{
+				ret new scriptcore.Value
+			}
+			callee, foundVar = e.lookup(target.text)
+			if foundVar and callee.kind == "function"
+			{
+				call.kind = "value"
+				call.callee = callee
+			}
+			else
+			{
+				call.kind = "fn"
+				call.fnKey = e.canonicalFunction(target.text, e.currentModule())
+			}
+		}
+		else if target.kind == syntax.N.CallIndirect
+		{
+			if len(target.parts) == 0
+			{
+				e.fail(target, "indirect co call requires a callee")
+				ret new scriptcore.Value
+			}
+			call.kind = "value"
+			call.callee = e.expr(target.parts[0])
+			call.args = e.exprs(target.extra)
+			call.argNodes = target.extra
+		}
+		else if target.kind == syntax.N.MemberCall
+		{
+			receiver = target.parts[0]
+			shadowed = false
+			if receiver.kind == syntax.N.Name
+			{
+				_, shadowed = e.lookup(receiver.text)
+			}
+			moduleCall = receiver.kind == syntax.N.Name and receiver.boundGlobal == "" and !shadowed
+			call.args = e.exprs(target.extra)
+			call.argNodes = target.extra
+			if moduleCall
+			{
+				_, isHost = e.hostModules[receiver.text]
+				if isHost
+				{
+					call.kind = "host"
+					call.fnKey = receiver.text
+					call.member = target.text
+				}
+				else
+				{
+					key = receiver.text + "." + target.text
+					_, known = e.analyser.functionNodes[key]
+					if known
+					{
+						call.kind = "fn"
+						call.fnKey = key
+					}
+					else
+					{
+						call.kind = "method"
+						call.receiver = e.expr(receiver)
+						call.member = target.text
+					}
+				}
+			}
+			else
+			{
+				recv = e.expr(receiver)
+				_, hasKind = e.hostKindMethods[recv.kind]
+				if hasKind
+				{
+					call.kind = "kindmethod"
+				}
+				else
+				{
+					call.kind = "method"
+				}
+				call.receiver = recv
+				call.member = target.text
+			}
+		}
+		else
+		{
+			e.fail(n, "unsupported co target expression")
+			ret new scriptcore.Value
+		}
+		if len(e.error) > 0
+		{
+			ret new scriptcore.Value
+		}
+		task = stateFor(e).newTask()
+		e.registerFrameChild(task.id)
+		child = forkTask(e, task)
+		spawnId = enqueuePendingSpawn(child, task, call)
+		h = co runSpawnedScriptTaskById(spawnId)
+		detach(h)
+		out = new scriptcore.Value
+		out.kind = "coro"
+		out.integer = task.id
+		ret out
+	}
+
+	fn selectStatement(e:scriptcore.Engine, n:syntax.Node) scriptcore.Flow
+	{
+		flow = new scriptcore.Flow
+		cases = n.extra
+		if len(cases) == 0
+		{
+			ret flow
+		}
+		st = stateFor(e)
+		defaultIndex = int64(-1)
+		channels = new([]ScriptChannel)
+		sendVals = new([]scriptcore.Value)
+		caseIndices = new([]int64)
+		for i = 0; i < len(cases); i += 1
+		{
+			c = cases[i]
+			if c.text == "default"
+			{
+				defaultIndex = i
+				continue
+			}
+			chVal = e.expr(c.parts[0])
+			if len(e.error) > 0
+			{
+				ret flow
+			}
+			sc = st.getChannel(chVal.integer)
+			if sc == nil
+			{
+				e.fail(c, "select case requires a valid channel")
+				ret flow
+			}
+			sv = new scriptcore.Value
+			if c.text == "send" and len(c.more) > 0
+			{
+				sv = e.expr(c.more[0])
+				if len(e.error) > 0
+				{
+					ret flow
+				}
+			}
+			append(channels, sc)
+			append(sendVals, sv)
+			append(caseIndices, i)
+		}
+		count = len(caseIndices)
+		if count == 0
+		{
+			if defaultIndex >= 0
+			{
+				ret e.block(cases[defaultIndex].tail)
+			}
+			ret flow
+		}
+		// Non-blocking pass with fair rotation.
+		offset = st.nextSelectOffset(count)
+		for step = 0; step < count; step += 1
+		{
+			idx = (offset + step) % count
+			c = cases[caseIndices[idx]]
+			sc = channels[idx]
+			if c.text == "recv"
+			{
+				fired = false
+				slot = int64(0)
+				select
+				{
+					case slot = <-sc.ch:
+					{
+						fired = true
+					}
+					default: {}
+				}
+				if fired
+				{
+					v, ok = sc.takeValue(slot)
+					if !ok or v == nil
+					{
+						v = e.zeroValue(sc.elemType)
+					}
+					ret runSelectCaseBody(e, c, v)
+				}
+			}
+			else if c.text == "send"
+			{
+				fired = false
+				slot = sc.stageValue(sendVals[idx])
+				select
+				{
+					case sc.ch <- slot:
+					{
+						fired = true
+					}
+					default: {}
+				}
+				if fired
+				{
+					ret runSelectCaseBody(e, c, new scriptcore.Value)
+				}
+				sc.discardValue(slot)
+			}
+		}
+		if defaultIndex >= 0
+		{
+			ret e.block(cases[defaultIndex].tail)
+		}
+		// Blocking single-case fast path.
+		if count == 1
+		{
+			c = cases[caseIndices[0]]
+			sc = channels[0]
+			if c.text == "recv"
+			{
+				slot = <-sc.ch
+				val, ok = sc.takeValue(slot)
+				if !ok or val == nil
+				{
+					val = e.zeroValue(sc.elemType)
+				}
+				ret runSelectCaseBody(e, c, val)
+			}
+			slot = sc.stageValue(sendVals[0])
+			sc.ch <- slot
+			ret runSelectCaseBody(e, c, new scriptcore.Value)
+		}
+		// Blocking two-recv native select fast path.
+		if count == 2 and cases[caseIndices[0]].text == "recv" and cases[caseIndices[1]].text == "recv"
+		{
+			ch0 = channels[0].ch
+			ch1 = channels[1].ch
+			winner = int64(-1)
+			s0 = int64(0)
+			s1 = int64(0)
+			gotSlot = int64(0)
+			select
+			{
+				case s0 = <-ch0:
+				{
+					winner = 0
+					gotSlot = s0
+				}
+				case s1 = <-ch1:
+				{
+					winner = 1
+					gotSlot = s1
+				}
+			}
+			got, ok = channels[winner].takeValue(gotSlot)
+			if !ok or got == nil
+			{
+				got = e.zeroValue(channels[winner].elemType)
+			}
+			ret runSelectCaseBody(e, cases[caseIndices[winner]], got)
+		}
+		// General N-case blocking loop using non-destructive non-blocking native selects.
+		for !self.taskCancelled(e) and len(e.error) == 0
+		{
+			offset = st.nextSelectOffset(count)
+			for step = 0; step < count; step += 1
+			{
+				idx = (offset + step) % count
+				c = cases[caseIndices[idx]]
+				sc = channels[idx]
+				if c.text == "recv"
+				{
+					fired = false
+					slot = int64(0)
+					select
+					{
+						case slot = <-sc.ch:
+						{
+							fired = true
+						}
+						default: {}
+					}
+					if fired
+					{
+						v, ok = sc.takeValue(slot)
+						if !ok or v == nil
+						{
+							v = e.zeroValue(sc.elemType)
+						}
+						ret runSelectCaseBody(e, c, v)
+					}
+				}
+				else if c.text == "send"
+				{
+					fired = false
+					slot = sc.stageValue(sendVals[idx])
+					select
+					{
+						case sc.ch <- slot:
+						{
+							fired = true
+						}
+						default: {}
+					}
+					if fired
+					{
+						ret runSelectCaseBody(e, c, new scriptcore.Value)
+					}
+					sc.discardValue(slot)
+				}
+			}
+			sleep(1)
+		}
+		ret flow
+	}
+}
