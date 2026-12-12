@@ -1,0 +1,415 @@
+@mod compiler
+@inc syntax
+@inc checksum
+@inc strings
+
+extend class IrGen
+{
+	fn abiInterfaceCanonicalFor(name:string) string
+	{
+		ret check.AbiInterfaceCanonical(self.interfaces, name)
+	}
+
+	fn abiInterfaceJson(id:check.AbiIdentity, name:string) string
+	{
+		canonical = self.abiInterfaceCanonicalFor(name)
+		ret "{\"kind\":\"interface\",\"typeId\":" + check.AbiJsonString(check.AbiInterfaceTypeId(id, name)) + ",\"name\":" + check.AbiJsonString(name) + ",\"layoutHash\":" + check.AbiJsonString(check.AbiHash(canonical)) + "}"
+	}
+
+	fn abiCollectInterface(t:check.SType, interfaces:map[string]bool)
+	{
+		if t.kind == check.TK.Interface and t.name != "any"
+		{
+			interfaces[t.name] = true
+		}
+	}
+
+	fn abiIdentity() check.AbiIdentity
+	{
+		id = check.AbiIdentityFor(self.modulePath, self.libraryModule, self.libraryName)
+		id.cValueRecords = check.AbiWindowsCRecords(self.targetTriple, self.runtimeOwnership)
+		ret id
+	}
+
+	// abiAliasSymbol is the stable Meh ABI linker label for an exported
+	// function. It is deliberately distinct from the C label so the two ABIs
+	// can evolve independently while one library exports both.
+	fn abiAliasSymbol(name:string) string
+	{
+		ret "meh.abi." + check.MehSharedABIVersion.str() + "." + self.libraryName + "." + name
+	}
+
+	fn abiSignatureEligible(sig:check.FnSig) bool
+	{
+		types = new(map[string]check.AbiType)
+		id = self.abiIdentity()
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			_, pt = check.SplitNameType(sig.paramNames[i])
+			if !check.AbiCrossingType(self.structs, id, self.typeFromTypeName(pt), types)
+			{
+				ret false
+			}
+		}
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if !check.AbiCrossingType(self.structs, id, self.typeFromTypeName(sig.resultNames[i]), types)
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+
+	// abiAliasLines emits one alias per ABI-safe export, giving the function a
+	// stable Meh ABI label beside its C label without duplicating the body.
+	fn abiAliasLines(items:[]syntax.Node) []string
+	{
+		out = new([]string)
+		for item = items
+		{
+			if item.kind != syntax.N.Function or len(item.text) == 0
+			{
+				continue
+			}
+			if !self.libraryFunctionOwn(item)
+			{
+				continue
+			}
+			first = strbytes(item.text)[0]
+			if first < 65 or first > 90
+			{
+				continue
+			}
+			sig = self.libraryFunctionSignature(item)
+			if !self.abiSignatureEligible(sig)
+			{
+				continue
+			}
+			fnType = self.fnResultType(sig) + " ("
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				if i > 0
+				{
+					fnType = fnType + ", "
+				}
+				_, ty = check.SplitNameType(sig.paramNames[i])
+				fnType = fnType + self.llvmType(self.typeFromTypeName(ty))
+			}
+			fnType = fnType + ")"
+			append(out, "@" + self.abiAliasSymbol(item.text) + " = alias " + fnType + ", ptr " + self.userFunctionName(item.text, sig))
+		}
+		ret out
+	}
+
+	fn abiValueJson(id:check.AbiIdentity, name:string, t:check.SType, result:bool) string
+	{
+		kind = check.AbiScalarTag(t)
+		typeName = kind
+		typeId = ""
+		if len(kind) == 0 and check.AbiHandleType(self.structs, t)
+		{
+			kind = "handle"
+			typeName = t.name
+			typeId = check.AbiHandleTypeId(id, t.name)
+		}
+		else if len(kind) == 0 and t.kind == check.TK.Interface
+		{
+			kind = "interface"
+			if t.name == "any"
+			{
+				kind = "any"
+			}
+			typeName = t.name
+			if kind == "interface"
+			{
+				typeId = check.AbiInterfaceTypeId(id, t.name)
+			}
+		}
+		else if len(kind) == 0 and t.kind == check.TK.Str
+		{
+			kind = "string"
+			typeName = "string"
+		}
+		else if len(kind) == 0 and t.kind == check.TK.Err
+		{
+			kind = "error"
+			typeName = "error"
+		}
+		else if len(kind) == 0 and len(check.AbiContainerKind(t)) > 0
+		{
+			kind = check.AbiContainerKind(t)
+			typeName = t.name
+			typeId = check.AbiTypeId(id, "container:" + t.name)
+		}
+		else if len(kind) == 0 and t.kind == check.TK.Struct
+		{
+			kind = "struct"
+			typeName = t.name
+			typeId = check.AbiTypeId(id, t.name)
+		}
+		ownership = check.AbiOwnership(t, result)
+		if kind == "handle" or kind == "interface" or kind == "any"
+		{
+			ownership = check.AbiHandleOwnership(t, result)
+		}
+		if kind == "string"
+		{
+			ownership = check.AbiStringOwnership(t, result)
+		}
+		if kind == "error"
+		{
+			ownership = check.AbiErrorOwnership(t, result)
+		}
+		if len(check.AbiContainerKind(t)) > 0
+		{
+			ownership = check.AbiContainerOwnership(t, result)
+		}
+		out = "{\"kind\":" + check.AbiJsonString(kind)
+		if len(name) > 0
+		{
+			out = out + ",\"name\":" + check.AbiJsonString(name)
+		}
+		out = out + ",\"type\":" + check.AbiJsonString(typeName)
+		if len(typeId) > 0
+		{
+			out = out + ",\"typeId\":" + check.AbiJsonString(typeId)
+		}
+		out = out + ",\"ownership\":" + check.AbiJsonString(ownership) + "}"
+		if kind == "handle"
+		{
+			deallocator = self.libraryHandleDeallocators[t.name]
+			if deallocator != ""
+			{
+				out = strings.Substring(out, 0, len(out) - 1) + ",\"deallocator\":" + check.AbiJsonString(deallocator) + "}"
+			}
+		}
+		if kind == "string"
+		{
+			out = strings.Substring(out, 0, len(out) - 1) + ",\"retain\":\"mehfn.strRetain\",\"release\":\"mehfn.strRelease\"}"
+		}
+		if kind == "error"
+		{
+			out = strings.Substring(out, 0, len(out) - 1) + ",\"nil\":true,\"retain\":\"mehfn.strRetain\",\"release\":\"mehfn.strRelease\"}"
+		}
+		if len(check.AbiContainerKind(t)) > 0
+		{
+			out = strings.Substring(out, 0, len(out) - 1) + ",\"retain\":" + check.AbiJsonString(check.AbiContainerRetain(t)) + ",\"release\":" + check.AbiJsonString(check.AbiContainerRelease(t)) + "}"
+		}
+		if kind == "any"
+		{
+			out = strings.Substring(out, 0, len(out) - 1) + ",\"representation\":\"{box,providerTable}\",\"nil\":true,\"typeIdentity\":\"canonical-type-name-and-layout\",\"retain\":\"mehfn.retain\",\"release\":\"mehfn.release(providerTable[0])\"}"
+		}
+		if kind == "struct"
+		{
+			out = strings.Substring(out, 0, len(out) - 1)
+			if id.cValueRecords
+			{
+				out += ",\"representation\":\"c-value\",\"copy\":\"value\",\"release\":\"none\"}"
+			}
+			else
+			{
+				out += ",\"representation\":\"pointer\",\"copy\":\"deep\",\"release\":" + check.AbiJsonString(t.name + "_dealloc") + "}"
+			}
+		}
+		ret out
+	}
+
+	fn abiFunctionJson(id:check.AbiIdentity, name:string, symbol:string, sig:check.FnSig) string
+	{
+		params = ""
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			pname, pt = check.SplitNameType(sig.paramNames[i])
+			if i > 0
+			{
+				params = params + ","
+			}
+			params = params + self.abiValueJson(id, pname, self.typeFromTypeName(pt), false)
+		}
+		results = ""
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if i > 0
+			{
+				results = results + ","
+			}
+			results = results + self.abiValueJson(id, "", self.typeFromTypeName(sig.resultNames[i]), true)
+		}
+		ownership = sig.ownership
+		if len(ownership) == 0
+		{
+			ownership = "auto"
+		}
+		out = "{\"name\":" + check.AbiJsonString(name) + ",\"symbol\":" + check.AbiJsonString(symbol) + ",\"abiSymbol\":" + check.AbiJsonString(self.abiAliasSymbol(name))
+		native = self.libraryNativeEntries[name]
+		if native != ""
+		{
+			out += ",\"nativeSymbol\":" + check.AbiJsonString(native)
+		}
+		ret out + ",\"ownership\":" + check.AbiJsonString(ownership) + ",\"params\":[" + params + "],\"results\":[" + results + "]}"
+	}
+
+	fn abiTypeJson(t:check.AbiType) string
+	{
+		fields = ""
+		for i = 0; i < len(t.fields); i += 1
+		{
+			f = t.fields[i]
+			if i > 0
+			{
+				fields = fields + ","
+			}
+			fields = fields + "{\"name\":" + check.AbiJsonString(f.name) + ",\"kind\":" + check.AbiJsonString(f.kind)
+			if len(f.typeName) > 0
+			{
+				fields = fields + ",\"type\":" + check.AbiJsonString(f.typeName)
+			}
+			if len(f.typeId) > 0
+			{
+				fields = fields + ",\"typeId\":" + check.AbiJsonString(f.typeId)
+			}
+			fields = fields + ",\"offset\":" + f.offset.str() + ",\"size\":" + f.size.str() + ",\"align\":" + f.align.str() + ",\"ownership\":" + check.AbiJsonString(f.ownership) + ",\"retain\":" + check.AbiJsonString(f.retain) + ",\"release\":" + check.AbiJsonString(f.release) + "}"
+		}
+		ret "{\"typeId\":" + check.AbiJsonString(t.typeId) + ",\"name\":" + check.AbiJsonString(t.name) + ",\"size\":" + t.size.str() + ",\"align\":" + t.align.str() + ",\"layoutHash\":" + check.AbiJsonString(t.hash) + ",\"fields\":[" + fields + "]}"
+	}
+
+	// abiContract renders the embedded Meh ABI descriptor for a library. Only
+	// exports whose parameters and results are all ABI-safe appear; a library
+	// with no such exports returns "" and embeds no metadata.
+	fn abiContract(items:[]syntax.Node) string
+	{
+		id = self.abiIdentity()
+		types = new(map[string]check.AbiType)
+		interfaces = new(map[string]bool)
+		functions = new([]string)
+		for item = items
+		{
+			if item.kind != syntax.N.Function or len(item.text) == 0
+			{
+				continue
+			}
+			if !self.libraryFunctionOwn(item)
+			{
+				continue
+			}
+			first = strbytes(item.text)[0]
+			if first < 65 or first > 90
+			{
+				continue
+			}
+			sig = self.libraryFunctionSignature(item)
+			eligible = true
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				_, pt = check.SplitNameType(sig.paramNames[i])
+				t = self.typeFromTypeName(pt)
+				if !check.AbiCrossingType(self.structs, id, t, types)
+				{
+					eligible = false
+					break
+				}
+				if t.kind == check.TK.Interface and t.name != "any" and len(self.abiInterfaceCanonicalFor(t.name)) == 0
+				{
+					eligible = false
+					break
+				}
+			}
+			if !eligible
+			{
+				continue
+			}
+			for i = 0; i < len(sig.resultNames); i += 1
+			{
+				t = self.typeFromTypeName(sig.resultNames[i])
+				if !check.AbiCrossingType(self.structs, id, t, types)
+				{
+					eligible = false
+					break
+				}
+				if t.kind == check.TK.Interface and t.name != "any" and len(self.abiInterfaceCanonicalFor(t.name)) == 0
+				{
+					eligible = false
+					break
+				}
+			}
+			if !eligible
+			{
+				continue
+			}
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				_, pt = check.SplitNameType(sig.paramNames[i])
+				self.abiCollectInterface(self.typeFromTypeName(pt), interfaces)
+			}
+			for i = 0; i < len(sig.resultNames); i += 1
+			{
+				self.abiCollectInterface(self.typeFromTypeName(sig.resultNames[i]), interfaces)
+			}
+			append(functions, self.abiFunctionJson(id, item.text, self.libraryName + "." + item.text, sig))
+		}
+		if len(functions) == 0
+		{
+			ret ""
+		}
+		names = new([]string)
+		for name, _ = types
+		{
+			append(names, name)
+		}
+		names = check.SortStrings(names)
+		typeJson = new([]string)
+		for i = 0; i < len(names); i += 1
+		{
+			append(typeJson, self.abiTypeJson(types[names[i]]))
+		}
+		interfaceNames = new([]string)
+		for name, _ = interfaces
+		{
+			append(interfaceNames, name)
+		}
+		interfaceNames = check.SortStrings(interfaceNames)
+		for i = 0; i < len(interfaceNames); i += 1
+		{
+			append(typeJson, self.abiInterfaceJson(id, interfaceNames[i]))
+		}
+		out = "{\"schema\":\"meh-shared-abi/v1\""
+		out = out + ",\"sharedAbi\":" + check.MehSharedABIVersion.str()
+		out = out + ",\"requiresRuntimeAbi\":" + check.MehRuntimeABIVersion.str()
+		diagnostics:int64 = 0
+		if self.runtimeTelemetry
+		{
+			diagnostics = 3
+		}
+		else if self.leakcheck
+		{
+			diagnostics = 1
+		}
+		out = out + ",\"runtimeDiagnostics\":" + diagnostics.str()
+		out = out + ",\"runtimeOwnership\":" + check.AbiJsonString(self.runtimeOwnership)
+		out = out + ",\"target\":" + check.AbiJsonString(self.targetTriple)
+		out = out + ",\"modulePath\":" + check.AbiJsonString(id.modulePath)
+		out = out + ",\"library\":" + check.AbiJsonString(self.libraryName)
+		out = out + ",\"types\":[" + strings.Join(typeJson, ",") + "]"
+		out = out + ",\"functions\":[" + strings.Join(functions, ",") + "]}"
+		ret out
+	}
+
+	fn abiSectionName() string
+	{
+		if strings.Contains(self.targetTriple, "apple") or strings.Contains(self.targetTriple, "darwin")
+		{
+			ret "__DATA,__meh_abi"
+		}
+		ret ".mehabi"
+	}
+
+	// abiSectionGlobal embeds the contract as an external constant in a named,
+	// allocated data section so it survives optimisation, linking and release
+	// stripping and can be read back from the shared library.
+	fn abiSectionGlobal(contract:string) string
+	{
+		length = len(strbytes(contract))
+		ret "@meh_abi_descriptor = constant [" + length.str() + " x i8] c\"" + check.AbiEscape(contract) + "\", section \"" + self.abiSectionName() + "\", align 8"
+	}
+}

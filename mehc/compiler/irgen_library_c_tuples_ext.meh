@@ -1,0 +1,234 @@
+@mod compiler
+@inc check
+@inc syntax
+
+extend class IrGen
+{
+	fn libraryCWord(t:check.SType) bool
+	{
+		ret check.LibraryWordType(t) or self.structIsClass(t)
+	}
+
+	fn libraryCTuple(sig:check.FnSig) bool
+	{
+		if sig == nil
+		{
+			ret false
+		}
+		if self.sysVInterfaceLibrarySignature(sig)
+		{
+			ret true
+		}
+		if !self.libraryCTuples
+		{
+			ret false
+		}
+		needed = len(sig.resultNames) > 1
+		for name = sig.resultNames
+		{
+			t = self.typeFromTypeName(name)
+			if t.kind == check.TK.Struct and check.LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				needed = true
+			}
+			else if !self.libraryCWord(t)
+			{
+				ret false
+			}
+		}
+		for name = sig.paramNames
+		{
+			_, type = check.SplitNameType(name)
+			t = self.typeFromTypeName(type)
+			if t.kind == check.TK.Struct and check.LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				needed = true
+			}
+			else if !self.libraryCWord(t)
+			{
+				ret false
+			}
+			else if t.kind == check.TK.Interface
+			{
+				needed = true
+			}
+		}
+		ret needed
+	}
+
+	// Public C returns use packed integer words, up to four homogeneous doubles,
+	// or an x8 result pointer. Internal calls retain their ordinary Meh ABI.
+	fn emitLibraryCTuple(n:syntax.Node)
+	{
+		if len(n.text) == 0 or strbytes(n.text)[0] < 65 or strbytes(n.text)[0] > 90
+		{
+			ret
+		}
+		sig = self.libraryFunctionSignature(n)
+		if !self.libraryFunctionOwn(n) or !self.libraryCTuple(sig)
+		{
+			ret
+		}
+		results = new([]check.SType)
+		for name = sig.resultNames
+		{
+			append(results, self.typeFromTypeName(name))
+		}
+		records = new([]check.StructInfo)
+		parts = new([]check.LibraryTupleLayout)
+		hasRecords = false
+		for t = results
+		{
+			info:check.StructInfo = nil
+			part:check.LibraryTupleLayout = nil
+			if t.kind == check.TK.Struct and check.LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				info = self.structs[t.name]
+				part = check.LibraryRecordLayout(info, self.structs)
+				hasRecords = true
+			}
+			append(records, info)
+			append(parts, part)
+		}
+		layout = new check.LibraryTupleLayout(results)
+		if hasRecords
+		{
+			layout.configure(results, parts)
+		}
+		internalType = self.fnResultType(sig)
+		valueType = internalType
+		if hasRecords
+		{
+			valueType = self.libraryCResultType(results, records)
+		}
+		returnType = valueType
+		sysVInterface = self.sysVInterfaceLibrarySignature(sig)
+		if sysVInterface and len(results) == 1
+		{
+			returnType = self.cScalarResultType(results[0])
+		}
+		if layout.indirect
+		{
+			returnType = "void"
+		}
+		else if (hasRecords or len(results) > 1) and !layout.homogeneousFloat
+		{
+			returnType = "i64"
+			if layout.size > 8
+			{
+				returnType = "[2 x i64]"
+			}
+		}
+		params = ""
+		arguments = ""
+		conversions = new([]string)
+		cleanup = new([]string)
+		if layout.indirect
+		{
+			params = "ptr sret(" + valueType + ") align 1 %result"
+		}
+		gp = int64(0)
+		for i = 0; i < len(sig.paramNames); i += 1
+		{
+			_, type = check.SplitNameType(sig.paramNames[i])
+			t = self.typeFromTypeName(type)
+			argument = self.llvmType(t) + " %arg" + i.str()
+			parameter = argument
+			if t.kind == check.TK.Struct and check.LibraryValueRecord(self.structs[t.name], self.structs)
+			{
+				parameter = self.libraryRecordParameter(t, i, sig, conversions, cleanup)
+			}
+			else if t.kind == check.TK.Interface
+			{
+				// C keeps this aggregate together at register exhaustion;
+				// LLVM's raw struct argument would split it.
+				parameter = self.libraryInterfaceParameter(t, i, gp, conversions)
+				if check.SysVAMD64(self.targetTriple) and gp + 2 <= 6
+				{
+					gp += 2
+				}
+			}
+			else
+			{
+				if sysVInterface
+				{
+					parameter = self.libraryInterfaceScalarParameter(t, i, conversions)
+				}
+				if t.kind != check.TK.Float and gp < 6
+				{
+					gp += 1
+				}
+			}
+			if len(params) > 0
+			{
+				params += ", "
+			}
+			if i > 0
+			{
+				arguments += ", "
+			}
+			params += parameter
+			arguments += argument
+		}
+		resultAttributes = ""
+		if len(results) == 1 and results[0].kind == check.TK.Bool
+		{
+			resultAttributes = "zeroext "
+		}
+		if sysVInterface and len(results) == 1
+		{
+			resultAttributes = self.cScalarResultAttributes(results[0])
+		}
+		self.emit("define " + resultAttributes + returnType + " " + self.irName("@" + self.libraryName + "." + n.text) + "(" + params + ") #0 {")
+		self.emitBlock("entry")
+		for conversion = conversions
+		{
+			self.emit(conversion)
+		}
+		call = "  "
+		if len(results) > 0
+		{
+			call += "%value = "
+		}
+		self.emit(call + "call " + internalType + " " + self.userFunctionName(n.text, sig) + "(" + arguments + ")")
+		value = "%value"
+		if hasRecords
+		{
+			value = self.libraryRecordResults(sig, results, records, internalType, valueType)
+		}
+		// Copy a borrowed record result before freeing its temporary C argument.
+		for operation = cleanup
+		{
+			self.emit(operation)
+		}
+		if len(results) == 0
+		{
+			self.emit("  ret void")
+		}
+		else if layout.indirect
+		{
+			self.emit("  store " + valueType + " " + value + ", ptr %result, align 1")
+			self.emit("  ret void")
+		}
+		else if sysVInterface and returnType != valueType
+		{
+			self.emit("  %cresult = trunc " + valueType + " " + value + " to " + returnType)
+			self.emit("  ret " + returnType + " %cresult")
+		}
+		else if (!hasRecords and len(results) == 1) or layout.homogeneousFloat
+		{
+			self.emit("  ret " + valueType + " " + value)
+		}
+		else
+		{
+			bytes = ((layout.size + 7) / 8 * 8).str()
+			self.emit("  %buffer = alloca [" + bytes + " x i8], align 8")
+			self.emit("  store [" + bytes + " x i8] zeroinitializer, ptr %buffer, align 8")
+			self.emit("  store " + valueType + " " + value + ", ptr %buffer, align 8")
+			self.emit("  %packed = load " + returnType + ", ptr %buffer, align 8")
+			self.emit("  ret " + returnType + " %packed")
+		}
+		self.emit("}")
+		self.emit("")
+	}
+}
