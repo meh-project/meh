@@ -1,12 +1,9 @@
-@mod script
+@mod scriptcore
 @inc syntax
 @inc check
-@inc json
 @inc os
 @inc strings
 @inc runtime
-@inc net
-@inc tls
 
 // script is the small, host-driven execution backend used for stage-2
 // mehkfiles.  It deliberately shares the parser and analyser with native Meh;
@@ -28,7 +25,8 @@ class Value
 	fields:map[string]Value
 	storage:[]byte
 	storageOffset:int64
-	project:json.JsonValue
+	native:any
+	variantCase:string
 	functionName:string
 	functionModule:string
 	functionBody:[]syntax.Node
@@ -82,7 +80,6 @@ class Engine
 	resolvingConstants:map[string]bool
 	resolvingGlobals:map[string]bool
 	projectRunner:fn (string, string, string) int64
-	openFiles:[]Value
 	arguments:[]string
 	progname:string
 	exitRequested:bool
@@ -90,22 +87,17 @@ class Engine
 	deferred:[][]Deferred
 	iterationDeferred:[][]Deferred
 	stdoutAnsi:bool
+	streamOutput:bool
 	output:string
+	errOutput:string
 	error:string
-	planProjects:[]Value
-	planHandles:[]Value
-	planDirectories:[]string
-	planChildren:[]string
-	planParentFirst:bool
-	planFrozen:bool
-	network:map[int64]net.Conn
-	secureNetwork:map[int64]tls.SecureConn
-	nextNetwork:int64
+	outputMu:mutex
+	hostModules:map[string]DefaultModuleEntry
+	hostKindMethods:map[string]DefaultKindEntry
+	hostClosers:[]fn (Engine) bool
+	facadeModules:map[string]bool
+	extensions:map[string]any
 
-	// planDirectories holds the cleaned paths declared through
-	// Project.Directory. The mehk file operations accept only paths below one
-	// of these, so a plan cannot delete or overwrite anything it did not
-	// declare in targets() or configure().
 	fn init(a:check.Analyzer, runner:fn (string, string, string) int64, arguments:[]string, progname:string)
 	{
 		self.analyser = a
@@ -121,18 +113,45 @@ class Engine
 		}
 		append(self.modules, module)
 		self.projectRunner = runner
-		self.openFiles = new([]Value)
 		self.arguments = arguments
 		self.progname = progname
 		self.deferred = new([][]Deferred)
 		self.iterationDeferred = new([][]Deferred)
-		self.planChildren = new([]string)
-		self.planProjects = new([]Value)
-		self.planHandles = new([]Value)
-		self.planDirectories = new([]string)
-		self.network = new(map[int64]net.Conn)
-		self.secureNetwork = new(map[int64]tls.SecureConn)
-		self.nextNetwork = 1
+		self.outputMu = new(mutex)
+		self.hostModules = new(map[string]DefaultModuleEntry)
+		self.hostKindMethods = new(map[string]DefaultKindEntry)
+		self.hostClosers = new([]fn (Engine) bool)
+		self.facadeModules = new(map[string]bool)
+		self.extensions = new(map[string]any)
+		self.installDefaultHosts()
+	}
+
+	fn writeStdout(text:string)
+	{
+		self.outputMu.lock()
+		defer self.outputMu.unlock()
+		if self.streamOutput
+		{
+			_, _ = os.Stdout().writeStr(text)
+		}
+		else
+		{
+			self.output += text
+		}
+	}
+
+	fn writeStderr(text:string)
+	{
+		self.outputMu.lock()
+		defer self.outputMu.unlock()
+		if self.streamOutput
+		{
+			_, _ = os.Stderr().writeStr(text)
+		}
+		else
+		{
+			self.errOutput += text
+		}
 	}
 }
 
@@ -147,12 +166,30 @@ fn RunEx(path:string, stdlib:string, target:string, runner:fn (string, string, s
 // RunExPolicy lets the CLI choose the terminal policy of captured stdout.
 fn RunExPolicy(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, stdoutAnsi:bool) string, string, int64
 {
+	ret RunFile(path, stdlib, target, runner, arguments, false, stdoutAnsi)
+}
+
+// RunFile executes a script file with optional live stdout/stderr streaming.
+fn RunFile(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
 	sourceInputs = new check.SourceInputs
 	content, readError = sourceInputs.read(path)
 	if readError != nil
 	{
 		ret "", "error: " + readError.str(), 1
 	}
+	ret runAnalysedSource(StripShebang(content), path, os.Dir(path), sourceInputs, stdlib, target, runner, arguments, streamOutput, stdoutAnsi)
+}
+
+// RunSource parses, type-checks, and executes in-memory Meh source.
+fn RunSource(content:string, virtualPath:string, baseDir:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
+	sourceInputs = new check.SourceInputs
+	ret runAnalysedSource(StripShebang(content), virtualPath, baseDir, sourceInputs, stdlib, target, runner, arguments, streamOutput, stdoutAnsi)
+}
+
+fn runAnalysedSource(content:string, path:string, baseDir:string, sourceInputs:check.SourceInputs, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
 	tokens = syntax.Lex(content)
 	p = new syntax.SyntaxParser(tokens)
 	items = p.parseFile()
@@ -166,7 +203,7 @@ fn RunExPolicy(path:string, stdlib:string, target:string, runner:fn (string, str
 		items[i].source = path
 	}
 	sourceInputs.markRoot(path)
-	a = new check.Analyzer(stdlib, os.Dir(path), os.Dir(path), path)
+	a = new check.Analyzer(stdlib, baseDir, baseDir, path)
 	a.CaptureAssignmentTypes()
 	a.sourceInputs = sourceInputs
 	a.setTarget(target)
@@ -180,16 +217,13 @@ fn RunExPolicy(path:string, stdlib:string, target:string, runner:fn (string, str
 	}
 	e = new Engine(a, runner, arguments, path)
 	e.stdoutAnsi = stdoutAnsi
-	if !validate(items, e)
-	{
-		ret "", e.error, 1
-	}
-	if !validateLoaded(a.moduleItems, e)
+	e.streamOutput = streamOutput
+	if !ValidateEngine(items, e)
 	{
 		ret "", e.error, 1
 	}
 	ok = e.runMain()
-	e.closeFiles()
+	e.closeHostResources()
 	if !ok
 	{
 		ret e.output, e.error, 1
@@ -197,8 +231,7 @@ fn RunExPolicy(path:string, stdlib:string, target:string, runner:fn (string, str
 	ret e.output, "", e.exitStatus
 }
 
-// Run preserves the controller-facing interface.  Controllers treat a script
-// exit as a failure because they have no process-status channel of their own.
+// Run preserves the controller-facing interface.
 fn Run(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64) string, string
 {
 	arguments = new([]string)
@@ -214,100 +247,16 @@ fn Run(path:string, stdlib:string, target:string, runner:fn (string, string, str
 	ret out, ""
 }
 
-// MehkPlan retains source acquisition and semantic analysis for the hook pass.
-// Reusing analysis also preserves module discovery after generated files appear
-// or an original source directory disappears during the build.
-class MehkPlan
+// ValidateEngine validates both the primary items and all loaded module items.
+fn ValidateEngine(items:[]syntax.Node, e:Engine) bool
 {
-	inputs:check.SourceInputs
-	analyzer:check.Analyzer
-	items:[]syntax.Node
-	path:string
-	stdlib:string
-	target:string
-
-	fn init()
+	if !validate(items, e)
 	{
-		self.inputs = new check.SourceInputs
-		self.items = new([]syntax.Node)
+		ret false
 	}
+	ret validateLoaded(e.analyser.moduleItems, e)
 }
 
-// RunMehkPlan executes the declarative mehkfile lifecycle and returns the
-// frozen plan consumed by the build driver.
-fn RunMehkPlan(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, platform:string) string, string
-{
-	ret RunPreparedMehkPlan(path, stdlib, target, runner, platform, new MehkPlan)
-}
-
-// RunPreparedMehkPlan evaluates the same analysed program on each hook pass.
-// Host filesystem/environment calls retain their ordinary live behaviour.
-fn RunPreparedMehkPlan(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, platform:string, prepared:MehkPlan) string, string
-{
-	if prepared == nil
-	{
-		ret "", "error: missing mehk plan context"
-	}
-	if prepared.analyzer == nil
-	{
-		content, readError = prepared.inputs.read(path)
-		if readError != nil
-		{
-			ret "", "error: " + readError.str()
-		}
-		tokens = syntax.Lex(content)
-		p = new syntax.SyntaxParser(tokens)
-		items = p.parseFile()
-		if len(p.errors) > 0
-		{
-			ret "", path + ": script: " + p.errors[0]
-		}
-		for i = 0; i < len(items); i += 1
-		{
-			items[i].source = path
-		}
-		prepared.inputs.markRoot(path)
-		a = new check.Analyzer(stdlib, os.Dir(path), os.Dir(path), path)
-		a.CaptureAssignmentTypes()
-		a.sourceInputs = prepared.inputs
-		a.setTarget(target)
-		if !a.run(items)
-		{
-			if len(a.errors) > 0
-			{
-				ret "", a.errors[0]
-			}
-			ret "", path + ": script analysis failed"
-		}
-		prepared.analyzer = a
-		prepared.items = items
-		prepared.path = path
-		prepared.stdlib = stdlib
-		prepared.target = target
-	}
-	if path != prepared.path or stdlib != prepared.stdlib or target != prepared.target
-	{
-		ret "", "error: mehk plan context does not match its source or analysis target"
-	}
-	e = new Engine(prepared.analyzer, runner, new([]string), path)
-	if !validate(prepared.items, e) or !validateLoaded(prepared.analyzer.moduleItems, e)
-	{
-		ret "", e.error
-	}
-	ok = e.runMehkPlan(platform)
-	e.closeFiles()
-	if !ok
-	{
-		ret e.output, e.error
-	}
-	ret e.output, ""
-}
-
-// validateLoaded applies the script subset to imported source as well as the
-// primary file. Host-backed facade implementations are declarations only:
-// their standard-library bodies may use native facilities, but calls cross the
-// explicit script host boundary above. A project cannot bypass validation by
-// declaring a facade name because the exemption is restricted to stdlib paths.
 fn validateLoaded(nodes:[]syntax.Node, e:Engine) bool
 {
 	modules = new(map[string]string)
@@ -323,7 +272,7 @@ fn validateLoaded(nodes:[]syntax.Node, e:Engine) bool
 	{
 		n = nodes[i]
 		module = modules[n.source]
-		if isFacadeModule(module) and (isStdlibSource(n.source, e.analyser.stdlibDir) or check.RuntimePolicySource(n.source, e.analyser.runtimeSourcePath))
+		if e.isFacade(module) and (IsStdlibSource(n.source, e.analyser.stdlibDir) or check.RuntimePolicySource(n.source, e.analyser.runtimeSourcePath))
 		{
 			continue
 		}
@@ -337,14 +286,7 @@ fn validateLoaded(nodes:[]syntax.Node, e:Engine) bool
 	ret true
 }
 
-fn isFacadeModule(module:string) bool
-{
-	// checksum, gzip and deflate are runtime implementation dependencies loaded
-	// by the prelude. They are not script helpers and may use raw storage internally.
-	ret module == "runtime" or module == "os" or module == "mehk" or module == "json" or module == "uuid" or module == "docs" or module == "build" or module == "checksum" or module == "gzip" or module == "deflate" or module == "net" or module == "url" or module == "http" or module == "tls" or module == "socket" or module == "resolver" or module == "crypto" or module == "x509" or module == "utf8" or module == "utf8wire"
-}
-
-fn isStdlibSource(path:string, stdlib:string) bool
+fn IsStdlibSource(path:string, stdlib:string) bool
 {
 	if len(path) == 0 or len(stdlib) == 0
 	{
@@ -381,11 +323,6 @@ fn validateAt(nodes:[]syntax.Node, e:Engine, parentSource:string, parentLine:int
 		if n.line == 0
 		{
 			n.line = parentLine
-		}
-		if n.kind == syntax.N.Variant
-		{
-			e.fail(n, "variants are unavailable in script mode")
-			ret false
 		}
 		if n.kind == syntax.N.Co or n.kind == syntax.N.Recv or n.kind == syntax.N.Send or n.kind == syntax.N.Select
 		{
@@ -432,7 +369,7 @@ fn validateAt(nodes:[]syntax.Node, e:Engine, parentSource:string, parentLine:int
 			e.fail(n, "ownership-qualified types are unavailable in script mode")
 			ret false
 		}
-		if n.kind == syntax.N.Directive and n.text != "inc" and n.text != "mod"
+		if n.kind == syntax.N.Directive and n.text != "inc" and n.text != "mod" and n.text != "reexport" and n.text != "init"
 		{
 			e.fail(n, "directive '@" + n.text + "' is unavailable in script mode")
 			ret false

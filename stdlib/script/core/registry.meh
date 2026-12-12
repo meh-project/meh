@@ -1,14 +1,8 @@
-@mod script
-@inc json
-@inc uuid
-@inc docs
-@inc strings
+@mod scriptcore
 @inc runtime
+@inc strings
 @inc syntax
 
-// HostCall is the typed boundary between interpreted values and the compiler
-// process. Facade module names are analyser identities, never source spelling
-// inferred from an unqualified function call.
 class HostCall
 {
 	handled:bool
@@ -20,8 +14,205 @@ class HostCall
 	}
 }
 
+class DefaultModuleEntry
+{
+	name:string
+	handler:fn (Engine, string, []Value, syntax.Node) Value
+
+	fn init(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+	{
+		self.name = name
+		self.handler = handler
+	}
+}
+
+class DefaultKindEntry
+{
+	kind:string
+	handler:fn (Engine, syntax.Node, Value, []Value) Value
+
+	fn init(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+	{
+		self.kind = kind
+		self.handler = handler
+	}
+}
+
+mut registryMu:mutex = new(mutex)
+mut defaultModules:[]DefaultModuleEntry = new([]DefaultModuleEntry)
+mut defaultKindMethods:[]DefaultKindEntry = new([]DefaultKindEntry)
+mut defaultClosers:[]fn (Engine) bool = new([]fn (Engine) bool)
+mut defaultFacadeModules:map[string]bool = new(map[string]bool)
+
+// RegisterDefaultModule registers a host module handler that every newly
+// created Engine inherits automatically. Extension packages call this from
+// an @init hook.
+fn RegisterDefaultModule(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+{
+	registryMu.lock()
+	defer registryMu.unlock()
+	defaultFacadeModules[name] = true
+	for i = 0; i < len(defaultModules); i += 1
+	{
+		if defaultModules[i].name == name
+		{
+			defaultModules[i].handler = handler
+			ret
+		}
+	}
+	append(defaultModules, new DefaultModuleEntry(name, handler))
+}
+
+// RegisterDefaultKindMethod registers a method dispatcher for host-defined
+// Value kinds (such as "file", "netconn", "tlsconn", "json", "uuid").
+fn RegisterDefaultKindMethod(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+{
+	registryMu.lock()
+	defer registryMu.unlock()
+	for i = 0; i < len(defaultKindMethods); i += 1
+	{
+		if defaultKindMethods[i].kind == kind
+		{
+			defaultKindMethods[i].handler = handler
+			ret
+		}
+	}
+	append(defaultKindMethods, new DefaultKindEntry(kind, handler))
+}
+
+// RegisterDefaultCloser registers a cleanup callback invoked when an Engine
+// finishes executing a script.
+fn RegisterDefaultCloser(closer:fn (Engine) bool)
+{
+	registryMu.lock()
+	defer registryMu.unlock()
+	append(defaultClosers, closer)
+}
+
+// RegisterDefaultFacadeModule marks a stdlib module as host-backed (or an
+// internal native dependency of a host-backed module) so script validation
+// does not reject native/unsafe bodies inside it.
+fn RegisterDefaultFacadeModule(name:string)
+{
+	registryMu.lock()
+	defer registryMu.unlock()
+	defaultFacadeModules[name] = true
+}
+
+// RegisteredDefaultModules returns the names of all host modules registered
+// in the process.
+fn RegisteredDefaultModules() []string
+{
+	registryMu.lock()
+	defer registryMu.unlock()
+	out = new([]string)
+	for entry = defaultModules
+	{
+		append(out, entry.name)
+	}
+	ret out
+}
+
+// IsDefaultFacadeModule reports whether name is registered as a facade module.
+fn IsDefaultFacadeModule(name:string) bool
+{
+	if name == "runtime"
+	{
+		ret true
+	}
+	registryMu.lock()
+	defer registryMu.unlock()
+	ret defaultFacadeModules[name]
+}
+
+// StripShebang replaces a leading #! line with an empty line so line numbers
+// in parser and analyser diagnostics remain exact.
+fn StripShebang(content:string) string
+{
+	if !strings.HasPrefix(content, "#!")
+	{
+		ret content
+	}
+	nl = strings.IndexOf(content, "\n")
+	if nl < 0
+	{
+		ret ""
+	}
+	ret strings.Substring(content, nl, len(content) - nl)
+}
+
 extend class Engine
 {
+	fn installDefaultHosts()
+	{
+		registryMu.lock()
+		defer registryMu.unlock()
+		for entry = defaultModules
+		{
+			self.hostModules[entry.name] = entry
+		}
+		for entry = defaultKindMethods
+		{
+			self.hostKindMethods[entry.kind] = entry
+		}
+		for closer = defaultClosers
+		{
+			append(self.hostClosers, closer)
+		}
+		for mod, flag = defaultFacadeModules
+		{
+			if flag
+			{
+				self.facadeModules[mod] = true
+			}
+		}
+	}
+
+	fn registerModule(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+	{
+		self.hostModules[name] = new DefaultModuleEntry(name, handler)
+		self.facadeModules[name] = true
+	}
+
+	fn registerKindMethod(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+	{
+		self.hostKindMethods[kind] = new DefaultKindEntry(kind, handler)
+	}
+
+	fn registerCloser(closer:fn (Engine) bool)
+	{
+		append(self.hostClosers, closer)
+	}
+
+	fn registerFacadeModule(name:string)
+	{
+		self.facadeModules[name] = true
+	}
+
+	fn isFacade(module:string) bool
+	{
+		ret module == "runtime" or self.facadeModules[module]
+	}
+
+	fn setExtension(key:string, state:any)
+	{
+		self.extensions[key] = state
+	}
+
+	fn getExtension(key:string) any, bool
+	{
+		val, ok = self.extensions[key]
+		ret val, ok
+	}
+
+	fn closeHostResources()
+	{
+		for closer = self.hostClosers
+		{
+			_ = closer(self)
+		}
+	}
+
 	fn hostCall(module:string, member:string, args:[]Value, site:syntax.Node) HostCall
 	{
 		out = new HostCall
@@ -31,58 +222,11 @@ extend class Engine
 			out.value = self.copyBytesHost(args, site)
 			ret out
 		}
-		if module == "build"
+		entry, found = self.hostModules[module]
+		if found and entry != nil
 		{
 			out.handled = true
-			out.value = self.buildHost(member, args, site)
-			ret out
-		}
-		if module == "mehk"
-		{
-			out.handled = true
-			out.value = self.mehkHost(member, args, site)
-			ret out
-		}
-		if module == "os"
-		{
-			out.handled = true
-			out.value = self.osHost(member, args, site)
-			ret out
-		}
-		if module == "json"
-		{
-			out.handled = true
-			out.value = self.jsonHost(member, args, site)
-			ret out
-		}
-		if module == "uuid"
-		{
-			out.handled = true
-			out.value = self.uuidHost(member, args, site)
-			ret out
-		}
-		if module == "docs"
-		{
-			out.handled = true
-			out.value = self.docsHost(member, args, site)
-			ret out
-		}
-		if module == "net"
-		{
-			out.handled = true
-			out.value = self.netHost(member, args, site)
-			ret out
-		}
-		if module == "http"
-		{
-			out.handled = true
-			out.value = self.httpHost(member, args, site)
-			ret out
-		}
-		if module == "tls"
-		{
-			out.handled = true
-			out.value = self.tlsHost(member, args, site)
+			out.value = entry.handler(self, member, args, site)
 			ret out
 		}
 		ret out
@@ -174,9 +318,7 @@ extend class Engine
 	}
 
 	// stringsFast executes the hot string standard-library calls natively
-	// instead of interpreting their loops one statement at a time. It reports
-	// whether it handled the call so an unrecognised member still falls back to
-	// the interpreter, keeping the full strings surface available.
+	// instead of interpreting their loops one statement at a time.
 	fn stringsFast(member:string, args:[]Value, site:syntax.Node) Value, bool
 	{
 		if member == "Match" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
@@ -267,129 +409,6 @@ extend class Engine
 		ret new Value, false
 	}
 
-	fn jsonHost(member:string, args:[]Value, site:syntax.Node) Value
-	{
-		if member == "NewNull" and self.hostArgs(site, args, 0)
-		{
-			ret self.jsonValue(json.NewNull())
-		}
-		if member == "NewBool" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "bool")
-		{
-			ret self.jsonValue(json.NewBool(args[0].boolean))
-		}
-		if member == "NewNumber" and self.hostArgs(site, args, 1)
-		{
-			if args[0].kind == "float"
-			{
-				ret self.jsonValue(json.NewNumber(args[0].floating))
-			}
-			if args[0].kind == "int"
-			{
-				ret self.jsonValue(json.NewNumber(float(args[0].integer)))
-			}
-			self.fail(site, "host function requires numeric value")
-			ret new Value
-		}
-		if member == "NewString" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "string")
-		{
-			ret self.jsonValue(json.NewString(args[0].text))
-		}
-		if member == "NewArray" and self.hostArgs(site, args, 0)
-		{
-			ret self.jsonValue(json.NewArray())
-		}
-		if member == "NewObject" and self.hostArgs(site, args, 0)
-		{
-			ret self.jsonValue(json.NewObject())
-		}
-		if member == "Marshal" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "json")
-		{
-			ret self.stringValue(json.Marshal(args[0].project))
-		}
-		if member == "Parse" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "string")
-		{
-			value, err = json.Parse(args[0].text)
-			values = new([]Value)
-			append(values, self.jsonValue(value))
-			append(values, self.errorResult(err))
-			ret self.tupleValue(values)
-		}
-		ret self.unknownHost("json", member, site)
-	}
-
-	fn uuidHost(member:string, args:[]Value, site:syntax.Node) Value
-	{
-		if member == "New" and self.hostArgs(site, args, 0)
-		{
-			value, err = uuid.New()
-			out = new Value
-			out.kind = "uuid"
-			if err == nil
-			{
-				out.text = value.String()
-			}
-			values = new([]Value)
-			append(values, out)
-			append(values, self.errorResult(err))
-			ret self.tupleValue(values)
-		}
-		if member == "Parse" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "string")
-		{
-			value, err = uuid.Parse(args[0].text)
-			out = new Value
-			out.kind = "uuid"
-			if err == nil
-			{
-				out.text = value.String()
-			}
-			values = new([]Value)
-			append(values, out)
-			append(values, self.errorResult(err))
-			ret self.tupleValue(values)
-		}
-		ret self.unknownHost("uuid", member, site)
-	}
-
-	fn docsHost(member:string, args:[]Value, site:syntax.Node) Value
-	{
-		if member == "Generate" and self.hostArgs(site, args, 2) and self.hostKind(site, args[0], "string") and self.hostKind(site, args[1], "string")
-		{
-			ret self.intValue(docs.Generate(args[0].text, args[1].text))
-		}
-		if member == "Check" and self.hostArgs(site, args, 1) and self.hostKind(site, args[0], "string")
-		{
-			ret self.intValue(docs.Check(args[0].text))
-		}
-		ret self.unknownHost("docs", member, site)
-	}
-
-	fn uuidCall(n:syntax.Node, value:Value, args:[]Value) Value
-	{
-		if n.text == "String" and self.hostArgs(n, args, 0)
-		{
-			ret self.stringValue(value.text)
-		}
-		if n.text == "Equal" and self.hostArgs(n, args, 1) and self.hostKind(n, args[0], "uuid")
-		{
-			ret self.boolValue(value.text == args[0].text)
-		}
-		if n.text == "Bytes" and self.hostArgs(n, args, 0)
-		{
-			parsed, err = uuid.Parse(value.text)
-			if err != nil
-			{
-				self.fail(n, "invalid script UUID value")
-				ret new Value
-			}
-			out = new Value
-			out.kind = "bytes"
-			out.text = str(parsed.Bytes())
-			ret out
-		}
-		self.fail(n, "unregistered uuid.UUID method '" + n.text + "'")
-		ret new Value
-	}
-
 	fn intError(value:int64, err:error) Value
 	{
 		values = new([]Value)
@@ -411,10 +430,6 @@ extend class Engine
 		ret self.tupleValue(values)
 	}
 
-	// hostBytes converts the interpreter's opaque byte representation to the
-	// native byte slice expected by descriptor calls. Byte lists deliberately
-	// remain ordinary script lists; implicit numeric narrowing would otherwise
-	// hide malformed binary data at the host boundary.
 	fn hostBytes(site:syntax.Node, value:Value) []byte, bool
 	{
 		if value.kind == "bytes"

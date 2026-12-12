@@ -1,0 +1,276 @@
+@mod scriptmehk
+@inc check
+@inc json
+@inc os
+@inc script
+@inc syntax
+
+class MehkState
+{
+	e:scriptcore.Engine
+	planProjects:[]scriptcore.Value
+	planHandles:[]scriptcore.Value
+	planDirectories:[]string
+	planChildren:[]string
+	planParentFirst:bool
+	planFrozen:bool
+	mehkJson:[]json.JsonValue
+
+	fn init()
+	{
+		self.planProjects = new([]scriptcore.Value)
+		self.planHandles = new([]scriptcore.Value)
+		self.planDirectories = new([]string)
+		self.planChildren = new([]string)
+		self.mehkJson = new([]json.JsonValue)
+	}
+}
+
+fn mehkStateFor(e:scriptcore.Engine) MehkState
+{
+	s, ok = e.extensions["mehk":MehkState]
+	if ok and s != nil
+	{
+		s.e = e
+		ret s
+	}
+	s = new MehkState
+	s.e = e
+	e.extensions["mehk"] = s
+	ret s
+}
+
+fn wrapMehkJson(e:scriptcore.Engine, kind:string, value:json.JsonValue) scriptcore.Value
+{
+	s = mehkStateFor(e)
+	append(s.mehkJson, value)
+	v = new scriptcore.Value
+	v.kind = kind
+	v.integer = len(s.mehkJson)
+	ret v
+}
+
+fn unwrapMehkJson(e:scriptcore.Engine, v:scriptcore.Value) json.JsonValue
+{
+	if v == nil or v.integer < 1
+	{
+		ret nil
+	}
+	s = mehkStateFor(e)
+	if v.integer > len(s.mehkJson)
+	{
+		ret nil
+	}
+	ret s.mehkJson[v.integer - 1]
+}
+
+// MehkPlan retains source acquisition and semantic analysis for the hook pass.
+class MehkPlan
+{
+	inputs:check.SourceInputs
+	analyzer:check.Analyzer
+	items:[]syntax.Node
+	path:string
+	stdlib:string
+	target:string
+
+	fn init()
+	{
+		self.inputs = new check.SourceInputs
+		self.items = new([]syntax.Node)
+	}
+}
+
+fn mehkModuleHost(e:scriptcore.Engine, member:string, args:[]scriptcore.Value, site:syntax.Node) scriptcore.Value
+{
+	ret mehkStateFor(e).mehkHost(member, args, site)
+}
+
+fn buildModuleHost(e:scriptcore.Engine, member:string, args:[]scriptcore.Value, site:syntax.Node) scriptcore.Value
+{
+	ret mehkStateFor(e).buildHost(member, args, site)
+}
+
+fn projectKindCall(e:scriptcore.Engine, n:syntax.Node, v:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+{
+	ret mehkStateFor(e).projectCall(n, v, args)
+}
+
+fn targetKindCall(e:scriptcore.Engine, n:syntax.Node, v:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+{
+	ret mehkStateFor(e).targetCall(n, v, args)
+}
+
+fn installMehkHosts(e:scriptcore.Engine)
+{
+	e.registerModule("mehk", mehkModuleHost)
+	e.registerModule("build", buildModuleHost)
+	e.registerKindMethod("project", projectKindCall)
+	e.registerKindMethod("target", targetKindCall)
+}
+
+// RunMehkPlan executes the declarative mehkfile lifecycle and returns the
+// frozen plan consumed by the build driver.
+fn RunMehkPlan(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, platform:string) string, string
+{
+	ret RunPreparedMehkPlan(path, stdlib, target, runner, platform, new MehkPlan)
+}
+
+// RunPreparedMehkPlan evaluates the same analysed program on each hook pass.
+fn RunPreparedMehkPlan(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, platform:string, prepared:MehkPlan) string, string
+{
+	if prepared == nil
+	{
+		ret "", "error: missing mehk plan context"
+	}
+	if prepared.analyzer == nil
+	{
+		content, readError = prepared.inputs.read(path)
+		if readError != nil
+		{
+			ret "", "error: " + readError.str()
+		}
+		tokens = syntax.Lex(scriptcore.StripShebang(content))
+		p = new syntax.SyntaxParser(tokens)
+		items = p.parseFile()
+		if len(p.errors) > 0
+		{
+			ret "", path + ": script: " + p.errors[0]
+		}
+		for i = 0; i < len(items); i += 1
+		{
+			items[i].source = path
+		}
+		prepared.inputs.markRoot(path)
+		a = new check.Analyzer(stdlib, os.Dir(path), os.Dir(path), path)
+		a.CaptureAssignmentTypes()
+		a.sourceInputs = prepared.inputs
+		a.setTarget(target)
+		if !a.run(items)
+		{
+			if len(a.errors) > 0
+			{
+				ret "", a.errors[0]
+			}
+			ret "", path + ": script analysis failed"
+		}
+		prepared.analyzer = a
+		prepared.items = items
+		prepared.path = path
+		prepared.stdlib = stdlib
+		prepared.target = target
+	}
+	if path != prepared.path or stdlib != prepared.stdlib or target != prepared.target
+	{
+		ret "", "error: mehk plan context does not match its source or analysis target"
+	}
+	e = new scriptcore.Engine(prepared.analyzer, runner, new([]string), path)
+	installMehkHosts(e)
+	if !scriptcore.ValidateEngine(prepared.items, e)
+	{
+		ret "", e.error
+	}
+	ok = mehkStateFor(e).runMehkPlan(platform)
+	e.closeHostResources()
+	if !ok
+	{
+		ret e.output, e.error
+	}
+	ret e.output, ""
+}
+
+extend class MehkState
+{
+	fn isMehkProjectDeclaration(declaration:syntax.Node) bool
+	{
+		ret len(declaration.extra) == 1 and declaration.extra[0].text == "mehk.Project"
+	}
+
+	fn initialiseMehkProjectGlobals()
+	{
+		module = self.e.currentModule()
+		for declaration = self.e.analyser.moduleGlobals
+		{
+			owner = self.e.analyser.globalModules[declaration.text]
+			if owner != module or !self.isMehkProjectDeclaration(declaration)
+			{
+				continue
+			}
+			self.e.put(declaration.text, new scriptcore.Value)
+		}
+	}
+
+	fn runMehkPlan(platform:string) bool
+	{
+				self.e.push()
+		append(self.e.deferred, new([]scriptcore.Deferred))
+		self.e.initialiseRootConstants()
+		self.initialiseMehkProjectGlobals()
+		self.e.initialiseGlobals()
+		self.e.runInitHooks()
+		if len(self.e.error) == 0 and !self.e.exitRequested
+		{
+			self.e.statements(self.e.analyser.topLevelNodes)
+			self.e.runPlanHook("targets")
+			if len(platform) > 0
+			{
+				self.e.runPlanHook("targets" + platform)
+			}
+			self.e.runPlanHook("configure")
+			self.planFrozen = true
+			cleaning, requested = os.Getenv("MEHK_CLEAN")
+			if requested and cleaning == "1"
+			{
+				self.e.runPlanHook("cleanup")
+			}
+			aftering, afterRequested = os.Getenv("MEHK_AFTER")
+			if afterRequested and aftering == "1"
+			{
+				self.e.runPlanHook("after")
+			}
+		}
+		self.e.runDeferred()
+		self.e.pop()
+		if len(self.e.error) > 0
+		{
+			ret false
+		}
+		if self.e.exitRequested and self.e.exitStatus != 0
+		{
+			self.e.error = self.e.progname + ": mehkfile exited with status " + self.e.exitStatus.str()
+			ret false
+		}
+		root = json.NewObject()
+		projects = json.NewArray()
+		for project = self.planProjects
+		{
+			projects.Append(unwrapMehkJson(self.e, project))
+		}
+		root.Set("projects", projects)
+		if len(self.planChildren) > 0
+		{
+			children = json.NewArray()
+			for directory = self.planChildren
+			{
+				children.Append(json.NewString(directory))
+			}
+			root.Set("children", children)
+		}
+		if self.planParentFirst
+		{
+			root.Set("parentFirst", json.NewBool(true))
+		}
+		hooks = json.NewArray()
+		for name = ["after", "cleanup"]
+		{
+			_, present = self.e.analyser.functionNodes[name]
+			if present
+			{
+				hooks.Append(json.NewString(name))
+			}
+		}
+		root.Set("hooks", hooks)
+		self.e.output = json.Marshal(root) + "\n"
+		ret true
+	}
+}
