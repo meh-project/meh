@@ -2,6 +2,7 @@
 @inc check
 @inc os
 @inc script
+@inc shell
 @inc strings
 @inc syntax
 @inc term
@@ -19,6 +20,7 @@ class ReplSession
 	stmts:[]string
 	varNames:[]string
 	editor:linedit.Editor
+	sourceInputs:check.SourceInputs
 	useAnsi:bool
 
 	fn init(stdlib:string, target:string)
@@ -30,7 +32,26 @@ class ReplSession
 		self.stmts = new([]string)
 		self.varNames = new([]string)
 		self.editor = linedit.New()
+		self.sourceInputs = new check.SourceInputs
+		self.sourceInputs.editorView = true
+		self.sourceInputs.editorFiles = new(map[string]syntax.EditorSource)
+		self.sourceInputs.editorBuffers = new(map[string]string)
 		self.useAnsi = term.IsTerminal(1)
+	}
+
+	fn completionCandidates() []string
+	{
+		out = [":help", ":quit", ":reset", ":vars", ":type", ":load", ":modules", "@inc", "println(", "print(", "fn", "class", "struct", "for", "if", "match", "select", "co", "new("]
+		for i = 0; i < len(self.varNames); i += 1
+		{
+			append(out, self.varNames[i])
+		}
+		mods = scriptcore.RegisteredDefaultModules()
+		for i = 0; i < len(mods); i += 1
+		{
+			append(out, mods[i])
+		}
+		ret out
 	}
 
 	fn reset()
@@ -143,7 +164,7 @@ class ReplSession
 		if strings.HasPrefix(trimmed, "@inc ")
 		{
 			src = self.buildSource(trimmed, "", "", false)
-			_, err, status = script.RunSource(src, "<repl>", ".", self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
+			_, err, status = script.RunSourceCached(src, "<repl>", ".", self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
 			if len(err) > 0 or status != 0
 			{
 				_, _ = os.Stderr().writeStr(err + "\n")
@@ -155,7 +176,7 @@ class ReplSession
 		if isDeclStart(trimmed)
 		{
 			src = self.buildSource("", line, "", false)
-			_, err, status = script.RunSource(src, "<repl>", ".", self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
+			_, err, status = script.RunSourceCached(src, "<repl>", ".", self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
 			if len(err) > 0 or status != 0
 			{
 				_, _ = os.Stderr().writeStr(err + "\n")
@@ -169,7 +190,7 @@ class ReplSession
 		{
 			wrapped = "_ms_expr_res = (" + trimmed + ")\n\tprintln(_ms_expr_res)"
 			src = self.buildSource("", "", wrapped, true)
-			out, err, status = script.RunSource(src, "<repl>", ".", self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
+			out, err, status = script.RunSourceCached(src, "<repl>", ".", self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
 			if len(err) == 0 and status == 0
 			{
 				self.printAfterMark(out)
@@ -178,7 +199,7 @@ class ReplSession
 		}
 		// Otherwise execute as a statement and commit on success.
 		src = self.buildSource("", "", line, true)
-		out, err, status = script.RunSource(src, "<repl>", ".", self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
+		out, err, status = script.RunSourceCached(src, "<repl>", ".", self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
 		if len(err) > 0 or status != 0
 		{
 			_, _ = os.Stderr().writeStr(err + "\n")
@@ -201,7 +222,7 @@ class ReplSession
 			ret
 		}
 		src = self.buildSource("", "", "_ms_type_probe = (" + trimmed + ")\n\tprintln(type(_ms_type_probe))", true)
-		out, err, status = script.RunSource(src, "<repl>", ".", self.stdlib, self.target, nil, new([]string), false, false)
+		out, err, status = script.RunSourceCached(src, "<repl>", ".", self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, false)
 		if len(err) > 0 or status != 0
 		{
 			_, _ = os.Stderr().writeStr(err + "\n")
@@ -218,6 +239,13 @@ class ReplSession
 			println("usage: :load <path>")
 			ret
 		}
+		expanded, xerr = shell.ExpandVars(trimmed)
+		if xerr != nil
+		{
+			_, _ = os.Stderr().writeStr("error: " + xerr.str() + "\n")
+			ret
+		}
+		trimmed = expanded
 		content, rerr = os.Readfile(trimmed)
 		if rerr != nil
 		{
@@ -245,7 +273,7 @@ class ReplSession
 		if len(strings.Trim(keptDecl)) > 0 or len(newImports) > 0
 		{
 			src = self.buildSource(extraImportBlock, keptDecl, "", false)
-			_, err, status = script.RunSource(src, trimmed, os.Dir(trimmed), self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
+			_, err, status = script.RunSourceCached(src, trimmed, os.Dir(trimmed), self.sourceInputs, self.stdlib, self.target, nil, new([]string), false, self.useAnsi)
 			if len(err) > 0 or status != 0
 			{
 				_, _ = os.Stderr().writeStr(err + "\n")
@@ -531,6 +559,7 @@ fn RunRepl(stdlib:string, target:string) int64
 {
 	session = new ReplSession(stdlib, target)
 	reader = new LineReader
+	interactive = term.IsTerminal(0) and term.IsTerminal(1)
 	if term.IsTerminal(1)
 	{
 		println("Meh script REPL (ms) — type :help for commands, :quit to exit")
@@ -538,11 +567,27 @@ fn RunRepl(stdlib:string, target:string) int64
 	pending = ""
 	for
 	{
-		_, _ = os.Stdout().writeStr(session.promptText(len(pending) > 0))
-		line, ok = reader.readLine()
+		prompt = session.promptText(len(pending) > 0)
+		line = ""
+		ok = false
+		interrupted = false
+		if interactive
+		{
+			line, ok, interrupted = readInteractiveLine(session.editor, prompt, session.completionCandidates())
+		}
+		else
+		{
+			_, _ = os.Stdout().writeStr(prompt)
+			line, ok = reader.readLine()
+		}
+		if interrupted
+		{
+			pending = ""
+			continue
+		}
 		if !ok
 		{
-			if term.IsTerminal(1)
+			if term.IsTerminal(1) and !interactive
 			{
 				println("")
 			}
@@ -569,7 +614,6 @@ fn RunRepl(stdlib:string, target:string) int64
 		{
 			continue
 		}
-		session.editor.replace(pending)
 		session.evalLine(pending)
 		pending = ""
 	}
