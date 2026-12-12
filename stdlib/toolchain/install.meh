@@ -1,0 +1,455 @@
+@mod toolchain
+@inc json
+@inc object/elfobj
+@inc os
+@inc strings
+
+const maxStartupObjectBytes:int64 = 16777216
+
+// HostPlatform returns the normalised host platform string (for example
+// "darwin-arm64" or "linux-x86_64") used to select host-specific tool assets.
+fn HostPlatform() string
+{
+	arch = build.Arch()
+	if arch == "aarch64"
+	{
+		arch = "arm64"
+	}
+	if arch == "amd64"
+	{
+		arch = "x86_64"
+	}
+	ret build.OS() + "-" + arch
+}
+
+// Install downloads, verifies, extracts, and publishes the toolchain identified
+// by id into the shared cache. It returns (installedDir, alreadyInstalled, err).
+fn Install(id:string, opts:InstallOptions) string, bool, error
+{
+	if opts == nil
+	{
+		opts = new InstallOptions
+	}
+	spec, found = Find(id)
+	if !found
+	{
+		ret "", false, error("unknown toolchain '" + id + "'")
+	}
+	host = ""
+	if len(spec.assets) > 0
+	{
+		host = HostPlatform()
+		hostError = selectHostAsset(spec, host)
+		if hostError != nil
+		{
+			ret "", false, hostError
+		}
+	}
+	if opts.url != ""
+	{
+		spec.url = opts.url
+		spec.devURL = ""
+		spec.devSHA256 = ""
+		spec.headersURL = ""
+		spec.headersSHA256 = ""
+	}
+	if opts.sha256 != ""
+	{
+		spec.sha256 = opts.sha256
+	}
+	root = CacheRoot()
+	lock, lockError = acquireLock(root + ".lock")
+	if lockError != nil
+	{
+		ret "", false, lockError
+	}
+	defer os.Close(lock)
+	mkdirError = os.Mkdirall(root, 0o755)
+	if mkdirError != nil
+	{
+		ret "", false, mkdirError
+	}
+	existing, _ = Installed(id)
+	if (existing != "") and !opts.reinstall
+	{
+		ret existing, true, nil
+	}
+	token = os.Pid().str() + "-" + nano().str()
+	work = os.PathJoin(root, ".meh-plugin-" + token)
+	workError = os.Mkdir(work, 0o700)
+	if workError != nil
+	{
+		ret "", false, workError
+	}
+	defer removeTree(work)
+	payload = os.PathJoin(work, "payload")
+	payloadError = downloadPayload(spec, work, payload)
+	if payloadError != nil
+	{
+		ret "", false, payloadError
+	}
+	manifest = json.NewObject()
+	manifest.Set("id", json.NewString(id))
+	manifest.Set("version", json.NewString(spec.version))
+	manifest.Set("url", json.NewString(spec.url))
+	manifest.Set("sha256", json.NewString(spec.sha256))
+	if host != ""
+	{
+		manifest.Set("host", json.NewString(host))
+	}
+	if spec.devURL != ""
+	{
+		manifest.Set("devURL", json.NewString(spec.devURL))
+		manifest.Set("devSHA256", json.NewString(spec.devSHA256))
+	}
+	if spec.headersURL != ""
+	{
+		manifest.Set("headersURL", json.NewString(spec.headersURL))
+		manifest.Set("headersSHA256", json.NewString(spec.headersSHA256))
+	}
+	manifestError = os.Writefile(os.PathJoin(payload, "manifest.json"), json.Marshal(manifest) + "\n")
+	if manifestError != nil
+	{
+		ret "", false, manifestError
+	}
+	dir = os.PathJoin(root, id + "@" + spec.version)
+	publishError = publishPayload(payload, dir, token, opts.reinstall)
+	if publishError != nil
+	{
+		ret "", false, publishError
+	}
+	installed, _ = Installed(id)
+	ret installed, false, nil
+}
+
+// Remove deletes an installed toolchain from the shared cache. Returns true if
+// a toolchain was removed, or false when it was not installed.
+fn Remove(id:string) bool, error
+{
+	root = CacheRoot()
+	lock, lockError = acquireLock(root + ".lock")
+	if lockError != nil
+	{
+		ret false, lockError
+	}
+	defer os.Close(lock)
+	_, version = Installed(id)
+	if version == ""
+	{
+		ret false, nil
+	}
+	failure = removeTree(os.PathJoin(root, id + "@" + version))
+	if failure != ""
+	{
+		ret false, error("could not remove '" + id + "': " + failure)
+	}
+	ret true, nil
+}
+
+// Clear removes all cached toolchains from CacheRoot().
+fn Clear() error
+{
+	root = CacheRoot()
+	lock, lockError = acquireLock(root + ".lock")
+	if lockError != nil
+	{
+		ret lockError
+	}
+	defer os.Close(lock)
+	if !os.Isdir(root)
+	{
+		ret nil
+	}
+	failure = removeTree(root)
+	if failure != ""
+	{
+		ret error("could not clear toolchain cache: " + failure)
+	}
+	ret nil
+}
+
+fn selectHostAsset(spec:Spec, host:string) error
+{
+	for asset = spec.assets
+	{
+		if asset.host != host
+		{
+			continue
+		}
+		spec.url = asset.url
+		spec.sha256 = asset.sha256
+		ret nil
+	}
+	ret error("unsupported host '" + host + "' for '" + spec.id + "'")
+}
+
+fn downloadPayload(spec:Spec, work:string, payload:string) error
+{
+	archive = os.PathJoin(work, "component.archive")
+	e = Download(spec.url, spec.sha256, archive)
+	if e != nil
+	{
+		ret error("could not download '" + spec.id + "': " + e.str())
+	}
+	if spec.devURL != ""
+	{
+		ret extractAlpineMusl(spec, archive, work, payload)
+	}
+	if (spec.id == "toolchain.freebsd-arm64") or (spec.id == "toolchain.freebsd-amd64")
+	{
+		e = os.Mkdir(payload, 0o755)
+		if e != nil
+		{
+			ret e
+		}
+		e = extractTarPaths(archive, payload, "-xJf", ["./lib", "./libexec/ld-elf.so.1", "./usr/include", "./usr/lib"])
+		if e != nil
+		{
+			ret e
+		}
+		if !os.Exists(os.PathJoin(payload, "usr/lib/crt1.o")) or !os.Exists(os.PathJoin(payload, "usr/include/stdio.h"))
+		{
+			ret error("incomplete FreeBSD sysroot '" + spec.id + "'")
+		}
+		ret nil
+	}
+	e = os.Mkdir(payload, 0o755)
+	if e != nil
+	{
+		ret e
+	}
+	e = extractTarPaths(archive, payload, "-xzf", ["--strip-components=1"])
+	if e != nil
+	{
+		ret e
+	}
+	if (spec.id == "toolchain.wasm32-wasi") and (!os.IsExecutable(os.PathJoin(payload, "bin/clang")) or !os.IsExecutable(os.PathJoin(payload, "bin/wasm-ld")) or !os.Isdir(os.PathJoin(payload, "share/wasi-sysroot")))
+	{
+		ret error("incomplete WASI SDK '" + spec.id + "'")
+	}
+	ret nil
+}
+
+fn extractAlpineMusl(spec:Spec, runtimeArchive:string, work:string, payload:string) error
+{
+	development = os.PathJoin(work, "musl-dev.apk")
+	e = Download(spec.devURL, spec.devSHA256, development)
+	if e != nil
+	{
+		ret error("could not download musl development files for '" + spec.id + "': " + e.str())
+	}
+	e = os.Mkdir(payload, 0o755)
+	if e != nil
+	{
+		ret e
+	}
+	e = extractTarPaths(runtimeArchive, payload, "-xzf", ["lib/"])
+	if e != nil
+	{
+		ret e
+	}
+	e = extractTarPaths(development, payload, "-xzf", ["usr/"])
+	if e != nil
+	{
+		ret e
+	}
+	if spec.headersURL != ""
+	{
+		headers = os.PathJoin(work, "linux-headers.apk")
+		e = Download(spec.headersURL, spec.headersSHA256, headers)
+		if e != nil
+		{
+			ret error("could not download Linux kernel headers for '" + spec.id + "': " + e.str())
+		}
+		e = extractTarPaths(headers, payload, "-xzf", ["usr/include/"])
+		if e != nil
+		{
+			ret e
+		}
+	}
+	// Strip Alpine's compressed debug sections from CRT startup objects so
+	// native linkers (such as mld) can link them directly.
+	for startup = ["Scrt1.o", "crti.o", "crtn.o"]
+	{
+		path = os.PathJoin(payload, "usr/lib/" + startup)
+		content, _, readError = os.ReadfileBytesInfoWithLimit(path, maxStartupObjectBytes)
+		if readError != nil
+		{
+			ret error(path + ": " + readError.str())
+		}
+		stripped, stripError = elfobj.StripRelocatableDebug(content)
+		if stripError != nil
+		{
+			ret error(path + ": " + stripError.str())
+		}
+		writeError = writeBytesFile(path, stripped, 0o644)
+		if writeError != nil
+		{
+			ret error(path + ": " + writeError.str())
+		}
+	}
+	if !os.Isreg(os.PathJoin(payload, "usr/lib/Scrt1.o")) and !os.Isreg(os.PathJoin(payload, "usr/lib/crt1.o"))
+	{
+		ret error("incomplete musl sysroot '" + spec.id + "': missing CRT startup objects")
+	}
+	if !HasCHeaders(payload)
+	{
+		ret error("incomplete musl sysroot '" + spec.id + "': missing C headers")
+	}
+	if (spec.headersURL != "") and !HasLinuxHeaders(payload)
+	{
+		ret error("incomplete musl sysroot '" + spec.id + "': missing Linux kernel headers")
+	}
+	ret nil
+}
+
+fn extractTarPaths(archive:string, payload:string, flags:string, paths:[]string) error
+{
+	args = ["tar", flags, archive, "-C", payload]
+	for path = paths
+	{
+		append(args, path)
+	}
+	result, runError = os.Run(args)
+	if runError != nil
+	{
+		ret error("could not extract tool archive: " + runError.str())
+	}
+	if (len(result) < 3) or (result[2] != "0")
+	{
+		stderr = ""
+		if len(result) >= 2
+		{
+			stderr = strings.Trim(result[1])
+		}
+		ret error("could not extract tool archive: " + stderr)
+	}
+	ret nil
+}
+
+fn publishPayload(payload:string, dir:string, token:string, reinstall:bool) error
+{
+	info, e = os.Lstat(dir)
+	if e != nil
+	{
+		ret os.Rename(payload, dir)
+	}
+	if !info.IsDir()
+	{
+		ret error("plugin destination is not a directory: " + dir)
+	}
+	if !reinstall
+	{
+		ret error("installation directory already exists at " + dir + "; use --reinstall to replace it")
+	}
+	generations = os.PathJoin(dir, ".meh-generations")
+	genInfo, ge = os.Lstat(generations)
+	if (ge == nil) and !genInfo.IsDir()
+	{
+		ret error("plugin generations path is not a directory")
+	}
+	e = os.Mkdirall(generations, 0o755)
+	if e != nil
+	{
+		ret e
+	}
+	destination = os.PathJoin(generations, token)
+	e = os.Rename(payload, destination)
+	if e != nil
+	{
+		ret e
+	}
+	marker = os.PathJoin(dir, ".meh-active")
+	e = atomicWriteFile(marker, token + "\n")
+	if e != nil
+	{
+		_ = removeTree(destination)
+		ret e
+	}
+	ret nil
+}
+
+fn atomicWriteFile(path:string, content:string) error
+{
+	tmp = path + ".tmp-" + os.Pid().str() + "-" + nano().str()
+	e = os.Writefile(tmp, content)
+	if e != nil
+	{
+		ret e
+	}
+	e = os.Rename(tmp, path)
+	if e != nil
+	{
+		_ = os.Remove(tmp)
+		ret e
+	}
+	ret nil
+}
+
+fn writeBytesFile(path:string, data:[]byte, mode:int64) error
+{
+	file, e = os.Create(path, mode)
+	if e != nil
+	{
+		ret e
+	}
+	written:int64 = 0
+	for written < len(data)
+	{
+		n, we = file.write(data[written:len(data)])
+		if we != nil
+		{
+			_ = file.close()
+			ret we
+		}
+		if n <= 0
+		{
+			_ = file.close()
+			ret error("short write to " + path)
+		}
+		written += n
+	}
+	ret file.close()
+}
+
+fn removeTree(dir:string) string
+{
+	for (len(dir) > 1) and (strings.HasSuffix(dir, "/") or ((os.Separator == "\\") and strings.HasSuffix(dir, "\\") and !((len(dir) == 3) and (strbytes(dir)[1] == 58))))
+	{
+		dir = strings.Substring(dir, 0, len(dir) - 1)
+	}
+	info, e = os.Lstat(dir)
+	if e != nil
+	{
+		ret ""
+	}
+	if !info.IsDir()
+	{
+		re = os.Remove(dir)
+		if re != nil
+		{
+			ret re.str()
+		}
+		ret ""
+	}
+	entries, de = os.Readdir(dir)
+	if de != nil
+	{
+		ret de.str()
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		child = os.PathJoin(dir, entries[i])
+		failure = removeTree(child)
+		if failure != ""
+		{
+			ret failure
+		}
+	}
+	re = os.Remove(dir)
+	if re != nil
+	{
+		ret re.str()
+	}
+	ret ""
+}

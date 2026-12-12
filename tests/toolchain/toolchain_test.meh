@@ -1,0 +1,121 @@
+@mod main
+@inc json
+@inc os
+@inc test
+@inc toolchain
+
+fn testCatalogAndTargets(t:test.Tester)
+{
+	specs = toolchain.Catalog()
+	t.expect(len(specs) >= 5, "catalog has bundled toolchains")
+
+	muslArm, ok = toolchain.Find("toolchain.aarch64-linux-musl")
+	t.expect(ok, "find aarch64-linux-musl")
+	t.expect(muslArm.devURL != "", "aarch64-linux-musl has devURL")
+	t.expect(muslArm.headersURL != "", "aarch64-linux-musl has headersURL")
+	t.expect(len(muslArm.headersSHA256) == 64, "aarch64-linux-musl has 64-char headersSHA256")
+
+	muslX64, ok2 = toolchain.Find("toolchain.x86_64-linux-musl")
+	t.expect(ok2, "find x86_64-linux-musl")
+	t.expect(muslX64.headersURL != "", "x86_64-linux-musl has headersURL")
+	t.expect(len(muslX64.headersSHA256) == 64, "x86_64-linux-musl has 64-char headersSHA256")
+
+	_, missing = toolchain.Find("toolchain.does-not-exist")
+	t.expect(!missing, "unknown toolchain returns false")
+
+	t.expect(toolchain.IDForTarget("freebsd/arm64") == "toolchain.freebsd-arm64", "freebsd/arm64")
+	t.expect(toolchain.IDForTarget("aarch64-unknown-freebsd") == "toolchain.freebsd-arm64", "aarch64-unknown-freebsd")
+	t.expect(toolchain.IDForTarget("freebsd/amd64") == "toolchain.freebsd-amd64", "freebsd/amd64")
+	t.expect(toolchain.IDForTarget("x86_64-unknown-freebsd") == "toolchain.freebsd-amd64", "x86_64-unknown-freebsd")
+	t.expect(toolchain.IDForTarget("aarch64-unknown-linux-musl") == "toolchain.aarch64-linux-musl", "aarch64-linux-musl")
+	t.expect(toolchain.IDForTarget("x86_64-unknown-linux-musl") == "toolchain.x86_64-linux-musl", "x86_64-linux-musl")
+	t.expect(toolchain.IDForTarget("wasm32-wasi") == "toolchain.wasm32-wasi", "wasm32-wasi")
+
+	// GNU targets must never silently map to musl.
+	t.expect(toolchain.IDForTarget("x86_64-unknown-linux-gnu") == "", "x86_64-linux-gnu stays distinct")
+	t.expect(toolchain.IDForTarget("aarch64-unknown-linux-gnu") == "", "aarch64-linux-gnu stays distinct")
+	t.expect(toolchain.IDForTarget("linux/amd64") == "", "ambiguous linux/amd64 does not guess")
+}
+
+fn testCacheDiscoveryAndGenerations(t:test.Tester)
+{
+	origPlugin, hadPlugin = os.Getenv("MEH_PLUGIN_DIR")
+	tmpRoot = os.PathJoin(os.Tempdir(), "meh-toolchain-test-" + os.Pid().str() + "-" + nano().str())
+	e = os.Mkdirall(tmpRoot, 0o755)
+	t.expect(e == nil, "mkdir temp plugin root")
+	_ = os.Setenv("MEH_PLUGIN_DIR", tmpRoot)
+	defer restorePluginDir(origPlugin, hadPlugin, tmpRoot)
+
+	t.expect(toolchain.CacheRoot() == tmpRoot, "MEH_PLUGIN_DIR overrides CacheRoot")
+
+	// Explicit --sysroot always wins, even for glibc or when cache is empty.
+	explicitPath, explicitID, explicitErr = toolchain.ResolveSysroot("x86_64-unknown-linux-gnu", "/custom/sysroot")
+	t.expect(explicitErr == nil, "explicit sysroot succeeds")
+	t.expect(explicitPath == "/custom/sysroot", "explicit sysroot wins")
+	t.expect(explicitID == "", "explicit sysroot returns empty toolchain id")
+
+	// Empty cache returns missing error with matching toolchain id, no download.
+	missPath, missID, missErr = toolchain.ResolveSysroot("x86_64-unknown-linux-musl", "")
+	t.expect(missErr != nil, "missing musl returns error")
+	t.expect(missPath == "", "missing musl returns empty path")
+	t.expect(missID == "toolchain.x86_64-linux-musl", "missing musl reports id")
+
+	// Seed a valid musl sysroot in legacy layout.
+	spec, _ = toolchain.Find("toolchain.x86_64-linux-musl")
+	installDir = os.PathJoin(tmpRoot, spec.id + "@" + spec.version)
+	t.expect(os.Mkdirall(os.PathJoin(installDir, "usr/lib"), 0o755) == nil, "mkdir usr/lib")
+	t.expect(os.Mkdirall(os.PathJoin(installDir, "usr/include/linux"), 0o755) == nil, "mkdir usr/include/linux")
+	t.expect(os.Writefile(os.PathJoin(installDir, "usr/lib/Scrt1.o"), "crt") == nil, "write Scrt1.o")
+	t.expect(os.Writefile(os.PathJoin(installDir, "usr/include/stdio.h"), "stdio") == nil, "write stdio.h")
+	t.expect(os.Writefile(os.PathJoin(installDir, "usr/include/linux/limits.h"), "limits") == nil, "write linux/limits.h")
+	manifest = json.NewObject()
+	manifest.Set("id", json.NewString(spec.id))
+	manifest.Set("version", json.NewString(spec.version))
+	t.expect(os.Writefile(os.PathJoin(installDir, "manifest.json"), json.Marshal(manifest) + "\n") == nil, "write manifest")
+
+	gotPath, gotID, gotErr = toolchain.ResolveSysroot("x86_64-unknown-linux-musl", "")
+	t.expect(gotErr == nil, "resolve seeded musl")
+	t.expect(gotPath == installDir, "resolve returns seeded dir")
+	t.expect(gotID == spec.id, "resolve returns spec id")
+	t.expect(toolchain.HasCHeaders(gotPath), "HasCHeaders true")
+	t.expect(toolchain.HasLinuxHeaders(gotPath), "HasLinuxHeaders true")
+
+	// Even with musl installed, glibc must NOT silently pick it up.
+	gnuPath, gnuID, gnuErr = toolchain.ResolveSysroot("x86_64-unknown-linux-gnu", "")
+	t.expect(gnuErr != nil, "glibc does not substitute musl")
+	t.expect(gnuPath == "", "glibc path empty")
+	t.expect(gnuID == "", "glibc id empty")
+
+	// Immutable generation switch via .meh-active.
+	genDir = os.PathJoin(installDir, ".meh-generations/42-100")
+	t.expect(os.Mkdirall(os.PathJoin(genDir, "usr/lib"), 0o755) == nil, "mkdir gen usr/lib")
+	t.expect(os.Writefile(os.PathJoin(genDir, "usr/lib/crt1.o"), "crt") == nil, "write gen crt1.o")
+	t.expect(os.Writefile(os.PathJoin(genDir, "manifest.json"), json.Marshal(manifest) + "\n") == nil, "write gen manifest")
+	t.expect(os.Writefile(os.PathJoin(installDir, ".meh-active"), "42-100\n") == nil, "write .meh-active")
+
+	activePath, activeVer = toolchain.Installed(spec.id)
+	t.expect(activePath == genDir, "active generation resolved")
+	t.expect(activeVer == spec.version, "active version matches")
+
+	// SHA256File matches known digest for "abc".
+	sample = os.PathJoin(tmpRoot, "sample.txt")
+	t.expect(os.Writefile(sample, "abc") == nil, "write sample")
+	digest, shaErr = toolchain.SHA256File(sample)
+	t.expect(shaErr == nil, "SHA256File ok")
+	t.expect(digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA256File matches expected digest")
+}
+
+fn restorePluginDir(orig:string, had:bool, tmpRoot:string)
+{
+	// Clear the temporary test cache while MEH_PLUGIN_DIR still points at tmpRoot.
+	_ = toolchain.Clear()
+	_ = os.Remove(tmpRoot + ".lock")
+	if had
+	{
+		_ = os.Setenv("MEH_PLUGIN_DIR", orig)
+	}
+	else
+	{
+		_ = os.Unsetenv("MEH_PLUGIN_DIR")
+	}
+}

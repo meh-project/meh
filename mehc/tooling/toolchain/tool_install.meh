@@ -1,8 +1,7 @@
 @mod mehc
-@inc object/elfobj
-@inc json
 @inc os
 @inc strings
+@inc toolchain
 
 fn chooseTool() string, error
 {
@@ -32,7 +31,7 @@ fn chooseTool() string, error
 		ret "", nil
 	}
 	choice, valid = parseInt(line)
-	if !valid or choice < 1 or choice > len(plugins)
+	if !valid or (choice < 1) or (choice > len(plugins))
 	{
 		ret "", error("invalid component number '" + line + "'")
 	}
@@ -43,49 +42,6 @@ fn toolInstallError(e:error) int64
 {
 	diagnosticMessage("error: " + e.str())
 	ret 1
-}
-
-fn toolInstallHost() string, error
-{
-	u, e = os.Uname()
-	if e != nil
-	{
-		ret "", e
-	}
-	if len(u) < 2
-	{
-		ret "", error("could not identify the host for tool installation")
-	}
-	system = strings.ToLower(u[0])
-	machine = u[len(u) - 1]
-	if system == "darwin"
-	{
-		machine = darwinHostMachine(machine)
-	}
-	if machine == "aarch64"
-	{
-		machine = "arm64"
-	}
-	if machine == "amd64"
-	{
-		machine = "x86_64"
-	}
-	ret system + "-" + machine, nil
-}
-
-fn selectToolHostAsset(plugin:PluginSpec, host:string) error
-{
-	for asset = plugin.assets
-	{
-		if asset.host != host
-		{
-			continue
-		}
-		plugin.url = asset.url
-		plugin.sha256 = asset.sha256
-		ret nil
-	}
-	ret error("unsupported host '" + host + "' for '" + plugin.id + "'")
 }
 
 fn installTool(id:string, url:string, sha:string, reinstall:bool) int64
@@ -110,240 +66,63 @@ fn installTool(id:string, url:string, sha:string, reinstall:bool) int64
 		eprintln("mehc: unknown component '{}'", id)
 		ret 2
 	}
-	host = ""
-	if len(plugin.assets) > 0
-	{
-		selectedHost, hostError = toolInstallHost()
-		if hostError != nil
-		{
-			ret toolInstallError(hostError)
-		}
-		host = selectedHost
-		hostError = selectToolHostAsset(plugin, host)
-		if hostError != nil
-		{
-			ret toolInstallError(hostError)
-		}
-	}
-	if url != ""
-	{
-		plugin.url = url
-		plugin.devURL = ""
-		plugin.devSHA256 = ""
-	}
-	if sha != ""
-	{
-		plugin.sha256 = sha
-	}
-	root = pluginRoot()
-	lock, e = beginPluginMutation(root)
+	opts = new toolchain.InstallOptions
+	opts.url = url
+	opts.sha256 = sha
+	opts.reinstall = reinstall
+	installed, already, e = toolchain.Install(id, opts)
 	if e != nil
 	{
 		ret toolInstallError(e)
 	}
-	defer os.Close(lock)
-	e = os.Mkdirall(root, 0o755)
-	if e != nil
-	{
-		ret toolInstallError(e)
-	}
-	dir = os.PathJoin(root, id + "@" + plugin.version)
-	if installedPluginVersion(id) != "" and !reinstall
+	if already
 	{
 		println("plugin '{}' is already installed", id)
 		ret 0
 	}
-	token = os.Pid().str() + "-" + nano().str()
-	work = os.PathJoin(root, ".meh-plugin-" + token)
-	e = os.Mkdir(work, 0o700)
-	if e != nil
-	{
-		ret toolInstallError(e)
-	}
-	defer removeTree(work)
-	payload = os.PathJoin(work, "payload")
-	e = downloadToolPayload(plugin, work, payload)
-	if e != nil
-	{
-		ret toolInstallError(e)
-	}
-	manifest = json.NewObject()
-	manifest.Set("id", json.NewString(id))
-	manifest.Set("version", json.NewString(plugin.version))
-	manifest.Set("url", json.NewString(plugin.url))
-	manifest.Set("sha256", json.NewString(plugin.sha256))
-	if host != ""
-	{
-		manifest.Set("host", json.NewString(host))
-	}
-	if plugin.devURL != ""
-	{
-		manifest.Set("devURL", json.NewString(plugin.devURL))
-		manifest.Set("devSHA256", json.NewString(plugin.devSHA256))
-	}
-	e = os.Writefile(os.PathJoin(payload, "manifest.json"), json.Marshal(manifest) + "\n")
-	if e != nil
-	{
-		ret toolInstallError(e)
-	}
-	e = publishToolPayload(payload, dir, token, reinstall)
-	if e != nil
-	{
-		ret toolInstallError(e)
-	}
-	installed, _ = installedPlugin(id)
 	println("installed {} v{} at {}", id, plugin.version, installed)
 	ret 0
 }
 
-fn publishToolPayload(payload:string, dir:string, token:string, reinstall:bool) error
+// promptInstallMissingToolchain offers interactive on-demand installation when
+// a build requires a known cross sysroot that is not yet in the shared cache.
+// Non-interactive builds (CI, pipes, scripts) never prompt or download.
+fn promptInstallMissingToolchain(o:BuildOptions) BuildOptions
 {
-	info, e = os.Lstat(dir)
+	if (o.missingToolchainID == "") or !os.Isatty(0) or !os.Isatty(2)
+	{
+		ret o
+	}
+	id = o.missingToolchainID
+	target = selectedTarget(o)
+	line, e = os.Input("Missing sysroot for '" + target + "' (" + id + "). Install now? [y/N]: ")
 	if e != nil
 	{
-		ret os.Rename(payload, dir)
+		ret o
 	}
-	if !info.IsDir()
+	answer = strings.ToLower(strings.Trim(line))
+	if (answer != "y") and (answer != "yes")
 	{
-		ret error("plugin destination is not a directory: " + dir)
+		ret o
 	}
-	if !reinstall
+	plugin, found = findPlugin(id)
+	opts = new toolchain.InstallOptions
+	installed, _, installError = toolchain.Install(id, opts)
+	if installError != nil
 	{
-		ret error("installation directory already exists at " + dir + "; use --reinstall to replace it")
+		o.toolchainError = "error: " + installError.str()
+		o.missingToolchainID = ""
+		ret o
 	}
-	generations = os.PathJoin(dir, ".meh-generations")
-	info, e = os.Lstat(generations)
-	if e == nil and !info.IsDir()
+	if found
 	{
-		ret error("plugin generations path is not a directory")
+		eprintln("installed {} v{} at {}", id, plugin.version, installed)
 	}
-	e = os.Mkdirall(generations, 0o755)
-	if e != nil
+	else
 	{
-		ret e
+		eprintln("installed {} at {}", id, installed)
 	}
-	destination = os.PathJoin(generations, token)
-	e = os.Rename(payload, destination)
-	if e != nil
-	{
-		ret e
-	}
-	marker = os.PathJoin(dir, ".meh-active")
-	failure = atomicModuleFile(marker, token + "\n")
-	if failure != ""
-	{
-		_ = removeTree(destination)
-		ret error(failure)
-	}
-	ret nil
-}
-
-fn downloadToolPayload(plugin:PluginSpec, work:string, payload:string) error
-{
-	archive = os.PathJoin(work, "component.archive")
-	if !fetchDownload(plugin.url, plugin.sha256, archive)
-	{
-		ret error("could not download '" + plugin.id + "'")
-	}
-	if plugin.devURL != ""
-	{
-		ret extractAlpineMusl(plugin, archive, work, payload)
-	}
-	if plugin.id == "toolchain.freebsd-arm64" or plugin.id == "toolchain.freebsd-amd64"
-	{
-		e = os.Mkdir(payload, 0o755)
-		if e != nil
-		{
-			ret e
-		}
-		e = extractToolPaths(archive, payload, "-xJf", ["./lib", "./libexec/ld-elf.so.1", "./usr/include", "./usr/lib"])
-		if e != nil
-		{
-			ret e
-		}
-		if !os.Exists(payload + "/usr/lib/crt1.o") or !os.Exists(payload + "/usr/include/stdio.h")
-		{
-			ret error("incomplete FreeBSD sysroot '" + plugin.id + "'")
-		}
-		ret nil
-	}
-	e = os.Mkdir(payload, 0o755)
-	if e != nil
-	{
-		ret e
-	}
-	e = extractToolPaths(archive, payload, "-xzf", ["--strip-components=1"])
-	if e != nil
-	{
-		ret e
-	}
-	if plugin.id == "toolchain.wasm32-wasi" and (!os.IsExecutable(payload + "/bin/clang") or !os.IsExecutable(payload + "/bin/wasm-ld") or !os.Isdir(payload + "/share/wasi-sysroot"))
-	{
-		ret error("incomplete WASI SDK '" + plugin.id + "'")
-	}
-	ret nil
-}
-
-fn extractToolPaths(archive:string, payload:string, flags:string, paths:[]string) error
-{
-	args = ["tar", flags, archive, "-C", payload]
-	for path = paths
-	{
-		append(args, path)
-	}
-	_, stderr, code, message = runCmd(args)
-	if message != "" or code != "0"
-	{
-		ret error("could not extract tool archive: " + message + " " + stderr)
-	}
-	ret nil
-}
-
-fn extractAlpineMusl(plugin:PluginSpec, runtime:string, work:string, payload:string) error
-{
-	development = os.PathJoin(work, "musl-dev.apk")
-	if !fetchDownload(plugin.devURL, plugin.devSHA256, development)
-	{
-		ret error("could not download musl development files for '" + plugin.id + "'")
-	}
-	e = os.Mkdir(payload, 0o755)
-	if e != nil
-	{
-		ret e
-	}
-	e = extractToolPaths(runtime, payload, "-xzf", ["lib/"])
-	if e != nil
-	{
-		ret e
-	}
-	e = extractToolPaths(development, payload, "-xzf", ["usr/"])
-	if e != nil
-	{
-		ret e
-	}
-	// mld needs the startup code and relocations but cannot read Alpine's
-	// compressed debug sections. Keep the runtime and all allocated sections.
-	for startup = ["Scrt1.o", "crti.o", "crtn.o"]
-	{
-		path = os.PathJoin(payload, "usr/lib/" + startup)
-		content, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
-		if readError != nil
-		{
-			ret error(path + ": " + readError.str())
-		}
-		stripped, stripError = elfobj.StripRelocatableDebug(content)
-		if stripError != nil
-		{
-			ret error(path + ": " + stripError.str())
-		}
-		writeError = writeArtifactBytes(path, stripped, 0o644)
-		if writeError != nil
-		{
-			ret error(path + ": " + writeError.str())
-		}
-	}
-	target = strings.TrimPrefix(plugin.id, "toolchain.")
-	triple = strings.TrimSuffix(target, "-linux-musl") + "-unknown-linux-musl"
-	_, e = resolveLinuxSystemInputs(triple, payload, false)
-	ret e
+	o.toolchainError = ""
+	o.missingToolchainID = ""
+	ret prepareBuildTarget(o)
 }
