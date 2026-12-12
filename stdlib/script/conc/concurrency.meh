@@ -35,14 +35,19 @@ class ScriptChannel
 		self.slots = new(map[int64]scriptcore.Value)
 	}
 
-	fn stageValue(val:scriptcore.Value) int64
+	fn stageValue(val:scriptcore.Value) int64, bool
 	{
 		self.mu.lock()
+		if self.closed
+		{
+			self.mu.unlock()
+			ret 0, false
+		}
 		id = self.nextSlot
 		self.nextSlot += 1
 		self.slots[id] = val
 		self.mu.unlock()
-		ret id
+		ret id, true
 	}
 
 	fn takeValue(id:int64) scriptcore.Value, bool
@@ -114,15 +119,20 @@ class ScriptTask
 
 	fn complete(res:scriptcore.Value, err:string)
 	{
+		shouldClose = false
 		self.mu.lock()
 		if !self.finished
 		{
 			self.finished = true
 			self.result = res
 			self.err = err
-			close(self.done)
+			shouldClose = true
 		}
 		self.mu.unlock()
+		if shouldClose
+		{
+			closeBoolChan(self.done)
+		}
 	}
 
 	fn isCancelled() bool
@@ -160,6 +170,7 @@ class ConcurrencyState
 {
 	mu:mutex
 	outputMu:mutex
+	hostMu:mutex
 	channels:[]ScriptChannel
 	mutexes:[]ScriptMutex
 	waitgroups:[]ScriptWaitGroup
@@ -170,6 +181,7 @@ class ConcurrencyState
 	{
 		self.mu = new(mutex)
 		self.outputMu = new(mutex)
+		self.hostMu = new(mutex)
 		self.channels = new([]ScriptChannel)
 		self.mutexes = new([]ScriptMutex)
 		self.waitgroups = new([]ScriptWaitGroup)
@@ -265,12 +277,9 @@ class ConcurrencyState
 			ret 0
 		}
 		self.mu.lock()
-		self.selectSeed = (self.selectSeed * 1103515245) + 12345
+		next = ((uint64(self.selectSeed) * uint64(1103515245)) + uint64(12345)) & uint64(0x7fffffffffffffff)
+		self.selectSeed = int64(next)
 		off = self.selectSeed % count
-		if off < 0
-		{
-			off = -off
-		}
 		self.mu.unlock()
 		ret off
 	}
@@ -434,12 +443,26 @@ class NativeConcurrencyBackend
 {
 	fn lockOutput(e:scriptcore.Engine)
 	{
-		stateFor(e.root()).outputMu.lock()
+		st = stateFor(e.root())
+		st.outputMu.lock()
 	}
 
 	fn unlockOutput(e:scriptcore.Engine)
 	{
-		stateFor(e.root()).outputMu.unlock()
+		st = stateFor(e.root())
+		st.outputMu.unlock()
+	}
+
+	fn lockHost(e:scriptcore.Engine)
+	{
+		st = stateFor(e.root())
+		st.hostMu.lock()
+	}
+
+	fn unlockHost(e:scriptcore.Engine)
+	{
+		st = stateFor(e.root())
+		st.hostMu.unlock()
 	}
 
 	fn sleepMs(e:scriptcore.Engine, ms:int64)
@@ -490,7 +513,12 @@ class NativeConcurrencyBackend
 		{
 			val = new scriptcore.Value
 		}
-		slot = sc.stageValue(val)
+		slot, staged = sc.stageValue(val)
+		if !staged
+		{
+			e.fail(site, "send on closed channel")
+			ret
+		}
 		sc.ch <- slot
 	}
 
@@ -529,13 +557,18 @@ class NativeConcurrencyBackend
 			e.fail(site, "invalid channel handle")
 			ret
 		}
+		shouldClose = false
 		sc.mu.lock()
 		if !sc.closed
 		{
 			sc.closed = true
-			close(sc.ch)
+			shouldClose = true
 		}
 		sc.mu.unlock()
+		if shouldClose
+		{
+			closeIntChan(sc.ch)
+		}
 	}
 
 	fn chanMethod(e:scriptcore.Engine, n:syntax.Node, chVal:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
@@ -801,7 +834,10 @@ class NativeConcurrencyBackend
 		{
 			ret new scriptcore.Value
 		}
-		task = stateFor(e).newTask()
+		// Pre-initialise ConcurrencyState on the root engine before any child
+		// coroutine starts so e.root().extensions["co"] is never raced.
+		st = stateFor(e.root())
+		task = st.newTask()
 		e.registerFrameChild(task.id)
 		child = forkTask(e, task)
 		spawnId = enqueuePendingSpawn(child, task, call)
@@ -837,6 +873,11 @@ class NativeConcurrencyBackend
 			chVal = e.expr(c.parts[0])
 			if len(e.error) > 0
 			{
+				ret flow
+			}
+			if chVal == nil or chVal.kind != "chan"
+			{
+				e.fail(c, "select case requires a channel")
 				ret flow
 			}
 			sc = st.getChannel(chVal.integer)
@@ -899,7 +940,12 @@ class NativeConcurrencyBackend
 			else if c.text == "send"
 			{
 				fired = false
-				slot = sc.stageValue(sendVals[idx])
+				slot, staged = sc.stageValue(sendVals[idx])
+				if !staged
+				{
+					e.fail(c, "send on closed channel")
+					ret flow
+				}
 				select
 				{
 					case sc.ch <- slot:
@@ -934,7 +980,12 @@ class NativeConcurrencyBackend
 				}
 				ret runSelectCaseBody(e, c, val)
 			}
-			slot = sc.stageValue(sendVals[0])
+			slot, staged = sc.stageValue(sendVals[0])
+			if !staged
+			{
+				e.fail(c, "send on closed channel")
+				ret flow
+			}
 			sc.ch <- slot
 			ret runSelectCaseBody(e, c, new scriptcore.Value)
 		}
@@ -1001,7 +1052,12 @@ class NativeConcurrencyBackend
 				else if c.text == "send"
 				{
 					fired = false
-					slot = sc.stageValue(sendVals[idx])
+					slot, staged = sc.stageValue(sendVals[idx])
+					if !staged
+					{
+						e.fail(c, "send on closed channel")
+						ret flow
+					}
 					select
 					{
 						case sc.ch <- slot:
@@ -1021,4 +1077,14 @@ class NativeConcurrencyBackend
 		}
 		ret flow
 	}
+}
+
+fn closeBoolChan(ch:chan[bool])
+{
+	close(ch)
+}
+
+fn closeIntChan(ch:chan[int64])
+{
+	close(ch)
 }
