@@ -1,0 +1,606 @@
+@mod git
+@inc os
+@inc sort
+@inc strings
+
+// IgnoreRule represents one compiled gitignore pattern scoped to base.
+class IgnoreRule
+{
+	base:string
+	pattern:string
+	negated:bool
+	dirOnly:bool
+	anchored:bool
+
+	fn init(base:string, pattern:string, negated:bool, dirOnly:bool, anchored:bool)
+	{
+		self.base = base
+		self.pattern = pattern
+		self.negated = negated
+		self.dirOnly = dirOnly
+		self.anchored = anchored
+	}
+}
+
+const maxWorktreeDepth:int64 = 256
+
+// IgnoreMatcher evaluates Git ignore rules in precedence order (lowest to highest).
+class IgnoreMatcher
+{
+	rules:[]IgnoreRule
+	bytes:int64
+	ignoreCase:bool
+
+	fn init()
+	{
+		self.rules = new([]IgnoreRule)
+		self.bytes = 0
+		self.ignoreCase = false
+	}
+
+	// Parse appends gitignore rules from data scoped to base ("" for repo root
+	// or a slash-terminated relative directory such as "sub/dir/").
+	fn Parse(data:[]byte, base:string) error
+	{
+		if len(data) > maxMetadataBytes - self.bytes
+		{
+			ret metadataError("aggregate ignore files exceed limit")
+		}
+		self.bytes += len(data)
+		text = str(data, 0, len(data))
+		for raw = strings.Split(text, "\n")
+		{
+			rule, ok = parseIgnoreLine(raw, base)
+			if !ok
+			{
+				continue
+			}
+			append(self.rules, rule)
+			if len(self.rules) > maxConfigEntries
+			{
+				ret metadataError("ignore rule count exceeds limit")
+			}
+		}
+		ret nil
+	}
+
+	// LoadFile reads a gitignore/exclude file if it exists as a regular file.
+	fn LoadFile(path:string, base:string) error
+	{
+		info, e = os.Lstat(path)
+		if e != nil
+		{
+			if missingWorktreePath(e)
+			{
+				ret nil
+			}
+			ret e
+		}
+		if !info.IsRegular()
+		{
+			ret nil
+		}
+		data, e = readFile(path, maxConfigBytes)
+		if e != nil
+		{
+			ret e
+		}
+		ret self.Parse(data, base)
+	}
+
+	// matchSingle evaluates loaded rules against relPath without checking
+	// ancestor directories.
+	fn matchSingle(relPath:string, isDir:bool) bool
+	{
+		ignored = false
+		for rule = self.rules
+		{
+			if rule.dirOnly and !isDir
+			{
+				continue
+			}
+			base = rule.base
+			candidate = relPath
+			if self.ignoreCase
+			{
+				base = strings.ToLower(base)
+				candidate = strings.ToLower(candidate)
+			}
+			if base != ""
+			{
+				if !strings.HasPrefix(candidate, base)
+				{
+					continue
+				}
+			}
+			relative = candidate
+			if base != ""
+			{
+				relative = candidate[len(base):len(candidate)]
+			}
+			if relative == ""
+			{
+				continue
+			}
+			pattern = rule.pattern
+			if self.ignoreCase
+			{
+				pattern = strings.ToLower(pattern)
+			}
+			matched = false
+			if rule.anchored
+			{
+				matched = wildmatch(pattern, relative, true)
+			}
+			else
+			{
+				matched = wildmatch(pattern, os.Base(relative), true)
+			}
+			if matched
+			{
+				ignored = !rule.negated
+			}
+		}
+		ret ignored
+	}
+
+	// Match reports whether relPath (repo-relative, forward slashes, no leading
+	// or trailing slash) is ignored according to the loaded rules, including
+	// when any ancestor directory is ignored.
+	fn Match(relPath:string, isDir:bool) bool
+	{
+		// If any ancestor directory is ignored, Git does not descend into it
+		// so files beneath it are ignored regardless of later negation rules.
+		slash = strings.IndexOf(relPath, "/")
+		for slash > 0
+		{
+			ancestor = relPath[0:slash]
+			if self.matchSingle(ancestor, true)
+			{
+				ret true
+			}
+			rest = relPath[slash + 1:len(relPath)]
+			next = strings.IndexOf(rest, "/")
+			if next < 0
+			{
+				break
+			}
+			slash = slash + 1 + next
+		}
+		ret self.matchSingle(relPath, isDir)
+	}
+}
+
+// WorktreeStatus summarises tracked, ignored, and untracked paths in a worktree
+// (or a subdirectory of it).
+class WorktreeStatus
+{
+	trackedFiles:[]string
+	ignoredFiles:[]string
+	ignoredDirs:[]string
+	untrackedFiles:[]string
+
+	fn init()
+	{
+		self.trackedFiles = new([]string)
+		self.ignoredFiles = new([]string)
+		self.ignoredDirs = new([]string)
+		self.untrackedFiles = new([]string)
+	}
+}
+
+// trimUnescapedTrailingSpaces removes trailing ASCII spaces not escaped by '\'.
+fn trimUnescapedTrailingSpaces(line:string) string
+{
+	data = strbytes(line)
+	end = len(data)
+	for end > 0 and data[end - 1] == 32
+	{
+		// Count consecutive backslashes immediately before this space.
+		bs:int64 = 0
+		k = end - 2
+		for k >= 0 and data[k] == 92
+		{
+			bs += 1
+			k -= 1
+		}
+		if (bs & 1) == 1
+		{
+			break
+		}
+		end -= 1
+	}
+	if end == len(data)
+	{
+		ret line
+	}
+	ret str(data, 0, end)
+}
+
+// parseIgnoreLine parses one gitignore line into an IgnoreRule.
+fn parseIgnoreLine(raw:string, base:string) IgnoreRule, bool
+{
+	line = strings.TrimSuffix(raw, "\r")
+	line = trimUnescapedTrailingSpaces(line)
+	if line == ""
+	{
+		ret nil, false
+	}
+	if strings.HasPrefix(line, "#")
+	{
+		ret nil, false
+	}
+	negated = false
+	if strings.HasPrefix(line, "!")
+	{
+		negated = true
+		line = line[1:len(line)]
+		if line == ""
+		{
+			ret nil, false
+		}
+	}
+	dirOnly = false
+	for strings.HasSuffix(line, "/")
+	{
+		dirOnly = true
+		line = line[0:len(line) - 1]
+	}
+	if line == ""
+	{
+		ret nil, false
+	}
+	anchored = false
+	if strings.HasPrefix(line, "/")
+	{
+		anchored = true
+		line = line[1:len(line)]
+		if line == ""
+		{
+			ret nil, false
+		}
+	}
+	else if strings.Contains(line, "/")
+	{
+		anchored = true
+	}
+	ret new IgnoreRule(base, line, negated, dirOnly, anchored), true
+}
+
+// defaultGlobalExcludesPath returns $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore.
+fn defaultGlobalExcludesPath() string
+{
+	xdg, ok = os.Getenv("XDG_CONFIG_HOME")
+	if ok and xdg != ""
+	{
+		ret os.PathJoin(xdg, "git/ignore")
+	}
+	home, e = os.Home()
+	if e == nil and home != ""
+	{
+		ret os.PathJoin(home, ".config/git/ignore")
+	}
+	ret ""
+}
+
+// cleanSubpath normalises a repo-relative subpath (no leading or trailing slash).
+fn cleanSubpath(subpath:string) string
+{
+	s = strings.Replace(subpath, "\\", "/")
+	for strings.HasPrefix(s, "./")
+	{
+		s = s[2:len(s)]
+	}
+	s = strings.TrimPrefix(s, "/")
+	s = strings.TrimSuffix(s, "/")
+	if s == "."
+	{
+		ret ""
+	}
+	ret s
+}
+
+// walkIgnoreState holds shared state during worktree traversal.
+class walkIgnoreState
+{
+	repoRoot:string
+	scopePrefix:string
+	matcher:IgnoreMatcher
+	trackedFiles:map[string]bool
+	trackedDirs:map[string]bool
+	status:WorktreeStatus
+
+	fn init(repoRoot:string, scopePrefix:string, matcher:IgnoreMatcher, trackedFiles:map[string]bool, trackedDirs:map[string]bool, status:WorktreeStatus)
+	{
+		self.repoRoot = repoRoot
+		self.scopePrefix = scopePrefix
+		self.matcher = matcher
+		self.trackedFiles = trackedFiles
+		self.trackedDirs = trackedDirs
+		self.status = status
+	}
+
+	fn stripScope(rel:string) string
+	{
+		if self.scopePrefix == ""
+		{
+			ret rel
+		}
+		if strings.HasPrefix(rel, self.scopePrefix)
+		{
+			ret strings.TrimPrefix(rel, self.scopePrefix)
+		}
+		ret rel
+	}
+
+	fn walkDir(absDir:string, relDir:string, parentIgnored:bool, depth:int64) error
+	{
+		if depth > maxWorktreeDepth
+		{
+			ret metadataError("worktree directory depth exceeds limit")
+		}
+		savedCount = len(self.matcher.rules)
+		savedBytes = self.matcher.bytes
+		if !parentIgnored
+		{
+			base = ""
+			if relDir != ""
+			{
+				base = relDir + "/"
+			}
+			le = self.matcher.LoadFile(os.PathJoin(absDir, ".gitignore"), base)
+			if le != nil
+			{
+				self.matcher.rules = self.matcher.rules[0:savedCount]
+				self.matcher.bytes = savedBytes
+				ret le
+			}
+		}
+
+		entries, e = os.Readdir(absDir)
+		if e != nil
+		{
+			self.matcher.rules = self.matcher.rules[0:savedCount]
+			self.matcher.bytes = savedBytes
+			ret nil
+		}
+		sort.Sort(entries)
+
+		for name = entries
+		{
+			if name == "" or name == "." or name == ".." or name == ".git"
+			{
+				continue
+			}
+			childAbs = os.PathJoin(absDir, name)
+			childRel = name
+			if relDir != ""
+			{
+				childRel = relDir + "/" + name
+			}
+			info, se = os.Lstat(childAbs)
+			if se != nil
+			{
+				continue
+			}
+			if info.IsDir()
+			{
+				// Stop at nested Git repository boundaries (embedded repos)
+				// so their internal files are not reported as untracked files
+				// of the outer repository.
+				if os.Exists(os.PathJoin(childAbs, ".git"))
+				{
+					continue
+				}
+				dirIgnored = parentIgnored or self.matcher.matchSingle(childRel, true)
+				_, hasTracked = self.trackedDirs[childRel]
+				if dirIgnored and !hasTracked
+				{
+					outDir = self.stripScope(childRel)
+					if outDir != ""
+					{
+						append(self.status.ignoredDirs, outDir)
+					}
+					continue
+				}
+				e = self.walkDir(childAbs, childRel, dirIgnored, depth + 1)
+				if e != nil
+				{
+					self.matcher.rules = self.matcher.rules[0:savedCount]
+					self.matcher.bytes = savedBytes
+					ret e
+				}
+				continue
+			}
+			_, isTracked = self.trackedFiles[childRel]
+			if isTracked
+			{
+				continue
+			}
+			outPath = self.stripScope(childRel)
+			if outPath == ""
+			{
+				continue
+			}
+			if parentIgnored or self.matcher.matchSingle(childRel, false)
+			{
+				append(self.status.ignoredFiles, outPath)
+			}
+			else
+			{
+				append(self.status.untrackedFiles, outPath)
+			}
+		}
+
+		self.matcher.rules = self.matcher.rules[0:savedCount]
+		self.matcher.bytes = savedBytes
+		ret nil
+	}
+}
+
+extend class Repository
+{
+	// LoadBaseIgnores loads global excludes (core.excludesFile or default XDG
+	// ignore file) and repository-local info/exclude rules.
+	fn LoadBaseIgnores() IgnoreMatcher, error
+	{
+		matcher = new IgnoreMatcher
+		globalPath = ""
+		cfg, ce = self.ReadConfig()
+		if ce == nil and cfg != nil
+		{
+			ic, ice = cfg.Bool("core.ignorecase", false)
+			if ice == nil
+			{
+				matcher.ignoreCase = ic
+			}
+			entry = cfg.Last("core.excludesfile")
+			if entry != nil and entry.value != ""
+			{
+				resolved, pe = self.configurationPath(entry.value, self.root)
+				if pe == nil
+				{
+					globalPath = resolved
+				}
+			}
+		}
+		if globalPath == ""
+		{
+			globalPath = defaultGlobalExcludesPath()
+		}
+		if globalPath != ""
+		{
+			_ = matcher.LoadFile(globalPath, "")
+		}
+		infoExclude = os.PathJoin(self.commonDir, "info/exclude")
+		_ = matcher.LoadFile(infoExclude, "")
+		ret matcher, nil
+	}
+
+	// WalkWorktreeStatus inspects the index and working tree under subpath
+	// ("" for the whole repository) without executing Git. Returned paths are
+	// relative to subpath (or repository root when subpath is "").
+	fn WalkWorktreeStatus(subpath:string) WorktreeStatus, error
+	{
+		if self.bare or self.root == ""
+		{
+			ret nil, metadataError("worktree status requires a non-bare repository")
+		}
+		cleanSub = cleanSubpath(subpath)
+		scopePrefix = ""
+		if cleanSub != ""
+		{
+			scopePrefix = cleanSub + "/"
+		}
+
+		status = new WorktreeStatus
+		trackedFiles = new(map[string]bool)
+		trackedDirs = new(map[string]bool)
+
+		idx, ie = self.ReadIndex()
+		if ie != nil
+		{
+			ret nil, ie
+		}
+		seenScoped = new(map[string]bool)
+		for entry = idx.entries
+		{
+			if entry.mode == 0o40000 or entry.name == ""
+			{
+				continue
+			}
+			trackedFiles[entry.name] = true
+			// Record all ancestor directories of tracked files so we descend
+			// into ignored directories that contain force-tracked files.
+			dir = os.Dir(entry.name)
+			for dir != "" and dir != "." and dir != "/"
+			{
+				_, already = trackedDirs[dir]
+				if already
+				{
+					break
+				}
+				trackedDirs[dir] = true
+				parent = os.Dir(dir)
+				if parent == dir
+				{
+					break
+				}
+				dir = parent
+			}
+			if scopePrefix == ""
+			{
+				_, seen = seenScoped[entry.name]
+				if !seen
+				{
+					seenScoped[entry.name] = true
+					append(status.trackedFiles, entry.name)
+				}
+			}
+			else if strings.HasPrefix(entry.name, scopePrefix)
+			{
+				rel = strings.TrimPrefix(entry.name, scopePrefix)
+				if rel != ""
+				{
+					_, seen = seenScoped[rel]
+					if !seen
+					{
+						seenScoped[rel] = true
+						append(status.trackedFiles, rel)
+					}
+				}
+			}
+		}
+
+		matcher, me = self.LoadBaseIgnores()
+		if me != nil
+		{
+			ret nil, me
+		}
+
+		// If scanning a subdirectory, load ancestor .gitignore files from root
+		// down to cleanSub's parent before walking cleanSub.
+		startAbs = self.root
+		startRel = ""
+		parentIgnored = false
+		if cleanSub != ""
+		{
+			_ = matcher.LoadFile(os.PathJoin(self.root, ".gitignore"), "")
+			parts = strings.Split(cleanSub, "/")
+			curRel = ""
+			for i = 0; i < len(parts); i += 1
+			{
+				if curRel == ""
+				{
+					curRel = parts[i]
+				}
+				else
+				{
+					curRel = curRel + "/" + parts[i]
+				}
+				if !parentIgnored and matcher.Match(curRel, true)
+				{
+					parentIgnored = true
+				}
+				if i + 1 < len(parts) and !parentIgnored
+				{
+					_ = matcher.LoadFile(os.PathJoin(self.root, curRel + "/.gitignore"), curRel + "/")
+				}
+			}
+			startAbs = os.PathJoin(self.root, cleanSub)
+			startRel = cleanSub
+		}
+
+		state = new walkIgnoreState(self.root, scopePrefix, matcher, trackedFiles, trackedDirs, status)
+		e = state.walkDir(startAbs, startRel, parentIgnored, 0)
+		if e != nil
+		{
+			ret nil, e
+		}
+		sort.Sort(status.trackedFiles)
+		sort.Sort(status.ignoredFiles)
+		sort.Sort(status.ignoredDirs)
+		sort.Sort(status.untrackedFiles)
+		ret status, nil
+	}
+}

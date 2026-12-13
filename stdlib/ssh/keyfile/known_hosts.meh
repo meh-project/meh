@@ -1,0 +1,278 @@
+@mod keyfile
+@inc crypto
+@inc os
+@inc strings
+
+// KnownHostEntry represents one parsed line from an OpenSSH known_hosts file.
+class KnownHostEntry
+{
+	patterns:[]string
+	key:PublicKey
+	revoked:bool
+	certAuthority:bool
+
+	fn init(patterns:[]string, key:PublicKey, revoked:bool, certAuthority:bool)
+	{
+		self.patterns = patterns
+		self.key = key
+		self.revoked = revoked
+		self.certAuthority = certAuthority
+	}
+}
+
+// KnownHosts stores parsed known_hosts entries for host-key verification.
+class KnownHosts
+{
+	entries:[]KnownHostEntry
+
+	fn init()
+	{
+		self.entries = new([]KnownHostEntry)
+	}
+
+	// Parse appends entries from raw known_hosts content.
+	fn Parse(data:[]byte)
+	{
+		text = str(data, 0, len(data))
+		for rawLine = strings.Split(text, "\n")
+		{
+			line = strings.Trim(strings.TrimSuffix(rawLine, "\r"))
+			if line == "" or strings.HasPrefix(line, "#")
+			{
+				continue
+			}
+			revoked = false
+			certAuth = false
+			if strings.HasPrefix(line, "@revoked ") or strings.HasPrefix(line, "@revoked\t")
+			{
+				revoked = true
+				line = strings.Trim(line[8:len(line)])
+			}
+			else if strings.HasPrefix(line, "@cert-authority ") or strings.HasPrefix(line, "@cert-authority\t")
+			{
+				certAuth = true
+				line = strings.Trim(line[15:len(line)])
+			}
+			// Split host-pattern list from `<keytype> <base64> [comment]`.
+			bytesLine = strbytes(line)
+			sp:int64 = 0
+			for sp < len(bytesLine) and bytesLine[sp] != 32 and bytesLine[sp] != 9
+			{
+				sp += 1
+			}
+			if sp == 0 or sp >= len(bytesLine)
+			{
+				continue
+			}
+			hostField = str(bytesLine, 0, sp)
+			rest = strings.Trim(str(bytesLine, sp, len(bytesLine) - sp))
+			pk, e = ParseAuthorizedKey(rest)
+			if e != nil
+			{
+				continue
+			}
+			patterns = strings.Split(hostField, ",")
+			append(self.entries, new KnownHostEntry(patterns, pk, revoked, certAuth))
+		}
+	}
+
+	// LoadFile loads entries from path if it exists.
+	fn LoadFile(path:string) error
+	{
+		data, e = os.ReadfileBytes(path)
+		if e != nil
+		{
+			ret e
+		}
+		self.Parse(data)
+		ret nil
+	}
+
+	// MatchHost checks host:port and key against known_hosts.
+	// Returns "match", "mismatch", "revoked", or "unknown".
+	fn MatchHost(host:string, port:int64, key:PublicKey) string
+	{
+		if key == nil
+		{
+			ret "mismatch"
+		}
+		target = formatKnownHostTarget(host, port)
+		sawHost = false
+		matched = false
+		for entry = self.entries
+		{
+			if entry.certAuthority
+			{
+				continue
+			}
+			if !matchHostPatterns(entry.patterns, target)
+			{
+				continue
+			}
+			if entry.revoked
+			{
+				if entry.key.Equal(key)
+				{
+					ret "revoked"
+				}
+				continue
+			}
+			sawHost = true
+			if entry.key.Equal(key)
+			{
+				matched = true
+			}
+		}
+		if matched
+		{
+			ret "match"
+		}
+		if sawHost
+		{
+			ret "mismatch"
+		}
+		ret "unknown"
+	}
+}
+
+// ParseKnownHosts parses known_hosts bytes into a KnownHosts set.
+fn ParseKnownHosts(data:[]byte) KnownHosts
+{
+	kh = new KnownHosts
+	kh.Parse(data)
+	ret kh
+}
+
+// LoadDefaultKnownHosts loads ~/.ssh/known_hosts and /etc/ssh/ssh_known_hosts
+// when present. Missing files are silently skipped.
+fn LoadDefaultKnownHosts() KnownHosts
+{
+	kh = new KnownHosts
+	home, e = os.Home()
+	if e == nil and home != ""
+	{
+		_ = kh.LoadFile(os.PathJoin(home, ".ssh/known_hosts"))
+	}
+	_ = kh.LoadFile("/etc/ssh/ssh_known_hosts")
+	ret kh
+}
+
+// formatKnownHostTarget formats host as OpenSSH expects: "host" for port 22,
+// "[host]:port" for non-default ports.
+fn formatKnownHostTarget(host:string, port:int64) string
+{
+	h = strings.ToLower(strings.Trim(host))
+	if port <= 0 or port == 22
+	{
+		ret h
+	}
+	ret "[" + h + "]:" + port.str()
+}
+
+// matchHashedHost checks an OpenSSH `|1|base64salt|base64hash` hostname token.
+fn matchHashedHost(pattern:string, target:string) bool
+{
+	if !strings.HasPrefix(pattern, "|1|")
+	{
+		ret false
+	}
+	rest = pattern[3:len(pattern)]
+	sep = strings.IndexOf(rest, "|")
+	if sep <= 0 or sep + 1 >= len(rest)
+	{
+		ret false
+	}
+	saltB64 = rest[0:sep]
+	hashB64 = rest[sep + 1:len(rest)]
+	salt, e1 = crypto.Base64Decode(saltB64)
+	if e1 != nil
+	{
+		ret false
+	}
+	wantHash, e2 = crypto.Base64Decode(hashB64)
+	if e2 != nil or len(wantHash) != 20
+	{
+		ret false
+	}
+	gotHash = HMACSHA1(salt, strbytes(target))
+	ret crypto.ConstantTimeEqual(gotHash, wantHash)
+}
+
+// matchHostWildcard matches simple SSH '*' and '?' wildcards.
+fn matchHostWildcard(pattern:string, value:string) bool
+{
+	p = strbytes(strings.ToLower(pattern))
+	v = strbytes(strings.ToLower(value))
+	pi:int64 = 0
+	vi:int64 = 0
+	starIdx:int64 = -1
+	matchIdx:int64 = 0
+	for vi < len(v)
+	{
+		if pi < len(p) and (p[pi] == 63 or p[pi] == v[vi])
+		{
+			pi += 1
+			vi += 1
+		}
+		else if pi < len(p) and p[pi] == 42
+		{
+			starIdx = pi
+			matchIdx = vi
+			pi += 1
+		}
+		else if starIdx >= 0
+		{
+			pi = starIdx + 1
+			matchIdx += 1
+			vi = matchIdx
+		}
+		else
+		{
+			ret false
+		}
+	}
+	for pi < len(p) and p[pi] == 42
+	{
+		pi += 1
+	}
+	ret pi == len(p)
+}
+
+// matchHostPatterns evaluates a comma-separated list of known_hosts patterns
+// (supporting hashed |1|... entries, wildcards, and !negation).
+fn matchHostPatterns(patterns:[]string, target:string) bool
+{
+	matched = false
+	for pat = patterns
+	{
+		if pat == ""
+		{
+			continue
+		}
+		negated = false
+		p = pat
+		if strings.HasPrefix(p, "!")
+		{
+			negated = true
+			p = p[1:len(p)]
+		}
+		hit = false
+		if strings.HasPrefix(p, "|1|")
+		{
+			hit = matchHashedHost(p, target)
+		}
+		else
+		{
+			hit = matchHostWildcard(p, target)
+		}
+		if hit
+		{
+			if negated
+			{
+				ret false
+			}
+			matched = true
+		}
+	}
+	ret matched
+}

@@ -1,0 +1,160 @@
+@mod git
+@inc os
+@inc strings
+
+class attributeRule
+{
+	base:string
+	pattern:string
+	values:[]string
+	fn init(base:string, pattern:string, values:[]string) { self.base = base; self.pattern = pattern; self.values = values }
+}
+class attributes
+{
+	rules:[]attributeRule
+	macros:map[string][]string
+	bytes:int64
+	remaining:int64
+	fn init()
+	{
+		self.rules = new([]attributeRule); self.macros = new(map[string][]string)
+		self.macros["binary"] = ["-diff","-merge","-text"]
+	}
+	fn parse(data:[]byte, base:string, macros:bool) error
+	{
+		if len(data) > maxMetadataBytes-self.bytes { ret metadataError("aggregate attributes exceed limit") }; self.bytes += len(data)
+		for line = strings.Split(str(data,0,len(data)),"\n")
+		{
+			line = strings.Trim(line); if line == "" or strings.HasPrefix(line,"#") { continue }
+			fields, e = attributeFields(line); if e != nil { ret e }; if len(fields) < 2 { continue }
+			pattern = fields[0]
+			if strings.HasPrefix(pattern,"[attr]")
+			{
+				if macros { self.macros[pattern[6:len(pattern)]] = fields[1:len(fields)] }; continue
+			}
+			if strings.HasPrefix(pattern,"!") { continue }
+			append(self.rules,new attributeRule(base,pattern,fields[1:len(fields)]))
+			if len(self.rules) > maxConfigEntries { ret metadataError("attribute rule count exceeds limit") }
+		}
+		ret nil
+	}
+	fn file(path:string, base:string, macros:bool) error
+	{
+		info, e = os.Lstat(path); if e != nil { if missingWorktreePath(e) { ret nil }; ret e }
+		if !info.IsRegular() { ret nil }
+		data, e = readFile(path,maxConfigBytes); if e != nil { ret e }; ret self.parse(data,base,macros)
+	}
+	fn assign(values:[]string, result:map[string]string, depth:int64) error
+	{
+		if depth > 16 { ret metadataError("attribute macro depth exceeds limit") }
+		for value = values
+		{
+			self.remaining -= 1; if self.remaining < 0 { ret metadataError("attribute expansion work exceeds limit") }
+			key = value; state = "set"
+			if strings.HasPrefix(key,"-") { key = key[1:len(key)]; state = "unset" }
+			else if strings.HasPrefix(key,"!") { key = key[1:len(key)]; state = "unspecified" }
+			else
+			{
+				equals = strings.IndexOf(key,"="); if equals >= 0 { state = "value:"+key[equals+1:len(key)]; key = key[0:equals] }
+			}
+			result[key] = state
+			macro, found = self.macros[key]; if found and state == "set" { e = self.assign(macro,result,depth+1); if e != nil { ret e } }
+		}
+		ret nil
+	}
+	fn forPath(path:string) map[string]string, error
+	{
+		self.remaining = maxConfigEntries; result = new(map[string]string)
+		for rule = self.rules
+		{
+			if !strings.HasPrefix(path,rule.base) { continue }; relative = path[len(rule.base):len(path)]; pattern = rule.pattern
+			if strings.HasSuffix(pattern,"/") { continue }
+			if strings.HasPrefix(pattern,"/") { pattern = pattern[1:len(pattern)] }
+			else if !strings.Contains(pattern,"/") { relative = os.Base(relative) }
+			if wildmatch(pattern,relative,true) { e = self.assign(rule.values,result,0); if e != nil { ret new(map[string]string),e } }
+		}
+		ret result,nil
+	}
+}
+
+fn attributeFields(line:string) []string, error
+{
+	fields = new([]string); at:int64 = 0; data = strbytes(line)
+	for at < len(data)
+	{
+		for at < len(data) and configSpace(data[at]) { at += 1 }; if at == len(data) { break }
+		out = new([]byte); quoted = data[at] == 34; if quoted { at += 1 }
+		closed = !quoted
+		for at < len(data)
+		{
+			b = data[at]; at += 1
+			if quoted and b == 34 { closed = true; break }
+			if !quoted and configSpace(b) { break }
+			if quoted and b == 92
+			{
+				if at == len(data) { ret nil,metadataError("unterminated attribute escape") }; b = data[at]; at += 1
+				if b == 110 { b = 10 } else if b == 116 { b = 9 } else if b == 114 { b = 13 }
+				else if b >= 48 and b <= 55
+				{
+					value = int64(b-48); for n = 0; n < 2 and at < len(data) and data[at] >= 48 and data[at] <= 55; n += 1 { value = value*8+int64(data[at]-48); at += 1 }
+					if value > 255 { ret nil,metadataError("invalid attribute octal escape") }; b = byte(value)
+				}
+			}
+			append(out,b)
+		}
+		if !closed { ret nil,metadataError("unterminated attribute pattern") }
+		append(fields,str(out,0,len(out)))
+	}
+	ret fields,nil
+}
+
+extend class Repository
+{
+	fn readAttributes(index:Index, config:Config) attributes, error
+	{
+		result = new attributes
+		disabled, e = environmentBool("GIT_ATTR_NOSYSTEM"); if e != nil { ret nil,e }
+		if !disabled { e = result.file(os.PathJoin(self.configPrefix,"etc/gitattributes"),"",true); if e != nil { ret nil,e } }
+		global = config.Last("core.attributesfile"); path = ""
+		if global != nil { expanded, e = self.configurationPath(global.value,self.root); if e != nil { ret nil,e }; path = expanded }
+		else
+		{
+			xdg, _ = os.Getenv("XDG_CONFIG_HOME"); if xdg == "" { home, _ = os.Getenv("HOME"); xdg = os.PathJoin(home,".config") }; path = os.PathJoin(xdg,"git/attributes")
+		}
+		e = result.file(path,"",true); if e != nil { ret nil,e }
+		seen = new(map[string]bool); staged = new(map[string]IndexEntry)
+		for entry = index.entries { if entry.stage == 0 { staged[entry.name] = entry } }
+		parents = new(map[string]bool)
+		for entry = index.entries
+		{
+			parts = strings.Split(entry.name,"/"); base = ""
+			for i = 0; i < len(parts); i += 1
+			{
+				name = base+".gitattributes"
+				if !seen[name]
+				{
+					seen[name] = true; exists = false
+					safe, e = self.worktreeParents(name,parents); if e != nil { ret nil,e }
+					if safe
+					{
+						info, e = os.Lstat(os.PathJoin(self.root,name))
+						if e != nil and !missingWorktreePath(e) { ret nil,e }
+						if e == nil and info.IsRegular() { exists = true; e = result.file(os.PathJoin(self.root,name),base,base == ""); if e != nil { ret nil,e } }
+					}
+					if !exists
+					{
+						attribute, found = staged[name]
+						if found and attribute.mode != 0o120000
+						{
+							object, e = self.ReadObject(attribute.id); if e != nil { ret nil,e }; if object.kind != "blob" { ret nil,metadataError("attributes index object is not a blob") }
+							e = result.parse(object.data,base,base == ""); if e != nil { ret nil,e }
+						}
+					}
+				}
+				base += parts[i]+"/"
+			}
+		}
+		e = result.file(os.PathJoin(self.commonDir,"info/attributes"),"",true); if e != nil { ret nil,e }
+		ret result,nil
+	}
+}

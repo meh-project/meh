@@ -1,0 +1,647 @@
+@mod ssh
+@inc ssh/keyfile
+@inc net
+@inc os
+
+const defaultChannelWindow:int64 = 2097152
+const defaultChannelMaxPacket:int64 = 32768
+
+// ClientConfig configures an SSH-2 client connection.
+class ClientConfig
+{
+	user:string
+	privateKeys:[]keyfile.PrivateKey
+	useAgent:bool
+	knownHosts:keyfile.KnownHosts
+	insecureIgnoreHostKey:bool
+	timeoutSeconds:int64
+
+	fn init(user:string)
+	{
+		self.user = user
+		self.privateKeys = new([]keyfile.PrivateKey)
+		self.useAgent = true
+		self.knownHosts = nil
+		self.insecureIgnoreHostKey = false
+		self.timeoutSeconds = 30
+	}
+}
+
+// Client is an authenticated SSH-2 client connection.
+class Client
+{
+	tr:Transport
+	hostKey:keyfile.PublicKey
+	nextChannelID:int64
+
+	fn init(tr:Transport, hostKey:keyfile.PublicKey)
+	{
+		self.tr = tr
+		self.hostKey = hostKey
+		self.nextChannelID = 0
+	}
+
+	fn Close() error
+	{
+		if self.tr != nil
+		{
+			ret self.tr.close()
+		}
+		ret nil
+	}
+
+	// NewSession opens a new SSH "session" channel for command execution.
+	fn NewSession() Session, error
+	{
+		localID = self.nextChannelID
+		self.nextChannelID += 1
+
+		openPkt = new([]byte)
+		append(openPkt, sshMsgChannelOpen)
+		keyfile.AppendString(openPkt, "session")
+		keyfile.AppendU32(openPkt, localID)
+		keyfile.AppendU32(openPkt, defaultChannelWindow)
+		keyfile.AppendU32(openPkt, defaultChannelMaxPacket)
+
+		e = self.tr.writePacket(openPkt)
+		if e != nil
+		{
+			ret nil, e
+		}
+
+		for
+		{
+			pkt, pe = self.tr.readPacket()
+			if pe != nil
+			{
+				ret nil, pe
+			}
+			if pkt[0] == sshMsgChannelOpenConfirmation
+			{
+				_, off, e1 = keyfile.ReadU32(pkt, 1)
+				if e1 != nil { ret nil, e1 }
+				remoteID, off, e2 = keyfile.ReadU32(pkt, off)
+				if e2 != nil { ret nil, e2 }
+				remoteWin, off, e3 = keyfile.ReadU32(pkt, off)
+				if e3 != nil { ret nil, e3 }
+				remoteMaxPkt, _, e4 = keyfile.ReadU32(pkt, off)
+				if e4 != nil { ret nil, e4 }
+				if remoteMaxPkt <= 0 or remoteMaxPkt > 65536
+				{
+					remoteMaxPkt = defaultChannelMaxPacket
+				}
+				ret new Session(self.tr, localID, remoteID, defaultChannelWindow, remoteWin, remoteMaxPkt), nil
+			}
+			if pkt[0] == sshMsgChannelOpenFailure
+			{
+				ret nil, error("ssh: server rejected session channel open")
+			}
+		}
+	}
+}
+
+// Session represents an SSH exec channel with bidirectional stdin/stdout.
+class Session
+{
+	tr:Transport
+	localID:int64
+	remoteID:int64
+	localWindow:int64
+	remoteWindow:int64
+	remoteMaxPacket:int64
+	eofReceived:bool
+	closed:bool
+	exitStatus:int64
+	stderrBuf:[]byte
+	readQueue:[][]byte
+
+	fn init(tr:Transport, localID:int64, remoteID:int64, localWin:int64, remoteWin:int64, remoteMaxPkt:int64)
+	{
+		self.tr = tr
+		self.localID = localID
+		self.remoteID = remoteID
+		self.localWindow = localWin
+		self.remoteWindow = remoteWin
+		self.remoteMaxPacket = remoteMaxPkt
+		self.eofReceived = false
+		self.closed = false
+		self.exitStatus = -1
+		self.stderrBuf = new([]byte)
+		self.readQueue = new([][]byte)
+	}
+
+	// handleIncomingPacket processes any asynchronous channel packet (buffering
+	// stdout chunks into readQueue so nothing is dropped while waiting on writes).
+	fn handleIncomingPacket(pkt:[]byte) error
+	{
+		if len(pkt) == 0
+		{
+			ret nil
+		}
+		msg = pkt[0]
+		if msg == sshMsgChannelData
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 != nil { ret e1 }
+			chunk, _, e2 = keyfile.ReadBytes(pkt, off)
+			if e2 != nil { ret e2 }
+			self.consumeWindow(len(chunk))
+			append(self.readQueue, chunk)
+			ret nil
+		}
+		if msg == sshMsgChannelExtendedData
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				_, off, e2 = keyfile.ReadU32(pkt, off)
+				if e2 == nil
+				{
+					chunk, _, e3 = keyfile.ReadBytes(pkt, off)
+					if e3 == nil
+					{
+						self.consumeWindow(len(chunk))
+						for b = chunk
+						{
+							append(self.stderrBuf, b)
+						}
+					}
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelWindowAdjust
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				add, _, e2 = keyfile.ReadU32(pkt, off)
+				if e2 == nil
+				{
+					self.remoteWindow += add
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelRequest
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				reqType, off, e2 = keyfile.ReadString(pkt, off)
+				if e2 == nil and reqType == "exit-status" and off + 5 <= len(pkt)
+				{
+					code, _, e3 = keyfile.ReadU32(pkt, off + 1)
+					if e3 == nil
+					{
+						self.exitStatus = code
+					}
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelEOF
+		{
+			self.eofReceived = true
+			ret nil
+		}
+		if msg == sshMsgChannelClose
+		{
+			self.eofReceived = true
+			self.closed = true
+			ret nil
+		}
+		ret nil
+	}
+
+	// Start executes command on the remote host over this session channel.
+	fn Start(command:string) error
+	{
+		req = new([]byte)
+		append(req, sshMsgChannelRequest)
+		keyfile.AppendU32(req, self.remoteID)
+		keyfile.AppendString(req, "exec")
+		appendBool(req, true)
+		keyfile.AppendString(req, command)
+
+		e = self.tr.writePacket(req)
+		if e != nil
+		{
+			ret e
+		}
+		for
+		{
+			pkt, pe = self.tr.readPacket()
+			if pe != nil
+			{
+				ret pe
+			}
+			if pkt[0] == sshMsgChannelSuccess
+			{
+				ret nil
+			}
+			if pkt[0] == sshMsgChannelFailure
+			{
+				ret error("ssh: remote refused exec request")
+			}
+			if pkt[0] == sshMsgChannelWindowAdjust
+			{
+				_, off, e1 = keyfile.ReadU32(pkt, 1)
+				if e1 == nil
+				{
+					add, _, e2 = keyfile.ReadU32(pkt, off)
+					if e2 == nil
+					{
+						self.remoteWindow += add
+					}
+				}
+			}
+		}
+	}
+
+	// Write sends data to the remote process's stdin.
+	fn Write(data:[]byte) error
+	{
+		at:int64 = 0
+		for at < len(data)
+		{
+			for self.remoteWindow <= 0
+			{
+				pkt, pe = self.tr.readPacket()
+				if pe != nil
+				{
+					ret pe
+				}
+				he = self.handleIncomingPacket(pkt)
+				if he != nil
+				{
+					ret he
+				}
+				if self.closed
+				{
+					ret error("ssh: remote closed channel during write")
+				}
+			}
+			chunk = len(data) - at
+			if chunk > self.remoteMaxPacket
+			{
+				chunk = self.remoteMaxPacket
+			}
+			if chunk > self.remoteWindow
+			{
+				chunk = self.remoteWindow
+			}
+			pkt = new([]byte)
+			append(pkt, sshMsgChannelData)
+			keyfile.AppendU32(pkt, self.remoteID)
+			keyfile.AppendBytes(pkt, data[at:at + chunk])
+			e = self.tr.writePacket(pkt)
+			if e != nil
+			{
+				ret e
+			}
+			self.remoteWindow -= chunk
+			at += chunk
+		}
+		ret nil
+	}
+
+	// CloseWrite sends SSH_MSG_CHANNEL_EOF to signal stdin EOF to the remote.
+	fn CloseWrite() error
+	{
+		pkt = new([]byte)
+		append(pkt, sshMsgChannelEOF)
+		keyfile.AppendU32(pkt, self.remoteID)
+		ret self.tr.writePacket(pkt)
+	}
+
+	// ReadChunk reads the next stdout chunk from the remote process.
+	// Returns (data, eof, error). Stderr is captured in self.stderrBuf.
+	fn ReadChunk() []byte, bool, error
+	{
+		if len(self.readQueue) > 0
+		{
+			chunk = self.readQueue[0]
+			self.readQueue = self.readQueue[1:len(self.readQueue)]
+			ret chunk, false, nil
+		}
+		if self.eofReceived or self.closed
+		{
+			ret bytes(0), true, nil
+		}
+		for
+		{
+			pkt, pe = self.tr.readPacket()
+			if pe != nil
+			{
+				ret nil, false, pe
+			}
+			he = self.handleIncomingPacket(pkt)
+			if he != nil
+			{
+				ret nil, false, he
+			}
+			if len(self.readQueue) > 0
+			{
+				chunk = self.readQueue[0]
+				self.readQueue = self.readQueue[1:len(self.readQueue)]
+				ret chunk, false, nil
+			}
+			if self.eofReceived or self.closed
+			{
+				ret bytes(0), true, nil
+			}
+		}
+	}
+
+	fn consumeWindow(n:int64)
+	{
+		self.localWindow -= n
+		if self.localWindow < defaultChannelWindow / 2
+		{
+			add = defaultChannelWindow - self.localWindow
+			adj = new([]byte)
+			append(adj, sshMsgChannelWindowAdjust)
+			keyfile.AppendU32(adj, self.remoteID)
+			keyfile.AppendU32(adj, add)
+			if self.tr.writePacket(adj) == nil
+			{
+				self.localWindow += add
+			}
+		}
+	}
+
+	fn Close() error
+	{
+		if self.closed
+		{
+			ret nil
+		}
+		self.closed = true
+		pkt = new([]byte)
+		append(pkt, sshMsgChannelClose)
+		keyfile.AppendU32(pkt, self.remoteID)
+		ret self.tr.writePacket(pkt)
+	}
+}
+
+// buildPubkeySignData constructs RFC 4252 §7 publickey signature payload.
+fn buildPubkeySignData(sessionID:[]byte, user:string, algName:string, pubBlob:[]byte) []byte
+{
+	out = new([]byte)
+	keyfile.AppendBytes(out, sessionID)
+	append(out, sshMsgUserauthRequest)
+	keyfile.AppendString(out, user)
+	keyfile.AppendString(out, "ssh-connection")
+	keyfile.AppendString(out, "publickey")
+	appendBool(out, true)
+	keyfile.AppendString(out, algName)
+	keyfile.AppendBytes(out, pubBlob)
+	ret out
+}
+
+// probePubkeyAuth performs the RFC 4252 §7 two-step publickey probe
+// (have_sig = false) so we only invoke ssh-agent / hardware keys after the
+// server confirms the key is acceptable via SSH_MSG_USERAUTH_PK_OK.
+fn probePubkeyAuth(tr:Transport, user:string, algName:string, pubBlob:[]byte) bool, error
+{
+	req = new([]byte)
+	append(req, sshMsgUserauthRequest)
+	keyfile.AppendString(req, user)
+	keyfile.AppendString(req, "ssh-connection")
+	keyfile.AppendString(req, "publickey")
+	appendBool(req, false)
+	keyfile.AppendString(req, algName)
+	keyfile.AppendBytes(req, pubBlob)
+
+	e = tr.writePacket(req)
+	if e != nil
+	{
+		ret false, e
+	}
+	resp, re = tr.readPacket()
+	if re != nil
+	{
+		ret false, re
+	}
+	if resp[0] == sshMsgUserauthPkOk
+	{
+		ret true, nil
+	}
+	if resp[0] == sshMsgUserauthFailure
+	{
+		ret false, nil
+	}
+	ret false, error("ssh: unexpected userauth probe response")
+}
+
+fn tryPubkeyAuth(tr:Transport, user:string, algName:string, pubBlob:[]byte, sigBlob:[]byte) bool, error
+{
+	req = new([]byte)
+	append(req, sshMsgUserauthRequest)
+	keyfile.AppendString(req, user)
+	keyfile.AppendString(req, "ssh-connection")
+	keyfile.AppendString(req, "publickey")
+	appendBool(req, true)
+	keyfile.AppendString(req, algName)
+	keyfile.AppendBytes(req, pubBlob)
+	keyfile.AppendBytes(req, sigBlob)
+
+	e = tr.writePacket(req)
+	if e != nil
+	{
+		ret false, e
+	}
+	resp, re = tr.readPacket()
+	if re != nil
+	{
+		ret false, re
+	}
+	if resp[0] == sshMsgUserauthSuccess
+	{
+		ret true, nil
+	}
+	if resp[0] == sshMsgUserauthFailure
+	{
+		ret false, nil
+	}
+	ret false, error("ssh: unexpected userauth response")
+}
+
+fn authenticate(tr:Transport, cfg:ClientConfig) error
+{
+	// Request ssh-userauth service
+	svc = new([]byte)
+	append(svc, sshMsgServiceRequest)
+	keyfile.AppendString(svc, "ssh-userauth")
+	e = tr.writePacket(svc)
+	if e != nil
+	{
+		ret e
+	}
+	acc, ae = tr.readPacket()
+	if ae != nil
+	{
+		ret ae
+	}
+	if len(acc) < 1 or acc[0] != sshMsgServiceAccept
+	{
+		ret error("ssh: server rejected ssh-userauth service")
+	}
+
+	// 1. Try ssh-agent keys if enabled
+	if cfg.useAgent
+	{
+		agent, age = DialAgent()
+		if age == nil and agent != nil
+		{
+			defer agent.Close()
+			ids, ide = agent.Identities()
+			if ide == nil
+			{
+				for id = ids
+				{
+					algName = id.keyType
+					flags:int64 = 0
+					if algName == "ssh-rsa"
+					{
+						algName = "rsa-sha2-256"
+						flags = sshAgentFlagRsaSha256
+					}
+					else if algName != "ssh-ed25519"
+					{
+						continue
+					}
+					accepted, pe = probePubkeyAuth(tr, cfg.user, algName, id.blob)
+					if pe != nil
+					{
+						ret pe
+					}
+					if !accepted
+					{
+						continue
+					}
+					signData = buildPubkeySignData(tr.sessionID, cfg.user, algName, id.blob)
+					sig, se = agent.Sign(id.blob, signData, flags)
+					if se != nil
+					{
+						continue
+					}
+					ok, te = tryPubkeyAuth(tr, cfg.user, algName, id.blob, sig)
+					if te != nil
+					{
+						ret te
+					}
+					if ok
+					{
+						ret nil
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Try configured private keys (or default ~/.ssh/id_ed25519 if none provided)
+	keys = cfg.privateKeys
+	if len(keys) == 0
+	{
+		home, he = os.Home()
+		if he == nil and home != ""
+		{
+			defKey, de = keyfile.LoadOpenSSHPrivateKey(os.PathJoin(home, ".ssh/id_ed25519"))
+			if de == nil and defKey != nil
+			{
+				keys = [defKey]
+			}
+		}
+	}
+	for pk = keys
+	{
+		accepted, pe = probePubkeyAuth(tr, cfg.user, pk.keyType, pk.publicKey.blob)
+		if pe != nil
+		{
+			ret pe
+		}
+		if !accepted
+		{
+			continue
+		}
+		signData = buildPubkeySignData(tr.sessionID, cfg.user, pk.keyType, pk.publicKey.blob)
+		sig, se = pk.Sign(signData)
+		if se != nil
+		{
+			continue
+		}
+		ok, te = tryPubkeyAuth(tr, cfg.user, pk.keyType, pk.publicKey.blob, sig)
+		if te != nil
+		{
+			ret te
+		}
+		if ok
+		{
+			ret nil
+		}
+	}
+
+	// 3. Fallback: try "none" auth (some public servers allow it)
+	noneReq = new([]byte)
+	append(noneReq, sshMsgUserauthRequest)
+	keyfile.AppendString(noneReq, cfg.user)
+	keyfile.AppendString(noneReq, "ssh-connection")
+	keyfile.AppendString(noneReq, "none")
+	e = tr.writePacket(noneReq)
+	if e != nil
+	{
+		ret e
+	}
+	resp, re = tr.readPacket()
+	if re != nil
+	{
+		ret re
+	}
+	if resp[0] == sshMsgUserauthSuccess
+	{
+		ret nil
+	}
+	ret error("ssh: authentication failed for user '" + cfg.user + "'")
+}
+
+// Dial connects to host:port over TCP, completes SSH-2 key exchange and
+// host-key verification, authenticates, and returns an active Client.
+fn Dial(host:string, port:int64, cfg:ClientConfig) Client, error
+{
+	if port <= 0
+	{
+		port = 22
+	}
+	timeout = cfg.timeoutSeconds
+	if timeout <= 0
+	{
+		timeout = 30
+	}
+	conn, e = net.DialTimeout(host, port, timeout)
+	if e != nil
+	{
+		ret nil, error("ssh: dial failed: " + e.str())
+	}
+	tr = new Transport(conn)
+	e = tr.exchangeVersions()
+	if e != nil
+	{
+		_ = tr.close()
+		ret nil, e
+	}
+	hostKey, ke = performKex(tr, host, port, cfg)
+	if ke != nil
+	{
+		_ = tr.close()
+		ret nil, ke
+	}
+	ae = authenticate(tr, cfg)
+	if ae != nil
+	{
+		_ = tr.close()
+		ret nil, ae
+	}
+	ret new Client(tr, hostKey), nil
+}

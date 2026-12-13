@@ -1,0 +1,174 @@
+@mod git
+@inc os
+@inc strings
+
+// Wildmatch uses bounded dynamic programming. Slash-aware stars implement Git
+// path patterns; double stars may cross directories.
+fn wildmatch(pattern:string, value:string, pathname:bool) bool
+{
+	if len(pattern) > 4096 or len(value) > maxIndexPathBytes or len(pattern)*len(value) > maxMetadataBytes { ret false }
+	p = strbytes(pattern); v = strbytes(value); row = new([]bool)
+	for i = 0; i <= len(v); i += 1 { append(row,i == 0) }
+	for at = 0; at < len(p); at += 1
+	{
+		b = p[at]; next = new([]bool); for i = 0; i <= len(v); i += 1 { append(next,false) }
+		if b == 42
+		{
+			cross = !pathname
+			if at+1 < len(p) and p[at+1] == 42 { cross = !pathname or ((at == 0 or p[at-1] == 47) and (at+2 == len(p) or p[at+2] == 47)); at += 1 }
+			next[0] = row[0]
+			for i = 1; i <= len(v); i += 1 { next[i] = row[i] or (next[i-1] and (cross or v[i-1] != 47)) }
+			if cross and at+1 < len(p) and p[at+1] == 47
+			{
+				active = false
+				for i = 0; i <= len(v); i += 1
+				{
+					next[i] = row[i] or (i > 0 and active and v[i-1] == 47)
+					if row[i] { active = true }
+				}
+
+				at += 1
+			}
+		}
+		else if b == 91
+		{
+			end = globClassEnd(p,at+1)
+			if end == len(p) { for i = 1; i <= len(v); i += 1 { next[i] = row[i-1] and v[i-1] == 91 } }
+			else
+			{
+				for i = 1; i <= len(v); i += 1 { next[i] = row[i-1] and (!pathname or v[i-1] != 47) and globClass(p,at+1,end,v[i-1]) }; at = end
+			}
+		}
+		else
+		{
+			escaped = b == 92 and at+1 < len(p); if escaped { at += 1; b = p[at] }
+			for i = 1; i <= len(v); i += 1 { next[i] = row[i-1] and (b == v[i-1] or (!escaped and b == 63 and (!pathname or v[i-1] != 47))) }
+		}
+		row = next
+	}
+	ret row[len(v)]
+}
+
+class configFiles
+{
+	repository:Repository
+	result:Config
+	bytes:int64
+	urls:[]string
+	scan:bool
+	parsed:map[string]Config
+	sizes:map[string]int64
+	fn init(repository:Repository) { self.repository = repository; self.result = new Config; self.urls = new([]string); self.parsed = new(map[string]Config); self.sizes = new(map[string]int64) }
+	fn condition(condition:string, path:string) bool, error
+	{
+		if strings.HasPrefix(condition,"hasconfig:remote.*.url:")
+		{
+			if self.scan { ret false,nil }
+			pattern = condition[23:len(condition)]
+			for url = self.urls { if wildmatch(pattern,url,true) { ret true,nil } }; ret false,nil
+		}
+		if strings.HasPrefix(condition,"onbranch:")
+		{
+			data, e = readFile(os.PathJoin(self.repository.gitDir,"HEAD"),4096); if e != nil { ret false,e }
+			head = strings.Trim(str(data,0,len(data))); if !strings.HasPrefix(head,"ref: refs/heads/") { ret false,nil }
+			pattern = condition[9:len(condition)]; if strings.HasSuffix(pattern,"/") { pattern += "**" }
+			ret wildmatch(pattern,head[16:len(head)],true),nil
+		}
+		worktree = strings.HasPrefix(condition,"worktree:") or strings.HasPrefix(condition,"worktree/i:")
+		fold = strings.HasPrefix(condition,"gitdir/i:") or strings.HasPrefix(condition,"worktree/i:")
+		if !fold and !worktree and !strings.HasPrefix(condition,"gitdir:") { ret false,nil }
+		start:int64 = 7; if worktree { start = 9 }; if fold { start += 2 }; pattern = condition[start:len(condition)]
+		if strings.HasPrefix(pattern,"./") { pattern = os.PathJoin(os.Dir(path),pattern[2:len(pattern)]) }
+		else if strings.HasPrefix(pattern,"~") { expanded, e = self.repository.configurationPath(pattern,os.Dir(path)); if e != nil { ret false,e }; pattern = expanded }
+		else if !os.IsAbs(pattern) { pattern = "**/"+pattern }
+		if strings.HasSuffix(pattern,"/") { pattern += "**" }
+		gitDir = self.repository.gitDir; if worktree { if self.repository.bare { ret false,nil }; gitDir = self.repository.root }; if fold { pattern = strings.ToLower(pattern); gitDir = strings.ToLower(gitDir) }
+		ret wildmatch(pattern,gitDir,true),nil
+	}
+	fn file(path:string, depth:int64, noRemote:bool) error
+	{
+		if depth > 10 { ret metadataError("configuration include depth exceeds limit") }
+		config, cached = self.parsed[path]
+		if !cached
+		{
+			present, e = metadataExists(path); if e != nil { ret e }; if !present { ret nil }
+			data, e = readFile(path,maxConfigBytes); if e != nil { ret e }
+			parsed, e = ParseConfig(data); if e != nil { ret e }; config = parsed
+			self.parsed[path] = config; self.sizes[path] = len(data)
+		}
+		size = self.sizes[path]
+		if size > maxMetadataBytes-self.bytes { ret metadataError("aggregate configuration exceeds size limit") }; self.bytes += size
+		ret self.apply(config,path,depth,noRemote)
+	}
+	fn apply(config:Config, path:string, depth:int64, noRemote:bool) error
+	{
+		for entry = config.entries
+		{
+			if entry.line == 0 { if len(entry.key)+len(entry.value) > maxMetadataBytes-self.bytes { ret metadataError("aggregate environment configuration exceeds limit") }; self.bytes += len(entry.key)+len(entry.value) }
+			if noRemote and strings.HasPrefix(entry.key,"remote.") and strings.HasSuffix(entry.key,".url") { ret metadataError("remote URL in hasconfig include") }
+			if self.scan and strings.HasPrefix(entry.key,"remote.") and strings.HasSuffix(entry.key,".url") { append(self.urls,entry.value) }
+			append(self.result.entries,entry); if len(self.result.entries) > maxConfigEntries { ret metadataError("aggregate configuration setting count exceeds limit") }
+			include = entry.key == "include.path"; conditional = false
+			if strings.HasPrefix(entry.key,"includeif.") and strings.HasSuffix(entry.key,".path")
+			{
+				condition = entry.key[10:len(entry.key)-5]; yes, e = self.condition(condition,path); if e != nil { ret e }; include = yes
+				conditional = strings.HasPrefix(condition,"hasconfig:")
+			}
+			if include
+			{
+				if !entry.hasValue or entry.value == "" { ret metadataError("empty configuration include path") }
+				if entry.line == 0 and !os.IsAbs(entry.value) and !strings.HasPrefix(entry.value,"~") and !strings.HasPrefix(entry.value,"%(prefix)") { ret metadataError("relative configuration include requires a file source") }
+				included, e = self.repository.configurationPath(entry.value,os.Dir(path)); if e != nil { ret e }
+				e = self.file(included,depth+1,noRemote or conditional); if e != nil { ret e }
+			}
+		}
+		ret nil
+	}
+	fn sources() error
+	{
+		disabled, e = environmentBool("GIT_CONFIG_NOSYSTEM"); if e != nil { ret e }
+		if !disabled
+		{
+			path, set = os.Getenv("GIT_CONFIG_SYSTEM"); if !set { path = os.PathJoin(self.repository.configPrefix,"etc/gitconfig") }
+			e = self.file(path,0,false); if e != nil { ret e }
+		}
+		global, set = os.Getenv("GIT_CONFIG_GLOBAL")
+		if set { e = self.file(global,0,false); if e != nil { ret e } }
+		else
+		{
+			home, _ = os.Getenv("HOME"); xdg, set = os.Getenv("XDG_CONFIG_HOME"); if !set or xdg == "" { xdg = os.PathJoin(home,".config") }
+			e = self.file(os.PathJoin(xdg,"git/config"),0,false); if e != nil { ret e }
+			if home != "" { e = self.file(os.PathJoin(home,".gitconfig"),0,false); if e != nil { ret e } }
+		}
+		e = self.file(os.PathJoin(self.repository.commonDir,"config"),0,false); if e != nil { ret e }
+		worktree, e = configBool(self.result,"extensions.worktreeconfig",false); if e != nil { ret e }
+		if worktree { e = self.file(os.PathJoin(self.repository.gitDir,"config.worktree"),0,false); if e != nil { ret e } }
+		ret nil
+	}
+}
+
+fn configCount(value:string) int64, error
+{
+	if value == "" { ret 0,metadataError("empty configuration count") }; count:int64 = 0
+	for b = strbytes(value) { if b < 48 or b > 57 or count > maxConfigEntries { ret 0,metadataError("invalid configuration count") }; count = count*10+int64(b-48) }
+	if count > maxConfigEntries { ret 0,metadataError("configuration count exceeds limit") }; ret count,nil
+}
+
+extend class Repository
+{
+	// ReadConfig resolves ordered system, global, local and worktree files,
+	// includes and GIT_CONFIG_COUNT settings without executing Git.
+	fn ReadConfig() Config, error
+	{
+		if !os.IsAbs(self.configPrefix) or !syscallPathValid(self.configPrefix) { ret nil,metadataError("configuration prefix must be absolute") }
+		files = new configFiles(self); files.scan = true
+		e = files.sources(); if e != nil { ret nil,e }
+		environment, e = environmentConfig(); if e != nil { ret nil,e }
+		e = files.apply(environment,os.PathJoin(self.gitDir,"config"),0,false); if e != nil { ret nil,e }
+		urls = files.urls; parsed = files.parsed; sizes = files.sizes; files = new configFiles(self); files.urls = urls; files.parsed = parsed; files.sizes = sizes
+		e = files.sources(); if e != nil { ret nil,e }
+
+		e = files.apply(environment,os.PathJoin(self.gitDir,"config"),0,false); if e != nil { ret nil,e }
+		ret files.result,nil
+	}
+}

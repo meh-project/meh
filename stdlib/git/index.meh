@@ -1,0 +1,172 @@
+@mod git
+@inc os
+@inc strings
+@inc sort
+
+const maxIndexEntries:int64 = 1000000
+const maxIndexPathBytes:int64 = 1048576
+
+// IndexEntry describes one tracked path and merge stage. Stat fields retain
+// the index's unsigned 32-bit values, including truncated device/inode/size.
+class IndexEntry
+{
+	name:string
+	id:string
+	mode:int64
+	stage:int64
+	assumeValid:bool
+	skipWorktree:bool
+	intentToAdd:bool
+	ctimeSeconds:int64
+	ctimeNanoseconds:int64
+	mtimeSeconds:int64
+	mtimeNanoseconds:int64
+	device:int64
+	inode:int64
+	uid:int64
+	gid:int64
+	size:int64
+}
+
+// Index contains entries in path/stage order. Optional extension names are
+// retained for inspection; their caches do not replace entry validation.
+class Index
+{
+	version:int64
+	entries:[]IndexEntry
+	extensions:[]string
+	modified:int64
+	link:[]byte
+	sparse:bool
+	fn init() { self.version = 2; self.entries = new([]IndexEntry); self.extensions = new([]string) }
+}
+
+fn validIndexPath(name:string) bool
+{
+	if len(name) == 0 or len(name) > maxIndexPathBytes { ret false }
+	for part = strings.Split(name,"/")
+	{
+		if len(part) == 0 or part == "." or part == ".." or strings.ToLower(part) == ".git" { ret false }
+	}
+	ret true
+}
+
+// decodeIndexImage checks an index image and retains split/sparse metadata.
+// Path ordering is checked after shared-entry reconstruction.
+fn decodeIndexImage(data:[]byte, hashBytes:int64) Index, error
+{
+	if hashBytes != 20 and hashBytes != 32 { ret nil,metadataError("invalid index hash width") }
+	if len(data) < 12+hashBytes or len(data) > maxMetadataBytes { ret nil,metadataError("invalid index size") }
+	r = new byteReader(data)
+	if r.number(0,4) != 0x44495243 { ret nil,metadataError("invalid index signature") }
+	version = r.number(4,4)
+	if version < 2 or version > 4 { ret nil,metadataError("unsupported index version") }
+	end = len(data)-hashBytes; actual = digest(data[0:end],hashBytes)
+	if hex(actual,0,len(actual)) != hex(data,end,hashBytes) { ret nil,metadataError("index checksum mismatch") }
+	count = r.number(8,4); minimum = 43+hashBytes
+	if count > maxIndexEntries or count > (end-12)/minimum { ret nil,metadataError("index entry count exceeds limit") }
+	index = new Index; index.version = version
+	at:int64 = 12; previous = ""; pathBytes:int64 = 0
+	for i = 0; i < count; i += 1
+	{
+		start = at
+		if at > end or 42+hashBytes > end-at { ret nil,metadataError("truncated index entry") }
+		entry = new IndexEntry
+		entry.ctimeSeconds = r.number(at,4); entry.ctimeNanoseconds = r.number(at+4,4)
+		entry.mtimeSeconds = r.number(at+8,4); entry.mtimeNanoseconds = r.number(at+12,4)
+		entry.device = r.number(at+16,4); entry.inode = r.number(at+20,4)
+		entry.mode = r.number(at+24,4); entry.uid = r.number(at+28,4); entry.gid = r.number(at+32,4); entry.size = r.number(at+36,4)
+		if entry.ctimeNanoseconds >= 1000000000 or entry.mtimeNanoseconds >= 1000000000 { ret nil,metadataError("invalid index timestamp fraction") }
+		if entry.mode != 0o100644 and entry.mode != 0o100755 and entry.mode != 0o120000 and entry.mode != 0o160000 and entry.mode != 0o40000 { ret nil,metadataError("unsupported index entry mode") }
+		entry.id = hex(data,at+40,hashBytes)
+		flags = r.number(at+40+hashBytes,2); at += 42+hashBytes
+		entry.assumeValid = (flags & 0x8000) != 0; entry.stage = (flags >> 12) & 3
+		if (flags & 0x4000) != 0
+		{
+			if version == 2 or at > end-2 { ret nil,metadataError("invalid extended index flags") }
+			extended = r.number(at,2); at += 2
+			if (extended & 0x9fff) != 0 { ret nil,metadataError("unknown extended index flags") }
+			entry.skipWorktree = (extended & 0x4000) != 0; entry.intentToAdd = (extended & 0x2000) != 0
+		}
+		prefix = ""
+		if version == 4
+		{
+			remove:int64 = 0; continued = true
+			for step = 0; step < 8 and continued; step += 1
+			{
+				if at >= end { ret nil,metadataError("truncated index path prefix") }
+				b = int64(data[at]); at += 1
+				if step > 0 { remove += 1 }
+				if remove > maxMetadataBytes/128 { ret nil,metadataError("index path prefix exceeds limit") }
+				remove = (remove<<7) | (b & 127); continued = (b & 128) != 0
+			}
+			if continued or remove > len(previous) { ret nil,metadataError("invalid index path prefix") }
+			prefix = previous[0:len(previous)-remove]
+		}
+		nameAt = at
+		for at < end and data[at] != 0 { at += 1 }
+		if at == end { ret nil,metadataError("unterminated index path") }
+		length = len(prefix)+at-nameAt
+		if length > maxIndexPathBytes or length > maxMetadataBytes-pathBytes { ret nil,metadataError("decoded index paths exceed limit") }
+		pathBytes += length
+		entry.name = prefix + str(data,nameAt,at-nameAt); at += 1
+		if entry.name != "" and !(entry.mode == 0o40000 and strings.HasSuffix(entry.name,"/")) and !validIndexPath(entry.name) { ret nil,metadataError("invalid index path") }
+		if length > 4095 { length = 4095 }
+		if (flags & 4095) != length { ret nil,metadataError("index path length mismatch") }
+
+		previous = entry.name
+		if version != 4
+		{
+			for (at-start)%8 != 0
+			{
+				if at >= end or data[at] != 0 { ret nil,metadataError("invalid index entry padding") }; at += 1
+			}
+		}
+		append(index.entries,entry)
+	}
+	seen = new(map[string]bool)
+	for at < end
+	{
+		if end-at < 8 { ret nil,metadataError("truncated index extension") }
+		name = str(data,at,4); size = r.number(at+4,4); at += 8
+		if size > end-at { ret nil,metadataError("index extension exceeds file") }
+		if seen[name] { ret nil,metadataError("duplicate index extension") }; seen[name] = true
+		if name == "link" { index.link = data[at:at+size] }
+		else if name == "sdir" { if size != 0 { ret nil,metadataError("invalid sparse extension") }; index.sparse = true }
+		else if name[0] < 65 or name[0] > 90 { ret nil,metadataError("unsupported required index extension: " + name) }
+		append(index.extensions,name); at += size
+	}
+	ret index,nil
+}
+
+extend class Repository
+{
+	// ReadIndex reads this worktree's index without using or updating Git's
+	// caches. An absent index represents an empty staged tree.
+	fn ReadIndex() Index, error
+	{
+		if self.bare { ret nil,metadataError("index requires a worktree") }
+		if self.hashBytes != 20 and self.hashBytes != 32 { ret nil,metadataError("invalid index hash width") }
+		path = self.indexFilePath()
+		present, e = metadataExists(path); if e != nil { ret nil,e }; if !present { ret new Index,nil }
+		before, e = os.StatInfo(path); if e != nil { ret nil,e }
+		data, e = readFile(path,maxMetadataBytes); if e != nil { ret nil,e }
+		after, e = os.StatInfo(path); if e != nil { ret nil,e }
+		if before.Device != after.Device or before.Inode != after.Inode or before.Size != after.Size or before.Modified != after.Modified or before.Changed != after.Changed { ret nil,metadataError("index changed while reading") }
+		image, e = decodeIndexImage(data,self.hashBytes); if e != nil { ret nil,e }
+		shared:[]byte = nil
+		if image.link != nil
+		{
+			if len(image.link) < self.hashBytes { ret nil,metadataError("truncated split index link") }
+			id = hex(image.link,0,self.hashBytes)
+			if !zeroID(id)
+			{
+				content, e = readFile(os.PathJoin(self.gitDir,"sharedindex."+id),maxMetadataBytes); if e != nil { ret nil,e }; shared = content
+			}
+		}
+		index, e = DecodeIndexWithShared(data,shared,self.hashBytes); if e != nil { ret nil,e }
+		e = self.expandIndex(index); if e != nil { ret nil,e }
+		index.modified = before.Modified
+		ret index,nil
+	}
+}

@@ -1,0 +1,354 @@
+@mod git
+@inc compress/deflate
+@inc compress/zlib
+@inc os
+@inc strings
+
+class rawPackEntry
+{
+	offset:int64
+	kind:int64
+	ofsBase:int64
+	refBase:string
+	data:[]byte
+	resolved:Object
+
+	fn init(offset:int64, kind:int64, ofsBase:int64, refBase:string, data:[]byte)
+	{
+		self.offset = offset
+		self.kind = kind
+		self.ofsBase = ofsBase
+		self.refBase = refBase
+		self.data = data
+		self.resolved = nil
+	}
+}
+
+// inflateZlibAt inflates a single zlib stream starting at data[start:],
+// returning the inflated bytes and the byte offset immediately after the
+// 4-byte Adler-32 trailer.
+fn inflateZlibAt(data:[]byte, start:int64, limit:int64) []byte, int64, error
+{
+	if start < 0 or start + 6 > len(data)
+	{
+		ret nil, start, metadataError("truncated zlib stream in packfile")
+	}
+	cmf = int64(data[start])
+	flg = int64(data[start + 1])
+	if (cmf & 15) != 8 or ((cmf << 8) | flg) % 31 != 0
+	{
+		ret nil, start, metadataError("invalid zlib header in packfile")
+	}
+	if (flg & 32) != 0
+	{
+		ret nil, start, metadataError("preset zlib dictionary unsupported in packfile")
+	}
+	out = new([]byte)
+	nextPos, e = deflate.InflateAt(data, start + 2, out, limit, nil, nil)
+	if e != nil
+	{
+		ret nil, start, metadataError("deflate error in packfile: " + e.str())
+	}
+	if nextPos + 4 > len(data)
+	{
+		ret nil, start, metadataError("truncated zlib Adler-32 trailer in packfile")
+	}
+	ret out, nextPos + 4, nil
+}
+
+fn kindName(kind:int64) string
+{
+	if kind == 1 { ret "commit" }
+	if kind == 2 { ret "tree" }
+	if kind == 3 { ret "blob" }
+	if kind == 4 { ret "tag" }
+	ret ""
+}
+
+// UnpackPackfile parses a complete Git v2 packfile in memory, validates its
+// trailer checksum, resolves OFS_DELTA and REF_DELTA objects, and returns a
+// map of hex object ID -> Object.
+fn UnpackPackfile(pack:[]byte, hashBytes:int64) map[string]Object, error
+{
+	if hashBytes != 20 and hashBytes != 32
+	{
+		ret new(map[string]Object), metadataError("unsupported packfile hash width")
+	}
+	if len(pack) < 12 + hashBytes
+	{
+		ret new(map[string]Object), metadataError("packfile too short")
+	}
+	if str(pack, 0, 4) != "PACK"
+	{
+		ret new(map[string]Object), metadataError("invalid packfile signature")
+	}
+	r = new byteReader(pack)
+	version = r.number(4, 4)
+	if version != 2
+	{
+		ret new(map[string]Object), metadataError("unsupported packfile version")
+	}
+	count = r.number(8, 4)
+	if count < 0 or count > maxIndexEntries
+	{
+		ret new(map[string]Object), metadataError("packfile object count exceeds limit")
+	}
+
+	// Verify trailing packfile checksum
+	bodyEnd = len(pack) - hashBytes
+	actualSum = digest(pack[0:bodyEnd], hashBytes)
+	if hex(actualSum, 0, hashBytes) != hex(pack, bodyEnd, hashBytes)
+	{
+		ret new(map[string]Object), metadataError("packfile checksum mismatch")
+	}
+
+	entries = new([]rawPackEntry)
+	byOffset = new(map[int64]int64)
+	at:int64 = 12
+	for i = 0; i < count; i += 1
+	{
+		if at >= bodyEnd
+		{
+			ret new(map[string]Object), metadataError("truncated packfile entry")
+		}
+		entryOffset = at
+		first = int64(pack[at])
+		at += 1
+		kind = (first >> 4) & 7
+		size = first & 15
+		shift:int64 = 4
+		for (first & 128) != 0
+		{
+			if at >= bodyEnd or shift > 56
+			{
+				ret new(map[string]Object), metadataError("truncated packfile entry size")
+			}
+			first = int64(pack[at])
+			at += 1
+			size = size | ((first & 127) << shift)
+			shift += 7
+		}
+		if size < 0 or size > MaxObjectBytes
+		{
+			ret new(map[string]Object), metadataError("packfile object size exceeds limit")
+		}
+
+		ofsBase:int64 = -1
+		refBase = ""
+		if kind == 6
+		{
+			// OBJ_OFS_DELTA: negative relative offset (bounded to prevent overflow)
+			if at >= bodyEnd
+			{
+				ret new(map[string]Object), metadataError("truncated OFS_DELTA offset")
+			}
+			b = int64(pack[at])
+			at += 1
+			dist = b & 127
+			steps:int64 = 0
+			for (b & 128) != 0
+			{
+				steps += 1
+				if steps > 8 or at >= bodyEnd
+				{
+					ret new(map[string]Object), metadataError("invalid OFS_DELTA offset")
+				}
+				b = int64(pack[at])
+				at += 1
+				if dist > entryOffset
+				{
+					ret new(map[string]Object), metadataError("OFS_DELTA offset exceeds entry offset")
+				}
+				dist = ((dist + 1) << 7) | (b & 127)
+			}
+			if dist <= 0 or dist > entryOffset - 12
+			{
+				ret new(map[string]Object), metadataError("OFS_DELTA base offset out of pack bounds")
+			}
+			ofsBase = entryOffset - dist
+		}
+		else if kind == 7
+		{
+			// OBJ_REF_DELTA: base OID
+			if at + hashBytes > bodyEnd
+			{
+				ret new(map[string]Object), metadataError("truncated REF_DELTA base OID")
+			}
+			refBase = hex(pack, at, hashBytes)
+			at += hashBytes
+		}
+		else if kind < 1 or kind > 4
+		{
+			ret new(map[string]Object), metadataError("invalid packfile object type")
+		}
+
+		inflated, nextAt, ie = inflateZlibAt(pack, at, MaxObjectBytes)
+		if ie != nil
+		{
+			ret new(map[string]Object), ie
+		}
+		if len(inflated) != size
+		{
+			ret new(map[string]Object), metadataError("packfile inflated size mismatch")
+		}
+		at = nextAt
+
+		entry = new rawPackEntry(entryOffset, kind, ofsBase, refBase, inflated)
+		byOffset[entryOffset] = len(entries)
+		append(entries, entry)
+	}
+
+	objects = new(map[string]Object)
+	// Pass 1: resolve non-delta objects
+	unresolved = new([]int64)
+	for i = 0; i < len(entries); i += 1
+	{
+		e = entries[i]
+		if e.kind >= 1 and e.kind <= 4
+		{
+			obj = new Object(kindName(e.kind), e.data)
+			oid, oe = ObjectID(obj.kind, obj.data, hashBytes)
+			if oe != nil
+			{
+				ret new(map[string]Object), oe
+			}
+			e.resolved = obj
+			objects[oid] = obj
+		}
+		else
+		{
+			append(unresolved, i)
+		}
+	}
+
+	// Pass 2+: iteratively resolve OFS_DELTA and REF_DELTA chains
+	for pass = 0; pass < maxDeltaDepth and len(unresolved) > 0; pass += 1
+	{
+		remaining = new([]int64)
+		progressed = false
+		for idx = unresolved
+		{
+			e = entries[idx]
+			baseObj:Object = nil
+			if e.kind == 6
+			{
+				baseIdx, ok = byOffset[e.ofsBase]
+				if ok and entries[baseIdx].resolved != nil
+				{
+					baseObj = entries[baseIdx].resolved
+				}
+			}
+			else if e.kind == 7
+			{
+				found, ok = objects[e.refBase]
+				if ok
+				{
+					baseObj = found
+				}
+			}
+			if baseObj == nil
+			{
+				append(remaining, idx)
+				continue
+			}
+			rebuilt, de = applyDelta(baseObj.data, e.data)
+			if de != nil
+			{
+				ret new(map[string]Object), de
+			}
+			obj = new Object(baseObj.kind, rebuilt)
+			oid, oe = ObjectID(obj.kind, obj.data, hashBytes)
+			if oe != nil
+			{
+				ret new(map[string]Object), oe
+			}
+			e.resolved = obj
+			objects[oid] = obj
+			progressed = true
+		}
+		unresolved = remaining
+		if !progressed and len(unresolved) > 0
+		{
+			ret new(map[string]Object), metadataError("could not resolve delta base in packfile")
+		}
+	}
+	if len(unresolved) > 0
+	{
+		ret new(map[string]Object), metadataError("delta resolution depth exceeded in packfile")
+	}
+	ret objects, nil
+}
+
+// mkdirAll creates directory path and any missing parent directories.
+fn mkdirAll(path:string, perm:int64) error
+{
+	if path == "" or path == "/" or os.Isdir(path)
+	{
+		ret nil
+	}
+	parent = os.Dir(path)
+	if parent != path and parent != "" and parent != "."
+	{
+		pe = mkdirAll(parent, perm)
+		if pe != nil
+		{
+			ret pe
+		}
+	}
+	if os.Isdir(path)
+	{
+		ret nil
+	}
+	e = os.Mkdir(path, perm)
+	if e != nil and os.Isdir(path)
+	{
+		ret nil
+	}
+	ret e
+}
+
+// WriteLooseObject writes a Git loose object into objectsDir and returns its OID.
+fn WriteLooseObject(objectsDir:string, kind:string, data:[]byte, hashBytes:int64) string, error
+{
+	oid, oe = ObjectID(kind, data, hashBytes)
+	if oe != nil
+	{
+		ret "", oe
+	}
+	fanDir = os.PathJoin(objectsDir, oid[0:2])
+	me = mkdirAll(fanDir, 0o755)
+	if me != nil
+	{
+		ret "", me
+	}
+	objPath = os.PathJoin(fanDir, oid[2:len(oid)])
+	if os.Exists(objPath)
+	{
+		ret oid, nil
+	}
+
+	raw = strbytes(kind + " " + len(data).str())
+	append(raw, byte(0))
+	for b = data
+	{
+		append(raw, b)
+	}
+	compressed = zlib.Deflate(raw)
+
+	f, fe = os.OpenFile(objPath, "w", 0o444)
+	if fe != nil
+	{
+		ret "", fe
+	}
+	we = writeAllToFile(f, compressed)
+	ce = f.close()
+	if we != nil
+	{
+		ret "", we
+	}
+	if ce != nil
+	{
+		ret "", ce
+	}
+	ret oid, nil
+}

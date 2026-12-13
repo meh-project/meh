@@ -1,0 +1,109 @@
+@mod git
+@inc strings
+
+// TreeEntry records a tree path, object ID and canonical Git mode. DecodeTree
+// returns immediate children; ReadTree returns full paths of non-directory
+// entries, including gitlinks without opening their external repositories.
+class TreeEntry
+{
+	name:string
+	id:string
+	mode:int64
+	fn init(name:string, id:string, mode:int64) { self.name = name; self.id = id; self.mode = mode }
+}
+
+fn treeMode(text:string) int64
+{
+	if text == "40000" { ret 0o40000 }
+	if text == "100644" { ret 0o100644 }
+	if text == "100755" { ret 0o100755 }
+	if text == "120000" { ret 0o120000 }
+	if text == "160000" { ret 0o160000 }
+	ret 0
+}
+
+// DecodeTree reads an uncompressed tree body, checking modes, names, object
+// widths and Git's directory-aware order. Errors never return partial lists.
+fn DecodeTree(data:[]byte, hashBytes:int64) []TreeEntry, error
+{
+	if hashBytes != 20 and hashBytes != 32 { ret nil,metadataError("invalid tree hash width") }
+	if len(data) > MaxObjectBytes { ret nil,metadataError("tree exceeds size limit") }
+	entries = new([]TreeEntry); seen = new(map[string]bool); previous = ""; at:int64 = 0
+	for at < len(data)
+	{
+		start = at
+		for at < len(data) and at-start < 7 and data[at] != 32 { at += 1 }
+		if at == len(data) or data[at] != 32 { ret nil,metadataError("invalid tree mode field") }
+		mode = treeMode(str(data,start,at-start)); if mode == 0 { ret nil,metadataError("unsupported tree entry mode") }
+		at += 1; start = at
+		for at < len(data) and data[at] != 0 { at += 1 }
+		if at == len(data) or at-start > maxIndexPathBytes { ret nil,metadataError("invalid tree name length/terminator") }
+		name = str(data,start,at-start); at += 1
+		if !validIndexPath(name) or strings.Contains(name,"/") { ret nil,metadataError("invalid tree child name") }
+		key = name; if mode == 0o40000 { key += "/" }
+		if len(entries) > 0 and key <= previous { ret nil,metadataError("unsorted tree entries") }; previous = key
+		if seen[name] { ret nil,metadataError("duplicate tree child") }; seen[name] = true
+		if len(data)-at < hashBytes { ret nil,metadataError("truncated tree object ID") }
+		id = hex(data,at,hashBytes); at += hashBytes
+		append(entries,new TreeEntry(name,id,mode))
+		if len(entries) > maxIndexEntries { ret nil,metadataError("tree entry count exceeds limit") }
+	}
+	ret entries,nil
+}
+
+class treeReadState
+{
+	entries:[]TreeEntry
+	directories:[]string
+	remaining:int64
+	pathBytes:int64
+	visited:int64
+	fn init() { self.entries = new([]TreeEntry); self.directories = new([]string); self.remaining = MaxObjectBytes*4 }
+}
+
+extend class Repository
+{
+	// CommitTree returns the root tree ID from a commit's first header. The
+	// referenced tree is checked when ReadTree opens it.
+	fn CommitTree(id:string) string, error
+	{
+		object, e = self.ReadObject(id); if e != nil { ret "",e }
+		if object.kind != "commit" { ret "",metadataError("expected commit object") }
+		size = 5+self.hashBytes*2
+		if len(object.data) <= size or object.data[size] != 10 or str(object.data,0,5) != "tree " { ret "",metadataError("invalid commit tree header") }
+		tree = str(object.data,5,self.hashBytes*2)
+		if !validID(tree,self.hashBytes) { ret "",metadataError("invalid commit tree ID") }
+		ret tree,nil
+	}
+
+	fn readTree(id:string, prefix:string, state:treeReadState, depth:int64) error
+	{
+		if depth > maxDeltaDepth { ret metadataError("tree depth exceeds limit") }
+		object, e = self.ReadObject(id); if e != nil { ret e }
+		if object.kind != "tree" { ret metadataError("expected tree object") }
+		if len(object.data) > state.remaining { ret metadataError("tree traversal decode budget exceeded") }; state.remaining -= len(object.data)
+		children, e = DecodeTree(object.data,self.hashBytes); if e != nil { ret e }
+		for child = children
+		{
+			state.visited += 1; if state.visited > maxIndexEntries { ret metadataError("tree traversal entry count exceeds limit") }
+			if len(prefix)+len(child.name) > maxIndexPathBytes { ret metadataError("tree path exceeds limit") }
+			name = prefix+child.name
+			if len(name) > maxMetadataBytes-state.pathBytes { ret metadataError("tree paths exceed decode budget") }; state.pathBytes += len(name)
+			if child.mode == 0o40000
+			{ append(state.directories,name); e = self.readTree(child.id,name+"/",state,depth+1); if e != nil { ret e }; continue }
+			append(state.entries,new TreeEntry(name,child.id,child.mode))
+			if len(state.entries) > maxIndexEntries { ret metadataError("tree entry count exceeds limit") }
+		}
+		ret nil
+	}
+
+	// ReadTree recursively lists non-directory entries in bytewise full-path
+	// order, with bounded depth, decoded data and path storage. Blob contents
+	// and gitlink repositories are not read.
+	fn ReadTree(id:string) []TreeEntry, error
+	{
+		state = new treeReadState
+		e = self.readTree(id,"",state,0); if e != nil { ret nil,e }
+		ret state.entries,nil
+	}
+}

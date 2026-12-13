@@ -1,0 +1,254 @@
+@mod keyfile
+@inc crypto
+@inc os
+@inc strings
+
+// NewEd25519PrivateKeyFromSeed constructs a crypto.Ed25519PrivateKey from a
+// raw 32-byte Ed25519 seed by wrapping it in the fixed 16-byte PKCS#8 v1
+// header (RFC 8410).
+fn NewEd25519PrivateKeyFromSeed(seed:[]byte) crypto.Ed25519PrivateKey, error
+{
+	if len(seed) != 32
+	{
+		ret nil, error("keyfile: ed25519 seed must be 32 bytes")
+	}
+	// SEQUENCE(46) { INTEGER(0), SEQUENCE(5){ OID 1.3.101.112 }, OCTET STRING(34){ OCTET STRING(32) } }
+	prefix:[]byte = [
+		0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+		0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
+	]
+	der = bytes(48)
+	for i = 0; i < 16; i += 1
+	{
+		der[i] = prefix[i]
+	}
+	for i = 0; i < 32; i += 1
+	{
+		der[16 + i] = seed[i]
+	}
+	ret crypto.NewEd25519PrivateKeyPKCS8DER(der)
+}
+
+// PrivateKey holds a parsed OpenSSH private key capable of signing SSH payloads.
+class PrivateKey
+{
+	keyType:string
+	publicKey:PublicKey
+	ed25519Key:crypto.Ed25519PrivateKey
+	comment:string
+
+	fn init(keyType:string, publicKey:PublicKey, ed25519Key:crypto.Ed25519PrivateKey, comment:string)
+	{
+		self.keyType = keyType
+		self.publicKey = publicKey
+		self.ed25519Key = ed25519Key
+		self.comment = comment
+	}
+
+	// Sign signs message and returns the SSH wire-format signature blob
+	// (`string(algorithm) + string(signature)`).
+	fn Sign(message:[]byte) []byte, error
+	{
+		if self.keyType == "ssh-ed25519" and self.ed25519Key != nil
+		{
+			sig, e = crypto.Ed25519Sign(self.ed25519Key, message)
+			if e != nil
+			{
+				ret nil, e
+			}
+			out = new([]byte)
+			AppendString(out, "ssh-ed25519")
+			AppendBytes(out, sig)
+			ret out, nil
+		}
+		ret nil, error("keyfile: unsupported private key signing type: " + self.keyType)
+	}
+}
+
+// ParseOpenSSHPrivateKey parses an unencrypted `openssh-key-v1` PEM private
+// key file (currently supporting ssh-ed25519). Encrypted keys return an error
+// indicating that ssh-agent should be used.
+fn ParseOpenSSHPrivateKey(pemText:string) PrivateKey, error
+{
+	beginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----" // cheery:ignore KEY-PEM-PRIVATE
+	endMarker = "-----END OPENSSH PRIVATE KEY-----"
+	startIdx = strings.IndexOf(pemText, beginMarker)
+	if startIdx < 0
+	{
+		ret nil, error("keyfile: missing OPENSSH PRIVATE KEY header")
+	}
+	rest = pemText[startIdx + len(beginMarker):len(pemText)]
+	endIdx = strings.IndexOf(rest, endMarker)
+	if endIdx < 0
+	{
+		ret nil, error("keyfile: missing OPENSSH PRIVATE KEY footer")
+	}
+	body = rest[0:endIdx]
+	b64 = new([]byte)
+	for b = strbytes(body)
+	{
+		if b != 10 and b != 13 and b != 32 and b != 9
+		{
+			append(b64, b)
+		}
+	}
+	raw, de = crypto.Base64Decode(str(b64, 0, len(b64)))
+	if de != nil
+	{
+		ret nil, error("keyfile: invalid base64 in OpenSSH private key: " + de.str())
+	}
+
+	// Magic prefix: "openssh-key-v1\0" (15 bytes)
+	magic = strbytes("openssh-key-v1")
+	if len(raw) < 15
+	{
+		ret nil, error("keyfile: OpenSSH private key too short")
+	}
+	for i = 0; i < 14; i += 1
+	{
+		if raw[i] != magic[i]
+		{
+			ret nil, error("keyfile: invalid OpenSSH private key magic")
+		}
+	}
+	if raw[14] != 0
+	{
+		ret nil, error("keyfile: invalid OpenSSH private key magic terminator")
+	}
+
+	off:int64 = 15
+	cipherName, off, e1 = ReadString(raw, off)
+	if e1 != nil
+	{
+		ret nil, e1
+	}
+	kdfName, off, e2 = ReadString(raw, off)
+	if e2 != nil
+	{
+		ret nil, e2
+	}
+	_, off, e3 = ReadBytes(raw, off)
+	if e3 != nil
+	{
+		ret nil, e3
+	}
+	if cipherName != "none" or kdfName != "none"
+	{
+		ret nil, error("keyfile: passphrase-encrypted OpenSSH keys require ssh-agent")
+	}
+
+	numKeys, off, e4 = ReadU32(raw, off)
+	if e4 != nil or numKeys < 1
+	{
+		ret nil, error("keyfile: OpenSSH private key contains no keys")
+	}
+	pubBlob, off, e5 = ReadBytes(raw, off)
+	if e5 != nil
+	{
+		ret nil, e5
+	}
+	// Skip any additional public keys if numKeys > 1.
+	for k = 1; k < numKeys; k += 1
+	{
+		_, off, ek = ReadBytes(raw, off)
+		if ek != nil
+		{
+			ret nil, ek
+		}
+	}
+	privSection, _, e6 = ReadBytes(raw, off)
+	if e6 != nil
+	{
+		ret nil, e6
+	}
+
+	// Private section: checkint1, checkint2, keytype, ...
+	po:int64 = 0
+	check1, po, ce1 = ReadU32(privSection, po)
+	if ce1 != nil
+	{
+		ret nil, ce1
+	}
+	check2, po, ce2 = ReadU32(privSection, po)
+	if ce2 != nil or check1 != check2
+	{
+		ret nil, error("keyfile: OpenSSH private key checkint mismatch")
+	}
+	keyType, po, ke1 = ReadString(privSection, po)
+	if ke1 != nil
+	{
+		ret nil, ke1
+	}
+	if keyType != "ssh-ed25519"
+	{
+		ret nil, error("keyfile: unsupported OpenSSH private key type: " + keyType)
+	}
+	privPubBytes, po, ke2 = ReadBytes(privSection, po)
+	if ke2 != nil or len(privPubBytes) != 32
+	{
+		ret nil, error("keyfile: invalid ed25519 embedded public key length")
+	}
+	privBytes, po, ke3 = ReadBytes(privSection, po)
+	if ke3 != nil or len(privBytes) != 64
+	{
+		ret nil, error("keyfile: invalid ed25519 private key length")
+	}
+	// Verify that the trailing 32 bytes of privBytes match the embedded public key.
+	if !crypto.ConstantTimeEqual(privBytes[32:64], privPubBytes)
+	{
+		ret nil, error("keyfile: ed25519 private key public-half mismatch")
+	}
+	comment, po, ke4 = ReadString(privSection, po)
+	if ke4 != nil
+	{
+		ret nil, ke4
+	}
+	// Verify deterministic OpenSSH trailing padding sequence: 1, 2, 3, ...
+	padCount = len(privSection) - po
+	if padCount > 255
+	{
+		ret nil, error("keyfile: OpenSSH private key padding exceeds block size")
+	}
+	for i = 0; i < padCount; i += 1
+	{
+		if privSection[po + i] != byte(i + 1)
+		{
+			ret nil, error("keyfile: invalid OpenSSH private key padding byte")
+		}
+	}
+
+	seed = bytes(32)
+	for i = 0; i < 32; i += 1
+	{
+		seed[i] = privBytes[i]
+	}
+	edKey, ede = NewEd25519PrivateKeyFromSeed(seed)
+	if ede != nil
+	{
+		ret nil, ede
+	}
+	pubKey, pke = ParsePublicKeyBlob(pubBlob)
+	if pke != nil
+	{
+		ret nil, pke
+	}
+	// Verify outer public key blob matches the private section's public key.
+	expectedBlob, ebe = EncodeEd25519Blob(privPubBytes)
+	if ebe != nil or !crypto.ConstantTimeEqual(pubKey.blob, expectedBlob)
+	{
+		ret nil, error("keyfile: OpenSSH outer public key does not match private key")
+	}
+	pubKey.comment = comment
+	ret new PrivateKey("ssh-ed25519", pubKey, edKey, comment), nil
+}
+
+// LoadOpenSSHPrivateKey reads and parses an OpenSSH private key file from disk.
+fn LoadOpenSSHPrivateKey(path:string) PrivateKey, error
+{
+	text, e = os.Readfile(path)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret ParseOpenSSHPrivateKey(text)
+}

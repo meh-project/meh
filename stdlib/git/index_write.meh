@@ -1,0 +1,433 @@
+@mod git
+@inc os
+@inc sort
+
+// appendBE32 appends a 32-bit unsigned integer in big-endian order.
+fn appendBE32(out:[]byte, value:int64)
+{
+	append(out, byte((value >> 24) & 0xff))
+	append(out, byte((value >> 16) & 0xff))
+	append(out, byte((value >> 8) & 0xff))
+	append(out, byte(value & 0xff))
+}
+
+// appendBE16 appends a 16-bit unsigned integer in big-endian order.
+fn appendBE16(out:[]byte, value:int64)
+{
+	append(out, byte((value >> 8) & 0xff))
+	append(out, byte(value & 0xff))
+}
+
+// hexNibble decodes a lowercase or uppercase ASCII hex digit.
+fn hexNibble(b:byte) int64, bool
+{
+	if b >= 48 and b <= 57
+	{
+		ret int64(b - 48), true
+	}
+	if b >= 97 and b <= 102
+	{
+		ret int64(b - 87), true
+	}
+	if b >= 65 and b <= 70
+	{
+		ret int64(b - 55), true
+	}
+	ret 0, false
+}
+
+// decodeHexID decodes a lowercase/uppercase hex object ID into raw bytes.
+fn decodeHexID(id:string, hashBytes:int64) []byte, error
+{
+	if len(id) != hashBytes * 2
+	{
+		ret nil, metadataError("invalid object ID length")
+	}
+	raw = strbytes(id)
+	out = bytes(hashBytes)
+	for i = 0; i < hashBytes; i += 1
+	{
+		hi, ok1 = hexNibble(raw[i * 2])
+		lo, ok2 = hexNibble(raw[i * 2 + 1])
+		if !ok1 or !ok2
+		{
+			ret nil, metadataError("invalid hex object ID")
+		}
+		out[i] = byte((hi << 4) | lo)
+	}
+	ret out, nil
+}
+
+// EncodeIndex serialises index into a checksummed Git v2 or v3 index image.
+// Entries are sorted in canonical (path, stage) order before encoding.
+fn EncodeIndex(index:Index, hashBytes:int64) []byte, error
+{
+	if hashBytes != 20 and hashBytes != 32
+	{
+		ret nil, metadataError("invalid index hash width")
+	}
+	if index == nil
+	{
+		ret nil, metadataError("nil index")
+	}
+	if hasUnsupportedWriteExtension(index)
+	{
+		ret nil, metadataError("refusing to rewrite sparse or split index (unsupported extension)")
+	}
+	if len(index.entries) > maxIndexEntries
+	{
+		ret nil, metadataError("index entry count exceeds limit")
+	}
+
+	sorted = new([]IndexEntry)
+	version:int64 = 2
+	for entry = index.entries
+	{
+		if entry == nil
+		{
+			continue
+		}
+		if entry.mode == 0o40000
+		{
+			ret nil, metadataError("refusing to rewrite sparse directory index entry")
+		}
+		if entry.skipWorktree or entry.intentToAdd
+		{
+			version = 3
+		}
+		append(sorted, entry)
+	}
+	sort.TimSort(sorted, indexLess)
+	for i = 1; i < len(sorted); i += 1
+	{
+		if sorted[i].name == sorted[i - 1].name and sorted[i].stage == sorted[i - 1].stage
+		{
+			ret nil, metadataError("duplicate index entry: " + sorted[i].name)
+		}
+	}
+
+	out = new([]byte)
+	// Header: "DIRC" + version + entry count
+	appendBE32(out, 0x44495243)
+	appendBE32(out, version)
+	appendBE32(out, len(sorted))
+
+	for entry = sorted
+	{
+		if !validIndexPath(entry.name)
+		{
+			ret nil, metadataError("invalid index entry path: " + entry.name)
+		}
+		if entry.mode != 0o100644 and entry.mode != 0o100755 and entry.mode != 0o120000 and entry.mode != 0o160000
+		{
+			ret nil, metadataError("unsupported index entry mode")
+		}
+		if entry.stage < 0 or entry.stage > 3
+		{
+			ret nil, metadataError("invalid index entry stage")
+		}
+		oid, e = decodeHexID(entry.id, hashBytes)
+		if e != nil
+		{
+			ret nil, e
+		}
+
+		start = len(out)
+		appendBE32(out, entry.ctimeSeconds)
+		appendBE32(out, entry.ctimeNanoseconds)
+		appendBE32(out, entry.mtimeSeconds)
+		appendBE32(out, entry.mtimeNanoseconds)
+		appendBE32(out, entry.device)
+		appendBE32(out, entry.inode)
+		appendBE32(out, entry.mode)
+		appendBE32(out, entry.uid)
+		appendBE32(out, entry.gid)
+		appendBE32(out, entry.size)
+		for b = oid
+		{
+			append(out, b)
+		}
+
+		nameBytes = strbytes(entry.name)
+		nameLen = len(nameBytes)
+		if nameLen > 4095
+		{
+			nameLen = 4095
+		}
+		flags = nameLen | ((entry.stage & 3) << 12)
+		if entry.assumeValid
+		{
+			flags = flags | 0x8000
+		}
+		extended = entry.skipWorktree or entry.intentToAdd
+		if extended
+		{
+			flags = flags | 0x4000
+		}
+		appendBE16(out, flags)
+		if extended
+		{
+			extFlags:int64 = 0
+			if entry.skipWorktree
+			{
+				extFlags = extFlags | 0x4000
+			}
+			if entry.intentToAdd
+			{
+				extFlags = extFlags | 0x2000
+			}
+			appendBE16(out, extFlags)
+		}
+		for b = nameBytes
+		{
+			append(out, b)
+		}
+		// NUL terminator plus 8-byte alignment padding.
+		append(out, byte(0))
+		for (len(out) - start) % 8 != 0
+		{
+			append(out, byte(0))
+		}
+	}
+
+	checksum = digest(out, hashBytes)
+	for b = checksum
+	{
+		append(out, b)
+	}
+	ret out, nil
+}
+
+// writeAllToFile writes all bytes of data to file.
+fn writeAllToFile(file:os.File, data:[]byte) error
+{
+	at:int64 = 0
+	for at < len(data)
+	{
+		n, e = file.write(data[at:len(data)])
+		if e != nil
+		{
+			ret e
+		}
+		if n <= 0 or n > len(data) - at
+		{
+			ret metadataError("short index write")
+		}
+		at += n
+	}
+	ret nil
+}
+
+// hasUnsupportedWriteExtension reports whether index uses sparse (sdir) or
+// split (link) extensions that cannot be safely downgraded on write.
+fn hasUnsupportedWriteExtension(index:Index) bool
+{
+	if index == nil
+	{
+		ret false
+	}
+	if index.sparse or index.link != nil
+	{
+		ret true
+	}
+	for ext = index.extensions
+	{
+		if ext == "sdir" or ext == "link"
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// writeAllToFd writes all bytes of data to an open file descriptor.
+fn writeAllToFd(fd:int64, data:[]byte) error
+{
+	at:int64 = 0
+	for at < len(data)
+	{
+		n, e = os.Write(fd, data[at:len(data)])
+		if e != nil
+		{
+			ret e
+		}
+		if n <= 0 or n > len(data) - at
+		{
+			ret metadataError("short index write")
+		}
+		at += n
+	}
+	ret nil
+}
+
+// acquireIndexLock atomically creates lockPath using O_CREAT|O_EXCL|O_WRONLY.
+fn acquireIndexLock(lockPath:string) int64, error
+{
+	fd, errno = syscallCreateExclusive(lockPath, 0o644)
+	if errno != 0
+	{
+		ret -1, metadataError("could not acquire index.lock: " + syscallError(-errno).str())
+	}
+	ret fd, nil
+}
+
+// commitIndexLock writes encoded index bytes to lockFd, fsyncs, closes, and
+// atomically renames lockPath onto indexPath. Removes lockPath on any failure.
+fn commitIndexLock(lockFd:int64, lockPath:string, indexPath:string, data:[]byte) error
+{
+	we = writeAllToFd(lockFd, data)
+	fe:error = nil
+	if we == nil
+	{
+		fe = os.Flush(lockFd)
+	}
+	ce = os.Close(lockFd)
+	if we != nil
+	{
+		_ = os.Remove(lockPath)
+		ret we
+	}
+	if fe != nil
+	{
+		_ = os.Remove(lockPath)
+		ret fe
+	}
+	if ce != nil
+	{
+		_ = os.Remove(lockPath)
+		ret ce
+	}
+	re = os.Rename(lockPath, indexPath)
+	if re != nil
+	{
+		_ = os.Remove(lockPath)
+		ret re
+	}
+	ret nil
+}
+
+extend class Repository
+{
+	// indexFilePath returns GIT_INDEX_FILE when set (resolved relative to the
+	// process CWD as Git does), otherwise <gitDir>/index.
+	fn indexFilePath() string
+	{
+		envPath, ok = os.Getenv("GIT_INDEX_FILE")
+		if ok and envPath != ""
+		{
+			if os.IsAbs(envPath)
+			{
+				ret envPath
+			}
+			cwd, ce = os.Cwd()
+			if ce == nil and cwd != ""
+			{
+				ret os.PathJoin(cwd, envPath)
+			}
+			ret envPath
+		}
+		ret os.PathJoin(self.gitDir, "index")
+	}
+
+	// WriteIndex atomically writes index to the active index file using an
+	// O_CREAT|O_EXCL lockfile and fsync before rename.
+	fn WriteIndex(index:Index) error
+	{
+		if self.bare
+		{
+			ret metadataError("index requires a worktree")
+		}
+		data, e = EncodeIndex(index, self.hashBytes)
+		if e != nil
+		{
+			ret e
+		}
+		indexPath = self.indexFilePath()
+		lockPath = indexPath + ".lock"
+		lockFd, le = acquireIndexLock(lockPath)
+		if le != nil
+		{
+			ret le
+		}
+		ret commitIndexLock(lockFd, lockPath, indexPath, data)
+	}
+
+	// RemoveFromIndex removes all index entries matching paths (like
+	// `git rm --cached`) without touching files in the working tree.
+	// Acquires index.lock BEFORE reading the index to prevent read-modify-write
+	// races with concurrent Git processes, and fails closed on sparse/split indexes.
+	fn RemoveFromIndex(paths:[]string) int64, error
+	{
+		if self.bare
+		{
+			ret 0, metadataError("index requires a worktree")
+		}
+		targets = new(map[string]bool)
+		for p = paths
+		{
+			clean = cleanSubpath(p)
+			if clean != ""
+			{
+				targets[clean] = true
+			}
+		}
+		if len(targets) == 0
+		{
+			ret 0, nil
+		}
+
+		indexPath = self.indexFilePath()
+		lockPath = indexPath + ".lock"
+		lockFd, le = acquireIndexLock(lockPath)
+		if le != nil
+		{
+			ret 0, le
+		}
+
+		idx, ie = self.ReadIndex()
+		if ie != nil
+		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, ie
+		}
+		if hasUnsupportedWriteExtension(idx)
+		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, metadataError("refusing to modify sparse or split index (unsupported extension)")
+		}
+
+		updated = new Index
+		removed:int64 = 0
+		for entry = idx.entries
+		{
+			_, hit = targets[entry.name]
+			if hit
+			{
+				removed += 1
+				continue
+			}
+			append(updated.entries, entry)
+		}
+		if removed == 0
+		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, nil
+		}
+		data, ee = EncodeIndex(updated, self.hashBytes)
+		if ee != nil
+		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, ee
+		}
+		ce = commitIndexLock(lockFd, lockPath, indexPath, data)
+		if ce != nil
+		{
+			ret 0, ce
+		}
+		ret removed, nil
+	}
+}

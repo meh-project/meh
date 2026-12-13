@@ -1,0 +1,181 @@
+@mod git
+@inc os
+@inc strings
+@inc sort
+
+const maxReferences:int64 = 100000
+
+// Reference is a resolved full ref name, object ID and optional packed peeled
+// ID. A loose ref replaces its packed value and discards stale peel metadata.
+class Reference
+{
+	name:string
+	id:string
+	peeled:string
+	fn init(name:string, id:string) { self.name = name; self.id = id }
+}
+
+fn validRefName(name:string) bool
+{
+	if !strings.HasPrefix(name,"refs/") or len(name) > 4096 or strings.HasSuffix(name,".") or strings.Contains(name,"..") or strings.Contains(name,"@{") { ret false }
+	for b = strbytes(name)
+	{
+		if b <= 32 or b == 127 or b == 126 or b == 94 or b == 58 or b == 63 or b == 42 or b == 91 or b == 92 { ret false }
+	}
+	for part = strings.Split(name,"/")
+	{ if len(part) == 0 or strings.HasPrefix(part,".") or strings.HasSuffix(part,".lock") { ret false } }
+	ret true
+}
+
+fn privateRef(name:string) bool
+{
+	for prefix = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"] { if strings.HasPrefix(name,prefix) { ret true } }
+	ret false
+}
+
+fn privateRefNamespace(name:string) bool
+{
+	ret privateRef(name) or name == "refs/bisect" or name == "refs/worktree" or name == "refs/rewritten"
+}
+
+extend class Repository
+{
+	fn packedReferences() map[string]Reference, error
+	{
+		refs = new(map[string]Reference)
+		if self.refStorage != "files" { ret refs,metadataError("unsupported reference storage: " + self.refStorage) }
+		path = os.PathJoin(self.commonDir,"packed-refs")
+		present, e = metadataExists(path); if e != nil { ret refs,e }; if !present { ret refs,nil }
+		data, e = readFile(path,maxMetadataBytes); if e != nil { ret refs,e }
+		previous:Reference = nil
+		for line = strings.Split(str(data,0,len(data)),"\n")
+		{
+			line = strings.Trim(line)
+			if len(line) == 0 or strings.HasPrefix(line,"#") { continue }
+			if strings.HasPrefix(line,"^")
+			{
+				id = strings.ToLower(line[1:len(line)])
+				if previous == nil or len(previous.peeled) > 0 or !validID(id,self.hashBytes) { ret refs,metadataError("invalid packed peeled reference") }
+				previous.peeled = id; continue
+			}
+			parts = strings.Fields(line)
+			if len(parts) != 2 { ret refs,metadataError("invalid packed reference") }
+			parts[0] = strings.ToLower(parts[0])
+			if !validID(parts[0],self.hashBytes) or !validRefName(parts[1]) { ret refs,metadataError("invalid packed reference") }
+			if refs[parts[1]] != nil { ret refs,metadataError("duplicate packed reference") }
+			previous = new Reference(parts[1],parts[0]); refs[parts[1]] = previous
+			if len(refs) > maxReferences { ret refs,metadataError("reference count exceeds limit") }
+		}
+		ret refs,nil
+	}
+
+	fn resolveRef(name:string, packed:map[string]Reference, visited:map[string]bool, depth:int64) string, error
+	{
+		if name != "HEAD" and !validRefName(name) { ret "",metadataError("invalid full reference name") }
+		if depth > 16 or visited[name] { ret "",metadataError("cyclic/deep symbolic reference") }
+		visited[name] = true
+		base = self.commonDir; if name == "HEAD" or privateRef(name) { base = self.gitDir }
+		path = os.PathJoin(base,name)
+		present, e = metadataExists(path); if e != nil { ret "",e }
+		if present
+		{
+			data, e = readFile(path,4096); if e != nil { ret "",e }
+			value = strings.Trim(str(data,0,len(data)))
+			if strings.HasPrefix(value,"ref: ")
+			{
+				target = value[5:len(value)]; if !validRefName(target) { ret "",metadataError("invalid symbolic reference target") }
+				ret self.resolveRef(target,packed,visited,depth+1)
+			}
+			value = strings.ToLower(value)
+			if !validID(value,self.hashBytes) { ret "",metadataError("invalid loose reference ID") }
+			ret value,nil
+		}
+		if self.gitDir == self.commonDir or !privateRef(name) { ref = packed[name]; if ref != nil { ret ref.id,nil } }
+		ret "",metadataError("reference not found: " + name)
+	}
+
+	// ResolveReference resolves HEAD or a full refs/... name, including
+	// symbolic refs, loose-over-packed precedence and worktree-local HEAD.
+	fn ResolveReference(name:string) string, error
+	{
+		packed, e = self.packedReferences(); if e != nil { ret "",e }
+		ret self.resolveRef(name,packed,new(map[string]bool),0)
+	}
+
+	fn collectLoose(base:string, name:string, refs:map[string]Reference, packed:map[string]Reference, directories:map[string]bool, depth:int64) error
+	{
+		if self.gitDir != self.commonDir and name != "refs" and ((base == self.gitDir) != privateRefNamespace(name)) { ret nil }
+		if depth > 128 { ret metadataError("reference directory depth exceeded") }
+		path = os.PathJoin(base,name)
+		present, e = metadataExists(path); if e != nil { ret e }; if !present { ret nil }
+		info, e = os.StatInfo(path); if e != nil { ret e }
+		if !info.IsDir() { ret metadataError("reference namespace is not a directory") }
+		actual, e = os.Realpath(path); if e != nil { ret e }
+		if directories[actual] { ret metadataError("cyclic reference directory") }; directories[actual] = true
+		defer { directories[actual] = false }
+		entries, e = os.Readdir(path); if e != nil { ret e }; sort.Sort(entries)
+		for entry = entries
+		{
+			child = name + "/" + entry
+			if !validRefName(child) { continue }
+			if self.gitDir != self.commonDir
+			{
+				if (base == self.gitDir) != privateRefNamespace(child) { continue }
+			}
+			if os.Isdir(os.PathJoin(base,child))
+			{ e = self.collectLoose(base,child,refs,packed,directories,depth+1); if e != nil { ret e }; continue }
+			id, e = self.resolveRef(child,packed,new(map[string]bool),0); if e != nil { ret e }
+			refs[child] = new Reference(child,id)
+			if len(refs) > maxReferences { ret metadataError("reference count exceeds limit") }
+		}
+		ret nil
+	}
+
+	// References returns full refs in bytewise name order. Prefix is a string
+	// filter, not a path or revision expression. HEAD is resolved separately.
+	fn References(prefix:string) []Reference, error
+	{
+		packed, e = self.packedReferences(); if e != nil { ret nil,e }
+		refs = new(map[string]Reference)
+		for name, ref = packed { if strings.HasPrefix(name,prefix) and (self.gitDir == self.commonDir or !privateRef(name)) { refs[name] = ref } }
+		walk = "refs"
+		if strings.HasPrefix(prefix,"refs/")
+		{
+			candidate = os.Dir(prefix); if strings.HasSuffix(prefix,"/") { candidate = strings.TrimSuffix(prefix,"/") }
+			if candidate == "refs" or validRefName(candidate) { walk = candidate }
+		}
+		e = self.collectLoose(self.commonDir,walk,refs,packed,new(map[string]bool),0); if e != nil { ret nil,e }
+		if self.gitDir != self.commonDir
+		{ e = self.collectLoose(self.gitDir,walk,refs,packed,new(map[string]bool),0); if e != nil { ret nil,e } }
+		names = new([]string); for name, _ = refs { if strings.HasPrefix(name,prefix) { append(names,name) } }; sort.Sort(names)
+		output = new([]Reference); for name = names { append(output,refs[name]) }
+		ret output,nil
+	}
+
+	// Peel follows annotated tags to their final object, returning its ID and
+	// type. Tag headers must agree with the actual target object type.
+	fn Peel(id:string) string, string, error
+	{
+		id = strings.ToLower(id)
+		visited = new(map[string]bool); expected = ""
+		for depth = 0; depth <= maxDeltaDepth; depth += 1
+		{
+			if visited[id] { ret "","",metadataError("cyclic tag reference") }; visited[id] = true
+			object, e = self.ReadObject(id); if e != nil { ret "","",e }
+			if len(expected) > 0 and object.kind != expected { ret "","",metadataError("tag target type mismatch") }
+			if object.kind != "tag" { ret id,object.kind,nil }
+			text = str(object.data,0,len(object.data)); end = strings.IndexOf(text,"\n\n")
+			if end < 0 { ret "","",metadataError("missing tag header terminator") }
+			next = ""; kind = ""; hasObject = false; hasType = false
+			for line = strings.Split(text[0:end],"\n")
+			{
+				if strings.HasPrefix(line,"object ") { if hasObject { ret "","",metadataError("duplicate tag target") }; next = line[7:len(line)]; hasObject = true }
+				if strings.HasPrefix(line,"type ") { if hasType { ret "","",metadataError("duplicate tag target type") }; kind = line[5:len(line)]; hasType = true }
+			}
+			next = strings.ToLower(next)
+			if !validID(next,self.hashBytes) or (kind != "commit" and kind != "tree" and kind != "blob" and kind != "tag") { ret "","",metadataError("invalid tag target header") }
+			id = next; expected = kind
+		}
+		ret "","",metadataError("annotated tag depth exceeded")
+	}
+}

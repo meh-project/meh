@@ -1,0 +1,300 @@
+@mod ssh
+@inc crypto
+@inc ssh/keyfile
+@inc strings
+
+const clientKexAlgs:string = "curve25519-sha256,curve25519-sha256@libssh.org"
+const clientHostKeyAlgs:string = "ssh-ed25519,rsa-sha2-256,rsa-sha2-512"
+const clientCipherAlgs:string = "aes256-gcm@openssh.com,aes128-gcm@openssh.com"
+const clientMacAlgs:string = "hmac-sha2-256"
+const clientCompAlgs:string = "none"
+
+fn buildKexInit() []byte, error
+{
+	cookie, e = randomBytes(16)
+	if e != nil
+	{
+		ret nil, e
+	}
+	out = new([]byte)
+	append(out, sshMsgKexInit)
+	for b = cookie
+	{
+		append(out, b)
+	}
+	keyfile.AppendString(out, clientKexAlgs)
+	keyfile.AppendString(out, clientHostKeyAlgs)
+	keyfile.AppendString(out, clientCipherAlgs)
+	keyfile.AppendString(out, clientCipherAlgs)
+	keyfile.AppendString(out, clientMacAlgs)
+	keyfile.AppendString(out, clientMacAlgs)
+	keyfile.AppendString(out, clientCompAlgs)
+	keyfile.AppendString(out, clientCompAlgs)
+	keyfile.AppendString(out, "")
+	keyfile.AppendString(out, "")
+	appendBool(out, false)
+	keyfile.AppendU32(out, 0)
+	ret out, nil
+}
+
+fn negotiateAlg(clientCSV:string, serverCSV:string) string
+{
+	serverSet = new(map[string]bool)
+	for s = strings.Split(serverCSV, ",")
+	{
+		t = strings.Trim(s)
+		if t != ""
+		{
+			serverSet[t] = true
+		}
+	}
+	for c = strings.Split(clientCSV, ",")
+	{
+		t = strings.Trim(c)
+		_, ok = serverSet[t]
+		if ok
+		{
+			ret t
+		}
+	}
+	ret ""
+}
+
+// deriveSSHKey computes RFC 4253 §7.2 key material using SHA-256.
+fn deriveSSHKey(sharedSecret:[]byte, exchangeHash:[]byte, sessionID:[]byte, letter:byte, needed:int64) []byte
+{
+	prefix = new([]byte)
+	appendMPInt(prefix, sharedSecret)
+	for b = exchangeHash
+	{
+		append(prefix, b)
+	}
+
+	k1In = new([]byte)
+	for b = prefix
+	{
+		append(k1In, b)
+	}
+	append(k1In, letter)
+	for b = sessionID
+	{
+		append(k1In, b)
+	}
+	acc = crypto.SHA256(k1In)
+
+	for len(acc) < needed
+	{
+		nextIn = new([]byte)
+		for b = prefix
+		{
+			append(nextIn, b)
+		}
+		for b = acc
+		{
+			append(nextIn, b)
+		}
+		more = crypto.SHA256(nextIn)
+		for b = more
+		{
+			append(acc, b)
+		}
+	}
+	out = bytes(needed)
+	for i = 0; i < needed; i += 1
+	{
+		out[i] = acc[i]
+	}
+	ret out
+}
+
+// performKex runs SSH-2 KEXINIT, curve25519-sha256, host-key verification, and
+// NEWKEYS activation.
+fn performKex(tr:Transport, host:string, port:int64, cfg:ClientConfig) keyfile.PublicKey, error
+{
+	clientInit, e = buildKexInit()
+	if e != nil
+	{
+		ret nil, e
+	}
+	e = tr.writePacket(clientInit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	serverInit, se = tr.readPacket()
+	if se != nil
+	{
+		ret nil, se
+	}
+	if len(serverInit) < 17 or serverInit[0] != sshMsgKexInit
+	{
+		ret nil, error("ssh: expected KEXINIT from server")
+	}
+
+	off:int64 = 17
+	srvKex, off, e1 = keyfile.ReadString(serverInit, off)
+	if e1 != nil { ret nil, e1 }
+	srvHostKey, off, e2 = keyfile.ReadString(serverInit, off)
+	if e2 != nil { ret nil, e2 }
+	srvC2SCipher, off, e3 = keyfile.ReadString(serverInit, off)
+	if e3 != nil { ret nil, e3 }
+	srvS2CCipher, off, e4 = keyfile.ReadString(serverInit, off)
+	if e4 != nil { ret nil, e4 }
+	_, off, e5 = keyfile.ReadString(serverInit, off)
+	if e5 != nil { ret nil, e5 }
+	_, off, e6 = keyfile.ReadString(serverInit, off)
+	if e6 != nil { ret nil, e6 }
+	srvC2SComp, off, e7 = keyfile.ReadString(serverInit, off)
+	if e7 != nil { ret nil, e7 }
+	srvS2CComp, _, e8 = keyfile.ReadString(serverInit, off)
+	if e8 != nil { ret nil, e8 }
+
+	kexAlg = negotiateAlg(clientKexAlgs, srvKex)
+	if kexAlg == ""
+	{
+		ret nil, error("ssh: no common key exchange algorithm (server offers: " + srvKex + ")")
+	}
+	hostKeyAlg = negotiateAlg(clientHostKeyAlgs, srvHostKey)
+	if hostKeyAlg == ""
+	{
+		ret nil, error("ssh: no common host key algorithm (server offers: " + srvHostKey + ")")
+	}
+	c2sCipher = negotiateAlg(clientCipherAlgs, srvC2SCipher)
+	s2cCipher = negotiateAlg(clientCipherAlgs, srvS2CCipher)
+	if c2sCipher == "" or s2cCipher == ""
+	{
+		ret nil, error("ssh: no common AES-GCM cipher algorithm")
+	}
+	if negotiateAlg(clientCompAlgs, srvC2SComp) == "" or negotiateAlg(clientCompAlgs, srvS2CComp) == ""
+	{
+		ret nil, error("ssh: server does not support compression=none")
+	}
+
+	// Ephemeral X25519 key pair
+	privScalar, re = randomBytes(32)
+	if re != nil
+	{
+		ret nil, re
+	}
+	clientPub, pe = crypto.X25519Public(privScalar)
+	if pe != nil
+	{
+		ret nil, pe
+	}
+
+	ecdhInit = new([]byte)
+	append(ecdhInit, sshMsgKexECDHInit)
+	keyfile.AppendBytes(ecdhInit, clientPub)
+	e = tr.writePacket(ecdhInit)
+	if e != nil
+	{
+		ret nil, e
+	}
+
+	reply, rpe = tr.readPacket()
+	if rpe != nil
+	{
+		ret nil, rpe
+	}
+	if len(reply) < 2 or reply[0] != sshMsgKexECDHReply
+	{
+		ret nil, error("ssh: expected KEX_ECDH_REPLY from server")
+	}
+	roff:int64 = 1
+	hostKeyBlob, roff, re1 = keyfile.ReadBytes(reply, roff)
+	if re1 != nil { ret nil, re1 }
+	serverPub, roff, re2 = keyfile.ReadBytes(reply, roff)
+	if re2 != nil { ret nil, re2 }
+	sigBlob, _, re3 = keyfile.ReadBytes(reply, roff)
+	if re3 != nil { ret nil, re3 }
+
+	sharedSecret, sse = crypto.X25519Shared(privScalar, serverPub)
+	if sse != nil
+	{
+		ret nil, error("ssh: X25519 key agreement failed: " + sse.str())
+	}
+
+	// Exchange hash H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
+	hashInput = new([]byte)
+	keyfile.AppendString(hashInput, tr.clientVersion)
+	keyfile.AppendString(hashInput, tr.serverVersion)
+	keyfile.AppendBytes(hashInput, clientInit)
+	keyfile.AppendBytes(hashInput, serverInit)
+	keyfile.AppendBytes(hashInput, hostKeyBlob)
+	keyfile.AppendBytes(hashInput, clientPub)
+	keyfile.AppendBytes(hashInput, serverPub)
+	appendMPInt(hashInput, sharedSecret)
+	exchangeHash = crypto.SHA256(hashInput)
+
+	hostKey, hke = keyfile.ParsePublicKeyBlob(hostKeyBlob)
+	if hke != nil
+	{
+		ret nil, hke
+	}
+	if !hostKey.VerifyWithAlgorithm(hostKeyAlg, exchangeHash, sigBlob)
+	{
+		ret nil, error("ssh: server host key signature verification failed for negotiated algorithm " + hostKeyAlg)
+	}
+
+	if !cfg.insecureIgnoreHostKey
+	{
+		kh = cfg.knownHosts
+		if kh == nil
+		{
+			kh = keyfile.LoadDefaultKnownHosts()
+		}
+		verdict = kh.MatchHost(host, port, hostKey)
+		if verdict == "revoked"
+		{
+			ret nil, error("ssh: host key for " + host + " is revoked in known_hosts")
+		}
+		if verdict == "mismatch"
+		{
+			ret nil, error("ssh: host key mismatch for " + host + " (fingerprint " + hostKey.FingerprintSHA256() + ")")
+		}
+		if verdict != "match"
+		{
+			ret nil, error("ssh: unknown host key for " + host + " (fingerprint " + hostKey.FingerprintSHA256() + "); add it to ~/.ssh/known_hosts")
+		}
+	}
+
+	if tr.sessionID == nil
+	{
+		tr.sessionID = exchangeHash
+	}
+
+	e = tr.writePacket([sshMsgNewKeys])
+	if e != nil
+	{
+		ret nil, e
+	}
+	nk, nke = tr.readPacket()
+	if nke != nil
+	{
+		ret nil, nke
+	}
+	if len(nk) < 1 or nk[0] != sshMsgNewKeys
+	{
+		ret nil, error("ssh: expected NEWKEYS from server")
+	}
+
+	c2sKeyLen:int64 = 32
+	if c2sCipher == "aes128-gcm@openssh.com"
+	{
+		c2sKeyLen = 16
+	}
+	s2cKeyLen:int64 = 32
+	if s2cCipher == "aes128-gcm@openssh.com"
+	{
+		s2cKeyLen = 16
+	}
+
+	ivC2S = deriveSSHKey(sharedSecret, exchangeHash, tr.sessionID, byte(65), 12)
+	ivS2C = deriveSSHKey(sharedSecret, exchangeHash, tr.sessionID, byte(66), 12)
+	keyC2S = deriveSSHKey(sharedSecret, exchangeHash, tr.sessionID, byte(67), c2sKeyLen)
+	keyS2C = deriveSSHKey(sharedSecret, exchangeHash, tr.sessionID, byte(68), s2cKeyLen)
+
+	tr.sendGCM = new gcmCipher(keyC2S, ivC2S)
+	tr.recvGCM = new gcmCipher(keyS2C, ivS2C)
+	ret hostKey, nil
+}

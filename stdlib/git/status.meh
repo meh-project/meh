@@ -1,0 +1,117 @@
+@mod git
+@inc os
+@inc strings
+
+// StatusPolicy supplies effective filesystem policy for raw tracked-file
+// comparison. Content conversions (attributes, clean filters, EOL rewriting)
+// must be handled separately; RawTrackedDirty does not apply them.
+class StatusPolicy
+{
+	checkExecutable:bool
+	symlinks:bool
+	trustStat:bool
+	fn init() { self.checkExecutable = true; self.symlinks = true; self.trustStat = true }
+}
+
+fn missingWorktreePath(e:error) bool { ret e.str() == "errno 2" or e.str() == "errno 20" }
+
+fn statMatches(entry:IndexEntry, info:os.FileInfo, indexTime:int64) bool
+{
+	// A file at/after the index timestamp may have changed inside the same
+	// timestamp tick. Hash it even when all stored stat fields still match.
+	if info.Modified < 0 or info.Changed < 0 or indexTime <= 0 or info.Modified >= indexTime or info.Changed >= indexTime { ret false }
+	if info.Modified/1000000000 > 0xffffffff or info.Changed/1000000000 > 0xffffffff { ret false }
+	ret entry.mtimeSeconds == info.Modified/1000000000 and entry.mtimeNanoseconds == info.Modified%1000000000 and entry.ctimeSeconds == info.Changed/1000000000 and entry.ctimeNanoseconds == info.Changed%1000000000 and entry.device == (info.Device & 0xffffffff) and entry.inode == (info.Inode & 0xffffffff) and entry.uid == info.UID and entry.gid == info.GID and entry.size == (info.Size & 0xffffffff)
+}
+
+extend class Repository
+{
+	fn stagedDirty(index:Index) bool, error
+	{
+		head, e = self.ResolveReference("HEAD"); if e != nil { ret false,e }
+		tree, e = self.CommitTree(head); if e != nil { ret false,e }
+		entries, e = self.ReadTree(tree); if e != nil { ret false,e }
+		if len(entries) != len(index.entries) { ret true,nil }
+		for i = 0; i < len(entries); i += 1
+		{
+			staged = index.entries[i]; committed = entries[i]
+			if staged.stage != 0 or staged.intentToAdd or staged.name != committed.name or staged.id != committed.id or staged.mode != committed.mode { ret true,nil }
+		}
+		ret false,nil
+	}
+
+	fn worktreeParents(name:string, directories:map[string]bool) bool, error
+	{
+		parts = strings.Split(name,"/"); path = self.root
+		for i = 0; i < len(parts)-1; i += 1
+		{
+			path = os.PathJoin(path,parts[i]); present, known = directories[path]
+			if known { if !present { ret false,nil }; continue }
+			info, e = os.Lstat(path)
+			if e != nil { if missingWorktreePath(e) { directories[path] = false; ret false,nil }; ret false,e }
+			present = info.IsDir(); directories[path] = present
+			if !present { ret false,nil }
+		}
+		ret true,nil
+	}
+
+	fn worktreeDirtyConverted(entry:IndexEntry, indexTime:int64, policy:StatusPolicy, directories:map[string]bool, conversion:contentConversion) bool, error
+	{
+		if entry.assumeValid or entry.skipWorktree { ret false,nil }
+		parents, e = self.worktreeParents(entry.name,directories); if e != nil { ret false,e }; if !parents { ret true,nil }
+		path = os.PathJoin(self.root,entry.name)
+		info, e = os.Lstat(path)
+		if e != nil
+		{
+			if missingWorktreePath(e) { ret true,nil }
+			ret false,e
+		}
+		if entry.mode == 0o160000
+		{
+			if !info.IsDir() { ret true,nil }
+			present, e = metadataExists(os.PathJoin(path,".git")); if e != nil { ret false,e }
+			if !present { ret false,nil }
+			ret false,metadataError("initialised submodule status is not implemented")
+		}
+		link = entry.mode == 0o120000
+		if link
+		{
+			if !info.IsSymlink() and (policy.symlinks or !info.IsRegular()) { ret true,nil }
+		}
+		else
+		{
+			if !info.IsRegular() { ret true,nil }
+			if policy.checkExecutable and ((info.Mode & 0o100) != 0) != (entry.mode == 0o100755) { ret true,nil }
+		}
+		if policy.trustStat and statMatches(entry,info,indexTime) { ret false,nil }
+		data:[]byte = nil
+		if info.IsSymlink()
+		{
+			target, e = os.Readlink(path); if e != nil { ret false,e }; data = strbytes(target)
+		}
+		else
+		{
+			content, e = readFile(path,MaxObjectBytes); if e != nil { ret false,e }; data = content
+		}
+		if conversion != nil { cleaned, e = conversion.clean(entry,data); if e != nil { ret false,e }; data = cleaned }
+		id, e = ObjectID("blob",data,self.hashBytes); if e != nil { ret false,e }
+		ret id != entry.id,nil
+	}
+
+	// RawTrackedDirty compares HEAD, the index and tracked worktree files.
+	// Untracked files are ignored. Callers supply effective filesystem policy;
+	// this operation does not interpret config or apply content conversions.
+	// Initialised submodules return an explicit unsupported-status error.
+	fn RawTrackedDirty(policy:StatusPolicy) bool, error
+	{
+		if policy == nil { ret false,metadataError("tracked-file status policy is required") }
+		index, e = self.ReadIndex(); if e != nil { ret false,e }
+		dirty, e = self.stagedDirty(index); if e != nil or dirty { ret dirty,e }
+		directories = new(map[string]bool)
+		for entry = index.entries
+		{
+			dirty, e = self.worktreeDirtyConverted(entry,index.modified,policy,directories,nil); if e != nil or dirty { ret dirty,e }
+		}
+		ret false,nil
+	}
+}

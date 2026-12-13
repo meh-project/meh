@@ -1,0 +1,287 @@
+@mod git
+@inc strings
+
+// PktLine represents one Git pkt-line frame (RFC/gitprotocol-common).
+class PktLine
+{
+	isFlush:bool
+	isDelim:bool
+	data:[]byte
+
+	fn init(isFlush:bool, isDelim:bool, data:[]byte)
+	{
+		self.isFlush = isFlush
+		self.isDelim = isDelim
+		self.data = data
+	}
+}
+
+// RefAdvertisement holds the refs and capabilities advertised by git-upload-pack.
+class RefAdvertisement
+{
+	refs:map[string]string
+	headSymref:string
+	capabilities:map[string]bool
+
+	fn init()
+	{
+		self.refs = new(map[string]string)
+		self.headSymref = ""
+		self.capabilities = new(map[string]bool)
+	}
+}
+
+fn hex4(n:int64) string
+{
+	digits = strbytes("0123456789abcdef")
+	out = bytes(4)
+	out[0] = digits[(n >> 12) & 15]
+	out[1] = digits[(n >> 8) & 15]
+	out[2] = digits[(n >> 4) & 15]
+	out[3] = digits[n & 15]
+	ret str(out, 0, 4)
+}
+
+fn parseHex4(data:[]byte, offset:int64) int64, bool
+{
+	if offset < 0 or offset + 4 > len(data)
+	{
+		ret 0, false
+	}
+	v:int64 = 0
+	for i = 0; i < 4; i += 1
+	{
+		nib, ok = hexNibble(data[offset + i])
+		if !ok
+		{
+			ret 0, false
+		}
+		v = (v << 4) | nib
+	}
+	ret v, true
+}
+
+// EncodePktLine prefixes payload with its 4-digit hex total length.
+fn EncodePktLine(payload:string) []byte
+{
+	raw = strbytes(payload)
+	total = len(raw) + 4
+	out = new([]byte)
+	for b = strbytes(hex4(total))
+	{
+		append(out, b)
+	}
+	for b = raw
+	{
+		append(out, b)
+	}
+	ret out
+}
+
+// PktFlush returns the 4-byte pkt-line flush packet ("0000").
+fn PktFlush() []byte
+{
+	ret strbytes("0000")
+}
+
+// DecodePktLines decodes all pkt-line frames from data.
+fn DecodePktLines(data:[]byte) []PktLine, error
+{
+	lines = new([]PktLine)
+	at:int64 = 0
+	for at < len(data)
+	{
+		if at + 4 > len(data)
+		{
+			ret nil, metadataError("truncated pkt-line length")
+		}
+		n, ok = parseHex4(data, at)
+		if !ok
+		{
+			ret nil, metadataError("invalid pkt-line hex length")
+		}
+		at += 4
+		if n == 0
+		{
+			append(lines, new PktLine(true, false, bytes(0)))
+			continue
+		}
+		if n == 1
+		{
+			append(lines, new PktLine(false, true, bytes(0)))
+			continue
+		}
+		if n == 2
+		{
+			continue
+		}
+		if n < 4
+		{
+			ret nil, metadataError("invalid pkt-line length")
+		}
+		payloadLen = n - 4
+		if at + payloadLen > len(data)
+		{
+			ret nil, metadataError("truncated pkt-line payload")
+		}
+		payload = bytes(payloadLen)
+		for i = 0; i < payloadLen; i += 1
+		{
+			payload[i] = data[at + i]
+		}
+		at += payloadLen
+		append(lines, new PktLine(false, false, payload))
+	}
+	ret lines, nil
+}
+
+// ParseRefAdvertisement parses a git-upload-pack v1 ref advertisement.
+fn ParseRefAdvertisement(lines:[]PktLine) RefAdvertisement, error
+{
+	adv = new RefAdvertisement
+	firstRef = true
+	for line = lines
+	{
+		if line.isFlush or line.isDelim
+		{
+			continue
+		}
+		if len(line.data) == 0
+		{
+			continue
+		}
+		text = strings.TrimSuffix(str(line.data, 0, len(line.data)), "\n")
+		if strings.HasPrefix(text, "#")
+		{
+			continue
+		}
+		// Split on NUL byte if capabilities are present on first ref line.
+		nulIdx:int64 = -1
+		for i = 0; i < len(line.data); i += 1
+		{
+			if line.data[i] == 0
+			{
+				nulIdx = i
+				break
+			}
+		}
+		refPart = text
+		capPart = ""
+		if nulIdx >= 0
+		{
+			refPart = str(line.data, 0, nulIdx)
+			capPart = strings.TrimSuffix(str(line.data, nulIdx + 1, len(line.data) - nulIdx - 1), "\n")
+		}
+		if firstRef and capPart != ""
+		{
+			for cap = strings.Split(capPart, " ")
+			{
+				c = strings.Trim(cap)
+				if c == ""
+				{
+					continue
+				}
+				if strings.HasPrefix(c, "symref=HEAD:")
+				{
+					adv.headSymref = c[12:len(c)]
+				}
+				eq = strings.IndexOf(c, "=")
+				if eq > 0
+				{
+					adv.capabilities[c[0:eq]] = true
+				}
+				else
+				{
+					adv.capabilities[c] = true
+				}
+			}
+		}
+		firstRef = false
+
+		sp = strings.IndexOf(refPart, " ")
+		if sp <= 0 or sp + 1 >= len(refPart)
+		{
+			continue
+		}
+		oid = refPart[0:sp]
+		name = refPart[sp + 1:len(refPart)]
+		if name == "capabilities^{}"
+		{
+			continue
+		}
+		adv.refs[name] = oid
+	}
+	ret adv, nil
+}
+
+// DemuxUploadPack extracts the raw PACK stream from a git-upload-pack response,
+// handling both side-band-64k/side-band framing and raw unframed PACK responses.
+fn DemuxUploadPack(data:[]byte) []byte, error
+{
+	// Fast path: raw PACK without pkt-line wrapper
+	if len(data) >= 4 and str(data, 0, 4) == "PACK"
+	{
+		ret data, nil
+	}
+
+	pack = new([]byte)
+	at:int64 = 0
+	for at < len(data)
+	{
+		// Some servers send raw PACK right after NAK\n without side-band.
+		if at + 4 <= len(data) and str(data, at, 4) == "PACK"
+		{
+			for i = at; i < len(data); i += 1
+			{
+				append(pack, data[i])
+			}
+			ret pack, nil
+		}
+		if at + 4 > len(data)
+		{
+			break
+		}
+		n, ok = parseHex4(data, at)
+		if !ok
+		{
+			ret nil, metadataError("invalid pkt-line in upload-pack response")
+		}
+		at += 4
+		if n == 0 or n == 1 or n == 2
+		{
+			continue
+		}
+		if n < 4
+		{
+			ret nil, metadataError("invalid pkt-line length in upload-pack response")
+		}
+		payloadLen = n - 4
+		if at + payloadLen > len(data)
+		{
+			ret nil, metadataError("truncated upload-pack pkt-line")
+		}
+		if payloadLen > 0
+		{
+			band = data[at]
+			if band == 1
+			{
+				for i = 1; i < payloadLen; i += 1
+				{
+					append(pack, data[at + i])
+				}
+			}
+			else if band == 3
+			{
+				errMsg = strings.Trim(str(data, at + 1, payloadLen - 1))
+				ret nil, metadataError("remote error: " + errMsg)
+			}
+			// band == 2 is progress text; "NAK\n" / "shallow ..." / "ACK ..." are control lines.
+		}
+		at += payloadLen
+	}
+	if len(pack) < 12
+	{
+		ret nil, metadataError("upload-pack response did not contain a packfile")
+	}
+	ret pack, nil
+}

@@ -1,0 +1,136 @@
+@mod git
+@inc os
+@inc strings
+
+// Object contains an inflated Git object, excluding its loose-object header.
+class Object
+{
+	kind:string
+	data:[]byte
+	fn init(kind:string, data:[]byte) { self.kind = kind; self.data = data }
+}
+
+// Repository locates repository metadata and object stores without executing
+// Git. Linked worktrees retain separate gitDir and shared commonDir paths.
+class Repository
+{
+	// configPrefix selects the installation prefix used by configuration paths.
+	// The library defaults to / (system files in /etc), independently of Git.
+	configPrefix:string
+	bare:bool
+	root:string
+	gitDir:string
+	commonDir:string
+	hashBytes:int64
+	refStorage:string
+	objectDirs:[]string
+	packs:[]packIndex
+	packsLoaded:bool
+	objects:map[string]Object
+	cachedBytes:int64
+	fn init()
+	{
+		self.configPrefix = "/"; self.hashBytes = 20; self.refStorage = "files"; self.objectDirs = new([]string)
+		self.packs = new([]packIndex); self.objects = new(map[string]Object)
+	}
+}
+
+// Open discovers worktrees, bare repositories and explicit Git directories.
+// Linked worktrees retain their private metadata; no Git commands run.
+fn Open(path:string) Repository, error
+{
+	root, e = os.Realpath(path); if e != nil { ret nil,e }
+	if !os.Isdir(root) { root = os.Dir(root) }
+	for
+	{
+		if os.Isreg(os.PathJoin(root,"HEAD")) and (os.Isdir(os.PathJoin(root,"objects")) or os.Isreg(os.PathJoin(root,"commondir")))
+		{ ret openGitDirectory(root,"") }
+		entry = os.PathJoin(root,".git")
+		present, e = metadataExists(entry); if e != nil { ret nil,e }
+		if present
+		{
+			if !os.Isdir(entry) and !os.Isreg(entry) { ret nil,metadataError("Git metadata path is not a directory or regular file") }
+			gitDir = entry
+			if !os.Isdir(entry)
+			{
+				data, e = readFile(entry,4096); if e != nil { ret nil,e }
+				value = strings.Trim(str(data,0,len(data)))
+				if !strings.HasPrefix(value,"gitdir: ") { ret nil,metadataError("invalid worktree gitdir file") }
+				gitDir = relativePath(root,value[8:len(value)])
+			}
+			ret openGitDirectory(gitDir,root)
+		}
+		parent = os.Dir(root); if parent == root { ret nil,metadataError("not a Git repository") }; root = parent
+	}
+}
+
+extend class Repository
+{
+	fn loadObjectFormat() error
+	{
+		data, e = readFile(os.PathJoin(self.commonDir,"config"),maxConfigBytes); if e != nil { ret e }
+		config, e = ParseConfig(data); if e != nil { ret e }
+		format = config.Last("extensions.objectformat")
+		if format != nil
+		{
+			if format.value == "sha256" { self.hashBytes = 32 }
+			else if format.value != "sha1" { ret metadataError("unsupported repository object format: " + format.value) }
+		}
+		storage = config.Last("extensions.refstorage"); if storage != nil { self.refStorage = storage.value }
+		ret nil
+	}
+
+	fn addObjectDirectory(path:string, depth:int64) error
+	{
+		if depth > 16 { ret metadataError("object alternates exceed depth limit") }
+		actual, e = os.Realpath(path); if e != nil { ret e }
+		for existing = self.objectDirs { if existing == actual { ret nil } }
+		append(self.objectDirs,actual)
+		if len(self.objectDirs) > 64 { ret metadataError("too many alternate object stores") }
+		alternates = os.PathJoin(actual,"info/alternates")
+		if os.Exists(alternates)
+		{
+			data, e = readFile(alternates,1048576); if e != nil { ret e }
+			for line = strings.Split(str(data,0,len(data)),"\n")
+			{
+				if len(line) == 0 { continue }
+				e = self.addObjectDirectory(relativePath(actual,line),depth+1); if e != nil { ret e }
+			}
+		}
+		ret nil
+	}
+}
+
+fn openGitDirectory(path:string, root:string) Repository, error
+{
+	repository = new Repository
+	resolved, e = os.Realpath(path); if e != nil { ret nil,e }; repository.gitDir = resolved
+	repository.commonDir = resolved
+	common = os.PathJoin(resolved,"commondir")
+	if os.Exists(common)
+	{
+		data, e = readFile(common,4096); if e != nil { ret nil,e }
+		resolved, e = os.Realpath(relativePath(repository.gitDir,strings.Trim(str(data,0,len(data))))); if e != nil { ret nil,e }; repository.commonDir = resolved
+	}
+	e = repository.loadObjectFormat(); if e != nil { ret nil,e }
+	data, e = readFile(os.PathJoin(repository.commonDir,"config"),maxConfigBytes); if e != nil { ret nil,e }
+	config, e = ParseConfig(data); if e != nil { ret nil,e }
+	bare, e = configBool(config,"core.bare",false); if e != nil { ret nil,e }; repository.bare = bare
+	if !bare
+	{
+		if len(root) == 0
+		{
+			worktree = config.Last("core.worktree")
+			if worktree != nil { root = relativePath(repository.gitDir,worktree.value) }
+			else if os.Base(repository.gitDir) == ".git" { root = os.Dir(repository.gitDir) }
+			else
+			{
+				data, e = readFile(os.PathJoin(repository.gitDir,"gitdir"),4096); if e != nil { ret nil,metadataError("cannot locate worktree for explicit Git directory") }
+				root = os.Dir(strings.Trim(str(data,0,len(data))))
+			}
+		}
+		resolved, e = os.Realpath(root); if e != nil { ret nil,e }; repository.root = resolved
+	}
+	e = repository.addObjectDirectory(os.PathJoin(repository.commonDir,"objects"),0); if e != nil { ret nil,e }
+	ret repository,nil
+}

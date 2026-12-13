@@ -1,0 +1,158 @@
+@mod git
+@inc strings
+@inc os
+
+// Snapshot retains one resolved tree. Moving a tag cannot change its contents.
+class Snapshot
+{
+	repository:Repository
+	tree:string
+	fn init(repository:Repository, tree:string) { self.repository = repository; self.tree = tree }
+	// Entries returns fresh recursive, sorted non-directory records.
+	fn Entries() []TreeEntry, error { ret self.repository.ReadTree(self.tree) }
+	fn entry(path:string) TreeEntry, error
+	{
+		if !validIndexPath(path) or strings.Contains(path,"\x00") { ret nil,metadataError("invalid snapshot path") }
+		entries, e = self.Entries(); if e != nil { ret nil,e }
+		for entry = entries { if entry.name == path { ret entry,nil } }
+		ret nil,metadataError("snapshot file not found: "+path)
+	}
+	fn blob(entry:TreeEntry) []byte, error
+	{
+		if entry.mode == 0o160000 { ret nil,metadataError("submodule contents are unsupported") }
+		object, e = self.repository.ReadObject(entry.id); if e != nil { ret nil,e }
+		if object.kind != "blob" { ret nil,metadataError("snapshot file is not a blob") }
+		ret object.data,nil
+	}
+	// ReadFile returns caller-owned committed bytes, including stored symlink targets.
+	fn ReadFile(path:string) []byte, error
+	{
+		entry, e = self.entry(path); if e != nil { ret nil,e }; ret self.blob(entry)
+	}
+	// SaveFile creates an ordinary file exclusively; symlinks become target bytes.
+	fn SaveFile(path:string, destination:string) error
+	{
+		entry, e = self.entry(path); if e != nil { ret e }
+		data, e = self.blob(entry); if e != nil { ret e }
+		ops, e = extractionOps(); if e != nil { ret e }
+		parent, name, e = ops.destination(destination); if e != nil { ret e }
+		mode:int64 = 0o644; if entry.mode == 0o100755 { mode = 0o755 }
+		created, e = ops.file(parent,name,data,mode)
+		if e != nil and created { e = cleanupError(e,ops.remove(parent,name,false)) }
+		ret cleanupError(e,os.Close(parent))
+	}
+	// Extract restores committed bytes and safe relative symlinks into a new directory.
+	fn Extract(destination:string) error
+	{
+		state = new treeReadState
+		e = self.repository.readTree(self.tree,"",state,0); if e != nil { ret e }
+		links = new(map[string]string)
+		for entry = state.entries
+		{
+			if entry.mode == 0o160000 { ret metadataError("cannot extract a tree containing submodules") }
+			if entry.mode == 0o120000
+			{
+				data, e = self.blob(entry); if e != nil { ret e }; links[entry.name] = str(data,0,len(data))
+			}
+		}
+		for name, target = links { e = safeSnapshotLink(name,target,links); if e != nil { ret e } }
+		ops, e = extractionOps(); if e != nil { ret e }
+		parent, name, e = ops.destination(destination); if e != nil { ret e }
+		e = ops.mkdir(parent,name); if e != nil { ret cleanupError(e,os.Close(parent)) }
+		root, e = ops.openDirectory(parent,name)
+		if e != nil { e = cleanupError(e,ops.remove(parent,name,true)); ret cleanupError(e,os.Close(parent)) }
+		created = new([]string); directories = new(map[string]bool)
+		for directory = state.directories
+		{
+			made, createError = ops.createDirectory(root,directory); if made { append(created,directory); directories[directory] = true }
+			e = createError; if e != nil { break }
+		}
+		if e == nil
+		{
+			for entry = state.entries
+			{
+				if entry.mode == 0o120000 { continue }
+				data, readError = self.blob(entry); if readError != nil { e = readError; break }
+				fd, leaf, openError = ops.parent(root,entry.name); if openError != nil { e = openError; break }
+				mode:int64 = 0o644; if entry.mode == 0o100755 { mode = 0o755 }
+				made, writeError = ops.file(fd,leaf,data,mode); if made { append(created,entry.name) }
+				e = cleanupError(writeError,os.Close(fd)); if e != nil { break }
+			}
+		}
+		if e == nil
+		{
+			for entry = state.entries
+			{
+				if entry.mode != 0o120000 { continue }
+				fd, leaf, openError = ops.parent(root,entry.name); if openError != nil { e = openError; break }
+				linkError = ops.link(fd,leaf,links[entry.name]); if linkError == nil { append(created,entry.name) }
+				e = cleanupError(linkError,os.Close(fd)); if e != nil { break }
+			}
+		}
+		if e == nil
+		{
+			for name, target = links { e = ops.validateDiskLink(root,name,target); if e != nil { break } }
+		}
+		if e == nil
+		{
+			for directory = state.directories
+			{
+				fd, openError = ops.openPathDirectory(root,directory); if openError != nil { e = openError; break }
+				e = cleanupError(ops.chmod(fd,0o755),os.Close(fd)); if e != nil { break }
+			}
+			if e == nil { e = ops.chmod(root,0o755) }
+		}
+		if e != nil
+		{
+			for i = len(created)-1; i >= 0; i -= 1
+			{
+				fd, leaf, openError = ops.parent(root,created[i]); if openError != nil { e = cleanupError(e,openError); continue }
+				e = cleanupError(e,ops.remove(fd,leaf,directories[created[i]])); e = cleanupError(e,os.Close(fd))
+			}
+		}
+
+		failed = e != nil; e = cleanupError(e,os.Close(root))
+		if failed { e = cleanupError(e,ops.remove(parent,name,true)) }
+		ret cleanupError(e,os.Close(parent))
+	}
+}
+
+extend class Repository
+{
+	// OpenTag accepts a basename or refs/tags/... and peels to a commit or tree.
+	fn OpenTag(name:string) Snapshot, error
+	{
+		if !strings.HasPrefix(name,"refs/tags/") { name = "refs/tags/"+name }
+		id, e = self.ResolveReference(name); if e != nil { ret nil,e }
+		id, kind, e = self.Peel(id); if e != nil { ret nil,e }
+		if kind == "commit" { tree, e = self.CommitTree(id); if e != nil { ret nil,e }; id = tree }
+		else if kind != "tree" { ret nil,metadataError("tag target must be a commit or tree") }
+		object, e = self.ReadObject(id); if e != nil { ret nil,e }; if object.kind != "tree" { ret nil,metadataError("snapshot root is not a tree") }
+		ret new Snapshot(self,id),nil
+	}
+}
+
+fn safeSnapshotLink(name:string, target:string, links:map[string]string) error
+{
+	if target == "" or len(target) > maxIndexPathBytes or strings.Contains(target,"\x00") or strings.HasPrefix(target,"/") { ret metadataError("unsafe snapshot symlink: "+name) }
+	base = strings.Split(name,"/"); stack = new([]string)
+	for i = 0; i < len(base)-1; i += 1 { append(stack,base[i]) }
+	pending = strings.Split(target,"/"); at:int64 = 0; expanded:int64 = 0; work:int64 = len(target)
+	for at < len(pending)
+	{
+		part = pending[at]; at += 1
+		if part == "" or part == "." { continue }
+		if part == ".."
+		{
+			if len(stack) == 0 { ret metadataError("snapshot symlink escapes extraction root: "+name) }
+			stack = stack[0:len(stack)-1]; continue
+		}
+		candidate = strings.Join(stack,"/"); if candidate != "" { candidate += "/" }; candidate += part
+		next, found = links[candidate]
+		if !found { append(stack,part); continue }
+		expanded += 1; work += len(next)
+		if next == "" or strings.HasPrefix(next,"/") or strings.Contains(next,"\x00") or expanded > maxDeltaDepth or work > maxMetadataBytes { ret metadataError("unsafe/cyclic snapshot symlink: "+name) }
+		rest = strings.Split(next,"/"); for i = at; i < len(pending); i += 1 { append(rest,pending[i]) }; pending = rest; at = 0
+	}
+	ret nil
+}

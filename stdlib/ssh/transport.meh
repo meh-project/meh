@@ -1,0 +1,352 @@
+@mod ssh
+@inc crypto
+@inc ssh/keyfile
+@inc net
+@inc strings
+
+// gcmCipher implements OpenSSH aes256-gcm@openssh.com / aes128-gcm@openssh.com
+// packet framing (RFC 5647).
+class gcmCipher
+{
+	key:[]byte
+	iv:[]byte
+
+	fn init(key:[]byte, iv:[]byte)
+	{
+		self.key = bytes(len(key))
+		for i = 0; i < len(key); i += 1
+		{
+			self.key[i] = key[i]
+		}
+		self.iv = bytes(12)
+		for i = 0; i < 12 and i < len(iv); i += 1
+		{
+			self.iv[i] = iv[i]
+		}
+	}
+
+	// nextNonce returns a copy of the current 12-byte IV and increments the
+	// 64-bit big-endian invocation counter in bytes 4..11 (RFC 5647 §7.1).
+	fn nextNonce() []byte
+	{
+		nonce = bytes(12)
+		for i = 0; i < 12; i += 1
+		{
+			nonce[i] = self.iv[i]
+		}
+		carry:int64 = 1
+		for i = 11; i >= 4 and carry > 0; i -= 1
+		{
+			sum = int64(self.iv[i]) + carry
+			self.iv[i] = byte(sum & 0xff)
+			carry = sum >> 8
+		}
+		ret nonce
+	}
+}
+
+// Transport manages an SSH-2 binary packet stream over a TCP connection.
+class Transport
+{
+	conn:net.Conn
+	clientVersion:string
+	serverVersion:string
+	sessionID:[]byte
+	sendSeq:int64
+	recvSeq:int64
+	sendGCM:gcmCipher
+	recvGCM:gcmCipher
+
+	fn init(conn:net.Conn)
+	{
+		self.conn = conn
+		self.clientVersion = sshClientVersion
+		self.serverVersion = ""
+		self.sessionID = nil
+		self.sendSeq = 0
+		self.recvSeq = 0
+		self.sendGCM = nil
+		self.recvGCM = nil
+	}
+
+	fn close() error
+	{
+		if self.conn != nil
+		{
+			ret self.conn.close()
+		}
+		ret nil
+	}
+
+	fn writeAll(data:[]byte) error
+	{
+		at:int64 = 0
+		for at < len(data)
+		{
+			n, e = self.conn.write(data[at:len(data)])
+			if e != nil
+			{
+				ret e
+			}
+			if n <= 0
+			{
+				ret error("ssh: short write on connection")
+			}
+			at += n
+		}
+		ret nil
+	}
+
+	fn readExact(count:int64) []byte, error
+	{
+		if count <= 0
+		{
+			ret bytes(0), nil
+		}
+		out = bytes(count)
+		got:int64 = 0
+		for got < count
+		{
+			chunk = bytes(count - got)
+			n, e = self.conn.read(chunk)
+			if e != nil
+			{
+				ret nil, e
+			}
+			if n <= 0
+			{
+				ret nil, error("ssh: unexpected EOF from peer")
+			}
+			for i = 0; i < n; i += 1
+			{
+				out[got + i] = chunk[i]
+			}
+			got += n
+		}
+		ret out, nil
+	}
+
+	// exchangeVersions sends our SSH-2.0 banner and reads the server's banner.
+	fn exchangeVersions() error
+	{
+		e = self.writeAll(strbytes(self.clientVersion + "\r\n"))
+		if e != nil
+		{
+			ret e
+		}
+		for lines = 0; lines < 64; lines += 1
+		{
+			line = new([]byte)
+			for len(line) < 255
+			{
+				b, re = self.readExact(1)
+				if re != nil
+				{
+					ret re
+				}
+				if b[0] == 10
+				{
+					break
+				}
+				append(line, b[0])
+			}
+			s = strings.TrimSuffix(str(line, 0, len(line)), "\r")
+			if strings.HasPrefix(s, "SSH-2.0-")
+			{
+				self.serverVersion = s
+				ret nil
+			}
+		}
+		ret error("ssh: did not receive SSH-2.0 server banner")
+	}
+
+	// writePacket frames and optionally encrypts one SSH binary packet.
+	fn writePacket(payload:[]byte) error
+	{
+		if self.sendGCM != nil
+		{
+			// RFC 5647 / aes*-gcm@openssh.com:
+			// packet_length (4 bytes, unencrypted AAD) covers padding_length + payload + padding,
+			// which must be a multiple of 16 bytes with padding_length >= 4.
+			innerLen = 1 + len(payload)
+			padLen = 16 - (innerLen % 16)
+			if padLen < 4
+			{
+				padLen += 16
+			}
+			pktLen = innerLen + padLen
+			aad = new([]byte)
+			keyfile.AppendU32(aad, pktLen)
+
+			plain = bytes(pktLen)
+			plain[0] = byte(padLen)
+			for i = 0; i < len(payload); i += 1
+			{
+				plain[1 + i] = payload[i]
+			}
+			pad, re = randomBytes(padLen)
+			if re != nil
+			{
+				ret re
+			}
+			for i = 0; i < padLen; i += 1
+			{
+				plain[1 + len(payload) + i] = pad[i]
+			}
+
+			nonce = self.sendGCM.nextNonce()
+			sealed = crypto.AESGCMSeal(self.sendGCM.key, nonce, aad, plain)
+			frame = bytes(4 + len(sealed))
+			for i = 0; i < 4; i += 1
+			{
+				frame[i] = aad[i]
+			}
+			for i = 0; i < len(sealed); i += 1
+			{
+				frame[4 + i] = sealed[i]
+			}
+			self.sendSeq = (self.sendSeq + 1) & 0xffffffff
+			ret self.writeAll(frame)
+		}
+
+		// Plaintext RFC 4253 framing: (4 + 1 + len(payload) + padLen) % 8 == 0, padLen >= 4.
+		baseLen = 5 + len(payload)
+		padLen = 8 - (baseLen % 8)
+		if padLen < 4
+		{
+			padLen += 8
+		}
+		pktLen = 1 + len(payload) + padLen
+		frame = new([]byte)
+		keyfile.AppendU32(frame, pktLen)
+		append(frame, byte(padLen))
+		for b = payload
+		{
+			append(frame, b)
+		}
+		pad, re = randomBytes(padLen)
+		if re != nil
+		{
+			ret re
+		}
+		for b = pad
+		{
+			append(frame, b)
+		}
+		self.sendSeq = (self.sendSeq + 1) & 0xffffffff
+		ret self.writeAll(frame)
+	}
+
+	// readRawPacket reads and decrypts one SSH binary packet.
+	fn readRawPacket() []byte, error
+	{
+		hdr, e = self.readExact(4)
+		if e != nil
+		{
+			ret nil, e
+		}
+		pktLen, _, _ = keyfile.ReadU32(hdr, 0)
+		if pktLen < 2 or pktLen > 262144
+		{
+			ret nil, error("ssh: invalid packet length")
+		}
+		if self.recvGCM != nil
+		{
+			bodyAndTag, be = self.readExact(pktLen + 16)
+			if be != nil
+			{
+				ret nil, be
+			}
+			nonce = self.recvGCM.nextNonce()
+			plain, oe = crypto.AESGCMOpen(self.recvGCM.key, nonce, hdr, bodyAndTag)
+			if oe != nil
+			{
+				ret nil, error("ssh: packet authentication failed: " + oe.str())
+			}
+			self.recvSeq = (self.recvSeq + 1) & 0xffffffff
+			padLen = int64(plain[0])
+			if padLen < 4 or 1 + padLen > len(plain)
+			{
+				ret nil, error("ssh: invalid decrypted padding length")
+			}
+			payloadLen = len(plain) - 1 - padLen
+			payload = bytes(payloadLen)
+			for i = 0; i < payloadLen; i += 1
+			{
+				payload[i] = plain[1 + i]
+			}
+			ret payload, nil
+		}
+
+		body, be = self.readExact(pktLen)
+		if be != nil
+		{
+			ret nil, be
+		}
+		self.recvSeq = (self.recvSeq + 1) & 0xffffffff
+		padLen = int64(body[0])
+		if padLen < 4 or 1 + padLen > len(body)
+		{
+			ret nil, error("ssh: invalid packet padding length")
+		}
+		payloadLen = len(body) - 1 - padLen
+		payload = bytes(payloadLen)
+		for i = 0; i < payloadLen; i += 1
+		{
+			payload[i] = body[1 + i]
+		}
+		ret payload, nil
+	}
+
+	// readPacket reads the next meaningful SSH packet, automatically skipping
+	// IGNORE, DEBUG, EXT_INFO, and USERAUTH_BANNER messages and rejecting
+	// unsolicited GLOBAL_REQUESTs cleanly.
+	fn readPacket() []byte, error
+	{
+		for
+		{
+			pkt, e = self.readRawPacket()
+			if e != nil
+			{
+				ret nil, e
+			}
+			if len(pkt) == 0
+			{
+				ret nil, error("ssh: empty packet")
+			}
+			msg = pkt[0]
+			if msg == sshMsgIgnore or msg == sshMsgDebug or msg == sshMsgExtInfo or msg == sshMsgUserauthBanner
+			{
+				continue
+			}
+			if msg == sshMsgGlobalRequest
+			{
+				// Check want_reply flag after request name string.
+				_, off, ge = keyfile.ReadString(pkt, 1)
+				if ge == nil and off < len(pkt) and pkt[off] != 0
+				{
+					_ = self.writePacket([sshMsgRequestFailure])
+				}
+				continue
+			}
+			if msg == sshMsgDisconnect
+			{
+				reason = ""
+				if len(pkt) > 5
+				{
+					r, _, re = keyfile.ReadString(pkt, 5)
+					if re == nil
+					{
+						reason = r
+					}
+				}
+				if reason == ""
+				{
+					reason = "peer disconnected"
+				}
+				ret nil, error("ssh: disconnected: " + reason)
+			}
+			ret pkt, nil
+		}
+	}
+}

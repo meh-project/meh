@@ -1,0 +1,149 @@
+@mod git
+@inc strings
+@inc os
+
+// TagChoice describes the exact tag selected for a commit. Annotated tag
+// names come from their object header. A differing ref basename makes Git
+// append a long description suffix, even with --exact-match.
+class TagChoice
+{
+	reference:string
+	name:string
+	annotated:bool
+	date:uint64
+	nameMismatch:bool
+	fn init(reference:string, name:string, annotated:bool, date:uint64)
+	{
+		self.reference = reference; self.name = name; self.annotated = annotated; self.date = date
+		self.nameMismatch = name != reference[10:len(reference)]
+	}
+}
+
+fn tagTimestamp(line:string) uint64, error
+{
+	end = strings.LastIndexByte(line,byte(62))
+	if end < 0 { ret 0,metadataError("invalid tagger identity") }
+	parts = strings.Fields(line[end+1:len(line)])
+	if len(parts) != 2 or len(parts[0]) == 0 { ret 0,metadataError("invalid tagger timestamp") }
+	date:uint64 = 0
+	for b = strbytes(parts[0])
+	{
+		if !versionDigit(b) { ret 0,metadataError("invalid tagger timestamp") }
+		digit = uint64(b-48)
+		if date > (uint64(0xffffffffffffffff)-digit)/10 { ret 0,metadataError("tagger timestamp overflow") }
+		date = date*10+digit
+	}
+	ret date,nil
+}
+
+fn annotatedChoice(reference:string, data:[]byte) TagChoice, error
+{
+	text = str(data,0,len(data)); end = strings.IndexOf(text,"\n\n")
+	if end < 0 { ret nil,metadataError("missing tag header terminator") }
+	name = ""; date:uint64 = 0; hasName = false; hasTagger = false
+	for line = strings.Split(text[0:end],"\n")
+	{
+		if strings.HasPrefix(line,"tag ")
+		{
+			if hasName { ret nil,metadataError("duplicate annotated tag name") }
+			name = line[4:len(line)]; hasName = true
+		}
+		if strings.HasPrefix(line,"tagger ")
+		{
+			if hasTagger { ret nil,metadataError("duplicate tagger header") }; hasTagger = true
+			timestamp, e = tagTimestamp(line); if e != nil { ret nil,e }; date = timestamp
+		}
+	}
+	if !hasName or len(name) == 0 { ret nil,metadataError("missing annotated tag name") }
+	ret new TagChoice(reference,name,true,date),nil
+}
+
+extend class Repository
+{
+	// ExactTag selects a tag pointing at commitID. Annotated tags precede
+	// lightweight tags; newer outer tagger dates win, then bytewise ref order.
+	// No exact tag returns nil without error. This selects metadata rather than
+	// formatting Git's optional abbreviated object-ID description suffix.
+	fn ExactTag(commitID:string) TagChoice, error
+	{
+		commitID = strings.ToLower(commitID)
+		commit, e = self.ReadObject(commitID); if e != nil { ret nil,e }
+		if commit.kind != "commit" { ret nil,metadataError("exact tag requires a commit") }
+		refs, e = self.References("refs/tags/"); if e != nil { ret nil,e }
+		best:TagChoice = nil
+		for ref = refs
+		{
+			if len(ref.peeled) > 0 and ref.peeled != commitID { continue }
+			object, e = self.ReadObject(ref.id); if e != nil { ret nil,e }
+			choice:TagChoice = nil
+			if object.kind == "commit" and ref.id == commitID { choice = new TagChoice(ref.name,ref.name[10:len(ref.name)],false,0) }
+			else if object.kind == "tag"
+			{
+				id, kind, e = self.Peel(ref.id); if e != nil { ret nil,e }
+				if id != commitID or kind != "commit" { continue }
+				candidate, e = annotatedChoice(ref.name,object.data); if e != nil { ret nil,e }; choice = candidate
+			}
+			if choice == nil { continue }
+			if best == nil or (choice.annotated and !best.annotated) or (choice.annotated == best.annotated and choice.date > best.date) { best = choice }
+		}
+		ret best,nil
+	}
+}
+
+extend class Repository
+{
+	// Abbreviate returns a collision-free object ID prefix across local and
+	// alternate stores. minimum=0 uses core.abbrev (or Git's automatic default).
+	fn Abbreviate(id:string, minimum:int64) string, error
+	{
+		id = strings.ToLower(id); _, e = self.ReadObject(id); if e != nil { ret "",e }
+		if minimum == 0
+		{
+			config, e = self.ReadConfig(); if e != nil { ret "",e }
+			setting = config.Last("core.abbrev")
+			if setting != nil and setting.value != "auto"
+			{
+				if setting.value == "no" or setting.value == "false" { minimum = len(id) }
+				else { value,e = configCount(setting.value); if e != nil { ret "",e }; minimum = value; if minimum < 4 or minimum > len(id) { ret "",metadataError("invalid core.abbrev") } }
+			}
+		}
+		if minimum < 0 or minimum > len(id) { ret "",metadataError("invalid abbreviation width") }
+		e = self.loadPacks(); if e != nil { ret "",e }
+		names = new([]string)
+		for pack = self.packs { for name = pack.names { append(names,name); if len(names) > maxIndexEntries { ret "",metadataError("abbreviation object count exceeds limit") } } }
+		for directory = self.objectDirs
+		{
+			prefixes, e = os.Readdir(directory); if e != nil { ret "",e }
+			for prefix = prefixes
+			{
+				if len(prefix) != 2 or !validID(prefix,1) { continue }
+				files,e = os.Readdir(os.PathJoin(directory,prefix)); if e != nil { ret "",e }
+				for file = files
+				{
+					name = prefix+file; if validID(name,self.hashBytes) { append(names,name); if len(names) > maxIndexEntries { ret "",metadataError("abbreviation object count exceeds limit") } }
+				}
+			}
+		}
+		if minimum == 0
+		{
+			count = len(names); bits:int64 = 0; for count > 0 { bits += 1; count >>= 1 }; minimum = (bits+1)/2; if minimum < 7 { minimum = 7 }
+		}
+		for name = names
+		{
+			if name == id { continue }; common:int64 = 0
+			for common < len(id) and name[common] == id[common] { common += 1 }
+			if common >= minimum { minimum = common+1 }
+		}
+		ret id[0:minimum],nil
+	}
+
+	// ExactDescription formats an exact tag, including the zero-distance long
+	// suffix required for aliased annotated tags. It never searches ancestors.
+	fn ExactDescription(commitID:string) string, error
+	{
+		choice,e = self.ExactTag(commitID); if e != nil { ret "",e }; if choice == nil { ret "",nil }
+		if !choice.nameMismatch { ret choice.name,nil }
+		abbreviation,e = self.Abbreviate(commitID,0); if e != nil { ret "",e }
+		ret choice.name+"-0-g"+abbreviation,nil
+	}
+}

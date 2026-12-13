@@ -1,0 +1,219 @@
+@mod gittest
+@inc git
+@inc os
+@inc strings
+@inc test
+
+fn makeGitTestDir(name:string) string
+{
+	dir = "/tmp/meh-build/git-unit-" + name + "-" + clock().str()
+	os.Run(["mkdir", "-p", dir])
+	ret dir
+}
+
+fn removeGitTestDir(dir:string)
+{
+	if strings.HasPrefix(dir, "/tmp/meh-build/git-unit-")
+	{
+		os.Run(["rm", "-rf", dir])
+	}
+}
+
+fn containsString(items:[]string, want:string) bool
+{
+	for item = items
+	{
+		if item == want
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn testIgnoreMatcher(t:test.Tester)
+{
+	m = new git.IgnoreMatcher
+	rules = "# comment\n*.log\n!keep.log\nbuild/\n/rootonly.txt\nsub/*.tmp\n**/secret.key\n"
+	e = m.Parse(strbytes(rules), "")
+	t.expect(e == nil, "parse rules succeeds")
+	t.expect(m.Match("app.log", false), "*.log ignores app.log")
+	t.expect(m.Match("dir/app.log", false), "*.log ignores nested dir/app.log")
+	t.expect(!m.Match("keep.log", false), "!keep.log unignores keep.log")
+	t.expect(m.Match("build", true), "build/ ignores directory build")
+	t.expect(!m.Match("build", false), "build/ does not ignore regular file named build")
+	t.expect(m.Match("rootonly.txt", false), "/rootonly.txt ignores root file")
+	t.expect(!m.Match("a/rootonly.txt", false), "/rootonly.txt does not ignore nested file")
+	t.expect(m.Match("sub/x.tmp", false), "sub/*.tmp ignores sub/x.tmp")
+	t.expect(!m.Match("a/sub/x.tmp", false), "sub/*.tmp is anchored to base")
+	t.expect(m.Match("secret.key", false), "**/secret.key matches root")
+	t.expect(m.Match("a/b/secret.key", false), "**/secret.key matches nested")
+}
+
+fn testWorktreeStatusAndRemoveFromIndex(t:test.Tester)
+{
+	dir = makeGitTestDir("worktree")
+	defer removeGitTestDir(dir)
+
+	os.Run(["git", "-C", dir, "init", "-q"])
+	os.Run(["mkdir", "-p", os.PathJoin(dir, "ignored_dir")])
+	os.Run(["mkdir", "-p", os.PathJoin(dir, "sub")])
+	os.Writefile(os.PathJoin(dir, ".gitignore"), ".env\nignored_dir/\n")
+	os.Writefile(os.PathJoin(dir, "sub/.gitignore"), "*.bak\n")
+	os.Writefile(os.PathJoin(dir, "README.md"), "hello\n")
+	os.Writefile(os.PathJoin(dir, ".env"), "SECRET=1\n")
+	os.Writefile(os.PathJoin(dir, "untracked.txt"), "hi\n")
+	os.Writefile(os.PathJoin(dir, "ignored_dir/a.txt"), "ignored\n")
+	os.Writefile(os.PathJoin(dir, "sub/test.bak"), "ignored nested\n")
+	os.Writefile(os.PathJoin(dir, "sub/new.txt"), "untracked nested\n")
+
+	os.Run(["git", "-C", dir, "add", "README.md", ".gitignore"])
+	os.Run(["git", "-C", dir, "add", "-f", ".env"])
+
+	repo, e = git.Open(dir)
+	t.expect(e == nil and repo != nil, "Open repo succeeds")
+
+	status, se = repo.WalkWorktreeStatus("")
+	t.expect(se == nil and status != nil, "WalkWorktreeStatus succeeds")
+	t.expect(containsString(status.trackedFiles, "README.md"), "README.md is tracked")
+	t.expect(containsString(status.trackedFiles, ".env"), ".env is force-tracked")
+	t.expect(containsString(status.ignoredDirs, "ignored_dir"), "ignored_dir is ignored")
+	t.expect(containsString(status.ignoredFiles, "sub/test.bak"), "sub/test.bak is ignored by nested .gitignore")
+	t.expect(containsString(status.untrackedFiles, "untracked.txt"), "untracked.txt is untracked")
+	t.expect(containsString(status.untrackedFiles, "sub/new.txt"), "sub/new.txt is untracked")
+	t.expect(!containsString(status.untrackedFiles, ".env"), "tracked .env is not in untrackedFiles")
+
+	subStatus, sse = repo.WalkWorktreeStatus("sub")
+	t.expect(sse == nil and subStatus != nil, "subpath WalkWorktreeStatus succeeds")
+	t.expect(containsString(subStatus.ignoredFiles, "test.bak"), "subpath strips prefix for ignoredFiles")
+	t.expect(containsString(subStatus.untrackedFiles, "new.txt"), "subpath strips prefix for untrackedFiles")
+
+	removed, re = repo.RemoveFromIndex([".env"])
+	t.expect(re == nil and removed == 1, "RemoveFromIndex removes 1 entry")
+
+	lsRes, lse = os.Run(["git", "-C", dir, "ls-files"])
+	t.expect(lse == nil and len(lsRes) >= 3 and lsRes[2] == "0", "real git ls-files accepts written index")
+	t.expect(!strings.Contains(lsRes[0], ".env"), ".env is no longer tracked in real git ls-files")
+	t.expect(strings.Contains(lsRes[0], "README.md"), "README.md remains tracked in real git ls-files")
+
+	status2, se2 = repo.WalkWorktreeStatus("")
+	t.expect(se2 == nil, "WalkWorktreeStatus after RemoveFromIndex succeeds")
+	t.expect(!containsString(status2.trackedFiles, ".env"), ".env no longer in trackedFiles")
+	t.expect(containsString(status2.ignoredFiles, ".env"), ".env is now in ignoredFiles")
+}
+
+fn testPktLineAndPackUnpack(t:test.Tester)
+{
+	advRaw = new([]byte)
+	for b = git.EncodePktLine("# service=git-upload-pack\n") { append(advRaw, b) }
+	for b = git.PktFlush() { append(advRaw, b) }
+	headLine = "0123456789abcdef0123456789abcdef01234567 HEAD" + str(bytes(1), 0, 1) + "multi_ack side-band-64k ofs-delta shallow symref=HEAD:refs/heads/main\n"
+	for b = git.EncodePktLine(headLine) { append(advRaw, b) }
+	for b = git.EncodePktLine("0123456789abcdef0123456789abcdef01234567 refs/heads/main\n") { append(advRaw, b) }
+	for b = git.PktFlush() { append(advRaw, b) }
+
+	lines, le = git.DecodePktLines(advRaw)
+	t.expect(le == nil and len(lines) == 5, "DecodePktLines parses 5 frames")
+	adv, ae = git.ParseRefAdvertisement(lines)
+	t.expect(ae == nil, "ParseRefAdvertisement succeeds")
+	t.equalStr(adv.headSymref, "refs/heads/main", "extracts HEAD symref")
+
+	sb = new([]byte)
+	for b = git.EncodePktLine("NAK\n") { append(sb, b) }
+	band1 = new([]byte)
+	append(band1, byte(1))
+	for b = strbytes("PACK00000000") { append(band1, b) }
+	for b = strbytes("0011") { append(sb, b) }
+	for b = band1 { append(sb, b) }
+	for b = git.PktFlush() { append(sb, b) }
+	demuxed, de = git.DemuxUploadPack(sb)
+	t.expect(de == nil and str(demuxed, 0, len(demuxed)) == "PACK00000000", "DemuxUploadPack extracts side-band channel 1")
+
+	dir = makeGitTestDir("pack")
+	defer removeGitTestDir(dir)
+	os.Run(["git", "-C", dir, "init", "-q"])
+	os.Run(["git", "-C", dir, "config", "user.email", "test@example.com"])
+	os.Run(["git", "-C", dir, "config", "user.name", "Test"])
+	os.Writefile(os.PathJoin(dir, "hello.txt"), "hello pure-meh git packfile unpacker!\n")
+	os.Run(["git", "-C", dir, "add", "hello.txt"])
+	os.Run(["git", "-C", dir, "commit", "-q", "-m", "initial"])
+	os.Writefile(os.PathJoin(dir, "hello.txt"), "hello pure-meh git packfile unpacker!\nsecond line added for delta.\n")
+	os.Run(["git", "-C", dir, "add", "hello.txt"])
+	os.Run(["git", "-C", dir, "commit", "-q", "-m", "second"])
+	os.Run(["git", "-C", dir, "repack", "-adq"])
+
+	packDir = os.PathJoin(dir, ".git/objects/pack")
+	packFiles, pfe = os.Readdir(packDir)
+	t.expect(pfe == nil, "read .git/objects/pack")
+	packPath = ""
+	for pf = packFiles
+	{
+		if strings.HasSuffix(pf, ".pack")
+		{
+			packPath = os.PathJoin(packDir, pf)
+			break
+		}
+	}
+	t.expect(packPath != "", "found generated .pack file")
+	packData, rpe = os.ReadfileBytes(packPath)
+	t.expect(rpe == nil and len(packData) > 32, "read .pack bytes")
+
+	objs, upe = git.UnpackPackfile(packData, 20)
+	t.expect(upe == nil and len(objs) >= 5, "UnpackPackfile decodes all packed objects and deltas")
+
+	foundBlob = false
+	for _, obj = objs
+	{
+		if obj.kind == "blob" and str(obj.data, 0, len(obj.data)) == "hello pure-meh git packfile unpacker!\nsecond line added for delta.\n"
+		{
+			foundBlob = true
+		}
+	}
+	t.expect(foundBlob, "UnpackPackfile recovers delta-compressed blob content")
+}
+
+fn testAuditHardening(t:test.Tester)
+{
+	m = new git.IgnoreMatcher
+	m.ignoreCase = true
+	_ = m.Parse(strbytes("build//\n*.LOG\n"), "")
+	t.expect(m.Match("build", true), "build// ignores build dir")
+	t.expect(m.Match("build/out.txt", false), "Match catches file beneath ignored ancestor dir")
+	t.expect(m.Match("app.log", false), "core.ignorecase matches *.LOG against app.log")
+
+	dir = makeGitTestDir("nested")
+	defer removeGitTestDir(dir)
+	os.Run(["git", "-C", dir, "init", "-q"])
+	nested = os.PathJoin(dir, "embedded")
+	os.Run(["git", "-C", dir, "config", "core.ignorecase", "true"])
+	os.Run(["mkdir", "-p", nested])
+	os.Run(["git", "-C", nested, "init", "-q"])
+	os.Writefile(os.PathJoin(nested, "inner.txt"), "nested\n")
+	os.Writefile(os.PathJoin(dir, "outer.txt"), "outer\n")
+	repo, oe = git.Open(dir)
+	t.expect(oe == nil, "open outer repo")
+	st, ste = repo.WalkWorktreeStatus("")
+	t.expect(ste == nil, "walk outer repo")
+	t.expect(containsString(st.untrackedFiles, "outer.txt"), "outer.txt reported untracked")
+	t.expect(!containsString(st.untrackedFiles, "embedded/inner.txt"), "embedded git repo files not reported untracked")
+
+	sparseIdx = new git.Index
+	sparseIdx.sparse = true
+	_, se1 = git.EncodeIndex(sparseIdx, 20)
+	t.expect(se1 != nil, "EncodeIndex refuses sparse index")
+
+	splitIdx = new git.Index
+	splitIdx.link = bytes(20)
+	_, se2 = git.EncodeIndex(splitIdx, 20)
+	t.expect(se2 != nil, "EncodeIndex refuses split index")
+
+	dupIdx = new git.Index
+	e1 = new git.IndexEntry
+	e1.name = "a.txt"; e1.id = "0123456789abcdef0123456789abcdef01234567"; e1.mode = 0o100644; e1.stage = 0
+	e2 = new git.IndexEntry
+	e2.name = "a.txt"; e2.id = "0123456789abcdef0123456789abcdef01234567"; e2.mode = 0o100644; e2.stage = 0
+	append(dupIdx.entries, e1)
+	append(dupIdx.entries, e2)
+	_, se3 = git.EncodeIndex(dupIdx, 20)
+	t.expect(se3 != nil, "EncodeIndex rejects duplicate (name, stage)")
+}

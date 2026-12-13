@@ -1,0 +1,784 @@
+@mod git
+@inc http
+@inc os
+@inc ssh
+@inc strings
+
+// CloneOptions configures a remote Git clone.
+class CloneOptions
+{
+	branch:string
+	depth:int64
+	sshConfig:ssh.ClientConfig
+
+	fn init()
+	{
+		self.branch = ""
+		self.depth = 1
+		self.sshConfig = nil
+	}
+}
+
+class parsedSSHURL
+{
+	user:string
+	host:string
+	port:int64
+	repoPath:string
+
+	fn init(user:string, host:string, port:int64, repoPath:string)
+	{
+		self.user = user
+		self.host = host
+		self.port = port
+		self.repoPath = repoPath
+	}
+}
+
+// parseSSHGitURL parses `git@host:org/repo.git` or `ssh://[user@]host[:port]/org/repo.git`.
+fn parseSSHGitURL(rawURL:string) parsedSSHURL, bool
+{
+	u = strings.Trim(rawURL)
+	if strings.HasPrefix(u, "ssh://")
+	{
+		rest = u[6:len(u)]
+		slash = strings.IndexOf(rest, "/")
+		if slash <= 0
+		{
+			ret nil, false
+		}
+		authority = rest[0:slash]
+		repoPath = rest[slash:len(rest)]
+		user = "git"
+		hostPort = authority
+		at = strings.IndexOf(authority, "@")
+		if at >= 0
+		{
+			user = authority[0:at]
+			hostPort = authority[at + 1:len(authority)]
+		}
+		host = hostPort
+		port:int64 = 22
+		colon = strings.IndexOf(hostPort, ":")
+		if colon > 0
+		{
+			host = hostPort[0:colon]
+			portStr = hostPort[colon + 1:len(hostPort)]
+			p = parseSimpleInt(portStr)
+			if p > 0
+			{
+				port = p
+			}
+		}
+		if host == "" or repoPath == ""
+		{
+			ret nil, false
+		}
+		ret new parsedSSHURL(user, host, port, repoPath), true
+	}
+
+	// SCP-style: user@host:path
+	at = strings.IndexOf(u, "@")
+	colon = strings.IndexOf(u, ":")
+	if at > 0 and colon > at + 1 and !strings.Contains(u[0:colon], "/")
+	{
+		user = u[0:at]
+		host = u[at + 1:colon]
+		repoPath = u[colon + 1:len(u)]
+		if repoPath != ""
+		{
+			ret new parsedSSHURL(user, host, 22, repoPath), true
+		}
+	}
+	ret nil, false
+}
+
+fn parseSimpleInt(s:string) int64
+{
+	if s == ""
+	{
+		ret -1
+	}
+	v:int64 = 0
+	for b = strbytes(s)
+	{
+		if b < 48 or b > 57
+		{
+			ret -1
+		}
+		v = v * 10 + int64(b - 48)
+	}
+	ret v
+}
+
+// selectTargetRef picks the commit OID and branch name from a ref advertisement.
+fn selectTargetRef(adv:RefAdvertisement, requestedBranch:string) string, string, error
+{
+	if requestedBranch != ""
+	{
+		candidates = [
+			"refs/heads/" + requestedBranch,
+			"refs/tags/" + requestedBranch,
+			requestedBranch
+		]
+		for c = candidates
+		{
+			oid, ok = adv.refs[c]
+			if ok
+			{
+				ret oid, requestedBranch, nil
+			}
+		}
+		ret "", "", metadataError("remote branch or tag not found: " + requestedBranch)
+	}
+
+	if adv.headSymref != ""
+	{
+		oid, ok = adv.refs[adv.headSymref]
+		if ok
+		{
+			branch = strings.TrimPrefix(adv.headSymref, "refs/heads/")
+			ret oid, branch, nil
+		}
+	}
+	headOID, ok = adv.refs["HEAD"]
+	if ok
+	{
+		// Find matching branch name if any
+		for name, oid = adv.refs
+		{
+			if strings.HasPrefix(name, "refs/heads/") and oid == headOID
+			{
+				ret headOID, strings.TrimPrefix(name, "refs/heads/"), nil
+			}
+		}
+		ret headOID, "main", nil
+	}
+	for fallback = ["refs/heads/main", "refs/heads/master"]
+	{
+		oid, fok = adv.refs[fallback]
+		if fok
+		{
+			ret oid, strings.TrimPrefix(fallback, "refs/heads/"), nil
+		}
+	}
+	ret "", "", metadataError("remote repository has no advertised HEAD or branches")
+}
+
+// buildUploadPackRequest constructs the pkt-line want/deepen/done body.
+fn buildUploadPackRequest(wantOID:string, adv:RefAdvertisement, depth:int64) []byte
+{
+	caps = new([]string)
+	_, hasSB64 = adv.capabilities["side-band-64k"]
+	_, hasSB = adv.capabilities["side-band"]
+	_, hasOFS = adv.capabilities["ofs-delta"]
+	_, hasShallow = adv.capabilities["shallow"]
+	if hasSB64
+	{
+		append(caps, "side-band-64k")
+	}
+	else if hasSB
+	{
+		append(caps, "side-band")
+	}
+	if hasOFS
+	{
+		append(caps, "ofs-delta")
+	}
+	wantLine = "want " + wantOID
+	if len(caps) > 0
+	{
+		wantLine = wantLine + " " + strings.Join(caps, " ")
+	}
+	wantLine = wantLine + "\n"
+
+	body = new([]byte)
+	for b = EncodePktLine(wantLine)
+	{
+		append(body, b)
+	}
+	if depth > 0 and hasShallow
+	{
+		for b = EncodePktLine("deepen " + depth.str() + "\n")
+		{
+			append(body, b)
+		}
+	}
+	for b = PktFlush()
+	{
+		append(body, b)
+	}
+	for b = EncodePktLine("done\n")
+	{
+		append(body, b)
+	}
+	ret body
+}
+
+// fetchPackHTTP fetches a packfile via Git Smart HTTP/HTTPS.
+fn fetchPackHTTP(rawURL:string, opts:CloneOptions) []byte, string, string, error
+{
+	base = strings.TrimSuffix(strings.Trim(rawURL), "/")
+	infoURL = base + "/info/refs?service=git-upload-pack"
+
+	infoReq = new http.Request
+	infoReq.method = "GET"
+	infoReq.url = infoURL
+	infoReq.headers = new(map[string]string)
+	infoReq.headers["User-Agent"] = "git/2.40.0"
+
+	infoResp, ie = http.Do(infoReq)
+	if ie != nil
+	{
+		ret nil, "", "", metadataError("HTTP ref discovery failed: " + ie.str())
+	}
+	if infoResp.status < 200 or infoResp.status >= 300
+	{
+		ret nil, "", "", metadataError("HTTP ref discovery returned status " + infoResp.status.str())
+	}
+
+	lines, le = DecodePktLines(strbytes(infoResp.body))
+	if le != nil
+	{
+		ret nil, "", "", le
+	}
+	adv, ae = ParseRefAdvertisement(lines)
+	if ae != nil
+	{
+		ret nil, "", "", ae
+	}
+	wantOID, branchName, se = selectTargetRef(adv, opts.branch)
+	if se != nil
+	{
+		ret nil, "", "", se
+	}
+
+	reqBody = buildUploadPackRequest(wantOID, adv, opts.depth)
+	postReq = new http.Request
+	postReq.method = "POST"
+	postReq.url = base + "/git-upload-pack"
+	postReq.headers = new(map[string]string)
+	postReq.headers["User-Agent"] = "git/2.40.0"
+	postReq.headers["Content-Type"] = "application/x-git-upload-pack-request"
+	postReq.headers["Accept"] = "application/x-git-upload-pack-result"
+	postReq.body = str(reqBody, 0, len(reqBody))
+
+	postResp, pe = http.Do(postReq)
+	if pe != nil
+	{
+		ret nil, "", "", metadataError("HTTP git-upload-pack failed: " + pe.str())
+	}
+	if postResp.status < 200 or postResp.status >= 300
+	{
+		ret nil, "", "", metadataError("HTTP git-upload-pack returned status " + postResp.status.str())
+	}
+
+	pack, de = DemuxUploadPack(strbytes(postResp.body))
+	if de != nil
+	{
+		ret nil, "", "", de
+	}
+	ret pack, wantOID, branchName, nil
+}
+
+// shellSingleQuote quotes a path safely for remote `git-upload-pack '<path>'`.
+fn shellSingleQuote(s:string) string
+{
+	ret "'" + strings.Replace(s, "'", "'\\''") + "'"
+}
+
+// fetchPackSSH fetches a packfile via our native ssh module running git-upload-pack.
+fn fetchPackSSH(parsed:parsedSSHURL, opts:CloneOptions) []byte, string, string, error
+{
+	cfg = opts.sshConfig
+	if cfg == nil
+	{
+		cfg = new ssh.ClientConfig(parsed.user)
+	}
+	if cfg.user == ""
+	{
+		cfg.user = parsed.user
+	}
+	client, ce = ssh.Dial(parsed.host, parsed.port, cfg)
+	if ce != nil
+	{
+		ret nil, "", "", metadataError("SSH connect failed: " + ce.str())
+	}
+	defer client.Close()
+
+	sess, se = client.NewSession()
+	if se != nil
+	{
+		ret nil, "", "", metadataError("SSH session failed: " + se.str())
+	}
+	defer sess.Close()
+
+	cmd = "git-upload-pack " + shellSingleQuote(parsed.repoPath)
+	e = sess.Start(cmd)
+	if e != nil
+	{
+		ret nil, "", "", metadataError("SSH git-upload-pack start failed: " + e.str())
+	}
+
+	// Read ref advertisement until flush packet ("0000")
+	advBuf = new([]byte)
+	for
+	{
+		chunk, eof, re = sess.ReadChunk()
+		if re != nil
+		{
+			ret nil, "", "", metadataError("SSH read failed during ref discovery: " + re.str())
+		}
+		for b = chunk
+		{
+			append(advBuf, b)
+		}
+		if hasCompleteFlush(advBuf) or eof
+		{
+			break
+		}
+	}
+
+	lines, le = DecodePktLines(advBuf)
+	if le != nil
+	{
+		ret nil, "", "", le
+	}
+	adv, ae = ParseRefAdvertisement(lines)
+	if ae != nil
+	{
+		ret nil, "", "", ae
+	}
+	wantOID, branchName, te = selectTargetRef(adv, opts.branch)
+	if te != nil
+	{
+		ret nil, "", "", te
+	}
+
+	reqBody = buildUploadPackRequest(wantOID, adv, opts.depth)
+	we = sess.Write(reqBody)
+	if we != nil
+	{
+		ret nil, "", "", metadataError("SSH write failed: " + we.str())
+	}
+	_ = sess.CloseWrite()
+
+	respBuf = new([]byte)
+	for
+	{
+		chunk, eof, re = sess.ReadChunk()
+		if re != nil
+		{
+			ret nil, "", "", metadataError("SSH read failed during pack transfer: " + re.str())
+		}
+		for b = chunk
+		{
+			append(respBuf, b)
+		}
+		if eof
+		{
+			break
+		}
+	}
+
+	pack, de = DemuxUploadPack(respBuf)
+	if de != nil
+	{
+		ret nil, "", "", de
+	}
+	ret pack, wantOID, branchName, nil
+}
+
+// hasCompleteFlush checks whether buf contains a complete sequence of pkt-lines
+// ending in a "0000" flush packet.
+fn hasCompleteFlush(buf:[]byte) bool
+{
+	at:int64 = 0
+	for at + 4 <= len(buf)
+	{
+		n, ok = parseHex4(buf, at)
+		if !ok
+		{
+			ret false
+		}
+		at += 4
+		if n == 0
+		{
+			ret true
+		}
+		// 0001 (delim) and 0002 (response-end) have no payload bytes.
+		if n == 1 or n == 2
+		{
+			continue
+		}
+		if n < 4 or at + (n - 4) > len(buf)
+		{
+			ret false
+		}
+		at += n - 4
+	}
+	ret false
+}
+
+// isValidBranchName validates a remote-advertised branch name against Git
+// check-ref-format rules so hostile symref advertisements cannot escape
+// .git/refs/heads/.
+fn isValidBranchName(name:string) bool
+{
+	if name == "" or len(name) > 255
+	{
+		ret false
+	}
+	if strings.HasPrefix(name, "/") or strings.HasSuffix(name, "/") or strings.HasSuffix(name, ".")
+	{
+		ret false
+	}
+	if strings.Contains(name, "..") or strings.Contains(name, "//") or strings.Contains(name, "@{") or strings.Contains(name, "\\")
+	{
+		ret false
+	}
+	for b = strbytes(name)
+	{
+		if b <= 32 or b == 127 or b == 126 or b == 94 or b == 58 or b == 63 or b == 42 or b == 91
+		{
+			ret false
+		}
+	}
+	for part = strings.Split(name, "/")
+	{
+		if part == "" or part == "." or part == ".." or strings.HasPrefix(part, ".") or strings.HasSuffix(part, ".lock")
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// isSafeRelativeSymlink verifies that linkTarget, resolved lexically from
+// entryPath inside the worktree root, stays within the worktree and never
+// targets .git or uses absolute/NUL paths.
+fn isSafeRelativeSymlink(entryPath:string, linkTarget:string) bool
+{
+	if linkTarget == "" or os.IsAbs(linkTarget) or strings.HasPrefix(linkTarget, "/") or strings.HasPrefix(linkTarget, "\\")
+	{
+		ret false
+	}
+	for b = strbytes(linkTarget)
+	{
+		if b == 0
+		{
+			ret false
+		}
+	}
+	stack = new([]string)
+	parent = os.Dir(entryPath)
+	if parent != "" and parent != "." and parent != "/"
+	{
+		for p = strings.Split(parent, "/")
+		{
+			if p != "" and p != "."
+			{
+				append(stack, p)
+			}
+		}
+	}
+	for seg = strings.Split(strings.Replace(linkTarget, "\\", "/"), "/")
+	{
+		if seg == "" or seg == "."
+		{
+			continue
+		}
+		if seg == ".."
+		{
+			if len(stack) == 0
+			{
+				ret false
+			}
+			stack = stack[0:len(stack) - 1]
+			continue
+		}
+		if strings.ToLower(seg) == ".git"
+		{
+			ret false
+		}
+		append(stack, seg)
+	}
+	ret true
+}
+
+// ensureNoSymlinkAncestor checks that no existing path component between dest
+// and relPath (inclusive) is a symbolic link.
+fn ensureNoSymlinkAncestor(dest:string, relPath:string) error
+{
+	cur = dest
+	for part = strings.Split(relPath, "/")
+	{
+		if part == "" or part == "."
+		{
+			continue
+		}
+		cur = os.PathJoin(cur, part)
+		info, e = os.Lstat(cur)
+		if e == nil
+		{
+			if info.IsSymlink()
+			{
+				ret metadataError("refusing to traverse symlink component: " + relPath)
+			}
+		}
+	}
+	ret nil
+}
+
+// writeWorktreeFromRepo extracts tree entries into dest and writes a valid .git/index.
+// Regular files are written first; symlinks are validated to stay inside dest
+// and created last after verifying no path traverses a symlink.
+fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
+{
+	entries, te = repo.ReadTree(treeID)
+	if te != nil
+	{
+		ret te
+	}
+	idx = new Index
+	symlinks = new([]TreeEntry)
+
+	// Pass 1: write all regular files and record gitlinks; defer symlinks.
+	for entry = entries
+	{
+		if !validIndexPath(entry.name)
+		{
+			ret metadataError("unsafe path in cloned tree: " + entry.name)
+		}
+		if entry.mode == 0o160000
+		{
+			ie = new IndexEntry
+			ie.name = entry.name
+			ie.id = entry.id
+			ie.mode = entry.mode
+			append(idx.entries, ie)
+			continue
+		}
+		if entry.mode == 0o120000
+		{
+			append(symlinks, entry)
+			continue
+		}
+		obj, oe = repo.ReadObject(entry.id)
+		if oe != nil or obj.kind != "blob"
+		{
+			ret metadataError("missing blob in cloned pack: " + entry.id)
+		}
+		se = ensureNoSymlinkAncestor(dest, entry.name)
+		if se != nil
+		{
+			ret se
+		}
+		targetPath = os.PathJoin(dest, entry.name)
+		pe = mkdirAll(os.Dir(targetPath), 0o755)
+		if pe != nil
+		{
+			ret pe
+		}
+		perm:int64 = 0o644
+		if entry.mode == 0o100755
+		{
+			perm = 0o755
+		}
+		f, fe = os.OpenFile(targetPath, "w", perm)
+		if fe != nil
+		{
+			ret fe
+		}
+		we = writeAllToFile(f, obj.data)
+		ce = f.close()
+		if we != nil
+		{
+			ret we
+		}
+		if ce != nil
+		{
+			ret ce
+		}
+		if perm == 0o755
+		{
+			_ = os.Chmod(targetPath, 0o755)
+		}
+
+		ie = new IndexEntry
+		ie.name = entry.name
+		ie.id = entry.id
+		ie.mode = entry.mode
+		ie.size = len(obj.data)
+		info, ste = os.Lstat(targetPath)
+		if ste == nil
+		{
+			ie.size = info.Size
+			ie.mtimeSeconds = info.Modified
+			ie.ctimeSeconds = info.Changed
+		}
+		append(idx.entries, ie)
+	}
+
+	// Pass 2: validate and create safe relative symlinks last.
+	for entry = symlinks
+	{
+		obj, oe = repo.ReadObject(entry.id)
+		if oe != nil or obj.kind != "blob"
+		{
+			ret metadataError("missing symlink blob in cloned pack: " + entry.id)
+		}
+		linkTarget = str(obj.data, 0, len(obj.data))
+		if !isSafeRelativeSymlink(entry.name, linkTarget)
+		{
+			ret metadataError("unsafe symlink target in cloned tree: " + entry.name)
+		}
+		se = ensureNoSymlinkAncestor(dest, entry.name)
+		if se != nil
+		{
+			ret se
+		}
+		targetPath = os.PathJoin(dest, entry.name)
+		pe = mkdirAll(os.Dir(targetPath), 0o755)
+		if pe != nil
+		{
+			ret pe
+		}
+		if os.Exists(targetPath)
+		{
+			ret metadataError("symlink collides with existing path in cloned tree: " + entry.name)
+		}
+		le = os.Symlink(linkTarget, targetPath)
+		if le != nil
+		{
+			ret le
+		}
+		ie = new IndexEntry
+		ie.name = entry.name
+		ie.id = entry.id
+		ie.mode = entry.mode
+		ie.size = len(obj.data)
+		append(idx.entries, ie)
+	}
+
+	ret repo.WriteIndex(idx)
+}
+
+// Clone performs a pure-Meh clone of a remote Git repository over HTTP/HTTPS
+// or SSH into destination (creating destination/.git, loose objects, HEAD,
+// working tree files, and .git/index) without executing git.
+fn Clone(rawURL:string, destination:string, opts:CloneOptions) Repository, error
+{
+	if opts == nil
+	{
+		opts = new CloneOptions
+	}
+	u = strings.Trim(rawURL)
+	if u == ""
+	{
+		ret nil, metadataError("empty remote repository URL")
+	}
+
+	pack:[]byte = nil
+	wantOID = ""
+	branchName = ""
+	fe:error = nil
+
+	if strings.HasPrefix(u, "https://") or strings.HasPrefix(u, "http://")
+	{
+		pack, wantOID, branchName, fe = fetchPackHTTP(u, opts)
+	}
+	else
+	{
+		sshTarget, ok = parseSSHGitURL(u)
+		if !ok
+		{
+			ret nil, metadataError("unsupported remote URL scheme: " + u)
+		}
+		pack, wantOID, branchName, fe = fetchPackSSH(sshTarget, opts)
+	}
+	if fe != nil
+	{
+		ret nil, fe
+	}
+	if !isValidBranchName(branchName)
+	{
+		ret nil, metadataError("unsafe remote branch name: " + branchName)
+	}
+
+	objects, ue = UnpackPackfile(pack, 20)
+	if ue != nil
+	{
+		ret nil, ue
+	}
+
+	// Initialise .git directory structure
+	gitDir = os.PathJoin(destination, ".git")
+	objectsDir = os.PathJoin(gitDir, "objects")
+	refsHeads = os.PathJoin(gitDir, "refs/heads")
+	refsTags = os.PathJoin(gitDir, "refs/tags")
+	for d = [destination, gitDir, objectsDir, refsHeads, refsTags]
+	{
+		me = mkdirAll(d, 0o755)
+		if me != nil
+		{
+			ret nil, me
+		}
+	}
+
+	for _, obj = objects
+	{
+		_, we = WriteLooseObject(objectsDir, obj.kind, obj.data, 20)
+		if we != nil
+		{
+			ret nil, we
+		}
+	}
+
+	configText = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+	ce = os.Writefile(os.PathJoin(gitDir, "config"), configText)
+	if ce != nil
+	{
+		ret nil, ce
+	}
+	refPath = os.PathJoin(refsHeads, branchName)
+	me = mkdirAll(os.Dir(refPath), 0o755)
+	if me != nil
+	{
+		ret nil, me
+	}
+	re = os.Writefile(refPath, wantOID + "\n")
+	if re != nil
+	{
+		ret nil, re
+	}
+	he = os.Writefile(os.PathJoin(gitDir, "HEAD"), "ref: refs/heads/" + branchName + "\n")
+	if he != nil
+	{
+		ret nil, he
+	}
+
+	repo, oe = Open(destination)
+	if oe != nil
+	{
+		ret nil, oe
+	}
+
+	// Peel tag if wantOID points to an annotated tag, then extract commit tree.
+	peeledOID, _, pe = repo.Peel(wantOID)
+	if pe != nil
+	{
+		ret nil, pe
+	}
+	treeID, te = repo.CommitTree(peeledOID)
+	if te != nil
+	{
+		ret nil, te
+	}
+	we = writeWorktreeFromRepo(repo, treeID, destination)
+	if we != nil
+	{
+		ret nil, we
+	}
+	ret repo, nil
+}

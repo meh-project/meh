@@ -1,0 +1,102 @@
+@mod git
+@inc os
+@inc strings
+@inc sort
+
+class packIndex
+{
+	path:string
+	names:[]string
+	offsets:[]int64
+	ordered:[]int64
+	checksum:string
+	crcs:map[int64]int64
+	fn init() { self.names = new([]string); self.offsets = new([]int64); self.ordered = new([]int64); self.crcs = new(map[int64]int64) }
+	fn find(id:string) int64
+	{
+		low:int64 = 0; high = len(self.names)
+		for low < high
+		{
+			middle = low + (high-low)/2
+			if self.names[middle] < id { low = middle+1 } else { high = middle }
+		}
+		if low < len(self.names) and self.names[low] == id { ret self.offsets[low] }
+		ret -1
+	}
+}
+
+fn decodePackIndex(data:[]byte, width:int64, path:string) packIndex, error
+{
+	r = new byteReader(data)
+	if len(data) < 1024 + width*2 { ret nil,metadataError("truncated pack index") }
+	version:int64 = 1; fanout:int64 = 0
+	if r.number(0,4) == 0xff744f63
+	{
+		version = r.number(4,4); fanout = 8
+		if version != 2 { ret nil,metadataError("unsupported pack index version") }
+	}
+	if !r.span(fanout,1024) { ret nil,r.err }
+	count:int64 = 0
+	for i = 0; i < 256; i += 1
+	{
+		current = r.number(fanout+i*4,4)
+		if current < count { ret nil,metadataError("unsorted pack fanout") }; count = current
+	}
+	start = fanout+1024; stride = width+4; if version == 2 { stride = width+8 }
+	if len(data) < start+width*2 or count > (len(data)-start-width*2)/stride { ret nil,metadataError("pack index count exceeds file") }
+	end = start+count*stride; large = len(data)-width*2-end
+	if (version == 1 and large != 0) or large%8 != 0 { ret nil,metadataError("invalid pack index tail") }
+	actual = digest(data[0:len(data)-width],width)
+	if hex(actual,0,len(actual)) != hex(data,len(data)-width,width) { ret nil,metadataError("pack index checksum mismatch") }
+	index = new packIndex; index.path = path; index.checksum = hex(data,len(data)-width*2,width)
+	previous = ""; seen = new(map[int64]bool)
+	firstBytes = new([]int64); for i = 0; i < 256; i += 1 { append(firstBytes,0) }
+	for i = 0; i < count; i += 1
+	{
+		nameAt = start+i*(width+4)+4; offsetAt = start+i*(width+4)
+		if version == 2 { nameAt = start+i*width; offsetAt = start+count*(width+4)+i*4 }
+		name = hex(data,nameAt,width)
+		if i > 0 and name <= previous { ret nil,metadataError("unsorted pack object names") }; previous = name
+		firstBytes[int64(data[nameAt])] += 1
+		offset = r.number(offsetAt,4)
+		if version == 2 and (offset & 0x80000000) != 0
+		{
+			slot = offset & 0x7fffffff
+			if slot >= large/8 { ret nil,metadataError("invalid large pack offset index") }
+			offset = r.number(end+slot*8,8)
+		}
+		if r.err != nil { ret nil,r.err }
+		if offset < 12 or seen[offset] { ret nil,metadataError("invalid or duplicate packed object offset") }; seen[offset] = true
+		append(index.names,name); append(index.offsets,offset); append(index.ordered,offset)
+		if version == 2 { index.crcs[offset] = r.number(start+count*width+i*4,4) }
+	}
+	total:int64 = 0
+	for i = 0; i < 256; i += 1 { total += firstBytes[i]; if total != r.number(fanout+i*4,4) { ret nil,metadataError("incorrect pack fanout counts") } }
+	sort.Sort(index.ordered)
+	ret index,nil
+}
+
+extend class Repository
+{
+	fn loadPacks() error
+	{
+		if self.packsLoaded { ret nil }
+		self.packs = new([]packIndex)
+		for directory = self.objectDirs
+		{
+			folder = os.PathJoin(directory,"pack"); if !os.Isdir(folder) { continue }
+			entries, e = os.Readdir(folder); if e != nil { ret e }; sort.Sort(entries)
+			for entry = entries
+			{
+				if !strings.HasSuffix(entry,".idx") { continue }
+				path = os.PathJoin(folder,entry)
+				data, e = readFile(path,maxMetadataBytes); if e != nil { ret e }
+				index, e = decodePackIndex(data,self.hashBytes,strings.TrimSuffix(path,".idx")+".pack"); if e != nil { ret e }
+				append(self.packs,index)
+				if len(self.packs) > 4096 { ret metadataError("too many pack indexes") }
+			}
+		}
+		self.packsLoaded = true
+		ret nil
+	}
+}

@@ -1,0 +1,147 @@
+@mod muxtest
+@inc http
+@inc http/mux
+@inc test
+
+class MuxRecorder
+{
+	status:int64
+	headers:map[string]string
+	body:string
+
+	fn init()
+	{
+		self.status = 0
+		self.headers = new(map[string]string)
+		self.body = ""
+	}
+
+	fn Header(name:string, value:string)
+	{
+		self.headers[name] = value
+	}
+
+	fn WriteHeader(status:int64) error
+	{
+		self.status = status
+		ret nil
+	}
+
+	fn Write(buf:[]byte) int64, error
+	{
+		if self.status == 0 { self.status = 200 }
+		self.body = self.body + str(buf, 0, len(buf))
+		ret len(buf), nil
+	}
+
+	fn WriteString(value:string) int64, error
+	{
+		if self.status == 0 { self.status = 200 }
+		self.body = self.body + value
+		ret len(value), nil
+	}
+}
+
+fn testCatchAllAndRepeatedQuery(t:test.Tester)
+{
+	rm, e = http.MatchURL("/files/{path...}", "/files/a%20b/c/d.txt?tag=one&tag=two&empty=")
+	t.expect(e == nil and rm.matched, "catch-all route matches multi-segment tail")
+	t.equalStr(rm.Get("path"), "a b/c/d.txt", "catch-all decodes segments and joins with /")
+	t.equalStr(rm.query.Get("tag"), "one", "repeated query Get returns first")
+	tags = rm.query.All("tag")
+	t.expect(len(tags) == 2 and tags[0] == "one" and tags[1] == "two", "repeated query All preserves order")
+	t.expect(rm.query.Has("empty") and rm.query.Get("empty") == "", "empty query value preserved")
+
+	// Percent-decoding in path capture keeps '+' literal, unlike query
+	rm2, e2 = http.MatchURL("/items/{name}", "/items/a+b%20c?q=a+b%20c")
+	t.expect(e2 == nil and rm2.matched, "single-segment param matches")
+	t.equalStr(rm2.Get("name"), "a+b c", "path capture preserves literal '+'")
+	t.equalStr(rm2.query.Get("q"), "a b c", "query value decodes '+' as space")
+
+	// Reject non-final catch-all
+	_, badErr = http.MatchURL("/files/{path...}/more", "/files/a/more")
+	t.expect(badErr != nil, "non-final catch-all pattern rejected")
+
+	// QueryValues mutation & encoding
+	q = new http.QueryValues
+	q.Add("tag", "a")
+	q.Add("tag", "b")
+	t.equalStr(q.Encode(), "tag=a&tag=b", "QueryValues.Encode preserves repeated keys")
+	q.Set("tag", "only")
+	t.equalStr(q.Encode(), "tag=only", "QueryValues.Set replaces all prior values")
+	q.Del("tag")
+	t.expect(!q.Has("tag") and q.Encode() == "", "QueryValues.Del clears key")
+}
+
+fn testMuxGroupsMiddlewareAndSpecificity(t:test.Tester)
+{
+	m = mux.New()
+	m.Use(fn (next:fn (http.ResponseWriter, http.Request) error) fn (http.ResponseWriter, http.Request) error {
+		ret fn (w:http.ResponseWriter, r:http.Request) error {
+			w.Header("X-Top", "yes")
+			ret next(w, r)
+		}
+	})
+
+	api = m.Group("/api/v1")
+	api.Use(fn (next:fn (http.ResponseWriter, http.Request) error) fn (http.ResponseWriter, http.Request) error {
+		ret fn (w:http.ResponseWriter, r:http.Request) error {
+			w.Header("X-Group", "v1")
+			ret next(w, r)
+		}
+	})
+	t.expect(api.Get("/users/me", fn (w:http.ResponseWriter, r:http.Request) error {
+		_, err = w.WriteString("static-me")
+		ret err
+	}) == nil, "register static route")
+	t.expect(api.Get("/users/{id}", fn (w:http.ResponseWriter, r:http.Request) error {
+		_, err = w.WriteString("user:" + r.params.Get("id") + ":" + r.query.Get("fmt"))
+		ret err
+	}) == nil, "register param route")
+	t.expect(api.Get("/files/{path...}", fn (w:http.ResponseWriter, r:http.Request) error {
+		_, err = w.WriteString("tail:" + r.params.Get("path"))
+		ret err
+	}) == nil, "register catch-all route")
+
+	// Static beats param
+	w1 = new MuxRecorder
+	r1 = new http.Request
+	r1.method = "GET"
+	r1.url = "/api/v1/users/me"
+	t.expect(m.ServeHTTP(w1, r1) == nil, "static route serves")
+	t.equalStr(w1.body, "static-me", "static route wins over param route")
+	t.equalStr(w1.headers["X-Top"], "yes", "top middleware applied")
+	t.equalStr(w1.headers["X-Group"], "v1", "group middleware applied")
+
+	// Param + query
+	w2 = new MuxRecorder
+	r2 = new http.Request
+	r2.method = "GET"
+	r2.url = "/api/v1/users/42?fmt=json"
+	t.expect(m.ServeHTTP(w2, r2) == nil, "param route serves")
+	t.equalStr(w2.body, "user:42:json", "param and query populated on Request")
+
+	// Catch-all
+	w3 = new MuxRecorder
+	r3 = new http.Request
+	r3.method = "GET"
+	r3.url = "/api/v1/files/docs/readme.md"
+	t.expect(m.ServeHTTP(w3, r3) == nil, "catch-all route serves")
+	t.equalStr(w3.body, "tail:docs/readme.md", "catch-all tail captured")
+
+	// 405 Method Not Allowed with Allow header
+	w4 = new MuxRecorder
+	r4 = new http.Request
+	r4.method = "POST"
+	r4.url = "/api/v1/users/42"
+	t.expect(m.ServeHTTP(w4, r4) == nil, "405 serves cleanly")
+	t.expect(w4.status == 405 and w4.headers["Allow"] == "GET", "405 sets Allow header")
+
+	// 404 Not Found
+	w5 = new MuxRecorder
+	r5 = new http.Request
+	r5.method = "GET"
+	r5.url = "/nope"
+	t.expect(m.ServeHTTP(w5, r5) == nil, "404 serves cleanly")
+	t.expect(w5.status == 404, "404 returned for unknown path")
+}

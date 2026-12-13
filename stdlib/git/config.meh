@@ -1,0 +1,204 @@
+@mod git
+@inc strings
+
+const maxConfigBytes:int64 = 1048576
+const maxConfigEntries:int64 = 65536
+
+// ConfigEntry preserves an ordered setting. A bare boolean has hasValue=false;
+// an explicitly empty value has hasValue=true and value="". Keys fold section
+// and variable case, while quoted subsection case is retained.
+class ConfigEntry
+{
+	key:string
+	value:string
+	hasValue:bool
+	line:int64
+	fn init(key:string, value:string, hasValue:bool, line:int64)
+	{ self.key = key; self.value = value; self.hasValue = hasValue; self.line = line }
+}
+
+fn configKey(key:string) string
+{
+	first = strings.IndexOf(key,"."); last = strings.LastIndexByte(key,byte(46))
+	if first < 0 { ret strings.ToLower(key) }
+	ret strings.ToLower(key[0:first])+key[first:last+1]+strings.ToLower(key[last+1:len(key)])
+}
+
+// Config retains repeated settings in source order. It describes file syntax;
+// includes and system/global/repository precedence are resolved separately.
+class Config
+{
+	entries:[]ConfigEntry
+	fn init() { self.entries = new([]ConfigEntry) }
+	fn Last(key:string) ConfigEntry
+	{
+		key = configKey(key)
+		for i = len(self.entries)-1; i >= 0; i -= 1 { if self.entries[i].key == key { ret self.entries[i] } }
+		ret nil
+	}
+	fn All(key:string) []ConfigEntry
+	{
+		key = configKey(key); result = new([]ConfigEntry)
+		for entry = self.entries { if entry.key == key { append(result,entry) } }
+		ret result
+	}
+}
+
+fn configAlpha(b:byte) bool { ret (b >= 65 and b <= 90) or (b >= 97 and b <= 122) }
+fn configNameByte(b:byte) bool { ret configAlpha(b) or (b >= 48 and b <= 57) or b == 45 }
+fn configSpace(b:byte) bool { ret b == 32 or b == 9 }
+
+class configReader
+{
+	data:[]byte
+	at:int64
+	line:int64
+	err:error
+	fn init(data:[]byte) { self.data = data; self.line = 1 }
+	fn peek() byte { if self.at >= len(self.data) { ret 0 }; ret self.data[self.at] }
+	fn take() byte
+	{
+		b = self.peek(); if self.at < len(self.data) { self.at += 1; if b == 10 { self.line += 1 } }; ret b
+	}
+	fn fail(message:string) { if self.err == nil { self.err = metadataError("config line "+self.line.str()+": "+message) } }
+	fn spaces() { for configSpace(self.peek()) { self.take() } }
+	fn comment() { for self.peek() != 0 and self.peek() != 10 { self.take() } }
+	fn section() string
+	{
+		self.take(); start = self.at
+		for configNameByte(self.peek()) or self.peek() == 46 { self.take() }
+		if self.at == start { self.fail("missing section name"); ret "" }
+		name = strings.ToLower(str(self.data,start,self.at-start))
+		if self.peek() == 93 { self.take(); ret name }
+		if !configSpace(self.peek()) { self.fail("invalid section name"); ret "" }
+		self.spaces()
+		if self.take() != 34 { self.fail("expected quoted subsection"); ret "" }
+		subsection = new([]byte)
+		for self.peek() != 0 and self.peek() != 10 and self.peek() != 34
+		{
+			b = self.take()
+			if b == 92
+			{
+				if self.peek() == 0 or self.peek() == 10 { self.fail("unterminated subsection escape"); ret "" }; b = self.take()
+			}
+			append(subsection,b)
+		}
+		if self.peek() != 34 { self.fail("unterminated subsection"); ret "" }; self.take()
+		if self.peek() != 93 { self.fail("expected closing section bracket"); ret "" }; self.take()
+		ret name+"."+str(subsection,0,len(subsection))
+	}
+	fn value() string
+	{
+		out = new([]byte); keep:int64 = 0; quoted = false
+		for self.peek() != 0
+		{
+			b = self.take()
+			if b == 10 { if quoted { self.fail("unterminated quoted value") }; break }
+			if !quoted and (b == 35 or b == 59) { self.comment(); break }
+			if b == 34 { quoted = !quoted; keep = len(out); continue }
+			if b == 92
+			{
+				b = self.take(); if b == 10 { continue }
+				if b == 110 { b = 10 } else if b == 116 { b = 9 } else if b == 98 { b = 8 }
+				else if b != 34 and b != 92 { self.fail("invalid value escape"); ret "" }
+				append(out,b); keep = len(out); continue
+			}
+			if !quoted and configSpace(b) and len(out) == 0 { continue }
+			append(out,b); if quoted or !configSpace(b) { keep = len(out) }
+		}
+		if quoted { self.fail("unterminated quoted value") }
+		ret str(out,0,keep)
+	}
+	fn setting(section:string) ConfigEntry
+	{
+		start = self.at; line = self.line
+		if !configAlpha(self.peek()) { self.fail("invalid variable name"); ret nil }
+		for configNameByte(self.peek()) { self.take() }
+		name = strings.ToLower(str(self.data,start,self.at-start)); self.spaces()
+		key = name; if len(section) > 0 { key = section+"."+name }
+		if self.peek() == 10 { self.take(); ret new ConfigEntry(key,"",false,line) }
+		if self.take() != 61 { self.fail("expected equals sign or bare boolean"); ret nil }
+		value = self.value(); if self.err != nil { ret nil }
+		ret new ConfigEntry(key,value,true,line)
+	}
+}
+
+// ParseConfig parses bounded Git configuration bytes without accessing files
+// or executing includes. BOM, CRLF, quoted subsections, repeated settings,
+// bare booleans, comments, escapes and continued values are supported.
+// Embedded NUL bytes are rejected, and errors return no partial Config.
+fn ParseConfig(data:[]byte) Config, error
+{
+	if len(data) > maxConfigBytes { ret nil,metadataError("config exceeds size limit") }
+	normal = new([]byte); at:int64 = 0
+	if len(data) >= 3 and data[0] == 239 and data[1] == 187 and data[2] == 191 { at = 3 }
+	for at < len(data)
+	{
+		b = data[at]; at += 1
+		if b == 0 { ret nil,metadataError("NUL bytes in config are unsupported") }
+		if b == 13 and (at == len(data) or data[at] == 10) { b = 10; if at < len(data) { at += 1 } }
+		append(normal,b)
+	}
+	if len(normal) == 0 or normal[len(normal)-1] != 10 { append(normal,byte(10)) }
+	r = new configReader(normal); config = new Config; section = ""
+	for r.at < len(r.data)
+	{
+		r.spaces(); b = r.peek()
+		if b == 10 { r.take(); continue }
+		if b == 35 or b == 59 { r.comment(); continue }
+		if b == 91 { section = r.section(); if r.err != nil { ret nil,r.err }; continue }
+		entry = r.setting(section); if r.err != nil { ret nil,r.err }; append(config.entries,entry)
+		if len(config.entries) > maxConfigEntries { ret nil,metadataError("config setting count exceeds limit") }
+	}
+	ret config,nil
+}
+
+fn configBool(config:Config, key:string, fallback:bool) bool, error
+{
+	entry = config.Last(key); if entry == nil { ret fallback,nil }
+	ret booleanValue(entry.value,entry.hasValue,key)
+}
+
+fn booleanValue(value:string, hasValue:bool, key:string) bool, error
+{
+	value = strings.ToLower(value)
+	if !hasValue or value == "true" or value == "yes" or value == "on" or value == "1" { ret true,nil }
+	if value == "" or value == "false" or value == "no" or value == "off" or value == "0" { ret false,nil }
+	numeric, valid = configNumericBool(value); if valid { ret numeric,nil }
+	ret false,metadataError("invalid boolean for "+key)
+}
+
+fn configNumericBool(value:string) bool, bool
+{
+	data = strbytes(value); at:int64 = 0
+	for at < len(data) and (configSpace(data[at]) or data[at] == 10 or data[at] == 13) { at += 1 }
+	limit:int64 = 2147483647
+	if at < len(data) and (data[at] == 43 or data[at] == 45) { if data[at] == 45 { limit += 1 }; at += 1 }
+	base:int64 = 10
+	if at < len(data) and data[at] == 48
+	{
+		base = 8; if at+1 < len(data) and data[at+1] == 120 { base = 16; at += 2 }
+	}
+	start = at; number:int64 = 0
+	for at < len(data)
+	{
+		b = data[at]; digit:int64 = -1
+		if b >= 48 and b <= 57 { digit = int64(b-48) } else if b >= 97 and b <= 102 { digit = int64(b-97)+10 }
+		if digit < 0 or digit >= base { break }
+		if number > (limit-digit)/base { ret false,false }; number = number*base+digit; at += 1
+	}
+	if at == start { ret false,false }
+	if at < len(data)
+	{
+		if at+1 != len(data) { ret false,false }; scale:int64 = 0
+		if data[at] == 107 { scale = 1024 } else if data[at] == 109 { scale = 1048576 } else if data[at] == 103 { scale = 1073741824 }
+		if scale == 0 or number > limit/scale { ret false,false }
+	}
+	ret number != 0,true
+}
+
+extend class Config
+{
+	// Bool resolves Git's textual and signed numeric boolean spellings.
+	fn Bool(key:string, fallback:bool) bool, error { ret configBool(self,key,fallback) }
+}
