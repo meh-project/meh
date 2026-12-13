@@ -60,8 +60,11 @@ Inspect verified releases and their documentation with `mehc modules --packages`
 Use `mehc build --offline` for cached builds. [Module releases](docs/module-packages.md)
 
 The root `mehkfile` builds and installs `mehc`, `meh-tools`, `mld`,
-`mob`, `mehdoc`, `mehdep`, `mehprof` and `mehloc`. Use `mehc build --record FILE` with
-`mehdep` to explore [build decisions](docs/build-records.md).
+`mob`, `mas`, `mehdoc`, `mehdep`, `mehprof`, `mehlange`, `mehloc` and `ms`.
+`mehdoc` links against the shared `libmeh_check` provider (`--shared-check`) and
+`ms` links against `libmeh_script` and `libmeh_check` (`--shared-script`).
+Use `mehc build --record FILE` with `mehdep` to explore
+[build decisions](docs/build-records.md).
 `mehc/mehkfile` builds only the compiler for self-hosting; install
 and package commands from `mehc/` still select the full distribution plan.
 
