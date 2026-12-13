@@ -1,0 +1,749 @@
+@mod script
+@inc check
+@inc os
+@inc runtime
+@inc script/core
+
+// C embedding API backing libmeh_script and mehscript.h.
+// Engine and callback-context handles are opaque positive integers stored in
+// mutex-protected tables so Meh ARC pointers never cross the C boundary.
+
+class CFuncEntry
+{
+	module:string
+	name:string
+	params:string
+	results:string
+	trampoline:uint64
+	fnPtr:uint64
+	userdata:uint64
+
+	fn init(module:string, name:string, params:string, results:string, trampoline:uint64, fnPtr:uint64, userdata:uint64)
+	{
+		self.module = module
+		self.name = name
+		self.params = params
+		self.results = results
+		self.trampoline = trampoline
+		self.fnPtr = fnPtr
+		self.userdata = userdata
+	}
+}
+
+class CEngine
+{
+	stdlib:string
+	workdir:string
+	args:[]string
+	sourceInputs:check.SourceInputs
+	cfuncs:[]CFuncEntry
+	lastError:string
+
+	fn init()
+	{
+		self.stdlib = ""
+		self.workdir = "."
+		self.args = new([]string)
+		self.sourceInputs = new check.SourceInputs
+		self.cfuncs = new([]CFuncEntry)
+		self.lastError = ""
+	}
+}
+
+class CCallFrame
+{
+	ctx:scriptcore.CallCtx
+	fnPtr:uint64
+	userdata:uint64
+	retVal:scriptcore.Value
+	hasRet:bool
+	status:int64
+	errMsg:string
+	ownedStrings:[]string
+
+	fn init(ctx:scriptcore.CallCtx, fnPtr:uint64, userdata:uint64)
+	{
+		self.ctx = ctx
+		self.fnPtr = fnPtr
+		self.userdata = userdata
+		self.retVal = new scriptcore.Value
+		self.hasRet = false
+		self.status = 0
+		self.errMsg = ""
+		self.ownedStrings = new([]string)
+	}
+}
+
+class CAPIState
+{
+	mu:mutex
+	nextEngineId:int64
+	engines:map[int64]CEngine
+	nextFrameId:int64
+	frames:map[int64]CCallFrame
+
+	fn init()
+	{
+		self.mu = new(mutex)
+		self.nextEngineId = 1
+		self.engines = new(map[int64]CEngine)
+		self.nextFrameId = 1
+		self.frames = new(map[int64]CCallFrame)
+	}
+}
+
+mut capiState:CAPIState = nil
+
+@init
+fn initCAPIState()
+{
+	if capiState == nil
+	{
+		capiState = new CAPIState
+	}
+}
+
+fn getCAPIState() CAPIState
+{
+	if capiState == nil
+	{
+		capiState = new CAPIState
+	}
+	ret capiState
+}
+
+@unsafe
+fn cBytesFromPtr(addr:uint64, n:int64) []byte
+{
+	if addr == uint64(0) or n <= 0
+	{
+		ret bytes(0)
+	}
+	buf = bytes(n)
+	for i = 0; i < n; i += 1
+	{
+		buf[i] = byte(rawLoad8(addr, i))
+	}
+	ret buf
+}
+
+@unsafe
+fn cStrFromPtrLen(addr:uint64, n:int64) string
+{
+	if addr == uint64(0) or n <= 0
+	{
+		ret ""
+	}
+	buf = cBytesFromPtr(addr, n)
+	ret str(buf, 0, n)
+}
+
+@unsafe
+fn cStrDataPtr(s:string) uint64
+{
+	owner = rawAddr(s)
+	if owner == uint64(0)
+	{
+		ret uint64(0)
+	}
+	ret rawLoadPtr(owner, 8)
+}
+
+fn discoverDefaultStdlib() string
+{
+	env, ok = os.Getenv("MEH_STDLIB")
+	if ok and len(env) > 0 and os.Isdir(env)
+	{
+		ret env
+	}
+	if os.Isdir("./stdlib")
+	{
+		ret "./stdlib"
+	}
+	if os.Isdir("/usr/local/meh/stdlib")
+	{
+		ret "/usr/local/meh/stdlib"
+	}
+	ret ""
+}
+
+fn cEngineLookup(engId:uint64) CEngine
+{
+	if engId == uint64(0)
+	{
+		ret nil
+	}
+	st = getCAPIState()
+	st.mu.lock()
+	eng, ok = st.engines[int64(engId)]
+	st.mu.unlock()
+	if !ok
+	{
+		ret nil
+	}
+	ret eng
+}
+
+fn cFrameLookup(ctxId:uint64) CCallFrame
+{
+	if ctxId == uint64(0)
+	{
+		ret nil
+	}
+	st = getCAPIState()
+	st.mu.lock()
+	frame, ok = st.frames[int64(ctxId)]
+	st.mu.unlock()
+	if !ok
+	{
+		ret nil
+	}
+	ret frame
+}
+
+@unsafe
+fn cStoreResult(resultAddr:uint64, out:string, errText:string, status:int64, withStatus:bool)
+{
+	if resultAddr == uint64(0)
+	{
+		ret
+	}
+	outOwner = rawAddr(out)
+	errOwner = rawAddr(errText)
+	strRetain(outOwner)
+	strRetain(errOwner)
+	rawStorePtr(resultAddr, 0, rawLoadPtr(outOwner, 8))
+	rawStorePtr(resultAddr, 8, rawLoadPtr(errOwner, 8))
+	rawStorePtr(resultAddr, 16, outOwner)
+	rawStorePtr(resultAddr, 24, errOwner)
+	if withStatus
+	{
+		rawStore32(resultAddr, 32, int32(status))
+	}
+}
+
+@unsafe
+fn cInvokeEntry(entry:CFuncEntry, c:scriptcore.CallCtx) scriptcore.Value
+{
+	st = getCAPIState()
+	frame = new CCallFrame(c, entry.fnPtr, entry.userdata)
+	st.mu.lock()
+	fid = st.nextFrameId
+	st.nextFrameId += 1
+	st.frames[fid] = frame
+	st.mu.unlock()
+
+	rawCallFn(entry.trampoline, uint64(fid))
+
+	st.mu.lock()
+	delete(st.frames, fid)
+	st.mu.unlock()
+
+	if len(frame.errMsg) > 0
+	{
+		c.Fail(frame.errMsg)
+		ret c.Nil()
+	}
+	if frame.status != 0
+	{
+		c.Fail("host callback '" + entry.module + "." + entry.name + "' failed with status " + frame.status.str())
+		ret c.Nil()
+	}
+	if frame.hasRet
+	{
+		ret frame.retVal
+	}
+	ret c.Nil()
+}
+
+fn buildHostSpecs(eng:CEngine) []scriptcore.HostFnSpec
+{
+	if len(eng.cfuncs) == 0
+	{
+		ret nil
+	}
+	specs = new([]scriptcore.HostFnSpec)
+	for entry = eng.cfuncs
+	{
+		captured = entry
+		spec = new scriptcore.HostFnSpec(captured.module, captured.name, captured.params, captured.results, fn (c:scriptcore.CallCtx) scriptcore.Value {
+			ret cInvokeEntry(captured, c)
+		})
+		append(specs, spec)
+	}
+	ret specs
+}
+
+// --- Public C-ABI entry points exported by libmeh_script ---
+
+fn CNew() uint64
+{
+	st = getCAPIState()
+	eng = new CEngine
+	eng.stdlib = discoverDefaultStdlib()
+	st.mu.lock()
+	id = st.nextEngineId
+	st.nextEngineId += 1
+	st.engines[id] = eng
+	st.mu.unlock()
+	ret uint64(id)
+}
+
+fn CFree(engId:uint64)
+{
+	if engId == uint64(0)
+	{
+		ret
+	}
+	st = getCAPIState()
+	st.mu.lock()
+	delete(st.engines, int64(engId))
+	st.mu.unlock()
+}
+
+@unsafe
+fn CSetStdlib(engId:uint64, pathAddr:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil
+	{
+		ret 1
+	}
+	if pathAddr == uint64(0)
+	{
+		eng.stdlib = discoverDefaultStdlib()
+	}
+	else
+	{
+		eng.stdlib = strFromCstring(pathAddr)
+	}
+	ret 0
+}
+
+@unsafe
+fn CSetWorkdir(engId:uint64, dirAddr:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or dirAddr == uint64(0)
+	{
+		ret 1
+	}
+	eng.workdir = strFromCstring(dirAddr)
+	ret 0
+}
+
+@unsafe
+fn CSetArgs(engId:uint64, argvAddr:uint64, argc:int64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or argc < 0 or (argc > 0 and argvAddr == uint64(0))
+	{
+		ret 1
+	}
+	out = new([]string)
+	for i = 0; i < argc; i += 1
+	{
+		item = rawLoadPtr(argvAddr, i * 8)
+		if item == uint64(0)
+		{
+			ret 1
+		}
+		append(out, strFromCstring(item))
+	}
+	eng.args = out
+	ret 0
+}
+
+@unsafe
+fn CLoadPlugin(engId:uint64, pathAddr:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or pathAddr == uint64(0)
+	{
+		ret 1
+	}
+	err = scriptcore.LoadPlugin(strFromCstring(pathAddr))
+	if err != nil
+	{
+		eng.lastError = err.str()
+		ret 1
+	}
+	eng.lastError = ""
+	ret 0
+}
+
+@unsafe
+fn CLastError(engId:uint64) uint64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil
+	{
+		ret uint64(0)
+	}
+	ret cStrDataPtr(eng.lastError)
+}
+
+@unsafe
+fn CRegisterCFunc(engId:uint64, modAddr:uint64, nameAddr:uint64, paramsAddr:uint64, resultsAddr:uint64, trampoline:uint64, fnPtr:uint64, userdata:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or modAddr == uint64(0) or nameAddr == uint64(0) or trampoline == uint64(0) or fnPtr == uint64(0)
+	{
+		ret 1
+	}
+	mod = strFromCstring(modAddr)
+	name = strFromCstring(nameAddr)
+	if len(mod) == 0 or len(name) == 0
+	{
+		ret 1
+	}
+	params = "*"
+	if paramsAddr != uint64(0)
+	{
+		params = strFromCstring(paramsAddr)
+	}
+	results = "any"
+	if resultsAddr != uint64(0)
+	{
+		results = strFromCstring(resultsAddr)
+	}
+	entry = new CFuncEntry(mod, name, params, results, trampoline, fnPtr, userdata)
+	replaced = false
+	for i = 0; i < len(eng.cfuncs); i += 1
+	{
+		if eng.cfuncs[i].module == mod and eng.cfuncs[i].name == name
+		{
+			eng.cfuncs[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced
+	{
+		append(eng.cfuncs, entry)
+	}
+	ret 0
+}
+
+@unsafe
+fn CEval(engId:uint64, srcAddr:uint64, srcLen:int64, resultAddr:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or srcAddr == uint64(0) or srcLen < 0 or resultAddr == uint64(0)
+	{
+		ret 1
+	}
+	src = cStrFromPtrLen(srcAddr, srcLen)
+	stdlib = eng.stdlib
+	if len(stdlib) == 0
+	{
+		stdlib = discoverDefaultStdlib()
+	}
+	specs = buildHostSpecs(eng)
+	out, errText, status = scriptcore.RunSourceWithHostFns(src, "<eval>", eng.workdir, eng.sourceInputs, stdlib, "", fn (_:string, _:string, _:string) int64 { ret -1 }, eng.args, false, false, specs)
+	eng.lastError = errText
+	cStoreResult(resultAddr, out, errText, status, true)
+	ret 0
+}
+
+@unsafe
+fn CEvalFile(engId:uint64, pathAddr:uint64, resultAddr:uint64) int64
+{
+	eng = cEngineLookup(engId)
+	if eng == nil or pathAddr == uint64(0) or resultAddr == uint64(0)
+	{
+		ret 1
+	}
+	path = strFromCstring(pathAddr)
+	content, readErr = os.Readfile(path)
+	if readErr != nil
+	{
+		errText = "error: could not read '" + path + "': " + readErr.str()
+		eng.lastError = errText
+		cStoreResult(resultAddr, "", errText, 1, true)
+		ret 0
+	}
+	stdlib = eng.stdlib
+	if len(stdlib) == 0
+	{
+		stdlib = discoverDefaultStdlib()
+	}
+	baseDir = os.Dir(path)
+	if len(baseDir) == 0
+	{
+		baseDir = eng.workdir
+	}
+	specs = buildHostSpecs(eng)
+	out, errText, status = scriptcore.RunSourceWithHostFns(content, path, baseDir, eng.sourceInputs, stdlib, "", fn (_:string, _:string, _:string) int64 { ret -1 }, eng.args, false, false, specs)
+	eng.lastError = errText
+	cStoreResult(resultAddr, out, errText, status, true)
+	ret 0
+}
+
+// --- Callback context helpers (mehscript_ctx *) ---
+
+fn CCtxFn(ctxId:uint64) uint64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret uint64(0) }
+	ret frame.fnPtr
+}
+
+fn CCtxUserdata(ctxId:uint64) uint64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret uint64(0) }
+	ret frame.userdata
+}
+
+fn CCtxSetStatus(ctxId:uint64, status:int64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.status = status
+}
+
+fn CArgCount(ctxId:uint64) int64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret 0 }
+	ret len(frame.ctx.args)
+}
+
+@unsafe
+fn CArgStr(ctxId:uint64, idx:int64) uint64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret uint64(0) }
+	s = frame.ctx.Str(idx)
+	if frame.ctx.failed { ret uint64(0) }
+	append(frame.ownedStrings, s)
+	ret cStrDataPtr(s)
+}
+
+fn CArgInt(ctxId:uint64, idx:int64) int64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret 0 }
+	ret frame.ctx.Int(idx)
+}
+
+fn CArgFloat(ctxId:uint64, idx:int64) float64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret 0.0 }
+	ret frame.ctx.Float(idx)
+}
+
+fn CArgBool(ctxId:uint64, idx:int64) int64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret 0 }
+	if frame.ctx.Bool(idx) { ret 1 }
+	ret 0
+}
+
+@unsafe
+fn CArgBytes(ctxId:uint64, idx:int64, outLenAddr:uint64) uint64
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret uint64(0) }
+	b = frame.ctx.Bytes(idx)
+	if frame.ctx.failed
+	{
+		if outLenAddr != uint64(0) { rawStore64(outLenAddr, 0, uint64(0)) }
+		ret uint64(0)
+	}
+	if outLenAddr != uint64(0)
+	{
+		rawStore64(outLenAddr, 0, uint64(len(b)))
+	}
+	s = str(b, 0, len(b))
+	append(frame.ownedStrings, s)
+	ret cStrDataPtr(s)
+}
+
+fn CRetNil(ctxId:uint64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.Nil()
+	frame.hasRet = true
+}
+
+@unsafe
+fn CRetStr(ctxId:uint64, strAddr:uint64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	s = ""
+	if strAddr != uint64(0)
+	{
+		s = strFromCstring(strAddr)
+	}
+	frame.retVal = frame.ctx.RetStr(s)
+	frame.hasRet = true
+}
+
+@unsafe
+fn CRetStrLen(ctxId:uint64, strAddr:uint64, n:int64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.RetStr(cStrFromPtrLen(strAddr, n))
+	frame.hasRet = true
+}
+
+fn CRetInt(ctxId:uint64, v:int64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.RetInt(v)
+	frame.hasRet = true
+}
+
+fn CRetFloat(ctxId:uint64, v:float64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.RetFloat(v)
+	frame.hasRet = true
+}
+
+fn CRetBool(ctxId:uint64, v:int64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.RetBool(v != 0)
+	frame.hasRet = true
+}
+
+@unsafe
+fn CRetBytes(ctxId:uint64, dataAddr:uint64, n:int64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	frame.retVal = frame.ctx.RetBytes(cBytesFromPtr(dataAddr, n))
+	frame.hasRet = true
+}
+
+@unsafe
+fn CRetErr(ctxId:uint64, msgAddr:uint64)
+{
+	frame = cFrameLookup(ctxId)
+	if frame == nil { ret }
+	if msgAddr == uint64(0)
+	{
+		frame.errMsg = "host callback error"
+	}
+	else
+	{
+		frame.errMsg = strFromCstring(msgAddr)
+	}
+}
+
+// --- Legacy one-shot convenience wrappers over CNew + CEvalFile + CFree ---
+
+@unsafe
+fn CResultFree(resultAddr:uint64, withStatus:bool)
+{
+	if resultAddr == uint64(0)
+	{
+		ret
+	}
+	outOwner = rawLoadPtr(resultAddr, 16)
+	errOwner = rawLoadPtr(resultAddr, 24)
+	if outOwner != uint64(0)
+	{
+		strRelease(outOwner)
+	}
+	if errOwner != uint64(0)
+	{
+		strRelease(errOwner)
+	}
+	rawStorePtr(resultAddr, 0, uint64(0))
+	rawStorePtr(resultAddr, 8, uint64(0))
+	rawStorePtr(resultAddr, 16, uint64(0))
+	rawStorePtr(resultAddr, 24, uint64(0))
+	if withStatus
+	{
+		rawStore32(resultAddr, 32, int32(0))
+	}
+}
+
+@unsafe
+fn CRun(pathAddr:uint64, stdlibAddr:uint64, resultAddr:uint64) int64
+{
+	if pathAddr == uint64(0) or resultAddr == uint64(0)
+	{
+		ret 1
+	}
+	engId = CNew()
+	if stdlibAddr != uint64(0)
+	{
+		CSetStdlib(engId, stdlibAddr)
+	}
+	eng = cEngineLookup(engId)
+	path = strFromCstring(pathAddr)
+	content, readErr = os.Readfile(path)
+	if readErr != nil
+	{
+		cStoreResult(resultAddr, "", "error: could not read '" + path + "': " + readErr.str(), 1, false)
+		CFree(engId)
+		ret 0
+	}
+	stdlib = eng.stdlib
+	if len(stdlib) == 0
+	{
+		stdlib = discoverDefaultStdlib()
+	}
+	baseDir = os.Dir(path)
+	if len(baseDir) == 0
+	{
+		baseDir = "."
+	}
+	out, errText, status = scriptcore.RunSourceWithHostFns(content, path, baseDir, eng.sourceInputs, stdlib, "", fn (_:string, _:string, _:string) int64 { ret -1 }, eng.args, false, false, nil)
+	if len(errText) == 0 and status != 0
+	{
+		errText = "script exited with status " + status.str()
+	}
+	cStoreResult(resultAddr, out, errText, status, false)
+	CFree(engId)
+	ret 0
+}
+
+@unsafe
+fn CRunEx(pathAddr:uint64, optionsAddr:uint64, resultAddr:uint64) int64
+{
+	if pathAddr == uint64(0) or resultAddr == uint64(0)
+	{
+		ret 1
+	}
+	engId = CNew()
+	if optionsAddr != uint64(0)
+	{
+		stdlibAddr = rawLoadPtr(optionsAddr, 0)
+		argvAddr = rawLoadPtr(optionsAddr, 8)
+		argc = int64(rawLoad32(optionsAddr, 16))
+		if stdlibAddr != uint64(0)
+		{
+			CSetStdlib(engId, stdlibAddr)
+		}
+		if argc < 0 or (argc > 0 and argvAddr == uint64(0))
+		{
+			CFree(engId)
+			ret 1
+		}
+		if argc > 0
+		{
+			if CSetArgs(engId, argvAddr, argc) != 0
+			{
+				CFree(engId)
+				ret 1
+			}
+		}
+	}
+	rc = CEvalFile(engId, pathAddr, resultAddr)
+	CFree(engId)
+	ret rc
+}
