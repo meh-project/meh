@@ -81,6 +81,17 @@ if [ -d "$work/staged/meh/stdlib/runtime" ]; then
 	exit 1
 fi
 
+echo "package-smoke: verifying relocated shared-provider tools (ms, mehdoc)" >&2
+(
+	cd "$work"
+	ms_out=$("$work/staged/meh/bin/ms" -e 'println("ms-ok")')
+	if [ "$ms_out" != "ms-ok" ]; then
+		echo "error: unexpected relocated ms output: $ms_out" >&2
+		exit 1
+	fi
+	"$work/staged/meh/bin/mehdoc" --help >/dev/null
+)
+
 printf '@mod main\n@inc os\nfn main() { println("staged-ok:" + os.Pid().str()) }\n' > "$work/hello.meh"
 
 echo "package-smoke: compiling and running dynamic hello-world from relocated install" >&2

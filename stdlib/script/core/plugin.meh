@@ -1,6 +1,53 @@
 @mod scriptcore
+@inc os
 @inc runtime
 @inc strings
+
+// ScriptPluginABIVersion is the native script plugin ABI version expected by
+// LoadPlugin. Plugins export MehScriptExtABI / meh_script_ext_abi reporting
+// this value so incompatible builds are rejected before initialisation.
+const ScriptPluginABIVersion:int64 = 1
+
+class PluginLoaderState
+{
+	mu:mutex
+	loaded:map[string]bool
+	reportedABI:int64
+
+	fn init()
+	{
+		self.mu = new(mutex)
+		self.loaded = new(map[string]bool)
+		self.reportedABI = 0
+	}
+}
+
+mut pluginState:PluginLoaderState = nil
+
+@init
+fn initPluginLoader()
+{
+	if pluginState == nil
+	{
+		pluginState = new PluginLoaderState
+	}
+}
+
+fn getPluginState() PluginLoaderState
+{
+	if pluginState == nil
+	{
+		pluginState = new PluginLoaderState
+	}
+	ret pluginState
+}
+
+// ReportPluginABI is called by Meh script plugins from their MehScriptExtABI
+// entry point to report the ScriptPluginABIVersion they were compiled against.
+fn ReportPluginABI(version:int64)
+{
+	getPluginState().reportedABI = version
+}
 
 fn pluginBaseStem(path:string) string
 {
@@ -23,6 +70,20 @@ fn pluginBaseStem(path:string) string
 		base = strings.Substring(base, 3, len(base) - 3)
 	}
 	ret base
+}
+
+fn pluginABICandidates(path:string) []string
+{
+	out = ["meh_script_ext_abi", "MehScriptExtABI"]
+	stem = pluginBaseStem(path)
+	if len(stem) > 0
+	{
+		append(out, stem + ".MehScriptExtABI")
+		append(out, stem + ".meh_script_ext_abi")
+		append(out, stem + "_MehScriptExtABI")
+		append(out, stem + "_meh_script_ext_abi")
+	}
+	ret out
 }
 
 fn pluginInitCandidates(path:string) []string
@@ -71,24 +132,90 @@ fn pluginBytesPtr(buf:[]byte) uint64
 }
 
 @unsafe
+fn pluginInvokeABI(sym:uint64) int64
+{
+	st = getPluginState()
+	st.reportedABI = 0
+	out = bytes(8)
+	ptr = pluginBytesPtr(out)
+	rawCallFn(sym, ptr)
+	if st.reportedABI != 0
+	{
+		ret st.reportedABI
+	}
+	if ptr != uint64(0)
+	{
+		ret int64(rawLoad64(ptr, 0))
+	}
+	ret 0
+}
+
+@unsafe
 fn pluginInvokeInit(sym:uint64)
 {
 	rawCallFn(sym, uint64(0))
 }
 
-// LoadPlugin dynamically loads a native shared library (.dylib/.so/.dll) and
-// invokes its script extension initialiser (meh_script_ext_init,
-// MehScriptExtInit, or <name>_MehScriptExtInit).
+fn pluginCanonicalKey(path:string) string
+{
+	abs, err = os.AbsPath(path)
+	if err == nil and len(abs) > 0
+	{
+		ret abs
+	}
+	ret path
+}
+
+// LoadPlugin dynamically loads a native shared library (.dylib/.so/.dll),
+// verifies its ABI version (MehScriptExtABI / meh_script_ext_abi), and invokes
+// its script extension initialiser (MehScriptExtInit / meh_script_ext_init).
+// Loading the same plugin path more than once is a no-op.
 fn LoadPlugin(path:string) error
 {
 	if len(path) == 0
 	{
 		ret error("plugin path cannot be empty")
 	}
-	handle, openErr = pluginOpen(path)
+	key = pluginCanonicalKey(path)
+	st = getPluginState()
+	st.mu.lock()
+	if st.loaded[key]
+	{
+		st.mu.unlock()
+		ret nil
+	}
+	openPath = path
+	if os.Exists(key)
+	{
+		openPath = key
+	}
+	handle, openErr = pluginOpen(openPath)
 	if openErr != nil
 	{
+		st.mu.unlock()
 		ret openErr
+	}
+	abiSym = uint64(0)
+	for candidate = pluginABICandidates(path)
+	{
+		abiSym = pluginSym(handle, candidate)
+		if abiSym != uint64(0)
+		{
+			break
+		}
+	}
+	if abiSym == uint64(0)
+	{
+		pluginClose(handle)
+		st.mu.unlock()
+		ret error("plugin '" + path + "' does not export MehScriptExtABI or meh_script_ext_abi")
+	}
+	gotABI = pluginInvokeABI(abiSym)
+	if gotABI != ScriptPluginABIVersion
+	{
+		pluginClose(handle)
+		st.mu.unlock()
+		ret error("plugin '" + path + "' ABI version mismatch: got " + gotABI.str() + ", expected " + ScriptPluginABIVersion.str())
 	}
 	for candidate = pluginInitCandidates(path)
 	{
@@ -100,8 +227,12 @@ fn LoadPlugin(path:string) error
 				RegisterDefaultFacadeModule(dep)
 			}
 			pluginInvokeInit(sym)
+			st.loaded[key] = true
+			st.mu.unlock()
 			ret nil
 		}
 	}
+	pluginClose(handle)
+	st.mu.unlock()
 	ret error("plugin '" + path + "' does not export MehScriptExtInit or meh_script_ext_init")
 }
