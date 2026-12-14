@@ -89,6 +89,12 @@ echo "package-smoke: verifying relocated shared-provider tools (ms, mehdoc)" >&2
 		echo "error: unexpected relocated ms output: $ms_out" >&2
 		exit 1
 	fi
+	printf '@mod main\nfn fib(n:int64) int64 { if n < 2 { ret n } ret fib(n - 1) + fib(n - 2) }\nfn main() { println(fib(10)) }\n' > "$work/ms-jit.meh"
+	ms_jit_out=$("$work/staged/meh/bin/ms" "$work/ms-jit.meh")
+	if [ "$ms_jit_out" != "55" ]; then
+		echo "error: unexpected relocated ms JIT output: $ms_jit_out" >&2
+		exit 1
+	fi
 	"$work/staged/meh/bin/mehdoc" --help >/dev/null
 )
 
