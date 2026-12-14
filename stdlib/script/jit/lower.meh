@@ -1,0 +1,1040 @@
+@mod scriptjit
+@inc check
+@inc syntax
+@inc strings
+
+const maxIRInsts:int64 = 4096
+const maxIRSlots:int64 = 256
+
+class JLocal
+{
+	slot:int64
+	typ:JSlotType
+
+	fn init(slot:int64, typ:JSlotType)
+	{
+		self.slot = slot
+		self.typ = typ
+	}
+}
+
+class IRLowerer
+{
+	analyser:check.Analyzer
+	fnKey:string
+	fnShortName:string
+	sig:check.FnSig
+	ir:IRFunc
+	scopes:[]map[string]JLocal
+	breakLabels:[]int64
+	continueLabels:[]int64
+	failed:bool
+
+	fn init(a:check.Analyzer, key:string, sig:check.FnSig)
+	{
+		self.analyser = a
+		self.fnKey = key
+		self.fnShortName = key
+		dot = strings.LastIndexByte(key, byte('.'))
+		if dot >= 0
+		{
+			self.fnShortName = strings.Substring(key, dot + 1, len(key) - dot - 1)
+		}
+		self.sig = sig
+		self.ir = new IRFunc(key)
+		self.scopes = new([]map[string]JLocal)
+		self.breakLabels = new([]int64)
+		self.continueLabels = new([]int64)
+	}
+
+	fn pushScope()
+	{
+		append(self.scopes, new(map[string]JLocal))
+	}
+
+	fn popScope()
+	{
+		if len(self.scopes) > 0
+		{
+			self.scopes = self.scopes[0:len(self.scopes) - 1]
+		}
+	}
+
+	fn lookupLocal(name:string) JLocal
+	{
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			loc, ok = self.scopes[i][name]
+			if ok
+			{
+				ret loc
+			}
+		}
+		ret nil
+	}
+
+	fn defineLocal(name:string, typ:JSlotType) JLocal
+	{
+		if self.ir.slotCount >= maxIRSlots
+		{
+			self.failed = true
+			ret nil
+		}
+		slot = self.ir.allocSlot()
+		loc = new JLocal(slot, typ)
+		self.scopes[len(self.scopes) - 1][name] = loc
+		ret loc
+	}
+
+	fn tempSlot() int64
+	{
+		if self.ir.slotCount >= maxIRSlots
+		{
+			self.failed = true
+			ret 0
+		}
+		ret self.ir.allocSlot()
+	}
+
+	fn checkBudget() bool
+	{
+		if self.failed or len(self.ir.insts) > maxIRInsts or self.ir.slotCount > maxIRSlots
+		{
+			self.failed = true
+			ret false
+		}
+		ret true
+	}
+
+	fn lowerFunction(fnNode:syntax.Node) IRFunc
+	{
+		if self.sig == nil or fnNode == nil
+		{
+			ret nil
+		}
+		if len(self.sig.params) != len(fnNode.extra) or len(self.sig.params) > 16 or len(self.sig.results) > 8
+		{
+			ret nil
+		}
+		// Reject variadic functions.
+		if len(fnNode.extra) > 0
+		{
+			lastParam = fnNode.extra[len(fnNode.extra) - 1]
+			if len(lastParam.parts) > 0 and strings.HasPrefix(lastParam.parts[0].text, "...")
+			{
+				ret nil
+			}
+		}
+		self.pushScope()
+		for i = 0; i < len(self.sig.params); i += 1
+		{
+			jt = jitTypeFromSType(self.sig.params[i])
+			if jt == nil
+			{
+				ret nil
+			}
+			append(self.ir.paramTypes, jt)
+			_ = self.defineLocal(fnNode.extra[i].text, jt)
+		}
+		for i = 0; i < len(self.sig.results); i += 1
+		{
+			jt = jitTypeFromSType(self.sig.results[i])
+			if jt == nil
+			{
+				ret nil
+			}
+			append(self.ir.resultTypes, jt)
+		}
+		self.lowerStatements(fnNode.tail)
+		self.popScope()
+		if !self.checkBudget()
+		{
+			ret nil
+		}
+		// Ensure void functions always end with an explicit Ret.
+		if len(self.ir.resultTypes) == 0
+		{
+			r = new IRInst(JOp.Ret)
+			r.args = new([]int64)
+			self.ir.emit(r)
+		}
+		ret self.ir
+	}
+
+	fn lowerStatements(stmts:[]syntax.Node)
+	{
+		for stmt = stmts
+		{
+			if !self.checkBudget()
+			{
+				ret
+			}
+			self.lowerStatement(stmt)
+		}
+	}
+
+	fn lowerStatement(n:syntax.Node)
+	{
+		if !self.checkBudget()
+		{
+			ret
+		}
+		if n.kind == syntax.N.Block
+		{
+			self.pushScope()
+			self.lowerStatements(n.parts)
+			self.popScope()
+			ret
+		}
+		if n.kind == syntax.N.VarDecl
+		{
+			self.lowerVarDecl(n)
+			ret
+		}
+		if n.kind == syntax.N.Assign or n.kind == syntax.N.Compound
+		{
+			self.lowerAssign(n)
+			ret
+		}
+		if n.kind == syntax.N.MultiAssign
+		{
+			self.lowerMultiAssign(n)
+			ret
+		}
+		if n.kind == syntax.N.If
+		{
+			self.lowerIf(n)
+			ret
+		}
+		if n.kind == syntax.N.For
+		{
+			self.lowerFor(n)
+			ret
+		}
+		if n.kind == syntax.N.Break
+		{
+			if len(self.breakLabels) == 0
+			{
+				self.failed = true
+				ret
+			}
+			self.ir.emitJump(self.breakLabels[len(self.breakLabels) - 1])
+			ret
+		}
+		if n.kind == syntax.N.Continue
+		{
+			if len(self.continueLabels) == 0
+			{
+				self.failed = true
+				ret
+			}
+			self.ir.emitJump(self.continueLabels[len(self.continueLabels) - 1])
+			ret
+		}
+		if n.kind == syntax.N.Return
+		{
+			self.lowerReturn(n)
+			ret
+		}
+		if n.kind == syntax.N.ExprStmt
+		{
+			if len(n.parts) == 1
+			{
+				_, _ = self.lowerExpr(n.parts[0])
+			}
+			ret
+		}
+		// Any other statement kind (Defer, MatchStmt, Select, Send, etc.)
+		// is ineligible in v1.
+		self.failed = true
+	}
+
+	fn lowerVarDecl(n:syntax.Node)
+	{
+		declType:JSlotType = nil
+		if len(n.extra) > 0 and len(n.extra[0].text) > 0
+		{
+			st = self.analyser.storedTypeFromName(n.extra[0].text)
+			declType = jitTypeFromSType(st)
+			if declType == nil
+			{
+				self.failed = true
+				ret
+			}
+		}
+		if len(n.parts) > 0
+		{
+			valSlot, valType = self.lowerExpr(n.parts[0])
+			if self.failed or valType == nil
+			{
+				self.failed = true
+				ret
+			}
+			targetType = declType
+			if targetType == nil
+			{
+				targetType = valType
+			}
+			if n.text == "_"
+			{
+				ret
+			}
+			loc = self.lookupLocal(n.text)
+			// Reassignment to existing local in same/outer scope vs new local
+			// mirrors Meh's `x = expr` syntax.
+			if loc != nil and len(n.extra) == 0
+			{
+				converted = self.convertSlot(valSlot, valType, loc.typ)
+				self.ir.emitMove(loc.slot, converted)
+				ret
+			}
+			loc = self.defineLocal(n.text, targetType)
+			if loc == nil
+			{
+				ret
+			}
+			converted = self.convertSlot(valSlot, valType, targetType)
+			self.ir.emitMove(loc.slot, converted)
+			ret
+		}
+		if declType == nil
+		{
+			self.failed = true
+			ret
+		}
+		loc = self.defineLocal(n.text, declType)
+		if loc == nil
+		{
+			ret
+		}
+		if declType.kind == JType.Float
+		{
+			self.ir.emitConstFloat(loc.slot, uint64(0))
+		}
+		else
+		{
+			self.ir.emitConstInt(loc.slot, 0)
+		}
+	}
+
+	fn lowerAssign(n:syntax.Node)
+	{
+		if len(n.parts) != 2 or n.parts[0].kind != syntax.N.Name
+		{
+			self.failed = true
+			ret
+		}
+		name = n.parts[0].text
+		if name == "_"
+		{
+			if n.kind == syntax.N.Compound
+			{
+				self.failed = true
+				ret
+			}
+			_, _ = self.lowerExpr(n.parts[1])
+			ret
+		}
+		loc = self.lookupLocal(name)
+		if loc == nil
+		{
+			self.failed = true
+			ret
+		}
+		rhsSlot, rhsType = self.lowerExpr(n.parts[1])
+		if self.failed or rhsType == nil
+		{
+			self.failed = true
+			ret
+		}
+		if n.kind == syntax.N.Compound
+		{
+			op = strings.TrimSuffix(n.text, "=")
+			resSlot, resType = self.emitBinaryOp(op, loc.slot, loc.typ, rhsSlot, rhsType)
+			if self.failed or resType == nil
+			{
+				self.failed = true
+				ret
+			}
+			converted = self.convertSlot(resSlot, resType, loc.typ)
+			self.ir.emitMove(loc.slot, converted)
+			ret
+		}
+		converted = self.convertSlot(rhsSlot, rhsType, loc.typ)
+		self.ir.emitMove(loc.slot, converted)
+	}
+
+	fn lowerMultiAssign(n:syntax.Node)
+	{
+		// Only support multi-return self-calls (`a, b = selfFn(...)`) in v1.
+		if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Call or !self.isSelfCall(n.parts[0])
+		{
+			self.failed = true
+			ret
+		}
+		if len(n.extra) != len(self.ir.resultTypes)
+		{
+			self.failed = true
+			ret
+		}
+		callDsts = self.emitSelfCall(n.parts[0])
+		if self.failed or callDsts == nil
+		{
+			self.failed = true
+			ret
+		}
+		for i = 0; i < len(n.extra); i += 1
+		{
+			target = n.extra[i]
+			if target.kind != syntax.N.Name
+			{
+				self.failed = true
+				ret
+			}
+			if target.text == "_"
+			{
+				continue
+			}
+			loc = self.lookupLocal(target.text)
+			if loc == nil
+			{
+				loc = self.defineLocal(target.text, self.ir.resultTypes[i])
+				if loc == nil
+				{
+					ret
+				}
+			}
+			converted = self.convertSlot(callDsts[i], self.ir.resultTypes[i], loc.typ)
+			self.ir.emitMove(loc.slot, converted)
+		}
+	}
+
+	fn lowerIf(n:syntax.Node)
+	{
+		if len(n.parts) != 1
+		{
+			self.failed = true
+			ret
+		}
+		condSlot, condType = self.lowerExpr(n.parts[0])
+		if self.failed or condType == nil or condType.kind != JType.Bool
+		{
+			self.failed = true
+			ret
+		}
+		elseLabel = self.ir.newLabel()
+		endLabel = self.ir.newLabel()
+		if len(n.more) > 0
+		{
+			self.ir.emitBranchZero(condSlot, elseLabel)
+		}
+		else
+		{
+			self.ir.emitBranchZero(condSlot, endLabel)
+		}
+		self.pushScope()
+		self.lowerStatements(n.extra)
+		self.popScope()
+		if len(n.more) > 0
+		{
+			self.ir.emitJump(endLabel)
+			self.ir.emitLabel(elseLabel)
+			self.pushScope()
+			self.lowerStatements(n.more)
+			self.popScope()
+		}
+		self.ir.emitLabel(endLabel)
+	}
+
+	fn lowerFor(n:syntax.Node)
+	{
+		// Reject range-over-collection loops (`for x = coll`).
+		if len(n.parts) == 1 and len(n.extra) == 0 and len(n.more) == 0 and (n.parts[0].kind == syntax.N.VarDecl or n.parts[0].kind == syntax.N.MultiAssign)
+		{
+			self.failed = true
+			ret
+		}
+		self.ir.hasLoopOrRecursion = true
+		self.pushScope()
+
+		// Inclusive range loop: `for i = start:end` (n.flag == true).
+		if n.flag and len(n.parts) == 1 and len(n.extra) == 1 and n.parts[0].kind == syntax.N.VarDecl
+		{
+			self.lowerVarDecl(n.parts[0])
+			if self.failed
+			{
+				self.popScope()
+				ret
+			}
+			idxLoc = self.lookupLocal(n.parts[0].text)
+			if idxLoc == nil or idxLoc.typ.kind != JType.Int
+			{
+				self.failed = true
+				self.popScope()
+				ret
+			}
+			endSlot, endType = self.lowerExpr(n.extra[0])
+			if self.failed or endType == nil or endType.kind != JType.Int
+			{
+				self.failed = true
+				self.popScope()
+				ret
+			}
+			condLabel = self.ir.newLabel()
+			contLabel = self.ir.newLabel()
+			exitLabel = self.ir.newLabel()
+			oneSlot = self.tempSlot()
+			self.ir.emitConstInt(oneSlot, 1)
+
+			self.ir.emitLabel(condLabel)
+			cmpSlot = self.tempSlot()
+			self.ir.emitBinary(JOp.SCmpLe, cmpSlot, idxLoc.slot, endSlot)
+			self.ir.emitBranchZero(cmpSlot, exitLabel)
+
+			append(self.breakLabels, exitLabel)
+			append(self.continueLabels, contLabel)
+			self.pushScope()
+			self.lowerStatements(n.tail)
+			self.popScope()
+			self.breakLabels = self.breakLabels[0:len(self.breakLabels) - 1]
+			self.continueLabels = self.continueLabels[0:len(self.continueLabels) - 1]
+
+			self.ir.emitLabel(contLabel)
+			self.ir.emit(new IRInst(JOp.PollCancel))
+			doneSlot = self.tempSlot()
+			self.ir.emitBinary(JOp.CmpEq, doneSlot, idxLoc.slot, endSlot)
+			self.ir.emitBranchNonZero(doneSlot, exitLabel)
+			self.ir.emitBinary(JOp.IntAdd, idxLoc.slot, idxLoc.slot, oneSlot)
+			self.ir.emitJump(condLabel)
+			self.ir.emitLabel(exitLabel)
+			self.popScope()
+			ret
+		}
+
+		// Standard `for [init]; [cond]; [post] { body }`.
+		if len(n.parts) > 0
+		{
+			self.lowerStatement(n.parts[0])
+			if self.failed
+			{
+				self.popScope()
+				ret
+			}
+		}
+		condLabel = self.ir.newLabel()
+		contLabel = self.ir.newLabel()
+		exitLabel = self.ir.newLabel()
+
+		self.ir.emitLabel(condLabel)
+		if len(n.extra) > 0
+		{
+			condSlot, condType = self.lowerExpr(n.extra[0])
+			if self.failed or condType == nil or condType.kind != JType.Bool
+			{
+				self.failed = true
+				self.popScope()
+				ret
+			}
+			self.ir.emitBranchZero(condSlot, exitLabel)
+		}
+
+		append(self.breakLabels, exitLabel)
+		append(self.continueLabels, contLabel)
+		self.pushScope()
+		self.lowerStatements(n.tail)
+		self.popScope()
+		self.breakLabels = self.breakLabels[0:len(self.breakLabels) - 1]
+		self.continueLabels = self.continueLabels[0:len(self.continueLabels) - 1]
+
+		self.ir.emitLabel(contLabel)
+		self.ir.emit(new IRInst(JOp.PollCancel))
+		if len(n.more) > 0
+		{
+			self.lowerStatement(n.more[0])
+		}
+		self.ir.emitJump(condLabel)
+		self.ir.emitLabel(exitLabel)
+		self.popScope()
+	}
+
+	fn lowerReturn(n:syntax.Node)
+	{
+		if len(n.parts) != len(self.ir.resultTypes)
+		{
+			self.failed = true
+			ret
+		}
+		r = new IRInst(JOp.Ret)
+		r.args = new([]int64)
+		for i = 0; i < len(n.parts); i += 1
+		{
+			slot, typ = self.lowerExpr(n.parts[i])
+			if self.failed or typ == nil
+			{
+				self.failed = true
+				ret
+			}
+			converted = self.convertSlot(slot, typ, self.ir.resultTypes[i])
+			append(r.args, converted)
+		}
+		self.ir.emit(r)
+	}
+
+	fn isSelfCall(n:syntax.Node) bool
+	{
+		ret n.text == self.fnShortName or n.text == self.fnKey
+	}
+
+	fn emitSelfCall(n:syntax.Node) []int64
+	{
+		if len(n.parts) != len(self.ir.paramTypes)
+		{
+			self.failed = true
+			ret nil
+		}
+		self.ir.hasLoopOrRecursion = true
+		argSlots = new([]int64)
+		for i = 0; i < len(n.parts); i += 1
+		{
+			s, t = self.lowerExpr(n.parts[i])
+			if self.failed or t == nil
+			{
+				self.failed = true
+				ret nil
+			}
+			converted = self.convertSlot(s, t, self.ir.paramTypes[i])
+			append(argSlots, converted)
+		}
+		dstSlots = new([]int64)
+		for i = 0; i < len(self.ir.resultTypes); i += 1
+		{
+			append(dstSlots, self.tempSlot())
+		}
+		inst = new IRInst(JOp.CallSelf)
+		inst.args = argSlots
+		inst.dsts = dstSlots
+		self.ir.emit(inst)
+		ret dstSlots
+	}
+
+	fn lowerExpr(n:syntax.Node) int64, JSlotType
+	{
+		if !self.checkBudget()
+		{
+			ret 0, nil
+		}
+		if n.kind == syntax.N.Group and len(n.parts) == 1
+		{
+			ret self.lowerExpr(n.parts[0])
+		}
+		if n.kind == syntax.N.IntLit
+		{
+			dst = self.tempSlot()
+			self.ir.emitConstInt(dst, n.value)
+			ret dst, new JSlotType(JType.Int, 64)
+		}
+		if n.kind == syntax.N.FloatLit
+		{
+			dst = self.tempSlot()
+			self.ir.emitConstFloat(dst, float64ToBits(n.fvalue))
+			ret dst, new JSlotType(JType.Float, 64)
+		}
+		if n.kind == syntax.N.BoolLit
+		{
+			dst = self.tempSlot()
+			v = int64(0)
+			if n.value != 0
+			{
+				v = 1
+			}
+			self.ir.emitConstInt(dst, v)
+			ret dst, new JSlotType(JType.Bool, 8)
+		}
+		if n.kind == syntax.N.RuneLit
+		{
+			dst = self.tempSlot()
+			self.ir.emitConstInt(dst, check.DecodeRuneLiteral(n.text))
+			ret dst, new JSlotType(JType.Int, 32)
+		}
+		if n.kind == syntax.N.Name
+		{
+			loc = self.lookupLocal(n.text)
+			if loc != nil
+			{
+				ret loc.slot, loc.typ
+			}
+			// Any non-local name (globals, module constants, functions) falls
+			// back to the interpreter in v1.
+			self.failed = true
+			ret 0, nil
+		}
+		if n.kind == syntax.N.Unary and len(n.parts) == 1
+		{
+			aSlot, aType = self.lowerExpr(n.parts[0])
+			if self.failed or aType == nil
+			{
+				self.failed = true
+				ret 0, nil
+			}
+			dst = self.tempSlot()
+			if n.text == "-"
+			{
+				if aType.kind == JType.Float
+				{
+					self.ir.emitUnary(JOp.FloatNeg, dst, aSlot)
+					ret dst, aType
+				}
+				if aType.kind == JType.Int or aType.kind == JType.UInt
+				{
+					self.ir.emitUnary(JOp.IntNeg, dst, aSlot)
+					ret self.truncateIfNarrow(dst, aType), aType
+				}
+			}
+			if n.text == "!" and aType.kind == JType.Bool
+			{
+				self.ir.emitUnary(JOp.BoolNot, dst, aSlot)
+				ret dst, aType
+			}
+			if n.text == "~" and (aType.kind == JType.Int or aType.kind == JType.UInt)
+			{
+				self.ir.emitUnary(JOp.BitNot, dst, aSlot)
+				ret self.truncateIfNarrow(dst, aType), aType
+			}
+			self.failed = true
+			ret 0, nil
+		}
+		if n.kind == syntax.N.Binary and len(n.parts) == 2
+		{
+			if n.text == "and" or n.text == "or"
+			{
+				ret self.lowerShortCircuit(n)
+			}
+			lSlot, lType = self.lowerExpr(n.parts[0])
+			if self.failed or lType == nil
+			{
+				self.failed = true
+				ret 0, nil
+			}
+			rSlot, rType = self.lowerExpr(n.parts[1])
+			if self.failed or rType == nil
+			{
+				self.failed = true
+				ret 0, nil
+			}
+			ret self.emitBinaryOp(n.text, lSlot, lType, rSlot, rType)
+		}
+		if n.kind == syntax.N.Call
+		{
+			conv = check.NumericConversionType(n.text)
+			if conv.kind != check.TK.Invalid and len(n.parts) == 1
+			{
+				targetType = jitTypeFromSType(conv)
+				if targetType == nil
+				{
+					self.failed = true
+					ret 0, nil
+				}
+				srcSlot, srcType = self.lowerExpr(n.parts[0])
+				if self.failed or srcType == nil
+				{
+					self.failed = true
+					ret 0, nil
+				}
+				ret self.convertSlot(srcSlot, srcType, targetType), targetType
+			}
+			if self.isSelfCall(n)
+			{
+				dsts = self.emitSelfCall(n)
+				if self.failed or dsts == nil
+				{
+					self.failed = true
+					ret 0, nil
+				}
+				if len(dsts) == 0
+				{
+					ret 0, new JSlotType(JType.Int, 64)
+				}
+				if len(dsts) == 1
+				{
+					ret dsts[0], self.ir.resultTypes[0]
+				}
+			}
+			self.failed = true
+			ret 0, nil
+		}
+		self.failed = true
+		ret 0, nil
+	}
+
+	fn lowerShortCircuit(n:syntax.Node) int64, JSlotType
+	{
+		dst = self.tempSlot()
+		endLabel = self.ir.newLabel()
+		lSlot, lType = self.lowerExpr(n.parts[0])
+		if self.failed or lType == nil or lType.kind != JType.Bool
+		{
+			self.failed = true
+			ret 0, nil
+		}
+		self.ir.emitMove(dst, lSlot)
+		if n.text == "and"
+		{
+			self.ir.emitBranchZero(dst, endLabel)
+		}
+		else
+		{
+			self.ir.emitBranchNonZero(dst, endLabel)
+		}
+		rSlot, rType = self.lowerExpr(n.parts[1])
+		if self.failed or rType == nil or rType.kind != JType.Bool
+		{
+			self.failed = true
+			ret 0, nil
+		}
+		self.ir.emitMove(dst, rSlot)
+		self.ir.emitLabel(endLabel)
+		ret dst, new JSlotType(JType.Bool, 8)
+	}
+
+	fn emitBinaryOp(op:string, lSlot:int64, lType:JSlotType, rSlot:int64, rType:JSlotType) int64, JSlotType
+	{
+		// Shift operations keep the left operand's signedness/width.
+		if op == "<<" or op == ">>"
+		{
+			if (lType.kind != JType.Int and lType.kind != JType.UInt) or (rType.kind != JType.Int and rType.kind != JType.UInt)
+			{
+				self.failed = true
+				ret 0, nil
+			}
+			dst = self.tempSlot()
+			if op == "<<"
+			{
+				self.ir.emitBinary(JOp.Shl, dst, lSlot, rSlot)
+			}
+			else if lType.kind == JType.UInt
+			{
+				self.ir.emitBinary(JOp.UShr, dst, lSlot, rSlot)
+			}
+			else
+			{
+				self.ir.emitBinary(JOp.SShr, dst, lSlot, rSlot)
+			}
+			ret self.truncateIfNarrow(dst, lType), lType
+		}
+
+		// Promote mixed int/float or int/uint operands to a common type.
+		common = lType
+		if lType.kind == JType.Float or rType.kind == JType.Float
+		{
+			common = new JSlotType(JType.Float, 64)
+		}
+		else if lType.kind == JType.UInt or rType.kind == JType.UInt
+		{
+			w = lType.width
+			if rType.width > w
+			{
+				w = rType.width
+			}
+			common = new JSlotType(JType.UInt, w)
+		}
+		else if lType.kind == JType.Int and rType.kind == JType.Int
+		{
+			w = lType.width
+			if rType.width > w
+			{
+				w = rType.width
+			}
+			common = new JSlotType(JType.Int, w)
+		}
+
+		ls = self.convertSlot(lSlot, lType, common)
+		rs = self.convertSlot(rSlot, rType, common)
+		dst = self.tempSlot()
+
+		// Comparisons
+		if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+		{
+			if common.kind == JType.Float
+			{
+				jop = JOp.FCmpEq
+				match op
+				{
+					case "==": jop = JOp.FCmpEq
+					case "!=": jop = JOp.FCmpNe
+					case "<": jop = JOp.FCmpLt
+					case "<=": jop = JOp.FCmpLe
+					case ">": jop = JOp.FCmpGt
+					case ">=": jop = JOp.FCmpGe
+				}
+				self.ir.emitBinary(jop, dst, ls, rs)
+				ret dst, new JSlotType(JType.Bool, 8)
+			}
+			jop = JOp.CmpEq
+			if op == "=="
+			{
+				jop = JOp.CmpEq
+			}
+			else if op == "!="
+			{
+				jop = JOp.CmpNe
+			}
+			else if common.kind == JType.UInt
+			{
+				match op
+				{
+					case "<": jop = JOp.UCmpLt
+					case "<=": jop = JOp.UCmpLe
+					case ">": jop = JOp.UCmpGt
+					case ">=": jop = JOp.UCmpGe
+				}
+			}
+			else
+			{
+				match op
+				{
+					case "<": jop = JOp.SCmpLt
+					case "<=": jop = JOp.SCmpLe
+					case ">": jop = JOp.SCmpGt
+					case ">=": jop = JOp.SCmpGe
+				}
+			}
+			self.ir.emitBinary(jop, dst, ls, rs)
+			ret dst, new JSlotType(JType.Bool, 8)
+		}
+
+		// Floating-point arithmetic
+		if common.kind == JType.Float
+		{
+			match op
+			{
+				case "+": self.ir.emitBinary(JOp.FloatAdd, dst, ls, rs)
+				case "-": self.ir.emitBinary(JOp.FloatSub, dst, ls, rs)
+				case "*": self.ir.emitBinary(JOp.FloatMul, dst, ls, rs)
+				case "/": self.ir.emitBinary(JOp.FloatDiv, dst, ls, rs)
+				default:
+				{
+					self.failed = true
+					ret 0, nil
+				}
+			}
+			ret dst, common
+		}
+
+		// Integer & bitwise arithmetic
+		if common.kind != JType.Int and common.kind != JType.UInt
+		{
+			self.failed = true
+			ret 0, nil
+		}
+		match op
+		{
+			case "+": self.ir.emitBinary(JOp.IntAdd, dst, ls, rs)
+			case "-": self.ir.emitBinary(JOp.IntSub, dst, ls, rs)
+			case "*": self.ir.emitBinary(JOp.IntMul, dst, ls, rs)
+			case "/":
+			{
+				if common.kind == JType.UInt
+				{
+					self.ir.emitBinary(JOp.UDiv, dst, ls, rs)
+				}
+				else
+				{
+					self.ir.emitBinary(JOp.SDiv, dst, ls, rs)
+				}
+			}
+			case "%":
+			{
+				if common.kind == JType.UInt
+				{
+					self.ir.emitBinary(JOp.UMod, dst, ls, rs)
+				}
+				else
+				{
+					self.ir.emitBinary(JOp.SMod, dst, ls, rs)
+				}
+			}
+			case "&": self.ir.emitBinary(JOp.BitAnd, dst, ls, rs)
+			case "|": self.ir.emitBinary(JOp.BitOr, dst, ls, rs)
+			case "^": self.ir.emitBinary(JOp.BitXor, dst, ls, rs)
+			default:
+			{
+				self.failed = true
+				ret 0, nil
+			}
+		}
+		ret self.truncateIfNarrow(dst, common), common
+	}
+
+	fn truncateIfNarrow(slot:int64, typ:JSlotType) int64
+	{
+		if typ.width >= 64 or typ.kind == JType.Float or typ.kind == JType.Bool
+		{
+			ret slot
+		}
+		dst = self.tempSlot()
+		inst = new IRInst(JOp.TruncS)
+		if typ.kind == JType.UInt
+		{
+			inst.op = JOp.TruncU
+		}
+		inst.dst = dst
+		inst.a = slot
+		inst.imm = typ.width
+		self.ir.emit(inst)
+		ret dst
+	}
+
+	fn convertSlot(src:int64, from:JSlotType, to:JSlotType) int64
+	{
+		if from.kind == to.kind and from.width == to.width
+		{
+			ret src
+		}
+		if to.kind == JType.Float
+		{
+			if from.kind == JType.Float
+			{
+				ret src
+			}
+			dst = self.tempSlot()
+			if from.kind == JType.UInt
+			{
+				self.ir.emitUnary(JOp.UIntToFloat, dst, src)
+			}
+			else
+			{
+				self.ir.emitUnary(JOp.IntToFloat, dst, src)
+			}
+			ret dst
+		}
+		if from.kind == JType.Float
+		{
+			dst = self.tempSlot()
+			if to.kind == JType.UInt
+			{
+				self.ir.emitUnary(JOp.FloatToUInt, dst, src)
+			}
+			else
+			{
+				self.ir.emitUnary(JOp.FloatToInt, dst, src)
+			}
+			ret self.truncateIfNarrow(dst, to)
+		}
+		if to.kind == JType.Bool
+		{
+			ret src
+		}
+		ret self.truncateIfNarrow(src, to)
+	}
+}
+
+fn lowerFunctionToIR(a:check.Analyzer, key:string, fnNode:syntax.Node) IRFunc
+{
+	sig, ok = a.functions[key]
+	if !ok or sig == nil
+	{
+		ret nil
+	}
+	low = new IRLowerer(a, key, sig)
+	ret low.lowerFunction(fnNode)
+}

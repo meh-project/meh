@@ -1,0 +1,286 @@
+@mod scriptjit
+@inc check
+@inc os
+@inc script/core
+@inc syntax
+
+const jitExtKey:string = "script.jit.state"
+const jitCompileThreshold:int64 = 16
+
+class CompiledFunc
+{
+	entry:uint64
+	paramTypes:[]JSlotType
+	resultTypes:[]JSlotType
+	frameWords:int64
+	invocations:int64
+
+	fn init(entry:uint64, ir:IRFunc)
+	{
+		self.entry = entry
+		self.paramTypes = ir.paramTypes
+		self.resultTypes = ir.resultTypes
+		self.frameWords = 2 + len(ir.paramTypes) + len(ir.resultTypes)
+	}
+}
+
+class JITState
+{
+	alloc:CodeAllocator
+	compiled:map[string]CompiledFunc
+	ineligible:map[string]bool
+	callCounts:map[string]int64
+	frameBuf:[]uint64
+	compiledCount:int64
+	jitHits:int64
+
+	fn init()
+	{
+		self.alloc = new CodeAllocator
+		self.compiled = new(map[string]CompiledFunc)
+		self.ineligible = new(map[string]bool)
+		self.callCounts = new(map[string]int64)
+		self.frameBuf = new([]uint64)
+		for i = 0; i < 24; i += 1
+		{
+			append(self.frameBuf, uint64(0))
+		}
+	}
+
+	fn release()
+	{
+		self.alloc.Release()
+		self.compiled = new(map[string]CompiledFunc)
+	}
+}
+
+fn getEngineJITState(e:scriptcore.Engine) JITState
+{
+	existing, ok = e.extensions[jitExtKey:JITState]
+	if ok and existing != nil
+	{
+		ret existing
+	}
+	st = new JITState
+	e.extensions[jitExtKey] = st
+	ret st
+}
+
+// CompiledCount reports how many functions have been JIT-compiled on e.
+fn CompiledCount(e:scriptcore.Engine) int64
+{
+	existing, ok = e.extensions[jitExtKey:JITState]
+	if !ok or existing == nil
+	{
+		ret 0
+	}
+	ret existing.compiledCount
+}
+
+// HitCount reports how many function invocations executed via JIT on e.
+fn HitCount(e:scriptcore.Engine) int64
+{
+	existing, ok = e.extensions[jitExtKey:JITState]
+	if !ok or existing == nil
+	{
+		ret 0
+	}
+	ret existing.jitHits
+}
+
+fn jitRawCall(entry:uint64, framePtr:uint64)
+{
+	rawCallFn(entry, framePtr)
+}
+
+fn jitInvokeCompiled(e:scriptcore.Engine, st:JITState, cf:CompiledFunc, args:[]scriptcore.Value, site:syntax.Node) scriptcore.HostCall
+{
+	res = new scriptcore.HostCall
+	paramCount = len(cf.paramTypes)
+	if len(args) != paramCount
+	{
+		ret res
+	}
+	// Ensure scratch frame buffer is large enough.
+	for len(st.frameBuf) < cf.frameWords
+	{
+		append(st.frameBuf, uint64(0))
+	}
+	// Layout: [status, cancelPtr, arg0..argP-1, ret0..retR-1]
+	st.frameBuf[0] = uint64(0)
+	st.frameBuf[1] = uint64(0)
+	for i = 0; i < paramCount; i += 1
+	{
+		pt = cf.paramTypes[i]
+		a = args[i]
+		if pt.kind == JType.Float
+		{
+			if a.kind == "float"
+			{
+				st.frameBuf[2 + i] = float64ToBits(a.floating)
+			}
+			else if a.kind == "int"
+			{
+				st.frameBuf[2 + i] = float64ToBits(float64(a.integer))
+			}
+			else
+			{
+				ret res
+			}
+		}
+		else if pt.kind == JType.Bool
+		{
+			if a.kind != "bool"
+			{
+				ret res
+			}
+			v = uint64(0)
+			if a.boolean
+			{
+				v = uint64(1)
+			}
+			st.frameBuf[2 + i] = v
+		}
+		else
+		{
+			if a.kind != "int"
+			{
+				ret res
+			}
+			st.frameBuf[2 + i] = uint64(a.integer)
+		}
+	}
+
+	framePtr = rawLoadPtr(rawAddr(st.frameBuf), 24)
+	entry = cf.entry
+	jitRawCall(entry, framePtr)
+
+	status = int64(st.frameBuf[0])
+	if status != trapOK
+	{
+		if status == trapDivZero
+		{
+			e.fail(site, "integer division by zero")
+		}
+		else if status == trapCancelled
+		{
+			e.fail(site, "script execution cancelled")
+		}
+		else if status == trapStackLimit
+		{
+			e.fail(site, "maximum recursion depth exceeded")
+		}
+		else
+		{
+			e.fail(site, "script JIT runtime trap")
+		}
+		res.handled = true
+		ret res
+	}
+
+	cf.invocations += 1
+	st.jitHits += 1
+	res.handled = true
+	resCount = len(cf.resultTypes)
+	if resCount == 0
+	{
+		ret res
+	}
+	if resCount == 1
+	{
+		res.value = unpackJITValue(e, cf.resultTypes[0], st.frameBuf[2 + paramCount])
+		ret res
+	}
+	out = new([]scriptcore.Value)
+	for i = 0; i < resCount; i += 1
+	{
+		append(out, unpackJITValue(e, cf.resultTypes[i], st.frameBuf[2 + paramCount + i]))
+	}
+	res.value = e.tupleValue(out)
+	ret res
+}
+
+fn unpackJITValue(e:scriptcore.Engine, t:JSlotType, raw:uint64) scriptcore.Value
+{
+	if t.kind == JType.Float
+	{
+		ret e.floatValue(bitsToFloat64(raw))
+	}
+	if t.kind == JType.Bool
+	{
+		ret e.boolValue(raw != uint64(0))
+	}
+	ret e.intValue(int64(raw))
+}
+
+fn jitDispatch(e:scriptcore.Engine, key:string, fnNode:syntax.Node, args:[]scriptcore.Value, site:syntax.Node) scriptcore.HostCall
+{
+	res = new scriptcore.HostCall
+	st = getEngineJITState(e)
+	if st.alloc.disabled
+	{
+		ret res
+	}
+	cf, compiled = st.compiled[key]
+	if compiled and cf != nil
+	{
+		ret jitInvokeCompiled(e, st, cf, args, site)
+	}
+	if st.ineligible[key]
+	{
+		ret res
+	}
+	calls = st.callCounts[key] + 1
+	st.callCounts[key] = calls
+
+	// Lower to IR on first call to check eligibility and detect loops/recursion.
+	ir = lowerFunctionToIR(e.analyser, key, fnNode)
+	if ir == nil
+	{
+		st.ineligible[key] = true
+		ret res
+	}
+	if !ir.hasLoopOrRecursion and calls < jitCompileThreshold
+	{
+		ret res
+	}
+	code = emitArchFunction(ir, st.alloc.arch == "amd64-win")
+	if code == nil or len(code) == 0
+	{
+		st.ineligible[key] = true
+		ret res
+	}
+	entry = st.alloc.Emit(code)
+	if entry == uint64(0)
+	{
+		st.ineligible[key] = true
+		ret res
+	}
+	cf = new CompiledFunc(entry, ir)
+	st.compiled[key] = cf
+	st.compiledCount += 1
+	ret jitInvokeCompiled(e, st, cf, args, site)
+}
+
+fn jitCloseEngine(e:scriptcore.Engine) bool
+{
+	existing, ok = e.extensions[jitExtKey:JITState]
+	if ok and existing != nil
+	{
+		existing.release()
+		delete(e.extensions, jitExtKey)
+	}
+	ret true
+}
+
+@init
+fn initScriptJIT()
+{
+	jitEnv, hasJitEnv = os.Getenv("MEH_SCRIPT_JIT")
+	if hasJitEnv and jitEnv == "0"
+	{
+		scriptcore.SetDefaultJITEnabled(false)
+	}
+	scriptcore.RegisterDefaultFunctionDispatcher(jitDispatch)
+	scriptcore.RegisterDefaultCloser(jitCloseEngine)
+}

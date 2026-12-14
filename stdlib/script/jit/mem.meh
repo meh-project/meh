@@ -1,0 +1,135 @@
+@mod scriptjit
+
+// CodeSlab manages a page-aligned executable memory region for JIT-emitted
+// machine code. It enforces strict W^X transitions via the platform helpers
+// and unmaps all memory when Release() is called on engine teardown.
+const defaultSlabSize:int64 = 65536
+const maxEngineCodeBytes:int64 = 4194304
+
+class CodeSlab
+{
+	base:uint64
+	size:int64
+	used:int64
+	next:CodeSlab
+
+	fn init(base:uint64, size:int64)
+	{
+		self.base = base
+		self.size = size
+		self.used = 0
+	}
+}
+
+fn jitCopyBytes(dst:uint64, src:uint64, n:int64)
+{
+	for i = 0; i < n; i += 1
+	{
+		rawStore8(dst, i, int64(rawLoad8(src, i)))
+	}
+}
+
+fn jitBytesDataPtr(buf:[]byte) uint64
+{
+	ret rawLoadPtr(rawAddr(buf), 24)
+}
+
+class CodeAllocator
+{
+	head:CodeSlab
+	totalBytes:int64
+	disabled:bool
+	arch:string
+
+	fn init()
+	{
+		self.arch = jitHostArch()
+		if self.arch == ""
+		{
+			self.disabled = true
+		}
+	}
+
+	// Emit writes machine code bytes into an executable slab, enforcing W^X
+	// and instruction-cache coherency, and returns the entry address (or 0 on
+	// failure / unsupported platform).
+	fn Emit(code:[]byte) uint64
+	{
+		if self.disabled or len(code) == 0
+		{
+			ret uint64(0)
+		}
+		// Align entry point to 16 bytes for clean branch targets.
+		alignedLen = (len(code) + 15) & (~int64(15))
+		if alignedLen <= 0 or (self.totalBytes + alignedLen) > maxEngineCodeBytes
+		{
+			ret uint64(0)
+		}
+		slab = self.ensureSpace(alignedLen)
+		if slab == nil
+		{
+			ret uint64(0)
+		}
+		dst = slab.base + uint64(slab.used)
+		if !jitBeginWrite(slab.base, uint64(slab.size))
+		{
+			self.disabled = true
+			ret uint64(0)
+		}
+		srcPtr = jitBytesDataPtr(code)
+		codeLen = len(code)
+		jitCopyBytes(dst, srcPtr, codeLen)
+		if !jitEndWrite(slab.base, uint64(slab.size), dst, uint64(len(code)))
+		{
+			self.disabled = true
+			ret uint64(0)
+		}
+		slab.used += alignedLen
+		ret dst
+	}
+
+	fn ensureSpace(needed:int64) CodeSlab
+	{
+		if self.head != nil and (self.head.size - self.head.used) >= needed
+		{
+			ret self.head
+		}
+		allocSize = defaultSlabSize
+		for allocSize < needed
+		{
+			allocSize = allocSize * 2
+		}
+		if (self.totalBytes + allocSize) > maxEngineCodeBytes
+		{
+			ret nil
+		}
+		base = jitAllocSlab(uint64(allocSize))
+		if base == uint64(0)
+		{
+			self.disabled = true
+			ret nil
+		}
+		slab = new CodeSlab(base, allocSize)
+		slab.next = self.head
+		self.head = slab
+		self.totalBytes += allocSize
+		ret slab
+	}
+
+	fn Release()
+	{
+		cur = self.head
+		for cur != nil
+		{
+			nxt = cur.next
+			if cur.base != uint64(0)
+			{
+				jitFreeSlab(cur.base, uint64(cur.size))
+				cur.base = uint64(0)
+			}
+			cur = nxt
+		}
+		self.head = nil
+		self.totalBytes = 0
+	}
+}

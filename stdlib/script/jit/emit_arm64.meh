@@ -1,0 +1,789 @@
+@mod scriptjit
+@inc asm/arm64
+
+// ARM64 branch fixup kinds for the two-pass JIT emitter.
+const arm64FixB:int64 = 1
+const arm64FixBL:int64 = 2
+const arm64FixBCond:int64 = 3
+const arm64FixCBZ:int64 = 4
+const arm64FixCBNZ:int64 = 5
+
+class Arm64Fixup
+{
+	wordIndex:int64
+	labelId:int64
+	kind:int64
+	cond:int64
+	reg:int64
+
+	fn init(wordIndex:int64, labelId:int64, kind:int64, cond:int64, reg:int64)
+	{
+		self.wordIndex = wordIndex
+		self.labelId = labelId
+		self.kind = kind
+		self.cond = cond
+		self.reg = reg
+	}
+}
+
+class Arm64Emitter
+{
+	words:[]uint32
+	labels:map[int64]int64
+	fixups:[]Arm64Fixup
+	failed:bool
+
+	fn init()
+	{
+		self.words = new([]uint32)
+		self.labels = new(map[int64]int64)
+		self.fixups = new([]Arm64Fixup)
+	}
+
+	fn emit(i:arm64.Instruction)
+	{
+		w, err = arm64.Encode(i)
+		if err != nil
+		{
+			self.failed = true
+			ret
+		}
+		append(self.words, w)
+	}
+
+	fn markLabel(id:int64)
+	{
+		self.labels[id] = len(self.words)
+	}
+
+	fn emitBranch(kind:int64, labelId:int64, cond:int64, reg:int64)
+	{
+		append(self.fixups, new Arm64Fixup(len(self.words), labelId, kind, cond, reg))
+		append(self.words, uint32(0))
+	}
+
+	fn emitMovImm(reg:int64, val:uint64)
+	{
+		rd = arm64.GPR(reg, 64)
+		if val <= uint64(65535)
+		{
+			i = new arm64.Instruction
+			i.opcode = arm64.MOVZ
+			i.rd = rd
+			i.immediate = int64(val)
+			i.shift = 0
+			self.emit(i)
+			ret
+		}
+		inv = ~val
+		if inv <= uint64(65535)
+		{
+			i = new arm64.Instruction
+			i.opcode = arm64.MOVN
+			i.rd = rd
+			i.immediate = int64(inv)
+			i.shift = 0
+			self.emit(i)
+			ret
+		}
+		started = false
+		for k = 0; k < 4; k += 1
+		{
+			chunk = (val >> (k * 16)) & uint64(65535)
+			if !started
+			{
+				if chunk == uint64(0) and k < 3
+				{
+					continue
+				}
+				i = new arm64.Instruction
+				i.opcode = arm64.MOVZ
+				i.rd = rd
+				i.immediate = int64(chunk)
+				i.shift = k * 16
+				self.emit(i)
+				started = true
+			}
+			else if chunk != uint64(0)
+			{
+				i = new arm64.Instruction
+				i.opcode = arm64.MOVK
+				i.rd = rd
+				i.immediate = int64(chunk)
+				i.shift = k * 16
+				self.emit(i)
+			}
+		}
+	}
+
+	fn emitMovReg(dst:int64, src:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.ORRReg
+		i.rd = arm64.GPR(dst, 64)
+		i.rn = arm64.ZR(64)
+		i.rm = arm64.GPR(src, 64)
+		self.emit(i)
+	}
+
+	fn emitAddSubImm(opcode:int64, rd:arm64.Register, rn:arm64.Register, imm:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = opcode
+		i.rd = rd
+		i.rn = rn
+		i.immediate = imm
+		self.emit(i)
+	}
+
+	fn emitLDR(rd:arm64.Register, base:arm64.Register, offset:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.LDR
+		i.rd = rd
+		m = new arm64.MemoryOperand(base, arm64.UnsignedOffset, offset)
+		i.memory = m
+		self.emit(i)
+	}
+
+	fn emitSTR(rd:arm64.Register, base:arm64.Register, offset:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.STR
+		i.rd = rd
+		m = new arm64.MemoryOperand(base, arm64.UnsignedOffset, offset)
+		i.memory = m
+		self.emit(i)
+	}
+
+	fn emitSTP(r1:int64, r2:int64, base:arm64.Register, offset:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.STP
+		i.rd = arm64.GPR(r1, 64)
+		i.rt2 = arm64.GPR(r2, 64)
+		m = new arm64.MemoryOperand(base, arm64.SignedOffset, offset)
+		i.memory = m
+		self.emit(i)
+	}
+
+	fn emitLDP(r1:int64, r2:int64, base:arm64.Register, offset:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.LDP
+		i.rd = arm64.GPR(r1, 64)
+		i.rt2 = arm64.GPR(r2, 64)
+		m = new arm64.MemoryOperand(base, arm64.SignedOffset, offset)
+		i.memory = m
+		self.emit(i)
+	}
+
+	fn emitRet()
+	{
+		i = new arm64.Instruction
+		i.opcode = arm64.RET
+		i.rn = arm64.GPR(30, 64)
+		self.emit(i)
+	}
+
+	fn loadSlot(reg:int64, slot:int64)
+	{
+		self.emitLDR(arm64.GPR(reg, 64), arm64.SP(64), 16 + (slot * 8))
+	}
+
+	fn storeSlot(reg:int64, slot:int64)
+	{
+		self.emitSTR(arm64.GPR(reg, 64), arm64.SP(64), 16 + (slot * 8))
+	}
+
+	fn loadFloatSlot(dreg:int64, slot:int64)
+	{
+		self.emitLDR(arm64.SIMD(dreg, 64), arm64.SP(64), 16 + (slot * 8))
+	}
+
+	fn storeFloatSlot(dreg:int64, slot:int64)
+	{
+		self.emitSTR(arm64.SIMD(dreg, 64), arm64.SP(64), 16 + (slot * 8))
+	}
+
+	fn emitReg3(opcode:int64, rd:int64, rn:int64, rm:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = opcode
+		i.rd = arm64.GPR(rd, 64)
+		i.rn = arm64.GPR(rn, 64)
+		i.rm = arm64.GPR(rm, 64)
+		self.emit(i)
+	}
+
+	fn emitCSet(rd:int64, cond:int64)
+	{
+		// CSET rd, cond == CSINC rd, xzr, xzr, cond ^ 1
+		i = new arm64.Instruction
+		i.opcode = arm64.CSINC
+		i.rd = arm64.GPR(rd, 64)
+		i.rn = arm64.ZR(64)
+		i.rm = arm64.ZR(64)
+		i.condition = cond ^ 1
+		self.emit(i)
+	}
+
+	fn emitFloat3(opcode:int64, rd:int64, rn:int64, rm:int64)
+	{
+		i = new arm64.Instruction
+		i.opcode = opcode
+		i.rd = arm64.SIMD(rd, 64)
+		i.rn = arm64.SIMD(rn, 64)
+		i.rm = arm64.SIMD(rm, 64)
+		self.emit(i)
+	}
+
+	fn patchFixups() bool
+	{
+		for fx = self.fixups
+		{
+			targetWord, ok = self.labels[fx.labelId]
+			if !ok
+			{
+				ret false
+			}
+			disp = (targetWord - fx.wordIndex) * 4
+			i = new arm64.Instruction
+			if fx.kind == arm64FixB
+			{
+				i.opcode = arm64.B
+				i.immediate = disp
+			}
+			else if fx.kind == arm64FixBL
+			{
+				i.opcode = arm64.BL
+				i.immediate = disp
+			}
+			else if fx.kind == arm64FixBCond
+			{
+				i.opcode = arm64.BCond
+				i.condition = fx.cond
+				i.immediate = disp
+			}
+			else if fx.kind == arm64FixCBZ
+			{
+				i.opcode = arm64.CBZ
+				i.rd = arm64.GPR(fx.reg, 64)
+				i.immediate = disp
+			}
+			else if fx.kind == arm64FixCBNZ
+			{
+				i.opcode = arm64.CBNZ
+				i.rd = arm64.GPR(fx.reg, 64)
+				i.immediate = disp
+			}
+			w, err = arm64.Encode(i)
+			if err != nil
+			{
+				ret false
+			}
+			self.words[fx.wordIndex] = w
+		}
+		ret !self.failed
+	}
+
+	fn toBytes() []byte
+	{
+		out = bytes(len(self.words) * 4)
+		for i = 0; i < len(self.words); i += 1
+		{
+			w = self.words[i]
+			out[(i * 4) + 0] = byte(w & uint32(0xFF))
+			out[(i * 4) + 1] = byte((w >> 8) & uint32(0xFF))
+			out[(i * 4) + 2] = byte((w >> 16) & uint32(0xFF))
+			out[(i * 4) + 3] = byte((w >> 24) & uint32(0xFF))
+		}
+		ret out
+	}
+}
+
+fn emitArchFunction(ir:IRFunc, isWindows:bool) []byte
+{
+	_ = isWindows
+	if len(ir.paramTypes) > 8 or len(ir.resultTypes) > 8
+	{
+		ret nil
+	}
+	e = new Arm64Emitter
+
+	// Reserve synthetic negative label IDs for internal control points.
+	lblInternal = int64(-1)
+	lblEpilogue = int64(-2)
+	lblTrapDivZero = int64(-3)
+	lblTrapCancel = int64(-4)
+	lblTrapStack = int64(-5)
+	lblWrapDone = int64(-6)
+	nextSynth = int64(-10)
+
+	// --- External C-ABI wrapper: fn (framePtr:uint64) ---
+	// Frame layout: [status, cancelPtr, arg0..argP-1, ret0..retR-1]
+	e.emitAddSubImm(arm64.SUBImm, arm64.SP(64), arm64.SP(64), 64)
+	e.emitSTP(29, 30, arm64.SP(64), 0)
+	e.emitSTP(19, 20, arm64.SP(64), 16)
+	e.emitSTP(21, 22, arm64.SP(64), 32)
+	e.emitMovReg(19, 0)
+	e.emitLDR(arm64.GPR(20, 64), arm64.GPR(19, 64), 8)
+	e.emitMovImm(21, uint64(maxJITRecursionDepth))
+	e.emitMovImm(22, uint64(0))
+
+	paramCount = len(ir.paramTypes)
+	resCount = len(ir.resultTypes)
+	for p = 0; p < paramCount; p += 1
+	{
+		e.emitLDR(arm64.GPR(p, 64), arm64.GPR(19, 64), 16 + (p * 8))
+	}
+	e.emitBranch(arm64FixBL, lblInternal, 0, 0)
+	e.emitSTR(arm64.GPR(22, 64), arm64.GPR(19, 64), 0)
+	e.emitBranch(arm64FixCBNZ, lblWrapDone, 0, 22)
+	for r = 0; r < resCount; r += 1
+	{
+		e.emitSTR(arm64.GPR(r, 64), arm64.GPR(19, 64), 16 + ((paramCount + r) * 8))
+	}
+	e.markLabel(lblWrapDone)
+	e.emitLDP(21, 22, arm64.SP(64), 32)
+	e.emitLDP(19, 20, arm64.SP(64), 16)
+	e.emitLDP(29, 30, arm64.SP(64), 0)
+	e.emitAddSubImm(arm64.ADDImm, arm64.SP(64), arm64.SP(64), 64)
+	e.emitRet()
+
+	// --- Internal JIT entry point ---
+	e.markLabel(lblInternal)
+	e.emitBranch(arm64FixCBZ, lblTrapStack, 0, 21)
+	e.emitAddSubImm(arm64.SUBImm, arm64.GPR(21, 64), arm64.GPR(21, 64), 1)
+
+	frameBytes = ((16 + (ir.slotCount * 8)) + 15) & (~int64(15))
+	if frameBytes > 4080
+	{
+		ret nil
+	}
+	e.emitAddSubImm(arm64.SUBImm, arm64.SP(64), arm64.SP(64), frameBytes)
+	e.emitSTP(29, 30, arm64.SP(64), 0)
+
+	for p = 0; p < paramCount; p += 1
+	{
+		e.storeSlot(p, p)
+	}
+
+	// --- Lower IR instructions ---
+	for inst = ir.insts
+	{
+		if e.failed
+		{
+			ret nil
+		}
+		op = inst.op
+		if op == JOp.Label
+		{
+			e.markLabel(inst.imm)
+			continue
+		}
+		if op == JOp.Jump
+		{
+			e.emitBranch(arm64FixB, inst.imm, 0, 0)
+			continue
+		}
+		if op == JOp.BranchZero
+		{
+			e.loadSlot(9, inst.a)
+			e.emitBranch(arm64FixCBZ, inst.imm, 0, 9)
+			continue
+		}
+		if op == JOp.BranchNonZero
+		{
+			e.loadSlot(9, inst.a)
+			e.emitBranch(arm64FixCBNZ, inst.imm, 0, 9)
+			continue
+		}
+		if op == JOp.ConstInt
+		{
+			e.emitMovImm(9, uint64(inst.imm))
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.ConstFloat
+		{
+			e.emitMovImm(9, inst.ubits)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.Move
+		{
+			e.loadSlot(9, inst.a)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.IntAdd
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitReg3(arm64.ADDReg, 9, 9, 10)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.IntSub
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitReg3(arm64.SUBReg, 9, 9, 10)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.IntMul
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			i = new arm64.Instruction
+			i.opcode = arm64.MADD
+			i.rd = arm64.GPR(9, 64)
+			i.rn = arm64.GPR(9, 64)
+			i.rm = arm64.GPR(10, 64)
+			i.ra = arm64.ZR(64)
+			e.emit(i)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.SDiv or op == JOp.SMod
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitBranch(arm64FixCBZ, lblTrapDivZero, 0, 10)
+			// Guard INT64_MIN / -1 and INT64_MIN % -1.
+			okLbl = nextSynth
+			nextSynth -= 1
+			cmpNegOne = new arm64.Instruction
+			cmpNegOne.opcode = arm64.ADDSImm
+			cmpNegOne.rd = arm64.ZR(64)
+			cmpNegOne.rn = arm64.GPR(10, 64)
+			cmpNegOne.immediate = 1
+			e.emit(cmpNegOne)
+			e.emitBranch(arm64FixBCond, okLbl, 1, 0)
+			loadMin = new arm64.Instruction
+			loadMin.opcode = arm64.MOVZ
+			loadMin.rd = arm64.GPR(11, 64)
+			loadMin.immediate = 32768
+			loadMin.shift = 48
+			e.emit(loadMin)
+			cmpMin = new arm64.Instruction
+			cmpMin.opcode = arm64.SUBSReg
+			cmpMin.rd = arm64.ZR(64)
+			cmpMin.rn = arm64.GPR(9, 64)
+			cmpMin.rm = arm64.GPR(11, 64)
+			e.emit(cmpMin)
+			e.emitBranch(arm64FixBCond, lblTrapDivZero, 0, 0)
+			e.markLabel(okLbl)
+			if op == JOp.SDiv
+			{
+				e.emitReg3(arm64.SDIV, 9, 9, 10)
+				e.storeSlot(9, inst.dst)
+			}
+			else
+			{
+				e.emitReg3(arm64.SDIV, 11, 9, 10)
+				ms = new arm64.Instruction
+				ms.opcode = arm64.MSUB
+				ms.rd = arm64.GPR(9, 64)
+				ms.rn = arm64.GPR(11, 64)
+				ms.rm = arm64.GPR(10, 64)
+				ms.ra = arm64.GPR(9, 64)
+				e.emit(ms)
+				e.storeSlot(9, inst.dst)
+			}
+			continue
+		}
+		if op == JOp.UDiv or op == JOp.UMod
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitBranch(arm64FixCBZ, lblTrapDivZero, 0, 10)
+			if op == JOp.UDiv
+			{
+				e.emitReg3(arm64.UDIV, 9, 9, 10)
+				e.storeSlot(9, inst.dst)
+			}
+			else
+			{
+				e.emitReg3(arm64.UDIV, 11, 9, 10)
+				ms = new arm64.Instruction
+				ms.opcode = arm64.MSUB
+				ms.rd = arm64.GPR(9, 64)
+				ms.rn = arm64.GPR(11, 64)
+				ms.rm = arm64.GPR(10, 64)
+				ms.ra = arm64.GPR(9, 64)
+				e.emit(ms)
+				e.storeSlot(9, inst.dst)
+			}
+			continue
+		}
+		if op == JOp.BitAnd
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitReg3(arm64.ANDReg, 9, 9, 10)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.BitOr
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitReg3(arm64.ORRReg, 9, 9, 10)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.BitXor
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			e.emitReg3(arm64.EORReg, 9, 9, 10)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.Shl or op == JOp.SShr or op == JOp.UShr
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			if op == JOp.Shl
+			{
+				e.emitReg3(arm64.LSLV, 9, 9, 10)
+			}
+			else if op == JOp.SShr
+			{
+				e.emitReg3(arm64.ASRV, 9, 9, 10)
+			}
+			else
+			{
+				e.emitReg3(arm64.LSRV, 9, 9, 10)
+			}
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.IntNeg
+		{
+			e.loadSlot(9, inst.a)
+			i = new arm64.Instruction
+			i.opcode = arm64.SUBReg
+			i.rd = arm64.GPR(9, 64)
+			i.rn = arm64.ZR(64)
+			i.rm = arm64.GPR(9, 64)
+			e.emit(i)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.BitNot
+		{
+			e.loadSlot(9, inst.a)
+			i = new arm64.Instruction
+			i.opcode = arm64.ORNReg
+			i.rd = arm64.GPR(9, 64)
+			i.rn = arm64.ZR(64)
+			i.rm = arm64.GPR(9, 64)
+			e.emit(i)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.BoolNot
+		{
+			e.loadSlot(9, inst.a)
+			cmp = new arm64.Instruction
+			cmp.opcode = arm64.SUBSImm
+			cmp.rd = arm64.ZR(64)
+			cmp.rn = arm64.GPR(9, 64)
+			cmp.immediate = 0
+			e.emit(cmp)
+			e.emitCSet(9, 0)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.FloatAdd or op == JOp.FloatSub or op == JOp.FloatMul or op == JOp.FloatDiv
+		{
+			e.loadFloatSlot(0, inst.a)
+			e.loadFloatSlot(1, inst.b)
+			fop = arm64.FADD
+			if op == JOp.FloatSub
+			{
+				fop = arm64.FSUB
+			}
+			else if op == JOp.FloatMul
+			{
+				fop = arm64.FMUL
+			}
+			else if op == JOp.FloatDiv
+			{
+				fop = arm64.FDIV
+			}
+			e.emitFloat3(fop, 0, 0, 1)
+			e.storeFloatSlot(0, inst.dst)
+			continue
+		}
+		if op == JOp.FloatNeg
+		{
+			e.loadFloatSlot(0, inst.a)
+			i = new arm64.Instruction
+			i.opcode = arm64.FNEG
+			i.rd = arm64.SIMD(0, 64)
+			i.rn = arm64.SIMD(0, 64)
+			e.emit(i)
+			e.storeFloatSlot(0, inst.dst)
+			continue
+		}
+		if op == JOp.CmpEq or op == JOp.CmpNe or op == JOp.SCmpLt or op == JOp.SCmpLe or op == JOp.SCmpGt or op == JOp.SCmpGe or op == JOp.UCmpLt or op == JOp.UCmpLe or op == JOp.UCmpGt or op == JOp.UCmpGe
+		{
+			e.loadSlot(9, inst.a)
+			e.loadSlot(10, inst.b)
+			cmp = new arm64.Instruction
+			cmp.opcode = arm64.SUBSReg
+			cmp.rd = arm64.ZR(64)
+			cmp.rn = arm64.GPR(9, 64)
+			cmp.rm = arm64.GPR(10, 64)
+			e.emit(cmp)
+			// ARM64 condition codes: EQ=0, NE=1, CS/HS=2, CC/LO=3, HI=8, LS=9, GE=10, LT=11, GT=12, LE=13
+			cond = int64(0)
+			if op == JOp.CmpNe { cond = 1 }
+			else if op == JOp.SCmpLt { cond = 11 }
+			else if op == JOp.SCmpLe { cond = 13 }
+			else if op == JOp.SCmpGt { cond = 12 }
+			else if op == JOp.SCmpGe { cond = 10 }
+			else if op == JOp.UCmpLt { cond = 3 }
+			else if op == JOp.UCmpLe { cond = 9 }
+			else if op == JOp.UCmpGt { cond = 8 }
+			else if op == JOp.UCmpGe { cond = 2 }
+			e.emitCSet(9, cond)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.FCmpEq or op == JOp.FCmpNe or op == JOp.FCmpLt or op == JOp.FCmpLe or op == JOp.FCmpGt or op == JOp.FCmpGe
+		{
+			e.loadFloatSlot(0, inst.a)
+			e.loadFloatSlot(1, inst.b)
+			cmp = new arm64.Instruction
+			cmp.opcode = arm64.FCMP
+			cmp.rn = arm64.SIMD(0, 64)
+			cmp.rm = arm64.SIMD(1, 64)
+			e.emit(cmp)
+			// IEEE-754 ordered conditions after FCMP: EQ=0, NE=1, MI(lt)=4, LS(le)=9, GT=12, GE=10
+			cond = int64(0)
+			if op == JOp.FCmpNe { cond = 1 }
+			else if op == JOp.FCmpLt { cond = 4 }
+			else if op == JOp.FCmpLe { cond = 9 }
+			else if op == JOp.FCmpGt { cond = 12 }
+			else if op == JOp.FCmpGe { cond = 10 }
+			e.emitCSet(9, cond)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.IntToFloat or op == JOp.UIntToFloat
+		{
+			e.loadSlot(9, inst.a)
+			i = new arm64.Instruction
+			i.opcode = arm64.SCVTF
+			if op == JOp.UIntToFloat
+			{
+				i.opcode = arm64.UCVTF
+			}
+			i.rd = arm64.SIMD(0, 64)
+			i.rn = arm64.GPR(9, 64)
+			e.emit(i)
+			e.storeFloatSlot(0, inst.dst)
+			continue
+		}
+		if op == JOp.FloatToInt or op == JOp.FloatToUInt
+		{
+			e.loadFloatSlot(0, inst.a)
+			i = new arm64.Instruction
+			i.opcode = arm64.FCVTZS
+			if op == JOp.FloatToUInt
+			{
+				i.opcode = arm64.FCVTZU
+			}
+			i.rd = arm64.GPR(9, 64)
+			i.rn = arm64.SIMD(0, 64)
+			e.emit(i)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.TruncS or op == JOp.TruncU
+		{
+			e.loadSlot(9, inst.a)
+			i = new arm64.Instruction
+			if op == JOp.TruncS
+			{
+				i.opcode = arm64.SBFM
+			}
+			else
+			{
+				i.opcode = arm64.UBFM
+			}
+			i.rd = arm64.GPR(9, 64)
+			i.rn = arm64.GPR(9, 64)
+			i.shift = 0
+			i.bit = inst.imm - 1
+			e.emit(i)
+			e.storeSlot(9, inst.dst)
+			continue
+		}
+		if op == JOp.PollCancel
+		{
+			skipLbl = nextSynth
+			nextSynth -= 1
+			e.emitBranch(arm64FixCBZ, skipLbl, 0, 20)
+			e.emitLDR(arm64.GPR(9, 64), arm64.GPR(20, 64), 0)
+			e.emitBranch(arm64FixCBNZ, lblTrapCancel, 0, 9)
+			e.markLabel(skipLbl)
+			continue
+		}
+		if op == JOp.CallSelf
+		{
+			for k = 0; k < len(inst.args); k += 1
+			{
+				e.loadSlot(k, inst.args[k])
+			}
+			e.emitBranch(arm64FixBL, lblInternal, 0, 0)
+			e.emitBranch(arm64FixCBNZ, lblEpilogue, 0, 22)
+			for k = 0; k < len(inst.dsts); k += 1
+			{
+				e.storeSlot(k, inst.dsts[k])
+			}
+			continue
+		}
+		if op == JOp.Ret
+		{
+			for k = 0; k < len(inst.args); k += 1
+			{
+				e.loadSlot(k, inst.args[k])
+			}
+			e.emitMovImm(22, uint64(0))
+			e.emitBranch(arm64FixB, lblEpilogue, 0, 0)
+			continue
+		}
+		ret nil
+	}
+
+	// --- Shared trap handlers & internal epilogue ---
+	e.markLabel(lblTrapDivZero)
+	e.emitMovImm(22, uint64(trapDivZero))
+	e.emitBranch(arm64FixB, lblEpilogue, 0, 0)
+
+	e.markLabel(lblTrapCancel)
+	e.emitMovImm(22, uint64(trapCancelled))
+
+	e.markLabel(lblEpilogue)
+	e.emitLDP(29, 30, arm64.SP(64), 0)
+	e.emitAddSubImm(arm64.ADDImm, arm64.SP(64), arm64.SP(64), frameBytes)
+	e.emitAddSubImm(arm64.ADDImm, arm64.GPR(21, 64), arm64.GPR(21, 64), 1)
+	e.emitRet()
+
+	e.markLabel(lblTrapStack)
+	e.emitMovImm(22, uint64(trapStackLimit))
+	e.emitRet()
+
+	if !e.patchFixups()
+	{
+		ret nil
+	}
+	ret e.toBytes()
+}

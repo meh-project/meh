@@ -34,7 +34,11 @@ if [ "$mode" = build ] && [ ! -e "$output" ]; then
 		for file in "$prefix"/bin/* "$prefix"/lib/*.dylib; do
 			# The signed product authenticates the shell script. Code-sign each Mach-O.
 			[ "$file" != "$prefix/bin/meh-uninstall" ] || continue
-			codesign --force --options runtime --timestamp --sign "$MEH_SIGNING_IDENTITY" "$file"
+			if [ "$file" = "$prefix/bin/ms" ] && [ -f "$root/scripts/installer/ms-entitlements.plist" ]; then
+				codesign --force --options runtime --entitlements "$root/scripts/installer/ms-entitlements.plist" --timestamp --sign "$MEH_SIGNING_IDENTITY" "$file"
+			else
+				codesign --force --options runtime --timestamp --sign "$MEH_SIGNING_IDENTITY" "$file"
+			fi
 		done
 		pkgbuild --root "$work/root" --ownership recommended --install-location / --identifier se.meh.compiler --version "${tag#v}" --scripts "$work/scripts" "$work/compiler.pkg"
 		productbuild --distribution "$work/Distribution" --resources "$work/resources" --package-path "$work" --sign "$MEH_INSTALLER_IDENTITY" "$work/product.pkg"

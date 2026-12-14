@@ -1,0 +1,269 @@
+@mod scriptjit
+@inc check
+
+// Scalar types supported by the v1 in-memory micro-JIT.
+enum JType
+{
+	Int
+	UInt
+	Bool
+	Float
+}
+
+// Flat virtual-slot IR opcodes shared across ARM64 and AMD64 emitters.
+enum JOp
+{
+	ConstInt
+	ConstFloat
+	Move
+	IntAdd
+	IntSub
+	IntMul
+	SDiv
+	SMod
+	UDiv
+	UMod
+	BitAnd
+	BitOr
+	BitXor
+	Shl
+	SShr
+	UShr
+	IntNeg
+	BitNot
+	BoolNot
+	FloatAdd
+	FloatSub
+	FloatMul
+	FloatDiv
+	FloatNeg
+	CmpEq
+	CmpNe
+	SCmpLt
+	SCmpLe
+	SCmpGt
+	SCmpGe
+	UCmpLt
+	UCmpLe
+	UCmpGt
+	UCmpGe
+	FCmpEq
+	FCmpNe
+	FCmpLt
+	FCmpLe
+	FCmpGt
+	FCmpGe
+	IntToFloat
+	UIntToFloat
+	FloatToInt
+	FloatToUInt
+	TruncS
+	TruncU
+	Label
+	Jump
+	BranchZero
+	BranchNonZero
+	PollCancel
+	CallSelf
+	Ret
+}
+
+// Trap status codes written to frame[0] before returning cleanly to the
+// script interpreter.
+const trapOK:int64 = 0
+const trapDivZero:int64 = 1
+const trapOverflow:int64 = 2
+const trapCancelled:int64 = 3
+const trapStackLimit:int64 = 4
+
+// Maximum JIT-to-JIT self-recursion depth before bailing out cleanly.
+const maxJITRecursionDepth:int64 = 4096
+
+class JSlotType
+{
+	kind:int64
+	width:int64
+
+	fn init(kind:int64, width:int64)
+	{
+		self.kind = kind
+		self.width = width
+	}
+}
+
+class IRInst
+{
+	op:int64
+	dst:int64
+	a:int64
+	b:int64
+	imm:int64
+	ubits:uint64
+	args:[]int64
+	dsts:[]int64
+
+	fn init(op:int64)
+	{
+		self.op = op
+		self.dst = -1
+		self.a = -1
+		self.b = -1
+	}
+}
+
+class IRFunc
+{
+	name:string
+	paramTypes:[]JSlotType
+	resultTypes:[]JSlotType
+	slotCount:int64
+	labelCount:int64
+	insts:[]IRInst
+	hasLoopOrRecursion:bool
+
+	fn init(name:string)
+	{
+		self.name = name
+		self.paramTypes = new([]JSlotType)
+		self.resultTypes = new([]JSlotType)
+		self.insts = new([]IRInst)
+	}
+
+	fn allocSlot() int64
+	{
+		id = self.slotCount
+		self.slotCount += 1
+		ret id
+	}
+
+	fn newLabel() int64
+	{
+		id = self.labelCount
+		self.labelCount += 1
+		ret id
+	}
+
+	fn emit(inst:IRInst)
+	{
+		append(self.insts, inst)
+	}
+
+	fn emitLabel(id:int64)
+	{
+		i = new IRInst(JOp.Label)
+		i.imm = id
+		self.emit(i)
+	}
+
+	fn emitJump(labelId:int64)
+	{
+		i = new IRInst(JOp.Jump)
+		i.imm = labelId
+		self.emit(i)
+	}
+
+	fn emitBranchZero(slot:int64, labelId:int64)
+	{
+		i = new IRInst(JOp.BranchZero)
+		i.a = slot
+		i.imm = labelId
+		self.emit(i)
+	}
+
+	fn emitBranchNonZero(slot:int64, labelId:int64)
+	{
+		i = new IRInst(JOp.BranchNonZero)
+		i.a = slot
+		i.imm = labelId
+		self.emit(i)
+	}
+
+	fn emitConstInt(dst:int64, val:int64)
+	{
+		i = new IRInst(JOp.ConstInt)
+		i.dst = dst
+		i.imm = val
+		self.emit(i)
+	}
+
+	fn emitConstFloat(dst:int64, bits:uint64)
+	{
+		i = new IRInst(JOp.ConstFloat)
+		i.dst = dst
+		i.ubits = bits
+		self.emit(i)
+	}
+
+	fn emitMove(dst:int64, src:int64)
+	{
+		i = new IRInst(JOp.Move)
+		i.dst = dst
+		i.a = src
+		self.emit(i)
+	}
+
+	fn emitUnary(op:int64, dst:int64, a:int64)
+	{
+		i = new IRInst(op)
+		i.dst = dst
+		i.a = a
+		self.emit(i)
+	}
+
+	fn emitBinary(op:int64, dst:int64, a:int64, b:int64)
+	{
+		i = new IRInst(op)
+		i.dst = dst
+		i.a = a
+		i.b = b
+		self.emit(i)
+	}
+}
+
+fn jitTypeFromSType(t:check.SType) JSlotType
+{
+	if t == nil or t.nullable or t.ownership != ""
+	{
+		ret nil
+	}
+	if t.kind == check.TK.Int
+	{
+		w = t.width
+		if w <= 0
+		{
+			w = 64
+		}
+		ret new JSlotType(JType.Int, w)
+	}
+	if t.kind == check.TK.UInt
+	{
+		w = t.width
+		if w <= 0
+		{
+			w = 64
+		}
+		ret new JSlotType(JType.UInt, w)
+	}
+	if t.kind == check.TK.Bool
+	{
+		ret new JSlotType(JType.Bool, 8)
+	}
+	if t.kind == check.TK.Float and (t.width == 64 or t.width <= 0)
+	{
+		ret new JSlotType(JType.Float, 64)
+	}
+	ret nil
+}
+
+fn float64ToBits(f:float64) uint64
+{
+	buf = [f]
+	ret uint64(rawLoad64(rawLoadPtr(rawAddr(buf), 24), 0))
+}
+
+fn bitsToFloat64(bits:uint64) float64
+{
+	buf = [0.0]
+	rawStore64(rawLoadPtr(rawAddr(buf), 24), 0, bits)
+	ret buf[0]
+}

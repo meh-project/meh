@@ -199,7 +199,19 @@ dist_codesign_binary() {
 		return 0
 	fi
 	echo "  -> codesigning $binary as $identity"
-	codesign --options runtime --force --sign "$identity" "$binary"
+	entitlements=""
+	case "$(basename "$binary")" in
+		ms)
+			if [ -f "scripts/installer/ms-entitlements.plist" ]; then
+				entitlements="scripts/installer/ms-entitlements.plist"
+			fi
+			;;
+	esac
+	if [ -n "$entitlements" ]; then
+		codesign --options runtime --entitlements "$entitlements" --force --sign "$identity" "$binary"
+	else
+		codesign --options runtime --force --sign "$identity" "$binary"
+	fi
 }
 
 # Signs a built package with the Developer ID Installer identity when one

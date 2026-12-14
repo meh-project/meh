@@ -1,0 +1,136 @@
+@mod main
+@inc script/core
+@inc script/jit
+@inc strings
+@inc test
+
+fn runBoth(t:test.Tester, label:string, src:string, wantOut:string)
+{
+	// Run with JIT disabled (AST interpreter baseline).
+	scriptcore.SetDefaultJITEnabled(false)
+	interpOut, interpErr, interpCode = scriptcore.RunSource(src, label + ".meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(interpErr == "" and interpCode == 0, label + " interpreter succeeded: " + interpErr)
+	t.expect(interpOut == wantOut, label + " interpreter output matches: got '" + interpOut + "'")
+
+	// Run with JIT enabled.
+	scriptcore.SetDefaultJITEnabled(true)
+	jitOut, jitErr, jitCode = scriptcore.RunSource(src, label + ".meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(jitErr == "" and jitCode == 0, label + " JIT succeeded: " + jitErr)
+	t.expect(jitOut == wantOut, label + " JIT output matches interpreter: got '" + jitOut + "'")
+}
+
+fn testJITRecursionAndLoops(t:test.Tester)
+{
+	src = "@mod main\n" +
+		"fn fib(n:int64) int64 {\n" +
+		"  if n <= 1 { ret n }\n" +
+		"  ret fib(n - 1) + fib(n - 2)\n" +
+		"}\n" +
+		"fn sumRange(n:int64) int64 {\n" +
+		"  acc = 0\n" +
+		"  for i = 1:n {\n" +
+		"    acc += i\n" +
+		"  }\n" +
+		"  ret acc\n" +
+		"}\n" +
+		"fn nestedBreakContinue(n:int64) int64 {\n" +
+		"  total = 0\n" +
+		"  for i = 0; i < n; i += 1 {\n" +
+		"    if i % 2 == 0 { continue }\n" +
+		"    if i > 15 { break }\n" +
+		"    total += i\n" +
+		"  }\n" +
+		"  ret total\n" +
+		"}\n" +
+		"fn main() {\n" +
+		"  println(fib(20).str() + \",\" + sumRange(100).str() + \",\" + nestedBreakContinue(30).str())\n" +
+		"}\n"
+	runBoth(t, "recursion_loops", src, "6765,5050,64\n")
+}
+
+fn testJITBitwiseFloatAndMultiReturn(t:test.Tester)
+{
+	src = "@mod main\n" +
+		"fn bitMix(x:uint64, n:int64) uint64 {\n" +
+		"  acc = x\n" +
+		"  for i = 0; i < n; i += 1 {\n" +
+		"    acc = ((acc << 3) ^ (acc >> 2)) + uint64(i)\n" +
+		"  }\n" +
+		"  ret acc & uint64(0xFFFFFFFF)\n" +
+		"}\n" +
+		"fn approxSqrt(x:float64) float64 {\n" +
+		"  g = x * 0.5\n" +
+		"  for i = 0; i < 20; i += 1 {\n" +
+		"    g = 0.5 * (g + x / g)\n" +
+		"  }\n" +
+		"  ret g\n" +
+		"}\n" +
+		"fn divMod(a:int64, b:int64) int64, int64 {\n" +
+		"  for i = 0; i < 1; i += 1 {}\n" +
+		"  ret a / b, a % b\n" +
+		"}\n" +
+		"fn shortCircuit(x:int64) bool {\n" +
+		"  for i = 0; i < 1; i += 1 {}\n" +
+		"  ret x != 0 and (100 / x) > 5\n" +
+		"}\n" +
+		"fn main() {\n" +
+		"  q, r = divMod(47, 7)\n" +
+		"  s = int64(approxSqrt(144.0) + 0.5)\n" +
+		"  b0 = shortCircuit(0)\n" +
+		"  b1 = shortCircuit(10)\n" +
+		"  println(bitMix(uint64(42), 10).str() + \",\" + s.str() + \",\" + q.str() + \",\" + r.str() + \",\" + b0.str() + \",\" + b1.str())\n" +
+		"}\n"
+	runBoth(t, "bitwise_float_multiret", src, "2225646229,12,6,5,false,true\n")
+}
+
+fn testJITTrapsAndFallback(t:test.Tester)
+{
+	scriptcore.SetDefaultJITEnabled(true)
+
+	// Division by zero must fail cleanly without crashing.
+	divZeroSrc = "@mod main\nfn bad(a:int64, b:int64) int64 { for i = 0; i < 1; i += 1 {} ret a / b }\nfn main() { println(bad(10, 0).str()) }\n"
+	_, dzErr, dzCode = scriptcore.RunSource(divZeroSrc, "dz.meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(dzCode != 0 and strings.Contains(dzErr, "division by zero"), "JIT div-by-zero traps cleanly: " + dzErr)
+
+	// INT64_MIN / -1 must trap cleanly without SIGFPE or silent wrap.
+	minDivSrc = "@mod main\nfn bad(a:int64, b:int64) int64 { for i = 0; i < 1; i += 1 {} ret a / b }\nfn main() { m = int64(uint64(1) << 63); println(bad(m, -1).str()) }\n"
+	_, minErr, minCode = scriptcore.RunSource(minDivSrc, "mindiv.meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(minCode != 0 and strings.Contains(minErr, "division by zero"), "JIT INT64_MIN/-1 traps cleanly: " + minErr)
+
+	// Runaway recursion must trap cleanly with recursion depth error.
+	recSrc = "@mod main\nfn inf(n:int64) int64 { ret inf(n + 1) }\nfn main() { println(inf(0).str()) }\n"
+	_, recErr, recCode = scriptcore.RunSource(recSrc, "rec.meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(recCode != 0 and strings.Contains(recErr, "recursion depth"), "JIT recursion limit traps cleanly: " + recErr)
+
+	// Ineligible string function seamlessly falls back to interpreter.
+	fallbackSrc = "@mod main\nfn greet(s:string) string { ret \"hi \" + s }\nfn main() { println(greet(\"meh\")) }\n"
+	fbOut, fbErr, fbCode = scriptcore.RunSource(fallbackSrc, "fb.meh", ".", "./stdlib", "", nil, nil, false, false)
+	t.expect(fbCode == 0 and fbErr == "" and fbOut == "hi meh\n", "ineligible function falls back cleanly")
+}
+
+fn testJITBenchmark(t:test.Tester)
+{
+	src = "@mod main\n" +
+		"fn fib(n:int64) int64 {\n" +
+		"  if n <= 1 { ret n }\n" +
+		"  ret fib(n - 1) + fib(n - 2)\n" +
+		"}\n" +
+		"fn sumLoop(n:int64) int64 {\n" +
+		"  s = 0\n" +
+		"  for i = 0; i < n; i += 1 {\n" +
+		"    s += i\n" +
+		"  }\n" +
+		"  ret s\n" +
+		"}\n" +
+		"fn main() {\n" +
+		"  println(fib(28).str() + \",\" + sumLoop(2000000).str())\n" +
+		"}\n"
+
+	scriptcore.SetDefaultJITEnabled(true)
+	t0 = nano()
+	jitOut, jitErr, jitCode = scriptcore.RunSource(src, "bench.meh", ".", "./stdlib", "", nil, nil, false, false)
+	jitMs = (nano() - t0) / 1000000
+	t.expect(jitCode == 0 and jitErr == "" and jitOut == "317811,1999999000000\n", "benchmark JIT output correct: " + jitOut + " err=" + jitErr)
+	println("JIT bench (fib(28) + 2M loop): " + jitMs.str() + " ms")
+	t.expect(jitMs < 2000, "JIT benchmark completes quickly")
+}
