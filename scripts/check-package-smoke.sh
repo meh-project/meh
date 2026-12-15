@@ -111,6 +111,50 @@ echo "package-smoke: compiling and running dynamic hello-world from relocated in
 	esac
 )
 
+linked_deps()
+{
+	case $host_os in
+	darwin) otool -L "$1" ;;
+	*) readelf -d "$1" | grep NEEDED || true ;;
+	esac
+}
+
+assert_links()
+{
+	bin=$1
+	lib=$2
+	deps=$(linked_deps "$bin")
+	case $deps in
+	*"$lib"*) ;;
+	*) echo "error: expected $bin to link $lib; got: $deps" >&2; exit 1 ;;
+	esac
+}
+
+assert_not_links()
+{
+	bin=$1
+	lib=$2
+	deps=$(linked_deps "$bin")
+	case $deps in
+	*"$lib"*) echo "error: unexpected link to $lib in $bin" >&2; exit 1 ;;
+	esac
+}
+
+echo "package-smoke: auditing linked shared-provider graphs" >&2
+assert_links "$work/hello-dyn" "libmeh_runtime"
+assert_links "$work/hello-dyn" "libmeh_std"
+for forbidden in libmeh_compress libmeh_image libmeh_net libmeh_toolchain libmeh_check libmeh_script
+do
+	assert_not_links "$work/hello-dyn" "$forbidden"
+done
+assert_links "$work/staged/meh/bin/mld" "libmeh_toolchain"
+assert_not_links "$work/staged/meh/bin/mld" "libmeh_check"
+assert_not_links "$work/staged/meh/bin/mld" "libmeh_script"
+for required in libmeh_runtime libmeh_std libmeh_compress libmeh_net libmeh_toolchain libmeh_check libmeh_script
+do
+	assert_links "$work/staged/meh/bin/ms" "$required"
+done
+
 echo "package-smoke: compiling and running static hello-world from relocated install" >&2
 (
 	cd "$work"

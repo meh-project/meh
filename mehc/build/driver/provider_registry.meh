@@ -1,0 +1,361 @@
+@mod mehc
+@inc check
+@inc os
+@inc strings
+@inc syntax
+
+// SharedProviderSpec describes one shared standard-library provider layer.
+// Providers form a strict downward DAG rooted at "std" (which depends on
+// libmeh_runtime). Order in allSharedProviders() is topological so every
+// provider only depends on providers appearing earlier in the list.
+class SharedProviderSpec
+{
+	id:string
+	libName:string
+	diagPrefix:string
+	abiFn:string
+	dirs:[]string
+	deps:[]string
+	needsCoroutines:bool
+
+	fn init(id:string, libName:string, diagPrefix:string, abiFn:string, dirs:[]string, deps:[]string, needsCoroutines:bool)
+	{
+		self.id = id
+		self.libName = libName
+		self.diagPrefix = diagPrefix
+		self.abiFn = abiFn
+		self.dirs = dirs
+		self.deps = deps
+		self.needsCoroutines = needsCoroutines
+	}
+}
+
+fn allSharedProviders() []SharedProviderSpec
+{
+	specs = new([]SharedProviderSpec)
+	append(specs, new SharedProviderSpec("std", "meh_std", "MehStd", "MehStdABI", new([]string), new([]string), false))
+	append(specs, new SharedProviderSpec("compress", "meh_compress", "MehCompress", "MehCompressABI", ["compress", "archive", "embed"], ["std"], false))
+	append(specs, new SharedProviderSpec("image", "meh_image", "MehImage", "MehImageABI", ["image"], ["std", "compress"], false))
+	append(specs, new SharedProviderSpec("net", "meh_net", "MehNet", "MehNetABI", ["socket", "net", "crypto", "tls", "ssh", "http", "git"], ["std", "compress"], false))
+	append(specs, new SharedProviderSpec("toolchain", "meh_toolchain", "MehToolchain", "MehToolchainABI", ["object", "asm", "link", "toolchain", "formats/enbu"], ["std", "compress", "net"], false))
+	append(specs, new SharedProviderSpec("check", "meh_check", "MehCheck", "MehCheckABI", ["check"], ["std", "toolchain"], false))
+	append(specs, new SharedProviderSpec("script", "meh_script", "MehScript", "MehScriptABI", ["script"], ["std", "compress", "net", "toolchain", "check"], true))
+	ret specs
+}
+
+fn sharedProviderByID(id:string) SharedProviderSpec
+{
+	for spec = allSharedProviders()
+	{
+		if spec.id == id
+		{
+			ret spec
+		}
+	}
+	ret nil
+}
+
+fn sharedProviderByLibName(libName:string) SharedProviderSpec
+{
+	for spec = allSharedProviders()
+	{
+		if spec.libName == libName
+		{
+			ret spec
+		}
+	}
+	ret nil
+}
+
+fn isSharedStdlibProviderLibName(libName:string) bool
+{
+	ret sharedProviderByLibName(libName) != nil
+}
+
+fn normalizeStdlibRelativePath(sourcePath:string, stdlibRoot:string) string
+{
+	if len(sourcePath) == 0 or len(stdlibRoot) == 0
+	{
+		ret ""
+	}
+	root = trimTrailingSlash(stdlibRoot)
+	prefix = root + "/"
+	if !strings.HasPrefix(sourcePath, prefix)
+	{
+		if sourcePath == root
+		{
+			ret ""
+		}
+		ret ""
+	}
+	ret str(strbytes(sourcePath), len(prefix), len(sourcePath) - len(prefix))
+}
+
+fn stdlibRelativeDirMatches(rel:string, dir:string) bool
+{
+	ret rel == dir or strings.HasPrefix(rel, dir + "/")
+}
+
+// sharedProviderForSourcePath returns the owning shared-provider id ("std",
+// "compress", "image", "net", "toolchain", "check", "script") for a file or
+// directory under stdlibRoot, or "" for non-stdlib/runtime/kernel paths.
+fn sharedProviderForSourcePath(sourcePath:string, stdlibRoot:string) string
+{
+	rel = normalizeStdlibRelativePath(sourcePath, stdlibRoot)
+	if len(rel) == 0
+	{
+		ret ""
+	}
+	if stdlibRelativeDirMatches(rel, "runtime") or stdlibRelativeDirMatches(rel, "kernel")
+	{
+		ret ""
+	}
+	for spec = allSharedProviders()
+	{
+		if spec.id == "std"
+		{
+			continue
+		}
+		for dir = spec.dirs
+		{
+			if stdlibRelativeDirMatches(rel, dir)
+			{
+				ret spec.id
+			}
+		}
+	}
+	ret "std"
+}
+
+fn sharedProviderForModule(module:string, stdlibRoot:string) string
+{
+	if len(module) == 0 or module == "runtime" or module == "kernel"
+	{
+		ret ""
+	}
+	path = StdlibModulePath(module, stdlibRoot)
+	if len(path) == 0
+	{
+		ret ""
+	}
+	ret sharedProviderForSourcePath(path, stdlibRoot)
+}
+
+// collectStdlibImportDirs appends every relative import path under dirPrefix
+// (relative to stdlibRoot) that contains .meh files and belongs to ownerID.
+fn collectStdlibImportDirs(stdlibRoot:string, relDir:string, ownerID:string, out:[]string)
+{
+	full = stdlibRoot
+	if len(relDir) > 0
+	{
+		full = os.PathJoin(stdlibRoot, relDir)
+	}
+	entries, e = os.Readdir(full)
+	if e != nil
+	{
+		ret
+	}
+	entries = check.SortStrings(entries)
+	if len(relDir) > 0 and directoryHasMehSources(full)
+	{
+		if sharedProviderForSourcePath(full, stdlibRoot) == ownerID
+		{
+			append(out, relDir)
+		}
+	}
+	for name = entries
+	{
+		if strings.HasPrefix(name, ".")
+		{
+			continue
+		}
+		childRel = name
+		if len(relDir) > 0
+		{
+			childRel = relDir + "/" + name
+		}
+		if stdlibRelativeDirMatches(childRel, "runtime") or stdlibRelativeDirMatches(childRel, "kernel")
+		{
+			continue
+		}
+		childFull = os.PathJoin(stdlibRoot, childRel)
+		if os.Isdir(childFull)
+		{
+			collectStdlibImportDirs(stdlibRoot, childRel, ownerID, out)
+		}
+	}
+}
+
+fn providerImportDirs(spec:SharedProviderSpec, stdlibRoot:string) []string
+{
+	out = new([]string)
+	if spec.id == "std"
+	{
+		collectStdlibImportDirs(stdlibRoot, "", "std", out)
+	}
+	else
+	{
+		for dir = spec.dirs
+		{
+			collectStdlibImportDirs(stdlibRoot, dir, spec.id, out)
+		}
+	}
+	ret check.SortStrings(out)
+}
+
+// requiredOptionalProviders returns the non-"std" provider ids transitively
+// imported by the analysed program, in topological dependency order.
+fn requiredOptionalProviders(a:check.Analyzer, o:BuildOptions) []string
+{
+	needed = new(map[string]bool)
+	stdlib = findStdlib(o.stdlib)
+	if a != nil and len(stdlib) > 0
+	{
+		for path, present = a.loadedPaths
+		{
+			if !present or len(path) == 0
+			{
+				continue
+			}
+			pid = sharedProviderForSourcePath(path, stdlib)
+			if len(pid) > 0 and pid != "std"
+			{
+				needed[pid] = true
+			}
+		}
+		for _, node = a.functionNodes
+		{
+			if node == nil or len(node.source) == 0
+			{
+				continue
+			}
+			pid = sharedProviderForSourcePath(node.source, stdlib)
+			if len(pid) > 0 and pid != "std"
+			{
+				needed[pid] = true
+			}
+		}
+	}
+	// Legacy compatibility flags still force-include check/script if requested.
+	if o.sharedCheck
+	{
+		needed["check"] = true
+	}
+	if o.sharedScript
+	{
+		needed["script"] = true
+	}
+	// Expand transitive upstream provider dependencies.
+	changed = true
+	for changed
+	{
+		changed = false
+		for spec = allSharedProviders()
+		{
+			if !needed[spec.id]
+			{
+				continue
+			}
+			for dep = spec.deps
+			{
+				if dep != "std" and !needed[dep]
+				{
+					needed[dep] = true
+					changed = true
+				}
+			}
+		}
+	}
+	ordered = new([]string)
+	for spec = allSharedProviders()
+	{
+		if spec.id != "std" and needed[spec.id]
+		{
+			append(ordered, spec.id)
+		}
+	}
+	ret ordered
+}
+
+// activeOptionalProviderIDs returns the resolved non-"std" provider ids on o
+// in topological order.
+fn activeOptionalProviderIDs(o:BuildOptions) []string
+{
+	ids = new([]string)
+	for spec = allSharedProviders()
+	{
+		if spec.id != "std" and len(o.externalProviders[spec.id]) > 0
+		{
+			append(ids, spec.id)
+		}
+	}
+	ret ids
+}
+
+// activeOptionalProviderPaths returns the resolved non-"std" provider library
+// paths in reverse topological order (highest-level consumer first, suitable
+// for linker argument ordering before libmeh_std and libmeh_runtime).
+fn activeOptionalProviderPaths(o:BuildOptions) []string
+{
+	ids = activeOptionalProviderIDs(o)
+	paths = new([]string)
+	for i = len(ids) - 1; i >= 0; i -= 1
+	{
+		append(paths, o.externalProviders[ids[i]])
+	}
+	ret paths
+}
+
+// allExternalProviderPaths returns all resolved shared stdlib provider paths
+// (optional providers in reverse topological order, followed by externalStdlibPath).
+fn allExternalProviderPaths(o:BuildOptions) []string
+{
+	paths = activeOptionalProviderPaths(o)
+	if len(o.externalStdlibPath) > 0
+	{
+		append(paths, o.externalStdlibPath)
+	}
+	ret paths
+}
+
+// allExternalProviderPathsWithRuntime returns all resolved shared provider
+// paths including externalRuntimePath at the end.
+fn allExternalProviderPathsWithRuntime(o:BuildOptions) []string
+{
+	paths = allExternalProviderPaths(o)
+	if len(o.externalRuntimePath) > 0
+	{
+		append(paths, o.externalRuntimePath)
+	}
+	ret paths
+}
+
+fn hasExternalProvider(o:BuildOptions, id:string) bool
+{
+	if id == "std"
+	{
+		ret len(o.externalStdlibPath) > 0
+	}
+	ret len(o.externalProviders[id]) > 0
+}
+
+fn anyActiveProviderNeedsCoroutines(o:BuildOptions) bool
+{
+	if o.libraryWholeObject
+	{
+		spec = sharedProviderByLibName(o.libraryNameOverride)
+		if spec != nil and spec.needsCoroutines
+		{
+			ret true
+		}
+	}
+	for id = activeOptionalProviderIDs(o)
+	{
+		spec = sharedProviderByID(id)
+		if spec != nil and spec.needsCoroutines
+		{
+			ret true
+		}
+	}
+	ret false
+}

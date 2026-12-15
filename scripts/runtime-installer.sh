@@ -70,7 +70,7 @@ if ! tar -xzf "$archive" -C "$prefix"; then
 	echo "error: could not unpack the shared Meh libraries into $prefix" >&2
 	exit 1
 fi
-for library in libmeh_runtime libmeh_std libmeh_check libmeh_script
+for library in libmeh_runtime libmeh_std libmeh_compress libmeh_net libmeh_toolchain libmeh_check libmeh_script
 do
 	if [ ! -f "$prefix/lib/$library.$library_extension" ]; then
 		echo "error: $prefix/lib/$library.$library_extension is missing after install" >&2
