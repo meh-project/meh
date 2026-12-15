@@ -1,22 +1,146 @@
 @mod embed
+@inc compress/gzip
+@inc fs
+@inc io
 @inc os
 @inc runtime
 
-// embed exposes the immutable filesystem compiled by @embed manifests. It
-// never consults the host filesystem; use os.Open and os.Readfile when the
-// host-first fallback behaviour is wanted.
+// embed exposes the immutable filesystem compiled by @embed manifests.
+// Top-level Open/ReadFile never consult host disk; use Overlay(dir) or
+// FallbackFS(dir) when opt-in host-first fallback to embedded assets is wanted.
 
-// Open opens an embedded file for reading.
-fn Open(path:string) os.File, error
+// File is a read-only in-memory reader over an embedded asset, matching
+// os.File ergonomics and satisfying io.Reader.
+class File
 {
-	file, e = os.OpenEmbedded(path)
-	ret file, e
+	name:string
+	data:[]byte
+	pos:int64
+	open:bool
+
+	fn init(name:string, data:[]byte)
+	{
+		self.name = name
+		self.data = data
+		self.pos = 0
+		self.open = true
+	}
+
+	fn read(buf:[]byte) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("embed: file '" + self.name + "' is closed")
+		}
+		if self.pos >= len(self.data)
+		{
+			os.SetLen(buf, 0)
+			ret 0, nil
+		}
+		take = cap(buf)
+		os.SetLen(buf, take)
+		if take > len(self.data) - self.pos
+		{
+			take = len(self.data) - self.pos
+		}
+		for i = 0; i < take; i += 1
+		{
+			buf[i] = self.data[self.pos + i]
+		}
+		self.pos += take
+		os.SetLen(buf, take)
+		ret take, nil
+	}
+
+	fn readStr(n:int64) string, error
+	{
+		buf = bytes(n)
+		cnt, e = self.read(buf)
+		ret str(buf, 0, cnt), e
+	}
+
+	fn seek(off:int64, whence:int64) int64, error
+	{
+		if !self.open
+		{
+			ret 0, error("embed: file '" + self.name + "' is closed")
+		}
+		if whence < 0 or whence > 2
+		{
+			ret 0, error("embed: invalid file seek")
+		}
+		pos = self.pos
+		if whence == 0
+		{
+			pos = off
+		}
+		else if whence == 1
+		{
+			pos += off
+		}
+		else if whence == 2
+		{
+			pos = len(self.data) + off
+		}
+		if pos < 0 or pos > len(self.data)
+		{
+			ret 0, error("embed: invalid file seek")
+		}
+		self.pos = pos
+		ret pos, nil
+	}
+
+	fn close() error
+	{
+		self.open = false
+		ret nil
+	}
+
+	fn Close() error
+	{
+		ret self.close()
+	}
+
+	fn Name() string
+	{
+		ret self.name
+	}
 }
 
-// Readfile reads an embedded file as text.
-fn Readfile(path:string) string, error
+fn readEmbeddedBytes(path:string) []byte, error
 {
-	data, e = os.ReadEmbedded(path)
+	data, e = runtimeEmbedRead(path)
+	if e == nil
+	{
+		ret data, nil
+	}
+	if e.str() != runtimeEmbedNeedsGzip
+	{
+		ret data, e
+	}
+	decoded, ge = gzip.Gunzip(data)
+	if ge != nil
+	{
+		ret bytes(0), ge
+	}
+	ret decoded, nil
+}
+
+// Open opens an embedded file for reading without touching the host disk.
+fn Open(path:string) File, error
+{
+	data, e = readEmbeddedBytes(path)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret new File(path, data), nil
+}
+
+// ReadFile reads an embedded file as text without touching the host disk.
+fn ReadFile(path:string) string, error
+{
+	data, e = readEmbeddedBytes(path)
 	if e != nil
 	{
 		ret "", e
@@ -24,11 +148,16 @@ fn Readfile(path:string) string, error
 	ret str(data, 0, len(data)), nil
 }
 
+// Readfile reads an embedded file as text.
+fn Readfile(path:string) string, error
+{
+	ret ReadFile(path)
+}
+
 // ReadfileBytes reads an embedded file without a text conversion.
 fn ReadfileBytes(path:string) []byte, error
 {
-	data, e = os.ReadEmbedded(path)
-	ret data, e
+	ret readEmbeddedBytes(path)
 }
 
 // Exists reports whether path is an embedded regular file.
@@ -48,4 +177,125 @@ fn Readdir(path:string) []string, error
 {
 	entries, e = runtimeEmbedReaddir(path)
 	ret entries, e
+}
+
+// EmbeddedFS exposes compiled @embed assets as an fs.FileSystem.
+class EmbeddedFS
+{
+	fn ReadFile(path:string) string, error
+	{
+		ret ReadFile(path)
+	}
+
+	fn ReadFileBytes(path:string) []byte, error
+	{
+		ret readEmbeddedBytes(path)
+	}
+
+	fn Open(path:string) File, error
+	{
+		ret Open(path)
+	}
+
+	fn Exists(path:string) bool
+	{
+		ret Exists(path)
+	}
+
+	fn Isdir(path:string) bool
+	{
+		ret Isdir(path)
+	}
+
+	fn Readdir(path:string) []string, error
+	{
+		ret Readdir(path)
+	}
+}
+
+// FS returns an fs.FileSystem view over compiled @embed assets only.
+fn FS() EmbeddedFS
+{
+	ret new EmbeddedFS
+}
+
+// FallbackFS checks a host directory first and falls back to compiled @embed
+// assets only when the caller explicitly opts in. Implements fs.FileSystem.
+class FallbackFS
+{
+	root:string
+
+	fn init(dir:string)
+	{
+		self.root = dir
+	}
+
+	fn hostPath(path:string) string
+	{
+		if len(self.root) == 0 or self.root == "."
+		{
+			ret path
+		}
+		ret os.PathJoin(self.root, path)
+	}
+
+	// Source reports whether path resolves to "host", "embedded", or "missing".
+	fn Source(path:string) string
+	{
+		if os.Exists(self.hostPath(path))
+		{
+			ret "host"
+		}
+		if Exists(path)
+		{
+			ret "embedded"
+		}
+		ret "missing"
+	}
+
+	fn ReadFile(path:string) string, error
+	{
+		target = self.hostPath(path)
+		if os.Exists(target)
+		{
+			ret os.Readfile(target)
+		}
+		ret ReadFile(path)
+	}
+
+	fn ReadFileBytes(path:string) []byte, error
+	{
+		target = self.hostPath(path)
+		if os.Exists(target)
+		{
+			ret os.ReadfileBytes(target)
+		}
+		ret readEmbeddedBytes(path)
+	}
+
+	fn Open(path:string) io.Reader, error
+	{
+		target = self.hostPath(path)
+		if os.Exists(target)
+		{
+			f, e = os.Open(target, "r")
+			if e != nil
+			{
+				ret nil, e
+			}
+			ret f, nil
+		}
+		ef, ee = Open(path)
+		if ee != nil
+		{
+			ret nil, ee
+		}
+		ret ef, nil
+	}
+}
+
+// Overlay creates an opt-in host-first FallbackFS rooted at dir.
+fn Overlay(dir:string) FallbackFS
+{
+	ret new FallbackFS(dir)
 }

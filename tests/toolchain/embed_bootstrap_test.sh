@@ -15,7 +15,7 @@ fail()
 [ -x "$seed" ] || fail "stage1 compiler not found: $seed"
 
 mkdir -p "$tmp/source" "$tmp/work" "$tmp/cache"
-printf '%s\n' '@inc os' 'fn main() { println(os.Source(".")) }' >"$tmp/source/main.meh"
+printf '%s\n' '@inc embed' 'fn main() { println(embed.Overlay(".").Source(".")) }' >"$tmp/source/main.meh"
 
 # A stage2 compiler can be bootstrapped from outside the checkout when its
 # standard library is supplied explicitly.

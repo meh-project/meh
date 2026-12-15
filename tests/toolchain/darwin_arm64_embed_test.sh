@@ -176,6 +176,8 @@ cat > "$work/main.meh" <<'MEH'
 @embed file "assets/data/binary.bin" "assets/data/binary.bin"
 @embed "assets/message.txt" "message.txt"
 @inc embed
+@inc io
+@inc os
 fn main()
 {
 	empty, e = embed.ReadfileBytes("assets/empty.bin")
@@ -187,6 +189,18 @@ fn main()
 	entries, e = embed.Readdir("assets")
 	if e != nil or len(entries) != 3 or entries[0] != "data" or entries[1] != "empty.bin" or entries[2] != "message.txt" { exit(4) }
 	if !embed.Isdir("assets/data") or !embed.Exists("assets/data/binary.bin") { exit(5) }
+	// Explicit embed.Open and embed.Overlay succeed, while os.Open must NOT fall back to embedded assets.
+	ef, ee = embed.Open("assets/message.txt")
+	if ee != nil { exit(6) }
+	readAll, re = io.ReadAll(ef)
+	_ = ef.close()
+	if re != nil or readAll != "second embedded file\n" { exit(7) }
+	ov = embed.Overlay(".")
+	if ov.Source("assets/message.txt") != "embedded" { exit(8) }
+	ovText, ove = ov.ReadFile("assets/message.txt")
+	if ove != nil or ovText != "second embedded file\n" { exit(9) }
+	_, hostErr = os.Open("assets/message.txt", "r")
+	if hostErr == nil { exit(10) }
 	println("native asset init ok")
 }
 MEH
