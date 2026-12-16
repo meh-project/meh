@@ -96,12 +96,14 @@ build_mehc windows/x86_64 windows/x86_64 "$work/mehc-windows-x86_64.exe" --share
 echo 'cross-smoke: ms windows/x86_64' >&2
 if [ -n "$epoch" ]; then
 	"$builder" build "$root/tools/ms" -T windows/x86_64 --stdlib "$root/stdlib" --cache-compiler-epoch "$epoch" --force --shared-runtime external -o "$work/ms-windows-x86_64.exe"
+	"$builder" build "$root/tools/mehlange" -T windows/x86_64 --stdlib "$root/stdlib" --cache-compiler-epoch "$epoch" --force --static-runtime --static-stdlib -o "$work/mehlange-windows-x86_64.exe"
 else
 	"$builder" build "$root/tools/ms" -T windows/x86_64 --stdlib "$root/stdlib" --force --shared-runtime external -o "$work/ms-windows-x86_64.exe"
+	"$builder" build "$root/tools/mehlange" -T windows/x86_64 --stdlib "$root/stdlib" --force --static-runtime --static-stdlib -o "$work/mehlange-windows-x86_64.exe"
 fi
 
 # Remove any per-target provider directories that mehc build may create under $root/mehc or $root/tools/ms.
-rm -rf "$root/mehc/darwin-x86_64"* "$root/mehc/windows-x86_64"* "$root/tools/ms/windows-x86_64"*
+rm -rf "$root/mehc/darwin-x86_64"* "$root/mehc/windows-x86_64"* "$root/tools/ms/windows-x86_64"* "$root/tools/mehlange/windows-x86_64"*
 
 if [ "$check_docs" = yes ] && [ -d "$root/../meh-docs" ]; then
 	docs=$root/../meh-docs
