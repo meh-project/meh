@@ -93,8 +93,15 @@ build_mehc()
 build_mehc darwin/x86_64 darwin/x86_64 "$work/mehc-darwin-x86_64" --macos-version 15.0
 build_mehc windows/x86_64 windows/x86_64 "$work/mehc-windows-x86_64.exe" --shared-runtime external
 
-# Remove any per-target provider directories that mehc build may create under $root/mehc.
-rm -rf "$root/mehc/darwin-x86_64"* "$root/mehc/windows-x86_64"*
+echo 'cross-smoke: ms windows/x86_64' >&2
+if [ -n "$epoch" ]; then
+	"$builder" build "$root/tools/ms" -T windows/x86_64 --stdlib "$root/stdlib" --cache-compiler-epoch "$epoch" --force --shared-runtime external -o "$work/ms-windows-x86_64.exe"
+else
+	"$builder" build "$root/tools/ms" -T windows/x86_64 --stdlib "$root/stdlib" --force --shared-runtime external -o "$work/ms-windows-x86_64.exe"
+fi
+
+# Remove any per-target provider directories that mehc build may create under $root/mehc or $root/tools/ms.
+rm -rf "$root/mehc/darwin-x86_64"* "$root/mehc/windows-x86_64"* "$root/tools/ms/windows-x86_64"*
 
 if [ "$check_docs" = yes ] && [ -d "$root/../meh-docs" ]; then
 	docs=$root/../meh-docs

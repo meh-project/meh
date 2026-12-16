@@ -26,9 +26,17 @@
   on both `meh-docs` and `meh` (never invoking `mehc` or `./package`).
 - Keep release acceptance and stress-test gates in `scripts/release-gate.sh`,
   never called by `./package` or `./release`.
-- Run `sh scripts/check-cross-targets.sh` before tagging a release or after
-  changing platform-specific files or native backends, and verify at least one
-  `amd64` and `windows/x86_64` cross-build before tagging.
+- Run `sh scripts/check-cross-targets.sh` with a freshly built `mehc` from the
+  exact commit being tagged (passing `--check-docs` whenever `stdlib/` changed)
+  before creating or moving a release tag, or after changing platform-specific
+  files, optional providers, or native backends. Ensure cross-checks cover
+  `tools/ms` on `windows/x86_64` (exercising `socket`, `net`, and `script/*`)
+  in addition to `mehc` and `runtime+stdlib`.
+- In `mehc/amd64/`, keep Windows `extern fn` call bridges (`windowsBridges`)
+  and trusted scalar `runtime` extern leaf checks active for all hosted builds
+  (`verifyRuntime or self.hostedRuntime`), not only `verifyRuntime`, because
+  non-runtime builds (`libmeh_net`, `tools/ms`) compile local `runtime` helpers
+  that call Win32/Winsock externs.
 - When moving a release tag or updating `stdlib` APIs, regenerate and commit
   `meh-docs/reference/` and move the matching tag in `meh-docs` as well.
 - Check compiler build-performance changes and release candidates with

@@ -18,7 +18,7 @@ description: >-
 1. **Frontend & Sema:** Unchecked recursion, broken error-recovery AST/symbol state, type soundness (coercions, signedness, truncation, generics).
 2. **IR, Opt & Codegen:** Lowering bugs, ABI/layout mismatches, unguarded overflow/div-by-zero/shift UB, unsafe optimizations.
 3. **Runtime & Stdlib:** UAF, double-free, leaks on error paths, integer overflows in allocation/doubling, nil-deref and bounds gaps.
-4. **Cross-Pass Invariants:** Assumptions in codegen/runtime not enforced by parser/sema.
+4. **Cross-Pass & Cross-Target Invariants:** Assumptions in codegen/runtime not enforced by parser/sema, including platform-specific source variants (`*_windows_*.meh`, `*_linux_*.meh`, `*_freebsd_*.meh`, `*_darwin_*.meh`), optional-provider symbol/export boundaries (`libmeh_net`, `libmeh_script`, etc.), and AMD64/Windows ABI bridge or cancellation-leaf guards across both `verifyRuntime` and non-runtime builds.
 
 ## Mandatory Output Format
 For each finding:
