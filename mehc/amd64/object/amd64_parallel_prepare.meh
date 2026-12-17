@@ -1,0 +1,277 @@
+@mod mehc
+@inc asm/amd64obj
+@inc check
+@inc os
+
+class AMD64PreparedFunctionResult
+{
+	items:[]amd64obj.Item
+	prologueEnd:int64
+	valid:bool
+}
+
+fn amd64PrepareSingleFunction(f:AMD64ScalarFunction, code:AMD64LeafCode, sourceFile:NativeSourceObject, apple:bool, shortHomes:bool, compact:bool, o:BuildOptions) AMD64PreparedFunctionResult
+{
+	res = new AMD64PreparedFunctionResult
+	amd64PrepareFrameAnalysis(f)
+	alternative:[]amd64obj.Item = nil
+	expanded:[]amd64obj.Item = nil
+	if compact
+	{
+		alternative = amd64SizeRegisterItems(f, apple)
+	}
+	if compact and f.sizeLoop != nil
+	{
+		expanded = amd64SizeLoopItems(f, apple)
+		f.sizeLoop = nil
+	}
+	functionItems, valid = amd64CachedMachineItemsInFile(f, code, sourceFile, apple, shortHomes, compact, o)
+	if !valid
+	{
+		res.valid = false
+		ret res
+	}
+	functionItems = amd64PreferSmallItems(functionItems, alternative)
+	functionItems = amd64PreferSmallLoop(functionItems, expanded, f.constantData)
+	res.items = functionItems
+	res.prologueEnd = f.prologueEnd
+	res.valid = true
+	ret res
+}
+
+fn amd64WritePreparedResult(w:NativeFragmentWriter, funcIndex:int64, res:AMD64PreparedFunctionResult)
+{
+	w.number(funcIndex)
+	w.flag(res.valid)
+	if !res.valid
+	{
+		ret
+	}
+	w.number(res.prologueEnd)
+	w.number(len(res.items))
+	for item = res.items
+	{
+		amd64WriteFragmentItem(w, item)
+	}
+}
+
+fn amd64ReadPreparedWorkerFile(path:string, results:[]AMD64PreparedFunctionResult) int64
+{
+	data, readErr = os.ReadfileBytes(path)
+	_ = os.Remove(path)
+	if readErr != nil or len(data) == 0
+	{
+		ret -1
+	}
+	r = new NativeFragmentReader(data)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		funcIndex = r.number()
+		if funcIndex < 0 or funcIndex >= len(results)
+		{
+			ret -1
+		}
+		res = new AMD64PreparedFunctionResult
+		res.valid = r.number() != 0
+		if res.valid
+		{
+			res.prologueEnd = r.number()
+			itemCount = r.count()
+			items = new([]amd64obj.Item)
+			for j = 0; j < itemCount and !r.failed; j += 1
+			{
+				item = amd64ReadFragmentItem(r)
+				if item == nil
+				{
+					r.failed = true
+				}
+				else
+				{
+					append(items, item)
+				}
+			}
+			res.items = items
+		}
+		results[funcIndex] = res
+	}
+	if !r.complete()
+	{
+		ret -1
+	}
+	ret 0
+}
+
+// amd64PrepareFunctionsParallel runs per-function frame analysis, optimisation,
+// and machine-item generation across forked COW worker processes, merging
+// results in exact module.order sequence. Returns (results, failedIndex, status):
+// failedIndex >= 0 indicates stack-validation failure on that function;
+// status != 0 with failedIndex < 0 indicates a worker I/O or process error.
+fn amd64PrepareFunctionsParallel(module:AMD64ScalarModule, code:AMD64LeafCode, shortHomes:bool, compact:bool, o:BuildOptions, workers:int64, sourceOrder:[]string, bySource:map[string][]int64, sourceWeight:map[string]int64) []AMD64PreparedFunctionResult, int64, int64
+{
+	_, _ = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
+	jobCount = len(sourceOrder)
+	dispatchOrder = new([]int64)
+	for i = 0; i < jobCount; i += 1
+	{
+		append(dispatchOrder, i)
+	}
+	for i = 1; i < jobCount; i += 1
+	{
+		key = dispatchOrder[i]
+		keyWeight = sourceWeight[sourceOrder[key]]
+		j = i - 1
+		for j >= 0 and sourceWeight[sourceOrder[dispatchOrder[j]]] < keyWeight
+		{
+			dispatchOrder[j + 1] = dispatchOrder[j]
+			j -= 1
+		}
+		dispatchOrder[j + 1] = key
+	}
+	buckets = new([][]int64)
+	for w = 0; w < workers; w += 1
+	{
+		append(buckets, new([]int64))
+	}
+	for idx = 0; idx < jobCount; idx += 1
+	{
+		round = idx / workers
+		slot = idx % workers
+		if (round % 2) == 1
+		{
+			slot = (workers - 1) - slot
+		}
+		append(buckets[slot], dispatchOrder[idx])
+	}
+	tmp = os.Tempdir()
+	if tmp == ""
+	{
+		tmp = "/tmp"
+	}
+	prefix = os.PathJoin(tmp, "meh-amd64-prep-" + os.Pid().str() + "-")
+	pids = new([]int64)
+	paths = new([]string)
+	forked = new([]bool)
+	for w = 0; w < workers; w += 1
+	{
+		append(pids, int64(-1))
+		append(paths, prefix + w.str() + ".bin")
+		append(forked, false)
+	}
+	useCache = (code.pipeline != "legacy" or compact) and code.debugInfo == nil and !o.emitAsm
+	for w = 1; w < workers; w += 1
+	{
+		if len(buckets[w]) == 0
+		{
+			continue
+		}
+		pid = platformForkWorker()
+		if pid == 0
+		{
+			totalFuncs = int64(0)
+			for jobIndex = buckets[w]
+			{
+				totalFuncs += len(bySource[sourceOrder[jobIndex]])
+			}
+			writer = new NativeFragmentWriter
+			writer.number(totalFuncs)
+			for jobIndex = buckets[w]
+			{
+				src = sourceOrder[jobIndex]
+				sourceFile:NativeSourceObject = nil
+				if useCache and src != ""
+				{
+					sourceFile = code.sourceObjects.file(src)
+				}
+				for funcIndex = bySource[src]
+				{
+					f = module.order[funcIndex]
+					res = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
+					amd64WritePreparedResult(writer, funcIndex, res)
+				}
+				if sourceFile != nil
+				{
+					code.sourceObjects.publishOne(sourceFile)
+				}
+			}
+			outFile, openErr = os.OpenFile(paths[w], "w", 0o600)
+			if openErr != nil
+			{
+				platformExitWorker(3)
+			}
+			writeErr = outFile.WriteAll(writer.finish())
+			closeErr = outFile.close()
+			if writeErr != nil or closeErr != nil
+			{
+				platformExitWorker(3)
+			}
+			platformExitWorker(0)
+		}
+		if pid > 0
+		{
+			pids[w] = pid
+			forked[w] = true
+		}
+	}
+	results = new([]AMD64PreparedFunctionResult)
+	for i = 0; i < len(module.order); i += 1
+	{
+		append(results, nil)
+	}
+	for w = 0; w < workers; w += 1
+	{
+		if w > 0 and forked[w]
+		{
+			continue
+		}
+		for jobIndex = buckets[w]
+		{
+			src = sourceOrder[jobIndex]
+			sourceFile:NativeSourceObject = nil
+			if useCache and src != ""
+			{
+				sourceFile = code.sourceObjects.file(src)
+			}
+			for funcIndex = bySource[src]
+			{
+				f = module.order[funcIndex]
+				results[funcIndex] = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
+			}
+			if sourceFile != nil
+			{
+				code.sourceObjects.publishOne(sourceFile)
+			}
+		}
+	}
+	workerFailed = false
+	for w = 1; w < workers; w += 1
+	{
+		if !forked[w]
+		{
+			continue
+		}
+		status = os.Waitpid(pids[w])
+		if status != 0
+		{
+			workerFailed = true
+			_ = os.Remove(paths[w])
+			continue
+		}
+		if amd64ReadPreparedWorkerFile(paths[w], results) != 0
+		{
+			workerFailed = true
+		}
+	}
+	if workerFailed
+	{
+		ret nil, -1, 1
+	}
+	for i = 0; i < len(module.order); i += 1
+	{
+		if results[i] != nil and !results[i].valid
+		{
+			ret nil, i, 1
+		}
+	}
+	ret results, -1, 0
+}

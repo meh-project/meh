@@ -72,10 +72,15 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/meh-package.XXXXXX")
 active_pid=
 heartbeat_pid=
 active_step=
+cross_pids=
 cleanup()
 {
 	[ -z "$heartbeat_pid" ] || kill "$heartbeat_pid" 2>/dev/null || true
 	[ -z "$active_pid" ] || kill "$active_pid" 2>/dev/null || true
+	for pid in $cross_pids
+	do
+		kill "$pid" 2>/dev/null || true
+	done
 	rm -rf "$tmp"
 }
 interrupted()
@@ -517,15 +522,17 @@ package_target()
 		windows/*) set -- --shared-runtime external ;;
 		linux/*)
 			musl_arch=$(linux_musl_arch "$name")
-			tool=toolchain.$musl_arch-linux-musl
-			run_step "$name musl sysroot" "$driver" tool install "$tool"
-			sysroot=$(installed_sysroot "$tool" 1.2.5-r13)
-			if [ ! -f "$sysroot/lib/ld-musl-$musl_arch.so.1" ] || [ ! -f "$sysroot/usr/lib/Scrt1.o" ]; then
-				echo "error: incomplete $name musl sysroot: $sysroot" >&2
-				return 1
-			fi
 			triple=$musl_arch-unknown-linux-musl
-			set -- --sysroot "$sysroot"
+			if [ "$#" -eq 0 ]; then
+				tool=toolchain.$musl_arch-linux-musl
+				run_step "$name musl sysroot" "$driver" tool install "$tool"
+				sysroot=$(installed_sysroot "$tool" 1.2.5-r13)
+				if [ ! -f "$sysroot/lib/ld-musl-$musl_arch.so.1" ] || [ ! -f "$sysroot/usr/lib/Scrt1.o" ]; then
+					echo "error: incomplete $name musl sysroot: $sysroot" >&2
+					return 1
+				fi
+				set -- --sysroot "$sysroot"
+			fi
 			;;
 		esac
 		set -- "$driver" package "$root" -T "$triple" --format "$archive_format" --force --stdlib "$root/stdlib" "$@"
@@ -614,17 +621,136 @@ do
 	}
 done
 
-targets="linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64 windows/x86_64"
-for target in $targets
+linux_arm64_sysroot=
+linux_x86_64_sysroot=
+previous_linux_arm64=
+previous_linux_x86_64=
+for target in linux/arm64 linux/x86_64
 do
-	set --
+	previous=$(existing_release "$target") || previous=
 	case $target in
-	freebsd/arm64) previous=$previous_freebsd_arm64; set -- --sysroot "$arm64_sysroot" ;;
-	freebsd/x86_64) previous=$previous_freebsd_amd64; set -- --sysroot "$x86_64_sysroot" ;;
-	*) previous=$(existing_release "$target") || previous= ;;
+	linux/arm64) previous_linux_arm64=$previous ;;
+	linux/x86_64) previous_linux_x86_64=$previous ;;
 	esac
-	package_target "$target" "$previous" "$@"
+	[ -z "$previous" ] || continue
+	musl_arch=$(linux_musl_arch "$target")
+	tool=toolchain.$musl_arch-linux-musl
+	run_step "$target musl sysroot" "$driver" tool install "$tool"
+	sysroot=$(installed_sysroot "$tool" 1.2.5-r13)
+	[ -f "$sysroot/lib/ld-musl-$musl_arch.so.1" ] && [ -f "$sysroot/usr/lib/Scrt1.o" ] || {
+		echo "error: incomplete $target musl sysroot: $sysroot" >&2
+		exit 1
+	}
+	case $target in
+	linux/arm64) linux_arm64_sysroot=$sysroot ;;
+	linux/x86_64) linux_x86_64_sysroot=$sysroot ;;
+	esac
 done
+previous_windows_x86_64=$(existing_release windows/x86_64) || previous_windows_x86_64=
+
+host_cpus=4
+if [ "$(uname -s)" = Darwin ]; then
+	host_cpus=$(sysctl -n hw.ncpu 2>/dev/null || printf '4\n')
+elif command -v nproc >/dev/null 2>&1; then
+	host_cpus=$(nproc 2>/dev/null || printf '4\n')
+fi
+package_jobs=${MEH_PACKAGE_JOBS:-}
+if [ -z "$package_jobs" ]; then
+	if [ "$host_cpus" -ge 10 ]; then
+		package_jobs=3
+	elif [ "$host_cpus" -ge 4 ]; then
+		package_jobs=2
+	else
+		package_jobs=1
+	fi
+fi
+
+targets="linux/arm64 linux/x86_64 freebsd/arm64 freebsd/x86_64 windows/x86_64"
+if [ "$package_jobs" -le 1 ]; then
+	for target in $targets
+	do
+		set --
+		case $target in
+		linux/arm64) previous=$previous_linux_arm64; [ -z "$linux_arm64_sysroot" ] || set -- --sysroot "$linux_arm64_sysroot" ;;
+		linux/x86_64) previous=$previous_linux_x86_64; [ -z "$linux_x86_64_sysroot" ] || set -- --sysroot "$linux_x86_64_sysroot" ;;
+		freebsd/arm64) previous=$previous_freebsd_arm64; [ -z "$arm64_sysroot" ] || set -- --sysroot "$arm64_sysroot" ;;
+		freebsd/x86_64) previous=$previous_freebsd_amd64; [ -z "$x86_64_sysroot" ] || set -- --sysroot "$x86_64_sysroot" ;;
+		windows/x86_64) previous=$previous_windows_x86_64 ;;
+		esac
+		package_target "$target" "$previous" "$@"
+	done
+else
+	job_procs=${MEHPROCS:-$((host_cpus / package_jobs))}
+	[ "$job_procs" -ge 2 ] || job_procs=2
+	pending_targets=
+	for target in $targets
+	do
+		case $target in
+		linux/arm64) [ -z "$previous_linux_arm64" ] && pending_targets="$pending_targets $target" || package_target "$target" "$previous_linux_arm64" ;;
+		linux/x86_64) [ -z "$previous_linux_x86_64" ] && pending_targets="$pending_targets $target" || package_target "$target" "$previous_linux_x86_64" ;;
+		freebsd/arm64) [ -z "$previous_freebsd_arm64" ] && pending_targets="$pending_targets $target" || package_target "$target" "$previous_freebsd_arm64" ;;
+		freebsd/x86_64) [ -z "$previous_freebsd_amd64" ] && pending_targets="$pending_targets $target" || package_target "$target" "$previous_freebsd_amd64" ;;
+		windows/x86_64) [ -z "$previous_windows_x86_64" ] && pending_targets="$pending_targets $target" || package_target "$target" "$previous_windows_x86_64" ;;
+		esac
+	done
+	# Run cross-targets in bounded parallel waves (MEH_PACKAGE_JOBS, default 2-3).
+	while [ -n "$pending_targets" ]
+	do
+		wave_pids=
+		wave_names=
+		wave_count=0
+		next_pending=
+		for target in $pending_targets
+		do
+			if [ "$wave_count" -ge "$package_jobs" ]; then
+				next_pending="$next_pending $target"
+				continue
+			fi
+			wave_count=$((wave_count + 1))
+			safe_name=$(printf '%s' "$target" | tr '/' '-')
+			job_tmp=$tmp/job-$safe_name
+			job_log=$tmp/job-$safe_name.log
+			mkdir -p "$job_tmp"
+			set --
+			case $target in
+			linux/arm64) set -- --sysroot "$linux_arm64_sysroot" ;;
+			linux/x86_64) set -- --sysroot "$linux_x86_64_sysroot" ;;
+			freebsd/arm64) set -- --sysroot "$arm64_sysroot" ;;
+			freebsd/x86_64) set -- --sysroot "$x86_64_sysroot" ;;
+			esac
+			echo "package: $target: starting (parallel, MEHPROCS=$job_procs)" >&2
+			(
+				tmp=$job_tmp
+				MEHPROCS=$job_procs
+				export MEHPROCS
+				package_target "$target" "" "$@"
+			) >"$job_log" 2>&1 &
+			pid=$!
+			wave_pids="$wave_pids $pid"
+			wave_names="$wave_names $safe_name"
+			cross_pids="$cross_pids $pid"
+		done
+		wave_failed=0
+		set -- $wave_names
+		for pid in $wave_pids
+		do
+			safe_name=$1
+			shift
+			job_log=$tmp/job-$safe_name.log
+			if wait "$pid"; then
+				grep -E '^package: .* (done in |libraries )' "$job_log" >&2 || true
+			else
+				rc=$?
+				echo "package: $safe_name: failed (exit $rc); log follows:" >&2
+				cat "$job_log" >&2
+				wave_failed=1
+			fi
+		done
+		cross_pids=
+		[ "$wave_failed" -eq 0 ] || exit 1
+		pending_targets=$next_pending
+	done
+fi
 
 package_vscode()
 {

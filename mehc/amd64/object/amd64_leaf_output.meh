@@ -810,35 +810,96 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 	{
 		debugFunctions = new([]AMD64DebugFunction)
 	}
-	for f = module.order
+	shareCancellationPools = code.pipeline != "legacy" and !o.profileSymbols
+	sourceOrder = new([]string)
+	bySource = new(map[string][]int64)
+	sourceWeight = new(map[string]int64)
+	for funcIndex = 0; funcIndex < len(module.order); funcIndex += 1
 	{
+		f = module.order[funcIndex]
+		if !f.emitted
+		{
+			continue
+		}
+		module.collectCancellationLayout(f, compact, shareCancellationPools)
+		src = ""
+		if f.node != nil
+		{
+			src = f.node.source
+		}
+		group, exists = bySource[src]
+		if !exists
+		{
+			group = new([]int64)
+			bySource[src] = group
+			append(sourceOrder, src)
+		}
+		append(group, funcIndex)
+		sourceWeight[src] = sourceWeight[src] + len(f.operations) + 1
+	}
+	parallelPrepared:[]AMD64PreparedFunctionResult = nil
+	if (code.pipeline != "legacy" or compact) and len(sourceOrder) > 1
+	{
+		prepWorkers = compilerConcurrentJobBudget(128, len(sourceOrder))
+		if prepWorkers > 1
+		{
+			prepared, failedIndex, prepStatus = amd64PrepareFunctionsParallel(module, code, shortHomes, compact, o, prepWorkers, sourceOrder, bySource, sourceWeight)
+			if failedIndex >= 0
+			{
+				code.fail(module.order[failedIndex].node, "transformed stack exceeds the accepted scalar frame or alignment")
+				diagnosticMessage(code.error)
+				ret 1
+			}
+			if prepStatus != 0
+			{
+				diagnosticMessage("error: parallel amd64 object preparation worker failed")
+				ret 1
+			}
+			parallelPrepared = prepared
+		}
+	}
+	for funcIndex = 0; funcIndex < len(module.order); funcIndex += 1
+	{
+		f = module.order[funcIndex]
 		if !f.emitted
 		{
 			f.operations = nil
 			continue
 		}
-		module.collectCancellationLayout(f, compact, code.pipeline != "legacy" and !o.profileSymbols)
-		amd64PrepareFrameAnalysis(f)
-		alternative:[]amd64obj.Item = nil
-		expanded:[]amd64obj.Item = nil
-		if compact
+		functionItems:[]amd64obj.Item = nil
+		if parallelPrepared != nil and parallelPrepared[funcIndex] != nil
 		{
-			alternative = amd64SizeRegisterItems(f, module.apple)
-		}
-		if compact and f.sizeLoop != nil
-		{
-			expanded = amd64SizeLoopItems(f, module.apple)
+			res = parallelPrepared[funcIndex]
+			functionItems = res.items
+			f.prologueEnd = res.prologueEnd
+			f.operations = nil
 			f.sizeLoop = nil
+			parallelPrepared[funcIndex] = nil
 		}
-		functionItems, valid = amd64CachedMachineItems(f, code, module.apple, shortHomes, compact, o)
-		if !valid
+		else
 		{
-			code.fail(f.node, "transformed stack exceeds the accepted scalar frame or alignment")
-			diagnosticMessage(code.error)
-			ret 1
+			amd64PrepareFrameAnalysis(f)
+			alternative:[]amd64obj.Item = nil
+			expanded:[]amd64obj.Item = nil
+			if compact
+			{
+				alternative = amd64SizeRegisterItems(f, module.apple)
+			}
+			if compact and f.sizeLoop != nil
+			{
+				expanded = amd64SizeLoopItems(f, module.apple)
+				f.sizeLoop = nil
+			}
+			preparedItems, valid = amd64CachedMachineItems(f, code, module.apple, shortHomes, compact, o)
+			if !valid
+			{
+				code.fail(f.node, "transformed stack exceeds the accepted scalar frame or alignment")
+				diagnosticMessage(code.error)
+				ret 1
+			}
+			functionItems = amd64PreferSmallItems(preparedItems, alternative)
+			functionItems = amd64PreferSmallLoop(functionItems, expanded, f.constantData)
 		}
-		functionItems = amd64PreferSmallItems(functionItems, alternative)
-		functionItems = amd64PreferSmallLoop(functionItems, expanded, f.constantData)
 		if module.scalarStackChecks or module.rootedStackChecks or module.ownedStackChecks or module.rawStackChecks
 		{
 			if f.rawCallbackTarget != ""
@@ -999,7 +1060,10 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 			}
 		}
 	}
-	code.sourceObjects.publish()
+	if parallelPrepared == nil
+	{
+		code.sourceObjects.publish()
+	}
 	if len(module.externalTrampolines) > 0
 	{
 		trampTargets = new([]string)
