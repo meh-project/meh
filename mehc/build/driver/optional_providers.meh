@@ -170,6 +170,95 @@ fn mirrorOptionalProviderAlongsideStdlib(providerPath:string, stdlibPath:string,
 	}
 }
 
+fn optionalProviderOutputPath(id:string, o:BuildOptions) string
+{
+	spec = sharedProviderByID(id)
+	if spec == nil
+	{
+		ret ""
+	}
+	dir = os.PathJoin(artifactCacheRoot(), "optional-providers")
+	no = cloneBuildOptions(o)
+	no.force = false
+	no.planOptionalProviders = new(map[string]string)
+	clearMehkPlan(no)
+	if usesInternalDarwinLink(o)
+	{
+		no.debugInfo = false
+	}
+	no.sharedLibrary = true
+	no.emitAsm = false
+	no.staticLink = false
+	no.stripMode = "auto"
+	no.libraryWholeObject = true
+	no.sharedCheck = false
+	no.sharedScript = false
+	no.libraryNameOverride = spec.libName
+	no.sharedRuntime = "external"
+	no.sharedRuntimeExplicit = false
+	no.staticRuntime = false
+	no.staticStdlib = false
+	ret declarativeOptionalProviderOutput(dir, spec.id, no)
+}
+
+fn ensureSingleOptionalProvider(id:string, o:BuildOptions, allowAdjacent:bool) string, int64
+{
+	if len(o.externalProviders[id]) > 0
+	{
+		ret o.externalProviders[id], 0
+	}
+	cohortCached = o.planOptionalProviders[id]
+	if len(cohortCached) > 0 and os.Isreg(cohortCached)
+	{
+		o.externalProviders[id] = cohortCached
+		ret cohortCached, 0
+	}
+	adjacent = ""
+	if allowAdjacent
+	{
+		adjacent = findAdjacentOptionalProvider(o.externalStdlibPath, id, o)
+	}
+	if len(adjacent) > 0
+	{
+		o.externalProviders[id] = adjacent
+		o.planOptionalProviders[id] = adjacent
+		ret adjacent, 0
+	}
+	spec = sharedProviderByID(id)
+	if spec == nil
+	{
+		ret "", 0
+	}
+	dir = os.PathJoin(artifactCacheRoot(), "optional-providers")
+	cacheOpts = cloneBuildOptions(o)
+	cacheOpts.outputDir = ""
+	cache = declarativeMehLibraryDir(dir, cacheOpts)
+	if os.Mkdirall(cache, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create optional provider directory")
+		ret "", 1
+	}
+	lock, lockError = openCompilerCacheLock(os.PathJoin(cache, id + ".lock"))
+	if lockError != nil
+	{
+		diagnosticMessage("error: could not lock optional " + id + " provider build: " + lockError.str())
+		ret "", 1
+	}
+	providerPath, providerRC = buildSharedProviderOutput(spec, dir, o, o.externalRuntimePath, o.externalStdlibPath, o.externalProviders, true)
+	os.Close(lock)
+	if providerRC != 0
+	{
+		ret "", providerRC
+	}
+	o.externalProviders[id] = providerPath
+	o.planOptionalProviders[id] = providerPath
+	if o.command == "package" or o.command == "install" or o.installProviderPairs != nil
+	{
+		mirrorOptionalProviderAlongsideStdlib(providerPath, o.externalStdlibPath, o)
+	}
+	ret providerPath, 0
+}
+
 fn ensureOptionalSharedProviders(a:check.Analyzer, o:BuildOptions) int64
 {
 	if o.staticRuntime or o.staticStdlib or o.libraryWholeObject or len(o.externalRuntimePath) == 0 or len(o.externalStdlibPath) == 0
@@ -184,58 +273,135 @@ fn ensureOptionalSharedProviders(a:check.Analyzer, o:BuildOptions) int64
 	allowAdjacent = !o.force and o.command != "package" and (o.command != "install" or isInstalledCompilerLibDir(o.externalStdlibPath))
 	for id = needed
 	{
-		if len(o.externalProviders[id]) > 0
+		_, rc = ensureSingleOptionalProvider(id, o, allowAdjacent)
+		if rc != 0
+		{
+			ret rc
+		}
+	}
+	ret 0
+}
+
+// prebuildCompilerOptionalProviders builds the five compiler optional
+// providers in acyclic DAG waves so parallel target builds reuse them without
+// lock contention or duplicate work.
+fn prebuildCompilerOptionalProviders(pair:RuntimeProviderPair, o:BuildOptions) int64
+{
+	if pair == nil or len(pair.runtime) == 0 or len(pair.stdlib) == 0
+	{
+		ret 0
+	}
+	base = cloneBuildOptions(o)
+	base.externalRuntimePath = pair.runtime
+	base.externalStdlibPath = pair.stdlib
+	base.planOptionalProviders = pair.optional
+	base.externalProviders = new(map[string]string)
+	for k, v = pair.optional
+	{
+		base.externalProviders[k] = v
+	}
+	allowAdjacent = !base.force and base.command != "package" and (base.command != "install" or isInstalledCompilerLibDir(base.externalStdlibPath))
+	waves = [["compress", "check"], ["net"], ["toolchain", "script"]]
+	cpus = compilerEffectiveCPUs()
+	for wave = waves
+	{
+		pending = new([]string)
+		for id = wave
+		{
+			cached = pair.optional[id]
+			if len(cached) > 0 and os.Isreg(cached)
+			{
+				base.externalProviders[id] = cached
+				continue
+			}
+			append(pending, id)
+		}
+		if len(pending) == 0
 		{
 			continue
 		}
-		cohortCached = o.planOptionalProviders[id]
-		if len(cohortCached) > 0 and os.Isreg(cohortCached)
+		if len(pending) == 1 or compilerConcurrentJobBudget(512, len(pending)) <= 1
 		{
-			o.externalProviders[id] = cohortCached
+			for id = pending
+			{
+				path, rc = ensureSingleOptionalProvider(id, base, allowAdjacent)
+				if rc != 0
+				{
+					ret rc
+				}
+				if len(path) > 0
+				{
+					pair.optional[id] = path
+					base.externalProviders[id] = path
+				}
+			}
 			continue
 		}
-		adjacent = ""
-		if allowAdjacent
+		childID = pending[1]
+		parentID = pending[0]
+		childProcs = cpus / 2
+		if childProcs < 2
 		{
-			adjacent = findAdjacentOptionalProvider(o.externalStdlibPath, id, o)
+			childProcs = 2
 		}
-		if len(adjacent) > 0
+		pid = platformForkWorker()
+		if pid == 0
 		{
-			o.externalProviders[id] = adjacent
-			o.planOptionalProviders[id] = adjacent
+			_ = os.Setenv("MEHPROCS", childProcs.str())
+			_, rc = ensureSingleOptionalProvider(childID, base, allowAdjacent)
+			if rc != 0
+			{
+				platformExitWorker(rc)
+			}
+			platformExitWorker(0)
+		}
+		if pid < 0
+		{
+			for id = pending
+			{
+				path, rc = ensureSingleOptionalProvider(id, base, allowAdjacent)
+				if rc != 0
+				{
+					ret rc
+				}
+				if len(path) > 0
+				{
+					pair.optional[id] = path
+					base.externalProviders[id] = path
+				}
+			}
 			continue
 		}
-		spec = sharedProviderByID(id)
-		if spec == nil
+		oldProcs, hadProcs = os.Getenv("MEHPROCS")
+		_ = os.Setenv("MEHPROCS", childProcs.str())
+		parentPath, parentRC = ensureSingleOptionalProvider(parentID, base, allowAdjacent)
+		if hadProcs
 		{
-			continue
+			_ = os.Setenv("MEHPROCS", oldProcs)
 		}
-		dir = os.PathJoin(artifactCacheRoot(), "optional-providers")
-		cacheOpts = cloneBuildOptions(o)
-		cacheOpts.outputDir = ""
-		cache = declarativeMehLibraryDir(dir, cacheOpts)
-		if os.Mkdirall(cache, 0o755) != nil
+		else
 		{
-			diagnosticMessage("error: could not create optional provider directory")
+			_ = os.Unsetenv("MEHPROCS")
+		}
+		childStatus = os.Waitpid(pid)
+		if parentRC != 0
+		{
+			ret parentRC
+		}
+		if childStatus != 0
+		{
 			ret 1
 		}
-		lock, lockError = openCompilerCacheLock(os.PathJoin(cache, id + ".lock"))
-		if lockError != nil
+		if len(parentPath) > 0
 		{
-			diagnosticMessage("error: could not lock optional " + id + " provider build: " + lockError.str())
-			ret 1
+			pair.optional[parentID] = parentPath
+			base.externalProviders[parentID] = parentPath
 		}
-		providerPath, providerRC = buildSharedProviderOutput(spec, dir, o, o.externalRuntimePath, o.externalStdlibPath, o.externalProviders, true)
-		os.Close(lock)
-		if providerRC != 0
+		childPath = optionalProviderOutputPath(childID, base)
+		if len(childPath) > 0 and os.Isreg(childPath)
 		{
-			ret providerRC
-		}
-		o.externalProviders[id] = providerPath
-		o.planOptionalProviders[id] = providerPath
-		if o.command == "package" or o.command == "install" or o.installProviderPairs != nil
-		{
-			mirrorOptionalProviderAlongsideStdlib(providerPath, o.externalStdlibPath, o)
+			pair.optional[childID] = childPath
+			base.externalProviders[childID] = childPath
 		}
 	}
 	ret 0
