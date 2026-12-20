@@ -1,0 +1,224 @@
+@mod mehc
+@inc check
+@inc syntax
+
+class Arm64BorrowedScan
+{
+	hasForbidden:bool
+	hasCall:bool
+	reassigned:map[string]bool
+	mutatedFields:map[string]bool
+	declCounts:map[string]int64
+	decls:[]syntax.Node
+
+	fn init()
+	{
+		self.reassigned = new(map[string]bool)
+		self.mutatedFields = new(map[string]bool)
+		self.declCounts = new(map[string]int64)
+		self.decls = new([]syntax.Node)
+	}
+}
+
+fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
+{
+	if n == nil or scan.hasForbidden
+	{
+		ret
+	}
+	if n.kind == syntax.N.Defer or n.kind == syntax.N.Lambda or n.kind == syntax.N.MatchExpr or (n.kind == syntax.N.Unary and n.text == "&")
+	{
+		scan.hasForbidden = true
+		ret
+	}
+	if n.kind == syntax.N.MemberCall or n.kind == syntax.N.CallIndirect
+	{
+		scan.hasCall = true
+	}
+	else if n.kind == syntax.N.Call and n.text != "len"
+	{
+		if n.text == "free"
+		{
+			scan.hasForbidden = true
+			ret
+		}
+		scan.hasCall = true
+	}
+	if n.kind == syntax.N.VarDecl
+	{
+		if len(n.text) > 0 and n.text != "_"
+		{
+			scan.declCounts[n.text] = scan.declCounts[n.text] + 1
+			if len(n.parts) == 1 and !n.flag and n.value == 0 and n.text2 != "manual-defer-cell-alias"
+			{
+				append(scan.decls, n)
+			}
+		}
+	}
+	else if (n.kind == syntax.N.Assign or n.kind == syntax.N.Compound) and len(n.parts) >= 1
+	{
+		lhs = n.parts[0]
+		if lhs.kind == syntax.N.Name
+		{
+			scan.reassigned[lhs.text] = true
+		}
+		else if lhs.kind == syntax.N.Member
+		{
+			scan.mutatedFields[lhs.text] = true
+		}
+	}
+	else if n.kind == syntax.N.MultiAssign
+	{
+		for target = n.extra
+		{
+			if target.kind == syntax.N.Name and target.text != "_"
+			{
+				scan.reassigned[target.text] = true
+			}
+			else if target.kind == syntax.N.Member
+			{
+				scan.mutatedFields[target.text] = true
+			}
+		}
+	}
+	for child = n.parts
+	{
+		arm64ScanBorrowedNode(child, scan)
+	}
+	for child = n.extra
+	{
+		arm64ScanBorrowedNode(child, scan)
+	}
+	for child = n.more
+	{
+		arm64ScanBorrowedNode(child, scan)
+	}
+	for child = n.tail
+	{
+		arm64ScanBorrowedNode(child, scan)
+	}
+}
+
+fn arm64RecordScopeSlots(scope:Arm64LocalScope, slotOwners:map[int64]int64, nameSlot:map[string]int64, nameType:map[string]check.SType, seenKey:map[string]bool)
+{
+	if scope == nil
+	{
+		ret
+	}
+	for name, slot = scope.locals
+	{
+		key = name + ":" + slot.str()
+		if !seenKey[key]
+		{
+			seenKey[key] = true
+			slotOwners[slot] = slotOwners[slot] + 1
+		}
+		nameSlot[name] = slot
+		if scope.types[name] != nil
+		{
+			nameType[name] = scope.types[name]
+		}
+	}
+}
+
+// Identify read-only local aliases of live non-consumed parameters (or their
+// unmutated fields in call-free functions) and immortal string literals whose
+// retain/release pair can be safely elided.
+fn arm64ComputeBorrowedLocalSlots(function:syntax.Node, sig:check.FnSig, s:Arm64State) map[int64]bool
+{
+	borrowed = new(map[int64]bool)
+	if s.arenaMemory or s.usesCoroutines or s.debugInfo or s.tsan or s.ubsan or !s.optimiseMachine or s.statementBindings
+	{
+		ret borrowed
+	}
+	if sig == nil or sig.ownership == "manual" or sig.unsafe or sig.naked or function == nil
+	{
+		ret borrowed
+	}
+	scan = new Arm64BorrowedScan
+	for statement = function.tail
+	{
+		arm64ScanBorrowedNode(statement, scan)
+		if scan.hasForbidden
+		{
+			ret borrowed
+		}
+	}
+	if len(scan.decls) == 0
+	{
+		ret borrowed
+	}
+	slotOwners = new(map[int64]int64)
+	nameSlot = new(map[string]int64)
+	nameType = new(map[string]check.SType)
+	seenKey = new(map[string]bool)
+	arm64RecordScopeSlots(arm64CopyLocalScope(s), slotOwners, nameSlot, nameType, seenKey)
+	for _, scope = s.blockScopes
+	{
+		arm64RecordScopeSlots(scope, slotOwners, nameSlot, nameType, seenKey)
+	}
+	paramNames = new(map[string]bool)
+	safeParams = new(map[string]bool)
+	for i = 0; i < len(function.parts); i += 1
+	{
+		p = function.parts[i]
+		paramNames[p.text] = true
+		if scan.reassigned[p.text] or i >= len(sig.params)
+		{
+			continue
+		}
+		if function.text == "deinit" and p.text == "self"
+		{
+			continue
+		}
+		if arm64ConsumesClassParameter(sig, i, s) or arm64ConsumesCollectionParameter(sig, i, s) or arm64ConsumesInterfaceParameter(sig, i, s) or arm64ConsumesStructParameter(sig, i, s)
+		{
+			continue
+		}
+		safeParams[p.text] = true
+	}
+	for decl = scan.decls
+	{
+		name = decl.text
+		if scan.declCounts[name] != 1 or scan.reassigned[name] or paramNames[name]
+		{
+			continue
+		}
+		slot, hasSlot = nameSlot[name]
+		if !hasSlot or slotOwners[slot] != 1
+		{
+			continue
+		}
+		t = nameType[name]
+		isStr = arm64StringType(t)
+		isClass = arm64ClassReleasable(t, s)
+		if !isStr and !isClass
+		{
+			continue
+		}
+		rhs = decl.parts[0]
+		for rhs.kind == syntax.N.Group and len(rhs.parts) == 1
+		{
+			rhs = rhs.parts[0]
+		}
+		if arm64OwnedClass(rhs, s) or arm64OwnedString(rhs, s)
+		{
+			continue
+		}
+		if isStr and rhs.kind == syntax.N.StringLit
+		{
+			borrowed[slot] = true
+			continue
+		}
+		if rhs.kind == syntax.N.Name and len(rhs.boundGlobal) == 0 and safeParams[rhs.text]
+		{
+			borrowed[slot] = true
+			continue
+		}
+		if !scan.hasCall and rhs.kind == syntax.N.Member and len(rhs.parts) == 1 and rhs.parts[0].kind == syntax.N.Name and len(rhs.parts[0].boundGlobal) == 0 and !scan.mutatedFields[rhs.text] and safeParams[rhs.parts[0].text]
+		{
+			borrowed[slot] = true
+		}
+	}
+	ret borrowed
+}
