@@ -142,10 +142,11 @@ and timings under `/tmp/meh-build`.
 
 - `--memory=arc` (default): deterministic reference counting with low peak
   memory use (suitable for 2–4 GB machines; use `-j 1` on constrained hosts).
-  On ARM64, single-threaded builds use pointer-local register allocation,
-  inline ARC fast paths, and conservative borrowed-alias elision automatically.
+  Single-threaded builds use inline ARC fast paths automatically on both ARM64
+  and AMD64 (plus pointer-local register allocation and conservative
+  borrowed-alias elision on ARM64).
 - `--memory=arena`: opt-in 4 MiB chunk bump-pointer allocator that skips ARC
-  refcounting and `rawFree` (and suppresses ARC codegen on ARM64). Best suited
+  refcounting and `rawFree` and suppresses ARC codegen on ARM64 and AMD64. Best suited
   to short-lived batch tools, compilers, and high-speed packaging where higher
   peak RSS is acceptable. `defer` statements and value-type `struct` copies
   still run normally; automatic class `deinit` is skipped. Cannot be combined
