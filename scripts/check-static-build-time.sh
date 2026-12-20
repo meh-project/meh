@@ -17,8 +17,8 @@ for compiler in "$2" "$3"; do
 	builders+=("$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")")
 done
 
-export LC_ALL=C TMPDIR=/tmp/meh-build MEH_TRACE_PHASES=1
-unset MEH_CACHE_COMPILER_EPOCH MEH_ARM64_PIPELINE MEH_BACKEND MEH_BACKEND_OBJECT_ONLY MEH_STDLIB MEH_PATH MEH_RUNTIME
+export LC_ALL=C TMPDIR=/tmp/meh-build
+unset MEH_CACHE_COMPILER_EPOCH MEH_STDLIB MEH_PATH MEH_RUNTIME
 unset MEH_LEAK MEH_MEMORY_STATS MEH_CORO_STATS MEH_PROFILE_OUTPUT MEH_CORO_TRACE_OUTPUT
 mkdir -p "$TMPDIR"
 sh "$root/scripts/check-build-size.sh"
@@ -40,7 +40,14 @@ measure() {
 	git checkout --quiet --detach "$rev"
 	rm -rf -- "$MEH_CACHE_DIR"
 	rm -f mehc/mehc
-	if ! /usr/bin/time -p "$builder" build mehc --static > "$log" 2>&1; then
+	local extra_flags=()
+	local trace_env=()
+	if "$builder" build --help 2>&1 | grep -q -- '--trace-phases'; then
+		extra_flags+=(--trace-phases)
+	else
+		trace_env=(MEH_TRACE_PHASES=1)
+	fi
+	if ! env "${trace_env[@]}" /usr/bin/time -p "$builder" build mehc --static "${extra_flags[@]}" > "$log" 2>&1; then
 		tail -15 "$log" >&2
 		return 1
 	fi

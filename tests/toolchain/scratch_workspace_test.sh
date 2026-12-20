@@ -180,4 +180,21 @@ if [ "$(count_workspaces "$work/tmp_sig")" != "0" ]; then
 	exit 1
 fi
 
-printf 'PASS: scratch workspace, --save-temps, emit-ir stdout, and signal cleanup\n'
+# 7. CLI flags: -c/--emit-obj, --trace-phases, -j/--jobs, and --no-external-tools.
+TMPDIR=$work/tmp_build "$compiler" build --stdlib "$stdlib" --runtime none -c -j 1 --trace-phases --no-external-tools src/ok.meh -o "$work/ok.o" --force >"$work/flags.out" 2>"$work/flags.err"
+if [ ! -s "$work/ok.o" ]; then
+	printf 'FAIL: -c/--emit-obj did not emit object file\n' >&2
+	cat "$work/flags.err" >&2
+	exit 1
+fi
+if ! grep -q '^MEH_PHASE BEGIN ' "$work/flags.err"; then
+	printf 'FAIL: --trace-phases did not emit MEH_PHASE lines\n' >&2
+	cat "$work/flags.err" >&2
+	exit 1
+fi
+if [ "$(count_workspaces "$work/tmp_build")" != "0" ]; then
+	printf 'FAIL: flag test leaked scratch workspace\n' >&2
+	exit 1
+fi
+
+printf 'PASS: scratch workspace, --save-temps, emit-ir stdout, signal cleanup, and CLI flags\n'

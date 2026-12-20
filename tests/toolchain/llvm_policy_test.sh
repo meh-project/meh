@@ -20,7 +20,7 @@ exit 97
 TOOL
 	chmod +x "$tmp/$tool"
 done
-export CC="$tmp/cc" LD="$tmp/ld" MEH_EXTERNAL_TOOLS=allow
+export CC="$tmp/cc" LD="$tmp/ld"
 
 build()
 {
@@ -43,7 +43,7 @@ ln -s ../cc "$tmp/bin/cc"
 if (unset CC; PATH="$tmp/bin:$PATH" build); then fail 'default compiler unexpectedly succeeded'; fi
 [ "$(cat "$TOOL_LOG")" = cc ] || fail 'assembler did not use cc when CC was unset'
 rm "$TOOL_LOG"
-if (MEH_EXTERNAL_TOOLS=deny build); then fail 'in-process assembler unexpectedly succeeded'; fi
+if build --no-external-tools; then fail 'in-process assembler unexpectedly succeeded'; fi
 [ ! -e "$TOOL_LOG" ] || fail 'in-process assembler ran CC'
 cp "$tmp/original.S" "$tmp/start.S"
 
@@ -60,7 +60,7 @@ if build --linker "$tmp/selected"; then fail 'explicit linker unexpectedly succe
 [ "$(cat "$TOOL_LOG")" = selected ] || fail 'explicit linker did not override LD'
 rm "$TOOL_LOG"
 if build --linker mld; then fail 'in-process linker unexpectedly succeeded'; fi
-if (MEH_EXTERNAL_TOOLS=deny build); then fail 'in-process linker unexpectedly succeeded'; fi
+if build --no-external-tools; then fail 'in-process linker unexpectedly succeeded'; fi
 [ ! -e "$TOOL_LOG" ] || fail 'in-process linker ran LD'
 if [ -n "${MEH_TEST_ELF_LINKER:-}" ]; then
 	(LD="$MEH_TEST_ELF_LINKER" build) || fail 'external linker failed to finish the ELF'
