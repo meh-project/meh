@@ -45,6 +45,41 @@ fn arm64ReleaseCallbackCode(symbol:string, imported:bool, s:Arm64State) Arm64Cod
 	ret code
 }
 
+// Inline single-threaded retain/strRetain fast path: preserves x0 without a
+// call or stack spill, and uses 32-bit signed overflow (adds + b.vs) to leave
+// immortal objects (0x7FFFFFFF) untouched.
+fn arm64InlineRetainCode(s:Arm64State) Arm64Code
+{
+	done = arm64Label(s)
+	inc = arm64StackImmediate(arm64.ADDSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
+	ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([inc]), arm64ConditionalTargetCode(6, done), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64LabelCode(done)])
+}
+
+// Inline single-threaded release/strRelease fast path: decrements shared
+// objects (rc > 1) without a call, and branches to the existing runtime slow
+// path with [x0] still == 1 when the last reference is dropped.
+fn arm64InlineReleaseCode(slowPath:Arm64Code, s:Arm64State) Arm64Code
+{
+	slow = arm64Label(s)
+	done = arm64Label(s)
+	immortal = arm64StackImmediate(arm64.ADDSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
+	dec = arm64StackImmediate(arm64.SUBSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
+	ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([immortal]), arm64ConditionalTargetCode(6, done), arm64CodeInstructions([dec]), arm64ConditionalTargetCode(0, slow), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64JumpCode(done), arm64LabelCode(slow), slowPath, arm64LabelCode(done)])
+}
+
+fn arm64ReleaseStringCode(s:Arm64State) Arm64Code
+{
+	if s.arenaMemory
+	{
+		ret new Arm64Code
+	}
+	if s.inlineArc
+	{
+		ret arm64InlineReleaseCode(arm64CallCode("_mehfn.strRelease"), s)
+	}
+	ret arm64CallCode("_mehfn.strRelease")
+}
+
 fn arm64ReleaseClassCode(t:check.SType, s:Arm64State) Arm64Code
 {
 	if s.arenaMemory
@@ -53,7 +88,12 @@ fn arm64ReleaseClassCode(t:check.SType, s:Arm64State) Arm64Code
 	}
 	arm64UseClassDealloc(t, s)
 	symbol = arm64ClassDeallocSymbol(arm64ClassName(t, s))
-	ret arm64CodeJoin([arm64ReleaseCallbackCode(symbol, false, s), arm64CallCode("_mehfn.release")])
+	slowPath = arm64CodeJoin([arm64ReleaseCallbackCode(symbol, false, s), arm64CallCode("_mehfn.release")])
+	if s.inlineArc
+	{
+		ret arm64InlineReleaseCode(slowPath, s)
+	}
+	ret slowPath
 }
 
 fn arm64ReleaseStructCode(t:check.SType, s:Arm64State) Arm64Code
@@ -118,6 +158,10 @@ fn arm64RetainAtCode(symbol:string, offset:int64, s:Arm64State) Arm64Code
 	if s.arenaMemory
 	{
 		ret new Arm64Code
+	}
+	if s.inlineArc and (symbol == "_mehfn.retain" or symbol == "_mehfn.strRetain")
+	{
+		ret arm64InlineRetainCode(s)
 	}
 	if offset < 0 or offset > 32760 or offset % 8 != 0
 	{
