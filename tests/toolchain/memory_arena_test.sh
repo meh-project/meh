@@ -178,4 +178,118 @@ if "$compiler" build --memory=arena --runtime=full --stdlib "$stdlib" --runtime-
 	exit 1
 fi
 
+# 5. Single-threaded inline ARC + borrowed-alias + move() safety.
+cat >arc_inline.meh <<'MEH'
+@mod main
+
+class Counter
+{
+	n:int64
+}
+
+class Box
+{
+	v:int64
+	s:string
+	c:Counter
+
+	fn deinit()
+	{
+		if self.c != nil
+		{
+			self.c.n += 1
+		}
+	}
+}
+
+interface Greeter
+{
+	fn greet() string
+}
+
+class Hello
+{
+	prefix:string
+
+	fn greet() string
+	{
+		ret self.prefix + "!"
+	}
+}
+
+fn consume(x:take Box) int64
+{
+	ret x.v
+}
+
+fn churn(b:Box, s:string) int64
+{
+	a = b
+	c = a
+	t = s
+	u = t
+	lit = "immortal"
+	ret a.v + c.v + len(u) + len(lit)
+}
+
+fn testMove(b:Box) int64
+{
+	a = b
+	ret consume(move(a))
+}
+
+fn main() int64
+{
+	empty:Box = nil
+	if empty != nil
+	{
+		ret 1
+	}
+	ctr = new Counter
+	lit = "immortal"
+	heap = lit + "-heap"
+	total:int64 = 0
+	for i:int64 = 0; i < 50; i += 1
+	{
+		b = new Box
+		b.v = i
+		b.s = heap
+		b.c = ctr
+		total += churn(b, lit)
+		total += churn(b, heap)
+		total += testMove(b)
+	}
+	h = new Hello
+	h.prefix = "hi"
+	g:Greeter = h
+	g2 = g
+	if g2.greet() != "hi!"
+	{
+		ret 2
+	}
+	if ctr.n != 50
+	{
+		ret 3
+	}
+	if total != 7975
+	{
+		ret 4
+	}
+	ret 0
+}
+MEH
+
+"$compiler" build --memory=arc --static-runtime --static-stdlib --stdlib "$stdlib" --runtime-dir "$runtime_dir" -o arc_inline arc_inline.meh
+./arc_inline
+
+# 6. Cross-build AMD64 coverage on Darwin hosts (plus Rosetta execution if available).
+if [ "$(uname -s)" = "Darwin" ]; then
+	"$compiler" build --target darwin/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" --runtime-dir "$runtime_dir" -o arena_amd64 arena_app.meh
+	"$compiler" build --target darwin/x86_64 --memory=arc --static-runtime --static-stdlib --stdlib "$stdlib" --runtime-dir "$runtime_dir" -o arc_inline_amd64 arc_inline.meh
+	if arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+		./arena_amd64
+		./arc_inline_amd64
+	fi
+fi
+
 printf 'PASS: memory_arena_test.sh\n'
