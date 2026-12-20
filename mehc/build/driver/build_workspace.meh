@@ -1,13 +1,153 @@
+@inc math/rand
 @inc os
+@inc strings
 @mod mehc
+
+mut invocationScratchRoot:string = ""
+mut invocationScratchOwnerPid:int64 = -1
+mut invocationScratchSeq:int64 = 0
+mut invocationSaveTemps:bool = false
+mut invocationSignalsArmed:bool = false
+
+fn configureInvocationWorkspace(saveTemps:bool)
+{
+	if saveTemps
+	{
+		invocationSaveTemps = true
+	}
+}
+
+fn scratchBaseDirectory() string
+{
+	envDir, hasEnv = os.Getenv("MEH_TMPDIR")
+	if hasEnv and len(envDir) > 0
+	{
+		ret envDir
+	}
+	if invocationSaveTemps
+	{
+		ret "build"
+	}
+	tmp = os.Tempdir()
+	if len(tmp) == 0
+	{
+		ret "/tmp"
+	}
+	ret tmp
+}
+
+fn scratchRandomHex() string
+{
+	raw, err = rand.Random(6)
+	if err != nil or len(raw) == 0
+	{
+		ret nano().str()
+	}
+	digits = strbytes("0123456789abcdef")
+	out = bytes(len(raw) * 2)
+	for i = 0; i < len(raw); i += 1
+	{
+		v = int64(raw[i])
+		out[i * 2] = digits[(v >> 4) & 0x0f]
+		out[(i * 2) + 1] = digits[v & 0x0f]
+	}
+	ret str(out, 0, len(out))
+}
+
+fn armInvocationSignalCleanup()
+{
+	if invocationSignalsArmed
+	{
+		ret
+	}
+	intErr = os.WatchSignal(os.SIGINT)
+	termErr = os.WatchSignal(os.SIGTERM)
+	if intErr == nil or termErr == nil
+	{
+		invocationSignalsArmed = true
+	}
+}
+
+fn disarmInvocationSignalCleanup()
+{
+	if !invocationSignalsArmed
+	{
+		ret
+	}
+	invocationSignalsArmed = false
+	_ = os.UnwatchSignal(os.SIGINT)
+	_ = os.UnwatchSignal(os.SIGTERM)
+}
+
+fn disarmForkedWorkerSignals()
+{
+	if invocationSignalsArmed
+	{
+		invocationSignalsArmed = false
+		_ = os.DefaultSignal(os.SIGINT)
+		_ = os.DefaultSignal(os.SIGTERM)
+	}
+}
+
+fn ensureInvocationWorkspace() string
+{
+	pid = os.Pid()
+	if len(invocationScratchRoot) > 0 and invocationScratchOwnerPid == pid
+	{
+		ret invocationScratchRoot
+	}
+	base = scratchBaseDirectory()
+	root = os.PathJoin(base, "mehc-" + pid.str() + "-" + scratchRandomHex())
+	err = os.Mkdirall(root, 0o700)
+	if err != nil
+	{
+		// Fall back to a unique path under os.Tempdir() if base is unwritable.
+		fallback = os.Tempdir()
+		if len(fallback) == 0
+		{
+			fallback = "/tmp"
+		}
+		if fallback != base
+		{
+			root = os.PathJoin(fallback, "mehc-" + pid.str() + "-" + scratchRandomHex())
+			_ = os.Mkdirall(root, 0o700)
+		}
+	}
+	invocationScratchRoot = root
+	invocationScratchOwnerPid = pid
+	invocationScratchSeq = 0
+	armInvocationSignalCleanup()
+	ret root
+}
+
+fn scratchSubdir(label:string) string
+{
+	checkInterruptSignal()
+	root = ensureInvocationWorkspace()
+	invocationScratchSeq += 1
+	tag = label
+	if len(tag) == 0
+	{
+		tag = "work"
+	}
+	ret os.PathJoin(root, tag + "-" + invocationScratchSeq.str())
+}
 
 fn buildWorkspace() string
 {
-	ret os.Tempdir() + "/mehc-build-" + os.Pid().str() + "-" + nano().str()
+	ret scratchSubdir("work")
 }
 
 fn cleanupBuildWorkspace(path:string)
 {
+	if len(path) == 0
+	{
+		ret
+	}
+	if len(invocationScratchRoot) > 0 and (path == invocationScratchRoot or strings.HasPrefix(path, invocationScratchRoot + "/") or strings.HasPrefix(path, invocationScratchRoot + "\\"))
+	{
+		ret
+	}
 	if !os.Exists(path)
 	{
 		ret
@@ -17,6 +157,54 @@ fn cleanupBuildWorkspace(path:string)
 	{
 		diagnosticMessage("error: could not remove temporary build workspace '" + path + "': " + err)
 	}
+}
+
+fn cleanupInvocationWorkspace()
+{
+	if len(invocationScratchRoot) == 0 or invocationScratchOwnerPid != os.Pid()
+	{
+		ret
+	}
+	root = invocationScratchRoot
+	save = invocationSaveTemps
+	invocationScratchRoot = ""
+	invocationScratchOwnerPid = -1
+	invocationScratchSeq = 0
+	disarmInvocationSignalCleanup()
+	if save
+	{
+		if os.Exists(root)
+		{
+			eprintln("saved temps in " + root)
+		}
+		ret
+	}
+	if !os.Exists(root)
+	{
+		ret
+	}
+	err = removeTree(root)
+	if len(err) > 0
+	{
+		diagnosticMessage("error: could not remove temporary build workspace '" + root + "': " + err)
+	}
+}
+
+fn checkInterruptSignal()
+{
+	if !invocationSignalsArmed or invocationScratchOwnerPid != os.Pid()
+	{
+		ret
+	}
+	sig, err = os.PollSignal()
+	if err != nil or (sig != os.SIGINT and sig != os.SIGTERM)
+	{
+		ret
+	}
+	endCompilerExecution()
+	_ = os.ResetSignal(sig)
+	_ = os.Signal(os.Pid(), sig)
+	exit(128 + sig)
 }
 
 class NativeCompileJob
@@ -41,8 +229,10 @@ class NativeCompileResult
 
 fn runNativeCompile(args:[]string) NativeCompileResult
 {
+	checkInterruptSignal()
 	result = new NativeCompileResult
 	out, e = os.Run(args)
+	checkInterruptSignal()
 	if e != nil
 	{
 		result.error = e.str()
@@ -124,6 +314,7 @@ fn compileNativeJobs(jobs:[]NativeCompileJob) []NativeCompileResult
 			idx = batchIndices[i]
 			job = jobs[idx]
 			rc = os.Waitpid(batchPids[i])
+			checkInterruptSignal()
 			result = new NativeCompileResult
 			result.index = job.index
 			result.source = job.source
