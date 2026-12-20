@@ -91,8 +91,8 @@ command names, flags, option values and paths.
 LLVM code generation and `emit-ir` are reserved for experimental WASI builds.
 Supported native builds use Meh's in-process assembler and linker by default.
 External fallback uses `CC` or `cc` and `LD` or the platform's default linker.
-Use `--cc` or `--linker` to select tools explicitly, or set
-`MEH_EXTERNAL_TOOLS=deny` to require in-process build tools for native targets.
+Use `--cc` or `--linker` to select tools explicitly, or pass
+`--no-external-tools` to require in-process build tools for native targets.
 Windows builds resolve COFF default-library names through the source directory,
 the selected SDK library directories and `LIB`. With standalone `mld --pe`,
 use `-L DIR` to add a library directory.
@@ -135,6 +135,21 @@ outputs. It fails when at least two pairs exceed the wall-time budget of 5% or a
 ARM64 reachability or function-generation budget of 10%. Each failing pair
 must also exceed one second for that metric. The check records per-build traces
 and timings under `/tmp/meh-build`.
+
+## Memory modes
+
+`mehc build` selects the memory management strategy with `--memory`:
+
+- `--memory=arc` (default): deterministic reference counting with low peak
+  memory use (suitable for 2–4 GB machines; use `-j 1` on constrained hosts).
+  On ARM64, single-threaded builds use pointer-local register allocation,
+  inline ARC fast paths, and conservative borrowed-alias elision automatically.
+- `--memory=arena`: opt-in 4 MiB chunk bump-pointer allocator that skips ARC
+  refcounting and `rawFree` (and suppresses ARC codegen on ARM64). Best suited
+  to short-lived batch tools, compilers, and high-speed packaging where higher
+  peak RSS is acceptable. `defer` statements and value-type `struct` copies
+  still run normally; automatic class `deinit` is skipped. Cannot be combined
+  with `--leakcheck` or `--runtime=full`.
 
 ## Memory operation tracing
 
