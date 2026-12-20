@@ -146,6 +146,88 @@ fn coroFrameRelease(block:uint64)
 	}
 }
 
+const CoroFrameNodeCacheStride:int64 = 64
+const CoroFrameNodeCacheLimit:int64 = 16
+mut coroFrameNodeCache:uint64 = 0
+
+fn coroFrameNodeSlot() uint64
+{
+	if coroRaceEnabled or runtimeDiagnosticsEnabled
+	{
+		ret 0
+	}
+	worker = meh_tls_worker_get()
+	if worker == uint(0)
+	{
+		ret 0
+	}
+	index = rawLoad64(worker, 32) + 1
+	if index <= 0 or index >= CoroCounterMaxSlots
+	{
+		ret 0
+	}
+	cache = coroFrameNodeCache
+	if cache == uint(0)
+	{
+		coroStateLockEnter()
+		cache = coroFrameNodeCache
+		if cache == uint(0)
+		{
+			bytes = uint(CoroCounterMaxSlots * CoroFrameNodeCacheStride)
+			cache = rawAlloc(bytes)
+			if cache != uint(0)
+			{
+				meh_memzero_bytes(cache, bytes)
+				coroFrameNodeCache = cache
+			}
+		}
+		coroStateLockExit()
+		if cache == uint(0)
+		{
+			ret 0
+		}
+	}
+	ret cache + uint(index * CoroFrameNodeCacheStride)
+}
+
+fn coroFrameNodeAcquire() uint64
+{
+	slot = coroFrameNodeSlot()
+	if slot != uint(0)
+	{
+		node = rawLoadPtr(slot, 0)
+		if node != uint(0)
+		{
+			rawStorePtr(slot, 0, rawLoadPtr(node, 0))
+			rawStore64(slot, 8, rawLoad64(slot, 8) - 1)
+			ret node
+		}
+	}
+	// Compiler-generated frame registration is outside the application budget.
+	ret allocMeasuredRequest(32, false)
+}
+
+fn coroFrameNodeRelease(node:uint64)
+{
+	if node == uint(0)
+	{
+		ret
+	}
+	slot = coroFrameNodeSlot()
+	if slot != uint(0)
+	{
+		count = rawLoad64(slot, 8)
+		if count < CoroFrameNodeCacheLimit
+		{
+			rawStorePtr(node, 0, rawLoadPtr(slot, 0))
+			rawStorePtr(slot, 0, node)
+			rawStore64(slot, 8, count + 1)
+			ret
+		}
+	}
+	rawFree(node)
+}
+
 // Resolve a frame table only after allocation and any prologue stack growth.
 // These bridges must remain out of line: offset belongs to their caller's FP.
 fn coroFrameRegister(offset:int64, release:uint64)
@@ -159,8 +241,7 @@ fn coroFrameRegister(offset:int64, release:uint64)
 	{
 		ret
 	}
-	// Compiler-generated frame registration is outside the application budget.
-	node = allocMeasuredRequest(32, false)
+	node = coroFrameNodeAcquire()
 	caller = rawLoadPtr(meh_current_fp(), 0)
 	address = meh_relocate_address(caller, offset)
 	rawStorePtr(node, 0, rawLoadPtr(coro, CoroDescriptorChannelCleanupOffset))
@@ -190,7 +271,7 @@ fn coroFrameForget(offset:int64)
 		if rawLoadPtr(node, 8) == address
 		{
 			rawStorePtr(link, 0, rawLoadPtr(node, 0))
-			rawFree(node)
+			coroFrameNodeRelease(node)
 			ret
 		}
 		link = node
