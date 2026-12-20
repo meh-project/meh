@@ -37,3 +37,6 @@ ARM64, and Windows on AMD64.
   `amd64_parallel_prepare`, `optional_providers`, and `build_mehk` can migrate
   from `fork()` workers to coroutines, and switch `mehc` signal cleanup from
   `os.WatchSignal` to `os.OnSignal`.
+- Drive multi-target release packaging from `mehkfile` inside `mehc` with a
+  single shared worker and memory budget rather than spawning parallel `mehc`
+  processes from `./package`.
