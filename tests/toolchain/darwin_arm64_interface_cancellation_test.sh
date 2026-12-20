@@ -18,11 +18,11 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 printf 'meh leak report: 0 object(s) never freed (0 bytes total)\n' > "$tmp/expected.stderr"
-export MEH_CACHE_DIR="$tmp/cache" MEH_TRACE_PHASES=1
+export MEH_CACHE_DIR="$tmp/cache"
 fixtures="$root/tests/toolchain/fixtures"
 for source in "$fixtures/amd64_hosted/interface_call_arguments/main.meh" "$fixtures/arm64_interface_argument_cancellation.meh"; do
 	if ! "$timeout_bin" -k 5 180 "$compiler" build "$source" --target darwin/arm64 --stdlib "$stdlib" \
-		--runtime full --static-runtime --static-stdlib --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then
+		--runtime full --static-runtime --static-stdlib --trace-phases --force -o "$tmp/program" > "$tmp/build.log" 2>&1; then
 		cat "$tmp/build.log" >&2
 		exit 1
 	fi

@@ -1,0 +1,340 @@
+@mod mehc
+@inc check
+@inc strings
+@inc syntax
+
+// Per-function conservative suspension reachability for Darwin/arm64.
+// Cooperative coroutine cancellation can only interrupt a frame while it is
+// parked at a suspension point (channel op, select, coroutine scope wait,
+// synchronisation wait, or a callee that may suspend). Functions proven unable
+// to suspend never need frame or temporary cancellation tables.
+
+fn arm64FunctionCanSuspend(function:syntax.Node, sig:check.FnSig, s:Arm64State) bool
+{
+	if !s.usesCoroutines
+	{
+		ret false
+	}
+	if !s.suspendingAnalysisReady or function == nil
+	{
+		ret true
+	}
+	if sig != nil and sig.module == "runtime" and function.text == "RenderTemplate" and function.source == s.runtimeSourcePath + "/fmt.meh"
+	{
+		ret true
+	}
+	ret s.suspendingFunctions[arm64StatementKey(function)]
+}
+
+fn arm64NonSuspendingBuiltinCall(name:string) bool
+{
+	ret name == "len" or name == "cap" or name == "append" or name == "delete" or name == "new" or name == "copy" or name == "str" or name == "int" or name == "uint" or name == "float" or name == "byte" or name == "bool" or name == "error" or name == "min" or name == "max" or name == "abs" or name == "print" or name == "println" or name == "eprint" or name == "eprintln" or name == "panic" or name == "abort" or name == "assert" or name == "close" or name == "sizeof" or name == "alignof" or name == "offsetof" or name == "typeof" or name == "make" or name == "rawAlloc" or name == "rawFree" or name == "rawLoad8" or name == "rawLoad16" or name == "rawLoad32" or name == "rawLoad64" or name == "rawLoadPtr" or name == "rawStore8" or name == "rawStore16" or name == "rawStore32" or name == "rawStore64" or name == "rawStorePtr"
+}
+
+fn arm64NonSuspendingExternalFunction(name:string, sig:check.FnSig) bool
+{
+	if sig == nil
+	{
+		ret false
+	}
+	if arm64CExtern(sig)
+	{
+		ret true
+	}
+	mod = sig.module
+	if mod == "strings" or mod == "bytes" or mod == "math" or mod == "strconv" or mod == "unicode" or mod == "hash" or mod == "crypto" or mod == "path" or mod == "filepath" or mod == "sort" or mod == "compress" or mod == "syntax" or mod == "compiler" or mod == "asm" or mod == "link" or mod == "macho" or mod == "elf" or mod == "pe" or mod == "coff" or mod == "encoding" or mod == "json" or mod == "hex" or mod == "base64" or mod == "binary" or mod == "regexp" or mod == "flag" or mod == "check" or mod == "runtime"
+	{
+		ret true
+	}
+	if strings.HasPrefix(mod, "asm/") or strings.HasPrefix(mod, "link/") or strings.HasPrefix(mod, "compress/") or strings.HasPrefix(mod, "encoding/") or strings.HasPrefix(mod, "crypto/") or strings.HasPrefix(mod, "hash/")
+	{
+		ret true
+	}
+	if mod == "os"
+	{
+		ret sig.abiSymbol != "mehfn.os.OnSignal" and sig.abiSymbol != "mehfn.os.ResetSignal" and name != "os.OnSignal" and name != "os.ResetSignal"
+	}
+	if mod == "fmt"
+	{
+		ret sig.abiSymbol != "mehfn.fmt.RenderTemplate" and name != "fmt.RenderTemplate"
+	}
+	ret false
+}
+
+fn arm64SuspensionMethodSuffix(name:string) string
+{
+	for i = len(name) - 1; i >= 0; i -= 1
+	{
+		if name[i] == uint8('.')
+		{
+			if (i + 1) >= len(name)
+			{
+				ret ""
+			}
+			ret name[i + 1:nil]
+		}
+	}
+	ret ""
+}
+
+fn arm64FunctionHasChannelParam(sig:check.FnSig) bool
+{
+	if sig == nil
+	{
+		ret false
+	}
+	for t = sig.params
+	{
+		if t != nil and t.kind == check.TK.Chan
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn arm64ScanSuspensionNode(n:syntax.Node, s:Arm64State, edges:map[string]bool, methodNames:map[string][]string, externalMethodSuspends:map[string]bool, interfaceMethods:map[string]bool, hasChanParam:bool) bool
+{
+	if n == nil
+	{
+		ret false
+	}
+	if n.kind == syntax.N.Co or n.kind == syntax.N.Select or n.kind == syntax.N.SelectCase or n.kind == syntax.N.Send or n.kind == syntax.N.Recv or n.kind == syntax.N.CallIndirect or arm64CoroutineBuiltin(n)
+	{
+		ret true
+	}
+	if n.kind == syntax.N.For and n.flag
+	{
+		scope = s.blockScopes[n.text2]
+		if scope != nil and scope.types[n.text2] != nil and scope.types[n.text2].kind == check.TK.Chan
+		{
+			ret true
+		}
+		if scope == nil and hasChanParam
+		{
+			ret true
+		}
+	}
+	if n.kind == syntax.N.MemberCall
+	{
+		if n.text == "send" or n.text == "recv" or n.text == "lock" or n.text == "wait" or n.text == "rlock"
+		{
+			ret true
+		}
+		if s.libraryMode and interfaceMethods[n.text]
+		{
+			ret true
+		}
+		if externalMethodSuspends[n.text]
+		{
+			ret true
+		}
+		targets = methodNames[n.text]
+		for target = targets
+		{
+			edges[target] = true
+		}
+	}
+	else if n.kind == syntax.N.Call
+	{
+		if !arm64NonSuspendingBuiltinCall(n.text)
+		{
+			callee = s.functions[n.text]
+			calleeSig = s.signatures[n.text]
+			if callee != nil and callee.kind == syntax.N.Function and (calleeSig == nil or !calleeSig.isExtern)
+			{
+				edges[n.text] = true
+			}
+			else if !arm64NonSuspendingExternalFunction(n.text, calleeSig)
+			{
+				ret true
+			}
+		}
+	}
+	for child = n.parts
+	{
+		if arm64ScanSuspensionNode(child, s, edges, methodNames, externalMethodSuspends, interfaceMethods, hasChanParam)
+		{
+			ret true
+		}
+	}
+	for child = n.extra
+	{
+		if arm64ScanSuspensionNode(child, s, edges, methodNames, externalMethodSuspends, interfaceMethods, hasChanParam)
+		{
+			ret true
+		}
+	}
+	for child = n.more
+	{
+		if arm64ScanSuspensionNode(child, s, edges, methodNames, externalMethodSuspends, interfaceMethods, hasChanParam)
+		{
+			ret true
+		}
+	}
+	for child = n.tail
+	{
+		if arm64ScanSuspensionNode(child, s, edges, methodNames, externalMethodSuspends, interfaceMethods, hasChanParam)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn arm64ComputeSuspendingFunctions(s:Arm64State)
+{
+	s.suspendingFunctions = new(map[uint64]bool)
+	s.suspendingAnalysisReady = false
+	if !s.usesCoroutines
+	{
+		ret
+	}
+	methodNames = new(map[string][]string)
+	externalMethodSuspends = new(map[string]bool)
+	interfaceMethods = new(map[string]bool)
+	for _, iface = s.interfaces
+	{
+		if iface == nil
+		{
+			continue
+		}
+		for methodName, _ = iface.methods
+		{
+			interfaceMethods[methodName] = true
+		}
+	}
+	for name, function = s.functions
+	{
+		if function == nil or function.kind != syntax.N.Function
+		{
+			continue
+		}
+		sig = s.signatures[name]
+		if sig != nil and sig.isExtern
+		{
+			continue
+		}
+		suffix = arm64SuspensionMethodSuffix(name)
+		if len(suffix) > 0
+		{
+			list = methodNames[suffix]
+			if list == nil
+			{
+				list = new([]string)
+			}
+			append(list, name)
+			methodNames[suffix] = list
+		}
+	}
+	for name, sig = s.signatures
+	{
+		if sig == nil
+		{
+			continue
+		}
+		function = s.functions[name]
+		if function != nil and function.kind == syntax.N.Function and !sig.isExtern
+		{
+			continue
+		}
+		suffix = arm64SuspensionMethodSuffix(name)
+		if len(suffix) > 0 and !arm64NonSuspendingExternalFunction(name, sig)
+		{
+			externalMethodSuspends[suffix] = true
+		}
+	}
+	suspendsByName = new(map[string]bool)
+	callGraph = new(map[string][]string)
+	for name, function = s.functions
+	{
+		if function == nil or function.kind != syntax.N.Function
+		{
+			continue
+		}
+		sig = s.signatures[name]
+		if sig != nil and sig.isExtern
+		{
+			if !arm64NonSuspendingExternalFunction(name, sig)
+			{
+				suspendsByName[name] = true
+			}
+			continue
+		}
+		edges = new(map[string]bool)
+		hasChanParam = arm64FunctionHasChannelParam(sig)
+		direct = false
+		for stmt = function.tail
+		{
+			if arm64ScanSuspensionNode(stmt, s, edges, methodNames, externalMethodSuspends, interfaceMethods, hasChanParam)
+			{
+				direct = true
+				break
+			}
+		}
+		if direct
+		{
+			suspendsByName[name] = true
+			continue
+		}
+		edgeList = new([]string)
+		for target, _ = edges
+		{
+			append(edgeList, target)
+		}
+		callGraph[name] = edgeList
+	}
+	changed = true
+	for changed
+	{
+		changed = false
+		for name, edgeList = callGraph
+		{
+			if suspendsByName[name]
+			{
+				continue
+			}
+			for target = edgeList
+			{
+				if suspendsByName[target]
+				{
+					suspendsByName[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	// If any reachable class destructor can suspend, releasing a managed value
+	// during scope exit or reassignment could suspend in any function.
+	destructorSuspends = false
+	for name, _ = suspendsByName
+	{
+		if strings.HasSuffix(name, ".deinit")
+		{
+			destructorSuspends = true
+			break
+		}
+	}
+	if destructorSuspends
+	{
+		for _, function = s.functions
+		{
+			if function != nil and function.kind == syntax.N.Function
+			{
+				s.suspendingFunctions[arm64StatementKey(function)] = true
+			}
+		}
+		s.suspendingAnalysisReady = true
+		ret
+	}
+	for name, _ = suspendsByName
+	{
+		function = s.functions[name]
+		if function != nil and function.kind == syntax.N.Function
+		{
+			s.suspendingFunctions[arm64StatementKey(function)] = true
+		}
+	}
+	s.suspendingAnalysisReady = true
+}
