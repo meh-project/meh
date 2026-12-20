@@ -1,0 +1,215 @@
+@mod mehc
+@inc check
+@inc compiler
+@inc syntax
+
+class AMD64BorrowedScan
+{
+	hasForbidden:bool
+	hasCall:bool
+	reassigned:map[string]bool
+	mutatedFields:map[string]bool
+	declCounts:map[string]int64
+	decls:[]syntax.Node
+
+	fn init()
+	{
+		self.reassigned = new(map[string]bool)
+		self.mutatedFields = new(map[string]bool)
+		self.declCounts = new(map[string]int64)
+		self.decls = new([]syntax.Node)
+	}
+}
+
+fn amd64ScanBorrowedNode(n:syntax.Node, scan:AMD64BorrowedScan)
+{
+	if n == nil or scan.hasForbidden
+	{
+		ret
+	}
+	if n.kind == syntax.N.Defer or n.kind == syntax.N.Lambda or n.kind == syntax.N.MatchExpr or (n.kind == syntax.N.Unary and n.text == "&")
+	{
+		scan.hasForbidden = true
+		ret
+	}
+	if n.kind == syntax.N.MemberCall or n.kind == syntax.N.CallIndirect
+	{
+		scan.hasCall = true
+	}
+	else if n.kind == syntax.N.Call and n.text != "len"
+	{
+		if n.text == "free"
+		{
+			scan.hasForbidden = true
+			ret
+		}
+		if n.text == "move" or n.text == "take"
+		{
+			if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
+			{
+				scan.reassigned[n.parts[0].text] = true
+			}
+			else
+			{
+				scan.hasForbidden = true
+				ret
+			}
+		}
+		scan.hasCall = true
+	}
+	if n.kind == syntax.N.VarDecl
+	{
+		if len(n.text) > 0 and n.text != "_"
+		{
+			scan.declCounts[n.text] = scan.declCounts[n.text] + 1
+			if len(n.parts) == 1 and !n.flag and n.value == 0 and n.text2 != "manual-defer-cell-alias"
+			{
+				append(scan.decls, n)
+			}
+		}
+	}
+	else if (n.kind == syntax.N.Assign or n.kind == syntax.N.Compound) and len(n.parts) >= 1
+	{
+		lhs = n.parts[0]
+		if lhs.kind == syntax.N.Name
+		{
+			scan.reassigned[lhs.text] = true
+		}
+		else if lhs.kind == syntax.N.Member
+		{
+			scan.mutatedFields[lhs.text] = true
+		}
+	}
+	else if n.kind == syntax.N.MultiAssign
+	{
+		for target = n.extra
+		{
+			if target.kind == syntax.N.Name and target.text != "_"
+			{
+				scan.reassigned[target.text] = true
+			}
+			else if target.kind == syntax.N.Member
+			{
+				scan.mutatedFields[target.text] = true
+			}
+		}
+	}
+	for child = n.parts
+	{
+		amd64ScanBorrowedNode(child, scan)
+	}
+	for child = n.extra
+	{
+		amd64ScanBorrowedNode(child, scan)
+	}
+	for child = n.more
+	{
+		amd64ScanBorrowedNode(child, scan)
+	}
+	for child = n.tail
+	{
+		amd64ScanBorrowedNode(child, scan)
+	}
+}
+
+extend class AMD64LeafCode
+{
+	// Mark read-only local aliases of live borrowed parameters (or their
+	// unmutated fields in call-free functions) and immortal string literals
+	// so their retain/release pairs can be safely elided.
+	fn planBorrowedLocalAliases(function:syntax.Node)
+	{
+		if self.heap == nil or self.module == nil or self.module.arenaMemory or self.module.coroutineCalls or self.module.threadSanitizer or self.module.addressSanitizer or self.module.checkedArithmetic or self.pipeline == "legacy" or self.cancellationBase != 0
+		{
+			ret
+		}
+		sig = self.currentFunction.sig
+		if sig == nil or sig.ownership == "manual" or sig.unsafe or sig.naked or function == nil or function.text == "deinit"
+		{
+			ret
+		}
+		scan = new AMD64BorrowedScan
+		for statement = function.tail
+		{
+			amd64ScanBorrowedNode(statement, scan)
+			if scan.hasForbidden
+			{
+				ret
+			}
+		}
+		if len(scan.decls) == 0
+		{
+			ret
+		}
+		paramNames = new(map[string]bool)
+		safeNames = new(map[string]bool)
+		for index, parameter = function.extra
+		{
+			name = compiler.ParameterBindingName(parameter.text, index)
+			paramNames[name] = true
+			if scan.reassigned[name] or index >= len(sig.params)
+			{
+				continue
+			}
+			if function.text == "deinit" and name == "self"
+			{
+				continue
+			}
+			// An un-reassigned, un-moved parameter (whether borrowed by the
+			// caller or owned by the callee until the epilogue) stays alive
+			// for the entire function body.
+			safeNames[name] = true
+		}
+		for decl = scan.decls
+		{
+			name = decl.text
+			if scan.declCounts[name] != 1 or scan.reassigned[name] or paramNames[name]
+			{
+				continue
+			}
+			binding = self.types.Binding(decl)
+			if binding == nil
+			{
+				continue
+			}
+			identity = binding.identity
+			if self.heap.owners[identity] == 0 or self.heap.borrowedParameters[identity] or self.heap.firstDeclarations[amd64RecordAddressKey(decl)] == 0
+			{
+				continue
+			}
+			t = binding.typ
+			isStr = self.referenceStringType(t)
+			isClass = self.heapClassType(t)
+			if !isStr and !isClass
+			{
+				continue
+			}
+			rhs = decl.parts[0]
+			for rhs.kind == syntax.N.Group and len(rhs.parts) == 1
+			{
+				rhs = rhs.parts[0]
+			}
+			if isStr and rhs.kind == syntax.N.StringLit
+			{
+				self.heap.borrowedParameters[identity] = true
+				safeNames[name] = true
+				continue
+			}
+			if self.heapOwned(rhs)
+			{
+				continue
+			}
+			if rhs.kind == syntax.N.Name and len(rhs.boundGlobal) == 0 and safeNames[rhs.text]
+			{
+				self.heap.borrowedParameters[identity] = true
+				safeNames[name] = true
+				continue
+			}
+			if !scan.hasCall and rhs.kind == syntax.N.Member and len(rhs.parts) == 1 and rhs.parts[0].kind == syntax.N.Name and len(rhs.parts[0].boundGlobal) == 0 and !scan.mutatedFields[rhs.text] and safeNames[rhs.parts[0].text]
+			{
+				self.heap.borrowedParameters[identity] = true
+				safeNames[name] = true
+			}
+		}
+	}
+}
