@@ -116,6 +116,10 @@ fn arm64CloneReachWorkerState(s:Arm64State, firstLabel:int64) Arm64State
 	w.debugPath = s.debugPath
 	w.inlineScalarBudget = s.inlineScalarBudget
 	w.usesCoroutines = s.usesCoroutines
+	w.suspendingFunctions = s.suspendingFunctions
+	w.suspendingAnalysisReady = s.suspendingAnalysisReady
+	w.inlineArc = s.inlineArc
+	w.inlineAtomicArc = s.inlineAtomicArc
 	w.reachableDeinitTypes = new(map[string]bool)
 	for k, v = s.usedItabs
 	{
@@ -170,6 +174,131 @@ fn arm64ReachWorker(w:Arm64State, batch:[]string, needConversions:[]bool, start:
 	}
 	res.discoveredItabs = w.usedItabs
 	res.discoveredGlobals = w.usedGlobals
+	results[slot] = res
+}
+
+class Arm64ValidateWorkerResult
+{
+	errorMessage:string
+	preparedFunctions:map[uint64]Arm64PreparedFunctionSummary
+	statementBindingFunctions:map[uint64]bool
+	tupleCallFrames:map[uint64]Arm64TupleCallFrame
+	rawLoadTypes:map[uint64]check.SType
+	mapLoops:map[string]Arm64LocalScope
+	blockScopes:map[string]Arm64LocalScope
+	matchClasses:map[string]string
+	variantMatchCases:map[string]int64
+	matchExpressions:map[string]syntax.Node
+	interfaceMatches:map[string]syntax.Node
+}
+
+fn arm64PrepareSingleValidation(name:string, function:syntax.Node, s:Arm64State) string
+{
+	s.scalarRegisters = new(map[string]string)
+	s.locals = new(map[string]int64)
+	s.localTypes = new(map[string]check.SType)
+	s.localCount = 0
+	s.outgoingSlots = 0
+	s.poolSlots = new(map[int64]bool)
+	s.activePools = new([]syntax.Node)
+	cFrame = new Arm64CCallFrame
+	maxArity = int64(0)
+	for j = 0; j < len(function.tail); j += 1
+	{
+		cFrame.collect(function.tail[j], s)
+		arity = arm64MaxCallArity(function.tail[j])
+		if arity > maxArity
+		{
+			maxArity = arity
+		}
+	}
+	tupleFrame = new Arm64TupleFrame(function, s.signatures[name], s)
+	if (maxArity * 2) > 8
+	{
+		s.outgoingSlots = (((((maxArity * 2) - 8) * 8) + 15) / 16) * 2
+	}
+	tupleSlots = ((tupleFrame.stackWords + 1) / 2) * 2
+	if tupleSlots > s.outgoingSlots
+	{
+		s.outgoingSlots = tupleSlots
+	}
+	if cFrame.outgoingSlots > s.outgoingSlots
+	{
+		s.outgoingSlots = cFrame.outgoingSlots
+	}
+	s.localCount = s.outgoingSlots
+	sig = s.signatures[name]
+	s.tsanUserFunction = s.tsan and sig.module != "runtime"
+	s.currentFunction = function
+	s.currentSignature = sig
+	s.resultType = nil
+	if len(sig.results) > 0
+	{
+		s.resultType = sig.results[0]
+	}
+	s.resultTypes = sig.results
+	s.checkedDivision = !sig.unchecked
+	s.sourcePath = function.source
+	s.sourceLine = 0
+	s.error = ""
+	for i = 0; i < len(function.extra); i += 1
+	{
+		paramName = arm64ParameterName(function, i)
+		_, exists = s.locals[paramName]
+		if exists
+		{
+			ret "duplicate parameter in direct backend"
+		}
+		s.locals[paramName] = s.localCount
+		s.localTypes[paramName] = sig.params[i]
+		s.localCount = s.localCount + arm64ABIWords(sig.params[i])
+	}
+	s.bufferCancellation = nil
+	arm64PrepareStatementBindings(function, s)
+	arm64CollectLocals(function.tail, s)
+	if len(s.error) > 0
+	{
+		ret s.error
+	}
+	summary = new Arm64PreparedFunctionSummary
+	summary.maxArity = maxArity
+	summary.tupleFrame = tupleFrame
+	summary.outgoingSlots = s.outgoingSlots
+	summary.locals = s.locals
+	summary.localTypes = s.localTypes
+	summary.localCount = s.localCount
+	summary.poolSlots = s.poolSlots
+	summary.activePools = s.activePools
+	summary.statementBindings = s.statementBindings
+	summary.bufferCancellation = s.bufferCancellation
+	s.preparedFunctions[arm64StatementKey(function)] = summary
+	ret ""
+}
+
+fn arm64ValidateChunkWorker(w:Arm64State, names:[]string, start:int64, end:int64, results:[]Arm64ValidateWorkerResult, slot:int64)
+{
+	res = new Arm64ValidateWorkerResult
+	for idx = start; idx < end; idx += 1
+	{
+		name = names[idx]
+		err = arm64PrepareSingleValidation(name, w.functions[name], w)
+		if len(err) > 0
+		{
+			res.errorMessage = err
+			results[slot] = res
+			ret
+		}
+	}
+	res.preparedFunctions = w.preparedFunctions
+	res.statementBindingFunctions = w.statementBindingFunctions
+	res.tupleCallFrames = w.tupleCallFrames
+	res.rawLoadTypes = w.rawLoadTypes
+	res.mapLoops = w.mapLoops
+	res.blockScopes = w.blockScopes
+	res.matchClasses = w.matchClasses
+	res.variantMatchCases = w.variantMatchCases
+	res.matchExpressions = w.matchExpressions
+	res.interfaceMatches = w.interfaceMatches
 	results[slot] = res
 }
 
@@ -1191,91 +1320,118 @@ fn arm64PrepareModule(a:check.Analyzer, items:[]syntax.Node, libraryItems:[]synt
 			ret nil, 1
 		}
 	}
+	prepNames = new([]string)
 	for name, function = s.functions
 	{
-		if function.kind != syntax.N.Function
+		if function.kind == syntax.N.Function
 		{
-			continue
+			append(prepNames, name)
 		}
-		s.scalarRegisters = new(map[string]string)
-		s.locals = new(map[string]int64)
-		s.localTypes = new(map[string]check.SType)
-		s.localCount = 0
-		s.outgoingSlots = 0
-		s.poolSlots = new(map[int64]bool)
-		s.activePools = new([]syntax.Node)
-		cFrame = new Arm64CCallFrame
-		maxArity = int64(0)
-		for j = 0; j < len(function.tail); j += 1
+	}
+	if len(prepNames) < 64 or reachWorkers <= 1
+	{
+		for name = prepNames
 		{
-			cFrame.collect(function.tail[j], s)
-			arity = arm64MaxCallArity(function.tail[j])
-			if arity > maxArity
+			err = arm64PrepareSingleValidation(name, s.functions[name], s)
+			if len(err) > 0
 			{
-				maxArity = arity
-			}
-		}
-		tupleFrame = new Arm64TupleFrame(function, s.signatures[name], s)
-		if maxArity * 2 > 8
-		{
-			s.outgoingSlots = ((maxArity * 2 - 8) * 8 + 15) / 16 * 2
-		}
-		tupleSlots = (tupleFrame.stackWords + 1) / 2 * 2
-		if tupleSlots > s.outgoingSlots
-		{
-			s.outgoingSlots = tupleSlots
-		}
-		if cFrame.outgoingSlots > s.outgoingSlots
-		{
-			s.outgoingSlots = cFrame.outgoingSlots
-		}
-		s.localCount = s.outgoingSlots
-		sig = s.signatures[name]
-		s.tsanUserFunction = s.tsan and sig.module != "runtime"
-		s.currentFunction = function
-		s.currentSignature = sig
-		s.resultType = nil
-		if len(sig.results) > 0
-		{
-			s.resultType = sig.results[0]
-		}
-		s.resultTypes = sig.results
-		s.checkedDivision = !sig.unchecked
-		s.sourcePath = function.source
-		s.sourceLine = 0
-		for i = 0; i < len(function.extra); i += 1
-		{
-			paramName = arm64ParameterName(function, i)
-			_, exists = s.locals[paramName]
-			if exists
-			{
-				diagnosticMessage("error: duplicate parameter in direct backend")
+				diagnosticMessage("error: " + err)
 				ret nil, 1
 			}
-			s.locals[paramName] = s.localCount
-			s.localTypes[paramName] = sig.params[i]
-			s.localCount = s.localCount + arm64ABIWords(sig.params[i])
 		}
-		s.bufferCancellation = nil
-		arm64PrepareStatementBindings(function, s)
-		arm64CollectLocals(function.tail, s)
-		if len(s.error) > 0
+	}
+	else
+	{
+		prepNames = check.SortStrings(prepNames)
+		workers = reachWorkers
+		if workers > (len(prepNames) / 32)
 		{
-			diagnosticMessage("error: " + s.error)
-			ret nil, 1
+			workers = len(prepNames) / 32
 		}
-		summary = new Arm64PreparedFunctionSummary
-		summary.maxArity = maxArity
-		summary.tupleFrame = tupleFrame
-		summary.outgoingSlots = s.outgoingSlots
-		summary.locals = s.locals
-		summary.localTypes = s.localTypes
-		summary.localCount = s.localCount
-		summary.poolSlots = s.poolSlots
-		summary.activePools = s.activePools
-		summary.statementBindings = s.statementBindings
-		summary.bufferCancellation = s.bufferCancellation
-		s.preparedFunctions[arm64StatementKey(function)] = summary
+		if workers < 2
+		{
+			workers = 2
+		}
+		chunkSize = (len(prepNames) + workers - 1) / workers
+		chunkCount = (len(prepNames) + chunkSize - 1) / chunkSize
+		valResults = new([]Arm64ValidateWorkerResult)
+		for c = 0; c < chunkCount; c += 1
+		{
+			append(valResults, nil)
+		}
+		baseLabel = s.nextLabel
+		labelStride = int64(10000000)
+		handles = new([]int64)
+		for c = 0; c < chunkCount; c += 1
+		{
+			start = c * chunkSize
+			end = start + chunkSize
+			if end > len(prepNames)
+			{
+				end = len(prepNames)
+			}
+			w = arm64CloneReachWorkerState(s, baseLabel + ((c + 1) * labelStride))
+			h = co arm64ValidateChunkWorker(w, prepNames, start, end, valResults, c)
+			append(handles, h)
+		}
+		for h = handles
+		{
+			wait(h)
+		}
+		checkInterruptSignal()
+		s.nextLabel = baseLabel + ((chunkCount + 1) * labelStride)
+		for c = 0; c < chunkCount; c += 1
+		{
+			if len(valResults[c].errorMessage) > 0
+			{
+				diagnosticMessage("error: " + valResults[c].errorMessage)
+				ret nil, 1
+			}
+		}
+		for c = 0; c < chunkCount; c += 1
+		{
+			res = valResults[c]
+			for k, v = res.preparedFunctions
+			{
+				s.preparedFunctions[k] = v
+			}
+			for k, v = res.statementBindingFunctions
+			{
+				s.statementBindingFunctions[k] = v
+			}
+			for k, v = res.tupleCallFrames
+			{
+				s.tupleCallFrames[k] = v
+			}
+			for k, v = res.rawLoadTypes
+			{
+				s.rawLoadTypes[k] = v
+			}
+			for k, v = res.mapLoops
+			{
+				s.mapLoops[k] = v
+			}
+			for k, v = res.blockScopes
+			{
+				s.blockScopes[k] = v
+			}
+			for k, v = res.matchClasses
+			{
+				s.matchClasses[k] = v
+			}
+			for k, v = res.variantMatchCases
+			{
+				s.variantMatchCases[k] = v
+			}
+			for k, v = res.matchExpressions
+			{
+				s.matchExpressions[k] = v
+			}
+			for k, v = res.interfaceMatches
+			{
+				s.interfaceMatches[k] = v
+			}
+		}
 	}
 	check.TracePhaseEnd(outPath, "arm64-validation", validateStarted, true)
 	plan = new Arm64ModulePlan
