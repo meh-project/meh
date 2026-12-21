@@ -29,14 +29,3 @@ ARM64, and Windows on AMD64.
 - Add a session-based C embedding API in `mehscript.h` / `mehscript.c`
   (`meh_script_new` / `eval` / `free`) with selectable host capability modules
   (`core`, `sys`, `net`, `data`).
-
-## Compiler concurrency
-
-- Isolate mutable globals in `mehc/`, `stdlib/check/`, and `stdlib/syntax/`
-  into per-build contexts so `arm64_parallel_functions`,
-  `amd64_parallel_prepare`, `optional_providers`, and `build_mehk` can migrate
-  from `fork()` workers to coroutines, and switch `mehc` signal cleanup from
-  `os.WatchSignal` to `os.OnSignal`.
-- Drive multi-target release packaging from `mehkfile` inside `mehc` with a
-  single shared worker and memory budget rather than spawning parallel `mehc`
-  processes from `./package`.
