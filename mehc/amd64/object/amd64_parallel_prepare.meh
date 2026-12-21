@@ -1,7 +1,6 @@
 @mod mehc
 @inc asm/amd64obj
 @inc check
-@inc os
 
 class AMD64PreparedFunctionResult
 {
@@ -39,78 +38,32 @@ fn amd64PrepareSingleFunction(f:AMD64ScalarFunction, code:AMD64LeafCode, sourceF
 	ret res
 }
 
-fn amd64WritePreparedResult(w:NativeFragmentWriter, funcIndex:int64, res:AMD64PreparedFunctionResult)
+fn amd64PrepareWorkerBucket(module:AMD64ScalarModule, code:AMD64LeafCode, shortHomes:bool, compact:bool, useCache:bool, o:BuildOptions, sourceOrder:[]string, bySource:map[string][]int64, bucket:[]int64, results:[]AMD64PreparedFunctionResult)
 {
-	w.number(funcIndex)
-	w.flag(res.valid)
-	if !res.valid
+	for jobIndex = bucket
 	{
-		ret
-	}
-	w.number(res.prologueEnd)
-	w.number(len(res.items))
-	for item = res.items
-	{
-		amd64WriteFragmentItem(w, item)
-	}
-}
-
-fn amd64ReadPreparedWorkerFile(path:string, results:[]AMD64PreparedFunctionResult) string
-{
-	data, _, readErr = os.ReadfileBytesInfoWithLimit(path, 1073741824)
-	_ = os.Remove(path)
-	if readErr != nil
-	{
-		ret "output unreadable: " + readErr.str()
-	}
-	if len(data) == 0
-	{
-		ret "output empty"
-	}
-	r = new NativeFragmentReader(data)
-	count = r.count()
-	for i = 0; i < count and !r.failed; i += 1
-	{
-		funcIndex = r.number()
-		if funcIndex < 0 or funcIndex >= len(results)
+		src = sourceOrder[jobIndex]
+		sourceFile:NativeSourceObject = nil
+		if useCache and src != ""
 		{
-			ret "invalid function index " + funcIndex.str()
+			sourceFile = code.sourceObjects.openIsolatedFile(src)
 		}
-		res = new AMD64PreparedFunctionResult
-		res.valid = r.number() != 0
-		if res.valid
+		for funcIndex = bySource[src]
 		{
-			res.prologueEnd = r.number()
-			itemCount = r.count()
-			items = new([]amd64obj.Item)
-			for j = 0; j < itemCount and !r.failed; j += 1
-			{
-				item = amd64ReadFragmentItem(r)
-				if item == nil
-				{
-					r.failed = true
-				}
-				else
-				{
-					append(items, item)
-				}
-			}
-			res.items = items
+			f = module.order[funcIndex]
+			results[funcIndex] = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
 		}
-		results[funcIndex] = res
+		if sourceFile != nil
+		{
+			code.sourceObjects.publishOne(sourceFile)
+		}
 	}
-	if !r.complete()
-	{
-		ret "truncated or malformed output (" + len(data).str() + " bytes)"
-	}
-	ret ""
 }
 
 // amd64PrepareFunctionsParallel runs per-function frame analysis, optimisation,
-// and machine-item generation across forked COW worker processes, merging
-// results in exact module.order sequence. Returns (results, failedIndex, status):
-// failedIndex >= 0 indicates stack-validation failure on that function;
-// status != 0 with failedIndex < 0 indicates a worker I/O or process error.
+// and machine-item generation across worker coroutines, merging results in
+// exact module.order sequence. Returns (results, failedIndex, status):
+// failedIndex >= 0 indicates stack-validation failure on that function.
 fn amd64PrepareFunctionsParallel(module:AMD64ScalarModule, code:AMD64LeafCode, shortHomes:bool, compact:bool, o:BuildOptions, workers:int64, sourceOrder:[]string, bySource:map[string][]int64, sourceWeight:map[string]int64) []AMD64PreparedFunctionResult, int64, int64
 {
 	_, _ = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
@@ -147,135 +100,45 @@ fn amd64PrepareFunctionsParallel(module:AMD64ScalarModule, code:AMD64LeafCode, s
 		}
 		append(buckets[slot], dispatchOrder[idx])
 	}
-	workDir = scratchSubdir("amd64-prep")
-	if os.Mkdirall(workDir, 0o700) != nil
-	{
-		workDir = ensureInvocationWorkspace()
-	}
-	prefix = os.PathJoin(workDir, "worker-")
-	pids = new([]int64)
-	paths = new([]string)
-	forked = new([]bool)
-	for w = 0; w < workers; w += 1
-	{
-		append(pids, int64(-1))
-		append(paths, prefix + w.str() + ".bin")
-		append(forked, false)
-	}
 	useCache = (code.pipeline != "legacy" or compact) and code.debugInfo == nil and !o.emitAsm
+	results = new([]AMD64PreparedFunctionResult)
+	for i = 0; i < len(module.order); i += 1
+	{
+		append(results, nil)
+	}
+	handles = new([]int64)
 	for w = 1; w < workers; w += 1
 	{
 		if len(buckets[w]) == 0
 		{
 			continue
 		}
-		pid = platformForkWorker()
-		if pid == 0
-		{
-			totalFuncs = int64(0)
-			for jobIndex = buckets[w]
-			{
-				totalFuncs += len(bySource[sourceOrder[jobIndex]])
-			}
-			writer = new NativeFragmentWriter
-			writer.number(totalFuncs)
-			for jobIndex = buckets[w]
-			{
-				src = sourceOrder[jobIndex]
-				sourceFile:NativeSourceObject = nil
-				if useCache and src != ""
-				{
-					sourceFile = code.sourceObjects.file(src)
-				}
-				for funcIndex = bySource[src]
-				{
-					f = module.order[funcIndex]
-					res = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
-					amd64WritePreparedResult(writer, funcIndex, res)
-				}
-				if sourceFile != nil
-				{
-					code.sourceObjects.publishOne(sourceFile)
-				}
-			}
-			outFile, openErr = os.OpenFile(paths[w], "w", 0o600)
-			if openErr != nil
-			{
-				platformExitWorker(3)
-			}
-			writeErr = outFile.WriteAll(writer.finish())
-			closeErr = outFile.close()
-			if writeErr != nil or closeErr != nil
-			{
-				platformExitWorker(3)
-			}
-			platformExitWorker(0)
-		}
-		if pid > 0
-		{
-			pids[w] = pid
-			forked[w] = true
-		}
+		h = co amd64PrepareWorkerBucket(module, code, shortHomes, compact, useCache, o, sourceOrder, bySource, buckets[w], results)
+		append(handles, h)
 	}
-	results = new([]AMD64PreparedFunctionResult)
-	for i = 0; i < len(module.order); i += 1
+	for jobIndex = buckets[0]
 	{
-		append(results, nil)
+		src = sourceOrder[jobIndex]
+		sourceFile:NativeSourceObject = nil
+		if useCache and src != ""
+		{
+			sourceFile = code.sourceObjects.openIsolatedFile(src)
+		}
+		for funcIndex = bySource[src]
+		{
+			f = module.order[funcIndex]
+			results[funcIndex] = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
+		}
+		if sourceFile != nil
+		{
+			code.sourceObjects.publishOne(sourceFile)
+		}
 	}
-	for w = 0; w < workers; w += 1
+	for h = handles
 	{
-		if w > 0 and forked[w]
-		{
-			continue
-		}
-		for jobIndex = buckets[w]
-		{
-			src = sourceOrder[jobIndex]
-			sourceFile:NativeSourceObject = nil
-			if useCache and src != ""
-			{
-				sourceFile = code.sourceObjects.file(src)
-			}
-			for funcIndex = bySource[src]
-			{
-				f = module.order[funcIndex]
-				results[funcIndex] = amd64PrepareSingleFunction(f, code, sourceFile, module.apple, shortHomes, compact, o)
-			}
-			if sourceFile != nil
-			{
-				code.sourceObjects.publishOne(sourceFile)
-			}
-		}
+		wait(h)
 	}
-	workerError = ""
-	for w = 1; w < workers; w += 1
-	{
-		if !forked[w]
-		{
-			continue
-		}
-		status = os.Waitpid(pids[w])
-		checkInterruptSignal()
-		if status != 0
-		{
-			if workerError == ""
-			{
-				workerError = "worker " + w.str() + " exited with status " + status.str()
-			}
-			_ = os.Remove(paths[w])
-			continue
-		}
-		readDetail = amd64ReadPreparedWorkerFile(paths[w], results)
-		if readDetail != "" and workerError == ""
-		{
-			workerError = "worker " + w.str() + " " + readDetail
-		}
-	}
-	if workerError != ""
-	{
-		diagnosticMessage("error: parallel amd64 object preparation " + workerError)
-		ret nil, -1, 1
-	}
+	checkInterruptSignal()
 	for i = 0; i < len(module.order); i += 1
 	{
 		if results[i] != nil and !results[i].valid
