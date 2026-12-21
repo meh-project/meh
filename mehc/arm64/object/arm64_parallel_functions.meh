@@ -529,7 +529,209 @@ fn arm64LowerSourceJob(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, ob
 	ret res
 }
 
-fn arm64MergeJobResult(s:Arm64State, res:Arm64SourceJobResult, inlinePlans:map[string]Arm64InlineLeafPlan, functionStarts:map[string]bool, callbackKeys:map[string]bool)
+@unsafe fn arm64FreezeAddr(addr:uint64, frozen:map[uint64]int64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	_, already = frozen[addr]
+	if already
+	{
+		ret
+	}
+	rc = rawLoad32(addr, 0)
+	if rc >= 0x7FFFFFFE or rc <= 0
+	{
+		ret
+	}
+	frozen[addr] = rc
+	rawStore32(addr, 0, 0x7FFFFFFF)
+}
+
+@unsafe fn arm64FreezeType(t:check.SType, frozen:map[uint64]int64)
+{
+	if t != nil
+	{
+		arm64FreezeAddr(rawAddr(t), frozen)
+	}
+}
+
+@unsafe fn arm64FreezeFnSig(sig:check.FnSig, frozen:map[uint64]int64)
+{
+	if sig == nil
+	{
+		ret
+	}
+	arm64FreezeAddr(rawAddr(sig), frozen)
+	for t = sig.params
+	{
+		arm64FreezeType(t, frozen)
+	}
+	for t = sig.results
+	{
+		arm64FreezeType(t, frozen)
+	}
+}
+
+@unsafe fn arm64FreezeSharedMetadata(s:Arm64State) map[uint64]int64
+{
+	frozen = new(map[uint64]int64)
+	if s.arenaMemory
+	{
+		ret frozen
+	}
+	for _, sig = s.signatures
+	{
+		arm64FreezeFnSig(sig, frozen)
+	}
+	for _, info = s.structInfos
+	{
+		if info == nil
+		{
+			continue
+		}
+		arm64FreezeAddr(rawAddr(info), frozen)
+		for f = info.fields
+		{
+			if f != nil
+			{
+				arm64FreezeAddr(rawAddr(f), frozen)
+				arm64FreezeType(f.typ, frozen)
+			}
+		}
+		for vc = info.variantCases
+		{
+			if vc == nil
+			{
+				continue
+			}
+			arm64FreezeAddr(rawAddr(vc), frozen)
+			for f = vc.fields
+			{
+				if f != nil
+				{
+					arm64FreezeAddr(rawAddr(f), frozen)
+					arm64FreezeType(f.typ, frozen)
+				}
+			}
+		}
+		for _, m = info.methods
+		{
+			arm64FreezeFnSig(m, frozen)
+		}
+	}
+	for _, t = s.globalTypes
+	{
+		arm64FreezeType(t, frozen)
+	}
+	for _, t = s.rawLoadTypes
+	{
+		arm64FreezeType(t, frozen)
+	}
+	for _, scope = s.blockScopes
+	{
+		if scope == nil
+		{
+			continue
+		}
+		arm64FreezeAddr(rawAddr(scope), frozen)
+		for _, t = scope.types
+		{
+			arm64FreezeType(t, frozen)
+		}
+	}
+	for _, scope = s.mapLoops
+	{
+		if scope == nil
+		{
+			continue
+		}
+		arm64FreezeAddr(rawAddr(scope), frozen)
+		for _, t = scope.types
+		{
+			arm64FreezeType(t, frozen)
+		}
+	}
+	for _, summary = s.preparedFunctions
+	{
+		if summary == nil
+		{
+			continue
+		}
+		arm64FreezeAddr(rawAddr(summary), frozen)
+		for _, t = summary.localTypes
+		{
+			arm64FreezeType(t, frozen)
+		}
+	}
+	for _, fnNode = s.functions
+	{
+		if fnNode != nil
+		{
+			arm64FreezeAddr(rawAddr(fnNode), frozen)
+		}
+	}
+	for _, n = s.globalNodes
+	{
+		if n != nil
+		{
+			arm64FreezeAddr(rawAddr(n), frozen)
+		}
+	}
+	for _, n = s.constantNodes
+	{
+		if n != nil
+		{
+			arm64FreezeAddr(rawAddr(n), frozen)
+		}
+	}
+	for _, n = s.matchExpressions
+	{
+		if n != nil
+		{
+			arm64FreezeAddr(rawAddr(n), frozen)
+		}
+	}
+	for _, n = s.interfaceMatches
+	{
+		if n != nil
+		{
+			arm64FreezeAddr(rawAddr(n), frozen)
+		}
+	}
+	ret frozen
+}
+
+@unsafe fn arm64UnfreezeSharedMetadata(frozen:map[uint64]int64, extra:map[uint64]int64)
+{
+	hasExtra = len(extra) > 0
+	for addr, savedRc = frozen
+	{
+		rc = savedRc
+		if hasExtra
+		{
+			rc = rc + extra[addr]
+		}
+		rawStore32(addr, 0, rc)
+	}
+}
+
+@unsafe fn arm64RecordMergedCallbackRef(t:check.SType, frozen:map[uint64]int64, extra:map[uint64]int64)
+{
+	if t == nil
+	{
+		ret
+	}
+	addr = rawAddr(t)
+	_, wasFrozen = frozen[addr]
+	if wasFrozen
+	{
+		extra[addr] = extra[addr] + 1
+	}
+}
+
+fn arm64MergeJobResult(s:Arm64State, res:Arm64SourceJobResult, inlinePlans:map[string]Arm64InlineLeafPlan, functionStarts:map[string]bool, callbackKeys:map[string]bool, frozen:map[uint64]int64, extraCallbackRefs:map[uint64]int64)
 {
 	for item = res.primaryItems
 	{
@@ -618,6 +820,7 @@ fn arm64MergeJobResult(s:Arm64State, res:Arm64SourceJobResult, inlinePlans:map[s
 		{
 			callbackKeys[key] = true
 			append(s.collectionCallbacks, t)
+			arm64RecordMergedCallbackRef(t, frozen, extraCallbackRefs)
 		}
 	}
 	if res.anyRuntime
@@ -800,6 +1003,9 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 	{
 		append(results, nil)
 	}
+	// Temporarily mark shared read-only metadata immortal across the parallel
+	// lowering wave so worker retains/releases avoid cross-core atomic bouncing.
+	frozen = arm64FreezeSharedMetadata(s)
 	handles = new([]int64)
 	for w = 0; w < workers; w += 1
 	{
@@ -815,8 +1021,6 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 		wait(h)
 	}
 	checkInterruptSignal()
-	// Release preparedFunctions after all workers finish so slabs can be reused.
-	s.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
 	for i = 0; i < jobCount; i += 1
 	{
 		res = results[i]
@@ -826,7 +1030,11 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 			{
 				diagnosticMessage(res.errorMessage)
 			}
-			ret res.exitCode
+			exitCode = res.exitCode
+			results = nil
+			arm64UnfreezeSharedMetadata(frozen, new(map[uint64]int64))
+			s.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
+			ret exitCode
 		}
 	}
 	callbackKeys = new(map[string]bool)
@@ -834,15 +1042,20 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 	{
 		callbackKeys[arm64TypeKey(known)] = true
 	}
+	extraCallbackRefs = new(map[uint64]int64)
 	for i = 0; i < jobCount; i += 1
 	{
 		res = results[i]
 		if res != nil
 		{
-			arm64MergeJobResult(s, res, inlinePlans, functionStarts, callbackKeys)
+			arm64MergeJobResult(s, res, inlinePlans, functionStarts, callbackKeys, frozen, extraCallbackRefs)
 			results[i] = nil
 		}
 	}
+	results = nil
+	arm64UnfreezeSharedMetadata(frozen, extraCallbackRefs)
+	// Release preparedFunctions after unfreezing so slabs can be reused cleanly.
+	s.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
 	s.nextLabel = baseLabel + ((jobCount + 1) * labelStride)
 	ret 0
 }
