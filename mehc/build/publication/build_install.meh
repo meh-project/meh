@@ -165,6 +165,194 @@ fn cmdPackage(dir:string, o:BuildOptions) int64
 		diagnosticMessage("error: no such directory '" + dir + "'")
 		ret 1
 	}
+	if len(o.packageTargets) > 0
+	{
+		ret cmdPackageMultiTarget(dir, base, o)
+	}
+	ret cmdPackageSingle(dir, base, o)
+}
+
+class PackageTargetSpec
+{
+	triple:string
+	format:string
+	formatExplicit:bool
+}
+
+fn parsePackageTargetSpec(raw:string, o:BuildOptions) PackageTargetSpec, string
+{
+	spec = new PackageTargetSpec
+	targetPart = raw
+	formatPart = ""
+	colon = strings.IndexOf(raw, ":")
+	if colon >= 0
+	{
+		targetPart = strings.Trim(strings.Substring(raw, 0, colon))
+		formatPart = strings.Trim(strings.Substring(raw, colon + 1, len(raw) - colon - 1))
+	}
+	if len(targetPart) == 0
+	{
+		ret nil, "empty target in --targets"
+	}
+	if targetPart == "linux/arm64"
+	{
+		targetPart = "aarch64-unknown-linux-musl"
+	}
+	else if targetPart == "linux/x86_64" or targetPart == "linux/amd64"
+	{
+		targetPart = "x86_64-unknown-linux-musl"
+	}
+	spec.triple = targetPart
+	if len(formatPart) > 0
+	{
+		spec.format = canonicalPackageFormat(formatPart)
+		spec.formatExplicit = true
+	}
+	else if o.packageFormatExplicit
+	{
+		spec.format = canonicalPackageFormat(o.packageFormat)
+		spec.formatExplicit = true
+	}
+	ret spec, ""
+}
+
+fn packageOptionsForTargetSpec(spec:PackageTargetSpec, o:BuildOptions) BuildOptions
+{
+	targetOpts = cloneBuildOptions(o)
+	targetOpts.packageTargets = new([]string)
+	targetOpts.target = spec.triple
+	targetOpts.targetExplicit = true
+	if spec.formatExplicit
+	{
+		targetOpts.packageFormat = spec.format
+		targetOpts.packageFormatExplicit = true
+	}
+	if strings.HasPrefix(spec.triple, "darwin/") or strings.Contains(spec.triple, "-apple-darwin")
+	{
+		if !targetOpts.macosVersionExplicit and len(targetOpts.macosVersion) == 0
+		{
+			targetOpts.macosVersion = "15.0"
+		}
+	}
+	if strings.HasPrefix(spec.triple, "windows/") or strings.Contains(spec.triple, "-windows")
+	{
+		if !targetOpts.sharedRuntimeExplicit
+		{
+			targetOpts.sharedRuntime = "external"
+			targetOpts.sharedRuntimeExplicit = true
+		}
+	}
+	ret targetOpts
+}
+
+fn cmdPackageTargetBucketWorker(dir:string, base:string, bucket:[]PackageTargetSpec, baseOpts:BuildOptions, perTargetJobs:int64, slot:int64, results:[]int64)
+{
+	setCompilerJobsLimit(perTargetJobs)
+	defer setCompilerJobsLimit(0)
+	for spec = bucket
+	{
+		targetOpts = packageOptionsForTargetSpec(spec, baseOpts)
+		rc = cmdPackageSingle(dir, base, targetOpts)
+		if rc != 0
+		{
+			results[slot] = rc
+			ret
+		}
+	}
+}
+
+// cmdPackageMultiTarget packages multiple targets in one compiler process with
+// a single shared CPU and memory budget.
+fn cmdPackageMultiTarget(dir:string, base:string, o:BuildOptions) int64
+{
+	specs = new([]PackageTargetSpec)
+	for raw = o.packageTargets
+	{
+		spec, parseErr = parsePackageTargetSpec(raw, o)
+		if len(parseErr) > 0
+		{
+			diagnosticMessage("error: " + parseErr)
+			ret 1
+		}
+		append(specs, spec)
+	}
+	// Reserve 2.5 GB per concurrent target build so multi-target packaging
+	// stays bounded on host memory while sharing one compiler process.
+	workers = compilerConcurrentJobBudget(2500, len(specs))
+	if workers <= 1 or len(specs) <= 1
+	{
+		for spec = specs
+		{
+			targetOpts = packageOptionsForTargetSpec(spec, o)
+			rc = cmdPackageSingle(dir, base, targetOpts)
+			if rc != 0
+			{
+				ret rc
+			}
+		}
+		ret 0
+	}
+	cpus = compilerEffectiveCPUs()
+	perTargetJobs = cpus / workers
+	if perTargetJobs < 1
+	{
+		perTargetJobs = 1
+	}
+	buckets = new([][]PackageTargetSpec)
+	for w = 0; w < workers; w += 1
+	{
+		append(buckets, new([]PackageTargetSpec))
+	}
+	for i = 0; i < len(specs); i += 1
+	{
+		append(buckets[i % workers], specs[i])
+	}
+	handles = new([]int64)
+	workerResults = new([]int64)
+	for w = 0; w < workers; w += 1
+	{
+		append(workerResults, int64(0))
+	}
+	for w = 1; w < workers; w += 1
+	{
+		if len(buckets[w]) == 0
+		{
+			continue
+		}
+		h = co cmdPackageTargetBucketWorker(dir, base, buckets[w], o, perTargetJobs, w, workerResults)
+		append(handles, h)
+	}
+	previousJobs = compilerJobsLimitValue()
+	setCompilerJobsLimit(perTargetJobs)
+	failed = int64(0)
+	for spec = buckets[0]
+	{
+		targetOpts = packageOptionsForTargetSpec(spec, o)
+		rc = cmdPackageSingle(dir, base, targetOpts)
+		if rc != 0
+		{
+			failed = rc
+			break
+		}
+	}
+	setCompilerJobsLimit(previousJobs)
+	for h = handles
+	{
+		wait(h)
+	}
+	checkInterruptSignal()
+	for w = 1; w < workers; w += 1
+	{
+		if workerResults[w] != 0 and failed == 0
+		{
+			failed = workerResults[w]
+		}
+	}
+	ret failed
+}
+
+fn cmdPackageSingle(dir:string, base:string, o:BuildOptions) int64
+{
 	if os.Exists(dir + "/mehkfile")
 	{
 		graph, gok = mehkGraph(dir + "/mehkfile", o)
