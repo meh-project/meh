@@ -61,52 +61,99 @@ fn arm64MultiThreadedBranchCode(atomicLabel:string, s:Arm64State) Arm64Code
 	ret arm64CodeJoin([addr, arm64RawValueCode(1, false, arm64.GPR(10, 32), arm64.GPR(10, 64), 0, s), arm64NonzeroBranchCode(arm64.GPR(10, 32), atomicLabel)])
 }
 
-// Inline retain/strRetain fast path: preserves x0 without a call or stack
-// spill, and uses 32-bit signed overflow (adds + b.vs) to leave immortal
-// objects (0x7FFFFFFF) untouched without writing to their cache line.
-// In multi-threaded builds, checks runtimeMultiThreaded so quiescent
-// single-threaded phases avoid atomic LDADDAL barriers.
+// Shared module-local leaf stubs for adaptive multi-threaded inline ARC.
+// Folding the runtimeMultiThreaded check and LDADDAL fast path into two tiny
+// stubs keeps call sites at 1-2 instructions and eliminates hundreds of
+// thousands of per-site symbol relocations while preserving x0..x8.
+fn arm64ArcFastStubsCode(s:Arm64State) Arm64Code
+{
+	finish = new arm64.Instruction
+	finish.opcode = arm64.RET
+	finish.rn = arm64.GPR(30, 64)
+	inc = arm64StackImmediate(arm64.ADDSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
+	one = arm64WideConstant(arm64.MOVZ, arm64.GPR(10, 32), 1, 0)
+	lseRetain = new arm64.Instruction
+	lseRetain.opcode = arm64.LDADDAL
+	lseRetain.rs = arm64.GPR(10, 32)
+	lseRetain.rd = arm64.ZR(32)
+	lseRetain.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.BaseOnly, 0)
+	retainStub = arm64CodeJoin([
+		arm64CodeItems([arm64obj.Align(2), arm64obj.Label("_meh.arc.retain.fast")]),
+		arm64ZeroBranchCode(arm64.GPR(0, 64), "Lmeh_arc_retain_done"),
+		arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s),
+		arm64CodeInstructions([inc]),
+		arm64ConditionalTargetCode(6, "Lmeh_arc_retain_done"),
+		arm64MultiThreadedBranchCode("Lmeh_arc_retain_atomic", s),
+		arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s),
+		arm64CodeInstructions([finish]),
+		arm64LabelCode("Lmeh_arc_retain_atomic"),
+		arm64CodeInstructions([one, lseRetain]),
+		arm64LabelCode("Lmeh_arc_retain_done"),
+		arm64CodeInstructions([finish]),
+	])
+	immortal = arm64StackImmediate(arm64.ADDSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
+	dec = arm64StackImmediate(arm64.SUBSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
+	minusOne = arm64WideConstant(arm64.MOVN, arm64.GPR(10, 32), 0, 0)
+	lseRelease = new arm64.Instruction
+	lseRelease.opcode = arm64.LDADDAL
+	lseRelease.rs = arm64.GPR(10, 32)
+	lseRelease.rd = arm64.GPR(9, 32)
+	lseRelease.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.BaseOnly, 0)
+	wasOne = arm64StackImmediate(arm64.SUBSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
+	zeroW9 = arm64WideConstant(arm64.MOVZ, arm64.GPR(9, 32), 0, 0)
+	oneW9 = arm64WideConstant(arm64.MOVZ, arm64.GPR(9, 32), 1, 0)
+	releaseStub = arm64CodeJoin([
+		arm64CodeItems([arm64obj.Align(2), arm64obj.Label("_meh.arc.release.fast")]),
+		arm64ZeroBranchCode(arm64.GPR(0, 64), "Lmeh_arc_release_done"),
+		arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s),
+		arm64CodeInstructions([immortal]),
+		arm64ConditionalTargetCode(6, "Lmeh_arc_release_done"),
+		arm64MultiThreadedBranchCode("Lmeh_arc_release_atomic", s),
+		arm64CodeInstructions([dec]),
+		arm64ConditionalTargetCode(0, "Lmeh_arc_release_slow"),
+		arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s),
+		arm64CodeInstructions([zeroW9, finish]),
+		arm64LabelCode("Lmeh_arc_release_atomic"),
+		arm64CodeInstructions([minusOne, lseRelease, wasOne]),
+		arm64ConditionalTargetCode(1, "Lmeh_arc_release_done"),
+		arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s),
+		arm64LabelCode("Lmeh_arc_release_slow"),
+		arm64CodeInstructions([oneW9, finish]),
+		arm64LabelCode("Lmeh_arc_release_done"),
+		arm64CodeInstructions([zeroW9, finish]),
+	])
+	ret arm64CodeJoin([retainStub, releaseStub])
+}
+
+// Inline retain/strRetain fast path: preserves x0 without a stack spill, and
+// uses 32-bit signed overflow (adds + b.vs) to leave immortal objects
+// (0x7FFFFFFF) untouched without writing to their cache line.
+// In multi-threaded builds, delegates to the module-local leaf stub.
 fn arm64InlineRetainCode(s:Arm64State) Arm64Code
 {
-	done = arm64Label(s)
-	inc = arm64StackImmediate(arm64.ADDSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
 	if s.inlineAtomicArc
 	{
-		atomic = arm64Label(s)
-		one = arm64WideConstant(arm64.MOVZ, arm64.GPR(10, 32), 1, 0)
-		lse = new arm64.Instruction
-		lse.opcode = arm64.LDADDAL
-		lse.rs = arm64.GPR(10, 32)
-		lse.rd = arm64.ZR(32)
-		lse.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.BaseOnly, 0)
-		ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([inc]), arm64ConditionalTargetCode(6, done), arm64MultiThreadedBranchCode(atomic, s), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64JumpCode(done), arm64LabelCode(atomic), arm64CodeInstructions([one, lse]), arm64LabelCode(done)])
+		ret arm64CallCode("_meh.arc.retain.fast")
 	}
+	done = arm64Label(s)
+	inc = arm64StackImmediate(arm64.ADDSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
 	ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([inc]), arm64ConditionalTargetCode(6, done), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64LabelCode(done)])
 }
 
 // Inline release/strRelease fast path: decrements shared objects (rc > 1)
-// without a call, and branches to the existing runtime slow path with [x0]
-// still == 1 when the last reference is dropped.
-// In multi-threaded builds, checks runtimeMultiThreaded so quiescent
-// single-threaded phases avoid atomic LDADDAL barriers.
+// without a runtime call, and branches to the existing runtime slow path with
+// [x0] still == 1 when the last reference is dropped.
+// In multi-threaded builds, delegates to the module-local leaf stub.
 fn arm64InlineReleaseCode(slowPath:Arm64Code, s:Arm64State) Arm64Code
 {
-	slow = arm64Label(s)
 	done = arm64Label(s)
-	immortal = arm64StackImmediate(arm64.ADDSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
-	dec = arm64StackImmediate(arm64.SUBSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
 	if s.inlineAtomicArc
 	{
-		atomic = arm64Label(s)
-		minusOne = arm64WideConstant(arm64.MOVN, arm64.GPR(10, 32), 0, 0)
-		lse = new arm64.Instruction
-		lse.opcode = arm64.LDADDAL
-		lse.rs = arm64.GPR(10, 32)
-		lse.rd = arm64.GPR(9, 32)
-		lse.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.BaseOnly, 0)
-		wasOne = arm64StackImmediate(arm64.SUBSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
-		ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([immortal]), arm64ConditionalTargetCode(6, done), arm64MultiThreadedBranchCode(atomic, s), arm64CodeInstructions([dec]), arm64ConditionalTargetCode(0, slow), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64JumpCode(done), arm64LabelCode(atomic), arm64CodeInstructions([minusOne, lse, wasOne]), arm64ConditionalTargetCode(1, done), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64LabelCode(slow), slowPath, arm64LabelCode(done)])
+		ret arm64CodeJoin([arm64CallCode("_meh.arc.release.fast"), arm64ZeroBranchCode(arm64.GPR(9, 32), done), slowPath, arm64LabelCode(done)])
 	}
+	slow = arm64Label(s)
+	immortal = arm64StackImmediate(arm64.ADDSImm, arm64.ZR(32), arm64.GPR(9, 32), 1, 0)
+	dec = arm64StackImmediate(arm64.SUBSImm, arm64.GPR(9, 32), arm64.GPR(9, 32), 1, 0)
 	ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64RawValueCode(4, false, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64CodeInstructions([immortal]), arm64ConditionalTargetCode(6, done), arm64CodeInstructions([dec]), arm64ConditionalTargetCode(0, slow), arm64RawValueCode(4, true, arm64.GPR(9, 32), arm64.GPR(0, 64), 0, s), arm64JumpCode(done), arm64LabelCode(slow), slowPath, arm64LabelCode(done)])
 }
 
