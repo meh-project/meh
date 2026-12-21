@@ -231,6 +231,185 @@ fn relaxable(item:Item) bool
 	ret !item.fixedWidth and item.instruction != nil and item.expression != nil and item.expression.flavour == Direct and (item.instruction.opcode == amd64.JMP or item.instruction.opcode == amd64.Jcc)
 }
 
+fn prepareItem(item:Item, zero:bool, elf:bool, coff:bool, features:int64) []byte, error
+{
+	err = validateItem(item, zero, elf, coff)
+	if err != nil
+	{
+		ret nil, err
+	}
+	data:[]byte = nil
+	if item.kind == ItemInstruction
+	{
+		data = item.data
+		if item.fixup == nil
+		{
+			encoded, encodeErr = amd64.EncodeWithFeatures(item.instruction, features)
+			if encodeErr != nil
+			{
+				ret nil, encodeErr
+			}
+			data = encoded
+		}
+		if item.expression != nil
+		{
+			field, fieldErr = instructionFixup(item, data)
+			if fieldErr != nil
+			{
+				ret nil, fieldErr
+			}
+			for n = field.offset; n < (field.offset + (field.width / 8)); n += 1
+			{
+				if data[n] != 0
+				{
+					ret nil, outputError("symbolic instruction requires a zero displacement")
+				}
+			}
+			flavourErr:error = nil
+			if elf
+			{
+				flavourErr = elfInstructionFlavour(item)
+			}
+			else
+			{
+				flavourErr = instructionFlavour(item)
+			}
+			if flavourErr != nil
+			{
+				ret nil, flavourErr
+			}
+			if relaxable(item)
+			{
+				short, shortErr = branchEncoding(item.instruction, 8, features)
+				if shortErr != nil
+				{
+					ret nil, shortErr
+				}
+				data = short
+			}
+		}
+	}
+	if len(data) > 15
+	{
+		ret nil, outputError("encoded instruction exceeds the architectural size limit")
+	}
+	ret data, nil
+}
+
+class prepareChunkResult
+{
+	encodings:[]int64
+	instructionBytes:[]byte
+	err:error
+}
+
+fn prepareSectionChunk(items:[]Item, start:int64, end:int64, zero:bool, elf:bool, coff:bool, features:int64, res:prepareChunkResult)
+{
+	encs = new([]int64)
+	buf = new([]byte)
+	for index = start; index < end; index += 1
+	{
+		data, err = prepareItem(items[index], zero, elf, coff, features)
+		if err != nil
+		{
+			res.err = err
+			ret
+		}
+		byteStart = len(buf)
+		for value = data
+		{
+			append(buf, value)
+		}
+		append(encs, (byteStart << 4) | len(data))
+	}
+	res.encodings = encs
+	res.instructionBytes = buf
+}
+
+fn prepareSection(section:layoutSection, p:layoutInput) sectionLayout, error
+{
+	out = new sectionLayout
+	out.alignment = section.alignment
+	if p.perSymbolAtoms
+	{
+		out.atoms = new([]int64)
+	}
+	count = len(section.items)
+	workers = WorkerCount()
+	if (workers > 1) and (count >= 4096)
+	{
+		maxWorkers = count / 1024
+		if workers > maxWorkers
+		{
+			workers = maxWorkers
+		}
+		if workers > 16
+		{
+			workers = 16
+		}
+		results = new([]prepareChunkResult)
+		handles = new([]int64)
+		for w = 0; w < workers; w += 1
+		{
+			start = (w * count) / workers
+			end = ((w + 1) * count) / workers
+			res = new prepareChunkResult
+			append(results, res)
+			h = co prepareSectionChunk(section.items, start, end, section.zero, p.elf, p.coff, p.features, res)
+			append(handles, h)
+		}
+		for h = handles
+		{
+			wait(h)
+		}
+		totalBytes:int64 = 0
+		for res = results
+		{
+			if res.err != nil
+			{
+				ret nil, res.err
+			}
+			totalBytes += len(res.instructionBytes)
+		}
+		out.instructionBytes = bytes(totalBytes)
+		byteBase:int64 = 0
+		for res = results
+		{
+			chunkBytes = res.instructionBytes
+			for i = 0; i < len(chunkBytes); i += 1
+			{
+				out.instructionBytes[byteBase + i] = chunkBytes[i]
+			}
+			for span = res.encodings
+			{
+				append(out.offsets, 0)
+				append(out.encodings, (((span >> 4) + byteBase) << 4) | (span & 15))
+				if p.perSymbolAtoms
+				{
+					append(out.atoms, 0)
+				}
+			}
+			byteBase += len(chunkBytes)
+		}
+		ret out, nil
+	}
+	for item = section.items
+	{
+		data, err = prepareItem(item, section.zero, p.elf, p.coff, p.features)
+		if err != nil
+		{
+			ret nil, err
+		}
+		append(out.offsets, 0)
+		append(out.encodings, out.addEncoding(data))
+		if p.perSymbolAtoms
+		{
+			append(out.atoms, 0)
+		}
+	}
+	ret out, nil
+}
+
 fn prepare(p:layoutInput) outputPlan, error
 {
 	if p == nil or len(p.sections) > p.maxSections or len(p.symbols) > p.maxSymbols
@@ -265,80 +444,10 @@ fn prepare(p:layoutInput) outputPlan, error
 		{
 			ret nil, outputError("invalid section")
 		}
-		out = new sectionLayout
-		out.alignment = section.alignment
-		if p.perSymbolAtoms
+		out, err = prepareSection(section, p)
+		if err != nil
 		{
-			out.atoms = new([]int64)
-		}
-		for item = section.items
-		{
-			err = validateItem(item, section.zero, p.elf, p.coff)
-			if err != nil
-			{
-				ret nil, err
-			}
-			data:[]byte = nil
-			if item.kind == ItemInstruction
-			{
-				data = item.data
-				if item.fixup == nil
-				{
-					encoded, encodeErr = amd64.EncodeWithFeatures(item.instruction, p.features)
-					if encodeErr != nil
-					{
-						ret nil, encodeErr
-					}
-					data = encoded
-				}
-				if item.expression != nil
-				{
-					field, fieldErr = instructionFixup(item, data)
-					if fieldErr != nil
-					{
-						ret nil, fieldErr
-					}
-					for n = field.offset; n < field.offset + field.width / 8; n += 1
-					{
-						if data[n] != 0
-						{
-							ret nil, outputError("symbolic instruction requires a zero displacement")
-						}
-					}
-					flavourErr:error = nil
-					if p.elf
-					{
-						flavourErr = elfInstructionFlavour(item)
-					}
-					else
-					{
-						flavourErr = instructionFlavour(item)
-					}
-					if flavourErr != nil
-					{
-						ret nil, flavourErr
-					}
-					if relaxable(item)
-					{
-						short, shortErr = branchEncoding(item.instruction, 8, p.features)
-						if shortErr != nil
-						{
-							ret nil, shortErr
-						}
-						data = short
-					}
-				}
-			}
-			if len(data) > 15
-			{
-				ret nil, outputError("encoded instruction exceeds the architectural size limit")
-			}
-			append(out.offsets, 0)
-			append(out.encodings, out.addEncoding(data))
-			if p.perSymbolAtoms
-			{
-				append(out.atoms, 0)
-			}
+			ret nil, err
 		}
 		append(plan.sections, out)
 	}
