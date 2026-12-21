@@ -440,6 +440,13 @@ fn coroWorkerWait(worker:uint64, context:uint64) uint64
 	}
 	for coro == uint(0) and !coroProgramIsDone()
 	{
+		if !runtimeExternalMultiThreaded and !coroRaceEnabled and (coroWorkerThreadCount > 0) and (coroIdleCount() == coroWorkerThreadCount) and (coroIdleReservationCount() == 0) and (coroDiscoveryHandoffHead == uint(0)) and !schedGlobalHasWork()
+		{
+			// All background workers are parked under meh_sched_lock() with no
+			// pending global or discovery work. The lone active worker can safely
+			// drop back to non-atomic ARC until it wakes a worker under this lock.
+			runtimeMultiThreaded = false
+		}
 		generation:int64 = 0
 		if coroBenchmarkWakeGeneration != uint(0)
 		{
@@ -456,6 +463,12 @@ fn coroWorkerWait(worker:uint64, context:uint64) uint64
 		// reservation before checking the queue and accepting another signal.
 		coroIdleReservationRelease()
 		waited = true
+		if !runtimeMultiThreaded
+		{
+			// Spurious wakeups must not dequeue work until the lone active
+			// worker re-enables multi-threaded mode under meh_sched_lock().
+			continue
+		}
 		// A discovery signal carries a reserved item in the private handoff
 		// queue.  Take it before ordinary global work so an active worker cannot
 		// consume the item intended to make this waiter productive.
@@ -474,6 +487,13 @@ fn coroWorkerWait(worker:uint64, context:uint64) uint64
 		}
 	}
 	coroIdleLeave()
+	if (coro != uint(0)) and !coroProgramIsDone() and !runtimeExternalMultiThreaded and !coroRaceEnabled and (coroWorkerThreadCount > 0) and (coroIdleCount() == coroWorkerThreadCount) and (coroIdleReservationCount() == 0) and (coroDiscoveryHandoffHead == uint(0)) and !schedGlobalHasWork()
+	{
+		// This worker just took the last runnable coroutine while every other
+		// worker is parked in meh_sched_cond_wait(). Drop back to non-atomic
+		// ARC until this worker wakes another worker under meh_sched_lock().
+		runtimeMultiThreaded = false
+	}
 	if coroBenchmarkIdle != uint(0)
 	{
 		_ = rawAtomicAdd64(coroBenchmarkIdle, -1)
@@ -927,6 +947,7 @@ fn coroSchedulerWake()
 		// Use the same mutex as the wait predicate.  Signalling without it can
 		// race a worker between its empty dequeue and cond_wait transition.
 		meh_sched_lock()
+		runtimeMultiThreaded = true
 		idle = coroIdleCount()
 		// Each signal consumes one reservation until its target returns from
 		// cond_wait.  Once every idle worker is reserved, further publications
@@ -981,6 +1002,7 @@ fn coroSchedulerWakeMany(want:int64)
 	{
 		meh_sched_ensure_workers()
 		meh_sched_lock()
+		runtimeMultiThreaded = true
 		for i = 0; i < want; i += 1
 		{
 			idle = coroIdleCount()
@@ -1056,6 +1078,10 @@ fn coroEnqueueModeWorker(worker:uint64, coro:uint64, wake:bool, seed:bool) bool
 		{
 			schedStatsAdd(SchedStatsSeedPublication, 1)
 		}
+		if wake
+		{
+			coroSchedulerWake()
+		}
 		ret true
 	}
 	out = sched + 16
@@ -1083,7 +1109,23 @@ fn coroEnqueueMode(coro:uint64, wake:bool, seed:bool) bool
 
 fn coroEnqueue(coro:uint64, wake:bool) bool
 {
-	ret coroEnqueueMode(coro, wake, false)
+	seed = false
+	if wake and !coroBenchmarkWorkersDisabled and (coroConfiguredWorkerTotal() > 1) and (coroShareThreshold < runtimeMaxInt64)
+	{
+		if coroWorkerThreads == uint(0)
+		{
+			seed = true
+		}
+		else
+		{
+			idle = coroIdleCount() - coroIdleReservationCount()
+			if (idle > 0) and (schedGlobalCountFast() < idle)
+			{
+				seed = true
+			}
+		}
+	}
+	ret coroEnqueueMode(coro, wake, seed)
 }
 
 fn coroEnqueueSpawn(coro:uint64) bool
