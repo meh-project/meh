@@ -160,6 +160,131 @@ fn copyBytes(target:[]byte, at:int64, source:[]byte)
 	}
 }
 
+class emitChunkResult
+{
+	relocations:[]macho.Relocation
+	err:error
+}
+
+fn emitSectionRange(targetData:[]byte, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, start:int64, end:int64) emitChunkResult
+{
+	res = new emitChunkResult
+	chunk = new macho.Section(source.segment, source.name)
+	chunk.data = targetData
+	for index = start; index < end; index += 1
+	{
+		item = source.items[index]
+		offset = layout.offsets[index]
+		if item.kind == ItemInstruction
+		{
+			if item.expression == nil
+			{
+				layout.copyInstruction(targetData, offset, index)
+				continue
+			}
+			instructionErr = emitInstruction(chunk, plan, addresses, sectionIndex, item, layout.instruction(index), offset, layout.itemAtom(index))
+			if instructionErr != nil
+			{
+				res.err = instructionErr
+				ret res
+			}
+		}
+		if item.kind == ItemData
+		{
+			copyBytes(targetData, offset, item.data)
+		}
+		if item.kind == ItemAlign and (source.flags & 0x80000400) != 0
+		{
+			endOffset = layout.size
+			if index + 1 < len(source.items)
+			{
+				endOffset = layout.offsets[index + 1]
+			}
+			if endOffset > offset
+			{
+				NopPadRange(targetData, offset, endOffset - offset)
+			}
+		}
+		if item.kind == ItemAddress
+		{
+			dataErr = emitAddress(chunk, plan, addresses, item, offset)
+			if dataErr != nil
+			{
+				res.err = dataErr
+				ret res
+			}
+		}
+	}
+	res.relocations = chunk.relocations
+	ret res
+}
+
+fn emitSectionChunkWorker(targetData:[]byte, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, start:int64, end:int64, results:[]emitChunkResult, slot:int64)
+{
+	results[slot] = emitSectionRange(targetData, source, layout, plan, addresses, sectionIndex, start, end)
+}
+
+fn emitSection(section:macho.Section, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64) error
+{
+	count = len(source.items)
+	workers = WorkerCount()
+	if workers > 16
+	{
+		workers = 16
+	}
+	if workers <= 1 or count < 4096
+	{
+		res = emitSectionRange(section.data, source, layout, plan, addresses, sectionIndex, 0, count)
+		if res.err != nil
+		{
+			ret res.err
+		}
+		for rel = res.relocations
+		{
+			append(section.relocations, rel)
+		}
+		ret nil
+	}
+	chunkSize = (count + workers - 1) / workers
+	chunkCount = (count + chunkSize - 1) / chunkSize
+	results = new([]emitChunkResult)
+	for c = 0; c < chunkCount; c += 1
+	{
+		append(results, nil)
+	}
+	handles = new([]int64)
+	for c = 0; c < chunkCount; c += 1
+	{
+		start = c * chunkSize
+		end = start + chunkSize
+		if end > count
+		{
+			end = count
+		}
+		h = co emitSectionChunkWorker(section.data, source, layout, plan, addresses, sectionIndex, start, end, results, c)
+		append(handles, h)
+	}
+	for h = handles
+	{
+		wait(h)
+	}
+	for c = 0; c < chunkCount; c += 1
+	{
+		if results[c].err != nil
+		{
+			ret results[c].err
+		}
+	}
+	for c = 0; c < chunkCount; c += 1
+	{
+		for rel = results[c].relocations
+		{
+			append(section.relocations, rel)
+		}
+	}
+	ret nil
+}
+
 // BuildObject relaxes branches, resolves references inside one atom and retains
 // relocations between independently movable atoms. Inputs remain unchanged.
 fn BuildObject(p:Program) macho.Object, error
@@ -206,48 +331,10 @@ fn buildObject(p:Program, validateFinal:bool) macho.Object, error
 	}
 	for sectionIndex, source = p.sections
 	{
-		section = o.sections[sectionIndex]
-		layout = plan.sections[sectionIndex]
-		for index, item = source.items
+		emitErr = emitSection(o.sections[sectionIndex], source, plan.sections[sectionIndex], plan, addresses, sectionIndex)
+		if emitErr != nil
 		{
-			offset = layout.offsets[index]
-			if item.kind == ItemInstruction
-			{
-				if item.expression == nil
-				{
-					layout.copyInstruction(section.data, offset, index)
-					continue
-				}
-				instructionErr = emitInstruction(section, plan, addresses, sectionIndex, item, layout.instruction(index), offset, layout.itemAtom(index))
-				if instructionErr != nil
-				{
-					ret nil, instructionErr
-				}
-			}
-			if item.kind == ItemData
-			{
-				copyBytes(section.data, offset, item.data)
-			}
-			if item.kind == ItemAlign and (source.flags & 0x80000400) != 0
-			{
-				endOffset = layout.size
-				if index + 1 < len(source.items)
-				{
-					endOffset = layout.offsets[index + 1]
-				}
-				if endOffset > offset
-				{
-					NopPadRange(section.data, offset, endOffset - offset)
-				}
-			}
-			if item.kind == ItemAddress
-			{
-				dataErr = emitAddress(section, plan, addresses, item, offset)
-				if dataErr != nil
-				{
-					ret nil, dataErr
-				}
-			}
+			ret nil, emitErr
 		}
 	}
 	if validateFinal
