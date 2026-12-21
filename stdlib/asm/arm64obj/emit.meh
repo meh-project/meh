@@ -90,6 +90,127 @@ fn emitInstruction(section:macho.Section, plan:outputPlan, sectionIndex:int64, i
 	ret emitSymbolicWord(section, plan, sectionIndex, at.atom, at.offset, word, at.fixup, e)
 }
 
+class emitChunkResult
+{
+	relocations:[]macho.Relocation
+	err:error
+}
+
+fn emitSectionRange(targetData:[]byte, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, start:int64, end:int64) emitChunkResult
+{
+	res = new emitChunkResult
+	chunk = new macho.Section(source.segment, source.name)
+	chunk.data = targetData
+	at = new itemLocation
+	for index = start; index < end; index += 1
+	{
+		item = source.items[index]
+		layout.locate(index, at)
+		if item.kind == ItemInstruction
+		{
+			instructionErr = emitInstruction(chunk, plan, sectionIndex, item, at)
+			if instructionErr != nil
+			{
+				res.err = instructionErr
+				ret res
+			}
+		}
+		if item.kind == ItemData or item.kind == itemEncodedInstructions
+		{
+			copyBytes(targetData, at.offset, item.data)
+			if len(item.relocs) > 0
+			{
+				for rel = item.relocs
+				{
+					relErr = emitSymbolicWord(chunk, plan, sectionIndex, at.atom, at.offset + rel.offset, rel.word, rel.fixup, rel.expression)
+					if relErr != nil
+					{
+						res.err = relErr
+						ret res
+					}
+				}
+			}
+		}
+		if item.kind == ItemAddress
+		{
+			dataErr = emitAddress(chunk, plan, addresses, item, at)
+			if dataErr != nil
+			{
+				res.err = dataErr
+				ret res
+			}
+		}
+	}
+	res.relocations = chunk.relocations
+	ret res
+}
+
+fn emitSectionChunkWorker(targetData:[]byte, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64, start:int64, end:int64, results:[]emitChunkResult, slot:int64)
+{
+	results[slot] = emitSectionRange(targetData, source, layout, plan, addresses, sectionIndex, start, end)
+}
+
+fn emitSection(section:macho.Section, source:OutputSection, layout:sectionLayout, plan:outputPlan, addresses:[]uint64, sectionIndex:int64) error
+{
+	count = len(source.items)
+	workers = WorkerCount()
+	if workers > 16
+	{
+		workers = 16
+	}
+	if workers <= 1 or count < 4096
+	{
+		res = emitSectionRange(section.data, source, layout, plan, addresses, sectionIndex, 0, count)
+		if res.err != nil
+		{
+			ret res.err
+		}
+		for rel = res.relocations
+		{
+			append(section.relocations, rel)
+		}
+		ret nil
+	}
+	chunkSize = (count + workers - 1) / workers
+	chunkCount = (count + chunkSize - 1) / chunkSize
+	results = new([]emitChunkResult)
+	for c = 0; c < chunkCount; c += 1
+	{
+		append(results, nil)
+	}
+	handles = new([]int64)
+	for c = 0; c < chunkCount; c += 1
+	{
+		start = c * chunkSize
+		end = start + chunkSize
+		if end > count
+		{
+			end = count
+		}
+		h = co emitSectionChunkWorker(section.data, source, layout, plan, addresses, sectionIndex, start, end, results, c)
+		append(handles, h)
+	}
+	for h = handles
+	{
+		wait(h)
+	}
+	for c = 0; c < chunkCount; c += 1
+	{
+		if results[c].err != nil
+		{
+			ret results[c].err
+		}
+	}
+	for c = 0; c < chunkCount; c += 1
+	{
+		for rel = results[c].relocations
+		{
+			append(section.relocations, rel)
+		}
+	}
+	ret nil
+}
+
 // BuildObject resolves local references and constructs native relocations. It
 // never reparses assembly, expands instructions or chooses scratch registers.
 // Out-of-range branches are reported for the producer's relaxation policy.
@@ -137,44 +258,12 @@ fn buildObject(p:Program, validateFinal:bool) macho.Object, error
 	{
 		ret nil, addressErr
 	}
-	at = new itemLocation
 	for sectionIndex, source = p.sections
 	{
-		section = o.sections[sectionIndex]
-		for index, item = source.items
+		emitErr = emitSection(o.sections[sectionIndex], source, plan.sections[sectionIndex], plan, addresses, sectionIndex)
+		if emitErr != nil
 		{
-			plan.sections[sectionIndex].locate(index, at)
-			if item.kind == ItemInstruction
-			{
-				instructionErr = emitInstruction(section, plan, sectionIndex, item, at)
-				if instructionErr != nil
-				{
-					ret nil, instructionErr
-				}
-			}
-			if item.kind == ItemData or item.kind == itemEncodedInstructions
-			{
-				copyBytes(section.data, at.offset, item.data)
-				if len(item.relocs) > 0
-				{
-					for rel = item.relocs
-					{
-						relErr = emitSymbolicWord(section, plan, sectionIndex, at.atom, at.offset + rel.offset, rel.word, rel.fixup, rel.expression)
-						if relErr != nil
-						{
-							ret nil, relErr
-						}
-					}
-				}
-			}
-			if item.kind == ItemAddress
-			{
-				dataErr = emitAddress(section, plan, addresses, item, at)
-				if dataErr != nil
-				{
-					ret nil, dataErr
-				}
-			}
+			ret nil, emitErr
 		}
 	}
 	// Encode's writer validates the completed object. Standalone BuildObject
