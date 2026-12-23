@@ -50,6 +50,20 @@ fn main()
 		println("FAIL: truncate noop")
 		exit(1)
 	}
+	hugeCount:uint64 = uint64(1) << 63
+	truncate(nums, hugeCount)
+	if (len(nums) != 10) or (cap(nums) != origCap)
+	{
+		println("FAIL: truncate uint64 high bit")
+		exit(1)
+	}
+	maxU64:uint64 = uint64(0xFFFFFFFFFFFFFFFF)
+	nums.truncate(maxU64)
+	if (len(nums) != 10) or (cap(nums) != origCap)
+	{
+		println("FAIL: method truncate uint64 max")
+		exit(1)
+	}
 	truncate(nums, 4)
 	if (len(nums) != 4) or (cap(nums) != origCap) or (nums[3] != 30)
 	{
