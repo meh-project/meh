@@ -49,6 +49,7 @@ mut coroWorkerTotal:int64 = 1
 mut coroWorkerTotalConfigured:bool = false
 mut coroWorkerThreads:uint64 = 0
 mut coroWorkerThreadCount:int64 = 0
+mut coroWorkersStarting:bool = false
 
 // This private runtime constant is overridden by the compiler for fixed
 // worker builds. It is intentionally not a build.* value or public intrinsic.
@@ -404,6 +405,25 @@ fn coroWorkerPrepare(worker:uint64, arenaSize:int64)
 	}
 }
 
+fn coroCanQuiesceLocked() bool
+{
+	ret !coroProgramIsDone() and !runtimeExternalMultiThreaded and !coroRaceEnabled and !coroWorkersStarting and (coroWorkerThreadCount > 0) and (coroIdleCount() == coroWorkerThreadCount) and (coroIdleReservationCount() == 0) and (coroDiscoveryHandoffHead == uint(0)) and !schedGlobalHasWork() and !coroHasOwnedReadyWork()
+}
+
+fn coroTryQuiesce()
+{
+	if !runtimeMultiThreaded or runtimeExternalMultiThreaded or coroRaceEnabled or coroWorkersStarting or (coroWorkerThreadCount <= 0) or (coroIdleCount() != coroWorkerThreadCount)
+	{
+		ret
+	}
+	meh_sched_lock()
+	if coroCanQuiesceLocked()
+	{
+		runtimeMultiThreaded = false
+	}
+	meh_sched_unlock()
+}
+
 fn coroWorkerWait(worker:uint64, context:uint64) uint64
 {
 	sched = rawLoadPtr(worker, 0)
@@ -440,13 +460,6 @@ fn coroWorkerWait(worker:uint64, context:uint64) uint64
 	}
 	for coro == uint(0) and !coroProgramIsDone()
 	{
-		if !runtimeExternalMultiThreaded and !coroRaceEnabled and (coroWorkerThreadCount > 0) and (coroIdleCount() == coroWorkerThreadCount) and (coroIdleReservationCount() == 0) and (coroDiscoveryHandoffHead == uint(0)) and !schedGlobalHasWork()
-		{
-			// All background workers are parked under meh_sched_lock() with no
-			// pending global or discovery work. The lone active worker can safely
-			// drop back to non-atomic ARC until it wakes a worker under this lock.
-			runtimeMultiThreaded = false
-		}
 		generation:int64 = 0
 		if coroBenchmarkWakeGeneration != uint(0)
 		{
@@ -487,11 +500,13 @@ fn coroWorkerWait(worker:uint64, context:uint64) uint64
 		}
 	}
 	coroIdleLeave()
-	if (coro != uint(0)) and !coroProgramIsDone() and !runtimeExternalMultiThreaded and !coroRaceEnabled and (coroWorkerThreadCount > 0) and (coroIdleCount() == coroWorkerThreadCount) and (coroIdleReservationCount() == 0) and (coroDiscoveryHandoffHead == uint(0)) and !schedGlobalHasWork()
+	if (coro != uint(0)) and coroCanQuiesceLocked()
 	{
 		// This worker just took the last runnable coroutine while every other
-		// worker is parked in meh_sched_cond_wait(). Drop back to non-atomic
-		// ARC until this worker wakes another worker under meh_sched_lock().
+		// worker is already parked in meh_sched_cond_wait(). Acquiring
+		// meh_sched_lock() synchronises with every parked worker, so only this
+		// lone active thread drops back to non-atomic ARC until it wakes
+		// another worker under meh_sched_lock().
 		runtimeMultiThreaded = false
 	}
 	if coroBenchmarkIdle != uint(0)
@@ -727,6 +742,10 @@ fn meh_sched_ensure_workers()
 	// Darwin copies the single-worker fast record into TLV and permanently
 	// selects the multiworker path. Other targets provide a no-op entry point.
 	meh_tls_multiworker_transition()
+	meh_sched_lock()
+	coroWorkersStarting = true
+	meh_sched_unlock()
+	created:int64 = 0
 	for i = 0; i < wanted; i += 1
 	{
 		thread = coroWorkerThreads + uint(i * 8)
@@ -734,13 +753,17 @@ fn meh_sched_ensure_workers()
 		{
 			break
 		}
-		coroWorkerThreadCount = coroWorkerThreadCount + 1
+		created = created + 1
 		if runtimeDiagnosticsEnabled
 		{
 			schedStatsAdd(SchedStatsWorkerCreated, 1)
 		}
 	}
-	if coroWorkerThreadCount == 0
+	meh_sched_lock()
+	coroWorkerThreadCount = created
+	coroWorkersStarting = false
+	meh_sched_unlock()
+	if created == 0
 	{
 		rawFree(coroWorkerThreads)
 		coroWorkerThreads = 0
