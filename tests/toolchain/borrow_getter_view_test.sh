@@ -1,0 +1,440 @@
+#!/bin/sh
+set -eu
+
+MEHC="${1:-./mehc}"
+STDLIB="${2:-./stdlib}"
+export MEH_PLUGIN_DIR="${MEH_PLUGIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/meh/plugins}"
+TMP_BASE="${TMPDIR:-/tmp/meh-build}"
+mkdir -p "$TMP_BASE"
+WORK="$(mktemp -d "$TMP_BASE/meh-borrow-view.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+export TMPDIR="$WORK"
+export MEH_CACHE_DIR="$WORK/cache"
+export XDG_CACHE_HOME="$WORK/cache"
+
+cat > "$WORK/test_ok.meh" <<'EOF'
+@mod main
+@inc mem
+
+class Token
+{
+	text:string
+	kind:int64
+
+	fn init(text:string, kind:int64)
+	{
+		self.text = text
+		self.kind = kind
+	}
+}
+
+class TypeInfo
+{
+	name:string
+	size:int64
+
+	fn init(name:string, size:int64)
+	{
+		self.name = name
+		self.size = size
+	}
+}
+
+class Parser
+{
+	tokens:[]Token
+	types:map[string]TypeInfo
+	name:string
+	pos:int64
+
+	fn init(name:string)
+	{
+		self.tokens = new([]Token)
+		self.types = new(map[string]TypeInfo)
+		self.name = name
+		self.pos = 0
+	}
+
+	fn addToken(text:string, kind:int64)
+	{
+		append(self.tokens, new Token(text, kind))
+	}
+
+	fn addType(name:string, size:int64)
+	{
+		self.types[name] = new TypeInfo(name, size)
+	}
+
+	fn hasMore() bool
+	{
+		ret self.pos < len(self.tokens)
+	}
+
+	fn getName() borrow(self) string
+	{
+		ret self.name
+	}
+
+	fn getTokens() borrow(self) []Token
+	{
+		ret self.tokens
+	}
+
+	fn peekToken() borrow(self) Token
+	{
+		if self.pos >= len(self.tokens)
+		{
+			ret nil
+		}
+		ret self.tokens[self.pos]
+	}
+
+	fn peekText() borrow(self) string
+	{
+		if self.pos >= len(self.tokens)
+		{
+			ret ""
+		}
+		ret self.tokens[self.pos].text
+	}
+
+	fn peekAtText(offset:int64) borrow(self) string
+	{
+		idx = self.pos + offset
+		if idx < 0 or idx >= len(self.tokens)
+		{
+			ret ""
+		}
+		ret self.tokens[idx].text
+	}
+
+	fn lookupType(name:borrow string) borrow(self) TypeInfo
+	{
+		t, ok = self.types[name]
+		if !ok
+		{
+			ret nil
+		}
+		ret self.types[name]
+	}
+
+	fn advance()
+	{
+		if self.pos < len(self.tokens)
+		{
+			self.pos += 1
+		}
+	}
+}
+
+fn isKeyword(s:borrow string) bool
+{
+	ret s == "fn" or s == "class" or s == "ret"
+}
+
+fn sumReadOnlyLengths(items:[]string) int64
+{
+	total = int64(0)
+	for s = items
+	{
+		total += len(s)
+	}
+	ret total
+}
+
+fn sumTokenKinds(tokens:[]Token) int64
+{
+	total = int64(0)
+	for tok = tokens
+	{
+		total += tok.kind + len(tok.text)
+	}
+	ret total
+}
+
+fn main()
+{
+	p = new Parser("unit")
+	p.addToken("fn", 1)
+	p.addToken("main", 2)
+	p.addToken("ret", 3)
+	p.addType("int64", 8)
+	p.addType("string", 32)
+
+	// Multiple concurrent read-only calls while borrow(self) is live.
+	if true
+	{
+		nm = p.getName()
+		t0 = p.peekText()
+		t1 = p.peekAtText(1)
+		t2 = p.peekAtText(2)
+		eof = p.peekAtText(9)
+		tok = p.peekToken()
+		toks = p.getTokens()
+		if nm != "unit" or t0 != "fn" or t1 != "main" or t2 != "ret" or eof != ""
+		{
+			eprintln("FAIL: peekText mismatch")
+			exit(1)
+		}
+		if tok == nil or tok.kind != 1 or len(toks) != 3 or !p.hasMore()
+		{
+			eprintln("FAIL: peekToken/getTokens mismatch")
+			exit(2)
+		}
+		if !isKeyword(t0) or isKeyword(t1)
+		{
+			eprintln("FAIL: borrow string helper mismatch")
+			exit(3)
+		}
+		ti = p.lookupType("int64")
+		missing = p.lookupType("nope")
+		if ti == nil or ti.size != 8 or missing != nil
+		{
+			eprintln("FAIL: lookupType mismatch")
+			exit(4)
+		}
+	}
+
+	// After borrow scope ends, mutation is allowed again.
+	p.advance()
+	if p.peekText() != "main"
+	{
+		eprintln("FAIL: advance after borrow scope")
+		exit(5)
+	}
+
+	// Read-only for-loop ARC elision over []string and []Token.
+	words = ["alpha", "beta", "gamma"]
+	if sumReadOnlyLengths(words) != 14
+	{
+		eprintln("FAIL: sumReadOnlyLengths")
+		exit(6)
+	}
+	if sumTokenKinds(p.tokens) != (1 + 2 + 2 + 4 + 3 + 3)
+	{
+		eprintln("FAIL: sumTokenKinds")
+		exit(7)
+	}
+
+	// Zero-copy strView on []byte and string.
+	buf = strbytes("fn main ret class")
+	src = "fn main ret class"
+	keywords = new(map[string]int64)
+	keywords["fn"] = 10
+	keywords["ret"] = 20
+	keywords["class"] = 30
+
+	if true
+	{
+		v0 = strView(buf, 0, 2)
+		v1 = strView(buf, 3, 4)
+		v2 = strView(src, 8, 3)
+		v3 = strView(src, 12, 99)
+		vEmpty1 = strView(buf, -1, 2)
+		vEmpty2 = strView(buf, 100, 2)
+		vEmpty3 = strView(buf, 0, 0)
+		if v0 != "fn" or v1 != "main" or v2 != "ret" or v3 != "class"
+		{
+			eprintln("FAIL: strView contents")
+			exit(8)
+		}
+		if len(v0) != 2 or v0[0] != 102 or v0[1] != 110
+		{
+			eprintln("FAIL: strView len/index")
+			exit(9)
+		}
+		if len(vEmpty1) != 0 or len(vEmpty2) != 0 or len(vEmpty3) != 0
+		{
+			eprintln("FAIL: strView empty clamping")
+			exit(10)
+		}
+		if !isKeyword(v0) or isKeyword(v1) or !isKeyword(v2) or !isKeyword(v3)
+		{
+			eprintln("FAIL: strView borrow string param")
+			exit(11)
+		}
+		val0, ok0 = keywords[v0]
+		val1, ok1 = keywords[v1]
+		val2, ok2 = keywords[v2]
+		if !ok0 or val0 != 10 or ok1 or !ok2 or val2 != 20
+		{
+			eprintln("FAIL: strView map lookup")
+			exit(12)
+		}
+		if strView(buf, 0, 2) != strView(src, 0, 2)
+		{
+			eprintln("FAIL: concurrent strView equality")
+			exit(13)
+		}
+	}
+
+	// Owned copy via str(view) survives buffer mutation.
+	owned = ""
+	if true
+	{
+		v = strView(buf, 3, 4)
+		owned = str(v)
+	}
+	buf[3] = 88
+	if owned != "main"
+	{
+		eprintln("FAIL: str(view) owned copy mutated: " + owned)
+		exit(14)
+	}
+
+	// Prove zero arena allocations in a hot strView + map probe loop.
+	if mem.Active()
+	{
+		before = mem.BytesUsed()
+		hits = int64(0)
+		for i = 0; i < 1000; i += 1
+		{
+			v = strView(src, 0, 2)
+			if v == "fn" and isKeyword(v)
+			{
+				val, ok = keywords[v]
+				if ok
+				{
+					hits += val
+				}
+			}
+		}
+		after = mem.BytesUsed()
+		if hits != 10000
+		{
+			eprintln("FAIL: strView loop hits")
+			exit(15)
+		}
+		if after != before
+		{
+			eprintln("FAIL: strView allocated bytes: " + (after - before).str())
+			exit(16)
+		}
+	}
+
+	println("OK")
+}
+EOF
+
+# 1. ARM64 ARC with leak tracking
+"$MEHC" build --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_arm64"
+out="$(MEH_LEAK=1 "$WORK/bin_arc_arm64")"
+[ "$out" = "OK" ] || { echo "FAIL arm64 ARC output: $out" >&2; exit 1; }
+
+# 2. ARM64 Arena (also verifies 0 bytes allocated in strView loop)
+"$MEHC" build --memory=arena --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arena_arm64"
+out="$("$WORK/bin_arena_arm64")"
+[ "$out" = "OK" ] || { echo "FAIL arm64 Arena output: $out" >&2; exit 1; }
+
+# 3. Compile-time rejection checks
+expect_fail() {
+	name="$1"
+	file="$2"
+	needle="$3"
+	if "$MEHC" check --stdlib "$STDLIB" "$file" > "$WORK/$name.out" 2>&1; then
+		echo "FAIL: expected check failure for $name" >&2
+		cat "$WORK/$name.out" >&2
+		exit 1
+	fi
+	if ! grep -q "$needle" "$WORK/$name.out"; then
+		echo "FAIL: expected '$needle' for $name, got:" >&2
+		cat "$WORK/$name.out" >&2
+		exit 1
+	fi
+}
+
+cat > "$WORK/neg_mutate_while_borrowed.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	p.advance()
+	println(s)
+}
+EOF
+expect_fail "mutate_while_borrowed" "$WORK/neg_mutate_while_borrowed.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_return_view.meh" <<'EOF'
+@mod main
+fn bad(buf:[]byte) borrow(buf) string
+{
+	ret strView(buf, 0, 1)
+}
+fn main() { b = strbytes("hi"); println(bad(b)) }
+EOF
+expect_fail "return_view" "$WORK/neg_return_view.meh" "strView cannot be returned"
+
+cat > "$WORK/neg_pass_view_owned.meh" <<'EOF'
+@mod main
+fn takeOwned(s:string) { println(s) }
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	takeOwned(v)
+}
+EOF
+expect_fail "pass_view_owned" "$WORK/neg_pass_view_owned.meh" "strView cannot be passed to an owning string parameter"
+
+cat > "$WORK/neg_mutate_view_buf.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	append(buf, byte(33))
+	println(v)
+}
+EOF
+expect_fail "mutate_view_buf" "$WORK/neg_mutate_view_buf.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_map_key_view.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	m = new(map[string]int64)
+	v = strView(buf, 0, 2)
+	m[v] = 1
+}
+EOF
+expect_fail "map_key_view" "$WORK/neg_map_key_view.meh" "borrowed value cannot escape"
+
+cat > "$WORK/neg_reassign_view.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	prev:borrow string = "a"
+	v = strView(buf, 0, 2)
+	prev = v
+	println(prev)
+}
+EOF
+expect_fail "reassign_view" "$WORK/neg_reassign_view.meh" "strView cannot be assigned to an existing variable"
+
+# 4. darwin/x86_64 ARC & Arena (run under Rosetta if available)
+"$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_amd64"
+"$MEHC" build -T darwin/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arena_amd64"
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+	out="$(MEH_LEAK=1 arch -x86_64 "$WORK/bin_arc_amd64")"
+	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 ARC output: $out" >&2; exit 1; }
+	out="$(arch -x86_64 "$WORK/bin_arena_amd64")"
+	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 Arena output: $out" >&2; exit 1; }
+fi
+
+# 5. windows/x86_64 compile check
+"$MEHC" build -T windows/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_win_amd64.exe"
+[ -s "$WORK/bin_win_amd64.exe" ] || { echo "FAIL windows/x86_64 binary missing" >&2; exit 1; }
+
+echo "PASS: borrow_getter_view_test.sh"

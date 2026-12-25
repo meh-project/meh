@@ -7,10 +7,12 @@ class Arm64BorrowedScan
 {
 	hasForbidden:bool
 	hasCall:bool
+	hasMutatingCall:bool
 	reassigned:map[string]bool
 	mutatedFields:map[string]bool
 	declCounts:map[string]int64
 	decls:[]syntax.Node
+	listLoops:[]syntax.Node
 
 	fn init()
 	{
@@ -18,10 +20,99 @@ class Arm64BorrowedScan
 		self.mutatedFields = new(map[string]bool)
 		self.declCounts = new(map[string]int64)
 		self.decls = new([]syntax.Node)
+		self.listLoops = new([]syntax.Node)
 	}
 }
 
-fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
+fn arm64ReadOnlyBorrowedCall(n:syntax.Node, s:Arm64State) bool
+{
+	if n.kind == syntax.N.Call
+	{
+		ret n.text == "len" or n.text == "cap" or n.text == "strView" or n.text == "str" or n.text == "strbytes" or arm64IntegerType(arm64TypeName(n.text)) or arm64ScalarFloatType(arm64TypeName(n.text))
+	}
+	if n.kind == syntax.N.MemberCall and len(n.parts) > 0
+	{
+		if n.text == "len" or n.text == "cap" or n.text == "str" or n.text == "contains" or n.text == "has"
+		{
+			ret true
+		}
+		sig = arm64CallSignature(n, s)
+		if sig != nil and !sig.mutatesReceiver
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn arm64ListLoopBodySafe(n:syntax.Node, valueName:string, s:Arm64State) bool
+{
+	if n == nil
+	{
+		ret true
+	}
+	if n.kind == syntax.N.Defer or n.kind == syntax.N.Lambda or n.kind == syntax.N.MatchExpr or n.kind == syntax.N.CallIndirect or n.kind == syntax.N.Co or n.kind == syntax.N.Send or (n.kind == syntax.N.Unary and n.text == "&")
+	{
+		ret false
+	}
+	if n.kind == syntax.N.VarDecl and n.text == valueName
+	{
+		ret false
+	}
+	if (n.kind == syntax.N.Assign or n.kind == syntax.N.Compound) and len(n.parts) >= 1
+	{
+		lhs = n.parts[0]
+		if (lhs.kind == syntax.N.Name and lhs.text == valueName) or lhs.kind == syntax.N.Index
+		{
+			ret false
+		}
+	}
+	if n.kind == syntax.N.MultiAssign
+	{
+		for target = n.extra
+		{
+			if (target.kind == syntax.N.Name and target.text == valueName) or target.kind == syntax.N.Index
+			{
+				ret false
+			}
+		}
+	}
+	if (n.kind == syntax.N.Call or n.kind == syntax.N.MemberCall) and !arm64ReadOnlyBorrowedCall(n, s)
+	{
+		ret false
+	}
+	for child = n.parts
+	{
+		if !arm64ListLoopBodySafe(child, valueName, s)
+		{
+			ret false
+		}
+	}
+	for child = n.extra
+	{
+		if !arm64ListLoopBodySafe(child, valueName, s)
+		{
+			ret false
+		}
+	}
+	for child = n.more
+	{
+		if !arm64ListLoopBodySafe(child, valueName, s)
+		{
+			ret false
+		}
+	}
+	for child = n.tail
+	{
+		if !arm64ListLoopBodySafe(child, valueName, s)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan, s:Arm64State)
 {
 	if n == nil or scan.hasForbidden
 	{
@@ -35,6 +126,10 @@ fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
 	if n.kind == syntax.N.MemberCall or n.kind == syntax.N.CallIndirect
 	{
 		scan.hasCall = true
+		if n.kind == syntax.N.CallIndirect or !arm64ReadOnlyBorrowedCall(n, s)
+		{
+			scan.hasMutatingCall = true
+		}
 	}
 	else if n.kind == syntax.N.Call and n.text != "len"
 	{
@@ -56,6 +151,10 @@ fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
 			}
 		}
 		scan.hasCall = true
+		if !arm64ReadOnlyBorrowedCall(n, s)
+		{
+			scan.hasMutatingCall = true
+		}
 	}
 	if n.kind == syntax.N.VarDecl
 	{
@@ -82,6 +181,11 @@ fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
 	}
 	else if n.kind == syntax.N.For
 	{
+		isListIter = arm64ListIteration(n) or arm64IndexedListIteration(n, s)
+		if isListIter
+		{
+			append(scan.listLoops, n)
+		}
 		if len(n.text) > 0 and n.text != "_"
 		{
 			scan.reassigned[n.text] = true
@@ -89,6 +193,26 @@ fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
 		if len(n.text2) > 0 and n.text2 != "_"
 		{
 			scan.reassigned[n.text2] = true
+		}
+		if isListIter and len(n.parts) == 1 and n.parts[0].kind == syntax.N.VarDecl
+		{
+			for child = n.parts[0].parts
+			{
+				arm64ScanBorrowedNode(child, scan, s)
+			}
+			for child = n.extra
+			{
+				arm64ScanBorrowedNode(child, scan, s)
+			}
+			for child = n.more
+			{
+				arm64ScanBorrowedNode(child, scan, s)
+			}
+			for child = n.tail
+			{
+				arm64ScanBorrowedNode(child, scan, s)
+			}
+			ret
 		}
 	}
 	else if n.kind == syntax.N.MultiAssign
@@ -107,19 +231,19 @@ fn arm64ScanBorrowedNode(n:syntax.Node, scan:Arm64BorrowedScan)
 	}
 	for child = n.parts
 	{
-		arm64ScanBorrowedNode(child, scan)
+		arm64ScanBorrowedNode(child, scan, s)
 	}
 	for child = n.extra
 	{
-		arm64ScanBorrowedNode(child, scan)
+		arm64ScanBorrowedNode(child, scan, s)
 	}
 	for child = n.more
 	{
-		arm64ScanBorrowedNode(child, scan)
+		arm64ScanBorrowedNode(child, scan, s)
 	}
 	for child = n.tail
 	{
-		arm64ScanBorrowedNode(child, scan)
+		arm64ScanBorrowedNode(child, scan, s)
 	}
 }
 
@@ -192,13 +316,13 @@ fn arm64ComputeBorrowedLocalSlots(function:syntax.Node, sig:check.FnSig, s:Arm64
 	scan = new Arm64BorrowedScan
 	for statement = function.tail
 	{
-		arm64ScanBorrowedNode(statement, scan)
+		arm64ScanBorrowedNode(statement, scan, s)
 		if scan.hasForbidden
 		{
 			ret borrowed
 		}
 	}
-	if len(scan.decls) == 0
+	if len(scan.decls) == 0 and len(scan.listLoops) == 0
 	{
 		ret borrowed
 	}
@@ -244,7 +368,8 @@ fn arm64ComputeBorrowedLocalSlots(function:syntax.Node, sig:check.FnSig, s:Arm64
 		t = nameType[name]
 		isStr = arm64StringType(t)
 		isClass = arm64ClassReleasable(t, s)
-		if !isStr and !isClass
+		isCollection = arm64CollectionReleasable(t, s)
+		if !isStr and !isClass and !isCollection
 		{
 			continue
 		}
@@ -253,13 +378,13 @@ fn arm64ComputeBorrowedLocalSlots(function:syntax.Node, sig:check.FnSig, s:Arm64
 		{
 			rhs = rhs.parts[0]
 		}
-		if isStr and rhs.kind == syntax.N.StringLit
+		if isStr and (rhs.kind == syntax.N.StringLit or (rhs.kind == syntax.N.Call and rhs.text == "strView" and len(rhs.parts) == 3))
 		{
 			borrowed[slot] = true
 			safeNames[name] = true
 			continue
 		}
-		if arm64OwnedClass(rhs, s) or arm64OwnedString(rhs, s)
+		if arm64OwnedClass(rhs, s) or arm64OwnedString(rhs, s) or arm64OwnedCollection(rhs, s)
 		{
 			continue
 		}
@@ -269,10 +394,65 @@ fn arm64ComputeBorrowedLocalSlots(function:syntax.Node, sig:check.FnSig, s:Arm64
 			safeNames[name] = true
 			continue
 		}
+		if !scan.hasMutatingCall and rhs.kind == syntax.N.MemberCall and len(rhs.parts) == 1 and rhs.parts[0].kind == syntax.N.Name and len(rhs.parts[0].boundGlobal) == 0 and safeNames[rhs.parts[0].text]
+		{
+			callSig = arm64CallSignature(rhs, s)
+			if callSig != nil and !callSig.mutatesReceiver and len(check.IrBorrowResultSourceAt(callSig, 0)) > 0
+			{
+				borrowed[slot] = true
+				safeNames[name] = true
+				continue
+			}
+		}
 		if !scan.hasCall and rhs.kind == syntax.N.Member and len(rhs.parts) == 1 and rhs.parts[0].kind == syntax.N.Name and len(rhs.parts[0].boundGlobal) == 0 and !scan.mutatedFields[rhs.text] and safeNames[rhs.parts[0].text]
 		{
 			borrowed[slot] = true
 			safeNames[name] = true
+		}
+	}
+	for loop = scan.listLoops
+	{
+		if len(loop.text2) == 0
+		{
+			continue
+		}
+		loopScope = s.blockScopes[loop.text2]
+		if loopScope == nil
+		{
+			continue
+		}
+		listType = loopScope.types[loop.text2]
+		if listType == nil or listType.kind == check.TK.Chan or arm64SetType(listType) or !arm64ReferenceListType(listType)
+		{
+			continue
+		}
+		valueName = arm64ListLoopValue(loop)
+		if valueName == "" or valueName == "_"
+		{
+			continue
+		}
+		slot, hasSlot = loopScope.locals[valueName]
+		if !hasSlot or slotShared[slot]
+		{
+			continue
+		}
+		element = loopScope.types[valueName]
+		if !arm64StringType(element) and !arm64ClassReleasable(element, s) and !arm64CollectionReleasable(element, s)
+		{
+			continue
+		}
+		safeBody = true
+		for stmt = loop.tail
+		{
+			if !arm64ListLoopBodySafe(stmt, valueName, s)
+			{
+				safeBody = false
+				break
+			}
+		}
+		if safeBody
+		{
+			borrowed[slot] = true
 		}
 	}
 	ret borrowed
