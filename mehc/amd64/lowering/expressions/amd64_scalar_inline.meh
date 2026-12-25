@@ -49,7 +49,7 @@ class AMD64InlinePlan
 			self.valid = false
 			ret
 		}
-		if n.kind == syntax.N.IntLit or n.kind == syntax.N.BoolLit
+		if n.kind == syntax.N.IntLit or n.kind == syntax.N.RuneLit or n.kind == syntax.N.BoolLit
 		{
 			ret
 		}
@@ -93,6 +93,20 @@ class AMD64InlinePlan
 			self.inspect(n.parts[0])
 			ret
 		}
+		if n.kind == syntax.N.Call and self.types.RawCall(n)
+		{
+			if (n.text == "rawClz8" or n.text == "rawClz16" or n.text == "rawClz32" or n.text == "rawClz64" or n.text == "rawCtz64") and len(n.parts) == 1
+			{
+				self.inspect(n.parts[0])
+				ret
+			}
+			if (n.text == "rawLoad8" or n.text == "rawLoad16" or n.text == "rawLoad32" or n.text == "rawLoad64" or n.text == "rawLoadPtr" or n.text == "rawLoadU64") and len(n.parts) == 2
+			{
+				self.inspect(n.parts[0])
+				self.inspect(n.parts[1])
+				ret
+			}
+		}
 		if n.kind == syntax.N.Binary and len(n.parts) == 2
 		{
 			op = n.text
@@ -107,11 +121,28 @@ class AMD64InlinePlan
 	}
 }
 
+fn amd64FlattenInlineStatements(statements:[]syntax.Node, out:[]syntax.Node)
+{
+	for st = statements
+	{
+		if st.kind == syntax.N.CommentLine
+		{
+			continue
+		}
+		if st.kind == syntax.N.Block and st.value == 2 and len(st.extra) == 0 and len(st.more) == 0 and len(st.tail) == 0
+		{
+			amd64FlattenInlineStatements(st.parts, out)
+			continue
+		}
+		append(out, st)
+	}
+}
+
 extend class AMD64LeafCode
 {
 	fn inlineExpression(n:syntax.Node, callee:AMD64ScalarFunction) bool
 	{
-		if len(self.module.globals) > 0 or self.pipeline != "registers" or callee.exported or callee == self.currentFunction or len(callee.sig.results) != 1
+		if self.pipeline != "registers" or self.optMode == "size" or self.optMode == "none" or self.optMode == "debug" or callee == self.currentFunction or callee.sig.isExtern or len(callee.sig.results) > 1
 		{
 			ret false
 		}
@@ -119,11 +150,17 @@ extend class AMD64LeafCode
 		{
 			ret false
 		}
-		result = callee.sig.results[0]
-		floating = result.kind == check.TK.Float
-		if floating and result.width != 64
+		storing = len(callee.sig.results) == 0
+		result:check.SType = nil
+		floating = false
+		if !storing
 		{
-			ret false
+			result = callee.sig.results[0]
+			floating = result.kind == check.TK.Float
+			if floating and result.width != 64
+			{
+				ret false
+			}
 		}
 		for index, t = callee.sig.params
 		{
@@ -140,9 +177,38 @@ extend class AMD64LeafCode
 				ret false
 			}
 		}
-		if len(callee.node.tail) != 1 or callee.node.tail[0].kind != syntax.N.Return or len(callee.node.tail[0].parts) != 1
+		flat = new([]syntax.Node)
+		amd64FlattenInlineStatements(callee.node.tail, flat)
+		if len(flat) != 1
 		{
 			ret false
+		}
+		body:syntax.Node = nil
+		if storing
+		{
+			stmt = flat[0]
+			if stmt.kind != syntax.N.ExprStmt or len(stmt.parts) != 1
+			{
+				ret false
+			}
+			call = stmt.parts[0]
+			if call.kind != syntax.N.Call or !self.types.RawCall(call) or len(call.parts) != 3
+			{
+				ret false
+			}
+			if call.text != "rawStore8" and call.text != "rawStore16" and call.text != "rawStore32" and call.text != "rawStore64" and call.text != "rawStorePtr"
+			{
+				ret false
+			}
+			body = call
+		}
+		else
+		{
+			if flat[0].kind != syntax.N.Return or len(flat[0].parts) != 1
+			{
+				ret false
+			}
+			body = flat[0].parts[0]
 		}
 		p = new AMD64InlinePlan(self.types)
 		p.floating = floating
@@ -157,9 +223,24 @@ extend class AMD64LeafCode
 			p.parameters[b.identity] = true
 			append(identities, b.identity)
 		}
-		body = callee.node.tail[0].parts[0]
-		p.inspect(body)
-		if !p.valid or self.inlineNodes + p.nodes > 32 or self.homeCount + self.depth + len(n.parts) + p.nodes > 30
+		if storing
+		{
+			p.nodes = 1
+			for child = body.parts
+			{
+				p.inspect(child)
+			}
+		}
+		else
+		{
+			p.inspect(body)
+		}
+		maxNodes = int64(128)
+		if self.optMode == "speed" or self.optMode == "aggressive"
+		{
+			maxNodes = 256
+		}
+		if !p.valid or self.inlineNodes + p.nodes > maxNodes or self.homeCount + self.depth + len(n.parts) + p.nodes > 30
 		{
 			ret false
 		}
@@ -169,6 +250,7 @@ extend class AMD64LeafCode
 		for index, argument = n.parts
 		{
 			self.expression(argument)
+			self.narrow(callee.sig.params[index])
 			if callee.sig.params[index].kind == check.TK.Bool
 			{
 				self.normaliseBoolean(0)
@@ -184,11 +266,18 @@ extend class AMD64LeafCode
 			self.homes[identity] = self.homeCount + savedDepth + index + 1
 		}
 		self.operationPurpose = 0
-		self.expression(body)
-		self.narrow(result)
-		if result.kind == check.TK.Bool
+		if storing
 		{
-			self.normaliseBoolean(0)
+			self.rawCall(body, true)
+		}
+		else
+		{
+			self.expression(body)
+			self.narrow(result)
+			if result.kind == check.TK.Bool
+			{
+				self.normaliseBoolean(0)
+			}
 		}
 		self.operationPurpose = purpose
 		for index, identity = identities
