@@ -46,6 +46,7 @@ class Parser
 	tokens:[]Token
 	types:map[string]TypeInfo
 	name:string
+	rawBytes:[]byte
 	pos:int64
 
 	fn init(name:string)
@@ -53,6 +54,7 @@ class Parser
 		self.tokens = new([]Token)
 		self.types = new(map[string]TypeInfo)
 		self.name = name
+		self.rawBytes = strbytes("fn main")
 		self.pos = 0
 	}
 
@@ -149,6 +151,52 @@ fn sumTokenKinds(tokens:[]Token) int64
 	for tok = tokens
 	{
 		total += tok.kind + len(tok.text)
+	}
+	ret total
+}
+
+mut globalWords:[]string = nil
+
+class ListClearer
+{
+	tag:int64
+
+	fn init()
+	{
+		self.tag = 1
+	}
+
+	// Does not mutate self, but mutates its slice argument!
+	fn clearList(items:[]string)
+	{
+		clear(items)
+	}
+
+	// Does not mutate self and takes 0 args, but mutates a global slice!
+	fn clearGlobal()
+	{
+		clear(globalWords)
+	}
+}
+
+fn checkClearDuringLoopArg(c:ListClearer, items:[]string) int64
+{
+	total = int64(0)
+	for x = items
+	{
+		c.clearList(items)
+		total += len(x)
+	}
+	ret total
+}
+
+fn checkClearDuringLoopGlobal(c:ListClearer, items:[]string) int64
+{
+	total = int64(0)
+	for x = items
+	{
+		c.clearGlobal()
+		total += len(x)
 	}
 	ret total
 }
@@ -267,7 +315,33 @@ fn main()
 			eprintln("FAIL: concurrent strView equality")
 			exit(13)
 		}
+		// Field-sourced strView must release its owned field temporary without leaking.
+		fv1 = strView(p.name, 0, 2)
+		fv2 = strView(p.rawBytes, 3, 4)
+		if fv1 != "un" or fv2 != "main"
+		{
+			eprintln("FAIL: field strView contents")
+			exit(17)
+		}
 	}
+
+	// Non-mutating receiver methods that mutate arguments or globals must NOT
+	// trigger read-only loop ARC elision (which would UAF x mid-iteration).
+	clearer = new ListClearer
+	dyn1 = ["alpha" + "_1", "beta" + "_2"]
+	if checkClearDuringLoopArg(clearer, dyn1) != 7
+	{
+		eprintln("FAIL: checkClearDuringLoopArg")
+		exit(18)
+	}
+	dyn2 = ["gamma" + "_1", "delta" + "_2"]
+	globalWords = dyn2
+	if checkClearDuringLoopGlobal(clearer, dyn2) != 7
+	{
+		eprintln("FAIL: checkClearDuringLoopGlobal")
+		exit(19)
+	}
+	globalWords = nil
 
 	// Owned copy via str(view) survives buffer mutation.
 	owned = ""
@@ -319,7 +393,7 @@ EOF
 
 # 1. ARM64 ARC with leak tracking
 "$MEHC" build --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_arm64"
-out="$(MEH_LEAK=1 "$WORK/bin_arc_arm64")"
+out="$(MEH_LEAK=1 "$WORK/bin_arc_arm64" 2>&1)"
 [ "$out" = "OK" ] || { echo "FAIL arm64 ARC output: $out" >&2; exit 1; }
 
 # 2. ARM64 Arena (also verifies 0 bytes allocated in strView loop)
@@ -423,11 +497,62 @@ fn main()
 EOF
 expect_fail "reassign_view" "$WORK/neg_reassign_view.meh" "strView cannot be assigned to an existing variable"
 
+cat > "$WORK/neg_sneaky_slice_alias.meh" <<'EOF'
+@mod main
+class P
+{
+	items:[]int64
+	name:string
+	fn init() { self.items = [1, 2]; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn sneaky() int64
+	{
+		xs = self.items
+		append(xs, 3)
+		ret len(xs)
+	}
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	_ = p.sneaky()
+	println(s)
+}
+EOF
+expect_fail "sneaky_slice_alias" "$WORK/neg_sneaky_slice_alias.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_sneaky_self_alias.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn sneaky() int64
+	{
+		q = self
+		r = q
+		r.pos += 1
+		ret r.pos
+	}
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	_ = p.sneaky()
+	println(s)
+}
+EOF
+expect_fail "sneaky_self_alias" "$WORK/neg_sneaky_self_alias.meh" "cannot mutate a value while it is borrowed"
+
 # 4. darwin/x86_64 ARC & Arena (run under Rosetta if available)
 "$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_amd64"
 "$MEHC" build -T darwin/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arena_amd64"
 if arch -x86_64 /usr/bin/true 2>/dev/null; then
-	out="$(MEH_LEAK=1 arch -x86_64 "$WORK/bin_arc_amd64")"
+	out="$(MEH_LEAK=1 arch -x86_64 "$WORK/bin_arc_amd64" 2>&1)"
 	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 ARC output: $out" >&2; exit 1; }
 	out="$(arch -x86_64 "$WORK/bin_arena_amd64")"
 	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 Arena output: $out" >&2; exit 1; }

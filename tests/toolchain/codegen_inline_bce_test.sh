@@ -14,7 +14,7 @@ fi
 
 ROOT="${TMPDIR:-/tmp/meh-build}/codegen-inline-bce-test.$$"
 rm -rf "$ROOT"
-mkdir -p "$ROOT/app" "$ROOT/oob1" "$ROOT/oob2" "$ROOT/oob3" "$ROOT/cache"
+mkdir -p "$ROOT/app" "$ROOT/oob1" "$ROOT/oob2" "$ROOT/oob3" "$ROOT/oob4" "$ROOT/oob5" "$ROOT/cache"
 trap 'rm -rf "$ROOT"' EXIT
 
 export TMPDIR="$ROOT"
@@ -224,6 +224,71 @@ fn main()
 }
 EOF
 
+# Aliased 1-hop class field reassignment MUST NOT elide bounds check.
+cat >"$ROOT/oob4/main.meh" <<'EOF'
+@mod main
+
+class Holder
+{
+	vals:[]int64
+}
+
+fn aliasedField(a:Holder, b:Holder) int64
+{
+	acc = int64(0)
+	for i = 0; i < len(a.vals); i += 1
+	{
+		b.vals = new([]int64)
+		acc += a.vals[i]
+	}
+	ret acc
+}
+
+fn main()
+{
+	h = new Holder
+	h.vals = [1, 2, 3]
+	println(aliasedField(h, h).str())
+}
+EOF
+
+# Scalar-signature callee mutating a global field MUST NOT be treated as pure.
+cat >"$ROOT/oob5/main.meh" <<'EOF'
+@mod main
+
+class Holder
+{
+	vals:[]int64
+}
+
+mut globalHolder:Holder = nil
+
+fn touch(x:int64) int64
+{
+	globalHolder.vals = new([]int64)
+	ret x
+}
+
+fn viaGlobal(h:Holder) int64
+{
+	acc = int64(0)
+	for i = 0; i < len(h.vals); i += 1
+	{
+		_ = touch(i)
+		acc += h.vals[i]
+	}
+	ret acc
+}
+
+fn main()
+{
+	h = new Holder
+	h.vals = [1, 2, 3]
+	globalHolder = h
+	println(viaGlobal(h).str())
+}
+EOF
+
 check_disasm_absent() {
 	obj="$1"
 	fn_sym="$2"
@@ -246,7 +311,7 @@ check_disasm_absent() {
 
 # 1. Host ARM64 -O aggressive (ARC + leakcheck + object disassembly)
 "$MEHC" build "$ROOT/app" -o "$ROOT/app-arm64-agg" --stdlib "$STDLIB" -O aggressive --static-runtime --static-stdlib
-out=$(MEH_LEAK=1 "$ROOT/app-arm64-agg")
+out=$(MEH_LEAK=1 "$ROOT/app-arm64-agg" 2>&1)
 if [ "$out" != "417 14 198 100" ]; then
 	echo "FAIL: ARM64 aggressive output mismatch: got '$out'"
 	exit 1
@@ -274,7 +339,7 @@ if [ "$out" != "417 14 198 100" ]; then
 fi
 
 # 3. Negative BCE soundness tests MUST trap cleanly on ARM64 -O aggressive
-for idx in 1 2 3; do
+for idx in 1 2 3 4 5; do
 	"$MEHC" build "$ROOT/oob$idx" -o "$ROOT/oob$idx-arm64" --stdlib "$STDLIB" -O aggressive --static-runtime --static-stdlib
 	if "$ROOT/oob$idx-arm64" >/dev/null 2>&1; then
 		echo "FAIL: oob$idx did NOT trap on ARM64 -O aggressive!"
@@ -284,8 +349,8 @@ done
 
 # 4. darwin/x86_64 -O aggressive (Rosetta + disassembly checks)
 "$MEHC" build "$ROOT/app" -o "$ROOT/app-amd64-agg" --stdlib "$STDLIB" -T darwin/x86_64 -O aggressive --strip=never --static-runtime --static-stdlib
-if /usr/bin/arch -x86_64 true 2>/dev/null; then
-	out=$(MEH_LEAK=1 "$ROOT/app-amd64-agg")
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+	out=$(MEH_LEAK=1 arch -x86_64 "$ROOT/app-amd64-agg" 2>&1)
 	if [ "$out" != "417 14 198 100" ]; then
 		echo "FAIL: darwin/x86_64 aggressive output mismatch: got '$out'"
 		exit 1
@@ -299,13 +364,15 @@ check_disasm_absent "$ROOT/app-amd64-agg" "_meh.private.main.useHelpers" "isIden
 check_disasm_absent "$ROOT/app-amd64-agg" "_meh.private.main.sumIntsBCE" "listBounds"
 check_disasm_absent "$ROOT/app-amd64-agg" "_meh.private.main.sumFieldBCE" "listBounds"
 
-# Negative BCE soundness check on darwin/x86_64
-if /usr/bin/arch -x86_64 true 2>/dev/null; then
-	"$MEHC" build "$ROOT/oob2" -o "$ROOT/oob2-amd64" --stdlib "$STDLIB" -T darwin/x86_64 -O aggressive --static-runtime --static-stdlib
-	if "$ROOT/oob2-amd64" >/dev/null 2>&1; then
-		echo "FAIL: oob2 did NOT trap on darwin/x86_64 -O aggressive!"
-		exit 1
-	fi
+# Negative BCE soundness checks on darwin/x86_64
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+	for idx in 2 4 5; do
+		"$MEHC" build "$ROOT/oob$idx" -o "$ROOT/oob$idx-amd64" --stdlib "$STDLIB" -T darwin/x86_64 -O aggressive --static-runtime --static-stdlib
+		if arch -x86_64 "$ROOT/oob$idx-amd64" >/dev/null 2>&1; then
+			echo "FAIL: oob$idx did NOT trap on darwin/x86_64 -O aggressive!"
+			exit 1
+		fi
+	done
 fi
 
 # 5. windows/x86_64 compile check
