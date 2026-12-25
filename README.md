@@ -143,14 +143,17 @@ and timings under `/tmp/meh-build`.
 - `--memory=arc` (default): deterministic reference counting with low peak
   memory use (suitable for 2–4 GB machines; use `-j 1` on constrained hosts).
   Single-threaded builds use inline ARC fast paths automatically on both ARM64
-  and AMD64 (plus pointer-local register allocation and conservative
-  borrowed-alias elision on ARM64).
+  and AMD64 (plus pointer-local register allocation, read-only loop ARC elision,
+  and borrowed-alias elision on ARM64). Use `borrow(self)` getters and zero-copy
+  `strView(src, off, count)` to avoid retain/release traffic on read-only paths.
 - `--memory=arena`: opt-in 4 MiB chunk bump-pointer allocator that skips ARC
   refcounting and `rawFree` and suppresses ARC codegen on ARM64 and AMD64. Best suited
   to short-lived batch tools, compilers, and high-speed packaging where higher
-  peak RSS is acceptable. `defer` statements and value-type `struct` copies
-  still run normally; automatic class `deinit` is skipped. Cannot be combined
-  with `--leakcheck` or `--runtime=full`.
+  peak RSS is acceptable. Use `stdlib/mem` (`mem.NewArena()` / `Reset()`) to
+  reclaim per-phase chunks and large direct mappings in O(1); outside arena mode
+  `mem` operations are safe no-ops. `defer` statements and value-type `struct`
+  copies still run normally; automatic class `deinit` is skipped. Cannot be
+  combined with `--leakcheck` or `--runtime=full`.
 
 ## Memory operation tracing
 

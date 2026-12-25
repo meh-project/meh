@@ -59,17 +59,29 @@ fn main()
 		}
 	}
 
-	// Verify nested mark/rewind and stale inner rewind safety
+	// Verify nested mark/rewind and stale inner rewind safety (including
+	// unzeroed allocation advancing cursor past the old inner mark while a
+	// pre-outer direct block remains live).
+	liveDirect = make([]byte, 4194304)
+	liveDirect[0] = 42
+	liveDirect[4194303] = 99
 	outer = mem.Mark()
 	_ = make([]byte, 5242880)
 	inner = mem.Mark()
 	_ = make([]byte, 5242880)
 	peak = mem.BytesUsed()
 	mem.Rewind(outer)
-	// Stale inner rewind must be a safe no-op
+	// Advance chunk cursor past old inner mark without zeroing payload
+	_ = make([]byte, 0, 1024)
+	// Stale inner rewind must be a safe no-op and leave liveDirect intact
 	mem.Rewind(inner)
+	if (liveDirect[0] != 42) or (liveDirect[4194303] != 99)
+	{
+		println("FAIL: stale inner rewind corrupted liveDirect")
+		exit(1)
+	}
 	afterOuter = mem.BytesUsed()
-	if active and ((peak <= afterOuter) or (afterOuter > (before + 4194304)))
+	if active and ((peak <= afterOuter) or (afterOuter > (before + 8388608)))
 	{
 		println("FAIL: outer rewind did not drop peak=" + peak.str() + " after=" + afterOuter.str())
 		exit(1)

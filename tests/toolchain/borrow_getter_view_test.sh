@@ -177,6 +177,20 @@ class ListClearer
 	{
 		clear(globalWords)
 	}
+
+	// Custom has() method that mutates a global slice — must not bypass body check.
+	fn has() bool
+	{
+		clear(globalWords)
+		ret false
+	}
+
+	// Custom contains() method that mutates its slice arg — must not bypass body check.
+	fn contains(items:[]string) bool
+	{
+		clear(items)
+		ret false
+	}
 }
 
 fn checkClearDuringLoopArg(c:ListClearer, items:[]string) int64
@@ -196,6 +210,28 @@ fn checkClearDuringLoopGlobal(c:ListClearer, items:[]string) int64
 	for x = items
 	{
 		c.clearGlobal()
+		total += len(x)
+	}
+	ret total
+}
+
+fn checkClearDuringLoopCustomHas(c:ListClearer, items:[]string) int64
+{
+	total = int64(0)
+	for x = items
+	{
+		_ = c.has()
+		total += len(x)
+	}
+	ret total
+}
+
+fn checkClearDuringLoopCustomContains(c:ListClearer, items:[]string) int64
+{
+	total = int64(0)
+	for x = items
+	{
+		_ = c.contains(items)
 		total += len(x)
 	}
 	ret total
@@ -323,6 +359,14 @@ fn main()
 			eprintln("FAIL: field strView contents")
 			exit(17)
 		}
+		// Narrow negative count must clamp to empty rather than zero-extending.
+		neg32 = int32(0) - int32(1)
+		vNeg = strView(buf, int32(0), neg32)
+		if len(vNeg) != 0
+		{
+			eprintln("FAIL: narrow negative strView count")
+			exit(22)
+		}
 	}
 
 	// Non-mutating receiver methods that mutate arguments or globals must NOT
@@ -340,6 +384,19 @@ fn main()
 	{
 		eprintln("FAIL: checkClearDuringLoopGlobal")
 		exit(19)
+	}
+	dyn3 = ["epsilon" + "_1", "zeta" + "_2"]
+	globalWords = dyn3
+	if checkClearDuringLoopCustomHas(clearer, dyn3) != 9
+	{
+		eprintln("FAIL: checkClearDuringLoopCustomHas")
+		exit(20)
+	}
+	dyn4 = ["theta" + "_1", "iota" + "_2"]
+	if checkClearDuringLoopCustomContains(clearer, dyn4) != 7
+	{
+		eprintln("FAIL: checkClearDuringLoopCustomContains")
+		exit(21)
 	}
 	globalWords = nil
 
@@ -547,6 +604,85 @@ fn main()
 }
 EOF
 expect_fail "sneaky_self_alias" "$WORK/neg_sneaky_self_alias.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_sneaky_custom_has_alias.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn has() bool
+	{
+		self.pos += 1
+		ret true
+	}
+	fn sneaky() bool
+	{
+		q = self
+		ret q.has()
+	}
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	_ = p.sneaky()
+	println(s)
+}
+EOF
+expect_fail "sneaky_custom_has_alias" "$WORK/neg_sneaky_custom_has_alias.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_list_lit_view.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	xs = [v]
+	println(xs[0])
+}
+EOF
+expect_fail "list_lit_view" "$WORK/neg_list_lit_view.meh" "borrowed value cannot escape"
+
+cat > "$WORK/neg_map_lit_view.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	m = map[string]int64{v: 1}
+	println(len(m).str())
+}
+EOF
+expect_fail "map_lit_view" "$WORK/neg_map_lit_view.meh" "borrowed value cannot escape"
+
+cat > "$WORK/neg_struct_lit_view.meh" <<'EOF'
+@mod main
+struct Box { s:string }
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	b = new Box{s: v}
+	println(b.s)
+}
+EOF
+expect_fail "struct_lit_view" "$WORK/neg_struct_lit_view.meh" "borrowed value cannot escape"
+
+cat > "$WORK/neg_tuple_lit_view.meh" <<'EOF'
+@mod main
+fn main()
+{
+	buf = strbytes("hi")
+	v = strView(buf, 0, 2)
+	t = (v, 1)
+	a, _ = t
+	println(a)
+}
+EOF
+expect_fail "tuple_lit_view" "$WORK/neg_tuple_lit_view.meh" "borrowed value cannot escape"
 
 # 4. darwin/x86_64 ARC & Arena (run under Rosetta if available)
 "$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_amd64"

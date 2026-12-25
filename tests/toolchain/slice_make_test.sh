@@ -118,6 +118,20 @@ fn checkSlices() bool
 		println("FAIL: byte append in cap")
 		ret false
 	}
+
+	// []error pre-allocation must zero-init slots to nil (not empty string)
+	errs = make([]error, 4, 8)
+	if (len(errs) != 4) or (cap(errs) != 8) or (errs[0] != nil) or (errs[3] != nil)
+	{
+		println("FAIL: make([]error, 4, 8) nil init")
+		ret false
+	}
+	errs[1] = error("boom")
+	if (errs[0] != nil) or (errs[1] == nil) or (errs[1].str() != "boom")
+	{
+		println("FAIL: make([]error) assign")
+		ret false
+	}
 	truncate(bs, 1)
 	if (len(bs) != 1) or (cap(bs) != 64) or (bs[0] != 65)
 	{
