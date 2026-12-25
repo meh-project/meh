@@ -17,6 +17,7 @@ const AllocLargeLimit:uint64 = 16384
 const AllocArenaChunkSize:uint64 = 4194304
 const AllocArenaMaxBump:uint64 = 2097152
 const ArenaRawMagic:uint64 = 0x4D45485241573031
+const ArenaMarkMagic:uint64 = 0x4D45484D41524B31
 const DirectFlag:uint64 = 0x8000000000000000
 const AllocWorkerCacheClasses:int64 = 22
 const AllocWorkerCacheMax:int64 = 256
@@ -42,6 +43,8 @@ mut allocMainThreadID:uint64 = 0
 mut allocMainCache:uint64 = 0
 mut allocArenaCursor:uint64 = 0
 mut allocArenaEnd:uint64 = 0
+mut allocArenaChunkHead:uint64 = 0
+mut allocArenaDirectHead:uint64 = 0
 
 fn allocLockEnter() bool
 {
@@ -634,6 +637,166 @@ fn runtimeRawRealloc(ptr:uint64, newSize:uint64) uint64
 	ret dst
 }
 
+fn allocArenaNewChunk()
+{
+	chunk = allocMap(AllocArenaChunkSize)
+	rawStorePtr(chunk, 0, allocArenaChunkHead)
+	rawStore64(chunk, 8, AllocArenaChunkSize)
+	allocArenaChunkHead = chunk
+	allocArenaCursor = chunk + AllocHeaderSize
+	allocArenaEnd = chunk + AllocArenaChunkSize
+}
+
+// ArenaActive reports whether the process is running with --memory=arena.
+fn ArenaActive() bool
+{
+	ret runtimeArenaAllocatorEnabled
+}
+
+// ArenaBytesUsed returns total mapped arena bytes (chunks plus large direct blocks).
+fn ArenaBytesUsed() int64
+{
+	if !runtimeArenaAllocatorEnabled
+	{
+		ret 0
+	}
+	locked = false
+	if runtimeMultiThreaded
+	{
+		if allocLock == uint(0)
+		{
+			allocEnsureLock()
+		}
+		locked = allocLockEnter()
+	}
+	total:uint64 = 0
+	for c = allocArenaChunkHead; c != 0; c = rawLoadPtr(c, 0)
+	{
+		total += rawLoadU64(c, 8)
+	}
+	for d = allocArenaDirectHead; d != 0; d = rawLoadPtr(d, 0)
+	{
+		total += rawLoadU64(d, 8)
+	}
+	allocLockExit(locked)
+	ret int64(total)
+}
+
+// ArenaMark records the current bump-arena high-water mark so ArenaRewind can
+// unmap newer chunks and large direct blocks at a compiler or request phase
+// boundary. Returns 0 when not running under --memory=arena.
+fn ArenaMark() uint64
+{
+	if !runtimeArenaAllocatorEnabled
+	{
+		ret 0
+	}
+	locked = false
+	if runtimeMultiThreaded
+	{
+		if allocLock == uint(0)
+		{
+			allocEnsureLock()
+		}
+		locked = allocLockEnter()
+	}
+	if (allocArenaChunkHead == 0) or ((allocArenaEnd - allocArenaCursor) < uint64(48))
+	{
+		allocArenaNewChunk()
+	}
+	mark = allocArenaCursor
+	allocArenaCursor = mark + 48
+	rawStore64(mark, 0, ArenaMarkMagic)
+	rawStorePtr(mark, 8, allocArenaChunkHead)
+	rawStorePtr(mark, 16, allocArenaCursor)
+	rawStorePtr(mark, 24, allocArenaEnd)
+	rawStorePtr(mark, 32, allocArenaDirectHead)
+	allocLockExit(locked)
+	ret mark
+}
+
+// ArenaRewind releases all arena chunks and large direct mappings allocated
+// after mark and rewinds the bump cursor. No-op outside --memory=arena or if
+// an outer arena has already rewound past mark.
+fn ArenaRewind(mark:uint64)
+{
+	if (!runtimeArenaAllocatorEnabled) or (mark == 0)
+	{
+		ret
+	}
+	locked = false
+	if runtimeMultiThreaded
+	{
+		if allocLock == uint(0)
+		{
+			allocEnsureLock()
+		}
+		locked = allocLockEnter()
+	}
+	validMark = false
+	for c = allocArenaChunkHead; c != 0; c = rawLoadPtr(c, 0)
+	{
+		size = rawLoadU64(c, 8)
+		if (mark >= (c + AllocHeaderSize)) and ((mark + 48) <= (c + size))
+		{
+			if (c != allocArenaChunkHead) or ((mark + 48) <= allocArenaCursor)
+			{
+				validMark = true
+			}
+			break
+		}
+	}
+	if !validMark
+	{
+		allocLockExit(locked)
+		ret
+	}
+	if rawLoadU64(mark, 0) != ArenaMarkMagic
+	{
+		allocLockExit(locked)
+		ret
+	}
+	savedChunk = rawLoadPtr(mark, 8)
+	savedCursor = rawLoadPtr(mark, 16)
+	savedEnd = rawLoadPtr(mark, 24)
+	savedDirect = rawLoadPtr(mark, 32)
+	found = false
+	for c = allocArenaChunkHead; c != 0; c = rawLoadPtr(c, 0)
+	{
+		if c == savedChunk
+		{
+			found = true
+			break
+		}
+	}
+	if !found
+	{
+		allocLockExit(locked)
+		ret
+	}
+	c = allocArenaChunkHead
+	for (c != 0) and (c != savedChunk)
+	{
+		next = rawLoadPtr(c, 0)
+		size = rawLoadU64(c, 8)
+		_ = coroMemRelease(c, size)
+		c = next
+	}
+	d = allocArenaDirectHead
+	for (d != 0) and (d != savedDirect)
+	{
+		next = rawLoadPtr(d, 0)
+		pages = rawLoadU64(d, 8)
+		_ = coroMemRelease(d, pages)
+		d = next
+	}
+	allocArenaChunkHead = savedChunk
+	allocArenaCursor = savedCursor
+	allocArenaEnd = savedEnd
+	allocArenaDirectHead = savedDirect
+	allocLockExit(locked)
+}
+
 fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 {
 	if runtimeArenaAllocatorEnabled
@@ -642,7 +805,7 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 		{
 			size = 1
 		}
-		if size > 0x7FFFFFFFFFFFFFEF
+		if size > (0x7FFFFFFFFFFFFFEF - AllocHeaderSize)
 		{
 			meh_oom()
 		}
@@ -650,8 +813,28 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 		if aligned > AllocArenaMaxBump
 		{
 			page = uint(RuntimePageSize)
-			pages = ((aligned + page - 1) / page) * page
-			ret allocMap(pages)
+			total = aligned + AllocHeaderSize
+			pages = ((total + page - 1) / page) * page
+			base = allocMap(pages)
+			if runtimeMultiThreaded
+			{
+				if allocLock == uint(0)
+				{
+					allocEnsureLock()
+				}
+				locked = allocLockEnter()
+				rawStorePtr(base, 0, allocArenaDirectHead)
+				rawStore64(base, 8, pages)
+				allocArenaDirectHead = base
+				allocLockExit(locked)
+			}
+			else
+			{
+				rawStorePtr(base, 0, allocArenaDirectHead)
+				rawStore64(base, 8, pages)
+				allocArenaDirectHead = base
+			}
+			ret base + AllocHeaderSize
 		}
 		if runtimeMultiThreaded
 		{
@@ -662,9 +845,7 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 			locked = allocLockEnter()
 			if (allocArenaEnd - allocArenaCursor) < aligned
 			{
-				chunk = allocMap(AllocArenaChunkSize)
-				allocArenaCursor = chunk
-				allocArenaEnd = chunk + AllocArenaChunkSize
+				allocArenaNewChunk()
 			}
 			ptr = allocArenaCursor
 			allocArenaCursor = ptr + aligned
@@ -673,9 +854,7 @@ fn allocMeasuredRequest(size:uint64, countScope:bool) uint64
 		}
 		if (allocArenaEnd - allocArenaCursor) < aligned
 		{
-			chunk = allocMap(AllocArenaChunkSize)
-			allocArenaCursor = chunk
-			allocArenaEnd = chunk + AllocArenaChunkSize
+			allocArenaNewChunk()
 		}
 		ptr = allocArenaCursor
 		allocArenaCursor = ptr + aligned
