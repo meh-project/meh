@@ -6,16 +6,6 @@ See [compiler status](../meh-docs/compiler-status.md) for findings and the
 The release build targets are macOS, Linux and FreeBSD on AMD64 and
 ARM64, and Windows on AMD64.
 
-## Language and runtime
-
-- **Self-hosting adoption (`v0.93.1`+):** Adopt `v0.93.0` language and stdlib
-  features (`make([]T, len, cap)`, `strView`, `borrow(self)`, bulk raw
-  intrinsics, and scoped `stdlib/mem` arenas) in hot `mehc/` paths now that
-  `meh-bootstrap` v9 (`v0.93.0`) is pinned.
-- **Constrained 2 GB host builds:** Reduce peak live AST, typecheck, and
-  lowering memory in `mehc` so cold self-hosted builds fit comfortably within
-  2 GB RAM under `--memory=arc`.
-
 ## Native AMD64
 
 - Complete remaining general aggregate and callable ABI combinations in
