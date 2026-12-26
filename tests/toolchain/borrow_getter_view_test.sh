@@ -1205,8 +1205,162 @@ if arch -x86_64 /usr/bin/true 2>/dev/null; then
 	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 Arena output: $out" >&2; exit 1; }
 fi
 
-# 5. windows/x86_64 compile check
+# 5. Coroutine cancellation & non-suspending mapRelease with borrow(self) methods
+cat > "$WORK/test_coro_borrow.meh" <<'EOF'
+@mod main
+@inc os
+
+class TypeNode
+{
+	name:string
+
+	fn init(name:string)
+	{
+		self.name = name
+	}
+}
+
+class CoroParser
+{
+	toks:[]string
+	pos:int64
+	seen:map[string]bool
+	types:map[string]TypeNode
+
+	fn init()
+	{
+		self.toks = ["export", "module", "foo"]
+		self.pos = 0
+		self.seen = new(map[string]bool)
+		self.seen["export"] = true
+		self.types = new(map[string]TypeNode)
+		self.types["foo"] = new TypeNode("foo")
+	}
+
+	fn peekText() borrow(self) string
+	{
+		if self.pos < len(self.toks)
+		{
+			ret self.toks[self.pos]
+		}
+		ret ""
+	}
+
+	fn peekAtText(offset:int64) borrow(self) string
+	{
+		idx = self.pos + offset
+		if idx >= 0 and idx < len(self.toks)
+		{
+			ret self.toks[idx]
+		}
+		ret ""
+	}
+
+	fn lookup(name:string) borrow(self) TypeNode, bool
+	{
+		t, ok = self.types[name]
+		if ok
+		{
+			ret t, true
+		}
+		ret nil, false
+	}
+
+	fn isContextual(kw:string) bool
+	{
+		ret self.peekText() == kw
+	}
+
+	fn parseUnit() bool
+	{
+		localMap = new(map[string]bool)
+		localMap["x"] = true
+		if self.peekText() == "export" and self.peekAtText(1) == "module"
+		{
+			t, ok = self.lookup("foo")
+			if ok and t.name == "foo" and localMap["x"]
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+}
+
+fn park(ch:chan[int64])
+{
+	_ = <-ch
+}
+
+fn suspendingWorker(ch:chan[int64], out:chan[bool])
+{
+	p = new CoroParser
+	ok1 = p.peekText() == "export"
+	ok2 = p.peekAtText(1) == "module"
+	s = p.peekAtText(2)
+	t, found = p.lookup("foo")
+	park(ch)
+	ok3 = (s == "foo") and found and (t != nil) and (t.name == "foo")
+	ok4 = p.isContextual("export") and p.parseUnit()
+	out <- (ok1 and ok2 and ok3 and ok4)
+}
+
+fn cancellingWorker(ready:chan[int64], ch:chan[int64])
+{
+	p = new CoroParser
+	s = p.peekAtText(1)
+	t, _ = p.lookup("foo")
+	ready <- 1
+	park(ch)
+	if s == "" and t != nil
+	{
+		eprintln("unreachable")
+	}
+}
+
+fn main() int64
+{
+	_, _ = os.Getenv("PATH")
+	p = new CoroParser
+	if !p.isContextual("export") or !p.parseUnit()
+	{
+		eprintln("sync failed")
+		ret 1
+	}
+	ch = new(chan[int64], 1)
+	out = new(chan[bool], 1)
+	h = co suspendingWorker(ch, out)
+	ch <- 1
+	res = <-out
+	wait(h)
+	if !res
+	{
+		eprintln("coro failed")
+		ret 2
+	}
+	ready = new(chan[int64], 1)
+	block = new(chan[int64])
+	h2 = co cancellingWorker(ready, block)
+	_ = <-ready
+	cancel(h2)
+	wait(h2)
+	println("OK")
+	ret 0
+}
+EOF
+"$MEHC" build --stdlib "$STDLIB" "$WORK/test_coro_borrow.meh" -o "$WORK/bin_coro_borrow_host"
+out="$(MEH_LEAK=1 "$WORK/bin_coro_borrow_host" 2>&1)"
+[ "$out" = "OK" ] || { echo "FAIL host coro borrow output: $out" >&2; exit 1; }
+"$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_coro_borrow.meh" -o "$WORK/bin_coro_borrow_amd64"
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+	out="$(MEH_LEAK=1 arch -x86_64 "$WORK/bin_coro_borrow_amd64" 2>&1)"
+	[ "$out" = "OK" ] || { echo "FAIL darwin/x86_64 coro borrow output: $out" >&2; exit 1; }
+fi
+
+# 6. windows/x86_64 compile check
 "$MEHC" build -T windows/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_win_amd64.exe"
 [ -s "$WORK/bin_win_amd64.exe" ] || { echo "FAIL windows/x86_64 binary missing" >&2; exit 1; }
+"$MEHC" build -T windows/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_coro_borrow.meh" -o "$WORK/bin_win_coro_amd64.exe"
+[ -s "$WORK/bin_win_coro_amd64.exe" ] || { echo "FAIL windows/x86_64 coro borrow binary missing" >&2; exit 1; }
 
 echo "PASS: borrow_getter_view_test.sh"
