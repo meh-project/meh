@@ -1,0 +1,540 @@
+@mod input
+@inc os
+@inc strings
+@inc utf8
+
+// Decoder incrementally decodes raw terminal byte streams into keyboard and
+// SGR mouse events, including Kitty keyboard protocol, xterm modifyOtherKeys,
+// bracketed paste, and multi-byte UTF-8 sequences.
+class Decoder
+{
+	escape:bool
+	sequenceBuffer:[]byte
+	sequenceLength:int64
+	utf8:string
+	paste:bool
+	pasteValue:string
+	buffer:[]byte
+	byteBuffer:[]byte
+	empty:[]Event
+	events:[]Event
+	eventPool:[]Event
+	eventIndex:int64
+	reuseEvents:bool
+
+	fn init()
+	{
+		self.escape = false
+		self.sequenceBuffer = bytes(64)
+		self.sequenceLength = 0
+		self.utf8 = ""
+		self.paste = false
+		self.pasteValue = ""
+		self.buffer = bytes(64)
+		self.byteBuffer = bytes(1)
+		self.empty = new([]Event)
+		self.events = new([]Event)
+		self.eventPool = new([]Event)
+		for i = 0; i < len(self.buffer); i += 1
+		{
+			append(self.eventPool, new Event(EventKey))
+		}
+		self.eventIndex = 0
+		self.reuseEvents = false
+	}
+
+	fn reset()
+	{
+		self.escape = false
+		self.sequenceLength = 0
+	}
+
+	fn sequenceText() string { ret str(self.sequenceBuffer, 0, self.sequenceLength) }
+
+	fn appendSequence(value:int64)
+	{
+		if self.sequenceLength >= len(self.sequenceBuffer) { ret }
+		self.sequenceBuffer[self.sequenceLength] = byte(value & 255)
+		self.sequenceLength = self.sequenceLength + 1
+	}
+
+	fn key(code:int64, text:string) Event
+	{
+		if !self.reuseEvents
+		{
+			ret NewKey(code, text)
+		}
+		if self.eventIndex >= len(self.eventPool)
+		{
+			ret NewKey(code, text)
+		}
+		event = self.eventPool[self.eventIndex]
+		self.eventIndex = self.eventIndex + 1
+		event.Kind = EventKey
+		event.Code = code
+		event.Text = text
+		event.Modifiers = 0
+		ret event
+	}
+
+	// Flush emits a bare Escape event if a lone ESC byte is pending.
+	fn Flush() []Event
+	{
+		if !self.escape { ret self.empty }
+		result = self.empty
+		resultAllocated:bool = false
+		if self.reuseEvents
+		{
+			result = self.events
+			resultAllocated = true
+		}
+		if self.escape
+		{
+			result, resultAllocated = appendDecoderResult(result, self.key(KeyEscape, ""), resultAllocated)
+			self.reset()
+		}
+		ret result
+	}
+
+	fn special(sequence:string) Event
+	{
+		if sequence == "[200~"
+		{
+			self.paste = true
+			self.pasteValue = ""
+			ret nil
+		}
+		if sequence == "[A" { ret self.key(KeyUp, "") }
+		if sequence == "[B" { ret self.key(KeyDown, "") }
+		if sequence == "[C" { ret self.key(KeyRight, "") }
+		if sequence == "[D" { ret self.key(KeyLeft, "") }
+		if (sequence == "[H") or (sequence == "[1~") { ret self.key(KeyHome, "") }
+		if (sequence == "[F") or (sequence == "[4~") { ret self.key(KeyEnd, "") }
+		if sequence == "[3~" { ret self.key(KeyDelete, "") }
+		if sequence == "[3;3~" { ret self.key(KeyAltDelete, "") }
+		if sequence == "[3;5~" { ret self.key(KeyCtrlDelete, "") }
+		if (sequence == "[27;3;127~") or (sequence == "[127;3u") { ret self.key(KeyAltBackspace, "") }
+		if (sequence == "[27;5;127~") or (sequence == "[127;5u") { ret self.key(KeyCtrlBackspace, "") }
+		if sequence == "[5~" { ret self.key(KeyPageUp, "") }
+		if sequence == "[6~" { ret self.key(KeyPageDown, "") }
+		if (sequence == "[5;5~") or (sequence == "[5;5u") or (sequence == "[53;5u") { ret self.key(KeyCtrlPageUp, "") }
+		if (sequence == "[6;5~") or (sequence == "[6;5u") or (sequence == "[54;5u") { ret self.key(KeyCtrlPageDown, "") }
+		if sequence == "[17~" { ret self.key(KeyF6, "") }
+		if sequence == "[18~" { ret self.key(KeyF7, "") }
+		if sequence == "[19~" { ret self.key(KeyF8, "") }
+		if sequence == "[20~" { ret self.key(KeyF9, "") }
+		if sequence == "[21~" { ret self.key(KeyF10, "") }
+		if sequence == "[23~" { ret self.key(KeyF11, "") }
+		if sequence == "[24~" { ret self.key(KeyF12, "") }
+		if (sequence == "[1;3D") or (sequence == "[1;9D") { ret self.key(KeyAltLeft, "") }
+		if (sequence == "[1;3C") or (sequence == "[1;9C") { ret self.key(KeyAltRight, "") }
+		if (sequence == "[1;3A") or (sequence == "[1;9A") { ret self.key(KeyAltUp, "") }
+		if (sequence == "[1;3B") or (sequence == "[1;9B") { ret self.key(KeyAltDown, "") }
+		if sequence == "[1;2D" { ret self.key(KeyShiftLeft, "") }
+		if sequence == "[1;2C" { ret self.key(KeyShiftRight, "") }
+		if sequence == "[1;2A" { ret self.key(KeyShiftUp, "") }
+		if sequence == "[1;2B" { ret self.key(KeyShiftDown, "") }
+		if sequence == "[1;2H" { ret self.key(KeyShiftHome, "") }
+		if (sequence == "[1;2F") or (sequence == "[4;2~") { ret self.key(KeyShiftEnd, "") }
+		if sequence == "[1;4D" { ret self.key(KeyShiftAltLeft, "") }
+		if sequence == "[1;4C" { ret self.key(KeyShiftAltRight, "") }
+		if sequence == "[65;2u" { ret self.key(KeyShiftUp, "") }
+		if sequence == "[66;2u" { ret self.key(KeyShiftDown, "") }
+		if sequence == "[67;2u" { ret self.key(KeyShiftRight, "") }
+		if sequence == "[68;2u" { ret self.key(KeyShiftLeft, "") }
+		if sequence == "[68;4u" { ret self.key(KeyShiftAltLeft, "") }
+		if sequence == "[67;4u" { ret self.key(KeyShiftAltRight, "") }
+		if sequence == "[72;2u" { ret self.key(KeyShiftHome, "") }
+		if sequence == "[70;2u" { ret self.key(KeyShiftEnd, "") }
+		if sequence == "[27u" { ret self.key(KeyEscape, "") }
+		modifiedCode, modifiedMask = decoderModifiedSequence(sequence)
+		if modifiedCode != KeyNone
+		{
+			ev = self.key(modifiedCode, "")
+			ev.Modifiers = modifiedMask
+			ret ev
+		}
+		if (sequence == "[13;2u") or (sequence == "[13;2~") or (sequence == "[27;2;13~") { ret self.key(KeyShiftEnter, "\n") }
+		if (sequence == "[13;3u") or (sequence == "[13;3~") or (sequence == "[27;3;13~") { ret self.key(KeyAltEnter, "\n") }
+		ret nil
+	}
+
+	fn mouse(sequence:string, release:bool) Event
+	{
+		if !strings.HasPrefix(sequence, "[<") { ret nil }
+		body = strings.Substring(sequence, 2, len(sequence) - 3)
+		parts = strings.Split(body, ";")
+		if len(parts) != 3 { ret nil }
+		encoded, valid = decoderNumber(parts[0])
+		column, columnValid = decoderNumber(parts[1])
+		row, rowValid = decoderNumber(parts[2])
+		if !valid or !columnValid or !rowValid or (column < 1) or (row < 1) { ret nil }
+		shift = (encoded & 4) != 0
+		alt = (encoded & 8) != 0
+		ctrl = (encoded & 16) != 0
+		button = encoded & 3
+		action = MousePress
+		if (encoded & 64) != 0
+		{
+			action = MouseWheel
+			button = MouseWheelUp
+			if (encoded & 1) != 0 { button = MouseWheelDown }
+		}
+		else if (encoded & 32) != 0 { action = MouseDrag }
+		else if release { action = MouseRelease }
+		if (action == MouseDrag) and (button != MouseLeft) and (button != MouseMiddle) and (button != MouseRight) { ret nil }
+		ret NewMouse(column - 1, row - 1, button, action, shift, alt, ctrl)
+	}
+
+	// Feed processes one input byte and returns any completed events.
+	fn Feed(value:int64) []Event
+	{
+		result = self.empty
+		resultAllocated:bool = false
+		if self.reuseEvents
+		{
+			result = self.events
+			resultAllocated = true
+		}
+		if self.paste
+		{
+			self.byteBuffer[0] = byte(value & 255)
+			self.pasteValue = self.pasteValue + str(self.byteBuffer, 0, 1)
+			if strings.HasSuffix(self.pasteValue, "\e[201~")
+			{
+				pasted = strings.Substring(self.pasteValue, 0, len(self.pasteValue) - 6)
+				self.paste = false
+				self.pasteValue = ""
+				if len(pasted) > 0 { result, resultAllocated = appendDecoderResult(result, self.key(KeyNone, pasted), resultAllocated) }
+			}
+			ret result
+		}
+		if self.escape
+		{
+			if (self.sequenceLength >= 2) and (self.sequenceBuffer[0] == 91) and (self.sequenceBuffer[1] == 60)
+			{
+				self.appendSequence(value)
+				if (value == 77) or (value == 109)
+				{
+					mouse = self.mouse(self.sequenceText(), value == 109)
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, mouse, resultAllocated)
+				}
+				else if self.sequenceLength > 64 { self.reset() }
+				ret result
+			}
+			if self.sequenceLength == 0
+			{
+				if (value == 8) or (value == 127)
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyAltBackspace, ""), resultAllocated)
+					ret result
+				}
+				if value == 98
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyAltLeft, ""), resultAllocated)
+					ret result
+				}
+				if value == 102
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyAltRight, ""), resultAllocated)
+					ret result
+				}
+				if value == 99
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlC, ""), resultAllocated)
+					ret result
+				}
+				if value == 120
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlX, ""), resultAllocated)
+					ret result
+				}
+				if value == 118
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlV, ""), resultAllocated)
+					ret result
+				}
+				if (value == 10) or (value == 13)
+				{
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, self.key(KeyAltEnter, "\n"), resultAllocated)
+					ret result
+				}
+			}
+			isSeqChar = (value == 91) or ((self.sequenceLength > 0) and (value == 58)) or (value == 59) or (value == 60) or
+				((value >= 48) and (value <= 57)) or ((value >= 65) and (value <= 90)) or (value == 109) or (value == 117)
+			if isSeqChar
+			{
+				self.appendSequence(value)
+				if self.sequenceLength > 64
+				{
+					self.reset()
+					ret result
+				}
+				if (value == 77) or (value == 109)
+				{
+					mouse = self.mouse(self.sequenceText(), value == 109)
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, mouse, resultAllocated)
+				}
+				else if ((value >= 65) and (value <= 90)) or (value == 117) or (value == 126)
+				{
+					key = self.special(self.sequenceText())
+					self.reset()
+					result, resultAllocated = appendDecoderResult(result, key, resultAllocated)
+				}
+				ret result
+			}
+			if value == 126
+			{
+				self.appendSequence(126)
+				key = self.special(self.sequenceText())
+				self.reset()
+				result, resultAllocated = appendDecoderResult(result, key, resultAllocated)
+				ret result
+			}
+			result, resultAllocated = appendDecoderResult(result, self.key(KeyEscape, ""), resultAllocated)
+			self.reset()
+		}
+		if value == 27
+		{
+			self.escape = true
+			self.sequenceLength = 0
+			ret result
+		}
+		if value == 3 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlC, ""), resultAllocated); ret result }
+		if value == 4 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlD, ""), resultAllocated); ret result }
+		if value == 12 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlL, ""), resultAllocated); ret result }
+		if value == 17 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlQ, ""), resultAllocated); ret result }
+		if value == 16 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlP, ""), resultAllocated); ret result }
+		if value == 23 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlW, ""), resultAllocated); ret result }
+		if value == 19 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlS, ""), resultAllocated); ret result }
+		if value == 15 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlO, ""), resultAllocated); ret result }
+		if value == 6 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlF, ""), resultAllocated); ret result }
+		if value == 18 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlR, ""), resultAllocated); ret result }
+		if value == 7 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlG, ""), resultAllocated); ret result }
+		if value == 22 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlV, ""), resultAllocated); ret result }
+		if value == 24 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlX, ""), resultAllocated); ret result }
+		if value == 25 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlY, ""), resultAllocated); ret result }
+		if value == 26 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlZ, ""), resultAllocated); ret result }
+		if value == 9 { result, resultAllocated = appendDecoderResult(result, self.key(KeyTab, "\t"), resultAllocated); ret result }
+		if value == 10 { result, resultAllocated = appendDecoderResult(result, self.key(KeyCtrlJ, ""), resultAllocated); ret result }
+		if value == 13 { result, resultAllocated = appendDecoderResult(result, self.key(KeyEnter, "\n"), resultAllocated); ret result }
+		if (value == 8) or (value == 127) { result, resultAllocated = appendDecoderResult(result, self.key(KeyBackspace, ""), resultAllocated); ret result }
+		if value < 32 { ret result }
+		self.byteBuffer[0] = byte(value & 255)
+		self.utf8 = self.utf8 + str(self.byteBuffer, 0, 1)
+		for len(self.utf8) > 0
+		{
+			data = strbytes(self.utf8)
+			_, width, e = utf8.DecodeRune(data, 0)
+			if e == nil
+			{
+				result, resultAllocated = appendDecoderResult(result, self.key(KeyNone, str(data, 0, width)), resultAllocated)
+				self.utf8 = str(data, width, len(data) - width)
+				continue
+			}
+			if utf8IncompletePrefix(data) { break }
+			self.utf8 = str(data, 1, len(data) - 1)
+		}
+		ret result
+	}
+
+	// Poll performs a non-blocking read from fd and returns any decoded events.
+	fn Poll(fd:int64) []Event, error
+	{
+		data = self.buffer
+		n, e = os.Read(fd, data)
+		events = self.empty
+		resultError:error
+		if e != nil
+		{
+			description:string = e.str()
+			wouldBlock = IsWouldBlock(description)
+			e = nil
+			if wouldBlock
+			{
+				description = ""
+				decoderClearEvents(self)
+				self.reuseEvents = true
+				events = self.Flush()
+				self.reuseEvents = false
+			}
+			else
+			{
+				events = new([]Event)
+				resultError = error("input: read failed: " + description)
+			}
+		}
+		else if n > 0
+		{
+			decoderClearEvents(self)
+			self.reuseEvents = true
+			for i = 0; i < n; i += 1
+			{
+				_ = self.Feed(int(data[i]))
+			}
+			self.reuseEvents = false
+			events = self.events
+		}
+		ret events, resultError
+	}
+}
+
+fn utf8IncompletePrefix(data:[]byte) bool
+{
+	if len(data) == 0 { ret false }
+	lead = int(data[0])
+	expected:int64 = 0
+	if (lead >= 0xC2) and (lead <= 0xDF) { expected = 2 }
+	else if (lead >= 0xE0) and (lead <= 0xEF) { expected = 3 }
+	else if (lead >= 0xF0) and (lead <= 0xF4) { expected = 4 }
+	if (expected == 0) or (len(data) >= expected) { ret false }
+	for i = 1; i < len(data); i += 1
+	{
+		if (int(data[i]) & 0xC0) != 0x80 { ret false }
+	}
+	ret true
+}
+
+fn decoderClearEvents(decoder:Decoder)
+{
+	for i = 0; i < len(decoder.events); i += 1
+	{
+		decoder.events[i] = nil
+	}
+	for i = 0; (i < decoder.eventIndex) and (i < len(decoder.eventPool)); i += 1
+	{
+		decoder.eventPool[i].Text = ""
+	}
+	clear(decoder.events)
+	decoder.eventIndex = 0
+}
+
+fn appendDecoderResult(result:[]Event, event:Event, allocated:bool) []Event, bool
+{
+	if event == nil { ret result, allocated }
+	if !allocated
+	{
+		result = new([]Event)
+		allocated = true
+	}
+	append(result, event)
+	ret result, allocated
+}
+
+fn decoderModifiedKey(keyCode:int64, modifier:int64) int64, int64
+{
+	if modifier < 1 { ret KeyNone, 0 }
+	mask = (modifier - 1) & 63
+	hasShift = (mask & ModShift) != 0
+	hasAlt = (mask & ModAlt) != 0
+	hasCtrl = (mask & ModCtrl) != 0
+	hasSuperOrMeta = ((mask & ModSuper) != 0) or ((mask & ModMeta) != 0)
+	lower = keyCode
+	if (keyCode >= 65) and (keyCode <= 90) { lower = keyCode + 32 }
+	if hasSuperOrMeta and !hasCtrl and !hasShift and !hasAlt
+	{
+		if lower == 99 { ret KeyCtrlC, mask }
+		if lower == 120 { ret KeyCtrlX, mask }
+		if lower == 118 { ret KeyCtrlV, mask }
+		ret KeyNone, 0
+	}
+	if hasCtrl and hasShift and !hasSuperOrMeta
+	{
+		if lower == 106 { ret KeyCtrlShiftJ, mask }
+		if lower == 115 { ret KeyCtrlShiftS, mask }
+		if lower == 100 { ret KeyCtrlShiftD, mask }
+		if lower == 122 { ret KeyCtrlShiftZ, mask }
+		ret KeyNone, 0
+	}
+	if mask == ModCtrl
+	{
+		if lower == 99 { ret KeyCtrlC, mask }
+		if lower == 100 { ret KeyCtrlD, mask }
+		if lower == 102 { ret KeyCtrlF, mask }
+		if (lower == 103) or (keyCode == 7) { ret KeyCtrlG, mask }
+		if (lower == 106) or (keyCode == 10) { ret KeyCtrlJ, mask }
+		if lower == 108 { ret KeyCtrlL, mask }
+		if lower == 111 { ret KeyCtrlO, mask }
+		if lower == 112 { ret KeyCtrlP, mask }
+		if lower == 113 { ret KeyCtrlQ, mask }
+		if lower == 114 { ret KeyCtrlR, mask }
+		if lower == 115 { ret KeyCtrlS, mask }
+		if (lower == 118) or (keyCode == 22) { ret KeyCtrlV, mask }
+		if lower == 119 { ret KeyCtrlW, mask }
+		if lower == 120 { ret KeyCtrlX, mask }
+		if (lower == 121) or (keyCode == 25) { ret KeyCtrlY, mask }
+		if (lower == 122) or (keyCode == 26) { ret KeyCtrlZ, mask }
+	}
+	ret KeyNone, 0
+}
+
+fn decoderFirstSubparam(part:string) int64, bool
+{
+	colon = strings.IndexOf(part, ":")
+	if colon >= 0 { part = strings.Substring(part, 0, colon) }
+	ret decoderNumber(part)
+}
+
+fn decoderModifiedSequence(sequence:string) int64, int64
+{
+	if (len(sequence) < 4) or !strings.HasPrefix(sequence, "[") { ret KeyNone, 0 }
+	body = strings.Substring(sequence, 1, len(sequence) - 2)
+	if strings.HasSuffix(sequence, "u")
+	{
+		parts = strings.Split(body, ";")
+		if len(parts) < 2 { ret KeyNone, 0 }
+		keyCode, keyOk = decoderFirstSubparam(parts[0])
+		if !keyOk { ret KeyNone, 0 }
+		modParts = strings.Split(parts[1], ":")
+		mod, modOk = decoderNumber(modParts[0])
+		if !modOk { ret KeyNone, 0 }
+		if len(modParts) >= 2
+		{
+			eventType, eventOk = decoderNumber(modParts[1])
+			if eventOk and (eventType == 3) { ret KeyNone, 0 }
+		}
+		ret decoderModifiedKey(keyCode, mod)
+	}
+	if strings.HasSuffix(sequence, "~") and strings.HasPrefix(body, "27;")
+	{
+		parts = strings.Split(body, ";")
+		if len(parts) != 3 { ret KeyNone, 0 }
+		mod, modOk = decoderNumber(parts[1])
+		keyCode, keyOk = decoderNumber(parts[2])
+		if !modOk or !keyOk { ret KeyNone, 0 }
+		ret decoderModifiedKey(keyCode, mod)
+	}
+	ret KeyNone, 0
+}
+
+fn decoderNumber(value:string) int64, bool
+{
+	if len(value) == 0 { ret 0, false }
+	result:int64 = 0
+	for character = strbytes(value)
+	{
+		if (int(character) < 48) or (int(character) > 57) { ret 0, false }
+		result = ((result * 10) + int(character)) - 48
+		if result > 1000000 { ret 0, false }
+	}
+	ret result, true
+}
+
+// IsWouldBlock reports whether an os.Read/os.Write error string represents
+// EAGAIN / EWOULDBLOCK on macOS, BSD, or Linux.
+fn IsWouldBlock(message:string) bool
+{
+	ret (message == "errno 35") or (message == "errno 11")
+}
+
+// NewDecoder constructs an input stream Decoder.
+fn NewDecoder() Decoder { ret new Decoder }

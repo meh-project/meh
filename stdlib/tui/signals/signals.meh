@@ -1,0 +1,113 @@
+@mod signals
+@inc os
+
+// ExitCode returns the shell convention for a process ended by sig.
+fn ExitCode(sig:int64) int64
+{
+	if (sig > 0) and (sig < 128)
+	{
+		ret 128 + sig
+	}
+	ret 130
+}
+
+// Watcher forwards delivered signals to Signals so the owner handles them in
+// its own loop instead of in a callback running concurrently with it. When a
+// fallback is set and the owner does not Acknowledge within the grace period,
+// the fallback runs in the delivery callback; this covers an owner that is
+// stuck and can no longer drain the channel.
+class Watcher
+{
+	Signals:chan[int64]
+	acknowledgements:chan[bool]
+	handles:[]os.SignalHandle
+	grace:int64
+	fallback:fn (int64) error
+	stopped:bool
+
+	fn init(grace:int64, fallback:fn (int64) error)
+	{
+		self.Signals = new(chan[int64], 8)
+		self.acknowledgements = new(chan[bool], 1)
+		self.handles = new([]os.SignalHandle)
+		self.grace = grace
+		self.fallback = fallback
+		self.stopped = false
+	}
+
+	// Acknowledge reports that the owner received a signal and is acting on it.
+	fn Acknowledge()
+	{
+		acknowledgements = self.acknowledgements
+		select
+		{
+		case acknowledgements <- true: { }
+		default: { }
+		}
+	}
+
+	// Stop cancels every registration. It is safe to call more than once. The
+	// channels stay allocated because a delivery copied before cancellation
+	// may still run once.
+	fn Stop()
+	{
+		if self.stopped { ret }
+		self.stopped = true
+		for handle = self.handles
+		{
+			e = handle.Cancel()
+			if e != nil { eprintln("signals: cancel failed: " + e.str()) }
+		}
+	}
+
+	fn deliver(sig:int64)
+	{
+		if self.stopped { ret }
+		sigCh = self.Signals
+		select
+		{
+		case sigCh <- sig: { }
+		default: { }
+		}
+		if self.fallback == nil { ret }
+		acknowledgements = self.acknowledgements
+		acknowledged:bool
+		deadline = clock() + self.grace
+		for clock() < deadline
+		{
+			select
+			{
+			case acknowledged = <-acknowledgements: { ret }
+			default: { }
+			}
+			sleep(10)
+		}
+		if !self.stopped
+		{
+			e = self.fallback(sig)
+			if e != nil { eprintln("signals: fallback failed: " + e.str()) }
+		}
+	}
+}
+
+// Watch forwards each signal in sigs to the returned Watcher's channel. Pass a
+// nil fallback to rely solely on the owner draining Signals.
+fn Watch(sigs:[]int64, grace:int64, fallback:fn (int64) error) Watcher, error
+{
+	watcher = new Watcher(grace, fallback)
+	for sig = sigs
+	{
+		handle, e = os.OnSignal(sig, fn (delivered:int64) error
+		{
+			watcher.deliver(delivered)
+			ret nil
+		})
+		if e != nil
+		{
+			watcher.Stop()
+			ret nil, error("signals: cannot watch " + Name(sig) + ": " + e.str())
+		}
+		append(watcher.handles, handle)
+	}
+	ret watcher, nil
+}

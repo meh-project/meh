@@ -1,0 +1,475 @@
+@mod buffer
+@inc utf8
+
+// Style describes terminal cell colours and text attributes.
+// Foreground and Background use -1 for the terminal default colour, or a
+// 256-colour palette index (0-255).
+struct Style
+{
+	Foreground:int64
+	Background:int64
+	Bold:bool
+	Dim:bool
+	Italic:bool
+	Underline:bool
+	Inverse:bool
+}
+
+// Cell holds one rendered terminal cell. Width is 1 for normal glyphs, 2 for
+// the leading cell of a wide rune, and 0 for the trailing continuation cell.
+struct Cell
+{
+	Glyph:string
+	Width:int64
+	Style:Style
+}
+
+// Rect describes a rectangular screen region in 0-based cell coordinates.
+struct Rect
+{
+	Column:int64
+	Row:int64
+	Width:int64
+	Height:int64
+}
+
+// PackStyle packs a Style into a compact integer key for fast cell comparisons.
+fn PackStyle(s:Style) int64
+{
+	fg = s.Foreground + 1
+	if fg < 0 { fg = 0 }
+	bg = s.Background + 1
+	if bg < 0 { bg = 0 }
+	flags:int64 = 0
+	if s.Bold { flags = flags | 1 }
+	if s.Dim { flags = flags | 2 }
+	if s.Italic { flags = flags | 4 }
+	if s.Underline { flags = flags | 8 }
+	if s.Inverse { flags = flags | 16 }
+	ret (fg << 16) | (bg << 6) | flags
+}
+
+// DefaultStyle returns a Style with terminal default colours and no attributes.
+fn DefaultStyle() Style
+{
+	s = new Style
+	s.Foreground = -1
+	s.Background = -1
+	ret s
+}
+
+// BlankCell returns a single space cell styled with style.
+fn BlankCell(style:Style) Cell
+{
+	c = new Cell
+	c.Glyph = " "
+	c.Width = 1
+	c.Style = style
+	ret c
+}
+
+fn asciiGlyph(value:int64) string
+{
+	out = bytes(1)
+	out[0] = uint8(value)
+	ret DisplayGlyph(value, str(out, 0, 1))
+}
+
+// Buffer is an off-screen terminal cell grid with cursor state and fast cell
+// signatures for differential rendering.
+class Buffer
+{
+	Columns:int64
+	Rows:int64
+	Cells:[]Cell
+	cellSig:[]int64
+	asciiGlyphs:[]string
+	CursorColumn:int64
+	CursorRow:int64
+	CursorVisible:bool
+	needsReset:bool
+
+	fn init(columns:int64, rows:int64)
+	{
+		if columns < 0 { columns = 0 }
+		if rows < 0 { rows = 0 }
+		self.Columns = columns
+		self.Rows = rows
+		self.Cells = new([]Cell)
+		self.cellSig = new([]int64)
+		self.asciiGlyphs = new([]string)
+		for i = 0; i < 128; i += 1 { append(self.asciiGlyphs, asciiGlyph(i)) }
+		self.CursorColumn = 1
+		self.CursorRow = 1
+		self.CursorVisible = false
+		self.needsReset = false
+		style = DefaultStyle()
+		blank = BlankCell(style)
+		blankSig = (PackStyle(style) << 8) | 32
+		total = columns * rows
+		for i = 0; i < total; i += 1
+		{
+			append(self.Cells, blank)
+			append(self.cellSig, blankSig)
+		}
+	}
+
+	fn index(column:int64, row:int64) int64 { ret (row * self.Columns) + column }
+
+	fn Valid(column:int64, row:int64) bool
+	{
+		ret (column >= 0) and (row >= 0) and (column < self.Columns) and (row < self.Rows)
+	}
+
+	// At returns the Cell at (column, row) and true, or a blank cell and false
+	// if out of bounds.
+	fn At(column:int64, row:int64) Cell, bool
+	{
+		if self.needsReset { self.flushReset() }
+		if !self.Valid(column, row) { ret BlankCell(DefaultStyle()), false }
+		ret self.Cells[self.index(column, row)], true
+	}
+
+	fn Glyph(value:int64) string
+	{
+		if (value < 0) or (value >= len(self.asciiGlyphs)) { ret "?" }
+		ret self.asciiGlyphs[value]
+	}
+
+	fn flushReset()
+	{
+		if !self.needsReset { ret }
+		self.needsReset = false
+		style = DefaultStyle()
+		blank = BlankCell(style)
+		blankSig = (PackStyle(style) << 8) | 32
+		n = len(self.Cells)
+		for i = 0; i < n; i += 1
+		{
+			if self.cellSig[i] != blankSig
+			{
+				self.Cells[i] = blank
+				self.cellSig[i] = blankSig
+			}
+		}
+	}
+
+	// Reset marks the buffer to be cleared lazily on the next draw or diff,
+	// resets cursor position to (1, 1), and hides the cursor.
+	fn Reset()
+	{
+		self.needsReset = true
+		self.CursorColumn = 1
+		self.CursorRow = 1
+		self.CursorVisible = false
+	}
+
+	fn clearWideNeighbours(column:int64, row:int64, idx:int64, width:int64)
+	{
+		existing = self.Cells[idx]
+		if (existing.Width == 2) and self.Valid(column + 1, row)
+		{
+			nextIdx = idx + 1
+			if self.Cells[nextIdx].Width == 0
+			{
+				blank = BlankCell(existing.Style)
+				self.Cells[nextIdx] = blank
+				self.cellSig[nextIdx] = (PackStyle(existing.Style) << 8) | 32
+			}
+		}
+		else if (existing.Width == 0) and (width != 0) and self.Valid(column - 1, row)
+		{
+			prevIdx = idx - 1
+			if self.Cells[prevIdx].Width == 2
+			{
+				blank = BlankCell(existing.Style)
+				self.Cells[prevIdx] = blank
+				self.cellSig[prevIdx] = (PackStyle(existing.Style) << 8) | 32
+			}
+		}
+	}
+
+	// Set writes a single cell at (column, row), cleaning up orphaned halves
+	// when overwriting part of a wide glyph.
+	fn Set(column:int64, row:int64, glyph:string, width:int64, style:Style)
+	{
+		if self.needsReset { self.flushReset() }
+		if !self.Valid(column, row) { ret }
+		idx = (row * self.Columns) + column
+		self.clearWideNeighbours(column, row, idx, width)
+		cell = new Cell
+		cell.Glyph = glyph
+		cell.Width = width
+		cell.Style = style
+		self.Cells[idx] = cell
+		if (width == 1) and (len(glyph) == 1) and (glyph[0] < 128)
+		{
+			self.cellSig[idx] = (PackStyle(style) << 8) | int(glyph[0])
+		}
+		else
+		{
+			self.cellSig[idx] = -1
+		}
+	}
+
+	// SetASCII writes a single ASCII cell using a pre-packed style key.
+	fn SetASCII(column:int64, row:int64, asciiByte:int64, style:Style, packedStyle:int64)
+	{
+		if self.needsReset { self.flushReset() }
+		if !self.Valid(column, row) { ret }
+		idx = (row * self.Columns) + column
+		sig = (packedStyle << 8) | asciiByte
+		if self.cellSig[idx] == sig { ret }
+		self.clearWideNeighbours(column, row, idx, 1)
+		cell = new Cell
+		cell.Glyph = self.asciiGlyphs[asciiByte]
+		cell.Width = 1
+		cell.Style = style
+		self.Cells[idx] = cell
+		self.cellSig[idx] = sig
+	}
+
+	// Fill fills a rectangle with blank cells using style.
+	fn Fill(column:int64, row:int64, width:int64, height:int64, style:Style)
+	{
+		x0 = column
+		y0 = row
+		x1 = column + width
+		y1 = row + height
+		if x0 < 0 { x0 = 0 }
+		if y0 < 0 { y0 = 0 }
+		if x1 > self.Columns { x1 = self.Columns }
+		if y1 > self.Rows { y1 = self.Rows }
+		if (x0 >= x1) or (y0 >= y1) { ret }
+		if self.needsReset
+		{
+			if (x0 == 0) and (y0 == 0) and (x1 == self.Columns) and (y1 == self.Rows)
+			{
+				self.needsReset = false
+			}
+			else
+			{
+				self.flushReset()
+			}
+		}
+		blank = new Cell
+		blank.Glyph = self.asciiGlyphs[32]
+		blank.Width = 1
+		blank.Style = style
+		blankSig = (PackStyle(style) << 8) | 32
+		cols = self.Columns
+		for y = y0; y < y1; y += 1
+		{
+			base = y * cols
+			// Clean any wide rune straddling the left or right boundary.
+			if (x0 > 0) and (self.Cells[base + x0].Width == 0)
+			{
+				prevIdx = (base + x0) - 1
+				if self.Cells[prevIdx].Width == 2
+				{
+					prevBlank = BlankCell(self.Cells[prevIdx].Style)
+					self.Cells[prevIdx] = prevBlank
+					self.cellSig[prevIdx] = (PackStyle(prevBlank.Style) << 8) | 32
+				}
+			}
+			if (x1 < cols) and (self.Cells[base + x1].Width == 0)
+			{
+				rightIdx = base + x1
+				rightBlank = BlankCell(self.Cells[rightIdx].Style)
+				self.Cells[rightIdx] = rightBlank
+				self.cellSig[rightIdx] = (PackStyle(rightBlank.Style) << 8) | 32
+			}
+			for x = x0; x < x1; x += 1
+			{
+				idx = base + x
+				if self.cellSig[idx] != blankSig
+				{
+					self.Cells[idx] = blank
+					self.cellSig[idx] = blankSig
+				}
+			}
+		}
+	}
+
+	// PlaceCursor positions the 1-based terminal cursor and makes it visible.
+	fn PlaceCursor(column:int64, row:int64)
+	{
+		if column < 1 { column = 1 }
+		if row < 1 { row = 1 }
+		if (self.Columns > 0) and (column > self.Columns) { column = self.Columns }
+		if (self.Rows > 0) and (row > self.Rows) { row = self.Rows }
+		self.CursorColumn = column
+		self.CursorRow = row
+		self.CursorVisible = true
+	}
+
+	// HideCursor hides the terminal cursor for the current frame.
+	fn HideCursor()
+	{
+		self.CursorVisible = false
+	}
+
+	// Text writes UTF-8 text starting at (column, row) and returns the ending column.
+	fn Text(column:int64, row:int64, value:string, style:Style) int64
+	{
+		if self.needsReset { self.flushReset() }
+		position = column
+		ascii = true
+		for i = 0; i < len(value); i += 1
+		{
+			if value[i] >= 128
+			{
+				ascii = false
+				break
+			}
+		}
+		if ascii
+		{
+			packed = PackStyle(style)
+			if (row >= 0) and (row < self.Rows)
+			{
+				base = row * self.Columns
+				cols = self.Columns
+				for i = 0; i < len(value); i += 1
+				{
+					if (position >= 0) and (position < cols)
+					{
+						b = int(value[i])
+						glyph = self.asciiGlyphs[b]
+						idx = base + position
+						if (b >= 32) and (b < 127)
+						{
+							sig = (packed << 8) | b
+							if self.cellSig[idx] != sig
+							{
+								self.clearWideNeighbours(position, row, idx, 1)
+								cell = new Cell
+								cell.Glyph = glyph
+								cell.Width = 1
+								cell.Style = style
+								self.Cells[idx] = cell
+								self.cellSig[idx] = sig
+							}
+						}
+						else
+						{
+							self.clearWideNeighbours(position, row, idx, 1)
+							cell = new Cell
+							cell.Glyph = glyph
+							cell.Width = 1
+							cell.Style = style
+							self.Cells[idx] = cell
+							self.cellSig[idx] = -1
+						}
+					}
+					position += 1
+				}
+			}
+			else
+			{
+				position += len(value)
+			}
+			ret position
+		}
+		data = strbytes(value)
+		for i = 0; i < len(data); i += 1
+		{
+			width:int64 = 1
+			glyph = replacementGlyph()
+			if data[i] >= 128
+			{
+				r, runeWidth, e = utf8.DecodeRune(data, i)
+				if e == nil
+				{
+					width = CellWidth(r)
+					glyph = DisplayGlyph(r, str(data, i, runeWidth))
+					i += runeWidth - 1
+				}
+				else { glyph = replacementGlyph() }
+			}
+			else
+			{
+				glyph = self.Glyph(int(data[i]))
+			}
+			if width == 0
+			{
+				target = position - 1
+				if self.Valid(target, row) and (self.Cells[self.index(target, row)].Width == 0) { target -= 1 }
+				if (target >= column) and self.Valid(target, row)
+				{
+					targetIdx = self.index(target, row)
+					previous = self.Cells[targetIdx]
+					previous.Glyph = previous.Glyph + glyph
+					self.Cells[targetIdx] = previous
+					self.cellSig[targetIdx] = -1
+				}
+				continue
+			}
+			if self.Valid(position, row) and ((position + width) <= self.Columns)
+			{
+				self.Set(position, row, glyph, width, style)
+				if width == 2 { self.Set(position + 1, row, "", 0, style) }
+			}
+			position += width
+		}
+		ret position
+	}
+
+	// TextPadded fills a 1-row band and writes clipped text into it.
+	fn TextPadded(column:int64, row:int64, width:int64, value:string, style:Style) int64
+	{
+		if width <= 0 { ret column }
+		self.Fill(column, row, width, 1, style)
+		returnWidth = self.Text(column, row, ClipText(value, width), style)
+		if returnWidth > (column + width) { returnWidth = column + width }
+		ret returnWidth
+	}
+
+	// Border draws a single-line Unicode box border around a rectangle.
+	fn Border(column:int64, row:int64, width:int64, height:int64, style:Style)
+	{
+		if (width < 2) or (height < 2) { ret }
+		for x = column + 1; x < ((column + width) - 1); x += 1
+		{
+			self.Set(x, row, "─", 1, style)
+			self.Set(x, (row + height) - 1, "─", 1, style)
+		}
+		for y = row + 1; y < ((row + height) - 1); y += 1
+		{
+			self.Set(column, y, "│", 1, style)
+			self.Set((column + width) - 1, y, "│", 1, style)
+		}
+		self.Set(column, row, "┌", 1, style)
+		self.Set((column + width) - 1, row, "┐", 1, style)
+		self.Set(column, (row + height) - 1, "└", 1, style)
+		self.Set((column + width) - 1, (row + height) - 1, "┘", 1, style)
+	}
+
+	// CentredRect centres a bounded panel between reservedTop and reservedBottom rows.
+	fn CentredRect(width:int64, height:int64, reservedTop:int64, reservedBottom:int64) Rect
+	{
+		available = (self.Rows - reservedTop) - reservedBottom
+		if available < 0 { available = 0 }
+		if width > self.Columns { width = self.Columns }
+		if height > available { height = available }
+		if width < 0 { width = 0 }
+		if height < 0 { height = 0 }
+		rect = new Rect
+		rect.Column = (self.Columns - width) / 2
+		rect.Row = reservedTop + ((available - height) / 2)
+		rect.Width = width
+		rect.Height = height
+		ret rect
+	}
+
+	// Panel clears and borders a rectangular overlay.
+	fn Panel(rect:Rect, fill:Style, border:Style)
+	{
+		if (rect.Width <= 0) or (rect.Height <= 0) { ret }
+		self.Fill(rect.Column, rect.Row, rect.Width, rect.Height, fill)
+		self.Border(rect.Column, rect.Row, rect.Width, rect.Height, border)
+	}
+}
+
+// NewBuffer constructs a blank terminal cell Buffer of size columns x rows.
+fn NewBuffer(columns:int64, rows:int64) Buffer { ret new Buffer(columns, rows) }

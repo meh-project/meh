@@ -1,0 +1,461 @@
+@mod tui
+@inc os
+@inc strings
+@inc term
+@inc term/ansi
+@inc tui/buffer
+@inc tui/input
+@inc tui/signals
+
+// ProgramSignalGrace bounds how long a termination signal waits for the main
+// loop before the terminal is restored from the signal callback instead.
+const ProgramSignalGrace:int64 = 1500
+
+// Program owns the terminal lifecycle, raw input loop, differential buffer
+// rendering, and termination signal recovery for a full-screen Model.
+class Program
+{
+	Model:Model
+	Inbox:chan[MessageBox]
+	InputFd:int64
+	OutputFd:int64
+	Columns:int64
+	Rows:int64
+	closed:bool
+	colour:bool
+	fullRedraw:bool
+	front:buffer.Buffer
+	back:buffer.Buffer
+	output:[]byte
+	// ExitSignal records the termination signal that ended Run, or zero.
+	ExitSignal:int64
+
+	fn init(model:Model, inputFd:int64, outputFd:int64)
+	{
+		self.Model = model
+		self.Inbox = new(chan[MessageBox], 128)
+		self.InputFd = inputFd
+		self.OutputFd = outputFd
+		self.Columns = 80
+		self.Rows = 24
+		self.closed = false
+		noColourValue, noColour = os.Getenv("NO_COLOR")
+		self.colour = !(noColour and (noColourValue != ""))
+		self.fullRedraw = true
+		self.output = bytesReserve(4096)
+		self.ExitSignal = 0
+	}
+
+	// Close releases the Program's inbox channel.
+	fn Close()
+	{
+		if !self.closed
+		{
+			self.closed = true
+			free(self.Inbox)
+		}
+	}
+
+	// Messages returns the channel used to push external messages into Run.
+	fn Messages() chan[MessageBox]
+	{
+		ret self.Inbox
+	}
+
+	// Send enqueues message onto the Program's inbox.
+	fn Send(message:UIMessage)
+	{
+		if message == nil { ret }
+		inbox = self.Inbox
+		inbox <- new MessageBox(message)
+	}
+
+	fn dimensions()
+	{
+		columns, rows, e = term.Size(self.OutputFd)
+		if (e == nil) and (columns > 0) and (rows > 0)
+		{
+			if (columns != self.Columns) or (rows != self.Rows)
+			{
+				self.fullRedraw = true
+				self.releaseFrames()
+			}
+			self.Columns = columns
+			self.Rows = rows
+		}
+	}
+
+	fn releaseFrames()
+	{
+		self.front = nil
+		self.back = nil
+	}
+
+	fn ensureFrames()
+	{
+		if (self.front != nil) and (self.back != nil) and
+			(self.front.Columns == self.Columns) and (self.front.Rows == self.Rows) and
+			(self.back.Columns == self.Columns) and (self.back.Rows == self.Rows)
+		{
+			ret
+		}
+		self.releaseFrames()
+		self.front = buffer.NewBuffer(self.Columns, self.Rows)
+		self.back = buffer.NewBuffer(self.Columns, self.Rows)
+	}
+
+	fn write(value:string) error
+	{
+		ret self.writeWithLimit(value, 2000)
+	}
+
+	fn writeWithLimit(value:string, maxWaitMs:int64) error
+	{
+		offset:int64 = 0
+		waited:int64 = 0
+		for offset < len(value)
+		{
+			written, e = os.WriteStr(self.OutputFd, strings.Substring(value, offset, len(value) - offset))
+			if e != nil
+			{
+				description:string = e.str()
+				wouldBlock = input.IsWouldBlock(description)
+				e = nil
+				if wouldBlock
+				{
+					description = ""
+					if waited >= maxWaitMs
+					{
+						ret error("tui: terminal write timed out")
+					}
+					sleep(1)
+					waited += 1
+					continue
+				}
+				ret error("tui: terminal write failed: " + description)
+			}
+			if written <= 0
+			{
+				ret error("tui: terminal write made no progress")
+			}
+			offset += written
+			waited = 0
+		}
+		ret nil
+	}
+
+	fn writeBytes(value:[]byte) error
+	{
+		ret self.writeBytesWithLimit(value, 2000)
+	}
+
+	fn writeBytesWithLimit(value:[]byte, maxWaitMs:int64) error
+	{
+		offset:int64 = 0
+		waited:int64 = 0
+		for offset < len(value)
+		{
+			written, e = os.Write(self.OutputFd, value[offset:len(value)])
+			if e != nil
+			{
+				description:string = e.str()
+				wouldBlock = input.IsWouldBlock(description)
+				e = nil
+				if wouldBlock
+				{
+					description = ""
+					if waited >= maxWaitMs
+					{
+						ret error("tui: terminal write timed out")
+					}
+					sleep(1)
+					waited += 1
+					continue
+				}
+				ret error("tui: terminal write failed: " + description)
+			}
+			if written <= 0
+			{
+				ret error("tui: terminal write made no progress")
+			}
+			offset += written
+			waited = 0
+		}
+		ret nil
+	}
+
+	fn render() error
+	{
+		self.ensureFrames()
+		self.back.Reset()
+		self.Model.View(self.back)
+		self.output = buffer.DiffInto(self.front, self.back, self.fullRedraw, self.colour, self.output)
+		e = self.writeBytes(self.output)
+		if e != nil
+		{
+			ret e
+		}
+		previous = self.front
+		self.front = self.back
+		self.back = previous
+		self.fullRedraw = false
+		ret nil
+	}
+
+	// Run enters raw alternate-screen mode, drives the event loop until the
+	// Model stops or a termination signal arrives, and restores the terminal.
+	fn Run() error
+	{
+		ret programRun(self)
+	}
+}
+
+fn tickLoop(ticks:chan[UIMessage], stop:chan[bool], done:chan[bool])
+{
+	defer
+	{
+		done <- true
+	}
+	stopSignal:bool
+	for
+	{
+		sleep(4)
+		select
+		{
+			case stopSignal = <-stop:
+			{
+				ret
+			}
+			default:
+			{
+			}
+		}
+		select
+		{
+			case ticks <- NewTick(now()):
+			{
+			}
+			case stopSignal = <-stop:
+			{
+				ret
+			}
+		}
+	}
+}
+
+fn programRun(p:Program) error
+{
+	defer p.releaseFrames()
+	if !term.IsTerminal(p.InputFd) or !term.IsTerminal(p.OutputFd)
+	{
+		ret error("tui: stdin and stdout must be terminals")
+	}
+	original, e = term.Get(p.InputFd)
+	if e != nil
+	{
+		ret error("tui: cannot save terminal state: " + e.str())
+	}
+	defer terminalCleanupError(term.Set(p.InputFd, original))
+	raw, e = term.Raw(original)
+	if e != nil
+	{
+		ret error("tui: cannot prepare raw terminal state: " + e.str())
+	}
+	e = term.Set(p.InputFd, raw)
+	if e != nil
+	{
+		ret error("tui: cannot enter raw input mode: " + e.str())
+	}
+	outOriginal:term.State = nil
+	nonBlockingEnabled = false
+	if build.OS() == "windows"
+	{
+		savedOut, oe = term.Get(p.OutputFd)
+		if oe == nil
+		{
+			outVT, ve = term.Configure(savedOut, false, false, false, false, true)
+			if (ve == nil) and (term.Set(p.OutputFd, outVT) == nil)
+			{
+				outOriginal = savedOut
+			}
+		}
+	}
+	else
+	{
+		e = os.SetNonBlocking(p.InputFd, true)
+		if e != nil
+		{
+			ret error("tui: cannot prepare non-blocking input: " + e.str())
+		}
+		nonBlockingEnabled = true
+	}
+	defer { if outOriginal != nil { terminalCleanupError(term.Set(p.OutputFd, outOriginal)) } }
+	defer { if nonBlockingEnabled { terminalCleanupError(os.SetNonBlocking(p.InputFd, false)) } }
+	restore = MouseProtocolDisable + ansi.MainScreen + ansi.NoBracketedPaste + KeyboardProtocolDisable + ansi.ShowCursor + ansi.Reset + "\n"
+	defer terminalCleanupError(p.writeWithLimit(restore, 250))
+	e = p.write(ansi.AlternateScreen + ansi.BracketedPaste + KeyboardProtocolEnable + MouseProtocolEnable + ansi.HideCursor + ansi.ClearScreen + ansi.CursorHome)
+	if e != nil
+	{
+		ret error("tui: cannot initialise terminal: " + e.str())
+	}
+	p.dimensions()
+	_ = p.Model.Update(NewResize(p.Columns, p.Rows))
+	signalWatcher = programWatchSignals(p, original, outOriginal, nonBlockingEnabled, restore)
+	defer { if signalWatcher != nil { signalWatcher.Stop() } }
+	signalChannel:chan[int64]
+	ownSignalChannel = signalWatcher == nil
+	if ownSignalChannel { signalChannel = new(chan[int64], 1) }
+	else { signalChannel = signalWatcher.Signals }
+	defer { if ownSignalChannel { free(signalChannel) } }
+	signal:int64
+	message:UIMessage
+	box:MessageBox
+	tick:UIMessage
+	inbox = p.Inbox
+	decoder = input.NewDecoder()
+	// Unbuffered so every tick send parks the ticker: sleep blocks its OS
+	// thread, and a ticker that never parks could starve this loop.
+	ticks = new(chan[UIMessage])
+	stopTicker = new(chan[bool], 1)
+	tickerDone = new(chan[bool], 1)
+	ticker = co tickLoop(ticks, stopTicker, tickerDone)
+	defer
+	{
+		stopTicker <- true
+		_ = <-tickerDone
+		wait(ticker)
+		free(ticks)
+		free(stopTicker)
+		free(tickerDone)
+	}
+	renderedVersion:int64 = -1
+	lastTickAt:int64 = 0
+	running = true
+	for running
+	{
+		events, inputError = decoder.Poll(p.InputFd)
+		if inputError != nil
+		{
+			e = inputError
+			_ = p.Model.Update(NewQuit("input closed"))
+			running = false
+			break
+		}
+		hadInput = len(events) > 0
+		for event = events
+		{
+			message = FromInputEvent(event)
+			if (message != nil) and !p.Model.Update(message)
+			{
+				running = false
+			}
+		}
+		version = p.Model.RenderVersion()
+		if p.fullRedraw or (version != renderedVersion)
+		{
+			e = p.render()
+			if e != nil
+			{
+				_ = p.Model.Update(NewQuit("render failed"))
+				running = false
+				break
+			}
+			renderedVersion = version
+		}
+		if hadInput and running
+		{
+			continue
+		}
+		select
+		{
+			case box = <- inbox:
+			{
+				if box == nil
+				{
+					continue
+				}
+				message = box.Value
+				if message == nil
+				{
+					continue
+				}
+				if !p.Model.Update(message)
+				{
+					running = false
+				}
+			}
+			case signal = <- signalChannel:
+			{
+				signalWatcher.Acknowledge()
+				p.ExitSignal = signal
+				_ = p.Model.Update(NewQuit(signals.Name(signal)))
+				running = false
+			}
+			case tick = <- ticks:
+			{
+				nowMs = clock()
+				if (lastTickAt == 0) or ((nowMs - lastTickAt) >= 16)
+				{
+					lastTickAt = nowMs
+					if !p.Model.Update(tick)
+					{
+						running = false
+					}
+					oldColumns = p.Columns
+					oldRows = p.Rows
+					p.dimensions()
+					if (oldColumns != p.Columns) or (oldRows != p.Rows)
+					{
+						if !p.Model.Update(NewResize(p.Columns, p.Rows))
+						{
+							running = false
+						}
+					}
+				}
+			}
+		}
+	}
+	ret e
+}
+
+fn programWatchSignals(p:Program, original:term.State, outOriginal:term.State, nonBlockingEnabled:bool, restore:string) signals.Watcher
+{
+	inputFd = p.InputFd
+	outputFd = p.OutputFd
+	watcher, e = signals.Watch(signals.Termination(), ProgramSignalGrace, fn (sig:int64) error
+	{
+		terminalCleanupError(term.Set(inputFd, original))
+		if outOriginal != nil
+		{
+			terminalCleanupError(term.Set(outputFd, outOriginal))
+		}
+		if nonBlockingEnabled
+		{
+			terminalCleanupError(os.SetNonBlocking(inputFd, false))
+		}
+		terminalCleanupError(p.writeWithLimit(restore, 250))
+		eprintln("tui: unresponsive after " + signals.Name(sig) + "; terminal restored")
+		exit(signals.ExitCode(sig))
+		ret nil
+	})
+	if e != nil
+	{
+		eprintln("tui: " + e.str())
+		ret nil
+	}
+	ret watcher
+}
+
+// NewProgram constructs a Program driving model on inputFd and outputFd.
+fn NewProgram(model:Model, inputFd:int64, outputFd:int64) Program
+{
+	ret new Program(model, inputFd, outputFd)
+}
+
+fn terminalCleanupError(e:error)
+{
+	if e != nil
+	{
+		eprintln("tui: terminal cleanup failed: " + e.str())
+	}
+}

@@ -1,0 +1,816 @@
+@mod progress
+@inc os
+@inc strings
+@inc term
+@inc term/ansi
+@inc tui/buffer
+@inc tui/signals
+
+// activeWorker tracks the current in-flight task for one worker slot.
+class activeWorker
+{
+	active:bool
+	name:string
+	size:int64
+	phase:string
+	attempt:int64
+	startedSec:int64
+
+	fn init()
+	{
+		self.active = false
+		self.name = ""
+		self.size = 0
+		self.phase = ""
+		self.attempt = 1
+		self.startedSec = 0
+	}
+}
+
+// Tracker renders live multi-worker progress on a TTY (overall progress bar +
+// per-worker braille/ASCII spinners + permanent completion log) and falls back
+// to plain line-by-line output when stdout is not a TTY.
+class Tracker
+{
+	lock:mutex
+	tty:bool
+	colour:bool
+	ascii:bool
+	verb:string
+	doneVerb:string
+	unit:string
+	totalItems:int64
+	totalBytes:int64
+	doneItems:int64
+	skippedItems:int64
+	doneBytes:int64
+	failedItems:int64
+	startedSec:int64
+	frame:int64
+	footerLines:int64
+	workers:[]activeWorker
+	outOriginal:term.State
+	started:bool
+	stopped:bool
+
+	fn init(verb:string, doneVerb:string, unit:string, totalItems:int64, totalBytes:int64, workerCount:int64)
+	{
+		self.lock = new mutex
+		self.tty = os.Isatty(os.StdoutFd())
+		noColourValue, noColour = os.Getenv("NO_COLOR")
+		self.colour = self.tty and !(noColour and (noColourValue != ""))
+		self.ascii = defaultASCIIProgress()
+		self.verb = verb
+		self.doneVerb = doneVerb
+		self.unit = unit
+		self.totalItems = totalItems
+		self.totalBytes = totalBytes
+		self.doneItems = 0
+		self.skippedItems = 0
+		self.doneBytes = 0
+		self.failedItems = 0
+		self.startedSec = now()
+		self.frame = 0
+		self.footerLines = 0
+		self.workers = new([]activeWorker)
+		if workerCount < 1
+		{
+			workerCount = 1
+		}
+		for i = 0; i < workerCount; i += 1
+		{
+			append(self.workers, new activeWorker)
+		}
+		self.outOriginal = nil
+		self.started = false
+		self.stopped = false
+	}
+
+	// IsTTY reports whether stdout is a terminal receiving live progress updates.
+	fn IsTTY() bool
+	{
+		ret self.tty
+	}
+
+	// Start begins rendering progress. On a TTY it hides the cursor and draws
+	// the initial footer; otherwise it prints a plain header line.
+	fn Start()
+	{
+		self.lock.lock()
+		if self.started
+		{
+			self.lock.unlock()
+			ret
+		}
+		self.started = true
+		self.startedSec = now()
+		if !self.tty
+		{
+			self.lock.unlock()
+			println("{} {} {}...", self.verb, self.totalItems, self.unit)
+			ret
+		}
+		if build.OS() == "windows"
+		{
+			vtOK = false
+			savedOut, oe = term.Get(os.StdoutFd())
+			if oe == nil
+			{
+				outVT, ve = term.Configure(savedOut, false, false, false, false, true)
+				if (ve == nil) and (term.Set(os.StdoutFd(), outVT) == nil)
+				{
+					self.outOriginal = savedOut
+					vtOK = true
+				}
+			}
+			if !vtOK
+			{
+				self.tty = false
+				self.colour = false
+				self.lock.unlock()
+				println("{} {} {}...", self.verb, self.totalItems, self.unit)
+				ret
+			}
+		}
+		_ = os.WriteAllStr(os.StdoutFd(), ansi.HideCursor)
+		self.drawFooterLocked()
+		self.lock.unlock()
+	}
+
+	// SetWorker updates the active task and phase for a worker slot.
+	fn SetWorker(slot:int64, name:string, size:int64, phase:string, attempt:int64)
+	{
+		self.lock.lock()
+		if (slot >= 0) and (slot < len(self.workers))
+		{
+			w = self.workers[slot]
+			if !w.active or (w.name != name)
+			{
+				w.startedSec = now()
+			}
+			w.active = true
+			w.name = name
+			w.size = size
+			w.phase = phase
+			w.attempt = attempt
+			if self.tty and !self.stopped
+			{
+				self.drawFooterLocked()
+			}
+		}
+		self.lock.unlock()
+	}
+
+	// Skip records an item that did not need work (e.g. an already-present blob).
+	fn Skip(slot:int64, name:string, size:int64, reason:string)
+	{
+		self.lock.lock()
+		if self.stopped
+		{
+			self.lock.unlock()
+			ret
+		}
+		if (slot >= 0) and (slot < len(self.workers))
+		{
+			w = self.workers[slot]
+			w.active = false
+			w.name = ""
+			w.phase = ""
+			w.attempt = 1
+			w.startedSec = 0
+		}
+		self.doneItems += 1
+		self.skippedItems += 1
+		self.doneBytes += size
+
+		if self.tty
+		{
+			self.clearFooterLocked()
+			glyph = "•"
+			if self.ascii
+			{
+				glyph = "-"
+			}
+			meta = reason
+			if size > 0
+			{
+				meta = reason + ", " + FormatBytes(size)
+			}
+			line = "  " + self.tint(ansi.Dim, glyph) + " " + name + " " + self.tint(ansi.Dim, "(" + meta + ")") + "\n"
+			_ = os.WriteAllStr(os.StdoutFd(), line)
+			if !self.stopped
+			{
+				self.drawFooterLocked()
+			}
+			self.lock.unlock()
+			ret
+		}
+
+		doneCount = self.doneItems
+		totalCount = self.totalItems
+		self.lock.unlock()
+		if size > 0
+		{
+			println("  - {} ({}, {}) [{}/{}]", name, reason, FormatBytes(size), doneCount, totalCount)
+		}
+		else
+		{
+			println("  - {} ({}) [{}/{}]", name, reason, doneCount, totalCount)
+		}
+	}
+
+	// Complete records a finished or failed task and prints its permanent log line.
+	fn Complete(slot:int64, name:string, size:int64, err:error)
+	{
+		self.lock.lock()
+		if self.stopped
+		{
+			self.lock.unlock()
+			ret
+		}
+		elapsedSec:int64 = 0
+		if (slot >= 0) and (slot < len(self.workers))
+		{
+			w = self.workers[slot]
+			if w.startedSec > 0
+			{
+				elapsedSec = now() - w.startedSec
+				if elapsedSec < 0
+				{
+					elapsedSec = 0
+				}
+			}
+			w.active = false
+			w.name = ""
+			w.phase = ""
+			w.attempt = 1
+			w.startedSec = 0
+		}
+		self.doneItems += 1
+		if err != nil
+		{
+			self.failedItems += 1
+		}
+		else
+		{
+			self.doneBytes += size
+		}
+
+		elapsedStr = FormatDuration(elapsedSec)
+		if self.tty
+		{
+			self.clearFooterLocked()
+			okGlyph = "✓"
+			failGlyph = "✗"
+			if self.ascii
+			{
+				okGlyph = "OK"
+				failGlyph = "FAIL"
+			}
+			if err != nil
+			{
+				line = "  " + self.tint(ansi.Red, failGlyph) + " " + name + " " + self.tint(ansi.Red, "failed: " + err.str()) + "\n"
+				_ = os.WriteAllStr(os.StdoutFd(), line)
+			}
+			else
+			{
+				meta = elapsedStr
+				if size > 0
+				{
+					meta = FormatBytes(size) + ", " + elapsedStr
+				}
+				line = "  " + self.tint(ansi.Green, okGlyph) + " " + name + " " + self.tint(ansi.Dim, "(" + meta + ")") + "\n"
+				_ = os.WriteAllStr(os.StdoutFd(), line)
+			}
+			if !self.stopped
+			{
+				self.drawFooterLocked()
+			}
+			self.lock.unlock()
+			ret
+		}
+
+		doneCount = self.doneItems
+		totalCount = self.totalItems
+		self.lock.unlock()
+		if err != nil
+		{
+			eprintln("  ! {} failed: {}", name, err.str())
+		}
+		else if size > 0
+		{
+			println("  + {} ({}, {}) [{}/{}]", name, FormatBytes(size), elapsedStr, doneCount, totalCount)
+		}
+		else
+		{
+			println("  + {} ({}) [{}/{}]", name, elapsedStr, doneCount, totalCount)
+		}
+	}
+
+	// Tick advances the spinner animation frame and redraws the live footer.
+	fn Tick()
+	{
+		self.lock.lock()
+		if self.tty and !self.stopped
+		{
+			self.frame += 1
+			self.drawFooterLocked()
+		}
+		self.lock.unlock()
+	}
+
+	// AbortForSignal restores terminal state from a signal handler without
+	// blocking on self.lock or a flow-controlled stdout descriptor.
+	fn AbortForSignal()
+	{
+		self.stopped = true
+		if !self.tty
+		{
+			ret
+		}
+		fd = os.StdoutFd()
+		if build.OS() == "windows"
+		{
+			_, _ = os.WriteStr(fd, "\r" + ansi.ClearToScreenEnd + ansi.ShowCursor)
+			saved = self.outOriginal
+			if saved != nil
+			{
+				_ = term.Set(fd, saved)
+			}
+			ret
+		}
+		_ = os.SetNonBlocking(fd, true)
+		_, _ = os.WriteStr(fd, "\r" + ansi.ClearToScreenEnd + ansi.ShowCursor)
+		_ = os.SetNonBlocking(fd, false)
+	}
+
+	// Abort clears the live footer and restores terminal state without printing
+	// a completion summary.
+	fn Abort()
+	{
+		self.lock.lock()
+		if self.stopped
+		{
+			self.lock.unlock()
+			ret
+		}
+		self.stopped = true
+		self.restoreTerminalLocked()
+		self.lock.unlock()
+	}
+
+	// Finish clears the live footer, restores the cursor, and prints a concise
+	// completion summary.
+	fn Finish()
+	{
+		self.lock.lock()
+		if self.stopped
+		{
+			self.lock.unlock()
+			ret
+		}
+		self.stopped = true
+		self.restoreTerminalLocked()
+		totalElapsed = FormatDuration(now() - self.startedSec)
+		okCount = self.doneItems - self.failedItems
+		summary = ""
+		if self.failedItems == 0
+		{
+			if self.totalBytes > 0
+			{
+				summary = format("{} {}/{} {} ({} in {}).", self.doneVerb, okCount, self.totalItems, self.unit, FormatBytes(self.doneBytes), totalElapsed)
+			}
+			else
+			{
+				summary = format("{} {}/{} {} in {}.", self.doneVerb, okCount, self.totalItems, self.unit, totalElapsed)
+			}
+		}
+		else
+		{
+			summary = format("{} {}/{} {} ({} failed in {}).", self.doneVerb, okCount, self.totalItems, self.unit, self.failedItems, totalElapsed)
+		}
+		self.lock.unlock()
+		println("{}", summary)
+	}
+
+	fn restoreTerminalLocked()
+	{
+		if !self.tty
+		{
+			ret
+		}
+		self.clearFooterLocked()
+		_ = os.WriteAllStr(os.StdoutFd(), ansi.ShowCursor)
+		if self.outOriginal != nil
+		{
+			_ = term.Set(os.StdoutFd(), self.outOriginal)
+			self.outOriginal = nil
+		}
+	}
+
+	fn tint(code:string, text:string) string
+	{
+		if !self.colour
+		{
+			ret text
+		}
+		ret code + text + ansi.Reset
+	}
+
+	fn clearFooterLocked()
+	{
+		if self.footerLines <= 0
+		{
+			ret
+		}
+		seq = ansi.CursorUp(self.footerLines) + "\r" + ansi.ClearToScreenEnd
+		_ = os.WriteAllStr(os.StdoutFd(), seq)
+		self.footerLines = 0
+	}
+
+	fn drawFooterLocked()
+	{
+		self.clearFooterLocked()
+		maxCols:int64 = 80
+		cols, _, se = term.Size(os.StdoutFd())
+		if (se == nil) and (cols > 0)
+		{
+			maxCols = cols
+		}
+		if maxCols < 4
+		{
+			ret
+		}
+
+		if maxCols < 20
+		{
+			compact = buffer.ClipText(format("{} {}/{}", self.verb, self.doneItems, self.totalItems), maxCols - 1)
+			_ = os.WriteAllStr(os.StdoutFd(), ansi.ClearLine + self.tint(ansi.Bold, compact) + "\n")
+			self.footerLines = 1
+			ret
+		}
+
+		bar = RenderBarStyle(self.doneBytes, self.totalBytes, 20, self.ascii)
+		if self.totalBytes == 0
+		{
+			bar = RenderBarStyle(self.doneItems, self.totalItems, 20, self.ascii)
+		}
+		elapsed = FormatDuration(now() - self.startedSec)
+		headerPlain = ""
+		if self.totalBytes > 0
+		{
+			headerPlain = format("{} {} ({}/{}, {} / {}, {})", self.verb, bar, self.doneItems, self.totalItems, FormatBytes(self.doneBytes), FormatBytes(self.totalBytes), elapsed)
+		}
+		else
+		{
+			headerPlain = format("{} {} ({}/{}, {})", self.verb, bar, self.doneItems, self.totalItems, elapsed)
+		}
+		headerClipped = buffer.ClipText(headerPlain, maxCols - 1)
+		out = ansi.ClearLine + self.tint(ansi.Bold, headerClipped) + "\n"
+		lines:int64 = 1
+
+		nowSec = now()
+		for i = 0; i < len(self.workers); i += 1
+		{
+			w = self.workers[i]
+			if !w.active
+			{
+				continue
+			}
+			wElapsed = nowSec - w.startedSec
+			if wElapsed < 0
+			{
+				wElapsed = 0
+			}
+			spin = SpinnerFrameStyle(self.frame + i, self.ascii)
+			detail = FormatDuration(wElapsed)
+			if w.size > 0
+			{
+				detail = FormatBytes(w.size) + ", " + detail
+			}
+			if w.phase != ""
+			{
+				detail = w.phase + ", " + detail
+			}
+			if w.attempt > 1
+			{
+				detail = format("retry {}, {}", w.attempt, detail)
+			}
+			rowStyled = formatWorkerRow(spin, w.name, detail, maxCols, self.colour)
+			out = out + ansi.ClearLine + rowStyled + "\n"
+			lines += 1
+		}
+
+		_ = os.WriteAllStr(os.StdoutFd(), out)
+		self.footerLines = lines
+	}
+}
+
+// RunTicker drives 100 ms TTY spinner updates until stopCh receives a value.
+// It exits immediately when t is nil or not attached to a TTY.
+fn RunTicker(t:Tracker, stopCh:chan[int64], doneCh:chan[int64])
+{
+	defer { doneCh <- 1 }
+	if (t == nil) or !t.IsTTY()
+	{
+		ret
+	}
+	sig:int64 = 0
+	for
+	{
+		sleep(100)
+		stopped = false
+		select
+		{
+			case sig = <-stopCh: { stopped = true }
+			default: { }
+		}
+		if stopped or (sig != 0)
+		{
+			ret
+		}
+		t.Tick()
+	}
+}
+
+// NewTracker constructs a progress Tracker.
+fn NewTracker(verb:string, doneVerb:string, unit:string, totalItems:int64, totalBytes:int64, workerCount:int64) Tracker
+{
+	ret new Tracker(verb, doneVerb, unit, totalItems, totalBytes, workerCount)
+}
+
+fn defaultASCIIProgress() bool
+{
+	if build.OS() != "windows"
+	{
+		ret false
+	}
+	wt, ok = os.Getenv("WT_SESSION")
+	if ok and (wt != "")
+	{
+		ret false
+	}
+	ret true
+}
+
+fn formatWorkerRow(spin:string, name:string, detail:string, maxCols:int64, colour:bool) string
+{
+	rowPlain = "  " + spin + " " + name + " (" + detail + ")"
+	if !colour
+	{
+		ret buffer.ClipText(rowPlain, maxCols - 1)
+	}
+	if buffer.TextWidth(rowPlain) <= (maxCols - 1)
+	{
+		ret "  " + ansi.Cyan + spin + ansi.Reset + " " + name + " " + ansi.Dim + "(" + detail + ")" + ansi.Reset
+	}
+	avail = maxCols - 5
+	if avail < 1
+	{
+		avail = 1
+	}
+	ret "  " + ansi.Cyan + spin + ansi.Reset + " " + buffer.ClipText(name + " (" + detail + ")", avail)
+}
+
+// SpinnerFrame returns the braille spinner glyph for frame.
+fn SpinnerFrame(frame:int64) string
+{
+	ret SpinnerFrameStyle(frame, false)
+}
+
+// SpinnerFrameStyle returns either a braille or ASCII spinner glyph for frame.
+fn SpinnerFrameStyle(frame:int64, ascii:bool) string
+{
+	frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+	if ascii
+	{
+		frames = ["|", "/", "-", "\\"]
+	}
+	idx = frame % len(frames)
+	if idx < 0
+	{
+		idx += len(frames)
+	}
+	ret frames[idx]
+}
+
+// RenderBar renders a fixed-width Unicode progress bar with percentage.
+fn RenderBar(done:int64, total:int64, width:int64) string
+{
+	ret RenderBarStyle(done, total, width, false)
+}
+
+// RenderBarStyle renders a fixed-width Unicode or ASCII progress bar with percentage.
+fn RenderBarStyle(done:int64, total:int64, width:int64, ascii:bool) string
+{
+	if width < 4
+	{
+		width = 4
+	}
+	pct:int64 = 0
+	filled:int64 = 0
+	if total > 0
+	{
+		clamped = done
+		if clamped < 0
+		{
+			clamped = 0
+		}
+		if clamped > total
+		{
+			clamped = total
+		}
+		pct = (clamped * 100) / total
+		filled = (clamped * width) / total
+	}
+	fillGlyph = "█"
+	emptyGlyph = "░"
+	if ascii
+	{
+		fillGlyph = "#"
+		emptyGlyph = "-"
+	}
+	bar = "["
+	for i = 0; i < width; i += 1
+	{
+		if i < filled
+		{
+			bar = bar + fillGlyph
+		}
+		else
+		{
+			bar = bar + emptyGlyph
+		}
+	}
+	bar = bar + format("] {}%", pct)
+	ret bar
+}
+
+// FormatBytes formats a byte count in human-readable IEC units (B, KiB, MiB, GiB).
+fn FormatBytes(n:int64) string
+{
+	if n < 0
+	{
+		n = 0
+	}
+	if n < 1024
+	{
+		ret format("{} B", n)
+	}
+	kib:int64 = 1024
+	mib:int64 = 1024 * 1024
+	gib:int64 = 1024 * 1024 * 1024
+	if n < mib
+	{
+		whole = n / kib
+		tenth = ((n % kib) * 10) / kib
+		ret format("{}.{} KiB", whole, tenth)
+	}
+	if n < gib
+	{
+		whole = n / mib
+		tenth = ((n % mib) * 10) / mib
+		ret format("{}.{} MiB", whole, tenth)
+	}
+	whole = n / gib
+	tenth = ((n % gib) * 10) / gib
+	ret format("{}.{} GiB", whole, tenth)
+}
+
+// FormatDuration formats an elapsed duration in seconds as e.g. "0s", "3s", or "1m 12s".
+fn FormatDuration(secs:int64) string
+{
+	if secs < 0
+	{
+		secs = 0
+	}
+	if secs < 60
+	{
+		ret format("{}s", secs)
+	}
+	mins = secs / 60
+	rem = secs % 60
+	ret format("{}m {}s", mins, rem)
+}
+
+class signalContext
+{
+	tracker:Tracker
+	note:string
+
+	fn init(tracker:Tracker, note:string)
+	{
+		self.tracker = tracker
+		self.note = note
+	}
+}
+
+class signalRegistry
+{
+	lock:mutex
+	ctx:signalContext
+	handled:bool
+
+	fn init()
+	{
+		self.lock = new mutex
+		self.ctx = nil
+		self.handled = false
+	}
+}
+
+mut activeSignals:signalRegistry = nil
+
+fn getSignalRegistry() signalRegistry
+{
+	if activeSignals == nil
+	{
+		activeSignals = new signalRegistry
+	}
+	ret activeSignals
+}
+
+fn handleInterrupt(received:int64) error
+{
+	if received == 0
+	{
+		ret nil
+	}
+	reg = getSignalRegistry()
+	reg.lock.lock()
+	if reg.handled
+	{
+		reg.lock.unlock()
+		ret nil
+	}
+	reg.handled = true
+	ctx = reg.ctx
+	reg.lock.unlock()
+
+	if (ctx != nil) and (ctx.tracker != nil)
+	{
+		ctx.tracker.AbortForSignal()
+	}
+	eprintln("\nInterrupted.")
+	if (ctx != nil) and (ctx.note != "")
+	{
+		eprintln("{}", ctx.note)
+	}
+	exit(signals.ExitCode(received))
+	ret nil
+}
+
+// SignalGuard cancels signal handlers installed during a tracked operation.
+class SignalGuard
+{
+	handles:[]os.SignalHandle
+
+	fn init()
+	{
+		self.handles = new([]os.SignalHandle)
+	}
+
+	fn add(sig:int64)
+	{
+		handle, e = os.OnSignal(sig, handleInterrupt)
+		if (e == nil) and (handle != nil)
+		{
+			append(self.handles, handle)
+		}
+	}
+
+	// Cancel removes the installed signal handlers.
+	fn Cancel()
+	{
+		for h = self.handles
+		{
+			if h != nil
+			{
+				_ = h.Cancel()
+			}
+		}
+		self.handles = new([]os.SignalHandle)
+		reg = getSignalRegistry()
+		reg.lock.lock()
+		reg.ctx = nil
+		reg.handled = false
+		reg.lock.unlock()
+	}
+}
+
+// WatchSignals restores terminal state if the process receives a termination
+// signal while tracker is active.
+fn WatchSignals(tracker:Tracker, note:string) SignalGuard
+{
+	reg = getSignalRegistry()
+	reg.lock.lock()
+	reg.ctx = new signalContext(tracker, note)
+	reg.handled = false
+	reg.lock.unlock()
+	guard = new SignalGuard
+	for sig = signals.Termination()
+	{
+		guard.add(sig)
+	}
+	ret guard
+}
