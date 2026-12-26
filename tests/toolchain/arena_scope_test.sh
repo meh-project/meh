@@ -16,7 +16,11 @@ export TMPDIR="$tmp"
 
 cat >"$tmp/test_arena.meh" <<'EOF'
 @mod main
+@inc asm/arm64
 @inc mem
+@inc os
+
+mut persistentMsg:string = ""
 
 fn runPhase(seed:int64) int64
 {
@@ -37,9 +41,66 @@ fn runPhase(seed:int64) int64
 	ret total
 }
 
+@unsafe
+fn probePersistentAcrossRewind()
+{
+	mProbe = mem.Mark()
+	_ = make([]byte, 5242880)
+	_, _ = os.Getenv("PATH")
+	_ = os.Setenv("MEH_ARENA_PROBE", "persisted-env")
+	r0 = arm64.GPR(0, 64)
+	rawSmall = rawAlloc(64)
+	rawStore64(rawSmall, 0, 0x1122334455667788)
+	rawLarge = rawAlloc(32768)
+	rawStore64(rawLarge, 32760, 0x7766554433221100)
+	mem.Permanent(fn ()
+	{
+		persistentMsg = "kept-" + "across-" + "rewind"
+	})
+	mem.Rewind(mProbe)
+
+	_, _ = os.Getenv("PATH")
+	probeVal, probeOk = os.Getenv("MEH_ARENA_PROBE")
+	if (!probeOk) or (probeVal != "persisted-env")
+	{
+		println("FAIL: env overlay lost after mem.Rewind")
+		exit(1)
+	}
+	_ = os.Unsetenv("MEH_ARENA_PROBE")
+	r0After = arm64.GPR(0, 64)
+	if (r0.number != 0) or (r0After.number != 0) or (r0After.width != 64)
+	{
+		println("FAIL: arm64 register cache corrupted after mem.Rewind")
+		exit(1)
+	}
+	if (rawLoadU64(rawSmall, 0) != 0x1122334455667788) or (rawLoadU64(rawLarge, 32760) != 0x7766554433221100)
+	{
+		println("FAIL: rawAlloc memory corrupted after mem.Rewind")
+		exit(1)
+	}
+	rawSmall = rawRealloc(rawSmall, 4096)
+	if rawLoadU64(rawSmall, 0) != 0x1122334455667788
+	{
+		println("FAIL: rawRealloc corrupted data after mem.Rewind")
+		exit(1)
+	}
+	rawFree(rawSmall)
+	rawFree(rawLarge)
+	if persistentMsg != "kept-across-rewind"
+	{
+		println("FAIL: mem.Permanent string corrupted after mem.Rewind")
+		exit(1)
+	}
+}
+
 fn main()
 {
 	active = mem.Active()
+
+	// Probe 1: lazy runtime env state + arm64 register cache + rawAlloc + mem.Permanent
+	// initialised INSIDE an arena scope must survive mem.Rewind(m).
+	probePersistentAcrossRewind()
+
 	baseArena = mem.NewArena()
 	before = mem.BytesUsed()
 
