@@ -285,4 +285,81 @@ if arch -x86_64 "$tmp/arena_coro_amd64" >"$tmp/amd64_coro.out" 2>/dev/null; then
 	fi
 fi
 
+# Detached os.OnSignal pump and syscall scratch buffers must survive mem.Rewind()
+# without disabling the main coroutine's bump-arena reclamation.
+cat >"$tmp/test_arena_signal.meh" <<'EOF'
+@mod main
+@inc mem
+@inc os
+
+fn main()
+{
+	active = mem.Active()
+	h, err = os.OnSignal(os.SIGINT, fn (sig:int64) error { ret nil })
+	if err != nil
+	{
+		println("FAIL: OnSignal error: " + err.str())
+		exit(1)
+	}
+	baseBytes = mem.BytesUsed()
+	for round = 0; round < 5; round += 1
+	{
+		m = mem.Mark()
+		chunks = new([][]byte)
+		for i = 0; i < 60; i += 1
+		{
+			b = bytes(100000)
+			b[0] = byte(i + round)
+			append(chunks, b)
+		}
+		peakBytes = mem.BytesUsed()
+		sleep(25)
+		mem.Rewind(m)
+		afterBytes = mem.BytesUsed()
+		if active and ((peakBytes <= afterBytes) or (afterBytes > (baseBytes + 4194304)))
+		{
+			println("FAIL: signal pump broke arena reclamation: base=" + baseBytes.str() + " peak=" + peakBytes.str() + " after=" + afterBytes.str())
+			exit(1)
+		}
+		dirty = bytes(65536)
+		for i = 0; i < len(dirty); i += 1
+		{
+			dirty[i] = byte(0xCC)
+		}
+		sleep(25)
+	}
+	cancelErr = h.Cancel()
+	if cancelErr != nil
+	{
+		println("FAIL: Cancel error: " + cancelErr.str())
+		exit(1)
+	}
+	println("SIG OK active=" + active.str())
+}
+EOF
+
+"$compiler" build "$tmp/test_arena_signal.meh" --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_sig_arm64"
+out=$("$tmp/arena_sig_arm64")
+if [ "$out" != "SIG OK active=true" ]; then
+	echo "FAIL: arm64 arena signal output: $out" >&2
+	exit 1
+fi
+
+"$compiler" build "$tmp/test_arena_signal.meh" --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arc_sig_arm64"
+out=$(MEH_LEAK=1 "$tmp/arc_sig_arm64")
+if [ "$out" != "SIG OK active=false" ]; then
+	echo "FAIL: arm64 arc signal output: $out" >&2
+	exit 1
+fi
+
+"$compiler" build "$tmp/test_arena_signal.meh" -T darwin/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_sig_amd64"
+"$compiler" build "$tmp/test_arena_signal.meh" -T windows/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_sig_win.exe"
+if arch -x86_64 "$tmp/arena_sig_amd64" >"$tmp/amd64_sig.out" 2>/dev/null; then
+	out=$(cat "$tmp/amd64_sig.out")
+	if [ "$out" != "SIG OK active=true" ]; then
+		echo "FAIL: darwin/x86_64 arena signal output: $out" >&2
+		exit 1
+	fi
+fi
+
 echo "PASS: arena_scope_test.sh"
