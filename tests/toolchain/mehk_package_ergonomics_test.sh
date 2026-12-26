@@ -60,8 +60,9 @@ fn targets()
 	b.Memory("debug", "arc")
 	b.StaticRuntime()
 	b.StaticStdlib()
-	b.Symlink("ecp")
-	b.Symlink("ecup")
+	b.Symlink("ecp", "--ecp")
+	b.Symlink("ecup", "--ecup", "--mode=fast")
+	b.Symlink("ecc")
 	p.Data("include", "share/ec/include")
 	p.Data("LICENSE", "share/ec/LICENSE")
 	mehk.AddProject(p)
@@ -72,7 +73,8 @@ EOF
 plan_rel=$("$MEHC" plan --json --stdlib "$STDLIB" "$ROOT/proj")
 printf '%s\n' "$plan_rel" | grep -q '"memory":{"value":"arena","origin":"declared"}'
 printf '%s\n' "$plan_rel" | grep -q '"optimisation":{"value":"aggressive","origin":"declared"}'
-printf '%s\n' "$plan_rel" | grep -q '"symlinks":\["ecp","ecup"\]'
+printf '%s\n' "$plan_rel" | grep -q '"symlinks":\["ecp","ecup","ecc"\]'
+printf '%s\n' "$plan_rel" | grep -q '"symlinkArgs":{"ecp":\["--ecp"\],"ecup":\["--ecup","--mode=fast"\]}'
 printf '%s\n' "$plan_rel" | grep -q '"source":"include","destination":"share/ec/include"'
 
 plan_dbg=$("$MEHC" plan --json --profile debug --stdlib "$STDLIB" "$ROOT/proj")
@@ -155,12 +157,16 @@ if [ ! -f "$ROOT/extract-win/proj/bin/ec.exe" ]; then
 	echo "FAIL: missing bin/ec.exe in windows zip"
 	exit 1
 fi
-if [ ! -f "$ROOT/extract-win/proj/bin/ecp.cmd" ] || ! grep -q '@"%~dp0ec.exe" %\*' "$ROOT/extract-win/proj/bin/ecp.cmd"; then
+if [ ! -f "$ROOT/extract-win/proj/bin/ecp.cmd" ] || ! grep -q '@"%~dp0ec.exe" --ecp %\*' "$ROOT/extract-win/proj/bin/ecp.cmd"; then
 	echo "FAIL: missing or invalid bin/ecp.cmd shim in windows zip"
 	exit 1
 fi
-if [ ! -f "$ROOT/extract-win/proj/bin/ecup.cmd" ] || ! grep -q '@"%~dp0ec.exe" %\*' "$ROOT/extract-win/proj/bin/ecup.cmd"; then
+if [ ! -f "$ROOT/extract-win/proj/bin/ecup.cmd" ] || ! grep -q '@"%~dp0ec.exe" --ecup --mode=fast %\*' "$ROOT/extract-win/proj/bin/ecup.cmd"; then
 	echo "FAIL: missing or invalid bin/ecup.cmd shim in windows zip"
+	exit 1
+fi
+if [ ! -f "$ROOT/extract-win/proj/bin/ecc.cmd" ] || ! grep -q '@"%~dp0ec.exe" %\*' "$ROOT/extract-win/proj/bin/ecc.cmd"; then
+	echo "FAIL: missing or invalid bin/ecc.cmd shim in windows zip"
 	exit 1
 fi
 if [ "$(cat "$ROOT/extract-win/proj/share/ec/include/sub/foo.h")" != "#define EC_FOO 42" ]; then
