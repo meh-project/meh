@@ -41,26 +41,104 @@ class TypeInfo
 	}
 }
 
+class TokenStream
+{
+	tokens:[]Token
+
+	fn init()
+	{
+		self.tokens = new([]Token)
+	}
+
+	fn add(text:string, kind:int64)
+	{
+		append(self.tokens, new Token(text, kind))
+	}
+
+	fn textAt(pos:int64) borrow(self) string
+	{
+		if (pos < 0) or (pos >= len(self.tokens))
+		{
+			ret ""
+		}
+		ret self.tokens[pos].text
+	}
+}
+
+class LookupScope
+{
+	parent:LookupScope
+	entries:map[string]string
+
+	fn init(parent:LookupScope)
+	{
+		self.parent = parent
+		self.entries = new(map[string]string)
+	}
+
+	fn set(k:string, v:string)
+	{
+		self.entries[k] = v
+	}
+
+	fn lookup(name:borrow string) borrow(self) string, bool
+	{
+		v, ok = self.entries[name]
+		if ok
+		{
+			ret v, true
+		}
+		if self.parent != nil
+		{
+			ret self.parent.lookup(name)
+		}
+		ret "", false
+	}
+
+	fn lookupViaLocal(name:borrow string) borrow(self) string, bool
+	{
+		v, ok = self.entries[name]
+		if ok
+		{
+			ret v, true
+		}
+		if self.parent != nil
+		{
+			pv, pok = self.parent.lookup(name)
+			if pok
+			{
+				ret pv, true
+			}
+		}
+		ret "", false
+	}
+}
+
 class Parser
 {
+	stream:TokenStream
 	tokens:[]Token
 	types:map[string]TypeInfo
 	name:string
 	rawBytes:[]byte
 	pos:int64
+	lastNoUniqueAddr:bool
 
 	fn init(name:string)
 	{
+		self.stream = new TokenStream
 		self.tokens = new([]Token)
 		self.types = new(map[string]TypeInfo)
 		self.name = name
 		self.rawBytes = strbytes("fn main")
 		self.pos = 0
+		self.lastNoUniqueAddr = false
 	}
 
 	fn addToken(text:string, kind:int64)
 	{
 		append(self.tokens, new Token(text, kind))
+		self.stream.add(text, kind)
 	}
 
 	fn addType(name:string, size:int64)
@@ -131,12 +209,88 @@ class Parser
 		ret tok.text
 	}
 
+	fn peekStreamText() borrow(self) string
+	{
+		ret self.stream.textAt(self.pos)
+	}
+
 	fn advance()
 	{
 		if self.pos < len(self.tokens)
 		{
 			self.pos += 1
 		}
+	}
+
+	fn checkPathSensitiveNLL() int64
+	{
+		hits = int64(0)
+		// 1. if / else if branch mutation with sibling scope reusing local name
+		if self.hasMore()
+		{
+			t2 = self.peekStreamText()
+			if t2 == "noreturn"
+			{
+				hits += 1
+			}
+			else if t2 == "main"
+			{
+				self.lastNoUniqueAddr = true
+				hits += 10
+			}
+		}
+		if self.hasMore()
+		{
+			t2 = self.peekStreamText()
+			if len(t2) > 0
+			{
+				hits += 1
+			}
+		}
+		// 2. Terminating if branches (continue / break / ret) before later reads
+		savedPos = self.pos
+		self.pos = 0
+		for i = 0; i < 3; i += 1
+		{
+			txt = self.peekStreamText()
+			if txt == "fn"
+			{
+				self.advance()
+				hits += 100
+				continue
+			}
+			if txt == "main"
+			{
+				self.advance()
+				hits += 1000
+				break
+			}
+			hits += len(txt)
+		}
+		// 3. Match case terminating with ret before later read
+		res = self.checkMatchRet()
+		hits += res
+		self.pos = savedPos
+		ret hits
+	}
+
+	fn checkMatchRet() int64
+	{
+		txt = self.peekStreamText()
+		match txt
+		{
+			case "ret":
+			{
+				self.advance()
+				ret 5
+			}
+			default:
+			{
+				self.advance()
+				ret 7
+			}
+		}
+		ret len(txt)
 	}
 }
 
@@ -329,6 +483,32 @@ fn main()
 		exit(24)
 	}
 	p.pos = 1
+
+	// Chained borrow(self) delegation + recursive multi-return lookup + path-sensitive NLL.
+	if p.peekStreamText() != "main"
+	{
+		eprintln("FAIL: chained peekStreamText mismatch")
+		exit(25)
+	}
+	nllHits = p.checkPathSensitiveNLL()
+	if (!p.lastNoUniqueAddr) or (nllHits != (10 + 1 + 100 + 1000 + 5))
+	{
+		eprintln("FAIL: path-sensitive NLL mismatch: " + nllHits.str())
+		exit(26)
+	}
+	rootScope = new LookupScope(nil)
+	rootScope.set("outer", "val-outer")
+	childScope = new LookupScope(rootScope)
+	childScope.set("inner", "val-inner")
+	lv1, lok1 = childScope.lookup("outer")
+	lv2, lok2 = childScope.lookupViaLocal("outer")
+	if (!lok1) or (lv1 != "val-outer") or (!lok2) or (lv2 != "val-outer")
+	{
+		eprintln("FAIL: chained recursive lookup mismatch")
+		exit(27)
+	}
+	// After last read of borrowed multi-return results, mutating childScope is allowed.
+	childScope.set("added", "ok")
 
 	// Read-only for-loop ARC elision over []string and []Token.
 	words = ["alpha", "beta", "gamma"]
@@ -848,6 +1028,172 @@ fn main()
 }
 EOF
 expect_fail "if_then_use_after_borrow" "$WORK/neg_if_then_use_after_borrow.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_chained_wrong_source.meh" <<'EOF'
+@mod main
+class Helper
+{
+	fn pick(x:string) borrow(x) string { ret x }
+}
+class Owner
+{
+	helper:Helper
+	fn init() { self.helper = new Helper }
+	fn bad() borrow(self) string
+	{
+		local = "temp" + "!"
+		ret self.helper.pick(local)
+	}
+}
+fn main() { o = new Owner; _ = o.bad() }
+EOF
+expect_fail "chained_wrong_source" "$WORK/neg_chained_wrong_source.meh" "borrowed result must return its source parameter 'self'"
+
+cat > "$WORK/neg_chained_fresh_temp.meh" <<'EOF'
+@mod main
+class Inner
+{
+	name:string
+	fn init() { self.name = "a" }
+	fn get() borrow(self) string { ret self.name }
+}
+class Owner
+{
+	fn bad() borrow(self) string
+	{
+		ret (new Inner).get()
+	}
+}
+fn main() { o = new Owner; _ = o.bad() }
+EOF
+expect_fail "chained_fresh_temp" "$WORK/neg_chained_fresh_temp.meh" "borrowed result must return its source parameter 'self'"
+
+cat > "$WORK/neg_chained_mutate_before_return.meh" <<'EOF'
+@mod main
+class Inner
+{
+	name:string
+	fn init() { self.name = "a" }
+	fn get() borrow(self) string { ret self.name }
+}
+class Owner
+{
+	inner:Inner
+	fn init() { self.inner = new Inner }
+	fn bad() borrow(self) string
+	{
+		s = self.inner.get()
+		self.inner = new Inner
+		ret s
+	}
+}
+fn main() { o = new Owner; _ = o.bad() }
+EOF
+expect_fail "chained_mutate_before_return" "$WORK/neg_chained_mutate_before_return.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_break_used_after_loop.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	for i = 0; i < 2; i += 1
+	{
+		if s == "a"
+		{
+			p.advance()
+			break
+		}
+	}
+	println(s)
+}
+EOF
+expect_fail "break_used_after_loop" "$WORK/neg_break_used_after_loop.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_continue_loop_carried.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	for i = 0; i < 2; i += 1
+	{
+		if s == "a"
+		{
+			p.advance()
+			continue
+		}
+		println(s)
+	}
+}
+EOF
+expect_fail "continue_loop_carried" "$WORK/neg_continue_loop_carried.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_multi_return_borrow_mutate.meh" <<'EOF'
+@mod main
+class Scope
+{
+	entries:map[string]string
+	fn init() { self.entries = new(map[string]string) }
+	fn set(k:string, v:string) { self.entries[k] = v }
+	fn lookup(k:borrow string) borrow(self) string, bool
+	{
+		v, ok = self.entries[k]
+		if ok { ret v, true }
+		ret "", false
+	}
+}
+fn main()
+{
+	sc = new Scope
+	sc.set("a", "1")
+	v, ok = sc.lookup("a")
+	sc.set("a", "2")
+	if ok { println(v) }
+}
+EOF
+expect_fail "multi_return_borrow_mutate" "$WORK/neg_multi_return_borrow_mutate.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_partial_ret_fallthrough.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn check(flag:bool)
+{
+	p = new P
+	s = p.getName()
+	if s == "a"
+	{
+		p.advance()
+		if flag { ret }
+	}
+	println(s)
+}
+fn main() { check(false) }
+EOF
+expect_fail "partial_ret_fallthrough" "$WORK/neg_partial_ret_fallthrough.meh" "cannot mutate a value while it is borrowed"
 
 # 4. darwin/x86_64 ARC & Arena (run under Rosetta if available)
 "$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_amd64"

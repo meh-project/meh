@@ -185,10 +185,99 @@ fn borrowStatementOverwritesName(stmt:syntax.Node, name:string) bool, bool
 	ret false, false
 }
 
-fn borrowStatementsMentionName(stmts:[]syntax.Node, start:int64, name:string) bool
+const BorrowFlowFallthrough:int64 = 1
+const BorrowFlowContinue:int64 = 2
+const BorrowFlowBreak:int64 = 4
+
+fn borrowNodeFlow(stmt:syntax.Node) int64
 {
+	if stmt == nil
+	{
+		ret BorrowFlowFallthrough
+	}
+	if stmt.kind == syntax.N.Return
+	{
+		ret 0
+	}
+	if stmt.kind == syntax.N.Continue
+	{
+		ret BorrowFlowContinue
+	}
+	if stmt.kind == syntax.N.Break
+	{
+		ret BorrowFlowBreak
+	}
+	if stmt.kind == syntax.N.If
+	{
+		thenFlow = borrowStatementsFlow(stmt.extra, 0)
+		elseFlow = BorrowFlowFallthrough
+		if len(stmt.more) > 0
+		{
+			elseFlow = borrowStatementsFlow(stmt.more, 0)
+		}
+		ret thenFlow | elseFlow
+	}
+	if stmt.kind == syntax.N.Block
+	{
+		ret borrowStatementsFlow(stmt.parts, 0)
+	}
+	if stmt.kind == syntax.N.MatchStmt
+	{
+		hasDefault = false
+		combined:int64 = 0
+		for c = stmt.extra
+		{
+			if (c.text == "default") or (c.text == "?")
+			{
+				hasDefault = true
+			}
+			combined = combined | borrowStatementsFlow(c.tail, 0)
+		}
+		if !hasDefault
+		{
+			combined = combined | BorrowFlowFallthrough
+		}
+		ret combined
+	}
+	ret BorrowFlowFallthrough
+}
+
+fn borrowStatementsFlow(stmts:[]syntax.Node, start:int64) int64
+{
+	acc:int64 = 0
+	falls = true
 	for k = start; k < len(stmts); k += 1
 	{
+		if !falls
+		{
+			break
+		}
+		stmt = stmts[k]
+		if stmt.kind == syntax.N.CommentLine
+		{
+			continue
+		}
+		f = borrowNodeFlow(stmt)
+		acc = acc | (f & (~BorrowFlowFallthrough))
+		falls = (f & BorrowFlowFallthrough) != 0
+	}
+	if falls
+	{
+		acc = acc | BorrowFlowFallthrough
+	}
+	ret acc
+}
+
+fn borrowStatementsScan(stmts:[]syntax.Node, start:int64, name:string) bool, int64
+{
+	acc:int64 = 0
+	falls = true
+	for k = start; k < len(stmts); k += 1
+	{
+		if !falls
+		{
+			break
+		}
 		stmt = stmts[k]
 		if stmt.kind == syntax.N.CommentLine
 		{
@@ -197,14 +286,31 @@ fn borrowStatementsMentionName(stmts:[]syntax.Node, start:int64, name:string) bo
 		overwrites, rhsMentions = borrowStatementOverwritesName(stmt, name)
 		if overwrites
 		{
-			ret rhsMentions
+			if rhsMentions
+			{
+				ret true, 0
+			}
+			ret false, acc
 		}
 		if borrowNodeMentionsName(stmt, name)
 		{
-			ret true
+			ret true, 0
 		}
+		f = borrowNodeFlow(stmt)
+		acc = acc | (f & (~BorrowFlowFallthrough))
+		falls = (f & BorrowFlowFallthrough) != 0
 	}
-	ret false
+	if falls
+	{
+		acc = acc | BorrowFlowFallthrough
+	}
+	ret false, acc
+}
+
+fn borrowStatementsMentionName(stmts:[]syntax.Node, start:int64, name:string) bool
+{
+	mentioned, _ = borrowStatementsScan(stmts, start, name)
+	ret mentioned
 }
 
 fn borrowArgCouldMutateTarget(t:SType, param:SType) bool
@@ -269,6 +375,20 @@ extend class Analyzer
 		}
 	}
 
+	fn borrowFrameMayHoist(frame:BorrowContinuation, name:string) bool
+	{
+		if (!frame.enteredChild) or (frame.currentIndex < 0) or (frame.currentIndex >= len(frame.stmts))
+		{
+			ret false
+		}
+		stmt = frame.stmts[frame.currentIndex]
+		if stmt.kind != syntax.N.If
+		{
+			ret false
+		}
+		ret (self.branchUntypedDecl(stmt.extra, name) != nil) and (self.branchUntypedDecl(stmt.more, name) != nil)
+	}
+
 	fn borrowVariableStillLive(varName:string, variable:VarInfo, varScopeIndex:int64) bool
 	{
 		if (variable == nil) or variable.borrowPinned or variable.coroutine
@@ -293,31 +413,56 @@ extend class Analyzer
 				ret true
 			}
 		}
+		flow = BorrowFlowFallthrough
 		for f = len(self.borrowContinuations) - 1; f >= 0; f -= 1
 		{
 			frame = self.borrowContinuations[f]
 			if frame.loopNode != nil
 			{
-				if varScopeIndex < frame.loopScopeDepth
+				if (flow & (BorrowFlowFallthrough | BorrowFlowContinue)) != 0
 				{
-					for cond = frame.loopNode.extra
+					if varScopeIndex < frame.loopScopeDepth
 					{
-						if borrowNodeMentionsName(cond, varName)
+						for cond = frame.loopNode.extra
+						{
+							if borrowNodeMentionsName(cond, varName)
+							{
+								ret true
+							}
+						}
+						for post = frame.loopNode.more
+						{
+							if borrowNodeMentionsName(post, varName)
+							{
+								ret true
+							}
+						}
+						if borrowStatementsMentionName(frame.loopNode.tail, 0, varName)
 						{
 							ret true
 						}
 					}
-					for post = frame.loopNode.more
-					{
-						if borrowNodeMentionsName(post, varName)
-						{
-							ret true
-						}
-					}
-					if borrowStatementsMentionName(frame.loopNode.tail, 0, varName)
-					{
-						ret true
-					}
+				}
+				if (flow == 0) or (varScopeIndex >= frame.loopScopeDepth)
+				{
+					ret false
+				}
+				flow = BorrowFlowFallthrough
+				continue
+			}
+			if frame.loopScopeDepth < varScopeIndex
+			{
+				if !self.borrowFrameMayHoist(frame, varName)
+				{
+					ret false
+				}
+				varScopeIndex = frame.loopScopeDepth
+			}
+			if (flow & BorrowFlowFallthrough) == 0
+			{
+				if flow == 0
+				{
+					ret false
 				}
 				continue
 			}
@@ -326,9 +471,15 @@ extend class Analyzer
 			{
 				start = frame.currentIndex + 1
 			}
-			if borrowStatementsMentionName(frame.stmts, start, varName)
+			mentioned, restFlow = borrowStatementsScan(frame.stmts, start, varName)
+			if mentioned
 			{
 				ret true
+			}
+			flow = (flow & (~BorrowFlowFallthrough)) | restFlow
+			if flow == 0
+			{
+				ret false
 			}
 		}
 		ret false
@@ -691,12 +842,121 @@ extend class Analyzer
 		ret nil
 	}
 
+	fn applyBorrowOwnerSource(variable:VarInfo, source:string)
+	{
+		origin:VarInfo = nil
+		if source != ""
+		{
+			origin = self.logicalDeferVariable(self.findVariable(source))
+		}
+		sources:[]string
+		if origin != nil and origin.borrowSource != ""
+		{
+			source = origin.borrowSource
+			if len(origin.borrowSources) > 0
+			{
+				sources = new([]string)
+				for owner = origin.borrowSources
+				{
+					append(sources, owner)
+				}
+			}
+		}
+		variable.borrowSource = source
+		variable.borrowSources = sources
+	}
+
+	fn borrowExpressionType(n:syntax.Node) SType
+	{
+		if n == nil
+		{
+			ret nil
+		}
+		for n.kind == syntax.N.Group and len(n.parts) == 1
+		{
+			n = n.parts[0]
+		}
+		variable = self.bindingExpressionVariable(n)
+		if variable != nil
+		{
+			ret variable.typ
+		}
+		if n.kind == syntax.N.Name
+		{
+			globalName = self.globalKey(n.text, self.curModule)
+			if n.boundGlobal != ""
+			{
+				globalName = n.boundGlobal
+			}
+			global = self.globals[globalName]
+			if global != nil
+			{
+				ret global.typ
+			}
+		}
+		if (n.kind == syntax.N.Member) and (len(n.parts) == 1)
+		{
+			baseType = self.borrowExpressionType(n.parts[0])
+			if baseType != nil
+			{
+				ret self.receiverFieldType(baseType, n.text)
+			}
+		}
+		if (n.kind == syntax.N.Index) and (len(n.parts) == 2)
+		{
+			baseType = self.borrowExpressionType(n.parts[0])
+			if baseType != nil
+			{
+				if baseType.kind == TK.List
+				{
+					ret self.storedTypeFromName(ListElementType(baseType))
+				}
+				if baseType.kind == TK.Map
+				{
+					ret self.storedTypeFromName(MapValueType(baseType))
+				}
+			}
+		}
+		if (n.kind == syntax.N.Call) or (n.kind == syntax.N.MemberCall) or (n.kind == syntax.N.CallIndirect)
+		{
+			sig = self.borrowCallSignature(n)
+			if (sig != nil) and (len(sig.results) == 1)
+			{
+				ret sig.results[0]
+			}
+		}
+		ret nil
+	}
+
+	fn borrowSourceOwnerName(value:syntax.Node) string
+	{
+		if value == nil
+		{
+			ret ""
+		}
+		for value.kind == syntax.N.Group and len(value.parts) == 1
+		{
+			value = value.parts[0]
+		}
+		name = self.bindingExpressionName(value)
+		if name != ""
+		{
+			ret name
+		}
+		root = self.coroutineLvalueSyntacticRoot(value)
+		if root != ""
+		{
+			ret root
+		}
+		ret self.borrowCallResultSourceName(value, 0)
+	}
+
 	fn borrowCallSourceName(n:syntax.Node, source:string) string
 	{
 		value = self.borrowCallSourceExpression(n, source)
 		if value != nil
 		{
-			ret self.bindingExpressionName(value)
+			ret self.borrowSourceOwnerName(value)
 		}
 		ret ""
 	}
@@ -722,12 +982,12 @@ extend class Analyzer
 		}
 		else if n.kind == syntax.N.MemberCall and len(n.parts) > 0
 		{
-			receiver = self.bindingExpressionVariable(n.parts[0])
-			if receiver != nil
+			receiverType = self.borrowExpressionType(n.parts[0])
+			if receiverType != nil
 			{
-				ret self.receiverMethodSignature(receiver.typ, n.text)
+				ret self.receiverMethodSignature(receiverType, n.text)
 			}
-			else if receiver == nil and len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
+			if len(n.parts) == 1 and n.parts[0].kind == syntax.N.Name
 			{
 				ret self.moduleCallSignature(n.parts[0].text, n.text)
 			}
@@ -766,7 +1026,7 @@ extend class Analyzer
 		value = self.borrowCallSourceExpression(n, source)
 		if value != nil
 		{
-			ret self.bindingExpressionName(value)
+			ret self.borrowSourceOwnerName(value)
 		}
 		ret ""
 	}
