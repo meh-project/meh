@@ -8,16 +8,6 @@ ARM64, and Windows on AMD64.
 
 ## Language and runtime
 
-- **Broader `borrow(self)` getters and borrow scoping:** Allow `borrow(self)`
-  methods to project/return non-`self` borrowed fields where lifetime safety
-  holds, and end a local borrow at its last use (instead of the enclosing
-  scope exit) so callers can invoke mutating receiver methods once the
-  borrowed value is no longer read.
-- **Persistent allocator tier under `--memory=arena`:** Keep lazy runtime and
-  stdlib globals (such as `runtimeEnvEnsureState`, `asm/arm64/registers.meh`,
-  and `appletools` caches) and explicit persistent allocations out of the
-  rewindable bump arena so outer-phase `mem.Rewind` / `arena.Reset()` across
-  driver or preprocessor passes cannot unmap cached global state.
 - **Self-hosting adoption (`v0.93.1`+):** Adopt `v0.93.0` language and stdlib
   features (`make([]T, len, cap)`, `strView`, `borrow(self)`, bulk raw
   intrinsics, and scoped `stdlib/mem` arenas) in hot `mehc/` paths now that
@@ -25,13 +15,6 @@ ARM64, and Windows on AMD64.
 - **Constrained 2 GB host builds:** Reduce peak live AST, typecheck, and
   lowering memory in `mehc` so cold self-hosted builds fit comfortably within
   2 GB RAM under `--memory=arc`.
-
-## Build system and packaging
-
-- **Windows `Symlink` alias arguments (`mehkfile`):** Allow binary `Symlink`
-  declarations (or an extended alias form) to specify forwarded arguments for
-  Windows `.cmd` launcher shims (e.g. `@"%~dp0ec.exe" --ecp %*`) instead of
-  only forwarding `%*`.
 
 ## Native AMD64
 

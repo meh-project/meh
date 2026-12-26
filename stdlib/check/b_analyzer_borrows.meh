@@ -119,16 +119,229 @@ fn variableBorrowsOwner(variable:VarInfo, name:string) bool
 	ret false
 }
 
+fn borrowNodeMentionsName(n:syntax.Node, name:string) bool
+{
+	if n == nil
+	{
+		ret false
+	}
+	if (n.kind == syntax.N.Name) and (n.boundGlobal == "") and (n.text == name)
+	{
+		ret true
+	}
+	if (n.kind == syntax.N.Call) and (n.text == name)
+	{
+		ret true
+	}
+	if (n.kind == syntax.N.VarDecl) and (n.text == name) and (len(n.parts) == 0)
+	{
+		ret false
+	}
+	for child = n.parts
+	{
+		if borrowNodeMentionsName(child, name)
+		{
+			ret true
+		}
+	}
+	for child = n.extra
+	{
+		if borrowNodeMentionsName(child, name)
+		{
+			ret true
+		}
+	}
+	for child = n.more
+	{
+		if borrowNodeMentionsName(child, name)
+		{
+			ret true
+		}
+	}
+	for child = n.tail
+	{
+		if borrowNodeMentionsName(child, name)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn borrowStatementOverwritesName(stmt:syntax.Node, name:string) bool, bool
+{
+	if stmt == nil
+	{
+		ret false, false
+	}
+	if (stmt.kind == syntax.N.VarDecl) and (stmt.text == name) and (len(stmt.parts) == 1)
+	{
+		ret true, borrowNodeMentionsName(stmt.parts[0], name)
+	}
+	if (stmt.kind == syntax.N.Assign) and (len(stmt.parts) == 2) and (stmt.parts[0].kind == syntax.N.Name) and (stmt.parts[0].boundGlobal == "") and (stmt.parts[0].text == name)
+	{
+		ret true, borrowNodeMentionsName(stmt.parts[1], name)
+	}
+	ret false, false
+}
+
+fn borrowStatementsMentionName(stmts:[]syntax.Node, start:int64, name:string) bool
+{
+	for k = start; k < len(stmts); k += 1
+	{
+		stmt = stmts[k]
+		if stmt.kind == syntax.N.CommentLine
+		{
+			continue
+		}
+		overwrites, rhsMentions = borrowStatementOverwritesName(stmt, name)
+		if overwrites
+		{
+			ret rhsMentions
+		}
+		if borrowNodeMentionsName(stmt, name)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn borrowArgCouldMutateTarget(t:SType, param:SType) bool
+{
+	if t == nil
+	{
+		ret false
+	}
+	if (param != nil) and (param.ownership == "borrow:")
+	{
+		// Only immutable scalar/string borrow parameters cannot mutate storage.
+		if (t.kind == TK.Int) or (t.kind == TK.UInt) or (t.kind == TK.Float) or (t.kind == TK.Bool) or (t.kind == TK.Str) or (t.kind == TK.Err) or (t.kind == TK.Nil)
+		{
+			ret false
+		}
+	}
+	ret (t.kind == TK.List) or (t.kind == TK.Map) or (t.kind == TK.Set) or (t.kind == TK.Struct) or (t.kind == TK.Interface) or (t.kind == TK.Buffer) or (t.kind == TK.Chan)
+}
+
 extend class Analyzer
 {
+	fn invalidateBorrowReturnAliases(owner:string)
+	{
+		if owner == ""
+		{
+			ret
+		}
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			for name, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if (name != owner) and (variable.borrowReturnSource == owner)
+				{
+					variable.borrowReturnSource = ""
+				}
+			}
+		}
+	}
+
+	fn pinBorrowedVariablesInNode(n:syntax.Node, maxScopeExclusive:int64)
+	{
+		if n == nil
+		{
+			ret
+		}
+		limit = maxScopeExclusive
+		if limit > len(self.scopes)
+		{
+			limit = len(self.scopes)
+		}
+		for i = 0; i < limit; i += 1
+		{
+			for varName, variable = self.scopes[i]
+			{
+				variable = self.logicalDeferVariable(variable)
+				if !variable.borrowPinned and ((variable.borrowSource != "") or (len(variable.borrowSources) > 0)) and borrowNodeMentionsName(n, varName)
+				{
+					variable.borrowPinned = true
+				}
+			}
+		}
+	}
+
+	fn borrowVariableStillLive(varName:string, variable:VarInfo, varScopeIndex:int64) bool
+	{
+		if (variable == nil) or variable.borrowPinned or variable.coroutine
+		{
+			ret true
+		}
+		// Keep lexical borrow lifetimes for owned-typed alias variables
+		// (e.g. `alias:Owner = nil; alias = owner.view()`), while expiring
+		// inferred borrow(...) / strView locals at their last use.
+		if !variable.typ.isView and !syntax.StrHasPrefix(variable.typ.ownership, "borrow(")
+		{
+			ret true
+		}
+		if len(self.borrowContinuations) == 0
+		{
+			ret true
+		}
+		for def = self.borrowDeferNodes
+		{
+			if borrowNodeMentionsName(def, varName)
+			{
+				ret true
+			}
+		}
+		for f = len(self.borrowContinuations) - 1; f >= 0; f -= 1
+		{
+			frame = self.borrowContinuations[f]
+			if frame.loopNode != nil
+			{
+				if varScopeIndex < frame.loopScopeDepth
+				{
+					for cond = frame.loopNode.extra
+					{
+						if borrowNodeMentionsName(cond, varName)
+						{
+							ret true
+						}
+					}
+					for post = frame.loopNode.more
+					{
+						if borrowNodeMentionsName(post, varName)
+						{
+							ret true
+						}
+					}
+					if borrowStatementsMentionName(frame.loopNode.tail, 0, varName)
+					{
+						ret true
+					}
+				}
+				continue
+			}
+			start = frame.currentIndex
+			if frame.enteredChild
+			{
+				start = frame.currentIndex + 1
+			}
+			if borrowStatementsMentionName(frame.stmts, start, varName)
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
 	fn hasOrdinaryBorrowOf(name:string) bool
 	{
 		for i = len(self.scopes) - 1; i >= 0; i -= 1
 		{
-			for _, variable = self.scopes[i]
+			for varName, variable = self.scopes[i]
 			{
 				variable = self.logicalDeferVariable(variable)
-				if !variable.moved and variableBorrowsOwner(variable, name)
+				if !variable.moved and variableBorrowsOwner(variable, name) and self.borrowVariableStillLive(varName, variable, i)
 				{
 					ret true
 				}
@@ -172,10 +385,10 @@ extend class Analyzer
 		}
 		for i = len(self.scopes) - 1; i >= 0; i -= 1
 		{
-			for _, variable = self.scopes[i]
+			for varName, variable = self.scopes[i]
 			{
 				variable = self.logicalDeferVariable(variable)
-				if !variable.moved and variableBorrowsOwner(variable, name)
+				if !variable.moved and variableBorrowsOwner(variable, name) and self.borrowVariableStillLive(varName, variable, i)
 				{
 					ret true
 				}

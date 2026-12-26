@@ -114,11 +114,21 @@ class Parser
 	fn lookupType(name:borrow string) borrow(self) TypeInfo
 	{
 		t, ok = self.types[name]
-		if !ok
+		if ok
 		{
-			ret nil
+			ret t
 		}
-		ret self.types[name]
+		ret nil
+	}
+
+	fn peekViaLocal() borrow(self) string
+	{
+		if self.pos >= len(self.tokens)
+		{
+			ret ""
+		}
+		tok = self.tokens[self.pos]
+		ret tok.text
 	}
 
 	fn advance()
@@ -282,11 +292,43 @@ fn main()
 
 	// After borrow scope ends, mutation is allowed again.
 	p.advance()
-	if p.peekText() != "main"
+	if p.peekText() != "main" or p.peekViaLocal() != "main"
 	{
 		eprintln("FAIL: advance after borrow scope")
 		exit(5)
 	}
+
+	// Last-use borrow scoping: binding a borrowed getter to a local and then
+	// mutating the receiver once the local is no longer read must succeed.
+	s = p.peekText()
+	if s == "main"
+	{
+		p.advance()
+	}
+	s = p.peekText()
+	if s != "ret"
+	{
+		eprintln("FAIL: last-use borrow scoping mismatch")
+		exit(23)
+	}
+	// Rewind pos to test loop-local borrow + mutation across iterations.
+	p.pos = 0
+	seen = int64(0)
+	for p.hasMore()
+	{
+		cur = p.peekText()
+		if len(cur) > 0
+		{
+			seen += len(cur)
+			p.advance()
+		}
+	}
+	if seen != (2 + 4 + 3)
+	{
+		eprintln("FAIL: loop-local borrow scoping mismatch")
+		exit(24)
+	}
+	p.pos = 1
 
 	// Read-only for-loop ARC elision over []string and []Token.
 	words = ["alpha", "beta", "gamma"]
@@ -683,6 +725,129 @@ fn main()
 }
 EOF
 expect_fail "tuple_lit_view" "$WORK/neg_tuple_lit_view.meh" "borrowed value cannot escape"
+
+cat > "$WORK/neg_mutate_after_map_lookup_return.meh" <<'EOF'
+@mod main
+class Info { v:int64 }
+class Store
+{
+	items:map[string]Info
+	fn init() { self.items = new(map[string]Info) }
+	fn bad(k:borrow string) borrow(self) Info
+	{
+		t, ok = self.items[k]
+		delete(self.items, k)
+		if ok { ret t }
+		ret nil
+	}
+}
+fn main() { s = new Store; _ = s.bad("a") }
+EOF
+expect_fail "mutate_after_map_lookup_return" "$WORK/neg_mutate_after_map_lookup_return.meh" "borrowed result must return its source parameter 'self'"
+
+cat > "$WORK/neg_helper_mutate_before_return.meh" <<'EOF'
+@mod main
+class P
+{
+	name:string
+	fn init() { self.name = "a" }
+	fn bad() borrow(self) string
+	{
+		t = self.name
+		clobber(self)
+		ret t
+	}
+}
+fn clobber(p:P) { p.name = "b" }
+fn main() { p = new P; _ = p.bad() }
+EOF
+expect_fail "helper_mutate_before_return" "$WORK/neg_helper_mutate_before_return.meh" "borrowed result must return its source parameter 'self'"
+
+cat > "$WORK/neg_loop_carried_borrow.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	for i = 0; i < 2; i += 1
+	{
+		if s == "a"
+		{
+			p.advance()
+		}
+	}
+}
+EOF
+expect_fail "loop_carried_borrow" "$WORK/neg_loop_carried_borrow.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_defer_keeps_borrow_live.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	defer println(s)
+	p.advance()
+}
+EOF
+expect_fail "defer_keeps_borrow_live" "$WORK/neg_defer_keeps_borrow_live.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_same_stmt_borrow_mutate.meh" <<'EOF'
+@mod main
+class P
+{
+	name:string
+	fn init() { self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn setName(v:borrow string) { self.name = v + "" }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	p.setName(s)
+}
+EOF
+expect_fail "same_stmt_borrow_mutate" "$WORK/neg_same_stmt_borrow_mutate.meh" "cannot mutate a value while it is borrowed"
+
+cat > "$WORK/neg_if_then_use_after_borrow.meh" <<'EOF'
+@mod main
+class P
+{
+	pos:int64
+	name:string
+	fn init() { self.pos = 0; self.name = "a" }
+	fn getName() borrow(self) string { ret self.name }
+	fn advance() { self.pos += 1 }
+}
+fn main()
+{
+	p = new P
+	s = p.getName()
+	if s == "a"
+	{
+		p.advance()
+	}
+	println(s)
+}
+EOF
+expect_fail "if_then_use_after_borrow" "$WORK/neg_if_then_use_after_borrow.meh" "cannot mutate a value while it is borrowed"
 
 # 4. darwin/x86_64 ARC & Arena (run under Rosetta if available)
 "$MEHC" build -T darwin/x86_64 --static-runtime --static-stdlib --stdlib "$STDLIB" "$WORK/test_ok.meh" -o "$WORK/bin_arc_amd64"
