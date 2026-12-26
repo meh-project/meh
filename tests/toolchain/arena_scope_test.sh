@@ -185,4 +185,104 @@ if arch -x86_64 "$tmp/arena_amd64" >"$tmp/amd64.out" 2>/dev/null; then
 	fi
 fi
 
+# Coroutine bookkeeping (frame-node freelists, worker pools, channels, scheduler
+# tables) must survive mem.Rewind() and subsequent bump-arena overwrites.
+cat >"$tmp/test_arena_coro.meh" <<'EOF'
+@mod main
+@inc mem
+@inc strings
+
+fn deepTrim(d:int64, s:string) string
+{
+	if d <= 0
+	{
+		ret strings.Trim(s)
+	}
+	ret deepTrim(d - 1, s)
+}
+
+fn coroArenaWorker(ch:chan[string])
+{
+	for round = 0; round < 3; round += 1
+	{
+		m = mem.Mark()
+		chunks = new([][]byte)
+		for i = 0; i < 60; i += 1
+		{
+			b = bytes(100000)
+			b[0] = byte(i)
+			append(chunks, b)
+		}
+		_ = deepTrim(8, "  hello  ")
+		mem.Rewind(m)
+		dirty = bytes(65536)
+		for i = 0; i < len(dirty); i += 1
+		{
+			dirty[i] = byte(0xAA)
+		}
+		res = deepTrim(8, "  world  ")
+		if res != "world"
+		{
+			println("FAIL: deepTrim after rewind returned " + res)
+			exit(1)
+		}
+	}
+	ch <- "coro-ok"
+}
+
+fn main()
+{
+	mOuter = mem.Mark()
+	ch = new(chan[string], 1)
+	h = co coroArenaWorker(ch)
+	wait(h)
+	msg = <-ch
+	if msg != "coro-ok"
+	{
+		println("FAIL: unexpected channel msg " + msg)
+		exit(1)
+	}
+	mem.Rewind(mOuter)
+	dirty = bytes(65536)
+	for i = 0; i < len(dirty); i += 1
+	{
+		dirty[i] = byte(0x55)
+	}
+	ch2 = new(chan[string], 1)
+	h2 = co coroArenaWorker(ch2)
+	wait(h2)
+	msg2 = <-ch2
+	if msg2 != "coro-ok"
+	{
+		println("FAIL: unexpected second channel msg " + msg2)
+		exit(1)
+	}
+	println("CORO OK active=" + mem.Active().str())
+}
+EOF
+
+"$compiler" build "$tmp/test_arena_coro.meh" --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_coro_arm64"
+out=$("$tmp/arena_coro_arm64")
+if [ "$out" != "CORO OK active=true" ]; then
+	echo "FAIL: arm64 arena coro output: $out" >&2
+	exit 1
+fi
+
+"$compiler" build "$tmp/test_arena_coro.meh" --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arc_coro_arm64"
+out=$(MEH_LEAK=1 "$tmp/arc_coro_arm64")
+if [ "$out" != "CORO OK active=false" ]; then
+	echo "FAIL: arm64 arc coro output: $out" >&2
+	exit 1
+fi
+
+"$compiler" build "$tmp/test_arena_coro.meh" -T darwin/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_coro_amd64"
+"$compiler" build "$tmp/test_arena_coro.meh" -T windows/x86_64 --memory=arena --static-runtime --static-stdlib --stdlib "$stdlib" -o "$tmp/arena_coro_win.exe"
+if arch -x86_64 "$tmp/arena_coro_amd64" >"$tmp/amd64_coro.out" 2>/dev/null; then
+	out=$(cat "$tmp/amd64_coro.out")
+	if [ "$out" != "CORO OK active=true" ]; then
+		echo "FAIL: darwin/x86_64 arena coro output: $out" >&2
+		exit 1
+	fi
+fi
+
 echo "PASS: arena_scope_test.sh"
