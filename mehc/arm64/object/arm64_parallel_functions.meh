@@ -639,6 +639,7 @@ fn arm64LowerSourceJob(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, ob
 	{
 		arm64FreezeType(t, frozen)
 	}
+	seenTypeMaps = new(map[uint64]bool)
 	for _, scope = s.blockScopes
 	{
 		if scope == nil
@@ -646,9 +647,14 @@ fn arm64LowerSourceJob(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, ob
 			continue
 		}
 		arm64FreezeAddr(rawAddr(scope), frozen)
-		for _, t = scope.types
+		typeMapAddr = rawAddr(scope.types)
+		if !seenTypeMaps[typeMapAddr]
 		{
-			arm64FreezeType(t, frozen)
+			seenTypeMaps[typeMapAddr] = true
+			for _, t = scope.types
+			{
+				arm64FreezeType(t, frozen)
+			}
 		}
 	}
 	for _, scope = s.mapLoops
@@ -658,9 +664,14 @@ fn arm64LowerSourceJob(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, ob
 			continue
 		}
 		arm64FreezeAddr(rawAddr(scope), frozen)
-		for _, t = scope.types
+		typeMapAddr = rawAddr(scope.types)
+		if !seenTypeMaps[typeMapAddr]
 		{
-			arm64FreezeType(t, frozen)
+			seenTypeMaps[typeMapAddr] = true
+			for _, t = scope.types
+			{
+				arm64FreezeType(t, frozen)
+			}
 		}
 	}
 	for _, summary = s.preparedFunctions
@@ -670,9 +681,14 @@ fn arm64LowerSourceJob(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, ob
 			continue
 		}
 		arm64FreezeAddr(rawAddr(summary), frozen)
-		for _, t = summary.localTypes
+		typeMapAddr = rawAddr(summary.localTypes)
+		if !seenTypeMaps[typeMapAddr]
 		{
-			arm64FreezeType(t, frozen)
+			seenTypeMaps[typeMapAddr] = true
+			for _, t = summary.localTypes
+			{
+				arm64FreezeType(t, frozen)
+			}
 		}
 	}
 	for _, fnNode = s.functions
@@ -962,10 +978,35 @@ fn arm64CloneWorkerState(s:Arm64State) Arm64State
 	ret w
 }
 
-fn arm64LowerWorkerBucket(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, objects:NativeSourceObjects, sourceOrder:[]string, bySource:map[string][]string, ordinaryCalls:map[string]bool, expandableLeaves:map[string]bool, baseLabel:int64, labelStride:int64, bucket:[]int64, results:[]Arm64SourceJobResult)
+fn arm64SourceWorkWeight(names:[]string, functions:map[string]syntax.Node) int64
 {
-	for jobIndex = bucket
+	weight = int64(0)
+	for name = names
 	{
+		fnNode = functions[name]
+		if fnNode != nil
+		{
+			weight += len(fnNode.tail) + 1
+		}
+	}
+	ret weight
+}
+
+fn arm64LowerWorkerQueue(w:Arm64State, baseUsesCoroutines:bool, o:BuildOptions, objects:NativeSourceObjects, sourceOrder:[]string, bySource:map[string][]string, ordinaryCalls:map[string]bool, expandableLeaves:map[string]bool, baseLabel:int64, labelStride:int64, dispatchOrder:[]int64, counterAddr:uint64, results:[]Arm64SourceJobResult)
+{
+	total = len(dispatchOrder)
+	for true
+	{
+		idx = int64(0)
+		unsafe
+		{
+			idx = rawAtomicAdd64(counterAddr, 1) - 1
+		}
+		if idx >= total
+		{
+			ret
+		}
+		jobIndex = dispatchOrder[idx]
 		src = sourceOrder[jobIndex]
 		firstLabel = baseLabel + ((jobIndex + 1) * labelStride)
 		results[jobIndex] = arm64LowerSourceJob(w, baseUsesCoroutines, o, objects, src, bySource[src], ordinaryCalls, expandableLeaves, firstLabel)
@@ -978,66 +1019,63 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 	_ = arm64RemoveNoopCalls(new Arm64Code, s)
 	_, _ = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
 	jobCount = len(sourceOrder)
-	// Assign larger source files first in snake order across worker buckets for
-	// balanced load while merging in deterministic sourceOrder.
-	dispatchOrder = new([]int64)
+	// Dispatch heavier source files first from a shared atomic queue so
+	// large files start immediately and workers stay saturated through the tail.
+	weights = make([]int64, jobCount)
+	dispatchOrder = make([]int64, jobCount)
 	for i = 0; i < jobCount; i += 1
 	{
-		append(dispatchOrder, i)
+		dispatchOrder[i] = i
+		weights[i] = arm64SourceWorkWeight(bySource[sourceOrder[i]], s.functions)
 	}
 	for i = 1; i < jobCount; i += 1
 	{
 		key = dispatchOrder[i]
-		keyLen = len(bySource[sourceOrder[key]])
+		keyWeight = weights[key]
 		j = i - 1
-		for j >= 0 and len(bySource[sourceOrder[dispatchOrder[j]]]) < keyLen
+		for j >= 0 and weights[dispatchOrder[j]] < keyWeight
 		{
 			dispatchOrder[j + 1] = dispatchOrder[j]
 			j -= 1
 		}
 		dispatchOrder[j + 1] = key
 	}
-	buckets = new([][]int64)
-	for w = 0; w < workers; w += 1
-	{
-		append(buckets, new([]int64))
-	}
-	for idx = 0; idx < jobCount; idx += 1
-	{
-		round = idx / workers
-		slot = idx % workers
-		if (round % 2) == 1
-		{
-			slot = (workers - 1) - slot
-		}
-		append(buckets[slot], dispatchOrder[idx])
-	}
 	baseLabel = s.nextLabel
 	labelStride = int64(1000000000)
 	baseUsesCoroutines = s.usesCoroutines
-	results = new([]Arm64SourceJobResult)
-	for i = 0; i < jobCount; i += 1
-	{
-		append(results, nil)
-	}
-	// Temporarily mark shared read-only metadata immortal across the parallel
-	// lowering wave so worker retains/releases avoid cross-core atomic bouncing.
+	results = make([]Arm64SourceJobResult, jobCount)
+	// Temporarily mark shared read-only metadata immortal across parallel
+	// lowering so worker retains/releases avoid cross-core atomic bouncing.
 	frozen = arm64FreezeSharedMetadata(s)
-	handles = new([]int64)
-	for w = 0; w < workers; w += 1
+	counterAddr = uint64(0)
+	unsafe
 	{
-		if len(buckets[w]) == 0
-		{
-			continue
-		}
-		h = co arm64LowerWorkerBucket(arm64CloneWorkerState(s), baseUsesCoroutines, o, objects, sourceOrder, bySource, ordinaryCalls, expandableLeaves, baseLabel, labelStride, buckets[w], results)
+		counterAddr = rawAlloc(8)
+		rawStore64(counterAddr, 0, 0)
+	}
+	activeWorkers = workers
+	if activeWorkers > jobCount
+	{
+		activeWorkers = jobCount
+	}
+	handles = make([]int64, 0, activeWorkers)
+	for w = 0; w < activeWorkers; w += 1
+	{
+		h = co arm64LowerWorkerQueue(arm64CloneWorkerState(s), baseUsesCoroutines, o, objects, sourceOrder, bySource, ordinaryCalls, expandableLeaves, baseLabel, labelStride, dispatchOrder, counterAddr, results)
 		append(handles, h)
 	}
 	for h = handles
 	{
 		wait(h)
 	}
+	unsafe
+	{
+		rawFree(counterAddr)
+	}
 	checkInterruptSignal()
+	totalItems = len(s.primaryItems)
+	totalSymbols = len(s.primarySymbols)
+	totalDataSections = len(s.dataSections)
 	for i = 0; i < jobCount; i += 1
 	{
 		res = results[i]
@@ -1054,6 +1092,39 @@ fn arm64LowerFunctionsParallel(s:Arm64State, o:BuildOptions, objects:NativeSourc
 			s.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
 			ret exitCode
 		}
+		if res != nil
+		{
+			totalItems += len(res.primaryItems)
+			totalSymbols += len(res.primarySymbols)
+			totalDataSections += len(res.dataSections)
+		}
+	}
+	if totalItems > cap(s.primaryItems)
+	{
+		grownItems = make([]arm64obj.Item, 0, totalItems)
+		for item = s.primaryItems
+		{
+			append(grownItems, item)
+		}
+		s.primaryItems = grownItems
+	}
+	if totalSymbols > cap(s.primarySymbols)
+	{
+		grownSymbols = make([]macho.Symbol, 0, totalSymbols)
+		for sym = s.primarySymbols
+		{
+			append(grownSymbols, sym)
+		}
+		s.primarySymbols = grownSymbols
+	}
+	if totalDataSections > cap(s.dataSections)
+	{
+		grownSections = make([]arm64obj.OutputSection, 0, totalDataSections)
+		for sec = s.dataSections
+		{
+			append(grownSections, sec)
+		}
+		s.dataSections = grownSections
 	}
 	callbackKeys = new(map[string]bool)
 	for known = s.collectionCallbacks
