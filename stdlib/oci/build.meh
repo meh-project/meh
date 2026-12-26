@@ -1,0 +1,404 @@
+@mod oci
+@inc archive/tar
+@inc compress/gzip
+@inc os
+@inc sort
+@inc strings
+@inc tls
+
+// CopyEntry describes an additional host file, directory, or symlink to copy
+// into an application layer.
+class CopyEntry
+{
+	src:string
+	dst:string
+	hasMode:bool
+	mode:int64
+
+	fn init(src:string, dst:string)
+	{
+		self.src = src
+		self.dst = dst
+		self.hasMode = false
+		self.mode = 0
+	}
+}
+
+// TargetBinary pairs a compiled executable on disk with its target platform.
+class TargetBinary
+{
+	os:string
+	arch:string
+	path:string
+
+	fn init(arch:string, path:string)
+	{
+		self.os = "linux"
+		self.arch = arch
+		self.path = path
+	}
+}
+
+// ImageSpec configures an OCI Image Layout assembled by BuildImage.
+class ImageSpec
+{
+	refName:string
+	binName:string
+	workdir:string
+	user:string
+	caRoots:bool
+	caRootsFile:string
+	entrypoint:[]string
+	cmd:[]string
+	env:[]string
+	ports:[]string
+	labels:map[string]string
+	files:[]CopyEntry
+	tarOptions:tar.WriteOptions
+
+	fn init()
+	{
+		self.refName = ""
+		self.binName = ""
+		self.workdir = "/app"
+		self.user = ""
+		self.caRoots = false
+		self.caRootsFile = ""
+		self.entrypoint = new([]string)
+		self.cmd = new([]string)
+		self.env = new([]string)
+		self.ports = new([]string)
+		self.labels = new(map[string]string)
+		self.files = new([]CopyEntry)
+		self.tarOptions = nil
+	}
+}
+
+// BuildLayerWithOptions packages entries as a gzip-compressed OCI layer using
+// opts (defaulting to tar.DefaultWriteOptions() when opts is nil).
+fn BuildLayerWithOptions(entries:[]tar.Entry, createdBy:string, opts:tar.WriteOptions) LayerBlob, error
+{
+	writeOpts = opts
+	if writeOpts == nil
+	{
+		writeOpts = tar.DefaultWriteOptions()
+	}
+	tarBytes, te = tar.WriteTarWithOptions(entries, writeOpts)
+	if te != nil
+	{
+		ret nil, te
+	}
+	diffID = Sha256Digest(tarBytes)
+	gzBytes = gzip.Gzip(tarBytes)
+	digest = Sha256Digest(gzBytes)
+	ret new LayerBlob(digest, diffID, gzBytes, createdBy), nil
+}
+
+// BuildLayer packages entries as a deterministic gzip-compressed OCI layer.
+fn BuildLayer(entries:[]tar.Entry, createdBy:string) LayerBlob, error
+{
+	ret BuildLayerWithOptions(entries, createdBy, tar.DefaultWriteOptions())
+}
+
+// BuildCARootsLayer creates a dedicated layer containing PEM root certificates
+// at /etc/ssl/certs/ca-certificates.crt and symlink /etc/ssl/cert.pem.
+fn BuildCARootsLayer(customPath:string) LayerBlob, error
+{
+	bundleBytes = strbytes(tls.RootBundle)
+	sourceDesc = "oci: bundled Meh tls.RootBundle CA certificates"
+	if customPath != ""
+	{
+		data, e = os.ReadfileBytes(customPath)
+		if e != nil
+		{
+			ret nil, error("oci: failed to read CA roots file: " + e.str())
+		}
+		bundleBytes = data
+		sourceDesc = "oci: custom CA certificates from " + os.Base(customPath)
+	}
+	entries = new([]tar.Entry)
+	append(entries, tar.FileEntry("/etc/ssl/certs/ca-certificates.crt", bundleBytes, 0o644))
+	append(entries, tar.SymlinkEntry("/etc/ssl/cert.pem", "certs/ca-certificates.crt"))
+	ret BuildLayer(entries, sourceDesc)
+}
+
+fn collectCopyEntries(src:string, dst:string, hasMode:bool, forcedMode:int64, out:[]tar.Entry) error
+{
+	info, e = os.Lstat(src)
+	if e != nil
+	{
+		ret error("oci: copy source not found: " + src)
+	}
+	if info.IsSymlink()
+	{
+		target, le = os.Readlink(src)
+		if le != nil
+		{
+			ret le
+		}
+		append(out, tar.SymlinkEntry(dst, target))
+		ret nil
+	}
+	if info.IsDir()
+	{
+		dirMode:int64 = 0o755
+		if hasMode
+		{
+			dirMode = forcedMode
+		}
+		append(out, tar.DirEntry(dst, dirMode))
+		names, re = os.Readdir(src)
+		if re != nil
+		{
+			ret re
+		}
+		sort.Sort[string](names)
+		for name = names
+		{
+			childSrc = os.PathJoin(src, name)
+			childDst = tar.CleanPath(dst) + "/" + name
+			ce = collectCopyEntries(childSrc, childDst, hasMode, forcedMode, out)
+			if ce != nil
+			{
+				ret ce
+			}
+		}
+		ret nil
+	}
+	data, re = os.ReadfileBytes(src)
+	if re != nil
+	{
+		ret re
+	}
+	mode = info.Mode & 0o777
+	if mode == 0
+	{
+		mode = 0o644
+	}
+	if hasMode
+	{
+		mode = forcedMode
+	}
+	append(out, tar.FileEntry(dst, data, mode))
+	ret nil
+}
+
+// BuildAppLayerWithOptions creates an application layer containing the binary
+// (mode 0755) and any additional CopyEntry items using opts.
+fn BuildAppLayerWithOptions(binaryPath:string, binDest:string, copies:[]CopyEntry, opts:tar.WriteOptions) LayerBlob, error
+{
+	binData, e = os.ReadfileBytes(binaryPath)
+	if e != nil
+	{
+		ret nil, e
+	}
+	entries = new([]tar.Entry)
+	append(entries, tar.FileEntry(binDest, binData, 0o755))
+	for cp = copies
+	{
+		ce = collectCopyEntries(cp.src, cp.dst, cp.hasMode, cp.mode, entries)
+		if ce != nil
+		{
+			ret nil, ce
+		}
+	}
+	ret BuildLayerWithOptions(entries, "oci: app binary " + binDest, opts)
+}
+
+// BuildAppLayer creates the application layer containing the binary (mode 0755)
+// and any additional CopyEntry items.
+fn BuildAppLayer(binaryPath:string, binDest:string, copies:[]CopyEntry) LayerBlob, error
+{
+	ret BuildAppLayerWithOptions(binaryPath, binDest, copies, tar.DefaultWriteOptions())
+}
+
+fn resolveBinDest(s:ImageSpec, targetPath:string) string
+{
+	binName = os.Base(s.binName)
+	if (binName == "") or (binName == ".") or (binName == "..") or (binName == "/")
+	{
+		binName = os.Base(targetPath)
+		if (binName == "") or (binName == ".") or (binName == "..") or (binName == "/")
+		{
+			binName = "app"
+		}
+	}
+	wd = s.workdir
+	if wd == ""
+	{
+		wd = "/app"
+	}
+	if !strings.HasPrefix(wd, "/")
+	{
+		wd = "/" + wd
+	}
+	wd = strings.TrimRight(wd)
+	if strings.HasSuffix(wd, "/") and (len(wd) > 1)
+	{
+		wd = strings.Substring(wd, 0, len(wd) - 1)
+	}
+	if wd == "/"
+	{
+		ret "/" + binName
+	}
+	ret wd + "/" + binName
+}
+
+// BuildImage assembles a single-arch or multi-arch OCI Image Layout from s and
+// its target binaries.
+fn BuildImage(s:ImageSpec, targets:[]TargetBinary) ImageArchive, error
+{
+	if s == nil
+	{
+		ret nil, error("oci: image spec is nil")
+	}
+	if len(targets) == 0
+	{
+		ret nil, error("oci: at least one target binary is required")
+	}
+	img = new ImageArchive(s.refName)
+
+	caLayer:LayerBlob = nil
+	if s.caRoots
+	{
+		layer, ce = BuildCARootsLayer(s.caRootsFile)
+		if ce != nil
+		{
+			ret nil, ce
+		}
+		caLayer = layer
+		img.addBlob(caLayer.digest, caLayer.data)
+	}
+
+	manifestDescs = new([]Descriptor)
+	for target = targets
+	{
+		targetOS = target.os
+		if targetOS == ""
+		{
+			targetOS = "linux"
+		}
+		binDest = resolveBinDest(s, target.path)
+		appLayer, ae = BuildAppLayerWithOptions(target.path, binDest, s.files, s.tarOptions)
+		if ae != nil
+		{
+			ret nil, ae
+		}
+		img.addBlob(appLayer.digest, appLayer.data)
+
+		layers = new([]LayerBlob)
+		layerDescs = new([]Descriptor)
+		if caLayer != nil
+		{
+			append(layers, caLayer)
+			append(layerDescs, caLayer.descriptor())
+		}
+		append(layers, appLayer)
+		append(layerDescs, appLayer.descriptor())
+
+		ep = s.entrypoint
+		if len(ep) == 0
+		{
+			ep = new([]string)
+			append(ep, binDest)
+		}
+
+		cfgBytes = BuildConfigJsonForOS(targetOS, target.arch, ep, s.cmd, s.env, s.ports, s.workdir, s.user, s.labels, layers)
+		cfgDigest = Sha256Digest(cfgBytes)
+		img.addBlob(cfgDigest, cfgBytes)
+		cfgDesc = new Descriptor(MediaTypeImageConfig, cfgDigest, len(cfgBytes))
+
+		manifestBytes = BuildManifestJson(cfgDesc, layerDescs)
+		manifestDigest = Sha256Digest(manifestBytes)
+		img.addBlob(manifestDigest, manifestBytes)
+
+		mDesc = new Descriptor(MediaTypeImageManifest, manifestDigest, len(manifestBytes))
+		mDesc.platform = new Platform(targetOS, target.arch)
+		append(manifestDescs, mDesc)
+	}
+
+	if len(manifestDescs) == 1
+	{
+		if s.refName != ""
+		{
+			manifestDescs[0].annotations[AnnotationRefName] = s.refName
+		}
+		img.indexJson = BuildIndexJson(manifestDescs)
+	}
+	else
+	{
+		multiIndexBytes = BuildIndexJson(manifestDescs)
+		multiIndexDigest = Sha256Digest(multiIndexBytes)
+		img.addBlob(multiIndexDigest, multiIndexBytes)
+
+		rootDesc = new Descriptor(MediaTypeImageIndex, multiIndexDigest, len(multiIndexBytes))
+		if s.refName != ""
+		{
+			rootDesc.annotations[AnnotationRefName] = s.refName
+		}
+		topList = new([]Descriptor)
+		append(topList, rootDesc)
+		img.indexJson = BuildIndexJson(topList)
+	}
+
+	ret img, nil
+}
+
+// WriteTar writes the OCI Image Layout as a single deterministic .tar archive.
+fn WriteTar(img:ImageArchive, path:string) error
+{
+	dir = os.Dir(path)
+	if (dir != "") and (dir != ".")
+	{
+		e = os.Mkdirall(dir, 0o755)
+		if e != nil
+		{
+			ret e
+		}
+	}
+	entries = new([]tar.Entry)
+	append(entries, tar.FileEntry("oci-layout", img.layoutJson, 0o644))
+	append(entries, tar.FileEntry("index.json", img.indexJson, 0o644))
+	hexKeys = new([]string)
+	for h, _ = img.blobs
+	{
+		append(hexKeys, h)
+	}
+	sort.Sort[string](hexKeys)
+	for h = hexKeys
+	{
+		append(entries, tar.FileEntry("blobs/sha256/" + h, img.blobs[h], 0o644))
+	}
+	prepared = tar.PrepareEntries(entries)
+	ret tar.WriteTarFile(path, prepared)
+}
+
+// WriteDir writes the OCI Image Layout as a directory tree at dir.
+fn WriteDir(img:ImageArchive, dir:string) error
+{
+	blobDir = os.PathJoin(os.PathJoin(dir, "blobs"), "sha256")
+	e = os.Mkdirall(blobDir, 0o755)
+	if e != nil
+	{
+		ret e
+	}
+	e = os.Writefile(os.PathJoin(dir, "oci-layout"), str(img.layoutJson, 0, len(img.layoutJson)))
+	if e != nil
+	{
+		ret e
+	}
+	e = os.Writefile(os.PathJoin(dir, "index.json"), str(img.indexJson, 0, len(img.indexJson)))
+	if e != nil
+	{
+		ret e
+	}
+	for h, data = img.blobs
+	{
+		e = os.Writefile(os.PathJoin(blobDir, h), str(data, 0, len(data)))
+		if e != nil
+		{
+			ret e
+		}
+	}
+	ret nil
+}

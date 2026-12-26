@@ -1,0 +1,195 @@
+@mod registry
+@inc crypto
+@inc http
+@inc json
+@inc oci
+@inc sort
+@inc strings
+@inc time
+
+fn pad2(n:int64) string
+{
+	if n < 10
+	{
+		ret format("0{}", n)
+	}
+	ret format("{}", n)
+}
+
+fn pad4(n:int64) string
+{
+	if n < 10
+	{
+		ret format("000{}", n)
+	}
+	if n < 100
+	{
+		ret format("00{}", n)
+	}
+	if n < 1000
+	{
+		ret format("0{}", n)
+	}
+	ret format("{}", n)
+}
+
+// FormatAmzDate formats a Unix epoch (UTC) into AWS SigV4 (amzDate, dateStamp).
+fn FormatAmzDate(epoch:int64) string, string
+{
+	c = time.ComponentsUTC(epoch)
+	dateStamp = pad4(c[0]) + pad2(c[1]) + pad2(c[2])
+	amzDate = dateStamp + "T" + pad2(c[3]) + pad2(c[4]) + pad2(c[5]) + "Z"
+	ret amzDate, dateStamp
+}
+
+// SignAWSV4 computes AWS Signature Version 4 headers for a request.
+// Returns the Authorization header value and the signed header map.
+fn SignAWSV4(
+	method:string,
+	host:string,
+	canonicalURI:string,
+	canonicalQuery:string,
+	extraHeaders:map[string]string,
+	payload:[]byte,
+	accessKey:string,
+	secretKey:string,
+	sessionToken:string,
+	region:string,
+	service:string,
+	amzDate:string,
+	dateStamp:string
+) string, map[string]string
+{
+	payloadHash = oci.HexEncode(crypto.SHA256(payload))
+	hdrs = new(map[string]string)
+	for k, v = extraHeaders
+	{
+		hdrs[strings.ToLower(strings.Trim(k))] = strings.Trim(v)
+	}
+	hdrs["host"] = host
+	hdrs["x-amz-date"] = amzDate
+	if sessionToken != ""
+	{
+		hdrs["x-amz-security-token"] = sessionToken
+	}
+
+	keys = new([]string)
+	for k, _ = hdrs
+	{
+		append(keys, k)
+	}
+	sort.Sort[string](keys)
+
+	canonicalHeaders = ""
+	signedHeaders = ""
+	for i = 0; i < len(keys); i += 1
+	{
+		k = keys[i]
+		canonicalHeaders += k + ":" + hdrs[k] + "\n"
+		if i > 0
+		{
+			signedHeaders += ";"
+		}
+		signedHeaders += k
+	}
+
+	canonicalRequest = method + "\n" +
+		canonicalURI + "\n" +
+		canonicalQuery + "\n" +
+		canonicalHeaders + "\n" +
+		signedHeaders + "\n" +
+		payloadHash
+
+	credentialScope = dateStamp + "/" + region + "/" + service + "/aws4_request"
+	reqHash = oci.HexEncode(crypto.SHA256(strbytes(canonicalRequest)))
+	stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + credentialScope + "\n" + reqHash
+
+	kDate = crypto.HMACSHA256(strbytes("AWS4" + secretKey), strbytes(dateStamp))
+	kRegion = crypto.HMACSHA256(kDate, strbytes(region))
+	kService = crypto.HMACSHA256(kRegion, strbytes(service))
+	kSigning = crypto.HMACSHA256(kService, strbytes("aws4_request"))
+	sig = oci.HexEncode(crypto.HMACSHA256(kSigning, strbytes(stringToSign)))
+
+	authHeader = "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + credentialScope +
+		", SignedHeaders=" + signedHeaders + ", Signature=" + sig
+
+	outHeaders = new(map[string]string)
+	for k, v = hdrs
+	{
+		outHeaders[k] = v
+	}
+	outHeaders["authorization"] = authHeader
+	ret authHeader, outHeaders
+}
+
+// FetchECRBasicAuth calls AWS ECR GetAuthorizationToken using pure-Meh SigV4
+// and returns (username, password) for Basic auth against the ECR registry.
+fn FetchECRBasicAuth(region:string, accessKey:string, secretKey:string, sessionToken:string) string, string, error
+{
+	if region == ""
+	{
+		ret "", "", error("registry: AWS ECR requires a region (inferred from registry host or AWS_REGION)")
+	}
+	if (accessKey == "") or (secretKey == "")
+	{
+		ret "", "", error("registry: AWS ECR requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
+	}
+	host = "api.ecr." + region + ".amazonaws.com"
+	bodyStr = "{}"
+	bodyBytes = strbytes(bodyStr)
+	amzDate, dateStamp = FormatAmzDate(now())
+
+	extra = new(map[string]string)
+	extra["content-type"] = "application/x-amz-json-1.1"
+	extra["x-amz-target"] = "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken"
+
+	authHeader, _ = SignAWSV4("POST", host, "/", "", extra, bodyBytes, accessKey, secretKey, sessionToken, region, "ecr", amzDate, dateStamp)
+
+	req = new http.Request
+	req.method = "POST"
+	req.url = "https://" + host + "/"
+	req.body = bodyStr
+	req.SetHeader("Host", host)
+	req.SetHeader("Content-Type", "application/x-amz-json-1.1")
+	req.SetHeader("X-Amz-Target", "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken")
+	req.SetHeader("X-Amz-Date", amzDate)
+	req.SetHeader("Authorization", authHeader)
+	if sessionToken != ""
+	{
+		req.SetHeader("X-Amz-Security-Token", sessionToken)
+	}
+
+	resp, e = http.Do(req)
+	if e != nil
+	{
+		ret "", "", error("registry: AWS ECR GetAuthorizationToken request failed: " + e.str())
+	}
+	if (resp.status < 200) or (resp.status >= 300)
+	{
+		ret "", "", error(format("registry: AWS ECR GetAuthorizationToken failed (HTTP {})", resp.status))
+	}
+
+	parsed, pe = json.Parse(resp.body)
+	if pe != nil
+	{
+		ret "", "", error("registry: invalid ECR auth JSON response: " + pe.str())
+	}
+	authData = parsed.Get("authorizationData")
+	if (authData == nil) or !authData.IsArray() or (authData.Len() == 0)
+	{
+		ret "", "", error("registry: ECR response missing authorizationData")
+	}
+	tokenB64 = authData.At(0).Get("authorizationToken").Str()
+	decoded, de = crypto.Base64Decode(tokenB64)
+	if de != nil
+	{
+		ret "", "", error("registry: failed to decode ECR authorizationToken")
+	}
+	pair = str(decoded, 0, len(decoded))
+	user, pass, ok = strings.Cut(pair, ":")
+	if !ok
+	{
+		ret "", "", error("registry: malformed ECR authorizationToken")
+	}
+	ret user, pass, nil
+}

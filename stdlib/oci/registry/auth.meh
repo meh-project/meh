@@ -1,0 +1,494 @@
+@mod registry
+@inc crypto
+@inc formats/ini
+@inc http
+@inc json
+@inc os
+@inc strings
+
+// PushEvent reports one progress step during Push to an optional callback.
+// phase is one of "start", "checking", "uploading", "skipped", "pushing",
+// "complete", "error", or "done".
+class PushEvent
+{
+	phase:string
+	label:string
+	size:int64
+	totalItems:int64
+	totalBytes:int64
+	doneItems:int64
+	doneBytes:int64
+	err:error
+
+	fn init(phase:string, label:string, size:int64)
+	{
+		self.phase = phase
+		self.label = label
+		self.size = size
+		self.totalItems = 0
+		self.totalBytes = 0
+		self.doneItems = 0
+		self.doneBytes = 0
+		self.err = nil
+	}
+}
+
+// PushOptions configures registry authentication, transport, and progress.
+class PushOptions
+{
+	provider:string
+	region:string
+	username:string
+	password:string
+	passwordEnv:string
+	credentialsFile:string
+	insecureHTTP:bool
+	onProgress:fn (PushEvent);
+
+	fn init()
+	{
+		self.provider = "auto"
+		self.region = ""
+		self.username = ""
+		self.password = ""
+		self.passwordEnv = ""
+		self.credentialsFile = ""
+		self.insecureHTTP = false
+		self.onProgress = nil
+	}
+}
+
+// BearerChallenge holds parsed WWW-Authenticate: Bearer parameters.
+class BearerChallenge
+{
+	realm:string
+	service:string
+	scope:string
+
+	fn init()
+	{
+		self.realm = ""
+		self.service = ""
+		self.scope = ""
+	}
+}
+
+// Authenticator resolves credentials and handles OCI v2 Basic/Bearer auth.
+class Authenticator
+{
+	username:string
+	password:string
+	bearerToken:string
+
+	fn init()
+	{
+		self.username = ""
+		self.password = ""
+		self.bearerToken = ""
+	}
+
+	fn basicHeader() string
+	{
+		if (self.username == "") and (self.password == "")
+		{
+			ret ""
+		}
+		ret "Basic " + crypto.Base64Encode(strbytes(self.username + ":" + self.password))
+	}
+
+	fn authHeader() string
+	{
+		if self.bearerToken != ""
+		{
+			ret "Bearer " + self.bearerToken
+		}
+		ret self.basicHeader()
+	}
+}
+
+fn envOrEmpty(name:string) string
+{
+	val, ok = os.Getenv(name)
+	if ok
+	{
+		ret val
+	}
+	ret ""
+}
+
+// ParseBearerChallenge parses a WWW-Authenticate: Bearer header value.
+fn ParseBearerChallenge(header:string) BearerChallenge, bool
+{
+	s = strings.Trim(header)
+	if len(s) < 7
+	{
+		ret nil, false
+	}
+	prefix = strings.ToLower(strings.Substring(s, 0, 7))
+	if prefix != "bearer "
+	{
+		ret nil, false
+	}
+	rest = strings.Trim(strings.Substring(s, 7, len(s) - 7))
+	ch = new BearerChallenge
+	pos:int64 = 0
+	bs = strbytes(rest)
+	for pos < len(bs)
+	{
+		for (pos < len(bs)) and ((bs[pos] == 32) or (bs[pos] == 44))
+		{
+			pos += 1
+		}
+		if pos >= len(bs)
+		{
+			break
+		}
+		kStart = pos
+		for (pos < len(bs)) and (bs[pos] != 61)
+		{
+			pos += 1
+		}
+		if pos >= len(bs)
+		{
+			break
+		}
+		key = strings.ToLower(strings.Trim(str(bs, kStart, pos - kStart)))
+		pos += 1
+		val = ""
+		if (pos < len(bs)) and (bs[pos] == 34)
+		{
+			pos += 1
+			vStart = pos
+			for (pos < len(bs)) and (bs[pos] != 34)
+			{
+				pos += 1
+			}
+			val = str(bs, vStart, pos - vStart)
+			if (pos < len(bs)) and (bs[pos] == 34)
+			{
+				pos += 1
+			}
+		}
+		else
+		{
+			vStart = pos
+			for (pos < len(bs)) and (bs[pos] != 44)
+			{
+				pos += 1
+			}
+			val = strings.Trim(str(bs, vStart, pos - vStart))
+		}
+		if key == "realm"
+		{
+			ch.realm = val
+		}
+		else if key == "service"
+		{
+			ch.service = val
+		}
+		else if key == "scope"
+		{
+			ch.scope = val
+		}
+	}
+	if ch.realm == ""
+	{
+		ret nil, false
+	}
+	ret ch, true
+}
+
+fn loadCredsFromINI(path:string, host:string) string, string
+{
+	if (path == "") or !os.Exists(path)
+	{
+		ret "", ""
+	}
+	cfg, e = ini.Load(path)
+	if e != nil
+	{
+		ret "", ""
+	}
+	sec = "registry." + strings.ToLower(host)
+	u = cfg.GetString(sec, "username", "")
+	p = cfg.GetString(sec, "password", "")
+	if (u == "") and (p == "")
+	{
+		u = cfg.GetString(strings.ToLower(host), "username", "")
+		p = cfg.GetString(strings.ToLower(host), "password", "")
+	}
+	ret u, p
+}
+
+// ResolveAuth prepares an Authenticator for ref according to provider rules.
+fn ResolveAuth(ref:ImageRef, opts:PushOptions) Authenticator, error
+{
+	if opts == nil
+	{
+		opts = new PushOptions
+	}
+	auth = new Authenticator
+	user = opts.username
+	pass = opts.password
+
+	if (pass == "") and (opts.passwordEnv != "")
+	{
+		pass = envOrEmpty(opts.passwordEnv)
+	}
+	if (user == "") and (pass == "") and (opts.credentialsFile != "")
+	{
+		u, p = loadCredsFromINI(opts.credentialsFile, ref.host)
+		user = u
+		pass = p
+	}
+
+	if ref.provider == "aws"
+	{
+		region = ref.region
+		if region == ""
+		{
+			region = envOrEmpty("AWS_REGION")
+		}
+		if region == ""
+		{
+			region = envOrEmpty("AWS_DEFAULT_REGION")
+		}
+		ak = envOrEmpty("AWS_ACCESS_KEY_ID")
+		sk = envOrEmpty("AWS_SECRET_ACCESS_KEY")
+		st = envOrEmpty("AWS_SESSION_TOKEN")
+		if (user != "") and (pass != "")
+		{
+			auth.username = user
+			auth.password = pass
+			ret auth, nil
+		}
+		ecrUser, ecrPass, ee = FetchECRBasicAuth(region, ak, sk, st)
+		if ee != nil
+		{
+			ret nil, ee
+		}
+		auth.username = ecrUser
+		auth.password = ecrPass
+		ret auth, nil
+	}
+
+	if ref.provider == "gcp"
+	{
+		if (user == "") and (pass == "")
+		{
+			tok = envOrEmpty("GOOGLE_OAUTH_ACCESS_TOKEN")
+			if tok != ""
+			{
+				user = "oauth2accesstoken"
+				pass = tok
+			}
+			else
+			{
+				saJson = envOrEmpty("GCP_SA_KEY")
+				if saJson == ""
+				{
+					saPath = envOrEmpty("GOOGLE_APPLICATION_CREDENTIALS")
+					if saPath != ""
+					{
+						txt, re = os.Readfile(saPath)
+						if re != nil
+						{
+							ret nil, error("registry: failed to read GOOGLE_APPLICATION_CREDENTIALS")
+						}
+						saJson = txt
+					}
+				}
+				if saJson != ""
+				{
+					user = "_json_key"
+					pass = saJson
+				}
+			}
+		}
+		auth.username = user
+		auth.password = pass
+		ret auth, nil
+	}
+
+	if ref.provider == "scaleway"
+	{
+		if user == ""
+		{
+			user = "nologin"
+		}
+		if pass == ""
+		{
+			pass = envOrEmpty("SCW_SECRET_KEY")
+		}
+		auth.username = user
+		auth.password = pass
+		ret auth, nil
+	}
+
+	if ref.provider == "dockerhub"
+	{
+		if user == ""
+		{
+			user = envOrEmpty("DOCKER_USERNAME")
+		}
+		if pass == ""
+		{
+			pass = envOrEmpty("DOCKER_PASSWORD")
+		}
+		auth.username = user
+		auth.password = pass
+		ret auth, nil
+	}
+
+	auth.username = user
+	auth.password = pass
+	ret auth, nil
+}
+
+fn urlQueryEncode(s:string) string
+{
+	hex = strbytes("0123456789ABCDEF")
+	bs = strbytes(s)
+	out = new([]byte)
+	for i = 0; i < len(bs); i += 1
+	{
+		b = bs[i]
+		isSafe = ((b >= 65) and (b <= 90)) or ((b >= 97) and (b <= 122)) or ((b >= 48) and (b <= 57)) or (b == 45) or (b == 95) or (b == 46) or (b == 126)
+		if isSafe
+		{
+			append(out, b)
+		}
+		else
+		{
+			append(out, byte(37))
+			append(out, hex[(int(b) >> 4) & 0xF])
+			append(out, hex[int(b) & 0xF])
+		}
+	}
+	ret str(out, 0, len(out))
+}
+
+fn base64URLDecode(text:string) []byte, error
+{
+	s = strings.Replace(text, "-", "+")
+	s = strings.Replace(s, "_", "/")
+	rem = len(s) % 4
+	if rem == 2
+	{
+		s += "=="
+	}
+	else if rem == 3
+	{
+		s += "="
+	}
+	else if rem == 1
+	{
+		ret bytes(0), error("registry: invalid base64url length")
+	}
+	ret crypto.Base64Decode(s)
+}
+
+// jwtAccessCount reports the number of repository grants in a JWT bearer token.
+fn jwtAccessCount(tok:string) int64, bool
+{
+	dot1 = strings.IndexOf(tok, ".")
+	if dot1 <= 0
+	{
+		ret 0, false
+	}
+	rest = strings.Substring(tok, dot1 + 1, (len(tok) - dot1) - 1)
+	dot2 = strings.IndexOf(rest, ".")
+	if dot2 <= 0
+	{
+		ret 0, false
+	}
+	payload = strings.Substring(rest, 0, dot2)
+	raw, de = base64URLDecode(payload)
+	if de != nil
+	{
+		ret 0, false
+	}
+	v, je = json.Parse(str(raw, 0, len(raw)))
+	if je != nil
+	{
+		ret 0, false
+	}
+	acc = v.Get("access")
+	if (acc == nil) or !acc.IsArray()
+	{
+		ret 0, false
+	}
+	ret acc.Len(), true
+}
+
+// ExchangeBearerToken fetches an OAuth2/OCI Bearer token from ch.realm.
+// Requires https:// unless allowInsecureHTTP is explicitly enabled.
+fn ExchangeBearerToken(auth:Authenticator, ch:BearerChallenge, allowInsecureHTTP:bool) error
+{
+	realmLower = strings.ToLower(strings.Trim(ch.realm))
+	if !strings.HasPrefix(realmLower, "https://")
+	{
+		if !allowInsecureHTTP or !strings.HasPrefix(realmLower, "http://")
+		{
+			ret error("registry: refusing to send credentials to non-HTTPS bearer realm: " + ch.realm)
+		}
+	}
+	u = ch.realm
+	sep = "?"
+	if strings.Contains(u, "?")
+	{
+		sep = "&"
+	}
+	if ch.service != ""
+	{
+		u += sep + "service=" + urlQueryEncode(ch.service)
+		sep = "&"
+	}
+	if ch.scope != ""
+	{
+		u += sep + "scope=" + urlQueryEncode(ch.scope)
+	}
+	req = new http.Request
+	req.method = "GET"
+	req.url = u
+	basic = auth.basicHeader()
+	if basic != ""
+	{
+		req.SetHeader("Authorization", basic)
+	}
+	resp, e = http.Do(req)
+	if e != nil
+	{
+		ret error("registry: bearer token request failed: " + e.str())
+	}
+	if (resp.status < 200) or (resp.status >= 300)
+	{
+		msg = format("registry: bearer token exchange failed (HTTP {})", resp.status)
+		if (resp.status == 401) or (resp.status == 403) or (resp.status == 404)
+		{
+			msg += " (check registry credentials and permissions)"
+		}
+		ret error(msg)
+	}
+	parsed, pe = json.Parse(resp.body)
+	if pe != nil
+	{
+		ret error("registry: invalid bearer token JSON response")
+	}
+	tok = parsed.Get("token").Str()
+	if tok == ""
+	{
+		tok = parsed.Get("access_token").Str()
+	}
+	if tok == ""
+	{
+		ret error("registry: bearer token response contained no token")
+	}
+	auth.bearerToken = tok
+	grants, hasAccessClaim = jwtAccessCount(tok)
+	if hasAccessClaim and (grants == 0)
+	{
+		ret error("registry: bearer token grants no repository access; check credentials, permissions, and namespace")
+	}
+	ret nil
+}

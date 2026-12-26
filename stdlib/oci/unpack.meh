@@ -1,0 +1,451 @@
+@mod oci
+@inc archive/tar
+@inc os
+@inc sort
+@inc strings
+
+fn removeTree(path:string) error
+{
+	info, e = os.Lstat(path)
+	if e != nil
+	{
+		ret nil
+	}
+	// Never follow symlinks: remove symlink itself without touching its target.
+	if info.IsDir()
+	{
+		names, re = os.Readdir(path)
+		if re == nil
+		{
+			for name = names
+			{
+				_ = removeTree(os.PathJoin(path, name))
+			}
+		}
+		ret os.RemoveDir(path)
+	}
+	ret os.Remove(path)
+}
+
+fn safeRelPath(raw:string) string, bool
+{
+	if len(raw) > 4096
+	{
+		ret "", false
+	}
+	bs = strbytes(raw)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == 0
+		{
+			ret "", false
+		}
+	}
+	clean = tar.CleanPath(raw)
+	if clean == ""
+	{
+		ret "", true
+	}
+	for part = strings.Split(clean, "/")
+	{
+		if part == ".."
+		{
+			ret "", false
+		}
+	}
+	ret clean, true
+}
+
+// safeSymlinkTarget ensures linkname is relative, contains no NULs, and
+// stays within the extraction root when resolved from the symlink's parent dir.
+fn safeSymlinkTarget(relPath:string, linkname:string) bool
+{
+	if (linkname == "") or (len(linkname) > 4096) or strings.HasPrefix(linkname, "/")
+	{
+		ret false
+	}
+	bs = strbytes(linkname)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == 0
+		{
+			ret false
+		}
+	}
+	depth:int64 = 0
+	parentDir = os.Dir(relPath)
+	if (parentDir != ".") and (parentDir != "")
+	{
+		for p = strings.Split(tar.CleanPath(parentDir), "/")
+		{
+			if (p != "") and (p != ".")
+			{
+				depth += 1
+			}
+		}
+	}
+	for part = strings.Split(strings.Replace(linkname, "\\", "/"), "/")
+	{
+		if (part == "") or (part == ".")
+		{
+			continue
+		}
+		if part == ".."
+		{
+			depth -= 1
+			if depth < 0
+			{
+				ret false
+			}
+		}
+		else
+		{
+			depth += 1
+		}
+	}
+	ret true
+}
+
+// ensureNoSymlinkParent verifies that no existing ancestor directory under dest
+// for relPath is a symbolic link, preventing writes or deletes outside dest.
+fn ensureNoSymlinkParent(dest:string, relPath:string) error
+{
+	parts = strings.Split(relPath, "/")
+	cur = dest
+	for i = 0; i < (len(parts) - 1); i += 1
+	{
+		part = parts[i]
+		if (part == "") or (part == ".")
+		{
+			continue
+		}
+		cur = os.PathJoin(cur, part)
+		info, e = os.Lstat(cur)
+		if (e == nil) and info.IsSymlink()
+		{
+			ret error("oci: refuses to traverse symlink path component: " + relPath)
+		}
+	}
+	ret nil
+}
+
+// Unpack extracts either the raw OCI layout (rawMode == true) or the
+// reconstructed rootfs for the selected architecture into dest.
+fn Unpack(img:LoadedImage, dest:string, arch:string, rawMode:bool) error
+{
+	if rawMode
+	{
+		blobDir = os.PathJoin(os.PathJoin(dest, "blobs"), "sha256")
+		e = os.Mkdirall(blobDir, 0o755)
+		if e != nil
+		{
+			ret e
+		}
+		e = os.Writefile(os.PathJoin(dest, "oci-layout"), str(img.layoutJson, 0, len(img.layoutJson)))
+		if e != nil
+		{
+			ret e
+		}
+		e = os.Writefile(os.PathJoin(dest, "index.json"), str(img.indexJson, 0, len(img.indexJson)))
+		if e != nil
+		{
+			ret e
+		}
+		hexKeys = new([]string)
+		for h, _ = img.blobs
+		{
+			append(hexKeys, h)
+		}
+		sort.Sort[string](hexKeys)
+		for h = hexKeys
+		{
+			if !isValidSha256Hex(h)
+			{
+				ret error("oci: invalid blob digest key: " + h)
+			}
+			data = img.blobs[h]
+			e = os.Writefile(os.PathJoin(blobDir, h), str(data, 0, len(data)))
+			if e != nil
+			{
+				ret e
+			}
+		}
+		ret nil
+	}
+
+	selected:LoadedManifest = nil
+	if arch == ""
+	{
+		if len(img.manifests) == 1
+		{
+			selected = img.manifests[0]
+		}
+		else
+		{
+			ret error("oci: multi-arch image requires an architecture (e.g. amd64 or arm64)")
+		}
+	}
+	else
+	{
+		want = strings.ToLower(strings.Trim(arch))
+		for m = img.manifests
+		{
+			if m.arch == want
+			{
+				selected = m
+				break
+			}
+		}
+		if selected == nil
+		{
+			ret error("oci: architecture not found in image: " + arch)
+		}
+	}
+
+	me = os.Mkdirall(dest, 0o755)
+	if me != nil
+	{
+		ret me
+	}
+
+	dirModes = new(map[string]int64)
+	for layer = selected.layers
+	{
+		bData, ok = img.getBlob(layer.digest)
+		if !ok
+		{
+			ret error("oci: missing layer blob: " + layer.digest)
+		}
+		entries, ee = decodeLayerEntries(bData, layer.mediaType)
+		if ee != nil
+		{
+			ret ee
+		}
+
+		// Pass 1: apply all OCI whiteouts first so opaque whiteouts only
+		// remove entries from lower layers, never entries in the same layer.
+		for item = entries
+		{
+			rel, safe = safeRelPath(item.name)
+			if !safe
+			{
+				ret error("oci: unsafe archive path rejected: " + item.name)
+			}
+			if rel == ""
+			{
+				continue
+			}
+			base = os.Base(rel)
+			if !strings.HasPrefix(base, ".wh.")
+			{
+				continue
+			}
+			pe = ensureNoSymlinkParent(dest, rel)
+			if pe != nil
+			{
+				ret pe
+			}
+			parentRel = os.Dir(rel)
+			if base == ".wh..wh..opq"
+			{
+				targetDir = dest
+				if (parentRel != ".") and (parentRel != "")
+				{
+					targetDir = os.PathJoin(dest, parentRel)
+				}
+				tInfo, te = os.Lstat(targetDir)
+				if (te == nil) and tInfo.IsDir()
+				{
+					children, re = os.Readdir(targetDir)
+					if re == nil
+					{
+						for child = children
+						{
+							_ = removeTree(os.PathJoin(targetDir, child))
+						}
+					}
+				}
+				continue
+			}
+			victim = strings.DropPrefix(base, ".wh.")
+			if (victim == "") or (victim == ".") or (victim == "..") or strings.Contains(victim, "/") or strings.Contains(victim, "\\")
+			{
+				ret error("oci: unsafe whiteout entry rejected: " + item.name)
+			}
+			victimPath = os.PathJoin(dest, victim)
+			if (parentRel != ".") and (parentRel != "")
+			{
+				victimPath = os.PathJoin(os.PathJoin(dest, parentRel), victim)
+			}
+			_ = removeTree(victimPath)
+		}
+
+		// Pass 2: create directories and regular files, deferring links.
+		pendingLinks = new([]tar.Entry)
+		pendingHardlinks = new([]tar.Entry)
+		for item = entries
+		{
+			rel, safe = safeRelPath(item.name)
+			if !safe
+			{
+				ret error("oci: unsafe archive path rejected: " + item.name)
+			}
+			if (rel == "") or strings.HasPrefix(os.Base(rel), ".wh.")
+			{
+				continue
+			}
+			pe = ensureNoSymlinkParent(dest, rel)
+			if pe != nil
+			{
+				ret pe
+			}
+
+			fullPath = os.PathJoin(dest, rel)
+			if item.isDir()
+			{
+				existingDirInfo, ede = os.Lstat(fullPath)
+				if (ede == nil) and existingDirInfo.IsSymlink()
+				{
+					_ = os.Remove(fullPath)
+				}
+				de = os.Mkdirall(fullPath, 0o755)
+				if de != nil
+				{
+					ret de
+				}
+				dm = item.mode & 0o777
+				if dm != 0
+				{
+					dirModes[rel] = dm
+				}
+			}
+			else if item.isFile()
+			{
+				mke = os.Mkdirall(os.Dir(fullPath), 0o755)
+				if mke != nil
+				{
+					ret mke
+				}
+				existingInfo, ee2 = os.Lstat(fullPath)
+				if (ee2 == nil) and existingInfo.IsSymlink()
+				{
+					_ = os.Remove(fullPath)
+				}
+				we = os.Writefile(fullPath, str(item.data, 0, len(item.data)))
+				if we != nil
+				{
+					ret we
+				}
+				mode = item.mode & 0o777
+				if mode == 0
+				{
+					mode = 0o644
+				}
+				_ = os.Chmod(fullPath, mode)
+			}
+			else if item.isHardlink()
+			{
+				targetRel, tSafe = safeRelPath(item.linkname)
+				if !tSafe or (targetRel == "")
+				{
+					ret error("oci: unsafe hardlink target rejected: " + item.name + " => " + item.linkname)
+				}
+				hl = new tar.Entry
+				hl.name = rel
+				hl.linkname = targetRel
+				hl.kind = 3
+				append(pendingHardlinks, hl)
+			}
+			else if item.isSymlink()
+			{
+				if !safeSymlinkTarget(rel, item.linkname)
+				{
+					ret error("oci: unsafe symlink target rejected: " + item.name + " -> " + item.linkname)
+				}
+				linkCopy = tar.SymlinkEntry(rel, item.linkname)
+				append(pendingLinks, linkCopy)
+			}
+		}
+
+		// Pass 3: create deferred hardlinks and symlinks.
+		for hl = pendingHardlinks
+		{
+			pe = ensureNoSymlinkParent(dest, hl.name)
+			if pe != nil
+			{
+				ret pe
+			}
+			tpe = ensureNoSymlinkParent(dest, hl.linkname)
+			if tpe != nil
+			{
+				ret tpe
+			}
+			fullPath = os.PathJoin(dest, hl.name)
+			targetFull = os.PathJoin(dest, hl.linkname)
+			tInfo, tie = os.Lstat(targetFull)
+			if (tie != nil) or tInfo.IsSymlink() or tInfo.IsDir()
+			{
+				ret error("oci: invalid hardlink target: " + hl.linkname)
+			}
+			mke = os.Mkdirall(os.Dir(fullPath), 0o755)
+			if mke != nil
+			{
+				ret mke
+			}
+			_, le = os.Lstat(fullPath)
+			if le == nil
+			{
+				_ = removeTree(fullPath)
+			}
+			he = os.Link(targetFull, fullPath)
+			if he != nil
+			{
+				ret he
+			}
+		}
+		for link = pendingLinks
+		{
+			pe = ensureNoSymlinkParent(dest, link.name)
+			if pe != nil
+			{
+				ret pe
+			}
+			fullPath = os.PathJoin(dest, link.name)
+			mke = os.Mkdirall(os.Dir(fullPath), 0o755)
+			if mke != nil
+			{
+				ret mke
+			}
+			_, le = os.Lstat(fullPath)
+			if le == nil
+			{
+				_ = removeTree(fullPath)
+			}
+			se = os.Symlink(link.linkname, fullPath)
+			if se != nil
+			{
+				ret se
+			}
+		}
+	}
+
+	// Apply recorded directory permissions bottom-up so read-only dirs (e.g. 0555)
+	// do not block creating children during extraction.
+	dirList = new([]string)
+	for relDir, _ = dirModes
+	{
+		append(dirList, relDir)
+	}
+	sort.Sort[string](dirList)
+	for i = len(dirList) - 1; i >= 0; i -= 1
+	{
+		relDir = dirList[i]
+		fullDir = os.PathJoin(dest, relDir)
+		dInfo, de = os.Lstat(fullDir)
+		if (de == nil) and dInfo.IsDir()
+		{
+			_ = os.Chmod(fullDir, dirModes[relDir])
+		}
+	}
+	ret nil
+}

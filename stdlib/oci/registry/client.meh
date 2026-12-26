@@ -1,0 +1,462 @@
+@mod registry
+@inc http
+@inc oci
+@inc strings
+
+// PushResult summarises a completed OCI registry push.
+class PushResult
+{
+	reference:string
+	digest:string
+	blobsUploaded:int64
+	blobsSkipped:int64
+	manifestsPushed:int64
+
+	fn init(reference:string)
+	{
+		self.reference = reference
+		self.digest = ""
+		self.blobsUploaded = 0
+		self.blobsSkipped = 0
+		self.manifestsPushed = 0
+	}
+}
+
+fn getHeaderCI(resp:http.Response, name:string) string
+{
+	want = strings.ToLower(name)
+	for h = resp.headerList
+	{
+		if strings.ToLower(h.name) == want
+		{
+			ret h.value
+		}
+	}
+	for k, v = resp.headers
+	{
+		if strings.ToLower(k) == want
+		{
+			ret v
+		}
+	}
+	ret ""
+}
+
+fn baseURL(ref:ImageRef, insecureHTTP:bool) string
+{
+	scheme = "https"
+	if insecureHTTP
+	{
+		scheme = "http"
+	}
+	ret scheme + "://" + ref.host
+}
+
+fn resolveLocation(base:string, loc:string) string
+{
+	locLower = strings.ToLower(loc)
+	if strings.HasPrefix(locLower, "http://") or strings.HasPrefix(locLower, "https://")
+	{
+		ret loc
+	}
+	if strings.HasPrefix(loc, "/")
+	{
+		ret base + loc
+	}
+	ret base + "/" + loc
+}
+
+fn urlHost(u:string) string
+{
+	rest = strings.ToLower(strings.Trim(u))
+	if strings.HasPrefix(rest, "https://")
+	{
+		rest = strings.DropPrefix(rest, "https://")
+	}
+	else if strings.HasPrefix(rest, "http://")
+	{
+		rest = strings.DropPrefix(rest, "http://")
+	}
+	else
+	{
+		ret ""
+	}
+	slash = strings.IndexOf(rest, "/")
+	if slash >= 0
+	{
+		rest = strings.Substring(rest, 0, slash)
+	}
+	q = strings.IndexOf(rest, "?")
+	if q >= 0
+	{
+		rest = strings.Substring(rest, 0, q)
+	}
+	ret rest
+}
+
+fn doAuthed(method:string, url:string, contentType:string, body:[]byte, auth:Authenticator, insecureHTTP:bool) http.Response, error
+{
+	exchanged = false
+	for attempt = 0; attempt < 2; attempt += 1
+	{
+		req = new http.Request
+		req.method = method
+		req.url = url
+		if len(body) > 0
+		{
+			req.body = str(body, 0, len(body))
+		}
+		else if (method == "POST") or (method == "PUT")
+		{
+			req.SetHeader("Content-Length", "0")
+		}
+		if contentType != ""
+		{
+			req.SetHeader("Content-Type", contentType)
+		}
+		if auth != nil
+		{
+			ah = auth.authHeader()
+			if ah != ""
+			{
+				req.SetHeader("Authorization", ah)
+			}
+		}
+		resp, e = http.Do(req)
+		if e != nil
+		{
+			ret nil, e
+		}
+		needAuth = (resp.status == 401) or ((resp.status == 403) and (auth != nil) and (auth.bearerToken != ""))
+		if needAuth and (attempt == 0) and (auth != nil)
+		{
+			wwwAuth = getHeaderCI(resp, "WWW-Authenticate")
+			ch, ok = ParseBearerChallenge(wwwAuth)
+			if ok
+			{
+				te = ExchangeBearerToken(auth, ch, insecureHTTP)
+				if te != nil
+				{
+					ret nil, te
+				}
+				exchanged = true
+				continue
+			}
+			if resp.status == 403
+			{
+				auth.bearerToken = ""
+				exchanged = true
+				continue
+			}
+		}
+		if exchanged and ((resp.status == 401) or (resp.status == 403))
+		{
+			ret nil, error(format("registry: bearer token was rejected (HTTP {}); check credentials and repository permissions", resp.status))
+		}
+		ret resp, nil
+	}
+	ret nil, error("registry: authentication failed after retry")
+}
+
+fn blobExists(base:string, repo:string, digest:string, auth:Authenticator, insecureHTTP:bool) bool, error
+{
+	u = base + "/v2/" + repo + "/blobs/" + digest
+	resp, e = doAuthed("HEAD", u, "", bytes(0), auth, insecureHTTP)
+	if e != nil
+	{
+		ret false, e
+	}
+	if resp.status == 200
+	{
+		ret true, nil
+	}
+	if resp.status == 404
+	{
+		ret false, nil
+	}
+	ret false, error(format("registry: HEAD blob {} failed (HTTP {})", digest, resp.status))
+}
+
+fn uploadBlob(base:string, refHost:string, repo:string, digest:string, data:[]byte, auth:Authenticator, insecureHTTP:bool) error
+{
+	startURL = base + "/v2/" + repo + "/blobs/uploads/"
+	resp, e = doAuthed("POST", startURL, "", bytes(0), auth, insecureHTTP)
+	if e != nil
+	{
+		ret error("registry: initiate blob upload failed: " + e.str())
+	}
+	if resp.status != 202
+	{
+		ret error(format("registry: initiate blob upload returned HTTP {}", resp.status))
+	}
+	loc = getHeaderCI(resp, "Location")
+	if loc == ""
+	{
+		ret error("registry: blob upload initiation response missing Location header")
+	}
+	uploadURL = resolveLocation(base, loc)
+	if !insecureHTTP and !strings.HasPrefix(strings.ToLower(uploadURL), "https://")
+	{
+		ret error("registry: refusing non-HTTPS blob upload Location: " + uploadURL)
+	}
+	sep = "?"
+	if strings.Contains(uploadURL, "?")
+	{
+		sep = "&"
+	}
+	putURL = uploadURL + sep + "digest=" + urlQueryEncode(digest)
+	// Only forward registry Authorization when Location stays on refHost;
+	// third-party storage (S3/GCS pre-signed URLs) must not receive registry tokens.
+	putAuth:Authenticator = nil
+	if urlHost(uploadURL) == strings.ToLower(refHost)
+	{
+		putAuth = auth
+	}
+	putResp, pe = doAuthed("PUT", putURL, "application/octet-stream", data, putAuth, insecureHTTP)
+	if pe != nil
+	{
+		ret error("registry: blob upload PUT failed: " + pe.str())
+	}
+	if (putResp.status == 201) or (putResp.status == 200)
+	{
+		ret nil
+	}
+	ret error(format("registry: blob upload PUT {} failed (HTTP {})", digest, putResp.status))
+}
+
+fn pushManifest(base:string, repo:string, reference:string, mediaType:string, data:[]byte, auth:Authenticator, insecureHTTP:bool) string, error
+{
+	u = base + "/v2/" + repo + "/manifests/" + reference
+	resp, e = doAuthed("PUT", u, mediaType, data, auth, insecureHTTP)
+	if e != nil
+	{
+		ret "", error("registry: manifest PUT failed: " + e.str())
+	}
+	if (resp.status != 201) and (resp.status != 200)
+	{
+		ret "", error(format("registry: manifest PUT {} failed (HTTP {}): {}", reference, resp.status, resp.body))
+	}
+	d = getHeaderCI(resp, "Docker-Content-Digest")
+	if d == ""
+	{
+		d = oci.Sha256Digest(data)
+	}
+	ret d, nil
+}
+
+fn shortDigestLabel(kind:string, digest:string) string
+{
+	hex = oci.DigestHex(digest)
+	if len(hex) > 12
+	{
+		hex = strings.Substring(hex, 0, 12)
+	}
+	ret kind + " " + hex
+}
+
+fn emitPushEvent(opts:PushOptions, phase:string, label:string, size:int64, totalItems:int64, totalBytes:int64, doneItems:int64, doneBytes:int64, err:error)
+{
+	if (opts == nil) or (opts.onProgress == nil)
+	{
+		ret
+	}
+	ev = new PushEvent(phase, label, size)
+	ev.totalItems = totalItems
+	ev.totalBytes = totalBytes
+	ev.doneItems = doneItems
+	ev.doneBytes = doneBytes
+	ev.err = err
+	opts.onProgress(ev)
+}
+
+// Push uploads all missing blobs, platform manifests, and (if multi-arch) the
+// OCI Image Index to the target registry using OCI Distribution Spec v1.1.
+fn Push(img:oci.LoadedImage, ref:ImageRef, opts:PushOptions) PushResult, error
+{
+	if opts == nil
+	{
+		opts = new PushOptions
+	}
+	auth, ae = ResolveAuth(ref, opts)
+	if ae != nil
+	{
+		ret nil, ae
+	}
+	base = baseURL(ref, opts.insecureHTTP)
+	res = new PushResult(ref.fullName())
+
+	seenBlobs = new(map[string]int64)
+	totalItems:int64 = 0
+	totalBytes:int64 = 0
+	for m = img.manifests
+	{
+		_, hasCfg = seenBlobs[m.configDigest]
+		if !hasCfg
+		{
+			seenBlobs[m.configDigest] = len(m.configBytes)
+			totalItems += 1
+			totalBytes += len(m.configBytes)
+		}
+		for layer = m.layers
+		{
+			_, hasLayer = seenBlobs[layer.digest]
+			if !hasLayer
+			{
+				bSize = layer.size
+				bData, ok = img.getBlob(layer.digest)
+				if ok
+				{
+					bSize = len(bData)
+				}
+				seenBlobs[layer.digest] = bSize
+				totalItems += 1
+				totalBytes += bSize
+			}
+		}
+		totalItems += 1
+		totalBytes += len(m.manifestBytes)
+	}
+	if img.isMultiArch
+	{
+		totalItems += 1
+		totalBytes += len(img.rootBytes)
+	}
+
+	doneItems:int64 = 0
+	doneBytes:int64 = 0
+	emitPushEvent(opts, "start", ref.fullName(), 0, totalItems, totalBytes, doneItems, doneBytes, nil)
+
+	pushedBlobs = new(map[string]bool)
+	for m = img.manifests
+	{
+		// Upload config blob.
+		_, doneCfg = pushedBlobs[m.configDigest]
+		if !doneCfg
+		{
+			cfgSize = len(m.configBytes)
+			label = shortDigestLabel("config", m.configDigest)
+			emitPushEvent(opts, "checking", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			exists, he = blobExists(base, ref.repository, m.configDigest, auth, opts.insecureHTTP)
+			if he != nil
+			{
+				emitPushEvent(opts, "error", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, he)
+				ret nil, he
+			}
+			if exists
+			{
+				res.blobsSkipped += 1
+				doneItems += 1
+				doneBytes += cfgSize
+				emitPushEvent(opts, "skipped", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			}
+			else
+			{
+				emitPushEvent(opts, "uploading", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+				ue = uploadBlob(base, ref.host, ref.repository, m.configDigest, m.configBytes, auth, opts.insecureHTTP)
+				if ue != nil
+				{
+					emitPushEvent(opts, "error", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, ue)
+					ret nil, ue
+				}
+				res.blobsUploaded += 1
+				doneItems += 1
+				doneBytes += cfgSize
+				emitPushEvent(opts, "complete", label, cfgSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			}
+			pushedBlobs[m.configDigest] = true
+		}
+
+		// Upload layer blobs.
+		for layer = m.layers
+		{
+			_, doneLayer = pushedBlobs[layer.digest]
+			if doneLayer
+			{
+				continue
+			}
+			bData, ok = img.getBlob(layer.digest)
+			if !ok
+			{
+				err = error("registry: missing layer blob in archive: " + layer.digest)
+				emitPushEvent(opts, "error", shortDigestLabel("layer", layer.digest), 0, totalItems, totalBytes, doneItems, doneBytes, err)
+				ret nil, err
+			}
+			layerSize = len(bData)
+			label = shortDigestLabel("layer", layer.digest)
+			emitPushEvent(opts, "checking", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			exists, he = blobExists(base, ref.repository, layer.digest, auth, opts.insecureHTTP)
+			if he != nil
+			{
+				emitPushEvent(opts, "error", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, he)
+				ret nil, he
+			}
+			if exists
+			{
+				res.blobsSkipped += 1
+				doneItems += 1
+				doneBytes += layerSize
+				emitPushEvent(opts, "skipped", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			}
+			else
+			{
+				emitPushEvent(opts, "uploading", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+				ue = uploadBlob(base, ref.host, ref.repository, layer.digest, bData, auth, opts.insecureHTTP)
+				if ue != nil
+				{
+					emitPushEvent(opts, "error", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, ue)
+					ret nil, ue
+				}
+				res.blobsUploaded += 1
+				doneItems += 1
+				doneBytes += layerSize
+				emitPushEvent(opts, "complete", label, layerSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+			}
+			pushedBlobs[layer.digest] = true
+		}
+
+		// Push platform manifest by digest (multi-arch) or by tag (single-arch).
+		mRef = ref.reference()
+		mLabel = "manifest " + m.os + "/" + m.arch
+		if img.isMultiArch
+		{
+			mRef = m.digest
+		}
+		mSize = len(m.manifestBytes)
+		emitPushEvent(opts, "pushing", mLabel, mSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+		d, me = pushManifest(base, ref.repository, mRef, m.mediaType, m.manifestBytes, auth, opts.insecureHTTP)
+		if me != nil
+		{
+			emitPushEvent(opts, "error", mLabel, mSize, totalItems, totalBytes, doneItems, doneBytes, me)
+			ret nil, me
+		}
+		res.manifestsPushed += 1
+		doneItems += 1
+		doneBytes += mSize
+		emitPushEvent(opts, "complete", mLabel, mSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+		if !img.isMultiArch
+		{
+			res.digest = d
+		}
+	}
+
+	if img.isMultiArch
+	{
+		idxLabel = "index " + ref.reference()
+		idxSize = len(img.rootBytes)
+		emitPushEvent(opts, "pushing", idxLabel, idxSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+		d, ie = pushManifest(base, ref.repository, ref.reference(), img.rootMediaType, img.rootBytes, auth, opts.insecureHTTP)
+		if ie != nil
+		{
+			emitPushEvent(opts, "error", idxLabel, idxSize, totalItems, totalBytes, doneItems, doneBytes, ie)
+			ret nil, ie
+		}
+		res.manifestsPushed += 1
+		doneItems += 1
+		doneBytes += idxSize
+		emitPushEvent(opts, "complete", idxLabel, idxSize, totalItems, totalBytes, doneItems, doneBytes, nil)
+		res.digest = d
+	}
+
+	emitPushEvent(opts, "done", ref.fullName(), 0, totalItems, totalBytes, doneItems, doneBytes, nil)
+	ret res, nil
+}

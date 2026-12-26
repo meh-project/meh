@@ -1,0 +1,710 @@
+@mod oci
+@inc archive/tar
+@inc compress/gzip
+@inc crypto
+@inc json
+@inc os
+@inc strings
+
+const maxLayerBytes:int64 = 268435456
+
+// LoadedLayer holds metadata for one layer descriptor inside a manifest.
+class LoadedLayer
+{
+	mediaType:string
+	digest:string
+	diffID:string
+	size:int64
+
+	fn init(mediaType:string, digest:string, size:int64)
+	{
+		self.mediaType = mediaType
+		self.digest = digest
+		self.diffID = ""
+		self.size = size
+	}
+}
+
+// LoadedManifest holds one parsed platform manifest and its image config.
+class LoadedManifest
+{
+	os:string
+	arch:string
+	mediaType:string
+	digest:string
+	manifestBytes:[]byte
+	configDigest:string
+	configMediaType:string
+	configBytes:[]byte
+	entrypoint:[]string
+	cmd:[]string
+	env:[]string
+	workdir:string
+	user:string
+	ports:[]string
+	labels:map[string]string
+	layers:[]LoadedLayer
+
+	fn init()
+	{
+		self.os = "linux"
+		self.arch = ""
+		self.mediaType = MediaTypeImageManifest
+		self.digest = ""
+		self.manifestBytes = bytes(0)
+		self.configDigest = ""
+		self.configMediaType = MediaTypeImageConfig
+		self.configBytes = bytes(0)
+		self.entrypoint = new([]string)
+		self.cmd = new([]string)
+		self.env = new([]string)
+		self.workdir = ""
+		self.user = ""
+		self.ports = new([]string)
+		self.labels = new(map[string]string)
+		self.layers = new([]LoadedLayer)
+	}
+}
+
+// LoadedImage is a parsed OCI Image Layout loaded from a .tar archive or directory.
+class LoadedImage
+{
+	refName:string
+	layoutVersion:string
+	isMultiArch:bool
+	rootMediaType:string
+	rootDigest:string
+	rootBytes:[]byte
+	indexJson:[]byte
+	layoutJson:[]byte
+	manifests:[]LoadedManifest
+	blobs:map[string][]byte
+
+	fn init()
+	{
+		self.refName = ""
+		self.layoutVersion = ""
+		self.isMultiArch = false
+		self.rootMediaType = ""
+		self.rootDigest = ""
+		self.rootBytes = bytes(0)
+		self.indexJson = bytes(0)
+		self.layoutJson = bytes(0)
+		self.manifests = new([]LoadedManifest)
+		self.blobs = new(map[string][]byte)
+	}
+
+	fn getBlob(digest:string) []byte, bool
+	{
+		data, ok = self.blobs[DigestHex(digest)]
+		ret data, ok
+	}
+}
+
+fn jsonStringList(v:json.JsonValue) []string
+{
+	out = new([]string)
+	if (v == nil) or !v.IsArray()
+	{
+		ret out
+	}
+	for i = 0; i < v.Len(); i += 1
+	{
+		item = v.At(i)
+		if item.IsString()
+		{
+			append(out, item.Str())
+		}
+	}
+	ret out
+}
+
+fn loadManifest(img:LoadedImage, descVal:json.JsonValue) LoadedManifest, error
+{
+	digest = descVal.Get("digest").Str()
+	if digest == ""
+	{
+		ret nil, error("oci: manifest descriptor missing digest")
+	}
+	mBytes, ok = img.getBlob(digest)
+	if !ok
+	{
+		ret nil, error("oci: missing manifest blob: " + digest)
+	}
+	mJson, me = json.Parse(str(mBytes, 0, len(mBytes)))
+	if me != nil
+	{
+		ret nil, error("oci: invalid manifest JSON: " + me.str())
+	}
+
+	lm = new LoadedManifest
+	lm.digest = digest
+	lm.manifestBytes = mBytes
+	mt = descVal.Get("mediaType").Str()
+	if mt != ""
+	{
+		lm.mediaType = mt
+	}
+	else if mJson.Get("mediaType").IsString()
+	{
+		lm.mediaType = mJson.Get("mediaType").Str()
+	}
+
+	plat = descVal.Get("platform")
+	if (plat != nil) and plat.IsObject()
+	{
+		if plat.Get("os").IsString()
+		{
+			lm.os = plat.Get("os").Str()
+		}
+		if plat.Get("architecture").IsString()
+		{
+			lm.arch = plat.Get("architecture").Str()
+		}
+	}
+
+	cfgDesc = mJson.Get("config")
+	if (cfgDesc != nil) and cfgDesc.IsObject()
+	{
+		lm.configDigest = cfgDesc.Get("digest").Str()
+		if cfgDesc.Get("mediaType").IsString()
+		{
+			lm.configMediaType = cfgDesc.Get("mediaType").Str()
+		}
+		cfgBytes, cok = img.getBlob(lm.configDigest)
+		if !cok
+		{
+			ret nil, error("oci: missing config blob: " + lm.configDigest)
+		}
+		lm.configBytes = cfgBytes
+		cfgJson, ce = json.Parse(str(cfgBytes, 0, len(cfgBytes)))
+		if ce != nil
+		{
+			ret nil, error("oci: invalid config JSON: " + ce.str())
+		}
+		if (lm.arch == "") and cfgJson.Get("architecture").IsString()
+		{
+			lm.arch = cfgJson.Get("architecture").Str()
+		}
+		if cfgJson.Get("os").IsString()
+		{
+			lm.os = cfgJson.Get("os").Str()
+		}
+		inner = cfgJson.Get("config")
+		if (inner != nil) and inner.IsObject()
+		{
+			lm.entrypoint = jsonStringList(inner.Get("Entrypoint"))
+			lm.cmd = jsonStringList(inner.Get("Cmd"))
+			lm.env = jsonStringList(inner.Get("Env"))
+			if inner.Get("WorkingDir").IsString()
+			{
+				lm.workdir = inner.Get("WorkingDir").Str()
+			}
+			if inner.Get("User").IsString()
+			{
+				lm.user = inner.Get("User").Str()
+			}
+			ep = inner.Get("ExposedPorts")
+			if (ep != nil) and ep.IsObject()
+			{
+				for i = 0; i < len(ep.obj); i += 1
+				{
+					append(lm.ports, ep.obj[i].key)
+				}
+			}
+			lbl = inner.Get("Labels")
+			if (lbl != nil) and lbl.IsObject()
+			{
+				for i = 0; i < len(lbl.obj); i += 1
+				{
+					lm.labels[lbl.obj[i].key] = lbl.obj[i].val.Str()
+				}
+			}
+		}
+		diffIDs = new([]string)
+		rootfs = cfgJson.Get("rootfs")
+		if (rootfs != nil) and rootfs.IsObject()
+		{
+			diffIDs = jsonStringList(rootfs.Get("diff_ids"))
+		}
+		layersArr = mJson.Get("layers")
+		if (layersArr != nil) and layersArr.IsArray()
+		{
+			for i = 0; i < layersArr.Len(); i += 1
+			{
+				lv = layersArr.At(i)
+				layer = new LoadedLayer(lv.Get("mediaType").Str(), lv.Get("digest").Str(), int(lv.Get("size").Num()))
+				if i < len(diffIDs)
+				{
+					layer.diffID = diffIDs[i]
+				}
+				append(lm.layers, layer)
+			}
+		}
+	}
+	ret lm, nil
+}
+
+fn isValidSha256Hex(h:string) bool
+{
+	bs = strbytes(h)
+	if len(bs) != 64
+	{
+		ret false
+	}
+	for i = 0; i < 64; i += 1
+	{
+		b = bs[i]
+		isDigit = (b >= 48) and (b <= 57)
+		isHex = (b >= 97) and (b <= 102)
+		if !isDigit and !isHex
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn verifyAndStoreBlob(img:LoadedImage, hex:string, data:[]byte) error
+{
+	if !isValidSha256Hex(hex)
+	{
+		ret error("oci: invalid blob digest path: " + hex)
+	}
+	actual = HexEncode(crypto.SHA256(data))
+	if actual != hex
+	{
+		ret error(format("oci: blob digest mismatch for {}: got {}", hex, actual))
+	}
+	img.blobs[hex] = data
+	ret nil
+}
+
+fn isManifestMediaType(mt:string) bool
+{
+	ret (mt == MediaTypeImageManifest) or (mt == "application/vnd.docker.distribution.manifest.v2+json")
+}
+
+fn isIndexMediaType(mt:string) bool
+{
+	ret (mt == MediaTypeImageIndex) or (mt == "application/vnd.docker.distribution.manifest.list.v2+json")
+}
+
+fn isAttestationDescriptor(descVal:json.JsonValue) bool
+{
+	ann = descVal.Get("annotations")
+	if (ann != nil) and ann.IsObject()
+	{
+		refType = ann.Get("vnd.docker.reference.type")
+		if (refType != nil) and refType.IsString() and (refType.Str() == "attestation-manifest")
+		{
+			ret true
+		}
+	}
+	plat = descVal.Get("platform")
+	if (plat != nil) and plat.IsObject()
+	{
+		osVal = plat.Get("os")
+		archVal = plat.Get("architecture")
+		if (osVal != nil) and osVal.IsString() and (archVal != nil) and archVal.IsString()
+		{
+			if (osVal.Str() == "unknown") and (archVal.Str() == "unknown")
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn loadIndexManifests(img:LoadedImage, arr:json.JsonValue) error
+{
+	for i = 0; i < arr.Len(); i += 1
+	{
+		desc = arr.At(i)
+		if isAttestationDescriptor(desc)
+		{
+			continue
+		}
+		mt = desc.Get("mediaType").Str()
+		if isIndexMediaType(mt)
+		{
+			subBytes, ok = img.getBlob(desc.Get("digest").Str())
+			if !ok
+			{
+				ret error("oci: missing nested index blob: " + desc.Get("digest").Str())
+			}
+			subIdx, se = json.Parse(str(subBytes, 0, len(subBytes)))
+			if se != nil
+			{
+				ret error("oci: invalid nested index JSON: " + se.str())
+			}
+			subArr = subIdx.Get("manifests")
+			if (subArr != nil) and subArr.IsArray()
+			{
+				e = loadIndexManifests(img, subArr)
+				if e != nil
+				{
+					ret e
+				}
+			}
+			continue
+		}
+		if (mt != "") and !isManifestMediaType(mt)
+		{
+			continue
+		}
+		lm, me = loadManifest(img, desc)
+		if me != nil
+		{
+			ret me
+		}
+		append(img.manifests, lm)
+	}
+	ret nil
+}
+
+// OpenImage loads and verifies an OCI Image Layout from either a .tar archive
+// or a directory on disk.
+fn OpenImage(path:string) LoadedImage, error
+{
+	img = new LoadedImage
+	if os.Isdir(path)
+	{
+		layoutBytes, le = os.ReadfileBytes(os.PathJoin(path, "oci-layout"))
+		if le != nil
+		{
+			ret nil, error("oci: missing oci-layout in directory: " + le.str())
+		}
+		idxBytes, ie = os.ReadfileBytes(os.PathJoin(path, "index.json"))
+		if ie != nil
+		{
+			ret nil, error("oci: missing index.json in directory: " + ie.str())
+		}
+		img.layoutJson = layoutBytes
+		img.indexJson = idxBytes
+		blobDir = os.PathJoin(os.PathJoin(path, "blobs"), "sha256")
+		names, re = os.Readdir(blobDir)
+		if re != nil
+		{
+			ret nil, error("oci: missing blobs/sha256 directory: " + re.str())
+		}
+		for name = names
+		{
+			if !isValidSha256Hex(name)
+			{
+				ret nil, error("oci: invalid blob filename in blobs/sha256: " + name)
+			}
+			bData, be = os.ReadfileBytes(os.PathJoin(blobDir, name))
+			if be != nil
+			{
+				ret nil, be
+			}
+			ve = verifyAndStoreBlob(img, name, bData)
+			if ve != nil
+			{
+				ret nil, ve
+			}
+		}
+	}
+	else
+	{
+		raw, re = os.ReadfileBytes(path)
+		if re != nil
+		{
+			ret nil, re
+		}
+		entries, pe = tar.ParseTar(raw)
+		if pe != nil
+		{
+			ret nil, error("oci: failed to parse OCI tar archive: " + pe.str())
+		}
+		for item = entries
+		{
+			if !item.isFile()
+			{
+				continue
+			}
+			clean = tar.CleanPath(item.name)
+			if clean == "oci-layout"
+			{
+				img.layoutJson = item.data
+			}
+			else if clean == "index.json"
+			{
+				img.indexJson = item.data
+			}
+			else if strings.HasPrefix(clean, "blobs/sha256/")
+			{
+				hex = strings.DropPrefix(clean, "blobs/sha256/")
+				ve = verifyAndStoreBlob(img, hex, item.data)
+				if ve != nil
+				{
+					ret nil, ve
+				}
+			}
+		}
+		if (len(img.layoutJson) == 0) or (len(img.indexJson) == 0)
+		{
+			ret nil, error("oci: archive is not a valid OCI layout (missing oci-layout or index.json)")
+		}
+	}
+
+	layoutVal, lje = json.Parse(str(img.layoutJson, 0, len(img.layoutJson)))
+	if lje != nil
+	{
+		ret nil, error("oci: invalid oci-layout JSON: " + lje.str())
+	}
+	img.layoutVersion = layoutVal.Get("imageLayoutVersion").Str()
+
+	idxVal, ije = json.Parse(str(img.indexJson, 0, len(img.indexJson)))
+	if ije != nil
+	{
+		ret nil, error("oci: invalid index.json: " + ije.str())
+	}
+	manifestsArr = idxVal.Get("manifests")
+	if (manifestsArr == nil) or !manifestsArr.IsArray() or (manifestsArr.Len() == 0)
+	{
+		ret nil, error("oci: index.json contains no manifests")
+	}
+
+	first = manifestsArr.At(0)
+	ann = first.Get("annotations")
+	if (ann != nil) and ann.IsObject()
+	{
+		refVal = ann.Get(AnnotationRefName)
+		if (refVal != nil) and refVal.IsString()
+		{
+			img.refName = refVal.Str()
+		}
+	}
+
+	firstMT = first.Get("mediaType").Str()
+	if (manifestsArr.Len() == 1) and isIndexMediaType(firstMT)
+	{
+		img.isMultiArch = true
+		img.rootMediaType = firstMT
+		img.rootDigest = first.Get("digest").Str()
+		rootBytes, ok = img.getBlob(img.rootDigest)
+		if !ok
+		{
+			ret nil, error("oci: missing multi-arch index blob: " + img.rootDigest)
+		}
+		img.rootBytes = rootBytes
+		subIdx, se = json.Parse(str(rootBytes, 0, len(rootBytes)))
+		if se != nil
+		{
+			ret nil, error("oci: invalid nested index JSON: " + se.str())
+		}
+		subManifests = subIdx.Get("manifests")
+		if (subManifests == nil) or !subManifests.IsArray()
+		{
+			ret nil, error("oci: nested index contains no manifests")
+		}
+		le = loadIndexManifests(img, subManifests)
+		if le != nil
+		{
+			ret nil, le
+		}
+		if len(img.manifests) == 0
+		{
+			ret nil, error("oci: nested index contains no runnable image manifests")
+		}
+	}
+	else
+	{
+		le = loadIndexManifests(img, manifestsArr)
+		if le != nil
+		{
+			ret nil, le
+		}
+		if len(img.manifests) == 0
+		{
+			ret nil, error("oci: index.json contains no runnable image manifests")
+		}
+		img.isMultiArch = len(img.manifests) > 1
+		if len(img.manifests) == 1
+		{
+			img.rootMediaType = img.manifests[0].mediaType
+			img.rootDigest = img.manifests[0].digest
+			img.rootBytes = img.manifests[0].manifestBytes
+		}
+		else
+		{
+			img.rootMediaType = MediaTypeImageIndex
+			img.rootBytes = img.indexJson
+			img.rootDigest = Sha256Digest(img.indexJson)
+		}
+	}
+	ret img, nil
+}
+
+fn decodeLayerEntries(blobData:[]byte, mediaType:string) []tar.Entry, error
+{
+	isZstd = strings.HasSuffix(strings.ToLower(mediaType), "+zstd") or
+		((len(blobData) >= 4) and (blobData[0] == 0x28) and (blobData[1] == 0xB5) and (blobData[2] == 0x2F) and (blobData[3] == 0xFD))
+	if isZstd
+	{
+		ret new([]tar.Entry), error("oci: zstd-compressed OCI layers are not yet supported")
+	}
+	tarData = blobData
+	if (len(blobData) >= 2) and (blobData[0] == 0x1F) and (blobData[1] == 0x8B)
+	{
+		unpacked, ge = gzip.GunzipLimit(blobData, maxLayerBytes)
+		if ge != nil
+		{
+			ret new([]tar.Entry), ge
+		}
+		tarData = unpacked
+	}
+	ret tar.ParseTar(tarData)
+}
+
+fn formatMode(mode:int64) string
+{
+	d0 = (mode >> 6) & 7
+	d1 = (mode >> 3) & 7
+	d2 = mode & 7
+	ret format("0{}{}{}", d0, d1, d2)
+}
+
+// FormatInspect renders a human-readable or JSON inspection report for img.
+fn FormatInspect(img:LoadedImage, showLayers:bool, showFiles:bool, asJson:bool) string, error
+{
+	if asJson
+	{
+		root = json.NewObject()
+		root.Set("ref", json.NewString(img.refName))
+		root.Set("layoutVersion", json.NewString(img.layoutVersion))
+		root.Set("multiArch", json.NewBool(img.isMultiArch))
+		root.Set("rootDigest", json.NewString(img.rootDigest))
+		mArr = json.NewArray()
+		for m = img.manifests
+		{
+			mo = json.NewObject()
+			mo.Set("os", json.NewString(m.os))
+			mo.Set("arch", json.NewString(m.arch))
+			mo.Set("digest", json.NewString(m.digest))
+			mo.Set("configDigest", json.NewString(m.configDigest))
+			mo.Set("workdir", json.NewString(m.workdir))
+			mo.Set("user", json.NewString(m.user))
+			epArr = json.NewArray()
+			for e = m.entrypoint
+			{
+				epArr.Append(json.NewString(e))
+			}
+			mo.Set("entrypoint", epArr)
+			cmdArr = json.NewArray()
+			for c = m.cmd
+			{
+				cmdArr.Append(json.NewString(c))
+			}
+			mo.Set("cmd", cmdArr)
+			lArr = json.NewArray()
+			for l = m.layers
+			{
+				lo = json.NewObject()
+				lo.Set("digest", json.NewString(l.digest))
+				lo.Set("diffId", json.NewString(l.diffID))
+				lo.Set("size", json.NewNumber(float(l.size)))
+				lArr.Append(lo)
+			}
+			mo.Set("layers", lArr)
+			mArr.Append(mo)
+		}
+		root.Set("manifests", mArr)
+		ret json.Marshal(root), nil
+	}
+
+	out = ""
+	if img.refName != ""
+	{
+		out += format("Image:      {}\n", img.refName)
+	}
+	out += format("OCI Layout: {}\n", img.layoutVersion)
+	out += format("Root:       {} ({})\n", img.rootDigest, img.rootMediaType)
+	out += format("Platforms:  {}\n", len(img.manifests))
+	for m = img.manifests
+	{
+		out += format("\n--- {}/{} ---\n", m.os, m.arch)
+		out += format("  Manifest:   {}\n", m.digest)
+		out += format("  Config:     {}\n", m.configDigest)
+		if len(m.entrypoint) > 0
+		{
+			out += format("  Entrypoint: {}\n", strings.Join(m.entrypoint, " "))
+		}
+		if len(m.cmd) > 0
+		{
+			out += format("  Cmd:        {}\n", strings.Join(m.cmd, " "))
+		}
+		if m.workdir != ""
+		{
+			out += format("  Workdir:    {}\n", m.workdir)
+		}
+		if m.user != ""
+		{
+			out += format("  User:       {}\n", m.user)
+		}
+		if len(m.env) > 0
+		{
+			out += format("  Env:        {}\n", strings.Join(m.env, ", "))
+		}
+		if len(m.ports) > 0
+		{
+			out += format("  Ports:      {}\n", strings.Join(m.ports, ", "))
+		}
+		out += format("  Layers:     {}\n", len(m.layers))
+		if showLayers or showFiles
+		{
+			for i = 0; i < len(m.layers); i += 1
+			{
+				l = m.layers[i]
+				out += format("    [{}] {} ({} bytes)\n", i, l.digest, l.size)
+				if l.diffID != ""
+				{
+					out += format("        diff_id: {}\n", l.diffID)
+				}
+				if showFiles
+				{
+					bData, ok = img.getBlob(l.digest)
+					if !ok
+					{
+						ret "", error("oci: missing layer blob: " + l.digest)
+					}
+					entries, ee = decodeLayerEntries(bData, l.mediaType)
+					if ee != nil
+					{
+						ret "", ee
+					}
+					for item = entries
+					{
+						kindTag = "f"
+						if item.isDir()
+						{
+							kindTag = "d"
+						}
+						else if item.isSymlink()
+						{
+							kindTag = "l"
+						}
+						else if item.isHardlink()
+						{
+							kindTag = "h"
+						}
+						line = format("        {} {} {} {}", kindTag, formatMode(item.mode), item.size, item.name)
+						if item.isSymlink()
+						{
+							line += " -> " + item.linkname
+						}
+						else if item.isHardlink()
+						{
+							line += " => " + item.linkname
+						}
+						out += line + "\n"
+					}
+				}
+			}
+		}
+	}
+	ret out, nil
+}

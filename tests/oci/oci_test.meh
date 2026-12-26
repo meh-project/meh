@@ -1,0 +1,225 @@
+@mod oci_test
+@inc archive/tar
+@inc compress/gzip
+@inc json
+@inc oci
+@inc os
+@inc strings
+@inc test
+
+fn makeTempDir(prefix:string) string
+{
+	base = "/tmp/meh-build"
+	_ = os.Mkdirall(base, 0o755)
+	dir = base + "/" + prefix + "-" + format("{}", now())
+	_ = os.Mkdirall(dir, 0o755)
+	ret dir
+}
+
+fn cleanTree(path:string)
+{
+	info, e = os.Lstat(path)
+	if e != nil
+	{
+		ret
+	}
+	if info.IsDir()
+	{
+		names, re = os.Readdir(path)
+		if re == nil
+		{
+			for name = names
+			{
+				cleanTree(os.PathJoin(path, name))
+			}
+		}
+		_ = os.RemoveDir(path)
+		ret
+	}
+	_ = os.Remove(path)
+}
+
+fn testBuildInspectAndUnpack(t:test.Tester)
+{
+	work = makeTempDir("oci-test-build")
+	defer { cleanTree(work) }
+
+	binAmd = os.PathJoin(work, "app-amd64")
+	binArm = os.PathJoin(work, "app-arm64")
+	t.expect(os.Writefile(binAmd, "ELF-AMD64-PAYLOAD") == nil, "write amd64 fixture")
+	t.expect(os.Writefile(binArm, "ELF-ARM64-PAYLOAD") == nil, "write arm64 fixture")
+
+	assetDir = os.PathJoin(work, "assets")
+	t.expect(os.Mkdirall(assetDir, 0o755) == nil, "create assets dir")
+	t.expect(os.Writefile(os.PathJoin(assetDir, "hello.txt"), "hi-oci") == nil, "write asset")
+
+	spec = new oci.ImageSpec
+	spec.refName = "example.com/demo/app:1.0.0"
+	spec.binName = "demo"
+	spec.workdir = "/srv"
+	spec.user = "1000:1000"
+	spec.caRoots = true
+	append(spec.env, "MODE=prod")
+	append(spec.ports, "8080/tcp")
+	spec.labels["org.example.app"] = "demo"
+	cp = new oci.CopyEntry(assetDir, "/srv/assets")
+	append(spec.files, cp)
+
+	targets = new([]oci.TargetBinary)
+	append(targets, new oci.TargetBinary("amd64", binAmd))
+	append(targets, new oci.TargetBinary("arm64", binArm))
+
+	img1, e1 = oci.BuildImage(spec, targets)
+	t.expect(e1 == nil, "BuildImage succeeds")
+	img2, e2 = oci.BuildImage(spec, targets)
+	t.expect(e2 == nil, "second BuildImage succeeds")
+	t.equalStr(str(img1.indexJson, 0, len(img1.indexJson)), str(img2.indexJson, 0, len(img2.indexJson)), "multi-arch index.json is deterministic")
+
+	tarPath = os.PathJoin(work, "image.tar")
+	t.expect(oci.WriteTar(img1, tarPath) == nil, "WriteTar succeeds")
+	dirPath = os.PathJoin(work, "image-dir")
+	t.expect(oci.WriteDir(img1, dirPath) == nil, "WriteDir succeeds")
+
+	loadedTar, le1 = oci.OpenImage(tarPath)
+	t.expect(le1 == nil, "OpenImage loads .tar archive")
+	t.expect(loadedTar.isMultiArch, "multi-arch detected")
+	t.equal(len(loadedTar.manifests), 2, "two platform manifests loaded")
+	t.equalStr(loadedTar.refName, "example.com/demo/app:1.0.0", "ref name annotation loaded")
+	t.equalStr(loadedTar.layoutVersion, "1.0.0", "layout version loaded")
+
+	// Shared CA roots layer is deduplicated across manifests.
+	t.equal(len(loadedTar.manifests[0].layers), 2, "amd64 has CA + app layers")
+	t.equal(len(loadedTar.manifests[1].layers), 2, "arm64 has CA + app layers")
+	t.equalStr(loadedTar.manifests[0].layers[0].digest, loadedTar.manifests[1].layers[0].digest, "CA roots layer digest deduplicated")
+
+	loadedDir, le2 = oci.OpenImage(dirPath)
+	t.expect(le2 == nil, "OpenImage loads directory layout")
+	t.equalStr(loadedDir.rootDigest, loadedTar.rootDigest, "tar and dir layouts match root digest")
+
+	reportTxt, re1 = oci.FormatInspect(loadedTar, true, true, false)
+	t.expect(re1 == nil, "FormatInspect text succeeds")
+	t.expect(strings.Contains(reportTxt, "example.com/demo/app:1.0.0"), "text report includes ref")
+	t.expect(strings.Contains(reportTxt, "/srv/demo"), "text report includes binary path")
+
+	reportJson, re2 = oci.FormatInspect(loadedTar, true, false, true)
+	t.expect(re2 == nil, "FormatInspect JSON succeeds")
+	parsed, pe = json.Parse(reportJson)
+	t.expect(pe == nil, "inspect JSON parses")
+	t.equalStr(parsed.Get("ref").Str(), "example.com/demo/app:1.0.0", "inspect JSON ref matches")
+
+	// Unpack multi-arch without arch must fail; with arch must succeed.
+	unpackBad = os.PathJoin(work, "unpack-bad")
+	t.expect(oci.Unpack(loadedTar, unpackBad, "", false) != nil, "multi-arch unpack requires arch")
+
+	unpackAmd = os.PathJoin(work, "unpack-amd64")
+	t.expect(oci.Unpack(loadedTar, unpackAmd, "amd64", false) == nil, "unpack amd64 succeeds")
+	gotBin, gbe = os.Readfile(os.PathJoin(unpackAmd, "srv/demo"))
+	t.expect(gbe == nil, "unpacked binary readable")
+	t.equalStr(gotBin, "ELF-AMD64-PAYLOAD", "unpacked amd64 binary matches")
+	gotAsset, gae = os.Readfile(os.PathJoin(unpackAmd, "srv/assets/hello.txt"))
+	t.expect(gae == nil, "unpacked asset readable")
+	t.equalStr(gotAsset, "hi-oci", "unpacked asset matches")
+
+	unpackRaw = os.PathJoin(work, "unpack-raw")
+	t.expect(oci.Unpack(loadedTar, unpackRaw, "", true) == nil, "raw unpack succeeds")
+	reloadedRaw, rre = oci.OpenImage(unpackRaw)
+	t.expect(rre == nil, "raw unpacked layout reloads cleanly")
+	t.equalStr(reloadedRaw.rootDigest, loadedTar.rootDigest, "reloaded raw digest matches")
+}
+
+fn testWhiteoutsAndSecurity(t:test.Tester)
+{
+	work = makeTempDir("oci-test-whiteout")
+	defer { cleanTree(work) }
+
+	// Layer 1 creates /etc/old.conf, /etc/keep.conf, /var/cache/a, /var/cache/b.
+	l1Entries = new([]tar.Entry)
+	append(l1Entries, tar.FileEntry("/etc/old.conf", strbytes("old"), 0o644))
+	append(l1Entries, tar.FileEntry("/etc/keep.conf", strbytes("keep"), 0o644))
+	append(l1Entries, tar.FileEntry("/var/cache/a", strbytes("a"), 0o644))
+	append(l1Entries, tar.FileEntry("/var/cache/b", strbytes("b"), 0o644))
+	l1, e1 = oci.BuildLayer(l1Entries, "layer 1")
+	t.expect(e1 == nil, "layer 1 builds")
+
+	// Layer 2 deletes /etc/old.conf via .wh.old.conf and clears /var/cache via opaque whiteout, adding /var/cache/fresh.
+	l2Entries = new([]tar.Entry)
+	append(l2Entries, tar.WhiteoutEntry("/etc/old.conf"))
+	append(l2Entries, tar.OpaqueWhiteoutEntry("/var/cache"))
+	append(l2Entries, tar.FileEntry("/var/cache/fresh", strbytes("fresh"), 0o644))
+	l2, e2 = oci.BuildLayer(l2Entries, "layer 2")
+	t.expect(e2 == nil, "layer 2 builds")
+
+	layers = new([]oci.LayerBlob)
+	append(layers, l1)
+	append(layers, l2)
+	descs = new([]oci.Descriptor)
+	append(descs, l1.descriptor())
+	append(descs, l2.descriptor())
+
+	cfgBytes = oci.BuildConfigJson("amd64", ["/bin/sh"], new([]string), new([]string), new([]string), "/", "", new(map[string]string), layers)
+	cfgDigest = oci.Sha256Digest(cfgBytes)
+	cfgDesc = new oci.Descriptor(oci.MediaTypeImageConfig, cfgDigest, len(cfgBytes))
+	mBytes = oci.BuildManifestJson(cfgDesc, descs)
+	mDigest = oci.Sha256Digest(mBytes)
+	mDesc = new oci.Descriptor(oci.MediaTypeImageManifest, mDigest, len(mBytes))
+	mDesc.platform = new oci.Platform("linux", "amd64")
+
+	img = new oci.ImageArchive("whiteout:test")
+	img.addBlob(l1.digest, l1.data)
+	img.addBlob(l2.digest, l2.data)
+	img.addBlob(cfgDigest, cfgBytes)
+	img.addBlob(mDigest, mBytes)
+	mList = new([]oci.Descriptor)
+	append(mList, mDesc)
+	img.indexJson = oci.BuildIndexJson(mList)
+
+	tarPath = os.PathJoin(work, "wh.tar")
+	t.expect(oci.WriteTar(img, tarPath) == nil, "write whiteout image")
+	loaded, oe = oci.OpenImage(tarPath)
+	t.expect(oe == nil, "open whiteout image")
+
+	dest = os.PathJoin(work, "rootfs")
+	t.expect(oci.Unpack(loaded, dest, "", false) == nil, "unpack whiteout image")
+	t.expect(!os.Exists(os.PathJoin(dest, "etc/old.conf")), "whiteout removed old.conf")
+	t.expect(os.Exists(os.PathJoin(dest, "etc/keep.conf")), "non-whited-out file kept")
+	t.expect(!os.Exists(os.PathJoin(dest, "var/cache/a")), "opaque whiteout removed lower file a")
+	t.expect(!os.Exists(os.PathJoin(dest, "var/cache/b")), "opaque whiteout removed lower file b")
+	fresh, fe = os.Readfile(os.PathJoin(dest, "var/cache/fresh"))
+	t.expect(fe == nil, "same-layer file survived opaque whiteout")
+	t.equalStr(fresh, "fresh", "same-layer file content intact")
+
+	// Tampering with a blob on disk must fail digest verification on OpenImage.
+	tamperDir = os.PathJoin(work, "tamper")
+	t.expect(oci.WriteDir(img, tamperDir) == nil, "write tamper dir")
+	t.expect(os.Writefile(os.PathJoin(tamperDir, "blobs/sha256/" + oci.DigestHex(cfgDigest)), "corrupted") == nil, "corrupt blob")
+	_, te = oci.OpenImage(tamperDir)
+	t.expect(te != nil, "OpenImage rejects corrupted blob digest")
+
+	// Escaping symlink in a layer must be rejected by Unpack.
+	badEntries = new([]tar.Entry)
+	append(badEntries, tar.SymlinkEntry("escape", "../../etc/passwd"))
+	badTar, bte = tar.WriteTar(badEntries)
+	t.expect(bte == nil, "bad tar builds")
+	badGz = gzip.Gzip(badTar)
+	badBlob = new oci.LayerBlob(oci.Sha256Digest(badGz), oci.Sha256Digest(badTar), badGz, "bad")
+	badLayers = [badBlob]
+	badDescs = [badBlob.descriptor()]
+	badCfg = oci.BuildConfigJson("amd64", ["/bin/sh"], new([]string), new([]string), new([]string), "/", "", new(map[string]string), badLayers)
+	badCfgD = oci.Sha256Digest(badCfg)
+	badMan = oci.BuildManifestJson(new oci.Descriptor(oci.MediaTypeImageConfig, badCfgD, len(badCfg)), badDescs)
+	badManD = oci.Sha256Digest(badMan)
+	badManDesc = new oci.Descriptor(oci.MediaTypeImageManifest, badManD, len(badMan))
+	badManDesc.platform = new oci.Platform("linux", "amd64")
+	badImg = new oci.ImageArchive("bad:test")
+	badImg.addBlob(badBlob.digest, badBlob.data)
+	badImg.addBlob(badCfgD, badCfg)
+	badImg.addBlob(badManD, badMan)
+	badManList = new([]oci.Descriptor)
+	append(badManList, badManDesc)
+	badImg.indexJson = oci.BuildIndexJson(badManList)
+	badTarPath = os.PathJoin(work, "bad.tar")
+	t.expect(oci.WriteTar(badImg, badTarPath) == nil, "write escaping symlink image")
+	loadedBad, lbe = oci.OpenImage(badTarPath)
+	t.expect(lbe == nil, "open escaping symlink image")
+	t.expect(oci.Unpack(loadedBad, os.PathJoin(work, "bad-out"), "", false) != nil, "Unpack rejects escaping symlink")
+}
