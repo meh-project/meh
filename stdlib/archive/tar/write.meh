@@ -1,0 +1,533 @@
+@mod tar
+@inc os
+@inc sort
+@inc strings
+
+// WriteOptions controls deterministic header fields and formatting when
+// encoding tar archives (for example, reproducible OCI image layers).
+class WriteOptions
+{
+	mtime:int64
+	uid:int64
+	gid:int64
+	uname:string
+	gname:string
+	deterministic:bool
+	forcePax:bool
+
+	fn init()
+	{
+		self.mtime = 0
+		self.uid = 0
+		self.gid = 0
+		self.uname = ""
+		self.gname = ""
+		self.deterministic = false
+		self.forcePax = false
+	}
+}
+
+// DefaultWriteOptions returns deterministic tar header options with zeroed
+// timestamps and normalised uid/gid (0/0) and owner names.
+fn DefaultWriteOptions() WriteOptions
+{
+	opts = new WriteOptions
+	opts.deterministic = true
+	ret opts
+}
+
+// FileEntry constructs a regular file Entry with the given path, data and mode.
+fn FileEntry(name:string, data:[]byte, mode:int64) Entry
+{
+	e = new Entry
+	e.name = name
+	e.kind = 0
+	e.mode = mode
+	e.size = len(data)
+	e.data = data
+	ret e
+}
+
+// DirEntry constructs a directory Entry with the given path and mode.
+fn DirEntry(name:string, mode:int64) Entry
+{
+	e = new Entry
+	e.name = name
+	e.kind = 1
+	e.mode = mode
+	e.size = 0
+	e.data = bytes(0)
+	ret e
+}
+
+// SymlinkEntry constructs a symbolic link Entry pointing to linkname.
+fn SymlinkEntry(name:string, linkname:string) Entry
+{
+	e = new Entry
+	e.name = name
+	e.linkname = linkname
+	e.kind = 2
+	e.mode = 0o777
+	e.size = 0
+	e.data = bytes(0)
+	ret e
+}
+
+// HardlinkEntry constructs a hard link Entry pointing to linkname.
+fn HardlinkEntry(name:string, linkname:string) Entry
+{
+	e = new Entry
+	e.name = name
+	e.linkname = linkname
+	e.kind = 3
+	e.mode = 0o644
+	e.size = 0
+	e.data = bytes(0)
+	ret e
+}
+
+// WhiteoutEntry constructs an OCI/AUFS whiteout marker (.wh.<name>) for path.
+fn WhiteoutEntry(path:string) Entry
+{
+	clean = CleanPath(path)
+	if clean == ""
+	{
+		ret FileEntry(".wh.", bytes(0), 0o644)
+	}
+	slash = strings.RindexOf(clean, "/")
+	if slash < 0
+	{
+		ret FileEntry(".wh." + clean, bytes(0), 0o644)
+	}
+	dir = strings.Substring(clean, 0, slash)
+	base = strings.Substring(clean, slash + 1, len(clean) - slash - 1)
+	ret FileEntry(dir + "/.wh." + base, bytes(0), 0o644)
+}
+
+// OpaqueWhiteoutEntry constructs an OCI/AUFS opaque directory whiteout marker
+// (.wh..wh..opq) inside dir (or at the archive root when dir is empty).
+fn OpaqueWhiteoutEntry(dir:string) Entry
+{
+	clean = CleanPath(dir)
+	if clean == ""
+	{
+		ret FileEntry(".wh..wh..opq", bytes(0), 0o644)
+	}
+	ret FileEntry(clean + "/.wh..wh..opq", bytes(0), 0o644)
+}
+
+// CleanPath normalises an archive member path to a relative forward-slash path
+// without leading slashes or redundant separators, preserving whiteout names.
+fn CleanPath(path:string) string
+{
+	p = strings.Replace(path, "\\", "/")
+	parts = strings.Split(p, "/")
+	out = ""
+	for part = parts
+	{
+		if (part == "") or (part == ".")
+		{
+			continue
+		}
+		if out != ""
+		{
+			out += "/"
+		}
+		out += part
+	}
+	ret out
+}
+
+// PrepareEntries normalises paths, synthesises missing parent directories
+// (mode 0755), deduplicates by path (last entry wins), and sorts entries
+// lexicographically for deterministic archives.
+fn PrepareEntries(entries:[]Entry) []Entry
+{
+	byPath = new(map[string]Entry)
+	for entry = entries
+	{
+		clean = CleanPath(entry.name)
+		if clean == ""
+		{
+			continue
+		}
+		// Synthesise missing parent directories.
+		parts = strings.Split(clean, "/")
+		prefix = ""
+		for i = 0; i < (len(parts) - 1); i += 1
+		{
+			if prefix != ""
+			{
+				prefix += "/"
+			}
+			prefix += parts[i]
+			_, exists = byPath[prefix]
+			if !exists
+			{
+				byPath[prefix] = DirEntry(prefix, 0o755)
+			}
+		}
+		copy = new Entry
+		copy.name = clean
+		copy.linkname = entry.linkname
+		copy.mode = entry.mode
+		copy.kind = entry.kind
+		if entry.kind == 0
+		{
+			copy.data = entry.data
+			copy.size = len(entry.data)
+		}
+		else
+		{
+			copy.data = bytes(0)
+			copy.size = 0
+		}
+		byPath[clean] = copy
+	}
+	keys = new([]string)
+	for k, _ = byPath
+	{
+		append(keys, k)
+	}
+	sort.Sort[string](keys)
+	out = new([]Entry)
+	for k = keys
+	{
+		append(out, byPath[k])
+	}
+	ret out
+}
+
+fn tarAppendBytes(dst:[]byte, src:[]byte) []byte
+{
+	for i = 0; i < len(src); i += 1
+	{
+		append(dst, src[i])
+	}
+	ret dst
+}
+
+fn tarAppendZeros(dst:[]byte, count:int64) []byte
+{
+	for i = 0; i < count; i += 1
+	{
+		append(dst, byte(0))
+	}
+	ret dst
+}
+
+fn tarHasNul(s:string) bool
+{
+	bs = strbytes(s)
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == 0
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn tarWriteString(hdr:[]byte, off:int64, width:int64, s:string)
+{
+	bs = strbytes(s)
+	n = len(bs)
+	if n > width
+	{
+		n = width
+	}
+	for i = 0; i < n; i += 1
+	{
+		hdr[off + i] = bs[i]
+	}
+}
+
+fn tarWriteOctal(hdr:[]byte, off:int64, width:int64, val:int64) error
+{
+	if val < 0
+	{
+		ret error("tar: negative header field")
+	}
+	digits = width - 1
+	v = val
+	for i = digits - 1; i >= 0; i -= 1
+	{
+		hdr[off + i] = byte(48 + (v & 7))
+		v = v >> 3
+	}
+	if v != 0
+	{
+		ret error("tar: value exceeds octal field width")
+	}
+	hdr[off + digits] = byte(0)
+	ret nil
+}
+
+fn tarNeedsPaxString(s:string, maxBytes:int64) bool
+{
+	bs = strbytes(s)
+	if len(bs) > maxBytes
+	{
+		ret true
+	}
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] > 127
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn tarPaxRecord(key:string, val:string) string
+{
+	body = " " + key + "=" + val + "\n"
+	bodyLen = len(strbytes(body))
+	total = bodyLen + 1
+	for
+	{
+		s = format("{}", total)
+		if (len(strbytes(s)) + bodyLen) == total
+		{
+			ret s + body
+		}
+		total = len(strbytes(s)) + bodyLen
+	}
+}
+
+fn tarBuildHeader(name:string, linkname:string, mode:int64, size:int64, mtime:int64, uid:int64, gid:int64, uname:string, gname:string, typeflag:byte) []byte, error
+{
+	hdr = bytes(512)
+	tarWriteString(hdr, 0, 100, name)
+	e = tarWriteOctal(hdr, 100, 8, mode & 0o7777)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	hdrUID = uid
+	if (hdrUID < 0) or (hdrUID > 0o7777777)
+	{
+		hdrUID = 0
+	}
+	hdrGID = gid
+	if (hdrGID < 0) or (hdrGID > 0o7777777)
+	{
+		hdrGID = 0
+	}
+	_ = tarWriteOctal(hdr, 108, 8, hdrUID)
+	_ = tarWriteOctal(hdr, 116, 8, hdrGID)
+	hdrSize = size
+	if hdrSize > 0o77777777777
+	{
+		hdrSize = 0
+	}
+	e = tarWriteOctal(hdr, 124, 12, hdrSize)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	hdrMtime = mtime
+	if (hdrMtime < 0) or (hdrMtime > 0o77777777777)
+	{
+		hdrMtime = 0
+	}
+	e = tarWriteOctal(hdr, 136, 12, hdrMtime)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	for i = 148; i < 156; i += 1
+	{
+		hdr[i] = byte(32)
+	}
+	hdr[156] = typeflag
+	tarWriteString(hdr, 157, 100, linkname)
+	tarWriteString(hdr, 257, 6, "ustar")
+	hdr[262] = byte(0)
+	hdr[263] = byte(48)
+	hdr[264] = byte(48)
+	tarWriteString(hdr, 265, 32, uname)
+	tarWriteString(hdr, 297, 32, gname)
+	_ = tarWriteOctal(hdr, 329, 8, 0)
+	_ = tarWriteOctal(hdr, 337, 8, 0)
+
+	sum:int64 = 0
+	for i = 0; i < 512; i += 1
+	{
+		sum += int(hdr[i])
+	}
+	_ = tarWriteOctal(hdr, 148, 7, sum)
+	hdr[155] = byte(32)
+	ret hdr, nil
+}
+
+// WriteTar encodes entries as a deterministic POSIX ustar/PAX archive with
+// zero timestamps and normalised uid/gid (0/0).
+fn WriteTar(entries:[]Entry) []byte, error
+{
+	ret WriteTarWithMtime(entries, 0)
+}
+
+// WriteTarWithMtime encodes entries as a POSIX ustar/PAX archive using mtime
+// for every member header and normalised uid/gid (0/0).
+fn WriteTarWithMtime(entries:[]Entry, mtime:int64) []byte, error
+{
+	opts = new WriteOptions
+	opts.mtime = mtime
+	ret WriteTarWithOptions(entries, opts)
+}
+
+// WriteTarWithOptions encodes entries as a POSIX ustar/PAX archive according
+// to opts (mtime, uid/gid, uname/gname, deterministic entry preparation, and
+// PAX extended headers for long/non-ASCII paths or overflowing numeric fields).
+fn WriteTarWithOptions(entries:[]Entry, opts:WriteOptions) []byte, error
+{
+	if opts == nil
+	{
+		opts = new WriteOptions
+	}
+	if (opts.uid < 0) or (opts.gid < 0)
+	{
+		ret bytes(0), error("tar: negative uid or gid")
+	}
+	if tarHasNul(opts.uname) or tarHasNul(opts.gname)
+	{
+		ret bytes(0), error("tar: NUL byte in owner or group name")
+	}
+	items = entries
+	if opts.deterministic
+	{
+		items = PrepareEntries(entries)
+	}
+	out = new([]byte)
+	for entry = items
+	{
+		name = entry.name
+		if (entry.kind == 1) and !strings.HasSuffix(name, "/")
+		{
+			name += "/"
+		}
+		linkname = entry.linkname
+		if tarHasNul(name) or tarHasNul(linkname)
+		{
+			ret bytes(0), error("tar: NUL byte in entry path or linkname")
+		}
+		size:int64 = 0
+		tf:byte = byte(48)
+		if entry.kind == 0
+		{
+			tf = byte(48)
+			size = len(entry.data)
+		}
+		else if entry.kind == 1
+		{
+			tf = byte(53)
+		}
+		else if entry.kind == 2
+		{
+			tf = byte(50)
+		}
+		else if entry.kind == 3
+		{
+			tf = byte(49)
+		}
+		else
+		{
+			ret bytes(0), error("tar: unsupported entry kind")
+		}
+
+		needPathPax = tarNeedsPaxString(name, 100)
+		needLinkPax = tarNeedsPaxString(linkname, 100)
+		needUnamePax = tarNeedsPaxString(opts.uname, 32)
+		needGnamePax = tarNeedsPaxString(opts.gname, 32)
+		needUidPax = opts.uid > 0o7777777
+		needGidPax = opts.gid > 0o7777777
+		needSizePax = size > 0o77777777777
+		needMtimePax = (opts.mtime < 0) or (opts.mtime > 0o77777777777)
+
+		if opts.forcePax or needPathPax or needLinkPax or needUnamePax or needGnamePax or needUidPax or needGidPax or needSizePax or needMtimePax
+		{
+			paxStr = ""
+			if opts.forcePax or needPathPax
+			{
+				paxStr += tarPaxRecord("path", name)
+			}
+			if (opts.forcePax and (linkname != "")) or needLinkPax
+			{
+				paxStr += tarPaxRecord("linkpath", linkname)
+			}
+			if needUnamePax
+			{
+				paxStr += tarPaxRecord("uname", opts.uname)
+			}
+			if needGnamePax
+			{
+				paxStr += tarPaxRecord("gname", opts.gname)
+			}
+			if needUidPax
+			{
+				paxStr += tarPaxRecord("uid", format("{}", opts.uid))
+			}
+			if needGidPax
+			{
+				paxStr += tarPaxRecord("gid", format("{}", opts.gid))
+			}
+			if needSizePax
+			{
+				paxStr += tarPaxRecord("size", format("{}", size))
+			}
+			if needMtimePax
+			{
+				paxStr += tarPaxRecord("mtime", format("{}", opts.mtime))
+			}
+			if paxStr != ""
+			{
+				paxBytes = strbytes(paxStr)
+				paxHdr, pe = tarBuildHeader("PaxHeaders/entry", "", 0o644, len(paxBytes), opts.mtime, 0, 0, "", "", byte(120))
+				if pe != nil
+				{
+					ret bytes(0), pe
+				}
+				out = tarAppendBytes(out, paxHdr)
+				out = tarAppendBytes(out, paxBytes)
+				paxPad = (512 - (len(paxBytes) % 512)) % 512
+				if paxPad > 0
+				{
+					out = tarAppendZeros(out, paxPad)
+				}
+			}
+		}
+
+		hdr, he = tarBuildHeader(name, linkname, entry.mode, size, opts.mtime, opts.uid, opts.gid, opts.uname, opts.gname, tf)
+		if he != nil
+		{
+			ret bytes(0), he
+		}
+		out = tarAppendBytes(out, hdr)
+		if (entry.kind == 0) and (size > 0)
+		{
+			out = tarAppendBytes(out, entry.data)
+			pad = (512 - (size % 512)) % 512
+			if pad > 0
+			{
+				out = tarAppendZeros(out, pad)
+			}
+		}
+	}
+	// End-of-archive marker: two 512-byte zero blocks.
+	out = tarAppendZeros(out, 1024)
+	ret out, nil
+}
+
+// WriteTarFile writes a deterministic tar archive directly to path.
+fn WriteTarFile(path:string, entries:[]Entry) error
+{
+	data, e = WriteTar(entries)
+	if e != nil
+	{
+		ret e
+	}
+	ret os.Writefile(path, str(data, 0, len(data)))
+}
