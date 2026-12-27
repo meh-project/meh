@@ -1,0 +1,511 @@
+@mod scrub
+
+const scrubStreamTailReserve:int64 = 256
+
+// ScrubBytes scans input and redacts all findings meeting policy in a single linear pass.
+// Returns the scrubbed byte slice and the subset of findings that were redacted.
+fn ScrubBytes(input:[]byte, policy:Policy) []byte, []Finding
+{
+	if (input == nil) or (len(input) == 0)
+	{
+		ret input, new([]Finding)
+	}
+	p = policy
+	if p == nil
+	{
+		p = DefaultPolicy()
+	}
+	opts = DefaultScanOptions()
+	opts.MinConfidence = scrubPolicyLowestThreshold(p)
+	s = new Scanner(opts)
+	found = s.Scan(input)
+	applied = new([]Finding)
+	for f = found
+	{
+		if f.Confidence >= scrubPolicyThreshold(p, f.Kind)
+		{
+			append(applied, f)
+		}
+	}
+	if len(applied) == 0
+	{
+		out = bytesReserve(len(input))
+		scrubAppendSlice(out, input, 0, len(input))
+		ret out, applied
+	}
+	ret scrubApplyPolicy(input, applied, p), applied
+}
+
+// ScrubString scans a UTF-8 string and redacts all findings meeting policy.
+// Returns the scrubbed string and the subset of findings that were redacted.
+fn ScrubString(input:string, policy:Policy) string, []Finding
+{
+	if len(input) == 0
+	{
+		ret "", new([]Finding)
+	}
+	out, findings = ScrubBytes(strbytes(input), policy)
+	ret str(out, 0, len(out)), findings
+}
+
+// StreamScrubber scrubs chunked byte streams while carrying over a bounded tail across
+// chunk boundaries so secrets split across reads are still detected.
+class StreamScrubber
+{
+	scanner:Scanner
+	policy:Policy
+	carry:[]byte
+
+	fn init(opts:ScanOptions, policy:Policy)
+	{
+		self.scanner = new Scanner(opts)
+		if policy == nil
+		{
+			self.policy = DefaultPolicy()
+		}
+		else
+		{
+			self.policy = policy
+		}
+		self.carry = bytesReserve(512)
+	}
+
+	// Reset discards any buffered carry-over bytes and resets the internal scanner.
+	fn Reset()
+	{
+		clear(self.carry)
+		self.scanner.Reset()
+	}
+
+	// Write appends chunk, scrubs the safe prefix, and holds back a bounded tail for the next chunk.
+	fn Write(chunk:[]byte) []byte
+	{
+		if (chunk != nil) and (len(chunk) > 0)
+		{
+			scrubAppendSlice(self.carry, chunk, 0, len(chunk))
+		}
+		total = len(self.carry)
+		if total == 0
+		{
+			ret bytes(0)
+		}
+		// If an unclosed PEM BEGIN marker is present within the last 16 KiB, hold from it.
+		splitAt = scrubStreamSplitPoint(self.carry)
+		if splitAt <= 0
+		{
+			ret bytes(0)
+		}
+		prefix = bytesReserve(splitAt)
+		scrubAppendSlice(prefix, self.carry, 0, splitAt)
+		rem = total - splitAt
+		for i = 0; i < rem; i += 1
+		{
+			self.carry[i] = self.carry[splitAt + i]
+		}
+		truncate(self.carry, rem)
+		ret self.scanner.Scrub(prefix, self.policy)
+	}
+
+	// Flush scrubs and returns any remaining buffered bytes at end-of-stream.
+	fn Flush() []byte
+	{
+		if len(self.carry) == 0
+		{
+			ret bytes(0)
+		}
+		out = self.scanner.Scrub(self.carry, self.policy)
+		clear(self.carry)
+		ret out
+	}
+}
+
+// NewStreamScrubber constructs a StreamScrubber for chunked streams.
+fn NewStreamScrubber(opts:ScanOptions, policy:Policy) StreamScrubber
+{
+	ret new StreamScrubber(opts, policy)
+}
+
+fn scrubStreamSplitPoint(buf:[]byte) int64
+{
+	total = len(buf)
+	// Look for an unclosed "-----BEGIN " in the tail window (up to scrubMaxPEMLookahead).
+	pemSearchStart = total - scrubMaxPEMLookahead
+	if pemSearchStart < 0
+	{
+		pemSearchStart = 0
+	}
+	openPEM:int64 = -1
+	for i = pemSearchStart; (i + 11) <= total; i += 1
+	{
+		if scrubStartsWith(buf, i, "-----BEGIN ")
+		{
+			openPEM = i
+		}
+		else if (openPEM >= 0) and scrubStartsWith(buf, i, "-----END ")
+		{
+			openPEM = -1
+		}
+	}
+	if openPEM >= 0
+	{
+		// Wait until we see -----END or hit the 16 KiB lookahead cap.
+		if (total - openPEM) < scrubMaxPEMLookahead
+		{
+			ret openPEM
+		}
+	}
+	if total <= scrubStreamTailReserve
+	{
+		ret 0
+	}
+	// Prefer splitting right after the last newline before the tail reserve.
+	limit = total - scrubStreamTailReserve
+	for i = total - 1; i >= limit; i -= 1
+	{
+		if buf[i] == byte('\n')
+		{
+			ret i + 1
+		}
+	}
+	// Otherwise split at the last whitespace before limit so tokens stay intact.
+	for i = limit; i > 0; i -= 1
+	{
+		c = buf[i - 1]
+		if (c == byte('\n')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte(','))
+		{
+			ret i
+		}
+	}
+	ret limit
+}
+
+fn scrubPolicyThreshold(p:Policy, kind:uint32) uint8
+{
+	if len(p.KindThreshold) > 0
+	{
+		v, ok = p.KindThreshold[kind]
+		if ok
+		{
+			ret v
+		}
+	}
+	if p.MinConfidence == 0
+	{
+		ret ConfidenceMedium
+	}
+	ret p.MinConfidence
+}
+
+fn scrubPolicyLowestThreshold(p:Policy) uint8
+{
+	lowest = p.MinConfidence
+	if lowest == 0
+	{
+		lowest = ConfidenceMedium
+	}
+	if len(p.KindThreshold) > 0
+	{
+		for _, v = p.KindThreshold
+		{
+			if (v > 0) and (v < lowest)
+			{
+				lowest = v
+			}
+		}
+	}
+	ret lowest
+}
+
+fn scrubPolicyMode(p:Policy, kind:uint32) uint8
+{
+	if len(p.KindMode) > 0
+	{
+		v, ok = p.KindMode[kind]
+		if ok
+		{
+			ret v
+		}
+	}
+	ret p.Mode
+}
+
+fn scrubApplyPolicy(input:[]byte, findings:[]Finding, p:Policy) []byte
+{
+	out = bytesReserve(len(input))
+	cursor:int64 = 0
+	for f = findings
+	{
+		if f.Confidence < scrubPolicyThreshold(p, f.Kind)
+		{
+			continue
+		}
+		if f.Start < cursor
+		{
+			continue
+		}
+		scrubAppendSlice(out, input, cursor, f.Start)
+		mode = scrubPolicyMode(p, f.Kind)
+		scrubWriteReplacement(out, input, f, mode, p.Salt)
+		cursor = f.End
+	}
+	scrubAppendSlice(out, input, cursor, len(input))
+	ret out
+}
+
+fn scrubAppendSlice(dst:[]byte, src:[]byte, start:int64, end:int64)
+{
+	for i = start; i < end; i += 1
+	{
+		append(dst, src[i])
+	}
+}
+
+fn scrubAppendString(dst:[]byte, s:string)
+{
+	bs = strbytes(s)
+	for i = 0; i < len(bs); i += 1
+	{
+		append(dst, bs[i])
+	}
+}
+
+fn scrubWriteReplacement(out:[]byte, input:[]byte, f:Finding, mode:uint8, salt:[]byte)
+{
+	if mode == ModeMask
+	{
+		spanLen = f.End - f.Start
+		if spanLen > 64
+		{
+			spanLen = 64
+		}
+		for i = 0; i < spanLen; i += 1
+		{
+			append(out, byte('*'))
+		}
+		ret
+	}
+	if mode == ModePartial
+	{
+		scrubWritePartial(out, input, f)
+		ret
+	}
+	if mode == ModeTokenize
+	{
+		scrubAppendString(out, "[REDACTED:")
+		scrubAppendString(out, KindName(f.Kind))
+		append(out, byte('#'))
+		h = scrubSipHash24(salt, input, f.Start, f.End)
+		scrubAppendHex24(out, h)
+		append(out, byte(']'))
+		ret
+	}
+	// Default: ModeTag.
+	scrubAppendString(out, "[REDACTED:")
+	scrubAppendString(out, KindName(f.Kind))
+	append(out, byte(']'))
+}
+
+fn scrubWritePartial(out:[]byte, input:[]byte, f:Finding)
+{
+	spanLen = f.End - f.Start
+	if f.Kind == KindEmail
+	{
+		atPos:int64 = -1
+		for i = f.Start; i < f.End; i += 1
+		{
+			if input[i] == byte('@')
+			{
+				atPos = i
+				break
+			}
+		}
+		if atPos > f.Start
+		{
+			append(out, input[f.Start])
+			scrubAppendString(out, "***")
+			scrubAppendSlice(out, input, atPos, f.End)
+			ret
+		}
+	}
+	if f.Kind == KindProviderKey
+	{
+		_, prefixLen, _ = scrubMatchProviderPrefix(input, f.Start)
+		if (prefixLen > 0) and (spanLen >= (prefixLen + 6))
+		{
+			scrubAppendSlice(out, input, f.Start, f.Start + prefixLen)
+			scrubAppendString(out, "****")
+			scrubAppendSlice(out, input, f.End - 4, f.End)
+			ret
+		}
+	}
+	if (f.Kind == KindCard) or (f.Kind == KindIBAN)
+	{
+		if spanLen >= 6
+		{
+			scrubAppendString(out, "****")
+			scrubAppendSlice(out, input, f.End - 4, f.End)
+			ret
+		}
+	}
+	if (f.Kind == KindPrivateKey) or (spanLen < 8)
+	{
+		scrubAppendString(out, "****")
+		ret
+	}
+	scrubAppendSlice(out, input, f.Start, f.Start + 2)
+	scrubAppendString(out, "****")
+	scrubAppendSlice(out, input, f.End - 2, f.End)
+}
+
+fn scrubAppendHex24(out:[]byte, v:uint64)
+{
+	hex = strbytes("0123456789abcdef")
+	shift:uint64 = 20
+	for i = 0; i < 6; i += 1
+	{
+		nibble = (v >> shift) & 0x0F
+		append(out, hex[int64(nibble)])
+		if shift >= 4
+		{
+			shift -= 4
+		}
+	}
+}
+
+fn scrubRotl64(x:uint64, b:uint64) uint64
+{
+	ret (x << b) | (x >> (64 - b))
+}
+
+fn scrubReadLE64(data:[]byte, off:int64) uint64
+{
+	v:uint64 = uint64(data[off])
+	v |= uint64(data[off + 1]) << 8
+	v |= uint64(data[off + 2]) << 16
+	v |= uint64(data[off + 3]) << 24
+	v |= uint64(data[off + 4]) << 32
+	v |= uint64(data[off + 5]) << 40
+	v |= uint64(data[off + 6]) << 48
+	v |= uint64(data[off + 7]) << 56
+	ret v
+}
+
+// scrubSipHash24 computes a keyed SipHash-2-4 digest over data[start:end].
+fn scrubSipHash24(salt:[]byte, data:[]byte, start:int64, end:int64) uint64
+{
+	// Derive 128-bit key (k0, k1) from salt (repeating/zero-padding if shorter than 16 bytes).
+	keyBuf = bytes(16)
+	if (salt != nil) and (len(salt) > 0)
+	{
+		for i = 0; i < len(salt); i += 1
+		{
+			keyBuf[i % 16] = keyBuf[i % 16] ^ salt[i]
+		}
+	}
+	k0 = scrubReadLE64(keyBuf, 0)
+	k1 = scrubReadLE64(keyBuf, 8)
+
+	v0:uint64 = 0x736f6d6570736575 ^ k0
+	v1:uint64 = 0x646f72616e646f6d ^ k1
+	v2:uint64 = 0x6c7967656e657261 ^ k0
+	v3:uint64 = 0x7465646279746573 ^ k1
+
+	n = end - start
+	pos = start
+	endBlocks = start + ((n / 8) * 8)
+	for pos < endBlocks
+	{
+		m = scrubReadLE64(data, pos)
+		v3 ^= m
+		for r = 0; r < 2; r += 1
+		{
+			v0 += v1
+			v1 = scrubRotl64(v1, 13)
+			v1 ^= v0
+			v0 = scrubRotl64(v0, 32)
+			v2 += v3
+			v3 = scrubRotl64(v3, 16)
+			v3 ^= v2
+			v0 += v3
+			v3 = scrubRotl64(v3, 21)
+			v3 ^= v0
+			v2 += v1
+			v1 = scrubRotl64(v1, 17)
+			v1 ^= v2
+			v2 = scrubRotl64(v2, 32)
+		}
+		v0 ^= m
+		pos += 8
+	}
+
+	b:uint64 = (uint64(n) & 0xFF) << 56
+	rem = end - pos
+	if rem >= 7
+	{
+		b |= uint64(data[pos + 6]) << 48
+	}
+	if rem >= 6
+	{
+		b |= uint64(data[pos + 5]) << 40
+	}
+	if rem >= 5
+	{
+		b |= uint64(data[pos + 4]) << 32
+	}
+	if rem >= 4
+	{
+		b |= uint64(data[pos + 3]) << 24
+	}
+	if rem >= 3
+	{
+		b |= uint64(data[pos + 2]) << 16
+	}
+	if rem >= 2
+	{
+		b |= uint64(data[pos + 1]) << 8
+	}
+	if rem >= 1
+	{
+		b |= uint64(data[pos])
+	}
+
+	v3 ^= b
+	for r = 0; r < 2; r += 1
+	{
+		v0 += v1
+		v1 = scrubRotl64(v1, 13)
+		v1 ^= v0
+		v0 = scrubRotl64(v0, 32)
+		v2 += v3
+		v3 = scrubRotl64(v3, 16)
+		v3 ^= v2
+		v0 += v3
+		v3 = scrubRotl64(v3, 21)
+		v3 ^= v0
+		v2 += v1
+		v1 = scrubRotl64(v1, 17)
+		v1 ^= v2
+		v2 = scrubRotl64(v2, 32)
+	}
+	v0 ^= b
+
+	v2 ^= 0xFF
+	for r = 0; r < 4; r += 1
+	{
+		v0 += v1
+		v1 = scrubRotl64(v1, 13)
+		v1 ^= v0
+		v0 = scrubRotl64(v0, 32)
+		v2 += v3
+		v3 = scrubRotl64(v3, 16)
+		v3 ^= v2
+		v0 += v3
+		v3 = scrubRotl64(v3, 21)
+		v3 ^= v0
+		v2 += v1
+		v1 = scrubRotl64(v1, 17)
+		v1 ^= v2
+		v2 = scrubRotl64(v2, 32)
+	}
+	ret v0 ^ v1 ^ v2 ^ v3
+}

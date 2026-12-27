@@ -1,0 +1,266 @@
+@inc scrub
+@inc slog
+@inc strings
+@inc test
+
+class captureSink
+{
+	levels:[]int64
+	lines:[]string
+
+	fn init()
+	{
+		self.levels = new([]int64)
+		self.lines = new([]string)
+	}
+
+	fn WriteLog(level:int64, line:string)
+	{
+		append(self.levels, level)
+		append(self.lines, line)
+	}
+}
+
+fn testCertainDetectors(t:test.Tester)
+{
+	// PEM private key block (complete + valid base64 body -> 100).
+	pem = "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n-----END RSA PRIVATE KEY-----\nsuffix"
+	found = scrub.ScanString(pem, nil)
+	t.equal(len(found), 1, "expected 1 PEM finding")
+	t.equal(int64(found[0].Kind), int64(scrub.KindPrivateKey), "expected KindPrivateKey")
+	t.expect(found[0].Confidence >= scrub.ConfidenceCertain, "expected certain confidence for PEM")
+
+	// Truncated unclosed PEM block should still be detected with reduced confidence and bounded scan.
+	trunc = "-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg"
+	foundTrunc = scrub.ScanString(trunc, nil)
+	t.equal(len(foundTrunc), 1, "expected 1 truncated PEM finding")
+	t.equal(int64(foundTrunc[0].Kind), int64(scrub.KindPrivateKey), "expected KindPrivateKey for truncated PEM")
+	t.expect((foundTrunc[0].Confidence >= 75) and (foundTrunc[0].Confidence <= 85), "expected reduced confidence for truncated PEM")
+
+	// Provider-prefixed tokens (synthetic).
+	ghTok = "token=" + "ghp_" + "9Xk2Lm7Pq4Rs8Tv1Wz3Yb5Cd6Ef0Gh2Jk4Mn"
+	out, ghFindings = scrub.ScrubString(ghTok, scrub.DefaultPolicy())
+	t.equal(len(ghFindings), 1, "expected 1 finding for github token")
+	t.equal(int64(ghFindings[0].Kind), int64(scrub.KindProviderKey), "expected KindProviderKey")
+	t.expect(ghFindings[0].Confidence >= scrub.ConfidenceCertain, "expected certain confidence for provider key")
+	t.equalStr(out, "token=[REDACTED:provider_key]", "expected value-only redaction preserving key=")
+
+	// AWS AKID (synthetic 20-char uppercase/digit: AKIA + 16 chars).
+	akid = "key " + "AKIA" + "9X7M2K4P8Q3R6T1V" + " done"
+	foundAkid = scrub.ScanString(akid, nil)
+	t.equal(len(foundAkid), 1, "expected 1 AKID finding")
+	t.equalStr(foundAkid[0].Rule, "aws_akid", "expected aws_akid rule")
+
+	// Placeholder provider key should be penalised below Certain.
+	fakeGh = "ghp_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	foundFake = scrub.ScanString(fakeGh, nil)
+	t.equal(len(foundFake), 1, "expected 1 finding for placeholder provider key")
+	t.expect(foundFake[0].Confidence < 70, "expected placeholder penalty")
+}
+
+fn testJWTAndAuthHeaderOverlap(t:test.Tester)
+{
+	// Valid base64url JWT header {"alg":"HS256","typ":"JWT"}.
+	jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3QifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	hdr = "Authorization: Bearer " + jwt
+	out, findings = scrub.ScrubString(hdr, scrub.DefaultPolicy())
+	t.equal(len(findings), 1, "expected overlap to resolve to single finding")
+	t.expect((findings[0].Kind == scrub.KindAuthHeader) or (findings[0].Kind == scrub.KindJWT), "expected auth_header or jwt")
+	t.expect(strings.HasPrefix(out, "Authorization: Bearer [REDACTED:"), "expected header name and Bearer scheme preserved")
+	t.expect(!strings.Contains(out, "eyJhbGci"), "expected JWT value redacted")
+
+	// Non-JSON eyJ three-segment string should be penalised heavily.
+	badJwt = "eyJub3Rqc29uMTIz.cGF5bG9hZDEyMzQ1.c2lnbmF0dXJlMTIz"
+	badFound = scrub.ScanString(badJwt, nil)
+	t.equal(len(badFound), 1, "expected 1 low-confidence finding for invalid JWT")
+	t.expect(badFound[0].Confidence < scrub.ConfidenceMedium, "expected invalid JWT below medium confidence")
+}
+
+fn testStructurePreservation(t:test.Tester)
+{
+	// JSON payload stays valid JSON after scrubbing password value.
+	jsonIn = "{\"user\": \"alice\", \"password\": \"S3cr3t!Pass#9941\", \"debug\": true}"
+	jsonOut, findings = scrub.ScrubString(jsonIn, scrub.DefaultPolicy())
+	t.equalStr(jsonOut, "{\"user\": \"alice\", \"password\": \"[REDACTED:password]\", \"debug\": true}", "expected valid JSON with value-only redaction")
+	t.equal(len(findings), 1, "expected 1 password finding")
+
+	// URL credential scrubs password only, preserving scheme, user, and host.
+	urlIn = "postgres://svcuser:MyS3cr3tP4ss@db.internal:5432/app"
+	urlOut, urlFindings = scrub.ScrubString(urlIn, scrub.DefaultPolicy())
+	t.equalStr(urlOut, "postgres://svcuser:[REDACTED:url_cred]@db.internal:5432/app", "expected URL structure preserved")
+	t.equal(len(urlFindings), 1, "expected 1 url_cred finding")
+	t.equal(int64(urlFindings[0].Kind), int64(scrub.KindURLCred), "expected KindURLCred")
+
+	// Template password in URL should be penalised below medium.
+	tmplURL = "postgres://svcuser:${DB_PASS}@db.internal:5432/app"
+	tmplFindings = scrub.ScanString(tmplURL, nil)
+	if len(tmplFindings) > 0
+	{
+		t.expect(tmplFindings[0].Confidence <= scrub.ConfidenceMedium, "expected template URL cred penalised")
+	}
+
+	// Cookie header preserves cookie name.
+	cookieIn = "Set-Cookie: session_id=Xk9mPq3Rt7Vw2Yz5Ab8Cd; HttpOnly; Secure"
+	cookieOut, _ = scrub.ScrubString(cookieIn, scrub.DefaultPolicy())
+	t.equalStr(cookieOut, "Set-Cookie: session_id=[REDACTED:auth_header]; HttpOnly; Secure", "expected cookie name and attributes preserved")
+}
+
+fn testHighConfidenceValidators(t:test.Tester)
+{
+	// Luhn-valid Visa test number.
+	cardText = "card=4111-1111-1111-1111"
+	cardFound = scrub.ScanString(cardText, nil)
+	t.equal(len(cardFound), 1, "expected 1 card finding")
+	t.equal(int64(cardFound[0].Kind), int64(scrub.KindCard), "expected KindCard")
+	t.expect(cardFound[0].Confidence >= 90, "expected boosted confidence with IIN + keyword")
+
+	// Luhn-invalid number should not be flagged as KindCard.
+	badCard = "card=4111-1111-1111-1112"
+	optsCard = scrub.DefaultScanOptions()
+	optsCard.Kinds = scrub.KindCard
+	t.equal(len(scrub.ScanString(badCard, optsCard)), 0, "expected Luhn-invalid card ignored")
+
+	// Mod-97 valid German IBAN (standard ISO example).
+	ibanText = "iban DE89370400440532013000 ok"
+	ibanFound = scrub.ScanString(ibanText, nil)
+	t.equal(len(ibanFound), 1, "expected 1 IBAN finding")
+	t.equal(int64(ibanFound[0].Kind), int64(scrub.KindIBAN), "expected KindIBAN")
+	t.equal(int64(ibanFound[0].Confidence), 85, "expected 85 confidence for valid IBAN")
+
+	// Mod-97 invalid IBAN should not match.
+	badIban = "iban DE89370400440532013001 ok"
+	optsIban = scrub.DefaultScanOptions()
+	optsIban.Kinds = scrub.KindIBAN
+	t.equal(len(scrub.ScanString(badIban, optsIban)), 0, "expected invalid IBAN ignored")
+
+	// Real vs example.com email confidence.
+	realEmail = "contact alice@acme-corp.org now"
+	dummyEmail = "contact alice@example.com now"
+	realFound = scrub.ScanString(realEmail, nil)
+	dummyFound = scrub.ScanString(dummyEmail, nil)
+	t.equal(len(realFound), 1, "expected 1 real email finding")
+	t.equal(len(dummyFound), 1, "expected 1 dummy email finding")
+	t.expect(realFound[0].Confidence >= scrub.ConfidenceHigh, "expected high confidence for real email")
+	t.expect(dummyFound[0].Confidence < scrub.ConfidenceMedium, "expected dummy example.com email penalised below medium")
+}
+
+fn testHighEntropyAndFalsePositives(t:test.Tester)
+{
+	// SHA-256 hex digest (64 hex chars) should be penalised below low confidence.
+	sha = "commit e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	shaFound = scrub.ScanString(sha, nil)
+	for f = shaFound
+	{
+		t.expect(f.Confidence < scrub.ConfidenceLow, "expected SHA-256 hex digest below low confidence")
+	}
+
+	// UUID should be penalised below low confidence.
+	uuid = "req 550e8400-e29b-41d4-a716-446655440000"
+	uuidFound = scrub.ScanString(uuid, nil)
+	for f = uuidFound
+	{
+		t.expect(f.Confidence < scrub.ConfidenceLow, "expected UUID below low confidence")
+	}
+
+	// Standalone mixed-class high-entropy blob should land in Low tier (35-45).
+	blob = "val K9xP2mQ7rT4vW8yZ1aB5cD3eF6gH0jL9"
+	blobFound = scrub.ScanString(blob, nil)
+	t.equal(len(blobFound), 1, "expected 1 standalone high-entropy finding")
+	t.equal(int64(blobFound[0].Kind), int64(scrub.KindHighEntropy), "expected KindHighEntropy")
+	t.expect((blobFound[0].Confidence >= 35) and (blobFound[0].Confidence <= 45), "expected low-tier confidence 35..45")
+}
+
+fn testRedactionModesAndPerKindPolicy(t:test.Tester)
+{
+	// ModeMask.
+	pMask = scrub.DefaultPolicy()
+	pMask.Mode = scrub.ModeMask
+	outMask, _ = scrub.ScrubString("email=alice@acme.org", pMask)
+	t.equalStr(outMask, "email=**************", "expected ModeMask asterisks")
+
+	// ModePartial for email and provider key.
+	pPartial = scrub.DefaultPolicy()
+	pPartial.Mode = scrub.ModePartial
+	outEmail, _ = scrub.ScrubString("alice@acme.org", pPartial)
+	t.equalStr(outEmail, "a***@acme.org", "expected partial email mask")
+	outProv, _ = scrub.ScrubString("ghp_" + "9Xk2Lm7Pq4Rs8Tv1Wz3Yb5Cd6Ef0Gh2Jk4Mn", pPartial)
+	t.equalStr(outProv, "ghp_****k4Mn", "expected partial provider key mask")
+
+	// ModeTokenize determinism with same salt, different output with different salt.
+	pTok1 = scrub.DefaultPolicy()
+	pTok1.Mode = scrub.ModeTokenize
+	pTok1.Salt = strbytes("bundle-salt-001")
+	pTok2 = scrub.DefaultPolicy()
+	pTok2.Mode = scrub.ModeTokenize
+	pTok2.Salt = strbytes("bundle-salt-002")
+
+	t1a, _ = scrub.ScrubString("alice@acme.org and alice@acme.org", pTok1)
+	t1b, _ = scrub.ScrubString("alice@acme.org", pTok1)
+	t2, _ = scrub.ScrubString("alice@acme.org", pTok2)
+	t.expect(strings.HasPrefix(t1b, "[REDACTED:email#"), "expected tokenized prefix")
+	t.equalStr(t1a, t1b + " and " + t1b, "expected identical token for same value and salt")
+	t.expect(t1b != t2, "expected distinct token for different salt")
+
+	// Per-kind threshold & mode overrides.
+	pCustom = scrub.DefaultPolicy()
+	pCustom.MinConfidence = scrub.ConfidenceHigh
+	pCustom.Mode = scrub.ModeTag
+	pCustom.KindMode[scrub.KindEmail] = scrub.ModePartial
+	pCustom.KindThreshold[scrub.KindEmail] = 70
+	mixed = "user alice@acme.org card 4111111111111111"
+	outMixed, _ = scrub.ScrubString(mixed, pCustom)
+	t.equalStr(outMixed, "user a***@acme.org card [REDACTED:card]", "expected per-kind mode override")
+}
+
+fn testScannerReuseAllowlistAndLimits(t:test.Tester)
+{
+	opts = scrub.DefaultScanOptions()
+	opts.Allowlist = ["acme.org"]
+	opts.MaxFindings = 2
+	s = scrub.NewScanner(opts)
+
+	// Allowlisted domain should not be reported.
+	f1 = s.Scan(strbytes("alice@acme.org"))
+	t.equal(len(f1), 0, "expected allowlisted email domain ignored")
+
+	// Reuse scanner across calls (borrow(self) + clear() reuse).
+	f2 = s.Scan(strbytes("a@one.org b@two.org c@three.org"))
+	t.equal(len(f2), 2, "expected MaxFindings cap of 2")
+
+	s.Reset()
+	scrubbed = s.Scrub(strbytes("alice@other.org"), scrub.DefaultPolicy())
+	t.equalStr(str(scrubbed, 0, len(scrubbed)), "[REDACTED:email]", "expected scanner Scrub reuse to work")
+}
+
+fn testStreamScrubber(t:test.Tester)
+{
+	st = scrub.NewStreamScrubber(nil, scrub.DefaultPolicy())
+	// Split a provider token across two chunk boundaries.
+	part1 = "log line 1: token=" + "ghp_9Xk2Lm7Pq4"
+	part2 = "Rs8Tv1Wz3Yb5Cd6Ef0Gh2Jk4Mn\nlog line 2 ok\n"
+	out1 = st.Write(strbytes(part1))
+	out2 = st.Write(strbytes(part2))
+	out3 = st.Flush()
+
+	combined = str(out1, 0, len(out1)) + str(out2, 0, len(out2)) + str(out3, 0, len(out3))
+	t.equalStr(combined, "log line 1: token=[REDACTED:provider_key]\nlog line 2 ok\n", "expected StreamScrubber to catch token split across chunks")
+}
+
+fn testSlogScrubberIntegration(t:test.Tester)
+{
+	sink = new captureSink()
+	slog.SetLevel(slog.Info)
+	slog.SetSink(sink)
+	slog.SetScrubber(scrub.DefaultPolicy())
+
+	slog.InfoLog("login failed for alice@acme.org with password=S3cr3t!Pass#9941")
+	slog.ClearScrubber()
+	slog.InfoLog("plain alice@acme.org")
+	slog.SetSink(nil)
+
+	t.equal(len(sink.lines), 2, "expected 2 captured slog lines")
+	t.expect(strings.Contains(sink.lines[0], "[REDACTED:email]"), "expected slog to scrub email")
+	t.expect(strings.Contains(sink.lines[0], "password=[REDACTED:password]"), "expected slog to scrub password value")
+	t.expect(!strings.Contains(sink.lines[0], "S3cr3t!Pass#9941"), "expected secret absent from scrubbed log")
+	t.expect(strings.Contains(sink.lines[1], "alice@acme.org"), "expected unscrubbed log after ClearScrubber")
+}

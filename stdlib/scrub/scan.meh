@@ -1,0 +1,1120 @@
+@mod scrub
+
+const scrubMaxKVLookbehind:int64 = 32
+const scrubMaxJWTLength:int64 = 4096
+const scrubMaxHighEntropyLen:int64 = 128
+
+// Scanner is a reusable per-message/per-line secret and PII scanner.
+// It reuses its internal findings and scratch buffers across calls via clear().
+class Scanner
+{
+	opts:ScanOptions
+	findings:[]Finding
+	scratch:[]byte
+	freq:[]int64
+	triggers:[]byte
+
+	fn init(opts:ScanOptions)
+	{
+		if opts == nil
+		{
+			self.opts = DefaultScanOptions()
+		}
+		else
+		{
+			self.opts = opts
+		}
+		self.findings = new([]Finding)
+		self.scratch = bytesReserve(64)
+		self.freq = new([]int64)
+		for i = 0; i < 256; i += 1
+		{
+			append(self.freq, 0)
+		}
+		self.triggers = scrubBuildTriggerTable()
+	}
+
+	// Reset clears internal reusable buffers without releasing their capacity.
+	fn Reset()
+	{
+		clear(self.findings)
+		clear(self.scratch)
+	}
+
+	// Scan scans input and returns sorted, non-overlapping findings borrowed from the scanner.
+	fn Scan(input:[]byte) borrow(self) []Finding
+	{
+		clear(self.findings)
+		if (input == nil) or (len(input) == 0)
+		{
+			ret self.findings
+		}
+		kinds = self.opts.Kinds
+		if kinds == 0
+		{
+			kinds = KindAll
+		}
+		minConf = self.opts.MinConfidence
+		if minConf == 0
+		{
+			minConf = 1
+		}
+		n = len(input)
+		i:int64 = 0
+		for i < n
+		{
+			b = input[i]
+			trig = self.triggers[int64(b)]
+			if trig == 0
+			{
+				i += 1
+				continue
+			}
+
+			// 1. PEM private key blocks ("-----BEGIN ... PRIVATE KEY-----").
+			if ((kinds & KindPrivateKey) != 0) and (b == byte('-')) and scrubStartsWith(input, i, "-----BEGIN ")
+			{
+				endPos = self.scanPEM(input, i, minConf)
+				if endPos > i
+				{
+					i = endPos
+					continue
+				}
+			}
+
+			// 2. Auth headers (Authorization, X-Api-Key, Set-Cookie, Cookie).
+			if ((kinds & KindAuthHeader) != 0) and ((b == byte('A')) or (b == byte('a')) or (b == byte('X')) or (b == byte('x')) or (b == byte('S')) or (b == byte('s')) or (b == byte('C')) or (b == byte('c')))
+			{
+				if (i == 0) or !scrubIsAlnum(input[i - 1])
+				{
+					self.scanAuthHeader(input, i, minConf)
+				}
+			}
+
+			// 3. URL credentials (://user:pass@host).
+			if ((kinds & KindURLCred) != 0) and (b == byte(':')) and scrubStartsWith(input, i, "://")
+			{
+				self.scanURLCred(input, i, minConf)
+			}
+
+			// 4. JWT (eyJ... three base64url segments).
+			if ((kinds & KindJWT) != 0) and (b == byte('e')) and scrubStartsWith(input, i, "eyJ")
+			{
+				if (i == 0) or !scrubIsAlnum(input[i - 1])
+				{
+					self.scanJWT(input, i, minConf)
+				}
+			}
+
+			// 5. Provider-prefixed tokens.
+			if ((kinds & KindProviderKey) != 0) and ((b == byte('g')) or (b == byte('A')) or (b == byte('s')) or (b == byte('r')) or (b == byte('x')) or (b == byte('S')) or (b == byte('n')))
+			{
+				self.scanProviderKey(input, i, minConf)
+			}
+
+			// 6. Contextual KV secrets (around '=' or ':').
+			if ((kinds & KindPassword) != 0) and ((b == byte('=')) or (b == byte(':')))
+			{
+				self.scanContextualKV(input, i, minConf)
+			}
+
+			// 7. Email addresses ('@').
+			if ((kinds & KindEmail) != 0) and (b == byte('@'))
+			{
+				self.scanEmail(input, i, minConf)
+			}
+
+			// 8. Credit cards (leading digit).
+			if ((kinds & KindCard) != 0) and scrubIsDigit(b)
+			{
+				if (i == 0) or (!scrubIsAlnum(input[i - 1]) and (input[i - 1] != byte('.')) and (input[i - 1] != byte('_')))
+				{
+					self.scanCard(input, i, minConf)
+				}
+			}
+
+			// 9. IBANs (two uppercase letters + two digits).
+			if ((kinds & KindIBAN) != 0) and scrubIsUpper(b) and ((i + 15) <= n) and scrubIsUpper(input[i + 1]) and scrubIsDigit(input[i + 2]) and scrubIsDigit(input[i + 3])
+			{
+				if (i == 0) or !scrubIsAlnum(input[i - 1])
+				{
+					self.scanIBAN(input, i, minConf)
+				}
+			}
+
+			// 10. Standalone high-entropy tokens.
+			if ((kinds & KindHighEntropy) != 0) and scrubIsAlnum(b)
+			{
+				if (i == 0) or !scrubIsTokenByte(input[i - 1])
+				{
+					self.scanHighEntropy(input, i, minConf)
+				}
+			}
+
+			i += 1
+		}
+
+		scrubResolveOverlaps(self.findings, self.opts.MaxFindings)
+		ret self.findings
+	}
+
+	// Scrub scans input and applies policy in a single linear pass.
+	fn Scrub(input:[]byte, policy:Policy) []byte
+	{
+		if (input == nil) or (len(input) == 0)
+		{
+			ret input
+		}
+		p = policy
+		if p == nil
+		{
+			p = DefaultPolicy()
+		}
+		_ = self.Scan(input)
+		ret scrubApplyPolicy(input, self.findings, p)
+	}
+
+	fn addFinding(input:[]byte, start:int64, end:int64, kind:uint32, score:int64, rule:string, minConf:uint8)
+	{
+		if (end <= start) or (start < 0) or (end > len(input))
+		{
+			ret
+		}
+		clamped = score
+		if clamped < 0
+		{
+			clamped = 0
+		}
+		if clamped > 100
+		{
+			clamped = 100
+		}
+		conf = uint8(clamped)
+		if conf < minConf
+		{
+			ret
+		}
+		if self.isAllowlisted(input, start, end, kind)
+		{
+			ret
+		}
+		append(self.findings, new Finding(start, end, kind, conf, rule))
+	}
+
+	fn isAllowlisted(input:[]byte, start:int64, end:int64, kind:uint32) bool
+	{
+		if (self.opts.Allowlist == nil) or (len(self.opts.Allowlist) == 0)
+		{
+			ret false
+		}
+		for entry = self.opts.Allowlist
+		{
+			if len(entry) == 0
+			{
+				continue
+			}
+			if scrubEqualsExact(input, start, end, entry)
+			{
+				ret true
+			}
+			if kind == KindEmail
+			{
+				// Match domain portion case-insensitively.
+				for j = start; j < end; j += 1
+				{
+					if input[j] == byte('@')
+					{
+						if scrubEqualsFold(input, j + 1, end, entry)
+						{
+							ret true
+						}
+						break
+					}
+				}
+			}
+		}
+		ret false
+	}
+
+	fn scanPEM(input:[]byte, pos:int64, minConf:uint8) int64
+	{
+		// Verify header line contains "PRIVATE KEY-----".
+		n = len(input)
+		lineEnd = pos + 11
+		maxHeader = pos + 96
+		if maxHeader > n
+		{
+			maxHeader = n
+		}
+		foundPriv = false
+		for (lineEnd < maxHeader) and (input[lineEnd] != byte('\n')) and (input[lineEnd] != byte('\r'))
+		{
+			if scrubStartsWith(input, lineEnd, "PRIVATE KEY-----")
+			{
+				foundPriv = true
+				break
+			}
+			lineEnd += 1
+		}
+		if !foundPriv
+		{
+			ret pos
+		}
+		endPos, hasEnd, validBody = scrubFindPEMEnd(input, pos)
+		score:int64 = 98
+		if validBody
+		{
+			score += 2
+		}
+		if !hasEnd
+		{
+			score -= 20
+		}
+		self.addFinding(input, pos, endPos, KindPrivateKey, score, "pem_private_key", minConf)
+		ret endPos
+	}
+
+	fn scanAuthHeader(input:[]byte, pos:int64, minConf:uint8)
+	{
+		n = len(input)
+		valStart:int64 = -1
+		rule = "auth_header"
+		if scrubStartsWithFold(input, pos, n, "authorization:")
+		{
+			p = scrubSkipHorizontalSpace(input, pos + 14)
+			if scrubStartsWithFold(input, p, n, "bearer ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 7)
+				rule = "auth_bearer"
+			}
+			else if scrubStartsWithFold(input, p, n, "basic ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 6)
+				rule = "auth_basic"
+			}
+			else if scrubStartsWithFold(input, p, n, "token ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 6)
+				rule = "auth_token"
+			}
+		}
+		else if scrubStartsWithFold(input, pos, n, "x-api-key:")
+		{
+			valStart = scrubSkipHorizontalSpace(input, pos + 10)
+			rule = "x_api_key"
+		}
+		else if scrubStartsWithFold(input, pos, n, "set-cookie:")
+		{
+			p = scrubSkipHorizontalSpace(input, pos + 11)
+			// Preserve cookie name= and scrub only the value up to ';'.
+			eq = p
+			for (eq < n) and (input[eq] != byte('=')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and (input[eq] != byte(';'))
+			{
+				eq += 1
+			}
+			if (eq < n) and (input[eq] == byte('='))
+			{
+				valStart = eq + 1
+				rule = "set_cookie"
+			}
+		}
+		else if scrubStartsWithFold(input, pos, n, "cookie:")
+		{
+			p = scrubSkipHorizontalSpace(input, pos + 7)
+			eq = p
+			for (eq < n) and (input[eq] != byte('=')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and (input[eq] != byte(';'))
+			{
+				eq += 1
+			}
+			if (eq < n) and (input[eq] == byte('='))
+			{
+				valStart = eq + 1
+				rule = "cookie"
+			}
+		}
+		if (valStart < 0) or (valStart >= n)
+		{
+			ret
+		}
+		// Scan strictly the value (stopping at whitespace, quote, semicolon, or newline).
+		valEnd = valStart
+		maxEnd = valStart + 4096
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		for valEnd < maxEnd
+		{
+			c = input[valEnd]
+			if (c == byte('\n')) or (c == byte('\r')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte(';')) or (c == byte('"')) or (c == byte('\'')) or (c == byte(','))
+			{
+				break
+			}
+			valEnd += 1
+		}
+		valLen = valEnd - valStart
+		if valLen == 0
+		{
+			ret
+		}
+		score:int64 = 88
+		if (valLen < 8) or scrubIsPlaceholder(input, valStart, valEnd)
+		{
+			score -= 25
+		}
+		else
+		{
+			ent = scrubShannonEntropy(input, valStart, valEnd, self.freq)
+			if (ent >= 3.5) or scrubStartsWith(input, valStart, "eyJ")
+			{
+				score += 10
+			}
+		}
+		self.addFinding(input, valStart, valEnd, KindAuthHeader, score, rule, minConf)
+	}
+
+	fn scanURLCred(input:[]byte, pos:int64, minConf:uint8)
+	{
+		// pos points at ':' in "://". Verify ASCII scheme immediately before pos.
+		if (pos == 0) or !scrubIsAlpha(input[pos - 1])
+		{
+			ret
+		}
+		n = len(input)
+		p = pos + 3
+		limit = p + 256
+		if limit > n
+		{
+			limit = n
+		}
+		colonPos:int64 = -1
+		atPos:int64 = -1
+		for p < limit
+		{
+			c = input[p]
+			if (c == byte('/')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte('\n')) or (c == byte('\r')) or (c == byte('"')) or (c == byte('\'')) or (c == byte('?'))
+			{
+				break
+			}
+			if (c == byte(':')) and (colonPos < 0)
+			{
+				colonPos = p
+			}
+			else if c == byte('@')
+			{
+				atPos = p
+				break
+			}
+			p += 1
+		}
+		if (colonPos < 0) or (atPos < 0) or (colonPos <= (pos + 3)) or (atPos <= (colonPos + 1))
+		{
+			ret
+		}
+		// Require a non-empty host char after '@'.
+		if ((atPos + 1) >= n) or (!scrubIsAlnum(input[atPos + 1]) and (input[atPos + 1] != byte('[')))
+		{
+			ret
+		}
+		// Scrub strictly the password span (between ':' and '@') so URL structure stays valid.
+		passStart = colonPos + 1
+		passEnd = atPos
+		score:int64 = 85
+		if scrubIsTemplateValue(input, passStart, passEnd) or scrubIsPlaceholder(input, passStart, passEnd)
+		{
+			score -= 35
+		}
+		else if ((passEnd - passStart) >= 6) and (scrubShannonEntropy(input, passStart, passEnd, self.freq) >= 2.5)
+		{
+			score += 10
+		}
+		self.addFinding(input, passStart, passEnd, KindURLCred, score, "url_cred", minConf)
+	}
+
+	fn scanJWT(input:[]byte, pos:int64, minConf:uint8)
+	{
+		n = len(input)
+		limit = pos + scrubMaxJWTLength
+		if limit > n
+		{
+			limit = n
+		}
+		p = pos
+		dot1:int64 = -1
+		dot2:int64 = -1
+		for p < limit
+		{
+			c = input[p]
+			if c == byte('.')
+			{
+				if dot1 < 0
+				{
+					dot1 = p
+				}
+				else if dot2 < 0
+				{
+					dot2 = p
+				}
+				else
+				{
+					break
+				}
+			}
+			else if !scrubIsBase64URL(c)
+			{
+				break
+			}
+			p += 1
+		}
+		if (dot1 < 0) or (dot2 < 0)
+		{
+			ret
+		}
+		seg0Len = dot1 - pos
+		seg1Len = dot2 - (dot1 + 1)
+		seg2Len = p - (dot2 + 1)
+		if (seg0Len < 8) or (seg1Len < 8) or (seg2Len < 8)
+		{
+			ret
+		}
+		score:int64 = 75
+		if scrubCheckJWTHeader(input, pos, dot1)
+		{
+			score += 20
+		}
+		else
+		{
+			score -= 40
+		}
+		self.addFinding(input, pos, p, KindJWT, score, "jwt", minConf)
+	}
+
+	fn scanProviderKey(input:[]byte, pos:int64, minConf:uint8)
+	{
+		rule, prefixLen, endPos = scrubMatchProviderPrefix(input, pos)
+		if rule == ""
+		{
+			ret
+		}
+		score:int64 = 90
+		bodyStart = pos + prefixLen
+		if scrubIsPlaceholder(input, bodyStart, endPos)
+		{
+			score -= 30
+		}
+		else if scrubShannonEntropy(input, bodyStart, endPos, self.freq) >= 3.5
+		{
+			score += 8
+		}
+		self.addFinding(input, pos, endPos, KindProviderKey, score, rule, minConf)
+	}
+
+	fn scanContextualKV(input:[]byte, sepPos:int64, minConf:uint8)
+	{
+		n = len(input)
+		// Skip "://" (handled by URL creds) and "==".
+		if (input[sepPos] == byte(':')) and scrubStartsWith(input, sepPos, "://")
+		{
+			ret
+		}
+		if (input[sepPos] == byte('=')) and (((sepPos + 1) < n) and (input[sepPos + 1] == byte('=')))
+		{
+			ret
+		}
+		// Scan backward at most scrubMaxKVLookbehind bytes on the same line to find the key token.
+		keyEnd = sepPos
+		for (keyEnd > 0) and ((sepPos - keyEnd) < scrubMaxKVLookbehind)
+		{
+			c = input[keyEnd - 1]
+			if (c == byte(' ')) or (c == byte('\t')) or (c == byte('"')) or (c == byte('\''))
+			{
+				keyEnd -= 1
+			}
+			else
+			{
+				break
+			}
+		}
+		keyStart = keyEnd
+		for (keyStart > 0) and ((sepPos - keyStart) < scrubMaxKVLookbehind)
+		{
+			c = input[keyStart - 1]
+			if (c == byte('\n')) or (c == byte('\r'))
+			{
+				break
+			}
+			if scrubIsAlnum(c) or (c == byte('_')) or (c == byte('-')) or (c == byte('.'))
+			{
+				keyStart -= 1
+			}
+			else
+			{
+				break
+			}
+		}
+		if (keyEnd - keyStart) < 3
+		{
+			ret
+		}
+		// Let scanAuthHeader handle HTTP Authorization / X-Api-Key / Cookie headers so
+		// schemes like "Bearer " or cookie names are preserved rather than scrubbed as KV values.
+		if (input[sepPos] == byte(':')) and (scrubEqualsFold(input, keyStart, keyEnd, "authorization") or scrubEqualsFold(input, keyStart, keyEnd, "x-api-key") or scrubEqualsFold(input, keyStart, keyEnd, "cookie") or scrubEqualsFold(input, keyStart, keyEnd, "set-cookie"))
+		{
+			ret
+		}
+		rule = scrubMatchSensitiveKey(input, keyStart, keyEnd, self.scratch)
+		if rule == ""
+		{
+			ret
+		}
+		// Locate value after separator (skipping horizontal space and opening quote).
+		valStart = scrubSkipHorizontalSpace(input, sepPos + 1)
+		if valStart >= n
+		{
+			ret
+		}
+		quote:byte = 0
+		if (input[valStart] == byte('"')) or (input[valStart] == byte('\''))
+		{
+			quote = input[valStart]
+			valStart += 1
+		}
+		valEnd = valStart
+		maxEnd = valStart + 512
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		for valEnd < maxEnd
+		{
+			c = input[valEnd]
+			if (c == byte('\n')) or (c == byte('\r'))
+			{
+				break
+			}
+			if quote != 0
+			{
+				if (c == byte('\\')) and ((valEnd + 1) < maxEnd)
+				{
+					valEnd += 2
+					continue
+				}
+				if c == quote
+				{
+					break
+				}
+			}
+			else
+			{
+				if (c == byte(' ')) or (c == byte('\t')) or (c == byte('&')) or (c == byte(',')) or (c == byte(';')) or (c == byte('}')) or (c == byte(']')) or (c == byte(')')) or (c == byte('"')) or (c == byte('\''))
+				{
+					break
+				}
+			}
+			valEnd += 1
+		}
+		valLen = valEnd - valStart
+		if valLen < 4
+		{
+			ret
+		}
+		score:int64 = 55
+		if scrubIsBoolOrSmallInt(input, valStart, valEnd) or scrubIsPlaceholder(input, valStart, valEnd)
+		{
+			score -= 30
+		}
+		else
+		{
+			ent = scrubShannonEntropy(input, valStart, valEnd, self.freq)
+			if ent >= 3.3
+			{
+				score += 15
+			}
+			if scrubCharClassCount(input, valStart, valEnd) >= 3
+			{
+				score += 10
+			}
+			if valLen >= 16
+			{
+				score += 10
+			}
+			if scrubLooksLikePathOrIdentifier(input, valStart, valEnd)
+			{
+				score -= 20
+			}
+		}
+		self.addFinding(input, valStart, valEnd, KindPassword, score, rule, minConf)
+	}
+
+	fn scanEmail(input:[]byte, atPos:int64, minConf:uint8)
+	{
+		n = len(input)
+		// Scan local part backward (up to 64 bytes).
+		start = atPos
+		minStart = atPos - 64
+		if minStart < 0
+		{
+			minStart = 0
+		}
+		for start > minStart
+		{
+			c = input[start - 1]
+			if scrubIsAlnum(c) or (c == byte('.')) or (c == byte('_')) or (c == byte('-')) or (c == byte('+')) or (c == byte('%'))
+			{
+				start -= 1
+			}
+			else
+			{
+				break
+			}
+		}
+		// Scan domain part forward (up to 253 bytes).
+		end = atPos + 1
+		maxEnd = atPos + 254
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		for end < maxEnd
+		{
+			c = input[end]
+			if scrubIsAlnum(c) or (c == byte('.')) or (c == byte('-'))
+			{
+				end += 1
+			}
+			else
+			{
+				break
+			}
+		}
+		if !scrubValidEmail(input, start, atPos, end)
+		{
+			ret
+		}
+		// Skip URL credentials (scheme://user:pass@host) where ':' precedes '@'.
+		if (start > 0) and (input[start - 1] == byte(':'))
+		{
+			ret
+		}
+		score:int64 = 78
+		if scrubHasNearbyKeyword(input, start, ["email", "mail", "user", "from", "to"])
+		{
+			score += 10
+		}
+		if scrubIsDummyEmailDomain(input, atPos, end)
+		{
+			score -= 35
+		}
+		// Penalise import-path or git-style references like github.com/foo@v1.0.
+		if (start > 0) and (input[start - 1] == byte('/'))
+		{
+			score -= 30
+		}
+		self.addFinding(input, start, end, KindEmail, score, "email", minConf)
+	}
+
+	fn scanCard(input:[]byte, pos:int64, minConf:uint8)
+	{
+		n = len(input)
+		end = pos
+		digits:int64 = 0
+		maxEnd = pos + 28
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		for end < maxEnd
+		{
+			c = input[end]
+			if scrubIsDigit(c)
+			{
+				digits += 1
+				end += 1
+			}
+			else if ((c == byte('-')) or (c == byte(' '))) and ((end + 1) < maxEnd) and scrubIsDigit(input[end + 1])
+			{
+				end += 1
+			}
+			else
+			{
+				break
+			}
+		}
+		if (digits < 13) or (digits > 19)
+		{
+			ret
+		}
+		// Reject if immediately followed by alnum/hex (part of a longer ID or hex string).
+		if (end < n) and (scrubIsAlnum(input[end]) or (input[end] == byte('_')))
+		{
+			ret
+		}
+		// Only emit if Luhn passes (otherwise raw score 35 is noisy).
+		if !scrubValidLuhn(input, pos, end)
+		{
+			ret
+		}
+		score:int64 = 80
+		if scrubKnownCardIIN(input, pos, end)
+		{
+			score += 10
+		}
+		if scrubHasNearbyKeyword(input, pos, ["card", "cc", "pan", "visa", "mastercard", "amex"])
+		{
+			score += 10
+		}
+		if ((pos > 0) and (input[pos - 1] == byte('/'))) or ((end < n) and (input[end] == byte('/')))
+		{
+			score -= 40
+		}
+		self.addFinding(input, pos, end, KindCard, score, "card", minConf)
+	}
+
+	fn scanIBAN(input:[]byte, pos:int64, minConf:uint8)
+	{
+		n = len(input)
+		end = pos + 4
+		maxEnd = pos + 42
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		alnumCount:int64 = 4
+		for (end < maxEnd) and (alnumCount < 34)
+		{
+			c = input[end]
+			if scrubIsUpper(c) or scrubIsDigit(c)
+			{
+				alnumCount += 1
+				end += 1
+			}
+			else if (c == byte(' ')) and ((end + 1) < maxEnd) and (scrubIsUpper(input[end + 1]) or scrubIsDigit(input[end + 1]))
+			{
+				end += 1
+			}
+			else
+			{
+				break
+			}
+		}
+		if alnumCount < 15
+		{
+			ret
+		}
+		ok, knownCountry = scrubValidIBAN(input, pos, end)
+		if !ok
+		{
+			ret
+		}
+		score:int64 = 85
+		if !knownCountry
+		{
+			score -= 30
+		}
+		self.addFinding(input, pos, end, KindIBAN, score, "iban", minConf)
+	}
+
+	fn scanHighEntropy(input:[]byte, pos:int64, minConf:uint8)
+	{
+		n = len(input)
+		end = pos
+		limit = pos + scrubMaxHighEntropyLen + 1
+		if limit > n
+		{
+			limit = n
+		}
+		for end < limit
+		{
+			c = input[end]
+			if scrubIsAlnum(c) or (c == byte('_')) or (c == byte('-')) or (c == byte('+')) or (c == byte('/')) or (c == byte('='))
+			{
+				end += 1
+			}
+			else
+			{
+				break
+			}
+		}
+		tokLen = end - pos
+		if (tokLen < 20) or (tokLen > scrubMaxHighEntropyLen)
+		{
+			ret
+		}
+		if scrubIsPlaceholder(input, pos, end)
+		{
+			ret
+		}
+		score:int64 = 20
+		ent = scrubShannonEntropy(input, pos, end, self.freq)
+		if ent >= 4.2
+		{
+			score += 15
+		}
+		if scrubCharClassCount(input, pos, end) >= 3
+		{
+			score += 10
+		}
+		if scrubIsPureHex(input, pos, end) and ((tokLen == 32) or (tokLen == 40) or (tokLen == 64))
+		{
+			score -= 25
+		}
+		if scrubLooksLikeUUID(input, pos, end) or scrubLooksLikePathOrIdentifier(input, pos, end)
+		{
+			score -= 20
+		}
+		self.addFinding(input, pos, end, KindHighEntropy, score, "high_entropy", minConf)
+	}
+}
+
+// NewScanner constructs a reusable Scanner with the provided ScanOptions (or defaults when nil).
+fn NewScanner(opts:ScanOptions) Scanner
+{
+	ret new Scanner(opts)
+}
+
+// ScanBytes scans input once and returns sorted, non-overlapping findings.
+fn ScanBytes(input:[]byte, opts:ScanOptions) []Finding
+{
+	s = new Scanner(opts)
+	found = s.Scan(input)
+	out = new([]Finding)
+	for f = found
+	{
+		append(out, f)
+	}
+	ret out
+}
+
+// ScanString scans a UTF-8 string once and returns sorted, non-overlapping findings.
+fn ScanString(input:string, opts:ScanOptions) []Finding
+{
+	ret ScanBytes(strbytes(input), opts)
+}
+
+fn scrubBuildTriggerTable() []byte
+{
+	tbl = bytes(256)
+	// '-' PEM, '@' email, ':' URL/KV, '=' KV.
+	tbl[int64(byte('-'))] = 1
+	tbl[int64(byte('@'))] = 1
+	tbl[int64(byte(':'))] = 1
+	tbl[int64(byte('='))] = 1
+	// Alphanumeric characters trigger provider keys, auth headers, JWT, cards, IBANs, high-entropy tokens.
+	for c = int64(byte('0')); c <= int64(byte('9')); c += 1
+	{
+		tbl[c] = 1
+	}
+	for c = int64(byte('A')); c <= int64(byte('Z')); c += 1
+	{
+		tbl[c] = 1
+	}
+	for c = int64(byte('a')); c <= int64(byte('z')); c += 1
+	{
+		tbl[c] = 1
+	}
+	ret tbl
+}
+
+fn scrubSkipHorizontalSpace(data:[]byte, pos:int64) int64
+{
+	p = pos
+	n = len(data)
+	for (p < n) and ((data[p] == byte(' ')) or (data[p] == byte('\t')))
+	{
+		p += 1
+	}
+	ret p
+}
+
+fn scrubMatchSensitiveKey(data:[]byte, start:int64, end:int64, scratch:[]byte) string
+{
+	clear(scratch)
+	for i = start; i < end; i += 1
+	{
+		append(scratch, scrubLowerByte(data[i]))
+	}
+	if scrubContainsLiteral(scratch, "password") or scrubContainsLiteral(scratch, "passwd") or scrubEqualsExact(scratch, 0, len(scratch), "pass") or scrubEqualsExact(scratch, 0, len(scratch), "pwd")
+	{
+		ret "kv_password"
+	}
+	if scrubContainsLiteral(scratch, "secret")
+	{
+		ret "kv_secret"
+	}
+	if scrubContainsLiteral(scratch, "api_key") or scrubContainsLiteral(scratch, "apikey") or scrubContainsLiteral(scratch, "api-key")
+	{
+		ret "kv_apikey"
+	}
+	if scrubContainsLiteral(scratch, "token")
+	{
+		ret "kv_token"
+	}
+	if scrubContainsLiteral(scratch, "private_key") or scrubContainsLiteral(scratch, "privkey") or scrubEqualsExact(scratch, 0, len(scratch), "private")
+	{
+		ret "kv_private"
+	}
+	if scrubContainsLiteral(scratch, "session")
+	{
+		ret "kv_session"
+	}
+	if scrubContainsLiteral(scratch, "auth")
+	{
+		ret "kv_auth"
+	}
+	ret ""
+}
+
+fn scrubContainsLiteral(haystack:[]byte, needle:string) bool
+{
+	nb = strbytes(needle)
+	nl = len(nb)
+	hl = len(haystack)
+	if (nl == 0) or (nl > hl)
+	{
+		ret false
+	}
+	for i = 0; i <= (hl - nl); i += 1
+	{
+		matched = true
+		for j = 0; j < nl; j += 1
+		{
+			if haystack[i + j] != nb[j]
+			{
+				matched = false
+				break
+			}
+		}
+		if matched
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn scrubHasNearbyKeyword(data:[]byte, pos:int64, words:[]string) bool
+{
+	start = pos - 32
+	if start < 0
+	{
+		start = 0
+	}
+	// Stop at previous newline.
+	for i = pos - 1; i >= start; i -= 1
+	{
+		if (data[i] == byte('\n')) or (data[i] == byte('\r'))
+		{
+			start = i + 1
+			break
+		}
+	}
+	for w = words
+	{
+		wb = strbytes(w)
+		wl = len(wb)
+		if (wl == 0) or ((pos - start) < wl)
+		{
+			continue
+		}
+		for i = start; i <= (pos - wl); i += 1
+		{
+			if scrubStartsWithFold(data, i, pos, w)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn scrubFindingBetterOrder(a:Finding, b:Finding) bool
+{
+	if a.Start != b.Start
+	{
+		ret a.Start < b.Start
+	}
+	if a.Confidence != b.Confidence
+	{
+		ret a.Confidence > b.Confidence
+	}
+	ret (a.End - a.Start) > (b.End - b.Start)
+}
+
+fn scrubFindingWinsOverlap(a:Finding, b:Finding) bool
+{
+	if a.Confidence != b.Confidence
+	{
+		ret a.Confidence > b.Confidence
+	}
+	lenA = a.End - a.Start
+	lenB = b.End - b.Start
+	if lenA != lenB
+	{
+		ret lenA > lenB
+	}
+	ret a.Start <= b.Start
+}
+
+fn scrubResolveOverlaps(findings:[]Finding, maxFindings:int64)
+{
+	n = len(findings)
+	if n <= 1
+	{
+		if (maxFindings > 0) and (n > maxFindings)
+		{
+			truncate(findings, maxFindings)
+		}
+		ret
+	}
+	// Insertion sort (findings per message are small and nearly sorted by Start).
+	for i = 1; i < n; i += 1
+	{
+		cur = findings[i]
+		j = i - 1
+		for (j >= 0) and scrubFindingBetterOrder(cur, findings[j])
+		{
+			findings[j + 1] = findings[j]
+			j -= 1
+		}
+		findings[j + 1] = cur
+	}
+	// Linear overlap resolution: keep higher confidence, then wider span, then earlier start.
+	writeIdx:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		cand = findings[i]
+		if writeIdx == 0
+		{
+			findings[0] = cand
+			writeIdx = 1
+			continue
+		}
+		prev = findings[writeIdx - 1]
+		if cand.Start < prev.End
+		{
+			if !scrubFindingWinsOverlap(prev, cand)
+			{
+				// cand beats prev; also drop any earlier kept findings overlapped by cand.
+				findings[writeIdx - 1] = cand
+				for (writeIdx >= 2) and (findings[writeIdx - 1].Start < findings[writeIdx - 2].End)
+				{
+					if scrubFindingWinsOverlap(findings[writeIdx - 2], findings[writeIdx - 1])
+					{
+						writeIdx -= 1
+						break
+					}
+					findings[writeIdx - 2] = findings[writeIdx - 1]
+					writeIdx -= 1
+				}
+			}
+			continue
+		}
+		findings[writeIdx] = cand
+		writeIdx += 1
+	}
+	if (maxFindings > 0) and (writeIdx > maxFindings)
+	{
+		writeIdx = maxFindings
+	}
+	truncate(findings, writeIdx)
+}
