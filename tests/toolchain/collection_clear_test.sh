@@ -114,6 +114,16 @@ fn main()
 		println("FAIL: bytes clear")
 		exit(1)
 	}
+	// 2b. bytesView + clear + append must detach instead of mutating parent
+	parent = strbytes("hello")
+	view = parent[0:5]
+	clear(view)
+	append(view, byte('X'))
+	if (parent[0] != byte('h')) or (len(view) != 1) or (view[0] != byte('X'))
+	{
+		println("FAIL: bytesView clear+append mutated parent")
+		exit(1)
+	}
 
 	// 3. []string
 	strs = new([]string)
