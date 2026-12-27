@@ -264,3 +264,67 @@ fn testSlogScrubberIntegration(t:test.Tester)
 	t.expect(!strings.Contains(sink.lines[0], "S3cr3t!Pass#9941"), "expected secret absent from scrubbed log")
 	t.expect(strings.Contains(sink.lines[1], "alice@acme.org"), "expected unscrubbed log after ClearScrubber")
 }
+
+fn testAuditRegressions(t:test.Tester)
+{
+	p = scrub.DefaultPolicy()
+
+	// 1. JSON-serialized Authorization, X-Api-Key, and Cookie headers.
+	jsonHdr = "{\"Authorization\": \"Bearer opaque_secret_12345\", \"X-Api-Key\": \"secret_key_98765\", \"Cookie\": \"sid=9xK2mP7qR4vW8yZ1aB5c; PHPSESSID=abc123def456\"}"
+	jsonOut, _ = scrub.ScrubString(jsonHdr, p)
+	t.equalStr(jsonOut, "{\"Authorization\": \"Bearer [REDACTED:auth_header]\", \"X-Api-Key\": \"[REDACTED:auth_header]\", \"Cookie\": \"sid=[REDACTED:auth_header]; PHPSESSID=[REDACTED:auth_header]\"}", "expected JSON auth headers and multi-cookies scrubbed preserving structure")
+
+	// 2. Multi-value HTTP Cookie header scrubs all cookie values (not just the first).
+	multiCookie = "Cookie: theme=dark; sid=9xK2mP7qR4vW8yZ1aB5c; PHPSESSID=abc123def456"
+	cookieOut, _ = scrub.ScrubString(multiCookie, p)
+	t.equalStr(cookieOut, "Cookie: theme=[REDACTED:auth_header]; sid=[REDACTED:auth_header]; PHPSESSID=[REDACTED:auth_header]", "expected all HTTP Cookie values scrubbed")
+
+	// 3. mailto:, email:, and from: without space are detected.
+	mailtoOut, _ = scrub.ScrubString("mailto:alice@acme.org email:bob@acme.org from:carol@acme.org", p)
+	t.equalStr(mailtoOut, "mailto:[REDACTED:email] email:[REDACTED:email] from:[REDACTED:email]", "expected colon-prefixed emails scrubbed")
+
+	// 4. StreamScrubber PEM split inside -----END line still scores Certain (100).
+	pCertain = scrub.DefaultPolicy()
+	pCertain.MinConfidence = scrub.ConfidenceCertain
+	st = scrub.NewStreamScrubber(nil, pCertain)
+	pemPart1 = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n-----END RSA"
+	pemPart2 = " PRIVATE KEY-----\nafter\n"
+	o1 = st.Write(strbytes(pemPart1))
+	o2 = st.Write(strbytes(pemPart2))
+	o3 = st.Flush()
+	pemCombined = str(o1, 0, len(o1)) + str(o2, 0, len(o2)) + str(o3, 0, len(o3))
+	t.equalStr(pemCombined, "before\n[REDACTED:private_key]\nafter\n", "expected split -----END PEM block to score Certain and redact cleanly")
+
+	// 5. URL with email username catches password.
+	emailURL = "postgres://alice@acme.org:S3cr3tP4ss@db.internal:5432/app"
+	emailURLOut, _ = scrub.ScrubString(emailURL, p)
+	t.expect(strings.Contains(emailURLOut, ":[REDACTED:url_cred]@db.internal:5432/app"), "expected password in email-username URL redacted")
+	t.expect(!strings.Contains(emailURLOut, "S3cr3tP4ss"), "expected URL password absent")
+
+	// 6. Policy-exempt high-confidence KindEmail does not shadow KindPassword.
+	pNoEmail = scrub.DefaultPolicy()
+	pNoEmail.MinConfidence = scrub.ConfidenceMedium
+	pNoEmail.KindThreshold[scrub.KindEmail] = 95
+	shadowOut, _ = scrub.ScrubString("password=alice@acme.org", pNoEmail)
+	t.equalStr(shadowOut, "password=[REDACTED:password]", "expected exempt KindEmail not to shadow KindPassword")
+
+	// 7. URL #fragment preserved on unquoted KV values.
+	fragOut, _ = scrub.ScrubString("https://app.internal/cb?token=S3cr3tTok99#section", p)
+	t.equalStr(fragOut, "https://app.internal/cb?token=[REDACTED:password]#section", "expected URL #fragment preserved")
+
+	// 8. IBAN right-boundary and Card leading hyphen-digit guards.
+	optsIban = scrub.DefaultScanOptions()
+	optsIban.Kinds = scrub.KindIBAN
+	t.equal(len(scrub.ScanString("DE89370400440532013000EXTRA", optsIban)), 0, "expected IBAN with trailing alnum rejected")
+	optsCard = scrub.DefaultScanOptions()
+	optsCard.Kinds = scrub.KindCard
+	t.equal(len(scrub.ScanString("1234-4111-1111-1111-1111", optsCard)), 0, "expected card preceded by digit-hyphen rejected")
+
+	// 9. Explicit KindThreshold[kind] = 0 honored in ScrubBytes.
+	pZero = scrub.DefaultPolicy()
+	pZero.MinConfidence = scrub.ConfidenceCertain
+	pZero.KindThreshold[scrub.KindHighEntropy] = 0
+	zeroOut, zeroFound = scrub.ScrubString("val K9xP2mQ7rT4vW8yZ1aB5cD3eF6gH0jL9", pZero)
+	t.equal(len(zeroFound), 1, "expected KindThreshold=0 to admit low-confidence high-entropy finding")
+	t.equalStr(zeroOut, "val [REDACTED:high_entropy]", "expected KindThreshold=0 finding redacted")
+}

@@ -4,6 +4,8 @@ const scrubMaxKVLookbehind:int64 = 32
 const scrubMaxJWTLength:int64 = 4096
 const scrubMaxHighEntropyLen:int64 = 128
 
+mut scrubCachedTriggers:[]byte = nil
+
 // Scanner is a reusable per-message/per-line secret and PII scanner.
 // It reuses its internal findings and scratch buffers across calls via clear().
 class Scanner
@@ -31,7 +33,7 @@ class Scanner
 		{
 			append(self.freq, 0)
 		}
-		self.triggers = scrubBuildTriggerTable()
+		self.triggers = scrubGetTriggerTable()
 	}
 
 	// Reset clears internal reusable buffers without releasing their capacity.
@@ -44,6 +46,11 @@ class Scanner
 	// Scan scans input and returns sorted, non-overlapping findings borrowed from the scanner.
 	fn Scan(input:[]byte) borrow(self) []Finding
 	{
+		ret self.scanInternal(input, nil)
+	}
+
+	fn scanInternal(input:[]byte, policy:Policy) borrow(self) []Finding
+	{
 		clear(self.findings)
 		if (input == nil) or (len(input) == 0)
 		{
@@ -55,7 +62,7 @@ class Scanner
 			kinds = KindAll
 		}
 		minConf = self.opts.MinConfidence
-		if minConf == 0
+		if (policy == nil) and (minConf == 0)
 		{
 			minConf = 1
 		}
@@ -74,7 +81,7 @@ class Scanner
 			// 1. PEM private key blocks ("-----BEGIN ... PRIVATE KEY-----").
 			if ((kinds & KindPrivateKey) != 0) and (b == byte('-')) and scrubStartsWith(input, i, "-----BEGIN ")
 			{
-				endPos = self.scanPEM(input, i, minConf)
+				endPos = self.scanPEM(input, i, minConf, policy)
 				if endPos > i
 				{
 					i = endPos
@@ -82,19 +89,19 @@ class Scanner
 				}
 			}
 
-			// 2. Auth headers (Authorization, X-Api-Key, Set-Cookie, Cookie).
+			// 2. Auth headers (Authorization, X-Api-Key, Set-Cookie, Cookie) in HTTP or JSON.
 			if ((kinds & KindAuthHeader) != 0) and ((b == byte('A')) or (b == byte('a')) or (b == byte('X')) or (b == byte('x')) or (b == byte('S')) or (b == byte('s')) or (b == byte('C')) or (b == byte('c')))
 			{
 				if (i == 0) or !scrubIsAlnum(input[i - 1])
 				{
-					self.scanAuthHeader(input, i, minConf)
+					self.scanAuthHeader(input, i, minConf, policy)
 				}
 			}
 
 			// 3. URL credentials (://user:pass@host).
 			if ((kinds & KindURLCred) != 0) and (b == byte(':')) and scrubStartsWith(input, i, "://")
 			{
-				self.scanURLCred(input, i, minConf)
+				self.scanURLCred(input, i, minConf, policy)
 			}
 
 			// 4. JWT (eyJ... three base64url segments).
@@ -102,34 +109,39 @@ class Scanner
 			{
 				if (i == 0) or !scrubIsAlnum(input[i - 1])
 				{
-					self.scanJWT(input, i, minConf)
+					self.scanJWT(input, i, minConf, policy)
 				}
 			}
 
 			// 5. Provider-prefixed tokens.
 			if ((kinds & KindProviderKey) != 0) and ((b == byte('g')) or (b == byte('A')) or (b == byte('s')) or (b == byte('r')) or (b == byte('x')) or (b == byte('S')) or (b == byte('n')))
 			{
-				self.scanProviderKey(input, i, minConf)
+				self.scanProviderKey(input, i, minConf, policy)
 			}
 
 			// 6. Contextual KV secrets (around '=' or ':').
 			if ((kinds & KindPassword) != 0) and ((b == byte('=')) or (b == byte(':')))
 			{
-				self.scanContextualKV(input, i, minConf)
+				self.scanContextualKV(input, i, minConf, policy)
 			}
 
 			// 7. Email addresses ('@').
 			if ((kinds & KindEmail) != 0) and (b == byte('@'))
 			{
-				self.scanEmail(input, i, minConf)
+				self.scanEmail(input, i, minConf, policy)
 			}
 
 			// 8. Credit cards (leading digit).
 			if ((kinds & KindCard) != 0) and scrubIsDigit(b)
 			{
-				if (i == 0) or (!scrubIsAlnum(input[i - 1]) and (input[i - 1] != byte('.')) and (input[i - 1] != byte('_')))
+				prevOk = (i == 0) or (!scrubIsAlnum(input[i - 1]) and (input[i - 1] != byte('.')) and (input[i - 1] != byte('_')))
+				if prevOk and (i >= 2) and (input[i - 1] == byte('-')) and scrubIsDigit(input[i - 2])
 				{
-					self.scanCard(input, i, minConf)
+					prevOk = false
+				}
+				if prevOk
+				{
+					self.scanCard(input, i, minConf, policy)
 				}
 			}
 
@@ -138,7 +150,7 @@ class Scanner
 			{
 				if (i == 0) or !scrubIsAlnum(input[i - 1])
 				{
-					self.scanIBAN(input, i, minConf)
+					self.scanIBAN(input, i, minConf, policy)
 				}
 			}
 
@@ -147,7 +159,7 @@ class Scanner
 			{
 				if (i == 0) or !scrubIsTokenByte(input[i - 1])
 				{
-					self.scanHighEntropy(input, i, minConf)
+					self.scanHighEntropy(input, i, minConf, policy)
 				}
 			}
 
@@ -170,11 +182,11 @@ class Scanner
 		{
 			p = DefaultPolicy()
 		}
-		_ = self.Scan(input)
+		_ = self.scanInternal(input, p)
 		ret scrubApplyPolicy(input, self.findings, p)
 	}
 
-	fn addFinding(input:[]byte, start:int64, end:int64, kind:uint32, score:int64, rule:string, minConf:uint8)
+	fn addFinding(input:[]byte, start:int64, end:int64, kind:uint32, score:int64, rule:string, minConf:uint8, policy:Policy)
 	{
 		if (end <= start) or (start < 0) or (end > len(input))
 		{
@@ -191,6 +203,10 @@ class Scanner
 		}
 		conf = uint8(clamped)
 		if conf < minConf
+		{
+			ret
+		}
+		if (policy != nil) and (conf < scrubPolicyThreshold(policy, kind))
 		{
 			ret
 		}
@@ -236,7 +252,7 @@ class Scanner
 		ret false
 	}
 
-	fn scanPEM(input:[]byte, pos:int64, minConf:uint8) int64
+	fn scanPEM(input:[]byte, pos:int64, minConf:uint8, policy:Policy) int64
 	{
 		// Verify header line contains "PRIVATE KEY-----".
 		n = len(input)
@@ -270,88 +286,12 @@ class Scanner
 		{
 			score -= 20
 		}
-		self.addFinding(input, pos, endPos, KindPrivateKey, score, "pem_private_key", minConf)
+		self.addFinding(input, pos, endPos, KindPrivateKey, score, "pem_private_key", minConf, policy)
 		ret endPos
 	}
 
-	fn scanAuthHeader(input:[]byte, pos:int64, minConf:uint8)
+	fn emitAuthValue(input:[]byte, valStart:int64, valEnd:int64, rule:string, minConf:uint8, policy:Policy)
 	{
-		n = len(input)
-		valStart:int64 = -1
-		rule = "auth_header"
-		if scrubStartsWithFold(input, pos, n, "authorization:")
-		{
-			p = scrubSkipHorizontalSpace(input, pos + 14)
-			if scrubStartsWithFold(input, p, n, "bearer ")
-			{
-				valStart = scrubSkipHorizontalSpace(input, p + 7)
-				rule = "auth_bearer"
-			}
-			else if scrubStartsWithFold(input, p, n, "basic ")
-			{
-				valStart = scrubSkipHorizontalSpace(input, p + 6)
-				rule = "auth_basic"
-			}
-			else if scrubStartsWithFold(input, p, n, "token ")
-			{
-				valStart = scrubSkipHorizontalSpace(input, p + 6)
-				rule = "auth_token"
-			}
-		}
-		else if scrubStartsWithFold(input, pos, n, "x-api-key:")
-		{
-			valStart = scrubSkipHorizontalSpace(input, pos + 10)
-			rule = "x_api_key"
-		}
-		else if scrubStartsWithFold(input, pos, n, "set-cookie:")
-		{
-			p = scrubSkipHorizontalSpace(input, pos + 11)
-			// Preserve cookie name= and scrub only the value up to ';'.
-			eq = p
-			for (eq < n) and (input[eq] != byte('=')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and (input[eq] != byte(';'))
-			{
-				eq += 1
-			}
-			if (eq < n) and (input[eq] == byte('='))
-			{
-				valStart = eq + 1
-				rule = "set_cookie"
-			}
-		}
-		else if scrubStartsWithFold(input, pos, n, "cookie:")
-		{
-			p = scrubSkipHorizontalSpace(input, pos + 7)
-			eq = p
-			for (eq < n) and (input[eq] != byte('=')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and (input[eq] != byte(';'))
-			{
-				eq += 1
-			}
-			if (eq < n) and (input[eq] == byte('='))
-			{
-				valStart = eq + 1
-				rule = "cookie"
-			}
-		}
-		if (valStart < 0) or (valStart >= n)
-		{
-			ret
-		}
-		// Scan strictly the value (stopping at whitespace, quote, semicolon, or newline).
-		valEnd = valStart
-		maxEnd = valStart + 4096
-		if maxEnd > n
-		{
-			maxEnd = n
-		}
-		for valEnd < maxEnd
-		{
-			c = input[valEnd]
-			if (c == byte('\n')) or (c == byte('\r')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte(';')) or (c == byte('"')) or (c == byte('\'')) or (c == byte(','))
-			{
-				break
-			}
-			valEnd += 1
-		}
 		valLen = valEnd - valStart
 		if valLen == 0
 		{
@@ -370,10 +310,197 @@ class Scanner
 				score += 10
 			}
 		}
-		self.addFinding(input, valStart, valEnd, KindAuthHeader, score, rule, minConf)
+		self.addFinding(input, valStart, valEnd, KindAuthHeader, score, rule, minConf, policy)
 	}
 
-	fn scanURLCred(input:[]byte, pos:int64, minConf:uint8)
+	fn scanAuthHeader(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
+	{
+		n = len(input)
+		headerKind:int64 = 0
+		afterName:int64 = -1
+		if scrubStartsWithFold(input, pos, n, "authorization")
+		{
+			headerKind = 1
+			afterName = pos + 13
+		}
+		else if scrubStartsWithFold(input, pos, n, "x-api-key")
+		{
+			headerKind = 2
+			afterName = pos + 9
+		}
+		else if scrubStartsWithFold(input, pos, n, "set-cookie")
+		{
+			headerKind = 3
+			afterName = pos + 10
+		}
+		else if scrubStartsWithFold(input, pos, n, "cookie")
+		{
+			headerKind = 4
+			afterName = pos + 6
+		}
+		if (headerKind == 0) or (afterName >= n)
+		{
+			ret
+		}
+		// Allow optional closing quote (JSON key like "Authorization": "Bearer ...") before ':'.
+		sep = afterName
+		if (input[sep] == byte('"')) or (input[sep] == byte('\''))
+		{
+			sep += 1
+		}
+		sep = scrubSkipHorizontalSpace(input, sep)
+		if (sep >= n) or (input[sep] != byte(':'))
+		{
+			ret
+		}
+		p = scrubSkipHorizontalSpace(input, sep + 1)
+		if p >= n
+		{
+			ret
+		}
+		// Optional opening quote around JSON header value.
+		valQuote:byte = 0
+		if (input[p] == byte('"')) or (input[p] == byte('\''))
+		{
+			valQuote = input[p]
+			p += 1
+		}
+		if p >= n
+		{
+			ret
+		}
+
+		// Cookie: scrub every ';'-separated name=value pair on the line / JSON string.
+		if headerKind == 4
+		{
+			maxEnd = p + 4096
+			if maxEnd > n
+			{
+				maxEnd = n
+			}
+			cur = p
+			for cur < maxEnd
+			{
+				cur = scrubSkipHorizontalSpace(input, cur)
+				if (cur >= maxEnd) or (input[cur] == byte('\n')) or (input[cur] == byte('\r'))
+				{
+					break
+				}
+				if (valQuote != 0) and (input[cur] == valQuote)
+				{
+					break
+				}
+				eq = cur
+				for (eq < maxEnd) and (input[eq] != byte('=')) and (input[eq] != byte(';')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and ((valQuote == 0) or (input[eq] != valQuote))
+				{
+					eq += 1
+				}
+				if (eq >= maxEnd) or (input[eq] != byte('='))
+				{
+					if (eq < maxEnd) and (input[eq] == byte(';'))
+					{
+						cur = eq + 1
+						continue
+					}
+					break
+				}
+				valStart = eq + 1
+				valEnd = valStart
+				for valEnd < maxEnd
+				{
+					c = input[valEnd]
+					if (c == byte(';')) or (c == byte('\n')) or (c == byte('\r')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte('"')) or (c == byte('\''))
+					{
+						break
+					}
+					valEnd += 1
+				}
+				self.emitAuthValue(input, valStart, valEnd, "cookie", minConf, policy)
+				// Advance past ';' to next cookie pair.
+				next = valEnd
+				for (next < maxEnd) and (input[next] != byte(';')) and (input[next] != byte('\n')) and (input[next] != byte('\r')) and ((valQuote == 0) or (input[next] != valQuote))
+				{
+					next += 1
+				}
+				if (next < maxEnd) and (input[next] == byte(';'))
+				{
+					cur = next + 1
+				}
+				else
+				{
+					break
+				}
+			}
+			ret
+		}
+
+		valStart:int64 = -1
+		rule = "auth_header"
+		if headerKind == 1
+		{
+			if scrubStartsWithFold(input, p, n, "bearer ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 7)
+				rule = "auth_bearer"
+			}
+			else if scrubStartsWithFold(input, p, n, "basic ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 6)
+				rule = "auth_basic"
+			}
+			else if scrubStartsWithFold(input, p, n, "token ")
+			{
+				valStart = scrubSkipHorizontalSpace(input, p + 6)
+				rule = "auth_token"
+			}
+			else if valQuote != 0
+			{
+				valStart = p
+				rule = "auth_header"
+			}
+		}
+		else if headerKind == 2
+		{
+			valStart = p
+			rule = "x_api_key"
+		}
+		else if headerKind == 3
+		{
+			// Preserve cookie name= and scrub only the first value up to ';' so attributes stay intact.
+			eq = p
+			for (eq < n) and (input[eq] != byte('=')) and (input[eq] != byte('\n')) and (input[eq] != byte('\r')) and (input[eq] != byte(';')) and ((valQuote == 0) or (input[eq] != valQuote))
+			{
+				eq += 1
+			}
+			if (eq < n) and (input[eq] == byte('='))
+			{
+				valStart = eq + 1
+				rule = "set_cookie"
+			}
+		}
+		if (valStart < 0) or (valStart >= n)
+		{
+			ret
+		}
+		valEnd = valStart
+		maxEnd = valStart + 4096
+		if maxEnd > n
+		{
+			maxEnd = n
+		}
+		for valEnd < maxEnd
+		{
+			c = input[valEnd]
+			if (c == byte('\n')) or (c == byte('\r')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte(';')) or (c == byte('"')) or (c == byte('\'')) or (c == byte(','))
+			{
+				break
+			}
+			valEnd += 1
+		}
+		self.emitAuthValue(input, valStart, valEnd, rule, minConf, policy)
+	}
+
+	fn scanURLCred(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		// pos points at ':' in "://". Verify ASCII scheme immediately before pos.
 		if (pos == 0) or !scrubIsAlpha(input[pos - 1])
@@ -387,27 +514,36 @@ class Scanner
 		{
 			limit = n
 		}
-		colonPos:int64 = -1
+		// Scan the full authority to find the last '@' (supporting email usernames like user@org:pass@host).
+		authEnd = p
 		atPos:int64 = -1
-		for p < limit
+		for authEnd < limit
 		{
-			c = input[p]
-			if (c == byte('/')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte('\n')) or (c == byte('\r')) or (c == byte('"')) or (c == byte('\'')) or (c == byte('?'))
+			c = input[authEnd]
+			if (c == byte('/')) or (c == byte(' ')) or (c == byte('\t')) or (c == byte('\n')) or (c == byte('\r')) or (c == byte('"')) or (c == byte('\'')) or (c == byte('?')) or (c == byte('#'))
 			{
 				break
 			}
-			if (c == byte(':')) and (colonPos < 0)
+			if c == byte('@')
 			{
-				colonPos = p
+				atPos = authEnd
 			}
-			else if c == byte('@')
-			{
-				atPos = p
-				break
-			}
-			p += 1
+			authEnd += 1
 		}
-		if (colonPos < 0) or (atPos < 0) or (colonPos <= (pos + 3)) or (atPos <= (colonPos + 1))
+		if atPos <= (p + 2)
+		{
+			ret
+		}
+		// Find the last ':' before atPos so user@domain:pass@host isolates pass.
+		colonPos:int64 = -1
+		for q = p; q < atPos; q += 1
+		{
+			if input[q] == byte(':')
+			{
+				colonPos = q
+			}
+		}
+		if (colonPos <= p) or (atPos <= (colonPos + 1))
 		{
 			ret
 		}
@@ -428,10 +564,10 @@ class Scanner
 		{
 			score += 10
 		}
-		self.addFinding(input, passStart, passEnd, KindURLCred, score, "url_cred", minConf)
+		self.addFinding(input, passStart, passEnd, KindURLCred, score, "url_cred", minConf, policy)
 	}
 
-	fn scanJWT(input:[]byte, pos:int64, minConf:uint8)
+	fn scanJWT(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		limit = pos + scrubMaxJWTLength
@@ -486,10 +622,10 @@ class Scanner
 		{
 			score -= 40
 		}
-		self.addFinding(input, pos, p, KindJWT, score, "jwt", minConf)
+		self.addFinding(input, pos, p, KindJWT, score, "jwt", minConf, policy)
 	}
 
-	fn scanProviderKey(input:[]byte, pos:int64, minConf:uint8)
+	fn scanProviderKey(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		rule, prefixLen, endPos = scrubMatchProviderPrefix(input, pos)
 		if rule == ""
@@ -506,10 +642,10 @@ class Scanner
 		{
 			score += 8
 		}
-		self.addFinding(input, pos, endPos, KindProviderKey, score, rule, minConf)
+		self.addFinding(input, pos, endPos, KindProviderKey, score, rule, minConf, policy)
 	}
 
-	fn scanContextualKV(input:[]byte, sepPos:int64, minConf:uint8)
+	fn scanContextualKV(input:[]byte, sepPos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		// Skip "://" (handled by URL creds) and "==".
@@ -556,7 +692,7 @@ class Scanner
 		{
 			ret
 		}
-		// Let scanAuthHeader handle HTTP Authorization / X-Api-Key / Cookie headers so
+		// Let scanAuthHeader handle HTTP and JSON Authorization / X-Api-Key / Cookie headers so
 		// schemes like "Bearer " or cookie names are preserved rather than scrubbed as KV values.
 		if (input[sepPos] == byte(':')) and (scrubEqualsFold(input, keyStart, keyEnd, "authorization") or scrubEqualsFold(input, keyStart, keyEnd, "x-api-key") or scrubEqualsFold(input, keyStart, keyEnd, "cookie") or scrubEqualsFold(input, keyStart, keyEnd, "set-cookie"))
 		{
@@ -606,7 +742,7 @@ class Scanner
 			}
 			else
 			{
-				if (c == byte(' ')) or (c == byte('\t')) or (c == byte('&')) or (c == byte(',')) or (c == byte(';')) or (c == byte('}')) or (c == byte(']')) or (c == byte(')')) or (c == byte('"')) or (c == byte('\''))
+				if (c == byte(' ')) or (c == byte('\t')) or (c == byte('&')) or (c == byte(',')) or (c == byte(';')) or (c == byte('}')) or (c == byte(']')) or (c == byte(')')) or (c == byte('"')) or (c == byte('\'')) or (c == byte('#')) or (c == byte('>'))
 				{
 					break
 				}
@@ -643,10 +779,10 @@ class Scanner
 				score -= 20
 			}
 		}
-		self.addFinding(input, valStart, valEnd, KindPassword, score, rule, minConf)
+		self.addFinding(input, valStart, valEnd, KindPassword, score, rule, minConf, policy)
 	}
 
-	fn scanEmail(input:[]byte, atPos:int64, minConf:uint8)
+	fn scanEmail(input:[]byte, atPos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		// Scan local part backward (up to 64 bytes).
@@ -691,8 +827,8 @@ class Scanner
 		{
 			ret
 		}
-		// Skip URL credentials (scheme://user:pass@host) where ':' precedes '@'.
-		if (start > 0) and (input[start - 1] == byte(':'))
+		// Skip URL credentials (scheme://user:pass@host) while still catching mailto:user@host.
+		if (start > 0) and (input[start - 1] == byte(':')) and scrubInsideURLAuthority(input, start)
 		{
 			ret
 		}
@@ -710,10 +846,10 @@ class Scanner
 		{
 			score -= 30
 		}
-		self.addFinding(input, start, end, KindEmail, score, "email", minConf)
+		self.addFinding(input, start, end, KindEmail, score, "email", minConf, policy)
 	}
 
-	fn scanCard(input:[]byte, pos:int64, minConf:uint8)
+	fn scanCard(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		end = pos
@@ -767,10 +903,10 @@ class Scanner
 		{
 			score -= 40
 		}
-		self.addFinding(input, pos, end, KindCard, score, "card", minConf)
+		self.addFinding(input, pos, end, KindCard, score, "card", minConf, policy)
 	}
 
-	fn scanIBAN(input:[]byte, pos:int64, minConf:uint8)
+	fn scanIBAN(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		end = pos + 4
@@ -801,6 +937,10 @@ class Scanner
 		{
 			ret
 		}
+		if (end < n) and (scrubIsAlnum(input[end]) or (input[end] == byte('_')))
+		{
+			ret
+		}
 		ok, knownCountry = scrubValidIBAN(input, pos, end)
 		if !ok
 		{
@@ -811,10 +951,10 @@ class Scanner
 		{
 			score -= 30
 		}
-		self.addFinding(input, pos, end, KindIBAN, score, "iban", minConf)
+		self.addFinding(input, pos, end, KindIBAN, score, "iban", minConf, policy)
 	}
 
-	fn scanHighEntropy(input:[]byte, pos:int64, minConf:uint8)
+	fn scanHighEntropy(input:[]byte, pos:int64, minConf:uint8, policy:Policy)
 	{
 		n = len(input)
 		end = pos
@@ -862,7 +1002,7 @@ class Scanner
 		{
 			score -= 20
 		}
-		self.addFinding(input, pos, end, KindHighEntropy, score, "high_entropy", minConf)
+		self.addFinding(input, pos, end, KindHighEntropy, score, "high_entropy", minConf, policy)
 	}
 }
 
@@ -889,6 +1029,42 @@ fn ScanBytes(input:[]byte, opts:ScanOptions) []Finding
 fn ScanString(input:string, opts:ScanOptions) []Finding
 {
 	ret ScanBytes(strbytes(input), opts)
+}
+
+fn scrubGetTriggerTable() []byte
+{
+	cached = scrubCachedTriggers
+	if cached != nil
+	{
+		ret cached
+	}
+	tbl = scrubBuildTriggerTable()
+	scrubCachedTriggers = tbl
+	ret tbl
+}
+
+fn scrubInsideURLAuthority(data:[]byte, start:int64) bool
+{
+	minPos = start - 128
+	if minPos < 0
+	{
+		minPos = 0
+	}
+	p = start - 1
+	for p >= minPos
+	{
+		c = data[p]
+		if (c == byte(' ')) or (c == byte('\t')) or (c == byte('\n')) or (c == byte('\r')) or (c == byte('"')) or (c == byte('\'')) or (c == byte('<'))
+		{
+			ret false
+		}
+		if (c == byte(':')) and scrubStartsWith(data, p, "://")
+		{
+			ret true
+		}
+		p -= 1
+	}
+	ret false
 }
 
 fn scrubBuildTriggerTable() []byte
