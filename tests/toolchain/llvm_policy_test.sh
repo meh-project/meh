@@ -73,10 +73,6 @@ for value in llvm arm64-elf amd64-native; do
 done
 [ ! -e "$TOOL_LOG" ] || fail 'obsolete backend variable selected an external tool'
 if "$mehc" emit-ir "$tmp/wasi.meh" --stdlib "$root/stdlib" -o "$tmp/native.ll" >"$tmp/log" 2>&1; then
-	fail 'native IR unexpectedly emitted'
+	fail 'obsolete emit-ir command unexpectedly succeeded'
 fi
-grep -q 'supports WASI targets only' "$tmp/log" || fail 'missing native IR diagnostic'
-"$mehc" emit-ir "$tmp/wasi.meh" --stdlib "$root/stdlib" --target=wasm32-unknown-wasi \
-	-o "$tmp/wasi.ll" >"$tmp/log" 2>&1 || fail 'WASI IR emission failed'
-[ -s "$tmp/wasi.ll" ] && [ ! -e "$TOOL_LOG" ] || fail 'WASI IR emission ran a native tool or produced empty output'
-echo 'native tool policy and WASI IR: ok'
+echo 'native tool policy: ok'
