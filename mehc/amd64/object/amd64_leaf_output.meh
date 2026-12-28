@@ -1,6 +1,7 @@
 @mod mehc
 @inc check
 @inc compiler
+@inc mem
 @inc strings
 @inc asm/amd64
 @inc asm/amd64obj
@@ -662,6 +663,22 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 	{
 		module.exportStdlibFunctions(dllInitialiser)
 	}
+	codegenArena:mem.Arena = nil
+	prevCodegenArena:mem.Arena = nil
+	if mem.Active() and !libraryMode
+	{
+		codegenArena = mem.NewArena()
+		prevCodegenArena = mem.SwitchArena(codegenArena)
+	}
+	defer
+	{
+		if codegenArena != nil
+		{
+			_ = mem.SwitchArena(prevCodegenArena)
+			codegenArena.Destroy()
+			codegenArena = nil
+		}
+	}
 	lowerStarted = check.TracePhaseBegin(output, "amd64-lower")
 	// The function stream shares these instructions across the whole module.
 	// Short-lived frame rewriters do not need their own instruction caches.
@@ -884,12 +901,24 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 		sourceWeight[src] = sourceWeight[src] + len(f.operations) + 1
 	}
 	parallelPrepared:[]AMD64PreparedFunctionResult = nil
+	workerArenas = new([]mem.Arena)
+	defer
+	{
+		for wa = workerArenas
+		{
+			if wa != nil
+			{
+				wa.Destroy()
+			}
+		}
+		workerArenas = nil
+	}
 	if (code.pipeline != "legacy" or compact) and len(sourceOrder) > 1
 	{
 		prepWorkers = compilerConcurrentJobBudget(128, len(sourceOrder))
 		if prepWorkers > 1
 		{
-			prepared, failedIndex, prepStatus = amd64PrepareFunctionsParallel(module, code, shortHomes, compact, o, prepWorkers, sourceOrder, bySource, sourceWeight)
+			prepared, failedIndex, prepStatus = amd64PrepareFunctionsParallel(module, code, shortHomes, compact, o, prepWorkers, sourceOrder, bySource, sourceWeight, workerArenas)
 			if failedIndex >= 0
 			{
 				code.fail(module.order[failedIndex].node, "transformed stack exceeds the accepted scalar frame or alignment")
@@ -1326,7 +1355,44 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 			append(elf.sections, section)
 		}
 		append(elf.sections, winUnwind.unwind)
-		ret finishWindowsBuild(a, items, primary, output, o, elf, hostedMain, runtimeContract, module.windowsBridges, winExports, dllInitialiser, winCache)
+		encodeStarted = check.TracePhaseBegin(output, "amd64-encode")
+		compiled, bridgeData, finalExports, prepErr = prepareWindowsBuildObjects(a, o, elf, module.windowsBridges, winExports, dllInitialiser)
+		check.TracePhaseEnd(output, "amd64-encode", encodeStarted, prepErr == nil)
+		if prepErr != nil
+		{
+			diagnosticMessage("error: " + prepErr.str())
+			ret 1
+		}
+		if codegenArena != nil
+		{
+			_ = mem.SwitchArena(prevCodegenArena)
+			compiled = arm64CloneBytes(compiled)
+			bridgeData = arm64CloneBytes(bridgeData)
+			clonedExports = new([]string)
+			for exp = finalExports
+			{
+				append(clonedExports, arm64CloneString(exp))
+			}
+			finalExports = clonedExports
+		}
+		elf = nil
+		mach = nil
+		module = nil
+		code = nil
+		for wa = workerArenas
+		{
+			if wa != nil
+			{
+				wa.Destroy()
+			}
+		}
+		workerArenas = nil
+		if codegenArena != nil
+		{
+			codegenArena.Destroy()
+			codegenArena = nil
+		}
+		ret finishWindowsPreparedBuild(a, items, primary, output, o, compiled, bridgeData, hostedMain, runtimeContract, finalExports, winCache)
 	}
 	encodeStarted = check.TracePhaseBegin(output, "amd64-encode")
 	data:[]byte = nil
@@ -1367,10 +1433,34 @@ fn buildAMD64NativeLeaf(a:check.Analyzer, items:[]syntax.Node, primary:string, o
 			diagnosticMessage("error: " + encodeError.str())
 			ret 1
 		}
+	}
+	if codegenArena != nil
+	{
+		_ = mem.SwitchArena(prevCodegenArena)
+		data = arm64CloneBytes(data)
+		assembly = arm64CloneBytes(assembly)
+	}
+	if o.emitAsm
+	{
 		o.outputAssembly = assembly
 	}
 	elf = nil
 	mach = nil
+	module = nil
+	code = nil
+	for wa = workerArenas
+	{
+		if wa != nil
+		{
+			wa.Destroy()
+		}
+	}
+	workerArenas = nil
+	if codegenArena != nil
+	{
+		codegenArena.Destroy()
+		codegenArena = nil
+	}
 	if hostedStartup
 	{
 		if objectIdentity != "" and a.sourceInputs.valid
